@@ -57,6 +57,28 @@ int wmain(int argc, wchar_t** argv)
     }
     Check(restored == source && prepared.size() == source.size(),
           "no changes outside PE loader fields and deferred TLS callback");
+    {
+        // Verify zero-copy ValidatePreparedExecutable against valid, tampered, and truncated images.
+        MappedPeFile mapped;
+        PeImage validated{};
+        Check(SUCCEEDED(mapped.Open(argv[1])) &&
+              mapped.Bytes().size() == source.size() &&
+              SUCCEEDED(ValidatePreparedExecutable(mapped.Bytes(), prepared, validated)) &&
+              validated.entryRva == info.entryRva,
+              "zero-copy MappedPeFile + ValidatePreparedExecutable accepts valid derivative");
+        auto tamperedUnmodified = prepared;
+        tamperedUnmodified.back() ^= 0x01u;
+        Check(FAILED(ValidatePreparedExecutable(mapped.Bytes(), tamperedUnmodified, validated)),
+              "ValidatePreparedExecutable rejects tampering outside patched spans");
+        auto tamperedHeader = prepared;
+        tamperedHeader[info.ntOffset + offsetof(IMAGE_NT_HEADERS64, OptionalHeader.AddressOfEntryPoint)] ^= 0x01u;
+        Check(FAILED(ValidatePreparedExecutable(mapped.Bytes(), tamperedHeader, validated)),
+              "ValidatePreparedExecutable rejects tampering inside patched header");
+        auto truncated = prepared;
+        truncated.pop_back();
+        Check(FAILED(ValidatePreparedExecutable(mapped.Bytes(), truncated, validated)),
+              "ValidatePreparedExecutable rejects size mismatch");
+    }
     const auto rejects = [&](std::vector<uint8_t> bytes, const char* label) {
         PeImage ignored{};
         Check(FAILED(InspectPe(bytes, ignored)), label);

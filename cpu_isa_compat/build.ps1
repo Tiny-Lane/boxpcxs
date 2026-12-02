@@ -14,7 +14,6 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $null = $Deploy
-$null = $SkipTests
 
 $compatRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $compatRoot 'tools\ModuleBuildCommon.ps1')
@@ -39,11 +38,25 @@ rule ar
   rspfile_content = $in_newline
   description = LIB $out
 
+rule link_test
+  command = link.exe /nologo /INCREMENTAL:NO /OUT:$out $in kernel32.lib
+  description = LINK $out
+
 build obj\cpu_isa_compat.obj: cxx ..\cpu_isa_compat.cpp
 build cpu_isa_compat.lib: ar obj\cpu_isa_compat.obj
+build obj\test.obj: cxx ..\test.cpp
+build cpu_isa_compat_test.exe: link_test obj\test.obj cpu_isa_compat.lib
 
 default cpu_isa_compat.lib
 '@
 
 Write-BoxPcXsNinjaFileIfChanged -BuildDir $buildDir -Body $ninjaBody -MsvcDepsPrefixBytes $prefixBytes
-Invoke-BoxPcXsNinja -NinjaExe $ninjaExe -BuildDir $buildDir -Jobs $Jobs -Targets @('cpu_isa_compat.lib')
+$targets = if ($SkipTests) { @('cpu_isa_compat.lib') } else { @('cpu_isa_compat.lib', 'cpu_isa_compat_test.exe') }
+Invoke-BoxPcXsNinja -NinjaExe $ninjaExe -BuildDir $buildDir -Jobs $Jobs -Targets $targets
+if (-not $SkipTests) {
+    $testExe = Join-Path $buildDir 'cpu_isa_compat_test.exe'
+    & $testExe
+    if ($LASTEXITCODE -ne 0) {
+        throw "cpu_isa_compat_test.exe failed with exit code $LASTEXITCODE"
+    }
+}

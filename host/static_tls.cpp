@@ -33,6 +33,35 @@ bool ExecutablePage(uintptr_t address, HMODULE module) noexcept
          (info.Protect & 0xffu) == PAGE_EXECUTE_WRITECOPY);
 }
 
+struct ExecutableRegionCache {
+    uintptr_t start = 0;
+    uintptr_t end = 0;
+};
+
+// Cached VirtualQuery check: avoids O(N) kernel syscalls across tens of thousands
+// of static TLS sites inside the same contiguous MEM_IMAGE executable section.
+bool QueryExecutableRegionCached(uintptr_t address, HMODULE module,
+                                 ExecutableRegionCache& cache) noexcept
+{
+    if (address >= cache.start && address < cache.end) return true;
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) != sizeof(info) ||
+        info.AllocationBase != module || info.State != MEM_COMMIT ||
+        (info.Protect & PAGE_GUARD) != 0)
+        return false;
+    const DWORD baseProt = info.Protect & 0xffu;
+    if (baseProt != PAGE_EXECUTE && baseProt != PAGE_EXECUTE_READ &&
+        baseProt != PAGE_EXECUTE_READWRITE && baseProt != PAGE_EXECUTE_WRITECOPY)
+        return false;
+    const uintptr_t regionBase = reinterpret_cast<uintptr_t>(info.BaseAddress);
+    if (!info.RegionSize || address < regionBase ||
+        regionBase > (std::numeric_limits<uintptr_t>::max)() - info.RegionSize)
+        return false;
+    cache.start = regionBase;
+    cache.end = regionBase + info.RegionSize;
+    return true;
+}
+
 HRESULT ReplaceBytes(void* destination, const void* source, size_t size) noexcept
 {
     DWORD old{};
@@ -110,16 +139,26 @@ void BuildStub(uint8_t* stub, const LoadSite& site, uint32_t offset) noexcept
     const uint8_t low = static_cast<uint8_t>(reg & 7);
     stub[n++] = static_cast<uint8_t>(0x48 | (reg >= 8 ? 0x05 : 0));
     stub[n++] = 0x8d;
-    stub[n++] = static_cast<uint8_t>(0x80 | (low << 3) | low);
-    if (low == 4) stub[n++] = 0x24;
-    std::memcpy(stub + n, &offset, sizeof(offset));
-    n += sizeof(offset);
+    if (offset <= 127u) {
+        stub[n++] = static_cast<uint8_t>(0x40 | (low << 3) | low);
+        if (low == 4) stub[n++] = 0x24;
+        stub[n++] = static_cast<uint8_t>(offset);
+    } else {
+        stub[n++] = static_cast<uint8_t>(0x80 | (low << 3) | low);
+        if (low == 4) stub[n++] = 0x24;
+        std::memcpy(stub + n, &offset, sizeof(offset));
+        n += sizeof(offset);
+    }
     stub[n++] = 0xc3;
 }
 
-struct PatchPage {
-    uintptr_t base;
-    std::vector<LoadSite> sites;
+struct PatchSpan {
+    uintptr_t regionStart = 0;
+    uintptr_t regionEnd = 0;
+    uintptr_t patchStart = 0;
+    uintptr_t patchEnd = 0;
+    size_t firstSite = 0;
+    size_t siteCount = 0;
 };
 
 struct CallbackSet {
@@ -185,10 +224,15 @@ try
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
     const uintptr_t pageSize = system.dwPageSize;
+    if (!pageSize || (pageSize & (pageSize - 1u)) != 0u) return E_FAIL;
+    const uintptr_t pageMask = pageSize - 1u;
 
-    std::vector<PatchPage> pages;
-    size_t total = 0;
+    std::vector<LoadSite> sites;
+    sites.reserve(256u);
+    std::vector<PatchSpan> spans;
+    spans.reserve(64u);
     std::array<LoadSite, kStubCount> representative{};
+    ExecutableRegionCache regionCache{};
     const auto* sections = IMAGE_FIRST_SECTION(nt);
     for (unsigned s = 0; s < nt->FileHeader.NumberOfSections; ++s) {
         const auto& section = sections[s];
@@ -197,22 +241,51 @@ try
         const size_t size = (std::min)(section.Misc.VirtualSize, section.SizeOfRawData);
         auto* code = reinterpret_cast<uint8_t*>(image.base + section.VirtualAddress);
         if (!Within(image, reinterpret_cast<uintptr_t>(code), size)) return BadImage;
-        for (size_t pos = 0; pos + kInstructionBytes <= size; ++pos) {
-            const int reg = TlsLoadRegister(code + pos);
-            if (reg < 0) continue;
+        if (size < kInstructionBytes) continue;
+        size_t pos = 0;
+        while (pos + kInstructionBytes <= size) {
+            const size_t searchLen = size - kInstructionBytes + 1u - pos;
+            const auto* hit = static_cast<const uint8_t*>(std::memchr(code + pos, 0x65, searchLen));
+            if (!hit) break;
+            pos = static_cast<size_t>(hit - code);
+            const int reg = TlsLoadRegister(hit);
+            if (reg < 0) {
+                ++pos;
+                continue;
+            }
             if (reg == 4) return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
             LoadSite site{code + pos, static_cast<unsigned>(reg)};
             representative[reg] = site;
             const uintptr_t address = reinterpret_cast<uintptr_t>(site.address);
-            const uintptr_t page = address / pageSize * pageSize;
-            if (!ExecutablePage(address, module) ||
+            if (!QueryExecutableRegionCached(address, module, regionCache)) return BadImage;
+            const uintptr_t regStart = regionCache.start;
+            const uintptr_t regEnd = regionCache.end;
+            if (address + kInstructionBytes > regEnd &&
                 !ExecutablePage(address + kInstructionBytes - 1, module)) return BadImage;
-            if (pages.empty() || pages.back().base != page) pages.push_back({page, {}});
-            pages.back().sites.push_back(site);
-            ++total;
-            pos += kInstructionBytes - 1;
+
+            const uintptr_t sitePageStart = address & ~pageMask;
+            const uintptr_t endBytePageEnd = ((address + kInstructionBytes - 1u) & ~pageMask) + pageSize;
+            const uintptr_t sitePageEnd = (std::min)(regEnd, endBytePageEnd);
+            const size_t siteIndex = sites.size();
+            sites.push_back(site);
+
+            // Coalesce strictly contiguous touched pages within the same uniform-protection
+            // VirtualQuery region: zero untouched pages are passed to VirtualProtect while
+            // eliminating redundant per-page syscalls and same-region cross-page splits.
+            if (!spans.empty() &&
+                spans.back().regionStart == regStart &&
+                spans.back().regionEnd == regEnd &&
+                sitePageStart >= spans.back().patchStart &&
+                sitePageStart <= spans.back().patchEnd) {
+                spans.back().patchEnd = (std::max)(spans.back().patchEnd, sitePageEnd);
+                ++spans.back().siteCount;
+            } else {
+                spans.push_back({regStart, regEnd, sitePageStart, sitePageEnd, siteIndex, 1u});
+            }
+            pos += kInstructionBytes;
         }
     }
+    const size_t total = sites.size();
     if (!total) {
         // No canonical load to redirect: keep the real index intact for
         // code that already uses a regular dynamically indexed TLS ABI.
@@ -223,7 +296,7 @@ try
     if (!stubs) return E_OUTOFMEMORY;
     // A successful binding pins the helpers until process exit. Before
     // publishing any call sites, verify all targets can be encoded.
-    for (const auto& page : pages) for (const auto& site : page.sites) {
+    for (const auto& site : sites) {
         const auto target = reinterpret_cast<intptr_t>(stubs + site.reg * kStubStride);
         const auto next = reinterpret_cast<intptr_t>(site.address + 5);
         const auto distance = target - next;
@@ -232,6 +305,7 @@ try
             return BadImage;
         }
     }
+    std::memset(stubs, 0xCC, static_cast<size_t>(pageSize));
     for (size_t i = 0; i < representative.size(); ++i)
         if (representative[i].address) BuildStub(stubs + i * kStubStride, representative[i], offset);
     DWORD old{};
@@ -241,31 +315,36 @@ try
         VirtualFree(stubs, 0, MEM_RELEASE);
         return HRESULT_FROM_WIN32(error ? error : ERROR_GEN_FAILURE);
     }
-    // No title callbacks/entry are running yet. Use the existing page
-    // protections individually, including the occasional cross-page load.
-    for (const auto& page : pages) {
+    // No title callbacks/entry are running yet. Patch each contiguous touched-page
+    // span with a single VirtualProtect pair and canonical 4-byte trailing NOP.
+    for (const auto& span : spans) {
+        const size_t spanBytes = static_cast<size_t>(span.patchEnd - span.patchStart);
         DWORD original{};
-        if (!VirtualProtect(reinterpret_cast<void*>(page.base), pageSize, PAGE_READWRITE, &original))
+        if (!VirtualProtect(reinterpret_cast<void*>(span.patchStart), spanBytes, PAGE_READWRITE, &original))
             return HRESULT_FROM_WIN32(GetLastError());
-        for (const auto& site : page.sites) {
-            uint8_t patch[kInstructionBytes] = {0xe8, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90};
+        for (size_t i = 0; i < span.siteCount; ++i) {
+            const auto& site = sites[span.firstSite + i];
+            // call rel32 (5B) + canonical 4-byte NOP (0F 1F 40 00) instead of 4x 1-byte NOPs.
+            uint8_t patch[kInstructionBytes] = {0xe8, 0, 0, 0, 0, 0x0f, 0x1f, 0x40, 0x00};
             const auto delta = static_cast<int32_t>(reinterpret_cast<intptr_t>(stubs + site.reg * kStubStride) -
                                                    reinterpret_cast<intptr_t>(site.address + 5));
             std::memcpy(patch + 1, &delta, sizeof(delta));
             const size_t first = (std::min)(kInstructionBytes,
-                static_cast<size_t>(page.base + pageSize - reinterpret_cast<uintptr_t>(site.address)));
+                static_cast<size_t>(span.patchEnd - reinterpret_cast<uintptr_t>(site.address)));
             std::memcpy(site.address, patch, first);
             if (first < kInstructionBytes) {
                 const HRESULT hr = ReplaceBytes(site.address + first, patch + first, kInstructionBytes - first);
                 if (FAILED(hr)) return hr;
+                if (!FlushInstructionCache(GetCurrentProcess(), site.address + first, kInstructionBytes - first))
+                    return HRESULT_FROM_WIN32(GetLastError());
             }
         }
         DWORD ignored{};
-        if (!VirtualProtect(reinterpret_cast<void*>(page.base), pageSize, original, &ignored))
+        if (!VirtualProtect(reinterpret_cast<void*>(span.patchStart), spanBytes, original, &ignored))
+            return HRESULT_FROM_WIN32(GetLastError());
+        if (!FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(span.patchStart), spanBytes))
             return HRESULT_FROM_WIN32(GetLastError());
     }
-    if (!FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(image.base), image.size))
-        return HRESULT_FROM_WIN32(GetLastError());
     // All canonical array reads in this image now see the array starting at
     // its own slot. Its CRT's additional index calculation must add zero.
     const uint32_t zero = 0;

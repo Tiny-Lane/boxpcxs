@@ -95,6 +95,8 @@ struct RuntimeStatus {
     uint64_t rdpruVehHitCount = 0;
     uint64_t rdpruDynamicPatchCount = 0;
     uint64_t rdpidVehHitCount = 0;
+    uint64_t sse4aDynamicPatchCount = 0;
+    uint64_t rdpidDynamicPatchCount = 0;
 };
 
 // Lifecycle hooks invoked during early process startup (e.g. from xmem.dll DllMain).

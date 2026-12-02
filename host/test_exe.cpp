@@ -89,9 +89,12 @@ int wmain()
         g_tls != 31) return 11;
     wchar_t source[32768]{};
     char sourceA[32768]{};
+    SetLastError(ERROR_INVALID_DATA);
     if (!GetModuleFileNameW(nullptr, source, static_cast<DWORD>(std::size(source))) ||
+        GetLastError() != ERROR_SUCCESS ||
         !std::wcsstr(source, L"host_test_title.exe") ||
         !GetModuleFileNameA(title, sourceA, static_cast<DWORD>(std::size(sourceA))) ||
+        GetLastError() != ERROR_SUCCESS ||
         !std::strstr(sourceA, "host_test_title.exe") ||
         !std::wcsstr(GetCommandLineW(), L"host_test_title.exe") ||
         !std::strstr(GetCommandLineA(), "host_test_title.exe")) return 12;

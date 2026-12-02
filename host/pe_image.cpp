@@ -103,15 +103,20 @@ HRESULT LocateDeferredTls(std::span<const uint8_t> bytes, const IMAGE_NT_HEADERS
         if (!Read(bytes, relocOffset + pos, block) ||
             block.SizeOfBlock < sizeof(block) || !Fits(pos, block.SizeOfBlock, reloc.Size) ||
             (block.SizeOfBlock - sizeof(block)) % sizeof(uint16_t)) return BadImage;
-        for (size_t entry = sizeof(block); entry < block.SizeOfBlock; entry += sizeof(uint16_t)) {
-            uint16_t value{};
-            const size_t at = relocOffset + pos + entry;
-            if (!Read(bytes, at, value)) return BadImage;
-            if ((value >> 12) == IMAGE_REL_BASED_ABSOLUTE ||
-                uint64_t(block.VirtualAddress) + (value & 0xfffu) != arrayRva) continue;
-            if (found || (value >> 12) != IMAGE_REL_BASED_DIR64) return BadImage;
-            found = true;
-            relocationOffset = at;
+        // Skip scanning 2-byte relocation entries for 4 KiB blocks that cannot
+        // contain arrayRva while still validating every block header above.
+        const uint64_t blockStart = block.VirtualAddress;
+        if (uint64_t(arrayRva) >= blockStart && uint64_t(arrayRva) < blockStart + 0x1000u) {
+            for (size_t entry = sizeof(block); entry < block.SizeOfBlock; entry += sizeof(uint16_t)) {
+                uint16_t value{};
+                const size_t at = relocOffset + pos + entry;
+                if (!Read(bytes, at, value)) return BadImage;
+                if ((value >> 12) == IMAGE_REL_BASED_ABSOLUTE ||
+                    blockStart + (value & 0xfffu) != arrayRva) continue;
+                if (found || (value >> 12) != IMAGE_REL_BASED_DIR64) return BadImage;
+                found = true;
+                relocationOffset = at;
+            }
         }
         pos += block.SizeOfBlock;
     }
@@ -119,6 +124,59 @@ HRESULT LocateDeferredTls(std::span<const uint8_t> bytes, const IMAGE_NT_HEADERS
     plan = {arrayRva, firstRva, firstOffset, relocationOffset};
     return S_OK;
 }
+}
+
+HRESULT MappedPeFile::Open(const std::filesystem::path& path) noexcept
+{
+    Close();
+    const HANDLE file = CreateFileW(
+        path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        return HRESULT_FROM_WIN32(err ? err : ERROR_FILE_NOT_FOUND);
+    }
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(file, &fileSize) || fileSize.QuadPart <= 0 ||
+        static_cast<uint64_t>(fileSize.QuadPart) > (std::numeric_limits<uint32_t>::max)()) {
+        CloseHandle(file);
+        return BadImage;
+    }
+    const HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!mapping) {
+        const DWORD err = GetLastError();
+        CloseHandle(file);
+        return HRESULT_FROM_WIN32(err ? err : ERROR_GEN_FAILURE);
+    }
+    const void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    if (!view) {
+        const DWORD err = GetLastError();
+        CloseHandle(mapping);
+        CloseHandle(file);
+        return HRESULT_FROM_WIN32(err ? err : ERROR_GEN_FAILURE);
+    }
+    file_ = file;
+    mapping_ = mapping;
+    view_ = static_cast<const uint8_t*>(view);
+    size_ = static_cast<size_t>(fileSize.QuadPart);
+    return S_OK;
+}
+
+void MappedPeFile::Close() noexcept
+{
+    if (view_) {
+        UnmapViewOfFile(view_);
+        view_ = nullptr;
+    }
+    if (mapping_) {
+        CloseHandle(mapping_);
+        mapping_ = nullptr;
+    }
+    if (file_ != INVALID_HANDLE_VALUE) {
+        CloseHandle(file_);
+        file_ = INVALID_HANDLE_VALUE;
+    }
+    size_ = 0;
 }
 
 HRESULT InspectPe(std::span<const uint8_t> bytes, PeImage& image) noexcept
@@ -211,8 +269,10 @@ try
 catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
 catch (...) { return E_FAIL; }
 
-HRESULT PrepareExecutable(std::vector<uint8_t>& bytes, PeImage& original) noexcept
+HRESULT PlanPreparedExecutable(std::span<const uint8_t> bytes, PeImage& original,
+                               PreparedPlan& plan) noexcept
 {
+    plan = {};
     HRESULT hr = InspectPe(bytes, original);
     if (FAILED(hr)) return hr;
     IMAGE_NT_HEADERS64 nt{};
@@ -226,19 +286,76 @@ HRESULT PrepareExecutable(std::vector<uint8_t>& bytes, PeImage& original) noexce
     // Locate and validate the complete callback/relocation metadata before
     // making any changes. A failure never leaves a partially prepared file.
     if (FAILED(hr = LocateDeferredTls(bytes, nt, original.ntOffset, original.deferredTls))) return hr;
-    if (original.deferredTls.callbackArrayRva) {
-        const uint64_t endOfCallbacks = 0;
-        const uint16_t absoluteRelocation = 0;
-        std::memcpy(bytes.data() + original.deferredTls.firstCallbackFileOffset,
-                    &endOfCallbacks, sizeof(endOfCallbacks));
-        std::memcpy(bytes.data() + original.deferredTls.relocationFileOffset,
-                    &absoluteRelocation, sizeof(absoluteRelocation));
-    }
+
     // Do not run an EXE CRT entry as DllMain under the loader lock.
     nt.FileHeader.Characteristics |= IMAGE_FILE_DLL;
     nt.OptionalHeader.AddressOfEntryPoint = 0;
     nt.OptionalHeader.CheckSum = 0;
-    std::memcpy(bytes.data() + original.ntOffset, &nt, sizeof(nt));
+
+    auto addPatch = [&](size_t offset, const void* src, size_t len) noexcept -> bool {
+        if (plan.count >= plan.patches.size() || !Fits(offset, len, bytes.size()) ||
+            len > plan.patches[0].bytes.size()) return false;
+        auto& entry = plan.patches[plan.count++];
+        entry.offset = offset;
+        entry.size = len;
+        std::memcpy(entry.bytes.data(), src, len);
+        return true;
+    };
+
+    if (!addPatch(original.ntOffset, &nt, sizeof(nt))) return BadImage;
+    if (original.deferredTls.callbackArrayRva) {
+        const uint64_t endOfCallbacks = 0;
+        const uint16_t absoluteRelocation = 0;
+        if (!addPatch(original.deferredTls.firstCallbackFileOffset, &endOfCallbacks, sizeof(endOfCallbacks)) ||
+            !addPatch(original.deferredTls.relocationFileOffset, &absoluteRelocation, sizeof(absoluteRelocation)))
+            return BadImage;
+    }
+    std::sort(plan.patches.begin(), plan.patches.begin() + static_cast<ptrdiff_t>(plan.count),
+              [](const PreparedPatch& a, const PreparedPatch& b) noexcept { return a.offset < b.offset; });
+    for (size_t i = 1; i < plan.count; ++i) {
+        if (plan.patches[i - 1].offset + plan.patches[i - 1].size > plan.patches[i].offset)
+            return BadImage;
+    }
+    return S_OK;
+}
+
+HRESULT ValidatePreparedExecutable(std::span<const uint8_t> original,
+                                   std::span<const uint8_t> prepared,
+                                   PeImage& outOriginal) noexcept
+{
+    PreparedPlan plan{};
+    HRESULT hr = PlanPreparedExecutable(original, outOriginal, plan);
+    if (FAILED(hr)) return hr;
+    if (prepared.size() != original.size()) return E_INVALIDARG;
+    PeImage derived{};
+    if (FAILED(hr = InspectPe(prepared, derived))) return hr;
+    if (!derived.dll || derived.entryRva != 0) return E_INVALIDARG;
+
+    size_t cursor = 0;
+    for (size_t i = 0; i < plan.count; ++i) {
+        const auto& p = plan.patches[i];
+        if (p.offset > cursor &&
+            std::memcmp(original.data() + cursor, prepared.data() + cursor, p.offset - cursor) != 0)
+            return E_INVALIDARG;
+        if (std::memcmp(prepared.data() + p.offset, p.bytes.data(), p.size) != 0)
+            return E_INVALIDARG;
+        cursor = p.offset + p.size;
+    }
+    if (cursor < original.size() &&
+        std::memcmp(original.data() + cursor, prepared.data() + cursor, original.size() - cursor) != 0)
+        return E_INVALIDARG;
+    return S_OK;
+}
+
+HRESULT PrepareExecutable(std::vector<uint8_t>& bytes, PeImage& original) noexcept
+{
+    PreparedPlan plan{};
+    const HRESULT hr = PlanPreparedExecutable(bytes, original, plan);
+    if (FAILED(hr)) return hr;
+    for (size_t i = 0; i < plan.count; ++i) {
+        const auto& p = plan.patches[i];
+        std::memcpy(bytes.data() + p.offset, p.bytes.data(), p.size);
+    }
     return S_OK;
 }
 }

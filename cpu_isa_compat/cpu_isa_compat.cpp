@@ -55,37 +55,38 @@ std::atomic<uint64_t> g_mwaitxDynamicPatchCount{0};
 std::atomic<uint64_t> g_clzeroDynamicPatchCount{0};
 std::atomic<uint64_t> g_clwbDynamicPatchCount{0};
 std::atomic<uint64_t> g_rdpruDynamicPatchCount{0};
+std::atomic<uint64_t> g_sse4aDynamicPatchCount{0};
+std::atomic<uint64_t> g_rdpidDynamicPatchCount{0};
 std::atomic_flag g_dynPatchLock = ATOMIC_FLAG_INIT;
+// Tracks a RIP currently between cmpxchg16b and FlushInstructionCache/VirtualProtect
+// so concurrently faulting threads spin until the patch is published cleanly.
+std::atomic<uintptr_t> g_dynPatchInFlightAddr{0u};
 
-constexpr size_t kMaxDynPatchedSites = 256u;
+constexpr size_t kMaxDynPatchedSites = 512u;
 struct DynamicPatchedSiteTable {
     std::atomic<uint32_t> filledCount{0u};
     std::array<std::atomic<uintptr_t>, kMaxDynPatchedSites> slots{};
 
-    void Record(uintptr_t addr) noexcept {
-        const uint32_t count = filledCount.load(std::memory_order_acquire);
-        const size_t scanLimit = (count < kMaxDynPatchedSites) ? static_cast<size_t>(count) : kMaxDynPatchedSites;
-        for (size_t i = 0; i < scanLimit; ++i) {
+    void Reset() noexcept {
+        filledCount.store(0u, std::memory_order_release);
+        for (auto& slot : slots) {
+            slot.store(0u, std::memory_order_relaxed);
+        }
+    }
+
+    // Must be called while holding g_dynPatchLock so slots fill monotonically
+    // and filledCount is always a tight upper bound for lock-free Contains().
+    void RecordLocked(uintptr_t addr) noexcept {
+        const uint32_t count = filledCount.load(std::memory_order_relaxed);
+        const size_t limit = (count < kMaxDynPatchedSites) ? static_cast<size_t>(count) : kMaxDynPatchedSites;
+        for (size_t i = 0; i < limit; ++i) {
             if (slots[i].load(std::memory_order_relaxed) == addr) {
                 return;
             }
         }
-        for (size_t i = 0; i < kMaxDynPatchedSites; ++i) {
-            const uintptr_t cur = slots[i].load(std::memory_order_acquire);
-            if (cur == addr) {
-                return;
-            }
-            if (cur == 0u) {
-                uintptr_t expected = 0u;
-                if (slots[i].compare_exchange_strong(
-                        expected, addr, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                    filledCount.fetch_add(1u, std::memory_order_release);
-                    return;
-                }
-                if (expected == addr) {
-                    return;
-                }
-            }
+        if (limit < kMaxDynPatchedSites) {
+            slots[limit].store(addr, std::memory_order_release);
+            filledCount.store(static_cast<uint32_t>(limit + 1u), std::memory_order_release);
         }
     }
 
@@ -106,7 +107,72 @@ struct DynamicPatchedSiteTable {
 
 DynamicPatchedSiteTable g_dynPatchedSites{};
 
-constexpr size_t kDynTrampMaxPages = 4u;
+// Lock-free negative cache for permanently unpatchable sites (e.g. 16-byte straddlers,
+// unpadded CLZERO sites, or read-only pages) to avoid repeated lock/VirtualQuery/VirtualProtect churn.
+constexpr size_t kMaxUnpatchableSites = 256u;
+struct UnpatchableSiteTable {
+    std::atomic<uint32_t> highWater{0u};
+    std::array<std::atomic<uintptr_t>, kMaxUnpatchableSites> slots{};
+
+    void Reset() noexcept {
+        highWater.store(0u, std::memory_order_release);
+        for (auto& slot : slots) {
+            slot.store(0u, std::memory_order_relaxed);
+        }
+    }
+
+    void Record(uintptr_t addr) noexcept {
+        if (addr == 0u) {
+            return;
+        }
+        const uint32_t hw = highWater.load(std::memory_order_acquire);
+        const size_t scanLimit = (hw < kMaxUnpatchableSites) ? static_cast<size_t>(hw) : kMaxUnpatchableSites;
+        for (size_t i = 0; i < scanLimit; ++i) {
+            if (slots[i].load(std::memory_order_relaxed) == addr) {
+                return;
+            }
+        }
+        for (size_t i = 0; i < kMaxUnpatchableSites; ++i) {
+            uintptr_t cur = slots[i].load(std::memory_order_acquire);
+            if (cur == addr) {
+                return;
+            }
+            if (cur == 0u) {
+                if (slots[i].compare_exchange_strong(
+                        cur, addr, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    const uint32_t needed = static_cast<uint32_t>(i + 1u);
+                    uint32_t prevHw = highWater.load(std::memory_order_relaxed);
+                    while (prevHw < needed &&
+                           !highWater.compare_exchange_weak(
+                               prevHw, needed, std::memory_order_release, std::memory_order_relaxed)) {
+                    }
+                    return;
+                }
+                if (cur == addr) {
+                    return;
+                }
+            }
+        }
+    }
+
+    bool Contains(uintptr_t addr) const noexcept {
+        const uint32_t hw = highWater.load(std::memory_order_acquire);
+        if (hw == 0u) {
+            return false;
+        }
+        const size_t limit = (hw < kMaxUnpatchableSites) ? static_cast<size_t>(hw) : kMaxUnpatchableSites;
+        for (size_t i = 0; i < limit; ++i) {
+            if (slots[i].load(std::memory_order_acquire) == addr) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+UnpatchableSiteTable g_unpatchableSites{};
+
+constexpr size_t kDynTrampMaxPages = 8u;
 constexpr size_t kDynTrampPageBytes = 4096u;
 constexpr size_t kDynTrampSlotBytes = 96u;
 struct DynamicTrampolinePage {
@@ -551,39 +617,51 @@ void EmitMultiByteNops(uint8_t* dst, size_t len) noexcept {
     }
 }
 
-bool TryAtomicPatchBytes16Locked(
+enum class AtomicPatchOutcome : uint8_t {
+    FailedPermanent = 0,
+    PatchedNow = 1,
+    AlreadyChanged = 2,
+};
+
+enum class DynPatchResult : uint8_t {
+    NotPatched = 0,
+    PatchedNow = 1,
+    AlreadyPatched = 2,
+};
+
+AtomicPatchOutcome TryAtomicPatchBytes16Locked(
     uintptr_t patchAddr,
     const uint8_t* expected,
     const uint8_t* replacement,
     size_t len) noexcept {
     if (!expected || !replacement || len == 0u || len > 16u || !HasCmpxchg16b()) {
-        return false;
+        return AtomicPatchOutcome::FailedPermanent;
     }
     const size_t offIn16 = static_cast<size_t>(patchAddr & 15u);
     if (offIn16 + len > 16u) {
-        return false;
+        return AtomicPatchOutcome::FailedPermanent;
     }
 
     const uintptr_t aligned16 = patchAddr & ~static_cast<uintptr_t>(15u);
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery(reinterpret_cast<LPCVOID>(aligned16), &mbi, sizeof(mbi)) != sizeof(mbi)) {
-        return false;
+        return AtomicPatchOutcome::FailedPermanent;
     }
     if (mbi.State != MEM_COMMIT || !IsExecutableCodeProtect(mbi.Protect)) {
-        return false;
+        return AtomicPatchOutcome::FailedPermanent;
     }
 
     uint8_t curBytes[16]{};
     if (!SafeReadBytesSeh(curBytes, reinterpret_cast<const void*>(aligned16), sizeof(curBytes))) {
-        return false;
+        return AtomicPatchOutcome::FailedPermanent;
     }
     if (std::memcmp(curBytes + offIn16, expected, len) != 0) {
-        return false;
+        return AtomicPatchOutcome::AlreadyChanged;
     }
 
     DWORD oldProt = 0;
     if (!VirtualProtect(reinterpret_cast<void*>(aligned16), 16u, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        return false;
+        return AtomicPatchOutcome::FailedPermanent;
     }
 
     uint8_t newBytes[16]{};
@@ -595,17 +673,23 @@ bool TryAtomicPatchBytes16Locked(
     std::memcpy(comparand, curBytes, 16u);
     std::memcpy(exchange, newBytes, 16u);
 
-    bool patchedNow = false;
+    // Announce the target RIP before cmpxchg16b and record it in g_dynPatchedSites
+    // immediately on CAS success (before FlushInstructionCache) so another thread
+    // faulting concurrently on the same RIP can never fall through to an unhandled #UD.
+    g_dynPatchInFlightAddr.store(patchAddr, std::memory_order_release);
+
+    AtomicPatchOutcome outcome = AtomicPatchOutcome::AlreadyChanged;
     auto* const casPtr = reinterpret_cast<volatile LONG64*>(aligned16);
     if (SafeCmpxchg128Seh(casPtr, exchange[1], exchange[0], comparand)) {
+        g_dynPatchedSites.RecordLocked(patchAddr);
         FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(patchAddr), len);
-        g_dynPatchedSites.Record(patchAddr);
-        patchedNow = true;
+        outcome = AtomicPatchOutcome::PatchedNow;
     }
 
     DWORD ignoredProt = 0;
     VirtualProtect(reinterpret_cast<void*>(aligned16), 16u, oldProt, &ignoredProt);
-    return patchedNow;
+    g_dynPatchInFlightAddr.store(0u, std::memory_order_release);
+    return outcome;
 }
 
 bool TryAtomicPatchBytes16(
@@ -616,17 +700,24 @@ bool TryAtomicPatchBytes16(
     if (!HasCmpxchg16b() || len == 0u || len > 16u) {
         return false;
     }
+    if (g_unpatchableSites.Contains(patchAddr)) {
+        return false;
+    }
     const size_t offIn16 = static_cast<size_t>(patchAddr & 15u);
     if (offIn16 + len > 16u) {
+        g_unpatchableSites.Record(patchAddr);
         return false;
     }
 
     while (g_dynPatchLock.test_and_set(std::memory_order_acquire)) {
         _mm_pause();
     }
-    const bool patchedNow = TryAtomicPatchBytes16Locked(patchAddr, expected, replacement, len);
+    const AtomicPatchOutcome outcome = TryAtomicPatchBytes16Locked(patchAddr, expected, replacement, len);
     g_dynPatchLock.clear(std::memory_order_release);
-    return patchedNow;
+    if (outcome == AtomicPatchOutcome::FailedPermanent) {
+        g_unpatchableSites.Record(patchAddr);
+    }
+    return outcome == AtomicPatchOutcome::PatchedNow;
 }
 
 bool TryDynamicPatchWaitInstruction(uintptr_t rip, bool isMwaitx, bool addr32) noexcept {
@@ -703,6 +794,32 @@ void* AllocateNearTrampolinePage(
     const uintptr_t* siteAddrs,
     const size_t* siteLens,
     size_t siteCount) noexcept;
+bool EmitInsertqImmTrampolineStub(
+    uint8_t* stubDst,
+    size_t stubCap,
+    uintptr_t stubRuntimeAddr,
+    uintptr_t returnAddr,
+    uint8_t dstIdx,
+    uint8_t srcIdx,
+    uint8_t imm0,
+    uint8_t imm1,
+    size_t& outStubLen) noexcept;
+bool EmitExtrqImmTrampolineStub(
+    uint8_t* stubDst,
+    size_t stubCap,
+    uintptr_t stubRuntimeAddr,
+    uintptr_t returnAddr,
+    uint8_t dstIdx,
+    uint8_t imm0,
+    uint8_t imm1,
+    size_t& outStubLen) noexcept;
+bool EmitRdpidTrampolineStub(
+    uint8_t* stubDst,
+    size_t stubCap,
+    uintptr_t stubRuntimeAddr,
+    uintptr_t returnAddr,
+    uint8_t dstReg,
+    size_t& outStubLen) noexcept;
 
 size_t MatchStandardNopLen(const uint8_t* code, size_t codeLen, size_t pos) noexcept {
     if (pos >= codeLen) {
@@ -749,13 +866,30 @@ size_t MatchStandardNopLen(const uint8_t* code, size_t codeLen, size_t pos) noex
 }
 
 size_t MatchSafeLoopInsn(const uint8_t* code, size_t codeLen, size_t pos) noexcept {
-    if (pos + 3u > codeLen) {
+    if (pos + 2u > codeLen) {
         return 0u;
     }
     const uint8_t b0 = code[pos];
     const uint8_t b1 = code[pos + 1u];
+
+    // 2-byte 32-bit cmp/test reg32, reg32
+    if ((b0 == 0x39u || b0 == 0x3Bu || b0 == 0x85u) && (b1 & 0xC0u) == 0xC0u) {
+        return 2u;
+    }
+    // 2-byte 32-bit dec reg32 (excluding esp)
+    if (b0 == 0xFFu && (b1 & 0xF8u) == 0xC8u && (b1 & 0x07u) != 4u) {
+        return 2u;
+    }
+
+    if (pos + 3u > codeLen) {
+        return 0u;
+    }
     const uint8_t b2 = code[pos + 2u];
 
+    // 3-byte 32-bit add/sub reg32, imm8 (excluding esp)
+    if (b0 == 0x83u && ((b1 & 0xF8u) == 0xC0u || (b1 & 0xF8u) == 0xE8u) && (b1 & 0x07u) != 4u) {
+        return 3u;
+    }
     // add/sub reg64, imm8 (excluding rsp)
     if ((b0 == 0x48u || b0 == 0x49u) && b1 == 0x83u && pos + 4u <= codeLen) {
         const uint8_t opExt = b2 & 0xF8u;
@@ -764,9 +898,24 @@ size_t MatchSafeLoopInsn(const uint8_t* code, size_t codeLen, size_t pos) noexce
             return 4u;
         }
     }
-    // lea rax, [rax + disp8]
-    if (b0 == 0x48u && b1 == 0x8Du && b2 == 0x40u && pos + 4u <= codeLen) {
-        return 4u;
+    // lea reg64, [reg64 + disp8] (excluding SIB rm==4 and rsp destination)
+    if ((b0 == 0x48u || b0 == 0x49u || b0 == 0x4Cu || b0 == 0x4Du) &&
+        b1 == 0x8Du && (b2 & 0xC0u) == 0x40u && (b2 & 0x07u) != 4u &&
+        pos + 4u <= codeLen) {
+        const bool dstIsRsp = ((b0 & 0x04u) == 0u) && (((b2 >> 3u) & 0x07u) == 4u);
+        if (!dstIsRsp) {
+            return 4u;
+        }
+    }
+    // mov reg64, reg64 (excluding rsp destination)
+    if ((b0 == 0x48u || b0 == 0x49u || b0 == 0x4Cu || b0 == 0x4Du) &&
+        (b1 == 0x89u || b1 == 0x8Bu) && (b2 & 0xC0u) == 0xC0u) {
+        const bool dstIsRsp = (b1 == 0x89u)
+            ? (((b0 & 0x01u) == 0u) && ((b2 & 0x07u) == 4u))
+            : (((b0 & 0x04u) == 0u) && (((b2 >> 3u) & 0x07u) == 4u));
+        if (!dstIsRsp) {
+            return 3u;
+        }
     }
     // cmp reg64, reg64 or test reg64, reg64
     if ((b0 == 0x48u || b0 == 0x49u || b0 == 0x4Cu || b0 == 0x4Du) &&
@@ -928,30 +1077,41 @@ bool EmitClzeroTrampolineStub(
     return true;
 }
 
-bool TryDynamicPatchClzeroSite(uintptr_t rip, const uint8_t* code, size_t codeLen) noexcept {
-    if (!HasCmpxchg16b()) {
-        return false;
+template <typename EmitStubFn>
+DynPatchResult TryInstallDynamicTrampolineStub(
+    uintptr_t rip,
+    const uint8_t* expectedCode,
+    size_t patchLen,
+    EmitStubFn&& emitStub) noexcept {
+    if (!HasCmpxchg16b() || !expectedCode || patchLen < 5u || patchLen > 15u) {
+        return DynPatchResult::NotPatched;
     }
-    size_t patchLen = 0u;
-    size_t dispLen = 0u;
-    if (!AnalyzeSafeClzeroPatchSite(code, codeLen, patchLen, dispLen)) {
-        return false;
+    if (g_unpatchableSites.Contains(rip)) {
+        return DynPatchResult::NotPatched;
     }
     const size_t offIn16 = static_cast<size_t>(rip & 15u);
     if (offIn16 + patchLen > 16u) {
-        return false;
+        g_unpatchableSites.Record(rip);
+        return DynPatchResult::NotPatched;
     }
 
     while (g_dynPatchLock.test_and_set(std::memory_order_acquire)) {
         _mm_pause();
     }
 
-    bool patchedNow = false;
+    DynPatchResult result = DynPatchResult::NotPatched;
+    bool permanentFail = false;
     const uintptr_t aligned16 = rip & ~static_cast<uintptr_t>(15u);
     uint8_t curBytes[16]{};
-    if (SafeReadBytesSeh(curBytes, reinterpret_cast<const void*>(aligned16), sizeof(curBytes)) &&
-        std::memcmp(curBytes + offIn16, code, patchLen) == 0) {
+    if (!SafeReadBytesSeh(curBytes, reinterpret_cast<const void*>(aligned16), sizeof(curBytes))) {
+        permanentFail = true;
+    } else if (std::memcmp(curBytes + offIn16, expectedCode, patchLen) != 0) {
+        if (g_dynPatchedSites.Contains(rip)) {
+            result = DynPatchResult::AlreadyPatched;
+        }
+    } else {
         DynamicTrampolinePage* selectedPage = nullptr;
+        void* newlyAllocatedPage = nullptr;
         int32_t fwdRel32 = 0;
 
         for (auto& page : g_dynTrampPages) {
@@ -979,55 +1139,78 @@ bool TryDynamicPatchClzeroSite(uintptr_t rip, const uint8_t* code, size_t codeLe
                     break;
                 }
                 std::memset(allocPage, 0xCC, kDynTrampPageBytes);
-                DWORD oldTrampProt = 0;
-                if (!VirtualProtect(allocPage, kDynTrampPageBytes, PAGE_EXECUTE_READ, &oldTrampProt)) {
-                    VirtualFree(allocPage, 0, MEM_RELEASE);
-                    break;
-                }
-                page.base = allocPage;
-                page.usedOffset = 0u;
-                const uintptr_t candStub = reinterpret_cast<uintptr_t>(page.base);
+                const uintptr_t candStub = reinterpret_cast<uintptr_t>(allocPage);
                 int32_t dummyBack = 0;
                 if (TryComputeRel32(rip + 5u, candStub, fwdRel32) &&
                     TryComputeRel32(candStub + kDynTrampSlotBytes, rip + patchLen, dummyBack)) {
+                    newlyAllocatedPage = allocPage;
                     selectedPage = &page;
+                } else {
+                    VirtualFree(allocPage, 0, MEM_RELEASE);
                 }
                 break;
             }
         }
 
-        if (selectedPage) {
-            auto* const trampBase = static_cast<uint8_t*>(selectedPage->base);
-            const uintptr_t stubAddr = reinterpret_cast<uintptr_t>(trampBase) + selectedPage->usedOffset;
-            const bool useAvx = g_vehUseAvx.load(std::memory_order_relaxed);
+        if (!selectedPage) {
+            permanentFail = true;
+        } else {
+            auto* const trampBase = static_cast<uint8_t*>(
+                newlyAllocatedPage ? newlyAllocatedPage : selectedPage->base);
+            const size_t stubOffset = newlyAllocatedPage ? 0u : selectedPage->usedOffset;
+            const uintptr_t stubAddr = reinterpret_cast<uintptr_t>(trampBase) + stubOffset;
             uint8_t stubBuf[kDynTrampSlotBytes]{};
             std::memset(stubBuf, 0xCC, sizeof(stubBuf));
             size_t stubLen = 0u;
-            if (EmitClzeroTrampolineStub(
-                    stubBuf,
-                    sizeof(stubBuf),
-                    stubAddr,
-                    rip + patchLen,
-                    useAvx,
-                    (dispLen > 0u) ? (code + 3u) : nullptr,
-                    dispLen,
-                    stubLen)) {
-                DWORD oldTrampProt = 0;
-                if (VirtualProtect(selectedPage->base, kDynTrampPageBytes, PAGE_EXECUTE_READWRITE, &oldTrampProt)) {
-                    std::memcpy(trampBase + selectedPage->usedOffset, stubBuf, stubLen);
-                    FlushInstructionCache(GetCurrentProcess(), trampBase + selectedPage->usedOffset, stubLen);
-                    DWORD ignoredTrampProt = 0;
-                    VirtualProtect(selectedPage->base, kDynTrampPageBytes, PAGE_EXECUTE_READ, &ignoredTrampProt);
+            if (!emitStub(stubBuf, sizeof(stubBuf), stubAddr, stubLen)) {
+                if (newlyAllocatedPage) {
+                    VirtualFree(newlyAllocatedPage, 0, MEM_RELEASE);
+                }
+                permanentFail = true;
+            } else {
+                bool trampReady = false;
+                if (newlyAllocatedPage) {
+                    // Newly allocated page is still PAGE_READWRITE: copy the first stub
+                    // before the single transition to PAGE_EXECUTE_READ.
+                    std::memcpy(trampBase, stubBuf, stubLen);
+                    DWORD oldTrampProt = 0;
+                    if (VirtualProtect(newlyAllocatedPage, kDynTrampPageBytes, PAGE_EXECUTE_READ, &oldTrampProt)) {
+                        FlushInstructionCache(GetCurrentProcess(), newlyAllocatedPage, stubLen);
+                        selectedPage->base = newlyAllocatedPage;
+                        selectedPage->usedOffset = 0u;
+                        trampReady = true;
+                    } else {
+                        VirtualFree(newlyAllocatedPage, 0, MEM_RELEASE);
+                    }
+                } else {
+                    DWORD oldTrampProt = 0;
+                    if (VirtualProtect(selectedPage->base, kDynTrampPageBytes, PAGE_EXECUTE_READWRITE, &oldTrampProt)) {
+                        std::memcpy(trampBase + stubOffset, stubBuf, stubLen);
+                        FlushInstructionCache(GetCurrentProcess(), trampBase + stubOffset, stubLen);
+                        DWORD ignoredTrampProt = 0;
+                        VirtualProtect(selectedPage->base, kDynTrampPageBytes, PAGE_EXECUTE_READ, &ignoredTrampProt);
+                        trampReady = true;
+                    }
+                }
 
+                if (!trampReady) {
+                    permanentFail = true;
+                } else {
                     uint8_t patchBuf[16]{};
                     patchBuf[0] = 0xE9u;
                     std::memcpy(patchBuf + 1u, &fwdRel32, 4u);
                     if (patchLen > 5u) {
                         EmitMultiByteNops(patchBuf + 5u, patchLen - 5u);
                     }
-                    if (TryAtomicPatchBytes16Locked(rip, code, patchBuf, patchLen)) {
+                    const AtomicPatchOutcome outcome =
+                        TryAtomicPatchBytes16Locked(rip, expectedCode, patchBuf, patchLen);
+                    if (outcome == AtomicPatchOutcome::PatchedNow) {
                         selectedPage->usedOffset += kDynTrampSlotBytes;
-                        patchedNow = true;
+                        result = DynPatchResult::PatchedNow;
+                    } else if (outcome == AtomicPatchOutcome::AlreadyChanged && g_dynPatchedSites.Contains(rip)) {
+                        result = DynPatchResult::AlreadyPatched;
+                    } else if (outcome == AtomicPatchOutcome::FailedPermanent) {
+                        permanentFail = true;
                     }
                 }
             }
@@ -1035,10 +1218,142 @@ bool TryDynamicPatchClzeroSite(uintptr_t rip, const uint8_t* code, size_t codeLe
     }
 
     g_dynPatchLock.clear(std::memory_order_release);
-    if (patchedNow) {
+    if (permanentFail) {
+        g_unpatchableSites.Record(rip);
+    }
+    return result;
+}
+
+DynPatchResult TryDynamicPatchClzeroSite(uintptr_t rip, const uint8_t* code, size_t codeLen) noexcept {
+    if (!HasCmpxchg16b()) {
+        return DynPatchResult::NotPatched;
+    }
+    if (g_unpatchableSites.Contains(rip)) {
+        return DynPatchResult::NotPatched;
+    }
+    size_t patchLen = 0u;
+    size_t dispLen = 0u;
+    if (!AnalyzeSafeClzeroPatchSite(code, codeLen, patchLen, dispLen)) {
+        g_unpatchableSites.Record(rip);
+        return DynPatchResult::NotPatched;
+    }
+
+    const bool useAvx = g_vehUseAvx.load(std::memory_order_relaxed);
+    const DynPatchResult res = TryInstallDynamicTrampolineStub(
+        rip,
+        code,
+        patchLen,
+        [&](uint8_t* stubBuf, size_t stubCap, uintptr_t stubAddr, size_t& outStubLen) noexcept {
+            return EmitClzeroTrampolineStub(
+                stubBuf,
+                stubCap,
+                stubAddr,
+                rip + patchLen,
+                useAvx,
+                (dispLen > 0u) ? (code + 3u) : nullptr,
+                dispLen,
+                outStubLen);
+        });
+    if (res == DynPatchResult::PatchedNow) {
         g_clzeroDynamicPatchCount.fetch_add(1ULL, std::memory_order_relaxed);
     }
-    return patchedNow;
+    return res;
+}
+
+bool TryDynamicPatchSse4aInsertqImm(
+    uintptr_t rip,
+    const uint8_t* code,
+    size_t insnLen,
+    uint8_t dstIdx,
+    uint8_t srcIdx,
+    uint8_t imm0,
+    uint8_t imm1) noexcept {
+    if (insnLen < 5u || insnLen > 15u) {
+        return false;
+    }
+    // Inserting xmmSrc[len-1:0] back into xmmSrc[len-1:0] at bit 0 is an exact no-op.
+    if (dstIdx == srcIdx && (imm1 & 0x3Fu) == 0u) {
+        uint8_t nopBuf[15]{};
+        EmitMultiByteNops(nopBuf, insnLen);
+        if (TryAtomicPatchBytes16(rip, code, nopBuf, insnLen)) {
+            g_sse4aDynamicPatchCount.fetch_add(1ULL, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
+    const DynPatchResult res = TryInstallDynamicTrampolineStub(
+        rip,
+        code,
+        insnLen,
+        [&](uint8_t* stubBuf, size_t stubCap, uintptr_t stubAddr, size_t& outStubLen) noexcept {
+            return EmitInsertqImmTrampolineStub(
+                stubBuf, stubCap, stubAddr, rip + insnLen, dstIdx, srcIdx, imm0, imm1, outStubLen);
+        });
+    if (res == DynPatchResult::PatchedNow) {
+        g_sse4aDynamicPatchCount.fetch_add(1ULL, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+
+bool TryDynamicPatchSse4aExtrqImm(
+    uintptr_t rip,
+    const uint8_t* code,
+    size_t insnLen,
+    uint8_t dstIdx,
+    uint8_t imm0,
+    uint8_t imm1) noexcept {
+    if (insnLen < 5u || insnLen > 15u) {
+        return false;
+    }
+    const unsigned len = ((imm0 & 0x3Fu) == 0u) ? 64u : (imm0 & 0x3Fu);
+    const unsigned idx = imm1 & 0x3Fu;
+    if (len == 64u && idx == 0u) {
+        uint8_t nopBuf[15]{};
+        EmitMultiByteNops(nopBuf, insnLen);
+        if (TryAtomicPatchBytes16(rip, code, nopBuf, insnLen)) {
+            g_sse4aDynamicPatchCount.fetch_add(1ULL, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
+    const DynPatchResult res = TryInstallDynamicTrampolineStub(
+        rip,
+        code,
+        insnLen,
+        [&](uint8_t* stubBuf, size_t stubCap, uintptr_t stubAddr, size_t& outStubLen) noexcept {
+            return EmitExtrqImmTrampolineStub(
+                stubBuf, stubCap, stubAddr, rip + insnLen, dstIdx, imm0, imm1, outStubLen);
+        });
+    if (res == DynPatchResult::PatchedNow) {
+        g_sse4aDynamicPatchCount.fetch_add(1ULL, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+
+bool TryDynamicPatchRdpidInstruction(
+    uintptr_t rip,
+    const uint8_t* code,
+    size_t insnLen,
+    uint8_t dstReg) noexcept {
+    if (insnLen < 5u || insnLen > 15u || dstReg == 4u || dstReg >= 16u ||
+        !g_vehHasRdtscp.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    const DynPatchResult res = TryInstallDynamicTrampolineStub(
+        rip,
+        code,
+        insnLen,
+        [&](uint8_t* stubBuf, size_t stubCap, uintptr_t stubAddr, size_t& outStubLen) noexcept {
+            return EmitRdpidTrampolineStub(
+                stubBuf, stubCap, stubAddr, rip + insnLen, dstReg, outStubLen);
+        });
+    if (res == DynPatchResult::PatchedNow) {
+        g_rdpidDynamicPatchCount.fetch_add(1ULL, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
 }
 
 uint64_t ReadGpr(const CONTEXT& ctx, uint8_t reg) noexcept {
@@ -1307,6 +1622,7 @@ bool TryEmulateSse4a(
     const uint8_t rmIdx = static_cast<uint8_t>((rexB ? 8u : 0u) | rmField);
 
     const char* opName = nullptr;
+    bool dynPatched = false;
 
     if (op == 0x78u) {
         if (mod != 3u || pos + 2u > codeLen || pos + 2u > 15u) {
@@ -1327,11 +1643,17 @@ bool TryEmulateSse4a(
             auto& dst = context.FltSave.XmmRegisters[regIdx];
             dst.Low = (dst.Low & ~(mask << idx)) | ((srcLow & mask) << idx);
             opName = "INSERTQ_IMM";
+            if (g_activeMode == Mode::Auto) {
+                dynPatched = TryDynamicPatchSse4aInsertqImm(rip, code, pos, regIdx, rmIdx, imm0, imm1);
+            }
         } else if (repPrefix == 0u && has66 && regField == 0u) {
             // EXTRQ xmm1(rm), imm8(len), imm8(idx)
             auto& dst = context.FltSave.XmmRegisters[rmIdx];
             dst.Low = (dst.Low >> idx) & mask;
             opName = "EXTRQ_IMM";
+            if (g_activeMode == Mode::Auto) {
+                dynPatched = TryDynamicPatchSse4aExtrqImm(rip, code, pos, rmIdx, imm0, imm1);
+            }
         } else {
             return false;
         }
@@ -1406,12 +1728,13 @@ bool TryEmulateSse4a(
             ? static_cast<uint64_t>(rip - exeBase)
             : 0ULL;
         EmitDebugLine(
-            "[pc_compat] CPU_COMPAT SSE4A_VEH hit op=%s rva=0x%llX addr=0x%llX len=%zu total=%llu",
+            "[pc_compat] CPU_COMPAT SSE4A_VEH hit op=%s rva=0x%llX addr=0x%llX len=%zu total=%llu dynPatch=%d",
             opName,
             static_cast<unsigned long long>(rva),
             static_cast<unsigned long long>(rip),
             pos,
-            static_cast<unsigned long long>(total));
+            static_cast<unsigned long long>(total),
+            dynPatched ? 1 : 0);
     }
     return true;
 }
@@ -1536,6 +1859,10 @@ bool TryEmulateRdpid(
         procId = static_cast<uint32_t>(GetCurrentProcessorNumber());
     }
     WriteGpr(context, dstReg, static_cast<uint64_t>(procId));
+    bool dynPatched = false;
+    if (g_activeMode == Mode::Auto) {
+        dynPatched = TryDynamicPatchRdpidInstruction(rip, code, pos, dstReg);
+    }
     context.Rip += static_cast<DWORD64>(pos);
 
     const uint64_t total = g_rdpidVehHitCount.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
@@ -1546,12 +1873,13 @@ bool TryEmulateRdpid(
             ? static_cast<uint64_t>(rip - exeBase)
             : 0ULL;
         EmitDebugLine(
-            "[pc_compat] CPU_COMPAT RDPID_VEH hit reg=%u rva=0x%llX addr=0x%llX len=%zu total=%llu",
+            "[pc_compat] CPU_COMPAT RDPID_VEH hit reg=%u rva=0x%llX addr=0x%llX len=%zu total=%llu dynPatch=%d",
             static_cast<unsigned>(dstReg),
             static_cast<unsigned long long>(rva),
             static_cast<unsigned long long>(rip),
             pos,
-            static_cast<unsigned long long>(total));
+            static_cast<unsigned long long>(total),
+            dynPatched ? 1 : 0);
     }
     return true;
 }
@@ -1602,16 +1930,23 @@ LONG CALLBACK ClzeroVectoredHandler(PEXCEPTION_POINTERS info) noexcept {
     } else if (codeLen >= 3u && code[0] == 0x0Fu && code[1] == 0x01u) {
         opPos = 0u;
     } else {
-        bool handled = TryEmulateClwb(*info->ContextRecord, rip, code, codeLen);
+        bool handled = TryEmulateSse4a(*info->ContextRecord, rip, code, codeLen);
+        if (!handled) {
+            handled = TryEmulateClwb(*info->ContextRecord, rip, code, codeLen);
+        }
         if (!handled) {
             handled = TryEmulateRdpid(*info->ContextRecord, rip, code, codeLen);
         }
-        if (!handled) {
-            handled = TryEmulateSse4a(*info->ContextRecord, rip, code, codeLen);
-        }
-        if (!handled && g_dynPatchedSites.Contains(rip) && IsPatchedLeadingSequence(code, codeLen)) {
+        if (!handled && IsPatchedLeadingSequence(code, codeLen)) {
             // Another thread atomically hot-patched this site concurrently; retry execution at RIP.
-            handled = true;
+            // If that thread is still between cmpxchg16b and FlushInstructionCache/VirtualProtect,
+            // spin briefly so the new code is fully published before resuming execution.
+            while (g_dynPatchInFlightAddr.load(std::memory_order_acquire) == rip) {
+                _mm_pause();
+            }
+            if (g_dynPatchedSites.Contains(rip)) {
+                handled = true;
+            }
         }
         SetLastError(savedError);
         return handled ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
@@ -1621,23 +1956,29 @@ LONG CALLBACK ClzeroVectoredHandler(PEXCEPTION_POINTERS info) noexcept {
     const size_t insnLen = opPos + 3u;
 
     if (modrmOp == 0xFCu) {
-        if (!addr32 && g_activeMode == Mode::Auto && TryDynamicPatchClzeroSite(rip, code, codeLen)) {
-            const uint64_t total = g_vehHitCount.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
-            if (RecordSeenAddress(g_seenAddrs, rip)) {
-                const uintptr_t exeBase = g_mainExeBase.load(std::memory_order_relaxed);
-                const uintptr_t exeEnd = g_mainExeEnd.load(std::memory_order_relaxed);
-                const uint64_t rva = (rip >= exeBase && rip < exeEnd)
-                    ? static_cast<uint64_t>(rip - exeBase)
-                    : 0ULL;
-                EmitDebugLine(
-                    "[pc_compat] CPU_COMPAT CLZERO_VEH hit rva=0x%llX addr=0x%llX total=%llu dynPatch=1",
-                    static_cast<unsigned long long>(rva),
-                    static_cast<unsigned long long>(rip),
-                    static_cast<unsigned long long>(total));
+        if (!addr32 && g_activeMode == Mode::Auto) {
+            const DynPatchResult patchRes = TryDynamicPatchClzeroSite(rip, code, codeLen);
+            if (patchRes == DynPatchResult::PatchedNow || patchRes == DynPatchResult::AlreadyPatched) {
+                if (patchRes == DynPatchResult::PatchedNow) {
+                    const uint64_t total = g_vehHitCount.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+                    if (RecordSeenAddress(g_seenAddrs, rip)) {
+                        const uintptr_t exeBase = g_mainExeBase.load(std::memory_order_relaxed);
+                        const uintptr_t exeEnd = g_mainExeEnd.load(std::memory_order_relaxed);
+                        const uint64_t rva = (rip >= exeBase && rip < exeEnd)
+                            ? static_cast<uint64_t>(rip - exeBase)
+                            : 0ULL;
+                        EmitDebugLine(
+                            "[pc_compat] CPU_COMPAT CLZERO_VEH hit rva=0x%llX addr=0x%llX total=%llu dynPatch=1",
+                            static_cast<unsigned long long>(rva),
+                            static_cast<unsigned long long>(rip),
+                            static_cast<unsigned long long>(total));
+                    }
+                }
+                // Leave RIP unchanged so the faulting thread immediately executes the patched trampoline
+                // (including the displaced loop instruction, avoiding advancing RIP into the middle of E9 rel32).
+                SetLastError(savedError);
+                return EXCEPTION_CONTINUE_EXECUTION;
             }
-            // Leave RIP unchanged so the faulting thread immediately executes the patched trampoline.
-            SetLastError(savedError);
-            return EXCEPTION_CONTINUE_EXECUTION;
         }
 
         const uintptr_t rawRax = addr32
@@ -1945,13 +2286,45 @@ bool EmitInsertqImmTrampolineStub(
     }
     const unsigned idx = imm1 & 0x3Fu;
 
-    // Fast path for byte-aligned 8-bit INSERTQ on SSE4.1+ CPUs:
+    auto emitJumpBack = [&]() noexcept -> bool {
+        int32_t backRel32 = 0;
+        if (!TryComputeRel32(stubRuntimeAddr + p + 5u, returnAddr, backRel32)) {
+            return false;
+        }
+        emit(0xE9u);
+        emit32(static_cast<uint32_t>(backRel32));
+        if (p > stubCap) {
+            return false;
+        }
+        outStubLen = p;
+        return true;
+    };
+
+    // Fast path 0: self-insert at bit 0 is an exact no-op.
+    if (dstIdx == srcIdx && idx == 0u) {
+        return emitJumpBack();
+    }
+
+    // Fast path 1: full 64-bit low-lane copy (len==64, idx==0) via register MOVSD.
+    // Preserves xmmDst[127:64], ymmDst[255:128], RFLAGS, and all GPRs with zero stack traffic.
+    if (len == 64u && idx == 0u) {
+        emit(0xF2u);
+        const uint8_t rex = static_cast<uint8_t>((dstIdx >= 8u ? 0x04u : 0u) | (srcIdx >= 8u ? 0x01u : 0u));
+        if (rex != 0u) {
+            emit(static_cast<uint8_t>(0x40u | rex));
+        }
+        emit(0x0Fu);
+        emit(0x10u);
+        emit(static_cast<uint8_t>(0xC0u | ((dstIdx & 7u) << 3u) | (srcIdx & 7u)));
+        return emitJumpBack();
+    }
+
+    // Fast path 2: byte-aligned 8-bit INSERTQ on SSE4.1+ CPUs:
     //   push rax
     //   pextrb eax, xmmSrc, 0       (does not touch RFLAGS or YMM upper)
     //   pinsrb xmmDst, eax, idx/8   (preserves other 15 XMM bytes & YMM[255:128], no RFLAGS)
     //   pop rax
     //   jmp returnAddr
-    // Eliminates pushfq/popfq, push/pop rcx, 16B stack scratch, and store-to-load stalls.
     if (len == 8u && (idx & 7u) == 0u && HasSse41()) {
         const uint8_t byteIdx = static_cast<uint8_t>(idx >> 3u);
         emit(0x50u); // push rax
@@ -1976,50 +2349,94 @@ bool EmitInsertqImmTrampolineStub(
         emit(static_cast<uint8_t>(0xC0u | ((dstIdx & 7u) << 3u)));
         emit(byteIdx);
         emit(0x58u); // pop rax
-
-        int32_t backRel32 = 0;
-        if (!TryComputeRel32(stubRuntimeAddr + p + 5u, returnAddr, backRel32)) {
-            return false;
-        }
-        emit(0xE9u);
-        emit32(static_cast<uint32_t>(backRel32));
-        if (p > stubCap) {
-            return false;
-        }
-        outStubLen = p;
-        return true;
+        return emitJumpBack();
     }
 
-    // Save RFLAGS and scratch GPRs; allocate 16-byte stack scratch (Win64 has no red zone).
+    // Fast path 3: word-aligned 16-bit INSERTQ on baseline SSE2 (all x64 CPUs):
+    //   push rax
+    //   pextrw eax, xmmSrc, 0       (66 [REX.B] 0F C5 ModRM 00)
+    //   pinsrw xmmDst, eax, idx/16  (66 [REX.R] 0F C4 ModRM imm8)
+    //   pop rax
+    //   jmp returnAddr
+    // Covers 11 of 19 GTA VI INSERTQ sites without pushfq/popfq or stack scratch.
+    if (len == 16u && (idx & 15u) == 0u) {
+        const uint8_t wordIdx = static_cast<uint8_t>(idx >> 4u);
+        emit(0x50u); // push rax
+        // pextrw eax, xmmSrc, 0 (ModRM.reg=eax(0), ModRM.rm=xmmSrc)
+        emit(0x66u);
+        if (srcIdx >= 8u) {
+            emit(0x41u);
+        }
+        emit(0x0Fu);
+        emit(0xC5u);
+        emit(static_cast<uint8_t>(0xC0u | (srcIdx & 7u)));
+        emit(0x00u);
+        // pinsrw xmmDst, eax, wordIdx (ModRM.reg=xmmDst, ModRM.rm=eax(0))
+        emit(0x66u);
+        if (dstIdx >= 8u) {
+            emit(0x44u);
+        }
+        emit(0x0Fu);
+        emit(0xC4u);
+        emit(static_cast<uint8_t>(0xC0u | ((dstIdx & 7u) << 3u)));
+        emit(wordIdx);
+        emit(0x58u); // pop rax
+        return emitJumpBack();
+    }
+
+    // Fast path 4: dword-aligned 32-bit INSERTQ on SSE4.1+ CPUs:
+    //   push rax
+    //   movd   eax, xmmSrc          (66 [REX.R] 0F 7E ModRM)
+    //   pinsrd xmmDst, eax, idx/32  (66 [REX.R] 0F 3A 22 ModRM imm8)
+    //   pop rax
+    //   jmp returnAddr
+    if (len == 32u && (idx & 31u) == 0u && HasSse41()) {
+        const uint8_t dwordIdx = static_cast<uint8_t>(idx >> 5u);
+        emit(0x50u); // push rax
+        emit(0x66u);
+        if (srcIdx >= 8u) {
+            emit(0x44u);
+        }
+        emit(0x0Fu);
+        emit(0x7Eu);
+        emit(static_cast<uint8_t>(0xC0u | ((srcIdx & 7u) << 3u)));
+        emit(0x66u);
+        if (dstIdx >= 8u) {
+            emit(0x44u);
+        }
+        emit(0x0Fu);
+        emit(0x3Au);
+        emit(0x22u);
+        emit(static_cast<uint8_t>(0xC0u | ((dstIdx & 7u) << 3u)));
+        emit(dwordIdx);
+        emit(0x58u); // pop rax
+        return emitJumpBack();
+    }
+
+    // General bitfield path: transfer XMM low qwords directly into RAX/RCX via SSE2 MOVQ
+    // (eliminating stack spills and store-to-load stalls), and write back via SSE4.1 PINSRQ
+    // (preserving xmmDst[127:64] and ymmDst[255:128]) with 8B MOVLPD fallback for pre-SSE4.1.
     emit(0x9Cu);                         // pushfq
     emit(0x50u);                         // push rax
     emit(0x51u);                         // push rcx
-    emit(0x48u); emit(0x83u); emit(0xECu); emit(0x10u); // sub rsp, 16
 
-    // movsd qword ptr [rsp], xmmDst
-    emit(0xF2u);
-    if (dstIdx >= 8u) {
-        emit(0x44u);
-    }
+    // movq rax, xmmDst (66 REX.W[+R] 0F 7E ModRM)
+    emit(0x66u);
+    emit(static_cast<uint8_t>(0x48u | (dstIdx >= 8u ? 0x04u : 0u)));
     emit(0x0Fu);
-    emit(0x11u);
-    emit(static_cast<uint8_t>(0x04u | ((dstIdx & 7u) << 3u)));
-    emit(0x24u);
+    emit(0x7Eu);
+    emit(static_cast<uint8_t>(0xC0u | ((dstIdx & 7u) << 3u) | 0u));
 
-    // movsd qword ptr [rsp+8], xmmSrc (INSERTQ's REX.B becomes REX.R for the MOVSD store).
-    emit(0xF2u);
-    if (srcIdx >= 8u) {
-        emit(0x44u);
+    if (srcIdx == dstIdx) {
+        emit(0x48u); emit(0x89u); emit(0xC1u); // mov rcx, rax
+    } else {
+        // movq rcx, xmmSrc (66 REX.W[+R] 0F 7E ModRM)
+        emit(0x66u);
+        emit(static_cast<uint8_t>(0x48u | (srcIdx >= 8u ? 0x04u : 0u)));
+        emit(0x0Fu);
+        emit(0x7Eu);
+        emit(static_cast<uint8_t>(0xC0u | ((srcIdx & 7u) << 3u) | 1u));
     }
-    emit(0x0Fu);
-    emit(0x11u);
-    emit(static_cast<uint8_t>(0x44u | ((srcIdx & 7u) << 3u)));
-    emit(0x24u);
-    emit(0x08u);
-
-    // mov rax, qword ptr [rsp]; mov rcx, qword ptr [rsp+8]
-    emit(0x48u); emit(0x8Bu); emit(0x04u); emit(0x24u);
-    emit(0x48u); emit(0x8Bu); emit(0x4Cu); emit(0x24u); emit(0x08u);
 
     const unsigned clearLen = (idx + len <= 64u) ? len : (64u - idx);
 
@@ -2060,24 +2477,180 @@ bool EmitInsertqImmTrampolineStub(
         emit(0x48u); emit(0x09u); emit(0xC8u); // or rax, rcx
     }
 
-    // mov qword ptr [rsp], rax
-    emit(0x48u); emit(0x89u); emit(0x04u); emit(0x24u);
-
-    // movlpd xmmDst, qword ptr [rsp] -> preserves xmmDst[127:64] and ymmDst[255:128]!
-    emit(0x66u);
-    if (dstIdx >= 8u) {
-        emit(0x44u);
+    if (HasSse41()) {
+        // pinsrq xmmDst, rax, 0 -> writes xmmDst[63:0], preserves xmmDst[127:64] & ymmDst[255:128]
+        emit(0x66u);
+        emit(static_cast<uint8_t>(0x48u | (dstIdx >= 8u ? 0x04u : 0u)));
+        emit(0x0Fu);
+        emit(0x3Au);
+        emit(0x22u);
+        emit(static_cast<uint8_t>(0xC0u | ((dstIdx & 7u) << 3u) | 0u));
+        emit(0x00u);
+    } else {
+        emit(0x50u); // push rax
+        // movlpd xmmDst, qword ptr [rsp] -> preserves xmmDst[127:64] & ymmDst[255:128]
+        emit(0x66u);
+        if (dstIdx >= 8u) {
+            emit(0x44u);
+        }
+        emit(0x0Fu);
+        emit(0x12u);
+        emit(static_cast<uint8_t>(0x04u | ((dstIdx & 7u) << 3u)));
+        emit(0x24u);
+        emit(0x48u); emit(0x83u); emit(0xC4u); emit(0x08u); // add rsp, 8
     }
-    emit(0x0Fu);
-    emit(0x12u);
-    emit(static_cast<uint8_t>(0x04u | ((dstIdx & 7u) << 3u)));
-    emit(0x24u);
 
-    // Restore stack, GPRs, RFLAGS, and jump back to site + insnLen.
-    emit(0x48u); emit(0x83u); emit(0xC4u); emit(0x10u); // add rsp, 16
+    // Restore GPRs, RFLAGS, and jump back to site + insnLen.
     emit(0x59u);                         // pop rcx
     emit(0x58u);                         // pop rax
     emit(0x9Du);                         // popfq
+
+    return emitJumpBack();
+}
+
+bool EmitExtrqImmTrampolineStub(
+    uint8_t* stubDst,
+    size_t stubCap,
+    uintptr_t stubRuntimeAddr,
+    uintptr_t returnAddr,
+    uint8_t dstIdx,
+    uint8_t imm0,
+    uint8_t imm1,
+    size_t& outStubLen) noexcept {
+    outStubLen = 0u;
+    if (!stubDst || stubCap < kDynTrampSlotBytes || dstIdx >= 16u) {
+        return false;
+    }
+
+    size_t p = 0u;
+    auto emit = [&](uint8_t b) { stubDst[p++] = b; };
+    auto emit32 = [&](uint32_t v) {
+        std::memcpy(stubDst + p, &v, 4u);
+        p += 4u;
+    };
+
+    unsigned len = imm0 & 0x3Fu;
+    if (len == 0u) {
+        len = 64u;
+    }
+    const unsigned idx = imm1 & 0x3Fu;
+
+    emit(0x9Cu); // pushfq
+    emit(0x50u); // push rax
+
+    // movq rax, xmmDst (66 REX.W[+R] 0F 7E ModRM)
+    emit(0x66u);
+    emit(static_cast<uint8_t>(0x48u | (dstIdx >= 8u ? 0x04u : 0u)));
+    emit(0x0Fu);
+    emit(0x7Eu);
+    emit(static_cast<uint8_t>(0xC0u | ((dstIdx & 7u) << 3u) | 0u));
+
+    if (idx != 0u) {
+        emit(0x48u); emit(0xC1u); emit(0xE8u); emit(static_cast<uint8_t>(idx)); // shr rax, idx
+    }
+    if (len <= 31u) {
+        const uint32_t mask32 = static_cast<uint32_t>((1ULL << len) - 1ULL);
+        emit(0x25u); emit32(mask32); // and eax, imm32 (zero-extends to rax)
+    } else if (len == 32u) {
+        emit(0x89u); emit(0xC0u); // mov eax, eax (zero-extends to rax)
+    } else if (len < 64u) {
+        const uint8_t shift = static_cast<uint8_t>(64u - len);
+        emit(0x48u); emit(0xC1u); emit(0xE0u); emit(shift); // shl rax, 64-len
+        emit(0x48u); emit(0xC1u); emit(0xE8u); emit(shift); // shr rax, 64-len
+    }
+
+    if (HasSse41()) {
+        // pinsrq xmmDst, rax, 0 -> preserves xmmDst[127:64] & ymmDst[255:128]
+        emit(0x66u);
+        emit(static_cast<uint8_t>(0x48u | (dstIdx >= 8u ? 0x04u : 0u)));
+        emit(0x0Fu);
+        emit(0x3Au);
+        emit(0x22u);
+        emit(static_cast<uint8_t>(0xC0u | ((dstIdx & 7u) << 3u) | 0u));
+        emit(0x00u);
+    } else {
+        emit(0x50u); // push rax
+        emit(0x66u);
+        if (dstIdx >= 8u) {
+            emit(0x44u);
+        }
+        emit(0x0Fu);
+        emit(0x12u);
+        emit(static_cast<uint8_t>(0x04u | ((dstIdx & 7u) << 3u)));
+        emit(0x24u);
+        emit(0x48u); emit(0x83u); emit(0xC4u); emit(0x08u); // add rsp, 8
+    }
+
+    emit(0x58u); // pop rax
+    emit(0x9Du); // popfq
+
+    int32_t backRel32 = 0;
+    if (!TryComputeRel32(stubRuntimeAddr + p + 5u, returnAddr, backRel32)) {
+        return false;
+    }
+    emit(0xE9u);
+    emit32(static_cast<uint32_t>(backRel32));
+    if (p > stubCap) {
+        return false;
+    }
+    outStubLen = p;
+    return true;
+}
+
+bool EmitRdpidTrampolineStub(
+    uint8_t* stubDst,
+    size_t stubCap,
+    uintptr_t stubRuntimeAddr,
+    uintptr_t returnAddr,
+    uint8_t dstReg,
+    size_t& outStubLen) noexcept {
+    outStubLen = 0u;
+    if (!stubDst || stubCap < kDynTrampSlotBytes || dstReg >= 16u || dstReg == 4u) {
+        return false;
+    }
+
+    size_t p = 0u;
+    auto emit = [&](uint8_t b) { stubDst[p++] = b; };
+    auto emit32 = [&](uint32_t v) {
+        std::memcpy(stubDst + p, &v, 4u);
+        p += 4u;
+    };
+
+    // rdtscp writes TSC into EDX:EAX and zero-extended IA32_TSC_AUX into RCX without touching RFLAGS.
+    if (dstReg == 1u) {
+        emit(0x50u); // push rax
+        emit(0x52u); // push rdx
+        emit(0x0Fu); emit(0x01u); emit(0xF9u); // rdtscp
+        emit(0x5Au); // pop rdx
+        emit(0x58u); // pop rax
+    } else if (dstReg == 0u) {
+        emit(0x52u); // push rdx
+        emit(0x51u); // push rcx
+        emit(0x0Fu); emit(0x01u); emit(0xF9u); // rdtscp
+        emit(0x89u); emit(0xC8u); // mov eax, ecx (zero-extends to rax)
+        emit(0x59u); // pop rcx
+        emit(0x5Au); // pop rdx
+    } else if (dstReg == 2u) {
+        emit(0x50u); // push rax
+        emit(0x51u); // push rcx
+        emit(0x0Fu); emit(0x01u); emit(0xF9u); // rdtscp
+        emit(0x89u); emit(0xCAu); // mov edx, ecx (zero-extends to rdx)
+        emit(0x59u); // pop rcx
+        emit(0x58u); // pop rax
+    } else {
+        emit(0x50u); // push rax
+        emit(0x52u); // push rdx
+        emit(0x51u); // push rcx
+        emit(0x0Fu); emit(0x01u); emit(0xF9u); // rdtscp
+        if (dstReg >= 8u) {
+            emit(0x41u); // REX.B
+        }
+        emit(0x89u);
+        emit(static_cast<uint8_t>(0xC8u | (dstReg & 7u))); // mov rDst32, ecx (zero-extends to rDst64)
+        emit(0x59u); // pop rcx
+        emit(0x5Au); // pop rdx
+        emit(0x58u); // pop rax
+    }
 
     int32_t backRel32 = 0;
     if (!TryComputeRel32(stubRuntimeAddr + p + 5u, returnAddr, backRel32)) {
@@ -2652,6 +3225,11 @@ void Initialize() noexcept {
     g_clzeroDynamicPatchCount.store(0ULL, std::memory_order_relaxed);
     g_clwbDynamicPatchCount.store(0ULL, std::memory_order_relaxed);
     g_rdpruDynamicPatchCount.store(0ULL, std::memory_order_relaxed);
+    g_sse4aDynamicPatchCount.store(0ULL, std::memory_order_relaxed);
+    g_rdpidDynamicPatchCount.store(0ULL, std::memory_order_relaxed);
+    g_dynPatchInFlightAddr.store(0u, std::memory_order_release);
+    g_dynPatchedSites.Reset();
+    g_unpatchableSites.Reset();
     InvalidateThreadWritableCache();
 
     if (g_activeMode == Mode::Off) {
@@ -2731,6 +3309,9 @@ void Shutdown() noexcept {
     g_sse4aHotPatchSites = 0;
     g_mainExeBase.store(0u, std::memory_order_release);
     g_mainExeEnd.store(0u, std::memory_order_release);
+    g_dynPatchInFlightAddr.store(0u, std::memory_order_release);
+    g_dynPatchedSites.Reset();
+    g_unpatchableSites.Reset();
     SetLastError(savedError);
 }
 
@@ -2756,6 +3337,8 @@ RuntimeStatus GetRuntimeStatus() noexcept {
     status.rdpruVehHitCount = g_rdpruVehHitCount.load(std::memory_order_relaxed);
     status.rdpruDynamicPatchCount = g_rdpruDynamicPatchCount.load(std::memory_order_relaxed);
     status.rdpidVehHitCount = g_rdpidVehHitCount.load(std::memory_order_relaxed);
+    status.sse4aDynamicPatchCount = g_sse4aDynamicPatchCount.load(std::memory_order_relaxed);
+    status.rdpidDynamicPatchCount = g_rdpidDynamicPatchCount.load(std::memory_order_relaxed);
     return status;
 }
 

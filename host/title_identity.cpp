@@ -50,6 +50,7 @@ DWORD WINAPI TitleFileA(HMODULE module, LPSTR buffer, DWORD capacity)
         SetLastError(ERROR_INSUFFICIENT_BUFFER);
         return capacity;
     }
+    SetLastError(ERROR_SUCCESS);
     return static_cast<DWORD>(count);
 }
 LPWSTR WINAPI TitleCommandW() { return state->commandW.data(); }

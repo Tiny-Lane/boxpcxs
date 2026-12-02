@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <array>
 #include <cstdint>
 #include <cstddef>
 #include <filesystem>
@@ -31,10 +32,53 @@ struct PeImage {
     DeferredTls deferredTls{};
 };
 
+// Single file-offset mutation required to transform a native EXE into its
+// DLL-shaped hosted derivative without copying the entire image in memory.
+struct PreparedPatch {
+    size_t offset = 0;
+    size_t size = 0;
+    std::array<uint8_t, sizeof(IMAGE_NT_HEADERS64)> bytes{};
+};
+
+struct PreparedPlan {
+    std::array<PreparedPatch, 3> patches{};
+    size_t count = 0;
+};
+
+// RAII read-only memory-mapped PE file (zero heap copy for large titles).
+class MappedPeFile {
+public:
+    MappedPeFile() noexcept = default;
+    ~MappedPeFile() noexcept { Close(); }
+    MappedPeFile(const MappedPeFile&) = delete;
+    MappedPeFile& operator=(const MappedPeFile&) = delete;
+
+    HRESULT Open(const std::filesystem::path& path) noexcept;
+    void Close() noexcept;
+    [[nodiscard]] std::span<const uint8_t> Bytes() const noexcept { return {view_, size_}; }
+
+private:
+    HANDLE file_ = INVALID_HANDLE_VALUE;
+    HANDLE mapping_ = nullptr;
+    const uint8_t* view_ = nullptr;
+    size_t size_ = 0;
+};
+
 // Read a file-backed PE without mapping executable pages or running code.
 HRESULT InspectPe(std::span<const uint8_t> bytes, PeImage& image) noexcept;
 HRESULT ReadPe(const std::filesystem::path& path, std::vector<uint8_t>& bytes,
                PeImage& image) noexcept;
+
+// Compute the exact sorted, disjoint file mutations needed to prepare an EXE
+// without allocating or mutating a full in-memory copy.
+HRESULT PlanPreparedExecutable(std::span<const uint8_t> bytes, PeImage& original,
+                               PreparedPlan& plan) noexcept;
+
+// Verify byte-for-byte that 'prepared' is the exact checked derivative of
+// 'original' without copying either image into heap vectors.
+HRESULT ValidatePreparedExecutable(std::span<const uint8_t> original,
+                                   std::span<const uint8_t> prepared,
+                                   PeImage& outOriginal) noexcept;
 
 // Prepare a disposable copy; defer the first TLS callback pointer until
 // title-local TLS access is bound. Windows owns import binding, relocation,

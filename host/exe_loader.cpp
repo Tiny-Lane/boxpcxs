@@ -18,8 +18,21 @@ struct Handle {
 struct PreparedFile {
     std::filesystem::path path;
     ~PreparedFile() {
-        if (!path.empty() && !DeleteFileW(path.c_str()))
-            std::fwprintf(stderr, L"Unable to remove prepared image: %ls\n", path.c_str());
+        if (path.empty()) return;
+        // Retry briefly on transient post-exit image-unmap or AV scan locks.
+        constexpr DWORD kRetryDelaysMs[] = {10, 20, 30, 50, 50, 50, 100, 100, 100};
+        if (DeleteFileW(path.c_str())) return;
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND) return;
+        for (const DWORD delay : kRetryDelaysMs) {
+            if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION) break;
+            Sleep(delay);
+            if (DeleteFileW(path.c_str())) return;
+            err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND) return;
+        }
+        std::fwprintf(stderr, L"Unable to remove prepared image: %ls (error=%lu)\n",
+                      path.c_str(), static_cast<unsigned long>(err));
     }
 };
 
@@ -61,14 +74,16 @@ DWORD TitleMapping::QueryPath(wchar_t* buffer, DWORD capacity) const noexcept
         return capacity;
     }
     std::wmemcpy(buffer, originalPath.c_str(), originalPath.size() + 1u);
+    SetLastError(ERROR_SUCCESS);
     return static_cast<DWORD>(originalPath.size());
 }
 
 int InspectImage(const std::filesystem::path& path)
 {
-    std::vector<uint8_t> bytes;
+    MappedPeFile mapped;
     PeImage image{};
-    const HRESULT hr = ReadPe(path, bytes, image);
+    HRESULT hr = mapped.Open(path);
+    if (SUCCEEDED(hr)) hr = InspectPe(mapped.Bytes(), image);
     if (FAILED(hr)) return ReportFailure(L"PE inspection", hr);
     std::printf("PE64 kind=%s entry=0x%08x image=%u sections=%u imports=%u tls=%u "
                 "unwind=%u relocatable=%u signed=%u managed=%u\n",
@@ -86,24 +101,50 @@ int PrepareExecutableFile(const std::filesystem::path& source, const std::filesy
     if (std::filesystem::absolute(source).parent_path() !=
         std::filesystem::absolute(destination).parent_path())
         return ReportFailure(L"Prepared image directory", E_INVALIDARG);
-    std::vector<uint8_t> bytes;
+    MappedPeFile mapped;
     PeImage image{};
-    HRESULT hr = ReadPe(source, bytes, image);
-    if (SUCCEEDED(hr)) hr = PrepareExecutable(bytes, image);
+    PreparedPlan plan{};
+    HRESULT hr = mapped.Open(source);
+    if (SUCCEEDED(hr)) hr = PlanPreparedExecutable(mapped.Bytes(), image, plan);
     if (FAILED(hr)) return ReportFailure(L"Prepare native EXE", hr);
+    const auto bytes = mapped.Bytes();
     PreparedFile rollback{};
     {
         Handle file{CreateFileW(destination.c_str(), GENERIC_WRITE, 0, nullptr,
-                               CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, nullptr)};
+                               CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
         if (file.value == INVALID_HANDLE_VALUE) return ReportFailure(L"Create prepared image", Win32Failure());
         rollback.path = destination;
-        size_t offset = 0;
-        while (offset < bytes.size()) {
-            const auto chunk = static_cast<DWORD>((std::min)(bytes.size() - offset, size_t{1 << 20}));
-            DWORD written = 0;
-            if (!WriteFile(file.value, bytes.data() + offset, chunk, &written, nullptr) ||
-                written != chunk) return ReportFailure(L"Write prepared image", Win32Failure());
-            offset += written;
+        // Pre-size the file to let NTFS allocate a contiguous extent before streaming writes.
+        LARGE_INTEGER targetSize{};
+        targetSize.QuadPart = static_cast<LONGLONG>(bytes.size());
+        if (SetFilePointerEx(file.value, targetSize, nullptr, FILE_BEGIN) &&
+            SetEndOfFile(file.value)) {
+            LARGE_INTEGER zero{};
+            if (!SetFilePointerEx(file.value, zero, nullptr, FILE_BEGIN))
+                return ReportFailure(L"Seek prepared image", Win32Failure());
+        }
+        const auto writeSpan = [&](const uint8_t* ptr, size_t length) -> bool {
+            size_t writtenTotal = 0;
+            while (writtenTotal < length) {
+                const auto chunk = static_cast<DWORD>((std::min)(length - writtenTotal, size_t{4u << 20}));
+                DWORD written = 0;
+                if (!WriteFile(file.value, ptr + writtenTotal, chunk, &written, nullptr) ||
+                    written != chunk) return false;
+                writtenTotal += written;
+            }
+            return true;
+        };
+        size_t cursor = 0;
+        for (size_t i = 0; i < plan.count; ++i) {
+            const auto& p = plan.patches[i];
+            if (p.offset > cursor && !writeSpan(bytes.data() + cursor, p.offset - cursor))
+                return ReportFailure(L"Write prepared image", Win32Failure());
+            if (!writeSpan(p.bytes.data(), p.size))
+                return ReportFailure(L"Write prepared image", Win32Failure());
+            cursor = p.offset + p.size;
+        }
+        if (cursor < bytes.size() && !writeSpan(bytes.data() + cursor, bytes.size() - cursor)) {
+            return ReportFailure(L"Write prepared image", Win32Failure());
         }
     }
     rollback.path.clear(); // Ownership transferred to the caller.
@@ -113,12 +154,25 @@ int PrepareExecutableFile(const std::filesystem::path& source, const std::filesy
 int LaunchExecutable(const std::filesystem::path& path)
 {
     const auto source = std::filesystem::absolute(path);
-    // Use a fresh OS-generated filename; CREATE_NEW below still rejects a
-    // competing creator rather than truncating it.
-    wchar_t temporary[MAX_PATH]{};
-    if (!GetTempFileNameW(source.parent_path().c_str(), L"bpx", 0, temporary))
-        return ReportFailure(L"Create prepared image name", Win32Failure());
-    if (!DeleteFileW(temporary)) return ReportFailure(L"Release temporary name", Win32Failure());
+    // Generate a unique bpx-*.tmp filename beside the source without the MAX_PATH
+    // limit or create+delete+recreate round-trip of GetTempFileNameW.
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+    const DWORD pid = GetCurrentProcessId();
+    std::filesystem::path temporary;
+    for (unsigned attempt = 0; attempt < 16u; ++attempt) {
+        wchar_t name[64]{};
+        std::swprintf(name, std::size(name), L"bpx-%lx-%llx-%u.tmp",
+                      static_cast<unsigned long>(pid),
+                      static_cast<unsigned long long>(qpc.QuadPart), attempt);
+        const auto candidate = source.parent_path() / name;
+        if (GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            temporary = candidate;
+            break;
+        }
+    }
+    if (temporary.empty())
+        return ReportFailure(L"Create prepared image name", HRESULT_FROM_WIN32(ERROR_FILE_EXISTS));
     if (const int status = PrepareExecutableFile(source, temporary)) return status;
     PreparedFile prepared{temporary};
 
@@ -148,16 +202,17 @@ int RunPreparedExecutable(TitleMapping& mapping, const std::filesystem::path& or
                           const std::filesystem::path& prepared)
 {
     // Validate that the derivative is exactly the checked loader preparation
-    // of the original image, including deferred TLS metadata.
-    std::vector<uint8_t> expected, actual;
-    PeImage image{}, derived{};
-    HRESULT hr = ReadPe(original, expected, image);
-    if (SUCCEEDED(hr)) hr = PrepareExecutable(expected, image);
-    if (SUCCEEDED(hr)) hr = ReadPe(prepared, actual, derived);
-    if (FAILED(hr) || expected != actual || !derived.dll || derived.entryRva != 0)
-        return ReportFailure(L"Validate prepared image", FAILED(hr) ? hr : E_INVALIDARG);
-    std::vector<uint8_t>().swap(expected);
-    std::vector<uint8_t>().swap(actual);
+    // of the original image via read-only memory mappings (zero 2x image heap copy).
+    PeImage image{};
+    HRESULT hr = S_OK;
+    {
+        MappedPeFile origFile, prepFile;
+        hr = origFile.Open(original);
+        if (SUCCEEDED(hr)) hr = prepFile.Open(prepared);
+        if (SUCCEEDED(hr)) hr = ValidatePreparedExecutable(origFile.Bytes(), prepFile.Bytes(), image);
+        if (FAILED(hr))
+            return ReportFailure(L"Validate prepared image", hr);
+    }
     std::puts("HOST_TITLE_LOAD_BEGIN"); std::fflush(stdout);
     const auto loaded = mapping.Load(prepared, original);
     if (!loaded) return ReportFailure(L"Load prepared image", Win32Failure());

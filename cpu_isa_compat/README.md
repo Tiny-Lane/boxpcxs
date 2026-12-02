@@ -11,14 +11,14 @@ Standalone static library (`cpu_isa_compat.lib`) providing in-process CPU ISA co
   - **Plan 1 (Generic Byte-Site Hot-Patch)**: Exposes `PatchByteSitesInPlace` / `TryInstallByteSitesPatchInModule` for SHA-256-verified in-memory site patching supplied by an optional title-hooks DLL.
   - **Plan 2 (In-Process VEH + First-Exception Dynamic Hot-Patch)**: Emulates `MONITORX` (NOP) and `MWAITX` (yield/pause) on `EXCEPTION_ILLEGAL_INSTRUCTION`, and atomically hot-patches unlisted 3-byte or `67`-prefixed 4-byte sites in place via `cmpxchg16b`.
 - **AMD `SSE4a` (`INSERTQ`, `EXTRQ`, `MOVNTSS`, `MOVNTSD`)**:
-  - **Plan 1 (Generic Trampoline Hot-Patch)**: Exposes `TryInstallSse4aInsertqSitesInModule` to redirect title-supplied `INSERTQ` call sites to an executable trampoline page when the host CPU lacks `CPUID 0x80000001 ECX[6]`.
-  - **Plan 2 (In-Process VEH Fallback)**: Decodes and emulates `EXTRQ`, `INSERTQ`, `MOVNTSS`, and `MOVNTSD` directly from the exception context on `EXCEPTION_ILLEGAL_INSTRUCTION`.
+  - **Plan 1 (Generic Trampoline Hot-Patch)**: Exposes `TryInstallSse4aInsertqSitesInModule` to redirect title-supplied `INSERTQ` call sites to an executable trampoline page when the host CPU lacks `CPUID 0x80000001 ECX[6]`, using dedicated zero-flag/zero-spill fast-path stubs for 8-bit (`PEXTRB`/`PINSRB`), 16-bit (`PEXTRW`/`PINSRW`), 32-bit (`MOVD`/`PINSRD`), and 64-bit (`MOVSD`) aligned insertions plus register-direct `MOVQ`/`PINSRQ` for general bitfields.
+  - **Plan 2 (In-Process VEH + First-Exception Dynamic Hot-Patch)**: Decodes and emulates `EXTRQ`, `INSERTQ`, `MOVNTSS`, and `MOVNTSD` directly from the exception context on `EXCEPTION_ILLEGAL_INSTRUCTION`, and atomically hot-patches eligible `INSERTQ`/`EXTRQ` immediate sites on first fault in `Mode::Auto`.
 - **`CLWB` (`66 0F AE /6`)**:
   - **VEH NOP + First-Exception Dynamic Hot-Patch**: Decodes ModRM/SIB/displacement instruction length, atomically replaces eligible sites in place with equivalent multi-byte NOPs via `cmpxchg16b`, and advances `RIP += insnLen`.
 - **`RDPRU` (`0F 01 FD`)**:
   - **VEH Emulation + Dynamic Patch**: Emulates MPERF/APERF (`ECX == 0 || ECX == 1`) via `RDTSC` into `EDX:EAX` (returning `0` for unsupported IDs), and atomically replaces eligible MPERF/APERF sites with `rdtsc; nop` (`0F 31 90`) in `Mode::Auto`.
 - **`RDPID` (`F3 0F C7 /7`)**:
-  - **VEH Emulation**: Decodes destination GPR (including `REX.B` for `r8..r15`) and populates it with zero-extended `IA32_TSC_AUX` via `__rdtscp` (or `GetCurrentProcessorNumber` fallback).
+  - **VEH Emulation + Dynamic Patch**: Decodes destination GPR (including `REX.B` for `r8..r15`), populates it with zero-extended `IA32_TSC_AUX` via `__rdtscp` (or `GetCurrentProcessorNumber` fallback), and atomically redirects 5-byte+ sites to an `RDTSCP` trampoline when `RDTSCP` is available.
 
 ## API & Telemetry Compatibility
 
@@ -35,4 +35,4 @@ Standalone static library (`cpu_isa_compat.lib`) providing in-process CPU ISA co
 .\build.ps1
 ```
 
-Outputs `build\cpu_isa_compat.lib` using MSVC `/nologo /W4 /WX /O2 /Gy /MT /EHsc /std:c++20`. Pass `-VcVars "C:\path\to\vcvars64.bat"` to select a specific x64 MSVC toolchain.
+Outputs `build\cpu_isa_compat.lib` and runs `build\cpu_isa_compat_test.exe` (unless `-SkipTests` is passed) using MSVC `/nologo /W4 /WX /O2 /Gy /MT /EHsc /std:c++20`. Pass `-VcVars "C:\path\to\vcvars64.bat"` to select a specific x64 MSVC toolchain.

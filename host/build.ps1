@@ -16,7 +16,7 @@ Initialize-BoxPcXsVsEnv -CompatRoot $root -VsInstallPath $VsInstallPath -VcVars 
 $build = Reset-BoxPcXsBuildDir -BuildDir (Join-Path $PSScriptRoot 'build') -Clean:$Clean
 Push-Location $build
 try {
-    $flags = @('/nologo','/std:c++20','/EHsc','/O2','/W4','/DWIN32_LEAN_AND_MEAN','/DNOMINMAX','/MT')
+    $flags = @('/nologo','/std:c++20','/EHsc','/O2','/W4','/WX','/DWIN32_LEAN_AND_MEAN','/DNOMINMAX','/MT')
     & cl.exe @flags ../main.cpp ../pe_image.cpp ../exe_loader.cpp ../title_identity.cpp ../static_tls.cpp /Fe:boxpcxs-host.exe
     if ($LASTEXITCODE -ne 0) { throw 'Host compilation failed' }
     & cl.exe @flags /LD ../test_module.cpp /Fe:host_test_module.dll
