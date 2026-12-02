@@ -622,41 +622,65 @@ public:
     class DynamicTableLease;
 
     struct DynamicTablePool {
-        static constexpr size_t kSrvReuseSetCount = 256u;
-        static constexpr size_t kSrvReuseWays = 4u;
+        // Zero-pin weak sharing index for currently live DynamicTableLeases.
+        // Never holds strong references and never competes for pool capacity;
+        // ~DynamicTableLease unlinks in O(1) under mutex before freeing slots.
+        struct ActiveSlotKey {
+            uint64_t w0 = 0ull;
+            uint64_t w1 = 0ull;
+            uint64_t w2 = 0ull;
 
-        struct SrvReuseWay {
-            // Keep strong ownership via IUnknown so inline pool methods in
-            // descriptor_slot_pool.inl dispatch Release() virtually without
-            // depending on out-of-line DynamicTableLease symbols.
-            ComPtr<IUnknown> keepAlive;
+            bool operator==(const ActiveSlotKey& other) const noexcept = default;
+        };
+        static_assert(sizeof(ActiveSlotKey) == 24u);
+        static_assert(std::is_trivially_copyable_v<ActiveSlotKey>);
+
+        static constexpr size_t kActiveSrcSets = 512u;
+        static constexpr size_t kActiveContentSets = 512u;
+        static constexpr size_t kActiveRootViewSets = 256u;
+        static constexpr size_t kActiveWays = 4u;
+        static_assert((kActiveSrcSets & (kActiveSrcSets - 1u)) == 0u);
+        static_assert((kActiveContentSets & (kActiveContentSets - 1u)) == 0u);
+        static_assert((kActiveRootViewSets & (kActiveRootViewSets - 1u)) == 0u);
+
+        struct ActiveTableWay {
             DynamicTableLease* lease = nullptr;
-            uint64_t digestLo = 0ull;
-            uint64_t digestHi = 0ull;
+            uint64_t keyLo = 0ull;
+            uint64_t keyHi = 0ull;
             uint64_t directMirrorEpoch = 0ull;
             uint64_t invalidationEpoch = 0ull;
-            uint64_t resourceBloom = 0ull;
-            uint64_t lastUse = 0ull;
+            uint64_t recordEvictEpoch = 0ull;
+            uint64_t texEvictEpoch = 0ull;
+            uint64_t topologyEpoch = 0ull;
             UINT count = 0u;
+            UINT maxUavShadowRelSlot = 0u;
+            bool hasDeferredUmaTex = false;
+            bool hasUnresolvedSlot = false;
         };
 
-        struct SrvReuseSet {
-            std::array<SrvReuseWay, kSrvReuseWays> ways{};
+        struct ActiveRootViewWay {
+            DynamicTableLease* lease = nullptr;
+            const ID3D12Resource* resource = nullptr;
+            UINT64 alignedOffset = 0ull;
+            UINT dwordCount = 0u;
+            uint8_t flags = 0u;
+        };
+
+        struct ActiveShareTables {
+            std::array<std::array<ActiveTableWay, kActiveWays>, kActiveSrcSets> srcSets{};
+            std::array<uint8_t, kActiveSrcSets> srcNextWay{};
+            std::array<std::array<ActiveTableWay, kActiveWays>, kActiveContentSets> contentSets{};
+            std::array<uint8_t, kActiveContentSets> contentNextWay{};
+            std::array<std::array<ActiveRootViewWay, kActiveWays>, kActiveRootViewSets> rootSets{};
+            std::array<uint8_t, kActiveRootViewSets> rootNextWay{};
         };
 
         DynamicTablePool() = default;
-        ~DynamicTablePool() noexcept;
+        ~DynamicTablePool() noexcept = default;
 
         mutable std::mutex mutex;
-        // Bounded 4-way set-associative owning cache (256 sets x 4 ways),
-        // allocated lazily on first insert to keep stack instances compact.
-        // Cleared on pressure, OOM hooks, resource eviction, and heap teardown.
-        mutable std::unique_ptr<std::array<SrvReuseSet, kSrvReuseSetCount>> reusableSrvSets_;
-        mutable uint64_t srvReuseClock_ = 0ull;
-        mutable std::atomic<UINT> srvReusePinnedSlots_{0u};
-        mutable std::atomic<UINT> srvReuseEntryCount_{0u};
-        mutable std::atomic<bool> srvReuseClosed_{false};
-        std::atomic<UINT64> srvReuseHits{0ull};
+        mutable std::unique_ptr<ActiveShareTables> activeShare_;
+        std::atomic<UINT64> activeShareHits{0ull};
         UINT capacity = 0;
         std::atomic<UINT> freeCount{0};
         UINT base = 0;
@@ -692,37 +716,10 @@ public:
             UINT64 pressureDrainCalls = 0u;
             UINT64 pressureDrainSucceeded = 0u;
             UINT64 pressureDrainFailed = 0u;
+            UINT64 activeShareHits = 0u;
         };
 
         void Init(UINT baseSlot, UINT size);
-        static uint64_t ResourceBloomMask(const ID3D12Resource* res) noexcept
-        {
-            if (!res) {
-                return 0ull;
-            }
-            uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res));
-            x += 0x9E3779B97F4A7C15ull;
-            x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ull;
-            x = (x ^ (x >> 27u)) * 0x94D049BB133111EBull;
-            x ^= (x >> 31u);
-            return (uint64_t{1} << (x & 63u)) | (uint64_t{1} << ((x >> 6u) & 63u));
-        }
-        UINT MaxReusePinnedSlots() const noexcept
-        {
-            return (capacity >= 16u) ? ((capacity * 10u) / 100u) : 0u;
-        }
-        UINT MinFreeSlotsForReuse() const noexcept
-        {
-            return (capacity + 9u) / 10u;
-        }
-        bool AllowsSrvReuseCache() const noexcept
-        {
-            return capacity >= 16u &&
-                !srvReuseClosed_.load(std::memory_order_acquire) &&
-                freeCount.load(std::memory_order_relaxed) >= MinFreeSlotsForReuse();
-        }
-        void ClearReusableSrvCache() const noexcept;
-        void CloseReusableSrvCache() const noexcept;
         static bool TriggerPressureDrain(UINT requestedSlots,
                                          const DynamicTablePool* targetPool = nullptr) noexcept;
         void RecordPressureDrainResult(bool succeeded) noexcept;
@@ -732,6 +729,8 @@ public:
                                   bool allowPressureDrain = true,
                                   bool fromHighEnd = false) noexcept;
         void ReleaseDynamicSlice(UINT first, UINT count) noexcept;
+        void ReleaseLeaseSlice(UINT first, UINT count,
+                               DynamicTableLease* lease) noexcept;
         // Caller holds mutex. Exact largest contiguous interval, not a
         // historical failed request or a scan of the descriptor bitmap.
         UINT LargestFreeRunLocked() const noexcept;
@@ -758,6 +757,11 @@ public:
         void RemoveFreeRun(UINT start) noexcept;
         UINT FindFreeLength(UINT minimum) const noexcept;
         bool TryAllocateLocked(UINT count, UINT& outBase, bool fromHighEnd = false) noexcept;
+        void UnlinkActiveLeaseLocked(const DynamicTableLease* lease,
+                                     int32_t srcSlot,
+                                     int32_t contentSlot,
+                                     int32_t rootSlot) noexcept;
+        void ReleaseDynamicSliceLocked(UINT first, UINT count) noexcept;
     };
 
     // The queue already fence-retires IUnknown keep-alive objects. The lease owns
@@ -766,12 +770,17 @@ public:
     public:
         UINT BaseIndex() const noexcept { return base_; }
         UINT Count() const noexcept { return count_; }
-        bool PoolAllowsReadOnlyCaching() const noexcept
+        bool HasUnresolvedSlot() const noexcept { return hasUnresolvedSlot_; }
+        bool TryAddRef() noexcept
         {
-            // Keep read-only shared caching active down to 6.25% headroom; the
-            // shared cache enforces its own slot cap + LRU eviction and clears on pressure.
-            return pool_ && pool_->freeCount.load(std::memory_order_relaxed) >=
-                (pool_->capacity + 15u) / 16u;
+            ULONG cur = references_.load(std::memory_order_relaxed);
+            while (cur != 0u) {
+                if (references_.compare_exchange_weak(
+                        cur, cur + 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    return true;
+                }
+            }
+            return false;
         }
         const std::vector<UavShadowEntry>& UavShadows() const noexcept { return uavShadows_; }
 
@@ -795,18 +804,7 @@ public:
 
     private:
         friend class ScarlettDescriptorBridge;
-        struct ReuseSlotKey {
-            uint32_t recordId = 0u;
-            uint32_t kindAndGen = 0u;
-            uint32_t encodedStride = 0u;
-            uint32_t reserved = 0u;
-            uint64_t contentHash = 0ull;
-
-            bool operator==(const ReuseSlotKey& other) const noexcept = default;
-        };
-        static_assert(sizeof(ReuseSlotKey) == 24u);
-        static_assert(std::is_trivially_copyable_v<ReuseSlotKey>);
-
+        friend struct DynamicTablePool;
         ~DynamicTableLease();
 
         std::atomic<ULONG> references_{1};
@@ -817,11 +815,15 @@ public:
         std::vector<std::shared_ptr<const uint8_t>> directCbvPins_;
         std::vector<ComPtr<ID3D12Resource>> resources_;
         std::vector<UavShadowEntry> uavShadows_;
-        std::vector<ReuseSlotKey> reuseSlotKeys_;
-        std::vector<ID3D12Resource*> reuseSlotResources_;
+        std::vector<DynamicTablePool::ActiveSlotKey> activeSlotKeys_;
+        int32_t activeSrcSlot_ = -1;
+        int32_t activeContentSlot_ = -1;
+        int32_t activeRootSlot_ = -1;
         UINT base_ = 0;
         UINT count_ = 0;
+        UINT maxUavShadowRelSlot_ = 0u;
         bool hasNonZeroStride_ = false;
+        bool hasUnresolvedSlot_ = false;
     };
 
     class Heap {
@@ -2977,10 +2979,6 @@ private:
                                              bool usesInvalidation = false,
                                              CachedCommitStatus* outStatus = nullptr) const noexcept;
 
-    static void OnBridgeLeaseOomHook(const ScarlettDescriptorBridge* bridge) noexcept;
-    void EvictAllReusableSrvLeases() const noexcept;
-    bool EvictReusableSrvLeasesForResource(const ID3D12Resource* resource,
-                                           const ID3D12Resource* unwrapped) const noexcept;
 
     UINT DrainDeferredTexPendingLocked(Heap& heap,
                                        UINT maxCreates,

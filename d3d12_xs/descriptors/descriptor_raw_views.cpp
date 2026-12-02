@@ -38,6 +38,18 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
     if (!bindNullUnaligned && (dwordCount == 0u || dwordCount > UINT_MAX)) {
         return E_INVALIDARG;
     }
+    const ID3D12Resource* const shareRes = bindNullUnaligned ? nullptr : resource;
+    const UINT64 shareOff = bindNullUnaligned ? 0ull : alignedOffset;
+    const UINT shareDwords = bindNullUnaligned ? 0u : static_cast<UINT>(dwordCount);
+    const uint8_t shareFlags = static_cast<uint8_t>((unordered ? 1u : 0u) | (bindNullUnaligned ? 2u : 0u));
+    uint64_t shareMix = reinterpret_cast<uintptr_t>(shareRes) ^
+        (shareOff * 0x9E3779B97F4A7C15ull) ^
+        (uint64_t{shareDwords} * 0xBF58476D1CE4E5B9ull) ^
+        uint64_t{shareFlags};
+    shareMix ^= shareMix >> 30u;
+    shareMix *= 0xBF58476D1CE4E5B9ull;
+    shareMix ^= shareMix >> 27u;
+    const size_t shareSetIdx = static_cast<size_t>(shareMix) & (DynamicTablePool::kActiveRootViewSets - 1u);
     std::shared_ptr<DynamicTablePool> drainedPool;
     for (int attempt = 0; attempt < 2; ++attempt) {
         {
@@ -45,6 +57,36 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
             for (const auto* heap : heapsByType_[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV]) {
                 if (heap->visible_.Get() != visibleHeap) {
                     continue;
+                }
+                if (heap->dynamicPool_) {
+                    auto& pool = *heap->dynamicPool_;
+                    ComPtr<DynamicTableLease> existing;
+                    {
+                        std::lock_guard poolLock(pool.mutex);
+                        if (pool.activeShare_) {
+                            for (auto& way : pool.activeShare_->rootSets[shareSetIdx]) {
+                                if (way.lease &&
+                                    way.resource == shareRes &&
+                                    way.alignedOffset == shareOff &&
+                                    way.dwordCount == shareDwords &&
+                                    way.flags == shareFlags &&
+                                    way.lease->TryAddRef()) {
+                                    existing.Attach(way.lease);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (existing) {
+                        pool.activeShareHits.fetch_add(1ull, std::memory_order_relaxed);
+                        if (drainedPool) drainedPool->RecordPressureDrainResult(true);
+                        outGpu.ptr = heap->gpuRanges_[1].At(existing->BaseIndex());
+                        outLease = std::move(existing);
+                        if (outByteBias) {
+                            *outByteBias = bindNullUnaligned ? 0u : static_cast<UINT>(alignBias);
+                        }
+                        return S_OK;
+                    }
                 }
                 auto lease = LeaseDynamicViews(
                     *heap, 1u, /*allowPressureDrain=*/false, /*fromHighEnd=*/true);
@@ -138,6 +180,38 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
             } catch (const std::bad_alloc&) {
                 if (drainedPool) drainedPool->RecordPressureDrainResult(false);
                 return E_OUTOFMEMORY;
+            }
+        }
+        if (heap->dynamicPool_) {
+            auto& pool = *heap->dynamicPool_;
+            std::lock_guard poolLock(pool.mutex);
+            if (!pool.activeShare_) {
+                auto* tables = new (std::nothrow) DynamicTablePool::ActiveShareTables{};
+                if (tables) {
+                    pool.activeShare_.reset(tables);
+                }
+            }
+            if (pool.activeShare_) {
+                auto& ways = pool.activeShare_->rootSets[shareSetIdx];
+                size_t wayIdx = DynamicTablePool::kActiveWays;
+                for (size_t w = 0u; w < DynamicTablePool::kActiveWays; ++w) {
+                    if (!ways[w].lease) {
+                        wayIdx = w;
+                        break;
+                    }
+                }
+                if (wayIdx == DynamicTablePool::kActiveWays) {
+                    wayIdx = static_cast<size_t>(pool.activeShare_->rootNextWay[shareSetIdx]++ &
+                                                 (DynamicTablePool::kActiveWays - 1u));
+                }
+                const int32_t rootSlotId = static_cast<int32_t>(
+                    shareSetIdx * DynamicTablePool::kActiveWays + wayIdx);
+                if (ways[wayIdx].lease && ways[wayIdx].lease->activeRootSlot_ == rootSlotId) {
+                    ways[wayIdx].lease->activeRootSlot_ = -1;
+                }
+                ways[wayIdx] = DynamicTablePool::ActiveRootViewWay{
+                    lease.Get(), shareRes, shareOff, shareDwords, shareFlags};
+                lease->activeRootSlot_ = rootSlotId;
             }
         }
         if (drainedPool) drainedPool->RecordPressureDrainResult(true);

@@ -798,11 +798,6 @@ bool TryRecordTranslatedComputeOptimized(
         }
     }
 
-    const uint64_t curHeapGen = pc_compat::descriptor_bridge_detail::HeapGeneration();
-    const UINT64 curFrameIndex = self->activePassShared
-        ? (self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
-        : 0ull;
-
     auto resolveTableSlot = [&](
         uint8_t titleSlot,
         const PreResolvedComputeBinding::TableSlotPlan* preTable,
@@ -1000,11 +995,11 @@ bool TryRecordTranslatedComputeOptimized(
                               UINT64{cached->heapIndex} + UINT64{halfRequiredSpan} <= UINT64{plan.viewHeapLimit}));
                         // A leased table with PendingRaw, Lazy, DeferredUmaTex, or
                         // unknown slots may resolve differently after a registry
-                        // mutation; re-resolve it when registryEpoch changes.
+                        // mutation only when at least one slot remained unresolved
+                        // (or came from unmirrored raw bytes); concrete resolved
+                        // slots are already guarded by DirectMirrorCacheEpoch.
                         const bool leaseDependsOnRegistry =
-                            scan.hasPendingRawToken || cached->hasPendingRawToken ||
-                            scan.hasLazyToken || cached->hasLazyToken ||
-                            scan.hasDeferredUmaTexToken ||
+                            cached->hasUnresolvedSlot ||
                             scan.hasNonTokenNonZero || cached->hasNonTokenNonZero;
                         const bool pendingLeaseStale =
                             leaseHit && leaseDependsOnRegistry &&
@@ -1057,90 +1052,6 @@ bool TryRecordTranslatedComputeOptimized(
             const bool scannedPrefix = scan.valid && !scan.hasNonTokenNonZero;
             const UINT minimumCount = (std::max)({1u, shaderSpanDescriptors, halfRequiredSpan,
                 minAmbientSlots, scannedPrefix ? scan.populatedEnd : 1u});
-            const bool readOnlyCrossListSafe =
-                !samplerTable && scannedPrefix && scan.hasAnyToken && scan.cacheable &&
-                scan.ordinarySrvOnly && !scan.hasPendingRawToken && !scan.hasLazyToken &&
-                !scan.hasDeferredUmaTexToken && !scan.hasCbvToken && !scan.hasUavToken &&
-                tableCount <= translated_gfx_detail::SharedReadOnlyTableLeaseCache::kMaxCachedTableCount;
-            if (readOnlyCrossListSafe) {
-                ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease> sharedLease;
-                pc_compat::translated_gfx::ResolvedGraphicsTable sharedResolved{};
-                if (translated_gfx_detail::SharedReadOnlyTableLeaseCache::Instance().Lookup(
-                        descriptors, titleHandle, tableCount,
-                        scan.tokenDigestLo, scan.tokenDigestHi,
-                        curDirectMirrorEpoch, curHeapGen, curFrameIndex,
-                        sharedResolved, sharedLease, halfViewSig) &&
-                    sharedLease &&
-                    !sharedResolved.isSampler &&
-                    sharedResolved.heap == state.viewHeap &&
-                    descriptor_bridge_detail::TableResultCovers(
-                        tableCount, sharedLease->Count(), minimumCount) &&
-                    (!reqFullSpan || sharedLease->Count() >= tableCount) &&
-                    (!slotHasHalfViews ||
-                     (sharedLease->Count() >= halfRequiredSpan &&
-                      (plan.viewHeapLimit == 0u ||
-                       UINT64{sharedResolved.heapIndex} + UINT64{halfRequiredSpan} <= UINT64{plan.viewHeapLimit}))) &&
-                    (plan.viewHeapLimit == 0u || sharedResolved.heapIndex < plan.viewHeapLimit)) {
-                    const UINT sharedCount = sharedLease->Count();
-                    size_t sharedLeaseIdx = SIZE_MAX;
-                    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* sharedLeasePtr = nullptr;
-                    try {
-                        sharedLeaseIdx = self->dynamicTableLeases.size();
-                        sharedLeasePtr = sharedLease.Get();
-                        self->dynamicTableLeases.push_back(std::move(sharedLease));
-                        addUavShadowLease(sharedLeasePtr);
-                    } catch (...) {
-                        udFailSubcase = UdFailSubcase::TableResolve;
-                        udTableResolveHr = E_OUTOFMEMORY;
-                        return false;
-                    }
-                    OptComputeListState::TableCacheEntry ce{};
-                    ce.valid = true;
-                    ce.isSampler = false;
-                    ce.isDirectVisible = false;
-                    ce.cbvVerified = cbvVerified;
-                    ce.hasAnyToken = scan.hasAnyToken;
-                    ce.hasUavToken = false;
-                    ce.hasSrvOrLazySrvToken = scan.hasSrvOrLazySrvToken;
-                    ce.hasCbvToken = false;
-                    ce.hasLazyToken = false;
-                    ce.hasPendingRawToken = false;
-                    ce.hasNonTokenNonZero = false;
-                    ce.uavShadowChecked = true;
-                    ce.hasDirectUavShadows = false;
-                    ce.requestedCount = tableCount;
-                    ce.resolvedCount = sharedCount;
-                    ce.populatedEnd = scan.populatedEnd;
-                    ce.titleHandle = titleHandle;
-                    ce.tokenDigestLo = scan.tokenDigestLo;
-                    ce.tokenDigestHi = scan.tokenDigestHi;
-                    ce.populatedDigestLo = scan.populatedDigestLo;
-                    ce.populatedDigestHi = scan.populatedDigestHi;
-                    ce.cbvDigestLo = scan.cbvDigestLo;
-                    ce.cbvDigestHi = scan.cbvDigestHi;
-                    ce.directMirrorEpoch = curDirectMirrorEpoch;
-                    ce.registryEpoch = resolveCtx.registryEpoch;
-                    ce.halfViewSig = halfViewSig;
-                    ce.leaseIndex = sharedLeaseIdx;
-                    ce.leasePtr = sharedLeasePtr;
-                    ce.heap = sharedResolved.heap;
-                    ce.heapIndex = sharedResolved.heapIndex;
-                    state.InsertTable(ce);
-                    maybeRefreshTableUma(
-                        titleHandle, sharedCount, &scan, preScannedTokens,
-                        tableMayAccessBufferSrv, tableMayAccessTextureSrv);
-                    recordViewAccess(
-                        titleHandle, sharedCount, scan, preScannedTokens,
-                        tableMayAccessTextureSrv, tableMayAccessUav);
-                    recordBindSameTableCandidate(
-                        titleHandle, sharedCount, scan,
-                        sharedLeaseIdx, sharedLeasePtr, false, preScannedTokens,
-                        tableMayAccessBufferSrv, tableMayAccessTextureSrv);
-                    return commitResolvedTable(
-                        sharedResolved.heapIndex, false, sharedCount, cbvVerified,
-                        true, preScannedTokens);
-                }
-            }
 
             D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle{};
             ID3D12DescriptorHeap* visibleHeap = nullptr;
@@ -1248,6 +1159,7 @@ bool TryRecordTranslatedComputeOptimized(
                             ce.hasLazyToken = scan.hasLazyToken;
                             ce.hasPendingRawToken = scan.hasPendingRawToken;
                             ce.hasNonTokenNonZero = scan.hasNonTokenNonZero;
+                            ce.hasUnresolvedSlot = storedLeasePtr && storedLeasePtr->HasUnresolvedSlot();
                             ce.uavShadowChecked = false;
                             ce.hasDirectUavShadows = true;
                             ce.requestedCount = tableCount;
@@ -1268,21 +1180,6 @@ bool TryRecordTranslatedComputeOptimized(
                             ce.heap = visibleHeap;
                             ce.heapIndex = heapIdx;
                             insertedCacheEntry = state.InsertTable(ce);
-                        }
-                        if (!isDirectVis && readOnlyCrossListSafe &&
-                            resolvedCount >= minimumCount &&
-                            (!reqFullSpan || resolvedCount >= tableCount) && self->descriptors &&
-                            storedLeaseIdx < self->dynamicTableLeases.size()) {
-                            pc_compat::translated_gfx::ResolvedGraphicsTable sharedResolved{};
-                            sharedResolved.heap = visibleHeap;
-                            sharedResolved.heapIndex = heapIdx;
-                            sharedResolved.isSampler = false;
-                            sharedResolved.resolvedSpan = resolvedCount;
-                            translated_gfx_detail::SharedReadOnlyTableLeaseCache::Instance().Insert(
-                                self->descriptors, titleHandle, tableCount,
-                                scan.tokenDigestLo, scan.tokenDigestHi,
-                                curDirectMirrorEpoch, curHeapGen, curFrameIndex,
-                                sharedResolved, self->dynamicTableLeases[storedLeaseIdx].Get(), halfViewSig);
                         }
                         recordBindSameTableCandidate(
                             titleHandle, resolvedCount, scan,

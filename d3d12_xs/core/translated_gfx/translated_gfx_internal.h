@@ -137,10 +137,12 @@ struct TranslatedResolvers {
         pc_compat::translated_gfx::ResolvedGraphicsTable resolved{};
         bool hasTokenDigest = false;
         bool isDirectVisible = false;
-        bool readOnlyCrossListSafe = false;
-        bool fromSharedCache = false;
+        bool hasUnresolvedSlot = false;
         uint64_t tokenDigestLo = 0ull;
         uint64_t tokenDigestHi = 0ull;
+        UINT populatedEnd = 0u;
+        uint64_t populatedDigestLo = 0ull;
+        uint64_t populatedDigestHi = 0ull;
         size_t leaseIndex = SIZE_MAX;
         const void* leasePtr = nullptr;
         bool umaBuffersRefreshed = false;
@@ -224,9 +226,13 @@ struct TranslatedTableLeaseListCache {
         UINT tableCount = 0u;
         uint64_t digestLo = 0ull;
         uint64_t digestHi = 0ull;
+        UINT populatedEnd = 0u;
+        uint64_t populatedDigestLo = 0ull;
+        uint64_t populatedDigestHi = 0ull;
         size_t leaseIndex = SIZE_MAX;
         const void* leasePtr = nullptr;
         bool isDirectVisible = false;
+        bool hasUnresolvedSlot = false;
         bool umaBuffersRefreshed = false;
         pc_compat::translated_gfx::ResolvedGraphicsTable resolved{};
         UINT64 aliasTwinCreateSeq = 0ull;
@@ -245,10 +251,12 @@ struct TranslatedTableLeaseListCache {
     std::array<std::array<Entry, kWays>, kSetCount> sets{};
     std::array<uint8_t, kSetCount> nextWay{};
 
-    static size_t SetIndex(const ScarlettCommandList* list, UINT64 gen, UINT64 handle, UINT count,
+    static size_t SetIndex(const ScarlettCommandList* list, UINT64 gen, UINT64 handle,
                            uint64_t halfViewSig) noexcept;
     Entry* Find(const ScarlettCommandList* list, UINT64 gen, UINT64 copyEpoch,
-                UINT64 handle, UINT count, uint64_t bridgeEpoch, uint64_t heapGen,
+                UINT64 handle, UINT count, uint64_t digestLo, uint64_t digestHi,
+                UINT populatedEnd, uint64_t populatedDigestLo, uint64_t populatedDigestHi,
+                uint64_t bridgeEpoch, uint64_t heapGen,
                 uint64_t halfViewSig = 0ull) noexcept;
     void Insert(const ScarlettCommandList* list,
                 UINT64 gen,
@@ -257,9 +265,13 @@ struct TranslatedTableLeaseListCache {
                 UINT count,
                 uint64_t digestLo,
                 uint64_t digestHi,
+                UINT populatedEnd,
+                uint64_t populatedDigestLo,
+                uint64_t populatedDigestHi,
                 size_t leaseIndex,
                 const void* leasePtr,
                 bool isDirectVisible,
+                bool hasUnresolvedSlot,
                 bool umaBuffersRefreshed,
                 const pc_compat::translated_gfx::ResolvedGraphicsTable& resolved,
                 UINT64 aliasTwinCreateSeq,
@@ -331,86 +343,6 @@ struct TranslatedGfxBindFilterCache {
     void InvalidateOm(const ScarlettCommandList* cmdList) noexcept;
     void Invalidate(const ScarlettCommandList* cmdList) noexcept;
     void MarkStreakCommitted(const ScarlettCommandList& cmdList, ID3D12RootSignature* targetRoot) noexcept;
-};
-
-class SharedReadOnlyTableLeaseCache final {
-public:
-    using Bridge = pc_compat::ScarlettDescriptorBridge;
-    using Lease = Bridge::DynamicTableLease;
-
-    static constexpr size_t kShardCount = 16u;
-    static constexpr size_t kMaxEntriesPerShard = 8u;
-    static constexpr UINT kMaxCachedTableCount = 512u;
-    static constexpr UINT kMaxTotalCachedSlots = 16384u;
-    static constexpr UINT64 kMaxFrameAge = 2ull;
-    static_assert((kShardCount & (kShardCount - 1u)) == 0u);
-
-    static SharedReadOnlyTableLeaseCache& Instance() noexcept;
-    UINT LiveSlots() const noexcept { return totalSlots_.load(std::memory_order_relaxed); }
-
-    bool Lookup(const Bridge* bridgePtr,
-                UINT64 titleHandle,
-                UINT tableCount,
-                uint64_t digestLo,
-                uint64_t digestHi,
-                uint64_t bridgeEpoch,
-                uint64_t heapGen,
-                UINT64 curFrame,
-                pc_compat::translated_gfx::ResolvedGraphicsTable& outResolved,
-                ComPtr<Lease>& outLease,
-                uint64_t halfViewSig = 0ull) noexcept;
-
-    void Insert(const std::shared_ptr<const Bridge>& bridge,
-                UINT64 titleHandle,
-                UINT tableCount,
-                uint64_t digestLo,
-                uint64_t digestHi,
-                uint64_t bridgeEpoch,
-                uint64_t heapGen,
-                UINT64 curFrame,
-                const pc_compat::translated_gfx::ResolvedGraphicsTable& resolved,
-                Lease* lease,
-                uint64_t halfViewSig = 0ull) noexcept;
-
-    void EvictForBridge(const Bridge* bridgePtr) noexcept;
-    void EvictAll() noexcept;
-
-private:
-    struct Entry {
-        std::weak_ptr<const Bridge> bridgeWeak;
-        const Bridge* bridgePtr = nullptr;
-        UINT64 titleHandle = 0ull;
-        UINT tableCount = 0u;
-        uint64_t digestLo = 0ull;
-        uint64_t digestHi = 0ull;
-        uint64_t bridgeEpoch = 0ull;
-        uint64_t heapGen = 0ull;
-        uint64_t halfViewSig = 0ull;
-        pc_compat::translated_gfx::ResolvedGraphicsTable resolved{};
-        ComPtr<Lease> lease;
-        UINT64 lastUsedFrame = 0ull;
-        uint64_t lruSeq = 0ull;
-    };
-
-    static size_t ShardIndex(const Bridge* bridgePtr, UINT64 handle, UINT count,
-                             uint64_t halfViewSig) noexcept;
-
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable: 4324)
-#endif
-    struct alignas(64) Shard {
-        SRWLOCK lock = SRWLOCK_INIT;
-        uint64_t seq = 0ull;
-        size_t count = 0u;
-        std::array<Entry, kMaxEntriesPerShard> entries{};
-    };
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
-
-    std::array<Shard, kShardCount> shards_{};
-    std::atomic<UINT> totalSlots_{0u};
 };
 
 // ---------------------------------------------------------------------------
@@ -490,9 +422,10 @@ struct GraphicsTableTokenScan {
     cmdlist_binding_detail::OptComputeTableScan scan{};
     uint64_t tokenDigestLo = 0ull;
     uint64_t tokenDigestHi = 0ull;
+    uint64_t populatedDigestLo = 0ull;
+    uint64_t populatedDigestHi = 0ull;
     bool reusable = false;
     bool allTokensMirrored = false;
-    bool readOnlyCrossListSafe = false;
     bool scanCompletedNoCbv = false;
 };
 GraphicsTableTokenScan ScanGraphicsCpuMirrorTableTokens(

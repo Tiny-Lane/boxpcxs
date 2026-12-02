@@ -261,6 +261,7 @@ struct OptComputeListState {
         bool hasLazyToken = false;
         bool hasPendingRawToken = false;
         bool hasNonTokenNonZero = false;
+        bool hasUnresolvedSlot = false;
         bool uavShadowChecked = false;
         bool hasDirectUavShadows = true;
         UINT requestedCount = 0u;

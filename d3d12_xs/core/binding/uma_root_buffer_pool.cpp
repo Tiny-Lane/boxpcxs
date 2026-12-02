@@ -29,8 +29,6 @@
 namespace pc_compat::scarlett_compute {
 namespace {
 
-std::array<std::atomic<BridgeLeaseEvictFn>, 4u> s_bridgeLeaseEvictHooks{};
-
 bool DispatchThreadDimensionsEnabledUncached() noexcept
 {
     wchar_t value[2]{};
@@ -319,39 +317,6 @@ UINT64 NormalizeTileBytes(UINT64 requested) noexcept
 }
 
 } // namespace
-
-void RegisterBridgeLeaseEvictHook(BridgeLeaseEvictFn fn) noexcept
-{
-    if (!fn) {
-        return;
-    }
-    auto& hooks = s_bridgeLeaseEvictHooks;
-    for (auto& slot : hooks) {
-        BridgeLeaseEvictFn cur = slot.load(std::memory_order_acquire);
-        if (cur == fn) {
-            return;
-        }
-        if (cur == nullptr && slot.compare_exchange_strong(cur, fn, std::memory_order_acq_rel)) {
-            return;
-        }
-        if (cur == fn) {
-            return;
-        }
-    }
-}
-
-void NotifyBridgeLeaseOom(const ScarlettDescriptorBridge* bridge) noexcept
-{
-    if (!bridge) {
-        return;
-    }
-    auto& hooks = s_bridgeLeaseEvictHooks;
-    for (auto& slot : hooks) {
-        if (const BridgeLeaseEvictFn fn = slot.load(std::memory_order_acquire)) {
-            fn(bridge);
-        }
-    }
-}
 
 bool DispatchThreadDimensionsEnabled() noexcept
 {

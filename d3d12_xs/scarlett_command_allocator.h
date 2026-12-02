@@ -73,6 +73,48 @@ struct ScarlettDeferredOpenToken {
     }
 };
 
+// Tracks a closed command list that still retains DynamicTableLeases recorded
+// against this allocator. When the allocator resets after GPU retirement, D3D12
+// forbids re-executing any closed list from that allocator, so releasing those
+// leases immediately avoids multi-frame descriptor pool pinning.
+struct ScarlettAllocatorReclaimToken {
+    using SwapAndReleaseFn = void (*)(
+        SRWLOCK* tokenLock,
+        bool* active,
+        void** listPtr,
+        void** sidePtr,
+        std::uint64_t generation,
+        std::uint64_t* outReclaimedLeases) noexcept;
+
+    SRWLOCK lock = SRWLOCK_INIT;
+    void* list = nullptr;
+    void* side = nullptr;
+    std::uint64_t generation = 0ull;
+    std::atomic<SwapAndReleaseFn> swapAndReleaseFn{nullptr};
+    bool active = false;
+
+    void Detach() noexcept
+    {
+        AcquireSRWLockExclusive(&lock);
+        active = false;
+        list = nullptr;
+        side = nullptr;
+        swapAndReleaseFn.store(nullptr, std::memory_order_release);
+        ReleaseSRWLockExclusive(&lock);
+    }
+
+    bool ReclaimIfActive(std::uint64_t& outReclaimedLeases) noexcept
+    {
+        SwapAndReleaseFn fn = swapAndReleaseFn.load(std::memory_order_acquire);
+        if (!fn) {
+            return false;
+        }
+        outReclaimedLeases = 0ull;
+        fn(&lock, &active, &list, &side, generation, &outReclaimedLeases);
+        return outReclaimedLeases != 0ull;
+    }
+};
+
 // The native allocator owns its desktop command memory. This view captures
 // the Xbox registration for the wrapper or command-stream integration. The
 // title owns the callback and context. The snapshot does not extend their
@@ -92,6 +134,8 @@ public:
         std::uint64_t rebuildFailures = 0u;
         std::uint64_t deferredFenceSkips = 0u;
         std::uint64_t deferredOpenClosed = 0u;
+        std::uint64_t reclaimedLists = 0u;
+        std::uint64_t reclaimedLeases = 0u;
         std::uint32_t maxResetCount = 0u;
         std::uint32_t threshold = kDefaultRebuildResetThreshold;
     };
@@ -131,6 +175,8 @@ public:
             c.rebuildFailures.load(std::memory_order_relaxed),
             c.deferredFenceSkips.load(std::memory_order_relaxed),
             c.deferredOpenClosed.load(std::memory_order_relaxed),
+            c.reclaimedLists.load(std::memory_order_relaxed),
+            c.reclaimedLeases.load(std::memory_order_relaxed),
             c.maxResetCount.load(std::memory_order_relaxed),
             RebuildResetThreshold(),
         };
@@ -207,6 +253,23 @@ public:
         }
         auto* wrapper = static_cast<ScarlettCommandAllocator*>(view);
         const bool ok = wrapper->RegisterDeferredOpen(token);
+        wrapper->Release();
+        return ok;
+    }
+
+    static bool TryRegisterLeaseReclaim(
+        ID3D12CommandAllocator* allocator,
+        const std::shared_ptr<ScarlettAllocatorReclaimToken>& token) noexcept
+    {
+        if (!allocator || !token) {
+            return false;
+        }
+        void* view = nullptr;
+        if (FAILED(allocator->QueryInterface(__uuidof(ScarlettCommandAllocator), &view)) || !view) {
+            return false;
+        }
+        auto* wrapper = static_cast<ScarlettCommandAllocator*>(view);
+        const bool ok = wrapper->RegisterLeaseReclaim(token);
         wrapper->Release();
         return ok;
     }
@@ -348,6 +411,10 @@ public:
             return hr;
         }
 
+        if (hasLeaseReclaim_.load(std::memory_order_acquire)) {
+            ReclaimClosedListLeases();
+        }
+
         auto& counters = GlobalCounters();
         counters.totalResets.fetch_add(1u, std::memory_order_relaxed);
         const std::uint32_t resets = resetCount_.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -446,6 +513,24 @@ public:
         return ok;
     }
 
+    bool RegisterLeaseReclaim(const std::shared_ptr<ScarlettAllocatorReclaimToken>& token) noexcept
+    {
+        if (!token) {
+            return false;
+        }
+        bool ok = false;
+        AcquireSRWLockExclusive(&reclaimLock_);
+        try {
+            reclaimTokens_.push_back(token);
+            hasLeaseReclaim_.store(true, std::memory_order_release);
+            ok = true;
+        } catch (...) {
+            ok = false;
+        }
+        ReleaseSRWLockExclusive(&reclaimLock_);
+        return ok;
+    }
+
 private:
     struct Counters {
         std::atomic<std::uint64_t> createdCount{0u};
@@ -454,6 +539,8 @@ private:
         std::atomic<std::uint64_t> rebuildFailures{0u};
         std::atomic<std::uint64_t> deferredFenceSkips{0u};
         std::atomic<std::uint64_t> deferredOpenClosed{0u};
+        std::atomic<std::uint64_t> reclaimedLists{0u};
+        std::atomic<std::uint64_t> reclaimedLeases{0u};
         std::atomic<std::uint32_t> maxResetCount{0u};
     };
 
@@ -592,6 +679,32 @@ private:
         }
     }
 
+    void ReclaimClosedListLeases() noexcept
+    {
+        std::vector<std::weak_ptr<ScarlettAllocatorReclaimToken>> pending;
+        AcquireSRWLockExclusive(&reclaimLock_);
+        pending.swap(reclaimTokens_);
+        hasLeaseReclaim_.store(false, std::memory_order_release);
+        ReleaseSRWLockExclusive(&reclaimLock_);
+
+        std::uint64_t listsReclaimed = 0u;
+        std::uint64_t leasesReclaimed = 0u;
+        for (const auto& weakTok : pending) {
+            if (auto tok = weakTok.lock()) {
+                std::uint64_t count = 0u;
+                if (tok->ReclaimIfActive(count)) {
+                    ++listsReclaimed;
+                    leasesReclaimed += count;
+                }
+            }
+        }
+        if (listsReclaimed != 0u) {
+            auto& counters = GlobalCounters();
+            counters.reclaimedLists.fetch_add(listsReclaimed, std::memory_order_relaxed);
+            counters.reclaimedLeases.fetch_add(leasesReclaimed, std::memory_order_relaxed);
+        }
+    }
+
     void CacheDebugName(LPCWSTR name) noexcept
     {
         AcquireSRWLockExclusive(&registrationLock_);
@@ -666,6 +779,9 @@ private:
     mutable SRWLOCK deferredOpenLock_ = SRWLOCK_INIT;
     std::vector<std::weak_ptr<ScarlettDeferredOpenToken>> deferredOpenTokens_;
     std::atomic<bool> hasDeferredOpen_{false};
+    mutable SRWLOCK reclaimLock_ = SRWLOCK_INIT;
+    std::vector<std::weak_ptr<ScarlettAllocatorReclaimToken>> reclaimTokens_;
+    std::atomic<bool> hasLeaseReclaim_{false};
     mutable SRWLOCK registrationLock_ = SRWLOCK_INIT;
     ScarlettCommandPageRegistration registration_;
     wchar_t debugName_[kMaxDebugNameChars]{};

@@ -822,13 +822,12 @@ UmaBufferRefreshContext MakeTranslatedBufRefreshCtx(
         recordedGpuCopy);
 }
 
-size_t TranslatedTableLeaseListCache::SetIndex(const ScarlettCommandList* list, UINT64 gen, UINT64 handle, UINT count,
+size_t TranslatedTableLeaseListCache::SetIndex(const ScarlettCommandList* list, UINT64 gen, UINT64 handle,
                        uint64_t halfViewSig) noexcept
 {
     uint64_t x = handle ^
                  (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(list)) * 0x9E3779B185EBCA87ull) ^
                  (gen * 0xBF58476D1CE4E5B9ull) ^
-                 (static_cast<uint64_t>(count) * 0x94D049BB133111EBull) ^
                  (halfViewSig * 0x517CC1B727220A95ull);
     x ^= x >> 30u;
     x *= 0xBF58476D1CE4E5B9ull;
@@ -837,19 +836,35 @@ size_t TranslatedTableLeaseListCache::SetIndex(const ScarlettCommandList* list, 
 }
 
 TranslatedTableLeaseListCache::Entry* TranslatedTableLeaseListCache::Find(const ScarlettCommandList* list, UINT64 gen, UINT64 copyEpoch,
-            UINT64 handle, UINT count, uint64_t bridgeEpoch, uint64_t heapGen,
+            UINT64 handle, UINT count, uint64_t digestLo, uint64_t digestHi,
+            UINT populatedEnd, uint64_t populatedDigestLo, uint64_t populatedDigestHi,
+            uint64_t bridgeEpoch, uint64_t heapGen,
             uint64_t halfViewSig) noexcept
 {
-    const size_t setIdx = SetIndex(list, gen, handle, count, halfViewSig);
+    const size_t setIdx = SetIndex(list, gen, handle, halfViewSig);
     auto& ways = sets[setIdx];
     for (size_t w = 0u; w < kWays; ++w) {
-        if (ways[w].list == list && ways[w].generation == gen &&
-            ways[w].cpuCopyEpoch == copyEpoch &&
-            ways[w].titleHandle == handle && ways[w].tableCount == count &&
-            ways[w].bridgeEpoch == bridgeEpoch &&
-            ways[w].heapGen == heapGen &&
-            ways[w].halfViewSig == halfViewSig) {
-            return &ways[w];
+        auto& e = ways[w];
+        if (e.list != list || e.generation != gen ||
+            e.cpuCopyEpoch != copyEpoch ||
+            e.titleHandle != handle ||
+            e.bridgeEpoch != bridgeEpoch ||
+            e.heapGen != heapGen ||
+            e.halfViewSig != halfViewSig) {
+            continue;
+        }
+        if (e.tableCount == count &&
+            e.digestLo == digestLo &&
+            e.digestHi == digestHi) {
+            return &e;
+        }
+        if (e.resolved.resolvedSpan >= count &&
+            populatedEnd > 0u &&
+            e.populatedEnd == populatedEnd &&
+            e.populatedEnd <= count &&
+            e.populatedDigestLo == populatedDigestLo &&
+            e.populatedDigestHi == populatedDigestHi) {
+            return &e;
         }
     }
     return nullptr;
@@ -862,9 +877,13 @@ void TranslatedTableLeaseListCache::Insert(const ScarlettCommandList* list,
             UINT count,
             uint64_t digestLo,
             uint64_t digestHi,
+            UINT populatedEnd,
+            uint64_t populatedDigestLo,
+            uint64_t populatedDigestHi,
             size_t leaseIndex,
             const void* leasePtr,
             bool isDirectVisible,
+            bool hasUnresolvedSlot,
             bool umaBuffersRefreshed,
             const gfx::ResolvedGraphicsTable& resolved,
             UINT64 aliasTwinCreateSeq,
@@ -874,7 +893,7 @@ void TranslatedTableLeaseListCache::Insert(const ScarlettCommandList* list,
             uint64_t heapGen,
             uint64_t halfViewSig) noexcept
 {
-    const size_t setIdx = SetIndex(list, gen, handle, count, halfViewSig);
+    const size_t setIdx = SetIndex(list, gen, handle, halfViewSig);
     auto& ways = sets[setIdx];
     for (size_t w = 0u; w < kWays; ++w) {
         if (ways[w].list == list && ways[w].generation == gen &&
@@ -882,7 +901,8 @@ void TranslatedTableLeaseListCache::Insert(const ScarlettCommandList* list,
             ways[w].halfViewSig == halfViewSig) {
             ways[w] = Entry{
                 list, gen, copyEpoch, handle, count, digestLo, digestHi,
-                leaseIndex, leasePtr, isDirectVisible, umaBuffersRefreshed, resolved,
+                populatedEnd, populatedDigestLo, populatedDigestHi,
+                leaseIndex, leasePtr, isDirectVisible, hasUnresolvedSlot, umaBuffersRefreshed, resolved,
                 aliasTwinCreateSeq, aliasRegistryEpoch, std::move(aliasAccess),
                 bridgeEpoch, heapGen, halfViewSig};
             return;
@@ -891,7 +911,8 @@ void TranslatedTableLeaseListCache::Insert(const ScarlettCommandList* list,
     const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & (kWays - 1u));
     ways[victim] = Entry{
         list, gen, copyEpoch, handle, count, digestLo, digestHi,
-        leaseIndex, leasePtr, isDirectVisible, umaBuffersRefreshed, resolved,
+        populatedEnd, populatedDigestLo, populatedDigestHi,
+        leaseIndex, leasePtr, isDirectVisible, hasUnresolvedSlot, umaBuffersRefreshed, resolved,
         aliasTwinCreateSeq, aliasRegistryEpoch, std::move(aliasAccess),
         bridgeEpoch, heapGen, halfViewSig};
 }
@@ -1074,15 +1095,8 @@ try
     D3D12_GPU_DESCRIPTOR_HANDLE handle{};
     UINT bias = 0u;
     ComPtr<ScarlettDescriptorBridge::DynamicTableLease> lease;
-    const auto acquire = [&]() noexcept {
-        return list.descriptors->CreateTranslatedRawRootView(
-            heap, resource, offset, bytes, unordered, handle, lease, &bias, biased);
-    };
-    HRESULT hr = acquire();
-    if (hr == E_OUTOFMEMORY) {
-        scarlett_compute::NotifyBridgeLeaseOom(list.descriptors.get());
-        hr = acquire();
-    }
+    const HRESULT hr = list.descriptors->CreateTranslatedRawRootView(
+        heap, resource, offset, bytes, unordered, handle, lease, &bias, biased);
     if (FAILED(hr) || !lease || !handle.ptr) {
         return false;
     }
@@ -1098,262 +1112,6 @@ try
 }
 catch (...) {
     return false;
-}
-
-SharedReadOnlyTableLeaseCache& SharedReadOnlyTableLeaseCache::Instance() noexcept
-{
-    static auto* s_instance = []() noexcept {
-        auto* inst = new SharedReadOnlyTableLeaseCache();
-        pc_compat::scarlett_compute::RegisterBridgeLeaseEvictHook(
-            [](const Bridge* bridge) noexcept {
-                SharedReadOnlyTableLeaseCache::Instance().EvictForBridge(bridge);
-            });
-        return inst;
-    }();
-    return *s_instance;
-}
-
-bool SharedReadOnlyTableLeaseCache::Lookup(const Bridge* bridgePtr,
-            UINT64 titleHandle,
-            UINT tableCount,
-            uint64_t digestLo,
-            uint64_t digestHi,
-            uint64_t bridgeEpoch,
-            uint64_t heapGen,
-            UINT64 curFrame,
-            gfx::ResolvedGraphicsTable& outResolved,
-            ComPtr<Lease>& outLease,
-            uint64_t halfViewSig) noexcept
-{
-    outLease.Reset();
-    if (!bridgePtr || titleHandle == 0ull || tableCount == 0u || tableCount > kMaxCachedTableCount) {
-        return false;
-    }
-    auto& shard = shards_[ShardIndex(bridgePtr, titleHandle, tableCount, halfViewSig)];
-    AcquireSRWLockShared(&shard.lock);
-    bool hit = false;
-    for (size_t i = 0u; i < shard.count; ++i) {
-        const auto& e = shard.entries[i];
-        if (e.bridgePtr != bridgePtr || e.titleHandle != titleHandle ||
-            e.tableCount != tableCount || e.digestLo != digestLo || e.digestHi != digestHi ||
-            e.bridgeEpoch != bridgeEpoch || e.heapGen != heapGen ||
-            e.halfViewSig != halfViewSig) {
-            continue;
-        }
-        if (!e.lease || e.lease->Count() != tableCount || e.bridgeWeak.expired()) {
-            continue;
-        }
-        if (curFrame != 0ull && e.lastUsedFrame != 0ull &&
-            curFrame > e.lastUsedFrame + kMaxFrameAge) {
-            continue;
-        }
-        outResolved = e.resolved;
-        outLease = e.lease;
-        hit = true;
-        break;
-    }
-    ReleaseSRWLockShared(&shard.lock);
-    return hit;
-}
-
-void SharedReadOnlyTableLeaseCache::Insert(const std::shared_ptr<const Bridge>& bridge,
-            UINT64 titleHandle,
-            UINT tableCount,
-            uint64_t digestLo,
-            uint64_t digestHi,
-            uint64_t bridgeEpoch,
-            uint64_t heapGen,
-            UINT64 curFrame,
-            const gfx::ResolvedGraphicsTable& resolved,
-            Lease* lease,
-            uint64_t halfViewSig) noexcept
-{
-    if (!bridge || !lease || titleHandle == 0ull || tableCount == 0u ||
-        tableCount > kMaxCachedTableCount || lease->Count() != tableCount ||
-        !lease->PoolAllowsReadOnlyCaching()) {
-        return;
-    }
-    const Bridge* const bridgePtr = bridge.get();
-    auto& shard = shards_[ShardIndex(bridgePtr, titleHandle, tableCount, halfViewSig)];
-    std::array<ComPtr<Lease>, kMaxEntriesPerShard> evicted{};
-    size_t evictedCount = 0u;
-    AcquireSRWLockExclusive(&shard.lock);
-    // Purge expired bridges or aged-out frames first.
-    size_t writeIdx = 0u;
-    for (size_t i = 0u; i < shard.count; ++i) {
-        auto& e = shard.entries[i];
-        const bool sameBridge = e.bridgePtr == bridgePtr;
-        const bool sameTable = sameBridge && e.titleHandle == titleHandle;
-        const bool stale = !e.lease || e.bridgeWeak.expired() ||
-            (sameBridge && e.bridgeEpoch != bridgeEpoch) ||
-            (sameTable && e.heapGen != heapGen) ||
-            (curFrame != 0ull && e.lastUsedFrame != 0ull && curFrame > e.lastUsedFrame + kMaxFrameAge);
-        if (stale) {
-            if (e.lease) {
-                totalSlots_.fetch_sub(e.tableCount, std::memory_order_relaxed);
-                evicted[evictedCount++] = std::move(e.lease);
-            }
-            e = {};
-            continue;
-        }
-        if (writeIdx != i) {
-            shard.entries[writeIdx] = std::move(e);
-            e = {};
-        }
-        ++writeIdx;
-    }
-    shard.count = writeIdx;
-
-    const uint64_t seq = ++shard.seq;
-    for (size_t i = 0u; i < shard.count; ++i) {
-        auto& e = shard.entries[i];
-        if (e.bridgePtr == bridgePtr && e.titleHandle == titleHandle &&
-            e.tableCount == tableCount && e.halfViewSig == halfViewSig) {
-            if (e.digestLo == digestLo && e.digestHi == digestHi) {
-                // A concurrent resolve of identical contents may have built
-                // another slice. Keep the existing cache reference.
-                e.lastUsedFrame = curFrame;
-                e.lruSeq = seq;
-                ReleaseSRWLockExclusive(&shard.lock);
-                return;
-            }
-            if (e.lease.Get() != lease) {
-                evicted[evictedCount++] = std::move(e.lease);
-                e.lease = lease;
-            }
-            e.bridgeWeak = bridge;
-            e.digestLo = digestLo;
-            e.digestHi = digestHi;
-            e.bridgeEpoch = bridgeEpoch;
-            e.heapGen = heapGen;
-            e.halfViewSig = halfViewSig;
-            e.resolved = resolved;
-            e.lastUsedFrame = curFrame;
-            e.lruSeq = seq;
-            ReleaseSRWLockExclusive(&shard.lock);
-            return;
-        }
-    }
-
-    const auto reserveSlots = [&](UINT replacedSlots) noexcept {
-        UINT total = LiveSlots();
-        while (total - replacedSlots + tableCount <= kMaxTotalCachedSlots) {
-            if (totalSlots_.compare_exchange_weak(total, total - replacedSlots + tableCount,
-                                                   std::memory_order_relaxed)) {
-                return true;
-            }
-        }
-        return false;
-    };
-    if (shard.count < kMaxEntriesPerShard && reserveSlots(0u)) {
-        auto& dst = shard.entries[shard.count++];
-        dst.bridgeWeak = bridge;
-        dst.bridgePtr = bridgePtr;
-        dst.titleHandle = titleHandle;
-        dst.tableCount = tableCount;
-        dst.digestLo = digestLo;
-        dst.digestHi = digestHi;
-        dst.bridgeEpoch = bridgeEpoch;
-        dst.heapGen = heapGen;
-        dst.halfViewSig = halfViewSig;
-        dst.resolved = resolved;
-        dst.lease = lease;
-        dst.lastUsedFrame = curFrame;
-        dst.lruSeq = seq;
-        ReleaseSRWLockExclusive(&shard.lock);
-        return;
-    }
-
-    if (shard.count > 0u) {
-        size_t victimIdx = 0u;
-        for (size_t i = 1u; i < shard.count; ++i) {
-            if (shard.entries[i].lruSeq < shard.entries[victimIdx].lruSeq) {
-                victimIdx = i;
-            }
-        }
-        auto& victim = shard.entries[victimIdx];
-        if (reserveSlots(victim.tableCount)) {
-            evicted[evictedCount++] = std::move(victim.lease);
-            victim.bridgeWeak = bridge;
-            victim.bridgePtr = bridgePtr;
-            victim.titleHandle = titleHandle;
-            victim.tableCount = tableCount;
-            victim.digestLo = digestLo;
-            victim.digestHi = digestHi;
-            victim.bridgeEpoch = bridgeEpoch;
-            victim.heapGen = heapGen;
-            victim.halfViewSig = halfViewSig;
-            victim.resolved = resolved;
-            victim.lease = lease;
-            victim.lastUsedFrame = curFrame;
-            victim.lruSeq = seq;
-        }
-    }
-    ReleaseSRWLockExclusive(&shard.lock);
-    // evicted leases release outside the SRW lock.
-}
-
-void SharedReadOnlyTableLeaseCache::EvictForBridge(const Bridge* bridgePtr) noexcept
-{
-    if (!bridgePtr) {
-        return;
-    }
-    for (auto& shard : shards_) {
-        std::array<ComPtr<Lease>, kMaxEntriesPerShard> evicted{};
-        size_t evictedCount = 0u;
-        AcquireSRWLockExclusive(&shard.lock);
-        size_t writeIdx = 0u;
-        for (size_t i = 0u; i < shard.count; ++i) {
-            auto& e = shard.entries[i];
-            if (e.bridgePtr == bridgePtr || e.bridgeWeak.expired()) {
-                if (e.lease) {
-                    totalSlots_.fetch_sub(e.tableCount, std::memory_order_relaxed);
-                    evicted[evictedCount++] = std::move(e.lease);
-                }
-                e = {};
-                continue;
-            }
-            if (writeIdx != i) {
-                shard.entries[writeIdx] = std::move(e);
-                e = {};
-            }
-            ++writeIdx;
-        }
-        shard.count = writeIdx;
-        ReleaseSRWLockExclusive(&shard.lock);
-    }
-}
-
-void SharedReadOnlyTableLeaseCache::EvictAll() noexcept
-{
-    for (auto& shard : shards_) {
-        std::array<ComPtr<Lease>, kMaxEntriesPerShard> evicted{};
-        size_t evictedCount = 0u;
-        AcquireSRWLockExclusive(&shard.lock);
-        for (size_t i = 0u; i < shard.count; ++i) {
-            auto& e = shard.entries[i];
-            if (e.lease) {
-                totalSlots_.fetch_sub(e.tableCount, std::memory_order_relaxed);
-                evicted[evictedCount++] = std::move(e.lease);
-            }
-            e = {};
-        }
-        shard.count = 0u;
-        ReleaseSRWLockExclusive(&shard.lock);
-    }
-}
-
-size_t SharedReadOnlyTableLeaseCache::ShardIndex(const Bridge* bridgePtr, UINT64 handle, UINT count,
-                         uint64_t halfViewSig) noexcept
-{
-    uint64_t x = handle ^
-                 (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bridgePtr)) * 0x9E3779B185EBCA87ull) ^
-                 (static_cast<uint64_t>(count) * 0x94D049BB133111EBull) ^
-                 (halfViewSig * 0x517CC1B727220A95ull);
-    x ^= x >> 33u;
-    x *= 0xFF51AFD7ED558CCDull;
-    x ^= x >> 33u;
-    return static_cast<size_t>(x) & (kShardCount - 1u);
 }
 
 const scarlett_compute::RootSignatureCatalog::Entry* ResolveTitleRootEntryLazy(
@@ -1384,8 +1142,9 @@ GraphicsTableTokenScan ScanGraphicsCpuMirrorTableTokens(
     out.reusable = reusable;
     out.tokenDigestLo = reusable ? scan.tokenDigestLo ^ std::rotl(scan.cbvDigestLo, 17) : 0ull;
     out.tokenDigestHi = reusable ? scan.tokenDigestHi ^ std::rotl(scan.cbvDigestHi, 31) : 0ull;
+    out.populatedDigestLo = reusable ? scan.populatedDigestLo ^ std::rotl(scan.cbvDigestLo, 17) : 0ull;
+    out.populatedDigestHi = reusable ? scan.populatedDigestHi ^ std::rotl(scan.cbvDigestHi, 31) : 0ull;
     out.allTokensMirrored = reusable && scan.allSlotsMirrored;
-    out.readOnlyCrossListSafe = reusable && scan.ordinarySrvOnly;
     out.scanCompletedNoCbv = scanned && !scan.hasCbvToken;
     return out;
 }
@@ -1394,7 +1153,6 @@ void CommitResolvedTableLeasesToCache(
     const ScarlettCommandList& list,
     TranslatedResolvers& resolvers) noexcept
 {
-    const UINT64 curFrame = CurrentTranslatedFrameIndex(list);
     const bool leasesLive = (list.dynamicTableLeasesGeneration == list.recordingGeneration);
     for (UINT i = 0u; i < resolvers.cachedTableCount; ++i) {
         auto& ct = resolvers.cachedTables[i];
@@ -1404,7 +1162,9 @@ void CommitResolvedTableLeasesToCache(
         if (ct.isDirectVisible) {
             GetTranslatedTableLeaseListCache().Insert(
                 &list, list.recordingGeneration, list.cpuCopyMutationEpoch, ct.titleHandle, ct.tableCount,
-                ct.tokenDigestLo, ct.tokenDigestHi, SIZE_MAX, nullptr, true,
+                ct.tokenDigestLo, ct.tokenDigestHi,
+                ct.populatedEnd, ct.populatedDigestLo, ct.populatedDigestHi,
+                SIZE_MAX, nullptr, true, ct.hasUnresolvedSlot,
                 ct.umaBuffersRefreshed, ct.resolved,
                 ct.aliasTwinCreateSeq, ct.aliasRegistryEpoch, std::move(ct.aliasAccess),
                 ct.bridgeEpoch, ct.heapGen, ct.halfViewSig);
@@ -1419,16 +1179,12 @@ void CommitResolvedTableLeasesToCache(
         }
         GetTranslatedTableLeaseListCache().Insert(
             &list, list.recordingGeneration, list.cpuCopyMutationEpoch, ct.titleHandle, ct.tableCount,
-            ct.tokenDigestLo, ct.tokenDigestHi, ct.leaseIndex, ct.leasePtr, false,
+            ct.tokenDigestLo, ct.tokenDigestHi,
+            ct.populatedEnd, ct.populatedDigestLo, ct.populatedDigestHi,
+            ct.leaseIndex, ct.leasePtr, false, ct.hasUnresolvedSlot,
             ct.umaBuffersRefreshed, ct.resolved,
             ct.aliasTwinCreateSeq, ct.aliasRegistryEpoch, std::move(ct.aliasAccess),
             ct.bridgeEpoch, ct.heapGen, ct.halfViewSig);
-        if (ct.readOnlyCrossListSafe && !ct.fromSharedCache && list.descriptors) {
-            SharedReadOnlyTableLeaseCache::Instance().Insert(
-                list.descriptors, ct.titleHandle, ct.tableCount,
-                ct.tokenDigestLo, ct.tokenDigestHi, ct.bridgeEpoch, ct.heapGen,
-                curFrame, ct.resolved, lease, ct.halfViewSig);
-        }
     }
 }
 
@@ -1992,11 +1748,6 @@ void TraceResult(const ScarlettCommandList& list, const TranslatedGraphicsComman
 } // namespace translated_gfx_detail
 
 using namespace translated_gfx_detail;
-
-void EvictSharedReadOnlyTableLeaseCache() noexcept
-{
-    SharedReadOnlyTableLeaseCache::Instance().EvictAll();
-}
 
 void GetTranslatedGraphicsSkipBreakdown(gfx::TranslatedGraphicsSkipBreakdown& out) noexcept
 {

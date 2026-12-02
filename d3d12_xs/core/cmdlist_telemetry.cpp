@@ -886,6 +886,7 @@ private:
                     "[pc_compat][cmd_alloc_telemetry] "
                     "allocCreated=%llu allocResets=%llu allocRebuilds=%llu allocFail=%llu "
                     "allocFenceSkips=%llu allocClosedOpen=%llu allocMaxRes=%u allocThresh=%u "
+                    "reclaimed(lists=%llu leases=%llu) "
                     "openList(kept=%llu resetSkip=%llu closeMismatch=%llu closeExec=%llu closeDestroy=%llu)\n",
                     static_cast<unsigned long long>(allocStats.createdCount),
                     static_cast<unsigned long long>(allocStats.totalResets),
@@ -895,6 +896,8 @@ private:
                     static_cast<unsigned long long>(allocStats.deferredOpenClosed),
                     static_cast<unsigned>(allocStats.maxResetCount),
                     static_cast<unsigned>(allocStats.threshold),
+                    static_cast<unsigned long long>(allocStats.reclaimedLists),
+                    static_cast<unsigned long long>(allocStats.reclaimedLeases),
                     static_cast<unsigned long long>(g_openListOptTelemetry.keptOpen.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(g_openListOptTelemetry.resetSkips.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(g_openListOptTelemetry.closedByMismatch.load(std::memory_order_relaxed)),
@@ -1166,8 +1169,6 @@ private:
                             static_cast<unsigned long long>(ms.profUdSyncCbvCalls),
                             static_cast<unsigned long long>(ms.profUdSyncMatCalls)));
                     }
-                    const UINT sharedCacheSlots =
-                        translated_gfx_detail::SharedReadOnlyTableLeaseCache::Instance().LiveSlots();
                     for (const auto& entry : bridge->SnapshotDescriptorPools()) {
                         const auto& pool = entry.pool;
                         appendFmt(std::snprintf(line, sizeof(line),
@@ -1175,7 +1176,7 @@ private:
                             "capacity=%u used=%u peakUsed=%u free=%u minFree=%u largestFreeRun=%u freeRuns=%u "
                             "liveLeases=%u peakLiveLeases=%u totalAllocCount=%llu totalReleaseCount=%llu "
                             "highEndAllocCount=%llu lowEndAllocCount=%llu pressureDrainCalls=%llu "
-                            "pressureDrainSucceeded=%llu pressureDrainFailed=%llu sharedReadOnlyCacheSlots=%u\n",
+                            "pressureDrainSucceeded=%llu pressureDrainFailed=%llu activeShareHits=%llu\n",
                             static_cast<unsigned long long>(entry.heapId), static_cast<UINT>(entry.type),
                             entry.baseSlot, pool.capacity, pool.usedSlots, pool.peakUsedSlots, pool.freeSlots,
                             pool.minFreeSlots, pool.largestFreeRun, pool.freeRunCount, pool.liveLeaseCount,
@@ -1185,7 +1186,8 @@ private:
                             static_cast<unsigned long long>(pool.lowEndAllocCount),
                             static_cast<unsigned long long>(pool.pressureDrainCalls),
                             static_cast<unsigned long long>(pool.pressureDrainSucceeded),
-                            static_cast<unsigned long long>(pool.pressureDrainFailed), sharedCacheSlots));
+                            static_cast<unsigned long long>(pool.pressureDrainFailed),
+                            static_cast<unsigned long long>(pool.activeShareHits)));
                     }
                     appendFmt(std::snprintf(line, sizeof(line),
                         "[pc_compat][srv_table_reuse] candidates=%llu hits=%llu pendingCandidates=%llu pendingHits=%llu\n",

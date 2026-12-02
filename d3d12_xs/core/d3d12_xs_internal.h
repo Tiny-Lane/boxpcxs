@@ -1580,7 +1580,6 @@ void ApplyInitialPipelineState(
     ScarlettCommandList* self,
     D3D12_COMMAND_LIST_TYPE listType,
     ID3D12PipelineState* initialState) noexcept;
-void EvictSharedReadOnlyTableLeaseCache() noexcept;
 
 // ---------------------------------------------------------------------------
 // 6. ScarlettDescriptorHeap

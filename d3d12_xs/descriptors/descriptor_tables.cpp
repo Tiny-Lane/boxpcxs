@@ -1,11 +1,6 @@
 #include "../scarlett_descriptor_bridge.h"
 #include <optional>
 
-namespace pc_compat::scarlett_compute {
-using BridgeLeaseEvictFn = void (*)(const ScarlettDescriptorBridge* bridge) noexcept;
-void RegisterBridgeLeaseEvictHook(BridgeLeaseEvictFn fn) noexcept;
-} // namespace pc_compat::scarlett_compute
-
 namespace pc_compat {
 
 Microsoft::WRL::ComPtr<ScarlettDescriptorBridge::DynamicTableLease>
@@ -22,9 +17,9 @@ ScarlettDescriptorBridge::LeaseDynamicViews(const Heap& heap, UINT count,
     if (!lease) {
         return {};
     }
-    // Pack 1-slot views and explicitly tagged tail reservations from the high end
-    // so short-lived wide tables coalesce cleanly at the low end without nails.
-    const bool useHighEnd = fromHighEnd || (count == 1u);
+    // Pack small leases (<=16 slots) and explicitly tagged tail reservations at
+    // the high end so wide tables coalesce cleanly at the low end without nails.
+    const bool useHighEnd = fromHighEnd || (count <= 16u);
     if (!heap.dynamicPool_->AllocateDynamicSlice(count, base, allowPressureDrain, useHighEnd)) {
         return {};
     }
@@ -51,7 +46,7 @@ ScarlettDescriptorBridge::DynamicTableLease::~DynamicTableLease()
             std::memset(mapped + base_, 0, SIZE_T{zeroCount} * sizeof(uint32_t));
         }
     }
-    pool_->ReleaseDynamicSlice(base_, count_);
+    pool_->ReleaseLeaseSlice(base_, count_, this);
 }
 
 ULONG STDMETHODCALLTYPE ScarlettDescriptorBridge::DynamicTableLease::Release()
@@ -61,159 +56,6 @@ ULONG STDMETHODCALLTYPE ScarlettDescriptorBridge::DynamicTableLease::Release()
         delete this;
     }
     return remaining;
-}
-
-void ScarlettDescriptorBridge::OnBridgeLeaseOomHook(
-    const ScarlettDescriptorBridge* bridge) noexcept
-{
-    if (bridge) {
-        bridge->EvictAllReusableSrvLeases();
-    }
-}
-
-void ScarlettDescriptorBridge::EvictAllReusableSrvLeases() const noexcept
-{
-    std::array<std::shared_ptr<DynamicTablePool>, 16u> pools{};
-    size_t poolCount = 0u;
-    std::vector<std::shared_ptr<DynamicTablePool>> extraPools;
-    {
-        BridgeSharedLockGuard lock(*this);
-        const auto& viewHeaps =
-            heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)];
-        for (const Heap* heap : viewHeaps) {
-            if (!heap || !heap->dynamicPool_ ||
-                heap->dynamicPool_->srvReuseEntryCount_.load(std::memory_order_acquire) == 0u) {
-                continue;
-            }
-            if (poolCount < pools.size()) {
-                pools[poolCount++] = heap->dynamicPool_;
-            } else {
-                try {
-                    extraPools.push_back(heap->dynamicPool_);
-                } catch (const std::bad_alloc&) {
-                }
-            }
-        }
-    }
-    // Drain strictly outside Bridge::mutex_ so releasing lease ComPtrs never
-    // inverts lock order with heap unregistration or resource destroy callbacks.
-    for (size_t i = 0u; i < poolCount; ++i) {
-        pools[i]->ClearReusableSrvCache();
-    }
-    for (const auto& pool : extraPools) {
-        pool->ClearReusableSrvCache();
-    }
-}
-
-bool ScarlettDescriptorBridge::EvictReusableSrvLeasesForResource(
-    const ID3D12Resource* resource,
-    const ID3D12Resource* unwrapped) const noexcept
-{
-    if (!resource) {
-        return false;
-    }
-    const uint64_t mask1 = DynamicTablePool::ResourceBloomMask(resource);
-    const uint64_t mask2 = (unwrapped && unwrapped != resource)
-        ? DynamicTablePool::ResourceBloomMask(unwrapped) : 0ull;
-    std::array<std::shared_ptr<DynamicTablePool>, 16u> pools{};
-    size_t poolCount = 0u;
-    std::vector<std::shared_ptr<DynamicTablePool>> extraPools;
-    {
-        BridgeSharedLockGuard lock(*this);
-        const auto& viewHeaps =
-            heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)];
-        for (const Heap* heap : viewHeaps) {
-            if (!heap || !heap->dynamicPool_ ||
-                heap->dynamicPool_->srvReuseEntryCount_.load(std::memory_order_acquire) == 0u) {
-                continue;
-            }
-            if (poolCount < pools.size()) {
-                pools[poolCount++] = heap->dynamicPool_;
-            } else {
-                try {
-                    extraPools.push_back(heap->dynamicPool_);
-                } catch (const std::bad_alloc&) {
-                }
-            }
-        }
-    }
-    bool removedAny = false;
-    const auto evictPool = [&](DynamicTablePool& pool) noexcept {
-        size_t cursor = 0u;
-        while (cursor < DynamicTablePool::kSrvReuseSetCount) {
-            std::array<ComPtr<IUnknown>, 64u> batch{};
-            size_t batchCount = 0u;
-            {
-                std::lock_guard poolLock(pool.mutex);
-                if (!pool.reusableSrvSets_ ||
-                    pool.srvReuseEntryCount_.load(std::memory_order_relaxed) == 0u) {
-                    break;
-                }
-                UINT freedSlots = 0u;
-                UINT freedEntries = 0u;
-                while (cursor < DynamicTablePool::kSrvReuseSetCount && batchCount < batch.size()) {
-                    auto& set = (*pool.reusableSrvSets_)[cursor];
-                    bool setFinished = true;
-                    for (auto& way : set.ways) {
-                        if (!way.keepAlive || !way.lease) {
-                            continue;
-                        }
-                        const bool bloomHit =
-                            ((way.resourceBloom & mask1) == mask1) ||
-                            (mask2 != 0ull && (way.resourceBloom & mask2) == mask2);
-                        if (!bloomHit) {
-                            continue;
-                        }
-                        bool matched = false;
-                        for (const ID3D12Resource* slotRes : way.lease->reuseSlotResources_) {
-                            if (slotRes == resource ||
-                                (unwrapped && unwrapped != resource && slotRes == unwrapped)) {
-                                matched = true;
-                                break;
-                            }
-                        }
-                        if (!matched) {
-                            continue;
-                        }
-                        if (batchCount == batch.size()) {
-                            setFinished = false;
-                            break;
-                        }
-                        batch[batchCount++] = std::move(way.keepAlive);
-                        freedSlots += way.count;
-                        ++freedEntries;
-                        way = {};
-                        removedAny = true;
-                    }
-                    if (setFinished) {
-                        ++cursor;
-                    }
-                }
-                if (freedSlots != 0u) {
-                    const UINT curSlots = pool.srvReusePinnedSlots_.load(std::memory_order_relaxed);
-                    pool.srvReusePinnedSlots_.store(
-                        (curSlots > freedSlots) ? (curSlots - freedSlots) : 0u,
-                        std::memory_order_release);
-                }
-                if (freedEntries != 0u) {
-                    const UINT curEntries = pool.srvReuseEntryCount_.load(std::memory_order_relaxed);
-                    pool.srvReuseEntryCount_.store(
-                        (curEntries > freedEntries) ? (curEntries - freedEntries) : 0u,
-                        std::memory_order_release);
-                }
-            }
-            for (size_t i = 0u; i < batchCount; ++i) {
-                batch[i].Reset();
-            }
-        }
-    };
-    for (size_t i = 0u; i < poolCount; ++i) {
-        evictPool(*pools[i]);
-    }
-    for (const auto& pool : extraPools) {
-        evictPool(*pool);
-    }
-    return removedAny;
 }
 
 HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandle, UINT tableCount,
@@ -239,11 +81,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
     std::span<const uint32_t> halfViewRelSlots, UINT* outResolvedCount,
     UINT minimumSpan) const noexcept
 {
-    static std::once_flag s_evictHookOnce;
-    std::call_once(s_evictHookOnce, []() noexcept {
-        scarlett_compute::RegisterBridgeLeaseEvictHook(
-            &ScarlettDescriptorBridge::OnBridgeLeaseOomHook);
-    });
     UINT failedLeaseReq = 0u;
     std::shared_ptr<DynamicTablePool> failedPool;
     HRESULT hr = ResolveGpuTableForTranslatedOnce(
@@ -388,7 +225,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 matchedHeap ? matchedHeap->RawViewsBase() : 0u,
                 hasDynPool ? matchedHeap->dynamicPool_->base : 0u,
                 static_cast<unsigned long long>(hasDynPool
-                    ? matchedHeap->dynamicPool_->srvReuseHits.load(std::memory_order_relaxed) : 0ull),
+                    ? matchedHeap->dynamicPool_->activeShareHits.load(std::memory_order_relaxed) : 0ull),
                 halfViewRelSlots.size(),
                 mirrorOn, heapTypeVal,
                 requireFullSpan ? 1u : 0u,
@@ -774,12 +611,15 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         return DirectCbvSyncStatus::Synced;
     };
 
-    const auto publishLease = [&](ComPtr<DynamicTableLease>& lease) noexcept -> HRESULT {
-        if (!descriptor_bridge_detail::TableResultCovers(
-                clampedCount, lease->Count(), outResolvedCount ? requiredSpan : clampedCount)) {
+    const auto publishLease = [&](ComPtr<DynamicTableLease>& lease,
+                                  UINT coveredCount = 0u) noexcept -> HRESULT {
+        const UINT effectiveCount = (coveredCount != 0u) ? coveredCount : lease->Count();
+        if (effectiveCount > lease->Count() ||
+            !descriptor_bridge_detail::TableResultCovers(
+                clampedCount, effectiveCount, outResolvedCount ? requiredSpan : clampedCount)) {
             return recordResolveFailure("lease_partial", E_OUTOFMEMORY);
         }
-        publishTable(lease->BaseIndex(), lease->Count());
+        publishTable(lease->BaseIndex(), effectiveCount);
         *outLease = std::move(lease);
         cpuMirrorStats_.resolveDynLease.fetch_add(1ull, std::memory_order_relaxed);
         return S_OK;
@@ -790,13 +630,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                            const CpuMirrorToken* preReadTokens,
                                            UINT preReadCount,
                                            const PreRestagedCbvSlot* preRestagedCbvs = nullptr,
-                                           UINT preRestagedCbvCount = 0u,
-                                           bool* completeSrvSnapshot = nullptr,
-                                           uint64_t snapshotEpoch = 0ull,
-                                           const CpuMirrorToken* rawSourceTokens = nullptr,
-                                           ID3D12Resource* const* expectedSlotResources = nullptr,
-                                           ID3D12Resource** outResolvedSlotResources = nullptr,
-                                           uint64_t snapshotInvalidationEpoch = 0ull) noexcept -> HRESULT {
+                                           UINT preRestagedCbvCount = 0u) noexcept -> HRESULT {
         const UINT dynBase = lease->BaseIndex();
         const UINT64 popStart = s_udProfEnabled ? udQpcNow() : 0ull;
         UINT64 popSyncTicks = 0ull;
@@ -946,9 +780,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     chunkStrides[i] = 0u;
                     const UINT relIdx = chunkBase + i;
                     const UINT srcSlot = index + relIdx;
-                    if (outResolvedSlotResources != nullptr) {
-                        outResolvedSlotResources[relIdx] = nullptr;
-                    }
                     const D3D12_CPU_DESCRIPTOR_HANDLE dstVis{
                         static_cast<SIZE_T>(matchedHeap->cpuRanges_[2].At(dynBase + relIdx))};
                     const bool isHalfSlot =
@@ -959,17 +790,18 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     }
                     if (curTokens[i].magic == kCpuMirrorTokenMagic) {
                         const uint8_t tokenKind = UnpackKind(curTokens[i].kindAndGen);
+                        const bool tokenCanRematerialize =
+                            IsPendingRawToken(curTokens[i]) ||
+                            tokenKind == kCpuMirrorKindLazySrv ||
+                            tokenKind == kCpuMirrorKindLazyUav ||
+                            tokenKind == kCpuMirrorKindDeferredUmaTex;
                         const bool useStagingCache =
                             !isHalfSlot &&
                             (matchedHeap->viewStripes_ && directSigs != nullptr && srcSlot < directSigCount &&
                              tokenKind != kCpuMirrorKindCbv);
                         const uint64_t sig = ComputeCpuMirrorTokenSig(curTokens[i]);
-                        const CpuMirrorToken& stagingTok =
-                            (rawSourceTokens != nullptr && relIdx < preReadCount)
-                                ? rawSourceTokens[relIdx] : curTokens[i];
-                        const uint64_t stagingSig =
-                            (stagingTok.magic == kCpuMirrorTokenMagic)
-                                ? ComputeCpuMirrorTokenSig(stagingTok) : 0ull;
+                        const CpuMirrorToken& stagingTok = curTokens[i];
+                        const uint64_t stagingSig = sig;
                         if (useStagingCache && stagingSig != 0ull) {
                             const auto stagingMatches = [&]() noexcept {
                                 return directSigs[srcSlot].load(std::memory_order_acquire) == stagingSig &&
@@ -1010,8 +842,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             if (stagingMatches()) {
                                 const auto found = stripe.views.find(srcSlot);
                                 const bool hasStagedView = (found != stripe.views.end() && found->second != nullptr);
-                                ID3D12Resource* const stagedRes =
-                                    hasStagedView ? found->second->resource.Get() : nullptr;
                                 bool hasUavShadow = false;
                                 UavShadowEntry stagedShadow{};
                                 if (matchedHeap->HasMetaBit(srcSlot) &&
@@ -1024,57 +854,38 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         stagedShadow = uavFound->second;
                                     }
                                 }
-                                bool stagingAccepted = true;
-                                if (completeSrvSnapshot != nullptr) {
-                                    const bool expectedResOk =
-                                        (expectedSlotResources == nullptr ||
-                                         expectedSlotResources[relIdx] == nullptr ||
-                                         stagedRes == expectedSlotResources[relIdx]);
-                                    const bool dimOk =
-                                        !hasStagedView ||
-                                        (tokenKind != kCpuMirrorKindDeferredUmaTex) ||
-                                        (found->second->srv.ViewDimension != D3D12_SRV_DIMENSION_BUFFER);
-                                    stagingAccepted = hasStagedView &&
-                                        !found->second->unordered &&
-                                        stagedRes != nullptr &&
-                                        !hasUavShadow &&
-                                        expectedResOk &&
-                                        dimOk;
+                                if (hasStagedView) {
+                                    lease->views_.push_back(found->second);
+                                } else if (tokenCanRematerialize) {
+                                    lease->hasUnresolvedSlot_ = true;
                                 }
-                                if (stagingAccepted) {
-                                    if (hasStagedView) {
-                                        lease->views_.push_back(found->second);
+                                if (hasUavShadow) {
+                                    lease->resources_.push_back(stagedShadow.shadowResource);
+                                    if (stagedShadow.sourceNativeResource) {
+                                        lease->resources_.push_back(stagedShadow.sourceNativeResource);
                                     }
-                                    if (hasUavShadow) {
-                                        lease->resources_.push_back(stagedShadow.shadowResource);
-                                        if (stagedShadow.sourceNativeResource) {
-                                            lease->resources_.push_back(stagedShadow.sourceNativeResource);
-                                        }
-                                        lease->uavShadows_.push_back(std::move(stagedShadow));
-                                    }
-                                    if (outResolvedSlotResources != nullptr) {
-                                        outResolvedSlotResources[relIdx] = stagedRes;
-                                    }
-                                    const UINT s = matchedHeap->GetSlotEncodedStride(srcSlot);
-                                    chunkStrides[i] = s;
-                                    if (s != 0u) {
-                                        chunkHasNonZeroStride = true;
-                                    }
-                                    queueStagingCopy(relIdx);
-                                    stagingLocks[stagingLockCount++] = std::move(stripeLock);
-                                    if (wasAlreadySynced) {
-                                        if (tokenKind == kCpuMirrorKindSrv) {
-                                            ++chunkSrvHits;
-                                        } else if (tokenKind == kCpuMirrorKindUav) {
-                                            ++chunkUavHits;
-                                        } else if (tokenKind == kCpuMirrorKindLazySrv ||
-                                                   tokenKind == kCpuMirrorKindLazyUav ||
-                                                   tokenKind == kCpuMirrorKindDeferredUmaTex) {
-                                            ++chunkLazyHits;
-                                        }
-                                    }
-                                    continue;
+                                    lease->uavShadows_.push_back(std::move(stagedShadow));
+                                    lease->maxUavShadowRelSlot_ = (std::max)(lease->maxUavShadowRelSlot_, relIdx + 1u);
                                 }
+                                const UINT s = matchedHeap->GetSlotEncodedStride(srcSlot);
+                                chunkStrides[i] = s;
+                                if (s != 0u) {
+                                    chunkHasNonZeroStride = true;
+                                }
+                                queueStagingCopy(relIdx);
+                                stagingLocks[stagingLockCount++] = std::move(stripeLock);
+                                if (wasAlreadySynced) {
+                                    if (tokenKind == kCpuMirrorKindSrv) {
+                                        ++chunkSrvHits;
+                                    } else if (tokenKind == kCpuMirrorKindUav) {
+                                        ++chunkUavHits;
+                                    } else if (tokenKind == kCpuMirrorKindLazySrv ||
+                                               tokenKind == kCpuMirrorKindLazyUav ||
+                                               tokenKind == kCpuMirrorKindDeferredUmaTex) {
+                                        ++chunkLazyHits;
+                                    }
+                                }
+                                continue;
                             }
                         }
                         {
@@ -1135,23 +946,10 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     }
                                 }
                                 if (matOk) {
-                                    if (completeSrvSnapshot != nullptr) {
-                                        ID3D12Resource* const resolvedSlotRes = retainedRes.Get();
-                                        const bool expectedResOk =
-                                            (expectedSlotResources == nullptr ||
-                                             expectedSlotResources[relIdx] == nullptr ||
-                                             resolvedSlotRes == expectedSlotResources[relIdx]);
-                                        if (!resolvedSlotRes || retainedCounter != nullptr ||
-                                            extraRawShadowRes != nullptr ||
-                                            shadowEntry.shadowResource != nullptr ||
-                                            !expectedResOk) {
-                                            *completeSrvSnapshot = false;
-                                        } else if (outResolvedSlotResources != nullptr) {
-                                            outResolvedSlotResources[relIdx] = resolvedSlotRes;
-                                        }
-                                    }
                                     if (retainedRes) {
                                         lease->resources_.push_back(std::move(retainedRes));
+                                    } else if (tokenCanRematerialize) {
+                                        lease->hasUnresolvedSlot_ = true;
                                     }
                                     if (retainedCounter) {
                                         lease->resources_.push_back(std::move(retainedCounter));
@@ -1164,6 +962,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                             lease->resources_.push_back(shadowEntry.sourceNativeResource);
                                         }
                                         lease->uavShadows_.push_back(std::move(shadowEntry));
+                                        lease->maxUavShadowRelSlot_ = (std::max)(lease->maxUavShadowRelSlot_, relIdx + 1u);
                                     }
                                     chunkStrides[i] = encodedStride;
                                     if (encodedStride != 0u) {
@@ -1176,8 +975,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                            curTokens[i].view.encodedStride != 0u) {
                                     return recordResolveFailure("lease_buffer_srv_materialize_failed", E_FAIL);
                                 } else {
-                                    if (completeSrvSnapshot) {
-                                        *completeSrvSnapshot = false;
+                                    if (tokenCanRematerialize) {
+                                        lease->hasUnresolvedSlot_ = true;
                                     }
                                     writeNullDynamicSlot(relIdx, dstVis);
                                     cpuMirrorStats_.nullSlots.fetch_add(1ull, std::memory_order_relaxed);
@@ -1185,9 +984,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             }
                         }
                     } else if (matchedHeap->initialized_[srcSlot].load(std::memory_order_acquire) != 0u) {
-                        if (completeSrvSnapshot != nullptr) {
-                            *completeSrvSnapshot = false;
-                        }
                         if (matchedHeap->IsDirty(srcSlot) ||
                             ((matchedHeap->lazySrvCount_.load(std::memory_order_acquire) != 0u ||
                               matchedHeap->lazyUavCount_.load(std::memory_order_acquire) != 0u) &&
@@ -1219,6 +1015,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         lease->resources_.push_back(found->second.sourceNativeResource);
                                     }
                                     lease->uavShadows_.push_back(found->second);
+                                    lease->maxUavShadowRelSlot_ = (std::max)(lease->maxUavShadowRelSlot_, relIdx + 1u);
                                 }
                             }
                             if (matchedHeap->lazyUavCount_.load(std::memory_order_acquire) != 0u) {
@@ -1250,6 +1047,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         }
                                         if (rawShadowEntry.shadowResource) {
                                             lease->uavShadows_.push_back(std::move(rawShadowEntry));
+                                            lease->maxUavShadowRelSlot_ = (std::max)(lease->maxUavShadowRelSlot_, relIdx + 1u);
                                         }
                                     }
                                     s = halfInfo.encodedStride;
@@ -1274,6 +1072,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         }
                                         if (rawShadowEntry.shadowResource) {
                                             lease->uavShadows_.push_back(std::move(rawShadowEntry));
+                                            lease->maxUavShadowRelSlot_ = (std::max)(lease->maxUavShadowRelSlot_, relIdx + 1u);
                                         }
                                     }
                                     s = halfInfo.encodedStride;
@@ -1332,15 +1131,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 lease->strides_ = strideRes;
             }
         }
-        // Canonical pending tokens are an optimization of an existing title
-        // snapshot, not authority to reuse a record across resource invalidation.
-        if ((snapshotEpoch != 0ull && DirectMirrorCacheEpoch() != snapshotEpoch) ||
-            (snapshotInvalidationEpoch != 0ull &&
-             vaInvalidationEpoch_.load(std::memory_order_acquire) != snapshotInvalidationEpoch) ||
-            ((snapshotEpoch != 0ull || snapshotInvalidationEpoch != 0ull) &&
-             completeSrvSnapshot && !*completeSrvSnapshot)) {
-            return E_PENDING;
-        }
         return publishLease(lease);
     };
 
@@ -1352,40 +1142,29 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             return recordResolveFailure(failureReason, E_OUTOFMEMORY, clampedCount);
         }
         auto& pool = *matchedHeap->dynamicPool_;
-        const auto tokenCount = static_cast<size_t>(clampedCount);
         const uint64_t epoch = DirectMirrorCacheEpoch();
         const uint64_t invEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
         const uint64_t recEvictEpoch = cpuMirrorRecordEvictionEpoch_.load(std::memory_order_acquire);
         const uint64_t texEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
-        auto* const store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
+        const uint64_t topEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
 
-        // Read-only SRV tables (including empty/null padding holes, concrete SRVs,
-        // already-materialized LazySrvs, DeferredUmaTex views, and already-materialized
-        // PendingRaw SRVs resolved without triggering decode) participate in the
-        // 256x4 bounded owning reuse cache. CBVs, UAVs, shadows, and half overrides
-        // remain excluded.
-        std::array<CpuMirrorToken, 256u> canonical;
-        std::array<DynamicTableLease::ReuseSlotKey, 256u> slotKeys{};
-        std::array<ID3D12Resource*, 256u> expectedRes{};
-        std::array<ID3D12Resource*, 256u> resolvedRes{};
-        std::vector<ComPtr<ScarlettResource>> keepLazyAlive;
-        bool hasCanonicalPending = false;
+        // Zero-pin weak active-lease sharing: deduplicates live tables (including
+        // CBV, SRV, UAV, Lazy, PendingRaw, DeferredUmaTex, empty holes, and
+        // same-source prefix spans such as 181 vs 182) without pinning pool slots.
+        std::array<DynamicTablePool::ActiveSlotKey, 256u> slotKeys{};
+        std::array<PreRestagedCbvSlot, 64u> localPreCbvs{};
+        UINT localPreCbvCount = 0u;
+        if (preCbvs && preCbvCount > 0u) {
+            localPreCbvCount = (std::min)(preCbvCount, static_cast<UINT>(localPreCbvs.size()));
+            std::copy_n(preCbvs, localPreCbvCount, localPreCbvs.data());
+        }
+        CbvRestageFn cbvFn = nullptr;
+        void* cbvCtx = nullptr;
+        bool cbvFnLoaded = false;
+        std::atomic<uint64_t>* const directSigs = matchedHeap->EnsureLastSyncedTokenSigs();
+        const UINT directSigCount = directSigs ? matchedHeap->lastSyncedTokenSigCount_ : 0u;
         bool hasDeferredUmaTex = false;
-        bool reusable = clampedCount != 0u && clampedCount <= canonical.size() &&
-            preCbvCount == 0u && halfViewRelSlots.empty() &&
-            store != nullptr && !pool.srvReuseClosed_.load(std::memory_order_acquire);
-        const auto srvDescNeedsRawShadow = [&](const D3D12_SHADER_RESOURCE_VIEW_DESC& srvDesc) noexcept -> bool {
-            if (srvDesc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
-                return false;
-            }
-            UINT64 start = 0ull;
-            UINT64 size = 0ull;
-            bool needsShadow = false;
-            if (matchedHeap->HasRawTwins()) {
-                return !TryComputeRawTwinBufferSrvRange(srvDesc, start, size, needsShadow) || needsShadow;
-            }
-            return TryComputeRawBufferSrvRange(srvDesc, start, size, needsShadow) && needsShadow;
-        };
+        bool shareable = (clampedCount != 0u && clampedCount <= slotKeys.size() && halfViewRelSlots.empty());
         const auto epochsCurrent = [&]() noexcept -> bool {
             return DirectMirrorCacheEpoch() == epoch &&
                 vaInvalidationEpoch_.load(std::memory_order_acquire) == invEpoch &&
@@ -1393,371 +1172,272 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 (!hasDeferredUmaTex ||
                  deferredTexEvictEpoch_.load(std::memory_order_acquire) == texEvictEpoch);
         };
-        if (reusable) {
+        if (shareable) {
             for (UINT i = 0u; i < clampedCount; ++i) {
                 const auto& token = tokens[i];
+                const UINT srcSlot = index + i;
                 if (token.magic != kCpuMirrorTokenMagic) {
-                    if (matchedHeap->initialized_[index + i].load(std::memory_order_acquire) != 0u) {
-                        reusable = false;
+                    if (matchedHeap->initialized_[srcSlot].load(std::memory_order_acquire) == 0u) {
+                        slotKeys[i] = DynamicTablePool::ActiveSlotKey{};
+                        continue;
+                    }
+                    if (matchedHeap->IsDirty(srcSlot) ||
+                        ((matchedHeap->lazySrvCount_.load(std::memory_order_acquire) != 0u ||
+                          matchedHeap->lazyUavCount_.load(std::memory_order_acquire) != 0u) &&
+                         matchedHeap->HasMetaBit(srcSlot))) {
+                        shareable = false;
                         break;
                     }
-                    canonical[i] = CpuMirrorToken{};
-                    slotKeys[i] = DynamicTableLease::ReuseSlotKey{};
-                    expectedRes[i] = nullptr;
+                    const uint64_t qk = matchedHeap->slotQuickKeys_[srcSlot].load(std::memory_order_acquire);
+                    const uint64_t ds = (directSigs && srcSlot < directSigCount)
+                        ? directSigs[srcSlot].load(std::memory_order_acquire) : 0ull;
+                    slotKeys[i].w0 = (uint64_t{srcSlot} << 32u) | uint64_t{matchedHeap->GetSlotEncodedStride(srcSlot)};
+                    slotKeys[i].w1 = qk ^ SplitMix64(ds);
+                    slotKeys[i].w2 = (1ull << 56u);
                     continue;
                 }
-                CpuMirrorToken effTok = token;
-                std::shared_ptr<const MirrorViewRecord> rec;
-                if (IsPendingRawToken(token)) {
-                    if (UnpackKind(token.kindAndGen) != kCpuMirrorKindLazySrv ||
-                        !ResolvePendingRawToken(token, /*allowMaterialize=*/false, effTok, nullptr, &rec) ||
-                        IsPendingRawToken(effTok) || !rec) {
-                        reusable = false;
+                const uint8_t kind = UnpackKind(token.kindAndGen);
+                if (kind == kCpuMirrorKindCbv) {
+                    if (token.cbv.titleAddr == 0ull) {
+                        slotKeys[i] = DynamicTablePool::ActiveSlotKey{};
+                        continue;
+                    }
+                    const uint32_t gen = UnpackGen(token.kindAndGen);
+                    if (gen == 0u || gen != CbvTokenCheck(token)) {
+                        shareable = false;
                         break;
                     }
-                    hasCanonicalPending = true;
-                } else {
-                    const uint8_t kind = UnpackKind(token.kindAndGen);
-                    if (kind != kCpuMirrorKindSrv &&
-                        kind != kCpuMirrorKindLazySrv &&
-                        kind != kCpuMirrorKindDeferredUmaTex) {
-                        reusable = false;
-                        break;
+                    if (!cbvFnLoaded) {
+                        cbvFnLoaded = true;
+                        if (cbvRestageFn_.load(std::memory_order_acquire) != nullptr) {
+                            std::shared_lock cbvLock(cbvRestageLock_);
+                            cbvFn = cbvRestageFn_.load(std::memory_order_relaxed);
+                            cbvCtx = cbvRestageCtx_;
+                        }
                     }
-                    rec = store->Lookup(token.view.recordId, UnpackGen(token.kindAndGen));
-                    if (!rec || rec->kind != kind) {
-                        reusable = false;
-                        break;
+                    D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc{};
+                    if (cbvFn && token.cbv.titleSize != 0u) {
+                        const uint64_t baseSig = ComputeCpuMirrorTokenSig(token);
+                        const PreRestagedCbvSlot* pre = findPreRestagedCbv(
+                            localPreCbvs.data(), localPreCbvCount, i);
+                        if (pre && pre->baseSig == baseSig) {
+                            if (!pre->valid) {
+                                shareable = false;
+                                break;
+                            }
+                            cbvDesc = pre->desc;
+                        } else if (localPreCbvCount < localPreCbvs.size()) {
+                            const bool ok =
+                                SUCCEEDED(cbvFn(cbvCtx, token.cbv.titleAddr, token.cbv.titleSize, cbvDesc)) &&
+                                IsValidCbvDesc(cbvDesc);
+                            const uint64_t fullSig = ok ? ComputeCbvStateSig(token, cbvDesc) : 0ull;
+                            localPreCbvs[localPreCbvCount++] = PreRestagedCbvSlot{
+                                i, cbvDesc, ok, fullSig, baseSig};
+                            if (!ok) {
+                                shareable = false;
+                                break;
+                            }
+                        } else {
+                            shareable = false;
+                            break;
+                        }
+                    } else {
+                        cbvDesc = {token.cbv.gpuVa, token.cbv.alignedSize};
+                        if (!IsValidCbvDesc(cbvDesc)) {
+                            shareable = false;
+                            break;
+                        }
                     }
+                    slotKeys[i].w0 = uint64_t{cbvDesc.SizeInBytes};
+                    slotKeys[i].w1 = cbvDesc.BufferLocation;
+                    slotKeys[i].w2 = (2ull << 56u);
+                    continue;
                 }
-                if (rec->kind == kCpuMirrorKindSrv) {
-                    if (!rec->resource || rec->uavShadow.shadowResource ||
-                        (!rec->useDefaultDesc && srvDescNeedsRawShadow(rec->srv))) {
-                        reusable = false;
-                        break;
-                    }
-                    expectedRes[i] = rec->resource.Get();
-                } else if (rec->kind == kCpuMirrorKindLazySrv) {
-                    if (!rec->lazyHandle || rec->uavShadow.shadowResource) {
-                        reusable = false;
-                        break;
-                    }
-                    ComPtr<ScarlettResource> sr = rec->lazyHandle->AcquireStrong();
-                    ID3D12Resource* const nativeRes = sr ? sr->NativeResourceIfMaterialized() : nullptr;
-                    if (!nativeRes ||
-                        rec->resolvedLazySrvState.load(std::memory_order_acquire) != 2u ||
-                        rec->resolvedLazySrvExpectedNative != nativeRes ||
-                        rec->resolvedLazySrvNeedsUnalignedShadow ||
-                        (!rec->resolvedLazySrvUseDefault && srvDescNeedsRawShadow(rec->resolvedLazySrvDesc))) {
-                        reusable = false;
-                        break;
-                    }
-                    try {
-                        keepLazyAlive.push_back(std::move(sr));
-                    } catch (const std::bad_alloc&) {
-                        reusable = false;
-                        break;
-                    }
-                    expectedRes[i] = nativeRes;
-                } else if (rec->kind == kCpuMirrorKindDeferredUmaTex) {
-                    if (!rec->deferredUmaTex) {
-                        reusable = false;
-                        break;
-                    }
-                    expectedRes[i] = nullptr;
+                if (kind == kCpuMirrorKindDeferredUmaTex || IsPendingRawToken(token)) {
                     hasDeferredUmaTex = true;
-                } else {
-                    reusable = false;
-                    break;
                 }
-                canonical[i] = effTok;
-                slotKeys[i].recordId = effTok.view.recordId;
-                slotKeys[i].kindAndGen = effTok.kindAndGen;
-                slotKeys[i].encodedStride = effTok.view.encodedStride;
-                slotKeys[i].reserved = 0u;
-                slotKeys[i].contentHash = effTok.view.contentHash;
+                slotKeys[i].w0 = (uint64_t{token.view.recordId} << 32u) | uint64_t{token.kindAndGen};
+                slotKeys[i].w1 = token.view.contentHash;
+                slotKeys[i].w2 = (3ull << 56u) | uint64_t{token.view.encodedStride};
             }
-            reusable = reusable && epochsCurrent();
+            shareable = shareable && epochsCurrent();
         }
         uint64_t digestLo = 0ull;
         uint64_t digestHi = 0ull;
-        size_t setIdx = 0u;
-        if (reusable) {
+        size_t srcSetIdx = 0u;
+        size_t contentSetIdx = 0u;
+        const uint64_t firstKeyMix = shareable ? (slotKeys[0].w0 ^ slotKeys[0].w1) : 0ull;
+        if (shareable) {
             cpuMirrorStats_.srvTableReuseCandidates.fetch_add(1ull, std::memory_order_relaxed);
-            if (hasCanonicalPending) {
-                cpuMirrorStats_.pendingSrvTableCandidates.fetch_add(1ull, std::memory_order_relaxed);
-            }
-            // Full 128-bit digest across all slot keys (including null hole positions).
             digestLo = SplitMix64(uint64_t{clampedCount} ^ 0x243F6A8885A308D3ull);
             digestHi = SplitMix64(uint64_t{clampedCount} ^ 0x13198A2E03707344ull);
             for (UINT i = 0u; i < clampedCount; ++i) {
                 const auto& k = slotKeys[i];
-                const uint64_t w0 = (uint64_t{k.recordId} << 32u) | uint64_t{k.kindAndGen};
-                const uint64_t w1 = (uint64_t{k.encodedStride} << 32u) | uint64_t{i};
-                const uint64_t w2 = k.contentHash;
-                digestLo = SplitMix64(digestLo ^ w0);
-                digestHi = SplitMix64(digestHi ^ w1);
-                digestLo = SplitMix64(digestLo ^ w2);
-                digestHi = SplitMix64(digestHi ^ std::rotl(w0 ^ w2, 23));
+                digestLo = SplitMix64(digestLo ^ k.w0);
+                digestHi = SplitMix64(digestHi ^ (k.w1 ^ (uint64_t{i} << 48u)));
+                digestLo = SplitMix64(digestLo ^ k.w2);
+                digestHi = SplitMix64(digestHi ^ std::rotl(k.w0 ^ k.w2, 23));
             }
-            setIdx = static_cast<size_t>((digestLo ^ (digestHi >> 17u)) & (DynamicTablePool::kSrvReuseSetCount - 1u));
-            const size_t keyBytes = tokenCount * sizeof(DynamicTableLease::ReuseSlotKey);
+            srcSetIdx = static_cast<size_t>(SplitMix64(uint64_t{index})) &
+                (DynamicTablePool::kActiveSrcSets - 1u);
+            contentSetIdx = static_cast<size_t>(digestLo ^ (digestHi >> 17u)) &
+                (DynamicTablePool::kActiveContentSets - 1u);
+            const size_t keyBytes = static_cast<size_t>(clampedCount) * sizeof(DynamicTablePool::ActiveSlotKey);
             ComPtr<DynamicTableLease> existing;
-            if (pool.srvReuseEntryCount_.load(std::memory_order_acquire) != 0u) {
+            {
                 std::lock_guard poolLock(pool.mutex);
-                if (pool.reusableSrvSets_) {
-                    auto& set = (*pool.reusableSrvSets_)[setIdx];
-                    for (auto& way : set.ways) {
-                        if (!way.keepAlive || !way.lease) {
+                if (pool.activeShare_) {
+                    const auto wayMatchesEpochs = [&](const DynamicTablePool::ActiveTableWay& way) noexcept -> bool {
+                        return way.directMirrorEpoch == epoch &&
+                            way.invalidationEpoch == invEpoch &&
+                            way.recordEvictEpoch == recEvictEpoch &&
+                            (!way.hasDeferredUmaTex || way.texEvictEpoch == texEvictEpoch) &&
+                            (!way.hasUnresolvedSlot || way.topologyEpoch == topEpoch);
+                    };
+                    for (auto& way : pool.activeShare_->srcSets[srcSetIdx]) {
+                        if (!way.lease || way.keyLo != uint64_t{index} ||
+                            way.count < clampedCount ||
+                            way.maxUavShadowRelSlot > clampedCount ||
+                            way.keyHi != firstKeyMix ||
+                            !wayMatchesEpochs(way)) {
                             continue;
                         }
-                        if (way.digestLo != digestLo || way.digestHi != digestHi ||
-                            way.directMirrorEpoch != epoch ||
-                            way.invalidationEpoch != invEpoch ||
-                            way.count != clampedCount) {
-                            continue;
-                        }
-                        auto* const cached = way.lease;
-                        if (cached->reuseSlotKeys_.size() == tokenCount &&
-                            std::memcmp(cached->reuseSlotKeys_.data(), slotKeys.data(), keyBytes) == 0 &&
-                            epochsCurrent()) {
-                            way.lastUse = ++pool.srvReuseClock_;
-                            cached->AddRef();
-                            existing.Attach(cached);
+                        auto* const cand = way.lease;
+                        if (cand->activeSlotKeys_.size() >= clampedCount &&
+                            std::memcmp(cand->activeSlotKeys_.data(), slotKeys.data(), keyBytes) == 0 &&
+                            cand->TryAddRef()) {
+                            existing.Attach(cand);
                             break;
+                        }
+                    }
+                    if (!existing) {
+                        for (auto& way : pool.activeShare_->contentSets[contentSetIdx]) {
+                            if (!way.lease || way.keyLo != digestLo || way.keyHi != digestHi ||
+                                way.count != clampedCount ||
+                                !wayMatchesEpochs(way)) {
+                                continue;
+                            }
+                            auto* const cand = way.lease;
+                            if (cand->activeSlotKeys_.size() == clampedCount &&
+                                std::memcmp(cand->activeSlotKeys_.data(), slotKeys.data(), keyBytes) == 0 &&
+                                cand->TryAddRef()) {
+                                existing.Attach(cand);
+                                break;
+                            }
                         }
                     }
                 }
             }
-            if (existing && existing->reuseSlotResources_.size() == tokenCount) {
-                bool recordsMatch = true;
-                for (UINT i = 0u; i < clampedCount; ++i) {
-                    if (slotKeys[i].kindAndGen == 0u) {
-                        if (existing->reuseSlotResources_[i] != nullptr) {
-                            recordsMatch = false;
-                            break;
-                        }
-                    } else if (expectedRes[i] != nullptr) {
-                        if (existing->reuseSlotResources_[i] != expectedRes[i]) {
-                            recordsMatch = false;
-                            break;
-                        }
-                    } else {
-                        const auto record = store->Lookup(
-                            slotKeys[i].recordId, UnpackGen(slotKeys[i].kindAndGen));
-                        if (!record || existing->reuseSlotResources_[i] == nullptr) {
-                            recordsMatch = false;
-                            break;
-                        }
-                    }
-                }
-                if (recordsMatch && epochsCurrent()) {
-                    pool.srvReuseHits.fetch_add(1ull, std::memory_order_relaxed);
+            if (existing) {
+                const bool topOk = !existing->HasUnresolvedSlot() ||
+                    vaTopologyEpoch_.load(std::memory_order_acquire) == topEpoch;
+                if (epochsCurrent() && topOk) {
+                    pool.activeShareHits.fetch_add(1ull, std::memory_order_relaxed);
                     cpuMirrorStats_.srvTableReuseHits.fetch_add(1ull, std::memory_order_relaxed);
-                    if (hasCanonicalPending) {
-                        cpuMirrorStats_.pendingSrvTableReuseHits.fetch_add(1ull, std::memory_order_relaxed);
-                    }
-                    return publishLease(existing);
+                    return publishLease(existing, clampedCount);
                 }
             }
         }
 
-        const UINT maxPinnedSlots = pool.MaxReusePinnedSlots();
-        const bool canCacheInsert = reusable &&
-            pool.AllowsSrvReuseCache() &&
-            clampedCount <= maxPinnedSlots;
-        auto lease = leaseExactCbvTable(clampedCount, /*fromHighEnd=*/canCacheInsert);
+        auto lease = leaseExactCbvTable(clampedCount);
         if (!lease) {
             return recordResolveFailure(failureReason, E_OUTOFMEMORY, clampedCount);
         }
-        bool completeSnapshot = true;
-        const bool useCanonical = reusable && hasCanonicalPending;
         const HRESULT hr = populateMirroredLease(
-            lease, clampedCount, useCanonical ? canonical.data() : tokens,
-            clampedCount, preCbvs, preCbvCount,
-            reusable ? &completeSnapshot : nullptr,
-            useCanonical ? epoch : 0ull,
-            useCanonical ? tokens : nullptr,
-            reusable ? expectedRes.data() : nullptr,
-            reusable ? resolvedRes.data() : nullptr,
-            useCanonical ? invEpoch : 0ull);
-        if (FAILED(hr) && useCanonical) {
-            // The candidate was never published. Discard it and resolve the
-            // original title tokens through the existing conservative path.
-            lease.Reset();
-            lease = leaseExactCbvTable(clampedCount);
-            if (!lease) {
-                return recordResolveFailure(failureReason, E_OUTOFMEMORY, clampedCount);
-            }
-            return populateMirroredLease(
-                lease, clampedCount, tokens, clampedCount, preCbvs, preCbvCount);
-        }
-        if (SUCCEEDED(hr) && canCacheInsert && completeSnapshot &&
-            (*outLease)->UavShadows().empty() && epochsCurrent()) {
-            uint64_t bloom = 0ull;
-            bool slotResourcesValid = true;
-            for (UINT i = 0u; i < clampedCount; ++i) {
-                if (slotKeys[i].kindAndGen == 0u) {
-                    if (resolvedRes[i] != nullptr) {
-                        slotResourcesValid = false;
-                        break;
-                    }
-                } else {
-                    if (resolvedRes[i] == nullptr) {
-                        slotResourcesValid = false;
-                        break;
-                    }
-                    bloom |= DynamicTablePool::ResourceBloomMask(resolvedRes[i]);
-                }
-            }
-            if (slotResourcesValid) {
-                auto& snapshot = *outLease->Get();
+            lease, clampedCount, tokens, clampedCount,
+            localPreCbvs.data(), localPreCbvCount);
+        if (SUCCEEDED(hr) && shareable && *outLease && epochsCurrent()) {
+            auto& snapshot = *outLease->Get();
+            const bool hasUnres = snapshot.HasUnresolvedSlot();
+            const bool topOk = !hasUnres ||
+                vaTopologyEpoch_.load(std::memory_order_acquire) == topEpoch;
+            if (topOk) {
                 try {
-                    snapshot.reuseSlotKeys_.assign(slotKeys.data(), slotKeys.data() + tokenCount);
-                    snapshot.reuseSlotResources_.assign(resolvedRes.data(), resolvedRes.data() + tokenCount);
-                    ComPtr<IUnknown> cacheKeepAlive(static_cast<IUnknown*>(&snapshot));
-                    std::array<ComPtr<IUnknown>, 64u> retired{};
-                    size_t retiredCount = 0u;
-                    bool triggerLowHeadroomClear = false;
-                    {
-                        std::lock_guard poolLock(pool.mutex);
-                        const bool poolHealthy = !pool.srvReuseClosed_.load(std::memory_order_acquire) &&
-                            pool.freeCount.load(std::memory_order_relaxed) >= pool.MinFreeSlotsForReuse() &&
-                            clampedCount <= maxPinnedSlots &&
-                            epochsCurrent();
-                        if (poolHealthy) {
-                            if (!pool.reusableSrvSets_) {
-                                auto* sets = new (std::nothrow)
-                                    std::array<DynamicTablePool::SrvReuseSet, DynamicTablePool::kSrvReuseSetCount>{};
-                                if (sets) {
-                                    pool.reusableSrvSets_.reset(sets);
+                    snapshot.activeSlotKeys_.assign(slotKeys.data(), slotKeys.data() + clampedCount);
+                    std::lock_guard poolLock(pool.mutex);
+                    if (epochsCurrent()) {
+                        if (!pool.activeShare_) {
+                            auto* tables = new (std::nothrow) DynamicTablePool::ActiveShareTables{};
+                            if (tables) {
+                                pool.activeShare_.reset(tables);
+                            }
+                        }
+                        if (pool.activeShare_) {
+                            auto& srcWays = pool.activeShare_->srcSets[srcSetIdx];
+                            size_t srcWay = DynamicTablePool::kActiveWays;
+                            size_t emptyWay = DynamicTablePool::kActiveWays;
+                            size_t staleWay = DynamicTablePool::kActiveWays;
+                            for (size_t w = 0u; w < DynamicTablePool::kActiveWays; ++w) {
+                                const auto& way = srcWays[w];
+                                if (!way.lease) {
+                                    if (emptyWay == DynamicTablePool::kActiveWays) emptyWay = w;
+                                    continue;
+                                }
+                                if (way.keyLo == uint64_t{index} && way.count <= clampedCount) {
+                                    srcWay = w;
+                                    break;
+                                }
+                                if ((way.directMirrorEpoch != epoch || way.invalidationEpoch != invEpoch) &&
+                                    staleWay == DynamicTablePool::kActiveWays) {
+                                    staleWay = w;
                                 }
                             }
-                            if (pool.reusableSrvSets_) {
-                                auto& set = (*pool.reusableSrvSets_)[setIdx];
-                                size_t victimWay = DynamicTablePool::kSrvReuseWays;
-                                size_t emptyWay = DynamicTablePool::kSrvReuseWays;
-                                size_t staleWay = DynamicTablePool::kSrvReuseWays;
-                                size_t lruWay = 0u;
-                                uint64_t lruUse = UINT64_MAX;
-                                const size_t keyBytes = tokenCount * sizeof(DynamicTableLease::ReuseSlotKey);
-                                for (size_t w = 0u; w < DynamicTablePool::kSrvReuseWays; ++w) {
-                                    const auto& way = set.ways[w];
-                                    if (!way.keepAlive || !way.lease) {
-                                        if (emptyWay == DynamicTablePool::kSrvReuseWays) {
-                                            emptyWay = w;
-                                        }
-                                        continue;
-                                    }
-                                    if (way.digestLo == digestLo && way.digestHi == digestHi &&
-                                        way.directMirrorEpoch == epoch &&
-                                        way.invalidationEpoch == invEpoch &&
-                                        way.count == clampedCount &&
-                                        way.lease->reuseSlotKeys_.size() == tokenCount &&
-                                        std::memcmp(way.lease->reuseSlotKeys_.data(), slotKeys.data(), keyBytes) == 0) {
-                                        victimWay = w;
-                                        break;
-                                    }
-                                    if ((way.directMirrorEpoch != epoch || way.invalidationEpoch != invEpoch) &&
-                                        staleWay == DynamicTablePool::kSrvReuseWays) {
-                                        staleWay = w;
-                                    }
-                                    if (way.lastUse < lruUse) {
-                                        lruUse = way.lastUse;
-                                        lruWay = w;
-                                    }
-                                }
-                                if (victimWay == DynamicTablePool::kSrvReuseWays) {
-                                    if (emptyWay < DynamicTablePool::kSrvReuseWays) {
-                                        victimWay = emptyWay;
-                                    } else if (staleWay < DynamicTablePool::kSrvReuseWays) {
-                                        victimWay = staleWay;
-                                    } else {
-                                        victimWay = lruWay;
-                                    }
-                                }
-                                UINT curPinned = pool.srvReusePinnedSlots_.load(std::memory_order_relaxed);
-                                UINT curEntries = pool.srvReuseEntryCount_.load(std::memory_order_relaxed);
-                                auto& targetWay = set.ways[victimWay];
-                                if (targetWay.keepAlive) {
-                                    curPinned = (curPinned > targetWay.count) ? (curPinned - targetWay.count) : 0u;
-                                    curEntries = (curEntries > 0u) ? (curEntries - 1u) : 0u;
-                                    retired[retiredCount++] = std::move(targetWay.keepAlive);
-                                    targetWay = {};
-                                }
-                                // Enforce the 15% pinned-slot ceiling across all sets by
-                                // evicting stale or globally oldest entries into retired[].
-                                while (curPinned + clampedCount > maxPinnedSlots &&
-                                       retiredCount < retired.size()) {
-                                    size_t evictSet = DynamicTablePool::kSrvReuseSetCount;
-                                    size_t evictWay = DynamicTablePool::kSrvReuseWays;
-                                    uint64_t oldestUse = UINT64_MAX;
-                                    bool foundStale = false;
-                                    for (size_t s = 0u; s < DynamicTablePool::kSrvReuseSetCount; ++s) {
-                                        const auto& candSet = (*pool.reusableSrvSets_)[s];
-                                        for (size_t w = 0u; w < DynamicTablePool::kSrvReuseWays; ++w) {
-                                            const auto& cand = candSet.ways[w];
-                                            if (!cand.keepAlive) {
-                                                continue;
-                                            }
-                                            const bool isStale =
-                                                (cand.directMirrorEpoch != epoch || cand.invalidationEpoch != invEpoch);
-                                            if (isStale) {
-                                                evictSet = s;
-                                                evictWay = w;
-                                                foundStale = true;
-                                                break;
-                                            }
-                                            if (cand.lastUse < oldestUse) {
-                                                oldestUse = cand.lastUse;
-                                                evictSet = s;
-                                                evictWay = w;
-                                            }
-                                        }
-                                        if (foundStale) {
-                                            break;
-                                        }
-                                    }
-                                    if (evictSet >= DynamicTablePool::kSrvReuseSetCount) {
-                                        break;
-                                    }
-                                    auto& ev = (*pool.reusableSrvSets_)[evictSet].ways[evictWay];
-                                    curPinned = (curPinned > ev.count) ? (curPinned - ev.count) : 0u;
-                                    curEntries = (curEntries > 0u) ? (curEntries - 1u) : 0u;
-                                    retired[retiredCount++] = std::move(ev.keepAlive);
-                                    ev = {};
-                                }
-                                if (curPinned + clampedCount <= maxPinnedSlots) {
-                                    targetWay.keepAlive = std::move(cacheKeepAlive);
-                                    targetWay.lease = &snapshot;
-                                    targetWay.digestLo = digestLo;
-                                    targetWay.digestHi = digestHi;
-                                    targetWay.directMirrorEpoch = epoch;
-                                    targetWay.invalidationEpoch = invEpoch;
-                                    targetWay.resourceBloom = bloom;
-                                    targetWay.lastUse = ++pool.srvReuseClock_;
-                                    targetWay.count = clampedCount;
-                                    curPinned += clampedCount;
-                                    ++curEntries;
-                                }
-                                pool.srvReusePinnedSlots_.store(curPinned, std::memory_order_release);
-                                pool.srvReuseEntryCount_.store(curEntries, std::memory_order_release);
+                            if (srcWay == DynamicTablePool::kActiveWays) {
+                                srcWay = (emptyWay < DynamicTablePool::kActiveWays) ? emptyWay
+                                    : (staleWay < DynamicTablePool::kActiveWays) ? staleWay
+                                    : static_cast<size_t>(pool.activeShare_->srcNextWay[srcSetIdx]++ &
+                                                          (DynamicTablePool::kActiveWays - 1u));
                             }
-                        } else if (pool.freeCount.load(std::memory_order_relaxed) < pool.MinFreeSlotsForReuse() &&
-                                   pool.srvReuseEntryCount_.load(std::memory_order_relaxed) != 0u) {
-                            triggerLowHeadroomClear = true;
+                            const int32_t srcSlotId = static_cast<int32_t>(
+                                srcSetIdx * DynamicTablePool::kActiveWays + srcWay);
+                            if (srcWays[srcWay].lease && srcWays[srcWay].lease->activeSrcSlot_ == srcSlotId) {
+                                srcWays[srcWay].lease->activeSrcSlot_ = -1;
+                            }
+                            srcWays[srcWay] = DynamicTablePool::ActiveTableWay{
+                                &snapshot, uint64_t{index}, firstKeyMix,
+                                epoch, invEpoch, recEvictEpoch, texEvictEpoch, topEpoch,
+                                clampedCount, snapshot.maxUavShadowRelSlot_, hasDeferredUmaTex, hasUnres};
+                            snapshot.activeSrcSlot_ = srcSlotId;
+
+                            auto& contentWays = pool.activeShare_->contentSets[contentSetIdx];
+                            size_t contentWay = DynamicTablePool::kActiveWays;
+                            emptyWay = DynamicTablePool::kActiveWays;
+                            staleWay = DynamicTablePool::kActiveWays;
+                            for (size_t w = 0u; w < DynamicTablePool::kActiveWays; ++w) {
+                                const auto& way = contentWays[w];
+                                if (!way.lease) {
+                                    if (emptyWay == DynamicTablePool::kActiveWays) emptyWay = w;
+                                    continue;
+                                }
+                                if (way.keyLo == digestLo && way.keyHi == digestHi && way.count == clampedCount) {
+                                    contentWay = w;
+                                    break;
+                                }
+                                if ((way.directMirrorEpoch != epoch || way.invalidationEpoch != invEpoch) &&
+                                    staleWay == DynamicTablePool::kActiveWays) {
+                                    staleWay = w;
+                                }
+                            }
+                            if (contentWay == DynamicTablePool::kActiveWays) {
+                                contentWay = (emptyWay < DynamicTablePool::kActiveWays) ? emptyWay
+                                    : (staleWay < DynamicTablePool::kActiveWays) ? staleWay
+                                    : static_cast<size_t>(pool.activeShare_->contentNextWay[contentSetIdx]++ &
+                                                          (DynamicTablePool::kActiveWays - 1u));
+                            }
+                            const int32_t contentSlotId = static_cast<int32_t>(
+                                contentSetIdx * DynamicTablePool::kActiveWays + contentWay);
+                            if (contentWays[contentWay].lease &&
+                                contentWays[contentWay].lease->activeContentSlot_ == contentSlotId) {
+                                contentWays[contentWay].lease->activeContentSlot_ = -1;
+                            }
+                            contentWays[contentWay] = DynamicTablePool::ActiveTableWay{
+                                &snapshot, digestLo, digestHi,
+                                epoch, invEpoch, recEvictEpoch, texEvictEpoch, topEpoch,
+                                clampedCount, snapshot.maxUavShadowRelSlot_, hasDeferredUmaTex, hasUnres};
+                            snapshot.activeContentSlot_ = contentSlotId;
                         }
                     }
-                    // Release any uncached/evicted ComPtrs strictly outside pool.mutex.
-                    cacheKeepAlive.Reset();
-                    for (size_t r = 0u; r < retiredCount; ++r) {
-                        retired[r].Reset();
-                    }
-                    if (triggerLowHeadroomClear) {
-                        pool.ClearReusableSrvCache();
-                    }
                 } catch (const std::bad_alloc&) {
-                    // The caller already owns the populated table.
                 }
             }
         }

@@ -871,9 +871,10 @@ try
     std::span<const Bridge::CpuMirrorToken> preScannedTokens{};
     bool hasTokenDigest = false;
     bool allTokensMirrored = false;
-    bool readOnlyCrossListSafe = false;
     uint64_t tokenDigestLo = 0ull;
     uint64_t tokenDigestHi = 0ull;
+    uint64_t populatedDigestLo = 0ull;
+    uint64_t populatedDigestHi = 0ull;
     UINT populatedEnd = 0u;
     bool scanCompletedNoCbv = false;
     bool scanFoundCbvToken = false;
@@ -905,8 +906,9 @@ try
         hasTokenDigest = gfxScan.reusable;
         tokenDigestLo = gfxScan.tokenDigestLo;
         tokenDigestHi = gfxScan.tokenDigestHi;
+        populatedDigestLo = gfxScan.populatedDigestLo;
+        populatedDigestHi = gfxScan.populatedDigestHi;
         allTokensMirrored = gfxScan.allTokensMirrored;
-        readOnlyCrossListSafe = gfxScan.readOnlyCrossListSafe;
         populatedEnd = (gfxScan.scan.valid && !gfxScan.scan.hasNonTokenNonZero)
             ? gfxScan.scan.populatedEnd : 0u;
         scanCompletedNoCbv = gfxScan.scanCompletedNoCbv;
@@ -914,113 +916,60 @@ try
         if (hasTokenDigest) {
             if (auto* cached = GetTranslatedTableLeaseListCache().Find(
                     &state.list, state.list.recordingGeneration, state.list.cpuCopyMutationEpoch,
-                    titleHandle, tableCount, curBridgeEpoch, curHeapGen, halfViewSig)) {
-                if (cached->digestLo == tokenDigestLo &&
-                    cached->digestHi == tokenDigestHi) {
-                    const bool directHit = cached->isDirectVisible;
-                    const bool leaseHit = !cached->isDirectVisible &&
-                        state.list.dynamicTableLeasesGeneration == state.list.recordingGeneration &&
-                        cached->leaseIndex < state.list.dynamicTableLeases.size() &&
-                        state.list.dynamicTableLeases[cached->leaseIndex].Get() == cached->leasePtr;
-                    const bool halfValid = !hasHalfViews ||
-                        (!cached->resolved.isSampler &&
-                         cached->resolved.resolvedSpan >= halfMinSpan);
-                    if ((directHit || leaseHit) && halfValid &&
-                        cached->aliasRegistryEpoch == aliasRegistryEpoch &&
-                        descriptor_bridge_detail::TableResultCovers(
-                            tableCount, cached->resolved.resolvedSpan,
-                            (std::max)({1u, shaderCount, populatedEnd}))) {
-                        out = cached->resolved;
-                        if (directHit && !out.isSampler && state.list.descriptors->HasAnyShaderVisiblePendingRawDirty()) {
-                            (void)state.list.descriptors->EnsureGpuRangeMaterialized(titleHandle, out.resolvedSpan);
-                        }
-                        if (!out.isSampler && tableMayAccessBufferSrv && !cached->umaBuffersRefreshed) {
-                            refreshTableUmaBuffers(out.resolvedSpan, &gfxScan.scan, preScannedTokens);
-                            cached->umaBuffersRefreshed = true;
-                        }
-                        if (!out.isSampler && (tableMayAccessTextureSrv || tableMayAccessUav)) {
-                            if (!cached->aliasAccess.cacheable ||
-                                cached->aliasTwinCreateSeq != aliasCreationEpoch ||
-                                cached->aliasRegistryEpoch != aliasRegistryEpoch ||
-                                cached->bridgeEpoch != state.list.descriptors->DirectMirrorCacheEpoch()) {
-                                cached->aliasAccess = cmdlist_binding_detail::ScanTableAliasAccess(
-                                    state.list.descriptors.get(), titleHandle, out.resolvedSpan,
-                                    &gfxScan.scan, true, false, preScannedTokens);
-                                cached->aliasTwinCreateSeq = aliasCreationEpoch;
-                                cached->aliasRegistryEpoch = aliasRegistryEpoch;
-                            }
-                            ApplyTableAliasAccess(state, cached->aliasAccess);
-                        }
-                        if (state.cachedTableCount < state.cachedTables.size()) {
-                            TranslatedResolvers::CachedTable ct{};
-                            ct.titleHandle = titleHandle;
-                            ct.tableCount = tableCount;
-                            ct.resolved = out;
-                            ct.halfViewSig = halfViewSig;
-                            state.cachedTables[state.cachedTableCount++] = ct;
-                        }
-                        const auto* const hitLease =
-                            leaseHit ? state.list.dynamicTableLeases[cached->leaseIndex].Get() : nullptr;
-                        if (hitLease && !hitLease->UavShadows().empty()) {
-                            return RecordUavShadowPreSyncForLease(state, hitLease);
-                        } else if (!hitLease && !out.isSampler) {
-                            return RecordUavShadowPreSyncForDirectTable(state, titleHandle, out.resolvedSpan);
-                        }
-                        return true;
-                    }
-                }
-            }
-            if (readOnlyCrossListSafe &&
-                tableCount <= SharedReadOnlyTableLeaseCache::kMaxCachedTableCount) {
-                ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease> sharedLease;
-                gfx::ResolvedGraphicsTable sharedResolved{};
-                const UINT64 curFrame = CurrentTranslatedFrameIndex(state.list);
-                if (SharedReadOnlyTableLeaseCache::Instance().Lookup(
-                        state.list.descriptors.get(), titleHandle, tableCount,
-                        tokenDigestLo, tokenDigestHi, curBridgeEpoch, curHeapGen,
-                        curFrame, sharedResolved, sharedLease, halfViewSig) &&
-                    sharedLease &&
+                    titleHandle, tableCount, tokenDigestLo, tokenDigestHi,
+                    populatedEnd, populatedDigestLo, populatedDigestHi,
+                    curBridgeEpoch, curHeapGen, halfViewSig)) {
+                const bool directHit = cached->isDirectVisible;
+                const bool leaseHit = !cached->isDirectVisible &&
+                    state.list.dynamicTableLeasesGeneration == state.list.recordingGeneration &&
+                    cached->leaseIndex < state.list.dynamicTableLeases.size() &&
+                    state.list.dynamicTableLeases[cached->leaseIndex].Get() == cached->leasePtr;
+                const bool halfValid = !hasHalfViews ||
+                    (!cached->resolved.isSampler &&
+                     cached->resolved.resolvedSpan >= halfMinSpan);
+                const bool registryValid = !cached->hasUnresolvedSlot ||
+                    cached->aliasRegistryEpoch == aliasRegistryEpoch;
+                const UINT effectiveSpan = (std::min)(tableCount, cached->resolved.resolvedSpan);
+                if ((directHit || leaseHit) && halfValid && registryValid &&
                     descriptor_bridge_detail::TableResultCovers(
-                        tableCount, sharedLease->Count(), (std::max)({1u, shaderCount, populatedEnd})) &&
-                    (!hasHalfViews ||
-                     (!sharedResolved.isSampler && sharedLease->Count() >= halfMinSpan))) {
-                    out = sharedResolved;
-                    if (out.resolvedSpan == 0u) {
-                        out.resolvedSpan = sharedLease->Count();
+                        tableCount, effectiveSpan,
+                        (std::max)({1u, shaderCount, populatedEnd}))) {
+                    out = cached->resolved;
+                    out.resolvedSpan = effectiveSpan;
+                    if (directHit && !out.isSampler && state.list.descriptors->HasAnyShaderVisiblePendingRawDirty()) {
+                        (void)state.list.descriptors->EnsureGpuRangeMaterialized(titleHandle, out.resolvedSpan);
                     }
-                    if (!out.isSampler) {
-                        if (tableMayAccessTextureSrv) {
-                            SyncTranslatedTableUmaTextures(
-                                state.list, titleHandle, out.resolvedSpan, state.recordedUmaUploads,
-                                &gfxScan.scan, preScannedTokens);
-                        }
-                        if (tableMayAccessBufferSrv) {
-                            refreshTableUmaBuffers(out.resolvedSpan, &gfxScan.scan, preScannedTokens);
-                        }
+                    if (!out.isSampler && tableMayAccessBufferSrv && !cached->umaBuffersRefreshed) {
+                        refreshTableUmaBuffers(out.resolvedSpan, &gfxScan.scan, preScannedTokens);
+                        cached->umaBuffersRefreshed = true;
                     }
-                    cmdlist_binding_detail::AliasTableAccess sharedAccess;
                     if (!out.isSampler && (tableMayAccessTextureSrv || tableMayAccessUav)) {
-                        sharedAccess = cmdlist_binding_detail::ScanTableAliasAccess(
-                            state.list.descriptors.get(), titleHandle, out.resolvedSpan,
-                            &gfxScan.scan, true, false, preScannedTokens);
-                        ApplyTableAliasAccess(state, sharedAccess);
-                    }
-                    state.list.PrepareDynamicTableLeases();
-                    const size_t leaseIndex = state.list.dynamicTableLeases.size();
-                    const auto* const leaseRaw = sharedLease.Get();
-                    state.list.dynamicTableLeases.push_back(std::move(sharedLease));
-                    if (!RecordUavShadowPreSyncForLease(state, leaseRaw)) {
-                        return false;
+                        if (!cached->aliasAccess.cacheable ||
+                            cached->aliasTwinCreateSeq != aliasCreationEpoch ||
+                            cached->aliasRegistryEpoch != aliasRegistryEpoch ||
+                            cached->bridgeEpoch != state.list.descriptors->DirectMirrorCacheEpoch()) {
+                            cached->aliasAccess = cmdlist_binding_detail::ScanTableAliasAccess(
+                                state.list.descriptors.get(), titleHandle, out.resolvedSpan,
+                                &gfxScan.scan, true, false, preScannedTokens);
+                            cached->aliasTwinCreateSeq = aliasCreationEpoch;
+                            cached->aliasRegistryEpoch = aliasRegistryEpoch;
+                        }
+                        ApplyTableAliasAccess(state, cached->aliasAccess);
                     }
                     if (state.cachedTableCount < state.cachedTables.size()) {
-                        state.cachedTables[state.cachedTableCount++] =
-                            TranslatedResolvers::CachedTable{
-                                titleHandle, tableCount, out,
-                                true, false, true, true,
-                                tokenDigestLo, tokenDigestHi, leaseIndex, leaseRaw,
-                                !out.isSampler && tableMayAccessBufferSrv,
-                                aliasCreationEpoch, aliasRegistryEpoch, std::move(sharedAccess),
-                                curBridgeEpoch, curHeapGen, halfViewSig};
+                        TranslatedResolvers::CachedTable ct{};
+                        ct.titleHandle = titleHandle;
+                        ct.tableCount = tableCount;
+                        ct.resolved = out;
+                        ct.halfViewSig = halfViewSig;
+                        state.cachedTables[state.cachedTableCount++] = ct;
+                    }
+                    const auto* const hitLease =
+                        leaseHit ? state.list.dynamicTableLeases[cached->leaseIndex].Get() : nullptr;
+                    if (hitLease && !hitLease->UavShadows().empty()) {
+                        return RecordUavShadowPreSyncForLease(state, hitLease);
+                    } else if (!hitLease && !out.isSampler) {
+                        return RecordUavShadowPreSyncForDirectTable(state, titleHandle, out.resolvedSpan);
                     }
                     return true;
                 }
@@ -1204,11 +1153,13 @@ try
     out.resolvedSpan = resolvedCount;
     size_t leaseIndex = SIZE_MAX;
     const void* leasePtr = nullptr;
+    bool leaseHasUnresolvedSlot = false;
     if (lease) {
         state.list.PrepareDynamicTableLeases();
         leaseIndex = state.list.dynamicTableLeases.size();
         const auto* const leaseRaw = lease.Get();
         leasePtr = leaseRaw;
+        leaseHasUnresolvedSlot = leaseRaw && leaseRaw->HasUnresolvedSlot();
         state.list.dynamicTableLeases.push_back(std::move(lease));
         if (leaseRaw && !leaseRaw->UavShadows().empty()) {
             if (!RecordUavShadowPreSyncForLease(state, leaseRaw)) {
@@ -1233,9 +1184,10 @@ try
                 titleHandle, tableCount, out,
                 directCacheable || leaseCacheable,
                 directCacheable,
-                leaseCacheable && readOnlyCrossListSafe,
-                false,
-                tokenDigestLo, tokenDigestHi, leaseIndex, leasePtr,
+                leaseHasUnresolvedSlot,
+                tokenDigestLo, tokenDigestHi,
+                populatedEnd, populatedDigestLo, populatedDigestHi,
+                leaseIndex, leasePtr,
                 refreshedUmaBuffers,
                 aliasCreationEpoch, aliasRegistryEpoch, std::move(tableAccess),
                 curBridgeEpoch, curHeapGen, halfViewSig};

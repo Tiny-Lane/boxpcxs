@@ -134,18 +134,13 @@ HRESULT ResolveTranslatedTable(
         }
         if (!descriptor_bridge_detail::TableResultCovers(
                 count, resolvedCount, minimumCount) ||
-            (lease && (lease->BaseIndex() != index || lease->Count() != resolvedCount))) {
+            (lease && (lease->BaseIndex() != index || lease->Count() < resolvedCount))) {
             return E_OUTOFMEMORY;
         }
         return S_OK;
     };
 
     HRESULT hr = resolve(requestedCount);
-    if (hr == E_OUTOFMEMORY) {
-        lease.Reset();
-        scarlett_compute::NotifyBridgeLeaseOom(&bridge);
-        hr = resolve(requestedCount);
-    }
     if (!requireFullSpan) {
         for (const UINT count : fallbackCounts) {
             if (hr != E_OUTOFMEMORY) {

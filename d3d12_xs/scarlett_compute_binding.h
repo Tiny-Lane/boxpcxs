@@ -56,10 +56,6 @@ bool RecordComputeShadowCopy(
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& keepAlive,
     bool* clobberedGraphics = nullptr) noexcept;
 
-using BridgeLeaseEvictFn = void (*)(const ScarlettDescriptorBridge* bridge) noexcept;
-
-void RegisterBridgeLeaseEvictHook(BridgeLeaseEvictFn fn) noexcept;
-void NotifyBridgeLeaseOom(const ScarlettDescriptorBridge* bridge) noexcept;
 bool DispatchThreadDimensionsEnabled() noexcept;
 
 inline constexpr UINT DivideRoundUpU32(UINT numerator, UINT denominator) noexcept

@@ -5,83 +5,10 @@
 // cache. All metadata is allocated at Init, never on the retirement path.
 namespace pc_compat {
 
-inline ScarlettDescriptorBridge::DynamicTablePool::~DynamicTablePool() noexcept
-{
-    CloseReusableSrvCache();
-}
-
-inline void ScarlettDescriptorBridge::DynamicTablePool::ClearReusableSrvCache() const noexcept
-{
-    if (srvReuseEntryCount_.load(std::memory_order_acquire) == 0u) {
-        return;
-    }
-    size_t cursor = 0u;
-    while (cursor < kSrvReuseSetCount) {
-        std::array<ComPtr<IUnknown>, 64u> batch{};
-        size_t batchCount = 0u;
-        {
-            std::lock_guard lock(mutex);
-            if (!reusableSrvSets_) {
-                srvReusePinnedSlots_.store(0u, std::memory_order_release);
-                srvReuseEntryCount_.store(0u, std::memory_order_release);
-                break;
-            }
-            UINT freedSlots = 0u;
-            UINT freedEntries = 0u;
-            while (cursor < kSrvReuseSetCount && batchCount < batch.size()) {
-                auto& set = (*reusableSrvSets_)[cursor];
-                bool setFinished = true;
-                for (auto& way : set.ways) {
-                    if (!way.keepAlive) {
-                        continue;
-                    }
-                    if (batchCount == batch.size()) {
-                        setFinished = false;
-                        break;
-                    }
-                    batch[batchCount++] = std::move(way.keepAlive);
-                    freedSlots += way.count;
-                    ++freedEntries;
-                    way = {};
-                }
-                if (setFinished) {
-                    ++cursor;
-                }
-            }
-            if (freedSlots != 0u) {
-                const UINT curSlots = srvReusePinnedSlots_.load(std::memory_order_relaxed);
-                srvReusePinnedSlots_.store(
-                    (curSlots > freedSlots) ? (curSlots - freedSlots) : 0u,
-                    std::memory_order_release);
-            }
-            if (freedEntries != 0u) {
-                const UINT curEntries = srvReuseEntryCount_.load(std::memory_order_relaxed);
-                srvReuseEntryCount_.store(
-                    (curEntries > freedEntries) ? (curEntries - freedEntries) : 0u,
-                    std::memory_order_release);
-            }
-        }
-        // Release ComPtrs strictly outside pool->mutex to prevent self-deadlock
-        // when ~DynamicTableLease calls ReleaseDynamicSlice.
-        for (size_t i = 0u; i < batchCount; ++i) {
-            batch[i].Reset();
-        }
-    }
-}
-
-inline void ScarlettDescriptorBridge::DynamicTablePool::CloseReusableSrvCache() const noexcept
-{
-    {
-        std::lock_guard lock(mutex);
-        srvReuseClosed_.store(true, std::memory_order_release);
-    }
-    ClearReusableSrvCache();
-}
-
 inline void ScarlettDescriptorBridge::DynamicTablePool::Init(UINT baseSlot, UINT size)
 {
-    ClearReusableSrvCache();
-    srvReuseClosed_.store(false, std::memory_order_release);
+    activeShare_.reset();
+    activeShareHits.store(0ull, std::memory_order_relaxed);
     base = baseSlot;
     capacity = size;
     runs_.assign(size, {});
@@ -164,9 +91,6 @@ inline UINT ScarlettDescriptorBridge::DynamicTablePool::LargestFreeRunLocked() c
 inline bool ScarlettDescriptorBridge::DynamicTablePool::TriggerPressureDrain(
     UINT requestedSlots, const DynamicTablePool* targetPool) noexcept
 {
-    if (targetPool && targetPool->srvReuseEntryCount_.load(std::memory_order_acquire) != 0u) {
-        targetPool->ClearReusableSrvCache();
-    }
     const PressureDrainFn drain = s_pressureDrainFn.load(std::memory_order_acquire);
     if (!drain) return false;
 
@@ -206,6 +130,7 @@ ScarlettDescriptorBridge::DynamicTablePool::SnapshotTelemetry() const noexcept
     snapshot.peakUsedSlots = capacity - snapshot.minFreeSlots;
     snapshot.largestFreeRun = LargestFreeRunLocked();
     snapshot.pressureDrainCalls = pressureDrainCalls_.load(std::memory_order_relaxed);
+    snapshot.activeShareHits = activeShareHits.load(std::memory_order_relaxed);
     return snapshot;
 }
 
@@ -213,26 +138,7 @@ inline bool ScarlettDescriptorBridge::DynamicTablePool::AllocateDynamicSlice(
     UINT count, UINT& outBase, bool allowPressureDrain, bool fromHighEnd) noexcept
 {
     if (!count || count > capacity) return false;
-    bool allocated = false;
-    bool lowHeadroom = false;
     {
-        std::lock_guard lock(mutex);
-        allocated = TryAllocateLocked(count, outBase, fromHighEnd);
-        if (allocated) {
-            lowHeadroom = (srvReusePinnedSlots_.load(std::memory_order_relaxed) != 0u) &&
-                (freeCount.load(std::memory_order_relaxed) < MinFreeSlotsForReuse());
-        }
-    }
-    if (allocated) {
-        if (lowHeadroom) {
-            ClearReusableSrvCache();
-        }
-        return true;
-    }
-    // Reclaim any slots pinned by the read-only SRV reuse cache before failing
-    // or stalling on a GPU queue pressure drain.
-    if (srvReuseEntryCount_.load(std::memory_order_acquire) != 0u) {
-        ClearReusableSrvCache();
         std::lock_guard lock(mutex);
         if (TryAllocateLocked(count, outBase, fromHighEnd)) {
             return true;
@@ -242,7 +148,7 @@ inline bool ScarlettDescriptorBridge::DynamicTablePool::AllocateDynamicSlice(
     // Completion can destroy leases, so never drain while holding mutex.
     const bool drained = TriggerPressureDrain(count, this);
     std::lock_guard lock(mutex);
-    allocated = TryAllocateLocked(count, outBase, fromHighEnd);
+    const bool allocated = TryAllocateLocked(count, outBase, fromHighEnd);
     if (drained) {
         ++(allocated ? telemetry_.pressureDrainSucceeded : telemetry_.pressureDrainFailed);
     }
@@ -264,7 +170,13 @@ inline bool ScarlettDescriptorBridge::DynamicTablePool::TryAllocateLocked(
             length = tailLength;
             start = tailStart;
         } else {
-            length = LargestFreeRunLocked();
+            // Keep single-slot root views clustered, while larger high-end
+            // leases use the tightest fitting run to preserve wide table spans.
+            if (count == 1u) {
+                length = LargestFreeRunLocked();
+            } else {
+                length = FindFreeLength(count);
+            }
             if (length < count) return false;
             start = lengthHeads_[length];
         }
@@ -296,8 +208,63 @@ inline void ScarlettDescriptorBridge::DynamicTablePool::ReleaseDynamicSlice(
     UINT first, UINT count) noexcept
 {
     if (!count || first < base) return;
-    const UINT offset = first - base;
     std::lock_guard lock(mutex);
+    ReleaseDynamicSliceLocked(first, count);
+}
+
+inline void ScarlettDescriptorBridge::DynamicTablePool::UnlinkActiveLeaseLocked(
+    const DynamicTableLease* lease,
+    int32_t srcSlot,
+    int32_t contentSlot,
+    int32_t rootSlot) noexcept
+{
+    if (!activeShare_ || !lease) {
+        return;
+    }
+    if (srcSlot >= 0) {
+        const size_t s = static_cast<size_t>(srcSlot) / kActiveWays;
+        const size_t w = static_cast<size_t>(srcSlot) % kActiveWays;
+        if (s < kActiveSrcSets && activeShare_->srcSets[s][w].lease == lease) {
+            activeShare_->srcSets[s][w] = {};
+        }
+    }
+    if (contentSlot >= 0) {
+        const size_t s = static_cast<size_t>(contentSlot) / kActiveWays;
+        const size_t w = static_cast<size_t>(contentSlot) % kActiveWays;
+        if (s < kActiveContentSets && activeShare_->contentSets[s][w].lease == lease) {
+            activeShare_->contentSets[s][w] = {};
+        }
+    }
+    if (rootSlot >= 0) {
+        const size_t s = static_cast<size_t>(rootSlot) / kActiveWays;
+        const size_t w = static_cast<size_t>(rootSlot) % kActiveWays;
+        if (s < kActiveRootViewSets && activeShare_->rootSets[s][w].lease == lease) {
+            activeShare_->rootSets[s][w] = {};
+        }
+    }
+}
+
+inline void ScarlettDescriptorBridge::DynamicTablePool::ReleaseLeaseSlice(
+    UINT first, UINT count,
+    DynamicTableLease* lease) noexcept
+{
+    std::lock_guard lock(mutex);
+    if (lease) {
+        UnlinkActiveLeaseLocked(lease, lease->activeSrcSlot_,
+            lease->activeContentSlot_, lease->activeRootSlot_);
+        lease->activeSrcSlot_ = -1;
+        lease->activeContentSlot_ = -1;
+        lease->activeRootSlot_ = -1;
+    }
+    if (count && first >= base) {
+        ReleaseDynamicSliceLocked(first, count);
+    }
+}
+
+inline void ScarlettDescriptorBridge::DynamicTablePool::ReleaseDynamicSliceLocked(
+    UINT first, UINT count) noexcept
+{
+    const UINT offset = first - base;
     // A partially overlapping or interior release is invalid, even when
     // every descriptor in the requested interval happens to be allocated.
     if (offset >= capacity || count > capacity - offset ||

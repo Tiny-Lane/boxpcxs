@@ -169,11 +169,6 @@ ScarlettDescriptorBridge::Heap::~Heap()
     if (owner_) {
         owner_->Unregister(this);
     }
-    if (dynamicPool_) {
-        // Break any DynamicTablePool -> DynamicTableLease -> DynamicTablePool
-        // cycle before releasing resources so teardown leaks zero COM objects.
-        dynamicPool_->CloseReusableSrvCache();
-    }
     if (liveStrideBuffer_ && liveStrideMapped_.load(std::memory_order_acquire) != nullptr) {
         if (dynamicPool_) {
             std::lock_guard<std::mutex> strideLock(dynamicPool_->strideMapMutex);
@@ -756,8 +751,8 @@ void ScarlettDescriptorBridge::ForgetMirroredResource(
         }
     }
     const bool removedNative = PurgeNativeViewResource(resource, allowComDeref, enqueueRebind);
-    const bool removedReuse = EvictReusableSrvLeasesForResource(resource, unwrapped);
-    if (!(removedShadow || removedMirror || removedNative || removedReuse)) {
+    (void)unwrapped;
+    if (!(removedShadow || removedMirror || removedNative)) {
         return;
     }
     directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
@@ -896,7 +891,6 @@ UINT ScarlettDescriptorBridge::CollectUavShadowsForGpuRange(
 
 ScarlettDescriptorBridge::~ScarlettDescriptorBridge() noexcept
 {
-    EvictAllReusableSrvLeases();
     descriptor_bridge_detail::NoteHeapChanged();
     if (unalignedCbvScratch_ && unalignedCbvScratchMapped_.load(std::memory_order_acquire) != nullptr) {
         unalignedCbvScratchMapped_.store(nullptr, std::memory_order_release);

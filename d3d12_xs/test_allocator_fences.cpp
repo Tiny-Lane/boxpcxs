@@ -21,6 +21,50 @@ int main() {
     if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(dev.GetAddressOf()))))
         return 1;
 
+    {
+        struct ReclaimRaceState {
+            std::atomic<UINT> calls{0u};
+        } state;
+        bool reclaimTokenOk = true;
+        for (UINT iteration = 0u; iteration < 256u && reclaimTokenOk; ++iteration) {
+            auto token = std::make_shared<pc_compat::ScarlettAllocatorReclaimToken>();
+            token->list = &state;
+            token->active = true;
+            token->swapAndReleaseFn.store(+[](SRWLOCK* lock, bool* active, void** list,
+                void** side, std::uint64_t, std::uint64_t* outCount) noexcept {
+                AcquireSRWLockExclusive(lock);
+                if (*active && *list) {
+                    auto* const raceState = static_cast<ReclaimRaceState*>(*list);
+                    raceState->calls.fetch_add(1u, std::memory_order_relaxed);
+                    *outCount = 1u;
+                    *active = false;
+                    *list = nullptr;
+                    *side = nullptr;
+                }
+                ReleaseSRWLockExclusive(lock);
+            }, std::memory_order_release);
+            std::atomic<bool> start{false};
+            std::thread reclaimer([&] {
+                while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+                std::uint64_t released = 0u;
+                static_cast<void>(token->ReclaimIfActive(released));
+            });
+            std::thread detacher([&] {
+                while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+                token->Detach();
+            });
+            start.store(true, std::memory_order_release);
+            reclaimer.join();
+            detacher.join();
+            reclaimTokenOk &= !token->active && token->list == nullptr && token->side == nullptr &&
+                state.calls.load(std::memory_order_relaxed) <= iteration + 1u;
+        }
+        std::puts(reclaimTokenOk
+            ? "PASS: allocator reclaim token detach races with callback safely"
+            : "FAIL: allocator reclaim token detach race");
+        if (!reclaimTokenOk) return 1;
+    }
+
     // Use actual mapped upload resources, not a synthetic allocator.
     {
         using namespace pc_compat::scarlett_pipeline;
@@ -310,6 +354,38 @@ int main() {
         isolated.ReleaseDynamicSlice(tailView, 1u);
         isolated.ReleaseDynamicSlice(view, 1u);
         isolated.ReleaseDynamicSlice(reusedSrv, 5u);
+    }
+    {
+        DescriptorPool pressured;
+        pressured.Init(2000u, 512u);
+        UINT largeA = 0u;
+        UINT dividerA = 0u;
+        UINT shortRun = 0u;
+        UINT dividerB = 0u;
+        UINT largeB = 0u;
+        UINT tail = 0u;
+        slotsOk &= pressured.AllocateDynamicSlice(181u, largeA, false, false) &&
+            pressured.AllocateDynamicSlice(1u, dividerA, false, false) &&
+            pressured.AllocateDynamicSlice(4u, shortRun, false, false) &&
+            pressured.AllocateDynamicSlice(1u, dividerB, false, false) &&
+            pressured.AllocateDynamicSlice(181u, largeB, false, false) &&
+            pressured.AllocateDynamicSlice(144u, tail, false, false);
+        pressured.ReleaseDynamicSlice(largeA, 181u);
+        pressured.ReleaseDynamicSlice(shortRun, 4u);
+        UINT smallLease = 0u;
+        UINT restoredLarge = 0u;
+        slotsOk &= pressured.AllocateDynamicSlice(4u, smallLease, false, true) &&
+            smallLease == shortRun &&
+            pressured.AllocateDynamicSlice(181u, restoredLarge, false, false) &&
+            restoredLarge == largeA;
+        pressured.ReleaseDynamicSlice(smallLease, 4u);
+        pressured.ReleaseDynamicSlice(restoredLarge, 181u);
+        pressured.ReleaseDynamicSlice(dividerA, 1u);
+        pressured.ReleaseDynamicSlice(dividerB, 1u);
+        pressured.ReleaseDynamicSlice(largeB, 181u);
+        pressured.ReleaseDynamicSlice(tail, 144u);
+        slotsOk &= pressured.freeCount.load() == pressured.capacity &&
+            pressured.LargestFreeRunLocked() == pressured.capacity;
     }
     std::puts(slotsOk ? "PASS: mixed-width descriptor leases preserve wide ranges and coalesce"
                       : "FAIL: mixed-width descriptor best-fit allocator");

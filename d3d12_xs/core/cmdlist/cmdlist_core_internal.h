@@ -92,6 +92,8 @@ struct CommandListCoreSideState {
     bool activeQueryInitialized = false;
     SRWLOCK deferredOpenTokenLock = SRWLOCK_INIT;
     std::shared_ptr<pc_compat::ScarlettDeferredOpenToken> deferredOpenToken;
+    SRWLOCK allocatorReclaimTokenLock = SRWLOCK_INIT;
+    std::shared_ptr<pc_compat::ScarlettAllocatorReclaimToken> allocatorReclaimToken;
 
     void SetDeferredOpenToken(std::shared_ptr<pc_compat::ScarlettDeferredOpenToken> token) noexcept
     {
@@ -106,6 +108,29 @@ struct CommandListCoreSideState {
         auto token = std::move(deferredOpenToken);
         ReleaseSRWLockExclusive(&deferredOpenTokenLock);
         return token;
+    }
+
+    void SetAllocatorReclaimToken(std::shared_ptr<pc_compat::ScarlettAllocatorReclaimToken> token) noexcept
+    {
+        std::shared_ptr<pc_compat::ScarlettAllocatorReclaimToken> old;
+        AcquireSRWLockExclusive(&allocatorReclaimTokenLock);
+        old = std::move(allocatorReclaimToken);
+        allocatorReclaimToken = std::move(token);
+        ReleaseSRWLockExclusive(&allocatorReclaimTokenLock);
+        if (old) {
+            old->Detach();
+        }
+    }
+
+    void DetachAllocatorReclaimToken() noexcept
+    {
+        std::shared_ptr<pc_compat::ScarlettAllocatorReclaimToken> old;
+        AcquireSRWLockExclusive(&allocatorReclaimTokenLock);
+        old = std::move(allocatorReclaimToken);
+        ReleaseSRWLockExclusive(&allocatorReclaimTokenLock);
+        if (old) {
+            old->Detach();
+        }
     }
     char firstFailureOp[48]{};
     UINT firstFailureSlot = 0u;

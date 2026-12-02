@@ -671,6 +671,40 @@ void DestroyExternalPassNotifier(pc_compat::IScarlettExternalPassNotifier* notif
     delete static_cast<ScarlettCommandListExternalPassNotifier*>(notifier);
 }
 
+void SwapAndReleaseClosedListLeases(
+    SRWLOCK* tokenLock,
+    bool* active,
+    void** listPtr,
+    void** sidePtr,
+    std::uint64_t generation,
+    std::uint64_t* outReclaimedLeases) noexcept
+{
+    std::vector<ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease>> releasedLeases;
+    std::vector<ComPtr<IUnknown>> releasedPrefixes;
+    std::vector<ComPtr<IUnknown>> releasedClearLeases;
+    {
+        AcquireSRWLockExclusive(tokenLock);
+        auto* const self = static_cast<ScarlettCommandList*>(*listPtr);
+        auto* const side = static_cast<CommandListCoreSideState*>(*sidePtr);
+        if (*active && self && self->closed && self->recordingGeneration == generation) {
+            releasedLeases.swap(self->dynamicTableLeases);
+            self->dynamicTableLeasesGeneration = 0ull;
+            releasedPrefixes.swap(self->recordingPrefixes);
+            if (side) {
+                releasedClearLeases.swap(side->retainedClearLeases);
+            }
+        }
+        *active = false;
+        *listPtr = nullptr;
+        *sidePtr = nullptr;
+        ReleaseSRWLockExclusive(tokenLock);
+    }
+    if (outReclaimedLeases) {
+        *outReclaimedLeases = static_cast<std::uint64_t>(
+            releasedLeases.size() + releasedPrefixes.size() + releasedClearLeases.size());
+    }
+}
+
 bool IsScarlettStandardCommandListIid(REFIID iid) noexcept
 {
     return IsEqualIID(iid, __uuidof(IUnknown)) ||
@@ -748,6 +782,9 @@ ULONG STDMETHODCALLTYPE ScarlettCommandList::Release(void* list)
         // Queued packets retain the list and its recording owner. The last
         // reference therefore cannot disappear while a recording is held.
         self->TraceIdentity("release");
+        if (CommandListCoreSideState* const side = FindSideState(self)) {
+            side->DetachAllocatorReclaimToken();
+        }
         DestroySideState(self);
         if (!self->nativeIdentityPinned &&
             self->activePassShared &&
@@ -939,6 +976,28 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
     self->closed = SUCCEEDED(hr);
     if (self->closed) {
         NoteHeldQueueProgress();
+        const bool hasRetainedLeases =
+            !self->dynamicTableLeases.empty() ||
+            !self->recordingPrefixes.empty() ||
+            (side && !side->retainedClearLeases.empty());
+        if (hasRetainedLeases && self->allocator && (!side || !side->sealingValuePrefix)) {
+            CommandListCoreSideState* const reclaimSide = side ? side : GetOrCreateSideState(self);
+            if (reclaimSide) {
+                try {
+                    auto token = std::make_shared<pc_compat::ScarlettAllocatorReclaimToken>();
+                    token->list = self;
+                    token->side = reclaimSide;
+                    token->generation = self->recordingGeneration;
+                    token->swapAndReleaseFn.store(
+                        &SwapAndReleaseClosedListLeases, std::memory_order_release);
+                    token->active = true;
+                    if (pc_compat::ScarlettCommandAllocator::TryRegisterLeaseReclaim(self->allocator.Get(), token)) {
+                        reclaimSide->SetAllocatorReclaimToken(std::move(token));
+                    }
+                } catch (...) {
+                }
+            }
+        }
     }
     if (FAILED(hr) || FAILED(self->recordingStatus)) {
         static std::atomic<uint32_t> s_closeFailLogCount{0u};
@@ -1155,6 +1214,9 @@ HRESULT ResetCommandListWithInitialState(
     // The held lane must be drained before taking this lock: its worker needs
     // the same mutex to submit and publish the retirement point.
     std::lock_guard submitLock(self->translatedSubmitMutex);
+    if (CommandListCoreSideState* const preDetachSide = FindSideState(self)) {
+        preDetachSide->DetachAllocatorReclaimToken();
+    }
     const bool recordingSubmitted = self->submittedRecordingGeneration == self->recordingGeneration;
     const UINT64 completed = self->translatedSubmitFence && self->translatedSubmitValue
         ? self->translatedSubmitFence->GetCompletedValue() : 0ull;

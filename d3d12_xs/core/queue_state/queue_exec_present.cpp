@@ -75,7 +75,7 @@ void RegisterDescriptorPoolPressureDrainOnce() noexcept
                     return parsed;
                 }();
                 pc_compat::ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(
-                    waitMs, canSatisfy, canSatisfyCtx, &EvictSharedReadOnlyTableLeaseCache);
+                    waitMs, canSatisfy, canSatisfyCtx, nullptr);
             },
             std::memory_order_release);
         // Allow translated-memory arena pressure to harvest completed queue
