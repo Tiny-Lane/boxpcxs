@@ -73,16 +73,6 @@ inline bool IsValidSourceType(DSTORAGE_REQUEST_SOURCE_TYPE s) noexcept {
            s == DSTORAGE_REQUEST_SOURCE_MEMORY;
 }
 
-inline DSTORAGE_PRIORITY_STATS& SelectPriorityStats(DSTORAGE_STATS& stats, DSTORAGE_PRIORITY p) noexcept {
-    switch (p) {
-    case DSTORAGE_PRIORITY_LOW:      return stats.LowPriorityStats;
-    case DSTORAGE_PRIORITY_NORMAL:   return stats.NormalPriorityStats;
-    case DSTORAGE_PRIORITY_HIGH:     return stats.HighPriorityStats;
-    case DSTORAGE_PRIORITY_REALTIME: return stats.RealtimePriorityStats;
-    default:                         return stats.NormalPriorityStats;
-    }
-}
-
 inline void CopyTruncatedNarrow(char* dst, size_t dstCap, const char* src) noexcept {
     if (!dst || dstCap == 0u) {
         return;

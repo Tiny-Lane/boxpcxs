@@ -488,34 +488,6 @@ inline void PackBc4Block(
     std::memcpy(dst, &word, sizeof(word));
 }
 
-inline void PackBc1Block(
-    uint8_t* dst,
-    uint8_t r0,
-    uint8_t g0,
-    uint8_t b0,
-    uint8_t r1,
-    uint8_t g1,
-    uint8_t b1,
-    uint8_t q0,
-    uint8_t q1,
-    uint8_t q2,
-    uint8_t q3) noexcept {
-    const uint16_t c0 = static_cast<uint16_t>((static_cast<uint32_t>(r0) << 11u) |
-                                              (static_cast<uint32_t>(g0) << 5u)  |
-                                              static_cast<uint32_t>(b0));
-    const uint16_t c1 = static_cast<uint16_t>((static_cast<uint32_t>(r1) << 11u) |
-                                              (static_cast<uint32_t>(g1) << 5u)  |
-                                              static_cast<uint32_t>(b1));
-    const uint64_t word =
-        static_cast<uint64_t>(c0) |
-        (static_cast<uint64_t>(c1) << 16u) |
-        (static_cast<uint64_t>((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4u)) << 32u) |
-        (static_cast<uint64_t>((q0 >> 4u)   | (q1 & 0xF0u))         << 40u) |
-        (static_cast<uint64_t>((q2 & 0x0Fu) | ((q3 & 0x0Fu) << 4u)) << 48u) |
-        (static_cast<uint64_t>((q2 >> 4u)   | (q3 & 0xF0u))         << 56u);
-    std::memcpy(dst, &word, sizeof(word));
-}
-
 // =============================================================================
 // Online Block Emitters (stack-allocated ring buffers, zero heap overhead)
 // =============================================================================
