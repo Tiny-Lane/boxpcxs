@@ -151,7 +151,10 @@ __declspec(noinline) bool ReadCpuDirectSehImpl(UINT64 cpuVa, std::byte* dst, siz
         return true;
     }
     __try {
-        std::memcpy(dst, reinterpret_cast<const void*>(static_cast<uintptr_t>(cpuVa)), bytes);
+        pc_compat::uma_upload_detail::StreamCopyUmaUnchecked(
+            dst,
+            reinterpret_cast<const void*>(static_cast<uintptr_t>(cpuVa)),
+            bytes);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -260,6 +263,22 @@ void RefreshStatsAtomics::Reset() noexcept
     hashFullStreamPages.store(0ull, std::memory_order_relaxed);
     hashPartialGpuPages.store(0ull, std::memory_order_relaxed);
     hashBackedOffRoPages.store(0ull, std::memory_order_relaxed);
+    profTblScanTicks.store(0ull, std::memory_order_relaxed);
+    profRangeMemoTicks.store(0ull, std::memory_order_relaxed);
+    profRangeLockTicks.store(0ull, std::memory_order_relaxed);
+    profRangeSharedTicks.store(0ull, std::memory_order_relaxed);
+    profRangeCleanTicks.store(0ull, std::memory_order_relaxed);
+    profRangeWwTicks.store(0ull, std::memory_order_relaxed);
+    profRangeLoopTicks.store(0ull, std::memory_order_relaxed);
+    profRangeHashTicks.store(0ull, std::memory_order_relaxed);
+    profRangeUploadTicks.store(0ull, std::memory_order_relaxed);
+    profExclCalls.store(0ull, std::memory_order_relaxed);
+    profWwCalls.store(0ull, std::memory_order_relaxed);
+    profRoArmCalls.store(0ull, std::memory_order_relaxed);
+    profRoLoopCleanPages.store(0ull, std::memory_order_relaxed);
+    profRevalCalls.store(0ull, std::memory_order_relaxed);
+    profTableMemoStores.store(0ull, std::memory_order_relaxed);
+    profTableMemoSpanOvf.store(0ull, std::memory_order_relaxed);
 }
 
 void DirectStorageDirtyTracker::RecordRecentRange(
@@ -914,6 +933,66 @@ UINT64 HashAndProbePage(const std::byte* data, size_t bytes, bool& outHasNonZero
     UINT64 orAccum = 0ull;
     size_t offset = 0u;
 #if defined(_M_X64) || defined(__x86_64__)
+    if (bytes >= 64u && pc_compat::uma_upload_detail::HasSse41StreamingLoad()) {
+        if ((reinterpret_cast<uintptr_t>(data) & 15u) == 0u) {
+            __m128i vOr = _mm_setzero_si128();
+            for (; bytes - offset >= 64u; offset += 64u) {
+                const __m128i v0 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(data + offset)));
+                const __m128i v1 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(data + offset + 16u)));
+                const __m128i v2 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(data + offset + 32u)));
+                const __m128i v3 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(data + offset + 48u)));
+                vOr = _mm_or_si128(vOr, _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3)));
+                h0 = _mm_crc32_u64(h0, static_cast<UINT64>(_mm_cvtsi128_si64(v0)));
+                h1 = _mm_crc32_u64(h1, static_cast<UINT64>(_mm_extract_epi64(v0, 1)));
+                h2 = _mm_crc32_u64(h2, static_cast<UINT64>(_mm_cvtsi128_si64(v1)));
+                h3 = _mm_crc32_u64(h3, static_cast<UINT64>(_mm_extract_epi64(v1, 1)));
+                h0 = _mm_crc32_u64(h0, static_cast<UINT64>(_mm_cvtsi128_si64(v2)));
+                h1 = _mm_crc32_u64(h1, static_cast<UINT64>(_mm_extract_epi64(v2, 1)));
+                h2 = _mm_crc32_u64(h2, static_cast<UINT64>(_mm_cvtsi128_si64(v3)));
+                h3 = _mm_crc32_u64(h3, static_cast<UINT64>(_mm_extract_epi64(v3, 1)));
+            }
+            if (bytes - offset >= 32u) {
+                const __m128i v0 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(data + offset)));
+                const __m128i v1 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(data + offset + 16u)));
+                vOr = _mm_or_si128(vOr, _mm_or_si128(v0, v1));
+                h0 = _mm_crc32_u64(h0, static_cast<UINT64>(_mm_cvtsi128_si64(v0)));
+                h1 = _mm_crc32_u64(h1, static_cast<UINT64>(_mm_extract_epi64(v0, 1)));
+                h2 = _mm_crc32_u64(h2, static_cast<UINT64>(_mm_cvtsi128_si64(v1)));
+                h3 = _mm_crc32_u64(h3, static_cast<UINT64>(_mm_extract_epi64(v1, 1)));
+                offset += 32u;
+            }
+            orAccum |= static_cast<UINT64>(_mm_cvtsi128_si64(vOr)) |
+                       static_cast<UINT64>(_mm_extract_epi64(vOr, 1));
+        } else {
+            alignas(64) std::byte chunk[512];
+            while (bytes - offset >= 32u) {
+                const size_t chunkBytes = (std::min)(sizeof(chunk), (bytes - offset) & ~size_t{31u});
+                pc_compat::uma_upload_detail::StreamCopyUmaUnchecked(chunk, data + offset, chunkBytes);
+                for (size_t c = 0u; c < chunkBytes; c += 32u) {
+                    UINT64 w0 = 0ull;
+                    UINT64 w1 = 0ull;
+                    UINT64 w2 = 0ull;
+                    UINT64 w3 = 0ull;
+                    std::memcpy(&w0, chunk + c, sizeof(w0));
+                    std::memcpy(&w1, chunk + c + 8u, sizeof(w1));
+                    std::memcpy(&w2, chunk + c + 16u, sizeof(w2));
+                    std::memcpy(&w3, chunk + c + 24u, sizeof(w3));
+                    orAccum |= (w0 | w1 | w2 | w3);
+                    h0 = _mm_crc32_u64(h0, w0);
+                    h1 = _mm_crc32_u64(h1, w1);
+                    h2 = _mm_crc32_u64(h2, w2);
+                    h3 = _mm_crc32_u64(h3, w3);
+                }
+                offset += chunkBytes;
+            }
+        }
+    }
     for (; bytes - offset >= 32u; offset += 32u) {
         UINT64 w0 = 0ull;
         UINT64 w1 = 0ull;
@@ -2708,6 +2787,22 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.hashFullStreamPages = g_stats.hashFullStreamPages.load(std::memory_order_relaxed);
     s.hashPartialGpuPages = g_stats.hashPartialGpuPages.load(std::memory_order_relaxed);
     s.hashBackedOffRoPages = g_stats.hashBackedOffRoPages.load(std::memory_order_relaxed);
+    s.profTblScanTicks = g_stats.profTblScanTicks.load(std::memory_order_relaxed);
+    s.profRangeMemoTicks = g_stats.profRangeMemoTicks.load(std::memory_order_relaxed);
+    s.profRangeLockTicks = g_stats.profRangeLockTicks.load(std::memory_order_relaxed);
+    s.profRangeSharedTicks = g_stats.profRangeSharedTicks.load(std::memory_order_relaxed);
+    s.profRangeCleanTicks = g_stats.profRangeCleanTicks.load(std::memory_order_relaxed);
+    s.profRangeWwTicks = g_stats.profRangeWwTicks.load(std::memory_order_relaxed);
+    s.profRangeLoopTicks = g_stats.profRangeLoopTicks.load(std::memory_order_relaxed);
+    s.profRangeHashTicks = g_stats.profRangeHashTicks.load(std::memory_order_relaxed);
+    s.profRangeUploadTicks = g_stats.profRangeUploadTicks.load(std::memory_order_relaxed);
+    s.profExclCalls = g_stats.profExclCalls.load(std::memory_order_relaxed);
+    s.profWwCalls = g_stats.profWwCalls.load(std::memory_order_relaxed);
+    s.profRoArmCalls = g_stats.profRoArmCalls.load(std::memory_order_relaxed);
+    s.profRoLoopCleanPages = g_stats.profRoLoopCleanPages.load(std::memory_order_relaxed);
+    s.profRevalCalls = g_stats.profRevalCalls.load(std::memory_order_relaxed);
+    s.profTableMemoStores = g_stats.profTableMemoStores.load(std::memory_order_relaxed);
+    s.profTableMemoSpanOvf = g_stats.profTableMemoSpanOvf.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -2766,6 +2861,39 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         static_cast<unsigned long long>(s.hashFullStreamPages),
         static_cast<unsigned long long>(s.hashPartialGpuPages),
         static_cast<unsigned long long>(s.hashBackedOffRoPages));
+    if (n < 0 || static_cast<size_t>(n) >= outBufBytes) {
+        outBuf[0] = 0;
+        return false;
+    }
+    return true;
+}
+
+bool FormatUmaBufferRefreshProfTelemetry(char* outBuf, size_t outBufBytes, double msPerTick) noexcept
+{
+    if (!outBuf || outBufBytes == 0u) {
+        return false;
+    }
+    const UmaBufferRefreshStats s = SnapshotUmaBufferRefreshStats();
+    const int n = std::snprintf(
+        outBuf, outBufBytes,
+        "tblScan=%.2fms memo=%.2fms lock=%.2fms sh=%.2fms clean=%.2fms ww=%.2fms loop=%.2fms hash=%.2fms up=%.2fms "
+        "cnt(excl=%llu wwCall=%llu roArm=%llu roLoop=%llu reval=%llu tmStore=%llu tmOvf=%llu)",
+        static_cast<double>(s.profTblScanTicks) * msPerTick,
+        static_cast<double>(s.profRangeMemoTicks) * msPerTick,
+        static_cast<double>(s.profRangeLockTicks) * msPerTick,
+        static_cast<double>(s.profRangeSharedTicks) * msPerTick,
+        static_cast<double>(s.profRangeCleanTicks) * msPerTick,
+        static_cast<double>(s.profRangeWwTicks) * msPerTick,
+        static_cast<double>(s.profRangeLoopTicks) * msPerTick,
+        static_cast<double>(s.profRangeHashTicks) * msPerTick,
+        static_cast<double>(s.profRangeUploadTicks) * msPerTick,
+        static_cast<unsigned long long>(s.profExclCalls),
+        static_cast<unsigned long long>(s.profWwCalls),
+        static_cast<unsigned long long>(s.profRoArmCalls),
+        static_cast<unsigned long long>(s.profRoLoopCleanPages),
+        static_cast<unsigned long long>(s.profRevalCalls),
+        static_cast<unsigned long long>(s.profTableMemoStores),
+        static_cast<unsigned long long>(s.profTableMemoSpanOvf));
     if (n < 0 || static_cast<size_t>(n) >= outBufBytes) {
         outBuf[0] = 0;
         return false;

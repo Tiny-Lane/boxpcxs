@@ -170,11 +170,17 @@ __declspec(noinline) bool CopyUmaBytesGuarded(
         return true;
     }
     __try {
-        std::memcpy(dst, src, byteCount);
+        pc_compat::uma_upload_detail::StreamCopyUmaUnchecked(dst, src, byteCount);
         return true;
     } __except (FilterUmaException(GetExceptionCode())) {
         return false;
     }
+}
+
+inline void MixUmaRootWord(UINT64& h, UINT64 word) noexcept
+{
+    h ^= word + 0x9E3779B97F4A7C15ull + (h << 6u) + (h >> 2u);
+    h *= 0x94D049BB133111EBull;
 }
 
 __declspec(noinline) bool HashUmaBytesGuarded(
@@ -194,6 +200,43 @@ __declspec(noinline) bool HashUmaBytesGuarded(
         const auto* bytes = static_cast<const unsigned char*>(src);
         UINT64 h = 0x9E3779B97F4A7C15ull ^ (static_cast<UINT64>(byteCount) * 0xBF58476D1CE4E5B9ull);
         SIZE_T i = 0u;
+#if defined(_M_X64) || defined(__x86_64__)
+        if (byteCount >= 64u && pc_compat::uma_upload_detail::HasSse41StreamingLoad()) {
+            if ((reinterpret_cast<uintptr_t>(bytes) & 15u) == 0u) {
+                for (; i + 64u <= byteCount; i += 64u) {
+                    const __m128i v0 = _mm_stream_load_si128(
+                        reinterpret_cast<__m128i*>(const_cast<unsigned char*>(bytes + i)));
+                    const __m128i v1 = _mm_stream_load_si128(
+                        reinterpret_cast<__m128i*>(const_cast<unsigned char*>(bytes + i + 16u)));
+                    const __m128i v2 = _mm_stream_load_si128(
+                        reinterpret_cast<__m128i*>(const_cast<unsigned char*>(bytes + i + 32u)));
+                    const __m128i v3 = _mm_stream_load_si128(
+                        reinterpret_cast<__m128i*>(const_cast<unsigned char*>(bytes + i + 48u)));
+                    MixUmaRootWord(h, static_cast<UINT64>(_mm_cvtsi128_si64(v0)));
+                    MixUmaRootWord(h, static_cast<UINT64>(_mm_extract_epi64(v0, 1)));
+                    MixUmaRootWord(h, static_cast<UINT64>(_mm_cvtsi128_si64(v1)));
+                    MixUmaRootWord(h, static_cast<UINT64>(_mm_extract_epi64(v1, 1)));
+                    MixUmaRootWord(h, static_cast<UINT64>(_mm_cvtsi128_si64(v2)));
+                    MixUmaRootWord(h, static_cast<UINT64>(_mm_extract_epi64(v2, 1)));
+                    MixUmaRootWord(h, static_cast<UINT64>(_mm_cvtsi128_si64(v3)));
+                    MixUmaRootWord(h, static_cast<UINT64>(_mm_extract_epi64(v3, 1)));
+                }
+            } else {
+                alignas(64) unsigned char chunk[512];
+                while (i + 8u <= byteCount) {
+                    const SIZE_T chunkBytes =
+                        (std::min)(static_cast<SIZE_T>(sizeof(chunk)), (byteCount - i) & ~SIZE_T{7u});
+                    pc_compat::uma_upload_detail::StreamCopyUmaUnchecked(chunk, bytes + i, chunkBytes);
+                    for (SIZE_T c = 0u; c < chunkBytes; c += 8u) {
+                        UINT64 word = 0ull;
+                        std::memcpy(&word, chunk + c, sizeof(word));
+                        MixUmaRootWord(h, word);
+                    }
+                    i += chunkBytes;
+                }
+            }
+        }
+#endif
         for (; i + sizeof(UINT64) <= byteCount; i += sizeof(UINT64)) {
             UINT64 word = 0ull;
             std::memcpy(&word, bytes + i, sizeof(word));

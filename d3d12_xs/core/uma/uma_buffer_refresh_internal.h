@@ -82,9 +82,43 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> hashFullStreamPages{0ull};
     std::atomic<UINT64> hashPartialGpuPages{0ull};
     std::atomic<UINT64> hashBackedOffRoPages{0ull};
+    std::atomic<UINT64> profTblScanTicks{0ull};
+    std::atomic<UINT64> profRangeMemoTicks{0ull};
+    std::atomic<UINT64> profRangeLockTicks{0ull};
+    std::atomic<UINT64> profRangeSharedTicks{0ull};
+    std::atomic<UINT64> profRangeCleanTicks{0ull};
+    std::atomic<UINT64> profRangeWwTicks{0ull};
+    std::atomic<UINT64> profRangeLoopTicks{0ull};
+    std::atomic<UINT64> profRangeHashTicks{0ull};
+    std::atomic<UINT64> profRangeUploadTicks{0ull};
+    std::atomic<UINT64> profExclCalls{0ull};
+    std::atomic<UINT64> profWwCalls{0ull};
+    std::atomic<UINT64> profRoArmCalls{0ull};
+    std::atomic<UINT64> profRoLoopCleanPages{0ull};
+    std::atomic<UINT64> profRevalCalls{0ull};
+    std::atomic<UINT64> profTableMemoStores{0ull};
+    std::atomic<UINT64> profTableMemoSpanOvf{0ull};
 
     void Reset() noexcept;
 };
+
+[[nodiscard]] inline bool IsUmaPhaseProfileEnabled() noexcept
+{
+    static const bool s_enabled = []() noexcept -> bool {
+        char buf[16]{};
+        const DWORD len = ::GetEnvironmentVariableA(
+            "PC_COMPAT_D3D12_PHASE_PROFILE", buf, static_cast<DWORD>(sizeof(buf)));
+        return (len > 0u && buf[0] != '0');
+    }();
+    return s_enabled;
+}
+
+[[nodiscard]] inline UINT64 UmaQpcNow() noexcept
+{
+    LARGE_INTEGER li{};
+    ::QueryPerformanceCounter(&li);
+    return static_cast<UINT64>(li.QuadPart);
+}
 
 #ifdef _MSC_VER
 #pragma warning(push)
@@ -347,8 +381,8 @@ struct BufferState {
     };
 
     struct CleanSpanEntry {
-        static constexpr size_t kMaxUnprotectedPages = 16u;
-        static constexpr size_t kMaxFastRevalidateRoBlocks = 256u;
+        static constexpr size_t kMaxUnprotectedPages = 64u;
+        static constexpr size_t kMaxFastRevalidateRoBlocks = 2048u;
 
         size_t firstPage = 0u;
         size_t lastPage = 0u;
@@ -543,8 +577,8 @@ struct ThreadLocalScratch {
         UINT64 end = 0ull;
     };
     struct TableMemoEntry {
-        static constexpr size_t kMaxInlinePlanSpans = 16u;
-        static constexpr size_t kMaxUnresolvedRes = 8u;
+        static constexpr size_t kMaxInlinePlanSpans = 32u;
+        static constexpr size_t kMaxUnresolvedRes = 16u;
         static constexpr size_t kMaxPlanLifetimes = kMaxInlinePlanSpans + kMaxUnresolvedRes;
         UINT64 resetEpoch = 0ull;
         UINT64 bridgeGeneration = 0ull;
@@ -564,11 +598,11 @@ struct ThreadLocalScratch {
         UINT64 roFaultLogSeq = 0ull;
         UINT64 roDisarmSeq = 0ull;
         UINT64 gpuOwnershipEpoch = 0ull;
-        uint16_t eventProtectedSpanMask = 0u;
-        uint16_t streamingSpanMask = 0u;
-        uint16_t roGuardSpanMask = 0u;
-        uint16_t wwGuardSpanMask = 0u;
-        uint16_t gpuWrittenSpanMask = 0u;
+        uint32_t eventProtectedSpanMask = 0u;
+        uint32_t streamingSpanMask = 0u;
+        uint32_t roGuardSpanMask = 0u;
+        uint32_t wwGuardSpanMask = 0u;
+        uint32_t gpuWrittenSpanMask = 0u;
         uint8_t hasResolvedPlan = 0u;
         uint8_t planSpanCount = 0u;
         uint8_t planLifetimeCount = 0u;

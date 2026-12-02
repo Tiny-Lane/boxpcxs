@@ -10,7 +10,12 @@
 #include "memory/scarlett_write_watch_journal.h"
 #include "scarlett_resource_proxy.h"
 #include "scarlett_resource_registry.h"
+#include "scarlett_srv_backing.h"
 #include "translated/compute_resource_access.h"
+#include "uma_upload/uma_upload_memory.h"
+#if defined(_M_X64) || defined(__x86_64__)
+#include <nmmintrin.h>
+#endif
 #include <array>
 #include <bit>
 #include <cstdio>
@@ -2174,6 +2179,216 @@ static int TestXMemUmaMemo()
     return TestUmaMemo(allocate);
 }
 
+static UINT64 ReferenceScalarHashAndProbePage(const std::byte* data, size_t bytes, bool& outHasNonZero) noexcept
+{
+    UINT64 h0 = 0xCBF29CE484222325ull ^ static_cast<UINT64>(bytes);
+    UINT64 h1 = 0x9E3779B97F4A7C15ull ^ static_cast<UINT64>(bytes);
+    UINT64 h2 = 0x517CC1B727220A95ull ^ static_cast<UINT64>(bytes);
+    UINT64 h3 = 0x94D049BB133111EBull ^ static_cast<UINT64>(bytes);
+    UINT64 orAccum = 0ull;
+    size_t offset = 0u;
+    for (; bytes - offset >= 32u; offset += 32u) {
+        UINT64 w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
+        std::memcpy(&w0, data + offset, sizeof(w0));
+        std::memcpy(&w1, data + offset + 8u, sizeof(w1));
+        std::memcpy(&w2, data + offset + 16u, sizeof(w2));
+        std::memcpy(&w3, data + offset + 24u, sizeof(w3));
+        orAccum |= (w0 | w1 | w2 | w3);
+#if defined(_M_X64) || defined(__x86_64__)
+        h0 = _mm_crc32_u64(h0, w0);
+        h1 = _mm_crc32_u64(h1, w1);
+        h2 = _mm_crc32_u64(h2, w2);
+        h3 = _mm_crc32_u64(h3, w3);
+#else
+        h0 = (h0 ^ w0) * 0x100000001B3ull;
+        h1 = (h1 ^ w1) * 0x100000001B3ull;
+        h2 = (h2 ^ w2) * 0x100000001B3ull;
+        h3 = (h3 ^ w3) * 0x100000001B3ull;
+#endif
+    }
+    UINT64 h = h0 ^
+               ((h1 << 13u) | (h1 >> 51u)) ^
+               ((h2 << 29u) | (h2 >> 35u)) ^
+               ((h3 << 47u) | (h3 >> 17u));
+    for (; bytes - offset >= sizeof(UINT64); offset += sizeof(UINT64)) {
+        UINT64 word = 0ull;
+        std::memcpy(&word, data + offset, sizeof(word));
+        orAccum |= word;
+        h ^= word;
+        h *= 0x100000001B3ull;
+        h ^= (h >> 32u);
+    }
+    for (; offset < bytes; ++offset) {
+        const UINT64 b = static_cast<UINT64>(std::to_integer<uint8_t>(data[offset]));
+        orAccum |= b;
+        h ^= b;
+        h *= 0x100000001B3ull;
+    }
+    h ^= (h >> 33u);
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= (h >> 33u);
+    outHasNonZero = (orAccum != 0ull);
+    return h;
+}
+
+static int TestWcStreamingReadAndHash()
+{
+    constexpr size_t kAllocBytes = 128u * 1024u;
+    auto* wcBuf = static_cast<std::byte*>(::VirtualAlloc(
+        nullptr, kAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_WRITECOMBINE));
+    auto* wbBuf = static_cast<std::byte*>(::VirtualAlloc(
+        nullptr, kAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto* dstBuf = static_cast<std::byte*>(::VirtualAlloc(
+        nullptr, kAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!wcBuf || !wbBuf || !dstBuf) {
+        if (wcBuf) ::VirtualFree(wcBuf, 0u, MEM_RELEASE);
+        if (wbBuf) ::VirtualFree(wbBuf, 0u, MEM_RELEASE);
+        if (dstBuf) ::VirtualFree(dstBuf, 0u, MEM_RELEASE);
+        std::puts("FAIL: UMA-WC-STREAM-01 VirtualAlloc failed");
+        return 1;
+    }
+    struct FreeGuard {
+        void* a; void* b; void* c;
+        ~FreeGuard() noexcept {
+            ::VirtualFree(a, 0u, MEM_RELEASE);
+            ::VirtualFree(b, 0u, MEM_RELEASE);
+            ::VirtualFree(c, 0u, MEM_RELEASE);
+        }
+    } guard{wcBuf, wbBuf, dstBuf};
+
+    for (size_t i = 0u; i < kAllocBytes; ++i) {
+        const auto b = static_cast<std::byte>((i * 131u + 17u) & 0xFFu);
+        wcBuf[i] = b;
+        wbBuf[i] = b;
+    }
+    ::MemoryBarrier();
+
+    // 1. Bit-exactness across alignments and sizes for HashAndProbePage, StreamCopy, CBV hash/copy.
+    constexpr size_t kAligns[] = {0u, 1u, 3u, 7u, 8u, 15u, 16u, 24u, 31u, 32u, 48u, 63u, 64u};
+    constexpr size_t kSizes[] = {0u, 1u, 7u, 8u, 15u, 16u, 31u, 32u, 48u, 63u, 64u, 65u, 96u, 127u, 128u, 255u, 256u, 512u, 4096u, 65536u};
+    for (size_t align : kAligns) {
+        for (size_t len : kSizes) {
+            bool refNz = false;
+            bool gotNz = false;
+            const UINT64 refH = ReferenceScalarHashAndProbePage(wbBuf + align, len, refNz);
+            const UINT64 gotH = pc_compat::d3d12_internal::uma_refresh_detail::HashAndProbePage(wcBuf + align, len, gotNz);
+            if (refH != gotH || refNz != gotNz) {
+                std::printf("FAIL: UMA-WC-STREAM-01 HashAndProbePage mismatch align=%zu len=%zu\n", align, len);
+                return 1;
+            }
+            std::memset(dstBuf, 0xA5, len + 16u);
+            pc_compat::uma_upload_detail::StreamCopyUmaUnchecked(dstBuf, wcBuf + align, len);
+            if (len > 0u && std::memcmp(dstBuf, wbBuf + align, len) != 0) {
+                std::printf("FAIL: UMA-WC-STREAM-01 StreamCopyUmaUnchecked mismatch align=%zu len=%zu\n", align, len);
+                return 1;
+            }
+            if (len > 0u && len <= 4096u) {
+                const UINT alignedLen = static_cast<UINT>((len + 255u) & ~size_t{255u});
+                uint64_t cLo = 0ull, cHi = 0ull, cHead = 0ull;
+                uint32_t cTail = 0u;
+                const UINT64 wcAddr = static_cast<UINT64>(reinterpret_cast<uintptr_t>(wcBuf + align));
+                if (!pc_compat::srv_backing::SafeCopyAndHashCbv128(
+                        wcAddr, dstBuf, static_cast<UINT>(len), alignedLen, cLo, cHi, cHead, cTail)) {
+                    std::printf("FAIL: UMA-WC-STREAM-01 SafeCopyAndHashCbv128 failed align=%zu len=%zu\n", align, len);
+                    return 1;
+                }
+                if (std::memcmp(dstBuf, wbBuf + align, len) != 0) {
+                    std::printf("FAIL: UMA-WC-STREAM-01 CBV copy mismatch align=%zu len=%zu\n", align, len);
+                    return 1;
+                }
+                uint64_t hLo = 0ull, hHi = 0ull;
+                const int hr = pc_compat::srv_backing::SafeHashCbv128(
+                    wcAddr, static_cast<UINT>(len), (len >= 8u), cHead, cTail, hLo, hHi);
+                if (hr != 1 || hLo != cLo || hHi != cHi) {
+                    std::printf("FAIL: UMA-WC-STREAM-01 SafeHashCbv128 mismatch align=%zu len=%zu\n", align, len);
+                    return 1;
+                }
+                const pc_compat::srv_backing::CbvVerifyExpect expect{
+                    cLo, cHi, cHead, cTail, static_cast<UINT>(len), alignedLen};
+                pc_compat::srv_backing::CbvHashResult verifyRes{};
+                if (pc_compat::srv_backing::SafeTryVerifyOrCopyCbv128(wcAddr, dstBuf, expect, verifyRes) != 1) {
+                    std::printf("FAIL: UMA-WC-STREAM-01 SafeTryVerifyOrCopyCbv128 hit failed align=%zu len=%zu\n", align, len);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    // 2. Non-zero scanner edge cases on zeroed WC page (zero, head byte, middle byte, tail byte).
+    std::memset(wcBuf, 0, 8192u);
+    ::MemoryBarrier();
+    for (size_t align : {size_t{0u}, size_t{3u}, size_t{16u}}) {
+        bool nz = false;
+        pc_compat::uma_upload_detail::StreamScanNonZeroUmaUnchecked(wcBuf + align, 4096u, nz);
+        if (nz) {
+            std::printf("FAIL: UMA-WC-STREAM-01 zero WC scan reported non-zero align=%zu\n", align);
+            return 1;
+        }
+        for (size_t pos : {size_t{0u}, size_t{15u}, size_t{64u}, size_t{2048u}, size_t{4095u}}) {
+            wcBuf[align + pos] = std::byte{0x42};
+            ::MemoryBarrier();
+            nz = false;
+            pc_compat::uma_upload_detail::StreamScanNonZeroUmaUnchecked(wcBuf + align, 4096u, nz);
+            wcBuf[align + pos] = std::byte{0};
+            ::MemoryBarrier();
+            if (!nz) {
+                std::printf("FAIL: UMA-WC-STREAM-01 non-zero WC scan missed byte align=%zu pos=%zu\n", align, pos);
+                return 1;
+            }
+        }
+    }
+
+    // 3. Measure actual WC vs WB throughput on this host CPU (64 KiB page).
+    LARGE_INTEGER freq{}, t0{}, t1{};
+    ::QueryPerformanceFrequency(&freq);
+    constexpr int kIters = 128;
+    constexpr size_t kPage = 65536u;
+    UINT64 sink = 0ull;
+    bool dummyNz = false;
+
+    ::QueryPerformanceCounter(&t0);
+    for (int i = 0; i < kIters; ++i) {
+        sink ^= ReferenceScalarHashAndProbePage(wcBuf, kPage, dummyNz);
+    }
+    ::QueryPerformanceCounter(&t1);
+    const double wcScalarUs = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1e6 / static_cast<double>(freq.QuadPart) / kIters;
+
+    ::QueryPerformanceCounter(&t0);
+    for (int i = 0; i < kIters; ++i) {
+        sink ^= pc_compat::d3d12_internal::uma_refresh_detail::HashAndProbePage(wcBuf, kPage, dummyNz);
+    }
+    ::QueryPerformanceCounter(&t1);
+    const double wcStreamUs = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1e6 / static_cast<double>(freq.QuadPart) / kIters;
+
+    ::QueryPerformanceCounter(&t0);
+    for (int i = 0; i < kIters; ++i) {
+        std::memcpy(dstBuf, wcBuf, kPage);
+    }
+    ::QueryPerformanceCounter(&t1);
+    const double wcMemcpyUs = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1e6 / static_cast<double>(freq.QuadPart) / kIters;
+
+    ::QueryPerformanceCounter(&t0);
+    for (int i = 0; i < kIters; ++i) {
+        pc_compat::uma_upload_detail::StreamCopyUmaUnchecked(dstBuf, wcBuf, kPage);
+    }
+    ::QueryPerformanceCounter(&t1);
+    const double wcCopyStreamUs = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1e6 / static_cast<double>(freq.QuadPart) / kIters;
+
+    ::QueryPerformanceCounter(&t0);
+    for (int i = 0; i < kIters; ++i) {
+        sink ^= pc_compat::d3d12_internal::uma_refresh_detail::HashAndProbePage(wbBuf, kPage, dummyNz);
+    }
+    ::QueryPerformanceCounter(&t1);
+    const double wbStreamUs = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1e6 / static_cast<double>(freq.QuadPart) / kIters;
+
+    std::printf(
+        "PASS: UMA-WC-STREAM-01 bit-exact WC MOVNTDQA (64KiB WC hash %.2fus->%.2fus [%.1fx], copy %.2fus->%.2fus [%.1fx], WB hash %.2fus, sink=0x%llx)\n",
+        wcScalarUs, wcStreamUs, (wcStreamUs > 0.0) ? (wcScalarUs / wcStreamUs) : 0.0,
+        wcMemcpyUs, wcCopyStreamUs, (wcCopyStreamUs > 0.0) ? (wcMemcpyUs / wcCopyStreamUs) : 0.0,
+        wbStreamUs, static_cast<unsigned long long>(sink));
+    return 0;
+}
+
 int main()
 {
     const int uma = TestUmaMemo();
@@ -2185,9 +2400,10 @@ int main()
     const int lazyVis = TestLazyDirectVisibleMaterialization();
     const int prologue = TestDeferredUmaPrologueCrossListAndQueue();
     const int hotSubRo = TestHotSubPagePartialSliceRoReArm();
-    if (uma != 0 || xmemUma != 0 || ambient != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0) {
-        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d AMB-01=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d)\n",
-            uma, xmemUma, ambient, uma03, desc02, uav01, lazyVis, prologue, hotSubRo);
+    const int wcStream = TestWcStreamingReadAndHash();
+    if (uma != 0 || xmemUma != 0 || ambient != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0) {
+        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d AMB-01=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d)\n",
+            uma, xmemUma, ambient, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream);
         return 1;
     }
     std::puts("PASS: binding/UMA coherency, ambient views, span coalescing, graphics scans, and post-dispatch UAV barriers");

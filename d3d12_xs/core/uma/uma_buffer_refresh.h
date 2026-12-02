@@ -141,6 +141,22 @@ struct UmaBufferRefreshStats {
     UINT64 hashFullStreamPages = 0ull;
     UINT64 hashPartialGpuPages = 0ull;
     UINT64 hashBackedOffRoPages = 0ull;
+    UINT64 profTblScanTicks = 0ull;
+    UINT64 profRangeMemoTicks = 0ull;
+    UINT64 profRangeLockTicks = 0ull;
+    UINT64 profRangeSharedTicks = 0ull;
+    UINT64 profRangeCleanTicks = 0ull;
+    UINT64 profRangeWwTicks = 0ull;
+    UINT64 profRangeLoopTicks = 0ull;
+    UINT64 profRangeHashTicks = 0ull;
+    UINT64 profRangeUploadTicks = 0ull;
+    UINT64 profExclCalls = 0ull;
+    UINT64 profWwCalls = 0ull;
+    UINT64 profRoArmCalls = 0ull;
+    UINT64 profRoLoopCleanPages = 0ull;
+    UINT64 profRevalCalls = 0ull;
+    UINT64 profTableMemoStores = 0ull;
+    UINT64 profTableMemoSpanOvf = 0ull;
 };
 
 // Environment gate: PC_COMPAT_UMA_BUFFER_REFRESH (default enabled; "0" disables).
@@ -322,5 +338,6 @@ void InvalidateUmaBufferPoolRanges(
 // Telemetry and diagnostics.
 [[nodiscard]] UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept;
 [[nodiscard]] bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept;
+[[nodiscard]] bool FormatUmaBufferRefreshProfTelemetry(char* outBuf, size_t outBufBytes, double msPerTick) noexcept;
 
 } // namespace pc_compat::d3d12_internal

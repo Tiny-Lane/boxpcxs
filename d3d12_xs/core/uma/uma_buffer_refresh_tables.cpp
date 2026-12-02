@@ -243,6 +243,24 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
         return 0u;
     }
     EnsureDirectStorageNotifyConnected();
+    const bool profEnabled = IsUmaPhaseProfileEnabled();
+    const UINT64 profTblStart = profEnabled ? UmaQpcNow() : 0ull;
+    UINT64 profRangeCallTicks = 0ull;
+    struct TblProfGuard {
+        bool enabled;
+        UINT64 start;
+        UINT64& rangeTicks;
+        ~TblProfGuard() noexcept
+        {
+            if (enabled) {
+                const UINT64 elapsed = UmaQpcNow() - start;
+                const UINT64 scanOnly = (elapsed > rangeTicks) ? (elapsed - rangeTicks) : 0ull;
+                if (scanOnly != 0ull) {
+                    g_stats.profTblScanTicks.fetch_add(scanOnly, std::memory_order_relaxed);
+                }
+            }
+        }
+    } tblProfGuard{profEnabled, profTblStart, profRangeCallTicks};
     if (allowMetadataMemo) {
         g_stats.tableScans.fetch_add(1ull, std::memory_order_relaxed);
     }
@@ -419,11 +437,11 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
 
     bool hitLayer1Plan = false;
     size_t matchedPlanWay = ThreadLocalScratch::kTableMemoWays;
-    uint16_t cleanSkipMask = 0u;
-    uint16_t skippedStreamingMask = 0u;
-    uint16_t skippedRoGuardMask = 0u;
-    uint16_t skippedWwGuardMask = 0u;
-    uint16_t skippedGpuWrittenMask = 0u;
+    uint32_t cleanSkipMask = 0u;
+    uint32_t skippedStreamingMask = 0u;
+    uint32_t skippedRoGuardMask = 0u;
+    uint32_t skippedWwGuardMask = 0u;
+    uint32_t skippedGpuWrittenMask = 0u;
     uint32_t skippedWwStripeMask = 0u;
     UINT64 skippedObsRoFaultSeq = 0ull;
     std::array<pc_compat::ScarlettReadOnlyPageGuard::FaultPageRange,
@@ -556,35 +574,34 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
             // Layer 3 per-span event check: evaluate each event-protected span independently
             // via FaultLogRing + DS/remap/disarm/WW/GPU ownership epochs so 1-2 dynamic spans
             // in a table never force re-entering RefreshUmaBufferRangeInternal on clean spans.
-            const uint16_t allSpansMask = (tm.planSpanCount == 16u)
-                ? uint16_t{0xFFFFu}
-                : static_cast<uint16_t>((1u << tm.planSpanCount) - 1u);
-            uint16_t candidateMask = static_cast<uint16_t>(tm.eventProtectedSpanMask & allSpansMask);
+            const uint32_t allSpansMask = (tm.planSpanCount >= 32u)
+                ? 0xFFFFFFFFu
+                : ((uint32_t{1u} << tm.planSpanCount) - 1u);
+            uint32_t candidateMask = (tm.eventProtectedSpanMask & allSpansMask);
             uint64_t obsRoFaultSeq = tm.roFaultLogSeq;
             if (candidateMask != 0u) {
                 if ((candidateMask & tm.gpuWrittenSpanMask) != 0u &&
                     tm.gpuOwnershipEpoch != curGpuOwnershipEpoch) {
-                    candidateMask = static_cast<uint16_t>(candidateMask & ~tm.gpuWrittenSpanMask);
+                    candidateMask &= ~tm.gpuWrittenSpanMask;
                 }
                 if ((candidateMask & tm.streamingSpanMask) != 0u) {
                     const UINT64 curXmem = getTableXmemMapGen();
                     if (curXmem == 0ull || tm.xmemMapGen != curXmem) {
-                        candidateMask = static_cast<uint16_t>(candidateMask & ~tm.streamingSpanMask);
+                        candidateMask &= ~tm.streamingSpanMask;
                     }
                 }
                 if ((candidateMask & tm.wwGuardSpanMask) != 0u) {
                     if (tm.wwStripeMask != 0u &&
                         (tm.wwJournal != wwJournal ||
                          wwJournal->StripeDirtyEpochSum(tm.wwStripeMask) != tm.wwStripeEpochSum)) {
-                        candidateMask = static_cast<uint16_t>(candidateMask & ~tm.wwGuardSpanMask);
+                        candidateMask &= ~tm.wwGuardSpanMask;
                     }
                 }
-                const uint16_t roCandMask = static_cast<uint16_t>(candidateMask & tm.roGuardSpanMask);
+                const uint32_t roCandMask = (candidateMask & tm.roGuardSpanMask);
                 if (roCandMask != 0u) {
                     const uint64_t roOverlap64 = roGuard.FaultOverlapMaskSince(
                         tm.roFaultLogSeq, tm.spanPages.data(), tm.planSpanCount, &obsRoFaultSeq);
-                    candidateMask = static_cast<uint16_t>(
-                        candidateMask & ~(roCandMask & static_cast<uint16_t>(roOverlap64)));
+                    candidateMask &= ~(roCandMask & static_cast<uint32_t>(roOverlap64));
                 }
                 const bool dsGlobalChanged = (tm.dsGlobalSeq != curDsGlobalSeq);
                 const bool dsNonStreamChanged = (tm.dsNonStreamSeq != curDsNonStreamSeq);
@@ -596,33 +613,33 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
                     while (iterMask != 0u) {
                         const unsigned si = static_cast<unsigned>(std::countr_zero(iterMask));
                         iterMask &= (iterMask - 1u);
-                        const uint16_t bit = static_cast<uint16_t>(1u << si);
+                        const uint32_t bit = (uint32_t{1u} << si);
                         const auto& pr = tm.spanPages[si];
                         const bool isStream = (tm.streamingSpanMask & bit) != 0u;
                         const bool isRo = (tm.roGuardSpanMask & bit) != 0u;
                         if (isStream && dsGlobalChanged &&
                             dsTracker.HasRangeOverlapSince(
                                 tm.dsGlobalSeq, curDsGlobalSeq, pr.firstPage64k, pr.lastPage64k)) {
-                            candidateMask = static_cast<uint16_t>(candidateMask & ~bit);
+                            candidateMask &= ~bit;
                             continue;
                         }
                         if (!isStream && dsNonStreamChanged &&
                             dsTracker.HasNonStreamingRangeOverlapSince(
                                 tm.dsNonStreamSeq, curDsNonStreamSeq, tm.dsGlobalSeq,
                                 pr.firstPage64k, pr.lastPage64k)) {
-                            candidateMask = static_cast<uint16_t>(candidateMask & ~bit);
+                            candidateMask &= ~bit;
                             continue;
                         }
                         if (isStream && remapChanged &&
                             remapTracker.HasRangeOverlapSince(
                                 tm.poolRemapEpoch, curPoolRemapEpoch, pr.firstPage64k, pr.lastPage64k)) {
-                            candidateMask = static_cast<uint16_t>(candidateMask & ~bit);
+                            candidateMask &= ~bit;
                             continue;
                         }
                         if (isRo && roDisarmChanged &&
                             roDisarmTracker.HasRangeOverlapSince(
                                 tm.roDisarmSeq, curRoDisarmSeq, pr.firstPage64k, pr.lastPage64k)) {
-                            candidateMask = static_cast<uint16_t>(candidateMask & ~bit);
+                            candidateMask &= ~bit;
                             continue;
                         }
                     }
@@ -676,10 +693,10 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
             }
             planSpanPages = tm.spanPages;
             cleanSkipMask = candidateMask;
-            skippedStreamingMask = static_cast<uint16_t>(tm.streamingSpanMask & cleanSkipMask);
-            skippedRoGuardMask = static_cast<uint16_t>(tm.roGuardSpanMask & cleanSkipMask);
-            skippedWwGuardMask = static_cast<uint16_t>(tm.wwGuardSpanMask & cleanSkipMask);
-            skippedGpuWrittenMask = static_cast<uint16_t>(tm.gpuWrittenSpanMask & cleanSkipMask);
+            skippedStreamingMask = (tm.streamingSpanMask & cleanSkipMask);
+            skippedRoGuardMask = (tm.roGuardSpanMask & cleanSkipMask);
+            skippedWwGuardMask = (tm.wwGuardSpanMask & cleanSkipMask);
+            skippedGpuWrittenMask = (tm.gpuWrittenSpanMask & cleanSkipMask);
             skippedWwStripeMask = (skippedWwGuardMask != 0u) ? tm.wwStripeMask : 0u;
             skippedObsRoFaultSeq = obsRoFaultSeq;
             hitLayer1Plan = true;
@@ -940,12 +957,12 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     UINT64 localPartialMemoSkips = 0ull;
     UINT syncedCount = 0u;
     bool allPlanStatesAlive = true;
-    uint16_t newEventProtectedMask = 0u;
-    uint16_t newStreamingMask = 0u;
-    uint16_t newRoGuardMask = 0u;
-    uint16_t newWwGuardMask = 0u;
-    uint16_t newGpuWrittenMask = 0u;
-    uint16_t newlyRefreshedRoMask = 0u;
+    uint32_t newEventProtectedMask = 0u;
+    uint32_t newStreamingMask = 0u;
+    uint32_t newRoGuardMask = 0u;
+    uint32_t newWwGuardMask = 0u;
+    uint32_t newGpuWrittenMask = 0u;
+    uint32_t newlyRefreshedRoMask = 0u;
     uint32_t tableWwStripeMask = 0u;
     const size_t mergedSpanCount = hitLayer1Plan
         ? tls.tableSpans.size()
@@ -953,13 +970,13 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     const UINT64 preLoopRoFaultLogSeq = roGuard.CurrentFaultLogSeq();
     for (size_t idx = 0u; idx < mergedSpanCount; ++idx) {
         const bool inlineIdx = (idx < ThreadLocalScratch::TableMemoEntry::kMaxInlinePlanSpans);
-        const uint16_t bit = inlineIdx ? static_cast<uint16_t>(1u << idx) : uint16_t{0u};
+        const uint32_t bit = inlineIdx ? (uint32_t{1u} << idx) : 0u;
         if (hitLayer1Plan && inlineIdx && (cleanSkipMask & bit) != 0u) {
-            newEventProtectedMask = static_cast<uint16_t>(newEventProtectedMask | bit);
-            newStreamingMask = static_cast<uint16_t>(newStreamingMask | (skippedStreamingMask & bit));
-            newRoGuardMask = static_cast<uint16_t>(newRoGuardMask | (skippedRoGuardMask & bit));
-            newWwGuardMask = static_cast<uint16_t>(newWwGuardMask | (skippedWwGuardMask & bit));
-            newGpuWrittenMask = static_cast<uint16_t>(newGpuWrittenMask | (skippedGpuWrittenMask & bit));
+            newEventProtectedMask |= bit;
+            newStreamingMask |= (skippedStreamingMask & bit);
+            newRoGuardMask |= (skippedRoGuardMask & bit);
+            newWwGuardMask |= (skippedWwGuardMask & bit);
+            newGpuWrittenMask |= (skippedGpuWrittenMask & bit);
             ++localPartialMemoSkips;
             continue;
         }
@@ -976,11 +993,15 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
         ++localRefreshSpans;
         // ListRefreshMemo caches only event-protected spans and RefreshUmaBufferRangeInternal
         // already dispatches ctx.onGpuBufferCopy when a DEFAULT-heap copy is recorded.
+        const UINT64 tRange0 = profEnabled ? UmaQpcNow() : 0ull;
         const UmaBufferRefreshResult r = RefreshUmaBufferRangeInternal(
             ctx, merged.res, merged.baseAddress, merged.backingBytes,
             merged.begin, spanLen,
             &spanStreaming, &spanRoGuard, &spanWwMask, &spanCleanClass,
             inlineIdx ? &spanState : nullptr);
+        if (profEnabled) {
+            profRangeCallTicks += (UmaQpcNow() - tRange0);
+        }
         if (inlineIdx) {
             auto& pr = planSpanPages[idx];
             CanonicalizeTitleRangePages(spanVa, spanLen, pr.firstPage64k, pr.lastPage64k);
@@ -992,22 +1013,22 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
                 allPlanStatesAlive = false;
             }
             if (spanStreaming) {
-                newStreamingMask = static_cast<uint16_t>(newStreamingMask | bit);
+                newStreamingMask |= bit;
             }
             if (spanRoGuard) {
-                newRoGuardMask = static_cast<uint16_t>(newRoGuardMask | bit);
+                newRoGuardMask |= bit;
             }
             if (spanCleanClass >= 2u) {
-                newEventProtectedMask = static_cast<uint16_t>(newEventProtectedMask | bit);
+                newEventProtectedMask |= bit;
                 if (spanRoGuard) {
-                    newlyRefreshedRoMask = static_cast<uint16_t>(newlyRefreshedRoMask | bit);
+                    newlyRefreshedRoMask |= bit;
                 }
                 if (spanWwMask != 0u) {
-                    newWwGuardMask = static_cast<uint16_t>(newWwGuardMask | bit);
+                    newWwGuardMask |= bit;
                     tableWwStripeMask |= spanWwMask;
                 }
                 if (spanCleanClass == 3u) {
-                    newGpuWrittenMask = static_cast<uint16_t>(newGpuWrittenMask | bit);
+                    newGpuWrittenMask |= bit;
                 }
             }
         }
@@ -1031,8 +1052,7 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
             mergedSpanCount <= ThreadLocalScratch::TableMemoEntry::kMaxInlinePlanSpans) {
             const uint64_t postRoOverlap = roGuard.FaultOverlapMaskSince(
                 preLoopRoFaultLogSeq, planSpanPages.data(), mergedSpanCount);
-            newEventProtectedMask = static_cast<uint16_t>(
-                newEventProtectedMask & ~(newlyRefreshedRoMask & static_cast<uint16_t>(postRoOverlap)));
+            newEventProtectedMask &= ~(newlyRefreshedRoMask & static_cast<uint32_t>(postRoOverlap));
             const UINT64 postRoDisarmSeq = roDisarmTracker.globalSeq.load(std::memory_order_acquire);
             if (postRoDisarmSeq != curRoDisarmSeq) {
                 uint32_t checkMask = static_cast<uint32_t>(newlyRefreshedRoMask & newEventProtectedMask);
@@ -1042,8 +1062,7 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
                     const auto& pr = planSpanPages[si];
                     if (roDisarmTracker.HasRangeOverlapSince(
                             curRoDisarmSeq, postRoDisarmSeq, pr.firstPage64k, pr.lastPage64k)) {
-                        newEventProtectedMask = static_cast<uint16_t>(
-                            newEventProtectedMask & ~static_cast<uint16_t>(1u << si));
+                        newEventProtectedMask &= ~(uint32_t{1u} << si);
                     }
                 }
             }
@@ -1051,7 +1070,7 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
         const bool anyProtStreaming = ((newEventProtectedMask & newStreamingMask) != 0u);
         const UINT64 storedXmemGen = anyProtStreaming ? getTableXmemMapGen() : 0ull;
         if (anyProtStreaming && storedXmemGen == 0ull) {
-            newEventProtectedMask = static_cast<uint16_t>(newEventProtectedMask & ~newStreamingMask);
+            newEventProtectedMask &= ~newStreamingMask;
         }
         const bool canStorePlan =
             memoizable &&
@@ -1061,7 +1080,11 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
              (planCacheable &&
               pendingPlanLifetimeCount <= ThreadLocalScratch::TableMemoEntry::kMaxPlanLifetimes &&
               pendingUnresolvedResCount <= ThreadLocalScratch::TableMemoEntry::kMaxUnresolvedRes));
+        if (mergedSpanCount > ThreadLocalScratch::TableMemoEntry::kMaxInlinePlanSpans) {
+            g_stats.profTableMemoSpanOvf.fetch_add(1ull, std::memory_order_relaxed);
+        }
         if (canStorePlan) {
+            g_stats.profTableMemoStores.fetch_add(1ull, std::memory_order_relaxed);
             const size_t base = tableMemoSet * ThreadLocalScratch::kTableMemoWays;
             size_t targetWay = matchedPlanWay;
             if (!hitLayer1Plan) {

@@ -250,6 +250,71 @@ inline void CopyAndHashUmaRangeUnchecked(
     constexpr uint64_t kP2 = 0x165667B19E3779F9ull;
     constexpr uint64_t kP3 = 0x85EBCA77C2B2AE63ull;
     UINT64 i = 0ull;
+#if defined(_M_X64) || defined(__x86_64__)
+    if (len >= 64ull && uma_upload_detail::HasSse41StreamingLoad()) {
+        if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
+            while (i + 64ull <= len) {
+                const __m128i v0 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + i)));
+                const __m128i v1 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + i + 16u)));
+                const __m128i v2 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + i + 32u)));
+                const __m128i v3 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + i + 48u)));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), v0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 16u), v1);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 32u), v2);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 48u), v3);
+                HashLaneStep4(
+                    static_cast<uint64_t>(_mm_cvtsi128_si64(v0)),
+                    static_cast<uint64_t>(_mm_extract_epi64(v0, 1)),
+                    static_cast<uint64_t>(_mm_cvtsi128_si64(v1)),
+                    static_cast<uint64_t>(_mm_extract_epi64(v1, 1)),
+                    a0, a1, a2, a3);
+                HashLaneStep4(
+                    static_cast<uint64_t>(_mm_cvtsi128_si64(v2)),
+                    static_cast<uint64_t>(_mm_extract_epi64(v2, 1)),
+                    static_cast<uint64_t>(_mm_cvtsi128_si64(v3)),
+                    static_cast<uint64_t>(_mm_extract_epi64(v3, 1)),
+                    a0, a1, a2, a3);
+                i += 64ull;
+            }
+            if (i + 32ull <= len) {
+                const __m128i v0 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + i)));
+                const __m128i v1 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + i + 16u)));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), v0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 16u), v1);
+                HashLaneStep4(
+                    static_cast<uint64_t>(_mm_cvtsi128_si64(v0)),
+                    static_cast<uint64_t>(_mm_extract_epi64(v0, 1)),
+                    static_cast<uint64_t>(_mm_cvtsi128_si64(v1)),
+                    static_cast<uint64_t>(_mm_extract_epi64(v1, 1)),
+                    a0, a1, a2, a3);
+                i += 32ull;
+            }
+        } else {
+            alignas(64) std::byte chunk[512];
+            while (i + 32ull <= len) {
+                const size_t chunkBytes =
+                    (std::min)(sizeof(chunk), static_cast<size_t>((len - i) & ~UINT64{31ull}));
+                uma_upload_detail::StreamCopyUmaUnchecked(chunk, src + i, chunkBytes);
+                std::memcpy(dst + i, chunk, chunkBytes);
+                for (size_t c = 0u; c < chunkBytes; c += 32u) {
+                    uint64_t w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
+                    std::memcpy(&w0, chunk + c, 8u);
+                    std::memcpy(&w1, chunk + c + 8u, 8u);
+                    std::memcpy(&w2, chunk + c + 16u, 8u);
+                    std::memcpy(&w3, chunk + c + 24u, 8u);
+                    HashLaneStep4(w0, w1, w2, w3, a0, a1, a2, a3);
+                }
+                i += chunkBytes;
+            }
+        }
+    }
+#endif
     while (i + 64ull <= len) {
         uint64_t w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
         uint64_t w4 = 0ull, w5 = 0ull, w6 = 0ull, w7 = 0ull;

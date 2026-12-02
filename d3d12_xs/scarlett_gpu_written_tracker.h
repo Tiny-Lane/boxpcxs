@@ -180,6 +180,16 @@ public:
         return globalWriteEpoch_.load(std::memory_order_acquire);
     }
 
+    // Per-shard monotonic mutation epoch for native's shard (64x fewer false
+    // invalidations than GlobalWriteEpoch when caching negative/positive snapshots).
+    [[nodiscard]] uint64_t ShardWriteEpoch(const ID3D12Resource* native) const noexcept
+    {
+        if (!native) {
+            return 0ull;
+        }
+        return ShardFor(native).writeEpoch.load(std::memory_order_acquire);
+    }
+
     // Monotonic epoch bumped whenever GPU-written range ownership changes
     // (GPU write, CPU range reclaim, or resource destruction).
     [[nodiscard]] uint64_t OwnershipEpoch() const noexcept
@@ -226,6 +236,7 @@ private:
                     AddRangeLocked(entry, begin, end);
                 }
             }
+            shard.writeEpoch.fetch_add(1ull, std::memory_order_release);
         } catch (...) {
             InvalidateUnknownWrites();
         }
@@ -286,6 +297,7 @@ public:
             if (cleared) {
                 ownershipEpoch_.fetch_add(1ull, std::memory_order_release);
                 cpuReclaimEpoch_.fetch_add(1ull, std::memory_order_release);
+                shard.writeEpoch.fetch_add(1ull, std::memory_order_release);
             }
         }
         ReleaseSRWLockExclusive(&shard.lock);
@@ -539,6 +551,7 @@ public:
             if (hadWrittenRanges) {
                 cpuReclaimEpoch_.fetch_add(1ull, std::memory_order_release);
             }
+            shard.writeEpoch.fetch_add(1ull, std::memory_order_release);
         }
         ReleaseSRWLockExclusive(&shard.lock);
     }
@@ -564,6 +577,7 @@ private:
     struct alignas(64) Shard {
         mutable SRWLOCK lock = SRWLOCK_INIT;
         std::atomic<uint32_t> count{0u};
+        std::atomic<uint64_t> writeEpoch{0ull};
         EntryMap entries;
     };
 #ifdef _MSC_VER

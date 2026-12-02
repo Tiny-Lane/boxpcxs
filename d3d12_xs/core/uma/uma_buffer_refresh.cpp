@@ -121,6 +121,89 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     }
 
     auto& tls = GetTlsScratch();
+    const bool profEnabled = IsUmaPhaseProfileEnabled();
+    enum class RangeProfStage : uint8_t {
+        Memo = 0u,
+        Shared = 1u,
+        Clean = 2u,
+        Loop = 3u,
+        Upload = 4u,
+    };
+    struct RangeProfTracker {
+        bool enabled = false;
+        RangeProfStage stage = RangeProfStage::Memo;
+        UINT64 stageStart = 0ull;
+        UINT64 memoTicks = 0ull;
+        UINT64 lockTicks = 0ull;
+        UINT64 sharedTicks = 0ull;
+        UINT64 cleanTicks = 0ull;
+        UINT64 wwTicks = 0ull;
+        UINT64 loopTicks = 0ull;
+        UINT64 hashTicks = 0ull;
+        UINT64 uploadTicks = 0ull;
+        UINT64 exclCalls = 0ull;
+        UINT64 wwCalls = 0ull;
+        UINT64 roArmCalls = 0ull;
+        UINT64 roLoopCleanPages = 0ull;
+        UINT64 revalCalls = 0ull;
+
+        void SwitchTo(RangeProfStage next) noexcept
+        {
+            if (!enabled) {
+                return;
+            }
+            const UINT64 now = UmaQpcNow();
+            const UINT64 dt = now - stageStart;
+            Accum(stage, dt);
+            stage = next;
+            stageStart = now;
+        }
+        void AddSub(UINT64& bucket, UINT64 dt) noexcept
+        {
+            if (!enabled || dt == 0ull) {
+                return;
+            }
+            bucket += dt;
+            stageStart += dt;
+        }
+        void Accum(RangeProfStage s, UINT64 dt) noexcept
+        {
+            switch (s) {
+            case RangeProfStage::Memo: memoTicks += dt; break;
+            case RangeProfStage::Shared: sharedTicks += dt; break;
+            case RangeProfStage::Clean: cleanTicks += dt; break;
+            case RangeProfStage::Loop: loopTicks += dt; break;
+            case RangeProfStage::Upload: uploadTicks += dt; break;
+            }
+        }
+        ~RangeProfTracker() noexcept
+        {
+            if (!enabled) {
+                return;
+            }
+            const UINT64 now = UmaQpcNow();
+            if (now > stageStart) {
+                Accum(stage, now - stageStart);
+            }
+            if (memoTicks) g_stats.profRangeMemoTicks.fetch_add(memoTicks, std::memory_order_relaxed);
+            if (lockTicks) g_stats.profRangeLockTicks.fetch_add(lockTicks, std::memory_order_relaxed);
+            if (sharedTicks) g_stats.profRangeSharedTicks.fetch_add(sharedTicks, std::memory_order_relaxed);
+            if (cleanTicks) g_stats.profRangeCleanTicks.fetch_add(cleanTicks, std::memory_order_relaxed);
+            if (wwTicks) g_stats.profRangeWwTicks.fetch_add(wwTicks, std::memory_order_relaxed);
+            if (loopTicks) g_stats.profRangeLoopTicks.fetch_add(loopTicks, std::memory_order_relaxed);
+            if (hashTicks) g_stats.profRangeHashTicks.fetch_add(hashTicks, std::memory_order_relaxed);
+            if (uploadTicks) g_stats.profRangeUploadTicks.fetch_add(uploadTicks, std::memory_order_relaxed);
+            if (exclCalls) g_stats.profExclCalls.fetch_add(exclCalls, std::memory_order_relaxed);
+            if (wwCalls) g_stats.profWwCalls.fetch_add(wwCalls, std::memory_order_relaxed);
+            if (roArmCalls) g_stats.profRoArmCalls.fetch_add(roArmCalls, std::memory_order_relaxed);
+            if (roLoopCleanPages) g_stats.profRoLoopCleanPages.fetch_add(roLoopCleanPages, std::memory_order_relaxed);
+            if (revalCalls) g_stats.profRevalCalls.fetch_add(revalCalls, std::memory_order_relaxed);
+        }
+    } rprof;
+    if (profEnabled) {
+        rprof.enabled = true;
+        rprof.stageStart = UmaQpcNow();
+    }
     auto& dsTracker = GetDirectStorageDirtyTracker();
     auto& remapTracker = GetStreamingRemapTracker();
     auto& roDisarmTracker = GetRoDisarmTracker();
@@ -188,8 +271,17 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     // without serializing multiple compute threads reading the same shared buffer.
     // Never mutate non-atomic BufferState or CleanSpanEntry fields here; upgrade to
     // std::unique_lock below on any miss, mixed span, dirty page, or state installation.
+    bool sharedHasGpuSnapshot = false;
+    UINT64 sharedGpuShardEpoch = UINT64_MAX;
+    bool sharedWholeGpuWritten = false;
+    HRESULT sharedGpuSnapshotHr = S_FALSE;
     {
+        const UINT64 tShLock0 = profEnabled ? UmaQpcNow() : 0ull;
         std::shared_lock<std::shared_mutex> readLock(state->syncMutex);
+        if (profEnabled) {
+            rprof.AddSub(rprof.lockTicks, UmaQpcNow() - tShLock0);
+            rprof.SwitchTo(RangeProfStage::Shared);
+        }
         const bool identityMatches =
             state->initialized &&
             state->titleBaseAddr == titleBaseAddr &&
@@ -260,17 +352,23 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 bool wholeGpuWritten = false;
                 HRESULT gpuSnapshot = S_FALSE;
                 if (checkGpuWritten) {
-                    const UINT64 curGpuWriteEpoch = gpuWritten.GlobalWriteEpoch();
-                    if (state->cachedNoGpuWriteEpoch.load(std::memory_order_acquire) == curGpuWriteEpoch) {
+                    const UINT64 curGpuShardEpoch = gpuWritten.ShardWriteEpoch(nativeBuffer);
+                    if (state->cachedNoGpuWriteEpoch.load(std::memory_order_acquire) == curGpuShardEpoch) {
                         tls.gpuWrittenRanges.clear();
                         gpuSnapshot = S_FALSE;
                     } else {
                         gpuSnapshot = gpuWritten.GetRangeSnapshot(nativeBuffer, tls.gpuWrittenRanges, wholeGpuWritten);
-                        if (gpuSnapshot == S_FALSE && curGpuWriteEpoch != UINT64_MAX) {
-                            state->cachedNoGpuWriteEpoch.store(curGpuWriteEpoch, std::memory_order_release);
+                        if (gpuSnapshot == S_FALSE && curGpuShardEpoch != UINT64_MAX) {
+                            state->cachedNoGpuWriteEpoch.store(curGpuShardEpoch, std::memory_order_release);
                         } else if (gpuSnapshot == S_OK) {
                             state->cachedNoGpuWriteEpoch.store(UINT64_MAX, std::memory_order_release);
                         }
+                    }
+                    if (SUCCEEDED(gpuSnapshot) && curGpuShardEpoch != UINT64_MAX) {
+                        sharedHasGpuSnapshot = true;
+                        sharedGpuShardEpoch = curGpuShardEpoch;
+                        sharedWholeGpuWritten = wholeGpuWritten;
+                        sharedGpuSnapshotHr = gpuSnapshot;
                     }
                 }
                 if (FAILED(gpuSnapshot)) {
@@ -408,28 +506,38 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         UINT64 memoRoDisarmSeq = curRoDisarmSeq;
                         if (cs.anyRoGuard != 0u) {
                             uint64_t obsRoFaultSeq = curCsRoFaultSeq;
-                            const bool roFaultOverlap = roGuard.HasFaultOverlapRangesSince(
-                                curCsRoFaultSeq, qFirst, qLast, qAltFirst, qAltLast, &obsRoFaultSeq);
+                            bool roFaultOverlap = false;
+                            bool wholeCsRoClean = false;
+                            if (!exactSpan &&
+                                roGuard.CurrentFaultLogSeq() > curCsRoFaultSeq + 64ull &&
+                                !roGuard.HasFaultOverlapRangesSince(
+                                    curCsRoFaultSeq, cs.canonFirst, cs.canonLast,
+                                    cs.altFirst, cs.altLast, &obsRoFaultSeq)) {
+                                wholeCsRoClean = true;
+                            } else {
+                                roFaultOverlap = roGuard.HasFaultOverlapRangesSince(
+                                    curCsRoFaultSeq, qFirst, qLast, qAltFirst, qAltLast, &obsRoFaultSeq);
+                            }
                             if (roFaultOverlap || roDisarmOverlapped) {
                                 const uint64_t preRevalFaultSeq = roGuard.CurrentFaultLogSeq();
                                 const uint64_t preRevalDisarmSeq =
                                     roDisarmTracker.globalSeq.load(std::memory_order_acquire);
+                                ++rprof.revalCalls;
                                 if (state->RevalidateCleanSpanRoBlocks(cs, roGuard)) {
-                                    if (exactSpan) {
-                                        AtomicAdvanceMax(cs.roFaultLogSeq, preRevalFaultSeq);
-                                        AtomicAdvanceMax(cs.roDisarmSeq, preRevalDisarmSeq);
-                                    }
+                                    // RevalidateCleanSpanRoBlocks validates the entire CleanSpanEntry.
+                                    AtomicAdvanceMax(cs.roFaultLogSeq, preRevalFaultSeq);
+                                    AtomicAdvanceMax(cs.roDisarmSeq, preRevalDisarmSeq);
                                     memoRoFaultSeq = preRevalFaultSeq;
                                     memoRoDisarmSeq = preRevalDisarmSeq;
                                 } else {
                                     continue;
                                 }
                             } else {
-                                if (exactSpan) {
+                                if (exactSpan || wholeCsRoClean) {
                                     if (obsRoFaultSeq > curCsRoFaultSeq) {
                                         AtomicAdvanceMax(cs.roFaultLogSeq, obsRoFaultSeq);
                                     }
-                                    if (roDisarmChanged) {
+                                    if (exactSpan && roDisarmChanged) {
                                         AtomicAdvanceMax(cs.roDisarmSeq, curRoDisarmSeq);
                                     }
                                 }
@@ -568,9 +676,14 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                             const auto* cpuPtr = reinterpret_cast<const void*>(static_cast<UINT_PTR>(fastCpuBase));
                             tls.wwRanges.clear();
                             UINT64 fastObsEpoch = 0ull;
+                            const UINT64 tWw0 = profEnabled ? UmaQpcNow() : 0ull;
+                            ++rprof.wwCalls;
                             if (journal.QueryDirtySubPages(cpuPtr, static_cast<size_t>(spanBytes),
                                                            querySinceEpoch, tls.wwRanges, fastObsEpoch) &&
                                 tls.wwRanges.empty()) {
+                                if (profEnabled) {
+                                    rprof.AddSub(rprof.wwTicks, UmaQpcNow() - tWw0);
+                                }
                                 const uint32_t fastWwMask = pc_compat::ScarlettWriteWatchJournal::ComputeStripeMask(
                                     static_cast<uintptr_t>(fastCpuBase), static_cast<size_t>(spanBytes));
                                 if (outWwStripeMask && fastWwMask != 0u) {
@@ -605,6 +718,8 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                                 g_stats.sharedLockHits.fetch_add(1ull, std::memory_order_relaxed);
                                 result.status = UmaBufferRefreshStatus::UpToDate;
                                 return result;
+                            } else if (profEnabled) {
+                                rprof.AddSub(rprof.wwTicks, UmaQpcNow() - tWw0);
                             }
                         }
                     }
@@ -690,7 +805,13 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     }
 
     // Exclusive path: re-verify everything under unique_lock (zero TOCTOU).
+    const UINT64 tExLock0 = profEnabled ? UmaQpcNow() : 0ull;
     std::unique_lock<std::shared_mutex> stateLock(state->syncMutex);
+    ++rprof.exclCalls;
+    if (profEnabled) {
+        rprof.AddSub(rprof.lockTicks, UmaQpcNow() - tExLock0);
+        rprof.SwitchTo(RangeProfStage::Clean);
+    }
     bool deferredLazy = false;
     bool wholeGpuWrittenPreSkip = false;
     if (!EnsureStateInitializedLocked(
@@ -799,14 +920,17 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     bool wholeGpuWritten = false;
     HRESULT gpuSnapshot = S_FALSE;
     if (checkGpuWritten) {
-        const UINT64 curGpuWriteEpoch = gpuWritten.GlobalWriteEpoch();
-        if (state->cachedNoGpuWriteEpoch.load(std::memory_order_acquire) == curGpuWriteEpoch) {
+        const UINT64 curGpuShardEpoch = gpuWritten.ShardWriteEpoch(nativeBuffer);
+        if (sharedHasGpuSnapshot && sharedGpuShardEpoch == curGpuShardEpoch) {
+            wholeGpuWritten = sharedWholeGpuWritten;
+            gpuSnapshot = sharedGpuSnapshotHr;
+        } else if (state->cachedNoGpuWriteEpoch.load(std::memory_order_acquire) == curGpuShardEpoch) {
             tls.gpuWrittenRanges.clear();
             gpuSnapshot = S_FALSE;
         } else {
             gpuSnapshot = gpuWritten.GetRangeSnapshot(nativeBuffer, tls.gpuWrittenRanges, wholeGpuWritten);
-            if (gpuSnapshot == S_FALSE && curGpuWriteEpoch != UINT64_MAX) {
-                state->cachedNoGpuWriteEpoch.store(curGpuWriteEpoch, std::memory_order_release);
+            if (gpuSnapshot == S_FALSE && curGpuShardEpoch != UINT64_MAX) {
+                state->cachedNoGpuWriteEpoch.store(curGpuShardEpoch, std::memory_order_release);
             } else if (gpuSnapshot == S_OK) {
                 state->cachedNoGpuWriteEpoch.store(UINT64_MAX, std::memory_order_release);
             }
@@ -963,17 +1087,27 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             UINT64 memoRoDisarmSeq = curRoDisarmSeq;
             if (cs.anyRoGuard != 0u) {
                 uint64_t obsRoFaultSeq = curCsRoFaultSeq;
-                const bool roFaultOverlap = roGuard.HasFaultOverlapRangesSince(
-                    curCsRoFaultSeq, qFirst, qLast, qAltFirst, qAltLast, &obsRoFaultSeq);
+                bool roFaultOverlap = false;
+                bool wholeCsRoClean = false;
+                if (!exactSpan &&
+                    roGuard.CurrentFaultLogSeq() > curCsRoFaultSeq + 64ull &&
+                    !roGuard.HasFaultOverlapRangesSince(
+                        curCsRoFaultSeq, cs.canonFirst, cs.canonLast,
+                        cs.altFirst, cs.altLast, &obsRoFaultSeq)) {
+                    wholeCsRoClean = true;
+                } else {
+                    roFaultOverlap = roGuard.HasFaultOverlapRangesSince(
+                        curCsRoFaultSeq, qFirst, qLast, qAltFirst, qAltLast, &obsRoFaultSeq);
+                }
                 if (roFaultOverlap || roDisarmOverlapped) {
                     const uint64_t preRevalFaultSeq = roGuard.CurrentFaultLogSeq();
                     const uint64_t preRevalDisarmSeq =
                         roDisarmTracker.globalSeq.load(std::memory_order_acquire);
+                    ++rprof.revalCalls;
                     if (state->RevalidateCleanSpanRoBlocks(cs, roGuard)) {
-                        if (exactSpan) {
-                            cs.roFaultLogSeq.store(preRevalFaultSeq, std::memory_order_release);
-                            cs.roDisarmSeq.store(preRevalDisarmSeq, std::memory_order_release);
-                        }
+                        // RevalidateCleanSpanRoBlocks validates the entire CleanSpanEntry.
+                        cs.roFaultLogSeq.store(preRevalFaultSeq, std::memory_order_release);
+                        cs.roDisarmSeq.store(preRevalDisarmSeq, std::memory_order_release);
                         memoRoFaultSeq = preRevalFaultSeq;
                         memoRoDisarmSeq = preRevalDisarmSeq;
                     } else {
@@ -981,11 +1115,11 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         continue;
                     }
                 } else {
-                    if (exactSpan) {
+                    if (exactSpan || wholeCsRoClean) {
                         if (obsRoFaultSeq > curCsRoFaultSeq) {
                             cs.roFaultLogSeq.store(obsRoFaultSeq, std::memory_order_release);
                         }
-                        if (roDisarmChanged) {
+                        if (exactSpan && roDisarmChanged) {
                             cs.roDisarmSeq.store(curRoDisarmSeq, std::memory_order_release);
                         }
                     }
@@ -1192,8 +1326,13 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 const auto* cpuPtr = reinterpret_cast<const void*>(static_cast<UINT_PTR>(fastCpuBase));
                 tls.wwRanges.clear();
                 UINT64 fastObsEpoch = 0ull;
+                const UINT64 tWw0 = profEnabled ? UmaQpcNow() : 0ull;
+                ++rprof.wwCalls;
                 if (journal.QueryDirtySubPages(cpuPtr, static_cast<size_t>(spanBytes),
                                                querySinceEpoch, tls.wwRanges, fastObsEpoch)) {
+                    if (profEnabled) {
+                        rprof.AddSub(rprof.wwTicks, UmaQpcNow() - tWw0);
+                    }
                     if (nonStreamDsClean && tls.wwRanges.empty()) {
                         const uint32_t fastWwMask = pc_compat::ScarlettWriteWatchJournal::ComputeStripeMask(
                             static_cast<uintptr_t>(fastCpuBase), static_cast<size_t>(spanBytes));
@@ -1238,6 +1377,8 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         uniformWwFastObsEpoch = fastObsEpoch;
                         uniformWwNonStreamDsClean = nonStreamDsClean;
                     }
+                } else if (profEnabled) {
+                    rprof.AddSub(rprof.wwTicks, UmaQpcNow() - tWw0);
                 }
             }
         }
@@ -1406,12 +1547,14 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         useWwFilter = true;
     } else if (matchedMixedCleanSpan == nullptr && !inStreamingPool && !preferRoGuardOverWw &&
         !state->wwUnsupported && !allWwUnsupported) {
+        const UINT64 tWwBlock0 = profEnabled ? UmaQpcNow() : 0ull;
         auto& journal = ctx.writeWatchJournal ? *ctx.writeWatchJournal : GetWriteWatchJournal();
         const bool wholeSpanCpuOk = resolveSpanCpuRange(cpuSpanBase);
         if (wholeSpanCpuOk) {
             const auto* cpuPtr = reinterpret_cast<const void*>(static_cast<UINT_PTR>(cpuSpanBase));
             if (anyWwTracked) {
                 tls.wwRanges.clear();
+                ++rprof.wwCalls;
                 if (journal.QueryDirtySubPages(cpuPtr, static_cast<size_t>(spanBytes),
                                                minTrackedWwEpoch, tls.wwRanges, observedWwEpoch)) {
                     wwSampleOk = true;
@@ -1452,6 +1595,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         }
                         setOutState();
                         result.status = UmaBufferRefreshStatus::UpToDate;
+                        if (profEnabled) {
+                            rprof.AddSub(rprof.wwTicks, UmaQpcNow() - tWwBlock0);
+                        }
                         return result;
                     }
                     try {
@@ -1477,6 +1623,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 // concurrent CPU writes after this sample are caught by the next refresh.
                 tls.wwRanges.clear();
                 UINT64 preEpoch = 0ull;
+                ++rprof.wwCalls;
                 if (journal.QueryDirtySubPages(cpuPtr, static_cast<size_t>(spanBytes),
                                                0ull, tls.wwRanges, preEpoch)) {
                     observedWwEpoch = preEpoch;
@@ -1677,6 +1824,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                             }
                             setOutState();
                             result.status = UmaBufferRefreshStatus::UpToDate;
+                            if (profEnabled) {
+                                rprof.AddSub(rprof.wwTicks, UmaQpcNow() - tWwBlock0);
+                            }
                             return result;
                         }
                         wwSampleOk = true;
@@ -1688,6 +1838,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     }
                 }
             }
+        }
+        if (profEnabled) {
+            rprof.AddSub(rprof.wwTicks, UmaQpcNow() - tWwBlock0);
         }
     }
 
@@ -1916,6 +2069,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             }
         }
     }
+    const UINT64 preSeededRoCleanPages = roGuardCleanSkippedPages;
     bool spanCpuBaseAttempted = (cpuSpanBase != 0ull);
     bool spanCpuBaseValid = (cpuSpanBase != 0ull);
     const auto getPageKnownCpuVa = [&](UINT64 pageOff) noexcept -> UINT64 {
@@ -2019,6 +2173,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     const size_t loopCount = (matchedMixedCleanSpan != nullptr)
         ? static_cast<size_t>(activeUnprotectedCount)
         : pageCount;
+    rprof.SwitchTo(RangeProfStage::Loop);
     for (size_t loopIdx = 0u; loopIdx < loopCount; ++loopIdx) {
         const size_t p = (matchedMixedCleanSpan != nullptr)
             ? static_cast<size_t>(activeUnprotected[loopIdx])
@@ -2408,6 +2563,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         IsCoarseTickReached(getCallNowSec(), ps.roRetryTickSec);
                     if (roArmAllowed && !cachedRoArmAttempted) {
                         cachedRoArmAttempted = true;
+                        ++rprof.roArmCalls;
                         cachedRoArmed = roGuard.TryArmPage(
                             pageRoPrimary, pageRoPeer, pagePfnSlot, cachedRoArmedEpoch);
                     }
@@ -2592,6 +2748,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         IsCoarseTickReached(getCallNowSec(), ps.roRetryTickSec);
                     if (roArmAllowed && !cachedNonStreamRoArmAttempted) {
                         cachedNonStreamRoArmAttempted = true;
+                        ++rprof.roArmCalls;
                         cachedNonStreamRoArmed = roGuard.TryArmPage(
                             pageRoPrimary, pageRoPeer, pagePfnSlot, cachedNonStreamRoArmedEpoch);
                     }
@@ -2776,6 +2933,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             !ctx.forceRescan) {
             const auto subIt = state->hotSubPageHashes.find(p);
             if (subIt != state->hotSubPageHashes.end()) {
+                const UINT64 tHash0 = profEnabled ? UmaQpcNow() : 0ull;
                 const auto& prevSubHashes = subIt->second;
                 const UINT64 reqStart = (std::max)(pageOff, offsetBytes);
                 const UINT64 reqEnd = (std::min)(pageOff + pageLen, offsetBytes + clampedLen);
@@ -2986,6 +3144,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         anyPageSkippedWwAdvance = true;
                         noteUnprotectedPage(p);
                     }
+                    if (profEnabled) {
+                        rprof.AddSub(rprof.hashTicks, UmaQpcNow() - tHash0);
+                    }
                     continue;
                 }
                 if (subUploadedBytes > 0ull && subUploadedBytes < pageLen) {
@@ -3038,11 +3199,26 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     anyPageSkippedWwAdvance = true;
                     noteUnprotectedPage(p);
                 }
+                if (profEnabled) {
+                    rprof.AddSub(rprof.hashTicks, UmaQpcNow() - tHash0);
+                }
                 continue;
             }
             ps.SetHasSubPageHashes(false);
         }
 
+        const UINT64 tFullHash0 = profEnabled ? UmaQpcNow() : 0ull;
+        struct FullHashProfGuard {
+            bool enabled;
+            UINT64 start;
+            RangeProfTracker& tracker;
+            ~FullHashProfGuard() noexcept
+            {
+                if (enabled) {
+                    tracker.AddSub(tracker.hashTicks, UmaQpcNow() - start);
+                }
+            }
+        } fullHashProfGuard{profEnabled, tFullHash0, rprof};
         UINT64 curHash = 0ull;
         UINT64 curSubSpanDigest = 0ull;
         UINT64 curFullPageHash = 0ull;
@@ -3541,7 +3717,11 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     }
     if (roGuardCleanSkippedPages != 0ull) {
         g_stats.roGuardCleanSkips.fetch_add(roGuardCleanSkippedPages, std::memory_order_relaxed);
+        if (roGuardCleanSkippedPages > preSeededRoCleanPages) {
+            rprof.roLoopCleanPages += (roGuardCleanSkippedPages - preSeededRoCleanPages);
+        }
     }
+    rprof.SwitchTo(RangeProfStage::Upload);
     if (cardPeriodicSkippedPages != 0ull) {
         g_stats.cardPeriodicSkips.fetch_add(cardPeriodicSkippedPages, std::memory_order_relaxed);
     }

@@ -2135,6 +2135,21 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
     out.bindlessIncDrains = cpuMirrorStats_.bindlessIncDrains.load(std::memory_order_relaxed);
     // Drain pressure is process-global (registered once by the queue layer).
     out.poolPressureDrains = DynamicTablePool::s_pressureDrainCount.load(std::memory_order_relaxed);
+    out.profUdSetupTicks = cpuMirrorStats_.profUdSetupTicks.load(std::memory_order_relaxed);
+    out.profUdSyncTicks = cpuMirrorStats_.profUdSyncTicks.load(std::memory_order_relaxed);
+    out.profUdSyncDirTicks = cpuMirrorStats_.profUdSyncDirTicks.load(std::memory_order_relaxed);
+    out.profUdSyncCbvTicks = cpuMirrorStats_.profUdSyncCbvTicks.load(std::memory_order_relaxed);
+    out.profUdSyncMatTicks = cpuMirrorStats_.profUdSyncMatTicks.load(std::memory_order_relaxed);
+    out.profUdSyncPendTicks = cpuMirrorStats_.profUdSyncPendTicks.load(std::memory_order_relaxed);
+    out.profUdSyncDefTexTicks = cpuMirrorStats_.profUdSyncDefTexTicks.load(std::memory_order_relaxed);
+    out.profUdCopyTicks = cpuMirrorStats_.profUdCopyTicks.load(std::memory_order_relaxed);
+    out.profUdPopOtherTicks = cpuMirrorStats_.profUdPopOtherTicks.load(std::memory_order_relaxed);
+    out.profUdCopyRuns = cpuMirrorStats_.profUdCopyRuns.load(std::memory_order_relaxed);
+    out.profUdStripeLocks = cpuMirrorStats_.profUdStripeLocks.load(std::memory_order_relaxed);
+    out.profUdSyncCalls = cpuMirrorStats_.profUdSyncCalls.load(std::memory_order_relaxed);
+    out.profUdSyncDirCalls = cpuMirrorStats_.profUdSyncDirCalls.load(std::memory_order_relaxed);
+    out.profUdSyncCbvCalls = cpuMirrorStats_.profUdSyncCbvCalls.load(std::memory_order_relaxed);
+    out.profUdSyncMatCalls = cpuMirrorStats_.profUdSyncMatCalls.load(std::memory_order_relaxed);
     return out;
 }
 

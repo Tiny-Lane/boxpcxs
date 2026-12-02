@@ -19,6 +19,61 @@ __declspec(noinline) bool HashUmaBytesFast64Guarded(
         UINT64 h2 = kP3;
         UINT64 h3 = kP4;
         size_t off = 0u;
+#if defined(_M_X64) || defined(__x86_64__)
+        if (bytes >= 64u && pc_compat::uma_upload_detail::HasSse41StreamingLoad()) {
+            if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
+                while (bytes - off >= 64u) {
+                    const __m128i m0 = _mm_stream_load_si128(
+                        reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + off)));
+                    const __m128i m1 = _mm_stream_load_si128(
+                        reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + off + 16u)));
+                    const __m128i m2 = _mm_stream_load_si128(
+                        reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + off + 32u)));
+                    const __m128i m3 = _mm_stream_load_si128(
+                        reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + off + 48u)));
+                    const UINT64 x0 = h0 ^ (static_cast<UINT64>(_mm_cvtsi128_si64(m0)) * kP2);
+                    const UINT64 x1 = h1 ^ (static_cast<UINT64>(_mm_extract_epi64(m0, 1)) * kP3);
+                    const UINT64 x2 = h2 ^ (static_cast<UINT64>(_mm_cvtsi128_si64(m1)) * kP4);
+                    const UINT64 x3 = h3 ^ (static_cast<UINT64>(_mm_extract_epi64(m1, 1)) * kP1);
+                    h0 = ((x0 << 31u) | (x0 >> 33u)) * kP1;
+                    h1 = ((x1 << 29u) | (x1 >> 35u)) * kP2;
+                    h2 = ((x2 << 27u) | (x2 >> 37u)) * kP3;
+                    h3 = ((x3 << 25u) | (x3 >> 39u)) * kP4;
+                    const UINT64 y0 = h0 ^ (static_cast<UINT64>(_mm_cvtsi128_si64(m2)) * kP2);
+                    const UINT64 y1 = h1 ^ (static_cast<UINT64>(_mm_extract_epi64(m2, 1)) * kP3);
+                    const UINT64 y2 = h2 ^ (static_cast<UINT64>(_mm_cvtsi128_si64(m3)) * kP4);
+                    const UINT64 y3 = h3 ^ (static_cast<UINT64>(_mm_extract_epi64(m3, 1)) * kP1);
+                    h0 = ((y0 << 31u) | (y0 >> 33u)) * kP1;
+                    h1 = ((y1 << 29u) | (y1 >> 35u)) * kP2;
+                    h2 = ((y2 << 27u) | (y2 >> 37u)) * kP3;
+                    h3 = ((y3 << 25u) | (y3 >> 39u)) * kP4;
+                    off += 64u;
+                }
+            } else {
+                alignas(64) std::byte chunk[512];
+                while (bytes - off >= 32u) {
+                    const size_t chunkBytes = (std::min)(sizeof(chunk), (bytes - off) & ~size_t{31u});
+                    pc_compat::uma_upload_detail::StreamCopyUmaUnchecked(chunk, src + off, chunkBytes);
+                    for (size_t c = 0u; c < chunkBytes; c += 32u) {
+                        UINT64 v0 = 0ull, v1 = 0ull, v2 = 0ull, v3 = 0ull;
+                        std::memcpy(&v0, chunk + c, 8u);
+                        std::memcpy(&v1, chunk + c + 8u, 8u);
+                        std::memcpy(&v2, chunk + c + 16u, 8u);
+                        std::memcpy(&v3, chunk + c + 24u, 8u);
+                        const UINT64 x0 = h0 ^ (v0 * kP2);
+                        const UINT64 x1 = h1 ^ (v1 * kP3);
+                        const UINT64 x2 = h2 ^ (v2 * kP4);
+                        const UINT64 x3 = h3 ^ (v3 * kP1);
+                        h0 = ((x0 << 31u) | (x0 >> 33u)) * kP1;
+                        h1 = ((x1 << 29u) | (x1 >> 35u)) * kP2;
+                        h2 = ((x2 << 27u) | (x2 >> 37u)) * kP3;
+                        h3 = ((x3 << 25u) | (x3 >> 39u)) * kP4;
+                    }
+                    off += chunkBytes;
+                }
+            }
+        }
+#endif
         while (bytes - off >= 32u) {
             UINT64 v0 = 0ull;
             UINT64 v1 = 0ull;

@@ -299,6 +299,37 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     if (outLease) {
         outLease->Reset();
     }
+    static const bool s_udProfEnabled = []() noexcept -> bool {
+        char buf[16]{};
+        const DWORD len = ::GetEnvironmentVariableA(
+            "PC_COMPAT_D3D12_PHASE_PROFILE", buf, static_cast<DWORD>(sizeof(buf)));
+        return (len > 0u && buf[0] != '0');
+    }();
+    const auto udQpcNow = []() noexcept -> UINT64 {
+        LARGE_INTEGER li{};
+        ::QueryPerformanceCounter(&li);
+        return static_cast<UINT64>(li.QuadPart);
+    };
+    const UINT64 udTotalStart = s_udProfEnabled ? udQpcNow() : 0ull;
+    UINT64 udPopTotalTicks = 0ull;
+    struct UdSetupProfGuard {
+        bool enabled;
+        UINT64 start;
+        UINT64& popTicks;
+        CpuMirrorStatCounters& stats;
+        ~UdSetupProfGuard() noexcept
+        {
+            if (enabled) {
+                LARGE_INTEGER li{};
+                ::QueryPerformanceCounter(&li);
+                const UINT64 elapsed = static_cast<UINT64>(li.QuadPart) - start;
+                const UINT64 setupOnly = (elapsed > popTicks) ? (elapsed - popTicks) : 0ull;
+                if (setupOnly != 0ull) {
+                    stats.profUdSetupTicks.fetch_add(setupOnly, std::memory_order_relaxed);
+                }
+            }
+        }
+    } udSetupProfGuard{s_udProfEnabled, udTotalStart, udPopTotalTicks, cpuMirrorStats_};
     Heap* matchedHeap = nullptr;
     UINT index = 0u;
     UINT clampedCount = 0u;
@@ -767,6 +798,62 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                            ID3D12Resource** outResolvedSlotResources = nullptr,
                                            uint64_t snapshotInvalidationEpoch = 0ull) noexcept -> HRESULT {
         const UINT dynBase = lease->BaseIndex();
+        const UINT64 popStart = s_udProfEnabled ? udQpcNow() : 0ull;
+        UINT64 popSyncTicks = 0ull;
+        UINT64 popSyncDirTicks = 0ull;
+        UINT64 popSyncCbvTicks = 0ull;
+        UINT64 popSyncMatTicks = 0ull;
+        UINT64 popCopyTicks = 0ull;
+        UINT64 popCopyRuns = 0ull;
+        UINT64 popStripeLocks = 0ull;
+        UINT64 popSyncCalls = 0ull;
+        UINT64 popSyncDirCalls = 0ull;
+        UINT64 popSyncCbvCalls = 0ull;
+        UINT64 popSyncMatCalls = 0ull;
+        struct UdPopProfGuard {
+            bool enabled;
+            UINT64 start;
+            UINT64& parentPopTicks;
+            UINT64& syncTicks;
+            UINT64& syncDirTicks;
+            UINT64& syncCbvTicks;
+            UINT64& syncMatTicks;
+            UINT64& copyTicks;
+            UINT64& copyRuns;
+            UINT64& stripeLocks;
+            UINT64& syncCalls;
+            UINT64& syncDirCalls;
+            UINT64& syncCbvCalls;
+            UINT64& syncMatCalls;
+            CpuMirrorStatCounters& stats;
+            ~UdPopProfGuard() noexcept
+            {
+                if (!enabled) {
+                    return;
+                }
+                LARGE_INTEGER li{};
+                ::QueryPerformanceCounter(&li);
+                const UINT64 elapsed = static_cast<UINT64>(li.QuadPart) - start;
+                parentPopTicks += elapsed;
+                const UINT64 sub = syncTicks + copyTicks;
+                const UINT64 other = (elapsed > sub) ? (elapsed - sub) : 0ull;
+                if (syncTicks) stats.profUdSyncTicks.fetch_add(syncTicks, std::memory_order_relaxed);
+                if (syncDirTicks) stats.profUdSyncDirTicks.fetch_add(syncDirTicks, std::memory_order_relaxed);
+                if (syncCbvTicks) stats.profUdSyncCbvTicks.fetch_add(syncCbvTicks, std::memory_order_relaxed);
+                if (syncMatTicks) stats.profUdSyncMatTicks.fetch_add(syncMatTicks, std::memory_order_relaxed);
+                if (copyTicks) stats.profUdCopyTicks.fetch_add(copyTicks, std::memory_order_relaxed);
+                if (other) stats.profUdPopOtherTicks.fetch_add(other, std::memory_order_relaxed);
+                if (copyRuns) stats.profUdCopyRuns.fetch_add(copyRuns, std::memory_order_relaxed);
+                if (stripeLocks) stats.profUdStripeLocks.fetch_add(stripeLocks, std::memory_order_relaxed);
+                if (syncCalls) stats.profUdSyncCalls.fetch_add(syncCalls, std::memory_order_relaxed);
+                if (syncDirCalls) stats.profUdSyncDirCalls.fetch_add(syncDirCalls, std::memory_order_relaxed);
+                if (syncCbvCalls) stats.profUdSyncCbvCalls.fetch_add(syncCbvCalls, std::memory_order_relaxed);
+                if (syncMatCalls) stats.profUdSyncMatCalls.fetch_add(syncMatCalls, std::memory_order_relaxed);
+            }
+        } udPopProfGuard{s_udProfEnabled, popStart, udPopTotalTicks, popSyncTicks,
+                         popSyncDirTicks, popSyncCbvTicks, popSyncMatTicks,
+                         popCopyTicks, popCopyRuns, popStripeLocks, popSyncCalls,
+                         popSyncDirCalls, popSyncCbvCalls, popSyncMatCalls, cpuMirrorStats_};
         std::array<CpuMirrorToken, 256u> chunkTokens{};
         std::array<uint32_t, 256u> chunkStrides{};
         uint32_t* mapped = matchedHeap->liveStrideMapped_.load(std::memory_order_acquire);
@@ -807,6 +894,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 UINT64 chunkLazyHits = 0ull;
                 const auto flushCopyRun = [&]() noexcept {
                     if (copyRunLen > 0u) {
+                        const UINT64 tCopy0 = s_udProfEnabled ? udQpcNow() : 0ull;
+                        ++popCopyRuns;
                         const D3D12_CPU_DESCRIPTOR_HANDLE runDst{
                             static_cast<SIZE_T>(matchedHeap->cpuRanges_[2].At(dynBase + copyRunStartRel))};
                         device_->CopyDescriptorsSimple(
@@ -823,6 +912,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                         }
                         copyRunLen = 0u;
+                        if (s_udProfEnabled) {
+                            popCopyTicks += (udQpcNow() - tCopy0);
+                        }
                     }
                     while (stagingLockCount != 0u) {
                         stagingLocks[--stagingLockCount].unlock();
@@ -888,15 +980,24 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             const bool wasAlreadySynced = stagingMatches();
                             if (!wasAlreadySynced) {
                                 flushCopyRun();
+                                const UINT64 tSync0 = s_udProfEnabled ? udQpcNow() : 0ull;
+                                ++popSyncCalls;
+                                ++popSyncDirCalls;
                                 (void)SyncDirectMirroredSlot(
                                     *matchedHeap, srcSlot, stagingTok,
                                     /*allowForceCbvRestage=*/false, stagingSig, 0ull,
                                     /*rematerializeIfUninit=*/true);
+                                if (s_udProfEnabled) {
+                                    const UINT64 dt = udQpcNow() - tSync0;
+                                    popSyncTicks += dt;
+                                    popSyncDirTicks += dt;
+                                }
                             }
                             // Copy the descriptor, its stride, and retain its backing
                             // under the same lock. A later staged write may have another
                             // descriptor type even when this snapshot still needs an SRV.
                             auto& stripe = matchedHeap->ViewStripe(srcSlot);
+                            ++popStripeLocks;
                             if (stagingLockCount == stagingLocks.size() ||
                                 (copyRunLen != 0u && copyRunStartRel + copyRunLen != relIdx)) {
                                 flushCopyRun();
@@ -985,14 +1086,29 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 if (!preCbv->valid) {
                                     return recordResolveFailure("lease_cbv_snapshot_failed", E_FAIL);
                                 }
+                                const UINT64 tSync0 = s_udProfEnabled ? udQpcNow() : 0ull;
+                                ++popSyncCalls;
+                                ++popSyncCbvCalls;
                                 device_->CreateConstantBufferView(&preCbv->desc, dstVis);
                                 if (matchedHeap->HasRawTwinSlot(dynBase + relIdx)) {
                                     WriteRawTwinCbvToHandles(
                                         *matchedHeap, &preCbv->desc, {},
                                         matchedHeap->RawTwinVisibleCpuAt(dynBase + relIdx));
                                 }
+                                if (s_udProfEnabled) {
+                                    const UINT64 dt = udQpcNow() - tSync0;
+                                    popSyncTicks += dt;
+                                    popSyncCbvTicks += dt;
+                                }
                                 cpuMirrorStats_.cbvMirrored.fetch_add(1ull, std::memory_order_relaxed);
                             } else {
+                                const UINT64 tSync0 = s_udProfEnabled ? udQpcNow() : 0ull;
+                                ++popSyncCalls;
+                                if (tokenKind == kCpuMirrorKindCbv) {
+                                    ++popSyncCbvCalls;
+                                } else {
+                                    ++popSyncMatCalls;
+                                }
                                 ComPtr<ID3D12Resource> retainedRes;
                                 ComPtr<ID3D12Resource> retainedCounter;
                                 ComPtr<ID3D12Resource> extraRawShadowRes;
@@ -1003,12 +1119,22 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 const D3D12_CPU_DESCRIPTOR_HANDLE dstRawVis =
                                     rawTwinHeap ? matchedHeap->RawTwinVisibleCpuAt(dynBase + relIdx)
                                                 : D3D12_CPU_DESCRIPTOR_HANDLE{};
-                                if (MaterializeCpuMirrorTokenIntoSlot(
+                                const bool matOk = MaterializeCpuMirrorTokenIntoSlot(
                                         curTokens[i], dstVis, D3D12_CPU_DESCRIPTOR_HANDLE{},
                                         retainedRes, retainedCounter, encodedStride, &shadowEntry,
                                         nullptr, isHalfSlot,
                                         rawTwinHeap, dstRawVis, D3D12_CPU_DESCRIPTOR_HANDLE{},
-                                        &extraRawShadowRes)) {
+                                        &extraRawShadowRes);
+                                if (s_udProfEnabled) {
+                                    const UINT64 dt = udQpcNow() - tSync0;
+                                    popSyncTicks += dt;
+                                    if (tokenKind == kCpuMirrorKindCbv) {
+                                        popSyncCbvTicks += dt;
+                                    } else {
+                                        popSyncMatTicks += dt;
+                                    }
+                                }
+                                if (matOk) {
                                     if (completeSrvSnapshot != nullptr) {
                                         ID3D12Resource* const resolvedSlotRes = retainedRes.Get();
                                         const bool expectedResOk =

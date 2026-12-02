@@ -11,6 +11,10 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#include <intrin.h>
+#endif
 
 namespace pc_compat {
 
@@ -59,10 +63,133 @@ inline LONG FilterUmaAccessException(DWORD code) noexcept
         ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
 }
 
+inline bool HasSse41StreamingLoad() noexcept
+{
+#if defined(_M_X64) || defined(__x86_64__)
+    static std::atomic<int> s_hasSse41{-1};
+    const int cached = s_hasSse41.load(std::memory_order_relaxed);
+    if (cached >= 0) {
+        return cached != 0;
+    }
+    int cpuInfo[4]{};
+    __cpuid(cpuInfo, 1);
+    const bool supported = (cpuInfo[2] & (1 << 19)) != 0;
+    s_hasSse41.store(supported ? 1 : 0, std::memory_order_relaxed);
+    return supported;
+#else
+    return false;
+#endif
+}
+
+// Streaming non-temporal load copy for potentially PAGE_WRITECOMBINE UMA memory.
+// Uses 64-byte cache-line-aligned MOVNTDQA bursts on x64 SSE4.1 so reads from WC
+// pages utilize hardware line-fill buffers instead of serialized uncached loads,
+// with negligible overhead on normal write-back RAM.
+inline void StreamCopyUmaUnchecked(void* dst, const void* src, SIZE_T bytes) noexcept
+{
+#if defined(_M_X64) || defined(__x86_64__)
+    if (bytes >= 64u && HasSse41StreamingLoad()) {
+        auto* d = static_cast<std::byte*>(dst);
+        const auto* s = static_cast<const std::byte*>(src);
+        const uintptr_t srcAddr = reinterpret_cast<uintptr_t>(s);
+        const SIZE_T head16 = (16u - (srcAddr & 15u)) & 15u;
+        if (head16 != 0u) {
+            std::memcpy(d, s, head16);
+            d += head16;
+            s += head16;
+            bytes -= head16;
+        }
+        if (bytes >= 128u) {
+            while ((reinterpret_cast<uintptr_t>(s) & 63u) != 0u && bytes >= 16u) {
+                const __m128i v = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(s)));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(d), v);
+                s += 16u;
+                d += 16u;
+                bytes -= 16u;
+            }
+        }
+        while (bytes >= 64u) {
+            const __m128i v0 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(s)));
+            const __m128i v1 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(s + 16u)));
+            const __m128i v2 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(s + 32u)));
+            const __m128i v3 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(s + 48u)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d), v0);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 16u), v1);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 32u), v2);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 48u), v3);
+            s += 64u;
+            d += 64u;
+            bytes -= 64u;
+        }
+        while (bytes >= 16u) {
+            const __m128i v = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(s)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d), v);
+            s += 16u;
+            d += 16u;
+            bytes -= 16u;
+        }
+        if (bytes != 0u) {
+            std::memcpy(d, s, bytes);
+        }
+        return;
+    }
+#endif
+    std::memcpy(dst, src, bytes);
+}
+
+inline void StreamScanNonZeroUmaUnchecked(const std::byte* src, SIZE_T bytes, bool& outHasNonZero) noexcept
+{
+    SIZE_T offset = 0u;
+#if defined(_M_X64) || defined(__x86_64__)
+    if (bytes >= 64u && HasSse41StreamingLoad()) {
+        const uintptr_t srcAddr = reinterpret_cast<uintptr_t>(src);
+        const SIZE_T head16 = (16u - (srcAddr & 15u)) & 15u;
+        for (; offset < head16; ++offset) {
+            if (src[offset] != std::byte{0}) {
+                outHasNonZero = true;
+                return;
+            }
+        }
+        for (; bytes - offset >= 64u; offset += 64u) {
+            const __m128i v0 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset)));
+            const __m128i v1 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset + 16u)));
+            const __m128i v2 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset + 32u)));
+            const __m128i v3 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset + 48u)));
+            const __m128i comb = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
+            if (!_mm_testz_si128(comb, comb)) {
+                outHasNonZero = true;
+                return;
+            }
+        }
+        for (; bytes - offset >= 16u; offset += 16u) {
+            const __m128i v = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset)));
+            if (!_mm_testz_si128(v, v)) {
+                outHasNonZero = true;
+                return;
+            }
+        }
+    }
+#endif
+    for (; bytes - offset >= sizeof(UINT64); offset += sizeof(UINT64)) {
+        UINT64 word = 0ull;
+        std::memcpy(&word, src + offset, sizeof(word));
+        if (word != 0ull) {
+            outHasNonZero = true;
+            return;
+        }
+    }
+    for (; offset < bytes; ++offset) {
+        if (src[offset] != std::byte{0}) {
+            outHasNonZero = true;
+            return;
+        }
+    }
+}
+
 inline __declspec(noinline) bool CopyUmaBytesGuarded(const void* src, void* dst, SIZE_T bytes) noexcept
 {
     __try {
-        std::memcpy(dst, src, bytes);
+        StreamCopyUmaUnchecked(dst, src, bytes);
         return true;
     } __except (FilterUmaAccessException(GetExceptionCode())) {
         return false;
@@ -72,21 +199,7 @@ inline __declspec(noinline) bool CopyUmaBytesGuarded(const void* src, void* dst,
 inline __declspec(noinline) bool ScanUmaBytesGuarded(const std::byte* src, SIZE_T bytes, bool& outHasNonZero) noexcept
 {
     __try {
-        SIZE_T offset = 0u;
-        for (; bytes - offset >= sizeof(UINT64); offset += sizeof(UINT64)) {
-            UINT64 word;
-            std::memcpy(&word, src + offset, sizeof(word));
-            if (word != 0ull) {
-                outHasNonZero = true;
-                return true;
-            }
-        }
-        for (; offset < bytes; ++offset) {
-            if (src[offset] != std::byte{0}) {
-                outHasNonZero = true;
-                return true;
-            }
-        }
+        StreamScanNonZeroUmaUnchecked(src, bytes, outHasNonZero);
         return true;
     } __except (FilterUmaAccessException(GetExceptionCode())) {
         return false;

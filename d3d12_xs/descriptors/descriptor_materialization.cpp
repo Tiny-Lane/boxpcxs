@@ -1741,8 +1741,27 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
     const uint64_t effectivePendingSeq =
         (pendingSeq != 0ull) ? pendingSeq : (IsPendingRawToken(tok) ? tok.view.reserved : 0ull);
     if (IsPendingRawToken(tok)) {
+        static const bool s_syncProf = []() noexcept -> bool {
+            char buf[16]{};
+            const DWORD len = ::GetEnvironmentVariableA(
+                "PC_COMPAT_D3D12_PHASE_PROFILE", buf, static_cast<DWORD>(sizeof(buf)));
+            return (len > 0u && buf[0] != '0');
+        }();
+        LARGE_INTEGER t0{};
+        if (s_syncProf) {
+            ::QueryPerformanceCounter(&t0);
+        }
         CpuMirrorToken resolved{};
-        if (ResolvePendingRawToken(tok, allowDeferredTexCreate, resolved, nullptr)) {
+        const bool resolvedOk = ResolvePendingRawToken(tok, allowDeferredTexCreate, resolved, nullptr);
+        if (s_syncProf) {
+            LARGE_INTEGER t1{};
+            ::QueryPerformanceCounter(&t1);
+            const UINT64 dt = static_cast<UINT64>(t1.QuadPart - t0.QuadPart);
+            if (dt != 0ull) {
+                cpuMirrorStats_.profUdSyncPendTicks.fetch_add(dt, std::memory_order_relaxed);
+            }
+        }
+        if (resolvedOk) {
             effectiveTok = resolved;
         } else if (!allowDeferredTexCreate) {
             // Pending raw view not yet resolved and materialization is disallowed:
@@ -1766,6 +1785,16 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
     bool preMatDeferredOk = false;
     uint64_t deferredEvictEpoch = 0ull;
     if (isDeferredUmaTex) {
+        static const bool s_defTexProf = []() noexcept -> bool {
+            char buf[16]{};
+            const DWORD len = ::GetEnvironmentVariableA(
+                "PC_COMPAT_D3D12_PHASE_PROFILE", buf, static_cast<DWORD>(sizeof(buf)));
+            return (len > 0u && buf[0] != '0');
+        }();
+        LARGE_INTEGER tDef0{};
+        if (s_defTexProf) {
+            ::QueryPerformanceCounter(&tDef0);
+        }
         if (const CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire)) {
             if (const auto rec = store->Lookup(effectiveTok.view.recordId, effGen);
                 rec && rec->kind == kCpuMirrorKindDeferredUmaTex && rec->deferredUmaTex &&
@@ -1789,6 +1818,14 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
         }
         if (deferredTitleAddr != 0ull) {
             TrackDeferredVaSlot(deferredTitleAddr, heap.heapId_, slot, effectivePendingSeq, sig);
+        }
+        if (s_defTexProf) {
+            LARGE_INTEGER tDef1{};
+            ::QueryPerformanceCounter(&tDef1);
+            const UINT64 dt = static_cast<UINT64>(tDef1.QuadPart - tDef0.QuadPart);
+            if (dt != 0ull) {
+                cpuMirrorStats_.profUdSyncDefTexTicks.fetch_add(dt, std::memory_order_relaxed);
+            }
         }
     }
     ComPtr<ScarlettResource> preMatLazyKeep;

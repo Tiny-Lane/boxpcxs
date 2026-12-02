@@ -579,6 +579,21 @@ public:
         UINT64 bindlessSweepZero = 0;
         UINT64 bindlessIncDrains = 0;
         UINT64 poolPressureDrains = 0;
+        UINT64 profUdSetupTicks = 0;
+        UINT64 profUdSyncTicks = 0;
+        UINT64 profUdSyncDirTicks = 0;
+        UINT64 profUdSyncCbvTicks = 0;
+        UINT64 profUdSyncMatTicks = 0;
+        UINT64 profUdSyncPendTicks = 0;
+        UINT64 profUdSyncDefTexTicks = 0;
+        UINT64 profUdCopyTicks = 0;
+        UINT64 profUdPopOtherTicks = 0;
+        UINT64 profUdCopyRuns = 0;
+        UINT64 profUdStripeLocks = 0;
+        UINT64 profUdSyncCalls = 0;
+        UINT64 profUdSyncDirCalls = 0;
+        UINT64 profUdSyncCbvCalls = 0;
+        UINT64 profUdSyncMatCalls = 0;
     };
 
     static UINT ResolveDynamicSlotCount(UINT translatedCap, UINT titleCount) noexcept;
@@ -2136,6 +2151,21 @@ private:
         std::atomic<UINT64> bindlessSweepFrame{0ull};
         std::atomic<UINT64> bindlessSweepZero{0ull};
         std::atomic<UINT64> bindlessIncDrains{0ull};
+        std::atomic<UINT64> profUdSetupTicks{0ull};
+        std::atomic<UINT64> profUdSyncTicks{0ull};
+        std::atomic<UINT64> profUdSyncDirTicks{0ull};
+        std::atomic<UINT64> profUdSyncCbvTicks{0ull};
+        std::atomic<UINT64> profUdSyncMatTicks{0ull};
+        std::atomic<UINT64> profUdSyncPendTicks{0ull};
+        std::atomic<UINT64> profUdSyncDefTexTicks{0ull};
+        std::atomic<UINT64> profUdCopyTicks{0ull};
+        std::atomic<UINT64> profUdPopOtherTicks{0ull};
+        std::atomic<UINT64> profUdCopyRuns{0ull};
+        std::atomic<UINT64> profUdStripeLocks{0ull};
+        std::atomic<UINT64> profUdSyncCalls{0ull};
+        std::atomic<UINT64> profUdSyncDirCalls{0ull};
+        std::atomic<UINT64> profUdSyncCbvCalls{0ull};
+        std::atomic<UINT64> profUdSyncMatCalls{0ull};
     };
 
     struct MirrorViewRecord {

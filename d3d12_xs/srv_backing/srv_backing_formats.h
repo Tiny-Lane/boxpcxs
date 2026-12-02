@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../scarlett_resource_format_policy.h"
+#include "../uma_upload/uma_upload_memory.h"
 
 #include <windows.h>
 #include <d3d12.h>
@@ -28,7 +29,7 @@ inline __declspec(noinline) bool SafeSehCopyMemory(void* dest, const void* src, 
         return false;
     }
     __try {
-        std::memcpy(dest, src, byteCount);
+        pc_compat::uma_upload_detail::StreamCopyUmaUnchecked(dest, src, byteCount);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;

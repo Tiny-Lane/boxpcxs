@@ -1064,6 +1064,15 @@ private:
                         out.append(bufRefLine);
                         out.push_back('\n');
                     }
+                    if (IsPhaseProfileEnabledFast()) {
+                        char bufProfLine[768]{};
+                        if (FormatUmaBufferRefreshProfTelemetry(bufProfLine, sizeof(bufProfLine), msPerTick) &&
+                            bufProfLine[0] != '\0') {
+                            out.append("[pc_compat][uma_refresh_prof] ");
+                            out.append(bufProfLine);
+                            out.push_back('\n');
+                        }
+                    }
                 }
                 UINT64 gfxTableOom = 0ull;
                 UINT64 gfxTableInv = 0ull;
@@ -1137,6 +1146,26 @@ private:
                         static_cast<unsigned long long>(ms.srvTableReuseHits),
                         static_cast<unsigned long long>(ms.pendingSrvTableCandidates),
                         static_cast<unsigned long long>(ms.pendingSrvTableReuseHits)));
+                    if (IsPhaseProfileEnabledFast()) {
+                        appendFmt(std::snprintf(line, sizeof(line),
+                            "[pc_compat][ud_resolve_prof] setup=%.2fms sync=%.2fms(dir=%.2fms[pend=%.2fms defTex=%.2fms] cbv=%.2fms mat=%.2fms) copy=%.2fms popOther=%.2fms "
+                            "cnt(copyRuns=%llu stripeLocks=%llu syncCalls=%llu[dir=%llu cbv=%llu mat=%llu])\n",
+                            static_cast<double>(ms.profUdSetupTicks) * msPerTick,
+                            static_cast<double>(ms.profUdSyncTicks) * msPerTick,
+                            static_cast<double>(ms.profUdSyncDirTicks) * msPerTick,
+                            static_cast<double>(ms.profUdSyncPendTicks) * msPerTick,
+                            static_cast<double>(ms.profUdSyncDefTexTicks) * msPerTick,
+                            static_cast<double>(ms.profUdSyncCbvTicks) * msPerTick,
+                            static_cast<double>(ms.profUdSyncMatTicks) * msPerTick,
+                            static_cast<double>(ms.profUdCopyTicks) * msPerTick,
+                            static_cast<double>(ms.profUdPopOtherTicks) * msPerTick,
+                            static_cast<unsigned long long>(ms.profUdCopyRuns),
+                            static_cast<unsigned long long>(ms.profUdStripeLocks),
+                            static_cast<unsigned long long>(ms.profUdSyncCalls),
+                            static_cast<unsigned long long>(ms.profUdSyncDirCalls),
+                            static_cast<unsigned long long>(ms.profUdSyncCbvCalls),
+                            static_cast<unsigned long long>(ms.profUdSyncMatCalls)));
+                    }
                     const UINT sharedCacheSlots =
                         translated_gfx_detail::SharedReadOnlyTableLeaseCache::Instance().LiveSlots();
                     for (const auto& entry : bridge->SnapshotDescriptorPools()) {
