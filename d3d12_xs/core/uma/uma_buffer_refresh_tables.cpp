@@ -588,10 +588,6 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     uint8_t trackedRangeCount = 0u;
     uint8_t trackedRangeOverflow = 0u;
     const size_t mergedSpanCount = CoalesceBufferSpansInPlace(tls.tableSpans, needsSpanSort);
-    // The per-list range memo can cover unmonitored memory. Preserve GPU
-    // copy notifications while disabling that shortcut for table scans.
-    auto rangeCtx = ctx;
-    rangeCtx.listKey = nullptr;
     for (size_t idx = 0u; idx < mergedSpanCount; ++idx) {
         const auto& merged = tls.tableSpans[idx];
         if (tableMemoStore != nullptr && trackedRangeOverflow == 0u) {
@@ -624,13 +620,12 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
         uint8_t spanCleanClass = 0u;
         uint32_t spanWwMask = 0u;
         ++localRefreshSpans;
+        // ListRefreshMemo caches only event-protected spans and RefreshUmaBufferRangeInternal
+        // already dispatches ctx.onGpuBufferCopy when a DEFAULT-heap copy is recorded.
         const UmaBufferRefreshResult r = RefreshUmaBufferRangeInternal(
-            rangeCtx, merged.res, merged.baseAddress, merged.backingBytes,
+            ctx, merged.res, merged.baseAddress, merged.backingBytes,
             merged.begin, merged.end - merged.begin,
             &spanStreaming, &spanRoGuard, &spanWwMask, &spanCleanClass);
-        if (r.recordedGpuCopy && ctx.onGpuBufferCopy && ctx.listKey) {
-            ctx.onGpuBufferCopy(ctx.listKey, merged.res);
-        }
         anyStreaming = anyStreaming || spanStreaming;
         anyRoGuard = anyRoGuard || spanRoGuard;
         allEventProtected = allEventProtected && (spanCleanClass >= 2u);
