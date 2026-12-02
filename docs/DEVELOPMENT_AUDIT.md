@@ -218,6 +218,30 @@ PC/Compute prewarm/Gfx prewarm/冷/热全部退出0；真实 BVH/反射/动态 B
 
 本轮检查不修改生产代码、不覆盖 DLL、不提交其他 Agent 的迁移修改。完整迁移原则见 TEST_FRAMEWORK_GUIDE.md。
 
+## 2026-12-02 14:02 Demo 描述符与跨队列扩展
+
+Demo 清理为游戏、公开 Title Hook、构建/资产、manifest 与 V1 性能结果接口。移除本地 benchmark wrapper、重复 runner/compare、私有 audit ring CSV 解析、未使用的 DXR 编译探针；原 RESULTS.md 完整迁移至 boxpcxs-test/docs/VOXEL_DEMO_HISTORY.md。历史 benchmark.ps1 复现命令改用 `pwsh -File ../boxpcxs-test/run.ps1 -Manifest ./test-manifest.json <原参数>`。原始审计环的独立采集尚待框架补齐，不能把 CSV 缺失当作零事件。
+
+实际被测 d3d12_xs.dll SHA256 `c7670b0ecc78c55a195dadb575a24f355712aee1096f7e957ca03cdee1fc261f`。使用 Performance profile，120帧/32 dispatch，PC/冷/两种预热/热全部退出0；五种场景的最终画面在各自平台完全一致（PC `5b934516baa4ae33`、Xbox `8792897dda8cc3e6`），实际 ray/reflection/dynamic/pattern/descriptor errors 全0。
+
+| 模式 | 结果目录 | PC median ms | Xbox warm median ms | warm record ms |
+| --- | --- | ---: | ---: | ---: |
+| standard | 20261202-135859-549 | 1.479 | 2.545 | 0.279 |
+| descriptor-churn | 20261202-135906-076 | 1.451 | 2.962 | 0.642 |
+| uma-descriptor-churn | 20261202-135912-225 | 1.554 | 3.187 | 0.894 |
+| async-compute | 20261202-135919-131 | 1.485 | 15.704 | 0.360 |
+| uma-async-compute | 20261202-135928-549 | 1.544 | 15.621 | 0.492 |
+
+描述符模式实际每帧32次独立 CS SRV 表绑定、64次分块 draw、CPU staging→shader-visible 每帧480槽复制，493槽堆；最后一帧32个独立 tag GPU readback 比较。初轮分块 draw 的实例偏移在 PC/Xbox 均有错误，修正 Demo shader 显式 chunk base 后与 standard 同图；初轮结果不用于兼容层结论。
+
+清理后的长跑 `20261202-140221-839`：UMA descriptor churn 1100帧/32 dispatch，528000槽复制、70400 draw、全部 GPU 检查零错误；PC/warm median 1.302/2.854ms。1024 Close telemetry: compute32736次/301.97ms、tblUma68.13ms、uavShadow50.50ms、table scans98208、defSync1023（4.02MB）、动态 pool alloc0、raw matDecode0。此负载证明标准 descriptor copy/rebind 路径，不覆盖原游戏 Raw Descriptor allocator、pool fragmentation 或 COM 高频资源销毁；后续需另设资源流转与 raw 场景，不将本次开销全部认作冗余。
+
+### DEMO-QUEUE-PERF-01 — 跨队列等待性能异常（P1，已复现，根因未隔离）
+
+相同场景、帧数、Dispatch 数、无 Present、相同 DLL，单队列 warm median2.545ms，真正 Compute queue → Signal → Direct queue Wait → Graphics 模式约15.704ms；UMA 模式同样约15.621ms。清理后复测 `20261202-140235-457`：PC1.471ms、warm15.721ms，120 handoffs/120帧，全部 GPU 检查通过。warm record0.441ms、submit+wait15.160ms，CPU 调用 compute execute/signal/direct wait 平均0.080ms；等待主要不在 API 调用录制时间。不是纯 GPU timestamp，尚未区分调度、retire、事件通知延迟。重点核对 `queue_state/queue_exec_present.cpp::DispatchTitleFenceOp`、`queue_async_sync.cpp` 和 submission fence/event 路径，1ms polling 仅是源码候选，不认定已定位根因。用同二进制单/双队列、多次配对、GPU timestamp 和 signal/event 时序隔离；不能绕过真实 fence 或禁用必要 UMA 同步。当前逐帧 CPU fence，验证跨队列正确交接，不宣称多帧 GPU overlap。
+
+新 JSON V1 additive checks.descriptor_errors、workload.queue_handoffs、descriptor_copies/draw_calls、timing.queue_handoff_avg_ms。Demo 自身以非零退出拒绝任何 GPU 错误或不完整 handoff/present；外部框架仍应消费新增字段并拒绝缺失证据。不修改兼容层生产代码。
+
 ## 测试执行记录
 
 2026-12-02：UMA-01、AMB-01、UMA-03、DESC-02、DESC-03、AMB-02 全部修复并验证通过后，已将有回归价值的真实 D3D12 / WriteWatch / 区间合并 / 扫描复用测试正式并入常规测试套件（`d3d12_xs/test_binding_uma_coherency.cpp` -> `d3d12_xs_binding_uma_coherency_test.exe`），并删除临时入口 `tools/Test-D3D12BindingAudit.ps1`、`d3d12_xs/test_binding_audit.cpp` 及 `d3d12_xs/build.ps1` 中的 `-BuildBindingAudit` 开关。
