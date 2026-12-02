@@ -5,12 +5,16 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <mutex>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -287,11 +291,115 @@ inline DXGI_FORMAT ResolveScarlettQueryFormat(DXGI_FORMAT format, bool forDepthS
 
 namespace scarlett_format_policy_detail {
 
+inline __declspec(noinline) bool CopyBytesSafeSehPolicy(
+    void* dst, const void* src, SIZE_T bytes) noexcept
+{
+    if (bytes == 0u) {
+        return true;
+    }
+    if (!dst || !src) {
+        return false;
+    }
+    const auto addr = reinterpret_cast<UINT_PTR>(src);
+    constexpr UINT_PTR kMinValidPtr = static_cast<UINT_PTR>(0x10000u);
+    constexpr UINT_PTR kMaxPtr = ~static_cast<UINT_PTR>(0);
+    if (addr < kMinValidPtr || bytes > kMaxPtr - addr) {
+        return false;
+    }
+    __try {
+        std::memcpy(dst, src, bytes);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+template <typename T>
+inline bool ReadStructSafePolicy(const T* src, T& out) noexcept
+{
+    static_assert(std::is_trivially_copyable_v<T>);
+    out = {};
+    if (!src) {
+        return false;
+    }
+    if (!CopyBytesSafeSehPolicy(&out, src, sizeof(T))) {
+        out = {};
+        return false;
+    }
+    return true;
+}
+
+inline UINT64 PointerBloomBitsPolicy(const void* ptr) noexcept
+{
+    UINT64 h = static_cast<UINT64>(reinterpret_cast<uintptr_t>(ptr)) >> 4u;
+    h ^= h >> 30u;
+    h *= 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 27u;
+    h *= 0x94D049BB133111EBull;
+    h ^= h >> 31u;
+    const UINT b0 = static_cast<UINT>(h & 63u);
+    const UINT b1 = static_cast<UINT>((h >> 6u) & 63u);
+    return (1ull << b0) | (1ull << b1);
+}
+
+// Zero-overhead bloom gate for resources tagged with kScarlettPackedHdrCastableGuid.
+// Avoids COM GetPrivateData calls on the 99%+ of resources that are not packed HDR castable.
+inline std::atomic<UINT64>& PackedHdrCastableBloomMask() noexcept
+{
+    static std::atomic<UINT64> s_mask{0ull};
+    return s_mask;
+}
+
 inline bool QueryFormatSupport(ID3D12Device& device, DXGI_FORMAT fmt,
                                D3D12_FEATURE_DATA_FORMAT_SUPPORT& outSupport) noexcept
 {
     if (fmt == DXGI_FORMAT_UNKNOWN) {
         return false;
+    }
+    const UINT idx = static_cast<UINT>(fmt);
+    if (idx < 256u) {
+        // Trivially destructible per-thread cache keyed by adapter LUID so hot
+        // descriptor reconciliation and resource sanitization avoid repeated
+        // CheckFeatureSupport COM calls into d3d12core.dll.
+        struct FormatSupportTlsCache {
+            LUID luid;
+            bool valid;
+            uint8_t state[256]; // 0=uncached, 1=succeeded, 2=failed
+            uint32_t support1[256];
+            uint32_t support2[256];
+        };
+        static_assert(std::is_trivially_destructible_v<FormatSupportTlsCache>);
+        static thread_local FormatSupportTlsCache tls{};
+        const LUID luid = device.GetAdapterLuid();
+        if (!tls.valid || tls.luid.LowPart != luid.LowPart || tls.luid.HighPart != luid.HighPart) {
+            tls.luid = luid;
+            tls.valid = true;
+            std::memset(tls.state, 0, sizeof(tls.state));
+        }
+        const uint8_t entryState = tls.state[idx];
+        if (entryState == 1u) {
+            outSupport.Format = fmt;
+            outSupport.Support1 = static_cast<D3D12_FORMAT_SUPPORT1>(tls.support1[idx]);
+            outSupport.Support2 = static_cast<D3D12_FORMAT_SUPPORT2>(tls.support2[idx]);
+            return true;
+        }
+        if (entryState == 2u) {
+            outSupport = {};
+            outSupport.Format = fmt;
+            return false;
+        }
+        outSupport = {};
+        outSupport.Format = fmt;
+        const bool ok = SUCCEEDED(
+            device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &outSupport, sizeof(outSupport)));
+        if (ok) {
+            tls.support1[idx] = static_cast<uint32_t>(outSupport.Support1);
+            tls.support2[idx] = static_cast<uint32_t>(outSupport.Support2);
+            tls.state[idx] = 1u;
+        } else {
+            tls.state[idx] = 2u;
+        }
+        return ok;
     }
     outSupport = {};
     outSupport.Format = fmt;
@@ -329,23 +437,61 @@ inline constexpr DXGI_FORMAT PromoteDepthFormatToTypeless(DXGI_FORMAT format) no
 inline constexpr DXGI_FORMAT PromoteColorRtUavFormatToTypeless(DXGI_FORMAT format) noexcept
 {
     switch (format) {
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+    case DXGI_FORMAT_R32G32B32A32_UINT:
+    case DXGI_FORMAT_R32G32B32A32_SINT:
+        return DXGI_FORMAT_R32G32B32A32_TYPELESS;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_UINT:
+    case DXGI_FORMAT_R16G16B16A16_SNORM:
+    case DXGI_FORMAT_R16G16B16A16_SINT:
+        return DXGI_FORMAT_R16G16B16A16_TYPELESS;
+    case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32_UINT:
+    case DXGI_FORMAT_R32G32_SINT:
+        return DXGI_FORMAT_R32G32_TYPELESS;
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R10G10B10A2_UINT:
+        return DXGI_FORMAT_R10G10B10A2_TYPELESS;
     case DXGI_FORMAT_R8G8B8A8_UNORM:
     case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_UINT:
+    case DXGI_FORMAT_R8G8B8A8_SNORM:
+    case DXGI_FORMAT_R8G8B8A8_SINT:
         return DXGI_FORMAT_R8G8B8A8_TYPELESS;
     case DXGI_FORMAT_B8G8R8A8_UNORM:
     case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
         return DXGI_FORMAT_B8G8R8A8_TYPELESS;
-    case DXGI_FORMAT_R16G16B16A16_FLOAT:
-    case DXGI_FORMAT_R16G16B16A16_UNORM:
-        return DXGI_FORMAT_R16G16B16A16_TYPELESS;
-    case DXGI_FORMAT_R10G10B10A2_UNORM:
-        return DXGI_FORMAT_R10G10B10A2_TYPELESS;
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        return DXGI_FORMAT_B8G8R8X8_TYPELESS;
+    case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R16G16_UNORM:
+    case DXGI_FORMAT_R16G16_UINT:
+    case DXGI_FORMAT_R16G16_SNORM:
+    case DXGI_FORMAT_R16G16_SINT:
+        return DXGI_FORMAT_R16G16_TYPELESS;
     case DXGI_FORMAT_R32_FLOAT:
     case DXGI_FORMAT_R32_UINT:
+    case DXGI_FORMAT_R32_SINT:
         return DXGI_FORMAT_R32_TYPELESS;
+    case DXGI_FORMAT_R8G8_UNORM:
+    case DXGI_FORMAT_R8G8_UINT:
+    case DXGI_FORMAT_R8G8_SNORM:
+    case DXGI_FORMAT_R8G8_SINT:
+        return DXGI_FORMAT_R8G8_TYPELESS;
     case DXGI_FORMAT_R16_FLOAT:
     case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_UINT:
+    case DXGI_FORMAT_R16_SNORM:
+    case DXGI_FORMAT_R16_SINT:
         return DXGI_FORMAT_R16_TYPELESS;
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8_UINT:
+    case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_R8_SINT:
+        return DXGI_FORMAT_R8_TYPELESS;
     default:
         return DXGI_FORMAT_UNKNOWN;
     }
@@ -376,6 +522,114 @@ inline UINT QueryFormatPlaneCount(ID3D12Device& device, DXGI_FORMAT format) noex
 {
     if (format == DXGI_FORMAT_UNKNOWN) {
         return 1u;
+    }
+    // Fast-path known 1-plane and 2-plane DXGI formats to avoid per-resource
+    // CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO) COM dispatch overhead.
+    switch (format) {
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+    case DXGI_FORMAT_NV12:
+    case DXGI_FORMAT_420_OPAQUE:
+    case DXGI_FORMAT_P010:
+    case DXGI_FORMAT_P016:
+        return 2u;
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+    case DXGI_FORMAT_R32G32B32A32_UINT:
+    case DXGI_FORMAT_R32G32B32A32_SINT:
+    case DXGI_FORMAT_R32G32B32_TYPELESS:
+    case DXGI_FORMAT_R32G32B32_FLOAT:
+    case DXGI_FORMAT_R32G32B32_UINT:
+    case DXGI_FORMAT_R32G32B32_SINT:
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_UINT:
+    case DXGI_FORMAT_R16G16B16A16_SNORM:
+    case DXGI_FORMAT_R16G16B16A16_SINT:
+    case DXGI_FORMAT_R32G32_TYPELESS:
+    case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32_UINT:
+    case DXGI_FORMAT_R32G32_SINT:
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R10G10B10A2_UINT:
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_UINT:
+    case DXGI_FORMAT_R8G8B8A8_SNORM:
+    case DXGI_FORMAT_R8G8B8A8_SINT:
+    case DXGI_FORMAT_R16G16_TYPELESS:
+    case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R16G16_UNORM:
+    case DXGI_FORMAT_R16G16_UINT:
+    case DXGI_FORMAT_R16G16_SNORM:
+    case DXGI_FORMAT_R16G16_SINT:
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_R32_UINT:
+    case DXGI_FORMAT_R32_SINT:
+    case DXGI_FORMAT_R8G8_TYPELESS:
+    case DXGI_FORMAT_R8G8_UNORM:
+    case DXGI_FORMAT_R8G8_UINT:
+    case DXGI_FORMAT_R8G8_SNORM:
+    case DXGI_FORMAT_R8G8_SINT:
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_D16_UNORM:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_UINT:
+    case DXGI_FORMAT_R16_SNORM:
+    case DXGI_FORMAT_R16_SINT:
+    case DXGI_FORMAT_R8_TYPELESS:
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8_UINT:
+    case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_R8_SINT:
+    case DXGI_FORMAT_A8_UNORM:
+    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
+    case DXGI_FORMAT_B5G6R5_UNORM:
+    case DXGI_FORMAT_B5G5R5A1_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+    case DXGI_FORMAT_B4G4R4A4_UNORM:
+    case DXGI_FORMAT_BC1_TYPELESS:
+    case DXGI_FORMAT_BC1_UNORM:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC2_TYPELESS:
+    case DXGI_FORMAT_BC2_UNORM:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_TYPELESS:
+    case DXGI_FORMAT_BC3_UNORM:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC4_TYPELESS:
+    case DXGI_FORMAT_BC4_UNORM:
+    case DXGI_FORMAT_BC4_SNORM:
+    case DXGI_FORMAT_BC5_TYPELESS:
+    case DXGI_FORMAT_BC5_UNORM:
+    case DXGI_FORMAT_BC5_SNORM:
+    case DXGI_FORMAT_BC6H_TYPELESS:
+    case DXGI_FORMAT_BC6H_UF16:
+    case DXGI_FORMAT_BC6H_SF16:
+    case DXGI_FORMAT_BC7_TYPELESS:
+    case DXGI_FORMAT_BC7_UNORM:
+    case DXGI_FORMAT_BC7_UNORM_SRGB:
+        return 1u;
+    default:
+        break;
     }
     D3D12_FEATURE_DATA_FORMAT_INFO info{};
     info.Format = format;
@@ -596,6 +850,9 @@ inline D3D12_RESOURCE_DESC SanitizeScarlettResourceDesc(
                     D3D12_FEATURE_DATA_FORMAT_SUPPORT origUavSupport{};
                     const bool origHasUav = QueryFormatSupport(device, native.Format, origUavSupport) &&
                                             SupportsTypedUavStore(origUavSupport);
+                    // Only promote when the typeless query format also supports typed UAV
+                    // stores, or when the original format did not support them either, so
+                    // the post-promotion UAV flag check never strips a valid UAV flag.
                     uavOk = !origHasUav;
                 }
             }
@@ -623,6 +880,8 @@ inline const D3D12_CLEAR_VALUE* SanitizeScarlettClearValue(
     const D3D12_RESOURCE_DESC& nativeDesc, const D3D12_CLEAR_VALUE* requested,
     D3D12_CLEAR_VALUE& outClear) noexcept
 {
+    using namespace scarlett_format_policy_detail;
+
     outClear = {};
     if (!requested || nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         return nullptr;
@@ -632,14 +891,12 @@ inline const D3D12_CLEAR_VALUE* SanitizeScarlettClearValue(
     if (!hasRt && !hasDs) {
         return nullptr;
     }
-    if (nativeDesc.Format == DXGI_FORMAT_UNKNOWN || IsTypelessDxgiFormat(nativeDesc.Format)) {
+    if (nativeDesc.Format == DXGI_FORMAT_UNKNOWN) {
         return nullptr;
     }
 
     D3D12_CLEAR_VALUE snapshot{};
-    SIZE_T copied = 0;
-    if (!ReadProcessMemory(GetCurrentProcess(), requested, &snapshot, sizeof(snapshot), &copied) ||
-        copied != sizeof(snapshot)) {
+    if (!ReadStructSafePolicy(requested, snapshot)) {
         return nullptr;
     }
 
@@ -648,16 +905,351 @@ inline const D3D12_CLEAR_VALUE* SanitizeScarlettClearValue(
     if (translated == DXGI_FORMAT_UNKNOWN || IsTypelessDxgiFormat(translated)) {
         return nullptr;
     }
-    if (translated != nativeDesc.Format) {
+    if (hasDs != IsDepthStencilDxgiFormat(translated)) {
         return nullptr;
     }
-    if (hasDs != IsDepthStencilDxgiFormat(translated)) {
+    if (!scarlett_resource_detail::IsCastCompatibleClearFormat(nativeDesc.Format, translated, hasDs)) {
         return nullptr;
     }
 
     outClear = snapshot;
     outClear.Format = translated;
     return &outClear;
+}
+
+// Private-data tag attached to native ID3D12Resource objects created with
+// ID3D12Device10::CreateCommittedResource3 / CreatePlacedResource2 naming both
+// R32_UINT and R9G9B9E5_SHAREDEXP in pCastableFormats (Relaxed Format Casting).
+inline constexpr GUID kScarlettPackedHdrCastableGuid = {
+    0x4c9a16d2u, 0x7b83u, 0x45b1u, {0xa4u, 0x2du, 0x89u, 0x10u, 0x6fu, 0xc3u, 0x52u, 0x19u}
+};
+
+// Returns true when the adapter supports D3D12 Relaxed Format Casting
+// (D3D12_FEATURE_DATA_D3D12_OPTIONS12::RelaxedFormatCastingSupported) and
+// ID3D12Device10 is available. Respects PC_COMPAT_RELAXED_FORMAT_CASTING=0.
+inline bool SupportsRelaxedFormatCasting(ID3D12Device& device) noexcept
+{
+    static const bool s_envEnabled = []() noexcept -> bool {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(L"PC_COMPAT_RELAXED_FORMAT_CASTING", value, 2u) != 1u ||
+               value[0] != L'0';
+    }();
+    if (!s_envEnabled) {
+        return false;
+    }
+
+    struct RelaxedCastTlsCache {
+        LUID luid;
+        bool valid;
+        bool supported;
+    };
+    static_assert(std::is_trivially_destructible_v<RelaxedCastTlsCache>);
+    static thread_local RelaxedCastTlsCache tls{};
+    const LUID luid = device.GetAdapterLuid();
+    if (tls.valid && tls.luid.LowPart == luid.LowPart && tls.luid.HighPart == luid.HighPart) {
+        return tls.supported;
+    }
+
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12 opts12{};
+    bool supported = SUCCEEDED(
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &opts12, sizeof(opts12))) &&
+        opts12.RelaxedFormatCastingSupported != FALSE;
+    if (supported) {
+        Microsoft::WRL::ComPtr<ID3D12Device10> dev10;
+        supported = SUCCEEDED(device.QueryInterface(IID_PPV_ARGS(dev10.GetAddressOf()))) && dev10 != nullptr;
+    }
+    tls.luid = luid;
+    tls.valid = true;
+    tls.supported = supported;
+    return supported;
+}
+
+// Returns true when a sanitized texture descriptor can legally share a single
+// native resource between R32_UINT / R32_TYPELESS and R9G9B9E5_SHAREDEXP views
+// via ID3D12Device10::CreateCommittedResource3 + pCastableFormats, eliminating
+// Alias Twin textures and buffer-mediated CopyTextureRegion syncs.
+inline constexpr bool CanUseRelaxedPackedHdrCasting(
+    const D3D12_RESOURCE_DESC& nativeDesc,
+    DXGI_FORMAT originalScarlettFormat = DXGI_FORMAT_UNKNOWN) noexcept
+{
+    if (nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
+        nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+        nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+        return false;
+    }
+    if (nativeDesc.SampleDesc.Count != 1u || nativeDesc.SampleDesc.Quality != 0u) {
+        return false;
+    }
+    if ((nativeDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) {
+        return false;
+    }
+    if (nativeDesc.Format == DXGI_FORMAT_R32_UINT) {
+        return true;
+    }
+    if (nativeDesc.Format == DXGI_FORMAT_R32_TYPELESS) {
+        // Only opt in for R32_UINT / R32_TYPELESS / unknown title formats; skip
+        // depth or pure float allocations that never hold packed RGB9E5 bits.
+        const DXGI_FORMAT origDesktop =
+            TranslateScarlettFormatToDesktop(originalScarlettFormat, ScarlettFormatUse::Resource);
+        return origDesktop == DXGI_FORMAT_UNKNOWN ||
+               origDesktop == DXGI_FORMAT_R32_UINT ||
+               origDesktop == DXGI_FORMAT_R32_TYPELESS;
+    }
+    if (nativeDesc.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) {
+        return (nativeDesc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) == 0;
+    }
+    return false;
+}
+
+// Populates the D3D12 pCastableFormats list for a packed HDR castable resource.
+// Returns the number of entries written (0 if nativeFormat is not eligible).
+inline constexpr UINT BuildPackedHdrCastableFormatList(
+    DXGI_FORMAT nativeFormat,
+    std::array<DXGI_FORMAT, 4>& outFormats) noexcept
+{
+    outFormats = {};
+    if (nativeFormat == DXGI_FORMAT_R32_TYPELESS || nativeFormat == DXGI_FORMAT_R32_UINT) {
+        outFormats[0] = DXGI_FORMAT_R32_UINT;
+        outFormats[1] = DXGI_FORMAT_R32_FLOAT;
+        outFormats[2] = DXGI_FORMAT_R32_SINT;
+        outFormats[3] = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+        return 4u;
+    }
+    if (nativeFormat == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) {
+        outFormats[0] = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+        outFormats[1] = DXGI_FORMAT_R32_UINT;
+        return 2u;
+    }
+    return 0u;
+}
+
+inline bool MarkResourcePackedHdrCastable(ID3D12Resource* native) noexcept
+{
+    if (!native) {
+        return false;
+    }
+    const uint8_t tag = 1u;
+    if (FAILED(native->SetPrivateData(kScarlettPackedHdrCastableGuid, sizeof(tag), &tag))) {
+        return false;
+    }
+    scarlett_format_policy_detail::PackedHdrCastableBloomMask().fetch_or(
+        scarlett_format_policy_detail::PointerBloomBitsPolicy(native),
+        std::memory_order_release);
+    return true;
+}
+
+inline bool IsResourcePackedHdrCastable(ID3D12Resource* native) noexcept
+{
+    if (!native) {
+        return false;
+    }
+    const UINT64 bits = scarlett_format_policy_detail::PointerBloomBitsPolicy(native);
+    const UINT64 mask = scarlett_format_policy_detail::PackedHdrCastableBloomMask().load(
+        std::memory_order_acquire);
+    if ((mask & bits) != bits) {
+        return false;
+    }
+    uint8_t tag = 0u;
+    UINT size = sizeof(tag);
+    return SUCCEEDED(native->GetPrivateData(kScarlettPackedHdrCastableGuid, &size, &tag)) &&
+           size == sizeof(tag) && tag == 1u;
+}
+
+inline D3D12_RESOURCE_DESC1 ToResourceDesc1(const D3D12_RESOURCE_DESC& desc) noexcept
+{
+    D3D12_RESOURCE_DESC1 desc1{};
+    desc1.Dimension = desc.Dimension;
+    desc1.Alignment = desc.Alignment;
+    desc1.Width = desc.Width;
+    desc1.Height = desc.Height;
+    desc1.DepthOrArraySize = desc.DepthOrArraySize;
+    desc1.MipLevels = desc.MipLevels;
+    desc1.Format = desc.Format;
+    desc1.SampleDesc = desc.SampleDesc;
+    desc1.Layout = desc.Layout;
+    desc1.Flags = desc.Flags;
+    return desc1;
+}
+
+// Attempts to create a committed texture via ID3D12Device10::CreateCommittedResource3
+// with a packed-HDR castable format list ({R32_UINT, R32_FLOAT, R32_SINT, R9G9B9E5_SHAREDEXP})
+// so R32_UINT UAVs and R9G9B9E5_SHAREDEXP SRVs share one native resource with zero copies.
+// Returns:
+//   S_OK    : created and tagged with kScarlettPackedHdrCastableGuid
+//   S_FALSE : not applicable, unsupported on adapter, or non-COMMON initial state;
+//             caller should proceed with standard CreateCommittedResource
+//   FAILED  : CreateCommittedResource3 failed with a hard error (e.g. E_OUTOFMEMORY)
+inline HRESULT TryCreatePackedHdrCastableCommittedResource(
+    ID3D12Device& device,
+    const D3D12_HEAP_PROPERTIES& heapProps,
+    D3D12_HEAP_FLAGS heapFlags,
+    const D3D12_RESOURCE_DESC& nativeDesc,
+    D3D12_RESOURCE_STATES initialState,
+    const D3D12_CLEAR_VALUE* clearValue,
+    DXGI_FORMAT originalScarlettFormat,
+    REFIID riid,
+    void** ppvResource) noexcept
+{
+    if (!ppvResource) {
+        return E_POINTER;
+    }
+    *ppvResource = nullptr;
+    if (initialState != D3D12_RESOURCE_STATE_COMMON ||
+        !CanUseRelaxedPackedHdrCasting(nativeDesc, originalScarlettFormat) ||
+        !SupportsRelaxedFormatCasting(device)) {
+        return S_FALSE;
+    }
+    Microsoft::WRL::ComPtr<ID3D12Device10> dev10;
+    if (FAILED(device.QueryInterface(IID_PPV_ARGS(dev10.GetAddressOf()))) || !dev10) {
+        return S_FALSE;
+    }
+    std::array<DXGI_FORMAT, 4> castable{};
+    const UINT castCount = BuildPackedHdrCastableFormatList(nativeDesc.Format, castable);
+    if (castCount == 0u) {
+        return S_FALSE;
+    }
+    const D3D12_RESOURCE_DESC1 desc1 = ToResourceDesc1(nativeDesc);
+    Microsoft::WRL::ComPtr<ID3D12Resource> created;
+    const HRESULT hr = dev10->CreateCommittedResource3(
+        &heapProps,
+        heapFlags,
+        &desc1,
+        D3D12_BARRIER_LAYOUT_COMMON,
+        clearValue,
+        nullptr,
+        castCount,
+        castable.data(),
+        IID_PPV_ARGS(created.GetAddressOf()));
+    if (FAILED(hr) || !created) {
+        // Preserve E_OUTOFMEMORY for caller OOM recovery; fall back on validation/driver rejections.
+        return (hr == E_OUTOFMEMORY) ? hr : S_FALSE;
+    }
+    if (!MarkResourcePackedHdrCastable(created.Get())) {
+        return S_FALSE;
+    }
+    const HRESULT qiHr = created->QueryInterface(riid, ppvResource);
+    return SUCCEEDED(qiHr) ? S_OK : qiHr;
+}
+
+// Drop-in committed resource creator that prefers Relaxed Format Casting for
+// packed HDR textures and transparently falls back to CreateCommittedResource.
+inline HRESULT CreateCommittedResourcePreferPackedHdrCast(
+    ID3D12Device& device,
+    const D3D12_HEAP_PROPERTIES& heapProps,
+    D3D12_HEAP_FLAGS heapFlags,
+    const D3D12_RESOURCE_DESC& nativeDesc,
+    D3D12_RESOURCE_STATES initialState,
+    const D3D12_CLEAR_VALUE* clearValue,
+    DXGI_FORMAT originalScarlettFormat,
+    REFIID riid,
+    void** ppvResource,
+    bool* outUsedRelaxedCast = nullptr) noexcept
+{
+    if (outUsedRelaxedCast) {
+        *outUsedRelaxedCast = false;
+    }
+    const HRESULT castHr = TryCreatePackedHdrCastableCommittedResource(
+        device, heapProps, heapFlags, nativeDesc, initialState, clearValue,
+        originalScarlettFormat, riid, ppvResource);
+    if (castHr == S_OK) {
+        if (outUsedRelaxedCast) {
+            *outUsedRelaxedCast = true;
+        }
+        return S_OK;
+    }
+    if (castHr == E_OUTOFMEMORY) {
+        return castHr;
+    }
+    return device.CreateCommittedResource(
+        &heapProps, heapFlags, &nativeDesc, initialState, clearValue, riid, ppvResource);
+}
+
+// Attempts to create a placed texture via ID3D12Device10::CreatePlacedResource2
+// with a packed-HDR castable format list so pooled UMA textures can also share
+// one native resource across R32_UINT / R32_TYPELESS and R9G9B9E5_SHAREDEXP views.
+// Returns S_OK on castable creation, S_FALSE to fall back, or E_OUTOFMEMORY.
+inline HRESULT TryCreatePackedHdrCastablePlacedResource(
+    ID3D12Device& device,
+    ID3D12Heap& heap,
+    UINT64 heapOffset,
+    const D3D12_RESOURCE_DESC& nativeDesc,
+    D3D12_RESOURCE_STATES initialState,
+    const D3D12_CLEAR_VALUE* clearValue,
+    DXGI_FORMAT originalScarlettFormat,
+    REFIID riid,
+    void** ppvResource) noexcept
+{
+    if (!ppvResource) {
+        return E_POINTER;
+    }
+    *ppvResource = nullptr;
+    if (initialState != D3D12_RESOURCE_STATE_COMMON ||
+        !CanUseRelaxedPackedHdrCasting(nativeDesc, originalScarlettFormat) ||
+        !SupportsRelaxedFormatCasting(device)) {
+        return S_FALSE;
+    }
+    Microsoft::WRL::ComPtr<ID3D12Device10> dev10;
+    if (FAILED(device.QueryInterface(IID_PPV_ARGS(dev10.GetAddressOf()))) || !dev10) {
+        return S_FALSE;
+    }
+    std::array<DXGI_FORMAT, 4> castable{};
+    const UINT castCount = BuildPackedHdrCastableFormatList(nativeDesc.Format, castable);
+    if (castCount == 0u) {
+        return S_FALSE;
+    }
+    const D3D12_RESOURCE_DESC1 desc1 = ToResourceDesc1(nativeDesc);
+    Microsoft::WRL::ComPtr<ID3D12Resource> created;
+    const HRESULT hr = dev10->CreatePlacedResource2(
+        &heap,
+        heapOffset,
+        &desc1,
+        D3D12_BARRIER_LAYOUT_COMMON,
+        clearValue,
+        castCount,
+        castable.data(),
+        IID_PPV_ARGS(created.GetAddressOf()));
+    if (FAILED(hr) || !created) {
+        return (hr == E_OUTOFMEMORY) ? hr : S_FALSE;
+    }
+    if (!MarkResourcePackedHdrCastable(created.Get())) {
+        return S_FALSE;
+    }
+    const HRESULT qiHr = created->QueryInterface(riid, ppvResource);
+    return SUCCEEDED(qiHr) ? S_OK : qiHr;
+}
+
+// Drop-in placed resource creator that prefers Relaxed Format Casting for
+// packed HDR textures and transparently falls back to CreatePlacedResource.
+inline HRESULT CreatePlacedResourcePreferPackedHdrCast(
+    ID3D12Device& device,
+    ID3D12Heap& heap,
+    UINT64 heapOffset,
+    const D3D12_RESOURCE_DESC& nativeDesc,
+    D3D12_RESOURCE_STATES initialState,
+    const D3D12_CLEAR_VALUE* clearValue,
+    DXGI_FORMAT originalScarlettFormat,
+    REFIID riid,
+    void** ppvResource,
+    bool* outUsedRelaxedCast = nullptr) noexcept
+{
+    if (outUsedRelaxedCast) {
+        *outUsedRelaxedCast = false;
+    }
+    const HRESULT castHr = TryCreatePackedHdrCastablePlacedResource(
+        device, heap, heapOffset, nativeDesc, initialState, clearValue,
+        originalScarlettFormat, riid, ppvResource);
+    if (castHr == S_OK) {
+        if (outUsedRelaxedCast) {
+            *outUsedRelaxedCast = true;
+        }
+        return S_OK;
+    }
+    if (castHr == E_OUTOFMEMORY) {
+        return castHr;
+    }
+    return device.CreatePlacedResource(
+        &heap, heapOffset, &nativeDesc, initialState, clearValue, riid, ppvResource);
 }
 
 inline void TranslateScarlettHeapProperties(
@@ -683,9 +1275,7 @@ inline void TranslateScarlettHeapProperties(
     }
 
     D3D12_HEAP_PROPERTIES snapshot{};
-    SIZE_T copied = 0;
-    if (!ReadProcessMemory(GetCurrentProcess(), requested, &snapshot, sizeof(snapshot), &copied) ||
-        copied != sizeof(snapshot)) {
+    if (!scarlett_format_policy_detail::ReadStructSafePolicy(requested, snapshot)) {
         return;
     }
 

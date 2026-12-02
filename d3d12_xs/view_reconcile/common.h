@@ -27,6 +27,8 @@ struct ScarlettViewReconcileResult {
     bool componentMappingSanitized = false;
     // The reconciled descriptor has the requested format and needs a typed twin.
     bool requiresCrossFormatSrvBacking = false;
+    // The reconciled descriptor uses Relaxed Format Casting directly on the source resource.
+    bool usesDirectCrossFormatCast = false;
 };
 
 namespace view_reconcile_detail {
@@ -59,52 +61,21 @@ inline constexpr UINT SanitizeShader4ComponentMapping(UINT mapping) noexcept
         : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 }
 
-inline __declspec(noinline) bool CopyBytesSafeSeh(void* dst, const void* src, SIZE_T bytes) noexcept
+inline bool CopyBytesSafeSeh(void* dst, const void* src, SIZE_T bytes) noexcept
 {
-    if (bytes == 0u) {
-        return true;
-    }
-    if (!dst || !src) {
-        return false;
-    }
-    const auto addr = reinterpret_cast<UINT_PTR>(src);
-    constexpr UINT_PTR kMinValidPtr = static_cast<UINT_PTR>(0x10000u);
-    constexpr UINT_PTR kMaxPtr = ~static_cast<UINT_PTR>(0);
-    if (addr < kMinValidPtr || bytes > kMaxPtr - addr) {
-        return false;
-    }
-    __try {
-        std::memcpy(dst, src, bytes);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return scarlett_format_policy_detail::CopyBytesSafeSehPolicy(dst, src, bytes);
 }
 
 template <typename T>
 inline bool ReadDescSafe(const T* src, T& out) noexcept
 {
-    static_assert(std::is_trivially_copyable_v<T>);
-    out = {};
-    if (!src) {
-        return false;
-    }
-    if (!CopyBytesSafeSeh(&out, src, sizeof(T))) {
-        out = {};
-        return false;
-    }
-    return true;
+    return scarlett_format_policy_detail::ReadStructSafePolicy(src, out);
 }
 
 inline bool QueryFormatSupport(ID3D12Device& device, DXGI_FORMAT fmt,
                                D3D12_FEATURE_DATA_FORMAT_SUPPORT& outSupport) noexcept
 {
-    if (fmt == DXGI_FORMAT_UNKNOWN) {
-        return false;
-    }
-    outSupport = {};
-    outSupport.Format = fmt;
-    return SUCCEEDED(device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &outSupport, sizeof(outSupport)));
+    return scarlett_format_policy_detail::QueryFormatSupport(device, fmt, outSupport);
 }
 
 inline bool SupportsRenderTarget(ID3D12Device& device, DXGI_FORMAT fmt) noexcept
@@ -138,9 +109,13 @@ inline bool SupportsTypedUavStore(ID3D12Device& device, DXGI_FORMAT fmt) noexcep
 
 inline void ResolveResourceAndOriginalFormat(ID3D12Resource* resource,
                                              ID3D12Resource*& outNative,
-                                             DXGI_FORMAT& inOutOriginalScarlettFormat) noexcept
+                                             DXGI_FORMAT& inOutOriginalScarlettFormat,
+                                             bool* outPackedHdrCastable = nullptr) noexcept
 {
     outNative = resource;
+    if (outPackedHdrCastable) {
+        *outPackedHdrCastable = false;
+    }
     if (!resource) {
         return;
     }
@@ -154,6 +129,13 @@ inline void ResolveResourceAndOriginalFormat(ID3D12Resource* resource,
         if (inOutOriginalScarlettFormat == DXGI_FORMAT_UNKNOWN) {
             inOutOriginalScarlettFormat = proxy->ScarlettDesc().Format;
         }
+        if (outPackedHdrCastable) {
+            *outPackedHdrCastable = proxy->IsPackedHdrCastable();
+        }
+        return;
+    }
+    if (outPackedHdrCastable) {
+        *outPackedHdrCastable = IsResourcePackedHdrCastable(resource);
     }
 }
 

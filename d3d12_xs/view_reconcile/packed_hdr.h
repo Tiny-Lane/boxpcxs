@@ -28,10 +28,12 @@ enum class PackedHdrSrvMode {
     BitCopy,
     ColorStandIn,
     Unsupported,
+    DirectCast,
 };
 
 [[nodiscard]] inline constexpr PackedHdrSrvMode ClassifyPackedHdrSrv(
-    DXGI_FORMAT nativeFormat, DXGI_FORMAT titleFormat, DXGI_FORMAT viewFormat) noexcept
+    DXGI_FORMAT nativeFormat, DXGI_FORMAT titleFormat, DXGI_FORMAT viewFormat,
+    bool supportsDirectCast = false) noexcept
 {
     constexpr DXGI_FORMAT rgb9e5 = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
     const bool nativeWord = nativeFormat == DXGI_FORMAT_R32_UINT ||
@@ -45,7 +47,7 @@ enum class PackedHdrSrvMode {
                 titleFormat != DXGI_FORMAT_R32_TYPELESS) {
                 return PackedHdrSrvMode::Unsupported;
             }
-            return PackedHdrSrvMode::BitCopy;
+            return supportsDirectCast ? PackedHdrSrvMode::DirectCast : PackedHdrSrvMode::BitCopy;
         }
         if (IsRgb9e5StandInResourceFormat(nativeFormat)) {
             return titleFormat == rgb9e5
@@ -55,13 +57,28 @@ enum class PackedHdrSrvMode {
     }
     if (viewFormat == DXGI_FORMAT_R32_UINT) {
         if (nativeFormat == rgb9e5) {
-            return PackedHdrSrvMode::BitCopy;
+            return supportsDirectCast ? PackedHdrSrvMode::DirectCast : PackedHdrSrvMode::BitCopy;
         }
         if (titleFormat == rgb9e5 && !nativeWord) {
             return PackedHdrSrvMode::Unsupported;
         }
     }
     return PackedHdrSrvMode::Default;
+}
+
+// Returns true for packed HDR format pairs that D3D12 permits in direct
+// texture-to-texture CopyTextureRegion without an intermediate staging buffer
+// (fallback path when Relaxed Format Casting is unavailable).
+[[nodiscard]] inline constexpr bool IsDirectTextureCopyPackedHdrPair(
+    DXGI_FORMAT srcFormat, DXGI_FORMAT dstFormat) noexcept
+{
+    const bool srcWord = srcFormat == DXGI_FORMAT_R32_UINT ||
+                         srcFormat == DXGI_FORMAT_R32_SINT;
+    const bool dstWord = dstFormat == DXGI_FORMAT_R32_UINT ||
+                         dstFormat == DXGI_FORMAT_R32_SINT;
+    const bool srcRgb9e5 = srcFormat == DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+    const bool dstRgb9e5 = dstFormat == DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+    return (srcWord && dstRgb9e5) || (srcRgb9e5 && dstWord);
 }
 
 [[nodiscard]] inline constexpr UINT MapRgb9e5StandInComponents(UINT mapping) noexcept

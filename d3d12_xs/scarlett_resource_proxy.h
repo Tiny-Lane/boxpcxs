@@ -1,5 +1,6 @@
 #pragma once
 
+#include "scarlett_resource_format_policy.h"
 #include "scarlett_resource_registry.h"
 #include "../common/scarlett_native_unwrap.h"
 
@@ -22,6 +23,7 @@ namespace scarlett_resource_detail {
 struct ReservedBackingRange {
     UINT_PTR begin = 0u;
     UINT_PTR end = 0u;
+    SIZE_T demandCommittedBytes = 0u;
 };
 
 // Tracks MEM_RESERVE-only texture VA ranges so GetGPUVirtualAddress() never eagerly
@@ -59,7 +61,7 @@ public:
                 ranges_.begin(), ranges_.end(), begin,
                 [](const ReservedBackingRange& r, UINT_PTR addr) noexcept { return r.begin < addr; });
             if (it == ranges_.end() || it->begin != begin) {
-                ranges_.insert(it, ReservedBackingRange{begin, end});
+                ranges_.insert(it, ReservedBackingRange{begin, end, 0u});
                 count_.store(ranges_.size(), std::memory_order_release);
             }
             ok = true;
@@ -70,22 +72,28 @@ public:
         return ok;
     }
 
-    void Unregister(void* base) noexcept
+    // Unregisters base and returns the cumulative bytes already demand-committed
+    // through the vectored handler so callers committing the full reservation
+    // do not double-count lazy backing bytes.
+    SIZE_T Unregister(void* base) noexcept
     {
         if (!base || !alive_.load(std::memory_order_acquire)) {
-            return;
+            return 0u;
         }
         const UINT_PTR begin = reinterpret_cast<UINT_PTR>(base);
+        SIZE_T demandCommitted = 0u;
         ScopedLockGuardDepth lockGuard;
         AcquireSRWLockExclusive(&lock_);
         auto it = std::lower_bound(
             ranges_.begin(), ranges_.end(), begin,
             [](const ReservedBackingRange& r, UINT_PTR addr) noexcept { return r.begin < addr; });
         if (it != ranges_.end() && it->begin == begin) {
+            demandCommitted = it->demandCommittedBytes;
             ranges_.erase(it);
             count_.store(ranges_.size(), std::memory_order_release);
         }
         ReleaseSRWLockExclusive(&lock_);
+        return demandCommitted;
     }
 
     static DemandCommitRegistry& Instance() noexcept
@@ -136,7 +144,27 @@ private:
         if (commitBytes > 0u &&
             VirtualAlloc(reinterpret_cast<void*>(chunkBegin), commitBytes,
                          MEM_COMMIT, PAGE_READWRITE) != nullptr) {
-            if (counter) {
+            // Track committed bytes on the range entry so a later full Map() commit
+            // accounts only the delta.
+            ScopedLockGuardDepth lockGuard;
+            AcquireSRWLockExclusive(&reg.lock_);
+            auto rit = std::upper_bound(
+                reg.ranges_.begin(), reg.ranges_.end(), faultAddr,
+                [](UINT_PTR addr, const ReservedBackingRange& r) noexcept { return addr < r.begin; });
+            if (rit != reg.ranges_.begin()) {
+                --rit;
+                if (faultAddr >= rit->begin && faultAddr < rit->end) {
+                    const SIZE_T maxRangeBytes = static_cast<SIZE_T>(rit->end - rit->begin);
+                    const SIZE_T remaining = (maxRangeBytes > rit->demandCommittedBytes)
+                        ? (maxRangeBytes - rit->demandCommittedBytes)
+                        : 0u;
+                    const SIZE_T delta = (std::min)(commitBytes, remaining);
+                    rit->demandCommittedBytes += delta;
+                    commitBytes = delta;
+                }
+            }
+            ReleaseSRWLockExclusive(&reg.lock_);
+            if (counter && commitBytes > 0u) {
                 counter->fetch_add(commitBytes, std::memory_order_relaxed);
             }
             return EXCEPTION_CONTINUE_EXECUTION;
@@ -196,6 +224,7 @@ struct ScarlettResourceLazySpec {
     bool hasPlannedClear = false;
     UINT64 estBytes = 0u;
     D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATE_COMMON;
+    bool plannedPackedHdrCastable = false;
     std::shared_ptr<ScarlettResourceAddressRegistry> registry;
 };
 
@@ -260,11 +289,8 @@ public:
         }
 
         D3D12_RESOURCE_DESC resolvedScarlettDesc{};
-        SIZE_T copied = 0;
         if (!scarlettDesc ||
-            !ReadProcessMemory(GetCurrentProcess(), scarlettDesc, &resolvedScarlettDesc,
-                               sizeof(resolvedScarlettDesc), &copied) ||
-            copied != sizeof(resolvedScarlettDesc)) {
+            !scarlett_format_policy_detail::ReadStructSafePolicy(scarlettDesc, resolvedScarlettDesc)) {
             resolvedScarlettDesc = native->GetDesc();
         }
 
@@ -318,11 +344,8 @@ public:
         }
 
         D3D12_RESOURCE_DESC resolvedScarlettDesc{};
-        SIZE_T copied = 0;
         if (!scarlettDesc ||
-            !ReadProcessMemory(GetCurrentProcess(), scarlettDesc, &resolvedScarlettDesc,
-                               sizeof(resolvedScarlettDesc), &copied) ||
-            copied != sizeof(resolvedScarlettDesc)) {
+            !scarlett_format_policy_detail::ReadStructSafePolicy(scarlettDesc, resolvedScarlettDesc)) {
             resolvedScarlettDesc = spec.nativeDesc;
         }
 
@@ -473,6 +496,28 @@ public:
         return nativeMaterialized_.load(std::memory_order_acquire);
     }
 
+    // Returns true when this resource (or its lazy materialization plan) supports
+    // direct Relaxed Format Casting between R32_UINT/R32_TYPELESS and R9G9B9E5_SHAREDEXP
+    // without forcing lazy GPU materialization.
+    [[nodiscard]] bool IsPackedHdrCastable() const noexcept
+    {
+        return packedHdrCastable_.load(std::memory_order_acquire);
+    }
+
+    // Queries packed-HDR castability on either a ScarlettResource proxy (without
+    // triggering lazy materialization) or a raw native ID3D12Resource*.
+    [[nodiscard]] static bool IsResourceOrProxyPackedHdrCastable(ID3D12Resource* resource) noexcept
+    {
+        if (!resource) {
+            return false;
+        }
+        auto proxy = AcquireFromResource(resource);
+        if (proxy) {
+            return proxy->IsPackedHdrCastable();
+        }
+        return IsResourcePackedHdrCastable(resource);
+    }
+
     [[nodiscard]] ID3D12Resource* NativeResourceIfMaterialized() const noexcept
     {
         return nativeMaterialized_.load(std::memory_order_acquire) ? native_.Get() : nullptr;
@@ -493,10 +538,12 @@ public:
             const HRESULT hr = lazySpec_.fn(ctx, *this, created, accountedBytes, isL1);
             if (SUCCEEDED(hr) && created) {
                 const D3D12_RESOURCE_DESC actualDesc = created->GetDesc();
+                const bool castable = IsResourcePackedHdrCastable(created.Get());
                 native_ = std::move(created);
                 accountedBytes_.store(accountedBytes, std::memory_order_release);
                 isAccountedL1_.store(isL1, std::memory_order_release);
                 lazyDeferredBytes_.store(0ull, std::memory_order_release);
+                packedHdrCastable_.store(castable, std::memory_order_release);
                 destroyHook_.accountedBytes = accountedBytes;
                 destroyHook_.isL1 = isL1;
                 destroyHook_.lazyDeferredBytes = 0ull;
@@ -704,8 +751,18 @@ public:
     HRESULT STDMETHODCALLTYPE Map(UINT subresource, const D3D12_RANGE* readRange, void** data) noexcept override
     {
         sMapCalls_.fetch_add(1, std::memory_order_relaxed);
-        if (!isDefaultHeap_ && IsMaterialized()) {
-            return native_->Map(subresource, readRange, data);
+        if (!isDefaultHeap_) {
+            if (IsMaterialized()) {
+                return native_->Map(subresource, readRange, data);
+            }
+            // If a lazy CPU-mappable resource has no writable title backing,
+            // materialize and map the native heap directly instead of allocating
+            // a detached shadow RAM buffer that would diverge after EnsureNative().
+            if (!IsRangeWritable(titleAddress_, mapBytes_)) {
+                if (ID3D12Resource* nat = EnsureNative()) {
+                    return nat->Map(subresource, readRange, data);
+                }
+            }
         }
         static_cast<void>(subresource);
         static_cast<void>(readRange);
@@ -880,6 +937,7 @@ private:
                      ScarlettResourceDestroyHook destroyHook) noexcept
         : native_(native),
           nativeMaterialized_(true),
+          packedHdrCastable_(IsResourcePackedHdrCastable(native)),
           plannedNativeDesc_(native->GetDesc()),
           titleAddress_(titleAddress),
           mapBytes_(backingBytes),
@@ -908,6 +966,7 @@ private:
                      ScarlettResourceDestroyHook destroyHook,
                      std::shared_ptr<ScarlettResourceLazyHandle> lazyHandle) noexcept
         : nativeMaterialized_(false),
+          packedHdrCastable_(spec.plannedPackedHdrCastable),
           desktopDevice_(spec.desktopDevice),
           plannedNativeDesc_(spec.nativeDesc),
           plannedHeap_(spec.plannedHeap),
@@ -1070,9 +1129,12 @@ private:
                 ReleaseSRWLockExclusive(&backingLock_);
                 return nullptr;
             }
-            scarlett_resource_detail::DemandCommitRegistry::Instance().Unregister(base);
+            const SIZE_T alreadyCommitted =
+                scarlett_resource_detail::DemandCommitRegistry::Instance().Unregister(base);
             ownedBackingCommitted_.store(true, std::memory_order_release);
-            sLazyBackingBytes_.fetch_add(bytes, std::memory_order_relaxed);
+            if (bytes > alreadyCommitted) {
+                sLazyBackingBytes_.fetch_add(bytes - alreadyCommitted, std::memory_order_relaxed);
+            }
         }
         ReleaseSRWLockExclusive(&backingLock_);
         return base;
@@ -1101,6 +1163,7 @@ private:
     std::atomic<ULONG> refs_{1};
     Microsoft::WRL::ComPtr<ID3D12Resource> native_;
     std::atomic<bool> nativeMaterialized_{false};
+    std::atomic<bool> packedHdrCastable_{false};
     mutable SRWLOCK nativeLock_ = SRWLOCK_INIT;
     Microsoft::WRL::ComPtr<ID3D12Device> desktopDevice_;
     D3D12_RESOURCE_DESC plannedNativeDesc_{};

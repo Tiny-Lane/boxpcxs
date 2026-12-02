@@ -204,7 +204,8 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
     };
 
     ID3D12Resource* unwrapped = nullptr;
-    ResolveResourceAndOriginalFormat(native, unwrapped, originalScarlettFormat);
+    bool packedHdrCastable = false;
+    ResolveResourceAndOriginalFormat(native, unwrapped, originalScarlettFormat, &packedHdrCastable);
 
     D3D12_SHADER_RESOURCE_VIEW_DESC snapshot{};
     bool hasInput = false;
@@ -464,10 +465,17 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
         ? MapDepthFormatToSrvFormat(rawReqTranslated)
         : DXGI_FORMAT_UNKNOWN;
     const DXGI_FORMAT logicalViewFmt = reqFmt == DXGI_FORMAT_UNKNOWN ? origTranslated : reqFmt;
-    const PackedHdrSrvMode hdrMode = ClassifyPackedHdrSrv(resFmt, origTranslated, logicalViewFmt);
+    const bool canDirectCastHdr = packedHdrCastable && CanCopyPackedHdrSrv(resDesc);
+    const PackedHdrSrvMode hdrMode =
+        ClassifyPackedHdrSrv(resFmt, origTranslated, logicalViewFmt, canDirectCastHdr);
 
     DXGI_FORMAT resolvedFmt = DXGI_FORMAT_UNKNOWN;
-    if (hdrMode == PackedHdrSrvMode::BitCopy || hdrMode == PackedHdrSrvMode::Unsupported) {
+    if (hdrMode == PackedHdrSrvMode::DirectCast) {
+        // Resource was created with Relaxed Format Casting naming both R32_UINT and
+        // R9G9B9E5_SHAREDEXP: bind directly on the source resource with zero alias twin.
+        resolvedFmt = logicalViewFmt;
+        diag.usesDirectCrossFormatCast = true;
+    } else if (hdrMode == PackedHdrSrvMode::BitCopy || hdrMode == PackedHdrSrvMode::Unsupported) {
         // Keep the shader-visible type even if the source cannot supply this view.
         resolvedFmt = logicalViewFmt;
         diag.requiresCrossFormatSrvBacking = hdrMode == PackedHdrSrvMode::BitCopy;
@@ -547,7 +555,8 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
          origTranslated == DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
     if (!hasInput) {
         if (!IsTypelessResourceFormat(resFmt) && !IsDepthStencilDxgiFormat(resFmt) &&
-            !forceE5AlphaOne && hdrMode != PackedHdrSrvMode::BitCopy &&
+            !forceE5AlphaOne && hdrMode != PackedHdrSrvMode::DirectCast &&
+            hdrMode != PackedHdrSrvMode::BitCopy &&
             hdrMode != PackedHdrSrvMode::Unsupported) {
             return finish(nullptr);
         }
