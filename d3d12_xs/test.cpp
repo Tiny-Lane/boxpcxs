@@ -2408,6 +2408,515 @@ bool TestScarlettDebugLayer(const LoadedExports& api, bool testStandardLists)
     return passed;
 }
 
+// Regression for DEMO-CLEAR-01: committed R8G8B8A8_UNORM RTV and D32_FLOAT DSV resources
+// created via ScarlettDevice::CreateCommittedResource must participate in the COMMON
+// clear-restore invariant so ClearRenderTargetView, ClearDepthStencilView, CopyTextureRegion,
+// Close, ExecuteCommandLists, and Reset succeed with 0 Debug Layer errors and exact readback.
+bool TestScarlettCommittedClearAndReadback(const LoadedExports& api)
+{
+    wchar_t sysDir[MAX_PATH]{};
+    const UINT sysLen = GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir));
+    constexpr wchar_t kD3d12Suffix[] = L"\\d3d12.dll";
+    if (sysLen == 0u || sysLen > ARRAYSIZE(sysDir) - ARRAYSIZE(kD3d12Suffix)) {
+        std::fputs("FAIL: GetSystemDirectoryW failed for committed clear test\n", stderr);
+        return false;
+    }
+    std::wmemcpy(sysDir + sysLen, kD3d12Suffix, ARRAYSIZE(kD3d12Suffix));
+    HMODULE d3d12Mod = LoadLibraryExW(sysDir, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!d3d12Mod) {
+        std::fputs("FAIL: could not load System32 d3d12.dll for committed clear test\n", stderr);
+        return false;
+    }
+    using PFN_GET_DEBUG = HRESULT (WINAPI*)(REFIID, void**);
+    const auto getDebug = std::bit_cast<PFN_GET_DEBUG>(GetProcAddress(d3d12Mod, "D3D12GetDebugInterface"));
+    ComPtr<ID3D12Debug> debugController;
+    if (!getDebug || FAILED(getDebug(IID_PPV_ARGS(debugController.GetAddressOf()))) || !debugController) {
+        FreeLibrary(d3d12Mod);
+        std::fputs("FAIL: D3D12GetDebugInterface unavailable for committed clear test\n", stderr);
+        return false;
+    }
+    debugController->EnableDebugLayer();
+
+    ComPtr<IDXGIAdapter1> warpAdapter;
+    if (!AcquireSystemWarpAdapter(warpAdapter)) {
+        debugController.Reset();
+        FreeLibrary(d3d12Mod);
+        std::fputs("FAIL: AcquireSystemWarpAdapter failed for committed clear test\n", stderr);
+        return false;
+    }
+
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = D3D12XBOX_SCARLETT_CREATE_VERSION;
+    params.ProcessDebugFlags = D3D12XBOX_PROCESS_DEBUG_FLAG_DEBUG;
+    params.GraphicsCommandQueueRingSizeBytes = 1024u * 1024u;
+    void* rawScarlettDev = nullptr;
+    const HRESULT createDevHr = api.createDevice(
+        warpAdapter.Get(), &params, __uuidof(ID3D12Device11), &rawScarlettDev);
+    if (FAILED(createDevHr) || !rawScarlettDev) {
+        debugController.Reset();
+        FreeLibrary(d3d12Mod);
+        std::fprintf(stderr, "FAIL: Scarlett WARP debug device creation failed for committed clear test (0x%08lX)\n",
+                     createDevHr);
+        return false;
+    }
+
+    using ReleaseFn = ULONG (STDMETHODCALLTYPE*)(void*);
+    using CreateQueueFn = HRESULT (STDMETHODCALLTYPE*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
+    using CreateAllocFn = HRESULT (STDMETHODCALLTYPE*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**);
+    using CreateDescHeapFn = HRESULT (STDMETHODCALLTYPE*)(
+        void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
+    using GetDescIncFn = UINT (STDMETHODCALLTYPE*)(void*, D3D12_DESCRIPTOR_HEAP_TYPE);
+    using CreateRtvFn = void (STDMETHODCALLTYPE*)(
+        void*, ID3D12Resource*, const D3D12_RENDER_TARGET_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
+    using CreateDsvFn = void (STDMETHODCALLTYPE*)(
+        void*, ID3D12Resource*, const D3D12_DEPTH_STENCIL_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
+    using CreateCommittedFn = HRESULT (STDMETHODCALLTYPE*)(
+        void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+        D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+    using CreateListXFn = HRESULT (STDMETHODCALLTYPE*)(
+        void*, const ScarlettCommandListDesc*, ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
+    using HeapCpuStartFn = SIZE_T (STDMETHODCALLTYPE*)(void*);
+    using CloseFn = HRESULT (STDMETHODCALLTYPE*)(void*);
+    using ResetListFn = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12CommandAllocator*, ID3D12PipelineState*);
+    using CopyTexFn = void (STDMETHODCALLTYPE*)(
+        void*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT,
+        const D3D12_TEXTURE_COPY_LOCATION*, const D3D12_BOX*);
+    using BarrierFn = void (STDMETHODCALLTYPE*)(void*, UINT, const D3D12_RESOURCE_BARRIER*);
+    using ClearDsvFn = void (STDMETHODCALLTYPE*)(
+        void*, SIZE_T, D3D12_CLEAR_FLAGS, float, UINT8, UINT, const D3D12_RECT*);
+    using ClearRtvFn = void (STDMETHODCALLTYPE*)(
+        void*, SIZE_T, const float*, UINT, const D3D12_RECT*);
+    using ExecListsFn = void (STDMETHODCALLTYPE*)(void*, UINT, ID3D12CommandList* const*);
+    using SignalFn = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64);
+
+    const FARPROC* devVt = *static_cast<const FARPROC* const*>(rawScarlettDev);
+    const auto devRelease = std::bit_cast<ReleaseFn>(devVt[2]);
+    const auto createQueue = std::bit_cast<CreateQueueFn>(devVt[0x40 / sizeof(FARPROC)]);
+    const auto createAlloc = std::bit_cast<CreateAllocFn>(devVt[0x48 / sizeof(FARPROC)]);
+    const auto createDescHeap = std::bit_cast<CreateDescHeapFn>(devVt[0x70 / sizeof(FARPROC)]);
+    const auto getDescInc = std::bit_cast<GetDescIncFn>(devVt[0x78 / sizeof(FARPROC)]);
+    const auto createRtv = std::bit_cast<CreateRtvFn>(devVt[0xA0 / sizeof(FARPROC)]);
+    const auto createDsv = std::bit_cast<CreateDsvFn>(devVt[0xA8 / sizeof(FARPROC)]);
+    const auto createCommitted = std::bit_cast<CreateCommittedFn>(devVt[0xD8 / sizeof(FARPROC)]);
+    const auto createListX = std::bit_cast<CreateListXFn>(devVt[0x248 / sizeof(FARPROC)]);
+
+    bool passed = false;
+    do {
+        ComPtr<ID3D12CommandAllocator> alloc;
+        if (FAILED(createAlloc(rawScarlettDev, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                               IID_PPV_ARGS(alloc.GetAddressOf()))) || !alloc) {
+            std::fputs("FAIL: CreateCommandAllocator failed in committed clear test\n", stderr);
+            break;
+        }
+
+        ComPtr<ID3D12Device> desktopDev;
+        ComPtr<ID3D12InfoQueue> infoQueue;
+        if (FAILED(alloc->GetDevice(IID_PPV_ARGS(desktopDev.GetAddressOf()))) || !desktopDev ||
+            FAILED(desktopDev.As(&infoQueue)) || !infoQueue) {
+            std::fputs("FAIL: could not acquire ID3D12InfoQueue in committed clear test\n", stderr);
+            break;
+        }
+        infoQueue->ClearStoredMessages();
+
+        const D3D12_COMMAND_QUEUE_DESC qDesc{};
+        ComPtr<IUnknown> queueUnk;
+        if (FAILED(createQueue(rawScarlettDev, &qDesc, __uuidof(ID3D12CommandQueue),
+                               reinterpret_cast<void**>(queueUnk.GetAddressOf()))) || !queueUnk) {
+            std::fputs("FAIL: CreateCommandQueue failed in committed clear test\n", stderr);
+            break;
+        }
+        const FARPROC* qVt = *reinterpret_cast<const FARPROC* const*>(queueUnk.Get());
+        const auto execLists = std::bit_cast<ExecListsFn>(qVt[0x50 / sizeof(FARPROC)]);
+        const auto signalQ = std::bit_cast<SignalFn>(qVt[0x80 / sizeof(FARPROC)]);
+
+        const D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{
+            D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+        const D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc{
+            D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+        ComPtr<IUnknown> rtvHeapUnk;
+        ComPtr<IUnknown> dsvHeapUnk;
+        if (FAILED(createDescHeap(rawScarlettDev, &rtvHeapDesc, __uuidof(ID3D12DescriptorHeap),
+                                  reinterpret_cast<void**>(rtvHeapUnk.GetAddressOf()))) || !rtvHeapUnk ||
+            FAILED(createDescHeap(rawScarlettDev, &dsvHeapDesc, __uuidof(ID3D12DescriptorHeap),
+                                  reinterpret_cast<void**>(dsvHeapUnk.GetAddressOf()))) || !dsvHeapUnk) {
+            std::fputs("FAIL: CreateDescriptorHeap(RTV/DSV) failed in committed clear test\n", stderr);
+            break;
+        }
+        const FARPROC* rtvHeapVt = *reinterpret_cast<const FARPROC* const*>(rtvHeapUnk.Get());
+        const FARPROC* dsvHeapVt = *reinterpret_cast<const FARPROC* const*>(dsvHeapUnk.Get());
+        const SIZE_T rtvStart = std::bit_cast<HeapCpuStartFn>(rtvHeapVt[9])(rtvHeapUnk.Get());
+        const SIZE_T dsvStart = std::bit_cast<HeapCpuStartFn>(dsvHeapVt[9])(dsvHeapUnk.Get());
+        const UINT rtvStride = getDescInc(rawScarlettDev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        const UINT dsvStride = getDescInc(rawScarlettDev, D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+        if (rtvStart == 0u || dsvStart == 0u || rtvStride == 0u || dsvStride == 0u) {
+            std::fputs("FAIL: RTV/DSV descriptor heap handles invalid in committed clear test\n", stderr);
+            break;
+        }
+
+        constexpr UINT kTexSize = 16u;
+        D3D12_HEAP_PROPERTIES defHeap{};
+        defHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        defHeap.CreationNodeMask = 1u;
+        defHeap.VisibleNodeMask = 1u;
+
+        D3D12_RESOURCE_DESC rtDesc{};
+        rtDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rtDesc.Width = kTexSize;
+        rtDesc.Height = kTexSize;
+        rtDesc.DepthOrArraySize = 1u;
+        rtDesc.MipLevels = 1u;
+        rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        rtDesc.SampleDesc = {1u, 0u};
+        rtDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+        constexpr uint8_t kClear1Rgba[4]{0x33u, 0x66u, 0xCCu, 0xFFu};
+        constexpr float kClear1Color[4]{
+            static_cast<float>(kClear1Rgba[0]) / 255.0f,
+            static_cast<float>(kClear1Rgba[1]) / 255.0f,
+            static_cast<float>(kClear1Rgba[2]) / 255.0f,
+            static_cast<float>(kClear1Rgba[3]) / 255.0f};
+        D3D12_CLEAR_VALUE rtClearVal{};
+        rtClearVal.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        std::memcpy(rtClearVal.Color, kClear1Color, sizeof(kClear1Color));
+
+        D3D12_RESOURCE_DESC dsDesc = rtDesc;
+        dsDesc.Format = DXGI_FORMAT_D32_FLOAT;
+        dsDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+
+        D3D12_CLEAR_VALUE dsClearVal{};
+        dsClearVal.Format = DXGI_FORMAT_D32_FLOAT;
+        dsClearVal.DepthStencil = {0.75f, 0u};
+
+        ComPtr<ID3D12Resource> rtTex;
+        ComPtr<ID3D12Resource> rtNullDescTex;
+        ComPtr<ID3D12Resource> dsTex;
+        if (FAILED(createCommitted(rawScarlettDev, &defHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+                                   D3D12_RESOURCE_STATE_RENDER_TARGET, &rtClearVal,
+                                   IID_PPV_ARGS(rtTex.GetAddressOf()))) || !rtTex ||
+            FAILED(createCommitted(rawScarlettDev, &defHeap, D3D12_HEAP_FLAG_NONE, &rtDesc,
+                                   D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                   IID_PPV_ARGS(rtNullDescTex.GetAddressOf()))) || !rtNullDescTex ||
+            FAILED(createCommitted(rawScarlettDev, &defHeap, D3D12_HEAP_FLAG_NONE, &dsDesc,
+                                   D3D12_RESOURCE_STATE_DEPTH_WRITE, &dsClearVal,
+                                   IID_PPV_ARGS(dsTex.GetAddressOf()))) || !dsTex) {
+            std::fputs("FAIL: CreateCommittedResource(RTV/DSV) failed in committed clear test\n", stderr);
+            break;
+        }
+
+        D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
+        rtvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+        dsvDesc.Format = DXGI_FORMAT_D32_FLOAT;
+        dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        const SIZE_T rtv0 = rtvStart;
+        const SIZE_T rtv1 = rtvStart + rtvStride;
+        const SIZE_T dsv0 = dsvStart;
+        const SIZE_T dsv1 = dsvStart + dsvStride;
+        createRtv(rawScarlettDev, rtTex.Get(), &rtvDesc, {rtv0});
+        createRtv(rawScarlettDev, rtNullDescTex.Get(), nullptr, {rtv1});
+        createDsv(rawScarlettDev, dsTex.Get(), &dsvDesc, {dsv0});
+        createDsv(rawScarlettDev, dsTex.Get(), nullptr, {dsv1});
+
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT colorFootprint{};
+        UINT colorRows = 0u;
+        UINT64 colorRowBytes = 0ull;
+        UINT64 colorTotalBytes = 0ull;
+        desktopDev->GetCopyableFootprints(
+            &rtDesc, 0u, 1u, 0ull, &colorFootprint, &colorRows, &colorRowBytes, &colorTotalBytes);
+
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT depthFootprint{};
+        UINT depthRows = 0u;
+        UINT64 depthRowBytes = 0ull;
+        UINT64 depthTotalBytes = 0ull;
+        desktopDev->GetCopyableFootprints(
+            &dsDesc, 0u, 1u, 0ull, &depthFootprint, &depthRows, &depthRowBytes, &depthTotalBytes);
+        if (colorTotalBytes == 0ull || depthTotalBytes == 0ull) {
+            std::fputs("FAIL: GetCopyableFootprints returned 0 in committed clear test\n", stderr);
+            break;
+        }
+
+        D3D12_HEAP_PROPERTIES rbHeap{};
+        rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
+        rbHeap.CreationNodeMask = 1u;
+        rbHeap.VisibleNodeMask = 1u;
+        auto makeReadbackBuf = [&](UINT64 bytes, ComPtr<ID3D12Resource>& outBuf) -> bool {
+            D3D12_RESOURCE_DESC bd{};
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            bd.Width = bytes;
+            bd.Height = 1u;
+            bd.DepthOrArraySize = 1u;
+            bd.MipLevels = 1u;
+            bd.Format = DXGI_FORMAT_UNKNOWN;
+            bd.SampleDesc = {1u, 0u};
+            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            return SUCCEEDED(createCommitted(rawScarlettDev, &rbHeap, D3D12_HEAP_FLAG_NONE, &bd,
+                                             D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                             IID_PPV_ARGS(outBuf.GetAddressOf()))) && outBuf != nullptr;
+        };
+        ComPtr<ID3D12Resource> rbColor0;
+        ComPtr<ID3D12Resource> rbColor1;
+        ComPtr<ID3D12Resource> rbDepth;
+        if (!makeReadbackBuf(colorTotalBytes, rbColor0) ||
+            !makeReadbackBuf(colorTotalBytes, rbColor1) ||
+            !makeReadbackBuf(depthTotalBytes, rbDepth)) {
+            std::fputs("FAIL: failed to create readback buffers in committed clear test\n", stderr);
+            break;
+        }
+
+        const ScarlettCommandListDesc listDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 6u, 1u, 0u};
+        void* rawList = nullptr;
+        if (FAILED(createListX(rawScarlettDev, &listDesc, alloc.Get(), nullptr,
+                               __uuidof(ID3D12GraphicsCommandList), &rawList)) || !rawList) {
+            std::fputs("FAIL: CreateCommandListX failed in committed clear test\n", stderr);
+            break;
+        }
+        const FARPROC* clVt = *static_cast<const FARPROC* const*>(rawList);
+        const auto clRelease = std::bit_cast<ReleaseFn>(clVt[2]);
+        const auto clClose = std::bit_cast<CloseFn>(clVt[0x48 / sizeof(FARPROC)]);
+        const auto clReset = std::bit_cast<ResetListFn>(clVt[0x50 / sizeof(FARPROC)]);
+        const auto clCopyTex = std::bit_cast<CopyTexFn>(clVt[0x80 / sizeof(FARPROC)]);
+        const auto clBarrier = std::bit_cast<BarrierFn>(clVt[0xD0 / sizeof(FARPROC)]);
+        const auto clClearDsv = std::bit_cast<ClearDsvFn>(clVt[0x198 / sizeof(FARPROC)]);
+        const auto clClearRtv = std::bit_cast<ClearRtvFn>(clVt[0x1A0 / sizeof(FARPROC)]);
+
+        ComPtr<ID3D12Fence> fence;
+        HANDLE fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!fenceEvent ||
+            FAILED(desktopDev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())))) {
+            if (fenceEvent) {
+                CloseHandle(fenceEvent);
+            }
+            clRelease(rawList);
+            std::fputs("FAIL: failed to create fence/event in committed clear test\n", stderr);
+            break;
+        }
+
+        auto executeAndWait = [&](UINT64 fenceVal) -> bool {
+            ID3D12CommandList* batch[1]{static_cast<ID3D12CommandList*>(rawList)};
+            execLists(queueUnk.Get(), 1u, batch);
+            return SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), fenceVal)) &&
+                   SUCCEEDED(fence->SetEventOnCompletion(fenceVal, fenceEvent)) &&
+                   WaitForSingleObject(fenceEvent, 10000u) == WAIT_OBJECT_0;
+        };
+
+        auto verifyRgba8Readback = [&](ID3D12Resource* rb, const uint8_t expected[4], const char* tag) -> bool {
+            void* mapped = nullptr;
+            const D3D12_RANGE readRange{0u, static_cast<SIZE_T>(colorTotalBytes)};
+            const D3D12_RANGE emptyWrite{0u, 0u};
+            if (FAILED(rb->Map(0u, &readRange, &mapped)) || !mapped) {
+                std::fprintf(stderr, "FAIL: Map(%s) failed in committed clear test\n", tag);
+                return false;
+            }
+            const auto* bytes = static_cast<const uint8_t*>(mapped);
+            bool ok = true;
+            for (UINT y = 0u; y < kTexSize && ok; ++y) {
+                for (UINT x = 0u; x < kTexSize; ++x) {
+                    const uint8_t* px = bytes + static_cast<SIZE_T>(y) * colorFootprint.Footprint.RowPitch +
+                                        static_cast<SIZE_T>(x) * 4u;
+                    if (px[0] != expected[0] || px[1] != expected[1] ||
+                        px[2] != expected[2] || px[3] != expected[3]) {
+                        std::fprintf(stderr,
+                                     "FAIL: %s pixel (%u,%u) mismatch got=(%u,%u,%u,%u) exp=(%u,%u,%u,%u)\n",
+                                     tag, x, y, px[0], px[1], px[2], px[3],
+                                     expected[0], expected[1], expected[2], expected[3]);
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            rb->Unmap(0u, &emptyWrite);
+            return ok;
+        };
+
+        auto verifyDepth32Readback = [&](ID3D12Resource* rb, float expectedDepth, const char* tag) -> bool {
+            void* mapped = nullptr;
+            const D3D12_RANGE readRange{0u, static_cast<SIZE_T>(depthTotalBytes)};
+            const D3D12_RANGE emptyWrite{0u, 0u};
+            if (FAILED(rb->Map(0u, &readRange, &mapped)) || !mapped) {
+                std::fprintf(stderr, "FAIL: Map(%s) failed in committed clear test\n", tag);
+                return false;
+            }
+            const auto* bytes = static_cast<const uint8_t*>(mapped);
+            bool ok = true;
+            for (UINT y = 0u; y < kTexSize && ok; ++y) {
+                for (UINT x = 0u; x < kTexSize; ++x) {
+                    float actualDepth = 0.0f;
+                    std::memcpy(&actualDepth,
+                                bytes + static_cast<SIZE_T>(y) * depthFootprint.Footprint.RowPitch +
+                                    static_cast<SIZE_T>(x) * sizeof(float),
+                                sizeof(float));
+                    if (actualDepth != expectedDepth) {
+                        std::fprintf(stderr, "FAIL: %s depth (%u,%u) mismatch got=%.6f exp=%.6f\n",
+                                     tag, x, y, actualDepth, expectedDepth);
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            rb->Unmap(0u, &emptyWrite);
+            return ok;
+        };
+
+        // Frame 1: explicit title transitions + ClearRenderTargetView + ClearDepthStencilView + CopyTextureRegion.
+        constexpr uint8_t kClearNullRgba[4]{0x12u, 0x34u, 0x56u, 0xFFu};
+        constexpr float kClearNullColor[4]{
+            static_cast<float>(kClearNullRgba[0]) / 255.0f,
+            static_cast<float>(kClearNullRgba[1]) / 255.0f,
+            static_cast<float>(kClearNullRgba[2]) / 255.0f,
+            static_cast<float>(kClearNullRgba[3]) / 255.0f};
+        D3D12_RESOURCE_BARRIER toWrite[2]{};
+        toWrite[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toWrite[0].Transition = {
+            rtTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET};
+        toWrite[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toWrite[1].Transition = {
+            dsTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_DEPTH_WRITE};
+        clBarrier(rawList, 2u, toWrite);
+        clClearRtv(rawList, rtv0, kClear1Color, 0u, nullptr);
+        clClearRtv(rawList, rtv1, kClearNullColor, 0u, nullptr);
+        clClearDsv(rawList, dsv0, D3D12_CLEAR_FLAG_DEPTH, 0.75f, 0u, 0u, nullptr);
+
+        D3D12_RESOURCE_BARRIER toCopy[2]{};
+        toCopy[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toCopy[0].Transition = {
+            rtTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        toCopy[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toCopy[1].Transition = {
+            dsTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        clBarrier(rawList, 2u, toCopy);
+
+        auto copySub0ToBuf = [&](ID3D12Resource* dstBuf, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp,
+                                 ID3D12Resource* srcTex) {
+            D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+            dstLoc.pResource = dstBuf;
+            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dstLoc.PlacedFootprint = fp;
+            D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+            srcLoc.pResource = srcTex;
+            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            srcLoc.SubresourceIndex = 0u;
+            clCopyTex(rawList, &dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+        };
+        copySub0ToBuf(rbColor0.Get(), colorFootprint, rtTex.Get());
+        copySub0ToBuf(rbColor1.Get(), colorFootprint, rtNullDescTex.Get());
+        copySub0ToBuf(rbDepth.Get(), depthFootprint, dsTex.Get());
+
+        D3D12_RESOURCE_BARRIER toCommon[2]{};
+        toCommon[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toCommon[0].Transition = {
+            rtTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON};
+        toCommon[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toCommon[1].Transition = {
+            dsTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON};
+        clBarrier(rawList, 2u, toCommon);
+
+        const HRESULT close1Hr = clClose(rawList);
+        if (close1Hr != S_OK) {
+            std::fprintf(stderr, "FAIL: committed RTV/DSV Frame 1 Close returned 0x%08lX (expected S_OK)\n",
+                         close1Hr);
+            CloseHandle(fenceEvent);
+            clRelease(rawList);
+            break;
+        }
+        bool runOk = executeAndWait(1ull) &&
+            verifyRgba8Readback(rbColor0.Get(), kClear1Rgba, "frame1-rtv0") &&
+            verifyRgba8Readback(rbColor1.Get(), kClearNullRgba, "frame1-rtv1-nulldesc") &&
+            verifyDepth32Readback(rbDepth.Get(), 0.75f, "frame1-dsv0");
+
+        // Frame 2: reset and clear again without manual barriers to prove COMMON resting invariant.
+        if (runOk) {
+            constexpr uint8_t kClear2Rgba[4]{0xAAu, 0x55u, 0x11u, 0xFFu};
+            constexpr float kClear2Color[4]{
+                static_cast<float>(kClear2Rgba[0]) / 255.0f,
+                static_cast<float>(kClear2Rgba[1]) / 255.0f,
+                static_cast<float>(kClear2Rgba[2]) / 255.0f,
+                static_cast<float>(kClear2Rgba[3]) / 255.0f};
+            const HRESULT resetAllocHr = alloc->Reset();
+            const HRESULT resetListHr = SUCCEEDED(resetAllocHr) ? clReset(rawList, alloc.Get(), nullptr) : resetAllocHr;
+            if (FAILED(resetListHr)) {
+                std::fprintf(stderr, "FAIL: committed clear test Frame 2 Reset failed (0x%08lX)\n", resetListHr);
+                runOk = false;
+            } else {
+                clClearRtv(rawList, rtv0, kClear2Color, 0u, nullptr);
+                clClearDsv(rawList, dsv1, D3D12_CLEAR_FLAG_DEPTH, 0.25f, 0u, 0u, nullptr);
+                copySub0ToBuf(rbColor0.Get(), colorFootprint, rtTex.Get());
+                copySub0ToBuf(rbDepth.Get(), depthFootprint, dsTex.Get());
+                const HRESULT close2Hr = clClose(rawList);
+                if (close2Hr != S_OK) {
+                    std::fprintf(stderr, "FAIL: committed RTV/DSV Frame 2 Close returned 0x%08lX (expected S_OK)\n",
+                                 close2Hr);
+                    runOk = false;
+                } else {
+                    runOk = executeAndWait(2ull) &&
+                        verifyRgba8Readback(rbColor0.Get(), kClear2Rgba, "frame2-rtv0") &&
+                        verifyDepth32Readback(rbDepth.Get(), 0.25f, "frame2-dsv1-nulldesc");
+                }
+            }
+        }
+
+        CloseHandle(fenceEvent);
+        clRelease(rawList);
+
+        // Release committed RT/DS wrappers while descriptor heaps remain alive to verify
+        // ScarlettResource destroy hooks purge descriptor ClearMetadata without leaking.
+        const ULONG rtRem = rtTex.Reset();
+        const ULONG rtNullRem = rtNullDescTex.Reset();
+        const ULONG dsRem = dsTex.Reset();
+        if (rtRem != 0u || rtNullRem != 0u || dsRem != 0u) {
+            std::fprintf(stderr, "FAIL: committed RT/DS leaked on release (rt=%lu rtNull=%lu ds=%lu)\n",
+                         rtRem, rtNullRem, dsRem);
+            runOk = false;
+        }
+
+        UINT errorCount = 0u;
+        const UINT64 numMsgs = infoQueue->GetNumStoredMessages();
+        for (UINT64 i = 0ull; i < numMsgs; ++i) {
+            SIZE_T msgLen = 0u;
+            if (FAILED(infoQueue->GetMessage(i, nullptr, &msgLen)) || msgLen == 0u) {
+                continue;
+            }
+            std::vector<uint8_t> msgBuf(msgLen);
+            auto* msg = reinterpret_cast<D3D12_MESSAGE*>(msgBuf.data());
+            if (FAILED(infoQueue->GetMessage(i, msg, &msgLen))) {
+                continue;
+            }
+            if (msg->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION ||
+                msg->Severity == D3D12_MESSAGE_SEVERITY_ERROR) {
+                ++errorCount;
+                std::fprintf(stderr, "D3D12_ERROR(committed-clear) id=%d: %s\n",
+                             static_cast<int>(msg->ID),
+                             msg->pDescription ? msg->pDescription : "(null)");
+            }
+        }
+        if (errorCount != 0u) {
+            std::fprintf(stderr, "FAIL: D3D12 Debug Layer reported %u error(s) in committed clear test\n",
+                         errorCount);
+            break;
+        }
+        passed = runOk;
+    } while (false);
+
+    const ULONG devRem = devRelease(rawScarlettDev);
+    debugController.Reset();
+    FreeLibrary(d3d12Mod);
+    if (devRem != 0u) {
+        std::fprintf(stderr, "FAIL: committed clear test Scarlett device leaked (refcount=%lu)\n", devRem);
+        return false;
+    }
+    if (passed) {
+        std::puts("PASS: Scarlett committed R8G8B8A8_UNORM RTV + D32_FLOAT DSV Clear/Copy/Close/Reset passed with 0 D3D12 Debug Layer errors and exact color/depth readback");
+    }
+    return passed;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -2464,6 +2973,10 @@ int main(int argc, char** argv)
 
     if (passed) {
         passed = TestScarlettDebugLayer(api, true);
+    }
+
+    if (passed) {
+        passed = TestScarlettCommittedClearAndReadback(api);
     }
 
     sanitizedRootSigBlob.Reset();

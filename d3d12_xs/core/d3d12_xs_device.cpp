@@ -1554,6 +1554,102 @@ inline void PrepareDesktopResourceDescAndClear(
     }
 }
 
+inline bool HeapTypeAllowsManagedAttachment(D3D12_HEAP_TYPE heapType) noexcept
+{
+    return heapType != D3D12_HEAP_TYPE_UPLOAD &&
+           heapType != D3D12_HEAP_TYPE_GPU_UPLOAD &&
+           heapType != D3D12_HEAP_TYPE_READBACK;
+}
+
+inline bool IsManagedAttachmentDesc(
+    bool heapAllowsImplicitUav,
+    const D3D12_RESOURCE_DESC* effectiveDesc) noexcept
+{
+    return heapAllowsImplicitUav && effectiveDesc != nullptr &&
+           effectiveDesc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+           (effectiveDesc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+}
+
+// Apply COMMON clear-restore tagging and ScarlettResource wrapping for newly created
+// committed and placed resources so RTV/DSV clears, typeless view reconciliation,
+// and destruction-time cache purging behave identically across both paths.
+inline void FinalizeCreatedDesktopResource(
+    ScarlettDevice* self,
+    const D3D12_RESOURCE_DESC* pRequestedDesc,
+    bool managedAttachment,
+    bool accountVram,
+    REFIID riid,
+    void** ppvResource) noexcept
+{
+    if (!self || !ppvResource || !*ppvResource) {
+        return;
+    }
+    ComPtr<ID3D12Resource> nativeRes;
+    if (FAILED(static_cast<IUnknown*>(*ppvResource)->QueryInterface(
+            IID_PPV_ARGS(nativeRes.GetAddressOf()))) || !nativeRes) {
+        return;
+    }
+    const D3D12_RESOURCE_DESC nativeDesc = nativeRes->GetDesc();
+    if (managedAttachment) {
+        MarkScarlettClearResource(nativeRes.Get());
+    }
+    const D3D12_RESOURCE_DESC& requestedDesc = pRequestedDesc ? *pRequestedDesc : nativeDesc;
+    const UINT64 backingBytes = ScarlettDevice::ComputeMockBackingBytes(
+        *self->desktop.Get(), requestedDesc, nativeDesc);
+    D3D12_HEAP_PROPERTIES nativeHeap{};
+    bool isDefaultHeap = true;
+    const bool hasNativeHeap = SUCCEEDED(nativeRes->GetHeapProperties(&nativeHeap, nullptr));
+    if (hasNativeHeap) {
+        if (nativeHeap.Type == D3D12_HEAP_TYPE_UPLOAD ||
+            nativeHeap.Type == D3D12_HEAP_TYPE_GPU_UPLOAD ||
+            nativeHeap.Type == D3D12_HEAP_TYPE_READBACK ||
+            (nativeHeap.Type == D3D12_HEAP_TYPE_CUSTOM &&
+             nativeHeap.CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE)) {
+            isDefaultHeap = false;
+        }
+    }
+    UINT64 accountedBytes = 0ull;
+    bool placedInL1 = false;
+    if (accountVram) {
+        if (nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            accountedBytes = nativeDesc.Width;
+        } else {
+            const auto allocInfo = self->desktop->GetResourceAllocationInfo(0u, 1u, &nativeDesc);
+            accountedBytes = (allocInfo.SizeInBytes != 0ull && allocInfo.SizeInBytes != UINT64_MAX)
+                ? allocInfo.SizeInBytes
+                : backingBytes;
+        }
+        if (hasNativeHeap) {
+            placedInL1 =
+                nativeHeap.Type == D3D12_HEAP_TYPE_DEFAULT ||
+                nativeHeap.Type == D3D12_HEAP_TYPE_GPU_UPLOAD ||
+                (nativeHeap.Type == D3D12_HEAP_TYPE_CUSTOM &&
+                 nativeHeap.MemoryPoolPreference == D3D12_MEMORY_POOL_L1);
+        }
+    }
+    pc_compat::ScarlettResourceDestroyHook destroyHook{};
+    if (self->lifecycleState) {
+        // Placed resources alias memory already owned by pHeap (accountVram == false ->
+        // 0 accountedBytes), while committed resources account their own allocation.
+        destroyHook = pc_compat::ScarlettResourceDestroyHook{
+            &ScarlettDevice::OnScarlettResourceDestroyed, self->lifecycleState, nullptr,
+            accountedBytes, placedInL1};
+    }
+    void* wrapped = nullptr;
+    bool wasWrapped = false;
+    if (SUCCEEDED(ScarlettDevice::WrapScarlettResource(
+            self, nativeRes.Get(), nullptr, backingBytes, riid, &wrapped,
+            &requestedDesc, isDefaultHeap, std::move(destroyHook), &wasWrapped)) &&
+        wrapped) {
+        if (accountVram && wasWrapped && self->vramBudget) {
+            self->vramBudget->RecordUmaAlloc(accountedBytes, placedInL1);
+        }
+        static_cast<IUnknown*>(*ppvResource)->Release();
+        *ppvResource = wrapped;
+    }
+}
+
 HRESULT STDMETHODCALLTYPE CreateCommittedResourceWithClear(
     ScarlettDevice* self,
     const D3D12_HEAP_PROPERTIES* pHeapProperties,
@@ -1571,17 +1667,19 @@ HRESULT STDMETHODCALLTYPE CreateCommittedResourceWithClear(
     const D3D12_CLEAR_VALUE* effectiveClear = pOptimizedClearValue;
     bool synthesized = false;
     const bool heapAllowsImplicitUav =
-        pHeapProperties != nullptr &&
-        pHeapProperties->Type != D3D12_HEAP_TYPE_UPLOAD &&
-        pHeapProperties->Type != D3D12_HEAP_TYPE_READBACK;
+        pHeapProperties != nullptr && HeapTypeAllowsManagedAttachment(pHeapProperties->Type);
     bool addedImplicitUav = false;
     PrepareDesktopResourceDescAndClear(
         *self->desktop.Get(), pDesc, pOptimizedClearValue,
         sanitizedDesc, effectiveDesc, synthClear, effectiveClear, synthesized,
         heapAllowsImplicitUav, &addedImplicitUav);
     const D3D12_HEAP_FLAGS sanitizedHeapFlags = pc_compat::SanitizeScarlettHeapFlags(HeapFlags);
-    const D3D12_RESOURCE_STATES sanitizedInitialState =
-        pc_compat::SanitizeScarlettInitialResourceState(InitialResourceState);
+    const bool managedAttachment = IsManagedAttachmentDesc(heapAllowsImplicitUav, effectiveDesc);
+    // Managed RT/DS attachments always start in COMMON and carry the restore-common tag
+    // so ClearRenderTargetView/ClearDepthStencilView and CommandListTextureStates stay coherent.
+    const D3D12_RESOURCE_STATES sanitizedInitialState = managedAttachment
+        ? D3D12_RESOURCE_STATE_COMMON
+        : pc_compat::SanitizeScarlettInitialResourceState(InitialResourceState);
     HRESULT hr = self->desktop->CreateCommittedResource(
         pHeapProperties, sanitizedHeapFlags, effectiveDesc, sanitizedInitialState, effectiveClear, riidResource, ppvResource);
     bool retriedOom = false;
@@ -1617,6 +1715,10 @@ HRESULT STDMETHODCALLTYPE CreateCommittedResourceWithClear(
             hr = self->desktop->CreateCommittedResource(
                 pHeapProperties, sanitizedHeapFlags, effectiveDesc, sanitizedInitialState, nullptr, riidResource, ppvResource);
         }
+    }
+    if (SUCCEEDED(hr) && ppvResource && *ppvResource) {
+        FinalizeCreatedDesktopResource(
+            self, pDesc, managedAttachment, /*accountVram=*/true, riidResource, ppvResource);
     }
     device_detail::MaybeLogDeviceFatalFailure(self, "CreateCommittedResource", hr, callerAddr, retriedOom);
     return hr;
@@ -1693,20 +1795,14 @@ HRESULT STDMETHODCALLTYPE CreatePlacedResourceWithClear(
     bool heapAllowsImplicitUav = false;
     if (pHeap != nullptr) {
         const D3D12_HEAP_DESC heapDesc = pHeap->GetDesc();
-        heapAllowsImplicitUav =
-            heapDesc.Properties.Type != D3D12_HEAP_TYPE_UPLOAD &&
-            heapDesc.Properties.Type != D3D12_HEAP_TYPE_GPU_UPLOAD &&
-            heapDesc.Properties.Type != D3D12_HEAP_TYPE_READBACK;
+        heapAllowsImplicitUav = HeapTypeAllowsManagedAttachment(heapDesc.Properties.Type);
     }
     bool addedImplicitUav = false;
     PrepareDesktopResourceDescAndClear(
         *self->desktop.Get(), pDesc, pOptimizedClearValue,
         sanitizedDesc, effectiveDesc, synthClear, effectiveClear, synthesized,
         heapAllowsImplicitUav, &addedImplicitUav);
-    const bool managedAttachment = heapAllowsImplicitUav && effectiveDesc &&
-        effectiveDesc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
-        (effectiveDesc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
-                                 D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+    const bool managedAttachment = IsManagedAttachmentDesc(heapAllowsImplicitUav, effectiveDesc);
     const D3D12_RESOURCE_STATES sanitizedInitialState = managedAttachment
         ? D3D12_RESOURCE_STATE_COMMON
         : pc_compat::SanitizeScarlettInitialResourceState(InitialState);
@@ -1747,43 +1843,8 @@ HRESULT STDMETHODCALLTYPE CreatePlacedResourceWithClear(
         }
     }
     if (SUCCEEDED(hr) && ppvResource && *ppvResource) {
-        ComPtr<ID3D12Resource> nativeRes;
-        if (SUCCEEDED(static_cast<IUnknown*>(*ppvResource)->QueryInterface(
-                IID_PPV_ARGS(nativeRes.GetAddressOf()))) && nativeRes) {
-            const D3D12_RESOURCE_DESC nativeDesc = nativeRes->GetDesc();
-            if (managedAttachment) {
-                MarkScarlettClearResource(nativeRes.Get());
-            }
-            const D3D12_RESOURCE_DESC& requestedDesc = pDesc ? *pDesc : nativeDesc;
-            const UINT64 backingBytes = ScarlettDevice::ComputeMockBackingBytes(
-                *self->desktop.Get(), requestedDesc, nativeDesc);
-            D3D12_HEAP_PROPERTIES nativeHeap{};
-            bool isDefaultHeap = true;
-            if (SUCCEEDED(nativeRes->GetHeapProperties(&nativeHeap, nullptr))) {
-                if (nativeHeap.Type == D3D12_HEAP_TYPE_UPLOAD ||
-                    nativeHeap.Type == D3D12_HEAP_TYPE_READBACK ||
-                    (nativeHeap.Type == D3D12_HEAP_TYPE_CUSTOM &&
-                     nativeHeap.CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE)) {
-                    isDefaultHeap = false;
-                }
-            }
-            pc_compat::ScarlettResourceDestroyHook destroyHook{};
-            if (self->lifecycleState) {
-                // Placed resources alias memory already owned by pHeap; pass 0 accountedBytes
-                // so VRAM budget is not double-counted while destruction still purges caches.
-                destroyHook = pc_compat::ScarlettResourceDestroyHook{
-                    &ScarlettDevice::OnScarlettResourceDestroyed, self->lifecycleState, nullptr,
-                    0ull, false};
-            }
-            void* wrapped = nullptr;
-            if (SUCCEEDED(ScarlettDevice::WrapScarlettResource(
-                    self, nativeRes.Get(), nullptr, backingBytes, riid, &wrapped,
-                    &requestedDesc, isDefaultHeap, std::move(destroyHook))) &&
-                wrapped) {
-                static_cast<IUnknown*>(*ppvResource)->Release();
-                *ppvResource = wrapped;
-            }
-        }
+        FinalizeCreatedDesktopResource(
+            self, pDesc, managedAttachment, /*accountVram=*/false, riid, ppvResource);
     }
     device_detail::MaybeLogDeviceFatalFailure(self, "CreatePlacedResource", hr, callerAddr, retriedOom);
     return hr;
