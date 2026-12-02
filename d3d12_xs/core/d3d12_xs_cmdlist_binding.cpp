@@ -764,19 +764,41 @@ bool TryRecordTranslatedComputeOptimized(
             const bool reqFullSpan = slotHasHalfViews || shaderSpan.descriptors != 0u || boundedTable;
             failedRequestedCount = tableCount;
             failedHalfSpan = halfRequiredSpan;
+            auto commitResolvedTable =
+                [&](UINT resolvedHeapIdx,
+                    bool resolvedIsSampler,
+                    UINT resolvedSpan,
+                    bool resolvedCbvVerified,
+                    bool recordDispatchEntry,
+                    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> ambientPreTokens) noexcept -> bool {
+                outHeapIndex = resolvedHeapIdx;
+                outIsSampler = resolvedIsSampler;
+                if (hasAmbientHook && !resolvedIsSampler && titleSlot < ambientTables.size()) {
+                    AmbientBoundTable amb{true, titleHandle, resolvedHeapIdx, resolvedSpan};
+                    if (minAmbientSlots > 0u && ambientPreTokens.size() >= minAmbientSlots) {
+                        amb.hasPrefetchedToken = true;
+                        amb.prefetchedDescIndex = minAmbientSlots - 1u;
+                        amb.prefetchedToken = ambientPreTokens[amb.prefetchedDescIndex];
+                    }
+                    ambientTables[titleSlot] = amb;
+                }
+                if (recordDispatchEntry && dispatchTableCount < dispatchTables.size()) {
+                    dispatchTables[dispatchTableCount++] = OptResolvedTableInfo{
+                        titleHandle, tableCount, resolvedHeapIdx, resolvedIsSampler,
+                        halfViewSig, resolvedSpan, resolvedCbvVerified};
+                }
+                return true;
+            };
             for (UINT c = 0u; c < dispatchTableCount; ++c) {
                 if (dispatchTables[c].titleHandle == titleHandle &&
                     dispatchTables[c].requestedCount == tableCount &&
                     dispatchTables[c].halfViewSig == halfViewSig &&
                     (!reqFullSpan || dispatchTables[c].resolvedCount >= tableCount) &&
                     (dispatchTables[c].isSampler || !shaderMayReadCbv || dispatchTables[c].cbvVerified)) {
-                    outHeapIndex = dispatchTables[c].heapIndex;
-                    outIsSampler = dispatchTables[c].isSampler;
-                    if (hasAmbientHook && !outIsSampler && titleSlot < ambientTables.size()) {
-                        ambientTables[titleSlot] = {
-                            true, titleHandle, outHeapIndex, dispatchTables[c].resolvedCount};
-                    }
-                    return true;
+                    return commitResolvedTable(
+                        dispatchTables[c].heapIndex, dispatchTables[c].isSampler,
+                        dispatchTables[c].resolvedCount, dispatchTables[c].cbvVerified,
+                        false, {});
                 }
             }
 
@@ -842,24 +864,9 @@ bool TryRecordTranslatedComputeOptimized(
                             recordBindSameTableCandidate(
                                 titleHandle, cached->resolvedCount, scan,
                                 cached->leaseIndex, cached->leasePtr, directHit);
-                            outHeapIndex = cached->heapIndex;
-                            outIsSampler = false;
-                            if (hasAmbientHook && titleSlot < ambientTables.size()) {
-                                AmbientBoundTable amb{
-                                    true, titleHandle, cached->heapIndex, cached->resolvedCount};
-                                if (minAmbientSlots > 0u && preScannedTokens.size() >= minAmbientSlots) {
-                                    amb.hasPrefetchedToken = true;
-                                    amb.prefetchedDescIndex = minAmbientSlots - 1u;
-                                    amb.prefetchedToken = preScannedTokens[amb.prefetchedDescIndex];
-                                }
-                                ambientTables[titleSlot] = amb;
-                            }
-                            if (dispatchTableCount < dispatchTables.size()) {
-                                dispatchTables[dispatchTableCount++] = OptResolvedTableInfo{
-                                    titleHandle, tableCount, cached->heapIndex, false,
-                                    halfViewSig, cached->resolvedCount, cached->cbvVerified};
-                            }
-                            return true;
+                            return commitResolvedTable(
+                                cached->heapIndex, false, cached->resolvedCount, cached->cbvVerified,
+                                true, preScannedTokens);
                         }
                     }
                 }
@@ -1003,22 +1010,13 @@ bool TryRecordTranslatedComputeOptimized(
                 }
                 maybeRefreshTableUma(titleHandle, resolvedCount, scan.valid ? &scan : nullptr, preScannedTokens);
             }
-            outHeapIndex = heapIdx;
-            outIsSampler = isSampler;
-            if (hasAmbientHook && !isSampler && titleSlot < ambientTables.size()) {
-                AmbientBoundTable amb{true, titleHandle, heapIdx, resolvedCount};
-                if (minAmbientSlots > 0u && preScannedTokens.size() >= minAmbientSlots) {
-                    amb.hasPrefetchedToken = true;
-                    amb.prefetchedDescIndex = minAmbientSlots - 1u;
-                    amb.prefetchedToken = preScannedTokens[amb.prefetchedDescIndex];
-                }
-                ambientTables[titleSlot] = amb;
-            }
-            if (dispatchTableCount < dispatchTables.size()) {
-                dispatchTables[dispatchTableCount++] = OptResolvedTableInfo{
-                    titleHandle, tableCount, heapIdx, isSampler, halfViewSig, resolvedCount, cbvVerified};
-            }
-            return true;
+            const auto ambientPreTokens =
+                (scan.valid && !scan.hasLazyToken)
+                    ? preScannedTokens
+                    : std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>{};
+            return commitResolvedTable(
+                heapIdx, isSampler, resolvedCount, cbvVerified,
+                true, ambientPreTokens);
         },
         udDwords, udCount, &failedUdSlot, &udFailReason, &specialCtx);
 
