@@ -11,6 +11,7 @@ struct ID3D12Fence;
 namespace pc_compat::d3d12_internal {
 
 struct ScarlettCommandList;
+struct ActivePassSharedState;
 
 // Shared recording/submission contract. Returned spans borrow the recording;
 // the scheduler retains it and prevents Reset until submission is complete.
@@ -40,6 +41,11 @@ void AppendRecordedSideSubmissionObjects(const ScarlettCommandList* list,
                                          std::vector<IUnknown*>& keepAlive);
 void TrackRecordedSideSubmission(const ScarlettCommandList* list,
                                  ID3D12Fence* fence, std::uint64_t value) noexcept;
+// Returns false only when a closed guest command list provably emitted no
+// GPU accesses that rely on ExecuteCommandLists state decay to COMMON.
+bool RecordedCmdListNeedsDecayAfter(const ScarlettCommandList* list) noexcept;
+// Purges pooled idle native command lists owned by a tearing-down session.
+void PurgeNativeCommandListPoolForSession(const ActivePassSharedState* session) noexcept;
 
 HRESULT FlushHeldSubmissionsForCommandList(const ScarlettCommandList* list) noexcept;
 

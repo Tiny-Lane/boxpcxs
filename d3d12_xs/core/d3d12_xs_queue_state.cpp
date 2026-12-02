@@ -1,4 +1,5 @@
 #include "queue_state/queue_state_internal.h"
+#include "queue_state/queue_recorded_sync.h"
 
 namespace pc_compat::d3d12_internal {
 
@@ -137,6 +138,7 @@ ResourceLifecycleState::~ResourceLifecycleState() noexcept
 
 ActivePassSharedState::~ActivePassSharedState() noexcept
 {
+    PurgeNativeCommandListPoolForSession(this);
 }
 
 void ActivePassSharedState::ResetFrameCounters() noexcept
@@ -295,6 +297,7 @@ void ActivePassSharedState::Clear() noexcept
     translatedDrawsThisFrame.store(0u, std::memory_order_relaxed);
     translatedMeshDrawsThisFrame.store(0u, std::memory_order_relaxed);
     translated3dDrawsThisFrame.store(0u, std::memory_order_relaxed);
+    PurgeNativeCommandListPoolForSession(this);
 }
 
 // ---------------------------------------------------------------------------

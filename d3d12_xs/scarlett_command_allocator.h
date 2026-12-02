@@ -227,6 +227,31 @@ public:
         wrapper->Release();
     }
 
+    // Combined single-QI helper for command-list Reset: records list type,
+    // optionally closes any deferred-open lists bound to this allocator, and
+    // returns the borrowed native allocator pointer.
+    static ID3D12CommandAllocator* PrepareForCommandListReset(
+        ID3D12CommandAllocator* allocator,
+        D3D12_COMMAND_LIST_TYPE type,
+        bool closeDeferredOpen) noexcept
+    {
+        if (!allocator) {
+            return nullptr;
+        }
+        void* view = nullptr;
+        if (FAILED(allocator->QueryInterface(__uuidof(ScarlettCommandAllocator), &view)) || !view) {
+            return allocator;
+        }
+        auto* wrapper = static_cast<ScarlettCommandAllocator*>(view);
+        wrapper->NoteCommandListType(type);
+        if (closeDeferredOpen && wrapper->hasDeferredOpen_.load(std::memory_order_acquire)) {
+            wrapper->CloseDeferredOpenLists();
+        }
+        auto* native = wrapper->CurrentNativeRaw();
+        wrapper->Release();
+        return native;
+    }
+
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
     {
         if (!out) {

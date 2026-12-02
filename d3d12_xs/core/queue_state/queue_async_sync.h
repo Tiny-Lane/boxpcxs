@@ -288,7 +288,7 @@ public:
         ScopedSubmit() = default;
         ScopedSubmit(ScopedSubmit&&) noexcept = default;
 
-        HRESULT Finish(bool submitted, const ComPtr<ID3D12Fence>& fence, UINT64 value) noexcept;
+        HRESULT Finish(bool submitted, ID3D12Fence* fence, UINT64 value) noexcept;
         ~ScopedSubmit() noexcept;
     };
 

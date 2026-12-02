@@ -149,6 +149,8 @@ struct ScarlettCommandSubmission::AsyncRetireState {
     std::condition_variable retireIdleCv;
     std::deque<std::vector<Batch>> retireQueue;
     std::vector<Batch> activeChunk;
+    std::mutex objectPoolMutex;
+    bool objectPoolStopping = false;
     std::vector<std::vector<Microsoft::WRL::ComPtr<IUnknown>>> objectVecPool;
     HANDLE wakeEvent = nullptr;
     HANDLE fenceEvent = nullptr;
@@ -250,13 +252,14 @@ HRESULT ScarlettCommandSubmission::Execute(UINT count, ID3D12CommandList* const*
                                            bool keepAliveAlreadyDeduplicated,
                                            SubmissionTimings* timings,
                                            bool* nativeExecuted,
-                                           UINT commonPrologueCount)
+                                           UINT commonPrologueCount,
+                                           std::span<const std::uint8_t> listNeedsDecayAfter)
 {
     DeferredCompletionOptions noCompletion{};
     return ExecuteWithCompletion(
         count, lists, std::move(noCompletion), completionValue,
         keepAlive, listDevicesPrevalidated, keepAliveAlreadyDeduplicated, timings,
-        nativeExecuted, commonPrologueCount);
+        nativeExecuted, commonPrologueCount, listNeedsDecayAfter);
 }
 
 HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12CommandList* const* lists,
@@ -267,13 +270,15 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
                                                          bool keepAliveAlreadyDeduplicated,
                                                          SubmissionTimings* timings,
                                                          bool* nativeExecuted,
-                                                         UINT commonPrologueCount)
+                                                         UINT commonPrologueCount,
+                                                         std::span<const std::uint8_t> listNeedsDecayAfter)
 {
     if (nativeExecuted) *nativeExecuted = false;
     if (completionValue) {
         *completionValue = 0;
     }
-    if (!count || !lists || commonPrologueCount >= count) {
+    if (!count || !lists || commonPrologueCount >= count ||
+        (!listNeedsDecayAfter.empty() && listNeedsDecayAfter.size() != count)) {
         return E_INVALIDARG;
     }
 
@@ -472,22 +477,45 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
             sync_diag::Ptr(diagnosticProgressFence_.Get()), value,
             sync_diag::Ptr(lists[first + length - 1]), first, length);
     };
-    UINT nativeCalls = 1;
+    UINT nativeCalls = 0;
     if (decayBetweenLists_ && count > 1u) {
-        // Translated lists rely on implicit promotion from COMMON.
-        // Only prologues that explicitly restore their buffers to COMMON
-        // can share a native call with the first consumer.
-        const UINT firstGroup = commonPrologueCount + 1;
-        queue_->ExecuteCommandLists(firstGroup, lists);
-        progress(0, firstGroup);
-        for (UINT i = firstGroup; i < count; ++i) {
-            queue_->ExecuteCommandLists(1u, lists + i);
-            progress(i, 1);
+        if (!listNeedsDecayAfter.empty()) {
+            // Coalesce maximal runs where every list before the tail provably
+            // leaves no resources implicitly promoted out of COMMON.
+            UINT groupStart = 0;
+            while (groupStart < count) {
+                UINT groupEnd = groupStart;
+                while (groupEnd + 1u < count) {
+                    const bool needsDecay =
+                        (groupEnd >= commonPrologueCount) && (listNeedsDecayAfter[groupEnd] != 0u);
+                    if (needsDecay) {
+                        break;
+                    }
+                    ++groupEnd;
+                }
+                const UINT groupLen = (groupEnd - groupStart) + 1u;
+                queue_->ExecuteCommandLists(groupLen, lists + groupStart);
+                progress(groupStart, groupLen);
+                ++nativeCalls;
+                groupStart = groupEnd + 1u;
+            }
+        } else {
+            // Translated lists rely on implicit promotion from COMMON.
+            // Only prologues that explicitly restore their buffers to COMMON
+            // can share a native call with the first consumer.
+            const UINT firstGroup = commonPrologueCount + 1;
+            queue_->ExecuteCommandLists(firstGroup, lists);
+            progress(0, firstGroup);
+            for (UINT i = firstGroup; i < count; ++i) {
+                queue_->ExecuteCommandLists(1u, lists + i);
+                progress(i, 1);
+            }
+            nativeCalls = count - commonPrologueCount;
         }
-        nativeCalls = count - commonPrologueCount;
     } else {
         queue_->ExecuteCommandLists(count, lists);
         progress(0, count);
+        nativeCalls = 1;
     }
     if (timings) {
         timings->nativeCalls += nativeCalls;
@@ -1274,7 +1302,7 @@ void ScarlettCommandSubmission::AcquirePooledObjectVector(std::vector<Microsoft:
     if (!st || IsProcessShuttingDown()) {
         return;
     }
-    std::lock_guard<std::mutex> lock(st->retireMutex);
+    std::lock_guard<std::mutex> lock(st->objectPoolMutex);
     if (!st->objectVecPool.empty()) {
         out = std::move(st->objectVecPool.back());
         st->objectVecPool.pop_back();
@@ -1306,8 +1334,8 @@ void ScarlettCommandSubmission::RecycleObjectVectors(AsyncRetireState* st, std::
         chunk.clear();
         return;
     }
-    // At most sixteen vectors can enter the pool. Avoid a fresh heap allocation
-    // for the temporary list of reusable vectors on every retired chunk.
+    // At most kMaxPooledObjectVectors can enter the pool. Avoid a fresh heap
+    // allocation for the temporary list of reusable vectors on every chunk.
     std::array<std::vector<Microsoft::WRL::ComPtr<IUnknown>>, kMaxPooledObjectVectors> recycled;
     size_t recycledCount = 0;
     UINT64 releaseTicks = 0;
@@ -1333,8 +1361,8 @@ void ScarlettCommandSubmission::RecycleObjectVectors(AsyncRetireState* st, std::
     }
     chunk.clear();
     if (recycledCount != 0) {
-        std::lock_guard<std::mutex> lock(st->retireMutex);
-        if (!st->retireStopping) {
+        std::lock_guard<std::mutex> lock(st->objectPoolMutex);
+        if (!st->objectPoolStopping) {
             for (size_t i = 0; i < recycledCount; ++i) {
                 if (st->objectVecPool.size() >= kMaxPooledObjectVectors) {
                     break;
@@ -1401,9 +1429,14 @@ void ScarlettCommandSubmission::PublishBatchDeferredWritesLocked(ScarlettCommand
 // Both inline fallback and the retire worker use the same publication order.
 void ScarlettCommandSubmission::CompleteBatch(ScarlettCommandSubmission* owner, AsyncRetireState* st, Batch& batch) noexcept
 {
+    const bool mayHaveDeferredWrites =
+        !owner || owner->pendingDeferredWriteCount_.load(std::memory_order_acquire) != 0ull;
+    if (!mayHaveDeferredWrites && !batch.onGpuComplete && !batch.publication) {
+        return;
+    }
     if (batch.publication && sync_diag::ActiveRing()) {
         std::size_t writeCount = 0u;
-        if (st) {
+        if (st && mayHaveDeferredWrites) {
             std::lock_guard<std::mutex> execLock(st->completionExecMutex);
             writeCount = batch.deferredWrites.size();
         } else {
@@ -1417,11 +1450,13 @@ void ScarlettCommandSubmission::CompleteBatch(ScarlettCommandSubmission* owner, 
         batch.completionStatus = batch.onGpuComplete.RunAndReset(batch.completionStatus);
         GetScarlettSubmissionWaitProfile().asyncCallbacksExecuted.fetch_add(1ull, std::memory_order_relaxed);
     }
-    if (st) {
-        std::lock_guard<std::mutex> execLock(st->completionExecMutex);
-        PublishBatchDeferredWritesLocked(owner, batch);
-    } else {
-        PublishBatchDeferredWritesLocked(owner, batch);
+    if (mayHaveDeferredWrites) {
+        if (st) {
+            std::lock_guard<std::mutex> execLock(st->completionExecMutex);
+            PublishBatchDeferredWritesLocked(owner, batch);
+        } else {
+            PublishBatchDeferredWritesLocked(owner, batch);
+        }
     }
     batch.completionStatus = batch.publication.Complete(batch.completionStatus);
     if (batch.publication) sync_diag::Note(sync_diag::PublicationEnd,
@@ -1478,30 +1513,30 @@ void ScarlettCommandSubmission::ReleaseWorkerLoop(AsyncRetireState* st) noexcept
     // Keep normal priority so DynamicTableLease retirement keeps up with
     // concurrent PSO compilation and command recording under heavy 3D load.
     ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    std::deque<std::vector<Batch>> localChunks;
     for (;;) {
-        std::vector<Batch> chunk;
         {
             std::unique_lock<std::mutex> lock(st->releaseMutex);
-            st->releaseWorkCv.wait(lock, [st]() noexcept {
-                return !st->releaseQueue.empty() || st->releaseStopping;
-            });
             if (st->releaseQueue.empty()) {
-                st->releaseInFlight = false;
-                st->releaseIdleCv.notify_all();
-                return;
+                if (st->releaseInFlight) {
+                    st->releaseInFlight = false;
+                    st->releaseIdleCv.notify_all();
+                }
+                st->releaseWorkCv.wait(lock, [st]() noexcept {
+                    return !st->releaseQueue.empty() || st->releaseStopping;
+                });
+                if (st->releaseQueue.empty()) {
+                    return;
+                }
             }
-            chunk = std::move(st->releaseQueue.front());
-            st->releaseQueue.pop_front();
+            localChunks.swap(st->releaseQueue);
             st->releaseInFlight = true;
         }
-        RecycleObjectVectors(st, chunk, RetireProfileEnabled());
-        {
-            std::lock_guard<std::mutex> lock(st->releaseMutex);
-            st->releaseInFlight = false;
-            if (st->releaseQueue.empty()) {
-                st->releaseIdleCv.notify_all();
-            }
+        const bool profileWorker = RetireProfileEnabled();
+        for (auto& chunk : localChunks) {
+            RecycleObjectVectors(st, chunk, profileWorker);
         }
+        localChunks.clear();
     }
 }
 
@@ -1521,12 +1556,14 @@ void ScarlettCommandSubmission::EnqueueOrRecycleReleasedChunk(AsyncRetireState* 
         return;
     }
     bool pushed = false;
+    bool shouldNotify = false;
     {
         std::lock_guard<std::mutex> lock(st->releaseMutex);
         if (!st->releaseStopping &&
             st->releaseQueue.size() < kMaxQueuedReleaseChunks &&
             EnsureReleaseWorkerStartedLocked(st)) {
             try {
+                shouldNotify = st->releaseQueue.empty() && !st->releaseInFlight;
                 st->releaseQueue.push_back(std::move(chunk));
                 pushed = true;
             } catch (...) {
@@ -1534,7 +1571,9 @@ void ScarlettCommandSubmission::EnqueueOrRecycleReleasedChunk(AsyncRetireState* 
         }
     }
     if (pushed) {
-        st->releaseWorkCv.notify_one();
+        if (shouldNotify) {
+            st->releaseWorkCv.notify_one();
+        }
     } else {
         RecycleObjectVectors(st, chunk, profileWorker);
     }
@@ -1554,30 +1593,79 @@ void ScarlettCommandSubmission::EnqueueRetiredInOrderLocked(std::vector<Batch>&&
     AsyncRetireState* st = asyncRetire_.get();
     bool pushedToWorker = false;
     bool hasCompletion = false;
+    bool hasComObjects = false;
+    UINT64 retiredObjects = 0ull;
+    const bool profileWorker = RetireProfileEnabled();
     for (const auto& b : retired) {
+        if (profileWorker) {
+            retiredObjects += b.KeepAliveCount();
+        }
         if (b.HasCompletionWork()) {
             hasCompletion = true;
-            break;
+        }
+        if (b.singleObject || !b.objects.empty()) {
+            hasComObjects = true;
         }
     }
     if (st && !IsProcessShuttingDown()) {
-        std::lock_guard<std::mutex> lock(st->retireMutex);
-        const bool queueHasRoom = hasCompletion || st->retireQueue.size() < kMaxQueuedRetiredChunks;
-        if (!st->retireStopping && queueHasRoom && EnsureWorkerStartedLocked(st)) {
-            try {
-                const bool wasEmpty = st->retireQueue.empty();
-                st->retireQueue.push_back(std::move(retired));
+        if (!hasCompletion) {
+            if (!hasComObjects) {
+                // Pure marker chunk with no callbacks, writes, or COM refs.
+                if (profileWorker) {
+                    GetScarlettSubmissionWaitProfile().workerRetiredBatches.fetch_add(
+                        retired.size(), std::memory_order_relaxed);
+                }
+                retired.clear();
                 pushedToWorker = true;
-                if (RetireProfileEnabled()) {
-                    auto& peak = GetScarlettSubmissionWaitProfile().workerRetirePeakChunks;
-                    const UINT64 depth = static_cast<UINT64>(st->retireQueue.size());
-                    UINT64 oldPeak = peak.load(std::memory_order_relaxed);
-                    while (depth > oldPeak && !peak.compare_exchange_weak(oldPeak, depth, std::memory_order_relaxed)) {}
+            } else {
+                // Bypass RetireWorkerLoop when there is no completion work and
+                // hand COM keepAlive destruction straight to ReleaseWorkerLoop.
+                bool shouldNotify = false;
+                const UINT64 batchCount = static_cast<UINT64>(retired.size());
+                {
+                    std::lock_guard<std::mutex> lock(st->releaseMutex);
+                    if (!st->releaseStopping &&
+                        st->releaseQueue.size() < kMaxQueuedReleaseChunks &&
+                        EnsureReleaseWorkerStartedLocked(st)) {
+                        try {
+                            shouldNotify = st->releaseQueue.empty() && !st->releaseInFlight;
+                            st->releaseQueue.push_back(std::move(retired));
+                            pushedToWorker = true;
+                            if (profileWorker) {
+                                auto& profile = GetScarlettSubmissionWaitProfile();
+                                profile.workerRetiredBatches.fetch_add(batchCount, std::memory_order_relaxed);
+                                profile.workerRetiredObjects.fetch_add(retiredObjects, std::memory_order_relaxed);
+                                const UINT64 depth = static_cast<UINT64>(st->releaseQueue.size());
+                                UINT64 oldPeak = profile.workerRetirePeakChunks.load(std::memory_order_relaxed);
+                                while (depth > oldPeak && !profile.workerRetirePeakChunks.compare_exchange_weak(
+                                    oldPeak, depth, std::memory_order_relaxed)) {}
+                            }
+                        } catch (...) {
+                        }
+                    }
                 }
-                if (wasEmpty && st->wakeEvent) {
-                    ::SetEvent(st->wakeEvent);
+                if (pushedToWorker && shouldNotify) {
+                    st->releaseWorkCv.notify_one();
                 }
-            } catch (...) {
+            }
+        } else {
+            std::lock_guard<std::mutex> lock(st->retireMutex);
+            if (!st->retireStopping && EnsureWorkerStartedLocked(st)) {
+                try {
+                    const bool wasEmpty = st->retireQueue.empty();
+                    st->retireQueue.push_back(std::move(retired));
+                    pushedToWorker = true;
+                    if (profileWorker) {
+                        auto& peak = GetScarlettSubmissionWaitProfile().workerRetirePeakChunks;
+                        const UINT64 depth = static_cast<UINT64>(st->retireQueue.size());
+                        UINT64 oldPeak = peak.load(std::memory_order_relaxed);
+                        while (depth > oldPeak && !peak.compare_exchange_weak(oldPeak, depth, std::memory_order_relaxed)) {}
+                    }
+                    if (wasEmpty && st->wakeEvent) {
+                        ::SetEvent(st->wakeEvent);
+                    }
+                } catch (...) {
+                }
             }
         }
     }
@@ -1630,12 +1718,16 @@ bool ScarlettCommandSubmission::SyncFenceWatcherLocked(bool isProactiveRetire) n
         return false;
     }
     const UINT64 desired = ComputeDesiredWatchFenceLocked();
+    if (desired == 0ull && lastSyncedDesiredFence_ == 0ull) {
+        return false;
+    }
     std::lock_guard<std::mutex> rlock(st->retireMutex);
     if (st->retireStopping || st->harvestDisabled) {
         return false;
     }
     const UINT64 prevDesired = st->desiredFenceValue;
     st->desiredFenceValue = desired;
+    lastSyncedDesiredFence_ = desired;
     if (desired == 0ull) {
         st->armedFenceValue = 0ull;
         return false;
@@ -1861,14 +1953,22 @@ void ScarlettCommandSubmission::RetireWorkerLoop(AsyncRetireState* st) noexcept
                 continue;
             }
             ::ResetEvent(st->fenceEvent);
+            bool retryArm = false;
             if (SUCCEEDED(fenceToArm->SetEventOnCompletion(targetToArm, st->fenceEvent))) {
                 std::lock_guard<std::mutex> rlock(st->retireMutex);
                 if (!st->retireStopping && !st->harvestDisabled) {
-                    st->armedFenceValue = targetToArm;
-                    hasArmedFence = true;
+                    if (st->desiredFenceValue == targetToArm) {
+                        st->armedFenceValue = targetToArm;
+                        hasArmedFence = true;
+                    } else if (st->desiredFenceValue != 0ull) {
+                        retryArm = true;
+                    }
                 }
             } else if (st->owner) {
                 st->owner->HarvestCompletedFromWorker();
+                continue;
+            }
+            if (retryArm) {
                 continue;
             }
         }
@@ -1981,6 +2081,11 @@ void ScarlettCommandSubmission::StopRetireWorker() noexcept
     const bool releaseStarted = st->releaseWorkerStarted.load(std::memory_order_acquire);
     if (!retireStarted && !releaseStarted) {
         if (!IsProcessShuttingDown()) {
+            {
+                std::lock_guard<std::mutex> lock(st->objectPoolMutex);
+                st->objectPoolStopping = true;
+                st->objectVecPool.clear();
+            }
             closeEvents();
         }
         return;
@@ -2048,7 +2153,8 @@ void ScarlettCommandSubmission::StopRetireWorker() noexcept
         RecycleObjectVectors(st, chunk);
     }
     {
-        std::lock_guard<std::mutex> lock(st->retireMutex);
+        std::lock_guard<std::mutex> lock(st->objectPoolMutex);
+        st->objectPoolStopping = true;
         st->objectVecPool.clear();
     }
     closeEvents();

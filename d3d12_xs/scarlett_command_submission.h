@@ -211,7 +211,8 @@ public:
                     bool keepAliveAlreadyDeduplicated = false,
                     SubmissionTimings* timings = nullptr,
                     bool* nativeExecuted = nullptr,
-                    UINT commonPrologueCount = 0);
+                    UINT commonPrologueCount = 0,
+                    std::span<const std::uint8_t> listNeedsDecayAfter = {});
 
     // Submit translated lists with optional GPU-completion callbacks and deferred
     // 64-bit writebacks. By default (waitForCpuVisibility == false), completion work
@@ -227,7 +228,8 @@ public:
                                   bool keepAliveAlreadyDeduplicated = false,
                                   SubmissionTimings* timings = nullptr,
                                   bool* nativeExecuted = nullptr,
-                                  UINT commonPrologueCount = 0);
+                                  UINT commonPrologueCount = 0,
+                                  std::span<const std::uint8_t> listNeedsDecayAfter = {});
 
     // Attaches deferred GPU-completion work (callbacks + 64-bit writebacks) to an
     // already-submitted batch identified by completionValue (for example after
@@ -261,6 +263,24 @@ public:
     void SampleDiagnosticProgress() const noexcept;
 
     Microsoft::WRL::ComPtr<ID3D12Fence> ReferenceCompletionFence();
+
+    // Lock-free borrowed accessors for write-once queue metadata initialized in
+    // EnsureFence(). Callers must keep the owning ScarlettCommandSubmission alive.
+    bool TryGetCachedDeviceAndType(ID3D12Device*& outDevice,
+                                   D3D12_COMMAND_LIST_TYPE& outType) const noexcept
+    {
+        if (!deviceReady_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        outDevice = device_.Get();
+        outType = queueType_;
+        return outDevice != nullptr;
+    }
+
+    ID3D12Fence* CachedCompletionFenceRaw() const noexcept
+    {
+        return deviceReady_.load(std::memory_order_acquire) ? fence_.Get() : nullptr;
+    }
 
     // ExecuteCommandLists is void: a failed marker does not undo execution.
     // Return the reserved retirement point even if Signal did not succeed.
@@ -333,7 +353,7 @@ private:
     static constexpr std::size_t kMaxCoalescedExternalFences = 8u;
     static constexpr std::size_t kProactiveRetireKeepAliveThreshold = 256u;
     static constexpr std::size_t kProactiveRetireBatchThreshold = 8u;
-    static constexpr std::size_t kMaxPooledObjectVectors = 16u;
+    static constexpr std::size_t kMaxPooledObjectVectors = 64u;
     static constexpr std::size_t kMaxPooledObjectVectorCapacity = 2048u;
 
     template <auto Operation, bool kCoalesceMarker>
@@ -418,6 +438,7 @@ private:
     std::unordered_map<IUnknown*, UINT64> inFlightLists_;
     UINT64 lastAttemptedValue_ = 0;
     UINT64 lastSignaledValue_ = 0;
+    UINT64 lastSyncedDesiredFence_ = 0;
     std::size_t pendingKeepAliveObjects_ = 0;
     std::size_t unmarkedExternalFences_ = 0;
     std::atomic<UINT64> pendingDeferredWriteCount_{0ull};

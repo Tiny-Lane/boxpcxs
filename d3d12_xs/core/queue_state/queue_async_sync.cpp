@@ -2010,7 +2010,7 @@ CrossQueueWriteSerializer& CrossQueueWriteSerializer::Instance() noexcept
     return *s_inst;
 }
 
-HRESULT CrossQueueWriteSerializer::ScopedSubmit::Finish(bool submitted, const ComPtr<ID3D12Fence>& fence, UINT64 value) noexcept
+HRESULT CrossQueueWriteSerializer::ScopedSubmit::Finish(bool submitted, ID3D12Fence* fence, UINT64 value) noexcept
 {
     if (!lock.owns_lock()) {
         return status;
@@ -2020,7 +2020,7 @@ HRESULT CrossQueueWriteSerializer::ScopedSubmit::Finish(bool submitted, const Co
         if (fence && value) {
             // The queue's retirement marker already covers the same GPU
             // writes. CPU writeback publication has its own timeline.
-            if (owner->fence_.Get() != fence.Get()) {
+            if (owner->fence_.Get() != fence) {
                 oldFence = std::move(owner->fence_);
                 owner->fence_ = fence;
             }
@@ -2037,7 +2037,7 @@ HRESULT CrossQueueWriteSerializer::ScopedSubmit::Finish(bool submitted, const Co
 
 CrossQueueWriteSerializer::ScopedSubmit::~ScopedSubmit() noexcept
 {
-    Finish(false, {}, 0);
+    Finish(false, nullptr, 0);
 }
 
 CrossQueueWriteSerializer::ScopedSubmit CrossQueueWriteSerializer::BeginSubmit(

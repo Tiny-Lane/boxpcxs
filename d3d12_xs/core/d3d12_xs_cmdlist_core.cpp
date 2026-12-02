@@ -109,7 +109,246 @@ void AppendCloseFailLogLine(const char* msg, int len) noexcept
     }
 }
 
+struct PooledNativeCommandList {
+    const ActivePassSharedState* session = nullptr;
+    ID3D12Device* device = nullptr;
+    UINT nodeMask = 0u;
+    D3D12_COMMAND_LIST_TYPE type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    UINT64 fenceValue = 0ull;
+};
+
+struct NativeCommandListPool {
+    static constexpr size_t kMaxEntriesPerSession = 64u;
+    static constexpr size_t kMaxEntriesTotal = 256u;
+
+    SRWLOCK lock = SRWLOCK_INIT;
+    std::vector<PooledNativeCommandList> entries;
+    std::atomic<bool> shuttingDown{false};
+
+    static bool IsPoolableType(D3D12_COMMAND_LIST_TYPE type) noexcept
+    {
+        return type == D3D12_COMMAND_LIST_TYPE_DIRECT ||
+               type == D3D12_COMMAND_LIST_TYPE_COMPUTE ||
+               type == D3D12_COMMAND_LIST_TYPE_COPY;
+    }
+
+    bool TryAcquireIdle(const ActivePassSharedState* session,
+                        ID3D12Device* device,
+                        UINT nodeMask,
+                        D3D12_COMMAND_LIST_TYPE type,
+                        ID3D12CommandAllocator* allocator,
+                        ID3D12PipelineState* initialState,
+                        ComPtr<ID3D12GraphicsCommandList>& outList) noexcept
+    {
+        if (!session || !device || !allocator || !IsPoolableType(type) ||
+            shuttingDown.load(std::memory_order_acquire)) {
+            return false;
+        }
+        ComPtr<ID3D12GraphicsCommandList> candidate;
+        ComPtr<ID3D12Fence> droppedFence;
+        std::vector<PooledNativeCommandList> toDrop;
+        AcquireSRWLockExclusive(&lock);
+        if (!shuttingDown.load(std::memory_order_acquire)) {
+            for (size_t i = 0u; i < entries.size();) {
+                auto& e = entries[i];
+                if (e.session != session || e.device != device ||
+                    e.nodeMask != nodeMask || e.type != type) {
+                    ++i;
+                    continue;
+                }
+                bool idle = !e.fence || e.fenceValue == 0ull;
+                bool removed = false;
+                if (!idle) {
+                    const UINT64 done = e.fence->GetCompletedValue();
+                    if (done == UINT64_MAX) {
+                        removed = true;
+                    } else if (done >= e.fenceValue) {
+                        idle = true;
+                    }
+                }
+                if (removed) {
+                    try {
+                        toDrop.push_back(std::move(e));
+                    } catch (...) {
+                    }
+                    if (i + 1u < entries.size()) {
+                        e = std::move(entries.back());
+                    }
+                    entries.pop_back();
+                    continue;
+                }
+                if (idle) {
+                    candidate = std::move(e.list);
+                    droppedFence = std::move(e.fence);
+                    if (i + 1u < entries.size()) {
+                        e = std::move(entries.back());
+                    }
+                    entries.pop_back();
+                    break;
+                }
+                ++i;
+            }
+        }
+        ReleaseSRWLockExclusive(&lock);
+        // Release any dropped COM objects outside the lock.
+        toDrop.clear();
+        droppedFence.Reset();
+        if (!candidate) {
+            return false;
+        }
+        if (SUCCEEDED(candidate->Reset(allocator, initialState))) {
+            outList = std::move(candidate);
+            return true;
+        }
+        return false;
+    }
+
+    void Recycle(const ActivePassSharedState* session,
+                 ID3D12Device* device,
+                 UINT nodeMask,
+                 D3D12_COMMAND_LIST_TYPE type,
+                 ComPtr<ID3D12GraphicsCommandList>&& list,
+                 ComPtr<ID3D12Fence>&& fence,
+                 UINT64 fenceValue) noexcept
+    {
+        if (!session || !device || !list || !IsPoolableType(type) ||
+            shuttingDown.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (fence && fenceValue != 0ull) {
+            const UINT64 done = fence->GetCompletedValue();
+            if (done == UINT64_MAX) {
+                return;
+            }
+            if (done >= fenceValue) {
+                fence.Reset();
+                fenceValue = 0ull;
+            }
+        } else {
+            fence.Reset();
+            fenceValue = 0ull;
+        }
+        AcquireSRWLockExclusive(&lock);
+        if (!shuttingDown.load(std::memory_order_acquire) &&
+            entries.size() < kMaxEntriesTotal) {
+            size_t sessionCount = 0u;
+            for (const auto& e : entries) {
+                if (e.session == session) {
+                    ++sessionCount;
+                }
+            }
+            if (sessionCount < kMaxEntriesPerSession) {
+                try {
+                    entries.push_back(PooledNativeCommandList{
+                        session, device, nodeMask, type,
+                        std::move(list), std::move(fence), fenceValue});
+                } catch (...) {
+                }
+            }
+        }
+        ReleaseSRWLockExclusive(&lock);
+    }
+
+    void PurgeForSession(const ActivePassSharedState* session) noexcept
+    {
+        if (!session || shuttingDown.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::vector<PooledNativeCommandList> removed;
+        AcquireSRWLockExclusive(&lock);
+        if (!shuttingDown.load(std::memory_order_acquire)) {
+            size_t writeIdx = 0u;
+            for (size_t i = 0u; i < entries.size(); ++i) {
+                if (entries[i].session == session) {
+                    try {
+                        removed.push_back(std::move(entries[i]));
+                    } catch (...) {
+                        static_cast<void>(entries[i].list.Detach());
+                        static_cast<void>(entries[i].fence.Detach());
+                    }
+                } else {
+                    if (writeIdx != i) {
+                        entries[writeIdx] = std::move(entries[i]);
+                    }
+                    ++writeIdx;
+                }
+            }
+            entries.resize(writeIdx);
+        }
+        ReleaseSRWLockExclusive(&lock);
+        removed.clear();
+    }
+
+    void DetachOnExit() noexcept
+    {
+        shuttingDown.store(true, std::memory_order_release);
+        AcquireSRWLockExclusive(&lock);
+        for (auto& e : entries) {
+            static_cast<void>(e.list.Detach());
+            static_cast<void>(e.fence.Detach());
+        }
+        entries.clear();
+        ReleaseSRWLockExclusive(&lock);
+    }
+};
+
+NativeCommandListPool& GetNativeCommandListPool() noexcept
+{
+    static auto* s_pool = new NativeCommandListPool();
+    return *s_pool;
+}
+
 } // namespace
+
+bool RecordedCmdListNeedsDecayAfter(const ScarlettCommandList* list) noexcept
+{
+    if (!list ||
+        list->standardView ||
+        list->nativeIdentityPinned ||
+        list->recordingOwner != nullptr ||
+        !list->segmentObjects.empty() ||
+        list->slotMemoryUsedInList ||
+        list->hasFrameWrites ||
+        list->recentOpTotal != 0u ||
+        list->indirectClampScratch != nullptr ||
+        list->timestamps.HasTimestamps() ||
+        !list->transferResources.empty() ||
+        !list->frameMarkerUploads.empty() ||
+        !list->clearResources.empty() ||
+        !list->dynamicTableLeases.empty() ||
+        !list->scratchArenaBlocks.empty() ||
+        !list->boundDescriptorHeaps.empty() ||
+        !list->vertexBufferStaging.uploads.empty() ||
+        !list->vertexBufferStaging.activeMappedChunks.empty()) {
+        return true;
+    }
+    const CommandListCoreSideState* const side = FindSideState(list);
+    if (!side) {
+        return false;
+    }
+    constexpr uint32_t kDecayDirtyMask =
+        kDirtyCompute | kDirtyGraphicsRec | kDirtyClearAttach | kDirtyIa |
+        kDirtyDescHeaps | kDirtyDrawOrIndirect | kDirtyTransfers |
+        kDirtyScratchArena | kDirtyClearRes;
+    if ((side->dirtyFlags & kDecayDirtyMask) != 0u ||
+        side->verifiedResCount != 0u ||
+        side->pendingBarrierCount != 0u ||
+        !side->placedBufferReadbacks.empty() ||
+        !side->retainedQueryHeaps.empty() ||
+        !side->retainedClearLeases.empty() ||
+        side->predicationBuffer != nullptr ||
+        side->activeQueryResolved) {
+        return true;
+    }
+    return false;
+}
+
+void PurgeNativeCommandListPoolForSession(const ActivePassSharedState* session) noexcept
+{
+    GetNativeCommandListPool().PurgeForSession(session);
+}
 
 void AppendRecordedSideSubmissionObjects(const ScarlettCommandList* list,
                                          std::vector<IUnknown*>& keepAlive)
@@ -157,6 +396,7 @@ void FlushInProcessTelemetryNow(bool isExit) noexcept
     cmdlist_telemetry::Flush(isExit);
     if (isExit) {
         DetachCmdListGpuActivePoolsOnExit();
+        GetNativeCommandListPool().DetachOnExit();
     }
 }
 
@@ -495,6 +735,30 @@ ULONG STDMETHODCALLTYPE ScarlettCommandList::Release(void* list)
         // reference therefore cannot disappear while a recording is held.
         self->TraceIdentity("release");
         DestroySideState(self);
+        if (!self->nativeIdentityPinned &&
+            self->activePassShared &&
+            self->activePassShared.use_count() > 1 &&
+            self->cachedDesktopDevice) {
+            const ActivePassSharedState* const session = self->activePassShared.get();
+            ID3D12Device* const dev = self->cachedDesktopDevice.Get();
+            auto& nativePool = GetNativeCommandListPool();
+            if (self->nativeSpare.list) {
+                const D3D12_COMMAND_LIST_TYPE spareType = self->nativeSpare.list->GetType();
+                nativePool.Recycle(
+                    session, dev, self->nativeNodeMask, spareType,
+                    std::move(self->nativeSpare.list),
+                    std::move(self->nativeSpare.fence),
+                    std::exchange(self->nativeSpare.value, 0ull));
+            }
+            if (self->desktop && self->closed && SUCCEEDED(self->recordingStatus)) {
+                const D3D12_COMMAND_LIST_TYPE mainType = self->desktop->GetType();
+                nativePool.Recycle(
+                    session, dev, self->nativeNodeMask, mainType,
+                    std::move(self->desktop),
+                    std::move(self->translatedSubmitFence),
+                    std::exchange(self->translatedSubmitValue, 0ull));
+            }
+        }
         delete self;
     }
     return remaining;
@@ -891,23 +1155,25 @@ HRESULT ResetCommandListWithInitialState(
     const D3D12_COMMAND_LIST_TYPE listType = side
         ? GetCachedListTypeFromSide(self, *side)
         : (self->desktop ? self->desktop->GetType() : D3D12_COMMAND_LIST_TYPE_DIRECT);
-    pc_compat::ScarlettCommandAllocator::NoteCommandListType(allocator, listType);
+    std::shared_ptr<pc_compat::ScarlettDeferredOpenToken> deferredToken =
+        side ? side->TakeDeferredOpenToken() : nullptr;
     ID3D12CommandAllocator* const targetNativeAllocator =
-        pc_compat::ScarlettCommandAllocator::Unwrap(allocator);
+        pc_compat::ScarlettCommandAllocator::PrepareForCommandListReset(
+            allocator, listType, /*closeDeferredOpen=*/!deferredToken);
     HRESULT hr = S_OK;
     bool skippedNativeReset = false;
-    if (side) {
-        if (auto token = side->TakeDeferredOpenToken()) {
-            if (!nativeInitialState && token->ClaimIfMatchingAllocator(targetNativeAllocator)) {
-                skippedNativeReset = true;
-                g_openListOptTelemetry.resetSkips.fetch_add(1ull, std::memory_order_relaxed);
-            } else if (token->CloseIfStillOpen()) {
-                g_openListOptTelemetry.closedByMismatch.fetch_add(1ull, std::memory_order_relaxed);
-            }
+    if (deferredToken) {
+        if (!nativeInitialState && deferredToken->ClaimIfMatchingAllocator(targetNativeAllocator)) {
+            skippedNativeReset = true;
+            g_openListOptTelemetry.resetSkips.fetch_add(1ull, std::memory_order_relaxed);
+        } else if (deferredToken->CloseIfStillOpen()) {
+            g_openListOptTelemetry.closedByMismatch.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        if (!skippedNativeReset) {
+            pc_compat::ScarlettCommandAllocator::CloseDeferredOpenLists(allocator);
         }
     }
     if (!skippedNativeReset) {
-        pc_compat::ScarlettCommandAllocator::CloseDeferredOpenLists(allocator);
         // D3D12 permits Reset while a native list is executing, but not another
         // Execute of that same object. An alternate list avoids that CPU wait.
         // Preserve cross-queue and publication dependencies separately.
@@ -922,27 +1188,53 @@ HRESULT ResetCommandListWithInitialState(
             const bool spareReady = !spare.list ||
                 (spare.fence && spare.value != 0ull && spareCompleted != UINT64_MAX &&
                  spareCompleted >= spare.value);
-            if (spareReady) {
+            // If the single-slot spare is still executing on the same queue and
+            // dominated by translatedSubmitFence/Value, recycle it into the pool
+            // so >2-deep pipelining rotates cleanly without stalling.
+            const bool spareBusySameQueue =
+                spare.list != nullptr && !spareReady &&
+                spare.fence.Get() == self->translatedSubmitFence.Get() &&
+                spare.value <= self->translatedSubmitValue;
+            if (spareReady || spareBusySameQueue) {
                 ComPtr<ID3D12GraphicsCommandList> next;
-                const bool reuse = !!spare.list;
-                if (reuse) {
+                bool reuse = false;
+                if (spareReady && spare.list) {
                     hr = spare.list->Reset(targetNativeAllocator, nativeInitialState);
-                    if (SUCCEEDED(hr)) next = std::move(spare.list);
+                    if (SUCCEEDED(hr)) {
+                        next = std::move(spare.list);
+                        reuse = true;
+                    }
                 } else {
-                    hr = self->cachedDesktopDevice->CreateCommandList(
-                        self->nativeNodeMask, listType, targetNativeAllocator, nativeInitialState,
-                        IID_PPV_ARGS(next.GetAddressOf()));
-                    if (SUCCEEDED(hr) && next) {
-                        const wchar_t* typeTag = listType == D3D12_COMMAND_LIST_TYPE_DIRECT ? L"Direct" :
-                            listType == D3D12_COMMAND_LIST_TYPE_COMPUTE ? L"Compute" :
-                            listType == D3D12_COMMAND_LIST_TYPE_COPY ? L"Copy" : L"Other";
-                        wchar_t name[96]{};
-                        std::swprintf(name, std::size(name), L"ScarlettList_%ls_%p", typeTag, static_cast<void*>(self));
-                        static_cast<void>(next->SetName(name));
+                    if (self->activePassShared &&
+                        GetNativeCommandListPool().TryAcquireIdle(
+                            self->activePassShared.get(), self->cachedDesktopDevice.Get(),
+                            self->nativeNodeMask, listType, targetNativeAllocator, nativeInitialState, next)) {
+                        hr = S_OK;
+                        reuse = true;
+                    } else {
+                        hr = self->cachedDesktopDevice->CreateCommandList(
+                            self->nativeNodeMask, listType, targetNativeAllocator, nativeInitialState,
+                            IID_PPV_ARGS(next.GetAddressOf()));
+                        if (SUCCEEDED(hr) && next) {
+                            const wchar_t* typeTag = listType == D3D12_COMMAND_LIST_TYPE_DIRECT ? L"Direct" :
+                                listType == D3D12_COMMAND_LIST_TYPE_COMPUTE ? L"Compute" :
+                                listType == D3D12_COMMAND_LIST_TYPE_COPY ? L"Copy" : L"Other";
+                            wchar_t name[96]{};
+                            std::swprintf(name, std::size(name), L"ScarlettList_%ls_%p", typeTag, static_cast<void*>(self));
+                            static_cast<void>(next->SetName(name));
+                        }
                     }
                 }
                 if (SUCCEEDED(hr) && next) {
                     if (side && side->hasDebugName) static_cast<void>(next->SetName(side->debugName.c_str()));
+                    if (spareBusySameQueue && self->activePassShared) {
+                        const D3D12_COMMAND_LIST_TYPE spareType = spare.list->GetType();
+                        GetNativeCommandListPool().Recycle(
+                            self->activePassShared.get(), self->cachedDesktopDevice.Get(),
+                            self->nativeNodeMask, spareType,
+                            std::move(spare.list), std::move(spare.fence),
+                            std::exchange(spare.value, 0ull));
+                    }
                     spare.list = std::move(self->desktop);
                     spare.fence = std::move(self->translatedSubmitFence);
                     spare.value = std::exchange(self->translatedSubmitValue, 0ull);
@@ -1098,7 +1390,14 @@ HRESULT ResetCommandListWithInitialState(
     if (!self->stream.Reset({})) {
         return E_UNEXPECTED;
     }
-    if (!g_cmdListGpuActiveShuttingDown.load(std::memory_order_acquire)) {
+    // Close() only resolves CmdListGpuActiveLease on 3D lists. Skip heap-allocating
+    // leases and recording GPU begin-timestamps during 2D/loading frames and unit tests.
+    const bool activeQueryRelevant =
+        self->activePassShared != nullptr &&
+        (self->activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed) > 0u ||
+         self->activePassShared->translated3dDrawsThisFrame.load(std::memory_order_relaxed) > 0u ||
+         self->activePassShared->translatedMeshDrawsThisFrame.load(std::memory_order_relaxed) > 0u);
+    if (activeQueryRelevant && !g_cmdListGpuActiveShuttingDown.load(std::memory_order_acquire)) {
         if (CommandListCoreSideState* const activeSide = GetOrCreateSideState(self)) {
             if (!activeSide->hasListType) {
                 activeSide->listType = self->desktop->GetType();
@@ -1349,22 +1648,58 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
 
         ComPtr<ID3D12GraphicsCommandList> next;
         auto* allocator = pc_compat::ScarlettCommandAllocator::Unwrap(self->allocator.Get());
-        const HRESULT createHr = self->cachedDesktopDevice->CreateCommandList(
-            self->nativeNodeMask, type, allocator, nullptr,
-            IID_PPV_ARGS(next.GetAddressOf()));
-        if (FAILED(createHr)) return createHr;
+        bool reusedNative = false;
+        auto& spare = self->nativeSpare;
+        if (spare.list && spare.list->GetType() == type) {
+            const UINT64 spareCompleted = spare.fence ? spare.fence->GetCompletedValue() : 0ull;
+            const bool spareReady = !spare.fence || spare.value == 0ull ||
+                (spareCompleted != UINT64_MAX && spareCompleted >= spare.value);
+            if (spareReady && SUCCEEDED(spare.list->Reset(allocator, nullptr))) {
+                next = std::move(spare.list);
+                spare.fence.Reset();
+                spare.value = 0ull;
+                reusedNative = true;
+            }
+        }
+        if (!next && self->activePassShared && self->cachedDesktopDevice) {
+            if (GetNativeCommandListPool().TryAcquireIdle(
+                    self->activePassShared.get(), self->cachedDesktopDevice.Get(),
+                    self->nativeNodeMask, type, allocator, nullptr, next)) {
+                reusedNative = true;
+            }
+        }
+        if (!next) {
+            const HRESULT createHr = self->cachedDesktopDevice->CreateCommandList(
+                self->nativeNodeMask, type, allocator, nullptr,
+                IID_PPV_ARGS(next.GetAddressOf()));
+            if (FAILED(createHr)) return createHr;
+        }
+        {
+            auto& phase = GetPhaseProfileCounters();
+            (reusedNative ? phase.nativeRecordingReused : phase.nativeRecordingCreated)
+                .fetch_add(1ull, std::memory_order_relaxed);
+        }
         if (side.hasDebugName) static_cast<void>(next->SetName(side.debugName.c_str()));
 
         prefix->recordingOwner = self;
+        prefix->activePassShared = self->activePassShared;
+        prefix->nativeNodeMask = self->nativeNodeMask;
+        prefix->titleListType = self->titleListType;
         prefix->recordingGeneration = self->recordingGeneration;
         prefix->submittedRecordingGeneration = self->submittedRecordingGeneration;
         prefix->translatedSubmitFence = self->translatedSubmitFence;
         prefix->translatedSubmitValue = self->translatedSubmitValue;
         prefix->translatedReadbackFence = self->translatedReadbackFence;
         prefix->translatedReadbackValue = self->translatedReadbackValue;
-        prefix->nativeSpare = std::move(self->nativeSpare);
-        self->nativeSpare = {};
-        prefix->closed = true;
+        // Preserve only the incomplete cross-queue fence dependency on prefix;
+        // keep self->nativeSpare.list warm on the parent so Reset() does not rebuild it.
+        if (self->nativeSpare.fence && self->nativeSpare.value != 0ull) {
+            const UINT64 spareCompleted = self->nativeSpare.fence->GetCompletedValue();
+            if (spareCompleted == UINT64_MAX || spareCompleted < self->nativeSpare.value) {
+                prefix->nativeSpare.fence = self->nativeSpare.fence;
+                prefix->nativeSpare.value = self->nativeSpare.value;
+            }
+        }
         prefix->umaUploader = self->umaUploader;
         prefix->translatedPageDirectory = self->translatedPageDirectory;
         prefix->slotMemoryUsedInList = std::exchange(self->slotMemoryUsedInList, false);
@@ -1392,6 +1727,7 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         side.ClearPerResetCaches();
         self->recordingPrefixes.push_back(std::move(owned));
         self->desktop = std::move(next);
+        prefix->closed = true;
         self->translatedSubmitFence.Reset();
         self->translatedSubmitValue = 0;
         self->translatedReadbackFence.Reset();

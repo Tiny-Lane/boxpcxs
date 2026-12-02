@@ -1670,6 +1670,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     uint32_t gen = 0u;
                 };
                 std::vector<ID3D12CommandList*> native;
+                std::vector<uint8_t> decayAfter;
                 std::vector<ScarlettCommandList*> guardedLists;
                 std::vector<std::unique_lock<std::mutex>> listLocks;
                 std::vector<IUnknown*> keepAlive;
@@ -1817,6 +1818,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         }
                     };
                     resetVec(native, 256u);
+                    resetVec(decayAfter, 256u);
                     resetVec(listLocks, 256u);
                     resetVec(guardedLists, 256u);
                     resetVec(keepAlive, 4096u);
@@ -1842,6 +1844,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 void Finish() noexcept { s.Reset(); active = false; }
             } scratchGuard{tlExecScratch};
             auto& native = tlExecScratch.native;
+            auto& decayAfter = tlExecScratch.decayAfter;
             auto& keepAlive = tlExecScratch.keepAlive;
             auto& timestamps = tlExecScratch.timestamps;
             auto& deferredCompletionWrites = tlExecScratch.deferredCompletionWrites;
@@ -1849,8 +1852,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
             auto& recordedValueWrites = tlExecScratch.recordedValueWrites;
             auto& deferredWrites32 = tlExecScratch.deferredWrites32;
             native.clear();
+            decayAfter.clear();
             tlExecScratch.BeginKeepAliveDedup();
             if (native.capacity() < count) native.reserve(count);
+            if (decayAfter.capacity() < count) decayAfter.reserve(count);
             if (keepAlive.capacity() < count) keepAlive.reserve(count);
             ComPtr<ID3D12Device> queueDesktopDeviceHold;
             ID3D12Device* queueDesktopDevice = nullptr;
@@ -1860,14 +1865,27 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
             pc_compat::ScarlettDescriptorBridge* execDescriptors = nullptr;
             pc_compat::ScarlettUmaUploader* execUploader = nullptr;
             if (self->desktop) {
-                if (SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(queueDesktopDeviceHold.GetAddressOf()))) &&
-                    queueDesktopDeviceHold) {
-                    queueDesktopDevice = queueDesktopDeviceHold.Get();
-                    queueType = self->desktop->GetDesc().Type;
+                if (!self->submission.TryGetCachedDeviceAndType(queueDesktopDevice, queueType)) {
+                    if (SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(queueDesktopDeviceHold.GetAddressOf()))) &&
+                        queueDesktopDeviceHold) {
+                        queueDesktopDevice = queueDesktopDeviceHold.Get();
+                        queueType = self->desktop->GetDesc().Type;
+                    }
                 }
                 allListDevicesValidated = (queueDesktopDevice != nullptr);
             }
-            ComPtr<ID3D12Fence> currentQueueFence;
+            ComPtr<ID3D12Fence> currentQueueFenceHold;
+            ID3D12Fence* currentQueueFence = self->submission.CachedCompletionFenceRaw();
+            const auto ensureCurrentQueueFence = [&]() noexcept -> ID3D12Fence* {
+                if (!currentQueueFence) {
+                    currentQueueFence = self->submission.CachedCompletionFenceRaw();
+                    if (!currentQueueFence) {
+                        currentQueueFenceHold = self->submission.ReferenceCompletionFence();
+                        currentQueueFence = currentQueueFenceHold.Get();
+                    }
+                }
+                return currentQueueFence;
+            };
             auto& guardedLists = tlExecScratch.guardedLists;
             {
                 guardedLists.reserve(count);
@@ -1909,10 +1927,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             if (spare.fence && spare.value != 0ull) {
                                 const UINT64 olderCompleted = spare.fence->GetCompletedValue();
                                 if (olderCompleted == kRemovedValue || olderCompleted < spare.value) {
-                                    if (!currentQueueFence) {
-                                        currentQueueFence = self->submission.ReferenceCompletionFence();
-                                    }
-                                    if (spare.fence.Get() != currentQueueFence.Get()) {
+                                    if (spare.fence.Get() != ensureCurrentQueueFence()) {
                                         olderQueueFence = spare.fence.Get();
                                     }
                                 }
@@ -2004,6 +2019,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     timestamps.resize(native.size(), nullptr);
                 }
                 native.push_back(list->desktop.Get());
+                decayAfter.push_back(RecordedCmdListNeedsDecayAfter(list) ? 1u : 0u);
                 if (anyTimestamps) {
                     timestamps.push_back(&list->timestamps);
                 }
@@ -2473,11 +2489,14 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             retain(upload.keepAlive);
                             retain(rawArenaReadbacks.before.keepAlive);
                             native.insert(native.begin(), prologues.begin(), prologues.begin() + prologueCount);
+                            decayAfter.insert(decayAfter.begin(), prologueCount, 0u);
                             if (anyTimestamps) timestamps.insert(timestamps.begin(), prologueCount, nullptr);
                             if (appendSnapshot) {
                                 // Submit the post-snapshot after buffer decay, but
                                 // use one retirement marker for the entire batch.
+                                if (!decayAfter.empty()) decayAfter.back() = 1u;
                                 native.push_back(rawArenaReadbacks.after.list.Get());
+                                decayAfter.push_back(1u);
                                 retain(rawArenaReadbacks.after.keepAlive);
                             }
                         } catch (const std::bad_alloc&) {
@@ -2491,7 +2510,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             static_cast<UINT>(native.size()), native.data(), std::move(completionOpts),
                             completionFenceOut, keepAlive, allListDevicesValidated,
                             /*keepAliveAlreadyDeduplicated=*/true, subTimingsPtr,
-                            &readbackOrder.nativeExecuted, prologueCount);
+                            &readbackOrder.nativeExecuted, prologueCount, decayAfter);
                         completionAttached = hasAsyncCompletionWork && SUCCEEDED(result) && completionFence != 0ull;
                     } else if (SUCCEEDED(result)) {
                         result = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
@@ -2518,8 +2537,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             }
                         }
                     }
-                    if (readbackOrder.nativeExecuted && completionFence != 0ull && !currentQueueFence) {
-                        currentQueueFence = self->submission.ReferenceCompletionFence();
+                    if (readbackOrder.nativeExecuted && completionFence != 0ull) {
+                        ensureCurrentQueueFence();
                     }
                     const HRESULT orderHr = crossQueueGuard.Finish(
                         readbackOrder.nativeExecuted, currentQueueFence, completionFence);
@@ -2541,7 +2560,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             pc_compat::NotePlacedBufferReadbackQueued();
                         }
                         writebackTimeline.Commit(self, writebackPoint, S_OK,
-                            currentQueueFence.Get(), completionFence);
+                            currentQueueFence, completionFence);
                         if (sync_diag::ActiveRing()) {
                             // guardedLists is sorted for locking, not execution.
                             // Join the diagnostic GPU marker to the actual native
@@ -2549,7 +2568,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             for (UINT i = 0; i < count; ++i) {
                                 const auto* list = static_cast<const ScarlettCommandList*>(lists[i]);
                                 sync_diag::Note(sync_diag::NativeListIdentity,
-                                    sync_diag::Ptr(currentQueueFence.Get()), completionFence,
+                                    sync_diag::Ptr(currentQueueFence), completionFence,
                                     sync_diag::Ptr(list->desktop.Get()), sync_diag::Ptr(list),
                                     list->recordingGeneration, i, list->recentOpTotal);
                                 const UINT32 retained = (std::min)(list->recentOpTotal,
@@ -2576,7 +2595,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                         (UINT64(op.flags) << 40);
                                 }
                                 sync_diag::Note(sync_diag::NativePublicationList,
-                                    sync_diag::Ptr(currentQueueFence.Get()), completionFence,
+                                    sync_diag::Ptr(currentQueueFence), completionFence,
                                     sync_diag::Ptr(list), list->recordingGeneration,
                                     sha, dimensions, tail);
                             }
@@ -2604,13 +2623,11 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 const UINT64 submitEnd = phaseProfileEnabled ? queryNowTicks() : 0ull;
 
                 if (submitted) {
-                    if (!currentQueueFence) {
-                        currentQueueFence = self->submission.ReferenceCompletionFence();
-                    }
+                    ensureCurrentQueueFence();
                     for (auto* list : guardedLists) {
                         UINT64 retirementValue = completionFence;
                         if (retirementValue) {
-                            if (list->translatedSubmitFence.Get() != currentQueueFence.Get()) {
+                            if (list->translatedSubmitFence.Get() != currentQueueFence) {
                                 list->translatedSubmitFence = currentQueueFence;
                             }
                         } else {
@@ -2630,11 +2647,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 }
                 const UINT64 trackingEnd = phaseProfileEnabled ? queryNowTicks() : 0ull;
                 if (submitted && !recordedValueWrites.empty()) {
-                    if (!currentQueueFence) {
-                        currentQueueFence = self->submission.ReferenceCompletionFence();
-                    }
+                    ensureCurrentQueueFence();
                     GpuValueSyncHub::Instance().RecordBatchWrites(
-                        self, currentQueueFence.Get(), completionFence,
+                        self, currentQueueFence, completionFence,
                         completionAttached ? writebackPoint : pc_compat::DeferredPublicationPoint{},
                         recordedValueWrites);
                     if (HeldQueueHub::Instance().HasAnyHeld()) {
@@ -2643,11 +2658,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 }
                 const UINT64 valueEnd = phaseProfileEnabled ? queryNowTicks() : 0ull;
                 if (submitted && execDescriptors && completionFence > 0ull) {
-                    if (!currentQueueFence) {
-                        currentQueueFence = self->submission.ReferenceCompletionFence();
-                    }
-                    if (currentQueueFence) {
-                        execDescriptors->TrackDirectCbvSubmittedFence(currentQueueFence.Get(), completionFence);
+                    if (ensureCurrentQueueFence()) {
+                        execDescriptors->TrackDirectCbvSubmittedFence(currentQueueFence, completionFence);
                     }
                     execDescriptors->RetireCompletedDirectCbvBounds(/*allowFlip=*/false);
                 }
