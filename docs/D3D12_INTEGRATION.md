@@ -23,6 +23,7 @@ static DLL imports:
 `d3d12_xs_indirect_payload_test.exe`,
 `d3d12_xs_allocator_fences_test.exe`,
 `d3d12_xs_queue_sync_test.exe`, and
+`d3d12_xs_binding_uma_coherency_test.exe`, and
 `d3d12_xs_test.exe`.
 
 ## Command-list recording modules
@@ -388,8 +389,12 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
   out-of-range records; diagnostics are charged once per group or round.
   A live-batch append emits no new clamp or root-changing operation. The
   translated compute recorder reuses native PSO/root bindings only when the
-  native state epoch still matches; new clamps invalidate that epoch. Root-
-  changing indirect signatures remain rejected. This does not merge separate
+  native state epoch still matches; new clamps invalidate that epoch.
+  Contiguous `CONSTANT + DISPATCH` indirect signatures (without raw GPU VAs)
+  are translated via `kFlagPreservePrefix` and `plan.cs.userData` remapping,
+  invalidating cached compute root constants/BindSame state after execution;
+  indirect signatures carrying raw GPU VAs or unsupported root arguments
+  remain rejected. This does not merge separate
   ExecuteIndirect calls or skip resource validation, barriers or refreshes. Inactive counted records cost nothing. A GPU
   counter tracks limited records for diagnostics/readback tests. Arguments
   and count buffers remain unmodified. Scratch growth carries the budget;

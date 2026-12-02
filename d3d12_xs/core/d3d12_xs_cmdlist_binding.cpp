@@ -1342,6 +1342,14 @@ bool TryRecordTranslatedComputeOptimized(
             execIn.cmdSig, execIn.maxCount,
             execIn.argBuffer, execIn.argOffset,
             execIn.countBuffer, execIn.countOffset);
+        if (execIn.mutatesRootConstants) {
+            // Indirect CONSTANT arguments mutate desktop root constants on the GPU;
+            // drop the CPU shadow so later dispatches re-upload staged constants.
+            state.lastUdParam = UINT_MAX;
+            state.lastUdCount = 0u;
+            state.bindSame.valid = false;
+            bindSameEligible = false;
+        }
     } else {
         desktop->Dispatch(groupsX, groupsY, groupsZ);
     }
@@ -2349,7 +2357,8 @@ HRESULT ResolveDemandedComputePipeline(ScarlettCommandList& list, bool* attempte
 bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     ID3D12CommandSignature* cmdSig, UINT maxCount, ID3D12Resource* clampedArgs,
     UINT64 clampedArgOffset, ID3D12Resource* countBuf, UINT64 countOffset,
-    bool* outMayMutateLiveBatchInputs) noexcept
+    bool* outMayMutateLiveBatchInputs,
+    bool mutatesRootConstants) noexcept
 {
     if (outMayMutateLiveBatchInputs) {
         *outMayMutateLiveBatchInputs = true;
@@ -2385,6 +2394,7 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     ScopedActiveComputeRefreshList activeRefreshGuard(this, context.refresh.listGeneration);
     OptTranslatedComputeExec exec{};
     exec.isIndirect = true;
+    exec.mutatesRootConstants = mutatesRootConstants;
     exec.cmdSig = cmdSig;
     exec.maxCount = maxCount;
     exec.argBuffer = clampedArgs;

@@ -23,6 +23,7 @@
 | DEMO-CLEAR-01 | P1 | `11be663` 修复，13:07 部署 DLL 回归通过 | Committed RTV 清除使 Close 失败 |
 | UAV-01 | P1 | `292ce6e` 修复并回归通过 | Compute Dispatch 绕过 `EnqueueNativeBarrier` 导致双份 UAV 屏障 |
 | LAZY-BINDLESS-01 | P0 | 已修复并 150s 原游戏实测通过 | `d6f5b37` 清除 Lazy 签名引发后台 bindless 扫描提前全量物化与加载停滞 |
+| INDIRECT-CONST-01 | P1 | 已修复，单测与 8 项 Demo 压测通过 | `PrepareIndirectCommandSignature` 一刀切拒绝合法的 `CONSTANT + DISPATCH` 签名导致 32 次 Indirect Dispatch 静默跳过 |
 
 ### UMA-01 — 内存脏页失效
 
@@ -62,7 +63,7 @@ FAIL line 1762: SUCCEEDED(activeUnmapHr) && !unmapUpload.list
 
 ## Xbox Voxel Demo 独立端到端回归
 
-2026-12-02，独立 GDKX 261000 Scarlett/Windows 双端测试台 [Xbox Voxel Demo](https://github.com/Tiny-Lane/xbox-voxel-demo)（`18d378b`，本地 `../gdkx-3d-demo/`）。两端使用同源 VS/PS/CS，PCSH 转译及 DXIL 验证 3/3，实际运行、Compute/Gfx PSO 回放预热、最终 GPU 读回。XGameRuntime/XUser 本地登录、XMem allocation/query/free、XG layout、V1 title hook 回调均成功。
+2026-12-02，独立 GDKX 261000 Scarlett/Windows 双端测试台 [Xbox Voxel Demo](https://github.com/Tiny-Lane/xbox-voxel-demo)（`18d378b`，本地 `../xbox-voxel-demo/`）。两端使用同源 VS/PS/CS，PCSH 转译及 DXIL 验证 3/3，实际运行、Compute/Gfx PSO 回放预热、最终 GPU 读回。XGameRuntime/XUser 本地登录、XMem allocation/query/free、XG layout、V1 title hook 回调均成功。
 
 **二进制基线**：10:43 部署的 `bin/d3d12_xs.dll` SHA256 `db0a656deffa0bb3dcc0c6c24a1b8fbb621264615f47abd33804c26acf7693e9`，不等同于最新 HEAD。源代码截至 `0fa9eaa` 已有 UMA-01、AMB-01、UMA-03 修复；本轮未重编译主仓库，故不据此关闭新问题或认定它们仍存在于 HEAD。
 
@@ -208,15 +209,15 @@ PC/Compute prewarm/Gfx prewarm/冷/热全部退出0；真实 BVH/反射/动态 B
 
 同哈希 Performance 长跑记录（2048 Close、65504 Dispatch）：standard compute284.05ms、tblUma7.41ms、table scans67551、memo67549、bufSrvs4、实际 refresh0；uma-tiled compute400.51ms、tblUma116.58ms、scans67551、refresh calls67551、defSync2047(8.02MB)、wwDirty2046。普通 SRV 的空刷新成本已显著下降，但真实动态数据仍需同步；不能把全部116.58ms认作冗余。相较早期472.13ms快照的配置不同，非严格同配置 A/B。
 
-原游戏最新已有实测 `vicebox/runner/build/verify_post_refactor_verify/`，13:14结束，150秒超时，scene3d_presented=0、presents3d=0，故不能用其 UI FPS 或零跳过计数证明此前3D性能及光照问题修复。该次运行的实际热点：execLists6801.90ms，其中mirrorSync3857.60ms；后台 retire comRelease3788.65ms（异步，不能与提交时长直接相加）；93707动态表分配、93687释放、peakUsed63、pool pressure drain0，raw matDecode105972、matVisit20368、matHistoryHit202596。该场景未出现描述符池压力，但 churn 仍高；仅列性能调查目标，未证明可删除的重复工作。待实际进入相同3D场景，再做 descriptor pool/Raw materialization、镜像提交与 retire 成本对比。未重新启动原游戏，未证明是否有新的3D启动阻塞。
+原游戏历史实测目录 `verify_post_refactor_verify/`，13:14结束，150秒超时，scene3d_presented=0、presents3d=0，故不能用其 UI FPS 或零跳过计数证明此前3D性能及光照问题修复。该次运行的实际热点：execLists6801.90ms，其中mirrorSync3857.60ms；后台 retire comRelease3788.65ms（异步，不能与提交时长直接相加）；93707动态表分配、93687释放、peakUsed63、pool pressure drain0，raw matDecode105972、matVisit20368、matHistoryHit202596。该场景未出现描述符池压力，但 churn 仍高；仅列性能调查目标，未证明可删除的重复工作。待实际进入相同3D场景，再做 descriptor pool/Raw materialization、镜像提交与 retire 成本对比。未重新启动原游戏，未证明是否有新的3D启动阻塞。
 
 ### 测试框架剩余缺陷（不属于兼容层）
 
 - TEST-VAL-01 (P1)：`validators/validate_run.py::validate_structured_result` 在 expected_frames=60、require_present=True 时，输入合法零错误 checks、present=True、presents=1 仍返回 (True, [])；同函数不接收 expected scenario，无法校验错误场景。stdout fallback 也只要求任意正数 present。修复应要求实际目标声明的精确或最低呈现次数、场景/资源模式与请求一致；保留预期只呈现一次的场景显式配置。增加负向回归。
 - TEST-BASE-01 (P1)：`compare_with_baseline` 仅比较 mode/frames/dispatches/profile/present/console（且要求双方都有字段）。传入同 mode、不同 api_probe 与 trace 的两个 scenario，实际返回 comparable=True。应使用有效配置比较（api probe、反射、streaming、display、初始状态、trace/debug/audit、capture、硬件/驱动和 workload 等），缺失关键字段标不可比/未知；允许对比不同兼容层 hash 而不将其视为配置错误。
-- 迁移仍为进行中：boxpcxs-test 已有单一入口、通用采集/报告、manifest V1、5项自测；Demo wrapper 已实际调用，但迁移改动尚未提交；检查时框架未配置 git remote，vicebox 未找到框架引用，仍保留自己的 runner。框架 run.ps1 仍直接构造 XBOX_VOXEL_DEMO_* 环境变量并假定双端 GPU checks，需移至 manifest/target adapter，补齐 passive target 支持之后再删除重复实现。不将本项定为兼容层缺陷。
+- 历史检查快照（后续已完成迁移）：当时独立测试框架原型（原名 boxpcxs-test，现已定型为 boxpcxs-runner）尚未完成 passive/mapped 目标迁移与硬编码清理；现已完成解耦拆分，见 boxpcxs-runner/docs/ARCHITECTURE.md。
 
-本轮检查不修改生产代码、不覆盖 DLL、不提交其他 Agent 的迁移修改。完整迁移原则见 TEST_FRAMEWORK_GUIDE.md。
+本轮检查不修改生产代码、不覆盖 DLL、不提交其他 Agent 的迁移修改。
 
 ## 2026-12-02 14:02 Demo 描述符与跨队列扩展
 
@@ -293,3 +294,21 @@ ALL TESTS PASSED: Xbox ABI and host entry verified with 0 leaks
 ## 已有修复基线
 
 `cecb26b`（heap epoch、slot claim、预扫描）；`d64d9bc`（PSV0 分类、Indirect batch）；`a2a8c23`（容量回收、VA 失效）；`003d1d0`（UAV 分类与 Alias epoch）；`52a37ef`（废弃 helper、只写字段）；`86ff7ff`（ARENA-02 active page unmap）；`645203c`（UMA-01）；`eecc5fb`（AMB-01）；`0fa9eaa`（UMA-03）；`1046084`（DESC-02）；`a70ce35`（DESC-03）；`8fef62e`（AMB-02）；`d6f5b37`（DEMO-UMA-01/02）；`4ceb4df`（DEMO-PERF-01）；`292ce6e`（UAV-01）；`bfe553b`（DEMO-DEVICE-01）；`11be663`（DEMO-CLEAR-01）；`1457ecb`（DEMO-LIST-01）；以及本轮 `LAZY-BINDLESS-01` + Descriptor 失效粒度收敛 + 表扫描 `ListRefreshMemo` 修复。
+
+## 2026-12-02 五仓运行框架拆分与 INDIRECT-CONST-01 根修
+
+### INDIRECT-CONST-01 — 合法 `CONSTANT + DISPATCH` 间接命令签名被拒绝
+
+- **复现证据**：扩展后的 `xbox-voxel-demo` 新增 `indirect-batch`、`hdr-alias`、`heavy-stress` 及其 `uma-*` 压测变体。PC 原生全部 0 错误，Xbox 兼容层在 4 个带 Indirect 批处理的模式均稳定复现 `indirect_errors=32`。
+- **根因**：`core/translated_gfx/translated_gfx_indirect.cpp::PrepareIndirectCommandSignature` 将所有 `hasRootArgs || numArguments != 1u` 的 Command Signature 一律判定为 `RootArgsOrStride` skip，误拒了不含 raw Xbox GPU VA 的合法 `D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT + DISPATCH` 签名。
+- **修复**：
+  - `translated/translated_indirect_clamp.h` / `translated_indirect_shader.h` / `translated_indirect_clamp.cpp`：新增 `kFlagPreservePrefix = 1u << 2`，在 GPU clamp shader 中保留 `[0, payloadOffsetBytes)` 前缀常量与尾部字节，仅对负载做 clamp 与预算准入，并对超 count 的非活跃记录全零清零。
+  - `core/d3d12_xs_internal.h` / `core/d3d12_xs_device.cpp`：在 `CommandSignatureMeta` 记录最多 8 个 `ConstantArg`、`hasUnsupportedRootArgs` 与 `hasLeadingPadding`，仍严格拒绝任何含 raw GPU VA 的 VB/IB/CBV/SRV/UAV 间接参数。
+  - `core/translated_gfx/translated_gfx_indirect.cpp`：放行连续 `CONSTANT + DISPATCH`，新增 `ResolveTranslatedComputeIndirectCommandSignature` 经 `plan.cs.userData` 重映射到原生 `desktopUserDataParamIndex` 并缓存原生 `ID3D12CommandSignature`（持有 `ComPtr<ID3D12RootSignature>` 防 ABA 复用）。
+  - `core/binding/cmdlist_binding_internal.h` / `core/d3d12_xs_cmdlist_binding.cpp`：`ExecuteIndirect` 修改根常量后主动失效 `lastUdParam`/`lastUdCount` 与 `bindSame`。
+- **验收**：`test_indirect_payload.cpp` 新增 Regression 5（`kFlagPreservePrefix` 单次 `Record` 与 `OpenLiveBatch` 含计数截断、wide-X 回退、乘积溢出的 GPU 读回一致性校验），全套 `d3d12_xs` 常规单测零警告通过；经 `boxpcxs-runner/run.ps1 -Manifest xbox-voxel-demo-runner/runner-manifest.json -Profile Performance` 实测 8 个核心/压测模式双端全过、7 项 GPU 检查全 0 错误（`indirect-batch` / `uma-indirect-batch` 均 `indirect_errors=0`，`heavy-stress` / `uma-heavy-stress` 均 0 错误）。
+- **验收**：`test_indirect_payload.cpp` 新增 Regression 5（`kFlagPreservePrefix` 单次 `Record` 与 `OpenLiveBatch` 含计数截断、wide-X 回退、乘积溢出的 GPU 读回一致性校验），全套 `d3d12_xs` 常规单测零警告通过；经 `boxpcxs-runner/run.ps1 -Manifest xbox-voxel-demo-runner/runner-manifest.json -Profile Performance` 实测 8 个核心/压测模式双端全过、7 项 GPU 检查全 0 错误（`indirect-batch` / `uma-indirect-batch` 均 `indirect_errors=0`，`heavy-stress` / `uma-heavy-stress` 均 0 错误）。
+
+### 五仓拆分后的原游戏 150s 真机验收
+
+- 通过全新迁移的 `boxpcxs-runner/run.ps1 -Action test -ConsoleProfile XSS -UpscalerMode Off -Preset raw_views_candidate -NativeHost -Duration 150`（`verify_runner_migration_verify`）跑满 150s：`exit_code=0`、`crashed=False`、`gpu_device_failure=null`、`cmdlist_close_fail=0`、`execFailed=0`、`TR_SKIP: all 0`、`resOom=0`；进入 `3d_extended_flow`（20 帧 3D、`presented=19`、`med=220.69 ms`、17 张非纯色截图核验正常），`asyncDetile=1,248/1,248`、`asyncCopy=3,026/3,026`、`TR_IND indDisp=1,595 / indMesh=5,086`、`TR_CLAMP open=4,029 / add=2,011 / csOpen=57 / csAdd=402`、`VRAM PEAK=3,949.5/7,180.0 MB`、`reclaims=0`，退出后驱动器映射自动清理无残留。

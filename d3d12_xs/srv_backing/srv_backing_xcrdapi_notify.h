@@ -593,7 +593,7 @@ inline void ProbeMipOnDemandActiveBase(
     const UINT64 aliasedAddr = TranslateScarlettUmaAlias(titleAddr);
     const bool hasDistinctAlias = (aliasedAddr != 0ull && aliasedAddr != titleAddr);
     // Never probe unviewed top mips [0 .. viewedHeldBase - 1] on tiled streaming textures:
-    // GTA VI aliases unstreamed top mip VAs with neighboring resident textures.
+    // Streaming titles may alias unstreamed top mip VAs with neighboring resident textures.
     const UINT startMip = (viewedHeldBase > 0u)
         ? viewedHeldBase
         : ((minMipFloor < layout.mipLevels) ? minMipFloor : (layout.mipLevels - 1u));

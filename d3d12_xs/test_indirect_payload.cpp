@@ -833,9 +833,91 @@ int main()
     constexpr UINT wideBatchOutBytes = wideBytes + sizeof(wideThreadInput);
     const UINT wideBatchReadAt = allocReadback(wideBatchOutBytes);
     const UINT wideBatchBudgetAt = allocReadback(8u);
-    CHECK(rbCursor <= kReadbackBytes);
     copyCommon(wideBatchScratch.Arguments(), wideBatchReadAt, wideBatchOutBytes);
     copyCommon(wideBatchScratch.Budget(), wideBatchBudgetAt, 8u);
+
+    // Regression 5: kFlagPreservePrefix (CONSTANT + DISPATCH/DispatchX) single vs live-batch parity.
+    constexpr UINT prefixStride = 24u;
+    constexpr UINT prefixDispatchInput[]{
+        0x11110001u, 0x22220001u, 4u, 2u, 1u, 0xaaaa0001u,        // active normal record
+        0x11110002u, 0x22220002u, 1048577u, 1u, 1u, 0xaaaa0002u,  // active wide-X overflow -> fallback 65535
+        0x11110003u, 0x22220003u, 65535u, 65535u, 1u, 0xaaaa0003u,// active product overflow -> zeroed payload, preserved prefix/trail
+        0xdead0001u, 0xdead0002u, 8u, 8u, 1u, 0xdead0003u,        // inactive (record 3 >= count 3) -> full zero
+    };
+    constexpr UINT prefixDispatchXInput[]{
+        0x33330001u, 13u, 5u, 2u, 0x20u, 0xbbbb0001u,             // thread dimensions -> 4x3x2, keep prefix & flags/trail
+        0x33330002u, 0u, 5u, 1u, 0x20u, 0xbbbb0002u,              // zero axis -> 0x0x0, keep prefix & flags/trail
+    };
+    ComPtr<ID3D12Resource> prefixDispatchUpload, prefixDispatchXUpload, prefixCountUpload;
+    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(prefixDispatchInput), prefixDispatchUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(prefixDispatchXInput), prefixDispatchXUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(UINT), prefixCountUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(prefixDispatchUpload->Map(0, &noRead, &cpu)));
+    std::memcpy(cpu, prefixDispatchInput, sizeof(prefixDispatchInput));
+    prefixDispatchUpload->Unmap(0, nullptr);
+    CHECK(SUCCEEDED(prefixDispatchXUpload->Map(0, &noRead, &cpu)));
+    std::memcpy(cpu, prefixDispatchXInput, sizeof(prefixDispatchXInput));
+    prefixDispatchXUpload->Unmap(0, nullptr);
+    CHECK(SUCCEEDED(prefixCountUpload->Map(0, &noRead, &cpu)));
+    const UINT prefixActualCount = 3u;
+    std::memcpy(cpu, &prefixActualCount, sizeof(prefixActualCount));
+    prefixCountUpload->Unmap(0, nullptr);
+
+    ScarlettIndirectClampPass::BatchJob prefixJobA{};
+    prefixJobA.source = prefixDispatchUpload.Get();
+    prefixJobA.count = prefixCountUpload.Get();
+    prefixJobA.options.kind = IndirectArgumentKind::Dispatch;
+    prefixJobA.options.strideBytes = prefixStride;
+    prefixJobA.options.payloadOffsetBytes = 8u;
+    prefixJobA.options.maxRecords = 4u;
+    prefixJobA.options.flags =
+        ScarlettIndirectClampPass::kFlagPreservePrefix | ScarlettIndirectClampPass::kFlagHasCountBuffer;
+    prefixJobA.options.writeCountToScratch = true;
+    prefixJobA.options.dstArgsOffsetBytes = 0u;
+    prefixJobA.options.syncSourceUavBeforeRead = false;
+
+    constexpr UINT prefixJobABytes = sizeof(prefixDispatchInput) + sizeof(UINT);
+    ScarlettIndirectClampPass::BatchJob prefixJobB{};
+    prefixJobB.source = prefixDispatchXUpload.Get();
+    prefixJobB.options.kind = IndirectArgumentKind::Dispatch;
+    prefixJobB.options.strideBytes = prefixStride;
+    prefixJobB.options.payloadOffsetBytes = 4u;
+    prefixJobB.options.maxRecords = 2u;
+    prefixJobB.options.flags =
+        ScarlettIndirectClampPass::kFlagPreservePrefix | ScarlettIndirectClampPass::kFlagXboxDispatchX;
+    prefixJobB.options.threadGroupSize = {4u, 2u, 1u};
+    prefixJobB.options.dstArgsOffsetBytes = prefixJobABytes;
+    prefixJobB.options.syncSourceUavBeforeRead = false;
+
+    ScarlettIndirectClampPass::ListScratch prefixSingleScratch, prefixBatchScratch;
+    CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, prefixSingleScratch)));
+    CHECK(SUCCEEDED(pass.BeginList(prefixSingleScratch, 14u)));
+    CHECK(SUCCEEDED(pass.Record(list.Get(), prefixSingleScratch, prefixJobA.source, prefixJobA.count, prefixJobA.options)));
+    CHECK(SUCCEEDED(pass.Record(list.Get(), prefixSingleScratch, prefixJobB.source, nullptr, prefixJobB.options)));
+    pass.FinalizeListToCommon(list.Get(), prefixSingleScratch);
+
+    CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, prefixBatchScratch)));
+    CHECK(SUCCEEDED(pass.BeginList(prefixBatchScratch, 15u)));
+    const ScarlettIndirectClampPass::LiveBatchInputSpec prefixExtras[]{
+        {prefixDispatchXUpload.Get(), 0ull, false},
+    };
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), prefixBatchScratch, 500u, 15u, thread, prefixExtras, 1u, prefixJobA)));
+    CHECK(SUCCEEDED(pass.AppendLiveBatchJob(prefixBatchScratch, 500u, 15u, thread, prefixJobB)));
+    pass.FinalizeListToCommon(list.Get(), prefixBatchScratch);
+
+    constexpr UINT prefixOutBytes = prefixJobABytes + sizeof(prefixDispatchXInput);
+    const UINT prefixSingleReadAt = allocReadback(prefixOutBytes);
+    const UINT prefixSingleBudgetAt = allocReadback(8u);
+    const UINT prefixBatchReadAt = allocReadback(prefixOutBytes);
+    const UINT prefixBatchBudgetAt = allocReadback(8u);
+    CHECK(rbCursor <= kReadbackBytes);
+    copyCommon(prefixSingleScratch.Arguments(), prefixSingleReadAt, prefixOutBytes);
+    copyCommon(prefixSingleScratch.Budget(), prefixSingleBudgetAt, 8u);
+    copyCommon(prefixBatchScratch.Arguments(), prefixBatchReadAt, prefixOutBytes);
+    copyCommon(prefixBatchScratch.Budget(), prefixBatchBudgetAt, 8u);
 
     barrier.Transition.pResource = scratch.Arguments();
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
@@ -1011,6 +1093,26 @@ int main()
     CHECK(words[wideBatchBudgetAt / 4u] == expectedWideBatchCost &&
           words[wideBatchBudgetAt / 4u + 1u] == 3u);
 
+    // Verify Regression 5: kFlagPreservePrefix single Record and live-batch parity.
+    const UINT expectedPrefix[]{
+        // Job A: 2-dword prefix + Dispatch + 1-dword trail, counted (3 of 4 active) + written count.
+        0x11110001u, 0x22220001u, 4u, 2u, 1u, 0xaaaa0001u,
+        0x11110002u, 0x22220002u, 65535u, 1u, 1u, 0xaaaa0002u,
+        0x11110003u, 0x22220003u, 0u, 0u, 0u, 0xaaaa0003u,
+        0u, 0u, 0u, 0u, 0u, 0u,
+        3u,
+        // Job B: 1-dword prefix + DispatchX (thread dims 4x2x1) + flags + 1-dword trail.
+        0x33330001u, 4u, 3u, 2u, 0x20u, 0xbbbb0001u,
+        0x33330002u, 0u, 0u, 0u, 0x20u, 0xbbbb0002u,
+    };
+    static_assert(sizeof(expectedPrefix) == prefixOutBytes);
+    const UINT expectedPrefixCost = (8u + 65535u + 24u) * 64u;
+    for (const auto [readAt, budgetAt] : std::array<std::pair<UINT, UINT>, 2>{
+             {{prefixSingleReadAt, prefixSingleBudgetAt}, {prefixBatchReadAt, prefixBatchBudgetAt}}}) {
+        CHECK(std::memcmp(words + readAt / 4u, expectedPrefix, sizeof(expectedPrefix)) == 0);
+        CHECK(words[budgetAt / 4u] == expectedPrefixCost && words[budgetAt / 4u + 1u] == 2u);
+    }
+
     readback->Unmap(0, &noRead);
     std::puts("PASS: console mesh record layouts, single/batch parity and wide-X fallback");
     std::puts("PASS: grouped GPU admission across standalone groups and batch rounds; exact counted tail and saturation");
@@ -1018,5 +1120,6 @@ int main()
     std::puts("PASS: 12 Graphics Indirect records, intervening GPU producer and signed indexed base vertex");
     std::puts("PASS: GPU-written indirect payloads, large group counts, counted chunks and DispatchX flags");
     std::puts("PASS: multi-record heterogeneous batching, tail reclamation, hazard split, counted tail and wide-X live-batch parity");
+    std::puts("PASS: kFlagPreservePrefix CONSTANT+DISPATCH/DispatchX single and live-batch parity");
     return 0;
 }

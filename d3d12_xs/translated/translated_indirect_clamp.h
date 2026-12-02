@@ -28,6 +28,7 @@ class ScarlettIndirectClampPass final {
 public:
     static constexpr UINT kFlagHasCountBuffer = 1u << 0;
     static constexpr UINT kFlagXboxDispatchX = 1u << 1;
+    static constexpr UINT kFlagPreservePrefix = 1u << 2;
     static constexpr UINT kFlagXboxMeshX = 1u << 6;
     static constexpr UINT kXboxMeshXArgumentBytes = 4u * sizeof(UINT);
 

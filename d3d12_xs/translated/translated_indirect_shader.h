@@ -28,6 +28,7 @@ struct Job
 
 static const uint kHasCountBuffer = 1u;
 static const uint kDispatchX = 2u;
+static const uint kPreservePrefix = 4u;
 static const uint kWriteCount = 8u;
 static const uint kUseThreadDimensions = 0x20u;
 static const uint kMaxGroupsAxisX = 1048576u;
@@ -181,8 +182,11 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
 {
     const bool valid = lane < validLanes;
     const bool active = valid && record < activeCount;
-    uint src = job.srcArgsOffsetBytes + record * job.strideBytes + job.payloadOffsetBytes;
-    uint dst = job.dstArgsOffsetBytes + record * job.strideBytes;
+    const bool preservePrefix = (job.flags & kPreservePrefix) != 0u;
+    uint srcBase = job.srcArgsOffsetBytes + record * job.strideBytes;
+    uint src = srcBase + job.payloadOffsetBytes;
+    uint dstBase = job.dstArgsOffsetBytes + record * job.strideBytes;
+    uint dst = preservePrefix ? (dstBase + job.payloadOffsetBytes) : dstBase;
     const bool draw = job.kind <= 1u;
     const uint wordCount = job.kind == 0u ? 4u : (job.kind == 1u ? 5u : 3u);
     uint4 first = uint4(0u, 0u, 0u, 0u);
@@ -250,6 +254,12 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
         first.xy = uint2(0u, 0u);
         if (!draw) first.z = 0u;
     }
+    if (preservePrefix) {
+        for (uint p = 0u; p < job.payloadOffsetBytes; p += 4u) {
+            uint pref = active ? LoadInput(job.srcSlot, srcBase + p) : 0u;
+            g_dstArgs.Store(dstBase + p, pref);
+        }
+    }
     g_dstArgs.Store3(dst, first.xyz);
     if (wordCount >= 4u) {
         g_dstArgs.Store(dst + 12u, first.w);
@@ -257,13 +267,20 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
     if (wordCount == 5u) {
         g_dstArgs.Store(dst + 16u, last);
     }
-    const uint sourceBytes = job.strideBytes - job.payloadOffsetBytes;
-    for (uint i = wordCount * 4u; i < job.strideBytes; i += 4u) {
-        uint trail = 0u;
-        if (active && i < sourceBytes) {
-            trail = LoadInput(job.srcSlot, src + i);
+    if (preservePrefix) {
+        for (uint i = job.payloadOffsetBytes + wordCount * 4u; i < job.strideBytes; i += 4u) {
+            uint trail = active ? LoadInput(job.srcSlot, srcBase + i) : 0u;
+            g_dstArgs.Store(dstBase + i, trail);
         }
-        g_dstArgs.Store(dst + i, trail);
+    } else {
+        const uint sourceBytes = job.strideBytes - job.payloadOffsetBytes;
+        for (uint i = wordCount * 4u; i < job.strideBytes; i += 4u) {
+            uint trail = 0u;
+            if (active && i < sourceBytes) {
+                trail = LoadInput(job.srcSlot, src + i);
+            }
+            g_dstArgs.Store(dstBase + i, trail);
+        }
     }
 }
 

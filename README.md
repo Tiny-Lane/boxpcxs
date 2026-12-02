@@ -33,6 +33,7 @@ The compatibility modules expose [common/title_hooks_abi.h](common/title_hooks_a
 | `Import-VsDevEnv.ps1` | Discovers and imports the Visual Studio x64 MSVC and Windows SDK toolchain environment into PowerShell |
 | `Invoke-MsvcNinjaCompile.ps1` | Wraps `cl.exe /sourceDependencies` to emit locale-independent ASCII include dependencies for Ninja |
 | `ModuleBuildCommon.ps1` | Shared PowerShell build helpers for Ninja/MSVC module scripts |
+| `Setup-LocalGamingServices.ps1` | Configures `HKLM:\SOFTWARE\Microsoft\GamingServices\ForceUseLocalServices` (`-Status` / `-Disable`) for local `xgameruntime.dll` shim loading |
 | `inspect_indirect_trace.py` | Offline analyzer (with `--self-test`) for v2 D3D12 sync diagnostic rings (`*.sync.bin`) covering indirect dispatch events |
 
 ## Build & Test
@@ -79,3 +80,11 @@ Title-specific adapter repositories integrate without modifying this repository:
 - [STATUS_MATRIX.md](STATUS_MATRIX.md) -- module-by-module export, build, and test matrix
 - [docs/D3D12_INTEGRATION.md](docs/D3D12_INTEGRATION.md) -- D3D12 build and launch integration
 - [docs/DEVELOPMENT_AUDIT.md](docs/DEVELOPMENT_AUDIT.md) -- source-backed findings, regression reproductions, and repair progress
+
+## Companion Repositories
+
+`boxpcxs` stays strictly free of title-specific code and test harnesses. Companion open-source repositories:
+
+- [Tiny-Lane/boxpcxs-runner](https://github.com/Tiny-Lane/boxpcxs-runner) -- target-agnostic runner, GDKX mapped-package launcher, diagnostic collector, offline PSO precompiler, and automated test framework
+- [Tiny-Lane/xbox-voxel-demo](https://github.com/Tiny-Lane/xbox-voxel-demo) -- pure Windows/Xbox Scarlett deterministic 3D voxel workload and stress benchmark
+- [Tiny-Lane/xbox-voxel-demo-runner](https://github.com/Tiny-Lane/xbox-voxel-demo-runner) -- declarative `runner-manifest.json` and cooperative `BoxPcXsTitleHooksV1` adapter for `xbox-voxel-demo`

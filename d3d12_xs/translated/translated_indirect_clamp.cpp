@@ -343,6 +343,7 @@ bool ValidateOptionsBasic(
     constexpr UINT kAllowedFlags =
         ScarlettIndirectClampPass::kFlagHasCountBuffer |
         ScarlettIndirectClampPass::kFlagXboxDispatchX |
+        ScarlettIndirectClampPass::kFlagPreservePrefix |
         ScarlettIndirectClampPass::kFlagXboxMeshX;
 
     if (payloadBytes == 0u ||

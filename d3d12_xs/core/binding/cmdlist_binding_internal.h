@@ -61,6 +61,7 @@ void RefreshComputeTableUmaBuffersTrampoline(
 
 struct OptTranslatedComputeExec {
     bool isIndirect = false;
+    bool mutatesRootConstants = false;
     UINT groupsX = 0u;
     UINT groupsY = 0u;
     UINT groupsZ = 0u;

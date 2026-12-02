@@ -79,16 +79,35 @@ void RegisterCommandSignatureMeta(
             // The desktop header exposes the same union offset via VertexBuffer.Slot.
             meta.staticDispatchFlags = argType == 0x69u ? arg.VertexBuffer.Slot : 0u;
             foundNonPaddingPrimary = true;
-        } else if (!foundNonPaddingPrimary && i + 1u == desc.NumArgumentDescs) {
-            meta.primaryArgumentByteOffset = byteOff;
+        } else {
+            if (!foundNonPaddingPrimary && IndirectArgumentByteSize(arg) > 0u) {
+                meta.hasLeadingPadding = true;
+            }
+            if (!foundNonPaddingPrimary && i + 1u == desc.NumArgumentDescs) {
+                meta.primaryArgumentByteOffset = byteOff;
+            }
         }
         switch (argType) {
         case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
+            meta.hasRootArgs = true;
+            if (arg.Constant.Num32BitValuesToSet > 0u &&
+                meta.constantArgCount < CommandSignatureMeta::kMaxConstantArgs) {
+                meta.constantArgs[meta.constantArgCount++] = CommandSignatureMeta::ConstantArg{
+                    byteOff,
+                    arg.Constant.RootParameterIndex,
+                    arg.Constant.DestOffsetIn32BitValues,
+                    arg.Constant.Num32BitValuesToSet,
+                };
+            } else {
+                meta.hasUnsupportedRootArgs = true;
+            }
+            break;
         case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
         case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
         case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
         case D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT:
             meta.hasRootArgs = true;
+            meta.hasUnsupportedRootArgs = true;
             break;
         default:
             break;

@@ -859,6 +859,14 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept;
 } // namespace cmdlist3d
 
 struct CommandSignatureMeta {
+    struct ConstantArg {
+        UINT byteOffset = 0u;
+        UINT rootParameterIndex = 0u;
+        UINT destOffsetIn32BitValues = 0u;
+        UINT num32BitValuesToSet = 0u;
+    };
+    static constexpr UINT kMaxConstantArgs = 8u;
+
     UINT primaryArgumentType = UINT_MAX;
     UINT primaryArgumentByteOffset = 0u;
     UINT staticDispatchFlags = 0u;
@@ -871,6 +879,10 @@ struct CommandSignatureMeta {
     bool isDispatchMesh = false;
     bool isXboxExtendedDispatch = false;
     bool hasRootArgs = false;
+    bool hasUnsupportedRootArgs = false;
+    bool hasLeadingPadding = false;
+    UINT constantArgCount = 0u;
+    std::array<ConstantArg, kMaxConstantArgs> constantArgs{};
 };
 void RegisterCommandSignatureMeta(
     const void* cmdSigPtr,
@@ -1290,7 +1302,8 @@ struct ScarlettCommandList {
     [[nodiscard]] bool TryRecordTranslatedIndirectCompute(
         ID3D12CommandSignature* cmdSig, UINT maxCount, ID3D12Resource* clampedArgs,
         UINT64 clampedArgOffset, ID3D12Resource* countBuf, UINT64 countOffset,
-        bool* outMayMutateLiveBatchInputs = nullptr) noexcept;
+        bool* outMayMutateLiveBatchInputs = nullptr,
+        bool mutatesRootConstants = false) noexcept;
     void FinalizeTranslatedIndirectScratch() noexcept;
 
     void NotifyIndirectClampBarrierOrWrite(ID3D12Resource* targetResource) noexcept

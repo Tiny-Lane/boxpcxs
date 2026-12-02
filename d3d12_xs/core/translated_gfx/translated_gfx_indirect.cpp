@@ -432,7 +432,139 @@ struct PreparedIndirectCommandSignature {
     UINT clampBaseFlags = 0u;
     bool xboxMeshX = false;
     bool xboxDispatchX = false;
+    bool hasConstantArgs = false;
 };
+
+// Remaps a title command signature containing CONSTANT + DISPATCH onto the
+// translated compute root signature's flattened user-data constant parameter.
+bool ResolveTranslatedComputeIndirectCommandSignature(
+    ID3D12Device* device,
+    ID3D12RootSignature* translatedRoot,
+    const pc_compat::translated_shader_cache::TranslatedStagePlan& csPlan,
+    const CommandSignatureMeta& sigMeta,
+    ComPtr<ID3D12CommandSignature>& outCmdSig) noexcept
+try
+{
+    outCmdSig.Reset();
+    if (!device || !translatedRoot ||
+        csPlan.desktopUserDataParamIndex == UINT_MAX ||
+        csPlan.userDataDwords == 0u ||
+        sigMeta.constantArgCount == 0u ||
+        sigMeta.constantArgCount > CommandSignatureMeta::kMaxConstantArgs) {
+        return false;
+    }
+
+    constexpr UINT kMaxRemappedDescs = 65u;
+    std::array<D3D12_INDIRECT_ARGUMENT_DESC, kMaxRemappedDescs> descs{};
+    UINT descCount = 0u;
+    for (UINT ci = 0u; ci < sigMeta.constantArgCount; ++ci) {
+        const auto& c = sigMeta.constantArgs[ci];
+        for (UINT d = 0u; d < c.num32BitValuesToSet; ++d) {
+            const UINT titleSlot = c.rootParameterIndex;
+            const UINT titleDword = c.destOffsetIn32BitValues + d;
+            UINT matchCount = 0u;
+            UINT targetUdIndex = UINT_MAX;
+            for (const auto& u : csPlan.userData) {
+                if (u.rootKind == pc_compat::translated_shader_cache::kRootKindConstants &&
+                    u.slot == titleSlot && u.dword == titleDword) {
+                    targetUdIndex = u.index;
+                    ++matchCount;
+                }
+            }
+            if (matchCount != 1u || targetUdIndex >= csPlan.userDataDwords) {
+                return false;
+            }
+            if (descCount > 0u &&
+                descs[descCount - 1u].Type == D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT &&
+                descs[descCount - 1u].Constant.RootParameterIndex == csPlan.desktopUserDataParamIndex &&
+                descs[descCount - 1u].Constant.DestOffsetIn32BitValues +
+                    descs[descCount - 1u].Constant.Num32BitValuesToSet == targetUdIndex) {
+                ++descs[descCount - 1u].Constant.Num32BitValuesToSet;
+            } else {
+                if (descCount + 1u >= kMaxRemappedDescs) {
+                    return false;
+                }
+                D3D12_INDIRECT_ARGUMENT_DESC arg{};
+                arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+                arg.Constant.RootParameterIndex = csPlan.desktopUserDataParamIndex;
+                arg.Constant.DestOffsetIn32BitValues = targetUdIndex;
+                arg.Constant.Num32BitValuesToSet = 1u;
+                descs[descCount++] = arg;
+            }
+        }
+    }
+    D3D12_INDIRECT_ARGUMENT_DESC dispatchArg{};
+    dispatchArg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    descs[descCount++] = dispatchArg;
+
+    struct CacheEntry {
+        ID3D12Device* device = nullptr;
+        ComPtr<ID3D12RootSignature> root;
+        UINT byteStride = 0u;
+        UINT descCount = 0u;
+        std::array<D3D12_INDIRECT_ARGUMENT_DESC, kMaxRemappedDescs> descs{};
+        ComPtr<ID3D12CommandSignature> cmdSig;
+    };
+    static constexpr size_t kMaxCacheEntries = 256u;
+    static std::mutex cacheMutex;
+    static ID3D12Device* cachedDevice = nullptr;
+    static std::vector<CacheEntry> cache;
+    static size_t nextEvict = 0u;
+    {
+        const std::lock_guard lock(cacheMutex);
+        if (cachedDevice != device) {
+            cache.clear();
+            nextEvict = 0u;
+            cachedDevice = device;
+        }
+        for (const auto& e : cache) {
+            if (e.root.Get() == translatedRoot &&
+                e.byteStride == sigMeta.byteStride &&
+                e.descCount == descCount &&
+                std::memcmp(e.descs.data(), descs.data(),
+                            static_cast<size_t>(descCount) * sizeof(D3D12_INDIRECT_ARGUMENT_DESC)) == 0) {
+                outCmdSig = e.cmdSig;
+                return outCmdSig != nullptr;
+            }
+        }
+    }
+
+    D3D12_COMMAND_SIGNATURE_DESC nativeDesc{};
+    nativeDesc.ByteStride = sigMeta.byteStride;
+    nativeDesc.NumArgumentDescs = descCount;
+    nativeDesc.pArgumentDescs = descs.data();
+    ComPtr<ID3D12CommandSignature> created;
+    if (FAILED(device->CreateCommandSignature(
+            &nativeDesc, translatedRoot, IID_PPV_ARGS(created.GetAddressOf()))) ||
+        !created) {
+        return false;
+    }
+    {
+        const std::lock_guard lock(cacheMutex);
+        if (cachedDevice == device) {
+            CacheEntry entry{};
+            entry.device = device;
+            entry.root = translatedRoot;
+            entry.byteStride = sigMeta.byteStride;
+            entry.descCount = descCount;
+            std::memcpy(entry.descs.data(), descs.data(),
+                        static_cast<size_t>(descCount) * sizeof(D3D12_INDIRECT_ARGUMENT_DESC));
+            entry.cmdSig = created;
+            if (cache.size() < kMaxCacheEntries) {
+                cache.push_back(std::move(entry));
+            } else {
+                cache[nextEvict] = std::move(entry);
+                nextEvict = (nextEvict + 1u) % kMaxCacheEntries;
+            }
+        }
+    }
+    outCmdSig = std::move(created);
+    return true;
+}
+catch (...) {
+    outCmdSig.Reset();
+    return false;
+}
 
 bool PrepareIndirectCommandSignature(
     void* cmdSig,
@@ -456,15 +588,40 @@ bool PrepareIndirectCommandSignature(
         outPoisonList = true;
         return false;
     }
-    // Reject multi-argument signatures (including indirect VERTEX_BUFFER_VIEW /
-    // INDEX_BUFFER_VIEW / root arguments): their inline records hold raw untranslated
-    // Xbox GPU VAs that would page-fault Desktop ExecuteIndirect.
-    if (out.sigMeta.hasRootArgs ||
-        out.sigMeta.numArguments != 1u ||
+    // Reject signatures carrying raw untranslated Xbox GPU VAs (VB/IB/CBV/SRV/UAV)
+    // or invalid strides. Contiguous 32-bit CONSTANT arguments followed by a compute
+    // DISPATCH contain pure values and are remapped onto the translated user-data slot.
+    if (out.sigMeta.hasUnsupportedRootArgs ||
         out.sigMeta.byteStride == 0u ||
         (out.sigMeta.byteStride & 3u) != 0u) {
         outBucket = IndirectSkipBucket::RootArgsOrStride;
         return false;
+    }
+    const bool hasConstantArgs = (out.sigMeta.constantArgCount > 0u);
+    if (!hasConstantArgs) {
+        if (out.sigMeta.hasRootArgs || out.sigMeta.numArguments != 1u) {
+            outBucket = IndirectSkipBucket::RootArgsOrStride;
+            return false;
+        }
+    } else {
+        if (out.sigMeta.hasLeadingPadding ||
+            out.sigMeta.numArguments != out.sigMeta.constantArgCount + 1u) {
+            outBucket = IndirectSkipBucket::RootArgsOrStride;
+            return false;
+        }
+        UINT expectedOff = 0u;
+        for (UINT i = 0u; i < out.sigMeta.constantArgCount; ++i) {
+            const auto& ca = out.sigMeta.constantArgs[i];
+            if (ca.byteOffset != expectedOff || ca.num32BitValuesToSet == 0u) {
+                outBucket = IndirectSkipBucket::RootArgsOrStride;
+                return false;
+            }
+            expectedOff += ca.num32BitValuesToSet * static_cast<UINT>(sizeof(UINT32));
+        }
+        if (expectedOff != out.sigMeta.primaryArgumentByteOffset) {
+            outBucket = IndirectSkipBucket::RootArgsOrStride;
+            return false;
+        }
     }
 
     out.payloadOffset = out.sigMeta.primaryArgumentByteOffset;
@@ -493,9 +650,15 @@ bool PrepareIndirectCommandSignature(
     using IndirectConversion = pc_compat::ScarlettIndirectClampPass;
     out.xboxMeshX = out.sigMeta.primaryArgumentType == kXboxDispatchMeshXArgType;
     out.xboxDispatchX = out.sigMeta.primaryArgumentType == kXboxDispatchXArgType;
+    if (hasConstantArgs && out.kind != pc_compat::IndirectArgumentKind::Dispatch) {
+        outBucket = IndirectSkipBucket::RootArgsOrStride;
+        return false;
+    }
+    out.hasConstantArgs = hasConstantArgs;
     out.clampBaseFlags =
         (out.xboxMeshX ? IndirectConversion::kFlagXboxMeshX : 0u) |
-        (out.xboxDispatchX ? IndirectConversion::kFlagXboxDispatchX : 0u);
+        (out.xboxDispatchX ? IndirectConversion::kFlagXboxDispatchX : 0u) |
+        (out.hasConstantArgs ? IndirectConversion::kFlagPreservePrefix : 0u);
     const UINT payloadBytes = IndirectConversion::SourcePayloadSizeBytes(out.kind, out.clampBaseFlags);
     if (!kindKnown || payloadBytes == 0u || (out.payloadOffset & 3u) != 0u ||
         out.payloadOffset > out.sigMeta.byteStride ||
@@ -1129,8 +1292,23 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 return skipIndirect(IndirectSkipBucket::ComputeNoPso, /*poisonList=*/true);
             }
         }
+        ID3D12CommandSignature* effectiveComputeCmdSig = preparedSig.nativeCmdSig.Get();
+        ComPtr<ID3D12CommandSignature> translatedComputeCmdSig;
+        if (preparedSig.hasConstantArgs) {
+            ComPtr<ID3D12Device> devHold;
+            ID3D12Device* dev = ResolveDesktopDevice(*this, devHold);
+            if (!ResolveTranslatedComputeIndirectCommandSignature(
+                    dev,
+                    activeComputePso->translatedRoot.Get(),
+                    activeComputePso->translatedPlan->cs,
+                    sigMeta,
+                    translatedComputeCmdSig)) {
+                return skipIndirect(IndirectSkipBucket::RootArgsOrStride);
+            }
+            effectiveComputeCmdSig = translatedComputeCmdSig.Get();
+        }
         // ExecuteIndirect does not retain COM references for a recorded command.
-        if (!computeRecording.RetainExternalObject(preparedSig.nativeCmdSig.Get())) {
+        if (!computeRecording.RetainExternalObject(effectiveComputeCmdSig)) {
             RecordFailure("ExecuteIndirectX: retain command signature", 0x1E8,
                           _ReturnAddress(), E_OUTOFMEMORY, maxCount);
             return skipIndirect(IndirectSkipBucket::ExecFail, /*poisonList=*/true);
@@ -1161,13 +1339,14 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 UINT64 clampedOffset, bool appendedClamp, IndirectSkipBucket& failBucket) noexcept -> bool {
                 bool mayMutateLiveBatchInputs = false;
                 const bool ok = TryRecordTranslatedIndirectCompute(
-                    preparedSig.nativeCmdSig.Get(),
+                    effectiveComputeCmdSig,
                     chunkCount,
                     indirectClampScratch->Arguments(),
                     clampedOffset,
                     hasCount ? indirectClampScratch->Arguments() : nullptr,
                     hasCount ? clampedOffset + chunkArgBytes : 0ull,
-                    &mayMutateLiveBatchInputs);
+                    &mayMutateLiveBatchInputs,
+                    preparedSig.hasConstantArgs);
                 if (!ok) {
                     // Binding can record uploads or shadow copies before rejecting a dispatch.
                     NotifyIndirectClampBarrierOrWrite(nullptr);
