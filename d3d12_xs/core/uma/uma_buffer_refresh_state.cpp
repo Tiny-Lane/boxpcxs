@@ -1148,6 +1148,30 @@ UINT64 HashAndProbeCpuSubSpans(
     return h;
 }
 
+UINT64 ComputeSpanRoFaultStripeMask(UINT64 titleVa, UINT64 spanBytes) noexcept
+{
+    if (titleVa < 0x10000ull || spanBytes == 0ull) {
+        return 0ull;
+    }
+    uint64_t mask = pc_compat::ScarlettReadOnlyPageGuard::ComputeFaultStripeMask(titleVa, spanBytes);
+    uint64_t poolA = 0ull;
+    uint64_t poolB = 0ull;
+    if (pc_compat::ResolveStreamingPoolPeerPages(titleVa & ~(kTitlePageBytes - 1ull), poolA, poolB)) {
+        const UINT64 subOff = titleVa & (kTitlePageBytes - 1ull);
+        if (poolA >= 0x10000ull && (poolA + subOff) != titleVa) {
+            mask |= pc_compat::ScarlettReadOnlyPageGuard::ComputeFaultStripeMask(poolA + subOff, spanBytes);
+        }
+        if (poolB >= 0x10000ull && (poolB + subOff) != titleVa) {
+            mask |= pc_compat::ScarlettReadOnlyPageGuard::ComputeFaultStripeMask(poolB + subOff, spanBytes);
+        }
+    }
+    const UINT64 aliasVa = pc_compat::TranslateScarlettUmaAlias(titleVa);
+    if (aliasVa >= 0x10000ull && aliasVa != titleVa) {
+        mask |= pc_compat::ScarlettReadOnlyPageGuard::ComputeFaultStripeMask(aliasVa, spanBytes);
+    }
+    return mask;
+}
+
 void CanonicalizeTitleRangePages(
     UINT64 titleStart,
     UINT64 rangeBytes,
@@ -1507,7 +1531,8 @@ bool ListRefreshMemo::Contains(const ID3D12Resource* res,
               UINT64 curEpoch, UINT64 curForgetEpoch,
               UINT64 curDsGlobalSeq, UINT64 curDsNonStreamSeq,
               UINT64 curPoolRemapEpoch, UINT64& ioXmemMapGen,
-              UINT64 curRoFaultSeq, UINT64 curRoDisarmSeq,
+              UINT64 curRoDisarmSeq,
+              const pc_compat::ScarlettReadOnlyPageGuard& roGuard,
               const DirectStorageDirtyTracker& dsTracker,
               const StreamingRemapTracker& remapTracker,
               const RoDisarmTracker& roDisarmTracker,
@@ -1535,7 +1560,8 @@ bool ListRefreshMemo::Contains(const ID3D12Resource* res,
             e.eventProtected != 0u &&
             e.nativeBuffer == res &&
             e.titleBaseAddr == titleBase &&
-            (e.usesRoGuard == 0u || e.roFaultSeq == curRoFaultSeq)) {
+            (e.usesRoGuard == 0u ||
+             roGuard.FaultStripeEpochSum(e.roFaultStripeMask) == e.roFaultEpochSum)) {
             const bool rangeCovered = (offsetBytes >= e.offsetBytes && reqEnd <= eEnd);
             if (!rangeCovered) {
                 continue;
@@ -1610,7 +1636,7 @@ void ListRefreshMemo::Record(const ID3D12Resource* res,
             UINT64 curEpoch, UINT64 curForgetEpoch,
             UINT64 curDsGlobalSeq, UINT64 curDsNonStreamSeq,
             UINT64 curPoolRemapEpoch, UINT64 curXmemMapGen,
-            UINT64 curRoFaultSeq, UINT64 curRoDisarmSeq,
+            UINT64 roFaultStripeMask, UINT64 roFaultEpochSum, UINT64 curRoDisarmSeq,
             bool inStreamingPool, bool usesRoGuard, bool eventProtected) noexcept
 {
     if (!res || !eventProtected || (inStreamingPool && curXmemMapGen == 0ull)) {
@@ -1641,7 +1667,10 @@ void ListRefreshMemo::Record(const ID3D12Resource* res,
                 (e.eventProtected == eventProtFlag) &&
                 (e.dsSeq == scopedDsSeq) &&
                 (streamFlag == 0u || (e.poolRemapEpoch == curPoolRemapEpoch && e.xmemMapGen == curXmemMapGen)) &&
-                (roFlag == 0u || (e.roFaultSeq == curRoFaultSeq && e.roDisarmSeq == curRoDisarmSeq));
+                (roFlag == 0u ||
+                 (e.roFaultStripeMask == roFaultStripeMask &&
+                  e.roFaultEpochSum == roFaultEpochSum &&
+                  e.roDisarmSeq == curRoDisarmSeq));
             if (epochsMatch && offsetBytes <= eEnd && reqEnd >= e.offsetBytes) {
                 const UINT64 mergedStart = (std::min)(e.offsetBytes, offsetBytes);
                 const UINT64 mergedEnd = (std::max)(eEnd, reqEnd);
@@ -1656,7 +1685,8 @@ void ListRefreshMemo::Record(const ID3D12Resource* res,
                 e.dsGlobalSeq = curDsGlobalSeq;
                 e.poolRemapEpoch = curPoolRemapEpoch;
                 e.xmemMapGen = curXmemMapGen;
-                e.roFaultSeq = curRoFaultSeq;
+                e.roFaultStripeMask = roFaultStripeMask;
+                e.roFaultEpochSum = roFaultEpochSum;
                 e.roDisarmSeq = curRoDisarmSeq;
                 e.inStreamingPool = streamFlag;
                 e.usesRoGuard = roFlag;
@@ -1675,7 +1705,7 @@ void ListRefreshMemo::Record(const ID3D12Resource* res,
     slots[base + targetWay] = Entry{
         curEpoch, curForgetEpoch, res, titleBase,
         offsetBytes, rangeBytes, scopedDsSeq, curDsGlobalSeq, curPoolRemapEpoch,
-        curXmemMapGen, curRoFaultSeq, curRoDisarmSeq, streamFlag, roFlag, eventProtFlag};
+        curXmemMapGen, roFaultStripeMask, roFaultEpochSum, curRoDisarmSeq, streamFlag, roFlag, eventProtFlag};
 }
 
 void ListRefreshMemo::InvalidateResource(const ID3D12Resource* res) noexcept
@@ -2406,7 +2436,10 @@ void MarkCardDirtyRangeInternal(UINT64 titleOrCpuVa, UINT64 sizeBytes, bool coun
                 }
             }
             if (cpuAliasPage != page) {
-                roGuard.DisarmRange(cpuAliasPage, kTitlePageBytes);
+                // Avoid duplicate RO-guard disarm when cpuAliasPage is already Pool A/B peer.
+                if (cpuAliasPage != poolAPage && cpuAliasPage != poolBPage) {
+                    roGuard.DisarmRange(cpuAliasPage, kTitlePageBytes);
+                }
             }
         }
         if (page >= lastPage || page > UINT64_MAX - kTitlePageBytes) {

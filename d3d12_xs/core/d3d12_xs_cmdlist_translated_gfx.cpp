@@ -844,10 +844,14 @@ try
         if (refreshCount == 0u) {
             return;
         }
+        PreScannedTableUmaHint umaHint{};
+        const bool hasHint = cmdlist_binding_detail::BuildOptTableUmaHint(
+            optScan, refreshCount, preTokens, umaHint);
         ComPtr<ID3D12Device> devHold;
         (void)RefreshTranslatedTableUmaBuffers(
             MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
-            state.list.descriptors.get(), titleHandle, refreshCount, preTokens);
+            state.list.descriptors.get(), titleHandle, refreshCount, preTokens,
+            hasHint ? &umaHint : nullptr);
     };
     const uint64_t curBridgeEpoch = state.list.descriptors->DirectMirrorCacheEpoch();
     const uint64_t curHeapGen = pc_compat::descriptor_bridge_detail::HeapGeneration();
@@ -1490,10 +1494,14 @@ try
         const UINT baseUmaCount =
             cmdlist_binding_detail::ComputeTableUmaBufferRefreshCount(baseScanPtr, req.baseTableSpan);
         if (baseUmaCount > 0u) {
+            PreScannedTableUmaHint baseUmaHint{};
+            const bool hasBaseHint = cmdlist_binding_detail::BuildOptTableUmaHint(
+                baseScanPtr, baseUmaCount, basePreScanned, baseUmaHint);
             ComPtr<ID3D12Device> devHold;
             (void)RefreshTranslatedTableUmaBuffers(
                 MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
-                state.list.descriptors.get(), req.titleHandle, baseUmaCount, basePreScanned);
+                state.list.descriptors.get(), req.titleHandle, baseUmaCount, basePreScanned,
+                hasBaseHint ? &baseUmaHint : nullptr);
         }
         if (!syncAliasRange(req.titleHandle, req.baseTableSpan, baseScanPtr, basePreScanned)) {
             return false;

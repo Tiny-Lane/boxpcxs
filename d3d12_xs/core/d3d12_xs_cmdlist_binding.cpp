@@ -348,15 +348,19 @@ bool TryRecordTranslatedComputeOptimized(
         if (refreshCount == 0u) {
             return;
         }
+        PreScannedTableUmaHint umaHint{};
+        const bool hasHint = BuildOptTableUmaHint(scan, refreshCount, preScanned, umaHint);
         ScopedPhaseTimer subTblUma(GetPhaseProfileCounters().computeSubTblUmaTicks);
         (void)RefreshTranslatedTableUmaBuffers(
-            tableRefreshCtx, descriptors, titleHandle, refreshCount, preScanned);
+            tableRefreshCtx, descriptors, titleHandle, refreshCount, preScanned,
+            hasHint ? &umaHint : nullptr);
     };
     auto recordBindSameTableCandidate = [&](UINT64 titleHandle, UINT resolvedCount,
                                             const OptComputeTableScan& scan,
                                             size_t leaseIdx,
                                             const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* leasePtr,
-                                            bool isDirectVis) noexcept {
+                                            bool isDirectVis,
+                                            std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScanned = {}) noexcept {
         if (!bindSameEligible) {
             return;
         }
@@ -377,6 +381,16 @@ bool TryRecordTranslatedComputeOptimized(
         bt.titleHandle = titleHandle;
         bt.verifyCount = verifyCount;
         bt.umaRefreshCount = ComputeTableUmaBufferRefreshCount(&scan, resolvedCount);
+        bt.hasAnySrv = scan.hasSrvOrLazySrvToken || scan.hasDeferredUmaTexToken;
+        if (bt.umaRefreshCount > 0u) {
+            PreScannedTableUmaHint umaHint{};
+            if (BuildOptTableUmaHint(&scan, bt.umaRefreshCount, preScanned, umaHint)) {
+                bt.umaHintValid = true;
+                bt.umaHintSrvCount = umaHint.srvTokenCount;
+                bt.umaHintDigestLo = umaHint.tokenDigestLo;
+                bt.umaHintDigestHi = umaHint.tokenDigestHi;
+            }
+        }
         bt.prefixDigestLo = scan.tokenDigestLo;
         bt.prefixDigestHi = scan.tokenDigestHi;
         bt.leaseIndex = leaseIdx;
@@ -979,7 +993,7 @@ bool TryRecordTranslatedComputeOptimized(
                             recordViewAccess(titleHandle, cached->resolvedCount, scan, preScannedTokens);
                             recordBindSameTableCandidate(
                                 titleHandle, cached->resolvedCount, scan,
-                                cached->leaseIndex, cached->leasePtr, directHit);
+                                cached->leaseIndex, cached->leasePtr, directHit, preScannedTokens);
                             return commitResolvedTable(
                                 cached->heapIndex, false, cached->resolvedCount, cached->cbvVerified,
                                 true, preScannedTokens);
@@ -1064,7 +1078,7 @@ bool TryRecordTranslatedComputeOptimized(
                     recordViewAccess(titleHandle, sharedCount, scan, preScannedTokens);
                     recordBindSameTableCandidate(
                         titleHandle, sharedCount, scan,
-                        sharedLeaseIdx, sharedLeasePtr, false);
+                        sharedLeaseIdx, sharedLeasePtr, false, preScannedTokens);
                     return commitResolvedTable(
                         sharedResolved.heapIndex, false, sharedCount, cbvVerified,
                         true, preScannedTokens);
@@ -1205,7 +1219,7 @@ bool TryRecordTranslatedComputeOptimized(
                         }
                         recordBindSameTableCandidate(
                             titleHandle, resolvedCount, scan,
-                            storedLeaseIdx, storedLeasePtr, isDirectVis);
+                            storedLeaseIdx, storedLeasePtr, isDirectVis, preScannedTokens);
                     } else {
                         bindSameEligible = false;
                     }

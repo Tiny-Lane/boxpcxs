@@ -137,8 +137,9 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceViewWithNativeCpu(ID3D12Re
     ComPtr<ID3D12Resource> packedHdrTwin;
     if (result.requiresCrossFormatSrvBacking) {
         // A typed null keeps the shader's return type when the twin cannot be allocated.
-        resource = view_reconcile_detail::TryCreatePackedHdrSrvTwin(
-            *device_.Get(), resource, reconciled.Format, packedHdrTwin) ? packedHdrTwin.Get() : nullptr;
+        bool usedDirectCast = false;
+        resource = view_reconcile_detail::TryResolvePackedHdrSrvBacking(
+            *device_.Get(), resource, reconciled.Format, packedHdrTwin, usedDirectCast) ? packedHdrTwin.Get() : nullptr;
     }
     return WriteWithNativeOutput<&ID3D12Device::CreateShaderResourceView>(
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, outNativeCpu,

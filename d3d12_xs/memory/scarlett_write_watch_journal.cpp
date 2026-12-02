@@ -608,6 +608,10 @@ LONG CALLBACK ScarlettReadOnlyPageGuard::VehHandler(EXCEPTION_POINTERS* exceptio
     bool transitionedFromArmed = false;
     uint32_t updatedFaults = 0u;
     uint64_t updatedState = kRoStateFaulted;
+    const uint64_t prevFaultTick = slot->lastFaultTick.load(std::memory_order_relaxed);
+    const bool withinFaultWindow =
+        (prevFaultTick != 0ull && nowTick >= prevFaultTick &&
+         (nowTick - prevFaultTick) <= kFaultWindowMs);
     uint64_t curMeta = initialMeta;
     for (;;) {
         const uint64_t curState = RoState(curMeta);
@@ -615,7 +619,10 @@ LONG CALLBACK ScarlettReadOnlyPageGuard::VehHandler(EXCEPTION_POINTERS* exceptio
             // Another thread already disarmed this page concurrently.
             break;
         }
-        const uint32_t nextFaults = (std::min)(255u, RoFaults(curMeta) + 1u);
+        // Sliding-window hot-page detection: reset burst counter once quiet beyond
+        // kFaultWindowMs so sporadic post-load writes never permanently ban RO-guard.
+        const uint32_t baseFaults = withinFaultWindow ? RoFaults(curMeta) : 0u;
+        const uint32_t nextFaults = (std::min)(255u, baseFaults + 1u);
         const uint64_t nextState =
             (nextFaults >= kMaxFaultsBeforeBackoff) ? kRoStateBackedOff : kRoStateFaulted;
         const uint64_t nextMeta = PackRoMeta(nextState, nextFaults, RoPfn(curMeta), safeEpoch);
@@ -875,10 +882,9 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
                 releaseLocks();
                 return false;
             }
-            // Cooldown elapsed: allow a single probe re-arm so pages that went
-            // cold after loading recover RO-guard coverage, while hot pages
-            // immediately re-enter backoff on 1 fault.
-            carryFaults = kMaxFaultsBeforeBackoff - 1u;
+            // Cooldown elapsed: clear burst counter so pages that went cold recover
+            // RO-guard cleanly; genuinely hot pages re-enter backoff within the window.
+            carryFaults = 0u;
         }
         if (curState == kRoStateFaulted) {
             const uint64_t lastTick = primarySlot->lastFaultTick.load(std::memory_order_relaxed);
@@ -887,7 +893,10 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
                 releaseLocks();
                 return false;
             }
-            carryFaults = RoFaults(curMeta);
+            carryFaults = (lastTick != 0ull && nowTick >= lastTick &&
+                           (nowTick - lastTick) <= kFaultWindowMs)
+                ? RoFaults(curMeta)
+                : 0u;
         }
     } else if (curState == kRoStateArmed) {
         // PFN changed while slot was armed: disarm old protection before re-arming.

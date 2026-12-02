@@ -2310,9 +2310,16 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
                 !srv_backing::IsDepthOrStencilResourceFormat(gpuTarget.desc.Format)) {
                 const DXGI_FORMAT gpuTitleFmt =
                     srv_backing::TranslateScarlettSrvFormat(gpuTarget.scarlettDesc.Format);
+                const bool gpuTargetCastable =
+                    (gpuTarget.native && IsResourcePackedHdrCastable(gpuTarget.native.Get())) ||
+                    (!gpuTarget.native && gpuTarget.proxy &&
+                     ScarlettResource::IsResourceOrProxyPackedHdrCastable(gpuTarget.proxy.Get()));
+                const bool canDirectCastGpuTarget =
+                    gpuTargetCastable && CanCopyPackedHdrSrv(gpuTarget.desc);
                 const PackedHdrSrvMode hdrMode = ClassifyPackedHdrSrv(
-                    gpuTarget.desc.Format, gpuTitleFmt, desiredFmt);
+                    gpuTarget.desc.Format, gpuTitleFmt, desiredFmt, canDirectCastGpuTarget);
                 const bool directlyCompatible =
+                    hdrMode == PackedHdrSrvMode::DirectCast ||
                     hdrMode == PackedHdrSrvMode::ColorStandIn ||
                     (hdrMode == PackedHdrSrvMode::Default &&
                      srv_backing::ReconcileTextureSrvFormat(gpuTarget.desc.Format, desiredFmt) == desiredFmt);
@@ -2362,8 +2369,14 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
                          resolved.native.Get(), 0ull, UINT64_MAX));
                 const DXGI_FORMAT originalFmt =
                     srv_backing::TranslateScarlettSrvFormat(resolved.scarlettDesc.Format);
+                const bool resolvedCastable =
+                    (resolved.native && IsResourcePackedHdrCastable(resolved.native.Get())) ||
+                    (!resolved.native && resolved.proxy &&
+                     ScarlettResource::IsResourceOrProxyPackedHdrCastable(resolved.proxy.Get()));
+                const bool canDirectCastResolved =
+                    resolvedCastable && CanCopyPackedHdrSrv(resolved.desc);
                 const PackedHdrSrvMode hdrMode =
-                    ClassifyPackedHdrSrv(resolved.desc.Format, originalFmt, desiredFmt);
+                    ClassifyPackedHdrSrv(resolved.desc.Format, originalFmt, desiredFmt, canDirectCastResolved);
                 needsTypedHdrFallback = hdrMode != PackedHdrSrvMode::Default;
                 const bool matchesGeometry =
                     (reqResWidth == 0ull || resolved.desc.Width == reqResWidth) &&
@@ -2391,8 +2404,20 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
                         const D3D12_RESOURCE_DESC srcNativeDesc = srcNativeForTwin->GetDesc();
                         Microsoft::WRL::ComPtr<ID3D12Resource> twinRes;
                         D3D12_RESOURCE_DESC twinDesc{};
+                        const bool actualDirectCast =
+                            IsResourcePackedHdrCastable(srcNativeForTwin) &&
+                            CanCopyPackedHdrSrv(srcNativeDesc);
                         const PackedHdrSrvMode actualMode =
-                            ClassifyPackedHdrSrv(srcNativeDesc.Format, originalFmt, desiredFmt);
+                            ClassifyPackedHdrSrv(srcNativeDesc.Format, originalFmt, desiredFmt, actualDirectCast);
+                        if (actualMode == PackedHdrSrvMode::DirectCast && matchesGeometry) {
+                            srv_backing::BuildTextureSrvDesc(
+                                srcNativeDesc, desiredFmt, reqViewDim, mapping,
+                                reqMostDetailedMip, reqMipLevels, reqField18, reqField1C, viewBuf, out.desc);
+                            out.resource = srcNativeForTwin;
+                            out.useDefaultDesc = false;
+                            texExact_.fetch_add(1u, std::memory_order_relaxed);
+                            return S_OK;
+                        }
                         const bool canCopyActual = canCopyPackedHdr
                             ? (actualMode == PackedHdrSrvMode::BitCopy && CanCopyPackedHdrSrv(srcNativeDesc))
                             : (actualMode == PackedHdrSrvMode::Default &&
@@ -2413,11 +2438,15 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
                 }
                 // Keep packed HDR's requested view type if a bit-copy or color stand-in is unavailable.
                 if (hdrMode == PackedHdrSrvMode::Default ||
-                    (hdrMode == PackedHdrSrvMode::ColorStandIn && matchesGeometry)) {
+                    ((hdrMode == PackedHdrSrvMode::DirectCast ||
+                      hdrMode == PackedHdrSrvMode::ColorStandIn) && matchesGeometry)) {
                     const bool isStandIn = hdrMode == PackedHdrSrvMode::ColorStandIn;
+                    const bool isDirectCast = hdrMode == PackedHdrSrvMode::DirectCast;
                     const DXGI_FORMAT finalFmt = isStandIn
                         ? ResolveRgb9e5StandInResourceFormat(resolved.desc.Format)
-                        : srv_backing::ReconcileTextureSrvFormat(resolved.desc.Format, desiredFmt);
+                        : (isDirectCast
+                            ? desiredFmt
+                            : srv_backing::ReconcileTextureSrvFormat(resolved.desc.Format, desiredFmt));
                     if (!(resolved.desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
                         SupportsTextureSrv(expectedDim, finalFmt) &&
                         (resolved.desc.SampleDesc.Count <= 1u || SupportsMsaaTextureSrv(finalFmt))) {

@@ -1060,6 +1060,7 @@ private:
                 {
                     char bufRefLine[512]{};
                     if (FormatUmaBufferRefreshTelemetry(bufRefLine, sizeof(bufRefLine)) && bufRefLine[0] != '\0') {
+                        out.append("[pc_compat][uma_buffer_refresh] ");
                         out.append(bufRefLine);
                         out.push_back('\n');
                     }

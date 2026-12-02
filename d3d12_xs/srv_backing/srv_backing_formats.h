@@ -837,8 +837,12 @@ private:
         Microsoft::WRL::ComPtr<ID3D12Resource> stagingBufferCompute;
         std::atomic<bool> stagingReadyDirect{false};
         std::atomic<bool> stagingReadyCompute{false};
+        UINT64 accountedTwinL1Bytes = 0ull;
+        std::atomic<UINT64> accountedStagingDirectL1Bytes{0ull};
+        std::atomic<UINT64> accountedStagingComputeL1Bytes{0ull};
         UINT64 identity = 0ull;
         bool cacheOwned = false; // Guarded by lock_.
+        bool useDirectTextureCopy = false;
     };
 
     class TwinLifetimeTag;

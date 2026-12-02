@@ -310,6 +310,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON;
         ID3D12GraphicsCommandList* lastStateCmdList = nullptr;
         uint64_t lastStateFrame = UINT64_MAX;
+        uint64_t accountedL1Bytes = 0ull;
     };
 
     struct FreeArenaSlot {
@@ -613,6 +614,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
     Microsoft::WRL::ComPtr<ID3D12Resource> directoryGpuBuffer;
     std::unique_ptr<translated_shader_cache::PageDirectoryEntry[]> directoryShadow;
     D3D12_GPU_VIRTUAL_ADDRESS directoryGpuVa = 0ull;
+    uint64_t accountedDirectoryL1Bytes = 0ull;
 
     Microsoft::WRL::ComPtr<ID3D12Resource> faultBuffer;
     Microsoft::WRL::ComPtr<ID3D12Resource> faultReadbackBuffer;

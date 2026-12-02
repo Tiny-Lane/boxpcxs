@@ -337,7 +337,7 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     static thread_local MetadataMemo metadataMemo;
     const auto readVersion = [&]() noexcept {
         return MetadataVersion{descriptors, ctx.resourceRegistry, descriptors->ReadMirrorMetadataVersion(),
-                               ctx.resourceRegistry->MutationEpoch(),
+                               ctx.resourceRegistry->BufferMutationEpoch(),
                                g_forgetEpoch.load(std::memory_order_acquire)};
     };
     const MetadataVersion version = readVersion();
@@ -353,10 +353,10 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     auto& dsTracker = GetDirectStorageDirtyTracker();
     auto& remapTracker = GetStreamingRemapTracker();
     auto& roDisarmTracker = GetRoDisarmTracker();
+    auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
     const UINT64 curDsGlobalSeq = dsTracker.globalSeq.load(std::memory_order_acquire);
     const UINT64 curDsNonStreamSeq = dsTracker.nonStreamingSeq.load(std::memory_order_acquire);
     const UINT64 curPoolRemapEpoch = g_streamingPoolRemapEpoch.load(std::memory_order_acquire);
-    const UINT64 curRoFaultSeq = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().FaultCount();
     const UINT64 curRoDisarmSeq = roDisarmTracker.globalSeq.load(std::memory_order_acquire);
     const pc_compat::ScarlettWriteWatchJournal* const wwJournal =
         ctx.writeWatchJournal ? ctx.writeWatchJournal : &pc_compat::ScarlettWriteWatchJournal::SharedInstance();
@@ -429,7 +429,8 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
                 (tm.wwStripeMask == 0u ||
                  (tm.wwJournal == wwJournal &&
                   wwJournal->StripeDirtyEpochSum(tm.wwStripeMask) == tm.wwStripeEpochSum)) &&
-                (tm.anyRoGuard == 0u || tm.roFaultSeq == curRoFaultSeq)) {
+                (tm.anyRoGuard == 0u ||
+                 roGuard.FaultStripeEpochSum(tm.roFaultStripeMask) == tm.roFaultEpochSum)) {
                 const UINT64 expectedDsSeq = (tm.anyStreaming != 0u)
                     ? curDsGlobalSeq
                     : curDsNonStreamSeq;
@@ -760,14 +761,26 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     const size_t mergedSpanCount = hitLayer1Plan
         ? tls.tableSpans.size()
         : CoalesceBufferSpansInPlace(tls.tableSpans, needsSpanSort);
+    UINT64 allPlanRoStripeMask = 0ull;
     for (size_t idx = 0u; idx < mergedSpanCount; ++idx) {
         const auto& merged = tls.tableSpans[idx];
+        const UINT64 spanVa = (merged.begin <= UINT64_MAX - merged.baseAddress)
+            ? (merged.baseAddress + merged.begin)
+            : UINT64_MAX;
+        allPlanRoStripeMask |= ComputeSpanRoFaultStripeMask(spanVa, merged.end - merged.begin);
+    }
+    const UINT64 preTableRoEpochSum = (allPlanRoStripeMask != 0ull)
+        ? roGuard.FaultStripeEpochSum(allPlanRoStripeMask)
+        : 0ull;
+    UINT64 tableRoFaultStripeMask = 0ull;
+    for (size_t idx = 0u; idx < mergedSpanCount; ++idx) {
+        const auto& merged = tls.tableSpans[idx];
+        const UINT64 spanVa = (merged.begin <= UINT64_MAX - merged.baseAddress)
+            ? (merged.baseAddress + merged.begin)
+            : UINT64_MAX;
         if (!hitLayer1Plan && tableMemoStore != nullptr && trackedRangeOverflow == 0u) {
             UINT64 cFirst = 0ull;
             UINT64 cLast = UINT64_MAX;
-            const UINT64 spanVa = (merged.begin <= UINT64_MAX - merged.baseAddress)
-                ? (merged.baseAddress + merged.begin)
-                : UINT64_MAX;
             CanonicalizeTitleRangePages(spanVa, merged.end - merged.begin, cFirst, cLast);
             bool mergedIntoTracked = false;
             for (uint8_t ri = 0u; ri < trackedRangeCount; ++ri) {
@@ -800,6 +813,9 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
             &spanStreaming, &spanRoGuard, &spanWwMask, &spanCleanClass);
         anyStreaming = anyStreaming || spanStreaming;
         anyRoGuard = anyRoGuard || spanRoGuard;
+        if (spanRoGuard) {
+            tableRoFaultStripeMask |= ComputeSpanRoFaultStripeMask(spanVa, merged.end - merged.begin);
+        }
         allEventProtected = allEventProtected && (spanCleanClass >= 2u);
         tableWwStripeMask |= spanWwMask;
         memoizable = memoizable &&
@@ -815,7 +831,7 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     }
     if (tableMemoStore != nullptr && fullCopyOk && readVersion() == version) {
         const bool roStillQuiescent = !anyRoGuard ||
-            (pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().FaultCount() == curRoFaultSeq &&
+            (roGuard.FaultStripeEpochSum(allPlanRoStripeMask) == preTableRoEpochSum &&
              roDisarmTracker.globalSeq.load(std::memory_order_acquire) == curRoDisarmSeq);
         const bool canStoreLayer3 = memoizable && allEventProtected && roStillQuiescent;
         const bool canStoreLayer1 = hitLayer1Plan ||
@@ -890,7 +906,10 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
             dst.dsSeq = anyStreaming ? curDsGlobalSeq : curDsNonStreamSeq;
             dst.dsGlobalSeq = curDsGlobalSeq;
             dst.poolRemapEpoch = curPoolRemapEpoch;
-            dst.roFaultSeq = curRoFaultSeq;
+            dst.roFaultStripeMask = anyRoGuard ? tableRoFaultStripeMask : 0ull;
+            dst.roFaultEpochSum = anyRoGuard
+                ? roGuard.FaultStripeEpochSum(tableRoFaultStripeMask)
+                : 0ull;
             dst.roDisarmSeq = curRoDisarmSeq;
             dst.anyStreaming = anyStreaming ? uint8_t{1u} : uint8_t{0u};
             dst.anyRoGuard = anyRoGuard ? uint8_t{1u} : uint8_t{0u};

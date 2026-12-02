@@ -337,7 +337,8 @@ struct BufferState {
         UINT64 dsGlobalSeq = 0ull;
         UINT64 remapEpoch = 0ull;
         UINT64 xmemMapGen = 0ull;
-        UINT64 roFaultSeq = 0ull;
+        UINT64 roFaultStripeMask = 0ull;
+        UINT64 roFaultEpochSum = 0ull;
         UINT64 roDisarmSeq = 0ull;
         UINT64 roBlockHash = 0ull;
         UINT64 forgetEpoch = 0ull;
@@ -436,7 +437,8 @@ struct ListRefreshMemo {
         UINT64 dsGlobalSeq = 0ull;
         UINT64 poolRemapEpoch = 0ull;
         UINT64 xmemMapGen = 0ull;
-        UINT64 roFaultSeq = 0ull;
+        UINT64 roFaultStripeMask = 0ull;
+        UINT64 roFaultEpochSum = 0ull;
         UINT64 roDisarmSeq = 0ull;
         uint8_t inStreamingPool = 0u;
         uint8_t usesRoGuard = 0u;
@@ -452,7 +454,8 @@ struct ListRefreshMemo {
                   UINT64 curEpoch, UINT64 curForgetEpoch,
                   UINT64 curDsGlobalSeq, UINT64 curDsNonStreamSeq,
                   UINT64 curPoolRemapEpoch, UINT64& ioXmemMapGen,
-                  UINT64 curRoFaultSeq, UINT64 curRoDisarmSeq,
+                  UINT64 curRoDisarmSeq,
+                  const pc_compat::ScarlettReadOnlyPageGuard& roGuard,
                   const DirectStorageDirtyTracker& dsTracker,
                   const StreamingRemapTracker& remapTracker,
                   const RoDisarmTracker& roDisarmTracker,
@@ -464,7 +467,7 @@ struct ListRefreshMemo {
                 UINT64 curEpoch, UINT64 curForgetEpoch,
                 UINT64 curDsGlobalSeq, UINT64 curDsNonStreamSeq,
                 UINT64 curPoolRemapEpoch, UINT64 curXmemMapGen,
-                UINT64 curRoFaultSeq, UINT64 curRoDisarmSeq,
+                UINT64 roFaultStripeMask, UINT64 roFaultEpochSum, UINT64 curRoDisarmSeq,
                 bool inStreamingPool, bool usesRoGuard, bool eventProtected = false) noexcept;
     void InvalidateResource(const ID3D12Resource* res) noexcept;
 };
@@ -514,7 +517,8 @@ struct ThreadLocalScratch {
         UINT64 dsSeq = 0ull;
         UINT64 dsGlobalSeq = 0ull;
         UINT64 poolRemapEpoch = 0ull;
-        UINT64 roFaultSeq = 0ull;
+        UINT64 roFaultStripeMask = 0ull;
+        UINT64 roFaultEpochSum = 0ull;
         UINT64 roDisarmSeq = 0ull;
         uint8_t anyStreaming = 0u;
         uint8_t anyRoGuard = 0u;
@@ -645,6 +649,7 @@ void CanonicalizeTitleRangePages(
     UINT64 rangeBytes,
     UINT64& outFirstPage,
     UINT64& outLastPage) noexcept;
+UINT64 ComputeSpanRoFaultStripeMask(UINT64 titleVa, UINT64 spanBytes) noexcept;
 
 // Buffer state registry and transfer helpers (defined in uma_buffer_refresh_state.cpp).
 std::shared_ptr<BufferState> AcquireBufferState(ID3D12Resource* nativeBuffer) noexcept;

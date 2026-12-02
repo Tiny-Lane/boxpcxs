@@ -695,8 +695,10 @@ public:
         UINT Count() const noexcept { return count_; }
         bool PoolAllowsReadOnlyCaching() const noexcept
         {
+            // Keep read-only shared caching active down to 6.25% headroom; the
+            // shared cache enforces its own slot cap + LRU eviction and clears on pressure.
             return pool_ && pool_->freeCount.load(std::memory_order_relaxed) >=
-                (pool_->capacity + 3u) / 4u;
+                (pool_->capacity + 15u) / 16u;
         }
         const std::vector<UavShadowEntry>& UavShadows() const noexcept { return uavShadows_; }
 
@@ -827,14 +829,14 @@ public:
                     materializedEpochHigh == static_cast<uint32_t>(epoch >> 32u);
             }
 
-            // A concrete successful decode uses the invalidation epoch. NULL
-            // and deferred VA lookups use topology because registration can
-            // supply their backing.
+            // Concrete and deferred-UMA-texture successful decodes both register their
+            // VA regions in pendingRawVaRegions_ (and deferredVaSlotIndex_) so they use
+            // the VA-region-filtered invalidation epoch instead of global topology churn.
+            // NULL decodes stay on topology because a future registration can supply backing.
             static bool MaterializedUsesInvalidation(uint8_t state, const CpuMirrorToken& token) noexcept
             {
                 return state == kPendingStateMaterializedOk &&
-                    token.magic == kCpuMirrorTokenMagic &&
-                    UnpackKind(token.kindAndGen) != kCpuMirrorKindDeferredUmaTex;
+                    token.magic == kCpuMirrorTokenMagic;
             }
 
             bool WasMaterializedAtInvalidation(uint64_t epoch) const noexcept
@@ -1310,7 +1312,11 @@ public:
 
     MirrorMetadataVersion ReadMirrorMetadataVersion() const noexcept
     {
-        return {DirectMirrorCacheEpoch(), vaTopologyEpoch_.load(std::memory_order_acquire),
+        // Decouple buffer-refresh metadata memo from global vaTopologyEpoch_ so
+        // unrelated texture registrations do not flush buffer UMA table plans.
+        // Concrete/deferred VA overlaps bump vaInvalidationEpoch_, and buffer
+        // registrations bump ScarlettResourceAddressRegistry::BufferMutationEpoch().
+        return {DirectMirrorCacheEpoch(), vaInvalidationEpoch_.load(std::memory_order_acquire),
                 cpuMirrorRecordEvictionEpoch_.load(std::memory_order_acquire),
                 pendingRawHistory_.RecycledCount(), descriptor_bridge_detail::HeapGeneration()};
     }
@@ -3036,6 +3042,7 @@ private:
     static constexpr UINT kPendingRawVaRegionShift = 16u;
     static constexpr size_t kPendingRawVaRegionCount = 16384u;
     mutable std::array<uint64_t, kPendingRawVaRegionCount> pendingRawVaRegions_{};
+    void TrackPendingRawVaAddress(UINT64 va, uint64_t epoch) const noexcept;
     void TrackConcretePendingRawVa(const PendingRawWriteRequest& request, uint64_t epoch) const noexcept;
     mutable std::mutex pendingRawVaMutex_;
     mutable std::atomic<uint64_t> directMirrorCacheEpoch_{1ull};

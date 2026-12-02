@@ -232,6 +232,12 @@ public:
         return sync_->mutationEpoch.load(std::memory_order_acquire);
     }
 
+    // Monotonic buffer-only mutation epoch (even when quiescent; unaffected by texture streaming).
+    [[nodiscard]] UINT64 BufferMutationEpoch() const noexcept
+    {
+        return sync_->bufferMutationEpoch.load(std::memory_order_acquire);
+    }
+
     Stats SnapshotStats() const noexcept;
 
     // Leaf-only callback invoked under the registry write lock whenever a VA
@@ -359,7 +365,8 @@ private:
     // 64-byte-aligned synchronization block allocated separately for cache-line isolation.
     struct alignas(64) StripeBlock {
         std::atomic<UINT64> mutationEpoch{2ull};
-        UINT64 epochPad[7]{};
+        std::atomic<UINT64> bufferMutationEpoch{2ull};
+        UINT64 epochPad[6]{};
         SRWLOCK writerLock = SRWLOCK_INIT;
         UINT64 writerPad[7]{};
         ReadStripe stripes[kReadLockStripes]{};

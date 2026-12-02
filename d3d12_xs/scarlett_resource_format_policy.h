@@ -1072,6 +1072,42 @@ inline D3D12_RESOURCE_DESC1 ToResourceDesc1(const D3D12_RESOURCE_DESC& desc) noe
     return desc1;
 }
 
+// Maps queue-agnostic legacy initial states to matching D3D12_BARRIER_LAYOUT
+// values for CreateCommittedResource3 / CreatePlacedResource2 interop with
+// legacy ResourceBarrier transitions.
+inline constexpr bool TryMapLegacyStateToBarrierLayout(
+    D3D12_RESOURCE_STATES initialState,
+    D3D12_BARRIER_LAYOUT& outLayout) noexcept
+{
+    switch (initialState) {
+    case D3D12_RESOURCE_STATE_COMMON:
+        outLayout = D3D12_BARRIER_LAYOUT_COMMON;
+        return true;
+    case D3D12_RESOURCE_STATE_UNORDERED_ACCESS:
+        outLayout = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS;
+        return true;
+    case D3D12_RESOURCE_STATE_RENDER_TARGET:
+        outLayout = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+        return true;
+    case D3D12_RESOURCE_STATE_COPY_DEST:
+        outLayout = D3D12_BARRIER_LAYOUT_COPY_DEST;
+        return true;
+    case D3D12_RESOURCE_STATE_COPY_SOURCE:
+        outLayout = D3D12_BARRIER_LAYOUT_COPY_SOURCE;
+        return true;
+    case D3D12_RESOURCE_STATE_GENERIC_READ:
+        outLayout = D3D12_BARRIER_LAYOUT_GENERIC_READ;
+        return true;
+    default:
+        if (initialState == (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) {
+            outLayout = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
+            return true;
+        }
+        return false;
+    }
+}
+
 // Attempts to create a committed texture via ID3D12Device10::CreateCommittedResource3
 // with a packed-HDR castable format list ({R32_UINT, R32_FLOAT, R32_SINT, R9G9B9E5_SHAREDEXP})
 // so R32_UINT UAVs and R9G9B9E5_SHAREDEXP SRVs share one native resource with zero copies.
@@ -1095,7 +1131,8 @@ inline HRESULT TryCreatePackedHdrCastableCommittedResource(
         return E_POINTER;
     }
     *ppvResource = nullptr;
-    if (initialState != D3D12_RESOURCE_STATE_COMMON ||
+    D3D12_BARRIER_LAYOUT initialLayout = D3D12_BARRIER_LAYOUT_COMMON;
+    if (!TryMapLegacyStateToBarrierLayout(initialState, initialLayout) ||
         !CanUseRelaxedPackedHdrCasting(nativeDesc, originalScarlettFormat) ||
         !SupportsRelaxedFormatCasting(device)) {
         return S_FALSE;
@@ -1115,7 +1152,7 @@ inline HRESULT TryCreatePackedHdrCastableCommittedResource(
         &heapProps,
         heapFlags,
         &desc1,
-        D3D12_BARRIER_LAYOUT_COMMON,
+        initialLayout,
         clearValue,
         nullptr,
         castCount,
@@ -1184,7 +1221,8 @@ inline HRESULT TryCreatePackedHdrCastablePlacedResource(
         return E_POINTER;
     }
     *ppvResource = nullptr;
-    if (initialState != D3D12_RESOURCE_STATE_COMMON ||
+    D3D12_BARRIER_LAYOUT initialLayout = D3D12_BARRIER_LAYOUT_COMMON;
+    if (!TryMapLegacyStateToBarrierLayout(initialState, initialLayout) ||
         !CanUseRelaxedPackedHdrCasting(nativeDesc, originalScarlettFormat) ||
         !SupportsRelaxedFormatCasting(device)) {
         return S_FALSE;
@@ -1204,7 +1242,7 @@ inline HRESULT TryCreatePackedHdrCastablePlacedResource(
         &heap,
         heapOffset,
         &desc1,
-        D3D12_BARRIER_LAYOUT_COMMON,
+        initialLayout,
         clearValue,
         castCount,
         castable.data(),

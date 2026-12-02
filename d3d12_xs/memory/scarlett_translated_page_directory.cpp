@@ -1,4 +1,5 @@
 #include "scarlett_page_directory_internal.h"
+#include "../scarlett_vram_budget.h"
 
 namespace pc_compat {
 
@@ -874,6 +875,11 @@ try
 
     m.submissionSyncFailed.store(false, std::memory_order_release);
     m.directoryGpuBuffer = std::move(dirGpu);
+    m.accountedDirectoryL1Bytes = 0ull;
+    if (auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+        budget->RecordInternalL1Alloc(kDirectoryBytes);
+        m.accountedDirectoryL1Bytes = kDirectoryBytes;
+    }
     m.directoryShadow = std::move(shadow);
     m.directoryGpuVa = m.directoryGpuBuffer->GetGPUVirtualAddress();
     m.directoryGpuVaAtomic.store(m.directoryGpuVa, std::memory_order_release);
@@ -945,10 +951,17 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.copies.clear();
     m.refusedPages.clear();
 
+    const auto budget = ScarlettVramBudget::GetPrimaryInstance();
     for (Impl::Arena& arena : m.arenas) {
         if (arena.cpuMirror) {
             ::VirtualFree(arena.cpuMirror, 0u, MEM_RELEASE);
             arena.cpuMirror = nullptr;
+        }
+        if (arena.accountedL1Bytes > 0ull) {
+            if (budget) {
+                budget->RecordInternalL1Free(arena.accountedL1Bytes);
+            }
+            arena.accountedL1Bytes = 0ull;
         }
         arena.gpuBuffer.Reset();
     }
@@ -968,6 +981,12 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.faultGpuVaAtomic.store(0ull, std::memory_order_release);
     m.faultResourceAtomic.store(nullptr, std::memory_order_release);
 
+    if (m.accountedDirectoryL1Bytes > 0ull) {
+        if (budget) {
+            budget->RecordInternalL1Free(m.accountedDirectoryL1Bytes);
+        }
+        m.accountedDirectoryL1Bytes = 0ull;
+    }
     m.directoryGpuBuffer.Reset();
     m.directoryShadow.reset();
     m.directoryGpuVa = 0ull;

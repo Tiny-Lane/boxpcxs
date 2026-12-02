@@ -112,7 +112,9 @@ private:
 
 class ScarlettResourceAddressRegistry::ScopedWriteLock {
 public:
-    explicit ScopedWriteLock(ScarlettResourceAddressRegistry& reg) noexcept : block_(*reg.sync_)
+    explicit ScopedWriteLock(ScarlettResourceAddressRegistry& reg, bool affectsBuffers = false) noexcept
+        : block_(*reg.sync_)
+        , buffersMutated_(affectsBuffers)
     {
         AcquireSRWLockExclusive(&block_.writerLock);
         for (UINT32 i = 0u; i < kReadLockStripes; ++i) {
@@ -124,10 +126,24 @@ public:
             }
         }
         block_.mutationEpoch.fetch_add(1ull, std::memory_order_release);
+        if (buffersMutated_) {
+            block_.bufferMutationEpoch.fetch_add(1ull, std::memory_order_release);
+        }
+    }
+
+    void MarkBuffersMutated() noexcept
+    {
+        if (!buffersMutated_) {
+            buffersMutated_ = true;
+            block_.bufferMutationEpoch.fetch_add(1ull, std::memory_order_release);
+        }
     }
 
     ~ScopedWriteLock() noexcept
     {
+        if (buffersMutated_) {
+            block_.bufferMutationEpoch.fetch_add(1ull, std::memory_order_release);
+        }
         block_.mutationEpoch.fetch_add(1ull, std::memory_order_release);
         for (UINT32 i = kReadLockStripes; i > 0u; --i) {
             ReadStripe& s = block_.stripes[i - 1u];
@@ -142,6 +158,7 @@ public:
 
 private:
     StripeBlock& block_;
+    bool buffersMutated_ = false;
 };
 
 // Unified thread-local POD cache (2-way set-associative, trivially destructible, zero COM refs).
@@ -1061,6 +1078,10 @@ void ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 toke
         return;
     }
     const Entry* entryPtr = &tokenIt->second;
+    if (entryPtr->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+        entryPtr->scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        lock.MarkBuffersMutated();
+    }
     ID3D12Resource* removedNative = entryPtr->native;
     const UINT64 removedBytes = entryPtr->backingBytes;
 
@@ -1136,7 +1157,9 @@ ScarlettResourceAddressRegistry::Registration ScarlettResourceAddressRegistry::R
     const UINT64 effectiveBytes = ComputeEffectiveSpan(desc, backingBytes);
     try {
         std::shared_ptr<ScarlettResourceAddressRegistry> self = shared_from_this();
-        ScopedWriteLock lock(*this);
+        const bool isBuffer = (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) ||
+            (scarlettDesc != nullptr && scarlettDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+        ScopedWriteLock lock(*this, isBuffer);
         const UINT64 token = ++nextToken_;
         auto [tokenIt, inserted] = entriesByToken_.emplace(
             token,
@@ -1198,7 +1221,9 @@ ScarlettResourceAddressRegistry::Registration ScarlettResourceAddressRegistry::R
     const UINT64 effectiveBytes = ComputeEffectiveSpan(nativeDesc, backingBytes);
     try {
         std::shared_ptr<ScarlettResourceAddressRegistry> self = shared_from_this();
-        ScopedWriteLock lock(*this);
+        const bool isBuffer = (nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) ||
+            (scarlettDesc != nullptr && scarlettDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+        ScopedWriteLock lock(*this, isBuffer);
         const UINT64 token = ++nextToken_;
         auto [tokenIt, inserted] = entriesByToken_.emplace(
             token,
@@ -1245,6 +1270,11 @@ bool ScarlettResourceAddressRegistry::AttachNative(
         Entry* target = &tokenIt->second;
         if (target->native != nullptr) {
             return target->native == native;
+        }
+        if (target->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+            target->scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+            (actualDesc != nullptr && actualDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
+            lock.MarkBuffersMutated();
         }
         const D3D12_RESOURCE_DESC prevDesc = target->desc;
         target->native = native;
@@ -1764,7 +1794,7 @@ void ScarlettResourceAddressRegistry::SetVaMutationCallback(
 
 void ScarlettResourceAddressRegistry::Clear() noexcept
 {
-    ScopedWriteLock lock(*this);
+    ScopedWriteLock lock(*this, true);
     totalUnregistered_ += activeEntries_;
     activeEntries_ = 0ull;
     largeSpans_.clear();

@@ -125,7 +125,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     const UINT64 curDsGlobalSeq = dsTracker.globalSeq.load(std::memory_order_acquire);
     const UINT64 curDsNonStreamSeq = dsTracker.nonStreamingSeq.load(std::memory_order_acquire);
     const UINT64 curPoolRemapEpoch = g_streamingPoolRemapEpoch.load(std::memory_order_acquire);
-    const UINT64 curRoFaultSeq = roGuard.FaultCount();
     const UINT64 curRoDisarmSeq = roDisarmTracker.globalSeq.load(std::memory_order_acquire);
     UINT64 cachedXmemMapGen = UINT64_MAX;
     const auto getXmemMapGen = [&]() noexcept -> UINT64 {
@@ -142,7 +141,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         memo->Contains(nativeBuffer, titleBaseAddr,
                           offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
                           curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, cachedXmemMapGen,
-                          curRoFaultSeq, curRoDisarmSeq,
+                          curRoDisarmSeq, roGuard,
                           dsTracker, remapTracker, roDisarmTracker,
                           &memoInStreaming, &memoUsesRoGuard, &memoEventProtected)) {
         if (outInStreamingPool) {
@@ -194,7 +193,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 memo->Record(nativeBuffer, titleBaseAddr,
                             offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
                             curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, 0ull,
-                            curRoFaultSeq, curRoDisarmSeq,
+                            0ull, 0ull, curRoDisarmSeq,
                             false, false, /*eventProtected=*/true);
             }
         }
@@ -210,7 +209,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 memo->Record(nativeBuffer, titleBaseAddr,
                             offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
                             curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, 0ull,
-                            curRoFaultSeq, curRoDisarmSeq,
+                            0ull, 0ull, curRoDisarmSeq,
                             false, false, /*eventProtected=*/true);
             }
         }
@@ -260,6 +259,8 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     const UINT64 spanStart = static_cast<UINT64>(firstPage) << pageShift;
     const UINT64 spanEnd = (std::min)(effectiveSpan, static_cast<UINT64>(lastPage + 1u) << pageShift);
     const UINT64 spanBytes = spanEnd - spanStart;
+    const UINT64 spanRoStripeMask = ComputeSpanRoFaultStripeMask(titleBaseAddr + spanStart, spanBytes);
+    const UINT64 preSpanRoFaultSum = roGuard.FaultStripeEpochSum(spanRoStripeMask);
     const bool inStreamingPool =
         pc_compat::IsAddressInStreamingPagePool(titleBaseAddr + spanStart, spanBytes);
     if (outInStreamingPool) {
@@ -349,9 +350,12 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         roDisarmTracker.HasRangeOverlapSince(cs.roDisarmSeq, curRoDisarmSeq, qFirst, qLast);
                 }
             }
-            if (cs.anyRoGuard != 0u && (cs.roFaultSeq != curRoFaultSeq || roDisarmOverlapped)) {
+            const UINT64 curCsRoFaultSum = (cs.anyRoGuard != 0u)
+                ? roGuard.FaultStripeEpochSum(cs.roFaultStripeMask)
+                : 0ull;
+            if (cs.anyRoGuard != 0u && (cs.roFaultEpochSum != curCsRoFaultSum || roDisarmOverlapped)) {
                 if (state->RevalidateCleanSpanRoBlocks(cs, roGuard)) {
-                    cs.roFaultSeq = curRoFaultSeq;
+                    cs.roFaultEpochSum = curCsRoFaultSum;
                     cs.roDisarmSeq = curRoDisarmSeq;
                 } else {
                     cs.valid = 0u;
@@ -414,7 +418,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         memo->Record(nativeBuffer, titleBaseAddr,
                                     offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
                                     curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, streamXmemMapGen,
-                                    curRoFaultSeq, curRoDisarmSeq,
+                                    (cs.anyRoGuard != 0u) ? spanRoStripeMask : 0ull,
+                                    (cs.anyRoGuard != 0u) ? preSpanRoFaultSum : 0ull,
+                                    curRoDisarmSeq,
                                     inStreamingPool, cs.anyRoGuard != 0u, /*eventProtected=*/true);
                     }
                 }
@@ -1035,7 +1041,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 memo->Record(nativeBuffer, titleBaseAddr,
                             offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
                             curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, 0ull,
-                            curRoFaultSeq, curRoDisarmSeq,
+                            0ull, 0ull, curRoDisarmSeq,
                             false, false, /*eventProtected=*/true);
             }
         }
@@ -2582,7 +2588,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 memo->Record(nativeBuffer, titleBaseAddr,
                             offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
                             curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, streamXmemMapGen,
-                            curRoFaultSeq, curRoDisarmSeq,
+                            usesRoGuard ? spanRoStripeMask : 0ull,
+                            usesRoGuard ? preSpanRoFaultSum : 0ull,
+                            curRoDisarmSeq,
                             inStreamingPool, usesRoGuard, /*eventProtected=*/true);
             }
         }
@@ -2636,7 +2644,8 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         entry.dsGlobalSeq = curDsGlobalSeq;
         entry.remapEpoch = curPoolRemapEpoch;
         entry.xmemMapGen = streamXmemMapGen;
-        entry.roFaultSeq = curRoFaultSeq;
+        entry.roFaultStripeMask = spanHasRo ? spanRoStripeMask : 0ull;
+        entry.roFaultEpochSum = spanHasRo ? preSpanRoFaultSum : 0ull;
         entry.roDisarmSeq = curRoDisarmSeq;
         entry.roBlockHash = roRevalidatable ? roSigHash : 0ull;
         entry.forgetEpoch = curForgetEpoch;
@@ -2683,7 +2692,8 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     mcs.dsSeq = inStreamingPool ? curDsGlobalSeq : curDsNonStreamSeq;
                     mcs.dsGlobalSeq = curDsGlobalSeq;
                     mcs.remapEpoch = curPoolRemapEpoch;
-                    mcs.roFaultSeq = curRoFaultSeq;
+                    mcs.roFaultStripeMask = (mcs.anyRoGuard != 0u) ? spanRoStripeMask : 0ull;
+                    mcs.roFaultEpochSum = (mcs.anyRoGuard != 0u) ? preSpanRoFaultSum : 0ull;
                     mcs.roDisarmSeq = curRoDisarmSeq;
                     if (mcs.anyRoGuard != 0u) {
                         UINT32 expectedBlocks = 0u;

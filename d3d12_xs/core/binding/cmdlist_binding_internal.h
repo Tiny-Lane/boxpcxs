@@ -132,8 +132,14 @@ struct OptComputeTableScan {
     uint64_t populatedDigestHi = 0ull;
     uint64_t cbvDigestLo = 0ull;
     uint64_t cbvDigestHi = 0ull;
+    bool umaHintValid = false;
+    UINT umaHintScanLimit = 0u;
+    UINT umaHintSrvCount = 0u;
+    uint64_t umaHintDigestLo = 0ull;
+    uint64_t umaHintDigestHi = 0ull;
     std::vector<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> uavTokens;
     std::vector<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> srvTokens;
+    std::vector<uint16_t> umaSrvIndices;
     std::array<OptTrackedCbvSlice, 16u> cbvSlices{};
 
     void ResetPreservingCapacity() noexcept
@@ -169,8 +175,14 @@ struct OptComputeTableScan {
         populatedDigestHi = 0ull;
         cbvDigestLo = 0ull;
         cbvDigestHi = 0ull;
+        umaHintValid = false;
+        umaHintScanLimit = 0u;
+        umaHintSrvCount = 0u;
+        umaHintDigestLo = 0ull;
+        umaHintDigestHi = 0ull;
         uavTokens.clear();
         srvTokens.clear();
+        umaSrvIndices.clear();
     }
 };
 
@@ -220,6 +232,14 @@ UINT ComputeTableUmaBufferRefreshCount(
     const OptComputeTableScan* scan,
     UINT resolvedCount) noexcept;
 
+// Builds a PreScannedTableUmaHint matching RefreshTranslatedTableUmaBuffers's exact
+// scanLimit/digest contract in O(1) (exact match) or O(srvCount) (trimmed window).
+bool BuildOptTableUmaHint(
+    const OptComputeTableScan* scan,
+    UINT refreshCount,
+    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
+    PreScannedTableUmaHint& outHint) noexcept;
+
 struct OptComputeListState {
     using Lease = pc_compat::ScarlettDescriptorBridge::DynamicTableLease;
     static constexpr size_t kTableCacheSets = 32u;
@@ -267,6 +287,11 @@ struct OptComputeListState {
         UINT verifyCount = 0u;
         // Narrowed SRV/LazySrv refresh window; 0 means the table has no UMA SRVs to refresh.
         UINT umaRefreshCount = 0u;
+        bool hasAnySrv = false;
+        bool umaHintValid = false;
+        UINT umaHintSrvCount = 0u;
+        uint64_t umaHintDigestLo = 0ull;
+        uint64_t umaHintDigestHi = 0ull;
         uint64_t prefixDigestLo = 0ull;
         uint64_t prefixDigestHi = 0ull;
         size_t leaseIndex = SIZE_MAX;

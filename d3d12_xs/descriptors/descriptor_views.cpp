@@ -857,6 +857,23 @@ void ScarlettDescriptorBridge::TrackDeferredVaSlot(UINT64 titleVa, uint64_t heap
     }
 }
 
+void ScarlettDescriptorBridge::TrackPendingRawVaAddress(UINT64 va, uint64_t epoch) const noexcept
+{
+    if (va == 0ull) {
+        return;
+    }
+    const UINT64 alias = TranslateScarlettUmaAlias(va);
+    std::lock_guard lock(pendingRawVaMutex_);
+    const auto mark = [&](UINT64 address) noexcept {
+        auto& region = pendingRawVaRegions_[(address >> kPendingRawVaRegionShift) % kPendingRawVaRegionCount];
+        region = (std::max)(region, epoch);
+    };
+    mark(va);
+    if (alias != va && alias != 0ull) {
+        mark(alias);
+    }
+}
+
 void ScarlettDescriptorBridge::TrackConcretePendingRawVa(
     const PendingRawWriteRequest& request, uint64_t epoch) const noexcept
 {
@@ -865,15 +882,7 @@ void ScarlettDescriptorBridge::TrackConcretePendingRawVa(
     if (request.viewLen < kTitleVaOffset + sizeof(UINT64)) return;
     UINT64 va = 0ull;
     std::memcpy(&va, request.viewBytes + kTitleVaOffset, sizeof(va));
-    if (va == 0ull) return;
-    const UINT64 alias = TranslateScarlettUmaAlias(va);
-    std::lock_guard lock(pendingRawVaMutex_);
-    const auto mark = [&](UINT64 address) noexcept {
-        auto& region = pendingRawVaRegions_[(address >> kPendingRawVaRegionShift) % kPendingRawVaRegionCount];
-        region = (std::max)(region, epoch);
-    };
-    mark(va);
-    if (alias != va && alias != 0ull) mark(alias);
+    TrackPendingRawVaAddress(va, epoch);
 }
 
 void ScarlettDescriptorBridge::NotifyRegistryVaMutated(

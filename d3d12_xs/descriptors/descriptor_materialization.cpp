@@ -431,6 +431,9 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
     PendingRawMaterializeResult matRes{};
     descriptor_bridge_detail::CountRawDescriptorWork(
         descriptor_bridge_detail::RawDescriptorWork::MatDecode);
+    // Register the raw descriptor's VA region BEFORE invoking the decode callback so
+    // any racing registry mutation at this VA bumps vaInvalidationEpoch_.
+    TrackConcretePendingRawVa(req, invalidationEpoch);
     // The callback decodes a snapshot. All writes happen in the guarded commit below.
     (void)fn(ctx, req, false, matRes);
     CpuMirrorToken realTok{};
@@ -447,15 +450,21 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
     const uint64_t materializedEpoch = usesInvalidation ? invalidationEpoch : topologyEpoch;
     if (usesInvalidation) {
         TrackConcretePendingRawVa(req, invalidationEpoch);
+        if (matRes.isDeferredUmaTex && matRes.deferredUmaTex.titleAddr != 0ull) {
+            TrackPendingRawVaAddress(matRes.deferredUmaTex.titleAddr, invalidationEpoch);
+        }
     }
+    const auto& guardEpochAtomic = usesInvalidation ? vaInvalidationEpoch_ : vaTopologyEpoch_;
+    const uint64_t expectedGuardEpoch = usesInvalidation ? invalidationEpoch : topologyEpoch;
     const bool historyPublished = (!usesInvalidation ||
         vaInvalidationEpoch_.load(std::memory_order_acquire) == invalidationEpoch) &&
         pendingRawHistory_.UpdateMaterialized(
-            snapSeq, matRes.ok, realTok, vaTopologyEpoch_, topologyEpoch, materializedEpoch);
+            snapSeq, matRes.ok, realTok, guardEpochAtomic, expectedGuardEpoch, materializedEpoch);
     bool seqMatched = false;
     {
         std::unique_lock stripeLock(heap.PendingRawStripe(slotIndex).lock);
-        if (!historyPublished || vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch ||
+        if (!historyPublished ||
+            (!usesInvalidation && vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch) ||
             (usesInvalidation && vaInvalidationEpoch_.load(std::memory_order_acquire) != invalidationEpoch)) {
             return false;
         }
@@ -470,11 +479,13 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
         }
     }
     if (seqMatched && commitNativeSlot) {
+        const uint64_t commitTopology = usesInvalidation
+            ? vaTopologyEpoch_.load(std::memory_order_acquire) : topologyEpoch;
         CommitPendingResultToNativeSlot(
-            heap, slotIndex, snapSeq, matRes, realTok, topologyEpoch,
+            heap, slotIndex, snapSeq, matRes, realTok, commitTopology,
             allowDeferredTexCreate, outAttemptedDeferredCreate);
     }
-    if (vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch ||
+    if ((!usesInvalidation && vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch) ||
         (usesInvalidation && vaInvalidationEpoch_.load(std::memory_order_acquire) != invalidationEpoch)) {
         return false;
     }
@@ -796,6 +807,7 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
     PendingRawMaterializeResult matRes{};
     descriptor_bridge_detail::CountRawDescriptorWork(
         descriptor_bridge_detail::RawDescriptorWork::MatDecode);
+    TrackConcretePendingRawVa(req, invalidationEpoch);
     (void)fn(ctx, req, false, matRes);
     CpuMirrorToken realTok{};
     if (matRes.ok && cpuCopyMirrorEnabled_.load(std::memory_order_acquire)) {
@@ -809,11 +821,16 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
     const uint64_t materializedEpoch = usesInvalidation ? invalidationEpoch : topologyEpoch;
     if (usesInvalidation) {
         TrackConcretePendingRawVa(req, invalidationEpoch);
+        if (matRes.isDeferredUmaTex && matRes.deferredUmaTex.titleAddr != 0ull) {
+            TrackPendingRawVaAddress(matRes.deferredUmaTex.titleAddr, invalidationEpoch);
+        }
     }
+    const auto& guardEpochAtomic = usesInvalidation ? vaInvalidationEpoch_ : vaTopologyEpoch_;
+    const uint64_t expectedGuardEpoch = usesInvalidation ? invalidationEpoch : topologyEpoch;
     if ((usesInvalidation && vaInvalidationEpoch_.load(std::memory_order_acquire) != invalidationEpoch) ||
         !pendingRawHistory_.UpdateMaterialized(
-            seq, matRes.ok, realTok, vaTopologyEpoch_, topologyEpoch, materializedEpoch) ||
-        vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch ||
+            seq, matRes.ok, realTok, guardEpochAtomic, expectedGuardEpoch, materializedEpoch) ||
+        (!usesInvalidation && vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch) ||
         (usesInvalidation && vaInvalidationEpoch_.load(std::memory_order_acquire) != invalidationEpoch)) {
         return false;
     }
@@ -921,8 +938,9 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
             UavShadowEntry unalignedShadowEntry{};
             if (srvDiag.requiresCrossFormatSrvBacking) {
                 // Publish a typed null if the packed HDR twin cannot be created.
-                boundRes = view_reconcile_detail::TryCreatePackedHdrSrvTwin(
-                    *device_.Get(), nativeRes, reconciled.Format, packedHdrTwin) ? packedHdrTwin.Get() : nullptr;
+                bool usedDirectCast = false;
+                boundRes = view_reconcile_detail::TryResolvePackedHdrSrvBacking(
+                    *device_.Get(), nativeRes, reconciled.Format, packedHdrTwin, usedDirectCast) ? packedHdrTwin.Get() : nullptr;
             } else {
                 PrepareRawBufferView(boundRes, effDesc, reconciled, unalignedShadowEntry);
             }
@@ -1413,9 +1431,10 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         ID3D12Resource* boundRes = nativeRes;
         ComPtr<ID3D12Resource> packedHdrTwin;
         UavShadowEntry unalignedShadow{};
+        bool usedDirectCast = false;
         if (srvDiag.requiresCrossFormatSrvBacking) {
-            boundRes = view_reconcile_detail::TryCreatePackedHdrSrvTwin(
-                *device_.Get(), nativeRes, reconciled.Format, packedHdrTwin) ? packedHdrTwin.Get() : nullptr;
+            boundRes = view_reconcile_detail::TryResolvePackedHdrSrvBacking(
+                *device_.Get(), nativeRes, reconciled.Format, packedHdrTwin, usedDirectCast) ? packedHdrTwin.Get() : nullptr;
         } else {
             PrepareRawBufferView(boundRes, effDesc, reconciled, unalignedShadow);
         }
@@ -1424,7 +1443,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             *outShadowEntry = unalignedShadow;
         }
         // The descriptor cache binds nativeRes. Packed HDR views require their twin.
-        if (!srvDiag.requiresCrossFormatSrvBacking && !usedUnalignedShadow && !reinterpretedHalf &&
+        if ((!srvDiag.requiresCrossFormatSrvBacking || usedDirectCast) && !usedUnalignedShadow && !reinterpretedHalf &&
             rec->resolvedLazySrvState.load(std::memory_order_relaxed) == 0u) {
             uint8_t expected = 0u;
             if (rec->resolvedLazySrvState.compare_exchange_strong(

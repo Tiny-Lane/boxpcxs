@@ -75,7 +75,7 @@ UmaBufferRefreshContext MakeBindingUmaRefreshContext(
     return context;
 }
 
-void RefreshBufferShadowSource(
+bool RefreshBufferShadowSource(
     const UmaBufferRefreshContext& context, const ScarlettDescriptorBridge::UavShadowEntry& shadow,
     UINT64 copyBytes, bool slotMemoryUsed, bool protectUntrackedWrites) noexcept
 {
@@ -85,16 +85,17 @@ void RefreshBufferShadowSource(
         !context.resourceRegistry->TryPeekByNativeMetadata(source, metadata) ||
         !metadata.baseAddress || shadow.srcByteOffset >= metadata.backingBytes ||
         shadow.srcByteOffset > UINT64_MAX - metadata.baseAddress) {
-        return;
+        return false;
     }
     constexpr UINT64 kGiantSharedPoolBytes = 64ull * 1024ull * 1024ull;
     if (protectUntrackedWrites && !shadow.readOnly &&
         (slotMemoryUsed || metadata.backingBytes >= kGiantSharedPoolBytes)) {
-        return;
+        return false;
     }
     // The refresher subtracts GPU-owned bytes before recording an upload.
-    (void)RefreshUmaBufferRange(context, source, metadata.baseAddress, metadata.backingBytes,
+    const auto res = RefreshUmaBufferRange(context, source, metadata.baseAddress, metadata.backingBytes,
         shadow.srcByteOffset, (std::min)(copyBytes, metadata.backingBytes - shadow.srcByteOffset));
+    return res.DidSync();
 }
 
 UINT SyncBoundAliasTwins(ScarlettCommandList& list, ID3D12GraphicsCommandList* desktop,
@@ -1222,7 +1223,11 @@ void RefreshComputeTableUmaBuffersSmart(
         ? std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>(
               scanPrefix.data(), scan.prefixTokenCount)
         : std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>{};
-    (void)RefreshTranslatedTableUmaBuffers(ctx, descriptors, titleHandle, effectiveScan, preScanned);
+    PreScannedTableUmaHint umaHint{};
+    const bool hasHint = cmdlist_binding_detail::BuildOptTableUmaHint(
+        scan.valid ? &scan : nullptr, effectiveScan, preScanned, umaHint);
+    (void)RefreshTranslatedTableUmaBuffers(
+        ctx, descriptors, titleHandle, effectiveScan, preScanned, hasHint ? &umaHint : nullptr);
 }
 
 } // namespace pc_compat::d3d12_internal::binding_detail

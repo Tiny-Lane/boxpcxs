@@ -1,5 +1,7 @@
 #include "srv_backing_formats.h"
 #include "../scarlett_gpu_written_tracker.h"
+#include "../scarlett_vram_budget.h"
+#include "../view_reconcile/packed_hdr.h"
 
 #include <algorithm>
 #include <atomic>
@@ -495,8 +497,13 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
     entry.srcDesc = srcDesc;
     entry.twinDesc = createdTwin->GetDesc();
     entry.totalStagingBytes = totalBytes;
+    entry.useDirectTextureCopy = view_reconcile_detail::IsDirectTextureCopyPackedHdrPair(
+        srcDesc.Format, entry.twinDesc.Format);
     entry.sourceFootprints = std::move(srcFootprints);
     entry.twinFootprints = std::move(footprints);
+    const D3D12_RESOURCE_ALLOCATION_INFO twinAllocInfo =
+        device->GetResourceAllocationInfo(0u, 1u, &entry.twinDesc);
+    const UINT64 twinL1Bytes = (twinAllocInfo.SizeInBytes != 0ull && twinAllocInfo.SizeInBytes != UINT64_MAX) ? twinAllocInfo.SizeInBytes : totalBytes;
 
     SrwExclusiveGuard guard(lock_);
     if (const auto* cached = FindCachedTwinLocked(device, srcNative, desiredFmt)) {
@@ -536,6 +543,10 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
         return false;
     }
     entry.cacheOwned = true;
+    if (auto budget = ScarlettVramBudget::GetPrimaryInstance(); budget && twinL1Bytes > 0ull) {
+        budget->RecordInternalL1Alloc(twinL1Bytes);
+        entry.accountedTwinL1Bytes = twinL1Bytes;
+    }
     twinBloomMask_.fetch_or(PointerBloomBits(twinResource), std::memory_order_release);
     sourceBloomMask_.fetch_or(PointerBloomBits(srcNative), std::memory_order_release);
     entry.identity = creationEpoch_.fetch_add(1ull, std::memory_order_release) + 1ull;
@@ -584,6 +595,14 @@ void CrossFormatAliasTwinRegistry::OnSourceDestroyed(ID3D12Resource* srcNative) 
 void CrossFormatAliasTwinRegistry::OnTwinDestroyed(
     const ID3D12Resource* twin, const TwinEntry& entry) noexcept
 {
+    const UINT64 totalTrackedL1 = entry.accountedTwinL1Bytes +
+        entry.accountedStagingDirectL1Bytes.load(std::memory_order_acquire) +
+        entry.accountedStagingComputeL1Bytes.load(std::memory_order_acquire);
+    if (totalTrackedL1 > 0ull) {
+        if (auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+            budget->RecordInternalL1Free(totalTrackedL1);
+        }
+    }
     SrwExclusiveGuard guard(lock_);
     twinToEntry_.erase(twin);
     const auto sourceIt = sourceToTwins_.find(entry.sourceNative.Get());
@@ -764,102 +783,159 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
             continue;
         }
 
-        // Separate staging buffers prevent the direct and compute lanes from
-        // sharing staging storage. Submission owns ordering of shared textures.
-        auto& stagingReady = isComputeList ? entry->stagingReadyCompute : entry->stagingReadyDirect;
-        auto& stagingBuffer = isComputeList ? entry->stagingBufferCompute : entry->stagingBufferDirect;
-        if (!stagingReady.load(std::memory_order_acquire)) {
-            SrwExclusiveGuard guard(entry->stagingInitLock);
-            if (!stagingBuffer) {
-                const D3D12_HEAP_PROPERTIES defaultHeap{
-                    D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-                    D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-                D3D12_RESOURCE_DESC desc{};
-                desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-                desc.Width = entry->totalStagingBytes;
-                desc.Height = 1u;
-                desc.DepthOrArraySize = 1u;
-                desc.MipLevels = 1u;
-                desc.SampleDesc = {1u, 0u};
-                desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-                if (SUCCEEDED(device->CreateCommittedResource(
-                        &defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
-                        D3D12_RESOURCE_STATE_COMMON, nullptr,
-                        IID_PPV_ARGS(stagingBuffer.GetAddressOf()))) && stagingBuffer) {
-                    stagingReady.store(true, std::memory_order_release);
+        if (entry->useDirectTextureCopy) {
+            // Fallback when Relaxed Format Casting is unavailable: D3D12 permits direct
+            // single-pass texture-to-texture CopyTextureRegion for typed 32-bit packed HDR
+            // pairs (R32_UINT/SINT <-> R9G9B9E5_SHAREDEXP) with zero staging buffer VRAM.
+            if (outTransferResources &&
+                (!RetainTransferResourceUnique(*outTransferResources, entry->sourceNative) ||
+                 !RetainTransferResourceUnique(*outTransferResources, twinHold))) {
+                continue;
+            }
+            if (retainExtraFn) {
+                retainExtraFn(retainExtraCtx, source);
+                retainExtraFn(retainExtraCtx, twin);
+            }
+            if ((entry->srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
+                sourceState == D3D12_RESOURCE_STATE_COMMON) {
+                D3D12_RESOURCE_BARRIER uavFlush{};
+                uavFlush.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                uavFlush.UAV.pResource = source;
+                desktopList->ResourceBarrier(1u, &uavFlush);
+            }
+            const bool transitionSource = (sourceState & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0;
+            D3D12_RESOURCE_BARRIER begin[2]{
+                AllSubresourcesTransition(twin, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
+            if (transitionSource) {
+                begin[1] = AllSubresourcesTransition(source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            }
+            desktopList->ResourceBarrier(transitionSource ? 2u : 1u, begin);
+
+            const UINT subresourceCount = static_cast<UINT>(entry->sourceFootprints.size());
+            for (UINT sub = 0u; sub < subresourceCount; ++sub) {
+                D3D12_TEXTURE_COPY_LOCATION src{};
+                src.pResource = source;
+                src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                src.SubresourceIndex = sub;
+                D3D12_TEXTURE_COPY_LOCATION dst{};
+                dst.pResource = twin;
+                dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dst.SubresourceIndex = sub;
+                desktopList->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+            }
+
+            D3D12_RESOURCE_BARRIER end[2]{
+                AllSubresourcesTransition(twin, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)};
+            if (transitionSource) {
+                end[1] = AllSubresourcesTransition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, sourceState);
+            }
+            desktopList->ResourceBarrier(transitionSource ? 2u : 1u, end);
+        } else {
+            // Separate staging buffers prevent the direct and compute lanes from
+            // sharing staging storage. Submission owns ordering of shared textures.
+            auto& stagingReady = isComputeList ? entry->stagingReadyCompute : entry->stagingReadyDirect;
+            auto& stagingBuffer = isComputeList ? entry->stagingBufferCompute : entry->stagingBufferDirect;
+            auto& stagingBytesAcc = isComputeList
+                ? entry->accountedStagingComputeL1Bytes
+                : entry->accountedStagingDirectL1Bytes;
+            if (!stagingReady.load(std::memory_order_acquire)) {
+                SrwExclusiveGuard guard(entry->stagingInitLock);
+                if (!stagingBuffer) {
+                    const D3D12_HEAP_PROPERTIES defaultHeap{
+                        D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+                    D3D12_RESOURCE_DESC desc{};
+                    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                    desc.Width = entry->totalStagingBytes;
+                    desc.Height = 1u;
+                    desc.DepthOrArraySize = 1u;
+                    desc.MipLevels = 1u;
+                    desc.SampleDesc = {1u, 0u};
+                    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                    if (SUCCEEDED(device->CreateCommittedResource(
+                            &defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                            D3D12_RESOURCE_STATE_COMMON, nullptr,
+                            IID_PPV_ARGS(stagingBuffer.GetAddressOf()))) && stagingBuffer) {
+                        if (auto budget = ScarlettVramBudget::GetPrimaryInstance();
+                            budget && entry->totalStagingBytes > 0ull) {
+                            budget->RecordInternalL1Alloc(entry->totalStagingBytes);
+                            stagingBytesAcc.store(entry->totalStagingBytes, std::memory_order_release);
+                        }
+                        stagingReady.store(true, std::memory_order_release);
+                    }
                 }
             }
-        }
-        if (!stagingReady.load(std::memory_order_acquire)) {
-            continue;
-        }
-        ID3D12Resource* const staging = stagingBuffer.Get();
-        if (outTransferResources &&
-            (!RetainTransferResourceUnique(*outTransferResources, entry->sourceNative) ||
-             !RetainTransferResourceUnique(*outTransferResources, twinHold) ||
-             !RetainTransferResourceUnique(*outTransferResources, stagingBuffer))) {
-            continue;
-        }
-        if (retainExtraFn) {
-            retainExtraFn(retainExtraCtx, source);
-            retainExtraFn(retainExtraCtx, twin);
-            retainExtraFn(retainExtraCtx, staging);
-        }
+            if (!stagingReady.load(std::memory_order_acquire)) {
+                continue;
+            }
+            ID3D12Resource* const staging = stagingBuffer.Get();
+            if (outTransferResources &&
+                (!RetainTransferResourceUnique(*outTransferResources, entry->sourceNative) ||
+                 !RetainTransferResourceUnique(*outTransferResources, twinHold) ||
+                 !RetainTransferResourceUnique(*outTransferResources, stagingBuffer))) {
+                continue;
+            }
+            if (retainExtraFn) {
+                retainExtraFn(retainExtraCtx, source);
+                retainExtraFn(retainExtraCtx, twin);
+                retainExtraFn(retainExtraCtx, staging);
+            }
 
-        if ((entry->srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
-            sourceState == D3D12_RESOURCE_STATE_COMMON) {
-            D3D12_RESOURCE_BARRIER uavFlush{};
-            uavFlush.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            uavFlush.UAV.pResource = source;
-            desktopList->ResourceBarrier(1u, &uavFlush);
-        }
-        const bool transitionSource = (sourceState & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0;
-        D3D12_RESOURCE_BARRIER begin[2]{
-            AllSubresourcesTransition(staging, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
-        if (transitionSource) {
-            begin[1] = AllSubresourcesTransition(source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        }
-        desktopList->ResourceBarrier(transitionSource ? 2u : 1u, begin);
+            if ((entry->srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
+                sourceState == D3D12_RESOURCE_STATE_COMMON) {
+                D3D12_RESOURCE_BARRIER uavFlush{};
+                uavFlush.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                uavFlush.UAV.pResource = source;
+                desktopList->ResourceBarrier(1u, &uavFlush);
+            }
+            const bool transitionSource = (sourceState & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0;
+            D3D12_RESOURCE_BARRIER begin[2]{
+                AllSubresourcesTransition(staging, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
+            if (transitionSource) {
+                begin[1] = AllSubresourcesTransition(source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            }
+            desktopList->ResourceBarrier(transitionSource ? 2u : 1u, begin);
 
-        const UINT subresourceCount = static_cast<UINT>(entry->sourceFootprints.size());
-        for (UINT sub = 0u; sub < subresourceCount; ++sub) {
-            D3D12_TEXTURE_COPY_LOCATION src{};
-            src.pResource = source;
-            src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            src.SubresourceIndex = sub;
-            D3D12_TEXTURE_COPY_LOCATION dst{};
-            dst.pResource = staging;
-            dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            dst.PlacedFootprint = entry->sourceFootprints[sub];
-            desktopList->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
-        }
+            const UINT subresourceCount = static_cast<UINT>(entry->sourceFootprints.size());
+            for (UINT sub = 0u; sub < subresourceCount; ++sub) {
+                D3D12_TEXTURE_COPY_LOCATION src{};
+                src.pResource = source;
+                src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                src.SubresourceIndex = sub;
+                D3D12_TEXTURE_COPY_LOCATION dst{};
+                dst.pResource = staging;
+                dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                dst.PlacedFootprint = entry->sourceFootprints[sub];
+                desktopList->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+            }
 
-        D3D12_RESOURCE_BARRIER between[3]{
-            AllSubresourcesTransition(staging, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
-            AllSubresourcesTransition(twin, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
-        if (transitionSource) {
-            between[2] = AllSubresourcesTransition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, sourceState);
-        }
-        desktopList->ResourceBarrier(transitionSource ? 3u : 2u, between);
+            D3D12_RESOURCE_BARRIER between[3]{
+                AllSubresourcesTransition(staging, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                AllSubresourcesTransition(twin, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
+            if (transitionSource) {
+                between[2] = AllSubresourcesTransition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, sourceState);
+            }
+            desktopList->ResourceBarrier(transitionSource ? 3u : 2u, between);
 
-        for (UINT sub = 0u; sub < subresourceCount; ++sub) {
-            D3D12_TEXTURE_COPY_LOCATION src{};
-            src.pResource = staging;
-            src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            src.PlacedFootprint = entry->twinFootprints[sub];
-            D3D12_TEXTURE_COPY_LOCATION dst{};
-            dst.pResource = twin;
-            dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            dst.SubresourceIndex = sub;
-            desktopList->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
-        }
+            for (UINT sub = 0u; sub < subresourceCount; ++sub) {
+                D3D12_TEXTURE_COPY_LOCATION src{};
+                src.pResource = staging;
+                src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                src.PlacedFootprint = entry->twinFootprints[sub];
+                D3D12_TEXTURE_COPY_LOCATION dst{};
+                dst.pResource = twin;
+                dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dst.SubresourceIndex = sub;
+                desktopList->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+            }
 
-        // Twin readers implicitly promote from COMMON. Restore both internal
-        // resources to COMMON for the next sync, including on another list.
-        const D3D12_RESOURCE_BARRIER end[]{
-            AllSubresourcesTransition(twin, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
-            AllSubresourcesTransition(staging, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)};
-        desktopList->ResourceBarrier(2u, end);
+            // Twin readers implicitly promote from COMMON. Restore both internal
+            // resources to COMMON for the next sync, including on another list.
+            const D3D12_RESOURCE_BARRIER end[]{
+                AllSubresourcesTransition(twin, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
+                AllSubresourcesTransition(staging, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)};
+            desktopList->ResourceBarrier(2u, end);
+        }
         ++copiedCount;
 
         try {

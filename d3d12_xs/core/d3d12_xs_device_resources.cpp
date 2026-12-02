@@ -207,8 +207,9 @@ HRESULT MaterializeLazyUmaResource(
                                            D3D12_RESOURCE_STATES stateAttempt,
                                            const D3D12_CLEAR_VALUE* clearAttempt) noexcept -> HRESULT {
         created.Reset();
-        HRESULT createHr = ctx->desktopDevice->CreateCommittedResource(
-            &heap, D3D12_HEAP_FLAG_NONE, &descAttempt, stateAttempt, clearAttempt,
+        HRESULT createHr = pc_compat::CreateCommittedResourcePreferPackedHdrCast(
+            *ctx->desktopDevice.Get(), heap, D3D12_HEAP_FLAG_NONE, descAttempt,
+            stateAttempt, clearAttempt, ctx->scarlettDesc.Format,
             IID_PPV_ARGS(created.GetAddressOf()));
         if (createHr == E_OUTOFMEMORY && heap.Type == D3D12_HEAP_TYPE_DEFAULT) {
             if (!reclaimedForOom && budget) {
@@ -220,8 +221,9 @@ HRESULT MaterializeLazyUmaResource(
                     srvBacking->DrainRetiredResources();
                 }
                 created.Reset();
-                createHr = ctx->desktopDevice->CreateCommittedResource(
-                    &heap, D3D12_HEAP_FLAG_NONE, &descAttempt, stateAttempt, clearAttempt,
+                createHr = pc_compat::CreateCommittedResourcePreferPackedHdrCast(
+                    *ctx->desktopDevice.Get(), heap, D3D12_HEAP_FLAG_NONE, descAttempt,
+                    stateAttempt, clearAttempt, ctx->scarlettDesc.Format,
                     IID_PPV_ARGS(created.GetAddressOf()));
             }
             if (createHr == E_OUTOFMEMORY && !ctx->isUmaDevice) {
@@ -229,8 +231,9 @@ HRESULT MaterializeLazyUmaResource(
                     pc_compat::ScarlettVramBudget::PlacementHeap::SharedL0);
                 initialState = D3D12_RESOURCE_STATE_COMMON;
                 created.Reset();
-                createHr = ctx->desktopDevice->CreateCommittedResource(
-                    &heap, D3D12_HEAP_FLAG_NONE, &descAttempt, initialState, clearAttempt,
+                createHr = pc_compat::CreateCommittedResourcePreferPackedHdrCast(
+                    *ctx->desktopDevice.Get(), heap, D3D12_HEAP_FLAG_NONE, descAttempt,
+                    initialState, clearAttempt, ctx->scarlettDesc.Format,
                     IID_PPV_ARGS(created.GetAddressOf()));
             }
         }
@@ -3188,6 +3191,11 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         spec.estBytes = estBytes;
         spec.initialState = plannedInitialState;
         spec.registry = self->resourceRegistry;
+        D3D12_BARRIER_LAYOUT plannedCastLayout = D3D12_BARRIER_LAYOUT_COMMON;
+        spec.plannedPackedHdrCastable =
+            pc_compat::TryMapLegacyStateToBarrierLayout(plannedInitialState, plannedCastLayout) &&
+            pc_compat::CanUseRelaxedPackedHdrCasting(native, desc->Format) &&
+            pc_compat::SupportsRelaxedFormatCasting(*self->desktop.Get());
 
         pc_compat::ScarlettResourceDestroyHook destroyHook{};
         if (self->lifecycleState) {
@@ -3292,8 +3300,9 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
     const auto createWithOomFallback = [&](const D3D12_RESOURCE_DESC& descAttempt,
                                            D3D12_RESOURCE_STATES stateAttempt,
                                            const D3D12_CLEAR_VALUE* clearAttempt) -> HRESULT {
-        HRESULT createHr = self->desktop->CreateCommittedResource(
-            &heap, D3D12_HEAP_FLAG_NONE, &descAttempt, stateAttempt, clearAttempt,
+        HRESULT createHr = pc_compat::CreateCommittedResourcePreferPackedHdrCast(
+            *self->desktop.Get(), heap, D3D12_HEAP_FLAG_NONE, descAttempt,
+            stateAttempt, clearAttempt, desc->Format,
             IID_PPV_ARGS(nativeResource.GetAddressOf()));
         if (FAILED(createHr) && heap.Type == D3D12_HEAP_TYPE_GPU_UPLOAD) {
             heap = {};
@@ -3304,8 +3313,9 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
             heap.VisibleNodeMask = 1u;
             initialState = D3D12_RESOURCE_STATE_GENERIC_READ;
             nativeResource.Reset();
-            createHr = self->desktop->CreateCommittedResource(
-                &heap, D3D12_HEAP_FLAG_NONE, &descAttempt, initialState, clearAttempt,
+            createHr = pc_compat::CreateCommittedResourcePreferPackedHdrCast(
+                *self->desktop.Get(), heap, D3D12_HEAP_FLAG_NONE, descAttempt,
+                initialState, clearAttempt, desc->Format,
                 IID_PPV_ARGS(nativeResource.GetAddressOf()));
         }
         if (createHr == E_OUTOFMEMORY && heap.Type == D3D12_HEAP_TYPE_DEFAULT) {
@@ -3318,8 +3328,9 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                     self->srvBacking->DrainRetiredResources();
                 }
                 nativeResource.Reset();
-                createHr = self->desktop->CreateCommittedResource(
-                    &heap, D3D12_HEAP_FLAG_NONE, &descAttempt, stateAttempt, clearAttempt,
+                createHr = pc_compat::CreateCommittedResourcePreferPackedHdrCast(
+                    *self->desktop.Get(), heap, D3D12_HEAP_FLAG_NONE, descAttempt,
+                    stateAttempt, clearAttempt, desc->Format,
                     IID_PPV_ARGS(nativeResource.GetAddressOf()));
             }
             if (createHr == E_OUTOFMEMORY && !self->cachedFeatures.isUma) {
@@ -3327,8 +3338,9 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                     pc_compat::ScarlettVramBudget::PlacementHeap::SharedL0);
                 initialState = D3D12_RESOURCE_STATE_COMMON;
                 nativeResource.Reset();
-                createHr = self->desktop->CreateCommittedResource(
-                    &heap, D3D12_HEAP_FLAG_NONE, &descAttempt, initialState, clearAttempt,
+                createHr = pc_compat::CreateCommittedResourcePreferPackedHdrCast(
+                    *self->desktop.Get(), heap, D3D12_HEAP_FLAG_NONE, descAttempt,
+                    initialState, clearAttempt, desc->Format,
                     IID_PPV_ARGS(nativeResource.GetAddressOf()));
             }
         }

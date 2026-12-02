@@ -149,9 +149,10 @@ public:
     static constexpr size_t kFaultStripeBytes = 256u * 1024u;
     static constexpr size_t kFaultStripeCount = 64u;
     static constexpr uint32_t kUnknownPfnSlot = 0x1FFFFFu;
-    static constexpr uint32_t kMaxFaultsBeforeBackoff = 2u;
-    static constexpr uint64_t kReArmCooldownMs = 2000ull;
-    static constexpr uint64_t kBackedOffReArmCooldownMs = 15000ull;
+    static constexpr uint32_t kMaxFaultsBeforeBackoff = 4u;
+    static constexpr uint64_t kFaultWindowMs = 500ull;
+    static constexpr uint64_t kReArmCooldownMs = 100ull;
+    static constexpr uint64_t kBackedOffReArmCooldownMs = 1000ull;
 
     struct PageGuardState {
         bool armed = false;

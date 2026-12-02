@@ -1694,16 +1694,24 @@ HRESULT STDMETHODCALLTYPE CreateCommittedResourceWithClear(
     const D3D12_RESOURCE_STATES sanitizedInitialState = managedAttachment
         ? D3D12_RESOURCE_STATE_COMMON
         : pc_compat::SanitizeScarlettInitialResourceState(InitialResourceState);
-    HRESULT hr = self->desktop->CreateCommittedResource(
-        pHeapProperties, sanitizedHeapFlags, effectiveDesc, sanitizedInitialState, effectiveClear, riidResource, ppvResource);
+    const auto createCommitted = [&](const D3D12_CLEAR_VALUE* clearVal) noexcept -> HRESULT {
+        if (pHeapProperties && pDesc && effectiveDesc) {
+            return pc_compat::CreateCommittedResourcePreferPackedHdrCast(
+                *self->desktop.Get(), *pHeapProperties, sanitizedHeapFlags, *effectiveDesc,
+                sanitizedInitialState, clearVal, pDesc->Format, riidResource, ppvResource);
+        }
+        return self->desktop->CreateCommittedResource(
+            pHeapProperties, sanitizedHeapFlags, effectiveDesc, sanitizedInitialState,
+            clearVal, riidResource, ppvResource);
+    };
+    HRESULT hr = createCommitted(effectiveClear);
     bool retriedOom = false;
     if (hr == E_OUTOFMEMORY && device_detail::TryReclaimVramOnOom(self)) [[unlikely]] {
         retriedOom = true;
         if (ppvResource) {
             *ppvResource = nullptr;
         }
-        hr = self->desktop->CreateCommittedResource(
-            pHeapProperties, sanitizedHeapFlags, effectiveDesc, sanitizedInitialState, effectiveClear, riidResource, ppvResource);
+        hr = createCommitted(effectiveClear);
     }
     if (FAILED(hr) && addedImplicitUav && effectiveDesc == &sanitizedDesc) {
         sanitizedDesc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
@@ -1712,22 +1720,19 @@ HRESULT STDMETHODCALLTYPE CreateCommittedResourceWithClear(
         if (ppvResource) {
             *ppvResource = nullptr;
         }
-        hr = self->desktop->CreateCommittedResource(
-            pHeapProperties, sanitizedHeapFlags, effectiveDesc, sanitizedInitialState, effectiveClear, riidResource, ppvResource);
+        hr = createCommitted(effectiveClear);
     }
     if (FAILED(hr) && synthesized) {
         if (ppvResource) {
             *ppvResource = nullptr;
         }
-        hr = self->desktop->CreateCommittedResource(
-            pHeapProperties, sanitizedHeapFlags, effectiveDesc, sanitizedInitialState, nullptr, riidResource, ppvResource);
+        hr = createCommitted(nullptr);
         if (hr == E_OUTOFMEMORY && !retriedOom && device_detail::TryReclaimVramOnOom(self)) [[unlikely]] {
             retriedOom = true;
             if (ppvResource) {
                 *ppvResource = nullptr;
             }
-            hr = self->desktop->CreateCommittedResource(
-                pHeapProperties, sanitizedHeapFlags, effectiveDesc, sanitizedInitialState, nullptr, riidResource, ppvResource);
+            hr = createCommitted(nullptr);
         }
     }
     if (SUCCEEDED(hr) && ppvResource && *ppvResource) {
@@ -1737,6 +1742,61 @@ HRESULT STDMETHODCALLTYPE CreateCommittedResourceWithClear(
     device_detail::MaybeLogDeviceFatalFailure(self, "CreateCommittedResource", hr, callerAddr, retriedOom);
     return hr;
 }
+
+// Private-data lifetime tag attached to title-created ID3D12Heap objects so
+// placed-resource backing heaps are accurately accounted in ScarlettVramBudget.
+class TitleHeapVramBudgetTag final : public IUnknown {
+public:
+    TitleHeapVramBudgetTag(
+        std::shared_ptr<pc_compat::ScarlettVramBudget> budget,
+        UINT64 bytes,
+        bool isL1) noexcept
+        : budget_(std::move(budget)), bytes_(bytes), isL1_(isL1) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
+    {
+        if (!out) {
+            return E_POINTER;
+        }
+        *out = nullptr;
+        if (!IsEqualIID(iid, __uuidof(IUnknown))) {
+            return E_NOINTERFACE;
+        }
+        *out = static_cast<IUnknown*>(this);
+        AddRef();
+        return S_OK;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override
+    {
+        return refs_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() noexcept override
+    {
+        const ULONG remaining = refs_.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
+        if (remaining == 0u) {
+            delete this;
+        }
+        return remaining;
+    }
+
+    void Activate() noexcept { active_ = true; }
+
+private:
+    ~TitleHeapVramBudgetTag() noexcept
+    {
+        if (active_ && budget_ && bytes_ > 0ull) {
+            budget_->RecordUmaFree(bytes_, isL1_);
+        }
+    }
+
+    std::atomic<ULONG> refs_{1u};
+    std::shared_ptr<pc_compat::ScarlettVramBudget> budget_;
+    UINT64 bytes_ = 0ull;
+    bool isL1_ = false;
+    bool active_ = false;
+};
 
 HRESULT STDMETHODCALLTYPE CreateHeapWithOomRecovery(
     ScarlettDevice* self,
@@ -1754,7 +1814,7 @@ HRESULT STDMETHODCALLTYPE CreateHeapWithOomRecovery(
             effectiveDesc = &sanitizedDesc;
         }
     }
-    return device_detail::CreateWithOomRetry(
+    const HRESULT hr = device_detail::CreateWithOomRetry(
         self, "CreateHeap", _ReturnAddress(),
         [&]() {
             if (ppvHeap) {
@@ -1762,6 +1822,32 @@ HRESULT STDMETHODCALLTYPE CreateHeapWithOomRecovery(
             }
             return self->desktop->CreateHeap(effectiveDesc, riid, ppvHeap);
         });
+    if (SUCCEEDED(hr) && ppvHeap && *ppvHeap && self && self->vramBudget) {
+        ComPtr<ID3D12Heap> heapObj;
+        if (SUCCEEDED(static_cast<IUnknown*>(*ppvHeap)->QueryInterface(
+                IID_PPV_ARGS(heapObj.GetAddressOf()))) && heapObj) {
+            const D3D12_HEAP_DESC actualDesc = heapObj->GetDesc();
+            if (actualDesc.SizeInBytes > 0ull) {
+                const bool placedInL1 =
+                    actualDesc.Properties.Type == D3D12_HEAP_TYPE_DEFAULT ||
+                    actualDesc.Properties.Type == D3D12_HEAP_TYPE_GPU_UPLOAD ||
+                    (actualDesc.Properties.Type == D3D12_HEAP_TYPE_CUSTOM &&
+                     actualDesc.Properties.MemoryPoolPreference == D3D12_MEMORY_POOL_L1);
+                constexpr GUID kTitleHeapBudgetGuid{
+                    0x7a4e91c3u, 0x2f61u, 0x4b8du,
+                    {0x91u, 0x5cu, 0x38u, 0x6au, 0x0du, 0xe4u, 0x72u, 0x1bu}};
+                ComPtr<TitleHeapVramBudgetTag> tag;
+                tag.Attach(new (std::nothrow) TitleHeapVramBudgetTag(
+                    self->vramBudget, actualDesc.SizeInBytes, placedInL1));
+                if (tag && SUCCEEDED(heapObj->SetPrivateDataInterface(
+                        kTitleHeapBudgetGuid, tag.Get()))) {
+                    tag->Activate();
+                    self->vramBudget->RecordUmaAlloc(actualDesc.SizeInBytes, placedInL1);
+                }
+            }
+        }
+    }
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE CreateQueryHeapSafe(
@@ -1820,16 +1906,23 @@ HRESULT STDMETHODCALLTYPE CreatePlacedResourceWithClear(
     const D3D12_RESOURCE_STATES sanitizedInitialState = managedAttachment
         ? D3D12_RESOURCE_STATE_COMMON
         : pc_compat::SanitizeScarlettInitialResourceState(InitialState);
-    HRESULT hr = self->desktop->CreatePlacedResource(
-        pHeap, HeapOffset, effectiveDesc, sanitizedInitialState, effectiveClear, riid, ppvResource);
+    const auto createPlaced = [&](const D3D12_CLEAR_VALUE* clearVal) noexcept -> HRESULT {
+        if (pHeap && pDesc && effectiveDesc) {
+            return pc_compat::CreatePlacedResourcePreferPackedHdrCast(
+                *self->desktop.Get(), *pHeap, HeapOffset, *effectiveDesc,
+                sanitizedInitialState, clearVal, pDesc->Format, riid, ppvResource);
+        }
+        return self->desktop->CreatePlacedResource(
+            pHeap, HeapOffset, effectiveDesc, sanitizedInitialState, clearVal, riid, ppvResource);
+    };
+    HRESULT hr = createPlaced(effectiveClear);
     bool retriedOom = false;
     if (hr == E_OUTOFMEMORY && device_detail::TryReclaimVramOnOom(self)) [[unlikely]] {
         retriedOom = true;
         if (ppvResource) {
             *ppvResource = nullptr;
         }
-        hr = self->desktop->CreatePlacedResource(
-            pHeap, HeapOffset, effectiveDesc, sanitizedInitialState, effectiveClear, riid, ppvResource);
+        hr = createPlaced(effectiveClear);
     }
     if (FAILED(hr) && addedImplicitUav && effectiveDesc == &sanitizedDesc) {
         sanitizedDesc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
@@ -1838,22 +1931,19 @@ HRESULT STDMETHODCALLTYPE CreatePlacedResourceWithClear(
         if (ppvResource) {
             *ppvResource = nullptr;
         }
-        hr = self->desktop->CreatePlacedResource(
-            pHeap, HeapOffset, effectiveDesc, sanitizedInitialState, effectiveClear, riid, ppvResource);
+        hr = createPlaced(effectiveClear);
     }
     if (FAILED(hr) && synthesized) {
         if (ppvResource) {
             *ppvResource = nullptr;
         }
-        hr = self->desktop->CreatePlacedResource(
-            pHeap, HeapOffset, effectiveDesc, sanitizedInitialState, nullptr, riid, ppvResource);
+        hr = createPlaced(nullptr);
         if (hr == E_OUTOFMEMORY && !retriedOom && device_detail::TryReclaimVramOnOom(self)) [[unlikely]] {
             retriedOom = true;
             if (ppvResource) {
                 *ppvResource = nullptr;
             }
-            hr = self->desktop->CreatePlacedResource(
-                pHeap, HeapOffset, effectiveDesc, sanitizedInitialState, nullptr, riid, ppvResource);
+            hr = createPlaced(nullptr);
         }
     }
     if (SUCCEEDED(hr) && ppvResource && *ppvResource) {

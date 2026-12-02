@@ -306,6 +306,7 @@ try
                 continue;
             }
             const uint64_t topologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
+            const uint64_t invalidationEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
             CpuMirrorToken cachedTok{};
             uint64_t snapSeq = 0ull;
             bool staleTopology = false;
@@ -318,7 +319,7 @@ try
                 }
                 cachedTok = entry->cachedMirrorToken;
                 snapSeq = entry->seq;
-                staleTopology = !entry->WasMaterializedAt(topologyEpoch);
+                staleTopology = !entry->HasCurrentMaterializedState(topologyEpoch, invalidationEpoch);
             }
             if (staleTopology) {
                 std::lock_guard viewLock(heap.ViewStripe(slot).mutex);
@@ -359,7 +360,7 @@ try
                 if (std::atomic_ref<uint64_t>(entry->seq).load(std::memory_order_acquire) != snapSeq) {
                     continue;
                 }
-                if (vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch) {
+                if (vaInvalidationEpoch_.load(std::memory_order_acquire) != invalidationEpoch) {
                     heap.SetDeferredTexPending(slot);
                     continue;
                 }

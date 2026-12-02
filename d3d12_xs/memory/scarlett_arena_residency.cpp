@@ -1,4 +1,5 @@
 #include "scarlett_page_directory_internal.h"
+#include "../scarlett_vram_budget.h"
 
 namespace pc_compat {
 
@@ -214,6 +215,10 @@ bool ScarlettTranslatedPageDirectory::Impl::EnsureArenaSlotAvailable(
             arena.cpuMirror = static_cast<uint8_t*>(cpuMem);
             arena.copyIndex = copyIndex;
             arena.currentState = D3D12_RESOURCE_STATE_COMMON;
+            if (auto budget = ScarlettVramBudget::GetPrimaryInstance(); budget && arenaBytes > 0ull) {
+                budget->RecordInternalL1Alloc(arenaBytes);
+                arena.accountedL1Bytes = arenaBytes;
+            }
             arenas.push_back(std::move(arena));
 
             for (uint32_t i = allowedPages; i > 0u; --i) {

@@ -457,17 +457,25 @@ struct BoundedRootViewListCache {
 
     static constexpr size_t kSlots = 256u;
     const ScarlettCommandList* list = nullptr;
-    binding_common::BindingCacheVersion version{};
+    UINT64 recordingGeneration = 0ull;
+    uint64_t heapGen = 0ull;
     const ScarlettDescriptorBridge* bridge = nullptr;
     std::array<Entry, kSlots> entries{};
 
     void EnsureList(const ScarlettCommandList& curList) noexcept
     {
-        const auto current = binding_detail::CaptureBindingCacheVersion(curList);
-        if (list != &curList || bridge != curList.descriptors.get() || version != current) {
+        // Leases stored here pin their native resources and live for the duration of
+        // curList's current recordingGeneration; unrelated registry/copy bumps do not
+        // invalidate them.
+        const uint64_t curHeapGen = pc_compat::descriptor_bridge_detail::HeapGeneration();
+        if (list != &curList ||
+            recordingGeneration != curList.recordingGeneration ||
+            bridge != curList.descriptors.get() ||
+            heapGen != curHeapGen) {
             list = &curList;
+            recordingGeneration = curList.recordingGeneration;
             bridge = curList.descriptors.get();
-            version = current;
+            heapGen = curHeapGen;
             for (auto& e : entries) {
                 e.resource = nullptr;
             }

@@ -311,6 +311,10 @@ try
     uint64_t h1 = 0x9E3779B97F4A7C15ull ^ titleHandle;
     uint64_t populatedH0 = h0;
     uint64_t populatedH1 = h1;
+    const UINT umaCap = (tableCount > 1024u) ? 256u : (std::min)(tableCount, 512u);
+    UINT64 umaH0 = 0ull;
+    UINT64 umaH1 = 0ull;
+    InitUmaSrvTokenDigest(umaCap, umaCap, umaH0, umaH1);
     UINT totalCbvBytes = 0u;
     bool cbvHashEligible = true;
 
@@ -393,6 +397,10 @@ try
                             res.umaSrvLastSlot64 = slotIdx + 1u;
                         }
                     }
+                    if (slotIdx < umaCap) {
+                        res.umaSrvIndices.push_back(static_cast<uint16_t>(slotIdx));
+                        AccumulateUmaSrvTokenDigest(slotIdx, tok, umaH0, umaH1);
+                    }
                 } else if (kind == Bridge::kCpuMirrorKindDeferredUmaTex) {
                     res.hasDeferredUmaTexToken = true;
                     res.lastAnySrvSlot = slotIdx + 1u;
@@ -421,6 +429,14 @@ try
     FinalizeOptTokenDigest(
         populatedH0, populatedH1, res.populatedEnd, res.populatedDigestLo, res.populatedDigestHi);
     FinalizeOptTokenDigest(h0, h1, tableCount, res.tokenDigestLo, res.tokenDigestHi);
+    if (!res.hasNonTokenNonZero) {
+        FinalizeUmaSrvTokenDigest(umaH0, umaH1);
+        res.umaHintValid = true;
+        res.umaHintScanLimit = umaCap;
+        res.umaHintSrvCount = static_cast<UINT>(res.umaSrvIndices.size());
+        res.umaHintDigestLo = umaH0;
+        res.umaHintDigestHi = umaH1;
+    }
     res.cacheable = (!res.hasCbvToken || res.cbvPayloadsHashed);
 }
 catch (...) {
@@ -436,6 +452,59 @@ OptComputeTableScan ScanOptComputeTableTokens(
     OptComputeTableScan res{};
     ScanOptComputeTableTokensInto(titleHandle, tableCount, collectComputeViews, prefixOut, res);
     return res;
+}
+
+bool BuildOptTableUmaHint(
+    const OptComputeTableScan* scan,
+    UINT refreshCount,
+    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
+    PreScannedTableUmaHint& outHint) noexcept
+{
+    outHint = {};
+    if (!scan || !scan->valid || scan->hasNonTokenNonZero || refreshCount == 0u) {
+        return false;
+    }
+    const UINT scanLimit = (refreshCount > 1024u) ? 256u : (std::min)(refreshCount, 512u);
+    if (scan->scannedCount < scanLimit) {
+        return false;
+    }
+    if (scan->umaHintValid && scan->umaHintScanLimit == scanLimit) {
+        outHint.srvTokenCount = scan->umaHintSrvCount;
+        outHint.tokenDigestLo = scan->umaHintDigestLo;
+        outHint.tokenDigestHi = scan->umaHintDigestHi;
+        outHint.srvTokenIndices = std::span<const uint16_t>(
+            scan->umaSrvIndices.data(), scan->umaSrvIndices.size());
+        outHint.valid = true;
+        return true;
+    }
+    if (scan->umaSrvIndices.empty()) {
+        outHint.srvTokenCount = 0u;
+        outHint.valid = true;
+        return true;
+    }
+    if (preScannedTokens.size() < scanLimit) {
+        return false;
+    }
+    UINT64 hLo = 0ull;
+    UINT64 hHi = 0ull;
+    InitUmaSrvTokenDigest(scanLimit, scanLimit, hLo, hHi);
+    UINT count = 0u;
+    for (const uint16_t idx : scan->umaSrvIndices) {
+        if (idx >= scanLimit) {
+            break;
+        }
+        AccumulateUmaSrvTokenDigest(idx, preScannedTokens[idx], hLo, hHi);
+        ++count;
+    }
+    if (count > 0u) {
+        FinalizeUmaSrvTokenDigest(hLo, hHi);
+    }
+    outHint.srvTokenCount = count;
+    outHint.tokenDigestLo = hLo;
+    outHint.tokenDigestHi = hHi;
+    outHint.srvTokenIndices = std::span<const uint16_t>(scan->umaSrvIndices.data(), count);
+    outHint.valid = true;
+    return true;
 }
 
 UINT ComputeTableUmaBufferRefreshCount(
@@ -1126,7 +1195,7 @@ bool TryDispatchBindSameFast(
         bool recordedTexUpload = false;
         for (UINT ti = 0u; ti < snap.viewTableCount; ++ti) {
             const auto& vt = snap.viewTables[ti];
-            if (vt.verifyCount == 0u) {
+            if (vt.verifyCount == 0u || !vt.hasAnySrv) {
                 continue;
             }
             translated_gfx_detail::SyncTranslatedTableUmaTextures(
@@ -1142,9 +1211,18 @@ bool TryDispatchBindSameFast(
             if (vt.umaRefreshCount == 0u) {
                 continue;
             }
+            PreScannedTableUmaHint umaHint{};
+            if (vt.umaHintValid) {
+                umaHint.srvTokenCount = vt.umaHintSrvCount;
+                umaHint.tokenDigestLo = vt.umaHintDigestLo;
+                umaHint.tokenDigestHi = vt.umaHintDigestHi;
+                umaHint.valid = true;
+            }
             ScopedPhaseTimer subTblUma(GetPhaseProfileCounters().computeSubTblUmaTicks);
             (void)RefreshTranslatedTableUmaBuffers(
-                tableRefreshCtx, descriptors, vt.titleHandle, vt.umaRefreshCount, preScannedTokens);
+                tableRefreshCtx, descriptors, vt.titleHandle, vt.umaRefreshCount,
+                (snap.viewTableCount == 1u) ? preScannedTokens : std::span<const Token>{},
+                umaHint.valid ? &umaHint : nullptr);
         }
     }
 
@@ -1594,9 +1672,49 @@ try
     if (!descriptors || (leases.empty() && directTables.empty())) {
         return true;
     }
+    // Fast-path: skip vector setup when no direct tables exist and no lease carries shadows.
+    if (directTables.empty()) {
+        bool anyLeaseShadow = false;
+        for (const auto* lease : leases) {
+            if (lease && !lease->UavShadows().empty()) {
+                anyLeaseShadow = true;
+                break;
+            }
+        }
+        if (!anyLeaseShadow) {
+            return true;
+        }
+    }
     using Shadow = pc_compat::ScarlettDescriptorBridge::UavShadowEntry;
-    std::vector<Shadow> candidates;
-    std::vector<Shadow> directScratch;
+    constexpr size_t kCleanShadowSlots = 32u;
+    struct ShadowScratch {
+        std::vector<Shadow> candidates;
+        std::vector<Shadow> directScratch;
+        struct CleanReadOnlyEntry {
+            const ScarlettCommandList* list = nullptr;
+            UINT64 recGen = 0ull;
+            const ID3D12Resource* shadowRes = nullptr;
+            const ID3D12Resource* srcRes = nullptr;
+            UINT64 srcOffset = 0ull;
+            UINT64 bytes = 0ull;
+            uint64_t srcWriteEpoch = 0ull;
+        };
+        std::array<CleanReadOnlyEntry, kCleanShadowSlots> cleanRo{};
+        uint8_t nextCleanVictim = 0u;
+    };
+    static thread_local ShadowScratch tlsShadow{};
+    struct ScratchClearGuard {
+        ShadowScratch& s;
+        ~ScratchClearGuard() noexcept
+        {
+            s.candidates.clear();
+            s.directScratch.clear();
+        }
+    } scratchGuard{tlsShadow};
+    auto& candidates = tlsShadow.candidates;
+    auto& directScratch = tlsShadow.directScratch;
+    candidates.clear();
+    directScratch.clear();
     for (const auto* lease : leases) {
         const auto shadows = lease->UavShadows();
         candidates.insert(candidates.end(), shadows.begin(), shadows.end());
@@ -1627,9 +1745,37 @@ try
             }
         }
         const auto shadowDesc = shadowRes->GetDesc();
+        bool isCleanReadOnlyBufShadow = false;
+        UINT64 roCopyOffset = 0ull;
+        UINT64 roCopyBytes = 0ull;
+        uint64_t curSrcWriteEpoch = 0ull;
         if (shadowDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
             const auto plan = binding_common::PlanBufferShadowCopy(entry, shadowDesc);
-            RefreshBufferShadowSource(tableRefreshCtx, entry, plan.bytes, false, false);
+            const bool umaSynced = RefreshBufferShadowSource(
+                tableRefreshCtx, entry, plan.bytes, false, false);
+            if (entry.readOnly && plan.bytes > 0ull) {
+                roCopyOffset = entry.srcByteOffset;
+                roCopyBytes = plan.bytes;
+                curSrcWriteEpoch =
+                    pc_compat::GpuWrittenResourceTracker::Instance().QueryAliasWriteEpoch(srcRes);
+                if (!umaSynced) {
+                    for (const auto& ce : tlsShadow.cleanRo) {
+                        if (ce.list == self &&
+                            ce.recGen == self->recordingGeneration &&
+                            ce.shadowRes == shadowRes &&
+                            ce.srcRes == srcRes &&
+                            ce.srcOffset == roCopyOffset &&
+                            ce.bytes == roCopyBytes &&
+                            ce.srcWriteEpoch == curSrcWriteEpoch) {
+                            isCleanReadOnlyBufShadow = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (isCleanReadOnlyBufShadow) {
+            return;
         }
         bool clobbered = false;
         if (pc_compat::scarlett_compute::RecordComputeShadowCopy(
@@ -1637,6 +1783,25 @@ try
                 true, self->transferResources, &clobbered)) {
             self->NotifyIndirectClampBarrierOrWrite(shadowRes);
             synced.push_back(entry);
+            if (entry.readOnly && roCopyBytes > 0ull) {
+                bool updated = false;
+                for (auto& ce : tlsShadow.cleanRo) {
+                    if (ce.list == self && ce.recGen == self->recordingGeneration &&
+                        ce.shadowRes == shadowRes && ce.srcRes == srcRes &&
+                        ce.srcOffset == roCopyOffset && ce.bytes == roCopyBytes) {
+                        ce.srcWriteEpoch = curSrcWriteEpoch;
+                        updated = true;
+                        break;
+                    }
+                }
+                if (!updated) {
+                    const size_t slot = static_cast<size_t>(
+                        tlsShadow.nextCleanVictim++ & (kCleanShadowSlots - 1u));
+                    tlsShadow.cleanRo[slot] = ShadowScratch::CleanReadOnlyEntry{
+                        self, self->recordingGeneration, shadowRes, srcRes,
+                        roCopyOffset, roCopyBytes, curSrcWriteEpoch};
+                }
+            }
         } else if (entry.isDepthStencil) {
             self->recordingStatus = DXGI_ERROR_UNSUPPORTED;
             failedDepthSync = true;
