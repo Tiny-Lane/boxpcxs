@@ -595,11 +595,14 @@ bool ResolvePoolCPageLocked(
     return true;
 }
 
-// Resolve an exact physical identity while mappingLock and physicalLock are
-// held. PFNs are never reused; a freed PFN is invalid even if an OS view remains.
+// Resolve an exact physical identity while mappingLock is held (and physicalLock
+// when physicalLockHeld is true; otherwise physicalLock is acquired lazily only
+// after activeMappings confirms a physical view, preserving mappingLock -> physicalLock).
+// PFNs are never reused; a freed PFN is invalid even if an OS view remains.
 // 1 = tracked physical range, 0 = ordinary CPU allocation, -1 = invalid.
 int QueryMappedIdentityLocked(XMemState& state, UINT64 titleVa, UINT64 cpuVa,
-                              SIZE_T bytes, UINT64& identity) noexcept {
+                              SIZE_T bytes, UINT64& identity,
+                              bool physicalLockHeld = true) noexcept {
     identity = 0;
     if (!titleVa || !cpuVa || !bytes || bytes > UINTPTR_MAX - cpuVa ||
         bytes > UINTPTR_MAX - titleVa) return -1;
@@ -633,6 +636,19 @@ int QueryMappedIdentityLocked(XMemState& state, UINT64 titleVa, UINT64 cpuVa,
     }
     const UINT64 firstPfn = view.pfn + offset / kPage4KiB;
     const UINT64 lastPfn = view.pfn + (offset + bytes - 1) / kPage4KiB;
+    struct LazyPhysicalSharedGuard {
+        pc_compat::SrwLock* lock = nullptr;
+        explicit LazyPhysicalSharedGuard(pc_compat::SrwLock* target) noexcept : lock(target) {
+            if (lock) {
+                lock->lock_shared();
+            }
+        }
+        ~LazyPhysicalSharedGuard() {
+            if (lock) {
+                lock->unlock_shared();
+            }
+        }
+    } physicalGuard{physicalLockHeld ? nullptr : &state.physicalLock};
     UINT64 pfn = firstPfn;
     while (pfn <= lastPfn) {
         // A 64 KiB view can name a subrange of a 2/4 MiB allocation.
@@ -811,8 +827,7 @@ int WINAPI XMemCompatQueryMappedIdentity(UINT64 titleVa, UINT64 cpuVa, SIZE_T by
     if (!identity) return -1;
     auto& state = State();
     SrwSharedLock mapping(state.mappingLock);
-    SrwSharedLock physical(state.physicalLock);
-    return QueryMappedIdentityLocked(state, titleVa, cpuVa, bytes, *identity);
+    return QueryMappedIdentityLocked(state, titleVa, cpuVa, bytes, *identity, /*physicalLockHeld=*/false);
 }
 
 BOOL WINAPI XMemCompatWriteMappedChecked(UINT64 titleVa, UINT64 cpuVa, UINT64 identity,
@@ -949,7 +964,21 @@ BOOL WINAPI XMemCompatEnumMappedRangesForPhysicalPages(
         UINT64 va = 0ull;
         UINT64 bytes = 0ull;
     };
-    std::vector<MappedVaRange> ranges;
+    constexpr size_t kSmallMappedRanges = 64u;
+    MappedVaRange smallRanges[kSmallMappedRanges]{};
+    size_t smallRangeCount = 0u;
+    std::vector<MappedVaRange> heapRanges;
+    auto pushRange = [&](UINT64 va, UINT64 len) {
+        if (heapRanges.empty() && smallRangeCount < kSmallMappedRanges) {
+            smallRanges[smallRangeCount++] = MappedVaRange{va, len};
+            return;
+        }
+        if (heapRanges.empty()) {
+            heapRanges.reserve(kSmallMappedRanges * 2u);
+            heapRanges.insert(heapRanges.end(), smallRanges, smallRanges + smallRangeCount);
+        }
+        heapRanges.push_back(MappedVaRange{va, len});
+    };
     {
         // Reverse section index: O(log views + hits) per run instead of a full
         // activeMappings sweep on every DirectStorage write notification.
@@ -968,17 +997,23 @@ BOOL WINAPI XMemCompatEnumMappedRangesForPhysicalPages(
                     }
                     const UINT64 va = static_cast<UINT64>(view.viewAddr) + (ovStart - viewSecStart);
                     const UINT64 len = ovEnd - ovStart;
-                    ranges.push_back(MappedVaRange{va, len});
+                    pushRange(va, len);
                 });
         }
     }
-    std::sort(ranges.begin(), ranges.end(), [](const MappedVaRange& a, const MappedVaRange& b) noexcept {
+    MappedVaRange* rangeData = heapRanges.empty() ? smallRanges : heapRanges.data();
+    const size_t rangeCount = heapRanges.empty() ? smallRangeCount : heapRanges.size();
+    if (rangeCount == 0u) {
+        return TRUE;
+    }
+    std::sort(rangeData, rangeData + rangeCount, [](const MappedVaRange& a, const MappedVaRange& b) noexcept {
         return a.va < b.va;
     });
     size_t mergedCount = 0u;
-    for (const MappedVaRange& range : ranges) {
+    for (size_t i = 0u; i < rangeCount; ++i) {
+        const MappedVaRange& range = rangeData[i];
         if (mergedCount != 0u) {
-            auto& previous = ranges[mergedCount - 1u];
+            auto& previous = rangeData[mergedCount - 1u];
             const UINT64 previousEnd = previous.va + previous.bytes;
             const UINT64 rangeEnd = range.va + range.bytes;
             if (range.va <= previousEnd) {
@@ -986,11 +1021,10 @@ BOOL WINAPI XMemCompatEnumMappedRangesForPhysicalPages(
                 continue;
             }
         }
-        ranges[mergedCount++] = range;
+        rangeData[mergedCount++] = range;
     }
-    ranges.resize(mergedCount);
-    for (const auto& r : ranges) {
-        Callback(r.va, r.bytes, UserContext);
+    for (size_t i = 0u; i < mergedCount; ++i) {
+        Callback(rangeData[i].va, rangeData[i].bytes, UserContext);
     }
     return TRUE;
 }

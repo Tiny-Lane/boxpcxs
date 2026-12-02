@@ -690,6 +690,69 @@ bool TestWriteWatch(HMODULE xmem, const XMemExports& api) {
     CHECK(plain != nullptr && hasWw(plain, kPage4KiB) == FALSE, "non-watched buffer must report FALSE");
     VirtualFree(plain, 0, MEM_RELEASE);
 
+    // Auto-WriteWatch coverage for write-combined, 64 KiB mappable private commit,
+    // MEM_REPLACE_PLACEHOLDER private pages, and physical 64 KiB XMemAlloc.
+    auto* wcBuf = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, 4u * kPage4KiB, MEM_RESERVE | MEM_COMMIT, 1ull, PAGE_READWRITE | PAGE_WRITECOMBINE));
+    CHECK(wcBuf != nullptr && hasWw(wcBuf, 4u * kPage4KiB) == TRUE && resetWw(wcBuf, 4u * kPage4KiB) == TRUE,
+          "WC XMemVirtualAlloc auto write-watch failed");
+    wcBuf[kPage4KiB] = 0x5Au;
+    cnt = 16u;
+    CHECK(queryWw(wcBuf, 4u * kPage4KiB, dirty, &cnt, TRUE) == TRUE && cnt == 1u &&
+          dirty[0] == wcBuf + kPage4KiB,
+          "WC XMemVirtualAlloc dirty detection failed");
+    VirtualFree(wcBuf, 0, MEM_RELEASE);
+
+    constexpr ULONGLONG kXboxXMemMappable = 0x00000020ull;
+    auto* mappable64k = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, kPage64KiB, MEM_RESERVE | MEM_COMMIT | kXboxMem64kPages,
+        1ull | kXboxXMemMappable, PAGE_READWRITE));
+    CHECK(mappable64k != nullptr && hasWw(mappable64k, kPage64KiB) == TRUE && resetWw(mappable64k, kPage64KiB) == TRUE,
+          "64KiB committed XMEM_MAPPABLE auto write-watch failed");
+    mappable64k[3u * kPage4KiB] = 0x33u;
+    cnt = 16u;
+    CHECK(queryWw(mappable64k, kPage64KiB, dirty, &cnt, TRUE) == TRUE && cnt == 1u &&
+          dirty[0] == mappable64k + 3u * kPage4KiB,
+          "64KiB committed XMEM_MAPPABLE dirty detection failed");
+    VirtualFree(mappable64k, 0, MEM_RELEASE);
+
+    void* phBase = api.XMemVirtualAlloc(
+        nullptr, kPage64KiB, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, 1ull, PAGE_NOACCESS);
+    CHECK(phBase != nullptr, "placeholder reserve for write-watch test failed");
+    auto* replaced = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        phBase, kPage64KiB, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_COMMIT, 1ull, PAGE_READWRITE));
+    CHECK(replaced == phBase && hasWw(replaced, kPage64KiB) == TRUE && resetWw(replaced, kPage64KiB) == TRUE,
+          "MEM_REPLACE_PLACEHOLDER auto write-watch failed");
+    replaced[5u * kPage4KiB] = 0x77u;
+    cnt = 16u;
+    CHECK(queryWw(replaced, kPage64KiB, dirty, &cnt, TRUE) == TRUE && cnt == 1u &&
+          dirty[0] == replaced + 5u * kPage4KiB,
+          "MEM_REPLACE_PLACEHOLDER dirty detection failed");
+    CHECK(VirtualFree(replaced, kPage64KiB, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != FALSE,
+          "MEM_PRESERVE_PLACEHOLDER release failed");
+    cnt = 16u;
+    CHECK(queryWw(replaced, kPage64KiB, dirty, &cnt, FALSE) == FALSE &&
+          hasWw(replaced, kPage64KiB) == FALSE,
+          "stale replaced placeholder write-watch region was not pruned");
+    VirtualFree(phBase, 0, MEM_RELEASE);
+
+    const ULONGLONG phys64kAttrs = MakeXAllocAttributes(6, 1, 1, 0, 1, true, 1);
+    auto* physAlloc = static_cast<uint8_t*>(api.XMemAlloc(kPage64KiB, phys64kAttrs));
+    CHECK(physAlloc != nullptr && hasWw(physAlloc, kPage64KiB) == TRUE && resetWw(physAlloc, kPage64KiB) == TRUE,
+          "physical 64KiB XMemAlloc auto write-watch failed");
+    physAlloc[kPage4KiB] = 0x99u;
+    cnt = 16u;
+    CHECK(queryWw(physAlloc, kPage64KiB, dirty, &cnt, TRUE) == TRUE && cnt == 1u &&
+          dirty[0] == physAlloc + kPage4KiB,
+          "physical 64KiB XMemAlloc dirty detection failed");
+    int(WINAPI* queryIdentity)(UINT64, UINT64, SIZE_T, UINT64*) = nullptr;
+    UINT64 privId = 0xDEADBEEFull;
+    const UINT64 privVa = reinterpret_cast<UINT64>(physAlloc);
+    CHECK(ResolveSymbol(xmem, "XMemCompatQueryMappedIdentity", queryIdentity) &&
+          queryIdentity(privVa, privVa, kPage4KiB, &privId) == 0 && privId == 0ull,
+          "XMemCompatQueryMappedIdentity kind=0 check failed");
+    api.XMemFree(physAlloc, phys64kAttrs);
+
     std::puts("PASS: XMemCompat*WriteWatch (dirty 4KiB detection, reset, non-watched FALSE fallback) verified");
     return true;
 }

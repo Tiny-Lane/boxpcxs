@@ -750,30 +750,59 @@ void StorageQueue::ExecuteRequest(
         if (SUCCEEDED(result) &&
             !entry.cancelled &&
             !cancelledFlag.load(std::memory_order_relaxed) &&
-            entry.destinationSize > 0u) {
+            entry.destinationSize > 0u &&
+            IsWriteNotifyActive()) {
             if (entry.options.DestinationIsPhysicalPages == 0u) {
                 if (entry.destination != nullptr) {
-                    NotifyCompletedWriteRange(entry.destination, static_cast<uint64_t>(entry.destinationSize));
+                    XcrdapiWriteRange batch[2]{};
+                    size_t batchCount = 0u;
+                    const uint64_t writeBytes = static_cast<uint64_t>(entry.destinationSize);
+                    batch[batchCount++] = XcrdapiWriteRange{entry.destination, writeBytes};
                     void* const aliasDst = TranslateAliasPtr(reqBridge, entry.destination);
                     if (aliasDst != nullptr && aliasDst != entry.destination) {
-                        NotifyCompletedWriteRange(aliasDst, static_cast<uint64_t>(entry.destinationSize));
+                        batch[batchCount++] = XcrdapiWriteRange{aliasDst, writeBytes};
                     }
+                    NotifyCompletedWriteRanges(batch, batchCount);
                 }
             } else if (reqBridge.enumMappedRanges != nullptr && !entry.destPageArray.empty()) {
-                struct PhysNotifyTrampoline {
-                    static void WINAPI Run(UINT64 va, UINT64 bytes, void* /*ctx*/) noexcept {
-                        if (va >= 0x10000ull && bytes > 0ull) {
-                            NotifyCompletedWriteRange(reinterpret_cast<void*>(static_cast<uintptr_t>(va)), bytes);
+                // Batch physical-page mapped ranges on the stack so multi-view
+                // completions acquire ring/callback locks once per chunk instead
+                // of once per mapped run, with zero heap allocation.
+                struct PhysNotifyBatch {
+                    enum : size_t { kCap = 32u };
+                    XcrdapiWriteRange ranges[kCap]{};
+                    size_t count = 0u;
+
+                    void Flush() noexcept {
+                        if (count > 0u) {
+                            NotifyCompletedWriteRanges(ranges, count);
+                            count = 0u;
+                        }
+                    }
+
+                    static void WINAPI Run(UINT64 va, UINT64 bytes, void* ctx) noexcept {
+                        auto* self = static_cast<PhysNotifyBatch*>(ctx);
+                        if (!self || va < 0x10000ull || bytes == 0ull) {
+                            return;
+                        }
+                        self->ranges[self->count++] = XcrdapiWriteRange{
+                            reinterpret_cast<void*>(static_cast<uintptr_t>(va)),
+                            bytes,
+                        };
+                        if (self->count == kCap) {
+                            self->Flush();
                         }
                     }
                 };
+                PhysNotifyBatch physBatch{};
                 (void)reqBridge.enumMappedRanges(
                     entry.destPageArray.data(),
                     entry.destPageArray.size(),
                     entry.destPageOffset,
                     static_cast<SIZE_T>(entry.destinationSize),
-                    &PhysNotifyTrampoline::Run,
-                    nullptr);
+                    &PhysNotifyBatch::Run,
+                    &physBatch);
+                physBatch.Flush();
             }
         }
         outOutcome.hr = result;

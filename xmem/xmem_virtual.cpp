@@ -131,9 +131,15 @@ constexpr bool IsEligibleAutoWriteWatchProtect(DWORD desktopProtect) noexcept {
     if ((desktopProtect & PAGE_GUARD) != 0u) {
         return false;
     }
+    // Win32 MEM_WRITE_WATCH supports PAGE_WRITECOMBINE / PAGE_NOCACHE and
+    // execute-capable RW/RO protections on MEM_PRIVATE reservations. Any
+    // rejected combination falls back cleanly to allocation without watch.
     const DWORD base = desktopProtect & 0xFFu;
-    return (desktopProtect & (PAGE_NOCACHE | PAGE_WRITECOMBINE)) == 0u &&
-        (base == PAGE_READWRITE || base == PAGE_READONLY || base == PAGE_NOACCESS);
+    return base == PAGE_READWRITE ||
+           base == PAGE_READONLY ||
+           base == PAGE_NOACCESS ||
+           base == PAGE_EXECUTE_READWRITE ||
+           base == PAGE_EXECUTE_READ;
 }
 
 PVOID VirtualAllocImpl(
@@ -225,6 +231,7 @@ PVOID VirtualAllocImpl(
         }
         const DWORD protect = reservePlaceholder ? PAGE_NOACCESS : SanitizeWin32Protect(flProtect, true, false);
         void* reserved = nullptr;
+        bool replacedWithWriteWatch = false;
         if (reservePlaceholder && lpAddress == nullptr) {
             reserved = AllocVirtualInXboxRange(
                 api,
@@ -232,16 +239,49 @@ PVOID VirtualAllocImpl(
                 MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
                 protect,
                 requestedAlignment, xmemFlags);
-        } else {
+        } else if (reservePlaceholder) {
             reserved = api.virtualAlloc2(GetCurrentProcess(), lpAddress, dwSize,
-                reservePlaceholder ? (MEM_RESERVE | MEM_RESERVE_PLACEHOLDER)
-                                   : (MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | (flAllocationType & MEM_COMMIT)),
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
                 protect, nullptr, 0);
+        } else {
+            // Non-physical MEM_REPLACE_PLACEHOLDER produces private Win32 pages
+            // that support MEM_WRITE_WATCH and still allow MEM_PRESERVE_PLACEHOLDER
+            // release + coalesce. Retry without MEM_WRITE_WATCH if rejected.
+            const DWORD baseReplaceFlags =
+                MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | (flAllocationType & MEM_COMMIT);
+            const bool explicitWw = (flAllocationType & MEM_WRITE_WATCH) != 0u;
+            const bool autoWw =
+                !explicitWw &&
+                IsXMemWriteWatchEnabled() &&
+                IsEligibleAutoWriteWatchProtect(protect);
+            if (explicitWw || autoWw) {
+                reserved = api.virtualAlloc2(
+                    GetCurrentProcess(), lpAddress, dwSize,
+                    baseReplaceFlags | MEM_WRITE_WATCH,
+                    protect, nullptr, 0);
+                if (reserved) {
+                    replacedWithWriteWatch = true;
+                }
+            }
+            if (!reserved) {
+                reserved = api.virtualAlloc2(
+                    GetCurrentProcess(), lpAddress, dwSize,
+                    baseReplaceFlags,
+                    protect, nullptr, 0);
+            }
         }
         if (reserved && reservePlaceholder) {
             auto& state = State();
             SrwUniqueLock guard(state.mappingLock);
             EraseOverlappingRegionsLocked(state, reinterpret_cast<uintptr_t>(reserved), dwSize);
+        } else if (reserved) {
+            const SIZE_T watchSize = AlignUp(dwSize, kPage4KiB);
+            const SIZE_T trackedSize = (watchSize != 0u) ? watchSize : dwSize;
+            if (replacedWithWriteWatch) {
+                RegisterWriteWatchRegion(State(), reinterpret_cast<uintptr_t>(reserved), trackedSize, true);
+            } else {
+                UnregisterOverlappingWriteWatchRegions(State(), reinterpret_cast<uintptr_t>(reserved), trackedSize);
+            }
         }
         return reserved;
     }
@@ -366,17 +406,14 @@ PVOID VirtualAllocImpl(
         return nullptr;
     }
 
-    // The committed, non-mappable 64 KiB Xbox request below uses private
-    // VirtualAlloc pages. Its MEM_PHYSICAL bit selects Xbox alignment here;
-    // reserve-only physical requests have already gone through the placeholder path.
-    const bool isPrivate64kCommit =
-        (flAllocationType & (kXboxMem64kPages | kXboxMem4MbPages)) == kXboxMem64kPages &&
-        (baseAllocType & MEM_COMMIT) != 0u && !hasXboxMappableFlag;
+    // All physical placeholder and explicit placeholder requests have already
+    // been handled above, and kDesktopAllocMask strips Xbox physical/page-size
+    // flags. Every remaining MEM_RESERVE request allocates private Win32 pages
+    // eligible for MEM_WRITE_WATCH (with automatic fallback if rejected).
     const bool explicitWriteWatch = (desktopAllocType & MEM_WRITE_WATCH) != 0u;
     const bool isPrivateReserve =
         (baseAllocType & MEM_RESERVE) != 0u &&
-        (baseAllocType & (MEM_RESET | MEM_RESET_UNDO)) == 0u &&
-        ((flAllocationType & MEM_PHYSICAL) == 0u || isPrivate64kCommit);
+        (baseAllocType & (MEM_RESET | MEM_RESET_UNDO)) == 0u;
     const bool autoWriteWatch =
         !explicitWriteWatch &&
         isPrivateReserve &&
@@ -492,6 +529,9 @@ static SIZE_T QueryLocalMemory(
             ? (pageStart + kPage64KiB)
             : (std::numeric_limits<uintptr_t>::max)();
         if (state.deferredUnmap.HasOverlappingPending(pageStart, pageEnd)) {
+            // Drain blocking UnmapViewOfFile2 work outside mappingLock so concurrent
+            // UMA/mapping readers are not stalled behind OS unmap completion.
+            state.deferredUnmap.DrainRange(pageStart, pageEnd);
             SrwUniqueLock drainGuard(state.mappingLock);
             DrainDeferredUnmapsRangeLocked(state, pageStart, pageEnd);
             if (PlaceholderRegion* region = FindEnclosingPlaceholderRegionLocked(state, pageStart, kPage64KiB)) {

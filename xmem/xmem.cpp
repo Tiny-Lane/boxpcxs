@@ -125,7 +125,7 @@ void* AllocateWithAlignment(
     SIZE_T size,
     SIZE_T alignment,
     bool zeroInit,
-    bool isPhysical,
+    bool /*isPhysical*/,
     AllocBackend& outBackend,
     SIZE_T& outTrackedBytes,
     bool& outHasWriteWatch) noexcept {
@@ -139,7 +139,9 @@ void* AllocateWithAlignment(
         }
 
         void* ptr = nullptr;
-        if (!isPhysical && IsXMemWriteWatchEnabled()) {
+        // VirtualAllocPage allocates private Win32 pages even when Xbox
+        // attributes mark the allocation physical, so MEM_WRITE_WATCH applies.
+        if (IsXMemWriteWatchEnabled()) {
             ptr = AllocVirtualInXboxRange(
                 api,
                 commitSize,
@@ -357,13 +359,17 @@ BOOL WINAPI XMemTransferMemory(
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-
-    auto& state = State();
-    SrwUniqueLock guard(state.mappingLock);
     if (TransferSize == 0u) {
         return TRUE;
     }
 
+    auto& state = State();
+    if (state.deferredUnmap.HasPendingCount()) {
+        // Pre-drain outside mappingLock to avoid holding exclusive mappingLock
+        // across blocking UnmapViewOfFile2 / condition-variable waits.
+        state.deferredUnmap.DrainAll();
+    }
+    SrwUniqueLock guard(state.mappingLock);
     DrainAllDeferredUnmapsLocked(state);
     ReconcileVirtualRegionsLocked(state);
 
@@ -456,6 +462,9 @@ BOOL WINAPI XMemGetWorkingSetStatistics(
 
     {
         auto& state = State();
+        if (state.deferredUnmap.HasPendingCount()) {
+            state.deferredUnmap.DrainAll();
+        }
         SrwUniqueLock guard(state.mappingLock);
         DrainAllDeferredUnmapsLocked(state);
         ReconcileVirtualRegionsLocked(state);

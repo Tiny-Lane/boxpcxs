@@ -261,20 +261,27 @@ uint32_t DrainWriteNotifyRingFromCursor(
 
 } // namespace
 
-void NotifyCompletedWriteRange(void* destVa, uint64_t byteSize) noexcept {
-    if (!g_writeNotifyActive.load(std::memory_order_relaxed)) {
-        return;
-    }
-    if (!destVa || byteSize == 0ull) {
+bool IsWriteNotifyActive() noexcept {
+    return g_writeNotifyActive.load(std::memory_order_acquire);
+}
+
+void NotifyCompletedWriteRanges(const XcrdapiWriteRange* ranges, size_t count) noexcept {
+    if (!ranges || count == 0u || !g_writeNotifyActive.load(std::memory_order_acquire)) {
         return;
     }
     if (g_writeNotifyRingActive.load(std::memory_order_relaxed)) {
         AcquireSRWLockExclusive(&g_writeNotifyRingLock);
-        const uint64_t seq = g_writeNotifyWriteSeq.load(std::memory_order_relaxed);
-        WriteNotifySlot& slot = g_writeNotifyRing[seq & kWriteNotifyRingMask];
-        slot.destVa = destVa;
-        slot.byteSize = byteSize;
-        g_writeNotifyWriteSeq.store(seq + 1ull, std::memory_order_release);
+        uint64_t seq = g_writeNotifyWriteSeq.load(std::memory_order_relaxed);
+        for (size_t i = 0u; i < count; ++i) {
+            if (!ranges[i].destVa || ranges[i].byteSize == 0ull) {
+                continue;
+            }
+            WriteNotifySlot& slot = g_writeNotifyRing[seq & kWriteNotifyRingMask];
+            slot.destVa = ranges[i].destVa;
+            slot.byteSize = ranges[i].byteSize;
+            ++seq;
+        }
+        g_writeNotifyWriteSeq.store(seq, std::memory_order_release);
         ReleaseSRWLockExclusive(&g_writeNotifyRingLock);
     }
     if (g_writeNotifyCallbackActive.load(std::memory_order_acquire)) {
@@ -282,10 +289,23 @@ void NotifyCompletedWriteRange(void* destVa, uint64_t byteSize) noexcept {
         const XcrdapiWriteNotifyCallbackFn cb = g_writeNotifyCallback;
         void* const ctx = g_writeNotifyCallbackCtx;
         if (cb) {
-            cb(destVa, byteSize, ctx);
+            for (size_t i = 0u; i < count; ++i) {
+                if (!ranges[i].destVa || ranges[i].byteSize == 0ull) {
+                    continue;
+                }
+                cb(ranges[i].destVa, ranges[i].byteSize, ctx);
+            }
         }
         ReleaseSRWLockShared(&g_writeNotifyCallbackLock);
     }
+}
+
+void NotifyCompletedWriteRange(void* destVa, uint64_t byteSize) noexcept {
+    if (!destVa || byteSize == 0ull) {
+        return;
+    }
+    const XcrdapiWriteRange range{destVa, byteSize};
+    NotifyCompletedWriteRanges(&range, 1u);
 }
 
 } // namespace xcrdapi_internal

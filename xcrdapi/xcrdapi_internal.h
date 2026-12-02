@@ -135,7 +135,9 @@ HRESULT SnapshotPhysicalPages(const ULONG_PTR* pageArray, UINT16 offset, UINT32 
                               std::vector<ULONG_PTR>& pages) noexcept;
 
 // Zero-overhead when no consumer has registered a callback or drained ranges.
+bool IsWriteNotifyActive() noexcept;
 void NotifyCompletedWriteRange(void* destVa, uint64_t byteSize) noexcept;
+void NotifyCompletedWriteRanges(const XcrdapiWriteRange* ranges, size_t count) noexcept;
 
 struct WorkerScratch {
     HANDLE ioEvent = nullptr;

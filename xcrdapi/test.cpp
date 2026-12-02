@@ -263,12 +263,32 @@ bool RunCoreAbiAndStreamingTests(PFN_DSTORAGE_GET_FACTORY pfnGetFactory, const s
     rZlib.DestinationSize = static_cast<UINT32>(dstZlib.size());
 
     using DrainFn = decltype(&XcrdapiDrainCompletedWriteRanges);
+    using RegisterCbFn = decltype(&XcrdapiRegisterWriteNotifyCallback);
     const auto drain = reinterpret_cast<DrainFn>(
         GetProcAddress(GetModuleHandleW(L"XCRDAPI.dll"), "XcrdapiDrainCompletedWriteRanges"));
-    if (!Check(drain != nullptr, "write notification drain export")) return false;
+    const auto registerCb = reinterpret_cast<RegisterCbFn>(
+        GetProcAddress(GetModuleHandleW(L"XCRDAPI.dll"), "XcrdapiRegisterWriteNotifyCallback"));
+    if (!Check(drain != nullptr && registerCb != nullptr, "write notification exports")) return false;
     uint64_t firstCursor = 0ull;
     drain(nullptr, 0u, &firstCursor);
     uint64_t secondCursor = firstCursor;
+    struct PushCapture {
+        std::atomic<uint32_t> plainHits{0u};
+        std::atomic<uint32_t> zlibHits{0u};
+        void* plainPtr = nullptr;
+        void* zlibPtr = nullptr;
+        uint64_t expectedBytes = 0ull;
+        static void WINAPI OnWrite(void* destVa, uint64_t byteSize, void* ctx) noexcept {
+            auto* self = static_cast<PushCapture*>(ctx);
+            if (!self || byteSize != self->expectedBytes) return;
+            if (destVa == self->plainPtr) self->plainHits.fetch_add(1u, std::memory_order_relaxed);
+            if (destVa == self->zlibPtr) self->zlibHits.fetch_add(1u, std::memory_order_relaxed);
+        }
+    } pushCapture;
+    pushCapture.plainPtr = dstPlain.data();
+    pushCapture.zlibPtr = dstZlib.data();
+    pushCapture.expectedBytes = plain.size();
+    if (!Check(registerCb(&PushCapture::OnWrite, &pushCapture) != FALSE, "register write notify callback")) return false;
 
     fileQueue->EnqueueRequest(&rPlain);
     fileQueue->EnqueueRequest(&rZlib);
@@ -282,6 +302,12 @@ bool RunCoreAbiAndStreamingTests(PFN_DSTORAGE_GET_FACTORY pfnGetFactory, const s
                     fence->GetCompletedValue() == 42ULL && fence->SignalCallCount() == 1u &&
                     dstPlain == plain && dstZlib == plain,
                     "File->Memory raw + RFC 1950 Zlib + StatusArray + Fence + Event");
+    registerCb(nullptr, nullptr);
+    if (ok) {
+        ok = Check(pushCapture.plainHits.load(std::memory_order_relaxed) == 1u &&
+                   pushCapture.zlibHits.load(std::memory_order_relaxed) == 1u,
+                   "completed storage writes delivered to push notify callback");
+    }
 
     if (ok) {
         XcrdapiWriteRange first[16]{}, second[16]{};

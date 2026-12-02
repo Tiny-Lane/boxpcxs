@@ -257,6 +257,9 @@ HRESULT MaterializeLazyUmaResource(
             native, &ctx->scarlettDesc, effectiveClear, synthesizedClear);
         hr = createWithOomFallback(native, D3D12_RESOURCE_STATE_COMMON, retryClear);
     }
+    if (FAILED(hr) && effectiveClear != nullptr) {
+        hr = createWithOomFallback(native, D3D12_RESOURCE_STATE_COMMON, nullptr);
+    }
     if (FAILED(hr) && native.Flags != D3D12_RESOURCE_FLAG_NONE) {
         native.Flags = D3D12_RESOURCE_FLAG_NONE;
         hr = createWithOomFallback(native, D3D12_RESOURCE_STATE_COMMON, nullptr);
