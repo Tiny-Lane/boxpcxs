@@ -767,7 +767,8 @@ try
         ? state.list.resourceRegistry->MutationEpoch() : 0ull;
     using Bridge = pc_compat::ScarlettDescriptorBridge;
     GraphicsTableTokenScan gfxScan{};
-    std::array<Bridge::CpuMirrorToken, 256u> scanPrefix{};
+    std::array<Bridge::CpuMirrorToken,
+               cmdlist_binding_detail::OptComputeTableScan::kUmaPrefixTokenCapacity> scanPrefix{};
     std::span<const Bridge::CpuMirrorToken> preScannedTokens{};
     bool hasTokenDigest = false;
     bool allTokensMirrored = false;

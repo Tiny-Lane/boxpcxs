@@ -80,6 +80,7 @@ struct OptTrackedCbvSlice {
 };
 
 struct OptComputeTableScan {
+    static constexpr UINT kUmaPrefixTokenCapacity = 512u;
     bool valid = false;
     bool viewsCollected = false;
     bool hasAnyToken = false;

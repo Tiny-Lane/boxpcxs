@@ -926,11 +926,12 @@ private:
                     static_cast<unsigned long long>(prewarm.adopted)));
                 const auto gfxPrewarm = pc_compat::translated_gfx::SnapshotGraphicsPrewarmProgress();
                 appendFmt(std::snprintf(line, sizeof(line),
-                    "[pc_compat][graphics_prewarm] queued=%llu outstanding=%llu ready=%llu failed=%llu cancelled=%llu\n",
+                    "[pc_compat][graphics_prewarm] queued=%llu outstanding=%llu ready=%llu failed=%llu stale=%llu cancelled=%llu\n",
                     static_cast<unsigned long long>(gfxPrewarm.queued),
                     static_cast<unsigned long long>(gfxPrewarm.outstanding),
                     static_cast<unsigned long long>(gfxPrewarm.ready),
                     static_cast<unsigned long long>(gfxPrewarm.failed),
+                    static_cast<unsigned long long>(gfxPrewarm.stale),
                     static_cast<unsigned long long>(gfxPrewarm.cancelled)));
                 pc_compat::translated_shader_cache::PipelineLibraryTelemetry libTel{};
                 pc_compat::translated_shader_cache::PsoWorkerPoolTelemetry poolTel{};

@@ -1,6 +1,7 @@
 #include "queue_async_sync.h"
 #include "../../scarlett_sync_diagnostics.h"
 #include "../../scarlett_command_allocator.h"
+#include "../../scarlett_fence.h"
 #include "../../memory/scarlett_resource_pool_core.h"
 
 #include <algorithm>
@@ -50,6 +51,217 @@ bool EnsureHeldQueuePolling() noexcept
 HRESULT CheckSignalPublication(ScarlettCommandQueue* queue) noexcept
 {
     return QueueWritebackTimeline::Instance().CheckSignalPublication(queue);
+}
+
+// Event-driven wake state for HeldQueueHub + OrderedAsyncSubmitLane::WorkerLoop.
+// Replaces timed 1ms polling (which rounds up to the 15.625ms Windows clock tick
+// under default timer resolution) with direct D3D12 SetEventOnCompletion waits
+// for title fences, CPU writeback publication fences, and tracked GPU producers.
+struct HeldQueueBlocker {
+    ComPtr<ID3D12Fence> fence;
+    UINT64 value = 0ull;
+    bool hasStatus = false;
+    bool needsPolling = false;
+    UINT64 deadline = 0ull;
+};
+
+struct ThreadBlockerHint {
+    ComPtr<ID3D12Fence> fence;
+    UINT64 value = 0ull;
+    bool hasStatus = false;
+
+    void Reset() noexcept
+    {
+        fence.Reset();
+        value = 0ull;
+        hasStatus = false;
+    }
+};
+
+thread_local ThreadBlockerHint* g_tlActiveBlockerCapture = nullptr;
+
+// Scoped capture ensures thread_local storage never retains a COM fence ref.
+struct ScopedBlockerCapture {
+    ThreadBlockerHint hint{};
+    ThreadBlockerHint* previous = nullptr;
+
+    ScopedBlockerCapture() noexcept
+        : previous(g_tlActiveBlockerCapture)
+    {
+        g_tlActiveBlockerCapture = &hint;
+    }
+
+    ~ScopedBlockerCapture() noexcept
+    {
+        g_tlActiveBlockerCapture = previous;
+    }
+
+    void Reset() noexcept
+    {
+        hint.Reset();
+    }
+};
+
+void RecordActiveBlockerHint(ID3D12Fence* fence, UINT64 value, bool hasStatus) noexcept
+{
+    if (!g_tlActiveBlockerCapture || !fence || value == 0ull) {
+        return;
+    }
+    g_tlActiveBlockerCapture->fence = fence;
+    g_tlActiveBlockerCapture->value = value;
+    g_tlActiveBlockerCapture->hasStatus = hasStatus;
+}
+
+struct ArmedFenceWatch {
+    ComPtr<ID3D12Fence> fence;
+    UINT64 value = 0ull;
+};
+
+struct HeldQueueWakeState {
+    HANDLE wakeEvent = nullptr;
+    HANDLE fenceEvent = nullptr;
+    HANDLE pollTimer = nullptr;
+    std::atomic<bool> workerStarted{false};
+    std::mutex blockerMutex;
+    std::unordered_map<const ScarlettCommandQueue*, HeldQueueBlocker> blockers;
+
+    HeldQueueWakeState() noexcept
+    {
+        wakeEvent = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        fenceEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+        constexpr DWORD kHighResTimerFlag = 0x00000002u;
+#else
+        constexpr DWORD kHighResTimerFlag = CREATE_WAITABLE_TIMER_HIGH_RESOLUTION;
+#endif
+        pollTimer = ::CreateWaitableTimerExW(nullptr, nullptr, kHighResTimerFlag, TIMER_ALL_ACCESS);
+    }
+
+    void SignalWake() const noexcept
+    {
+        if (wakeEvent) {
+            ::SetEvent(wakeEvent);
+        }
+    }
+
+    // Leaf lock: never acquires another lock or releases COM refs under blockerMutex.
+    bool SetBlocker(
+        const ScarlettCommandQueue* queue,
+        ID3D12Fence* fence,
+        UINT64 value,
+        bool hasStatus,
+        bool needsPolling,
+        UINT64 deadline,
+        ComPtr<ID3D12Fence>& outReleasedFence) noexcept
+    {
+        if (!queue) {
+            return false;
+        }
+        std::lock_guard lock(blockerMutex);
+        auto it = blockers.find(queue);
+        if (it != blockers.end()) {
+            auto& cur = it->second;
+            if (cur.fence.Get() == fence &&
+                cur.value == value &&
+                cur.hasStatus == hasStatus &&
+                cur.needsPolling == needsPolling &&
+                cur.deadline == deadline) {
+                return false;
+            }
+            outReleasedFence = std::move(cur.fence);
+            cur.fence = fence;
+            cur.value = value;
+            cur.hasStatus = hasStatus;
+            cur.needsPolling = needsPolling;
+            cur.deadline = deadline;
+            return true;
+        }
+        try {
+            blockers.emplace(queue, HeldQueueBlocker{
+                ComPtr<ID3D12Fence>(fence), value, hasStatus, needsPolling, deadline});
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    void ClearBlocker(const ScarlettCommandQueue* queue, ComPtr<ID3D12Fence>& outReleasedFence) noexcept
+    {
+        if (!queue) {
+            return;
+        }
+        std::lock_guard lock(blockerMutex);
+        const auto it = blockers.find(queue);
+        if (it != blockers.end()) {
+            outReleasedFence = std::move(it->second.fence);
+            blockers.erase(it);
+        }
+    }
+
+    void UpdateDeadline(const ScarlettCommandQueue* queue, UINT64 deadline) noexcept
+    {
+        if (!queue) {
+            return;
+        }
+        std::lock_guard lock(blockerMutex);
+        const auto it = blockers.find(queue);
+        if (it != blockers.end()) {
+            it->second.deadline = deadline;
+        }
+    }
+
+    void ClearAllBlockers() noexcept
+    {
+        std::unordered_map<const ScarlettCommandQueue*, HeldQueueBlocker> stale;
+        {
+            std::lock_guard lock(blockerMutex);
+            stale.swap(blockers);
+        }
+    }
+
+    void SnapshotBlockers(std::vector<HeldQueueBlocker>& out) noexcept
+    {
+        out.clear();
+        std::lock_guard lock(blockerMutex);
+        try {
+            out.reserve(blockers.size());
+            for (const auto& [queue, blocker] : blockers) {
+                (void)queue;
+                out.push_back(blocker);
+            }
+        } catch (...) {
+            out.clear();
+        }
+    }
+};
+
+HeldQueueWakeState& GetHeldQueueWakeState() noexcept
+{
+    // Process-lifetime singleton matching OrderedAsyncSubmitLane::Instance().
+    static auto* s_state = new HeldQueueWakeState();
+    return *s_state;
+}
+
+void PruneArmedWatches(
+    std::vector<ArmedFenceWatch>& armed,
+    const std::vector<HeldQueueBlocker>& activeBlockers) noexcept
+{
+    std::erase_if(armed, [&](const ArmedFenceWatch& watch) noexcept {
+        if (!watch.fence) {
+            return true;
+        }
+        const UINT64 completed = watch.fence->GetCompletedValue();
+        if (completed == UINT64_MAX || completed >= watch.value) {
+            return true;
+        }
+        for (const auto& b : activeBlockers) {
+            if (b.fence.Get() == watch.fence.Get()) {
+                return false;
+            }
+        }
+        // Never pin COM lifetime for fences that no held queue still waits on.
+        return true;
+    });
 }
 
 // These points are internal monotonic GPU markers. Title fences and CPU
@@ -285,7 +497,10 @@ bool GpuValueSyncHub::TryResolveWait(
                 // CPU publication is not guaranteed by native execution.
                 // Leave this consumer in the scheduler, never block the
                 // submitting thread or enqueue an unsignalable GPU wait.
-                if (producer.publicationStatus) return false;
+                if (producer.publicationStatus) {
+                    RecordActiveBlockerHint(producer.fence.Get(), producer.fenceValue, /*hasStatus=*/true);
+                    return false;
+                }
                 pending = true;
                 pendingCell[i] = true;
                 needsFence[i] = producer.queue != consumerQueue;
@@ -410,9 +625,14 @@ bool HeldQueueHub::TryEnqueueIfQueueHeldOrDraining(
         q.recheckNeeded = true;
     }
     lock.unlock();
-    if (!requireHeld && !EnsureHeldQueuePolling()) RecordQueueDependencyFailure(queue, E_FAIL);
     if (canDrainNow) {
         DrainQueueOwned(queue);
+    }
+    if (!requireHeld && HasAnyHeld()) {
+        auto& wakeState = GetHeldQueueWakeState();
+        if (!wakeState.workerStarted.load(std::memory_order_acquire) && !EnsureHeldQueuePolling()) {
+            RecordQueueDependencyFailure(queue, E_FAIL);
+        }
     }
     return true;
 }
@@ -518,8 +738,13 @@ bool HeldQueueHub::TryEnqueueExecBatch(
     }
     // Even synchronous submission needs a progress source: title memory
     // and deferred publications may change without another queue API call.
-    if (!EnsureHeldQueuePolling()) RecordQueueDependencyFailure(queue, E_FAIL);
     if (shouldDrain) DrainQueueOwned(queue);
+    if (HasAnyHeld()) {
+        auto& wakeState = GetHeldQueueWakeState();
+        if (!wakeState.workerStarted.load(std::memory_order_acquire) && !EnsureHeldQueuePolling()) {
+            RecordQueueDependencyFailure(queue, E_FAIL);
+        }
+    }
     return true;
 }
 
@@ -640,6 +865,7 @@ void HeldQueueHub::FlushQueue(
     if (IsDeviceRemovedObserved()) {
         std::deque<HeldQueueOp> dropped;
         ScarlettCommandQueue* queueToRelease = nullptr;
+        ComPtr<ID3D12Fence> releasedBlockerFence;
         {
             std::lock_guard lock(mutex_);
             auto it = queues_.find(queue);
@@ -647,6 +873,7 @@ void HeldQueueHub::FlushQueue(
                 const size_t n = it->second->ops.size();
                 dropped.swap(it->second->ops);
                 it->second->drainDeadline = 0;
+                GetHeldQueueWakeState().ClearBlocker(queue, releasedBlockerFence);
                 if (n > 0u) {
                     totalHeldOps_.fetch_sub(static_cast<uint64_t>(n), std::memory_order_acq_rel);
                 }
@@ -674,9 +901,11 @@ void HeldQueueHub::FlushQueue(
         return (state.inFlight && references(*state.inFlight)) ||
             std::any_of(state.ops.begin(), state.ops.end(), references);
     };
+    const bool pollingActive = EnsureHeldQueuePolling();
     sync_diag::Note(sync_diag::DrainBegin, sync_diag::Ptr(queue), deadline, eraseAfter,
         sync_diag::Ptr(list), sync_diag::Ptr(allocator));
     for (;;) {
+        bool deadlineAssigned = false;
         {
             std::unique_lock lock(mutex_);
             auto it = queues_.find(queue);
@@ -684,7 +913,14 @@ void HeldQueueHub::FlushQueue(
             auto& q = *it->second;
             // A targeted Reset must not impose a stale deadline on an
             // unrelated suffix after its recording has been submitted.
-            if (GetTickCount64() >= deadline && !q.drainDeadline) q.drainDeadline = deadline;
+            if (GetTickCount64() >= deadline && !q.drainDeadline) {
+                q.drainDeadline = deadline;
+                GetHeldQueueWakeState().UpdateDeadline(queue, deadline);
+                deadlineAssigned = true;
+            }
+        }
+        if (deadlineAssigned && !OrderedAsyncSubmitLane::IsOnWorkerThread()) {
+            GetHeldQueueWakeState().SignalWake();
         }
         // No scheduler lock is held while another queue submits or while
         // publication progresses. The producer may not yet be enqueued.
@@ -693,9 +929,17 @@ void HeldQueueHub::FlushQueue(
         const auto it = queues_.find(queue);
         if (it == queues_.end() || !it->second || !needsDrain(*it->second)) break;
         if (IsProcessShuttingDownForQueueWorkers() || IsDeviceRemovedObserved()) break;
+        DWORD waitMs = 1u;
+        if (pollingActive && !OrderedAsyncSubmitLane::IsOnWorkerThread()) {
+            const UINT64 now = GetTickCount64();
+            const UINT64 remaining = now < deadline ? (deadline - now) : 0ull;
+            waitMs = remaining == 0ull
+                ? 1u
+                : static_cast<DWORD>((std::min)(remaining, UINT64{50ull}));
+        }
         // Ignore notifications from unsuccessful probes. Otherwise several
         // Reset callers can repeatedly wake one another without progress.
-        cv_.wait_for(lock, std::chrono::milliseconds(1), [&] {
+        cv_.wait_for(lock, std::chrono::milliseconds(waitMs), [&] {
             const auto current = queues_.find(queue);
             return current == queues_.end() || !current->second || !needsDrain(*current->second);
         });
@@ -755,6 +999,7 @@ void HeldQueueHub::DiscardAllHeldOnDeviceRemoved() noexcept
         }
         cv_.notify_all();
     }
+    GetHeldQueueWakeState().ClearAllBlockers();
     for (ScarlettCommandQueue* q : queuesToRelease) {
         ScarlettCommandQueue::Release(q);
     }
@@ -763,10 +1008,12 @@ void HeldQueueHub::DiscardAllHeldOnDeviceRemoved() noexcept
 void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
 {
     std::vector<RequiredCrossQueueFenceWait> fenceWaits;
+    auto& wakeState = GetHeldQueueWakeState();
     for (;;) {
         if (IsDeviceRemovedObserved()) {
             std::deque<HeldQueueOp> dropped;
             ScarlettCommandQueue* queueToRelease = nullptr;
+            ComPtr<ID3D12Fence> releasedBlockerFence;
             {
                 std::lock_guard lock(mutex_);
                 const auto it = queues_.find(queue);
@@ -776,6 +1023,7 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
                     it->second->draining = false;
                     it->second->drainDeadline = 0;
                     it->second->inFlight = nullptr;
+                    wakeState.ClearBlocker(queue, releasedBlockerFence);
                     if (n > 0u) {
                         totalHeldOps_.fetch_sub(static_cast<uint64_t>(n), std::memory_order_acq_rel);
                     }
@@ -796,77 +1044,112 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
         bool hasOp = false;
         bool unresolvedForcedWait = false;
         ScarlettCommandQueue* queueToRelease = nullptr;
+        ComPtr<ID3D12Fence> releasedBlockerFence;
+        bool shouldWakeWorker = false;
+        bool parkedBlocked = false;
         fenceWaits.clear();
         {
+            ScopedBlockerCapture blockerCapture;
             std::lock_guard lock(mutex_);
             const auto it = queues_.find(queue);
             if (it == queues_.end() || !it->second) {
+                wakeState.ClearBlocker(queue, releasedBlockerFence);
                 cv_.notify_all();
-                return;
-            }
-            HeldQueueState& q = *it->second;
-            q.recheckNeeded = false;
-            if (q.ops.empty()) {
-                q.draining = false;
-                q.drainDeadline = 0;
-                if (q.holdsQueueRef) {
-                    queueToRelease = it->first;
-                    q.holdsQueueRef = false;
-                }
-                queues_.erase(it);
-                cv_.notify_all();
+                parkedBlocked = true;
             } else {
-                HeldQueueOp& front = q.ops.front();
-                const bool failed = FAILED(queue->dependencyFailure.load(std::memory_order_acquire));
-                bool ready = failed;
-                if (!failed && front.kind == HeldQueueOp::Kind::Wait) {
-                    const HRESULT status = CheckTitleFenceWait(queue, front.fence.Get(), front.fenceValue);
-                    if (FAILED(status)) RecordQueueDependencyFailure(queue, status);
-                    ready = status != S_FALSE;
-                } else if (!failed && front.kind == HeldQueueOp::Kind::Signal) {
-                    ready = CheckSignalPublication(queue) != S_FALSE;
-                }
-                if (!ready && front.kind == HeldQueueOp::Kind::Exec) {
-                    ready = true;
-                    for (const auto& w : front.waits) {
-                        if (!GpuValueSyncHub::Instance().TryResolveWait(queue, w, fenceWaits)) {
-                            ready = false;
-                            break;
+                HeldQueueState& q = *it->second;
+                q.recheckNeeded = false;
+                if (q.ops.empty()) {
+                    q.draining = false;
+                    q.drainDeadline = 0;
+                    wakeState.ClearBlocker(queue, releasedBlockerFence);
+                    if (q.holdsQueueRef) {
+                        queueToRelease = it->first;
+                        q.holdsQueueRef = false;
+                    }
+                    queues_.erase(it);
+                    cv_.notify_all();
+                } else {
+                    HeldQueueOp& front = q.ops.front();
+                    const bool failed = FAILED(queue->dependencyFailure.load(std::memory_order_acquire));
+                    bool ready = failed;
+                    if (!failed && front.kind == HeldQueueOp::Kind::Wait) {
+                        const HRESULT status = CheckTitleFenceWait(queue, front.fence.Get(), front.fenceValue);
+                        if (FAILED(status)) RecordQueueDependencyFailure(queue, status);
+                        ready = status != S_FALSE;
+                    } else if (!failed && front.kind == HeldQueueOp::Kind::Signal) {
+                        ready = CheckSignalPublication(queue) != S_FALSE;
+                    }
+                    if (!ready && front.kind == HeldQueueOp::Kind::Exec) {
+                        ready = true;
+                        for (const auto& w : front.waits) {
+                            blockerCapture.Reset();
+                            if (!GpuValueSyncHub::Instance().TryResolveWait(queue, w, fenceWaits)) {
+                                ready = false;
+                                break;
+                            }
                         }
                     }
-                }
-                const bool expired = q.drainDeadline && GetTickCount64() >= q.drainDeadline;
-                if (!ready && !expired) {
-                    const UINT64 now = GetTickCount64();
-                    if (q.lastBlockedLog == 0 || now - q.lastBlockedLog >= 100 || q.lastBlockedDepth != q.ops.size()) {
-                        q.lastBlockedLog = now;
-                        q.lastBlockedDepth = q.ops.size();
-                        sync_diag::Note(sync_diag::HeldBlocked, sync_diag::Ptr(queue), q.ops.size(),
-                            front.waits.size(), front.frameToken, totalHeldOps_.load(std::memory_order_relaxed));
-                        sync_diag::Note(sync_diag::HeldFront, sync_diag::Ptr(queue),
-                            static_cast<UINT64>(front.kind), sync_diag::Ptr(front.fence.Get()),
-                            front.fenceValue, front.lists.empty() ? 0 : sync_diag::Ptr(front.lists.front()));
+                    const bool expired = q.drainDeadline && GetTickCount64() >= q.drainDeadline;
+                    if (!ready && !expired) {
+                        const UINT64 now = GetTickCount64();
+                        if (q.lastBlockedLog == 0 || now - q.lastBlockedLog >= 100 || q.lastBlockedDepth != q.ops.size()) {
+                            q.lastBlockedLog = now;
+                            q.lastBlockedDepth = q.ops.size();
+                            sync_diag::Note(sync_diag::HeldBlocked, sync_diag::Ptr(queue), q.ops.size(),
+                                front.waits.size(), front.frameToken, totalHeldOps_.load(std::memory_order_relaxed));
+                            sync_diag::Note(sync_diag::HeldFront, sync_diag::Ptr(queue),
+                                static_cast<UINT64>(front.kind), sync_diag::Ptr(front.fence.Get()),
+                                front.fenceValue, front.lists.empty() ? 0 : sync_diag::Ptr(front.lists.front()));
+                        }
+                        if (q.recheckNeeded) continue;
+                        ComPtr<ID3D12Fence> watchFence;
+                        UINT64 watchValue = 0ull;
+                        bool watchHasStatus = false;
+                        bool watchNeedsPolling = false;
+                        if (front.kind == HeldQueueOp::Kind::Wait) {
+                            watchFence = pc_compat::ScarlettFence::NativeReference(front.fence.Get());
+                            watchValue = front.fenceValue;
+                            watchNeedsPolling = !watchFence || watchValue == 0ull;
+                        } else {
+                            watchFence = blockerCapture.hint.fence;
+                            watchValue = blockerCapture.hint.value;
+                            watchHasStatus = blockerCapture.hint.hasStatus;
+                            watchNeedsPolling = !watchFence || watchValue == 0ull;
+                        }
+                        const bool changed = wakeState.SetBlocker(
+                            queue, watchFence.Get(), watchValue, watchHasStatus,
+                            watchNeedsPolling, q.drainDeadline, releasedBlockerFence);
+                        shouldWakeWorker = changed && !OrderedAsyncSubmitLane::IsOnWorkerThread();
+                        q.draining = false;
+                        cv_.notify_all();
+                        parkedBlocked = true;
+                    } else {
+                        // Only an actual expired mandatory drain can reject an
+                        // unresolved wait. Never run the consumer speculatively.
+                        unresolvedForcedWait = !ready;
+                        sync_diag::Note(sync_diag::HeldReady, sync_diag::Ptr(queue), q.ops.size(),
+                            front.waits.size(), front.frameToken, ready, static_cast<UINT64>(front.kind));
+                        op = std::move(front);
+                        q.ops.pop_front();
+                        activeDrainingCount_.fetch_add(1ull, std::memory_order_acq_rel);
+                        totalHeldOps_.fetch_sub(1ull, std::memory_order_acq_rel);
+                        if (q.ops.empty()) {
+                            q.drainDeadline = 0;
+                            wakeState.ClearBlocker(queue, releasedBlockerFence);
+                        }
+                        q.inFlight = &op;
+                        hasOp = true;
                     }
-                    if (q.recheckNeeded) continue;
-                    q.draining = false;
-                    cv_.notify_all();
-                    return;
                 }
-                // Only an actual expired mandatory drain can reject an
-                // unresolved wait. Never run the consumer speculatively.
-                unresolvedForcedWait = !ready;
-                sync_diag::Note(sync_diag::HeldReady, sync_diag::Ptr(queue), q.ops.size(),
-                    front.waits.size(), front.frameToken, ready, static_cast<UINT64>(front.kind));
-                op = std::move(front);
-                q.ops.pop_front();
-                activeDrainingCount_.fetch_add(1ull, std::memory_order_acq_rel);
-                totalHeldOps_.fetch_sub(1ull, std::memory_order_acq_rel);
-                if (q.ops.empty()) {
-                    q.drainDeadline = 0;
-                }
-                q.inFlight = &op;
-                hasOp = true;
             }
+        }
+        releasedBlockerFence.Reset();
+        if (shouldWakeWorker) {
+            wakeState.SignalWake();
+        }
+        if (parkedBlocked) {
+            return;
         }
         if (queueToRelease) {
             ScarlettCommandQueue::Release(queueToRelease);
@@ -876,11 +1159,20 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
             return;
         }
         bool retrySignal = false;
+        ComPtr<ID3D12Fence> retryFence;
+        UINT64 retryValue = 0ull;
+        bool retryHasStatus = false;
         if (unresolvedForcedWait) {
             RecordQueueDependencyFailure(queue, HRESULT_FROM_WIN32(ERROR_TIMEOUT));
         } else if (op.kind == HeldQueueOp::Kind::Signal) {
+            ScopedBlockerCapture signalCapture;
             const HRESULT hr = SignalImmediate(queue, op.fence.Get(), op.fenceValue);
             retrySignal = hr == S_FALSE;
+            if (retrySignal) {
+                retryFence = signalCapture.hint.fence;
+                retryValue = signalCapture.hint.value;
+                retryHasStatus = signalCapture.hint.hasStatus;
+            }
             if (!retrySignal) RecordQueueDependencyFailure(queue, hr);
         } else if (op.kind == HeldQueueOp::Kind::Wait) {
             // Readiness was established before removing this packet.
@@ -894,6 +1186,7 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
                     queue, static_cast<UINT>(op.lists.size()), op.lists.data(), op.frameToken, op.flags);
             }
         }
+        bool wakeForRetry = false;
         {
             std::lock_guard lock(mutex_);
             const auto it = queues_.find(queue);
@@ -906,6 +1199,11 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
                         it->second->ops.push_front(std::move(op));
                         totalHeldOps_.fetch_add(1ull, std::memory_order_release);
                         it->second->draining = false;
+                        const bool changed = wakeState.SetBlocker(
+                            queue, retryFence.Get(), retryValue, retryHasStatus,
+                            !retryFence || retryValue == 0ull, it->second->drainDeadline,
+                            releasedBlockerFence);
+                        wakeForRetry = changed && !OrderedAsyncSubmitLane::IsOnWorkerThread();
                     } catch (...) {
                         retrySignal = false;
                         RecordQueueDependencyFailure(queue, E_OUTOFMEMORY);
@@ -914,6 +1212,10 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
             }
             activeDrainingCount_.fetch_sub(1ull, std::memory_order_acq_rel);
             cv_.notify_all();
+        }
+        releasedBlockerFence.Reset();
+        if (wakeForRetry) {
+            wakeState.SignalWake();
         }
         if (retrySignal) return;
     }
@@ -977,6 +1279,7 @@ bool OrderedAsyncSubmitLane::EnsureHeldPolling() noexcept
         std::lock_guard lock(mutex_);
         if (!EnsureWorkerStartedLocked(justStarted)) return false;
     }
+    GetHeldQueueWakeState().SignalWake();
     workerCv_.notify_one();
     return true;
 }
@@ -1122,6 +1425,7 @@ bool OrderedAsyncSubmitLane::TryEnqueueExec(
         syncFallback_.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
+    GetHeldQueueWakeState().SignalWake();
     workerCv_.notify_one();
     enqueuedExec_.fetch_add(1ull, std::memory_order_relaxed);
     if (phaseProfile) {
@@ -1194,6 +1498,7 @@ bool OrderedAsyncSubmitLane::TryEnqueueFenceOpIfQueueActive(
             OrderedAsyncSubmitMaxDepth());
     }
     if (enqueued) {
+        GetHeldQueueWakeState().SignalWake();
         workerCv_.notify_one();
         if (kind == OrderedAsyncOp::Kind::Signal) {
             enqueuedSignal_.fetch_add(1ull, std::memory_order_relaxed);
@@ -1388,6 +1693,7 @@ bool OrderedAsyncSubmitLane::EnsureWorkerStartedLocked(bool& outJustStarted) noe
     SetThreadPriority(thread, THREAD_PRIORITY_NORMAL);
     CloseHandle(thread);
     workerStarted_ = true;
+    GetHeldQueueWakeState().workerStarted.store(true, std::memory_order_release);
     outJustStarted = true;
     return true;
 }
@@ -1436,9 +1742,14 @@ HRESULT OrderedAsyncSubmitLane::WaitForSeqLocked(
 void OrderedAsyncSubmitLane::WorkerLoop() noexcept
 {
     OnWorkerFlag() = true;
+    auto& wakeState = GetHeldQueueWakeState();
+    std::vector<HeldQueueBlocker> activeBlockers;
+    std::vector<ArmedFenceWatch> armedWatches;
     uint32_t opsSinceHeldPoll = 0u;
     for (;;) {
         if (IsProcessShuttingDownForQueueWorkers()) {
+            armedWatches.clear();
+            activeBlockers.clear();
             std::lock_guard<std::mutex> lock(mutex_);
             workerFailed_ = true;
             spaceCv_.notify_all();
@@ -1450,12 +1761,16 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
         bool hasOp = false;
         bool shouldPollHeld = false;
         bool shouldDiscardHeld = false;
+        bool needWaitIdle = false;
+        bool needWaitHeld = false;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             if (ops_.empty()) {
                 if (HeldQueueHub::Instance().HasAnyHeld()) {
                     if (IsDeviceRemovedObserved()) {
                         shouldDiscardHeld = true;
+                    } else if (wakeState.wakeEvent) {
+                        needWaitHeld = true;
                     } else {
                         workerCv_.wait_for(lock, std::chrono::milliseconds(1), [&]() {
                             return !ops_.empty() || IsProcessShuttingDownForQueueWorkers();
@@ -1464,6 +1779,8 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                             shouldPollHeld = true;
                         }
                     }
+                } else if (wakeState.wakeEvent) {
+                    needWaitIdle = true;
                 } else {
                     workerCv_.wait_for(lock, std::chrono::milliseconds(500), [&]() {
                         return !ops_.empty() || HeldQueueHub::Instance().HasAnyHeld() ||
@@ -1471,7 +1788,7 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                     });
                 }
             }
-            if (!ops_.empty()) {
+            if (!needWaitIdle && !needWaitHeld && !ops_.empty()) {
                 if (IsDeviceRemovedObserved()) {
                     const uint64_t lastDroppedSeq = ops_.back().seq;
                     const uint64_t dropCount = static_cast<uint64_t>(ops_.size());
@@ -1490,6 +1807,124 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                     spaceCv_.notify_one();
                     hasOp = true;
                 }
+            }
+        }
+        if (needWaitIdle) {
+            if (!armedWatches.empty()) {
+                armedWatches.clear();
+            }
+            if (pendingOrInFlight_.load(std::memory_order_acquire) == 0ull &&
+                !HeldQueueHub::Instance().HasAnyHeld() &&
+                !IsProcessShuttingDownForQueueWorkers()) {
+                ::WaitForSingleObject(wakeState.wakeEvent, 500u);
+            }
+            continue;
+        }
+        if (needWaitHeld) {
+            wakeState.SnapshotBlockers(activeBlockers);
+            PruneArmedWatches(armedWatches, activeBlockers);
+            bool alreadyReady = false;
+            bool hasArmedFence = false;
+            bool needsPolling = false;
+            bool hasStatus = false;
+            DWORD waitTimeoutMs = 250u;
+            const UINT64 nowTick = GetTickCount64();
+            if (wakeState.fenceEvent && !activeBlockers.empty()) {
+                ::ResetEvent(wakeState.fenceEvent);
+                for (const auto& b : activeBlockers) {
+                    if (b.deadline != 0ull) {
+                        if (nowTick >= b.deadline) {
+                            alreadyReady = true;
+                            break;
+                        }
+                        const UINT64 rem = b.deadline - nowTick;
+                        waitTimeoutMs = (std::min)(waitTimeoutMs,
+                            static_cast<DWORD>((std::min)(rem, UINT64{250ull})));
+                    }
+                    needsPolling |= b.needsPolling;
+                    hasStatus |= b.hasStatus;
+                    if (b.fence && b.value != 0ull) {
+                        // Check after ResetEvent(fenceEvent) so an already-armed
+                        // fence that retired before ResetEvent cannot lose a wake.
+                        const UINT64 completed = b.fence->GetCompletedValue();
+                        if (completed == UINT64_MAX || completed >= b.value) {
+                            alreadyReady = true;
+                            break;
+                        }
+                        bool alreadyArmed = false;
+                        for (const auto& w : armedWatches) {
+                            if (w.fence.Get() == b.fence.Get() && w.value <= b.value) {
+                                alreadyArmed = true;
+                                break;
+                            }
+                        }
+                        if (!alreadyArmed) {
+                            const HRESULT armHr =
+                                b.fence->SetEventOnCompletion(b.value, wakeState.fenceEvent);
+                            if (FAILED(armHr)) {
+                                // Keep the held work parked and use the bounded
+                                // timer path when a fence cannot register a wake.
+                                needsPolling = true;
+                                break;
+                            }
+                            try {
+                                armedWatches.push_back(ArmedFenceWatch{b.fence, b.value});
+                            } catch (...) {
+                            }
+                        }
+                        hasArmedFence = true;
+                    }
+                }
+            }
+            activeBlockers.clear();
+            if (alreadyReady) {
+                shouldPollHeld = true;
+            } else if (pendingOrInFlight_.load(std::memory_order_acquire) == 0ull &&
+                       HeldQueueHub::Instance().HasAnyHeld() &&
+                       !IsProcessShuttingDownForQueueWorkers() &&
+                       !IsDeviceRemovedObserved()) {
+                if (hasStatus) {
+                    waitTimeoutMs = (std::min)(waitTimeoutMs, DWORD{10u});
+                }
+                if (!hasArmedFence && !needsPolling) {
+                    // Held queue is still parking its blocker on the submitting thread.
+                    waitTimeoutMs = (std::min)(waitTimeoutMs, DWORD{5u});
+                }
+                HANDLE handles[3]{};
+                DWORD handleCount = 0u;
+                handles[handleCount++] = wakeState.wakeEvent;
+                if (hasArmedFence && wakeState.fenceEvent) {
+                    handles[handleCount++] = wakeState.fenceEvent;
+                }
+                bool timerArmed = false;
+                if (needsPolling) {
+                    if (wakeState.pollTimer) {
+                        LARGE_INTEGER dueTime{};
+                        dueTime.QuadPart = -5000LL; // 500 us relative high-resolution poll
+                        if (::SetWaitableTimer(wakeState.pollTimer, &dueTime, 0, nullptr, nullptr, FALSE)) {
+                            handles[handleCount++] = wakeState.pollTimer;
+                            timerArmed = true;
+                        }
+                    }
+                    if (!timerArmed) {
+                        waitTimeoutMs = (std::min)(waitTimeoutMs, DWORD{1u});
+                    }
+                }
+                const DWORD waitRes = ::WaitForMultipleObjects(handleCount, handles, FALSE, waitTimeoutMs);
+                if (timerArmed) {
+                    ::CancelWaitableTimer(wakeState.pollTimer);
+                }
+                if (waitRes == WAIT_OBJECT_0 && !hasArmedFence && !needsPolling) {
+                    // Woken right after a queue parked its blocker; re-enter to arm fenceEvent directly.
+                    continue;
+                }
+                if (waitRes != WAIT_FAILED &&
+                    pendingOrInFlight_.load(std::memory_order_acquire) == 0ull &&
+                    !IsProcessShuttingDownForQueueWorkers()) {
+                    shouldPollHeld = true;
+                }
+            } else {
+                continue;
             }
         }
         if (!dropped.empty()) {
@@ -1884,6 +2319,9 @@ HRESULT QueueWritebackTimeline::CheckSignalPublication(ScarlettCommandQueue* que
             pending.fence->GetCompletedValue(), sync_diag::Ptr(gpuFence.Get()), gpuValue,
             gpuFence ? gpuFence->GetCompletedValue() : 0);
         queue->submission.SampleDiagnosticProgress();
+    }
+    if (hr == S_FALSE) {
+        RecordActiveBlockerHint(pending.fence.Get(), pending.value, pending.status != nullptr);
     }
     return hr;
 }

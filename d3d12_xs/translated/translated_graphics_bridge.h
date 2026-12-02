@@ -281,6 +281,10 @@ struct GraphicsPrewarmProgress {
     uint64_t ready = 0;
     uint64_t failed = 0;
     uint64_t cancelled = 0;
+    // Stale or incompatible .gpr records skipped before native PSO compilation
+    // (for example shader not in the active pack, hostPipelineIdentity mismatch,
+    // or unsupported device feature). Never counted as ready or failed.
+    uint64_t stale = 0;
 };
 [[nodiscard]] GraphicsPrewarmProgress SnapshotGraphicsPrewarmProgress() noexcept;
 

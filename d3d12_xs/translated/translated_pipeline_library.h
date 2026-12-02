@@ -406,6 +406,11 @@ struct PsoBuildPhaseCallbacks {
     std::function<HRESULT(TranslatedPipelineLibrary*, Pipeline& outPso)> compileAndStore;
     // Phase 4: Publish the terminal outcome (hit, compiled, inspect miss, or failure).
     std::function<void(HRESULT hr, Pipeline pso, bool loadedFromCache, bool loadedFromDedup)> publish;
+    // Optional Phase 1->2 handoff key resolver. When a job is submitted under
+    // a synthetic prewarm key (for example gfx_prewarm_<gpr>) and misses Phase 2
+    // TryLoad, returning the canonical PSO cache key lets the scheduler rekey
+    // the cold compile or coalesce onto an already in-flight demand job.
+    std::function<std::wstring()> resolveColdKey;
 };
 
 struct PsoBuildExecutionOptions {
@@ -415,6 +420,8 @@ struct PsoBuildExecutionOptions {
     bool isScreenPass = false;
     bool isHeavyOrSlow = false;
     uint32_t waitTimeoutMs = 0u;
+    // True when an external draw/dispatch demand is actively waiting on this job.
+    bool isUrgentDemand = false;
 };
 
 // Transient compile failures (shutdown, abort, OOM) that must not poison a

@@ -1080,9 +1080,19 @@ void ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(
             return;
         }
 
-        // Poll every queue's next fence. Never serialize behind a blocked
-        // queue, and resnapshot after progress to pick up later batches.
+        // Wait on every queue's earliest pending fence via D3D12 event signaling
+        // instead of Sleep(1), avoiding 15.625ms Windows clock-tick stalls while
+        // never serializing behind a single blocked queue.
         if (!workersPending) {
+            struct PressureWaitEvent {
+                HANDLE handle = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                ~PressureWaitEvent() { if (handle) ::CloseHandle(handle); }
+            };
+            static thread_local PressureWaitEvent tlPressureEvent;
+            bool registrationAttempted = false;
+            if (tlPressureEvent.handle) {
+                ::ResetEvent(tlPressureEvent.handle);
+            }
             while (remainingMs() != 0u && !IsProcessShuttingDown()) {
                 if (satisfied()) return;
                 bool fenceAdvanced = false;
@@ -1095,7 +1105,27 @@ void ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(
                     }
                 }
                 if (fenceAdvanced) break;
-                ::Sleep(1u);
+                if (tlPressureEvent.handle) {
+                    if (!registrationAttempted) {
+                        for (const auto& snap : snapshots) {
+                            if (!snap.fence) continue;
+                            if (FAILED(snap.fence->SetEventOnCompletion(snap.target, tlPressureEvent.handle))) {
+                                break;
+                            }
+                        }
+                        // A failed registration falls back to the bounded
+                        // wait below, which rechecks every queue fence.
+                        registrationAttempted = true;
+                    }
+                    const DWORD waitSlice = (std::min)(remainingMs(), DWORD{10u});
+                    if (waitSlice == 0u) break;
+                    const DWORD waitRes = ::WaitForSingleObject(tlPressureEvent.handle, waitSlice);
+                    if (waitRes == WAIT_OBJECT_0) {
+                        ::ResetEvent(tlPressureEvent.handle);
+                    }
+                } else {
+                    ::Sleep(1u);
+                }
             }
         }
     } while (remainingMs() != 0u && !IsProcessShuttingDown());

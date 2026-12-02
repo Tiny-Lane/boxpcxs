@@ -806,7 +806,8 @@ bool TryRecordTranslatedComputeOptimized(
                 !activeRoot->params[titleSlot].ranges.empty() &&
                 activeRoot->params[titleSlot].ranges.front().rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
             OptComputeTableScan scan{};
-            std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, 256u> scanPrefix{};
+            std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken,
+                       OptComputeTableScan::kUmaPrefixTokenCapacity> scanPrefix{};
             if (!samplerTable && descriptors->CpuCopyMirrorEnabled()) {
                 scan = ScanOptComputeTableTokens(titleHandle, tableCount, true, scanPrefix);
             }

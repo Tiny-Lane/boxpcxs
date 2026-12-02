@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -2016,6 +2017,777 @@ bool CheckGraphicsFourPhasePipeline(ID3D12Device* device)
     return true;
 }
 
+template<typename T>
+void WritePodAt(std::vector<uint8_t>& buf, size_t offset, T value)
+{
+    std::memcpy(buf.data() + offset, &value, sizeof(value));
+}
+
+std::string FormatSha256LowerHex(const std::array<uint8_t, 32>& sha)
+{
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(64u, '0');
+    for (size_t i = 0u; i < sha.size(); ++i) {
+        out[i * 2u] = kHex[(sha[i] >> 4u) & 0xFu];
+        out[i * 2u + 1u] = kHex[sha[i] & 0xFu];
+    }
+    return out;
+}
+
+bool WriteMinimalComputePack(const std::filesystem::path& path, const std::array<uint8_t, 32>& sha)
+{
+    constexpr size_t kHeader = 48u;
+    constexpr size_t kIndex = 68u;
+    constexpr size_t kPayload = kHeader + kIndex;
+    constexpr size_t kDxil = 68u;
+    constexpr size_t kRecord = 108u + 16u + kDxil;
+    std::vector<uint8_t> bytes(kPayload + kRecord, 0u);
+    std::memcpy(bytes.data(), "PCSHPK01", 8u);
+    WritePodAt<uint32_t>(bytes, 8u, 1u);
+    WritePodAt<uint32_t>(bytes, 12u, 1u);
+    WritePodAt<uint32_t>(bytes, 16u, 32u << 8u);
+    WritePodAt<uint32_t>(bytes, 20u, 999u);
+    WritePodAt<uint64_t>(bytes, 32u, static_cast<uint64_t>(kHeader));
+    WritePodAt<uint64_t>(bytes, 40u, static_cast<uint64_t>(kPayload));
+
+    std::memcpy(bytes.data() + kHeader, sha.data(), sha.size());
+    WritePodAt<uint32_t>(bytes, kHeader + 48u, 5u);
+    WritePodAt<uint64_t>(bytes, kHeader + 56u, static_cast<uint64_t>(kPayload));
+    WritePodAt<uint32_t>(bytes, kHeader + 64u, static_cast<uint32_t>(kRecord));
+
+    std::memcpy(bytes.data() + kPayload, "PCSH", 4u);
+    WritePodAt<uint32_t>(bytes, kPayload + 4u, 2u);
+    WritePodAt<uint32_t>(bytes, kPayload + 8u, 5u);
+    WritePodAt<uint32_t>(bytes, kPayload + 12u, 32u << 8u);
+    WritePodAt<uint32_t>(bytes, kPayload + 16u, 999u);
+    WritePodAt<uint32_t>(bytes, kPayload + 24u, 1u);
+    WritePodAt<uint32_t>(bytes, kPayload + 28u, 1u);
+    WritePodAt<uint32_t>(bytes, kPayload + 52u, static_cast<uint32_t>(kDxil));
+    std::memcpy(bytes.data() + kPayload + 56u, sha.data(), sha.size());
+
+    const size_t dxil = kPayload + 124u;
+    std::memcpy(bytes.data() + dxil, "DXBC", 4u);
+    WritePodAt<uint32_t>(bytes, dxil + 20u, 1u);
+    WritePodAt<uint32_t>(bytes, dxil + 24u, static_cast<uint32_t>(kDxil));
+    WritePodAt<uint32_t>(bytes, dxil + 28u, 1u);
+    WritePodAt<uint32_t>(bytes, dxil + 32u, 36u);
+    std::memcpy(bytes.data() + dxil + 36u, "DXIL", 4u);
+    WritePodAt<uint32_t>(bytes, dxil + 40u, 24u);
+    WritePodAt<uint32_t>(bytes, dxil + 44u, (5u << 16u) | 0x66u);
+    std::memcpy(bytes.data() + dxil + 52u, "DXIL", 4u);
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return false;
+    }
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    return out.good();
+}
+
+bool CheckUrgentDemandCoalescingAndTelemetryParity(
+    ID3D12Device* device,
+    const std::vector<uint8_t>& csBytecode)
+{
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC emptyDesc{};
+    emptyDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    ComPtr<ID3D12RootSignature> root;
+    std::shared_ptr<const std::vector<uint8_t>> blob;
+    if (FAILED(InternTranslatedRootSignature(device, emptyDesc, root, blob)) || !root) {
+        std::fprintf(stderr, "FAIL: urgent/coalesce test root signature creation failed\n");
+        return false;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC csDesc{};
+    csDesc.pRootSignature = root.Get();
+    csDesc.CS = {csBytecode.data(), csBytecode.size()};
+    const uint64_t fp = TranslatedPipelineLibrary::FingerprintComputeDesc(csDesc);
+
+    ComPtr<ID3D12PipelineState> realPso;
+    if (FAILED(device->CreateComputePipelineState(&csDesc, IID_PPV_ARGS(realPso.GetAddressOf()))) ||
+        !realPso) {
+        std::fprintf(stderr, "FAIL: urgent/coalesce test WARP PSO creation failed\n");
+        return false;
+    }
+
+    // 1. Verify 128-way dedup hit is counted exactly once (TryLoad only; NoteLazyMaterialized must not double-count).
+    {
+        TempDirGuard tempDir;
+        auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
+        if (FAILED(lib->Status())) {
+            std::fprintf(stderr, "FAIL: dedup telemetry test library init failed\n");
+            return false;
+        }
+        const std::wstring key = L"C_dedup_single_count_key";
+        if (FAILED(lib->StorePipelineWithFingerprint(key.c_str(), realPso.Get(), fp))) {
+            std::fprintf(stderr, "FAIL: dedup telemetry store failed\n");
+            return false;
+        }
+        ComPtr<ID3D12PipelineState> loaded;
+        bool fromDedup = false;
+        if (FAILED(lib->TryLoadCompute(key.c_str(), csDesc, IID_PPV_ARGS(loaded.GetAddressOf()), &fromDedup)) ||
+            !loaded || !fromDedup) {
+            std::fprintf(stderr, "FAIL: dedup telemetry TryLoadCompute did not hit dedup\n");
+            return false;
+        }
+        lib->NoteLazyMaterialized(/*cacheHit=*/true, /*dedupHit=*/true);
+        const PipelineLibraryTelemetry tel = lib->Telemetry();
+        if (tel.loadedCount != 1ull || tel.lazyDedupHitCount != 1ull ||
+            tel.lazyCacheHitCount != 1ull || tel.lazyMaterializedCount != 1ull) {
+            std::fprintf(stderr,
+                "FAIL: dedup telemetry mismatch (load=%llu dedup=%llu cache=%llu mat=%llu)\n",
+                static_cast<unsigned long long>(tel.loadedCount),
+                static_cast<unsigned long long>(tel.lazyDedupHitCount),
+                static_cast<unsigned long long>(tel.lazyCacheHitCount),
+                static_cast<unsigned long long>(tel.lazyMaterializedCount));
+            return false;
+        }
+    }
+
+    // 2. Verify PriorityPromote(key, true) upgrades an already-High heavy/slow job to ColdHighWait
+    //    front and bypasses allowHeavyFg throttling ahead of an earlier non-urgent High job.
+    {
+        TempDirGuard tempDir;
+        auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
+        // workerCount=2 => 2 ColdCompile workers (maxColdHeavyForeground=1) + 1 CacheLoad worker.
+        auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 2u);
+
+        std::mutex gateMutex;
+        std::condition_variable gateCv;
+        bool heavyGateStarted = false;
+        bool lightGateStarted = false;
+        bool releaseHeavyGate = false;
+        bool releaseLightGate = false;
+        std::atomic<int> phase1Done{0};
+        std::mutex orderMutex;
+        std::condition_variable orderCv;
+        std::vector<int> compileOrder;
+        int publishedCount = 0;
+
+        auto submitGate = [&](const std::wstring& key, bool isHeavy) -> HRESULT {
+            PsoBuildPhaseCallbacks ph{};
+            ph.tryLoad = [](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) -> HRESULT {
+                return S_FALSE;
+            };
+            ph.compileAndStore = [&, isHeavy](TranslatedPipelineLibrary*,
+                                              ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+                {
+                    const std::lock_guard lock(gateMutex);
+                    if (isHeavy) heavyGateStarted = true;
+                    else lightGateStarted = true;
+                }
+                gateCv.notify_all();
+                std::unique_lock lock(gateMutex);
+                gateCv.wait_for(lock, std::chrono::seconds(5), [&] {
+                    return isHeavy ? releaseHeavyGate : releaseLightGate;
+                });
+                outPso = realPso;
+                return S_OK;
+            };
+            PsoBuildExecutionOptions opt{};
+            opt.priority = PsoCompilePriority::Normal;
+            opt.isHeavyOrSlow = isHeavy;
+            return compiler->SubmitPhased(key, std::move(ph), opt);
+        };
+
+        if (FAILED(submitGate(L"C_gate_heavy", true)) || FAILED(submitGate(L"C_gate_light", false))) {
+            std::fprintf(stderr, "FAIL: urgent promote gate submit failed\n");
+            (void)compiler->Shutdown();
+            return false;
+        }
+        {
+            std::unique_lock lock(gateMutex);
+            if (!gateCv.wait_for(lock, std::chrono::seconds(5),
+                                 [&] { return heavyGateStarted && lightGateStarted; })) {
+                lock.unlock();
+                std::fprintf(stderr, "FAIL: urgent promote gates did not start\n");
+                (void)compiler->Shutdown();
+                return false;
+            }
+        }
+
+        auto submitCandidate = [&](const std::wstring& key, int id, bool isHeavy) -> HRESULT {
+            PsoBuildPhaseCallbacks ph{};
+            ph.tryLoad = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) -> HRESULT {
+                phase1Done.fetch_add(1, std::memory_order_acq_rel);
+                return S_FALSE;
+            };
+            ph.compileAndStore = [&, id](TranslatedPipelineLibrary*,
+                                         ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+                {
+                    const std::lock_guard lock(orderMutex);
+                    compileOrder.push_back(id);
+                }
+                orderCv.notify_all();
+                if (id == 1) {
+                    // Release the heavy gate only after the promoted heavy job starts running.
+                    const std::lock_guard glock(gateMutex);
+                    releaseHeavyGate = true;
+                    gateCv.notify_all();
+                }
+                outPso = realPso;
+                return S_OK;
+            };
+            ph.publish = [&](HRESULT, ComPtr<ID3D12PipelineState>, bool, bool) {
+                {
+                    const std::lock_guard lock(orderMutex);
+                    ++publishedCount;
+                }
+                orderCv.notify_all();
+            };
+            PsoBuildExecutionOptions opt{};
+            opt.priority = PsoCompilePriority::High;
+            opt.isScreenPass = true;
+            opt.isHeavyOrSlow = isHeavy;
+            return compiler->SubmitPhased(key, std::move(ph), opt);
+        };
+
+        const std::wstring firstHighKey = L"C_high_non_urgent_first";
+        const std::wstring promotedHeavyKey = L"C_high_heavy_promoted_second";
+        if (FAILED(submitCandidate(firstHighKey, 0, false)) ||
+            FAILED(submitCandidate(promotedHeavyKey, 1, true))) {
+            std::fprintf(stderr, "FAIL: urgent promote candidate submit failed\n");
+            {
+                const std::lock_guard lock(gateMutex);
+                releaseHeavyGate = true;
+                releaseLightGate = true;
+            }
+            gateCv.notify_all();
+            (void)compiler->Shutdown();
+            return false;
+        }
+
+        // Wait until both candidates finish Phase 1 and sit in ColdHigh.
+        const auto pollBegin = std::chrono::steady_clock::now();
+        while (phase1Done.load(std::memory_order_acquire) < 2 ||
+               compiler->WorkerPoolTelemetry().screenQueueDepth < 2u ||
+               compiler->WorkerPoolTelemetry().cacheQueueDepth != 0u) {
+            if (std::chrono::steady_clock::now() - pollBegin > std::chrono::seconds(5)) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (phase1Done.load(std::memory_order_acquire) < 2 ||
+            compiler->WorkerPoolTelemetry().screenQueueDepth < 2u) {
+            std::fprintf(stderr, "FAIL: urgent promote candidates did not reach ColdHigh queue\n");
+            {
+                const std::lock_guard lock(gateMutex);
+                releaseHeavyGate = true;
+                releaseLightGate = true;
+            }
+            gateCv.notify_all();
+            (void)compiler->Shutdown();
+            return false;
+        }
+
+        const bool promoted = compiler->PriorityPromote(promotedHeavyKey, true);
+        // Release only the light gate while heavyGate remains active (allowHeavyFg == false).
+        {
+            const std::lock_guard lock(gateMutex);
+            releaseLightGate = true;
+        }
+        gateCv.notify_all();
+
+        {
+            std::unique_lock lock(orderMutex);
+            if (!orderCv.wait_for(lock, std::chrono::seconds(5), [&] { return publishedCount == 2; })) {
+                lock.unlock();
+                {
+                    const std::lock_guard glock(gateMutex);
+                    releaseHeavyGate = true;
+                }
+                gateCv.notify_all();
+                std::fprintf(stderr, "FAIL: urgent promote candidates timed out\n");
+                (void)compiler->Shutdown();
+                return false;
+            }
+        }
+        if (!promoted || compileOrder.size() != 2u || compileOrder[0] != 1 || compileOrder[1] != 0) {
+            std::fprintf(stderr,
+                "FAIL: PriorityPromote(High) did not preempt ColdHigh/heavy throttle (promoted=%u order=%zu:%d,%d)\n",
+                promoted ? 1u : 0u, compileOrder.size(),
+                compileOrder.size() > 0u ? compileOrder[0] : -1,
+                compileOrder.size() > 1u ? compileOrder[1] : -1);
+            (void)compiler->Shutdown();
+            return false;
+        }
+        if (FAILED(compiler->Shutdown())) {
+            std::fprintf(stderr, "FAIL: urgent promote compiler Shutdown failed\n");
+            return false;
+        }
+    }
+
+    // 3. Verify Phase 1->2 resolveColdKey bidirectional coalescing (prewarm->demand and demand->prewarm).
+    {
+        TempDirGuard tempDir;
+        auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
+        auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 2u);
+
+        auto runGateBlock = [&](std::mutex& gm, std::condition_variable& gcv,
+                                int& started, bool& release, const wchar_t* prefix) -> bool {
+            for (int g = 0; g < 2; ++g) {
+                PsoBuildPhaseCallbacks ph{};
+                ph.tryLoad = [](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) -> HRESULT {
+                    return S_FALSE;
+                };
+                ph.compileAndStore = [&, realPso](TranslatedPipelineLibrary*,
+                                                  ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+                    {
+                        const std::lock_guard lock(gm);
+                        ++started;
+                    }
+                    gcv.notify_all();
+                    std::unique_lock lock(gm);
+                    gcv.wait_for(lock, std::chrono::seconds(5), [&] { return release; });
+                    outPso = realPso;
+                    return S_OK;
+                };
+                PsoBuildExecutionOptions opt{};
+                opt.priority = PsoCompilePriority::Normal;
+                if (FAILED(compiler->SubmitPhased(std::wstring(prefix) + std::to_wstring(g),
+                                                  std::move(ph), opt))) {
+                    return false;
+                }
+            }
+            std::unique_lock lock(gm);
+            return gcv.wait_for(lock, std::chrono::seconds(5), [&] { return started == 2; });
+        };
+
+        // Direction A: prewarm enters Phase 1->2 first (rekeys to canonical), foreground demand arrives second.
+        {
+            std::mutex gm;
+            std::condition_variable gcv;
+            int started = 0;
+            bool release = false;
+            if (!runGateBlock(gm, gcv, started, release, L"C_coal_a_gate_")) {
+                std::fprintf(stderr, "FAIL: coalesce A gates failed\n");
+                (void)compiler->Shutdown();
+                return false;
+            }
+            const std::wstring synthKey = std::wstring(kGraphicsPrewarmJobKeyPrefix) + L"synth_a";
+            const std::wstring canonKey = L"G_canonical_coalesce_a";
+            std::atomic<int> compileCalls{0};
+            std::atomic<bool> prewarmTryLoadRan{false};
+            std::mutex pubM;
+            std::condition_variable pubCv;
+            int pubDone = 0;
+            bool pubAllOk = true;
+
+            PsoBuildPhaseCallbacks prePh{};
+            prePh.tryLoad = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) -> HRESULT {
+                prewarmTryLoadRan.store(true, std::memory_order_release);
+                return S_FALSE;
+            };
+            prePh.resolveColdKey = [canonKey]() -> std::wstring { return canonKey; };
+            prePh.compileAndStore = [&](TranslatedPipelineLibrary* activeLib,
+                                        ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+                compileCalls.fetch_add(1, std::memory_order_acq_rel);
+                outPso = realPso;
+                if (activeLib) {
+                    (void)activeLib->StorePipelineWithFingerprint(canonKey.c_str(), outPso.Get(), fp);
+                    if (pso_internal::g_activeCompileOutcome) {
+                        pso_internal::g_activeCompileOutcome->storedLibrary = activeLib;
+                    }
+                }
+                return S_OK;
+            };
+            prePh.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState> built, bool, bool) {
+                {
+                    const std::lock_guard lock(pubM);
+                    if (FAILED(hr) || !built) pubAllOk = false;
+                    ++pubDone;
+                }
+                pubCv.notify_all();
+            };
+            PsoBuildExecutionOptions preOpt{};
+            preOpt.priority = PsoCompilePriority::BackgroundPrewarm;
+            if (FAILED(compiler->SubmitPhased(synthKey, std::move(prePh), preOpt))) {
+                std::fprintf(stderr, "FAIL: coalesce A prewarm submit failed\n");
+                { const std::lock_guard lock(gm); release = true; }
+                gcv.notify_all();
+                (void)compiler->Shutdown();
+                return false;
+            }
+
+            const auto waitBegin = std::chrono::steady_clock::now();
+            while (!prewarmTryLoadRan.load(std::memory_order_acquire) ||
+                   compiler->WorkerPoolTelemetry().coldQueueDepth < 1u) {
+                if (std::chrono::steady_clock::now() - waitBegin > std::chrono::seconds(5)) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+
+            const uint64_t coalescedBefore = lib->Telemetry().inFlightCoalescedCount;
+            PsoBuildPhaseCallbacks fgPh{};
+            fgPh.tryLoad = [](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) -> HRESULT {
+                return S_FALSE;
+            };
+            fgPh.compileAndStore = [&](TranslatedPipelineLibrary*,
+                                       ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+                compileCalls.fetch_add(1, std::memory_order_acq_rel);
+                outPso = realPso;
+                return S_OK;
+            };
+            fgPh.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState> built, bool, bool) {
+                {
+                    const std::lock_guard lock(pubM);
+                    if (FAILED(hr) || !built) pubAllOk = false;
+                    ++pubDone;
+                }
+                pubCv.notify_all();
+            };
+            PsoBuildExecutionOptions fgOpt{};
+            fgOpt.priority = PsoCompilePriority::High;
+            fgOpt.isScreenPass = true;
+            fgOpt.isUrgentDemand = true;
+            const HRESULT fgHr = compiler->SubmitPhased(canonKey, std::move(fgPh), fgOpt);
+            const uint64_t coalescedAfter = lib->Telemetry().inFlightCoalescedCount;
+            {
+                const std::lock_guard lock(gm);
+                release = true;
+            }
+            gcv.notify_all();
+            {
+                std::unique_lock lock(pubM);
+                if (!pubCv.wait_for(lock, std::chrono::seconds(5), [&] { return pubDone == 2; })) {
+                    lock.unlock();
+                    std::fprintf(stderr, "FAIL: coalesce A publish timed out\n");
+                    (void)compiler->Shutdown();
+                    return false;
+                }
+            }
+            ComPtr<ID3D12PipelineState> bogusSynth;
+            if (fgHr != S_FALSE || !pubAllOk || compileCalls.load() != 1 ||
+                coalescedAfter != coalescedBefore + 1ull ||
+                SUCCEEDED(lib->TryLoadCompute(synthKey.c_str(), csDesc, IID_PPV_ARGS(bogusSynth.GetAddressOf())))) {
+                std::fprintf(stderr,
+                    "FAIL: coalesce A violated (fgHr=0x%08lX ok=%u compiles=%d coal=%llu->%llu)\n",
+                    static_cast<unsigned long>(fgHr), pubAllOk ? 1u : 0u, compileCalls.load(),
+                    static_cast<unsigned long long>(coalescedBefore),
+                    static_cast<unsigned long long>(coalescedAfter));
+                (void)compiler->Shutdown();
+                return false;
+            }
+        }
+
+        // Direction B: foreground demand enters Phase 2 first, prewarm coalesces at Phase 1->2 via resolveColdKey.
+        {
+            std::mutex gm;
+            std::condition_variable gcv;
+            int started = 0;
+            bool release = false;
+            if (!runGateBlock(gm, gcv, started, release, L"C_coal_b_gate_")) {
+                std::fprintf(stderr, "FAIL: coalesce B gates failed\n");
+                (void)compiler->Shutdown();
+                return false;
+            }
+            const std::wstring synthKey = std::wstring(kGraphicsPrewarmJobKeyPrefix) + L"synth_b";
+            const std::wstring canonKey = L"G_canonical_coalesce_b";
+            std::atomic<int> compileCalls{0};
+            std::atomic<bool> fgTryLoadRan{false};
+            std::atomic<bool> preTryLoadRan{false};
+            std::mutex pubM;
+            std::condition_variable pubCv;
+            int pubDone = 0;
+            bool pubAllOk = true;
+
+            PsoBuildPhaseCallbacks fgPh{};
+            fgPh.tryLoad = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) -> HRESULT {
+                fgTryLoadRan.store(true, std::memory_order_release);
+                return S_FALSE;
+            };
+            fgPh.compileAndStore = [&](TranslatedPipelineLibrary*,
+                                       ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+                compileCalls.fetch_add(1, std::memory_order_acq_rel);
+                outPso = realPso;
+                return S_OK;
+            };
+            fgPh.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState> built, bool, bool) {
+                {
+                    const std::lock_guard lock(pubM);
+                    if (FAILED(hr) || !built) pubAllOk = false;
+                    ++pubDone;
+                }
+                pubCv.notify_all();
+            };
+            PsoBuildExecutionOptions fgOpt{};
+            fgOpt.priority = PsoCompilePriority::Normal;
+            if (FAILED(compiler->SubmitPhased(canonKey, std::move(fgPh), fgOpt))) {
+                std::fprintf(stderr, "FAIL: coalesce B foreground submit failed\n");
+                { const std::lock_guard lock(gm); release = true; }
+                gcv.notify_all();
+                (void)compiler->Shutdown();
+                return false;
+            }
+            const auto fgWaitBegin = std::chrono::steady_clock::now();
+            while (!fgTryLoadRan.load(std::memory_order_acquire) ||
+                   compiler->WorkerPoolTelemetry().coldQueueDepth < 1u) {
+                if (std::chrono::steady_clock::now() - fgWaitBegin > std::chrono::seconds(5)) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+
+            const uint64_t coalescedBefore = lib->Telemetry().inFlightCoalescedCount;
+            PsoBuildPhaseCallbacks prePh{};
+            prePh.tryLoad = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) -> HRESULT {
+                preTryLoadRan.store(true, std::memory_order_release);
+                return S_FALSE;
+            };
+            prePh.resolveColdKey = [canonKey]() -> std::wstring { return canonKey; };
+            prePh.compileAndStore = [&](TranslatedPipelineLibrary*,
+                                        ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+                compileCalls.fetch_add(1, std::memory_order_acq_rel);
+                outPso = realPso;
+                return S_OK;
+            };
+            prePh.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState> built, bool, bool) {
+                {
+                    const std::lock_guard lock(pubM);
+                    if (FAILED(hr) || !built) pubAllOk = false;
+                    ++pubDone;
+                }
+                pubCv.notify_all();
+            };
+            PsoBuildExecutionOptions preOpt{};
+            preOpt.priority = PsoCompilePriority::BackgroundPrewarm;
+            if (FAILED(compiler->SubmitPhased(synthKey, std::move(prePh), preOpt))) {
+                std::fprintf(stderr, "FAIL: coalesce B prewarm submit failed\n");
+                { const std::lock_guard lock(gm); release = true; }
+                gcv.notify_all();
+                (void)compiler->Shutdown();
+                return false;
+            }
+            const auto preWaitBegin = std::chrono::steady_clock::now();
+            while (!preTryLoadRan.load(std::memory_order_acquire) ||
+                   lib->Telemetry().inFlightCoalescedCount == coalescedBefore) {
+                if (std::chrono::steady_clock::now() - preWaitBegin > std::chrono::seconds(5)) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            const uint64_t coalescedAfter = lib->Telemetry().inFlightCoalescedCount;
+            {
+                const std::lock_guard lock(gm);
+                release = true;
+            }
+            gcv.notify_all();
+            {
+                std::unique_lock lock(pubM);
+                if (!pubCv.wait_for(lock, std::chrono::seconds(5), [&] { return pubDone == 2; })) {
+                    lock.unlock();
+                    std::fprintf(stderr, "FAIL: coalesce B publish timed out\n");
+                    (void)compiler->Shutdown();
+                    return false;
+                }
+            }
+            if (!pubAllOk || compileCalls.load() != 1 ||
+                coalescedAfter != coalescedBefore + 1ull) {
+                std::fprintf(stderr,
+                    "FAIL: coalesce B violated (ok=%u compiles=%d coal=%llu->%llu)\n",
+                    pubAllOk ? 1u : 0u, compileCalls.load(),
+                    static_cast<unsigned long long>(coalescedBefore),
+                    static_cast<unsigned long long>(coalescedAfter));
+                (void)compiler->Shutdown();
+                return false;
+            }
+        }
+        if (FAILED(compiler->Shutdown())) {
+            std::fprintf(stderr, "FAIL: coalesce compiler Shutdown failed\n");
+            return false;
+        }
+    }
+
+    // 4. Verify historical warm_compute_psos.txt does not flood ScreenCritical queue
+    //    and LazyComputePsoHandle::Resolve(syncOnMiss=true) retries after a retryable cancel.
+    {
+        TempDirGuard tempDir;
+        std::array<uint8_t, 32> sha{};
+        sha[0] = 0x5Au;
+        sha[31] = 0xA5u;
+        const std::filesystem::path packPath = tempDir.path / L"minimal_compute.pcshp";
+        if (!WriteMinimalComputePack(packPath, sha)) {
+            std::fprintf(stderr, "FAIL: could not write minimal compute pack fixture\n");
+            return false;
+        }
+        {
+            std::ofstream warmOut(tempDir.path / L"warm_compute_psos.txt", std::ios::binary | std::ios::trunc);
+            warmOut << FormatSha256LowerHex(sha) << '\n';
+            if (!warmOut.good()) {
+                std::fprintf(stderr, "FAIL: could not write warm_compute_psos.txt fixture\n");
+                return false;
+            }
+        }
+        PackCache pack;
+        if (!pack.Open(packPath.c_str())) {
+            std::fprintf(stderr, "FAIL: could not open minimal compute pack fixture\n");
+            return false;
+        }
+        const PackIndexEntry* entry = pack.FindIndexEntry(Stage::Compute, sha);
+        if (!entry) {
+            std::fprintf(stderr, "FAIL: minimal compute entry lookup failed\n");
+            return false;
+        }
+        auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
+        if (FAILED(lib->Status()) || !lib->IsWarmCompute(sha)) {
+            std::fprintf(stderr, "FAIL: warm_compute_psos.txt not loaded by TranslatedPipelineLibrary\n");
+            return false;
+        }
+
+        // 4a. RegisterLazy on a warm compute entry must enqueue at Normal (screenQueueDepth == 0).
+        {
+            auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 1u);
+            std::mutex gm;
+            std::condition_variable gcv;
+            bool gateStarted = false;
+            bool releaseGate = false;
+            PsoBuildPhaseCallbacks gatePh{};
+            gatePh.prepare = [&](TranslatedPipelineLibrary*) -> HRESULT {
+                {
+                    const std::lock_guard lock(gm);
+                    gateStarted = true;
+                }
+                gcv.notify_all();
+                std::unique_lock lock(gm);
+                gcv.wait_for(lock, std::chrono::seconds(5), [&] { return releaseGate; });
+                return S_OK;
+            };
+            gatePh.tryLoad = [realPso](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& outPso,
+                                       bool&) -> HRESULT {
+                outPso = realPso;
+                return S_OK;
+            };
+            if (FAILED(compiler->SubmitPhased(L"C_warm_reg_gate", std::move(gatePh)))) {
+                std::fprintf(stderr, "FAIL: warm register gate submit failed\n");
+                (void)compiler->Shutdown();
+                return false;
+            }
+            {
+                std::unique_lock lock(gm);
+                if (!gcv.wait_for(lock, std::chrono::seconds(5), [&] { return gateStarted; })) {
+                    lock.unlock();
+                    std::fprintf(stderr, "FAIL: warm register gate did not start\n");
+                    (void)compiler->Shutdown();
+                    return false;
+                }
+            }
+
+            LazyComputePsoRegistry registry;
+            int dummyTitlePso = 0;
+            LazyComputeDescriptor desc{};
+            desc.entry = entry;
+            desc.device = device;
+            desc.pack = &pack;
+            desc.library = lib;
+            desc.compiler = compiler;
+            const bool regOk = registry.RegisterLazy(&dummyTitlePso, desc);
+            const PsoWorkerPoolTelemetry poolTel = compiler->WorkerPoolTelemetry();
+            {
+                const std::lock_guard lock(gm);
+                releaseGate = true;
+            }
+            gcv.notify_all();
+            registry.ClearForDevice(device);
+            (void)compiler->Shutdown();
+            if (!regOk || poolTel.screenQueueDepth != 0u || poolTel.cacheQueueDepth == 0u) {
+                std::fprintf(stderr,
+                    "FAIL: historical warm compute polluted ScreenCritical queue (reg=%u screen=%u cache=%u)\n",
+                    regOk ? 1u : 0u, poolTel.screenQueueDepth, poolTel.cacheQueueDepth);
+                return false;
+            }
+        }
+
+        // 4b. Retryable E_OUTOFMEMORY cancel during Resolve(syncOnMiss=true) must retry instead of returning S_FALSE.
+        {
+            auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 2u);
+            std::mutex gm;
+            std::condition_variable gcv;
+            bool oomJobStarted = false;
+            bool releaseOomJob = false;
+
+            // Next LazyComputePsoHandle gets jobId == 2 (jobId == 1 was allocated in 4a above).
+            const std::wstring expectedLazyKey = std::wstring(kLazyComputeJobKeyPrefix) + L"2";
+            PsoBuildPhaseCallbacks oomPh{};
+            oomPh.prepare = [&](TranslatedPipelineLibrary*) -> HRESULT {
+                {
+                    const std::lock_guard lock(gm);
+                    oomJobStarted = true;
+                }
+                gcv.notify_all();
+                std::unique_lock lock(gm);
+                gcv.wait_for(lock, std::chrono::seconds(5), [&] { return releaseOomJob; });
+                return E_OUTOFMEMORY;
+            };
+            oomPh.tryLoad = [](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) -> HRESULT {
+                return S_FALSE;
+            };
+            oomPh.compileAndStore = [](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&) -> HRESULT {
+                return E_OUTOFMEMORY;
+            };
+            PsoBuildExecutionOptions oomOpt{};
+            oomOpt.priority = PsoCompilePriority::BackgroundPrewarm;
+            if (FAILED(compiler->SubmitPhased(expectedLazyKey, std::move(oomPh), oomOpt))) {
+                std::fprintf(stderr, "FAIL: retryable cancel placeholder submit failed\n");
+                (void)compiler->Shutdown();
+                return false;
+            }
+            {
+                std::unique_lock lock(gm);
+                if (!gcv.wait_for(lock, std::chrono::seconds(5), [&] { return oomJobStarted; })) {
+                    lock.unlock();
+                    std::fprintf(stderr, "FAIL: retryable cancel placeholder did not start\n");
+                    (void)compiler->Shutdown();
+                    return false;
+                }
+            }
+
+            LazyComputeDescriptor desc{};
+            desc.entry = entry;
+            desc.device = device;
+            desc.pack = &pack;
+            desc.library = lib;
+            desc.compiler = compiler;
+            auto handle = std::make_shared<LazyComputePsoHandle>(desc);
+
+            const uint64_t coalBefore = lib->Telemetry().inFlightCoalescedCount;
+            const ComputePrewarmProgress progBefore = SnapshotComputePrewarmProgress();
+            HRESULT resolveHr = S_OK;
+            std::thread resolver([&] {
+                (void)handle->Resolve(/*syncOnMiss=*/true, nullptr, &resolveHr);
+            });
+
+            // Wait until handle->Resolve coalesces onto expectedLazyKey, then trigger E_OUTOFMEMORY cancel.
+            const auto coalWaitBegin = std::chrono::steady_clock::now();
+            while (lib->Telemetry().inFlightCoalescedCount == coalBefore) {
+                if (std::chrono::steady_clock::now() - coalWaitBegin > std::chrono::seconds(5)) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            {
+                const std::lock_guard lock(gm);
+                releaseOomJob = true;
+            }
+            gcv.notify_all();
+            resolver.join();
+            const ComputePrewarmProgress progAfter = SnapshotComputePrewarmProgress();
+            (void)compiler->Shutdown();
+            const uint64_t queuedDelta = progAfter.queued - progBefore.queued;
+            const uint64_t cancelledDelta = progAfter.cancelled - progBefore.cancelled;
+            if (resolveHr == S_FALSE || !FAILED(resolveHr) ||
+                cancelledDelta < 1ull || queuedDelta < 2ull) {
+                std::fprintf(stderr,
+                    "FAIL: Resolve(syncOnMiss=true) did not retry after retryable cancel (hr=0x%08lX queued+%llu cancel+%llu)\n",
+                    static_cast<unsigned long>(resolveHr),
+                    static_cast<unsigned long long>(queuedDelta),
+                    static_cast<unsigned long long>(cancelledDelta));
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -2044,6 +2816,7 @@ int main()
     ok = CheckGraphicsFourPhasePipeline(device.Get()) && ok;
     ok = CheckFingerprintAndKeyParity() && ok;
     ok = CheckPublishRetryAndPersistenceEdgeCases(device.Get(), csBytecode) && ok;
+    ok = CheckUrgentDemandCoalescingAndTelemetryParity(device.Get(), csBytecode) && ok;
     if (!ok) {
         return 1;
     }

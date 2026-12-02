@@ -347,6 +347,57 @@ static int TestUmaMemo(XMemVirtualAllocFn allocateXmem = nullptr)
         std::puts("FAIL: DEMO-PERF-01 ordinary SRV table memo");
         return 1;
     }
+    static_assert(OptComputeTableScan::kUmaPrefixTokenCapacity ==
+                  pc_compat::d3d12_internal::uma_refresh_detail::kMaxTableScanSlots);
+    std::array<Bridge::CpuMirrorToken, OptComputeTableScan::kUmaPrefixTokenCapacity> preScanned{};
+    constexpr UINT kMediumTableCount = 257u;
+    const OptComputeTableScan mediumScan = ScanOptComputeTableTokens(
+        tableBase, kMediumTableCount, false, preScanned);
+    if (!mediumScan.valid || mediumScan.prefixTokenCount != kMediumTableCount) {
+        std::puts("FAIL: DEMO-PERF-01 medium UMA token prefix scan");
+        return 1;
+    }
+    const auto refreshMediumPreScanned = [&]() {
+        return RefreshTranslatedTableUmaBuffers(
+            ctx1, &bridge, tableBase, kMediumTableCount,
+            std::span<const Bridge::CpuMirrorToken>(preScanned.data(), mediumScan.prefixTokenCount));
+    };
+    const auto beforeMediumPrefix = SnapshotUmaBufferRefreshStats();
+    const UINT mediumFirst = refreshMediumPreScanned();
+    const auto afterMediumScan = SnapshotUmaBufferRefreshStats();
+    const UINT mediumSecond = refreshMediumPreScanned();
+    const auto afterMediumMemo = SnapshotUmaBufferRefreshStats();
+    if (mediumFirst != 0u || mediumSecond != 0u ||
+        afterMediumScan.tableBufferSrvsSeen != beforeMediumPrefix.tableBufferSrvsSeen + 2u ||
+        afterMediumMemo.tableBufferSrvsSeen != afterMediumScan.tableBufferSrvsSeen ||
+        afterMediumMemo.tableMemoHits != afterMediumScan.tableMemoHits + 1u) {
+        std::puts("FAIL: DEMO-PERF-01 257-token pre-scan and UMA memo");
+        return 1;
+    }
+    const OptComputeTableScan fullScan = ScanOptComputeTableTokens(
+        tableBase, OptComputeTableScan::kUmaPrefixTokenCapacity, false, preScanned);
+    if (!fullScan.valid || fullScan.prefixTokenCount != preScanned.size()) {
+        std::puts("FAIL: DEMO-PERF-01 full UMA token prefix scan");
+        return 1;
+    }
+    const auto refreshPreScanned = [&]() {
+        return RefreshTranslatedTableUmaBuffers(
+            ctx1, &bridge, tableBase, OptComputeTableScan::kUmaPrefixTokenCapacity,
+            std::span<const Bridge::CpuMirrorToken>(preScanned.data(), fullScan.prefixTokenCount));
+    };
+    const auto beforePreScanned = SnapshotUmaBufferRefreshStats();
+    const UINT preScannedFirst = refreshPreScanned();
+    const auto afterPreScannedScan = SnapshotUmaBufferRefreshStats();
+    const UINT preScannedSecond = refreshPreScanned();
+    const auto afterPreScannedMemo = SnapshotUmaBufferRefreshStats();
+    if (preScannedFirst != 0u || preScannedSecond != 0u ||
+        afterPreScannedScan.tableBufferSrvsSeen != beforePreScanned.tableBufferSrvsSeen + 2u ||
+        afterPreScannedScan.tableMemoHits != beforePreScanned.tableMemoHits ||
+        afterPreScannedMemo.tableBufferSrvsSeen != afterPreScannedScan.tableBufferSrvsSeen ||
+        afterPreScannedMemo.tableMemoHits != afterPreScannedScan.tableMemoHits + 1u) {
+        std::puts("FAIL: DEMO-PERF-01 512-token pre-scan and UMA memo");
+        return 1;
+    }
 
     const UINT64 beforeRegister = registry->MutationEpoch();
     auto srcReg = registry->Register(titleVa, bytes, srcBuf.Get());
@@ -361,8 +412,8 @@ static int TestUmaMemo(XMemVirtualAllocFn allocateXmem = nullptr)
     memory[kCpuPageBytes / sizeof(uint32_t)] = kStatic;
     const UINT synced1 = refresh();
     const auto afterRegister = SnapshotUmaBufferRefreshStats();
-    if (synced1 != 1u || afterRegister.tableMemoHits != afterMemo.tableMemoHits ||
-        afterRegister.tableRefreshSpans != afterMemo.tableRefreshSpans + 1u) {
+    if (synced1 != 1u || afterRegister.tableMemoHits != afterPreScannedMemo.tableMemoHits ||
+        afterRegister.tableRefreshSpans != afterPreScannedMemo.tableRefreshSpans + 1u) {
         std::puts("FAIL: DEMO-PERF-01 registry mutation did not invalidate both SRV memos");
         return 1;
     }

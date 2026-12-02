@@ -1435,12 +1435,12 @@ void TranslatedPipelineLibrary::NoteLazyRegistered() noexcept
 
 void TranslatedPipelineLibrary::NoteLazyMaterialized(bool cacheHit, bool dedupHit) noexcept
 {
+    // 128-way dedup hits are already counted once at the authoritative point
+    // inside Impl::TryLoad(); do not double-count lazyDedupHitCount here.
+    (void)dedupHit;
     impl_->lazyMaterializedCount.fetch_add(1, std::memory_order_relaxed);
     if (cacheHit) {
         impl_->lazyCacheHitCount.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (dedupHit) {
-        impl_->lazyDedupHitCount.fetch_add(1, std::memory_order_relaxed);
     }
 }
 

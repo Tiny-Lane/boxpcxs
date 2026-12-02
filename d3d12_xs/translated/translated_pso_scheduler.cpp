@@ -735,7 +735,7 @@ struct AsyncPsoCompiler::Impl {
     using ColdCompileFn = std::function<HRESULT(Pipeline&)>;
     using PhasedCompletionFn = std::function<void(HRESULT, Pipeline, bool, bool)>;
     using Phase1RunnerFn = std::function<HRESULT(
-        TranslatedPipelineLibrary*, Pipeline&, bool&, bool&, ColdCompileFn&)>;
+        TranslatedPipelineLibrary*, Pipeline&, bool&, bool&, ColdCompileFn&, std::wstring&)>;
 
     enum class WorkerRole : uint8_t {
         CacheLoad = 0u,
@@ -771,6 +771,7 @@ struct AsyncPsoCompiler::Impl {
         bool inspectOnly = false;
         bool isScreenPass = false;
         bool heavyOrSlow = false;
+        bool urgentDemand = false;
         PsoCompilePriority priority = PsoCompilePriority::Normal;
         uint32_t activeWaiters = 0u;
         Clock::time_point enqueuedAt{};
@@ -976,17 +977,18 @@ struct AsyncPsoCompiler::Impl {
 
     [[nodiscard]] QueueId TargetQueueIdForJobLocked(const Job& job) const noexcept
     {
+        const bool hasUrgentWait = (job.activeWaiters > 0u) || job.urgentDemand;
         if (job.inPhase1) {
-            if (job.priority == PsoCompilePriority::High || job.isScreenPass) {
-                return job.activeWaiters > 0u ? QueueId::CacheHighWait : QueueId::CacheHigh;
+            if (job.priority == PsoCompilePriority::High || job.isScreenPass || job.urgentDemand) {
+                return hasUrgentWait ? QueueId::CacheHighWait : QueueId::CacheHigh;
             }
             if (job.priority == PsoCompilePriority::Normal) {
                 return job.activeWaiters > 0u ? QueueId::CacheNormalWait : QueueId::CacheNormal;
             }
             return QueueId::CacheBackground;
         }
-        if (job.priority == PsoCompilePriority::High || job.isScreenPass) {
-            return job.activeWaiters > 0u ? QueueId::ColdHighWait : QueueId::ColdHigh;
+        if (job.priority == PsoCompilePriority::High || job.isScreenPass || job.urgentDemand) {
+            return hasUrgentWait ? QueueId::ColdHighWait : QueueId::ColdHigh;
         }
         if (job.priority == PsoCompilePriority::Normal) {
             return job.activeWaiters > 0u ? QueueId::ColdNormalWait : QueueId::ColdNormal;
@@ -1013,10 +1015,17 @@ struct AsyncPsoCompiler::Impl {
 
     bool MoveQueuedJobLocked(Job& job, QueueId targetId, bool toFront) noexcept
     {
-        if (job.queueId == QueueId::None || job.queueId == targetId) {
+        if (job.queueId == QueueId::None) {
             return false;
         }
         auto& from = QueueForId(job.queueId);
+        if (job.queueId == targetId) {
+            if (!toFront || job.position == from.begin()) {
+                return false;
+            }
+            from.splice(from.begin(), from, job.position);
+            return true;
+        }
         auto& to = QueueForId(targetId);
         auto it = job.position;
         if (toFront) {
@@ -1210,7 +1219,10 @@ struct AsyncPsoCompiler::Impl {
             return j;
         };
 
-        if (auto j = popCold(coldHighWaitQueue, allowHeavyFg)) {
+        // Jobs in coldHighWaitQueue are actively awaited or urgently demanded
+        // by a draw/dispatch/indirect command; never let background/normal slow
+        // throttling bypass them in favor of background prewarm.
+        if (auto j = popFront(coldHighWaitQueue)) {
             ++activeColdWorkers;
             outCountedCold = true;
             if (j->heavyOrSlow) { ++activeColdHeavyWorkers; outCountedHeavy = true; }
@@ -1324,7 +1336,10 @@ struct AsyncPsoCompiler::Impl {
         std::vector<PhasedCompletionFn> pendingCompletions;
         {
             const std::lock_guard lock(mutex);
-            jobs.erase(job->key);
+            const auto it = jobs.find(job->key);
+            if (it != jobs.end() && it->second == job) {
+                jobs.erase(it);
+            }
             pendingCompletions.swap(job->completions);
         }
         for (const auto& completion : pendingCompletions) {
@@ -1402,7 +1417,7 @@ struct AsyncPsoCompiler::Impl {
             const int basePrio = job->executingBasePriority.load(std::memory_order_relaxed);
             const bool hasActiveWaiter = [&]() {
                 const std::lock_guard lock(mutex);
-                return job->activeWaiters > 0u;
+                return job->activeWaiters > 0u || job->urgentDemand;
             }();
             SetThreadPriority(GetCurrentThread(),
                               hasActiveWaiter ? THREAD_PRIORITY_NORMAL : basePrio);
@@ -1412,9 +1427,11 @@ struct AsyncPsoCompiler::Impl {
                 bool fromCache = false;
                 bool fromDedup = false;
                 ColdCompileFn coldCompile;
+                std::wstring resolvedColdKey;
                 HRESULT phase1Hr = E_FAIL;
                 try {
-                    phase1Hr = job->phase1(library.get(), pso, fromCache, fromDedup, coldCompile);
+                    phase1Hr = job->phase1(
+                        library.get(), pso, fromCache, fromDedup, coldCompile, resolvedColdKey);
                 } catch (const std::bad_alloc&) {
                     phase1Hr = E_OUTOFMEMORY;
                 } catch (...) {
@@ -1426,6 +1443,9 @@ struct AsyncPsoCompiler::Impl {
                 if (phase1Hr == S_FALSE && coldCompile) {
                     // Genuine cache miss: transition seamlessly into Phase 2 Cold-Compile lane.
                     bool transitionCancelled = false;
+                    bool coalescedToExisting = false;
+                    bool notifyPromotedExisting = false;
+                    std::shared_ptr<Job> promotedRunningExisting;
                     {
                         const std::lock_guard lock(mutex);
                         job->phase1 = nullptr;
@@ -1434,14 +1454,82 @@ struct AsyncPsoCompiler::Impl {
                         if (stopping && job->priority == PsoCompilePriority::BackgroundPrewarm) {
                             transitionCancelled = true;
                         } else {
-                            const QueueId nextQ = TargetQueueIdForJobLocked(*job);
-                            EnqueueJobLocked(job, nextQ, /*toFront=*/false);
+                            if (!resolvedColdKey.empty() &&
+                                resolvedColdKey.find(L'\0') == std::wstring::npos &&
+                                resolvedColdKey != job->key) {
+                                const auto existingIt = jobs.find(resolvedColdKey);
+                                if (existingIt != jobs.end() && existingIt->second &&
+                                    existingIt->second != job) {
+                                    // Coalesce onto the already in-flight canonical job instead of
+                                    // running a duplicate native PSO compile.
+                                    auto existing = existingIt->second;
+                                    const auto selfIt = jobs.find(job->key);
+                                    if (selfIt != jobs.end() && selfIt->second == job) {
+                                        jobs.erase(selfIt);
+                                    }
+                                    job->compile = nullptr;
+                                    if (job->priority > existing->priority) {
+                                        existing->priority = job->priority;
+                                    }
+                                    if (job->isScreenPass) {
+                                        existing->isScreenPass = true;
+                                    }
+                                    if (job->urgentDemand || job->activeWaiters > 0u) {
+                                        existing->urgentDemand = true;
+                                    }
+                                    const bool promoteUrgent =
+                                        existing->urgentDemand || existing->priority == PsoCompilePriority::High;
+                                    if (existing->queueId != QueueId::None) {
+                                        const QueueId desired = TargetQueueIdForJobLocked(*existing);
+                                        if (static_cast<uint8_t>(desired) > static_cast<uint8_t>(existing->queueId) ||
+                                            (promoteUrgent &&
+                                             static_cast<uint8_t>(desired) >= static_cast<uint8_t>(existing->queueId))) {
+                                            notifyPromotedExisting =
+                                                MoveQueuedJobLocked(*existing, desired, promoteUrgent);
+                                        }
+                                    } else if (job->urgentDemand || job->priority == PsoCompilePriority::High) {
+                                        promotedRunningExisting = existing;
+                                    }
+                                    existing->completions.push_back(
+                                        [this, coalescedJob = job](
+                                            HRESULT hr, Pipeline built, bool hitCache, bool hitDedup) {
+                                            FinishJob(coalescedJob, hr, std::move(built), hitCache, hitDedup);
+                                        });
+                                    coalescedToExisting = true;
+                                    if (library) {
+                                        library->RecordInFlightCoalesced();
+                                    }
+                                } else {
+                                    // Rekey in place using node extraction so subsequent foreground
+                                    // demands for resolvedColdKey coalesce and promote this job.
+                                    std::wstring newMapKey = resolvedColdKey;
+                                    auto node = jobs.extract(job->key);
+                                    job->key = std::move(resolvedColdKey);
+                                    if (node) {
+                                        node.key() = std::move(newMapKey);
+                                        jobs.insert(std::move(node));
+                                    } else {
+                                        jobs.emplace(job->key, job);
+                                    }
+                                }
+                            }
+                            if (!coalescedToExisting) {
+                                const QueueId nextQ = TargetQueueIdForJobLocked(*job);
+                                EnqueueJobLocked(job, nextQ, /*toFront=*/job->urgentDemand);
+                            }
                         }
                     }
                     if (transitionCancelled) {
                         FinishJob(job, HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS), nullptr, false, false);
-                    } else {
+                    } else if (!coalescedToExisting) {
                         workChanged.notify_all();
+                    } else {
+                        if (notifyPromotedExisting) {
+                            workChanged.notify_all();
+                        }
+                        if (promotedRunningExisting) {
+                            BoostJobWorkerIfRunning(*promotedRunningExisting, true);
+                        }
                     }
                 } else if (phase1Hr == S_FALSE && !coldCompile && job->inspectOnly) {
                     FinishJob(job, S_FALSE, nullptr, false, false);
@@ -1534,7 +1622,7 @@ struct AsyncPsoCompiler::Impl {
                     if (job->activeWaiters > 0u) {
                         --job->activeWaiters;
                     }
-                    if (job->activeWaiters == 0u) {
+                    if (job->activeWaiters == 0u && !job->urgentDemand) {
                         shouldLower = !finished;
                         if (!finished && job->queueId != QueueId::None) {
                             const QueueId demoted = owner.TargetQueueIdForJobLocked(*job);
@@ -1618,12 +1706,14 @@ struct AsyncPsoCompiler::Impl {
     {
         const bool wantWait =
             (options.waitTimeoutMs > 0u && options.priority != PsoCompilePriority::BackgroundPrewarm);
-        const bool isHigh = (options.priority == PsoCompilePriority::High) || options.isScreenPass;
+        const bool isUrgent = options.isUrgentDemand;
+        const bool isHigh = (options.priority == PsoCompilePriority::High) || options.isScreenPass || isUrgent;
         std::shared_ptr<OnceCompletion> once = wantWait
             ? std::make_shared<OnceCompletion>(std::move(completion))
             : nullptr;
 
         std::shared_ptr<Job> job;
+        std::shared_ptr<Job> boostRunningJob;
         bool notifyAll = false;
         {
             const std::lock_guard lock(mutex);
@@ -1650,14 +1740,21 @@ struct AsyncPsoCompiler::Impl {
                 if (isHigh) {
                     job->isScreenPass = true;
                 }
+                if (isUrgent) {
+                    job->urgentDemand = true;
+                }
                 if (wantWait) {
                     ++job->activeWaiters;
                 }
                 if (job->queueId != QueueId::None) {
                     const QueueId desired = TargetQueueIdForJobLocked(*job);
-                    if (static_cast<uint8_t>(desired) > static_cast<uint8_t>(job->queueId)) {
-                        notifyAll = MoveQueuedJobLocked(*job, desired, isHigh);
+                    if (static_cast<uint8_t>(desired) > static_cast<uint8_t>(job->queueId) ||
+                        ((isHigh || isUrgent) &&
+                         static_cast<uint8_t>(desired) >= static_cast<uint8_t>(job->queueId))) {
+                        notifyAll = MoveQueuedJobLocked(*job, desired, isHigh || isUrgent);
                     }
+                } else if (!wantWait && (isUrgent || isHigh)) {
+                    boostRunningJob = job;
                 }
             } else {
                 job = std::make_shared<Job>();
@@ -1668,6 +1765,7 @@ struct AsyncPsoCompiler::Impl {
                 job->priority = options.priority;
                 job->isScreenPass = isHigh;
                 job->heavyOrSlow = options.isHeavyOrSlow;
+                job->urgentDemand = isUrgent;
                 job->activeWaiters = wantWait ? 1u : 0u;
                 if (once) {
                     job->completions.push_back(
@@ -1680,7 +1778,7 @@ struct AsyncPsoCompiler::Impl {
                 const auto entry = jobs.emplace(job->key, job).first;
                 try {
                     const QueueId qId = TargetQueueIdForJobLocked(*job);
-                    EnqueueJobLocked(job, qId, /*toFront=*/false);
+                    EnqueueJobLocked(job, qId, /*toFront=*/isUrgent);
                 } catch (...) {
                     jobs.erase(entry);
                     throw;
@@ -1690,6 +1788,9 @@ struct AsyncPsoCompiler::Impl {
         }
         if (notifyAll) {
             workChanged.notify_all();
+        }
+        if (boostRunningJob) {
+            BoostJobWorkerIfRunning(*boostRunningJob, true);
         }
         if (wantWait) {
             HRESULT waitHr = E_FAIL;
@@ -1906,9 +2007,11 @@ struct AsyncPsoCompiler::Impl {
                 Pipeline& outPso,
                 bool& outFromCache,
                 bool& outFromDedup,
-                ColdCompileFn& outColdCompile) -> HRESULT {
+                ColdCompileFn& outColdCompile,
+                std::wstring& outResolvedColdKey) -> HRESULT {
             outFromCache = false;
             outFromDedup = false;
+            outResolvedColdKey.clear();
             if (sharedPhases->prepare) {
                 const auto prepStart = Clock::now();
                 const HRESULT prepHr = sharedPhases->prepare(activeLib);
@@ -1937,6 +2040,9 @@ struct AsyncPsoCompiler::Impl {
             }
             if (!sharedPhases->compileAndStore) {
                 return E_INVALIDARG;
+            }
+            if (sharedPhases->resolveColdKey) {
+                outResolvedColdKey = sharedPhases->resolveColdKey();
             }
             outColdCompile =
                 [sharedPhases, activeLib](Pipeline& coldOutPso) -> HRESULT {
@@ -1980,15 +2086,18 @@ struct AsyncPsoCompiler::Impl {
             if (minPriority > job.priority) {
                 job.priority = minPriority;
             }
-            if (minPriority == PsoCompilePriority::High) {
+            const bool urgent = (minPriority == PsoCompilePriority::High);
+            if (urgent) {
                 job.isScreenPass = true;
+                job.urgentDemand = true;
             }
             if (job.queueId != QueueId::None) {
                 const QueueId desired = TargetQueueIdForJobLocked(job);
-                if (static_cast<uint8_t>(desired) > static_cast<uint8_t>(job.queueId)) {
-                    moved = MoveQueuedJobLocked(job, desired, minPriority == PsoCompilePriority::High);
+                if (static_cast<uint8_t>(desired) > static_cast<uint8_t>(job.queueId) ||
+                    (urgent && static_cast<uint8_t>(desired) >= static_cast<uint8_t>(job.queueId))) {
+                    moved = MoveQueuedJobLocked(job, desired, urgent);
                 }
-            } else if (minPriority == PsoCompilePriority::High) {
+            } else if (urgent) {
                 runningJob = it->second;
             }
         }
@@ -2448,13 +2557,16 @@ struct LazyComputePsoHandle::Impl {
         return changed;
     }
 
-    void CancelInFlight() noexcept
+    void CancelInFlight(HRESULT cancelHr = S_FALSE) noexcept
     {
         {
             const std::lock_guard lock(entryMutex);
             if (inFlight.exchange(false, std::memory_order_acq_rel)) {
                 g_computeCancelled.fetch_add(1u, std::memory_order_relaxed);
                 g_computeOutstanding.fetch_sub(1u, std::memory_order_release);
+            }
+            if (FAILED(cancelHr) && !materialized.load(std::memory_order_relaxed) && !permanentlyFailed) {
+                lastHr = cancelHr;
             }
             inFlightKey.clear();
         }
@@ -2478,7 +2590,7 @@ struct LazyComputePsoHandle::Impl {
         // Memory pressure / OOM or shutdown cancels in-flight so a future
         // demand can retry once memory recovers (never permanently poisons).
         if (IsRetryablePsoCompileFailure(hr)) {
-            CancelInFlight();
+            CancelInFlight(hr);
             return nullptr;
         }
         if (SUCCEEDED(hr) && built) {
@@ -2792,6 +2904,7 @@ try
     execOpts.priority = priority;
     execOpts.isScreenPass = (priority == PsoCompilePriority::High);
     execOpts.isHeavyOrSlow = isSlowOrHeavyCold;
+    execOpts.isUrgentDemand = (priority == PsoCompilePriority::High);
     std::wstring submitKey(jobKey);
     const HRESULT subHr = compilerKeep->SubmitPhased(
         std::move(submitKey), std::move(phases), execOpts);
@@ -2929,20 +3042,41 @@ try
     }
 
     const auto priority = syncOnMiss ? PsoCompilePriority::High : PsoCompilePriority::Normal;
-    const HRESULT hr = EnqueueCompile(priority);
-    if (FAILED(hr)) {
-        if (outHr) *outHr = hr;
-        return nullptr;
-    }
+    const int maxAttempts = syncOnMiss ? 2 : 1;
+    HRESULT finalHr = S_FALSE;
+    for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+        const HRESULT hr = EnqueueCompile(priority);
+        if (FAILED(hr)) {
+            if (outHr) *outHr = hr;
+            return nullptr;
+        }
 
-    std::shared_ptr<AsyncPsoCompiler> compiler;
-    std::wstring key;
+        std::shared_ptr<AsyncPsoCompiler> compiler;
+        std::wstring key;
+        {
+            const std::lock_guard lock(impl_->entryMutex);
+            compiler = impl_->desc.compiler;
+            key = impl_->inFlightKey;
+        }
+        HRESULT waitHr = S_FALSE;
+        auto ready = impl_->WaitForInFlight(syncOnMiss, compiler, key, outJustMaterialized, &waitHr);
+        if (ready || !syncOnMiss || waitHr != S_FALSE) {
+            if (outHr) *outHr = ready ? S_OK : waitHr;
+            return ready;
+        }
+        // A retryable cancellation (for example E_OUTOFMEMORY on an earlier
+        // background attempt) landed between EnqueueCompile and WaitForInFlight.
+        // Re-enqueue once while neither materialized nor permanently failed.
+        finalHr = waitHr;
+    }
     {
         const std::lock_guard lock(impl_->entryMutex);
-        compiler = impl_->desc.compiler;
-        key = impl_->inFlightKey;
+        if (FAILED(impl_->lastHr)) {
+            finalHr = impl_->lastHr;
+        }
     }
-    return impl_->WaitForInFlight(syncOnMiss, compiler, key, outJustMaterialized, outHr);
+    if (outHr) *outHr = finalHr;
+    return nullptr;
 }
 catch (const std::bad_alloc&) {
     if (outHr) *outHr = E_OUTOFMEMORY;
@@ -3255,7 +3389,10 @@ try
     }
     if (createdNewHandle && PrewarmComputePsoEnabled()) {
         if (warm) {
-            handle->PromotePrewarmOnBind(PsoCompilePriority::High);
+            // Keep historical compute prewarm at Normal priority (matching
+            // StartKnownComputePrewarm) so boot/loading shaders do not flood
+            // the High/ScreenCritical queue ahead of demanded draws/indirects.
+            handle->PromotePrewarmOnBind(PsoCompilePriority::Normal);
         } else {
             (void)handle->EnqueueBackgroundPrewarm();
         }

@@ -295,6 +295,33 @@ ALL TESTS PASSED: Xbox ABI and host entry verified with 0 leaks
 
 `cecb26b`（heap epoch、slot claim、预扫描）；`d64d9bc`（PSV0 分类、Indirect batch）；`a2a8c23`（容量回收、VA 失效）；`003d1d0`（UAV 分类与 Alias epoch）；`52a37ef`（废弃 helper、只写字段）；`86ff7ff`（ARENA-02 active page unmap）；`645203c`（UMA-01）；`eecc5fb`（AMB-01）；`0fa9eaa`（UMA-03）；`1046084`（DESC-02）；`a70ce35`（DESC-03）；`8fef62e`（AMB-02）；`d6f5b37`（DEMO-UMA-01/02）；`4ceb4df`（DEMO-PERF-01）；`292ce6e`（UAV-01）；`bfe553b`（DEMO-DEVICE-01）；`11be663`（DEMO-CLEAR-01）；`1457ecb`（DEMO-LIST-01）；以及本轮 `LAZY-BINDLESS-01` + Descriptor 失效粒度收敛 + 表扫描 `ListRefreshMemo` 修复。
 
+## 2026-12-02 16:20 UMA 表扫描复用与 Demo 基线
+
+### Compute/Graphics UMA 预扫描范围
+
+`ScanOptComputeTableTokens` 已扫描整个 Compute/Graphics descriptor table，但两条调用链仅保留前 256 个 Token；UMA buffer refresh 对非 bindless 表的扫描窗口可达 512，因此 table count 为 257–512 时又从原地址读取后半段。将两条路径的预扫描容量统一到现有 512 槽扫描上限，UMA refresh 继续复用既有预扫描 token 与 memo，不新增缓存层。
+
+`test_binding_uma_coherency.cpp` 增加 257 和 512-token 预扫描刷新回归，验证跨越旧 256-token 窗口与现有 512-token 最大窗口时，上层扫描结果可独立驱动刷新、普通 SRV 表二次 refresh 命中 memo，并在 Registry epoch 变化后重新同步 UMA 数据。
+
+`build_all.ps1 -Modules d3d12_xs -Jobs 16 -Deploy` 全套 12 项测试通过，新增测试使用完整 512-token prefix。此窗口复用优化尚无独立 A/B 时间数据，以下 Demo workload 不据此宣称帧时间改善。
+
+### 相同配置 Demo 性能记录
+
+2026-12-02 使用 `boxpcxs-runner`、Performance、XSS、同一 shader pack、60 帧/4 dispatch 串行运行 PC、Xbox cold、PSO prewarm、Xbox warm。六种模式所有 GPU check 均为 0 错误，结构化结果、图像及 prewarm 均通过。结果目录分别为 `20261202-161841-510`（standard）、`20261202-161847-827`（uma-tiled）、`20261202-161854-472`（uma-descriptor-churn）、`20261202-161922-912`（async-compute）、`20261202-161931-071`（uma-indirect-batch）和 `20261202-161937-818`（uma-heavy-stress）。
+
+| Mode | PC median ms | Xbox cold ms | Xbox warm ms | Xbox warm P95 ms | Fence wait ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| standard | 0.433 | 0.812 | 0.797 | 0.976 | 0.659 |
+| uma-tiled | 0.420 | 0.854 | 0.792 | 0.968 | 0.648 |
+| uma-descriptor-churn | 0.477 | 1.241 | 1.201 | 1.469 | 0.740 |
+| async-compute | 0.450 | 15.776 | 15.865 | 16.243 | 15.460 |
+| uma-indirect-batch | 0.671 | 1.470 | 1.367 | 1.605 | 0.919 |
+| uma-heavy-stress | 1.134 | 15.474 | 15.682 | 16.179 | 12.843 |
+
+Heavy workload was unchanged at 136,080 descriptor copies, 19,260 draws, 1,920 indirect commands, 60 cross-queue handoffs and 180 alias passes. Async-compute averaged 0.072 ms per queue handoff with 15.460 ms fence wait; UMA heavy stress averaged 0.084 ms handoff with 12.843 ms fence wait. The measured wait is dominated by producer completion, not CPU queue handoff duration.
+
+GTA VI telemetry still records `tblUma=27.823s`, `matDirty=14.579s`, `slotMem=2.590s`, `udResolve=7.431s`, `graphics_prewarm ready=37/3827, failed=3790`, and `indSkip=1039 (cPso=266,gPend=773)`. These title measurements predate the 512-token-prefix DLL and remain the next optimization priorities.
+
 ## 2026-12-02 五仓运行框架拆分与 INDIRECT-CONST-01 根修
 
 ### INDIRECT-CONST-01 — 合法 `CONSTANT + DISPATCH` 间接命令签名被拒绝
@@ -307,8 +334,14 @@ ALL TESTS PASSED: Xbox ABI and host entry verified with 0 leaks
   - `core/translated_gfx/translated_gfx_indirect.cpp`：放行连续 `CONSTANT + DISPATCH`，新增 `ResolveTranslatedComputeIndirectCommandSignature` 经 `plan.cs.userData` 重映射到原生 `desktopUserDataParamIndex` 并缓存原生 `ID3D12CommandSignature`（持有 `ComPtr<ID3D12RootSignature>` 防 ABA 复用）。
   - `core/binding/cmdlist_binding_internal.h` / `core/d3d12_xs_cmdlist_binding.cpp`：`ExecuteIndirect` 修改根常量后主动失效 `lastUdParam`/`lastUdCount` 与 `bindSame`。
 - **验收**：`test_indirect_payload.cpp` 新增 Regression 5（`kFlagPreservePrefix` 单次 `Record` 与 `OpenLiveBatch` 含计数截断、wide-X 回退、乘积溢出的 GPU 读回一致性校验），全套 `d3d12_xs` 常规单测零警告通过；经 `boxpcxs-runner/run.ps1 -Manifest xbox-voxel-demo-runner/runner-manifest.json -Profile Performance` 实测 8 个核心/压测模式双端全过、7 项 GPU 检查全 0 错误（`indirect-batch` / `uma-indirect-batch` 均 `indirect_errors=0`，`heavy-stress` / `uma-heavy-stress` 均 0 错误）。
-- **验收**：`test_indirect_payload.cpp` 新增 Regression 5（`kFlagPreservePrefix` 单次 `Record` 与 `OpenLiveBatch` 含计数截断、wide-X 回退、乘积溢出的 GPU 读回一致性校验），全套 `d3d12_xs` 常规单测零警告通过；经 `boxpcxs-runner/run.ps1 -Manifest xbox-voxel-demo-runner/runner-manifest.json -Profile Performance` 实测 8 个核心/压测模式双端全过、7 项 GPU 检查全 0 错误（`indirect-batch` / `uma-indirect-batch` 均 `indirect_errors=0`，`heavy-stress` / `uma-heavy-stress` 均 0 错误）。
 
 ### 五仓拆分后的原游戏 150s 真机验收
 
 - 通过全新迁移的 `boxpcxs-runner/run.ps1 -Action test -ConsoleProfile XSS -UpscalerMode Off -Preset raw_views_candidate -NativeHost -Duration 150`（`verify_runner_migration_verify`）跑满 150s：`exit_code=0`、`crashed=False`、`gpu_device_failure=null`、`cmdlist_close_fail=0`、`execFailed=0`、`TR_SKIP: all 0`、`resOom=0`；进入 `3d_extended_flow`（20 帧 3D、`presented=19`、`med=220.69 ms`、17 张非纯色截图核验正常），`asyncDetile=1,248/1,248`、`asyncCopy=3,026/3,026`、`TR_IND indDisp=1,595 / indMesh=5,086`、`TR_CLAMP open=4,029 / add=2,011 / csOpen=57 / csAdd=402`、`VRAM PEAK=3,949.5/7,180.0 MB`、`reclaims=0`，退出后驱动器映射自动清理无残留。
+
+## 2026-12-02 Queue Fence 与 Graphics PSO 收尾
+
+- 异步队列以原生 Fence 事件唤醒替换 1 ms 定时轮询，描述符压力 drain 同样等待最早可推进 Fence；事件注册失败时保留有界轮询，held submission 仍等依赖满足后才执行。常规测试中真实 Compute-to-Direct Fence handoff 12 轮平均 1.985 ms、最大 8.215 ms，descriptor pressure drain 5 轮平均 0.862 ms、最大 0.897 ms，两项均完成 GPU Copy 读回校验。
+- Graphics PSO 的 `failed=3790` 源于 `raw_views_candidate` Shader Pack 与旧默认 PSO cache directory 错配。候选 pack 中 3,054 条历史记录对应的 shader 不存在，另有 716 条以上因 `hostPipelineIdentity` 与当前 pack ABI 不匹配被拒；Native PSO 创建失败遥测为 0。Runner 增加通用 preset `pso_cache_dir`，启动与离线预编译共用同一 preset 路径，ViceBox 的候选 preset 已指向候选 pack 所在目录。
+- Scheduler 将冷构建 synthetic prewarm key 迁移到规范 cache key，并合并已存在的 demand job；活跃前台需求可提权至等待队列。Graphics prewarm 将过期记录计入独立 `stale` 字段，日志已输出该字段，避免与 Native 创建失败混计。
+- `pwsh -NoProfile -File build_all.ps1 -Modules d3d12_xs -Jobs 16 -Deploy` 零警告通过，12 项测试全通过。`boxpcxs-runner` 19 项 Python 测试、PowerShell 语法解析及 Manifest JSON 解析通过。Queue 修复后的 Demo 工作负载及 PSO 热缓存目录尚待按本轮扩展后的 Demo workload 复测。

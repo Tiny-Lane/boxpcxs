@@ -10,6 +10,7 @@
 #include <atomic>
 #include <bit>
 #include <cstdio>
+#include <cstring>
 #include <thread>
 
 using Microsoft::WRL::ComPtr;
@@ -455,6 +456,294 @@ static bool TestFenceWaitRecovery(ID3D12Device* device)
     return ok && done->GetCompletedValue() == 2 && device->GetDeviceRemovedReason() == S_OK;
 }
 
+static double TicksToMs(LARGE_INTEGER start, LARGE_INTEGER end, LARGE_INTEGER freq) noexcept
+{
+    if (freq.QuadPart <= 0 || end.QuadPart <= start.QuadPart) return 0.0;
+    return static_cast<double>(end.QuadPart - start.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+}
+
+static void SpinMicroseconds(double us, LARGE_INTEGER freq) noexcept
+{
+    if (freq.QuadPart <= 0 || us <= 0.0) return;
+    LARGE_INTEGER t0{}, now{};
+    QueryPerformanceCounter(&t0);
+    const LONGLONG targetTicks = static_cast<LONGLONG>(us * static_cast<double>(freq.QuadPart) / 1000000.0);
+    do {
+        YieldProcessor();
+        QueryPerformanceCounter(&now);
+    } while (now.QuadPart - t0.QuadPart < targetTicks);
+}
+
+// Regression for 15.6ms frame-time lock under cross-queue title fence Wait:
+// Direct queue waits on a Compute queue title fence (entering HeldQueueHub),
+// records a real GPU CopyBufferRegion, and signals a completion fence.
+// Event-driven SetEventOnCompletion must wake the held queue without waiting
+// for the next 15.625ms Windows system timer tick.
+static bool TestHeldTitleFenceEventDrivenHandoff(ID3D12Device* desktop)
+{
+    SetEnvironmentVariableW(L"PC_COMPAT_D3D12_ASYNC_SUBMIT", L"0");
+    const HMODULE dll = LoadLibraryW(L"d3d12_xs.dll");
+    const auto createDevice = dll ? std::bit_cast<PFN_D3D12_XBOX_CREATE_DEVICE>(
+        GetProcAddress(dll, "D3D12XboxCreateDevice")) : nullptr;
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = D3D12XBOX_SCARLETT_CREATE_VERSION;
+    params.GraphicsCommandQueueRingSizeBytes = 1024u * 1024u;
+    ComPtr<IUnknown> device;
+    if (!createDevice || FAILED(createDevice(nullptr, &params, __uuidof(ID3D12Device11),
+        reinterpret_cast<void**>(device.GetAddressOf())))) return false;
+    const auto* vt = *reinterpret_cast<const FARPROC* const*>(device.Get());
+    using CreateQueueX = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandQueueDesc*, REFIID, void**);
+    using CreateDirectQueue = HRESULT (STDMETHODCALLTYPE*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
+    using CreateAlloc = HRESULT (STDMETHODCALLTYPE*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**);
+    using CreateListX = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandListDesc*,
+        ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
+    using CreateCommitted = HRESULT (STDMETHODCALLTYPE*)(void*, const D3D12_HEAP_PROPERTIES*,
+        D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES,
+        const D3D12_CLEAR_VALUE*, REFIID, void**);
+    using CreateFenceFn = HRESULT (STDMETHODCALLTYPE*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**);
+    using CloseFn = HRESULT (STDMETHODCALLTYPE*)(void*);
+    using ResetFn = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12CommandAllocator*, ID3D12PipelineState*, UINT);
+    using CopyBufFn = void (STDMETHODCALLTYPE*)(void*, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64, UINT64);
+    using ExecuteFn = void (STDMETHODCALLTYPE*)(void*, UINT, void* const*, UINT64, UINT);
+    using FenceOpFn = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64);
+
+    ComPtr<IUnknown> directQueue, computeQueue, directList;
+    ComPtr<ID3D12CommandAllocator> directAlloc;
+    ComPtr<ID3D12Resource> uploadBuf, readbackBuf;
+    ComPtr<ID3D12Fence> computeFence, frameFence;
+    const D3D12_COMMAND_QUEUE_DESC directDesc{};
+    const ScarlettCommandQueueDesc computeDesc{D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        D3D12_COMMAND_QUEUE_FLAG_NONE, 3, 0};
+    const ScarlettCommandListDesc listDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 6u, 1u, 0u};
+    if (FAILED(std::bit_cast<CreateDirectQueue>(vt[0x40 / sizeof(FARPROC)])(device.Get(), &directDesc,
+            __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(directQueue.GetAddressOf()))) ||
+        FAILED(std::bit_cast<CreateQueueX>(vt[0x180 / sizeof(FARPROC)])(device.Get(), &computeDesc,
+            __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(computeQueue.GetAddressOf()))) ||
+        FAILED(std::bit_cast<CreateAlloc>(vt[0x48 / sizeof(FARPROC)])(device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT,
+            IID_PPV_ARGS(directAlloc.GetAddressOf()))) ||
+        FAILED(std::bit_cast<CreateListX>(vt[0x248 / sizeof(FARPROC)])(device.Get(), &listDesc,
+            directAlloc.Get(), nullptr, __uuidof(ID3D12GraphicsCommandList),
+            reinterpret_cast<void**>(directList.GetAddressOf()))) ||
+        FAILED(std::bit_cast<CreateFenceFn>(vt[0x120 / sizeof(FARPROC)])(device.Get(), 0ull, D3D12_FENCE_FLAG_NONE,
+            IID_PPV_ARGS(computeFence.GetAddressOf()))) ||
+        FAILED(std::bit_cast<CreateFenceFn>(vt[0x120 / sizeof(FARPROC)])(device.Get(), 0ull, D3D12_FENCE_FLAG_NONE,
+            IID_PPV_ARGS(frameFence.GetAddressOf())))) return false;
+
+    D3D12_RESOURCE_DESC bufDesc{};
+    bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bufDesc.Width = 256u;
+    bufDesc.Height = 1u;
+    bufDesc.DepthOrArraySize = 1u;
+    bufDesc.MipLevels = 1u;
+    bufDesc.SampleDesc.Count = 1u;
+    bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const D3D12_HEAP_PROPERTIES uploadHeap{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_HEAP_PROPERTIES readbackHeap{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    if (FAILED(std::bit_cast<CreateCommitted>(vt[0xD8 / sizeof(FARPROC)])(device.Get(), &uploadHeap,
+            D3D12_HEAP_FLAG_NONE, &bufDesc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+            IID_PPV_ARGS(uploadBuf.GetAddressOf()))) ||
+        FAILED(std::bit_cast<CreateCommitted>(vt[0xD8 / sizeof(FARPROC)])(device.Get(), &readbackHeap,
+            D3D12_HEAP_FLAG_NONE, &bufDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+            IID_PPV_ARGS(readbackBuf.GetAddressOf())))) return false;
+
+    const auto* dt = *reinterpret_cast<const FARPROC* const*>(directQueue.Get());
+    const auto* ct = *reinterpret_cast<const FARPROC* const*>(computeQueue.Get());
+    const auto* dl = *reinterpret_cast<const FARPROC* const*>(directList.Get());
+    if (FAILED(std::bit_cast<CloseFn>(dl[0x48 / sizeof(FARPROC)])(directList.Get()))) return false;
+
+    HANDLE doneEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!doneEvent) return false;
+
+    LARGE_INTEGER freq{};
+    QueryPerformanceFrequency(&freq);
+    constexpr UINT64 kWarmupRounds = 1u;
+    constexpr UINT64 kMeasuredRounds = 12u;
+    double totalMs = 0.0;
+    double maxMs = 0.0;
+    bool ok = true;
+    for (UINT64 round = 1u; round <= kWarmupRounds + kMeasuredRounds && ok; ++round) {
+        const UINT64 payload = 0x51C0000000000000ull ^ (round * 0x9E3779B97F4A7C15ull);
+        void* mappedUpload = nullptr;
+        D3D12_RANGE zeroRange{0u, 0u};
+        if (FAILED(uploadBuf->Map(0u, &zeroRange, &mappedUpload)) || !mappedUpload) {
+            ok = false;
+            break;
+        }
+        std::memcpy(mappedUpload, &payload, sizeof(payload));
+        uploadBuf->Unmap(0u, nullptr);
+
+        if (FAILED(directAlloc->Reset()) ||
+            FAILED(std::bit_cast<ResetFn>(dl[0x458 / sizeof(FARPROC)])(
+                directList.Get(), directAlloc.Get(), nullptr, 0u))) {
+            ok = false;
+            break;
+        }
+        std::bit_cast<CopyBufFn>(dl[0x78 / sizeof(FARPROC)])(
+            directList.Get(), readbackBuf.Get(), 0ull, uploadBuf.Get(), 0ull, sizeof(payload));
+        if (FAILED(std::bit_cast<CloseFn>(dl[0x48 / sizeof(FARPROC)])(directList.Get()))) {
+            ok = false;
+            break;
+        }
+
+        // Queue Wait -> Exec -> Signal on Direct while computeFence has not reached round yet.
+        void* listArg[]{directList.Get()};
+        ok &= SUCCEEDED(std::bit_cast<FenceOpFn>(dt[0x88 / sizeof(FARPROC)])(
+            directQueue.Get(), computeFence.Get(), round));
+        std::bit_cast<ExecuteFn>(dt[0x118 / sizeof(FARPROC)])(directQueue.Get(), 1u, listArg, round, 0u);
+        ok &= SUCCEEDED(std::bit_cast<FenceOpFn>(dt[0x80 / sizeof(FARPROC)])(
+            directQueue.Get(), frameFence.Get(), round));
+        // Stagger release off the 15.625ms timer boundary so the held worker must wake via event.
+        SpinMicroseconds(250.0 + static_cast<double>(round % 4u) * 150.0, freq);
+        ok &= frameFence->GetCompletedValue() < round;
+
+        LARGE_INTEGER t0{}, t1{};
+        QueryPerformanceCounter(&t0);
+        ok &= SUCCEEDED(std::bit_cast<FenceOpFn>(ct[0x80 / sizeof(FARPROC)])(
+            computeQueue.Get(), computeFence.Get(), round));
+        ok &= SUCCEEDED(frameFence->SetEventOnCompletion(round, doneEvent));
+        ok &= WaitForSingleObject(doneEvent, 3000u) == WAIT_OBJECT_0;
+        QueryPerformanceCounter(&t1);
+        ok &= frameFence->GetCompletedValue() == round;
+
+        void* mappedReadback = nullptr;
+        D3D12_RANGE readRange{0u, sizeof(payload)};
+        if (ok && SUCCEEDED(readbackBuf->Map(0u, &readRange, &mappedReadback)) && mappedReadback) {
+            UINT64 observed = 0ull;
+            std::memcpy(&observed, mappedReadback, sizeof(observed));
+            readbackBuf->Unmap(0u, &zeroRange);
+            ok &= observed == payload;
+        } else {
+            ok = false;
+        }
+        if (round > kWarmupRounds) {
+            const double elapsedMs = TicksToMs(t0, t1, freq);
+            totalMs += elapsedMs;
+            if (elapsedMs > maxMs) maxMs = elapsedMs;
+        }
+    }
+    CloseHandle(doneEvent);
+    const double avgMs = totalMs / static_cast<double>(kMeasuredRounds);
+    std::printf("INFO: held title fence handoff (%llu rounds): avg=%.3fms max=%.3fms\n",
+        static_cast<unsigned long long>(kMeasuredRounds), avgMs, maxMs);
+    ok &= avgMs < 5.0 && desktop->GetDeviceRemovedReason() == S_OK;
+    return ok;
+}
+
+// Regression for DrainAllForDescriptorPoolPressure replacing Sleep(1) with
+// D3D12 SetEventOnCompletion: an active queue's keep-alive must be retired
+// promptly without serializing behind a separately blocked queue or waiting
+// for a 15.625ms Windows timer tick.
+static bool TestDescriptorPressureDrainEventWake(ID3D12Device* device)
+{
+    struct KeepAliveProbe final : public IUnknown {
+        std::atomic<ULONG> refs{1u};
+        std::atomic<bool>* released = nullptr;
+        explicit KeepAliveProbe(std::atomic<bool>* flag) noexcept : released(flag) {}
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
+        {
+            if (!ppv) return E_POINTER;
+            if (riid == __uuidof(IUnknown)) {
+                *ppv = static_cast<IUnknown*>(this);
+                AddRef();
+                return S_OK;
+            }
+            *ppv = nullptr;
+            return E_NOINTERFACE;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override { return refs.fetch_add(1u, std::memory_order_relaxed) + 1u; }
+        ULONG STDMETHODCALLTYPE Release() override
+        {
+            const ULONG next = refs.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
+            if (next == 0u) {
+                if (released) released->store(true, std::memory_order_release);
+                delete this;
+            }
+            return next;
+        }
+    };
+
+    D3D12_COMMAND_QUEUE_DESC desc{};
+    desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ComPtr<ID3D12CommandQueue> blockedQueue, activeQueue;
+    ComPtr<ID3D12CommandAllocator> blockedAlloc, activeAlloc;
+    ComPtr<ID3D12GraphicsCommandList> blockedList, activeList;
+    ComPtr<ID3D12Fence> blockGate, releaseGate;
+    if (FAILED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(blockedQueue.GetAddressOf()))) ||
+        FAILED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(activeQueue.GetAddressOf()))) ||
+        FAILED(device->CreateCommandAllocator(desc.Type, IID_PPV_ARGS(blockedAlloc.GetAddressOf()))) ||
+        FAILED(device->CreateCommandAllocator(desc.Type, IID_PPV_ARGS(activeAlloc.GetAddressOf()))) ||
+        FAILED(device->CreateCommandList(0u, desc.Type, blockedAlloc.Get(), nullptr, IID_PPV_ARGS(blockedList.GetAddressOf()))) ||
+        FAILED(device->CreateCommandList(0u, desc.Type, activeAlloc.Get(), nullptr, IID_PPV_ARGS(activeList.GetAddressOf()))) ||
+        FAILED(blockedList->Close()) || FAILED(activeList->Close()) ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(blockGate.GetAddressOf()))) ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(releaseGate.GetAddressOf())))) return false;
+
+    pc_compat::ScarlettCommandSubmission blockedSub(blockedQueue.Get());
+    pc_compat::ScarlettCommandSubmission activeSub(activeQueue.Get());
+    ID3D12CommandList* blockedLists[]{blockedList.Get()};
+    if (FAILED(blockedSub.WaitExternalFence(blockGate.Get(), 1ull)) ||
+        FAILED(blockedSub.Execute(1u, blockedLists))) {
+        blockGate->Signal(1ull);
+        return false;
+    }
+
+    LARGE_INTEGER freq{};
+    QueryPerformanceFrequency(&freq);
+    constexpr UINT64 kWarmupRounds = 1u;
+    constexpr UINT64 kMeasuredRounds = 5u;
+    double totalMs = 0.0;
+    double maxMs = 0.0;
+    bool ok = true;
+    for (UINT64 round = 1u; round <= kWarmupRounds + kMeasuredRounds && ok; ++round) {
+        std::atomic<bool> released{false};
+        ComPtr<IUnknown> probe;
+        probe.Attach(new KeepAliveProbe(&released));
+        IUnknown* keepAlive[]{probe.Get()};
+        ID3D12CommandList* activeLists[]{activeList.Get()};
+        ok &= SUCCEEDED(activeSub.WaitExternalFence(releaseGate.Get(), round));
+        ok &= SUCCEEDED(activeSub.ExecuteWithCompletion(
+            1u, activeLists, {}, nullptr, std::span<IUnknown* const>(keepAlive, 1u)));
+        probe.Reset();
+        if (!ok || released.load(std::memory_order_acquire)) {
+            releaseGate->Signal(round);
+            ok = false;
+            break;
+        }
+        std::atomic<bool> armedSignal{false};
+        std::thread releaser([&, round] {
+            while (!armedSignal.load(std::memory_order_acquire)) YieldProcessor();
+            SpinMicroseconds(500.0, freq);
+            releaseGate->Signal(round);
+        });
+        auto canSatisfy = [](void* ctx) noexcept -> bool {
+            return static_cast<std::atomic<bool>*>(ctx)->load(std::memory_order_acquire);
+        };
+        LARGE_INTEGER t0{}, t1{};
+        QueryPerformanceCounter(&t0);
+        armedSignal.store(true, std::memory_order_release);
+        pc_compat::ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(500u, canSatisfy, &released);
+        QueryPerformanceCounter(&t1);
+        releaser.join();
+
+        ok &= released.load(std::memory_order_acquire);
+        ok &= blockGate->GetCompletedValue() == 0ull;
+        if (round > kWarmupRounds) {
+            const double elapsedMs = TicksToMs(t0, t1, freq);
+            totalMs += elapsedMs;
+            if (elapsedMs > maxMs) maxMs = elapsedMs;
+        }
+    }
+    blockGate->Signal(1ull);
+    ok &= SUCCEEDED(blockedSub.Drain()) && SUCCEEDED(activeSub.Drain());
+    const double avgMs = totalMs / static_cast<double>(kMeasuredRounds);
+    std::printf("INFO: pressure drain event wake (%llu rounds): avg=%.3fms max=%.3fms\n",
+        static_cast<unsigned long long>(kMeasuredRounds), avgMs, maxMs);
+    ok &= avgMs < 6.0 && device->GetDeviceRemovedReason() == S_OK;
+    return ok;
+}
+
 int main()
 {
     const HMODULE d3d = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -490,6 +779,12 @@ int main()
     std::puts(listTimeout ? "PASS: list reset timeout preserves recording and can be retried" : "FAIL: list reset timeout recovery");
     const bool allocTimeout = TestDeferredAddressProgress(device.Get(), false, HeldBoundary::AllocatorReset);
     std::puts(allocTimeout ? "PASS: allocator reset timeout preserves recording and can be retried" : "FAIL: allocator reset timeout recovery");
+    const bool heldEventWake = TestHeldTitleFenceEventDrivenHandoff(device.Get());
+    std::puts(heldEventWake ? "PASS: held title fence wakes via event and completes GPU copy promptly"
+                            : "FAIL: held title fence event-driven handoff");
+    const bool pressureWake = TestDescriptorPressureDrainEventWake(device.Get());
+    std::puts(pressureWake ? "PASS: descriptor pressure drain wakes via fence event without blocking on stalled queue"
+                           : "FAIL: descriptor pressure drain event wake");
     return textureState && ownership && crossQueue && compute && copy && publication && signal &&
-        recovery && suspendTimeout && listTimeout && allocTimeout ? 0 : 1;
+        recovery && suspendTimeout && listTimeout && allocTimeout && heldEventWake && pressureWake ? 0 : 1;
 }

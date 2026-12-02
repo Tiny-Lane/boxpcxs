@@ -1259,6 +1259,7 @@ std::atomic<uint64_t> g_gfxPrewarmOutstanding{0u};
 std::atomic<uint64_t> g_gfxPrewarmReady{0u};
 std::atomic<uint64_t> g_gfxPrewarmFailed{0u};
 std::atomic<uint64_t> g_gfxPrewarmCancelled{0u};
+std::atomic<uint64_t> g_gfxPrewarmStale{0u};
 
 void SanitizeDepthStencilOp(D3D12_DEPTH_STENCILOP_DESC& op) noexcept
 {
@@ -2021,17 +2022,33 @@ void PublishLazyGraphicsOutcome(
     }
 }
 
+bool IsStaleGraphicsReplayReadHr(HRESULT hr) noexcept
+{
+    return hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) ||
+           hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ||
+           hr == E_INVALIDARG;
+}
+
+bool IsStaleGraphicsReplayBindHr(HRESULT hr) noexcept
+{
+    return hr == HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) ||
+           hr == DXGI_ERROR_UNSUPPORTED;
+}
+
 void RecordKnownGraphicsPrewarmOutcome(
     cache::TranslatedPipelineLibrary* library,
     uint64_t jobKey,
     HRESULT result,
-    bool hasPso) noexcept
+    bool hasPso,
+    bool staleRecord) noexcept
 {
     g_gfxPrewarmOutstanding.fetch_sub(1u, std::memory_order_relaxed);
     if (SUCCEEDED(result) && hasPso) {
         g_gfxPrewarmReady.fetch_add(1u, std::memory_order_relaxed);
     } else if (cache::IsRetryablePsoCompileFailure(result)) {
         g_gfxPrewarmCancelled.fetch_add(1u, std::memory_order_relaxed);
+    } else if (staleRecord) {
+        g_gfxPrewarmStale.fetch_add(1u, std::memory_order_relaxed);
     } else {
         g_gfxPrewarmFailed.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -2433,6 +2450,7 @@ try
     execOpts.isScreenPass = isHighPriority;
     execOpts.isHeavyOrSlow = false;
     execOpts.waitTimeoutMs = waitTimeoutMs;
+    execOpts.isUrgentDemand = criticalDemand;
 
     std::wstring submitKey(prepared->cacheKey);
     const HRESULT submitHr = compiler->SubmitPhased(
@@ -2527,6 +2545,9 @@ struct GraphicsReplay {
     warm::Record record;
     LazyGraphicsPsoSpec spec;
     PreparedGraphicsPso prepared;
+    // Set only during Phase 1 replay validation when the on-disk .gpr record
+    // does not match the active shader pack or current device features.
+    bool staleRecord = false;
 };
 
 HRESULT ReadGraphicsReplay(const std::filesystem::path& path, const cache::PackCache& pack,
@@ -2573,9 +2594,12 @@ HRESULT BindGraphicsReplay(ID3D12Device* device, GraphicsReplay& target, const c
         }
     }
     if (!tmpl || !tmpl->basePlanTemplate || !tmpl->translatedRoot ||
-        tmpl->primaryDxil.empty() || (spec.psEntry && tmpl->psDxil.empty()) ||
-        tmpl->basePlanTemplate->hostPipelineIdentity != record.hostIdentity)
+        tmpl->primaryDxil.empty() || (spec.psEntry && tmpl->psDxil.empty())) {
+        return E_FAIL;
+    }
+    if (tmpl->basePlanTemplate->hostPipelineIdentity != record.hostIdentity) {
         return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
+    }
     target.prepared = {};
     target.prepared.isMesh = spec.isMesh;
     target.prepared.hasPs = (spec.psEntry != nullptr);
@@ -2592,8 +2616,10 @@ HRESULT BindGraphicsReplay(ID3D12Device* device, GraphicsReplay& target, const c
         D3D12_SHADER_BYTECODE{};
     desc.GS = {};
     if (record.rect) {
-        if (!AttachRectListGs(pack, spec, *target.prepared.tmpl, desc, target.prepared.rectListGs) ||
-            target.prepared.rectListGs->signatureHash != record.gsIdentity) {
+        if (!AttachRectListGs(pack, spec, *target.prepared.tmpl, desc, target.prepared.rectListGs)) {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+        if (target.prepared.rectListGs->signatureHash != record.gsIdentity) {
             return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
         }
         target.prepared.isRectListVariant = true;
@@ -2617,7 +2643,8 @@ cache::PsoBuildPhaseCallbacks MakeGraphicsReplayPhases(
     std::function<void(HRESULT, ComPtr<ID3D12PipelineState>, bool, bool)> publishFn,
     std::shared_ptr<std::atomic<double>> elapsedMsOut = nullptr,
     bool emitSyncDiag = false,
-    uint64_t diagJobKey = 0ull)
+    uint64_t diagJobKey = 0ull,
+    bool coalesceColdByCacheKey = false)
 {
     cache::PsoBuildPhaseCallbacks phases{};
     phases.prepare = std::move(prepareFn);
@@ -2659,6 +2686,11 @@ cache::PsoBuildPhaseCallbacks MakeGraphicsReplayPhases(
         return hr;
     };
     phases.publish = std::move(publishFn);
+    if (coalesceColdByCacheKey) {
+        phases.resolveColdKey = [target]() -> std::wstring {
+            return target->prepared.cacheKey;
+        };
+    }
     return phases;
 }
 
@@ -2672,6 +2704,7 @@ GraphicsPrewarmProgress SnapshotGraphicsPrewarmProgress() noexcept
         g_gfxPrewarmReady.load(std::memory_order_relaxed),
         g_gfxPrewarmFailed.load(std::memory_order_relaxed),
         g_gfxPrewarmCancelled.load(std::memory_order_relaxed),
+        g_gfxPrewarmStale.load(std::memory_order_relaxed),
     };
 }
 
@@ -2730,21 +2763,30 @@ try
                             return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
                         }
                         HRESULT prepHr = ReadGraphicsReplay(path, pack, *target);
-                        if (SUCCEEDED(prepHr)) {
-                            auto tmpl = store->GetOrPrepareTemplate(device.Get(), pack, target->spec);
-                            prepHr = BindGraphicsReplay(
-                                device.Get(), *target, pack, std::move(tmpl),
-                                activeLib ? activeLib : library.get());
+                        if (FAILED(prepHr)) {
+                            if (IsStaleGraphicsReplayReadHr(prepHr)) {
+                                target->staleRecord = true;
+                            }
+                            return prepHr;
+                        }
+                        auto tmpl = store->GetOrPrepareTemplate(device.Get(), pack, target->spec);
+                        prepHr = BindGraphicsReplay(
+                            device.Get(), *target, pack, std::move(tmpl),
+                            activeLib ? activeLib : library.get());
+                        if (FAILED(prepHr) && IsStaleGraphicsReplayBindHr(prepHr)) {
+                            target->staleRecord = true;
                         }
                         return prepHr;
                     },
-                    [library, jobKey](
+                    [target, library, jobKey](
                         HRESULT result, ComPtr<ID3D12PipelineState> pso, bool, bool) {
-                        RecordKnownGraphicsPrewarmOutcome(library.get(), jobKey, result, pso != nullptr);
+                        RecordKnownGraphicsPrewarmOutcome(
+                            library.get(), jobKey, result, pso != nullptr, target->staleRecord);
                     },
                     /*elapsedMsOut=*/nullptr,
                     /*emitSyncDiag=*/true,
-                    jobKey);
+                    jobKey,
+                    /*coalesceColdByCacheKey=*/true);
                 cache::PsoBuildExecutionOptions execOpts{};
                 execOpts.priority = cache::PsoCompilePriority::BackgroundPrewarm;
                 execOpts.isScreenPass = false;
@@ -2753,7 +2795,7 @@ try
                 const HRESULT hr = compiler->SubmitPhased(
                     std::move(prewarmKey), std::move(phases), execOpts);
                 if (FAILED(hr)) {
-                    RecordKnownGraphicsPrewarmOutcome(library.get(), jobKey, hr, false);
+                    RecordKnownGraphicsPrewarmOutcome(library.get(), jobKey, hr, false, false);
                 }
             }
         } catch (...) {
