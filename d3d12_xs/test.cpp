@@ -1276,6 +1276,88 @@ bool TestXboxCreateDevice(
         return false;
     }
 
+    // Strict GDKX boundary/alignment rejections (zero ring, under-min, misaligned, out-of-range)
+    auto expectInvalidParams = [&](const D3D12XBOX_CREATE_DEVICE_PARAMETERS& invalid, const char* label) -> bool {
+        void* outDev = reinterpret_cast<void*>(static_cast<uintptr_t>(0xDEADBEEFULL));
+        const HRESULT checkHr = api.createDevice(nullptr, &invalid, __uuidof(ID3D12Device), &outDev);
+        if (checkHr != E_INVALIDARG || outDev != nullptr) {
+            std::fprintf(stderr, "FAIL: %s check failed (hr=0x%08lX, out=%p)\n", label, checkHr, outDev);
+            return false;
+        }
+        return true;
+    };
+
+    {
+        D3D12XBOX_CREATE_DEVICE_PARAMETERS p{};
+        p.Version = D3D12XBOX_SCARLETT_CREATE_VERSION;
+        p.GraphicsCommandQueueRingSizeBytes = 0u;
+        if (!expectInvalidParams(p, "zero command queue ring size")) {
+            return false;
+        }
+
+        p.GraphicsCommandQueueRingSizeBytes = 64u * 1024u;
+        if (!expectInvalidParams(p, "under-minimum (<128 KiB) ring size")) {
+            return false;
+        }
+
+        p.GraphicsCommandQueueRingSizeBytes = D3D12XBOX_MIN_COMMAND_QUEUE_RING_BYTES + 4u * 1024u;
+        if (!expectInvalidParams(p, "non-64KiB-aligned ring size")) {
+            return false;
+        }
+
+        p.GraphicsCommandQueueRingSizeBytes = D3D12XBOX_DEFAULT_SIZE_BYTES - 1u;
+        if (!expectInvalidParams(p, "out-of-range near-sentinel ring size")) {
+            return false;
+        }
+
+        p.GraphicsCommandQueueRingSizeBytes = D3D12XBOX_DEFAULT_SIZE_BYTES;
+        p.GraphicsScratchMemorySizeBytes = 123u;
+        if (!expectInvalidParams(p, "misaligned graphics scratch size")) {
+            return false;
+        }
+
+        p.GraphicsScratchMemorySizeBytes = D3D12XBOX_MAX_SCRATCH_MEMORY_BYTES + D3D12XBOX_DEVICE_SIZE_ALIGNMENT_BYTES;
+        if (!expectInvalidParams(p, "out-of-range graphics scratch size")) {
+            return false;
+        }
+
+        p.GraphicsScratchMemorySizeBytes = D3D12XBOX_DEFAULT_SIZE_BYTES;
+        p.ComputeScratchMemorySizeBytes = 4u * 1024u;
+        if (!expectInvalidParams(p, "non-64KiB-aligned compute scratch size")) {
+            return false;
+        }
+
+        p.ComputeScratchMemorySizeBytes = D3D12XBOX_DEFAULT_SIZE_BYTES - 1u;
+        if (!expectInvalidParams(p, "out-of-range near-sentinel compute scratch size")) {
+            return false;
+        }
+
+        p.ComputeScratchMemorySizeBytes = D3D12XBOX_DEFAULT_SIZE_BYTES;
+        p.pDXRStackBuffer = 0x0000000100000000ull;
+        p.DXRStackBufferOverrideSizeBytes = 0u;
+        if (!expectInvalidParams(p, "non-zero DXR stack buffer with zero override size")) {
+            return false;
+        }
+
+        p.pDXRStackBuffer = 0ull;
+        p.DXRStackBufferOverrideSizeBytes = D3D12XBOX_DEFAULT_SIZE_BYTES;
+        if (!expectInvalidParams(p, "out-of-range DXR stack override size")) {
+            return false;
+        }
+
+        p.DXRStackBufferOverrideSizeBytes = 0u;
+        p.AmplificationShaderIndirectArgsBufferSize = 123u;
+        if (!expectInvalidParams(p, "misaligned amplification indirect args size")) {
+            return false;
+        }
+
+        p.AmplificationShaderIndirectArgsBufferSize = D3D12XBOX_DEFAULT_SIZE_BYTES;
+        p.AmplificationShaderPayloadBufferSize = D3D12XBOX_DEFAULT_SIZE_BYTES - 1u;
+        if (!expectInvalidParams(p, "out-of-range amplification payload size")) {
+            return false;
+        }
+    }
+
     // Unsupported IID must fail with E_NOINTERFACE and zero out ppvDevice
     constexpr GUID kBogusIid = {
         0x11112222u, 0x3333u, 0x4444u, {0x55u, 0x66u, 0x77u, 0x88u, 0x99u, 0xAAu, 0xBBu, 0xCCu}
@@ -1295,8 +1377,75 @@ bool TestXboxCreateDevice(
     createParams.GraphicsCommandQueueRingSizeBytes = 512u * 1024u;
     createParams.GraphicsScratchMemorySizeBytes = 1024u * 1024u;
     createParams.ComputeScratchMemorySizeBytes = 512u * 1024u;
-    createParams.CreateDeviceFlags = D3D12XBOX_CREATE_DEVICE_FLAG_REQUIRE_SYNC_TO_VBLANK;
-    createParams.AutoDepthStencil = TRUE;
+    createParams.DisableGeometryShaderAllocations = TRUE;
+    createParams.CreateDeviceFlags = D3D12XBOX_CREATE_DEVICE_FLAG_ENABLE_AUTO_HDR;
+    createParams.AutoHDRPaperWhiteLevelNits = 200u;
+
+    // DEMO-DEVICE-01 regression: GDKX D3D12XBOX_DEFAULT_SIZE_BYTES (UINT(-1))
+    // sentinels must normalize to documented defaults and succeed on both the
+    // compat proxy and Scarlett ID3D12Device11 creation paths, even with dirty
+    // struct padding bytes and a non-zero pOffchipTessellationBuffer VA.
+    {
+        D3D12XBOX_CREATE_DEVICE_PARAMETERS defaultParams{};
+        std::memset(&defaultParams, 0xCC, sizeof(defaultParams));
+        defaultParams.Version = D3D12XBOX_SCARLETT_CREATE_VERSION;
+        defaultParams.ProcessDebugFlags = D3D12XBOX_PROCESS_DEBUG_FLAG_NONE;
+        defaultParams.GraphicsCommandQueueRingSizeBytes = D3D12XBOX_DEFAULT_SIZE_BYTES;
+        defaultParams.pOffchipTessellationBuffer = 0x0000000180000000ull;
+        defaultParams.GraphicsScratchMemorySizeBytes = D3D12XBOX_DEFAULT_SIZE_BYTES;
+        defaultParams.ComputeScratchMemorySizeBytes = D3D12XBOX_DEFAULT_SIZE_BYTES;
+        defaultParams.DisableGeometryShaderAllocations = FALSE;
+        defaultParams.DisableTessellationShaderAllocations = FALSE;
+        defaultParams.DisableDXR = FALSE;
+        defaultParams.DisableAutomaticDPBBBreakBatchEvents = FALSE;
+        defaultParams.pDXRStackBuffer = 0ull;
+        defaultParams.DXRStackBufferOverrideSizeBytes = 0u;
+        defaultParams.CreateDeviceFlags = D3D12XBOX_CREATE_DEVICE_FLAG_NONE;
+        defaultParams.AutoHDRPaperWhiteLevelNits = 0u;
+        defaultParams.DisableAutomaticCommandSegmentChaining = FALSE;
+        defaultParams.AmplificationShaderIndirectArgsBufferSize = D3D12XBOX_DEFAULT_SIZE_BYTES;
+        defaultParams.AmplificationShaderPayloadBufferSize = D3D12XBOX_DEFAULT_SIZE_BYTES;
+
+        ID3D12XboxDeviceCompat* defaultProxy = nullptr;
+        hr = api.createDevice(nullptr, &defaultParams, IID_ID3D12XboxDeviceCompat,
+                              reinterpret_cast<void**>(&defaultProxy));
+        if (FAILED(hr) || !defaultProxy) {
+            std::fprintf(stderr, "FAIL: DEMO-DEVICE-01 default-size compat creation failed (0x%08lX)\n", hr);
+            return false;
+        }
+        D3D12XBOX_CREATE_DEVICE_PARAMETERS normalizedDefaults{};
+        if (FAILED(defaultProxy->GetCreateParameters(&normalizedDefaults)) ||
+            normalizedDefaults.Version != D3D12XBOX_SCARLETT_CREATE_VERSION ||
+            normalizedDefaults.GraphicsCommandQueueRingSizeBytes != D3D12XBOX_DEFAULT_COMMAND_QUEUE_RING_BYTES ||
+            normalizedDefaults.pOffchipTessellationBuffer != defaultParams.pOffchipTessellationBuffer ||
+            normalizedDefaults.GraphicsScratchMemorySizeBytes != D3D12XBOX_DEFAULT_GRAPHICS_SCRATCH_MEMORY_BYTES ||
+            normalizedDefaults.ComputeScratchMemorySizeBytes != D3D12XBOX_DEFAULT_COMPUTE_SCRATCH_MEMORY_BYTES ||
+            normalizedDefaults.AmplificationShaderIndirectArgsBufferSize != D3D12XBOX_DEFAULT_AMPLIFICATION_INDIRECT_ARGS_BYTES ||
+            normalizedDefaults.AmplificationShaderPayloadBufferSize != D3D12XBOX_DEFAULT_AMPLIFICATION_PAYLOAD_BYTES) {
+            std::fputs("FAIL: DEMO-DEVICE-01 normalized default device parameters mismatch\n", stderr);
+            defaultProxy->Release();
+            return false;
+        }
+        if (defaultProxy->Release() != 0u) {
+            std::fputs("FAIL: DEMO-DEVICE-01 compat proxy leaked\n", stderr);
+            return false;
+        }
+
+        void* scarlettDefaultDevice = nullptr;
+        hr = api.createDevice(nullptr, &defaultParams, __uuidof(ID3D12Device11), &scarlettDefaultDevice);
+        if (FAILED(hr) || !scarlettDefaultDevice) {
+            std::fprintf(stderr, "FAIL: DEMO-DEVICE-01 Scarlett device creation with D3D12XBOX_DEFAULT_SIZE_BYTES failed (0x%08lX)\n", hr);
+            return false;
+        }
+        using ReleaseFn = ULONG (STDMETHODCALLTYPE*)(void*);
+        const FARPROC* vtable = *static_cast<const FARPROC* const*>(scarlettDefaultDevice);
+        const auto release = std::bit_cast<ReleaseFn>(vtable[2]);
+        if (release(scarlettDefaultDevice) != 0u) {
+            std::fputs("FAIL: DEMO-DEVICE-01 Scarlett default device leaked\n", stderr);
+            return false;
+        }
+        std::puts("PASS: DEMO-DEVICE-01 D3D12XBOX_DEFAULT_SIZE_BYTES normalized and created compat + Scarlett devices cleanly");
+    }
 
     ID3D12Device* rawDevice = nullptr;
     hr = api.createDevice(nullptr, &createParams, __uuidof(ID3D12Device),
@@ -1396,7 +1545,10 @@ bool TestXboxCreateDevice(
     if (recordedCreate.Version != createParams.Version ||
         recordedCreate.GraphicsCommandQueueRingSizeBytes != createParams.GraphicsCommandQueueRingSizeBytes ||
         recordedCreate.GraphicsScratchMemorySizeBytes != createParams.GraphicsScratchMemorySizeBytes ||
-        recordedCreate.AutoDepthStencil != TRUE) {
+        recordedCreate.ComputeScratchMemorySizeBytes != createParams.ComputeScratchMemorySizeBytes ||
+        recordedCreate.DisableGeometryShaderAllocations != TRUE ||
+        recordedCreate.CreateDeviceFlags != D3D12XBOX_CREATE_DEVICE_FLAG_ENABLE_AUTO_HDR ||
+        recordedCreate.AutoHDRPaperWhiteLevelNits != 200u) {
         std::fputs("FAIL: recorded create parameters mismatch on proxy\n", stderr);
         xboxProxy->Release();
         return false;

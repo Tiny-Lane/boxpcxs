@@ -667,45 +667,92 @@ HRESULT ValidateAndNormalizeCreateParams(
         outNormalized.Version = D3D12_SDK_VERSION;
         outNormalized.ProcessDebugFlags = D3D12XBOX_PROCESS_DEBUG_FLAG_NONE;
         outNormalized.GraphicsCommandQueueRingSizeBytes = D3D12XBOX_DEFAULT_COMMAND_QUEUE_RING_BYTES;
-        outNormalized.GraphicsScratchMemorySizeBytes = 0u;
-        outNormalized.ComputeScratchMemorySizeBytes = 0u;
+        outNormalized.pOffchipTessellationBuffer = 0ull;
+        outNormalized.GraphicsScratchMemorySizeBytes = D3D12XBOX_DEFAULT_GRAPHICS_SCRATCH_MEMORY_BYTES;
+        outNormalized.ComputeScratchMemorySizeBytes = D3D12XBOX_DEFAULT_COMPUTE_SCRATCH_MEMORY_BYTES;
         outNormalized.DisableGeometryShaderAllocations = FALSE;
         outNormalized.DisableTessellationShaderAllocations = FALSE;
+        outNormalized.DisableDXR = FALSE;
+        outNormalized.DisableAutomaticDPBBBreakBatchEvents = FALSE;
+        outNormalized.pDXRStackBuffer = 0ull;
+        outNormalized.DXRStackBufferOverrideSizeBytes = 0u;
         outNormalized.CreateDeviceFlags = D3D12XBOX_CREATE_DEVICE_FLAG_NONE;
-        outNormalized.AutoDepthStencil = FALSE;
+        outNormalized.AutoHDRPaperWhiteLevelNits = 0u;
+        outNormalized.DisableAutomaticCommandSegmentChaining = FALSE;
+        outNormalized.AmplificationShaderIndirectArgsBufferSize =
+            D3D12XBOX_DEFAULT_AMPLIFICATION_INDIRECT_ARGS_BYTES;
+        outNormalized.AmplificationShaderPayloadBufferSize =
+            D3D12XBOX_DEFAULT_AMPLIFICATION_PAYLOAD_BYTES;
         return S_OK;
     }
 
     if (pInput->Version > D3D12XBOX_MAX_SUPPORTED_CREATE_VERSION) {
         return E_INVALIDARG;
     }
-    if (pInput->GraphicsCommandQueueRingSizeBytes != 0u) {
-        if (pInput->GraphicsCommandQueueRingSizeBytes < D3D12XBOX_MIN_COMMAND_QUEUE_RING_BYTES ||
-            pInput->GraphicsCommandQueueRingSizeBytes > D3D12XBOX_MAX_COMMAND_QUEUE_RING_BYTES ||
-            (pInput->GraphicsCommandQueueRingSizeBytes & 0xFFFu) != 0u) {
-            return E_INVALIDARG;
-        }
-    }
-    if (pInput->GraphicsScratchMemorySizeBytes != 0u) {
-        if (pInput->GraphicsScratchMemorySizeBytes > D3D12XBOX_MAX_SCRATCH_MEMORY_BYTES ||
-            (pInput->GraphicsScratchMemorySizeBytes & 0xFFFu) != 0u) {
-            return E_INVALIDARG;
-        }
-    }
-    if (pInput->ComputeScratchMemorySizeBytes != 0u) {
-        if (pInput->ComputeScratchMemorySizeBytes > D3D12XBOX_MAX_SCRATCH_MEMORY_BYTES ||
-            (pInput->ComputeScratchMemorySizeBytes & 0xFFFu) != 0u) {
-            return E_INVALIDARG;
-        }
+
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS normalized = *pInput;
+    if (normalized.Version == 0u) {
+        normalized.Version = D3D12_SDK_VERSION;
     }
 
-    outNormalized = *pInput;
-    if (outNormalized.Version == 0u) {
-        outNormalized.Version = D3D12_SDK_VERSION;
+    // Normalize GDKX D3D12XBOX_DEFAULT_SIZE_BYTES sentinels to documented defaults
+    // before checking size bounds and alignment.
+    if (normalized.GraphicsCommandQueueRingSizeBytes == D3D12XBOX_DEFAULT_SIZE_BYTES) {
+        normalized.GraphicsCommandQueueRingSizeBytes = D3D12XBOX_DEFAULT_COMMAND_QUEUE_RING_BYTES;
     }
-    if (outNormalized.GraphicsCommandQueueRingSizeBytes == 0u) {
-        outNormalized.GraphicsCommandQueueRingSizeBytes = D3D12XBOX_DEFAULT_COMMAND_QUEUE_RING_BYTES;
+    if (normalized.GraphicsScratchMemorySizeBytes == D3D12XBOX_DEFAULT_SIZE_BYTES) {
+        normalized.GraphicsScratchMemorySizeBytes = D3D12XBOX_DEFAULT_GRAPHICS_SCRATCH_MEMORY_BYTES;
     }
+    if (normalized.ComputeScratchMemorySizeBytes == D3D12XBOX_DEFAULT_SIZE_BYTES) {
+        normalized.ComputeScratchMemorySizeBytes = D3D12XBOX_DEFAULT_COMPUTE_SCRATCH_MEMORY_BYTES;
+    }
+    if (normalized.AmplificationShaderIndirectArgsBufferSize == D3D12XBOX_DEFAULT_SIZE_BYTES) {
+        normalized.AmplificationShaderIndirectArgsBufferSize =
+            D3D12XBOX_DEFAULT_AMPLIFICATION_INDIRECT_ARGS_BYTES;
+    }
+    if (normalized.AmplificationShaderPayloadBufferSize == D3D12XBOX_DEFAULT_SIZE_BYTES) {
+        normalized.AmplificationShaderPayloadBufferSize =
+            D3D12XBOX_DEFAULT_AMPLIFICATION_PAYLOAD_BYTES;
+    }
+
+    constexpr UINT kSizeAlignMask = D3D12XBOX_DEVICE_SIZE_ALIGNMENT_BYTES - 1u;
+    constexpr UINT kAmpAlignMask = D3D12XBOX_AMPLIFICATION_BUFFER_ALIGNMENT_BYTES - 1u;
+
+    // GDKX requires GraphicsCommandQueueRingSizeBytes to be either the default
+    // sentinel (4 MiB) or a 64 KiB aligned size of at least 128 KiB (0 is invalid).
+    if (normalized.GraphicsCommandQueueRingSizeBytes < D3D12XBOX_MIN_COMMAND_QUEUE_RING_BYTES ||
+        normalized.GraphicsCommandQueueRingSizeBytes > D3D12XBOX_MAX_COMMAND_QUEUE_RING_BYTES ||
+        (normalized.GraphicsCommandQueueRingSizeBytes & kSizeAlignMask) != 0u) {
+        return E_INVALIDARG;
+    }
+    if (normalized.GraphicsScratchMemorySizeBytes != 0u &&
+        (normalized.GraphicsScratchMemorySizeBytes > D3D12XBOX_MAX_SCRATCH_MEMORY_BYTES ||
+         (normalized.GraphicsScratchMemorySizeBytes & kSizeAlignMask) != 0u)) {
+        return E_INVALIDARG;
+    }
+    if (normalized.ComputeScratchMemorySizeBytes != 0u &&
+        (normalized.ComputeScratchMemorySizeBytes > D3D12XBOX_MAX_SCRATCH_MEMORY_BYTES ||
+         (normalized.ComputeScratchMemorySizeBytes & kSizeAlignMask) != 0u)) {
+        return E_INVALIDARG;
+    }
+    if (normalized.pDXRStackBuffer != 0ull && normalized.DXRStackBufferOverrideSizeBytes == 0u) {
+        return E_INVALIDARG;
+    }
+    if (normalized.DXRStackBufferOverrideSizeBytes > D3D12XBOX_MAX_SCRATCH_MEMORY_BYTES) {
+        return E_INVALIDARG;
+    }
+    if (normalized.AmplificationShaderIndirectArgsBufferSize != 0u &&
+        (normalized.AmplificationShaderIndirectArgsBufferSize > D3D12XBOX_MAX_SCRATCH_MEMORY_BYTES ||
+         (normalized.AmplificationShaderIndirectArgsBufferSize & kAmpAlignMask) != 0u)) {
+        return E_INVALIDARG;
+    }
+    if (normalized.AmplificationShaderPayloadBufferSize != 0u &&
+        (normalized.AmplificationShaderPayloadBufferSize > D3D12XBOX_MAX_SCRATCH_MEMORY_BYTES ||
+         (normalized.AmplificationShaderPayloadBufferSize & kAmpAlignMask) != 0u)) {
+        return E_INVALIDARG;
+    }
+
+    outNormalized = normalized;
     return S_OK;
 }
 

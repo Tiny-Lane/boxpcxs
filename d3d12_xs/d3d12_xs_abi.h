@@ -9,6 +9,7 @@
 
 #include <windows.h>
 #include <d3d12.h>
+#include <cstddef>
 #include <cstdint>
 #include <cwchar>
 
@@ -39,10 +40,19 @@ constexpr UINT64 D3D12XBOX_DEFAULT_SHARED_VA_POOL_BYTES   = 2ULL * 1024ULL * 102
 constexpr UINT64 D3D12XBOX_MAX_SINGLE_VA_POOL_BYTES       = 64ULL * 1024ULL * 1024ULL * 1024ULL;
 constexpr UINT64 D3D12XBOX_MAX_TOTAL_VA_POOL_BYTES        = 128ULL * 1024ULL * 1024ULL * 1024ULL;
 
-constexpr UINT D3D12XBOX_DEFAULT_COMMAND_QUEUE_RING_BYTES = 256u * 1024u;
-constexpr UINT D3D12XBOX_MIN_COMMAND_QUEUE_RING_BYTES     = 4u * 1024u;
-constexpr UINT D3D12XBOX_MAX_COMMAND_QUEUE_RING_BYTES     = 256u * 1024u * 1024u;
-constexpr UINT D3D12XBOX_MAX_SCRATCH_MEMORY_BYTES         = 512u * 1024u * 1024u;
+// GDKX 261000 default size sentinel and device allocation bounds/defaults.
+constexpr UINT D3D12XBOX_DEFAULT_SIZE_BYTES                       = static_cast<UINT>(-1);
+constexpr UINT D3D12XBOX_OFFCHIP_TESSELLATION_BUFFER_SIZE         = 126u * 32u * 1024u;
+constexpr UINT D3D12XBOX_DEVICE_SIZE_ALIGNMENT_BYTES              = 64u * 1024u;
+constexpr UINT D3D12XBOX_AMPLIFICATION_BUFFER_ALIGNMENT_BYTES     = 4u * 1024u;
+constexpr UINT D3D12XBOX_DEFAULT_COMMAND_QUEUE_RING_BYTES         = 4u * 1024u * 1024u;
+constexpr UINT D3D12XBOX_MIN_COMMAND_QUEUE_RING_BYTES             = 128u * 1024u;
+constexpr UINT D3D12XBOX_MAX_COMMAND_QUEUE_RING_BYTES             = 256u * 1024u * 1024u;
+constexpr UINT D3D12XBOX_DEFAULT_GRAPHICS_SCRATCH_MEMORY_BYTES    = 16u * 1024u * 1024u;
+constexpr UINT D3D12XBOX_DEFAULT_COMPUTE_SCRATCH_MEMORY_BYTES     = 16u * 1024u * 1024u;
+constexpr UINT D3D12XBOX_MAX_SCRATCH_MEMORY_BYTES                 = 512u * 1024u * 1024u;
+constexpr UINT D3D12XBOX_DEFAULT_AMPLIFICATION_INDIRECT_ARGS_BYTES = 64u * 1024u;
+constexpr UINT D3D12XBOX_DEFAULT_AMPLIFICATION_PAYLOAD_BYTES      = 64u * 1024u;
 
 // Standard Desktop D3D12_ROOT_SIGNATURE_FLAGS mask (bits 0..11 in Windows SDK 10.0.28000.0).
 constexpr UINT D3D12XBOX_DESKTOP_ROOT_SIGNATURE_FLAGS_MASK =
@@ -60,18 +70,23 @@ constexpr UINT D3D12XBOX_DESKTOP_ROOT_SIGNATURE_FLAGS_MASK =
     static_cast<UINT>(D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED);
 
 enum D3D12XBOX_PROCESS_DEBUG_FLAGS : UINT {
-    D3D12XBOX_PROCESS_DEBUG_FLAG_NONE                         = 0x0u,
-    D3D12XBOX_PROCESS_DEBUG_FLAG_DEBUG                        = 0x1u,
-    D3D12XBOX_PROCESS_DEBUG_FLAG_INSTRUMENTED                 = 0x2u,
-    D3D12XBOX_PROCESS_DEBUG_FLAG_ENABLE_COMMON_STATE_PROMOTION = 0x4u,
-    D3D12XBOX_PROCESS_DEBUG_FLAG_VALIDATED                    = 0x8u,
-    D3D12XBOX_PROCESS_DEBUG_FLAG_INSTRUMENTED_SHADER_DEBUGGING = 0x10u,
+    D3D12XBOX_PROCESS_DEBUG_FLAG_NONE                          = 0x0u,
+    D3D12XBOX_PROCESS_DEBUG_FLAG_DEBUG                         = 0x00000001u,
+    D3D12XBOX_PROCESS_DEBUG_FLAG_INSTRUMENTED                  = 0x00100000u,
+    D3D12XBOX_PROCESS_DEBUG_FLAG_VALIDATED                     = D3D12XBOX_PROCESS_DEBUG_FLAG_DEBUG,
+    D3D12XBOX_PROCESS_DEBUG_FLAG_NULL_GPU                      = 0x00400000u,
+    D3D12XBOX_PROCESS_DEBUG_FLAG_ENABLE_COMMON_STATE_PROMOTION = 0x01000000u,
+    D3D12XBOX_PROCESS_DEBUG_FLAG_ENHANCED_VALIDATION           = 0x02000000u,
 };
 
 enum D3D12XBOX_CREATE_DEVICE_FLAGS : UINT {
-    D3D12XBOX_CREATE_DEVICE_FLAG_NONE                   = 0x0u,
-    D3D12XBOX_CREATE_DEVICE_FLAG_REQUIRE_SYNC_TO_VBLANK = 0x1u,
-    D3D12XBOX_CREATE_DEVICE_FLAG_DISABLE_GPU_VALIDATION = 0x2u,
+    D3D12XBOX_CREATE_DEVICE_FLAG_NONE                      = 0x00000000u,
+    D3D12XBOX_CREATE_DEVICE_FLAG_ENABLE_AUTO_HDR           = 0x00000001u,
+    D3D12XBOX_CREATE_DEVICE_FLAG_GPU_BUSY_COUNT_CP         = 0x00000002u,
+    D3D12XBOX_CREATE_DEVICE_FLAG_GPU_BUSY_COUNT_SDMA       = 0x00000004u,
+    D3D12XBOX_CREATE_DEVICE_FLAG_DISABLE_AUTO_DPBB         = 0x00000008u,
+    D3D12XBOX_CREATE_DEVICE_FLAG_SET_MAX_OFFCHIP_BUFFERING = 0x00000010u,
+    D3D12XBOX_CREATE_DEVICE_FLAG_NO_RUNTIME_COMPILATION    = 0x00000020u,
 };
 
 enum D3D12XBOX_VIRTUAL_MEMORY_FLAGS : UINT {
@@ -89,18 +104,36 @@ struct D3D12XBOX_VIRTUAL_MEMORY_PARAMETERS {
     UINT64 SharedVaPoolSizeBytes;
 };
 
+// Matches GDKX 261000 gen9 d3d12_xs.h layout (0x50 bytes, 8-byte aligned).
 struct D3D12XBOX_CREATE_DEVICE_PARAMETERS {
     UINT Version;
     D3D12XBOX_PROCESS_DEBUG_FLAGS ProcessDebugFlags;
     UINT GraphicsCommandQueueRingSizeBytes;
+    D3D12_GPU_VIRTUAL_ADDRESS pOffchipTessellationBuffer;
     UINT GraphicsScratchMemorySizeBytes;
     UINT ComputeScratchMemorySizeBytes;
     BOOL DisableGeometryShaderAllocations;
     BOOL DisableTessellationShaderAllocations;
+    BOOL DisableDXR;
+    BOOL DisableAutomaticDPBBBreakBatchEvents;
+    D3D12_GPU_VIRTUAL_ADDRESS pDXRStackBuffer;
+    UINT DXRStackBufferOverrideSizeBytes;
     D3D12XBOX_CREATE_DEVICE_FLAGS CreateDeviceFlags;
-    BOOL AutoDepthStencil;
-    UINT Reserved[4];
+    UINT AutoHDRPaperWhiteLevelNits;
+    BOOL DisableAutomaticCommandSegmentChaining;
+    UINT AmplificationShaderIndirectArgsBufferSize;
+    UINT AmplificationShaderPayloadBufferSize;
 };
+
+static_assert(sizeof(D3D12XBOX_CREATE_DEVICE_PARAMETERS) == 0x50u);
+static_assert(offsetof(D3D12XBOX_CREATE_DEVICE_PARAMETERS, GraphicsCommandQueueRingSizeBytes) == 0x08u);
+static_assert(offsetof(D3D12XBOX_CREATE_DEVICE_PARAMETERS, pOffchipTessellationBuffer) == 0x10u);
+static_assert(offsetof(D3D12XBOX_CREATE_DEVICE_PARAMETERS, GraphicsScratchMemorySizeBytes) == 0x18u);
+static_assert(offsetof(D3D12XBOX_CREATE_DEVICE_PARAMETERS, ComputeScratchMemorySizeBytes) == 0x1Cu);
+static_assert(offsetof(D3D12XBOX_CREATE_DEVICE_PARAMETERS, pDXRStackBuffer) == 0x30u);
+static_assert(offsetof(D3D12XBOX_CREATE_DEVICE_PARAMETERS, CreateDeviceFlags) == 0x3Cu);
+static_assert(offsetof(D3D12XBOX_CREATE_DEVICE_PARAMETERS, AmplificationShaderIndirectArgsBufferSize) == 0x48u);
+static_assert(offsetof(D3D12XBOX_CREATE_DEVICE_PARAMETERS, AmplificationShaderPayloadBufferSize) == 0x4Cu);
 
 struct D3D12XBOX_DXGI_FORMAT_INFO {
     DXGI_FORMAT InputFormat;
