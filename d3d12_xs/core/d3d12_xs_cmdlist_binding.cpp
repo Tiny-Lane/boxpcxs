@@ -1392,12 +1392,13 @@ bool TryRecordTranslatedComputeOptimized(
     }
     ComPtr<ID3D12Resource> ambientWrittenResource;
     bool recordedAmbient = false;
-    if (hasAmbientHook && state.viewHeap && descriptors) {
+    const bool bvhEnabled = self->bvhRaytracingActive;
+    if (ambientRole != pc_compat::translated_shader_cache::AmbientPassRole::None &&
+        pc_compat::ScarlettTranslatedAmbientPass::ShouldRunForBvhState(bvhEnabled)) {
         pc_compat::ScarlettTranslatedAmbientPass::NoteDispatchSeen(execIn.isIndirect);
         // When traversal is enabled, leave the title's lighting outputs intact
         // while GPU-side BVH completion and hit coverage are still unknown.
-        const bool bvhEnabled = self->bvhRaytracingActive;
-        if (pc_compat::ScarlettTranslatedAmbientPass::ShouldRunForBvhState(bvhEnabled)) {
+        if (hasAmbientHook && state.viewHeap && descriptors) {
             ID3D12Device* dev = resolveCtx.desktopDevice;
             ComPtr<ID3D12Device> fallbackDev;
             if (!dev && SUCCEEDED(desktop->GetDevice(IID_PPV_ARGS(fallbackDev.GetAddressOf())))) {

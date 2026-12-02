@@ -831,8 +831,7 @@ private:
                 appendFmt(std::snprintf(
                     line, sizeof(line),
                     "[pc_compat][ambient_fallback_telemetry] radiance=%llu resolve=%llu air=%llu active=%u "
-                    "matchedPso=%llu seen=%llu ind=%llu resFail=%llu shapeFail=%llu noHist=%llu "
-                    "leftOut(rt=%llu act=%llu disp=%llu)\n",
+                    "matchedPso=%llu seen=%llu ind=%llu resFail=%llu shapeFail=%llu\n",
                     static_cast<unsigned long long>(amb.radiance),
                     static_cast<unsigned long long>(amb.resolve),
                     static_cast<unsigned long long>(amb.air),
@@ -841,11 +840,7 @@ private:
                     static_cast<unsigned long long>(amb.dispatchesSeen),
                     static_cast<unsigned long long>(amb.indirectSeen),
                     static_cast<unsigned long long>(amb.resolveFail),
-                    static_cast<unsigned long long>(amb.shapeFail),
-                    static_cast<unsigned long long>(amb.noHistorySkip),
-                    static_cast<unsigned long long>(amb.leftOutRtResolvePso),
-                    static_cast<unsigned long long>(amb.leftOutActivateRaysPso),
-                    static_cast<unsigned long long>(amb.leftOutDispatches)));
+                    static_cast<unsigned long long>(amb.shapeFail)));
             }
             {
                 const auto db = pc_compat::ScarlettDepthPlaneBlitPass::SnapshotGlobalTelemetry();

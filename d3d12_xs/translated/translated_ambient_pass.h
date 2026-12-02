@@ -60,10 +60,6 @@ public:
         uint64_t indirectSeen = 0ull;
         uint64_t resolveFail = 0ull;
         uint64_t shapeFail = 0ull;
-        uint64_t noHistorySkip = 0ull; // Legacy field. GPU history skips have no CPU count.
-        uint64_t leftOutRtResolvePso = 0ull;
-        uint64_t leftOutActivateRaysPso = 0ull;
-        uint64_t leftOutDispatches = 0ull;
         bool active = false;
     };
 
