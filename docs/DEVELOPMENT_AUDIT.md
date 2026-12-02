@@ -17,7 +17,7 @@
 | ARENA-02 | — | 已修复并回归通过 | Active page unmap，`86ff7ff` |
 | DEMO-UMA-01 | P0 | 独立端到端复现（已部署 DLL） | UMA texture 写入/采样/读回全零 |
 | DEMO-DEVICE-01 | P1 | 独立 API 复现（已部署 DLL） | GDKX 默认设备尺寸被拒绝 |
-| DEMO-LIST-01 | P0 | 独立 API 复现（已部署 DLL） | 普通 Xbox CommandList 首次 Reset 访问冲突 |
+| DEMO-LIST-01 | P0 | 已修复并回归通过 | 零 flags 的 Xbox CommandList 经 Scarlett 包装后可 Reset 和提交 |
 | DEMO-CLEAR-01 | P1 | 独立 API 复现（已部署 DLL） | Committed RTV 清除使 Close 失败 |
 
 ### UMA-01 — 内存脏页失效
@@ -86,9 +86,11 @@ GDKX `d3d12_xs.h` 中 `D3D12XBOX_DEFAULT_SIZE_BYTES = UINT(-1)` 是三个设备�
 
 ### DEMO-LIST-01 — 普通 Xbox CommandList Reset 崩溃
 
-GDKX `CreateCommandList` 按 SDK inline wrapper 传 flags=0，创建成功，首次 Reset 冷/热均退出 `0xC0000005`。历史 crash log 定位 D3D12Core；`core/d3d12_xs_device.cpp::CreateCommandListX` 的 flags=0 路径不选择 Scarlett list wrapper，可能导致 native list 与包装 allocator 不兼容。用官方 CreateCommandListX flags 6 后 60 帧通过。验收普通 SDK API 直接通过，核对对象 ABI 和 allocator 解包，不能要求应用改 flags。
+GDKX 261000 的标准 `CreateCommandList` 通过设备 vtable 的 `0x248` 槽调用 `CreateCommandListX`，描述符的 flags 和 barrier batch size 均为 0。旧实现创建时解包 allocator，却把原生 desktop list 返回给调用方。首次 `Reset` 因此直接把包装 allocator 传入 D3D12Core，回归用例在修复前复现退出码 `0xC0000005`。
 
-复现：`benchmark.ps1 -Mode standard -ApiProbe standard-list`。
+两个创建入口现在共用 Scarlett 包装。标准列表保留 Xbox vtable 并走原生录制，`Reset` 在进入 desktop API 前解包 allocator 和初始 PSO。Bundle 通过 Direct 列表的 `ExecuteBundle` 提交。现有扩展 flags 路径继续使用其原有录制实现。
+
+`test.cpp::TestScarlettStandardCommandLists` 通过默认构建执行。在 WARP Debug Layer 下覆盖 Direct、Compute、Copy、Bundle 和现有 flags=6 的 Direct/Compute 路径，验证无 PSO 和真实初始 PSO 的 `Reset`、队列 fence、精确回读以及零错误或损坏消息。另使用 GDKX 261000 头文件编译独立探针，两种 SDK inline 创建方式均完成 `Close -> Reset -> Copy -> Close -> ExecuteCommandLists` 及回读。
 
 ### DEMO-CLEAR-01 — Committed RTV Clear 失败
 

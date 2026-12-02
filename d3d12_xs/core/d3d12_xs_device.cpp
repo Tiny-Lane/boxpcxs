@@ -1047,29 +1047,9 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandList(
     ScarlettDevice* self, UINT nodeMask, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator* allocator,
     ID3D12PipelineState* initialState, REFIID iid, void** out)
 {
-    pc_compat::ScarlettCommandAllocator::CloseDeferredOpenLists(allocator);
-    ID3D12CommandAllocator* const nativeAllocator = pc_compat::ScarlettCommandAllocator::Unwrap(allocator);
-    ID3D12Pageable* graphicsNative = nullptr;
-    ID3D12PipelineState* const nativeInitialState =
-        pipeline_binding::GraphicsPipelineView::TryUnwrapPageable(initialState, graphicsNative)
-            ? static_cast<ID3D12PipelineState*>(graphicsNative)
-            : UnwrapComputePipelineProxy(initialState);
-    if (initialState && !nativeInitialState) {
-        if (out) {
-            *out = nullptr;
-        }
-        return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
-    }
-    const D3D12_COMMAND_LIST_TYPE desktopType = NativeTitleCommandType(device_detail::TranslateScarlettCommandListType(type));
-    return device_detail::CreateWithOomRetry(
-        self, "CreateCommandList", _ReturnAddress(),
-        [&]() {
-            if (out) {
-                *out = nullptr;
-            }
-            return self->desktop->CreateCommandList(
-                nodeMask, desktopType, nativeAllocator, nativeInitialState, iid, out);
-        });
+    // The GDKX standard inline also dispatches to CreateCommandListX with a zero-flags descriptor.
+    const ScarlettCommandListDesc desc{type, 0u, nodeMask, 0u};
+    return CreateCommandListX(self, &desc, allocator, initialState, iid, out);
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
@@ -1089,19 +1069,25 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
     const D3D12_COMMAND_LIST_TYPE desktopType = device_detail::TranslateScarlettCommandListType(desc->type);
     const bool privateIid = IsEqualIID(iid, kScarlettGraphicsCommandListIid);
     ComPtr<ID3D12GraphicsCommandList> native;
-    // The wrapper covers the console recording path seen during startup.
+    // Standard lists need the Xbox ABI even when no console recording flags were requested.
+    // In particular, Reset receives a Scarlett allocator from the application.
     const bool startupType = desktopType == D3D12_COMMAND_LIST_TYPE_DIRECT ||
                              desktopType == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    const bool standardView = desc->flags == 0u &&
+        (startupType || desktopType == D3D12_COMMAND_LIST_TYPE_COPY || desktopType == D3D12_COMMAND_LIST_TYPE_BUNDLE);
     const bool mockPoolFlags =
         IsEqualIID(iid, __uuidof(ID3D12GraphicsCommandList)) && desc->flags == 6;
     const bool poolView = mockPoolFlags;
     const bool graphicsBinding = self->pipelineRegistry && poolView && desktopType == D3D12_COMMAND_LIST_TYPE_DIRECT;
     const bool computeBinding = self->computeRegistry && poolView &&
         (desktopType == D3D12_COMMAND_LIST_TYPE_COMPUTE || graphicsBinding);
-    const bool needsScarlettView = privateIid || poolView;
+    const bool needsScarlettView = standardView || privateIid || poolView;
     const bool startupFlags = startupType && ((privateIid && desc->flags == 2) || mockPoolFlags);
     if (desc->resourceBarrierBatchSize != 0 || (desc->flags != 0 && !startupFlags)) {
         return E_NOTIMPL;
+    }
+    if (standardView && !IsScarlettStandardCommandListIid(iid)) {
+        return E_NOINTERFACE;
     }
     if (graphicsBinding && initialState) {
         return DXGI_ERROR_UNSUPPORTED;
@@ -1145,6 +1131,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
     }
     view->nativeNodeMask = desc->nodeMask;
     view->titleListType = desktopType;
+    view->standardView = standardView;
     if (initialState != nullptr) {
         view->lastPipelineWasCompute =
             (desktopType == D3D12_COMMAND_LIST_TYPE_COMPUTE) || (graphicsNative == nullptr);
@@ -1188,7 +1175,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
     }
     view->cachedFeatures = self->cachedFeatures;
     constexpr size_t capacityDwords = 256 * 1024;
-    const auto* vtable = GetScarlettCommandListVTable(graphicsBinding, computeBinding);
+    const auto* vtable = GetScarlettCommandListVTable(graphicsBinding, computeBinding, standardView);
     if (!view->stream.Initialize(vtable, capacityDwords)) {
         delete view;
         device_detail::MaybeLogDeviceFatalFailure(self, "CreateCommandListX(stream)", E_OUTOFMEMORY, callerAddr, false);

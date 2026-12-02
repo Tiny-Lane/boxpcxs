@@ -1664,7 +1664,249 @@ bool TestXboxCreateDevice(
     return true;
 }
 
-bool TestScarlettCopyTextureRegionCommonState(const LoadedExports& api)
+bool TestScarlettStandardCommandLists(const LoadedExports& api, ID3D12Device* device,
+                                      ID3D12Device* desktop, ID3D12InfoQueue* infoQueue)
+{
+    const auto check = [](HRESULT hr, const char* operation) {
+        if (FAILED(hr)) {
+            std::fprintf(stderr, "FAIL: DEMO-LIST-01 %s returned 0x%08lX\n", operation, hr);
+        }
+        return SUCCEEDED(hr);
+    };
+    if (!check(infoQueue->PushEmptyStorageFilter(), "capture unfiltered Debug Layer messages")) {
+        return false;
+    }
+    struct RestoreDebugFilter {
+        ID3D12InfoQueue* queue;
+        ~RestoreDebugFilter() { queue->PopStorageFilter(); }
+    } restoreDebugFilter{infoQueue};
+
+    const auto* vtable = *reinterpret_cast<const FARPROC* const*>(device);
+    using CreateListX = HRESULT (STDMETHODCALLTYPE*)(ID3D12Device*, const ScarlettCommandListDesc*,
+        ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
+    using CreateComputeX = HRESULT (STDMETHODCALLTYPE*)(ID3D12Device*,
+        const D3D12_COMPUTE_PIPELINE_STATE_DESC*, UINT, const void*, REFIID, void**);
+    const auto createListX = std::bit_cast<CreateListX>(vtable[0x248 / sizeof(FARPROC)]);
+    const auto createComputeX = std::bit_cast<CreateComputeX>(vtable[0x1F0 / sizeof(FARPROC)]);
+
+    D3D12_ROOT_PARAMETER constant{};
+    constant.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    constant.Constants.Num32BitValues = 1;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC rootDesc{};
+    rootDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+    rootDesc.Desc_1_0.NumParameters = 1;
+    rootDesc.Desc_1_0.pParameters = &constant;
+    ComPtr<ID3DBlob> rootBlob;
+    ComPtr<ID3D12RootSignature> root;
+    if (!check(api.serialize(&rootDesc, rootBlob.GetAddressOf(), nullptr), "serialize compute root") ||
+        !check(device->CreateRootSignature(0, rootBlob->GetBufferPointer(), rootBlob->GetBufferSize(),
+                                          IID_PPV_ARGS(root.GetAddressOf())), "create compute root")) {
+        return false;
+    }
+
+    // A dispatch after Reset requires the actual initial PSO to be bound.
+    ComPtr<ID3D12PipelineState> pso;
+    const HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto compile = compiler ? std::bit_cast<decltype(&D3DCompile)>(
+        GetProcAddress(compiler, "D3DCompile")) : nullptr;
+    bool psoCreated = false;
+    if (compile) {
+        constexpr char source[] = "[numthreads(1,1,1)] void cs() {}";
+        ComPtr<ID3DBlob> cs;
+        if (check(compile(source, sizeof(source) - 1, nullptr, nullptr, nullptr, "cs", "cs_5_0",
+                          0, 0, cs.GetAddressOf(), nullptr), "compile compute shader")) {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+            psoDesc.pRootSignature = root.Get();
+            psoDesc.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+            psoCreated = check(createComputeX(device, &psoDesc, 0, nullptr,
+                                             IID_PPV_ARGS(pso.GetAddressOf())), "create Scarlett compute PSO");
+        }
+    } else {
+        std::fputs("FAIL: DEMO-LIST-01 system shader compiler unavailable\n", stderr);
+    }
+    if (compiler) {
+        FreeLibrary(compiler);
+    }
+    if (!psoCreated) {
+        return false;
+    }
+
+    const auto makeBuffer = [&](D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state,
+                                ComPtr<ID3D12Resource>& resource) {
+        D3D12_HEAP_PROPERTIES props{};
+        props.Type = heap;
+        props.CreationNodeMask = props.VisibleNodeMask = 1u;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = sizeof(UINT64);
+        desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1u;
+        desc.SampleDesc.Count = 1u;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        return check(desktop->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state,
+                                                       nullptr, IID_PPV_ARGS(resource.GetAddressOf())),
+                     "create transfer buffer");
+    };
+    ComPtr<ID3D12Resource> upload, readback;
+    if (!makeBuffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, upload) ||
+        !makeBuffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, readback)) {
+        return false;
+    }
+
+    enum class CreateEntry { StandardSdk, DeviceSlot, Extended };
+    const auto exercise = [&](D3D12_COMMAND_LIST_TYPE type, CreateEntry entry) {
+        const bool bundle = type == D3D12_COMMAND_LIST_TYPE_BUNDLE;
+        const bool usesComputePso = type == D3D12_COMMAND_LIST_TYPE_DIRECT ||
+                                   type == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        const auto create = [&](D3D12_COMMAND_LIST_TYPE listType, ID3D12CommandAllocator* allocator,
+                                ID3D12PipelineState* initial, ComPtr<ID3D12GraphicsCommandList>& list) {
+            if (entry == CreateEntry::DeviceSlot) {
+                return device->CreateCommandList(0, listType, allocator, initial,
+                                                 IID_PPV_ARGS(list.GetAddressOf()));
+            }
+            // GDKX 261000's standard inline calls CreateCommandListX with flags and batch size zero.
+            const ScarlettCommandListDesc desc{listType, entry == CreateEntry::Extended ? 6u : 0u, 0u, 0u};
+            return createListX(device, &desc, allocator, initial, IID_PPV_ARGS(list.GetAddressOf()));
+        };
+        D3D12_COMMAND_QUEUE_DESC queueDesc{};
+        queueDesc.Type = bundle ? D3D12_COMMAND_LIST_TYPE_DIRECT : type;
+        ComPtr<ID3D12CommandQueue> queue;
+        ComPtr<ID3D12CommandAllocator> allocator, parentAllocator;
+        ComPtr<ID3D12GraphicsCommandList> list, parent;
+        ComPtr<ID3D12Fence> fence;
+        if (!check(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(queue.GetAddressOf())), "create queue") ||
+            !check(device->CreateCommandAllocator(type, IID_PPV_ARGS(allocator.GetAddressOf())), "create allocator") ||
+            !check(desktop->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())), "create fence") ||
+            !check(create(type, allocator.Get(), nullptr, list), "create list") ||
+            !check(list->Close(), "close newly created list")) {
+            return false;
+        }
+        if (list->GetType() != type) {
+            std::fputs("FAIL: DEMO-LIST-01 incorrect list type\n", stderr);
+            return false;
+        }
+        if (bundle &&
+            (!check(device->CreateCommandAllocator(queueDesc.Type, IID_PPV_ARGS(parentAllocator.GetAddressOf())),
+                    "create parent allocator") ||
+             !check(create(queueDesc.Type, parentAllocator.Get(), nullptr, parent), "create parent list") ||
+             !check(parent->Close(), "close newly created parent list"))) {
+            return false;
+        }
+        // Signal is at 0x80 on GDKX after the two GPU marker entries.
+        using Signal = HRESULT (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, ID3D12Fence*, UINT64);
+        const auto* queueVtable = *reinterpret_cast<const FARPROC* const*>(queue.Get());
+        const auto signal = std::bit_cast<Signal>(queueVtable[0x80 / sizeof(FARPROC)]);
+        // Xbox places the query methods before root binding, unlike the desktop SDK.
+        const auto* listVtable = *reinterpret_cast<const FARPROC* const*>(list.Get());
+        using SetRoot = void (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12RootSignature*);
+        using SetConstant = void (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT);
+        const auto setRoot = std::bit_cast<SetRoot>(listVtable[0x108 / sizeof(FARPROC)]);
+        const auto setConstant = std::bit_cast<SetConstant>(listVtable[0x128 / sizeof(FARPROC)]);
+
+        const D3D12_RANGE bytes{0u, sizeof(UINT64)};
+        const D3D12_RANGE none{};
+        for (UINT64 pass = 1; pass <= 2; ++pass) {
+            ID3D12PipelineState* const initial = pass == 2 && usesComputePso ? pso.Get() : nullptr;
+            if (!check(allocator->Reset(), "reset allocator") ||
+                !check(list->Reset(allocator.Get(), initial), initial ? "reset with PSO" : "reset without PSO")) {
+                return false;
+            }
+            if (initial) {
+                setRoot(list.Get(), root.Get());
+                setConstant(list.Get(), 0, 1, 0);
+                list->Dispatch(1, 1, 1);
+            }
+            ID3D12GraphicsCommandList* toSubmit = list.Get();
+            if (bundle) {
+                list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                if (!check(list->Close(), "close recorded bundle") ||
+                    !check(parentAllocator->Reset(), "reset parent allocator") ||
+                    !check(parent->Reset(parentAllocator.Get(), nullptr), "reset parent list")) {
+                    return false;
+                }
+                parent->ExecuteBundle(list.Get());
+                toSubmit = parent.Get();
+            }
+
+            const UINT64 pattern = 0x123456789ABCDEF0ull + static_cast<UINT64>(type) * 8u +
+                                   static_cast<UINT64>(entry) * 2u + pass;
+            void* mapped = nullptr;
+            if (!check(upload->Map(0, &none, &mapped), "map upload")) {
+                return false;
+            }
+            std::memcpy(mapped, &pattern, sizeof(pattern));
+            upload->Unmap(0, &bytes);
+            toSubmit->CopyBufferRegion(readback.Get(), 0, upload.Get(), 0, sizeof(pattern));
+            if (!check(toSubmit->Close(), "close recorded list")) {
+                return false;
+            }
+            ID3D12CommandList* submitted[]{toSubmit};
+            queue->ExecuteCommandLists(1, submitted);
+            const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!event) {
+                return false;
+            }
+            const bool signaled = check(signal(queue.Get(), fence.Get(), pass), "signal queue fence") &&
+                check(fence->SetEventOnCompletion(pass, event), "register queue fence event") &&
+                WaitForSingleObject(event, 10000) == WAIT_OBJECT_0 && fence->GetCompletedValue() == pass;
+            CloseHandle(event);
+            if (!signaled || !check(desktop->GetDeviceRemovedReason(), "check device after submission") ||
+                !check(readback->Map(0, &bytes, &mapped), "map readback")) {
+                std::fputs("FAIL: DEMO-LIST-01 queue submission did not complete successfully\n", stderr);
+                return false;
+            }
+            UINT64 actual = 0;
+            std::memcpy(&actual, mapped, sizeof(actual));
+            readback->Unmap(0, &none);
+            if (actual != pattern) {
+                std::fputs("FAIL: DEMO-LIST-01 incorrect command list readback\n", stderr);
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const auto checkMessages = [&] {
+        const UINT64 count = infoQueue->GetNumStoredMessages();
+        for (UINT64 index = 0; index < count; ++index) {
+            SIZE_T size = 0;
+            if (!check(infoQueue->GetMessage(index, nullptr, &size), "size Debug Layer message")) {
+                return false;
+            }
+            std::vector<uint8_t> bytes(size);
+            auto* message = reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
+            if (!check(infoQueue->GetMessage(index, message, &size), "read Debug Layer message")) {
+                return false;
+            }
+            if (message->Severity == D3D12_MESSAGE_SEVERITY_ERROR ||
+                message->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION) {
+                std::fprintf(stderr, "FAIL: DEMO-LIST-01 Debug Layer id=%d: %s\n",
+                             static_cast<int>(message->ID), message->pDescription);
+                return false;
+            }
+        }
+        infoQueue->ClearStoredMessages();
+        return true;
+    };
+    for (const auto entry : {CreateEntry::StandardSdk, CreateEntry::DeviceSlot, CreateEntry::Extended}) {
+        for (const auto type : {D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                               D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_BUNDLE}) {
+            if (entry == CreateEntry::Extended &&
+                (type == D3D12_COMMAND_LIST_TYPE_COPY || type == D3D12_COMMAND_LIST_TYPE_BUNDLE)) {
+                continue; // Kickoff and chaining flags are supported on Direct and Compute.
+            }
+            const bool recorded = exercise(type, entry);
+            if (!checkMessages() || !recorded) {
+                std::fprintf(stderr, "FAIL: DEMO-LIST-01 creation entry=%u list type=%u\n",
+                             static_cast<UINT>(entry), static_cast<UINT>(type));
+                return false;
+            }
+        }
+    }
+    std::puts("PASS: DEMO-LIST-01 standard and extended command list Reset, GPU readback, and zero Debug Layer errors");
+    return true;
+}
+
+bool TestScarlettDebugLayer(const LoadedExports& api, bool testStandardLists)
 {
     wchar_t sysDir[MAX_PATH]{};
     const UINT sysLen = GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir));
@@ -1765,6 +2007,12 @@ bool TestScarlettCopyTextureRegionCommonState(const LoadedExports& api)
         if (FAILED(alloc1->GetDevice(IID_PPV_ARGS(desktopDev.GetAddressOf()))) || !desktopDev ||
             FAILED(desktopDev.As(&infoQueue)) || !infoQueue) {
             std::fputs("FAIL: could not acquire ID3D12InfoQueue on WARP debug device\n", stderr);
+            break;
+        }
+        infoQueue->ClearStoredMessages();
+        if (testStandardLists &&
+            !TestScarlettStandardCommandLists(api, static_cast<ID3D12Device*>(rawScarlettDev),
+                                              desktopDev.Get(), infoQueue.Get())) {
             break;
         }
         infoQueue->ClearStoredMessages();
@@ -2195,7 +2443,7 @@ int main(int argc, char** argv)
 
     if (copyStateOnly) {
         if (passed) {
-            passed = TestScarlettCopyTextureRegionCommonState(api);
+            passed = TestScarlettDebugLayer(api, false);
         }
         return passed ? 0 : 1;
     }
@@ -2215,7 +2463,7 @@ int main(int argc, char** argv)
     }
 
     if (passed) {
-        passed = TestScarlettCopyTextureRegionCommonState(api);
+        passed = TestScarlettDebugLayer(api, true);
     }
 
     sanitizedRootSigBlob.Reset();

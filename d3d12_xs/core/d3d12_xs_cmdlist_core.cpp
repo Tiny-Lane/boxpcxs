@@ -417,6 +417,16 @@ void DestroyExternalPassNotifier(pc_compat::IScarlettExternalPassNotifier* notif
     delete static_cast<ScarlettCommandListExternalPassNotifier*>(notifier);
 }
 
+bool IsScarlettStandardCommandListIid(REFIID iid) noexcept
+{
+    return IsEqualIID(iid, __uuidof(IUnknown)) ||
+        IsEqualIID(iid, __uuidof(ID3D12Object)) ||
+        IsEqualIID(iid, __uuidof(ID3D12DeviceChild)) ||
+        IsEqualIID(iid, __uuidof(ID3D12CommandList)) ||
+        IsEqualIID(iid, __uuidof(ID3D12GraphicsCommandList)) ||
+        IsEqualIID(iid, kScarlettGraphicsCommandListIid);
+}
+
 HRESULT STDMETHODCALLTYPE ScarlettCommandList::QueryInterface(void* list, REFIID iid, void** out)
 {
     if (!out) {
@@ -459,8 +469,11 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::QueryInterface(void* list, REFIID
         *out = self->externalPassNotifier.get();
         return S_OK;
     }
-    if (!IsEqualIID(iid, __uuidof(IUnknown)) &&
-        !IsEqualIID(iid, self->poolView ? __uuidof(ID3D12GraphicsCommandList) : kScarlettGraphicsCommandListIid)) {
+    const bool supportsIid = self->standardView
+        ? IsScarlettStandardCommandListIid(iid)
+        : IsEqualIID(iid, __uuidof(IUnknown)) ||
+          IsEqualIID(iid, self->poolView ? __uuidof(ID3D12GraphicsCommandList) : kScarlettGraphicsCommandListIid);
+    if (!supportsIid) {
         return E_NOINTERFACE;
     }
     AddRef(list);
@@ -583,7 +596,10 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
     }
     HRESULT hr = S_OK;
     bool keptNativeOpen = false;
-    if (self->recordingGeneration == 1u &&
+    // Standard recordings submit API state directly to the native list, including
+    // state-only calls that do not update the translated recorder's dirty flags.
+    if (!self->standardView &&
+        self->recordingGeneration == 1u &&
         SUCCEEDED(self->recordingStatus) &&
         dirty == 0u &&
         self->desktop != nullptr &&
@@ -774,6 +790,14 @@ constexpr UINT kScarlettResetFlagsKnownMask =
     kScarlettResetFlagDontSyncOnCopy |
     kScarlettResetFlagForceHighPrecisionGuardband;
 
+ID3D12PipelineState* UnwrapCommandListPipelineState(ID3D12PipelineState* pipeline) noexcept
+{
+    ID3D12Pageable* graphicsNative = nullptr;
+    return pipeline_binding::GraphicsPipelineView::TryUnwrapPageable(pipeline, graphicsNative)
+        ? static_cast<ID3D12PipelineState*>(graphicsNative)
+        : ScarlettDevice::UnwrapComputePipelineProxy(pipeline);
+}
+
 void ApplyInitialPipelineState(
     ScarlettCommandList* self,
     D3D12_COMMAND_LIST_TYPE listType,
@@ -828,6 +852,12 @@ HRESULT ResetCommandListWithInitialState(
     if (!self->closed) {
         return E_FAIL;
     }
+    // Standard lists keep desktop Reset validation and bind the initial PSO atomically.
+    ID3D12PipelineState* const nativeInitialState =
+        self->standardView ? UnwrapCommandListPipelineState(initialState) : nullptr;
+    if (self->standardView && initialState && !nativeInitialState) {
+        return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+    }
     const HRESULT flushHr = FlushHeldSubmissionsForCommandList(self);
     if (FAILED(flushHr)) return flushHr;
     // The held lane must be drained before taking this lock: its worker needs
@@ -857,7 +887,7 @@ HRESULT ResetCommandListWithInitialState(
     bool skippedNativeReset = false;
     if (side) {
         if (auto token = side->TakeDeferredOpenToken()) {
-            if (token->ClaimIfMatchingAllocator(targetNativeAllocator)) {
+            if (!nativeInitialState && token->ClaimIfMatchingAllocator(targetNativeAllocator)) {
                 skippedNativeReset = true;
                 g_openListOptTelemetry.resetSkips.fetch_add(1ull, std::memory_order_relaxed);
             } else if (token->CloseIfStillOpen()) {
@@ -885,11 +915,11 @@ HRESULT ResetCommandListWithInitialState(
                 ComPtr<ID3D12GraphicsCommandList> next;
                 const bool reuse = !!spare.list;
                 if (reuse) {
-                    hr = spare.list->Reset(targetNativeAllocator, nullptr);
+                    hr = spare.list->Reset(targetNativeAllocator, nativeInitialState);
                     if (SUCCEEDED(hr)) next = std::move(spare.list);
                 } else {
                     hr = self->cachedDesktopDevice->CreateCommandList(
-                        self->nativeNodeMask, listType, targetNativeAllocator, nullptr,
+                        self->nativeNodeMask, listType, targetNativeAllocator, nativeInitialState,
                         IID_PPV_ARGS(next.GetAddressOf()));
                     if (SUCCEEDED(hr) && next) {
                         const wchar_t* typeTag = listType == D3D12_COMMAND_LIST_TYPE_DIRECT ? L"Direct" :
@@ -915,7 +945,7 @@ HRESULT ResetCommandListWithInitialState(
         }
         if (!rotated) {
             if (nativeBusy) GetPhaseProfileCounters().nativeRecordingFallback.fetch_add(1ull, std::memory_order_relaxed);
-            hr = self->desktop->Reset(targetNativeAllocator, nullptr);
+            hr = self->desktop->Reset(targetNativeAllocator, nativeInitialState);
         }
     }
     if (FAILED(hr)) {
@@ -1088,7 +1118,7 @@ HRESULT ResetCommandListWithInitialState(
             }
         }
     }
-    if (initialState != nullptr) {
+    if (!self->standardView && initialState != nullptr) {
         ApplyInitialPipelineState(self, listType, initialState);
         if (FAILED(self->recordingStatus)) {
             return self->recordingStatus;
@@ -1123,16 +1153,22 @@ void STDMETHODCALLTYPE VTableClearState(
     if (!self->desktop) {
         return;
     }
+    ID3D12PipelineState* const nativePipeline =
+        self->standardView ? UnwrapCommandListPipelineState(pipelineState) : nullptr;
+    if (self->standardView && pipelineState && !nativePipeline) {
+        self->RecordFailure("ClearState", 0x58, _ReturnAddress(), DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
+        return;
+    }
     CommandListCoreSideState* const side = FindSideState(self);
     const D3D12_COMMAND_LIST_TYPE listType = side
         ? GetCachedListTypeFromSide(self, *side)
         : self->desktop->GetType();
-    if (listType == D3D12_COMMAND_LIST_TYPE_COPY) {
+    if (!self->standardView && listType == D3D12_COMMAND_LIST_TYPE_COPY) {
         return;
     }
     FlushPendingBarriersIfAny(self);
     self->RestoreTextureStates();
-    self->desktop->ClearState(nullptr);
+    self->desktop->ClearState(nativePipeline);
     self->graphicsRecording.Reset();
     self->graphicsPipelineIdentity = nullptr;
     self->lastBoundTitleRoot = nullptr;
@@ -1168,7 +1204,7 @@ void STDMETHODCALLTYPE VTableClearState(
         side->predicationBuffer = nullptr;
         side->hasShadingRate = false;
     }
-    if (pipelineState != nullptr) {
+    if (!self->standardView && pipelineState != nullptr) {
         ApplyInitialPipelineState(self, listType, pipelineState);
     }
 }
@@ -1259,6 +1295,7 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         auto* prefix = new (std::nothrow) ScarlettCommandList(std::move(native),
             self->allocator.Get(), self->poolView, self->descriptors);
         if (!prefix) return E_OUTOFMEMORY;
+        prefix->standardView = self->standardView;
         // Initialize the ABI prefix before taking a COM reference.
         if (!prefix->stream.Initialize(self->stream.Prefix().vtable, 1)) {
             delete prefix;
@@ -1782,7 +1819,115 @@ void STDMETHODCALLTYPE VTableExecuteIndirectX(
     }
 }
 
-auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding)
+bool PrepareStandardRecording(ScarlettCommandList* self, UINT slot, void* caller)
+{
+    if (FAILED(self->recordingStatus)) {
+        return false;
+    }
+    const HRESULT hr = self->closed ? DXGI_ERROR_INVALID_CALL
+        : pipeline_binding::detail::ValidateVtableRecording(self->stream);
+    if (FAILED(hr)) {
+        self->RecordFailure("Standard command list recording", slot, caller, hr);
+        return false;
+    }
+    return true;
+}
+
+template<UINT Slot, auto Method, UINT WorkFlags = 0, class Signature = decltype(Method)>
+struct StandardCommand;
+
+template<UINT Slot, auto Method, UINT WorkFlags, class... Args>
+struct StandardCommand<Slot, Method, WorkFlags, void (STDMETHODCALLTYPE ID3D12GraphicsCommandList::*)(Args...)> {
+    static void STDMETHODCALLTYPE Record(ScarlettCommandList* self, Args... args)
+    {
+        if (!PrepareStandardRecording(self, Slot, _ReturnAddress())) {
+            return;
+        }
+        if constexpr (WorkFlags != 0u) {
+            PrepareWorkAndMarkDirty(self, WorkFlags);
+            self->RestoreTextureStates();
+        }
+        (self->desktop.Get()->*Method)(UnwrapArgument(args)...);
+    }
+
+private:
+    static ID3D12Resource* UnwrapArgument(ID3D12Resource* resource) noexcept
+    {
+        return pc_compat::ScarlettResource::Unwrap(resource);
+    }
+
+    template<class T>
+    static T UnwrapArgument(T value) noexcept
+    {
+        return value;
+    }
+};
+
+void STDMETHODCALLTYPE VTableStandardSetPipelineState(ScarlettCommandList* self, ID3D12PipelineState* pipeline)
+{
+    if (!PrepareStandardRecording(self, 0xC8, _ReturnAddress())) {
+        return;
+    }
+    ID3D12PipelineState* const native = UnwrapCommandListPipelineState(pipeline);
+    if (pipeline && !native) {
+        self->RecordFailure("SetPipelineState", 0xC8, _ReturnAddress(), DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
+        return;
+    }
+    self->desktop->SetPipelineState(native);
+}
+
+template<bool Graphics>
+void STDMETHODCALLTYPE VTableStandardSetRootTable(
+    ScarlettCommandList* self, UINT rootIndex, D3D12_GPU_DESCRIPTOR_HANDLE handle)
+{
+    constexpr UINT slot = Graphics ? 0x120 : 0x118;
+    if (!PrepareStandardRecording(self, slot, _ReturnAddress())) {
+        return;
+    }
+    D3D12_GPU_DESCRIPTOR_HANDLE native{};
+    ID3D12DescriptorHeap* heap = nullptr;
+    const HRESULT hr = self->descriptors ? self->descriptors->ResolveGpu(handle.ptr, 1, native, &heap) : E_FAIL;
+    const auto active = std::span(self->activeDesktopDescriptorHeaps).first(self->activeDesktopDescriptorHeapCount);
+    // A bundle can inherit the parent's heaps. Native ExecuteBundle validates
+    // that the resolved heap matches the parent's binding.
+    const bool inheritsHeaps = self->titleListType == D3D12_COMMAND_LIST_TYPE_BUNDLE && active.empty();
+    if (FAILED(hr) || (!inheritsHeaps && std::find(active.begin(), active.end(), heap) == active.end())) {
+        self->RecordFailure("SetRootDescriptorTable", slot, _ReturnAddress(), FAILED(hr) ? hr : E_INVALIDARG,
+                            rootIndex, handle.ptr);
+        return;
+    }
+    if constexpr (Graphics) {
+        self->desktop->SetGraphicsRootDescriptorTable(rootIndex, native);
+    } else {
+        self->desktop->SetComputeRootDescriptorTable(rootIndex, native);
+    }
+}
+
+void STDMETHODCALLTYPE VTableExecuteBundle(ScarlettCommandList* self, ID3D12GraphicsCommandList* bundle)
+{
+    if (!PrepareStandardRecording(self, 0xD8, _ReturnAddress())) {
+        return;
+    }
+    if (!bundle || self->titleListType != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        self->RecordFailure("ExecuteBundle", 0xD8, _ReturnAddress(), E_INVALIDARG);
+        return;
+    }
+    if (IsScarlettCommandListVTable(*reinterpret_cast<const void* const*>(bundle))) {
+        const auto* wrapper = reinterpret_cast<const ScarlettCommandList*>(bundle);
+        if (wrapper->titleListType != D3D12_COMMAND_LIST_TYPE_BUNDLE || !wrapper->closed ||
+            FAILED(wrapper->recordingStatus) ||
+            FAILED(pipeline_binding::detail::ValidateVtableRecording(wrapper->stream))) {
+            self->RecordFailure("ExecuteBundle", 0xD8, _ReturnAddress(), DXGI_ERROR_INVALID_CALL);
+            return;
+        }
+        bundle = wrapper->desktop.Get();
+    }
+    PrepareWorkAndMarkDirty(self, kDirtyIa | kDirtyDrawOrIndirect | kDirtyTransfers);
+    self->RestoreTextureStates();
+    self->desktop->ExecuteBundle(bundle);
+}
+
+auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bool standardView = false)
 {
     // Cover through 0x600 so Scarlett ID3D12GraphicsCommandList7..10 / console extension slots
     // (such as Enhanced Barriers at +0x490) never index past the vtable into adjacent static tables.
@@ -1873,6 +2018,44 @@ auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding)
     table[0x458 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableResetX);
     table[0x460 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableResourceBarrierX0x460);
     table[0x490 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::BarrierX);
+    if (standardView) {
+        // Standard lists record native commands while retaining the Scarlett object ABI.
+        using List = ID3D12GraphicsCommandList;
+        const auto forward = [&]<UINT Slot, auto Method, UINT WorkFlags = 0>() {
+            table[Slot / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&StandardCommand<Slot, Method, WorkFlags>::Record);
+        };
+        constexpr UINT draw = kDirtyIa | kDirtyDrawOrIndirect | kDirtyTransfers;
+        forward.operator()<0x60, &List::DrawInstanced, draw>();
+        forward.operator()<0x68, &List::DrawIndexedInstanced, draw>();
+        forward.operator()<0x70, &List::Dispatch, kDirtyCompute>();
+        forward.operator()<0x90, &List::CopyTiles, kDirtyTransfers>();
+        forward.operator()<0xA0, &List::IASetPrimitiveTopology>();
+        forward.operator()<0xA8, &List::RSSetViewports>();
+        forward.operator()<0xB0, &List::RSSetScissorRects>();
+        forward.operator()<0xB8, &List::OMSetBlendFactor>();
+        forward.operator()<0xC0, &List::OMSetStencilRef>();
+        table[0xC8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableStandardSetPipelineState);
+        table[0xD8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableExecuteBundle);
+        forward.operator()<0x108, &List::SetComputeRootSignature>();
+        forward.operator()<0x110, &List::SetGraphicsRootSignature>();
+        table[0x118 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableStandardSetRootTable<false>);
+        table[0x120 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableStandardSetRootTable<true>);
+        forward.operator()<0x128, &List::SetComputeRoot32BitConstant>();
+        forward.operator()<0x130, &List::SetGraphicsRoot32BitConstant>();
+        forward.operator()<0x138, &List::SetComputeRoot32BitConstants>();
+        forward.operator()<0x140, &List::SetGraphicsRoot32BitConstants>();
+        forward.operator()<0x148, &List::SetComputeRootConstantBufferView>();
+        forward.operator()<0x150, &List::SetGraphicsRootConstantBufferView>();
+        forward.operator()<0x158, &List::SetComputeRootShaderResourceView>();
+        forward.operator()<0x160, &List::SetGraphicsRootShaderResourceView>();
+        forward.operator()<0x168, &List::SetComputeRootUnorderedAccessView>();
+        forward.operator()<0x170, &List::SetGraphicsRootUnorderedAccessView>();
+        forward.operator()<0x178, &List::IASetIndexBuffer>();
+        forward.operator()<0x180, &List::IASetVertexBuffers>();
+        forward.operator()<0x188, &List::SOSetTargets>();
+        table[0x190 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetRenderTargetsX);
+        forward.operator()<0x1E8, &List::ExecuteIndirect, draw>();
+    }
     FillNullVtableSlots<ScarlettCommandList>(table);
     return table;
 }
@@ -1880,11 +2063,15 @@ auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding)
 const auto kScarlettCommandListVTable = MakeScarlettCommandListVTable(false, false);
 const auto kScarlettGraphicsBindingListVTable = MakeScarlettCommandListVTable(true, true);
 const auto kScarlettComputeBindingListVTable = MakeScarlettCommandListVTable(false, true);
+const auto kScarlettStandardListVTable = MakeScarlettCommandListVTable(false, false, true);
 
 } // namespace
 
-const FARPROC* GetScarlettCommandListVTable(bool graphicsBinding, bool computeBinding) noexcept
+const FARPROC* GetScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bool standardView) noexcept
 {
+    if (standardView) {
+        return kScarlettStandardListVTable.data();
+    }
     return graphicsBinding
         ? kScarlettGraphicsBindingListVTable.data()
         : (computeBinding
@@ -1896,7 +2083,8 @@ bool IsScarlettCommandListVTable(const void* vtable) noexcept
 {
     return vtable == kScarlettCommandListVTable.data() ||
         vtable == kScarlettGraphicsBindingListVTable.data() ||
-        vtable == kScarlettComputeBindingListVTable.data();
+        vtable == kScarlettComputeBindingListVTable.data() ||
+        vtable == kScarlettStandardListVTable.data();
 }
 
 bool ScarlettCommandList::TryDispatchTranslatedMesh(

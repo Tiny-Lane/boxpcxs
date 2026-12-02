@@ -1359,6 +1359,7 @@ struct ScarlettCommandList {
     std::atomic<ULONG> refs{1};
     HRESULT recordingStatus = S_OK;
     bool poolView = false;
+    bool standardView = false;
     bool closed = false;
     ComPtr<ID3D12Device> cachedDesktopDevice;
 
@@ -1595,7 +1596,8 @@ struct ScarlettCommandList {
 
 static_assert(std::is_standard_layout_v<ScarlettCommandList>);
 static_assert(offsetof(ScarlettCommandList, stream) == 0);
-const FARPROC* GetScarlettCommandListVTable(bool graphicsBinding, bool computeBinding) noexcept;
+bool IsScarlettStandardCommandListIid(REFIID iid) noexcept;
+const FARPROC* GetScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bool standardView) noexcept;
 bool IsScarlettCommandListVTable(const void* vtable) noexcept;
 void NotifyTargetedUmaTexturesInvalidated(std::span<ID3D12Resource* const> textures) noexcept;
 void EvictSharedReadOnlyTableLeaseCache() noexcept;
