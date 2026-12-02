@@ -578,4 +578,20 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     uint32_t* outWwStripeMask = nullptr,
     uint8_t* outCleanClass = nullptr) noexcept;
 
+// Shared buffer-span accumulation and coalescing helpers (defined in uma_buffer_refresh_tables.cpp).
+void AccumulateCoalescedBufferSpan(
+    std::vector<ThreadLocalScratch::CoalescedBufferSpan>& spans,
+    bool& needsSpanSort,
+    ThreadLocalScratch::FastResAccumSlot* slot,
+    ID3D12Resource* resPtr,
+    UINT64 baseAddr,
+    UINT64 backingBytesVal,
+    UINT64 widthVal,
+    UINT64 byteOffset,
+    UINT64 byteEnd);
+
+size_t CoalesceBufferSpansInPlace(
+    std::vector<ThreadLocalScratch::CoalescedBufferSpan>& spans,
+    bool needsSpanSort) noexcept;
+
 } // namespace pc_compat::d3d12_internal::uma_refresh_detail

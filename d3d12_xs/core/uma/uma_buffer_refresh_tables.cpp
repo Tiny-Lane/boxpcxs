@@ -12,6 +12,109 @@
 #include <utility>
 
 namespace pc_compat::d3d12_internal {
+namespace uma_refresh_detail {
+
+void AccumulateCoalescedBufferSpan(
+    std::vector<ThreadLocalScratch::CoalescedBufferSpan>& spans,
+    bool& needsSpanSort,
+    ThreadLocalScratch::FastResAccumSlot* slot,
+    ID3D12Resource* resPtr,
+    UINT64 baseAddr,
+    UINT64 backingBytesVal,
+    UINT64 widthVal,
+    UINT64 byteOffset,
+    UINT64 byteEnd)
+{
+    if (byteEnd <= byteOffset) {
+        return;
+    }
+    if (slot != nullptr) {
+        auto tryMergeInto = [&](uint32_t spanIdx) noexcept -> bool {
+            auto& existing = spans[spanIdx];
+            if (byteOffset >= existing.begin && byteEnd <= existing.end) {
+                return true;
+            }
+            if (byteOffset <= existing.end && byteEnd >= existing.begin) {
+                existing.begin = (std::min)(existing.begin, byteOffset);
+                existing.end = (std::max)(existing.end, byteEnd);
+                if (existing.begin == 0ull && existing.end >= widthVal) {
+                    slot->coversFullBuffer = 1u;
+                }
+                return true;
+            }
+            return false;
+        };
+        if (slot->spanCount > 0u) {
+            if (tryMergeInto(slot->lastSpanIdx)) {
+                return;
+            }
+            if (slot->firstSpanIdx != slot->lastSpanIdx && tryMergeInto(slot->firstSpanIdx)) {
+                return;
+            }
+        }
+        const uint32_t newIdx = static_cast<uint32_t>(spans.size());
+        spans.push_back(ThreadLocalScratch::CoalescedBufferSpan{
+            resPtr, baseAddr, backingBytesVal, byteOffset, byteEnd});
+        if (slot->spanCount == 0u) {
+            slot->firstSpanIdx = newIdx;
+        } else {
+            needsSpanSort = true;
+        }
+        slot->lastSpanIdx = newIdx;
+        ++slot->spanCount;
+        if (byteOffset == 0ull && byteEnd >= widthVal) {
+            slot->coversFullBuffer = 1u;
+        }
+        return;
+    }
+    spans.push_back(ThreadLocalScratch::CoalescedBufferSpan{
+        resPtr, baseAddr, backingBytesVal, byteOffset, byteEnd});
+    needsSpanSort = true;
+}
+
+size_t CoalesceBufferSpansInPlace(
+    std::vector<ThreadLocalScratch::CoalescedBufferSpan>& spans,
+    bool needsSpanSort) noexcept
+{
+    const size_t spanCount = spans.size();
+    if (spanCount == 0u) {
+        return 0u;
+    }
+    if (needsSpanSort && spanCount > 1u) {
+        std::sort(spans.begin(), spans.end(),
+                  [](const ThreadLocalScratch::CoalescedBufferSpan& a,
+                     const ThreadLocalScratch::CoalescedBufferSpan& b) noexcept {
+                      if (a.res != b.res) {
+                          return a.res < b.res;
+                      }
+                      if (a.begin != b.begin) {
+                          return a.begin < b.begin;
+                      }
+                      return a.end < b.end;
+                  });
+    }
+    size_t writeIdx = 0u;
+    for (size_t idx = 0u; idx < spanCount; ) {
+        auto merged = spans[idx++];
+        while (idx < spanCount &&
+               spans[idx].res == merged.res &&
+               spans[idx].begin <= merged.end) {
+            if (spans[idx].end > merged.end) {
+                merged.end = spans[idx].end;
+            }
+            ++idx;
+        }
+        if (merged.end <= merged.begin) {
+            continue;
+        }
+        spans[writeIdx++] = merged;
+    }
+    spans.resize(writeIdx);
+    return writeIdx;
+}
+
+} // namespace uma_refresh_detail
+
 namespace {
 
 using Microsoft::WRL::ComPtr;
@@ -333,62 +436,6 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     std::array<uint16_t, kMaxTableScanSlots> inspectedSrvIndices{};
 
     try {
-        auto accumulateSpan = [&](ThreadLocalScratch::FastResAccumSlot* slot,
-                                  ID3D12Resource* resPtr,
-                                  UINT64 baseAddr,
-                                  UINT64 backingBytesVal,
-                                  UINT64 widthVal,
-                                  UINT64 byteOffset,
-                                  UINT64 byteEnd) {
-            if (slot != nullptr) {
-                if (slot->spanCount > 0u) {
-                    auto& lastSpan = tls.tableSpans[slot->lastSpanIdx];
-                    if (byteOffset >= lastSpan.begin && byteEnd <= lastSpan.end) {
-                        return;
-                    }
-                    if (byteOffset <= lastSpan.end && byteEnd >= lastSpan.begin) {
-                        lastSpan.begin = (std::min)(lastSpan.begin, byteOffset);
-                        lastSpan.end = (std::max)(lastSpan.end, byteEnd);
-                        if (lastSpan.begin == 0ull && lastSpan.end >= widthVal) {
-                            slot->coversFullBuffer = 1u;
-                        }
-                        return;
-                    }
-                    if (slot->firstSpanIdx != slot->lastSpanIdx) {
-                        auto& firstSpan = tls.tableSpans[slot->firstSpanIdx];
-                        if (byteOffset >= firstSpan.begin && byteEnd <= firstSpan.end) {
-                            return;
-                        }
-                        if (byteOffset <= firstSpan.end && byteEnd >= firstSpan.begin) {
-                            firstSpan.begin = (std::min)(firstSpan.begin, byteOffset);
-                            firstSpan.end = (std::max)(firstSpan.end, byteEnd);
-                            if (firstSpan.begin == 0ull && firstSpan.end >= widthVal) {
-                                slot->coversFullBuffer = 1u;
-                            }
-                            return;
-                        }
-                    }
-                }
-                const uint32_t newIdx = static_cast<uint32_t>(tls.tableSpans.size());
-                tls.tableSpans.push_back(ThreadLocalScratch::CoalescedBufferSpan{
-                    resPtr, baseAddr, backingBytesVal, byteOffset, byteEnd});
-                if (slot->spanCount == 0u) {
-                    slot->firstSpanIdx = newIdx;
-                } else {
-                    needsSpanSort = true;
-                }
-                slot->lastSpanIdx = newIdx;
-                ++slot->spanCount;
-                if (byteOffset == 0ull && byteEnd >= widthVal) {
-                    slot->coversFullBuffer = 1u;
-                }
-                return;
-            }
-            tls.tableSpans.push_back(ThreadLocalScratch::CoalescedBufferSpan{
-                resPtr, baseAddr, backingBytesVal, byteOffset, byteEnd});
-            needsSpanSort = true;
-        };
-
         for (UINT si = 0u; si < srvTokenCount; ++si) {
             const auto& token = tokens[tls.tableSrvIndices[si]];
             // A resolved lazy SRV is as eligible for local deduplication as
@@ -497,7 +544,9 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
             const UINT64 byteEnd = (byteLen <= UINT64_MAX - byteOffset)
                 ? (byteOffset + byteLen)
                 : UINT64_MAX;
-            accumulateSpan(slot, rawRes, baseAddr, backingBytesVal, widthVal, byteOffset, byteEnd);
+            AccumulateCoalescedBufferSpan(
+                tls.tableSpans, needsSpanSort, slot, rawRes,
+                baseAddr, backingBytesVal, widthVal, byteOffset, byteEnd);
         }
     } catch (...) {
         if (localTableBufSrvs != 0ull) {
@@ -528,37 +577,13 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     std::array<ThreadLocalScratch::PageRangePod, ThreadLocalScratch::TableMemoEntry::kMaxTrackedRanges> trackedRanges{};
     uint8_t trackedRangeCount = 0u;
     uint8_t trackedRangeOverflow = 0u;
-    const size_t spanCount = tls.tableSpans.size();
-    if (needsSpanSort && spanCount > 1u) {
-        std::sort(tls.tableSpans.begin(), tls.tableSpans.end(),
-                  [](const ThreadLocalScratch::CoalescedBufferSpan& a,
-                     const ThreadLocalScratch::CoalescedBufferSpan& b) noexcept {
-                      if (a.res != b.res) {
-                          return a.res < b.res;
-                      }
-                      if (a.begin != b.begin) {
-                          return a.begin < b.begin;
-                      }
-                      return a.end < b.end;
-                  });
-    }
+    const size_t mergedSpanCount = CoalesceBufferSpansInPlace(tls.tableSpans, needsSpanSort);
     // The per-list range memo can cover unmonitored memory. Preserve GPU
     // copy notifications while disabling that shortcut for table scans.
     auto rangeCtx = ctx;
     rangeCtx.listKey = nullptr;
-    for (size_t idx = 0u; idx < spanCount; ) {
-        ThreadLocalScratch::CoalescedBufferSpan merged = tls.tableSpans[idx++];
-        while (idx < spanCount &&
-               tls.tableSpans[idx].res == merged.res &&
-               tls.tableSpans[idx].begin <= merged.end) {
-            if (tls.tableSpans[idx].end > merged.end) {
-                merged.end = tls.tableSpans[idx].end;
-            }
-            ++idx;
-        }
-        if (merged.end <= merged.begin) {
-            continue;
-        }
+    for (size_t idx = 0u; idx < mergedSpanCount; ++idx) {
+        const auto& merged = tls.tableSpans[idx];
         if (tableMemoStore != nullptr && trackedRangeOverflow == 0u) {
             UINT64 cFirst = 0ull;
             UINT64 cLast = UINT64_MAX;
@@ -787,91 +812,23 @@ UINT RefreshBindlessHeapUmaBuffers(
             const UINT64 byteEnd = (byteLen <= UINT64_MAX - byteOffset)
                 ? (byteOffset + byteLen)
                 : UINT64_MAX;
-            if (slot != nullptr) {
-                if (slot->spanCount > 0u) {
-                    auto& lastSpan = tls.tableSpans[slot->lastSpanIdx];
-                    if (byteOffset >= lastSpan.begin && byteEnd <= lastSpan.end) {
-                        continue;
-                    }
-                    if (byteOffset <= lastSpan.end && byteEnd >= lastSpan.begin) {
-                        lastSpan.begin = (std::min)(lastSpan.begin, byteOffset);
-                        lastSpan.end = (std::max)(lastSpan.end, byteEnd);
-                        if (lastSpan.begin == 0ull && lastSpan.end >= curWidth) {
-                            slot->coversFullBuffer = 1u;
-                        }
-                        continue;
-                    }
-                    if (slot->firstSpanIdx != slot->lastSpanIdx) {
-                        auto& firstSpan = tls.tableSpans[slot->firstSpanIdx];
-                        if (byteOffset >= firstSpan.begin && byteEnd <= firstSpan.end) {
-                            continue;
-                        }
-                        if (byteOffset <= firstSpan.end && byteEnd >= firstSpan.begin) {
-                            firstSpan.begin = (std::min)(firstSpan.begin, byteOffset);
-                            firstSpan.end = (std::max)(firstSpan.end, byteEnd);
-                            if (firstSpan.begin == 0ull && firstSpan.end >= curWidth) {
-                                slot->coversFullBuffer = 1u;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                const uint32_t newIdx = static_cast<uint32_t>(tls.tableSpans.size());
-                tls.tableSpans.push_back(ThreadLocalScratch::CoalescedBufferSpan{
-                    res, curBase, curBacking, byteOffset, byteEnd});
-                if (slot->spanCount == 0u) {
-                    slot->firstSpanIdx = newIdx;
-                } else {
-                    needsSpanSort = true;
-                }
-                slot->lastSpanIdx = newIdx;
-                ++slot->spanCount;
-                if (byteOffset == 0ull && byteEnd >= curWidth) {
-                    slot->coversFullBuffer = 1u;
-                }
-                continue;
-            }
-            tls.tableSpans.push_back(ThreadLocalScratch::CoalescedBufferSpan{
-                res, curBase, curBacking, byteOffset, byteEnd});
-            needsSpanSort = true;
+            AccumulateCoalescedBufferSpan(
+                tls.tableSpans, needsSpanSort, slot, res,
+                curBase, curBacking, curWidth, byteOffset, byteEnd);
         }
     } catch (...) {
         g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
         return 0u;
     }
 
-    const size_t spanCount = tls.tableSpans.size();
-    if (needsSpanSort && spanCount > 1u) {
-        std::sort(tls.tableSpans.begin(), tls.tableSpans.end(),
-                  [](const ThreadLocalScratch::CoalescedBufferSpan& a,
-                     const ThreadLocalScratch::CoalescedBufferSpan& b) noexcept {
-                      if (a.res != b.res) {
-                          return a.res < b.res;
-                      }
-                      if (a.begin != b.begin) {
-                          return a.begin < b.begin;
-                      }
-                      return a.end < b.end;
-                  });
-    }
+    const size_t mergedSpanCount = CoalesceBufferSpansInPlace(tls.tableSpans, needsSpanSort);
     UmaBufferRefreshContext localCtx = ctx;
     if (localCtx.frameKey == 0ull && frameKey != 0ull) {
         localCtx.frameKey = frameKey;
     }
     UINT syncedCount = 0u;
-    for (size_t idx = 0u; idx < spanCount; ) {
-        ThreadLocalScratch::CoalescedBufferSpan merged = tls.tableSpans[idx++];
-        while (idx < spanCount &&
-               tls.tableSpans[idx].res == merged.res &&
-               tls.tableSpans[idx].begin <= merged.end) {
-            if (tls.tableSpans[idx].end > merged.end) {
-                merged.end = tls.tableSpans[idx].end;
-            }
-            ++idx;
-        }
-        if (merged.end <= merged.begin) {
-            continue;
-        }
+    for (size_t idx = 0u; idx < mergedSpanCount; ++idx) {
+        const auto& merged = tls.tableSpans[idx];
         const UmaBufferRefreshResult r = RefreshUmaBufferRangeInternal(
             localCtx, merged.res, merged.baseAddress, merged.backingBytes,
             merged.begin, merged.end - merged.begin, nullptr, nullptr);
