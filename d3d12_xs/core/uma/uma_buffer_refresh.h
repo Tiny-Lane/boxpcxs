@@ -206,13 +206,30 @@ inline void AccumulateUmaSrvTokenDigest(
     UINT64& ioLo,
     UINT64& ioHi) noexcept
 {
-    const UINT64 w0 = (static_cast<UINT64>(slotIndex) << 32u) | static_cast<UINT64>(token.kindAndGen);
-    const UINT64 w1 = (static_cast<UINT64>(token.view.recordId) << 32u) |
-                      static_cast<UINT64>(token.view.encodedStride);
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    UINT64 w0 = 0ull;
+    UINT64 w1 = 0ull;
+    UINT64 w3 = 0ull;
+    const uint32_t pendingContentId = static_cast<uint32_t>(token.view.reserved >> 32u);
+    if (Bridge::IsPendingRawToken(token) && pendingContentId != 0u) {
+        // Canonicalize interned PendingRaw SRVs by (kind, contentId, contentHash) so
+        // transient staging heapId / slotIndex / localSeq churn does not thrash TableMemo.
+        // Non-PendingRaw tokens always carry non-zero gen in bits [4..31], so keeping
+        // bits [4..31] zero here keeps the two key spaces strictly disjoint.
+        w0 = (static_cast<UINT64>(slotIndex) << 32u) | static_cast<UINT64>(token.kindAndGen & 0xFu);
+        w1 = (static_cast<UINT64>(Bridge::kPendingRawRecordFlag) << 32u) |
+             static_cast<UINT64>(pendingContentId);
+        w3 = static_cast<UINT64>(pendingContentId);
+    } else {
+        w0 = (static_cast<UINT64>(slotIndex) << 32u) | static_cast<UINT64>(token.kindAndGen);
+        w1 = (static_cast<UINT64>(token.view.recordId) << 32u) |
+             static_cast<UINT64>(token.view.encodedStride);
+        w3 = token.view.reserved;
+    }
     ioLo = (ioLo ^ w0) * 0x100000001B3ull;
     ioLo = (ioLo ^ w1) * 0x100000001B3ull;
     ioLo = (ioLo ^ token.view.contentHash) * 0x100000001B3ull;
-    ioLo = (ioLo ^ token.view.reserved) * 0x100000001B3ull;
+    ioLo = (ioLo ^ w3) * 0x100000001B3ull;
     ioHi = (ioHi ^ (w1 + 0x9E3779B97F4A7C15ull)) * 0xBF58476D1CE4E5B9ull;
     ioHi = (ioHi ^ (token.view.contentHash ^ (w0 >> 17u))) * 0x94D049BB133111EBull;
 }

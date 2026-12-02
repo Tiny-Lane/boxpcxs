@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <utility>
 #include <vector>
 
@@ -82,7 +83,8 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     bool* outInStreamingPool,
     bool* outUsedRoGuard,
     uint32_t* outWwStripeMask,
-    uint8_t* outCleanClass) noexcept
+    uint8_t* outCleanClass,
+    std::shared_ptr<const BufferState>* outBufferState) noexcept
 {
     if (outInStreamingPool) {
         *outInStreamingPool = false;
@@ -95,6 +97,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     }
     if (outCleanClass) {
         *outCleanClass = 0u;
+    }
+    if (outBufferState) {
+        outBufferState->reset();
     }
     UmaBufferRefreshResult result{};
     if (!UmaBufferRefreshEnabled()) {
@@ -121,11 +126,11 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     auto& roDisarmTracker = GetRoDisarmTracker();
     auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
     const UINT64 curResetEpoch = g_resetEpoch.load(std::memory_order_acquire);
-    const UINT64 curForgetEpoch = g_forgetEpoch.load(std::memory_order_acquire);
     const UINT64 curDsGlobalSeq = dsTracker.globalSeq.load(std::memory_order_acquire);
     const UINT64 curDsNonStreamSeq = dsTracker.nonStreamingSeq.load(std::memory_order_acquire);
     const UINT64 curPoolRemapEpoch = g_streamingPoolRemapEpoch.load(std::memory_order_acquire);
     const UINT64 curRoDisarmSeq = roDisarmTracker.globalSeq.load(std::memory_order_acquire);
+    const UINT64 curGpuOwnershipEpoch = pc_compat::GpuWrittenResourceTracker::Instance().OwnershipEpoch();
     UINT64 cachedXmemMapGen = UINT64_MAX;
     const auto getXmemMapGen = [&]() noexcept -> UINT64 {
         if (cachedXmemMapGen == UINT64_MAX) {
@@ -136,14 +141,17 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     bool memoInStreaming = false;
     bool memoUsesRoGuard = false;
     bool memoEventProtected = false;
+    bool memoHasGpuWritten = false;
+    std::shared_ptr<const BufferState> memoBufferState;
     if (auto* memo = (!ctx.forceRescan && ctx.listKey != nullptr) ? tls.EnsureMemo() : nullptr;
         memo != nullptr &&
         memo->Contains(nativeBuffer, titleBaseAddr,
-                          offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
+                          offsetBytes, rangeBytes, curResetEpoch,
                           curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, cachedXmemMapGen,
-                          curRoDisarmSeq, roGuard,
+                          curRoDisarmSeq, curGpuOwnershipEpoch, roGuard,
                           dsTracker, remapTracker, roDisarmTracker,
-                          &memoInStreaming, &memoUsesRoGuard, &memoEventProtected)) {
+                          &memoInStreaming, &memoUsesRoGuard, &memoEventProtected,
+                          &memoHasGpuWritten, outBufferState ? &memoBufferState : nullptr)) {
         if (outInStreamingPool) {
             *outInStreamingPool = memoInStreaming;
         }
@@ -151,7 +159,12 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             *outUsedRoGuard = memoUsesRoGuard;
         }
         if (outCleanClass) {
-            *outCleanClass = memoEventProtected ? uint8_t{2u} : uint8_t{0u};
+            *outCleanClass = memoEventProtected
+                ? (memoHasGpuWritten ? uint8_t{3u} : uint8_t{2u})
+                : uint8_t{0u};
+        }
+        if (outBufferState) {
+            *outBufferState = std::move(memoBufferState);
         }
         g_stats.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
         result.status = UmaBufferRefreshStatus::UpToDate;
@@ -164,8 +177,515 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         result.status = UmaBufferRefreshStatus::Error;
         return result;
     }
+    const auto setOutState = [&]() noexcept {
+        if (outBufferState) {
+            *outBufferState = state;
+        }
+    };
 
-    std::lock_guard<std::mutex> stateLock(state->syncMutex);
+    // Concurrent reader fast path under std::shared_lock: validate already-landed clean
+    // states (inPlace, readback, CleanSpanEntry, wholeBufferUniformWw, wholeGpuWritten)
+    // without serializing multiple compute threads reading the same shared buffer.
+    // Never mutate non-atomic BufferState or CleanSpanEntry fields here; upgrade to
+    // std::unique_lock below on any miss, mixed span, dirty page, or state installation.
+    {
+        std::shared_lock<std::shared_mutex> readLock(state->syncMutex);
+        const bool identityMatches =
+            state->initialized &&
+            state->titleBaseAddr == titleBaseAddr &&
+            state->backingBytes == backingBytes &&
+            state->alive.load(std::memory_order_acquire);
+        if (identityMatches) {
+            if (state->isInPlace) {
+                if (!ctx.forceRescan && ctx.listKey != nullptr) {
+                    if (auto* memo = tls.EnsureMemo()) {
+                        memo->Record(state, nativeBuffer, titleBaseAddr,
+                                    offsetBytes, rangeBytes, curResetEpoch,
+                                    curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, 0ull,
+                                    0ull, curRoDisarmSeq, curGpuOwnershipEpoch,
+                                    false, false, /*eventProtected=*/true, /*hasGpuWritten=*/false);
+                    }
+                }
+                if (outCleanClass) {
+                    *outCleanClass = 2u;
+                }
+                setOutState();
+                result.status = UmaBufferRefreshStatus::UpToDate;
+                return result;
+            }
+            if (state->isReadbackHeap) {
+                setOutState();
+                result.status = UmaBufferRefreshStatus::SkippedReadbackHeap;
+                return result;
+            }
+            if (state->landed) {
+                const UINT64 effectiveSpan = (state->backingBytes > 0ull)
+                    ? (std::min)(state->bufferWidth, state->backingBytes)
+                    : state->bufferWidth;
+                if (offsetBytes >= effectiveSpan) {
+                    result.status = UmaBufferRefreshStatus::SkippedInvalid;
+                    return result;
+                }
+                const UINT64 clampedLen = (std::min)(rangeBytes, effectiveSpan - offsetBytes);
+                if (clampedLen == 0ull) {
+                    result.status = UmaBufferRefreshStatus::SkippedInvalid;
+                    return result;
+                }
+                const UINT32 pageShift = state->pageShift;
+                const size_t firstPage = static_cast<size_t>(offsetBytes >> pageShift);
+                const size_t lastPage = static_cast<size_t>((offsetBytes + clampedLen - 1ull) >> pageShift);
+                if (firstPage >= state->pages.size() || lastPage >= state->pages.size()) {
+                    result.status = UmaBufferRefreshStatus::SkippedInvalid;
+                    return result;
+                }
+                if (!state->isCpuWritableHeap) {
+                    if (!ctx.cmdList || (!ctx.deferGpuCopyToPrologue && !ctx.transferResources) ||
+                        ctx.cmdList->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
+                        result.status = UmaBufferRefreshStatus::SkippedInvalid;
+                        return result;
+                    }
+                }
+
+                const size_t pageCount = lastPage - firstPage + 1u;
+                const UINT64 spanStart = static_cast<UINT64>(firstPage) << pageShift;
+                const UINT64 spanEnd = (std::min)(effectiveSpan, static_cast<UINT64>(lastPage + 1u) << pageShift);
+                const UINT64 spanBytes = spanEnd - spanStart;
+                const bool inStreamingPool =
+                    pc_compat::IsAddressInStreamingPagePool(titleBaseAddr + spanStart, spanBytes);
+                const bool checkGpuWritten =
+                    (!state->isCpuWritableHeap || state->heapType == D3D12_HEAP_TYPE_GPU_UPLOAD);
+                auto& gpuWritten = pc_compat::GpuWrittenResourceTracker::Instance();
+                bool wholeGpuWritten = false;
+                HRESULT gpuSnapshot = S_FALSE;
+                if (checkGpuWritten) {
+                    const UINT64 curGpuWriteEpoch = gpuWritten.GlobalWriteEpoch();
+                    if (state->cachedNoGpuWriteEpoch.load(std::memory_order_acquire) == curGpuWriteEpoch) {
+                        tls.gpuWrittenRanges.clear();
+                        gpuSnapshot = S_FALSE;
+                    } else {
+                        gpuSnapshot = gpuWritten.GetRangeSnapshot(nativeBuffer, tls.gpuWrittenRanges, wholeGpuWritten);
+                        if (gpuSnapshot == S_FALSE && curGpuWriteEpoch != UINT64_MAX) {
+                            state->cachedNoGpuWriteEpoch.store(curGpuWriteEpoch, std::memory_order_release);
+                        } else if (gpuSnapshot == S_OK) {
+                            state->cachedNoGpuWriteEpoch.store(UINT64_MAX, std::memory_order_release);
+                        }
+                    }
+                }
+                if (FAILED(gpuSnapshot)) {
+                    g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
+                    result.status = UmaBufferRefreshStatus::Error;
+                    return result;
+                }
+                const bool hasGpuWrittenRanges = (gpuSnapshot == S_OK);
+                const UINT64 bufferTitleEnd = (effectiveSpan <= UINT64_MAX - titleBaseAddr)
+                    ? (titleBaseAddr + effectiveSpan)
+                    : UINT64_MAX;
+                const bool roGuardGlobalEnabled = pc_compat::ScarlettReadOnlyPageGuard::IsEnabled();
+                const UINT64 spanStartVa = titleBaseAddr + spanStart;
+                const UINT64 spanEndVa = titleBaseAddr + spanEnd;
+                const UINT64 spanFirstRoPage = spanStartVa & ~(kTitlePageBytes - 1ull);
+                const UINT64 spanLastRoPage = (spanEndVa - 1ull) & ~(kTitlePageBytes - 1ull);
+                const bool spanAllPagesRoGuardable =
+                    spanFirstRoPage >= titleBaseAddr &&
+                    spanLastRoPage < bufferTitleEnd &&
+                    (bufferTitleEnd - spanLastRoPage) >= kTitlePageBytes;
+                const UINT64 firstInteriorRoPage = (spanStartVa <= UINT64_MAX - (kTitlePageBytes - 1ull))
+                    ? ((spanStartVa + (kTitlePageBytes - 1ull)) & ~(kTitlePageBytes - 1ull))
+                    : 0ull;
+                const bool largeSpanHasInteriorRoPages =
+                    (pageShift == kLargePageShift) &&
+                    firstInteriorRoPage >= titleBaseAddr &&
+                    firstInteriorRoPage < spanEndVa &&
+                    firstInteriorRoPage < bufferTitleEnd &&
+                    (bufferTitleEnd - firstInteriorRoPage) >= kTitlePageBytes;
+                constexpr UINT64 kSmallBidirectionalWwThreshold = 256ull * 1024ull;
+                const bool hasPartialGpuWrittenRanges = hasGpuWrittenRanges && !wholeGpuWritten;
+                const bool smallPartialGpuWw =
+                    hasPartialGpuWrittenRanges &&
+                    !inStreamingPool &&
+                    !state->wwUnsupported &&
+                    effectiveSpan <= kSmallBidirectionalWwThreshold;
+                const bool preferRoGuardOverWw =
+                    !inStreamingPool &&
+                    roGuardGlobalEnabled &&
+                    !state->preferWriteWatchOverRo &&
+                    !smallPartialGpuWw &&
+                    (spanAllPagesRoGuardable || largeSpanHasInteriorRoPages);
+
+                bool hasSpanCanon = false;
+                UINT64 spanCanonFirst = 0ull;
+                UINT64 spanCanonLast = UINT64_MAX;
+                UINT64 spanAltFirst = 0ull;
+                UINT64 spanAltLast = 0ull;
+                const auto ensureSpanCanon = [&]() noexcept {
+                    if (!hasSpanCanon) {
+                        CanonicalizeTitleRangePages(titleBaseAddr + spanStart, spanBytes, spanCanonFirst, spanCanonLast);
+                        ComputeTitleRangeAltAliasPages(
+                            titleBaseAddr + spanStart, spanBytes, inStreamingPool, spanAltFirst, spanAltLast);
+                        hasSpanCanon = true;
+                    }
+                };
+
+                // Shared-lock Fast Path 1: fully clean CleanSpanEntry hit via FaultLogRing.
+                const UINT64 streamXmemMapGen = inStreamingPool ? getXmemMapGen() : 0ull;
+                if (!ctx.forceRescan && !smallPartialGpuWw &&
+                    (!inStreamingPool || streamXmemMapGen != 0ull)) {
+                    const uint8_t wantStream = inStreamingPool ? uint8_t{1u} : uint8_t{0u};
+                    const UINT64 expectedDsSeq = inStreamingPool ? curDsGlobalSeq : curDsNonStreamSeq;
+                    for (auto& cs : state->cleanSpans) {
+                        if (cs.valid == 0u ||
+                            cs.inStreamingPool != wantStream ||
+                            firstPage < cs.firstPage ||
+                            lastPage > cs.lastPage) {
+                            continue;
+                        }
+                        if ((cs.gpuWrittenPages != 0u && cs.gpuOwnershipEpoch != curGpuOwnershipEpoch) ||
+                            (hasGpuWrittenRanges && cs.gpuWrittenPages == 0u)) {
+                            continue;
+                        }
+                        if (cs.eventProtected == 0u &&
+                            (cs.unprotectedCount == 0u ||
+                             cs.unprotectedCount > BufferState::CleanSpanEntry::kMaxUnprotectedPages)) {
+                            continue;
+                        }
+                        if (inStreamingPool && cs.xmemMapGen != streamXmemMapGen) {
+                            continue;
+                        }
+                        bool hasIntersectingUnprot = false;
+                        for (uint8_t ui = 0u; ui < cs.unprotectedCount; ++ui) {
+                            const size_t up = static_cast<size_t>(cs.unprotectedPages[ui]);
+                            if (up >= firstPage && up <= lastPage) {
+                                hasIntersectingUnprot = true;
+                                break;
+                            }
+                        }
+                        if (hasIntersectingUnprot) {
+                            continue;
+                        }
+
+                        const bool exactSpan = (firstPage == cs.firstPage && lastPage == cs.lastPage);
+                        const UINT64 curCsDsSeq = cs.dsSeq.load(std::memory_order_acquire);
+                        const UINT64 curCsRemapEpoch = cs.remapEpoch.load(std::memory_order_acquire);
+                        const UINT64 curCsRoDisarmSeq = cs.roDisarmSeq.load(std::memory_order_acquire);
+                        const UINT64 curCsRoFaultSeq = cs.roFaultLogSeq.load(std::memory_order_acquire);
+                        const bool dsChanged = (curCsDsSeq != expectedDsSeq);
+                        const bool remapChanged = (inStreamingPool && curCsRemapEpoch != curPoolRemapEpoch);
+                        const bool roDisarmChanged = (cs.anyRoGuard != 0u && curCsRoDisarmSeq != curRoDisarmSeq);
+                        UINT64 qFirst = cs.canonFirst;
+                        UINT64 qLast = cs.canonLast;
+                        UINT64 qAltFirst = cs.altFirst;
+                        UINT64 qAltLast = cs.altLast;
+                        if (!exactSpan && (dsChanged || remapChanged || roDisarmChanged || cs.anyRoGuard != 0u)) {
+                            ensureSpanCanon();
+                            qFirst = spanCanonFirst;
+                            qLast = spanCanonLast;
+                            qAltFirst = spanAltFirst;
+                            qAltLast = spanAltLast;
+                        }
+                        if (dsChanged) {
+                            const bool dsOverlap = inStreamingPool
+                                ? dsTracker.HasRangeOverlapSince(curCsDsSeq, expectedDsSeq, qFirst, qLast)
+                                : dsTracker.HasNonStreamingRangeOverlapSince(
+                                      curCsDsSeq, expectedDsSeq,
+                                      cs.dsGlobalSeq.load(std::memory_order_acquire),
+                                      qFirst, qLast);
+                            if (dsOverlap) {
+                                continue;
+                            }
+                        }
+                        if (remapChanged &&
+                            remapTracker.HasRangeOverlapSince(curCsRemapEpoch, curPoolRemapEpoch, qFirst, qLast)) {
+                            continue;
+                        }
+                        bool roDisarmOverlapped = false;
+                        if (roDisarmChanged) {
+                            roDisarmOverlapped =
+                                roDisarmTracker.HasRangeOverlapSince(curCsRoDisarmSeq, curRoDisarmSeq, qFirst, qLast);
+                        }
+                        UINT64 memoRoFaultSeq = 0ull;
+                        UINT64 memoRoDisarmSeq = curRoDisarmSeq;
+                        if (cs.anyRoGuard != 0u) {
+                            uint64_t obsRoFaultSeq = curCsRoFaultSeq;
+                            const bool roFaultOverlap = roGuard.HasFaultOverlapRangesSince(
+                                curCsRoFaultSeq, qFirst, qLast, qAltFirst, qAltLast, &obsRoFaultSeq);
+                            if (roFaultOverlap || roDisarmOverlapped) {
+                                const uint64_t preRevalFaultSeq = roGuard.CurrentFaultLogSeq();
+                                const uint64_t preRevalDisarmSeq =
+                                    roDisarmTracker.globalSeq.load(std::memory_order_acquire);
+                                if (state->RevalidateCleanSpanRoBlocks(cs, roGuard)) {
+                                    if (exactSpan) {
+                                        AtomicAdvanceMax(cs.roFaultLogSeq, preRevalFaultSeq);
+                                        AtomicAdvanceMax(cs.roDisarmSeq, preRevalDisarmSeq);
+                                    }
+                                    memoRoFaultSeq = preRevalFaultSeq;
+                                    memoRoDisarmSeq = preRevalDisarmSeq;
+                                } else {
+                                    continue;
+                                }
+                            } else {
+                                if (exactSpan) {
+                                    if (obsRoFaultSeq > curCsRoFaultSeq) {
+                                        AtomicAdvanceMax(cs.roFaultLogSeq, obsRoFaultSeq);
+                                    }
+                                    if (roDisarmChanged) {
+                                        AtomicAdvanceMax(cs.roDisarmSeq, curRoDisarmSeq);
+                                    }
+                                }
+                                memoRoFaultSeq = obsRoFaultSeq;
+                            }
+                        }
+                        if (exactSpan) {
+                            if (dsChanged) {
+                                AtomicAdvanceMax(cs.dsSeq, expectedDsSeq);
+                                AtomicAdvanceMax(cs.dsGlobalSeq, curDsGlobalSeq);
+                            }
+                            if (remapChanged) {
+                                AtomicAdvanceMax(cs.remapEpoch, curPoolRemapEpoch);
+                            }
+                        }
+                        if (outInStreamingPool) {
+                            *outInStreamingPool = inStreamingPool;
+                        }
+                        if (exactSpan) {
+                            if (cs.gpuOnlyPages != 0u) {
+                                g_stats.gpuOnlySkips.fetch_add(cs.gpuOnlyPages, std::memory_order_relaxed);
+                            }
+                            if (cs.roCleanPages != 0u) {
+                                g_stats.roGuardCleanSkips.fetch_add(cs.roCleanPages, std::memory_order_relaxed);
+                            }
+                            if (cs.gpuWrittenPages != 0u) {
+                                g_stats.gpuWrittenSkips.fetch_add(cs.gpuWrittenPages, std::memory_order_relaxed);
+                            }
+                        } else if (cs.anyRoGuard == 0u && cs.gpuWrittenPages == 0u && cs.unmappedPages == 0u) {
+                            g_stats.gpuOnlySkips.fetch_add(static_cast<UINT64>(pageCount), std::memory_order_relaxed);
+                        } else if (cs.anyGpuOnly == 0u && cs.gpuWrittenPages == 0u && cs.unmappedPages == 0u) {
+                            g_stats.roGuardCleanSkips.fetch_add(static_cast<UINT64>(pageCount), std::memory_order_relaxed);
+                        } else if (cs.anyGpuOnly == 0u && cs.anyRoGuard == 0u && cs.unmappedPages == 0u) {
+                            g_stats.gpuWrittenSkips.fetch_add(static_cast<UINT64>(pageCount), std::memory_order_relaxed);
+                        } else {
+                            g_stats.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
+                        }
+                        if (outUsedRoGuard) {
+                            *outUsedRoGuard = (cs.anyRoGuard != 0u);
+                        }
+                        if (outWwStripeMask && cs.wwStripeMask != 0u) {
+                            *outWwStripeMask |= cs.wwStripeMask;
+                        }
+                        const bool spanHasGpuWr = (cs.gpuWrittenPages != 0u);
+                        if (outCleanClass) {
+                            *outCleanClass = spanHasGpuWr ? uint8_t{3u} : uint8_t{2u};
+                        }
+                        setOutState();
+                        if (ctx.listKey != nullptr) {
+                            if (auto* memo = tls.EnsureMemo()) {
+                                memo->Record(state, nativeBuffer, titleBaseAddr,
+                                            offsetBytes, rangeBytes, curResetEpoch,
+                                            curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, streamXmemMapGen,
+                                            (cs.anyRoGuard != 0u) ? memoRoFaultSeq : 0ull,
+                                            memoRoDisarmSeq, curGpuOwnershipEpoch,
+                                            inStreamingPool, cs.anyRoGuard != 0u,
+                                            /*eventProtected=*/true, spanHasGpuWr);
+                            }
+                        }
+                        if (exactSpan && cs.gpuWrittenPages == pageCount) {
+                            result.status = UmaBufferRefreshStatus::SkippedGpuWritten;
+                        } else if (!exactSpan &&
+                                   cs.anyGpuOnly == 0u && cs.anyRoGuard == 0u && cs.unmappedPages == 0u) {
+                            result.status = UmaBufferRefreshStatus::SkippedGpuWritten;
+                        } else {
+                            result.status = UmaBufferRefreshStatus::UpToDate;
+                        }
+                        return result;
+                    }
+                }
+
+                // Shared-lock Fast Path 2: wholeBufferUniformWw clean WriteWatch hit (full or sub-range).
+                if (!inStreamingPool && !ctx.forceRescan && !preferRoGuardOverWw &&
+                    !state->wwUnsupported && state->wholeBufferUniformWw) {
+                    auto& journal = ctx.writeWatchJournal ? *ctx.writeWatchJournal : GetWriteWatchJournal();
+                    if (state->wholeBufferWwJournal == &journal) {
+                        const UINT64 curVerDsSeq = state->verifiedNonStreamDsSeq.load(std::memory_order_acquire);
+                        bool nonStreamDsClean = (curDsNonStreamSeq == 0ull);
+                        if (!nonStreamDsClean) {
+                            const bool prevCovers =
+                                (curVerDsSeq != 0ull &&
+                                 state->verifiedNonStreamFirst <= firstPage &&
+                                 state->verifiedNonStreamLast >= lastPage);
+                            if (prevCovers && curVerDsSeq == curDsNonStreamSeq) {
+                                nonStreamDsClean = true;
+                            } else {
+                                ensureSpanCanon();
+                                const UINT64 prevNsSeq = prevCovers ? curVerDsSeq : 0ull;
+                                const UINT64 prevDsGlobal = prevCovers
+                                    ? state->verifiedNonStreamDsGlobalSeq.load(std::memory_order_acquire)
+                                    : 0ull;
+                                if (!dsTracker.HasNonStreamingRangeOverlapSince(
+                                        prevNsSeq, curDsNonStreamSeq, prevDsGlobal, spanCanonFirst, spanCanonLast)) {
+                                    nonStreamDsClean = true;
+                                    if (prevCovers &&
+                                        firstPage == state->verifiedNonStreamFirst &&
+                                        lastPage == state->verifiedNonStreamLast) {
+                                        AtomicAdvanceMax(state->verifiedNonStreamDsSeq, curDsNonStreamSeq);
+                                        AtomicAdvanceMax(state->verifiedNonStreamDsGlobalSeq, curDsGlobalSeq);
+                                    }
+                                }
+                            }
+                        }
+                        UINT64 fastCpuBase = 0ull;
+                        bool cpuOk = false;
+                        if (nonStreamDsClean) {
+                            const UINT64 curXmemGen = getXmemMapGen();
+                            if (curXmemGen != 0ull && state->cachedContigValid &&
+                                state->cachedContigXmemGen == curXmemGen &&
+                                spanStart <= UINTPTR_MAX - state->cachedContigCpuBase &&
+                                spanBytes <= UINTPTR_MAX - (state->cachedContigCpuBase + spanStart)) {
+                                fastCpuBase = state->cachedContigCpuBase + spanStart;
+                                cpuOk = true;
+                            } else {
+                                cpuOk = ResolveContiguousCpuRange(titleBaseAddr + spanStart, spanBytes, fastCpuBase);
+                            }
+                        }
+                        if (cpuOk) {
+                            const UINT64 uniformWwEpoch =
+                                state->wholeBufferWwEpoch.load(std::memory_order_acquire);
+                            UINT64 querySinceEpoch = uniformWwEpoch;
+                            const bool isFullBuf = (firstPage == 0u && lastPage + 1u == state->pages.size());
+                            if (!isFullBuf && state->wholeBufferSubRangeAdvanced) {
+                                UINT64 subMin = UINT64_MAX;
+                                for (size_t p = firstPage; p <= lastPage; ++p) {
+                                    const UINT64 eff = (std::max)(state->pages[p].wwEpoch, uniformWwEpoch);
+                                    if (eff < subMin) {
+                                        subMin = eff;
+                                    }
+                                }
+                                if (subMin != UINT64_MAX) {
+                                    querySinceEpoch = subMin;
+                                }
+                            }
+                            const auto* cpuPtr = reinterpret_cast<const void*>(static_cast<UINT_PTR>(fastCpuBase));
+                            tls.wwRanges.clear();
+                            UINT64 fastObsEpoch = 0ull;
+                            if (journal.QueryDirtySubPages(cpuPtr, static_cast<size_t>(spanBytes),
+                                                           querySinceEpoch, tls.wwRanges, fastObsEpoch) &&
+                                tls.wwRanges.empty()) {
+                                const uint32_t fastWwMask = pc_compat::ScarlettWriteWatchJournal::ComputeStripeMask(
+                                    static_cast<uintptr_t>(fastCpuBase), static_cast<size_t>(spanBytes));
+                                if (outWwStripeMask && fastWwMask != 0u) {
+                                    *outWwStripeMask |= fastWwMask;
+                                }
+                                if (outInStreamingPool) {
+                                    *outInStreamingPool = false;
+                                }
+                                UINT64 fastGpuOnly = 0ull;
+                                if (isFullBuf) {
+                                    AtomicAdvanceMax(state->wholeBufferWwEpoch, fastObsEpoch);
+                                    fastGpuOnly = state->wholeBufferAutoGpuOnlyCount;
+                                } else if (state->wholeBufferAutoGpuOnlyCount == 0ull) {
+                                    fastGpuOnly = 0ull;
+                                } else if (state->wholeBufferAutoGpuOnlyCount == state->pages.size()) {
+                                    fastGpuOnly = static_cast<UINT64>(pageCount);
+                                } else {
+                                    for (size_t p = firstPage; p <= lastPage; ++p) {
+                                        if (state->pages[p].IsAutoGpuOnly()) {
+                                            ++fastGpuOnly;
+                                        }
+                                    }
+                                }
+                                if (fastGpuOnly != 0ull) {
+                                    g_stats.gpuOnlySkips.fetch_add(fastGpuOnly, std::memory_order_relaxed);
+                                }
+                                if (static_cast<UINT64>(pageCount) > fastGpuOnly) {
+                                    g_stats.writeWatchSkips.fetch_add(
+                                        static_cast<UINT64>(pageCount) - fastGpuOnly, std::memory_order_relaxed);
+                                }
+                                setOutState();
+                                result.status = UmaBufferRefreshStatus::UpToDate;
+                                return result;
+                            }
+                        }
+                    }
+                }
+
+                // Shared-lock Fast Path 3: wholeGpuWritten clean hit via FaultLogRing.
+                if (wholeGpuWritten && !ctx.forceRescan &&
+                    (inStreamingPool || preferRoGuardOverWw || state->wwUnsupported || !state->anyWwTracked)) {
+                    const bool wholeWatchesRo = !inStreamingPool && state->anyRoArmed && roGuardGlobalEnabled;
+                    bool wholeRoClean = !wholeWatchesRo;
+                    UINT64 memoRoFaultSeq = 0ull;
+                    if (wholeWatchesRo &&
+                        state->wholeGpuRoVerifiedValid &&
+                        firstPage >= state->wholeGpuRoVerifiedFirst &&
+                        lastPage <= state->wholeGpuRoVerifiedLast) {
+                        const bool exactWhole =
+                            (firstPage == state->wholeGpuRoVerifiedFirst &&
+                             lastPage == state->wholeGpuRoVerifiedLast);
+                        UINT64 qFirst = state->wholeGpuRoVerifiedCanonFirst;
+                        UINT64 qLast = state->wholeGpuRoVerifiedCanonLast;
+                        UINT64 qAltFirst = state->wholeGpuRoVerifiedAltFirst;
+                        UINT64 qAltLast = state->wholeGpuRoVerifiedAltLast;
+                        if (!exactWhole) {
+                            ensureSpanCanon();
+                            qFirst = spanCanonFirst;
+                            qLast = spanCanonLast;
+                            qAltFirst = spanAltFirst;
+                            qAltLast = spanAltLast;
+                        }
+                        const UINT64 curVerFaultSeq =
+                            state->wholeGpuRoVerifiedFaultLogSeq.load(std::memory_order_acquire);
+                        const UINT64 curVerDisarmSeq =
+                            state->wholeGpuRoVerifiedDisarmSeq.load(std::memory_order_acquire);
+                        uint64_t obsWholeFaultSeq = curVerFaultSeq;
+                        const bool roFaultOverlap = roGuard.HasFaultOverlapRangesSince(
+                            curVerFaultSeq, qFirst, qLast, qAltFirst, qAltLast, &obsWholeFaultSeq);
+                        const bool roDisarmOverlap =
+                            (curVerDisarmSeq != curRoDisarmSeq) &&
+                            roDisarmTracker.HasRangeOverlapSince(curVerDisarmSeq, curRoDisarmSeq, qFirst, qLast);
+                        if (!roFaultOverlap && !roDisarmOverlap) {
+                            wholeRoClean = true;
+                            memoRoFaultSeq = obsWholeFaultSeq;
+                            if (exactWhole) {
+                                if (obsWholeFaultSeq > curVerFaultSeq) {
+                                    AtomicAdvanceMax(state->wholeGpuRoVerifiedFaultLogSeq, obsWholeFaultSeq);
+                                }
+                                if (curVerDisarmSeq != curRoDisarmSeq) {
+                                    AtomicAdvanceMax(state->wholeGpuRoVerifiedDisarmSeq, curRoDisarmSeq);
+                                }
+                            }
+                        }
+                    }
+                    if (wholeRoClean) {
+                        if (outInStreamingPool) {
+                            *outInStreamingPool = inStreamingPool;
+                        }
+                        g_stats.gpuWrittenSkips.fetch_add(static_cast<UINT64>(pageCount), std::memory_order_relaxed);
+                        if (ctx.listKey != nullptr) {
+                            if (auto* memo = tls.EnsureMemo()) {
+                                memo->Record(state, nativeBuffer, titleBaseAddr,
+                                            offsetBytes, rangeBytes, curResetEpoch,
+                                            curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, 0ull,
+                                            wholeWatchesRo ? memoRoFaultSeq : 0ull,
+                                            curRoDisarmSeq, curGpuOwnershipEpoch,
+                                            false, wholeWatchesRo,
+                                            /*eventProtected=*/true, /*hasGpuWritten=*/true);
+                            }
+                        }
+                        if (outUsedRoGuard && wholeWatchesRo) {
+                            *outUsedRoGuard = true;
+                        }
+                        if (outCleanClass) {
+                            *outCleanClass = 3u;
+                        }
+                        setOutState();
+                        result.status = UmaBufferRefreshStatus::UpToDate;
+                        return result;
+                    }
+                }
+            }
+        }
+    }
+
+    // Exclusive path: re-verify everything under unique_lock (zero TOCTOU).
+    std::unique_lock<std::shared_mutex> stateLock(state->syncMutex);
     bool deferredLazy = false;
     bool wholeGpuWrittenPreSkip = false;
     if (!EnsureStateInitializedLocked(
@@ -190,36 +710,39 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         g_stats.gpuWrittenSkips.fetch_add(estPages, std::memory_order_relaxed);
         if (!ctx.forceRescan && ctx.listKey != nullptr) {
             if (auto* memo = tls.EnsureMemo()) {
-                memo->Record(nativeBuffer, titleBaseAddr,
-                            offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
+                memo->Record(state, nativeBuffer, titleBaseAddr,
+                            offsetBytes, rangeBytes, curResetEpoch,
                             curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, 0ull,
-                            0ull, 0ull, curRoDisarmSeq,
-                            false, false, /*eventProtected=*/true);
+                            0ull, curRoDisarmSeq, curGpuOwnershipEpoch,
+                            false, false, /*eventProtected=*/true, /*hasGpuWritten=*/true);
             }
         }
         if (outCleanClass) {
-            *outCleanClass = 2u;
+            *outCleanClass = 3u;
         }
+        setOutState();
         result.status = UmaBufferRefreshStatus::UpToDate;
         return result;
     }
     if (state->isInPlace) {
         if (!ctx.forceRescan && ctx.listKey != nullptr) {
             if (auto* memo = tls.EnsureMemo()) {
-                memo->Record(nativeBuffer, titleBaseAddr,
-                            offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
+                memo->Record(state, nativeBuffer, titleBaseAddr,
+                            offsetBytes, rangeBytes, curResetEpoch,
                             curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, 0ull,
-                            0ull, 0ull, curRoDisarmSeq,
-                            false, false, /*eventProtected=*/true);
+                            0ull, curRoDisarmSeq, curGpuOwnershipEpoch,
+                            false, false, /*eventProtected=*/true, /*hasGpuWritten=*/false);
             }
         }
         if (outCleanClass) {
             *outCleanClass = 2u;
         }
+        setOutState();
         result.status = UmaBufferRefreshStatus::UpToDate;
         return result;
     }
     if (state->isReadbackHeap) {
+        setOutState();
         result.status = UmaBufferRefreshStatus::SkippedReadbackHeap;
         return result;
     }
@@ -259,8 +782,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     const UINT64 spanStart = static_cast<UINT64>(firstPage) << pageShift;
     const UINT64 spanEnd = (std::min)(effectiveSpan, static_cast<UINT64>(lastPage + 1u) << pageShift);
     const UINT64 spanBytes = spanEnd - spanStart;
-    const UINT64 spanRoStripeMask = ComputeSpanRoFaultStripeMask(titleBaseAddr + spanStart, spanBytes);
-    const UINT64 preSpanRoFaultSum = roGuard.FaultStripeEpochSum(spanRoStripeMask);
+    const UINT64 preSpanRoFaultLogSeq = roGuard.CurrentFaultLogSeq();
     const bool inStreamingPool =
         pc_compat::IsAddressInStreamingPagePool(titleBaseAddr + spanStart, spanBytes);
     if (outInStreamingPool) {
@@ -273,15 +795,15 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     HRESULT gpuSnapshot = S_FALSE;
     if (checkGpuWritten) {
         const UINT64 curGpuWriteEpoch = gpuWritten.GlobalWriteEpoch();
-        if (state->cachedNoGpuWriteEpoch == curGpuWriteEpoch) {
+        if (state->cachedNoGpuWriteEpoch.load(std::memory_order_acquire) == curGpuWriteEpoch) {
             tls.gpuWrittenRanges.clear();
             gpuSnapshot = S_FALSE;
         } else {
             gpuSnapshot = gpuWritten.GetRangeSnapshot(nativeBuffer, tls.gpuWrittenRanges, wholeGpuWritten);
             if (gpuSnapshot == S_FALSE && curGpuWriteEpoch != UINT64_MAX) {
-                state->cachedNoGpuWriteEpoch = curGpuWriteEpoch;
+                state->cachedNoGpuWriteEpoch.store(curGpuWriteEpoch, std::memory_order_release);
             } else if (gpuSnapshot == S_OK) {
-                state->cachedNoGpuWriteEpoch = UINT64_MAX;
+                state->cachedNoGpuWriteEpoch.store(UINT64_MAX, std::memory_order_release);
             }
         }
     }
@@ -336,9 +858,13 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     bool hasSpanCanon = false;
     UINT64 spanCanonFirst = 0ull;
     UINT64 spanCanonLast = UINT64_MAX;
+    UINT64 spanAltFirst = 0ull;
+    UINT64 spanAltLast = 0ull;
     const auto ensureSpanCanon = [&]() noexcept {
         if (!hasSpanCanon) {
             CanonicalizeTitleRangePages(titleBaseAddr + spanStart, spanBytes, spanCanonFirst, spanCanonLast);
+            ComputeTitleRangeAltAliasPages(
+                titleBaseAddr + spanStart, spanBytes, inStreamingPool, spanAltFirst, spanAltLast);
             hasSpanCanon = true;
         }
     };
@@ -352,7 +878,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     std::array<uint32_t, BufferState::CleanSpanEntry::kMaxUnprotectedPages> activeUnprotected{};
     uint8_t activeUnprotectedCount = 0u;
     const UINT64 streamXmemMapGen = inStreamingPool ? getXmemMapGen() : 0ull;
-    const UINT64 curGpuOwnershipEpoch = pc_compat::GpuWrittenResourceTracker::Instance().OwnershipEpoch();
     const bool skipCleanSpanForBidirectionalWw = smallPartialGpuWw;
     if (!ctx.forceRescan && !skipCleanSpanForBidirectionalWw &&
         (!inStreamingPool || streamXmemMapGen != 0ull)) {
@@ -382,24 +907,34 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 continue;
             }
             const UINT64 expectedDsSeq = inStreamingPool ? curDsGlobalSeq : curDsNonStreamSeq;
-            const bool dsChanged = (cs.dsSeq != expectedDsSeq);
-            const bool remapChanged = (inStreamingPool && cs.remapEpoch != curPoolRemapEpoch);
-            const bool roDisarmChanged = (cs.anyRoGuard != 0u && cs.roDisarmSeq != curRoDisarmSeq);
+            const UINT64 curCsDsSeq = cs.dsSeq.load(std::memory_order_acquire);
+            const UINT64 curCsRemapEpoch = cs.remapEpoch.load(std::memory_order_acquire);
+            const UINT64 curCsRoDisarmSeq = cs.roDisarmSeq.load(std::memory_order_acquire);
+            const UINT64 curCsRoFaultSeq = cs.roFaultLogSeq.load(std::memory_order_acquire);
+            const bool dsChanged = (curCsDsSeq != expectedDsSeq);
+            const bool remapChanged = (inStreamingPool && curCsRemapEpoch != curPoolRemapEpoch);
+            const bool roDisarmChanged = (cs.anyRoGuard != 0u && curCsRoDisarmSeq != curRoDisarmSeq);
             const bool exactSpan = (firstPage == cs.firstPage && lastPage == cs.lastPage);
+            UINT64 qFirst = cs.canonFirst;
+            UINT64 qLast = cs.canonLast;
+            UINT64 qAltFirst = cs.altFirst;
+            UINT64 qAltLast = cs.altLast;
+            if (!exactSpan && (dsChanged || remapChanged || roDisarmChanged || cs.anyRoGuard != 0u)) {
+                ensureSpanCanon();
+                qFirst = spanCanonFirst;
+                qLast = spanCanonLast;
+                qAltFirst = spanAltFirst;
+                qAltLast = spanAltLast;
+            }
             bool roDisarmOverlapped = false;
             if (dsChanged || remapChanged || roDisarmChanged) {
-                UINT64 qFirst = cs.canonFirst;
-                UINT64 qLast = cs.canonLast;
-                if (!exactSpan) {
-                    ensureSpanCanon();
-                    qFirst = spanCanonFirst;
-                    qLast = spanCanonLast;
-                }
                 if (dsChanged) {
                     const bool dsOverlap = inStreamingPool
-                        ? dsTracker.HasRangeOverlapSince(cs.dsSeq, expectedDsSeq, qFirst, qLast)
+                        ? dsTracker.HasRangeOverlapSince(curCsDsSeq, expectedDsSeq, qFirst, qLast)
                         : dsTracker.HasNonStreamingRangeOverlapSince(
-                              cs.dsSeq, expectedDsSeq, cs.dsGlobalSeq, qFirst, qLast);
+                              curCsDsSeq, expectedDsSeq,
+                              cs.dsGlobalSeq.load(std::memory_order_acquire),
+                              qFirst, qLast);
                     if (dsOverlap) {
                         if (exactSpan) {
                             cs.valid = 0u;
@@ -408,7 +943,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     }
                 }
                 if (remapChanged &&
-                    remapTracker.HasRangeOverlapSince(cs.remapEpoch, curPoolRemapEpoch, qFirst, qLast)) {
+                    remapTracker.HasRangeOverlapSince(curCsRemapEpoch, curPoolRemapEpoch, qFirst, qLast)) {
                     if (exactSpan) {
                         cs.valid = 0u;
                     }
@@ -416,30 +951,49 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 }
                 if (roDisarmChanged) {
                     roDisarmOverlapped =
-                        roDisarmTracker.HasRangeOverlapSince(cs.roDisarmSeq, curRoDisarmSeq, qFirst, qLast);
+                        roDisarmTracker.HasRangeOverlapSince(curCsRoDisarmSeq, curRoDisarmSeq, qFirst, qLast);
                 }
             }
-            const UINT64 curCsRoFaultSum = (cs.anyRoGuard != 0u)
-                ? roGuard.FaultStripeEpochSum(cs.roFaultStripeMask)
-                : 0ull;
-            if (cs.anyRoGuard != 0u && (cs.roFaultEpochSum != curCsRoFaultSum || roDisarmOverlapped)) {
-                if (state->RevalidateCleanSpanRoBlocks(cs, roGuard)) {
-                    cs.roFaultEpochSum = curCsRoFaultSum;
-                    cs.roDisarmSeq = curRoDisarmSeq;
+            UINT64 memoRoFaultSeq = 0ull;
+            UINT64 memoRoDisarmSeq = curRoDisarmSeq;
+            if (cs.anyRoGuard != 0u) {
+                uint64_t obsRoFaultSeq = curCsRoFaultSeq;
+                const bool roFaultOverlap = roGuard.HasFaultOverlapRangesSince(
+                    curCsRoFaultSeq, qFirst, qLast, qAltFirst, qAltLast, &obsRoFaultSeq);
+                if (roFaultOverlap || roDisarmOverlapped) {
+                    const uint64_t preRevalFaultSeq = roGuard.CurrentFaultLogSeq();
+                    const uint64_t preRevalDisarmSeq =
+                        roDisarmTracker.globalSeq.load(std::memory_order_acquire);
+                    if (state->RevalidateCleanSpanRoBlocks(cs, roGuard)) {
+                        if (exactSpan) {
+                            cs.roFaultLogSeq.store(preRevalFaultSeq, std::memory_order_release);
+                            cs.roDisarmSeq.store(preRevalDisarmSeq, std::memory_order_release);
+                        }
+                        memoRoFaultSeq = preRevalFaultSeq;
+                        memoRoDisarmSeq = preRevalDisarmSeq;
+                    } else {
+                        cs.valid = 0u;
+                        continue;
+                    }
                 } else {
-                    cs.valid = 0u;
-                    continue;
+                    if (exactSpan) {
+                        if (obsRoFaultSeq > curCsRoFaultSeq) {
+                            cs.roFaultLogSeq.store(obsRoFaultSeq, std::memory_order_release);
+                        }
+                        if (roDisarmChanged) {
+                            cs.roDisarmSeq.store(curRoDisarmSeq, std::memory_order_release);
+                        }
+                    }
+                    memoRoFaultSeq = obsRoFaultSeq;
                 }
-            } else if (roDisarmChanged && exactSpan) {
-                cs.roDisarmSeq = curRoDisarmSeq;
             }
             if (exactSpan) {
                 if (dsChanged) {
-                    cs.dsSeq = expectedDsSeq;
-                    cs.dsGlobalSeq = curDsGlobalSeq;
+                    cs.dsSeq.store(expectedDsSeq, std::memory_order_release);
+                    cs.dsGlobalSeq.store(curDsGlobalSeq, std::memory_order_release);
                 }
                 if (remapChanged) {
-                    cs.remapEpoch = curPoolRemapEpoch;
+                    cs.remapEpoch.store(curPoolRemapEpoch, std::memory_order_release);
                 }
             }
 
@@ -479,18 +1033,20 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 if (outWwStripeMask && cs.wwStripeMask != 0u) {
                     *outWwStripeMask |= cs.wwStripeMask;
                 }
+                const bool spanHasGpuWr = (cs.gpuWrittenPages != 0u);
                 if (outCleanClass) {
-                    *outCleanClass = 2u;
+                    *outCleanClass = spanHasGpuWr ? uint8_t{3u} : uint8_t{2u};
                 }
+                setOutState();
                 if (ctx.listKey != nullptr) {
                     if (auto* memo = tls.EnsureMemo()) {
-                        memo->Record(nativeBuffer, titleBaseAddr,
-                                    offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
+                        memo->Record(state, nativeBuffer, titleBaseAddr,
+                                    offsetBytes, rangeBytes, curResetEpoch,
                                     curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, streamXmemMapGen,
-                                    (cs.anyRoGuard != 0u) ? spanRoStripeMask : 0ull,
-                                    (cs.anyRoGuard != 0u) ? preSpanRoFaultSum : 0ull,
-                                    curRoDisarmSeq,
-                                    inStreamingPool, cs.anyRoGuard != 0u, /*eventProtected=*/true);
+                                    (cs.anyRoGuard != 0u) ? memoRoFaultSeq : 0ull,
+                                    memoRoDisarmSeq, curGpuOwnershipEpoch,
+                                    inStreamingPool, cs.anyRoGuard != 0u,
+                                    /*eventProtected=*/true, spanHasGpuWr);
                     }
                 }
                 if (exactSpan && cs.gpuWrittenPages == pageCount) {
@@ -568,32 +1124,42 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
 
     // O(1) whole-buffer uniform WriteWatch fast path (avoids per-page pre-scan, per-page epoch
     // writes, and ResolveContiguousCpuRange page walks when nothing in the buffer was written).
+    // On dirty sub-ranges, reuse the WriteWatch query result directly instead of destroying
+    // wholeBufferUniformWw or looping over all pages in the buffer.
+    bool uniformWwHandled = false;
+    bool uniformWwNeedBuildFlags = false;
+    UINT64 uniformWwFastCpuBase = 0ull;
+    UINT64 uniformWwFastObsEpoch = 0ull;
+    bool uniformWwNonStreamDsClean = false;
     if (matchedMixedCleanSpan == nullptr && !inStreamingPool && !ctx.forceRescan &&
         !preferRoGuardOverWw && !state->wwUnsupported && state->wholeBufferUniformWw) {
         auto& journal = ctx.writeWatchJournal ? *ctx.writeWatchJournal : GetWriteWatchJournal();
         if (state->wholeBufferWwJournal == &journal) {
             bool nonStreamDsClean = (curDsNonStreamSeq == 0ull);
             if (!nonStreamDsClean) {
-                if (state->verifiedNonStreamDsSeq == curDsNonStreamSeq &&
+                const UINT64 curVerDsSeq = state->verifiedNonStreamDsSeq.load(std::memory_order_acquire);
+                if (curVerDsSeq == curDsNonStreamSeq &&
                     state->verifiedNonStreamFirst <= firstPage &&
                     state->verifiedNonStreamLast >= lastPage) {
                     nonStreamDsClean = true;
                 } else {
                     ensureSpanCanon();
                     const UINT64 prevNsSeq =
-                        (state->verifiedNonStreamDsSeq != 0ull &&
+                        (curVerDsSeq != 0ull &&
                          state->verifiedNonStreamFirst <= firstPage &&
                          state->verifiedNonStreamLast >= lastPage)
-                        ? state->verifiedNonStreamDsSeq
+                        ? curVerDsSeq
                         : 0ull;
                     const UINT64 prevDsGlobal =
-                        (prevNsSeq != 0ull) ? state->verifiedNonStreamDsGlobalSeq : 0ull;
+                        (prevNsSeq != 0ull)
+                            ? state->verifiedNonStreamDsGlobalSeq.load(std::memory_order_acquire)
+                            : 0ull;
                     if (!dsTracker.HasNonStreamingRangeOverlapSince(
                             prevNsSeq, curDsNonStreamSeq, prevDsGlobal, spanCanonFirst, spanCanonLast)) {
                         nonStreamDsClean = true;
                         if (firstPage == 0u && lastPage + 1u == state->pages.size()) {
-                            state->verifiedNonStreamDsSeq = curDsNonStreamSeq;
-                            state->verifiedNonStreamDsGlobalSeq = curDsGlobalSeq;
+                            state->verifiedNonStreamDsSeq.store(curDsNonStreamSeq, std::memory_order_release);
+                            state->verifiedNonStreamDsGlobalSeq.store(curDsGlobalSeq, std::memory_order_release);
                             state->verifiedNonStreamFirst = 0u;
                             state->verifiedNonStreamLast = state->pages.size() - 1u;
                         }
@@ -601,46 +1167,75 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 }
             }
             UINT64 fastCpuBase = 0ull;
-            if (nonStreamDsClean && resolveSpanCpuRange(fastCpuBase)) {
+            if (resolveSpanCpuRange(fastCpuBase)) {
+                const UINT64 uniformWwEpoch =
+                    state->wholeBufferWwEpoch.load(std::memory_order_acquire);
+                UINT64 querySinceEpoch = uniformWwEpoch;
+                const bool isFullBuf = (firstPage == 0u && lastPage + 1u == state->pages.size());
+                if (!isFullBuf && state->wholeBufferSubRangeAdvanced) {
+                    UINT64 subMin = UINT64_MAX;
+                    for (size_t p = firstPage; p <= lastPage; ++p) {
+                        const UINT64 eff = (std::max)(state->pages[p].wwEpoch, uniformWwEpoch);
+                        if (eff < subMin) {
+                            subMin = eff;
+                        }
+                    }
+                    if (subMin != UINT64_MAX) {
+                        querySinceEpoch = subMin;
+                    }
+                }
                 const auto* cpuPtr = reinterpret_cast<const void*>(static_cast<UINT_PTR>(fastCpuBase));
                 tls.wwRanges.clear();
                 UINT64 fastObsEpoch = 0ull;
                 if (journal.QueryDirtySubPages(cpuPtr, static_cast<size_t>(spanBytes),
-                                               state->wholeBufferWwEpoch, tls.wwRanges, fastObsEpoch) &&
-                    tls.wwRanges.empty()) {
-                    const uint32_t fastWwMask = pc_compat::ScarlettWriteWatchJournal::ComputeStripeMask(
-                        static_cast<uintptr_t>(fastCpuBase), static_cast<size_t>(spanBytes));
-                    if (outWwStripeMask && fastWwMask != 0u) {
-                        *outWwStripeMask |= fastWwMask;
-                    }
-                    UINT64 fastGpuOnly = 0ull;
-                    if (firstPage == 0u && lastPage + 1u == state->pages.size()) {
-                        state->wholeBufferWwEpoch = fastObsEpoch;
-                        fastGpuOnly = state->wholeBufferAutoGpuOnlyCount;
-                    } else if (state->wholeBufferAutoGpuOnlyCount == 0ull) {
-                        fastGpuOnly = 0ull;
-                    } else if (state->wholeBufferAutoGpuOnlyCount == state->pages.size()) {
-                        fastGpuOnly = static_cast<UINT64>(pageCount);
-                    } else {
-                        for (size_t p = firstPage; p <= lastPage; ++p) {
-                            if (state->pages[p].IsAutoGpuOnly()) {
-                                ++fastGpuOnly;
+                                               querySinceEpoch, tls.wwRanges, fastObsEpoch)) {
+                    if (nonStreamDsClean && tls.wwRanges.empty()) {
+                        const uint32_t fastWwMask = pc_compat::ScarlettWriteWatchJournal::ComputeStripeMask(
+                            static_cast<uintptr_t>(fastCpuBase), static_cast<size_t>(spanBytes));
+                        if (outWwStripeMask && fastWwMask != 0u) {
+                            *outWwStripeMask |= fastWwMask;
+                        }
+                        UINT64 fastGpuOnly = 0ull;
+                        if (isFullBuf) {
+                            state->wholeBufferWwEpoch.store(fastObsEpoch, std::memory_order_release);
+                            state->wholeBufferSubRangeAdvanced = false;
+                            fastGpuOnly = state->wholeBufferAutoGpuOnlyCount;
+                        } else if (state->wholeBufferAutoGpuOnlyCount == 0ull) {
+                            fastGpuOnly = 0ull;
+                        } else if (state->wholeBufferAutoGpuOnlyCount == state->pages.size()) {
+                            fastGpuOnly = static_cast<UINT64>(pageCount);
+                        } else {
+                            for (size_t p = firstPage; p <= lastPage; ++p) {
+                                if (state->pages[p].IsAutoGpuOnly()) {
+                                    ++fastGpuOnly;
+                                }
                             }
                         }
+                        if (fastGpuOnly != 0ull) {
+                            g_stats.gpuOnlySkips.fetch_add(fastGpuOnly, std::memory_order_relaxed);
+                        }
+                        if (static_cast<UINT64>(pageCount) > fastGpuOnly) {
+                            g_stats.writeWatchSkips.fetch_add(
+                                static_cast<UINT64>(pageCount) - fastGpuOnly, std::memory_order_relaxed);
+                        }
+                        setOutState();
+                        result.status = UmaBufferRefreshStatus::UpToDate;
+                        return result;
+                    } else {
+                        // Dirty sub-range or DS overlap: keep wholeBufferUniformWw intact and
+                        // reuse tls.wwRanges directly without O(total_pages) materialization.
+                        uniformWwHandled = true;
+                        uniformWwNeedBuildFlags = true;
+                        uniformWwFastCpuBase = fastCpuBase;
+                        uniformWwFastObsEpoch = fastObsEpoch;
+                        uniformWwNonStreamDsClean = nonStreamDsClean;
                     }
-                    if (fastGpuOnly != 0ull) {
-                        g_stats.gpuOnlySkips.fetch_add(fastGpuOnly, std::memory_order_relaxed);
-                    }
-                    if (static_cast<UINT64>(pageCount) > fastGpuOnly) {
-                        g_stats.writeWatchSkips.fetch_add(
-                            static_cast<UINT64>(pageCount) - fastGpuOnly, std::memory_order_relaxed);
-                    }
-                    result.status = UmaBufferRefreshStatus::UpToDate;
-                    return result;
                 }
             }
         }
-        state->MaterializeUniformWwEpoch();
+        if (!uniformWwHandled) {
+            state->MaterializeUniformWwEpoch();
+        }
     } else if (state->wholeBufferUniformWw) {
         state->MaterializeUniformWwEpoch();
     }
@@ -651,7 +1246,14 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     bool allWwUnsupported = true;
     UINT64 minTrackedWwEpoch = UINT64_MAX;
     UINT64 minNonStreamDsEpoch = UINT64_MAX;
-    if (matchedMixedCleanSpan == nullptr && !inStreamingPool && !preferRoGuardOverWw && !state->wwUnsupported) {
+    if (uniformWwHandled) {
+        allPagesUploaded = true;
+        allWwTracked = true;
+        anyWwTracked = true;
+        allWwUnsupported = false;
+        minTrackedWwEpoch = state->wholeBufferWwEpoch.load(std::memory_order_acquire);
+        minNonStreamDsEpoch = state->verifiedNonStreamDsGlobalSeq.load(std::memory_order_acquire);
+    } else if (matchedMixedCleanSpan == nullptr && !inStreamingPool && !preferRoGuardOverWw && !state->wwUnsupported) {
         for (size_t p = firstPage; p <= lastPage; ++p) {
             const auto& ps = state->pages[p];
             if (ps.dsEpoch < minNonStreamDsEpoch) {
@@ -679,26 +1281,31 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     }
 
     bool spanHasNonStreamDsOverlap = false;
-    if (matchedMixedCleanSpan == nullptr && !inStreamingPool && curDsNonStreamSeq != 0ull) {
-        if (state->verifiedNonStreamDsSeq == curDsNonStreamSeq &&
+    if (uniformWwHandled) {
+        spanHasNonStreamDsOverlap = !uniformWwNonStreamDsClean;
+    } else if (matchedMixedCleanSpan == nullptr && !inStreamingPool && curDsNonStreamSeq != 0ull) {
+        const UINT64 curVerDsSeq = state->verifiedNonStreamDsSeq.load(std::memory_order_acquire);
+        if (curVerDsSeq == curDsNonStreamSeq &&
             state->verifiedNonStreamFirst <= firstPage &&
             state->verifiedNonStreamLast >= lastPage) {
             spanHasNonStreamDsOverlap = false;
         } else {
             ensureSpanCanon();
             const bool prevCovers =
-                (state->verifiedNonStreamDsSeq != 0ull &&
+                (curVerDsSeq != 0ull &&
                  state->verifiedNonStreamFirst <= firstPage &&
                  state->verifiedNonStreamLast >= lastPage);
-            const UINT64 prevNsSeq = prevCovers ? state->verifiedNonStreamDsSeq : 0ull;
-            const UINT64 prevDsGlobal = prevCovers ? state->verifiedNonStreamDsGlobalSeq : minNonStreamDsEpoch;
+            const UINT64 prevNsSeq = prevCovers ? curVerDsSeq : 0ull;
+            const UINT64 prevDsGlobal = prevCovers
+                ? state->verifiedNonStreamDsGlobalSeq.load(std::memory_order_acquire)
+                : minNonStreamDsEpoch;
             spanHasNonStreamDsOverlap = dsTracker.HasNonStreamingRangeOverlapSince(
                 prevNsSeq, curDsNonStreamSeq, prevDsGlobal, spanCanonFirst, spanCanonLast);
             if (!spanHasNonStreamDsOverlap &&
                 (prevCovers || (firstPage == 0u && lastPage + 1u == state->pages.size()) ||
-                 state->verifiedNonStreamDsSeq == 0ull)) {
-                state->verifiedNonStreamDsSeq = curDsNonStreamSeq;
-                state->verifiedNonStreamDsGlobalSeq = curDsGlobalSeq;
+                 curVerDsSeq == 0ull)) {
+                state->verifiedNonStreamDsSeq.store(curDsNonStreamSeq, std::memory_order_release);
+                state->verifiedNonStreamDsGlobalSeq.store(curDsGlobalSeq, std::memory_order_release);
                 state->verifiedNonStreamFirst = firstPage;
                 state->verifiedNonStreamLast = lastPage;
             }
@@ -762,7 +1369,34 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             }
         }
     };
-    if (matchedMixedCleanSpan == nullptr && !inStreamingPool && !preferRoGuardOverWw &&
+    if (uniformWwNeedBuildFlags) {
+        cpuSpanBase = uniformWwFastCpuBase;
+        observedWwEpoch = uniformWwFastObsEpoch;
+        wwSampleOk = true;
+        wwRangesEmpty = tls.wwRanges.empty();
+        spanWwStripeMask |= pc_compat::ScarlettWriteWatchJournal::ComputeStripeMask(
+            static_cast<uintptr_t>(cpuSpanBase), static_cast<size_t>(spanBytes));
+        if (outWwStripeMask && spanWwStripeMask != 0u) {
+            *outWwStripeMask |= spanWwStripeMask;
+        }
+        try {
+            tls.wwDirtyFlags.assign(pageCount, 0u);
+            if (pageShift == kLargePageShift) {
+                tls.wwSubPageMasks.assign(pageCount, 0u);
+            }
+        } catch (...) {
+            g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
+            result.status = UmaBufferRefreshStatus::Error;
+            return result;
+        }
+        UINT64 wwDirtyPages = 0ull;
+        markWwRangesIntoFlags(tls.wwRanges, 0u, spanBytes, wwDirtyPages);
+        if (!wwRangesEmpty) {
+            g_stats.writeWatchDirty.fetch_add(
+                wwDirtyPages > 0ull ? wwDirtyPages : 1ull, std::memory_order_relaxed);
+        }
+        useWwFilter = true;
+    } else if (matchedMixedCleanSpan == nullptr && !inStreamingPool && !preferRoGuardOverWw &&
         !state->wwUnsupported && !allWwUnsupported) {
         auto& journal = ctx.writeWatchJournal ? *ctx.writeWatchJournal : GetWriteWatchJournal();
         const bool wholeSpanCpuOk = resolveSpanCpuRange(cpuSpanBase);
@@ -789,13 +1423,15 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                                 ++fastGpuOnly;
                             }
                         }
+                        state->anyWwTracked = true;
                         if (firstPage == 0u && lastPage + 1u == state->pages.size()) {
                             state->wholeBufferUniformWw = true;
+                            state->wholeBufferSubRangeAdvanced = false;
                             state->wholeBufferWwJournal = &journal;
-                            state->wholeBufferWwEpoch = observedWwEpoch;
+                            state->wholeBufferWwEpoch.store(observedWwEpoch, std::memory_order_release);
                             state->wholeBufferAutoGpuOnlyCount = fastGpuOnly;
-                            state->verifiedNonStreamDsSeq = curDsNonStreamSeq;
-                            state->verifiedNonStreamDsGlobalSeq = curDsGlobalSeq;
+                            state->verifiedNonStreamDsSeq.store(curDsNonStreamSeq, std::memory_order_release);
+                            state->verifiedNonStreamDsGlobalSeq.store(curDsGlobalSeq, std::memory_order_release);
                             state->verifiedNonStreamFirst = 0u;
                             state->verifiedNonStreamLast = state->pages.size() - 1u;
                         }
@@ -806,6 +1442,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                             g_stats.writeWatchSkips.fetch_add(
                                 static_cast<UINT64>(pageCount) - fastGpuOnly, std::memory_order_relaxed);
                         }
+                        setOutState();
                         result.status = UmaBufferRefreshStatus::UpToDate;
                         return result;
                     }
@@ -1022,6 +1659,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                                     ++fastGpuOnly;
                                 }
                             }
+                            state->anyWwTracked = true;
                             if (fastGpuOnly != 0ull) {
                                 g_stats.gpuOnlySkips.fetch_add(fastGpuOnly, std::memory_order_relaxed);
                             }
@@ -1029,6 +1667,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                                 g_stats.writeWatchSkips.fetch_add(
                                     static_cast<UINT64>(pageCount) - fastGpuOnly, std::memory_order_relaxed);
                             }
+                            setOutState();
                             result.status = UmaBufferRefreshStatus::UpToDate;
                             return result;
                         }
@@ -1076,16 +1715,51 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 }
             }
         }
+        UINT64 verifiedWholeRoFaultSeq = preSpanRoFaultLogSeq;
         if (!anyTrackedCpuReclaim && !inStreamingPool && state->anyRoArmed && roGuardGlobalEnabled) {
-            const bool wholeRoStripeClean =
-                !ctx.forceRescan &&
+            bool wholeRoClean = false;
+            if (!ctx.forceRescan &&
                 state->wholeGpuRoVerifiedValid &&
                 firstPage >= state->wholeGpuRoVerifiedFirst &&
-                lastPage <= state->wholeGpuRoVerifiedLast &&
-                state->wholeGpuRoVerifiedDisarmSeq == curRoDisarmSeq &&
-                roGuard.FaultStripeEpochSum(state->wholeGpuRoVerifiedStripeMask) ==
-                    state->wholeGpuRoVerifiedFaultSum;
-            if (!wholeRoStripeClean) {
+                lastPage <= state->wholeGpuRoVerifiedLast) {
+                const bool exactWhole =
+                    (firstPage == state->wholeGpuRoVerifiedFirst &&
+                     lastPage == state->wholeGpuRoVerifiedLast);
+                UINT64 qFirst = state->wholeGpuRoVerifiedCanonFirst;
+                UINT64 qLast = state->wholeGpuRoVerifiedCanonLast;
+                UINT64 qAltFirst = state->wholeGpuRoVerifiedAltFirst;
+                UINT64 qAltLast = state->wholeGpuRoVerifiedAltLast;
+                if (!exactWhole) {
+                    ensureSpanCanon();
+                    qFirst = spanCanonFirst;
+                    qLast = spanCanonLast;
+                    qAltFirst = spanAltFirst;
+                    qAltLast = spanAltLast;
+                }
+                const UINT64 curVerFaultSeq =
+                    state->wholeGpuRoVerifiedFaultLogSeq.load(std::memory_order_acquire);
+                const UINT64 curVerDisarmSeq =
+                    state->wholeGpuRoVerifiedDisarmSeq.load(std::memory_order_acquire);
+                uint64_t obsWholeFaultSeq = curVerFaultSeq;
+                const bool roFaultOverlap = roGuard.HasFaultOverlapRangesSince(
+                    curVerFaultSeq, qFirst, qLast, qAltFirst, qAltLast, &obsWholeFaultSeq);
+                const bool roDisarmOverlap =
+                    (curVerDisarmSeq != curRoDisarmSeq) &&
+                    roDisarmTracker.HasRangeOverlapSince(curVerDisarmSeq, curRoDisarmSeq, qFirst, qLast);
+                if (!roFaultOverlap && !roDisarmOverlap) {
+                    wholeRoClean = true;
+                    verifiedWholeRoFaultSeq = obsWholeFaultSeq;
+                    if (exactWhole) {
+                        if (obsWholeFaultSeq > curVerFaultSeq) {
+                            state->wholeGpuRoVerifiedFaultLogSeq.store(obsWholeFaultSeq, std::memory_order_release);
+                        }
+                        if (curVerDisarmSeq != curRoDisarmSeq) {
+                            state->wholeGpuRoVerifiedDisarmSeq.store(curRoDisarmSeq, std::memory_order_release);
+                        }
+                    }
+                }
+            }
+            if (!wholeRoClean) {
                 UINT64 lastCheckedRoPage = 0ull;
                 bool lastCheckedFaulted = false;
                 for (size_t p = firstPage; p <= lastPage; ++p) {
@@ -1110,12 +1784,17 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     }
                 }
                 if (!anyTrackedCpuReclaim) {
+                    ensureSpanCanon();
                     state->wholeGpuRoVerifiedValid = true;
                     state->wholeGpuRoVerifiedFirst = firstPage;
                     state->wholeGpuRoVerifiedLast = lastPage;
-                    state->wholeGpuRoVerifiedStripeMask = spanRoStripeMask;
-                    state->wholeGpuRoVerifiedFaultSum = preSpanRoFaultSum;
-                    state->wholeGpuRoVerifiedDisarmSeq = curRoDisarmSeq;
+                    state->wholeGpuRoVerifiedCanonFirst = spanCanonFirst;
+                    state->wholeGpuRoVerifiedCanonLast = spanCanonLast;
+                    state->wholeGpuRoVerifiedAltFirst = spanAltFirst;
+                    state->wholeGpuRoVerifiedAltLast = spanAltLast;
+                    state->wholeGpuRoVerifiedFaultLogSeq.store(preSpanRoFaultLogSeq, std::memory_order_release);
+                    state->wholeGpuRoVerifiedDisarmSeq.store(curRoDisarmSeq, std::memory_order_release);
+                    verifiedWholeRoFaultSeq = preSpanRoFaultLogSeq;
                 } else {
                     state->wholeGpuRoVerifiedValid = false;
                 }
@@ -1129,29 +1808,30 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             } catch (...) {
             }
         }
-    }
-    if (wholeGpuWritten) {
-        g_stats.gpuWrittenSkips.fetch_add(static_cast<UINT64>(pageCount), std::memory_order_relaxed);
-        const bool wholeWatchesRo = !inStreamingPool && state->anyRoArmed && roGuardGlobalEnabled;
-        if (!ctx.forceRescan && ctx.listKey != nullptr) {
-            if (auto* memo = tls.EnsureMemo()) {
-                memo->Record(nativeBuffer, titleBaseAddr,
-                            offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
-                            curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, 0ull,
-                            wholeWatchesRo ? spanRoStripeMask : 0ull,
-                            wholeWatchesRo ? preSpanRoFaultSum : 0ull,
-                            curRoDisarmSeq,
-                            false, wholeWatchesRo, /*eventProtected=*/true);
+        if (wholeGpuWritten) {
+            g_stats.gpuWrittenSkips.fetch_add(static_cast<UINT64>(pageCount), std::memory_order_relaxed);
+            const bool wholeWatchesRo = !inStreamingPool && state->anyRoArmed && roGuardGlobalEnabled;
+            if (!ctx.forceRescan && ctx.listKey != nullptr) {
+                if (auto* memo = tls.EnsureMemo()) {
+                    memo->Record(state, nativeBuffer, titleBaseAddr,
+                                offsetBytes, rangeBytes, curResetEpoch,
+                                curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, 0ull,
+                                wholeWatchesRo ? verifiedWholeRoFaultSeq : 0ull,
+                                curRoDisarmSeq, curGpuOwnershipEpoch,
+                                false, wholeWatchesRo,
+                                /*eventProtected=*/true, /*hasGpuWritten=*/true);
+                }
             }
+            if (outUsedRoGuard && wholeWatchesRo) {
+                *outUsedRoGuard = true;
+            }
+            if (outCleanClass) {
+                *outCleanClass = 3u;
+            }
+            setOutState();
+            result.status = UmaBufferRefreshStatus::UpToDate;
+            return result;
         }
-        if (outUsedRoGuard && wholeWatchesRo) {
-            *outUsedRoGuard = true;
-        }
-        if (outCleanClass) {
-            *outCleanClass = 2u;
-        }
-        result.status = UmaBufferRefreshStatus::UpToDate;
-        return result;
     }
     const size_t startLoopPage = (matchedMixedCleanSpan != nullptr)
         ? static_cast<size_t>(activeUnprotected[0])
@@ -1173,6 +1853,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     UINT64 subPieceSavedByteCount = 0ull;
     bool rangeAnyRoArmed = false;
     bool allEventProtected = !ctx.forceRescan && (!inStreamingPool || streamXmemMapGen != 0ull);
+    bool anyPageSkippedWwAdvance = false;
     UINT32 cleanSpanGpuOnlyPages = 0u;
     UINT32 cleanSpanRoCleanPages = 0u;
     UINT32 cleanSpanGpuWrittenPages = 0u;
@@ -1243,6 +1924,20 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         (hasGpuWrittenRanges || state->explicitTitleGpuWrite) &&
         (gpuOnlyPromoteRounds > 0u);
     const bool anyDsNonStreamMarks = spanHasNonStreamDsOverlap;
+    const auto setPageAutoGpuOnly = [&](PageState& pageSt, bool v) noexcept {
+        const bool prev = pageSt.IsAutoGpuOnly();
+        if (prev == v) {
+            return;
+        }
+        pageSt.SetAutoGpuOnly(v);
+        if (state->wholeBufferUniformWw) {
+            if (v) {
+                ++state->wholeBufferAutoGpuOnlyCount;
+            } else if (state->wholeBufferAutoGpuOnlyCount > 0ull) {
+                --state->wholeBufferAutoGpuOnlyCount;
+            }
+        }
+    };
     auto advanceQuiescentAndMaybePromote = [&](PageState& pageSt, bool allowPeriodicArm) noexcept {
         if (pageSt.cleanRounds < 255u) {
             ++pageSt.cleanRounds;
@@ -1260,7 +1955,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         if (bufferAutoGpuOnlyEligible && hasActiveWriteMonitor &&
             !pageSt.WasMutated() && !pageSt.IsAutoGpuOnly() && pageSt.uploaded == 1u) {
             if (pageSt.cleanRounds >= gpuOnlyPromoteRounds) {
-                pageSt.SetAutoGpuOnly(true);
+                setPageAutoGpuOnly(pageSt, true);
                 ++autoGpuOnlyPromotedPages;
             }
         }
@@ -1347,6 +2042,11 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             if (!wwCardTouched) {
                 ps.wwEpoch = pageObservedWwEpoch;
                 ps.wwTracked = 1u;
+                state->anyWwTracked = true;
+                if (state->wholeBufferUniformWw &&
+                    !(firstPage == 0u && lastPage + 1u == state->pages.size())) {
+                    state->wholeBufferSubRangeAdvanced = true;
+                }
                 noteUnprotectedPage(p);
                 if (!ctx.forceRescan) {
                     if (ps.IsAutoGpuOnly()) {
@@ -1495,10 +2195,18 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     // skip CPU sync so GPU-owned VRAM bytes are preserved.
                     if (ps.uploaded == 0u) {
                         ps.uploaded = 2u;
+                        if (state->wholeBufferUniformWw) {
+                            state->MaterializeUniformWwEpoch();
+                        }
                     }
                     if (pageWwValid) {
                         ps.wwEpoch = pageObservedWwEpoch;
                         ps.wwTracked = 1u;
+                        state->anyWwTracked = true;
+                        if (state->wholeBufferUniformWw &&
+                            !(firstPage == 0u && lastPage + 1u == state->pages.size())) {
+                            state->wholeBufferSubRangeAdvanced = true;
+                        }
                         noteUnprotectedPage(p);
                     }
                     ++gpuSkippedPages;
@@ -1577,7 +2285,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 ps.roArmFailCount = 0u;
                 ps.cleanRounds = 0u;
                 ps.periodicSkipRemain = 0u;
-                ps.SetAutoGpuOnly(false);
+                setPageAutoGpuOnly(ps, false);
             }
             ps.streamKind = static_cast<uint8_t>(pageKind);
 
@@ -1712,11 +2420,14 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     state->ClearRoBlockForPage(p);
                     state->InvalidateCleanSpansCovering(p);
                 }
-                ps.SetAutoGpuOnly(false);
+                setPageAutoGpuOnly(ps, false);
                 ps.cleanRounds = 0u;
                 ps.periodicSkipRemain = 0u;
                 if (!ctx.forceRescan) {
                     ps.uploaded = 3u;
+                    if (state->wholeBufferUniformWw) {
+                        state->MaterializeUniformWwEpoch();
+                    }
                     const UINT64 updDs = (!spanNeedsPerPageStreamDsQuery && curDsGlobalSeq > pageDsEpoch)
                         ? curDsGlobalSeq : pageDsEpoch;
                     ps.dsEpoch = updDs;
@@ -1903,7 +2614,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         if (cardTouched) {
             ps.cleanRounds = 0u;
             ps.periodicSkipRemain = 0u;
-            ps.SetAutoGpuOnly(false);
+            setPageAutoGpuOnly(ps, false);
             if (pageWwDirty || roGuardFaultedOnThisPage) {
                 ps.SetWasMutated(true);
             }
@@ -1917,7 +2628,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 if (ps.IsAutoGpuOnly()) {
                     // Reached unprotected hash path (neither WW nor RO guard proved this page
                     // clean); drop stale AutoGpuOnly so CPU writes are never silently ignored.
-                    ps.SetAutoGpuOnly(false);
+                    setPageAutoGpuOnly(ps, false);
                 }
                 if (!ps.WasMutated() && cardCompareEvery > 1u && ps.periodicSkipRemain > 0u) {
                     --ps.periodicSkipRemain;
@@ -1926,6 +2637,11 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                             ps.wwEpoch = pageObservedWwEpoch;
                         }
                         ps.wwTracked = 1u;
+                        state->anyWwTracked = true;
+                        if (state->wholeBufferUniformWw &&
+                            !(firstPage == 0u && lastPage + 1u == state->pages.size())) {
+                            state->wholeBufferSubRangeAdvanced = true;
+                        }
                     }
                     ++cardPeriodicSkippedPages;
                     noteUnprotectedPage(p);
@@ -1957,6 +2673,11 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     ps.wwEpoch = pageObservedWwEpoch;
                 }
                 ps.wwTracked = 1u;
+                state->anyWwTracked = true;
+                if (state->wholeBufferUniformWw &&
+                    !(firstPage == 0u && lastPage + 1u == state->pages.size())) {
+                    state->wholeBufferSubRangeAdvanced = true;
+                }
             }
             if (pageRoArmed && pageRoPrimary != 0ull &&
                 roGuard.IsPageStillClean(pageRoPrimary, pagePfnSlot, pageRoArmedEpoch)) {
@@ -1988,7 +2709,10 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         const auto markUnreadablePage = [&]() noexcept {
             ps.uploaded = 3u;
             ps.SetPartialHash(false);
-            ps.SetAutoGpuOnly(false);
+            setPageAutoGpuOnly(ps, false);
+            if (state->wholeBufferUniformWw) {
+                state->MaterializeUniformWwEpoch();
+            }
             ps.cleanRounds = 0u;
             ps.periodicSkipRemain = 0u;
             ps.subSpanDigest = 0ull;
@@ -2019,6 +2743,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             if (pageWwValid) {
                 ps.wwEpoch = pageObservedWwEpoch;
                 ps.wwTracked = 1u;
+                state->anyWwTracked = true;
             }
         };
 
@@ -2164,6 +2889,11 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                                     ps.wwEpoch = pageObservedWwEpoch;
                                 }
                                 ps.wwTracked = 1u;
+                                state->anyWwTracked = true;
+                                if (state->wholeBufferUniformWw &&
+                                    !(firstPage == 0u && lastPage + 1u == state->pages.size())) {
+                                    state->wholeBufferSubRangeAdvanced = true;
+                                }
                             }
                             if (coveredAllSubs && pageDsEpoch > ps.dsEpoch) {
                                 ps.dsEpoch = pageDsEpoch;
@@ -2187,6 +2917,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                                 advanceQuiescentAndMaybePromote(ps, /*allowPeriodicArm=*/true);
                             }
                         } else {
+                            anyPageSkippedWwAdvance = true;
                             noteUnprotectedPage(p);
                         }
                         if (filterWwSubs && !anySubHashed) {
@@ -2195,6 +2926,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                             ++hashSkippedPages;
                         }
                     } else {
+                        anyPageSkippedWwAdvance = true;
                         noteUnprotectedPage(p);
                     }
                     continue;
@@ -2205,7 +2937,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 }
                 ps.cleanRounds = 0u;
                 ps.periodicSkipRemain = 0u;
-                ps.SetAutoGpuOnly(false);
+                setPageAutoGpuOnly(ps, false);
                 ps.SetWasMutated(true);
                 if (coveredAllSubs || coveredAllWwDirty) {
                     try {
@@ -2236,6 +2968,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         return result;
                     }
                 } else {
+                    anyPageSkippedWwAdvance = true;
                     noteUnprotectedPage(p);
                 }
                 continue;
@@ -2708,13 +3441,13 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         }
         if (eventProtectedSpan && !ctx.forceRescan && ctx.listKey != nullptr) {
             if (auto* memo = tls.EnsureMemo()) {
-                memo->Record(nativeBuffer, titleBaseAddr,
-                            offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
+                memo->Record(state, nativeBuffer, titleBaseAddr,
+                            offsetBytes, rangeBytes, curResetEpoch,
                             curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, streamXmemMapGen,
-                            usesRoGuard ? spanRoStripeMask : 0ull,
-                            usesRoGuard ? preSpanRoFaultSum : 0ull,
-                            curRoDisarmSeq,
-                            inStreamingPool, usesRoGuard, /*eventProtected=*/true);
+                            usesRoGuard ? preSpanRoFaultLogSeq : 0ull,
+                            curRoDisarmSeq, curGpuOwnershipEpoch,
+                            inStreamingPool, usesRoGuard,
+                            /*eventProtected=*/true, /*hasGpuWritten=*/(gpuSkippedPages > 0ull));
             }
         }
     };
@@ -2758,35 +3491,37 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         UINT64 roSigHash = 0ull;
         const bool roRevalidatable =
             spanHasRo && state->BuildCleanSpanRoSignature(firstPage, lastPage, expectedBlocks, roSigHash);
-        BufferState::CleanSpanEntry entry{};
-        entry.firstPage = firstPage;
-        entry.lastPage = lastPage;
-        entry.canonFirst = spanCanonFirst;
-        entry.canonLast = spanCanonLast;
-        entry.dsSeq = inStreamingPool ? curDsGlobalSeq : curDsNonStreamSeq;
-        entry.dsGlobalSeq = curDsGlobalSeq;
-        entry.remapEpoch = curPoolRemapEpoch;
-        entry.xmemMapGen = streamXmemMapGen;
-        entry.roFaultStripeMask = spanHasRo ? spanRoStripeMask : 0ull;
-        entry.roFaultEpochSum = spanHasRo ? preSpanRoFaultSum : 0ull;
-        entry.roDisarmSeq = curRoDisarmSeq;
-        entry.roBlockHash = roRevalidatable ? roSigHash : 0ull;
-        entry.forgetEpoch = curForgetEpoch;
-        entry.gpuOwnershipEpoch = pc_compat::GpuWrittenResourceTracker::Instance().OwnershipEpoch();
-        entry.expectedArmedBlocks = roRevalidatable ? expectedBlocks : 0u;
-        entry.gpuOnlyPages = gpuOnlyCnt;
-        entry.roCleanPages = roCleanCnt;
-        entry.gpuWrittenPages = gpuWrittenCnt;
-        entry.unmappedPages = unmappedCnt;
-        entry.valid = 1u;
-        entry.inStreamingPool = inStreamingPool ? uint8_t{1u} : uint8_t{0u};
-        entry.anyRoGuard = spanHasRo ? uint8_t{1u} : uint8_t{0u};
-        entry.anyGpuOnly = (gpuOnlyCnt > 0u) ? uint8_t{1u} : uint8_t{0u};
-        entry.eventProtected = (unprotCount == 0u) ? uint8_t{1u} : uint8_t{0u};
-        entry.roBlockRevalidatable = roRevalidatable ? uint8_t{1u} : uint8_t{0u};
-        entry.unprotectedCount = unprotCount;
-        entry.unprotectedPages = unprotPages;
-        state->cleanSpans[slotIdx] = entry;
+        auto& dst = state->cleanSpans[slotIdx];
+        dst.valid = 0u;
+        dst.firstPage = firstPage;
+        dst.lastPage = lastPage;
+        dst.canonFirst = spanCanonFirst;
+        dst.canonLast = spanCanonLast;
+        dst.altFirst = spanAltFirst;
+        dst.altLast = spanAltLast;
+        dst.dsSeq.store(inStreamingPool ? curDsGlobalSeq : curDsNonStreamSeq, std::memory_order_release);
+        dst.dsGlobalSeq.store(curDsGlobalSeq, std::memory_order_release);
+        dst.remapEpoch.store(curPoolRemapEpoch, std::memory_order_release);
+        dst.xmemMapGen = streamXmemMapGen;
+        dst.roFaultLogSeq.store(spanHasRo ? preSpanRoFaultLogSeq : 0ull, std::memory_order_release);
+        dst.roDisarmSeq.store(curRoDisarmSeq, std::memory_order_release);
+        dst.roBlockHash = roRevalidatable ? roSigHash : 0ull;
+        dst.wwStripeEpochSum = 0ull;
+        dst.gpuOwnershipEpoch = pc_compat::GpuWrittenResourceTracker::Instance().OwnershipEpoch();
+        dst.wwStripeMask = 0u;
+        dst.expectedArmedBlocks = roRevalidatable ? expectedBlocks : 0u;
+        dst.gpuOnlyPages = gpuOnlyCnt;
+        dst.roCleanPages = roCleanCnt;
+        dst.gpuWrittenPages = gpuWrittenCnt;
+        dst.unmappedPages = unmappedCnt;
+        dst.inStreamingPool = inStreamingPool ? uint8_t{1u} : uint8_t{0u};
+        dst.anyRoGuard = spanHasRo ? uint8_t{1u} : uint8_t{0u};
+        dst.anyGpuOnly = (gpuOnlyCnt > 0u) ? uint8_t{1u} : uint8_t{0u};
+        dst.eventProtected = (unprotCount == 0u) ? uint8_t{1u} : uint8_t{0u};
+        dst.roBlockRevalidatable = roRevalidatable ? uint8_t{1u} : uint8_t{0u};
+        dst.unprotectedCount = unprotCount;
+        dst.unprotectedPages = unprotPages;
+        dst.valid = 1u;
     };
 
     // Demote a non-streaming buffer to WriteWatch if RO-Guard cannot protect it
@@ -2811,6 +3546,13 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         if (inStreamingPool && firstPage == 0u && lastPage + 1u == state->pages.size()) {
             state->streamingPoolRemapEpoch = curPoolRemapEpoch;
         }
+        if (state->wholeBufferUniformWw && uniformWwHandled &&
+            !anyPageSkippedWwAdvance &&
+            firstPage == 0u && lastPage + 1u == state->pages.size() &&
+            !spanHasNonStreamDsOverlap && !ctx.forceRescan) {
+            state->wholeBufferWwEpoch.store(observedWwEpoch, std::memory_order_release);
+            state->wholeBufferSubRangeAdvanced = false;
+        }
         bool isFullyEventProtected = false;
         if (matchedMixedCleanSpan != nullptr) {
             if (matchedMixedExactSpan) {
@@ -2830,12 +3572,12 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     mcs.unprotectedCount = newUnprotectedCount;
                     mcs.unprotectedPages = newUnprotectedPages;
                     mcs.eventProtected = (newUnprotectedCount == 0u) ? uint8_t{1u} : uint8_t{0u};
-                    mcs.dsSeq = inStreamingPool ? curDsGlobalSeq : curDsNonStreamSeq;
-                    mcs.dsGlobalSeq = curDsGlobalSeq;
-                    mcs.remapEpoch = curPoolRemapEpoch;
-                    mcs.roFaultStripeMask = (mcs.anyRoGuard != 0u) ? spanRoStripeMask : 0ull;
-                    mcs.roFaultEpochSum = (mcs.anyRoGuard != 0u) ? preSpanRoFaultSum : 0ull;
-                    mcs.roDisarmSeq = curRoDisarmSeq;
+                    mcs.dsSeq.store(inStreamingPool ? curDsGlobalSeq : curDsNonStreamSeq, std::memory_order_release);
+                    mcs.dsGlobalSeq.store(curDsGlobalSeq, std::memory_order_release);
+                    mcs.remapEpoch.store(curPoolRemapEpoch, std::memory_order_release);
+                    mcs.roFaultLogSeq.store(
+                        (mcs.anyRoGuard != 0u) ? preSpanRoFaultLogSeq : 0ull, std::memory_order_release);
+                    mcs.roDisarmSeq.store(curRoDisarmSeq, std::memory_order_release);
                     if (mcs.anyRoGuard != 0u) {
                         UINT32 expectedBlocks = 0u;
                         UINT64 roSigHash = 0ull;
@@ -2873,8 +3615,11 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         maybeDemoteToWriteWatch();
         recordListMemo(isFullyEventProtected);
         if (outCleanClass) {
-            *outCleanClass = isFullyEventProtected ? uint8_t{2u} : uint8_t{0u};
+            *outCleanClass = isFullyEventProtected
+                ? ((gpuSkippedPages > 0ull) ? uint8_t{3u} : uint8_t{2u})
+                : uint8_t{0u};
         }
+        setOutState();
         if (gpuSkippedPages == pageCount) {
             result.status = UmaBufferRefreshStatus::SkippedGpuWritten;
         } else {
@@ -2918,7 +3663,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             }
             ps.cleanRounds = 0u;
             ps.periodicSkipRemain = 0u;
-            ps.SetAutoGpuOnly(false);
+            setPageAutoGpuOnly(ps, false);
             if (c.wasMutated != 0u) {
                 ps.SetWasMutated(true);
             }
@@ -2930,6 +3675,11 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             if (c.wwTracked != 0u) {
                 ps.wwEpoch = c.wwEpoch;
                 ps.wwTracked = 1u;
+                state->anyWwTracked = true;
+                if (state->wholeBufferUniformWw &&
+                    !(firstPage == 0u && lastPage + 1u == state->pages.size())) {
+                    state->wholeBufferSubRangeAdvanced = true;
+                }
             }
             if (c.roGuardArmed != 0u &&
                 c.roGuardPrimaryPage != 0ull &&
@@ -3077,6 +3827,13 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             }
         }
         maybeDemoteToWriteWatch();
+        if (state->wholeBufferUniformWw && uniformWwHandled &&
+            !anyPageSkippedWwAdvance &&
+            firstPage == 0u && lastPage + 1u == state->pages.size() &&
+            !spanHasNonStreamDsOverlap && !ctx.forceRescan) {
+            state->wholeBufferWwEpoch.store(observedWwEpoch, std::memory_order_release);
+            state->wholeBufferSubRangeAdvanced = false;
+        }
     };
 
     const UINT64 totalDirtyBytes = static_cast<UINT64>(tls.dirtyPayload.size());
@@ -3118,6 +3875,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         g_stats.uploadHeapSyncs.fetch_add(1ull, std::memory_order_relaxed);
         g_stats.uploadHeapBytes.fetch_add(totalDirtyBytes, std::memory_order_relaxed);
 
+        setOutState();
         result.status = UmaBufferRefreshStatus::SyncedUploadHeap;
         result.recordedGpuCopy = false;
         return result;
@@ -3215,6 +3973,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     if (ctx.outRecordedGpuCopy) {
         *ctx.outRecordedGpuCopy = true;
     }
+    setOutState();
     result.status = UmaBufferRefreshStatus::SyncedDefaultHeap;
     result.recordedGpuCopy = true;
     return result;

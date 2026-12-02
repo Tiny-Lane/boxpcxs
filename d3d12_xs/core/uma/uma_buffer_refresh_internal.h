@@ -18,11 +18,21 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace pc_compat::d3d12_internal::uma_refresh_detail {
+
+inline void AtomicAdvanceMax(std::atomic<UINT64>& target, UINT64 value) noexcept
+{
+    UINT64 cur = target.load(std::memory_order_relaxed);
+    while (cur < value &&
+           !target.compare_exchange_weak(
+               cur, value, std::memory_order_release, std::memory_order_relaxed)) {
+    }
+}
 
 inline constexpr UINT32 kSmallPageShift = 12u; // 4 KiB
 inline constexpr UINT32 kLargePageShift = 16u; // 64 KiB
@@ -333,15 +343,16 @@ struct BufferState {
         size_t lastPage = 0u;
         UINT64 canonFirst = 0ull;
         UINT64 canonLast = 0ull;
-        UINT64 dsSeq = 0ull;
-        UINT64 dsGlobalSeq = 0ull;
-        UINT64 remapEpoch = 0ull;
+        UINT64 altFirst = 0ull;
+        UINT64 altLast = 0ull;
+        // Atomic epoch cursors may advance monotonically under shared_lock on exact clean hits.
+        std::atomic<UINT64> dsSeq{0ull};
+        std::atomic<UINT64> dsGlobalSeq{0ull};
+        std::atomic<UINT64> remapEpoch{0ull};
         UINT64 xmemMapGen = 0ull;
-        UINT64 roFaultStripeMask = 0ull;
-        UINT64 roFaultEpochSum = 0ull;
-        UINT64 roDisarmSeq = 0ull;
+        std::atomic<UINT64> roFaultLogSeq{0ull};
+        std::atomic<UINT64> roDisarmSeq{0ull};
         UINT64 roBlockHash = 0ull;
-        UINT64 forgetEpoch = 0ull;
         UINT64 wwStripeEpochSum = 0ull;
         UINT64 gpuOwnershipEpoch = 0ull;
         uint32_t wwStripeMask = 0u;
@@ -361,7 +372,8 @@ struct BufferState {
     };
     static constexpr size_t kCleanSpanSlots = 16u;
 
-    std::mutex syncMutex;
+    std::shared_mutex syncMutex;
+    std::atomic<bool> alive{true};
     UINT64 titleBaseAddr = 0ull;
     UINT64 backingBytes = 0ull;
     UINT64 bufferWidth = 0ull;
@@ -373,6 +385,7 @@ struct BufferState {
     bool wwUnsupported = false;
     bool preferWriteWatchOverRo = false;
     bool anyRoArmed = false;
+    bool anyWwTracked = false;
     bool initialized = false;
     bool landed = false;
     bool lazyRegistered = false;
@@ -382,21 +395,25 @@ struct BufferState {
     UINT64 cachedContigXmemGen = 0ull;
     UINT64 cachedContigCpuBase = 0ull;
     bool cachedContigValid = false;
-    UINT64 cachedNoGpuWriteEpoch = UINT64_MAX;
-    UINT64 verifiedNonStreamDsSeq = 0ull;
-    UINT64 verifiedNonStreamDsGlobalSeq = 0ull;
+    std::atomic<UINT64> cachedNoGpuWriteEpoch{UINT64_MAX};
+    std::atomic<UINT64> verifiedNonStreamDsSeq{0ull};
+    std::atomic<UINT64> verifiedNonStreamDsGlobalSeq{0ull};
     size_t verifiedNonStreamFirst = 0u;
     size_t verifiedNonStreamLast = 0u;
     bool wholeBufferUniformWw = false;
+    bool wholeBufferSubRangeAdvanced = false;
     const pc_compat::ScarlettWriteWatchJournal* wholeBufferWwJournal = nullptr;
-    UINT64 wholeBufferWwEpoch = 0ull;
+    std::atomic<UINT64> wholeBufferWwEpoch{0ull};
     UINT64 wholeBufferAutoGpuOnlyCount = 0ull;
     bool wholeGpuRoVerifiedValid = false;
     size_t wholeGpuRoVerifiedFirst = 0u;
     size_t wholeGpuRoVerifiedLast = 0u;
-    UINT64 wholeGpuRoVerifiedStripeMask = 0ull;
-    UINT64 wholeGpuRoVerifiedFaultSum = 0ull;
-    UINT64 wholeGpuRoVerifiedDisarmSeq = 0ull;
+    UINT64 wholeGpuRoVerifiedCanonFirst = 0ull;
+    UINT64 wholeGpuRoVerifiedCanonLast = 0ull;
+    UINT64 wholeGpuRoVerifiedAltFirst = 0ull;
+    UINT64 wholeGpuRoVerifiedAltLast = 0ull;
+    std::atomic<UINT64> wholeGpuRoVerifiedFaultLogSeq{0ull};
+    std::atomic<UINT64> wholeGpuRoVerifiedDisarmSeq{0ull};
     std::array<CleanSpanEntry, kCleanSpanSlots> cleanSpans{};
     uint8_t nextCleanSpanVictim = 0u;
     std::vector<PageState> pages;
@@ -433,21 +450,26 @@ struct ListRefreshMemo {
 
     struct Entry {
         UINT64 resetEpoch = 0ull;
-        UINT64 forgetEpoch = 0ull;
+        std::weak_ptr<const BufferState> stateLifetime;
         const ID3D12Resource* nativeBuffer = nullptr;
         UINT64 titleBaseAddr = 0ull;
         UINT64 offsetBytes = 0ull;
         UINT64 rangeBytes = 0ull;
+        UINT64 canonFirst = 0ull;
+        UINT64 canonLast = 0ull;
+        UINT64 altFirst = 0ull;
+        UINT64 altLast = 0ull;
         UINT64 dsSeq = 0ull;
         UINT64 dsGlobalSeq = 0ull;
         UINT64 poolRemapEpoch = 0ull;
         UINT64 xmemMapGen = 0ull;
-        UINT64 roFaultStripeMask = 0ull;
-        UINT64 roFaultEpochSum = 0ull;
+        UINT64 roFaultLogSeq = 0ull;
         UINT64 roDisarmSeq = 0ull;
+        UINT64 gpuOwnershipEpoch = 0ull;
         uint8_t inStreamingPool = 0u;
         uint8_t usesRoGuard = 0u;
         uint8_t eventProtected = 0u;
+        uint8_t hasGpuWritten = 0u;
     };
 
     std::array<Entry, kSlots> slots{};
@@ -456,24 +478,29 @@ struct ListRefreshMemo {
     static size_t SetFor(const ID3D12Resource* res) noexcept;
     bool Contains(const ID3D12Resource* res,
                   UINT64 titleBase, UINT64 offsetBytes, UINT64 rangeBytes,
-                  UINT64 curEpoch, UINT64 curForgetEpoch,
+                  UINT64 curEpoch,
                   UINT64 curDsGlobalSeq, UINT64 curDsNonStreamSeq,
                   UINT64 curPoolRemapEpoch, UINT64& ioXmemMapGen,
-                  UINT64 curRoDisarmSeq,
+                  UINT64 curRoDisarmSeq, UINT64 curGpuOwnershipEpoch,
                   const pc_compat::ScarlettReadOnlyPageGuard& roGuard,
                   const DirectStorageDirtyTracker& dsTracker,
                   const StreamingRemapTracker& remapTracker,
                   const RoDisarmTracker& roDisarmTracker,
                   bool* outInStreamingPool = nullptr,
                   bool* outUsesRoGuard = nullptr,
-                  bool* outEventProtected = nullptr) noexcept;
-    void Record(const ID3D12Resource* res,
+                  bool* outEventProtected = nullptr,
+                  bool* outHasGpuWritten = nullptr,
+                  std::shared_ptr<const BufferState>* outBufferState = nullptr) noexcept;
+    void Record(const std::shared_ptr<const BufferState>& stateLifetime,
+                const ID3D12Resource* res,
                 UINT64 titleBase, UINT64 offsetBytes, UINT64 rangeBytes,
-                UINT64 curEpoch, UINT64 curForgetEpoch,
+                UINT64 curEpoch,
                 UINT64 curDsGlobalSeq, UINT64 curDsNonStreamSeq,
                 UINT64 curPoolRemapEpoch, UINT64 curXmemMapGen,
-                UINT64 roFaultStripeMask, UINT64 roFaultEpochSum, UINT64 curRoDisarmSeq,
-                bool inStreamingPool, bool usesRoGuard, bool eventProtected = false) noexcept;
+                UINT64 roFaultLogSeq, UINT64 curRoDisarmSeq,
+                UINT64 gpuOwnershipEpoch,
+                bool inStreamingPool, bool usesRoGuard,
+                bool eventProtected = false, bool hasGpuWritten = false) noexcept;
     void InvalidateResource(const ID3D12Resource* res) noexcept;
 };
 
@@ -505,11 +532,12 @@ struct ThreadLocalScratch {
         UINT64 end = 0ull;
     };
     struct TableMemoEntry {
-        static constexpr size_t kMaxTrackedRanges = 8u;
         static constexpr size_t kMaxInlinePlanSpans = 16u;
+        static constexpr size_t kMaxUnresolvedRes = 8u;
+        static constexpr size_t kMaxPlanLifetimes = kMaxInlinePlanSpans + kMaxUnresolvedRes;
         UINT64 resetEpoch = 0ull;
-        UINT64 forgetEpoch = 0ull;
-        UINT64 directMirrorEpoch = 0ull;
+        UINT64 bridgeGeneration = 0ull;
+        UINT64 registryBufferEpoch = 0ull;
         const void* listKey = nullptr;
         UINT64 listGeneration = 0ull;
         UINT64 wwStripeEpochSum = 0ull;
@@ -519,23 +547,27 @@ struct ThreadLocalScratch {
         UINT srvTokenCount = 0u;
         UINT64 tokenDigestLo = 0ull;
         UINT64 tokenDigestHi = 0ull;
-        UINT64 dsSeq = 0ull;
         UINT64 dsGlobalSeq = 0ull;
+        UINT64 dsNonStreamSeq = 0ull;
         UINT64 poolRemapEpoch = 0ull;
-        UINT64 roFaultStripeMask = 0ull;
-        UINT64 roFaultEpochSum = 0ull;
+        UINT64 roFaultLogSeq = 0ull;
         UINT64 roDisarmSeq = 0ull;
-        uint8_t anyStreaming = 0u;
-        uint8_t anyRoGuard = 0u;
-        uint8_t allEventProtected = 0u;
+        UINT64 gpuOwnershipEpoch = 0ull;
+        uint16_t eventProtectedSpanMask = 0u;
+        uint16_t streamingSpanMask = 0u;
+        uint16_t roGuardSpanMask = 0u;
+        uint16_t wwGuardSpanMask = 0u;
+        uint16_t gpuWrittenSpanMask = 0u;
         uint8_t hasResolvedPlan = 0u;
         uint8_t planSpanCount = 0u;
         uint8_t planLifetimeCount = 0u;
-        uint8_t trackedRangeCount = 0u;
-        uint8_t trackedRangeOverflow = 0u;
-        std::array<PageRangePod, kMaxTrackedRanges> trackedRanges{};
+        uint8_t unresolvedResCount = 0u;
+        uint8_t hasUnresolvedOverflow = 0u;
+        std::array<pc_compat::ScarlettReadOnlyPageGuard::FaultPageRange, kMaxInlinePlanSpans> spanPages{};
         std::array<CoalescedBufferSpan, kMaxInlinePlanSpans> planSpans{};
-        std::array<std::weak_ptr<const void>, kMaxInlinePlanSpans> planLifetimes{};
+        std::array<std::weak_ptr<const void>, kMaxPlanLifetimes> planLifetimes{};
+        std::array<std::weak_ptr<const BufferState>, kMaxInlinePlanSpans> planBufferStates{};
+        std::array<ID3D12Resource*, kMaxUnresolvedRes> unresolvedRes{};
     };
     static constexpr size_t kTableMemoSets = 256u;
     static constexpr size_t kTableMemoWays = 4u;
@@ -598,7 +630,6 @@ struct ThreadLocalScratch {
 // Single-TU shared atomics (defined in uma_buffer_refresh_state.cpp).
 extern RefreshStatsAtomics g_stats;
 extern std::atomic<UINT64> g_resetEpoch;
-extern std::atomic<UINT64> g_forgetEpoch;
 extern std::atomic<UINT64> g_streamingPoolRemapEpoch;
 
 // Process-wide and thread-local singletons (defined in uma_buffer_refresh_state.cpp).
@@ -654,7 +685,12 @@ void CanonicalizeTitleRangePages(
     UINT64 rangeBytes,
     UINT64& outFirstPage,
     UINT64& outLastPage) noexcept;
-UINT64 ComputeSpanRoFaultStripeMask(UINT64 titleVa, UINT64 spanBytes) noexcept;
+void ComputeTitleRangeAltAliasPages(
+    UINT64 titleStart,
+    UINT64 rangeBytes,
+    bool inStreamingPool,
+    UINT64& outAltFirst,
+    UINT64& outAltLast) noexcept;
 
 // Buffer state registry and transfer helpers (defined in uma_buffer_refresh_state.cpp).
 std::shared_ptr<BufferState> AcquireBufferState(ID3D12Resource* nativeBuffer) noexcept;
@@ -687,7 +723,8 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     bool* outInStreamingPool,
     bool* outUsedRoGuard,
     uint32_t* outWwStripeMask = nullptr,
-    uint8_t* outCleanClass = nullptr) noexcept;
+    uint8_t* outCleanClass = nullptr,
+    std::shared_ptr<const BufferState>* outBufferState = nullptr) noexcept;
 
 // Shared buffer-span accumulation and coalescing helpers (defined in uma_buffer_refresh_tables.cpp).
 void AccumulateCoalescedBufferSpan(

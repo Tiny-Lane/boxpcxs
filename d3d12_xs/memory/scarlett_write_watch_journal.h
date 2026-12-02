@@ -142,16 +142,34 @@ private:
 // - First CPU write triggers a minimal lock-free VEH handler that restores
 //   PAGE_READWRITE, marks the page dirty, and backs off automatically on hot
 //   pages so there is zero fault storm.
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
 class ScarlettReadOnlyPageGuard {
 public:
     static constexpr size_t kPageBytes = 65536u;
     static constexpr size_t kFaultStripeBytes = 256u * 1024u;
     static constexpr size_t kFaultStripeCount = 64u;
+    static constexpr size_t kFaultLogBits = 9u;
+    static constexpr size_t kFaultLogSize = size_t{1u} << kFaultLogBits;
+    static constexpr uint64_t kFaultLogSafetyMargin = 16ull;
+    static constexpr uint32_t kFaultLogPageBits = 40u;
+    static constexpr uint64_t kFaultLogPageMask = (uint64_t{1ull} << kFaultLogPageBits) - 1ull;
+    static constexpr uint64_t kFaultLogTagModulus = 0xFFFFFFull;
+    static_assert((kFaultLogSize & (kFaultLogSize - 1u)) == 0u);
     static constexpr uint32_t kUnknownPfnSlot = 0x1FFFFFu;
     static constexpr uint32_t kMaxFaultsBeforeBackoff = 4u;
     static constexpr uint64_t kFaultWindowMs = 500ull;
     static constexpr uint64_t kReArmCooldownMs = 100ull;
     static constexpr uint64_t kBackedOffReArmCooldownMs = 1000ull;
+
+    struct FaultPageRange {
+        uint64_t firstPage64k = 0ull;
+        uint64_t lastPage64k = 0ull;
+        uint64_t altFirstPage64k = 0ull;
+        uint64_t altLastPage64k = 0ull;
+    };
 
     struct PageGuardState {
         bool armed = false;
@@ -220,6 +238,29 @@ public:
     [[nodiscard]] uint64_t FaultStripeEpochSum(uint64_t stripeMask) const noexcept;
     [[nodiscard]] uint64_t PageFaultEpoch(uint64_t pageAddr) const noexcept;
 
+    // VEH-safe lock-free 512-entry exact fault/disarm log ring.
+    // Eliminates 16 MiB stripe-wrap false positives for arbitrarily large spans.
+    [[nodiscard]] uint64_t CurrentFaultLogSeq() const noexcept;
+    [[nodiscard]] bool HasFaultOverlapSince(
+        uint64_t sinceSeq,
+        uint64_t firstPage64k,
+        uint64_t lastPage64k,
+        uint64_t* outObservedSeq = nullptr) const noexcept;
+    [[nodiscard]] bool HasFaultOverlapRangesSince(
+        uint64_t sinceSeq,
+        uint64_t firstPage64k,
+        uint64_t lastPage64k,
+        uint64_t altFirstPage64k,
+        uint64_t altLastPage64k,
+        uint64_t* outObservedSeq = nullptr) const noexcept;
+    // Single-pass multi-range overlap query returning a bitmask over [0, min(rangeCount, 64)).
+    // Sets all valid range bits on ring overflow or in-flight writer slot.
+    [[nodiscard]] uint64_t FaultOverlapMaskSince(
+        uint64_t sinceSeq,
+        const FaultPageRange* ranges,
+        size_t rangeCount,
+        uint64_t* outObservedSeq = nullptr) const noexcept;
+
 private:
     ScarlettReadOnlyPageGuard() noexcept = default;
     ~ScarlettReadOnlyPageGuard() = default;
@@ -245,6 +286,18 @@ private:
     struct alignas(64) FaultStripe {
         std::atomic<uint64_t> epoch{0ull};
     };
+    struct FaultLogSlot {
+        // Single 64-bit atomic packing (tag24 << 40) | pageIdx40:
+        // - tag24 in [1, 0xFFFFFF] encodes the ring wrap generation for 1-based ticket t.
+        // - pageIdx40 = page64k >> 16 (supports up to 56-bit VAs; 0 is a conservative
+        //   wildcard sentinel if an address ever falls outside the 56-bit aligned domain).
+        // Atomic single-word publication makes torn reads and stalled-writer clobbers
+        // impossible under concurrent VEH faults.
+        std::atomic<uint64_t> packed{0ull};
+    };
+    struct alignas(64) AlignedCursor {
+        std::atomic<uint64_t> value{0ull};
+    };
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
@@ -255,7 +308,21 @@ private:
     static size_t ArmLockIndexForPage(uint64_t pageAddr) noexcept;
     static size_t FaultStripeIndexForPage(uint64_t pageAddr) noexcept;
     static Slot* FindSlotLockFree(Slot* table, uint64_t pageAddr) noexcept;
+    static constexpr uint64_t EncodeFaultLogTag(uint64_t ticket) noexcept {
+        return ((ticket >> kFaultLogBits) % kFaultLogTagModulus) + 1ull;
+    }
+    static constexpr bool IsFaultLogTagNewer(uint64_t existingTag, uint64_t myTag) noexcept {
+        if (existingTag == 0ull || existingTag == myTag) {
+            return false;
+        }
+        const uint64_t dist = (existingTag > myTag)
+            ? (existingTag - myTag)
+            : (kFaultLogTagModulus - myTag + existingTag);
+        return dist < (kFaultLogTagModulus >> 1u);
+    }
     void BumpFaultStripeForPage(uint64_t pageAddr) noexcept;
+    void RecordFaultLogPage(uint64_t page64k) noexcept;
+    void RecordFaultLogEntry(uint64_t primaryPage64k, uint64_t peerPage64k) noexcept;
     void DisarmSinglePageLocked(Slot* table, uint64_t pageAddr, bool bumpEpoch) noexcept;
 
     std::once_flag initOnce_{};
@@ -264,8 +331,13 @@ private:
     std::atomic<uint64_t> nextEpoch_{1ull};
     std::atomic<uint64_t> faultCount_{0ull};
     std::atomic<uint64_t> armedCount_{0ull};
+    AlignedCursor faultLogWriteCursor_{};
+    std::array<FaultLogSlot, kFaultLogSize> faultLog_{};
     std::array<FaultStripe, kFaultStripeCount> faultStripes_{};
     std::array<SRWLOCK, kArmLockStripes> armLocks_{};
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 } // namespace pc_compat

@@ -484,6 +484,42 @@ void ScarlettReadOnlyPageGuard::BumpFaultStripeForPage(uint64_t pageAddr) noexce
         1ull, std::memory_order_release);
 }
 
+void ScarlettReadOnlyPageGuard::RecordFaultLogPage(uint64_t page64k) noexcept {
+    // Wait-free, lock-free, zero-allocation, zero-syscall publication safe inside VEH.
+    // Single 64-bit atomic slot eliminates torn reads and stalled-writer clobbering.
+    const uint64_t ticket =
+        faultLogWriteCursor_.value.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
+    FaultLogSlot& slot = faultLog_[static_cast<size_t>(ticket & (kFaultLogSize - 1u))];
+    const uint64_t myTag = EncodeFaultLogTag(ticket);
+    uint64_t pageIdx = 0ull;
+    if (page64k >= 0x10000ull && (page64k & 0xFFFFull) == 0ull) {
+        const uint64_t shifted = page64k >> 16u;
+        if (shifted <= kFaultLogPageMask) {
+            pageIdx = shifted;
+        }
+    }
+    const uint64_t nextPacked = (myTag << kFaultLogPageBits) | pageIdx;
+    uint64_t prevPacked = slot.packed.load(std::memory_order_acquire);
+    for (;;) {
+        const uint64_t existingTag = prevPacked >> kFaultLogPageBits;
+        if (IsFaultLogTagNewer(existingTag, myTag)) {
+            return;
+        }
+        if (slot.packed.compare_exchange_weak(
+                prevPacked, nextPacked, std::memory_order_release, std::memory_order_acquire)) {
+            break;
+        }
+    }
+}
+
+void ScarlettReadOnlyPageGuard::RecordFaultLogEntry(
+    uint64_t primaryPage64k, uint64_t peerPage64k) noexcept {
+    RecordFaultLogPage(primaryPage64k);
+    if (peerPage64k != 0ull && peerPage64k != primaryPage64k) {
+        RecordFaultLogPage(peerPage64k);
+    }
+}
+
 ScarlettReadOnlyPageGuard::Slot* ScarlettReadOnlyPageGuard::FindSlotLockFree(
     Slot* table, uint64_t pageAddr) noexcept {
     if (!table || pageAddr < 0x10000ull) {
@@ -647,6 +683,7 @@ LONG CALLBACK ScarlettReadOnlyPageGuard::VehHandler(EXCEPTION_POINTERS* exceptio
         if (peerPage != 0ull && peerPage != faultPage) {
             self.BumpFaultStripeForPage(peerPage);
         }
+        self.RecordFaultLogEntry(faultPage, (peerPage != faultPage) ? peerPage : 0ull);
         bool protOk = true;
         if (baseProt == PAGE_READONLY) {
             DWORD oldProt = 0u;
@@ -1204,7 +1241,9 @@ void ScarlettReadOnlyPageGuard::DisarmSinglePageLocked(
                 curMeta, nextMeta, std::memory_order_acq_rel, std::memory_order_acquire)) {
             DecrementSaturating(armedCount_);
             if (bumpEpoch) {
+                const uint64_t peerPage = slot->peerPageAddr.load(std::memory_order_acquire);
                 BumpFaultStripeForPage(pageAddr);
+                RecordFaultLogEntry(pageAddr, (peerPage != pageAddr) ? peerPage : 0ull);
             }
             RestorePageReadWriteIfReadOnly(pageAddr);
             g_roVehDisarmInFlight.fetch_sub(1u, std::memory_order_release);
@@ -1309,6 +1348,136 @@ uint64_t ScarlettReadOnlyPageGuard::FaultStripeEpochSum(uint64_t stripeMask) con
 
 uint64_t ScarlettReadOnlyPageGuard::PageFaultEpoch(uint64_t pageAddr) const noexcept {
     return faultStripes_[FaultStripeIndexForPage(pageAddr)].epoch.load(std::memory_order_acquire);
+}
+
+uint64_t ScarlettReadOnlyPageGuard::CurrentFaultLogSeq() const noexcept {
+    return faultLogWriteCursor_.value.load(std::memory_order_acquire);
+}
+
+bool ScarlettReadOnlyPageGuard::HasFaultOverlapSince(
+    uint64_t sinceSeq,
+    uint64_t firstPage64k,
+    uint64_t lastPage64k,
+    uint64_t* outObservedSeq) const noexcept {
+    return HasFaultOverlapRangesSince(
+        sinceSeq, firstPage64k, lastPage64k, 0ull, 0ull, outObservedSeq);
+}
+
+bool ScarlettReadOnlyPageGuard::HasFaultOverlapRangesSince(
+    uint64_t sinceSeq,
+    uint64_t firstPage64k,
+    uint64_t lastPage64k,
+    uint64_t altFirstPage64k,
+    uint64_t altLastPage64k,
+    uint64_t* outObservedSeq) const noexcept {
+    if (outObservedSeq) {
+        *outObservedSeq = sinceSeq;
+    }
+    const uint64_t cur = faultLogWriteCursor_.value.load(std::memory_order_acquire);
+    if (cur <= sinceSeq) {
+        if (outObservedSeq) {
+            *outObservedSeq = sinceSeq;
+        }
+        return false;
+    }
+    if (firstPage64k > lastPage64k) {
+        return true;
+    }
+    if ((cur - sinceSeq) > (kFaultLogSize - kFaultLogSafetyMargin)) {
+        return true;
+    }
+    const bool hasAlt = (altFirstPage64k != 0ull && altFirstPage64k <= altLastPage64k);
+    for (uint64_t t = sinceSeq + 1ull; t <= cur; ++t) {
+        const uint64_t packed =
+            faultLog_[static_cast<size_t>(t & (kFaultLogSize - 1u))].packed.load(
+                std::memory_order_acquire);
+        const uint64_t expectedTag = EncodeFaultLogTag(t);
+        const uint64_t slotTag = packed >> kFaultLogPageBits;
+        const uint64_t pageIdx = packed & kFaultLogPageMask;
+        if (slotTag != expectedTag || pageIdx == 0ull) {
+            return true;
+        }
+        const uint64_t p0 = pageIdx << 16u;
+        if (p0 >= firstPage64k && p0 <= lastPage64k) {
+            return true;
+        }
+        if (hasAlt && p0 >= altFirstPage64k && p0 <= altLastPage64k) {
+            return true;
+        }
+    }
+    const uint64_t afterCur = faultLogWriteCursor_.value.load(std::memory_order_acquire);
+    if ((afterCur - sinceSeq) > (kFaultLogSize - kFaultLogSafetyMargin)) {
+        return true;
+    }
+    if (outObservedSeq) {
+        *outObservedSeq = cur;
+    }
+    return false;
+}
+
+uint64_t ScarlettReadOnlyPageGuard::FaultOverlapMaskSince(
+    uint64_t sinceSeq,
+    const FaultPageRange* ranges,
+    size_t rangeCount,
+    uint64_t* outObservedSeq) const noexcept {
+    if (outObservedSeq) {
+        *outObservedSeq = sinceSeq;
+    }
+    const size_t clampedCount = (rangeCount <= 64u) ? rangeCount : 64u;
+    if (!ranges || clampedCount == 0u) {
+        const uint64_t curEmpty = faultLogWriteCursor_.value.load(std::memory_order_acquire);
+        if (outObservedSeq) {
+            *outObservedSeq = (curEmpty >= sinceSeq) ? curEmpty : sinceSeq;
+        }
+        return 0ull;
+    }
+    const uint64_t allMask = (clampedCount == 64u)
+        ? ~uint64_t{0ull}
+        : ((uint64_t{1ull} << clampedCount) - 1ull);
+    const uint64_t cur = faultLogWriteCursor_.value.load(std::memory_order_acquire);
+    if (cur <= sinceSeq) {
+        if (outObservedSeq) {
+            *outObservedSeq = sinceSeq;
+        }
+        return 0ull;
+    }
+    if ((cur - sinceSeq) > (kFaultLogSize - kFaultLogSafetyMargin)) {
+        return allMask;
+    }
+    uint64_t overlapMask = 0ull;
+    for (uint64_t t = sinceSeq + 1ull; t <= cur; ++t) {
+        const uint64_t packed =
+            faultLog_[static_cast<size_t>(t & (kFaultLogSize - 1u))].packed.load(
+                std::memory_order_acquire);
+        const uint64_t expectedTag = EncodeFaultLogTag(t);
+        const uint64_t slotTag = packed >> kFaultLogPageBits;
+        const uint64_t pageIdx = packed & kFaultLogPageMask;
+        if (slotTag != expectedTag || pageIdx == 0ull) {
+            return allMask;
+        }
+        const uint64_t p0 = pageIdx << 16u;
+        for (size_t i = 0u; i < clampedCount; ++i) {
+            const uint64_t bit = uint64_t{1ull} << i;
+            if ((overlapMask & bit) != 0ull) {
+                continue;
+            }
+            const FaultPageRange& r = ranges[i];
+            if (r.firstPage64k > r.lastPage64k ||
+                (p0 >= r.firstPage64k && p0 <= r.lastPage64k) ||
+                (r.altFirstPage64k != 0ull && r.altFirstPage64k <= r.altLastPage64k &&
+                 p0 >= r.altFirstPage64k && p0 <= r.altLastPage64k)) {
+                overlapMask |= bit;
+            }
+        }
+    }
+    const uint64_t afterCur = faultLogWriteCursor_.value.load(std::memory_order_acquire);
+    if ((afterCur - sinceSeq) > (kFaultLogSize - kFaultLogSafetyMargin)) {
+        return allMask;
+    }
+    if (outObservedSeq) {
+        *outObservedSeq = cur;
+    }
+    return overlapMask;
 }
 
 } // namespace pc_compat
