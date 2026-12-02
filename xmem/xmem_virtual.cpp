@@ -366,20 +366,24 @@ PVOID VirtualAllocImpl(
         return nullptr;
     }
 
-    // Strictly gate MEM_WRITE_WATCH to compatible non-physical, non-placeholder
-    // MEM_RESERVE allocations, with graceful fallback if the OS rejects it.
+    // The committed, non-mappable 64 KiB Xbox request below uses private
+    // VirtualAlloc pages. Its MEM_PHYSICAL bit selects Xbox alignment here;
+    // reserve-only physical requests have already gone through the placeholder path.
+    const bool isPrivate64kCommit =
+        (flAllocationType & (kXboxMem64kPages | kXboxMem4MbPages)) == kXboxMem64kPages &&
+        (baseAllocType & MEM_COMMIT) != 0u && !hasXboxMappableFlag;
     const bool explicitWriteWatch = (desktopAllocType & MEM_WRITE_WATCH) != 0u;
-    const bool isPureVirtualReserve =
+    const bool isPrivateReserve =
         (baseAllocType & MEM_RESERVE) != 0u &&
         (baseAllocType & (MEM_RESET | MEM_RESET_UNDO)) == 0u &&
-        (flAllocationType & MEM_PHYSICAL) == 0u;
+        ((flAllocationType & MEM_PHYSICAL) == 0u || isPrivate64kCommit);
     const bool autoWriteWatch =
         !explicitWriteWatch &&
-        isPureVirtualReserve &&
+        isPrivateReserve &&
         IsXMemWriteWatchEnabled() &&
         IsEligibleAutoWriteWatchProtect(desktopProtect);
     const bool wantsWriteWatch =
-        isPureVirtualReserve && (explicitWriteWatch || autoWriteWatch);
+        isPrivateReserve && (explicitWriteWatch || autoWriteWatch);
 
     auto tryAllocVirtual = [&](DWORD allocFlags) noexcept -> void* {
         void* ptr = nullptr;

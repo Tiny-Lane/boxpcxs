@@ -487,7 +487,8 @@ struct ThreadLocalScratch {
         UINT64 width = 0ull;
         uint8_t valid = 0u;
         uint8_t coversFullBuffer = 0u;
-        uint8_t pad[6]{};
+        bool registryMiss = false;
+        uint8_t pad[5]{};
     };
     static constexpr size_t kFastResMapSlots = 1024u;
     static_assert((kFastResMapSlots & (kFastResMapSlots - 1u)) == 0u);

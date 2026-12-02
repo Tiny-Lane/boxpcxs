@@ -310,11 +310,13 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
         std::weak_ptr<const void> lifetime;
         ID3D12Resource* resource = nullptr;
         UINT64 byteOffset = 0ull;
+        // A cached zero length represents a native registry miss.
         UINT64 byteLen = 0ull;
         UINT64 version = 0ull;
     };
     struct MetadataMemo {
         MetadataVersion version{};
+        std::weak_ptr<const ScarlettResourceAddressRegistry> registryLifetime;
         UINT64 generation = 0ull;
         std::array<CachedSrv, 1024u> entries{};
     };
@@ -327,8 +329,10 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     const MetadataVersion version = readVersion();
     const UINT64 curForgetEpoch = version.forgetEpoch;
     const bool versionQuiescent = allowMetadataMemo && (version.registryEpoch & 1ull) == 0ull;
-    if (metadataMemo.version != version) {
+    // Each registry starts at the same epoch, so also detect address reuse.
+    if (metadataMemo.version != version || metadataMemo.registryLifetime.expired()) {
         metadataMemo.version = version;
+        metadataMemo.registryLifetime = ctx.resourceRegistry->weak_from_this();
         ++metadataMemo.generation;
     }
     const UINT64 metadataGeneration = metadataMemo.generation;
@@ -432,7 +436,7 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     UINT64 localTableBufSrvs = 0ull;
     UINT64 localTableSrvDedup = 0ull;
     bool memoizable = true;
-    bool usedCachedMetadata = false;
+    bool needsVersionCheck = false;
     std::array<uint16_t, kMaxTableScanSlots> inspectedSrvIndices{};
 
     try {
@@ -464,9 +468,14 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
                 std::memcmp(&cached.token, &token, sizeof(token)) == 0) {
                 const auto keep = cached.lifetime.lock();
                 if (keep) {
+                    needsVersionCheck = true;
+                    if (cached.byteLen == 0ull) {
+                        inspectedSrvIndices[bucket] = static_cast<uint16_t>(tls.tableSrvIndices[si] + 1u);
+                        ++localTableBufSrvs;
+                        continue;
+                    }
                     res = cached.resource;
                     metadataHit = true;
-                    usedCachedMetadata = true;
                 }
             }
             if (!metadataHit) {
@@ -490,41 +499,42 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
             UINT64 baseAddr = 0ull;
             UINT64 backingBytesVal = 0ull;
             UINT64 widthVal = 0ull;
-            if (slot != nullptr) {
-                if (inserted) {
-                    pc_compat::ScarlettResourceAddressRegistry::SpanMetadata spanMeta{};
-                    if (ctx.resourceRegistry->TryPeekByNativeMetadata(rawRes, spanMeta) &&
-                        spanMeta.baseAddress != 0ull && spanMeta.backingBytes != 0ull) {
-                        slot->baseAddress = spanMeta.baseAddress;
-                        slot->backingBytes = spanMeta.backingBytes;
-                        slot->width = (spanMeta.desc.Width > 0ull)
-                            ? spanMeta.desc.Width
-                            : spanMeta.backingBytes;
-                        slot->valid = 1u;
-                        tls.tableHeldResources.push_back(std::move(res));
-                    }
-                }
-                if (slot->valid == 0u) {
-                    // A native resource without published registry metadata
-                    // cannot establish that this table is clean across lists.
-                    memoizable = false;
+            bool registryMiss = false;
+            if (slot != nullptr && !inserted) {
+                if (slot->coversFullBuffer != 0u) {
                     continue;
                 }
-                if (slot->coversFullBuffer != 0u) continue;
                 baseAddr = slot->baseAddress;
                 backingBytesVal = slot->backingBytes;
                 widthVal = slot->width;
+                registryMiss = slot->registryMiss;
             } else {
                 pc_compat::ScarlettResourceAddressRegistry::SpanMetadata spanMeta{};
-                if (!ctx.resourceRegistry->TryPeekByNativeMetadata(rawRes, spanMeta) ||
-                    spanMeta.baseAddress == 0ull || spanMeta.backingBytes == 0ull) {
-                    memoizable = false;
-                    continue;
+                registryMiss = !ctx.resourceRegistry->TryPeekByNativeMetadata(rawRes, spanMeta);
+                if (!registryMiss && spanMeta.baseAddress != 0ull && spanMeta.backingBytes != 0ull) {
+                    baseAddr = spanMeta.baseAddress;
+                    backingBytesVal = spanMeta.backingBytes;
+                    widthVal = (spanMeta.desc.Width > 0ull) ? spanMeta.desc.Width : spanMeta.backingBytes;
+                    tls.tableHeldResources.push_back(std::move(res));
                 }
-                baseAddr = spanMeta.baseAddress;
-                backingBytesVal = spanMeta.backingBytes;
-                widthVal = (spanMeta.desc.Width > 0ull) ? spanMeta.desc.Width : spanMeta.backingBytes;
-                tls.tableHeldResources.push_back(std::move(res));
+                if (slot != nullptr) {
+                    slot->registryMiss = registryMiss;
+                    slot->baseAddress = baseAddr;
+                    slot->backingBytes = backingBytesVal;
+                    slot->width = widthVal;
+                    slot->valid = (baseAddr != 0ull) ? uint8_t{1u} : uint8_t{0u};
+                }
+            }
+            if (baseAddr == 0ull) {
+                // A resolved direct SRV can prove the absence of UMA backing for
+                // this registry epoch. A lazy source cannot supply that lifetime.
+                if (registryMiss && versionQuiescent && !cacheLifetime.expired()) {
+                    cached = {token, std::move(cacheLifetime), nullptr, 0ull, 0ull, metadataGeneration};
+                    needsVersionCheck = true;
+                } else {
+                    memoizable = false;
+                }
+                continue;
             }
 
             UINT64 byteOffset = 0ull;
@@ -555,7 +565,7 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
         g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
         return 0u;
     }
-    if (usedCachedMetadata && readVersion() != version) {
+    if (needsVersionCheck && readVersion() != version) {
         tls.tableHeldResources.clear();
         tls.tableSpans.clear();
         return RefreshTranslatedTableUmaBuffersImpl(ctx, descriptors, titleHandle, tableCount,

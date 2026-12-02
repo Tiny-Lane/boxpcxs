@@ -1262,6 +1262,7 @@ ThreadLocalScratch::FastResAccumSlot* ThreadLocalScratch::FindOrInsertFastResSlo
             slot.spanCount = 0u;
             slot.valid = 0u;
             slot.coversFullBuffer = 0u;
+            slot.registryMiss = false;
             outInserted = true;
             return &slot;
         }

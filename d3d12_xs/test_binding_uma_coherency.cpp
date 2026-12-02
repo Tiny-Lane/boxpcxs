@@ -1,5 +1,5 @@
 // Regression suite for UMA buffer refresh coherency (regular, smart, BindSame
-// with real MEM_WRITE_WATCH + GPU dispatch readback), ambient subresource view
+// with native and XMem WriteWatch + GPU dispatch readback), ambient subresource view
 // resolution (2D/3D UAV and 2D depth SRV), UMA span coalescing, and shared
 // graphics descriptor-table scan reuse.
 #include "core/binding/cmdlist_binding_internal.h"
@@ -43,7 +43,7 @@ static bool CompileUmaCopyComputeShader(std::vector<uint8_t>& outBytecode)
     static constexpr char kSrc[] =
         "ByteAddressBuffer srcBuf : register(t0);\n"
         "RWByteAddressBuffer dstBuf : register(u0);\n"
-        "[numthreads(1,1,1)] void main() { dstBuf.Store(0, srcBuf.Load(0)); }\n";
+        "[numthreads(1,1,1)] void main() { dstBuf.Store2(0, uint2(srcBuf.Load(0), srcBuf.Load(4096))); }\n";
     Microsoft::WRL::ComPtr<ID3DBlob> code;
     Microsoft::WRL::ComPtr<ID3DBlob> err;
     const HRESULT hr = fnCompile(
@@ -57,18 +57,26 @@ static bool CompileUmaCopyComputeShader(std::vector<uint8_t>& outBytecode)
     return true;
 }
 
-static int TestUmaMemo()
+using XMemVirtualAllocFn = PVOID(WINAPI*)(PVOID, SIZE_T, DWORD, ULONGLONG, DWORD);
+
+static int TestUmaMemo(XMemVirtualAllocFn allocateXmem = nullptr)
 {
     using namespace pc_compat;
     using namespace pc_compat::d3d12_internal;
     using namespace pc_compat::d3d12_internal::cmdlist_binding_detail;
     using Microsoft::WRL::ComPtr;
 
-    constexpr SIZE_T bytes = 65536u;
-    auto* memory = static_cast<volatile uint32_t*>(VirtualAlloc(
-        nullptr, bytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE));
+    constexpr SIZE_T kCpuPageBytes = 4096u;
+    constexpr DWORD kXbox64kPages = 0x20400000u;
+    constexpr ULONGLONG kXboxGraphics40Bit = 0x7003ull;
+    // The XMem buffer ends inside a 64 KiB page, so it cannot use the RO guard.
+    const SIZE_T bytes = allocateXmem ? 8u * kCpuPageBytes : 65536u;
+    auto* memory = static_cast<volatile uint32_t*>(allocateXmem
+        ? allocateXmem(nullptr, bytes, MEM_RESERVE | MEM_COMMIT | kXbox64kPages,
+                       kXboxGraphics40Bit, PAGE_READWRITE)
+        : VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE));
     if (!memory) {
-        std::puts("BLOCKED: VirtualAlloc(MEM_WRITE_WATCH) failed");
+        std::puts("BLOCKED: UMA test backing allocation failed");
         return 2;
     }
     struct MemGuard {
@@ -170,9 +178,12 @@ static int TestUmaMemo()
                                                          initState, nullptr, IID_PPV_ARGS(&out)));
     };
     ComPtr<ID3D12Resource> srcBuf;
+    ComPtr<ID3D12Resource> ordinaryUpload;
     ComPtr<ID3D12Resource> dstBuf;
     ComPtr<ID3D12Resource> rbBuf;
     if (!createBuf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, srcBuf) ||
+        !createBuf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+                   D3D12_RESOURCE_STATE_GENERIC_READ, ordinaryUpload) ||
         !createBuf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                    D3D12_RESOURCE_STATE_COMMON, dstBuf) ||
         !createBuf(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE,
@@ -187,9 +198,8 @@ static int TestUmaMemo()
 
     const UINT64 titleVa = reinterpret_cast<UINT64>(const_cast<uint32_t*>(memory));
     auto registry = ScarlettResourceAddressRegistry::Create();
-    auto srcReg = registry->Register(titleVa, bytes, srcBuf.Get());
-    if (!srcReg.Valid()) {
-        std::puts("UMA-01 BLOCKED: registry registration failed");
+    if (!registry) {
+        std::puts("UMA-01 BLOCKED: registry creation failed");
         return 2;
     }
 
@@ -231,6 +241,8 @@ static int TestUmaMemo()
     if (FAILED(bridge.CreateShaderResourceView(srcBuf.Get(), &srv, {static_cast<SIZE_T>(tableBase)})) ||
         FAILED(bridge.CreateUnorderedAccessView(dstBuf.Get(), nullptr, &uav,
                                                 {static_cast<SIZE_T>(tableBase + inc)})) ||
+        FAILED(bridge.CreateShaderResourceView(ordinaryUpload.Get(), &srv,
+                                               {static_cast<SIZE_T>(tableBase + 2u * inc)})) ||
         tokens[0].magic != Bridge::kCpuMirrorTokenMagic) {
         std::puts("UMA-01 BLOCKED: SRV/UAV creation failed");
         return 2;
@@ -244,7 +256,8 @@ static int TestUmaMemo()
         return 2;
     }
 
-    ScarlettWriteWatchJournal journal(true);
+    // XMem coverage must come from the XMem registration and query exports.
+    ScarlettWriteWatchJournal journal(allocateXmem == nullptr);
     std::vector<ComPtr<ID3D12Resource>> transferKeepAlive;
     UINT64 fenceVal = 0ull;
     const auto makeCtx = [&](UINT64 listGen) {
@@ -259,18 +272,21 @@ static int TestUmaMemo()
         ctx.frameKey = 1ull;
         return ctx;
     };
-    const auto submitAndReadback = [&](uint32_t& outVal) -> bool {
+    const auto recordReadback = [&](UINT64 offset) {
         D3D12_RESOURCE_BARRIER toCopy{};
         toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         toCopy.Transition = {dstBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
         cmdList->ResourceBarrier(1u, &toCopy);
-        cmdList->CopyBufferRegion(rbBuf.Get(), 0ull, dstBuf.Get(), 0ull, 16ull);
+        cmdList->CopyBufferRegion(rbBuf.Get(), offset, dstBuf.Get(), 0ull, 2u * sizeof(uint32_t));
         D3D12_RESOURCE_BARRIER toCommon{};
         toCommon.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         toCommon.Transition = {dstBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON};
         cmdList->ResourceBarrier(1u, &toCommon);
+    };
+    const auto submitAndReadback = [&](std::span<uint32_t> values) -> bool {
+        recordReadback(0ull);
         if (FAILED(cmdList->Close())) {
             return false;
         }
@@ -284,12 +300,12 @@ static int TestUmaMemo()
         }
         transferKeepAlive.clear();
         void* mapped = nullptr;
-        const D3D12_RANGE readRange{0u, 16u};
+        const D3D12_RANGE readRange{0u, values.size_bytes()};
         const D3D12_RANGE noWrite{0u, 0u};
         if (FAILED(rbBuf->Map(0u, &readRange, &mapped)) || !mapped) {
             return false;
         }
-        std::memcpy(&outVal, mapped, sizeof(outVal));
+        std::memcpy(values.data(), mapped, values.size_bytes());
         rbBuf->Unmap(0u, &noWrite);
         return true;
     };
@@ -304,24 +320,120 @@ static int TestUmaMemo()
         return true;
     };
 
-    // 1. Initial upload + GPU dispatch + readback.
-    memory[0] = 0x11223344u;
     if (!beginAndBind()) {
         std::puts("UMA-01 BLOCKED: command list reset failed (step 1)");
         return 2;
     }
     auto ctx1 = makeCtx(1ull);
-    const UINT synced1 = RefreshTranslatedTableUmaBuffers(
-        ctx1, &bridge, tableBase, 2u, std::span<const Bridge::CpuMirrorToken>(tokens.data(), 2u));
+    const auto refresh = [&]() {
+        return RefreshTranslatedTableUmaBuffers(
+            ctx1, &bridge, tableBase, 3u, std::span<const Bridge::CpuMirrorToken>(tokens.data(), 3u));
+    };
+    // Both SRVs are ordinary committed buffers at first. Leave the descriptors
+    // and the command list unchanged when publishing UMA backing for the first.
+    const auto beforeOrdinary = SnapshotUmaBufferRefreshStats();
+    const UINT ordinaryFirst = refresh();
+    const auto afterScan = SnapshotUmaBufferRefreshStats();
+    const UINT ordinarySecond = refresh();
+    const auto afterMemo = SnapshotUmaBufferRefreshStats();
+    if (ordinaryFirst != 0u || ordinarySecond != 0u ||
+        afterScan.tableBufferSrvsSeen != beforeOrdinary.tableBufferSrvsSeen + 2u ||
+        afterScan.tableMemoHits != beforeOrdinary.tableMemoHits ||
+        afterMemo.tableBufferSrvsSeen != afterScan.tableBufferSrvsSeen ||
+        afterMemo.tableMemoHits != afterScan.tableMemoHits + 1u) {
+        std::puts("FAIL: DEMO-PERF-01 ordinary SRV table memo");
+        return 1;
+    }
+
+    const UINT64 beforeRegister = registry->MutationEpoch();
+    auto srcReg = registry->Register(titleVa, bytes, srcBuf.Get());
+    if (!srcReg.Valid() || registry->MutationEpoch() != beforeRegister + 2u ||
+        (beforeRegister & 1u) != 0u) {
+        std::puts("FAIL: DEMO-PERF-01 registry did not publish a new even epoch");
+        return 1;
+    }
+    constexpr uint32_t kInitial = 0x11223344u;
+    constexpr uint32_t kStatic = 0x10203040u;
+    memory[0] = kInitial;
+    memory[kCpuPageBytes / sizeof(uint32_t)] = kStatic;
+    const UINT synced1 = refresh();
+    const auto afterRegister = SnapshotUmaBufferRefreshStats();
+    if (synced1 != 1u || afterRegister.tableMemoHits != afterMemo.tableMemoHits ||
+        afterRegister.tableRefreshSpans != afterMemo.tableRefreshSpans + 1u) {
+        std::puts("FAIL: DEMO-PERF-01 registry mutation did not invalidate both SRV memos");
+        return 1;
+    }
+
+    if (allocateXmem) {
+        // Record both dispatches in one command list and preserve both outputs.
+        // Explicitly restore the source to COMMON before recording the next upload.
+        D3D12_RESOURCE_BARRIER srcBarrier{};
+        srcBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        srcBarrier.Transition = {srcBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                 D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        cmdList->ResourceBarrier(1u, &srcBarrier);
+        cmdList->Dispatch(1u, 1u, 1u);
+        recordReadback(2u * sizeof(uint32_t));
+        std::swap(srcBarrier.Transition.StateBefore, srcBarrier.Transition.StateAfter);
+        cmdList->ResourceBarrier(1u, &srcBarrier);
+
+        // Windows can report first reads of demand-zero pages as WriteWatch
+        // events. Check that they do not upload, then measure steady-state refreshes.
+        if (refresh() != 0u) {
+            std::puts("FAIL: DEMO-PERF-01 unchanged XMem demand-zero pages uploaded");
+            return 1;
+        }
+        const auto beforeClean = SnapshotUmaBufferRefreshStats();
+        constexpr UINT kCleanRefreshes = 31u;
+        for (UINT i = 0u; i < kCleanRefreshes; ++i) {
+            if (refresh() != 0u) {
+                std::puts("FAIL: DEMO-PERF-01 unchanged XMem buffer uploaded again");
+                return 1;
+            }
+        }
+        const auto afterClean = SnapshotUmaBufferRefreshStats();
+        constexpr uint32_t kUpdated = 0x55667788u;
+        memory[0] = kUpdated;
+        const UINT dirtySyncs = refresh();
+        const auto afterDirty = SnapshotUmaBufferRefreshStats();
+        cmdList->Dispatch(1u, 1u, 1u);
+        std::array<uint32_t, 4u> gpu{};
+        if (!submitAndReadback(gpu)) {
+            std::puts("FAIL: DEMO-PERF-01 XMem GPU readback failed");
+            return 1;
+        }
+        const UINT64 cleanSkips = afterClean.writeWatchSkips - beforeClean.writeWatchSkips;
+        const UINT64 cleanHashSkips = afterClean.hashSkips - beforeClean.hashSkips;
+        const UINT64 dirtyBytes = afterDirty.defaultHeapBytes - afterClean.defaultHeapBytes;
+        std::printf("DEMO-PERF-01 XMem: clean(ww=%llu hash=%llu) dirtyBytes=%llu GPU=(%08X %08X -> %08X %08X)\n",
+                    static_cast<unsigned long long>(cleanSkips), static_cast<unsigned long long>(cleanHashSkips),
+                    static_cast<unsigned long long>(dirtyBytes), gpu[2], gpu[3], gpu[0], gpu[1]);
+        if (cleanSkips != kCleanRefreshes * (bytes / kCpuPageBytes) || cleanHashSkips != 0ull ||
+            dirtySyncs != 1u || dirtyBytes != kCpuPageBytes ||
+            afterDirty.writeWatchDirty != afterClean.writeWatchDirty + 1u ||
+            gpu != std::array<uint32_t, 4u>{kUpdated, kStatic, kInitial, kStatic}) {
+            std::puts("FAIL: DEMO-PERF-01 XMem WriteWatch or same-list GPU coherency");
+            return 1;
+        }
+        std::puts("PASS: DEMO-PERF-01 XMem clean pages and same-list dynamic writes verified");
+        return 0;
+    }
+
     // 2. Unchanged memory must not re-upload on a repeated refresh.
-    const UINT syncedClean = RefreshTranslatedTableUmaBuffers(
-        ctx1, &bridge, tableBase, 2u, std::span<const Bridge::CpuMirrorToken>(tokens.data(), 2u));
+    const UINT syncedClean = refresh();
     cmdList->Dispatch(1u, 1u, 1u);
     uint32_t gpuVal1 = 0u;
-    if (!submitAndReadback(gpuVal1)) {
+    if (!submitAndReadback(std::span(&gpuVal1, 1u))) {
         std::puts("UMA-01 BLOCKED: GPU readback failed (step 1)");
         return 2;
     }
+    if (gpuVal1 != kInitial) {
+        std::puts("FAIL: DEMO-PERF-01 newly registered CPU data did not reach the GPU");
+        return 1;
+    }
+    std::printf("PASS: DEMO-PERF-01 ordinary table memo hits +1, registry epoch %llu -> %llu, GPU=0x%08X\n",
+                static_cast<unsigned long long>(beforeRegister),
+                static_cast<unsigned long long>(registry->MutationEpoch()), gpuVal1);
 
     // 3. Same listKey/listGeneration + unchanged descriptor + sampled WriteWatch dirty event.
     std::vector<ScarlettWriteWatchJournal::DirtyRange> dirty;
@@ -345,7 +457,7 @@ static int TestUmaMemo()
         ctxSameList, &bridge, tableBase, 2u, std::span<const Bridge::CpuMirrorToken>(tokens.data(), 2u));
     cmdList->Dispatch(1u, 1u, 1u);
     uint32_t gpuVal2 = 0u;
-    if (!submitAndReadback(gpuVal2)) {
+    if (!submitAndReadback(std::span(&gpuVal2, 1u))) {
         std::puts("UMA-01 BLOCKED: GPU readback failed (step 3)");
         return 2;
     }
@@ -360,7 +472,7 @@ static int TestUmaMemo()
     binding_detail::RefreshComputeTableUmaBuffersSmart(ctxSmart, &bridge, tableBase, 1024u);
     cmdList->Dispatch(1u, 1u, 1u);
     uint32_t gpuVal3 = 0u;
-    if (!submitAndReadback(gpuVal3)) {
+    if (!submitAndReadback(std::span(&gpuVal3, 1u))) {
         std::puts("UMA-01 BLOCKED: GPU readback failed (step 4)");
         return 2;
     }
@@ -417,7 +529,7 @@ static int TestUmaMemo()
         fakePso, fakeRoot, fakePlan, 1u, 1u, 1u, 0u,
         snap.desktopEpoch, snap.registryEpoch, snap.directMirrorEpoch);
     uint32_t gpuVal4 = 0u;
-    if (!submitAndReadback(gpuVal4)) {
+    if (!submitAndReadback(std::span(&gpuVal4, 1u))) {
         std::puts("UMA-01 BLOCKED: GPU readback failed (step 5)");
         return 2;
     }
@@ -1334,16 +1446,39 @@ static int TestLazyDirectVisibleMaterialization()
     return 0;
 }
 
+static int TestXMemUmaMemo()
+{
+    // XMem is a separately built module, as in the page-directory integration tests.
+    const HMODULE xmem = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll");
+    if (!xmem) {
+        if (GetLastError() == ERROR_MOD_NOT_FOUND &&
+            GetFileAttributesW(L"..\\..\\xmem\\build\\xmem.dll") == INVALID_FILE_ATTRIBUTES) {
+            std::puts("SKIP: DEMO-PERF-01 XMem build unavailable");
+            return 0;
+        }
+        std::puts("FAIL: DEMO-PERF-01 could not load XMem build");
+        return 2;
+    }
+    const auto allocate = std::bit_cast<XMemVirtualAllocFn>(GetProcAddress(xmem, "XMemVirtualAlloc"));
+    if (!allocate) {
+        std::puts("FAIL: DEMO-PERF-01 XMemVirtualAlloc export missing");
+        return 2;
+    }
+    // Keep the DLL loaded since the UMA code caches mapping export addresses.
+    return TestUmaMemo(allocate);
+}
+
 int main()
 {
     const int uma = TestUmaMemo();
+    const int xmemUma = TestXMemUmaMemo();
     const int ambient = TestAmbientViews();
     const int uma03 = TestUmaSpanCoalescing();
     const int desc02 = TestGfxSharedTableScan();
     const int lazyVis = TestLazyDirectVisibleMaterialization();
-    if (uma != 0 || ambient != 0 || uma03 != 0 || desc02 != 0 || lazyVis != 0) {
-        std::printf("FAIL: binding/UMA coherency regressions (UMA-01=%d AMB-01=%d UMA-03=%d DESC-02=%d LAZY-VIS=%d)\n",
-            uma, ambient, uma03, desc02, lazyVis);
+    if (uma != 0 || xmemUma != 0 || ambient != 0 || uma03 != 0 || desc02 != 0 || lazyVis != 0) {
+        std::printf("FAIL: binding/UMA coherency (UMA-01=%d XMEM-UMA=%d AMB-01=%d UMA-03=%d DESC-02=%d LAZY-VIS=%d)\n",
+            uma, xmemUma, ambient, uma03, desc02, lazyVis);
         return 1;
     }
     std::puts("PASS: binding/UMA coherency, ambient subresource views, span coalescing, and shared graphics scan regressions");
