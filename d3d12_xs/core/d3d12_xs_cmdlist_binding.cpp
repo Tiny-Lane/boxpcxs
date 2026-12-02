@@ -137,7 +137,7 @@ bool TryRecordTranslatedComputeOptimized(
     const bool isComputeQueueList = state.isComputeQueueList;
     const bool indexesGlobalHeap = prep
         ? prep->indexesGlobalHeap
-        : ((plan.cs.featureMask & pc_compat::translated_shader_cache::kFeatDirectHeap) != 0u);
+        : pc_compat::translated_shader_cache::UsesDirectResourceHeap(plan.cs.featureMask);
     const UINT64 curDesktopEpoch = self->computeRecording.DesktopStateEpoch();
     const uint64_t curDirectMirrorEpoch = descriptors ? descriptors->DirectMirrorCacheEpoch() : 0ull;
     const UINT rawThreadsX = (!execIn.isIndirect && convertedThreadDims) ? execIn.groupsX : 0u;
@@ -167,10 +167,10 @@ bool TryRecordTranslatedComputeOptimized(
     // Exclude root descriptors (root CBV restaging / root SRV & UAV UMA refresh) and
     // bindless slot-stride heaps so BindSame never bypasses lower-layer UMA coherency.
     const bool hasRootDescriptors = prep ? prep->hasRootDescriptors : !plan.rootDescriptors.empty();
-    const bool hasSlotStrides = prep
-        ? prep->hasSlotStrides
-        : ((plan.cs.featureMask & pc_compat::translated_shader_cache::kFeatSlotStrides) != 0u);
-    if (!hasBoundedRoots && !hasRootDescriptors && !hasSlotStrides &&
+    const bool needsBindlessUmaRefresh = prep
+        ? prep->needsBindlessUmaRefresh
+        : pc_compat::translated_shader_cache::NeedsBindlessHeapUmaRefresh(plan.cs.featureMask);
+    if (!hasBoundedRoots && !hasRootDescriptors && !needsBindlessUmaRefresh &&
         !execIn.isIndirect && !indexesGlobalHeap && !plan.memory.Required() && !hasAmbientHook &&
         !tracksBvhBuild && !readsBvhState &&
         TryDispatchBindSameFast(
@@ -258,8 +258,9 @@ bool TryRecordTranslatedComputeOptimized(
     const UINT64 curAliasCreateSeq = aliasReg.CreationEpoch();
 
     bool bindSameEligible =
-        !hasBoundedRoots && !hasRootDescriptors && !hasSlotStrides &&
-        !execIn.isIndirect && !indexesGlobalHeap &&
+        !hasBoundedRoots && !hasRootDescriptors && !needsBindlessUmaRefresh &&
+        !execIn.isIndirect && !indexesGlobalHeap && !plan.memory.Required() &&
+        !tracksBvhBuild && !readsBvhState &&
         fallbackSamplerHeap == nullptr && !hasAmbientHook;
     std::array<OptComputeListState::BindSameTable, OptComputeListState::kMaxBindSameTables> candBindSameTables{};
     UINT candBindSameTableCount = 0u;
@@ -1127,8 +1128,10 @@ bool TryRecordTranslatedComputeOptimized(
                 udFailSubcase = UdFailSubcase::TableLimit;
                 return false;
             }
-            if (!isSampler && resolvedCount < tableCount &&
-                (!scan.valid || scan.hasNonTokenNonZero || resolvedCount < scan.populatedEnd)) {
+            if (!isSampler &&
+                ((!reqFullSpan && shaderSpanDescriptors == 0u) ||
+                 (resolvedCount < tableCount &&
+                  (!scan.valid || scan.hasNonTokenNonZero || resolvedCount < scan.populatedEnd)))) {
                 anyUnscannedViewTable = true;
                 bindSameEligible = false;
             }
@@ -1517,17 +1520,15 @@ bool TryRecordTranslatedComputeOptimized(
         resolvedVas[i] = std::move(resolved);
     }
 
-    if (descriptors && state.viewHeap &&
-        (plan.cs.featureMask & (pc_compat::translated_shader_cache::kFeatDirectHeap |
-                                pc_compat::translated_shader_cache::kFeatSlotStrides)) != 0u) {
-        // Only bindless compute shaders (kFeatDirectHeap) dynamically index
+    if (descriptors && state.viewHeap && (indexesGlobalHeap || needsBindlessUmaRefresh)) {
+        // Only true bindless compute shaders dynamically index
         // ResourceDescriptorHeap[computed_idx] outside bound root tables; non-bindless
         // dispatches already materialize their exact bound table ranges above.
         if (indexesGlobalHeap && descriptors->HasAnyShaderVisiblePendingRawDirty()) {
             ScopedPhaseTimer subMatDirty(GetPhaseProfileCounters().computeSubMatDirtyTicks);
             (void)descriptors->MaterializeDirtyForVisibleHeap(state.viewHeap);
         }
-        if ((plan.cs.featureMask & pc_compat::translated_shader_cache::kFeatSlotStrides) != 0u) {
+        if (needsBindlessUmaRefresh) {
             ScopedPhaseTimer subBindless(GetPhaseProfileCounters().computeSubBindlessUmaTicks);
             const UINT64 curFrame = self->activePassShared
                 ? (self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)

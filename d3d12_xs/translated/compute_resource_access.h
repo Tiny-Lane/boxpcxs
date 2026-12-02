@@ -76,14 +76,26 @@ struct ComputeResourceAccess {
     const bool rootUav = HasRootUav(plan);
     const auto stage = ClassifyStageUavAccess(plan.cs, psv, plan.featureMask,
         plan.memory.Required(), rootUav);
-    const bool mayAccessUav = stage.writes.Any() || psv.uavCount != 0u || rootUav;
+    const uint32_t features = plan.featureMask | plan.cs.featureMask;
+    const bool stageHasPrecise = HasPreciseDirectHeapClass(plan.cs.featureMask);
+    const bool planHasPrecise =
+        !stageHasPrecise && plan.cs.featureMask == 0u && HasPreciseDirectHeapClass(plan.featureMask);
+    const bool preciseDirectHeap = stageHasPrecise || planHasPrecise;
+    const uint32_t directFeatures = stageHasPrecise ? plan.cs.featureMask : features;
+    const bool directHeapUav = preciseDirectHeap
+        ? UsesDirectResourceHeapUav(directFeatures)
+        : (psv.hasDirectHeapOp || (features & kFeatDirectHeap) != 0u);
+    const bool forcedOpaque =
+        plan.memory.Required() || (features & kFeatSlotMemory) != 0u ||
+        !psv.parsed || psv.dxilOpsInvalid;
+    const bool rootIndexedUav = (psv.uavCount != 0u || preciseDirectHeap) &&
+        (plan.cs.HasRootIndexedViews() || (features & kFeatRootIndexedViews) != 0u);
+    const bool mayAccessUav = stage.writes.Any() || psv.uavCount != 0u || rootUav || directHeapUav;
     // Pure read-only compute shaders never require global UAV ordering barriers even
-    // when lowered through SM6.6 descriptor-heap indexing.
-    const bool opaqueOrdering = mayAccessUav && (
-        psv.hasDirectHeapOp ||
-        ((plan.featureMask | plan.cs.featureMask) & kFeatDirectHeap) != 0u ||
-        (psv.uavCount != 0u && (plan.cs.HasRootIndexedViews() ||
-            ((plan.featureMask | plan.cs.featureMask) & kFeatRootIndexedViews) != 0u)));
+    // when lowered through SM6.6 descriptor-heap indexing, unless SLOT_MEMORY/unparsed
+    // forces fail-closed ordering.
+    const bool opaqueOrdering = forcedOpaque ||
+        (mayAccessUav && (directHeapUav || rootIndexedUav || stage.opaque));
     return {stage.writes.Any(), stage.opaque && stage.writes.Any(),
         stage.writes.buffer, stage.opaque && stage.writes.buffer,
         stage.writes.texture, stage.opaque && stage.writes.texture,

@@ -654,6 +654,124 @@ bool CheckStablePipelineLibraryContract()
 }
 } // namespace
 
+static bool TestPreciseDirectHeapClassification(const std::vector<uint8_t>& baseline)
+{
+    using pc_compat::scarlett_compute::ClassifyComputeResourceAccess;
+    using pc_compat::translated_gfx::ClassifyGraphicsUavAccess;
+    bool ok = true;
+
+    // Contract: bit 11..14 require target flag bit 4, and sub-bits require sentinel bit 11.
+    {
+        auto missingTargetFlag = baseline;
+        Put(missingTargetFlag, kHeader + 52u, kFeatPreciseDirectHeapClass);
+        Put(missingTargetFlag, kPayload + 104u, kFeatPreciseDirectHeapClass);
+        ok = Check("precise feature without target flag", missingTargetFlag, Expected::RejectRecord) && ok;
+
+        auto missingSentinel = baseline;
+        Put(missingSentinel, 16u, (32u << 8u) | kPreciseDirectHeapTargetFlag);
+        Put(missingSentinel, kPayload + 12u, (32u << 8u) | kPreciseDirectHeapTargetFlag);
+        Put(missingSentinel, kHeader + 52u, kFeatDirectResourceHeapRead);
+        Put(missingSentinel, kPayload + 104u, kFeatDirectResourceHeapRead);
+        ok = Check("precise sub-bit without sentinel", missingSentinel, Expected::RejectRecord) && ok;
+
+        auto validPrecise = baseline;
+        Put(validPrecise, 16u, (32u << 8u) | kPreciseDirectHeapTargetFlag);
+        Put(validPrecise, kPayload + 12u, (32u << 8u) | kPreciseDirectHeapTargetFlag);
+        const uint32_t mask = kFeatDirectHeap | kFeatPreciseDirectHeapClass | kFeatDirectResourceHeapRead;
+        Put(validPrecise, kHeader + 52u, mask);
+        Put(validPrecise, kPayload + 104u, mask);
+        ok = Check("valid precise direct heap record", validPrecise, Expected::Load) && ok;
+    }
+
+    // Runtime classification helpers and compute/graphics UAV access.
+    SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"1");
+    const uint32_t tableOnly = kFeatDirectHeap | kFeatSlotStrides | kFeatPreciseDirectHeapClass;
+    ok = !UsesDirectResourceHeap(tableOnly) && !UsesDirectResourceHeapUav(tableOnly) &&
+         !UsesDirectSamplerHeap(tableOnly) && !NeedsBindlessHeapUmaRefresh(tableOnly) && ok;
+
+    const uint32_t resReadOnly = tableOnly | kFeatDirectResourceHeapRead;
+    ok = UsesDirectResourceHeap(resReadOnly) && !UsesDirectResourceHeapUav(resReadOnly) &&
+         !UsesDirectSamplerHeap(resReadOnly) && NeedsBindlessHeapUmaRefresh(resReadOnly) && ok;
+
+    const uint32_t resUav = kFeatDirectHeap | kFeatPreciseDirectHeapClass | kFeatDirectResourceHeapUav;
+    ok = UsesDirectResourceHeap(resUav) && UsesDirectResourceHeapUav(resUav) &&
+         !UsesDirectSamplerHeap(resUav) && NeedsBindlessHeapUmaRefresh(resUav) && ok;
+
+    const uint32_t sampOnly = kFeatDirectHeap | kFeatPreciseDirectHeapClass | kFeatDirectSamplerHeap;
+    ok = !UsesDirectResourceHeap(sampOnly) && !UsesDirectResourceHeapUav(sampOnly) &&
+         UsesDirectSamplerHeap(sampOnly) && !NeedsBindlessHeapUmaRefresh(sampOnly) && ok;
+
+    // Table-only Victory shader writing a UAV through a bound root table (psv.uavCount == 0,
+    // psv.hasDirectHeapOp == true from SM6.6 createHandleFromHeap): must NOT be opaque.
+    pc_compat::ComputePsv0Counts tableUavPsv{};
+    tableUavPsv.parsed = true;
+    tableUavPsv.dxilOpsParsed = true;
+    tableUavPsv.hasDirectHeapOp = true;
+    tableUavPsv.hasBufferUavWriteOp = true;
+    TranslatedComputePlan tableUavPlan{};
+    tableUavPlan.featureMask = tableOnly;
+    tableUavPlan.cs.featureMask = tableOnly;
+    tableUavPlan.cs.userData.emplace_back().rootKind = kRootKindTable;
+    const auto tableUavAccess = ClassifyComputeResourceAccess(tableUavPlan, tableUavPsv);
+    ok = tableUavAccess.mayWriteBufferUav && !tableUavAccess.opaqueBufferUavAccess &&
+         !tableUavAccess.opaqueUavOrdering &&
+         !tableUavAccess.NeedsGlobalBarrier(false, false, false) &&
+         tableUavAccess.NeedsGlobalBarrier(false, true, false) && ok;
+
+    // Same shader WITHOUT a bound table or PSV UAV or root UAV must fail closed (opaque).
+    tableUavPlan.cs.userData.clear();
+    const auto unreflectedAccess = ClassifyComputeResourceAccess(tableUavPlan, tableUavPsv);
+    ok = unreflectedAccess.opaqueBufferUavAccess && unreflectedAccess.opaqueUavOrdering && ok;
+
+    // True ResourceHeap UAV shader must be opaque even with a bound table.
+    tableUavPlan.cs.userData.emplace_back().rootKind = kRootKindTable;
+    tableUavPlan.featureMask = resUav;
+    tableUavPlan.cs.featureMask = resUav;
+    const auto heapUavAccess = ClassifyComputeResourceAccess(tableUavPlan, tableUavPsv);
+    ok = heapUavAccess.opaqueBufferUavAccess && heapUavAccess.opaqueUavOrdering &&
+         heapUavAccess.NeedsGlobalBarrier(false, false, false) && ok;
+
+    // Read-only ResourceHeap UAV (load-only, no DXIL write op) still requires UAV ordering.
+    pc_compat::ComputePsv0Counts readOnlyHeapUavPsv{};
+    readOnlyHeapUavPsv.parsed = true;
+    readOnlyHeapUavPsv.dxilOpsParsed = true;
+    readOnlyHeapUavPsv.hasDirectHeapOp = true;
+    const auto readOnlyHeapUav = ClassifyComputeResourceAccess(tableUavPlan, readOnlyHeapUavPsv);
+    ok = !readOnlyHeapUav.mayWriteUav && readOnlyHeapUav.mayAccessUav &&
+         readOnlyHeapUav.opaqueUavOrdering &&
+         readOnlyHeapUav.NeedsGlobalBarrier(false, false, false) && ok;
+
+    // Graphics table-only pixel UAV write must NOT be opaque.
+    TranslatedGraphicsPlan gfxPlan{};
+    gfxPlan.featureMask = tableOnly;
+    gfxPlan.vs.featureMask = tableOnly;
+    gfxPlan.vs.psv0.parsed = true;
+    gfxPlan.vs.psv0.dxilOpsParsed = true;
+    gfxPlan.hasPs = true;
+    gfxPlan.ps.featureMask = tableOnly;
+    gfxPlan.ps.psv0 = tableUavPsv;
+    gfxPlan.ps.userData.emplace_back().rootKind = kRootKindTable;
+    const auto gfxAccess = ClassifyGraphicsUavAccess(gfxPlan);
+    ok = gfxAccess.writes.buffer && !gfxAccess.opaque.buffer && !gfxAccess.writes.texture && ok;
+
+    // Mixed precise + legacy stages strip precise sentinel on merge.
+    ok = (MergeStageFeatureMasks(tableOnly, kFeatDirectHeap) & kFeatPreciseDirectHeapClass) == 0u &&
+         (MergeStageFeatureMasks(tableOnly, sampOnly) & kFeatPreciseDirectHeapClass) != 0u && ok;
+
+    // A/B env override: PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP=0 restores legacy semantics.
+    SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"0");
+    ok = UsesDirectResourceHeap(tableOnly) && UsesDirectResourceHeapUav(tableOnly) &&
+         UsesDirectSamplerHeap(tableOnly) && NeedsBindlessHeapUmaRefresh(tableOnly) && ok;
+    tableUavPlan.featureMask = tableOnly;
+    tableUavPlan.cs.featureMask = tableOnly;
+    const auto legacyFallback = ClassifyComputeResourceAccess(tableUavPlan, tableUavPsv);
+    ok = legacyFallback.opaqueBufferUavAccess && legacyFallback.opaqueUavOrdering && ok;
+    SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", nullptr);
+
+    std::printf("%s precise direct heap classification and A/B fallback\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main()
 {
     const auto baseline = MakePack();
@@ -691,7 +809,7 @@ int main()
         ok = Check(name, bytes, expected) && ok;
     };
     mutate("unsupported target wave", 16u, 48u << 8u, Expected::RejectPack);
-    mutate("unknown target flag", 16u, (32u << 8u) | 0x10u, Expected::RejectPack);
+    mutate("unknown target flag", 16u, (32u << 8u) | 0x20u, Expected::RejectPack);
     mutate("duplicate index key", kHeader + kIndex, 1u, Expected::RejectPack);
     mutate("unsorted index key", kHeader + kIndex, 0u, Expected::RejectPack);
     mutate("overlapping index and payload", 40u, static_cast<uint32_t>(kPayload - 1u),
@@ -726,6 +844,7 @@ int main()
     ok = TestPsv0ResourceTypes() && ok;
     ok = TestDxilUavWrites() && ok;
     ok = TestGraphicsResourceAccess() && ok;
+    ok = TestPreciseDirectHeapClassification(baseline) && ok;
     std::printf("PCSH contract and resource-access tests: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

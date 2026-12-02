@@ -192,9 +192,19 @@ inline constexpr uint32_t kFeatRootDescriptors   = 1u << 7u;
 inline constexpr uint32_t kFeatWaveOps           = 1u << 8u;
 inline constexpr uint32_t kFeatHalfViews         = pc_compat::kHalfViewsFeatureBit;
 inline constexpr uint32_t kFeatBvhEmptyBranch    = 1u << 10u;
+inline constexpr uint32_t kFeatPreciseDirectHeapClass = 1u << 11u;
+inline constexpr uint32_t kFeatDirectResourceHeapRead = 1u << 12u;
+inline constexpr uint32_t kFeatDirectResourceHeapUav  = 1u << 13u;
+inline constexpr uint32_t kFeatDirectSamplerHeap      = 1u << 14u;
+inline constexpr uint32_t kPreciseDirectHeapSubBits =
+    kFeatDirectResourceHeapRead | kFeatDirectResourceHeapUav | kFeatDirectSamplerHeap;
+inline constexpr uint32_t kPreciseDirectHeapFeatureBits =
+    kFeatPreciseDirectHeapClass | kPreciseDirectHeapSubBits;
+inline constexpr uint32_t kPreciseDirectHeapTargetFlag = 1u << 4u;
 inline constexpr uint32_t kKnownPcshFeatures = kFeatSlotStrides | kFeatSlotTableStrides |
     kFeatSlotMemory | kFeatSpecialUserData | kFeatRootIndexedViews | kFeatDirectHeap |
-    kFeatStaticSamplers | kFeatRootDescriptors | kFeatWaveOps | kFeatHalfViews | kFeatBvhEmptyBranch;
+    kFeatStaticSamplers | kFeatRootDescriptors | kFeatWaveOps | kFeatHalfViews |
+    kFeatBvhEmptyBranch | kPreciseDirectHeapFeatureBits;
 
 // Features requiring auxiliary host buffers not yet wired in the standard fast path.
 inline constexpr uint32_t kDefaultRejectFeatureMask =
@@ -275,6 +285,70 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
     return syncOnBind;
 }
 
+// Environment gate for isolated A/B verification on packs carrying
+// kFeatPreciseDirectHeapClass. Defaults ON; "0" forces legacy kFeatDirectHeap semantics.
+[[nodiscard]] inline bool PreciseDirectHeapEnabledByEnv() noexcept
+{
+    const auto readEnv = []() noexcept -> bool {
+        wchar_t value[8]{};
+        const DWORD len = GetEnvironmentVariableW(
+            L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", value, static_cast<DWORD>(std::size(value)));
+        return !(len == 1u && value[0] == L'0');
+    };
+    if (pc_compat::runtime_context::IsTestProcess()) {
+        return readEnv();
+    }
+    static const bool enabled = readEnv();
+    return enabled;
+}
+
+[[nodiscard]] inline bool HasPreciseDirectHeapClass(uint32_t features) noexcept
+{
+    return PreciseDirectHeapEnabledByEnv() &&
+           (features & kFeatPreciseDirectHeapClass) != 0u;
+}
+
+[[nodiscard]] inline bool UsesDirectResourceHeap(uint32_t features) noexcept
+{
+    if (HasPreciseDirectHeapClass(features)) {
+        return (features & (kFeatDirectResourceHeapRead | kFeatDirectResourceHeapUav)) != 0u;
+    }
+    return (features & kFeatDirectHeap) != 0u;
+}
+
+[[nodiscard]] inline bool UsesDirectResourceHeapUav(uint32_t features) noexcept
+{
+    if (HasPreciseDirectHeapClass(features)) {
+        return (features & kFeatDirectResourceHeapUav) != 0u;
+    }
+    return (features & kFeatDirectHeap) != 0u;
+}
+
+[[nodiscard]] inline bool UsesDirectSamplerHeap(uint32_t features) noexcept
+{
+    if (HasPreciseDirectHeapClass(features)) {
+        return (features & kFeatDirectSamplerHeap) != 0u;
+    }
+    return (features & kFeatDirectHeap) != 0u;
+}
+
+[[nodiscard]] inline bool NeedsBindlessHeapUmaRefresh(uint32_t features) noexcept
+{
+    if (HasPreciseDirectHeapClass(features)) {
+        return UsesDirectResourceHeap(features);
+    }
+    return (features & kFeatSlotStrides) != 0u;
+}
+
+[[nodiscard]] inline constexpr uint32_t MergeStageFeatureMasks(uint32_t a, uint32_t b) noexcept
+{
+    const uint32_t merged = a | b;
+    if (((a & kFeatPreciseDirectHeapClass) != 0u) && ((b & kFeatPreciseDirectHeapClass) != 0u)) {
+        return merged;
+    }
+    return merged & ~kFeatPreciseDirectHeapClass;
+}
+
 // Root parameter kind values serialized in PCSH UserData entries.
 inline constexpr uint8_t kRootKindConstants = 0u;
 inline constexpr uint8_t kRootKindDescriptor = 1u;
@@ -304,8 +378,8 @@ struct PackHeader {
     [[nodiscard]] uint32_t MaxWave() const noexcept { return (targetFlags >> 8u) & 0xFFu; }
     [[nodiscard]] bool HasKnownTarget() const noexcept
     {
-        // PCSHPK01 v1: RDNA, validation, half views, BVH branch, max wave.
-        constexpr uint32_t knownFlags = 0xFF0Fu;
+        // PCSHPK01 v1: RDNA, validation, half views, BVH branch, precise direct heap, max wave.
+        constexpr uint32_t knownFlags = 0xFF1Fu;
         return (targetFlags & ~knownFlags) == 0u &&
             (MaxWave() == 32u || MaxWave() == 64u);
     }
@@ -314,6 +388,10 @@ struct PackHeader {
     [[nodiscard]] bool HasHalfViews() const noexcept
     {
         return (targetFlags & pc_compat::kHalfViewsTargetFlag) != 0u;
+    }
+    [[nodiscard]] bool HasPreciseDirectHeap() const noexcept
+    {
+        return (targetFlags & kPreciseDirectHeapTargetFlag) != 0u;
     }
 };
 
@@ -417,6 +495,19 @@ struct TranslatedStagePlan {
     [[nodiscard]] bool HasHalfViews() const noexcept
     {
         return !halfViews.empty();
+    }
+
+    [[nodiscard]] bool HasBoundViewTable() const noexcept
+    {
+        if (!tableSpans.empty()) {
+            return true;
+        }
+        for (const auto& u : userData) {
+            if (u.rootKind == kRootKindTable) {
+                return true;
+            }
+        }
+        return false;
     }
 
     [[nodiscard]] bool UsesSpecialUserData(uint32_t code) const noexcept

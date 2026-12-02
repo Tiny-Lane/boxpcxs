@@ -111,6 +111,7 @@ struct PreResolvedComputeBinding {
     pc_compat::scarlett_compute::ComputeResourceAccess access{};
     bool indexesGlobalHeap = false;
     bool hasSlotStrides = false;
+    bool needsBindlessUmaRefresh = false;
     bool hasRootDescriptors = false;
     bool hasBoundedRoots = false;
     bool readsBvhState = false;

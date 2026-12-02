@@ -359,8 +359,11 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
     bool anyStageUsesMemoryBase = false;
     bool anyStageHasRootIndexedViews = false;
     bool anyStageHasHalfViews = false;
+    bool allStagesHavePrecise = (stageCount > 0u);
     for (size_t i = 0; i < stageCount; ++i) {
         const auto& stage = externalMesh ? ctx.meshStages[i] : *plannedStages[i];
+        allStagesHavePrecise = allStagesHavePrecise &&
+            ((stage.featureMask & cache::kFeatPreciseDirectHeapClass) != 0u);
         features |= stage.featureMask;
         if (stage.UsesSpecialUserData(cache::kUserMemoryBase)) {
             anyStageUsesMemoryBase = true;
@@ -374,6 +377,9 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         if (stage.HasHalfViews()) {
             anyStageHasHalfViews = true;
         }
+    }
+    if (!allStagesHavePrecise) {
+        features &= ~cache::kFeatPreciseDirectHeapClass;
     }
 
     const bool needsHalfViews =
@@ -581,7 +587,7 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         }
     }
     bindings.stageCount = stageCount;
-    if ((features & cache::kFeatDirectHeap) &&
+    if (cache::UsesDirectSamplerHeap(features) &&
         effectiveSamplerCount < D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE) {
         return Skip(counters.skipHeapNotBound, "translated-sampler-heap-too-small", outReason);
     }
@@ -682,7 +688,10 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         ((features & cache::kFeatSlotTableStrides) && !needsTableStrides)) {
         return Skip(counters.skipInvalidDraw, "translated-missing-stride-param", outReason);
     }
-    if (((features & cache::kFeatSlotStrides) != 0u || needsHeapStrides) &&
+    const bool needsBindlessUma = cache::HasPreciseDirectHeapClass(features)
+        ? cache::UsesDirectResourceHeap(features)
+        : ((features & cache::kFeatSlotStrides) != 0u || needsHeapStrides);
+    if (needsBindlessUma &&
         ctx.refreshBindlessHeapBuffers && ctx.viewHeap) {
         ctx.refreshBindlessHeapBuffers(ctx.bindlessHeapContext, ctx.viewHeap);
     }

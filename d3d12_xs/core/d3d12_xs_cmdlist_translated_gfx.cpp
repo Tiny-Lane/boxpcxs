@@ -487,7 +487,8 @@ bool StageCanSampleDepthSrv(
     const cache::TranslatedStagePlan& stage,
     const cache::TranslatedGraphicsPlan& plan) noexcept
 {
-    if ((stage.featureMask & (cache::kFeatDirectHeap |
+    if (cache::UsesDirectResourceHeap(stage.featureMask) ||
+        (stage.featureMask & (
                               cache::kFeatRootIndexedViews |
                               cache::kFeatRootDescriptors |
                               cache::kFeatSlotMemory)) != 0u) {
@@ -1034,8 +1035,8 @@ try
     const std::span<const Bridge::CpuMirrorToken> postPreScanned =
         postResolveScanFresh ? preScannedTokens : std::span<const Bridge::CpuMirrorToken>{};
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-        state.incompleteTableAccess |= resolvedCount < tableCount &&
-            (!hasTokenDigest || populatedEnd > resolvedCount);
+        state.incompleteTableAccess |= (isUnboundedOrDefault && shaderCount == 0u) ||
+            (resolvedCount < tableCount && (!hasTokenDigest || populatedEnd > resolvedCount));
         SyncTranslatedTableUmaTextures(
             state.list, titleHandle, resolvedCount, state.recordedUmaUploads,
             postScan, postPreScanned);
@@ -2663,7 +2664,7 @@ bool PrepareTranslatedGraphicsState(
     const bool needsStrides = plan->strides.Required() ||
         ((plan->featureMask & (cache::kFeatSlotStrides | cache::kFeatSlotTableStrides)) != 0u);
     const bool needsBindlessMaterialize =
-        ((plan->featureMask & cache::kFeatDirectHeap) != 0u);
+        cache::UsesDirectResourceHeap(plan->featureMask);
     if (needsBindlessMaterialize && list.descriptors) {
         list.descriptors->MaterializeDirtyForVisibleHeap(boundViewHeap);
     }

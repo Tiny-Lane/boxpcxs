@@ -1936,8 +1936,9 @@ void BuildPreResolvedComputeBinding(
     namespace cache = pc_compat::translated_shader_cache;
     out = {};
     out.access = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(plan, plan.cs.psv0);
-    out.indexesGlobalHeap = (plan.cs.featureMask & cache::kFeatDirectHeap) != 0u;
+    out.indexesGlobalHeap = cache::UsesDirectResourceHeap(plan.cs.featureMask);
     out.hasSlotStrides = (plan.cs.featureMask & cache::kFeatSlotStrides) != 0u;
+    out.needsBindlessUmaRefresh = cache::NeedsBindlessHeapUmaRefresh(plan.cs.featureMask);
     out.hasRootDescriptors = !plan.rootDescriptors.empty();
     out.hasBoundedRoots = std::any_of(
         plan.rootDescriptors.begin(), plan.rootDescriptors.end(),

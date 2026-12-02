@@ -1328,6 +1328,9 @@ try
         (out.featureMask & ~kKnownPcshFeatures) != 0u ||
         ((out.featureMask & kFeatHalfViews) != 0u && !header_.HasHalfViews()) ||
         ((out.featureMask & kFeatBvhEmptyBranch) != 0u && (header_.targetFlags & 8u) == 0u) ||
+        ((out.featureMask & kPreciseDirectHeapFeatureBits) != 0u && !header_.HasPreciseDirectHeap()) ||
+        ((out.featureMask & kPreciseDirectHeapSubBits) != 0u &&
+         (out.featureMask & kFeatPreciseDirectHeapClass) == 0u) ||
         out.sourceSha256 != entry.sourceSha256 ||
         out.sourceDxbcHash != entry.sourceDxbcHash ||
         out.featureMask != entry.featureMask) {
@@ -1360,6 +1363,9 @@ try
         layout.rawViewsBase != header_.rawViewsBase ||
         layout.featureMask != entry.featureMask ||
         (layout.featureMask & ~kKnownPcshFeatures) != 0u ||
+        ((layout.featureMask & kPreciseDirectHeapFeatureBits) != 0u && !header_.HasPreciseDirectHeap()) ||
+        ((layout.featureMask & kPreciseDirectHeapSubBits) != 0u &&
+         (layout.featureMask & kFeatPreciseDirectHeapClass) == 0u) ||
         std::memcmp(rawSpan.data() + 56u, entry.sourceSha256.data(), 32u) != 0 ||
         std::memcmp(rawSpan.data() + 88u, entry.sourceDxbcHash.data(), 16u) != 0) {
         return false;
@@ -1409,6 +1415,9 @@ try
             (layout.featureMask & ~kKnownPcshFeatures) != 0u ||
             ((layout.featureMask & kFeatHalfViews) != 0u && !header_.HasHalfViews()) ||
             ((layout.featureMask & kFeatBvhEmptyBranch) != 0u && (header_.targetFlags & 8u) == 0u) ||
+            ((layout.featureMask & kPreciseDirectHeapFeatureBits) != 0u && !header_.HasPreciseDirectHeap()) ||
+            ((layout.featureMask & kPreciseDirectHeapSubBits) != 0u &&
+             (layout.featureMask & kFeatPreciseDirectHeapClass) == 0u) ||
             std::memcmp(rawSpan.data() + 56u, entry.sourceSha256.data(), 32u) != 0 ||
             std::memcmp(rawSpan.data() + 88u, entry.sourceDxbcHash.data(), 16u) != 0) {
             return E_FAIL;
@@ -1546,7 +1555,9 @@ try
         plan->ps = MakeTranslatedStagePlan(psRec, 1u);
     }
     plan->rootDescriptors = std::move(rootDescs);
-    plan->featureMask = primaryRec.featureMask | (hasPs ? psRec.featureMask : 0u);
+    plan->featureMask = hasPs
+        ? MergeStageFeatureMasks(primaryRec.featureMask, psRec.featureMask)
+        : primaryRec.featureMask;
     plan->viewHeapLimit = primaryRec.viewHeapLimit;
     plan->strides = strides;
     plan->memory = memory;
