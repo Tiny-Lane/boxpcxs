@@ -350,6 +350,20 @@ void PurgeNativeCommandListPoolForSession(const ActivePassSharedState* session) 
     GetNativeCommandListPool().PurgeForSession(session);
 }
 
+void RestoreShadingRateAfterInternalBlit(ScarlettCommandList* list) noexcept
+{
+    if (!list || !list->desktop || list->closed) {
+        return;
+    }
+    if (GetCachedListType(list) != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        return;
+    }
+    if (const CommandListCoreSideState* const side = FindSideState(list);
+        side && side->hasShadingRate) {
+        ScarlettCommandList::SetShadingRateX(list, side->shadingRate, side->shadingRateCombiners.data());
+    }
+}
+
 void AppendRecordedSideSubmissionObjects(const ScarlettCommandList* list,
                                          std::vector<IUnknown*>& keepAlive)
 {

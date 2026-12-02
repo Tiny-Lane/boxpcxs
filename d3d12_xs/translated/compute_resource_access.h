@@ -76,14 +76,18 @@ struct ComputeResourceAccess {
     const bool rootUav = HasRootUav(plan);
     const auto stage = ClassifyStageUavAccess(plan.cs, psv, plan.featureMask,
         plan.memory.Required(), rootUav);
-    const bool opaqueOrdering = psv.hasDirectHeapOp ||
+    const bool mayAccessUav = stage.writes.Any() || psv.uavCount != 0u || rootUav;
+    // Pure read-only compute shaders never require global UAV ordering barriers even
+    // when lowered through SM6.6 descriptor-heap indexing.
+    const bool opaqueOrdering = mayAccessUav && (
+        psv.hasDirectHeapOp ||
         ((plan.featureMask | plan.cs.featureMask) & kFeatDirectHeap) != 0u ||
         (psv.uavCount != 0u && (plan.cs.HasRootIndexedViews() ||
-            ((plan.featureMask | plan.cs.featureMask) & kFeatRootIndexedViews) != 0u));
+            ((plan.featureMask | plan.cs.featureMask) & kFeatRootIndexedViews) != 0u)));
     return {stage.writes.Any(), stage.opaque && stage.writes.Any(),
         stage.writes.buffer, stage.opaque && stage.writes.buffer,
         stage.writes.texture, stage.opaque && stage.writes.texture,
-        stage.writes.Any() || psv.uavCount != 0u || rootUav, opaqueOrdering};
+        mayAccessUav, opaqueOrdering};
 }
 
 } // namespace pc_compat::scarlett_compute

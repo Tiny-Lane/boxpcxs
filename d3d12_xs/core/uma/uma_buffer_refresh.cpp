@@ -285,6 +285,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     std::array<uint32_t, BufferState::CleanSpanEntry::kMaxUnprotectedPages> activeUnprotected{};
     uint8_t activeUnprotectedCount = 0u;
     const UINT64 streamXmemMapGen = inStreamingPool ? getXmemMapGen() : 0ull;
+    const UINT64 curGpuOwnershipEpoch = pc_compat::GpuWrittenResourceTracker::Instance().OwnershipEpoch();
     if (!ctx.forceRescan && (!inStreamingPool || streamXmemMapGen != 0ull)) {
         const uint8_t wantStream = inStreamingPool ? uint8_t{1u} : uint8_t{0u};
         for (auto& cs : state->cleanSpans) {
@@ -292,6 +293,10 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 cs.inStreamingPool != wantStream ||
                 firstPage < cs.firstPage ||
                 lastPage > cs.lastPage) {
+                continue;
+            }
+            if (cs.gpuWrittenPages != 0u && cs.gpuOwnershipEpoch != curGpuOwnershipEpoch) {
+                cs.valid = 0u;
                 continue;
             }
             // Only trust CleanSpanEntry when every protected page in the span is
@@ -1000,7 +1005,29 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         result.status = UmaBufferRefreshStatus::Error;
         return result;
     }
-    const bool hasGpuWrittenRanges = gpuSnapshot == S_OK;
+    bool hasGpuWrittenRanges = (gpuSnapshot == S_OK);
+    // If a whole-resource GPU-written buffer has WriteWatch-verified CPU writes on
+    // previously tracked pages, fall into the per-page loop so only the CPU-written
+    // sub-pages reclaim ownership while untouched pages remain GPU-owned.
+    if (wholeGpuWritten && useWwFilter && !tls.wwDirtyFlags.empty()) {
+        bool anyTrackedWwDirty = false;
+        for (size_t p = firstPage; p <= lastPage; ++p) {
+            const size_t relIdx = p - firstPage;
+            const bool pWwValid = wwSampleOk && (!wwPerPageValid || tls.wwPageValid[relIdx] != 0u);
+            if (pWwValid && state->pages[p].wwTracked == 1u && tls.wwDirtyFlags[relIdx] != 0u) {
+                anyTrackedWwDirty = true;
+                break;
+            }
+        }
+        if (anyTrackedWwDirty) {
+            try {
+                tls.gpuWrittenRanges.assign(1u, pc_compat::GpuWrittenResourceTracker::ByteRange{0ull, effectiveSpan});
+                wholeGpuWritten = false;
+                hasGpuWrittenRanges = true;
+            } catch (...) {
+            }
+        }
+    }
     if (wholeGpuWritten) {
         g_stats.gpuWrittenSkips.fetch_add(static_cast<UINT64>(pageCount), std::memory_order_relaxed);
         if (!ctx.forceRescan && ctx.listKey != nullptr) {
@@ -1228,13 +1255,86 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         }
 
         bool partialGpuOverlap = false;
+        bool pageReclaimedFromGpu = false;
         if (hasGpuWrittenRanges) {
             const UINT64 pageEnd = pageOff + pageLen;
             while (gpuRangeCursor < tls.gpuWrittenRanges.size() &&
                    tls.gpuWrittenRanges[gpuRangeCursor].end <= pageOff) {
                 ++gpuRangeCursor;
             }
-            if (gpuRangeCursor < tls.gpuWrittenRanges.size() &&
+            // Bidirectional UMA ownership: when WriteWatch proves the CPU wrote to a
+            // previously tracked page (or 4 KiB sub-pages) that overlapped a GPU-written
+            // range, reclaim ONLY those CPU-written bytes so the new CPU data uploads
+            // without clobbering untouched GPU-owned bytes elsewhere in the buffer.
+            if (useWwFilter && pageWwValid && pageWwDirty && ps.wwTracked == 1u &&
+                gpuRangeCursor < tls.gpuWrittenRanges.size() &&
+                tls.gpuWrittenRanges[gpuRangeCursor].begin < pageEnd) {
+                bool clearedAny = false;
+                const auto tryReclaimSubRange = [&](UINT64 subBegin, UINT64 subEnd) noexcept {
+                    if (subBegin >= subEnd) {
+                        return;
+                    }
+                    const UINT64 subLen = subEnd - subBegin;
+                    const bool exclusive4k =
+                        (((titleBaseAddr + subBegin) & 4095ull) == 0ull) &&
+                        (subLen >= 4096ull);
+                    if (exclusive4k) {
+                        if (gpuWritten.ClearWrittenRange(nativeBuffer, subBegin, subEnd, state->bufferWidth)) {
+                            clearedAny = true;
+                        }
+                    } else if (ps.uploaded == 1u) {
+                        // Sub-4 KiB / unaligned buffer sharing an OS page with another allocation:
+                        // verify CPU bytes actually changed before reclaiming GPU ownership.
+                        UINT64 probeHash = 0ull;
+                        bool probeNonZero = false;
+                        bool probeScratch = false;
+                        if (HashAndProbeTitleUmaPage(
+                                titleBaseAddr + pageOff, tls.pageBuf.data(), static_cast<size_t>(pageLen),
+                                probeHash, probeNonZero, probeScratch, (pageShift == kLargePageShift),
+                                0ull, nullptr) &&
+                            probeHash != ps.hash) {
+                            if (gpuWritten.ClearWrittenRange(nativeBuffer, subBegin, subEnd, state->bufferWidth)) {
+                                clearedAny = true;
+                            }
+                        }
+                    }
+                };
+                if (pageShift == kLargePageShift &&
+                    relIdx < tls.wwSubPageMasks.size() &&
+                    tls.wwSubPageMasks[relIdx] != 0u &&
+                    tls.wwSubPageMasks[relIdx] != 0xFFFFu) {
+                    const uint16_t mask = tls.wwSubPageMasks[relIdx];
+                    const size_t totalSubs = static_cast<size_t>((pageLen + 4095ull) >> kSmallPageShift);
+                    size_t s = 0u;
+                    while (s < totalSubs && s < 16u) {
+                        if ((mask & (1u << s)) == 0u) {
+                            ++s;
+                            continue;
+                        }
+                        const size_t runStart = s;
+                        while (s < totalSubs && s < 16u && (mask & (1u << s)) != 0u) {
+                            ++s;
+                        }
+                        const UINT64 subBegin = pageOff + (static_cast<UINT64>(runStart) << kSmallPageShift);
+                        const UINT64 subEnd = (std::min)(pageEnd, pageOff + (static_cast<UINT64>(s) << kSmallPageShift));
+                        tryReclaimSubRange(subBegin, subEnd);
+                    }
+                } else {
+                    tryReclaimSubRange(pageOff, pageEnd);
+                }
+                if (clearedAny) {
+                    pageReclaimedFromGpu = true;
+                    bool wholeNow = false;
+                    const HRESULT snapHr = gpuWritten.GetRangeSnapshot(nativeBuffer, tls.gpuWrittenRanges, wholeNow);
+                    hasGpuWrittenRanges = (snapHr == S_OK && !tls.gpuWrittenRanges.empty());
+                    gpuRangeCursor = hasGpuWrittenRanges ? static_cast<size_t>(
+                        std::upper_bound(tls.gpuWrittenRanges.begin(), tls.gpuWrittenRanges.end(), pageOff,
+                            [](UINT64 offset, const auto& range) noexcept { return offset < range.end; }) -
+                        tls.gpuWrittenRanges.begin()) : 0u;
+                }
+            }
+            if (hasGpuWrittenRanges &&
+                gpuRangeCursor < tls.gpuWrittenRanges.size() &&
                 tls.gpuWrittenRanges[gpuRangeCursor].begin < pageEnd) {
                 tls.cpuSubSpans.clear();
                 UINT64 cur = pageOff;
@@ -1266,13 +1366,15 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     return result;
                 }
                 if (tls.cpuSubSpans.empty()) {
-                    // Entire page is GPU-written: skip CPU sync completely.
+                    // Entire page is GPU-written and had no verified CPU reclaim:
+                    // skip CPU sync so GPU-owned VRAM bytes are preserved.
                     if (ps.uploaded == 0u) {
                         ps.uploaded = 2u;
                     }
                     if (pageWwValid) {
                         ps.wwEpoch = pageObservedWwEpoch;
                         ps.wwTracked = 1u;
+                        noteUnprotectedPage(p);
                     }
                     ++gpuSkippedPages;
                     ++cleanSpanGpuWrittenPages;
@@ -1795,6 +1897,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         // [offsetBytes, offsetBytes + clampedLen) (and marked dirty by WriteWatch if tracked).
         if (pageShift == kLargePageShift &&
             !partialGpuOverlap &&
+            !pageReclaimedFromGpu &&
             ps.uploaded == 1u &&
             !ps.PartialHash() &&
             ps.HasSubPageHashes() &&
@@ -2058,7 +2161,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 } else {
                     curHash = HashAndProbePage(tls.pageBuf.data(), static_cast<size_t>(pageLen), hasNonZero);
                 }
-                if (!hasNonZero) {
+                if (!hasNonZero && !pageReclaimedFromGpu) {
                     // Fresh D3D12 committed buffers are zero-initialized; skip redundant initial zero uploads
                     // while storing the exact zero-page hash so future non-zero writes are detected.
                     ps.uploaded = 1u;
@@ -2092,7 +2195,8 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     markUnreadablePage();
                     continue;
                 }
-                if (ps.uploaded == 1u && !ps.PartialHash() && !ps.HasSubPageHashes() && ps.hash == curHash) {
+                if (!pageReclaimedFromGpu &&
+                    ps.uploaded == 1u && !ps.PartialHash() && !ps.HasSubPageHashes() && ps.hash == curHash) {
                     finalizeCleanPage();
                     advanceQuiescentAndMaybePromote(ps, /*allowPeriodicArm=*/true);
                     ++hashSkippedPages;
@@ -2124,7 +2228,8 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     } else {
                         curHash = HashAndProbePage(tls.pageBuf.data(), static_cast<size_t>(pageLen), hasNonZero);
                     }
-                    if (ps.uploaded == 1u && !ps.PartialHash() && !ps.HasSubPageHashes() && ps.hash == curHash) {
+                    if (!pageReclaimedFromGpu &&
+                        ps.uploaded == 1u && !ps.PartialHash() && !ps.HasSubPageHashes() && ps.hash == curHash) {
                         finalizeCleanPage();
                         advanceQuiescentAndMaybePromote(ps, /*allowPeriodicArm=*/true);
                         ++hashSkippedPages;
@@ -2149,7 +2254,8 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                  (state->hotSubPageHashes.size() + tls.hotSubPagePromotions.size() <
                   kMaxHotSubPageEntriesPerBuffer));
             if (pageShift == kLargePageShift && pageLen > kPiece16kBytes) {
-                if (ps.uploaded == 1u && !ps.PartialHash() && !ps.HasSubPageHashes() && ps.HasPiece16kHashes()) {
+                if (!pageReclaimedFromGpu &&
+                    ps.uploaded == 1u && !ps.PartialHash() && !ps.HasSubPageHashes() && ps.HasPiece16kHashes()) {
                     if (!hasSnap64kHashes) {
                         ComputePage64kHashes(tls.pageBuf.data(), static_cast<size_t>(pageLen), snap64kHashes);
                         hasSnap64kHashes = true;
@@ -2231,7 +2337,8 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             // GpuWrittenResourceTracker is monotonic (CPU-owned sub-spans only shrink), so if the
             // full CPU page hash still matches and CPU-owned bytes did not expand, every remaining
             // CPU sub-span is already synced on GPU with zero CPU writes.
-            if (hasPrevFullHash && curCpuSubSpanBytes <= prevCpuSubBytes) {
+            if (!pageReclaimedFromGpu && hasPrevFullHash &&
+                ps.subSpanDigest == curSubSpanDigest && curCpuSubSpanBytes <= prevCpuSubBytes) {
                 UINT64 fullHash = 0ull;
                 bool fullHasNonZero = false;
                 bool knownCpuFailed = false;
@@ -2273,7 +2380,8 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     tls.pageBuf.data(), static_cast<size_t>(pageLen), snapFullNonZero);
             }
             curHasFullPageHash = 1u;
-            if (hasPrevFullHash && curCpuSubSpanBytes <= prevCpuSubBytes &&
+            if (!pageReclaimedFromGpu && hasPrevFullHash &&
+                ps.subSpanDigest == curSubSpanDigest && curCpuSubSpanBytes <= prevCpuSubBytes &&
                 curFullPageHash == prevFullHash) {
                 finalizeCleanPage();
                 advanceQuiescentAndMaybePromote(ps, /*allowPeriodicArm=*/true);
@@ -2284,7 +2392,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             // never trigger spurious uploads or clobber untracked GPU writes.
             curHash = HashAndProbeCpuSubSpans(
                 tls.pageBuf.data(), pageOff, pageLen, tls.cpuSubSpans, hasNonZero);
-            if (ps.uploaded == 0u && !hasNonZero) {
+            if (!pageReclaimedFromGpu && ps.uploaded == 0u && !hasNonZero) {
                 ps.uploaded = 1u;
                 ps.SetPartialHash(true);
                 ps.subSpanDigest = curSubSpanDigest;
@@ -2297,7 +2405,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 ++zeroSkippedPages;
                 continue;
             }
-            if (ps.uploaded == 1u && ps.PartialHash() &&
+            if (!pageReclaimedFromGpu && ps.uploaded == 1u && ps.PartialHash() &&
                 ps.subSpanDigest == curSubSpanDigest && ps.hash == curHash) {
                 try {
                     state->partialMeta[p] = PartialPageMeta{curFullPageHash, curCpuSubSpanBytes};
@@ -2532,6 +2640,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         entry.roDisarmSeq = curRoDisarmSeq;
         entry.roBlockHash = roRevalidatable ? roSigHash : 0ull;
         entry.forgetEpoch = curForgetEpoch;
+        entry.gpuOwnershipEpoch = pc_compat::GpuWrittenResourceTracker::Instance().OwnershipEpoch();
         entry.expectedArmedBlocks = roRevalidatable ? expectedBlocks : 0u;
         entry.gpuOnlyPages = gpuOnlyCnt;
         entry.roCleanPages = roCleanCnt;

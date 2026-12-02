@@ -343,6 +343,7 @@ struct BufferState {
         UINT64 forgetEpoch = 0ull;
         UINT64 cleanFrameKey = 0ull;
         UINT64 wwStripeEpochSum = 0ull;
+        UINT64 gpuOwnershipEpoch = 0ull;
         uint32_t wwStripeMask = 0u;
         UINT32 expectedArmedBlocks = 0u;
         UINT32 gpuOnlyPages = 0u;

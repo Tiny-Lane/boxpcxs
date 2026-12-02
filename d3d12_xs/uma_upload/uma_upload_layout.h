@@ -258,8 +258,11 @@ inline HRESULT ComputeScarlettTextureLayoutDetailed(const D3D12_RESOURCE_DESC& s
         mip.heightElements = rdna2::mipElements(extents.height, level, format.texels);
         const UINT realDepth = extents.volume ? (std::max)(1u, extents.depthOrArray >> level) : extents.slices;
         mip.realDepth = realDepth;
+        const UINT ceilDepth = extents.volume
+            ? rdna2::paddedMipElements(extents.depthOrArray, level, 1u)
+            : extents.slices;
         mip.paddedDepth = swizzlePlan.pattern3d
-            ? static_cast<UINT>(rdna2::align(realDepth, swizzlePlan.blockD))
+            ? static_cast<UINT>(rdna2::align(ceilDepth, swizzlePlan.blockD))
             : realDepth;
     }
 

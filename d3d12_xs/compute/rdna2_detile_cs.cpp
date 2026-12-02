@@ -503,13 +503,7 @@ static_assert(offsetof(DetileRootConstants, xorMasks) == 24u * sizeof(UINT32));
 void SetXorConstants(DetileRootConstants& rc, const rdna2::XorEquation* eq) noexcept
 {
     if (!eq) return;
-    const auto pack = [&rc](const uint16_t* masks, UINT count, UINT start) {
-        for (UINT i = 0u; i < count; ++i)
-            rc.xorMasks[start + i / 2u] |= UINT32(masks[i]) << ((i & 1u) * 16u);
-    };
-    pack(eq->x, 11u, 0u);
-    pack(eq->y, 11u, 6u);
-    pack(eq->z, 7u, 12u);
+    rdna2::packXorMasksForGpu(*eq, rc.xorMasks);
 }
 constexpr UINT kPerMipDetileRootConstantCount = 10u;
 constexpr UINT kTailDetileRootConstantOffset = 17u;
@@ -685,6 +679,7 @@ struct SubresourceDetileSpan {
     size_t umaReadBytes = 0u;
     UINT64 uploadSliceOffset = 0ull;
     ScarlettSubresourceStorage storage{};
+    bool duplicateUpload = false;
 };
 
 // Preflight before allocating staging, but resolve every segment again at
@@ -810,21 +805,43 @@ bool BuildDetileUploadSpans(
         }
         const UINT64 uploadSliceOffset = AlignUpU64(outTotalUploadPackedBytes, 256ull);
         const UINT64 uploadSliceAlignedBytes = AlignUpU64(static_cast<UINT64>(umaBytes), 256ull);
+        // Shared XOR/3D mip-tail subresources cover the exact same physical tail tile;
+        // reuse the first span's upload offset instead of duplicating the 64 KiB upload.
+        bool reusedExistingUpload = false;
+        UINT64 reusedUploadOffset = 0ull;
+        if (bakedInput == nullptr) {
+            for (UINT prev = 0u; prev < i; ++prev) {
+                const auto& existing = outSpans[prev];
+                if (existing.umaOffsetBytes == umaOffset &&
+                    existing.umaReadBytes == umaBytes &&
+                    existing.storage.count == storage.count &&
+                    existing.storage.segmentBytes == storage.segmentBytes &&
+                    existing.storage.strideBytes == storage.strideBytes) {
+                    reusedExistingUpload = true;
+                    reusedUploadOffset = existing.uploadSliceOffset;
+                    break;
+                }
+            }
+        }
+        if (!reusedExistingUpload) {
         if (uploadSliceAlignedBytes > Rdna2DetileCs::kMaxSingleDetileBytes ||
             uploadSliceOffset > Rdna2DetileCs::kMaxSingleDetileBytes - uploadSliceAlignedBytes) {
             outRejectReason = Rdna2DetileCs::DetileRejectReason::ExceedsMaxBytes;
             outHr = DXGI_ERROR_UNSUPPORTED;
             return false;
         }
+        }
         SubresourceDetileSpan span{
-            sub, level, slice, umaOffset, umaBytes, uploadSliceOffset, storage};
+            sub, level, slice, umaOffset, umaBytes,
+            reusedExistingUpload ? reusedUploadOffset : uploadSliceOffset,
+            storage, reusedExistingUpload};
         if (bakedInput != nullptr) {
             if (!ValidateBakedDetileSpan(*bakedInput, firstSubresource, count, i, span)) {
                 outRejectReason = Rdna2DetileCs::DetileRejectReason::UnreadableOrError;
                 outHr = E_INVALIDARG;
                 return false;
             }
-        } else {
+        } else if (!reusedExistingUpload) {
             if (!ValidateSubresourceDetileSpan(srcBaseAddr, skipRangeValidation, span)) {
                 outRejectReason = Rdna2DetileCs::DetileRejectReason::UnreadableOrError;
                 outHr = HRESULT_FROM_WIN32(ERROR_NOACCESS);
@@ -832,8 +849,10 @@ bool BuildDetileUploadSpans(
             }
         }
         outSpans[i] = span;
+        if (!reusedExistingUpload) {
         outTotalUploadPackedBytes = uploadSliceOffset + uploadSliceAlignedBytes;
         outTotalRawSrcBytes += umaBytes;
+        }
     }
     return true;
 }
@@ -2153,6 +2172,9 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
             bool copyOk = true;
             for (UINT i = 0u; i < item.count; ++i) {
                 const auto& span = itemSpans[i];
+                if (span.duplicateUpload) {
+                    continue;
+                }
                 std::byte* dstPtr = itemDstBase + span.uploadSliceOffset;
                 if (!CopySubresourceDetileSpan(srcBaseAddr, item.skipRangeValidation, span, dstPtr)) {
                     copyOk = false;
@@ -2778,6 +2800,9 @@ HRESULT Rdna2DetileCs::BakeUploadInputBatch(
         bool copyOk = true;
         for (UINT i = 0u; i < item.count; ++i) {
             const auto& span = itemSpans[i];
+            if (span.duplicateUpload) {
+                continue;
+            }
             std::byte* dstPtr = slice.data + span.uploadSliceOffset;
             if (!CopySubresourceDetileSpan(srcBaseAddr, item.skipRangeValidation, span, dstPtr)) {
                 copyOk = false;

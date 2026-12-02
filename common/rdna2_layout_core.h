@@ -567,7 +567,7 @@ constexpr bool verifyAllGen9XorEquations() noexcept {
             if (eq.x[k] >= tileBytes || (eq.x[k] & bpeMask) != 0u) return false;
             if (eq.y[k] >= tileBytes || (eq.y[k] & bpeMask) != 0u) return false;
         }
-        for (UINT k = 0u; k < 7u; ++k) {
+        for (UINT k = 0u; k < 8u; ++k) {
             if (eq.z[k] >= tileBytes || (eq.z[k] & bpeMask) != 0u) return false;
         }
         XorInverse inv{};

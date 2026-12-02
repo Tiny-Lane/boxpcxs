@@ -1469,10 +1469,11 @@ void SyncTranslatedTableUmaTextures(
     constexpr D3D12_RESOURCE_FLAGS kNativeHardGpuWrittenFlags =
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
         D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    // UAV-capable UMA textures may carry CPU-initialized data before their first GPU UAV
+    // write; GpuWrittenResourceTracker::IsRangeWritten accurately gates once a UAV is used.
     constexpr D3D12_RESOURCE_FLAGS kTitleGpuWrittenFlags =
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
-        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     auto& recency = pc_compat::srv_backing::UmaTextureRecencyTracker::Instance();
     bool recencyFrameSynced = false;
     UINT64 recencyFrame = 0ull;
@@ -1671,25 +1672,29 @@ void SyncTranslatedTableUmaTextures(
         }
 
         const bool skipIfAllZero = !prevHasUploaded;
-        if (list.textureStates.IsTracked(res.Get())) {
-            list.textureStates.RestoreResource(*list.desktop.Get(), res.Get());
+        const bool trackedOnList = list.textureStates.IsTracked(res.Get());
+        HRESULT uploadHr = E_FAIL;
+        bool usedInlineRecord = false;
+        // Prefer UploadTextureNow (uploader queue + SyncPendingImmediateUploadsOnQueue
+        // before ExecuteCommandLists) when the texture is untracked on this list and all
+        // subresources are readable: this avoids cross-worker-list ordering races when
+        // multiple threads record command lists in parallel and avoids clobbering the
+        // active command list's pipeline/heap state.
+        if (!trackedOnList && uploadSubresources == totalSubresources) {
+            uploadHr = list.umaUploader->UploadTextureNow(
+                *res.Get(),
+                scarlettDesc,
+                reinterpret_cast<const void*>(static_cast<UINT_PTR>(cpuVa)),
+                D3D12_RESOURCE_STATE_COMMON,
+                skipIfAllZero,
+                &layout);
         }
-        // RecordTextureUpload records inline on list.desktop; keep range validation enabled
-        // (arg 10 is skipRangeValidation, not async dispatch).
-        HRESULT uploadHr = list.umaUploader->RecordTextureUpload(
-            *list.desktop.Get(),
-            *res.Get(),
-            scarlettDesc,
-            reinterpret_cast<const void*>(static_cast<UINT_PTR>(cpuVa)),
-            D3D12_RESOURCE_STATE_COMMON,
-            list.transferResources,
-            0u,
-            uploadSubresources,
-            skipIfAllZero,
-            false,
-            &layout);
-        if (FAILED(uploadHr) && uploadSubresources > 1u) {
-            uploadSubresources = 1u;
+        if (FAILED(uploadHr)) {
+            if (trackedOnList) {
+                list.textureStates.RestoreResource(*list.desktop.Get(), res.Get());
+            }
+            // RecordTextureUpload records inline on list.desktop; keep range validation enabled
+            // (arg 10 is skipRangeValidation, not async dispatch).
             uploadHr = list.umaUploader->RecordTextureUpload(
                 *list.desktop.Get(),
                 *res.Get(),
@@ -1698,16 +1703,34 @@ void SyncTranslatedTableUmaTextures(
                 D3D12_RESOURCE_STATE_COMMON,
                 list.transferResources,
                 0u,
-                1u,
+                uploadSubresources,
                 skipIfAllZero,
                 false,
                 &layout);
+            if (FAILED(uploadHr) && uploadSubresources > 1u) {
+                uploadSubresources = 1u;
+                uploadHr = list.umaUploader->RecordTextureUpload(
+                    *list.desktop.Get(),
+                    *res.Get(),
+                    scarlettDesc,
+                    reinterpret_cast<const void*>(static_cast<UINT_PTR>(cpuVa)),
+                    D3D12_RESOURCE_STATE_COMMON,
+                    list.transferResources,
+                    0u,
+                    1u,
+                    skipIfAllZero,
+                    false,
+                    &layout);
+            }
+            usedInlineRecord = (uploadHr == S_OK);
         }
         if (uploadHr == S_OK) {
             (void)RetainResource(list, res.Get());
             pc_compat::uma_upload::NotifySubresourceDedupInvalidated(res.Get());
             pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(res.Get());
-            outRecordedUpload = true;
+            if (usedInlineRecord) {
+                outRecordedUpload = true;
+            }
             TranslatedUmaTextureDigestCache::Entry updated{};
             updated.baseAddr = titleBaseAddr;
             updated.checkBytes = checkBytes;

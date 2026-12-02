@@ -950,6 +950,7 @@ BOOL WINAPI XMemFreePhysicalPages(
                 static_cast<uint32_t>(NumberOfPages),
                 0u);
         }
+        BumpMappingGeneration();
     }
     State().SubPhysicalBytes(freedBytes);
     if (freedGpuOptimalBytes != 0u) {

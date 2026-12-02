@@ -541,15 +541,19 @@ LONG CALLBACK XMemTransientSplitVeh(EXCEPTION_POINTERS* info) noexcept {
         info->ExceptionRecord->NumberParameters < 2u) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    const DWORD savedLastError = GetLastError();
     const ULONG_PTR accessType = info->ExceptionRecord->ExceptionInformation[0];
     const uintptr_t faultAddr = static_cast<uintptr_t>(info->ExceptionRecord->ExceptionInformation[1]);
 
     if (TryHandleTransientSplitFault(faultAddr, accessType)) {
+        SetLastError(savedLastError);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (TryHandleDemandCommitFault(faultAddr, accessType)) {
+        SetLastError(savedLastError);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
+    SetLastError(savedLastError);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 

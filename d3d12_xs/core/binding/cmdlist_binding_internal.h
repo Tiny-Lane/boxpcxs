@@ -25,6 +25,22 @@ struct PreResolvedComputeBinding;
 }
 
 namespace pc_compat::d3d12_internal::cmdlist_binding_detail {
+struct OptComputeTableScan;
+}
+
+namespace pc_compat::d3d12_internal::translated_gfx_detail {
+// Synchronizes CPU-updated UMA textures referenced by a translated descriptor table
+// (shared by both graphics draws and compute dispatches).
+void SyncTranslatedTableUmaTextures(
+    ScarlettCommandList& list,
+    UINT64 titleHandle,
+    UINT tableCount,
+    bool& outRecordedUpload,
+    const cmdlist_binding_detail::OptComputeTableScan* scan,
+    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens) noexcept;
+}
+
+namespace pc_compat::d3d12_internal::cmdlist_binding_detail {
 
 struct ScopedActiveComputeRefreshList {
     ScopedActiveComputeRefreshList(ScarlettCommandList* list, UINT64 gen) noexcept;

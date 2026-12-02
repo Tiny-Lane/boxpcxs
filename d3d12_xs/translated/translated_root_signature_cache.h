@@ -35,6 +35,24 @@ using StaticSamplerWords = std::array<uint32_t, 10>;
 
 [[nodiscard]] inline float NormalizeStaticSamplerFloat(float value) noexcept
 {
+    if (!(value == value)) {
+        return 0.0f;
+    }
+    return (value == 0.0f) ? 0.0f : value;
+}
+
+// D3D12 rejects static sampler MipLODBias outside [-16.0f, 15.99f] (GFX10 encodes [-32, +31.996]).
+[[nodiscard]] inline float NormalizeStaticSamplerMipLodBias(float value) noexcept
+{
+    if (!(value == value)) {
+        return 0.0f;
+    }
+    if (value < -16.0f) {
+        return -16.0f;
+    }
+    if (value > 15.99f) {
+        return 15.99f;
+    }
     return (value == 0.0f) ? 0.0f : value;
 }
 
@@ -46,7 +64,7 @@ using StaticSamplerWords = std::array<uint32_t, 10>;
         static_cast<uint32_t>(sd.AddressU),
         static_cast<uint32_t>(sd.AddressV),
         static_cast<uint32_t>(sd.AddressW),
-        std::bit_cast<uint32_t>(NormalizeStaticSamplerFloat(sd.MipLODBias)),
+        std::bit_cast<uint32_t>(NormalizeStaticSamplerMipLodBias(sd.MipLODBias)),
         sd.MaxAnisotropy,
         static_cast<uint32_t>(sd.ComparisonFunc),
         static_cast<uint32_t>(sd.BorderColor),

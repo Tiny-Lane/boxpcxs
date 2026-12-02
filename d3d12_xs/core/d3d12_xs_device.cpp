@@ -193,14 +193,21 @@ bool QueryScarlettTiledAllocation(const D3D12_RESOURCE_DESC& desc,
         if (!explicit64KiB && !implicit64KiB) {
             return false;
         }
-        // D3D12 / RDNA2 64 KiB Standard Swizzle 3D tile shapes (width x height x depth) for 1/2/4/8/16 B/elem.
+        // D3D12 Standard Swizzle / ttdb_graphics 64 KiB 3D tile shapes (width x height x depth)
+        // for 1/2/4/8/16 B/elem. Explicit 64KB_S / 64KB_S_X uses RDNA2 tile64KiB_3D (2B = 32x32x32).
+        const bool explicit64kS =
+            encodedLayout == (0x100u | XG_SWIZZLE_MODE_64KB_S) ||
+            encodedLayout == (0x100u | XG_SWIZZLE_MODE_64KB_S_X);
+        const UINT idx = static_cast<UINT>(std::countr_zero(fmt.bytes));
         constexpr UINT kTileW[5] = {64u, 64u, 32u, 32u, 16u};
         constexpr UINT kTileH[5] = {32u, 32u, 32u, 16u, 16u};
         constexpr UINT kTileD[5] = {32u, 16u, 16u, 16u, 16u};
-        const UINT idx = static_cast<UINT>(std::countr_zero(fmt.bytes));
-        const UINT64 pw = rdna2::align(static_cast<size_t>(desc.Width), kTileW[idx]);
-        const UINT64 ph = rdna2::align(static_cast<size_t>(desc.Height), kTileH[idx]);
-        const UINT64 pd = rdna2::align(static_cast<size_t>(desc.DepthOrArraySize), kTileD[idx]);
+        const UINT tileW = explicit64kS ? rdna2::tile64KiB_3D[idx].width() : kTileW[idx];
+        const UINT tileH = explicit64kS ? rdna2::tile64KiB_3D[idx].height() : kTileH[idx];
+        const UINT tileD = explicit64kS ? rdna2::tile64KiB_3D[idx].depth() : kTileD[idx];
+        const UINT64 pw = rdna2::align(static_cast<size_t>(desc.Width), tileW);
+        const UINT64 ph = rdna2::align(static_cast<size_t>(desc.Height), tileH);
+        const UINT64 pd = rdna2::align(static_cast<size_t>(desc.DepthOrArraySize), tileD);
         const UINT64 bytes = pw * ph * pd * static_cast<UINT64>(fmt.bytes);
         if (bytes == 0u || bytes % D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT != 0u) {
             return false;
@@ -247,40 +254,17 @@ bool QueryScarlettTiledAllocation(const D3D12_RESOURCE_DESC& desc,
     }
 
     const rdna2::Pattern& pattern = rdna2::tile4KiB[static_cast<UINT>(std::countr_zero(fmt.bytes))];
-    const UINT tw = pattern.width();
-    const UINT th = pattern.height();
-    std::array<UINT, XG_MAX_MIPS> ew{};
-    std::array<UINT, XG_MAX_MIPS> eh{};
-    for (UINT l = 0u; l < mipLevels; ++l) {
-        const UINT mw = (std::max)(1u, width >> l);
-        const UINT mh = (std::max)(1u, height >> l);
-        ew[l] = (mw + fmt.texels - 1u) / fmt.texels;
-        eh[l] = (mh + fmt.texels - 1u) / fmt.texels;
+    const XG_SWIZZLE_MODE swizzleMode = explicit4KiB
+        ? static_cast<XG_SWIZZLE_MODE>(encodedLayout & 0xFFu)
+        : XG_SWIZZLE_MODE_4KB_S;
+    const auto chain = rdna2::planTiledMipChain(
+        mipLevels, width, height, fmt,
+        pattern.pitchWidth, pattern.pitchHeight, 1u,
+        /*thick=*/false, /*volume=*/false, swizzleMode);
+    if (!chain.valid) {
+        return false;
     }
-
-    const auto fits4KiBTail = [&](UINT firstLevel) noexcept -> bool {
-        UINT64 window = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT / 2ull;
-        for (UINT l = firstLevel; l < mipLevels; ++l, window >>= 1u) {
-            if (window < fmt.bytes || ew[l] > tw || eh[l] > th) {
-                return false;
-            }
-            if (static_cast<UINT64>(pattern.encode(ew[l] - 1u, eh[l] - 1u)) * fmt.bytes >= window) {
-                return false;
-            }
-        }
-        return true;
-    };
-
-    UINT64 sliceBytes = 0ull;
-    for (UINT l = 0u; l < mipLevels; ++l) {
-        if (fits4KiBTail(l)) {
-            sliceBytes += D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
-            break;
-        }
-        const UINT64 mipW = rdna2::align(ew[l], pattern.pitchWidth);
-        const UINT64 mipH = rdna2::align(eh[l], pattern.pitchHeight);
-        sliceBytes += mipW * mipH * static_cast<UINT64>(fmt.bytes);
-    }
+    const UINT64 sliceBytes = static_cast<UINT64>(chain.slabStrideBytes);
     const UINT64 bytes = sliceBytes * static_cast<UINT64>(slices);
     if (bytes == 0ull || bytes % D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT != 0ull) {
         return false;

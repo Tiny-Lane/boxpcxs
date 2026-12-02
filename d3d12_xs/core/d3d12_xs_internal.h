@@ -849,6 +849,10 @@ struct ScarlettCommandList;
 struct ScarlettDescriptorHeap;
 struct ScarlettDevice;
 
+// Re-applies any title-configured VRS shading rate after an internal blit
+// resets it to 1x1 on a DIRECT command list.
+void RestoreShadingRateAfterInternalBlit(ScarlettCommandList* list) noexcept;
+
 // Bounded, differential GPU-to-CPU publication for known slot-memory UAVs.
 // SIZE_MAX means that no safe backing was resolved or readback was unavailable.
 size_t BeginSmallSlotMemoryReadback(ScarlettCommandList* list, UINT64 titleAddress) noexcept;
@@ -1293,6 +1297,7 @@ struct ScarlettCommandList {
         if (topology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED) {
             desktop->IASetPrimitiveTopology(topology);
         }
+        RestoreShadingRateAfterInternalBlit(this);
     }
 
     [[nodiscard]] bool TryRecordTranslatedGraphics(const TranslatedGraphicsCommand& command) noexcept;
@@ -1740,6 +1745,108 @@ inline constexpr D3D12_RESOURCE_STATES BarrierLayoutToLegacyResourceState(
 
 // Lifetime-safe indirection owned via shared_ptr<void> by ScarlettResourceDestroyHook
 // so ~ScarlettResource() and device callbacks can never dangle even during device teardown.
+// Tracks live native Desktop buffer GPU VA intervals [gpuVa, gpuVa + widthBytes)
+// separately from ScarlettResourceAddressRegistry so UMA CPU-memory refresh paths
+// never mistake Desktop GPU VAs for readable CPU UMA memory.
+class NativeBufferGpuVaIndex final {
+public:
+    struct Entry {
+        D3D12_GPU_VIRTUAL_ADDRESS begin = 0ull;
+        D3D12_GPU_VIRTUAL_ADDRESS end = 0ull;
+        ID3D12Resource* resource = nullptr;
+    };
+
+    NativeBufferGpuVaIndex() noexcept = default;
+    NativeBufferGpuVaIndex(const NativeBufferGpuVaIndex&) = delete;
+    NativeBufferGpuVaIndex& operator=(const NativeBufferGpuVaIndex&) = delete;
+
+    void Register(ID3D12Resource* resource, D3D12_GPU_VIRTUAL_ADDRESS gpuVa, UINT64 widthBytes) noexcept
+    {
+        if (!resource || gpuVa == 0ull || widthBytes == 0ull || widthBytes > UINT64_MAX - gpuVa) {
+            return;
+        }
+        const D3D12_GPU_VIRTUAL_ADDRESS end = gpuVa + widthBytes;
+        AcquireSRWLockExclusive(&lock_);
+        try {
+            const auto oldIt = byResource_.find(resource);
+            if (oldIt != byResource_.end()) {
+                EraseSortedLocked(oldIt->second, resource);
+                byResource_.erase(oldIt);
+            }
+            auto pos = std::lower_bound(
+                entries_.begin(), entries_.end(), gpuVa,
+                [](const Entry& e, D3D12_GPU_VIRTUAL_ADDRESS addr) noexcept { return e.begin < addr; });
+            entries_.insert(pos, Entry{gpuVa, end, resource});
+            byResource_[resource] = gpuVa;
+            count_.store(entries_.size(), std::memory_order_release);
+        } catch (...) {
+            // Best-effort: keep index consistent on allocation failure.
+        }
+        ReleaseSRWLockExclusive(&lock_);
+    }
+
+    void Unregister(ID3D12Resource* resource) noexcept
+    {
+        if (!resource || count_.load(std::memory_order_acquire) == 0u) {
+            return;
+        }
+        AcquireSRWLockExclusive(&lock_);
+        const auto it = byResource_.find(resource);
+        if (it != byResource_.end()) {
+            EraseSortedLocked(it->second, resource);
+            byResource_.erase(it);
+            count_.store(entries_.size(), std::memory_order_release);
+        }
+        ReleaseSRWLockExclusive(&lock_);
+    }
+
+    [[nodiscard]] bool TryResolve(D3D12_GPU_VIRTUAL_ADDRESS gpuVa, UINT64& outRemainingBytes) const noexcept
+    {
+        outRemainingBytes = 0ull;
+        if (gpuVa == 0ull || count_.load(std::memory_order_acquire) == 0u) {
+            return false;
+        }
+        bool hit = false;
+        AcquireSRWLockShared(&lock_);
+        auto it = std::upper_bound(
+            entries_.begin(), entries_.end(), gpuVa,
+            [](D3D12_GPU_VIRTUAL_ADDRESS addr, const Entry& e) noexcept { return addr < e.begin; });
+        while (it != entries_.begin()) {
+            --it;
+            if (gpuVa < it->end) {
+                outRemainingBytes = it->end - gpuVa;
+                hit = true;
+                break;
+            }
+            if (gpuVa - it->begin > (1ull << 32)) {
+                break;
+            }
+        }
+        ReleaseSRWLockShared(&lock_);
+        return hit;
+    }
+
+private:
+    void EraseSortedLocked(D3D12_GPU_VIRTUAL_ADDRESS begin, ID3D12Resource* resource) noexcept
+    {
+        auto it = std::lower_bound(
+            entries_.begin(), entries_.end(), begin,
+            [](const Entry& e, D3D12_GPU_VIRTUAL_ADDRESS addr) noexcept { return e.begin < addr; });
+        while (it != entries_.end() && it->begin == begin) {
+            if (it->resource == resource) {
+                entries_.erase(it);
+                return;
+            }
+            ++it;
+        }
+    }
+
+    mutable SRWLOCK lock_ = SRWLOCK_INIT;
+    std::atomic<size_t> count_{0u};
+    std::vector<Entry> entries_;
+    std::unordered_map<ID3D12Resource*, D3D12_GPU_VIRTUAL_ADDRESS> byResource_;
+};
+
 struct ResourceLifecycleState {
     ResourceLifecycleState() noexcept;
     ~ResourceLifecycleState() noexcept;
@@ -1751,6 +1858,7 @@ struct ResourceLifecycleState {
     std::weak_ptr<ActivePassSharedState> activePassShared;
     std::weak_ptr<pc_compat::ScarlettSrvBackingResolver> srvBacking;
     std::weak_ptr<pc_compat::ScarlettTranslatedPageDirectory> translatedPageDirectory;
+    NativeBufferGpuVaIndex nativeBufferGpuVas;
 };
 
 bool IsTranslatedBvhRaytracingEnabled() noexcept;
@@ -1954,6 +2062,30 @@ struct ScarlettForward<Method> {
                     if (desc && !readable) {
                         self->descriptors->Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
                     } else if (readable && snapshot.BufferLocation != 0u) {
+                        // Check live native Desktop buffer GPU VAs BEFORE probing CPU UMA memory.
+                        // Non-UMA UPLOAD/DEFAULT/in-place buffers expose real Desktop GPU VAs that
+                        // must not be SEH-probed as CPU pointers (which fails or collides with RAM).
+                        UINT64 nativeRemainingBytes = 0ull;
+                        const bool isNativeBufferGpuVa =
+                            self->lifecycleState &&
+                            self->lifecycleState->nativeBufferGpuVas.TryResolve(
+                                snapshot.BufferLocation, nativeRemainingBytes);
+                        if (isNativeBufferGpuVa && (snapshot.BufferLocation & 255ull) == 0ull) {
+                            UINT64 aligned64 = (static_cast<UINT64>(snapshot.SizeInBytes) + 255ull) & ~255ull;
+                            if (aligned64 == 0ull) {
+                                aligned64 = 256ull;
+                            }
+                            if (aligned64 > 65536ull) {
+                                aligned64 = 65536ull;
+                            }
+                            const UINT64 remAligned = nativeRemainingBytes & ~255ull;
+                            if (remAligned >= 256ull && aligned64 > remAligned) {
+                                aligned64 = remAligned;
+                            }
+                            const D3D12_CONSTANT_BUFFER_VIEW_DESC nativeDesc{
+                                snapshot.BufferLocation, static_cast<UINT>(aligned64)};
+                            hr = self->descriptors->CreateConstantBufferView(&nativeDesc, dest);
+                        } else {
                         // Stage readable title UMA constant buffers (including Xbox 16B/64B-aligned
                         // sizes such as 96B/128B/480B) into a 256B-aligned Desktop UPLOAD ring.
                         D3D12_CONSTANT_BUFFER_VIEW_DESC stagedDesc{};
@@ -2027,6 +2159,7 @@ struct ScarlettForward<Method> {
                             }
                         } else {
                             self->descriptors->Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
+                        }
                         }
                     } else {
                         const D3D12_CONSTANT_BUFFER_VIEW_DESC* effectiveDesc =

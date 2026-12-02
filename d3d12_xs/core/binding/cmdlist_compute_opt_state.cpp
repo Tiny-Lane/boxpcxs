@@ -1123,6 +1123,20 @@ bool TryDispatchBindSameFast(
     // Enforce the same UMA buffer coherency contract as the regular compute path
     // even when descriptors are unchanged across consecutive dispatches.
     if (refreshTableUma) {
+        bool recordedTexUpload = false;
+        for (UINT ti = 0u; ti < snap.viewTableCount; ++ti) {
+            const auto& vt = snap.viewTables[ti];
+            if (vt.verifyCount == 0u) {
+                continue;
+            }
+            translated_gfx_detail::SyncTranslatedTableUmaTextures(
+                *self, vt.titleHandle, vt.verifyCount, recordedTexUpload, nullptr, preScannedTokens);
+        }
+        if (recordedTexUpload) {
+            self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
+            state.InvalidateBindFilter();
+            return false;
+        }
         for (UINT ti = 0u; ti < snap.viewTableCount; ++ti) {
             const auto& vt = snap.viewTables[ti];
             if (vt.umaRefreshCount == 0u) {

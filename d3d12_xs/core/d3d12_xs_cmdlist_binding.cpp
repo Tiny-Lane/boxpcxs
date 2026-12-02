@@ -145,10 +145,13 @@ bool TryRecordTranslatedComputeOptimized(
         (activePso->ambientRole != pc_compat::translated_shader_cache::AmbientPassRole::None)
             ? activePso->ambientRole
             : plan.ambientRole;
+    const bool bvhTraversalReady =
+        self->bvhRaytracingActive &&
+        (!self->translatedPageDirectory || self->translatedPageDirectory->HasCompletedBvhBuild());
     const bool hasAmbientHook =
         !execIn.isIndirect &&
         ambientRole != pc_compat::translated_shader_cache::AmbientPassRole::None &&
-        pc_compat::ScarlettTranslatedAmbientPass::ShouldRunForBvhState(self->bvhRaytracingActive);
+        pc_compat::ScarlettTranslatedAmbientPass::ShouldRunForBvhState(bvhTraversalReady);
     const bool tracksBvhBuild = !execIn.isIndirect && self->bvhRaytracingActive &&
         self->translatedPageDirectory && IsBvh4Constructor(*activePso);
     const bool readsBvhState = self->bvhRaytracingActive &&
@@ -330,6 +333,16 @@ bool TryRecordTranslatedComputeOptimized(
                                     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScanned = {}) noexcept {
         if (!tableRefreshCtx.resourceRegistry || !descriptors) {
             return;
+        }
+        // Sync CPU-updated UMA textures bound in this compute table (O(1) cached per
+        // command list and skipped immediately when scan proves no SRV tokens exist).
+        bool recordedTexUpload = false;
+        translated_gfx_detail::SyncTranslatedTableUmaTextures(
+            *self, titleHandle, resolvedCount, recordedTexUpload, scan, preScanned);
+        if (recordedTexUpload) {
+            self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
+            state.InvalidateBindFilter();
+            bindSameEligible = false;
         }
         const UINT refreshCount = ComputeTableUmaBufferRefreshCount(scan, resolvedCount);
         if (refreshCount == 0u) {
@@ -1747,10 +1760,12 @@ bool TryRecordTranslatedComputeOptimized(
     }
     ComPtr<ID3D12Resource> ambientWrittenResource;
     bool recordedAmbient = false;
-    const bool bvhEnabled = self->bvhRaytracingActive;
+    const bool bvhEnabled = bvhTraversalReady;
+    if (ambientRole != pc_compat::translated_shader_cache::AmbientPassRole::None) {
+        pc_compat::ScarlettTranslatedAmbientPass::NoteDispatchSeen(execIn.isIndirect);
+    }
     if (ambientRole != pc_compat::translated_shader_cache::AmbientPassRole::None &&
         pc_compat::ScarlettTranslatedAmbientPass::ShouldRunForBvhState(bvhEnabled)) {
-        pc_compat::ScarlettTranslatedAmbientPass::NoteDispatchSeen(execIn.isIndirect);
         // When traversal is enabled, leave the title's lighting outputs intact
         // while GPU-side BVH completion and hit coverage are still unknown.
         if (hasAmbientHook && state.viewHeap && descriptors) {

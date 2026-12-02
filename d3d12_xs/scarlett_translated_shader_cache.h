@@ -1178,7 +1178,7 @@ inline D3D12_STATIC_SAMPLER_DESC MakeNativeStaticSampler(
     sd.AddressU = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(d.address[0]);
     sd.AddressV = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(d.address[1]);
     sd.AddressW = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(d.address[2]);
-    sd.MipLODBias = NormalizeStaticSamplerFloat(d.mipLodBias);
+    sd.MipLODBias = NormalizeStaticSamplerMipLodBias(d.mipLodBias);
     sd.MaxAnisotropy = d.maxAnisotropy;
     sd.ComparisonFunc = static_cast<D3D12_COMPARISON_FUNC>(d.comparison);
     sd.BorderColor = static_cast<D3D12_STATIC_BORDER_COLOR>(d.border);

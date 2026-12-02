@@ -291,12 +291,21 @@ HRESULT MaterializeLazyUmaResource(
         budget->RecordUmaAlloc(actualBytes, placedInL1);
     }
 
+    // Non-DEFAULT materialized buffers expose native->GetGPUVirtualAddress() to the title.
+    if (!ctx->isDefaultHeap && actualDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && life) {
+        const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = created->GetGPUVirtualAddress();
+        if (gpuVa != 0ull && actualDesc.Width > 0ull) {
+            life->nativeBufferGpuVas.Register(created.Get(), gpuVa, actualDesc.Width);
+        }
+    }
+
+    // Upload initial CPU UMA contents on first materialization, including UAV-capable
+    // textures (UploadTextureNow uses skipIfAllZero=true so blank scratch UAVs skip).
     if (const UINT64 titleVa = self.TitleAddress();
         titleVa != 0ull && ctx->isDefaultHeap &&
         (actualDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
          (ctx->scarlettDesc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
-                                     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
-                                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) == 0) &&
+                                     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) == 0) &&
         (actualDesc.Flags == D3D12_RESOURCE_FLAG_NONE ||
          actualDesc.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
         actualDesc.SampleDesc.Count == 1u) {
@@ -2812,6 +2821,7 @@ void ScarlettDevice::OnScarlettResourceDestroyed(
         ShadowUavTwinPool::Instance().EraseForSource(nativeRes);
         const D3D12_RESOURCE_DESC destroyedDesc = nativeRes->GetDesc();
         if (destroyedDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            state->nativeBufferGpuVas.Unregister(nativeRes);
             if (auto pageDir = state->translatedPageDirectory.lock()) {
                 pageDir->UnregisterTitleBuffer(nativeRes);
             }
@@ -2857,6 +2867,22 @@ HRESULT ScarlettDevice::WrapScarlettResource(ScarlettDevice* self, ID3D12Resourc
     }
     if (SUCCEEDED(wrapHr) && outWrapped) {
         *outWrapped = true;
+    }
+    // Register native Desktop buffer GPU VA ranges for wrapped buffers whose
+    // ScarlettResource::GetGPUVirtualAddress() returns native->GetGPUVirtualAddress()
+    // (all non-DEFAULT buffers and all non-UMA buffers with titleAddress == nullptr).
+    if (SUCCEEDED(wrapHr) && native && self && self->lifecycleState &&
+        (!isDefaultHeap || titleAddress == nullptr)) {
+        const D3D12_RESOURCE_DIMENSION dim = scarlettDesc
+            ? scarlettDesc->Dimension
+            : native->GetDesc().Dimension;
+        if (dim == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = native->GetGPUVirtualAddress();
+            const UINT64 width = native->GetDesc().Width;
+            if (gpuVa != 0ull && width > 0ull) {
+                self->lifecycleState->nativeBufferGpuVas.Register(native, gpuVa, width);
+            }
+        }
     }
     if (SUCCEEDED(wrapHr) && native && titleAddress && isDefaultHeap &&
         backingBytes >= pc_compat::ScarlettTranslatedPageDirectory::kPageBytes &&
@@ -3388,11 +3414,11 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                 reinterpret_cast<UINT64>(titleAddress),
                 (std::max)(backingBytes, estBytes));
         }
+        // Upload initial CPU UMA contents including UAV-capable textures (skipIfAllZero=true).
         if (SUCCEEDED(hr) && titleAddress && self->umaUploader && isDefaultHeap &&
             (native.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
              (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
-                             D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
-                             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) == 0) &&
+                             D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) == 0) &&
             (native.Flags == D3D12_RESOURCE_FLAG_NONE ||
              native.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
             native.SampleDesc.Count == 1u) {
