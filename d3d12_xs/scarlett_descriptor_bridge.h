@@ -795,6 +795,7 @@ public:
 
         static constexpr uint8_t kSlotStateUninitialized = 0u;
         static constexpr uint8_t kSlotStateNative = 1u;
+        static constexpr uint8_t kSlotStateLazyPlaceholder = 2u;
         static constexpr uint8_t kSlotStatePendingRaw = 3u;
         static constexpr UINT kPendingPageShift = 12u;
         static constexpr UINT kPendingPageSize = 1u << kPendingPageShift;
@@ -2389,7 +2390,7 @@ private:
 
         std::shared_ptr<const MirrorViewRecord> Lookup(uint32_t recordId, uint32_t expectedGen) const noexcept;
 
-        void ForgetResource(ID3D12Resource* resource, bool allowComDeref = true) noexcept;
+        bool ForgetResource(ID3D12Resource* resource, bool allowComDeref = true) noexcept;
 
     private:
         struct SmallSlotSet {
@@ -2545,7 +2546,7 @@ private:
 
     std::shared_ptr<const NativeView> ResetNativeViewLocked(Heap& heap, UINT index) const noexcept;
 
-    void PurgeNativeViewResource(
+    bool PurgeNativeViewResource(
         ID3D12Resource* resource,
         bool allowComDeref = true,
         bool enqueueRebind = true) const noexcept;
@@ -2842,7 +2843,7 @@ private:
                          bool allowUav,
                          ComPtr<ID3D12Resource>& outShadow, bool poolOwned) noexcept;
 
-        void ForgetResource(ID3D12Resource* srcRes, bool allowComDeref = true) noexcept;
+        bool ForgetResource(ID3D12Resource* srcRes, bool allowComDeref = true) noexcept;
         UINT64 TrimTo(UINT64 targetBytes) noexcept;
         UINT64 LiveBytes() const noexcept { return liveBytes_.load(std::memory_order_acquire); }
 
@@ -3036,8 +3037,6 @@ private:
     static constexpr size_t kPendingRawVaRegionCount = 16384u;
     mutable std::array<uint64_t, kPendingRawVaRegionCount> pendingRawVaRegions_{};
     void TrackConcretePendingRawVa(const PendingRawWriteRequest& request, uint64_t epoch) const noexcept;
-    void RefreshPendingRawMappingEpoch() const noexcept;
-    mutable std::atomic<uint64_t> pendingRawMappingGeneration_{0ull};
     mutable std::mutex pendingRawVaMutex_;
     mutable std::atomic<uint64_t> directMirrorCacheEpoch_{1ull};
     mutable std::atomic<uint64_t> cpuMirrorRecordEvictionEpoch_{1ull};

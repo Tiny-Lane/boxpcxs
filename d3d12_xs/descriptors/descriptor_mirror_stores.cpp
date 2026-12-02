@@ -466,11 +466,12 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Lookup(uint32_t recordId, u
     return rec;
 }
 
-void ScarlettDescriptorBridge::CpuMirrorRecordStore::ForgetResource(ID3D12Resource* resource, bool allowComDeref) noexcept
+bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ForgetResource(ID3D12Resource* resource, bool allowComDeref) noexcept
 {
     if (!resource) {
-        return;
+        return false;
     }
+    bool removedAny = false;
     ID3D12Resource* const unwrapped =
         allowComDeref ? ScarlettResource::UnwrapIfMaterialized(resource) : nullptr;
     std::shared_ptr<ScarlettResourceLazyHandle> targetLazy;
@@ -562,11 +563,15 @@ void ScarlettDescriptorBridge::CpuMirrorRecordStore::ForgetResource(ID3D12Resour
             for (size_t i = 0u; i < droppedCount; ++i) {
                 dropped[i].reset();
             }
+            if (droppedCount > 0u) {
+                removedAny = true;
+            }
             if (!more) {
                 break;
             }
         }
     }
+    return removedAny;
 }
 
 // --- PendingRawHistoryStore ---

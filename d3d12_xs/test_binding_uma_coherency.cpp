@@ -1526,6 +1526,13 @@ static int TestLazyDirectVisibleMaterialization()
         return 1;
     }
 
+    // Background bindless scans must not eagerly materialize unreferenced lazy views.
+    (void)bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, 16u, true);
+    if (proxyA->IsMaterialized() || proxyB->IsMaterialized()) {
+        std::puts("FAIL: DEMO-UMA-01 SyncPlacedMirroredHeaps prematurely materialized lazy views");
+        return 1;
+    }
+
     // Resolve vis slot 4 (direct lazy UAV) and vis slot 6 (copied lazy UAV): both must materialize.
     D3D12_GPU_DESCRIPTOR_HANDLE uavGpuA{};
     D3D12_GPU_DESCRIPTOR_HANDLE srvGpuA{};

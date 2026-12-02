@@ -133,7 +133,6 @@ HRESULT ScarlettDescriptorBridge::StagePendingRawWrite(SIZE_T destination,
         return E_ACCESSDENIED;
     }
     if (Heap::PendingRawSlot* existing = heap.GetPendingRawSlot(span.index)) {
-        RefreshPendingRawMappingEpoch();
         const uint64_t topologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
         const uint64_t invalidationEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
         std::shared_lock stripeLock(heap.PendingRawStripe(span.index).lock);
@@ -168,7 +167,6 @@ HRESULT ScarlettDescriptorBridge::StagePendingRawWrite(SIZE_T destination,
                     ? descriptor_bridge_detail::RawDescriptorWork::SrvStageDedup
                     : descriptor_bridge_detail::RawDescriptorWork::SrvSameBytesMiss);
             }
-            if (stateReusable) RefreshPendingRawMappingEpoch();
             if (stateReusable && (usesInvalidation
                     ? vaInvalidationEpoch_.load(std::memory_order_acquire) == invalidationEpoch
                     : vaTopologyEpoch_.load(std::memory_order_acquire) == topologyEpoch)) {
@@ -308,7 +306,6 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
         }
     }
 
-    RefreshPendingRawMappingEpoch();
     const uint64_t topologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
     const uint64_t invalidationEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
     uint64_t snapSeq = 0ull;
@@ -339,7 +336,6 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
         const bool usesInvalidation = Heap::PendingRawSlot::MaterializedUsesInvalidation(
             Heap::kPendingStateMaterializedOk, token);
         const auto stillCurrent = [&]() noexcept {
-            RefreshPendingRawMappingEpoch();
             return usesInvalidation
                 ? vaInvalidationEpoch_.load(std::memory_order_acquire) == invalidationEpoch
                 : vaTopologyEpoch_.load(std::memory_order_acquire) == topologyEpoch;
@@ -452,7 +448,6 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
     if (usesInvalidation) {
         TrackConcretePendingRawVa(req, invalidationEpoch);
     }
-    RefreshPendingRawMappingEpoch();
     const bool historyPublished = (!usesInvalidation ||
         vaInvalidationEpoch_.load(std::memory_order_acquire) == invalidationEpoch) &&
         pendingRawHistory_.UpdateMaterialized(
@@ -479,7 +474,6 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
             heap, slotIndex, snapSeq, matRes, realTok, topologyEpoch,
             allowDeferredTexCreate, outAttemptedDeferredCreate);
     }
-    RefreshPendingRawMappingEpoch();
     if (vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch ||
         (usesInvalidation && vaInvalidationEpoch_.load(std::memory_order_acquire) != invalidationEpoch)) {
         return false;
@@ -682,12 +676,10 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
         return false;
     }
     const uint64_t seq = tok.view.reserved;
-    RefreshPendingRawMappingEpoch();
     const uint64_t topologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
     const uint64_t invalidationEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
     const auto reuseReady = [&](const CpuMirrorToken& ready) noexcept {
         auto record = LookupCpuMirrorViewRecord(ready);
-        RefreshPendingRawMappingEpoch();
         const bool usesInvalidation = Heap::PendingRawSlot::MaterializedUsesInvalidation(
             Heap::kPendingStateMaterializedOk, ready);
         const bool stillCurrent = usesInvalidation
@@ -818,7 +810,6 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
     if (usesInvalidation) {
         TrackConcretePendingRawVa(req, invalidationEpoch);
     }
-    RefreshPendingRawMappingEpoch();
     if ((usesInvalidation && vaInvalidationEpoch_.load(std::memory_order_acquire) != invalidationEpoch) ||
         !pendingRawHistory_.UpdateMaterialized(
             seq, matRes.ok, realTok, vaTopologyEpoch_, topologyEpoch, materializedEpoch) ||

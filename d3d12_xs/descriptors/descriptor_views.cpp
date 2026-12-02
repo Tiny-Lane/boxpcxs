@@ -876,23 +876,10 @@ void ScarlettDescriptorBridge::TrackConcretePendingRawVa(
     if (alias != va && alias != 0ull) mark(alias);
 }
 
-void ScarlettDescriptorBridge::RefreshPendingRawMappingEpoch() const noexcept
-{
-    const uint64_t generation = mapped_identity::MappingGeneration();
-    if (generation <= pendingRawMappingGeneration_.load(std::memory_order_acquire)) return;
-    std::lock_guard lock(pendingRawVaMutex_);
-    if (generation > pendingRawMappingGeneration_.load(std::memory_order_relaxed)) {
-        // Publish the bridge epochs before declaring this generation observed.
-        vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_release);
-        vaTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
-        directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
-        pendingRawMappingGeneration_.store(generation, std::memory_order_release);
-    }
-}
-
 void ScarlettDescriptorBridge::NotifyRegistryVaMutated(
     UINT64 titleVa, UINT64 titleSizeBytes, bool isClear) const noexcept
 {
+    bool invalidatedConcrete = false;
     {
         // A decode registers its region before checking topology and publishing.
         // Serialize the probe with registration so a racing decode observes the
@@ -900,6 +887,7 @@ void ScarlettDescriptorBridge::NotifyRegistryVaMutated(
         std::lock_guard lock(pendingRawVaMutex_);
         if (isClear) {
             vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_release);
+            invalidatedConcrete = true;
         } else if (titleVa != 0ull) {
             const uint64_t epoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
             const auto checkRange = [&](UINT64 baseVa) noexcept -> bool {
@@ -921,11 +909,14 @@ void ScarlettDescriptorBridge::NotifyRegistryVaMutated(
                 // A registration or removal here can change the selected backing for
                 // a live concrete token, including registry-only mutations and rebinds.
                 vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_release);
+                invalidatedConcrete = true;
             }
         }
         vaTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
     }
-    directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
+    if (invalidatedConcrete) {
+        directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
+    }
 }
 
 UINT ScarlettDescriptorBridge::NotifyTitleVaResourceCreated(UINT64 titleVa, UINT64 titleSizeBytes) noexcept
@@ -1013,6 +1004,9 @@ try
             }
         }
     }
+    if (invalidated > 0u) {
+        directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
+    }
     return invalidated;
 }
 catch (const std::bad_alloc&) {
@@ -1021,14 +1015,15 @@ catch (const std::bad_alloc&) {
     return 0u;
 }
 
-void ScarlettDescriptorBridge::PurgeNativeViewResource(
+bool ScarlettDescriptorBridge::PurgeNativeViewResource(
     ID3D12Resource* resource,
     bool allowComDeref,
     bool enqueueRebind) const noexcept
 {
     if (!resource || nativeViewResIndexTotal_.load(std::memory_order_acquire) == 0ull) {
-        return;
+        return false;
     }
+    bool purgedAny = false;
     ID3D12Resource* const unwrapped =
         allowComDeref ? ScarlettResource::UnwrapIfMaterialized(resource) : nullptr;
     std::array<const ID3D12Resource*, 2u> targets{};
@@ -1128,6 +1123,7 @@ void ScarlettDescriptorBridge::PurgeNativeViewResource(
                         }
                     }
                     toRelease[releaseCount++] = std::move(removed);
+                    purgedAny = true;
                     madeProgress = true;
                 }
                 if (!madeProgress) {
@@ -1142,6 +1138,7 @@ void ScarlettDescriptorBridge::PurgeNativeViewResource(
             }
         }
     }
+    return purgedAny;
 }
 
 bool ScarlettDescriptorBridge::StageUnalignedCbvToScratch(UINT64 srcAddr,

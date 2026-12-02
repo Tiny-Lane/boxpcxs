@@ -1184,10 +1184,13 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 anySynced |= status == DirectCbvSyncStatus::Synced;
                 return status != DirectCbvSyncStatus::Conflict;
             }
-            const bool rematerialize = rematerializeSnapshot || requireFullSpan || current == ComputeEvictedTokenSig(sig);
+            const uint8_t slotState =
+                matchedHeap->initialized_[slot].load(std::memory_order_acquire);
+            const bool rematerialize = rematerializeSnapshot || requireFullSpan ||
+                slotState == Heap::kSlotStateLazyPlaceholder ||
+                current == ComputeEvictedTokenSig(sig);
             if (IsTokenSigMatched(tok, sig, current) &&
-                (!rematerialize || matchedHeap->initialized_[slot].load(std::memory_order_acquire) ==
-                    Heap::kSlotStateNative)) {
+                (!rematerialize || slotState == Heap::kSlotStateNative)) {
                 return true;
             }
             anySynced |= SyncDirectMirroredSlot(*matchedHeap, slot, tok, false, sig, 0ull, rematerialize);

@@ -131,11 +131,12 @@ UINT64 ScarlettDescriptorBridge::TrimUnalignedRawBufferShadows(UINT64 targetByte
     return unalignedRawShadows_.TrimTo(targetBytes);
 }
 
-void ScarlettDescriptorBridge::UnalignedRawBufferShadowPool::ForgetResource(ID3D12Resource* srcRes, bool allowComDeref) noexcept
+bool ScarlettDescriptorBridge::UnalignedRawBufferShadowPool::ForgetResource(ID3D12Resource* srcRes, bool allowComDeref) noexcept
 {
     if (!srcRes) {
-        return;
+        return false;
     }
+    bool removedAny = false;
     ID3D12Resource* unwrapped =
         allowComDeref ? ScarlettResource::UnwrapIfMaterialized(srcRes) : nullptr;
     std::array<ComPtr<ID3D12Resource>, kMaxEntries> dropped{};
@@ -152,11 +153,13 @@ void ScarlettDescriptorBridge::UnalignedRawBufferShadowPool::ForgetResource(ID3D
                     dropped[count++] = std::move(it->second.shadow);
                 }
                 it = entries_.erase(it);
+                removedAny = true;
             } else {
                 ++it;
             }
         }
     }
+    return removedAny;
 }
 
 // --- Heap lifecycle and non-trivial metadata helpers ---
@@ -732,19 +735,19 @@ void ScarlettDescriptorBridge::ForgetMirroredResource(
     if (!resource) {
         return;
     }
-    vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_release);
-    vaTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
-    directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
-    unalignedRawShadows_.ForgetResource(resource, allowComDeref);
+    const bool removedShadow = unalignedRawShadows_.ForgetResource(resource, allowComDeref);
+    bool removedMirror = false;
     if (CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire)) {
-        store->ForgetResource(resource, allowComDeref);
+        removedMirror = store->ForgetResource(resource, allowComDeref);
     }
-    PurgeNativeViewResource(resource, allowComDeref, enqueueRebind);
-    // Invalidate tables resolved while the view records and heap slots
-    // were being removed, as well as tables cached before the purge.
-    vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_release);
-    vaTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
-    directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
+    const bool removedNative = PurgeNativeViewResource(resource, allowComDeref, enqueueRebind);
+    if (removedShadow || removedMirror || removedNative) {
+        // Only invalidate pending-raw and mirrored table caches when the
+        // destroyed resource actually participated in a shadow, mirror, or view.
+        vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_release);
+        vaTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
+        directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
+    }
 }
 
 bool ScarlettDescriptorBridge::RecordUavShadowPreSync(
@@ -2269,8 +2272,9 @@ bool ScarlettDescriptorBridge::CanMirror(const Span& span, bool requirePreProbe)
 
 void ScarlettDescriptorBridge::ClearNativeViewSlot(Heap& heap, UINT index) const
 {
+    const uint8_t slotState = heap.initialized_[index].load(std::memory_order_acquire);
     if (!heap.nullDescriptor_.ptr ||
-        heap.initialized_[index].load(std::memory_order_acquire) != Heap::kSlotStateNative) {
+        (slotState != Heap::kSlotStateNative && slotState != Heap::kSlotStateLazyPlaceholder)) {
         return;
     }
     if (index < heap.DirectVisibleCount()) {

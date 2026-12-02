@@ -615,74 +615,91 @@ bool ScarlettDescriptorBridge::Publish(const Span& span,
         }
     }
     heap.ClearDirectCbvSlotBoundRange(span.index, span.count);
-    if (heap.lastSyncedTokenSigPtr_.load(std::memory_order_acquire) != nullptr) {
-        const UINT sigSpanCount = (span.index < heap.lastSyncedTokenSigCount_)
-            ? (std::min)(span.count, heap.lastSyncedTokenSigCount_ - span.index)
-            : 0u;
-        if (mirrorTokenOverride != nullptr && span.count == 1u) {
-            if (sigSpanCount >= 1u) {
-                // Deferred and lazy views publish placeholder native descriptors (null SRV or
-                // lazyTagBuf UAV). Keep their synced signature cleared so table sync materializes
-                // the real backing resource on first GPU bind.
-                const uint8_t tokKind = UnpackKind(mirrorTokenOverride->kindAndGen);
-                const uint64_t publishedSig =
-                    (tokKind == kCpuMirrorKindDeferredUmaTex ||
-                     tokKind == kCpuMirrorKindLazySrv ||
-                     tokKind == kCpuMirrorKindLazyUav)
-                        ? 0ull
-                        : ComputeCpuMirrorTokenSig(*mirrorTokenOverride);
-                heap.StoreLastSyncedTokenSig(span.index, publishedSig);
-            }
-        } else if (zeroMirrorAlias) {
-            for (UINT i = 0u; i < sigSpanCount; ++i) {
-                heap.StoreLastSyncedTokenSig(span.index + i, 0ull);
-            }
-        } else if (rawMirrorSource != nullptr &&
-                   heap.type_ == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER &&
-                   heap.cpuRanges_[0].increment >= sizeof(SamplerMirrorToken)) {
-            const UINT inc = heap.cpuRanges_[0].increment;
-            const auto* srcBytes = static_cast<const uint8_t*>(rawMirrorSource);
-            for (UINT i = 0u; i < sigSpanCount; ++i) {
-                const UINT slot = span.index + i;
-                SamplerMirrorToken tok{};
-                if (descriptor_bridge_detail::SehCopyMemory(
-                        &tok, srcBytes + SIZE_T{i} * inc, sizeof(SamplerMirrorToken)) &&
-                    tok.magic == kSamplerMirrorTokenMagic) {
-                    heap.StoreLastSyncedTokenSig(slot, ComputeSamplerMirrorTokenSig(tok));
-                } else {
-                    heap.StoreLastSyncedTokenSig(slot, 0ull);
-                }
-            }
-        } else if (rawMirrorSource != nullptr && heap.cpuRanges_[0].increment >= sizeof(CpuMirrorToken)) {
-            const UINT inc = heap.cpuRanges_[0].increment;
-            const auto* srcBytes = static_cast<const uint8_t*>(rawMirrorSource);
-            for (UINT i = 0u; i < sigSpanCount; ++i) {
-                const UINT slot = span.index + i;
-                CpuMirrorToken tok{};
-                if (descriptor_bridge_detail::SehCopyMemory(
-                        &tok, srcBytes + SIZE_T{i} * inc, sizeof(CpuMirrorToken)) &&
-                    tok.magic == kCpuMirrorTokenMagic) {
-                    const uint8_t tokKind = UnpackKind(tok.kindAndGen);
-                    if (tokKind != kCpuMirrorKindDeferredUmaTex &&
-                        tokKind != kCpuMirrorKindLazySrv &&
-                        tokKind != kCpuMirrorKindLazyUav) {
-                        heap.StoreLastSyncedTokenSig(slot, ComputeCpuMirrorTokenSig(tok));
-                    } else {
-                        heap.StoreLastSyncedTokenSig(slot, 0ull);
-                    }
-                } else {
-                    heap.StoreLastSyncedTokenSig(slot, 0ull);
-                }
-            }
-        } else {
-            for (UINT i = 0u; i < sigSpanCount; ++i) {
-                heap.StoreLastSyncedTokenSig(span.index + i, 0ull);
+    const bool hasSigs = heap.lastSyncedTokenSigPtr_.load(std::memory_order_acquire) != nullptr;
+    const UINT sigSpanCount = (hasSigs && span.index < heap.lastSyncedTokenSigCount_)
+        ? (std::min)(span.count, heap.lastSyncedTokenSigCount_ - span.index)
+        : 0u;
+    const auto isLazyPlaceholderKind = [](uint8_t tokKind) noexcept {
+        return tokKind == kCpuMirrorKindLazySrv || tokKind == kCpuMirrorKindLazyUav;
+    };
+    if (mirrorTokenOverride != nullptr && span.count == 1u) {
+        const uint8_t tokKind = UnpackKind(mirrorTokenOverride->kindAndGen);
+        const bool isLazyPlaceholder = isLazyPlaceholderKind(tokKind);
+        if (sigSpanCount >= 1u) {
+            // Keep the synced signature for lazy placeholders so background bindless scans
+            // do not eagerly materialize unreferenced lazy resources; table binding checks
+            // kSlotStateLazyPlaceholder and materializes them on first GPU use.
+            const uint64_t publishedSig =
+                (tokKind == kCpuMirrorKindDeferredUmaTex)
+                    ? 0ull
+                    : ComputeCpuMirrorTokenSig(*mirrorTokenOverride);
+            heap.StoreLastSyncedTokenSig(span.index, publishedSig);
+        }
+        heap.ClearDeferredTexPending(span.index);
+        heap.initialized_[span.index].store(
+            isLazyPlaceholder ? Heap::kSlotStateLazyPlaceholder : Heap::kSlotStateNative,
+            std::memory_order_release);
+    } else if (zeroMirrorAlias) {
+        for (UINT i = 0u; i < sigSpanCount; ++i) {
+            heap.StoreLastSyncedTokenSig(span.index + i, 0ull);
+        }
+        for (UINT i = 0u; i < span.count; ++i) {
+            heap.ClearDeferredTexPending(span.index + i);
+            heap.initialized_[span.index + i].store(Heap::kSlotStateNative, std::memory_order_release);
+        }
+    } else if (rawMirrorSource != nullptr &&
+               heap.type_ == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER &&
+               heap.cpuRanges_[0].increment >= sizeof(SamplerMirrorToken)) {
+        const UINT inc = heap.cpuRanges_[0].increment;
+        const auto* srcBytes = static_cast<const uint8_t*>(rawMirrorSource);
+        for (UINT i = 0u; i < sigSpanCount; ++i) {
+            const UINT slot = span.index + i;
+            SamplerMirrorToken tok{};
+            if (descriptor_bridge_detail::SehCopyMemory(
+                    &tok, srcBytes + SIZE_T{i} * inc, sizeof(SamplerMirrorToken)) &&
+                tok.magic == kSamplerMirrorTokenMagic) {
+                heap.StoreLastSyncedTokenSig(slot, ComputeSamplerMirrorTokenSig(tok));
+            } else {
+                heap.StoreLastSyncedTokenSig(slot, 0ull);
             }
         }
-    }
-    for (UINT i = 0; i < span.count; ++i) {
-        heap.ClearDeferredTexPending(span.index + i);
-        heap.initialized_[span.index + i].store(1u, std::memory_order_release);
+        for (UINT i = 0u; i < span.count; ++i) {
+            heap.ClearDeferredTexPending(span.index + i);
+            heap.initialized_[span.index + i].store(Heap::kSlotStateNative, std::memory_order_release);
+        }
+    } else if (rawMirrorSource != nullptr && heap.cpuRanges_[0].increment >= sizeof(CpuMirrorToken)) {
+        const UINT inc = heap.cpuRanges_[0].increment;
+        const auto* srcBytes = static_cast<const uint8_t*>(rawMirrorSource);
+        for (UINT i = 0u; i < span.count; ++i) {
+            const UINT slot = span.index + i;
+            uint8_t slotState = Heap::kSlotStateNative;
+            uint64_t slotSig = 0ull;
+            CpuMirrorToken tok{};
+            if (descriptor_bridge_detail::SehCopyMemory(
+                    &tok, srcBytes + SIZE_T{i} * inc, sizeof(CpuMirrorToken)) &&
+                tok.magic == kCpuMirrorTokenMagic) {
+                const uint8_t tokKind = UnpackKind(tok.kindAndGen);
+                if (isLazyPlaceholderKind(tokKind)) {
+                    slotState = Heap::kSlotStateLazyPlaceholder;
+                    slotSig = ComputeCpuMirrorTokenSig(tok);
+                } else if (tokKind != kCpuMirrorKindDeferredUmaTex) {
+                    slotSig = ComputeCpuMirrorTokenSig(tok);
+                }
+            }
+            if (i < sigSpanCount) {
+                heap.StoreLastSyncedTokenSig(slot, slotSig);
+            }
+            heap.ClearDeferredTexPending(slot);
+            heap.initialized_[slot].store(slotState, std::memory_order_release);
+        }
+    } else {
+        for (UINT i = 0u; i < sigSpanCount; ++i) {
+            heap.StoreLastSyncedTokenSig(span.index + i, 0ull);
+        }
+        for (UINT i = 0u; i < span.count; ++i) {
+            heap.ClearDeferredTexPending(span.index + i);
+            heap.initialized_[span.index + i].store(Heap::kSlotStateNative, std::memory_order_release);
+        }
     }
     return true;
 }

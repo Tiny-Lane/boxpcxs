@@ -833,7 +833,13 @@ bool TryRecordTranslatedComputeOptimized(
                             (cached->resolvedCount >= halfRequiredSpan &&
                              (plan.viewHeapLimit == 0u ||
                               UINT64{cached->heapIndex} + UINT64{halfRequiredSpan} <= UINT64{plan.viewHeapLimit}));
-                        if ((directHit || leaseHit) && halfSpanOk &&
+                        // A leased table with PendingRaw slots may contain a
+                        // deferred/null entry whose backing appeared after the
+                        // registry mutated; re-resolve it on registry change.
+                        const bool pendingLeaseStale =
+                            leaseHit && (scan.hasPendingRawToken || cached->hasPendingRawToken) &&
+                            cached->registryEpoch != resolveCtx.registryEpoch;
+                        if ((directHit || leaseHit) && !pendingLeaseStale && halfSpanOk &&
                             (plan.viewHeapLimit == 0u || cached->heapIndex < plan.viewHeapLimit)) {
                             if (leaseHit) {
                                 addUavShadowLease(self->dynamicTableLeases[cached->leaseIndex].Get());
