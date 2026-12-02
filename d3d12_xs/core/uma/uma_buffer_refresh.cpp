@@ -266,6 +266,31 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     if (outInStreamingPool) {
         *outInStreamingPool = inStreamingPool;
     }
+    const bool checkGpuWritten =
+        (!state->isCpuWritableHeap || state->heapType == D3D12_HEAP_TYPE_GPU_UPLOAD);
+    auto& gpuWritten = pc_compat::GpuWrittenResourceTracker::Instance();
+    bool wholeGpuWritten = false;
+    HRESULT gpuSnapshot = S_FALSE;
+    if (checkGpuWritten) {
+        const UINT64 curGpuWriteEpoch = gpuWritten.GlobalWriteEpoch();
+        if (state->cachedNoGpuWriteEpoch == curGpuWriteEpoch) {
+            tls.gpuWrittenRanges.clear();
+            gpuSnapshot = S_FALSE;
+        } else {
+            gpuSnapshot = gpuWritten.GetRangeSnapshot(nativeBuffer, tls.gpuWrittenRanges, wholeGpuWritten);
+            if (gpuSnapshot == S_FALSE && curGpuWriteEpoch != UINT64_MAX) {
+                state->cachedNoGpuWriteEpoch = curGpuWriteEpoch;
+            } else if (gpuSnapshot == S_OK) {
+                state->cachedNoGpuWriteEpoch = UINT64_MAX;
+            }
+        }
+    }
+    if (FAILED(gpuSnapshot)) {
+        g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
+        result.status = UmaBufferRefreshStatus::Error;
+        return result;
+    }
+    bool hasGpuWrittenRanges = (gpuSnapshot == S_OK);
     const UINT64 bufferTitleEnd = (effectiveSpan <= UINT64_MAX - titleBaseAddr)
         ? (titleBaseAddr + effectiveSpan)
         : UINT64_MAX;
@@ -290,12 +315,16 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     // Prefer event-driven 64 KiB PAGE_READONLY guard over GetWriteWatch polling
     // on eligible non-streaming buffers so clean spans build CleanSpanEntry and
     // unlock TableMemo Layer 3 / ListRefreshMemo without per-dispatch syscalls.
-    // Buffers that cannot fit a full 64 KiB guard page (e.g. <64 KiB) or that
-    // prove broadly CPU-hot / unarmable (WC/NC) fall back to WriteWatch.
+    // Buffers that cannot fit a full 64 KiB guard page (e.g. <64 KiB), buffers
+    // with split/partial GPU-written ownership ranges (needing 4 KiB sub-page
+    // reclaim precision), or buffers that prove broadly CPU-hot / unarmable
+    // (WC/NC) use WriteWatch instead.
+    const bool hasPartialGpuWrittenRanges = hasGpuWrittenRanges && !wholeGpuWritten;
     const bool preferRoGuardOverWw =
         !inStreamingPool &&
         roGuardGlobalEnabled &&
         !state->preferWriteWatchOverRo &&
+        !hasPartialGpuWrittenRanges &&
         (spanAllPagesRoGuardable || largeSpanHasInteriorRoPages);
 
     bool hasSpanCanon = false;
@@ -318,7 +347,10 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     uint8_t activeUnprotectedCount = 0u;
     const UINT64 streamXmemMapGen = inStreamingPool ? getXmemMapGen() : 0ull;
     const UINT64 curGpuOwnershipEpoch = pc_compat::GpuWrittenResourceTracker::Instance().OwnershipEpoch();
-    if (!ctx.forceRescan && (!inStreamingPool || streamXmemMapGen != 0ull)) {
+    const bool skipCleanSpanForBidirectionalWw =
+        hasPartialGpuWrittenRanges && !inStreamingPool && !state->wwUnsupported;
+    if (!ctx.forceRescan && !skipCleanSpanForBidirectionalWw &&
+        (!inStreamingPool || streamXmemMapGen != 0ull)) {
         const uint8_t wantStream = inStreamingPool ? uint8_t{1u} : uint8_t{0u};
         for (auto& cs : state->cleanSpans) {
             if (cs.valid == 0u ||
@@ -327,7 +359,8 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 lastPage > cs.lastPage) {
                 continue;
             }
-            if (cs.gpuWrittenPages != 0u && cs.gpuOwnershipEpoch != curGpuOwnershipEpoch) {
+            if ((cs.gpuWrittenPages != 0u && cs.gpuOwnershipEpoch != curGpuOwnershipEpoch) ||
+                (hasGpuWrittenRanges && cs.gpuWrittenPages == 0u)) {
                 cs.valid = 0u;
                 continue;
             }
@@ -1022,45 +1055,48 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         return result;
     }
 
-    const bool checkGpuWritten =
-        (!state->isCpuWritableHeap || state->heapType == D3D12_HEAP_TYPE_GPU_UPLOAD);
-    auto& gpuWritten = pc_compat::GpuWrittenResourceTracker::Instance();
-    bool wholeGpuWritten = false;
-    HRESULT gpuSnapshot = S_FALSE;
-    if (checkGpuWritten) {
-        const UINT64 curGpuWriteEpoch = gpuWritten.GlobalWriteEpoch();
-        if (state->cachedNoGpuWriteEpoch == curGpuWriteEpoch) {
-            tls.gpuWrittenRanges.clear();
-            gpuSnapshot = S_FALSE;
-        } else {
-            gpuSnapshot = gpuWritten.GetRangeSnapshot(nativeBuffer, tls.gpuWrittenRanges, wholeGpuWritten);
-            if (gpuSnapshot == S_FALSE && curGpuWriteEpoch != UINT64_MAX) {
-                state->cachedNoGpuWriteEpoch = curGpuWriteEpoch;
-            } else if (gpuSnapshot == S_OK) {
-                state->cachedNoGpuWriteEpoch = UINT64_MAX;
-            }
-        }
-    }
-    if (FAILED(gpuSnapshot)) {
-        g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
-        result.status = UmaBufferRefreshStatus::Error;
-        return result;
-    }
-    bool hasGpuWrittenRanges = (gpuSnapshot == S_OK);
     // If a whole-resource GPU-written buffer has WriteWatch-verified CPU writes on
-    // previously tracked pages, fall into the per-page loop so only the CPU-written
-    // sub-pages reclaim ownership while untouched pages remain GPU-owned.
-    if (wholeGpuWritten && useWwFilter && !tls.wwDirtyFlags.empty()) {
-        bool anyTrackedWwDirty = false;
-        for (size_t p = firstPage; p <= lastPage; ++p) {
-            const size_t relIdx = p - firstPage;
-            const bool pWwValid = wwSampleOk && (!wwPerPageValid || tls.wwPageValid[relIdx] != 0u);
-            if (pWwValid && state->pages[p].wwTracked == 1u && tls.wwDirtyFlags[relIdx] != 0u) {
-                anyTrackedWwDirty = true;
-                break;
+    // previously tracked pages, or a previously RO-guarded page faulted on a CPU
+    // write, fall into the per-page loop so only the CPU-written pages reclaim
+    // ownership while untouched pages remain GPU-owned.
+    if (wholeGpuWritten) {
+        bool anyTrackedCpuReclaim = false;
+        if (useWwFilter && !tls.wwDirtyFlags.empty()) {
+            for (size_t p = firstPage; p <= lastPage; ++p) {
+                const size_t relIdx = p - firstPage;
+                const bool pWwValid = wwSampleOk && (!wwPerPageValid || tls.wwPageValid[relIdx] != 0u);
+                if (pWwValid && state->pages[p].wwTracked == 1u && tls.wwDirtyFlags[relIdx] != 0u) {
+                    anyTrackedCpuReclaim = true;
+                    break;
+                }
             }
         }
-        if (anyTrackedWwDirty) {
+        if (!anyTrackedCpuReclaim && !inStreamingPool && state->anyRoArmed && roGuardGlobalEnabled) {
+            UINT64 lastCheckedRoPage = 0ull;
+            bool lastCheckedFaulted = false;
+            for (size_t p = firstPage; p <= lastPage; ++p) {
+                const auto& ps = state->pages[p];
+                if (!ps.RoGuardTracked()) {
+                    continue;
+                }
+                const UINT64 pTitleVa = titleBaseAddr + (static_cast<UINT64>(p) << pageShift);
+                const UINT64 alignedRo = pTitleVa & ~(kTitlePageBytes - 1ull);
+                if (alignedRo < titleBaseAddr || alignedRo > bufferTitleEnd ||
+                    (bufferTitleEnd - alignedRo) < kTitlePageBytes) {
+                    continue;
+                }
+                if (alignedRo != lastCheckedRoPage) {
+                    lastCheckedRoPage = alignedRo;
+                    lastCheckedFaulted = !roGuard.IsPageStillClean(
+                        alignedRo, pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot, ps.roGuardEpoch);
+                }
+                if (lastCheckedFaulted) {
+                    anyTrackedCpuReclaim = true;
+                    break;
+                }
+            }
+        }
+        if (anyTrackedCpuReclaim) {
             try {
                 tls.gpuWrittenRanges.assign(1u, pc_compat::GpuWrittenResourceTracker::ByteRange{0ull, effectiveSpan});
                 wholeGpuWritten = false;
@@ -1071,14 +1107,20 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     }
     if (wholeGpuWritten) {
         g_stats.gpuWrittenSkips.fetch_add(static_cast<UINT64>(pageCount), std::memory_order_relaxed);
+        const bool wholeWatchesRo = !inStreamingPool && state->anyRoArmed && roGuardGlobalEnabled;
         if (!ctx.forceRescan && ctx.listKey != nullptr) {
             if (auto* memo = tls.EnsureMemo()) {
                 memo->Record(nativeBuffer, titleBaseAddr,
                             offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
                             curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, 0ull,
-                            0ull, 0ull, curRoDisarmSeq,
-                            false, false, /*eventProtected=*/true);
+                            wholeWatchesRo ? spanRoStripeMask : 0ull,
+                            wholeWatchesRo ? preSpanRoFaultSum : 0ull,
+                            curRoDisarmSeq,
+                            false, wholeWatchesRo, /*eventProtected=*/true);
             }
+        }
+        if (outUsedRoGuard && wholeWatchesRo) {
+            *outUsedRoGuard = true;
         }
         if (outCleanClass) {
             *outCleanClass = 2u;
@@ -1301,15 +1343,29 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                    tls.gpuWrittenRanges[gpuRangeCursor].end <= pageOff) {
                 ++gpuRangeCursor;
             }
-            // Bidirectional UMA ownership: when WriteWatch proves the CPU wrote to a
-            // previously tracked page (or 4 KiB sub-pages) that overlapped a GPU-written
-            // range, reclaim ONLY those CPU-written bytes so the new CPU data uploads
-            // without clobbering untouched GPU-owned bytes elsewhere in the buffer.
-            if (useWwFilter && pageWwValid && pageWwDirty && ps.wwTracked == 1u &&
+            // Bidirectional UMA ownership: when WriteWatch or an armed RO-guard fault
+            // proves the CPU wrote to a previously tracked page (or 4 KiB sub-pages)
+            // overlapping a GPU-written range, reclaim ONLY those CPU-written bytes so
+            // new CPU data uploads without clobbering untouched GPU-owned bytes.
+            bool roReclaimFaulted = false;
+            if (!inStreamingPool && ps.RoGuardTracked() && roGuardGlobalEnabled &&
+                !(useWwFilter && pageWwValid && pageWwDirty && ps.wwTracked == 1u)) {
+                const UINT64 alignedRo = pageTitleVa & ~(kTitlePageBytes - 1ull);
+                if (alignedRo >= titleBaseAddr && alignedRo <= bufferTitleEnd &&
+                    (bufferTitleEnd - alignedRo) >= kTitlePageBytes &&
+                    !roGuard.IsPageStillClean(
+                        alignedRo, pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot, ps.roGuardEpoch)) {
+                    roReclaimFaulted = true;
+                    if (!state->wwUnsupported) {
+                        state->preferWriteWatchOverRo = true;
+                    }
+                }
+            }
+            if (((useWwFilter && pageWwValid && pageWwDirty && ps.wwTracked == 1u) || roReclaimFaulted) &&
                 gpuRangeCursor < tls.gpuWrittenRanges.size() &&
                 tls.gpuWrittenRanges[gpuRangeCursor].begin < pageEnd) {
                 bool clearedAny = false;
-                const auto tryReclaimSubRange = [&](UINT64 subBegin, UINT64 subEnd) noexcept {
+                const auto tryReclaimSubRange = [&](UINT64 subBegin, UINT64 subEnd, bool requireContentDiff) noexcept {
                     if (subBegin >= subEnd) {
                         return;
                     }
@@ -1317,7 +1373,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     const bool exclusive4k =
                         (((titleBaseAddr + subBegin) & 4095ull) == 0ull) &&
                         (subLen >= 4096ull);
-                    if (exclusive4k) {
+                    if (exclusive4k && !requireContentDiff) {
                         if (gpuWritten.ClearWrittenRange(nativeBuffer, subBegin, subEnd, state->bufferWidth)) {
                             clearedAny = true;
                         }
@@ -1338,7 +1394,8 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         }
                     }
                 };
-                if (pageShift == kLargePageShift &&
+                if (!roReclaimFaulted &&
+                    pageShift == kLargePageShift &&
                     relIdx < tls.wwSubPageMasks.size() &&
                     tls.wwSubPageMasks[relIdx] != 0u &&
                     tls.wwSubPageMasks[relIdx] != 0xFFFFu) {
@@ -1356,10 +1413,13 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         }
                         const UINT64 subBegin = pageOff + (static_cast<UINT64>(runStart) << kSmallPageShift);
                         const UINT64 subEnd = (std::min)(pageEnd, pageOff + (static_cast<UINT64>(s) << kSmallPageShift));
-                        tryReclaimSubRange(subBegin, subEnd);
+                        tryReclaimSubRange(subBegin, subEnd, false);
                     }
                 } else {
-                    tryReclaimSubRange(pageOff, pageEnd);
+                    // When reclaiming via a 64 KiB RO-guard fault on a 4 KiB-paged buffer,
+                    // verify each 4 KiB page actually changed if the 64 KiB block is shared.
+                    const bool requireDiff = roReclaimFaulted && (pageShift == kSmallPageShift);
+                    tryReclaimSubRange(pageOff, pageEnd, requireDiff);
                 }
                 if (clearedAny) {
                     pageReclaimedFromGpu = true;
