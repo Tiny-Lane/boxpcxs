@@ -790,6 +790,11 @@ constexpr UINT kScarlettResetFlagsKnownMask =
     kScarlettResetFlagDontSyncOnCopy |
     kScarlettResetFlagForceHighPrecisionGuardband;
 
+bool UsesNativeOnlyStandardRecording(const ScarlettCommandList* self) noexcept
+{
+    return self != nullptr && self->standardView && !self->pipelineRegistry && !self->computeRegistry;
+}
+
 ID3D12PipelineState* UnwrapCommandListPipelineState(ID3D12PipelineState* pipeline) noexcept
 {
     ID3D12Pageable* graphicsNative = nullptr;
@@ -797,6 +802,8 @@ ID3D12PipelineState* UnwrapCommandListPipelineState(ID3D12PipelineState* pipelin
         ? static_cast<ID3D12PipelineState*>(graphicsNative)
         : ScarlettDevice::UnwrapComputePipelineProxy(pipeline);
 }
+
+} // namespace
 
 void ApplyInitialPipelineState(
     ScarlettCommandList* self,
@@ -840,6 +847,8 @@ void ApplyInitialPipelineState(
     }
 }
 
+namespace {
+
 HRESULT ResetCommandListWithInitialState(
     ScarlettCommandList* self,
     ID3D12CommandAllocator* allocator,
@@ -852,10 +861,12 @@ HRESULT ResetCommandListWithInitialState(
     if (!self->closed) {
         return E_FAIL;
     }
-    // Standard lists keep desktop Reset validation and bind the initial PSO atomically.
+    // Native-only standard lists (e.g. BUNDLE/COPY) bind the desktop initial PSO atomically;
+    // translated Direct/Compute lists bind both translated and native PSOs after Reset.
+    const bool nativeOnlyStandard = UsesNativeOnlyStandardRecording(self);
     ID3D12PipelineState* const nativeInitialState =
-        self->standardView ? UnwrapCommandListPipelineState(initialState) : nullptr;
-    if (self->standardView && initialState && !nativeInitialState) {
+        nativeOnlyStandard ? UnwrapCommandListPipelineState(initialState) : nullptr;
+    if (nativeOnlyStandard && initialState && !nativeInitialState) {
         return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
     }
     const HRESULT flushHr = FlushHeldSubmissionsForCommandList(self);
@@ -1118,7 +1129,7 @@ HRESULT ResetCommandListWithInitialState(
             }
         }
     }
-    if (!self->standardView && initialState != nullptr) {
+    if (!nativeOnlyStandard && initialState != nullptr) {
         ApplyInitialPipelineState(self, listType, initialState);
         if (FAILED(self->recordingStatus)) {
             return self->recordingStatus;
@@ -1153,9 +1164,10 @@ void STDMETHODCALLTYPE VTableClearState(
     if (!self->desktop) {
         return;
     }
+    const bool nativeOnlyStandard = UsesNativeOnlyStandardRecording(self);
     ID3D12PipelineState* const nativePipeline =
-        self->standardView ? UnwrapCommandListPipelineState(pipelineState) : nullptr;
-    if (self->standardView && pipelineState && !nativePipeline) {
+        nativeOnlyStandard ? UnwrapCommandListPipelineState(pipelineState) : nullptr;
+    if (nativeOnlyStandard && pipelineState && !nativePipeline) {
         self->RecordFailure("ClearState", 0x58, _ReturnAddress(), DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
         return;
     }
@@ -1163,7 +1175,7 @@ void STDMETHODCALLTYPE VTableClearState(
     const D3D12_COMMAND_LIST_TYPE listType = side
         ? GetCachedListTypeFromSide(self, *side)
         : self->desktop->GetType();
-    if (!self->standardView && listType == D3D12_COMMAND_LIST_TYPE_COPY) {
+    if (!nativeOnlyStandard && listType == D3D12_COMMAND_LIST_TYPE_COPY) {
         return;
     }
     FlushPendingBarriersIfAny(self);
@@ -1204,7 +1216,7 @@ void STDMETHODCALLTYPE VTableClearState(
         side->predicationBuffer = nullptr;
         side->hasShadingRate = false;
     }
-    if (!self->standardView && pipelineState != nullptr) {
+    if (!nativeOnlyStandard && pipelineState != nullptr) {
         ApplyInitialPipelineState(self, listType, pipelineState);
     }
 }
@@ -1977,6 +1989,7 @@ auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bo
         table[0xB8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::SetBlendFactorX);
         table[0xC0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::SetStencilRefX);
         table[0xC8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsPipelineX);
+        table[0xD8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableExecuteBundle);
         table[0x110 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootSignatureX);
         table[0x120 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootDescriptorTableX);
         table[0x130 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRoot32BitConstantX);
@@ -2069,14 +2082,13 @@ const auto kScarlettStandardListVTable = MakeScarlettCommandListVTable(false, fa
 
 const FARPROC* GetScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bool standardView) noexcept
 {
-    if (standardView) {
-        return kScarlettStandardListVTable.data();
-    }
     return graphicsBinding
         ? kScarlettGraphicsBindingListVTable.data()
         : (computeBinding
             ? kScarlettComputeBindingListVTable.data()
-            : kScarlettCommandListVTable.data());
+               : (standardView
+                      ? kScarlettStandardListVTable.data()
+                      : kScarlettCommandListVTable.data()));
 }
 
 bool IsScarlettCommandListVTable(const void* vtable) noexcept

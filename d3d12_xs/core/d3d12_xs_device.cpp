@@ -1077,11 +1077,13 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
         (startupType || desktopType == D3D12_COMMAND_LIST_TYPE_COPY || desktopType == D3D12_COMMAND_LIST_TYPE_BUNDLE);
     const bool mockPoolFlags =
         IsEqualIID(iid, __uuidof(ID3D12GraphicsCommandList)) && desc->flags == 6;
-    const bool poolView = mockPoolFlags;
+    const bool standardBinding = standardView && startupType;
+    const bool poolView = mockPoolFlags || standardBinding;
     const bool graphicsBinding = self->pipelineRegistry && poolView && desktopType == D3D12_COMMAND_LIST_TYPE_DIRECT;
     const bool computeBinding = self->computeRegistry && poolView &&
         (desktopType == D3D12_COMMAND_LIST_TYPE_COMPUTE || graphicsBinding);
     const bool needsScarlettView = standardView || privateIid || poolView;
+    const bool deferInitialStateBinding = (graphicsBinding || computeBinding) && initialState != nullptr;
     const bool startupFlags = startupType && ((privateIid && desc->flags == 2) || mockPoolFlags);
     if (desc->resourceBarrierBatchSize != 0 || (desc->flags != 0 && !startupFlags)) {
         return E_NOTIMPL;
@@ -1089,17 +1091,18 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
     if (standardView && !IsScarlettStandardCommandListIid(iid)) {
         return E_NOINTERFACE;
     }
-    if (graphicsBinding && initialState) {
+    if (mockPoolFlags && graphicsBinding && initialState) {
         return DXGI_ERROR_UNSUPPORTED;
     }
     pc_compat::ScarlettCommandAllocator::CloseDeferredOpenLists(allocator);
     ID3D12CommandAllocator* const nativeAllocator = pc_compat::ScarlettCommandAllocator::Unwrap(allocator);
     ID3D12Pageable* graphicsNative = nullptr;
-    ID3D12PipelineState* const nativeInitialState =
-        pipeline_binding::GraphicsPipelineView::TryUnwrapPageable(initialState, graphicsNative)
-            ? static_cast<ID3D12PipelineState*>(graphicsNative)
-            : UnwrapComputePipelineProxy(initialState);
-    if (initialState && !nativeInitialState) {
+    ID3D12PipelineState* const nativeInitialState = deferInitialStateBinding
+        ? nullptr
+        : (pipeline_binding::GraphicsPipelineView::TryUnwrapPageable(initialState, graphicsNative)
+               ? static_cast<ID3D12PipelineState*>(graphicsNative)
+               : UnwrapComputePipelineProxy(initialState));
+    if (!deferInitialStateBinding && initialState && !nativeInitialState) {
         return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
     }
     const char* const listMethodTag = (desktopType == D3D12_COMMAND_LIST_TYPE_COPY)
@@ -1180,6 +1183,14 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
         delete view;
         device_detail::MaybeLogDeviceFatalFailure(self, "CreateCommandListX(stream)", E_OUTOFMEMORY, callerAddr, false);
         return E_OUTOFMEMORY;
+    }
+    if (deferInitialStateBinding) {
+        ApplyInitialPipelineState(view, desktopType, initialState);
+        if (FAILED(view->recordingStatus)) {
+            const HRESULT bindHr = view->recordingStatus;
+            delete view;
+            return bindHr;
+        }
     }
     view->TraceIdentity("create");
     *out = view;

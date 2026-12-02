@@ -1599,6 +1599,10 @@ static_assert(offsetof(ScarlettCommandList, stream) == 0);
 bool IsScarlettStandardCommandListIid(REFIID iid) noexcept;
 const FARPROC* GetScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bool standardView) noexcept;
 bool IsScarlettCommandListVTable(const void* vtable) noexcept;
+void ApplyInitialPipelineState(
+    ScarlettCommandList* self,
+    D3D12_COMMAND_LIST_TYPE listType,
+    ID3D12PipelineState* initialState) noexcept;
 void NotifyTargetedUmaTexturesInvalidated(std::span<ID3D12Resource* const> textures) noexcept;
 void EvictSharedReadOnlyTableLeaseCache() noexcept;
 
