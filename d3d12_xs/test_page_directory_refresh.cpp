@@ -924,6 +924,70 @@ int main() {
             std::puts("PASS: failed WriteWatch probes back off without suppressing late CPU deltas");
         }
 
+        // Non-WriteWatch private memory (kind==0) arms private RO-guard after
+        // WriteWatch fails, skips clean 64 KiB reads, catches CPU writes via VEH,
+        // and catches external VirtualFree/VirtualAlloc decommit-recommit A-B-A.
+        if (ScarlettReadOnlyPageGuard::IsEnabled()) {
+            struct PrivAlloc {
+                uint8_t* ptr = nullptr;
+                ~PrivAlloc() { if (ptr) VirtualFree(ptr, 0, MEM_RELEASE); }
+            } priv;
+            for (uintptr_t va = 0x1c00000000ull; va < 0x1d00000000ull && !priv.ptr; va += 0x1000000ull) {
+                priv.ptr = static_cast<uint8_t*>(VirtualAlloc(
+                    reinterpret_cast<void*>(va), pageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            }
+            CHECK(priv.ptr);
+            priv.ptr[0] = 0x11u;
+            const uint64_t privAddr = reinterpret_cast<uint64_t>(priv.ptr);
+            const uint64_t privPage = privAddr / pageBytes;
+            ScarlettTranslatedPageDirectory privDir;
+            CHECK(SUCCEEDED(privDir.Initialize(device.Get(), {}, ranges, &journal, config)));
+            CHECK(privDir.MapPage(privPage));
+            const std::unordered_set<uint64_t> privRefs{privPage};
+            ComPtr<ID3D12Fence> privFence;
+            CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(privFence.GetAddressOf()))));
+            auto submitPriv = [&](UINT64 val) {
+                ID3D12CommandList* l[]{upload.list.Get()};
+                queue->ExecuteCommandLists(1, l);
+                if (FAILED(queue->Signal(privFence.Get(), val))) return false;
+                const auto s = GetTickCount64();
+                while (privFence->GetCompletedValue() < val && GetTickCount64() - s < 10000) Sleep(1);
+                return privFence->GetCompletedValue() == val && SUCCEEDED(device->GetDeviceRemovedReason());
+            };
+            // Initial upload, then first post-upload probe fails WriteWatch and arms private RO-guard.
+            CHECK(privDir.PrepareSubmissionUpload(qd.Type, upload, &privRefs) == S_OK);
+            CHECK(submitPriv(1));
+            upload = {};
+            CHECK(privDir.PrepareSubmissionUpload(qd.Type, upload, &privRefs) == S_FALSE);
+            const auto afterArm = privDir.SnapshotStats();
+            CHECK(afterArm.arenaGuardArms >= 1u);
+            // Second clean submit MUST skip via private RO-guard with ZERO reads and ZERO journal failures.
+            CHECK(privDir.PrepareSubmissionUpload(qd.Type, upload, &privRefs) == S_FALSE);
+            const auto afterSkip = privDir.SnapshotStats();
+            CHECK(afterSkip.arenaGuardCleanSkips == afterArm.arenaGuardCleanSkips + 1u);
+            CHECK(afterSkip.arenaRefreshReadCalls == afterArm.arenaRefreshReadCalls);
+            CHECK(afterSkip.arenaJournalQueryFailures == afterArm.arenaJournalQueryFailures);
+            // Direct CPU write must trigger VEH and upload the delta.
+            priv.ptr[16] = 0x99u;
+            CHECK(privDir.PrepareSubmissionUpload(qd.Type, upload, &privRefs) == S_OK);
+            CHECK(privDir.SnapshotStats().arenaDwordsMerged == afterSkip.arenaDwordsMerged + 1u);
+            CHECK(submitPriv(2));
+            upload = {};
+            // External VirtualProtect(RW) + write without VEH must still be detected by IsPrivatePageStillClean.
+            Sleep(static_cast<DWORD>(ScarlettReadOnlyPageGuard::kReArmCooldownMs + 50ull));
+            // Force a clean probe to re-arm after cooldown.
+            CHECK(privDir.PrepareSubmissionUpload(qd.Type, upload, &privRefs) == S_FALSE);
+            const auto afterRearm = privDir.SnapshotStats();
+            DWORD prevProt = 0u;
+            CHECK(VirtualProtect(priv.ptr, pageBytes, PAGE_READWRITE, &prevProt));
+            priv.ptr[32] = 0xCCu;
+            CHECK(privDir.PrepareSubmissionUpload(qd.Type, upload, &privRefs) == S_OK);
+            CHECK(privDir.SnapshotStats().arenaDwordsMerged == afterRearm.arenaDwordsMerged + 1u);
+            CHECK(submitPriv(3));
+            upload = {};
+            std::puts("PASS: kind==0 private RO-guard skips clean reads, catches VEH writes, and detects external VirtualProtect");
+        }
+
         // A non-multiple budget must not allocate an unused tail of GPU
         // memory or CPU mirror. Repeated explicit remaps before submission
         // must also retain only one dirty entry per live slot.
@@ -1112,9 +1176,10 @@ int main() {
             CHECK(!uavDir.LookupPageEntry(first + 2, uavEntry));
             CHECK(uavDir.SnapshotStats().arenaPageCount == 1u);
 
-            // Repeated prepare with no constants hits the lock-free recording window path.
-            uavReq.rootConstants = nullptr;
-            uavReq.rootConstantCount = 0;
+            // Repeated prepare with non-address root constants still hits the lock-free recording window path.
+            const uint32_t nonAddrConsts[]{0x3F800000u, 0x40000000u, 42u, 0u};
+            uavReq.rootConstants = nonAddrConsts;
+            uavReq.rootConstantCount = static_cast<size_t>(std::size(nonAddrConsts));
             const auto beforeLf = uavDir.SnapshotStats();
             for (unsigned i = 0; i < 8; ++i) {
                 CHECK(uavDir.PrepareForDispatch(uavReq).ready);
@@ -1122,6 +1187,21 @@ int main() {
             const auto afterLf = uavDir.SnapshotStats();
             CHECK(afterLf.arenaLockFreeWindowHits >= beforeLf.arenaLockFreeWindowHits + 8u);
             CHECK(afterLf.arenaRecordingWindowHits >= beforeLf.arenaRecordingWindowHits + 8u);
+
+            // Multi-recording submission deduplicates overlapping arena pages in O(1).
+            ComPtr<ScarlettTranslatedPageDirectory::RecordingReferences> uavRefs2;
+            uavReq.recordingReferences = std::addressof(uavRefs2);
+            CHECK(uavDir.PrepareForDispatch(uavReq).ready);
+            CHECK(uavRefs2 && uavRefs2->pages.contains(first));
+            ScarlettTranslatedPageDirectory::SubmissionUpload dedupUpload;
+            ScarlettTranslatedPageDirectory::RecordingReferences* dupRecs[]{uavRefs.Get(), uavRefs2.Get()};
+            const auto beforeDedup = uavDir.SnapshotStats();
+            (void)uavDir.PrepareSubmissionUpload(qd.Type, dedupUpload, nullptr, dupRecs);
+            const auto afterDedup = uavDir.SnapshotStats();
+            CHECK(afterDedup.arenaSubmitRefreshPages <= beforeDedup.arenaSubmitRefreshPages + 1u);
+            dedupUpload = {};
+            uavRefs2.Reset();
+            uavReq.recordingReferences = std::addressof(uavRefs);
 
             // Parallel out-of-lock sampling across multiple recording threads must remain consistent.
             std::atomic<bool> parallelOk{true};

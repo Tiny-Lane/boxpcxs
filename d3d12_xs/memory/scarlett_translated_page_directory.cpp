@@ -682,7 +682,8 @@ RoGuardArmResult ScarlettTranslatedPageDirectory::Impl::TryArmReadOnlyGuardUnloc
 
     const uint32_t maskedPfn = out.pfnSlot & ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
     const auto guardState = readOnlyPageGuard.QueryPageState(out.primaryPage);
-    if (guardState.backedOff && guardState.pfnSlot == maskedPfn) {
+    if (guardState.backedOff && guardState.pfnSlot == maskedPfn &&
+        !guardState.backoffCooldownElapsed) {
         out.attempted = true;
         out.backedOff = true;
         return out;
@@ -1005,11 +1006,6 @@ void ScarlettTranslatedPageDirectory::SetRuntimeWiringReady(bool ready) noexcept
     if (impl_) {
         impl_->runtimeWiringReady.store(ready, std::memory_order_release);
     }
-}
-
-bool ScarlettTranslatedPageDirectory::IsRuntimeWiringReady() const noexcept
-{
-    return impl_ && impl_->runtimeWiringReady.load(std::memory_order_acquire);
 }
 
 bool ScarlettTranslatedPageDirectory::IsInitialized() const noexcept
@@ -1437,6 +1433,12 @@ ScarlettTranslatedPageDirectory::Stats ScarlettTranslatedPageDirectory::Snapshot
     s.arenaSubmitRefreshFailures = m.arenaSubmitRefreshFailures;
     s.titleBuffersOpenedForWrite = m.titleBuffersOpenedForWrite;
     s.titleBuffersUnregistered = m.titleBuffersUnregistered;
+    const auto recMetrics = m.transferRecorderPool.Metrics();
+    s.uploadRecorderPoolHits = recMetrics.hits;
+    s.uploadRecorderPoolMisses = recMetrics.misses;
+    const auto stgMetrics = m.uploadStagingPool.Metrics();
+    s.uploadStagingPoolHits = stgMetrics.hits;
+    s.uploadStagingPoolMisses = stgMetrics.misses;
     return s;
 }
 

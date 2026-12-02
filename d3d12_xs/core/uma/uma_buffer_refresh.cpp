@@ -1295,7 +1295,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         }
                     }
                     if (rgSt.backedOff && rgSt.pfnSlot == pagePfnSlot) {
-                        roSlotBackedOff = true;
+                        if (!rgSt.backoffCooldownElapsed) {
+                            roSlotBackedOff = true;
+                        }
                         if (roGuardFaultedOnThisPage || ps.roGuardEpoch == 0ull) {
                             ps.SetWasMutated(true);
                         }
@@ -1450,7 +1452,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         }
                     }
                     if (rgSt.backedOff) {
-                        roSlotBackedOff = true;
+                        if (!rgSt.backoffCooldownElapsed) {
+                            roSlotBackedOff = true;
+                        }
                         if (roGuardFaultedOnThisPage || ps.roGuardEpoch == 0ull) {
                             ps.SetWasMutated(true);
                         }

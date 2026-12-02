@@ -2408,6 +2408,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 UINT64* const completionFenceOut = &completionFence;
                 HRESULT preExecRemoved = S_OK;
                 bool completionAttached = false;
+                UINT64 crossQueueWaitTicks = 0ull;
+                UINT64 slotUploadTicks = 0ull;
                 if (IsDeviceRemovedObserved(&preExecRemoved)) {
                     result = preExecRemoved;
                 } else if (SUCCEEDED(result)) {
@@ -2415,8 +2417,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     auto crossQueueGuard = CrossQueueWriteSerializer::Instance().BeginSubmit(
                         queueDesktopDevice, self, queueType);
                     if (phaseProfileEnabled) {
+                        const UINT64 cqEnd = queryNowTicks();
+                        crossQueueWaitTicks = (cqEnd >= cqStart) ? (cqEnd - cqStart) : 0ull;
                         phase.execCrossQueueWaitTicks.fetch_add(
-                            queryNowTicks() - cqStart, std::memory_order_relaxed);
+                            crossQueueWaitTicks, std::memory_order_relaxed);
                     }
                     // Consume pending changes in queue order. The upload and
                     // pre-snapshot both finish with their buffers in COMMON.
@@ -2431,8 +2435,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             const UINT64 smStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
                             result = slotMemory->PrepareSubmissionUpload(queueType, upload, nullptr, slotRecordings);
                             if (phaseProfileEnabled) {
+                                const UINT64 smEnd = queryNowTicks();
+                                slotUploadTicks = (smEnd >= smStart) ? (smEnd - smStart) : 0ull;
                                 phase.execSlotMemoryUploadTicks.fetch_add(
-                                    queryNowTicks() - smStart, std::memory_order_relaxed);
+                                    slotUploadTicks, std::memory_order_relaxed);
                             }
                             if (result == S_OK) prologues[prologueCount++] = upload.list.Get();
                         }
@@ -2683,7 +2689,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         subTimings.reuseFenceWaitTicks +
                         subTimings.signalTicks +
                         subTimings.timestampPublishTicks +
-                        subTimings.deferredCompletionTicks;
+                        subTimings.deferredCompletionTicks +
+                        crossQueueWaitTicks +
+                        slotUploadTicks;
                     const UINT64 submitResidualTicks =
                         (submitWallTicks > recordedSubTicks) ? (submitWallTicks - recordedSubTicks) : 0ull;
                     // Unknown submission costs (including cross-queue coordination)

@@ -173,6 +173,9 @@ public:
         // page before execution. Invalidated on frame, mapping replacement/
         // removal, or XMem generation changes; unrelated additions are safe.
         std::unordered_map<uint64_t, uint64_t> preparedArenaWindows;
+        // Exact written title addresses already confirmed open in a native title buffer
+        // under the current frame/directoryRevision/mappingGeneration epoch.
+        std::unordered_set<uint64_t> preparedNativeAddresses;
         uint64_t preparedFrame = UINT64_MAX;
         uint64_t preparedDirectoryRevision = UINT64_MAX;
         uint64_t preparedMappingGeneration = UINT64_MAX;
@@ -273,6 +276,10 @@ public:
         uint64_t arenaSubmitRefreshFailures = 0ull;
         uint64_t titleBuffersOpenedForWrite = 0ull; // Cumulative title-buffer opens. Arenas are already writable.
         uint64_t titleBuffersUnregistered = 0ull;
+        uint64_t uploadRecorderPoolHits = 0ull;
+        uint64_t uploadRecorderPoolMisses = 0ull;
+        uint64_t uploadStagingPoolHits = 0ull;
+        uint64_t uploadStagingPoolMisses = 0ull;
     };
 
     ScarlettTranslatedPageDirectory() noexcept;
@@ -291,7 +298,6 @@ public:
     void Shutdown() noexcept;
 
     void SetRuntimeWiringReady(bool ready) noexcept;
-    [[nodiscard]] bool IsRuntimeWiringReady() const noexcept;
     [[nodiscard]] bool IsInitialized() const noexcept;
     [[nodiscard]] bool CanEnableSlotMemoryPsoCreation() const noexcept;
 
@@ -356,7 +362,6 @@ public:
         const std::unordered_set<uint64_t>& pages, ArenaReadbackBatch& batch) noexcept;
     HRESULT PublishArenaReadback(const PlacedBufferReadback& record) noexcept;
     void InvalidateSubmissionSync() noexcept;
-    UINT64 TrimTransferPools(UINT64 targetStagingBytes = 0ull, size_t maxIdleRecorders = 4u) noexcept;
 
     // Explicit recording helper for standalone diagnostics only.
     HRESULT RecordSync(
@@ -368,8 +373,6 @@ public:
     HRESULT RecordFaultReadbackAndClear(
         ID3D12GraphicsCommandList* cmdList,
         D3D12_RESOURCE_STATES* inoutFaultState = nullptr) noexcept;
-
-    uint32_t DrainFaultPages(std::vector<uint64_t>& outPages, uint32_t maxPages = 0u) noexcept;
 
     [[nodiscard]] translated_shader_cache::TranslatedPageDirectoryBinding BuildBindingForHeap(
         ID3D12DescriptorHeap* visibleHeap) noexcept;

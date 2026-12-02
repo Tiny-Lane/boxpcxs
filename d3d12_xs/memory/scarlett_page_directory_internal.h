@@ -94,6 +94,7 @@ struct RoGuardArmResult {
     uint64_t primaryPage = 0ull;
     uint64_t peerPage = 0ull;
     uint64_t epoch = 0ull;
+    uint64_t allocationBase = 0ull;
     uint32_t pfnSlot = ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
     uint64_t armUs = 0ull;
 };
@@ -135,10 +136,12 @@ struct PageSampleJob {
     uint64_t readOnlyGuardPrimaryPage = 0ull;
     uint64_t readOnlyGuardEpoch = 0ull;
     uint64_t readOnlyGuardRetryAfterMs = 0ull;
+    uint64_t readOnlyGuardAllocationBase = 0ull;
     uint32_t readOnlyGuardPfnSlot = ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
     unsigned int diagnosticStage = 0u;
     int8_t identityKind = 0;
     uint8_t readOnlyGuardArmFailures = 0u;
+    uint8_t journalFailCount = 0u;
     bool watchJournalAdvance = false;
     bool readOnlyGuardTracked = false;
     bool neverUploaded = true;
@@ -304,10 +307,13 @@ struct ScarlettTranslatedPageDirectory::Impl {
         uint64_t readOnlyGuardPrimaryPage = 0ull;
         uint64_t readOnlyGuardPeerPage = 0ull;
         uint64_t readOnlyGuardEpoch = 0ull;
+        uint64_t readOnlyGuardAllocationBase = 0ull;
         uint32_t readOnlyGuardPfnSlot = ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
         int8_t identityKind = 0;
         uint8_t readOnlyGuardArmFailures = 0u;
+        uint8_t journalFailCount = 0u;
         uint64_t readOnlyGuardRetryAfterMs = 0ull;
+        uint64_t lastSubmitSeq = 0ull;
         size_t sweepIndex = 0u;
         size_t dirtyIndex = SIZE_MAX;
         page_dir_detail::ArenaPageOwnership ownership =
@@ -613,7 +619,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
 
     // Pooled command allocators/lists and staging buffers for upload & readback
     // prologues/epilogues, gated by ResourcePoolLeaseToken + keepAlive retirement.
-    pool_core::CommandRecorderPool transferRecorderPool{16u};
+    pool_core::CommandRecorderPool transferRecorderPool{32u};
     pool_core::PooledBufferRecycler uploadStagingPool{
         pool_core::PooledBufferRecycler::Config{
             D3D12_HEAP_TYPE_UPLOAD,
@@ -621,11 +627,11 @@ struct ScarlettTranslatedPageDirectory::Impl {
             D3D12_RESOURCE_FLAG_NONE,
             true,
             pool_core::PoolBudgetPolicy{
-                24u,
-                32ull * 1024ull * 1024ull,
+                32u,
                 16ull * 1024ull * 1024ull,
+                8ull * 1024ull * 1024ull,
                 64ull * 1024ull,
-                2u,
+                4u,
                 pool_core::PoolBudgetKind::Staging,
             },
         }};
@@ -636,11 +642,11 @@ struct ScarlettTranslatedPageDirectory::Impl {
             D3D12_RESOURCE_FLAG_NONE,
             false,
             pool_core::PoolBudgetPolicy{
-                16u,
-                32ull * 1024ull * 1024ull,
-                16ull * 1024ull * 1024ull,
+                8u,
+                8ull * 1024ull * 1024ull,
+                8ull * 1024ull * 1024ull,
                 64ull * 1024ull,
-                2u,
+                4u,
                 pool_core::PoolBudgetKind::Staging,
             },
         }};
@@ -652,6 +658,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
     ScarlettFaultBacklog faultBacklog;
     uint64_t currentFrame = UINT64_MAX;
     uint64_t evictionExhaustedFrame = UINT64_MAX;
+    uint64_t submitSequence = 0ull;
 
     // --- Telemetry ---
     uint64_t faultsDrained = 0ull;

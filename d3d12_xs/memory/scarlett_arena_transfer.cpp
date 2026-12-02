@@ -399,17 +399,12 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
         return E_NOT_VALID_STATE;
     }
 
-    uint32_t submissionRoArmBudget = 256u;
-    const RecordingReferences* const singleRecording =
-        (!referencedArenaPages && recordings.size() == 1u) ? recordings.front() : nullptr;
-    std::unordered_set<uint64_t> combinedPages;
+    uint32_t submissionRoArmBudget = 512u;
+    bool hasExplicitReferenceSet = (referencedArenaPages != nullptr);
 
     // Phase 1: Revalidate late packed BLAS sources outside the lock and map
     // newly arrived pages before refreshing all pending + referenced pages.
     if (!recordings.empty()) {
-        if (!singleRecording && referencedArenaPages) {
-            combinedPages = *referencedArenaPages;
-        }
         struct PackedCandidate {
             RecordingReferences* refs = nullptr;
             uint64_t address = 0ull;
@@ -420,6 +415,7 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
             if (!refs) {
                 continue;
             }
+            hasExplicitReferenceSet = true;
             for (const auto& candidate : refs->packedSourceCandidates) {
                 const uint64_t address = candidate.first;
                 const uint64_t page = address >> kPageShift;
@@ -461,39 +457,31 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
             if (!refs) {
                 continue;
             }
-            if (!singleRecording) {
-                for (const auto& [page, lease] : refs->pages) {
-                    combinedPages.insert(page);
-                }
-            }
             for (auto* heap : refs->heaps) {
                 if (!BuildBindingForHeapLocked(heap).ready) {
                     return E_NOT_VALID_STATE;
                 }
             }
         }
-        if (!singleRecording) {
-            referencedArenaPages = &combinedPages;
-        }
     }
 
-    const auto isRequired = [&](uint64_t page) noexcept -> bool {
-        if (singleRecording) {
-            return singleRecording->pages.contains(page);
-        }
-        return !referencedArenaPages || referencedArenaPages->contains(page);
-    };
-
     // Phase 2: Build out-of-lock sample jobs for all pending dirty pages and
-    // referenced clean pages, skipping clean RO-guarded fast-gen pages in-lock.
+    // referenced clean pages, deduplicating across multiple recordings in O(1)
+    // via monotonic submitSequence without heap-allocating temporary sets.
     std::vector<PageSampleJob> workList;
-    workList.reserve(dirtyArenaPages.size() +
-        (singleRecording ? singleRecording->pages.size()
-                         : (referencedArenaPages ? referencedArenaPages->size() : 0u)));
+    size_t reserveCount = dirtyArenaPages.size() +
+        (referencedArenaPages ? referencedArenaPages->size() : 0u);
+    for (auto* refs : recordings) {
+        if (refs) {
+            reserveCount += refs->pages.size();
+        }
+    }
+    workList.reserve(reserveCount);
 
     auto& readOnlyPageGuard = ScarlettReadOnlyPageGuard::SharedInstance();
     const uint64_t curXmemGen = mapped_identity::MappingGeneration();
     const uint64_t nowMs = GetTickCount64();
+    const uint64_t curSubmitSeq = ++submitSequence;
 
     const auto enqueuePage = [&](uint64_t page, HeldArenaPage& held, bool required,
                                  unsigned int diagnosticStage) {
@@ -522,31 +510,47 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
             page, held, currentFrame, /*submissionInitialRefresh=*/true, required, diagnosticStage));
     };
 
-    for (const uint64_t page : dirtyArenaPages) {
+    // Enqueue explicit required referenced pages first (O(1) dedup across
+    // multiple recordings + referencedArenaPages via held.lastSubmitSeq).
+    auto enqueueRequiredRef = [&](uint64_t page) -> bool {
         const auto it = heldArenaPages.find(page);
-        if (it != heldArenaPages.end() && it->second.IsDirtyForGpuUpload()) {
-            enqueuePage(page, it->second, isRequired(page), 1u);
+        if (it == heldArenaPages.end()) {
+            return false;
+        }
+        HeldArenaPage& held = it->second;
+        if (held.lastSubmitSeq == curSubmitSeq) {
+            return true;
+        }
+        held.lastSubmitSeq = curSubmitSeq;
+        enqueuePage(page, held, /*required=*/true, held.IsDirtyForGpuUpload() ? 1u : 2u);
+        return true;
+    };
+    for (auto* refs : recordings) {
+        if (!refs) {
+            continue;
+        }
+        for (const auto& [page, lease] : refs->pages) {
+            if (!enqueueRequiredRef(page)) {
+                return E_NOT_VALID_STATE;
+            }
         }
     }
-    if (singleRecording) {
-        for (const auto& [page, lease] : singleRecording->pages) {
-            const auto it = heldArenaPages.find(page);
-            if (it == heldArenaPages.end()) {
+    if (referencedArenaPages) {
+        for (const uint64_t page : *referencedArenaPages) {
+            if (!enqueueRequiredRef(page)) {
                 return E_NOT_VALID_STATE;
-            }
-            if (!it->second.IsDirtyForGpuUpload()) {
-                enqueuePage(page, it->second, true, 2u);
             }
         }
-    } else if (referencedArenaPages) {
-        for (const uint64_t page : *referencedArenaPages) {
-            const auto it = heldArenaPages.find(page);
-            if (it == heldArenaPages.end()) {
-                return E_NOT_VALID_STATE;
-            }
-            if (!it->second.IsDirtyForGpuUpload()) {
-                enqueuePage(page, it->second, true, 2u);
-            }
+    }
+    // Enqueue any remaining pending dirty arena pages not already visited above.
+    const bool dirtyPagesAreRequired = !hasExplicitReferenceSet;
+    for (const uint64_t page : dirtyArenaPages) {
+        const auto it = heldArenaPages.find(page);
+        if (it != heldArenaPages.end() &&
+            it->second.lastSubmitSeq != curSubmitSeq &&
+            it->second.IsDirtyForGpuUpload()) {
+            it->second.lastSubmitSeq = curSubmitSeq;
+            enqueuePage(page, it->second, dirtyPagesAreRequired, 1u);
         }
     }
 
@@ -913,6 +917,7 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PublishArenaReadbackImpl(
         // Publication disarms RO-guard on the destination range; reflect that
         // in held metadata and advance OCC sequence so concurrent readers resync.
         held.readOnlyGuardTracked = false;
+        held.readOnlyGuardAllocationBase = 0ull;
         ++held.sampleCommitSeq;
     }
     return hr;
@@ -1044,20 +1049,6 @@ HRESULT ScarlettTranslatedPageDirectory::RecordFaultReadbackAndClear(
         *inoutFaultState = D3D12_RESOURCE_STATE_COMMON;
     }
     return S_OK;
-}
-
-UINT64 ScarlettTranslatedPageDirectory::TrimTransferPools(
-    UINT64 targetStagingBytes,
-    size_t maxIdleRecorders) noexcept
-{
-    if (!impl_) {
-        return 0ull;
-    }
-    const UINT64 halfTarget = targetStagingBytes / 2ull;
-    const UINT64 freedUpload = impl_->uploadStagingPool.TrimToBytes(halfTarget);
-    const UINT64 freedReadback = impl_->readbackSlabPool.TrimToBytes(targetStagingBytes - halfTarget);
-    static_cast<void>(impl_->transferRecorderPool.TrimIdle(maxIdleRecorders));
-    return freedUpload + freedReadback;
 }
 
 } // namespace pc_compat

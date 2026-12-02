@@ -832,7 +832,11 @@ public:
         }
 
         try {
-            std::lock_guard<std::mutex> lock(mutex_);
+            AcquireSRWLockExclusive(&lock_);
+            struct UnlockGuard {
+                SRWLOCK* l;
+                ~UnlockGuard() noexcept { ReleaseSRWLockExclusive(l); }
+            } guard{&lock_};
             const auto key = std::make_pair(begin, rangeBytes);
             const auto existing = entries_.find(key);
             if (existing != entries_.end()) {
@@ -857,7 +861,11 @@ public:
             return false;
         }
         const UINT64 end = address + bytes;
-        std::lock_guard<std::mutex> lock(mutex_);
+        AcquireSRWLockShared(&lock_);
+        struct SharedGuard {
+            SRWLOCK* l;
+            ~SharedGuard() noexcept { ReleaseSRWLockShared(l); }
+        } guard{&lock_};
         if (mergedCoverage_.empty()) {
             return false;
         }
@@ -876,7 +884,11 @@ public:
         if (!address) {
             return false;
         }
-        std::lock_guard<std::mutex> lock(mutex_);
+        AcquireSRWLockShared(&lock_);
+        struct SharedGuard {
+            SRWLOCK* l;
+            ~SharedGuard() noexcept { ReleaseSRWLockShared(l); }
+        } guard{&lock_};
         if (mergedCoverage_.empty()) {
             return false;
         }
@@ -894,16 +906,21 @@ public:
 
     [[nodiscard]] Stats SnapshotStats() const noexcept
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        AcquireSRWLockShared(&lock_);
+        struct SharedGuard {
+            SRWLOCK* l;
+            ~SharedGuard() noexcept { ReleaseSRWLockShared(l); }
+        } guard{&lock_};
         return stats_;
     }
 
     void Clear() noexcept
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        AcquireSRWLockExclusive(&lock_);
         entries_.clear();
         mergedCoverage_.clear();
         stats_ = {};
+        ReleaseSRWLockExclusive(&lock_);
     }
 
 private:
@@ -933,7 +950,7 @@ private:
         mergedCoverage_.emplace(begin, end);
     }
 
-    mutable std::mutex mutex_;
+    mutable SRWLOCK lock_ = SRWLOCK_INIT;
     std::map<std::pair<UINT64, UINT64>, Entry> entries_;
     std::map<UINT64, UINT64> mergedCoverage_;
     Stats stats_{};

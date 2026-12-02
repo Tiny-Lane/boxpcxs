@@ -663,7 +663,10 @@ public:
                     ++evictions_;
                     continue;
                 }
-                if (!candLease && e.deviceKey == device && e.type == type && e.lease->IsIdle()) {
+                if (!candLease && e.deviceKey == device && e.type == type &&
+                    e.lease->IsIdle() &&
+                    IsComExclusivelyOwned(e.allocator.Get()) &&
+                    IsComExclusivelyOwned(e.list.Get())) {
                     e.lastUsedSeq = ++useSeq_;
                     e.lease->ClearFence();
                     e.lease->MarkClosed(false);
@@ -749,6 +752,8 @@ public:
                     UINT64 oldestSeq = UINT64_MAX;
                     for (size_t i = 0u; i < entries_.size(); ++i) {
                         if (entries_[i].lease && entries_[i].lease->IsIdle() &&
+                            IsComExclusivelyOwned(entries_[i].allocator.Get()) &&
+                            IsComExclusivelyOwned(entries_[i].list.Get()) &&
                             entries_[i].lastUsedSeq < oldestSeq) {
                             oldestSeq = entries_[i].lastUsedSeq;
                             victimIdx = i;
@@ -787,7 +792,9 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             size_t idleCount = 0u;
             for (const auto& e : entries_) {
-                if (e.lease && e.lease->IsIdle()) {
+                if (e.lease && e.lease->IsIdle() &&
+                    IsComExclusivelyOwned(e.allocator.Get()) &&
+                    IsComExclusivelyOwned(e.list.Get())) {
                     ++idleCount;
                 }
             }
@@ -796,6 +803,8 @@ public:
                 UINT64 oldestSeq = UINT64_MAX;
                 for (size_t i = 0u; i < entries_.size(); ++i) {
                     if (entries_[i].lease && entries_[i].lease->IsIdle() &&
+                        IsComExclusivelyOwned(entries_[i].allocator.Get()) &&
+                        IsComExclusivelyOwned(entries_[i].list.Get()) &&
                         entries_[i].lastUsedSeq < oldestSeq) {
                         oldestSeq = entries_[i].lastUsedSeq;
                         victimIdx = i;

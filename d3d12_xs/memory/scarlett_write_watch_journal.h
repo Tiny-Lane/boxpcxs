@@ -131,11 +131,13 @@ public:
     static constexpr uint32_t kUnknownPfnSlot = 0x1FFFFFu;
     static constexpr uint32_t kMaxFaultsBeforeBackoff = 2u;
     static constexpr uint64_t kReArmCooldownMs = 2000ull;
+    static constexpr uint64_t kBackedOffReArmCooldownMs = 15000ull;
 
     struct PageGuardState {
         bool armed = false;
         bool faulted = false;
         bool backedOff = false;
+        bool backoffCooldownElapsed = false;
         uint32_t faultCount = 0u;
         uint32_t pfnSlot = kUnknownPfnSlot;
         uint64_t epoch = 0ull;
@@ -160,6 +162,20 @@ public:
         uint32_t expectedPfnSlot,
         uint64_t expectedEpoch) const noexcept;
 
+    // Queries the AllocationBase of a 64 KiB MEM_PRIVATE MEM_COMMIT PAGE_READWRITE
+    // page (0 if not private/writable/64K-covered). Used for kind==0 RO-guard safety.
+    [[nodiscard]] static uint64_t QueryPrivateWritableAllocationBase(
+        uint64_t primaryPage) noexcept;
+
+    // Validates a kind==0 private RO-guarded page by checking the lock-free slot
+    // epoch AND verifying via VirtualQuery that the page is still MEM_PRIVATE,
+    // MEM_COMMIT, PAGE_READONLY, and under the exact same AllocationBase (immune
+    // to external VirtualFree/VirtualAlloc or VirtualProtect A-B-A reuse).
+    [[nodiscard]] bool IsPrivatePageStillClean(
+        uint64_t primaryPage,
+        uint64_t expectedAllocationBase,
+        uint64_t expectedEpoch) const noexcept;
+
     // Lock-free, zero-syscall snapshot of the guard slot state for primaryPage
     // (used to detect CPU write faults / backoff transitions without acquiring arm locks).
     [[nodiscard]] PageGuardState QueryPageState(uint64_t primaryPage) const noexcept;
@@ -167,9 +183,6 @@ public:
     // Disarms any armed PAGE_READONLY pages overlapping [titleOrCpuVa, titleOrCpuVa + sizeBytes)
     // (including Pool A / Pool B peer aliases) and restores PAGE_READWRITE.
     void DisarmRange(uint64_t titleOrCpuVa, uint64_t sizeBytes) noexcept;
-
-    // Restores PAGE_READWRITE on all armed slots and resets counters (for unit tests).
-    void DisarmAllForTesting() noexcept;
 
     [[nodiscard]] uint64_t FaultCount() const noexcept;
 

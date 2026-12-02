@@ -748,12 +748,16 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
                 }
                 const uint64_t peerMeta = newPeerSlot->meta.load(std::memory_order_acquire);
                 if (RoState(peerMeta) == kRoStateBackedOff && RoPfn(peerMeta) == maskedPfn) {
-                    DisarmSinglePageLocked(table, primaryPage, true);
-                    if (existingPeer != 0ull && existingPeer != peerPage) {
-                        DisarmSinglePageLocked(table, existingPeer, true);
+                    const uint64_t peerLast = newPeerSlot->lastFaultTick.load(std::memory_order_relaxed);
+                    const uint64_t nowTick = GetTickCount64();
+                    if (nowTick >= peerLast && (nowTick - peerLast) < kBackedOffReArmCooldownMs) {
+                        DisarmSinglePageLocked(table, primaryPage, true);
+                        if (existingPeer != 0ull && existingPeer != peerPage) {
+                            DisarmSinglePageLocked(table, existingPeer, true);
+                        }
+                        releaseLocks();
+                        return false;
                     }
-                    releaseLocks();
-                    return false;
                 }
                 if (RoState(peerMeta) == kRoStateArmed) {
                     DisarmSinglePageLocked(table, peerPage, true);
@@ -800,8 +804,16 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
             return true;
         }
         if (curState == kRoStateBackedOff) {
-            releaseLocks();
-            return false;
+            const uint64_t lastTick = primarySlot->lastFaultTick.load(std::memory_order_relaxed);
+            const uint64_t nowTick = GetTickCount64();
+            if (nowTick >= lastTick && (nowTick - lastTick) < kBackedOffReArmCooldownMs) {
+                releaseLocks();
+                return false;
+            }
+            // Cooldown elapsed: allow a single probe re-arm so pages that went
+            // cold after loading recover RO-guard coverage, while hot pages
+            // immediately re-enter backoff on 1 fault.
+            carryFaults = kMaxFaultsBeforeBackoff - 1u;
         }
         if (curState == kRoStateFaulted) {
             const uint64_t lastTick = primarySlot->lastFaultTick.load(std::memory_order_relaxed);
@@ -842,8 +854,12 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
         }
         const uint64_t peerMeta = peerSlot->meta.load(std::memory_order_acquire);
         if (RoState(peerMeta) == kRoStateBackedOff && RoPfn(peerMeta) == maskedPfn) {
-            releaseLocks();
-            return false;
+            const uint64_t peerLast = peerSlot->lastFaultTick.load(std::memory_order_relaxed);
+            const uint64_t nowTick = GetTickCount64();
+            if (nowTick >= peerLast && (nowTick - peerLast) < kBackedOffReArmCooldownMs) {
+                releaseLocks();
+                return false;
+            }
         }
         if (RoState(peerMeta) == kRoStateArmed) {
             DisarmSinglePageLocked(table, peerPage, true);
@@ -960,6 +976,59 @@ bool ScarlettReadOnlyPageGuard::IsPageStillClean(
            RoEpoch(meta) == (expectedEpoch & kRoEpochMask);
 }
 
+uint64_t ScarlettReadOnlyPageGuard::QueryPrivateWritableAllocationBase(
+    uint64_t primaryPage) noexcept {
+    if (primaryPage < 0x10000ull || (primaryPage & (kPageBytes - 1u)) != 0ull) {
+        return 0ull;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<const void*>(static_cast<uintptr_t>(primaryPage)),
+                     &mbi, sizeof(mbi)) == 0u) {
+        return 0ull;
+    }
+    if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE ||
+        (mbi.Protect & PAGE_GUARD) != 0u || (mbi.Protect & 0xFFu) != PAGE_READWRITE) {
+        return 0ull;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    const uintptr_t addr = static_cast<uintptr_t>(primaryPage);
+    if (addr < base || mbi.RegionSize < kPageBytes ||
+        (addr - base) > (mbi.RegionSize - kPageBytes)) {
+        return 0ull;
+    }
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mbi.AllocationBase));
+}
+
+bool ScarlettReadOnlyPageGuard::IsPrivatePageStillClean(
+    uint64_t primaryPage,
+    uint64_t expectedAllocationBase,
+    uint64_t expectedEpoch) const noexcept {
+    if (primaryPage < 0x10000ull || expectedAllocationBase == 0ull || expectedEpoch == 0ull) {
+        return false;
+    }
+    if (!IsPageStillClean(primaryPage, kUnknownPfnSlot, expectedEpoch)) {
+        return false;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<const void*>(static_cast<uintptr_t>(primaryPage)),
+                     &mbi, sizeof(mbi)) == 0u) {
+        return false;
+    }
+    if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE ||
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mbi.AllocationBase)) != expectedAllocationBase ||
+        (mbi.Protect & PAGE_GUARD) != 0u || (mbi.Protect & 0xFFu) != PAGE_READONLY) {
+        return false;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    const uintptr_t addr = static_cast<uintptr_t>(primaryPage);
+    if (addr < base || mbi.RegionSize < kPageBytes ||
+        (addr - base) > (mbi.RegionSize - kPageBytes)) {
+        return false;
+    }
+    // Re-check lock-free epoch after VirtualQuery to close any concurrent VEH race.
+    return IsPageStillClean(primaryPage, kUnknownPfnSlot, expectedEpoch);
+}
+
 ScarlettReadOnlyPageGuard::PageGuardState ScarlettReadOnlyPageGuard::QueryPageState(
     uint64_t primaryPage) const noexcept {
     PageGuardState out{};
@@ -979,6 +1048,12 @@ ScarlettReadOnlyPageGuard::PageGuardState ScarlettReadOnlyPageGuard::QueryPageSt
     out.armed = (state == kRoStateArmed);
     out.faulted = (state == kRoStateFaulted);
     out.backedOff = (state == kRoStateBackedOff);
+    if (out.backedOff) {
+        const uint64_t lastTick = slot->lastFaultTick.load(std::memory_order_relaxed);
+        const uint64_t nowTick = GetTickCount64();
+        out.backoffCooldownElapsed =
+            (nowTick >= lastTick && (nowTick - lastTick) >= kBackedOffReArmCooldownMs);
+    }
     out.faultCount = RoFaults(meta);
     out.pfnSlot = RoPfn(meta);
     out.epoch = RoEpoch(meta);
@@ -1065,32 +1140,6 @@ void ScarlettReadOnlyPageGuard::DisarmRange(uint64_t titleOrCpuVa, uint64_t size
         }
         page += kPageBytes;
     }
-}
-
-void ScarlettReadOnlyPageGuard::DisarmAllForTesting() noexcept {
-    Slot* table = slots_.load(std::memory_order_acquire);
-    if (table) {
-        for (auto& lock : armLocks_) {
-            AcquireSRWLockExclusive(&lock);
-        }
-        for (size_t i = 0u; i < kTotalSlots; ++i) {
-            Slot& s = table[i];
-            const uint64_t page = s.pageAddr.load(std::memory_order_acquire);
-            const uint64_t meta = s.meta.load(std::memory_order_acquire);
-            if (page >= 0x10000ull && RoState(meta) == kRoStateArmed) {
-                RestorePageReadWriteIfReadOnly(page);
-            }
-            s.meta.store(kRoStateEmpty, std::memory_order_release);
-            s.peerPageAddr.store(0ull, std::memory_order_relaxed);
-            s.lastFaultTick.store(0ull, std::memory_order_relaxed);
-            s.pageAddr.store(0ull, std::memory_order_release);
-        }
-        for (size_t i = kArmLockStripes; i > 0u; --i) {
-            ReleaseSRWLockExclusive(&armLocks_[i - 1u]);
-        }
-    }
-    faultCount_.store(0ull, std::memory_order_relaxed);
-    armedCount_.store(0ull, std::memory_order_relaxed);
 }
 
 uint64_t ScarlettReadOnlyPageGuard::FaultCount() const noexcept {

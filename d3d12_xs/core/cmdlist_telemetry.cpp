@@ -783,7 +783,7 @@ private:
                     "[pc_compat][arena_refresh_telemetry] initialSnapshots=%llu initialRead4k=%llu existingRead4k=%llu readCalls=%llu submitInitial=%llu submitExisting=%llu "
                     "journal(ok=%llu fail=%llu clean=%llu) submitJournal(ok=%llu fail=%llu clean=%llu) "
                     "guard(clean=%llu fastGen=%llu arm=%llu nonStream=%llu preArm=%llu fail=%llu) "
-                    "recordingWindows(hit=%llu pagesAvoided=%llu) retrySuppressed=%llu submitRetrySuppressed=%llu coalescedReads=%llu us(lock=%llu id=%llu arm=%llu read=%llu evict=%llu sync=%llu)\n",
+                    "recordingWindows(hit=%llu pagesAvoided=%llu lockFree=%llu) pools(rec=%llu/%llu stg=%llu/%llu) retrySuppressed=%llu submitRetrySuppressed=%llu coalescedReads=%llu us(lock=%llu id=%llu arm=%llu read=%llu evict=%llu sync=%llu)\n",
                     static_cast<unsigned long long>(sm.arenaInitialSnapshotPages),
                     static_cast<unsigned long long>(sm.arenaRefreshInitialPiecesRead),
                     static_cast<unsigned long long>(sm.arenaRefreshPiecesRead - sm.arenaRefreshInitialPiecesRead),
@@ -804,6 +804,11 @@ private:
                     static_cast<unsigned long long>(sm.arenaGuardArmFailures),
                     static_cast<unsigned long long>(sm.arenaRecordingWindowHits),
                     static_cast<unsigned long long>(sm.arenaRecordingWindowPagesAvoided),
+                    static_cast<unsigned long long>(sm.arenaLockFreeWindowHits),
+                    static_cast<unsigned long long>(sm.uploadRecorderPoolHits),
+                    static_cast<unsigned long long>(sm.uploadRecorderPoolMisses),
+                    static_cast<unsigned long long>(sm.uploadStagingPoolHits),
+                    static_cast<unsigned long long>(sm.uploadStagingPoolMisses),
                     static_cast<unsigned long long>(sm.arenaJournalRetrySuppressed),
                     static_cast<unsigned long long>(sm.arenaSubmitJournalRetrySuppressed),
                     static_cast<unsigned long long>(sm.arenaReadCallsCoalesced),
