@@ -528,29 +528,35 @@ bool FinishUavShadowPostSyncForDraw(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     bool recorded,
     TranslatedResolvers& resolvers) noexcept;
-bool ResolveTableEx(
-    void* context,
-    const pc_compat::translated_gfx::GraphicsTableResolveRequest& request,
-    pc_compat::translated_gfx::ResolvedGraphicsTable& out) noexcept;
-bool ResolveRootIndexedTable(
-    void* context,
-    const pc_compat::translated_gfx::RootIndexedTableRequest& req,
-    pc_compat::translated_gfx::ResolvedRootIndexedTable& out) noexcept;
-pc_compat::translated_shader_cache::TranslatedPageDirectoryBinding PrepareGraphicsPageDirectory(
-    ScarlettCommandList& list, ID3D12DescriptorHeap* heap,
-    const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan) noexcept;
-bool ResolveRootVa(
-    void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type,
-    scarlett_compute::ResolvedRootGpuVa& out) noexcept;
-bool MakeBoundedRootView(
-    void* context, ID3D12DescriptorHeap* heap,
-    D3D12_ROOT_PARAMETER_TYPE type,
-    const scarlett_compute::ResolvedRootGpuVa& root,
-    bool allowUnalignedBias,
-    D3D12_GPU_DESCRIPTOR_HANDLE& out) noexcept;
-void RefreshGraphicsBindlessHeapBuffers(void* context, ID3D12DescriptorHeap* viewHeap) noexcept;
-bool ResolveGraphicsTableViewTitleVa(
-    void* context, uint8_t tableSlot, uint32_t dwordOffset, uint64_t& outTitleVa) noexcept;
+enum class PreparedDrawContextStatus : uint8_t {
+    Ok,
+    StrideInvalid,
+    MeshListUnavailable,
+    RetentionFailed,
+};
+struct RetainedDrawBindingsMark {
+    size_t heapsBefore = 0u;
+    size_t leasesBefore = 0u;
+};
+PreparedDrawContextStatus PrepareTranslatedDrawContextAndRetain(
+    ScarlettCommandList& list,
+    TranslatedResolvers& resolvers,
+    const TranslatedGraphicsReadyState& ready,
+    const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan,
+    ID3D12PipelineState* targetPso,
+    ID3D12RootSignature* targetRoot,
+    ID3D12DescriptorHeap* boundViewHeap,
+    ID3D12DescriptorHeap* boundSamplerHeap,
+    ID3D12DescriptorHeap* fallbackSamplerHeap,
+    bool rectListExpandedByGs,
+    pc_compat::translated_gfx::TranslatedDrawContext& outCtx,
+    RetainedDrawBindingsMark& outMark,
+    ID3D12GraphicsCommandList6** outMeshList6 = nullptr) noexcept;
+void CommitTranslatedGraphicsDrawSuccess(
+    ScarlettCommandList& list,
+    TranslatedResolvers& resolvers,
+    ID3D12RootSignature* targetRoot,
+    bool isMesh) noexcept;
 bool StageTranslatedIndexBuffer(
     ScarlettCommandList& list,
     D3D12_INDEX_BUFFER_VIEW& outIbView,
@@ -582,10 +588,6 @@ DemandedGraphicsPipeline ResolveDemandedGraphicsPipeline(
 const char* PrepareTranslatedGraphicsHeaps(
     ScarlettCommandList& list, ID3D12DescriptorHeap*& viewHeap,
     ID3D12DescriptorHeap*& samplerHeap, ID3D12DescriptorHeap*& fallbackSamplerHeap) noexcept;
-bool RetainTranslatedGraphicsBindings(
-    ScarlettCommandList& list, const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan,
-    ID3D12Resource* strideBuffer, ID3D12DescriptorHeap* viewHeap,
-    ID3D12DescriptorHeap* samplerHeap, ID3D12DescriptorHeap* fallbackSamplerHeap) noexcept;
 bool PrepareTranslatedGraphicsState(
     const ScarlettCommandList& list,
     const TranslatedGraphicsCommand& command,

@@ -1484,7 +1484,7 @@ inline void PrepareDesktopResourceDescAndClear(
         !(pDesc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
         !(pDesc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
         (pDesc->Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0 &&
-        !pc_compat::view_reconcile_detail::IsBlockCompressedDxgiFormat(translatedResFmt);
+        !pc_compat::IsBlockCompressedDxgiFormat(translatedResFmt);
     if (hasScarlettFormat || hasScarlettLayout || hasExtraFlags ||
         hasInvalid3dDs || hasInvalidDenySrv || hasStrippableDepthDenySrv ||
         hasPromotableDepthFmt || hasPromotableColorRtUavFmt || wantsImplicitColorUav) {
@@ -1511,7 +1511,7 @@ inline void PrepareDesktopResourceDescAndClear(
                 outDescStorage.SampleDesc.Count <= 1u &&
                 !(outDescStorage.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
                 !(outDescStorage.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
-                !pc_compat::view_reconcile_detail::IsBlockCompressedDxgiFormat(outDescStorage.Format)) {
+                !pc_compat::IsBlockCompressedDxgiFormat(outDescStorage.Format)) {
                 const DXGI_FORMAT uavQueryFmt = pc_compat::ResolveScarlettQueryFormat(
                     outDescStorage.Format, /*forDepthStencil=*/false, /*forUav=*/true);
                 D3D12_FEATURE_DATA_FORMAT_SUPPORT uavSupport{};

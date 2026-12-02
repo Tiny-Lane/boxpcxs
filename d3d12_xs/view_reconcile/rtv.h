@@ -98,7 +98,7 @@ inline const D3D12_RENDER_TARGET_VIEW_DESC* ReconcileDesktopRtvDesc(
         }
         bool boundsClamped = false;
         if (outDesc.ViewDimension == D3D12_RTV_DIMENSION_BUFFER) {
-            const UINT elemBytes = TypedFormatElementBytes(outDesc.Format);
+            const UINT elemBytes = GetUncompressedDxgiFormatBytes(outDesc.Format);
             boundsClamped = ClampBufferRange(
                 resDesc.Width, elemBytes, outDesc.Buffer.FirstElement, outDesc.Buffer.NumElements);
         }
@@ -123,12 +123,12 @@ inline const D3D12_RENDER_TARGET_VIEW_DESC* ReconcileDesktopRtvDesc(
         if (reqFmt != DXGI_FORMAT_UNKNOWN &&
             !IsTypelessDxgiFormat(reqFmt) &&
             !IsDepthStencilDxgiFormat(reqFmt) &&
-            GetTypelessFamily(reqFmt) == resFmt) {
+            GetDxgiTypelessFamily(reqFmt) == resFmt) {
             resolvedFmt = reqFmt;
         } else if (origTranslated != DXGI_FORMAT_UNKNOWN &&
                    !IsTypelessDxgiFormat(origTranslated) &&
                    !IsDepthStencilDxgiFormat(origTranslated) &&
-                   GetTypelessFamily(origTranslated) == resFmt) {
+                   GetDxgiTypelessFamily(origTranslated) == resFmt) {
             resolvedFmt = origTranslated;
         } else {
             // Concrete _SRGB resources promoted to _TYPELESS carry originalScarlettFormat
@@ -147,8 +147,8 @@ inline const D3D12_RENDER_TARGET_VIEW_DESC* ReconcileDesktopRtvDesc(
             resolvedFmt = resFmt;
         } else if (!IsDepthStencilDxgiFormat(resFmt)) {
             resolvedFmt = resFmt;
-            const DXGI_FORMAT resFamily = GetTypelessFamily(resFmt);
-            if (resFamily != DXGI_FORMAT_UNKNOWN && GetTypelessFamily(reqFmt) == resFamily) {
+            const DXGI_FORMAT resFamily = GetDxgiTypelessFamily(resFmt);
+            if (resFamily != DXGI_FORMAT_UNKNOWN && GetDxgiTypelessFamily(reqFmt) == resFamily) {
                 diag.requiresTypelessResource = true;
             }
         } else {

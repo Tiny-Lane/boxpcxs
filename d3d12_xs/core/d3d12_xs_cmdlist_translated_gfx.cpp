@@ -2490,6 +2490,98 @@ bool RetainTranslatedGraphicsBindings(
     return true;
 }
 
+// Shared Draw Context setup, stride validation, and transactional binding retention
+// for both Direct Draw and ExecuteIndirect translated graphics paths.
+PreparedDrawContextStatus PrepareTranslatedDrawContextAndRetain(
+    ScarlettCommandList& list,
+    TranslatedResolvers& resolvers,
+    const TranslatedGraphicsReadyState& ready,
+    const cache::TranslatedGraphicsPlan& plan,
+    ID3D12PipelineState* targetPso,
+    ID3D12RootSignature* targetRoot,
+    ID3D12DescriptorHeap* boundViewHeap,
+    ID3D12DescriptorHeap* boundSamplerHeap,
+    ID3D12DescriptorHeap* fallbackSamplerHeap,
+    bool rectListExpandedByGs,
+    gfx::TranslatedDrawContext& outCtx,
+    RetainedDrawBindingsMark& outMark,
+    ID3D12GraphicsCommandList6** outMeshList6) noexcept
+{
+    resolvers.boundViewHeap = boundViewHeap;
+    outCtx = {};
+    outCtx.cmdList = list.desktop.Get();
+    outCtx.desktopPso = targetPso;
+    outCtx.translatedRoot = targetRoot;
+    outCtx.plan = &plan;
+    outCtx.constants = &list.stagedGraphicsRootConstants;
+    outCtx.tables = list.translatedGraphicsTables;
+    outCtx.resolveTableEx = ResolveTableEx;
+    outCtx.tableContext = &resolvers;
+    outCtx.resolveRootIndexedTable = ResolveRootIndexedTable;
+    outCtx.rootIndexedTableContext = &resolvers;
+    outCtx.rootDescriptors = list.translatedGraphicsRootDescriptors;
+    outCtx.resolveRootVa = ResolveRootVa;
+    outCtx.makeBoundedRootViewEx = &MakeBoundedRootView;
+    outCtx.rootVaContext = &resolvers;
+    outCtx.resolveTableViewTitleVa = &ResolveGraphicsTableViewTitleVa;
+    outCtx.tableViewVaContext = &list;
+    outCtx.refreshBindlessHeapBuffers = &RefreshGraphicsBindlessHeapBuffers;
+    outCtx.bindlessHeapContext = &resolvers;
+    outCtx.viewHeap = boundViewHeap;
+    outCtx.samplerHeap = boundSamplerHeap;
+    outCtx.fallbackSamplerHeap = fallbackSamplerHeap;
+    // The publisher has certified the complete shader-accessible range.
+    outCtx.heapContentsReady = true;
+    outCtx.rawViewsBase = ready.rawViewsBase;
+    outCtx.topology = ready.topology;
+    outCtx.firstVertexBufferSlot = ready.firstVertexBufferSlot;
+    outCtx.vertexBuffers = ready.vertexBuffers;
+    outCtx.indexBuffer = ready.indexBuffer;
+    outCtx.allowZeroDefaultConstants = true;
+    outCtx.rectListExpandedByGs = rectListExpandedByGs;
+    outCtx.bvhEmpty =
+        !(list.bvhRaytracingActive && list.translatedPageDirectory &&
+          list.translatedPageDirectory->HasCompletedBvhBuild());
+    if (plan.memory.Required()) {
+        outCtx.pageDirectory = PrepareGraphicsPageDirectory(list, boundViewHeap, plan);
+    }
+    if (ready.strideBuffer &&
+        !ValidateStrideBufferCached(list, ready.strideBuffer, outCtx.strideBufferVa, outCtx.strideBufferBytes)) {
+        return PreparedDrawContextStatus::StrideInvalid;
+    }
+    if (outMeshList6 && FAILED(list.desktop->QueryInterface(IID_PPV_ARGS(outMeshList6)))) {
+        return PreparedDrawContextStatus::MeshListUnavailable;
+    }
+    list.PrepareDynamicTableLeases();
+    const size_t retainedBefore = list.transferResources.size();
+    outMark.heapsBefore = list.boundDescriptorHeaps.size();
+    outMark.leasesBefore = list.dynamicTableLeases.size();
+    if (!RetainTranslatedGraphicsBindings(list, plan, ready.strideBuffer,
+                                          boundViewHeap, boundSamplerHeap, fallbackSamplerHeap)) {
+        list.transferResources.resize(retainedBefore);
+        list.boundDescriptorHeaps.resize(outMark.heapsBefore);
+        list.dynamicTableLeases.resize(outMark.leasesBefore);
+        return PreparedDrawContextStatus::RetentionFailed;
+    }
+    return PreparedDrawContextStatus::Ok;
+}
+
+void CommitTranslatedGraphicsDrawSuccess(
+    ScarlettCommandList& list,
+    TranslatedResolvers& resolvers,
+    ID3D12RootSignature* targetRoot,
+    bool isMesh) noexcept
+{
+    CommitResolvedTableLeasesToCache(list, resolvers);
+    // The bridge binds the registered root with translated arguments. Keep
+    // legacy title-root updates from writing directly into that layout.
+    list.activeDesktopGraphicsRoot = targetRoot;
+    list.desktopGraphicsRootClobbered = true;
+    GetTranslatedGfxBindFilterCache().MarkStreakCommitted(list, targetRoot);
+    list.computeRecording.InvalidateDesktopPipeline();
+    RecordTranslatedFrameDrawCounters(list, isMesh);
+}
+
 bool PrepareTranslatedGraphicsState(
     const ScarlettCommandList& list,
     const TranslatedGraphicsCommand& command,
@@ -2877,66 +2969,23 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         nullptr,
         plan
     };
-    resolvers.boundViewHeap = boundViewHeap;
     gfx::TranslatedDrawContext ctx{};
-    ctx.cmdList = desktop.Get();
-    ctx.desktopPso = targetPso;
-    ctx.translatedRoot = targetRoot;
-    ctx.plan = &plan;
-    ctx.constants = &stagedGraphicsRootConstants;
-    ctx.tables = translatedGraphicsTables;
-    ctx.resolveTableEx = ResolveTableEx;
-    ctx.tableContext = &resolvers;
-    ctx.resolveRootIndexedTable = ResolveRootIndexedTable;
-    ctx.rootIndexedTableContext = &resolvers;
-    ctx.rootDescriptors = translatedGraphicsRootDescriptors;
-    ctx.resolveRootVa = ResolveRootVa;
-    ctx.makeBoundedRootViewEx = &MakeBoundedRootView;
-    ctx.rootVaContext = &resolvers;
-    ctx.resolveTableViewTitleVa = &ResolveGraphicsTableViewTitleVa;
-    ctx.tableViewVaContext = this;
-    ctx.refreshBindlessHeapBuffers = &RefreshGraphicsBindlessHeapBuffers;
-    ctx.bindlessHeapContext = &resolvers;
-    ctx.viewHeap = boundViewHeap;
-    ctx.samplerHeap = boundSamplerHeap;
-    ctx.fallbackSamplerHeap = fallbackSamplerHeap;
-    // The publisher has certified the complete shader-accessible range.
-    ctx.heapContentsReady = true;
-    ctx.rawViewsBase = ready.rawViewsBase;
-    ctx.topology = ready.topology;
-    ctx.firstVertexBufferSlot = ready.firstVertexBufferSlot;
-    ctx.vertexBuffers = ready.vertexBuffers;
-    ctx.indexBuffer = ready.indexBuffer;
-    ctx.allowZeroDefaultConstants = true;
-    ctx.rectListExpandedByGs = gpuRectList;
-    ctx.bvhEmpty =
-        !(bvhRaytracingActive && translatedPageDirectory &&
-          translatedPageDirectory->HasCompletedBvhBuild());
-    if (plan.memory.Required()) {
-        ctx.pageDirectory = PrepareGraphicsPageDirectory(*this, boundViewHeap, plan);
-    }
-    if (ready.strideBuffer) {
-        constexpr UINT64 strideBytes = UINT64{gfx::kStrideDwords} * sizeof(UINT);
-        if (!ValidateStrideBufferCached(*this, ready.strideBuffer, ctx.strideBufferVa, ctx.strideBufferBytes)) {
-            return skip(TraceKind::Strides, SkipBucket::Strides, "skip=published-stride-buffer-invalid",
-                        ctx.strideBufferBytes, strideBytes);
-        }
-    }
-
+    RetainedDrawBindingsMark retainMark{};
     ComPtr<ID3D12GraphicsCommandList6> list6;
-    if (mesh && FAILED(desktop.As(&list6))) {
+    const PreparedDrawContextStatus prepStatus = PrepareTranslatedDrawContextAndRetain(
+        *this, resolvers, ready, plan, targetPso, targetRoot,
+        boundViewHeap, boundSamplerHeap, fallbackSamplerHeap, gpuRectList,
+        ctx, retainMark, mesh ? list6.GetAddressOf() : nullptr);
+    if (prepStatus == PreparedDrawContextStatus::StrideInvalid) {
+        constexpr UINT64 strideBytes = UINT64{gfx::kStrideDwords} * sizeof(UINT);
+        return skip(TraceKind::Strides, SkipBucket::Strides, "skip=published-stride-buffer-invalid",
+                    ctx.strideBufferBytes, strideBytes);
+    }
+    if (prepStatus == PreparedDrawContextStatus::MeshListUnavailable) {
         return skip(TraceKind::Recording, SkipBucket::Recording, "skip=desktop-mesh-command-list-unavailable",
                     0ull, 0ull, /*poisonList=*/true);
     }
-    PrepareDynamicTableLeases();
-    const size_t retainedBefore = transferResources.size();
-    const size_t heapsBefore = boundDescriptorHeaps.size();
-    const size_t leasesBefore = dynamicTableLeases.size();
-    if (!RetainTranslatedGraphicsBindings(*this, plan, ready.strideBuffer,
-                                          boundViewHeap, boundSamplerHeap, fallbackSamplerHeap)) {
-        transferResources.resize(retainedBefore);
-        boundDescriptorHeaps.resize(heapsBefore);
-        dynamicTableLeases.resize(leasesBefore);
+    if (prepStatus == PreparedDrawContextStatus::RetentionFailed) {
         return skip(TraceKind::Lifetime, SkipBucket::Lifetime, "skip=resource-retention-failed");
     }
 
@@ -2989,8 +3038,8 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         // Return deferred RT/DS states to COMMON on recording failure.
         RestoreTextureStates();
         GetTranslatedGfxBindFilterCache().InvalidateStreak(this);
-        boundDescriptorHeaps.resize(heapsBefore);
-        dynamicTableLeases.resize(leasesBefore);
+        boundDescriptorHeaps.resize(retainMark.heapsBefore);
+        dynamicTableLeases.resize(retainMark.leasesBefore);
         TraceResult(*this, command, TraceKind::Bridge, reason ? reason : "skip=bridge-rejected",
                     resolvers.lastTitleHandle, resolvers.lastTitleVa);
         // Drop only this single draw on transient descriptor/VA rejection so the
@@ -2998,15 +3047,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         return true;
     }
 
-    CommitResolvedTableLeasesToCache(*this, resolvers);
-
-    // The bridge binds the registered root with translated arguments. Keep
-    // legacy title-root updates from writing directly into that layout.
-    activeDesktopGraphicsRoot = targetRoot;
-    desktopGraphicsRootClobbered = true;
-    GetTranslatedGfxBindFilterCache().MarkStreakCommitted(*this, targetRoot);
-    computeRecording.InvalidateDesktopPipeline();
-    RecordTranslatedFrameDrawCounters(*this, mesh);
+    CommitTranslatedGraphicsDrawSuccess(*this, resolvers, targetRoot, mesh);
     if (TraceTranslatedGfxDrawsEnabled()) {
         static std::atomic<UINT64> s_recordedDrawTraceCount{0ull};
         if (s_recordedDrawTraceCount.load(std::memory_order_relaxed) < 16ull) {

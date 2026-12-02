@@ -139,6 +139,160 @@ inline bool ClampBufferRange(UINT64 bufferBytes, UINT elemBytes,
     return changed;
 }
 
+inline UINT MakeRawBufferNumElements(UINT64 spanBytes) noexcept
+{
+    const UINT64 rawDwords = spanBytes / 4ull;
+    return (rawDwords <= static_cast<UINT64>(UINT_MAX))
+        ? static_cast<UINT>(rawDwords)
+        : UINT_MAX;
+}
+
+// Shared RAW/Structured/Typed buffer byte-range and 16-byte raw-start alignment calculation
+// used by SRV and UAV structured-to-raw conversion, raw range queries, and raw-twin synthesis.
+inline bool TryComputeRawBufferViewRange(
+    DXGI_FORMAT format,
+    UINT64 firstElement,
+    UINT numElements,
+    UINT structureByteStride,
+    bool isRaw,
+    bool allowTypedAndUnalignedSpan,
+    UINT64& outStartBytes,
+    UINT64& outSpanBytes,
+    bool& outNeedsOffsetZeroShadow) noexcept
+{
+    outStartBytes = 0ull;
+    outSpanBytes = 0ull;
+    outNeedsOffsetZeroShadow = false;
+    if (numElements == 0u) {
+        return false;
+    }
+    UINT64 elemBytes = 0ull;
+    if (isRaw) {
+        elemBytes = 4ull;
+    } else if (format == DXGI_FORMAT_UNKNOWN && structureByteStride != 0u) {
+        elemBytes = static_cast<UINT64>(structureByteStride);
+    } else if (allowTypedAndUnalignedSpan &&
+               format != DXGI_FORMAT_UNKNOWN && structureByteStride == 0u) {
+        elemBytes = static_cast<UINT64>(GetUncompressedDxgiFormatBytes(format));
+    } else {
+        return false;
+    }
+    if (elemBytes == 0ull || firstElement > UINT64_MAX / elemBytes ||
+        static_cast<UINT64>(numElements) > UINT64_MAX / elemBytes) {
+        return false;
+    }
+    const UINT64 startBytes = firstElement * elemBytes;
+    const UINT64 spanBytes = static_cast<UINT64>(numElements) * elemBytes;
+    if (spanBytes == 0ull) {
+        return false;
+    }
+    UINT64 rawDwords = 0ull;
+    if (allowTypedAndUnalignedSpan) {
+        if (spanBytes > UINT64_MAX - 3ull) {
+            return false;
+        }
+        rawDwords = (spanBytes + 3ull) / 4ull;
+    } else {
+        if ((spanBytes & 3ull) != 0ull) {
+            return false;
+        }
+        rawDwords = spanBytes / 4ull;
+    }
+    if (rawDwords == 0ull || rawDwords > static_cast<UINT64>(UINT_MAX)) {
+        return false;
+    }
+    outStartBytes = startBytes;
+    outSpanBytes = spanBytes;
+    outNeedsOffsetZeroShadow =
+        ((startBytes & 15ull) != 0ull) ||
+        (allowTypedAndUnalignedSpan && (spanBytes & 3ull) != 0ull);
+    return true;
+}
+
+struct StridedTypedBufferResult {
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    UINT64 firstElement = 0ull;
+    UINT numElements = 0u;
+    bool useRaw = false;
+    bool boundsClamped = false;
+    bool rawSpanEmpty = false;
+};
+
+// Resolves Xbox D3D12XBOX_BUFFER_*_FLAG_STRIDED_TYPED range and alignment into either
+// a contiguous typed Desktop view or an aligned R32_TYPELESS RAW fallback view.
+inline StridedTypedBufferResult ResolveStridedTypedBufferRange(
+    DXGI_FORMAT typedFmt,
+    UINT elemBytes,
+    UINT64 firstElement,
+    UINT byteOffset32,
+    UINT requestedStride,
+    const D3D12_RESOURCE_DESC* bufferResDesc,
+    UINT64 rawStartAlignMask) noexcept
+{
+    StridedTypedBufferResult res{};
+    const UINT strideBytes = (requestedStride != 0u) ? requestedStride : elemBytes;
+    const UINT64 byteOffset = static_cast<UINT64>(byteOffset32);
+    bool overflow = (firstElement > UINT64_MAX / static_cast<UINT64>(strideBytes));
+    UINT64 startBytes = 0ull;
+    if (!overflow) {
+        const UINT64 elemOff = firstElement * static_cast<UINT64>(strideBytes);
+        if (elemOff > UINT64_MAX - byteOffset) {
+            overflow = true;
+        } else {
+            startBytes = elemOff + byteOffset;
+        }
+    }
+    if (!bufferResDesc) {
+        if (overflow) {
+            startBytes = 0ull;
+        }
+        res.boundsClamped = true;
+        if (strideBytes == elemBytes && (startBytes % static_cast<UINT64>(elemBytes)) == 0ull) {
+            res.format = typedFmt;
+            res.firstElement = startBytes / static_cast<UINT64>(elemBytes);
+            res.numElements = 1u;
+            res.useRaw = false;
+        } else {
+            res.format = DXGI_FORMAT_R32_TYPELESS;
+            res.firstElement = (startBytes & ~rawStartAlignMask) / 4ull;
+            res.numElements = 1u;
+            res.useRaw = true;
+        }
+        return res;
+    }
+    if (overflow || startBytes >= bufferResDesc->Width) {
+        startBytes = 0ull;
+        res.boundsClamped = true;
+    }
+    const UINT64 tailBytes = bufferResDesc->Width - startBytes;
+    if (strideBytes == elemBytes &&
+        (startBytes % static_cast<UINT64>(elemBytes)) == 0ull &&
+        tailBytes >= static_cast<UINT64>(elemBytes)) {
+        const UINT64 elemCount = (std::min)(
+            tailBytes / static_cast<UINT64>(elemBytes),
+            static_cast<UINT64>(UINT_MAX));
+        res.format = typedFmt;
+        res.firstElement = startBytes / static_cast<UINT64>(elemBytes);
+        res.numElements = static_cast<UINT>(elemCount);
+        res.useRaw = false;
+    } else {
+        if ((startBytes & rawStartAlignMask) != 0ull) {
+            startBytes &= ~rawStartAlignMask;
+            res.boundsClamped = true;
+        }
+        const UINT64 rawSpanBytes = (bufferResDesc->Width - startBytes) & ~3ull;
+        const UINT64 rawElems = (std::min)(
+            rawSpanBytes / 4ull,
+            static_cast<UINT64>(UINT_MAX));
+        res.format = DXGI_FORMAT_R32_TYPELESS;
+        res.firstElement = startBytes / 4ull;
+        res.numElements = static_cast<UINT>((std::max)(rawElems, 1ull));
+        res.useRaw = true;
+        res.rawSpanEmpty = (rawElems == 0ull);
+    }
+    return res;
+}
+
 inline void SynthesizeRtvDesc(const D3D12_RESOURCE_DESC& resDesc, DXGI_FORMAT format,
                               D3D12_RENDER_TARGET_VIEW_DESC& outDesc) noexcept
 {

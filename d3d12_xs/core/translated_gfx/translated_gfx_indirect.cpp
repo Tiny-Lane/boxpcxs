@@ -1517,58 +1517,12 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         nullptr,
         plan
     };
-    resolvers.boundViewHeap = boundViewHeap;
     gfx::TranslatedDrawContext ctx{};
-    ctx.cmdList = desktop.Get();
-    ctx.desktopPso = targetPso;
-    ctx.translatedRoot = targetRoot;
-    ctx.plan = &plan;
-    ctx.constants = &stagedGraphicsRootConstants;
-    ctx.tables = translatedGraphicsTables;
-    ctx.resolveTableEx = ResolveTableEx;
-    ctx.tableContext = &resolvers;
-    ctx.resolveRootIndexedTable = ResolveRootIndexedTable;
-    ctx.rootIndexedTableContext = &resolvers;
-    ctx.rootDescriptors = translatedGraphicsRootDescriptors;
-    ctx.resolveRootVa = ResolveRootVa;
-    ctx.makeBoundedRootViewEx = &MakeBoundedRootView;
-    ctx.rootVaContext = &resolvers;
-    ctx.resolveTableViewTitleVa = &ResolveGraphicsTableViewTitleVa;
-    ctx.tableViewVaContext = this;
-    ctx.refreshBindlessHeapBuffers = &RefreshGraphicsBindlessHeapBuffers;
-    ctx.bindlessHeapContext = &resolvers;
-    ctx.viewHeap = boundViewHeap;
-    ctx.samplerHeap = boundSamplerHeap;
-    ctx.fallbackSamplerHeap = fallbackSamplerHeap;
-    ctx.heapContentsReady = true;
-    ctx.rawViewsBase = ready.rawViewsBase;
-    ctx.topology = ready.topology;
-    ctx.firstVertexBufferSlot = ready.firstVertexBufferSlot;
-    ctx.vertexBuffers = ready.vertexBuffers;
-    ctx.indexBuffer = ready.indexBuffer;
-    ctx.allowZeroDefaultConstants = true;
-    ctx.rectListExpandedByGs = gpuRectList;
-    ctx.bvhEmpty =
-        !(bvhRaytracingActive && translatedPageDirectory &&
-          translatedPageDirectory->HasCompletedBvhBuild());
-    if (plan.memory.Required()) {
-        ctx.pageDirectory = PrepareGraphicsPageDirectory(*this, boundViewHeap, plan);
-    }
-    if (ready.strideBuffer) {
-        if (!ValidateStrideBufferCached(*this, ready.strideBuffer, ctx.strideBufferVa, ctx.strideBufferBytes)) {
-            return skipIndirect(IndirectSkipBucket::GfxState);
-        }
-    }
-
-    PrepareDynamicTableLeases();
-    const size_t retainedBefore = transferResources.size();
-    const size_t heapsBefore = boundDescriptorHeaps.size();
-    const size_t leasesBefore = dynamicTableLeases.size();
-    if (!RetainTranslatedGraphicsBindings(*this, plan, ready.strideBuffer,
-                                          boundViewHeap, boundSamplerHeap, fallbackSamplerHeap)) {
-        transferResources.resize(retainedBefore);
-        boundDescriptorHeaps.resize(heapsBefore);
-        dynamicTableLeases.resize(leasesBefore);
+    RetainedDrawBindingsMark retainMark{};
+    if (PrepareTranslatedDrawContextAndRetain(
+            *this, resolvers, ready, plan, targetPso, targetRoot,
+            boundViewHeap, boundSamplerHeap, fallbackSamplerHeap, gpuRectList,
+            ctx, retainMark) != PreparedDrawContextStatus::Ok) {
         return skipIndirect(IndirectSkipBucket::GfxState);
     }
 
@@ -1641,8 +1595,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 GetTranslatedGfxBindFilterCache().InvalidateStreak(this);
                 // Keep transferResources intact because ClampIndirectChunk already recorded GPU work referencing them.
                 if (chunkRecordBase == 0ull) {
-                    boundDescriptorHeaps.resize(heapsBefore);
-                    dynamicTableLeases.resize(leasesBefore);
+                    boundDescriptorHeaps.resize(retainMark.heapsBefore);
+                    dynamicTableLeases.resize(retainMark.leasesBefore);
                 }
                 TraceResult(*this, synthCmd, TraceKind::Bridge, reason ? reason : "skip=indirect-bridge-rejected",
                             resolvers.lastTitleHandle, resolvers.lastTitleVa);
@@ -1669,13 +1623,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         return skipIndirect(gfxFailBucket);
     }
 
-    CommitResolvedTableLeasesToCache(*this, resolvers);
-
-    activeDesktopGraphicsRoot = targetRoot;
-    desktopGraphicsRootClobbered = true;
-    GetTranslatedGfxBindFilterCache().MarkStreakCommitted(*this, targetRoot);
-    computeRecording.InvalidateDesktopPipeline();
-    RecordTranslatedFrameDrawCounters(*this, isMesh);
+    CommitTranslatedGraphicsDrawSuccess(*this, resolvers, targetRoot, isMesh);
     if (isMesh) {
         g_translatedIndirectCounters.execDispatchMesh.fetch_add(1ull, std::memory_order_relaxed);
     } else if (isIndexed) {

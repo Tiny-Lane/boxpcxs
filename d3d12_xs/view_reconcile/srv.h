@@ -14,32 +14,23 @@ namespace pc_compat {
 // calling this helper so GPU stride tables keep the original element stride.
 inline bool TryConvertStructuredBufferSrvToRaw(D3D12_SHADER_RESOURCE_VIEW_DESC& desc) noexcept
 {
-    if (desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
+    if (desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER ||
+        (desc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u) {
         return false;
     }
-    if ((desc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u) {
-        return false;
-    }
-    if (desc.Format != DXGI_FORMAT_UNKNOWN || desc.Buffer.StructureByteStride == 0u ||
-        desc.Buffer.NumElements == 0u) {
-        return false;
-    }
-    const UINT64 stride = static_cast<UINT64>(desc.Buffer.StructureByteStride);
-    if (desc.Buffer.FirstElement > UINT64_MAX / stride) {
-        return false;
-    }
-    const UINT64 startBytes = desc.Buffer.FirstElement * stride;
-    const UINT64 spanBytes = static_cast<UINT64>(desc.Buffer.NumElements) * stride;
-    if ((startBytes & 15ull) != 0ull || (spanBytes & 3ull) != 0ull || spanBytes == 0ull) {
-        return false;
-    }
-    const UINT64 rawNumElements = spanBytes / 4ull;
-    if (rawNumElements == 0ull || rawNumElements > static_cast<UINT64>(UINT_MAX)) {
+    UINT64 startBytes = 0ull;
+    UINT64 spanBytes = 0ull;
+    bool needsShadow = false;
+    if (!view_reconcile_detail::TryComputeRawBufferViewRange(
+            desc.Format, desc.Buffer.FirstElement, desc.Buffer.NumElements,
+            desc.Buffer.StructureByteStride, /*isRaw=*/false, /*allowTypedAndUnalignedSpan=*/false,
+            startBytes, spanBytes, needsShadow) ||
+        needsShadow) {
         return false;
     }
     desc.Format = DXGI_FORMAT_R32_TYPELESS;
     desc.Buffer.FirstElement = startBytes / 4ull;
-    desc.Buffer.NumElements = static_cast<UINT>(rawNumElements);
+    desc.Buffer.NumElements = static_cast<UINT>(spanBytes / 4ull);
     desc.Buffer.StructureByteStride = 0u;
     desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
     return true;
@@ -54,37 +45,18 @@ inline bool TryComputeRawBufferSrvRange(
     UINT64& outSpanBytes,
     bool& outNeedsOffsetZeroShadow) noexcept
 {
-    outStartBytes = 0ull;
-    outSpanBytes = 0ull;
-    outNeedsOffsetZeroShadow = false;
-    if (desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER || desc.Buffer.NumElements == 0u) {
+    if (desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
+        outStartBytes = 0ull;
+        outSpanBytes = 0ull;
+        outNeedsOffsetZeroShadow = false;
         return false;
     }
-    const bool isRaw = (desc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u;
-    UINT64 elemBytes = 0ull;
-    if (isRaw) {
-        elemBytes = 4ull;
-    } else if (desc.Format == DXGI_FORMAT_UNKNOWN && desc.Buffer.StructureByteStride != 0u) {
-        elemBytes = static_cast<UINT64>(desc.Buffer.StructureByteStride);
-    } else {
-        return false;
-    }
-    if (desc.Buffer.FirstElement > UINT64_MAX / elemBytes) {
-        return false;
-    }
-    const UINT64 startBytes = desc.Buffer.FirstElement * elemBytes;
-    const UINT64 spanBytes = static_cast<UINT64>(desc.Buffer.NumElements) * elemBytes;
-    if (spanBytes == 0ull || (spanBytes & 3ull) != 0ull) {
-        return false;
-    }
-    const UINT64 rawDwords = spanBytes / 4ull;
-    if (rawDwords == 0ull || rawDwords > static_cast<UINT64>(UINT_MAX)) {
-        return false;
-    }
-    outStartBytes = startBytes;
-    outSpanBytes = spanBytes;
-    outNeedsOffsetZeroShadow = ((startBytes & 15ull) != 0ull);
-    return true;
+    return view_reconcile_detail::TryComputeRawBufferViewRange(
+        desc.Format, desc.Buffer.FirstElement, desc.Buffer.NumElements,
+        desc.Buffer.StructureByteStride,
+        (desc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u,
+        /*allowTypedAndUnalignedSpan=*/false,
+        outStartBytes, outSpanBytes, outNeedsOffsetZeroShadow);
 }
 
 inline D3D12_SHADER_RESOURCE_VIEW_DESC MakeOffsetZeroRawSrvDesc(
@@ -94,12 +66,9 @@ inline D3D12_SHADER_RESOURCE_VIEW_DESC MakeOffsetZeroRawSrvDesc(
     D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
     desc.Format = DXGI_FORMAT_R32_TYPELESS;
     desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-    desc.Shader4ComponentMapping = view_reconcile_detail::SanitizeShader4ComponentMapping(componentMapping);
+    desc.Shader4ComponentMapping = SanitizeShader4ComponentMapping(componentMapping);
     desc.Buffer.FirstElement = 0ull;
-    const UINT64 rawDwords = spanBytes / 4ull;
-    desc.Buffer.NumElements = (rawDwords <= static_cast<UINT64>(UINT_MAX))
-        ? static_cast<UINT>(rawDwords)
-        : UINT_MAX;
+    desc.Buffer.NumElements = view_reconcile_detail::MakeRawBufferNumElements(spanBytes);
     desc.Buffer.StructureByteStride = 0u;
     desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
     return desc;
@@ -111,7 +80,7 @@ inline D3D12_SHADER_RESOURCE_VIEW_DESC MakeNullRawBufferSrvDesc(
     D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
     desc.Format = DXGI_FORMAT_R32_TYPELESS;
     desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-    desc.Shader4ComponentMapping = view_reconcile_detail::SanitizeShader4ComponentMapping(componentMapping);
+    desc.Shader4ComponentMapping = SanitizeShader4ComponentMapping(componentMapping);
     desc.Buffer.FirstElement = 0ull;
     desc.Buffer.NumElements = 1u;
     desc.Buffer.StructureByteStride = 0u;
@@ -127,40 +96,18 @@ inline bool TryComputeRawTwinBufferSrvRange(
     UINT64& outSpanBytes,
     bool& outNeedsOffsetZeroShadow) noexcept
 {
-    outStartBytes = 0ull;
-    outSpanBytes = 0ull;
-    outNeedsOffsetZeroShadow = false;
-    if (desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER || desc.Buffer.NumElements == 0u) {
+    if (desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
+        outStartBytes = 0ull;
+        outSpanBytes = 0ull;
+        outNeedsOffsetZeroShadow = false;
         return false;
     }
-    const bool isRaw = (desc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u;
-    UINT64 elemBytes = 0ull;
-    if (isRaw) {
-        elemBytes = 4ull;
-    } else if (desc.Format == DXGI_FORMAT_UNKNOWN && desc.Buffer.StructureByteStride != 0u) {
-        elemBytes = static_cast<UINT64>(desc.Buffer.StructureByteStride);
-    } else if (desc.Format != DXGI_FORMAT_UNKNOWN && desc.Buffer.StructureByteStride == 0u) {
-        elemBytes = static_cast<UINT64>(view_reconcile_detail::TypedFormatElementBytes(desc.Format));
-    } else {
-        return false;
-    }
-    if (elemBytes == 0ull || desc.Buffer.FirstElement > UINT64_MAX / elemBytes ||
-        static_cast<UINT64>(desc.Buffer.NumElements) > UINT64_MAX / elemBytes) {
-        return false;
-    }
-    const UINT64 startBytes = desc.Buffer.FirstElement * elemBytes;
-    const UINT64 spanBytes = static_cast<UINT64>(desc.Buffer.NumElements) * elemBytes;
-    if (spanBytes == 0ull || spanBytes > UINT64_MAX - 3ull) {
-        return false;
-    }
-    const UINT64 rawDwords = (spanBytes + 3ull) / 4ull;
-    if (rawDwords == 0ull || rawDwords > static_cast<UINT64>(UINT_MAX)) {
-        return false;
-    }
-    outStartBytes = startBytes;
-    outSpanBytes = spanBytes;
-    outNeedsOffsetZeroShadow = ((startBytes & 15ull) != 0ull) || ((spanBytes & 3ull) != 0ull);
-    return true;
+    return view_reconcile_detail::TryComputeRawBufferViewRange(
+        desc.Format, desc.Buffer.FirstElement, desc.Buffer.NumElements,
+        desc.Buffer.StructureByteStride,
+        (desc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u,
+        /*allowTypedAndUnalignedSpan=*/true,
+        outStartBytes, outSpanBytes, outNeedsOffsetZeroShadow);
 }
 
 inline bool TryBuildRawTwinBufferSrvDesc(
@@ -274,7 +221,7 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
                         typedFmt = concrete;
                     }
                 }
-                const UINT elemBytes = TypedFormatElementBytes(typedFmt);
+                const UINT elemBytes = GetUncompressedDxgiFormatBytes(typedFmt);
                 if (typedFmt == DXGI_FORMAT_UNKNOWN || elemBytes == 0u) {
                     outDesc.Format = typedFmt;
                     outDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
@@ -283,80 +230,23 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
                     diag.unsupportedOnDevice = true;
                     return finish(&outDesc);
                 }
-                const UINT strideBytes = (outDesc.Buffer.StructureByteStride != 0u)
-                    ? outDesc.Buffer.StructureByteStride
-                    : elemBytes;
-                const UINT64 byteOffset = static_cast<UINT64>(outDesc.Buffer.NumElements);
-                bool overflow = (outDesc.Buffer.FirstElement > UINT64_MAX / static_cast<UINT64>(strideBytes));
-                UINT64 startBytes = 0ull;
-                if (!overflow) {
-                    const UINT64 elemOff = outDesc.Buffer.FirstElement * static_cast<UINT64>(strideBytes);
-                    if (elemOff > UINT64_MAX - byteOffset) {
-                        overflow = true;
-                    } else {
-                        startBytes = elemOff + byteOffset;
-                    }
-                }
-                if (!bufferResDesc) {
-                    if (overflow) {
-                        startBytes = 0ull;
-                    }
-                    if (strideBytes == elemBytes && (startBytes % static_cast<UINT64>(elemBytes)) == 0ull) {
-                        outDesc.Format = typedFmt;
-                        outDesc.Buffer.FirstElement = startBytes / static_cast<UINT64>(elemBytes);
-                        outDesc.Buffer.NumElements = 1u;
-                        outDesc.Buffer.StructureByteStride = 0u;
-                        outDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
-                        diag.unsupportedOnDevice = !SupportsShaderResource(device, typedFmt);
-                    } else {
-                        outDesc.Format = DXGI_FORMAT_R32_TYPELESS;
-                        outDesc.Buffer.FirstElement = (startBytes & ~3ull) / 4ull;
-                        outDesc.Buffer.NumElements = 1u;
-                        outDesc.Buffer.StructureByteStride = 0u;
-                        outDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-                    }
-                    diag.resolvedFormat = outDesc.Format;
-                    diag.boundsClamped = true;
-                    diag.modified = true;
-                    return finish(&outDesc);
-                }
-                if (overflow || startBytes >= bufferResDesc->Width) {
-                    startBytes = 0ull;
-                    boundsClamped = true;
-                }
-                const UINT64 tailBytes = bufferResDesc->Width - startBytes;
-                if (strideBytes == elemBytes &&
-                    (startBytes % static_cast<UINT64>(elemBytes)) == 0ull &&
-                    tailBytes >= static_cast<UINT64>(elemBytes)) {
-                    const UINT64 elemCount = (std::min)(
-                        tailBytes / static_cast<UINT64>(elemBytes),
-                        static_cast<UINT64>(UINT_MAX));
-                    outDesc.Format = typedFmt;
-                    outDesc.Buffer.FirstElement = startBytes / static_cast<UINT64>(elemBytes);
-                    outDesc.Buffer.NumElements = static_cast<UINT>(elemCount);
-                    outDesc.Buffer.StructureByteStride = 0u;
-                    outDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+                const auto resolved = ResolveStridedTypedBufferRange(
+                    typedFmt, elemBytes, outDesc.Buffer.FirstElement, outDesc.Buffer.NumElements,
+                    outDesc.Buffer.StructureByteStride, bufferResDesc, /*rawStartAlignMask=*/3ull);
+                outDesc.Format = resolved.format;
+                outDesc.Buffer.FirstElement = resolved.firstElement;
+                outDesc.Buffer.NumElements = resolved.numElements;
+                outDesc.Buffer.StructureByteStride = 0u;
+                outDesc.Buffer.Flags = resolved.useRaw
+                    ? D3D12_BUFFER_SRV_FLAG_RAW
+                    : D3D12_BUFFER_SRV_FLAG_NONE;
+                if (!resolved.useRaw) {
                     diag.unsupportedOnDevice = !SupportsShaderResource(device, typedFmt);
-                } else {
-                    if ((startBytes & 3ull) != 0ull) {
-                        startBytes &= ~3ull;
-                        boundsClamped = true;
-                    }
-                    const UINT64 rawSpanBytes = (bufferResDesc->Width - startBytes) & ~3ull;
-                    const UINT64 rawElems = (std::min)(
-                        rawSpanBytes / 4ull,
-                        static_cast<UINT64>(UINT_MAX));
-                    outDesc.Format = DXGI_FORMAT_R32_TYPELESS;
-                    outDesc.Buffer.FirstElement = startBytes / 4ull;
-                    outDesc.Buffer.NumElements = static_cast<UINT>((std::max)(rawElems, 1ull));
-                    outDesc.Buffer.StructureByteStride = 0u;
-                    outDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-                    if (rawElems == 0ull) {
-                        diag.unsupportedOnDevice = true;
-                    }
+                } else if (resolved.rawSpanEmpty) {
+                    diag.unsupportedOnDevice = true;
                 }
                 diag.resolvedFormat = outDesc.Format;
-                diag.boundsClamped = boundsClamped;
+                diag.boundsClamped = resolved.boundsClamped;
                 diag.modified = true;
                 return finish(&outDesc);
             }
@@ -383,7 +273,7 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
             }
             outDesc.Format = typedFmt;
             if (bufferResDesc) {
-                const UINT elemBytes = TypedFormatElementBytes(outDesc.Format);
+                const UINT elemBytes = GetUncompressedDxgiFormatBytes(outDesc.Format);
                 boundsClamped = ClampBufferRange(
                     bufferResDesc->Width, elemBytes, outDesc.Buffer.FirstElement, outDesc.Buffer.NumElements);
             }
@@ -415,7 +305,7 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
         DXGI_FORMAT translated = TranslateScarlettFormatToDesktop(
             outDesc.Format, ScarlettFormatUse::ShaderResource);
         if (requestedStencilPlane) {
-            const DXGI_FORMAT stencilFmt = MapStencilFormatToTypelessFamily(GetTypelessFamily(translated));
+            const DXGI_FORMAT stencilFmt = MapStencilFormatToTypelessFamily(GetDxgiTypelessFamily(translated));
             if (stencilFmt != DXGI_FORMAT_UNKNOWN) {
                 translated = stencilFmt;
             }
@@ -497,19 +387,19 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
         } else if (reqFmt != DXGI_FORMAT_UNKNOWN &&
             !IsTypelessResourceFormat(reqFmt) &&
             !IsDepthStencilDxgiFormat(reqFmt) &&
-            GetTypelessFamily(reqFmt) == resFmt) {
+            GetDxgiTypelessFamily(reqFmt) == resFmt) {
             resolvedFmt = reqFmt;
         } else if (origTranslated != DXGI_FORMAT_UNKNOWN &&
                    !IsTypelessResourceFormat(origTranslated) &&
                    !IsDepthStencilDxgiFormat(origTranslated) &&
-                   GetTypelessFamily(origTranslated) == resFmt) {
+                   GetDxgiTypelessFamily(origTranslated) == resFmt) {
             resolvedFmt = origTranslated;
         } else {
             resolvedFmt = DefaultSrvFormatForTypeless(resFmt);
         }
     } else {
         if (IsDepthStencilDxgiFormat(resFmt)) {
-            const DXGI_FORMAT resFamily = GetTypelessFamily(resFmt);
+            const DXGI_FORMAT resFamily = GetDxgiTypelessFamily(resFmt);
             const DXGI_FORMAT stencilForRes = MapStencilFormatToTypelessFamily(resFamily);
             if (stencilForRes != DXGI_FORMAT_UNKNOWN &&
                 (IsStencilSrvViewFormat(reqFmt) || requestedStencilPlane || reqFmt == DXGI_FORMAT_R8_UINT)) {
@@ -518,7 +408,7 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
                 !IsTypelessResourceFormat(reqFmt) &&
                 !IsDepthStencilDxgiFormat(reqFmt) &&
                 resFamily != DXGI_FORMAT_UNKNOWN &&
-                GetTypelessFamily(reqFmt) == resFamily) {
+                GetDxgiTypelessFamily(reqFmt) == resFamily) {
                 resolvedFmt = reqFmt;
             } else {
                 resolvedFmt = MapDepthFormatToSrvFormat(resFmt);
@@ -531,8 +421,8 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
             resolvedFmt = resFmt;
         } else {
             resolvedFmt = resFmt;
-            const DXGI_FORMAT resFamily = GetTypelessFamily(resFmt);
-            if (resFamily != DXGI_FORMAT_UNKNOWN && GetTypelessFamily(reqFmt) == resFamily) {
+            const DXGI_FORMAT resFamily = GetDxgiTypelessFamily(resFmt);
+            if (resFamily != DXGI_FORMAT_UNKNOWN && GetDxgiTypelessFamily(reqFmt) == resFamily) {
                 diag.requiresTypelessResource = true;
             }
         }

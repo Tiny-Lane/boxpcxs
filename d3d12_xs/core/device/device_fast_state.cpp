@@ -88,7 +88,7 @@ DeviceFastStateRegistry& GetDeviceFastStateRegistry() noexcept
 }
 
 using pc_compat::view_reconcile_detail::ResolveConcreteViewSliceCount;
-using pc_compat::view_reconcile_detail::IsMultiPlaneDxgiFormat;
+using pc_compat::IsMultiPlaneDxgiFormat;
 
 inline bool TryGetResourceDescWithoutMaterializing(
     const ScarlettDevice* self,

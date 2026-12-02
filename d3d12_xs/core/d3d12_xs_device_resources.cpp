@@ -2214,7 +2214,7 @@ bool DecodePendingRawUavSnapshot(
             if (viewFmt == DXGI_FORMAT_UNKNOWN) {
                 return false;
             }
-            if (pc_compat::view_reconcile_detail::IsTypelessResourceFormat(viewFmt)) {
+            if (pc_compat::IsTypelessResourceFormat(viewFmt)) {
                 viewFmt = pc_compat::view_reconcile_detail::DefaultUavFormatForTypeless(viewFmt);
             }
             bufTypedElemBytes = pc_compat::srv_backing::TypedBufferElementBytes(viewFmt);
@@ -2255,7 +2255,7 @@ bool DecodePendingRawUavSnapshot(
             if (bufNumElements == 0u || rawStride != 0u) {
                 return false;
             }
-            if (pc_compat::view_reconcile_detail::IsTypelessResourceFormat(viewFmt)) {
+            if (pc_compat::IsTypelessResourceFormat(viewFmt)) {
                 viewFmt = pc_compat::view_reconcile_detail::DefaultUavFormatForTypeless(viewFmt);
             }
             bufElemBytes = pc_compat::srv_backing::TypedBufferElementBytes(viewFmt);
@@ -2323,7 +2323,7 @@ bool DecodePendingRawUavSnapshot(
             }
             uavDesc.Buffer = {0ull, (std::max)(1u, bufNumElements), 0u, 0ull, D3D12_BUFFER_UAV_FLAG_NONE};
         } else {
-            if (pc_compat::view_reconcile_detail::IsTypelessResourceFormat(uavDesc.Format)) {
+            if (pc_compat::IsTypelessResourceFormat(uavDesc.Format)) {
                 uavDesc.Format = pc_compat::view_reconcile_detail::DefaultUavFormatForTypeless(uavDesc.Format);
             }
             if (uavDesc.Format == DXGI_FORMAT_UNKNOWN ||
@@ -2942,7 +2942,7 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                native.SampleDesc.Count <= 1u &&
                !(native.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
                !(native.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
-               !pc_compat::view_reconcile_detail::IsBlockCompressedDxgiFormat(native.Format) &&
+               !pc_compat::IsBlockCompressedDxgiFormat(native.Format) &&
                !pc_compat::view_reconcile_detail::IsSrgbDxgiFormat(native.Format)) {
         // Xbox Scarlett allows compute UAV writes directly into color render targets and
         // non-BC textures without an explicit UAV flag. Enabling ALLOW_UNORDERED_ACCESS

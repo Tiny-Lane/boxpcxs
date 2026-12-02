@@ -37,30 +37,6 @@ namespace view_reconcile_detail {
 // D3D12XBOX_BUFFER_UAV_FLAG_STRIDED_TYPED = 0x2.
 inline constexpr UINT kScarlettBufferFlagStridedTyped = 0x2u;
 
-inline constexpr bool IsValidShader4ComponentMapping(UINT mapping) noexcept
-{
-    if ((mapping & ~0x1FFFu) != 0u) {
-        return false;
-    }
-    if ((mapping & D3D12_SHADER_COMPONENT_MAPPING_ALWAYS_SET_BIT_AVOIDING_ZEROMEM_MISTAKES) == 0u) {
-        return false;
-    }
-    for (UINT lane = 0u; lane < 4u; ++lane) {
-        const UINT sel = (mapping >> (lane * 3u)) & 0x7u;
-        if (sel > static_cast<UINT>(D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-inline constexpr UINT SanitizeShader4ComponentMapping(UINT mapping) noexcept
-{
-    return IsValidShader4ComponentMapping(mapping)
-        ? mapping
-        : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-}
-
 inline bool CopyBytesSafeSeh(void* dst, const void* src, SIZE_T bytes) noexcept
 {
     return scarlett_format_policy_detail::CopyBytesSafeSehPolicy(dst, src, bytes);
@@ -140,8 +116,5 @@ inline void ResolveResourceAndOriginalFormat(ID3D12Resource* resource,
 }
 
 } // namespace view_reconcile_detail
-
-using view_reconcile_detail::IsValidShader4ComponentMapping;
-using view_reconcile_detail::SanitizeShader4ComponentMapping;
 
 } // namespace pc_compat

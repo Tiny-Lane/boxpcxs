@@ -256,8 +256,8 @@ bool ScarlettDescriptorBridge::AreCopyCompatibleTextureFormats(DXGI_FORMAT a, DX
     if (a == b && a != DXGI_FORMAT_UNKNOWN) {
         return true;
     }
-    const DXGI_FORMAT fa = view_reconcile_detail::GetTypelessFamily(a);
-    const DXGI_FORMAT fb = view_reconcile_detail::GetTypelessFamily(b);
+    const DXGI_FORMAT fa = GetDxgiTypelessFamily(a);
+    const DXGI_FORMAT fb = GetDxgiTypelessFamily(b);
     return fa != DXGI_FORMAT_UNKNOWN && fa == fb;
 }
 
@@ -675,7 +675,7 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
         const bool floatDepthFootprint = entry.plane == 0u &&
             (srcDesc.Format == DXGI_FORMAT_R32G8X24_TYPELESS ||
              srcDesc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) &&
-            view_reconcile_detail::GetTypelessFamily(shadowDesc.Format) == DXGI_FORMAT_R32_TYPELESS;
+            GetDxgiTypelessFamily(shadowDesc.Format) == DXGI_FORMAT_R32_TYPELESS;
         if (!HasStencilPlaneFormat(srcDesc.Format)) {
             // Single-plane depth textures (D32_FLOAT/R32_TYPELESS, D16_UNORM/R16_TYPELESS)
             // are copy-compatible with their typeless colour twin via CopyTextureRegion below.

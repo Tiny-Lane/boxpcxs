@@ -144,7 +144,7 @@ inline bool TryReinterpretBufferSrvForHalfView(
         const DXGI_FORMAT twin = ResolveHalfViewUnsignedTwinFormat(srcFmt);
         inOutDesc.Format = twin;
         inOutDesc.Shader4ComponentMapping =
-            view_reconcile_detail::SanitizeShader4ComponentMapping(inOutDesc.Shader4ComponentMapping);
+            SanitizeShader4ComponentMapping(inOutDesc.Shader4ComponentMapping);
         info.effectiveFormat = twin;
         info.encodedStride = EncodeHalfViewUnsignedBufferStride(twin);
         info.reinterpreted = true;
