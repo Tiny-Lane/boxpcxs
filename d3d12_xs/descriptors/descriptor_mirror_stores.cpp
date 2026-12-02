@@ -466,12 +466,19 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Lookup(uint32_t recordId, u
     return rec;
 }
 
-bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ForgetResource(ID3D12Resource* resource, bool allowComDeref) noexcept
+bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ForgetResource(
+    ID3D12Resource* resource,
+    bool allowComDeref,
+    bool* outRemovedPendingRaw) noexcept
 {
+    if (outRemovedPendingRaw) {
+        *outRemovedPendingRaw = false;
+    }
     if (!resource) {
         return false;
     }
     bool removedAny = false;
+    bool removedPendingRaw = false;
     ID3D12Resource* const unwrapped =
         allowComDeref ? ScarlettResource::UnwrapIfMaterialized(resource) : nullptr;
     std::shared_ptr<ScarlettResourceLazyHandle> targetLazy;
@@ -540,6 +547,9 @@ bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ForgetResource(ID3D12Resour
                         continue;
                     }
                     const auto& rec = shard.slots[slot];
+                    if (rec->referencedByPendingRaw.load(std::memory_order_acquire)) {
+                        removedPendingRaw = true;
+                    }
                     RemoveRecordFromIndicesLocked(shard, *rec, slot);
                     shard.dedupMap.erase(shard.slotKeys[slot]);
                     dropped[droppedCount++] = std::move(shard.slots[slot]);
@@ -570,6 +580,9 @@ bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ForgetResource(ID3D12Resour
                 break;
             }
         }
+    }
+    if (outRemovedPendingRaw) {
+        *outRemovedPendingRaw = removedPendingRaw;
     }
     return removedAny;
 }
@@ -1744,17 +1757,25 @@ bool ScarlettDescriptorBridge::InternTokenFromPendingResult(const PendingRawMate
     if (!res.ok) {
         return false;
     }
+    const auto markPendingRawRecord = [&](const CpuMirrorToken& tok) noexcept {
+        if (const auto rec = LookupCpuMirrorViewRecord(tok)) {
+            if (!rec->referencedByPendingRaw.load(std::memory_order_relaxed)) {
+                rec->referencedByPendingRaw.store(true, std::memory_order_release);
+            }
+        }
+    };
     if (res.resolvedMirrorToken.magic == kCpuMirrorTokenMagic) {
         outToken = res.resolvedMirrorToken;
+        markPendingRawRecord(outToken);
         return true;
     }
     if (!cpuCopyMirrorEnabled_.load(std::memory_order_acquire)) {
         return false;
     }
+    bool interned = false;
     if (res.isDeferredUmaTex) {
-        return InternDeferredUmaTexMirrorToken(res.deferredUmaTex, outToken);
-    }
-    if (res.isUav) {
+        interned = InternDeferredUmaTexMirrorToken(res.deferredUmaTex, outToken);
+    } else if (res.isUav) {
         const D3D12_UNORDERED_ACCESS_VIEW_DESC* descPtr = res.useDefaultDesc ? nullptr : &res.uavDesc;
         const UINT stride = res.encodedStride ? res.encodedStride : ViewStride(descPtr);
         const UavShadowEntry* shadowPtr = res.uavShadow.shadowResource ? &res.uavShadow : nullptr;
@@ -1773,47 +1794,58 @@ bool ScarlettDescriptorBridge::InternTokenFromPendingResult(const PendingRawMate
                             }
                         }
                     }
-                    return InternLazyUavMirrorToken(
+                    interned = InternLazyUavMirrorToken(
                         sr->GetLazyHandle(), counterHandle, eagerCounter, descPtr, stride, outToken);
+                } else {
+                    ID3D12Resource* nat = sr->NativeResourceIfMaterialized();
+                    interned = InternUavMirrorToken(nat, res.counter.Get(), descPtr, stride, outToken, shadowPtr);
                 }
-                ID3D12Resource* nat = sr->NativeResourceIfMaterialized();
-                return InternUavMirrorToken(nat, res.counter.Get(), descPtr, stride, outToken, shadowPtr);
+            } else {
+                interned = InternUavMirrorToken(res.resource.Get(), res.counter.Get(), descPtr, stride, outToken, shadowPtr);
             }
-            return InternUavMirrorToken(res.resource.Get(), res.counter.Get(), descPtr, stride, outToken, shadowPtr);
+        } else if (res.isNull && descPtr) {
+            interned = InternUavMirrorToken(nullptr, nullptr, descPtr, 0u, outToken);
         }
-        if (res.isNull && descPtr) {
-            return InternUavMirrorToken(nullptr, nullptr, descPtr, 0u, outToken);
-        }
-        return false;
-    }
-    const D3D12_SHADER_RESOURCE_VIEW_DESC* descPtr = res.useDefaultDesc ? nullptr : &res.srvDesc;
-    const UINT stride = res.encodedStride ? res.encodedStride : ViewStride(descPtr);
-    const UavShadowEntry* shadowPtr = res.uavShadow.shadowResource ? &res.uavShadow : nullptr;
-    if (res.resource) {
-        if (ComPtr<ScarlettResource> sr = ScarlettResource::AcquireFromResource(res.resource.Get())) {
-            if (!sr->IsMaterialized()) {
-                return InternLazySrvMirrorToken(sr->GetLazyHandle(), descPtr, stride, outToken);
+    } else {
+        const D3D12_SHADER_RESOURCE_VIEW_DESC* descPtr = res.useDefaultDesc ? nullptr : &res.srvDesc;
+        const UINT stride = res.encodedStride ? res.encodedStride : ViewStride(descPtr);
+        const UavShadowEntry* shadowPtr = res.uavShadow.shadowResource ? &res.uavShadow : nullptr;
+        if (res.resource) {
+            if (ComPtr<ScarlettResource> sr = ScarlettResource::AcquireFromResource(res.resource.Get())) {
+                if (!sr->IsMaterialized()) {
+                    interned = InternLazySrvMirrorToken(sr->GetLazyHandle(), descPtr, stride, outToken);
+                } else {
+                    ID3D12Resource* nat = sr->NativeResourceIfMaterialized();
+                    interned = InternSrvMirrorToken(nat, descPtr, stride, outToken, shadowPtr);
+                }
+            } else {
+                interned = InternSrvMirrorToken(res.resource.Get(), descPtr, stride, outToken, shadowPtr);
             }
-            ID3D12Resource* nat = sr->NativeResourceIfMaterialized();
-            return InternSrvMirrorToken(nat, descPtr, stride, outToken, shadowPtr);
+        } else if (descPtr) {
+            interned = InternSrvMirrorToken(nullptr, descPtr, 0u, outToken);
         }
-        return InternSrvMirrorToken(res.resource.Get(), descPtr, stride, outToken, shadowPtr);
     }
-    if (descPtr) {
-        return InternSrvMirrorToken(nullptr, descPtr, 0u, outToken);
+    if (interned) {
+        markPendingRawRecord(outToken);
     }
-    return false;
+    return interned;
 }
 
 void ScarlettDescriptorBridge::FinishPendingRawNativeSlotLocked(Heap& heap, UINT slot, uint64_t expectedSeq,
                                       uint64_t expectedGuardEpoch,
-                                      bool usesInvalidation) const noexcept
+                                      bool usesInvalidation,
+                                      const CpuMirrorToken* materializedToken) const noexcept
 {
     const auto& guardEpoch = usesInvalidation ? vaInvalidationEpoch_ : vaTopologyEpoch_;
     std::unique_lock pendingLock(heap.PendingRawStripe(slot).lock);
-    const auto* entry = heap.GetPendingRawSlot(slot);
+    auto* entry = heap.GetPendingRawSlot(slot);
     if (entry && entry->seq == expectedSeq &&
         guardEpoch.load(std::memory_order_acquire) == expectedGuardEpoch) {
+        if (materializedToken && materializedToken->magic == kCpuMirrorTokenMagic) {
+            entry->cachedMirrorToken = *materializedToken;
+            entry->SetMaterializedEpoch(expectedGuardEpoch);
+            entry->state = Heap::kPendingStateMaterializedOk;
+        }
         heap.ClearPendingRawDirty(slot);
         if (guardEpoch.load(std::memory_order_acquire) != expectedGuardEpoch) {
             // The active VA guard epoch may advance between validation and retirement.

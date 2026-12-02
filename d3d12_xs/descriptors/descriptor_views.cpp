@@ -857,16 +857,110 @@ void ScarlettDescriptorBridge::TrackDeferredVaSlot(UINT64 titleVa, uint64_t heap
     }
 }
 
+void ScarlettDescriptorBridge::ResetPendingRawVaRegionsLocked(uint64_t newEpoch) const noexcept
+{
+    pendingRawVaRegions_.clear();
+    pendingRawVaEpoch_ = newEpoch;
+    pendingRawVaOverflowed_ = false;
+    pendingRawVaHasEntries_.store(false, std::memory_order_release);
+}
+
+bool ScarlettDescriptorBridge::HasPendingRawInVaRangeLocked(
+    UINT64 baseVa, UINT64 sizeBytes) const noexcept
+{
+    if (baseVa == 0ull) {
+        return false;
+    }
+    if (pendingRawVaOverflowed_) {
+        return true;
+    }
+    if (pendingRawVaRegions_.empty()) {
+        return false;
+    }
+    const UINT64 maxOffset = (sizeBytes > 0ull) ? (sizeBytes - 1ull) : 0ull;
+    const UINT64 lastVa = baseVa + (std::min)(maxOffset, UINT64_MAX - baseVa);
+    const UINT64 firstRegion = baseVa >> kPendingRawVaRegionShift;
+    const UINT64 lastRegion = lastVa >> kPendingRawVaRegionShift;
+    const UINT64 firstChunk = firstRegion >> kPendingRawVaChunkShift;
+    const UINT64 lastChunk = lastRegion >> kPendingRawVaChunkShift;
+
+    auto it = pendingRawVaRegions_.lower_bound(firstChunk);
+    while (it != pendingRawVaRegions_.end() && it->first <= lastChunk) {
+        uint64_t mask = ~0ull;
+        if (it->first == firstChunk) {
+            mask &= (~0ull << (firstRegion & 63u));
+        }
+        if (it->first == lastChunk) {
+            const UINT lastBit = static_cast<UINT>(lastRegion & 63u);
+            if (lastBit < 63u) {
+                mask &= (uint64_t{1} << (lastBit + 1u)) - 1ull;
+            }
+        }
+        if ((it->second & mask) != 0ull) {
+            return true;
+        }
+        ++it;
+    }
+    return false;
+}
+
+bool ScarlettDescriptorBridge::HasPendingRawInVaRange(
+    UINT64 baseVa, UINT64 sizeBytes) const noexcept
+{
+    if (baseVa == 0ull || !pendingRawVaHasEntries_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const UINT64 aliasVa = TranslateScarlettUmaAlias(baseVa);
+    std::lock_guard lock(pendingRawVaMutex_);
+    const uint64_t curEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
+    if (pendingRawVaEpoch_ != curEpoch) {
+        ResetPendingRawVaRegionsLocked(curEpoch);
+        return false;
+    }
+    return HasPendingRawInVaRangeLocked(baseVa, sizeBytes) ||
+        (aliasVa != baseVa && HasPendingRawInVaRangeLocked(aliasVa, sizeBytes));
+}
+
+void ScarlettDescriptorBridge::BumpPendingRawInvalidationEpoch() const noexcept
+{
+    std::lock_guard lock(pendingRawVaMutex_);
+    const uint64_t nextEpoch =
+        vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_release) + 1ull;
+    ResetPendingRawVaRegionsLocked(nextEpoch);
+    vaTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
+}
+
 void ScarlettDescriptorBridge::TrackPendingRawVaAddress(UINT64 va, uint64_t epoch) const noexcept
 {
     if (va == 0ull) {
         return;
     }
+    if (epoch < vaInvalidationEpoch_.load(std::memory_order_acquire)) {
+        return;
+    }
     const UINT64 alias = TranslateScarlettUmaAlias(va);
     std::lock_guard lock(pendingRawVaMutex_);
+    const uint64_t curEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
+    if (epoch < curEpoch) {
+        return;
+    }
+    if (pendingRawVaEpoch_ != curEpoch) {
+        ResetPendingRawVaRegionsLocked(curEpoch);
+    }
+    if (pendingRawVaOverflowed_) {
+        return;
+    }
     const auto mark = [&](UINT64 address) noexcept {
-        auto& region = pendingRawVaRegions_[PendingRawVaRegionBucket(address >> kPendingRawVaRegionShift)];
-        region = (std::max)(region, epoch);
+        const UINT64 region = address >> kPendingRawVaRegionShift;
+        const UINT64 chunk = region >> kPendingRawVaChunkShift;
+        const uint64_t bit = uint64_t{1} << (region & 63u);
+        try {
+            pendingRawVaRegions_[chunk] |= bit;
+            pendingRawVaHasEntries_.store(true, std::memory_order_release);
+        } catch (const std::bad_alloc&) {
+            pendingRawVaOverflowed_ = true;
+            pendingRawVaHasEntries_.store(true, std::memory_order_release);
+        }
     };
     mark(va);
     if (alias != va && alias != 0ull) {
@@ -894,30 +988,24 @@ void ScarlettDescriptorBridge::NotifyRegistryVaMutated(
         // Serialize the probe with registration so a racing decode observes the
         // new topology or its tracked region participates in invalidation.
         std::lock_guard lock(pendingRawVaMutex_);
+        const uint64_t curEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
+        if (pendingRawVaEpoch_ != curEpoch) {
+            ResetPendingRawVaRegionsLocked(curEpoch);
+        }
         if (isClear) {
-            vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_release);
+            const uint64_t nextEpoch =
+                vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_release) + 1ull;
+            ResetPendingRawVaRegionsLocked(nextEpoch);
             invalidatedConcrete = true;
-        } else if (titleVa != 0ull) {
-            const uint64_t epoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
-            const auto checkRange = [&](UINT64 baseVa) noexcept -> bool {
-                if (baseVa == 0ull) return false;
-                const UINT64 lastVa = baseVa + (std::min)(titleSizeBytes ? titleSizeBytes - 1ull : 0ull,
-                                                          UINT64_MAX - baseVa);
-                const UINT64 region = baseVa >> kPendingRawVaRegionShift;
-                const UINT64 span = (lastVa >> kPendingRawVaRegionShift) - region + 1ull;
-                const UINT64 regionsToCheck = (std::min)(span, UINT64{kPendingRawVaRegionCount});
-                for (UINT64 i = 0ull; i < regionsToCheck; ++i) {
-                    if (pendingRawVaRegions_[PendingRawVaRegionBucket(region + i)] == epoch) {
-                        return true;
-                    }
-                }
-                return false;
-            };
+        } else if (titleVa != 0ull && pendingRawVaHasEntries_.load(std::memory_order_relaxed)) {
             const UINT64 aliasVa = TranslateScarlettUmaAlias(titleVa);
-            if (checkRange(titleVa) || (aliasVa != titleVa && checkRange(aliasVa))) {
+            if (HasPendingRawInVaRangeLocked(titleVa, titleSizeBytes) ||
+                (aliasVa != titleVa && HasPendingRawInVaRangeLocked(aliasVa, titleSizeBytes))) {
                 // A registration or removal here can change the selected backing for
                 // a live concrete token, including registry-only mutations and rebinds.
-                vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_release);
+                const uint64_t nextEpoch =
+                    vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_release) + 1ull;
+                ResetPendingRawVaRegionsLocked(nextEpoch);
                 invalidatedConcrete = true;
             }
         }

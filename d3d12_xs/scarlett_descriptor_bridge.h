@@ -607,9 +607,40 @@ public:
     class DynamicTableLease;
 
     struct DynamicTablePool {
+        static constexpr size_t kSrvReuseSetCount = 256u;
+        static constexpr size_t kSrvReuseWays = 4u;
+
+        struct SrvReuseWay {
+            // Keep strong ownership via IUnknown so inline pool methods in
+            // descriptor_slot_pool.inl dispatch Release() virtually without
+            // depending on out-of-line DynamicTableLease symbols.
+            ComPtr<IUnknown> keepAlive;
+            DynamicTableLease* lease = nullptr;
+            uint64_t digestLo = 0ull;
+            uint64_t digestHi = 0ull;
+            uint64_t directMirrorEpoch = 0ull;
+            uint64_t invalidationEpoch = 0ull;
+            uint64_t resourceBloom = 0ull;
+            uint64_t lastUse = 0ull;
+            UINT count = 0u;
+        };
+
+        struct SrvReuseSet {
+            std::array<SrvReuseWay, kSrvReuseWays> ways{};
+        };
+
+        DynamicTablePool() = default;
+        ~DynamicTablePool() noexcept;
+
         mutable std::mutex mutex;
-        // Non-owning entries. A lease unlinks itself under mutex before deletion.
-        std::array<DynamicTableLease*, 256u> reusableSrvLeases{};
+        // Bounded 4-way set-associative owning cache (256 sets x 4 ways),
+        // allocated lazily on first insert to keep stack instances compact.
+        // Cleared on pressure, OOM hooks, resource eviction, and heap teardown.
+        mutable std::unique_ptr<std::array<SrvReuseSet, kSrvReuseSetCount>> reusableSrvSets_;
+        mutable uint64_t srvReuseClock_ = 0ull;
+        mutable std::atomic<UINT> srvReusePinnedSlots_{0u};
+        mutable std::atomic<UINT> srvReuseEntryCount_{0u};
+        mutable std::atomic<bool> srvReuseClosed_{false};
         std::atomic<UINT64> srvReuseHits{0ull};
         UINT capacity = 0;
         std::atomic<UINT> freeCount{0};
@@ -649,6 +680,34 @@ public:
         };
 
         void Init(UINT baseSlot, UINT size);
+        static uint64_t ResourceBloomMask(const ID3D12Resource* res) noexcept
+        {
+            if (!res) {
+                return 0ull;
+            }
+            uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res));
+            x += 0x9E3779B97F4A7C15ull;
+            x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ull;
+            x = (x ^ (x >> 27u)) * 0x94D049BB133111EBull;
+            x ^= (x >> 31u);
+            return (uint64_t{1} << (x & 63u)) | (uint64_t{1} << ((x >> 6u) & 63u));
+        }
+        UINT MaxReusePinnedSlots() const noexcept
+        {
+            return (capacity >= 16u) ? ((capacity * 15u) / 100u) : 0u;
+        }
+        UINT MinFreeSlotsForReuse() const noexcept
+        {
+            return (capacity + 3u) / 4u;
+        }
+        bool AllowsSrvReuseCache() const noexcept
+        {
+            return capacity >= 16u &&
+                !srvReuseClosed_.load(std::memory_order_acquire) &&
+                freeCount.load(std::memory_order_relaxed) >= MinFreeSlotsForReuse();
+        }
+        void ClearReusableSrvCache() const noexcept;
+        void CloseReusableSrvCache() const noexcept;
         static bool TriggerPressureDrain(UINT requestedSlots,
                                          const DynamicTablePool* targetPool = nullptr) noexcept;
         void RecordPressureDrainResult(bool succeeded) noexcept;
@@ -721,7 +780,17 @@ public:
 
     private:
         friend class ScarlettDescriptorBridge;
-        bool TryAddLiveReference() noexcept;
+        struct ReuseSlotKey {
+            uint32_t recordId = 0u;
+            uint32_t kindAndGen = 0u;
+            uint32_t encodedStride = 0u;
+            uint32_t reserved = 0u;
+            uint64_t contentHash = 0ull;
+
+            bool operator==(const ReuseSlotKey& other) const noexcept = default;
+        };
+        static_assert(sizeof(ReuseSlotKey) == 24u);
+        static_assert(std::is_trivially_copyable_v<ReuseSlotKey>);
 
         ~DynamicTableLease();
 
@@ -733,9 +802,8 @@ public:
         std::vector<std::shared_ptr<const uint8_t>> directCbvPins_;
         std::vector<ComPtr<ID3D12Resource>> resources_;
         std::vector<UavShadowEntry> uavShadows_;
-        std::vector<CpuMirrorToken> reuseTokens_;
-        uint64_t reuseEpoch_ = 0ull;
-        UINT reuseBucket_ = UINT_MAX;
+        std::vector<ReuseSlotKey> reuseSlotKeys_;
+        std::vector<ID3D12Resource*> reuseSlotResources_;
         UINT base_ = 0;
         UINT count_ = 0;
         bool hasNonZeroStride_ = false;
@@ -2092,6 +2160,8 @@ private:
         mutable bool resolvedLazySrvUseDefault = false;
         mutable bool resolvedLazySrvNeedsUnalignedShadow = false;
         mutable uint32_t resolvedLazySrvEncodedStride = 0u;
+        // Set when any PendingRaw decode produces or deduplicates onto this record.
+        mutable std::atomic<bool> referencedByPendingRaw{false};
     };
 
     struct DeferredUmaTexKeyPayload {
@@ -2295,7 +2365,9 @@ private:
 
         std::shared_ptr<const MirrorViewRecord> Lookup(uint32_t recordId, uint32_t expectedGen) const noexcept;
 
-        bool ForgetResource(ID3D12Resource* resource, bool allowComDeref = true) noexcept;
+        bool ForgetResource(ID3D12Resource* resource,
+                            bool allowComDeref = true,
+                            bool* outRemovedPendingRaw = nullptr) noexcept;
 
     private:
         struct SmallSlotSet {
@@ -2830,7 +2902,8 @@ private:
     // identify the native publication before retiring its dirty bit.
     void FinishPendingRawNativeSlotLocked(Heap& heap, UINT slot, uint64_t expectedSeq,
                                           uint64_t expectedGuardEpoch,
-                                          bool usesInvalidation = false) const noexcept;
+                                          bool usesInvalidation = false,
+                                          const CpuMirrorToken* materializedToken = nullptr) const noexcept;
 
     // The view stripe protects all native publication and write-memo invalidation.
     static void UpdateSlotShadowLocked(Heap& heap, UINT slot, UavShadowEntry shadow) noexcept;
@@ -2858,12 +2931,26 @@ private:
     static bool ReadPendingRawSlotSignature(const Heap& heap, UINT slot, uint64_t expectedSeq,
                                             uint64_t& signature, bool* replaced = nullptr) noexcept;
 
+    enum class CachedCommitStatus : uint8_t {
+        Committed = 0u,
+        AlreadyRetiredOrReplaced = 1u,
+        EpochChanged = 2u,
+        TokenStaleOrEvicted = 3u,
+        Failed = 4u,
+    };
+
     bool CommitCachedMirrorTokenToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
                                              const CpuMirrorToken& realTok,
                                              uint64_t expectedGuardEpoch,
                                              bool allowDeferredTexCreate = true,
                                              bool* outAttemptedDeferredCreate = nullptr,
-                                             bool usesInvalidation = false) const noexcept;
+                                             bool usesInvalidation = false,
+                                             CachedCommitStatus* outStatus = nullptr) const noexcept;
+
+    static void OnBridgeLeaseOomHook(const ScarlettDescriptorBridge* bridge) noexcept;
+    void EvictAllReusableSrvLeases() const noexcept;
+    bool EvictReusableSrvLeasesForResource(const ID3D12Resource* resource,
+                                           const ID3D12Resource* unwrapped) const noexcept;
 
     UINT DrainDeferredTexPendingLocked(Heap& heap,
                                        UINT maxCreates,
@@ -2933,20 +3020,23 @@ private:
     mutable PendingRawHistoryStore pendingRawHistory_{};
     mutable std::atomic<uint64_t> vaTopologyEpoch_{1ull};
     mutable std::atomic<uint64_t> vaInvalidationEpoch_{1ull};
-    // Region coverage for concrete decodes in the current invalidation epoch.
-    // Hash collisions conservatively revalidate an unrelated registration.
+    // Exact 64 KiB VA-region coverage for active concrete/deferred PendingRaw
+    // decodes in the current invalidation epoch, stored as 64-region (4 MiB)
+    // chunk bitmasks with zero hash collisions.
     static constexpr UINT kPendingRawVaRegionShift = 16u;
-    static constexpr size_t kPendingRawVaRegionCount = 65536u;
-    mutable std::array<uint64_t, kPendingRawVaRegionCount> pendingRawVaRegions_{};
-    static constexpr size_t PendingRawVaRegionBucket(UINT64 regionIndex) noexcept
-    {
-        // Mix upper VA bits so 1 GiB / 4 GiB aligned Xbox pools do not alias.
-        const UINT64 mixed = regionIndex ^ ((regionIndex >> 16u) * 0x9E3779B9ull);
-        return static_cast<size_t>(mixed) & (kPendingRawVaRegionCount - 1u);
-    }
+    static constexpr UINT kPendingRawVaChunkShift = 6u;
+    mutable std::map<UINT64, uint64_t> pendingRawVaRegions_{};
+    mutable uint64_t pendingRawVaEpoch_ = 1ull;
+    mutable bool pendingRawVaOverflowed_ = false;
+    mutable std::atomic<bool> pendingRawVaHasEntries_{false};
+    void ResetPendingRawVaRegionsLocked(uint64_t newEpoch) const noexcept;
+    bool HasPendingRawInVaRangeLocked(UINT64 baseVa, UINT64 sizeBytes) const noexcept;
+    bool HasPendingRawInVaRange(UINT64 baseVa, UINT64 sizeBytes) const noexcept;
+    void BumpPendingRawInvalidationEpoch() const noexcept;
     void TrackPendingRawVaAddress(UINT64 va, uint64_t epoch) const noexcept;
     void TrackConcretePendingRawVa(const PendingRawWriteRequest& request, uint64_t epoch) const noexcept;
     mutable std::mutex pendingRawVaMutex_;
+    mutable std::atomic<uint64_t> deferredTexEvictEpoch_{1ull};
     mutable std::atomic<uint64_t> directMirrorCacheEpoch_{1ull};
     mutable std::atomic<uint64_t> cpuMirrorRecordEvictionEpoch_{1ull};
     mutable SamplerMirrorStore samplerMirrorStore_{};

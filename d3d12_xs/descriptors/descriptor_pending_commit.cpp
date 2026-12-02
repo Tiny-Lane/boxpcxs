@@ -92,17 +92,26 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
                                          uint64_t expectedGuardEpoch,
                                          bool allowDeferredTexCreate,
                                          bool* outAttemptedDeferredCreate,
-                                         bool usesInvalidation) const noexcept
+                                         bool usesInvalidation,
+                                         CachedCommitStatus* outStatus) const noexcept
 {
+    const auto setStatus = [&](CachedCommitStatus status) noexcept {
+        if (outStatus) {
+            *outStatus = status;
+        }
+    };
+    setStatus(CachedCommitStatus::Committed);
     if (outAttemptedDeferredCreate) {
         *outAttemptedDeferredCreate = false;
     }
     if (!device_ || slot >= heap.LogicalCount() || realTok.magic != kCpuMirrorTokenMagic) {
+        setStatus(CachedCommitStatus::TokenStaleOrEvicted);
         return false;
     }
     const uint8_t effKind = UnpackKind(realTok.kindAndGen);
     const uint32_t effGen = UnpackGen(realTok.kindAndGen);
     if (effGen == 0u) {
+        setStatus(CachedCommitStatus::TokenStaleOrEvicted);
         return false;
     }
     const bool isDeferredUmaTex = (effKind == kCpuMirrorKindDeferredUmaTex);
@@ -112,7 +121,9 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
     bool hasNullDeferredSrv = false;
     UINT64 deferredTitleAddr = 0ull;
     bool preMatDeferredOk = false;
+    uint64_t deferredEvictEpoch = 0ull;
     if (isDeferredUmaTex) {
+        deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
         preMatDeferredOk = PreMaterializeDeferredUmaTexToken(
             realTok, preMatDeferredRes, preMatDeferredSrv, &deferredTitleAddr, /*allowCreate=*/false);
         if (!preMatDeferredOk && allowDeferredTexCreate) {
@@ -122,10 +133,17 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
             preMatDeferredOk = PreMaterializeDeferredUmaTexToken(
                 realTok, preMatDeferredRes, preMatDeferredSrv, &deferredTitleAddr, /*allowCreate=*/true);
         }
+        if (preMatDeferredOk &&
+            deferredTexEvictEpoch_.load(std::memory_order_acquire) != deferredEvictEpoch) {
+            deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
+            preMatDeferredOk = PreMaterializeDeferredUmaTexToken(
+                realTok, preMatDeferredRes, preMatDeferredSrv, &deferredTitleAddr, /*allowCreate=*/false);
+        }
         if (!preMatDeferredOk) {
             const CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
             const auto rec = store ? store->Lookup(realTok.view.recordId, effGen) : nullptr;
             if (!rec || rec->kind != kCpuMirrorKindDeferredUmaTex || !rec->deferredUmaTex) {
+                setStatus(CachedCommitStatus::TokenStaleOrEvicted);
                 return false;
             }
             nullDeferredSrv = MakeNullDeferredTexSrvDesc(*rec->deferredUmaTex);
@@ -163,20 +181,31 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
         std::lock_guard viewLock(heap.ViewStripe(slot).mutex);
         if (Heap::PendingRawSlot* cur = heap.GetPendingRawSlot(slot)) {
             if (std::atomic_ref<uint64_t>(cur->seq).load(std::memory_order_acquire) != expectedSeq) {
+                setStatus(CachedCommitStatus::AlreadyRetiredOrReplaced);
                 return true;
             }
         }
         if (guardEpoch.load(std::memory_order_acquire) != expectedGuardEpoch) {
+            setStatus(CachedCommitStatus::EpochChanged);
+            return false;
+        }
+        if (isDeferredUmaTex && preMatDeferredOk &&
+            deferredTexEvictEpoch_.load(std::memory_order_acquire) != deferredEvictEpoch) {
+            setStatus(CachedCommitStatus::EpochChanged);
             return false;
         }
         uint64_t mirrorSig = 0ull;
         if (!heap.IsPendingRawDirty(slot)) {
+            setStatus(CachedCommitStatus::AlreadyRetiredOrReplaced);
             return true; // A competing materializer already completed this sequence.
         }
         bool replaced = false;
         if (!ReadPendingRawSlotSignature(heap, slot, expectedSeq, mirrorSig, &replaced)) {
             if (replaced) {
                 FinishPendingRawNativeSlotLocked(heap, slot, expectedSeq, expectedGuardEpoch, usesInvalidation);
+                setStatus(CachedCommitStatus::AlreadyRetiredOrReplaced);
+            } else {
+                setStatus(CachedCommitStatus::Failed);
             }
             return replaced;
         }
@@ -251,6 +280,10 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
         }
         if (committed) {
             FinishPendingRawNativeSlotLocked(heap, slot, expectedSeq, expectedGuardEpoch, usesInvalidation);
+        } else {
+            setStatus(IsCpuMirrorTokenLive(realTok)
+                ? CachedCommitStatus::Failed
+                : CachedCommitStatus::TokenStaleOrEvicted);
         }
     }
     displacedView.reset();
@@ -281,9 +314,20 @@ try
         QueryPerformanceCounter(&startQpc);
     }
     UINT createdCount = 0u;
+    UINT staleHandled = 0u;
+    UINT workCount = 0u;
     UINT syncedCount = 0u;
+    const UINT maxStale = maxCreates;
     bool budgetHit = false;
     UINT nextCursorWord = startWord;
+    const auto checkQpcBudget = [&]() noexcept -> bool {
+        if (qpcBudgetTicks <= 0LL) {
+            return false;
+        }
+        LARGE_INTEGER nowQpc{};
+        QueryPerformanceCounter(&nowQpc);
+        return (nowQpc.QuadPart - startQpc.QuadPart) >= qpcBudgetTicks;
+    };
 
     const auto drainWord = [&](UINT w) noexcept {
         const UINT wordBase = w << 6u;
@@ -324,22 +368,103 @@ try
                 staleTopology = !entry->HasCurrentMaterializedState(topologyEpoch, invalidationEpoch);
             }
             if (staleTopology) {
-                std::lock_guard viewLock(heap.ViewStripe(slot).mutex);
-                std::unique_lock pendingLock(heap.PendingRawStripe(slot).lock);
-                if (entry->seq == snapSeq) {
-                    // Resolve the raw snapshot again before using deferred
-                    // metadata from the previous VA topology.
-                    uint64_t sig = 0ull;
-                    bool replaced = false;
-                    if (ReadPendingRawSlotSignature(heap, slot, snapSeq, sig, &replaced) || !replaced) {
-                        heap.SetPendingRawDirty(slot);
+                // First check if PendingRawHistoryStore already refreshed this
+                // contentId at the current invalidation epoch before doing any
+                // re-dirty or decode work.
+                CpuMirrorToken histTok{};
+                uint8_t histState = Heap::kPendingStatePending;
+                if (pendingRawHistory_.TryLookupMaterializedState(
+                        snapSeq, topologyEpoch, invalidationEpoch, histState, histTok) &&
+                    histState == Heap::kPendingStateMaterializedOk &&
+                    histTok.magic == kCpuMirrorTokenMagic &&
+                    UnpackKind(histTok.kindAndGen) == kCpuMirrorKindDeferredUmaTex &&
+                    IsCpuMirrorTokenLive(histTok)) {
+                    std::unique_lock pendingLock(heap.PendingRawStripe(slot).lock);
+                    if (entry->seq != snapSeq) {
+                        continue;
+                    }
+                    if (vaInvalidationEpoch_.load(std::memory_order_acquire) == invalidationEpoch) {
+                        entry->cachedMirrorToken = histTok;
+                        entry->SetMaterializedEpoch(invalidationEpoch);
+                        entry->state = Heap::kPendingStateMaterializedOk;
+                        cachedTok = histTok;
+                        staleTopology = false;
                     }
                 }
-                continue;
+            }
+            if (staleTopology) {
+                // Cap and budget truly invalidated slots, and materialize them
+                // in place with allowDeferredTexCreate=true so they never bounce
+                // back and forth with MaterializeDirtyForVisibleHeap.
+                if (staleHandled >= maxStale || createdCount >= maxCreates ||
+                    (workCount > 0u && (workCount & 15u) == 0u && checkQpcBudget())) {
+                    heap.RestoreDeferredTexPendingBits(w, claimed | slotBit);
+                    nextCursorWord = w;
+                    budgetHit = true;
+                    return;
+                }
+                bool stillLocalStale = false;
+                {
+                    std::lock_guard viewLock(heap.ViewStripe(slot).mutex);
+                    std::unique_lock pendingLock(heap.PendingRawStripe(slot).lock);
+                    if (entry->seq != snapSeq) {
+                        continue;
+                    }
+                    if (entry->HasCurrentMaterializedState(topologyEpoch, invalidationEpoch)) {
+                        if (entry->state == Heap::kPendingStateMaterializedOk &&
+                            entry->cachedMirrorToken.magic == kCpuMirrorTokenMagic &&
+                            UnpackKind(entry->cachedMirrorToken.kindAndGen) == kCpuMirrorKindDeferredUmaTex) {
+                            cachedTok = entry->cachedMirrorToken;
+                            staleTopology = false;
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        uint64_t sig = 0ull;
+                        bool replaced = false;
+                        if (ReadPendingRawSlotSignature(heap, slot, snapSeq, sig, &replaced) || !replaced) {
+                            if (!heap.IsPendingRawDirty(slot)) {
+                                heap.SetPendingRawDirty(slot);
+                            }
+                            stillLocalStale = true;
+                        }
+                    }
+                }
+                if (staleTopology) {
+                    if (stillLocalStale) {
+                        bool attemptedCreate = false;
+                        const bool rematOk = MaterializePendingRawSlotLocked(
+                            heap, slot, /*commitNativeSlot=*/true, nullptr, nullptr,
+                            /*allowDeferredTexCreate=*/true, &attemptedCreate, snapSeq);
+                        ++staleHandled;
+                        ++workCount;
+                        if (attemptedCreate) {
+                            ++createdCount;
+                        }
+                        if (rematOk) {
+                            ++syncedCount;
+                            cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
+                        }
+                        if (qpcBudgetTicks > 0LL &&
+                            ((attemptedCreate && (createdCount & 3u) == 0u) || (workCount & 15u) == 0u) &&
+                            checkQpcBudget()) {
+                            if (claimed != 0ull) {
+                                heap.RestoreDeferredTexPendingBits(w, claimed);
+                                nextCursorWord = w;
+                            } else {
+                                nextCursorWord = (w + 1u) % totalWords;
+                            }
+                            budgetHit = true;
+                            return;
+                        }
+                    }
+                    continue;
+                }
             }
             ComPtr<ID3D12Resource> matRes;
             D3D12_SHADER_RESOURCE_VIEW_DESC matSrv{};
             UINT64 deferredTitleAddr = 0ull;
+            uint64_t deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
             bool matOk = PreMaterializeDeferredUmaTexToken(
                 cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false);
             if (!matOk) {
@@ -353,6 +478,12 @@ try
                     cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/true);
                 ++createdCount;
             }
+            if (matOk &&
+                deferredTexEvictEpoch_.load(std::memory_order_acquire) != deferredEvictEpoch) {
+                deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
+                matOk = PreMaterializeDeferredUmaTexToken(
+                    cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false);
+            }
             if (deferredTitleAddr != 0ull) {
                 TrackDeferredVaSlot(deferredTitleAddr, heap.heapId_, slot, snapSeq);
             }
@@ -362,7 +493,8 @@ try
                 if (std::atomic_ref<uint64_t>(entry->seq).load(std::memory_order_acquire) != snapSeq) {
                     continue;
                 }
-                if (vaInvalidationEpoch_.load(std::memory_order_acquire) != invalidationEpoch) {
+                if (vaInvalidationEpoch_.load(std::memory_order_acquire) != invalidationEpoch ||
+                    (matOk && deferredTexEvictEpoch_.load(std::memory_order_acquire) != deferredEvictEpoch)) {
                     heap.SetDeferredTexPending(slot);
                     continue;
                 }
@@ -386,10 +518,11 @@ try
                 }
             }
             displacedView.reset();
-            if (qpcBudgetTicks > 0LL && (createdCount & 3u) == 0u && createdCount > 0u) {
-                LARGE_INTEGER nowQpc{};
-                QueryPerformanceCounter(&nowQpc);
-                if (nowQpc.QuadPart - startQpc.QuadPart >= qpcBudgetTicks) {
+            ++workCount;
+            if (qpcBudgetTicks > 0LL &&
+                (((createdCount & 3u) == 0u && createdCount > 0u) || (workCount & 15u) == 0u)) {
+                if (checkQpcBudget()) {
+                    nextCursorWord = (claimed != 0ull) ? w : ((w + 1u) % totalWords);
                     budgetHit = true;
                 }
             }

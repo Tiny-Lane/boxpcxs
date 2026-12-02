@@ -169,6 +169,11 @@ ScarlettDescriptorBridge::Heap::~Heap()
     if (owner_) {
         owner_->Unregister(this);
     }
+    if (dynamicPool_) {
+        // Break any DynamicTablePool -> DynamicTableLease -> DynamicTablePool
+        // cycle before releasing resources so teardown leaks zero COM objects.
+        dynamicPool_->CloseReusableSrvCache();
+    }
     if (liveStrideBuffer_ && liveStrideMapped_.load(std::memory_order_acquire) != nullptr) {
         if (dynamicPool_) {
             std::lock_guard<std::mutex> strideLock(dynamicPool_->strideMapMutex);
@@ -734,18 +739,35 @@ void ScarlettDescriptorBridge::ForgetMirroredResource(
     if (!resource) {
         return;
     }
+    if (!enqueueRebind) {
+        // Linearize cold UMA texture evictions/mip-upgrades with concurrent
+        // PreMaterializeDeferredUmaTexToken callers before purging views/leases.
+        deferredTexEvictEpoch_.fetch_add(1ull, std::memory_order_acq_rel);
+    }
+    ID3D12Resource* const unwrapped =
+        allowComDeref ? ScarlettResource::UnwrapIfMaterialized(resource) : nullptr;
     const bool removedShadow = unalignedRawShadows_.ForgetResource(resource, allowComDeref);
     bool removedMirror = false;
+    bool removedPendingRawMirror = false;
     if (CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire)) {
-        removedMirror = store->ForgetResource(resource, allowComDeref);
+        removedMirror = store->ForgetResource(resource, allowComDeref, &removedPendingRawMirror);
+        if (removedMirror) {
+            cpuMirrorRecordEvictionEpoch_.fetch_add(1ull, std::memory_order_release);
+        }
     }
     const bool removedNative = PurgeNativeViewResource(resource, allowComDeref, enqueueRebind);
-    if (removedShadow || removedMirror || removedNative) {
-        // Only invalidate pending-raw and mirrored table caches when the
-        // destroyed resource actually participated in a shadow, mirror, or view.
-        vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_release);
-        vaTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
-        directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
+    const bool removedReuse = EvictReusableSrvLeasesForResource(resource, unwrapped);
+    if (!(removedShadow || removedMirror || removedNative || removedReuse)) {
+        return;
+    }
+    directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
+    const bool affectsPendingRaw =
+        removedPendingRawMirror || removedShadow ||
+        (!cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && removedNative);
+    if (affectsPendingRaw) {
+        // Only invalidate PendingRaw decodes when a PendingRaw-referenced mirror
+        // record, an unaligned raw shadow, or an unmirrored native view matched.
+        BumpPendingRawInvalidationEpoch();
     }
 }
 
@@ -874,6 +896,7 @@ UINT ScarlettDescriptorBridge::CollectUavShadowsForGpuRange(
 
 ScarlettDescriptorBridge::~ScarlettDescriptorBridge() noexcept
 {
+    EvictAllReusableSrvLeases();
     descriptor_bridge_detail::NoteHeapChanged();
     if (unalignedCbvScratch_ && unalignedCbvScratchMapped_.load(std::memory_order_acquire) != nullptr) {
         unalignedCbvScratchMapped_.store(nullptr, std::memory_order_release);
