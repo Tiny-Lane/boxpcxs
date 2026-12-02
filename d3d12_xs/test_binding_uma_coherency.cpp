@@ -1212,7 +1212,7 @@ static int TestPostDispatchUavBarriers()
     std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> list(
         new ScarlettCommandList(std::move(native), allocator.Get(), false, nullptr),
         &ScarlettCommandList::Release);
-    const auto* const vtable = GetScarlettCommandListVTable(false, true);
+    const auto* const vtable = GetScarlettCommandListVTable(false, true, false);
     if (!list->stream.Initialize(vtable, 64u) ||
         FAILED(createBuffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_FLAG_NONE, readback))) {
