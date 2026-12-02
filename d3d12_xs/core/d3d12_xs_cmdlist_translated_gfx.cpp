@@ -1,6 +1,7 @@
 #include "d3d12_xs_internal.h"
 #include "translated_gfx/translated_gfx_internal.h"
 #include "binding/binding_internal.h"
+#include "binding/pre_resolved_binding.h"
 #include "binding/uav_shadow_copy.h"
 #include "binding/root_buffer_range.h"
 #include "binding/translated_ia.h"
@@ -278,18 +279,33 @@ try
     const UINT64 minBytes = (type == D3D12_ROOT_PARAMETER_TYPE_CBV)
         ? static_cast<UINT64>(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT)
         : sizeof(UINT);
+    const UINT64 registryEpoch = list->resourceRegistry
+        ? list->resourceRegistry->MutationEpoch() : 0ull;
+    bool registryHadEntry = false;
     if (list->resourceRegistry) {
-        pc_compat::ScarlettResourceAddressRegistry::ResolveOptions opts{};
-        opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        opts.includeProxy = true;
-        opts.includeNative = true;
+        // Zero-lock TLS metadata pre-filter avoids acquiring registry locks and
+        // AddRef/Release churn for UMA scratch addresses and non-buffer spans.
+        pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
+        registryHadEntry = list->resourceRegistry->TryPeekAnyMetadata(
+            titleVa, meta, D3D12_RESOURCE_DIMENSION_BUFFER);
+        const bool canTryResolve = registryHadEntry &&
+            meta.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+            (!meta.hasNative || meta.desc.Width == 0ull ||
+             binding_common::CanBindRootBuffer(
+                 type, meta.desc, meta.offset, meta.backingBytes, minBytes));
         pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry entry{};
-        if (list->resourceRegistry->ResolveAny(titleVa, entry, opts)) {
-            if (!entry.native && entry.proxy &&
-                entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-                if (ID3D12Resource* materialized = pc_compat::ScarlettResource::Unwrap(entry.proxy.Get())) {
-                    entry.native = materialized;
-                    entry.desc = materialized->GetDesc();
+        if (canTryResolve) {
+            pc_compat::ScarlettResourceAddressRegistry::ResolveOptions opts{};
+            opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            opts.includeProxy = !meta.hasNative;
+            opts.includeNative = true;
+            if (list->resourceRegistry->ResolveAny(titleVa, entry, opts)) {
+                if (!entry.native && entry.proxy &&
+                    entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                    if (ID3D12Resource* materialized = pc_compat::ScarlettResource::Unwrap(entry.proxy.Get())) {
+                        entry.native = materialized;
+                        entry.desc = materialized->GetDesc();
+                    }
                 }
             }
         }
@@ -342,7 +358,15 @@ try
     if (list->computeRegistry) {
         ComPtr<ID3D12Device> devHold;
         if (ID3D12Device* dev = ResolveDesktopDevice(*list, devHold)) {
-            if (list->computeRegistry->UmaRootBuffers().Resolve(dev, titleVa, type, out)) {
+            // Only tag the UMA TLS cache with (registry, registryEpoch) when the
+            // address is absent from resourceRegistry so stricter graphics CBV
+            // sizing cannot shadow registered buffers for compute lookups.
+            if (!registryHadEntry && list->resourceRegistry) {
+                if (list->computeRegistry->UmaRootBuffers().ResolveWithBounds(
+                        list->resourceRegistry.get(), registryEpoch, dev, titleVa, type, 4ull, out)) {
+                    return true;
+                }
+            } else if (list->computeRegistry->UmaRootBuffers().Resolve(dev, titleVa, type, out)) {
                 return true;
             }
         }
@@ -693,56 +717,89 @@ try
             return false;
         }
     }
-    const uint64_t halfViewSig = pc_compat::ComputeHalfViewOverrideSignature(halfViewRelSlots);
+    const uint64_t halfViewSig = hasHalfViews
+        ? pc_compat::ComputeHalfViewOverrideSignature(halfViewRelSlots)
+        : 0ull;
     UINT tableCount = 0u;
     bool isUnboundedOrDefault = false;
     UINT shaderCount = 0u;
     bool hasShaderCbv = false;
-    const auto includeStage = [&](const cache::TranslatedStagePlan& stage) noexcept {
-        std::array<uint64_t, 4> seenSlots{};
-        for (const auto& entry : stage.userData) {
-            if (entry.rootKind != cache::kRootKindTable ||
-                entry.slot >= state.list.translatedGraphicsTables.size()) {
+    if (const auto* preTablePlan = binding_detail::AcquirePreResolvedGraphicsTablePlan(state.plan)) {
+        for (const auto& spec : preTablePlan->slots) {
+            if (spec.slot >= state.list.translatedGraphicsTables.size()) {
                 continue;
             }
-            const auto& staged = state.list.translatedGraphicsTables[entry.slot];
+            const auto& staged = state.list.translatedGraphicsTables[spec.slot];
             if (!staged.bound || staged.titleHandle != titleHandle) {
                 continue;
             }
-            const uint64_t bit = uint64_t{1} << (entry.slot % 64u);
-            auto& seen = seenSlots[entry.slot / 64u];
-            if ((seen & bit) != 0u) {
-                continue;
+            if (spec.shaderDescriptors != 0u) {
+                shaderCount = (std::max)(shaderCount, spec.shaderDescriptors);
+                hasShaderCbv |= spec.shaderHasCbv;
             }
-            seen |= bit;
-            // A shared handle needs the union of the ranges read by the active
-            // stages. Unused root parameters must not enlarge that snapshot.
-            const auto span = stage.TableSpan(entry.slot);
-            if (span.descriptors != 0u) {
-                shaderCount = (std::max)(shaderCount, span.descriptors);
-                hasShaderCbv |= span.hasCbv;
-                continue;
-            }
-            bool estimatedUnbounded = true;
-            constexpr UINT kDefaultTableCount = 64u;
-            const auto* titleRootEntry = ResolveTitleRootEntryLazy(state);
-            if (titleRootEntry) {
-                hasShaderCbv |= titleRootEntry->TableHasCbvRange(entry.slot);
-            }
-            const UINT estimate = titleRootEntry
-                ? ComputeExactTableDescriptorSpan(*titleRootEntry, entry.slot, &estimatedUnbounded)
-                : kDefaultTableCount;
-            if (estimate > tableCount) {
-                tableCount = estimate;
-                isUnboundedOrDefault = estimatedUnbounded;
-            } else if (estimate == tableCount) {
-                isUnboundedOrDefault |= estimatedUnbounded;
+            if (spec.needsRootFallback) {
+                bool estimatedUnbounded = true;
+                constexpr UINT kDefaultTableCount = 64u;
+                const auto* titleRootEntry = ResolveTitleRootEntryLazy(state);
+                if (titleRootEntry) {
+                    hasShaderCbv |= titleRootEntry->TableHasCbvRange(spec.slot);
+                }
+                const UINT estimate = titleRootEntry
+                    ? ComputeExactTableDescriptorSpan(*titleRootEntry, spec.slot, &estimatedUnbounded)
+                    : kDefaultTableCount;
+                if (estimate > tableCount) {
+                    tableCount = estimate;
+                    isUnboundedOrDefault = estimatedUnbounded;
+                } else if (estimate == tableCount) {
+                    isUnboundedOrDefault |= estimatedUnbounded;
+                }
             }
         }
-    };
-    includeStage(state.plan.hasMs ? state.plan.ms : state.plan.vs);
-    if (state.plan.hasPs) {
-        includeStage(state.plan.ps);
+    } else {
+        const auto includeStage = [&](const cache::TranslatedStagePlan& stage) noexcept {
+            std::array<uint64_t, 4> seenSlots{};
+            for (const auto& entry : stage.userData) {
+                if (entry.rootKind != cache::kRootKindTable ||
+                    entry.slot >= state.list.translatedGraphicsTables.size()) {
+                    continue;
+                }
+                const auto& staged = state.list.translatedGraphicsTables[entry.slot];
+                if (!staged.bound || staged.titleHandle != titleHandle) {
+                    continue;
+                }
+                const uint64_t bit = uint64_t{1} << (entry.slot % 64u);
+                auto& seen = seenSlots[entry.slot / 64u];
+                if ((seen & bit) != 0u) {
+                    continue;
+                }
+                seen |= bit;
+                const auto span = stage.TableSpan(entry.slot);
+                if (span.descriptors != 0u) {
+                    shaderCount = (std::max)(shaderCount, span.descriptors);
+                    hasShaderCbv |= span.hasCbv;
+                    continue;
+                }
+                bool estimatedUnbounded = true;
+                constexpr UINT kDefaultTableCount = 64u;
+                const auto* titleRootEntry = ResolveTitleRootEntryLazy(state);
+                if (titleRootEntry) {
+                    hasShaderCbv |= titleRootEntry->TableHasCbvRange(entry.slot);
+                }
+                const UINT estimate = titleRootEntry
+                    ? ComputeExactTableDescriptorSpan(*titleRootEntry, entry.slot, &estimatedUnbounded)
+                    : kDefaultTableCount;
+                if (estimate > tableCount) {
+                    tableCount = estimate;
+                    isUnboundedOrDefault = estimatedUnbounded;
+                } else if (estimate == tableCount) {
+                    isUnboundedOrDefault |= estimatedUnbounded;
+                }
+            }
+        };
+        includeStage(state.plan.hasMs ? state.plan.ms : state.plan.vs);
+        if (state.plan.hasPs) {
+            includeStage(state.plan.ps);
+        }
     }
     if (tableCount == 0u && shaderCount == 0u) {
         tableCount = 64u;
@@ -767,8 +824,9 @@ try
         ? state.list.resourceRegistry->MutationEpoch() : 0ull;
     using Bridge = pc_compat::ScarlettDescriptorBridge;
     GraphicsTableTokenScan gfxScan{};
+    // Populated only for [0, gfxScan.scan.prefixTokenCount); skip 16 KB zero-fill.
     std::array<Bridge::CpuMirrorToken,
-               cmdlist_binding_detail::OptComputeTableScan::kUmaPrefixTokenCapacity> scanPrefix{};
+               cmdlist_binding_detail::OptComputeTableScan::kUmaPrefixTokenCapacity> scanPrefix;
     std::span<const Bridge::CpuMirrorToken> preScannedTokens{};
     bool hasTokenDigest = false;
     bool allTokensMirrored = false;
@@ -1552,17 +1610,11 @@ try
     // Root constant slots are distinct parameters. Insert a zero separator
     // so adjacent slots cannot be mistaken for a single 64-bit address.
     std::array<uint32_t, 64u> constants{};
-    size_t constantCount = 0;
-    for (UINT slot = 0; slot < scarlett_compute::StagedRootConstants::kMaxParams &&
-            constantCount < constants.size(); ++slot) {
-        const UINT32* ptr = nullptr;
-        UINT count = 0;
-        if (!list.stagedGraphicsRootConstants.TryGetPadded(slot, ptr, count) || !ptr) continue;
-        const size_t take = (std::min)(size_t{count}, constants.size() - constantCount);
-        std::copy_n(ptr, take, constants.data() + constantCount);
-        constantCount += take;
-        if (constantCount < constants.size()) constants[constantCount++] = 0;
-    }
+    const size_t constantCount = binding_detail::CollectSeparatedRootConstants(
+        [&](UINT slot, const UINT32*& ptr, UINT& count) noexcept {
+            return list.stagedGraphicsRootConstants.TryGetPadded(slot, ptr, count);
+        },
+        constants);
     req.rootAddresses = addresses.data();
     req.rootAddressCount = addressCount;
     req.writtenAddresses = written.data();

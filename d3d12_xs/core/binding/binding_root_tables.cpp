@@ -1056,8 +1056,12 @@ bool ResolveTableViewTitleVaFromHandle(
             if (outUav) *outUav = kind == Bridge::kCpuMirrorKindUav ||
                 kind == Bridge::kCpuMirrorKindLazyUav;
             if (kind == Bridge::kCpuMirrorKindCbv) {
-                outTitleVa = tok.cbv.titleAddr;
-                if (outSpanBytes) *outSpanBytes = tok.cbv.titleSize;
+                // Native Desktop GPU-VA CBVs (non-UMA upload/default buffers) carry
+                // titleAddr == 0 and store their live GPU VA/size in gpuVa/alignedSize.
+                outTitleVa = (tok.cbv.titleAddr != 0ull) ? tok.cbv.titleAddr : tok.cbv.gpuVa;
+                if (outSpanBytes) {
+                    *outSpanBytes = (tok.cbv.titleSize != 0u) ? tok.cbv.titleSize : tok.cbv.alignedSize;
+                }
                 return true;
             }
             Bridge::CpuMirrorToken effectiveTok = tok;

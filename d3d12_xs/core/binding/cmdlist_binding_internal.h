@@ -20,6 +20,10 @@ namespace pc_compat::scarlett_compute {
 struct ComputeResourceAccess;
 }
 
+namespace pc_compat::d3d12_internal::binding_detail {
+struct PreResolvedComputeBinding;
+}
+
 namespace pc_compat::d3d12_internal::cmdlist_binding_detail {
 
 struct ScopedActiveComputeRefreshList {
@@ -115,6 +119,43 @@ struct OptComputeTableScan {
     std::vector<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> uavTokens;
     std::vector<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> srvTokens;
     std::array<OptTrackedCbvSlice, 16u> cbvSlices{};
+
+    void ResetPreservingCapacity() noexcept
+    {
+        valid = false;
+        viewsCollected = false;
+        hasAnyToken = false;
+        allSlotsMirrored = false;
+        ordinarySrvOnly = false;
+        hasCbvToken = false;
+        hasUavToken = false;
+        hasSrvOrLazySrvToken = false;
+        hasLazyToken = false;
+        hasPendingRawToken = false;
+        hasDeferredUmaTexToken = false;
+        hasNonTokenNonZero = false;
+        cbvPayloadsHashed = false;
+        cacheable = false;
+        scannedCount = 0u;
+        populatedEnd = 0u;
+        cbvSliceCount = 0u;
+        prefixTokenCount = 0u;
+        lastSrvOrLazySrvSlot = 0u;
+        lastAnySrvSlot = 0u;
+        lastUavSlot = 0u;
+        umaSrv64Count = 0u;
+        umaSrv128Count = 0u;
+        umaSrvLastSlot64 = 0u;
+        umaSrvLastSlot128 = 0u;
+        tokenDigestLo = 0ull;
+        tokenDigestHi = 0ull;
+        populatedDigestLo = 0ull;
+        populatedDigestHi = 0ull;
+        cbvDigestLo = 0ull;
+        cbvDigestHi = 0ull;
+        uavTokens.clear();
+        srvTokens.clear();
+    }
 };
 
 bool HashOptTableTokenPrefix(
@@ -124,11 +165,37 @@ bool HashOptTableTokenPrefix(
     uint64_t& outHi,
     std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> tokensOut = {}) noexcept;
 
+void ScanOptComputeTableTokensInto(
+    UINT64 titleHandle,
+    UINT tableCount,
+    bool collectComputeViews,
+    std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> prefixOut,
+    OptComputeTableScan& outScan) noexcept;
+
 OptComputeTableScan ScanOptComputeTableTokens(
     UINT64 titleHandle,
     UINT tableCount,
     bool collectComputeViews = true,
     std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> prefixOut = {}) noexcept;
+
+// A partial scan can contribute known resources but cannot certify the writer set.
+struct TextureViewAccess {
+    ComPtr<ID3D12Resource> resource;
+    UINT firstMip = 0;
+    UINT mipCount = UINT_MAX;
+    UINT firstSlice = 0;
+    UINT sliceCount = UINT_MAX;
+    UINT plane = 0;
+    bool write = false;
+};
+
+struct AliasTableAccess {
+    std::vector<ID3D12Resource*> boundTwins;
+    std::vector<ID3D12Resource*> writers;
+    std::vector<TextureViewAccess> textures;
+    bool complete = false;
+    bool cacheable = false;
+};
 
 // Compute the narrowed slot span that RefreshTranslatedTableUmaBuffers needs to
 // inspect using a prior table scan. Returns 0 when the scan proves no SRV or
@@ -224,6 +291,12 @@ struct OptComputeListState {
         std::vector<ID3D12Resource*> boundAliasTwins;
     };
 
+    struct DirectUavShadowTable {
+        UINT64 titleHandle = 0ull;
+        UINT count = 0u;
+        TableCacheEntry* cacheEntry = nullptr;
+    };
+
     const ScarlettCommandList* list = nullptr;
     const ID3D12GraphicsCommandList* desktop = nullptr;
     UINT64 recGen = 0ull;
@@ -261,6 +334,25 @@ struct OptComputeListState {
     std::array<UINT8, kTableCacheSets> tableSetVictim{};
     BindSameSnap bindSame{};
 
+    // Reusable per-dispatch scratch storage to eliminate heap churn in
+    // TryRecordTranslatedComputeOptimized. Any ComPtr-bearing scratch vectors
+    // MUST be cleared via ClearDispatchScratchRefs() before returning.
+    std::vector<ID3D12Resource*> scratchUavBarrierResources;
+    std::vector<const Lease*> scratchUavShadowLeases;
+    std::vector<DirectUavShadowTable> scratchDirectUavShadowTables;
+    std::vector<ID3D12Resource*> scratchBoundAliasTwins;
+    std::vector<TextureViewAccess> scratchTextureViews;
+    std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry> scratchSyncedUavEntries;
+    OptComputeTableScan scratchScan{};
+    AliasTableAccess scratchAliasAccess{};
+
+    void ClearDispatchScratchRefs() noexcept
+    {
+        scratchTextureViews.clear();
+        scratchSyncedUavEntries.clear();
+        scratchAliasAccess.textures.clear();
+    }
+
     void InvalidateBindFilter() noexcept;
 
     void ResetForGeneration(
@@ -269,6 +361,8 @@ struct OptComputeListState {
         binding_common::BindingCacheVersion version) noexcept;
 
     void InvalidateResourcePreparation(binding_common::BindingCacheVersion version) noexcept;
+
+    void OnRegistryOrCopyEpochChanged(binding_common::BindingCacheVersion version) noexcept;
 
     static size_t HashHandleSet(UINT64 titleHandle, size_t setMask) noexcept;
 
@@ -290,30 +384,21 @@ OptComputeListState* AcquireOptComputeListState(
     const ScarlettCommandList* self,
     ID3D12GraphicsCommandList* desktop) noexcept;
 
-// A partial scan can contribute known resources but cannot certify the writer set.
-struct TextureViewAccess {
-    ComPtr<ID3D12Resource> resource;
-    UINT firstMip = 0;
-    UINT mipCount = UINT_MAX;
-    UINT firstSlice = 0;
-    UINT sliceCount = UINT_MAX;
-    UINT plane = 0;
-    bool write = false;
-};
-
-struct AliasTableAccess {
-    std::vector<ID3D12Resource*> boundTwins;
-    std::vector<ID3D12Resource*> writers;
-    std::vector<TextureViewAccess> textures;
-    bool complete = false;
-    bool cacheable = false;
-};
-
 HRESULT PrepareComputeTextureViews(
     ScarlettCommandList& list, std::span<const TextureViewAccess> views,
     std::span<const pc_compat::ScarlettDescriptorBridge::UavShadowEntry> shadows) noexcept;
 
 void AppendUniqueResource(std::vector<ID3D12Resource*>& resources, ID3D12Resource* resource);
+
+void ScanTableAliasAccessInto(
+    const pc_compat::ScarlettDescriptorBridge* descriptors,
+    UINT64 titleHandle,
+    UINT tableCount,
+    const OptComputeTableScan* scan,
+    bool scanUavs,
+    bool collectTextures,
+    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
+    AliasTableAccess& outAccess);
 
 AliasTableAccess ScanTableAliasAccess(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
@@ -363,7 +448,8 @@ bool TryDispatchBindSameFast(
     UINT rawThreadsX,
     UINT64 curDesktopEpoch,
     UINT64 registryEpoch,
-    uint64_t curDirectMirrorEpoch) noexcept;
+    uint64_t curDirectMirrorEpoch,
+    const binding_detail::PreResolvedComputeBinding* preResolved = nullptr) noexcept;
 
 struct OptSpecialUdHelper {
     const ScarlettCommandList* self = nullptr;
@@ -425,11 +511,7 @@ bool TryResolveAmbientTableView(
     D3D12_GPU_DESCRIPTOR_HANDLE& outGpuHandle,
     ComPtr<ID3D12Resource>* outResource = nullptr) noexcept;
 
-struct OptDirectUavShadowTable {
-    UINT64 titleHandle = 0ull;
-    UINT count = 0u;
-    OptComputeListState::TableCacheEntry* cacheEntry = nullptr;
-};
+using OptDirectUavShadowTable = OptComputeListState::DirectUavShadowTable;
 
 [[nodiscard]] bool CollectAndSyncOptUavShadows(
     ScarlettCommandList* self,

@@ -6,6 +6,7 @@
 #include "cmdlist_binding_internal.h"
 #include "../../translated/compute_resource_access.h"
 #include "binding_internal.h"
+#include "pre_resolved_binding.h"
 #include "../uma/uma_buffer_refresh.h"
 #include "uma_content_hash.h"
 #include "uav_shadow_copy.h"
@@ -281,20 +282,21 @@ bool HashOptTableTokenPrefix(
     return true;
 }
 
-OptComputeTableScan ScanOptComputeTableTokens(
+void ScanOptComputeTableTokensInto(
     UINT64 titleHandle,
     UINT tableCount,
     bool collectComputeViews,
-    std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> prefixOut) noexcept
+    std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> prefixOut,
+    OptComputeTableScan& res) noexcept
 try
 {
-    OptComputeTableScan res{};
+    res.ResetPreservingCapacity();
     if (titleHandle < 0x10000ull || tableCount == 0u) {
-        return res;
+        return;
     }
     using Bridge = pc_compat::ScarlettDescriptorBridge;
     if (UINT64{tableCount} * sizeof(Bridge::CpuMirrorToken) > UINTPTR_MAX - titleHandle) {
-        return res;
+        return;
     }
     res.allSlotsMirrored = true;
     res.ordinarySrvOnly = true;
@@ -317,7 +319,8 @@ try
         const SIZE_T byteCount = static_cast<SIZE_T>(chunkCount) * sizeof(Bridge::CpuMirrorToken);
         if (!CopyTitleTableBytes(
                 chunk, srcBase + static_cast<SIZE_T>(offset) * sizeof(Bridge::CpuMirrorToken), byteCount)) {
-            return OptComputeTableScan{};
+            res.ResetPreservingCapacity();
+            return;
         }
         if (offset < prefixOut.size()) {
             const UINT copyN = (std::min)(
@@ -419,10 +422,20 @@ try
         populatedH0, populatedH1, res.populatedEnd, res.populatedDigestLo, res.populatedDigestHi);
     FinalizeOptTokenDigest(h0, h1, tableCount, res.tokenDigestLo, res.tokenDigestHi);
     res.cacheable = (!res.hasCbvToken || res.cbvPayloadsHashed);
-    return res;
 }
 catch (...) {
-    return {};
+    res.ResetPreservingCapacity();
+}
+
+OptComputeTableScan ScanOptComputeTableTokens(
+    UINT64 titleHandle,
+    UINT tableCount,
+    bool collectComputeViews,
+    std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> prefixOut) noexcept
+{
+    OptComputeTableScan res{};
+    ScanOptComputeTableTokensInto(titleHandle, tableCount, collectComputeViews, prefixOut, res);
+    return res;
 }
 
 UINT ComputeTableUmaBufferRefreshCount(
@@ -489,6 +502,7 @@ void OptComputeListState::ResetForGeneration(
     ID3D12GraphicsCommandList* inDesktop,
     binding_common::BindingCacheVersion version) noexcept
 {
+    ClearDispatchScratchRefs();
     list = inList;
     desktop = inDesktop;
     recGen = version.recording;
@@ -523,6 +537,21 @@ void OptComputeListState::InvalidateResourcePreparation(binding_common::BindingC
     bindSame.valid = false;
     for (auto& e : tableCache) {
         e.valid = false;
+    }
+}
+
+void OptComputeListState::OnRegistryOrCopyEpochChanged(binding_common::BindingCacheVersion version) noexcept
+{
+    const bool copiesChanged = (bindingVersion.copies != version.copies);
+    bindingVersion = version;
+    bindSame.valid = false;
+    if (copiesChanged) {
+        for (auto& e : tableCache) {
+            if (e.valid && e.isDirectVisible) {
+                e.uavShadowChecked = false;
+                e.hasDirectUavShadows = true;
+            }
+        }
     }
 }
 
@@ -629,8 +658,10 @@ OptComputeListState* AcquireOptComputeListState(
                 st.versionBridge != self->descriptors.get() ||
                 st.bindingVersion.heap != version.heap) {
                 st.ResetForGeneration(self, desktop, version);
-            } else if (st.bindingVersion != version) {
+            } else if (st.bindingVersion.mirror != version.mirror) {
                 st.InvalidateResourcePreparation(version);
+            } else if (st.bindingVersion != version) {
+                st.OnRegistryOrCopyEpochChanged(version);
             }
             return &st;
         }
@@ -653,19 +684,24 @@ void AppendUniqueResource(std::vector<ID3D12Resource*>& resources, ID3D12Resourc
     }
 }
 
-AliasTableAccess ScanTableAliasAccess(
+void ScanTableAliasAccessInto(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
     UINT tableCount,
     const OptComputeTableScan* scan,
     bool scanUavs,
     bool collectTextures,
-    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens)
+    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
+    AliasTableAccess& access)
 {
-    AliasTableAccess access;
+    access.boundTwins.clear();
+    access.writers.clear();
+    access.textures.clear();
+    access.complete = false;
+    access.cacheable = false;
     if (!descriptors || !descriptors->CpuCopyMirrorEnabled() ||
         titleHandle < 0x10000ull || tableCount == 0u) {
-        return access;
+        return;
     }
     using Bridge = pc_compat::ScarlettDescriptorBridge;
     auto& aliases = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
@@ -823,6 +859,20 @@ AliasTableAccess ScanTableAliasAccess(
         scanSlotsRange(tableCount, true);
     }
     access.cacheable = access.cacheable && access.complete;
+}
+
+AliasTableAccess ScanTableAliasAccess(
+    const pc_compat::ScarlettDescriptorBridge* descriptors,
+    UINT64 titleHandle,
+    UINT tableCount,
+    const OptComputeTableScan* scan,
+    bool scanUavs,
+    bool collectTextures,
+    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens)
+{
+    AliasTableAccess access;
+    ScanTableAliasAccessInto(
+        descriptors, titleHandle, tableCount, scan, scanUavs, collectTextures, preScannedTokens, access);
     return access;
 }
 
@@ -931,7 +981,8 @@ bool TryDispatchBindSameFast(
     UINT rawThreadsX,
     UINT64 curDesktopEpoch,
     UINT64 registryEpoch,
-    uint64_t curDirectMirrorEpoch) noexcept
+    uint64_t curDirectMirrorEpoch,
+    const binding_detail::PreResolvedComputeBinding* preResolved) noexcept
 {
     auto& snap = state.bindSame;
     if (!snap.valid ||
@@ -994,31 +1045,67 @@ bool TryDispatchBindSameFast(
     const UINT64 curConstEpoch = self->computeRecording.StageConstEpoch();
     if (curConstEpoch != snap.constEpoch) {
         bool anyChanged = false;
-        for (const auto& u : plan.cs.userData) {
-            if (u.rootKind != pc_compat::translated_shader_cache::kRootKindConstants) {
-                continue;
+        if (preResolved && preResolved->canUseFastPack) {
+            for (const auto& run : preResolved->constRuns) {
+                if (UINT32{run.destUdIndex} + UINT32{run.count} > snap.udCount ||
+                    UINT32{run.srcDword} + UINT32{run.count} >
+                        pc_compat::scarlett_compute::StagedRootConstants::kMaxDwordsPerParam) {
+                    snap.valid = false;
+                    return false;
+                }
+                const UINT32* ptr = nullptr;
+                UINT stagedCount = 0u;
+                if (self->computeRecording.TryGetStagedConstantsPadded(run.titleSlot, ptr, stagedCount) && ptr) {
+                    for (UINT i = 0u; i < run.count; ++i) {
+                        const UINT src = UINT{run.srcDword} + i;
+                        const UINT32 val = (src < stagedCount) ? ptr[src] : 0u;
+                        const UINT dst = UINT{run.destUdIndex} + i;
+                        if (snap.udDwords[dst] != val) {
+                            snap.udDwords[dst] = val;
+                            anyChanged = true;
+                        }
+                    }
+                } else if (run.rootAllowsZeroFallback &&
+                           UINT32{run.srcDword} + UINT32{run.count} <= run.rootNum32BitValues) {
+                    for (UINT i = 0u; i < run.count; ++i) {
+                        const UINT dst = UINT{run.destUdIndex} + i;
+                        if (snap.udDwords[dst] != 0u) {
+                            snap.udDwords[dst] = 0u;
+                            anyChanged = true;
+                        }
+                    }
+                } else {
+                    snap.valid = false;
+                    return false;
+                }
             }
-            if (u.index >= snap.udCount ||
-                u.dword >= pc_compat::scarlett_compute::StagedRootConstants::kMaxDwordsPerParam) {
-                snap.valid = false;
-                return false;
-            }
-            UINT32 val = 0u;
-            const UINT32* ptr = nullptr;
-            UINT stagedCount = 0u;
-            if (self->computeRecording.TryGetStagedConstantsPadded(u.slot, ptr, stagedCount) && ptr) {
-                val = (u.dword < stagedCount) ? ptr[u.dword] : 0u;
-            } else if (u.slot < activeRoot.params.size() &&
-                       activeRoot.params[u.slot].type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS &&
-                       u.dword < activeRoot.params[u.slot].num32BitValues) {
-                val = 0u;
-            } else {
-                snap.valid = false;
-                return false;
-            }
-            if (snap.udDwords[u.index] != val) {
-                snap.udDwords[u.index] = val;
-                anyChanged = true;
+        } else {
+            for (const auto& u : plan.cs.userData) {
+                if (u.rootKind != pc_compat::translated_shader_cache::kRootKindConstants) {
+                    continue;
+                }
+                if (u.index >= snap.udCount ||
+                    u.dword >= pc_compat::scarlett_compute::StagedRootConstants::kMaxDwordsPerParam) {
+                    snap.valid = false;
+                    return false;
+                }
+                UINT32 val = 0u;
+                const UINT32* ptr = nullptr;
+                UINT stagedCount = 0u;
+                if (self->computeRecording.TryGetStagedConstantsPadded(u.slot, ptr, stagedCount) && ptr) {
+                    val = (u.dword < stagedCount) ? ptr[u.dword] : 0u;
+                } else if (u.slot < activeRoot.params.size() &&
+                           activeRoot.params[u.slot].type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS &&
+                           u.dword < activeRoot.params[u.slot].num32BitValues) {
+                    val = 0u;
+                } else {
+                    snap.valid = false;
+                    return false;
+                }
+                if (snap.udDwords[u.index] != val) {
+                    snap.udDwords[u.index] = val;
+                    anyChanged = true;
+                }
             }
         }
         if (anyChanged && snap.udCount > 0u) {
@@ -1647,5 +1734,511 @@ void BindOptComputeRootVa(
 }
 
 } // namespace cmdlist_binding_detail
+
+namespace binding_detail {
+
+namespace {
+
+size_t HashBindingPair(const void* a, const void* b, size_t setMask) noexcept
+{
+    uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(a)) ^
+                 (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(b)) * 0x9E3779B185EBCA87ull);
+    x ^= x >> 33u;
+    x *= 0xFF51AFD7ED558CCDull;
+    x ^= x >> 33u;
+    return static_cast<size_t>(x) & setMask;
+}
+
+void BuildPreResolvedComputeBinding(
+    const pc_compat::translated_shader_cache::TranslatedComputePlan& plan,
+    const pc_compat::scarlett_compute::RootSignatureCatalog::Entry& activeRoot,
+    PreResolvedComputeBinding& out)
+{
+    namespace cache = pc_compat::translated_shader_cache;
+    out = {};
+    out.access = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(plan, plan.cs.psv0);
+    out.indexesGlobalHeap = (plan.cs.featureMask & cache::kFeatDirectHeap) != 0u;
+    out.hasSlotStrides = (plan.cs.featureMask & cache::kFeatSlotStrides) != 0u;
+    out.hasRootDescriptors = !plan.rootDescriptors.empty();
+    out.hasBoundedRoots = std::any_of(
+        plan.rootDescriptors.begin(), plan.rootDescriptors.end(),
+        [](const auto& root) noexcept { return root.boundedTable; });
+    out.effectiveUdCount = (std::max)(plan.cs.userDataDwords, 1u);
+    out.canUseFastPack = (out.effectiveUdCount <= cache::kMaxUserDataDwords);
+
+    std::array<uint64_t, (cache::kMaxUserDataDwords + 63u) / 64u> writtenUdMask{};
+    uint64_t seenRootAddrSlotMask = 0ull;
+    constexpr uint32_t kMaxConstDwords =
+        pc_compat::scarlett_compute::StagedRootConstants::kMaxDwordsPerParam;
+
+    for (const auto& u : plan.cs.userData) {
+        if (u.index >= out.effectiveUdCount) {
+            out.canUseFastPack = false;
+        } else if (u.index < cache::kMaxUserDataDwords) {
+            const uint64_t bit = uint64_t{1} << (u.index % 64u);
+            auto& word = writtenUdMask[u.index / 64u];
+            if ((word & bit) != 0ull) {
+                out.canUseFastPack = false;
+            } else {
+                word |= bit;
+            }
+        }
+
+        if (u.rootKind == cache::kRootKindConstants) {
+            const bool rootAllowsZeroFallback =
+                u.slot < activeRoot.params.size() &&
+                activeRoot.params[u.slot].type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            const uint32_t rootNum32 = rootAllowsZeroFallback
+                ? activeRoot.params[u.slot].num32BitValues : 0u;
+            if (u.dword >= kMaxConstDwords || u.index >= 256u || u.dword >= 256u) {
+                out.canUseFastPack = false;
+                continue;
+            }
+            if (!out.constRuns.empty()) {
+                auto& back = out.constRuns.back();
+                const bool prevInRootRange = back.srcDword < back.rootNum32BitValues;
+                const bool curInRootRange = u.dword < rootNum32;
+                if (back.titleSlot == u.slot &&
+                    UINT32{back.destUdIndex} + UINT32{back.count} == u.index &&
+                    UINT32{back.srcDword} + UINT32{back.count} == u.dword &&
+                    back.count < 255u &&
+                    prevInRootRange == curInRootRange) {
+                    ++back.count;
+                    continue;
+                }
+            }
+            PreResolvedComputeBinding::ConstRun run{};
+            run.titleSlot = u.slot;
+            run.destUdIndex = static_cast<uint8_t>(u.index);
+            run.srcDword = static_cast<uint8_t>(u.dword);
+            run.count = 1u;
+            run.rootAllowsZeroFallback = rootAllowsZeroFallback;
+            run.rootNum32BitValues = rootNum32;
+            out.constRuns.push_back(run);
+        } else if (u.rootKind == cache::kRootKindTable) {
+            out.hasTableUd = true;
+            PreResolvedComputeBinding::TableSlotPlan* target = nullptr;
+            for (auto& existing : out.tables) {
+                if (existing.titleSlot == u.slot) {
+                    target = &existing;
+                    break;
+                }
+            }
+            if (!target) {
+                PreResolvedComputeBinding::TableSlotPlan t{};
+                t.titleSlot = u.slot;
+                out.tables.push_back(t);
+                target = &out.tables.back();
+            }
+            if (target->udIndexCount < PreResolvedComputeBinding::TableSlotPlan::kMaxUdTargets &&
+                u.index < 256u) {
+                target->udIndices[target->udIndexCount++] = static_cast<uint8_t>(u.index);
+            } else {
+                out.canUseFastPack = false;
+            }
+        } else if (u.rootKind == cache::kRootKindOther) {
+            switch (u.otherCode) {
+            case cache::kUserBvhEmpty:
+                out.readsBvhState = true;
+                break;
+            case cache::kUserDispatchThreadsX:
+                out.hasDispatchThreadsXUd = true;
+                break;
+            case cache::kUserViewAddressLo:
+            case cache::kUserViewAddressHi: {
+                out.hasViewAddrSpecialUd = true;
+                bool dup = false;
+                for (const auto& existing : out.memViewAddrEntries) {
+                    if (existing.slot == u.slot && existing.dword == u.dword) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    out.memViewAddrEntries.push_back({u.slot, u.dword});
+                }
+                break;
+            }
+            case cache::kUserRootAddressLo:
+            case cache::kUserRootAddressHi: {
+                out.hasRootAddrUd = true;
+                const uint64_t slotBit = (u.slot < 64u) ? (uint64_t{1} << u.slot) : 0ull;
+                bool dup = (slotBit != 0ull && (seenRootAddrSlotMask & slotBit) != 0ull);
+                if (!dup && slotBit == 0ull) {
+                    for (const auto& existing : out.memRootAddrSlots) {
+                        if (existing.slot == u.slot) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                }
+                if (!dup) {
+                    seenRootAddrSlotMask |= slotBit;
+                    const bool isUav =
+                        u.slot < activeRoot.params.size() &&
+                        activeRoot.params[u.slot].type == D3D12_ROOT_PARAMETER_TYPE_UAV;
+                    out.memRootAddrSlots.push_back({u.slot, isUav});
+                }
+                break;
+            }
+            case cache::kUserMemoryBase:
+            case cache::kUserViewBias:
+            case cache::kUserNanSlot:
+                break;
+            default:
+                out.canUseFastPack = false;
+                break;
+            }
+            out.specialUds.push_back({u.index, u.slot, u.otherCode, u.dword});
+        } else {
+            out.canUseFastPack = false;
+        }
+    }
+
+    // Pre-validate static half-view contract once per (plan, root).
+    out.planHasHalfViews =
+        (((plan.featureMask | plan.cs.featureMask) & cache::kFeatHalfViews) != 0u) ||
+        plan.cs.HasHalfViews();
+    if (out.planHasHalfViews) {
+        if (!plan.cs.HasHalfViews()) {
+            out.halfViewsStaticValid = false;
+            out.halfViewsFailIsLimit = false;
+            out.halfViewsStaticFailReason = "translated-half-views-missing-metadata";
+        } else {
+            constexpr UINT kMaxHalfViewSpan = 4096u;
+            for (const auto& place : plan.cs.halfViews) {
+                if (!place.IsDescriptorSlotAligned()) {
+                    out.halfViewsStaticValid = false;
+                    out.halfViewsFailIsLimit = false;
+                    out.halfViewsStaticFailReason = "translated-half-views-unaligned-place";
+                    out.halfViewsStaticFailSlot = place.rootSlot;
+                    break;
+                }
+                bool inUserDataTable = false;
+                for (const auto& t : out.tables) {
+                    if (t.titleSlot == place.rootSlot) {
+                        inUserDataTable = true;
+                        break;
+                    }
+                }
+                bool isRootDesc = false;
+                for (const auto& rd : plan.rootDescriptors) {
+                    if (rd.titleSlot == place.rootSlot) {
+                        isRootDesc = true;
+                        break;
+                    }
+                }
+                const uint32_t relIdx = place.DescriptorIndex();
+                if (place.rootSlot >= cache::kMinSyntheticRootSlot ||
+                    !inUserDataTable || isRootDesc ||
+                    !activeRoot.AcceptsDescriptorTable(place.rootSlot)) {
+                    out.halfViewsStaticValid = false;
+                    out.halfViewsFailIsLimit = false;
+                    out.halfViewsStaticFailReason = "translated-half-views-unsupported-slot";
+                    out.halfViewsStaticFailSlot = place.rootSlot;
+                    break;
+                }
+                if (relIdx == UINT32_MAX || relIdx + 1u > kMaxHalfViewSpan ||
+                    (plan.viewHeapLimit != 0u && relIdx >= plan.viewHeapLimit)) {
+                    out.halfViewsStaticValid = false;
+                    out.halfViewsFailIsLimit = true;
+                    out.halfViewsStaticFailReason = "translated-half-views-slot-oob";
+                    out.halfViewsStaticFailSlot = place.rootSlot;
+                    break;
+                }
+                if (std::find(out.halfViewRequiredSlots.begin(), out.halfViewRequiredSlots.end(),
+                              place.rootSlot) == out.halfViewRequiredSlots.end()) {
+                    out.halfViewRequiredSlots.push_back(place.rootSlot);
+                }
+            }
+        }
+    }
+
+    // Pre-resolve descriptor table metadata, half-view slices, and root table estimates.
+    constexpr UINT kMaxHalfViewSpan = 4096u;
+    for (auto& t : out.tables) {
+        const uint8_t titleSlot = t.titleSlot;
+        const bool acceptsTable = activeRoot.AcceptsDescriptorTable(titleSlot);
+        t.boundedTable = acceptsTable &&
+            !activeRoot.params[titleSlot].tableHasUnboundedRange &&
+            activeRoot.params[titleSlot].tableDescriptorCount != 0u;
+        const bool rootHasCbv = activeRoot.TableHasCbvRange(titleSlot);
+        const auto shaderSpan = plan.cs.TableSpan(titleSlot);
+        t.shaderSpanDescriptors = shaderSpan.descriptors;
+        const UINT rawBoundedCount = t.boundedTable
+            ? activeRoot.params[titleSlot].tableDescriptorCount : 0u;
+        t.samplerTable = acceptsTable &&
+            !activeRoot.params[titleSlot].ranges.empty() &&
+            activeRoot.params[titleSlot].ranges.front().rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+
+        if (out.planHasHalfViews) {
+            std::array<uint32_t, 64u> halfViewSlots{};
+            uint32_t halfViewCount = 0u;
+            uint32_t halfRequiredSpan = 0u;
+            uint32_t halfUnalignedCount = 0u;
+            if (!pc_compat::CollectHalfViewRelativeSlotsForTable(
+                    plan.cs.halfViews, titleSlot, 0u,
+                    halfViewSlots.data(), static_cast<uint32_t>(halfViewSlots.size()),
+                    halfViewCount, &halfRequiredSpan, &halfUnalignedCount) ||
+                halfUnalignedCount != 0u) {
+                t.halfViewStaticError = true;
+                t.halfViewStaticFailReason = "half-view-invalid-places";
+            } else if (halfViewCount > 0u) {
+                if (halfRequiredSpan == 0u || halfRequiredSpan > kMaxHalfViewSpan) {
+                    t.halfViewStaticError = true;
+                    t.halfViewStaticFailReason = "half-view-invalid-span";
+                } else {
+                    t.slotHasHalfViews = true;
+                    t.halfRequiredSpan = halfRequiredSpan;
+                    t.halfViewOffset = static_cast<uint32_t>(out.flatHalfViewSlots.size());
+                    t.halfViewCount = halfViewCount;
+                    out.flatHalfViewSlots.insert(
+                        out.flatHalfViewSlots.end(),
+                        halfViewSlots.data(), halfViewSlots.data() + halfViewCount);
+                    t.halfViewSig = pc_compat::ComputeHalfViewOverrideSignature(
+                        std::span<const uint32_t>(halfViewSlots.data(), halfViewCount));
+                }
+            }
+        }
+
+        if (shaderSpan.descriptors != 0u) {
+            t.baseTableCount = shaderSpan.descriptors;
+        } else if (t.boundedTable) {
+            t.baseTableCount = rawBoundedCount;
+        } else {
+            t.baseTableCount = activeRoot.EstimateTableDescriptorCount(titleSlot, 64u, UINT_MAX);
+        }
+        if (t.slotHasHalfViews) {
+            t.baseTableCount = (std::max)(t.baseTableCount, t.halfRequiredSpan);
+        }
+        t.shaderMayReadCbv = (shaderSpan.descriptors != 0u) ? shaderSpan.hasCbv : rootHasCbv;
+        t.reqFullSpan = t.slotHasHalfViews || shaderSpan.descriptors != 0u || t.boundedTable;
+    }
+
+    if (plan.memory.Required()) {
+        const UINT paramLimit = static_cast<UINT>((std::min)(
+            activeRoot.params.size(),
+            static_cast<size_t>(pc_compat::scarlett_compute::ComputeCommandRecording::kMaxRootTables)));
+        for (UINT slot = 0u; slot < paramLimit; ++slot) {
+            if (activeRoot.params[slot].type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+                out.memBuilderUavRootSlots.push_back(static_cast<uint8_t>(slot));
+            }
+        }
+    }
+
+    if (out.hasBoundedRoots) {
+        out.rootDescViewBias.resize(plan.rootDescriptors.size());
+        for (size_t i = 0u; i < plan.rootDescriptors.size(); ++i) {
+            const auto& rd = plan.rootDescriptors[i];
+            if (!rd.boundedTable) {
+                continue;
+            }
+            auto& dst = out.rootDescViewBias[i];
+            for (const auto& su : out.specialUds) {
+                if (su.otherCode == cache::kUserViewBias &&
+                    su.slot == rd.titleSlot &&
+                    su.udIndex < cache::kMaxUserDataDwords) {
+                    if (dst.count < PreResolvedComputeBinding::RootDescViewBias::kMaxTargets &&
+                        su.udIndex < 256u) {
+                        dst.udIndices[dst.count++] = static_cast<uint8_t>(su.udIndex);
+                    } else {
+                        dst.overflowed = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void BuildPreResolvedGraphicsTablePlan(
+    const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan,
+    PreResolvedGraphicsTablePlan& out)
+{
+    namespace cache = pc_compat::translated_shader_cache;
+    out.slots.clear();
+    out.hasAnyTableUd = false;
+    constexpr size_t kMaxGfxTableSlots = pc_compat::scarlett_compute::StagedRootConstants::kMaxParams;
+
+    const auto includeStage = [&](const cache::TranslatedStagePlan& stage) {
+        uint64_t seenStageMask = 0ull;
+        for (const auto& entry : stage.userData) {
+            if (entry.rootKind != cache::kRootKindTable || entry.slot >= kMaxGfxTableSlots) {
+                continue;
+            }
+            const uint64_t bit = uint64_t{1} << entry.slot;
+            if ((seenStageMask & bit) != 0ull) {
+                continue;
+            }
+            seenStageMask |= bit;
+            out.hasAnyTableUd = true;
+            PreResolvedGraphicsTablePlan::SlotSpec* spec = nullptr;
+            for (auto& existing : out.slots) {
+                if (existing.slot == entry.slot) {
+                    spec = &existing;
+                    break;
+                }
+            }
+            if (!spec) {
+                PreResolvedGraphicsTablePlan::SlotSpec s{};
+                s.slot = entry.slot;
+                out.slots.push_back(s);
+                spec = &out.slots.back();
+            }
+            const auto span = stage.TableSpan(entry.slot);
+            if (span.descriptors != 0u) {
+                spec->shaderDescriptors = (std::max)(spec->shaderDescriptors, span.descriptors);
+                spec->shaderHasCbv |= span.hasCbv;
+            } else {
+                spec->needsRootFallback = true;
+            }
+        }
+    };
+
+    includeStage(plan.hasMs ? plan.ms : plan.vs);
+    if (plan.hasPs) {
+        includeStage(plan.ps);
+    }
+}
+
+} // namespace
+
+const PreResolvedComputeBinding* AcquirePreResolvedComputeBinding(
+    const std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedComputePlan>& planSp,
+    const std::shared_ptr<const pc_compat::scarlett_compute::RootSignatureCatalog::Entry>& rootSp) noexcept
+try
+{
+    if (!planSp || !rootSp) {
+        return nullptr;
+    }
+    static constexpr size_t kSetCount = 32u;
+    static constexpr size_t kWays = 2u;
+    struct Way {
+        bool valid = false;
+        const pc_compat::translated_shader_cache::TranslatedComputePlan* planPtr = nullptr;
+        const pc_compat::scarlett_compute::RootSignatureCatalog::Entry* rootPtr = nullptr;
+        std::weak_ptr<const pc_compat::translated_shader_cache::TranslatedComputePlan> planWeak;
+        std::weak_ptr<const pc_compat::scarlett_compute::RootSignatureCatalog::Entry> rootWeak;
+        PreResolvedComputeBinding binding{};
+    };
+    struct Set {
+        std::array<Way, kWays> ways{};
+        uint8_t nextVictim = 0u;
+    };
+    struct Cache {
+        std::array<Set, kSetCount> sets{};
+    };
+    static thread_local std::unique_ptr<Cache> s_cache;
+    Cache* cache = s_cache.get();
+    if (!cache) {
+        s_cache = std::make_unique<Cache>();
+        cache = s_cache.get();
+    }
+    const auto* const planPtr = planSp.get();
+    const auto* const rootPtr = rootSp.get();
+    auto& set = cache->sets[HashBindingPair(planPtr, rootPtr, kSetCount - 1u)];
+    for (size_t w = 0u; w < kWays; ++w) {
+        auto& way = set.ways[w];
+        if (way.valid && way.planPtr == planPtr && way.rootPtr == rootPtr &&
+            !way.planWeak.expired() && !way.rootWeak.expired()) {
+            set.nextVictim = static_cast<uint8_t>(w ^ 1u);
+            return &way.binding;
+        }
+    }
+    const size_t victim = static_cast<size_t>(set.nextVictim & 1u);
+    set.nextVictim = static_cast<uint8_t>(victim ^ 1u);
+    auto& dst = set.ways[victim];
+    dst.valid = false;
+    BuildPreResolvedComputeBinding(*planPtr, *rootPtr, dst.binding);
+    dst.planPtr = planPtr;
+    dst.rootPtr = rootPtr;
+    dst.planWeak = planSp;
+    dst.rootWeak = rootSp;
+    dst.valid = true;
+    return &dst.binding;
+}
+catch (...) {
+    return nullptr;
+}
+
+const PreResolvedGraphicsTablePlan* AcquirePreResolvedGraphicsTablePlan(
+    const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan) noexcept
+try
+{
+    static constexpr size_t kSetCount = 32u;
+    static constexpr size_t kWays = 2u;
+    struct Way {
+        bool valid = false;
+        const pc_compat::translated_shader_cache::TranslatedGraphicsPlan* planPtr = nullptr;
+        std::array<uint8_t, 32> hostIdentity{};
+        std::array<uint8_t, 32> primarySha256{};
+        std::array<uint8_t, 32> psSha256{};
+        bool hasMs = false;
+        bool hasPs = false;
+        size_t primaryUdSize = 0u;
+        size_t psUdSize = 0u;
+        PreResolvedGraphicsTablePlan tablePlan{};
+    };
+    struct Set {
+        std::array<Way, kWays> ways{};
+        uint8_t nextVictim = 0u;
+    };
+    struct Cache {
+        std::array<Set, kSetCount> sets{};
+    };
+    static thread_local std::unique_ptr<Cache> s_cache;
+    Cache* cache = s_cache.get();
+    if (!cache) {
+        s_cache = std::make_unique<Cache>();
+        cache = s_cache.get();
+    }
+    auto hasAnyNonZero = [](const std::array<uint8_t, 32>& a) noexcept -> bool {
+        for (uint8_t b : a) {
+            if (b != 0u) return true;
+        }
+        return false;
+    };
+    const bool hasStableIdentity =
+        hasAnyNonZero(plan.hostPipelineIdentity) ||
+        hasAnyNonZero(plan.primarySha256) ||
+        hasAnyNonZero(plan.psSha256);
+    const auto* const planPtr = &plan;
+    const size_t primaryUdSize = (plan.hasMs ? plan.ms : plan.vs).userData.size();
+    const size_t psUdSize = plan.hasPs ? plan.ps.userData.size() : 0u;
+    auto& set = cache->sets[HashBindingPair(planPtr, nullptr, kSetCount - 1u)];
+    if (hasStableIdentity) {
+        for (size_t w = 0u; w < kWays; ++w) {
+            auto& way = set.ways[w];
+            if (way.valid && way.planPtr == planPtr &&
+                way.hasMs == plan.hasMs && way.hasPs == plan.hasPs &&
+                way.primaryUdSize == primaryUdSize && way.psUdSize == psUdSize &&
+                way.hostIdentity == plan.hostPipelineIdentity &&
+                way.primarySha256 == plan.primarySha256 &&
+                way.psSha256 == plan.psSha256) {
+                set.nextVictim = static_cast<uint8_t>(w ^ 1u);
+                return &way.tablePlan;
+            }
+        }
+    }
+    const size_t victim = static_cast<size_t>(set.nextVictim & 1u);
+    set.nextVictim = static_cast<uint8_t>(victim ^ 1u);
+    auto& dst = set.ways[victim];
+    dst.valid = false;
+    BuildPreResolvedGraphicsTablePlan(plan, dst.tablePlan);
+    dst.planPtr = planPtr;
+    dst.hostIdentity = plan.hostPipelineIdentity;
+    dst.primarySha256 = plan.primarySha256;
+    dst.psSha256 = plan.psSha256;
+    dst.hasMs = plan.hasMs;
+    dst.hasPs = plan.hasPs;
+    dst.primaryUdSize = primaryUdSize;
+    dst.psUdSize = psUdSize;
+    dst.valid = hasStableIdentity;
+    return &dst.tablePlan;
+}
+catch (...) {
+    return nullptr;
+}
+
+} // namespace binding_detail
 
 } // namespace pc_compat::d3d12_internal

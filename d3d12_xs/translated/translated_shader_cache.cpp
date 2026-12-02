@@ -1393,11 +1393,48 @@ try
     // for this pack, independently of worker scheduling or title draw order.
     std::map<StaticSamplerWords, D3D12_STATIC_SAMPLER_DESC> unique;
     const bool anisoPointMip = DeviceSupportsAnisoPointMipCached(device);
+    std::vector<uint8_t> ownedRaw;
     for (const auto& entry : index_) {
         if ((entry.featureMask & kFeatStaticSamplers) == 0u) continue;
-        TranslatedShaderRecord record;
-        if (!LoadRecordFromEntry(entry, record)) return E_FAIL;
-        for (const auto& sampler : record.staticSamplers) {
+        std::span<const uint8_t> rawSpan;
+        if (!AcquirePackRecordSpan(file_, mappedView_, fileSize_, entry, ownedRaw, rawSpan)) {
+            return E_FAIL;
+        }
+        ParsedPcshRecordLayout layout{};
+        if (!ParsePcshRecordHeaderLayout(rawSpan, static_cast<Stage>(entry.stage), layout) ||
+            layout.targetFlags != header_.targetFlags ||
+            layout.viewHeapLimit != header_.viewHeapLimit ||
+            layout.rawViewsBase != header_.rawViewsBase ||
+            layout.featureMask != entry.featureMask ||
+            (layout.featureMask & ~kKnownPcshFeatures) != 0u ||
+            ((layout.featureMask & kFeatHalfViews) != 0u && !header_.HasHalfViews()) ||
+            ((layout.featureMask & kFeatBvhEmptyBranch) != 0u && (header_.targetFlags & 8u) == 0u) ||
+            std::memcmp(rawSpan.data() + 56u, entry.sourceSha256.data(), 32u) != 0 ||
+            std::memcmp(rawSpan.data() + 88u, entry.sourceDxbcHash.data(), 16u) != 0) {
+            return E_FAIL;
+        }
+        const size_t sampOff = static_cast<size_t>(kRecordHeaderBytes) +
+            static_cast<size_t>(layout.udCount) * 16u;
+        const size_t sampBytes = static_cast<size_t>(layout.sampCount) * 40u;
+        if (sampOff > layout.dxilOffset || sampBytes > layout.dxilOffset - sampOff) {
+            return E_FAIL;
+        }
+        bytesRead_.fetch_add(mappedView_ ? (sampOff + sampBytes) : entry.recordSize,
+                             std::memory_order_relaxed);
+        const uint8_t* p = rawSpan.data() + sampOff;
+        for (uint32_t i = 0u; i < layout.sampCount; ++i) {
+            const uint8_t* sp = p + static_cast<size_t>(i) * 40u;
+            StaticSamplerSpec sampler{};
+            sampler.filter = detail::ReadU32(sp);
+            sampler.address[0] = detail::ReadU32(sp + 4u);
+            sampler.address[1] = detail::ReadU32(sp + 8u);
+            sampler.address[2] = detail::ReadU32(sp + 12u);
+            sampler.mipLodBias = ReadF32(sp + 16u);
+            sampler.maxAnisotropy = detail::ReadU32(sp + 20u);
+            sampler.comparison = detail::ReadU32(sp + 24u);
+            sampler.border = detail::ReadU32(sp + 28u);
+            sampler.minLod = ReadF32(sp + 32u);
+            sampler.maxLod = ReadF32(sp + 36u);
             const auto sd = detail::MakeNativeStaticSampler(sampler, anisoPointMip);
             const StaticSamplerWords key = EncodeStaticSamplerWords(sd);
             unique.try_emplace(key, sd);
