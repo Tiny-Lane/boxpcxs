@@ -26,7 +26,7 @@ bool ScarlettTranslatedPageDirectory::Impl::SnapshotPendingUploadsLocked(
     }
     if (dirtyChunks != 0u) {
         out.directoryDesc = directoryGpuBuffer->GetDesc();
-        out.directoryPayload.resize(static_cast<size_t>(uint64_t{dirtyChunks} * kDirectoryChunkBytes));
+        out.directoryPayload.Allocate(static_cast<size_t>(uint64_t{dirtyChunks} * kDirectoryChunkBytes));
         const auto* shadowBytes = reinterpret_cast<const uint8_t*>(directoryShadow.get());
 
         uint32_t chunksCopied = 0u;
@@ -134,7 +134,7 @@ bool ScarlettTranslatedPageDirectory::Impl::SnapshotPendingUploadsLocked(
             }
 
             if (stagingBytes != 0ull) {
-                out.arenaPayload.resize(static_cast<size_t>(stagingBytes));
+                out.arenaPayload.Allocate(static_cast<size_t>(stagingBytes));
                 for (const auto& span : out.arenaSpans) {
                     const Arena& arena = arenas[span.arenaIndex];
                     std::memcpy(
@@ -200,27 +200,59 @@ try
         return E_INVALIDARG;
     }
     const D3D12_RANGE noRead{0u, 0u};
+    // Match uploadStagingPool maxEntryBytes (8 MiB) so large arena/directory bursts
+    // always reuse pooled persistently-mapped staging slabs instead of creating and
+    // retiring unpooled multi-tens-of-MiB UPLOAD resources.
+    constexpr uint64_t kMaxStageChunkBytes = 8ull * 1024ull * 1024ull;
+
+    struct ChunkCopyOp {
+        ID3D12Resource* dstBuffer = nullptr;
+        uint64_t dstOffset = 0ull;
+        uint64_t localStageOffset = 0ull;
+        uint64_t byteCount = 0ull;
+    };
+    auto flushStageChunk = [&](const uint8_t* payloadBase,
+                               uint64_t payloadOffset,
+                               uint64_t chunkBytes,
+                               std::vector<ChunkCopyOp>& ops) -> HRESULT {
+        if (chunkBytes == 0ull || ops.empty()) {
+            ops.clear();
+            return S_OK;
+        }
+        pool_core::PooledBufferRecycler::AcquiredBuffer stage{};
+        const HRESULT hr = uploadStagingPool.Acquire(
+            snapshot.device.Get(), chunkBytes, stage);
+        if (FAILED(hr) || !stage.resource || !stage.mapped) {
+            return FAILED(hr) ? hr : E_OUTOFMEMORY;
+        }
+        std::memcpy(
+            stage.mapped,
+            payloadBase + payloadOffset,
+            static_cast<size_t>(chunkBytes));
+        if (!stage.pooled) {
+            stage.resource->Unmap(0u, &noRead);
+        }
+        for (const auto& op : ops) {
+            cmdList->CopyBufferRegion(
+                op.dstBuffer,
+                op.dstOffset,
+                stage.resource.Get(),
+                op.localStageOffset,
+                op.byteCount);
+        }
+        outRetainedResources.push_back(stage.resource);
+        if (outLeaseHolders && stage.lease) {
+            outLeaseHolders->push_back(stage.lease);
+        }
+        ops.clear();
+        return S_OK;
+    };
 
     // 1. Directory chunk upload.
     if (!snapshot.directoryRuns.empty() && !snapshot.directoryPayload.empty()) {
-        pool_core::PooledBufferRecycler::AcquiredBuffer dirStage{};
-        const HRESULT hr = uploadStagingPool.Acquire(
-            snapshot.device.Get(), snapshot.directoryPayload.size(), dirStage);
-        if (FAILED(hr) || !dirStage.resource || !dirStage.mapped) {
-            return FAILED(hr) ? hr : E_OUTOFMEMORY;
-        }
-        std::memcpy(dirStage.mapped, snapshot.directoryPayload.data(), snapshot.directoryPayload.size());
-        if (!dirStage.pooled) {
-            dirStage.resource->Unmap(0u, &noRead);
-        }
-
         outRetainedResources.push_back(snapshot.directoryGpuBuffer);
         if (snapshot.faultBuffer) {
             outRetainedResources.push_back(snapshot.faultBuffer);
-        }
-        outRetainedResources.push_back(dirStage.resource);
-        if (outLeaseHolders && dirStage.lease) {
-            outLeaseHolders->push_back(dirStage.lease);
         }
 
         const D3D12_RESOURCE_STATES finalState = finishInCommon
@@ -241,10 +273,50 @@ try
             toDest.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
             cmdList->ResourceBarrier(1u, &toDest);
         }
+        std::vector<ChunkCopyOp> dirChunkOps;
+        dirChunkOps.reserve(snapshot.directoryRuns.size());
+        uint64_t dirChunkPayloadOff = 0ull;
+        uint64_t dirChunkBytes = 0ull;
         for (const auto& run : snapshot.directoryRuns) {
-            cmdList->CopyBufferRegion(
-                snapshot.directoryGpuBuffer.Get(), run.byteOffset,
-                dirStage.resource.Get(), run.uploadOffset, run.byteCount);
+            uint64_t runDone = 0ull;
+            while (runDone < run.byteCount) {
+                if (dirChunkBytes == kMaxStageChunkBytes) {
+                    const HRESULT flushHr = flushStageChunk(
+                        snapshot.directoryPayload.data(), dirChunkPayloadOff, dirChunkBytes, dirChunkOps);
+                    if (FAILED(flushHr)) {
+                        return flushHr;
+                    }
+                    dirChunkPayloadOff += dirChunkBytes;
+                    dirChunkBytes = 0ull;
+                }
+                const uint64_t curPayloadOff = run.uploadOffset + runDone;
+                if (dirChunkBytes != 0ull && curPayloadOff != dirChunkPayloadOff + dirChunkBytes) {
+                    const HRESULT flushHr = flushStageChunk(
+                        snapshot.directoryPayload.data(), dirChunkPayloadOff, dirChunkBytes, dirChunkOps);
+                    if (FAILED(flushHr)) {
+                        return flushHr;
+                    }
+                    dirChunkPayloadOff = curPayloadOff;
+                    dirChunkBytes = 0ull;
+                } else if (dirChunkBytes == 0ull) {
+                    dirChunkPayloadOff = curPayloadOff;
+                }
+                const uint64_t slice = (std::min)(kMaxStageChunkBytes - dirChunkBytes, run.byteCount - runDone);
+                dirChunkOps.push_back({
+                    snapshot.directoryGpuBuffer.Get(),
+                    run.byteOffset + runDone,
+                    dirChunkBytes,
+                    slice});
+                dirChunkBytes += slice;
+                runDone += slice;
+            }
+        }
+        if (dirChunkBytes != 0ull) {
+            const HRESULT flushHr = flushStageChunk(
+                snapshot.directoryPayload.data(), dirChunkPayloadOff, dirChunkBytes, dirChunkOps);
+            if (FAILED(flushHr)) {
+                return flushHr;
+            }
         }
         D3D12_RESOURCE_BARRIER toRead{};
         toRead.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -260,17 +332,6 @@ try
 
     // 2. Arena delta upload.
     if (!snapshot.arenaSpans.empty() && !snapshot.arenaPayload.empty()) {
-        pool_core::PooledBufferRecycler::AcquiredBuffer arenaStage{};
-        const HRESULT hr = uploadStagingPool.Acquire(
-            snapshot.device.Get(), snapshot.arenaPayload.size(), arenaStage);
-        if (FAILED(hr) || !arenaStage.resource || !arenaStage.mapped) {
-            return FAILED(hr) ? hr : E_OUTOFMEMORY;
-        }
-        std::memcpy(arenaStage.mapped, snapshot.arenaPayload.data(), snapshot.arenaPayload.size());
-        if (!arenaStage.pooled) {
-            arenaStage.resource->Unmap(0u, &noRead);
-        }
-
         // Build lookup from arenaIndex -> gpuBuffer via touchedArenas (sorted by arenaIndex).
         std::vector<D3D12_RESOURCE_BARRIER> preBarriers;
         preBarriers.reserve(snapshot.touchedArenas.size());
@@ -289,19 +350,58 @@ try
             cmdList->ResourceBarrier(static_cast<UINT>(preBarriers.size()), preBarriers.data());
         }
 
+        std::vector<ChunkCopyOp> arenaChunkOps;
+        arenaChunkOps.reserve(snapshot.arenaSpans.size());
         size_t touchedCursor = 0u;
+        uint64_t arenaChunkPayloadOff = 0ull;
+        uint64_t arenaChunkBytes = 0ull;
         for (const auto& span : snapshot.arenaSpans) {
             while (touchedCursor < snapshot.touchedArenas.size() &&
                    snapshot.touchedArenas[touchedCursor].arenaIndex != span.arenaIndex) {
                 ++touchedCursor;
             }
-            if (touchedCursor < snapshot.touchedArenas.size()) {
-                cmdList->CopyBufferRegion(
-                    snapshot.touchedArenas[touchedCursor].gpuBuffer.Get(),
-                    span.destination,
-                    arenaStage.resource.Get(),
-                    span.stagingOffset,
-                    span.byteCount);
+            if (touchedCursor >= snapshot.touchedArenas.size()) {
+                continue;
+            }
+            ID3D12Resource* const dstBuffer = snapshot.touchedArenas[touchedCursor].gpuBuffer.Get();
+            uint64_t spanDone = 0ull;
+            while (spanDone < span.byteCount) {
+                if (arenaChunkBytes == kMaxStageChunkBytes) {
+                    const HRESULT flushHr = flushStageChunk(
+                        snapshot.arenaPayload.data(), arenaChunkPayloadOff, arenaChunkBytes, arenaChunkOps);
+                    if (FAILED(flushHr)) {
+                        return flushHr;
+                    }
+                    arenaChunkPayloadOff += arenaChunkBytes;
+                    arenaChunkBytes = 0ull;
+                }
+                const uint64_t curPayloadOff = span.stagingOffset + spanDone;
+                if (arenaChunkBytes != 0ull && curPayloadOff != arenaChunkPayloadOff + arenaChunkBytes) {
+                    const HRESULT flushHr = flushStageChunk(
+                        snapshot.arenaPayload.data(), arenaChunkPayloadOff, arenaChunkBytes, arenaChunkOps);
+                    if (FAILED(flushHr)) {
+                        return flushHr;
+                    }
+                    arenaChunkPayloadOff = curPayloadOff;
+                    arenaChunkBytes = 0ull;
+                } else if (arenaChunkBytes == 0ull) {
+                    arenaChunkPayloadOff = curPayloadOff;
+                }
+                const uint64_t slice = (std::min)(kMaxStageChunkBytes - arenaChunkBytes, span.byteCount - spanDone);
+                arenaChunkOps.push_back({
+                    dstBuffer,
+                    span.destination + spanDone,
+                    arenaChunkBytes,
+                    slice});
+                arenaChunkBytes += slice;
+                spanDone += slice;
+            }
+        }
+        if (arenaChunkBytes != 0ull) {
+            const HRESULT flushHr = flushStageChunk(
+                snapshot.arenaPayload.data(), arenaChunkPayloadOff, arenaChunkBytes, arenaChunkOps);
+            if (FAILED(flushHr)) {
+                return flushHr;
             }
         }
 
@@ -322,10 +422,6 @@ try
         }
         if (!postBarriers.empty()) {
             cmdList->ResourceBarrier(static_cast<UINT>(postBarriers.size()), postBarriers.data());
-        }
-        outRetainedResources.push_back(arenaStage.resource);
-        if (outLeaseHolders && arenaStage.lease) {
-            outLeaseHolders->push_back(arenaStage.lease);
         }
     }
 
@@ -399,7 +495,7 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
         return E_NOT_VALID_STATE;
     }
 
-    uint32_t submissionRoArmBudget = 512u;
+    uint32_t submissionRoArmBudget = 2048u;
     bool hasExplicitReferenceSet = (referencedArenaPages != nullptr);
 
     // Numeric references have no recording lease of their own. Protect them

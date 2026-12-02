@@ -692,11 +692,13 @@ PageSampleJob ScarlettTranslatedPageDirectory::Impl::BuildPageSampleJobLocked(
     job.readOnlyGuardEpoch = held.readOnlyGuardEpoch;
     job.readOnlyGuardRetryAfterMs = held.readOnlyGuardRetryAfterMs;
     job.readOnlyGuardAllocationBase = held.readOnlyGuardAllocationBase;
+    job.journalNonApplicableAllocBase = held.journalNonApplicableAllocBase;
     job.readOnlyGuardPfnSlot = held.readOnlyGuardPfnSlot;
     job.diagnosticStage = diagnosticStage;
     job.identityKind = held.identityKind;
     job.readOnlyGuardArmFailures = held.readOnlyGuardArmFailures;
     job.journalFailCount = held.journalFailCount;
+    job.journalSupport = held.journalSupport;
     job.watchJournalAdvance = held.watchJournalAdvance;
     job.readOnlyGuardTracked = held.readOnlyGuardTracked;
     job.neverUploaded = held.IsNeverUploaded();
@@ -729,11 +731,10 @@ void ScarlettTranslatedPageDirectory::Impl::SamplePageOutsideLock(
 
     auto& readOnlyPageGuard = ScarlettReadOnlyPageGuard::SharedInstance();
     const uint64_t curXmemGen = mapped_identity::MappingGeneration();
-    if (job.readOnlyGuardTracked &&
-        !job.initialUploadDeferred &&
-        curXmemGen != 0ull &&
-        curXmemGen == job.lastMappingGen) {
+    if (job.readOnlyGuardTracked && !job.initialUploadDeferred) {
         if (job.identityKind == 1 &&
+            curXmemGen != 0ull &&
+            curXmemGen == job.lastMappingGen &&
             readOnlyPageGuard.IsPageStillClean(
                 job.readOnlyGuardPrimaryPage,
                 job.readOnlyGuardPfnSlot,
@@ -742,6 +743,9 @@ void ScarlettTranslatedPageDirectory::Impl::SamplePageOutsideLock(
             out.roGuardFastGenSkip = true;
             return;
         }
+        // Private kind==0 RO-guard validates MEM_PRIVATE + AllocationBase + PAGE_READONLY
+        // directly via VirtualQuery, so unrelated xmem physical mapping generation bumps
+        // must not force redundant xmem identity queries.
         if (job.identityKind == 0 &&
             job.readOnlyGuardAllocationBase != 0ull &&
             readOnlyPageGuard.IsPrivatePageStillClean(
@@ -821,20 +825,43 @@ void ScarlettTranslatedPageDirectory::Impl::SamplePageOutsideLock(
     bool sampled = false;
     uint64_t observedEpoch = job.lastWriteWatchEpoch;
     if (journal && !effectiveNeverUploaded && out.preIdentity.kind != 1) {
-        const uint64_t nowMs = GetTickCount64();
         // MappingGeneration() tracks xmem physical mappings only; do not reset
         // failed WriteWatch backoff on unrelated xmem remaps for kind==0 pages.
         const bool kindChanged = (out.preIdentity.kind != job.identityKind);
-        const bool retryJournal = out.pfnChanged || kindChanged ||
-            nowMs >= job.journalRetryAfterMs;
+        const auto* const pagePtr =
+            reinterpret_cast<const void*>(static_cast<uintptr_t>(job.pageStart));
+        // If the page was previously classified non-WriteWatch, re-check lock-free
+        // whether xmem now tracks this VA (handles VA reuse into a WW reservation).
+        const bool xmemNowTracked =
+            (job.journalSupport == ArenaJournalSupport::NotApplicable) &&
+            journal->HasXmemWriteWatch(pagePtr, kPageBytes);
+        const bool permanentlyInapplicable =
+            (job.journalSupport == ArenaJournalSupport::NotApplicable) &&
+            !out.pfnChanged && !kindChanged && !xmemNowTracked;
+        const bool retryJournal = !permanentlyInapplicable &&
+            (out.pfnChanged || kindChanged || xmemNowTracked ||
+             GetTickCount64() >= job.journalRetryAfterMs);
         wwScratch.clear();
         if (retryJournal) {
-            sampled = journal->QueryDirtySubPages(
-                reinterpret_cast<const void*>(static_cast<uintptr_t>(job.pageStart)),
-                kPageBytes, job.lastWriteWatchEpoch, wwScratch, observedEpoch);
-            if (sampled) {
+            uint64_t queriedAllocBase = 0ull;
+            const auto qStatus = journal->QueryDirtySubPagesDetailed(
+                pagePtr, kPageBytes, job.lastWriteWatchEpoch, wwScratch,
+                observedEpoch, &queriedAllocBase);
+            if (qStatus == ScarlettWriteWatchJournal::QueryStatus::Ok) {
+                sampled = true;
                 out.journalQuerySuccess = true;
                 out.journalClean = wwScratch.empty();
+            } else if (qStatus == ScarlettWriteWatchJournal::QueryStatus::NotApplicableNonPrivate) {
+                // Non-private memory (MEM_IMAGE, MEM_MAPPED, streaming pool) structurally
+                // cannot carry MEM_WRITE_WATCH; classify cleanly without logging failures.
+                out.journalClassifiedNotApplicable = true;
+                out.journalNonApplicableAllocBase = 0ull;
+            } else if (qStatus == ScarlettWriteWatchJournal::QueryStatus::NotApplicableNoWriteWatch) {
+                // Plain MEM_PRIVATE reservation without MEM_WRITE_WATCH (immutable VAD flag):
+                // record once and suppress futile periodic retries until identity/xmem changes.
+                out.journalQueryFailure = true;
+                out.journalClassifiedNotApplicable = true;
+                out.journalNonApplicableAllocBase = queriedAllocBase;
             } else {
                 out.journalQueryFailure = true;
             }
@@ -1071,6 +1098,8 @@ bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
         held.journalRetryAfterMs = 0ull;
         held.journalFailureMappingGen = 0ull;
         held.journalFailCount = 0u;
+        held.journalSupport = ArenaJournalSupport::Unknown;
+        held.journalNonApplicableAllocBase = 0ull;
         held.readOnlyGuardAllocationBase = 0ull;
         if (remappedToLivePage || held.IsNeverUploaded()) {
             // A mid-read remap to a new PFN invalidates the old snapshot and
@@ -1137,6 +1166,8 @@ bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
         held.journalRetryAfterMs = 0ull;
         held.journalFailureMappingGen = 0ull;
         held.journalFailCount = 0u;
+        held.journalSupport = ArenaJournalSupport::Unknown;
+        held.journalNonApplicableAllocBase = 0ull;
         held.readOnlyGuardAllocationBase = 0ull;
         MarkArenaPageDirtyLocked(outcome.page, held);
         const auto completion = arenaBvhCompletions.find(outcome.page);
@@ -1161,6 +1192,8 @@ bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
     if (outcome.journalQuerySuccess) {
         held.journalRetryAfterMs = 0ull;
         held.journalFailCount = 0u;
+        held.journalSupport = ArenaJournalSupport::Supported;
+        held.journalNonApplicableAllocBase = 0ull;
         ++arenaJournalQuerySuccesses;
         if (outcome.journalClean) {
             ++arenaJournalCleanPages;
@@ -1176,14 +1209,24 @@ bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
         if (held.journalFailCount < 255u) {
             ++held.journalFailCount;
         }
-        const uint64_t jBackoffMs =
-            (held.journalFailCount == 1u) ? 2000ull
-            : (held.journalFailCount == 2u ? 8000ull : 30000ull);
-        held.journalRetryAfterMs = GetTickCount64() + jBackoffMs;
+        if (outcome.journalClassifiedNotApplicable) {
+            held.journalSupport = ArenaJournalSupport::NotApplicable;
+            held.journalNonApplicableAllocBase = outcome.journalNonApplicableAllocBase;
+            held.journalRetryAfterMs = (std::numeric_limits<uint64_t>::max)();
+        } else {
+            const uint64_t jBackoffMs =
+                (held.journalFailCount == 1u) ? 2000ull
+                : (held.journalFailCount == 2u ? 8000ull : 30000ull);
+            held.journalRetryAfterMs = GetTickCount64() + jBackoffMs;
+        }
         ++arenaJournalQueryFailures;
         if (outcome.submissionInitialRefresh) {
             ++arenaSubmitJournalQueryFailures;
         }
+    } else if (outcome.journalClassifiedNotApplicable) {
+        held.journalSupport = ArenaJournalSupport::NotApplicable;
+        held.journalNonApplicableAllocBase = outcome.journalNonApplicableAllocBase;
+        held.journalRetryAfterMs = (std::numeric_limits<uint64_t>::max)();
     }
 
     if (outcome.roGuardArm.attempted) {
@@ -1877,7 +1920,7 @@ ScarlettTranslatedPageDirectory::Impl::PrepareForDispatchImpl(
         return {};
     }
 
-    uint32_t dispatchRoArmBudget = 256u;
+    uint32_t dispatchRoArmBudget = (std::max)(1024u, config.maxFaultPagesPerFrame);
     if (req.frameIndex != currentFrame) {
         currentFrame = req.frameIndex;
         currentFrameAtomic.store(req.frameIndex, std::memory_order_release);

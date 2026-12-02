@@ -25,6 +25,14 @@ public:
         bool operator==(const DirtyRange&) const = default;
     };
 
+    enum class QueryStatus : uint8_t {
+        Ok = 0u,
+        InvalidArguments = 1u,
+        NotApplicableNonPrivate = 2u,
+        NotApplicableNoWriteWatch = 3u,
+        TransientFailure = 4u,
+    };
+
     // Native fallback is for caller-owned VirtualAlloc(MEM_WRITE_WATCH) ranges.
     // Destroy outside DLL loader callbacks after stopping all readers.
     explicit ScarlettWriteWatchJournal(bool allowNativeFallback = false) noexcept;
@@ -43,6 +51,16 @@ public:
     [[nodiscard]] bool QueryDirtySubPages(const void* address, size_t sizeBytes,
         uint64_t consumerLastEpoch, std::vector<DirtyRange>& outDirtyRanges,
         uint64_t& observedEpoch);
+
+    // Detailed variant distinguishing non-applicable memory types/reservations
+    // from transient failures so callers can stop futile repeated queries.
+    [[nodiscard]] QueryStatus QueryDirtySubPagesDetailed(const void* address, size_t sizeBytes,
+        uint64_t consumerLastEpoch, std::vector<DirtyRange>& outDirtyRanges,
+        uint64_t& observedEpoch, uint64_t* outAllocationBase = nullptr);
+
+    // Zero-syscall check whether xmem.dll actively tracks [address, address + sizeBytes)
+    // with MEM_WRITE_WATCH. Returns false when xmem is absent or range is untracked.
+    [[nodiscard]] bool HasXmemWriteWatch(const void* address, size_t sizeBytes) noexcept;
 
     [[nodiscard]] size_t EstimatedMemoryBytes() const noexcept;
 
@@ -128,6 +146,8 @@ private:
 class ScarlettReadOnlyPageGuard {
 public:
     static constexpr size_t kPageBytes = 65536u;
+    static constexpr size_t kFaultStripeBytes = 256u * 1024u;
+    static constexpr size_t kFaultStripeCount = 64u;
     static constexpr uint32_t kUnknownPfnSlot = 0x1FFFFFu;
     static constexpr uint32_t kMaxFaultsBeforeBackoff = 2u;
     static constexpr uint64_t kReArmCooldownMs = 2000ull;
@@ -186,6 +206,14 @@ public:
 
     [[nodiscard]] uint64_t FaultCount() const noexcept;
 
+    // Shared lock-free striped fault/disarm version tracking so UMA buffer refresh
+    // and raw arena residency can invalidate cached clean spans per address range
+    // instead of globally on every unrelated RO-guard fault.
+    [[nodiscard]] static uint64_t ComputeFaultStripeMask(
+        uint64_t startAddr, uint64_t sizeBytes) noexcept;
+    [[nodiscard]] uint64_t FaultStripeEpochSum(uint64_t stripeMask) const noexcept;
+    [[nodiscard]] uint64_t PageFaultEpoch(uint64_t pageAddr) const noexcept;
+
 private:
     ScarlettReadOnlyPageGuard() noexcept = default;
     ~ScarlettReadOnlyPageGuard() = default;
@@ -204,11 +232,24 @@ private:
         std::atomic<uint64_t> lastFaultTick{0ull};
     };
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
+    struct alignas(64) FaultStripe {
+        std::atomic<uint64_t> epoch{0ull};
+    };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
     static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* exceptionInfo) noexcept;
     bool EnsureInitialized() noexcept;
     static size_t SetIndexForPage(uint64_t pageAddr) noexcept;
     static size_t ArmLockIndexForPage(uint64_t pageAddr) noexcept;
+    static size_t FaultStripeIndexForPage(uint64_t pageAddr) noexcept;
     static Slot* FindSlotLockFree(Slot* table, uint64_t pageAddr) noexcept;
+    void BumpFaultStripeForPage(uint64_t pageAddr) noexcept;
     void DisarmSinglePageLocked(Slot* table, uint64_t pageAddr, bool bumpEpoch) noexcept;
 
     std::once_flag initOnce_{};
@@ -217,6 +258,7 @@ private:
     std::atomic<uint64_t> nextEpoch_{1ull};
     std::atomic<uint64_t> faultCount_{0ull};
     std::atomic<uint64_t> armedCount_{0ull};
+    std::array<FaultStripe, kFaultStripeCount> faultStripes_{};
     std::array<SRWLOCK, kArmLockStripes> armLocks_{};
 };
 

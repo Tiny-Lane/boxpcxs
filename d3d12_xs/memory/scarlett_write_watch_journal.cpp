@@ -32,7 +32,9 @@ uintptr_t SliceEnd(uintptr_t start, uintptr_t end, size_t sliceBytes) noexcept {
     return start + (std::min)(end - start, sliceBytes - start % sliceBytes);
 }
 
-bool IsSingleNativeReservation(uintptr_t start, uintptr_t end) noexcept {
+bool QuerySingleNativePrivateReservation(
+    uintptr_t start, uintptr_t end, uint64_t& outAllocBase) noexcept {
+    outAllocBase = 0ull;
     MEMORY_BASIC_INFORMATION first{};
     if (VirtualQuery(reinterpret_cast<const void*>(start), &first, sizeof(first)) == 0 ||
         first.Type != MEM_PRIVATE || first.State == MEM_FREE) {
@@ -41,13 +43,18 @@ bool IsSingleNativeReservation(uintptr_t start, uintptr_t end) noexcept {
 
     const auto regionStart = reinterpret_cast<uintptr_t>(first.BaseAddress);
     if (end - regionStart <= first.RegionSize) {
+        outAllocBase = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(first.AllocationBase));
         return true;
     }
 
     MEMORY_BASIC_INFORMATION last{};
-    return VirtualQuery(reinterpret_cast<const void*>(end - 1), &last, sizeof(last)) != 0 &&
-           last.Type == MEM_PRIVATE && last.State != MEM_FREE &&
-           first.AllocationBase == last.AllocationBase;
+    if (VirtualQuery(reinterpret_cast<const void*>(end - 1), &last, sizeof(last)) != 0 &&
+        last.Type == MEM_PRIVATE && last.State != MEM_FREE &&
+        first.AllocationBase == last.AllocationBase) {
+        outAllocBase = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(first.AllocationBase));
+        return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -215,28 +222,67 @@ void ScarlettWriteWatchJournal::AppendDirtyRanges(uintptr_t start, uintptr_t end
 
 bool ScarlettWriteWatchJournal::QueryDirtySubPages(const void* address, size_t sizeBytes,
     uint64_t consumerLastEpoch, std::vector<DirtyRange>& outDirtyRanges, uint64_t& observedEpoch) {
+    return QueryDirtySubPagesDetailed(
+        address, sizeBytes, consumerLastEpoch, outDirtyRanges, observedEpoch, nullptr) ==
+        QueryStatus::Ok;
+}
+
+bool ScarlettWriteWatchJournal::HasXmemWriteWatch(
+    const void* address, size_t sizeBytes) noexcept {
+    if (!address || sizeBytes == 0u) {
+        return false;
+    }
+    return BindXmem() && has_(address, sizeBytes) != FALSE;
+}
+
+ScarlettWriteWatchJournal::QueryStatus ScarlettWriteWatchJournal::QueryDirtySubPagesDetailed(
+    const void* address, size_t sizeBytes,
+    uint64_t consumerLastEpoch, std::vector<DirtyRange>& outDirtyRanges,
+    uint64_t& observedEpoch, uint64_t* outAllocationBase) {
+    if (outAllocationBase) {
+        *outAllocationBase = 0ull;
+    }
     outDirtyRanges.clear();
     uintptr_t start = 0;
     uintptr_t end = 0;
     if (!GetPageBounds(address, sizeBytes, start, end)) {
-        return false;
+        return QueryStatus::InvalidArguments;
     }
 
     try {
-        const bool useXmem = BindXmem() && has_(address, sizeBytes);
+        const bool useXmem = BindXmem() && has_(address, sizeBytes) != FALSE;
         if (!useXmem) {
             if (!allowNativeFallback_) {
-                return false;
+                return QueryStatus::NotApplicableNonPrivate;
             }
             // Pool A / Pool B placeholder pools are MEM_MAPPED views and can never
             // carry MEM_WRITE_WATCH; fast-reject before incurring VirtualQuery syscalls.
             if (IsAddressInStreamingPagePool(
                     static_cast<uint64_t>(start),
                     static_cast<uint64_t>(end - start))) {
-                return false;
+                return QueryStatus::NotApplicableNonPrivate;
             }
-            if (!IsSingleNativeReservation(start, end)) {
-                return false;
+            uint64_t allocBase = 0ull;
+            if (!QuerySingleNativePrivateReservation(start, end, allocBase)) {
+                return QueryStatus::NotApplicableNonPrivate;
+            }
+            if (outAllocationBase) {
+                *outAllocationBase = allocBase;
+            }
+            // Fast lock-free probe on the first 4 KiB sub-page before acquiring stripe
+            // mutexes so non-MEM_WRITE_WATCH private reservations never contend on locks.
+            void* probePage = nullptr;
+            ULONG_PTR probeCount = 1u;
+            DWORD probeGranularity = 0u;
+            if (GetWriteWatch(0, reinterpret_cast<void*>(start), kSubPageBytes,
+                              &probePage, &probeCount, &probeGranularity) != 0) {
+                const DWORD err = GetLastError();
+                return (err == ERROR_INVALID_PARAMETER)
+                    ? QueryStatus::NotApplicableNoWriteWatch
+                    : QueryStatus::TransientFailure;
+            }
+            if (probeGranularity != kSubPageBytes) {
+                return QueryStatus::TransientFailure;
             }
         }
 
@@ -244,13 +290,13 @@ bool ScarlettWriteWatchJournal::QueryDirtySubPages(const void* address, size_t s
         {
             auto locks = LockStripes(start, end);
             if (consumerLastEpoch > askingSeq_.load(std::memory_order_relaxed)) {
-                return false;
+                return QueryStatus::TransientFailure;
             }
             WriteWatchPages scratch;
             for (auto cursor = start; cursor < end;) {
                 const uintptr_t limit = SliceEnd(cursor, end, kStripeBytes);
                 if (!SampleStripe(cursor, limit, useXmem, scratch)) {
-                    return false;
+                    return QueryStatus::TransientFailure;
                 }
                 cursor = limit;
             }
@@ -269,10 +315,10 @@ bool ScarlettWriteWatchJournal::QueryDirtySubPages(const void* address, size_t s
             }
         }
         observedEpoch = watermark;
-        return true;
+        return QueryStatus::Ok;
     } catch (const std::bad_alloc&) {
         outDirtyRanges.clear();
-        return false;
+        return QueryStatus::TransientFailure;
     }
 }
 
@@ -346,7 +392,10 @@ bool IsPageExactlyReadWrite64K(uint64_t pageAddr) noexcept {
     if (mbi.State != MEM_COMMIT) {
         return false;
     }
-    if ((mbi.Protect & PAGE_GUARD) != 0u || (mbi.Protect & 0xFFu) != PAGE_READWRITE) {
+    // Reject PAGE_GUARD, PAGE_NOCACHE, and PAGE_WRITECOMBINE so RO-guard never
+    // alters cache attributes when arming/restoring PAGE_READWRITE.
+    if ((mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE)) != 0u ||
+        (mbi.Protect & 0xFFu) != PAGE_READWRITE) {
         return false;
     }
     const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
@@ -375,7 +424,7 @@ void RestorePageReadWriteIfReadOnly(uint64_t pageAddr) noexcept {
             : UINT64_MAX;
         const uint64_t stepEnd = (std::min)(endAddr, (std::max)(regEnd, cur + kSubPageBytesRo));
         if (mbi.State == MEM_COMMIT &&
-            (mbi.Protect & PAGE_GUARD) == 0u &&
+            (mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE)) == 0u &&
             (mbi.Protect & 0xFFu) == PAGE_READONLY) {
             DWORD oldProt = 0u;
             (void)VirtualProtect(
@@ -424,6 +473,15 @@ size_t ScarlettReadOnlyPageGuard::SetIndexForPage(uint64_t pageAddr) noexcept {
 
 size_t ScarlettReadOnlyPageGuard::ArmLockIndexForPage(uint64_t pageAddr) noexcept {
     return static_cast<size_t>(SplitMix64Ro(pageAddr >> 16u)) & (kArmLockStripes - 1u);
+}
+
+size_t ScarlettReadOnlyPageGuard::FaultStripeIndexForPage(uint64_t pageAddr) noexcept {
+    return static_cast<size_t>((pageAddr / kFaultStripeBytes) % kFaultStripeCount);
+}
+
+void ScarlettReadOnlyPageGuard::BumpFaultStripeForPage(uint64_t pageAddr) noexcept {
+    faultStripes_[FaultStripeIndexForPage(pageAddr)].epoch.fetch_add(
+        1ull, std::memory_order_release);
 }
 
 ScarlettReadOnlyPageGuard::Slot* ScarlettReadOnlyPageGuard::FindSlotLockFree(
@@ -572,6 +630,15 @@ LONG CALLBACK ScarlettReadOnlyPageGuard::VehHandler(EXCEPTION_POINTERS* exceptio
     }
 
     if (transitionedFromArmed) {
+        // Publish fault counts and striped fault/disarm epochs BEFORE restoring
+        // PAGE_READWRITE so any thread observing a subsequent CPU write is
+        // guaranteed to observe the advanced epoch.
+        const uint64_t peerPage = slot->peerPageAddr.load(std::memory_order_acquire);
+        self.faultCount_.fetch_add(1ull, std::memory_order_release);
+        self.BumpFaultStripeForPage(faultPage);
+        if (peerPage != 0ull && peerPage != faultPage) {
+            self.BumpFaultStripeForPage(peerPage);
+        }
         bool protOk = true;
         if (baseProt == PAGE_READONLY) {
             DWORD oldProt = 0u;
@@ -588,8 +655,6 @@ LONG CALLBACK ScarlettReadOnlyPageGuard::VehHandler(EXCEPTION_POINTERS* exceptio
             }
         }
         DecrementSaturating(self.armedCount_);
-        self.faultCount_.fetch_add(1ull, std::memory_order_relaxed);
-        const uint64_t peerPage = slot->peerPageAddr.load(std::memory_order_acquire);
         if (peerPage != 0ull && peerPage != faultPage) {
             if (Slot* peerSlot = FindSlotLockFree(table, peerPage)) {
                 uint64_t peerMeta = peerSlot->meta.load(std::memory_order_acquire);
@@ -987,7 +1052,8 @@ uint64_t ScarlettReadOnlyPageGuard::QueryPrivateWritableAllocationBase(
         return 0ull;
     }
     if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE ||
-        (mbi.Protect & PAGE_GUARD) != 0u || (mbi.Protect & 0xFFu) != PAGE_READWRITE) {
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE)) != 0u ||
+        (mbi.Protect & 0xFFu) != PAGE_READWRITE) {
         return 0ull;
     }
     const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
@@ -1016,7 +1082,8 @@ bool ScarlettReadOnlyPageGuard::IsPrivatePageStillClean(
     }
     if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE ||
         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mbi.AllocationBase)) != expectedAllocationBase ||
-        (mbi.Protect & PAGE_GUARD) != 0u || (mbi.Protect & 0xFFu) != PAGE_READONLY) {
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE)) != 0u ||
+        (mbi.Protect & 0xFFu) != PAGE_READONLY) {
         return false;
     }
     const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
@@ -1083,6 +1150,9 @@ void ScarlettReadOnlyPageGuard::DisarmSinglePageLocked(
         if (slot->meta.compare_exchange_weak(
                 curMeta, nextMeta, std::memory_order_acq_rel, std::memory_order_acquire)) {
             DecrementSaturating(armedCount_);
+            if (bumpEpoch) {
+                BumpFaultStripeForPage(pageAddr);
+            }
             RestorePageReadWriteIfReadOnly(pageAddr);
             g_roVehDisarmInFlight.fetch_sub(1u, std::memory_order_release);
             return;
@@ -1143,7 +1213,49 @@ void ScarlettReadOnlyPageGuard::DisarmRange(uint64_t titleOrCpuVa, uint64_t size
 }
 
 uint64_t ScarlettReadOnlyPageGuard::FaultCount() const noexcept {
-    return faultCount_.load(std::memory_order_relaxed);
+    return faultCount_.load(std::memory_order_acquire);
+}
+
+uint64_t ScarlettReadOnlyPageGuard::ComputeFaultStripeMask(
+    uint64_t startAddr, uint64_t sizeBytes) noexcept {
+    if (!startAddr || sizeBytes == 0ull) {
+        return 0ull;
+    }
+    if (sizeBytes >= uint64_t{kFaultStripeBytes} * kFaultStripeCount) {
+        return ~uint64_t{0ull};
+    }
+    const uint64_t endAddr = (sizeBytes > ((std::numeric_limits<uint64_t>::max)() - startAddr))
+        ? (std::numeric_limits<uint64_t>::max)()
+        : (startAddr + sizeBytes);
+    if (endAddr <= startAddr) {
+        return 0ull;
+    }
+    const uint64_t first = startAddr / kFaultStripeBytes;
+    const uint64_t last = (endAddr - 1ull) / kFaultStripeBytes;
+    const uint64_t count = (last >= first) ? (last - first + 1ull) : 1ull;
+    if (count >= kFaultStripeCount) {
+        return ~uint64_t{0ull};
+    }
+    uint64_t mask = 0ull;
+    for (uint64_t i = 0ull; i < count; ++i) {
+        mask |= (uint64_t{1ull} << static_cast<uint32_t>((first + i) % kFaultStripeCount));
+    }
+    return mask;
+}
+
+uint64_t ScarlettReadOnlyPageGuard::FaultStripeEpochSum(uint64_t stripeMask) const noexcept {
+    uint64_t sum = 0ull;
+    uint64_t m = stripeMask;
+    while (m != 0ull) {
+        const unsigned idx = static_cast<unsigned>(std::countr_zero(m));
+        m &= m - 1ull;
+        sum += faultStripes_[idx].epoch.load(std::memory_order_acquire);
+    }
+    return sum;
+}
+
+uint64_t ScarlettReadOnlyPageGuard::PageFaultEpoch(uint64_t pageAddr) const noexcept {
+    return faultStripes_[FaultStripeIndexForPage(pageAddr)].epoch.load(std::memory_order_acquire);
 }
 
 } // namespace pc_compat

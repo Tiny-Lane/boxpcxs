@@ -180,6 +180,13 @@ public:
         return globalWriteEpoch_.load(std::memory_order_acquire);
     }
 
+    // Monotonic epoch bumped whenever GPU-written range ownership changes
+    // (GPU write, CPU range reclaim, or resource destruction).
+    [[nodiscard]] uint64_t OwnershipEpoch() const noexcept
+    {
+        return ownershipEpoch_.load(std::memory_order_acquire);
+    }
+
     [[nodiscard]] uint64_t QueryAliasWriteEpoch(const ID3D12Resource* native) const noexcept
     {
         return (std::max)(QueryWriteEpoch(native), unknownWriteEpoch_.load(std::memory_order_acquire));
@@ -198,6 +205,7 @@ private:
         try {
             auto& entry = GetOrCreateEntryLocked(shard, native);
             entry.writeEpoch = NextWriteEpoch();
+            ownershipEpoch_.fetch_add(1ull, std::memory_order_release);
             if (entry.aliasSource) {
                 aliasWriteEpoch_.fetch_add(1ull, std::memory_order_release);
             }
@@ -216,6 +224,64 @@ private:
     }
 
 public:
+    // Reclaims [begin, end) back to CPU ownership after a verified CPU write
+    // (e.g. RO-guard fault, WriteWatch dirty sub-page, or explicit UMA upload)
+    // overwrites bytes previously marked GPU-written. Disjoint GPU-written
+    // intervals outside [begin, end) remain protected. When wholeResource was
+    // set, splits around [begin, end) using resourceBytes (UINT64_MAX if unknown).
+    // Returns true if any GPU-written byte in [begin, end) was cleared.
+    bool ClearWrittenRange(
+        ID3D12Resource* native,
+        UINT64 begin,
+        UINT64 end,
+        UINT64 resourceBytes = UINT64_MAX) noexcept
+    {
+        if (!native || begin >= end) {
+            return false;
+        }
+        if (totalTracked_.load(std::memory_order_relaxed) == 0u) {
+            return false;
+        }
+        Shard& shard = ShardFor(native);
+        if (shard.count.load(std::memory_order_acquire) == 0u) {
+            return false;
+        }
+        bool cleared = false;
+        AcquireSRWLockExclusive(&shard.lock);
+        const auto it = shard.entries.find(native);
+        if (it != shard.entries.end()) {
+            Entry& entry = it->second;
+            if (entry.wholeResource) {
+                const UINT64 limit = (resourceBytes == 0ull) ? UINT64_MAX : resourceBytes;
+                if (begin < limit) {
+                    const UINT64 clampedEnd = (std::min)(end, limit);
+                    try {
+                        std::vector<ByteRange> split;
+                        split.reserve(2u);
+                        if (begin > 0ull) {
+                            split.push_back(ByteRange{0ull, begin});
+                        }
+                        if (clampedEnd < limit) {
+                            split.push_back(ByteRange{clampedEnd, limit});
+                        }
+                        entry.ranges = std::move(split);
+                        entry.wholeResource = false;
+                        cleared = true;
+                    } catch (...) {
+                        // Fail safe on OOM: preserve GPU-written protection.
+                    }
+                }
+            } else if (!entry.ranges.empty()) {
+                cleared = SubtractRangeLocked(entry, begin, end);
+            }
+            if (cleared) {
+                ownershipEpoch_.fetch_add(1ull, std::memory_order_release);
+            }
+        }
+        ReleaseSRWLockExclusive(&shard.lock);
+        return cleared;
+    }
+
     // Records completion of a GPU->CPU readback publication for a tracked
     // resource without revoking GPU-written range protection.
     void RecordReadbackPublished(ID3D12Resource* native) noexcept
@@ -458,6 +524,7 @@ public:
             } else {
                 EraseEntryLocked(shard, it);
             }
+            ownershipEpoch_.fetch_add(1ull, std::memory_order_release);
         }
         ReleaseSRWLockExclusive(&shard.lock);
     }
@@ -547,11 +614,48 @@ private:
         ranges.erase(first + 1, last);
     }
 
+    static bool SubtractRangeLocked(Entry& entry, UINT64 begin, UINT64 end) noexcept
+    {
+        auto& ranges = entry.ranges;
+        auto it = std::upper_bound(ranges.begin(), ranges.end(), begin,
+            [](UINT64 value, const ByteRange& r) noexcept { return value < r.end; });
+        if (it == ranges.end() || it->begin >= end) {
+            return false;
+        }
+        // Single interval strictly containing [begin, end) splits into two.
+        if (it->begin < begin && it->end > end) {
+            const ByteRange right{end, it->end};
+            try {
+                it = ranges.insert(it + 1, right);
+                (it - 1)->end = begin;
+                return true;
+            } catch (...) {
+                return false;
+            }
+        }
+        if (it->begin < begin) {
+            it->end = begin;
+            ++it;
+        }
+        auto eraseBegin = it;
+        while (it != ranges.end() && it->end <= end) {
+            ++it;
+        }
+        if (it != ranges.end() && it->begin < end) {
+            it->begin = end;
+        }
+        if (eraseBegin != it) {
+            ranges.erase(eraseBegin, it);
+        }
+        return true;
+    }
+
     std::array<Shard, kShardCount> shards_{};
     std::atomic<uint64_t> totalTracked_{0u};
     std::atomic<uint64_t> globalWriteEpoch_{0ull};
     std::atomic<uint64_t> unknownWriteEpoch_{0ull};
     std::atomic<uint64_t> aliasWriteEpoch_{0ull};
+    std::atomic<uint64_t> ownershipEpoch_{0ull};
 };
 
 } // namespace pc_compat

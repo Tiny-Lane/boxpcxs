@@ -900,10 +900,14 @@ bool ScarlettResourceAddressRegistry::TryFillResolved(
             if (entry.tryAddRefProxy(entry.proxy)) {
                 proxyRef.Attach(entry.proxy);
                 out.proxy = std::move(proxyRef);
-            } else if (entry.native == nullptr) {
-                return false;
             } else {
+                // Proxy refcount already reached 0 and ~ScarlettResource() is
+                // waiting on the write lock to unregister and purge caches.
+                // Never hand back a dying native resource or suppress fallback
+                // to a live overlapping resource at the same VA.
                 out.proxy.Reset();
+                out.native.Reset();
+                return false;
             }
         } else {
             out.proxy = entry.proxy;
@@ -1487,50 +1491,59 @@ bool ScarlettResourceAddressRegistry::ResolveExactBaseGpuTarget(
     constexpr D3D12_RESOURCE_FLAGS kGpuColorWriteFlags =
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    const SpanItem* best = nullptr;
-    auto consider = [&](const SpanItem& item) noexcept {
-        if (item.baseAddress != address || item.Dimension() != dim || !item.entry) {
-            return;
+    UINT64 prevToken = (std::numeric_limits<UINT64>::max)();
+    for (;;) {
+        const SpanItem* best = nullptr;
+        auto consider = [&](const SpanItem& item) noexcept {
+            if (item.baseAddress != address || item.Dimension() != dim || !item.entry) {
+                return;
+            }
+            if (item.Token() >= prevToken) {
+                return;
+            }
+            const Entry& e = *item.entry;
+            if ((e.scarlettDesc.Flags & kGpuColorWriteFlags) == 0 ||
+                (e.scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
+                (e.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
+                e.desc.SampleDesc.Count > 1u) {
+                return;
+            }
+            if (reqWidth != 0ull && e.desc.Width != reqWidth) {
+                return;
+            }
+            if (reqHeight != 0u && e.desc.Height != reqHeight) {
+                return;
+            }
+            if (reqDepthOrArray != 0u && e.desc.DepthOrArraySize != reqDepthOrArray) {
+                return;
+            }
+            if (reqMips != 0u && e.desc.MipLevels != reqMips) {
+                return;
+            }
+            if (best == nullptr || item.tokenAndDim > best->tokenAndDim) {
+                best = &item;
+            }
+        };
+        for (size_t i = 0u; i < smallBucket.count; ++i) {
+            consider(smallBucket.items[i]);
         }
-        const Entry& e = *item.entry;
-        if ((e.scarlettDesc.Flags & kGpuColorWriteFlags) == 0 ||
-            (e.scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
-            (e.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
-            e.desc.SampleDesc.Count > 1u) {
-            return;
+        if (checkLarge) {
+            for (const SpanItem& item : largeSpans_) {
+                consider(item);
+            }
         }
-        if (reqWidth != 0ull && e.desc.Width != reqWidth) {
-            return;
+        if (!best || !best->entry) {
+            return false;
         }
-        if (reqHeight != 0u && e.desc.Height != reqHeight) {
-            return;
+        ResolveOptions opts{};
+        opts.preferredDimension = dim;
+        opts.includeNative = true;
+        opts.includeProxy = (best->entry->native == nullptr);
+        if (TryFillResolved(*best->entry, 0ull, true, opts, out)) {
+            return true;
         }
-        if (reqDepthOrArray != 0u && e.desc.DepthOrArraySize != reqDepthOrArray) {
-            return;
-        }
-        if (reqMips != 0u && e.desc.MipLevels != reqMips) {
-            return;
-        }
-        if (best == nullptr || item.tokenAndDim > best->tokenAndDim) {
-            best = &item;
-        }
-    };
-    for (size_t i = 0u; i < smallBucket.count; ++i) {
-        consider(smallBucket.items[i]);
+        prevToken = best->Token();
     }
-    if (checkLarge) {
-        for (const SpanItem& item : largeSpans_) {
-            consider(item);
-        }
-    }
-    if (!best || !best->entry) {
-        return false;
-    }
-    ResolveOptions opts{};
-    opts.preferredDimension = dim;
-    opts.includeNative = true;
-    opts.includeProxy = (best->entry->native == nullptr);
-    return TryFillResolved(*best->entry, 0ull, true, opts, out);
 }
 
 bool ScarlettResourceAddressRegistry::TryPeekAnyMetadata(
@@ -1698,13 +1711,25 @@ bool ScarlettResourceAddressRegistry::ResolveByNative(
         out = {};
         return false;
     }
-    const bool ok = TryFillResolved(*latest, 0ull, true, options, out);
-    if (ok) {
+    if (TryFillResolved(*latest, 0ull, true, options, out)) {
         ThreadLocalCache::StoreTlNativeInSet(tl.nativeSets[natSetIdx], registryId_, curEpoch, native, latest);
-    } else {
-        out = {};
+        return true;
     }
-    return ok;
+    // Newest entry for this native resource is concurrently dying; fall back to
+    // any older live registration sharing the same native resource pointer.
+    const auto nit = entriesByNative_.find(native);
+    if (nit != entriesByNative_.end()) {
+        const auto& vec = nit->second;
+        for (size_t i = vec.size(); i > 0u; --i) {
+            const Entry* cand = vec[i - 1u];
+            if (cand && cand != latest && TryFillResolved(*cand, 0ull, true, options, out)) {
+                ThreadLocalCache::StoreTlNativeInSet(tl.nativeSets[natSetIdx], registryId_, curEpoch, native, cand);
+                return true;
+            }
+        }
+    }
+    out = {};
+    return false;
 }
 
 ScarlettResourceAddressRegistry::Stats ScarlettResourceAddressRegistry::SnapshotStats() const noexcept

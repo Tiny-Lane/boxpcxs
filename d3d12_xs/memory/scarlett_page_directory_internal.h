@@ -86,6 +86,36 @@ enum class ArenaPageOwnership : uint8_t {
     GpuOutputPinned        = 3u, // GPU-written BVH output pinned against automatic reclaim/eviction.
 };
 
+// Per-page WriteWatch applicability classification so non-WriteWatch memory
+// (MEM_IMAGE, MEM_MAPPED, or plain MEM_PRIVATE) avoids repeated futile probes.
+enum class ArenaJournalSupport : uint8_t {
+    Unknown       = 0u,
+    Supported     = 1u,
+    NotApplicable = 2u,
+};
+
+// Uninitialized contiguous byte buffer for upload snapshots whose entire
+// extent is populated via memcpy (avoids std::vector zero-fill under mutex).
+struct RawByteBuffer {
+    std::unique_ptr<uint8_t[]> storage;
+    size_t byteCount = 0u;
+
+    void Allocate(size_t bytes)
+    {
+        storage.reset();
+        byteCount = 0u;
+        if (bytes != 0u) {
+            storage.reset(new uint8_t[bytes]);
+            byteCount = bytes;
+        }
+    }
+
+    [[nodiscard]] uint8_t* data() noexcept { return storage.get(); }
+    [[nodiscard]] const uint8_t* data() const noexcept { return storage.get(); }
+    [[nodiscard]] size_t size() const noexcept { return byteCount; }
+    [[nodiscard]] bool empty() const noexcept { return byteCount == 0u; }
+};
+
 struct RoGuardArmResult {
     bool armed = false;
     bool nonStreaming = false;
@@ -137,11 +167,13 @@ struct PageSampleJob {
     uint64_t readOnlyGuardEpoch = 0ull;
     uint64_t readOnlyGuardRetryAfterMs = 0ull;
     uint64_t readOnlyGuardAllocationBase = 0ull;
+    uint64_t journalNonApplicableAllocBase = 0ull;
     uint32_t readOnlyGuardPfnSlot = ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
     unsigned int diagnosticStage = 0u;
     int8_t identityKind = 0;
     uint8_t readOnlyGuardArmFailures = 0u;
     uint8_t journalFailCount = 0u;
+    ArenaJournalSupport journalSupport = ArenaJournalSupport::Unknown;
     bool watchJournalAdvance = false;
     bool readOnlyGuardTracked = false;
     bool neverUploaded = true;
@@ -180,10 +212,12 @@ struct PageSampleOutcome {
     bool journalRetrySuppressed = false;
     bool journalQuerySuccess = false;
     bool journalQueryFailure = false;
+    bool journalClassifiedNotApplicable = false;
     bool journalClean = false;
     bool readRetrySuppressed = false;
     uint64_t observedEpoch = 0ull;
     uint64_t stripeEpoch = 0ull;
+    uint64_t journalNonApplicableAllocBase = 0ull;
 
     RoGuardArmResult roGuardArm{};
 
@@ -229,11 +263,11 @@ struct PendingUploadSnapshot {
     D3D12_RESOURCE_DESC directoryDesc{};
 
     std::vector<DirectoryChunkRun> directoryRuns;
-    std::vector<uint8_t> directoryPayload;
+    RawByteBuffer directoryPayload;
 
     std::vector<ArenaCopySpan> arenaSpans;
     std::vector<TouchedArena> touchedArenas;
-    std::vector<uint8_t> arenaPayload;
+    RawByteBuffer arenaPayload;
     std::vector<std::shared_ptr<const void>> pageLeases;
     uint64_t uploadedArenaPages = 0ull;
 
@@ -308,10 +342,13 @@ struct ScarlettTranslatedPageDirectory::Impl {
         uint64_t readOnlyGuardPeerPage = 0ull;
         uint64_t readOnlyGuardEpoch = 0ull;
         uint64_t readOnlyGuardAllocationBase = 0ull;
+        uint64_t journalNonApplicableAllocBase = 0ull;
         uint32_t readOnlyGuardPfnSlot = ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
         int8_t identityKind = 0;
         uint8_t readOnlyGuardArmFailures = 0u;
         uint8_t journalFailCount = 0u;
+        page_dir_detail::ArenaJournalSupport journalSupport =
+            page_dir_detail::ArenaJournalSupport::Unknown;
         uint64_t readOnlyGuardRetryAfterMs = 0ull;
         uint64_t lastSubmitSeq = 0ull;
         size_t sweepIndex = 0u;
@@ -629,7 +666,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
             true,
             pool_core::PoolBudgetPolicy{
                 32u,
-                16ull * 1024ull * 1024ull,
+                32ull * 1024ull * 1024ull,
                 8ull * 1024ull * 1024ull,
                 64ull * 1024ull,
                 4u,
