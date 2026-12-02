@@ -2,6 +2,20 @@
 
 namespace pc_compat {
 
+std::vector<ScarlettDescriptorBridge::DescriptorPoolTelemetry>
+ScarlettDescriptorBridge::SnapshotDescriptorPools() const
+{
+    std::vector<DescriptorPoolTelemetry> snapshots;
+    BridgeSharedLockGuard lock(*this);
+    for (const Heap* heap : heaps_) {
+        if (heap->dynamicPool_) {
+            const auto& pool = *heap->dynamicPool_;
+            snapshots.push_back({heap->heapId_, pool.base, heap->type_, pool.SnapshotTelemetry()});
+        }
+    }
+    return snapshots;
+}
+
 UINT ScarlettDescriptorBridge::ResolveDynamicSlotCount(UINT translatedCap, UINT titleCount) noexcept
 {
     if (translatedCap <= 2u) {

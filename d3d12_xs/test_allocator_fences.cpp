@@ -172,7 +172,7 @@ int main() {
     struct PressureContext { DescriptorPool* pool; UINT base; bool unlocked; };
     PressureContext pressure{&slots, d, false};
     DescriptorPool::s_pressureDrainCtx.store(&pressure);
-    DescriptorPool::s_pressureDrainFn.store(+[](void* ctx, UINT) noexcept {
+    DescriptorPool::s_pressureDrainFn.store(+[](void* ctx, UINT, DescriptorPool::CanSatisfyFn, void*) noexcept {
         auto& p = *static_cast<PressureContext*>(ctx);
         p.unlocked = p.pool->mutex.try_lock();
         if (p.unlocked) {
@@ -258,14 +258,17 @@ int main() {
         // allowPressureDrain=false must never invoke the pressure drain callback.
         std::atomic<UINT> drainCalls{0u};
         DescriptorPool::s_pressureDrainCtx.store(&drainCalls);
-        DescriptorPool::s_pressureDrainFn.store(+[](void* ctx, UINT) noexcept {
+        DescriptorPool::s_pressureDrainFn.store(+[](void* ctx, UINT, DescriptorPool::CanSatisfyFn, void*) noexcept {
             static_cast<std::atomic<UINT>*>(ctx)->fetch_add(1u, std::memory_order_relaxed);
         });
         UINT tooBig = 0u;
         slotsOk &= !isolated.AllocateDynamicSlice(expectedContig + 1u, tooBig, /*allowPressureDrain=*/false) &&
             drainCalls.load() == 0u;
-        DescriptorPool::TriggerPressureDrain(expectedContig + 1u);
-        slotsOk &= drainCalls.load() == 1u;
+        slotsOk &= !isolated.AllocateDynamicSlice(expectedContig + 1u, tooBig) &&
+            drainCalls.load() == 1u;
+        const auto drainStats = isolated.SnapshotTelemetry();
+        slotsOk &= drainStats.pressureDrainCalls == 1ull &&
+            drainStats.pressureDrainFailed == 1ull && drainStats.pressureDrainSucceeded == 0ull;
         DescriptorPool::s_pressureDrainFn.store(nullptr);
         DescriptorPool::s_pressureDrainCtx.store(nullptr);
         for (UINT sBase : singleLeases) {
@@ -274,6 +277,39 @@ int main() {
         isolated.ReleaseDynamicSlice(tailRun, 32u);
         slotsOk &= isolated.freeCount.load() == isolated.capacity &&
             isolated.LargestFreeRunLocked() == isolated.capacity;
+    }
+    {
+        DescriptorPool isolated;
+        isolated.Init(1000u, 32u);
+        UINT gap = 0u, divider = 0u, tail = 0u, view = 0u, reusedSrv = 0u;
+        slotsOk &= isolated.AllocateDynamicSlice(1u, gap);
+        slotsOk &= isolated.AllocateDynamicSlice(7u, divider);
+        slotsOk &= isolated.AllocateDynamicSlice(4u, tail, false, true) && tail == 1028u;
+        isolated.ReleaseDynamicSlice(gap, 1u);
+        // Best fit used to put the raw view in the exact-fit low gap.
+        slotsOk &= isolated.AllocateDynamicSlice(1u, view, false, true) && view == 1027u;
+        slotsOk &= isolated.AllocateDynamicSlice(5u, reusedSrv, false, true) && reusedSrv == 1022u;
+        const auto fragmentedStats = isolated.SnapshotTelemetry();
+        slotsOk &= fragmentedStats.capacity == 32u && fragmentedStats.usedSlots == 17u &&
+            fragmentedStats.peakUsedSlots == 17u && fragmentedStats.freeSlots == 15u &&
+            fragmentedStats.minFreeSlots == 15u && fragmentedStats.freeRunCount == 2u &&
+            fragmentedStats.largestFreeRun == 14u && fragmentedStats.liveLeaseCount == 4u &&
+            fragmentedStats.peakLiveLeaseCount == 4u && fragmentedStats.totalAllocCount == 5ull &&
+            fragmentedStats.totalReleaseCount == 1ull && fragmentedStats.highEndAllocCount == 3ull &&
+            fragmentedStats.lowEndAllocCount == 2ull;
+        isolated.ReleaseDynamicSlice(divider, 7u);
+        const auto coalescedStats = isolated.SnapshotTelemetry();
+        slotsOk &= coalescedStats.usedSlots == 10u && coalescedStats.freeSlots == 22u &&
+            coalescedStats.freeRunCount == 1u && coalescedStats.largestFreeRun == 22u &&
+            coalescedStats.liveLeaseCount == 3u && coalescedStats.peakLiveLeaseCount == 4u &&
+            coalescedStats.peakUsedSlots == 17u;
+        isolated.ReleaseDynamicSlice(tail, 4u);
+        // A fitting tail wins even when there is a larger free run below it.
+        UINT tailView = 0u;
+        slotsOk &= isolated.AllocateDynamicSlice(1u, tailView, false, true) && tailView == 1031u;
+        isolated.ReleaseDynamicSlice(tailView, 1u);
+        isolated.ReleaseDynamicSlice(view, 1u);
+        isolated.ReleaseDynamicSlice(reusedSrv, 5u);
     }
     std::puts(slotsOk ? "PASS: mixed-width descriptor leases preserve wide ranges and coalesce"
                       : "FAIL: mixed-width descriptor best-fit allocator");
@@ -489,6 +525,8 @@ int main() {
             std::atomic<ULONG> refs{1};
             std::unique_ptr<pc_compat::ScarlettCommandSubmission> nested;
             std::atomic<bool>* destroyed = nullptr;
+            std::shared_ptr<DescriptorPool> pool;
+            UINT baseSlot = 0u;
             HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
                 if (!out) return E_POINTER;
                 *out = nullptr;
@@ -503,6 +541,7 @@ int main() {
                 if (rem == 0u) {
                     nested.reset();
                     if (destroyed) destroyed->store(true, std::memory_order_release);
+                    if (pool) pool->ReleaseDynamicSlice(baseSlot, 4u);
                     delete this;
                 }
                 return rem;
@@ -521,8 +560,72 @@ int main() {
             pc_compat::ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(2000u);
             pressureDrainOk = destroyed.load(std::memory_order_acquire);
         }
+
+        const auto pressurePool = std::make_shared<DescriptorPool>();
+        pressurePool->Init(0u, 12u);
+        ComPtr<ID3D12Fence> stageGate, firstBatchDone;
+        if (FAILED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(stageGate.GetAddressOf()))) ||
+            FAILED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(firstBatchDone.GetAddressOf())))) {
+            return 1;
+        }
+        // The first batch completes before the drain. The predicate opens each
+        // subsequent fence only after the previous run has actually been reclaimed.
+        bool staged = true;
+        for (UINT i = 0u; i < 3u && staged; ++i) {
+            ComPtr<ID3D12GraphicsCommandList> list;
+            staged = SUCCEEDED(dev->CreateCommandList(0u, desc.Type,
+                pc_compat::ScarlettCommandAllocator::Unwrap(wrapper.Get()), nullptr,
+                IID_PPV_ARGS(list.GetAddressOf()))) && SUCCEEDED(list->Close());
+            if (!staged) break;
+            auto* lease = new QueueReleaser();
+            staged = pressurePool->AllocateDynamicSlice(4u, lease->baseSlot, false);
+            if (staged) {
+                lease->pool = pressurePool;
+                ID3D12CommandList* batch[]{list.Get()};
+                IUnknown* keepAlive[]{lease};
+                staged = (i == 0u || SUCCEEDED(queues[0]->Wait(stageGate.Get(), i))) &&
+                    SUCCEEDED(submission.Execute(1u, batch, nullptr, keepAlive));
+                if (staged && i == 0u) {
+                    staged = SUCCEEDED(queues[0]->Signal(firstBatchDone.Get(), 1ull));
+                }
+            }
+            lease->Release();
+        }
+        const UINT64 firstWait = GetTickCount64();
+        while (staged && firstBatchDone->GetCompletedValue() == 0ull &&
+               GetTickCount64() - firstWait < 2000ull) {
+            Sleep(1u);
+        }
+        staged &= firstBatchDone->GetCompletedValue() == 1ull;
+        struct PressureRequest {
+            DescriptorPool& pool;
+            ID3D12Fence* gate;
+            bool satisfied = false;
+        } request{*pressurePool, stageGate.Get()};
+        if (staged) {
+            pc_compat::ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(
+                2000ull, +[](void* ctx) noexcept {
+                    auto& req = *static_cast<PressureRequest*>(ctx);
+                    const auto stats = req.pool.SnapshotTelemetry();
+                    const UINT64 retired = stats.totalReleaseCount;
+                    if (retired > req.gate->GetCompletedValue() && retired < 3ull) {
+                        (void)req.gate->Signal(retired);
+                    }
+                    req.satisfied = stats.largestFreeRun == 12u;
+                    return req.satisfied;
+                }, &request);
+        }
+        UINT recoveredBase = 0u;
+        const bool recovered = staged && request.satisfied &&
+            pressurePool->SnapshotTelemetry().freeRunCount == 1u &&
+            pressurePool->AllocateDynamicSlice(12u, recoveredBase, false);
+        pressureDrainOk &= recovered && recoveredBase == 0u;
+        if (recovered) pressurePool->ReleaseDynamicSlice(recoveredBase, 12u);
+        // Open all gates even on a failed assertion before the keepAlive pool dies.
+        (void)stageGate->Signal(2ull);
+        pressureDrainOk &= SUCCEEDED(submission.Drain());
     }
-    std::puts(pressureDrainOk ? "PASS: descriptor pressure drain retires keepAlive outside registry lock without deadlock"
+    std::puts(pressureDrainOk ? "PASS: descriptor pressure drain retires outside registry lock and continues to contiguous fit"
                               : "FAIL: descriptor pressure drain retirement");
 
     // Unified resource pool core: lease token fence/keepAlive retirement,

@@ -1,6 +1,7 @@
 #include "d3d12_xs_internal.h"
 #include "cmdlist_telemetry.h"
 #include "queue_state/queue_execution_metrics.h"
+#include "translated_gfx/translated_gfx_internal.h"
 #include "../scarlett_command_allocator.h"
 #include "../scarlett_fence.h"
 #include "../memory/scarlett_texture_readback.h"
@@ -783,7 +784,7 @@ private:
                     "[pc_compat][arena_refresh_telemetry] initialSnapshots=%llu initialRead4k=%llu existingRead4k=%llu readCalls=%llu submitInitial=%llu submitExisting=%llu "
                     "journal(ok=%llu fail=%llu clean=%llu) submitJournal(ok=%llu fail=%llu clean=%llu) "
                     "guard(clean=%llu fastGen=%llu arm=%llu nonStream=%llu preArm=%llu fail=%llu) "
-                    "recordingWindows(hit=%llu pagesAvoided=%llu lockFree=%llu) pools(rec=%llu/%llu stg=%llu/%llu) retrySuppressed=%llu submitRetrySuppressed=%llu coalescedReads=%llu us(lock=%llu id=%llu arm=%llu read=%llu evict=%llu sync=%llu)\n",
+                    "recordingWindows(hit=%llu pagesAvoided=%llu lockFree=%llu) pools(rec=%llu/%llu stg=%llu/%llu) retrySuppressed=%llu submitRetrySuppressed=%llu coalescedReads=%llu us(lock=%llu id=%llu arm=%llu read=%llu evict=%llu sync=%llu) evictPages=%llu evictTier3=%llu evictTier4=%llu evictDrains=%llu\n",
                     static_cast<unsigned long long>(sm.arenaInitialSnapshotPages),
                     static_cast<unsigned long long>(sm.arenaRefreshInitialPiecesRead),
                     static_cast<unsigned long long>(sm.arenaRefreshPiecesRead - sm.arenaRefreshInitialPiecesRead),
@@ -817,7 +818,11 @@ private:
                     static_cast<unsigned long long>(sm.arenaGuardArmUs),
                     static_cast<unsigned long long>(sm.arenaReadMergeUs),
                     static_cast<unsigned long long>(sm.arenaEvictUs),
-                    static_cast<unsigned long long>(sm.arenaSyncRecordUs)));
+                    static_cast<unsigned long long>(sm.arenaSyncRecordUs),
+                    static_cast<unsigned long long>(sm.arenaEvictPages),
+                    static_cast<unsigned long long>(sm.arenaEvictTier3),
+                    static_cast<unsigned long long>(sm.arenaEvictTier4),
+                    static_cast<unsigned long long>(sm.arenaEvictDrains)));
             }
             {
                 const auto amb = pc_compat::ScarlettTranslatedAmbientPass::SnapshotGlobalTelemetry();
@@ -1128,6 +1133,27 @@ private:
                         static_cast<unsigned long long>(ms.bindlessSweepFrame),
                         static_cast<unsigned long long>(ms.bindlessSweepZero),
                         static_cast<unsigned long long>(ms.bindlessIncDrains)));
+                    const UINT sharedCacheSlots =
+                        translated_gfx_detail::SharedReadOnlyTableLeaseCache::Instance().LiveSlots();
+                    for (const auto& entry : bridge->SnapshotDescriptorPools()) {
+                        const auto& pool = entry.pool;
+                        appendFmt(std::snprintf(line, sizeof(line),
+                            "[pc_compat][descriptor_pool_telemetry] heapId=%llu heapType=%u base=%u "
+                            "capacity=%u used=%u peakUsed=%u free=%u minFree=%u largestFreeRun=%u freeRuns=%u "
+                            "liveLeases=%u peakLiveLeases=%u totalAllocCount=%llu totalReleaseCount=%llu "
+                            "highEndAllocCount=%llu lowEndAllocCount=%llu pressureDrainCalls=%llu "
+                            "pressureDrainSucceeded=%llu pressureDrainFailed=%llu sharedReadOnlyCacheSlots=%u\n",
+                            static_cast<unsigned long long>(entry.heapId), static_cast<UINT>(entry.type),
+                            entry.baseSlot, pool.capacity, pool.usedSlots, pool.peakUsedSlots, pool.freeSlots,
+                            pool.minFreeSlots, pool.largestFreeRun, pool.freeRunCount, pool.liveLeaseCount,
+                            pool.peakLiveLeaseCount, static_cast<unsigned long long>(pool.totalAllocCount),
+                            static_cast<unsigned long long>(pool.totalReleaseCount),
+                            static_cast<unsigned long long>(pool.highEndAllocCount),
+                            static_cast<unsigned long long>(pool.lowEndAllocCount),
+                            static_cast<unsigned long long>(pool.pressureDrainCalls),
+                            static_cast<unsigned long long>(pool.pressureDrainSucceeded),
+                            static_cast<unsigned long long>(pool.pressureDrainFailed), sharedCacheSlots));
+                    }
                     appendFmt(std::snprintf(line, sizeof(line),
                         "[pc_compat][srv_table_reuse] candidates=%llu hits=%llu pendingCandidates=%llu pendingHits=%llu\n",
                         static_cast<unsigned long long>(ms.srvTableReuseCandidates),

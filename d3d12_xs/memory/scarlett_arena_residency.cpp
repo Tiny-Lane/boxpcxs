@@ -6,6 +6,9 @@ using namespace page_dir_detail;
 
 namespace {
 
+std::atomic<ScarlettTranslatedPageDirectory::SubmissionDrainFn> g_submissionDrain{nullptr};
+std::atomic<void*> g_submissionDrainContext{nullptr};
+
 [[nodiscard]] uint64_t ComputeWindowEndPage(
     uint64_t address,
     uint64_t windowBytes,
@@ -38,12 +41,21 @@ namespace {
     constexpr uint64_t kMinWindow = ScarlettTranslatedPageDirectory::kPageBytes;
     constexpr uint64_t kMaxWindow = ScarlettTranslatedPageDirectory::kMaxOrdinaryUavWindowBytes;
     if (req.writtenAddressWindowBytes && req.writtenAddressWindowBytes[index] > 0ull) {
-        return (std::clamp)(req.writtenAddressWindowBytes[index], kMinWindow, kMaxWindow);
+        // Page rounding belongs at the address boundary. Rounding the byte
+        // count up here would extend a small unaligned view into the next page.
+        return (std::min)(req.writtenAddressWindowBytes[index], kMaxWindow);
     }
     return (std::clamp)(config.ordinaryUavWindowBytes, kMinWindow, kMaxWindow);
 }
 
 } // namespace
+
+void ScarlettTranslatedPageDirectory::SetSubmissionDrainCallback(
+    SubmissionDrainFn fn, void* ctx) noexcept
+{
+    g_submissionDrainContext.store(ctx, std::memory_order_relaxed);
+    g_submissionDrain.store(fn, std::memory_order_release);
+}
 
 // ============================================================================
 // Residency Helpers, Slot Reclamation, Eviction & Out-of-Lock Arena Allocation
@@ -212,15 +224,43 @@ bool ScarlettTranslatedPageDirectory::Impl::EnsureArenaSlotAvailable(
         }
     }
 
-    if (freeArenaSlots.empty() && evictionExhaustedFrame != currentFrame) {
+    if (!initialized || shuttingDown) {
+        return false;
+    }
+    const auto evict = [&]() noexcept {
         const uint64_t evStart = QpcNow();
         const uint32_t evicted = TryEvictColdArenaPagesLocked(64u);
         arenaEvictUs += QpcDeltaUs(evStart, QpcNow());
-        if (evicted == 0u) {
-            evictionExhaustedFrame = currentFrame;
-        }
+        return evicted != 0u;
+    };
+    if (!freeArenaSlots.empty() || evict()) {
+        return true;
     }
-    return !freeArenaSlots.empty();
+
+    // Always rescan: a GPU fence or a discarded recording can release leases
+    // between attempts in the same frame. Throttle only redundant drain calls.
+    const auto drain = g_submissionDrain.load(std::memory_order_acquire);
+    if (drain && !evictionDrainInProgress && GetTickCount64() >= nextEvictionDrainMs) {
+        void* const ctx = g_submissionDrainContext.load(std::memory_order_relaxed);
+        evictionDrainInProgress = true;
+        ++arenaEvictDrains;
+        {
+            ScopedUnlockedOp unlocked(*this, lock);
+            if (unlocked.Active()) {
+                drain(ctx);
+            }
+        }
+        evictionDrainInProgress = false;
+        if (!initialized || shuttingDown) {
+            return false;
+        }
+        if (!freeArenaSlots.empty() || evict()) {
+            return true;
+        }
+        constexpr uint64_t kDrainRetryMs = 4ull;
+        nextEvictionDrainMs = GetTickCount64() + kDrainRetryMs;
+    }
+    return false;
 }
 
 bool ScarlettTranslatedPageDirectory::Impl::ReclaimArenaPageLocked(uint64_t pageIndex) noexcept
@@ -255,7 +295,7 @@ bool ScarlettTranslatedPageDirectory::Impl::ReclaimArenaPageLocked(uint64_t page
     heldArenaPages.erase(it);
     ClearDirectoryEntryLocked(pageIndex);
     freeArenaSlots.push_back(FreeArenaSlot{arenaIndex, offsetInArena});
-    evictionExhaustedFrame = UINT64_MAX;
+    nextEvictionDrainMs = 0ull;
     if (wasFaultMapped && faultPagesMappedTotal > 0u) {
         --faultPagesMappedTotal;
     }
@@ -272,12 +312,11 @@ bool ScarlettTranslatedPageDirectory::Impl::ReclaimArenaPageLocked(uint64_t page
 void ScarlettTranslatedPageDirectory::Impl::SweepArenaPages(
     std::unique_lock<std::mutex>& lock) noexcept
 {
-    if (arenaPageOrder.empty() || !initialized || shuttingDown) {
+    if (!initialized || shuttingDown) {
         return;
     }
     constexpr size_t kSweepDivisor = 128u;
-    const size_t steps = (std::max)(
-        size_t{1u}, (arenaPageOrder.size() + kSweepDivisor - 1u) / kSweepDivisor);
+    const size_t steps = (arenaPageOrder.size() + kSweepDivisor - 1u) / kSweepDivisor;
 
     std::vector<uint64_t> probeCandidates;
     try {
@@ -293,10 +332,6 @@ void ScarlettTranslatedPageDirectory::Impl::SweepArenaPages(
             probeCandidates.push_back(page);
         }
     }
-    if (probeCandidates.empty()) {
-        return;
-    }
-
     // Perform VirtualQuery readability probes outside the directory mutex.
     std::vector<uint64_t> unreadablePages;
     {
@@ -332,7 +367,7 @@ void ScarlettTranslatedPageDirectory::Impl::SweepArenaPages(
 uint32_t ScarlettTranslatedPageDirectory::Impl::TryEvictColdArenaPagesLocked(
     uint32_t targetCount) noexcept
 {
-    if (targetCount == 0u || heldArenaPages.empty() || currentFrame == UINT64_MAX) {
+    if (targetCount == 0u || heldArenaPages.empty()) {
         return 0u;
     }
     constexpr uint64_t kMinProtectFrames = 8ull;
@@ -340,31 +375,33 @@ uint32_t ScarlettTranslatedPageDirectory::Impl::TryEvictColdArenaPagesLocked(
     struct Candidate {
         uint64_t page = 0ull;
         uint64_t lastTouched = 0ull;
+        uint64_t lastLooked = 0ull;
     };
+    constexpr unsigned kPreviousFrameTier = 3u;
+    constexpr unsigned kEmergencyTier = 4u;
+    const bool arenaFull = freeArenaSlots.empty();
+    unsigned bestTier = kEmergencyTier + 1u;
     std::vector<Candidate> candidates;
     try {
-        candidates.reserve((std::min)(heldArenaPages.size(), size_t{512u}));
         for (const auto& kv : heldArenaPages) {
             const HeldArenaPage& h = kv.second;
+            const uint64_t age = currentFrame != UINT64_MAX && h.lastTouchedFrame < currentFrame
+                ? currentFrame - h.lastTouchedFrame : 0ull;
+            const unsigned tier = age >= kPreferredColdFrames ? 1u :
+                age >= kMinProtectFrames ? 2u : age > 0ull ? kPreviousFrameTier : kEmergencyTier;
+            if (tier > bestTier || (tier == kEmergencyTier && !arenaFull)) {
+                continue;
+            }
             if (!CanAutomaticallyReclaimArenaPage(h)) {
                 continue;
             }
-            if (currentFrame >= h.lastTouchedFrame &&
-                (currentFrame - h.lastTouchedFrame) >= kPreferredColdFrames) {
-                candidates.push_back(Candidate{kv.first, h.lastTouchedFrame});
+            // A colder eligible tier always takes precedence over warmer ones.
+            if (tier < bestTier) {
+                bestTier = tier;
+                candidates.clear();
             }
-        }
-        if (candidates.empty()) {
-            for (const auto& kv : heldArenaPages) {
-                const HeldArenaPage& h = kv.second;
-                if (!CanAutomaticallyReclaimArenaPage(h)) {
-                    continue;
-                }
-                if (currentFrame >= h.lastTouchedFrame &&
-                    (currentFrame - h.lastTouchedFrame) >= kMinProtectFrames) {
-                    candidates.push_back(Candidate{kv.first, h.lastTouchedFrame});
-                }
-            }
+            candidates.push_back({kv.first, h.lastTouchedFrame,
+                h.lastLookedFrame == UINT64_MAX ? h.lastTouchedFrame : h.lastLookedFrame});
         }
     } catch (...) {
         return 0u;
@@ -377,14 +414,24 @@ uint32_t ScarlettTranslatedPageDirectory::Impl::TryEvictColdArenaPagesLocked(
         candidates.begin(),
         candidates.begin() + static_cast<std::ptrdiff_t>(keep),
         candidates.end(),
-        [](const Candidate& a, const Candidate& b) noexcept {
-            return a.lastTouched < b.lastTouched;
+        [bestTier](const Candidate& a, const Candidate& b) noexcept {
+            if (bestTier == kEmergencyTier && a.lastLooked != b.lastLooked) {
+                return a.lastLooked < b.lastLooked;
+            }
+            return a.lastTouched != b.lastTouched
+                ? a.lastTouched < b.lastTouched : a.page < b.page;
         });
     uint32_t evicted = 0u;
     for (size_t i = 0u; i < keep; ++i) {
         if (ReclaimArenaPageLocked(candidates[i].page)) {
             ++evicted;
         }
+    }
+    arenaEvictPages += evicted;
+    if (bestTier == kPreviousFrameTier) {
+        arenaEvictTier3 += evicted;
+    } else if (bestTier == kEmergencyTier) {
+        arenaEvictTier4 += evicted;
     }
     return evicted;
 }
@@ -400,40 +447,67 @@ bool ScarlettTranslatedPageDirectory::Impl::MapPageWithLock(
     if (!initialized || shuttingDown || pageIndex < minTitlePage || pageIndex >= kClampSentinelPage) {
         return false;
     }
-    if (const auto existing = heldArenaPages.find(pageIndex); existing != heldArenaPages.end()) {
-        existing->second.lastTouchedFrame = currentFrame;
-        PinArenaPageLocked(pageIndex, existing->second, refs);
-        return true;
-    }
-    if (translated_shader_cache::DecodePageDirectoryCopyIndex(
-            directoryShadow[pageIndex].copyIndexAndFlags) != 0u) {
-        return true;
-    }
-    // 1. Prefer an enclosing UAV-capable native title buffer.
-    if (TryMapTitleBufferPageLocked(pageIndex)) {
+    const auto useMappedPage = [&]() {
+        if (const auto existing = heldArenaPages.find(pageIndex); existing != heldArenaPages.end()) {
+            existing->second.lastTouchedFrame = currentFrame;
+            PinArenaPageLocked(pageIndex, existing->second, refs);
+            return true;
+        }
+        return translated_shader_cache::DecodePageDirectoryCopyIndex(
+            directoryShadow[pageIndex].copyIndexAndFlags) != 0u;
+    };
+    // Prefer an enclosing UAV-capable native title buffer.
+    if (useMappedPage() || TryMapTitleBufferPageLocked(pageIndex)) {
         return true;
     }
     if (!allowArenaFallback || refusedPages.find(pageIndex) != refusedPages.end()) {
         return false;
     }
 
-    // 2. Ensure capacity exists before sampling the 64 KiB initial page outside the lock.
-    if (!EnsureArenaSlotAvailable(lock)) {
+    const uint64_t pageStart = pageIndex << kPageShift;
+    if (freeArenaSlots.empty()) {
+        // Check for an unbacked page before growing or evicting a full arena.
+        bool readable = false;
+        {
+            ScopedUnlockedOp unlocked(*this, lock);
+            if (unlocked.Active()) {
+                readable = ProbeTitlePageReadableUnlocked(pageStart);
+            }
+        }
+        if (!initialized || shuttingDown) {
+            return false;
+        }
+        if (useMappedPage()) {
+            return true;
+        }
+        if (!readable) {
+            refusedPages.insert(pageIndex);
+            return false;
+        }
+    }
+    const bool slotAvailable = EnsureArenaSlotAvailable(lock);
+    if (!initialized || shuttingDown) {
+        return false;
+    }
+    if (useMappedPage()) {
+        return true;
+    }
+    if (!slotAvailable) {
         if (arenaCapacityBlocked) {
             *arenaCapacityBlocked = true;
         }
         return false;
     }
-    if (!initialized || shuttingDown) {
-        return false;
-    }
-    if (const auto existing = heldArenaPages.find(pageIndex); existing != heldArenaPages.end()) {
-        existing->second.lastTouchedFrame = currentFrame;
-        PinArenaPageLocked(pageIndex, existing->second, refs);
-        return true;
-    }
 
-    const uint64_t pageStart = pageIndex << kPageShift;
+    // Reserve before sampling so a later pressure drain cannot separate the
+    // validated capture from its commit. Return the slot on every early exit.
+    const FreeArenaSlot slot = freeArenaSlots.back();
+    freeArenaSlots.pop_back();
+    const auto returnSlot = [this](const FreeArenaSlot* reserved) noexcept {
+        freeArenaSlots.push_back(*reserved);
+    };
+    std::unique_ptr<const FreeArenaSlot, decltype(returnSlot)> reservation(&slot, returnSlot);
+
     ScarlettWriteWatchJournal* const journal = writeWatchJournal;
     std::unique_ptr<InitialArenaPageCapture> capture(new (std::nothrow) InitialArenaPageCapture());
     if (!capture) {
@@ -519,6 +593,10 @@ bool ScarlettTranslatedPageDirectory::Impl::MapPageWithLock(
             ++arenaGuardArmFailures;
         }
     }
+    // Re-check whether another thread concurrently mapped this page while unlocked.
+    if (useMappedPage()) {
+        return true;
+    }
     if (capture->probeFailed) {
         refusedPages.insert(pageIndex);
         return false;
@@ -527,38 +605,6 @@ bool ScarlettTranslatedPageDirectory::Impl::MapPageWithLock(
         return false;
     }
 
-    // Re-check whether another thread concurrently mapped this page while unlocked.
-    if (const auto existing = heldArenaPages.find(pageIndex); existing != heldArenaPages.end()) {
-        existing->second.lastTouchedFrame = currentFrame;
-        PinArenaPageLocked(pageIndex, existing->second, refs);
-        return true;
-    }
-    if (translated_shader_cache::DecodePageDirectoryCopyIndex(
-            directoryShadow[pageIndex].copyIndexAndFlags) != 0u) {
-        return true;
-    }
-    if (!EnsureArenaSlotAvailable(lock)) {
-        if (capture->preArm.armed) {
-            readOnlyPageGuard.DisarmRange(capture->preArm.primaryPage, kPageBytes);
-        }
-        if (arenaCapacityBlocked) {
-            *arenaCapacityBlocked = true;
-        }
-        return false;
-    }
-    if (!initialized || shuttingDown) {
-        if (capture->preArm.armed) {
-            readOnlyPageGuard.DisarmRange(capture->preArm.primaryPage, kPageBytes);
-        }
-        return false;
-    }
-    if (const auto existing = heldArenaPages.find(pageIndex); existing != heldArenaPages.end()) {
-        existing->second.lastTouchedFrame = currentFrame;
-        PinArenaPageLocked(pageIndex, existing->second, refs);
-        return true;
-    }
-
-    const FreeArenaSlot slot = freeArenaSlots.back();
     Arena& arena = arenas[slot.arenaIndex];
     std::memcpy(arena.cpuMirror + slot.offsetInArena, capture->bytes.data(), kPageBytes);
 
@@ -604,7 +650,7 @@ bool ScarlettTranslatedPageDirectory::Impl::MapPageWithLock(
     arenaPageOrder.push_back(pageIndex);
     dirtyArenaPages.push_back(pageIndex);
     hasDirtyGpuWorkAtomic.store(true, std::memory_order_release);
-    freeArenaSlots.pop_back();
+    (void)reservation.release();
 
     WriteDirectoryEntryLocked(pageIndex, arena.copyIndex, slot.offsetInArena, false);
     PinArenaPageLocked(pageIndex, inserted->second, refs);
@@ -1439,7 +1485,8 @@ bool ScarlettTranslatedPageDirectory::Impl::MapAndRefreshWindow(
     uint64_t endPage,
     uint64_t frameIndex,
     RecordingReferences* refs,
-    uint32_t* remainingRoArmBudget)
+    uint32_t* remainingRoArmBudget,
+    bool boundedWrittenSpan)
 {
     const uint64_t mappingGen = refs ? mapped_identity::MappingGeneration() : 0ull;
     auto refreshWindowEpoch = [&]() {
@@ -1475,7 +1522,7 @@ bool ScarlettTranslatedPageDirectory::Impl::MapAndRefreshWindow(
         const bool explicitPage = (page == firstPage);
         const bool registeredRange = !encounteredHole ||
             (addressRanges && addressRanges->Contains(page << kPageShift, kPageBytes));
-        const bool allowArena = explicitPage ||
+        const bool allowArena = explicitPage || boundedWrittenSpan ||
             (registeredRange && heldArenaPages.size() < speculativeLimit);
         if (MapPageWithLock(lock, page, allowArena, nullptr, remainingRoArmBudget, refs)) {
             if (heldArenaPages.find(page) != heldArenaPages.end()) {
@@ -1521,7 +1568,7 @@ bool ScarlettTranslatedPageDirectory::Impl::MapAndRefreshWindow(
     return firstMapped;
 }
 
-bool ScarlettTranslatedPageDirectory::Impl::MapPackedSource(
+HRESULT ScarlettTranslatedPageDirectory::Impl::MapPackedSource(
     std::unique_lock<std::mutex>& lock,
     uint64_t address,
     uint64_t bytes,
@@ -1529,17 +1576,24 @@ bool ScarlettTranslatedPageDirectory::Impl::MapPackedSource(
     bool retryRefused,
     uint32_t* remainingRoArmBudget)
 {
+    if (bytes == 0ull || bytes - 1ull > UINT64_MAX - address) {
+        return E_INVALIDARG;
+    }
     const uint64_t first = address >> kPageShift;
-    const uint64_t end = ((address + bytes - 1u) >> kPageShift) + 1u;
+    const uint64_t end = ((address + (bytes - 1ull)) >> kPageShift) + 1ull;
     for (uint64_t page = first; page < end; ++page) {
         if (retryRefused) {
             refusedPages.erase(page);
         }
-        if (!MapPageWithLock(lock, page, true, nullptr, remainingRoArmBudget, refs)) {
-            return false;
+        bool capacityBlocked = false;
+        if (!MapPageWithLock(lock, page, true, &capacityBlocked, remainingRoArmBudget, refs)) {
+            if (!initialized || shuttingDown) {
+                return E_NOT_VALID_STATE;
+            }
+            return HRESULT_FROM_WIN32(capacityBlocked ? ERROR_RETRY : ERROR_PARTIAL_COPY);
         }
     }
-    return true;
+    return S_OK;
 }
 
 uint32_t ScarlettTranslatedPageDirectory::Impl::DrainFaultPagesLocked(
@@ -1789,7 +1843,7 @@ ScarlettTranslatedPageDirectory::Impl::PrepareForDispatchImpl(
     if (req.frameIndex != currentFrame) {
         currentFrame = req.frameIndex;
         currentFrameAtomic.store(req.frameIndex, std::memory_order_release);
-        evictionExhaustedFrame = UINT64_MAX;
+        nextEvictionDrainMs = 0ull;
         refusedPages.clear();
         SweepArenaPages(lock);
         if (!initialized || shuttingDown) {
@@ -1917,8 +1971,11 @@ ScarlettTranslatedPageDirectory::Impl::PrepareForDispatchImpl(
                 : ResolveOrdinaryWrittenWindowBytes(config, req, i);
             const uint64_t endPage = ComputeWindowEndPage(
                 addr, windowBytes, isBuilder, addressRanges.get());
+            const bool boundedWrittenSpan = !isBuilder && req.writtenAddressWindowBytes &&
+                req.writtenAddressWindowBytes[i] > 0ull;
             if (MapAndRefreshWindow(
-                    lock, firstPage, endPage, req.frameIndex, refs, &dispatchRoArmBudget)) {
+                    lock, firstPage, endPage, req.frameIndex, refs, &dispatchRoArmBudget,
+                    boundedWrittenSpan)) {
                 mappedBvhOutput |= (req.bvhCompletion != nullptr && addr == req.bvhOutput.titleAddress);
             }
         }
@@ -1989,7 +2046,7 @@ ScarlettTranslatedPageDirectory::Impl::PrepareForDispatchImpl(
         }
     }
 
-    if (!initialized || shuttingDown) {
+    if (!initialized || shuttingDown || submissionSyncFailed.load(std::memory_order_acquire)) {
         return {};
     }
     auto binding = BuildBindingForHeapLocked(req.visibleHeap);

@@ -50,8 +50,7 @@ std::shared_ptr<pc_compat::ScarlettDescriptorBridge> LockExecDescriptorBridge() 
 
 // Dynamic descriptor-table pool slots only return when fence-tracked keepAlive
 // batches retire. Register the queue-side drain once so a near-exhausted pool
-// can harvest completed batches (and briefly wait on the oldest fence) instead
-// of failing the resolve, which would bind an empty table and black out 3D.
+// can harvest completed batches and wait for enough contiguous slots to fit.
 void RegisterDescriptorPoolPressureDrainOnce() noexcept
 {
     static std::once_flag s_once;
@@ -59,29 +58,34 @@ void RegisterDescriptorPoolPressureDrainOnce() noexcept
         pc_compat::ScarlettDescriptorBridge::DynamicTablePool::s_pressureDrainCtx.store(
             nullptr, std::memory_order_release);
         pc_compat::ScarlettDescriptorBridge::DynamicTablePool::s_pressureDrainFn.store(
-            [](void*, UINT /*requestedSlots*/) noexcept {
-                // Release cached read-only table leases first so pinned islands return
-                // to DynamicTablePool immediately before waiting on GPU fences.
-                EvictSharedReadOnlyTableLeaseCache();
+            [](void*, UINT, pc_compat::ScarlettDescriptorBridge::DynamicTablePool::CanSatisfyFn canSatisfy,
+               void* canSatisfyCtx) noexcept {
                 static const UINT64 waitMs = []() noexcept -> UINT64 {
                     char raw[32]{};
                     const DWORD len = GetEnvironmentVariableA(
                         "PC_COMPAT_D3D12_POOL_DRAIN_WAIT_MS", raw, static_cast<DWORD>(sizeof(raw)));
                     if (len == 0u || len >= sizeof(raw)) {
-                        return 250ull;
+                        return 500ull;
                     }
                     UINT64 parsed = 0ull;
-                    for (const char* p = raw; *p >= '0' && *p <= '9'; ++p) {
-                        parsed = parsed * 10ull + static_cast<UINT64>(*p - '0');
-                        if (parsed > 5000ull) {
-                            return 5000ull;
-                        }
+                    for (DWORD i = 0u; i < len; ++i) {
+                        if (raw[i] < '0' || raw[i] > '9') return 500ull;
+                        parsed = (std::min)(5000ull, parsed * 10ull + static_cast<UINT64>(raw[i] - '0'));
                     }
                     return parsed;
                 }();
-                pc_compat::ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(waitMs);
+                pc_compat::ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(
+                    waitMs, canSatisfy, canSatisfyCtx, &EvictSharedReadOnlyTableLeaseCache);
             },
             std::memory_order_release);
+        // Allow translated-memory arena pressure to harvest completed queue
+        // batches (releasing RecordingReferences and PageLeaseHolder leases)
+        // while unlocked.
+        pc_compat::ScarlettTranslatedPageDirectory::SetSubmissionDrainCallback(
+            [](void*) noexcept {
+                pc_compat::ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(250u);
+            },
+            nullptr);
     });
 }
 
@@ -2434,6 +2438,15 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         } else {
                             const UINT64 smStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
                             result = slotMemory->PrepareSubmissionUpload(queueType, upload, nullptr, slotRecordings);
+                            // ERROR_RETRY reports arena pressure before upload state was
+                            // consumed; drain completed GPU batches and retry the same recordings.
+                            for (UINT retryAttempt = 0u;
+                                 result == HRESULT_FROM_WIN32(ERROR_RETRY) && retryAttempt < 2u;
+                                 ++retryAttempt) {
+                                upload = {};
+                                pc_compat::ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(250u);
+                                result = slotMemory->PrepareSubmissionUpload(queueType, upload, nullptr, slotRecordings);
+                            }
                             if (phaseProfileEnabled) {
                                 const UINT64 smEnd = queryNowTicks();
                                 slotUploadTicks = (smEnd >= smStart) ? (smEnd - smStart) : 0ull;
@@ -2512,7 +2525,13 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     if (FAILED(orderHr)) {
                         if (SUCCEEDED(result)) result = orderHr;
                     }
-                    if (FAILED(result) && slotMemory && (upload.list || hasRawArenaReadbacks || FAILED(orderHr))) {
+                    // Do not poison submissionSyncFailed when PrepareSubmissionUpload
+                    // returned ERROR_RETRY before consuming upload state or executing.
+                    const bool preExecutionRetryFailure =
+                        (result == HRESULT_FROM_WIN32(ERROR_RETRY)) &&
+                        !upload.list && !readbackOrder.nativeExecuted && SUCCEEDED(orderHr);
+                    if (FAILED(result) && slotMemory && !preExecutionRetryFailure &&
+                        (upload.list || hasRawArenaReadbacks || FAILED(orderHr))) {
                         slotMemory->InvalidateSubmissionSync();
                     }
                 }

@@ -1168,7 +1168,8 @@ void SharedReadOnlyTableLeaseCache::Insert(const std::shared_ptr<const Bridge>& 
             uint64_t halfViewSig) noexcept
 {
     if (!bridge || !lease || titleHandle == 0ull || tableCount == 0u ||
-        tableCount > kMaxCachedTableCount || lease->Count() != tableCount) {
+        tableCount > kMaxCachedTableCount || lease->Count() != tableCount ||
+        !lease->PoolAllowsReadOnlyCaching()) {
         return;
     }
     const Bridge* const bridgePtr = bridge.get();
@@ -1180,9 +1181,11 @@ void SharedReadOnlyTableLeaseCache::Insert(const std::shared_ptr<const Bridge>& 
     size_t writeIdx = 0u;
     for (size_t i = 0u; i < shard.count; ++i) {
         auto& e = shard.entries[i];
+        const bool sameBridge = e.bridgePtr == bridgePtr;
+        const bool sameTable = sameBridge && e.titleHandle == titleHandle;
         const bool stale = !e.lease || e.bridgeWeak.expired() ||
-            e.heapGen != heapGen ||
-            (e.bridgePtr == bridgePtr && e.bridgeEpoch != bridgeEpoch) ||
+            (sameBridge && e.bridgeEpoch != bridgeEpoch) ||
+            (sameTable && e.heapGen != heapGen) ||
             (curFrame != 0ull && e.lastUsedFrame != 0ull && curFrame > e.lastUsedFrame + kMaxFrameAge);
         if (stale) {
             if (e.lease) {
@@ -1205,10 +1208,16 @@ void SharedReadOnlyTableLeaseCache::Insert(const std::shared_ptr<const Bridge>& 
         auto& e = shard.entries[i];
         if (e.bridgePtr == bridgePtr && e.titleHandle == titleHandle &&
             e.tableCount == tableCount && e.halfViewSig == halfViewSig) {
+            if (e.digestLo == digestLo && e.digestHi == digestHi) {
+                // A concurrent resolve of identical contents may have built
+                // another slice. Keep the existing cache reference.
+                e.lastUsedFrame = curFrame;
+                e.lruSeq = seq;
+                ReleaseSRWLockExclusive(&shard.lock);
+                return;
+            }
             if (e.lease.Get() != lease) {
-                if (e.lease && evictedCount < evicted.size()) {
-                    evicted[evictedCount++] = std::move(e.lease);
-                }
+                evicted[evictedCount++] = std::move(e.lease);
                 e.lease = lease;
             }
             e.bridgeWeak = bridge;
@@ -1225,8 +1234,17 @@ void SharedReadOnlyTableLeaseCache::Insert(const std::shared_ptr<const Bridge>& 
         }
     }
 
-    const UINT curTotal = totalSlots_.load(std::memory_order_relaxed);
-    if (shard.count < kMaxEntriesPerShard && curTotal + tableCount <= kMaxTotalCachedSlots) {
+    const auto reserveSlots = [&](UINT replacedSlots) noexcept {
+        UINT total = LiveSlots();
+        while (total - replacedSlots + tableCount <= kMaxTotalCachedSlots) {
+            if (totalSlots_.compare_exchange_weak(total, total - replacedSlots + tableCount,
+                                                   std::memory_order_relaxed)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (shard.count < kMaxEntriesPerShard && reserveSlots(0u)) {
         auto& dst = shard.entries[shard.count++];
         dst.bridgeWeak = bridge;
         dst.bridgePtr = bridgePtr;
@@ -1241,7 +1259,6 @@ void SharedReadOnlyTableLeaseCache::Insert(const std::shared_ptr<const Bridge>& 
         dst.lease = lease;
         dst.lastUsedFrame = curFrame;
         dst.lruSeq = seq;
-        totalSlots_.fetch_add(tableCount, std::memory_order_relaxed);
         ReleaseSRWLockExclusive(&shard.lock);
         return;
     }
@@ -1254,14 +1271,8 @@ void SharedReadOnlyTableLeaseCache::Insert(const std::shared_ptr<const Bridge>& 
             }
         }
         auto& victim = shard.entries[victimIdx];
-        const UINT victimSlots = victim.lease ? victim.tableCount : 0u;
-        if (curTotal >= victimSlots && (curTotal - victimSlots) + tableCount <= kMaxTotalCachedSlots) {
-            if (victim.lease && evictedCount < evicted.size()) {
-                evicted[evictedCount++] = std::move(victim.lease);
-            }
-            if (victimSlots > 0u) {
-                totalSlots_.fetch_sub(victimSlots, std::memory_order_relaxed);
-            }
+        if (reserveSlots(victim.tableCount)) {
+            evicted[evictedCount++] = std::move(victim.lease);
             victim.bridgeWeak = bridge;
             victim.bridgePtr = bridgePtr;
             victim.titleHandle = titleHandle;
@@ -1275,7 +1286,6 @@ void SharedReadOnlyTableLeaseCache::Insert(const std::shared_ptr<const Bridge>& 
             victim.lease = lease;
             victim.lastUsedFrame = curFrame;
             victim.lruSeq = seq;
-            totalSlots_.fetch_add(tableCount, std::memory_order_relaxed);
         }
     }
     ReleaseSRWLockExclusive(&shard.lock);

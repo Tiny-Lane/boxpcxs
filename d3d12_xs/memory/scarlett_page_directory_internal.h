@@ -512,8 +512,9 @@ struct ScarlettTranslatedPageDirectory::Impl {
         uint64_t endPage,
         uint64_t frameIndex,
         RecordingReferences* refs,
-        uint32_t* remainingRoArmBudget = nullptr);
-    bool MapPackedSource(
+        uint32_t* remainingRoArmBudget = nullptr,
+        bool boundedWrittenSpan = false);
+    HRESULT MapPackedSource(
         std::unique_lock<std::mutex>& lock,
         uint64_t address,
         uint64_t bytes,
@@ -657,7 +658,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
     uint32_t faultPagesMappedTotal = 0u;
     ScarlettFaultBacklog faultBacklog;
     uint64_t currentFrame = UINT64_MAX;
-    uint64_t evictionExhaustedFrame = UINT64_MAX;
+    uint64_t nextEvictionDrainMs = 0ull;
+    bool evictionDrainInProgress = false;
     uint64_t submitSequence = 0ull;
 
     // --- Telemetry ---
@@ -700,6 +702,10 @@ struct ScarlettTranslatedPageDirectory::Impl {
     uint64_t arenaGuardArmUs = 0ull;
     uint64_t arenaReadMergeUs = 0ull;
     uint64_t arenaEvictUs = 0ull;
+    uint64_t arenaEvictPages = 0ull;
+    uint64_t arenaEvictTier3 = 0ull;
+    uint64_t arenaEvictTier4 = 0ull;
+    uint64_t arenaEvictDrains = 0ull;
     uint64_t arenaSyncRecordUs = 0ull;
     uint64_t arenaReadRetrySuppressed = 0ull;
     uint64_t arenaSubmitRefreshPages = 0ull;

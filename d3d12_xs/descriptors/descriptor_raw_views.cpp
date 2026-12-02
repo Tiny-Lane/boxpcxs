@@ -38,8 +38,8 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
     if (!bindNullUnaligned && (dwordCount == 0u || dwordCount > UINT_MAX)) {
         return E_INVALIDARG;
     }
+    std::shared_ptr<DynamicTablePool> drainedPool;
     for (int attempt = 0; attempt < 2; ++attempt) {
-        bool retryAfterDrain = false;
         {
             std::shared_lock lock(mutex_);
             for (const auto* heap : heapsByType_[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV]) {
@@ -50,9 +50,10 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
                     *heap, 1u, /*allowPressureDrain=*/false, /*fromHighEnd=*/true);
                 if (!lease) {
                     if (attempt == 0 && heap->dynamicPool_ && heap->dynamicPool_->capacity >= 1u) {
-                        retryAfterDrain = true;
+                        drainedPool = heap->dynamicPool_;
                         break;
                     }
+                    if (drainedPool) drainedPool->RecordPressureDrainResult(false);
                     return E_OUTOFMEMORY;
                 }
         const UINT index = lease->BaseIndex();
@@ -135,9 +136,11 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
             try {
                 lease->resources_.emplace_back(resource);
             } catch (const std::bad_alloc&) {
+                if (drainedPool) drainedPool->RecordPressureDrainResult(false);
                 return E_OUTOFMEMORY;
             }
         }
+        if (drainedPool) drainedPool->RecordPressureDrainResult(true);
         outGpu.ptr = heap->gpuRanges_[1].At(index);
         outLease = std::move(lease);
         if (outByteBias) {
@@ -146,11 +149,9 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
         return S_OK;
             }
         }
-        if (!retryAfterDrain) {
-            break;
-        }
+        if (attempt != 0 || !drainedPool) break;
         // Never run queue pressure drains under Bridge::mutex_.
-        DynamicTablePool::TriggerPressureDrain(1u);
+        if (!DynamicTablePool::TriggerPressureDrain(1u, drainedPool.get())) drainedPool.reset();
     }
     return E_INVALIDARG;
 }

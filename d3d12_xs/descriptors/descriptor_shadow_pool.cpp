@@ -732,6 +732,7 @@ void ScarlettDescriptorBridge::ForgetMirroredResource(
     if (!resource) {
         return;
     }
+    vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_release);
     vaTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
     directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
     unalignedRawShadows_.ForgetResource(resource, allowComDeref);
@@ -741,6 +742,7 @@ void ScarlettDescriptorBridge::ForgetMirroredResource(
     PurgeNativeViewResource(resource, allowComDeref, enqueueRebind);
     // Invalidate tables resolved while the view records and heap slots
     // were being removed, as well as tables cached before the purge.
+    vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_release);
     vaTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
     directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
 }

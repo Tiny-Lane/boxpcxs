@@ -402,6 +402,23 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
     uint32_t submissionRoArmBudget = 512u;
     bool hasExplicitReferenceSet = (referencedArenaPages != nullptr);
 
+    // Numeric references have no recording lease of their own. Protect them
+    // from eviction while a late packed source is mapped in the same submission.
+    std::vector<std::shared_ptr<const void>> explicitLeases;
+    if (!recordings.empty() && referencedArenaPages) {
+        explicitLeases.reserve(referencedArenaPages->size());
+        for (const uint64_t page : *referencedArenaPages) {
+            const auto it = heldArenaPages.find(page);
+            if (it == heldArenaPages.end()) {
+                return E_NOT_VALID_STATE;
+            }
+            if (!it->second.lifetimeLease) {
+                it->second.lifetimeLease = std::make_shared<const uint8_t>(uint8_t{0});
+            }
+            explicitLeases.push_back(it->second.lifetimeLease);
+        }
+    }
+
     // Phase 1: Revalidate late packed BLAS sources outside the lock and map
     // newly arrived pages before refreshing all pending + referenced pages.
     if (!recordings.empty()) {
@@ -447,9 +464,14 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
                 if (IsNativeTitlePageLocked(page)) {
                     continue;
                 }
-                if (!MapPackedSource(lock, cand.address, cand.size, cand.refs, true, &submissionRoArmBudget)) {
-                    sync_diag::Note(sync_diag::ArenaFailure, page, 6, cand.size);
-                    return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+                const HRESULT mapHr = MapPackedSource(
+                    lock, cand.address, cand.size, cand.refs, true, &submissionRoArmBudget);
+                if (FAILED(mapHr)) {
+                    sync_diag::Note(
+                        sync_diag::ArenaFailure, page, 6, cand.size, static_cast<DWORD>(mapHr));
+                    // No upload snapshot has been consumed. Any pages mapped
+                    // before the failure remain pending for a later attempt.
+                    return mapHr;
                 }
             }
         }
@@ -562,6 +584,9 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
         return batchResult.hr;
     }
 
+    if (submissionSyncFailed.load(std::memory_order_acquire)) {
+        return E_FAIL;
+    }
     if (!hasDirtyGpuWorkAtomic.load(std::memory_order_relaxed)) {
         return S_FALSE;
     }
@@ -577,51 +602,58 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
 
     // Phase 3: Snapshot pending dirty bytes under short lock, then build and
     // record the D3D12 upload prologue completely outside the directory mutex.
-    const uint64_t syncStart = QpcNow();
-    PendingUploadSnapshot snapshot;
-    if (!SnapshotPendingUploadsLocked(nullptr, /*listStartedCommon=*/true, /*finishInCommon=*/true, snapshot)) {
-        return S_FALSE;
-    }
+    try {
+        const uint64_t syncStart = QpcNow();
+        PendingUploadSnapshot snapshot;
+        if (!SnapshotPendingUploadsLocked(nullptr, /*listStartedCommon=*/true, /*finishInCommon=*/true, snapshot)) {
+            return S_FALSE;
+        }
 
-    HRESULT hr = S_OK;
-    {
-        ScopedUnlockedOp unlocked(*this, lock);
-        if (!unlocked.Active()) {
-            submissionSyncFailed.store(true, std::memory_order_release);
-            return E_NOT_VALID_STATE;
-        }
-        Microsoft::WRL::ComPtr<pool_core::ResourcePoolLeaseToken> recorderLease;
-        hr = transferRecorderPool.Acquire(
-            snapshot.device.Get(), type, upload.allocator, upload.list, recorderLease);
-        if (SUCCEEDED(hr)) {
-            D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
-            hr = RecordUploadSnapshotToCommandList(
-                snapshot, upload.list.Get(), type, /*finishInCommon=*/true,
-                &state, upload.resources, &upload.leaseHolders);
-        }
-        if (SUCCEEDED(hr)) {
-            hr = upload.list->Close();
-            if (SUCCEEDED(hr) && recorderLease) {
-                recorderLease->MarkClosed(true);
-                upload.leaseHolders.push_back(std::move(recorderLease));
+        HRESULT hr = S_OK;
+        {
+            ScopedUnlockedOp unlocked(*this, lock);
+            if (!unlocked.Active()) {
+                submissionSyncFailed.store(true, std::memory_order_release);
+                return E_NOT_VALID_STATE;
+            }
+            Microsoft::WRL::ComPtr<pool_core::ResourcePoolLeaseToken> recorderLease;
+            hr = transferRecorderPool.Acquire(
+                snapshot.device.Get(), type, upload.allocator, upload.list, recorderLease);
+            if (SUCCEEDED(hr)) {
+                D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+                hr = RecordUploadSnapshotToCommandList(
+                    snapshot, upload.list.Get(), type, /*finishInCommon=*/true,
+                    &state, upload.resources, &upload.leaseHolders);
+            }
+            if (SUCCEEDED(hr)) {
+                hr = upload.list->Close();
+                if (SUCCEEDED(hr) && recorderLease) {
+                    recorderLease->MarkClosed(true);
+                    upload.leaseHolders.push_back(std::move(recorderLease));
+                }
             }
         }
-    }
-    arenaSyncRecordUs += QpcDeltaUs(syncStart, QpcNow());
-    if (FAILED(hr)) {
-        submissionSyncFailed.store(true, std::memory_order_release);
-        return hr;
-    }
+        arenaSyncRecordUs += QpcDeltaUs(syncStart, QpcNow());
+        if (FAILED(hr)) {
+            submissionSyncFailed.store(true, std::memory_order_release);
+            return hr;
+        }
 
-    upload.keepAlive.reserve(upload.resources.size() + upload.leaseHolders.size() + 1u);
-    upload.keepAlive.push_back(upload.allocator.Get());
-    for (const auto& resource : upload.resources) {
-        upload.keepAlive.push_back(resource.Get());
+        upload.keepAlive.reserve(upload.resources.size() + upload.leaseHolders.size() + 1u);
+        upload.keepAlive.push_back(upload.allocator.Get());
+        for (const auto& resource : upload.resources) {
+            upload.keepAlive.push_back(resource.Get());
+        }
+        for (const auto& lease : upload.leaseHolders) {
+            upload.keepAlive.push_back(lease.Get());
+        }
+        return S_OK;
+    } catch (...) {
+        // The snapshot can consume pending directory or arena deltas before
+        // the command list is ready. Fail closed once this phase has started.
+        submissionSyncFailed.store(true, std::memory_order_release);
+        throw;
     }
-    for (const auto& lease : upload.leaseHolders) {
-        upload.keepAlive.push_back(lease.Get());
-    }
-    return S_OK;
 }
 
 // ============================================================================
@@ -940,8 +972,10 @@ try
     }
     return impl_->PrepareSubmissionUploadImpl(type, upload, referencedArenaPages, recordings);
 }
+catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+}
 catch (...) {
-    InvalidateSubmissionSync();
     return E_FAIL;
 }
 

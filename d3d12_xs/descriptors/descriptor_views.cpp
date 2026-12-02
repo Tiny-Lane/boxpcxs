@@ -1,5 +1,6 @@
 #include "../scarlett_descriptor_bridge.h"
 #include "../core/uma/uma_budget_trim.h"
+#include "../uma_upload/uma_upload_memory.h"
 
 namespace pc_compat {
 
@@ -856,11 +857,81 @@ void ScarlettDescriptorBridge::TrackDeferredVaSlot(UINT64 titleVa, uint64_t heap
     }
 }
 
+void ScarlettDescriptorBridge::TrackConcretePendingRawVa(
+    const PendingRawWriteRequest& request, uint64_t epoch) const noexcept
+{
+    // The raw SRV and UAV formats use the same title address field.
+    constexpr size_t kTitleVaOffset = 0x28u;
+    if (request.viewLen < kTitleVaOffset + sizeof(UINT64)) return;
+    UINT64 va = 0ull;
+    std::memcpy(&va, request.viewBytes + kTitleVaOffset, sizeof(va));
+    if (va == 0ull) return;
+    const UINT64 alias = TranslateScarlettUmaAlias(va);
+    std::lock_guard lock(pendingRawVaMutex_);
+    const auto mark = [&](UINT64 address) noexcept {
+        auto& region = pendingRawVaRegions_[(address >> kPendingRawVaRegionShift) % kPendingRawVaRegionCount];
+        region = (std::max)(region, epoch);
+    };
+    mark(va);
+    if (alias != va && alias != 0ull) mark(alias);
+}
+
+void ScarlettDescriptorBridge::RefreshPendingRawMappingEpoch() const noexcept
+{
+    const uint64_t generation = mapped_identity::MappingGeneration();
+    if (generation <= pendingRawMappingGeneration_.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(pendingRawVaMutex_);
+    if (generation > pendingRawMappingGeneration_.load(std::memory_order_relaxed)) {
+        // Publish the bridge epochs before declaring this generation observed.
+        vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_release);
+        vaTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
+        directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
+        pendingRawMappingGeneration_.store(generation, std::memory_order_release);
+    }
+}
+
+void ScarlettDescriptorBridge::NotifyRegistryVaMutated(
+    UINT64 titleVa, UINT64 titleSizeBytes, bool isClear) const noexcept
+{
+    {
+        // A decode registers its region before checking topology and publishing.
+        // Serialize the probe with registration so a racing decode observes the
+        // new topology or its tracked region participates in invalidation.
+        std::lock_guard lock(pendingRawVaMutex_);
+        if (isClear) {
+            vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_release);
+        } else if (titleVa != 0ull) {
+            const uint64_t epoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
+            const auto checkRange = [&](UINT64 baseVa) noexcept -> bool {
+                if (baseVa == 0ull) return false;
+                const UINT64 lastVa = baseVa + (std::min)(titleSizeBytes ? titleSizeBytes - 1ull : 0ull,
+                                                          UINT64_MAX - baseVa);
+                const UINT64 region = baseVa >> kPendingRawVaRegionShift;
+                const UINT64 span = (lastVa >> kPendingRawVaRegionShift) - region + 1ull;
+                const UINT64 regionsToCheck = (std::min)(span, UINT64{kPendingRawVaRegionCount});
+                for (UINT64 i = 0ull; i < regionsToCheck; ++i) {
+                    if (pendingRawVaRegions_[(region + i) % kPendingRawVaRegionCount] == epoch) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            const UINT64 aliasVa = TranslateScarlettUmaAlias(titleVa);
+            if (checkRange(titleVa) || (aliasVa != titleVa && checkRange(aliasVa))) {
+                // A registration or removal here can change the selected backing for
+                // a live concrete token, including registry-only mutations and rebinds.
+                vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_release);
+            }
+        }
+        vaTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
+    }
+    directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
+}
+
 UINT ScarlettDescriptorBridge::NotifyTitleVaResourceCreated(UINT64 titleVa, UINT64 titleSizeBytes) noexcept
 try
 {
-    vaTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
-    directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
+    NotifyRegistryVaMutated(titleVa, titleSizeBytes, false);
     if (titleVa == 0ull || deferredVaSlotCount_.load(std::memory_order_acquire) == 0ull) {
         return 0u;
     }
@@ -913,7 +984,7 @@ try
                         if (localMatch) {
                             pslot->state = Heap::kPendingStatePending;
                             pslot->cachedMirrorToken = CpuMirrorToken{};
-                            pslot->reserved = 0u;
+                            pslot->SetMaterializedEpoch(0ull);
                             heap->SetPendingRawDirty(ref.slot);
                         }
                         // Invalidate native readiness as well as the token signature. A

@@ -608,7 +608,7 @@ public:
     class DynamicTableLease;
 
     struct DynamicTablePool {
-        std::mutex mutex;
+        mutable std::mutex mutex;
         // Non-owning entries. A lease unlinks itself under mutex before deletion.
         std::array<DynamicTableLease*, 256u> reusableSrvLeases{};
         std::atomic<UINT64> srvReuseHits{0ull};
@@ -623,13 +623,37 @@ public:
         // retires. When an allocation cannot find a free run, the queue layer
         // registers this drain (invoked outside pool->mutex) so completed batches
         // retire immediately instead of waiting for the background worker poll.
-        using PressureDrainFn = void (*)(void* context, UINT requestedSlots) noexcept;
+        using CanSatisfyFn = bool (*)(void*) noexcept;
+        using PressureDrainFn = void (*)(void* context, UINT requestedSlots,
+                                        CanSatisfyFn canSatisfy, void* canSatisfyCtx) noexcept;
         inline static std::atomic<PressureDrainFn> s_pressureDrainFn{nullptr};
         inline static std::atomic<void*> s_pressureDrainCtx{nullptr};
         inline static std::atomic<UINT64> s_pressureDrainCount{0ull};
 
+        struct Telemetry {
+            UINT capacity = 0u;
+            UINT usedSlots = 0u;
+            UINT peakUsedSlots = 0u;
+            UINT freeSlots = 0u;
+            UINT minFreeSlots = 0u;
+            UINT largestFreeRun = 0u;
+            UINT freeRunCount = 0u;
+            UINT liveLeaseCount = 0u;
+            UINT peakLiveLeaseCount = 0u;
+            UINT64 totalAllocCount = 0u;
+            UINT64 totalReleaseCount = 0u;
+            UINT64 highEndAllocCount = 0u;
+            UINT64 lowEndAllocCount = 0u;
+            UINT64 pressureDrainCalls = 0u;
+            UINT64 pressureDrainSucceeded = 0u;
+            UINT64 pressureDrainFailed = 0u;
+        };
+
         void Init(UINT baseSlot, UINT size);
-        static void TriggerPressureDrain(UINT requestedSlots) noexcept;
+        static bool TriggerPressureDrain(UINT requestedSlots,
+                                         const DynamicTablePool* targetPool = nullptr) noexcept;
+        void RecordPressureDrainResult(bool succeeded) noexcept;
+        Telemetry SnapshotTelemetry() const noexcept;
         bool AllocateDynamicSlice(UINT count,
                                   UINT& outBase,
                                   bool allowPressureDrain = true,
@@ -654,6 +678,8 @@ public:
         std::vector<UINT> lengthHeads_;
         std::vector<uint64_t> lengthBits_;
         std::vector<uint64_t> nonemptyWords_;
+        Telemetry telemetry_{};
+        mutable std::atomic<UINT64> pressureDrainCalls_{0ull};
         void MarkLength(UINT length, bool present) noexcept;
         void InsertFreeRun(UINT start, UINT length) noexcept;
         void RemoveFreeRun(UINT start) noexcept;
@@ -667,6 +693,11 @@ public:
     public:
         UINT BaseIndex() const noexcept { return base_; }
         UINT Count() const noexcept { return count_; }
+        bool PoolAllowsReadOnlyCaching() const noexcept
+        {
+            return pool_ && pool_->freeCount.load(std::memory_order_relaxed) >=
+                (pool_->capacity + 3u) / 4u;
+        }
         const std::vector<UavShadowEntry>& UavShadows() const noexcept { return uavShadows_; }
 
         HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override
@@ -785,20 +816,41 @@ public:
             uint8_t nativeCommitClaim = 0u;
             // VA rebinding already clears reserved when invalidating a slot.
             uint32_t reserved = 0u;
-            uint32_t materializedTopologyEpochHigh = 0u;
+            uint32_t materializedEpochHigh = 0u;
             uint64_t seq = 0ull;
             CpuMirrorToken cachedMirrorToken{};
 
             bool WasMaterializedAt(uint64_t epoch) const noexcept
             {
                 return reserved == static_cast<uint32_t>(epoch) &&
-                    materializedTopologyEpochHigh == static_cast<uint32_t>(epoch >> 32u);
+                    materializedEpochHigh == static_cast<uint32_t>(epoch >> 32u);
             }
 
-            void SetMaterializedTopologyEpoch(uint64_t epoch) noexcept
+            // A concrete successful decode uses the invalidation epoch. NULL
+            // and deferred VA lookups use topology because registration can
+            // supply their backing.
+            static bool MaterializedUsesInvalidation(uint8_t state, const CpuMirrorToken& token) noexcept
+            {
+                return state == kPendingStateMaterializedOk &&
+                    token.magic == kCpuMirrorTokenMagic &&
+                    UnpackKind(token.kindAndGen) != kCpuMirrorKindDeferredUmaTex;
+            }
+
+            bool WasMaterializedAtInvalidation(uint64_t epoch) const noexcept
+            {
+                return MaterializedUsesInvalidation(state, cachedMirrorToken) && WasMaterializedAt(epoch);
+            }
+
+            bool HasCurrentMaterializedState(uint64_t topology, uint64_t invalidation) const noexcept
+            {
+                return MaterializedUsesInvalidation(state, cachedMirrorToken)
+                    ? WasMaterializedAtInvalidation(invalidation) : WasMaterializedAt(topology);
+            }
+
+            void SetMaterializedEpoch(uint64_t epoch) noexcept
             {
                 reserved = static_cast<uint32_t>(epoch);
-                materializedTopologyEpochHigh = static_cast<uint32_t>(epoch >> 32u);
+                materializedEpochHigh = static_cast<uint32_t>(epoch >> 32u);
             }
         };
 
@@ -1306,6 +1358,13 @@ public:
     }
 
     CpuMirrorStats GetCpuMirrorStats() const noexcept;
+    struct DescriptorPoolTelemetry {
+        UINT64 heapId = 0ull;
+        UINT baseSlot = 0u;
+        D3D12_DESCRIPTOR_HEAP_TYPE type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        DynamicTablePool::Telemetry pool;
+    };
+    std::vector<DescriptorPoolTelemetry> SnapshotDescriptorPools() const;
 
     void ForgetMirroredResource(
         ID3D12Resource* resource,
@@ -1349,6 +1408,13 @@ public:
         std::vector<UavShadowEntry>& outEntries) const noexcept;
 
     UINT NotifyTitleVaResourceCreated(UINT64 titleVa, UINT64 titleSizeBytes = 0ull) noexcept;
+
+    // Leaf-only VA mutation notification invoked by ScarlettResourceAddressRegistry
+    // under its write lock on Register/RegisterLazy/AttachNative/Unregister/Clear.
+    // Acquires only pendingRawVaMutex_ so registry-only VA changes and unregistrations
+    // linearize with PendingRaw concrete-decode invalidation.
+    void NotifyRegistryVaMutated(
+        UINT64 titleVa, UINT64 titleSizeBytes = 0ull, bool isClear = false) const noexcept;
 
     ~ScarlettDescriptorBridge() noexcept;
 
@@ -1776,6 +1842,7 @@ private:
                                              bool allowFallbackShrink,
                                              bool allowFailLog,
                                              UINT* outFailedLeaseReq,
+                                             std::shared_ptr<DynamicTablePool>* outFailedPool,
                                              UINT* outResolvedCount, UINT minimumSpan) const noexcept;
 
     ComPtr<DynamicTableLease> LeaseDynamicViews(const Heap& heap, UINT count,
@@ -2697,12 +2764,12 @@ private:
 
         bool Lookup(uint64_t seq, Heap::PendingRawSlot& outSlot) const noexcept;
 
-        bool TryLookupMaterializedState(uint64_t seq, uint64_t topologyEpoch,
+        bool TryLookupMaterializedState(uint64_t seq, uint64_t topologyEpoch, uint64_t invalidationEpoch,
                                         uint8_t& outState, CpuMirrorToken& outToken) const noexcept;
 
         bool UpdateMaterialized(uint64_t seq, bool ok, const CpuMirrorToken& realToken,
                                 const std::atomic<uint64_t>& topologyEpoch,
-                                uint64_t expectedEpoch) noexcept;
+                                uint64_t expectedTopology, uint64_t materializedEpoch) noexcept;
 
         bool ResetToPending(uint64_t seq) noexcept;
 
@@ -2962,6 +3029,16 @@ private:
     uint8_t pendingRawSeqPad5_[56]{};
     mutable PendingRawHistoryStore pendingRawHistory_{};
     mutable std::atomic<uint64_t> vaTopologyEpoch_{1ull};
+    mutable std::atomic<uint64_t> vaInvalidationEpoch_{1ull};
+    // Region coverage for concrete decodes in the current invalidation epoch.
+    // Hash collisions conservatively revalidate an unrelated registration.
+    static constexpr UINT kPendingRawVaRegionShift = 16u;
+    static constexpr size_t kPendingRawVaRegionCount = 16384u;
+    mutable std::array<uint64_t, kPendingRawVaRegionCount> pendingRawVaRegions_{};
+    void TrackConcretePendingRawVa(const PendingRawWriteRequest& request, uint64_t epoch) const noexcept;
+    void RefreshPendingRawMappingEpoch() const noexcept;
+    mutable std::atomic<uint64_t> pendingRawMappingGeneration_{0ull};
+    mutable std::mutex pendingRawVaMutex_;
     mutable std::atomic<uint64_t> directMirrorCacheEpoch_{1ull};
     mutable std::atomic<uint64_t> cpuMirrorRecordEvictionEpoch_{1ull};
     mutable SamplerMirrorStore samplerMirrorStore_{};

@@ -346,6 +346,7 @@ public:
     static_assert((kShardCount & (kShardCount - 1u)) == 0u);
 
     static SharedReadOnlyTableLeaseCache& Instance() noexcept;
+    UINT LiveSlots() const noexcept { return totalSlots_.load(std::memory_order_relaxed); }
 
     bool Lookup(const Bridge* bridgePtr,
                 UINT64 titleHandle,

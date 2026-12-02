@@ -119,6 +119,11 @@ public:
 
     using ProbeReadableFn = bool (*)(void* ctx, uint64_t titleVa, size_t bytes) noexcept;
     using ReadTitleBytesFn = bool (*)(void* ctx, uint64_t titleVa, void* dst, size_t bytes) noexcept;
+    using SubmissionDrainFn = void (*)(void* ctx) noexcept;
+
+    // Register before directory use. Replace or clear only when arena callers are
+    // quiescent, and keep ctx alive through all calls. The hook runs unlocked.
+    static void SetSubmissionDrainCallback(SubmissionDrainFn fn, void* ctx) noexcept;
 
     struct Config {
         uint64_t arenaBytes = kDefaultArenaBytes;
@@ -189,8 +194,8 @@ public:
         size_t rootAddressCount = 0u;
         const uint64_t* writtenAddresses = nullptr;
         size_t writtenAddressCount = 0u;
-        // Optional per-written-address byte extents (when known from a bounded
-        // descriptor). Clamped for non-builder ordinary UAVs.
+        // Optional per-written-address byte extents from a descriptor or resource.
+        // Ordinary UAV spans are limited to kMaxOrdinaryUavWindowBytes.
         const uint64_t* writtenAddressWindowBytes = nullptr;
         const uint32_t* rootConstants = nullptr;
         size_t rootConstantCount = 0u;
@@ -270,6 +275,10 @@ public:
         uint64_t arenaGuardArmUs = 0ull;
         uint64_t arenaReadMergeUs = 0ull;
         uint64_t arenaEvictUs = 0ull;
+        uint64_t arenaEvictPages = 0ull;
+        uint64_t arenaEvictTier3 = 0ull;
+        uint64_t arenaEvictTier4 = 0ull;
+        uint64_t arenaEvictDrains = 0ull;
         uint64_t arenaSyncRecordUs = 0ull;
         uint64_t arenaReadRetrySuppressed = 0ull;
         uint64_t arenaSubmitRefreshPages = 0ull;
@@ -348,6 +357,8 @@ public:
         std::vector<Microsoft::WRL::ComPtr<IUnknown>> leaseHolders;
         std::vector<IUnknown*> keepAlive;
     };
+    // HRESULT_FROM_WIN32(ERROR_RETRY) reports arena pressure before upload
+    // state was consumed. The caller can retry the same recordings.
     HRESULT PrepareSubmissionUpload(D3D12_COMMAND_LIST_TYPE type, SubmissionUpload& upload,
         const std::unordered_set<uint64_t>* referencedArenaPages = nullptr,
         std::span<RecordingReferences* const> recordings = {}) noexcept;

@@ -887,7 +887,7 @@ try
     m.faultGpuVa = m.faultBuffer->GetGPUVirtualAddress();
     m.faultGpuVaAtomic.store(m.faultGpuVa, std::memory_order_release);
     m.faultResourceAtomic.store(m.faultBuffer.Get(), std::memory_order_release);
-    m.evictionExhaustedFrame = UINT64_MAX;
+    m.nextEvictionDrainMs = 0ull;
 
     m.dirtyDirectoryChunks.fill(0ull);
     ++m.recordingWindowRevision;
@@ -989,7 +989,7 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.faultBacklog.Clear();
     m.currentFrame = UINT64_MAX;
     m.currentFrameAtomic.store(UINT64_MAX, std::memory_order_release);
-    m.evictionExhaustedFrame = UINT64_MAX;
+    m.nextEvictionDrainMs = 0ull;
     m.titleBuffersOpenedForWrite = 0ull;
     m.pendingBvhOutputs.store(0u, std::memory_order_release);
     m.completedBvhOutputs.store(0u, std::memory_order_release);
@@ -1427,6 +1427,10 @@ ScarlettTranslatedPageDirectory::Stats ScarlettTranslatedPageDirectory::Snapshot
     s.arenaGuardArmUs = m.arenaGuardArmUs;
     s.arenaReadMergeUs = m.arenaReadMergeUs;
     s.arenaEvictUs = m.arenaEvictUs;
+    s.arenaEvictPages = m.arenaEvictPages;
+    s.arenaEvictTier3 = m.arenaEvictTier3;
+    s.arenaEvictTier4 = m.arenaEvictTier4;
+    s.arenaEvictDrains = m.arenaEvictDrains;
     s.arenaSyncRecordUs = m.arenaSyncRecordUs;
     s.arenaReadRetrySuppressed = m.arenaReadRetrySuppressed;
     s.arenaSubmitRefreshPages = m.arenaSubmitRefreshPages;

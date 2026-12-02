@@ -985,146 +985,120 @@ HRESULT ScarlettCommandSubmission::WaitExternalFence(ID3D12Fence* fence, UINT64 
     return EnqueueExternalFence<&ID3D12CommandQueue::Wait, /*kCoalesceMarker=*/true>(fence, value);
 }
 
-void ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(UINT64 maxWaitMs) noexcept
+void ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(
+    UINT64 maxWaitMs, DescriptorPoolCanSatisfyFn canSatisfy, void* canSatisfyCtx,
+    void (*evictCachedLeases)() noexcept) noexcept
 {
-    if (IsProcessShuttingDown()) {
-        return;
-    }
+    if (IsProcessShuttingDown()) return;
+    if (evictCachedLeases) evictCachedLeases();
+    const auto satisfied = [&]() noexcept {
+        return canSatisfy && canSatisfy(canSatisfyCtx);
+    };
+    if (satisfied()) return;
+
     LiveRegistry& reg = GetLiveRegistry();
-    const UINT64 deadline = ::GetTickCount64() + maxWaitMs;
-    auto remainingMs = [deadline]() noexcept -> DWORD {
-        const UINT64 now = ::GetTickCount64();
-        return (now < deadline) ? static_cast<DWORD>((std::min)(deadline - now, UINT64{0xFFFFFFFEull})) : 0u;
+    const UINT64 start = ::GetTickCount64();
+    const auto remainingMs = [&]() noexcept -> DWORD {
+        const UINT64 elapsed = ::GetTickCount64() - start;
+        return elapsed < maxWaitMs
+            ? static_cast<DWORD>((std::min)(maxWaitMs - elapsed, UINT64{0xFFFFFFFEull})) : 0u;
     };
     struct QueueSnapshot {
         Microsoft::WRL::ComPtr<ID3D12Fence> fence;
         UINT64 target = 0ull;
         std::shared_ptr<AsyncRetireState> asyncState;
-        bool hadQueuedWork = false;
     };
-
-    auto finishDeferredBatches = [](std::vector<Batch>& batches) noexcept {
-        for (auto& batch : batches) {
-            if (batch.onGpuComplete) {
-                batch.completionStatus = batch.onGpuComplete.RunAndReset(batch.completionStatus);
-                GetScarlettSubmissionWaitProfile().asyncCallbacksExecuted.fetch_add(1ull, std::memory_order_relaxed);
+    const auto workerBusy = [](const std::shared_ptr<AsyncRetireState>& st) noexcept {
+        if (!st) return false;
+        {
+            std::lock_guard lock(st->retireMutex);
+            if (!st->retireStopping && (!st->retireQueue.empty() || st->retireInFlight)) {
+                return true;
             }
-            batch.completionStatus = batch.publication.Complete(batch.completionStatus);
-            batch.singleObject.Reset();
-            batch.objects.clear();
         }
-        batches.clear();
+        std::lock_guard lock(st->releaseMutex);
+        return !st->releaseStopping && (!st->releaseQueue.empty() || st->releaseInFlight);
     };
 
-    auto snapshotAll = [&](std::vector<QueueSnapshot>& outSnapshots,
-                           std::vector<Batch>& outDeferredBatches,
-                           bool& outAnyRetiredOrQueued) noexcept {
-        outSnapshots.clear();
-        outDeferredBatches.clear();
-        outAnyRetiredOrQueued = false;
-        std::lock_guard<std::mutex> regLock(reg.mutex);
-        for (ScarlettCommandSubmission* instance : reg.instances) {
-            if (!instance) {
-                continue;
+    std::vector<QueueSnapshot> snapshots;
+    std::vector<Batch> deferredBatches;
+    do {
+        // Clear references and perform callbacks/releases outside reg.mutex.
+        // A keepAlive destructor can unregister another submission.
+        snapshots.clear();
+        bool harvested = false;
+        {
+            std::lock_guard regLock(reg.mutex);
+            try {
+                snapshots.reserve(reg.instances.size());
+            } catch (...) {
+                return;
             }
-            bool harvestedAny = false;
-            instance->HarvestCompletedDeferredRelease(outDeferredBatches, harvestedAny);
-            QueueSnapshot snap{};
-            snap.asyncState = instance->asyncRetire_;
-            {
-                std::lock_guard<std::mutex> qlock(instance->mutex_);
-                if (instance->pending_ && !instance->pending_->empty()) {
-                    for (const auto& batch : *instance->pending_) {
-                        if (batch.value != 0ull) {
-                            snap.target = batch.value;
-                            break;
-                        }
-                    }
+            for (ScarlettCommandSubmission* instance : reg.instances) {
+                if (!instance) continue;
+                bool harvestedQueue = false;
+                instance->HarvestCompletedDeferredRelease(deferredBatches, harvestedQueue);
+                harvested |= harvestedQueue;
+                auto& snap = snapshots.emplace_back();
+                snap.asyncState = instance->asyncRetire_;
+                std::lock_guard qlock(instance->mutex_);
+                if (!instance->pending_ || instance->pending_->empty()) continue;
+                const UINT64 next = instance->pending_->front().value;
+                if (next != 0ull) {
+                    snap.target = next;
                     snap.fence = instance->fence_;
                 }
             }
-            if (snap.asyncState) {
-                {
-                    std::lock_guard<std::mutex> rlock(snap.asyncState->retireMutex);
-                    if (!snap.asyncState->retireQueue.empty() || snap.asyncState->retireInFlight) {
-                        snap.hadQueuedWork = true;
-                    }
-                }
-                if (!snap.hadQueuedWork) {
-                    std::lock_guard<std::mutex> rlock(snap.asyncState->releaseMutex);
-                    if (!snap.asyncState->releaseQueue.empty() || snap.asyncState->releaseInFlight) {
-                        snap.hadQueuedWork = true;
-                    }
-                }
-            }
-            if (harvestedAny || snap.hadQueuedWork) {
-                outAnyRetiredOrQueued = true;
-            }
-            try {
-                outSnapshots.push_back(std::move(snap));
-            } catch (...) {
-            }
         }
-    };
+        for (auto& batch : deferredBatches) {
+            if (batch.onGpuComplete) {
+                batch.completionStatus = batch.onGpuComplete.RunAndReset(batch.completionStatus);
+                GetScarlettSubmissionWaitProfile().asyncCallbacksExecuted.fetch_add(
+                    1ull, std::memory_order_relaxed);
+            }
+            batch.completionStatus = batch.publication.Complete(batch.completionStatus);
+        }
+        deferredBatches.clear();
+        if (satisfied()) return;
 
-    // Pass 1: harvest completed batches and drain active retire/release workers strictly
-    // outside reg.mutex so ReleaseWorkerLoop can destroy queues/heaps without AB-BA deadlock.
-    std::vector<QueueSnapshot> snapshots;
-    std::vector<Batch> deferredBatches;
-    bool anyRetiredOrQueued = false;
-    snapshotAll(snapshots, deferredBatches, anyRetiredOrQueued);
-    finishDeferredBatches(deferredBatches);
-    for (const auto& snap : snapshots) {
-        if (snap.asyncState && (snap.hadQueuedWork || anyRetiredOrQueued)) {
-            DrainAsyncStateBounded(snap.asyncState, remainingMs());
-        }
-    }
-    if (anyRetiredOrQueued || remainingMs() == 0u) {
-        return;
-    }
-
-    // Pass 2: no already-completed work was ready. Wait outside reg.mutex until any
-    // queue's oldest pending fence advances (avoiding stalling behind an unrelated
-    // blocked queue), then harvest and drain its releases.
-    bool hasPendingFence = false;
-    bool anyCompleted = false;
-    for (const auto& snap : snapshots) {
-        if (!snap.fence || snap.target == 0ull) {
-            continue;
-        }
-        hasPendingFence = true;
-        const UINT64 completed = snap.fence->GetCompletedValue();
-        if (completed == kRemovedFenceValue || completed >= snap.target) {
-            anyCompleted = true;
-            break;
-        }
-    }
-    if (!hasPendingFence) {
-        return;
-    }
-    while (!anyCompleted && ::GetTickCount64() < deadline) {
-        ::Sleep(1u);
+        bool workersPending = false;
+        bool anyRetirement = harvested;
+        bool hasPendingFence = false;
         for (const auto& snap : snapshots) {
-            if (!snap.fence || snap.target == 0ull) {
-                continue;
+            if (workerBusy(snap.asyncState)) {
+                anyRetirement = true;
+                // Allow every queue's releases and fences to make progress
+                // even when one worker is busy with an unrelated callback.
+                DrainAsyncStateBounded(snap.asyncState, (std::min)(remainingMs(), DWORD{2u}));
+                if (satisfied()) return;
+                workersPending |= workerBusy(snap.asyncState);
             }
-            const UINT64 completed = snap.fence->GetCompletedValue();
-            if (completed == kRemovedFenceValue || completed >= snap.target) {
-                anyCompleted = true;
-                break;
+            hasPendingFence |= snap.fence != nullptr;
+        }
+        if ((!canSatisfy && anyRetirement && !workersPending) ||
+            (!hasPendingFence && !workersPending)) {
+            return;
+        }
+
+        // Poll every queue's next fence. Never serialize behind a blocked
+        // queue, and resnapshot after progress to pick up later batches.
+        if (!workersPending) {
+            while (remainingMs() != 0u && !IsProcessShuttingDown()) {
+                if (satisfied()) return;
+                bool fenceAdvanced = false;
+                for (const auto& snap : snapshots) {
+                    if (!snap.fence) continue;
+                    const UINT64 completed = snap.fence->GetCompletedValue();
+                    if (completed == kRemovedFenceValue || completed >= snap.target) {
+                        fenceAdvanced = true;
+                        break;
+                    }
+                }
+                if (fenceAdvanced) break;
+                ::Sleep(1u);
             }
         }
-    }
-    if (!anyCompleted) {
-        return;
-    }
-    snapshotAll(snapshots, deferredBatches, anyRetiredOrQueued);
-    finishDeferredBatches(deferredBatches);
-    for (const auto& snap : snapshots) {
-        if (snap.asyncState) {
-            DrainAsyncStateBounded(snap.asyncState, remainingMs());
-        }
-    }
+    } while (remainingMs() != 0u && !IsProcessShuttingDown());
 }
 
 // ---------------------------------------------------------------------------
@@ -1698,26 +1672,27 @@ void ScarlettCommandSubmission::HarvestCompletedDeferredRelease(
             return;
         }
     }
-    std::vector<Batch> inlineFallback;
+    const std::size_t deferredBefore = outDeferredBatches.size();
     {
-        std::lock_guard<std::mutex> qlock(mutex_);
+        std::lock_guard qlock(mutex_);
         const std::size_t pendingBefore = pending_ ? pending_->size() : 0u;
-        static_cast<void>(CollectLocked(inlineFallback, /*checkDeviceRemoved=*/false));
+        try {
+            // Reserve before collecting so handing off an inline fallback
+            // cannot drop its keepAlive references under reg.mutex.
+            outDeferredBatches.reserve(deferredBefore + pendingBefore);
+        } catch (...) {
+            return;
+        }
+        static_cast<void>(CollectLocked(outDeferredBatches, /*checkDeviceRemoved=*/false));
         static_cast<void>(SyncFenceWatcherLocked(/*isProactiveRetire=*/false));
         const std::size_t pendingAfter = pending_ ? pending_->size() : 0u;
-        outHarvestedAny = (pendingAfter < pendingBefore) || !inlineFallback.empty();
+        outHarvestedAny = pendingAfter < pendingBefore;
     }
-    // Publish deferred QWORD writes while owner is guaranteed live, then defer
-    // callbacks and COM releases until after reg.mutex is unlocked.
-    for (auto& batch : inlineFallback) {
-        {
-            std::lock_guard<std::mutex> execLock(st->completionExecMutex);
-            PublishBatchDeferredWritesLocked(this, batch);
-        }
-        try {
-            outDeferredBatches.push_back(std::move(batch));
-        } catch (...) {
-        }
+    // Preserve inline fallback publication while the owner is guaranteed
+    // live. The caller runs callbacks and releases COM outside reg.mutex.
+    for (std::size_t i = deferredBefore; i < outDeferredBatches.size(); ++i) {
+        std::lock_guard execLock(st->completionExecMutex);
+        PublishBatchDeferredWritesLocked(this, outDeferredBatches[i]);
     }
 }
 
@@ -2198,33 +2173,31 @@ void ScarlettCommandSubmission::TraceMarker(UINT64 value, HRESULT hr) const noex
     }
 }
 
-void ScarlettCommandSubmission::MoveBatchesToRetired(std::deque<Batch>& source,
+bool ScarlettCommandSubmission::MoveBatchesToRetired(std::deque<Batch>& source,
                                                      std::deque<Batch>::iterator last,
                                                      std::vector<Batch>& retired,
                                                      HRESULT completionStatus) noexcept
 {
     if (last == source.begin()) {
-        return;
+        return true;
     }
     const auto count = static_cast<std::size_t>(std::distance(source.begin(), last));
     try {
         retired.reserve(retired.size() + count);
-    } catch (const std::bad_alloc&) {
-    } catch (const std::length_error&) {
+    } catch (...) {
+        // Leave the batches queued so another harvest can retire their callbacks,
+        // sync and keepAlive objects without destroying them under the locks.
+        return false;
     }
-    for (std::size_t i = 0; i < count && !source.empty(); ++i) {
+    for (std::size_t i = 0; i < count; ++i) {
         auto& front = source.front();
         const std::size_t ka = front.KeepAliveCount();
         pendingKeepAliveObjects_ = (pendingKeepAliveObjects_ >= ka) ? (pendingKeepAliveObjects_ - ka) : 0u;
         front.completionStatus = completionStatus;
-        try {
-            retired.push_back(std::move(front));
-        } catch (const std::bad_alloc&) {
-            // Fallback: pop_front destroys the batch under lock on OOM.
-        } catch (const std::length_error&) {
-        }
+        retired.push_back(std::move(front));
         source.pop_front();
     }
+    return true;
 }
 
 HRESULT ScarlettCommandSubmission::CollectLocked(std::vector<Batch>& inlineFallback,
@@ -2278,16 +2251,18 @@ HRESULT ScarlettCommandSubmission::CollectLocked(std::vector<Batch>& inlineFallb
     const auto firstPending = std::find_if(pending_->begin(), pending_->end(), [completed](const Batch& batch) {
         return !batch.value || batch.value > completed;
     });
-    for (auto batch = pending_->begin(); batch != firstPending; ++batch) {
-        for (UINT i = 0; i < batch->listCount; ++i) {
-            const auto found = inFlightLists_.find(batch->objects[i].Get());
+    std::vector<Batch> retired;
+    if (!MoveBatchesToRetired(*pending_, firstPending, retired, S_OK)) {
+        return E_OUTOFMEMORY;
+    }
+    for (const auto& batch : retired) {
+        for (UINT i = 0; i < batch.listCount; ++i) {
+            const auto found = inFlightLists_.find(batch.objects[i].Get());
             if (found != inFlightLists_.end() && found->second <= completed) {
                 inFlightLists_.erase(found);
             }
         }
     }
-    std::vector<Batch> retired;
-    MoveBatchesToRetired(*pending_, firstPending, retired, S_OK);
     EnqueueRetiredInOrderLocked(std::move(retired), inlineFallback, timings);
     return S_OK;
 }

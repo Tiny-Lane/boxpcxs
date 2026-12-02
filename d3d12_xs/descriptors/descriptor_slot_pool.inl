@@ -14,6 +14,9 @@ inline void ScarlettDescriptorBridge::DynamicTablePool::Init(UINT baseSlot, UINT
     lengthHeads_.assign(size_t{size} + 1u, kNone);
     lengthBits_.assign((size_t{size} + 64u) / 64u, 0ull);
     nonemptyWords_.assign((lengthBits_.size() + 63u) / 64u, 0ull);
+    telemetry_ = {};
+    telemetry_.minFreeSlots = size;
+    pressureDrainCalls_.store(0ull, std::memory_order_relaxed);
     if (size) InsertFreeRun(0u, size);
     freeCount.store(size, std::memory_order_relaxed);
 }
@@ -37,6 +40,7 @@ inline void ScarlettDescriptorBridge::DynamicTablePool::InsertFreeRun(UINT start
     if (head != kNone) runs_[head].prev = start;
     else MarkLength(length, true);
     lengthHeads_[length] = start;
+    ++telemetry_.freeRunCount;
 }
 
 inline void ScarlettDescriptorBridge::DynamicTablePool::RemoveFreeRun(UINT start) noexcept
@@ -48,6 +52,7 @@ inline void ScarlettDescriptorBridge::DynamicTablePool::RemoveFreeRun(UINT start
     if (lengthHeads_[run.length] == kNone) MarkLength(run.length, false);
     endTags_[start + run.length - 1u] = 0u;
     runs_[start] = {};
+    --telemetry_.freeRunCount;
 }
 
 inline UINT ScarlettDescriptorBridge::DynamicTablePool::FindFreeLength(UINT minimum) const noexcept
@@ -81,14 +86,49 @@ inline UINT ScarlettDescriptorBridge::DynamicTablePool::LargestFreeRunLocked() c
     return 0u;
 }
 
-inline void ScarlettDescriptorBridge::DynamicTablePool::TriggerPressureDrain(
-    UINT requestedSlots) noexcept
+inline bool ScarlettDescriptorBridge::DynamicTablePool::TriggerPressureDrain(
+    UINT requestedSlots, const DynamicTablePool* targetPool) noexcept
 {
     const PressureDrainFn drain = s_pressureDrainFn.load(std::memory_order_acquire);
-    if (drain) {
-        s_pressureDrainCount.fetch_add(1u, std::memory_order_relaxed);
-        drain(s_pressureDrainCtx.load(std::memory_order_acquire), requestedSlots);
+    if (!drain) return false;
+
+    struct Request {
+        const DynamicTablePool* pool;
+        UINT count;
+    } request{targetPool, requestedSlots};
+    const auto canSatisfy = +[](void* context) noexcept {
+        const auto& req = *static_cast<const Request*>(context);
+        std::lock_guard lock(req.pool->mutex);
+        return req.pool->LargestFreeRunLocked() >= req.count;
+    };
+    s_pressureDrainCount.fetch_add(1ull, std::memory_order_relaxed);
+    if (targetPool) {
+        targetPool->pressureDrainCalls_.fetch_add(1ull, std::memory_order_relaxed);
     }
+    drain(s_pressureDrainCtx.load(std::memory_order_acquire), requestedSlots,
+          targetPool ? canSatisfy : nullptr, targetPool ? &request : nullptr);
+    return true;
+}
+
+inline void ScarlettDescriptorBridge::DynamicTablePool::RecordPressureDrainResult(
+    bool succeeded) noexcept
+{
+    std::lock_guard lock(mutex);
+    ++(succeeded ? telemetry_.pressureDrainSucceeded : telemetry_.pressureDrainFailed);
+}
+
+inline ScarlettDescriptorBridge::DynamicTablePool::Telemetry
+ScarlettDescriptorBridge::DynamicTablePool::SnapshotTelemetry() const noexcept
+{
+    std::lock_guard lock(mutex);
+    Telemetry snapshot = telemetry_;
+    snapshot.capacity = capacity;
+    snapshot.freeSlots = freeCount.load(std::memory_order_relaxed);
+    snapshot.usedSlots = capacity - snapshot.freeSlots;
+    snapshot.peakUsedSlots = capacity - snapshot.minFreeSlots;
+    snapshot.largestFreeRun = LargestFreeRunLocked();
+    snapshot.pressureDrainCalls = pressureDrainCalls_.load(std::memory_order_relaxed);
+    return snapshot;
 }
 
 inline bool ScarlettDescriptorBridge::DynamicTablePool::AllocateDynamicSlice(
@@ -101,33 +141,55 @@ inline bool ScarlettDescriptorBridge::DynamicTablePool::AllocateDynamicSlice(
     }
     if (!allowPressureDrain) return false;
     // Completion can destroy leases, so never drain while holding mutex.
-    TriggerPressureDrain(count);
+    const bool drained = TriggerPressureDrain(count, this);
     std::lock_guard lock(mutex);
-    return TryAllocateLocked(count, outBase, fromHighEnd);
+    const bool allocated = TryAllocateLocked(count, outBase, fromHighEnd);
+    if (drained) {
+        ++(allocated ? telemetry_.pressureDrainSucceeded : telemetry_.pressureDrainFailed);
+    }
+    return allocated;
 }
 
 inline bool ScarlettDescriptorBridge::DynamicTablePool::TryAllocateLocked(
     UINT count, UINT& outBase, bool fromHighEnd) noexcept
 {
     if (count > freeCount.load(std::memory_order_relaxed)) return false;
-    const UINT length = FindFreeLength(count);
-    if (!length) return false;
-    const UINT start = lengthHeads_[length];
-    RemoveFreeRun(start);
-    if (fromHighEnd && length > count) {
-        const UINT allocStart = start + (length - count);
-        InsertFreeRun(start, length - count);
-        runs_[allocStart].length = count | kAllocated;
-        endTags_[allocStart + count - 1u] = count;
-        freeCount.fetch_sub(count, std::memory_order_relaxed);
-        outBase = base + allocStart;
-        return true;
+    UINT length = 0u;
+    UINT start = 0u;
+    if (fromHighEnd) {
+        // End tags also describe allocated runs. Verify the run is free before
+        // using the tail, otherwise carve the right side of the largest run.
+        const UINT tailLength = endTags_[capacity - 1u];
+        const UINT tailStart = capacity - tailLength;
+        if (tailLength >= count && runs_[tailStart].length == tailLength) {
+            length = tailLength;
+            start = tailStart;
+        } else {
+            length = LargestFreeRunLocked();
+            if (length < count) return false;
+            start = lengthHeads_[length];
+        }
+    } else {
+        length = FindFreeLength(count);
+        if (!length) return false;
+        start = lengthHeads_[length];
     }
-    runs_[start].length = count | kAllocated;
-    endTags_[start + count - 1u] = count;
-    if (length > count) InsertFreeRun(start + count, length - count);
-    freeCount.fetch_sub(count, std::memory_order_relaxed);
-    outBase = base + start;
+
+    RemoveFreeRun(start);
+    const UINT remainder = length - count;
+    const UINT allocStart = fromHighEnd ? start + remainder : start;
+    if (remainder) {
+        InsertFreeRun(fromHighEnd ? start : start + count, remainder);
+    }
+    runs_[allocStart].length = count | kAllocated;
+    endTags_[allocStart + count - 1u] = count;
+    const UINT freeAfter = freeCount.fetch_sub(count, std::memory_order_relaxed) - count;
+    telemetry_.minFreeSlots = (std::min)(telemetry_.minFreeSlots, freeAfter);
+    ++telemetry_.liveLeaseCount;
+    telemetry_.peakLiveLeaseCount = (std::max)(telemetry_.peakLiveLeaseCount, telemetry_.liveLeaseCount);
+    ++telemetry_.totalAllocCount;
+    ++(fromHighEnd ? telemetry_.highEndAllocCount : telemetry_.lowEndAllocCount);
+    outBase = base + allocStart;
     return true;
 }
 
@@ -167,6 +229,8 @@ inline void ScarlettDescriptorBridge::DynamicTablePool::ReleaseDynamicSlice(
     }
     InsertFreeRun(start, length);
     freeCount.fetch_add(count, std::memory_order_relaxed);
+    --telemetry_.liveLeaseCount;
+    ++telemetry_.totalReleaseCount;
 }
 
 } // namespace pc_compat

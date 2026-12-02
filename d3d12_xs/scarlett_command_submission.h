@@ -292,16 +292,13 @@ public:
     HRESULT SignalExternalFence(ID3D12Fence* fence, UINT64 value);
     HRESULT WaitExternalFence(ID3D12Fence* fence, UINT64 value);
 
-    // Descriptor-table leases are fence-tracked keepAlive objects: their
-    // dynamicPool_ slots only return when their batch retires. When the
-    // translated dynamic pool cannot satisfy a lease it invokes this drain
-    // through DynamicTablePool's pressure callback: harvest every completed
-    // batch immediately, then briefly wait for the oldest pending batch's
-    // fence marker so GPU completion frees slots instead of failing the
-    // resolve (which would bind an empty descriptor table and black out the
-    // frame). Bounded to maxWaitMs so a stalled GPU degrades to the existing
-    // OOM resolve failure path rather than hanging the recording thread.
-    static void DrainAllForDescriptorPoolPressure(UINT64 maxWaitMs = 250u) noexcept;
+    // Harvest fence-tracked leases until the requesting pool can allocate, or
+    // until pending work or the wait budget is exhausted. Without a predicate,
+    // a completed retirement pass is sufficient.
+    using DescriptorPoolCanSatisfyFn = bool (*)(void*) noexcept;
+    static void DrainAllForDescriptorPoolPressure(
+        UINT64 maxWaitMs = 500u, DescriptorPoolCanSatisfyFn canSatisfy = nullptr,
+        void* canSatisfyCtx = nullptr, void (*evictCachedLeases)() noexcept = nullptr) noexcept;
 
 private:
     struct Batch {
@@ -395,7 +392,7 @@ private:
     bool EnsureDiagnosticProgressFence() noexcept;
     HRESULT SignalMarker();
     void TraceMarker(UINT64 value, HRESULT hr) const noexcept;
-    void MoveBatchesToRetired(std::deque<Batch>& source,
+    bool MoveBatchesToRetired(std::deque<Batch>& source,
                               std::deque<Batch>::iterator last,
                               std::vector<Batch>& retired,
                               HRESULT completionStatus = S_OK) noexcept;

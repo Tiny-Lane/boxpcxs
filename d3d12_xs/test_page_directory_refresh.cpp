@@ -110,6 +110,178 @@ static int CheckStaticGraphicsNativeHeap(ID3D12Device* device) {
     return 0;
 }
 
+template<class SubmitAndWait>
+static int CheckArenaPressure(
+    ID3D12Device* device, ID3D12GraphicsCommandList* list, SubmitAndWait&& submitAndWait)
+{
+    using Directory = ScarlettTranslatedPageDirectory;
+    constexpr uint32_t pageBytes = Directory::kPageBytes;
+    constexpr auto type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    struct Allocation {
+        uint8_t* bytes = nullptr;
+        ~Allocation() { if (bytes) VirtualFree(bytes, 0, MEM_RELEASE); }
+    } memory;
+    for (uintptr_t va = 0x1a00000000ull; va < 0x1b00000000ull && !memory.bytes; va += 0x1000000ull) {
+        memory.bytes = static_cast<uint8_t*>(VirtualAlloc(
+            reinterpret_cast<void*>(va), 7u * pageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    }
+    CHECK(memory.bytes);
+    const uint64_t address = reinterpret_cast<uint64_t>(memory.bytes);
+    const uint64_t first = address >> Directory::kPageShift;
+    ComPtr<ID3D12DescriptorHeap> heap;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    hd.NumDescriptors = 16u;
+    CHECK(SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(heap.GetAddressOf()))));
+    Directory::HeapRunAllocation run{};
+    run.visibleHeap = heap.Get();
+    run.cpuStart = heap->GetCPUDescriptorHandleForHeapStart();
+    run.descriptorIncrement = device->GetDescriptorHandleIncrementSize(hd.Type);
+    run.slotCount = hd.NumDescriptors;
+    const auto init = [&](Directory& directory, uint32_t pages) {
+        Directory::Config config{};
+        config.arenaBytes = uint64_t{pages} * pageBytes;
+        config.maxArenaPages = pages;
+        config.defaultViewWindowBytes = pageBytes;
+        config.useSharedWriteWatchJournal = false;
+        return SUCCEEDED(directory.Initialize(device, {}, nullptr, nullptr, config)) &&
+               SUCCEEDED(directory.RegisterHeapRun(run));
+    };
+    const auto makeRequest = [&](uint64_t frame) {
+        Directory::DispatchPrepareRequest req{};
+        req.cmdList = list;
+        req.visibleHeap = heap.Get();
+        req.frameIndex = frame;
+        return req;
+    };
+
+    {
+        // Fill every slot at frame 10. Only page 3 can be reclaimed at frame 12.
+        Directory directory;
+        CHECK(init(directory, 6u));
+        auto req = makeRequest(10ull);
+        (void)directory.PrepareForDispatch(req);
+        for (const uint64_t slot : {0ull, 2ull, 3ull, 4ull}) {
+            CHECK(directory.MapPage(first + slot));
+        }
+        Directory::SubmissionUpload upload;
+        CHECK(directory.PrepareSubmissionUpload(type, upload) == S_OK);
+        CHECK(submitAndWait(upload.list.Get()));
+        upload = {};
+
+        ComPtr<Directory::RecordingReferences> recording;
+        req.rootAddresses = &address;
+        req.rootAddressCount = 1u;
+        req.recordingReferences = std::addressof(recording);
+        CHECK(directory.PrepareForDispatch(req).ready);
+        CHECK(recording && recording->pages.contains(first));
+
+        req = makeRequest(10ull);
+        Directory::BvhBuildCompletionTicket bvhTicket;
+        req.bvhOutput = {address + 4ull * pageBytes, sizeof(uint32_t)};
+        req.bvhCompletion = &bvhTicket;
+        CHECK(directory.PrepareForDispatch(req).ready && bvhTicket.keepAlive);
+
+        CHECK(directory.MapPage(first + 1ull));
+        CHECK(directory.PrepareSubmissionUpload(type, upload) == S_OK);
+        CHECK(submitAndWait(upload.list.Get()));
+        CHECK(!directory.UnmapArenaPage(first + 1ull));
+        memory.bytes[2u * pageBytes] = 0x7eu;
+        CHECK(directory.RefreshArenaPages(first + 2ull, first + 3ull, 11ull) == 1u);
+        CHECK(directory.MapPage(first + 5ull)); // First upload is still pending.
+        CHECK(directory.PrepareForDispatch(makeRequest(12ull)).ready);
+        CHECK(directory.SnapshotStats().arenaPageCount == 6u);
+        CHECK(directory.MapPage(first + 6ull));
+
+        PageDirectoryEntry entry{};
+        CHECK(!directory.LookupPageEntry(first + 3ull, entry));
+        for (const uint64_t slot : {0ull, 1ull, 2ull, 4ull, 5ull, 6ull}) {
+            CHECK(directory.LookupPageEntry(first + slot, entry));
+        }
+        const auto stats = directory.SnapshotStats();
+        CHECK(stats.arenaEvictPages == 1ull && stats.arenaEvictTier3 == 1ull);
+        CHECK(stats.arenaEvictTier4 == 0ull && stats.arenaEvictDrains == 0ull);
+        std::puts("PASS: tier 3 preserves recording, upload, dirty, initial and BVH pages");
+    }
+
+    // Both runs fill the arena before a late packed header extends the source
+    // to a second page. The second run also keeps the completed upload's holder.
+    for (const bool retainUpload : {false, true}) {
+        Directory directory;
+        CHECK(init(directory, 2u));
+        auto req = makeRequest(20ull);
+        (void)directory.PrepareForDispatch(req);
+        CHECK(directory.MapPage(first));
+        Directory::SubmissionUpload previous;
+        CHECK(directory.PrepareSubmissionUpload(type, previous) == S_OK);
+        CHECK(submitAndWait(previous.list.Get()));
+        if (!retainUpload) {
+            previous = {};
+            req.frameIndex = 21ull;
+        }
+        const uint64_t packedAddress = address + pageBytes;
+        std::memset(memory.bytes + pageBytes, 0, 2u * sizeof(uint32_t));
+        ComPtr<Directory::RecordingReferences> recording;
+        req.rootAddresses = &packedAddress;
+        req.rootAddressCount = 1u;
+        req.isBuilder = true;
+        req.recordingReferences = std::addressof(recording);
+        CHECK(directory.PrepareForDispatch(req).ready);
+        CHECK(recording && !recording->packedSourceCandidates.at(packedAddress));
+        CHECK(recording->pages.contains(first + 1ull));
+        CHECK(directory.SnapshotStats().arenaPageCount == 2u);
+        constexpr uint32_t header[]{0x81020006u, 2u * pageBytes / 64u - 1u};
+        std::memcpy(memory.bytes + pageBytes, header, sizeof(header));
+        Directory::RecordingReferences* recordings[]{recording.Get()};
+        Directory::SubmissionUpload upload;
+        if (retainUpload) {
+            CHECK(directory.PrepareSubmissionUpload(type, upload, nullptr, recordings) ==
+                  HRESULT_FROM_WIN32(ERROR_RETRY));
+            CHECK(!upload.list && directory.PrepareForDispatch(makeRequest(20ull)).ready);
+        }
+
+        struct DrainContext {
+            Directory* directory = nullptr;
+            Directory::SubmissionUpload* previous = nullptr;
+            uint32_t calls = 0u;
+            uint32_t pagesWhileDraining = 0u;
+        } context{&directory, &previous};
+        HRESULT hr = E_FAIL;
+        if (retainUpload) {
+            Directory::SetSubmissionDrainCallback([](void* opaque) noexcept {
+                auto& ctx = *static_cast<DrainContext*>(opaque);
+                // SnapshotStats takes the same mutex. Retire the completed
+                // upload and release its PageLeaseHolder inside the callback.
+                ctx.pagesWhileDraining = ctx.directory->SnapshotStats().arenaPageCount;
+                ++ctx.calls;
+                *ctx.previous = {};
+            }, &context);
+            hr = directory.PrepareSubmissionUpload(type, upload, nullptr, recordings);
+            Directory::SetSubmissionDrainCallback(nullptr, nullptr);
+            CHECK(context.calls == 1u && context.pagesWhileDraining == 2u);
+        } else {
+            hr = directory.PrepareSubmissionUpload(type, upload, nullptr, recordings);
+        }
+        CHECK(hr == S_OK && upload.list && submitAndWait(upload.list.Get()));
+        PageDirectoryEntry entry{};
+        CHECK(!directory.LookupPageEntry(first, entry));
+        CHECK(directory.LookupPageEntry(first + 1ull, entry));
+        CHECK(directory.LookupPageEntry(first + 2ull, entry));
+        CHECK(recording->pages.contains(first + 2ull));
+        const auto stats = directory.SnapshotStats();
+        CHECK(stats.arenaEvictPages == 1ull);
+        if (retainUpload) {
+            CHECK(stats.arenaEvictTier4 == 1ull && stats.arenaEvictDrains == 1ull);
+            std::puts("PASS: unlocked submission drain releases leases and permits a same-frame retry");
+        } else {
+            CHECK(stats.arenaEvictTier3 == 1ull && stats.arenaEvictDrains == 0ull);
+            std::puts("PASS: late packed source maps across a full arena by reclaiming a prior-frame page");
+        }
+    }
+    return 0;
+}
+
 int main() {
     constexpr size_t pageBytes = ScarlettTranslatedPageDirectory::kPageBytes;
     const HMODULE d3d = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -1224,9 +1396,21 @@ int main() {
             CHECK(uavDir.SnapshotStats().arenaOutOfLockSamples > 0u);
             uavRefs.Reset();
 
+            // A short, unaligned view ending exactly at the page boundary
+            // must leave the following committed page unmapped.
+            const uint64_t shortWindow = sizeof(uint32_t);
+            const uint64_t shortAddress = address + pageBytes - shortWindow;
+            uavReq.writtenAddresses = &shortAddress;
+            uavReq.writtenAddressWindowBytes = &shortWindow;
+            uavReq.frameIndex = 19ull;
+            CHECK(uavDir.PrepareForDispatch(uavReq).ready);
+            CHECK(uavDir.LookupPageEntry(first, uavEntry));
+            CHECK(!uavDir.LookupPageEntry(first + 1, uavEntry));
+
             // Passing real writtenAddressWindowBytes maps the exact bounded span
             // (3 pages for 192 KiB) without over-mapping the 4th page.
             const uint64_t exactWindow = 3ull * pageBytes;
+            uavReq.writtenAddresses = &address;
             uavReq.writtenAddressWindowBytes = &exactWindow;
             uavReq.frameIndex = 20;
             uavReq.recordingReferences = std::addressof(uavRefs);
@@ -1518,8 +1702,70 @@ int main() {
                 }
             }
         }
+        uint64_t pressureFence = 36ull;
+        CHECK(CheckArenaPressure(device.Get(), list.Get(), [&](ID3D12CommandList* command) {
+            return submitWait(command, ++pressureFence);
+        }) == 0);
     }
     directory.UnregisterHeap(heap.Get());
     std::puts("PASS: native GPU page directory crosses an unmapped hole and refreshes a same-frame journal write");
+    {
+        // Verify registry VA mutation callbacks fire on Register, RegisterLazy,
+        // AttachNative, Unregister, and Clear, and stop cleanly once cleared.
+        auto reg = ScarlettResourceAddressRegistry::Create();
+        CHECK(reg != nullptr);
+        struct MutationLog {
+            UINT64 lastBase = 0ull;
+            UINT64 lastSpan = 0ull;
+            bool lastClear = false;
+            uint32_t calls = 0u;
+        } log{};
+        reg->SetVaMutationCallback(
+            [](void* ctx, UINT64 base, UINT64 span, bool isClear) noexcept {
+                auto* m = static_cast<MutationLog*>(ctx);
+                m->lastBase = base;
+                m->lastSpan = span;
+                m->lastClear = isClear;
+                ++m->calls;
+            },
+            &log);
+        D3D12_HEAP_PROPERTIES defaultHeap{};
+        defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC bufDesc{};
+        bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bufDesc.Width = 65536ull;
+        bufDesc.Height = 1u;
+        bufDesc.DepthOrArraySize = 1u;
+        bufDesc.MipLevels = 1u;
+        bufDesc.Format = DXGI_FORMAT_UNKNOWN;
+        bufDesc.SampleDesc.Count = 1u;
+        bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ComPtr<ID3D12Resource> bufA;
+        CHECK(SUCCEEDED(device->CreateCommittedResource(
+            &defaultHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(bufA.GetAddressOf()))));
+        constexpr UINT64 kVaA = 0x500000000ull;
+        constexpr UINT64 kVaB = 0x500100000ull;
+        {
+            auto r1 = reg->Register(kVaA, 65536ull, bufA.Get(), &bufDesc);
+            CHECK(r1.Valid() && log.calls == 1u && log.lastBase == kVaA && log.lastSpan == 65536ull && !log.lastClear);
+            auto r2 = reg->RegisterLazy(kVaB, 65536ull, bufA.Get(), bufDesc, &bufDesc);
+            CHECK(r2.Valid() && log.calls == 2u && log.lastBase == kVaB && !log.lastClear);
+            CHECK(reg->AttachNative(kVaB, r2.Token(), bufA.Get(), &bufDesc));
+            CHECK(log.calls == 3u && log.lastBase == kVaB && !log.lastClear);
+            r2.Reset();
+            CHECK(log.calls == 4u && log.lastBase == kVaB && !log.lastClear);
+        }
+        CHECK(log.calls == 5u && log.lastBase == kVaA && !log.lastClear);
+        reg->Clear();
+        CHECK(log.calls == 6u && log.lastClear);
+        reg->SetVaMutationCallback(nullptr, nullptr);
+        {
+            auto r3 = reg->Register(kVaA, 65536ull, bufA.Get(), &bufDesc);
+            CHECK(r3.Valid() && log.calls == 6u);
+        }
+        CHECK(log.calls == 6u);
+        std::puts("PASS: resource registry VA mutation callback linearizes Register/Lazy/Attach/Unregister/Clear");
+    }
     return 0;
 }

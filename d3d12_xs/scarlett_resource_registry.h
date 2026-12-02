@@ -234,6 +234,13 @@ public:
 
     Stats SnapshotStats() const noexcept;
 
+    // Leaf-only callback invoked under the registry write lock whenever a VA
+    // mapping is added, attached, removed, or cleared. Callbacks must not
+    // re-enter ScarlettResourceAddressRegistry.
+    using VaMutationCallbackFn = void (*)(
+        void* ctx, UINT64 baseAddress, UINT64 spanBytes, bool isClear) noexcept;
+    void SetVaMutationCallback(VaMutationCallbackFn fn, void* ctx) noexcept;
+
     // Clears all active registrations and internal bucket indices cleanly.
     // Outstanding Registration handles safely no-op when subsequently reset.
     void Clear() noexcept;
@@ -424,6 +431,7 @@ private:
                                  const ResolveOptions& options,
                                  ResolvedEntry& out) const noexcept;
     void Unregister(UINT64 baseAddress, UINT64 token) noexcept;
+    void NotifyVaMutationLocked(UINT64 baseAddress, UINT64 spanBytes, bool isClear) const noexcept;
 
     UINT64 registryId_ = 0ull;
     StripeBlock* sync_ = nullptr;
@@ -439,6 +447,8 @@ private:
     UINT64 activeEntries_ = 0ull;
     UINT64 totalRegistered_ = 0ull;
     UINT64 totalUnregistered_ = 0ull;
+    VaMutationCallbackFn vaMutationCallback_ = nullptr;
+    void* vaMutationCtx_ = nullptr;
 };
 
 } // namespace pc_compat

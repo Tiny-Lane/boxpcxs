@@ -1330,6 +1330,13 @@ HRESULT CreateXboxDevice(
         std::shared_ptr<pc_compat::ScarlettIndirectClampPass> indirectClampPass;
         {
             if (descriptors) {
+                resourceRegistry->SetVaMutationCallback(
+                    [](void* ctx, UINT64 baseAddress, UINT64 spanBytes, bool isClear) noexcept {
+                        if (auto* bridge = static_cast<pc_compat::ScarlettDescriptorBridge*>(ctx)) {
+                            bridge->NotifyRegistryVaMutated(baseAddress, spanBytes, isClear);
+                        }
+                    },
+                    descriptors.get());
                 descriptors->SetCpuCopyMirrorEnabled(true);
                 descriptors->SetCbvRestageCallback(
                     [](void* ctx, UINT64 titleAddr, UINT titleSizeBytes,

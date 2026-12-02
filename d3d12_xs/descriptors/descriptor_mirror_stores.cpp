@@ -710,7 +710,7 @@ uint32_t ScarlettDescriptorBridge::PendingRawHistoryStore::InternContent(bool is
         dst.viewLen = viewLen;
         dst.isUav = uavFlag;
         dst.state = Heap::kPendingStatePending;
-        dst.SetMaterializedTopologyEpoch(0ull);
+        dst.SetMaterializedEpoch(0ull);
         dst.seq = uint64_t{newId} << 32u;
         dst.cachedMirrorToken = CpuMirrorToken{};
         if (prevGen != 0u) {
@@ -763,6 +763,7 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::Lookup(uint64_t seq, Heap
 }
 
 bool ScarlettDescriptorBridge::PendingRawHistoryStore::TryLookupMaterializedState(uint64_t seq, uint64_t topologyEpoch,
+                        uint64_t invalidationEpoch,
                                 uint8_t& outState, CpuMirrorToken& outToken) const noexcept
 {
     outState = Heap::kPendingStatePending;
@@ -783,7 +784,7 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::TryLookupMaterializedStat
     std::shared_lock elock(entryStripes_[idx & (kEntryStripes - 1u)].lock);
     const Heap::PendingRawSlot& src = chunk[idx & kChunkMask];
     if (static_cast<uint32_t>(src.seq >> 32u) != contentId ||
-        !src.WasMaterializedAt(topologyEpoch)) {
+        !src.HasCurrentMaterializedState(topologyEpoch, invalidationEpoch)) {
         return false;
     }
     if (src.state == Heap::kPendingStateMaterializedOk &&
@@ -803,14 +804,14 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::TryLookupMaterializedStat
 
 bool ScarlettDescriptorBridge::PendingRawHistoryStore::UpdateMaterialized(uint64_t seq, bool ok, const CpuMirrorToken& realToken,
                         const std::atomic<uint64_t>& topologyEpoch,
-                        uint64_t expectedEpoch) noexcept
+                        uint64_t expectedTopology, uint64_t materializedEpoch) noexcept
 {
     const uint32_t contentId = static_cast<uint32_t>(seq >> 32u);
     if (contentId == 0u) {
-        return topologyEpoch.load(std::memory_order_acquire) == expectedEpoch;
+        return topologyEpoch.load(std::memory_order_acquire) == expectedTopology;
     }
     if (DecodeGen(contentId) == 0u) {
-        return topologyEpoch.load(std::memory_order_acquire) == expectedEpoch;
+        return topologyEpoch.load(std::memory_order_acquire) == expectedTopology;
     }
     const size_t idx = DecodeSlotIdx(contentId);
     const size_t chunkIdx = idx >> kChunkShift;
@@ -824,7 +825,7 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::UpdateMaterialized(uint64
     std::unique_lock elock(entryStripes_[idx & (kEntryStripes - 1u)].lock);
     // ResetToPending uses this same stripe. A decode that started before
     // the VA notification must not resurrect an invalidated history entry.
-    if (topologyEpoch.load(std::memory_order_acquire) != expectedEpoch) {
+    if (topologyEpoch.load(std::memory_order_acquire) != expectedTopology) {
         return false;
     }
     Heap::PendingRawSlot& dst = chunk[idx & kChunkMask];
@@ -834,7 +835,7 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::UpdateMaterialized(uint64
         return true;
     }
     dst.cachedMirrorToken = realToken;
-    dst.SetMaterializedTopologyEpoch(expectedEpoch);
+    dst.SetMaterializedEpoch(materializedEpoch);
     dst.state = ok ? Heap::kPendingStateMaterializedOk
                    : Heap::kPendingStateMaterializedNull;
     TouchClockBit(idx);
@@ -863,7 +864,7 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::ResetToPending(uint64_t s
         return false;
     }
     dst.cachedMirrorToken = CpuMirrorToken{};
-    dst.SetMaterializedTopologyEpoch(0ull);
+    dst.SetMaterializedEpoch(0ull);
     dst.state = Heap::kPendingStatePending;
     return true;
 }
@@ -2450,8 +2451,8 @@ HRESULT ScarlettDescriptorBridge::AllocateReservedHeapRun(
     if (!visibleHeap || slotCount < 2u || !device_) {
         return E_INVALIDARG;
     }
+    std::shared_ptr<DynamicTablePool> drainedPool;
     for (int attempt = 0; attempt < 2; ++attempt) {
-        bool retryAfterDrain = false;
         {
             BridgeSharedLockGuard lock(*this);
             const Heap* matchedHeap = nullptr;
@@ -2470,11 +2471,13 @@ HRESULT ScarlettDescriptorBridge::AllocateReservedHeapRun(
                 *matchedHeap, slotCount, /*allowPressureDrain=*/false, /*fromHighEnd=*/true);
             if (!lease || lease->Count() < slotCount) {
                 if (attempt == 0 && slotCount <= matchedHeap->dynamicPool_->capacity) {
-                    retryAfterDrain = true;
+                    drainedPool = matchedHeap->dynamicPool_;
                 } else {
+                    if (drainedPool) drainedPool->RecordPressureDrainResult(false);
                     return E_OUTOFMEMORY;
                 }
             } else {
+                if (drainedPool) drainedPool->RecordPressureDrainResult(true);
                 const UINT baseSlot = lease->BaseIndex();
                 const UINT inc = matchedHeap->cpuRanges_[2].increment;
                 outCpuStart.ptr = visibleHeap->GetCPUDescriptorHandleForHeapStart().ptr +
@@ -2485,10 +2488,8 @@ HRESULT ScarlettDescriptorBridge::AllocateReservedHeapRun(
                 return S_OK;
             }
         }
-        if (!retryAfterDrain) {
-            break;
-        }
-        DynamicTablePool::TriggerPressureDrain(slotCount);
+        if (attempt != 0 || !drainedPool) break;
+        if (!DynamicTablePool::TriggerPressureDrain(slotCount, drainedPool.get())) drainedPool.reset();
     }
     return E_OUTOFMEMORY;
 }

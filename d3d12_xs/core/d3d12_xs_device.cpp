@@ -377,6 +377,9 @@ ULONG STDMETHODCALLTYPE ScarlettDevice::Release(void* device)
         if (self->srvBacking) {
             self->srvBacking->SetTextureEvictionCallback(nullptr, nullptr);
         }
+        if (self->resourceRegistry) {
+            self->resourceRegistry->SetVaMutationCallback(nullptr, nullptr);
+        }
         if (self->descriptors) {
             self->descriptors->SetCbvRestageCallback(nullptr, nullptr);
             self->descriptors->SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);

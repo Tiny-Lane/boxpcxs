@@ -1086,6 +1086,15 @@ void ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 toke
         --activeEntries_;
     }
     ++totalUnregistered_;
+    NotifyVaMutationLocked(baseAddress, removedBytes, false);
+}
+
+void ScarlettResourceAddressRegistry::NotifyVaMutationLocked(
+    UINT64 baseAddress, UINT64 spanBytes, bool isClear) const noexcept
+{
+    if (vaMutationCallback_) {
+        vaMutationCallback_(vaMutationCtx_, baseAddress, spanBytes, isClear);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1166,6 +1175,7 @@ ScarlettResourceAddressRegistry::Registration ScarlettResourceAddressRegistry::R
         }
         ++activeEntries_;
         ++totalRegistered_;
+        NotifyVaMutationLocked(baseAddress, effectiveBytes, false);
         return Registration(std::move(self), baseAddress, token);
     } catch (...) {
         return {};
@@ -1208,6 +1218,7 @@ ScarlettResourceAddressRegistry::Registration ScarlettResourceAddressRegistry::R
         }
         ++activeEntries_;
         ++totalRegistered_;
+        NotifyVaMutationLocked(baseAddress, effectiveBytes, false);
         return Registration(std::move(self), baseAddress, token);
     } catch (...) {
         return {};
@@ -1254,6 +1265,7 @@ bool ScarlettResourceAddressRegistry::AttachNative(
         if (actualDesc && actualDesc->Dimension != prevDesc.Dimension) {
             UpdateEntryDimensionLocked(*target);
         }
+        NotifyVaMutationLocked(baseAddress, target->backingBytes, false);
         return true;
     } catch (...) {
         return false;
@@ -1717,6 +1729,14 @@ ScarlettResourceAddressRegistry::Stats ScarlettResourceAddressRegistry::Snapshot
     };
 }
 
+void ScarlettResourceAddressRegistry::SetVaMutationCallback(
+    VaMutationCallbackFn fn, void* ctx) noexcept
+{
+    ScopedWriteLock lock(*this);
+    vaMutationCallback_ = fn;
+    vaMutationCtx_ = fn ? ctx : nullptr;
+}
+
 void ScarlettResourceAddressRegistry::Clear() noexcept
 {
     ScopedWriteLock lock(*this);
@@ -1729,6 +1749,7 @@ void ScarlettResourceAddressRegistry::Clear() noexcept
     nativeTable_.Clear();
     entriesByNative_.clear();
     entriesByToken_.clear();
+    NotifyVaMutationLocked(0ull, 0ull, true);
 }
 
 } // namespace pc_compat
