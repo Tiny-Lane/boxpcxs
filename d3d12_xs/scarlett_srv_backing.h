@@ -393,10 +393,6 @@ private:
     static constexpr UINT kMaxCbvBytes = 65536u;
     static constexpr UINT kMaxPlaceholderArraySlices = 64u;
     static constexpr UINT kMaxPlaceholderCubeCount = 12u;
-    static constexpr size_t kFormatSupportCacheSize = 256u;
-    static constexpr uint64_t kFormatSupportQueriedBit = uint64_t{1} << 63u;
-    static constexpr uint64_t kFormatSupportSucceededBit = uint64_t{1} << 62u;
-    static constexpr uint64_t kFormatSupport1Mask = 0xFFFFFFFFull;
 
     static_assert(sizeof(D3D12_RESOURCE_DESC) == 56u);
     static_assert(offsetof(D3D12_RESOURCE_DESC, Width) == 0x10u);
@@ -678,8 +674,6 @@ private:
     std::atomic<UINT64> liveCommittedUmaTextureBytes_{0};
     std::atomic<UINT64> liveUmaBufferBytes_{0};
     std::atomic<bool> lazyWorldTextures_{false};
-
-    mutable std::array<std::atomic<uint64_t>, kFormatSupportCacheSize> formatSupport1Cache_{};
 };
 
 } // namespace pc_compat

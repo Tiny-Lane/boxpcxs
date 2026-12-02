@@ -3,97 +3,14 @@
 
 namespace pc_compat {
 
-bool ScarlettDescriptorBridge::TryReuseIdenticalSrvSlot(SIZE_T destination,
-    const void* expectedBytes,
-    UINT expectedBytesLen,
-    D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
-    bool* outMirrored) const
-{
-    if (outNativeCpu) {
-        *outNativeCpu = {};
-    }
-    if (outMirrored) {
-        *outMirrored = false;
-    }
-    if (!expectedBytes || expectedBytesLen == 0u || expectedBytesLen > 64u) {
-        return false;
-    }
-    BridgeSharedLockGuard lock(*this);
-    const Span span = FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, destination, 1);
-    if (!span.heap) {
-        return false;
-    }
-    const Heap& heap = *span.heap;
-    if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && heap.mirrorXboxCpu_) {
-        return false;
-    }
-    // Validate native bytes and repair the title alias under the same stripe
-    // used by descriptor writers. Do not restore a stale alias over a new view.
-    std::lock_guard viewLock(heap.ViewStripe(span.index).mutex);
-    if (heap.initialized_[span.index].load(std::memory_order_acquire) != Heap::kSlotStateNative ||
-        heap.HasMetaBit(span.index) || heap.IsDirty(span.index) || heap.IsPendingRawDirty(span.index)) {
-        return false;
-    }
-    const UINT descBytes = heap.cpuRanges_[1].increment;
-    if (descBytes == 0u || descBytes > 64u || expectedBytesLen != descBytes) {
-        return false;
-    }
-    const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = heap.CpuAt(span.index);
-    uint8_t curNative[64]{};
-    if (!descriptor_bridge_detail::SehCopyMemory(
-            curNative, reinterpret_cast<const void*>(nativeSlot.ptr), descBytes)) {
-        return false;
-    }
-    if (std::memcmp(curNative, expectedBytes, descBytes) != 0) {
-        return false;
-    }
-    if (heap.mirrorXboxCpu_) {
-        if (!CanMirror(span)) {
-            return false;
-        }
-        void* aliasDst = reinterpret_cast<void*>(static_cast<SIZE_T>(heap.cpuRanges_[0].At(span.index)));
-        uint8_t curAlias[64]{};
-        if (!descriptor_bridge_detail::SehCopyMemory(curAlias, aliasDst, descBytes)) {
-            return false;
-        }
-        if (std::memcmp(curAlias, expectedBytes, descBytes) != 0) {
-            if (!descriptor_bridge_detail::SehCopyMemory(aliasDst, expectedBytes, descBytes)) {
-                return false;
-            }
-        }
-        if (outMirrored) {
-            *outMirrored = true;
-        }
-    }
-    if (outNativeCpu) {
-        *outNativeCpu = nativeSlot;
-    }
-    return true;
-}
-
-HRESULT ScarlettDescriptorBridge::CreateShaderResourceViewWithNativeCpu(ID3D12Resource* resource,
+HRESULT ScarlettDescriptorBridge::CreateShaderResourceView(ID3D12Resource* resource,
     const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
     D3D12_CPU_DESCRIPTOR_HANDLE dest,
-    D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
-    void* outDescBytes,
-    UINT outDescMaxBytes,
-    UINT* outDescBytesLen,
-    bool* outMirrored,
     bool skipReconcileForTrustedBuffer)
 {
-    if (outNativeCpu) {
-        *outNativeCpu = {};
-    }
-    if (outDescBytesLen) {
-        *outDescBytesLen = 0u;
-    }
-    if (outMirrored) {
-        *outMirrored = false;
-    }
     if (skipReconcileForTrustedBuffer && resource && desc) {
-        return WriteWithNativeOutput<&ID3D12Device::CreateShaderResourceView>(
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, outNativeCpu,
-            outDescBytes, outDescMaxBytes, outDescBytesLen, outMirrored, resource, desc);
+        return Write<&ID3D12Device::CreateShaderResourceView>(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, resource, desc);
     }
     if (auto* sr = ScarlettResource::TryFromResource(resource); sr && !sr->IsMaterialized()) {
         const D3D12_RESOURCE_DESC& plannedDesc = sr->PlannedNativeDesc();
@@ -111,8 +28,7 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceViewWithNativeCpu(ID3D12Re
             (plannedDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
              sr->EstimatedBytes() >= 256ull * 1024ull);
         if (shouldDefer) {
-            return RecordLazyShaderResourceView(
-                sr, desc, dest, outNativeCpu, outDescBytes, outDescMaxBytes, outDescBytesLen, outMirrored);
+            return RecordLazyShaderResourceView(sr, desc, dest);
         }
     }
     D3D12_SHADER_RESOURCE_VIEW_DESC reconciled{};
@@ -141,22 +57,17 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceViewWithNativeCpu(ID3D12Re
         resource = view_reconcile_detail::TryResolvePackedHdrSrvBacking(
             *device_.Get(), resource, reconciled.Format, packedHdrTwin, usedDirectCast) ? packedHdrTwin.Get() : nullptr;
     }
-    return WriteWithNativeOutput<&ID3D12Device::CreateShaderResourceView>(
-        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, outNativeCpu,
-        outDescBytes, outDescMaxBytes, outDescBytesLen, outMirrored, resource, desc);
+    return Write<&ID3D12Device::CreateShaderResourceView>(
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, resource, desc);
 }
 
-HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessViewWithNativeCpu(ID3D12Resource* resource, ID3D12Resource* counter,
+HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessView(ID3D12Resource* resource, ID3D12Resource* counter,
     const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
     D3D12_CPU_DESCRIPTOR_HANDLE dest,
-    D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
     const D3D12_RESOURCE_DESC* knownNativeDesc)
 {
-    if (outNativeCpu) {
-        *outNativeCpu = {};
-    }
     if (auto* sr = ScarlettResource::TryFromResource(resource); sr && !sr->IsMaterialized()) {
-        return RecordLazyUnorderedAccessView(sr, counter, desc, dest, outNativeCpu);
+        return RecordLazyUnorderedAccessView(sr, counter, desc, dest);
     }
     auto* original = resource;
     const D3D12_UNORDERED_ACCESS_VIEW_DESC* rawDesc = desc;
@@ -173,8 +84,8 @@ HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessViewWithNativeCpu(ID3D12R
         return E_INVALIDARG;
     }
     if (!resource) {
-        return WriteWithNativeCpu<&ID3D12Device::CreateUnorderedAccessView>(
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, outNativeCpu, resource, counter, desc);
+        return Write<&ID3D12Device::CreateUnorderedAccessView>(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, resource, counter, desc);
     }
 
     const D3D12_RESOURCE_DESC resDesc = knownNativeDesc ? *knownNativeDesc : resource->GetDesc();
@@ -184,8 +95,8 @@ HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessViewWithNativeCpu(ID3D12R
         D3D12_UNORDERED_ACCESS_VIEW_DESC clampedDesc{};
         const D3D12_UNORDERED_ACCESS_VIEW_DESC* effectiveDesc =
             ClampUavDescToResource(resDesc, desc, clampedDesc);
-        return WriteWithNativeCpu<&ID3D12Device::CreateUnorderedAccessView>(
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, outNativeCpu, resource, counter, effectiveDesc);
+        return Write<&ID3D12Device::CreateUnorderedAccessView>(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, resource, counter, effectiveDesc);
     }
 
     ComPtr<ID3D12Resource> shadow;
@@ -203,27 +114,13 @@ HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessViewWithNativeCpu(ID3D12R
     }
     auto entry = BuildUavShadowEntry(std::move(shadow), resource, resDesc,
         hasRawSnapshot ? &rawSnapshot : desc, shadowDesc);
-    return WriteUavWithShadow(dest, std::move(entry), counter, shadowDesc, outNativeCpu, stride);
+    return WriteUavWithShadow(dest, std::move(entry), counter, shadowDesc, stride);
 }
 
 HRESULT ScarlettDescriptorBridge::RecordLazyShaderResourceView(ScarlettResource* sr,
     const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
-    D3D12_CPU_DESCRIPTOR_HANDLE dest,
-    D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
-    void* outDescBytes,
-    UINT outDescMaxBytes,
-    UINT* outDescBytesLen,
-    bool* outMirrored)
+    D3D12_CPU_DESCRIPTOR_HANDLE dest)
 {
-    if (outNativeCpu) {
-        *outNativeCpu = {};
-    }
-    if (outDescBytesLen) {
-        *outDescBytesLen = 0u;
-    }
-    if (outMirrored) {
-        *outMirrored = false;
-    }
     if (!sr) {
         return E_INVALIDARG;
     }
@@ -281,12 +178,11 @@ HRESULT ScarlettDescriptorBridge::RecordLazyShaderResourceView(ScarlettResource*
         CpuMirrorToken mirrorTok{};
         const bool hasTok = InternLazySrvMirrorToken(
             lazySlot.resourceHandle, hasRawDesc ? &rawCopy : nullptr, ViewStride(effDesc), mirrorTok);
-        if (!Publish(span, outDescBytes, outDescMaxBytes, outDescBytesLen, outMirrored,
-                     hasTok ? &mirrorTok : nullptr, !hasTok)) {
+        if (!Publish(span, hasTok ? &mirrorTok : nullptr, !hasTok)) {
             return E_ACCESSDENIED;
         }
     } else {
-        if (!Publish(span, outDescBytes, outDescMaxBytes, outDescBytesLen, outMirrored)) {
+        if (!Publish(span)) {
             return E_ACCESSDENIED;
         }
     }
@@ -309,20 +205,13 @@ HRESULT ScarlettDescriptorBridge::RecordLazyShaderResourceView(ScarlettResource*
             static_cast<uint32_t>(span.heap->lazySrvSlots_.size()), std::memory_order_release);
         span.heap->SetMetaBit(span.index);
     }
-    if (outNativeCpu) {
-        *outNativeCpu = nativeSlot;
-    }
     return S_OK;
 }
 
 HRESULT ScarlettDescriptorBridge::RecordLazyUnorderedAccessView(ScarlettResource* sr, ID3D12Resource* counter,
     const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
-    D3D12_CPU_DESCRIPTOR_HANDLE dest,
-    D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu)
+    D3D12_CPU_DESCRIPTOR_HANDLE dest)
 {
-    if (outNativeCpu) {
-        *outNativeCpu = {};
-    }
     if (!sr) {
         return E_INVALIDARG;
     }
@@ -406,7 +295,7 @@ HRESULT ScarlettDescriptorBridge::RecordLazyUnorderedAccessView(ScarlettResource
         const bool hasTok = InternLazyUavMirrorToken(
             lazySlot.resourceHandle, lazySlot.counterHandle, lazySlot.eagerCounter.Get(),
             hasRawDesc ? &rawCopy : nullptr, ViewStride(effDesc), mirrorTok);
-        if (!Publish(span, nullptr, 0u, nullptr, nullptr, hasTok ? &mirrorTok : nullptr, !hasTok)) {
+        if (!Publish(span, hasTok ? &mirrorTok : nullptr, !hasTok)) {
             return E_ACCESSDENIED;
         }
     } else {
@@ -433,19 +322,11 @@ HRESULT ScarlettDescriptorBridge::RecordLazyUnorderedAccessView(ScarlettResource
             static_cast<uint32_t>(span.heap->lazyUavSlots_.size()), std::memory_order_release);
         span.heap->SetMetaBit(span.index);
     }
-    if (outNativeCpu) {
-        *outNativeCpu = nativeSlot;
-    }
     return S_OK;
 }
 
 HRESULT ScarlettDescriptorBridge::WriteConstantBufferViewImpl(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
     D3D12_CPU_DESCRIPTOR_HANDLE dest,
-    D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
-    void* outDescBytes,
-    UINT outDescMaxBytes,
-    UINT* outDescBytesLen,
-    bool* outMirrored,
     UINT64 cbvTitleAddr,
     UINT cbvTitleSize)
 {
@@ -476,40 +357,25 @@ HRESULT ScarlettDescriptorBridge::WriteConstantBufferViewImpl(const D3D12_CONSTA
     if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && span.heap->mirrorXboxCpu_) {
         if (desc != nullptr && desc->BufferLocation != 0ull) {
             const CpuMirrorToken cbvTok = BuildCbvMirrorToken(*desc, cbvTitleAddr, cbvTitleSize);
-            published = Publish(span, outDescBytes, outDescMaxBytes, outDescBytesLen, outMirrored, &cbvTok, false);
+            published = Publish(span, &cbvTok, false);
         } else {
-            published = Publish(span, outDescBytes, outDescMaxBytes, outDescBytesLen, outMirrored, nullptr, true);
+            published = Publish(span, nullptr, true);
         }
     } else {
-        published = Publish(span, outDescBytes, outDescMaxBytes, outDescBytesLen, outMirrored);
+        published = Publish(span);
     }
     if (!published) {
         return E_ACCESSDENIED;
-    }
-    if (outNativeCpu) {
-        *outNativeCpu = nativeSlot;
     }
     return S_OK;
 }
 
 bool ScarlettDescriptorBridge::Publish(const Span& span,
-    void* outCopiedBytes,
-    UINT outCopiedMaxBytes,
-    UINT* outCopiedBytesLen,
-    bool* outMirrored,
     const CpuMirrorToken* mirrorTokenOverride,
     bool zeroMirrorAlias,
     const void* rawMirrorSource) const
 {
-    if (outCopiedBytesLen) {
-        *outCopiedBytesLen = 0u;
-    }
-    if (outMirrored) {
-        *outMirrored = false;
-    }
     Heap& heap = *span.heap;
-    const bool wantSingleBytes =
-        (outCopiedBytes != nullptr && outCopiedMaxBytes > 0u && span.count == 1u);
     if (heap.mirrorXboxCpu_) {
         const auto& alias = heap.cpuRanges_[0];
         const SIZE_T totalBytes = SIZE_T{alias.increment} * span.count;
@@ -518,91 +384,21 @@ bool ScarlettDescriptorBridge::Publish(const Span& span,
         const bool useTokenOverride =
             (mirrorTokenOverride != nullptr && span.count == 1u && alias.increment >= sizeof(CpuMirrorToken));
         if (useTokenOverride) {
-            if (wantSingleBytes) {
-                const UINT copyOutLen = (std::min)(alias.increment, outCopiedMaxBytes);
-                if (heap.mirrorRangeValidated_) {
-                    std::memcpy(outCopiedBytes, nativeSrc, copyOutLen);
-                } else if (!descriptor_bridge_detail::SehCopyMemory(outCopiedBytes, nativeSrc, copyOutLen)) {
-                    return false;
-                }
-                if (outCopiedBytesLen) {
-                    *outCopiedBytesLen = copyOutLen;
-                }
-            }
             if (!WriteCpuMirrorSlotToken(heap, span.index, *mirrorTokenOverride)) {
                 return false;
             }
-            if (outMirrored) {
-                *outMirrored = true;
-            }
         } else if (zeroMirrorAlias) {
-            if (wantSingleBytes) {
-                const UINT copyOutLen = (std::min)(alias.increment, outCopiedMaxBytes);
-                if (heap.mirrorRangeValidated_) {
-                    std::memcpy(outCopiedBytes, nativeSrc, copyOutLen);
-                } else if (!descriptor_bridge_detail::SehCopyMemory(outCopiedBytes, nativeSrc, copyOutLen)) {
-                    return false;
-                }
-                if (outCopiedBytesLen) {
-                    *outCopiedBytesLen = copyOutLen;
-                }
-            }
             if (!descriptor_bridge_detail::SehZeroMemory(aliasDst, totalBytes)) {
                 return false;
-            }
-            if (outMirrored) {
-                *outMirrored = true;
             }
         } else if (rawMirrorSource != nullptr) {
             if (!descriptor_bridge_detail::SehCopyMemory(aliasDst, rawMirrorSource, totalBytes)) {
                 return false;
             }
-            if (outMirrored) {
-                *outMirrored = true;
-            }
-        } else if (wantSingleBytes) {
-            const UINT copyOutLen = (std::min)(alias.increment, outCopiedMaxBytes);
-            if (alias.increment <= outCopiedMaxBytes) {
-                if (heap.mirrorRangeValidated_) {
-                    std::memcpy(outCopiedBytes, nativeSrc, alias.increment);
-                } else if (!descriptor_bridge_detail::SehCopyMemory(
-                               outCopiedBytes, nativeSrc, alias.increment)) {
-                    return false;
-                }
-                if (!descriptor_bridge_detail::SehCopyMemory(aliasDst, outCopiedBytes, alias.increment)) {
-                    return false;
-                }
-            } else {
-                if (!descriptor_bridge_detail::SehCopyMemory(aliasDst, nativeSrc, totalBytes)) {
-                    return false;
-                }
-                if (heap.mirrorRangeValidated_) {
-                    std::memcpy(outCopiedBytes, nativeSrc, copyOutLen);
-                } else if (!descriptor_bridge_detail::SehCopyMemory(outCopiedBytes, nativeSrc, copyOutLen)) {
-                    return false;
-                }
-            }
-            if (outCopiedBytesLen) {
-                *outCopiedBytesLen = copyOutLen;
-            }
-            if (outMirrored) {
-                *outMirrored = true;
-            }
         } else {
             if (!descriptor_bridge_detail::SehCopyMemory(aliasDst, nativeSrc, totalBytes)) {
                 return false;
             }
-            if (outMirrored) {
-                *outMirrored = true;
-            }
-        }
-    } else if (wantSingleBytes) {
-        const UINT descBytes = heap.cpuRanges_[1].increment;
-        const UINT copyOutLen = (std::min)(descBytes, outCopiedMaxBytes);
-        const void* nativeSrc = reinterpret_cast<const void*>(heap.CpuAt(span.index).ptr);
-        if (descriptor_bridge_detail::SehCopyMemory(outCopiedBytes, nativeSrc, copyOutLen) &&
-            outCopiedBytesLen) {
-            *outCopiedBytesLen = copyOutLen;
         }
     }
     if (span.index < heap.DirectVisibleCount()) {

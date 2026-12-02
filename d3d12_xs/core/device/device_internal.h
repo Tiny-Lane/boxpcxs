@@ -27,13 +27,6 @@ struct RootSigFastRecord {
     std::array<uint8_t, 32> sha256{};
 };
 
-struct FormatSupportCacheSlot {
-    std::atomic<uint8_t> state{0u}; // 0=empty, 1=populating, 2=ready
-    bool supportedOk = false;
-    D3D12_FORMAT_SUPPORT1 support1 = D3D12_FORMAT_SUPPORT1_NONE;
-    D3D12_FORMAT_SUPPORT2 support2 = D3D12_FORMAT_SUPPORT2_NONE;
-};
-
 struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
     static constexpr size_t kFormatCacheSize = 256u;
     static constexpr size_t kMaxRootSigEntries = 4096u;
@@ -41,7 +34,6 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
     static constexpr size_t kMaxTotalCpuMirrorBytes = 64u * 1024u * 1024u;
 
     std::array<std::atomic<UINT>, 4u> descriptorIncrements{};
-    std::array<FormatSupportCacheSlot, kFormatCacheSize> formatSupport{};
     std::array<std::atomic<uint8_t>, kFormatCacheSize> msaaSupportBits{};
 
     std::atomic<bool> detileWarmupTriggered{false};
@@ -88,11 +80,6 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
         std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary>* outLib = nullptr) noexcept;
 
     std::shared_ptr<pc_compat::ScarlettIndirectClampPass> EnsureIndirectClampPass(ID3D12Device* desktop) noexcept;
-
-    bool QueryFormatSupportCached(
-        ID3D12Device* desktop,
-        DXGI_FORMAT fmt,
-        D3D12_FEATURE_DATA_FORMAT_SUPPORT& outSupport) noexcept;
 
     bool QueryMsaaSampleCountCached(
         ID3D12Device* desktop,

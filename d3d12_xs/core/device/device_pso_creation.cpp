@@ -1,5 +1,6 @@
 #include "device_internal.h"
 #include "../../material/scarlett_stream_parser.h"
+#include "../../scarlett_resource_format_policy.h"
 #include "../../scarlett_sha256.h"
 #include "../../scarlett_sync_diagnostics.h"
 #include "../../translated/translated_ambient_pass.h"
@@ -639,25 +640,23 @@ HRESULT TryCreateTranslatedComputeFallback(
 }
 
 bool SupportsPsoRenderTargetFormat(
-    ID3D12Device* device, device_detail::DeviceFastState* fast, DXGI_FORMAT format) noexcept
+    ID3D12Device* device, DXGI_FORMAT format) noexcept
 {
     D3D12_FEATURE_DATA_FORMAT_SUPPORT support{};
-    support.Format = format;
-    const bool queried = fast
-        ? fast->QueryFormatSupportCached(device, format, support)
-        : SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)));
-    return queried && (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0;
+    return device != nullptr &&
+           pc_compat::scarlett_format_policy_detail::QueryFormatSupport(*device, format, support) &&
+           (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0;
 }
 
 DXGI_FORMAT ResolveRgb9E5PsoFormat(
-    ID3D12Device* device, device_detail::DeviceFastState* fast) noexcept
+    ID3D12Device* device) noexcept
 {
-    if (device && SupportsPsoRenderTargetFormat(device, fast, DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
+    if (device && SupportsPsoRenderTargetFormat(device, DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
         return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
     }
     // Match the resource and RTV translation for RGB9E5 render targets:
     // prefer unsigned R11G11B10_FLOAT so negative outputs clamp to 0 like Xbox RGB9E5.
-    if (!device || SupportsPsoRenderTargetFormat(device, fast, DXGI_FORMAT_R11G11B10_FLOAT)) {
+    if (!device || SupportsPsoRenderTargetFormat(device, DXGI_FORMAT_R11G11B10_FLOAT)) {
         return DXGI_FORMAT_R11G11B10_FLOAT;
     }
     return DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -670,7 +669,6 @@ void TranslateScarlettGraphicsPsoFormats(
     const UINT clampedRts = (std::min)(
         desc.NumRenderTargets, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
     desc.NumRenderTargets = clampedRts;
-    device_detail::DeviceFastState* fast = self ? device_detail::GetOrCreateDeviceFastState(self) : nullptr;
     ID3D12Device* desktop = self ? self->desktop.Get() : nullptr;
     auto resolveConcreteRtvFormat = [](DXGI_FORMAT fmt) noexcept -> DXGI_FORMAT {
         switch (fmt) {
@@ -704,11 +702,11 @@ void TranslateScarlettGraphicsPsoFormats(
             desc.RTVFormats[i], ScarlettFormatUse::RenderTarget);
         fmt = resolveConcreteRtvFormat(fmt);
         if (fmt == DXGI_FORMAT_B4G4R4A4_UNORM || fmt == DXGI_FORMAT_B5G5R5A1_UNORM) {
-            if (desktop && !SupportsPsoRenderTargetFormat(desktop, fast, fmt)) {
+            if (desktop && !SupportsPsoRenderTargetFormat(desktop, fmt)) {
                 fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
             }
         } else if (fmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) {
-            fmt = ResolveRgb9E5PsoFormat(desktop, fast);
+            fmt = ResolveRgb9E5PsoFormat(desktop);
         }
         desc.RTVFormats[i] = fmt;
     }
@@ -1807,7 +1805,7 @@ bool TranslateScarlettPipelineStateStream(
                         rts.RTFormats[i], pc_compat::ScarlettFormatUse::RenderTarget);
                     out.graphicsDesc.RTVFormats[i] = rts.RTFormats[i];
                     if (rts.RTFormats[i] == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) {
-                        rts.RTFormats[i] = ResolveRgb9E5PsoFormat(self->desktop.Get(), fast);
+                        rts.RTFormats[i] = ResolveRgb9E5PsoFormat(self->desktop.Get());
                     }
                 }
                 if (!appendDesktop(desktopTag, &rts, sizeof(rts), payloadAlign)) {

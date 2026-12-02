@@ -720,11 +720,10 @@ HRESULT ScarlettDescriptorBridge::WriteShadowedUnorderedAccessView(D3D12_CPU_DES
                                          UavShadowEntry shadowEntry,
                                          ID3D12Resource* counter,
                                          const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
-                                         D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
                                          UINT encodedStrideOverride)
 {
     return WriteUavWithShadow(
-        dest, std::move(shadowEntry), counter, desc, outNativeCpu, encodedStrideOverride);
+        dest, std::move(shadowEntry), counter, desc, encodedStrideOverride);
 }
 
 void ScarlettDescriptorBridge::ForgetMirroredResource(
@@ -1796,8 +1795,6 @@ void ScarlettDescriptorBridge::CopyViewMetadata(const Span& dest, const Span& so
 
 template<class Desc>
 HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
-                         D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
-                         void* outBytes, UINT outCapacity, UINT* outLength, bool* outMirrored,
                          ID3D12Resource* resource, ID3D12Resource* counter, const Desc* desc)
 {
     constexpr bool unordered = std::is_same_v<Desc, D3D12_UNORDERED_ACCESS_VIEW_DESC>;
@@ -1892,19 +1889,6 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
                     return false;
                 }
             }
-            if (outMirrored) {
-                *outMirrored = true;
-            }
-        }
-        if (outBytes && outCapacity) {
-            const UINT length = (std::min)(outCapacity, byteCount);
-            std::memcpy(outBytes, view.bytes.data(), length);
-            if (outLength) {
-                *outLength = length;
-            }
-        }
-        if (outNativeCpu) {
-            *outNativeCpu = native;
         }
         return true;
     };
@@ -1968,7 +1952,7 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
         }
         ensureMirrorToken();
         const bool published = Publish(
-            span, outBytes, outCapacity, outLength, outMirrored,
+            span,
             (useCpuMirror && hasMirrorToken) ? &mirrorToken : nullptr,
             useCpuMirror && zeroMirrorAlias);
         heap.SetEncodedStride(index, published ? encodedStride : 0u);
@@ -2023,30 +2007,21 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
     if (FAILED(writeHr)) {
         return writeHr;
     }
-    if (outNativeCpu) {
-        *outNativeCpu = native;
-    }
     return S_OK;
 }
 
 HRESULT ScarlettDescriptorBridge::WriteTrackedView(const Span& span,
-                                                   D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
-                                                   void* outBytes, UINT outCapacity, UINT* outLength, bool* outMirrored,
                                                    ID3D12Resource* resource, ID3D12Resource* counter,
                                                    const D3D12_SHADER_RESOURCE_VIEW_DESC* desc)
 {
-    return WriteTrackedViewImpl(span, outNativeCpu, outBytes, outCapacity, outLength, outMirrored,
-                                resource, counter, desc);
+    return WriteTrackedViewImpl(span, resource, counter, desc);
 }
 
 HRESULT ScarlettDescriptorBridge::WriteTrackedView(const Span& span,
-                                                   D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
-                                                   void* outBytes, UINT outCapacity, UINT* outLength, bool* outMirrored,
                                                    ID3D12Resource* resource, ID3D12Resource* counter,
                                                    const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc)
 {
-    return WriteTrackedViewImpl(span, outNativeCpu, outBytes, outCapacity, outLength, outMirrored,
-                                resource, counter, desc);
+    return WriteTrackedViewImpl(span, resource, counter, desc);
 }
 
 void ScarlettDescriptorBridge::MaterializeRange(Heap& heap, UINT index, UINT count) const
@@ -2621,7 +2596,7 @@ bool ScarlettDescriptorBridge::Copy(const Span& dest, const Span& source)
         const void* rawSrc = preserveMirrorTokens
             ? reinterpret_cast<const void*>(static_cast<SIZE_T>(source.heap->cpuRanges_[0].At(source.index)))
             : nullptr;
-        if (!Publish(dest, nullptr, 0u, nullptr, nullptr, nullptr, false, rawSrc)) {
+        if (!Publish(dest, nullptr, false, rawSrc)) {
             return false;
         }
     }
@@ -2635,26 +2610,10 @@ bool ScarlettDescriptorBridge::Copy(const Span& dest, const Span& source)
     return true;
 }
 
-HRESULT ScarlettDescriptorBridge::WriteUavWithShadow(D3D12_CPU_DESCRIPTOR_HANDLE dest, ComPtr<ID3D12Resource> shadowResource,
-                           ID3D12Resource* counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
-                           D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu)
-{
-    UavShadowEntry entry{};
-    entry.shadowResource = std::move(shadowResource);
-    if (entry.shadowResource) {
-        entry.shadowFormat = entry.shadowResource->GetDesc().Format;
-    }
-    return WriteUavWithShadow(dest, std::move(entry), counter, desc, outNativeCpu);
-}
-
 HRESULT ScarlettDescriptorBridge::WriteUavWithShadow(D3D12_CPU_DESCRIPTOR_HANDLE dest, UavShadowEntry shadowEntry,
                            ID3D12Resource* counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
-                           D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
                            UINT encodedStrideOverride)
 {
-    if (outNativeCpu) {
-        *outNativeCpu = {};
-    }
     BridgeSharedLockGuard lock(*this);
     const Span span = FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
     if (!span.heap) {
@@ -2680,7 +2639,7 @@ HRESULT ScarlettDescriptorBridge::WriteUavWithShadow(D3D12_CPU_DESCRIPTOR_HANDLE
         CpuMirrorToken mirrorTok{};
         const bool hasTok = InternUavMirrorToken(
             shadowEntry.shadowResource.Get(), counter, desc, encodedStride, mirrorTok, &shadowEntry);
-        if (!Publish(span, nullptr, 0u, nullptr, nullptr, hasTok ? &mirrorTok : nullptr, !hasTok)) {
+        if (!Publish(span, hasTok ? &mirrorTok : nullptr, !hasTok)) {
             return E_ACCESSDENIED;
         }
     } else {
@@ -2704,9 +2663,6 @@ HRESULT ScarlettDescriptorBridge::WriteUavWithShadow(D3D12_CPU_DESCRIPTOR_HANDLE
             }
         }
         span.heap->SetMetaBit(span.index);
-    }
-    if (outNativeCpu) {
-        *outNativeCpu = nativeSlot;
     }
     return S_OK;
 }

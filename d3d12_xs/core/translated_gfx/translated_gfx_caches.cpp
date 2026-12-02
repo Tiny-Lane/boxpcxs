@@ -240,13 +240,6 @@ struct TranslatedUmaSyncListCache {
 thread_local TranslatedUmaSyncListCache g_translatedUmaListCache{};
 
 
-struct ThreadLocalRootCatalogCache {
-    const scarlett_compute::RootSignatureCatalog* catalog = nullptr;
-    const void* titleRoot = nullptr;
-    std::weak_ptr<const scarlett_compute::RootSignatureCatalog::Entry> entry;
-};
-thread_local ThreadLocalRootCatalogCache g_rootCatalogCache{};
-
 class TranslatedUmaTextureDigestCache final {
 public:
     struct Entry {
@@ -1371,15 +1364,8 @@ const scarlett_compute::RootSignatureCatalog::Entry* ResolveTitleRootEntryLazy(
         const auto* catalog = state.list.rootSignatureCatalog.get();
         const void* titleRoot = state.list.lastBoundTitleRoot;
         if (catalog && titleRoot) {
-            if (g_rootCatalogCache.catalog == catalog && g_rootCatalogCache.titleRoot == titleRoot) {
-                state.titleRootEntry = g_rootCatalogCache.entry.lock();
-            }
-            if (!state.titleRootEntry) {
-                state.titleRootEntry = catalog->Find(titleRoot);
-                g_rootCatalogCache.catalog = catalog;
-                g_rootCatalogCache.titleRoot = titleRoot;
-                g_rootCatalogCache.entry = state.titleRootEntry;
-            }
+            // Reuse the shared 2-way TLS RootSignatureCatalog cache from binding_root_tables.cpp.
+            state.titleRootEntry = binding_detail::LookupCachedRootSignature(catalog, titleRoot);
         }
     }
     return state.titleRootEntry.get();

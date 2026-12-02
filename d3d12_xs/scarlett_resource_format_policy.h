@@ -277,6 +277,7 @@ inline std::atomic<UINT64>& PackedHdrCastableBloomMask() noexcept
 inline bool QueryFormatSupport(ID3D12Device& device, DXGI_FORMAT fmt,
                                D3D12_FEATURE_DATA_FORMAT_SUPPORT& outSupport) noexcept
 {
+    outSupport = {};
     if (fmt == DXGI_FORMAT_UNKNOWN) {
         return false;
     }

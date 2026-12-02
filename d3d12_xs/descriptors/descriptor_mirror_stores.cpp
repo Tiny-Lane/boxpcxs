@@ -2581,25 +2581,11 @@ bool ScarlettDescriptorBridge::TryResolveGpuToStagingCpu(UINT64 handle, UINT cou
     return false;
 }
 
-HRESULT ScarlettDescriptorBridge::CreateConstantBufferViewWithNativeCpu(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
+HRESULT ScarlettDescriptorBridge::CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
                                               D3D12_CPU_DESCRIPTOR_HANDLE dest,
-                                              D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
-                                              void* outDescBytes,
-                                              UINT outDescMaxBytes,
-                                              UINT* outDescBytesLen,
-                                              bool* outMirrored,
                                               UINT64 cbvTitleAddr,
                                               UINT cbvTitleSize)
 {
-    if (outNativeCpu) {
-        *outNativeCpu = {};
-    }
-    if (outDescBytesLen) {
-        *outDescBytesLen = 0u;
-    }
-    if (outMirrored) {
-        *outMirrored = false;
-    }
     D3D12_CONSTANT_BUFFER_VIEW_DESC stagedDesc{};
     const D3D12_CONSTANT_BUFFER_VIEW_DESC* effectiveDesc = desc;
     UINT64 effectiveTitleAddr = cbvTitleAddr;
@@ -2642,8 +2628,7 @@ HRESULT ScarlettDescriptorBridge::CreateConstantBufferViewWithNativeCpu(const D3
         }
     }
     return WriteConstantBufferViewImpl(
-        effectiveDesc, dest, outNativeCpu, outDescBytes, outDescMaxBytes, outDescBytesLen,
-        outMirrored, effectiveTitleAddr, effectiveTitleSize);
+        effectiveDesc, dest, effectiveTitleAddr, effectiveTitleSize);
 }
 
 } // namespace pc_compat

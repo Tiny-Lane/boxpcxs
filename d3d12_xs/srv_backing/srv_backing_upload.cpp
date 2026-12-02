@@ -1,5 +1,6 @@
 #include "../scarlett_srv_backing.h"
 #include "../memory/scarlett_upload_policy.h"
+#include "../scarlett_resource_format_policy.h"
 
 namespace pc_compat {
 
@@ -675,33 +676,11 @@ bool ScarlettSrvBackingResolver::QueryFormatSupport1(DXGI_FORMAT fmt, UINT& outS
     if (!device_) {
         return false;
     }
-    const UINT fmtIndex = static_cast<UINT>(fmt);
-    if (fmtIndex < kFormatSupportCacheSize) {
-        const uint64_t cached = formatSupport1Cache_[fmtIndex].load(std::memory_order_acquire);
-        if ((cached & kFormatSupportQueriedBit) != 0ull) {
-            if ((cached & kFormatSupportSucceededBit) == 0ull) {
-                return false;
-            }
-            outSupport1 = static_cast<UINT>(cached & kFormatSupport1Mask);
-            return true;
-        }
-    }
-
     D3D12_FEATURE_DATA_FORMAT_SUPPORT support{};
-    support.Format = fmt;
-    const bool ok = SUCCEEDED(device_->CheckFeatureSupport(
-        D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)));
-    const UINT support1 = ok ? static_cast<UINT>(support.Support1) : 0u;
-    if (fmtIndex < kFormatSupportCacheSize) {
-        const uint64_t packed = kFormatSupportQueriedBit |
-                                (ok ? kFormatSupportSucceededBit : 0ull) |
-                                static_cast<uint64_t>(support1);
-        formatSupport1Cache_[fmtIndex].store(packed, std::memory_order_release);
-    }
-    if (!ok) {
+    if (!scarlett_format_policy_detail::QueryFormatSupport(*device_.Get(), fmt, support)) {
         return false;
     }
-    outSupport1 = support1;
+    outSupport1 = static_cast<UINT>(support.Support1);
     return true;
 }
 

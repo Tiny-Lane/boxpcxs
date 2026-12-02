@@ -595,43 +595,6 @@ std::shared_ptr<pc_compat::ScarlettIndirectClampPass> DeviceFastState::EnsureInd
 }
 
 
-bool DeviceFastState::QueryFormatSupportCached(
-    ID3D12Device* desktop,
-    DXGI_FORMAT fmt,
-    D3D12_FEATURE_DATA_FORMAT_SUPPORT& outSupport) noexcept
-{
-    outSupport = {};
-    if (!desktop || fmt == DXGI_FORMAT_UNKNOWN) {
-        return false;
-    }
-    const UINT idx = static_cast<UINT>(fmt);
-    if (idx >= kFormatCacheSize) {
-        outSupport.Format = fmt;
-        return SUCCEEDED(desktop->CheckFeatureSupport(
-            D3D12_FEATURE_FORMAT_SUPPORT, &outSupport, sizeof(outSupport)));
-    }
-    auto& slot = formatSupport[idx];
-    if (slot.state.load(std::memory_order_acquire) == 2u) {
-        outSupport.Format = fmt;
-        outSupport.Support1 = slot.support1;
-        outSupport.Support2 = slot.support2;
-        return slot.supportedOk;
-    }
-    D3D12_FEATURE_DATA_FORMAT_SUPPORT queried{};
-    queried.Format = fmt;
-    const bool ok = SUCCEEDED(desktop->CheckFeatureSupport(
-        D3D12_FEATURE_FORMAT_SUPPORT, &queried, sizeof(queried)));
-    uint8_t expected = 0u;
-    if (slot.state.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel)) {
-        slot.supportedOk = ok;
-        slot.support1 = queried.Support1;
-        slot.support2 = queried.Support2;
-        slot.state.store(2u, std::memory_order_release);
-    }
-    outSupport = queried;
-    return ok;
-}
-
 bool DeviceFastState::QueryMsaaSampleCountCached(
     ID3D12Device* desktop,
     DXGI_FORMAT fmt,

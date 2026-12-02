@@ -2054,55 +2054,8 @@ struct ScarlettForward<Method> {
                             hr = E_NOINTERFACE;
                         }
                         if (SUCCEEDED(hr)) {
-                            struct CbvDestMemoEntry {
-                                const void* descriptors = nullptr;
-                                SIZE_T destPtr = 0u;
-                                D3D12_GPU_VIRTUAL_ADDRESS stagedGpuVa = 0ull;
-                                UINT stagedSize = 0u;
-                                UINT64 titleAddr = 0ull;
-                                UINT titleSize = 0u;
-                                UINT nativeBytesLen = 0u;
-                                uint8_t nativeBytes[pc_compat::kMaxTrackedDescriptorBytes]{};
-                            };
-                            constexpr size_t kCbvDestMemoSlots = 256u;
-                            static thread_local std::array<CbvDestMemoEntry, kCbvDestMemoSlots> tlCbvDestMemo{};
-                            const size_t memoIdx =
-                                static_cast<size_t>((static_cast<UINT64>(dest.ptr) >> 5u) ^
-                                                    (static_cast<UINT64>(dest.ptr) >> 13u)) &
-                                (kCbvDestMemoSlots - 1u);
-                            CbvDestMemoEntry& memo = tlCbvDestMemo[memoIdx];
-                            bool reusedSlot = false;
-                            if (memo.descriptors == self->descriptors.get() &&
-                                memo.destPtr == dest.ptr &&
-                                memo.stagedGpuVa == stagedDesc.BufferLocation &&
-                                memo.stagedSize == stagedDesc.SizeInBytes &&
-                                memo.titleAddr == snapshot.BufferLocation &&
-                                memo.titleSize == snapshot.SizeInBytes &&
-                                memo.nativeBytesLen > 0u &&
-                                self->descriptors->TryReuseIdenticalSrvSlot(
-                                    dest.ptr, memo.nativeBytes, memo.nativeBytesLen)) {
-                                reusedSlot = true;
-                                hr = S_OK;
-                            }
-                            if (!reusedSlot) {
-                                uint8_t nativeBytes[pc_compat::kMaxTrackedDescriptorBytes]{};
-                                UINT nativeBytesLen = 0u;
-                                hr = self->descriptors->CreateConstantBufferViewWithNativeCpu(
-                                    &stagedDesc, dest, nullptr,
-                                    nativeBytes, static_cast<UINT>(sizeof(nativeBytes)), &nativeBytesLen,
-                                    nullptr, snapshot.BufferLocation, snapshot.SizeInBytes);
-                                if (SUCCEEDED(hr) && nativeBytesLen > 0u &&
-                                    nativeBytesLen <= pc_compat::kMaxTrackedDescriptorBytes) {
-                                    memo.descriptors = self->descriptors.get();
-                                    memo.destPtr = dest.ptr;
-                                    memo.stagedGpuVa = stagedDesc.BufferLocation;
-                                    memo.stagedSize = stagedDesc.SizeInBytes;
-                                    memo.titleAddr = snapshot.BufferLocation;
-                                    memo.titleSize = snapshot.SizeInBytes;
-                                    memo.nativeBytesLen = nativeBytesLen;
-                                    std::memcpy(memo.nativeBytes, nativeBytes, nativeBytesLen);
-                                }
-                            }
+                            hr = self->descriptors->CreateConstantBufferView(
+                                &stagedDesc, dest, snapshot.BufferLocation, snapshot.SizeInBytes);
                         }
                         if (SUCCEEDED(hr)) {
                             static std::atomic<UINT64> cbvOkCount{0};

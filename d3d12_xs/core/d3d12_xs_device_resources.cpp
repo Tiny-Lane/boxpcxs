@@ -3667,24 +3667,23 @@ void WriteRawDescriptorImmediateFallback(
                 if (SUCCEEDED(self->srvBacking->MaterializeDeferredUmaTextureAndUpload(d, matRes)) &&
                     matRes &&
                     self->srvBacking->BuildSrvDescForDeferredUmaTexture(d, matRes.Get(), matDesc)) {
-                    hr = self->descriptors->CreateShaderResourceViewWithNativeCpu(
-                        matRes.Get(), &matDesc, {destination}, nullptr);
+                    hr = self->descriptors->CreateShaderResourceView(
+                        matRes.Get(), &matDesc, {destination});
                 }
             }
         } else {
-            hr = self->descriptors->CreateShaderResourceViewWithNativeCpu(
+            hr = self->descriptors->CreateShaderResourceView(
                 res.resource.Get(), res.useDefaultDesc ? nullptr : &res.srvDesc,
-                {destination}, nullptr, nullptr, 0u, nullptr, nullptr,
-                res.skipReconcileForTrustedBuffer);
+                {destination}, res.skipReconcileForTrustedBuffer);
         }
     } else if (res.uavShadow.shadowResource != nullptr) {
         hr = self->descriptors->WriteShadowedUnorderedAccessView(
             {destination}, res.uavShadow, res.counter.Get(),
-            res.useDefaultDesc ? nullptr : &res.uavDesc, nullptr, res.encodedStride);
+            res.useDefaultDesc ? nullptr : &res.uavDesc, res.encodedStride);
     } else {
-        hr = self->descriptors->CreateUnorderedAccessViewWithNativeCpu(
+        hr = self->descriptors->CreateUnorderedAccessView(
             res.resource.Get(), res.counter.Get(), res.useDefaultDesc ? nullptr : &res.uavDesc,
-            {destination}, nullptr, res.hasNativeResourceDesc ? &res.nativeResourceDesc : nullptr);
+            {destination}, res.hasNativeResourceDesc ? &res.nativeResourceDesc : nullptr);
     }
     if (FAILED(hr)) {
         invalidateSlot();

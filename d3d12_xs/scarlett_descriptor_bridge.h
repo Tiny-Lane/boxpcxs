@@ -470,7 +470,6 @@ public:
                                              UavShadowEntry shadowEntry,
                                              ID3D12Resource* counter,
                                              const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
-                                             D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu = nullptr,
                                              UINT encodedStrideOverride = 0u);
 
     struct PendingRawWriteRequest {
@@ -1548,73 +1547,28 @@ public:
 
     bool TryResolveGpuToStagingCpu(UINT64 handle, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE& outStagingCpu) const noexcept;
 
-    HRESULT CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest)
-    {
-        return CreateConstantBufferViewWithNativeCpu(desc, dest, nullptr);
-    }
+    HRESULT CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
+                                     D3D12_CPU_DESCRIPTOR_HANDLE dest,
+                                     UINT64 cbvTitleAddr = 0ull,
+                                     UINT cbvTitleSize = 0u);
 
-    HRESULT CreateConstantBufferViewWithNativeCpu(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
-                                                  D3D12_CPU_DESCRIPTOR_HANDLE dest,
-                                                  D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
-                                                  void* outDescBytes = nullptr,
-                                                  UINT outDescMaxBytes = 0u,
-                                                  UINT* outDescBytesLen = nullptr,
-                                                  bool* outMirrored = nullptr,
-                                                  UINT64 cbvTitleAddr = 0ull,
-                                                  UINT cbvTitleSize = 0u);
-
-    HRESULT CreateShaderResourceView(ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
-                                     D3D12_CPU_DESCRIPTOR_HANDLE dest)
-    {
-        return CreateShaderResourceViewWithNativeCpu(resource, desc, dest, nullptr);
-    }
-
-    // Fast path for repeated identical descriptor writes (e.g. from WriteShaderResourceViewX
-    // input-content cache): if the destination slot is already initialized, has no lazy/shadow
-    // metadata, and its native staging descriptor bytes already match expectedBytes verbatim,
-    // skip both ID3D12Device::CreateShaderResourceView and CopyDescriptorsSimple (only
-    // refreshing the Xbox CPU mirror if needed).
-    bool TryReuseIdenticalSrvSlot(SIZE_T destination,
-                                  const void* expectedBytes,
-                                  UINT expectedBytesLen,
-                                  D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu = nullptr,
-                                  bool* outMirrored = nullptr) const;
-
-    HRESULT CreateShaderResourceViewWithNativeCpu(ID3D12Resource* resource,
-                                                  const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
-                                                  D3D12_CPU_DESCRIPTOR_HANDLE dest,
-                                                  D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
-                                                  void* outDescBytes = nullptr,
-                                                  UINT outDescMaxBytes = 0u,
-                                                  UINT* outDescBytesLen = nullptr,
-                                                  bool* outMirrored = nullptr,
-                                                  bool skipReconcileForTrustedBuffer = false);
+    HRESULT CreateShaderResourceView(ID3D12Resource* resource,
+                                     const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+                                     D3D12_CPU_DESCRIPTOR_HANDLE dest,
+                                     bool skipReconcileForTrustedBuffer = false);
 
     HRESULT CreateUnorderedAccessView(ID3D12Resource* resource, ID3D12Resource* counter,
-                                      const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest)
-    {
-        return CreateUnorderedAccessViewWithNativeCpu(resource, counter, desc, dest, nullptr);
-    }
-
-    HRESULT CreateUnorderedAccessViewWithNativeCpu(ID3D12Resource* resource, ID3D12Resource* counter,
-                                                   const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
-                                                   D3D12_CPU_DESCRIPTOR_HANDLE dest,
-                                                   D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
-                                                   const D3D12_RESOURCE_DESC* knownNativeDesc = nullptr);
+                                      const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+                                      D3D12_CPU_DESCRIPTOR_HANDLE dest,
+                                      const D3D12_RESOURCE_DESC* knownNativeDesc = nullptr);
 
     HRESULT RecordLazyShaderResourceView(ScarlettResource* sr,
                                          const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
-                                         D3D12_CPU_DESCRIPTOR_HANDLE dest,
-                                         D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu = nullptr,
-                                         void* outDescBytes = nullptr,
-                                         UINT outDescMaxBytes = 0u,
-                                         UINT* outDescBytesLen = nullptr,
-                                         bool* outMirrored = nullptr);
+                                         D3D12_CPU_DESCRIPTOR_HANDLE dest);
 
     HRESULT RecordLazyUnorderedAccessView(ScarlettResource* sr, ID3D12Resource* counter,
                                           const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
-                                          D3D12_CPU_DESCRIPTOR_HANDLE dest,
-                                          D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu = nullptr);
+                                          D3D12_CPU_DESCRIPTOR_HANDLE dest);
 
     HRESULT RecordLazyRenderTargetView(ScarlettResource* sr, const D3D12_RENDER_TARGET_VIEW_DESC* desc,
                                        D3D12_CPU_DESCRIPTOR_HANDLE dest);
@@ -1804,21 +1758,15 @@ private:
     void CopyViewMetadata(const Span& dest, const Span& source) const;
 
     HRESULT WriteTrackedView(const Span& span,
-                             D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
-                             void* outBytes, UINT outCapacity, UINT* outLength, bool* outMirrored,
                              ID3D12Resource* resource, ID3D12Resource* counter,
                              const D3D12_SHADER_RESOURCE_VIEW_DESC* desc);
 
     HRESULT WriteTrackedView(const Span& span,
-                             D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
-                             void* outBytes, UINT outCapacity, UINT* outLength, bool* outMirrored,
                              ID3D12Resource* resource, ID3D12Resource* counter,
                              const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc);
 
     template<class Desc>
     HRESULT WriteTrackedViewImpl(const Span& span,
-                                 D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
-                                 void* outBytes, UINT outCapacity, UINT* outLength, bool* outMirrored,
                                  ID3D12Resource* resource, ID3D12Resource* counter, const Desc* desc);
 
     void MaterializeRange(Heap& heap, UINT index, UINT count) const;
@@ -1987,10 +1935,6 @@ private:
                        bool privateCopy, bool allowRawMirrorCopy);
 
     bool Publish(const Span& span,
-                 void* outCopiedBytes = nullptr,
-                 UINT outCopiedMaxBytes = 0u,
-                 UINT* outCopiedBytesLen = nullptr,
-                 bool* outMirrored = nullptr,
                  const CpuMirrorToken* mirrorTokenOverride = nullptr,
                  bool zeroMirrorAlias = false,
                  const void* rawMirrorSource = nullptr) const;
@@ -2003,46 +1947,13 @@ private:
     HRESULT WriteClearView(D3D12_DESCRIPTOR_HEAP_TYPE type, D3D12_CPU_DESCRIPTOR_HANDLE dest,
                            ClearMetadata metadata, ID3D12Resource* resource, const Desc* desc);
 
-    HRESULT WriteUavWithShadow(D3D12_CPU_DESCRIPTOR_HANDLE dest, ComPtr<ID3D12Resource> shadowResource,
-                               ID3D12Resource* counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
-                               D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu = nullptr);
-
     HRESULT WriteUavWithShadow(D3D12_CPU_DESCRIPTOR_HANDLE dest, UavShadowEntry shadowEntry,
                                ID3D12Resource* counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
-                               D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu = nullptr,
                                UINT encodedStrideOverride = 0u);
 
     template<auto Method, class... Args>
     HRESULT Write(D3D12_DESCRIPTOR_HEAP_TYPE type, D3D12_CPU_DESCRIPTOR_HANDLE dest, Args... args)
     {
-        return WriteWithNativeCpu<Method>(type, dest, nullptr, args...);
-    }
-
-    template<auto Method, class... Args>
-    HRESULT WriteWithNativeCpu(D3D12_DESCRIPTOR_HEAP_TYPE type, D3D12_CPU_DESCRIPTOR_HANDLE dest,
-                               D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu, Args... args)
-    {
-        return WriteWithNativeOutput<Method>(type, dest, outNativeCpu, nullptr, 0u, nullptr, nullptr, args...);
-    }
-
-    template<auto Method, class... Args>
-    HRESULT WriteWithNativeOutput(D3D12_DESCRIPTOR_HEAP_TYPE type, D3D12_CPU_DESCRIPTOR_HANDLE dest,
-                                  D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
-                                  void* outDescBytes,
-                                  UINT outDescMaxBytes,
-                                  UINT* outDescBytesLen,
-                                  bool* outMirrored,
-                                  Args... args)
-    {
-        if (outNativeCpu) {
-            *outNativeCpu = {};
-        }
-        if (outDescBytesLen) {
-            *outDescBytesLen = 0u;
-        }
-        if (outMirrored) {
-            *outMirrored = false;
-        }
         BridgeSharedLockGuard lock(*this);
         const Span span = FindCpu(type, dest.ptr, 1);
         if (!span.heap) {
@@ -2077,16 +1988,14 @@ private:
         if constexpr (std::is_same_v<decltype(Method), decltype(&ID3D12Device::CreateShaderResourceView)> &&
                       sizeof...(Args) == 2u) {
             auto writeSrv = [&](ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc) {
-                return WriteTrackedView(span, outNativeCpu, outDescBytes, outDescMaxBytes,
-                                        outDescBytesLen, outMirrored, resource, nullptr, desc);
+                return WriteTrackedView(span, resource, nullptr, desc);
             };
             return writeSrv(args...);
         } else if constexpr (std::is_same_v<decltype(Method), decltype(&ID3D12Device::CreateUnorderedAccessView)> &&
                              sizeof...(Args) == 3u) {
             auto writeUav = [&](ID3D12Resource* resource, ID3D12Resource* counter,
                                 const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc) {
-                return WriteTrackedView(span, outNativeCpu, outDescBytes, outDescMaxBytes,
-                                        outDescBytesLen, outMirrored, resource, counter, desc);
+                return WriteTrackedView(span, resource, counter, desc);
             };
             return writeUav(args...);
         }
@@ -2119,9 +2028,6 @@ private:
                     if (!writeOk) {
                         return E_ACCESSDENIED;
                     }
-                    if (outMirrored) {
-                        *outMirrored = true;
-                    }
                     if (span.index < span.heap->DirectVisibleCount()) {
                         (void)span.heap->EnsureLastSyncedTokenSigs();
                         const auto destVis = static_cast<SIZE_T>(span.heap->cpuRanges_[2].At(span.index));
@@ -2129,19 +2035,13 @@ private:
                         span.heap->StoreLastSyncedTokenSig(span.index, ComputeSamplerMirrorTokenSig(tok));
                     }
                     span.heap->initialized_[span.index].store(Heap::kSlotStateNative, std::memory_order_release);
-                    if (outNativeCpu) {
-                        *outNativeCpu = nativeSlot;
-                    }
                     return S_OK;
                 }
             }
         }
         (device_.Get()->*Method)(args..., nativeSlot);
-        if (!Publish(span, outDescBytes, outDescMaxBytes, outDescBytesLen, outMirrored)) {
+        if (!Publish(span)) {
             return E_ACCESSDENIED;
-        }
-        if (outNativeCpu) {
-            *outNativeCpu = nativeSlot;
         }
         return S_OK;
     }
@@ -2640,11 +2540,6 @@ private:
 
     HRESULT WriteConstantBufferViewImpl(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
                                         D3D12_CPU_DESCRIPTOR_HANDLE dest,
-                                        D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
-                                        void* outDescBytes,
-                                        UINT outDescMaxBytes,
-                                        UINT* outDescBytesLen,
-                                        bool* outMirrored,
                                         UINT64 cbvTitleAddr,
                                         UINT cbvTitleSize);
 

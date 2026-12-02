@@ -967,7 +967,7 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                 CpuMirrorToken mirrorTok{};
                 const bool hasTok = InternSrvMirrorToken(boundRes, effDesc, encodedStride, mirrorTok,
                     unalignedShadowEntry.shadowResource ? &unalignedShadowEntry : nullptr);
-                if (!Publish(span, nullptr, 0u, nullptr, nullptr, hasTok ? &mirrorTok : nullptr, !hasTok)) {
+                if (!Publish(span, hasTok ? &mirrorTok : nullptr, !hasTok)) {
                     continue;
                 }
             } else {
@@ -1085,7 +1085,7 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                 const bool hasTok = InternUavMirrorToken(
                     boundRes, counterNative, finalDesc, encodedStride, mirrorTok,
                     unalignedShadowEntry.shadowResource ? &unalignedShadowEntry : nullptr);
-                if (!Publish(span, nullptr, 0u, nullptr, nullptr, hasTok ? &mirrorTok : nullptr, !hasTok)) {
+                if (!Publish(span, hasTok ? &mirrorTok : nullptr, !hasTok)) {
                     continue;
                 }
             } else {
@@ -1167,7 +1167,7 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
             CpuMirrorToken mirrorTok{};
             const bool hasTok = InternUavMirrorToken(
                 shadowEntry.shadowResource.Get(), effectiveCounter, shadowUavDesc, encodedStride, mirrorTok, &shadowEntry);
-            if (!Publish(span, nullptr, 0u, nullptr, nullptr, hasTok ? &mirrorTok : nullptr, !hasTok)) {
+            if (!Publish(span, hasTok ? &mirrorTok : nullptr, !hasTok)) {
                 continue;
             }
         } else {

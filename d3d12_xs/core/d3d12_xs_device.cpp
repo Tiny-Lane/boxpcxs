@@ -458,15 +458,9 @@ D3D12_RESOURCE_ALLOCATION_INFO ComputeSingleScarlettAllocationInfo(
                           D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))) {
         UINT flags = static_cast<UINT>(desktopDesc.Flags);
-        device_detail::DeviceFastState* fastState = device_detail::GetOrCreateDeviceFastState(self);
         const auto querySupport = [&](DXGI_FORMAT fmt, D3D12_FEATURE_DATA_FORMAT_SUPPORT& outSupport) noexcept {
-            if (fmt == DXGI_FORMAT_UNKNOWN) return false;
-            if (fastState) {
-                return fastState->QueryFormatSupportCached(self->desktop.Get(), fmt, outSupport);
-            }
-            outSupport = {};
-            outSupport.Format = fmt;
-            return SUCCEEDED(self->desktop->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &outSupport, sizeof(outSupport)));
+            return pc_compat::scarlett_format_policy_detail::QueryFormatSupport(
+                *self->desktop.Get(), fmt, outSupport);
         };
         if (flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
             D3D12_FEATURE_DATA_FORMAT_SUPPORT dsSupport{};
