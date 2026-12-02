@@ -1,6 +1,7 @@
 #include "translated_gfx_internal.h"
 #include "../binding/compute_pso_demand.h"
 #include "../binding/translated_ia.h"
+#include "../cmdlist/cmdlist_core_internal.h"
 #include "../../scarlett_sync_diagnostics.h"
 #include "../../translated/compute_resource_access.h"
 #include "../../translated/graphics_resource_access.h"
@@ -900,6 +901,8 @@ bool ExecuteClampedIndirectChunks(
     UINT64 remaining = totalRecords64;
     UINT64 chunkRecordBase = 0ull;
     while (remaining > 0ull) {
+        // A previous compute chunk may have deferred its post-dispatch UAV barriers.
+        cmdlist_core_detail::FlushPendingBarriersIfAny(&list);
         const UINT chunkCount = static_cast<UINT>((std::min)(remaining, hardCapRecords64));
         const UINT64 chunkSrcOffset =
             clampCtx.resolvedArg.byteOffset +

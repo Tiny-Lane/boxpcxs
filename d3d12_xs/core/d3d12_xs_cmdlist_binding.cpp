@@ -161,7 +161,7 @@ bool TryRecordTranslatedComputeOptimized(
         !execIn.isIndirect && !indexesGlobalHeap && !plan.memory.Required() && !hasAmbientHook &&
         !tracksBvhBuild && !readsBvhState &&
         TryDispatchBindSameFast(
-            self, desktop, state, tableRefreshCtx, descriptors, *activePso, *activeRoot, plan,
+            self, desktop, state, tableRefreshCtx, descriptors, *activePso, *activeRoot, plan, access,
             groupsX, groupsY, groupsZ, rawThreadsX,
             curDesktopEpoch, resolveCtx.registryEpoch, curDirectMirrorEpoch)) {
         if (outMayMutateLiveBatchInputs) {
@@ -1483,21 +1483,12 @@ bool TryRecordTranslatedComputeOptimized(
             }
         }
     }
-    // The ambient hook already orders the title dispatch's writes with its
-    // entry UAV barrier. Otherwise order them here before shadow copy-back.
-    if (!recordedAmbient) {
-        if (needsGlobalUavBarrier || uavBarrierResources.size() > 32u) {
-            D3D12_RESOURCE_BARRIER barrier{};
-            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            desktop->ResourceBarrier(1u, &barrier);
-        } else if (uavBarrierResCount > 0u) {
-            std::array<D3D12_RESOURCE_BARRIER, 32u> barriers{};
-            for (UINT k = 0u; k < uavBarrierResCount; ++k) {
-                barriers[k].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                barriers[k].UAV.pResource = uavBarrierResources[k];
-            }
-            desktop->ResourceBarrier(uavBarrierResCount, barriers.data());
-        }
+    // Ambient work synchronizes the dispatch at entry. Native texture restores
+    // and the remaining internal GPU work require the original barrier order.
+    const bool deferPostDispatchUav = !self->textureStates.HasTrackedResources() &&
+        syncedUavEntries.empty() && smallReadbackIndex == SIZE_MAX && umaRestoreCount == 0u;
+    if (!recordedAmbient && !deferPostDispatchUav) {
+        self->EnqueuePostDispatchUavBarriers(uavBarrierResources, needsGlobalUavBarrier, /*defer=*/false);
     }
     if (access.mayWriteTextureUav) {
         for (const auto& texture : textureViews) {
@@ -1505,6 +1496,9 @@ bool TryRecordTranslatedComputeOptimized(
         }
     }
     self->RestoreTextureStates();
+    if (!recordedAmbient && deferPostDispatchUav) {
+        self->EnqueuePostDispatchUavBarriers(uavBarrierResources, needsGlobalUavBarrier);
+    }
     bool copiedBackToLiveInput = false;
     if (!syncedUavEntries.empty() && descriptors) {
         bool anyDepthBlitClobbered = false;
@@ -1658,8 +1652,7 @@ pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport RecordCompu
     using Rec = pc_compat::scarlett_compute::ComputeCommandRecording;
     auto& resolveCtx = context.resolve;
     auto& tableRefreshCtx = context.refresh;
-    const auto activePso = self->computeRecording.ActivePso();
-    const auto activeRoot = self->computeRecording.ActiveRoot();
+    const auto& activePso = self->computeRecording.ActivePso();
     if (activePso && (activePso->translatedPlan || activePso->translatedRoot)) {
         Rec::DispatchReport report{};
         if (TryRecordTranslatedComputeOptimized(
@@ -1677,6 +1670,7 @@ pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport RecordCompu
         *outMayMutateLiveBatchInputs = true;
     }
     // Native DXIL does not use the PCSH binding ABI.
+    const auto activeRoot = self->computeRecording.ActiveRoot();
     ScopedPhaseTimer subFallback(GetPhaseProfileCounters().computeSubFallbackTicks);
     ScopedFallbackComputeUavShadowSync fallbackShadowSync(
         self, self->descriptors.get());
@@ -2183,9 +2177,6 @@ void ScarlettCommandList::DispatchCommon(
     // A zero group count is a legal no-op, not a missing producer.
     if (threadGroupCountX == 0u || threadGroupCountY == 0u || threadGroupCountZ == 0u) {
         return;
-    }
-    if (self->desktop != nullptr && self->desktop->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
-        self->RestoreTextureStates();
     }
     const void* const curTitlePso = self->computeRecording.ActiveTitlePso();
 

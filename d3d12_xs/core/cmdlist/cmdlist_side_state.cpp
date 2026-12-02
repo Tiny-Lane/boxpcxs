@@ -1553,9 +1553,10 @@ bool IsUploadOrReadbackHeapResource(
 void EnqueueNativeBarrier(
     ScarlettCommandList* self,
     CommandListCoreSideState& side,
-    const D3D12_RESOURCE_BARRIER& barrier) noexcept
+    const D3D12_RESOURCE_BARRIER& barrier,
+    bool notifyIndirectClamp) noexcept
 {
-    if (self) {
+    if (self && notifyIndirectClamp) {
         if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
             self->NotifyIndirectClampBarrierOrWrite(barrier.Transition.pResource);
         } else if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
@@ -1908,6 +1909,58 @@ bool TryQueueBufferCpuReadback(
 }
 
 } // namespace cmdlist_core_detail
+
+namespace {
+
+constexpr UINT kMaxPostDispatchTargetedUavBarriers = 32u;
+
+__declspec(noinline) void RecordPostDispatchUavBarriers(
+    ID3D12GraphicsCommandList& desktop, std::span<ID3D12Resource* const> resources) noexcept
+{
+    D3D12_RESOURCE_BARRIER barriers[kMaxPostDispatchTargetedUavBarriers];
+    for (size_t i = 0u; i < resources.size(); ++i) {
+        barriers[i] = {};
+        barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        barriers[i].UAV.pResource = resources[i];
+    }
+    desktop.ResourceBarrier(static_cast<UINT>(resources.size()), barriers);
+}
+
+} // namespace
+
+void ScarlettCommandList::EnqueuePostDispatchUavBarriers(
+    std::span<ID3D12Resource* const> resources, bool needsGlobal, bool defer) noexcept
+{
+    ID3D12Resource* const global = nullptr;
+    if (needsGlobal || resources.size() > kMaxPostDispatchTargetedUavBarriers) {
+        // The existing global fallback covers the entire dispatch, including unknown UAVs.
+        resources = std::span(&global, 1u);
+    }
+    if (resources.empty()) {
+        return;
+    }
+    // An exposed native list can be used without passing through the wrapper.
+    if (auto* side = (defer && !nativeIdentityPinned) ? GetOrCreateSideState(this) : nullptr) {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        for (auto* resource : resources) {
+            barrier.UAV.pResource = resource;
+            // The dispatch already reports which live clamp inputs it may write.
+            EnqueueNativeBarrier(this, *side, barrier, /*notifyIndirectClamp=*/false);
+        }
+        return;
+    }
+    FlushPendingBarriersIfAny(this);
+    RecordPostDispatchUavBarriers(*desktop.Get(), resources);
+}
+
+void ScarlettCommandList::RestoreTextureStates() noexcept
+{
+    if (desktop && textureStates.HasTrackedResources()) {
+        FlushPendingBarriersIfAny(this);
+        textureStates.Restore(*desktop.Get());
+    }
+}
 
 size_t BeginSmallSlotMemoryReadback(ScarlettCommandList* list, UINT64 titleAddress) noexcept
 try

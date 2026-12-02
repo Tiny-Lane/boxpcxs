@@ -32,6 +32,7 @@ public:
         D3D12_RESOURCE_STATES resting = D3D12_RESOURCE_STATE_COMMON) const noexcept;
     void Restore(ID3D12GraphicsCommandList& list, std::span<ID3D12Resource* const> keep = {}) noexcept;
     void RestoreResource(ID3D12GraphicsCommandList& list, ID3D12Resource* texture) noexcept;
+    [[nodiscard]] bool HasTrackedResources() const noexcept { return !entries_.empty(); }
     [[nodiscard]] bool IsTracked(ID3D12Resource* texture) const noexcept { return entries_.contains(texture); }
     [[nodiscard]] bool HasMixedState(ID3D12Resource* texture) const noexcept;
     [[nodiscard]] UINT64 Epoch() const noexcept { return epoch_; }

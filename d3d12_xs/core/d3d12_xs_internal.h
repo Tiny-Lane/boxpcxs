@@ -1101,10 +1101,10 @@ struct ScarlettCommandList {
     pc_compat::ScarlettCommandStream stream;
     ComPtr<ID3D12GraphicsCommandList> desktop;
     CommandListTextureStates textureStates;
-    void RestoreTextureStates() noexcept
-    {
-        if (desktop) textureStates.Restore(*desktop.Get());
-    }
+    void RestoreTextureStates() noexcept;
+    // The recorder retains the resources for the lifetime of the native recording.
+    void EnqueuePostDispatchUavBarriers(
+        std::span<ID3D12Resource* const> resources, bool needsGlobal, bool defer = true) noexcept;
     // The active native object and its last GPU execution are independent of
     // the logical recording number. Keep at most one alternate native object.
     std::mutex translatedSubmitMutex;

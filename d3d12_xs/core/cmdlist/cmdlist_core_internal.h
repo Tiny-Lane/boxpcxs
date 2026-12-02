@@ -348,7 +348,8 @@ bool IsUploadOrReadbackHeapResource(
 void EnqueueNativeBarrier(
     ScarlettCommandList* self,
     CommandListCoreSideState& side,
-    const D3D12_RESOURCE_BARRIER& barrier) noexcept;
+    const D3D12_RESOURCE_BARRIER& barrier,
+    bool notifyIndirectClamp = true) noexcept;
 
 bool HasClearRestoreCommonTag(ID3D12Resource* resource, CommandListCoreSideState* side) noexcept;
 bool IsBufferResourceCached(ID3D12Resource* resource, CommandListCoreSideState* side) noexcept;

@@ -924,6 +924,7 @@ bool TryDispatchBindSameFast(
     const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry& activePso,
     const pc_compat::scarlett_compute::RootSignatureCatalog::Entry& activeRoot,
     const pc_compat::translated_shader_cache::TranslatedComputePlan& plan,
+    const pc_compat::scarlett_compute::ComputeResourceAccess& access,
     UINT groupsX,
     UINT groupsY,
     UINT groupsZ,
@@ -934,6 +935,7 @@ bool TryDispatchBindSameFast(
 {
     auto& snap = state.bindSame;
     if (!snap.valid ||
+        snap.uavBarrierCount > snap.uavBarrierResources.size() ||
         snap.desktopEpoch != curDesktopEpoch ||
         snap.nonConstEpoch != self->computeRecording.StageNonConstEpoch() ||
         snap.registryEpoch != registryEpoch ||
@@ -952,8 +954,11 @@ bool TryDispatchBindSameFast(
         snap.valid = false;
         return false;
     }
-    std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, 256u> singleTableTokens{};
-    bool hasSingleTableTokens = false;
+    using Token = pc_compat::ScarlettDescriptorBridge::CpuMirrorToken;
+    // HashOptTableTokenPrefix writes the verified slots before UMA refresh reads them.
+    std::array<Token, 256u> singleTableTokens;
+    std::span<const Token> preScannedTokens;
+    const bool refreshTableUma = tableRefreshCtx.resourceRegistry && descriptors;
     for (UINT ti = 0u; ti < snap.viewTableCount; ++ti) {
         const auto& vt = snap.viewTables[ti];
         if (!vt.isDirectVisible) {
@@ -965,18 +970,16 @@ bool TryDispatchBindSameFast(
         }
         uint64_t pLo = 0ull;
         uint64_t pHi = 0ull;
-        const auto captureSpan = (snap.viewTableCount == 1u && vt.umaRefreshCount > 0u)
-            ? std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>(
-                  singleTableTokens.data(), (std::min)(vt.umaRefreshCount, static_cast<UINT>(singleTableTokens.size())))
-            : std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>{};
+        const auto captureSpan = (refreshTableUma && snap.viewTableCount == 1u)
+            ? std::span(singleTableTokens).first((std::min)(
+                  singleTableTokens.size(), size_t{(std::min)(vt.umaRefreshCount, vt.verifyCount)}))
+            : std::span<Token>{};
         if (!HashOptTableTokenPrefix(vt.titleHandle, vt.verifyCount, pLo, pHi, captureSpan) ||
             pLo != vt.prefixDigestLo || pHi != vt.prefixDigestHi) {
             snap.valid = false;
             return false;
         }
-        if (!captureSpan.empty()) {
-            hasSingleTableTokens = true;
-        }
+        preScannedTokens = captureSpan;
         if (vt.hasCbv) {
             uint64_t cLo = 0ull;
             uint64_t cHi = 0ull;
@@ -1019,7 +1022,9 @@ bool TryDispatchBindSameFast(
             }
         }
         if (anyChanged && snap.udCount > 0u) {
+            ScopedPhaseTimer subNativeRec(GetPhaseProfileCounters().computeSubNativeRecTicks);
             desktop->SetComputeRoot32BitConstants(snap.udParamIndex, snap.udCount, snap.udDwords.data(), 0u);
+            subNativeRec.Stop();
             state.lastUdParam = snap.udParamIndex;
             state.lastUdCount = snap.udCount;
             std::memcpy(state.lastUdDwords.data(), snap.udDwords.data(),
@@ -1030,20 +1035,15 @@ bool TryDispatchBindSameFast(
 
     // Enforce the same UMA buffer coherency contract as the regular compute path
     // even when descriptors are unchanged across consecutive dispatches.
-    if (tableRefreshCtx.resourceRegistry && descriptors) {
+    if (refreshTableUma) {
         for (UINT ti = 0u; ti < snap.viewTableCount; ++ti) {
             const auto& vt = snap.viewTables[ti];
             if (vt.umaRefreshCount == 0u) {
                 continue;
             }
-            const auto preScanned = (hasSingleTableTokens && ti == 0u)
-                ? std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>(
-                      singleTableTokens.data(),
-                      (std::min)(vt.umaRefreshCount, static_cast<UINT>(singleTableTokens.size())))
-                : std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>{};
             ScopedPhaseTimer subTblUma(GetPhaseProfileCounters().computeSubTblUmaTicks);
             (void)RefreshTranslatedTableUmaBuffers(
-                tableRefreshCtx, descriptors, vt.titleHandle, vt.umaRefreshCount, preScanned);
+                tableRefreshCtx, descriptors, vt.titleHandle, vt.umaRefreshCount, preScannedTokens);
         }
     }
 
@@ -1055,32 +1055,20 @@ bool TryDispatchBindSameFast(
             snap.boundAliasTwins.data(), static_cast<UINT>(snap.boundAliasTwins.size()),
             snap.uavBarrierResources.data(), snap.uavBarrierCount);
     }
-    desktop->Dispatch(groupsX, groupsY, groupsZ);
-    if (snap.needsGlobalUavBarrier) {
-        D3D12_RESOURCE_BARRIER uavBarrier{};
-        uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        uavBarrier.UAV.pResource = nullptr;
-        desktop->ResourceBarrier(1u, &uavBarrier);
-    } else if (snap.uavBarrierCount > 0u) {
-        std::array<D3D12_RESOURCE_BARRIER, OptComputeListState::kMaxBindSameUavBarriers> uavBarriers{};
-        const UINT safeBarrierCount = (std::min)(
-            snap.uavBarrierCount, static_cast<UINT>(uavBarriers.size()));
-        for (UINT k = 0u; k < safeBarrierCount; ++k) {
-            uavBarriers[k].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            uavBarriers[k].UAV.pResource = snap.uavBarrierResources[k];
-        }
-        desktop->ResourceBarrier(safeBarrierCount, uavBarriers.data());
+    const auto uavs = std::span(snap.uavBarrierResources).first(snap.uavBarrierCount);
+    {
+        ScopedPhaseTimer subNativeRec(GetPhaseProfileCounters().computeSubNativeRecTicks);
+        desktop->Dispatch(groupsX, groupsY, groupsZ);
+        self->EnqueuePostDispatchUavBarriers(uavs, snap.needsGlobalUavBarrier);
     }
-    const auto access = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(plan, plan.cs.psv0);
     // A compute snapshot has one stage and shares its coverage state across
     // both write kinds. Reuse the recorded union with the per-kind write proof.
     const bool unknownBufferWrites = access.HasUnknownBufferWrites(snap.hasUnknownUavWrites, false);
-    TraceIndirectProducer(*self, plan.sourceSha256.data(), snap.uavBarrierResources.data(),
+    TraceIndirectProducer(*self, plan.sourceSha256.data(), uavs.data(),
         access.mayWriteBufferUav ? snap.uavBarrierCount : 0u, nullptr, 0u, unknownBufferWrites, false);
     if (access.mayWriteTextureUav) {
         const bool unknownTextureWrites = access.HasUnknownTextureWrites(snap.hasUnknownUavWrites, false);
-        MarkCrossFormatAliasSourcesAfterCompute(
-            std::span(snap.uavBarrierResources).first(snap.uavBarrierCount), unknownTextureWrites);
+        MarkCrossFormatAliasSourcesAfterCompute(uavs, unknownTextureWrites);
     }
     self->computeRecording.NotifyFastTranslatedDesktopBind();
     pc_compat::scarlett_compute::GetComputeDispatchCounters()

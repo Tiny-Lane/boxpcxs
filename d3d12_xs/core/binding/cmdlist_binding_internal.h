@@ -16,6 +16,10 @@
 #include <span>
 #include <vector>
 
+namespace pc_compat::scarlett_compute {
+struct ComputeResourceAccess;
+}
+
 namespace pc_compat::d3d12_internal::cmdlist_binding_detail {
 
 struct ScopedActiveComputeRefreshList {
@@ -350,6 +354,7 @@ bool TryDispatchBindSameFast(
     const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry& activePso,
     const pc_compat::scarlett_compute::RootSignatureCatalog::Entry& activeRoot,
     const pc_compat::translated_shader_cache::TranslatedComputePlan& plan,
+    const pc_compat::scarlett_compute::ComputeResourceAccess& access,
     UINT groupsX,
     UINT groupsY,
     UINT groupsZ,

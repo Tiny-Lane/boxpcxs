@@ -3,12 +3,14 @@
 // resolution (2D/3D UAV and 2D depth SRV), UMA span coalescing, and shared
 // graphics descriptor-table scan reuse.
 #include "core/binding/cmdlist_binding_internal.h"
+#include "core/cmdlist/cmdlist_core_internal.h"
 #include "core/translated_gfx/translated_gfx_internal.h"
 #include "core/uma/uma_buffer_refresh.h"
 #include "core/uma/uma_buffer_refresh_internal.h"
 #include "memory/scarlett_write_watch_journal.h"
 #include "scarlett_resource_proxy.h"
 #include "scarlett_resource_registry.h"
+#include "translated/compute_resource_access.h"
 #include <array>
 #include <bit>
 #include <cstdio>
@@ -64,6 +66,7 @@ static int TestUmaMemo(XMemVirtualAllocFn allocateXmem = nullptr)
     using namespace pc_compat;
     using namespace pc_compat::d3d12_internal;
     using namespace pc_compat::d3d12_internal::cmdlist_binding_detail;
+    using namespace pc_compat::d3d12_internal::cmdlist_core_detail;
     using Microsoft::WRL::ComPtr;
 
     constexpr SIZE_T kCpuPageBytes = 4096u;
@@ -484,8 +487,9 @@ static int TestUmaMemo(XMemVirtualAllocFn allocateXmem = nullptr)
         return 2;
     }
     ComPtr<ID3D12GraphicsCommandList> cmdListCopy = cmdList;
-    auto fakeList = std::make_unique<ScarlettCommandList>(
-        std::move(cmdListCopy), alloc.Get(), false, nullptr);
+    std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> fakeList(
+        new ScarlettCommandList(std::move(cmdListCopy), alloc.Get(), false, nullptr),
+        &ScarlettCommandList::Release);
     fakeList->recordingGeneration = 1ull;
     fakeList->dynamicTableLeasesGeneration = 1ull;
     auto optState = std::make_unique<OptComputeListState>();
@@ -523,11 +527,26 @@ static int TestUmaMemo(XMemVirtualAllocFn allocateXmem = nullptr)
     snap.viewTables[0].prefixDigestLo = prefixLo;
     snap.viewTables[0].prefixDigestHi = prefixHi;
     snap.viewTables[0].isDirectVisible = true;
+    snap.uavBarrierResources[0] = dstBuf.Get();
+    snap.uavBarrierCount = 1u;
     auto ctxBindSame = makeCtx(1ull);
+    const auto access = scarlett_compute::ClassifyComputeResourceAccess(fakePlan, fakePlan.cs.psv0);
     const bool bindSameHit = TryDispatchBindSameFast(
         fakeList.get(), cmdList.Get(), *optState, ctxBindSame, &bridge,
-        fakePso, fakeRoot, fakePlan, 1u, 1u, 1u, 0u,
+        fakePso, fakeRoot, fakePlan, access, 1u, 1u, 1u, 0u,
         snap.desktopEpoch, snap.registryEpoch, snap.directMirrorEpoch);
+    const auto* const bindSameSide = FindSideState(fakeList.get());
+    if (!bindSameSide || bindSameSide->pendingBarrierCount != 1u ||
+        bindSameSide->pendingBarriers[0].Type != D3D12_RESOURCE_BARRIER_TYPE_UAV ||
+        bindSameSide->pendingBarriers[0].UAV.pResource != dstBuf.Get()) {
+        std::puts("FAIL: UMA-01 BindSame did not queue its targeted UAV barrier");
+        return 1;
+    }
+    PrepareWorkAndMarkDirty(fakeList.get(), kDirtyTransfers);
+    if (bindSameSide->pendingBarrierCount != 0u || bindSameSide->pendingRegistered) {
+        std::puts("FAIL: UMA-01 next work did not flush the BindSame UAV barrier");
+        return 1;
+    }
     uint32_t gpuVal4 = 0u;
     if (!submitAndReadback(std::span(&gpuVal4, 1u))) {
         std::puts("UMA-01 BLOCKED: GPU readback failed (step 5)");
@@ -1099,6 +1118,235 @@ static bool CompileHlslComputeShader(const char* src, const char* name, std::vec
     return true;
 }
 
+static int TestPostDispatchUavBarriers()
+{
+    using namespace pc_compat;
+    using namespace pc_compat::d3d12_internal;
+    using namespace pc_compat::d3d12_internal::cmdlist_core_detail;
+    using Microsoft::WRL::ComPtr;
+    using scarlett_compute::ComputePipelineRegistry;
+    using scarlett_compute::RootSignatureCatalog;
+
+    const HMODULE dll = LoadLibraryW(L"d3d12.dll");
+    const auto createDevice = dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(dll, "D3D12CreateDevice")) : nullptr;
+    const auto serializeRoot = dll ? std::bit_cast<decltype(&D3D12SerializeRootSignature)>(
+        GetProcAddress(dll, "D3D12SerializeRootSignature")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!createDevice || !serializeRoot ||
+        FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
+        std::puts("UAV-01 BLOCKED: native D3D12 device unavailable");
+        return 2;
+    }
+
+    static constexpr char shader[] =
+        "cbuffer Mode : register(b0) { uint phase; };\n"
+        "RWByteAddressBuffer a : register(u0);\n"
+        "RWByteAddressBuffer b : register(u1);\n"
+        "RWByteAddressBuffer c : register(u2);\n"
+        "[numthreads(1,1,1)] void main() {\n"
+        "  uint x = 13, y = 29, z = 47;\n"
+        "  if (phase != 0) { x = b.Load(0) + 3; y = c.Load(0) + 5; z = a.Load(0) + 7; }\n"
+        "  a.Store(0, x); b.Store(0, y); c.Store(0, z);\n"
+        "}\n";
+    std::vector<uint8_t> bytecode;
+    std::array<D3D12_ROOT_PARAMETER, 4u> params{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants.Num32BitValues = 1u;
+    for (UINT i = 1u; i < params.size(); ++i) {
+        params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        params[i].Descriptor.ShaderRegister = i - 1u;
+    }
+    D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+    rootDesc.NumParameters = static_cast<UINT>(params.size());
+    rootDesc.pParameters = params.data();
+    ComPtr<ID3DBlob> rootBlob;
+    auto root = std::make_shared<RootSignatureCatalog::Entry>();
+    auto pso = std::make_shared<ComputePipelineRegistry::Entry>();
+    if (!CompileHlslComputeShader(shader, "post_dispatch_uav_test.hlsl", bytecode) ||
+        FAILED(serializeRoot(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1_0, &rootBlob, nullptr)) ||
+        FAILED(device->CreateRootSignature(0u, rootBlob->GetBufferPointer(), rootBlob->GetBufferSize(),
+                                           IID_PPV_ARGS(&root->root)))) {
+        std::puts("UAV-01 BLOCKED: compute shader or root signature setup failed");
+        return 2;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+    psoDesc.pRootSignature = root->root.Get();
+    psoDesc.CS = {bytecode.data(), bytecode.size()};
+    if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso->pipeline)))) {
+        std::puts("UAV-01 BLOCKED: compute PSO creation failed");
+        return 2;
+    }
+
+    D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1u,
+                                        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    ComPtr<ID3D12DescriptorHeap> viewHeap;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> native;
+    ComPtr<ID3D12GraphicsCommandList> copy;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&viewHeap))) ||
+        FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(),
+                                         nullptr, IID_PPV_ARGS(&native))) ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+        std::puts("UAV-01 BLOCKED: recording setup failed");
+        return 2;
+    }
+
+    const auto createBuffer = [&](D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state,
+                                  D3D12_RESOURCE_FLAGS flags, ComPtr<ID3D12Resource>& out) {
+        D3D12_HEAP_PROPERTIES properties{heap, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, 256u, 1u, 1u, 1u,
+                                 DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
+        return device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc,
+                                                state, nullptr, IID_PPV_ARGS(&out));
+    };
+    std::array<ComPtr<ID3D12Resource>, 3u> buffers;
+    ComPtr<ID3D12Resource> readback;
+    auto registry = ScarlettResourceAddressRegistry::Create();
+    std::array<ScarlettResourceAddressRegistry::Registration, 3u> registrations;
+    std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> list(
+        new ScarlettCommandList(std::move(native), allocator.Get(), false, nullptr),
+        &ScarlettCommandList::Release);
+    const auto* const vtable = GetScarlettCommandListVTable(false, true);
+    if (!list->stream.Initialize(vtable, 64u) ||
+        FAILED(createBuffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_FLAG_NONE, readback))) {
+        std::puts("UAV-01 BLOCKED: stream or readback setup failed");
+        return 2;
+    }
+
+    auto plan = std::make_shared<translated_shader_cache::TranslatedComputePlan>();
+    plan->cs.userDataDwords = 1u;
+    plan->cs.userData.push_back({0u, 0u, translated_shader_cache::kRootKindConstants, 0u, 0u});
+    plan->cs.psv0.parsed = true;
+    plan->cs.psv0.dxilOpsParsed = true;
+    plan->cs.psv0.uavCount = static_cast<UINT>(buffers.size());
+    plan->cs.psv0.hasBufferUavWriteOp = true;
+    root->params.resize(params.size());
+    root->params[0].type = params[0].ParameterType;
+    root->params[0].num32BitValues = 1u;
+    pso->root = root->root;
+    pso->translatedRoot = root->root;
+    pso->translatedPlan = plan;
+    list->resourceRegistry = registry;
+    list->activeDesktopDescriptorHeaps[0] = viewHeap.Get();
+    list->activeDesktopDescriptorHeapCount = 1u;
+    list->computeRecording.BindComputeRootSignature(root->root.Get(), root);
+    list->computeRecording.BindComputePipeline(pso, pso->pipeline.Get());
+    for (UINT i = 0u; i < buffers.size(); ++i) {
+        if (FAILED(createBuffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, buffers[i]))) {
+            std::puts("UAV-01 BLOCKED: UAV buffer creation failed");
+            return 2;
+        }
+        const UINT64 va = buffers[i]->GetGPUVirtualAddress();
+        registrations[i] = registry->Register(va, buffers[i]->GetDesc().Width, buffers[i].Get());
+        if (!registrations[i].Valid()) {
+            std::puts("UAV-01 BLOCKED: UAV registration failed");
+            return 2;
+        }
+        const UINT slot = i + 1u;
+        root->params[slot].type = params[slot].ParameterType;
+        plan->rootDescriptors.push_back({slot, static_cast<uint8_t>(slot), params[slot].ParameterType});
+        list->computeRecording.StageRootUav(slot, va);
+    }
+
+    using DispatchFn = void(STDMETHODCALLTYPE*)(ScarlettCommandList*, UINT, UINT, UINT);
+    const auto dispatch = std::bit_cast<DispatchFn>(vtable[0x70u / sizeof(FARPROC)]);
+    const auto hasTargetedBarriers = [&] {
+        const auto* side = FindSideState(list.get());
+        if (!side || side->pendingBarrierCount != buffers.size()) return false;
+        for (size_t i = 0u; i < buffers.size(); ++i) {
+            const auto& barrier = side->pendingBarriers[i];
+            if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_UAV ||
+                barrier.UAV.pResource != buffers[i].Get()) return false;
+        }
+        return true;
+    };
+    list->computeRecording.StageRoot32BitConstant(0u, 0u, 0u);
+    dispatch(list.get(), 1u, 1u, 1u);
+    if (!hasTargetedBarriers()) {
+        std::puts("FAIL: UAV-01 translated dispatch did not queue all three targeted barriers");
+        return 1;
+    }
+    D3D12_RESOURCE_BARRIER global{};
+    global.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    ScarlettCommandList::ResourceBarrierX(list.get(), 1u, &global);
+    const auto* const side = FindSideState(list.get());
+    if (side->pendingBarrierCount != 1u || side->pendingBarriers[0].Type != D3D12_RESOURCE_BARRIER_TYPE_UAV ||
+        side->pendingBarriers[0].UAV.pResource != nullptr) {
+        std::puts("FAIL: UAV-01 title global barrier did not replace all targeted barriers");
+        return 1;
+    }
+
+    // Both consumers read the previous dispatch's UAV writes. The second
+    // consumer has no title barrier before it, and its barriers reach Close.
+    list->computeRecording.StageRoot32BitConstant(0u, 1u, 0u);
+    for (UINT i = 0u; i < 2u; ++i) {
+        dispatch(list.get(), 1u, 1u, 1u);
+        if (!hasTargetedBarriers()) {
+            std::puts("FAIL: UAV-01 dependent dispatch did not queue its targeted barriers");
+            return 1;
+        }
+    }
+    if (FAILED(ScarlettCommandList::Close(list.get())) ||
+        side->pendingBarrierCount != 0u || side->pendingRegistered) {
+        std::puts("FAIL: UAV-01 Close did not flush the final targeted barriers");
+        return 1;
+    }
+
+    // Submit a separate readback list in the same batch to preserve explicit
+    // UAV states across the native command-list boundary.
+    if (FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(),
+                                         nullptr, IID_PPV_ARGS(&copy)))) {
+        std::puts("UAV-01 BLOCKED: readback command list creation failed");
+        return 2;
+    }
+    for (size_t i = 0u; i < buffers.size(); ++i) {
+        D3D12_RESOURCE_BARRIER transition{};
+        transition.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        transition.Transition = {buffers[i].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        copy->ResourceBarrier(1u, &transition);
+        copy->CopyBufferRegion(readback.Get(), i * sizeof(uint32_t), buffers[i].Get(), 0u, sizeof(uint32_t));
+    }
+    const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!event || FAILED(copy->Close())) {
+        if (event) CloseHandle(event);
+        std::puts("UAV-01 BLOCKED: readback submission setup failed");
+        return 2;
+    }
+    ID3D12CommandList* const lists[] = {list->desktop.Get(), copy.Get()};
+    queue->ExecuteCommandLists(static_cast<UINT>(std::size(lists)), lists);
+    const bool complete = SUCCEEDED(queue->Signal(fence.Get(), 1u)) &&
+        SUCCEEDED(fence->SetEventOnCompletion(1u, event)) && WaitForSingleObject(event, 10000u) == WAIT_OBJECT_0;
+    CloseHandle(event);
+    std::array<uint32_t, 3u> actual{};
+    const D3D12_RANGE readRange{0u, actual.size() * sizeof(actual[0])};
+    void* mapped = nullptr;
+    if (!complete || FAILED(device->GetDeviceRemovedReason()) ||
+        FAILED(readback->Map(0u, &readRange, &mapped))) {
+        std::puts("UAV-01 BLOCKED: GPU readback failed");
+        return 2;
+    }
+    std::memcpy(actual.data(), mapped, readRange.End);
+    const D3D12_RANGE noWrite{};
+    readback->Unmap(0u, &noWrite);
+    std::printf("UAV-01: targeted=3 titleGlobal=1 closePending=0 GPU readback=(%u %u %u)\n",
+                actual[0], actual[1], actual[2]);
+    if (actual != std::array<uint32_t, 3u>{55u, 25u, 39u}) {
+        std::puts("FAIL: UAV-01 dependent dispatch readback mismatch");
+        return 1;
+    }
+    std::puts("PASS: UAV-01 title barrier coalescing, work/Close flush, and dependent GPU UAV writes");
+    return 0;
+}
+
 // Regression for DEMO-UMA-01 / Publish lazy token signature bug:
 // After lastSyncedTokenSigPtr_ is initialized on a mirrored shader-visible heap,
 // writing or copying lazy SRV/UAV views into direct-visible slots must leave their
@@ -1475,12 +1723,13 @@ int main()
     const int ambient = TestAmbientViews();
     const int uma03 = TestUmaSpanCoalescing();
     const int desc02 = TestGfxSharedTableScan();
+    const int uav01 = TestPostDispatchUavBarriers();
     const int lazyVis = TestLazyDirectVisibleMaterialization();
-    if (uma != 0 || xmemUma != 0 || ambient != 0 || uma03 != 0 || desc02 != 0 || lazyVis != 0) {
-        std::printf("FAIL: binding/UMA coherency (UMA-01=%d XMEM-UMA=%d AMB-01=%d UMA-03=%d DESC-02=%d LAZY-VIS=%d)\n",
-            uma, xmemUma, ambient, uma03, desc02, lazyVis);
+    if (uma != 0 || xmemUma != 0 || ambient != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0) {
+        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d AMB-01=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d)\n",
+            uma, xmemUma, ambient, uma03, desc02, uav01, lazyVis);
         return 1;
     }
-    std::puts("PASS: binding/UMA coherency, ambient subresource views, span coalescing, and shared graphics scan regressions");
+    std::puts("PASS: binding/UMA coherency, ambient views, span coalescing, graphics scans, and post-dispatch UAV barriers");
     return 0;
 }
