@@ -148,7 +148,6 @@ public:
         UINT BatchJobTableUsedBytes() const noexcept { return batchJobTableCursorBytes_; }
         UINT CapacityBytes() const noexcept { return capacityBytes_; }
         UINT UsedBytes() const noexcept { return cursorBytes_; }
-        D3D12_RESOURCE_STATES ArgumentState() const noexcept { return argumentState_; }
         bool IsValid() const noexcept { return arguments_ != nullptr && budget_ != nullptr; }
         UINT64 RecordingGeneration() const noexcept { return recordingGeneration_; }
         UINT64 RetainedGeneration() const noexcept { return retainedGeneration_; }

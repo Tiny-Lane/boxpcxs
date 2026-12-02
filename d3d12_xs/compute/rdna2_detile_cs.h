@@ -262,7 +262,6 @@ public:
     Rdna2DetilePsoWarmup& operator=(const Rdna2DetilePsoWarmup&) = delete;
 
     HRESULT Start(ID3D12Device* device) noexcept;
-    bool IsComplete() const noexcept;
     HRESULT Wait() noexcept;
     void Shutdown() noexcept;
 
@@ -272,7 +271,6 @@ private:
     std::mutex stateMutex_;
     std::condition_variable stateCv_;
     std::atomic<bool> started_{false};
-    std::atomic<bool> complete_{false};
     bool done_ = false;
     HRESULT status_ = E_PENDING;
     ID3D12Device* targetDevice_ = nullptr;

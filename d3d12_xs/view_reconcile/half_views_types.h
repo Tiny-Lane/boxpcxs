@@ -27,11 +27,6 @@ struct HalfViewPlace {
         return dwordOffset / 8u;
     }
 
-    [[nodiscard]] constexpr uint64_t ByteOffset() const noexcept
-    {
-        return static_cast<uint64_t>(dwordOffset) * 4ull;
-    }
-
     [[nodiscard]] constexpr bool operator==(const HalfViewPlace& other) const noexcept = default;
 
     [[nodiscard]] constexpr bool operator<(const HalfViewPlace& other) const noexcept

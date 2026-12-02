@@ -77,9 +77,6 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
     std::shared_ptr<pc_compat::ScarlettTranslatedPageDirectory>
     EnsureTranslatedPageDirectory(ScarlettDevice* self) noexcept;
 
-    std::shared_ptr<pc_compat::ScarlettTranslatedPageDirectory>
-    GetTranslatedPageDirectory() noexcept;
-
     bool IsTranslatedSlotMemoryReadyForPsoGate(ScarlettDevice* self) noexcept;
 
     bool QueryDepthBoundsTestSupportedCached(ID3D12Device* desktop) noexcept;

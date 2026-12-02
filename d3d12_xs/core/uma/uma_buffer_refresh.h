@@ -83,11 +83,6 @@ struct UmaBufferRefreshResult {
     UINT32 dirtySliceCount = 0u;
     bool recordedGpuCopy = false;
 
-    [[nodiscard]] bool Succeeded() const noexcept
-    {
-        return status != UmaBufferRefreshStatus::Error;
-    }
-
     [[nodiscard]] bool DidSync() const noexcept
     {
         return status == UmaBufferRefreshStatus::SyncedUploadHeap ||

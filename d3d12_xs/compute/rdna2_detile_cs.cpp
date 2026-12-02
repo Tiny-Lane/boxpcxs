@@ -2894,7 +2894,6 @@ HRESULT Rdna2DetilePsoWarmup::Start(ID3D12Device* device) noexcept
             std::lock_guard<std::mutex> stateLock(stateMutex_);
             status_ = E_OUTOFMEMORY;
             done_ = true;
-            complete_.store(true, std::memory_order_release);
         }
         stateCv_.notify_all();
         return E_OUTOFMEMORY;
@@ -2909,7 +2908,6 @@ HRESULT Rdna2DetilePsoWarmup::Start(ID3D12Device* device) noexcept
             }
             status_ = hr;
             done_ = true;
-            complete_.store(true, std::memory_order_release);
         }
         stateCv_.notify_all();
         return hr;
@@ -2925,7 +2923,6 @@ HRESULT Rdna2DetilePsoWarmup::Start(ID3D12Device* device) noexcept
                 }
                 status_ = hr;
                 done_ = true;
-                complete_.store(true, std::memory_order_release);
             }
             stateCv_.notify_all();
         });
@@ -2937,17 +2934,11 @@ HRESULT Rdna2DetilePsoWarmup::Start(ID3D12Device* device) noexcept
             std::lock_guard<std::mutex> stateLock(stateMutex_);
             status_ = E_OUTOFMEMORY;
             done_ = true;
-            complete_.store(true, std::memory_order_release);
         }
         stateCv_.notify_all();
         return E_OUTOFMEMORY;
     }
     return S_OK;
-}
-
-bool Rdna2DetilePsoWarmup::IsComplete() const noexcept
-{
-    return complete_.load(std::memory_order_acquire);
 }
 
 HRESULT Rdna2DetilePsoWarmup::Wait() noexcept
@@ -3014,7 +3005,6 @@ void Rdna2DetilePsoWarmup::Shutdown() noexcept
         std::lock_guard<std::mutex> stateLock(stateMutex_);
         droppedEntry = std::move(entry_);
         started_.store(false, std::memory_order_release);
-        complete_.store(false, std::memory_order_release);
         done_ = false;
         status_ = E_PENDING;
         targetDevice_ = nullptr;

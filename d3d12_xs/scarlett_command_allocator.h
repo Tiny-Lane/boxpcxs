@@ -371,14 +371,6 @@ public:
         ReleaseSRWLockExclusive(&registrationLock_);
     }
 
-    [[nodiscard]] ScarlettCommandPageRegistration PageRegistration() const noexcept
-    {
-        AcquireSRWLockShared(&registrationLock_);
-        const auto registration = registration_;
-        ReleaseSRWLockShared(&registrationLock_);
-        return registration;
-    }
-
     void NoteCommandListType(D3D12_COMMAND_LIST_TYPE type) noexcept
     {
         if (!hasType_.load(std::memory_order_acquire)) {
@@ -427,11 +419,6 @@ public:
         }
         ReleaseSRWLockExclusive(&deferredOpenLock_);
         return ok;
-    }
-
-    [[nodiscard]] std::uint32_t ResetCount() const noexcept
-    {
-        return resetCount_.load(std::memory_order_relaxed);
     }
 
 private:

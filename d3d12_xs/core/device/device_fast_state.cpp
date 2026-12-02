@@ -434,13 +434,6 @@ DeviceFastState::EnsureTranslatedPageDirectory(ScarlettDevice* self) noexcept
     return translatedPageDirectory;
 }
 
-std::shared_ptr<pc_compat::ScarlettTranslatedPageDirectory>
-DeviceFastState::GetTranslatedPageDirectory() noexcept
-{
-    std::lock_guard<std::mutex> lock(translatedPageDirectoryMutex);
-    return translatedPageDirectory;
-}
-
 bool DeviceFastState::IsTranslatedSlotMemoryReadyForPsoGate(ScarlettDevice* self) noexcept
 {
     auto dir = EnsureTranslatedPageDirectory(self);

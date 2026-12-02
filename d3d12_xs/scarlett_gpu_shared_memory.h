@@ -138,7 +138,6 @@ public:
         }
         if (cpuFallback_) {
             *reinterpret_cast<volatile UINT32*>(resolvedCpuAddress) = value;
-            cpuFallbackWriteCount_.fetch_add(1, std::memory_order_relaxed);
             return S_OK;
         }
 
@@ -163,7 +162,6 @@ public:
         }
         if (cpuFallback_) {
             *reinterpret_cast<volatile UINT64*>(resolvedCpuAddress) = value;
-            cpuFallbackWriteCount_.fetch_add(1, std::memory_order_relaxed);
             return S_OK;
         }
 
@@ -198,10 +196,6 @@ public:
     }
 
     [[nodiscard]] bool IsCpuFallback() const noexcept { return cpuFallback_; }
-    [[nodiscard]] UINT64 CpuFallbackWriteCount() const noexcept
-    {
-        return cpuFallbackWriteCount_.load(std::memory_order_relaxed);
-    }
 
 private:
     static bool IsWritableProtection(DWORD protect) noexcept
@@ -327,7 +321,6 @@ private:
     std::uintptr_t cpuBase_ = 0;
     SIZE_T regionBytes_ = 0;
     bool cpuFallback_ = false;
-    mutable std::atomic<UINT64> cpuFallbackWriteCount_{0};
 };
 
 // ---------------------------------------------------------------------------
@@ -368,11 +361,6 @@ struct ScarlettInPlaceHeapCapabilities {
     HRESULT lastAddress1Hr = E_NOTIMPL;
     HRESULT lastAddress0Hr = E_NOTIMPL;
     HRESULT lastFileMappingHr = E_NOTIMPL;
-
-    [[nodiscard]] bool AnySupported() const noexcept
-    {
-        return supportsOpenFromAddress1 || supportsOpenFromAddress || supportsOpenFromFileMapping;
-    }
 
     [[nodiscard]] bool SupportsAddressZeroCopy() const noexcept
     {
@@ -1008,9 +996,8 @@ public:
         }
 
         return FinalizeOpen(
-            device, std::move(heap), std::move(buffer), heapDesc, source,
-            heapIsWc, hasUav,
-            alignedBytes, requestedBytes, static_cast<SIZE_T>(rawBegin - alignedBegin), nullptr);
+            device, std::move(heap), std::move(buffer), source,
+            alignedBytes, static_cast<SIZE_T>(rawBegin - alignedBegin), nullptr);
     }
 
     HRESULT OpenFromFileMapping(
@@ -1123,12 +1110,10 @@ public:
             static_cast<void>(buffer->SetName(options.debugName));
         }
 
-        const SIZE_T effectiveRequested = (requestedBytes > 0u) ? requestedBytes : heapSize;
         return FinalizeOpen(
-            device, std::move(heap), std::move(buffer), heapDesc,
+            device, std::move(heap), std::move(buffer),
             ScarlettInPlaceHeapSource::FileMapping,
-            heapIsWc, hasUav,
-            heapSize, effectiveRequested, 0u, retainedHandle);
+            heapSize, 0u, retainedHandle);
     }
 
     // Releases the placed resource, in-place heap, and retained file-mapping handle.
@@ -1144,14 +1129,9 @@ public:
             CloseHandle(ownedMappingHandle_);
             ownedMappingHandle_ = nullptr;
         }
-        heapDesc_ = {};
         source_ = ScarlettInPlaceHeapSource::None;
-        baseGpuVa_ = 0ull;
         heapSizeBytes_ = 0u;
-        requestedBytes_ = 0u;
         byteOffsetInHeap_ = 0u;
-        isWriteCombined_ = false;
-        hasUav_ = false;
 
         if (wasOpen) {
             ScarlettInPlaceHeapTelemetry::Instance().RecordDestroyed(releasedBytes);
@@ -1163,17 +1143,8 @@ public:
     [[nodiscard]] ScarlettInPlaceHeapSource Source() const noexcept { return source_; }
     [[nodiscard]] ID3D12Heap* Heap() const noexcept { return heap_.Get(); }
     [[nodiscard]] ID3D12Resource* Resource() const noexcept { return buffer_.Get(); }
-    [[nodiscard]] D3D12_GPU_VIRTUAL_ADDRESS BaseGpuVirtualAddress() const noexcept { return baseGpuVa_; }
-    [[nodiscard]] D3D12_GPU_VIRTUAL_ADDRESS GpuVirtualAddress() const noexcept
-    {
-        return (baseGpuVa_ != 0ull) ? (baseGpuVa_ + static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(byteOffsetInHeap_)) : 0ull;
-    }
     [[nodiscard]] SIZE_T HeapSizeBytes() const noexcept { return heapSizeBytes_; }
-    [[nodiscard]] SIZE_T RequestedSizeBytes() const noexcept { return requestedBytes_; }
     [[nodiscard]] SIZE_T ByteOffsetInHeap() const noexcept { return byteOffsetInHeap_; }
-    [[nodiscard]] bool HasUav() const noexcept { return hasUav_; }
-    [[nodiscard]] D3D12_HEAP_DESC HeapDesc() const noexcept { return heapDesc_; }
-    [[nodiscard]] bool IsWriteCombined() const noexcept { return isWriteCombined_; }
 
     [[nodiscard]] std::array<IUnknown*, 2> SubmissionObjects() const noexcept
     {
@@ -1185,12 +1156,8 @@ private:
         ID3D12Device* device,
         Microsoft::WRL::ComPtr<ID3D12Heap> heap,
         Microsoft::WRL::ComPtr<ID3D12Resource> buffer,
-        const D3D12_HEAP_DESC& heapDesc,
         ScarlettInPlaceHeapSource source,
-        bool isWriteCombined,
-        bool hasUav,
         SIZE_T heapSizeBytes,
-        SIZE_T requestedBytes,
         SIZE_T byteOffsetInHeap,
         HANDLE ownedMappingHandle) noexcept
     {
@@ -1207,14 +1174,9 @@ private:
         deviceIdentity_.Swap(identity);
         heap_.Swap(heap);
         buffer_.Swap(buffer);
-        heapDesc_ = heapDesc;
         source_ = source;
-        baseGpuVa_ = buffer_->GetGPUVirtualAddress();
         heapSizeBytes_ = heapSizeBytes;
-        requestedBytes_ = requestedBytes;
         byteOffsetInHeap_ = byteOffsetInHeap;
-        isWriteCombined_ = isWriteCombined;
-        hasUav_ = hasUav;
         ownedMappingHandle_ = ownedMappingHandle;
         ScarlettInPlaceHeapTelemetry::Instance().RecordCreated(
             static_cast<uint64_t>(heapSizeBytes_), source_);
@@ -1225,14 +1187,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Heap> heap_;
     Microsoft::WRL::ComPtr<ID3D12Resource> buffer_;
     HANDLE ownedMappingHandle_ = nullptr;
-    D3D12_HEAP_DESC heapDesc_{};
     ScarlettInPlaceHeapSource source_ = ScarlettInPlaceHeapSource::None;
-    D3D12_GPU_VIRTUAL_ADDRESS baseGpuVa_ = 0ull;
     SIZE_T heapSizeBytes_ = 0u;
-    SIZE_T requestedBytes_ = 0u;
     SIZE_T byteOffsetInHeap_ = 0u;
-    bool isWriteCombined_ = false;
-    bool hasUav_ = false;
 };
 
 }  // namespace pc_compat
