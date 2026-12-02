@@ -3059,7 +3059,6 @@ private:
     mutable std::atomic<bool> pendingRawVaHasEntries_{false};
     void ResetPendingRawVaRegionsLocked(uint64_t newEpoch) const noexcept;
     bool HasPendingRawInVaRangeLocked(UINT64 baseVa, UINT64 sizeBytes) const noexcept;
-    bool HasPendingRawInVaRange(UINT64 baseVa, UINT64 sizeBytes) const noexcept;
     void BumpPendingRawInvalidationEpoch() const noexcept;
     void TrackPendingRawVaAddress(UINT64 va, uint64_t epoch) const noexcept;
     void TrackConcretePendingRawVa(const PendingRawWriteRequest& request, uint64_t epoch) const noexcept;

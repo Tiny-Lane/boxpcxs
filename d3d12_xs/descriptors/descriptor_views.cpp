@@ -904,23 +904,6 @@ bool ScarlettDescriptorBridge::HasPendingRawInVaRangeLocked(
     return false;
 }
 
-bool ScarlettDescriptorBridge::HasPendingRawInVaRange(
-    UINT64 baseVa, UINT64 sizeBytes) const noexcept
-{
-    if (baseVa == 0ull || !pendingRawVaHasEntries_.load(std::memory_order_acquire)) {
-        return false;
-    }
-    const UINT64 aliasVa = TranslateScarlettUmaAlias(baseVa);
-    std::lock_guard lock(pendingRawVaMutex_);
-    const uint64_t curEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
-    if (pendingRawVaEpoch_ != curEpoch) {
-        ResetPendingRawVaRegionsLocked(curEpoch);
-        return false;
-    }
-    return HasPendingRawInVaRangeLocked(baseVa, sizeBytes) ||
-        (aliasVa != baseVa && HasPendingRawInVaRangeLocked(aliasVa, sizeBytes));
-}
-
 void ScarlettDescriptorBridge::BumpPendingRawInvalidationEpoch() const noexcept
 {
     std::lock_guard lock(pendingRawVaMutex_);

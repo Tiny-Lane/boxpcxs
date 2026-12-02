@@ -293,16 +293,6 @@ public:
         }
     }
 
-    static HRESULT DecodeArgument(void* context, const void* resourceInfo, const void* viewInfo,
-                                  ScarlettDescriptorBridge::NativeSrv& out) noexcept
-    {
-        out = {};
-        if (!context) {
-            return E_NOTIMPL;
-        }
-        return static_cast<ScarlettSrvBackingResolver*>(context)->Decode(resourceInfo, viewInfo, out);
-    }
-
     HRESULT Decode(const void* resourceInfo, const void* viewInfo,
                    ScarlettDescriptorBridge::NativeSrv& out) noexcept;
 
