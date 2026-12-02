@@ -1734,22 +1734,22 @@ void ScarlettDescriptorBridge::WriteRawTwinCbvToHandles(const Heap& heap,
                               D3D12_CPU_DESCRIPTOR_HANDLE dstRawStaging,
                               D3D12_CPU_DESCRIPTOR_HANDLE dstRawVis) const noexcept
 {
+    static_cast<void>(heap);
     if (dstRawStaging.ptr == 0u && dstRawVis.ptr == 0u) {
         return;
     }
-    if (desc != nullptr && desc->BufferLocation != 0ull) {
-        if (dstRawStaging.ptr != 0u) {
-            device_->CreateConstantBufferView(desc, dstRawStaging);
-            if (dstRawVis.ptr != 0u) {
-                device_->CopyDescriptorsSimple(
-                    1u, dstRawVis, dstRawStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            }
-        } else {
-            device_->CreateConstantBufferView(desc, dstRawVis);
+    // Raw-twin CBV slots are read as DXIL CONSTANT (kind 13) when stride == 0,
+    // so null CBVs must write a native NULL CBV rather than a NULL raw buffer SRV.
+    const D3D12_CONSTANT_BUFFER_VIEW_DESC* const effectiveDesc =
+        (desc != nullptr && desc->BufferLocation != 0ull) ? desc : nullptr;
+    if (dstRawStaging.ptr != 0u) {
+        device_->CreateConstantBufferView(effectiveDesc, dstRawStaging);
+        if (dstRawVis.ptr != 0u) {
+            device_->CopyDescriptorsSimple(
+                1u, dstRawVis, dstRawStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
     } else {
-        CopyNullRawTwinToHandle(heap, dstRawStaging);
-        CopyNullRawTwinToHandle(heap, dstRawVis);
+        device_->CreateConstantBufferView(effectiveDesc, dstRawVis);
     }
 }
 
@@ -2623,6 +2623,11 @@ bool ScarlettDescriptorBridge::Copy(const Span& dest, const Span& source)
             : nullptr;
         if (!Publish(dest, nullptr, 0u, nullptr, nullptr, nullptr, false, rawSrc)) {
             return false;
+        }
+    }
+    if (dest.heap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+        for (UINT i = 0u; i < dest.count; ++i) {
+            dest.heap->InvalidateWriteMemo(dest.index + i);
         }
     }
     CopyHeapMetadata(dest, source);

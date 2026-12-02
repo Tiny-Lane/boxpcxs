@@ -464,6 +464,7 @@ HRESULT ScarlettDescriptorBridge::WriteConstantBufferViewImpl(const D3D12_CONSTA
     }
     ClearPendingRawSlot(*span.heap, span.index);
     span.heap->ClearSlotViewMetadata(span.index);
+    span.heap->InvalidateWriteMemo(span.index);
     const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = span.heap->CpuAt(span.index);
     device_->CreateConstantBufferView(desc, nativeSlot);
     if (span.heap->HasRawTwinStaging()) {

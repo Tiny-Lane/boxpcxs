@@ -591,6 +591,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             matchedHeap->SetEncodedStride(slot, 0u);
             matchedHeap->initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
             matchedHeap->StoreLastSyncedTokenSig(slot, sig);
+            matchedHeap->InvalidateWriteMemo(slot);
             cpuMirrorStats_.cbvMirrored.fetch_add(1ull, std::memory_order_relaxed);
         }
         displacedView.reset();
@@ -685,6 +686,19 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         flushCopyRun();
                         copyRunStartRel = rIdx;
                         copyRunLen = 1u;
+                    }
+                };
+                const auto writeNullDynamicSlot = [&](UINT relSlot,
+                                                      D3D12_CPU_DESCRIPTOR_HANDLE dstVisHandle) noexcept {
+                    // DynamicTableLease::~DynamicTableLease skips NULL-scrubbing freed slices,
+                    // so failed/uninitialized slots must explicitly overwrite recycled pool slots.
+                    if (matchedHeap->nullDescriptor_.ptr != 0u) {
+                        device_->CopyDescriptorsSimple(
+                            1u, dstVisHandle, matchedHeap->nullDescriptor_,
+                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    }
+                    if (matchedHeap->HasRawTwinSlot(dynBase + relSlot)) {
+                        CopyNullRawTwinToHandle(*matchedHeap, matchedHeap->RawTwinVisibleCpuAt(dynBase + relSlot));
                     }
                 };
                 for (UINT i = 0u; i < chunkLen; ++i) {
@@ -835,6 +849,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     if (completeSrvSnapshot) {
                                         *completeSrvSnapshot = false;
                                     }
+                                    writeNullDynamicSlot(relIdx, dstVis);
                                     cpuMirrorStats_.nullSlots.fetch_add(1ull, std::memory_order_relaxed);
                                 }
                             }
@@ -942,6 +957,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         }
                     } else {
                         flushCopyRun();
+                        writeNullDynamicSlot(relIdx, dstVis);
                         cpuMirrorStats_.nullSlots.fetch_add(1ull, std::memory_order_relaxed);
                     }
                 }
