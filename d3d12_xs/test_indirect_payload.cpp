@@ -203,14 +203,14 @@ int main()
     draw.options.dstArgsOffsetBytes = rejectedIndexedOffset;
     CHECK(SUCCEEDED(pass.Record(list.Get(), scratch, drawSource.Get(), nullptr, draw.options)));
 
-    // Exercise the budget independently of the small valid payloads above.
+    // Exercise independent conversion across the former per-list quota.
     // Only convert parameters here; never actually launch the huge work.
     constexpr UINT guardInput[]{
         1u << 22, UINT_MAX, 5u, 9u,  // instance count clamps to 16: cost 2^26
         1u << 23, 1u, 7u, 11u,      // invalid vertex count, with valid start fields
         65536u, 1u, 1u, 0u,         // invalid mesh axis
         1024u, 1024u, 1u, 0u,        // compute cost 2^26
-        3u, 1u, 4u, 5u,             // rejected once recording budget is full
+        3u, 1u, 4u, 5u,             // remains valid after the former recording quota
     };
     ComPtr<ID3D12Resource> guardUpload;
     CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
@@ -996,13 +996,13 @@ int main()
     const UINT expectedRejectedIndexed[]{0u, 0u, 13u, 0xfffffffbu, 9u, 0x43210000u};
     CHECK(std::memcmp(words + rejectedIndexedOffset / 4u, expectedRejectedIndexed, sizeof(expectedRejectedIndexed)) == 0);
     const UINT expectedGuard[]{1u << 22, 16u, 5u, 9u, 0u, 0u, 7u, 11u, 0u, 0u, 0u, 0u};
-    const UINT expectedGrown[]{1024u, 1024u, 1u, 0u, 0u, 0u, 4u, 5u};
+    const UINT expectedGrown[]{1024u, 1024u, 1u, 0u, 3u, 1u, 4u, 5u};
     const UINT expectedReset[]{3u, 1u, 4u, 5u};
     CHECK(std::memcmp(words + 512u / 4u, expectedGuard, sizeof(expectedGuard)) == 0);
     CHECK(std::memcmp(words + 560u / 4u, expectedGrown, sizeof(expectedGrown)) == 0);
-    CHECK(words[592u / 4u] == (1u << 27) && words[596u / 4u] == 4u);
+    CHECK(words[592u / 4u] == (1u << 27) + 3u && words[596u / 4u] == 3u);
     {
-        // The opt-in path must observe the same saturation and rejected work.
+        // The opt-in probe must report the same diagnostic counters.
         void* probeData = nullptr;
         const D3D12_RANGE probeRead{0u, ScarlettIndirectClampPass::kBudgetBytes};
         CHECK(SUCCEEDED(budgetProbe->Map(0u, &probeRead, &probeData)) && probeData);
@@ -1037,31 +1037,25 @@ int main()
         CHECK(words[(start + sizeof(meshInput) + 4u) / 4u] == 1u);
     }
     for (const UINT start : {aggregateSingleAt, aggregateBatchAt}) {
-        UINT admittedLarge = 0u;
         const UINT zeros[4]{};
         for (UINT i = 0; i < aggregateRecords; ++i) {
             const UINT* actual = words + start / 4u + i * 4u;
             const UINT* expected = aggregateInput.data() + i * 4u;
             if (i >= aggregateActive) {
                 CHECK(std::memcmp(actual, zeros, sizeof(zeros)) == 0);
-                continue;
-            }
-            CHECK(actual[2] == expected[2] && actual[3] == expected[3]);
-            const bool suppressed = actual[0] == 0u && actual[1] == 0u;
-            if (i == 1u) {
-                CHECK(suppressed);
-            } else if (i == aggregateActive - 1u) {
+            } else if (i == 1u) {
+                // Existing individual record validation, not cumulative admission.
+                CHECK(actual[0] == 0u && actual[1] == 0u);
+                CHECK(actual[2] == expected[2] && actual[3] == expected[3]);
+            } else {
+                // Every individually valid record must survive regardless of
+                // previous group, batch round or recording work count.
                 CHECK(std::memcmp(actual, expected, sizeof(zeros)) == 0);
-            } else if (!suppressed) {
-                CHECK(std::memcmp(actual, expected, sizeof(zeros)) == 0);
-                ++admittedLarge;
             }
         }
-        // Cross-group admission order is unspecified; the sum is exact.
-        CHECK(admittedLarge == 32u);
         CHECK(words[(start + aggregateBytes) / 4u] == aggregateActive);
-        CHECK(words[(start + aggregateSpan) / 4u] == 32u * aggregateCost + 3u);
-        CHECK(words[(start + aggregateSpan + 4u) / 4u] == aggregateActive - 33u);
+        CHECK(words[(start + aggregateSpan) / 4u] == (aggregateActive - 2u) * aggregateCost + 3u);
+        CHECK(words[(start + aggregateSpan + 4u) / 4u] == 1u);
     }
 
     // Verify Regression 1: heterogeneous multi-record batching + inline reset.
@@ -1159,8 +1153,8 @@ int main()
 
     readback->Unmap(0, &noRead);
     std::puts("PASS: console mesh record layouts, single/batch parity and wide-X fallback");
-    std::puts("PASS: grouped GPU admission across standalone groups and batch rounds; exact counted tail and saturation");
-    std::puts("PASS: per-record and cumulative GPU budget, scratch growth and recording reset");
+    std::puts("PASS: all valid GPU indirect records preserved beyond former quota, standalone and batch; exact counted tail");
+    std::puts("PASS: independent record conversion and diagnostic counters across scratch growth and reset");
     std::puts("PASS: 12 Graphics Indirect records, intervening GPU producer and signed indexed base vertex");
     std::puts("PASS: GPU-written indirect payloads, large group counts, counted chunks and DispatchX flags");
     std::puts("PASS: multi-record heterogeneous batching, tail reclamation, hazard split, counted tail and wide-X live-batch parity");

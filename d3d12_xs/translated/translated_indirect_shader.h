@@ -3,8 +3,8 @@
 namespace pc_compat {
 
 // Both entry points use the same Xbox-to-D3D12 record conversion. The batch
-// job table is populated before submission. Both paths charge a bounded
-// per-recording GPU work counter; the title's source buffers stay untouched.
+// job table is populated before submission. Work counters are diagnostic only;
+// previously converted records never affect later record admission.
 inline constexpr char kIndirectConversionHlsl[] = R"hlsl(
 struct Job
 {
@@ -37,11 +37,10 @@ static const uint kMaxMeshGroups = 65535u;
 static const uint kMaxDraw = 1u << 23;
 static const uint kMaxVertexInstances = 1u << 26;
 static const uint kMaxComputeGroups = 1u << 20;
-static const uint kListBudget = 1u << 27;
 static const uint kResetBudget = 1u << 31;
 
 RWByteAddressBuffer g_dstArgs : register(u0);
-// DWORD 0: accepted cost; DWORD 1: rejected/clamped records.
+// DWORD 0: converted cost (modulo 2^32); DWORD 1: individually clamped records.
 RWByteAddressBuffer g_budget : register(u1);
 
 #ifdef INDIRECT_BATCH
@@ -50,80 +49,32 @@ RWByteAddressBuffer g_budget : register(u1);
 #define INDIRECT_GROUP_SIZE 64
 #endif
 
-// Cost never exceeds 2^26, leaving a bit for the original clamp diagnostic.
-// All lanes, including inactive count-buffer records and tail lanes, must
-// reach the barriers. Only lane zero touches the global budget.
+// Keep the existing probe layout, but never use the counters to decide
+// whether a record executes. A command list may contain arbitrary numbers
+// of independently valid title records.
 static const uint kLimitedBit = 1u << 31;
 groupshared uint gs_cost[INDIRECT_GROUP_SIZE];
-groupshared uint gs_admitted[INDIRECT_GROUP_SIZE];
-groupshared uint gs_allFit;
 
-bool ChargeGroup(uint lane, uint validLanes, uint cost, bool limited)
+void NoteGroupWork(uint lane, uint validLanes, uint cost, bool limited)
 {
     gs_cost[lane] = cost | (limited ? kLimitedBit : 0u);
     GroupMemoryBarrierWithGroupSync();
-
     if (lane == 0u) {
         uint total = 0u;
-        uint originalLimited = 0u;
-        // Saturate before overflow; a group may request many times the budget.
+        uint limitedCount = 0u;
         for (uint i = 0u; i < validLanes; ++i) {
             uint packed = gs_cost[i];
-            total = min(kListBudget + 1u, total + (packed & ~kLimitedBit));
-            originalLimited += (packed & kLimitedBit) != 0u ? 1u : 0u;
+            total += packed & ~kLimitedBit;
+            limitedCount += (packed & kLimitedBit) != 0u ? 1u : 0u;
         }
-        uint limitedCount = originalLimited;
-        gs_allFit = 1u;
-        if (total != 0u) {
-            uint old;
-            g_budget.InterlockedOr(0u, 0u, old);
-            [allow_uav_condition]
-            while (true) {
-                uint next = old;
-                limitedCount = originalLimited;
-                if (total <= kListBudget - old) {
-                    // Common case: one CAS admits every lane.
-                    next += total;
-                    gs_allFit = 1u;
-                } else {
-                    gs_allFit = 0u;
-                    // Preserve whole-record admission. A record that does
-                    // not fit leaves the remainder for smaller later records.
-                    for (uint j = 0u; j < validLanes; ++j) {
-                        uint packed = gs_cost[j];
-                        uint c = packed & ~kLimitedBit;
-                        bool fits = c <= kListBudget - next;
-                        gs_admitted[j] = fits ? 1u : 0u;
-                        if (fits) {
-                            next += c;
-                        } else if ((packed & kLimitedBit) == 0u) {
-                            ++limitedCount;
-                        }
-                    }
-                }
-                if (next == old) break;
-                uint observed;
-                g_budget.InterlockedCompareExchange(0u, old, next, observed);
-                if (observed == old) break;
-                old = observed;
-            }
-        }
-        if (limitedCount != 0u) {
-            uint ignored;
-            g_budget.InterlockedAdd(4u, limitedCount, ignored);
-        }
-    }
-
-    GroupMemoryBarrierWithGroupSync();
-    bool accepted = true;
-    if (lane < validLanes && gs_allFit == 0u) {
-        accepted = gs_admitted[lane] != 0u;
+        uint ignored;
+        if (total != 0u) g_budget.InterlockedAdd(0u, total, ignored);
+        if (limitedCount != 0u) g_budget.InterlockedAdd(4u, limitedCount, ignored);
     }
 #ifdef INDIRECT_BATCH
-    // The next uniform batch round reuses both shared arrays.
+    // The next uniform round reuses the shared cost array.
     GroupMemoryBarrierWithGroupSync();
 #endif
-    return accepted;
 }
 
 #ifdef INDIRECT_BATCH
@@ -250,14 +201,8 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
             limited = true;
         }
     }
-    const bool admitted = ChargeGroup(lane, validLanes, cost, limited);
+    NoteGroupWork(lane, validLanes, cost, limited);
     if (!valid) return;
-    if (!admitted) {
-        // Only the counts suppress a draw. Keep the start fields, the
-        // signed base vertex bits and any trailing data for active records.
-        first.xy = uint2(0u, 0u);
-        if (!draw) first.z = 0u;
-    }
     if (preservePrefix) {
         for (uint p = 0u; p < job.payloadOffsetBytes; p += 4u) {
             uint pref = active ? LoadInput(job.srcSlot, srcBase + p) : 0u;
