@@ -318,10 +318,11 @@ HRESULT STDAPICALLTYPE ApuAlloc(void** virtualAddress,
                                             alignmentInBytes, flags);
 }
 
-HRESULT STDAPICALLTYPE ApuFree(void* virtualAddress)
+void STDAPICALLTYPE ApuFree(void* virtualAddress)
 {
-    PC_COMPAT_AUDIO_TRACE("AcpHal.dll", "ApuFree ordinal=6", "virtualAddress=%p", virtualAddress);
-    return ApuHeapManager::Instance().Free(virtualAddress);
+    const HRESULT hr = ApuHeapManager::Instance().Free(virtualAddress);
+    PC_COMPAT_AUDIO_TRACE("AcpHal.dll", "ApuFree ordinal=6", "virtualAddress=%p hr=0x%08lX",
+                          virtualAddress, static_cast<unsigned long>(hr));
 }
 
 APU_ADDRESS STDAPICALLTYPE ApuMapVirtualAddress(const void* virtualAddress)

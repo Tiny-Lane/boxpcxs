@@ -76,10 +76,11 @@ bool TestLazyInitAndReload(const wchar_t* dllFullPath) {
         !api.apuIsVirtValid(ptr, 3u) &&
         api.apuMapVirt(static_cast<uint8_t*>(ptr) + 512u) == apu + 512u &&
         api.apuMapApu(apu + 512u) == static_cast<uint8_t*>(ptr) + 512u &&
-        api.apuFree(ptr) == S_OK &&
         api.apuCreateHeap(96u * 1024u * 1024u, 0u) == APU_E_HEAP_ALREADY_ALLOCATED;
+    api.apuFree(ptr);
+    const bool freed = api.apuMapVirt(ptr) == APU_INVALID_ADDRESS;
     FreeLibrary(mod);
-    if (!ok) {
+    if (!ok || !freed) {
         std::fputs("FAIL: lazy ApuAlloc / ApuIsVirtualAddressValid alignment ABI check\n", stderr);
         return false;
     }
@@ -112,10 +113,13 @@ bool TestHeapAndShapeContexts(const AcpHalExports& api) {
     APU_ADDRESS wholeApu = 0u;
     if (api.apuAlloc(&wholePool, &wholeApu, 96u * 1024u * 1024u, 64u, APU_ALLOC_CACHED) != S_OK ||
         api.apuAlloc(&badVirt, &badApu, 4u, 4u, APU_ALLOC_CACHED) != E_OUTOFMEMORY ||
-        badVirt != nullptr || badApu != 0u || api.apuFree(wholePool) != S_OK) {
+        badVirt != nullptr || badApu != 0u) {
         std::fputs("FAIL: fixed APU heap exhaustion/reuse contract\n", stderr);
         return false;
     }
+
+    api.apuFree(wholePool);
+    if (api.apuMapVirt(wholePool) != APU_INVALID_ADDRESS) return false;
 
     struct Spec { UINT32 size; UINT32 align; UINT32 flags; };
     constexpr Spec kSpecs[] = {
@@ -139,9 +143,10 @@ bool TestHeapAndShapeContexts(const AcpHalExports& api) {
         }
         bytes[s.size / 2u] = 0x5Au;
         const APU_ADDRESS mid = api.apuMapVirt(bytes + s.size / 2u);
-        if (mid != a + s.size / 2u || api.apuMapApu(mid) != bytes + s.size / 2u ||
-            api.apuFree(p) != S_OK || api.apuFree(p) != E_INVALIDARG ||
-            api.apuMapVirt(bytes) != APU_INVALID_ADDRESS) {
+        const bool translated = mid == a + s.size / 2u && api.apuMapApu(mid) == bytes + s.size / 2u;
+        api.apuFree(p);
+        api.apuFree(p); // Invalid repeated release must not corrupt the allocator.
+        if (!translated || api.apuMapVirt(bytes) != APU_INVALID_ADDRESS || api.apuMapApu(a) != nullptr) {
             std::fputs("FAIL: APU interior translation or double-free rejection failed\n", stderr);
             return false;
         }

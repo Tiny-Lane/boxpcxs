@@ -461,7 +461,7 @@ using PFN_ApuAlloc                    = HRESULT(STDAPICALLTYPE*)(void** virtualA
                                                                   UINT32 flags);
 using PFN_ApuCreateHeap               = HRESULT(STDAPICALLTYPE*)(UINT32 cachedSizeInBytes,
                                                                   UINT32 nonCachedSizeInBytes);
-using PFN_ApuFree                     = HRESULT(STDAPICALLTYPE*)(void* virtualAddress);
+using PFN_ApuFree                     = void(STDAPICALLTYPE*)(void* virtualAddress);
 using PFN_ApuIsVirtualAddressValid    = bool(STDAPICALLTYPE*)(const void* virtualAddress,
                                                                UINT32 physicalAlignmentInBytes);
 using PFN_ApuMapApuAddress            = void*(STDAPICALLTYPE*)(APU_ADDRESS apuAddress);
@@ -477,7 +477,7 @@ HRESULT STDAPICALLTYPE ApuAlloc(void** virtualAddress,
                                 UINT32 alignmentInBytes,
                                 UINT32 flags);
 HRESULT STDAPICALLTYPE ApuCreateHeap(UINT32 cachedSizeInBytes, UINT32 nonCachedSizeInBytes);
-HRESULT STDAPICALLTYPE ApuFree(void* virtualAddress);
+void STDAPICALLTYPE ApuFree(void* virtualAddress);
 bool STDAPICALLTYPE ApuIsVirtualAddressValid(const void* virtualAddress,
                                              UINT32 physicalAlignmentInBytes);
 void* STDAPICALLTYPE ApuMapApuAddress(APU_ADDRESS apuAddress);
