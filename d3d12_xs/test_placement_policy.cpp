@@ -1,5 +1,6 @@
 #include "memory/scarlett_memory_domains.h"
 #include "memory/scarlett_upload_policy.h"
+#include "scarlett_resource_format_policy.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -451,6 +452,27 @@ void TestDiscreteGpuOptimalBandwidthStaysInL1() noexcept {
         const auto dec = DecideScarlettResourcePlacement(req, discreteEnv);
         CHECK(dec.preferL1ForGpuOptimalBandwidth);
         CHECK(dec.strategy == ScarlettBackingStrategy::InPlaceZeroCopyL0);
+
+        // Production evaluator derives exhaustion from the *same* headroom as
+        // pressure and placement. Unknown local budget and exact fit must not
+        // be interpreted as an exhausted L1 budget.
+        req.localVramBudgetExhausted = false;
+        GpuUploadHeadroomState headroom{};
+        headroom.hasBudget = true;
+        headroom.localVramUnderPressure = true;
+        headroom.inPlaceAddressSupported = true;
+        CHECK(EvaluateScarlettResourcePlacementFromHeadroom(headroom, req).strategy ==
+              ScarlettBackingStrategy::DefaultL1);
+        headroom.hasLocalBudget = true;
+        headroom.availableLocalHeadroomBytes = req.byteSize;
+        CHECK(EvaluateScarlettResourcePlacementFromHeadroom(headroom, req).strategy ==
+              ScarlettBackingStrategy::DefaultL1);
+        headroom.availableLocalHeadroomBytes--;
+        CHECK(EvaluateScarlettResourcePlacementFromHeadroom(headroom, req).strategy ==
+              ScarlettBackingStrategy::InPlaceZeroCopyL0);
+        headroom.nonLocalUnderPressure = true;
+        CHECK(EvaluateScarlettResourcePlacementFromHeadroom(headroom, req).strategy ==
+              ScarlettBackingStrategy::DefaultL1);
     }
 
     // On UMA, GPU-optimal-bandwidth has no PCIe penalty and may use L0 in-place directly.
@@ -877,14 +899,208 @@ void TestRequestedHeapPropertiesAndUmaCoherency() noexcept {
     }
 }
 
+void TestResourceCreationCapabilityFallback() noexcept {
+    D3D12_RESOURCE_DESC requested{};
+    requested.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    requested.Width = 256u;
+    requested.Height = 256u;
+    requested.DepthOrArraySize = 1u;
+    requested.MipLevels = 1u;
+    requested.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    requested.SampleDesc = {4u, 0u};
+    requested.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+    auto native = requested;
+    CHECK(PreservesScarlettRequiredResourceCapabilities(requested, native));
+    native.SampleDesc = {2u, 0u};
+    CHECK(!PreservesScarlettRequiredResourceCapabilities(requested, native));
+    native = requested;
+    native.Flags = D3D12_RESOURCE_FLAG_NONE;
+    CHECK(!PreservesScarlettRequiredResourceCapabilities(requested, native));
+
+    // Driver rejects an optimized clear. The only retry preserves the
+    // multisample attachment and all of its required flags.
+    native = requested;
+    D3D12_CLEAR_VALUE clear{};
+    clear.Format = requested.Format;
+    unsigned calls = 0;
+    const HRESULT clearHr = RetryScarlettOptionalResourceAttributes(
+        E_INVALIDARG, requested, native, &clear,
+        [&](const D3D12_RESOURCE_DESC& candidate, const D3D12_CLEAR_VALUE* value) {
+            ++calls;
+            CHECK(value == nullptr);
+            CHECK(candidate.Flags == requested.Flags);
+            CHECK(candidate.SampleDesc.Count == requested.SampleDesc.Count);
+            return E_INVALIDARG;
+        });
+    CHECK(clearHr == E_INVALIDARG && calls == 1u);
+    CHECK(PreservesScarlettRequiredResourceCapabilities(requested, native));
+
+    // Depth/stencil and explicit UAV flags cannot be silently removed.
+    requested.SampleDesc = {1u, 0u};
+    requested.Format = DXGI_FORMAT_D32_FLOAT;
+    requested.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    native = requested;
+    native.Flags = D3D12_RESOURCE_FLAG_NONE;
+    CHECK(!PreservesScarlettRequiredResourceCapabilities(requested, native));
+
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = 256ull * 1024ull;
+    buffer.Height = 1u;
+    buffer.DepthOrArraySize = 1u;
+    buffer.MipLevels = 1u;
+    buffer.SampleDesc = {1u, 0u};
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    native = buffer;
+    native.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const auto explicitUav = native;
+    calls = 0;
+    auto retryBuffer = [&](const D3D12_RESOURCE_DESC& candidate, const D3D12_CLEAR_VALUE* value) {
+        ++calls;
+        CHECK(value == nullptr);
+        CHECK(candidate.Flags == D3D12_RESOURCE_FLAG_NONE);
+        CHECK(candidate.Width == buffer.Width);
+        return S_OK;
+    };
+    CHECK(RetryScarlettOptionalResourceAttributes(
+              E_INVALIDARG, explicitUav, native, nullptr, retryBuffer) == E_INVALIDARG);
+    CHECK(calls == 0u && native.Flags == explicitUav.Flags);
+    CHECK(!PreservesScarlettRequiredResourceCapabilities(explicitUav, buffer));
+
+    // Synthetic buffer UAV can use existing range shadow/copy-back support.
+    // Device loss and exhausted memory must not enter this attribute retry.
+    CHECK(RetryScarlettOptionalResourceAttributes(
+              DXGI_ERROR_DEVICE_REMOVED, buffer, native, nullptr, retryBuffer) == DXGI_ERROR_DEVICE_REMOVED);
+    CHECK(RetryScarlettOptionalResourceAttributes(
+              E_OUTOFMEMORY, buffer, native, nullptr, retryBuffer) == E_OUTOFMEMORY);
+    CHECK(calls == 0u && native.Flags == explicitUav.Flags);
+    CHECK(RetryScarlettOptionalResourceAttributes(
+              E_INVALIDARG, buffer, native, nullptr, retryBuffer) == S_OK);
+    CHECK(calls == 1u && native.Flags == D3D12_RESOURCE_FLAG_NONE);
+
+    native = explicitUav;
+    CHECK(RetryScarlettOptionalResourceAttributes(
+              E_INVALIDARG, buffer, native, nullptr,
+              [](const D3D12_RESOURCE_DESC&, const D3D12_CLEAR_VALUE*) { return E_OUTOFMEMORY; }) ==
+          E_OUTOFMEMORY);
+    CHECK(native.Flags == explicitUav.Flags);
+
+    // A detached texture UAV has no general copy-back guarantee.
+    requested.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    requested.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    native = requested;
+    native.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    CHECK(RetryScarlettOptionalResourceAttributes(
+              E_INVALIDARG, requested, native, nullptr, retryBuffer) == E_INVALIDARG);
+    CHECK(calls == 1u);
+}
+
+void TestPlacedResourcePolicyDelta() noexcept {
+    GpuUploadHeadroomState h{};
+    h.inPlaceAddressSupported = true;
+    h.inPlaceFileMappingSupported = true;
+    const auto eval = [&](const ScarlettResourcePlacementRequest& req) {
+        return EvaluateScarlettResourcePlacementFromHeadroom(
+            h, req, ScarlettInPlaceHeapMode::Auto, true, false);
+    };
+    ScarlettResourcePlacementRequest req{};
+    req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    req.byteSize = 32ull * 1024ull * 1024ull;
+    req.hasTitleAddress = true;
+    req.isLongLivedPool = true;
+    // Replay the old upload-only request construction and current 0x428
+    // construction against the same policy/environment.
+    const auto oldRequest = [](ScarlettResourcePlacementRequest r) {
+        r.cpuWriteFrequent = true;
+        r.uploadPathOnly = true;
+        return r;
+    };
+    for (auto cat : {ScarlettPhysicalMappingCategory::Unknown,
+                     ScarlettPhysicalMappingCategory::PrivateCommitted}) {
+        req.xmem.mappingCategory = cat;
+        CHECK(eval(oldRequest(req)).strategy == ScarlettBackingStrategy::InPlaceZeroCopyL0);
+        CHECK(eval(req).strategy != ScarlettBackingStrategy::InPlaceZeroCopyL0);
+        CHECK(eval(req).allowSyntheticUavFlag);
+    }
+    req.xmem.hasOriginalProtect = true;
+    req.xmem.originalProtect = PAGE_READWRITE | kPageGraphicsReadOnly;
+    for (auto cat : {ScarlettPhysicalMappingCategory::PrivateCommitted,
+                     ScarlettPhysicalMappingCategory::StaticGraphicsSection}) {
+        req.xmem.mappingCategory = cat;
+        CHECK(eval(oldRequest(req)).strategy == ScarlettBackingStrategy::InPlaceZeroCopyL0);
+        CHECK(eval(req).strategy == ScarlettBackingStrategy::InPlaceZeroCopyL0);
+        CHECK(!eval(req).allowSyntheticUavFlag);
+    }
+    req.xmem.mappingCategory = ScarlettPhysicalMappingCategory::PrivateCommitted;
+    req.gpuWrite = true;
+    req.flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    CHECK(eval(oldRequest(req)).strategy != ScarlettBackingStrategy::InPlaceZeroCopyL0);
+    CHECK(eval(req).strategy != ScarlettBackingStrategy::InPlaceZeroCopyL0);
+    req.gpuWrite = false;
+    req.flags = D3D12_RESOURCE_FLAG_NONE;
+    req.xmem.originalProtect = PAGE_READWRITE | kPageGraphicsNoAccess;
+    CHECK(eval(oldRequest(req)).strategy != ScarlettBackingStrategy::InPlaceZeroCopyL0);
+    CHECK(eval(req).strategy != ScarlettBackingStrategy::InPlaceZeroCopyL0);
+}
+
+void TestInPlaceImportedBytes() noexcept {
+    ScarlettInPlaceHeapTelemetry telemetry;
+    telemetry.RecordCreated(65536ull, ScarlettInPlaceHeapSource::Address);
+    telemetry.RecordCreated(131072ull, ScarlettInPlaceHeapSource::FileMapping);
+    telemetry.RecordDestroyed(65536ull);
+    auto snap = telemetry.Snapshot();
+    CHECK(snap.inPlaceHeapBytes == 196608ull);
+    CHECK(snap.inPlaceHeapLiveBytes == 131072ull);
+    CHECK(snap.inPlaceHeapPeakBytes == 196608ull);
+    telemetry.RecordDestroyed(131072ull);
+    snap = telemetry.Snapshot();
+    CHECK(snap.inPlaceHeapLiveBytes == 0ull);
+    CHECK(snap.inPlaceHeapBytes == 196608ull);
+    CHECK(snap.inPlaceHeapPeakBytes == 196608ull);
+}
+
+void TestLiveXMemMetadata(const wchar_t* dllPath) noexcept {
+    HMODULE dll = LoadLibraryW(dllPath);
+    if (!dll) {
+        CHECK(dll != nullptr);
+        return;
+    }
+    using AllocFn = void* (WINAPI*)(void*, SIZE_T, DWORD, ULONGLONG, DWORD);
+    const auto allocate = reinterpret_cast<AllocFn>(GetProcAddress(dll, "XMemVirtualAlloc"));
+    CHECK(allocate != nullptr);
+    if (!allocate) return;
+    constexpr UINT64 page = 65536;
+    auto* p = static_cast<unsigned char*>(allocate(nullptr, page * 2,
+        MEM_RESERVE | MEM_COMMIT, 7ull, PAGE_READWRITE | kPageGraphicsReadOnly));
+    CHECK(p != nullptr);
+    if (!p) return;
+    auto meta = QueryScarlettXMemRegionMetadata(reinterpret_cast<UINT64>(p), page * 2);
+    CHECK(meta.mappingCategory == ScarlettPhysicalMappingCategory::PrivateCommitted);
+    CHECK(meta.mappingGeneration.has_value());
+    CHECK(DecodeScarlettXMemSemantics(meta).gpuReadOnlyKnown);
+    auto beyond = QueryScarlettXMemRegionMetadata(reinterpret_cast<UINT64>(p), page * 2 + 1);
+    CHECK(beyond.mappingCategory == ScarlettPhysicalMappingCategory::ReservedOrUnmapped);
+    CHECK(VirtualFree(p + page, page, MEM_DECOMMIT));
+    auto hole = QueryScarlettXMemRegionMetadata(reinterpret_cast<UINT64>(p), page * 2);
+    CHECK(hole.mappingCategory == ScarlettPhysicalMappingCategory::ReservedOrUnmapped);
+    CHECK(VirtualFree(p, 0, MEM_RELEASE));
+    // Keep the module loaded: mapped_identity caches exported function addresses.
+}
+
 } // namespace
 
-int main() {
+int wmain(int argc, wchar_t** argv) {
     TestGdkxXMemSemanticsDecoding();
     TestUnknownMetadataPreservesLegacyBehavior();
     TestDiscreteGpuOptimalBandwidthStaysInL1();
     TestInPlaceAndSyntheticUavSafetyBoundaries();
     TestRequestedHeapPropertiesAndUmaCoherency();
+    TestResourceCreationCapabilityFallback();
+    TestPlacedResourcePolicyDelta();
+    TestInPlaceImportedBytes();
+    if (argc > 1) TestLiveXMemMetadata(argv[1]);
+    else std::puts("SKIP: live XMem metadata (pass xmem.dll path)");
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_placement_policy: %d failure(s)\n", g_failures);

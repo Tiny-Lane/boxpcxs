@@ -942,6 +942,52 @@ inline HRESULT TryCreatePackedHdrCastableCommittedResource(
     return SUCCEEDED(qiHr) ? S_OK : qiHr;
 }
 
+// A sanitized native description must still implement the title's requested
+// rendering and compute capabilities. Format/layout translations are separate.
+inline constexpr bool PreservesScarlettRequiredResourceCapabilities(
+    const D3D12_RESOURCE_DESC& requested, const D3D12_RESOURCE_DESC& native) noexcept
+{
+    constexpr UINT requiredMask =
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
+        D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE;
+    const UINT required = static_cast<UINT>(
+        TranslateScarlettResourceFlagsToDesktop(requested.Flags, requested.Dimension)) & requiredMask;
+    return native.Dimension == requested.Dimension &&
+        native.SampleDesc.Count == (requested.SampleDesc.Count ? requested.SampleDesc.Count : 1u) &&
+        (static_cast<UINT>(native.Flags) & required) == required;
+}
+
+// Only retry optional creation attributes, never lower the requested sample
+// count or strip explicit capabilities. Buffer UAVs have range-shadow pre/post
+// copy support; textures without native UAVs require a separate proven twin.
+template <typename Retry>
+HRESULT RetryScarlettOptionalResourceAttributes(
+    HRESULT hr, const D3D12_RESOURCE_DESC& requested, D3D12_RESOURCE_DESC& native,
+    const D3D12_CLEAR_VALUE* effectiveClear, Retry&& retry)
+{
+    const auto canRetry = [](HRESULT value) noexcept {
+        return value == E_INVALIDARG || value == DXGI_ERROR_UNSUPPORTED;
+    };
+    if (canRetry(hr) && effectiveClear) {
+        hr = retry(native, nullptr);
+    }
+    if (canRetry(hr) && native.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+        !(requested.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
+        (native.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+        D3D12_RESOURCE_DESC candidate = native;
+        candidate.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+            static_cast<UINT>(candidate.Flags) &
+            ~static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+        hr = retry(candidate, nullptr);
+        if (SUCCEEDED(hr)) {
+            native = candidate;
+        }
+    }
+    return hr;
+}
+
 // Drop-in committed resource creator that prefers Relaxed Format Casting for
 // packed HDR textures and transparently falls back to CreateCommittedResource.
 inline HRESULT CreateCommittedResourcePreferPackedHdrCast(

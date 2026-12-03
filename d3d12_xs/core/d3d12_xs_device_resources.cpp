@@ -4,6 +4,7 @@
 #include "uma/uma_buffer_refresh.h"
 #include "../../common/title_hooks_abi.h"
 #include "../memory/scarlett_memory_domains.h"
+#include "../memory/scarlett_mapped_identity.h"
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../memory/scarlett_upload_policy.h"
 #include "../scarlett_gpu_written_tracker.h"
@@ -265,13 +266,6 @@ HRESULT MaterializeLazyUmaResource(
     placeReq.gpuWrite = isRtOrDs || explicitTitleUav;
     placeReq.isLongLivedPool = isBuffer && estBytes >= 256ull * 1024ull;
     placeReq.xmem = ctx->xmemMetadata;
-    if (budget) {
-        const auto dynBudget = budget->ComputeDynamicBudgetThresholds(8ull * 1024ull * 1024ull);
-        if (!dynBudget.isUma && dynBudget.hasLocalBudget &&
-            estBytes > dynBudget.availableLocalHeadroomBytes) {
-            placeReq.localVramBudgetExhausted = true;
-        }
-    }
     const auto placement = pc_compat::EvaluateScarlettResourcePlacement(
         ctx->desktopDevice.Get(),
         placeReq,
@@ -352,26 +346,11 @@ HRESULT MaterializeLazyUmaResource(
             native, &ctx->scarlettDesc, nullptr, synthesizedClear);
     }
     HRESULT hr = createWithOomFallback(native, initialState, effectiveClear);
-    if (FAILED(hr) && (native.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
-        native.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
-            static_cast<UINT>(native.Flags) & ~static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
-        const D3D12_CLEAR_VALUE* retryClear = ResolveEffectiveScarlettClearValue(
-            native, &ctx->scarlettDesc, effectiveClear, synthesizedClear);
-        hr = createWithOomFallback(native, retryInitialStateForHeap(), retryClear);
-    }
-    if (FAILED(hr) && native.SampleDesc.Count > 1u) {
-        native.SampleDesc = {1u, 0u};
-        const D3D12_CLEAR_VALUE* retryClear = ResolveEffectiveScarlettClearValue(
-            native, &ctx->scarlettDesc, effectiveClear, synthesizedClear);
-        hr = createWithOomFallback(native, retryInitialStateForHeap(), retryClear);
-    }
-    if (FAILED(hr) && effectiveClear != nullptr) {
-        hr = createWithOomFallback(native, retryInitialStateForHeap(), nullptr);
-    }
-    if (FAILED(hr) && native.Flags != D3D12_RESOURCE_FLAG_NONE) {
-        native.Flags = D3D12_RESOURCE_FLAG_NONE;
-        hr = createWithOomFallback(native, retryInitialStateForHeap(), nullptr);
-    }
+    hr = pc_compat::RetryScarlettOptionalResourceAttributes(
+        hr, ctx->scarlettDesc, native, effectiveClear,
+        [&](const D3D12_RESOURCE_DESC& candidate, const D3D12_CLEAR_VALUE* retryClear) {
+            return createWithOomFallback(candidate, retryInitialStateForHeap(), retryClear);
+        });
     if (FAILED(hr) || !created) {
         return FAILED(hr) ? hr : E_OUTOFMEMORY;
     }
@@ -3035,9 +3014,14 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
             requestedHeapProps = snapshot;
         }
     }
-    D3D12_RESOURCE_DESC native = (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
-        ? SanitizeMockResourceDesc(*self->desktop.Get(), *desc)
-        : pc_compat::SanitizeScarlettResourceDesc(*self->desktop.Get(), *desc);
+    D3D12_RESOURCE_DESC native =
+        pc_compat::SanitizeScarlettResourceDesc(*self->desktop.Get(), *desc);
+    if (!pc_compat::PreservesScarlettRequiredResourceCapabilities(*desc, native)) {
+        pc_compat::Trace("[pc_compat] Scarlett UMA unsupported capabilities src=%s requestedFlags=0x%X nativeFlags=0x%X requestedSamples=%u nativeSamples=%u",
+                         sourceTag, static_cast<UINT>(desc->Flags), static_cast<UINT>(native.Flags),
+                         desc->SampleDesc.Count, native.SampleDesc.Count);
+        return DXGI_ERROR_UNSUPPORTED;
+    }
     const bool isBuffer = (native.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
     const bool isRtOrDs =
         (native.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
@@ -3080,13 +3064,6 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
     placeReq.gpuWrite = isRtOrDs || explicitTitleUav;
     placeReq.isLongLivedPool = isBuffer && estBytes >= 256ull * 1024ull;
     placeReq.xmem = xmemMetadata;
-    if (self->vramBudget) {
-        const auto dynBudget = self->vramBudget->ComputeDynamicBudgetThresholds(8ull * 1024ull * 1024ull);
-        if (!dynBudget.isUma && dynBudget.hasLocalBudget &&
-            estBytes > dynBudget.availableLocalHeadroomBytes) {
-            placeReq.localVramBudgetExhausted = true;
-        }
-    }
 
     pc_compat::MemoryArchitecture knownArch{};
     if (self->cachedFeatures.initialized) {
@@ -3120,7 +3097,17 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         const bool inPlaceSpanEligible = useStaticGraphics
             ? true
             : IsEligiblePrivateCommitted64KBuffer(titleAddress, native.Width, isReadbackHeap);
-        if (inPlaceSpanEligible) {
+        const auto mappingStillCurrent = [&]() noexcept {
+            return !xmemMetadata.mappingGeneration.has_value() ||
+                *xmemMetadata.mappingGeneration == pc_compat::mapped_identity::MappingGeneration();
+        };
+        if (!mappingStillCurrent()) {
+            pc_compat::ScarlettInPlaceHeapTelemetry::Instance().RecordFallback(
+                pc_compat::ScarlettInPlaceHeapFailureReason::MappingChangedDuringImport, E_ABORT);
+        } else if (!inPlaceSpanEligible) {
+            pc_compat::ScarlettInPlaceHeapTelemetry::Instance().RecordFallback(
+                pc_compat::ScarlettInPlaceHeapFailureReason::PrivateSpanPolicyRejected, E_INVALIDARG);
+        } else {
             struct InPlaceResourceOwner {
                 std::shared_ptr<ResourceLifecycleState> lifecycleState;
                 pc_compat::ScarlettZeroCopyBufferBinding binding;
@@ -3145,7 +3132,14 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                     useStaticGraphics);
                 ID3D12Resource* inPlaceRes = inPlaceOwner->binding.Resource();
                 // TryOpenScarlettInPlaceBuffer has already attached the heap lease.
-                if (SUCCEEDED(inPlaceHr) && inPlaceRes != nullptr &&
+                // A remap between metadata selection and lease acquisition must not
+                // publish a resource backed by a different physical allocation.
+                const bool currentMapping = mappingStillCurrent();
+                if (SUCCEEDED(inPlaceHr) && !currentMapping) {
+                    pc_compat::ScarlettInPlaceHeapTelemetry::Instance().RecordFallback(
+                        pc_compat::ScarlettInPlaceHeapFailureReason::MappingChangedDuringImport, E_ABORT);
+                }
+                if (SUCCEEDED(inPlaceHr) && currentMapping && inPlaceRes != nullptr &&
                     inPlaceOwner->binding.ByteOffsetInResource() == 0u &&
                     SUCCEEDED(inPlaceRes->SetPrivateData(
                         kScarlettInPlaceBufferGuid, sizeof(kScarlettInPlaceBufferTag),
@@ -3191,6 +3185,13 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
             }
         }
 
+        // A changed mapping invalidates the old protection and bandwidth metadata
+        // for the committed fallback as well. Refresh only when the epoch changed.
+        if (!mappingStillCurrent()) {
+            xmemMetadata = pc_compat::QueryScarlettXMemRegionMetadata(
+                reinterpret_cast<UINT64>(titleAddress), native.Width);
+            placeReq.xmem = xmemMetadata;
+        }
         // InPlace path declined or failed: re-evaluate with InPlace disabled so
         // CreateCommittedResource never receives InPlace-specific L0 CUSTOM heap/initialState.
         const auto fallbackHeadroom = pc_compat::QueryDynamicGpuUploadHeadroom(
@@ -3441,28 +3442,12 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
     const D3D12_CLEAR_VALUE* effectiveClear =
         ResolveEffectiveScarlettClearValue(native, desc, clear, nativeClear);
     HRESULT hr = createWithOomFallback(native, initialState, effectiveClear);
-    if (FAILED(hr) && (native.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
-        native.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
-            static_cast<UINT>(native.Flags) & ~static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
-        D3D12_CLEAR_VALUE retryClearBuf{};
-        const D3D12_CLEAR_VALUE* retryClear =
-            ResolveEffectiveScarlettClearValue(native, desc, effectiveClear, retryClearBuf);
-        hr = createWithOomFallback(native, retryInitialStateForHeap(), retryClear);
-    }
-    if (FAILED(hr) && native.SampleDesc.Count > 1u) {
-        native.SampleDesc = {1u, 0u};
-        D3D12_CLEAR_VALUE retryClearBuf{};
-        const D3D12_CLEAR_VALUE* retryClear =
-            ResolveEffectiveScarlettClearValue(native, desc, effectiveClear, retryClearBuf);
-        hr = createWithOomFallback(native, retryInitialStateForHeap(), retryClear);
-    }
-    if (FAILED(hr) && effectiveClear != nullptr) {
-        hr = createWithOomFallback(native, retryInitialStateForHeap(), nullptr);
-    }
-    if (FAILED(hr) && native.Flags != D3D12_RESOURCE_FLAG_NONE) {
-        native.Flags = D3D12_RESOURCE_FLAG_NONE;
-        hr = createWithOomFallback(native, retryInitialStateForHeap(), nullptr);
-    }
+    hr = pc_compat::RetryScarlettOptionalResourceAttributes(
+        hr, *desc, native, effectiveClear,
+        [&](const D3D12_RESOURCE_DESC& candidate, const D3D12_CLEAR_VALUE* retryClear) {
+            nativeResource.Reset();
+            return createWithOomFallback(candidate, retryInitialStateForHeap(), retryClear);
+        });
     UINT64 backingBytes = 0;
     if (SUCCEEDED(hr)) {
         NameScarlettDebugResource(nativeResource.Get(), native, L"UMA");

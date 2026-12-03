@@ -21,6 +21,7 @@ static_assert(kScarlettDefaultLargeBufferSpillBytes == ScarlettVramBudget::kLarg
 struct GpuUploadHeadroomState {
     bool hardwareSupported = false;
     bool hasBudget = false;
+    bool hasLocalBudget = false;
     bool localVramUnderPressure = false;
     bool nonLocalUnderPressure = false;
     bool isUma = false;
@@ -134,6 +135,7 @@ inline GpuUploadHeadroomState QueryDynamicGpuUploadHeadroom(
     const auto dyn = activeBudget->ComputeDynamicBudgetThresholds(barSlabBytes);
     state.isUma = dyn.isUma;
     state.isCacheCoherentUma = dyn.isCacheCoherentUma;
+    state.hasLocalBudget = dyn.hasLocalBudget;
     state.hasBudget = dyn.hasLocalBudget || dyn.hasNonLocalBudget;
     if (!state.hasBudget) {
         return state;
@@ -239,6 +241,11 @@ inline ScarlettPlacementDecision EvaluateScarlettResourcePlacementFromHeadroom(
     }
 
     ScarlettResourcePlacementRequest effectiveRequest = request;
+    // Use the same budget observation for exhaustion and placement. A non-local-only
+    // observation must not turn an unknown local budget into zero headroom.
+    effectiveRequest.localVramBudgetExhausted = request.localVramBudgetExhausted ||
+        (!headroom.isUma && headroom.hasLocalBudget &&
+         request.byteSize > headroom.availableLocalHeadroomBytes);
     if (headroom.hasBudget) {
         effectiveRequest.localVramUnderPressure =
             effectiveRequest.localVramUnderPressure || headroom.localVramUnderPressure;

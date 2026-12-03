@@ -413,15 +413,27 @@ bool TestSplitGraphicsPool(HMODULE xmem, const XMemExports& api) {
               mbi.XMemFlags == 0x27ull && mbi.AllocationProtect == protects[i],
               "graphics region metadata");
     }
+    XMemWorkingSetStatistics beforeAlias{};
+    CHECK(api.XMemGetWorkingSetStatistics(kXMemWorkingSetTitle, &beforeAlias), "PFN accounting before alias");
     auto* alias = static_cast<uint8_t*>(api.XMemVirtualAlloc(nullptr, count * kPage64KiB,
         MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
     CHECK(alias && api.XMemMapPhysicalPages(alias, count, pfns) == alias, "graphics CPU alias");
+    XMemWorkingSetStatistics afterAlias{};
+    CHECK(api.XMemGetWorkingSetStatistics(kXMemWorkingSetTitle, &afterAlias) &&
+          afterAlias.GameUsed == beforeAlias.GameUsed &&
+          afterAlias.GameAllocatedPhysicalPageCount == beforeAlias.GameAllocatedPhysicalPageCount,
+          "alias VA must not duplicate logical PFN bytes or count");
     for (size_t i = 0; i < count; ++i) {
         CHECK(alias[i * kPage64KiB] == static_cast<uint8_t>(i + 1), "distinct shared PFN backing");
     }
     auto* nativeView = static_cast<uint8_t*>(openStatic(reinterpret_cast<UINT64>(base),
         count * kPage64KiB));
     CHECK(nativeView && nativeView != base, "independent contiguous view");
+    XMemWorkingSetStatistics afterLease{};
+    CHECK(api.XMemGetWorkingSetStatistics(kXMemWorkingSetTitle, &afterLease) &&
+          afterLease.GameUsed == beforeAlias.GameUsed &&
+          afterLease.GameAllocatedPhysicalPageCount == beforeAlias.GameAllocatedPhysicalPageCount,
+          "independent section view must not duplicate title PFN accounting");
     CHECK(!openStatic(reinterpret_cast<UINT64>(alias), count * kPage64KiB),
           "reject non-32-bit streaming alias");
     CHECK(!openStatic(reinterpret_cast<UINT64>(base) + 1, kPage64KiB),

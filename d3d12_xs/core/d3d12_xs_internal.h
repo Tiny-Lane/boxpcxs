@@ -471,7 +471,6 @@ const DesktopRuntime& Runtime() noexcept;
 
 DXGI_FORMAT ResolveMockQueryFormat(DXGI_FORMAT format, bool forDepthStencil, bool forUav) noexcept;
 DXGI_FORMAT TranslateScarlettFormatToDesktop(DXGI_FORMAT format, ScarlettFormatUse use) noexcept;
-D3D12_RESOURCE_DESC SanitizeMockResourceDesc(ID3D12Device& device, const D3D12_RESOURCE_DESC& desc) noexcept;
 void MarkScarlettClearResource(IUnknown* object);
 bool IsWritableCompletionQword(UINT64 resolvedAddress) noexcept;
 

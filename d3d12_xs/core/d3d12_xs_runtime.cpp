@@ -327,24 +327,6 @@ DXGI_FORMAT TranslateScarlettFormatToDesktop(DXGI_FORMAT format, ScarlettFormatU
     }
 }
 
-D3D12_RESOURCE_DESC SanitizeMockResourceDesc(ID3D12Device& device, const D3D12_RESOURCE_DESC& desc) noexcept
-{
-    (void)device;
-    D3D12_RESOURCE_DESC native = desc;
-    native.Format = TranslateScarlettFormatToDesktop(native.Format, ScarlettFormatUse::Resource);
-    native.Alignment = 0;
-    native.SampleDesc = {1u, 0u};
-    if (native.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        native.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        native.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
-            static_cast<UINT>(desc.Flags) & static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
-        return native;
-    }
-
-    native.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    return native;
-}
-
 void MarkScarlettClearResource(IUnknown* object)
 {
     ComPtr<ID3D12Resource> resource;

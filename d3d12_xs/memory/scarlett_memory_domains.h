@@ -141,6 +141,8 @@ struct ScarlettXMemRegionMetadata {
     ScarlettXAllocMemoryType memoryType = ScarlettXAllocMemoryType::Unknown;
     uint32_t regionFlags = 0u;
     ScarlettPhysicalMappingCategory mappingCategory = ScarlettPhysicalMappingCategory::Unknown;
+    // Only populated by a live full-span query. Compare before publishing an imported heap.
+    std::optional<uint64_t> mappingGeneration;
 };
 
 // Snapshot the metadata for the entire candidate span, not just its first page.
