@@ -345,26 +345,11 @@ HRESULT MaterializeLazyUmaResource(
             native, &ctx->scarlettDesc, nullptr, synthesizedClear);
     }
     HRESULT hr = createWithOomFallback(native, initialState, effectiveClear);
-    if (FAILED(hr) && (native.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
-        native.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
-            static_cast<UINT>(native.Flags) & ~static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
-        const D3D12_CLEAR_VALUE* retryClear = ResolveEffectiveScarlettClearValue(
-            native, &ctx->scarlettDesc, effectiveClear, synthesizedClear);
-        hr = createWithOomFallback(native, retryInitialStateForHeap(), retryClear);
-    }
-    if (FAILED(hr) && native.SampleDesc.Count > 1u) {
-        native.SampleDesc = {1u, 0u};
-        const D3D12_CLEAR_VALUE* retryClear = ResolveEffectiveScarlettClearValue(
-            native, &ctx->scarlettDesc, effectiveClear, synthesizedClear);
-        hr = createWithOomFallback(native, retryInitialStateForHeap(), retryClear);
-    }
-    if (FAILED(hr) && effectiveClear != nullptr) {
-        hr = createWithOomFallback(native, retryInitialStateForHeap(), nullptr);
-    }
-    if (FAILED(hr) && native.Flags != D3D12_RESOURCE_FLAG_NONE) {
-        native.Flags = D3D12_RESOURCE_FLAG_NONE;
-        hr = createWithOomFallback(native, retryInitialStateForHeap(), nullptr);
-    }
+    hr = pc_compat::RetryScarlettOptionalResourceAttributes(
+        hr, ctx->scarlettDesc, native, effectiveClear,
+        [&](const D3D12_RESOURCE_DESC& candidate, const D3D12_CLEAR_VALUE* retryClear) {
+            return createWithOomFallback(candidate, retryInitialStateForHeap(), retryClear);
+        });
     if (FAILED(hr) || !created) {
         return FAILED(hr) ? hr : E_OUTOFMEMORY;
     }
@@ -3028,9 +3013,14 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
             requestedHeapProps = snapshot;
         }
     }
-    D3D12_RESOURCE_DESC native = (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
-        ? SanitizeMockResourceDesc(*self->desktop.Get(), *desc)
-        : pc_compat::SanitizeScarlettResourceDesc(*self->desktop.Get(), *desc);
+    D3D12_RESOURCE_DESC native =
+        pc_compat::SanitizeScarlettResourceDesc(*self->desktop.Get(), *desc);
+    if (!pc_compat::PreservesScarlettRequiredResourceCapabilities(*desc, native)) {
+        pc_compat::Trace("[pc_compat] Scarlett UMA unsupported capabilities src=%s requestedFlags=0x%X nativeFlags=0x%X requestedSamples=%u nativeSamples=%u",
+                         sourceTag, static_cast<UINT>(desc->Flags), static_cast<UINT>(native.Flags),
+                         desc->SampleDesc.Count, native.SampleDesc.Count);
+        return DXGI_ERROR_UNSUPPORTED;
+    }
     const bool isBuffer = (native.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
     const bool isRtOrDs =
         (native.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
@@ -3427,28 +3417,12 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
     const D3D12_CLEAR_VALUE* effectiveClear =
         ResolveEffectiveScarlettClearValue(native, desc, clear, nativeClear);
     HRESULT hr = createWithOomFallback(native, initialState, effectiveClear);
-    if (FAILED(hr) && (native.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
-        native.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
-            static_cast<UINT>(native.Flags) & ~static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
-        D3D12_CLEAR_VALUE retryClearBuf{};
-        const D3D12_CLEAR_VALUE* retryClear =
-            ResolveEffectiveScarlettClearValue(native, desc, effectiveClear, retryClearBuf);
-        hr = createWithOomFallback(native, retryInitialStateForHeap(), retryClear);
-    }
-    if (FAILED(hr) && native.SampleDesc.Count > 1u) {
-        native.SampleDesc = {1u, 0u};
-        D3D12_CLEAR_VALUE retryClearBuf{};
-        const D3D12_CLEAR_VALUE* retryClear =
-            ResolveEffectiveScarlettClearValue(native, desc, effectiveClear, retryClearBuf);
-        hr = createWithOomFallback(native, retryInitialStateForHeap(), retryClear);
-    }
-    if (FAILED(hr) && effectiveClear != nullptr) {
-        hr = createWithOomFallback(native, retryInitialStateForHeap(), nullptr);
-    }
-    if (FAILED(hr) && native.Flags != D3D12_RESOURCE_FLAG_NONE) {
-        native.Flags = D3D12_RESOURCE_FLAG_NONE;
-        hr = createWithOomFallback(native, retryInitialStateForHeap(), nullptr);
-    }
+    hr = pc_compat::RetryScarlettOptionalResourceAttributes(
+        hr, *desc, native, effectiveClear,
+        [&](const D3D12_RESOURCE_DESC& candidate, const D3D12_CLEAR_VALUE* retryClear) {
+            nativeResource.Reset();
+            return createWithOomFallback(candidate, retryInitialStateForHeap(), retryClear);
+        });
     UINT64 backingBytes = 0;
     if (SUCCEEDED(hr)) {
         NameScarlettDebugResource(nativeResource.Get(), native, L"UMA");

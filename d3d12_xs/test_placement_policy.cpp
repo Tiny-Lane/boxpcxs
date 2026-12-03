@@ -1,5 +1,6 @@
 #include "memory/scarlett_memory_domains.h"
 #include "memory/scarlett_upload_policy.h"
+#include "scarlett_resource_format_policy.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -898,6 +899,103 @@ void TestRequestedHeapPropertiesAndUmaCoherency() noexcept {
     }
 }
 
+void TestResourceCreationCapabilityFallback() noexcept {
+    D3D12_RESOURCE_DESC requested{};
+    requested.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    requested.Width = 256u;
+    requested.Height = 256u;
+    requested.DepthOrArraySize = 1u;
+    requested.MipLevels = 1u;
+    requested.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    requested.SampleDesc = {4u, 0u};
+    requested.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+    auto native = requested;
+    CHECK(PreservesScarlettRequiredResourceCapabilities(requested, native));
+    native.SampleDesc = {2u, 0u};
+    CHECK(!PreservesScarlettRequiredResourceCapabilities(requested, native));
+    native = requested;
+    native.Flags = D3D12_RESOURCE_FLAG_NONE;
+    CHECK(!PreservesScarlettRequiredResourceCapabilities(requested, native));
+
+    // Driver rejects an optimized clear. The only retry preserves the
+    // multisample attachment and all of its required flags.
+    native = requested;
+    D3D12_CLEAR_VALUE clear{};
+    clear.Format = requested.Format;
+    unsigned calls = 0;
+    const HRESULT clearHr = RetryScarlettOptionalResourceAttributes(
+        E_INVALIDARG, requested, native, &clear,
+        [&](const D3D12_RESOURCE_DESC& candidate, const D3D12_CLEAR_VALUE* value) {
+            ++calls;
+            CHECK(value == nullptr);
+            CHECK(candidate.Flags == requested.Flags);
+            CHECK(candidate.SampleDesc.Count == requested.SampleDesc.Count);
+            return E_INVALIDARG;
+        });
+    CHECK(clearHr == E_INVALIDARG && calls == 1u);
+    CHECK(PreservesScarlettRequiredResourceCapabilities(requested, native));
+
+    // Depth/stencil and explicit UAV flags cannot be silently removed.
+    requested.SampleDesc = {1u, 0u};
+    requested.Format = DXGI_FORMAT_D32_FLOAT;
+    requested.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    native = requested;
+    native.Flags = D3D12_RESOURCE_FLAG_NONE;
+    CHECK(!PreservesScarlettRequiredResourceCapabilities(requested, native));
+
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = 256ull * 1024ull;
+    buffer.Height = 1u;
+    buffer.DepthOrArraySize = 1u;
+    buffer.MipLevels = 1u;
+    buffer.SampleDesc = {1u, 0u};
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    native = buffer;
+    native.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const auto explicitUav = native;
+    calls = 0;
+    auto retryBuffer = [&](const D3D12_RESOURCE_DESC& candidate, const D3D12_CLEAR_VALUE* value) {
+        ++calls;
+        CHECK(value == nullptr);
+        CHECK(candidate.Flags == D3D12_RESOURCE_FLAG_NONE);
+        CHECK(candidate.Width == buffer.Width);
+        return S_OK;
+    };
+    CHECK(RetryScarlettOptionalResourceAttributes(
+              E_INVALIDARG, explicitUav, native, nullptr, retryBuffer) == E_INVALIDARG);
+    CHECK(calls == 0u && native.Flags == explicitUav.Flags);
+    CHECK(!PreservesScarlettRequiredResourceCapabilities(explicitUav, buffer));
+
+    // Synthetic buffer UAV can use existing range shadow/copy-back support.
+    // Device loss and exhausted memory must not enter this attribute retry.
+    CHECK(RetryScarlettOptionalResourceAttributes(
+              DXGI_ERROR_DEVICE_REMOVED, buffer, native, nullptr, retryBuffer) == DXGI_ERROR_DEVICE_REMOVED);
+    CHECK(RetryScarlettOptionalResourceAttributes(
+              E_OUTOFMEMORY, buffer, native, nullptr, retryBuffer) == E_OUTOFMEMORY);
+    CHECK(calls == 0u && native.Flags == explicitUav.Flags);
+    CHECK(RetryScarlettOptionalResourceAttributes(
+              E_INVALIDARG, buffer, native, nullptr, retryBuffer) == S_OK);
+    CHECK(calls == 1u && native.Flags == D3D12_RESOURCE_FLAG_NONE);
+
+    native = explicitUav;
+    CHECK(RetryScarlettOptionalResourceAttributes(
+              E_INVALIDARG, buffer, native, nullptr,
+              [](const D3D12_RESOURCE_DESC&, const D3D12_CLEAR_VALUE*) { return E_OUTOFMEMORY; }) ==
+          E_OUTOFMEMORY);
+    CHECK(native.Flags == explicitUav.Flags);
+
+    // A detached texture UAV has no general copy-back guarantee.
+    requested.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    requested.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    native = requested;
+    native.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    CHECK(RetryScarlettOptionalResourceAttributes(
+              E_INVALIDARG, requested, native, nullptr, retryBuffer) == E_INVALIDARG);
+    CHECK(calls == 1u);
+}
+
 } // namespace
 
 int main() {
@@ -906,6 +1004,7 @@ int main() {
     TestDiscreteGpuOptimalBandwidthStaysInL1();
     TestInPlaceAndSyntheticUavSafetyBoundaries();
     TestRequestedHeapPropertiesAndUmaCoherency();
+    TestResourceCreationCapabilityFallback();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_placement_policy: %d failure(s)\n", g_failures);
