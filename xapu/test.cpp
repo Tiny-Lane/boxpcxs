@@ -27,6 +27,25 @@ T load(HMODULE dll, const char* name) {
     return function;
 }
 
+// The SDK dequeue API is nonblocking. Tests that require a completion poll with a deadline.
+HRESULT WaitDequeue(PFN_XApuDequeueResult dequeue, XAPU_HANDLE session, XAPU_RESULT* result) {
+    const ULONGLONG deadline = GetTickCount64() + 5000u;
+    HRESULT hr;
+    while ((hr = dequeue(session, result)) == XAPU_E_PENDING_RESULTS && GetTickCount64() < deadline) {
+        SwitchToThread();
+    }
+    return hr;
+}
+
+uint32_t WaitReadyCount(PFN_XApuGetResultCount count, XAPU_HANDLE session, uint32_t* total, uint32_t expected) {
+    const ULONGLONG deadline = GetTickCount64() + 5000u;
+    uint32_t ready;
+    while ((ready = count(session, total)) < expected && GetTickCount64() < deadline) {
+        SwitchToThread();
+    }
+    return ready;
+}
+
 void testOpus(PFN_XApuConnect connect, PFN_XApuDisconnect disconnect, PFN_XApuEnqueueCommand enqueue,
               PFN_XApuGetResultCount count, PFN_XApuDequeueResult dequeue) {
     using namespace pc_compat::audio;
@@ -53,9 +72,9 @@ void testOpus(PFN_XApuConnect connect, PFN_XApuDisconnect disconnect, PFN_XApuEn
         ++expectedTotalCmds;
         CHECK(totalCmd == expectedTotalCmds);
         uint32_t totalRes = 0u;
-        CHECK(count(session, &totalRes) == 1u && totalRes == expectedTotalCmds);
+        CHECK(WaitReadyCount(count, session, &totalRes, 1u) == 1u && totalRes == expectedTotalCmds);
         XAPU_RESULT result{};
-        CHECK(dequeue(session, &result) == S_OK);
+        CHECK(WaitDequeue(dequeue, session, &result) == S_OK);
         CHECK(result.opcode == opcode && result.voiceIndex == voice);
         CHECK(result.sequence == testSeq && result.options == testOpts && result.context == testCtx);
         CHECK(result.errorCode == status);
@@ -247,7 +266,7 @@ void testOpus(PFN_XApuConnect connect, PFN_XApuDisconnect disconnect, PFN_XApuEn
     uint32_t otherTotal = 0u;
     CHECK(enqueue(otherSession, &otherDecode, &otherTotal) == S_OK && otherTotal == 1u && count(session, nullptr) == 0u);
     XAPU_RESULT otherResult{};
-    CHECK(dequeue(otherSession, &otherResult) == S_OK);
+    CHECK(WaitDequeue(dequeue, otherSession, &otherResult) == S_OK);
     CHECK(otherResult.voiceIndex == voice && otherResult.errorCode == HRESULT_FROM_WIN32(ERROR_INVALID_STATE));
     CHECK(disconnect(otherSession) == S_OK);
 
@@ -266,22 +285,22 @@ void testOpus(PFN_XApuConnect connect, PFN_XApuDisconnect disconnect, PFN_XApuEn
     std::puts("PASS: Opus mono/stereo PCM, decoder continuity, session isolation, and buffer guards");
 
     constexpr uint32_t extraResults = 9u;
-    for (uint32_t i = 0; i < XAPU_DEFAULT_QUEUE_CAPACITY + extraResults; ++i) {
+    for (uint32_t i = 0; i < 2u + extraResults; ++i) {
         command.sequence = i;
         CHECK(enqueue(session, &command, nullptr) ==
-              (i < XAPU_DEFAULT_QUEUE_CAPACITY ? S_OK : XAPU_E_QUEUE_FULL));
+              (i < 2u ? S_OK : XAPU_E_QUEUE_FULL));
     }
-    CHECK(count(session, nullptr) == XAPU_DEFAULT_QUEUE_CAPACITY);
+    CHECK(count(session, nullptr) == 2u);
     CHECK(dequeue(session, reinterpret_cast<XAPU_RESULT*>(1)) == E_INVALIDARG);
-    for (uint32_t i = 0; i < XAPU_DEFAULT_QUEUE_CAPACITY; ++i) {
+    for (uint32_t i = 0; i < 2u; ++i) {
         XAPU_RESULT result{};
-        CHECK(dequeue(session, &result) == S_OK);
+        CHECK(WaitDequeue(dequeue, session, &result) == S_OK);
         CHECK(result.sequence == i && result.opcode == command.opcode && result.errorCode == E_NOTIMPL);
     }
     XAPU_RESULT result{};
     CHECK(dequeue(session, &result) == XAPU_E_PENDING_RESULTS);
     CHECK(enqueue(session, &command, nullptr) == S_OK);
-    CHECK(dequeue(session, &result) == S_OK && result.sequence == command.sequence);
+    CHECK(WaitDequeue(dequeue, session, &result) == S_OK && result.sequence == command.sequence);
     CHECK(disconnect(session) == S_OK);
     CHECK(dequeue(session, &result) == E_HANDLE && enqueue(session, &decode, nullptr) == E_HANDLE);
     CHECK(disconnect(session) == E_HANDLE && count(session, nullptr) == 0u);
@@ -311,7 +330,7 @@ void testDefaultOnAndDisableToggle(PFN_XApuConnect connect, PFN_XApuDisconnect d
     std::memcpy(openCmd.data() + 0x18u, &channels, sizeof(channels));
     CHECK(enqueue(session, openCmd.data(), nullptr) == S_OK);
     XAPU_RESULT res{};
-    CHECK(dequeue(session, &res) == S_OK && res.errorCode == S_OK);
+    CHECK(WaitDequeue(dequeue, session, &res) == S_OK && res.errorCode == S_OK);
 
     std::vector<float> pcm(static_cast<size_t>(frames) * channels);
     for (uint32_t i = 0; i < frames; ++i) {
@@ -333,7 +352,7 @@ void testDefaultOnAndDisableToggle(PFN_XApuConnect connect, PFN_XApuDisconnect d
     dec.outputBytes = kXApuOutputSlotStride;
     dec.outputPtr = outputSlot;
     CHECK(enqueue(session, &dec, nullptr) == S_OK);
-    CHECK(dequeue(session, &res) == S_OK && res.errorCode == S_OK);
+    CHECK(WaitDequeue(dequeue, session, &res) == S_OK && res.errorCode == S_OK);
     CHECK(res.outputBytes == frames * channels * sizeof(float));
 
     OpusStreamDecoder ref;
@@ -360,8 +379,8 @@ void testDefaultOnAndDisableToggle(PFN_XApuConnect connect, PFN_XApuDisconnect d
     dec.inputPtr = base;
     dec.inputBytes = 120u;
     dec.outputPtr = base + kXApuOutputRegionOffset;
-    CHECK(enqueue(session, &dec, nullptr) == S_OK && count(session, nullptr) == 1u);
-    CHECK(dequeue(session, &res) == S_OK && res.errorCode == S_OK);
+    CHECK(enqueue(session, &dec, nullptr) == S_OK && WaitReadyCount(count, session, nullptr, 1u) == 1u);
+    CHECK(WaitDequeue(dequeue, session, &res) == S_OK && res.errorCode == S_OK);
     CHECK(std::all_of(base + kXApuOutputRegionOffset, base + kXApuOutputRegionOffset + kXApuOutputSlotStride,
                       [](uint8_t b) { return b == 0u; }));
     CHECK(disconnect(session) == S_OK);
@@ -391,7 +410,7 @@ void testMultiRateFrameSizesAndStreamParam(PFN_XApuConnect connect, PFN_XApuDisc
     std::memcpy(openCmd.data() + 0x18u, &channels, sizeof(channels));
     CHECK(enqueue(session, openCmd.data(), nullptr) == S_OK);
     XAPU_RESULT res{};
-    CHECK(dequeue(session, &res) == S_OK && res.errorCode == S_OK);
+    CHECK(WaitDequeue(dequeue, session, &res) == S_OK && res.errorCode == S_OK);
 
     // Build a 20 ms 48 kHz stereo CELT packet (TOC + payload).
     std::vector<float> srcPcm(960u * 2u);
@@ -423,9 +442,9 @@ void testMultiRateFrameSizesAndStreamParam(PFN_XApuConnect connect, PFN_XApuDisc
         dec.outputBytes = outBytes;
         dec.outputPtr = outputSlot;
         CHECK(enqueue(session, &dec, nullptr) == S_OK);
-        CHECK(count(session, nullptr) == 1u);
+        CHECK(WaitReadyCount(count, session, nullptr, 1u) == 1u);
         XAPU_RESULT r{};
-        CHECK(dequeue(session, &r) == S_OK);
+        CHECK(WaitDequeue(dequeue, session, &r) == S_OK);
         CHECK(r.errorCode == S_OK && r.outputBytes == expectedBytes);
         std::vector<float> actual(static_cast<size_t>(expectedFrames) * channels);
         if (expectedBytes > 0u) {
@@ -500,7 +519,7 @@ void testStreamParamPreSkipAndMmcssNoDemote(const std::filesystem::path& xapuDir
     std::memcpy(openCmd.data() + 0x18u, &channels, sizeof(channels));
     CHECK(enqueue(session, openCmd.data(), nullptr) == S_OK);
     XAPU_RESULT res{};
-    CHECK(dequeue(session, &res) == S_OK && res.errorCode == S_OK);
+    CHECK(WaitDequeue(dequeue, session, &res) == S_OK && res.errorCode == S_OK);
 
     auto encodePkt = [](uint32_t pktIdx) {
         std::vector<float> pcm(static_cast<size_t>(frames) * channels);
@@ -537,7 +556,7 @@ void testStreamParamPreSkipAndMmcssNoDemote(const std::filesystem::path& xapuDir
     dec.outputBytes = kXApuOutputSlotStride;
     dec.outputPtr = outputSlot;
     CHECK(enqueue(session, &dec, nullptr) == S_OK);
-    CHECK(dequeue(session, &res) == S_OK && res.errorCode == S_OK);
+    CHECK(WaitDequeue(dequeue, session, &res) == S_OK && res.errorCode == S_OK);
     constexpr uint32_t kPreSkip = 312u;
     constexpr uint32_t kEmitBytes312 = (frames - kPreSkip) * channels * static_cast<uint32_t>(sizeof(float));
     CHECK(res.outputBytes == kEmitBytes312);
@@ -551,20 +570,20 @@ void testStreamParamPreSkipAndMmcssNoDemote(const std::filesystem::path& xapuDir
 
     // 2. Multi-packet pre-skip (1200 frames = skip entire pkt0 (960) + first 240 of pkt1).
     XAPU_COMMAND_HEADER resetHdr{XAPU_CMD_RESET_STREAM, voice, 0u};
-    CHECK(enqueue(session, &resetHdr, nullptr) == S_OK && dequeue(session, &res) == S_OK && res.errorCode == S_OK);
+    CHECK(enqueue(session, &resetHdr, nullptr) == S_OK && WaitDequeue(dequeue, session, &res) == S_OK && res.errorCode == S_OK);
     dec.streamParam = 1200u;
     std::memcpy(inputSlot, pkt0.data(), pkt0.size());
     dec.inputBytes = static_cast<uint32_t>(pkt0.size());
     std::memset(outputSlot, 0x5Au, kXApuOutputSlotStride);
     CHECK(enqueue(session, &dec, nullptr) == S_OK);
-    CHECK(dequeue(session, &res) == S_OK && res.errorCode == S_OK && res.outputBytes == 0u);
+    CHECK(WaitDequeue(dequeue, session, &res) == S_OK && res.errorCode == S_OK && res.outputBytes == 0u);
     CHECK(std::all_of(outputSlot, outputSlot + kXApuOutputSlotStride, [](uint8_t b) { return b == 0u; }));
 
     dec.streamParam = 0u;
     std::memcpy(inputSlot, pkt1.data(), pkt1.size());
     dec.inputBytes = static_cast<uint32_t>(pkt1.size());
     CHECK(enqueue(session, &dec, nullptr) == S_OK);
-    CHECK(dequeue(session, &res) == S_OK && res.errorCode == S_OK);
+    CHECK(WaitDequeue(dequeue, session, &res) == S_OK && res.errorCode == S_OK);
     constexpr uint32_t kRemSkip = 240u;
     constexpr uint32_t kEmitBytes240 = (frames - kRemSkip) * channels * static_cast<uint32_t>(sizeof(float));
     CHECK(res.outputBytes == kEmitBytes240);
@@ -578,10 +597,10 @@ void testStreamParamPreSkipAndMmcssNoDemote(const std::filesystem::path& xapuDir
     dec.streamParam = 1500u;
     std::memcpy(inputSlot, pkt0.data(), pkt0.size());
     dec.inputBytes = static_cast<uint32_t>(pkt0.size());
-    CHECK(enqueue(session, &dec, nullptr) == S_OK && dequeue(session, &res) == S_OK && res.outputBytes == 0u);
-    CHECK(enqueue(session, &resetHdr, nullptr) == S_OK && dequeue(session, &res) == S_OK && res.errorCode == S_OK);
+    CHECK(enqueue(session, &dec, nullptr) == S_OK && WaitDequeue(dequeue, session, &res) == S_OK && res.outputBytes == 0u);
+    CHECK(enqueue(session, &resetHdr, nullptr) == S_OK && WaitDequeue(dequeue, session, &res) == S_OK && res.errorCode == S_OK);
     dec.streamParam = 0u;
-    CHECK(enqueue(session, &dec, nullptr) == S_OK && dequeue(session, &res) == S_OK &&
+    CHECK(enqueue(session, &dec, nullptr) == S_OK && WaitDequeue(dequeue, session, &res) == S_OK &&
           res.errorCode == S_OK && res.outputBytes == frames * channels * sizeof(float));
 
     // 4. Cross-DLL MMCSS non-demotion test on a dedicated audio worker thread:
@@ -606,7 +625,7 @@ void testStreamParamPreSkipAndMmcssNoDemote(const std::filesystem::path& xapuDir
         XAPU_COMMAND_HEADER h{XAPU_CMD_RESET_STREAM, voice, 0u};
         CHECK(enqueue(session, &h, nullptr) == S_OK);
         XAPU_RESULT wr{};
-        CHECK(dequeue(session, &wr) == S_OK);
+        CHECK(WaitDequeue(dequeue, session, &wr) == S_OK);
         prioAfterXapu = GetThreadPriority(GetCurrentThread());
 
         // Trigger AcpHal.dll BoostAudioThreadPriorityOnce() on the SAME thread
@@ -683,7 +702,7 @@ void testCrossDllSharedHost(const std::filesystem::path& xapuDir,
     std::memcpy(openBuf + 0x18, &channels, sizeof(channels));
     CHECK(enqueue(session, openBuf, nullptr) == S_OK);
     XAPU_RESULT res{};
-    CHECK(dequeue(session, &res) == S_OK && res.errorCode == S_OK);
+    CHECK(WaitDequeue(dequeue, session, &res) == S_OK && res.errorCode == S_OK);
 
     std::vector<uint8_t> pkt(24u, 0u);
     pkt[0] = 0xF8u; // CELT FB 20 ms mono, 1 frame
@@ -701,7 +720,7 @@ void testCrossDllSharedHost(const std::filesystem::path& xapuDir,
     cmd.outputBytes = 960u * sizeof(float);
     cmd.outputPtr = bytes + 0x14000u;
     CHECK(enqueue(session, &cmd, nullptr) == S_OK);
-    CHECK(dequeue(session, &res) == S_OK && res.errorCode == S_OK);
+    CHECK(WaitDequeue(dequeue, session, &res) == S_OK && res.errorCode == S_OK);
 
     audio::PcCompatAudioTelemetrySnapshot after{};
     CHECK(shared->GetTelemetrySnapshot(&after) == 0);
@@ -722,7 +741,7 @@ void testAsyncBatchOrderingSlotReuseAndPerf(PFN_XApuConnect connect, PFN_XApuDis
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_XAPU_ASYNC_DECODE", nullptr));
 
-    XAPU_CONNECT_CONFIG cfg{1u, 256u, 2u, XAPU_DEFAULT_SHARED_MEM_BYTES, 0u, 1u};
+    XAPU_CONNECT_CONFIG cfg{1u, 256u, 4u, XAPU_DEFAULT_SHARED_MEM_BYTES, 0u, 1u};
     XAPU_SHARED_MEMORY shared{};
     XAPU_HANDLE session = nullptr;
     CHECK(connect(&cfg, &shared, &session) == S_OK && session && shared.baseAddress);
@@ -746,7 +765,7 @@ void testAsyncBatchOrderingSlotReuseAndPerf(PFN_XApuConnect connect, PFN_XApuDis
         std::memcpy(openBuf + 0x18u, &kChannels, sizeof(kChannels));
         CHECK(enqueue(session, openBuf, nullptr) == S_OK);
         XAPU_RESULT r{};
-        CHECK(dequeue(session, &r) == S_OK && r.errorCode == S_OK);
+        CHECK(WaitDequeue(dequeue, session, &r) == S_OK && r.errorCode == S_OK);
         CHECK(Succeeded(refs[v].Initialize(48000u, kChannels)));
 
         for (uint32_t round = 0u; round < kRounds; ++round) {
@@ -788,13 +807,13 @@ void testAsyncBatchOrderingSlotReuseAndPerf(PFN_XApuConnect connect, PFN_XApuDis
             CHECK(enqueue(session, &cmd, nullptr) == S_OK);
         }
     }
-    CHECK(count(session, nullptr) == kTotalJobs);
+    CHECK(WaitReadyCount(count, session, nullptr, kTotalJobs) == kTotalJobs);
     for (uint32_t round = 0u; round < kRounds; ++round) {
         for (uint32_t v = 0u; v < kVoices; ++v) {
             const uint32_t slot = round * kVoices + v;
             auto* outSlot = base + kXApuOutputRegionOffset + static_cast<size_t>(slot) * kXApuOutputSlotStride;
             XAPU_RESULT r{};
-            CHECK(dequeue(session, &r) == S_OK);
+            CHECK(WaitDequeue(dequeue, session, &r) == S_OK);
             CHECK(r.opcode == XAPU_CMD_DECODE_PACKET && r.voiceIndex == v * 2u &&
                   r.sequence == 0x100u + slot && r.errorCode == S_OK &&
                   r.outputPtr == outSlot && r.outputBytes == kXApuOutputSlotStride);
@@ -831,7 +850,7 @@ void testAsyncBatchOrderingSlotReuseAndPerf(PFN_XApuConnect connect, PFN_XApuDis
     CHECK(enqueue(session, &reuseCmd, nullptr) == S_OK);
     for (uint32_t f = 1u; f <= 4u; ++f) {
         XAPU_RESULT r{};
-        CHECK(dequeue(session, &r) == S_OK && r.errorCode == S_OK && r.sequence == f);
+        CHECK(WaitDequeue(dequeue, session, &r) == S_OK && r.errorCode == S_OK && r.sequence == f);
     }
     std::vector<float> afterReset(static_cast<size_t>(kFrames) * kChannels);
     std::memcpy(afterReset.data(), sharedOut0, kXApuOutputSlotStride);
@@ -865,7 +884,7 @@ void testAsyncBatchOrderingSlotReuseAndPerf(PFN_XApuConnect connect, PFN_XApuDis
         totalEnqueueUs += static_cast<double>(t1.QuadPart - t0.QuadPart) * 1e6 / static_cast<double>(freq.QuadPart);
         for (uint32_t s = 0u; s < kTotalJobs; ++s) {
             XAPU_RESULT r{};
-            CHECK(dequeue(session, &r) == S_OK && r.errorCode == S_OK && r.sequence == s);
+            CHECK(WaitDequeue(dequeue, session, &r) == S_OK && r.errorCode == S_OK && r.sequence == s);
         }
     }
     const double avgEnqueueUs = totalEnqueueUs / static_cast<double>(kPerfBatches * kTotalJobs);
@@ -899,7 +918,7 @@ void testGdkxEventAndCounters(PFN_XApuConnect connect, PFN_XApuDisconnect discon
     uint32_t totalCmd = 0u;
     CHECK(enqueue(session, &cmd, &totalCmd) == S_OK && totalCmd == 1u);
     CHECK(WaitForSingleObject(out.resultReadyEvent, 0u) == WAIT_TIMEOUT);
-    CHECK(count(session, &totalRes) == 1u && totalRes == 1u);
+    CHECK(WaitReadyCount(count, session, &totalRes, 1u) == 1u && totalRes == 1u);
 
     // Command with SignalOnCompletion must signal resultReadyEvent.
     cmd.sequence = 102u;
@@ -909,9 +928,9 @@ void testGdkxEventAndCounters(PFN_XApuConnect connect, PFN_XApuDisconnect discon
     CHECK(count(session, &totalRes) == 2u && totalRes == 2u);
 
     XAPU_RESULT r{};
-    CHECK(dequeue(session, &r) == S_OK && r.sequence == 101u && r.options == XAPU_CMD_OPT_NONE &&
+    CHECK(WaitDequeue(dequeue, session, &r) == S_OK && r.sequence == 101u && r.options == XAPU_CMD_OPT_NONE &&
           r.context == reinterpret_cast<void*>(0xBEEFu) && r.errorCode == S_OK);
-    CHECK(dequeue(session, &r) == S_OK && r.sequence == 102u && r.options == XAPU_CMD_OPT_SIGNAL_ON_COMPLETION &&
+    CHECK(WaitDequeue(dequeue, session, &r) == S_OK && r.sequence == 102u && r.options == XAPU_CMD_OPT_SIGNAL_ON_COMPLETION &&
           r.errorCode == S_OK);
     // totalResultCount remains monotonic (2) even when ready queue is empty (0).
     CHECK(count(session, &totalRes) == 0u && totalRes == 2u);
@@ -940,7 +959,7 @@ int main() {
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", L"0"));
 
     // 1. Validate error paths on XApuConnect.
-    XAPU_CONNECT_CONFIG cfg{1u, 256u, 2u, 0x104000u, 0u, 1u};
+    XAPU_CONNECT_CONFIG cfg{1u, 256u, 8u, 0x104000u, 0u, 1u};
     XAPU_SHARED_MEMORY shared{};
     XAPU_HANDLE session = nullptr;
     CHECK(connect(&cfg, &shared, nullptr) == E_INVALIDARG);
@@ -1020,22 +1039,22 @@ int main() {
     } frame{};
     std::memset(frame.tailGuard, 0xCC, sizeof(frame.tailGuard));
 
-    CHECK(dequeue(session, &frame.result) == S_OK);
+    CHECK(WaitDequeue(dequeue, session, &frame.result) == S_OK);
     CHECK(frame.result.opcode == XAPU_CMD_OPEN_STREAM && frame.result.voiceIndex == voiceIdx && frame.result.errorCode == S_OK);
 
-    CHECK(dequeue(session, &frame.result) == S_OK);
+    CHECK(WaitDequeue(dequeue, session, &frame.result) == S_OK);
     CHECK(frame.result.opcode == XAPU_CMD_DECODE_PACKET && frame.result.voiceIndex == voiceIdx &&
           frame.result.errorCode == S_OK && frame.result.outputFrameCount == 0x3C0u &&
           frame.result.outputBytes == 0x1E00u && frame.result.outputPtr == decodeCmd.outputPtr &&
           frame.result.inputDataLength == decodeCmd.inputBytes && frame.result.inputData == decodeCmd.inputPtr);
 
-    CHECK(dequeue(session, &frame.result) == S_OK);
+    CHECK(WaitDequeue(dequeue, session, &frame.result) == S_OK);
     CHECK(frame.result.opcode == XAPU_CMD_RESET_STREAM && frame.result.voiceIndex == voiceIdx);
 
-    CHECK(dequeue(session, &frame.result) == S_OK);
+    CHECK(WaitDequeue(dequeue, session, &frame.result) == S_OK);
     CHECK(frame.result.opcode == XAPU_CMD_CLOSE_STREAM && frame.result.voiceIndex == voiceIdx);
 
-    CHECK(dequeue(session, &frame.result) == S_OK);
+    CHECK(WaitDequeue(dequeue, session, &frame.result) == S_OK);
     CHECK(frame.result.opcode == 99u && frame.result.voiceIndex == voiceIdx && frame.result.errorCode == S_OK);
 
     // Ensure guard bytes past 0x50 (80) bytes were never touched.
@@ -1065,7 +1084,7 @@ int main() {
     for (int t = 0; t < 4; ++t) {
         workers.emplace_back([&, t]() {
             for (uint32_t i = 0; i < 400u; ++i) {
-                XAPU_COMMAND_HEADER h{XAPU_CMD_RESET_STREAM, static_cast<uint32_t>(t * 1000 + i), 0u};
+                XAPU_COMMAND_HEADER h{XAPU_CMD_RESET_STREAM, static_cast<uint32_t>(t * 64 + i % 64), 0u};
                 const HRESULT hr = enqueue(mtSession, &h, nullptr);
                 CHECK(hr == S_OK || hr == XAPU_E_QUEUE_FULL);
             }
@@ -1074,10 +1093,10 @@ int main() {
     for (auto& th : workers) th.join();
     uint32_t mtTotalRes = 0u;
     const uint32_t remaining = count(mtSession, &mtTotalRes);
-    CHECK(remaining == XAPU_DEFAULT_QUEUE_CAPACITY && mtTotalRes == remaining);
+    CHECK(remaining == 512u && mtTotalRes == remaining);
     for (uint32_t i = 0; i < remaining; ++i) {
         XAPU_RESULT r{};
-        CHECK(dequeue(mtSession, &r) == S_OK && r.opcode == XAPU_CMD_RESET_STREAM);
+        CHECK(WaitDequeue(dequeue, mtSession, &r) == S_OK && r.opcode == XAPU_CMD_RESET_STREAM);
     }
     CHECK(count(mtSession, nullptr) == 0u);
     CHECK(disconnect(mtSession) == S_OK);
@@ -1095,4 +1114,3 @@ int main() {
     std::puts("ALL XAPU TESTS PASSED");
     return 0;
 }
-
