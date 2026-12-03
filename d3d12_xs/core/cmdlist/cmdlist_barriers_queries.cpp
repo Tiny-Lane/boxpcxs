@@ -705,13 +705,11 @@ HRESULT RecordValueWait(ScarlettCommandList* self, UINT_PTR address, UINT compar
     auto* side = GetOrCreateSideState(self);
     if (!side) return E_OUTOFMEMORY;
     if (!side->recordedValueWrites.empty() && self->desktop) {
-        const auto type = GetCachedListTypeFromSide(self, *side);
-        // Escaped native identities cannot change recording object. Retain
-        // the whole-list wait on Direct/Copy, as before position splitting.
-        if (!self->nativeIdentityPinned || type == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
-            const HRESULT hr = SealValuePrefix(self, *side);
-            if (FAILED(hr)) return hr;
-        }
+        // Never hoist a wait ahead of an earlier value write on the same list:
+        // trapping the producer write behind its own consumer wait deadlocks
+        // cross-queue handoffs (e.g. Direct -> AsyncCompute -> Direct).
+        const HRESULT hr = SealValuePrefix(self, *side);
+        if (FAILED(hr)) return hr;
     }
     try {
         side->recordedValueWaits.push_back({resolved, reference, mask, comparison, flags, is64Bit});

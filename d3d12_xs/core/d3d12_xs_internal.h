@@ -71,6 +71,7 @@ inline bool SehCopyCurrentProcessMemory(void* dest, const void* src, SIZE_T byte
 
 namespace pc_compat::d3d12_internal {
 
+size_t FormatLastSyncTimeoutForCrash(char* out, size_t capacity) noexcept;
 using Microsoft::WRL::ComPtr;
 namespace pipeline_binding = pc_compat::scarlett_pipeline;
 
@@ -1090,10 +1091,13 @@ struct ScarlettCommandList {
         ComPtr<ID3D12GraphicsCommandList> list;
         ComPtr<ID3D12Fence> fence;
         UINT64 value = 0;
+        bool everUnwrapped = false;
     } nativeSpare;
     UINT nativeNodeMask = 0;
     D3D12_COMMAND_LIST_TYPE titleListType = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    bool nativeIdentityPinned = false; // private data or external native interface
+    bool externalNativeUnwrapActive = false;    // external native pass currently holds unwrapped desktop list
+    bool externalNativeUsedInRecording = false; // current native segment recorded external native commands
+    bool desktopEverUnwrapped = false;          // current desktop COM object was exposed externally; never pool-recycle
 
     // Closed prefixes of a logical recording, submitted in command order.
     // Only the parent owns the prefixes; scheduler packets retain the parent

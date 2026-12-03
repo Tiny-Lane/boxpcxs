@@ -1,4 +1,5 @@
 #include "d3d12_xs_abi.h"
+#include "../common/scarlett_native_unwrap.h"
 
 #include <dxgi1_4.h>
 #include <d3dcompiler.h>
@@ -795,6 +796,147 @@ bool TestScarlettInterleavedValueSegments(void* device, ID3D12Device* desktop,
     return ok;
 }
 
+// Regression for cross-queue AB-BA deadlock: a pooled Direct command list that
+// previously underwent external native unwrapping (e.g. FSR pass) and SetPrivateData
+// must still seal its prefix before a subsequent value wait and preserve private data.
+bool TestScarlettUnwrappedAndPrivateDataValueSplit(void* device, ID3D12Device* desktop,
+    const FARPROC* vtable, IUnknown* directQueue, IUnknown* computeQueue)
+{
+    using CreateAllocator = HRESULT (STDMETHODCALLTYPE*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**);
+    using CreateList = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandListDesc*,
+        ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
+    using GetPrivateDataFn = HRESULT (STDMETHODCALLTYPE*)(void*, REFGUID, UINT*, void*);
+    using SetPrivateDataFn = HRESULT (STDMETHODCALLTYPE*)(void*, REFGUID, UINT, const void*);
+    using SetPrivateDataIfaceFn = HRESULT (STDMETHODCALLTYPE*)(void*, REFGUID, const IUnknown*);
+    using SetNameFn = HRESULT (STDMETHODCALLTYPE*)(void*, LPCWSTR);
+    using Close = HRESULT (STDMETHODCALLTYPE*)(void*);
+    using Reset = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12CommandAllocator*, ID3D12PipelineState*, UINT);
+    using WaitValue = void (STDMETHODCALLTYPE*)(void*, UINT_PTR, UINT, UINT64, UINT);
+    using WriteValue = void (STDMETHODCALLTYPE*)(void*, UINT_PTR, UINT64, UINT64, UINT);
+    using Execute = void (STDMETHODCALLTYPE*)(void*, UINT, void* const*, UINT64, UINT);
+    using Signal = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64);
+
+    const auto createAlloc = std::bit_cast<CreateAllocator>(vtable[0x48 / sizeof(FARPROC)]);
+    const auto create = std::bit_cast<CreateList>(vtable[0x248 / sizeof(FARPROC)]);
+    ComPtr<ID3D12CommandAllocator> directAlloc[2], computeAlloc;
+    if (FAILED(createAlloc(device, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
+                           reinterpret_cast<void**>(directAlloc[0].GetAddressOf()))) ||
+        FAILED(createAlloc(device, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
+                           reinterpret_cast<void**>(directAlloc[1].GetAddressOf()))) ||
+        FAILED(createAlloc(device, D3D12_COMMAND_LIST_TYPE_COMPUTE, __uuidof(ID3D12CommandAllocator),
+                           reinterpret_cast<void**>(computeAlloc.GetAddressOf())))) return false;
+
+    ComPtr<IUnknown> directList, computeList;
+    const ScarlettCommandListDesc directDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 6u, 1u, 0u};
+    const ScarlettCommandListDesc computeDesc{D3D12_COMMAND_LIST_TYPE_COMPUTE, 6u, 1u, 0u};
+    if (FAILED(create(device, &directDesc, directAlloc[0].Get(), nullptr, __uuidof(ID3D12GraphicsCommandList),
+                      reinterpret_cast<void**>(directList.GetAddressOf()))) ||
+        FAILED(create(device, &computeDesc, computeAlloc.Get(), nullptr, __uuidof(ID3D12GraphicsCommandList),
+                      reinterpret_cast<void**>(computeList.GetAddressOf())))) return false;
+
+    const auto* dvt = *reinterpret_cast<const FARPROC* const*>(directList.Get());
+    const auto* cvt = *reinterpret_cast<const FARPROC* const*>(computeList.Get());
+    const auto getPriv = std::bit_cast<GetPrivateDataFn>(dvt[0x18 / sizeof(FARPROC)]);
+    const auto setPriv = std::bit_cast<SetPrivateDataFn>(dvt[0x20 / sizeof(FARPROC)]);
+    const auto setPrivIface = std::bit_cast<SetPrivateDataIfaceFn>(dvt[0x28 / sizeof(FARPROC)]);
+    const auto setName = std::bit_cast<SetNameFn>(dvt[0x30 / sizeof(FARPROC)]);
+    const auto dClose = std::bit_cast<Close>(dvt[0x48 / sizeof(FARPROC)]);
+    const auto dReset = std::bit_cast<Reset>(dvt[0x458 / sizeof(FARPROC)]);
+    const auto dWait = std::bit_cast<WaitValue>(dvt[0x250 / sizeof(FARPROC)]);
+    const auto dWrite = std::bit_cast<WriteValue>(dvt[0x240 / sizeof(FARPROC)]);
+    const auto cClose = std::bit_cast<Close>(cvt[0x48 / sizeof(FARPROC)]);
+    const auto cWait = std::bit_cast<WaitValue>(cvt[0x250 / sizeof(FARPROC)]);
+    const auto cWrite = std::bit_cast<WriteValue>(cvt[0x240 / sizeof(FARPROC)]);
+
+    // Frame 1: simulate amd_fidelityfx_xbox unwrapping the pooled Direct list + title SetPrivateData.
+    constexpr GUID kTestBytesGuid = {0x9B31A210u, 0x4C22u, 0x4E81u, {0x81u, 0x10u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u}};
+    constexpr GUID kTestIfaceGuid = {0x9B31A211u, 0x4C22u, 0x4E81u, {0x81u, 0x10u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x78u}};
+    constexpr GUID kDebugObjectNameW = {0x429b8c22u, 0x9188u, 0x4b0cu, {0x87u, 0x42u, 0xacu, 0xb0u, 0xbfu, 0x85u, 0xc2u, 0x00u}};
+    const UINT32 privMagic = 0x5A17C0DEu;
+    ComPtr<ID3D12Fence> privFence;
+    if (FAILED(desktop->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(privFence.GetAddressOf())))) return false;
+    const wchar_t* kListLabel = L"PooledDirectList";
+    if (FAILED(setPriv(directList.Get(), kTestBytesGuid, sizeof(privMagic), &privMagic)) ||
+        FAILED(setPrivIface(directList.Get(), kTestIfaceGuid, privFence.Get())) ||
+        FAILED(setName(directList.Get(), kListLabel))) return false;
+    {
+        ComPtr<ID3D12GraphicsCommandList> nativeCmd;
+        bool wrapped = false;
+        if (!pc_compat::UnwrapScarlettNativeCommandList(directList.Get(), nativeCmd, &wrapped) ||
+            !wrapped || !nativeCmd) return false;
+        ComPtr<pc_compat::IScarlettExternalPassNotifier> notifier;
+        if (!pc_compat::QueryScarlettExternalPassNotifier(directList.Get(), notifier) || !notifier) return false;
+        pc_compat::ScopedExternalNativeComputePass passScope(notifier.Get());
+    }
+    if (FAILED(dClose(directList.Get()))) return false;
+    if (FAILED(dReset(directList.Get(), directAlloc[1].Get(), nullptr, 0u))) return false;
+
+    // Frame 2: same Direct list reused for Write(FA10=1) -> Wait(FA18==1), while Compute waits FA10 -> writes FA18.
+    auto* values = static_cast<volatile UINT64*>(VirtualAlloc(
+        nullptr, 8u * 1024u * 1024u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!values) return false;
+    const auto addrA = reinterpret_cast<UINT_PTR>(values + 0);
+    const auto addrB = reinterpret_cast<UINT_PTR>(values + 1);
+    dWrite(directList.Get(), addrA, 1ull, 0ull, 0u);
+    dWait(directList.Get(), addrB, D3D12_COMPARISON_FUNC_GREATER_EQUAL, 1ull, 1u);
+    cWait(computeList.Get(), addrA, D3D12_COMPARISON_FUNC_GREATER_EQUAL, 1ull, 0u);
+    cWrite(computeList.Get(), addrB, 1ull, 0ull, 0u);
+
+    bool ok = SUCCEEDED(dClose(directList.Get())) && SUCCEEDED(cClose(computeList.Get()));
+    ComPtr<ID3D12Fence> done;
+    ok &= SUCCEEDED(desktop->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(done.GetAddressOf())));
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    ok &= event != nullptr;
+    const auto* dqt = *reinterpret_cast<const FARPROC* const*>(directQueue);
+    const auto* cqt = *reinterpret_cast<const FARPROC* const*>(computeQueue);
+    if (ok) {
+        void* cl[]{computeList.Get()};
+        void* dl[]{directList.Get()};
+        // Submit Compute first (held on addrA), then Direct (must publish addrA prefix before waiting on addrB).
+        std::bit_cast<Execute>(cqt[0x118 / sizeof(FARPROC)])(computeQueue, 1u, cl, 1ull, 0u);
+        std::bit_cast<Execute>(dqt[0x118 / sizeof(FARPROC)])(directQueue, 1u, dl, 1ull, 0u);
+        const HRESULT sig = std::bit_cast<Signal>(dqt[0x80 / sizeof(FARPROC)])(directQueue, done.Get(), 1ull);
+        ok = SUCCEEDED(sig) &&
+             SUCCEEDED(done->SetEventOnCompletion(1ull, event)) &&
+             WaitForSingleObject(event, 5000u) == WAIT_OBJECT_0 &&
+             values[0] == 1ull && values[1] == 1ull;
+    }
+    if (ok) {
+        UINT32 readMagic = 0u;
+        UINT readSize = sizeof(readMagic);
+        ComPtr<IUnknown> readIface;
+        UINT ifaceSize = sizeof(IUnknown*);
+        wchar_t nameBuf[64]{};
+        UINT nameBytes = sizeof(nameBuf);
+        ok &= SUCCEEDED(getPriv(directList.Get(), kTestBytesGuid, &readSize, &readMagic)) &&
+              readSize == sizeof(readMagic) && readMagic == privMagic &&
+              SUCCEEDED(getPriv(directList.Get(), kTestIfaceGuid, &ifaceSize,
+                                reinterpret_cast<void**>(readIface.GetAddressOf()))) &&
+              readIface.Get() == static_cast<IUnknown*>(privFence.Get()) &&
+              SUCCEEDED(getPriv(directList.Get(), kDebugObjectNameW, &nameBytes, nameBuf)) &&
+              nameBytes == wcslen(kListLabel) * sizeof(wchar_t) &&
+              std::memcmp(nameBuf, kListLabel, nameBytes) == 0;
+        // Clearing PrivateData/Interface must drop wrapper refcounts cleanly without dual native leaks.
+        readIface.Reset();
+        UINT clearedSize = sizeof(readMagic);
+        ok &= SUCCEEDED(setPriv(directList.Get(), kTestBytesGuid, 0u, nullptr)) &&
+              getPriv(directList.Get(), kTestBytesGuid, &clearedSize, &readMagic) == DXGI_ERROR_NOT_FOUND &&
+              clearedSize == 0u &&
+              SUCCEEDED(setPrivIface(directList.Get(), kTestIfaceGuid, nullptr));
+        // Only privFence itself should hold a ref after clearing SetPrivateDataInterface.
+        privFence->AddRef();
+        const ULONG refsAfterClear = privFence->Release();
+        ok &= (refsAfterClear == 1u);
+    }
+    if (event) CloseHandle(event);
+    directList.Reset();
+    computeList.Reset();
+    if (ok) VirtualFree(const_cast<UINT64*>(values), 0, MEM_RELEASE);
+    std::puts(ok ? "PASS: externally unwrapped + private-data Direct list splits value-wait prefix without deadlock"
+                 : "FAIL: externally unwrapped Direct list deadlocked or lost private data");
+    return ok;
+}
+
 bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPROC* vtable)
 {
     using CreateQueue = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandQueueDesc*, REFIID, void**);
@@ -861,6 +1003,7 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
             D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT) ||
         !TestScarlettInterleavedValueSegments(device, desktop, vtable, directQueue.Get(), computeQueue.Get(),
             D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE)) return false;
+    if (!TestScarlettUnwrappedAndPrivateDataValueSplit(device, desktop, vtable, directQueue.Get(), computeQueue.Get())) return false;
 
     ComPtr<ID3D12CommandAllocator> allocator;
     if (FAILED(desktop->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,

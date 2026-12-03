@@ -68,8 +68,15 @@ struct CommandListCoreSideState {
     std::vector<ComPtr<IUnknown>> retainedClearLeases;
     std::vector<ScarlettRecordedValueWait> recordedValueWaits;
     std::vector<ScarlettRecordedValueWrite> recordedValueWrites;
+    struct PrivateDataEntry {
+        GUID guid{};
+        std::vector<uint8_t> bytes;
+        ComPtr<IUnknown> iface;
+        bool isInterface = false;
+    };
     std::wstring debugName;
     bool hasDebugName = false;
+    std::vector<PrivateDataEntry> privateData;
     bool sealingValuePrefix = false;
     UINT openNativeQueries = 0;
     ID3D12Resource* predicationBuffer = nullptr;
