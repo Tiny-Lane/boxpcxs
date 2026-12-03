@@ -1,5 +1,5 @@
-// Optimized translated-compute state caches, token/CBV hashing,
-// cross-format alias twin scanning/sync, bind-same fast path, special
+// Translated-compute state, descriptor scanning,
+// cross-format alias twin scanning/sync, special
 // user-data helper, ambient bound-table resolution, direct UAV shadow sync,
 // and heap/pipeline/root-VA state application helpers.
 
@@ -47,50 +47,6 @@ thread_local ScopedFallbackComputeUavShadowSync* g_currentFallbackUavShadowSync 
 thread_local std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry>
     g_fallbackUavShadowScratch{};
 
-
-bool HashOptCbvSlices(
-    const OptTrackedCbvSlice* slices,
-    UINT count,
-    uint64_t& outLo,
-    uint64_t& outHi) noexcept
-{
-    uint64_t h0 = 0x9E3779B185EBCA87ull ^ static_cast<uint64_t>(count);
-    uint64_t h1 = 0xC2B2AE3D27D4EB4Full;
-    for (UINT i = 0u; i < count; ++i) {
-        UINT64 sliceHash = 0ull;
-        if (!ComputeFastFullContentHash64(slices[i].titleAddr, slices[i].bytes, sliceHash)) {
-            outLo = 0ull;
-            outHi = 0ull;
-            return false;
-        }
-        h0 ^= sliceHash + 0x9E3779B97F4A7C15ull + (h0 << 6u) + (h0 >> 2u);
-        h1 ^= (sliceHash ^ slices[i].titleAddr ^ static_cast<uint64_t>(slices[i].bytes)) * 0x100000001B3ull;
-    }
-    outLo = h0;
-    outHi = h1;
-    return true;
-}
-
-void HashOptTokenStep(const uint64_t q[4], uint64_t& h0, uint64_t& h1) noexcept
-{
-    if ((q[0] | q[1] | q[2] | q[3]) == 0ull) {
-        h0 *= 0x100000001B3ull;
-        h1 ^= 0x9E3779B97F4A7C15ull + (h1 << 6u) + (h1 >> 2u);
-        return;
-    }
-    for (size_t k = 0u; k < 4u; ++k) {
-        h0 ^= q[k];
-        h0 *= 0x100000001B3ull;
-        h1 ^= q[k] + 0x9E3779B97F4A7C15ull + (h1 << 6u) + (h1 >> 2u);
-    }
-}
-
-void FinalizeOptTokenDigest(
-    uint64_t h0, uint64_t h1, UINT count, uint64_t& outLo, uint64_t& outHi) noexcept
-{
-    outLo = h0 ^ (static_cast<uint64_t>(count) * 0x9E3779B185EBCA87ull);
-    outHi = h1 ^ (static_cast<uint64_t>(count) * 0xC2B2AE3D27D4EB4Full);
-}
 
 void RetainExternalObjectForComputeTrampoline(void* ctx, IUnknown* obj) noexcept
 {
@@ -264,25 +220,16 @@ try
     if (UINT64{tableCount} * sizeof(Bridge::CpuMirrorToken) > UINTPTR_MAX - titleHandle) {
         return;
     }
-    res.allSlotsMirrored = true;
     res.ordinarySrvOnly = true;
     constexpr UINT kChunkTokens = 256u;
-    constexpr UINT kMaxTrackedCbvSlots = 16u;
-    constexpr UINT kMaxTotalCbvHashBytes = 65536u;
     constexpr size_t kQwordsPerToken = sizeof(Bridge::CpuMirrorToken) / sizeof(uint64_t);
     Bridge::CpuMirrorToken chunk[kChunkTokens];
     const auto* const srcBase = reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(titleHandle));
 
-    uint64_t h0 = 0xCBF29CE484222325ull;
-    uint64_t h1 = 0x9E3779B97F4A7C15ull ^ titleHandle;
-    uint64_t populatedH0 = h0;
-    uint64_t populatedH1 = h1;
     const UINT umaCap = (tableCount > 1024u) ? 256u : (std::min)(tableCount, 512u);
     UINT64 umaH0 = 0ull;
     UINT64 umaH1 = 0ull;
     InitUmaSrvTokenDigest(umaCap, umaCap, umaH0, umaH1);
-    UINT totalCbvBytes = 0u;
-    bool cbvHashEligible = true;
 
     for (UINT offset = 0u; offset < tableCount; offset += (std::min)(kChunkTokens, tableCount - offset)) {
         const UINT chunkCount = (std::min)(kChunkTokens, tableCount - offset);
@@ -306,14 +253,10 @@ try
             uint64_t q[kQwordsPerToken];
             std::memcpy(q, &tok, sizeof(q));
             const uint64_t anyBits = q[0] | q[1] | q[2] | q[3];
-            HashOptTokenStep(q, h0, h1);
             if (anyBits == 0ull) {
-                res.allSlotsMirrored = false;
                 continue;
             }
             res.populatedEnd = slotIdx + 1u;
-            populatedH0 = h0;
-            populatedH1 = h1;
             if (pc_compat::scarlett_compute::ClassifyTableAliasToken(tok).complete) {
                 const uint8_t kind = static_cast<uint8_t>(tok.kindAndGen & 0xFu);
                 res.hasAnyToken = true;
@@ -327,21 +270,6 @@ try
                 }
                 if (kind == Bridge::kCpuMirrorKindCbv && tok.cbv.titleAddr != 0ull) {
                     res.hasCbvToken = true;
-                    if (cbvHashEligible) {
-                        const UINT cbvBytes = (tok.cbv.titleSize != 0u)
-                            ? tok.cbv.titleSize
-                            : tok.cbv.alignedSize;
-                        if (!Bridge::IsValidCbvMirrorToken(tok) || cbvBytes == 0u) {
-                            cbvHashEligible = false;
-                        } else if (res.cbvSliceCount < kMaxTrackedCbvSlots &&
-                            cbvBytes <= 16384u &&
-                            totalCbvBytes + cbvBytes <= kMaxTotalCbvHashBytes) {
-                            res.cbvSlices[res.cbvSliceCount++] = OptTrackedCbvSlice{tok.cbv.titleAddr, cbvBytes};
-                            totalCbvBytes += cbvBytes;
-                        } else {
-                            cbvHashEligible = false;
-                        }
-                    }
                 } else if (kind == Bridge::kCpuMirrorKindUav || kind == Bridge::kCpuMirrorKindLazyUav) {
                     res.hasUavToken = true;
                     res.lastUavSlot = slotIdx + 1u;
@@ -376,25 +304,13 @@ try
                 }
             } else {
                 res.hasNonTokenNonZero = true;
-                res.allSlotsMirrored = false;
             }
         }
     }
 
-    if (res.hasCbvToken && cbvHashEligible) {
-        if (res.cbvSliceCount > 0u) {
-        res.cbvPayloadsHashed = HashOptCbvSlices(
-            res.cbvSlices.data(), res.cbvSliceCount, res.cbvDigestLo, res.cbvDigestHi);
-        } else {
-            res.cbvPayloadsHashed = true;
-        }
-    }
     res.valid = true;
     res.viewsCollected = collectComputeViews;
     res.scannedCount = tableCount;
-    FinalizeOptTokenDigest(
-        populatedH0, populatedH1, res.populatedEnd, res.populatedDigestLo, res.populatedDigestHi);
-    FinalizeOptTokenDigest(h0, h1, tableCount, res.tokenDigestLo, res.tokenDigestHi);
     if (!res.hasNonTokenNonZero) {
         FinalizeUmaSrvTokenDigest(umaH0, umaH1);
         res.umaHintValid = true;
@@ -403,7 +319,6 @@ try
         res.umaHintDigestLo = umaH0;
         res.umaHintDigestHi = umaH1;
     }
-    res.cacheable = (!res.hasCbvToken || res.cbvPayloadsHashed);
 }
 catch (...) {
     res.ResetPreservingCapacity();

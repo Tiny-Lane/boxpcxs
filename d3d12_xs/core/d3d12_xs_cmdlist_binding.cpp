@@ -350,38 +350,12 @@ bool TryRecordTranslatedComputeOptimized(
             }
             return rejectDispatch("slot-memory-heap-unavailable", &counters.skippedUnbackedRootVa);
         }
-        std::array<uint64_t, 16u> rootAddrs{};
-        size_t rootAddrCount = 0u;
-        std::array<uint64_t, 16u> writtenAddrs{};
-        std::array<uint64_t, 16u> writtenWindowBytes{};
-        size_t writtenAddrCount = 0u;
-        auto appendUniqueAddr = [](std::array<uint64_t, 16u>& arr, size_t& count, uint64_t addr) noexcept {
-            if (addr == 0ull || count >= arr.size()) {
-                return;
-            }
-            for (size_t i = 0u; i < count; ++i) {
-                if (arr[i] == addr) {
-                    return;
-                }
-            }
-            arr[count++] = addr;
+        SlotMemoryAddressSet addressSet{};
+        const auto appendRootAddr = [&](uint64_t va) noexcept {
+            addressSet.Append(va);
         };
-        auto appendWrittenAddr = [&](uint64_t addr, uint64_t viewSpanBytes) noexcept {
-            if (addr == 0ull) {
-                return;
-            }
-            const uint64_t span = ResolveWrittenAddressWindowBytes(self, addr, viewSpanBytes);
-            for (size_t i = 0u; i < writtenAddrCount; ++i) {
-                if (writtenAddrs[i] == addr) {
-                    writtenWindowBytes[i] = (std::max)(writtenWindowBytes[i], span);
-                    return;
-                }
-            }
-            if (writtenAddrCount < writtenAddrs.size()) {
-                writtenAddrs[writtenAddrCount] = addr;
-                writtenWindowBytes[writtenAddrCount] = span;
-                ++writtenAddrCount;
-            }
+        const auto appendWrittenAddr = [&](uint64_t va, uint64_t viewSpanBytes) noexcept {
+            addressSet.Append(va, true, ResolveWrittenAddressWindowBytes(self, va, viewSpanBytes));
         };
         auto isRootSlotUav = [&](uint8_t slot, D3D12_ROOT_PARAMETER_TYPE stagedType) noexcept -> bool {
             if (stagedType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
@@ -394,7 +368,7 @@ bool TryRecordTranslatedComputeOptimized(
         for (const auto& rd : plan.rootDescriptors) {
             const auto staged = self->computeRecording.GetStagedRootDescriptor(rd.titleSlot);
             if (staged.bound && staged.titleVa != 0ull) {
-                appendUniqueAddr(rootAddrs, rootAddrCount, staged.titleVa);
+                appendRootAddr(staged.titleVa);
                 if (rd.paramType == D3D12_ROOT_PARAMETER_TYPE_UAV ||
                     isRootSlotUav(rd.titleSlot, staged.type)) {
                     appendWrittenAddr(staged.titleVa, 0ull);
@@ -416,7 +390,7 @@ bool TryRecordTranslatedComputeOptimized(
             for (const auto& slotInfo : prep->memRootAddrSlots) {
                 const auto staged = self->computeRecording.GetStagedRootDescriptor(slotInfo.slot);
                 if (staged.bound && staged.titleVa != 0ull) {
-                    appendUniqueAddr(rootAddrs, rootAddrCount, staged.titleVa);
+                    appendRootAddr(staged.titleVa);
                     if (staged.type == D3D12_ROOT_PARAMETER_TYPE_UAV || slotInfo.rootParamIsUav) {
                         hasRawRootUav = true;
                         appendWrittenAddr(staged.titleVa, 0ull);
@@ -427,7 +401,7 @@ bool TryRecordTranslatedComputeOptimized(
                 uint64_t viewVa = 0ull;
                 if (OptSpecialUdHelper::ResolveViewAddress(&specialHelper, viewEntry.slot, viewEntry.dword, viewVa) &&
                     viewVa != 0ull) {
-                    appendUniqueAddr(rootAddrs, rootAddrCount, viewVa);
+                    appendRootAddr(viewVa);
                     if (specialHelper.cachedViewUav) {
                         appendWrittenAddr(viewVa, specialHelper.cachedViewSpanBytes);
                     }
@@ -447,7 +421,7 @@ bool TryRecordTranslatedComputeOptimized(
                             seenRootAddrSlotMask |= slotBit;
                             const auto staged = self->computeRecording.GetStagedRootDescriptor(u.slot);
                             if (staged.bound && staged.titleVa != 0ull) {
-                                appendUniqueAddr(rootAddrs, rootAddrCount, staged.titleVa);
+                                appendRootAddr(staged.titleVa);
                                 if (isRootSlotUav(u.slot, staged.type)) {
                                     hasRawRootUav = true;
                                     appendWrittenAddr(staged.titleVa, 0ull);
@@ -460,7 +434,7 @@ bool TryRecordTranslatedComputeOptimized(
                         uint64_t viewVa = 0ull;
                         if (OptSpecialUdHelper::ResolveViewAddress(&specialHelper, u.slot, u.dword, viewVa) &&
                             viewVa != 0ull) {
-                            appendUniqueAddr(rootAddrs, rootAddrCount, viewVa);
+                            appendRootAddr(viewVa);
                             if (specialHelper.cachedViewUav) {
                                 appendWrittenAddr(viewVa, specialHelper.cachedViewSpanBytes);
                             }
@@ -477,12 +451,12 @@ bool TryRecordTranslatedComputeOptimized(
         classInput.usesDescriptorTables = hasTableUd || !plan.cs.tableSpans.empty();
         classInput.hasNativeRootDescriptors = !plan.rootDescriptors.empty();
         classInput.hasRawRootUav = hasRawRootUav;
-        classInput.hasAnyWrittenAddress = (writtenAddrCount > 0u);
+        classInput.hasAnyWrittenAddress = (addressSet.writtenCount > 0u);
         const pc_compat::SlotMemoryDispatchKind dispatchKind =
             pc_compat::ClassifySlotMemoryDispatch(classInput);
         const bool isBuilderDispatch =
             (dispatchKind == pc_compat::SlotMemoryDispatchKind::StructureBuilder);
-        if (isBuilderDispatch && writtenAddrCount == 0u && activeRoot) {
+        if (isBuilderDispatch && addressSet.writtenCount == 0u && activeRoot) {
             if (prep) {
                 const UINT paramLimit = static_cast<UINT>((std::min)(
                     activeRoot->params.size(),
@@ -493,7 +467,7 @@ bool TryRecordTranslatedComputeOptimized(
                         (staged.type == D3D12_ROOT_PARAMETER_TYPE_UAV ||
                          std::find(prep->memBuilderUavRootSlots.begin(), prep->memBuilderUavRootSlots.end(),
                                    static_cast<uint8_t>(slot)) != prep->memBuilderUavRootSlots.end())) {
-                        appendUniqueAddr(rootAddrs, rootAddrCount, staged.titleVa);
+                        appendRootAddr(staged.titleVa);
                         appendWrittenAddr(staged.titleVa, 0ull);
                     }
                 }
@@ -505,31 +479,32 @@ bool TryRecordTranslatedComputeOptimized(
                     const auto staged = self->computeRecording.GetStagedRootDescriptor(slot);
                     if (staged.bound && staged.titleVa != 0ull &&
                         isRootSlotUav(static_cast<uint8_t>(slot), staged.type)) {
-                        appendUniqueAddr(rootAddrs, rootAddrCount, staged.titleVa);
+                        appendRootAddr(staged.titleVa);
                         appendWrittenAddr(staged.titleVa, 0ull);
                     }
                 }
             }
         }
-        std::array<uint32_t, 64u> rootConsts{};
-        const size_t rootConstCount = CollectSeparatedRootConstants(
+        std::vector<uint32_t> rootConsts;
+        if (addressSet.overflow || !CollectSeparatedRootConstants(
             [&](UINT slot, const UINT32*& ptr, UINT& cnt) noexcept {
                 return self->computeRecording.TryGetStagedConstantsPadded(slot, ptr, cnt);
-            },
-            rootConsts);
+            }, rootConsts)) {
+            return rejectDispatch("slot-memory-dependency-collection", &counters.skippedUnbackedRootVa);
+        }
         pc_compat::ScarlettTranslatedPageDirectory::DispatchPrepareRequest memReq{};
         memReq.cmdList = desktop;
         memReq.visibleHeap = state.viewHeap;
         memReq.frameIndex = self->activePassShared
             ? (self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
             : 0ull;
-        memReq.rootAddresses = rootAddrs.data();
-        memReq.rootAddressCount = rootAddrCount;
-        memReq.writtenAddresses = writtenAddrs.data();
-        memReq.writtenAddressCount = writtenAddrCount;
-        memReq.writtenAddressWindowBytes = writtenWindowBytes.data();
+        memReq.rootAddresses = addressSet.addresses.data();
+        memReq.rootAddressCount = addressSet.count;
+        memReq.writtenAddresses = addressSet.written.data();
+        memReq.writtenAddressCount = addressSet.writtenCount;
+        memReq.writtenAddressWindowBytes = addressSet.writtenWindows.data();
         memReq.rootConstants = rootConsts.data();
-        memReq.rootConstantCount = rootConstCount;
+        memReq.rootConstantCount = rootConsts.size();
         memReq.isBuilder = isBuilderDispatch;
         memReq.dispatchKind = dispatchKind;
         memReq.recordingReferences = std::addressof(self->slotMemoryReferences);
@@ -563,11 +538,11 @@ bool TryRecordTranslatedComputeOptimized(
         self->slotMemoryUsedInList = true;
         // Size/counter kernels have a single thread and a bounded output.
         // Do not read back large builder or traversal buffers on every dispatch.
-        if (!execIn.isIndirect && isBuilderDispatch && writtenAddrCount == 1u &&
+        if (!execIn.isIndirect && isBuilderDispatch && addressSet.writtenCount == 1u &&
             groupsX == 1u && groupsY == 1u && groupsZ == 1u &&
             pc_compat::scarlett_compute::ResolveTranslatedComputeThreadGroupDimensions(plan) ==
                 std::array<UINT, 3>{1u, 1u, 1u}) {
-            smallSlotMemoryWriteVa = writtenAddrs[0];
+            smallSlotMemoryWriteVa = addressSet.written[0];
             // A native resource uses the existing per-dispatch readback. Raw
             // pages are snapshotted at submission boundaries instead.
             self->slotMemoryRawWritePages.insert(smallSlotMemoryWriteVa >>

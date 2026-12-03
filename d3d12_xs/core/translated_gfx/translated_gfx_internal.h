@@ -276,12 +276,7 @@ const scarlett_compute::RootSignatureCatalog::Entry* ResolveTitleRootEntryLazy(
     TranslatedResolvers& state) noexcept;
 struct GraphicsTableTokenScan {
     cmdlist_binding_detail::OptComputeTableScan scan{};
-    uint64_t tokenDigestLo = 0ull;
-    uint64_t tokenDigestHi = 0ull;
-    uint64_t populatedDigestLo = 0ull;
-    uint64_t populatedDigestHi = 0ull;
-    bool reusable = false;
-    bool allTokensMirrored = false;
+    bool completeTokenScan = false;
     bool scanCompletedNoCbv = false;
 };
 GraphicsTableTokenScan ScanGraphicsCpuMirrorTableTokens(

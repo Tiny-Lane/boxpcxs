@@ -21,35 +21,62 @@
 
 namespace pc_compat::d3d12_internal::binding_detail {
 
-// Shared helper for SlotMemory page-directory dispatch preparation across
-// Compute and Graphics: packs staged root constants with a zero separator
-// between distinct root parameters so adjacent slots cannot form a fake 64-bit
-// address.
-template <typename TryGetPaddedFn>
-inline size_t CollectSeparatedRootConstants(
-    TryGetPaddedFn&& tryGetPadded,
-    std::array<uint32_t, 64u>& outConstants) noexcept
-{
+// Every legal title root and every address-bearing graphics stage may
+// contribute a different backing. Never silently truncate the dependency set.
+struct SlotMemoryAddressSet {
+    static constexpr size_t kCapacity =
+        pc_compat::scarlett_compute::ComputeCommandRecording::kMaxTitleRootParams +
+        2u * pc_compat::translated_shader_cache::kMaxUserDataDwords;
+    std::array<uint64_t, kCapacity> addresses{};
+    std::array<uint64_t, kCapacity> written{};
+    std::array<uint64_t, kCapacity> writtenWindows{};
     size_t count = 0u;
+    size_t writtenCount = 0u;
+    bool overflow = false;
+
+    void Append(uint64_t va, bool uav = false, uint64_t span = 0u) noexcept
+    {
+        if (!va) return;
+        const auto end = addresses.begin() + count;
+        if (std::find(addresses.begin(), end, va) == end) {
+            if (count == addresses.size()) { overflow = true; return; }
+            addresses[count++] = va;
+        }
+        if (!uav) return;
+        const auto writeEnd = written.begin() + writtenCount;
+        const auto found = std::find(written.begin(), writeEnd, va);
+        if (found != writeEnd) {
+            const auto index = static_cast<size_t>(found - written.begin());
+            writtenWindows[index] = (std::max)(writtenWindows[index], span);
+            return;
+        }
+        if (writtenCount == written.size()) { overflow = true; return; }
+        written[writtenCount] = va;
+        writtenWindows[writtenCount++] = span;
+    }
+};
+
+// Preserve every staged title constant, separating distinct parameters.
+// The PC root-signature DWORD budget does not bound Xbox staging slots.
+template <typename TryGetPaddedFn>
+inline bool CollectSeparatedRootConstants(
+    TryGetPaddedFn&& tryGetPadded,
+    std::vector<uint32_t>& outConstants) noexcept
+try {
+    outConstants.clear();
     for (UINT slot = 0u;
-         slot < pc_compat::scarlett_compute::StagedRootConstants::kMaxParams &&
-         count < outConstants.size();
+         slot < pc_compat::scarlett_compute::StagedRootConstants::kMaxParams;
          ++slot) {
         const UINT32* ptr = nullptr;
         UINT stagedCount = 0u;
-        if (!tryGetPadded(slot, ptr, stagedCount) || !ptr) {
-            continue;
-        }
-        const UINT take = (std::min)(
-            stagedCount, static_cast<UINT>(outConstants.size() - count));
-        for (UINT i = 0u; i < take; ++i) {
-            outConstants[count++] = ptr[i];
-        }
-        if (count < outConstants.size()) {
-            outConstants[count++] = 0u;
-        }
+        if (!tryGetPadded(slot, ptr, stagedCount) || !ptr) continue;
+        outConstants.insert(outConstants.end(), ptr, ptr + stagedCount);
+        outConstants.push_back(0u);
     }
-    return count;
+    return true;
+} catch (...) {
+    outConstants.clear();
+    return false;
 }
 
 // Immutable static binding plan pre-resolved once per live

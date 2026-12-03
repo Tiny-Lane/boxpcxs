@@ -167,78 +167,6 @@ struct SkipBreakdownAtomics {
 };
 SkipBreakdownAtomics g_translatedGfxSkipBreakdown{};
 
-bool IsDynamicUmaTextureFormat(DXGI_FORMAT fmt) noexcept
-{
-    switch (fmt) {
-    case DXGI_FORMAT_R8_UNORM:
-    case DXGI_FORMAT_A8_UNORM:
-    case DXGI_FORMAT_R16_UNORM:
-    case DXGI_FORMAT_R8G8_UNORM:
-    case DXGI_FORMAT_R8G8B8A8_UNORM:
-    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-    case DXGI_FORMAT_B8G8R8A8_UNORM:
-    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-        return true;
-    default:
-        return false;
-    }
-}
-
-struct TranslatedUmaSyncListCache {
-    struct Entry {
-        const ScarlettCommandList* list = nullptr;
-        UINT64 generation = 0ull;
-        const ID3D12Resource* resource = nullptr;
-        UINT64 touchedFrame = 0ull;
-        bool isTouchEligibleTexture = false;
-    };
-
-    static constexpr size_t kSetCount = 256u;
-    static constexpr size_t kWays = 4u;
-    static_assert((kSetCount & (kSetCount - 1u)) == 0u);
-    static_assert((kWays & (kWays - 1u)) == 0u);
-
-    std::array<std::array<Entry, kWays>, kSetCount> sets{};
-    std::array<uint8_t, kSetCount> nextWay{};
-
-    static size_t SetIndex(const ScarlettCommandList* list, UINT64 gen, const ID3D12Resource* res) noexcept
-    {
-        uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res)) ^
-                     (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(list)) * 0x9E3779B185EBCA87ull) ^
-                     (gen * 0xBF58476D1CE4E5B9ull);
-        x ^= x >> 30u;
-        x *= 0xBF58476D1CE4E5B9ull;
-        x ^= x >> 27u;
-        return static_cast<size_t>(x) & (kSetCount - 1u);
-    }
-
-    Entry* Find(const ScarlettCommandList* list, UINT64 gen, const ID3D12Resource* res) noexcept
-    {
-        const size_t setIdx = SetIndex(list, gen, res);
-        auto& ways = sets[setIdx];
-        for (size_t w = 0u; w < kWays; ++w) {
-            if (ways[w].list == list && ways[w].generation == gen && ways[w].resource == res) {
-                return &ways[w];
-            }
-        }
-        return nullptr;
-    }
-
-    void Insert(const ScarlettCommandList* list,
-                UINT64 gen,
-                const ID3D12Resource* res,
-                UINT64 touchedFrame,
-                bool isTouchEligibleTexture) noexcept
-    {
-        const size_t setIdx = SetIndex(list, gen, res);
-        auto& ways = sets[setIdx];
-        const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & (kWays - 1u));
-        ways[victim] = Entry{list, gen, res, touchedFrame, isTouchEligibleTexture};
-    }
-};
-
-thread_local TranslatedUmaSyncListCache g_translatedUmaListCache{};
-
 bool ProbeUmaTextureRangeReadable(UINT64 baseAddr, UINT64 byteCount, UINT64& outCpuVa) noexcept
 {
     outCpuVa = 0ull;
@@ -848,13 +776,7 @@ GraphicsTableTokenScan ScanGraphicsCpuMirrorTableTokens(
     out.scan = cmdlist_binding_detail::ScanOptComputeTableTokens(titleHandle, tableCount, false, prefixOut);
     const auto& scan = out.scan;
     const bool scanned = scan.valid && !scan.hasNonTokenNonZero;
-    const bool reusable = scanned && scan.hasAnyToken && scan.cacheable;
-    out.reusable = reusable;
-    out.tokenDigestLo = reusable ? scan.tokenDigestLo ^ std::rotl(scan.cbvDigestLo, 17) : 0ull;
-    out.tokenDigestHi = reusable ? scan.tokenDigestHi ^ std::rotl(scan.cbvDigestHi, 31) : 0ull;
-    out.populatedDigestLo = reusable ? scan.populatedDigestLo ^ std::rotl(scan.cbvDigestLo, 17) : 0ull;
-    out.populatedDigestHi = reusable ? scan.populatedDigestHi ^ std::rotl(scan.cbvDigestHi, 31) : 0ull;
-    out.allTokensMirrored = reusable && scan.allSlotsMirrored;
+    out.completeTokenScan = scanned && scan.scannedCount == tableCount;
     out.scanCompletedNoCbv = scanned && !scan.hasCbvToken;
     return out;
 }
@@ -931,18 +853,6 @@ void SyncTranslatedTableUmaTextures(
         }
 
         ID3D12Resource* const rawRes = res.Get();
-        if (auto* const cachedSeen =
-                g_translatedUmaListCache.Find(&list, list.recordingGeneration, rawRes)) {
-            if (cachedSeen->isTouchEligibleTexture && cachedSeen->touchedFrame != recencyFrame) {
-                cachedSeen->touchedFrame = recencyFrame;
-                recency.NoteTouched(rawRes, recencyFrame);
-                cmdlist3d::uma_internal::NoteTextureTrueUsed(rawRes, recencyFrame);
-                const UINT64 slotKey = titleHandle + static_cast<UINT64>(i) * sizeof(Bridge::CpuMirrorToken);
-                cmdlist3d::uma_internal::NoteBindlessSlotSampled(slotKey, rawRes, recencyFrame, 0ull);
-            }
-            return;
-        }
-
         const D3D12_RESOURCE_DESC nativeDesc = rawRes->GetDesc();
         const bool isBasicUploadableTexture =
             (nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
@@ -950,11 +860,7 @@ void SyncTranslatedTableUmaTextures(
              nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) &&
             nativeDesc.SampleDesc.Count <= 1u &&
             (nativeDesc.Flags & kNativeHardGpuWrittenFlags) == 0;
-        if (!isBasicUploadableTexture) {
-            g_translatedUmaListCache.Insert(
-                &list, list.recordingGeneration, rawRes, recencyFrame, false);
-            return;
-        }
+        if (!isBasicUploadableTexture) return;
 
         UINT64 titleBaseAddr = 0ull;
         UINT64 backingBytes = 0ull;
@@ -994,12 +900,7 @@ void SyncTranslatedTableUmaTextures(
                pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(
                    rawRes, 0ull, UINT64_MAX))
             : ((nativeDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0);
-        const bool isTouchEligibleTexture = !isGpuWrittenTexture;
-        g_translatedUmaListCache.Insert(
-            &list, list.recordingGeneration, rawRes, recencyFrame, isTouchEligibleTexture);
-        if (!isTouchEligibleTexture) {
-            return;
-        }
+        if (isGpuWrittenTexture) return;
 
         // Mark every bound non-RT/DS/GPU-written texture as recently used before any UMA
         // source or digest early-out so proactive VRAM trimming never evicts active UI,
@@ -1064,11 +965,15 @@ void SyncTranslatedTableUmaTextures(
             cohEntry.titleAddr == titleBaseAddr &&
             cohEntry.resolvedScarlettDesc.Width == scarlettDesc.Width &&
             cohEntry.resolvedScarlettDesc.Height == scarlettDesc.Height &&
+            cohEntry.resolvedScarlettDesc.Dimension == scarlettDesc.Dimension &&
+            cohEntry.resolvedScarlettDesc.DepthOrArraySize == scarlettDesc.DepthOrArraySize &&
+            cohEntry.resolvedScarlettDesc.MipLevels == scarlettDesc.MipLevels &&
+            cohEntry.resolvedScarlettDesc.Layout == scarlettDesc.Layout &&
             cohEntry.resolvedScarlettDesc.Format == scarlettDesc.Format;
-        const bool bytesMatch = sameMeta && (
-            cohEntry.digestBytes == 0ull ||
-            cohEntry.digestBytes == checkBytes ||
-            cohEntry.totalBytes == checkBytes);
+        // A partial upload or a digest over different bytes cannot certify the
+        // complete texture. A missing digest requires an actual upload.
+        const bool bytesMatch = sameMeta && cohEntry.uploaded &&
+            cohEntry.minUploadedMip == 0u && cohEntry.digestBytes == checkBytes;
         if (bytesMatch &&
             cohEntry.hasDigest &&
             cohEntry.digestLo == curLo &&
@@ -1077,20 +982,6 @@ void SyncTranslatedTableUmaTextures(
         }
 
         const bool prevHasUploaded = sameMeta && cohEntry.uploaded;
-
-        // Static srv_backing textures already uploaded through mip 0 without a stored
-        // digest (e.g. post-upgrade from a clamped mip range) only need their digest
-        // seeded in place without overwriting srv_backing metadata or re-uploading.
-        if (sameMeta &&
-            !fromResourceRegistry &&
-            !IsDynamicUmaTextureFormat(scarlettDesc.Format) &&
-            !cohEntry.hasDigest &&
-            cohEntry.uploaded &&
-            cohEntry.minUploadedMip == 0u) {
-            coherencyCache.UpdateDigestIfPresent(
-                res.Get(), checkBytes, true, curLo, curHi, true, 0u);
-            return;
-        }
 
         const auto recordDigest = [&](bool uploaded) noexcept {
             if (fromResourceRegistry) {
@@ -1145,21 +1036,8 @@ void SyncTranslatedTableUmaTextures(
                 skipIfAllZero,
                 false,
                 &layout);
-            if (FAILED(uploadHr) && uploadSubresources > 1u) {
-                uploadSubresources = 1u;
-                uploadHr = list.umaUploader->RecordTextureUpload(
-                    *list.desktop.Get(),
-                    *res.Get(),
-                    scarlettDesc,
-                    reinterpret_cast<const void*>(static_cast<UINT_PTR>(cpuVa)),
-                    D3D12_RESOURCE_STATE_COMMON,
-                    list.transferResources,
-                    0u,
-                    1u,
-                    skipIfAllZero,
-                    false,
-                    &layout);
-            }
+            // Do not certify the full source digest after a mip-0-only retry.
+            // Leave a failed full upload eligible for the next real refresh.
             usedInlineRecord = (uploadHr == S_OK);
         }
         if (uploadHr == S_OK) {
@@ -1169,7 +1047,13 @@ void SyncTranslatedTableUmaTextures(
             if (usedInlineRecord) {
                 outRecordedUpload = true;
             }
-            recordDigest(true);
+            if (uploadSubresources == totalSubresources) {
+                recordDigest(true);
+            } else {
+                // A prefix upload does not establish the contents of other
+                // array slices or mips. Force later complete refresh.
+                coherencyCache.UpdateDigestIfPresent(res.Get(), 0ull, false, 0ull, 0ull, false, UINT_MAX);
+            }
             if (TraceTranslatedGfxDrawsEnabled()) {
                 static std::atomic<UINT64> s_umaSyncUploads{0ull};
                 const UINT64 seq = s_umaSyncUploads.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
@@ -1188,8 +1072,6 @@ void SyncTranslatedTableUmaTextures(
                         static_cast<unsigned long long>(titleBaseAddr));
                 }
             }
-        } else if (uploadHr == S_FALSE) {
-            recordDigest(prevHasUploaded);
         }
     };
 

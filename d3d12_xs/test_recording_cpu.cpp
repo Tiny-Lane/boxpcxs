@@ -6,6 +6,7 @@
 #include "scarlett_frame_timing.h"
 #include "d3d12_xs_abi.h"
 #include "core/binding/uav_shadow_copy.h"
+#include "core/binding/pre_resolved_binding.h"
 #include "translated/compute_dispatch_geometry.h"
 #include "translated/compute_resource_access.h"
 #include "translated/graphics_warm_record.h"
@@ -509,6 +510,38 @@ bool TestTitleRootSlotBoundaries()
     return true;
 }
 
+bool TestSlotMemoryDependencies()
+{
+    using namespace pc_compat::d3d12_internal::binding_detail;
+    SlotMemoryAddressSet addresses{};
+    for (uint64_t i = 0; i < 128u; ++i) {
+        const uint64_t va = 0x100000000ull + i * 65536u;
+        addresses.Append(va);
+        addresses.Append(va, true, 4096u);
+        addresses.Append(va, true, 8192u);
+    }
+    if (addresses.overflow || addresses.count != 128u || addresses.writtenCount != 128u) return false;
+    for (size_t i = 0; i < addresses.count; ++i) {
+        if (addresses.addresses[i] != addresses.written[i] || addresses.writtenWindows[i] != 8192u) return false;
+    }
+    pc_compat::scarlett_compute::StagedRootConstants staged{};
+    const UINT32 words[] = {0x12340000u, 0x00000001u};
+    // Both addresses used to be truncated by the 64-DWORD scan limit.
+    for (UINT slot : {1u, 63u, 64u, 127u}) {
+        if (FAILED(staged.Stage(slot, std::span(words), 62u))) return false;
+    }
+    std::vector<uint32_t> constants;
+    if (!CollectSeparatedRootConstants([&](UINT slot, const UINT32*& ptr, UINT& n) noexcept {
+            return staged.TryGetPadded(slot, ptr, n);
+        }, constants) || constants.size() != 4u * 65u) return false;
+    for (size_t i = 0; i < 4u; ++i) {
+        if (constants[i * 65u + 62u] != words[0] ||
+            constants[i * 65u + 63u] != words[1] ||
+            constants[i * 65u + 64u] != 0u) return false;
+    }
+    return true;
+}
+
 bool TestPacking()
 {
     TranslatedStagePlan plan;
@@ -549,11 +582,11 @@ bool TestPacking()
 
 int main(int argc, char** argv)
 {
-    if (!TestTitleRootSlotBoundaries()) {
+    if (!TestTitleRootSlotBoundaries() || !TestSlotMemoryDependencies()) {
         std::puts("FAIL S-18 title root staging and PC user-data packing");
         return 1;
     }
-    std::puts("PASS S-18 title root staging and PC user-data packing");
+    std::puts("PASS S-18 title root staging, PC user-data packing and all 128 slot-memory dependencies");
     // CPU-only gate for parallel agents; the full suite creates a native heap.
     if (argc == 2 && std::strcmp(argv[1], "--title-root-only") == 0) return 0;
     if (!TestSyncParamValidation()) {

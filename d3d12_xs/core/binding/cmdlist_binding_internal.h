@@ -94,17 +94,11 @@ struct OptTranslatedComputeExec {
     UINT64 countOffset = 0ull;
 };
 
-struct OptTrackedCbvSlice {
-    UINT64 titleAddr = 0ull;
-    UINT bytes = 0u;
-};
-
 struct OptComputeTableScan {
     static constexpr UINT kUmaPrefixTokenCapacity = 512u;
     bool valid = false;
     bool viewsCollected = false;
     bool hasAnyToken = false;
-    bool allSlotsMirrored = false;
     bool ordinarySrvOnly = false;
     bool hasCbvToken = false;
     bool hasUavToken = false;
@@ -113,11 +107,8 @@ struct OptComputeTableScan {
     bool hasPendingRawToken = false;
     bool hasDeferredUmaTexToken = false;
     bool hasNonTokenNonZero = false;
-    bool cbvPayloadsHashed = false;
-    bool cacheable = false;
     UINT scannedCount = 0u;
     UINT populatedEnd = 0u;
-    UINT cbvSliceCount = 0u;
     UINT prefixTokenCount = 0u;
     UINT lastSrvOrLazySrvSlot = 0u;
     UINT lastAnySrvSlot = 0u;
@@ -126,12 +117,6 @@ struct OptComputeTableScan {
     UINT umaSrv128Count = 0u;
     UINT umaSrvLastSlot64 = 0u;
     UINT umaSrvLastSlot128 = 0u;
-    uint64_t tokenDigestLo = 0ull;
-    uint64_t tokenDigestHi = 0ull;
-    uint64_t populatedDigestLo = 0ull;
-    uint64_t populatedDigestHi = 0ull;
-    uint64_t cbvDigestLo = 0ull;
-    uint64_t cbvDigestHi = 0ull;
     bool umaHintValid = false;
     UINT umaHintScanLimit = 0u;
     UINT umaHintSrvCount = 0u;
@@ -140,14 +125,12 @@ struct OptComputeTableScan {
     std::vector<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> uavTokens;
     std::vector<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> srvTokens;
     std::vector<uint16_t> umaSrvIndices;
-    std::array<OptTrackedCbvSlice, 16u> cbvSlices{};
 
     void ResetPreservingCapacity() noexcept
     {
         valid = false;
         viewsCollected = false;
         hasAnyToken = false;
-        allSlotsMirrored = false;
         ordinarySrvOnly = false;
         hasCbvToken = false;
         hasUavToken = false;
@@ -156,11 +139,8 @@ struct OptComputeTableScan {
         hasPendingRawToken = false;
         hasDeferredUmaTexToken = false;
         hasNonTokenNonZero = false;
-        cbvPayloadsHashed = false;
-        cacheable = false;
         scannedCount = 0u;
         populatedEnd = 0u;
-        cbvSliceCount = 0u;
         prefixTokenCount = 0u;
         lastSrvOrLazySrvSlot = 0u;
         lastAnySrvSlot = 0u;
@@ -169,12 +149,6 @@ struct OptComputeTableScan {
         umaSrv128Count = 0u;
         umaSrvLastSlot64 = 0u;
         umaSrvLastSlot128 = 0u;
-        tokenDigestLo = 0ull;
-        tokenDigestHi = 0ull;
-        populatedDigestLo = 0ull;
-        populatedDigestHi = 0ull;
-        cbvDigestLo = 0ull;
-        cbvDigestHi = 0ull;
         umaHintValid = false;
         umaHintScanLimit = 0u;
         umaHintSrvCount = 0u;

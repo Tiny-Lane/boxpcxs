@@ -840,7 +840,7 @@ try
     std::array<Bridge::CpuMirrorToken,
                cmdlist_binding_detail::OptComputeTableScan::kUmaPrefixTokenCapacity> scanPrefix;
     std::span<const Bridge::CpuMirrorToken> preScannedTokens{};
-    bool hasTokenDigest = false;
+    bool completeTokenScan = false;
     UINT populatedEnd = 0u;
     bool scanCompletedNoCbv = false;
     bool scanFoundCbvToken = false;
@@ -867,7 +867,7 @@ try
             preScannedTokens = std::span<const Bridge::CpuMirrorToken>(
                 scanPrefix.data(), gfxScan.scan.prefixTokenCount);
         }
-        hasTokenDigest = gfxScan.reusable;
+        completeTokenScan = gfxScan.completeTokenScan;
         populatedEnd = (gfxScan.scan.valid && !gfxScan.scan.hasNonTokenNonZero)
             ? gfxScan.scan.populatedEnd : 0u;
         scanCompletedNoCbv = gfxScan.scanCompletedNoCbv;
@@ -922,7 +922,8 @@ try
     // (potentially upgrading them to packed HDR twins or UAV shadows). Only
     // reuse the pre-resolve scan snapshot when no lazy or unknown slots existed.
     const bool postResolveScanFresh =
-        gfxScan.scan.valid && !gfxScan.scan.hasLazyToken && !gfxScan.scan.hasNonTokenNonZero;
+        gfxScan.scan.valid && !gfxScan.scan.hasLazyToken && !gfxScan.scan.hasPendingRawToken &&
+        !gfxScan.scan.hasDeferredUmaTexToken && !gfxScan.scan.hasNonTokenNonZero;
     const cmdlist_binding_detail::OptComputeTableScan* const postScan =
         postResolveScanFresh ? &gfxScan.scan : nullptr;
     const std::span<const Bridge::CpuMirrorToken> postPreScanned =
@@ -930,7 +931,7 @@ try
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
         if (tableMayAccessUav) {
             state.incompleteTableAccess |= (isUnboundedOrDefault && shaderCount == 0u) ||
-                (resolvedCount < tableCount && (!hasTokenDigest || populatedEnd > resolvedCount));
+                (resolvedCount < tableCount && (!completeTokenScan || populatedEnd > resolvedCount));
         }
         if (tableMayAccessTextureSrv) {
             SyncTranslatedTableUmaTextures(
@@ -1421,51 +1422,23 @@ try
     // Graphics SLOT_MEMORY must name the pages its translated user data
     // references, just as compute does. Inspect active stages only and do
     // not treat arbitrary descriptor table bases as title memory addresses.
-    std::array<uint64_t, 16u> addresses{};
-    size_t addressCount = 0u;
-    std::array<uint64_t, 16u> written{};
-    std::array<uint64_t, 16u> writtenWindows{};
-    size_t writtenCount = 0u;
-    std::array<std::pair<uint8_t, uint32_t>, 32u> seenViews{};
+    binding_detail::SlotMemoryAddressSet addressSet{};
+    std::array<std::pair<uint8_t, uint32_t>, 2u * cache::kMaxUserDataDwords> seenViews{};
     size_t seenViewCount = 0u;
-    uint64_t seenRootSlots = 0;
+    std::array<bool, pc_compat::scarlett_compute::StagedRootConstants::kMaxParams> seenRootSlots{};
     const auto append = [&](uint64_t va, bool uav, uint64_t viewSpanBytes = 0ull) {
         if (!va) return;
-        bool foundAddr = false;
-        for (size_t i = 0u; i < addressCount; ++i) {
-            if (addresses[i] == va) {
-                foundAddr = true;
-                break;
-            }
-        }
-        if (!foundAddr && addressCount < addresses.size()) {
-            addresses[addressCount++] = va;
-        }
-        if (uav) {
-            const uint64_t span = binding_detail::ResolveWrittenAddressWindowBytes(&list, va, viewSpanBytes);
-            bool foundWritten = false;
-            for (size_t i = 0u; i < writtenCount; ++i) {
-                if (written[i] == va) {
-                    writtenWindows[i] = (std::max)(writtenWindows[i], span);
-                    foundWritten = true;
-                    break;
-                }
-            }
-            if (!foundWritten && writtenCount < written.size()) {
-                written[writtenCount] = va;
-                writtenWindows[writtenCount] = span;
-                ++writtenCount;
-            }
-        }
+        addressSet.Append(va, uav, uav
+            ? binding_detail::ResolveWrittenAddressWindowBytes(&list, va, viewSpanBytes)
+            : 0ull);
     };
     const auto collect = [&](const cache::TranslatedStagePlan& stage) {
         for (const auto& u : stage.userData) {
             if (u.rootKind != cache::kRootKindOther) continue;
             if (u.otherCode == cache::kUserRootAddressLo || u.otherCode == cache::kUserRootAddressHi) {
                 if (u.slot >= list.translatedGraphicsRootDescriptors.size()) continue;
-                const uint64_t bit = uint64_t{1} << u.slot;
-                if (seenRootSlots & bit) continue;
-                seenRootSlots |= bit;
+                if (u.slot >= seenRootSlots.size() || seenRootSlots[u.slot]) continue;
+                seenRootSlots[u.slot] = true;
                 const auto& root = list.translatedGraphicsRootDescriptors[u.slot];
                 if (root.bound) append(root.titleVa, root.type == D3D12_ROOT_PARAMETER_TYPE_UAV);
             } else if (u.otherCode == cache::kUserViewAddressLo || u.otherCode == cache::kUserViewAddressHi) {
@@ -1495,20 +1468,21 @@ try
     if (plan.hasPs) collect(plan.ps);
     // Root constant slots are distinct parameters. Insert a zero separator
     // so adjacent slots cannot be mistaken for a single 64-bit address.
-    std::array<uint32_t, 64u> constants{};
-    const size_t constantCount = binding_detail::CollectSeparatedRootConstants(
+    std::vector<uint32_t> constants;
+    if (addressSet.overflow || !binding_detail::CollectSeparatedRootConstants(
         [&](UINT slot, const UINT32*& ptr, UINT& count) noexcept {
             return list.stagedGraphicsRootConstants.TryGetPadded(slot, ptr, count);
-        },
-        constants);
-    req.rootAddresses = addresses.data();
-    req.rootAddressCount = addressCount;
-    req.writtenAddresses = written.data();
-    req.writtenAddressCount = writtenCount;
-    req.writtenAddressWindowBytes = writtenWindows.data();
+        }, constants)) {
+        return {};
+    }
+    req.rootAddresses = addressSet.addresses.data();
+    req.rootAddressCount = addressSet.count;
+    req.writtenAddresses = addressSet.written.data();
+    req.writtenAddressCount = addressSet.writtenCount;
+    req.writtenAddressWindowBytes = addressSet.writtenWindows.data();
     req.rootConstants = constants.data();
-    req.rootConstantCount = constantCount;
-    req.dispatchKind = (writtenCount > 0u)
+    req.rootConstantCount = constants.size();
+    req.dispatchKind = (addressSet.writtenCount > 0u)
         ? SlotMemoryDispatchKind::OrdinaryUavWriter
         : SlotMemoryDispatchKind::ReadOnlyTraversal;
     auto binding = directory->PrepareForDispatch(req);
