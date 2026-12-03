@@ -962,8 +962,8 @@ static int TestAmbientViews()
         }
     }
 
-    // Verify stencil-plane SRV at primary slot is rejected and fallback scan locates
-    // the same-size depth-plane SRV while skipping non-depth R32_FLOAT color textures.
+    // Stencil identifies the resource and mip range; equal-size unrelated depth
+    // and color views must never win, regardless of descriptor order.
     D3D12_RESOURCE_DESC rdDepthStencil = rdDepth;
     rdDepthStencil.MipLevels = 1u;
     rdDepthStencil.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
@@ -982,13 +982,10 @@ static int TestAmbientViews()
         std::puts("AMB-01 BLOCKED: color R32_FLOAT texture creation failed");
         return 2;
     }
-    D3D12_RESOURCE_DESC rdSmallDepth = rdDepthStencil;
-    rdSmallDepth.Width = 32u;
-    rdSmallDepth.Height = 16u;
-    ComPtr<ID3D12Resource> smallDepthTex;
-    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rdSmallDepth,
-            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&smallDepthTex)))) {
-        std::puts("AMB-01 BLOCKED: small depth-stencil texture creation failed");
+    ComPtr<ID3D12Resource> unrelatedDepthTex;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rdDepthStencil,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&unrelatedDepthTex)))) {
+        std::puts("AMB-01 BLOCKED: unrelated same-size depth texture creation failed");
         return 2;
     }
 
@@ -1012,7 +1009,7 @@ static int TestAmbientViews()
 
     if (FAILED(bridge.CreateShaderResourceView(depthStencilTex.Get(), &srvStencil, {static_cast<SIZE_T>(base + 0u * inc)})) ||
         FAILED(bridge.CreateShaderResourceView(colorR32Tex.Get(), &srvColorR32, {static_cast<SIZE_T>(base + 1u * inc)})) ||
-        FAILED(bridge.CreateShaderResourceView(smallDepthTex.Get(), &srvDepthPlane, {static_cast<SIZE_T>(base + 2u * inc)})) ||
+        FAILED(bridge.CreateShaderResourceView(unrelatedDepthTex.Get(), &srvDepthPlane, {static_cast<SIZE_T>(base + 2u * inc)})) ||
         FAILED(bridge.CreateShaderResourceView(depthStencilTex.Get(), &srvDepthPlane, {static_cast<SIZE_T>(base + 3u * inc)}))) {
         std::puts("AMB-01 BLOCKED: fallback table SRV creation failed");
         return 2;
@@ -1045,6 +1042,27 @@ static int TestAmbientViews()
             got.Width != 64u || got.Height != 32u ||
             format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS || fbMip != 0u) {
             std::puts("FAIL: AMB-01 depth fallback scan selected wrong view");
+            failed = true;
+        }
+        if (FAILED(bridge.CreateShaderResourceView(depthStencilTex.Get(), &srvDepthPlane, {static_cast<SIZE_T>(base + 2u * inc)})) ||
+            FAILED(bridge.CreateShaderResourceView(unrelatedDepthTex.Get(), &srvDepthPlane, {static_cast<SIZE_T>(base + 3u * inc)}))) {
+            std::puts("AMB-01 BLOCKED: swapped depth view creation failed");
+            return 2;
+        }
+        if (!TryFindAmbientDepthFallbackView(&bridge, native, inc, native->GetDesc().NumDescriptors,
+                tables, {0u, 0u}, 64u, 32u, got, format, gpu, &gotRes, &fbMip) ||
+            gotRes.Get() != depthStencilTex.Get() || gpu.ptr != bound.ptr + UINT64{2u} * inc) {
+            std::puts("FAIL: AMB-01 swapped depth views changed identity");
+            failed = true;
+        }
+        if (FAILED(bridge.CreateShaderResourceView(unrelatedDepthTex.Get(), &srvDepthPlane, {static_cast<SIZE_T>(base + 2u * inc)}))) {
+            std::puts("AMB-01 BLOCKED: unrelated depth replacement failed");
+            return 2;
+        }
+        if (TryFindAmbientDepthFallbackView(&bridge, native, inc, native->GetDesc().NumDescriptors,
+                tables, {0u, 0u}, 64u, 32u, got, format, gpu, &gotRes, &fbMip) ||
+            gotRes || gpu.ptr != 0u) {
+            std::puts("FAIL: AMB-01 guessed depth when matching resource was absent");
             failed = true;
         }
     }
