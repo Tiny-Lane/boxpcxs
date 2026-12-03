@@ -515,8 +515,16 @@ private:
     HRESULT GetOrCreateUploadBuffer(UINT64 titleAddr, UINT64 copyBytes,
                                     Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
     HRESULT GetOrCreateFallbackBuffer(Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
+    enum class TagBufferKind { None, Reserved, CommittedL0, CommittedDefault };
+    struct TagBufferCreation {
+        TagBufferKind kind = TagBufferKind::None;
+        HRESULT reservedHr = E_PENDING;
+        HRESULT l0Hr = E_PENDING;
+        HRESULT defaultHr = E_PENDING;
+    };
     HRESULT CreateZeroVramTagBuffer(UINT64 byteSize,
-                                    Microsoft::WRL::ComPtr<ID3D12Resource>& out, bool& outReserved) noexcept;
+                                    Microsoft::WRL::ComPtr<ID3D12Resource>& out,
+                                    TagBufferCreation& result) noexcept;
     HRESULT EnsureTagBufferLocked() noexcept;
     uint32_t GetOrAssignTagBufId(const TagBufKey& key, UINT64 maxSlots,
                                 Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;

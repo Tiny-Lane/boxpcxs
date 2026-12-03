@@ -1249,10 +1249,10 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateFallbackBuffer(
 
 HRESULT ScarlettSrvBackingResolver::CreateZeroVramTagBuffer(
     UINT64 byteSize,
-    Microsoft::WRL::ComPtr<ID3D12Resource>& out, bool& outReserved) noexcept
+    Microsoft::WRL::ComPtr<ID3D12Resource>& out, TagBufferCreation& result) noexcept
 {
     out.Reset();
-    outReserved = false;
+    result = {};
     if (!device_ || byteSize == 0ull) {
         return E_INVALIDARG;
     }
@@ -1264,8 +1264,9 @@ HRESULT ScarlettSrvBackingResolver::CreateZeroVramTagBuffer(
     HRESULT hr = device_->CreateReservedResource(
         &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
         IID_PPV_ARGS(out.GetAddressOf()));
+    result.reservedHr = SUCCEEDED(hr) && !out ? E_FAIL : hr;
     if (SUCCEEDED(hr) && out) {
-        outReserved = true;
+        result.kind = TagBufferKind::Reserved;
         return S_OK;
     }
 
@@ -1276,7 +1277,9 @@ HRESULT ScarlettSrvBackingResolver::CreateZeroVramTagBuffer(
     hr = device_->CreateCommittedResource(
         &l0Heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
         IID_PPV_ARGS(out.GetAddressOf()));
+    result.l0Hr = SUCCEEDED(hr) && !out ? E_FAIL : hr;
     if (SUCCEEDED(hr) && out) {
+        result.kind = TagBufferKind::CommittedL0;
         return S_OK;
     }
 
@@ -1286,7 +1289,9 @@ HRESULT ScarlettSrvBackingResolver::CreateZeroVramTagBuffer(
     hr = device_->CreateCommittedResource(
         &defaultHeap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
         IID_PPV_ARGS(out.GetAddressOf()));
+    result.defaultHr = SUCCEEDED(hr) && !out ? E_FAIL : hr;
     if (SUCCEEDED(hr) && out) {
+        result.kind = TagBufferKind::CommittedDefault;
         return S_OK;
     }
     out.Reset();
@@ -1297,13 +1302,28 @@ HRESULT ScarlettSrvBackingResolver::EnsureTagBufferLocked() noexcept
 {
     if (tagBuffer_) return S_OK;
     Microsoft::WRL::ComPtr<ID3D12Resource> created;
-    bool reserved = false;
-    const HRESULT hr = CreateZeroVramTagBuffer(kTagBufferBytes, created, reserved);
-    char message[192]{};
+    TagBufferCreation result{};
+    const HRESULT hr = CreateZeroVramTagBuffer(kTagBufferBytes, created, result);
+    const bool published = SUCCEEDED(hr) && created;
+    const bool reserved = result.kind == TagBufferKind::Reserved;
+    const char* kind = reserved ? "reserved" : result.kind == TagBufferKind::CommittedL0 ? "L0"
+        : result.kind == TagBufferKind::CommittedDefault ? "DEFAULT" : "none";
+    const D3D12_RESOURCE_DESC actualDesc = published ? created->GetDesc() : D3D12_RESOURCE_DESC{};
+    // AllocationInfo measures committed allocation size, not residency. Reserved tags have no mapped tiles.
+    const UINT64 allocBytes = published && !reserved
+        ? device_->GetResourceAllocationInfo(0u, 1u, &actualDesc).SizeInBytes : 0ull;
+    const bool allocationInfoValid = published && allocBytes != UINT64_MAX;
+    char message[384]{};
     std::snprintf(message, sizeof(message),
-        "[pc_compat][srv_backing] tag buffer bytes=%llu reserved=%u hr=0x%08lX\n",
+        "[pc_compat][srv_backing] tag buffer bytes=%llu reserved=%u hr=0x%08lX "
+        "kind=%s publishedBytes=%llu committedAllocationBytes=%llu allocationInfoValid=%u resource=%p "
+        "reservedHr=0x%08lX l0Hr=0x%08lX defaultHr=0x%08lX\n",
         static_cast<unsigned long long>(kTagBufferBytes), reserved ? 1u : 0u,
-        static_cast<unsigned long>(hr));
+        static_cast<unsigned long>(hr), kind, static_cast<unsigned long long>(actualDesc.Width),
+        static_cast<unsigned long long>(allocationInfoValid ? allocBytes : 0ull),
+        allocationInfoValid ? 1u : 0u, static_cast<void*>(created.Get()),
+        static_cast<unsigned long>(result.reservedHr), static_cast<unsigned long>(result.l0Hr),
+        static_cast<unsigned long>(result.defaultHr));
     OutputDebugStringA(message);
     if (FAILED(hr) || !created) return FAILED(hr) ? hr : E_FAIL;
     tagBuffer_ = std::move(created);
