@@ -8,9 +8,9 @@ Run `pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1`. The script buil
 
 ## Session and queue behavior
 
-- `XApuConnect` creates an opaque session token and can return the session's zero-initialized shared memory. The default shared allocation is `0x104000` bytes. Disconnect releases the allocation, decoder state, and unread completions under the session mutex.
-- `XApuEnqueueCommand` executes synchronously. The caller keeps command and buffer memory valid through the call. The 64-byte completion echoes the opcode, voice index, and submission flags. The FIFO holds `maxContexts * 4` results clamped to 1,024-65,536, with a default of 1,024. A full ring drops the oldest unread completion.
-- `XApuGetResultCount` returns the number of unread completions. `XApuDequeueResult` returns `E_PENDING` when the ring is empty. A failed result copy leaves the oldest completion queued.
+- `XApuConnect` creates an opaque session token and can return the session's zero-initialized shared memory. The default shared allocation is `0x104000` bytes. Disconnect closes admission, drains workers, and releases the allocation, decoder state, and unread completions; if processing is still pending it returns `XAPU_E_PENDING_RESULTS`.
+- `XApuEnqueueCommand` may queue asynchronous Opus work. The 80-byte completion echoes the command ID and processing result. The ring holds `maxStreamCount * maxQueuedCommandsPerStream` entries (1–500 streams, 1–16 commands per stream). A per-stream credit is held until dequeue; full admission returns `XAPU_E_QUEUE_FULL` without dropping earlier results.
+- `XApuGetResultCount` reports the contiguous completed FIFO prefix and total completed commands. `XApuDequeueResult` is nonblocking and returns `XAPU_E_PENDING_RESULTS` if the next completion is not ready. A failed result copy retains the completion. The implementation still uses FIFO even if the disable-FIFO option is requested.
 - With `PC_COMPAT_AUDIO_REAL_DSP=0`, decode requests produce silence and unknown opcodes receive the legacy success completion.
 
 ## Opus decoding

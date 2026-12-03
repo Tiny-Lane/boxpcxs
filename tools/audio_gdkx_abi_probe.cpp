@@ -60,6 +60,15 @@ int wmain(int argc, wchar_t** argv) {
     config.channelCount = 1;
     CHECK(activateDsp(client, &config, &status, &stream) == S_OK);
     CHECK(status && status->lastProcessedCommandSequence == 0u);
+    XDspCommand command{1.0f, 1.0f, mem, mem + 1024, nullptr};
+    uint32_t sequence{};
+    mem[0] = 0.5f;
+    CHECK(submitDsp(stream, &command, &sequence) == S_OK);
+    CHECK(sequence == 1u && status->lastProcessedCommandSequence == sequence);
+    CHECK(mem[1024] == 0.5f);
+    command.outputBlockBuffer = nullptr;
+    CHECK(submitDsp(stream, &command, &sequence) == E_INVALIDARG);
+    CHECK(status->lastProcessedCommandSequence == 1u);
     CHECK(disconnectDsp(client) == XDSP_E_NOT_ALL_HANDLES_DEACTIVATED);
     CHECK(deactivateDsp(stream) == S_OK);
     CHECK(disconnectDsp(client) == S_OK);
@@ -85,6 +94,28 @@ int wmain(int argc, wchar_t** argv) {
     XApuResult result{};
     CHECK(count(handle, nullptr) == 0);
     CHECK(dequeue(handle, &result) == XAPU_E_PENDING_RESULTS);
+    // Use the actual SDK command declaration, with sufficient readable storage
+    // for the existing title-compatible descriptor prefetch.
+    XApuDecodeConvertCommand storage{};
+    auto& id = storage.id;
+    id.type = XApuCommandType::Reset;
+    id.streamIndex = 2u;
+    CHECK(enqueue(handle, &id, nullptr) == XAPU_E_INVALID_STREAM_INDEX);
+    id.streamIndex = 0u;
+    id.sequence = 1u;
+    CHECK(enqueue(handle, &id, nullptr) == S_OK);
+    id.sequence = 2u;
+    CHECK(enqueue(handle, &id, nullptr) == S_OK);
+    CHECK(enqueue(handle, &id, nullptr) == XAPU_E_QUEUE_FULL);
+    id.streamIndex = 1u;
+    id.sequence = 3u;
+    CHECK(enqueue(handle, &id, nullptr) == S_OK);
+    uint32_t total{};
+    CHECK(count(handle, &total) == 3u && total == 3u);
+    for (uint32_t seq = 1u; seq <= 3u; ++seq) {
+        CHECK(dequeue(handle, &result) == S_OK && result.id.sequence == seq);
+    }
+    CHECK(count(handle, &total) == 0u && total == 3u);
     CHECK(disconnectApu(handle) == S_OK);
     FreeLibrary(xapu);
     std::puts("PASS: GDKX XAPU layouts, named/ordinal exports and typed calls");
@@ -95,14 +126,17 @@ int wmain(int argc, wchar_t** argv) {
     auto alloc = load<decltype(&ApuAlloc)>(acp, "ApuAlloc", 4);
     auto freeAlloc = load<decltype(&ApuFree)>(acp, "ApuFree", 6);
     CHECK(createHeap && alloc && freeAlloc);
-    CHECK(createHeap(65536u, 0u) == S_OK);
+    CHECK(createHeap(4u * 1024u * 1024u, 0u) == S_OK);
     CHECK(createHeap(65536u, 0u) == APU_E_HEAP_ALREADY_ALLOCATED);
     void* ptr{};
     APU_ADDRESS address{};
     CHECK(alloc(&ptr, &address, 4096u, 0u, APU_ALLOC_CACHED) == E_INVALIDARG);
-    CHECK(alloc(&ptr, &address, 4096u, 16u, APU_ALLOC_CACHED) == S_OK);
-    // The SDK declares ApuFree void; callers must not depend on RAX.
+    CHECK(alloc(&ptr, &address, 4096u, 2u * 1024u * 1024u, APU_ALLOC_CACHED) == S_OK);
+    CHECK((address & 0x1fffffu) == 0u && (reinterpret_cast<uintptr_t>(ptr) & 0x1fffffu) == 0u);
+    auto map = load<decltype(&ApuMapVirtualAddress)>(acp, "ApuMapVirtualAddress", 9);
+    CHECK(map && map(ptr) == address);
     freeAlloc(ptr);
+    CHECK(map(ptr) == 0u);
     FreeLibrary(acp);
     std::puts("PASS: GDKX APU constants, named/ordinal exports and typed calls");
     return 0;

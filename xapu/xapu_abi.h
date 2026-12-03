@@ -26,8 +26,8 @@ extern "C" {
 // All ABI structures match GDKX mf_x\xapu.h under #pragma pack(1).
 
 #define XAPU_ABI_VERSION                3u
-#define XAPU_DEFAULT_QUEUE_CAPACITY     1024u
-#define XAPU_MAX_QUEUE_CAPACITY         65536u
+#define XAPU_MAX_STREAM_COUNT            500u
+#define XAPU_MAX_QUEUED_COMMANDS_PER_STREAM 16u
 #define XAPU_DEFAULT_SHARED_MEM_BYTES   0x104000u
 #define XAPU_MAX_SHARED_MEM_BYTES       (256u * 1024u * 1024u)
 #define XAPU_MAX_OUTPUT_ZERO_BYTES      (1u * 1024u * 1024u)

@@ -1366,8 +1366,8 @@ HRESULT WINAPI XApuConnect(const XAPU_CONNECT_CONFIG* config,
     }
 
     if (cfg.sharedMemoryBytes > XAPU_MAX_SHARED_MEM_BYTES ||
-        cfg.maxContexts == 0u || cfg.maxContexts > 500u ||
-        cfg.maxChannelsOrSlots == 0u || cfg.maxChannelsOrSlots > 16u) {
+        cfg.maxContexts == 0u || cfg.maxContexts > XAPU_MAX_STREAM_COUNT ||
+        cfg.maxChannelsOrSlots == 0u || cfg.maxChannelsOrSlots > XAPU_MAX_QUEUED_COMMANDS_PER_STREAM) {
         return E_INVALIDARG;
     }
 

@@ -15,11 +15,10 @@ The caller may read that status block until session disconnect.
 `XDspDisconnect` rejects sessions with active streams without invalidating
 their handles.
 
-The default submit path clears the output within the existing 64 KiB cap
-and the remaining bytes of the session range when the destination starts
-inside it. Successful submits record the command and publish the stream's
-completion ID after the output write. The DLL owns the public status block
-and handles and generates the ID sequence on both paths.
+The default submit path requires a full readable input and writable output block
+within the existing 64 KiB cap and registered-memory boundary when applicable.
+Successful submits publish the completion ID after the output write.
+Only the explicit diagnostic opt-out retains a silence path.
 
 ## CPU DSP
 
@@ -35,15 +34,16 @@ semantics remain unverified.
 | Mode 0, 1-2048 float IR taps | Direct convolution scaled by `param0`, plus dry input scaled by `param1`. |
 | Mode 2, one 2048-float FFT-IR partition | Decoded convolution with the same wet and dry gains. |
 
-CPU DSP requires stream type 1, 1-8192 frames, 1-2 channels, a full block of
-at most 64 KiB, both audio pointers, and zero command flags. The DLL copies
-the IR at activation. It stages input and output for each synchronous submit,
-which supports aliased buffers. The caller must provide valid buffers for
-the entire call. A recognized command with an unreadable input or unwritable
-output fails without publishing a new completion ID. Unrecognized
-configurations, nonzero flags, missing pointers, and output ranges that
-require truncation follow the legacy completion path and leave convolution
-history untouched.
+CPU DSP supports convolution (type 1), power-of-two blocks of 1–8192 frames
+(including smaller synthetic test blocks), and 1–2 channels, subject to the
+session limits and 64 KiB block cap. Both audio pointers are required.
+The caller must supply valid buffers for the entire synchronous submit.
+The temporary IR copy is released after the backend takes ownership of the
+coefficients. Invalid pointers, short output ranges, unsupported IR layouts,
+and non-null convolution multipliers fail without publishing a completion ID.
+Standalone forward and inverse FFT return E_NOTIMPL. An all-zero IR remains
+a valid zero convolution filter. The existing 2048-tap compatibility cap
+and title-specific IR representation still need replacement and hardware validation.
 
 CPU DSP writes to the caller's output buffer. Shared playback would require
 a cross-DLL interface with a single audio host for registering a PCM stream,
