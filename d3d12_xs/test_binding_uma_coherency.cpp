@@ -3037,6 +3037,18 @@ static int TestNativeBackingRetirement()
         if (paused.proceed) CloseHandle(paused.proceed);
         return 2;
     }
+    // Exercise the real device cleanup against a populated page directory
+    // as well as the registry. It must withdraw the removed VA only.
+    auto directory = std::make_shared<ScarlettTranslatedPageDirectory>();
+    ScarlettTranslatedPageDirectory::Config dirConfig{};
+    dirConfig.maxCopies = 8;
+    dirConfig.useSharedWriteWatchJournal = false;
+    if (FAILED(directory->Initialize(device.Get(), registry, {}, nullptr, dirConfig))) {
+        CloseHandle(paused.entered);
+        CloseHandle(paused.proceed);
+        return 2;
+    }
+    state->translatedPageDirectory = directory;
     ComPtr<ID3D12Resource> pending, survivor, unrelated;
     ScarlettResourceDestroyHook pausedHook{};
     pausedHook.ctx = &paused;
@@ -3053,6 +3065,8 @@ static int TestNativeBackingRetirement()
     if (FAILED(ScarlettResource::Wrap(identity, a, desc.Width, true,
             IID_PPV_ARGS(&pending), registry, &desc, std::move(pausedHook))) ||
         !wrap(b, survivor) ||
+        !directory->RegisterTitleBuffer(identity, a, desc.Width, true) ||
+        !directory->RegisterTitleBuffer(identity, b, desc.Width, true) ||
         FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc,
             D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&unrelated)))) {
         SetEvent(paused.proceed);
@@ -3083,10 +3097,28 @@ static int TestNativeBackingRetirement()
     CloseHandle(paused.proceed);
     if (!check(entered && gateCorrect && paused.finished.load(std::memory_order_acquire),
         "concurrent cleanup excludes only the retiring native registration")) return 1;
+    translated_shader_cache::PageDirectoryEntry oldEntry{}, survivorEntry{};
+    const UINT64 pageBytes = ScarlettTranslatedPageDirectory::kPageBytes;
+    if (!check(!directory->LookupPageEntry(a / pageBytes, oldEntry) &&
+               directory->LookupPageEntry(b / pageBytes, survivorEntry) &&
+               directory->IsWritableTitleBufferRange(b, desc.Width, identity, 0),
+        "retiring alias removed from page directory, surviving alias remains writable")) return 1;
     ComPtr<ID3D12Resource> rebound;
-    if (!check(wrap(a, rebound), "re-registration after cleanup")) return 1;
+    if (!check(wrap(a, rebound) && directory->RegisterTitleBuffer(identity, a, desc.Width, true),
+        "re-registration after cleanup")) return 1;
+    if (!check(directory->LookupPageEntry(a / pageBytes, oldEntry) &&
+               oldEntry.copyIndexAndFlags == survivorEntry.copyIndexAndFlags &&
+               oldEntry.byteOffsetInCopy == survivorEntry.byteOffsetInCopy,
+        "rebound VA shares surviving raw UAV slot")) return 1;
     rebound.Reset();
+    if (!check(!directory->LookupPageEntry(a / pageBytes, oldEntry) &&
+               directory->LookupPageEntry(b / pageBytes, survivorEntry),
+        "rebound unlink leaves surviving raw UAV")) return 1;
     survivor.Reset();
+    if (!check(directory->SnapshotStats().titleBufferCopyCount == 0,
+        "last alias retires page-directory backing")) return 1;
+    state->translatedPageDirectory.reset();
+    directory->Shutdown();
 
     // Multiple removal tokens protect the same backing independently. A
     // registry clear must not discard a still-live cleanup exclusion.
@@ -3106,7 +3138,7 @@ static int TestNativeBackingRetirement()
     if (!check(deferred.Valid() && deferred.AttachNative(identity, &desc),
         "lazy attach succeeds after retirement completion")) return 1;
     deferred.Reset();
-    std::puts("PASS: concurrent registered alias retirement excludes rebind and lazy attach without blocking unrelated native resources");
+    std::puts("PASS: concurrent registered alias retirement excludes rebind and lazy attach; surviving raw UAV and unrelated registrations remain valid");
 
     ComPtr<ID3D12Resource> first, sameBase, second;
     if (!wrap(a, first) || !wrap(a, sameBase) || !wrap(b, second)) return 2;
