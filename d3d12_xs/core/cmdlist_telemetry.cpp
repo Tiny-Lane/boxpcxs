@@ -496,9 +496,16 @@ public:
                 }
             }
         }
-        if (frameAdvanced || (localCloses & 1023ull) == 0ull) {
+        // Offscreen workloads do not advance the Present counter and can
+        // finish with fewer than 1024 closes. Sample their existing telemetry
+        // asynchronously without inventing frame/present timing.
+        const bool withoutPresent = !hasDirectPresentAtomic_.load(std::memory_order_acquire);
+        const UINT64 closeMask = withoutPresent ? 31ull : 1023ull;
+        if (frameAdvanced || (localCloses & closeMask) == 0ull) {
             const UINT64 now = QueryPerfNow();
-            if (ShouldPeriodicFlush(now)) {
+            const bool firstOffscreenSample = withoutPresent &&
+                flushCount_.load(std::memory_order_relaxed) == 0ull;
+            if (firstOffscreenSample || ShouldPeriodicFlush(now)) {
                 RequestAsyncFlush();
             }
         }
