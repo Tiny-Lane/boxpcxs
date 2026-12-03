@@ -794,22 +794,23 @@ static int CheckInPlaceHeapCapabilityMatrix(ID3D12Device* device) {
         {
             ScarlettGpuSharedMemory shm;
             CHECK(SUCCEEDED(shm.Open(device, shmPage.ptr)));
+            const auto& diagnostics = shm.LastNativeDiagnostics();
             if (!shm.IsCpuFallback()) {
-                CHECK(SUCCEEDED(shm.LastNativeOpenHr()) &&
-                      shm.NativeFailureReason() == ScarlettInPlaceHeapFailureReason::None);
-                CHECK(shm.IsHeapCpuReadbackSafe() == !shm.IsHeapWriteCombined());
+                CHECK(SUCCEEDED(diagnostics.hr) &&
+                      diagnostics.failureReason == ScarlettInPlaceHeapFailureReason::None);
+                CHECK(diagnostics.cpuReadbackSafe == !diagnostics.heapIsWriteCombined);
                 std::printf(
                     "PASS: ScarlettGpuSharedMemory opened native heap (cpuPage=%s wc=%d readbackSafe=%d)\n",
-                    ScarlettInPlaceHeapCpuPagePropertyName(shm.HeapCpuPageProperty()),
-                    shm.IsHeapWriteCombined() ? 1 : 0,
-                    shm.IsHeapCpuReadbackSafe() ? 1 : 0);
+                    ScarlettInPlaceHeapCpuPagePropertyName(diagnostics.cpuPageProperty),
+                    diagnostics.heapIsWriteCombined ? 1 : 0,
+                    diagnostics.cpuReadbackSafe ? 1 : 0);
             } else {
-                CHECK(FAILED(shm.LastNativeOpenHr()) &&
-                      shm.NativeFailureReason() != ScarlettInPlaceHeapFailureReason::None);
+                CHECK(FAILED(diagnostics.hr) &&
+                      diagnostics.failureReason != ScarlettInPlaceHeapFailureReason::None);
                 std::printf(
                     "SKIP: ScarlettGpuSharedMemory fell back to CPU (hr=0x%08lX reason=%s)\n",
-                    static_cast<unsigned long>(shm.LastNativeOpenHr()),
-                    ScarlettInPlaceHeapFailureReasonName(shm.NativeFailureReason()));
+                    static_cast<unsigned long>(diagnostics.hr),
+                    ScarlettInPlaceHeapFailureReasonName(diagnostics.failureReason));
                 CHECK(!requireHw);
             }
         }

@@ -141,12 +141,6 @@ struct ScarlettXMemRegionMetadata {
     ScarlettXAllocMemoryType memoryType = ScarlettXAllocMemoryType::Unknown;
     uint32_t regionFlags = 0u;
     ScarlettPhysicalMappingCategory mappingCategory = ScarlettPhysicalMappingCategory::Unknown;
-
-    [[nodiscard]] constexpr bool HasAny() const noexcept {
-        return hasXMemFlags || hasPhysicalFlags || physicalFlags != 0ull ||
-               hasOriginalProtect || hasMemoryType || regionFlags != 0u ||
-               mappingCategory != ScarlettPhysicalMappingCategory::Unknown;
-    }
 };
 
 struct ScarlettXMemSemantics {
