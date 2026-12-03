@@ -49,16 +49,6 @@ constexpr size_t AlignDownSize(size_t value, size_t alignment) noexcept
     return value & ~(alignment - 1u);
 }
 
-constexpr bool AlignUpU64(uint64_t value, uint64_t alignment, uint64_t* out) noexcept
-{
-    const uint64_t mask = alignment - 1u;
-    if (value > (std::numeric_limits<uint64_t>::max)() - mask) {
-        return false;
-    }
-    *out = (value + mask) & ~mask;
-    return true;
-}
-
 // ---------------------------------------------------------------------------
 // Shared Runtime Utilities (defined in acphal.cpp)
 // ---------------------------------------------------------------------------
@@ -183,7 +173,7 @@ private:
     void EnsureSystemGranularityLocked() noexcept;
     HRESULT LazyInitLocked();
     void RollbackSegmentsLocked(size_t savedSegCount, APU_ADDRESS savedNextApu) noexcept;
-    HRESULT CreateSegmentLocked(PoolKind pool, size_t capacityBytes, uint32_t requiredAlignment);
+    HRESULT CreateSegmentLocked(PoolKind pool, size_t capacityBytes);
     HRESULT TryAllocFromSegmentLocked(size_t segIndex,
                                       uint32_t sizeInBytes,
                                       uint32_t effectiveAlign,

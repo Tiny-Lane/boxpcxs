@@ -126,6 +126,8 @@ bool TestHeapAndShapeContexts(const AcpHalExports& api) {
         {1024u,   64u,    APU_ALLOC_CACHED},
         {6144u,   2048u,  APU_ALLOC_NONCACHED},
         {131072u, 65536u, APU_ALLOC_CACHED},
+        {4096u, 2u * 1024u * 1024u, APU_ALLOC_CACHED},
+        {4096u, 64u * 1024u * 1024u, APU_ALLOC_CACHED},
     };
     for (const Spec& s : kSpecs) {
         void* p = nullptr;

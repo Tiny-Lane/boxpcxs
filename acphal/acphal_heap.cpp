@@ -27,14 +27,12 @@ HRESULT ApuHeapManager::CreateHeap(UINT32 cachedSizeInBytes, UINT32 nonCachedSiz
 
     const APU_ADDRESS savedNextApu = nextApuAddress_;
     const size_t savedSegCount = segments_.size();
-    HRESULT hr = CreateSegmentLocked(PoolKind::Cached, cachedSizeInBytes,
-                                     static_cast<uint32_t>(allocGranularity_));
+    HRESULT hr = CreateSegmentLocked(PoolKind::Cached, cachedSizeInBytes);
     if (FAILED(hr)) {
         return hr;
     }
     hr = CreateSegmentLocked(PoolKind::NonCached,
-                             nonCachedSizeInBytes == 0u ? kDefaultNonCachedHeapBytes : nonCachedSizeInBytes,
-                             static_cast<uint32_t>(allocGranularity_));
+                             nonCachedSizeInBytes == 0u ? kDefaultNonCachedHeapBytes : nonCachedSizeInBytes);
     if (FAILED(hr)) {
         RollbackSegmentsLocked(savedSegCount, savedNextApu);
         return hr;
@@ -277,14 +275,12 @@ HRESULT ApuHeapManager::LazyInitLocked()
     const APU_ADDRESS savedNextApu = nextApuAddress_;
     const size_t savedSegCount = segments_.size();
 
-    HRESULT hr = CreateSegmentLocked(PoolKind::Cached, kDefaultCachedHeapBytes,
-                                     static_cast<uint32_t>(allocGranularity_));
+    HRESULT hr = CreateSegmentLocked(PoolKind::Cached, kDefaultCachedHeapBytes);
     if (FAILED(hr)) {
         return hr;
     }
 
-    hr = CreateSegmentLocked(PoolKind::NonCached, kDefaultNonCachedHeapBytes,
-                             static_cast<uint32_t>(allocGranularity_));
+    hr = CreateSegmentLocked(PoolKind::NonCached, kDefaultNonCachedHeapBytes);
     if (FAILED(hr)) {
         RollbackSegmentsLocked(savedSegCount, savedNextApu);
         return hr;
@@ -305,7 +301,7 @@ void ApuHeapManager::RollbackSegmentsLocked(size_t savedSegCount, APU_ADDRESS sa
     nextApuAddress_ = savedNextApu;
 }
 
-HRESULT ApuHeapManager::CreateSegmentLocked(PoolKind pool, size_t capacityBytes, uint32_t requiredAlignment)
+HRESULT ApuHeapManager::CreateSegmentLocked(PoolKind pool, size_t capacityBytes)
 {
     size_t alignedCapacity = 0;
     if (!AlignUpSize(capacityBytes, allocGranularity_, &alignedCapacity) ||
@@ -314,43 +310,18 @@ HRESULT ApuHeapManager::CreateSegmentLocked(PoolKind pool, size_t capacityBytes,
         return E_OUTOFMEMORY;
     }
 
-    const uint64_t alignStep =
-        (requiredAlignment > allocGranularity_) ? static_cast<uint64_t>(requiredAlignment)
-                                                : static_cast<uint64_t>(allocGranularity_);
-    uint64_t worstCaseBase = 0;
-    if (!AlignUpU64(static_cast<uint64_t>(nextApuAddress_), alignStep, &worstCaseBase)) {
-        return E_OUTOFMEMORY;
-    }
-    if (worstCaseBase + static_cast<uint64_t>(alignedCapacity) >
-        static_cast<uint64_t>(APU_ADDRESS_MAX_LIMIT)) {
-        return E_OUTOFMEMORY;
-    }
-
     void* reserved = VirtualAlloc(nullptr, alignedCapacity, MEM_RESERVE, PAGE_NOACCESS);
     if (!reserved) {
         return E_OUTOFMEMORY;
     }
 
-    uint64_t apuBase64 = 0;
-    if (requiredAlignment <= allocGranularity_) {
-        if (!AlignUpU64(static_cast<uint64_t>(nextApuAddress_),
-                        static_cast<uint64_t>(allocGranularity_), &apuBase64)) {
-            VirtualFree(reserved, 0, MEM_RELEASE);
-            return E_OUTOFMEMORY;
-        }
-    } else {
-        // Match virtual base low bits modulo requiredAlignment so aligning virtAddr also aligns apuAddr.
-        const uint64_t virtMod =
-            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(reserved) &
-                                  (static_cast<uintptr_t>(requiredAlignment) - 1u));
-        uint64_t alignedApu = 0;
-        if (!AlignUpU64(static_cast<uint64_t>(nextApuAddress_),
-                        static_cast<uint64_t>(requiredAlignment), &alignedApu)) {
-            VirtualFree(reserved, 0, MEM_RELEASE);
-            return E_OUTOFMEMORY;
-        }
-        apuBase64 = alignedApu + virtMod;
-    }
+    // Select the first non-overlapping synthetic address with the same low
+    // bits as the host reservation for every supported power-of-two alignment.
+    // Otherwise an aligned VA can never have an aligned APU alias.
+    const uint64_t mask = static_cast<uint64_t>(kMaxAlignmentBytes) - 1u;
+    const uint64_t next = nextApuAddress_;
+    const uint64_t virt = reinterpret_cast<uintptr_t>(reserved);
+    const uint64_t apuBase64 = next + ((virt - next) & mask);
 
     if (apuBase64 < static_cast<uint64_t>(APU_ADDRESS_BASE_DEFAULT) ||
         apuBase64 + static_cast<uint64_t>(alignedCapacity) >
@@ -364,9 +335,13 @@ HRESULT ApuHeapManager::CreateSegmentLocked(PoolKind pool, size_t capacityBytes,
     seg.virtBase = static_cast<uint8_t*>(reserved);
     seg.apuBase = static_cast<APU_ADDRESS>(apuBase64);
     seg.capacity = capacityBytes;
-    seg.freeList.push_back(FreeRange{0u, capacityBytes});
-
-    segments_.push_back(std::move(seg));
+    try {
+        seg.freeList.push_back(FreeRange{0u, capacityBytes});
+        segments_.push_back(std::move(seg));
+    } catch (const std::bad_alloc&) {
+        VirtualFree(reserved, 0, MEM_RELEASE);
+        return E_OUTOFMEMORY;
+    }
     nextApuAddress_ = static_cast<APU_ADDRESS>(apuBase64 + alignedCapacity);
     return S_OK;
 }
@@ -402,7 +377,7 @@ HRESULT ApuHeapManager::TryAllocFromSegmentLocked(size_t segIndex,
         const size_t allocOffset = range.offset + pad;
         const APU_ADDRESS apuAddr = seg.apuBase + static_cast<APU_ADDRESS>(allocOffset);
         if ((apuAddr & (effectiveAlign - 1u)) != 0u) {
-            // Segment virtual/APU congruence cannot simultaneously satisfy alignments > 64 KiB.
+            // Defensive check: every supported alignment must preserve alias congruence.
             continue;
         }
 
