@@ -109,20 +109,56 @@ enum class ArenaJournalSupport : uint8_t {
     NotApplicable = 2u,
 };
 
-// Uninitialized contiguous byte buffer for upload snapshots whose entire
-// extent is populated via memcpy (avoids std::vector zero-fill under mutex).
+// Large immutable upload snapshots keep their virtual address stable while
+// releasing already-staged CPU pages. Small payloads retain ordinary allocation.
+inline constexpr uint64_t kUploadStageChunkBytes = 8ull * 1024ull * 1024ull;
 struct RawByteBuffer {
-    std::unique_ptr<uint8_t[]> storage;
+    struct Deleter {
+        bool virtualAllocation = false;
+        void operator()(uint8_t* ptr) const noexcept
+        {
+            if (virtualAllocation) (void)::VirtualFree(ptr, 0u, MEM_RELEASE);
+            else delete[] ptr;
+        }
+    };
+    std::unique_ptr<uint8_t[], Deleter> storage{nullptr, Deleter{}};
     size_t byteCount = 0u;
+    size_t releasedPrefix = 0u;
 
     void Allocate(size_t bytes)
     {
         storage.reset();
-        byteCount = 0u;
-        if (bytes != 0u) {
-            storage.reset(new uint8_t[bytes]);
-            byteCount = bytes;
+        byteCount = releasedPrefix = 0u;
+        if (bytes >= kUploadStageChunkBytes) {
+            auto* ptr = static_cast<uint8_t*>(::VirtualAlloc(
+                nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            if (!ptr) throw std::bad_alloc();
+            storage = decltype(storage)(ptr, Deleter{true});
+        } else if (bytes != 0u) {
+            storage = decltype(storage)(new uint8_t[bytes], Deleter{false});
         }
+        byteCount = bytes;
+    }
+
+    // The staging recorder consumes payload offsets monotonically. Keep a
+    // partially consumed host page until the next copy, and never decommit
+    // bytes that a later staging chunk will still need.
+    [[nodiscard]] size_t ReleaseConsumedPrefix(size_t end) noexcept
+    {
+        if (!storage || !storage.get_deleter().virtualAllocation || end > byteCount)
+            return 0u;
+        static const size_t page = []() noexcept {
+            SYSTEM_INFO info{};
+            ::GetSystemInfo(&info);
+            return static_cast<size_t>(info.dwPageSize);
+        }();
+        const size_t alignedEnd = end - end % page;
+        if (alignedEnd <= releasedPrefix) return 0u;
+        const size_t bytes = alignedEnd - releasedPrefix;
+        if (!::VirtualFree(storage.get() + releasedPrefix, bytes, MEM_DECOMMIT))
+            return 0u;
+        releasedPrefix = alignedEnd;
+        return bytes;
     }
 
     [[nodiscard]] uint8_t* data() noexcept { return storage.get(); }
@@ -624,7 +660,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         bool finishInCommon,
         page_dir_detail::PendingUploadSnapshot& out);
     HRESULT RecordUploadSnapshotToCommandList(
-        const page_dir_detail::PendingUploadSnapshot& snapshot,
+        page_dir_detail::PendingUploadSnapshot& snapshot,
         ID3D12GraphicsCommandList* cmdList,
         D3D12_COMMAND_LIST_TYPE listType,
         bool finishInCommon,
@@ -771,6 +807,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
     uint64_t directorySyncs = 0ull;
     uint64_t directoryChunksUploaded = 0ull;
     uint64_t arenaPageUploads = 0ull;
+    std::atomic<uint64_t> uploadSnapshotDecommittedBytes{0ull};
     uint64_t arenaDwordsMerged = 0ull;
     uint64_t arenaInitialSnapshotPages = 0ull;
     uint64_t arenaRefreshInitialPiecesRead = 0ull;

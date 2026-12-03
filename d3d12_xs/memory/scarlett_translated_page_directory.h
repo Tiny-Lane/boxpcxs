@@ -249,6 +249,7 @@ public:
         uint64_t directorySyncs = 0ull;
         uint64_t directoryChunksUploaded = 0ull;
         uint64_t arenaPageUploads = 0ull;
+        uint64_t uploadSnapshotDecommittedBytes = 0ull;
         uint64_t arenaDwordsMerged = 0ull;
         uint64_t arenaInitialSnapshotPages = 0ull;
         uint64_t arenaRefreshInitialPiecesRead = 0ull;

@@ -1477,6 +1477,7 @@ ScarlettTranslatedPageDirectory::Stats ScarlettTranslatedPageDirectory::Snapshot
     s.directorySyncs = m.directorySyncs;
     s.directoryChunksUploaded = m.directoryChunksUploaded;
     s.arenaPageUploads = m.arenaPageUploads;
+    s.uploadSnapshotDecommittedBytes = m.uploadSnapshotDecommittedBytes.load(std::memory_order_relaxed);
     s.arenaDwordsMerged = m.arenaDwordsMerged;
     s.arenaInitialSnapshotPages = m.arenaInitialSnapshotPages;
     s.arenaRefreshInitialPiecesRead = m.arenaRefreshInitialPiecesRead;

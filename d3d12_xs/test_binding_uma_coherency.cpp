@@ -3311,6 +3311,9 @@ static int TestNativeSlotSubmissionRetirement(bool useArena = false)
         title.ptr = VirtualAlloc(reinterpret_cast<void*>(va[0]), 2 * arenaBytes,
             MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (!title.ptr) return 2;
+        auto* words = static_cast<UINT*>(title.ptr);
+        for (UINT64 i = 0; i < 2 * arenaBytes / sizeof(UINT); ++i)
+            words[i] = 0x654321abu ^ static_cast<UINT>(i * 0x9e3779b9u);
         for (UINT i = 0; i < 2; ++i)
             std::memcpy(reinterpret_cast<void*>(va[i]), &values[i], sizeof(UINT));
     }
@@ -3423,6 +3426,25 @@ static int TestNativeSlotSubmissionRetirement(bool useArena = false)
     };
     if (!useArena)
         for (UINT i = 0; i < 2; ++i) list->CopyBufferRegion(buffers[i].Get(), 0, upload.Get(), i * 4, 4);
+    // Compare every byte of the large, multi-chunk upload (not only offset
+    // zero of each slab used by the descriptor-retirement shader).
+    ComPtr<ID3D12Resource> fullReadback, arenaSources[2];
+    if (useArena) {
+        if (!makeBuffer(D3D12_HEAP_TYPE_READBACK, 2 * arenaBytes, D3D12_RESOURCE_FLAG_NONE,
+                        D3D12_RESOURCE_STATE_COPY_DEST, fullReadback)) return 2;
+        for (UINT i = 0; i < 2; ++i) {
+            arenaSources[i] = directory.ArenaResourceForTesting(va[i] / bytes);
+            if (!arenaSources[i]) return 2;
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = {arenaSources[i].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            list->ResourceBarrier(1, &b);
+            list->CopyBufferRegion(fullReadback.Get(), i * arenaBytes, arenaSources[i].Get(), 0, arenaBytes);
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            list->ResourceBarrier(1, &b);
+        }
+    }
     Directory::SubmissionUpload initial;
     if (directory.PrepareSubmissionUpload(qd.Type, initial) != S_OK ||
         !initial.list || FAILED(list->Close())) return 2;
@@ -3430,6 +3452,17 @@ static int TestNativeSlotSubmissionRetirement(bool useArena = false)
     queue->ExecuteCommandLists(2, setup);
     if (FAILED(queue->Signal(fence.Get(), 1)) || !wait(1)) return 1;
     initial = {};
+    if (useArena) {
+        const D3D12_RANGE allBytes{0, static_cast<SIZE_T>(2 * arenaBytes)};
+        if (FAILED(fullReadback->Map(0, &allBytes, &mapped)) || !mapped) return 2;
+        const bool exactFull = std::memcmp(mapped, title.ptr, static_cast<size_t>(2 * arenaBytes)) == 0;
+        fullReadback->Unmap(0, &noRead);
+        fullReadback.Reset();
+        for (auto& source : arenaSources) source.Reset();
+        if (!check(exactFull && directory.SnapshotStats().uploadSnapshotDecommittedBytes >= 2 * arenaBytes,
+                "32 MiB initial snapshot decommitted in chunks; full GPU readback exact")) return 1;
+        std::puts("PASS: 32 MiB upload snapshot decommitted in staging-sized chunks; all GPU bytes exact");
+    }
     const auto recordConsumer = [&]() {
         if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), pso.Get()))) return false;
         D3D12_RESOURCE_BARRIER barrier{};
@@ -3766,13 +3799,13 @@ int main(int argc, char** argv)
         const int binding = TestNativeBackingRetirement();
         return binding == 0 ? TestNativeSlotSubmissionRetirement() : binding;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--arena-retirement") == 0)
+        return TestNativeSlotSubmissionRetirement(true);
     if (argc == 2 && std::strcmp(argv[1], "--physical-srv") == 0) return TestPhysicalSrvBacking();
     if (const int physical = TestPhysicalSrvBacking(); physical != 0) return physical;
     if (const int window = TestWindowedSrvBacking(); window != 0) return window;
     if (argc == 2 && std::strcmp(argv[1], "--windowed-srv") == 0) return 0;
     if (const int backing = TestNativeBackingRetirement(); backing != 0) return backing;
-    if (argc == 2 && std::strcmp(argv[1], "--arena-retirement") == 0)
-        return TestNativeSlotSubmissionRetirement(true);
     if (const int slots = TestNativeSlotSubmissionRetirement(); slots != 0) return slots;
     if (const int arenas = TestNativeSlotSubmissionRetirement(true); arenas != 0) return arenas;
     if (argc == 2 && std::strcmp(argv[1], "--cbv-wrap-oracle") == 0) {

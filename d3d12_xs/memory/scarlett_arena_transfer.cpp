@@ -208,7 +208,7 @@ bool ScarlettTranslatedPageDirectory::Impl::SnapshotPendingUploadsLocked(
 }
 
 HRESULT ScarlettTranslatedPageDirectory::Impl::RecordUploadSnapshotToCommandList(
-    const PendingUploadSnapshot& snapshot,
+    PendingUploadSnapshot& snapshot,
     ID3D12GraphicsCommandList* cmdList,
     D3D12_COMMAND_LIST_TYPE listType,
     bool finishInCommon,
@@ -224,7 +224,7 @@ try
     // Match uploadStagingPool maxEntryBytes (8 MiB) so large arena/directory bursts
     // always reuse pooled persistently-mapped staging slabs instead of creating and
     // retiring unpooled multi-tens-of-MiB UPLOAD resources.
-    constexpr uint64_t kMaxStageChunkBytes = 8ull * 1024ull * 1024ull;
+    constexpr uint64_t kMaxStageChunkBytes = kUploadStageChunkBytes;
 
     struct ChunkCopyOp {
         ID3D12Resource* dstBuffer = nullptr;
@@ -232,7 +232,7 @@ try
         uint64_t localStageOffset = 0ull;
         uint64_t byteCount = 0ull;
     };
-    auto flushStageChunk = [&](const uint8_t* payloadBase,
+    auto flushStageChunk = [&](RawByteBuffer& payload,
                                uint64_t payloadOffset,
                                uint64_t chunkBytes,
                                std::vector<ChunkCopyOp>& ops) -> HRESULT {
@@ -248,8 +248,13 @@ try
         }
         std::memcpy(
             stage.mapped,
-            payloadBase + payloadOffset,
+            payload.data() + payloadOffset,
             static_cast<size_t>(chunkBytes));
+        // GPU staging now owns these bytes. Release the CPU-side commit before
+        // allocating another staging slab, while keeping all remaining bytes immutable.
+        const size_t released = payload.ReleaseConsumedPrefix(
+            static_cast<size_t>(payloadOffset + chunkBytes));
+        if (released) uploadSnapshotDecommittedBytes.fetch_add(released, std::memory_order_relaxed);
         if (!stage.pooled) {
             stage.resource->Unmap(0u, &noRead);
         }
@@ -303,7 +308,7 @@ try
             while (runDone < run.byteCount) {
                 if (dirChunkBytes == kMaxStageChunkBytes) {
                     const HRESULT flushHr = flushStageChunk(
-                        snapshot.directoryPayload.data(), dirChunkPayloadOff, dirChunkBytes, dirChunkOps);
+                        snapshot.directoryPayload, dirChunkPayloadOff, dirChunkBytes, dirChunkOps);
                     if (FAILED(flushHr)) {
                         return flushHr;
                     }
@@ -313,7 +318,7 @@ try
                 const uint64_t curPayloadOff = run.uploadOffset + runDone;
                 if (dirChunkBytes != 0ull && curPayloadOff != dirChunkPayloadOff + dirChunkBytes) {
                     const HRESULT flushHr = flushStageChunk(
-                        snapshot.directoryPayload.data(), dirChunkPayloadOff, dirChunkBytes, dirChunkOps);
+                        snapshot.directoryPayload, dirChunkPayloadOff, dirChunkBytes, dirChunkOps);
                     if (FAILED(flushHr)) {
                         return flushHr;
                     }
@@ -334,7 +339,7 @@ try
         }
         if (dirChunkBytes != 0ull) {
             const HRESULT flushHr = flushStageChunk(
-                snapshot.directoryPayload.data(), dirChunkPayloadOff, dirChunkBytes, dirChunkOps);
+                snapshot.directoryPayload, dirChunkPayloadOff, dirChunkBytes, dirChunkOps);
             if (FAILED(flushHr)) {
                 return flushHr;
             }
@@ -389,7 +394,7 @@ try
             while (spanDone < span.byteCount) {
                 if (arenaChunkBytes == kMaxStageChunkBytes) {
                     const HRESULT flushHr = flushStageChunk(
-                        snapshot.arenaPayload.data(), arenaChunkPayloadOff, arenaChunkBytes, arenaChunkOps);
+                        snapshot.arenaPayload, arenaChunkPayloadOff, arenaChunkBytes, arenaChunkOps);
                     if (FAILED(flushHr)) {
                         return flushHr;
                     }
@@ -399,7 +404,7 @@ try
                 const uint64_t curPayloadOff = span.stagingOffset + spanDone;
                 if (arenaChunkBytes != 0ull && curPayloadOff != arenaChunkPayloadOff + arenaChunkBytes) {
                     const HRESULT flushHr = flushStageChunk(
-                        snapshot.arenaPayload.data(), arenaChunkPayloadOff, arenaChunkBytes, arenaChunkOps);
+                        snapshot.arenaPayload, arenaChunkPayloadOff, arenaChunkBytes, arenaChunkOps);
                     if (FAILED(flushHr)) {
                         return flushHr;
                     }
@@ -420,7 +425,7 @@ try
         }
         if (arenaChunkBytes != 0ull) {
             const HRESULT flushHr = flushStageChunk(
-                snapshot.arenaPayload.data(), arenaChunkPayloadOff, arenaChunkBytes, arenaChunkOps);
+                snapshot.arenaPayload, arenaChunkPayloadOff, arenaChunkBytes, arenaChunkOps);
             if (FAILED(flushHr)) {
                 return flushHr;
             }
