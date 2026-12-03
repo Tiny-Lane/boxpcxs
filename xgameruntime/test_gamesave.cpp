@@ -647,6 +647,172 @@ int main()
         CHECK(Slot<FnCloseProvider>(gs2, 0x30)(gs2, defProv) == S_OK);
     }
 
+    // Native manual work queue: Begin rejection and cancellation cannot mutate disk.
+    {
+        using QueueCreate = HRESULT(WINAPI*)(void*, std::uint32_t, std::uint32_t, void**);
+        using QueueDispatch = bool(WINAPI*)(void*, void*, std::uint32_t, std::uint32_t);
+        using QueueClose = void(WINAPI*)(void*, void*);
+        using AsyncCancel = void(WINAPI*)(void*, XAsyncBlock*);
+        auto dispatch = Slot<QueueDispatch>(asyncApi, 0x80);
+        void* queue = nullptr;
+        CHECK(Slot<QueueCreate>(asyncApi, 0x60)(asyncApi, 0, 0, &queue) == S_OK);
+        void* p = nullptr;
+        void* c = nullptr;
+        void* u = nullptr;
+        CHECK(Slot<FnInitSync>(gs, 0x18)(gs, nullptr, scid, 0, &p) == S_OK);
+        CHECK(Slot<FnCreateContainer>(gs, 0x80)(gs, p, "AtomicTest", &c) == S_OK);
+        CHECK(Slot<FnCreateUpdate>(gs, 0xB8)(gs, c, "Atomic test", &u) == S_OK);
+        const std::uint8_t payload[] = {4, 5, 6};
+        CHECK(Slot<FnSubmitWrite>(gs, 0xC8)(gs, u, "new", payload, sizeof(payload)) == S_OK);
+
+        XAsyncBlock pending{};
+        pending.queue = queue;
+        CHECK(Slot<FnQuotaAsync>(gs, 0x40)(gs, p, &pending) == S_OK);
+        CHECK(Slot<FnAsyncGetStatus>(asyncApi, 0x18)(asyncApi, &pending, false) == E_PENDING);
+        CHECK(FAILED(Slot<FnDeleteAsync>(gs, 0x58)(gs, p, "AtomicTest", &pending)));
+        CHECK(FAILED(Slot<FnSubmitUpdateAsync>(gs, 0xE0)(gs, u, &pending)));
+        CHECK(std::filesystem::is_directory(providerRoot / L"AtomicTest"));
+        CHECK(!std::filesystem::exists(providerRoot / L"AtomicTest" / L"__gs_current"));
+        CHECK(dispatch(asyncApi, queue, 0, 1000));
+        CHECK(Slot<FnDeleteResult>(gs, 0x60)(gs, &pending) == E_INVALIDARG);
+        std::int64_t rem = -1;
+        CHECK(Slot<FnQuotaResult>(gs, 0x48)(gs, &pending, &rem) == S_OK);
+        CHECK(Slot<FnQuotaResult>(gs, 0x48)(gs, &pending, &rem) == E_INVALIDARG);
+
+        XAsyncBlock cancelled{};
+        cancelled.queue = queue;
+        CHECK(Slot<FnSubmitUpdateAsync>(gs, 0xE0)(gs, u, &cancelled) == S_OK);
+        Slot<AsyncCancel>(asyncApi, 0x28)(asyncApi, &cancelled);
+        while (dispatch(asyncApi, queue, 0, 0)) {}
+        while (dispatch(asyncApi, queue, 1, 0)) {}
+        CHECK(Slot<FnAsyncGetStatus>(asyncApi, 0x18)(asyncApi, &cancelled, false) == E_ABORT);
+        CHECK(Slot<FnSubmitUpdateResult>(gs, 0xE8)(gs, &cancelled) == E_ABORT);
+        CHECK(!std::filesystem::exists(providerRoot / L"AtomicTest" / L"__gs_current"));
+
+        XAsyncBlock pinned{};
+        pinned.queue = queue;
+        CHECK(Slot<FnSubmitUpdateAsync>(gs, 0xE0)(gs, u, &pinned) == S_OK);
+        CHECK(Slot<FnCloseUpdate>(gs, 0xC0)(gs, u) == S_OK);
+        CHECK(Slot<FnCloseContainer>(gs, 0x88)(gs, c) == S_OK);
+        CHECK(Slot<FnCloseProvider>(gs, 0x30)(gs, p) == S_OK);
+        CHECK(dispatch(asyncApi, queue, 0, 1000));
+        CHECK(Slot<FnSubmitUpdateResult>(gs, 0xE8)(gs, &pinned) == S_OK);
+        const auto logical = providerRoot / L"AtomicTest";
+        CHECK(std::filesystem::file_size(ActiveContainerDir(logical) / L"new") == sizeof(payload));
+        Slot<QueueClose>(asyncApi, 0x88)(asyncApi, queue);
+
+        // An interrupted staging generation is never visible and is reclaimed on reopen.
+        const auto active = ActiveContainerDir(logical);
+        const auto orphan = logical / L"__gs_gen_999999_999999";
+        CHECK(std::filesystem::create_directory(orphan));
+        std::ofstream(orphan / L"unpublished", std::ios::binary) << "not committed";
+        CHECK(Slot<FnInitSync>(gs, 0x18)(gs, nullptr, scid, 0, &p) == S_OK);
+        CHECK(ActiveContainerDir(logical) == active);
+        CHECK(!std::filesystem::exists(orphan));
+
+        // Deny replacement of the commit manifest after all staged writes.
+        // The original generation and its bytes must remain unchanged.
+        CHECK(Slot<FnCreateContainer>(gs, 0x80)(gs, p, "AtomicTest", &c) == S_OK);
+        CHECK(Slot<FnCreateUpdate>(gs, 0xB8)(gs, c, "Changed", &u) == S_OK);
+        CHECK(Slot<FnSubmitDelete>(gs, 0xD0)(gs, u, "new") == S_OK);
+        CHECK(Slot<FnSubmitWrite>(gs, 0xC8)(gs, u, "first", payload, sizeof(payload)) == S_OK);
+        CHECK(Slot<FnSubmitWrite>(gs, 0xC8)(gs, u, "second", payload, sizeof(payload)) == S_OK);
+        HANDLE locked = CreateFileW((logical / L"__gs_current").c_str(), GENERIC_READ,
+                                    FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(locked != INVALID_HANDLE_VALUE);
+        const HRESULT commitHr = Slot<FnSubmitUpdateSync>(gs, 0xD8)(gs, u);
+        CHECK(CloseHandle(locked));
+        CHECK(commitHr == HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION) ||
+              commitHr == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED));
+        CHECK(ActiveContainerDir(logical) == active);
+        CHECK(std::filesystem::file_size(active / L"new") == sizeof(payload));
+        CHECK(!std::filesystem::exists(active / L"first"));
+        CHECK(Slot<FnSubmitUpdateSync>(gs, 0xD8)(gs, u) == S_OK);
+        CHECK(Slot<FnSubmitUpdateSync>(gs, 0xD8)(gs, u) == static_cast<HRESULT>(0x8083000Du));
+        CHECK(!std::filesystem::exists(ActiveContainerDir(logical) / L"new"));
+        CHECK(std::filesystem::file_size(ActiveContainerDir(logical) / L"second") == sizeof(payload));
+        CHECK(Slot<FnCloseUpdate>(gs, 0xC0)(gs, u) == S_OK);
+        CHECK(Slot<FnCloseContainer>(gs, 0x88)(gs, c) == S_OK);
+        // Retain completed quota payloads until the registry rejects a new
+        // request. The oldest payload must survive capacity exhaustion.
+        void* capacityQueue = nullptr;
+        CHECK(Slot<QueueCreate>(asyncApi, 0x60)(asyncApi, 0, 0, &capacityQueue) == S_OK);
+        std::vector<XAsyncBlock> outstanding(4097);
+        std::size_t accepted = 0;
+        for (; accepted < outstanding.size(); ++accepted) {
+            auto& block = outstanding[accepted];
+            block.queue = capacityQueue;
+            const HRESULT hr = Slot<FnQuotaAsync>(gs, 0x40)(gs, p, &block);
+            if (hr == E_OUTOFMEMORY) break;
+            CHECK(hr == S_OK);
+            CHECK(dispatch(asyncApi, capacityQueue, 0, 1000));
+        }
+        CHECK(accepted > 4000 && accepted <= 4096);
+        for (std::size_t i = 0; i < accepted; ++i) {
+            std::int64_t remaining = -1;
+            CHECK(Slot<FnQuotaResult>(gs, 0x48)(gs, &outstanding[i], &remaining) == S_OK);
+            CHECK(remaining >= 0);
+        }
+        XAsyncBlock recovered{};
+        recovered.queue = capacityQueue;
+        CHECK(Slot<FnQuotaAsync>(gs, 0x40)(gs, p, &recovered) == S_OK);
+        CHECK(dispatch(asyncApi, capacityQueue, 0, 1000));
+        CHECK(Slot<FnQuotaResult>(gs, 0x48)(gs, &recovered, &rem) == S_OK);
+        Slot<QueueClose>(asyncApi, 0x88)(asyncApi, capacityQueue);
+        CHECK(Slot<FnCloseProvider>(gs, 0x30)(gs, p) == S_OK);
+    }
+
+    // A different SCID gets independent quota and container state; initialization
+    // errors propagate even when the save root is a regular file.
+    {
+        void* p = nullptr;
+        void* c = nullptr;
+        void* u = nullptr;
+        CHECK(Slot<FnInitSync>(gs, 0x18)(gs, nullptr, "agent01-other", 0, &p) == S_OK);
+        std::int64_t rem = 0;
+        CHECK(Slot<FnQuotaSync>(gs, 0x38)(gs, p, &rem) == S_OK);
+        CHECK(rem == initialQuota);
+        // Seed 240 MiB of logical legacy data in a different container. The
+        // next transaction can use precisely the remaining 16 MiB.
+        const auto otherRoot = testDir / L"__gs_namespaces" /
+            std::to_wstring(0x000901F012345678ULL) / L"agent01-other";
+        const auto quotaSeed = otherRoot / L"QuotaSeed";
+        CHECK(std::filesystem::create_directory(quotaSeed));
+        for (unsigned i = 0; i < 15; ++i) {
+            const auto file = quotaSeed / std::to_wstring(i);
+            std::ofstream(file, std::ios::binary).close();
+            std::filesystem::resize_file(file, 16ULL * 1024 * 1024);
+        }
+        CHECK(Slot<FnCreateContainer>(gs, 0x80)(gs, p, "AtomicTest", &c) == S_OK);
+        CHECK(Slot<FnCreateUpdate>(gs, 0xB8)(gs, c, nullptr, &u) == S_OK);
+        std::vector<std::uint8_t> data(16ULL * 1024 * 1024 + 1, 0x35);
+        CHECK(Slot<FnSubmitWrite>(gs, 0xC8)(gs, u, "big", data.data(), data.size()) ==
+              static_cast<HRESULT>(0x80830005u));
+        CHECK(Slot<FnSubmitWrite>(gs, 0xC8)(gs, u, "big", data.data(), data.size() - 1) == S_OK);
+        CHECK(Slot<FnSubmitUpdateSync>(gs, 0xD8)(gs, u) == S_OK);
+        CHECK(Slot<FnQuotaSync>(gs, 0x38)(gs, p, &rem) == S_OK);
+        CHECK(rem == 0);
+        CHECK(Slot<FnCloseUpdate>(gs, 0xC0)(gs, u) == S_OK);
+        CHECK(Slot<FnCreateUpdate>(gs, 0xB8)(gs, c, nullptr, &u) == S_OK);
+        CHECK(Slot<FnSubmitWrite>(gs, 0xC8)(gs, u, "one", data.data(), 1) == S_OK);
+        CHECK(Slot<FnSubmitUpdateSync>(gs, 0xD8)(gs, u) == static_cast<HRESULT>(0x80830006u));
+        CHECK(Slot<FnSubmitDelete>(gs, 0xD0)(gs, u, "big") == S_OK);
+        CHECK(Slot<FnSubmitUpdateSync>(gs, 0xD8)(gs, u) == S_OK);
+        CHECK(Slot<FnQuotaSync>(gs, 0x38)(gs, p, &rem) == S_OK);
+        CHECK(rem == 16LL * 1024 * 1024 - 1);
+        CHECK(Slot<FnCloseUpdate>(gs, 0xC0)(gs, u) == S_OK);
+        CHECK(Slot<FnCloseContainer>(gs, 0x88)(gs, c) == S_OK);
+        CHECK(Slot<FnCloseProvider>(gs, 0x30)(gs, p) == S_OK);
+
+        const auto invalidRoot = testDir / L"root-is-file";
+        std::ofstream(invalidRoot) << "file";
+        CHECK(SetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_DIR", invalidRoot.c_str()));
+        p = nullptr;
+        CHECK(FAILED(Slot<FnInitSync>(gs, 0x18)(gs, nullptr, scid, 0, &p)));
+        CHECK(p == nullptr);
+        CHECK(SetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_DIR", testDir.c_str()));
+    }
+
     CloseHandle(ev);
     FreeLibrary(mod);
     std::filesystem::remove_all(testDir, ec);

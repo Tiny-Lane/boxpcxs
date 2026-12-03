@@ -115,6 +115,17 @@ std::int64_t QueryPathModifiedUnix(const std::filesystem::path& path) noexcept
     return FileTimeToUnixSeconds(fad.ftLastWriteTime);
 }
 
+#ifdef XGR_GAMESAVE_STORAGE_TEST
+// Compile-time-only fault seam. Production DLL has no injection switch.
+enum class StorageTestPoint { Write, Flush, Rename, Delete, Published };
+using StorageTestHook = DWORD(*)(StorageTestPoint, const std::filesystem::path&);
+StorageTestHook storageTestHook = nullptr;
+DWORD StorageTestFault(StorageTestPoint point, const std::filesystem::path& path)
+{
+    return storageTestHook ? storageTestHook(point, path) : ERROR_SUCCESS;
+}
+#endif
+
 // Preserve the first failing Win32 error across cleanup. The manifest rename
 // uses the same durable single-file primitive as the staged blob writes.
 HRESULT WriteFileAtomically(const std::filesystem::path& targetPath, const void* data,
@@ -135,7 +146,18 @@ HRESULT WriteFileAtomically(const std::filesystem::path& targetPath, const void*
     while (offset < byteCount) {
         const DWORD chunk = static_cast<DWORD>((std::min)(byteCount - offset, std::size_t{0x40000000}));
         DWORD written = 0;
-        if (!WriteFile(file, bytes + offset, chunk, &written, nullptr)) {
+#ifdef XGR_GAMESAVE_STORAGE_TEST
+        const DWORD writeFault = StorageTestFault(StorageTestPoint::Write, targetPath);
+        if (writeFault != ERROR_SUCCESS && writeFault != ERROR_MORE_DATA) {
+            hr = HRESULT_FROM_WIN32(writeFault);
+            break;
+        }
+        // ERROR_MORE_DATA requests a successful short write.
+        const DWORD writeSize = writeFault == ERROR_MORE_DATA ? chunk - 1 : chunk;
+#else
+        const DWORD writeSize = chunk;
+#endif
+        if (!WriteFile(file, bytes + offset, writeSize, &written, nullptr)) {
             hr = HRESULT_FROM_WIN32(GetLastError());
             break;
         }
@@ -145,13 +167,22 @@ HRESULT WriteFileAtomically(const std::filesystem::path& targetPath, const void*
         }
         offset += written;
     }
+#ifdef XGR_GAMESAVE_STORAGE_TEST
+    if (SUCCEEDED(hr)) hr = HRESULT_FROM_WIN32(StorageTestFault(StorageTestPoint::Flush, targetPath));
+#endif
     if (SUCCEEDED(hr) && !FlushFileBuffers(file)) hr = HRESULT_FROM_WIN32(GetLastError());
     if (!CloseHandle(file) && SUCCEEDED(hr)) hr = HRESULT_FROM_WIN32(GetLastError());
+#ifdef XGR_GAMESAVE_STORAGE_TEST
+    if (SUCCEEDED(hr)) hr = HRESULT_FROM_WIN32(StorageTestFault(StorageTestPoint::Rename, targetPath));
+#endif
     if (SUCCEEDED(hr) && !MoveFileExW(tmpPath.c_str(), targetPath.c_str(),
                                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         hr = HRESULT_FROM_WIN32(GetLastError());
     }
     if (FAILED(hr)) DeleteFileW(tmpPath.c_str());
+#ifdef XGR_GAMESAVE_STORAGE_TEST
+    else (void)StorageTestFault(StorageTestPoint::Published, targetPath);
+#endif
     return hr;
 }
 
@@ -784,6 +815,10 @@ HRESULT CommitUpdateToDisk(GameSaveUpdateHandleObj* upd)
         const auto& op = upd->pendingOps.at(blobName);
         const auto target = stage / EncodeFsName(blobName);
         if (op.isDelete) {
+#ifdef XGR_GAMESAVE_STORAGE_TEST
+            const DWORD deleteFault = StorageTestFault(StorageTestPoint::Delete, target);
+            if (deleteFault != ERROR_SUCCESS) return HRESULT_FROM_WIN32(deleteFault);
+#endif
             if (!DeleteFileW(target.c_str())) {
                 hr = HRESULT_FROM_WIN32(GetLastError());
                 if (!IsMissing(hr)) return hr;
