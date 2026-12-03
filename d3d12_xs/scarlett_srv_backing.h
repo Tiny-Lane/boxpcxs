@@ -515,7 +515,6 @@ private:
                                     Microsoft::WRL::ComPtr<ID3D12Resource>& out,
                                     bool& outReserved) noexcept;
     HRESULT EnsureTagBufferLocked() noexcept;
-    HRESULT GetOrCreateTagBuffer(Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
     uint32_t GetOrAssignTagBufId(const TagBufKey& key, UINT64 maxSlots,
                                 Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
     uint32_t& SelectTagBufCounterLocked(const TagBufKey& key) noexcept
@@ -611,7 +610,6 @@ private:
     UINT64 cbvRingAccountedL0Bytes_ = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> fallbackBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> tagBuffer_;
-    bool tagBufferReserved_ = false;
     std::unordered_map<TagBufKey, uint32_t, TagBufKeyHash> tagBufIds_;
     std::deque<TagBufKey> tagBufOrder_;
     uint32_t nextTagBufId_ = 1u;

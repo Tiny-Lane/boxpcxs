@@ -1359,7 +1359,6 @@ void ScarlettSrvBackingResolver::Clear() noexcept
         retiredBufferBytes_ = 0ull;
         oldFallback = std::move(fallbackBuffer_);
         oldTagBuf = std::move(tagBuffer_);
-        tagBufferReserved_ = false;
         tagBufIds_.clear();
         tagBufOrder_.clear();
         nextTagBufId_ = 1u;
