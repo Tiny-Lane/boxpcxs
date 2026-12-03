@@ -218,171 +218,22 @@ inline __declspec(noinline) int VerifyUmaBoundarySamplesSeh(
             return 0;
         }
         return 1;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
         return -1;
     }
 }
 
 inline uint64_t HashChunk4KUnchecked(const std::byte* p, UINT64 len) noexcept
 {
-    constexpr uint64_t kP0 = 0x9E3779B185EBCA87ull;
-    constexpr uint64_t kP1 = 0xC2B2AE3D27D4EB4Full;
-    constexpr uint64_t kP2 = 0x165667B19E3779F9ull;
     constexpr uint64_t kP3 = 0x85EBCA77C2B2AE63ull;
-    uint64_t a0 = 0xCBF29CE484222325ull ^ len;
-    uint64_t a1 = 0x9E3779B97F4A7C15ull ^ (len * kP0);
-    uint64_t a2 = 0xBF58476D1CE4E5B9ull ^ (len * kP1);
-    uint64_t a3 = 0x94D049BB133111EBull ^ (len * kP2);
+    uint64_t a0 = 0ull, a1 = 0ull, a2 = 0ull, a3 = 0ull;
+    InitUmaDigest128State(len, a0, a1, a2, a3);
     HashUmaRangeUnchecked(p, len, a0, a1, a2, a3);
     uint64_t h = (a0 ^ std::rotl(a2, 35)) ^ std::rotl(a1 ^ std::rotl(a3, 33), 19);
     h ^= h >> 33u;
     h *= kP3;
     h ^= h >> 33u;
     return h;
-}
-
-inline void CopyAndHashUmaRangeUnchecked(
-    const std::byte* src, std::byte* dst, UINT64 len,
-    uint64_t& a0, uint64_t& a1, uint64_t& a2, uint64_t& a3) noexcept
-{
-    constexpr uint64_t kP0 = 0x9E3779B185EBCA87ull;
-    constexpr uint64_t kP1 = 0xC2B2AE3D27D4EB4Full;
-    constexpr uint64_t kP2 = 0x165667B19E3779F9ull;
-    constexpr uint64_t kP3 = 0x85EBCA77C2B2AE63ull;
-    UINT64 i = 0ull;
-#if defined(_M_X64) || defined(__x86_64__)
-    if (len >= 64ull && uma_upload_detail::HasSse41StreamingLoad()) {
-        if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
-            while (i + 64ull <= len) {
-                const __m128i v0 = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + i)));
-                const __m128i v1 = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + i + 16u)));
-                const __m128i v2 = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + i + 32u)));
-                const __m128i v3 = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + i + 48u)));
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), v0);
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 16u), v1);
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 32u), v2);
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 48u), v3);
-                HashLaneStep4(
-                    static_cast<uint64_t>(_mm_cvtsi128_si64(v0)),
-                    static_cast<uint64_t>(_mm_extract_epi64(v0, 1)),
-                    static_cast<uint64_t>(_mm_cvtsi128_si64(v1)),
-                    static_cast<uint64_t>(_mm_extract_epi64(v1, 1)),
-                    a0, a1, a2, a3);
-                HashLaneStep4(
-                    static_cast<uint64_t>(_mm_cvtsi128_si64(v2)),
-                    static_cast<uint64_t>(_mm_extract_epi64(v2, 1)),
-                    static_cast<uint64_t>(_mm_cvtsi128_si64(v3)),
-                    static_cast<uint64_t>(_mm_extract_epi64(v3, 1)),
-                    a0, a1, a2, a3);
-                i += 64ull;
-            }
-            if (i + 32ull <= len) {
-                const __m128i v0 = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + i)));
-                const __m128i v1 = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + i + 16u)));
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), v0);
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 16u), v1);
-                HashLaneStep4(
-                    static_cast<uint64_t>(_mm_cvtsi128_si64(v0)),
-                    static_cast<uint64_t>(_mm_extract_epi64(v0, 1)),
-                    static_cast<uint64_t>(_mm_cvtsi128_si64(v1)),
-                    static_cast<uint64_t>(_mm_extract_epi64(v1, 1)),
-                    a0, a1, a2, a3);
-                i += 32ull;
-            }
-        } else {
-            alignas(64) std::byte chunk[512];
-            while (i + 32ull <= len) {
-                const size_t chunkBytes =
-                    (std::min)(sizeof(chunk), static_cast<size_t>((len - i) & ~UINT64{31ull}));
-                uma_upload_detail::StreamCopyUmaUnchecked(chunk, src + i, chunkBytes);
-                std::memcpy(dst + i, chunk, chunkBytes);
-                for (size_t c = 0u; c < chunkBytes; c += 32u) {
-                    uint64_t w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
-                    std::memcpy(&w0, chunk + c, 8u);
-                    std::memcpy(&w1, chunk + c + 8u, 8u);
-                    std::memcpy(&w2, chunk + c + 16u, 8u);
-                    std::memcpy(&w3, chunk + c + 24u, 8u);
-                    HashLaneStep4(w0, w1, w2, w3, a0, a1, a2, a3);
-                }
-                i += chunkBytes;
-            }
-        }
-    }
-#endif
-    while (i + 64ull <= len) {
-        uint64_t w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
-        uint64_t w4 = 0ull, w5 = 0ull, w6 = 0ull, w7 = 0ull;
-        std::memcpy(&w0, src + i, 8u);
-        std::memcpy(&w1, src + i + 8u, 8u);
-        std::memcpy(&w2, src + i + 16u, 8u);
-        std::memcpy(&w3, src + i + 24u, 8u);
-        std::memcpy(dst + i, &w0, 8u);
-        std::memcpy(dst + i + 8u, &w1, 8u);
-        std::memcpy(dst + i + 16u, &w2, 8u);
-        std::memcpy(dst + i + 24u, &w3, 8u);
-        HashLaneStep4(w0, w1, w2, w3, a0, a1, a2, a3);
-        std::memcpy(&w4, src + i + 32u, 8u);
-        std::memcpy(&w5, src + i + 40u, 8u);
-        std::memcpy(&w6, src + i + 48u, 8u);
-        std::memcpy(&w7, src + i + 56u, 8u);
-        std::memcpy(dst + i + 32u, &w4, 8u);
-        std::memcpy(dst + i + 40u, &w5, 8u);
-        std::memcpy(dst + i + 48u, &w6, 8u);
-        std::memcpy(dst + i + 56u, &w7, 8u);
-        HashLaneStep4(w4, w5, w6, w7, a0, a1, a2, a3);
-        i += 64ull;
-    }
-    while (i + 32ull <= len) {
-        uint64_t w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
-        std::memcpy(&w0, src + i, 8u);
-        std::memcpy(&w1, src + i + 8u, 8u);
-        std::memcpy(&w2, src + i + 16u, 8u);
-        std::memcpy(&w3, src + i + 24u, 8u);
-        std::memcpy(dst + i, &w0, 8u);
-        std::memcpy(dst + i + 8u, &w1, 8u);
-        std::memcpy(dst + i + 16u, &w2, 8u);
-        std::memcpy(dst + i + 24u, &w3, 8u);
-        HashLaneStep4(w0, w1, w2, w3, a0, a1, a2, a3);
-        i += 32ull;
-    }
-    while (i + 8ull <= len) {
-        uint64_t w = 0ull;
-        std::memcpy(&w, src + i, 8u);
-        std::memcpy(dst + i, &w, 8u);
-        a0 = std::rotl(a0 ^ w, 27) * kP0;
-        a1 = std::rotl(a1 + w, 29) * kP1;
-        i += 8ull;
-    }
-    if (i < len) {
-        uint64_t tail = 0ull;
-        const size_t rem = static_cast<size_t>(len - i);
-        std::memcpy(&tail, src + i, rem);
-        std::memcpy(dst + i, &tail, rem);
-        a2 = std::rotl(a2 ^ tail, 31) * kP2;
-        a3 = std::rotl(a3 + tail, 25) * kP3;
-    }
-}
-
-inline void FinalizeUmaDigest128(
-    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
-    uint64_t& outLo, uint64_t& outHi) noexcept
-{
-    uint64_t h0 = a0 ^ std::rotl(a2, 35);
-    uint64_t h1 = a1 ^ std::rotl(a3, 33);
-    h0 ^= h0 >> 33u;
-    h0 *= 0xFF51AFD7ED558CCDull;
-    h0 ^= h0 >> 33u;
-    h1 ^= h1 >> 30u;
-    h1 *= 0xBF58476D1CE4E5B9ull;
-    h1 ^= h1 >> 27u;
-    outLo = h0 ^ (h1 >> 17u);
-    outHi = h1 ^ (h0 << 13u);
 }
 
 // Single-pass SEH-guarded copy from UMA memory to mapped UPLOAD slab while
@@ -410,68 +261,21 @@ inline __declspec(noinline) bool CopyAndHashUmaToSlabSeh(
         return false;
     }
     const auto* src = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(srcAddr));
-    constexpr uint64_t kP0 = 0x9E3779B185EBCA87ull;
-    constexpr uint64_t kP1 = 0xC2B2AE3D27D4EB4Full;
-    constexpr uint64_t kP2 = 0x165667B19E3779F9ull;
-    constexpr UINT64 kEdgeBytes = 8192ull;
-    constexpr UINT64 kStripeBytes = 256ull;
-    constexpr UINT64 kStripeCount = 64ull;
     constexpr UINT64 kChunkBytes = 4096ull;
 
     const bool exactSpan = (subRelOffset == 0ull && subCopyBytes == totalCopyBytes);
-    uint64_t a0 = 0xCBF29CE484222325ull ^ subCopyBytes;
-    uint64_t a1 = 0x9E3779B97F4A7C15ull ^ (subCopyBytes * kP0);
-    uint64_t a2 = 0xBF58476D1CE4E5B9ull ^ (subCopyBytes * kP1);
-    uint64_t a3 = 0x94D049BB133111EBull ^ (subCopyBytes * kP2);
+    uint64_t a0 = 0ull, a1 = 0ull, a2 = 0ull, a3 = 0ull;
+    InitUmaDigest128State(subCopyBytes, a0, a1, a2, a3);
 
     __try {
         if (exactSpan) {
-            if (subFullHash || totalCopyBytes <= (kEdgeBytes * 2ull + kStripeCount * kStripeBytes)) {
-                CopyAndHashUmaRangeUnchecked(src, dstBytes, totalCopyBytes, a0, a1, a2, a3);
-            } else {
-                CopyAndHashUmaRangeUnchecked(src, dstBytes, kEdgeBytes, a0, a1, a2, a3);
-                UINT64 pos = kEdgeBytes;
-                const UINT64 interiorStart = kEdgeBytes;
-                const UINT64 interiorSpan = totalCopyBytes - kEdgeBytes * 2ull;
-                if (interiorSpan >= kStripeBytes) {
-                    const UINT64 step = (interiorSpan - kStripeBytes) / (kStripeCount - 1ull);
-                    for (UINT64 s = 0ull; s < kStripeCount; ++s) {
-                        const UINT64 off = interiorStart + s * step;
-                        if (off > pos) {
-                            std::memcpy(dstBytes + pos, src + pos, static_cast<size_t>(off - pos));
-                            pos = off;
-                        }
-                        if (off == pos) {
-                            CopyAndHashUmaRangeUnchecked(src + off, dstBytes + off, kStripeBytes, a0, a1, a2, a3);
-                            pos = off + kStripeBytes;
-                        } else {
-                            HashUmaRangeUnchecked(src + off, kStripeBytes, a0, a1, a2, a3);
-                        }
-                    }
-                }
-                const UINT64 tailStart = totalCopyBytes - kEdgeBytes;
-                if (tailStart > pos) {
-                    std::memcpy(dstBytes + pos, src + pos, static_cast<size_t>(tailStart - pos));
-                }
-                CopyAndHashUmaRangeUnchecked(src + tailStart, dstBytes + tailStart, kEdgeBytes, a0, a1, a2, a3);
-            }
+            SampleOrCopyUmaDigest128Unchecked<true>(
+                src, dstBytes, totalCopyBytes, subFullHash, a0, a1, a2, a3);
         } else {
-            std::memcpy(dstBytes, src, static_cast<size_t>(totalCopyBytes));
-            const std::byte* subSrc = src + subRelOffset;
-            if (subFullHash || subCopyBytes <= (kEdgeBytes * 2ull + kStripeCount * kStripeBytes)) {
-                HashUmaRangeUnchecked(subSrc, subCopyBytes, a0, a1, a2, a3);
-            } else {
-                HashUmaRangeUnchecked(subSrc, kEdgeBytes, a0, a1, a2, a3);
-                const UINT64 interiorStart = kEdgeBytes;
-                const UINT64 interiorSpan = subCopyBytes - kEdgeBytes * 2ull;
-                if (interiorSpan >= kStripeBytes) {
-                    const UINT64 step = (interiorSpan - kStripeBytes) / (kStripeCount - 1ull);
-                    for (UINT64 s = 0ull; s < kStripeCount; ++s) {
-                        HashUmaRangeUnchecked(subSrc + interiorStart + s * step, kStripeBytes, a0, a1, a2, a3);
-                    }
-                }
-                HashUmaRangeUnchecked(subSrc + (subCopyBytes - kEdgeBytes), kEdgeBytes, a0, a1, a2, a3);
-            }
+            uma_upload_detail::StreamCopyUmaUnchecked(
+                dstBytes, src, static_cast<SIZE_T>(totalCopyBytes));
+            SampleOrCopyUmaDigest128Unchecked<false>(
+                src + subRelOffset, nullptr, subCopyBytes, subFullHash, a0, a1, a2, a3);
         }
         CaptureBoundarySamplesUnchecked(src + subRelOffset, subCopyBytes, outSubSamples);
         if (outChunkHashes && maxChunkHashes > 0u) {
@@ -485,7 +289,7 @@ inline __declspec(noinline) bool CopyAndHashUmaToSlabSeh(
                 outChunkCount = static_cast<uint16_t>(totalChunks);
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
         outSubSamples = {};
         outChunkCount = 0u;
         return false;
@@ -524,13 +328,8 @@ inline __declspec(noinline) int VerifySpanChunksAndHashSubSeh(
         return -1;
     }
     const auto* basePtr = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(spanBaseAddr));
-    constexpr uint64_t kP0 = 0x9E3779B185EBCA87ull;
-    constexpr uint64_t kP1 = 0xC2B2AE3D27D4EB4Full;
-    constexpr uint64_t kP2 = 0x165667B19E3779F9ull;
-    uint64_t a0 = 0xCBF29CE484222325ull ^ subCopyBytes;
-    uint64_t a1 = 0x9E3779B97F4A7C15ull ^ (subCopyBytes * kP0);
-    uint64_t a2 = 0xBF58476D1CE4E5B9ull ^ (subCopyBytes * kP1);
-    uint64_t a3 = 0x94D049BB133111EBull ^ (subCopyBytes * kP2);
+    uint64_t a0 = 0ull, a1 = 0ull, a2 = 0ull, a3 = 0ull;
+    InitUmaDigest128State(subCopyBytes, a0, a1, a2, a3);
 
     __try {
         for (UINT64 c = firstChunk; c <= lastChunk; ++c) {
@@ -541,25 +340,10 @@ inline __declspec(noinline) int VerifySpanChunksAndHashSubSeh(
             }
         }
         const std::byte* subSrc = basePtr + subRelOffset;
-        constexpr UINT64 kEdgeBytes = 8192ull;
-        constexpr UINT64 kStripeBytes = 256ull;
-        constexpr UINT64 kStripeCount = 64ull;
-        if (subFullHash || subCopyBytes <= (kEdgeBytes * 2ull + kStripeCount * kStripeBytes)) {
-            HashUmaRangeUnchecked(subSrc, subCopyBytes, a0, a1, a2, a3);
-        } else {
-            HashUmaRangeUnchecked(subSrc, kEdgeBytes, a0, a1, a2, a3);
-            const UINT64 interiorStart = kEdgeBytes;
-            const UINT64 interiorSpan = subCopyBytes - kEdgeBytes * 2ull;
-            if (interiorSpan >= kStripeBytes) {
-                const UINT64 step = (interiorSpan - kStripeBytes) / (kStripeCount - 1ull);
-                for (UINT64 s = 0ull; s < kStripeCount; ++s) {
-                    HashUmaRangeUnchecked(subSrc + interiorStart + s * step, kStripeBytes, a0, a1, a2, a3);
-                }
-            }
-            HashUmaRangeUnchecked(subSrc + (subCopyBytes - kEdgeBytes), kEdgeBytes, a0, a1, a2, a3);
-        }
+        SampleOrCopyUmaDigest128Unchecked<false>(
+            subSrc, nullptr, subCopyBytes, subFullHash, a0, a1, a2, a3);
         CaptureBoundarySamplesUnchecked(subSrc, subCopyBytes, outSubSamples);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
         outSubSamples = {};
         return -1;
     }

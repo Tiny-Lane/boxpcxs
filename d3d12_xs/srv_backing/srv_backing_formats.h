@@ -23,17 +23,12 @@
 
 namespace pc_compat::srv_backing {
 
-inline __declspec(noinline) bool SafeSehCopyMemory(void* dest, const void* src, SIZE_T byteCount) noexcept
+inline bool SafeSehCopyMemory(void* dest, const void* src, SIZE_T byteCount) noexcept
 {
     if (!dest || !src || byteCount == 0u) {
         return false;
     }
-    __try {
-        pc_compat::uma_upload_detail::StreamCopyUmaUnchecked(dest, src, byteCount);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return pc_compat::uma_upload_detail::CopyUmaBytesGuarded(src, dest, byteCount);
 }
 
 inline bool SafeSehReadAddress(UINT64 address, void* dest, SIZE_T byteCount) noexcept

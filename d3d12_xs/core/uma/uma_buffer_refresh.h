@@ -124,8 +124,6 @@ struct UmaBufferRefreshStats {
     UINT64 bindlessHeapScans = 0ull;
     UINT64 bindlessBufferSrvsSeen = 0ull;
     UINT64 errors = 0ull;
-    UINT64 cardPeriodicSkips = 0ull;
-    UINT64 autoGpuOnlyPromotions = 0ull;
     UINT64 subPieceDiffUploads = 0ull;
     UINT64 subPieceSavedBytes = 0ull;
     UINT64 lazyLandDeferred = 0ull;
@@ -161,12 +159,6 @@ struct UmaBufferRefreshStats {
 
 // Environment gate: PC_COMPAT_UMA_BUFFER_REFRESH (default enabled; "0" disables).
 [[nodiscard]] bool UmaBufferRefreshEnabled() noexcept;
-
-// Environment gate: PC_COMPAT_UMA_CARD_COMPARE_EVERY (default 1; 0 or 1 disables periodic skip).
-[[nodiscard]] UINT32 UmaBufferCardCompareEvery() noexcept;
-
-// Environment gate: PC_COMPAT_UMA_GPUONLY_PROMOTE_ROUNDS (default 0; 0 disables auto gpuOnly).
-[[nodiscard]] UINT32 UmaBufferGpuOnlyPromoteRounds() noexcept;
 
 // Environment gate: PC_COMPAT_UMA_LAND_LAZY (default enabled; "0" disables).
 [[nodiscard]] bool UmaBufferLazyLandingEnabled() noexcept;

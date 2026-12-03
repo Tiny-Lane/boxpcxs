@@ -47,21 +47,6 @@ struct GpuUploadHeadroomState {
     uint64_t dynamicAheadUploadBudgetBytes = 0;
 };
 
-enum class ScarlettUploadPath : uint8_t {
-    SystemUploadHeap = 0,
-    DiscreteGpuUploadBar = 1,
-    InPlaceZeroCopyHeap = 2,
-    UmaWriteBackL0 = 3
-};
-
-struct ScarlettBufferUploadDecision {
-    ScarlettUploadPath path = ScarlettUploadPath::SystemUploadHeap;
-    bool allowCpuReadback = true;
-    bool requiresStagingCopy = false;
-    uint64_t recommendedStagingCapBytes = 0;
-    GpuUploadHeadroomState headroom{};
-};
-
 // Checks PC_COMPAT_GPU_UPLOAD_HEAP environment toggle (enabled unless explicitly set to "0").
 inline bool IsDiscreteGpuUploadHeapPolicyEnabled() noexcept
 {
@@ -109,30 +94,6 @@ inline bool SupportsDiscreteGpuUploadHeap(ID3D12Device* device) noexcept
 
     const MemoryArchitecture arch = QueryCachedMemoryArchitecture(device, 0u);
     return !arch.uma && arch.gpuUploadHeapSupported;
-}
-
-// Hardware-probed check for in-place zero-copy address heaps
-// (OpenExistingHeapFromAddress1 / OpenExistingHeapFromAddress), respecting
-// PC_COMPAT_INPLACE_HEAP=auto|1|0 and optional CPU readback safety.
-inline bool SupportsInPlaceZeroCopyHeap(
-    ID3D12Device* device,
-    bool requireCpuReadbackSafe = false) noexcept
-{
-    if (!device) {
-        return false;
-    }
-    const ScarlettInPlaceHeapMode mode = QueryScarlettInPlaceHeapMode();
-    if (mode == ScarlettInPlaceHeapMode::Disabled) {
-        return false;
-    }
-    const auto caps = ProbeScarlettInPlaceHeapCapabilities(device);
-    if (mode == ScarlettInPlaceHeapMode::Auto && !caps.SupportsAddressZeroCopy()) {
-        return false;
-    }
-    if (requireCpuReadbackSafe && caps.addressHeapIsWriteCombined) {
-        return false;
-    }
-    return mode == ScarlettInPlaceHeapMode::ForceOn || caps.SupportsAddressZeroCopy();
 }
 
 // Queries throttled DXGI remaining local VRAM headroom for BAR / GPU_UPLOAD decisions
@@ -249,88 +210,6 @@ inline ScarlettPlacementEnvironment BuildPlacementEnvironmentFromHeadroom(
         ? headroom.dynamicSystemStagingCapBytes
         : ScarlettVramBudget::kDiscreteTightStagingCapBytes;
     return env;
-}
-
-// Pure headroom-driven buffer upload selection backed by DecideScarlettResourcePlacement.
-inline ScarlettBufferUploadDecision SelectDynamicBufferUploadPathFromHeadroom(
-    const GpuUploadHeadroomState& headroom,
-    ScarlettInPlaceHeapMode inPlaceMode,
-    uint64_t allocationBytes,
-    bool hasExistingCpuBacking,
-    bool cpuReadbackNeeded,
-    bool isLongLivedPool,
-    const ScarlettXMemRegionMetadata& xmem = {},
-    bool staticGraphicsInPlaceEnabled = false,
-    bool inPlaceUavOptIn = false) noexcept
-{
-    ScarlettBufferUploadDecision decision{};
-    decision.headroom = headroom;
-    const ScarlettPlacementEnvironment env = BuildPlacementEnvironmentFromHeadroom(
-        headroom, inPlaceMode, staticGraphicsInPlaceEnabled, inPlaceUavOptIn, 0u);
-
-    ScarlettResourcePlacementRequest req{};
-    req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    req.byteSize = allocationBytes;
-    req.hasTitleAddress = hasExistingCpuBacking;
-    req.cpuWriteFrequent = true;
-    req.cpuReadback = cpuReadbackNeeded;
-    req.isLongLivedPool = isLongLivedPool;
-    req.localVramUnderPressure = headroom.localVramUnderPressure;
-    req.nonLocalUnderPressure = headroom.nonLocalUnderPressure;
-    req.largeBufferSpillBytes = headroom.dynamicLargeBufferSpillBytes;
-    if (headroom.hasBudget) {
-        req.availableLocalUploadHeadroomBytes = headroom.availableLocalUploadHeadroomBytes;
-    }
-    req.uploadPathOnly = true;
-    req.xmem = xmem;
-
-    const ScarlettPlacementDecision unified = DecideScarlettResourcePlacement(req, env);
-    switch (unified.strategy) {
-    case ScarlettBackingStrategy::InPlaceZeroCopyL0:
-        decision.path = ScarlettUploadPath::InPlaceZeroCopyHeap;
-        break;
-    case ScarlettBackingStrategy::DiscreteGpuUploadBar:
-        decision.path = ScarlettUploadPath::DiscreteGpuUploadBar;
-        break;
-    case ScarlettBackingStrategy::UmaWriteBackL0:
-        decision.path = ScarlettUploadPath::UmaWriteBackL0;
-        break;
-    default:
-        decision.path = ScarlettUploadPath::SystemUploadHeap;
-        break;
-    }
-    decision.allowCpuReadback = unified.allowCpuReadback;
-    decision.requiresStagingCopy = unified.requiresStagingCopy;
-    decision.recommendedStagingCapBytes = unified.recommendedStagingCapBytes;
-    return decision;
-}
-
-// Chooses between zero-copy in-place heap, discrete ReBAR GPU_UPLOAD,
-// CacheCoherentUMA write-back L0, and system UPLOAD heap using live DXGI
-// LOCAL + NON_LOCAL remaining budgets and optional GDKX XMem metadata.
-// Never routes CPU-readback workloads into write-combined memory.
-inline ScarlettBufferUploadDecision SelectDynamicBufferUploadPath(
-    ID3D12Device* device,
-    uint64_t allocationBytes,
-    bool hasExistingCpuBacking,
-    bool cpuReadbackNeeded,
-    bool isLongLivedPool,
-    const ScarlettVramBudget* budget = nullptr,
-    uint64_t barSlabBytes = 8ull * 1024ull * 1024ull,
-    const ScarlettXMemRegionMetadata& xmem = {}) noexcept
-{
-    const auto headroom = QueryDynamicGpuUploadHeadroom(device, budget, barSlabBytes);
-    if (allocationBytes == 0ull || !device) {
-        ScarlettBufferUploadDecision decision{};
-        decision.headroom = headroom;
-        decision.recommendedStagingCapBytes = headroom.hasBudget
-            ? headroom.dynamicSystemStagingCapBytes
-            : ScarlettVramBudget::kDiscreteTightStagingCapBytes;
-        return decision;
-    }
-    return SelectDynamicBufferUploadPathFromHeadroom(
-        headroom, QueryScarlettInPlaceHeapMode(), allocationBytes,
-        hasExistingCpuBacking, cpuReadbackNeeded, isLongLivedPool, xmem);
 }
 
 // Pure headroom-driven placement evaluation wrapping DecideScarlettResourcePlacement,

@@ -945,15 +945,6 @@ ScarlettPlacementDecision DecideScarlettResourcePlacement(
     return decision;
 }
 
-MemoryPlacement PlanScarlettResourceMemory(const ScarlettResourcePlacementRequest& request,
-                                           const MemoryArchitecture& architecture,
-                                           bool gpuUploadPolicyEnabled) noexcept {
-    ScarlettPlacementEnvironment env{};
-    env.architecture = architecture;
-    env.gpuUploadPolicyEnabled = gpuUploadPolicyEnabled;
-    return DecideScarlettResourcePlacement(request, env).placement;
-}
-
 namespace {
 
 constexpr uint64_t kStreamingPageBytes = 64ull * 1024ull;

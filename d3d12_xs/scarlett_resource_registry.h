@@ -133,15 +133,7 @@ public:
             return owner_->AttachNative(baseAddress_, token_, native, actualDesc);
         }
 
-        void Reset() noexcept
-        {
-            if (owner_ && token_ != 0ull) {
-                owner_->Unregister(baseAddress_, token_);
-            }
-            owner_.reset();
-            baseAddress_ = 0ull;
-            token_ = 0ull;
-        }
+        void Reset() noexcept;
 
     private:
         friend class ScarlettResourceAddressRegistry;
@@ -246,6 +238,20 @@ public:
     using VaMutationCallbackFn = void (*)(
         void* ctx, UINT64 baseAddress, UINT64 spanBytes, bool isClear) noexcept;
     void SetVaMutationCallback(VaMutationCallbackFn fn, void* ctx) noexcept;
+
+    // Optional lock-free hook invoked AFTER Unregister() releases all registry
+    // locks whenever a non-buffer native ID3D12Resource* is unregistered.
+    // Used by UmaTextureCoherencyCache to erase stale entries without coupling
+    // standalone registry unit tests to srv_backing.
+    using NativeUnregisterHookFn = void (*)(ID3D12Resource* native) noexcept;
+    static void SetNativeUnregisterHook(NativeUnregisterHookFn fn) noexcept
+    {
+        NativeUnregisterHookStorage().store(fn, std::memory_order_release);
+    }
+    [[nodiscard]] static NativeUnregisterHookFn GetNativeUnregisterHook() noexcept
+    {
+        return NativeUnregisterHookStorage().load(std::memory_order_acquire);
+    }
 
     // Clears all active registrations and internal bucket indices cleanly.
     // Outstanding Registration handles safely no-op when subsequently reset.
@@ -437,6 +443,11 @@ private:
                                  ResolvedEntry& out) const noexcept;
     void Unregister(UINT64 baseAddress, UINT64 token) noexcept;
     void NotifyVaMutationLocked(UINT64 baseAddress, UINT64 spanBytes, bool isClear) const noexcept;
+    static std::atomic<NativeUnregisterHookFn>& NativeUnregisterHookStorage() noexcept
+    {
+        static std::atomic<NativeUnregisterHookFn> s_hook{nullptr};
+        return s_hook;
+    }
 
     UINT64 registryId_ = 0ull;
     StripeBlock* sync_ = nullptr;
@@ -455,5 +466,33 @@ private:
     VaMutationCallbackFn vaMutationCallback_ = nullptr;
     void* vaMutationCtx_ = nullptr;
 };
+
+inline void ScarlettResourceAddressRegistry::Registration::Reset() noexcept
+{
+    if (owner_ && token_ != 0ull) {
+        ID3D12Resource* removedNative = nullptr;
+        const auto hook = ScarlettResourceAddressRegistry::GetNativeUnregisterHook();
+        if (hook != nullptr && owner_->sync_ != nullptr) {
+            auto& stripeLock = owner_->sync_->stripes[0].lock;
+            AcquireSRWLockShared(&stripeLock);
+            const auto it = owner_->entriesByToken_.find(token_);
+            if (it != owner_->entriesByToken_.end() &&
+                it->second.baseAddress == baseAddress_ &&
+                (it->second.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                 it->second.scarlettDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)) {
+                removedNative = it->second.native;
+            }
+            ReleaseSRWLockShared(&stripeLock);
+        }
+        owner_->Unregister(baseAddress_, token_);
+        // Invoke after Unregister() has released all registry locks to preserve lock order.
+        if (hook != nullptr && removedNative != nullptr) {
+            hook(removedNative);
+        }
+    }
+    owner_.reset();
+    baseAddress_ = 0ull;
+    token_ = 0ull;
+}
 
 } // namespace pc_compat

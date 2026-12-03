@@ -83,15 +83,6 @@ DWORD QueryUmaRange(UINT64 titleVa, SIZE_T bytes, UINT64* outCpuVa) noexcept
     return pc_compat::mapped_identity::QueryUmaRange(titleVa, bytes, outCpuVa);
 }
 
-LONG FilterUmaException(DWORD code) noexcept
-{
-    return (code == EXCEPTION_ACCESS_VIOLATION ||
-            code == EXCEPTION_IN_PAGE_ERROR ||
-            code == EXCEPTION_GUARD_PAGE)
-        ? EXCEPTION_EXECUTE_HANDLER
-        : EXCEPTION_CONTINUE_SEARCH;
-}
-
 __declspec(noinline) bool ScanNonZeroUmaSpanGuarded(
     const unsigned char* src,
     SIZE_T byteCount,
@@ -104,73 +95,20 @@ __declspec(noinline) bool ScanNonZeroUmaSpanGuarded(
         return true;
     }
     __try {
-        SIZE_T first = byteCount;
-        SIZE_T i = 0u;
-        for (; i + sizeof(UINT64) <= byteCount; i += sizeof(UINT64)) {
-            UINT64 word = 0ull;
-            std::memcpy(&word, src + i, sizeof(word));
-            if (word != 0ull) {
-                first = i;
-                break;
-            }
-        }
-        if (first == byteCount) {
-            for (; i < byteCount; ++i) {
-                if (src[i] != 0u) {
-                    first = i;
-                    break;
-                }
-            }
-        }
-        if (first == byteCount) {
+        SIZE_T first = 0u;
+        SIZE_T lastEnd = 0u;
+        pc_compat::uma_upload_detail::StreamFindNonZeroSpanUmaUnchecked(
+            reinterpret_cast<const std::byte*>(src), byteCount, first, lastEnd);
+        if (lastEnd == 0u) {
             return true;
-        }
-        SIZE_T lastEnd = byteCount;
-        SIZE_T tail = byteCount;
-        while (tail > first && (tail - first) >= sizeof(UINT64)) {
-            UINT64 word = 0ull;
-            std::memcpy(&word, src + tail - sizeof(UINT64), sizeof(word));
-            if (word != 0ull) {
-                lastEnd = tail;
-                break;
-            }
-            tail -= sizeof(UINT64);
-        }
-        if (lastEnd == byteCount && tail > first) {
-            while (tail > first) {
-                if (src[tail - 1u] != 0u) {
-                    lastEnd = tail;
-                    break;
-                }
-                --tail;
-            }
         }
         outFirstNonZero = first & ~static_cast<SIZE_T>(255u);
         const SIZE_T alignedEnd = (lastEnd + 255u) & ~static_cast<SIZE_T>(255u);
         outLastNonZeroEnd = (alignedEnd < byteCount) ? alignedEnd : byteCount;
         return true;
-    } __except (FilterUmaException(GetExceptionCode())) {
+    } __except (pc_compat::uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
         outFirstNonZero = 0u;
         outLastNonZeroEnd = 0u;
-        return false;
-    }
-}
-
-__declspec(noinline) bool CopyUmaBytesGuarded(
-    void* dst,
-    const void* src,
-    SIZE_T byteCount) noexcept
-{
-    if (!dst || !src) {
-        return false;
-    }
-    if (byteCount == 0u) {
-        return true;
-    }
-    __try {
-        pc_compat::uma_upload_detail::StreamCopyUmaUnchecked(dst, src, byteCount);
-        return true;
-    } __except (FilterUmaException(GetExceptionCode())) {
         return false;
     }
 }
@@ -195,68 +133,62 @@ __declspec(noinline) bool HashUmaBytesGuarded(
         return true;
     }
     __try {
-        const auto* bytes = static_cast<const unsigned char*>(src);
+        const auto* bytes = static_cast<const std::byte*>(src);
         UINT64 h = 0x9E3779B97F4A7C15ull ^ (static_cast<UINT64>(byteCount) * 0xBF58476D1CE4E5B9ull);
-        SIZE_T i = 0u;
+        pc_compat::uma_upload_detail::ForEachWcStreamBlock(
+            bytes,
+            byteCount,
+            [&](SIZE_T, auto v0, auto v1, auto v2, auto v3) noexcept {
 #if defined(_M_X64) || defined(__x86_64__)
-        if (byteCount >= 64u && pc_compat::uma_upload_detail::HasSse41StreamingLoad()) {
-            if ((reinterpret_cast<uintptr_t>(bytes) & 15u) == 0u) {
-                for (; i + 64u <= byteCount; i += 64u) {
-                    const __m128i v0 = _mm_stream_load_si128(
-                        reinterpret_cast<__m128i*>(const_cast<unsigned char*>(bytes + i)));
-                    const __m128i v1 = _mm_stream_load_si128(
-                        reinterpret_cast<__m128i*>(const_cast<unsigned char*>(bytes + i + 16u)));
-                    const __m128i v2 = _mm_stream_load_si128(
-                        reinterpret_cast<__m128i*>(const_cast<unsigned char*>(bytes + i + 32u)));
-                    const __m128i v3 = _mm_stream_load_si128(
-                        reinterpret_cast<__m128i*>(const_cast<unsigned char*>(bytes + i + 48u)));
-                    MixUmaRootWord(h, static_cast<UINT64>(_mm_cvtsi128_si64(v0)));
-                    MixUmaRootWord(h, static_cast<UINT64>(_mm_extract_epi64(v0, 1)));
-                    MixUmaRootWord(h, static_cast<UINT64>(_mm_cvtsi128_si64(v1)));
-                    MixUmaRootWord(h, static_cast<UINT64>(_mm_extract_epi64(v1, 1)));
-                    MixUmaRootWord(h, static_cast<UINT64>(_mm_cvtsi128_si64(v2)));
-                    MixUmaRootWord(h, static_cast<UINT64>(_mm_extract_epi64(v2, 1)));
-                    MixUmaRootWord(h, static_cast<UINT64>(_mm_cvtsi128_si64(v3)));
-                    MixUmaRootWord(h, static_cast<UINT64>(_mm_extract_epi64(v3, 1)));
-                }
-            } else {
-                alignas(64) unsigned char chunk[512];
-                while (i + 8u <= byteCount) {
-                    const SIZE_T chunkBytes =
-                        (std::min)(static_cast<SIZE_T>(sizeof(chunk)), (byteCount - i) & ~SIZE_T{7u});
-                    pc_compat::uma_upload_detail::StreamCopyUmaUnchecked(chunk, bytes + i, chunkBytes);
-                    for (SIZE_T c = 0u; c < chunkBytes; c += 8u) {
-                        UINT64 word = 0ull;
-                        std::memcpy(&word, chunk + c, sizeof(word));
-                        MixUmaRootWord(h, word);
-                    }
-                    i += chunkBytes;
-                }
-            }
-        }
+                MixUmaRootWord(h, static_cast<UINT64>(_mm_cvtsi128_si64(v0)));
+                MixUmaRootWord(h, static_cast<UINT64>(_mm_extract_epi64(v0, 1)));
+                MixUmaRootWord(h, static_cast<UINT64>(_mm_cvtsi128_si64(v1)));
+                MixUmaRootWord(h, static_cast<UINT64>(_mm_extract_epi64(v1, 1)));
+                MixUmaRootWord(h, static_cast<UINT64>(_mm_cvtsi128_si64(v2)));
+                MixUmaRootWord(h, static_cast<UINT64>(_mm_extract_epi64(v2, 1)));
+                MixUmaRootWord(h, static_cast<UINT64>(_mm_cvtsi128_si64(v3)));
+                MixUmaRootWord(h, static_cast<UINT64>(_mm_extract_epi64(v3, 1)));
+#else
+                (void)v0;
+                (void)v1;
+                (void)v2;
+                (void)v3;
 #endif
-        for (; i + sizeof(UINT64) <= byteCount; i += sizeof(UINT64)) {
-            UINT64 word = 0ull;
-            std::memcpy(&word, bytes + i, sizeof(word));
-            h ^= word + 0x9E3779B97F4A7C15ull + (h << 6u) + (h >> 2u);
-            h *= 0x94D049BB133111EBull;
-        }
-        if (i < byteCount) {
-            UINT64 tail = 0ull;
-            SIZE_T shift = 0u;
-            for (; i < byteCount; ++i) {
-                tail |= static_cast<UINT64>(bytes[i]) << shift;
-                shift += 8u;
-            }
-            h ^= tail + 0x9E3779B97F4A7C15ull + (h << 6u) + (h >> 2u);
-            h *= 0x94D049BB133111EBull;
-        }
+            },
+            [&](SIZE_T, auto v0, auto v1) noexcept {
+#if defined(_M_X64) || defined(__x86_64__)
+                MixUmaRootWord(h, static_cast<UINT64>(_mm_cvtsi128_si64(v0)));
+                MixUmaRootWord(h, static_cast<UINT64>(_mm_extract_epi64(v0, 1)));
+                MixUmaRootWord(h, static_cast<UINT64>(_mm_cvtsi128_si64(v1)));
+                MixUmaRootWord(h, static_cast<UINT64>(_mm_extract_epi64(v1, 1)));
+#else
+                (void)v0;
+                (void)v1;
+#endif
+            },
+            [&](const std::byte* tailBytes, SIZE_T, SIZE_T rem) noexcept {
+                SIZE_T t = 0u;
+                for (; t + sizeof(UINT64) <= rem; t += sizeof(UINT64)) {
+                    UINT64 word = 0ull;
+                    std::memcpy(&word, tailBytes + t, sizeof(word));
+                    MixUmaRootWord(h, word);
+                }
+                if (t < rem) {
+                    UINT64 tail = 0ull;
+                    SIZE_T shift = 0u;
+                    for (; t < rem; ++t) {
+                        tail |= static_cast<UINT64>(std::to_integer<unsigned char>(tailBytes[t])) << shift;
+                        shift += 8u;
+                    }
+                    MixUmaRootWord(h, tail);
+                }
+            });
         h ^= h >> 33u;
         h *= 0xFF51AFD7ED558CCDull;
         h ^= h >> 33u;
         outHash = h;
         return true;
-    } __except (FilterUmaException(GetExceptionCode())) {
+    } __except (pc_compat::uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
         outHash = 0ull;
         return false;
     }
@@ -1749,9 +1681,9 @@ bool UmaRootBufferPool::ResolveCpuCbvFromUploadRing(
 
     const UINT64 sliceOffset = cbvRingCursor_;
     auto* dst = static_cast<unsigned char*>(cbvRingMapped_) + sliceOffset;
-    if (!uma_root_detail::CopyUmaBytesGuarded(
-            dst,
+    if (!pc_compat::uma_upload_detail::CopyUmaBytesGuarded(
             reinterpret_cast<const void*>(static_cast<uintptr_t>(cpuVa)),
+            dst,
             static_cast<SIZE_T>(clampedBytes))) {
         return false;
     }
@@ -2161,9 +2093,9 @@ bool UmaRootBufferPool::UploadUmaSlices(
     auto* mapped = static_cast<unsigned char*>(uploadStagingMapped_);
     UINT64 stagingOffset = 0ull;
     for (const auto& s : slices) {
-        if (!uma_root_detail::CopyUmaBytesGuarded(
-                mapped + stagingOffset,
+        if (!pc_compat::uma_upload_detail::CopyUmaBytesGuarded(
                 reinterpret_cast<const void*>(static_cast<uintptr_t>(chunkCpuBase + s.offset)),
+                mapped + stagingOffset,
                 static_cast<SIZE_T>(s.bytes))) {
             return false;
         }

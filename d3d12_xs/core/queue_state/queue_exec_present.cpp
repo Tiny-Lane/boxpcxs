@@ -11,6 +11,7 @@
 #include "../../memory/scarlett_write_watch_journal.h"
 #include "../../memory/scarlett_translated_page_directory.h"
 #include "../../memory/scarlett_mapped_identity.h"
+#include "../../srv_backing/srv_backing_uma_texture.h"
 #include "../uma/uma_budget_trim.h"
 #include "../uma/uma_buffer_refresh.h"
 #include "../uma/uma_sync_shared.h"
@@ -3060,11 +3061,14 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
             const auto vs = budget->GetSnapshot();
             constexpr double kInvMiB = 1.0 / (1024.0 * 1024.0);
             const char* umaMode = vs.isUma ? (vs.isCacheCoherentUma ? "ccUMA" : "UMA") : "discrete";
+            const UINT64 placedTexHeapBytes =
+                pc_compat::srv_backing::PlacedUmaTextureHeapPool::Instance().LiveHeapCapacityBytes();
             appendFmt(std::snprintf(
                 line, sizeof(line),
                 "[pc_compat][vram_snapshot] mode=%s gpuUploadHeap=%u dxgiLocalUsageMB=%.1f dxgiLocalBudgetMB=%.1f "
                 "dxgiNonLocalUsageMB=%.1f srvTexMB=%.1f umaL1MB=%.1f internalL1MB=%.1f "
-                "stagingMB=%.1f gpuUploadPoolsMB=%.1f reclaims=%llu avgKeepAlivePerExec=%.1f\n",
+                "stagingMB=%.1f gpuUploadPoolsMB=%.1f placedTexHeapMB=%.1f inPlaceHeapMB=%.1f "
+                "reclaims=%llu avgKeepAlivePerExec=%.1f\n",
                 umaMode,
                 CachedDeviceFeatures::LastQueriedGpuUploadHeapSupported() ? 1u : 0u,
                 static_cast<double>(vs.dxgiLocalUsageBytes) * kInvMiB,
@@ -3075,6 +3079,8 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
                 static_cast<double>(vs.liveInternalL1Bytes) * kInvMiB,
                 static_cast<double>(vs.liveStagingL0Bytes) * kInvMiB,
                 static_cast<double>(vs.livePooledGpuUploadBytes) * kInvMiB,
+                static_cast<double>(placedTexHeapBytes) * kInvMiB,
+                static_cast<double>(vs.liveInPlaceHeapBytes) * kInvMiB,
                 static_cast<unsigned long long>(vs.reclaimTriggers),
                 avgKeepAlive));
         } else {
@@ -3082,6 +3088,69 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
                 line, sizeof(line),
                 "[pc_compat][vram_snapshot] mode=unavailable avgKeepAlivePerExec=%.1f\n",
                 avgKeepAlive));
+        }
+
+        const auto inPlaceSnap = pc_compat::ScarlettInPlaceHeapTelemetry::Instance().Snapshot();
+        if (inPlaceSnap.inPlaceHeapCreated > 0ull || inPlaceSnap.inPlaceHeapFallback > 0ull) {
+            constexpr double kInvMiB = 1.0 / (1024.0 * 1024.0);
+            char inPlaceLine[768]{};
+            size_t pos = 0u;
+            auto appendChunk = [&](int written) noexcept {
+                if (written > 0 && pos < sizeof(inPlaceLine) - 1u) {
+                    const size_t avail = (sizeof(inPlaceLine) - 1u) - pos;
+                    pos += (std::min<size_t>)(static_cast<size_t>(written), avail);
+                }
+            };
+            appendChunk(std::snprintf(
+                inPlaceLine + pos, sizeof(inPlaceLine) - pos,
+                "[pc_compat][inplace_heap] created=%llu live=%llu liveMB=%.1f peakMB=%.1f "
+                "addr1=%llu addr0=%llu fileMap=%llu wc=%llu rbSafe=%llu uav=%llu "
+                "fallback=%llu lastReason=%s lastHr=0x%08lX",
+                static_cast<unsigned long long>(inPlaceSnap.inPlaceHeapCreated),
+                static_cast<unsigned long long>(inPlaceSnap.inPlaceHeapLiveCount),
+                static_cast<double>(inPlaceSnap.inPlaceHeapLiveBytes) * kInvMiB,
+                static_cast<double>(inPlaceSnap.inPlaceHeapPeakBytes) * kInvMiB,
+                static_cast<unsigned long long>(inPlaceSnap.inPlaceHeapAddress1Count),
+                static_cast<unsigned long long>(inPlaceSnap.inPlaceHeapAddress0Count),
+                static_cast<unsigned long long>(inPlaceSnap.inPlaceHeapFileMappingCount),
+                static_cast<unsigned long long>(inPlaceSnap.inPlaceHeapWriteCombinedCount),
+                static_cast<unsigned long long>(inPlaceSnap.inPlaceHeapReadbackSafeCount),
+                static_cast<unsigned long long>(inPlaceSnap.inPlaceHeapWithUavCount),
+                static_cast<unsigned long long>(inPlaceSnap.inPlaceHeapFallback),
+                pc_compat::ScarlettInPlaceHeapFailureReasonName(inPlaceSnap.lastFailureReason),
+                static_cast<unsigned long>(inPlaceSnap.lastFailureHr)));
+            bool emittedReasons = false;
+            for (size_t i = 1u; i < pc_compat::ScarlettInPlaceHeapTelemetrySnapshot::kFailureReasonCount; ++i) {
+                const uint64_t cnt = inPlaceSnap.fallbackByReason[i];
+                if (cnt == 0ull) {
+                    continue;
+                }
+                const auto reason = static_cast<pc_compat::ScarlettInPlaceHeapFailureReason>(i);
+                if (!emittedReasons) {
+                    emittedReasons = true;
+                    appendChunk(std::snprintf(inPlaceLine + pos, sizeof(inPlaceLine) - pos, " reasons("));
+                } else {
+                    appendChunk(std::snprintf(inPlaceLine + pos, sizeof(inPlaceLine) - pos, " "));
+                }
+                appendChunk(std::snprintf(
+                    inPlaceLine + pos, sizeof(inPlaceLine) - pos, "%s=%llu",
+                    pc_compat::ScarlettInPlaceHeapFailureReasonName(reason),
+                    static_cast<unsigned long long>(cnt)));
+                if (pos >= sizeof(inPlaceLine) - 4u) {
+                    break;
+                }
+            }
+            if (emittedReasons && pos < sizeof(inPlaceLine) - 2u) {
+                inPlaceLine[pos++] = ')';
+            }
+            if (pos < sizeof(inPlaceLine) - 1u) {
+                inPlaceLine[pos++] = '\n';
+            } else {
+                inPlaceLine[sizeof(inPlaceLine) - 2u] = '\n';
+                pos = sizeof(inPlaceLine) - 1u;
+            }
+            inPlaceLine[pos] = '\0';
+            out.append(inPlaceLine, pos);
         }
 
         const auto& pt = pc_compat::GetScarlettPresentPlaneTelemetry();

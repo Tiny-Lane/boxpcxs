@@ -285,10 +285,6 @@ struct ScarlettPlacementDecision {
     const ScarlettResourcePlacementRequest& request,
     const ScarlettPlacementEnvironment& env) noexcept;
 
-MemoryPlacement PlanScarlettResourceMemory(const ScarlettResourcePlacementRequest& request,
-                                           const MemoryArchitecture& architecture,
-                                           bool gpuUploadPolicyEnabled) noexcept;
-
 // Title streaming page classification resolved via registered title hooks:
 // bit 62 = CPU mapped (Pool A), bit 63 = GPU mapped (Pool B), 64 KiB per page.
 enum class StreamingPageKind : uint8_t {

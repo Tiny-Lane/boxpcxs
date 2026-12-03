@@ -153,6 +153,8 @@ struct UmaTextureCoherencyEntry {
     UINT64 lastCheckedXmemGen = 0ull;
     UINT wantedBaseMip = 0u;
     UINT64 heldBytes = 0ull;
+    UINT64 digestBytes = 0ull;
+    bool fromRegistry = false;
 };
 
 bool ShouldUseFullUmaTextureDigest(
@@ -177,8 +179,108 @@ public:
     void LowerWantedBaseMip(ID3D12Resource* res, UINT wantedBaseMip) noexcept;
     void Erase(ID3D12Resource* res) noexcept;
 
+    // Updates digest/upload fields of an existing entry in place without touching
+    // srv_backing-owned mip/pin/heldBytes metadata.
+    void UpdateDigestIfPresent(ID3D12Resource* res,
+                               UINT64 digestBytes,
+                               bool hasDigest,
+                               uint64_t digestLo,
+                               uint64_t digestHi,
+                               bool uploaded,
+                               UINT minUploadedMip) noexcept
+    {
+        if (!res) {
+            return;
+        }
+        auto& shard = shards_[ShardIndex(res)];
+        ExclusiveSrwLockGuard guard(shard.lock);
+        const auto it = shard.entries.find(res);
+        if (it == shard.entries.end()) {
+            return;
+        }
+        auto& entry = it->second;
+        entry.hasDigest = hasDigest;
+        entry.digestLo = digestLo;
+        entry.digestHi = digestHi;
+        entry.digestBytes = digestBytes;
+        if (uploaded) {
+            entry.uploaded = true;
+            if (minUploadedMip < entry.minUploadedMip) {
+                entry.minUploadedMip = minUploadedMip;
+            }
+        }
+    }
+
+    // Updates digest/upload fields in place if present (preserving srv_backing metadata
+    // for synthetic textures), or inserts a new entry for title-registered textures.
+    void UpdateDigestOrInsert(ID3D12Resource* res,
+                              UINT64 titleAddr,
+                              UINT64 fullBytes,
+                              UINT64 digestBytes,
+                              const D3D12_RESOURCE_DESC& scarlettDesc,
+                              bool hasDigest,
+                              uint64_t digestLo,
+                              uint64_t digestHi,
+                              bool uploaded,
+                              UINT minUploadedMip,
+                              bool fromRegistry) noexcept
+    {
+        if (!res) {
+            return;
+        }
+        if (fromRegistry &&
+            ScarlettResourceAddressRegistry::GetNativeUnregisterHook() != &EraseFromRegistryHook) {
+            ScarlettResourceAddressRegistry::SetNativeUnregisterHook(&EraseFromRegistryHook);
+        }
+        auto& shard = shards_[ShardIndex(res)];
+        ExclusiveSrwLockGuard guard(shard.lock);
+        const auto it = shard.entries.find(res);
+        if (it != shard.entries.end()) {
+            auto& entry = it->second;
+            entry.hasDigest = hasDigest;
+            entry.digestLo = digestLo;
+            entry.digestHi = digestHi;
+            entry.digestBytes = digestBytes;
+            if (uploaded) {
+                entry.uploaded = true;
+                if (minUploadedMip < entry.minUploadedMip) {
+                    entry.minUploadedMip = minUploadedMip;
+                }
+            }
+            if (entry.fromRegistry) {
+                entry.titleAddr = titleAddr;
+                entry.totalBytes = (fullBytes != 0ull) ? fullBytes : digestBytes;
+                entry.resolvedScarlettDesc = scarlettDesc;
+            }
+            return;
+        }
+        try {
+            UmaTextureCoherencyEntry created{};
+            created.titleAddr = titleAddr;
+            created.totalBytes = (fullBytes != 0ull) ? fullBytes : digestBytes;
+            created.digestLo = digestLo;
+            created.digestHi = digestHi;
+            created.minUploadedMip = uploaded ? minUploadedMip : UINT_MAX;
+            created.uploaded = uploaded;
+            created.hasDigest = hasDigest;
+            // Registry textures are title-owned (not in srv_backing's LRU); mark pinned
+            // and fromRegistry with zero heldBytes so they never enter synthetic trimming.
+            created.isPinned = fromRegistry;
+            created.resolvedScarlettDesc = scarlettDesc;
+            created.digestBytes = digestBytes;
+            created.fromRegistry = fromRegistry;
+            shard.entries.emplace(res, created);
+        } catch (...) {
+        }
+    }
+
 private:
     UmaTextureCoherencyCache() noexcept = default;
+
+    static void EraseFromRegistryHook(ID3D12Resource* res) noexcept
+    {
+        Instance().Erase(res);
+    }
 
 #ifdef _MSC_VER
 #pragma warning(push)

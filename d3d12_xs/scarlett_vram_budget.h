@@ -108,19 +108,6 @@ public:
         Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
     };
 
-    enum class PlacementHeap : uint8_t {
-        DefaultL1 = 0,
-        SharedL0 = 1,
-        UmaCacheCoherentL0 = 2
-    };
-
-    struct PlacementDecision {
-        PlacementHeap heap = PlacementHeap::DefaultL1;
-        bool shouldReclaimL1 = false;
-        bool l0Pressure = false;
-        UINT64 recommendedSrvTexCapBytes = 0;
-    };
-
     struct SmoothColdTrimPlan {
         bool shouldTrimColdSrv = false;
         bool shouldDrainRetired = false;
@@ -207,13 +194,7 @@ public:
     void Initialize(const AdapterMemoryConfig& config);
     bool RefreshMemoryInfo(bool force = false);
 
-    // Placement, dynamic cap, pressure, and smooth trim policy queries.
-    PlacementDecision DecideUmaResourcePlacement(
-        UINT64 estBytes,
-        bool isRtOrDs,
-        bool isBuffer,
-        bool isCpuWritten) const;
-
+    // Dynamic cap, pressure, and smooth trim policy queries.
     UINT64 ComputeDynamicSrvTextureCapBytes(bool forceDxgiRefresh = false) const;
     UINT64 ComputeSrvWorkingSetFloorBytes() const noexcept;
     bool IsL1UnderPressure() const;
@@ -255,8 +236,6 @@ public:
     {
         return liveStagingL0Bytes_.load(std::memory_order_acquire);
     }
-
-    static D3D12_HEAP_PROPERTIES MakeHeapProperties(PlacementHeap heap) noexcept;
 
 private:
     struct TelemetrySnapshot;
@@ -323,12 +302,6 @@ private:
         UINT64 upcomingL0Bytes = 0ull) noexcept;
     static SmoothColdTrimPlan ComputeSmoothColdTrimPlanFromSnapshot(
         const TelemetrySnapshot& snap) noexcept;
-    static PlacementDecision DecideFromSnapshot(
-        const TelemetrySnapshot& snap,
-        UINT64 estBytes,
-        bool isRtOrDs,
-        bool isBuffer,
-        bool isCpuWritten) noexcept;
 
     mutable std::mutex mutex_;
     AdapterMemoryConfig config_{};
@@ -362,8 +335,6 @@ private:
 };
 
 using AdapterMemoryConfig = ScarlettVramBudget::AdapterMemoryConfig;
-using PlacementHeap = ScarlettVramBudget::PlacementHeap;
-using PlacementDecision = ScarlettVramBudget::PlacementDecision;
 using VramBudgetSnapshot = ScarlettVramBudget::VramBudgetSnapshot;
 
 }  // namespace pc_compat

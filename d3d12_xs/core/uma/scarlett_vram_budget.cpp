@@ -188,17 +188,6 @@ bool ScarlettVramBudget::RefreshMemoryInfo(bool force)
     return RefreshMemoryInfoImpl(force);
 }
 
-ScarlettVramBudget::PlacementDecision ScarlettVramBudget::DecideUmaResourcePlacement(
-    UINT64 estBytes,
-    bool isRtOrDs,
-    bool isBuffer,
-    bool isCpuWritten) const
-{
-    RefreshMemoryInfoImpl(false);
-    const TelemetrySnapshot snap = CaptureTelemetry();
-    return DecideFromSnapshot(snap, estBytes, isRtOrDs, isBuffer, isCpuWritten);
-}
-
 UINT64 ScarlettVramBudget::ComputeDynamicSrvTextureCapBytes(bool forceDxgiRefresh) const
 {
     RefreshMemoryInfoImpl(forceDxgiRefresh);
@@ -494,36 +483,6 @@ ScarlettVramBudget::Stats ScarlettVramBudget::SnapshotStats() const
 ScarlettVramBudget::VramBudgetSnapshot ScarlettVramBudget::GetSnapshot() const
 {
     return SnapshotStats();
-}
-
-D3D12_HEAP_PROPERTIES ScarlettVramBudget::MakeHeapProperties(PlacementHeap heap) noexcept
-{
-    D3D12_HEAP_PROPERTIES props{};
-    props.CreationNodeMask = 1u;
-    props.VisibleNodeMask = 1u;
-    switch (heap) {
-    case PlacementHeap::DefaultL1:
-        props.Type = D3D12_HEAP_TYPE_DEFAULT;
-        props.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-        props.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-        break;
-    case PlacementHeap::SharedL0:
-        props.Type = D3D12_HEAP_TYPE_CUSTOM;
-        props.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
-        props.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
-        break;
-    case PlacementHeap::UmaCacheCoherentL0:
-        props.Type = D3D12_HEAP_TYPE_CUSTOM;
-        props.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
-        props.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
-        break;
-    default:
-        props.Type = D3D12_HEAP_TYPE_DEFAULT;
-        props.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-        props.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-        break;
-    }
-    return props;
 }
 
 // ---------------------------------------------------------------------------
@@ -1166,60 +1125,6 @@ ScarlettVramBudget::ComputeSmoothColdTrimPlanFromSnapshot(
         plan.targetStagingBufferBytes = dynStagingTrimTarget;
     }
     return plan;
-}
-
-ScarlettVramBudget::PlacementDecision ScarlettVramBudget::DecideFromSnapshot(
-    const TelemetrySnapshot& snap,
-    UINT64 estBytes,
-    bool isRtOrDs,
-    bool isBuffer,
-    bool isCpuWritten) noexcept
-{
-    PlacementDecision decision{};
-    const UINT64 targetL1 = ComputeTargetL1FromSnapshot(snap);
-    decision.l0Pressure = IsL0UnderPressureFromSnapshot(snap);
-    decision.recommendedSrvTexCapBytes = ComputeSrvCapFromSnapshot(snap, 0ull);
-
-    if (snap.isUma) {
-        // Single shared physical pool on UMA: no artificial L1 vs L0 split.
-        // Prefer CacheCoherentUMA write-back L0 heap for non-RT CPU-written buffers.
-        if (snap.isCacheCoherentUma && !isRtOrDs && isBuffer && isCpuWritten) {
-            decision.heap = PlacementHeap::UmaCacheCoherentL0;
-        } else {
-            decision.heap = PlacementHeap::DefaultL1;
-        }
-        decision.shouldReclaimL1 = (snap.dxgiLocalBudgetKnown || targetL1 > 0ull) &&
-            SatAdd(snap.EstimatedLocalUsage(), estBytes) > targetL1;
-        return decision;
-    }
-
-    const bool localTargetKnown = snap.dxgiLocalBudgetKnown || targetL1 > 0ull;
-    const UINT64 projectedLocal = SatAdd(snap.EstimatedLocalUsage(), estBytes);
-    const bool fitsLocalTarget = !localTargetKnown || projectedLocal <= targetL1;
-    const UINT64 localBudget = snap.dxgiLocalBudgetKnown ? snap.dxgiLocalBudget : snap.dedicatedBytes;
-    const bool localBudgetKnown = snap.dxgiLocalBudgetKnown || localBudget > 0ull;
-    const bool stressesNonLocal = IsL0UnderPressureFromSnapshot(snap, estBytes);
-
-    if (isRtOrDs) {
-        // RT/DS can reclaim texture cache space before creation.
-        const UINT64 projectedNonSrv = SatAdd(snap.EstimatedLocalNonSrv(), estBytes);
-        if (localBudgetKnown && projectedNonSrv > localBudget && !stressesNonLocal) {
-            decision.heap = PlacementHeap::SharedL0;
-        } else {
-            decision.shouldReclaimL1 = !fitsLocalTarget;
-        }
-        return decision;
-    }
-
-    // Size is relevant for CPU-side duplicates. Large GPU buffers and
-    // textures can use the same L1 headroom as smaller GPU assets.
-    const UINT64 dynamicSpillBytes = ComputeDynamicLargeBufferSpillFromSnapshot(snap);
-    const bool prefersNonLocal = isBuffer && isCpuWritten && estBytes >= dynamicSpillBytes;
-    const bool fitsLocalBudget = !localBudgetKnown || projectedLocal <= localBudget;
-    if ((!fitsLocalTarget || prefersNonLocal) && (!stressesNonLocal || !fitsLocalBudget)) {
-        decision.heap = PlacementHeap::SharedL0;
-    }
-    return decision;
 }
 
 }  // namespace pc_compat

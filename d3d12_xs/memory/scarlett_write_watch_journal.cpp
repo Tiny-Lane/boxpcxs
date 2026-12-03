@@ -667,7 +667,7 @@ LONG CALLBACK ScarlettReadOnlyPageGuard::VehHandler(EXCEPTION_POINTERS* exceptio
     if (transitionedFromArmed) {
         // Publish fault counts and the exact fault log BEFORE restoring
         // PAGE_READWRITE so any thread observing a subsequent CPU write is
-        // guaranteed to observe the advanced epoch.
+        // guaranteed to observe the advanced sequence.
         const uint64_t peerPage = slot->peerPageAddr.load(std::memory_order_acquire);
         self.faultCount_.fetch_add(1ull, std::memory_order_release);
         self.RecordFaultLogEntry(faultPage, (peerPage != faultPage) ? peerPage : 0ull);

@@ -65,8 +65,6 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> bindlessHeapScans{0ull};
     std::atomic<UINT64> bindlessBufferSrvsSeen{0ull};
     std::atomic<UINT64> errors{0ull};
-    std::atomic<UINT64> cardPeriodicSkips{0ull};
-    std::atomic<UINT64> autoGpuOnlyPromotions{0ull};
     std::atomic<UINT64> subPieceDiffUploads{0ull};
     std::atomic<UINT64> subPieceSavedBytes{0ull};
     std::atomic<UINT64> lazyLandDeferred{0ull};
@@ -300,7 +298,6 @@ struct PageCommitRecord {
     uint8_t hasFullPageHash = 0u;
     uint8_t subPageOnly = 0u;
     uint8_t clearSubPageHashes = 0u;
-    uint8_t wasMutated = 0u;
     UINT64 observedRoFaultEpoch = 0ull;
     UINT64 remapEpoch = 0ull;
 };
@@ -310,8 +307,6 @@ struct PageState {
     static constexpr uint8_t kFlagPartialHash       = 1u << 1u;
     static constexpr uint8_t kFlagHasSubPageHashes  = 1u << 2u;
     static constexpr uint8_t kFlagHasPiece16kHashes = 1u << 3u;
-    static constexpr uint8_t kFlagAutoGpuOnly       = 1u << 4u;
-    static constexpr uint8_t kFlagWasMutated        = 1u << 5u;
 
     UINT64 hash = 0ull;
     UINT64 subSpanDigest = 0ull;
@@ -321,14 +316,12 @@ struct PageState {
     UINT64 remapEpoch = 0ull;
     UINT32 roGuardPfn = pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
     UINT16 roRetryTickSec = 0u;
-    UINT16 periodicSkipRemain = 0u;
     uint8_t uploaded = 0u;
     uint8_t wwTracked = 0u; // 0=untested, 1=tracked, 2=unsupported
     uint8_t streamKind = 0u;
     uint8_t roArmFailCount = 0u;
-    uint8_t cleanRounds = 0u;
     uint8_t flags = 0u;
-    UINT16 reserved = 0u;
+    uint8_t reserved[5]{};
 
     [[nodiscard]] bool RoGuardTracked() const noexcept { return (flags & kFlagRoGuardTracked) != 0u; }
     void SetRoGuardTracked(bool v) noexcept
@@ -353,18 +346,6 @@ struct PageState {
     {
         flags = v ? static_cast<uint8_t>(flags | kFlagHasPiece16kHashes)
                   : static_cast<uint8_t>(flags & ~kFlagHasPiece16kHashes);
-    }
-    [[nodiscard]] bool IsAutoGpuOnly() const noexcept { return (flags & kFlagAutoGpuOnly) != 0u; }
-    void SetAutoGpuOnly(bool v) noexcept
-    {
-        flags = v ? static_cast<uint8_t>(flags | kFlagAutoGpuOnly)
-                  : static_cast<uint8_t>(flags & ~kFlagAutoGpuOnly);
-    }
-    [[nodiscard]] bool WasMutated() const noexcept { return (flags & kFlagWasMutated) != 0u; }
-    void SetWasMutated(bool v) noexcept
-    {
-        flags = v ? static_cast<uint8_t>(flags | kFlagWasMutated)
-                  : static_cast<uint8_t>(flags & ~kFlagWasMutated);
     }
 };
 static_assert(sizeof(PageState) == 64u);
@@ -434,7 +415,6 @@ struct BufferState {
     bool initialized = false;
     bool landed = false;
     bool lazyRegistered = false;
-    bool explicitTitleGpuWrite = false;
     UINT32 pageShift = kSmallPageShift;
     UINT64 streamingPoolRemapEpoch = 0ull;
     UINT64 cachedContigXmemGen = 0ull;
@@ -449,7 +429,6 @@ struct BufferState {
     bool wholeBufferSubRangeAdvanced = false;
     const pc_compat::ScarlettWriteWatchJournal* wholeBufferWwJournal = nullptr;
     std::atomic<UINT64> wholeBufferWwEpoch{0ull};
-    UINT64 wholeBufferAutoGpuOnlyCount = 0ull;
     bool wholeGpuRoVerifiedValid = false;
     size_t wholeGpuRoVerifiedFirst = 0u;
     size_t wholeGpuRoVerifiedLast = 0u;

@@ -1063,59 +1063,6 @@ inline HRESULT CreatePlacedResourcePreferPackedHdrCast(
         &heap, heapOffset, &nativeDesc, initialState, clearValue, riid, ppvResource);
 }
 
-inline void TranslateScarlettHeapProperties(
-    const D3D12_HEAP_PROPERTIES* requested, const D3D12_RESOURCE_DESC& nativeDesc,
-    D3D12_HEAP_PROPERTIES& outHeap, D3D12_RESOURCE_STATES& outInitialState,
-    bool& outIsDefaultHeap) noexcept
-{
-    outHeap = {};
-    outHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    outHeap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-    outHeap.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-    outHeap.CreationNodeMask = 1u;
-    outHeap.VisibleNodeMask = 1u;
-    outInitialState = D3D12_RESOURCE_STATE_COMMON;
-    outIsDefaultHeap = true;
-
-    if (!requested) {
-        return;
-    }
-    if (nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-        nativeDesc.Flags != D3D12_RESOURCE_FLAG_NONE) {
-        return;
-    }
-
-    D3D12_HEAP_PROPERTIES snapshot{};
-    if (!scarlett_format_policy_detail::ReadStructSafePolicy(requested, snapshot)) {
-        return;
-    }
-
-    switch (snapshot.Type) {
-    case D3D12_HEAP_TYPE_UPLOAD:
-        outHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
-        outInitialState = D3D12_RESOURCE_STATE_GENERIC_READ;
-        outIsDefaultHeap = false;
-        break;
-    case D3D12_HEAP_TYPE_READBACK:
-        outHeap.Type = D3D12_HEAP_TYPE_READBACK;
-        outInitialState = D3D12_RESOURCE_STATE_COPY_DEST;
-        outIsDefaultHeap = false;
-        break;
-    case D3D12_HEAP_TYPE_CUSTOM:
-        if (snapshot.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE) {
-            outHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
-            outInitialState = D3D12_RESOURCE_STATE_GENERIC_READ;
-            outIsDefaultHeap = false;
-        }
-        // WRITE_BACK and other custom properties stay on DEFAULT + UMA proxy
-        // so both CPU Map and GPU access remain valid without READBACK limits.
-        break;
-    case D3D12_HEAP_TYPE_DEFAULT:
-    default:
-        break;
-    }
-}
-
 inline UINT64 ComputeScarlettBackingBytes(
     ID3D12Device& desktop, const D3D12_RESOURCE_DESC& requested,
     const D3D12_RESOURCE_DESC& native) noexcept

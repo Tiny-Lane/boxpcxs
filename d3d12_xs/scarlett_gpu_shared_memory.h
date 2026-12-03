@@ -1171,373 +1171,8 @@ inline ScarlettInPlaceHeapCapabilities ProbeScarlettInPlaceHeapCapabilities(
     return caps;
 }
 
-// Slot 0x238 (list, titleAddress, DWORD value, 0, 0) uses a CPU-visible
-// title-owned Win32 page. The Win32 page remains caller-owned.
-// D3D12 maps its backing memory through a separate GPU virtual address.
-class ScarlettGpuSharedMemory {
-public:
-    static constexpr SIZE_T kPageBytes = scarlett_inplace_detail::kInPlacePageBytes;
-    static constexpr SIZE_T kMaxNativeSharedHeapBytes = 4u * 1024u * 1024u;
-    static constexpr UINT64 kWrite64RingBytes = kPageBytes;
-
-    ~ScarlettGpuSharedMemory() noexcept
-    {
-        if (write64Ring_ && mappedWrite64Ring_.load(std::memory_order_acquire) != nullptr) {
-            if (!pool_core::IsProcessShuttingDown() && pool_core::IsComExclusivelyOwned(write64Ring_.Get())) {
-                write64Ring_->Unmap(0u, nullptr);
-            }
-        }
-        mappedWrite64Ring_.store(nullptr, std::memory_order_release);
-        pool_core::SafeReleaseComOnTeardown(write64Ring_);
-        if (telemetryCreated_ && !pool_core::IsProcessShuttingDown()) {
-            ScarlettInPlaceHeapTelemetry::Instance().RecordDestroyed(
-                static_cast<uint64_t>(regionBytes_));
-            telemetryCreated_ = false;
-        }
-    }
-
-    // Call once per allocation, with its exact Win32 base. Keep the allocation
-    // committed until every submission using it has retired and the last heap
-    // and resource references have been released. Serialize setup and teardown.
-    HRESULT Open(ID3D12Device* device, void* allocationBase)
-    {
-        if (!device || !allocationBase) {
-            return E_INVALIDARG;
-        }
-        if (buffer_ || cpuFallback_) {
-            return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
-        }
-        MEMORY_BASIC_INFORMATION region{};
-        if (!VirtualQuery(allocationBase, &region, sizeof(region)) ||
-            region.AllocationBase != allocationBase) {
-            return E_INVALIDARG;
-        }
-        if (region.Type != MEM_PRIVATE && region.Type != MEM_MAPPED) {
-            return E_INVALIDARG;
-        }
-        const bool isCommitted = region.State == MEM_COMMIT;
-        const bool isReservedBase = region.State == MEM_RESERVE;
-        if (!isCommitted && !isReservedBase) {
-            return E_INVALIDARG;
-        }
-        if (isCommitted && (region.BaseAddress != allocationBase ||
-                            !IsWritableProtection(region.Protect) ||
-                            region.RegionSize < sizeof(UINT64))) {
-            return E_INVALIDARG;
-        }
-
-        Microsoft::WRL::ComPtr<IUnknown> deviceIdentity;
-        HRESULT hr = device->QueryInterface(IID_PPV_ARGS(deviceIdentity.GetAddressOf()));
-        if (FAILED(hr)) {
-            return hr;
-        }
-
-        nativeDiagnostics_ = {};
-        nativeDiagnostics_.hr = DXGI_ERROR_UNSUPPORTED;
-        const bool canTryNative = isCommitted && region.RegionSize >= kPageBytes &&
-                                  region.RegionSize <= kMaxNativeSharedHeapBytes &&
-                                  (region.RegionSize % kPageBytes) == 0;
-        if (canTryNative) {
-            const ScarlettInPlaceHeapMode mode = QueryScarlettInPlaceHeapMode();
-            if (mode == ScarlettInPlaceHeapMode::Disabled) {
-                nativeDiagnostics_.failureReason = ScarlettInPlaceHeapFailureReason::ModeDisabled;
-                nativeDiagnostics_.hr = DXGI_ERROR_UNSUPPORTED;
-            } else {
-                ScarlettInPlaceHeapCapabilities caps{};
-                bool tryAddress1 = (mode == ScarlettInPlaceHeapMode::ForceOn);
-                bool tryAddress0 = (mode == ScarlettInPlaceHeapMode::ForceOn);
-                bool allowOpenAttempt = true;
-                if (mode == ScarlettInPlaceHeapMode::Auto) {
-                    caps = ProbeScarlettInPlaceHeapCapabilities(device);
-                    tryAddress1 = caps.supportsOpenFromAddress1;
-                    tryAddress0 = caps.supportsOpenFromAddress;
-                    if (!caps.SupportsAddressZeroCopy()) {
-                        allowOpenAttempt = false;
-                        nativeDiagnostics_.openHr =
-                            caps.supportsDevice13 ? caps.address1.openHr : caps.address0.openHr;
-                        nativeDiagnostics_.bufferHr =
-                            caps.supportsDevice13 ? caps.address1.bufferHr : caps.address0.bufferHr;
-                        nativeDiagnostics_.failureReason =
-                            (!caps.supportsDevice13 && !caps.supportsDevice3)
-                                ? ScarlettInPlaceHeapFailureReason::InterfaceUnavailable
-                                : ScarlettInPlaceHeapFailureReason::HardwareUnsupported;
-                        nativeDiagnostics_.hr = DXGI_ERROR_UNSUPPORTED;
-                    }
-                }
-                if (allowOpenAttempt) {
-                    Microsoft::WRL::ComPtr<ID3D12Heap> heap;
-                    ScarlettInPlaceHeapSource source = ScarlettInPlaceHeapSource::None;
-                    bool attemptedAny = false;
-                    const HRESULT openHr = scarlett_inplace_detail::OpenAddressHeapForSpan(
-                        device, allocationBase, region.RegionSize, /*singleFullAllocation=*/true,
-                        tryAddress1, tryAddress0, heap, source, attemptedAny);
-                    nativeDiagnostics_.source = source;
-                    nativeDiagnostics_.openHr = openHr;
-                    if (SUCCEEDED(openHr) && heap) {
-                        const D3D12_HEAP_DESC heapDesc = heap->GetDesc();
-                        const bool pageWc =
-                            scarlett_inplace_detail::IsPageWriteCombinedOrUncached(region.Protect);
-                        if (heapDesc.SizeInBytes == region.RegionSize) {
-                            Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
-                            const HRESULT bufHr =
-                                scarlett_inplace_detail::CreatePlacedBufferWithDiagnostics(
-                                    device, heap.Get(), region.RegionSize, pageWc,
-                                    /*allowUav=*/false, /*requireUav=*/false,
-                                    /*requireCpuReadbackSafe=*/false, L"ScarlettGpuSharedMemory",
-                                    buffer, nativeDiagnostics_);
-                            if (SUCCEEDED(bufHr) && buffer) {
-                                deviceIdentity_.Swap(deviceIdentity);
-                                heap_.Swap(heap);
-                                buffer_.Swap(buffer);
-                                cpuBase_ = reinterpret_cast<std::uintptr_t>(allocationBase);
-                                regionBytes_ = region.RegionSize;
-                                cpuFallback_ = false;
-                                telemetryCreated_ = true;
-                                ScarlettInPlaceHeapTelemetry::Instance().RecordCreated(
-                                    static_cast<uint64_t>(regionBytes_), source,
-                                    nativeDiagnostics_.heapIsWriteCombined,
-                                    nativeDiagnostics_.hasUav);
-                                return S_OK;
-                            }
-                        } else {
-                            scarlett_inplace_detail::PopulateHeapDescDiagnostics(
-                                heapDesc, pageWc, nativeDiagnostics_);
-                            nativeDiagnostics_.hr = DXGI_ERROR_UNSUPPORTED;
-                            nativeDiagnostics_.failureReason =
-                                ScarlettInPlaceHeapFailureReason::SizeOutOfRange;
-                        }
-                    } else {
-                        nativeDiagnostics_.hr = FAILED(openHr) ? openHr : DXGI_ERROR_UNSUPPORTED;
-                        nativeDiagnostics_.failureReason = attemptedAny
-                            ? scarlett_inplace_detail::ClassifyOpenHeapFailure(openHr)
-                            : ScarlettInPlaceHeapFailureReason::HardwareUnsupported;
-                    }
-                }
-            }
-        } else if (!isCommitted) {
-            nativeDiagnostics_.failureReason = ScarlettInPlaceHeapFailureReason::CpuSpanNotCommitted;
-        } else if ((region.RegionSize % kPageBytes) != 0u) {
-            nativeDiagnostics_.failureReason = ScarlettInPlaceHeapFailureReason::AlignmentRequired;
-        } else {
-            nativeDiagnostics_.failureReason = ScarlettInPlaceHeapFailureReason::SizeOutOfRange;
-        }
-
-        ScarlettInPlaceHeapTelemetry::Instance().RecordFallback(
-            nativeDiagnostics_.failureReason, nativeDiagnostics_.hr);
-        deviceIdentity_.Swap(deviceIdentity);
-        cpuBase_ = reinterpret_cast<std::uintptr_t>(allocationBase);
-        regionBytes_ = isCommitted ? region.RegionSize : 0;
-        cpuFallback_ = true;
-        return S_OK;
-    }
-
-    // Record on the original open list in command order. The buffer enters
-    // and leaves this call in COMMON. The caller orders shared-page access
-    // across queues and uses the completion fence before CPU consumption or
-    // reuse of bytes touched by the GPU.
-    HRESULT RecordWrite(ID3D12GraphicsCommandList* list, std::uintptr_t titleAddress, UINT32 value) const
-    {
-        UINT64 offset;
-        std::uintptr_t resolvedCpuAddress = 0;
-        const HRESULT validation = ValidateWrite(list, titleAddress, sizeof(value), offset, &resolvedCpuAddress);
-        if (FAILED(validation)) {
-            return validation;
-        }
-        if (cpuFallback_) {
-            *reinterpret_cast<volatile UINT32*>(resolvedCpuAddress) = value;
-            return S_OK;
-        }
-
-        Transition(list, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-        const HRESULT hr = scarlett_recording::WriteImmediate32(list, buffer_.Get(), offset, value);
-        Transition(list, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-        return hr;
-    }
-
-    // Slot 0x250 writes one aligned QWORD. Store the upload in the current
-    // recording's resources before recording the copy. Include each upload
-    // in the queue's keepAlive for every submission that executes this list.
-    // Drop the recording's references on successful list Reset or destruction.
-    HRESULT RecordWrite64(ID3D12GraphicsCommandList* list, std::uintptr_t titleAddress, UINT64 value,
-                          std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& recordingUploads) const
-    {
-        UINT64 offset;
-        std::uintptr_t resolvedCpuAddress = 0;
-        HRESULT hr = ValidateWrite(list, titleAddress, sizeof(value), offset, &resolvedCpuAddress);
-        if (FAILED(hr)) {
-            return hr;
-        }
-        if (cpuFallback_) {
-            *reinterpret_cast<volatile UINT64*>(resolvedCpuAddress) = value;
-            return S_OK;
-        }
-
-        std::byte* ringMapped = nullptr;
-        hr = EnsureWrite64Ring(ringMapped);
-        if (FAILED(hr)) {
-            return hr;
-        }
-        const UINT64 slotOffset =
-            write64RingCursor_.fetch_add(sizeof(UINT64), std::memory_order_relaxed) & (kWrite64RingBytes - 1ull);
-        std::memcpy(ringMapped + slotOffset, &value, sizeof(value));
-        try {
-            recordingUploads.push_back(write64Ring_);
-        } catch (const std::bad_alloc&) {
-            return E_OUTOFMEMORY;
-        }
-
-        Transition(list, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-        list->CopyBufferRegion(buffer_.Get(), offset, write64Ring_.Get(), slotOffset, sizeof(value));
-        Transition(list, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-        return S_OK;
-    }
-
-    // Add both references to submission keepAlive alongside the allocator.
-    // The bridge must remain alive until the queue retains these references.
-    [[nodiscard]] std::array<IUnknown*, 2> SubmissionObjects() const noexcept
-    {
-        if (cpuFallback_) {
-            return {deviceIdentity_.Get(), deviceIdentity_.Get()};
-        }
-        return {heap_.Get(), buffer_.Get()};
-    }
-
-    [[nodiscard]] bool IsCpuFallback() const noexcept { return cpuFallback_; }
-    [[nodiscard]] const ScarlettInPlaceHeapOpenDiagnostics& LastNativeDiagnostics() const noexcept
-    {
-        return nativeDiagnostics_;
-    }
-
-private:
-    static bool IsWritableProtection(DWORD protect) noexcept
-    {
-        return scarlett_inplace_detail::IsPageWritable(protect);
-    }
-
-    static std::uintptr_t ResolveUmaAlias(std::uintptr_t address) noexcept
-    {
-        return static_cast<std::uintptr_t>(mapped_identity::TranslateAlias(static_cast<UINT64>(address)));
-    }
-
-    HRESULT ValidateWrite(ID3D12GraphicsCommandList* list, std::uintptr_t address,
-                          UINT64 bytes, UINT64& offset, std::uintptr_t* resolvedCpuAddress = nullptr) const
-    {
-        if (!list || (!buffer_ && !cpuFallback_) || address < cpuBase_) {
-            return E_INVALIDARG;
-        }
-        offset = address - cpuBase_;
-        if (offset % bytes != 0 || !scarlett_recording::detail::IsDirectOrCompute(list->GetType())) {
-            return E_INVALIDARG;
-        }
-        if (!cpuFallback_ && offset > regionBytes_ - bytes) {
-            return E_INVALIDARG;
-        }
-        Microsoft::WRL::ComPtr<IUnknown> listDevice;
-        const HRESULT ownerHr = list->GetDevice(IID_PPV_ARGS(listDevice.GetAddressOf()));
-        if (FAILED(ownerHr)) {
-            return ownerHr;
-        }
-        if (listDevice.Get() != deviceIdentity_.Get()) {
-            return E_INVALIDARG;
-        }
-        if (!cpuFallback_) {
-            return S_OK;
-        }
-        std::uintptr_t effective = address;
-        MEMORY_BASIC_INFORMATION targetRegion{};
-        bool ok = VirtualQuery(reinterpret_cast<const void*>(effective), &targetRegion, sizeof(targetRegion)) != 0 &&
-                  targetRegion.AllocationBase == reinterpret_cast<const void*>(cpuBase_) &&
-                  targetRegion.State == MEM_COMMIT && IsWritableProtection(targetRegion.Protect);
-        if (!ok) {
-            const std::uintptr_t alias = ResolveUmaAlias(address);
-            if (alias != address) {
-                effective = alias;
-                ok = VirtualQuery(reinterpret_cast<const void*>(effective), &targetRegion, sizeof(targetRegion)) != 0 &&
-                     targetRegion.State == MEM_COMMIT && IsWritableProtection(targetRegion.Protect);
-            }
-        }
-        if (!ok || targetRegion.RegionSize < bytes) {
-            return E_INVALIDARG;
-        }
-        const auto targetBase = reinterpret_cast<std::uintptr_t>(targetRegion.BaseAddress);
-        if (effective < targetBase || effective - targetBase > targetRegion.RegionSize - bytes) {
-            return E_INVALIDARG;
-        }
-        if (resolvedCpuAddress) {
-            *resolvedCpuAddress = effective;
-        }
-        return S_OK;
-    }
-
-    void Transition(ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES before,
-                    D3D12_RESOURCE_STATES after) const
-    {
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition = {buffer_.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
-        list->ResourceBarrier(1, &barrier);
-    }
-
-    HRESULT EnsureWrite64Ring(std::byte*& outMapped) const noexcept
-    {
-        outMapped = mappedWrite64Ring_.load(std::memory_order_acquire);
-        if (outMapped != nullptr) {
-            return S_OK;
-        }
-        std::lock_guard<std::mutex> lock(write64RingMutex_);
-        outMapped = mappedWrite64Ring_.load(std::memory_order_relaxed);
-        if (outMapped != nullptr) {
-            return S_OK;
-        }
-        Microsoft::WRL::ComPtr<ID3D12Device> device;
-        HRESULT hr = deviceIdentity_.As(&device);
-        if (FAILED(hr) || !device) {
-            return FAILED(hr) ? hr : E_FAIL;
-        }
-        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-                                        D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
-        D3D12_RESOURCE_DESC desc{};
-        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        desc.Width = kWrite64RingBytes;
-        desc.Height = 1;
-        desc.DepthOrArraySize = 1;
-        desc.MipLevels = 1;
-        desc.SampleDesc.Count = 1;
-        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        Microsoft::WRL::ComPtr<ID3D12Resource> ring;
-        hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&ring));
-        if (FAILED(hr) || !ring) {
-            return FAILED(hr) ? hr : E_FAIL;
-        }
-        void* mapped = nullptr;
-        const D3D12_RANGE noRead{0, 0};
-        hr = ring->Map(0, &noRead, &mapped);
-        if (FAILED(hr) || !mapped) {
-            return FAILED(hr) ? hr : E_FAIL;
-        }
-        write64Ring_.Swap(ring);
-        outMapped = static_cast<std::byte*>(mapped);
-        mappedWrite64Ring_.store(outMapped, std::memory_order_release);
-        return S_OK;
-    }
-
-    Microsoft::WRL::ComPtr<IUnknown> deviceIdentity_;
-    Microsoft::WRL::ComPtr<ID3D12Heap> heap_;
-    Microsoft::WRL::ComPtr<ID3D12Resource> buffer_;
-    mutable std::mutex write64RingMutex_;
-    mutable Microsoft::WRL::ComPtr<ID3D12Resource> write64Ring_;
-    mutable std::atomic<std::byte*> mappedWrite64Ring_{nullptr};
-    mutable std::atomic<UINT64> write64RingCursor_{0};
-    std::uintptr_t cpuBase_ = 0;
-    SIZE_T regionBytes_ = 0;
-    bool cpuFallback_ = false;
-    bool telemetryCreated_ = false;
-    ScarlettInPlaceHeapOpenDiagnostics nativeDiagnostics_{};
-};
-
 struct ScarlettInPlaceHeapOpenOptions {
-    SIZE_T minHeapBytes = ScarlettGpuSharedMemory::kPageBytes;
+    SIZE_T minHeapBytes = scarlett_inplace_detail::kInPlacePageBytes;
     SIZE_T maxHeapBytes = 512u * 1024u * 1024u;
     bool allowUav = false;
     bool requireUav = false;
@@ -1556,7 +1191,7 @@ struct ScarlettInPlaceHeapOpenOptions {
 // retirement before releasing the heap and any retained section handle.
 class ScarlettInPlaceHeap {
 public:
-    static constexpr SIZE_T kAlignmentBytes = ScarlettGpuSharedMemory::kPageBytes;
+    static constexpr SIZE_T kAlignmentBytes = scarlett_inplace_detail::kInPlacePageBytes;
 
     ScarlettInPlaceHeap() noexcept = default;
 
@@ -1885,9 +1520,8 @@ public:
         const bool wasCommitted = (heap_ != nullptr) && telemetryCommitted_;
         const uint64_t releasedBytes = static_cast<uint64_t>(heapSizeBytes_);
 
-        buffer_.Reset();
-        heap_.Reset();
-        deviceIdentity_.Reset();
+        pool_core::SafeReleaseComOnTeardown(buffer_);
+        pool_core::SafeReleaseComOnTeardown(heap_);
         if (ownedMappingHandle_) {
             CloseHandle(ownedMappingHandle_);
             ownedMappingHandle_ = nullptr;
@@ -1899,7 +1533,7 @@ public:
         telemetryCommitted_ = false;
         lastDiagnostics_ = {};
 
-        if (wasCommitted) {
+        if (wasCommitted && !pool_core::IsProcessShuttingDown()) {
             ScarlettInPlaceHeapTelemetry::Instance().RecordDestroyed(releasedBytes);
         }
         return S_OK;
@@ -1969,13 +1603,12 @@ private:
         }
 
         return FinalizeOpen(
-            device, std::move(heap), std::move(buffer), source,
+            std::move(heap), std::move(buffer), source,
             heapSizeBytes, bufferWidthBytes, byteOffsetInHeap, ownedMappingHandle,
             options.deferTelemetryCommit, diag);
     }
 
     HRESULT FinalizeOpen(
-        ID3D12Device* device,
         Microsoft::WRL::ComPtr<ID3D12Heap> heap,
         Microsoft::WRL::ComPtr<ID3D12Resource> buffer,
         ScarlettInPlaceHeapSource source,
@@ -1986,16 +1619,6 @@ private:
         bool deferTelemetryCommit,
         ScarlettInPlaceHeapOpenDiagnostics& diag) noexcept
     {
-        Microsoft::WRL::ComPtr<IUnknown> identity;
-        const HRESULT idHr = device->QueryInterface(IID_PPV_ARGS(identity.GetAddressOf()));
-        if (FAILED(idHr)) {
-            if (ownedMappingHandle) {
-                CloseHandle(ownedMappingHandle);
-            }
-            return FailOpen(diag, ScarlettInPlaceHeapFailureReason::FinalizeFailed, idHr);
-        }
-
-        deviceIdentity_.Swap(identity);
         heap_.Swap(heap);
         buffer_.Swap(buffer);
         source_ = source;
@@ -2015,7 +1638,6 @@ private:
         return S_OK;
     }
 
-    Microsoft::WRL::ComPtr<IUnknown> deviceIdentity_;
     Microsoft::WRL::ComPtr<ID3D12Heap> heap_;
     Microsoft::WRL::ComPtr<ID3D12Resource> buffer_;
     HANDLE ownedMappingHandle_ = nullptr;
@@ -2025,6 +1647,331 @@ private:
     SIZE_T byteOffsetInHeap_ = 0u;
     bool telemetryCommitted_ = false;
     ScarlettInPlaceHeapOpenDiagnostics lastDiagnostics_{};
+};
+
+// Slot 0x238 (list, titleAddress, DWORD value, 0, 0) uses a CPU-visible
+// title-owned Win32 page. The Win32 page remains caller-owned.
+// D3D12 maps its backing memory through a separate GPU virtual address.
+class ScarlettGpuSharedMemory {
+public:
+    static constexpr SIZE_T kPageBytes = scarlett_inplace_detail::kInPlacePageBytes;
+    static constexpr SIZE_T kMaxNativeSharedHeapBytes = 4u * 1024u * 1024u;
+    static constexpr UINT64 kWrite64RingBytes = kPageBytes;
+
+    ~ScarlettGpuSharedMemory() noexcept
+    {
+        if (write64Ring_ && mappedWrite64Ring_.load(std::memory_order_acquire) != nullptr) {
+            if (!pool_core::IsProcessShuttingDown() && pool_core::IsComExclusivelyOwned(write64Ring_.Get())) {
+                write64Ring_->Unmap(0u, nullptr);
+            }
+        }
+        mappedWrite64Ring_.store(nullptr, std::memory_order_release);
+        pool_core::SafeReleaseComOnTeardown(write64Ring_);
+    }
+
+    // Call once per allocation, with its exact Win32 base. Keep the allocation
+    // committed until every submission using it has retired and the last heap
+    // and resource references have been released. Serialize setup and teardown.
+    HRESULT Open(ID3D12Device* device, void* allocationBase)
+    {
+        if (!device || !allocationBase) {
+            return E_INVALIDARG;
+        }
+        if (inPlaceHeap_.IsOpen() || cpuFallback_) {
+            return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
+        }
+        MEMORY_BASIC_INFORMATION region{};
+        if (!VirtualQuery(allocationBase, &region, sizeof(region)) ||
+            region.AllocationBase != allocationBase) {
+            return E_INVALIDARG;
+        }
+        if (region.Type != MEM_PRIVATE && region.Type != MEM_MAPPED) {
+            return E_INVALIDARG;
+        }
+        const bool isCommitted = region.State == MEM_COMMIT;
+        const bool isReservedBase = region.State == MEM_RESERVE;
+        if (!isCommitted && !isReservedBase) {
+            return E_INVALIDARG;
+        }
+        if (isCommitted && (region.BaseAddress != allocationBase ||
+                            !IsWritableProtection(region.Protect) ||
+                            region.RegionSize < sizeof(UINT64))) {
+            return E_INVALIDARG;
+        }
+
+        Microsoft::WRL::ComPtr<IUnknown> deviceIdentity;
+        HRESULT hr = device->QueryInterface(IID_PPV_ARGS(deviceIdentity.GetAddressOf()));
+        if (FAILED(hr)) {
+            return hr;
+        }
+
+        nativeDiagnostics_ = {};
+        nativeDiagnostics_.hr = DXGI_ERROR_UNSUPPORTED;
+        bool fallbackRecorded = false;
+        const bool canTryNative = isCommitted && region.RegionSize >= kPageBytes &&
+                                  region.RegionSize <= kMaxNativeSharedHeapBytes &&
+                                  (region.RegionSize % kPageBytes) == 0;
+        if (canTryNative) {
+            // Delegate native in-place heap opening to ScarlettInPlaceHeap with deferred
+            // telemetry so an unexpected heap size mismatch can unwind cleanly without
+            // recording a bogus Created/Destroyed pair or double-counting fallbacks.
+            ScarlettInPlaceHeapOpenOptions opts{};
+            opts.minHeapBytes = kPageBytes;
+            opts.maxHeapBytes = kMaxNativeSharedHeapBytes;
+            opts.allowUav = false;
+            opts.requireUav = false;
+            opts.requireWritableCpuPages = true;
+            opts.requireCpuReadbackSafe = false;
+            opts.allowSubrangeRounding = false;
+            opts.deferTelemetryCommit = true;
+            opts.debugName = L"ScarlettGpuSharedMemory";
+
+            const HRESULT openHr = inPlaceHeap_.OpenFromAddress(
+                device, allocationBase, region.RegionSize, opts);
+            nativeDiagnostics_ = inPlaceHeap_.LastDiagnostics();
+            if (SUCCEEDED(openHr) && inPlaceHeap_.IsOpen()) {
+                const D3D12_HEAP_DESC heapDesc = inPlaceHeap_.Heap()->GetDesc();
+                if (heapDesc.SizeInBytes == region.RegionSize) {
+                    inPlaceHeap_.CommitDeferredTelemetry();
+                    deviceIdentity_.Swap(deviceIdentity);
+                    cpuBase_ = reinterpret_cast<std::uintptr_t>(allocationBase);
+                    regionBytes_ = region.RegionSize;
+                    cpuFallback_ = false;
+                    return S_OK;
+                }
+                const bool pageWc =
+                    scarlett_inplace_detail::IsPageWriteCombinedOrUncached(region.Protect);
+                scarlett_inplace_detail::PopulateHeapDescDiagnostics(
+                    heapDesc, pageWc, nativeDiagnostics_);
+                nativeDiagnostics_.hr = DXGI_ERROR_UNSUPPORTED;
+                nativeDiagnostics_.failureReason =
+                    ScarlettInPlaceHeapFailureReason::SizeOutOfRange;
+                static_cast<void>(inPlaceHeap_.ResetAndRelease());
+            } else {
+                // OpenFromAddress already recorded the fallback via FailOpen.
+                fallbackRecorded = true;
+                static_cast<void>(inPlaceHeap_.ResetAndRelease());
+            }
+        } else if (!isCommitted) {
+            nativeDiagnostics_.failureReason = ScarlettInPlaceHeapFailureReason::CpuSpanNotCommitted;
+        } else if ((region.RegionSize % kPageBytes) != 0u) {
+            nativeDiagnostics_.failureReason = ScarlettInPlaceHeapFailureReason::AlignmentRequired;
+        } else {
+            nativeDiagnostics_.failureReason = ScarlettInPlaceHeapFailureReason::SizeOutOfRange;
+        }
+
+        if (!fallbackRecorded) {
+            ScarlettInPlaceHeapTelemetry::Instance().RecordFallback(
+                nativeDiagnostics_.failureReason, nativeDiagnostics_.hr);
+        }
+        deviceIdentity_.Swap(deviceIdentity);
+        cpuBase_ = reinterpret_cast<std::uintptr_t>(allocationBase);
+        regionBytes_ = isCommitted ? region.RegionSize : 0;
+        cpuFallback_ = true;
+        return S_OK;
+    }
+
+    // Record on the original open list in command order. The buffer enters
+    // and leaves this call in COMMON. The caller orders shared-page access
+    // across queues and uses the completion fence before CPU consumption or
+    // reuse of bytes touched by the GPU.
+    HRESULT RecordWrite(ID3D12GraphicsCommandList* list, std::uintptr_t titleAddress, UINT32 value) const
+    {
+        UINT64 offset;
+        std::uintptr_t resolvedCpuAddress = 0;
+        const HRESULT validation = ValidateWrite(list, titleAddress, sizeof(value), offset, &resolvedCpuAddress);
+        if (FAILED(validation)) {
+            return validation;
+        }
+        if (cpuFallback_) {
+            *reinterpret_cast<volatile UINT32*>(resolvedCpuAddress) = value;
+            return S_OK;
+        }
+
+        Transition(list, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        const HRESULT hr = scarlett_recording::WriteImmediate32(list, inPlaceHeap_.Resource(), offset, value);
+        Transition(list, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        return hr;
+    }
+
+    // Slot 0x250 writes one aligned QWORD. Store the upload in the current
+    // recording's resources before recording the copy. Include each upload
+    // in the queue's keepAlive for every submission that executes this list.
+    // Drop the recording's references on successful list Reset or destruction.
+    HRESULT RecordWrite64(ID3D12GraphicsCommandList* list, std::uintptr_t titleAddress, UINT64 value,
+                          std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& recordingUploads) const
+    {
+        UINT64 offset;
+        std::uintptr_t resolvedCpuAddress = 0;
+        HRESULT hr = ValidateWrite(list, titleAddress, sizeof(value), offset, &resolvedCpuAddress);
+        if (FAILED(hr)) {
+            return hr;
+        }
+        if (cpuFallback_) {
+            *reinterpret_cast<volatile UINT64*>(resolvedCpuAddress) = value;
+            return S_OK;
+        }
+
+        std::byte* ringMapped = nullptr;
+        hr = EnsureWrite64Ring(ringMapped);
+        if (FAILED(hr)) {
+            return hr;
+        }
+        const UINT64 slotOffset =
+            write64RingCursor_.fetch_add(sizeof(UINT64), std::memory_order_relaxed) & (kWrite64RingBytes - 1ull);
+        std::memcpy(ringMapped + slotOffset, &value, sizeof(value));
+        try {
+            recordingUploads.push_back(write64Ring_);
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+
+        Transition(list, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->CopyBufferRegion(inPlaceHeap_.Resource(), offset, write64Ring_.Get(), slotOffset, sizeof(value));
+        Transition(list, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        return S_OK;
+    }
+
+    // Add both references to submission keepAlive alongside the allocator.
+    // The bridge must remain alive until the queue retains these references.
+    [[nodiscard]] std::array<IUnknown*, 2> SubmissionObjects() const noexcept
+    {
+        if (cpuFallback_) {
+            return {deviceIdentity_.Get(), deviceIdentity_.Get()};
+        }
+        return inPlaceHeap_.SubmissionObjects();
+    }
+
+    [[nodiscard]] bool IsCpuFallback() const noexcept { return cpuFallback_; }
+    [[nodiscard]] const ScarlettInPlaceHeapOpenDiagnostics& LastNativeDiagnostics() const noexcept
+    {
+        return nativeDiagnostics_;
+    }
+
+private:
+    static bool IsWritableProtection(DWORD protect) noexcept
+    {
+        return scarlett_inplace_detail::IsPageWritable(protect);
+    }
+
+    static std::uintptr_t ResolveUmaAlias(std::uintptr_t address) noexcept
+    {
+        return static_cast<std::uintptr_t>(mapped_identity::TranslateAlias(static_cast<UINT64>(address)));
+    }
+
+    HRESULT ValidateWrite(ID3D12GraphicsCommandList* list, std::uintptr_t address,
+                          UINT64 bytes, UINT64& offset, std::uintptr_t* resolvedCpuAddress = nullptr) const
+    {
+        if (!list || (!inPlaceHeap_.IsOpen() && !cpuFallback_) || address < cpuBase_) {
+            return E_INVALIDARG;
+        }
+        offset = address - cpuBase_;
+        if (offset % bytes != 0 || !scarlett_recording::detail::IsDirectOrCompute(list->GetType())) {
+            return E_INVALIDARG;
+        }
+        if (!cpuFallback_ && offset > regionBytes_ - bytes) {
+            return E_INVALIDARG;
+        }
+        Microsoft::WRL::ComPtr<IUnknown> listDevice;
+        const HRESULT ownerHr = list->GetDevice(IID_PPV_ARGS(listDevice.GetAddressOf()));
+        if (FAILED(ownerHr)) {
+            return ownerHr;
+        }
+        if (listDevice.Get() != deviceIdentity_.Get()) {
+            return E_INVALIDARG;
+        }
+        if (!cpuFallback_) {
+            return S_OK;
+        }
+        std::uintptr_t effective = address;
+        MEMORY_BASIC_INFORMATION targetRegion{};
+        bool ok = VirtualQuery(reinterpret_cast<const void*>(effective), &targetRegion, sizeof(targetRegion)) != 0 &&
+                  targetRegion.AllocationBase == reinterpret_cast<const void*>(cpuBase_) &&
+                  targetRegion.State == MEM_COMMIT && IsWritableProtection(targetRegion.Protect);
+        if (!ok) {
+            const std::uintptr_t alias = ResolveUmaAlias(address);
+            if (alias != address) {
+                effective = alias;
+                ok = VirtualQuery(reinterpret_cast<const void*>(effective), &targetRegion, sizeof(targetRegion)) != 0 &&
+                     targetRegion.State == MEM_COMMIT && IsWritableProtection(targetRegion.Protect);
+            }
+        }
+        if (!ok || targetRegion.RegionSize < bytes) {
+            return E_INVALIDARG;
+        }
+        const auto targetBase = reinterpret_cast<std::uintptr_t>(targetRegion.BaseAddress);
+        if (effective < targetBase || effective - targetBase > targetRegion.RegionSize - bytes) {
+            return E_INVALIDARG;
+        }
+        if (resolvedCpuAddress) {
+            *resolvedCpuAddress = effective;
+        }
+        return S_OK;
+    }
+
+    void Transition(ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES before,
+                    D3D12_RESOURCE_STATES after) const
+    {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {inPlaceHeap_.Resource(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+        list->ResourceBarrier(1, &barrier);
+    }
+
+    HRESULT EnsureWrite64Ring(std::byte*& outMapped) const noexcept
+    {
+        outMapped = mappedWrite64Ring_.load(std::memory_order_acquire);
+        if (outMapped != nullptr) {
+            return S_OK;
+        }
+        std::lock_guard<std::mutex> lock(write64RingMutex_);
+        outMapped = mappedWrite64Ring_.load(std::memory_order_relaxed);
+        if (outMapped != nullptr) {
+            return S_OK;
+        }
+        Microsoft::WRL::ComPtr<ID3D12Device> device;
+        HRESULT hr = deviceIdentity_.As(&device);
+        if (FAILED(hr) || !device) {
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                        D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = kWrite64RingBytes;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        Microsoft::WRL::ComPtr<ID3D12Resource> ring;
+        hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&ring));
+        if (FAILED(hr) || !ring) {
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+        void* mapped = nullptr;
+        const D3D12_RANGE noRead{0, 0};
+        hr = ring->Map(0, &noRead, &mapped);
+        if (FAILED(hr) || !mapped) {
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+        write64Ring_.Swap(ring);
+        outMapped = static_cast<std::byte*>(mapped);
+        mappedWrite64Ring_.store(outMapped, std::memory_order_release);
+        return S_OK;
+    }
+
+    Microsoft::WRL::ComPtr<IUnknown> deviceIdentity_;
+    ScarlettInPlaceHeap inPlaceHeap_;
+    mutable std::mutex write64RingMutex_;
+    mutable Microsoft::WRL::ComPtr<ID3D12Resource> write64Ring_;
+    mutable std::atomic<std::byte*> mappedWrite64Ring_{nullptr};
+    mutable std::atomic<UINT64> write64RingCursor_{0};
+    std::uintptr_t cpuBase_ = 0;
+    SIZE_T regionBytes_ = 0;
+    bool cpuFallback_ = false;
+    ScarlettInPlaceHeapOpenDiagnostics nativeDiagnostics_{};
 };
 
 }  // namespace pc_compat

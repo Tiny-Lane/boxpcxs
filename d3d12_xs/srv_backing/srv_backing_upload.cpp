@@ -850,7 +850,6 @@ UINT64 ScarlettSrvBackingResolver::TrimUmaBuffersTo(UINT64 targetBytes) noexcept
                 Microsoft::WRL::ComPtr<ID3D12Resource> victimRes = std::move(vit->second.resource);
                 umaBuffers_.erase(vit);
                 if (victimRes) {
-                    srv_backing::UmaUploadBufferDigestCache::Instance().Erase(victimRes.Get());
                     if (evictionFn) {
                         try {
                             evictedKeepAlive.push_back(victimRes);
@@ -902,6 +901,10 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
 
     const UmaBufferKey key{titleAddr, allocBytes};
     Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+    UINT64 cachedCopyBytes = 0ull;
+    uint64_t cachedDigestLo = 0ull;
+    uint64_t cachedDigestHi = 0ull;
+    bool cachedHasDigest = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto it = umaBuffers_.find(key);
@@ -910,6 +913,10 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
                 umaBufferLru_.splice(umaBufferLru_.begin(), umaBufferLru_, it->second.lruIt);
             }
             buffer = it->second.resource;
+            cachedCopyBytes = it->second.copyBytes;
+            cachedDigestLo = it->second.digestLo;
+            cachedDigestHi = it->second.digestHi;
+            cachedHasDigest = it->second.hasDigest;
         }
     }
 
@@ -922,9 +929,10 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
     uint64_t digestHi = 0ull;
     const bool hasDigest = srv_backing::SafeHashUmaBytes128(
         titleAddr, copyBytes, fullDigest, digestLo, digestHi);
-    auto& digestCache = srv_backing::UmaUploadBufferDigestCache::Instance();
-    if (buffer && hasDigest &&
-        digestCache.Matches(buffer.Get(), titleAddr, copyBytes, digestLo, digestHi)) {
+    if (buffer && hasDigest && cachedHasDigest &&
+        cachedCopyBytes == copyBytes &&
+        cachedDigestLo == digestLo &&
+        cachedDigestHi == digestHi) {
         out = std::move(buffer);
         return S_OK;
     }
@@ -965,14 +973,14 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
         return S_OK;
     };
 
-    const auto copyIntoUploadResource = [&](ID3D12Resource& dstRes, std::byte* persistentMapped) noexcept {
+    const auto copyIntoUploadResource = [&](ID3D12Resource& dstRes, std::byte* persistentMapped) noexcept -> bool {
         std::byte* dstBytes = persistentMapped;
         bool mappedLocally = false;
         if (!dstBytes) {
             void* mapped = nullptr;
             const D3D12_RANGE noRead{0, 0};
             if (FAILED(dstRes.Map(0, &noRead, &mapped)) || !mapped) {
-                return;
+                return false;
             }
             dstBytes = static_cast<std::byte*>(mapped);
             mappedLocally = true;
@@ -982,8 +990,7 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
             const D3D12_RANGE written{0, static_cast<SIZE_T>(allocBytes)};
             dstRes.Unmap(0, &written);
         }
-        srv_backing::ExclusiveSrwLockGuard writeGuard(digestCache.ShardLock(&dstRes));
-        digestCache.UpdateLocked(&dstRes, titleAddr, copyBytes, hasDigest, digestLo, digestHi);
+        return true;
     };
 
     const auto finishEvictionAndBudget = [&](
@@ -1030,7 +1037,7 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
         if (FAILED(hr) || !fresh) {
             return FAILED(hr) ? hr : E_FAIL;
         }
-        copyIntoUploadResource(*fresh.Get(), freshMapped);
+        const bool storeDigest = copyIntoUploadResource(*fresh.Get(), freshMapped) && hasDigest;
 
         TextureEvictionFn evictionFn = nullptr;
         void* evictionCtx = nullptr;
@@ -1050,6 +1057,10 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
                 const UINT64 oldBytes = it->second.bytes;
                 it->second.resource = fresh;
                 it->second.bytes = backingBytes;
+                it->second.copyBytes = storeDigest ? copyBytes : 0ull;
+                it->second.digestLo = storeDigest ? digestLo : 0ull;
+                it->second.digestHi = storeDigest ? digestHi : 0ull;
+                it->second.hasDigest = storeDigest;
                 if (backingBytes >= oldBytes) {
                     umaUploadBytes_ += (backingBytes - oldBytes);
                 } else {
@@ -1060,7 +1071,6 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
                 liveUmaBufferBytes_.store(umaUploadBytes_, std::memory_order_relaxed);
                 umaBufferLru_.splice(umaBufferLru_.begin(), umaBufferLru_, it->second.lruIt);
                 if (oldRes) {
-                    digestCache.Erase(oldRes.Get());
                     if (evictionFn) {
                         try {
                             evictedKeepAlive.push_back(oldRes);
@@ -1073,7 +1083,16 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
             } else {
                 try {
                     umaBufferLru_.push_front(key);
-                    umaBuffers_.emplace(key, UmaBufferCacheNode{fresh, backingBytes, umaBufferLru_.begin()});
+                    umaBuffers_.emplace(
+                        key,
+                        UmaBufferCacheNode{
+                            fresh,
+                            backingBytes,
+                            umaBufferLru_.begin(),
+                            storeDigest ? copyBytes : 0ull,
+                            storeDigest ? digestLo : 0ull,
+                            storeDigest ? digestHi : 0ull,
+                            storeDigest});
                     umaUploadBytes_ += backingBytes;
                 } catch (...) {
                     if (!umaBufferLru_.empty() && !(umaBufferLru_.front() < key) && !(key < umaBufferLru_.front())) {
@@ -1096,7 +1115,7 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
     if (FAILED(hr) || !created) {
         return FAILED(hr) ? hr : E_FAIL;
     }
-    copyIntoUploadResource(*created.Get(), createdMapped);
+    const bool storeDigest = copyIntoUploadResource(*created.Get(), createdMapped) && hasDigest;
 
     TextureEvictionFn evictionFn = nullptr;
     void* evictionCtx = nullptr;
@@ -1142,7 +1161,6 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
                     Microsoft::WRL::ComPtr<ID3D12Resource> victimRes = std::move(vit->second.resource);
                     umaBuffers_.erase(vit);
                     if (victimRes) {
-                        srv_backing::UmaUploadBufferDigestCache::Instance().Erase(victimRes.Get());
                         if (evictionFn) {
                             try {
                                 evictedKeepAlive.push_back(victimRes);
@@ -1156,7 +1174,16 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
             }
             try {
                 umaBufferLru_.push_front(key);
-                umaBuffers_.emplace(key, UmaBufferCacheNode{created, backingBytes, umaBufferLru_.begin()});
+                umaBuffers_.emplace(
+                    key,
+                    UmaBufferCacheNode{
+                        created,
+                        backingBytes,
+                        umaBufferLru_.begin(),
+                        storeDigest ? copyBytes : 0ull,
+                        storeDigest ? digestLo : 0ull,
+                        storeDigest ? digestHi : 0ull,
+                        storeDigest});
                 umaUploadBytes_ += backingBytes;
                 insertedNewBuffer = true;
             } catch (...) {
@@ -1169,7 +1196,6 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
         }
     }
     if (unusedCreated) {
-        digestCache.Erase(unusedCreated.Get());
         (void)recyclePool.TryRecycleOrForget(this, device_.Get(), ownerEpoch, unusedCreated);
         unusedCreated.Reset();
     }

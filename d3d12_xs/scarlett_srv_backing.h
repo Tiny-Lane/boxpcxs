@@ -407,6 +407,10 @@ private:
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
         UINT64 bytes = 0;
         std::list<UmaBufferKey>::iterator lruIt;
+        UINT64 copyBytes = 0ull;
+        uint64_t digestLo = 0ull;
+        uint64_t digestHi = 0ull;
+        bool hasDigest = false;
     };
 
     struct UmaTextureKey {

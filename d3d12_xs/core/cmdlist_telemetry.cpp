@@ -742,17 +742,6 @@ private:
                 static_cast<double>(phase.computeSubNativeRecTicks.load(std::memory_order_relaxed)) * msPerTick,
                 static_cast<double>(phase.computeSubFallbackTicks.load(std::memory_order_relaxed)) * msPerTick,
                 static_cast<double>(phase.computeSubSlotMemoryTicks.load(std::memory_order_relaxed)) * msPerTick));
-            const auto inPlace = pc_compat::ScarlettInPlaceHeapTelemetry::Instance().Snapshot();
-            appendFmt(std::snprintf(line, sizeof(line),
-                "[pc_compat][inplace_heap] created=%llu importedBytes=%llu liveImports=%llu liveImportedBytes=%llu peakImportedBytes=%llu fallbacks=%llu lastReason=%u lastHr=0x%08lX\n",
-                static_cast<unsigned long long>(inPlace.inPlaceHeapCreated),
-                static_cast<unsigned long long>(inPlace.inPlaceHeapBytes),
-                static_cast<unsigned long long>(inPlace.inPlaceHeapLiveCount),
-                static_cast<unsigned long long>(inPlace.inPlaceHeapLiveBytes),
-                static_cast<unsigned long long>(inPlace.inPlaceHeapPeakBytes),
-                static_cast<unsigned long long>(inPlace.inPlaceHeapFallback),
-                static_cast<unsigned>(inPlace.lastFailureReason),
-                static_cast<unsigned long>(inPlace.lastFailureHr)));
             if (const auto pageDir = pc_compat::ScarlettTranslatedPageDirectory::GetPrimaryInstance()) {
                 const auto sm = pageDir->SnapshotStats();
                 appendFmt(std::snprintf(

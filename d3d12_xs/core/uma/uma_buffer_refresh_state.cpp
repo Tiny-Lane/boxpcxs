@@ -33,10 +33,6 @@ constexpr UINT64 kSmallPageBufferCapBytes = 2ull * 1024ull * 1024ull;
 constexpr UINT64 kDefaultRootSrvCapBytes = 16ull * 1024ull * 1024ull;
 constexpr UINT64 kMinRootSrvCapBytes = 256ull * 1024ull;
 constexpr UINT64 kMaxRootSrvCapBytes = 256ull * 1024ull * 1024ull;
-constexpr UINT32 kDefaultCardCompareEvery = 1u;
-constexpr UINT32 kMaxCardCompareEvery = 1000u;
-constexpr UINT32 kDefaultGpuOnlyPromoteRounds = 0u;
-constexpr UINT32 kMaxGpuOnlyPromoteRounds = 255u;
 constexpr UINT64 kStagingBlockBytes = 4ull * 1024ull * 1024ull;
 constexpr UINT64 kDedicatedStagingThresholdBytes = 2ull * 1024ull * 1024ull;
 constexpr size_t kShardCount = 64u;
@@ -44,8 +40,6 @@ static_assert((kShardCount & (kShardCount - 1u)) == 0u);
 constexpr UINT64 kMaxRemapPagesPerRange = 4096ull;
 
 std::atomic<UINT64> g_nextStreamingPoolRemapEpoch{1ull};
-std::atomic<UINT32> g_cachedCardCompareEvery{UINT32_MAX};
-std::atomic<UINT32> g_cachedGpuOnlyPromoteRounds{UINT32_MAX};
 
 void OnUnifiedXcrdapiRangeWritten(uint64_t va, uint64_t byteSize) noexcept
 {
@@ -150,15 +144,10 @@ __declspec(noinline) bool ReadCpuDirectSehImpl(UINT64 cpuVa, std::byte* dst, siz
     if (bytes == 0u) {
         return true;
     }
-    __try {
-        pc_compat::uma_upload_detail::StreamCopyUmaUnchecked(
-            dst,
-            reinterpret_cast<const void*>(static_cast<uintptr_t>(cpuVa)),
-            bytes);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return pc_compat::uma_upload_detail::CopyUmaBytesGuarded(
+        reinterpret_cast<const void*>(static_cast<uintptr_t>(cpuVa)),
+        dst,
+        bytes);
 }
 
 UINT64 BufferElementBytesForFormat(DXGI_FORMAT fmt) noexcept
@@ -246,8 +235,6 @@ void RefreshStatsAtomics::Reset() noexcept
     bindlessHeapScans.store(0ull, std::memory_order_relaxed);
     bindlessBufferSrvsSeen.store(0ull, std::memory_order_relaxed);
     errors.store(0ull, std::memory_order_relaxed);
-    cardPeriodicSkips.store(0ull, std::memory_order_relaxed);
-    autoGpuOnlyPromotions.store(0ull, std::memory_order_relaxed);
     subPieceDiffUploads.store(0ull, std::memory_order_relaxed);
     subPieceSavedBytes.store(0ull, std::memory_order_relaxed);
     lazyLandDeferred.store(0ull, std::memory_order_relaxed);
@@ -2090,15 +2077,6 @@ bool EnsureStateInitializedLocked(
 
     if (!identityMatches) {
         bool detectedInPlace = ctx.isInPlace || NativeResourceIsInPlace(nativeBuffer);
-        D3D12_RESOURCE_FLAGS scarlettFlags = D3D12_RESOURCE_FLAG_NONE;
-        bool hasScarlettFlags = false;
-        if (ctx.resourceRegistry != nullptr) {
-            pc_compat::ScarlettResourceAddressRegistry::SpanMetadata spanMeta{};
-            if (ctx.resourceRegistry->TryPeekByNativeMetadata(nativeBuffer, spanMeta)) {
-                scarlettFlags = spanMeta.scarlettDesc.Flags;
-                hasScarlettFlags = true;
-            }
-        }
         if (detectedInPlace) {
             state.titleBaseAddr = titleBaseAddr;
             state.backingBytes = backingBytes;
@@ -2110,7 +2088,6 @@ bool EnsureStateInitializedLocked(
             state.anyWwTracked = false;
             state.landed = true;
             state.lazyRegistered = false;
-            state.explicitTitleGpuWrite = false;
             state.pages.clear();
             state.roBlocks.clear();
             state.roBlockBasePage = 0ull;
@@ -2196,14 +2173,6 @@ bool EnsureStateInitializedLocked(
         state.wholeGpuRoVerifiedDisarmSeq.store(0ull, std::memory_order_relaxed);
         state.InvalidateCleanSpans();
 
-        pc_compat::ScarlettResourcePlacementRequest placeReq{};
-        placeReq.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        placeReq.flags = hasScarlettFlags ? scarlettFlags : desc.Flags;
-        placeReq.byteSize = effectiveSpan;
-        placeReq.hasTitleAddress = (titleBaseAddr >= 0x10000ull);
-        state.explicitTitleGpuWrite =
-            !state.isCpuWritableHeap && !state.isReadbackHeap &&
-            pc_compat::IsScarlettResourceGpuWriteDomain(placeReq);
         state.initialized = true;
 
         if (state.isReadbackHeap) {
@@ -2294,50 +2263,6 @@ bool UmaBufferRefreshEnabled() noexcept
         return true;
     }();
     return s_enabled;
-}
-
-UINT32 UmaBufferCardCompareEvery() noexcept
-{
-    UINT32 cached = g_cachedCardCompareEvery.load(std::memory_order_acquire);
-    if (cached != UINT32_MAX) {
-        return cached;
-    }
-    UINT32 parsed = kDefaultCardCompareEvery;
-    char val[32]{};
-    const DWORD len = GetEnvironmentVariableA(
-        "PC_COMPAT_UMA_CARD_COMPARE_EVERY", val, static_cast<DWORD>(sizeof(val)));
-    if (len > 0u && len < sizeof(val)) {
-        char* endPtr = nullptr;
-        const unsigned long long n = std::strtoull(val, &endPtr, 10);
-        if (endPtr != val) {
-            parsed = (n <= 1ull)
-                ? 1u
-                : static_cast<UINT32>((std::min)(n, static_cast<unsigned long long>(kMaxCardCompareEvery)));
-        }
-    }
-    g_cachedCardCompareEvery.store(parsed, std::memory_order_release);
-    return parsed;
-}
-
-UINT32 UmaBufferGpuOnlyPromoteRounds() noexcept
-{
-    UINT32 cached = g_cachedGpuOnlyPromoteRounds.load(std::memory_order_acquire);
-    if (cached != UINT32_MAX) {
-        return cached;
-    }
-    UINT32 parsed = kDefaultGpuOnlyPromoteRounds;
-    char val[32]{};
-    const DWORD len = GetEnvironmentVariableA(
-        "PC_COMPAT_UMA_GPUONLY_PROMOTE_ROUNDS", val, static_cast<DWORD>(sizeof(val)));
-    if (len > 0u && len < sizeof(val)) {
-        char* endPtr = nullptr;
-        const unsigned long long n = std::strtoull(val, &endPtr, 10);
-        if (endPtr != val) {
-            parsed = static_cast<UINT32>((std::min)(n, static_cast<unsigned long long>(kMaxGpuOnlyPromoteRounds)));
-        }
-    }
-    g_cachedGpuOnlyPromoteRounds.store(parsed, std::memory_order_release);
-    return parsed;
 }
 
 bool UmaBufferLazyLandingEnabled() noexcept
@@ -2715,8 +2640,6 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.bindlessHeapScans = g_stats.bindlessHeapScans.load(std::memory_order_relaxed);
     s.bindlessBufferSrvsSeen = g_stats.bindlessBufferSrvsSeen.load(std::memory_order_relaxed);
     s.errors = g_stats.errors.load(std::memory_order_relaxed);
-    s.cardPeriodicSkips = g_stats.cardPeriodicSkips.load(std::memory_order_relaxed);
-    s.autoGpuOnlyPromotions = g_stats.autoGpuOnlyPromotions.load(std::memory_order_relaxed);
     s.subPieceDiffUploads = g_stats.subPieceDiffUploads.load(std::memory_order_relaxed);
     s.subPieceSavedBytes = g_stats.subPieceSavedBytes.load(std::memory_order_relaxed);
     s.lazyLandDeferred = g_stats.lazyLandDeferred.load(std::memory_order_relaxed);
@@ -2761,8 +2684,8 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
     const int n = std::snprintf(
         outBuf, outBufBytes,
         "calls=%llu upSync=%llu(%.2fMB) defSync=%llu(%.2fMB) "
-        "skip(ww=%llu wwDirty=%llu gpuOnly=%llu roClean=%llu roFault=%llu hash=%llu card=%llu memo=%llu gpuWr=%llu zero=%llu) "
-        "opt(gpuProm=%llu pieceDiff=%llu(%.2fMB) lazy=%llu/%llu) "
+        "skip(ww=%llu wwDirty=%llu gpuOnly=%llu roClean=%llu roFault=%llu hash=%llu memo=%llu gpuWr=%llu zero=%llu) "
+        "opt(pieceDiff=%llu(%.2fMB) lazy=%llu/%llu) "
         "dsMarks=%llu tbl(scans=%llu bufSrvs=%llu) bindless(scans=%llu bufSrvs=%llu) err=%llu "
         "tableOpt(memo=%llu dedup=%llu spans=%llu) "
         "umaDiag(l1=%llu part=%llu sh=%llu hSub=%llu[noRo=%llu fail=%llu str=%llu] hNonS=%llu hStr=%llu hPart=%llu hBack=%llu)",
@@ -2777,11 +2700,9 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         static_cast<unsigned long long>(s.roGuardCleanSkips),
         static_cast<unsigned long long>(s.roGuardFaults),
         static_cast<unsigned long long>(s.hashSkips),
-        static_cast<unsigned long long>(s.cardPeriodicSkips),
         static_cast<unsigned long long>(s.memoSkips),
         static_cast<unsigned long long>(s.gpuWrittenSkips),
         static_cast<unsigned long long>(s.zeroPageSkips),
-        static_cast<unsigned long long>(s.autoGpuOnlyPromotions),
         static_cast<unsigned long long>(s.subPieceDiffUploads),
         static_cast<double>(s.subPieceSavedBytes) / kMiB,
         static_cast<unsigned long long>(s.lazyLandedBuffers),

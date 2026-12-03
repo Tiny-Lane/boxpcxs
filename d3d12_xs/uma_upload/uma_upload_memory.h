@@ -137,6 +137,276 @@ inline void StreamCopyUmaUnchecked(void* dst, const void* src, SIZE_T bytes) noe
     std::memcpy(dst, src, bytes);
 }
 
+// Streams WC-friendly 64B/32B SIMD blocks over [src, src + bytes) with zero intermediate
+// heap allocation and no virtual dispatch:
+// - x64 SSE4.1 + 16B-aligned src: direct 4x/2x MOVNTDQA into on64 / on32.
+// - x64 SSE4.1 + unaligned src: 512B stack staging via StreamCopyUmaUnchecked, then
+//   aligned _mm_load_si128 into on64 / on32.
+// - Remaining tail (< 32B) or non-SSE4.1 / small (< 64B) spans: forwarded to onTail.
+template <class OnVec64, class OnVec32, class OnScalarTail>
+__forceinline void ForEachWcStreamBlock(
+    const std::byte* src,
+    SIZE_T bytes,
+    OnVec64&& on64,
+    OnVec32&& on32,
+    OnScalarTail&& onTail) noexcept
+{
+    SIZE_T off = 0u;
+#if defined(_M_X64) || defined(__x86_64__)
+    if (bytes >= 64u && HasSse41StreamingLoad()) {
+        if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
+            while (bytes - off >= 64u) {
+                const __m128i v0 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + off)));
+                const __m128i v1 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + off + 16u)));
+                const __m128i v2 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + off + 32u)));
+                const __m128i v3 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + off + 48u)));
+                on64(off, v0, v1, v2, v3);
+                off += 64u;
+            }
+            if (bytes - off >= 32u) {
+                const __m128i v0 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + off)));
+                const __m128i v1 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + off + 16u)));
+                on32(off, v0, v1);
+                off += 32u;
+            }
+        } else {
+            alignas(64) std::byte chunk[512];
+            while (bytes - off >= 32u) {
+                const SIZE_T chunkBytes =
+                    (std::min)(static_cast<SIZE_T>(sizeof(chunk)), (bytes - off) & ~SIZE_T{31u});
+                StreamCopyUmaUnchecked(chunk, src + off, chunkBytes);
+                SIZE_T c = 0u;
+                while (chunkBytes - c >= 64u) {
+                    const __m128i v0 = _mm_load_si128(reinterpret_cast<const __m128i*>(chunk + c));
+                    const __m128i v1 = _mm_load_si128(reinterpret_cast<const __m128i*>(chunk + c + 16u));
+                    const __m128i v2 = _mm_load_si128(reinterpret_cast<const __m128i*>(chunk + c + 32u));
+                    const __m128i v3 = _mm_load_si128(reinterpret_cast<const __m128i*>(chunk + c + 48u));
+                    on64(off + c, v0, v1, v2, v3);
+                    c += 64u;
+                }
+                if (chunkBytes - c >= 32u) {
+                    const __m128i v0 = _mm_load_si128(reinterpret_cast<const __m128i*>(chunk + c));
+                    const __m128i v1 = _mm_load_si128(reinterpret_cast<const __m128i*>(chunk + c + 16u));
+                    on32(off + c, v0, v1);
+                    c += 32u;
+                }
+                off += chunkBytes;
+            }
+        }
+    }
+#else
+    (void)on64;
+    (void)on32;
+#endif
+    if (off < bytes) {
+        onTail(src + off, off, bytes - off);
+    }
+}
+
+// Finds the exact non-zero byte span [outFirst, outLastEnd) inside [src, src + bytes).
+// Sets outFirst = outLastEnd = 0 when the entire buffer is zero.
+// Both forward and backward probes use 64B MOVNTDQA bursts + _mm_testz_si128 on x64 SSE4.1.
+inline void StreamFindNonZeroSpanUmaUnchecked(
+    const std::byte* src,
+    SIZE_T bytes,
+    SIZE_T& outFirst,
+    SIZE_T& outLastEnd) noexcept
+{
+    outFirst = 0u;
+    outLastEnd = 0u;
+    if (!src || bytes == 0u) {
+        return;
+    }
+
+    SIZE_T first = bytes;
+    SIZE_T offset = 0u;
+#if defined(_M_X64) || defined(__x86_64__)
+    const bool useStream = (bytes >= 64u && HasSse41StreamingLoad());
+    if (useStream) {
+        const uintptr_t srcAddr = reinterpret_cast<uintptr_t>(src);
+        const SIZE_T head16 = (16u - (srcAddr & 15u)) & 15u;
+        for (; offset < head16; ++offset) {
+            if (src[offset] != std::byte{0}) {
+                first = offset;
+                break;
+            }
+        }
+        if (first == bytes) {
+            const auto findFirstInVec = [](const __m128i v, SIZE_T baseOff) noexcept -> SIZE_T {
+                const int zeroMask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128()));
+                const unsigned long nonZeroMask = static_cast<unsigned long>(~zeroMask) & 0xFFFFul;
+                unsigned long bit = 0ul;
+                if (_BitScanForward(&bit, nonZeroMask)) {
+                    return baseOff + static_cast<SIZE_T>(bit);
+                }
+                return baseOff;
+            };
+            for (; bytes - offset >= 64u; offset += 64u) {
+                const __m128i v0 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset)));
+                const __m128i v1 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset + 16u)));
+                const __m128i v2 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset + 32u)));
+                const __m128i v3 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset + 48u)));
+                const __m128i comb = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
+                if (!_mm_testz_si128(comb, comb)) {
+                    if (!_mm_testz_si128(v0, v0)) {
+                        first = findFirstInVec(v0, offset);
+                    } else if (!_mm_testz_si128(v1, v1)) {
+                        first = findFirstInVec(v1, offset + 16u);
+                    } else if (!_mm_testz_si128(v2, v2)) {
+                        first = findFirstInVec(v2, offset + 32u);
+                    } else {
+                        first = findFirstInVec(v3, offset + 48u);
+                    }
+                    break;
+                }
+            }
+            if (first == bytes) {
+                for (; bytes - offset >= 16u; offset += 16u) {
+                    const __m128i v = _mm_stream_load_si128(
+                        reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset)));
+                    if (!_mm_testz_si128(v, v)) {
+                        first = findFirstInVec(v, offset);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+#endif
+    if (first == bytes) {
+        for (; bytes - offset >= sizeof(UINT64); offset += sizeof(UINT64)) {
+            UINT64 word = 0ull;
+            std::memcpy(&word, src + offset, sizeof(word));
+            if (word != 0ull) {
+                for (SIZE_T b = 0u; b < sizeof(UINT64); ++b) {
+                    if (src[offset + b] != std::byte{0}) {
+                        first = offset + b;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if (first == bytes) {
+        for (; offset < bytes; ++offset) {
+            if (src[offset] != std::byte{0}) {
+                first = offset;
+                break;
+            }
+        }
+    }
+    if (first == bytes) {
+        return;
+    }
+
+    SIZE_T lastEnd = first + 1u;
+    SIZE_T tail = bytes;
+    bool foundLast = false;
+#if defined(_M_X64) || defined(__x86_64__)
+    if (useStream && tail - first >= 64u) {
+        const auto findLastEndInVec = [](const __m128i v, SIZE_T baseOff) noexcept -> SIZE_T {
+            const int zeroMask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128()));
+            const unsigned long nonZeroMask = static_cast<unsigned long>(~zeroMask) & 0xFFFFul;
+            unsigned long bit = 0ul;
+            if (_BitScanReverse(&bit, nonZeroMask)) {
+                return baseOff + static_cast<SIZE_T>(bit) + 1u;
+            }
+            return baseOff + 16u;
+        };
+        const SIZE_T tailMisalign = static_cast<SIZE_T>(reinterpret_cast<uintptr_t>(src + tail) & 15u);
+        const SIZE_T tailScalar = (std::min)(tailMisalign, tail - first);
+        for (SIZE_T k = 0u; k < tailScalar; ++k) {
+            if (src[tail - 1u] != std::byte{0}) {
+                lastEnd = tail;
+                foundLast = true;
+                break;
+            }
+            --tail;
+        }
+        if (!foundLast) {
+            while (tail - first >= 64u) {
+                const SIZE_T blockBase = tail - 64u;
+                const __m128i v0 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + blockBase)));
+                const __m128i v1 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + blockBase + 16u)));
+                const __m128i v2 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + blockBase + 32u)));
+                const __m128i v3 = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + blockBase + 48u)));
+                const __m128i comb = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
+                if (!_mm_testz_si128(comb, comb)) {
+                    if (!_mm_testz_si128(v3, v3)) {
+                        lastEnd = findLastEndInVec(v3, blockBase + 48u);
+                    } else if (!_mm_testz_si128(v2, v2)) {
+                        lastEnd = findLastEndInVec(v2, blockBase + 32u);
+                    } else if (!_mm_testz_si128(v1, v1)) {
+                        lastEnd = findLastEndInVec(v1, blockBase + 16u);
+                    } else {
+                        lastEnd = findLastEndInVec(v0, blockBase);
+                    }
+                    foundLast = true;
+                    break;
+                }
+                tail = blockBase;
+            }
+        }
+        if (!foundLast) {
+            while (tail - first >= 16u) {
+                const SIZE_T blockBase = tail - 16u;
+                const __m128i v = _mm_stream_load_si128(
+                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + blockBase)));
+                if (!_mm_testz_si128(v, v)) {
+                    lastEnd = findLastEndInVec(v, blockBase);
+                    foundLast = true;
+                    break;
+                }
+                tail = blockBase;
+            }
+        }
+    }
+#endif
+    if (!foundLast) {
+        while (tail - first >= sizeof(UINT64)) {
+            UINT64 word = 0ull;
+            std::memcpy(&word, src + tail - sizeof(UINT64), sizeof(word));
+            if (word != 0ull) {
+                for (SIZE_T k = 0u; k < sizeof(UINT64); ++k) {
+                    if (src[tail - 1u - k] != std::byte{0}) {
+                        lastEnd = tail - k;
+                        foundLast = true;
+                        break;
+                    }
+                }
+                break;
+            }
+            tail -= sizeof(UINT64);
+        }
+    }
+    if (!foundLast) {
+        while (tail > first) {
+            if (src[tail - 1u] != std::byte{0}) {
+                lastEnd = tail;
+                break;
+            }
+            --tail;
+        }
+    }
+    outFirst = first;
+    outLastEnd = lastEnd;
+}
+
 inline void StreamScanNonZeroUmaUnchecked(const std::byte* src, SIZE_T bytes, bool& outHasNonZero) noexcept
 {
     SIZE_T offset = 0u;

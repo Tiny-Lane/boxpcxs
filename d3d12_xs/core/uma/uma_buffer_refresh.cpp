@@ -23,7 +23,6 @@ using Microsoft::WRL::ComPtr;
 
 constexpr size_t kMaxHotSubPageEntriesPerBuffer = 2048u;
 constexpr size_t kMaxPiece16kEntriesPerBuffer = 4096u;
-constexpr UINT32 kQuiescentCleanRounds = 2u;
 
 // Hashes all requested 4 KiB sub-pages inside a single 64 KiB title page under one SEH frame
 // and one alias translation instead of up to 16 separate SEH + alias lookups per page.
@@ -692,28 +691,11 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                                 if (outInStreamingPool) {
                                     *outInStreamingPool = false;
                                 }
-                                UINT64 fastGpuOnly = 0ull;
                                 if (isFullBuf) {
                                     AtomicAdvanceMax(state->wholeBufferWwEpoch, fastObsEpoch);
-                                    fastGpuOnly = state->wholeBufferAutoGpuOnlyCount;
-                                } else if (state->wholeBufferAutoGpuOnlyCount == 0ull) {
-                                    fastGpuOnly = 0ull;
-                                } else if (state->wholeBufferAutoGpuOnlyCount == state->pages.size()) {
-                                    fastGpuOnly = static_cast<UINT64>(pageCount);
-                                } else {
-                                    for (size_t p = firstPage; p <= lastPage; ++p) {
-                                        if (state->pages[p].IsAutoGpuOnly()) {
-                                            ++fastGpuOnly;
-                                        }
-                                    }
                                 }
-                                if (fastGpuOnly != 0ull) {
-                                    g_stats.gpuOnlySkips.fetch_add(fastGpuOnly, std::memory_order_relaxed);
-                                }
-                                if (static_cast<UINT64>(pageCount) > fastGpuOnly) {
-                                    g_stats.writeWatchSkips.fetch_add(
-                                        static_cast<UINT64>(pageCount) - fastGpuOnly, std::memory_order_relaxed);
-                                }
+                                g_stats.writeWatchSkips.fetch_add(
+                                    static_cast<UINT64>(pageCount), std::memory_order_relaxed);
                                 setOutState();
                                 g_stats.sharedLockHits.fetch_add(1ull, std::memory_order_relaxed);
                                 result.status = UmaBufferRefreshStatus::UpToDate;
@@ -1342,29 +1324,12 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         if (outInStreamingPool) {
                             *outInStreamingPool = false;
                         }
-                        UINT64 fastGpuOnly = 0ull;
                         if (isFullBuf) {
                             state->wholeBufferWwEpoch.store(fastObsEpoch, std::memory_order_release);
                             state->wholeBufferSubRangeAdvanced = false;
-                            fastGpuOnly = state->wholeBufferAutoGpuOnlyCount;
-                        } else if (state->wholeBufferAutoGpuOnlyCount == 0ull) {
-                            fastGpuOnly = 0ull;
-                        } else if (state->wholeBufferAutoGpuOnlyCount == state->pages.size()) {
-                            fastGpuOnly = static_cast<UINT64>(pageCount);
-                        } else {
-                            for (size_t p = firstPage; p <= lastPage; ++p) {
-                                if (state->pages[p].IsAutoGpuOnly()) {
-                                    ++fastGpuOnly;
-                                }
-                            }
                         }
-                        if (fastGpuOnly != 0ull) {
-                            g_stats.gpuOnlySkips.fetch_add(fastGpuOnly, std::memory_order_relaxed);
-                        }
-                        if (static_cast<UINT64>(pageCount) > fastGpuOnly) {
-                            g_stats.writeWatchSkips.fetch_add(
-                                static_cast<UINT64>(pageCount) - fastGpuOnly, std::memory_order_relaxed);
-                        }
+                        g_stats.writeWatchSkips.fetch_add(
+                            static_cast<UINT64>(pageCount), std::memory_order_relaxed);
                         setOutState();
                         result.status = UmaBufferRefreshStatus::UpToDate;
                         return result;
@@ -1566,13 +1531,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     }
                     if (allPagesUploaded && allWwTracked && wwRangesEmpty &&
                         !spanHasNonStreamDsOverlap && !ctx.forceRescan) {
-                        UINT64 fastGpuOnly = 0ull;
                         for (size_t p = firstPage; p <= lastPage; ++p) {
                             state->pages[p].wwEpoch = observedWwEpoch;
                             state->pages[p].wwTracked = 1u;
-                            if (state->pages[p].IsAutoGpuOnly()) {
-                                ++fastGpuOnly;
-                            }
                         }
                         state->anyWwTracked = true;
                         if (firstPage == 0u && lastPage + 1u == state->pages.size()) {
@@ -1580,19 +1541,13 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                             state->wholeBufferSubRangeAdvanced = false;
                             state->wholeBufferWwJournal = &journal;
                             state->wholeBufferWwEpoch.store(observedWwEpoch, std::memory_order_release);
-                            state->wholeBufferAutoGpuOnlyCount = fastGpuOnly;
                             state->verifiedNonStreamDsSeq.store(curDsNonStreamSeq, std::memory_order_release);
                             state->verifiedNonStreamDsGlobalSeq.store(curDsGlobalSeq, std::memory_order_release);
                             state->verifiedNonStreamFirst = 0u;
                             state->verifiedNonStreamLast = state->pages.size() - 1u;
                         }
-                        if (fastGpuOnly != 0ull) {
-                            g_stats.gpuOnlySkips.fetch_add(fastGpuOnly, std::memory_order_relaxed);
-                        }
-                        if (static_cast<UINT64>(pageCount) > fastGpuOnly) {
-                            g_stats.writeWatchSkips.fetch_add(
-                                static_cast<UINT64>(pageCount) - fastGpuOnly, std::memory_order_relaxed);
-                        }
+                        g_stats.writeWatchSkips.fetch_add(
+                            static_cast<UINT64>(pageCount), std::memory_order_relaxed);
                         setOutState();
                         result.status = UmaBufferRefreshStatus::UpToDate;
                         if (profEnabled) {
@@ -1806,22 +1761,13 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         }
                         if (allChunkPagesValid && allPagesUploaded && allWwTracked &&
                             chunkDirtyPages == 0ull && !spanHasNonStreamDsOverlap && !ctx.forceRescan) {
-                            UINT64 fastGpuOnly = 0ull;
                             for (size_t p = firstPage; p <= lastPage; ++p) {
                                 state->pages[p].wwEpoch = tls.wwPageEpochs[p - firstPage];
                                 state->pages[p].wwTracked = 1u;
-                                if (state->pages[p].IsAutoGpuOnly()) {
-                                    ++fastGpuOnly;
-                                }
                             }
                             state->anyWwTracked = true;
-                            if (fastGpuOnly != 0ull) {
-                                g_stats.gpuOnlySkips.fetch_add(fastGpuOnly, std::memory_order_relaxed);
-                            }
-                            if (static_cast<UINT64>(pageCount) > fastGpuOnly) {
-                                g_stats.writeWatchSkips.fetch_add(
-                                    static_cast<UINT64>(pageCount) - fastGpuOnly, std::memory_order_relaxed);
-                            }
+                            g_stats.writeWatchSkips.fetch_add(
+                                static_cast<UINT64>(pageCount), std::memory_order_relaxed);
                             setOutState();
                             result.status = UmaBufferRefreshStatus::UpToDate;
                             if (profEnabled) {
@@ -2016,8 +1962,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     UINT64 wwSkippedPages = 0ull;
     UINT64 gpuOnlySkippedPages = 0ull;
     UINT64 roGuardCleanSkippedPages = 0ull;
-    UINT64 cardPeriodicSkippedPages = 0ull;
-    UINT64 autoGpuOnlyPromotedPages = 0ull;
     UINT64 subPieceDiffUploadCount = 0ull;
     UINT64 subPieceSavedByteCount = 0ull;
     bool rangeAnyRoArmed = false;
@@ -2087,49 +2031,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         return cpuSpanBase + delta;
     };
 
-    const UINT32 cardCompareEvery = UmaBufferCardCompareEvery();
-    const UINT32 gpuOnlyPromoteRounds = UmaBufferGpuOnlyPromoteRounds();
-    const bool bufferAutoGpuOnlyEligible =
-        !state->isCpuWritableHeap && !state->isReadbackHeap &&
-        (hasGpuWrittenRanges || state->explicitTitleGpuWrite) &&
-        (gpuOnlyPromoteRounds > 0u);
     const bool anyDsNonStreamMarks = spanHasNonStreamDsOverlap;
-    const auto setPageAutoGpuOnly = [&](PageState& pageSt, bool v) noexcept {
-        const bool prev = pageSt.IsAutoGpuOnly();
-        if (prev == v) {
-            return;
-        }
-        pageSt.SetAutoGpuOnly(v);
-        if (state->wholeBufferUniformWw) {
-            if (v) {
-                ++state->wholeBufferAutoGpuOnlyCount;
-            } else if (state->wholeBufferAutoGpuOnlyCount > 0ull) {
-                --state->wholeBufferAutoGpuOnlyCount;
-            }
-        }
-    };
-    auto advanceQuiescentAndMaybePromote = [&](PageState& pageSt, bool allowPeriodicArm) noexcept {
-        if (pageSt.cleanRounds < 255u) {
-            ++pageSt.cleanRounds;
-        }
-        // Only arm periodic skips when explicitly opted in via PC_COMPAT_UMA_CARD_COMPARE_EVERY > 1,
-        // and never re-arm or clear WasMutated on pages that have ever been observed mutating on CPU.
-        if (allowPeriodicArm && cardCompareEvery > 1u && !pageSt.WasMutated() &&
-            pageSt.cleanRounds >= kQuiescentCleanRounds) {
-            pageSt.periodicSkipRemain = static_cast<UINT16>(cardCompareEvery - 1u);
-        }
-        // Only auto-promote pages that have never been observed mutating on CPU and are
-        // actively write-monitored (WriteWatch or armed RO guard); unguarded pages must
-        // never permanently stop checking for CPU writes.
-        const bool hasActiveWriteMonitor = !allowPeriodicArm || pageSt.RoGuardTracked();
-        if (bufferAutoGpuOnlyEligible && hasActiveWriteMonitor &&
-            !pageSt.WasMutated() && !pageSt.IsAutoGpuOnly() && pageSt.uploaded == 1u) {
-            if (pageSt.cleanRounds >= gpuOnlyPromoteRounds) {
-                setPageAutoGpuOnly(pageSt, true);
-                ++autoGpuOnlyPromotedPages;
-            }
-        }
-    };
 
     const bool streamingRoGuardEnabled = inStreamingPool && roGuardGlobalEnabled;
     const bool nonStreamingRoGuardEnabled = !inStreamingPool && !wwSampleOk && roGuardGlobalEnabled;
@@ -2219,13 +2121,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     state->wholeBufferSubRangeAdvanced = true;
                 }
                 noteUnprotectedPage(p);
-                if (!ctx.forceRescan) {
-                    if (ps.IsAutoGpuOnly()) {
-                        ++gpuOnlySkippedPages;
-                        continue;
-                    }
-                    advanceQuiescentAndMaybePromote(ps, /*allowPeriodicArm=*/false);
-                }
                 ++wwSkippedPages;
                 continue;
             }
@@ -2397,7 +2292,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         UINT64 pageRoPrimary = 0ull;
         bool pageRoArmed = false;
         UINT64 pageRoArmedEpoch = 0ull;
-        bool roGuardFaultedOnThisPage = false;
         bool pageRoBackedOff = false;
         bool pageRoInCooldown = false;
         UINT64 observedRoFaultEpoch = 0ull;
@@ -2447,9 +2341,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 }
                 ps.roGuardPfn = pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
                 ps.roArmFailCount = 0u;
-                ps.cleanRounds = 0u;
-                ps.periodicSkipRemain = 0u;
-                setPageAutoGpuOnly(ps, false);
             }
             ps.streamKind = static_cast<uint8_t>(pageKind);
 
@@ -2502,14 +2393,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     if (!spanNeedsPerPageStreamRemapQuery && ps.remapEpoch < curPoolRemapEpoch) {
                         ps.remapEpoch = curPoolRemapEpoch;
                     }
-                    if (!ctx.forceRescan) {
-                        if (ps.IsAutoGpuOnly()) {
-                            ++gpuOnlySkippedPages;
-                            ++cleanSpanGpuOnlyPages;
-                            continue;
-                        }
-                        advanceQuiescentAndMaybePromote(ps, /*allowPeriodicArm=*/false);
-                    }
                     ++roGuardCleanSkippedPages;
                     ++cleanSpanRoCleanPages;
                     continue;
@@ -2518,16 +2401,12 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 if (pageRoPrimary != 0ull) {
                     const auto rgSt = roGuard.QueryPageState(pageRoPrimary);
                     if (ps.RoGuardTracked()) {
-                        roGuardFaultedOnThisPage = true;
                         ps.SetRoGuardTracked(false);
                         state->ClearRoBlockForPage(p);
                         state->InvalidateCleanSpansCovering(p);
                     }
                     if ((rgSt.faulted || rgSt.backedOff) && rgSt.epoch != 0ull) {
                         observedRoFaultEpoch = rgSt.epoch;
-                        if (rgSt.epoch != ps.roGuardEpoch) {
-                            roGuardFaultedOnThisPage = true;
-                        }
                     }
                     if (rgSt.faulted && rgSt.pfnSlot == pagePfnSlot && rgSt.faultCooldownActive) {
                         pageRoInCooldown = true;
@@ -2536,9 +2415,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         if (!rgSt.backoffCooldownElapsed) {
                             roSlotBackedOff = true;
                             pageRoBackedOff = true;
-                        }
-                        if (roGuardFaultedOnThisPage || ps.roGuardEpoch == 0ull) {
-                            ps.SetWasMutated(true);
                         }
                     }
                 } else if (ps.RoGuardTracked()) {
@@ -2549,15 +2425,10 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 if (pageDsEpoch > ps.dsEpoch || ps.roGuardPfn != pagePfnSlot) {
                     ps.roArmFailCount = 0u;
                 }
-                const bool skipRoArmForQuiescentCard =
-                    !ctx.forceRescan && !pageRemapped && !pageWwDirty &&
-                    !roGuardFaultedOnThisPage && pageDsEpoch <= ps.dsEpoch &&
-                    ps.uploaded == 1u && !partialGpuOverlap &&
-                    (!ps.WasMutated() && cardCompareEvery > 1u && ps.periodicSkipRemain > 0u);
                 // Arm PAGE_READONLY BEFORE reading so any concurrent write during our read
                 // triggers the VEH and invalidates armedEpoch (closing the TOCTOU window).
                 if (streamingRoGuardEnabled && pageRoPrimary != 0ull &&
-                    !roSlotBackedOff && !pageRoInCooldown && !skipRoArmForQuiescentCard) {
+                    !roSlotBackedOff && !pageRoInCooldown) {
                     const bool roArmAllowed =
                         (ps.roArmFailCount == 0u) ||
                         IsCoarseTickReached(getCallNowSec(), ps.roRetryTickSec);
@@ -2589,9 +2460,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     state->ClearRoBlockForPage(p);
                     state->InvalidateCleanSpansCovering(p);
                 }
-                setPageAutoGpuOnly(ps, false);
-                ps.cleanRounds = 0u;
-                ps.periodicSkipRemain = 0u;
                 if (!ctx.forceRescan) {
                     ps.uploaded = 3u;
                     if (state->wholeBufferUniformWw) {
@@ -2688,14 +2556,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         cachedNonStreamRoBlockNoted = true;
                     }
                     rangeAnyRoArmed = true;
-                    if (!ctx.forceRescan) {
-                        if (ps.IsAutoGpuOnly()) {
-                            ++gpuOnlySkippedPages;
-                            ++cleanSpanGpuOnlyPages;
-                            continue;
-                        }
-                        advanceQuiescentAndMaybePromote(ps, /*allowPeriodicArm=*/false);
-                    }
                     ++roGuardCleanSkippedPages;
                     ++cleanSpanRoCleanPages;
                     continue;
@@ -2704,16 +2564,12 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 if (pageRoPrimary != 0ull) {
                     const auto rgSt = roGuard.QueryPageState(pageRoPrimary);
                     if (ps.RoGuardTracked()) {
-                        roGuardFaultedOnThisPage = true;
                         ps.SetRoGuardTracked(false);
                         state->ClearRoBlockForPage(p);
                         state->InvalidateCleanSpansCovering(p);
                     }
                     if ((rgSt.faulted || rgSt.backedOff) && rgSt.epoch != 0ull) {
                         observedRoFaultEpoch = rgSt.epoch;
-                        if (rgSt.epoch != ps.roGuardEpoch) {
-                            roGuardFaultedOnThisPage = true;
-                        }
                     }
                     if (rgSt.faulted && rgSt.faultCooldownActive) {
                         pageRoInCooldown = true;
@@ -2724,9 +2580,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                             pageRoBackedOff = true;
                             ++nonStreamRoBackedOffPages;
                         }
-                        if (roGuardFaultedOnThisPage || ps.roGuardEpoch == 0ull) {
-                            ps.SetWasMutated(true);
-                        }
                     }
                 } else if (ps.RoGuardTracked()) {
                     ps.SetRoGuardTracked(false);
@@ -2736,13 +2589,8 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 if (pageDsEpoch > ps.dsEpoch) {
                     ps.roArmFailCount = 0u;
                 }
-                const bool skipRoArmForQuiescentCard =
-                    !ctx.forceRescan && !pageRemapped && !pageWwDirty &&
-                    !roGuardFaultedOnThisPage && pageDsEpoch <= ps.dsEpoch &&
-                    ps.uploaded == 1u && !partialGpuOverlap &&
-                    (!ps.WasMutated() && cardCompareEvery > 1u && ps.periodicSkipRemain > 0u);
                 if (pageRoPrimary != 0ull &&
-                    !roSlotBackedOff && !pageRoInCooldown && !skipRoArmForQuiescentCard) {
+                    !roSlotBackedOff && !pageRoInCooldown) {
                     const bool roArmAllowed =
                         (ps.roArmFailCount == 0u) ||
                         IsCoarseTickReached(getCallNowSec(), ps.roRetryTickSec);
@@ -2779,50 +2627,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             }
         }
 
-        const bool cardTouched =
-            ctx.forceRescan ||
-            pageRemapped ||
-            (pageDsEpoch > ps.dsEpoch) ||
-            pageWwDirty ||
-            roGuardFaultedOnThisPage;
-        if (cardTouched) {
-            ps.cleanRounds = 0u;
-            ps.periodicSkipRemain = 0u;
-            setPageAutoGpuOnly(ps, false);
-            if (pageWwDirty || roGuardFaultedOnThisPage) {
-                ps.SetWasMutated(true);
-            }
-        } else if (ps.uploaded == 1u) {
-            bool partialLayoutMatches = !partialGpuOverlap;
-            if (partialGpuOverlap && ps.PartialHash()) {
-                const UINT64 curLayoutDigest = HashCpuSubSpansLayout(pageOff, tls.cpuSubSpans);
-                partialLayoutMatches = (curLayoutDigest == ps.subSpanDigest);
-            }
-            if (partialLayoutMatches) {
-                if (ps.IsAutoGpuOnly()) {
-                    // Reached unprotected hash path (neither WW nor RO guard proved this page
-                    // clean); drop stale AutoGpuOnly so CPU writes are never silently ignored.
-                    setPageAutoGpuOnly(ps, false);
-                }
-                if (!ps.WasMutated() && cardCompareEvery > 1u && ps.periodicSkipRemain > 0u) {
-                    --ps.periodicSkipRemain;
-                    if (pageWwValid) {
-                        if (ps.wwTracked == 0u || pageObservedWwEpoch > ps.wwEpoch) {
-                            ps.wwEpoch = pageObservedWwEpoch;
-                        }
-                        ps.wwTracked = 1u;
-                        state->anyWwTracked = true;
-                        if (state->wholeBufferUniformWw &&
-                            !(firstPage == 0u && lastPage + 1u == state->pages.size())) {
-                            state->wholeBufferSubRangeAdvanced = true;
-                        }
-                    }
-                    ++cardPeriodicSkippedPages;
-                    noteUnprotectedPage(p);
-                    continue;
-                }
-            }
-        }
         // Streaming classification is a dirty-tracking hint, not an address
         // translation. All payload reads retain the original guest VA.
         const UINT64 effectiveReadVa = pageTitleVa;
@@ -2883,12 +2687,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         const auto markUnreadablePage = [&]() noexcept {
             ps.uploaded = 3u;
             ps.SetPartialHash(false);
-            setPageAutoGpuOnly(ps, false);
             if (state->wholeBufferUniformWw) {
                 state->MaterializeUniformWwEpoch();
             }
-            ps.cleanRounds = 0u;
-            ps.periodicSkipRemain = 0u;
             ps.subSpanDigest = 0ull;
             if (ps.HasSubPageHashes()) {
                 state->hotSubPageHashes.erase(p);
@@ -3116,9 +2917,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                             } else {
                                 noteUnprotectedPage(p);
                             }
-                            if (coveredAllSubs) {
-                                advanceQuiescentAndMaybePromote(ps, /*allowPeriodicArm=*/true);
-                            }
                         } else {
                             anyPageSkippedWwAdvance = true;
                             noteUnprotectedPage(p);
@@ -3153,10 +2951,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     ++subPieceDiffUploadCount;
                     subPieceSavedByteCount += (pageLen - subUploadedBytes);
                 }
-                ps.cleanRounds = 0u;
-                ps.periodicSkipRemain = 0u;
-                setPageAutoGpuOnly(ps, false);
-                ps.SetWasMutated(true);
                 if (!anySubUnreadable && (coveredAllSubs || coveredAllWwDirty)) {
                     const UINT64 commitDsEpoch =
                         (inStreamingPool && !spanNeedsPerPageStreamDsQuery &&
@@ -3187,7 +2981,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                             0u,
                             1u, // subPageOnly
                             0u,
-                            1u, // wasMutated
                             observedRoFaultEpoch,
                             coveredAllSubs ? commitRemapEpoch : ps.remapEpoch});
                     } catch (...) {
@@ -3226,7 +3019,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         uint8_t curPartialHash = 0u;
         uint8_t curHasFullPageHash = 0u;
         uint8_t curClearSubPageHashes = ps.HasSubPageHashes() ? uint8_t{1u} : uint8_t{0u};
-        uint8_t curWasMutated = (ps.uploaded == 1u || ps.WasMutated()) ? uint8_t{1u} : uint8_t{0u};
         bool hasNonZero = false;
         bool copiedToScratch = false;
         bool promoteHotSubPages = false;
@@ -3303,7 +3095,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 if (!pageReclaimedFromGpu &&
                     ps.uploaded == 1u && !ps.PartialHash() && !ps.HasSubPageHashes() && ps.hash == curHash) {
                     finalizeCleanPage();
-                    advanceQuiescentAndMaybePromote(ps, /*allowPeriodicArm=*/true);
                     ++hashSkippedPages;
                     if (inStreamingPool) {
                         ++hashFullStreamPages;
@@ -3344,7 +3135,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     if (!pageReclaimedFromGpu &&
                         ps.uploaded == 1u && !ps.PartialHash() && !ps.HasSubPageHashes() && ps.hash == curHash) {
                         finalizeCleanPage();
-                        advanceQuiescentAndMaybePromote(ps, /*allowPeriodicArm=*/true);
                         ++hashSkippedPages;
                         if (inStreamingPool) {
                             ++hashFullStreamPages;
@@ -3476,7 +3266,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 }
                 if (fullHash == prevFullHash) {
                     finalizeCleanPage();
-                    advanceQuiescentAndMaybePromote(ps, /*allowPeriodicArm=*/true);
                     ++hashSkippedPages;
                     ++hashPartialGpuPages;
                     if (pageRoBackedOff) {
@@ -3509,7 +3298,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 ps.subSpanDigest == curSubSpanDigest && curCpuSubSpanBytes <= prevCpuSubBytes &&
                 curFullPageHash == prevFullHash) {
                 finalizeCleanPage();
-                advanceQuiescentAndMaybePromote(ps, /*allowPeriodicArm=*/true);
                 ++hashSkippedPages;
                 ++hashPartialGpuPages;
                 if (pageRoBackedOff) {
@@ -3541,7 +3329,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 } catch (...) {
                 }
                 finalizeCleanPage();
-                advanceQuiescentAndMaybePromote(ps, /*allowPeriodicArm=*/true);
                 ++hashSkippedPages;
                 ++hashPartialGpuPages;
                 if (pageRoBackedOff) {
@@ -3666,7 +3453,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 curHasFullPageHash,
                 0u, // subPageOnly
                 curClearSubPageHashes,
-                curWasMutated,
                 observedRoFaultEpoch,
                 commitRemapEpoch});
         } catch (...) {
@@ -3722,12 +3508,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         }
     }
     rprof.SwitchTo(RangeProfStage::Upload);
-    if (cardPeriodicSkippedPages != 0ull) {
-        g_stats.cardPeriodicSkips.fetch_add(cardPeriodicSkippedPages, std::memory_order_relaxed);
-    }
-    if (autoGpuOnlyPromotedPages != 0ull) {
-        g_stats.autoGpuOnlyPromotions.fetch_add(autoGpuOnlyPromotedPages, std::memory_order_relaxed);
-    }
     if (subPieceDiffUploadCount != 0ull) {
         g_stats.subPieceDiffUploads.fetch_add(subPieceDiffUploadCount, std::memory_order_relaxed);
         g_stats.subPieceSavedBytes.fetch_add(subPieceSavedByteCount, std::memory_order_relaxed);
@@ -3759,7 +3539,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         UINT32 roCleanCnt,
         UINT32 gpuWrittenCnt,
         UINT32 unmappedCnt) noexcept {
-        if (ctx.forceRescan || anyWwTrackedInSpan || cardPeriodicSkippedPages != 0ull ||
+        if (ctx.forceRescan || anyWwTrackedInSpan ||
             (inStreamingPool && streamXmemMapGen == 0ull)) {
             return;
         }
@@ -3960,12 +3740,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     state->partialMeta.erase(c.pageIndex);
                 }
             }
-            ps.cleanRounds = 0u;
-            ps.periodicSkipRemain = 0u;
-            setPageAutoGpuOnly(ps, false);
-            if (c.wasMutated != 0u) {
-                ps.SetWasMutated(true);
-            }
             ps.dsEpoch = c.dsEpoch;
             ps.streamKind = c.streamKind;
             if (c.remapEpoch > ps.remapEpoch) {
@@ -4080,7 +3854,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         // span is event-protected, install a CleanSpanEntry immediately so the next dispatch
         // skips the clean majority even if the hot pages mutate every dispatch.
         if (matchedMixedCleanSpan == nullptr && !ctx.forceRescan && !anyWwTrackedInSpan &&
-            cardPeriodicSkippedPages == 0ull && !newUnprotectedOverflow &&
+            !newUnprotectedOverflow &&
             (!inStreamingPool || streamXmemMapGen != 0ull)) {
             std::array<uint32_t, BufferState::CleanSpanEntry::kMaxUnprotectedPages> mergedUnprot = newUnprotectedPages;
             uint8_t mergedCount = newUnprotectedCount;

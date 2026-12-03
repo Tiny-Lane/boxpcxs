@@ -1362,19 +1362,6 @@ void ScarlettSrvBackingResolver::Clear() noexcept
         tagBufWraparounds_.store(0ull, std::memory_order_relaxed);
         tagBufWrapLogged_.store(false, std::memory_order_relaxed);
     }
-    // Purge upload buffer digest entries before dropping COM resources so recycled
-    // pointer addresses cannot produce false ABA cache hits.
-    auto& bufDigestCache = srv_backing::UmaUploadBufferDigestCache::Instance();
-    for (const auto& kv : oldUmaBuffers) {
-        if (kv.second.resource) {
-            bufDigestCache.Erase(kv.second.resource.Get());
-        }
-    }
-    for (const auto& retired : oldRetired) {
-        if (!retired.isTexture && retired.resource) {
-            bufDigestCache.Erase(retired.resource.Get());
-        }
-    }
     // Physically release all COM resources BEFORE subtracting from ScarlettVramBudget.
     for (auto& slab : oldCbvSlabs) {
         slab.Reset();

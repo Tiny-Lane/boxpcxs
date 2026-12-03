@@ -239,105 +239,6 @@ struct TranslatedUmaSyncListCache {
 
 thread_local TranslatedUmaSyncListCache g_translatedUmaListCache{};
 
-
-class TranslatedUmaTextureDigestCache final {
-public:
-    struct Entry {
-        UINT64 baseAddr = 0ull;
-        UINT64 checkBytes = 0ull;
-        UINT64 width = 0ull;
-        UINT height = 0u;
-        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-        uint64_t digestLo = 0ull;
-        uint64_t digestHi = 0ull;
-        uint64_t lastSeq = 0ull;
-        bool hasUploaded = false;
-    };
-
-    static constexpr size_t kShardCount = 64u;
-    static constexpr size_t kMaxEntriesPerShard = 64u; // 4096 total entries
-    static_assert((kShardCount & (kShardCount - 1u)) == 0u);
-
-    static TranslatedUmaTextureDigestCache& Instance() noexcept
-    {
-        static auto* s_instance = new TranslatedUmaTextureDigestCache();
-        return *s_instance;
-    }
-
-    bool Lookup(const ID3D12Resource* key, Entry& out) noexcept
-    {
-        if (!key) {
-            return false;
-        }
-        auto& shard = shards_[ShardIndex(key)];
-        AcquireSRWLockShared(&shard.lock);
-        const auto it = shard.entries.find(key);
-        const bool found = (it != shard.entries.end());
-        if (found) {
-            out = it->second;
-        }
-        ReleaseSRWLockShared(&shard.lock);
-        return found;
-    }
-
-    void Store(const ID3D12Resource* key, const Entry& value) noexcept
-    {
-        if (!key) {
-            return;
-        }
-        auto& shard = shards_[ShardIndex(key)];
-        AcquireSRWLockExclusive(&shard.lock);
-        try {
-            auto it = shard.entries.find(key);
-            Entry stored = value;
-            stored.lastSeq = ++shard.seq;
-            if (it != shard.entries.end()) {
-                it->second = stored;
-            } else {
-                if (shard.entries.size() >= kMaxEntriesPerShard) {
-                    auto oldest = shard.entries.begin();
-                    for (auto cur = shard.entries.begin(); cur != shard.entries.end(); ++cur) {
-                        if (cur->second.lastSeq < oldest->second.lastSeq) {
-                            oldest = cur;
-                        }
-                    }
-                    if (oldest != shard.entries.end()) {
-                        shard.entries.erase(oldest);
-                    }
-                }
-                shard.entries.emplace(key, stored);
-            }
-        } catch (...) {
-        }
-        ReleaseSRWLockExclusive(&shard.lock);
-    }
-
-private:
-    static size_t ShardIndex(const ID3D12Resource* key) noexcept
-    {
-        uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(key));
-        x ^= x >> 33u;
-        x *= 0xFF51AFD7ED558CCDull;
-        x ^= x >> 33u;
-        return static_cast<size_t>(x) & (kShardCount - 1u);
-    }
-
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable: 4324)
-#endif
-    struct alignas(64) Shard {
-        SRWLOCK lock = SRWLOCK_INIT;
-        uint64_t seq = 0ull;
-        std::unordered_map<const ID3D12Resource*, Entry> entries;
-    };
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
-
-    std::array<Shard, kShardCount> shards_{};
-};
-
 bool ProbeUmaTextureRangeReadable(UINT64 baseAddr, UINT64 byteCount, UINT64& outCpuVa) noexcept
 {
     outCpuVa = 0ull;
@@ -1345,7 +1246,7 @@ void SyncTranslatedTableUmaTextures(
             scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN) {
             return;
         }
-        auto& digestCache = TranslatedUmaTextureDigestCache::Instance();
+        auto& coherencyCache = pc_compat::srv_backing::UmaTextureCoherencyCache::Instance();
 
         pc_compat::ScarlettTextureLayout layout{};
         if (pc_compat::ComputeScarlettTextureLayout(scarlettDesc, layout) != S_OK ||
@@ -1376,51 +1277,68 @@ void SyncTranslatedTableUmaTextures(
             return;
         }
 
-        const bool fullDigest = (checkBytes <= 256ull * 1024ull);
+        pc_compat::srv_backing::UmaTextureCoherencyEntry cohEntry{};
+        const bool found = coherencyCache.Lookup(res.Get(), cohEntry);
+        const bool effectivePinned = (found && !cohEntry.fromRegistry) ? cohEntry.isPinned : false;
+        const bool fullDigest = pc_compat::srv_backing::ShouldUseFullUmaTextureDigest(
+            checkBytes,
+            scarlettDesc.Format,
+            effectivePinned,
+            found ? cohEntry.uploaded : false);
         uint64_t curLo = 0ull;
         uint64_t curHi = 0ull;
         if (!pc_compat::srv_backing::SafeHashUmaBytes128(cpuVa, checkBytes, fullDigest, curLo, curHi)) {
             return;
         }
 
-        TranslatedUmaTextureDigestCache::Entry cached{};
-        const bool found = digestCache.Lookup(res.Get(), cached);
-        if (found &&
-            cached.baseAddr == titleBaseAddr &&
-            cached.checkBytes == checkBytes &&
-            cached.width == nativeDesc.Width &&
-            cached.height == nativeDesc.Height &&
-            cached.format == nativeDesc.Format &&
-            cached.digestLo == curLo &&
-            cached.digestHi == curHi) {
+        const bool sameMeta = found &&
+            cohEntry.titleAddr == titleBaseAddr &&
+            cohEntry.resolvedScarlettDesc.Width == scarlettDesc.Width &&
+            cohEntry.resolvedScarlettDesc.Height == scarlettDesc.Height &&
+            cohEntry.resolvedScarlettDesc.Format == scarlettDesc.Format;
+        const bool bytesMatch = sameMeta && (
+            cohEntry.digestBytes == 0ull ||
+            cohEntry.digestBytes == checkBytes ||
+            cohEntry.totalBytes == checkBytes);
+        if (bytesMatch &&
+            cohEntry.hasDigest &&
+            cohEntry.digestLo == curLo &&
+            cohEntry.digestHi == curHi) {
             return;
         }
 
-        bool prevHasUploaded = found &&
-            cached.baseAddr == titleBaseAddr &&
-            cached.checkBytes == checkBytes &&
-            cached.width == nativeDesc.Width &&
-            cached.height == nativeDesc.Height &&
-            cached.format == nativeDesc.Format &&
-            cached.hasUploaded;
+        const bool prevHasUploaded = sameMeta && cohEntry.uploaded;
 
-        if (!found && !fromResourceRegistry && !IsDynamicUmaTextureFormat(scarlettDesc.Format)) {
-            pc_compat::srv_backing::UmaTextureCoherencyEntry cohEntry{};
-            if (pc_compat::srv_backing::UmaTextureCoherencyCache::Instance().Lookup(res.Get(), cohEntry) &&
-                cohEntry.uploaded && cohEntry.minUploadedMip == 0u) {
-                TranslatedUmaTextureDigestCache::Entry seeded{};
-                seeded.baseAddr = titleBaseAddr;
-                seeded.checkBytes = checkBytes;
-                seeded.width = nativeDesc.Width;
-                seeded.height = nativeDesc.Height;
-                seeded.format = nativeDesc.Format;
-                seeded.digestLo = curLo;
-                seeded.digestHi = curHi;
-                seeded.hasUploaded = true;
-                digestCache.Store(res.Get(), seeded);
-                return;
-            }
+        // Static srv_backing textures already uploaded through mip 0 without a stored
+        // digest (e.g. post-upgrade from a clamped mip range) only need their digest
+        // seeded in place without overwriting srv_backing metadata or re-uploading.
+        if (sameMeta &&
+            !fromResourceRegistry &&
+            !IsDynamicUmaTextureFormat(scarlettDesc.Format) &&
+            !cohEntry.hasDigest &&
+            cohEntry.uploaded &&
+            cohEntry.minUploadedMip == 0u) {
+            coherencyCache.UpdateDigestIfPresent(
+                res.Get(), checkBytes, true, curLo, curHi, true, 0u);
+            return;
         }
+
+        const auto recordDigest = [&](bool uploaded) noexcept {
+            if (fromResourceRegistry) {
+                // Re-check registration liveness so a concurrent Unregister() cannot
+                // race ahead of this write and leave an orphaned entry behind.
+                pc_compat::ScarlettResourceAddressRegistry::SpanMetadata liveMeta{};
+                if (list.resourceRegistry &&
+                    list.resourceRegistry->TryPeekByNativeMetadata(res.Get(), liveMeta)) {
+                    coherencyCache.UpdateDigestOrInsert(
+                        res.Get(), titleBaseAddr, fullBytes, checkBytes, scarlettDesc,
+                        true, curLo, curHi, uploaded, 0u, /*fromRegistry=*/true);
+                }
+            } else {
+                coherencyCache.UpdateDigestIfPresent(
+                    res.Get(), checkBytes, true, curLo, curHi, uploaded, 0u);
+            }
+        };
 
         const bool skipIfAllZero = !prevHasUploaded;
         const bool trackedOnList = list.textureStates.IsTracked(res.Get());
@@ -1482,16 +1400,7 @@ void SyncTranslatedTableUmaTextures(
             if (usedInlineRecord) {
                 outRecordedUpload = true;
             }
-            TranslatedUmaTextureDigestCache::Entry updated{};
-            updated.baseAddr = titleBaseAddr;
-            updated.checkBytes = checkBytes;
-            updated.width = nativeDesc.Width;
-            updated.height = nativeDesc.Height;
-            updated.format = nativeDesc.Format;
-            updated.digestLo = curLo;
-            updated.digestHi = curHi;
-            updated.hasUploaded = true;
-            digestCache.Store(res.Get(), updated);
+            recordDigest(true);
             if (TraceTranslatedGfxDrawsEnabled()) {
                 static std::atomic<UINT64> s_umaSyncUploads{0ull};
                 const UINT64 seq = s_umaSyncUploads.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
@@ -1511,16 +1420,7 @@ void SyncTranslatedTableUmaTextures(
                 }
             }
         } else if (uploadHr == S_FALSE) {
-            TranslatedUmaTextureDigestCache::Entry updated{};
-            updated.baseAddr = titleBaseAddr;
-            updated.checkBytes = checkBytes;
-            updated.width = nativeDesc.Width;
-            updated.height = nativeDesc.Height;
-            updated.format = nativeDesc.Format;
-            updated.digestLo = curLo;
-            updated.digestHi = curHi;
-            updated.hasUploaded = prevHasUploaded;
-            digestCache.Store(res.Get(), updated);
+            recordDigest(prevHasUploaded);
         }
     };
 
