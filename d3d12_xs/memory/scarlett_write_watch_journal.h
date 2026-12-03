@@ -115,6 +115,7 @@ private:
         // Shared lock for non-resetting clean probes; exclusive lock only on dirty reset.
         std::shared_mutex ask;
         mutable std::shared_mutex history;
+        // Last published global askingSeq_, not a count of dirty resets.
         std::atomic<uint64_t> dirtyEpoch{0ull};
         std::map<uintptr_t, SubPageEpochs> pages;
     };
@@ -226,6 +227,9 @@ public:
     // Disarms any armed PAGE_READONLY pages overlapping [titleOrCpuVa, titleOrCpuVa + sizeBytes)
     // (including Pool A / Pool B peer aliases) and restores PAGE_READWRITE.
     void DisarmRange(uint64_t titleOrCpuVa, uint64_t sizeBytes) noexcept;
+    // Lost external write ranges: invalidate all existing guard proofs and
+    // publish a wildcard in the existing fault ring, not a parallel cache.
+    void DisarmAll() noexcept;
 
     [[nodiscard]] uint64_t FaultCount() const noexcept;
 

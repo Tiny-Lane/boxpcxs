@@ -305,6 +305,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
     struct Arena {
         Microsoft::WRL::ComPtr<ID3D12Resource> gpuBuffer;
         uint8_t* cpuMirror = nullptr;
+        uint64_t mirrorReservedBytes = 0ull;
+        uint64_t mirrorCommittedBytes = 0ull;
         uint32_t copyIndex = 0u;
         D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON;
         ID3D12GraphicsCommandList* lastStateCmdList = nullptr;

@@ -175,7 +175,6 @@ bool ScarlettWriteWatchJournal::SampleStripe(uintptr_t start, uintptr_t end, boo
 
     std::unique_lock history(stripe.history);
     const uint64_t epoch = askingSeq_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    stripe.dirtyEpoch.fetch_add(1ull, std::memory_order_release);
     for (ULONG_PTR i = 0; i < count; ++i) {
         const auto page = reinterpret_cast<uintptr_t>(scratch[i]);
         const auto logicalPage = AlignDown(page, kPageBytes);
@@ -183,6 +182,9 @@ bool ScarlettWriteWatchJournal::SampleStripe(uintptr_t start, uintptr_t end, boo
             found->second[(page - logicalPage) / kSubPageBytes] = epoch;
         }
     }
+    // Publish the actual global history watermark only after the dirty records
+    // are installed. Per-stripe stamps remain monotonic for change detection.
+    stripe.dirtyEpoch.store(epoch, std::memory_order_release);
     return true;
 }
 
@@ -191,6 +193,12 @@ void ScarlettWriteWatchJournal::AppendDirtyRanges(uintptr_t start, uintptr_t end
     std::vector<DirtyRange>& ranges) {
     auto& stripe = stripes_[(start / kStripeBytes) % kStripeCount];
     std::shared_lock history(stripe.history);
+    // A different stripe can advance the global watermark. In that case an
+    // unchanged stripe need not traverse any historical pages. Keep the check
+    // under history lock so an in-flight reset cannot be missed.
+    if (stripe.dirtyEpoch.load(std::memory_order_relaxed) <= lastEpoch) {
+        return;
+    }
     auto it = stripe.pages.lower_bound(AlignDown(start, kPageBytes));
     for (; it != stripe.pages.end() && it->first < end; ++it) {
         const auto page = it->first;
@@ -1293,6 +1301,27 @@ void ScarlettReadOnlyPageGuard::DisarmRange(uint64_t titleOrCpuVa, uint64_t size
             break;
         }
         page += kPageBytes;
+    }
+}
+
+void ScarlettReadOnlyPageGuard::DisarmAll() noexcept {
+    // Rare overflow/reconnect path. Freeze arming in the same ascending lock
+    // order as TryArmPage; the VEH can still resolve writes lock-free.
+    for (auto& lock : armLocks_) {
+        AcquireSRWLockExclusive(&lock);
+    }
+    if (Slot* table = slots_.load(std::memory_order_acquire)) {
+        for (size_t i = 0u; i < kTotalSlots; ++i) {
+            Slot& slot = table[i];
+            if (RoState(slot.meta.load(std::memory_order_acquire)) == kRoStateArmed) {
+                DisarmSinglePageLocked(table, slot.pageAddr.load(std::memory_order_acquire), true);
+            }
+        }
+    }
+    // Also invalidate FaultLogRing range proofs that are not per-slot checks.
+    RecordFaultLogPage(0ull);
+    for (size_t i = kArmLockStripes; i != 0u; --i) {
+        ReleaseSRWLockExclusive(&armLocks_[i - 1u]);
     }
 }
 
