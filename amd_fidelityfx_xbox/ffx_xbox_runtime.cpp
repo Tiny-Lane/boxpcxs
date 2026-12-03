@@ -1391,9 +1391,10 @@ struct ShimUpscaleContext {
     std::mutex mutex;
     ComPtr<ID3D12Resource> uavScratch;
     D3D12_RESOURCE_DESC uavScratchDesc{};
-    uint32_t uavScratchW = 0u;
-    uint32_t uavScratchH = 0u;
-    DXGI_FORMAT uavScratchFmt = DXGI_FORMAT_UNKNOWN;
+    // The SDK requires the translated create chain to stay live until destroy.
+    ffxCreateContextDescUpscale pcCreateDesc{};
+    ffxCreateBackendDX12Desc pcBackendDesc{};
+    ffxOverrideVersion pcOverrideDesc{};
     bool hasDispatchedPcSdk = false;
     uint32_t lastDispatchedRenderW = 0u;
     uint32_t lastDispatchedRenderH = 0u;
@@ -1413,7 +1414,8 @@ struct ShimUpscaleContext {
 
     bool EnsureUavScratchLocked(uint32_t width, uint32_t height, DXGI_FORMAT fmt) noexcept
     {
-        if (uavScratch && uavScratchW == width && uavScratchH == height && uavScratchFmt == fmt) {
+        if (uavScratch && uavScratchDesc.Width == width &&
+            uavScratchDesc.Height == height && uavScratchDesc.Format == fmt) {
             return true;
         }
         if (!nativeDevice || width == 0u || height == 0u || fmt == DXGI_FORMAT_UNKNOWN) {
@@ -1441,9 +1443,6 @@ struct ShimUpscaleContext {
         }
         uavScratch = std::move(created);
         uavScratchDesc = rd;
-        uavScratchW = width;
-        uavScratchH = height;
-        uavScratchFmt = fmt;
         return true;
     }
 
@@ -1705,41 +1704,54 @@ ffxReturnCode_t ShimFfxCreateContext(
     void* rawDevicePtr = nullptr;
     bool sawBackendDesc = false;
     bool hasOverrideVersion = false;
+    bool hasXboxVersion = false;
     uint64_t overrideVersionId = 0u;
     uint32_t xboxUpscaleApiVersion = 0u;
+    auto failCreate = [](ffxReturnCode_t code, const char* stage) noexcept {
+        g_telemetry.createFail.fetch_add(1u, std::memory_order_relaxed);
+        RecordTelemetryError(code, stage);
+        MaybeFlushTelemetryFile(true);
+        return code;
+    };
 
     const ffxApiHeader* node = desc;
-    for (uint32_t steps = 0u; node != nullptr && steps < kMaxChainNodes; ++steps, node = node->pNext) {
+    uint32_t steps = 0;
+    for (; node && steps < kMaxChainNodes; ++steps, node = node->pNext) {
         switch (node->type) {
         case FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE:
+            if (srcUpscale) return failCreate(FFX_API_RETURN_ERROR_PARAMETER, "create_duplicate_upscale");
             srcUpscale = reinterpret_cast<const ffxCreateContextDescUpscale*>(node);
             break;
         case FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12:
         case kFfxApiCreateContextDescTypeBackendDx12Xbox: {
+            if (sawBackendDesc) return failCreate(FFX_API_RETURN_ERROR_PARAMETER, "create_duplicate_backend");
             const auto* backend = reinterpret_cast<const ffxCreateBackendDX12Desc*>(node);
             rawDevicePtr = backend->device;
             sawBackendDesc = true;
             break;
         }
         case FFX_API_DESC_TYPE_OVERRIDE_VERSION: {
+            if (hasOverrideVersion) return failCreate(FFX_API_RETURN_ERROR_PARAMETER, "create_duplicate_override");
             const auto* ov = reinterpret_cast<const ffxOverrideVersion*>(node);
             hasOverrideVersion = true;
             overrideVersionId = ov->versionId;
             break;
         }
         case kFfxApiCreateContextDescTypeUpscaleVersion: {
+            if (hasXboxVersion) return failCreate(FFX_API_RETURN_ERROR_PARAMETER, "create_duplicate_xbox_version");
             const auto* ver = reinterpret_cast<const FfxCreateContextDescUpscaleVersion*>(node);
             xboxUpscaleApiVersion = ver->version;
+            hasXboxVersion = true;
             g_telemetry.strippedXboxDescs.fetch_add(1u, std::memory_order_relaxed);
             break;
         }
         default:
-            g_telemetry.strippedXboxDescs.fetch_add(1u, std::memory_order_relaxed);
-            TracePrintf("[pc_compat][ffx_xbox] Stripping unknown create desc type=0x%llX\n",
-                        static_cast<unsigned long long>(node->type));
-            break;
+            return failCreate(FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE, "create_unknown_desc");
         }
     }
+    if (node) return failCreate(FFX_API_RETURN_ERROR_PARAMETER, "create_chain_limit");
+    if (memCb && (!memCb->alloc || !memCb->dealloc))
+        return failCreate(FFX_API_RETURN_ERROR_PARAMETER, "create_allocator");
 
     if (!srcUpscale) {
         g_telemetry.createFail.fetch_add(1u, std::memory_order_relaxed);
@@ -1813,12 +1825,12 @@ ffxReturnCode_t ShimFfxCreateContext(
         DeviceSupportsPcFsr3(nativeDevice.Get());
 
     if (canTryPcSdk) {
-        ffxCreateBackendDX12Desc pcBackend{};
+        auto& pcBackend = wrapper->pcBackendDesc;
         pcBackend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
         pcBackend.header.pNext = nullptr;
         pcBackend.device = nativeDevice.Get();
 
-        ffxOverrideVersion pcOverride{};
+        auto& pcOverride = wrapper->pcOverrideDesc;
         if (hasOverrideVersion &&
             IsValidPcProviderVersionId(wrapper->runtime, nativeDevice.Get(), overrideVersionId)) {
             pcOverride.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
@@ -1827,7 +1839,7 @@ ffxReturnCode_t ShimFfxCreateContext(
             pcBackend.header.pNext = &pcOverride.header;
         }
 
-        ffxCreateContextDescUpscale pcUpscale{};
+        auto& pcUpscale = wrapper->pcCreateDesc;
         pcUpscale.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
         pcUpscale.header.pNext = &pcBackend.header;
         pcUpscale.flags = wrapper->createFlags;
@@ -2271,9 +2283,8 @@ ffxReturnCode_t ShimFfxQueryImpl(
             q->gpuMemoryUsageUpscaler->aliasableUsageInBytes = 0u;
             return FFX_API_RETURN_OK;
         }
-        q->gpuMemoryUsageUpscaler->totalUsageInBytes = 0u;
-        q->gpuMemoryUsageUpscaler->aliasableUsageInBytes = 0u;
-        return FFX_API_RETURN_OK;
+        // The v1 descriptor has no dimensions or device without a context.
+        return FFX_API_RETURN_ERROR_PARAMETER;
     }
 
     case kFfxApiQueryDescTypeUpscaleGetGpuMemoryUsageV2: {
@@ -2289,10 +2300,9 @@ ffxReturnCode_t ShimFfxQueryImpl(
     }
 
     case kFfxApiQueryDescTypeUpscaleXboxExtendedA: {
-        auto* q = reinterpret_cast<FfxQueryDescUpscaleXboxExtendedA*>(desc);
-        q->value0 = 0u;
-        q->value1 = 0u;
-        return FFX_API_RETURN_OK;
+        // The Xbox extension layout is known, but its result semantics have
+        // no verified PC provider mapping. Leave caller outputs untouched.
+        return FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE;
     }
 
     default:

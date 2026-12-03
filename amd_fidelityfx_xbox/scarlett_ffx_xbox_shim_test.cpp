@@ -1466,6 +1466,42 @@ void RunDynamicResFallbackAndConcurrencyTest(const LoadedShim& shim, D3D12Harnes
                 minChannel, maxChannel);
 }
 
+void RunDescriptorValidationTest(const LoadedShim& shim)
+{
+    std::printf("[TEST 8] Reject invalid descriptor chains and unimplemented queries...\n");
+    ffxContext context = nullptr;
+    ffxCreateContextDescUpscale create{};
+    create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+    ffxApiHeader unknown{};
+    unknown.type = 0x7fff1234u;
+    create.header.pNext = &unknown;
+    CHECK(shim.CreateContext(&context, &create.header, nullptr) == FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE);
+    CHECK(context == nullptr);
+    create.header.pNext = &create.header;
+    CHECK(shim.CreateContext(&context, &create.header, nullptr) == FFX_API_RETURN_ERROR_PARAMETER);
+    CHECK(context == nullptr);
+    ffxCreateBackendDX12Desc backendA{}, backendB{};
+    backendA.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+    backendB.header.type = pc_compat::ffx_xbox::kFfxApiCreateContextDescTypeBackendDx12Xbox;
+    create.header.pNext = &backendA.header;
+    backendA.header.pNext = &backendB.header;
+    CHECK(shim.CreateContext(&context, &create.header, nullptr) == FFX_API_RETURN_ERROR_PARAMETER);
+    CHECK(context == nullptr);
+
+    pc_compat::ffx_xbox::FfxQueryDescUpscaleXboxExtendedA extension{};
+    extension.header.type = pc_compat::ffx_xbox::kFfxApiQueryDescTypeUpscaleXboxExtendedA;
+    extension.value0 = 123;
+    extension.value1 = 456;
+    CHECK(shim.Query(nullptr, &extension.header) == FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE);
+    CHECK(extension.value0 == 123 && extension.value1 == 456);
+
+    FfxApiEffectMemoryUsage usage{};
+    ffxQueryDescUpscaleGetGPUMemoryUsage mem{};
+    mem.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE;
+    mem.gpuMemoryUsageUpscaler = &usage;
+    CHECK(shim.Query(nullptr, &mem.header) == FFX_API_RETURN_ERROR_PARAMETER);
+}
+
 } // namespace
 
 int main()
@@ -1577,6 +1613,9 @@ int main()
     if (hasWarp) {
         RunDynamicResFallbackAndConcurrencyTest(loaderShim, warpGpu);
     }
+
+    RunDescriptorValidationTest(loaderShim);
+    RunDescriptorValidationTest(upscalerShim);
 
     // Unload shims explicitly to exercise DLL_PROCESS_DETACH flush, then clean up temp dir
     if (upscalerShim.mod) {
