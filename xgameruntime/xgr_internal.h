@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 
 namespace xgr {
 
@@ -83,6 +84,23 @@ bool EnsureReal() noexcept;
 QueryApiFn GetRealQueryApi() noexcept;
 
 // Async completion and shared COM stub vtable builders (xgr_async.cpp).
+// Shared typed operation contract (Agent01/02): native Begin owns a unique
+// context, identity must match the Result call. Work is invoked only after
+// Begin succeeds. Cleanup destroys unclaimed payload/handles; GetResult
+// transfers ownership only on successful packing. No secondary block cache.
+struct LocalAsyncOperation
+{
+    virtual ~LocalAsyncOperation() = default;
+    virtual HRESULT Run(std::size_t& resultSize) = 0;
+    virtual HRESULT GetResult(void* buffer, std::size_t bufferSize) = 0;
+};
+HRESULT StartLocalAsyncOperation(XAsyncBlockLayout* async, const void* identity,
+                                 const char* identityName,
+                                 std::unique_ptr<LocalAsyncOperation> operation,
+                                 bool scheduleWork = true) noexcept;
+HRESULT GetLocalAsyncResult(XAsyncBlockLayout* async, const void* identity,
+                            std::size_t bufferSize, void* buffer,
+                            std::size_t* bufferUsed = nullptr) noexcept;
 HRESULT ScheduleAsyncCompletion(XAsyncBlockLayout* async, HRESULT resultHr = S_OK,
                                 std::size_t resultSize = 0) noexcept;
 void** AllocateTracedVtable() noexcept;

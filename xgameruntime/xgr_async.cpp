@@ -2,6 +2,8 @@
 #include "../common/runtime_context.h"
 
 #include <utility>
+#include <atomic>
+#include <new>
 #include <XAsyncProvider.h>
 #include <wrl/client.h>
 
@@ -167,7 +169,169 @@ HRESULT GetRealAsyncApi(Microsoft::WRL::ComPtr<IUnknown>& api) noexcept
     return S_OK;
 }
 
+// Native IAsyncImpl1 ABI verified against the 261000 xgameruntime.lib
+// XAsyncBegin/XAsyncSchedule/XAsyncComplete/XAsyncGetResult wrappers.
+using BeginFn = HRESULT(WINAPI*)(IUnknown*, XAsyncBlock*, void*, const void*,
+                                  const char*, XAsyncProvider*);
+using ScheduleFn = HRESULT(WINAPI*)(IUnknown*, XAsyncBlock*, std::uint32_t);
+using CompleteFn = void(WINAPI*)(IUnknown*, XAsyncBlock*, HRESULT, std::size_t);
+using GetResultFn = HRESULT(WINAPI*)(IUnknown*, XAsyncBlock*, const void*,
+                                      std::size_t, void*, std::size_t*);
+
+template <typename Fn>
+Fn AsyncSlot(IUnknown* api, std::size_t offset) noexcept
+{
+    return reinterpret_cast<Fn>((*reinterpret_cast<void***>(api))[offset / sizeof(void*)]);
+}
+
+// Limit only live native contexts, not historical async block addresses.
+// Completed status-only and failed/canceled operations have no result payload
+// to keep alive; native Cleanup returns their capacity automatically.
+constexpr unsigned kMaxLocalAsyncContexts = 4096;
+std::atomic<unsigned> g_liveLocalAsyncContexts{0};
+
+enum class LocalAsyncPhase : unsigned { Pending, Running, Finished };
+
+struct NativeLocalAsyncContext
+{
+    Microsoft::WRL::ComPtr<IUnknown> api;
+    std::unique_ptr<LocalAsyncOperation> operation;
+    // Caller reference + native provider reference. Keep the caller alive
+    // through Begin/Schedule, even if Cleanup is invoked synchronously.
+    std::atomic<unsigned> refs{2};
+    std::atomic<bool> providerReleased{false};
+    std::atomic<LocalAsyncPhase> phase{LocalAsyncPhase::Pending};
+
+    NativeLocalAsyncContext(Microsoft::WRL::ComPtr<IUnknown>&& nativeApi,
+                            std::unique_ptr<LocalAsyncOperation>&& work) noexcept
+        : api(std::move(nativeApi)), operation(std::move(work)) {}
+    ~NativeLocalAsyncContext() { g_liveLocalAsyncContexts.fetch_sub(1); }
+
+    void AddRef() noexcept { refs.fetch_add(1, std::memory_order_relaxed); }
+    void Release() noexcept
+    {
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
+    }
+    void ReleaseProvider() noexcept
+    {
+        if (!providerReleased.exchange(true, std::memory_order_acq_rel)) Release();
+    }
+    void Complete(XAsyncBlock* block, HRESULT hr, std::size_t bytes) noexcept
+    {
+        AsyncSlot<CompleteFn>(api.Get(), 0x50)(api.Get(), block, hr, SUCCEEDED(hr) ? bytes : 0);
+    }
+    void FailPending(XAsyncBlock* block, HRESULT hr) noexcept
+    {
+        auto expected = LocalAsyncPhase::Pending;
+        if (phase.compare_exchange_strong(expected, LocalAsyncPhase::Finished))
+            Complete(block, hr, 0);
+    }
+    void Run(XAsyncBlock* block) noexcept
+    {
+        auto expected = LocalAsyncPhase::Pending;
+        if (!phase.compare_exchange_strong(expected, LocalAsyncPhase::Running)) return;
+        std::size_t bytes = 0;
+        HRESULT hr = E_FAIL;
+        try {
+            hr = operation->Run(bytes);
+        } catch (const std::bad_alloc&) {
+            hr = E_OUTOFMEMORY;
+        } catch (...) {
+            hr = E_FAIL;
+        }
+        // Cancellation before this work starts is guaranteed to be side-effect
+        // free. Once a filesystem transaction starts it is not interruptible.
+        phase.store(LocalAsyncPhase::Finished, std::memory_order_release);
+        Complete(block, hr, bytes);
+    }
+};
+
+HRESULT CALLBACK TypedLocalProvider(XAsyncOp op, const XAsyncProviderData* data) noexcept
+{
+    auto* ctx = static_cast<NativeLocalAsyncContext*>(data->context);
+    ctx->AddRef();
+    struct RefGuard {
+        NativeLocalAsyncContext* context;
+        ~RefGuard() { context->Release(); }
+    } guard{ctx};
+    switch (op) {
+    case XAsyncOp::Begin:
+        return S_OK;
+    case XAsyncOp::DoWork:
+        ctx->Run(data->async);
+        return E_PENDING; // Completion was explicitly published above.
+    case XAsyncOp::Cancel:
+        ctx->FailPending(data->async, E_ABORT);
+        return S_OK;
+    case XAsyncOp::GetResult:
+        try {
+            return ctx->operation->GetResult(data->buffer, data->bufferSize);
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        } catch (...) {
+            return E_FAIL;
+        }
+    case XAsyncOp::Cleanup:
+        ctx->ReleaseProvider();
+        return S_OK;
+    }
+    return E_INVALIDARG;
+}
+
 } // namespace
+
+HRESULT StartLocalAsyncOperation(XAsyncBlockLayout* async, const void* identity,
+                                 const char* identityName,
+                                 std::unique_ptr<LocalAsyncOperation> operation,
+                                 bool scheduleWork) noexcept
+{
+    if (!async || !identity || !operation) return E_INVALIDARG;
+    Microsoft::WRL::ComPtr<IUnknown> api;
+    const HRESULT queryHr = GetRealAsyncApi(api);
+    if (FAILED(queryHr)) return queryHr;
+    unsigned live = g_liveLocalAsyncContexts.load(std::memory_order_relaxed);
+    do {
+        if (live >= kMaxLocalAsyncContexts) return E_OUTOFMEMORY;
+    } while (!g_liveLocalAsyncContexts.compare_exchange_weak(live, live + 1));
+    auto* context = new (std::nothrow) NativeLocalAsyncContext(std::move(api), std::move(operation));
+    if (!context) {
+        g_liveLocalAsyncContexts.fetch_sub(1);
+        return E_OUTOFMEMORY;
+    }
+    auto* native = context->api.Get();
+    auto* block = reinterpret_cast<XAsyncBlock*>(async);
+    const HRESULT hr = AsyncSlot<BeginFn>(native, 0x38)(native, block, context,
+        identity, identityName, &TypedLocalProvider);
+    if (FAILED(hr)) {
+        // A native Begin failure may already have delivered Cleanup.
+        context->ReleaseProvider();
+        context->Release();
+        return hr;
+    }
+    if (scheduleWork) {
+        if (context->phase.load() == LocalAsyncPhase::Pending) {
+            const HRESULT scheduleHr = AsyncSlot<ScheduleFn>(native, 0x48)(native, block, 0);
+            if (FAILED(scheduleHr)) context->FailPending(block, scheduleHr);
+        }
+    } else {
+        context->Run(block);
+    }
+    context->Release();
+    return S_OK;
+}
+
+HRESULT GetLocalAsyncResult(XAsyncBlockLayout* async, const void* identity,
+                            std::size_t bufferSize, void* buffer,
+                            std::size_t* bufferUsed) noexcept
+{
+    if (bufferUsed) *bufferUsed = 0;
+    if (!async || !identity || (bufferSize != 0 && !buffer)) return E_INVALIDARG;
+    Microsoft::WRL::ComPtr<IUnknown> api;
+    const HRESULT hr = GetRealAsyncApi(api);
+    if (FAILED(hr)) return hr;
+    return AsyncSlot<GetResultFn>(api.Get(), 0x58)(api.Get(),
+        reinterpret_cast<XAsyncBlock*>(async), identity, bufferSize, buffer, bufferUsed);
+}
 
 HRESULT ScheduleAsyncCompletion(XAsyncBlockLayout* async, HRESULT resultHr,
                                 std::size_t resultSize) noexcept
