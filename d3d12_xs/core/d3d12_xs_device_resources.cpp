@@ -2995,16 +2995,22 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         native.Width <= (512ull * 1024ull * 1024ull) &&
         pc_compat::QueryScarlettInPlaceHeapMode() != pc_compat::ScarlettInPlaceHeapMode::Disabled &&
         pc_compat::SupportsInPlaceZeroCopyHeap(self->desktop.Get(), isReadbackHeap)) {
-        const auto uploadDecision = pc_compat::SelectDynamicBufferUploadPath(
-            self->desktop.Get(),
-            native.Width,
-            /*hasExistingCpuBacking=*/true,
-            /*cpuReadbackNeeded=*/isReadbackHeap,
-            /*isLongLivedPool=*/(native.Width >= 256ull * 1024ull),
-            self->vramBudget.get());
+        pc_compat::ScarlettResourcePlacementRequest request{};
+        request.dimension = native.Dimension;
+        request.flags = desc->Flags;
+        request.byteSize = native.Width;
+        request.hasTitleAddress = true;
+        request.cpuWriteFrequent = true;
+        request.cpuReadback = isReadbackHeap;
+        request.isLongLivedPool = native.Width >= 256ull * 1024ull;
+        request.uploadPathOnly = true;
+        request.xmem = pc_compat::QueryScarlettXMemRegionMetadata(
+            reinterpret_cast<UINT64>(titleAddress), native.Width);
+        const auto placement = pc_compat::EvaluateScarlettResourcePlacement(
+            self->desktop.Get(), request, self->vramBudget.get(), 8ull * 1024ull * 1024ull,
+            pc_compat::StaticGraphicsInPlaceEnabled());
         const bool policyWantsInPlace =
-            (uploadDecision.path == pc_compat::ScarlettUploadPath::InPlaceZeroCopyHeap) ||
-            (pc_compat::QueryScarlettInPlaceHeapMode() == pc_compat::ScarlettInPlaceHeapMode::ForceOn);
+            placement.strategy == pc_compat::ScarlettBackingStrategy::InPlaceZeroCopyL0;
         auto isEligiblePrivateCommitted64KBuffer =
             [](const void* addr, UINT64 byteSize, bool forbidWriteCombine) noexcept -> bool {
                 const auto start = reinterpret_cast<std::uintptr_t>(addr);
@@ -3014,6 +3020,7 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                     return false;
                 }
                 const std::uintptr_t end = start + static_cast<SIZE_T>(byteSize);
+                const void* allocationBase = nullptr;
                 for (std::uintptr_t cursor = start; cursor < end;) {
                     MEMORY_BASIC_INFORMATION mbi{};
                     if (!VirtualQuery(reinterpret_cast<const void*>(cursor), &mbi, sizeof(mbi))) {
@@ -3022,6 +3029,8 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                     if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE) {
                         return false;
                     }
+                    if (!allocationBase) allocationBase = mbi.AllocationBase;
+                    if (mbi.AllocationBase != allocationBase) return false;
                     if ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
                         return false;
                     }
@@ -3047,9 +3056,12 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                 return true;
             };
         const bool privateCommitted = policyWantsInPlace &&
+            placement.inPlaceKind == pc_compat::ScarlettInPlaceBackingKind::PrivateAddress &&
             isEligiblePrivateCommitted64KBuffer(titleAddress, native.Width, isReadbackHeap);
         const UINT64 titleVa = reinterpret_cast<UINT64>(titleAddress);
-        const bool staticGraphicsCandidate = policyWantsInPlace && !privateCommitted &&
+        const bool staticGraphicsCandidate = policyWantsInPlace &&
+            placement.inPlaceKind == pc_compat::ScarlettInPlaceBackingKind::StaticGraphicsSection &&
+            request.xmem.mappingCategory == pc_compat::ScarlettPhysicalMappingCategory::StaticGraphicsSection &&
             pc_compat::StaticGraphicsInPlaceEnabled() && isCpuUploadHeap &&
             !(native.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
             titleVa < (1ull << 32) && native.Width <= (1ull << 32) - titleVa;
