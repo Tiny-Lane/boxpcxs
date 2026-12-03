@@ -621,7 +621,7 @@ bool TryRecordTranslatedComputeOptimized(
             if (prep) {
                 const UINT paramLimit = static_cast<UINT>((std::min)(
                     activeRoot->params.size(),
-                    static_cast<size_t>(pc_compat::scarlett_compute::ComputeCommandRecording::kMaxRootTables)));
+                    static_cast<size_t>(pc_compat::scarlett_compute::ComputeCommandRecording::kMaxTitleRootParams)));
                 for (UINT slot = 0u; slot < paramLimit; ++slot) {
                     const auto staged = self->computeRecording.GetStagedRootDescriptor(slot);
                     if (staged.bound && staged.titleVa != 0ull &&
@@ -635,7 +635,7 @@ bool TryRecordTranslatedComputeOptimized(
             } else {
                 const UINT paramLimit = static_cast<UINT>((std::min)(
                     activeRoot->params.size(),
-                    static_cast<size_t>(pc_compat::scarlett_compute::ComputeCommandRecording::kMaxRootTables)));
+                    static_cast<size_t>(pc_compat::scarlett_compute::ComputeCommandRecording::kMaxTitleRootParams)));
                 for (UINT slot = 0u; slot < paramLimit; ++slot) {
                     const auto staged = self->computeRecording.GetStagedRootDescriptor(slot);
                     if (staged.bound && staged.titleVa != 0ull &&
@@ -1410,8 +1410,7 @@ bool TryRecordTranslatedComputeOptimized(
     bool hasUmaPoolRoots = false;
     for (size_t i = 0u; i < plan.rootDescriptors.size(); ++i) {
         const auto& rd = plan.rootDescriptors[i];
-        if (rd.titleSlot >= pc_compat::translated_shader_cache::kMinSyntheticRootSlot ||
-            rd.titleSlot >= kMaxRootDescs) {
+        if (rd.titleSlot >= pc_compat::scarlett_compute::ComputeCommandRecording::kMaxTitleRootParams) {
             self->dynamicTableLeases.resize(leasesBefore);
             translatedCounters.skipRootDesc.fetch_add(1ull, std::memory_order_relaxed);
             return rejectDispatch("translated-unsupported-root-slot", &counters.skippedExtendedDisabled,
@@ -2318,6 +2317,11 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootDescriptorTableX(
                             streamHr, rootParameterIndex, baseDescriptor);
         return;
     }
+    if (rootParameterIndex >= pc_compat::scarlett_compute::ComputeCommandRecording::kMaxTitleRootParams) {
+        self->RecordFailure("SetComputeRootDescriptorTableX", 0x118, _ReturnAddress(),
+                            E_INVALIDARG, rootParameterIndex, baseDescriptor);
+        return;
+    }
     self->computeRecording.StageDescriptorTable(rootParameterIndex, baseDescriptor);
     const bool traceEnabled = pc_compat::TraceEnabled();
     if (traceEnabled) {
@@ -2370,7 +2374,13 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRoot32BitConstantX(
                             streamHr, rootParameterIndex, srcData, destOffsetIn32BitValues);
         return;
     }
-    self->computeRecording.StageRoot32BitConstant(rootParameterIndex, srcData, destOffsetIn32BitValues);
+    const HRESULT stageHr = self->computeRecording.StageRoot32BitConstant(
+        rootParameterIndex, srcData, destOffsetIn32BitValues);
+    if (FAILED(stageHr)) {
+        self->RecordFailure("SetComputeRoot32BitConstantX", 0x128, _ReturnAddress(),
+                            stageHr, rootParameterIndex, srcData, destOffsetIn32BitValues);
+        return;
+    }
     const bool traceEnabled = pc_compat::TraceEnabled();
     if (traceEnabled) {
         const UINT32 val = srcData;
@@ -2429,10 +2439,15 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRoot32BitConstantsX(
             return;
         }
     }
-    self->computeRecording.StageRoot32BitConstants(
+    const HRESULT stageHr = self->computeRecording.StageRoot32BitConstants(
         rootParameterIndex,
         std::span<const UINT32>(values, num32BitValues),
         destOffsetIn32BitValues);
+    if (FAILED(stageHr)) {
+        self->RecordFailure("SetComputeRoot32BitConstantsX", 0x138, _ReturnAddress(),
+                            stageHr, rootParameterIndex, num32BitValues, destOffsetIn32BitValues);
+        return;
+    }
     const bool traceEnabled = pc_compat::TraceEnabled();
     if (traceEnabled) {
         StageComputeProbeC32(self, rootParameterIndex, values, num32BitValues, destOffsetIn32BitValues);
@@ -2475,6 +2490,10 @@ void SetComputeRootView(
     const HRESULT streamHr = pipeline_binding::detail::ValidateVtableRecording(list->stream);
     if (FAILED(streamHr)) {
         list->RecordFailure(operation, Slot, caller, streamHr, rootParameterIndex, bufferLocation);
+        return;
+    }
+    if (rootParameterIndex >= pc_compat::scarlett_compute::ComputeCommandRecording::kMaxTitleRootParams) {
+        list->RecordFailure(operation, Slot, caller, E_INVALIDARG, rootParameterIndex, bufferLocation);
         return;
     }
     (list->computeRecording.*Stage)(rootParameterIndex, bufferLocation);

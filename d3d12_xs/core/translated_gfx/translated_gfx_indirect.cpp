@@ -459,6 +459,13 @@ try
     UINT descCount = 0u;
     for (UINT ci = 0u; ci < sigMeta.constantArgCount; ++ci) {
         const auto& c = sigMeta.constantArgs[ci];
+        using Constants = pc_compat::scarlett_compute::StagedRootConstants;
+        if (c.rootParameterIndex >= Constants::kMaxParams ||
+            c.destOffsetIn32BitValues > Constants::kMaxDwordsPerParam ||
+            c.num32BitValuesToSet == 0u ||
+            c.num32BitValuesToSet > Constants::kMaxDwordsPerParam - c.destOffsetIn32BitValues) {
+            return false;
+        }
         for (UINT d = 0u; d < c.num32BitValuesToSet; ++d) {
             const UINT titleSlot = c.rootParameterIndex;
             const UINT titleDword = c.destOffsetIn32BitValues + d;

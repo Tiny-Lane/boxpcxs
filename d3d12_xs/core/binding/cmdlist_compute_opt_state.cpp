@@ -2312,7 +2312,7 @@ void BuildPreResolvedComputeBinding(
     if (plan.memory.Required()) {
         const UINT paramLimit = static_cast<UINT>((std::min)(
             activeRoot.params.size(),
-            static_cast<size_t>(pc_compat::scarlett_compute::ComputeCommandRecording::kMaxRootTables)));
+            static_cast<size_t>(pc_compat::scarlett_compute::ComputeCommandRecording::kMaxTitleRootParams)));
         for (UINT slot = 0u; slot < paramLimit; ++slot) {
             if (activeRoot.params[slot].type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
                 out.memBuilderUavRootSlots.push_back(static_cast<uint8_t>(slot));
