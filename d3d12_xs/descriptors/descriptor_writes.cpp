@@ -328,7 +328,8 @@ HRESULT ScarlettDescriptorBridge::RecordLazyUnorderedAccessView(ScarlettResource
 HRESULT ScarlettDescriptorBridge::WriteConstantBufferViewImpl(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
     D3D12_CPU_DESCRIPTOR_HANDLE dest,
     UINT64 cbvTitleAddr,
-    UINT cbvTitleSize)
+    UINT cbvTitleSize,
+    CbvSnapshotPtr snapshot)
 {
     BridgeSharedLockGuard lock(*this);
     const Span span = FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
@@ -341,8 +342,23 @@ HRESULT ScarlettDescriptorBridge::WriteConstantBufferViewImpl(const D3D12_CONSTA
     std::unique_lock<std::recursive_mutex> viewLock;
     if (span.heap->viewStripes_) {
         viewLock = std::unique_lock(span.heap->ViewStripe(span.index).mutex);
-        (void)ResetNativeViewLocked(*span.heap, span.index);
+        if (snapshot) {
+            try {
+                auto view = std::make_shared<NativeView>();
+                view->cbvSnapshot = std::move(snapshot);
+                const uint64_t key = view->cbvSnapshot->desc.BufferLocation;
+                view->key = key;
+                (void)StoreNativeViewLocked(*span.heap, span.index, std::move(view));
+                span.heap->slotQuickKeys_[span.index].store(key, std::memory_order_release);
+            } catch (const std::bad_alloc&) {
+                return E_OUTOFMEMORY;
+            }
+        } else {
+            (void)ResetNativeViewLocked(*span.heap, span.index);
+        }
         span.heap->SetEncodedStride(span.index, 0u);
+    } else if (snapshot) {
+        return E_UNEXPECTED;
     }
     ClearPendingRawSlot(*span.heap, span.index);
     span.heap->ClearSlotViewMetadata(span.index);

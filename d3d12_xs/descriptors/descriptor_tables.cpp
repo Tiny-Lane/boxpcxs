@@ -356,6 +356,35 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         if (matchedHeap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && directSyncCount > 0u) {
             MaterializeRange(*matchedHeap, index, directSyncCount);
         }
+        // Wide and non-mirrored direct tables can also reference staged CBVs.
+        // Retain their snapshots even if no pre-restage step was required.
+        if (matchedHeap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+            try {
+                for (UINT k = 0; k < (std::min)(directSyncCount, kNativeViewStripeCount); ++k) {
+                    auto& stripe = matchedHeap->ViewStripe(index + k);
+                    if (!stripe.cbvSnapshotCount.load(std::memory_order_acquire)) continue;
+                    std::lock_guard guard(stripe.mutex);
+                    for (const auto& [slot, view] : stripe.views) {
+                        if (slot < index || slot - index >= directSyncCount || !view || !view->cbvSnapshot) continue;
+                        if (!outLease) return recordResolveFailure("direct_cbv_no_owner", E_INVALIDARG);
+                        if (!directPins) {
+                            directPins.Attach(new (std::nothrow) DynamicTableLease());
+                            if (!directPins) return recordResolveFailure("direct_cbv_lease_oom", E_OUTOFMEMORY);
+                        }
+                        auto& weakPin = stripe.directCbvPins[slot];
+                        auto pin = weakPin.lock();
+                        if (!pin) {
+                            pin = std::make_shared<const uint8_t>(uint8_t{0});
+                            weakPin = pin;
+                        }
+                        directPins->directCbvPins_.push_back(std::move(pin));
+                        directPins->cbvSnapshots_.push_back(view->cbvSnapshot);
+                    }
+                }
+            } catch (const std::bad_alloc&) {
+                return recordResolveFailure("direct_cbv_pin_oom", E_OUTOFMEMORY);
+            }
+        }
         if (directPins) {
             directPins->visible_ = matchedHeap->visible_;
             directPins->base_ = index;
@@ -433,6 +462,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         bool valid = false;
         uint64_t sig = 0ull;
         uint64_t baseSig = 0ull;
+        CbvSnapshotPtr snapshot;
     };
 
     const auto findPreRestagedCbv = [](const PreRestagedCbvSlot* arr, UINT count,
@@ -464,13 +494,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     const auto tryPrepareDirectCbvs = [&](const CpuMirrorToken* toks, UINT count, UINT baseRelIdx,
                                           PreRestagedCbvSlot* outBuf, UINT maxBuf,
                                           UINT& ioCount) noexcept -> bool {
-        CbvRestageFn fn = nullptr;
-        void* ctx = nullptr;
-        if (cbvRestageFn_.load(std::memory_order_acquire) != nullptr) {
-            std::shared_lock cbvLock(cbvRestageLock_);
-            fn = cbvRestageFn_.load(std::memory_order_relaxed);
-            ctx = cbvRestageCtx_;
-        }
         std::atomic<uint64_t>* const directSigs = matchedHeap->EnsureLastSyncedTokenSigs();
         const UINT directSigCount = directSigs ? matchedHeap->lastSyncedTokenSigCount_ : 0u;
         for (UINT i = 0u; i < count; ++i) {
@@ -484,7 +507,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             if (gen == 0u || gen != CbvTokenCheck(tok)) {
                 return false;
             }
-            if (!fn || tok.cbv.titleSize == 0u) {
+            if (tok.cbv.titleSize == 0u) {
                 const D3D12_CONSTANT_BUFFER_VIEW_DESC fixedDesc{tok.cbv.gpuVa, tok.cbv.alignedSize};
                 if (!IsValidCbvDesc(fixedDesc)) {
                     return false;
@@ -506,17 +529,18 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             // Obtain the current upload address from the staging allocator.
             // Descriptor-side byte counts cannot prove that a ring slice is live.
             D3D12_CONSTANT_BUFFER_VIEW_DESC refreshed{};
+            CbvSnapshotPtr snapshot;
             const bool ok =
-                SUCCEEDED(fn(ctx, tok.cbv.titleAddr, tok.cbv.titleSize, refreshed)) &&
-                IsValidCbvDesc(refreshed);
+                SUCCEEDED(RestageCbv(tok.cbv.titleAddr, tok.cbv.titleSize, refreshed, snapshot)) &&
+                snapshot && IsValidCbvDesc(refreshed);
             if (!ok) {
-                outBuf[ioCount++] = PreRestagedCbvSlot{baseRelIdx + i, refreshed, false, 0ull, baseSig};
+                outBuf[ioCount++] = PreRestagedCbvSlot{baseRelIdx + i, refreshed, false, 0ull, baseSig, {}};
                 return false;
             }
             const uint64_t fullCbvSig = ComputeCbvStateSig(tok, refreshed);
             if (!inDirectRange) {
                 outBuf[ioCount++] = PreRestagedCbvSlot{
-                    baseRelIdx + i, refreshed, true, fullCbvSig, baseSig};
+                    baseRelIdx + i, refreshed, true, fullCbvSig, baseSig, snapshot};
                 return false;
             }
             bool directSafe = isDirectCbvUpdateSafe(prevSig, slotNative, slotBound, baseSig, fullCbvSig);
@@ -526,7 +550,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 directSafe = isDirectCbvUpdateSafe(prevSig, slotNative, slotBound, baseSig, fullCbvSig);
             }
             outBuf[ioCount++] = PreRestagedCbvSlot{
-                baseRelIdx + i, refreshed, true, fullCbvSig, baseSig};
+                baseRelIdx + i, refreshed, true, fullCbvSig, baseSig, snapshot};
             if (directSafe) {
                 continue;
             }
@@ -583,6 +607,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     weakPin = pin;
                 }
                 directPins->directCbvPins_.push_back(std::move(pin));
+                directPins->cbvSnapshots_.push_back(preCbv.snapshot);
                 if (stripe.directCbvPins.size() > 1024u) {
                     for (auto it = stripe.directCbvPins.begin(); it != stripe.directCbvPins.end();) {
                         if (it->second.expired()) {
@@ -596,7 +621,20 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 return DirectCbvSyncStatus::Conflict;
             }
             if (curSig == sig && curNative) {
-                return DirectCbvSyncStatus::Unchanged;
+                const auto it = stripe.views.find(slot);
+                if (it != stripe.views.end() && it->second &&
+                    it->second->cbvSnapshot == preCbv.snapshot) {
+                    return DirectCbvSyncStatus::Unchanged;
+                }
+            }
+            try {
+                auto view = std::make_shared<NativeView>();
+                view->cbvSnapshot = preCbv.snapshot;
+                view->key = cbvDesc.BufferLocation;
+                displacedView = StoreNativeViewLocked(*matchedHeap, slot, std::move(view));
+                matchedHeap->slotQuickKeys_[slot].store(cbvDesc.BufferLocation, std::memory_order_release);
+            } catch (const std::bad_alloc&) {
+                return DirectCbvSyncStatus::Conflict;
             }
             const D3D12_CPU_DESCRIPTOR_HANDLE dstStaging = matchedHeap->CpuAt(slot);
             const D3D12_CPU_DESCRIPTOR_HANDLE dstVis{static_cast<SIZE_T>(matchedHeap->cpuRanges_[2].At(slot))};
@@ -618,7 +656,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 std::unique_lock heapLock(matchedHeap->heapMutex_);
                 matchedHeap->EraseUavShadowAndRefreshMetaLocked(slot);
             }
-            displacedView = ResetNativeViewLocked(*matchedHeap, slot);
             matchedHeap->SetEncodedStride(slot, 0u);
             matchedHeap->initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
             matchedHeap->StoreLastSyncedTokenSig(slot, sig);
@@ -920,6 +957,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 const UINT64 tSync0 = s_udProfEnabled ? udQpcNow() : 0ull;
                                 ++popSyncCalls;
                                 ++popSyncCbvCalls;
+                                lease->cbvSnapshots_.push_back(preCbv->snapshot);
                                 device_->CreateConstantBufferView(&preCbv->desc, dstVis);
                                 if (matchedHeap->HasRawTwinSlot(dynBase + relIdx)) {
                                     WriteRawTwinCbvToHandles(
@@ -943,6 +981,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 ComPtr<ID3D12Resource> retainedRes;
                                 ComPtr<ID3D12Resource> retainedCounter;
                                 ComPtr<ID3D12Resource> extraRawShadowRes;
+                                CbvSnapshotPtr cbvSnapshot;
                                 uint32_t encodedStride = 0u;
                                 UavShadowEntry shadowEntry{};
                                 const Heap* rawTwinHeap =
@@ -955,7 +994,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         retainedRes, retainedCounter, encodedStride, &shadowEntry,
                                         nullptr, isHalfSlot,
                                         rawTwinHeap, dstRawVis, D3D12_CPU_DESCRIPTOR_HANDLE{},
-                                        &extraRawShadowRes);
+                                        &extraRawShadowRes, &cbvSnapshot);
                                 if (s_udProfEnabled) {
                                     const UINT64 dt = udQpcNow() - tSync0;
                                     popSyncTicks += dt;
@@ -966,6 +1005,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     }
                                 }
                                 if (matOk) {
+                                    if (cbvSnapshot) lease->cbvSnapshots_.push_back(std::move(cbvSnapshot));
                                     if (retainedRes) {
                                         lease->resources_.push_back(std::move(retainedRes));
                                     } else if (tokenCanRematerialize) {
@@ -1180,9 +1220,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             localPreCbvCount = (std::min)(preCbvCount, static_cast<UINT>(localPreCbvs.size()));
             std::copy_n(preCbvs, localPreCbvCount, localPreCbvs.data());
         }
-        CbvRestageFn cbvFn = nullptr;
-        void* cbvCtx = nullptr;
-        bool cbvFnLoaded = false;
         std::atomic<uint64_t>* const directSigs = matchedHeap->EnsureLastSyncedTokenSigs();
         const UINT directSigCount = directSigs ? matchedHeap->lastSyncedTokenSigCount_ : 0u;
         bool hasNonTokenSlot = false;
@@ -1246,16 +1283,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         shareable = false;
                         break;
                     }
-                    if (!cbvFnLoaded) {
-                        cbvFnLoaded = true;
-                        if (cbvRestageFn_.load(std::memory_order_acquire) != nullptr) {
-                            std::shared_lock cbvLock(cbvRestageLock_);
-                            cbvFn = cbvRestageFn_.load(std::memory_order_relaxed);
-                            cbvCtx = cbvRestageCtx_;
-                        }
-                    }
                     D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc{};
-                    if (cbvFn && token.cbv.titleSize != 0u) {
+                    if (token.cbv.titleSize != 0u) {
                         const uint64_t baseSig = ComputeCpuMirrorTokenSig(token);
                         const PreRestagedCbvSlot* pre = findPreRestagedCbv(
                             localPreCbvs.data(), localPreCbvCount, i);
@@ -1267,12 +1296,13 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             }
                             cbvDesc = pre->desc;
                         } else if (localPreCbvCount < localPreCbvs.size()) {
+                            CbvSnapshotPtr snapshot;
                             const bool ok =
-                                SUCCEEDED(cbvFn(cbvCtx, token.cbv.titleAddr, token.cbv.titleSize, cbvDesc)) &&
-                                IsValidCbvDesc(cbvDesc);
+                                SUCCEEDED(RestageCbv(token.cbv.titleAddr, token.cbv.titleSize, cbvDesc, snapshot)) &&
+                                snapshot && IsValidCbvDesc(cbvDesc);
                             const uint64_t fullSig = ok ? ComputeCbvStateSig(token, cbvDesc) : 0ull;
                             localPreCbvs[localPreCbvCount++] = PreRestagedCbvSlot{
-                                i, cbvDesc, ok, fullSig, baseSig};
+                                i, cbvDesc, ok, fullSig, baseSig, std::move(snapshot)};
                             if (!ok) {
                                 pool.shareDiag_.notShareCbvFail.fetch_add(1ull, std::memory_order_relaxed);
                                 shareable = false;
@@ -2236,7 +2266,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         const auto found = stripe.views.find(slot);
                         if (found != stripe.views.end() && found->second) {
                             const auto& view = *found->second;
-                            if (view.unordered) {
+                            if (view.cbvSnapshot) {
+                                device_->CreateConstantBufferView(&view.cbvSnapshot->desc, matchedHeap->CpuAt(slot));
+                            } else if (view.unordered) {
                                 device_->CreateUnorderedAccessView(
                                     view.resource.Get(), view.counter.Get(),
                                     &view.uav, matchedHeap->CpuAt(slot));
@@ -2255,7 +2287,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 const D3D12_CPU_DESCRIPTOR_HANDLE rawVis =
                                     (slot < directLimit) ? matchedHeap->RawTwinVisibleCpuAt(slot)
                                                          : D3D12_CPU_DESCRIPTOR_HANDLE{};
-                                if (view.unordered) {
+                                if (view.cbvSnapshot) {
+                                    WriteRawTwinCbvToHandles(*matchedHeap, &view.cbvSnapshot->desc, rawStg, rawVis);
+                                } else if (view.unordered) {
                                     WriteRawTwinUavToHandles(
                                         *matchedHeap, view.resource.Get(), &view.uav, rawStg, rawVis);
                                 } else {

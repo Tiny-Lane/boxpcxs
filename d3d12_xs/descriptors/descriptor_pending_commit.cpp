@@ -62,14 +62,16 @@ std::shared_ptr<const ScarlettDescriptorBridge::NativeView>
 ScarlettDescriptorBridge::InstallResolvedSlotViewLocked(
     Heap& heap, UINT slot, ID3D12Resource* resource, ID3D12Resource* counter,
     bool unordered, const D3D12_SHADER_RESOURCE_VIEW_DESC* srv,
-    const D3D12_UNORDERED_ACCESS_VIEW_DESC* uav) const noexcept
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* uav, CbvSnapshotPtr cbvSnapshot) const noexcept
 {
     heap.InvalidateWriteMemo(slot);
-    if (resource || counter) {
+    if (resource || counter || cbvSnapshot) {
         try {
             auto view = std::make_shared<NativeView>();
             view->resource = resource;
             view->counter = counter;
+            view->cbvSnapshot = std::move(cbvSnapshot);
+            if (view->cbvSnapshot) view->key = view->cbvSnapshot->desc.BufferLocation;
             view->unordered = unordered;
             if (srv) {
                 view->srv = *srv;
@@ -252,6 +254,7 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
             uint32_t encodedStride = 0u;
             UavShadowEntry shadowEntry{};
             D3D12_SHADER_RESOURCE_VIEW_DESC matSrvDesc{};
+            CbvSnapshotPtr cbvSnapshot;
             const D3D12_CPU_DESCRIPTOR_HANDLE matPrimary = copyVisible ? dstVis : dstStaging;
             const D3D12_CPU_DESCRIPTOR_HANDLE matStaging =
                 copyVisible ? dstStaging : D3D12_CPU_DESCRIPTOR_HANDLE{};
@@ -264,11 +267,28 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
                 MaterializeCpuMirrorTokenIntoSlot(
                     realTok, matPrimary, matStaging,
                     retainedRes, retainedCounter, encodedStride,
-                    &shadowEntry, &matSrvDesc, false, rawHeap, rawPrimary, rawStaging)) {
+                    &shadowEntry, &matSrvDesc, false, rawHeap, rawPrimary, rawStaging, nullptr, &cbvSnapshot)) {
                 const bool unordered = effKind == kCpuMirrorKindUav || effKind == kCpuMirrorKindLazyUav;
                 displacedView = InstallResolvedSlotViewLocked(
                     heap, slot, retainedRes.Get(), retainedCounter.Get(), unordered,
-                    unordered ? nullptr : &matSrvDesc);
+                    unordered ? nullptr : &matSrvDesc, nullptr, cbvSnapshot);
+                if (cbvSnapshot) {
+                    const auto& views = heap.ViewStripe(slot).views;
+                    const auto it = views.find(slot);
+                    if (it == views.end() || !it->second || it->second->cbvSnapshot != cbvSnapshot) {
+                        if (heap.nullDescriptor_.ptr) {
+                            device_->CopyDescriptorsSimple(1u, dstStaging, heap.nullDescriptor_, heap.type_);
+                            if (copyVisible) device_->CopyDescriptorsSimple(1u, dstVis, heap.nullDescriptor_, heap.type_);
+                        }
+                        CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(slot));
+                        if (copyVisible) CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(slot));
+                        heap.SetEncodedStride(slot, 0u);
+                        PublishPendingMirrorSigLocked(heap, slot, mirrorSig, false);
+                        heap.initialized_[slot].store(Heap::kSlotStateUninitialized, std::memory_order_release);
+                        setStatus(CachedCommitStatus::Failed);
+                        return false;
+                    }
+                }
                 heap.SetEncodedStride(slot, encodedStride);
                 UpdateSlotShadowLocked(heap, slot, shadowEntry);
                 heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);

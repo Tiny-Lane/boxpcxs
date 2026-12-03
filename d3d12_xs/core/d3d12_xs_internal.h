@@ -1974,15 +1974,16 @@ struct ScarlettForward<Method> {
                         // Stage readable title UMA constant buffers (including Xbox 16B/64B-aligned
                         // sizes such as 96B/128B/480B) into a 256B-aligned Desktop UPLOAD ring.
                         D3D12_CONSTANT_BUFFER_VIEW_DESC stagedDesc{};
+                        pc_compat::ScarlettDescriptorBridge::CbvSnapshotPtr cbvSnapshot;
                         if (self->srvBacking) {
                             hr = self->srvBacking->StageConstantBufferView(
-                                snapshot.BufferLocation, snapshot.SizeInBytes, stagedDesc);
+                                snapshot.BufferLocation, snapshot.SizeInBytes, stagedDesc, cbvSnapshot);
                         } else {
                             hr = E_NOINTERFACE;
                         }
                         if (SUCCEEDED(hr)) {
                             hr = self->descriptors->CreateConstantBufferView(
-                                &stagedDesc, dest, snapshot.BufferLocation, snapshot.SizeInBytes);
+                                &stagedDesc, dest, snapshot.BufferLocation, snapshot.SizeInBytes, std::move(cbvSnapshot));
                         }
                         if (SUCCEEDED(hr)) {
                             static std::atomic<UINT64> cbvOkCount{0};

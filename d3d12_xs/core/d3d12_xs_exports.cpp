@@ -1387,9 +1387,10 @@ HRESULT CreateXboxDevice(
                 descriptors->SetCpuCopyMirrorEnabled(true);
                 descriptors->SetCbvRestageCallback(
                     [](void* ctx, UINT64 titleAddr, UINT titleSizeBytes,
-                       D3D12_CONSTANT_BUFFER_VIEW_DESC& outDesc) noexcept -> HRESULT {
+                       D3D12_CONSTANT_BUFFER_VIEW_DESC& outDesc,
+                       pc_compat::ScarlettDescriptorBridge::CbvSnapshotPtr& snapshot) noexcept -> HRESULT {
                         auto* backing = static_cast<pc_compat::ScarlettSrvBackingResolver*>(ctx);
-                        return backing ? backing->StageConstantBufferView(titleAddr, titleSizeBytes, outDesc) : E_FAIL;
+                        return backing ? backing->StageConstantBufferView(titleAddr, titleSizeBytes, outDesc, snapshot) : E_FAIL;
                     },
                     srvBacking.get());
                 descriptors->SetDeferredUmaTexMaterializeCallback(

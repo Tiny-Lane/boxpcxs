@@ -1276,9 +1276,8 @@ void ScarlettSrvBackingResolver::Clear() noexcept
     srv_backing::UmaStreamingRecheckRegistry::Instance().EraseByOwner(this);
     std::shared_ptr<ScarlettVramBudget> budget;
     UINT64 releaseTexBytes = 0ull;
-    UINT64 releaseInternalL1Bytes = 0ull;
     UINT64 releaseBufBytes = 0ull;
-    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, srv_backing::kCbvRingMaxSlabs> oldCbvSlabs{};
+    std::unique_ptr<srv_backing::CbvUploadState> oldCbvState;
     std::map<UmaBufferKey, UmaBufferCacheNode> oldUmaBuffers;
     std::map<UmaTextureKey, UmaTextureCacheNode> oldUmaTextures;
     std::deque<RetiredResource> oldRetired;
@@ -1290,22 +1289,8 @@ void ScarlettSrvBackingResolver::Clear() noexcept
     srv_backing::DeferredTextureReclaimPool::Instance().DrainForOwner(
         this, oldDeadTextures, releaseDeadTexBytes);
     {
-        std::unique_lock<std::shared_mutex> cbvLock(cbvStagingMutex_);
-        srv_backing::CbvRingState* state = cbvState_.get();
-        for (size_t i = 0u; i < srv_backing::kCbvRingMaxSlabs; ++i) {
-            std::byte* mapped = state ? state->slabMapped[i].exchange(nullptr, std::memory_order_acq_rel) : nullptr;
-            if (state) {
-                state->slabGpuBase[i].store(0ull, std::memory_order_relaxed);
-            }
-            if (cbvSlabs_[i] && mapped) {
-                cbvSlabs_[i]->Unmap(0, nullptr);
-            }
-            oldCbvSlabs[i] = std::move(cbvSlabs_[i]);
-        }
-        if (state) {
-            state->cursor.store(0ull, std::memory_order_relaxed);
-        }
-        std::atomic_ref<std::byte*>(cbvRingMapped_).store(nullptr, std::memory_order_release);
+        std::lock_guard cbvLock(cbvStagingMutex_);
+        oldCbvState = std::move(cbvState_);
     }
     {
         for (auto& shard : placeholderShards_) {
@@ -1328,10 +1313,7 @@ void ScarlettSrvBackingResolver::Clear() noexcept
         std::lock_guard<std::mutex> lock(mutex_);
         budget = vramBudget_;
         releaseTexBytes = umaTextureBytes_ + retiredTextureBytes_;
-        releaseInternalL1Bytes = cbvRingAccountedL1Bytes_;
-        releaseBufBytes = umaUploadBytes_ + retiredBufferBytes_ + cbvRingAccountedL0Bytes_;
-        cbvRingAccountedL1Bytes_ = 0ull;
-        cbvRingAccountedL0Bytes_ = 0ull;
+        releaseBufBytes = umaUploadBytes_ + retiredBufferBytes_;
         bytesMaterializedSinceCapRefresh_ = 0ull;
         oldUmaBuffers.swap(umaBuffers_);
         umaBufferLru_.clear();
@@ -1363,9 +1345,8 @@ void ScarlettSrvBackingResolver::Clear() noexcept
         tagBufWrapLogged_.store(false, std::memory_order_relaxed);
     }
     // Physically release all COM resources BEFORE subtracting from ScarlettVramBudget.
-    for (auto& slab : oldCbvSlabs) {
-        slab.Reset();
-    }
+    // In-flight snapshots independently keep their slabs and budget charges alive.
+    oldCbvState.reset();
     oldUmaBuffers.clear();
     oldUmaTextures.clear();
     oldRetired.clear();
@@ -1382,9 +1363,6 @@ void ScarlettSrvBackingResolver::Clear() noexcept
     if (budget) {
         if (releaseTexBytes > 0ull) {
             budget->RecordSrvTextureFree(releaseTexBytes);
-        }
-        if (releaseInternalL1Bytes > 0ull) {
-            budget->RecordPooledGpuUploadFree(releaseInternalL1Bytes);
         }
         if (releaseBufBytes > 0ull) {
             budget->RecordStagingFree(releaseBufBytes);

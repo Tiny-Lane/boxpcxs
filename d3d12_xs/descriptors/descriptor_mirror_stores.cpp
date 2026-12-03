@@ -1122,6 +1122,8 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
     auto& stripe = heap.ViewStripe(index);
     std::shared_ptr<const NativeView> oldView = std::move(entry->second);
     const bool isDirectSlot = (index < heap.DirectVisibleCount());
+    const bool oldIsDirectCbv = isDirectSlot && oldView && oldView->cbvSnapshot;
+    const bool newIsDirectCbv = isDirectSlot && newView && newView->cbvSnapshot;
     const bool oldIsDirectBufSrv = isDirectSlot && oldView && oldView->isBindlessUmaCandidate;
     const bool newIsDirectBufSrv = isDirectSlot && newView && newView->isBindlessUmaCandidate;
     const ID3D12Resource* const oldRes = oldView ? oldView->resource.Get() : nullptr;
@@ -1138,6 +1140,7 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
             } catch (const std::bad_alloc&) {
                 UnindexNativeViewLocked(&heap, index, *newView);
                 stripe.views.erase(entry);
+                if (oldIsDirectCbv) stripe.cbvSnapshotCount.fetch_sub(1u, std::memory_order_release);
                 if (oldIsDirectBufSrv) {
                     stripe.bufferSrvCount.fetch_sub(1u, std::memory_order_release);
                 }
@@ -1151,6 +1154,10 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
         entry->second = std::move(newView);
     } else {
         stripe.views.erase(entry);
+    }
+    if (oldIsDirectCbv != newIsDirectCbv) {
+        if (newIsDirectCbv) stripe.cbvSnapshotCount.fetch_add(1u, std::memory_order_release);
+        else stripe.cbvSnapshotCount.fetch_sub(1u, std::memory_order_release);
     }
     if (oldIsDirectBufSrv != newIsDirectBufSrv) {
         if (newIsDirectBufSrv) {
@@ -1240,6 +1247,9 @@ auto ScarlettDescriptorBridge::ResetNativeViewLocked(Heap& heap, UINT index) con
             removed = std::move(viewIt->second);
             stripe.views.erase(viewIt);
             if (removed) {
+                if (index < heap.DirectVisibleCount() && removed->cbvSnapshot) {
+                    stripe.cbvSnapshotCount.fetch_sub(1u, std::memory_order_release);
+                }
                 if (index < heap.DirectVisibleCount() && removed->isBindlessUmaCandidate) {
                     stripe.bufferSrvCount.fetch_sub(1u, std::memory_order_release);
                 }
@@ -2652,51 +2662,38 @@ bool ScarlettDescriptorBridge::TryResolveGpuToStagingCpu(UINT64 handle, UINT cou
 HRESULT ScarlettDescriptorBridge::CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
                                               D3D12_CPU_DESCRIPTOR_HANDLE dest,
                                               UINT64 cbvTitleAddr,
-                                              UINT cbvTitleSize)
+                                              UINT cbvTitleSize,
+                                              CbvSnapshotPtr snapshot)
 {
     D3D12_CONSTANT_BUFFER_VIEW_DESC stagedDesc{};
     const D3D12_CONSTANT_BUFFER_VIEW_DESC* effectiveDesc = desc;
     UINT64 effectiveTitleAddr = cbvTitleAddr;
     UINT effectiveTitleSize = cbvTitleSize;
-    if (desc && !IsValidCbvDesc(*desc)) {
-        if (!IsStageableUnalignedCbvDesc(*desc)) {
+    const bool titleBacked = cbvTitleAddr != 0ull && cbvTitleSize != 0u;
+    if (snapshot && (!desc || !snapshot->backing ||
+        snapshot->desc.BufferLocation != desc->BufferLocation ||
+        snapshot->desc.SizeInBytes != desc->SizeInBytes)) {
+        return E_INVALIDARG;
+    }
+    if (desc && (!IsValidCbvDesc(*desc) || (titleBacked && !snapshot))) {
+        if (!titleBacked && !IsStageableUnalignedCbvDesc(*desc)) {
             Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
             return E_INVALIDARG;
         }
         constexpr UINT kMaxCbvBytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u;
-        const UINT64 srcAddr = (cbvTitleAddr != 0ull) ? cbvTitleAddr : desc->BufferLocation;
-        const UINT rawSrcSize = (cbvTitleSize != 0u) ? cbvTitleSize : desc->SizeInBytes;
-        const UINT cappedSize = (std::min)(rawSrcSize, kMaxCbvBytes);
-        bool stagedOk = false;
-        if (cbvRestageFn_.load(std::memory_order_acquire) != nullptr && srcAddr != 0ull && cappedSize != 0u) {
-            CbvRestageFn fn = nullptr;
-            void* ctx = nullptr;
-            {
-                std::shared_lock cbvLock(cbvRestageLock_);
-                fn = cbvRestageFn_.load(std::memory_order_relaxed);
-                ctx = cbvRestageCtx_;
-            }
-            if (fn && SUCCEEDED(fn(ctx, srcAddr, cappedSize, stagedDesc)) && IsValidCbvDesc(stagedDesc)) {
-                stagedOk = true;
-            }
-        }
-        if (!stagedOk) {
-            stagedOk = StageUnalignedCbvToScratch(srcAddr, cappedSize, stagedDesc, nullptr);
-        }
-        if (!stagedOk) {
+        const UINT64 srcAddr = titleBacked ? cbvTitleAddr : desc->BufferLocation;
+        const UINT srcSize = (std::min)(titleBacked ? cbvTitleSize : desc->SizeInBytes, kMaxCbvBytes);
+        const HRESULT hr = RestageCbv(srcAddr, srcSize, stagedDesc, snapshot);
+        if (FAILED(hr)) {
             Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
-            return E_INVALIDARG;
+            return hr;
         }
         effectiveDesc = &stagedDesc;
-        if (effectiveTitleAddr == 0ull) {
-            effectiveTitleAddr = srcAddr;
-        }
-        if (effectiveTitleSize == 0u) {
-            effectiveTitleSize = cappedSize;
-        }
+        effectiveTitleAddr = srcAddr;
+        effectiveTitleSize = srcSize;
     }
     return WriteConstantBufferViewImpl(
-        effectiveDesc, dest, effectiveTitleAddr, effectiveTitleSize);
+        effectiveDesc, dest, effectiveTitleAddr, effectiveTitleSize, std::move(snapshot));
 }
 
 } // namespace pc_compat

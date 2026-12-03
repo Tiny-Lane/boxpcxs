@@ -1221,100 +1221,66 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
     return purgedAny;
 }
 
-bool ScarlettDescriptorBridge::StageUnalignedCbvToScratch(UINT64 srcAddr,
-    UINT srcSize,
-    D3D12_CONSTANT_BUFFER_VIEW_DESC& outDesc,
-    ComPtr<ID3D12Resource>* outScratchResource) const noexcept
+HRESULT ScarlettDescriptorBridge::RestageCbv(UINT64 srcAddr, UINT srcSize,
+    D3D12_CONSTANT_BUFFER_VIEW_DESC& outDesc, CbvSnapshotPtr& outSnapshot) const noexcept
 {
     outDesc = {};
-    if (outScratchResource) {
-        outScratchResource->Reset();
+    outSnapshot.reset();
+    if (!srcAddr || !srcSize) return E_INVALIDARG;
+    std::shared_lock lock(cbvRestageLock_);
+    if (auto fn = cbvRestageFn_.load(std::memory_order_relaxed)) {
+        const HRESULT hr = fn(cbvRestageCtx_, srcAddr, srcSize, outDesc, outSnapshot);
+        if (FAILED(hr)) return hr;
+        return outSnapshot && outSnapshot->backing && IsValidCbvDesc(outDesc) &&
+            outSnapshot->desc.BufferLocation == outDesc.BufferLocation &&
+            outSnapshot->desc.SizeInBytes == outDesc.SizeInBytes ? S_OK : E_FAIL;
     }
-    if (!device_ || srcAddr == 0ull || srcSize == 0u) {
-        return false;
-    }
+    return StageUnalignedCbvToScratch(srcAddr, srcSize, outDesc, outSnapshot) ? S_OK : E_FAIL;
+}
+
+bool ScarlettDescriptorBridge::StageUnalignedCbvToScratch(UINT64 srcAddr,
+    UINT srcSize, D3D12_CONSTANT_BUFFER_VIEW_DESC& outDesc,
+    CbvSnapshotPtr& outSnapshot) const noexcept
+{
+    outDesc = {};
+    outSnapshot.reset();
+    if (!device_ || !srcAddr || !srcSize) return false;
     constexpr UINT kAlignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
     constexpr UINT kMaxCbvBytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u;
     const UINT copySize = (std::min)(srcSize, kMaxCbvBytes);
-    if (srcAddr > UINT64_MAX - copySize) {
+    if (srcAddr > UINT64_MAX - copySize) return false;
+    const UINT alignedSize = (copySize + kAlignment - 1u) & ~(kAlignment - 1u);
+    // Standalone bridge without a staging callback: retain this dedicated
+    // immutable upload resource through the same snapshot ownership contract.
+    try {
+        auto snapshot = std::make_shared<CbvSnapshot>();
+        auto resource = std::make_shared<ComPtr<ID3D12Resource>>();
+        const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, alignedSize, 1, 1, 1,
+            DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        if (FAILED(device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(resource->GetAddressOf()))))
+            return false;
+        void* mapped = nullptr;
+        const D3D12_RANGE noRead{0, 0};
+        if (FAILED((*resource)->Map(0, &noRead, &mapped)) || !mapped) return false;
+        const bool ok = descriptor_bridge_detail::SehCopyMemory(
+            mapped, reinterpret_cast<const void*>(static_cast<uintptr_t>(srcAddr)), copySize);
+        if (ok && alignedSize > copySize)
+            std::memset(static_cast<std::byte*>(mapped) + copySize, 0, alignedSize - copySize);
+        const D3D12_RANGE written{0, ok ? alignedSize : 0u};
+        (*resource)->Unmap(0, &written);
+        if (!ok) return false;
+        snapshot->desc = {(*resource)->GetGPUVirtualAddress(), alignedSize};
+        if (!IsValidCbvDesc(snapshot->desc)) return false;
+        snapshot->backing = std::move(resource);
+        outDesc = snapshot->desc;
+        outSnapshot = std::move(snapshot);
+        return true;
+    } catch (...) {
         return false;
     }
-    const UINT alignedSize = (copySize + (kAlignment - 1u)) & ~(kAlignment - 1u);
-    if (alignedSize == 0u || alignedSize > kMaxCbvBytes || alignedSize > kUnalignedCbvScratchBytes) {
-        return false;
-    }
-    uint8_t* mapped = unalignedCbvScratchMapped_.load(std::memory_order_acquire);
-    D3D12_GPU_VIRTUAL_ADDRESS gpuBase = unalignedCbvScratchGpuBase_.load(std::memory_order_acquire);
-    if (!mapped || gpuBase == 0ull) {
-        std::lock_guard<std::mutex> lock(unalignedCbvScratchMutex_);
-        mapped = unalignedCbvScratchMapped_.load(std::memory_order_acquire);
-        gpuBase = unalignedCbvScratchGpuBase_.load(std::memory_order_acquire);
-        if (!mapped || gpuBase == 0ull) {
-            D3D12_HEAP_PROPERTIES heapProps{};
-            heapProps.Type = D3D12_HEAP_TYPE_UPLOAD;
-            D3D12_RESOURCE_DESC bufDesc{};
-            bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            bufDesc.Alignment = 0ull;
-            bufDesc.Width = kUnalignedCbvScratchBytes;
-            bufDesc.Height = 1u;
-            bufDesc.DepthOrArraySize = 1u;
-            bufDesc.MipLevels = 1u;
-            bufDesc.Format = DXGI_FORMAT_UNKNOWN;
-            bufDesc.SampleDesc = {1u, 0u};
-            bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            bufDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-            ComPtr<ID3D12Resource> created;
-            if (FAILED(device_->CreateCommittedResource(
-                    &heapProps, D3D12_HEAP_FLAG_NONE, &bufDesc, D3D12_RESOURCE_STATE_GENERIC_READ,
-                    nullptr, IID_PPV_ARGS(created.GetAddressOf()))) || !created) {
-                return false;
-            }
-            void* ptr = nullptr;
-            const D3D12_RANGE readRange{0u, 0u};
-            if (FAILED(created->Map(0u, &readRange, &ptr)) || !ptr) {
-                return false;
-            }
-            const D3D12_GPU_VIRTUAL_ADDRESS va = created->GetGPUVirtualAddress();
-            if (va == 0ull || (va % kAlignment) != 0ull) {
-                created->Unmap(0u, nullptr);
-                return false;
-            }
-            static_cast<void>(created->SetName(L"Scarlett unaligned CBV scratch"));
-            unalignedCbvScratch_ = std::move(created);
-            unalignedCbvScratchGpuBase_.store(va, std::memory_order_release);
-            unalignedCbvScratchMapped_.store(static_cast<uint8_t*>(ptr), std::memory_order_release);
-            mapped = static_cast<uint8_t*>(ptr);
-            gpuBase = va;
-        }
-    }
-    UINT64 sliceOffset = 0ull;
-    for (;;) {
-        UINT64 cur = unalignedCbvScratchCursor_.load(std::memory_order_relaxed);
-        UINT64 off = cur % kUnalignedCbvScratchBytes;
-        UINT64 next = cur + alignedSize;
-        if (off + alignedSize > kUnalignedCbvScratchBytes) {
-            off = 0ull;
-            next = (cur - (cur % kUnalignedCbvScratchBytes)) + kUnalignedCbvScratchBytes + alignedSize;
-        }
-        if (unalignedCbvScratchCursor_.compare_exchange_weak(
-                cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-            sliceOffset = off;
-            break;
-        }
-    }
-    const void* srcPtr = reinterpret_cast<const void*>(static_cast<uintptr_t>(srcAddr));
-    if (!descriptor_bridge_detail::SehCopyMemory(mapped + sliceOffset, srcPtr, copySize)) {
-        return false;
-    }
-    if (alignedSize > copySize) {
-        std::memset(mapped + sliceOffset + copySize, 0, alignedSize - copySize);
-    }
-    outDesc.BufferLocation = gpuBase + sliceOffset;
-    outDesc.SizeInBytes = alignedSize;
-    if (outScratchResource) {
-        *outScratchResource = unalignedCbvScratch_;
-    }
-    return true;
 }
 
 } // namespace pc_compat

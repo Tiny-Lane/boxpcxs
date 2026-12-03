@@ -308,7 +308,17 @@ class ScarlettDescriptorBridge {
         }
     };
 
+public:
+    // Immutable CBV snapshot: the allocation's lifetime is independent of the CPU descriptor slot.
+    struct CbvSnapshot {
+        D3D12_CONSTANT_BUFFER_VIEW_DESC desc{};
+        std::shared_ptr<const void> backing;
+    };
+    using CbvSnapshotPtr = std::shared_ptr<const CbvSnapshot>;
+
+private:
     struct NativeView {
+        CbvSnapshotPtr cbvSnapshot;
         ComPtr<ID3D12Resource> resource;
         ComPtr<ID3D12Resource> counter;
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
@@ -326,6 +336,7 @@ class ScarlettDescriptorBridge {
         // retained by queue submission, independently of Present.
         std::unordered_map<UINT, std::weak_ptr<const uint8_t>> directCbvPins;
         std::atomic<uint32_t> bufferSrvCount{0u};
+        std::atomic<uint32_t> cbvSnapshotCount{0u};
     };
 
     static constexpr UINT kNativeViewStripeCount = 512u;
@@ -551,7 +562,7 @@ public:
                                                   std::weak_ptr<const void>* outCacheLifetime = nullptr) const noexcept;
 
     using CbvRestageFn = HRESULT (*)(void* context, UINT64 titleAddr, UINT titleSizeBytes,
-                                     D3D12_CONSTANT_BUFFER_VIEW_DESC& outDesc) noexcept;
+                                     D3D12_CONSTANT_BUFFER_VIEW_DESC& outDesc, CbvSnapshotPtr& outSnapshot) noexcept;
     using QueryWriteWatchFn = BOOL (WINAPI*)(PVOID baseAddr, SIZE_T regionSize, PVOID* outAddrs,
                                              ULONG_PTR* inOutCount, LPDWORD outGranularity, BOOL reset);
     using HasWriteWatchFn = BOOL (WINAPI*)(LPCVOID addr, SIZE_T size);
@@ -872,6 +883,7 @@ public:
         ComPtr<ID3D12Resource> strides_;
         std::vector<std::shared_ptr<const NativeView>> views_;
         std::vector<std::shared_ptr<const uint8_t>> directCbvPins_;
+        std::vector<CbvSnapshotPtr> cbvSnapshots_;
         std::vector<ComPtr<ID3D12Resource>> resources_;
         std::vector<UavShadowEntry> uavShadows_;
         std::vector<DynamicTablePool::ActiveSlotKey> activeSlotKeys_;
@@ -1712,7 +1724,7 @@ public:
     HRESULT CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
                                      D3D12_CPU_DESCRIPTOR_HANDLE dest,
                                      UINT64 cbvTitleAddr = 0ull,
-                                     UINT cbvTitleSize = 0u);
+                                     UINT cbvTitleSize = 0u, CbvSnapshotPtr snapshot = {});
 
     HRESULT CreateShaderResourceView(ID3D12Resource* resource,
                                      const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
@@ -2663,10 +2675,13 @@ private:
         return desc.BufferLocation <= UINT64_MAX - cappedSize;
     }
 
+    HRESULT RestageCbv(UINT64 srcAddr, UINT srcSize, D3D12_CONSTANT_BUFFER_VIEW_DESC& outDesc,
+                       CbvSnapshotPtr& outSnapshot) const noexcept;
+
     bool StageUnalignedCbvToScratch(UINT64 srcAddr,
                                     UINT srcSize,
                                     D3D12_CONSTANT_BUFFER_VIEW_DESC& outDesc,
-                                    ComPtr<ID3D12Resource>* outScratchResource) const noexcept;
+                                    CbvSnapshotPtr& outSnapshot) const noexcept;
 
     static uint32_t CbvTokenCheck(const CpuMirrorToken& tok) noexcept
     {
@@ -2725,7 +2740,7 @@ private:
     HRESULT WriteConstantBufferViewImpl(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
                                         D3D12_CPU_DESCRIPTOR_HANDLE dest,
                                         UINT64 cbvTitleAddr,
-                                        UINT cbvTitleSize);
+                                        UINT cbvTitleSize, CbvSnapshotPtr snapshot);
 
     bool MaterializeCpuMirrorTokenIntoSlot(const CpuMirrorToken& tok,
                                            D3D12_CPU_DESCRIPTOR_HANDLE dstVis,
@@ -2739,7 +2754,8 @@ private:
                                            const Heap* rawTwinHeap = nullptr,
                                            D3D12_CPU_DESCRIPTOR_HANDLE dstRawVis = {},
                                            D3D12_CPU_DESCRIPTOR_HANDLE dstRawStaging = {},
-                                           ComPtr<ID3D12Resource>* outExtraShadowRes = nullptr) const noexcept;
+                                           ComPtr<ID3D12Resource>* outExtraShadowRes = nullptr,
+                                           CbvSnapshotPtr* outCbvSnapshot = nullptr) const noexcept;
 
     struct BridgeSharedLockGuard final {
         const ScarlettDescriptorBridge& owner;
@@ -2801,8 +2817,7 @@ private:
         return tok.magic == kCpuMirrorTokenMagic &&
             UnpackKind(tok.kindAndGen) == kCpuMirrorKindCbv &&
             tok.cbv.titleAddr != 0ull &&
-            tok.cbv.titleSize != 0u &&
-            cbvRestageFn_.load(std::memory_order_acquire) != nullptr;
+            tok.cbv.titleSize != 0u;
     }
 
     bool SyncDirectMirroredSlot(Heap& heap, UINT slot, const CpuMirrorToken& tok,
@@ -3026,7 +3041,8 @@ private:
     std::shared_ptr<const NativeView> InstallResolvedSlotViewLocked(
         Heap& heap, UINT slot, ID3D12Resource* resource, ID3D12Resource* counter,
         bool unordered, const D3D12_SHADER_RESOURCE_VIEW_DESC* srv = nullptr,
-        const D3D12_UNORDERED_ACCESS_VIEW_DESC* uav = nullptr) const noexcept;
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* uav = nullptr,
+        CbvSnapshotPtr cbvSnapshot = {}) const noexcept;
 
     void CommitPendingResultToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
                                          const PendingRawMaterializeResult& res,
@@ -3152,14 +3168,6 @@ private:
     mutable CpuMirrorStatCounters cpuMirrorStats_{};
     mutable std::array<NativeViewResIndexShard, kNativeViewResIndexShards> nativeViewResIndex_{};
     mutable std::atomic<uint64_t> nativeViewResIndexTotal_{0ull};
-
-    static constexpr UINT64 kUnalignedCbvScratchBytes = 4ull * 1024ull * 1024ull;
-    mutable std::mutex unalignedCbvScratchMutex_;
-    mutable ComPtr<ID3D12Resource> unalignedCbvScratch_;
-    mutable std::atomic<uint8_t*> unalignedCbvScratchMapped_{nullptr};
-    mutable std::atomic<D3D12_GPU_VIRTUAL_ADDRESS> unalignedCbvScratchGpuBase_{0ull};
-    mutable std::atomic<UINT64> unalignedCbvScratchCursor_{0ull};
-
 
     struct DeferredVaSlotRef {
         uint64_t heapId = 0ull;

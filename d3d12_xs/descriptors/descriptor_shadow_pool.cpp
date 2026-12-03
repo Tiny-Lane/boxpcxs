@@ -892,11 +892,6 @@ UINT ScarlettDescriptorBridge::CollectUavShadowsForGpuRange(
 ScarlettDescriptorBridge::~ScarlettDescriptorBridge() noexcept
 {
     descriptor_bridge_detail::NoteHeapChanged();
-    if (unalignedCbvScratch_ && unalignedCbvScratchMapped_.load(std::memory_order_acquire) != nullptr) {
-        unalignedCbvScratchMapped_.store(nullptr, std::memory_order_release);
-        unalignedCbvScratch_->Unmap(0u, nullptr);
-    }
-    unalignedCbvScratch_.Reset();
 }
 
 void ScarlettDescriptorBridge::SetTranslatedHeapLayout(UINT viewHeapLimit, UINT rawViewsBase) noexcept
@@ -2072,7 +2067,9 @@ void ScarlettDescriptorBridge::MaterializeRange(Heap& heap, UINT index, UINT cou
                     continue;
                 }
                 const auto& view = *found->second;
-                if (view.unordered) {
+                if (view.cbvSnapshot) {
+                    device_->CreateConstantBufferView(&view.cbvSnapshot->desc, heap.CpuAt(slot));
+                } else if (view.unordered) {
                     device_->CreateUnorderedAccessView(view.resource.Get(), view.counter.Get(),
                                                        &view.uav, heap.CpuAt(slot));
                 } else {
@@ -2087,7 +2084,9 @@ void ScarlettDescriptorBridge::MaterializeRange(Heap& heap, UINT index, UINT cou
                     const D3D12_CPU_DESCRIPTOR_HANDLE rawStg = heap.RawTwinStagingCpuAt(slot);
                     const D3D12_CPU_DESCRIPTOR_HANDLE rawVis =
                         (slot < heap.DirectVisibleCount()) ? heap.RawTwinVisibleCpuAt(slot) : D3D12_CPU_DESCRIPTOR_HANDLE{};
-                    if (view.unordered) {
+                    if (view.cbvSnapshot) {
+                        WriteRawTwinCbvToHandles(heap, &view.cbvSnapshot->desc, rawStg, rawVis);
+                    } else if (view.unordered) {
                         WriteRawTwinUavToHandles(heap, view.resource.Get(), &view.uav, rawStg, rawVis);
                     } else {
                         WriteRawTwinSrvToHandles(heap, view.resource.Get(), &view.srv, rawStg, rawVis);

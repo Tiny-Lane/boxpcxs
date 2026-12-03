@@ -37,41 +37,23 @@ namespace pc_compat {
 
 namespace srv_backing {
 
-inline constexpr size_t kCbvRingMaxSlabs = 8u;
 inline constexpr size_t kSharedCbvMemoSlots = 16384u;
 inline constexpr size_t kFormatSupportHitShardCount = 16u;
 inline constexpr size_t kPlaceholderShardCount = 16u;
 inline std::atomic<UINT64> g_srvBackingResolverEpoch{1ull};
 
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable: 4324) // Intentional cache-line alignment for zero-contention multi-core access
-#endif
-struct alignas(64) SharedCbvMemoSlot {
-    std::atomic<uint64_t> seq{0ull}; // even = stable, odd = writer active
-    std::atomic<uint64_t> ownerEpochTag{0ull};
-    std::atomic<UINT64> titleAddr{0ull};
-    std::atomic<uint64_t> hashLo{0ull};
-    std::atomic<uint64_t> hashHi{0ull};
-    std::atomic<uint64_t> headWord{0ull};
-    std::atomic<UINT64> monotonicStart{0ull};
-    std::atomic<uint64_t> sizeAndTail{0ull}; // [15:0]=titleSize-1, [31:16]=(alignedSize>>8)-1, [63:32]=tailWordLo
+struct CbvUploadSlab;
+struct CbvMemoSlot {
+    UINT64 titleAddr = 0;
+    UINT titleSize = 0;
+    uint64_t hashLo = 0, hashHi = 0, head = 0;
+    uint32_t tail = 0;
+    std::weak_ptr<const ScarlettDescriptorBridge::CbvSnapshot> snapshot;
 };
-static_assert(sizeof(SharedCbvMemoSlot) == 64u);
-
-struct alignas(64) CbvRingState {
-    // Cache line 0: read-only after each slab's one-time lazy creation.
-    alignas(64) std::array<std::atomic<std::byte*>, kCbvRingMaxSlabs> slabMapped{};
-    // Cache line 1: read-only after each slab's one-time lazy creation.
-    alignas(64) std::array<std::atomic<D3D12_GPU_VIRTUAL_ADDRESS>, kCbvRingMaxSlabs> slabGpuBase{};
-    // Cache line 2: hot monotonic bump cursor (isolated from read-only slab metadata).
-    alignas(64) std::atomic<UINT64> cursor{0ull};
-    // Cache line 3: cross-thread lock-free seqlock L2 memo (128 KiB, lazily allocated on first CBV).
-    alignas(64) std::array<SharedCbvMemoSlot, kSharedCbvMemoSlots> sharedMemo{};
+struct CbvUploadState {
+    std::vector<std::shared_ptr<CbvUploadSlab>> slabs;
+    std::array<CbvMemoSlot, kSharedCbvMemoSlots> memo{};
 };
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
 
 // Cache-line-spaced without alignas(64) so enclosing class retains default 8-byte alignment (0 C4324).
 struct FormatSupportHitShard {
@@ -212,7 +194,6 @@ public:
         std::shared_ptr<ScarlettVramBudget> oldBudget;
         std::shared_ptr<ScarlettVramBudget> newBudget;
         UINT64 committedTexBytes = 0ull;
-        UINT64 committedInternalL1Bytes = 0ull;
         UINT64 committedStagingBytes = 0ull;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -223,15 +204,11 @@ public:
             vramBudget_ = std::move(budget);
             newBudget = vramBudget_;
             committedTexBytes = umaTextureBytes_ + retiredTextureBytes_;
-            committedInternalL1Bytes = cbvRingAccountedL1Bytes_;
-            committedStagingBytes = umaUploadBytes_ + retiredBufferBytes_ + cbvRingAccountedL0Bytes_;
+            committedStagingBytes = umaUploadBytes_ + retiredBufferBytes_;
         }
         if (oldBudget) {
             if (committedTexBytes > 0ull) {
                 oldBudget->RecordSrvTextureFree(committedTexBytes);
-            }
-            if (committedInternalL1Bytes > 0ull) {
-                oldBudget->RecordPooledGpuUploadFree(committedInternalL1Bytes);
             }
             if (committedStagingBytes > 0ull) {
                 oldBudget->RecordStagingFree(committedStagingBytes);
@@ -240,9 +217,6 @@ public:
         if (newBudget) {
             if (committedTexBytes > 0ull) {
                 newBudget->RecordSrvTextureAlloc(committedTexBytes);
-            }
-            if (committedInternalL1Bytes > 0ull) {
-                newBudget->RecordPooledGpuUploadAlloc(committedInternalL1Bytes);
             }
             if (committedStagingBytes > 0ull) {
                 newBudget->RecordStagingAlloc(committedStagingBytes);
@@ -315,7 +289,8 @@ public:
         D3D12_SHADER_RESOURCE_VIEW_DESC& outSrvDesc) const noexcept;
 
     HRESULT StageConstantBufferView(UINT64 titleAddr, UINT titleSizeBytes,
-                                    D3D12_CONSTANT_BUFFER_VIEW_DESC& outDesc) noexcept;
+                                    D3D12_CONSTANT_BUFFER_VIEW_DESC& outDesc,
+                                    ScarlettDescriptorBridge::CbvSnapshotPtr& outSnapshot) noexcept;
 
     Stats SnapshotStats() const noexcept
     {
@@ -379,7 +354,6 @@ private:
     static constexpr UINT64 kTagBufferBytes = 512ull << 20u;
     static constexpr size_t kMaxTagBufEntries = 131072u;
     static constexpr UINT64 kSrvCapRefreshThresholdBytes = 16ull * 1024ull * 1024ull;
-    static constexpr UINT64 kCbvRingBytes = 4ull * 1024ull * 1024ull;
     static constexpr UINT kMaxCbvBytes = 65536u;
     static constexpr UINT kMaxPlaceholderArraySlices = 64u;
     static constexpr UINT kMaxPlaceholderCubeCount = 12u;
@@ -556,11 +530,6 @@ private:
     HRESULT GetOrCreatePlaceholderTexture(D3D12_RESOURCE_DIMENSION dim, DXGI_FORMAT fmt, UINT arraySlices,
                                           Microsoft::WRL::ComPtr<ID3D12Resource>& out,
                                           DXGI_FORMAT& actualFmt) noexcept;
-    HRESULT EnsureCbvSlab(size_t slabIdx,
-                          srv_backing::CbvRingState*& outState,
-                          std::byte*& outMapped,
-                          D3D12_GPU_VIRTUAL_ADDRESS& outGpuBase) noexcept;
-
     HRESULT UploadInitialUmaTexture(
         UploadTextureFn uploader, void* context, ID3D12Resource& dest,
         const D3D12_RESOURCE_DESC& desc, const ScarlettTextureLayout& layout,
@@ -617,8 +586,6 @@ private:
     UINT64 retiredBufferBytes_ = 0;
     std::shared_ptr<ScarlettVramBudget> vramBudget_;
     UINT64 bytesMaterializedSinceCapRefresh_ = 0;
-    UINT64 cbvRingAccountedL1Bytes_ = 0;
-    UINT64 cbvRingAccountedL0Bytes_ = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> fallbackBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> tagBuffer_;
     std::unordered_map<TagBufKey, uint32_t, TagBufKeyHash> tagBufIds_;
@@ -638,14 +605,10 @@ private:
     TextureEvictionFn textureEvictionFn_ = nullptr;
     void* textureEvictionCtx_ = nullptr;
 
-    // Dedicated lock for CBV multi-slab ring (disjoint from mutex_ so CBV staging never blocks on texture cache / trim).
-    // Hot-path staging is 100% lock-free via atomic slab pointers + isolated cache-line cursor;
-    // lazy slab init (up to 8 x 4 MiB = 32 MiB) and Clear() acquire unique_lock.
-    mutable std::shared_mutex cbvStagingMutex_;
-    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, srv_backing::kCbvRingMaxSlabs> cbvSlabs_{};
-    std::unique_ptr<srv_backing::CbvRingState> cbvState_;
-    std::atomic<srv_backing::CbvRingState*> cbvStatePtr_{nullptr};
-    std::byte* cbvRingMapped_ = nullptr; // Non-null once slab 0 is live (fast-path cold-init gate).
+    // Allocation/memo publication is serialized; individual slab ranges are
+    // reclaimed by their last snapshot owner, never by a modulo cursor.
+    mutable std::mutex cbvStagingMutex_;
+    std::unique_ptr<srv_backing::CbvUploadState> cbvState_;
 
     std::atomic<UINT64> bufExact_{0};
     std::atomic<UINT64> bufInterval_{0};

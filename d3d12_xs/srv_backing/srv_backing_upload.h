@@ -11,7 +11,6 @@ namespace pc_compat {
 
 namespace srv_backing {
 
-inline std::atomic<uint64_t> g_cbvRingCreationEpoch{1ull};
 inline std::atomic<uint64_t> g_tagBufCreationEpoch{1ull};
 
 struct SharedSrwLockGuard final {

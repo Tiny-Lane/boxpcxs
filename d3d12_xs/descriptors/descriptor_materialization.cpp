@@ -1261,8 +1261,10 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
     const Heap* rawTwinHeap,
     D3D12_CPU_DESCRIPTOR_HANDLE dstRawVis,
     D3D12_CPU_DESCRIPTOR_HANDLE dstRawStaging,
-    ComPtr<ID3D12Resource>* outExtraShadowRes) const noexcept
+    ComPtr<ID3D12Resource>* outExtraShadowRes,
+    CbvSnapshotPtr* outCbvSnapshot) const noexcept
 {
+    if (outCbvSnapshot) outCbvSnapshot->reset();
     outRetainedRes.Reset();
     outRetainedCounter.Reset();
     outEncodedStride = 0u;
@@ -1301,38 +1303,13 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             (!IsValidCbvDesc(cbvDesc) && !IsStageableUnalignedCbvDesc(cbvDesc))) {
             return false;
         }
-        bool restaged = false;
-        if (cbvRestageFn_.load(std::memory_order_acquire) != nullptr &&
-            effectiveTok.cbv.titleAddr != 0ull && effectiveTok.cbv.titleSize != 0u) {
-            CbvRestageFn fn = nullptr;
-            void* ctx = nullptr;
-            {
-                std::shared_lock cbvLock(cbvRestageLock_);
-                fn = cbvRestageFn_.load(std::memory_order_relaxed);
-                ctx = cbvRestageCtx_;
-            }
-            if (fn) {
-                D3D12_CONSTANT_BUFFER_VIEW_DESC refreshed{};
-                if (FAILED(fn(ctx, effectiveTok.cbv.titleAddr, effectiveTok.cbv.titleSize, refreshed)) ||
-                    !IsValidCbvDesc(refreshed)) {
-                    return false;
-                }
-                cbvDesc = refreshed;
-                restaged = true;
-            }
-        }
-        if (!restaged && !IsValidCbvDesc(cbvDesc)) {
-            const UINT64 srcAddr =
-                (effectiveTok.cbv.titleAddr != 0ull) ? effectiveTok.cbv.titleAddr : cbvDesc.BufferLocation;
-            const UINT srcSize =
-                (effectiveTok.cbv.titleSize != 0u) ? effectiveTok.cbv.titleSize : cbvDesc.SizeInBytes;
-            D3D12_CONSTANT_BUFFER_VIEW_DESC staged{};
-            ComPtr<ID3D12Resource> scratchRes;
-            if (!StageUnalignedCbvToScratch(srcAddr, srcSize, staged, &scratchRes)) {
+        const bool titleBacked = effectiveTok.cbv.titleAddr != 0ull && effectiveTok.cbv.titleSize != 0u;
+        if (titleBacked || !IsValidCbvDesc(cbvDesc)) {
+            const UINT64 srcAddr = titleBacked ? effectiveTok.cbv.titleAddr : cbvDesc.BufferLocation;
+            const UINT srcSize = titleBacked ? effectiveTok.cbv.titleSize : cbvDesc.SizeInBytes;
+            if (!outCbvSnapshot || FAILED(RestageCbv(srcAddr, srcSize, cbvDesc, *outCbvSnapshot))) {
                 return false;
             }
-            cbvDesc = staged;
-            outRetainedRes = std::move(scratchRes);
         }
         if (dstStaging.ptr != 0u) {
             device_->CreateConstantBufferView(&cbvDesc, dstStaging);
@@ -1925,6 +1902,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
             uint32_t encodedStride = 0u;
             UavShadowEntry shadowEntry{};
             D3D12_SHADER_RESOURCE_VIEW_DESC materializedSrvDesc{};
+            CbvSnapshotPtr cbvSnapshot;
             bool materializedOk = false;
             if (isDeferredUmaTex) {
                 if (preMatDeferredOk && preMatDeferredRes) {
@@ -1949,7 +1927,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                     materializedOk = MaterializeCpuMirrorTokenIntoSlot(
                         effectiveTok, matPrimary, matStaging,
                         retainedRes, retainedCounter, encodedStride, &shadowEntry,
-                        &materializedSrvDesc, false, rawHeap, rawPrimary, rawStaging);
+                        &materializedSrvDesc, false, rawHeap, rawPrimary, rawStaging, nullptr, &cbvSnapshot);
                 }
             }
             if (materializedOk) {
@@ -1957,7 +1935,14 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                 const bool unordered = effKind == kCpuMirrorKindUav || effKind == kCpuMirrorKindLazyUav;
                 const auto* srv = isDeferredUmaTex ? &preMatDeferredSrv : &materializedSrvDesc;
                 displacedView = InstallResolvedSlotViewLocked(
-                    heap, slot, retainedRes.Get(), retainedCounter.Get(), unordered, unordered ? nullptr : srv);
+                    heap, slot, retainedRes.Get(), retainedCounter.Get(), unordered, unordered ? nullptr : srv, nullptr, cbvSnapshot);
+                if (cbvSnapshot) {
+                    const auto& views = heap.ViewStripe(slot).views;
+                    const auto it = views.find(slot);
+                    materializedOk = it != views.end() && it->second && it->second->cbvSnapshot == cbvSnapshot;
+                }
+            }
+            if (materializedOk) {
                 heap.SetEncodedStride(slot, encodedStride);
                 if (encodedStride != 0u && heap.liveStrideMapped_.load(std::memory_order_acquire) == nullptr) {
                     (void)heap.AcquireLiveStrideBuffer(device_.Get());

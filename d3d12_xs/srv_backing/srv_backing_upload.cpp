@@ -4,701 +4,220 @@
 
 namespace pc_compat {
 
-HRESULT ScarlettSrvBackingResolver::EnsureCbvSlab(
-    size_t slabIdx,
-    srv_backing::CbvRingState*& outState,
-    std::byte*& outMapped,
-    D3D12_GPU_VIRTUAL_ADDRESS& outGpuBase) noexcept
-{
-    outState = nullptr;
-    outMapped = nullptr;
-    outGpuBase = 0ull;
-    if (!device_ || slabIdx >= srv_backing::kCbvRingMaxSlabs) {
-        return E_INVALIDARG;
-    }
+namespace srv_backing {
 
-    bool newlyCreatedSlab = false;
-    bool createdGpuUploadSlab = false;
-    std::shared_ptr<ScarlettVramBudget> probeBudget;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        probeBudget = vramBudget_;
-    }
-    {
-        std::unique_lock<std::shared_mutex> initLock(cbvStagingMutex_);
-        if (!cbvState_) {
-            try {
-                cbvState_ = std::make_unique<srv_backing::CbvRingState>();
-            } catch (...) {
-                return E_OUTOFMEMORY;
-            }
-            cbvStatePtr_.store(cbvState_.get(), std::memory_order_release);
-        }
-        srv_backing::CbvRingState* state = cbvState_.get();
-        std::byte* existingMapped = state->slabMapped[slabIdx].load(std::memory_order_relaxed);
-        if (!existingMapped) {
-            const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, kCbvRingBytes, 1, 1, 1,
-                                           DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                                           D3D12_RESOURCE_FLAG_NONE};
-            const D3D12_RANGE noRead{0, 0};
-            auto tryCreateAndMap = [&](D3D12_HEAP_TYPE heapType,
-                                       D3D12_RESOURCE_STATES initialState,
-                                       Microsoft::WRL::ComPtr<ID3D12Resource>& outRes,
-                                       void*& outMappedPtr,
-                                       D3D12_GPU_VIRTUAL_ADDRESS& outBaseVa) noexcept -> HRESULT {
-                outRes.Reset();
-                outMappedPtr = nullptr;
-                outBaseVa = 0ull;
-                const D3D12_HEAP_PROPERTIES heap{heapType, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-                                                 D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-                const HRESULT hr = device_->CreateCommittedResource(
-                    &heap, D3D12_HEAP_FLAG_NONE, &desc, initialState, nullptr,
-                    IID_PPV_ARGS(outRes.GetAddressOf()));
-                if (FAILED(hr) || !outRes) {
-                    outRes.Reset();
-                    return FAILED(hr) ? hr : E_FAIL;
-                }
-                const HRESULT mapHr = outRes->Map(0u, &noRead, &outMappedPtr);
-                if (FAILED(mapHr) || !outMappedPtr) {
-                    outMappedPtr = nullptr;
-                    outRes.Reset();
-                    return FAILED(mapHr) ? mapHr : E_FAIL;
-                }
-                outBaseVa = outRes->GetGPUVirtualAddress();
-                if (outBaseVa == 0ull) {
-                    outRes->Unmap(0u, &noRead);
-                    outMappedPtr = nullptr;
-                    outRes.Reset();
-                    return E_FAIL;
-                }
-                return S_OK;
-            };
+// Each slab owns its native resource and budget charge until the last range
+// is released. Free-list metadata is preallocated, so lease destruction cannot
+// fail or silently lose free space.
+struct CbvUploadSlab {
+    static constexpr UINT kBytes = 4u * 1024u * 1024u;
+    static constexpr UINT kBlockBytes = 256u;
+    struct Range { UINT first; UINT count; };
+    Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+    std::byte* mapped = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS gpuBase = 0;
+    std::shared_ptr<ScarlettVramBudget> budget;
+    bool gpuUpload = false;
+    bool accounted = false;
+    std::mutex mutex;
+    std::vector<Range> free;
 
-            Microsoft::WRL::ComPtr<ID3D12Resource> created;
-            void* mapped = nullptr;
-            D3D12_GPU_VIRTUAL_ADDRESS gpuBase = 0ull;
-            HRESULT createHr = E_FAIL;
-            bool hasLocalUploadRoom = true;
-            if (probeBudget) {
-                try {
-                    hasLocalUploadRoom = probeBudget->HasLocalUploadRoom(kCbvRingBytes);
-                } catch (...) {
-                    hasLocalUploadRoom = false;
-                }
-            }
-            if (pc_compat::UseGpuUploadForDynamicBuffer(device_.Get()) && hasLocalUploadRoom) {
-                createHr = tryCreateAndMap(
-                    D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RESOURCE_STATE_COMMON,
-                    created, mapped, gpuBase);
-                if (SUCCEEDED(createHr)) {
-                    createdGpuUploadSlab = true;
-                }
-            }
-            if (FAILED(createHr)) {
-                createHr = tryCreateAndMap(
-                    D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
-                    created, mapped, gpuBase);
-                if (FAILED(createHr)) {
-                    return createHr;
-                }
-            }
-            cbvSlabs_[slabIdx] = std::move(created);
-            existingMapped = static_cast<std::byte*>(mapped);
-            state->slabGpuBase[slabIdx].store(gpuBase, std::memory_order_release);
-            if (slabIdx == 0u) {
-                state->cursor.store(0ull, std::memory_order_relaxed);
-                srv_backing::g_cbvRingCreationEpoch.fetch_add(1ull, std::memory_order_release);
-            }
-            state->slabMapped[slabIdx].store(existingMapped, std::memory_order_release);
-            if (slabIdx == 0u) {
-                std::atomic_ref<std::byte*>(cbvRingMapped_).store(existingMapped, std::memory_order_release);
-            }
-            newlyCreatedSlab = true;
+    ~CbvUploadSlab() noexcept {
+        if (resource && mapped) resource->Unmap(0u, nullptr);
+        resource.Reset();
+        if (accounted && budget) {
+            if (gpuUpload) budget->RecordPooledGpuUploadFree(kBytes);
+            else budget->RecordStagingFree(kBytes);
         }
-        outState = state;
-        outMapped = existingMapped;
-        outGpuBase = state->slabGpuBase[slabIdx].load(std::memory_order_relaxed);
     }
-    if (newlyCreatedSlab) {
-        std::shared_ptr<ScarlettVramBudget> budget;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (createdGpuUploadSlab) {
-                cbvRingAccountedL1Bytes_ += kCbvRingBytes;
-            } else {
-                cbvRingAccountedL0Bytes_ += kCbvRingBytes;
+    HRESULT Init(ID3D12Device* device, std::shared_ptr<ScarlettVramBudget> b) {
+        free.reserve(kBytes / kBlockBytes + 1u);
+        free.push_back({0u, kBytes / kBlockBytes});
+        budget = std::move(b);
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, kBytes, 1, 1, 1,
+            DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        const D3D12_RANGE noRead{0, 0};
+        const auto create = [&](D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state) noexcept {
+            const D3D12_HEAP_PROPERTIES hp{type, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+            HRESULT hr = device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE,
+                &desc, state, nullptr, IID_PPV_ARGS(resource.ReleaseAndGetAddressOf()));
+            if (FAILED(hr)) return hr;
+            if (!resource) return E_FAIL;
+            void* ptr = nullptr;
+            hr = resource->Map(0u, &noRead, &ptr);
+            if (FAILED(hr) || !ptr) {
+                resource.Reset();
+                return FAILED(hr) ? hr : E_FAIL;
             }
-            budget = vramBudget_;
+            mapped = static_cast<std::byte*>(ptr);
+            gpuBase = resource->GetGPUVirtualAddress();
+            if (!gpuBase || (gpuBase & 255u)) {
+                resource->Unmap(0u, &noRead);
+                mapped = nullptr;
+                resource.Reset();
+                return E_FAIL;
+            }
+            return S_OK;
+        };
+        HRESULT hr = E_FAIL;
+        if (UseGpuUploadForDynamicBuffer(device) &&
+            (!budget || budget->HasLocalUploadRoom(kBytes))) {
+            hr = create(D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RESOURCE_STATE_COMMON);
+            gpuUpload = SUCCEEDED(hr);
         }
+        if (FAILED(hr)) {
+            hr = create(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        }
+        if (FAILED(hr)) return hr;
         if (budget) {
-            if (createdGpuUploadSlab) {
-                budget->RecordPooledGpuUploadAlloc(kCbvRingBytes);
-            } else {
-                budget->RecordStagingAlloc(kCbvRingBytes);
+            if (gpuUpload) budget->RecordPooledGpuUploadAlloc(kBytes);
+            else budget->RecordStagingAlloc(kBytes);
+            accounted = true;
+        }
+        return S_OK;
+    }
+    bool Allocate(UINT count, UINT& first) noexcept {
+        std::lock_guard lock(mutex);
+        for (auto it = free.begin(); it != free.end(); ++it) {
+            if (it->count < count) continue;
+            first = it->first;
+            it->first += count;
+            it->count -= count;
+            if (!it->count) free.erase(it);
+            return true;
+        }
+        return false;
+    }
+    void Release(UINT first, UINT count) noexcept {
+        std::lock_guard lock(mutex);
+        auto it = std::lower_bound(free.begin(), free.end(), first,
+            [](const Range& r, UINT pos) { return r.first < pos; });
+        if (it != free.begin()) {
+            auto prev = it - 1;
+            if (prev->first + prev->count == first) {
+                prev->count += count;
+                if (it != free.end() && prev->first + prev->count == it->first) {
+                    prev->count += it->count;
+                    free.erase(it);
+                }
+                return;
             }
         }
+        if (it != free.end() && first + count == it->first) {
+            it->first = first;
+            it->count += count;
+        } else {
+            free.insert(it, Range{first, count});
+        }
     }
-    return (outState && outMapped && outGpuBase != 0ull) ? S_OK : E_FAIL;
-}
+    bool Empty() noexcept {
+        std::lock_guard lock(mutex);
+        return free.size() == 1u && free.front().count == kBytes / kBlockBytes;
+    }
+};
 
-// Stages a title UMA constant buffer (including Xbox 16B/64B-aligned sizes
-// such as 96B, 128B, 480B) into a 256-byte-aligned Desktop UPLOAD ring so
-// CreateConstantBufferView succeeds with real uniform data and 0 Debug errors.
-// Unmapped/unreadable addresses fail cleanly (E_NOINTERFACE) without touching GPU.
+struct CbvRangeLease {
+    std::shared_ptr<CbvUploadSlab> slab;
+    UINT first = 0;
+    UINT count = 0;
+    ~CbvRangeLease() noexcept {
+        if (slab) slab->Release(first, count);
+    }
+};
+
+} // namespace srv_backing
+
 HRESULT ScarlettSrvBackingResolver::StageConstantBufferView(
-    UINT64 titleAddr, UINT titleSizeBytes,
-    D3D12_CONSTANT_BUFFER_VIEW_DESC& outDesc) noexcept
+    UINT64 titleAddr, UINT titleSizeBytes, D3D12_CONSTANT_BUFFER_VIEW_DESC& outDesc,
+    ScarlettDescriptorBridge::CbvSnapshotPtr& outSnapshot) noexcept
 {
     outDesc = {};
-    if (!device_ || !titleAddr || !titleSizeBytes || titleSizeBytes > kMaxCbvBytes) {
+    outSnapshot.reset();
+    const auto fail = [&](HRESULT hr) noexcept {
         cbvFailed_.fetch_add(1u, std::memory_order_relaxed);
-        return E_INVALIDARG;
-    }
+        return hr;
+    };
+    if (!device_ || !titleAddr || !titleSizeBytes || titleSizeBytes > kMaxCbvBytes)
+        return fail(E_INVALIDARG);
     const UINT alignedSize = static_cast<UINT>(srv_backing::AlignUp256(titleSizeBytes));
-    if (alignedSize == 0u || alignedSize > kMaxCbvBytes) {
-        cbvFailed_.fetch_add(1u, std::memory_order_relaxed);
-        return E_INVALIDARG;
-    }
-
-    // Multi-slab ring: starts with 1 x 4 MiB slab and lazily grows up to 8 x 4 MiB = 32 MiB
-    // as cursor advances (24 MiB safe memo window, 8 MiB safety margin).
-    // 64 KiB per-thread slices cut shared cursor atomics 4x and divide 4 MiB evenly (0 boundary splits).
-    constexpr UINT64 kCbvTotalRingBytes = kCbvRingBytes * static_cast<UINT64>(srv_backing::kCbvRingMaxSlabs);
-    constexpr UINT64 kCbvSliceBytes = 64ull * 1024ull;
-    static_assert(kMaxCbvBytes <= 65536u);
-    constexpr UINT64 kCbvMemoSafeWindowBytes = (kCbvTotalRingBytes * 3ull) / 4ull;
-    constexpr UINT64 kCbvMemoCursorRefreshMargin = 2ull * 1024ull * 1024ull;
-    static_assert((kCbvRingBytes & (kCbvRingBytes - 1ull)) == 0ull);
-    static_assert((srv_backing::kCbvRingMaxSlabs & (srv_backing::kCbvRingMaxSlabs - 1u)) == 0u);
-    static_assert((kCbvRingBytes % kCbvSliceBytes) == 0ull);
-    static_assert(kCbvSliceBytes >= kMaxCbvBytes);
-    static_assert(kCbvTotalRingBytes - kCbvMemoSafeWindowBytes >= 4ull * 1024ull * 1024ull);
-
-    // Lock-free hot path: acquire-load slab-0 gate; take mutex only on one-time cold init.
-    std::byte* mappedBase0 =
-        std::atomic_ref<std::byte*>(cbvRingMapped_).load(std::memory_order_acquire);
-    if (!mappedBase0) {
-        // Cold path: verify readability before creating the GPU upload ring so
-        // unmapped addresses fail cleanly without allocating VRAM.
-        std::byte probeByte{};
-        if (!srv_backing::SafeSehReadAddress(titleAddr, &probeByte, 1u)) {
-            cbvFailed_.fetch_add(1u, std::memory_order_relaxed);
-            return E_NOINTERFACE;
+    // Capture the title bytes once, outside allocator locks. The hash is over
+    // exactly the same bytes copied into the immutable GPU snapshot.
+    alignas(64) std::array<std::byte, kMaxCbvBytes> bytes;
+    uint64_t lo = 0, hi = 0, head = 0;
+    uint32_t tail = 0;
+    if (!srv_backing::SafeCopyAndHashCbv128(titleAddr, bytes.data(), titleSizeBytes,
+            alignedSize, lo, hi, head, tail))
+        return fail(E_NOINTERFACE);
+    try {
+        std::shared_ptr<ScarlettVramBudget> budget;
+        {
+            std::lock_guard lock(mutex_);
+            budget = vramBudget_;
         }
-        srv_backing::CbvRingState* initState = nullptr;
-        D3D12_GPU_VIRTUAL_ADDRESS gpuBase0 = 0ull;
-        const HRESULT initHr = EnsureCbvSlab(0u, initState, mappedBase0, gpuBase0);
-        if (FAILED(initHr) || !initState || !mappedBase0) {
-            cbvFailed_.fetch_add(1u, std::memory_order_relaxed);
-            return FAILED(initHr) ? initHr : E_FAIL;
-        }
-    }
-
-    const uint64_t ringEpoch = srv_backing::g_cbvRingCreationEpoch.load(std::memory_order_acquire);
-
-    // Consolidated single-TLS CBV staging state (zero dynamic destructors, 1 TLS lookup per call).
-    constexpr uint32_t kCbvExactStatThreshold = 64u;
-    constexpr uint32_t kCbvStatFlushBatch = 256u;
-    constexpr size_t kTlCbvMemoSets = 2048u;
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable: 4324) // Intentional 64-byte single-cache-line memo slot
-#endif
-    struct alignas(64) TlCbvMemoEntry {
-        uint64_t ownerEpochTag = 0ull; // Fused owner pointer ^ mixed ringEpoch
-        UINT64 titleAddr = 0ull;
-        uint64_t hashLo = 0ull;
-        uint64_t hashHi = 0ull;
-        uint64_t headWord = 0ull;
-        UINT64 monotonicStart = 0ull;
-        D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
-        uint32_t tailWordLo = 0u;
-        UINT16 titleSizeM1 = 0u;      // titleSizeBytes - 1 (covers 1..65536)
-        UINT16 alignedBlocksM1 = 0u;  // (alignedSize >> 8) - 1 (covers 256..65536)
-    };
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
-    static_assert(sizeof(TlCbvMemoEntry) == 64u);
-    struct TlCbvState {
-        const ScarlettSrvBackingResolver* owner = nullptr;
-        std::byte* mappedBase0 = nullptr;
-        srv_backing::CbvRingState* state = nullptr;
-        uint64_t ringEpoch = 0ull;
-        UINT64 rawSliceStart = 0ull;
-        std::byte* slabMapped = nullptr;
-        D3D12_GPU_VIRTUAL_ADDRESS slabGpuBase = 0ull;
-        UINT64 cursor = 0ull;
-        UINT64 end = 0ull;
-        UINT64 largeRawSliceStart = 0ull;
-        std::byte* largeSlabMapped = nullptr;
-        D3D12_GPU_VIRTUAL_ADDRESS largeSlabGpuBase = 0ull;
-        UINT64 largeCursor = 0ull;
-        UINT64 largeEnd = 0ull;
-        UINT64 observedCursor = 0ull;
-        uint32_t ownerStagedCount = 0u;
-        uint32_t pendingStaged = 0u;
-        uint32_t callsSinceCursorPoll = 0u;
-        // bit 0: MRU way (0/1), bit 1: way0 promoted to L2, bit 2: way1 promoted to L2
-        std::array<uint8_t, kTlCbvMemoSets> mruAndPromo{};
-        std::array<std::array<TlCbvMemoEntry, 2u>, kTlCbvMemoSets> memo{};
-    };
-    static thread_local TlCbvState tlState{};
-
-    if (tlState.owner != this ||
-        tlState.mappedBase0 != mappedBase0 ||
-        tlState.ringEpoch != ringEpoch ||
-        !tlState.state) {
-        srv_backing::CbvRingState* curState = cbvStatePtr_.load(std::memory_order_acquire);
-        if (!curState) {
-            cbvFailed_.fetch_add(1u, std::memory_order_relaxed);
-            return E_FAIL;
-        }
-        tlState.owner = this;
-        tlState.mappedBase0 = mappedBase0;
-        tlState.state = curState;
-        tlState.ringEpoch = ringEpoch;
-        tlState.rawSliceStart = 0ull;
-        tlState.slabMapped = nullptr;
-        tlState.slabGpuBase = 0ull;
-        tlState.cursor = 0ull;
-        tlState.end = 0ull;
-        tlState.largeRawSliceStart = 0ull;
-        tlState.largeSlabMapped = nullptr;
-        tlState.largeSlabGpuBase = 0ull;
-        tlState.largeCursor = 0ull;
-        tlState.largeEnd = 0ull;
-        tlState.observedCursor = 0ull;
-        tlState.ownerStagedCount = 0u;
-        tlState.pendingStaged = 0u;
-        tlState.callsSinceCursorPoll = 0u;
-    }
-    srv_backing::CbvRingState* const state = tlState.state;
-
-    const auto recordCbvStaged = [&]() noexcept {
-        if (tlState.ownerStagedCount < kCbvExactStatThreshold) {
-            ++tlState.ownerStagedCount;
-            cbvStaged_.fetch_add(1u, std::memory_order_relaxed);
-            return;
-        }
-        const uint32_t pending = ++tlState.pendingStaged;
-        if (pending >= kCbvStatFlushBatch) {
-            tlState.pendingStaged = 0u;
-            cbvStaged_.fetch_add(pending, std::memory_order_relaxed);
-        }
-    };
-
-    auto pollObservedCursor = [&](bool force) noexcept -> UINT64 {
-        if (force || ++tlState.callsSinceCursorPoll >= 64u || tlState.observedCursor == 0ull) {
-            tlState.callsSinceCursorPoll = 0u;
-            const UINT64 cur = state->cursor.load(std::memory_order_relaxed);
-            if (cur > tlState.observedCursor) {
-                tlState.observedCursor = cur;
-            }
-        }
-        return tlState.observedCursor;
-    };
-
-    auto resolveSlabForRawPos = [&](UINT64 rawPos,
-                                    std::byte*& outSlabMapped,
-                                    D3D12_GPU_VIRTUAL_ADDRESS& outSlabGpuBase) noexcept -> HRESULT {
-        const size_t slabIdx =
-            static_cast<size_t>((rawPos / kCbvRingBytes) & (srv_backing::kCbvRingMaxSlabs - 1u));
-        std::byte* m = state->slabMapped[slabIdx].load(std::memory_order_acquire);
-        if (m) {
-            outSlabMapped = m;
-            outSlabGpuBase = state->slabGpuBase[slabIdx].load(std::memory_order_relaxed);
-            return S_OK;
-        }
-        srv_backing::CbvRingState* dummyState = nullptr;
-        return EnsureCbvSlab(slabIdx, dummyState, outSlabMapped, outSlabGpuBase);
-    };
-
-    const uint64_t ownerEpochTag =
-        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this)) ^
-        (ringEpoch * 0x9E3779B97F4A7C15ull);
-    const UINT16 titleSizeM1 = static_cast<UINT16>(titleSizeBytes - 1u);
-    const UINT16 alignedBlocksM1 = static_cast<UINT16>((alignedSize >> 8u) - 1u);
-
-    const auto publishToSharedMemo = [&](size_t l2IdxArg,
-                                         UINT64 monotonicVal,
-                                         uint64_t hLo,
-                                         uint64_t hHi,
-                                         uint64_t headW,
-                                         uint32_t tailW) noexcept {
-        auto& l2 = state->sharedMemo[l2IdxArg];
-        uint64_t seq = l2.seq.load(std::memory_order_relaxed);
-        if ((seq & 1ull) == 0ull &&
-            l2.seq.compare_exchange_strong(seq, seq + 1ull,
-                                           std::memory_order_acquire,
-                                           std::memory_order_relaxed)) {
-            l2.ownerEpochTag.store(ownerEpochTag, std::memory_order_relaxed);
-            l2.titleAddr.store(titleAddr, std::memory_order_relaxed);
-            l2.hashLo.store(hLo, std::memory_order_relaxed);
-            l2.hashHi.store(hHi, std::memory_order_relaxed);
-            l2.headWord.store(headW, std::memory_order_relaxed);
-            l2.monotonicStart.store(monotonicVal, std::memory_order_relaxed);
-            const uint64_t packedSizeTail =
-                static_cast<uint64_t>(titleSizeM1) |
-                (static_cast<uint64_t>(alignedBlocksM1) << 16u) |
-                (static_cast<uint64_t>(tailW) << 32u);
-            l2.sizeAndTail.store(packedSizeTail, std::memory_order_relaxed);
-            l2.seq.store(seq + 2ull, std::memory_order_release);
-        }
-    };
-
-    uint64_t keyMix = titleAddr ^ (static_cast<uint64_t>(titleSizeBytes) * 0x9E3779B97F4A7C15ull);
-    keyMix ^= keyMix >> 33u;
-    keyMix *= 0xFF51AFD7ED558CCDull;
-    keyMix ^= keyMix >> 33u;
-    const size_t setIdx = static_cast<size_t>(keyMix) & (kTlCbvMemoSets - 1u);
-    const size_t l2Idx = static_cast<size_t>(keyMix) & (srv_backing::kSharedCbvMemoSlots - 1u);
-    auto& memoSet = tlState.memo[setIdx];
-    size_t hitWay = 2u;
-    for (size_t w = 0u; w < 2u; ++w) {
-        const auto& e = memoSet[w];
-        if (e.ownerEpochTag == ownerEpochTag &&
-            e.titleAddr == titleAddr &&
-            e.titleSizeM1 == titleSizeM1 &&
-            e.alignedBlocksM1 == alignedBlocksM1) {
-            hitWay = w;
-            break;
-        }
-    }
-    const size_t targetWay = (hitWay < 2u)
-        ? hitWay
-        : (((tlState.mruAndPromo[setIdx] & 1u) == 0u) ? 1u : 0u);
-    TlCbvMemoEntry* const memoSlot = &memoSet[targetWay];
-    const uint8_t promoBit = static_cast<uint8_t>(2u << targetWay);
-
-    const auto adoptL1MemoEntry = [&](UINT64 monStart,
-                                      D3D12_GPU_VIRTUAL_ADDRESS hitGpuVa,
-                                      uint64_t hLo,
-                                      uint64_t hHi,
-                                      uint64_t headW,
-                                      uint32_t tailW) noexcept {
-        memoSlot->ownerEpochTag = ownerEpochTag;
-        memoSlot->titleAddr = titleAddr;
-        memoSlot->titleSizeM1 = titleSizeM1;
-        memoSlot->alignedBlocksM1 = alignedBlocksM1;
-        memoSlot->hashLo = hLo;
-        memoSlot->hashHi = hHi;
-        memoSlot->headWord = headW;
-        memoSlot->tailWordLo = tailW;
-        memoSlot->monotonicStart = monStart;
-        memoSlot->gpuVa = hitGpuVa;
-        tlState.mruAndPromo[setIdx] =
-            static_cast<uint8_t>(((tlState.mruAndPromo[setIdx] & 0x6u) | promoBit) | static_cast<uint8_t>(targetWay));
-        outDesc.BufferLocation = hitGpuVa;
-        outDesc.SizeInBytes = alignedSize;
-        recordCbvStaged();
-    };
-
-    // Lock-free seqlock L2 lookup using an already-computed content hash (0 extra title reads).
-    const auto tryHitSharedMemoKnownHash = [&](uint64_t hLo, uint64_t hHi,
-                                               uint64_t headW, uint32_t tailW) noexcept -> bool {
-        const auto& l2 = state->sharedMemo[l2Idx];
-        const uint64_t s1 = l2.seq.load(std::memory_order_acquire);
-        if ((s1 & 1ull) != 0ull || s1 == 0ull) return false;
-        const uint64_t l2Tag = l2.ownerEpochTag.load(std::memory_order_relaxed);
-        const UINT64 l2Addr = l2.titleAddr.load(std::memory_order_relaxed);
-        const uint64_t l2SizeTail = l2.sizeAndTail.load(std::memory_order_relaxed);
-        const UINT16 l2TitleSizeM1 = static_cast<UINT16>(l2SizeTail & 0xFFFFull);
-        const UINT16 l2AlignedBlocksM1 = static_cast<UINT16>((l2SizeTail >> 16u) & 0xFFFFull);
-        const uint32_t l2TailLo = static_cast<uint32_t>(l2SizeTail >> 32u);
-        if (l2Tag != ownerEpochTag || l2Addr != titleAddr ||
-            l2TitleSizeM1 != titleSizeM1 || l2AlignedBlocksM1 != alignedBlocksM1 ||
-            l2TailLo != tailW) {
-            return false;
-        }
-        const uint64_t l2HashLo = l2.hashLo.load(std::memory_order_relaxed);
-        const uint64_t l2HashHi = l2.hashHi.load(std::memory_order_relaxed);
-        const uint64_t l2Head = l2.headWord.load(std::memory_order_relaxed);
-        const UINT64 l2Monotonic = l2.monotonicStart.load(std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (l2.seq.load(std::memory_order_relaxed) != s1 ||
-            l2HashLo != hLo || l2HashHi != hHi || l2Head != headW) {
-            return false;
-        }
-        const UINT64 l2End = l2Monotonic + static_cast<UINT64>(alignedSize);
-        const bool nearBoundary =
-            (tlState.observedCursor < l2End) ||
-            ((tlState.observedCursor - l2Monotonic) >=
-             (kCbvMemoSafeWindowBytes - kCbvMemoCursorRefreshMargin));
-        const UINT64 curCursor = pollObservedCursor(nearBoundary);
-        if (curCursor < l2End || (curCursor - l2Monotonic) >= kCbvMemoSafeWindowBytes) {
-            return false;
-        }
-        const size_t l2SlabIdx = static_cast<size_t>(
-            (l2Monotonic / kCbvRingBytes) & (srv_backing::kCbvRingMaxSlabs - 1u));
-        const D3D12_GPU_VIRTUAL_ADDRESS l2SlabGpuBase =
-            state->slabGpuBase[l2SlabIdx].load(std::memory_order_acquire);
-        if (l2SlabGpuBase == 0ull) return false;
-        const D3D12_GPU_VIRTUAL_ADDRESS hitGpuVa =
-            l2SlabGpuBase + (l2Monotonic & (kCbvRingBytes - 1ull));
-        adoptL1MemoEntry(l2Monotonic, hitGpuVa, l2HashLo, l2HashHi, l2Head, l2TailLo);
-        return true;
-    };
-
-    // Lock-free seqlock L2 lookup with full title-memory verification (1 = hit, 0 = miss, -1 = fault).
-    const auto tryHitSharedMemoAndVerify = [&]() noexcept -> int {
-        const auto& l2 = state->sharedMemo[l2Idx];
-        const uint64_t s1 = l2.seq.load(std::memory_order_acquire);
-        if ((s1 & 1ull) != 0ull || s1 == 0ull) return 0;
-        const uint64_t l2Tag = l2.ownerEpochTag.load(std::memory_order_relaxed);
-        const UINT64 l2Addr = l2.titleAddr.load(std::memory_order_relaxed);
-        const uint64_t l2SizeTail = l2.sizeAndTail.load(std::memory_order_relaxed);
-        const UINT16 l2TitleSizeM1 = static_cast<UINT16>(l2SizeTail & 0xFFFFull);
-        const UINT16 l2AlignedBlocksM1 = static_cast<UINT16>((l2SizeTail >> 16u) & 0xFFFFull);
-        if (l2Tag != ownerEpochTag || l2Addr != titleAddr ||
-            l2TitleSizeM1 != titleSizeM1 || l2AlignedBlocksM1 != alignedBlocksM1) {
-            return 0;
-        }
-        const uint64_t l2HashLo = l2.hashLo.load(std::memory_order_relaxed);
-        const uint64_t l2HashHi = l2.hashHi.load(std::memory_order_relaxed);
-        const uint64_t l2Head = l2.headWord.load(std::memory_order_relaxed);
-        const UINT64 l2Monotonic = l2.monotonicStart.load(std::memory_order_relaxed);
-        const uint32_t l2TailLo = static_cast<uint32_t>(l2SizeTail >> 32u);
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (l2.seq.load(std::memory_order_relaxed) != s1) return 0;
-        const UINT64 l2End = l2Monotonic + static_cast<UINT64>(alignedSize);
-        const bool nearBoundary =
-            (tlState.observedCursor < l2End) ||
-            ((tlState.observedCursor - l2Monotonic) >=
-             (kCbvMemoSafeWindowBytes - kCbvMemoCursorRefreshMargin));
-        const UINT64 curCursor = pollObservedCursor(nearBoundary);
-        if (curCursor < l2End || (curCursor - l2Monotonic) >= kCbvMemoSafeWindowBytes) {
-            return 0;
-        }
-        const size_t l2SlabIdx = static_cast<size_t>(
-            (l2Monotonic / kCbvRingBytes) & (srv_backing::kCbvRingMaxSlabs - 1u));
-        const D3D12_GPU_VIRTUAL_ADDRESS l2SlabGpuBase =
-            state->slabGpuBase[l2SlabIdx].load(std::memory_order_acquire);
-        if (l2SlabGpuBase == 0ull) return 0;
-        uint64_t checkLo = 0ull;
-        uint64_t checkHi = 0ull;
-        const int hashState = srv_backing::SafeHashCbv128(
-            titleAddr, titleSizeBytes, /*checkHead=*/(titleSizeBytes >= 8u),
-            l2Head, l2TailLo, checkLo, checkHi);
-        if (hashState < 0) return -1;
-        if (hashState > 0 && checkLo == l2HashLo && checkHi == l2HashHi) {
-            const D3D12_GPU_VIRTUAL_ADDRESS hitGpuVa =
-                l2SlabGpuBase + (l2Monotonic & (kCbvRingBytes - 1ull));
-            adoptL1MemoEntry(l2Monotonic, hitGpuVa, l2HashLo, l2HashHi, l2Head, l2TailLo);
-            return 1;
-        }
-        return 0;
-    };
-
-    if (hitWay < 2u) {
-        const UINT64 monotonicEnd = memoSlot->monotonicStart + static_cast<UINT64>(alignedSize);
-        const bool nearBoundary =
-            (tlState.observedCursor < monotonicEnd) ||
-            ((tlState.observedCursor - memoSlot->monotonicStart) >=
-             (kCbvMemoSafeWindowBytes - kCbvMemoCursorRefreshMargin));
-        const UINT64 curCursor = pollObservedCursor(nearBoundary);
-        if (curCursor >= monotonicEnd &&
-            (curCursor - memoSlot->monotonicStart) < kCbvMemoSafeWindowBytes) {
-            // If this thread's slice has contiguous room and is not lapped, fuse verify+copy
-            // into a single SEH frame so same-VA mutations avoid two noinline SEH calls.
-            const bool sliceReady =
-                (tlState.slabMapped != nullptr &&
-                 tlState.end > 0ull &&
-                 tlState.cursor + alignedSize <= tlState.end &&
-                 curCursor >= tlState.rawSliceStart &&
-                 (curCursor - tlState.rawSliceStart) < kCbvMemoSafeWindowBytes);
-            const auto markHitAndMaybePromote = [&]() noexcept {
-                uint8_t curMeta = tlState.mruAndPromo[setIdx];
-                if ((curMeta & promoBit) == 0u) {
-                    publishToSharedMemo(
-                        l2Idx, memoSlot->monotonicStart, memoSlot->hashLo, memoSlot->hashHi,
-                        memoSlot->headWord, memoSlot->tailWordLo);
-                    curMeta |= promoBit;
-                }
-                tlState.mruAndPromo[setIdx] = static_cast<uint8_t>((curMeta & 0x6u) | static_cast<uint8_t>(hitWay));
-            };
-            if (sliceReady) {
-                const srv_backing::CbvVerifyExpect expect{
-                    memoSlot->hashLo, memoSlot->hashHi, memoSlot->headWord,
-                    memoSlot->tailWordLo, titleSizeBytes, alignedSize};
-                srv_backing::CbvHashResult hashRes{};
-                const int fused = srv_backing::SafeTryVerifyOrCopyCbv128(
-                    titleAddr, tlState.slabMapped + tlState.cursor, expect, hashRes);
-                if (fused < 0) {
-                    cbvFailed_.fetch_add(1u, std::memory_order_relaxed);
-                    return E_NOINTERFACE;
-                }
-                if (fused > 0) {
-                    markHitAndMaybePromote();
-                    outDesc.BufferLocation = memoSlot->gpuVa;
-                    outDesc.SizeInBytes = alignedSize;
-                    recordCbvStaged();
-                    return S_OK;
-                }
-                // Content mutated relative to this thread's L1. Before consuming our slice
-                // and publishing a duplicate VA, check if another worker thread already staged
-                // this exact new content into L2 (zero extra title reads).
-                if (tryHitSharedMemoKnownHash(
-                        hashRes.hashLo, hashRes.hashHi, hashRes.headWord, hashRes.tailWordLo)) {
-                    return S_OK;
-                }
-                // Genuine new CBV content; commit the already-copied bytes in our slice.
-                const UINT64 newMonotonic = tlState.rawSliceStart + tlState.cursor;
-                const D3D12_GPU_VIRTUAL_ADDRESS newGpuVa = tlState.slabGpuBase + tlState.cursor;
-                tlState.cursor += alignedSize;
-                adoptL1MemoEntry(
-                    newMonotonic, newGpuVa, hashRes.hashLo, hashRes.hashHi,
-                    hashRes.headWord, hashRes.tailWordLo);
-                publishToSharedMemo(
-                    l2Idx, newMonotonic, hashRes.hashLo, hashRes.hashHi,
-                    hashRes.headWord, hashRes.tailWordLo);
-                return S_OK;
-            }
-            uint64_t checkLo = 0ull;
-            uint64_t checkHi = 0ull;
-            const int hashState = srv_backing::SafeHashCbv128(
-                titleAddr, titleSizeBytes, /*checkHead=*/(titleSizeBytes >= 8u),
-                memoSlot->headWord, memoSlot->tailWordLo, checkLo, checkHi);
-            if (hashState < 0) {
-                cbvFailed_.fetch_add(1u, std::memory_order_relaxed);
-                return E_NOINTERFACE;
-            }
-            if (hashState > 0 && checkLo == memoSlot->hashLo && checkHi == memoSlot->hashHi) {
-                markHitAndMaybePromote();
-                outDesc.BufferLocation = memoSlot->gpuVa;
-                outDesc.SizeInBytes = alignedSize;
-                recordCbvStaged();
+        std::lock_guard lock(cbvStagingMutex_);
+        if (!cbvState_) cbvState_ = std::make_unique<srv_backing::CbvUploadState>();
+        auto& state = *cbvState_;
+        uint64_t key = titleAddr ^ (uint64_t{titleSizeBytes} * 0x9E3779B97F4A7C15ull);
+        key ^= key >> 33u;
+        key *= 0xFF51AFD7ED558CCDull;
+        key ^= key >> 33u;
+        auto& memo = state.memo[key & (srv_backing::kSharedCbvMemoSlots - 1u)];
+        if (memo.titleAddr == titleAddr && memo.titleSize == titleSizeBytes &&
+            memo.hashLo == lo && memo.hashHi == hi && memo.head == head && memo.tail == tail) {
+            if (auto hit = memo.snapshot.lock()) {
+                outDesc = hit->desc;
+                outSnapshot = std::move(hit);
+                cbvStaged_.fetch_add(1u, std::memory_order_relaxed);
                 return S_OK;
             }
         }
-    }
-    // Consult shared L2 on L1 miss, L1 window expiry, or !sliceReady L1 content mismatch
-    // so worker threads converge on a single canonical BufferLocation per CBV version.
-    const int l2Res = tryHitSharedMemoAndVerify();
-    if (l2Res > 0) {
+        // A memo is weak. Only descriptors/recordings (and current staging)
+        // keep ranges alive. Keep one empty slab for reuse; return the rest.
+        bool keptEmpty = false;
+        state.slabs.erase(std::remove_if(state.slabs.begin(), state.slabs.end(),
+            [&](const auto& slab) {
+                if (!slab->Empty()) return false;
+                if (keptEmpty) return true;
+                keptEmpty = true;
+                return false;
+            }), state.slabs.end());
+        auto lease = std::make_shared<srv_backing::CbvRangeLease>();
+        auto snapshot = std::make_shared<ScarlettDescriptorBridge::CbvSnapshot>();
+        constexpr UINT block = srv_backing::CbvUploadSlab::kBlockBytes;
+        const UINT count = alignedSize / block;
+        for (const auto& slab : state.slabs) {
+            if (slab->Allocate(count, lease->first)) {
+                lease->slab = slab;
+                break;
+            }
+        }
+        if (!lease->slab) {
+            auto slab = std::make_shared<srv_backing::CbvUploadSlab>();
+            const HRESULT hr = slab->Init(device_.Get(), std::move(budget));
+            if (FAILED(hr)) return fail(hr);
+            state.slabs.push_back(slab);
+            if (!slab->Allocate(count, lease->first)) return fail(E_UNEXPECTED);
+            lease->slab = std::move(slab);
+        }
+        lease->count = count;
+        auto& slab = *lease->slab;
+        const UINT offset = lease->first * block;
+        std::memcpy(slab.mapped + offset, bytes.data(), alignedSize);
+        // Publish only after WC upload writes are visible.
+        _mm_sfence();
+        snapshot->desc = {slab.gpuBase + offset, alignedSize};
+        snapshot->backing = std::move(lease);
+        memo = {titleAddr, titleSizeBytes, lo, hi, head, tail, snapshot};
+        outDesc = snapshot->desc;
+        outSnapshot = std::move(snapshot);
+        cbvStaged_.fetch_add(1u, std::memory_order_relaxed);
         return S_OK;
+    } catch (const std::bad_alloc&) {
+        return fail(E_OUTOFMEMORY);
+    } catch (...) {
+        return fail(E_FAIL);
     }
-    if (l2Res < 0) {
-        cbvFailed_.fetch_add(1u, std::memory_order_relaxed);
-        return E_NOINTERFACE;
-    }
-
-    UINT64 monotonicStart = 0ull;
-    std::byte* dstPtr = nullptr;
-    D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
-    uint8_t allocSliceKind = 0u; // 1 = normal slice, 2 = large slice
-
-    // Preserve active small-CBV slice when a rare >16 KiB CBV does not fit in remaining space.
-    const bool useDedicatedLargeSlice =
-        (alignedSize > 16384u && tlState.slabMapped != nullptr &&
-         tlState.end > 0ull && tlState.cursor + alignedSize > tlState.end);
-    if (!useDedicatedLargeSlice) {
-        bool needNewSlice = (tlState.slabMapped == nullptr ||
-                             tlState.end == 0ull ||
-                             tlState.cursor + alignedSize > tlState.end);
-        if (!needNewSlice) {
-            const UINT64 curCursor = pollObservedCursor(/*force=*/false);
-            if (curCursor < tlState.rawSliceStart ||
-                (curCursor - tlState.rawSliceStart) >= kCbvMemoSafeWindowBytes) {
-                needNewSlice = true;
-            }
-        }
-        if (needNewSlice) {
-            if (tlState.pendingStaged > 0u) {
-                const uint32_t pending = tlState.pendingStaged;
-                tlState.pendingStaged = 0u;
-                cbvStaged_.fetch_add(pending, std::memory_order_relaxed);
-            }
-            const UINT64 rawSliceStart = state->cursor.fetch_add(kCbvSliceBytes, std::memory_order_relaxed);
-            std::byte* slabMapped = nullptr;
-            D3D12_GPU_VIRTUAL_ADDRESS slabGpuBase = 0ull;
-            const HRESULT slabHr = resolveSlabForRawPos(rawSliceStart, slabMapped, slabGpuBase);
-            if (FAILED(slabHr) || !slabMapped || slabGpuBase == 0ull) {
-                cbvFailed_.fetch_add(1u, std::memory_order_relaxed);
-                return FAILED(slabHr) ? slabHr : E_OUTOFMEMORY;
-            }
-            const UINT64 sliceOff = rawSliceStart & (kCbvRingBytes - 1ull);
-            tlState.rawSliceStart = rawSliceStart;
-            tlState.slabMapped = slabMapped + sliceOff;
-            tlState.slabGpuBase = slabGpuBase + sliceOff;
-            tlState.cursor = 0ull;
-            tlState.end = kCbvSliceBytes;
-            tlState.observedCursor = rawSliceStart + kCbvSliceBytes;
-            tlState.callsSinceCursorPoll = 0u;
-        }
-        monotonicStart = tlState.rawSliceStart + tlState.cursor;
-        dstPtr = tlState.slabMapped + tlState.cursor;
-        gpuVa = tlState.slabGpuBase + tlState.cursor;
-        tlState.cursor += alignedSize;
-        allocSliceKind = 1u;
-    } else {
-        // Pack large CBVs (16 KiB < alignedSize <= 64 KiB) into a secondary 64 KiB TLS slice
-        // so 20-32 KiB CBVs pack 2-3x per atomic cursor bump instead of burning a whole slice each.
-        bool needNewLarge = (tlState.largeSlabMapped == nullptr ||
-                             tlState.largeEnd == 0ull ||
-                             tlState.largeCursor + alignedSize > tlState.largeEnd);
-        if (!needNewLarge) {
-            const UINT64 curCursor = pollObservedCursor(/*force=*/false);
-            if (curCursor < tlState.largeRawSliceStart ||
-                (curCursor - tlState.largeRawSliceStart) >= kCbvMemoSafeWindowBytes) {
-                needNewLarge = true;
-            }
-        }
-        if (needNewLarge) {
-            const UINT64 rawStart = state->cursor.fetch_add(kCbvSliceBytes, std::memory_order_relaxed);
-            std::byte* slabMapped = nullptr;
-            D3D12_GPU_VIRTUAL_ADDRESS slabGpuBase = 0ull;
-            const HRESULT slabHr = resolveSlabForRawPos(rawStart, slabMapped, slabGpuBase);
-            if (FAILED(slabHr) || !slabMapped || slabGpuBase == 0ull) {
-                cbvFailed_.fetch_add(1u, std::memory_order_relaxed);
-                return FAILED(slabHr) ? slabHr : E_OUTOFMEMORY;
-            }
-            const UINT64 sliceOff = rawStart & (kCbvRingBytes - 1ull);
-            tlState.largeRawSliceStart = rawStart;
-            tlState.largeSlabMapped = slabMapped + sliceOff;
-            tlState.largeSlabGpuBase = slabGpuBase + sliceOff;
-            tlState.largeCursor = 0ull;
-            tlState.largeEnd = kCbvSliceBytes;
-            if (rawStart + kCbvSliceBytes > tlState.observedCursor) {
-                tlState.observedCursor = rawStart + kCbvSliceBytes;
-            }
-        }
-        monotonicStart = tlState.largeRawSliceStart + tlState.largeCursor;
-        dstPtr = tlState.largeSlabMapped + tlState.largeCursor;
-        gpuVa = tlState.largeSlabGpuBase + tlState.largeCursor;
-        tlState.largeCursor += alignedSize;
-        allocSliceKind = 2u;
-    }
-
-    const auto rollbackAlloc = [&]() noexcept {
-        if (allocSliceKind == 1u) {
-            tlState.cursor -= alignedSize;
-        } else if (allocSliceKind == 2u) {
-            tlState.largeCursor -= alignedSize;
-        }
-    };
-    uint64_t contentHashLo = 0ull;
-    uint64_t contentHashHi = 0ull;
-    uint64_t capturedHead = 0ull;
-    uint32_t capturedTailLo = 0u;
-    if (!srv_backing::SafeCopyAndHashCbv128(
-            titleAddr, dstPtr, titleSizeBytes, alignedSize,
-            contentHashLo, contentHashHi, capturedHead, capturedTailLo)) {
-        rollbackAlloc();
-        cbvFailed_.fetch_add(1u, std::memory_order_relaxed);
-        return E_NOINTERFACE;
-    }
-    // Close simultaneous cold/mutation races: if another worker published this exact
-    // content while we copied, roll back our bump and reuse its canonical BufferLocation.
-    if (tryHitSharedMemoKnownHash(contentHashLo, contentHashHi, capturedHead, capturedTailLo)) {
-        rollbackAlloc();
-        return S_OK;
-    }
-    adoptL1MemoEntry(
-        monotonicStart, gpuVa, contentHashLo, contentHashHi, capturedHead, capturedTailLo);
-    publishToSharedMemo(
-        l2Idx, monotonicStart, contentHashLo, contentHashHi, capturedHead, capturedTailLo);
-    return S_OK;
 }
 
 bool ScarlettSrvBackingResolver::QueryFormatSupport1(DXGI_FORMAT fmt, UINT& outSupport1) const noexcept
