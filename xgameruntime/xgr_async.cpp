@@ -431,6 +431,64 @@ HRESULT GetLocalAsyncResult(XAsyncBlockLayout* async, const void* identity,
     return hr;
 }
 
+HRESULT GetLocalAsyncResultSize(XAsyncBlockLayout* async, const void* identity,
+                                std::size_t* resultSize) noexcept
+{
+    if (!resultSize) return E_POINTER;
+    *resultSize = 0;
+    if (!async || !identity) return E_INVALIDARG;
+    Microsoft::WRL::ComPtr<IUnknown> api;
+    const HRESULT queryHr = GetRealAsyncApi(api);
+    if (FAILED(queryHr)) return queryHr;
+    auto* block = reinterpret_cast<XAsyncBlock*>(async);
+    auto& state = Registrations();
+    LocalRegistration record;
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        const auto it = state.records.find(block);
+        if (it == state.records.end() || !it->second.trackResult ||
+            it->second.identity != identity || it->second.consuming)
+            return E_INVALIDARG;
+        record = it->second;
+    }
+    const HRESULT hr = AsyncSlot<StatusFn>(api.Get(), 0x18)(api.Get(), block, false);
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        const auto it = state.records.find(block);
+        if (it == state.records.end() || it->second.generation != record.generation ||
+            it->second.consuming)
+            return E_INVALIDARG;
+        if (hr == E_PENDING || it->second.status == E_PENDING) return E_PENDING;
+        if (hr != it->second.status) return E_INVALIDARG;
+        if (SUCCEEDED(hr)) *resultSize = it->second.bytes;
+    }
+    return hr;
+}
+
+HRESULT GetLocalAsyncStatusOnly(XAsyncBlockLayout* async) noexcept
+{
+    if (!async) return E_INVALIDARG;
+    Microsoft::WRL::ComPtr<IUnknown> api;
+    const HRESULT queryHr = GetRealAsyncApi(api);
+    if (FAILED(queryHr)) return queryHr;
+    auto* block = reinterpret_cast<XAsyncBlock*>(async);
+    // Do not mistake a typed local result for a legacy status-only operation.
+    {
+        auto& state = Registrations();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        const auto it = state.records.find(block);
+        if (it != state.records.end() && it->second.trackResult)
+            return E_INVALIDARG;
+    }
+    const HRESULT status = AsyncSlot<StatusFn>(api.Get(), 0x18)(api.Get(), block, false);
+    if (FAILED(status)) return status;
+    using SizeFn = HRESULT(WINAPI*)(IUnknown*, XAsyncBlock*, std::size_t*);
+    std::size_t size = 0;
+    if (SUCCEEDED(AsyncSlot<SizeFn>(api.Get(), 0x20)(api.Get(), block, &size)) && size)
+        return E_INVALIDARG;
+    return status;
+}
+
 HRESULT ScheduleAsyncCompletion(XAsyncBlockLayout* async, HRESULT resultHr,
                                 std::size_t resultSize) noexcept
 {

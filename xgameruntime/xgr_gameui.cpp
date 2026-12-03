@@ -1,40 +1,10 @@
 #include "xgr_internal.h"
 
 #include <XGameUI.h>
-#include <XAsyncProvider.h>
-#include <wrl/client.h>
+#include <new>
 
 namespace xgr {
 namespace {
-
-// UI payloads belong to native XAsync, never to a block-address registry.
-// This small adapter uses the same IAsyncImpl1 query as xgr_async.cpp.
-// Agent 01 owns the common async implementation; no change to its contract.
-class UiAsyncApi
-{
-    Microsoft::WRL::ComPtr<IUnknown> api_;
-public:
-    HRESULT Open() noexcept
-    {
-        if (!EnsureReal()) return E_NOTIMPL;
-        const auto query = GetRealQueryApi();
-        if (!query) return E_NOTIMPL;
-        void* obj = nullptr;
-        const HRESULT hr = query(kIidAsyncApi, kIidAsyncApi, &obj);
-        if (FAILED(hr)) return hr;
-        if (!obj) return E_UNEXPECTED;
-        api_.Attach(static_cast<IUnknown*>(obj));
-        return S_OK;
-    }
-
-    template<class R, class... Args>
-    R Call(std::size_t offset, Args... args) const noexcept
-    {
-        using Fn = R(WINAPI*)(IUnknown*, Args...);
-        const auto vt = *reinterpret_cast<void***>(api_.Get());
-        return reinterpret_cast<Fn>(vt[offset / sizeof(void*)])(api_.Get(), args...);
-    }
-};
 
 bool AbortUi() noexcept { return Enabled(L"PC_COMPAT_XGR_UI_ABORT"); }
 
@@ -47,86 +17,65 @@ HRESULT CompleteStatus(XAsyncBlock* block, HRESULT status = S_OK) noexcept
 
 HRESULT StatusResult(StubObject*, XAsyncBlock* block) noexcept
 {
-    if (!block) return E_INVALIDARG;
-    UiAsyncApi api;
-    const HRESULT hr = api.Open();
-    if (FAILED(hr)) return hr;
-    const HRESULT status = api.Call<HRESULT>(0x18, block, false);
-    if (FAILED(status)) return status;
-    // A data-producing operation cannot be mistaken for a no-output UI call.
-    // Native status-only completions release their state immediately, so a
-    // size query may itself be unavailable after successful completion.
-    std::size_t size = 0;
-    if (SUCCEEDED(api.Call<HRESULT>(0x20, block, &size)) && size != 0)
-        return E_INVALIDARG;
-    return status;
+    return GetLocalAsyncStatusOnly(reinterpret_cast<XAsyncBlockLayout*>(block));
 }
 
-// Constant, immutable payloads require no allocation or special failure cleanup.
-// Native XAsync copies them only for the matching operation's GetResult.
+// Use the same native Begin/Complete/Cleanup and operation generation contract
+// as GameSave. Identity must match even when two result types have equal size.
 template<class T>
-HRESULT CALLBACK PayloadProvider(XAsyncOp op, const XAsyncProviderData* data) noexcept
+const void* PayloadIdentity() noexcept
 {
-    switch (op) {
-    case XAsyncOp::Begin:
-    case XAsyncOp::Cleanup:
-    case XAsyncOp::Cancel:
-        return S_OK;
-    case XAsyncOp::GetResult:
-        if (data->bufferSize < sizeof(T)) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
-        std::memcpy(data->buffer, data->context, sizeof(T));
-        return S_OK;
-    default:
-        return E_NOTIMPL;
-    }
+    static char identity;
+    return &identity;
 }
 
 template<class T>
-HRESULT CompletePayload(XAsyncBlock* block, const T& payload, const char* name) noexcept
+struct UiPayloadOperation final : LocalAsyncOperation
+{
+    T payload;
+    HRESULT status;
+    UiPayloadOperation(const T& value, HRESULT hr) noexcept : payload(value), status(hr) {}
+    HRESULT Run(std::size_t& resultSize) override
+    {
+        resultSize = SUCCEEDED(status) ? sizeof(T) : 0;
+        return status;
+    }
+    HRESULT GetResult(void* buffer, std::size_t bufferSize) override
+    {
+        if (bufferSize < sizeof(T)) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+        if (!buffer) return E_POINTER;
+        std::memcpy(buffer, &payload, sizeof(T));
+        return S_OK;
+    }
+};
+
+template<class T>
+HRESULT CompletePayload(XAsyncBlock* block, const T& payload, const char* name,
+                        HRESULT status = S_OK) noexcept
 {
     if (!block) return E_INVALIDARG;
     if (AbortUi()) return E_ABORT;
-    UiAsyncApi api;
-    const HRESULT queryHr = api.Open();
-    if (FAILED(queryHr)) return queryHr;
-    auto* provider = static_cast<XAsyncProvider*>(&PayloadProvider<T>);
-    const auto identity = reinterpret_cast<const void*>(provider);
-    // Only static payloads are supplied by the callers below.
-    const HRESULT hr = api.Call<HRESULT>(0x38, block,
-        static_cast<void*>(const_cast<T*>(&payload)), identity, name, provider);
-    if (FAILED(hr)) return hr;
-    api.Call<void>(0x50, block, HRESULT{S_OK}, sizeof(T));
-    return S_OK;
+    auto op = std::unique_ptr<LocalAsyncOperation>(
+        new (std::nothrow) UiPayloadOperation<T>(payload, status));
+    if (!op) return E_OUTOFMEMORY;
+    return StartLocalAsyncOperation(reinterpret_cast<XAsyncBlockLayout*>(block),
+        PayloadIdentity<T>(), name, std::move(op), false);
 }
 
 template<class T>
 HRESULT GetPayload(XAsyncBlock* block, T* payload) noexcept
 {
-    if (!block) return E_INVALIDARG;
-    UiAsyncApi api;
-    const HRESULT hr = api.Open();
-    if (FAILED(hr)) return hr;
-    // The three headless payload types have distinct sizes. Reject a wrong
-    // Result entry before invoking the native, consuming GetResult operation.
-    std::size_t size = 0;
-    const HRESULT sizeHr = api.Call<HRESULT>(0x20, block, &size);
-    if (FAILED(sizeHr)) return sizeHr;
-    if (size != sizeof(T)) return E_INVALIDARG;
-    return api.Call<HRESULT>(0x58, block,
-        reinterpret_cast<const void*>(&PayloadProvider<T>), sizeof(T),
-        static_cast<void*>(payload), static_cast<std::size_t*>(nullptr));
+    return GetLocalAsyncResult(reinterpret_cast<XAsyncBlockLayout*>(block),
+        PayloadIdentity<T>(), sizeof(T), payload);
 }
 
 template<class T>
 HRESULT CheckPayloadSize(XAsyncBlock* block) noexcept
 {
-    if (!block) return E_INVALIDARG;
-    UiAsyncApi api;
-    const HRESULT hr = api.Open();
-    if (FAILED(hr)) return hr;
     std::size_t size = 0;
-    const HRESULT result = api.Call<HRESULT>(0x20, block, &size);
-    if (FAILED(result)) return result;
+    const HRESULT hr = GetLocalAsyncResultSize(reinterpret_cast<XAsyncBlockLayout*>(block),
+        PayloadIdentity<T>(), &size);
+    if (FAILED(hr)) return hr;
     return size == sizeof(T) ? S_OK : E_INVALIDARG;
 }
 
@@ -170,8 +119,7 @@ HRESULT WINAPI PickerAsync(StubObject*, XAsyncBlock* block, XUserHandle, const c
 {
     if (min > max || max > count || selectedCount > count ||
         (count && !players) || (selectedCount && !selected)) return E_INVALIDARG;
-    if (min) return CompleteStatus(block, E_ABORT);
-    return CompletePayload(block, kEmptyPicker, "GameUiPlayerPicker");
+    return CompletePayload(block, kEmptyPicker, "GameUiPlayerPicker", min ? E_ABORT : S_OK);
 }
 
 HRESULT WINAPI PickerCount(StubObject*, XAsyncBlock* block, std::uint32_t* count) noexcept

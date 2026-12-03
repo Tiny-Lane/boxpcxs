@@ -101,6 +101,10 @@ HRESULT StartLocalAsyncOperation(XAsyncBlockLayout* async, const void* identity,
 HRESULT GetLocalAsyncResult(XAsyncBlockLayout* async, const void* identity,
                             std::size_t bufferSize, void* buffer,
                             std::size_t* bufferUsed = nullptr) noexcept;
+// Non-consuming typed size query for UI payloads; status-only mocks share native status.
+HRESULT GetLocalAsyncResultSize(XAsyncBlockLayout* async, const void* identity,
+                                std::size_t* resultSize) noexcept;
+HRESULT GetLocalAsyncStatusOnly(XAsyncBlockLayout* async) noexcept;
 HRESULT ScheduleAsyncCompletion(XAsyncBlockLayout* async, HRESULT resultHr = S_OK,
                                 std::size_t resultSize = 0) noexcept;
 void** AllocateTracedVtable() noexcept;
