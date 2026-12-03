@@ -1127,10 +1127,26 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
         list2) {
         const FARPROC* list2Vtable = *static_cast<const FARPROC* const*>(list2);
         const auto slot328 = std::bit_cast<Slot328>(list2Vtable[0x328 / sizeof(FARPROC)]);
-        const UINT64 hintResult = slot328(list2, 2u, 1u);
+        // DONT_SYNC_ON_CLEAR (2) is a conservative no-op hint on desktop D3D12.
+        const UINT64 safeHintResult = slot328(list2, 2u, 1u);
+        const UINT64 safeHintOffResult = slot328(list2, 2u, 0u);
         const HRESULT slotHr = close(list2);
         const ULONG slotRefs = release(list2);
-        extraSlotsPassed = hintResult == 0u && slotHr == E_NOTIMPL && slotRefs == 0;
+        extraSlotsPassed = safeHintResult == 0u && safeHintOffResult == 0u && slotHr == S_OK && slotRefs == 0;
+        // Unsupported DriverHintX features must still invalidate the command list recording.
+        void* list3 = nullptr;
+        if (extraSlotsPassed && SUCCEEDED(allocator->Reset()) &&
+            SUCCEEDED(createList(device, &listDesc, allocator.Get(), nullptr, kScarlettGraphicsCommandListIid, &list3)) &&
+            list3) {
+            const FARPROC* list3Vtable = *static_cast<const FARPROC* const*>(list3);
+            const auto slot328Reject = std::bit_cast<Slot328>(list3Vtable[0x328 / sizeof(FARPROC)]);
+            const UINT64 badHintResult = slot328Reject(list3, 0xFFFFu, 1u);
+            const HRESULT badSlotHr = close(list3);
+            const ULONG badSlotRefs = release(list3);
+            extraSlotsPassed = badHintResult == 0u && badSlotHr == E_NOTIMPL && badSlotRefs == 0;
+        } else {
+            extraSlotsPassed = false;
+        }
         // A real graphics/compute workload without a pipeline is not an
         // optional console-only ABI operation: Close must reject it.
         const ScarlettCommandListDesc bindingDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 6u, 1u, 0u};

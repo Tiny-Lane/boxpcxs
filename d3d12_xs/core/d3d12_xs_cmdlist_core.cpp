@@ -2255,14 +2255,26 @@ void STDMETHODCALLTYPE VTableSetGraphicsRoot32BitConstantX(
     }
 }
 
-// The SDK returns a 64-bit result, not HRESULT or void. Unsupported driver
-// features invalidate this recording; do not fabricate a previous hint value.
+// GDKX 261000 D3D12XBOX_CMDLIST_DRIVER_HINT: sync-relaxation hints (2..4) allow
+// the console driver to omit implicit clear/copy syncs; keeping standard D3D12
+// synchronization is strictly stronger and semantically safe. Unknown features
+// still invalidate this recording rather than silently succeeding.
 UINT64 STDMETHODCALLTYPE VTableDriverHintX(ScarlettCommandList* self, UINT64 feature, UINT64 value)
 {
-    if (self && SUCCEEDED(self->recordingStatus)) {
-        self->RecordFailure("DriverHintX", 0x328, _ReturnAddress(),
-            self->closed ? DXGI_ERROR_INVALID_CALL : E_NOTIMPL, feature, value);
+    if (!self || FAILED(self->recordingStatus)) {
+        return 0;
     }
+    if (self->closed) {
+        self->RecordFailure("DriverHintX", 0x328, _ReturnAddress(), DXGI_ERROR_INVALID_CALL, feature, value);
+        return 0;
+    }
+    constexpr UINT64 kDontSyncOnClear = 2u;
+    constexpr UINT64 kDontSyncOnCopy = 3u;
+    constexpr UINT64 kDontSyncOnClearOrCopy = 4u;
+    if (feature == kDontSyncOnClear || feature == kDontSyncOnCopy || feature == kDontSyncOnClearOrCopy) {
+        return 0;
+    }
+    self->RecordFailure("DriverHintX", 0x328, _ReturnAddress(), E_NOTIMPL, feature, value);
     return 0;
 }
 

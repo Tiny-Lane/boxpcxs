@@ -2791,6 +2791,10 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueueSignal2X(
     // a fence whose advertised synchronization was never performed.
     if ((bottom && (bottom->syncFlags || bottom->controlFlags)) ||
         (top && (top->syncFlags || top->controlFlags))) {
+        pc_compat::Trace("[pc_compat] Unsupported Signal2X sync params queue=%p bottom=0x%X/0x%X top=0x%X/0x%X",
+                         self,
+                         bottom ? bottom->syncFlags : 0u, bottom ? bottom->controlFlags : 0u,
+                         top ? top->syncFlags : 0u, top ? top->controlFlags : 0u);
         return E_NOTIMPL;
     }
     return ScarlettCommandQueue::Signal(self, fence, value);
@@ -2803,6 +2807,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueueSignalX(
         return E_POINTER;
     }
     if (flushFlags != 0u) {
+        pc_compat::Trace("[pc_compat] Unsupported SignalX flushFlags=0x%X queue=%p", flushFlags, self);
         return E_NOTIMPL;
     }
     return ScarlettCommandQueue::Signal(self, fence, value);
@@ -2841,6 +2846,8 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueueWaitX(
         return E_POINTER;
     }
     if (top && (top->syncFlags || top->controlFlags)) {
+        pc_compat::Trace("[pc_compat] Unsupported WaitX top sync params=0x%X/0x%X queue=%p",
+                         top->syncFlags, top->controlFlags, self);
         return E_NOTIMPL;
     }
     return ScarlettCommandQueue::Wait(self, fence, value);
