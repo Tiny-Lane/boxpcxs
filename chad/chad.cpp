@@ -137,6 +137,7 @@ struct XDspStream {
     UINT32                       blockSamples = XDSP_DEFAULT_BLOCK_SAMPLES;
     UINT32                       channels     = 1u;
     UINT32                       nextCommandId = 1u;
+    uint64_t                     irBudgetFrames = 0u;
     XDspStreamStatus             status{0u, 0u, 0u, S_OK};
 };
 
@@ -164,6 +165,7 @@ struct XDspSession {
     std::atomic<const audio::PcCompatAudioSharedHostV1*> sharedHost{nullptr};
     std::atomic<bool> connected{true};
     UINT32 activeStreamCount = 0u;
+    uint64_t activeIrFrames = 0u;
     std::atomic<UINT32> activeStreamCountAtomic{0u};
     // Keep deactivated streams alive until session disconnect so status pointers remain readable.
     std::vector<std::shared_ptr<XDspStream>> ownedStreams;
@@ -450,6 +452,16 @@ public:
         if (session->activeStreamCount >= session->maximumStreamCount) {
             return XDSP_E_STREAM_LIMIT_REACHED;
         }
+        // GDKX specifies IR lengths in floats (complex pairs), per channel.
+        // Charge the declared length, not the truncated software IR cache.
+        if (cfg.streamType == 1u) {
+            const uint64_t irChannels = ((cfg.mode & 8u) && cfg.channels == 2u) ? 2u : 1u;
+            stream->irBudgetFrames = ((uint64_t{cfg.irSamples} + 1u) / 2u) * irChannels;
+            const uint64_t budget = uint64_t{session->aggregateImpulseResponseInSeconds} * audio::kDefaultSampleRate;
+            if (stream->irBudgetFrames > budget - session->activeIrFrames) {
+                return XDSP_E_MAX_AGGREGATE_IMPULSE_RESPONSE_EXCEEDED;
+            }
+        }
         const HRESULT dspResult = InitializeSoftwareDsp(*stream, *session, cfg);
         if (FAILED(dspResult)) {
             return dspResult;
@@ -484,6 +496,7 @@ public:
                 stream->dsp.reset();
                 return E_POINTER;
             }
+            session->activeIrFrames += stream->irBudgetFrames;
             ++session->activeStreamCount;
             session->activeStreamCountAtomic.store(session->activeStreamCount, std::memory_order_relaxed);
         }
@@ -538,6 +551,7 @@ public:
                 std::lock_guard<std::mutex> slock(session->mutex);
                 if (session->activeStreamCount > 0u) {
                     --session->activeStreamCount;
+                    session->activeIrFrames -= stream->irBudgetFrames;
                 }
                 session->activeStreamCountAtomic.store(session->activeStreamCount, std::memory_order_relaxed);
                 remainingActive = session->activeStreamCount;

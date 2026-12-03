@@ -236,6 +236,29 @@ bool TestStreamLimitAndConcurrency(const ChadApi& api)
     return true;
 }
 
+bool TestAggregateIrBudget(const ChadApi& api)
+{
+    std::vector<uint8_t> mem(0x20000u);
+    std::vector<float> ir(48000u, 0.0f);
+    ir[0] = 1.0f;
+    HANDLE session = nullptr;
+    CHECK(api.connect(mem.data(), static_cast<UINT32>(mem.size()), 1u, 4u, 1u, &session) == S_OK);
+    XDspActivateConfig cfg{1u, 0u, 1024u, 1u, static_cast<UINT32>(ir.size()), ir.data()};
+    HANDLE a = nullptr, b = nullptr, c = nullptr;
+    XDspStreamStatus *sa = nullptr, *sb = nullptr, *sc = nullptr;
+    CHECK(api.activate(session, &cfg, &sa, &a) == S_OK);
+    CHECK(api.activate(session, &cfg, &sb, &b) == S_OK);
+    CHECK(api.activate(session, &cfg, &sc, &c) == XDSP_E_MAX_AGGREGATE_IMPULSE_RESPONSE_EXCEEDED);
+    CHECK(c == nullptr && sc == nullptr);
+    CHECK(api.deactivate(a) == S_OK);
+    CHECK(api.activate(session, &cfg, &sc, &c) == S_OK);
+    CHECK(api.deactivate(b) == S_OK);
+    CHECK(api.deactivate(c) == S_OK);
+    CHECK(api.disconnect(session) == S_OK);
+    std::puts("PASS: aggregate IR budget, rejected activation and reuse");
+    return true;
+}
+
 bool TestRealDspGainAndMemoryBounds(const ChadApi& api)
 {
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", L"1"));
@@ -727,6 +750,7 @@ int main()
         TestValidationAndInvalidHandles(api) &&
         TestScarlettLifecycleAndCompletion(api) &&
         TestStreamLimitAndConcurrency(api) &&
+        TestAggregateIrBudget(api) &&
         TestRealDspGainAndMemoryBounds(api) &&
         TestRealDspConvolution(api) &&
         TestRealDspFftIr(api) &&
