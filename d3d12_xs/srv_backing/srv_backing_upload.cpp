@@ -832,7 +832,6 @@ UINT64 ScarlettSrvBackingResolver::TrimUmaBuffersTo(UINT64 targetBytes) noexcept
             }
         }
         liveUmaBufferBytes_.store(umaUploadBytes_, std::memory_order_relaxed);
-        liveCommittedUmaTextureBytes_.store(umaTextureBytes_ + retiredTextureBytes_, std::memory_order_relaxed);
     }
     if (evictionFn) {
         for (const auto& evictedRes : evictedKeepAlive) {
@@ -1040,7 +1039,6 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
                     RetireResourceLocked(std::move(oldRes), oldBytes, /*isTexture=*/false,
                                          &droppedRetired, &droppedTexBytes, &droppedBufBytes);
                 }
-                liveCommittedUmaTextureBytes_.store(umaTextureBytes_ + retiredTextureBytes_, std::memory_order_relaxed);
             } else {
                 try {
                     umaBufferLru_.push_front(key);
@@ -1136,7 +1134,6 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
                 }
             }
             liveUmaBufferBytes_.store(umaUploadBytes_, std::memory_order_relaxed);
-            liveCommittedUmaTextureBytes_.store(umaTextureBytes_ + retiredTextureBytes_, std::memory_order_relaxed);
             buffer = std::move(created);
         }
     }

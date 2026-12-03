@@ -661,7 +661,6 @@ private:
     std::atomic<UINT64> cbvFailed_{0};
     UINT64 cbvStatsPadAfter_[8]{};
     std::atomic<UINT64> liveUmaTextureBytes_{0};
-    std::atomic<UINT64> liveCommittedUmaTextureBytes_{0};
     std::atomic<UINT64> liveUmaBufferBytes_{0};
     std::atomic<bool> lazyWorldTextures_{false};
 };

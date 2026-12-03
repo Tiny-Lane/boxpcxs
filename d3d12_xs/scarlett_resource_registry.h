@@ -181,7 +181,7 @@ public:
     bool AttachNative(UINT64 baseAddress, UINT64 token, ID3D12Resource* native,
                       const D3D12_RESOURCE_DESC* actualDesc = nullptr) noexcept;
 
-    // Exact-base buffer resolver matching pc_compat::scarlett_srv::ResolveBuffer.
+    // Exact-base buffer resolver.
     // Prefers the newest compatible BUFFER resource placed at the exact base
     // address with Width >= requiredBytes and without DENY_SHADER_RESOURCE.
     HRESULT ResolveBuffer(UINT64 address, UINT64 requiredBytes,
