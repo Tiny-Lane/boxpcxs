@@ -1,0 +1,109 @@
+// Compile against the installed Xbox GDKX headers, not the compatibility declarations.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <mf_x/xdspaudio.h>
+#include <mf_x/xapu.h>
+#include <apu.h>
+#include <bit>
+#include <cstddef>
+#include <cstdio>
+
+static_assert(sizeof(void*) == 8);
+static_assert(sizeof(XDspActivationParameters) == 28);
+static_assert(offsetof(XDspActivationParameters, impulseResponse) == 20);
+static_assert(sizeof(XDspStatus) == 16);
+static_assert(offsetof(XDspStatus, result) == 12);
+static_assert(sizeof(XDspCommand) == 32);
+static_assert(offsetof(XDspCommand, blockBufferMultiplier) == 24);
+static_assert(sizeof(XApuConnectInputParameters) == 24);
+static_assert(sizeof(XApuConnectOutputParameters) == 16);
+static_assert(sizeof(XApuCommandId) == 24);
+static_assert(sizeof(XApuDecodeConvertActivateCommand) == 56);
+static_assert(sizeof(XApuDecodeConvertCommand) == 64);
+static_assert(offsetof(XApuDecodeConvertCommand, inputData) == 44);
+static_assert(offsetof(XApuDecodeConvertCommand, outputData) == 56);
+static_assert(sizeof(XApuResult) == 80);
+static_assert(offsetof(XApuResult, errorCode) == 44);
+static_assert(offsetof(XApuResult, outputData) == 56);
+static_assert(sizeof(APU_ADDRESS) == 4);
+static_assert(APU_ALLOC_CACHED == 1 && APU_ALLOC_NONCACHED == 2);
+static_assert(static_cast<unsigned>(XDspProcessType::Convolution) == 1);
+static_assert(static_cast<unsigned>(XDspActivationOptions::StereoImpulseResponse) == 8);
+static_assert(static_cast<unsigned>(XDSP_E_MAX_AGGREGATE_IMPULSE_RESPONSE_EXCEEDED) == 0x8AC810A6u);
+static_assert(static_cast<unsigned>(APU_E_HEAP_ALREADY_ALLOCATED) == 0x8ACA0001u);
+
+#define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #condition); return 1; } } while (false)
+template<class T> T load(HMODULE m, const char* name, WORD ordinal) {
+    const FARPROC p = GetProcAddress(m, name);
+    if (!p || p != GetProcAddress(m, MAKEINTRESOURCEA(ordinal))) return nullptr;
+    return std::bit_cast<T>(p);
+}
+
+int wmain(int argc, wchar_t** argv) {
+    CHECK(argc == 4);
+    HMODULE chad = LoadLibraryW(argv[1]);
+    CHECK(chad);
+    auto connectDsp = load<decltype(&XDspConnectWithMaximumStreamLimit)>(chad, "XDspConnectWithMaximumStreamLimit", 2);
+    auto activateDsp = load<decltype(&XDspActivate)>(chad, "XDspActivate", 1);
+    auto deactivateDsp = load<decltype(&XDspDeactivate)>(chad, "XDspDeactivate", 3);
+    auto disconnectDsp = load<decltype(&XDspDisconnect)>(chad, "XDspDisconnect", 4);
+    auto submitDsp = load<decltype(&XDspSubmitCommand)>(chad, "XDspSubmitCommand", 5);
+    CHECK(connectDsp && activateDsp && deactivateDsp && disconnectDsp && submitDsp);
+    alignas(16) static float mem[16384]{};
+    XDspClientHandle client{};
+    CHECK(connectDsp(mem, sizeof(mem), 1u, 2u, 1u, &client) == S_OK);
+    XDspActivationParameters config{XDspProcessType::Convolution, XDspActivationOptions::None, 1024u, 2u, 0u, nullptr};
+    XDspStatus* status{};
+    XDspStreamHandle stream{};
+    CHECK(activateDsp(client, &config, &status, &stream) == E_INVALIDARG);
+    config.channelCount = 1;
+    CHECK(activateDsp(client, &config, &status, &stream) == S_OK);
+    CHECK(status && status->lastProcessedCommandSequence == 0u);
+    CHECK(disconnectDsp(client) == XDSP_E_NOT_ALL_HANDLES_DEACTIVATED);
+    CHECK(deactivateDsp(stream) == S_OK);
+    CHECK(disconnectDsp(client) == S_OK);
+    FreeLibrary(chad);
+    std::puts("PASS: GDKX XDSP layouts, named/ordinal exports and typed calls");
+
+    HMODULE xapu = LoadLibraryW(argv[2]);
+    CHECK(xapu);
+    auto connectApu = load<decltype(&XApuConnect)>(xapu, "XApuConnect", 1);
+    auto dequeue = load<decltype(&XApuDequeueResult)>(xapu, "XApuDequeueResult", 2);
+    auto disconnectApu = load<decltype(&XApuDisconnect)>(xapu, "XApuDisconnect", 3);
+    auto enqueue = load<decltype(&XApuEnqueueCommand)>(xapu, "XApuEnqueueCommand", 4);
+    auto count = load<decltype(&XApuGetResultCount)>(xapu, "XApuGetResultCount", 5);
+    CHECK(connectApu && dequeue && disconnectApu && enqueue && count);
+    XApuConnectInputParameters input{};
+    input.processType = static_cast<XApuProcessType>(1);
+    input.maxStreamCount = 2;
+    input.maxQueuedCommandsPerStream = 2;
+    input.baseDataLength = 0x10000;
+    XApuConnectOutputParameters output{};
+    XApuHandle handle{};
+    CHECK(connectApu(&input, &output, &handle) == S_OK && handle);
+    XApuResult result{};
+    CHECK(count(handle, nullptr) == 0);
+    CHECK(dequeue(handle, &result) == XAPU_E_PENDING_RESULTS);
+    CHECK(disconnectApu(handle) == S_OK);
+    FreeLibrary(xapu);
+    std::puts("PASS: GDKX XAPU layouts, named/ordinal exports and typed calls");
+
+    HMODULE acp = LoadLibraryW(argv[3]);
+    CHECK(acp);
+    auto createHeap = load<decltype(&ApuCreateHeap)>(acp, "ApuCreateHeap", 5);
+    auto alloc = load<decltype(&ApuAlloc)>(acp, "ApuAlloc", 4);
+    auto freeAlloc = load<decltype(&ApuFree)>(acp, "ApuFree", 6);
+    CHECK(createHeap && alloc && freeAlloc);
+    CHECK(createHeap(65536u, 0u) == S_OK);
+    CHECK(createHeap(65536u, 0u) == APU_E_HEAP_ALREADY_ALLOCATED);
+    void* ptr{};
+    APU_ADDRESS address{};
+    CHECK(alloc(&ptr, &address, 4096u, 0u, APU_ALLOC_CACHED) == E_INVALIDARG);
+    CHECK(alloc(&ptr, &address, 4096u, 16u, APU_ALLOC_CACHED) == S_OK);
+    // The SDK declares ApuFree void; callers must not depend on RAX.
+    freeAlloc(ptr);
+    FreeLibrary(acp);
+    std::puts("PASS: GDKX APU constants, named/ordinal exports and typed calls");
+    return 0;
+}
