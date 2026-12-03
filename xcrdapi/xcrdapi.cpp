@@ -300,14 +300,6 @@ void NotifyCompletedWriteRanges(const XcrdapiWriteRange* ranges, size_t count) n
     }
 }
 
-void NotifyCompletedWriteRange(void* destVa, uint64_t byteSize) noexcept {
-    if (!destVa || byteSize == 0ull) {
-        return;
-    }
-    const XcrdapiWriteRange range{destVa, byteSize};
-    NotifyCompletedWriteRanges(&range, 1u);
-}
-
 } // namespace xcrdapi_internal
 
 extern "C" BOOL WINAPI XcrdapiRegisterWriteNotifyCallback(

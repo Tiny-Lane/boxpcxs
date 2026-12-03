@@ -126,7 +126,6 @@ HRESULT SnapshotPhysicalPages(const ULONG_PTR* pageArray, UINT16 offset, UINT32 
 
 // Zero-overhead when no consumer has registered a callback or drained ranges.
 bool IsWriteNotifyActive() noexcept;
-void NotifyCompletedWriteRange(void* destVa, uint64_t byteSize) noexcept;
 void NotifyCompletedWriteRanges(const XcrdapiWriteRange* ranges, size_t count) noexcept;
 
 struct WorkerScratch {
@@ -237,7 +236,6 @@ public:
     bool Acquire(UINT64 bytes) noexcept;
     void Release(UINT64 bytes) noexcept;
     UINT32 Peak() const noexcept;
-    UINT64 ConcurrentLimit() const noexcept;
 
 private:
     mutable std::mutex m_mutex;

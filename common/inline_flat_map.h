@@ -17,7 +17,6 @@ template<class Key, class Value, size_t kInlineCapacity = 16u>
 class InlineFlatMap {
 public:
     using OverflowMap = std::unordered_map<Key, Value>;
-    struct NullSafeEndTag {};
 
     struct ValueProxy {
         Key first;
@@ -55,8 +54,6 @@ public:
     using iterator = Iterator;
     using const_iterator = ConstIterator;
 
-    static Iterator NullEnd() noexcept { return Iterator{}; }
-
     bool empty() const noexcept
     {
         return inlineCount_ == 0u && (!overflow_ || overflow_->empty());
@@ -65,11 +62,6 @@ public:
     size_t size() const noexcept
     {
         return static_cast<size_t>(inlineCount_) + (overflow_ ? overflow_->size() : 0u);
-    }
-
-    bool has_overflow() const noexcept
-    {
-        return overflow_ != nullptr;
     }
 
     Iterator end() noexcept { return Iterator{}; }

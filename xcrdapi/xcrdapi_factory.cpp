@@ -240,11 +240,6 @@ UINT32 StagingBudget::Peak() const noexcept {
     return static_cast<UINT32>((std::min<UINT64>)(m_peak, UINT32_MAX));
 }
 
-UINT64 StagingBudget::ConcurrentLimit() const noexcept {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    return m_concurrentLimit;
-}
-
 // =============================================================================
 // StorageFactory (IDStorageFactoryX / X1 / X2 singleton)
 // =============================================================================
