@@ -954,11 +954,11 @@ inline constexpr bool PreservesScarlettRequiredResourceCapabilities(
         D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE;
     UINT required = static_cast<UINT>(
         TranslateScarlettResourceFlagsToDesktop(requested.Flags, requested.Dimension)) & requiredMask;
-    // Single-plane depth resources have a real colour UAV twin. The descriptor
-    // bridge seeds and copies back each bound subresource (including array
-    // slices) using the identical R16/R32 typeless family. Desktop forbids
-    // DS+UAV on one resource, so validate the combined backing contract here.
-    // Do not admit unrelated format substitutions or multisample shadows.
+    // Depth resources have a real colour UAV twin. RecordUavShadowSyncImpl
+    // implements R16/R32 same-family copies, D32S8 depth/stencil footprint
+    // copies and D24S8 depth blits/stencil footprint copies. Desktop forbids
+    // DS+UAV on one resource: admit only these single-sampled 2D families
+    // with the original dimensions, mips and depth capability intact.
     constexpr UINT depthUav = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if ((required & depthUav) == depthUav &&
@@ -971,7 +971,15 @@ inline constexpr bool PreservesScarlettRequiredResourceCapabilities(
         ((native.Format == DXGI_FORMAT_R16_TYPELESS &&
           (requested.Format == DXGI_FORMAT_R16_TYPELESS || requested.Format == DXGI_FORMAT_D16_UNORM)) ||
          (native.Format == DXGI_FORMAT_R32_TYPELESS &&
-          (requested.Format == DXGI_FORMAT_R32_TYPELESS || requested.Format == DXGI_FORMAT_D32_FLOAT)))) {
+          (requested.Format == DXGI_FORMAT_R32_TYPELESS || requested.Format == DXGI_FORMAT_D32_FLOAT)) ||
+         (native.Format == DXGI_FORMAT_R32G8X24_TYPELESS &&
+          (requested.Format == DXGI_FORMAT_R32G8X24_TYPELESS ||
+           requested.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)) ||
+         (native.Format == DXGI_FORMAT_R24G8_TYPELESS &&
+          (requested.Format == DXGI_FORMAT_R24G8_TYPELESS ||
+           requested.Format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+           static_cast<UINT>(requested.Format) == kScarlettDxgiFormatD16_UNORM_S8_UINT ||
+           static_cast<UINT>(requested.Format) == kScarlettDxgiFormatR24G8_UNORM)))) {
         required &= ~static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     }
     return native.Dimension == requested.Dimension &&

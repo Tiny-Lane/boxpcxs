@@ -2432,20 +2432,20 @@ bool TestScarlettDebugLayer(const LoadedExports& api, bool testStandardLists)
         }
         std::puts("PASS: 0x428 explicit UAV buffer native capability");
 
-        // Reproduce the exact six-slice D16/UAV resource that the title creates.
-        // Desktop depth and writable colour backing are intentionally separate.
-        const bool depthArrayCapabilitiesOk = [&]() {
-            void* backing = VirtualAlloc(nullptr, 8u * 1024u * 1024u,
+        // Reproduce both failing title descriptions, plus the other supported
+        // depth family. Desktop depth and writable colour backing are separate.
+        const auto testDepthUavCapability = [&](DXGI_FORMAT format, UINT width, UINT height, UINT16 layers) {
+            void* backing = VirtualAlloc(nullptr, 16u * 1024u * 1024u,
                                          MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
             if (!backing) return false;
             const bool ok = [&]() {
                 D3D12_RESOURCE_DESC1 desc{};
                 desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-                desc.Width = 512;
-                desc.Height = 512;
-                desc.DepthOrArraySize = 6;
+                desc.Width = width;
+                desc.Height = height;
+                desc.DepthOrArraySize = layers;
                 desc.MipLevels = 1;
-                desc.Format = DXGI_FORMAT_R16_TYPELESS;
+                desc.Format = format;
                 desc.SampleDesc = {1u, 0u};
                 desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
                 desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(0x80300006u);
@@ -2473,21 +2473,24 @@ bool TestScarlettDebugLayer(const LoadedExports& api, bool testStandardLists)
                 std::printf("Depth array titleFlags=0x%X nativeFlags=0x%X fmt=%u size=%llux%u layers=%u samples=%u\n",
                     static_cast<UINT>(title.Flags), static_cast<UINT>(actual.Flags), static_cast<UINT>(actual.Format),
                     static_cast<unsigned long long>(actual.Width), actual.Height, static_cast<UINT>(actual.DepthOrArraySize), actual.SampleDesc.Count);
-                return title.Flags == desc.Flags && actual.Width == 512u &&
-                    actual.Height == 512u && actual.DepthOrArraySize == 6u &&
-                    actual.Format == DXGI_FORMAT_R16_TYPELESS &&
+                return title.Flags == desc.Flags && actual.Width == width &&
+                    actual.Height == height && actual.DepthOrArraySize == layers &&
+                    actual.Format == format &&
                     actual.SampleDesc.Count == 1u &&
                     (actual.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
                     !(actual.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             }();
             VirtualFree(backing, 0, MEM_RELEASE);
             return ok;
-        }();
-        if (!depthArrayCapabilitiesOk) {
-            std::fputs("FAIL: 0x428 single-plane depth UAV array capability\n", stderr);
+        };
+        if (!testDepthUavCapability(DXGI_FORMAT_R16_TYPELESS, 512u, 512u, 6u) ||
+            !testDepthUavCapability(DXGI_FORMAT_R32G8X24_TYPELESS, 1280u, 720u, 1u) ||
+            !testDepthUavCapability(DXGI_FORMAT_R24G8_TYPELESS, 1280u, 720u, 1u) ||
+            !testDepthUavCapability(DXGI_FORMAT_R32_TYPELESS, 512u, 512u, 1u)) {
+            std::fputs("FAIL: 0x428 depth UAV twin capability\n", stderr);
             break;
         }
-        std::puts("PASS: 0x428 single-plane depth UAV array capability");
+        std::puts("PASS: 0x428 single- and dual-plane depth UAV twin capability");
 
         // Non-RT, non-DS 9-mip BC1 textures (subresources 0..8) created via 0x428 and 0x3F8.
         D3D12_RESOURCE_DESC1 texDesc1{};

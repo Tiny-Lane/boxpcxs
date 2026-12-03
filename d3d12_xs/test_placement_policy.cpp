@@ -960,6 +960,21 @@ void TestResourceCreationCapabilityFallback() noexcept {
     depthNative.Flags = D3D12_RESOURCE_FLAG_NONE;
     CHECK(!PreservesScarlettRequiredResourceCapabilities(depthArray, depthNative));
 
+    // The depth/stencil plane implementation also supports packed families.
+    for (DXGI_FORMAT format : {DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R24G8_TYPELESS}) {
+        depthArray.Format = format;
+        depthArray.Width = 1280;
+        depthArray.Height = 720;
+        depthArray.DepthOrArraySize = 1;
+        depthNative = depthArray;
+        depthNative.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        CHECK(PreservesScarlettRequiredResourceCapabilities(depthArray, depthNative));
+        depthArray.SampleDesc.Count = 4u;
+        depthNative.SampleDesc.Count = 4u;
+        CHECK(!PreservesScarlettRequiredResourceCapabilities(depthArray, depthNative));
+        depthArray.SampleDesc.Count = 1u;
+    }
+
     // Depth/stencil and explicit UAV flags cannot be silently removed.
     requested.SampleDesc = {1u, 0u};
     requested.Format = DXGI_FORMAT_D32_FLOAT;
