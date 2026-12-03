@@ -58,11 +58,29 @@ std::atomic<uint64_t> g_rdpruDynamicPatchCount{0};
 std::atomic<uint64_t> g_sse4aDynamicPatchCount{0};
 std::atomic<uint64_t> g_rdpidDynamicPatchCount{0};
 std::atomic_flag g_dynPatchLock = ATOMIC_FLAG_INIT;
-// Tracks a RIP currently between cmpxchg16b and FlushInstructionCache/VirtualProtect
-// so concurrently faulting threads spin until the patch is published cleanly.
+// Tracks a RIP currently being hot-patched so concurrently faulting threads spin
+// until the replacement bytes and original page protection are published cleanly.
 std::atomic<uintptr_t> g_dynPatchInFlightAddr{0u};
 
-constexpr size_t kMaxDynPatchedSites = 512u;
+using NtGetNextThreadFn = LONG(NTAPI*)(
+    HANDLE ProcessHandle,
+    HANDLE ThreadHandle,
+    ACCESS_MASK DesiredAccess,
+    ULONG HandleAttributes,
+    ULONG Flags,
+    PHANDLE NewThreadHandle);
+std::atomic<NtGetNextThreadFn> g_ntGetNextThread{nullptr};
+
+constexpr size_t kMaxSuspendThreads = 1024u;
+struct SuspendedThreadList {
+    HANDLE handles[kMaxSuspendThreads]{};
+    DWORD tids[kMaxSuspendThreads]{};
+    size_t count = 0u;
+};
+// Guarded by g_dynPatchLock; kept out of VEH stack and heap-free.
+SuspendedThreadList g_suspendedThreads{};
+
+constexpr size_t kMaxDynPatchedSites = 4096u;
 struct DynamicPatchedSiteTable {
     std::atomic<uint32_t> filledCount{0u};
     std::array<std::atomic<uintptr_t>, kMaxDynPatchedSites> slots{};
@@ -533,31 +551,123 @@ bool SafeWriteBytesSeh(void* dst, const void* src, size_t len) noexcept {
     }
 }
 
-bool HasCmpxchg16b() noexcept {
-    static const bool kHasCx16 = []() noexcept -> bool {
-        int regs[4]{};
-        __cpuid(regs, 0);
-        if (static_cast<uint32_t>(regs[0]) < 1u) {
-            return false;
-        }
-        __cpuid(regs, 1);
-        return (static_cast<uint32_t>(regs[2]) & (1u << 13u)) != 0u;
-    }();
-    return kHasCx16;
+void ResumeAndCloseOtherThreadsLocked() noexcept {
+    for (size_t i = 0u; i < g_suspendedThreads.count; ++i) {
+        ResumeThread(g_suspendedThreads.handles[i]);
+    }
+    for (size_t i = 0u; i < g_suspendedThreads.count; ++i) {
+        CloseHandle(g_suspendedThreads.handles[i]);
+        g_suspendedThreads.handles[i] = nullptr;
+        g_suspendedThreads.tids[i] = 0u;
+    }
+    g_suspendedThreads.count = 0u;
 }
 
-bool SafeCmpxchg128Seh(
-    volatile LONG64* dst,
-    LONG64 exchangeHigh,
-    LONG64 exchangeLow,
-    LONG64* comparand) noexcept {
-    __try {
-        return _InterlockedCompareExchange128(dst, exchangeHigh, exchangeLow, comparand) != 0;
-    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
-                    ? EXCEPTION_EXECUTE_HANDLER
-                    : EXCEPTION_CONTINUE_SEARCH) {
+// Suspends all other threads using lock-free kernel syscalls (no heap/CRT/loader locks)
+// and synchronizes via GetThreadContext so no core retains pre-patch fetched bytes in
+// its front-end/DSB pipeline (even under Hyper-V where FlushProcessWriteBuffers does
+// not guarantee serializing concurrent guest Ring-3 instruction fetch).
+bool SuspendOtherThreadsLocked(uintptr_t patchAddr, size_t patchLen, bool& outInteriorConflict) noexcept {
+    outInteriorConflict = false;
+    g_suspendedThreads.count = 0u;
+
+    const NtGetNextThreadFn ntGetNextThread = g_ntGetNextThread.load(std::memory_order_acquire);
+    if (!ntGetNextThread) {
         return false;
     }
+
+    const HANDLE selfProc = GetCurrentProcess();
+    const DWORD selfTid = GetCurrentThreadId();
+    bool ok = true;
+
+    // Up to two passes so any thread spawned during pass 1 is also stopped before patching.
+    for (int pass = 0; pass < 2 && ok; ++pass) {
+        bool foundNew = false;
+        HANDLE cur = nullptr;
+        bool curStored = false;
+        while (true) {
+            HANDLE next = nullptr;
+            const LONG status = ntGetNextThread(
+                selfProc,
+                cur,
+                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION,
+                0u,
+                0u,
+                &next);
+            if (cur != nullptr && !curStored) {
+                CloseHandle(cur);
+            }
+            if (status < 0 || next == nullptr) {
+                cur = nullptr;
+                curStored = false;
+                break;
+            }
+
+            const DWORD tid = GetThreadId(next);
+            bool skip = (tid == 0u || tid == selfTid);
+            for (size_t i = 0u; !skip && i < g_suspendedThreads.count; ++i) {
+                if (g_suspendedThreads.tids[i] == tid) {
+                    skip = true;
+                }
+            }
+            if (skip) {
+                cur = next;
+                curStored = false;
+                continue;
+            }
+
+            if (g_suspendedThreads.count >= kMaxSuspendThreads) {
+                CloseHandle(next);
+                cur = nullptr;
+                curStored = false;
+                ok = false;
+                break;
+            }
+
+            if (SuspendThread(next) == static_cast<DWORD>(-1)) {
+                // Thread already terminated; advance cursor and close on next step.
+                cur = next;
+                curStored = false;
+                continue;
+            }
+
+            g_suspendedThreads.handles[g_suspendedThreads.count] = next;
+            g_suspendedThreads.tids[g_suspendedThreads.count] = tid;
+            ++g_suspendedThreads.count;
+            foundNew = true;
+            cur = next;
+            curStored = true;
+        }
+        if (cur != nullptr && !curStored) {
+            CloseHandle(cur);
+        }
+        if (!foundNew) {
+            break;
+        }
+    }
+
+    if (ok) {
+        // GetThreadContext blocks until each thread's kernel suspend APC completes,
+        // ensuring it has left Ring 3 and will serialize via IRETQ/SYSRET on resume.
+        alignas(16) CONTEXT ctx{};
+        for (size_t i = 0u; i < g_suspendedThreads.count; ++i) {
+            ctx.ContextFlags = CONTEXT_CONTROL;
+            if (GetThreadContext(g_suspendedThreads.handles[i], &ctx)) {
+                const uintptr_t thRip = static_cast<uintptr_t>(ctx.Rip);
+                if (thRip > patchAddr && thRip < patchAddr + patchLen) {
+                    outInteriorConflict = true;
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!ok) {
+        ResumeAndCloseOtherThreadsLocked();
+        return false;
+    }
+    return true;
 }
 
 bool IsExecutableCodeProtect(DWORD protect) noexcept {
@@ -634,7 +744,7 @@ AtomicPatchOutcome TryAtomicPatchBytes16Locked(
     const uint8_t* expected,
     const uint8_t* replacement,
     size_t len) noexcept {
-    if (!expected || !replacement || len == 0u || len > 16u || !HasCmpxchg16b()) {
+    if (!expected || !replacement || len == 0u || len > 16u) {
         return AtomicPatchOutcome::FailedPermanent;
     }
     const size_t offIn16 = static_cast<size_t>(patchAddr & 15u);
@@ -664,26 +774,20 @@ AtomicPatchOutcome TryAtomicPatchBytes16Locked(
         return AtomicPatchOutcome::FailedPermanent;
     }
 
-    uint8_t newBytes[16]{};
-    std::memcpy(newBytes, curBytes, sizeof(newBytes));
-    std::memcpy(newBytes + offIn16, replacement, len);
-
-    LONG64 comparand[2]{};
-    LONG64 exchange[2]{};
-    std::memcpy(comparand, curBytes, 16u);
-    std::memcpy(exchange, newBytes, 16u);
-
-    // Announce the target RIP before cmpxchg16b and record it in g_dynPatchedSites
-    // immediately on CAS success (before FlushInstructionCache) so another thread
-    // faulting concurrently on the same RIP can never fall through to an unhandled #UD.
+    // Stop all other threads in kernel mode before modifying multi-byte code so no core
+    // can splice old opcode prefixes (e.g. 0F 01) with new replacement bytes across XMC.
+    // No heap, CRT, or loader-lock calls occur while threads are suspended.
     g_dynPatchInFlightAddr.store(patchAddr, std::memory_order_release);
 
-    AtomicPatchOutcome outcome = AtomicPatchOutcome::AlreadyChanged;
-    auto* const casPtr = reinterpret_cast<volatile LONG64*>(aligned16);
-    if (SafeCmpxchg128Seh(casPtr, exchange[1], exchange[0], comparand)) {
-        g_dynPatchedSites.RecordLocked(patchAddr);
-        FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(patchAddr), len);
-        outcome = AtomicPatchOutcome::PatchedNow;
+    AtomicPatchOutcome outcome = AtomicPatchOutcome::FailedPermanent;
+    bool interiorConflict = false;
+    if (SuspendOtherThreadsLocked(patchAddr, len, interiorConflict)) {
+        if (SafeWriteBytesSeh(reinterpret_cast<void*>(patchAddr), replacement, len)) {
+            g_dynPatchedSites.RecordLocked(patchAddr);
+            FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(patchAddr), len);
+            outcome = AtomicPatchOutcome::PatchedNow;
+        }
+        ResumeAndCloseOtherThreadsLocked();
     }
 
     DWORD ignoredProt = 0;
@@ -697,7 +801,7 @@ bool TryAtomicPatchBytes16(
     const uint8_t* expected,
     const uint8_t* replacement,
     size_t len) noexcept {
-    if (!HasCmpxchg16b() || len == 0u || len > 16u) {
+    if (len == 0u || len > 16u) {
         return false;
     }
     if (g_unpatchableSites.Contains(patchAddr)) {
@@ -1083,7 +1187,7 @@ DynPatchResult TryInstallDynamicTrampolineStub(
     const uint8_t* expectedCode,
     size_t patchLen,
     EmitStubFn&& emitStub) noexcept {
-    if (!HasCmpxchg16b() || !expectedCode || patchLen < 5u || patchLen > 15u) {
+    if (!expectedCode || patchLen < 5u || patchLen > 15u) {
         return DynPatchResult::NotPatched;
     }
     if (g_unpatchableSites.Contains(rip)) {
@@ -1225,23 +1329,53 @@ DynPatchResult TryInstallDynamicTrampolineStub(
 }
 
 DynPatchResult TryDynamicPatchClzeroSite(uintptr_t rip, const uint8_t* code, size_t codeLen) noexcept {
-    if (!HasCmpxchg16b()) {
-        return DynPatchResult::NotPatched;
+    // Check patched/in-flight state before unpatchable cache so concurrently faulting
+    // threads never fall back to Rip += 3 into a freshly patched E9 rel32.
+    while (g_dynPatchInFlightAddr.load(std::memory_order_acquire) == rip) {
+        _mm_pause();
+    }
+    if (g_dynPatchedSites.Contains(rip)) {
+        return DynPatchResult::AlreadyPatched;
     }
     if (g_unpatchableSites.Contains(rip)) {
         return DynPatchResult::NotPatched;
     }
-    size_t patchLen = 0u;
-    size_t dispLen = 0u;
-    if (!AnalyzeSafeClzeroPatchSite(code, codeLen, patchLen, dispLen)) {
-        g_unpatchableSites.Record(rip);
+
+    // Re-read bytes under g_dynPatchLock before classifying as unpatchable; the
+    // caller's unlocked FetchCodeWindow snapshot may observe torn bytes mid-patch.
+    while (g_dynPatchLock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+    if (g_dynPatchedSites.Contains(rip)) {
+        g_dynPatchLock.clear(std::memory_order_release);
+        return DynPatchResult::AlreadyPatched;
+    }
+    if (g_unpatchableSites.Contains(rip)) {
+        g_dynPatchLock.clear(std::memory_order_release);
         return DynPatchResult::NotPatched;
     }
+    uint8_t lockedCode[15]{};
+    size_t lockedCodeLen = 0u;
+    if (!FetchCodeWindow(rip, lockedCode, lockedCodeLen)) {
+        g_unpatchableSites.Record(rip);
+        g_dynPatchLock.clear(std::memory_order_release);
+        return DynPatchResult::NotPatched;
+    }
+    size_t patchLen = 0u;
+    size_t dispLen = 0u;
+    if (!AnalyzeSafeClzeroPatchSite(lockedCode, lockedCodeLen, patchLen, dispLen)) {
+        g_unpatchableSites.Record(rip);
+        g_dynPatchLock.clear(std::memory_order_release);
+        return DynPatchResult::NotPatched;
+    }
+    g_dynPatchLock.clear(std::memory_order_release);
+    (void)code;
+    (void)codeLen;
 
     const bool useAvx = g_vehUseAvx.load(std::memory_order_relaxed);
     const DynPatchResult res = TryInstallDynamicTrampolineStub(
         rip,
-        code,
+        lockedCode,
         patchLen,
         [&](uint8_t* stubBuf, size_t stubCap, uintptr_t stubAddr, size_t& outStubLen) noexcept {
             return EmitClzeroTrampolineStub(
@@ -1250,7 +1384,7 @@ DynPatchResult TryDynamicPatchClzeroSite(uintptr_t rip, const uint8_t* code, siz
                 stubAddr,
                 rip + patchLen,
                 useAvx,
-                (dispLen > 0u) ? (code + 3u) : nullptr,
+                (dispLen > 0u) ? (lockedCode + 3u) : nullptr,
                 dispLen,
                 outStubLen);
         });
@@ -1909,12 +2043,46 @@ LONG CALLBACK ClzeroVectoredHandler(PEXCEPTION_POINTERS info) noexcept {
     if (!info || !info->ExceptionRecord || !info->ContextRecord) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) {
+    const DWORD exCode = info->ExceptionRecord->ExceptionCode;
+    if (exCode == EXCEPTION_ACCESS_VIOLATION) {
+        // When a thread enters KiInvalidOpcodeFault (#UD) right before another thread
+        // hot-patches the faulting RIP to a valid instruction (E9/NOP/PAUSE/RDTSC),
+        // Windows 11 KiPreprocessFault can rewrite the pending #UD into
+        // STATUS_ACCESS_VIOLATION with NumberParameters == 0 (all genuine #PF/#GP faults
+        // populate NumberParameters == 2, and patched leading instructions perform no
+        // memory access). Retry cleanly at RIP once the patch is published.
+        if (info->ExceptionRecord->NumberParameters == 0u) {
+            const DWORD savedError = GetLastError();
+            const uintptr_t avRip = static_cast<uintptr_t>(info->ContextRecord->Rip);
+            while (g_dynPatchInFlightAddr.load(std::memory_order_acquire) == avRip) {
+                _mm_pause();
+            }
+            if (g_dynPatchedSites.Contains(avRip)) {
+                uint8_t avCode[15]{};
+                size_t avCodeLen = 0u;
+                if (FetchCodeWindow(avRip, avCode, avCodeLen) &&
+                    IsPatchedLeadingSequence(avCode, avCodeLen)) {
+                    SetLastError(savedError);
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+            }
+            SetLastError(savedError);
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (exCode != EXCEPTION_ILLEGAL_INSTRUCTION) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
     const DWORD savedError = GetLastError();
     const uintptr_t rip = static_cast<uintptr_t>(info->ContextRecord->Rip);
+    if (g_dynPatchInFlightAddr.load(std::memory_order_acquire) == rip) {
+        while (g_dynPatchInFlightAddr.load(std::memory_order_acquire) == rip) {
+            _mm_pause();
+        }
+        SetLastError(savedError);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     uint8_t code[15]{};
     size_t codeLen = 0;
     if (!FetchCodeWindow(rip, code, codeLen)) {
@@ -3231,6 +3399,13 @@ void Initialize() noexcept {
     g_dynPatchedSites.Reset();
     g_unpatchableSites.Reset();
     InvalidateThreadWritableCache();
+    if (g_ntGetNextThread.load(std::memory_order_acquire) == nullptr) {
+        if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
+            g_ntGetNextThread.store(
+                reinterpret_cast<NtGetNextThreadFn>(GetProcAddress(ntdll, "NtGetNextThread")),
+                std::memory_order_release);
+        }
+    }
 
     if (g_activeMode == Mode::Off) {
         SetLastError(savedError);
