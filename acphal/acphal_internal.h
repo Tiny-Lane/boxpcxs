@@ -25,8 +25,7 @@ static_assert(ACP_SHAPE_CONTEXT_TYPE_PCM == static_cast<UINT32>(audio::AcpShapeC
 static_assert(ACP_SHAPE_CONTEXT_TYPE_XMA == static_cast<UINT32>(audio::AcpShapeContextType::Xma));
 
 inline constexpr size_t kDefaultCachedHeapBytes    = 64u * 1024u * 1024u;
-inline constexpr size_t kDefaultNonCachedHeapBytes = 16u * 1024u * 1024u;
-inline constexpr size_t kGrowthSegmentBytes        = 16u * 1024u * 1024u;
+inline constexpr size_t kDefaultNonCachedHeapBytes = 1u * 1024u * 1024u;
 inline constexpr uint32_t kMaxSingleAllocBytes     = 1024u * 1024u * 1024u;
 inline constexpr uint32_t kMaxAlignmentBytes       = 64u * 1024u * 1024u;
 

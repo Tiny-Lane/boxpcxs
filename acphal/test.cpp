@@ -76,7 +76,8 @@ bool TestLazyInitAndReload(const wchar_t* dllFullPath) {
         !api.apuIsVirtValid(ptr, 3u) &&
         api.apuMapVirt(static_cast<uint8_t*>(ptr) + 512u) == apu + 512u &&
         api.apuMapApu(apu + 512u) == static_cast<uint8_t*>(ptr) + 512u &&
-        api.apuFree(ptr) == S_OK;
+        api.apuFree(ptr) == S_OK &&
+        api.apuCreateHeap(96u * 1024u * 1024u, 0u) == APU_E_HEAP_ALREADY_ALLOCATED;
     FreeLibrary(mod);
     if (!ok) {
         std::fputs("FAIL: lazy ApuAlloc / ApuIsVirtualAddressValid alignment ABI check\n", stderr);
@@ -87,9 +88,10 @@ bool TestLazyInitAndReload(const wchar_t* dllFullPath) {
 }
 
 bool TestHeapAndShapeContexts(const AcpHalExports& api) {
-    if (FAILED(api.apuCreateHeap(0u, 0u)) ||
-        FAILED(api.apuCreateHeap(96u * 1024u * 1024u, 24u * 1024u * 1024u))) {
-        std::fputs("FAIL: ApuCreateHeap init/expansion failed\n", stderr);
+    if (api.apuCreateHeap(0u, 0u) != E_INVALIDARG ||
+        api.apuCreateHeap(96u * 1024u * 1024u, 24u * 1024u * 1024u) != S_OK ||
+        api.apuCreateHeap(128u * 1024u * 1024u, 24u * 1024u * 1024u) != APU_E_HEAP_ALREADY_ALLOCATED) {
+        std::fputs("FAIL: ApuCreateHeap initialization contract\n", stderr);
         return false;
     }
 
@@ -97,9 +99,21 @@ bool TestHeapAndShapeContexts(const AcpHalExports& api) {
     APU_ADDRESS badApu = 0x5678u;
     if (api.apuAlloc(nullptr, &badApu, 64u, 16u, APU_ALLOC_CACHED) != E_INVALIDARG || badApu != 0u ||
         api.apuAlloc(&badVirt, &badApu, 0u, 16u, APU_ALLOC_CACHED) != E_INVALIDARG ||
+        api.apuAlloc(&badVirt, &badApu, 128u, 0u, APU_ALLOC_CACHED) != E_INVALIDARG ||
+        api.apuAlloc(&badVirt, &badApu, 128u, 64u, 0u) != E_INVALIDARG ||
         api.apuAlloc(&badVirt, &badApu, 128u, 3u, APU_ALLOC_CACHED) != E_INVALIDARG ||
         api.apuAlloc(&badVirt, &badApu, 128u, 64u, APU_ALLOC_CACHED | APU_ALLOC_NONCACHED) != E_INVALIDARG) {
         std::fputs("FAIL: ApuAlloc accepted invalid arguments\n", stderr);
+        return false;
+    }
+
+    // Exhaust only the cached pool; the noncached pool remains independent.
+    void* wholePool = nullptr;
+    APU_ADDRESS wholeApu = 0u;
+    if (api.apuAlloc(&wholePool, &wholeApu, 96u * 1024u * 1024u, 64u, APU_ALLOC_CACHED) != S_OK ||
+        api.apuAlloc(&badVirt, &badApu, 4u, 4u, APU_ALLOC_CACHED) != E_OUTOFMEMORY ||
+        badVirt != nullptr || badApu != 0u || api.apuFree(wholePool) != S_OK) {
+        std::fputs("FAIL: fixed APU heap exhaustion/reuse contract\n", stderr);
         return false;
     }
 

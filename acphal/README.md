@@ -18,7 +18,7 @@ allocation, and the AcpHal startup object used by the Scarlett caller.
 ## Architecture
 
 - **APU Shared Heap & Bidirectional Interval Map (`ApuCreateHeap`, `ApuAlloc`, `ApuFree`, `ApuMapVirtualAddress`, `ApuMapApuAddress`, `ApuIsVirtualAddressValid`)**:
-  - Maintains separate `VirtualAlloc`-backed cached (`APU_ALLOC_CACHED`) and non-cached (`APU_ALLOC_NONCACHED`) segment pools with demand page commitment, coalescing free lists, and support for power-of-two alignments (including alignments above 64 KiB).
+  - Maintains separate fixed-budget `VirtualAlloc`-backed cached (`APU_ALLOC_CACHED`) and non-cached (`APU_ALLOC_NONCACHED`) pools with demand page commitment and coalescing free lists. Lazy allocation defaults to 64 MiB cached and 1 MiB non-cached. Explicit creation rejects zero cached size and repeated creation; allocation rejects zero alignment and returns `E_OUTOFMEMORY` when no aligned range fits.
   - Assigns unique non-zero 32-bit `APU_ADDRESS` intervals starting at `0x10000000` and registers bidirectional `[virtBase, virtBase + size) <-> [apuBase, apuBase + size)` interval maps protected by `std::shared_mutex` for exact interior-offset translation.
 - **SHAPE Hardware Context Pool (`AcpHalAllocateShapeContexts`, `AcpHalReleaseShapeContexts`)**:
   - Allocates 64-byte-aligned arrays for `SHAPE_SRC_CONTEXT`, `SHAPE_EQ_CONTEXT`, `SHAPE_FILT_CONTEXT`, `SHAPE_DMA_CONTEXT`, `SHAPE_PCM_CONTEXT`, and `SHAPE_XMA_CONTEXT` through the non-cached APU allocator so every context element has a valid, translatable 32-bit `APU_ADDRESS`.
