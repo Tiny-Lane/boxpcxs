@@ -2361,6 +2361,17 @@ void STDMETHODCALLTYPE VTableExecuteBundle(ScarlettCommandList* self, ID3D12Grap
     self->desktop->ExecuteBundle(bundle);
 }
 
+// Known GDKX 261000 void slots must fail the recording, not return an
+// HRESULT through an unrelated function signature. UINT represents the
+// SDK's fixed-underlying-type UINT flags at this binary boundary.
+template<UINT Slot, class... Args>
+void STDMETHODCALLTYPE RejectScarlettRecordingSlot(ScarlettCommandList* self, Args...)
+{
+    if (self) {
+        self->RecordFailure("UnsupportedGdkxRecording", Slot, _ReturnAddress(), E_NOTIMPL);
+    }
+}
+
 auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bool standardView = false)
 {
     // Cover through 0x600 so Scarlett ID3D12GraphicsCommandList7..10 / console extension slots
@@ -2448,6 +2459,12 @@ auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bo
     table[0x3F0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::SetShadingRateX);
     table[0x320 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableDispatchMeshX);
     table[0x408 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableDispatchMesh);
+    table[0x228 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(
+        &RejectScarlettRecordingSlot<0x228, UINT, D3D12_GPU_VIRTUAL_ADDRESS, SIZE_T>);
+    table[0x448 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(
+        &RejectScarlettRecordingSlot<0x448, D3D12_GPU_VIRTUAL_ADDRESS, UINT, UINT, UINT, UINT>);
+    table[0x450 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(
+        &RejectScarlettRecordingSlot<0x450, D3D12_GPU_VIRTUAL_ADDRESS, UINT64, UINT, UINT, UINT>);
     table[0x418 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTablePipelineSyncX<0x418>);
     table[0x420 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTablePipelineSyncX<0x420>);
     table[0x458 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableResetX);

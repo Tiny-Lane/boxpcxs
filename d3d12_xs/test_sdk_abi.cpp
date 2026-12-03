@@ -45,6 +45,25 @@ static_assert(sizeof(D3D12Resource2_Function_Table) == 20 * 8);
 static_assert(sizeof(D3D12DescriptorHeap_Function_Table) == 12 * 8);
 static_assert(sizeof(D3D12Fence1_Function_Table) == 13 * 8);
 static_assert(offsetof(Q, GetClockCalibration) == 0x98);
+static_assert(offsetof(Q, PIXGpuCaptureNextFrame) == 0xA0);
+static_assert(offsetof(Q, PIXGpuBeginCapture) == 0xA8);
+static_assert(offsetof(Q, PIXGpuEndCapture) == 0xB0);
+static_assert(offsetof(Q, SetHDRToneMapperX) == 0x108);
+static_assert(offsetof(Q, EnableLiveDebuggingX) == 0x120);
+static_assert(offsetof(D3D12GraphicsCommandList_Function_Table, FlushPipelineX) == 0x228);
+static_assert(offsetof(L, Write32BitValueBottomOfPipe2X) == 0x448);
+static_assert(offsetof(L, Write64BitValueBottomOfPipe2X) == 0x450);
+static_assert(std::is_same_v<decltype(Q::PIXGpuCaptureNextFrame), HRESULT (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, LPCWSTR)>);
+static_assert(std::is_same_v<decltype(Q::PIXGpuBeginCapture), HRESULT (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, LPCWSTR)>);
+static_assert(std::is_same_v<decltype(Q::PIXGpuEndCapture), HRESULT (STDMETHODCALLTYPE*)(ID3D12CommandQueue*)>);
+static_assert(std::is_same_v<decltype(Q::SetHDRToneMapperX), HRESULT (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, ID3D12Resource*)>);
+static_assert(std::is_same_v<decltype(Q::EnableLiveDebuggingX), HRESULT (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, D3D12XBOX_LIVE_DEBUGGING_PARAMETERS*)>);
+static_assert(std::is_same_v<decltype(D3D12GraphicsCommandList_Function_Table::FlushPipelineX),
+    void (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, D3D12XBOX_FLUSH, D3D12_GPU_VIRTUAL_ADDRESS, SIZE_T)>);
+static_assert(std::is_same_v<decltype(L::Write32BitValueBottomOfPipe2X),
+    void (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList6*, D3D12_GPU_VIRTUAL_ADDRESS, UINT, D3D12XBOX_SYNC_FLAGS, D3D12XBOX_SYNC_CONTROL_FLAGS, D3D12XBOX_WRITE_VALUE_BOP_FLAGS)>);
+static_assert(std::is_same_v<decltype(L::Write64BitValueBottomOfPipe2X),
+    void (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList6*, D3D12_GPU_VIRTUAL_ADDRESS, UINT64, D3D12XBOX_SYNC_FLAGS, D3D12XBOX_SYNC_CONTROL_FLAGS, D3D12XBOX_WRITE_VALUE_BOP_FLAGS)>);
 static_assert(offsetof(Q, SignalX) == 0xC8);
 static_assert(offsetof(Q, GetDesc) == 0xE0);
 static_assert(offsetof(Q, Signal2X) == 0x110);
