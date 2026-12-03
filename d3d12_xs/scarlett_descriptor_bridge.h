@@ -769,10 +769,20 @@ public:
                                          const DynamicTablePool* targetPool = nullptr) noexcept;
         void RecordPressureDrainResult(bool succeeded) noexcept;
         Telemetry SnapshotTelemetry() const noexcept;
+        // Captured under the same lock as the unsuccessful allocation, before retirement.
+        struct AllocationFailure {
+            UINT requested = 0u;
+            UINT capacity = 0u;
+            UINT freeSlots = 0u;
+            UINT largestFreeRun = 0u;
+            UINT liveLeases = 0u;
+            UINT freeRuns = 0u;
+        };
         bool AllocateDynamicSlice(UINT count,
                                   UINT& outBase,
                                   bool allowPressureDrain = true,
-                                  bool fromHighEnd = false) noexcept;
+                                  bool fromHighEnd = false,
+                                  AllocationFailure* failure = nullptr) noexcept;
         void ReleaseDynamicSlice(UINT first, UINT count) noexcept;
         void ReleaseLeaseSlice(UINT first, UINT count,
                                DynamicTableLease* lease) noexcept;
@@ -1953,7 +1963,8 @@ private:
 
     ComPtr<DynamicTableLease> LeaseDynamicViews(const Heap& heap, UINT count,
                                                 bool allowPressureDrain = false,
-                                                bool fromHighEnd = false) const noexcept;
+                                                bool fromHighEnd = false,
+                                                DynamicTablePool::AllocationFailure* failure = nullptr) const noexcept;
 
     HRESULT CreateVisibleHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc, const HeapOptions& options, Heap& heap);
 

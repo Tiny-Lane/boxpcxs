@@ -154,20 +154,40 @@ ScarlettDescriptorBridge::DynamicTablePool::SnapshotTelemetry() const noexcept
 }
 
 inline bool ScarlettDescriptorBridge::DynamicTablePool::AllocateDynamicSlice(
-    UINT count, UINT& outBase, bool allowPressureDrain, bool fromHighEnd) noexcept
+    UINT count, UINT& outBase, bool allowPressureDrain, bool fromHighEnd,
+    AllocationFailure* failure) noexcept
 {
-    if (!count || count > capacity) return false;
+    if (failure) *failure = {};
+    const auto captureFailureLocked = [&]() noexcept {
+        if (failure) {
+            *failure = {count, capacity, freeCount.load(std::memory_order_relaxed),
+                        LargestFreeRunLocked(), telemetry_.liveLeaseCount, telemetry_.freeRunCount};
+        }
+    };
+    if (!count || count > capacity) {
+        if (failure) {
+            std::lock_guard lock(mutex);
+            captureFailureLocked();
+        }
+        return false;
+    }
     {
         std::lock_guard lock(mutex);
         if (TryAllocateLocked(count, outBase, fromHighEnd)) {
             return true;
         }
+        captureFailureLocked();
     }
     if (!allowPressureDrain) return false;
     // Completion can destroy leases, so never drain while holding mutex.
     const bool drained = TriggerPressureDrain(count, this);
     std::lock_guard lock(mutex);
     const bool allocated = TryAllocateLocked(count, outBase, fromHighEnd);
+    if (allocated) {
+        if (failure) *failure = {};
+    } else {
+        captureFailureLocked();
+    }
     if (drained) {
         ++(allocated ? telemetry_.pressureDrainSucceeded : telemetry_.pressureDrainFailed);
     }

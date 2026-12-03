@@ -2538,6 +2538,173 @@ static int TestWcStreamingReadAndHash()
     return 0;
 }
 
+// Verify actual GPU reads, not just equality of staged virtual addresses.
+// The opt-in wrap case intentionally retains the first recorded CBV across
+// a full ring rotation, without submitting the command list.
+static int TestConcurrentCbvGpuReadback(bool wrap)
+{
+    using Microsoft::WRL::ComPtr;
+    const HMODULE dll = LoadLibraryW(L"d3d12.dll");
+    const auto createDevice = dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(dll, "D3D12CreateDevice")) : nullptr;
+    const auto serializeRoot = dll ? std::bit_cast<decltype(&D3D12SerializeRootSignature)>(
+        GetProcAddress(dll, "D3D12SerializeRootSignature")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!createDevice || !serializeRoot ||
+        FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
+        std::puts("DESC-CBV-GPU BLOCKED: D3D12 device unavailable");
+        return 2;
+    }
+    auto backing = pc_compat::ScarlettSrvBackingResolver::Create(device.Get(), nullptr);
+    if (!backing) return 2;
+    constexpr UINT kWorkers = 4u;
+    constexpr std::array<UINT, 5> sizes{256u, 16128u, 16384u, 16640u, 65536u};
+    constexpr UINT kSamples = kWorkers * static_cast<UINT>(sizes.size());
+    std::array<std::vector<uint32_t>, sizes.size()> source;
+    for (UINT i = 0; i < sizes.size(); ++i) {
+        source[i].resize(sizes[i] / sizeof(uint32_t), 0x12340000u + i);
+        source[i].back() = 0x98760000u + i;
+    }
+    std::array<D3D12_CONSTANT_BUFFER_VIEW_DESC, kSamples> staged{};
+    std::atomic<UINT> ready{0u};
+    std::atomic<bool> go{false}, stageFailed{false};
+    std::array<std::thread, kWorkers> workers;
+    for (UINT t = 0; t < kWorkers; ++t) {
+        workers[t] = std::thread([&, t] {
+            ready.fetch_add(1u, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (UINT i = 0; i < sizes.size(); ++i) {
+                auto& out = staged[t * sizes.size() + i];
+                if (FAILED(backing->StageConstantBufferView(
+                    reinterpret_cast<UINT64>(source[i].data()), sizes[i], out)) ||
+                    out.SizeInBytes != sizes[i] || !out.BufferLocation ||
+                    (out.BufferLocation & 255ull)) stageFailed.store(true);
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) != kWorkers) std::this_thread::yield();
+    go.store(true, std::memory_order_release);
+    for (auto& worker : workers) worker.join();
+    if (stageFailed.load()) {
+        std::puts("FAIL: DESC-CBV-GPU concurrent first-touch stage");
+        return 1;
+    }
+
+    constexpr char shader[] =
+        "cbuffer Input : register(b0) { uint4 data[4096]; };\n"
+        "cbuffer Args : register(b1) { uint last; uint offset; };\n"
+        "RWByteAddressBuffer result : register(u0);\n"
+        "[numthreads(1,1,1)] void main() { result.Store2(offset, uint2(data[0].x, data[last].w)); }\n";
+    std::vector<uint8_t> bytecode;
+    std::array<D3D12_ROOT_PARAMETER, 3> params{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[1].Constants.ShaderRegister = 1u;
+    params[1].Constants.Num32BitValues = 2u;
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+    rootDesc.NumParameters = static_cast<UINT>(params.size());
+    rootDesc.pParameters = params.data();
+    ComPtr<ID3DBlob> blob;
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pso;
+    if (!CompileHlslComputeShader(shader, "desc_cbv_gpu.hlsl", bytecode) ||
+        FAILED(serializeRoot(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, nullptr)) ||
+        FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                          IID_PPV_ARGS(&root)))) return 2;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+    psoDesc.pRootSignature = root.Get();
+    psoDesc.CS = {bytecode.data(), bytecode.size()};
+    if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso)))) return 2;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    if (FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), pso.Get(),
+                                        IID_PPV_ARGS(&list))) ||
+        FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return 2;
+    constexpr UINT outputBytes = (kSamples + 1u) * 8u;
+    const auto buffer = [&](D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state,
+                            D3D12_RESOURCE_FLAGS flags, ComPtr<ID3D12Resource>& out) {
+        D3D12_HEAP_PROPERTIES hp{heap, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, outputBytes, 1, 1, 1,
+                                DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
+        return device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+                                               IID_PPV_ARGS(&out));
+    };
+    ComPtr<ID3D12Resource> result, readback;
+    if (FAILED(buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, result)) ||
+        FAILED(buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+                      D3D12_RESOURCE_FLAG_NONE, readback))) return 2;
+    list->SetComputeRootSignature(root.Get());
+    list->SetComputeRootUnorderedAccessView(2, result->GetGPUVirtualAddress());
+    const auto dispatch = [&](UINT sample, UINT size, D3D12_GPU_VIRTUAL_ADDRESS va) {
+        const UINT args[]{size / 16u - 1u, sample * 8u};
+        list->SetComputeRootConstantBufferView(0, va);
+        list->SetComputeRoot32BitConstants(1, 2, args, 0);
+        list->Dispatch(1, 1, 1);
+    };
+    for (UINT i = 0; i < kSamples; ++i)
+        dispatch(i, sizes[i % sizes.size()], staged[i].BufferLocation);
+    // Mutate the same CPU address while the old snapshots are still recorded.
+    if (wrap) {
+        std::vector<uint32_t> churn(65536u / sizeof(uint32_t));
+        for (UINT i = 0; i < 544u; ++i) {
+            churn.front() = i + 1u;
+            churn.back() = ~i;
+            D3D12_CONSTANT_BUFFER_VIEW_DESC ignored{};
+            if (FAILED(backing->StageConstantBufferView(reinterpret_cast<UINT64>(churn.data()),
+                                                        65536u, ignored))) return 2;
+        }
+    }
+    source[2].front() = 0xAABBCCDDu;
+    source[2].back() = 0x11223344u;
+    D3D12_CONSTANT_BUFFER_VIEW_DESC changed{};
+    if (FAILED(backing->StageConstantBufferView(reinterpret_cast<UINT64>(source[2].data()), sizes[2], changed)))
+        return 2;
+    dispatch(kSamples, sizes[2], changed.BufferLocation);
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition = {result.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    list->ResourceBarrier(1, &barrier);
+    list->CopyBufferRegion(readback.Get(), 0, result.Get(), 0, outputBytes);
+    if (FAILED(list->Close())) return 2;
+    ID3D12CommandList* lists[]{list.Get()};
+    queue->ExecuteCommandLists(1, lists);
+    if (FAILED(queue->Signal(fence.Get(), 1))) return 2;
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!event) return 2;
+    const HRESULT eventHr = fence->SetEventOnCompletion(1, event);
+    const DWORD wait = SUCCEEDED(eventHr) ? WaitForSingleObject(event, 30000u) : WAIT_FAILED;
+    CloseHandle(event);
+    if (wait != WAIT_OBJECT_0 || FAILED(device->GetDeviceRemovedReason())) return 2;
+    void* mapped = nullptr;
+    const D3D12_RANGE readRange{0, outputBytes};
+    if (FAILED(readback->Map(0, &readRange, &mapped)) || !mapped) return 2;
+    const auto* words = static_cast<const uint32_t*>(mapped);
+    bool match = true;
+    for (UINT i = 0; i <= kSamples; ++i) {
+        const UINT version = i % sizes.size();
+        const uint32_t first = i == kSamples ? 0xAABBCCDDu : 0x12340000u + version;
+        const uint32_t last = i == kSamples ? 0x11223344u : 0x98760000u + version;
+        if (words[i * 2] != first || words[i * 2 + 1] != last) {
+            std::printf("FAIL: DESC-CBV-GPU wrap=%u sample=%u first=%08x/%08x last=%08x/%08x\n",
+                        wrap ? 1u : 0u, i, words[i * 2], first, words[i * 2 + 1], last);
+            match = false;
+        }
+    }
+    const D3D12_RANGE noWrite{0, 0};
+    readback->Unmap(0, &noWrite);
+    if (!match) return 1;
+    std::printf("PASS: DESC-CBV-GPU concurrent first-touch, 16KiB boundary, mutation, wrap=%u\n", wrap ? 1u : 0u);
+    return 0;
+}
+
 static int TestHalfViewAndCrossThreadCbvActiveSharing()
 {
     using Microsoft::WRL::ComPtr;
@@ -2697,9 +2864,11 @@ static int TestHalfViewAndCrossThreadCbvActiveSharing()
         std::puts("FAIL: DESC-SHARE-01 SRV creation failed");
         return 1;
     }
-    D3D12_CONSTANT_BUFFER_VIEW_DESC cbvIn{cbvAddr, cbvBytes};
-    if (FAILED(bridge.CreateConstantBufferView(&cbvIn, {static_cast<SIZE_T>(visBase + (tblIdx + 1u) * inc)})) ||
-        FAILED(bridge.CreateConstantBufferView(&cbvIn, {static_cast<SIZE_T>(visBase + (tblIdx + 5u) * inc)}))) {
+    // A native D3D12 CBV needs the staged GPU VA, never the title CPU pointer.
+    // Preserve the title address in the token so later resolves restage content.
+    D3D12_CONSTANT_BUFFER_VIEW_DESC cbvIn = descA2;
+    if (FAILED(bridge.CreateConstantBufferView(&cbvIn, {static_cast<SIZE_T>(visBase + (tblIdx + 1u) * inc)}, cbvAddr, cbvBytes)) ||
+        FAILED(bridge.CreateConstantBufferView(&cbvIn, {static_cast<SIZE_T>(visBase + (tblIdx + 5u) * inc)}, cbvAddr, cbvBytes))) {
         std::puts("FAIL: DESC-SHARE-01 CBV creation failed");
         return 1;
     }
@@ -2734,12 +2903,29 @@ static int TestHalfViewAndCrossThreadCbvActiveSharing()
         std::puts("FAIL: DESC-SHARE-01 verified non-half table failed to share with normal lease");
         return 1;
     }
+    // Keep all previous leases alive (not yet submitted). A changed CBV at
+    // the same title address must not share the old table's active lease.
+    cbvData[0] ^= 0xA5A5A5A5u;
+    D3D12_GPU_DESCRIPTOR_HANDLE gpuChanged{};
+    ComPtr<Bridge::DynamicTableLease> changedLease;
+    if (FAILED(bridge.ResolveGpuTableForTranslated(tblHandle, 2u, gpuChanged, nullptr, nullptr, nullptr,
+                                                    &changedLease, true, true, halfSlots)) ||
+        !changedLease || changedLease.Get() == leaseH1.Get() || gpuChanged.ptr == gpuH1.ptr) {
+        std::puts("FAIL: DESC-SHARE-01 changed CBV aliased an unsubmitted half-view lease");
+        return 1;
+    }
     std::puts("PASS: DESC-SHARE-01 cross-thread CBV L2 immediate publish and half-view active lease sharing");
     return 0;
 }
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "--cbv-wrap-oracle") == 0)
+        return TestConcurrentCbvGpuReadback(true);
+    if (argc == 2 && std::strcmp(argv[1], "--cbv-first-touch-oracle") == 0)
+        return TestConcurrentCbvGpuReadback(false);
+    const int cbvGpu = TestConcurrentCbvGpuReadback(false);
+    if (cbvGpu != 0) return cbvGpu;
     const int uma = TestUmaMemo();
     const int xmemUma = TestXMemUmaMemo();
     const int ambient = TestAmbientViews();

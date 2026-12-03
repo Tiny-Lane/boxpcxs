@@ -6,8 +6,10 @@ namespace pc_compat {
 Microsoft::WRL::ComPtr<ScarlettDescriptorBridge::DynamicTableLease>
 ScarlettDescriptorBridge::LeaseDynamicViews(const Heap& heap, UINT count,
                                             bool allowPressureDrain,
-                                            bool fromHighEnd) const noexcept
+                                            bool fromHighEnd,
+                                            DynamicTablePool::AllocationFailure* failure) const noexcept
 {
+    if (failure) *failure = {};
     ComPtr<DynamicTableLease> lease;
     if (!heap.dynamicPool_) {
         return lease;
@@ -21,7 +23,7 @@ ScarlettDescriptorBridge::LeaseDynamicViews(const Heap& heap, UINT count,
     // at the high end so wide tables (>128 slots, e.g. 164..258) coalesce cleanly
     // at the low end without 65..128 allocations carving freed 185-slot runs.
     const bool useHighEnd = fromHighEnd || (count <= 128u);
-    if (!heap.dynamicPool_->AllocateDynamicSlice(count, base, allowPressureDrain, useHighEnd)) {
+    if (!heap.dynamicPool_->AllocateDynamicSlice(count, base, allowPressureDrain, useHighEnd, failure)) {
         return {};
     }
     lease->pool_ = heap.dynamicPool_;
@@ -173,21 +175,25 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     UINT clampedCount = 0u;
     UINT directLimit = 0u;
     UINT failedPoolLeaseReq = 0u;
+    DynamicTablePool::AllocationFailure allocationFailure{};
     const auto recordResolveFailure = [&](const char* reason, HRESULT hr,
                                           UINT leaseRequest = 0u) noexcept -> HRESULT {
-        if (hr == E_OUTOFMEMORY && !allowFailLog && failedPoolLeaseReq > 0u &&
-            outFailedLeaseReq && outFailedPool) {
+        const bool retryPending = hr == E_OUTOFMEMORY && !allowFailLog &&
+            failedPoolLeaseReq > 0u && allocationFailure.requested != 0u &&
+            outFailedLeaseReq && outFailedPool;
+        if (retryPending) {
             *outFailedLeaseReq = failedPoolLeaseReq;
             *outFailedPool = matchedHeap->dynamicPool_;
-            return hr;
-        }
-        if (hr == E_OUTOFMEMORY) {
+        } else if (hr == E_OUTOFMEMORY) {
             cpuMirrorStats_.resolveOom.fetch_add(1ull, std::memory_order_relaxed);
         } else {
             cpuMirrorStats_.resolveInv.fetch_add(1ull, std::memory_order_relaxed);
         }
+        // Keep pre-drain failures distinct from terminal failures and counters.
         static std::atomic<UINT> s_failLogCount{0u};
-        const UINT seq = s_failLogCount.fetch_add(1u, std::memory_order_relaxed);
+        static std::atomic<UINT> s_retryLogCount{0u};
+        const UINT seq = (retryPending ? s_retryLogCount : s_failLogCount)
+            .fetch_add(1u, std::memory_order_relaxed);
         const bool logDetail = (seq < 24u);
         const bool logMilestone =
             !logDetail && (seq == 127u || seq == 1023u || seq == 8191u || seq == 32767u);
@@ -199,25 +205,29 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             const UINT dynFree = poolStats.freeSlots;
             const UINT dynCap = poolStats.capacity;
             const UINT dynLargestFree = poolStats.largestFreeRun;
-            // This is a consistent snapshot of the pool when sampled. Concurrent
-            // retirements may have opened a usable run since the failed allocation.
+            // Distinguish allocation-time evidence from the later telemetry snapshot.
+            // A concurrent retirement may already have made the failed request fit.
             if (leaseRequest == 0u && hr == E_OUTOFMEMORY) leaseRequest = failedPoolLeaseReq;
-            const char* poolState = leaseRequest == 0u ? "n/a"
-                : !outLease ? "no_lease_output"
-                : !hasDynPool ? "no_pool"
-                : leaseRequest > dynCap ? "request_exceeds_pool"
-                : leaseRequest > dynFree ? "insufficient_slots"
-                : leaseRequest > dynLargestFree ? "fragmented" : "fit_at_log";
+            const bool captured = hr == E_OUTOFMEMORY && allocationFailure.requested != 0u;
+            const char* poolState = captured
+                ? (allocationFailure.requested > allocationFailure.capacity ? "request_exceeds_pool"
+                   : allocationFailure.requested > allocationFailure.freeSlots ? "insufficient_slots"
+                   : allocationFailure.requested > allocationFailure.largestFreeRun ? "fragmented"
+                   : "allocator_invariant")
+                : !leaseRequest ? "n/a" : !outLease ? "no_lease_output"
+                : !hasDynPool ? "no_pool" : leaseRequest > dynCap ? "request_exceeds_pool"
+                : "no_allocation_failure_sample";
             const UINT mirrorOn = (matchedHeap && matchedHeap->mirrorXboxCpu_) ? 1u : 0u;
             const UINT heapTypeVal = matchedHeap ? static_cast<UINT>(matchedHeap->type_) : 99u;
-            char buf[640]{};
+            char buf[1024]{};
             std::snprintf(
                 buf, sizeof(buf),
-                "[pc_compat][desc_bridge][resolve_fail #%u] reason=%s hr=0x%08lX handle=0x%llX "
+                "[pc_compat][desc_bridge][%s #%u] reason=%s hr=0x%08lX handle=0x%llX "
                 "idx=%u req=%u clamp=%u log=%u direct=%u dyn=%u(%u/%u,maxRun=%u) "
                 "rawBase=%u poolBase=%u srvReuse=%llu half=%zu mirror=%u type=%u full=%u cbv=%u outLease=%u "
-                "oom=%llu inv=%llu leaseReq=%u poolState=%s freeRuns=%u liveLeases=%u peakUsed=%u\n",
-                seq + 1u,
+                "oom=%llu inv=%llu leaseReq=%u poolState=%s freeRuns=%u liveLeases=%u peakUsed=%u "
+                "pool=%p failReq=%u failFree=%u failMaxRun=%u failLive=%u failRuns=%u tid=%lu\n",
+                retryPending ? "resolve_pressure" : "resolve_fail", seq + 1u,
                 reason ? reason : "unknown",
                 static_cast<unsigned long>(hr),
                 static_cast<unsigned long long>(titleHandle),
@@ -237,7 +247,14 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 static_cast<unsigned long long>(
                     cpuMirrorStats_.resolveInv.load(std::memory_order_relaxed)),
                 leaseRequest, poolState, poolStats.freeRunCount,
-                poolStats.liveLeaseCount, poolStats.peakUsedSlots);
+                poolStats.liveLeaseCount, poolStats.peakUsedSlots,
+                hasDynPool ? static_cast<const void*>(matchedHeap->dynamicPool_.get()) : nullptr,
+                captured ? allocationFailure.requested : 0u,
+                captured ? allocationFailure.freeSlots : 0u,
+                captured ? allocationFailure.largestFreeRun : 0u,
+                captured ? allocationFailure.liveLeases : 0u,
+                captured ? allocationFailure.freeRuns : 0u,
+                static_cast<unsigned long>(GetCurrentThreadId()));
             OutputDebugStringA(buf);
             wchar_t path[1024]{};
             constexpr wchar_t suffix[] = L".descriptors.txt";
@@ -355,8 +372,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
 
     const auto leaseExactCbvTable = [&](UINT count, bool fromHighEnd = false) noexcept
         -> ComPtr<DynamicTableLease> {
-        auto lease = LeaseDynamicViews(*matchedHeap, count, /*allowPressureDrain=*/false, fromHighEnd);
-        if (!lease && matchedHeap->dynamicPool_ && count > 0u && count <= matchedHeap->dynamicPool_->capacity) {
+        auto lease = LeaseDynamicViews(*matchedHeap, count, /*allowPressureDrain=*/false, fromHighEnd, &allocationFailure);
+        if (!lease && allocationFailure.requested > 0u && count <= allocationFailure.capacity) {
             failedPoolLeaseReq = count;
         }
         return lease;
@@ -389,11 +406,11 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             }
         }
         if (initialCount <= poolCap) {
-            if (auto lease = LeaseDynamicViews(*matchedHeap, initialCount, /*allowPressureDrain=*/false)) {
+            if (auto lease = LeaseDynamicViews(*matchedHeap, initialCount, /*allowPressureDrain=*/false, false, &allocationFailure)) {
                 outLeasedCount = initialCount;
                 return lease;
             }
-            failedPoolLeaseReq = initialCount;
+            failedPoolLeaseReq = allocationFailure.requested;
         }
         if (!requireFullSpan && allowFallbackShrink) {
             constexpr std::array<UINT, 6u> kFallbackCaps{1024u, 512u, 256u, 128u, 64u, 32u};
@@ -401,7 +418,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 if (cap >= initialCount || cap > poolCap || cap < requiredSpan) {
                     continue;
                 }
-                if (auto lease = LeaseDynamicViews(*matchedHeap, cap, /*allowPressureDrain=*/false)) {
+                if (auto lease = LeaseDynamicViews(*matchedHeap, cap, /*allowPressureDrain=*/false, false, &allocationFailure)) {
                     outLeasedCount = cap;
                     return lease;
                 }
@@ -1807,9 +1824,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 }
             }
             ComPtr<DynamicTableLease> halfLease =
-                LeaseDynamicViews(*matchedHeap, requiredHalfLeaseSpan, /*allowPressureDrain=*/false);
+                LeaseDynamicViews(*matchedHeap, requiredHalfLeaseSpan, /*allowPressureDrain=*/false, false, &allocationFailure);
             if (!halfLease) {
-                failedPoolLeaseReq = requiredHalfLeaseSpan;
+                failedPoolLeaseReq = allocationFailure.requested;
                 return recordResolveFailure("half_view_lease_oom", E_OUTOFMEMORY, requiredHalfLeaseSpan);
             }
             if (useMirror) {
