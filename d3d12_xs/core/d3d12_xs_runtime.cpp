@@ -1892,6 +1892,9 @@ void WriteCrashForensicsReport(EXCEPTION_POINTERS* ep, const char* sourceTag) no
         static_cast<void*>(primaryDev),
         static_cast<DWORD>(removedReason),
         queriedRemoved ? 1u : 0u);
+    if (pos + 1u < sizeof(buf)) {
+        pos += FormatLastSyncTimeoutForCrash(buf + pos, sizeof(buf) - pos);
+    }
 
     UINT_PTR ripAddr = reinterpret_cast<UINT_PTR>(ep->ExceptionRecord->ExceptionAddress);
 #if defined(_M_AMD64)

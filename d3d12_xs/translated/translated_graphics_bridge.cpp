@@ -1150,11 +1150,116 @@ bool AttachRectListGs(
     return true;
 }
 
+std::filesystem::path GraphicsWarmDirectoryForPack(
+    const std::filesystem::path& baseCacheDir,
+    const cache::PackCache& pack)
+{
+    const uint64_t fp = pack.PackFingerprint();
+    if (fp == 0ull) {
+        return baseCacheDir / L"warm_graphics_v1";
+    }
+    wchar_t sub[32]{};
+    std::swprintf(sub, std::size(sub), L"pack_%016llx", static_cast<unsigned long long>(fp));
+    return baseCacheDir / L"warm_graphics_v1" / sub;
+}
+
+void PromoteLegacyGraphicsWarmFile(
+    const std::filesystem::path& legacyPath,
+    const std::filesystem::path& packDir) noexcept
+{
+    try {
+        std::error_code ec;
+        std::filesystem::create_directories(packDir, ec);
+        const auto dst = packDir / legacyPath.filename();
+        if (std::filesystem::exists(dst, ec)) {
+            return;
+        }
+        if (!CreateHardLinkW(dst.c_str(), legacyPath.c_str(), nullptr)) {
+            std::filesystem::copy_file(
+                legacyPath, dst, std::filesystem::copy_options::skip_existing, ec);
+        }
+    } catch (...) {
+    }
+}
+
+void WritePackMigrationMarker(const std::filesystem::path& packDir) noexcept
+{
+    try {
+        std::error_code ec;
+        std::filesystem::create_directories(packDir, ec);
+        const auto marker = packDir / L".migrated";
+        const auto temp = marker.native() + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+        {
+            std::ofstream out(std::filesystem::path(temp), std::ios::binary | std::ios::trunc);
+            if (!out) return;
+            const char tag[] = "migrated_v1\n";
+            out.write(tag, sizeof(tag) - 1u);
+            out.close();
+            if (!out) {
+                DeleteFileW(temp.c_str());
+                return;
+            }
+        }
+        if (!MoveFileExW(temp.c_str(), marker.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            DeleteFileW(temp.c_str());
+        }
+    } catch (...) {
+    }
+}
+
+// Record the active pack_<16hex> subdirectory for offline tools (prewarm.ps1,
+// warm_processes.py) under warm_graphics_v1/<packFilename>.active once per dir.
+void WritePackActivePointerOnce(
+    const std::filesystem::path& legacyDir,
+    const cache::PackCache& pack,
+    const std::filesystem::path& packDir) noexcept
+{
+    if (packDir == legacyDir || pack.PackFilename().empty()) {
+        return;
+    }
+    try {
+        const auto pointerPath = legacyDir / (pack.PackFilename() + L".active");
+        const std::string subdirName = packDir.filename().string();
+        if (subdirName.empty()) {
+            return;
+        }
+        const std::wstring dedupKey = pointerPath.native() + L"|" + packDir.filename().native();
+        {
+            static std::mutex pointerMutex;
+            static std::unordered_set<std::wstring> published;
+            const std::lock_guard lock(pointerMutex);
+            if (!published.insert(dedupKey).second) {
+                return;
+            }
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(legacyDir, ec);
+        const auto temp = pointerPath.native() + L"." + std::to_wstring(GetCurrentProcessId()) +
+            L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";
+        {
+            std::ofstream out(std::filesystem::path(temp), std::ios::binary | std::ios::trunc);
+            if (!out) return;
+            out.write(subdirName.data(), static_cast<std::streamsize>(subdirName.size()));
+            out.put('\n');
+            out.close();
+            if (!out) {
+                DeleteFileW(temp.c_str());
+                return;
+            }
+        }
+        if (!MoveFileExW(temp.c_str(), pointerPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            DeleteFileW(temp.c_str());
+        }
+    } catch (...) {
+    }
+}
+
 // Record the complete *native* state, including variants, before a driver
 // creation can block or crash. Store one content-addressed record per
 // state; an interrupted run never publishes a partial file.
 void RecordGraphicsWarmState(
     const cache::TranslatedPipelineLibrary* library,
+    const cache::PackCache& pack,
     const LazyGraphicsPsoSpec& spec, const cache::TranslatedGraphicsPlan& plan,
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
     const GraphicsDepthStencilState& depthStencil,
@@ -1186,12 +1291,14 @@ try
     // PSO without a replay record. Do not keep opening existing files.
     static std::mutex mutex;
     static std::unordered_set<std::wstring> recorded;
-    const auto directory = library->Path().parent_path() / L"warm_graphics_v1";
+    const auto legacyDirectory = library->Path().parent_path() / L"warm_graphics_v1";
+    const auto directory = GraphicsWarmDirectoryForPack(library->Path().parent_path(), pack);
     const auto target = directory / (key + ".gpr");
     {
         const std::lock_guard lock(mutex);
         if (!recorded.insert(target.native()).second) return;
     }
+    WritePackActivePointerOnce(legacyDirectory, pack, directory);
     std::error_code error;
     // An unchanged record from a prior run already certifies these bytes.
     // Avoid repeated atomic replacement and disk flush on the draw thread.
@@ -1890,7 +1997,7 @@ try
     outPrepared.descFingerprint = ComputeGraphicsDescFingerprint(
         outPrepared.isMesh, outPrepared.hasPs, outPrepared.desc, outPrepared.depthStencil);
     RecordGraphicsWarmState(
-        library, *spec, *outPrepared.plan, outPrepared.desc, outPrepared.depthStencil,
+        library, pack, *spec, *outPrepared.plan, outPrepared.desc, outPrepared.depthStencil,
         outPrepared.isRectListVariant, outPrepared.rectListGsSignatureHash);
     outPrepared.cacheKey = BuildGraphicsPsoCacheKey(
         *outPrepared.plan, outPrepared.desc, outPrepared.depthStencil,
@@ -2401,9 +2508,8 @@ try
             const uint64_t remMs = (remUs + 999ull) / 1000ull;
             waitTimeoutMs = remMs > 30000ull ? 30000u : static_cast<uint32_t>(remMs);
             if (!screenPassPriority) {
-                // Allow typical cold graphics/mesh compiles to finish on first bind
-                // while still capping single-PSO stall within the remaining frame budget.
-                constexpr uint32_t kMaxSingleNormalGfxWaitMs = 750u;
+                // Keep speculative bind waits short so demanded draws retain frame budget.
+                constexpr uint32_t kMaxSingleNormalGfxWaitMs = 5u;
                 waitTimeoutMs = (std::min)(waitTimeoutMs, kMaxSingleNormalGfxWaitMs);
             }
         }
@@ -2733,20 +2839,63 @@ try
          device = ComPtr<ID3D12Device>(device), &pack, library, compiler](std::stop_token stop) {
         try {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            const auto directory = library->Path().parent_path() / L"warm_graphics_v1";
+            const auto baseCacheDir = library->Path().parent_path();
+            const auto legacyDirectory = baseCacheDir / L"warm_graphics_v1";
+            const auto packDirectory = GraphicsWarmDirectoryForPack(baseCacheDir, pack);
+            const bool hasPackSubdir = (packDirectory != legacyDirectory);
+            const auto migratedMarker = packDirectory / L".migrated";
+            if (hasPackSubdir) {
+                WritePackActivePointerOnce(legacyDirectory, pack, packDirectory);
+            }
             std::error_code error;
-            std::vector<std::filesystem::path> paths;
-            for (std::filesystem::directory_iterator it(directory, error), end;
+            const bool alreadyMigrated = hasPackSubdir && std::filesystem::exists(migratedMarker, error);
+            struct WarmScanEntry {
+                std::filesystem::path path;
+                bool fromLegacy = false;
+            };
+            std::vector<WarmScanEntry> entries;
+            std::unordered_set<std::wstring> seenStems;
+            error.clear();
+            for (std::filesystem::directory_iterator it(packDirectory, error), end;
                  !error && it != end; it.increment(error)) {
                 if (stop.stop_requested()) return;
-                if (it->path().extension() == L".gpr") paths.push_back(it->path());
+                if (it->path().extension() == L".gpr") {
+                    seenStems.insert(it->path().stem().wstring());
+                    entries.push_back({it->path(), false});
+                }
+            }
+            size_t legacyTotal = 0u;
+            if (hasPackSubdir && !alreadyMigrated) {
+                error.clear();
+                for (std::filesystem::directory_iterator it(legacyDirectory, error), end;
+                     !error && it != end; it.increment(error)) {
+                    if (stop.stop_requested()) return;
+                    if (it->path().extension() == L".gpr") {
+                        const std::wstring stem = it->path().stem().wstring();
+                        if (seenStems.insert(stem).second) {
+                            entries.push_back({it->path(), true});
+                            ++legacyTotal;
+                        }
+                    }
+                }
+                if (legacyTotal == 0u) {
+                    WritePackMigrationMarker(packDirectory);
+                }
             }
             // Stable order, independent of the filesystem's enumeration.
-            std::sort(paths.begin(), paths.end());
+            std::sort(entries.begin(), entries.end(),
+                [](const WarmScanEntry& a, const WarmScanEntry& b) { return a.path < b.path; });
             const std::weak_ptr<GraphicsTemplateStore> weakStore =
                 templateStore;
-            for (const auto& path : paths) {
-                if (stop.stop_requested()) break;
+            auto legacyRemaining = std::make_shared<std::atomic<size_t>>(legacyTotal);
+            auto migrationAborted = std::make_shared<std::atomic<bool>>(false);
+            for (const auto& entry : entries) {
+                if (stop.stop_requested()) {
+                    migrationAborted->store(true, std::memory_order_release);
+                    break;
+                }
+                const auto& path = entry.path;
+                const bool fromLegacy = entry.fromLegacy;
                 std::wstring prewarmKey(cache::kGraphicsPrewarmJobKeyPrefix);
                 prewarmKey.append(path.stem().wstring());
                 const uint64_t jobKey = cache::detail::Fnv1a64Update(14695981039346656037ull,
@@ -2761,7 +2910,7 @@ try
                     target,
                     device,
                     library,
-                    [path, target, weakStore, device, &pack, library](
+                    [path, fromLegacy, packDirectory, target, weakStore, device, &pack, library](
                         cache::TranslatedPipelineLibrary* activeLib) -> HRESULT {
                         auto store = weakStore.lock();
                         if (!store) {
@@ -2780,13 +2929,20 @@ try
                             activeLib ? activeLib : library.get());
                         if (FAILED(prepHr) && IsStaleGraphicsReplayBindHr(prepHr)) {
                             target->staleRecord = true;
+                        } else if (SUCCEEDED(prepHr) && fromLegacy) {
+                            PromoteLegacyGraphicsWarmFile(path, packDirectory);
                         }
                         return prepHr;
                     },
-                    [target, library, jobKey](
+                    [target, library, jobKey, fromLegacy, packDirectory, legacyRemaining, migrationAborted](
                         HRESULT result, ComPtr<ID3D12PipelineState> pso, bool, bool) {
                         RecordKnownGraphicsPrewarmOutcome(
                             library.get(), jobKey, result, pso != nullptr, target->staleRecord);
+                        if (fromLegacy &&
+                            legacyRemaining->fetch_sub(1u, std::memory_order_acq_rel) == 1u &&
+                            !migrationAborted->load(std::memory_order_acquire)) {
+                            WritePackMigrationMarker(packDirectory);
+                        }
                     },
                     /*elapsedMsOut=*/nullptr,
                     /*emitSyncDiag=*/true,
@@ -2800,7 +2956,11 @@ try
                 const HRESULT hr = compiler->SubmitPhased(
                     std::move(prewarmKey), std::move(phases), execOpts);
                 if (FAILED(hr)) {
+                    migrationAborted->store(true, std::memory_order_release);
                     RecordKnownGraphicsPrewarmOutcome(library.get(), jobKey, hr, false, false);
+                    if (fromLegacy) {
+                        legacyRemaining->fetch_sub(1u, std::memory_order_acq_rel);
+                    }
                 }
             }
         } catch (...) {
@@ -2850,12 +3010,18 @@ try
             }
         }
     }
-    const auto directory = baseCacheDir / L"warm_graphics_v1";
+    const auto packDirectory = GraphicsWarmDirectoryForPack(baseCacheDir, pack);
+    const auto legacyDirectory = baseCacheDir / L"warm_graphics_v1";
     std::vector<std::shared_ptr<GraphicsReplay>> targets;
     targets.reserve(identities.size());
     for (const auto& id : identities) {
         auto target = std::make_shared<GraphicsReplay>();
-        const HRESULT hr = ReadGraphicsReplay(directory / (id.hex + ".gpr"), pack, *target);
+        std::error_code ec;
+        const auto packPath = packDirectory / (id.hex + ".gpr");
+        const auto path = std::filesystem::exists(packPath, ec)
+            ? packPath
+            : (legacyDirectory / (id.hex + ".gpr"));
+        const HRESULT hr = ReadGraphicsReplay(path, pack, *target);
         if (FAILED(hr)) return hr;
         targets.push_back(std::move(target));
     }

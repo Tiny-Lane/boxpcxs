@@ -635,9 +635,10 @@ public:
         static_assert(sizeof(ActiveSlotKey) == 24u);
         static_assert(std::is_trivially_copyable_v<ActiveSlotKey>);
 
-        static constexpr size_t kActiveSrcSets = 512u;
-        static constexpr size_t kActiveContentSets = 512u;
-        static constexpr size_t kActiveRootViewSets = 256u;
+        // Sized for real 3D bursts (~15k live leases) with zero descriptor pinning.
+        static constexpr size_t kActiveSrcSets = 4096u;
+        static constexpr size_t kActiveContentSets = 4096u;
+        static constexpr size_t kActiveRootViewSets = 1024u;
         static constexpr size_t kActiveWays = 4u;
         static_assert((kActiveSrcSets & (kActiveSrcSets - 1u)) == 0u);
         static_assert((kActiveContentSets & (kActiveContentSets - 1u)) == 0u);
@@ -654,8 +655,13 @@ public:
             uint64_t topologyEpoch = 0ull;
             UINT count = 0u;
             UINT maxUavShadowRelSlot = 0u;
+            bool hasNonTokenSlot = false;
+            bool hasViewRecord = false;
+            bool hasPendingRaw = false;
+            bool hasLazySlot = false;
             bool hasDeferredUmaTex = false;
             bool hasUnresolvedSlot = false;
+            bool hasHalfView = false;
         };
 
         struct ActiveRootViewWay {
@@ -681,6 +687,21 @@ public:
         mutable std::mutex mutex;
         mutable std::unique_ptr<ActiveShareTables> activeShare_;
         std::atomic<UINT64> activeShareHits{0ull};
+        // Lightweight lock-free diagnostics for active-lease sharing effectiveness.
+        struct ShareDiagCounters {
+            std::atomic<UINT64> liveRecHits{0ull};
+            std::atomic<UINT64> notShareHalf{0ull};
+            std::atomic<UINT64> notShareNonTok{0ull};
+            std::atomic<UINT64> notShareCbvLim{0ull};
+            std::atomic<UINT64> notShareCbvFail{0ull};
+            std::atomic<UINT64> notShareEpoch{0ull};
+            std::atomic<UINT64> epochReject{0ull};
+            std::atomic<UINT64> prefixShort{0ull};
+            std::atomic<UINT64> keyDiffCbvOnly{0ull};
+            std::atomic<UINT64> srcEvicts{0ull};
+            std::atomic<UINT64> contentEvicts{0ull};
+        };
+        mutable ShareDiagCounters shareDiag_{};
         UINT capacity = 0;
         std::atomic<UINT> freeCount{0};
         UINT base = 0;
@@ -700,6 +721,7 @@ public:
         inline static std::atomic<UINT64> s_pressureDrainCount{0ull};
 
         struct Telemetry {
+            static constexpr size_t kSizeBuckets = 6u; // 1, 2..16, 17..64, 65..128, 129..256, >256
             UINT capacity = 0u;
             UINT usedSlots = 0u;
             UINT peakUsedSlots = 0u;
@@ -717,7 +739,30 @@ public:
             UINT64 pressureDrainSucceeded = 0u;
             UINT64 pressureDrainFailed = 0u;
             UINT64 activeShareHits = 0u;
+            std::array<UINT, kSizeBuckets> peakBucketLeases{};
+            std::array<UINT, kSizeBuckets> peakBucketSlots{};
+            UINT64 shareLiveRecHits = 0u;
+            UINT64 shareNotShareHalf = 0u;
+            UINT64 shareNotShareNonTok = 0u;
+            UINT64 shareNotShareCbvLim = 0u;
+            UINT64 shareNotShareCbvFail = 0u;
+            UINT64 shareNotShareEpoch = 0u;
+            UINT64 shareEpochReject = 0u;
+            UINT64 sharePrefixShort = 0u;
+            UINT64 shareKeyDiffCbvOnly = 0u;
+            UINT64 shareSrcEvicts = 0u;
+            UINT64 shareContentEvicts = 0u;
         };
+
+        static constexpr size_t BucketForCount(UINT count) noexcept
+        {
+            if (count <= 1u) return 0u;
+            if (count <= 16u) return 1u;
+            if (count <= 64u) return 2u;
+            if (count <= 128u) return 3u;
+            if (count <= 256u) return 4u;
+            return 5u;
+        }
 
         void Init(UINT baseSlot, UINT size);
         static bool TriggerPressureDrain(UINT requestedSlots,
@@ -738,24 +783,28 @@ public:
     private:
         static constexpr UINT kNone = UINT_MAX;
         static constexpr UINT kAllocated = 1u << 31u;
+        static constexpr UINT kBucketShift = 8u; // 256 slots per address bucket
         struct Run {
             UINT length = 0u; // high bit: allocated; zero: interior
             UINT prev = kNone;
             UINT next = kNone;
         };
         // Fixed-capacity metadata: retirement never allocates or throws.
-        // Boundary tags coalesce adjacent runs; length bins choose best fit.
+        // Boundary tags coalesce adjacent runs; an address-bucketed max-segment
+        // tree packs low-end wide tables from 0 upward and high-end small/pinned
+        // leases from capacity downward so the two streams never interleave.
         std::vector<Run> runs_;
         std::vector<UINT> endTags_;
-        std::vector<UINT> lengthHeads_;
-        std::vector<uint64_t> lengthBits_;
-        std::vector<uint64_t> nonemptyWords_;
+        std::vector<UINT> bucketHeads_;
+        std::vector<UINT> segMax_;
+        UINT segBase_ = 0u;
+        std::array<UINT, Telemetry::kSizeBuckets> liveBucketLeases_{};
+        std::array<UINT, Telemetry::kSizeBuckets> liveBucketSlots_{};
         Telemetry telemetry_{};
         mutable std::atomic<UINT64> pressureDrainCalls_{0ull};
-        void MarkLength(UINT length, bool present) noexcept;
+        void UpdateBucketMax(UINT bucket, UINT newMax) noexcept;
         void InsertFreeRun(UINT start, UINT length) noexcept;
         void RemoveFreeRun(UINT start) noexcept;
-        UINT FindFreeLength(UINT minimum) const noexcept;
         bool TryAllocateLocked(UINT count, UINT& outBase, bool fromHighEnd = false) noexcept;
         void UnlinkActiveLeaseLocked(const DynamicTableLease* lease,
                                      int32_t srcSlot,
@@ -1392,6 +1441,25 @@ public:
         uint64_t heaps;
         bool operator==(const MirrorMetadataVersion&) const noexcept = default;
     };
+
+    struct MirrorEpochSnapshot {
+        uint64_t directMirror = 0ull;
+        uint64_t vaInvalidation = 0ull;
+        uint64_t recordEvict = 0ull;
+        uint64_t deferredTexEvict = 0ull;
+        uint64_t vaTopology = 0ull;
+    };
+
+    MirrorEpochSnapshot SnapshotMirrorEpochs() const noexcept
+    {
+        return {
+            directMirrorCacheEpoch_.load(std::memory_order_acquire),
+            vaInvalidationEpoch_.load(std::memory_order_acquire),
+            cpuMirrorRecordEvictionEpoch_.load(std::memory_order_acquire),
+            deferredTexEvictEpoch_.load(std::memory_order_acquire),
+            vaTopologyEpoch_.load(std::memory_order_acquire)
+        };
+    }
 
     MirrorMetadataVersion ReadMirrorMetadataVersion() const noexcept
     {
@@ -2396,6 +2464,8 @@ private:
                             const UavShadowEntry* uavShadow = nullptr) noexcept;
 
         std::shared_ptr<const MirrorViewRecord> Lookup(uint32_t recordId, uint32_t expectedGen) const noexcept;
+
+        bool IsRecordLive(uint32_t recordId, uint32_t expectedGen) const noexcept;
 
         bool ForgetResource(ID3D12Resource* resource,
                             bool allowComDeref = true,

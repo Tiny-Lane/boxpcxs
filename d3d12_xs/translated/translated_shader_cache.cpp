@@ -1039,6 +1039,8 @@ PackCache::PackCache(PackCache&& other) noexcept
       mappedView_(other.mappedView_),
       fileSize_(other.fileSize_),
       header_(other.header_),
+      packFingerprint_(other.packFingerprint_),
+      packFilename_(std::move(other.packFilename_)),
       index_(std::move(other.index_)),
       audit_(std::move(other.audit_))
 {
@@ -1046,6 +1048,7 @@ PackCache::PackCache(PackCache&& other) noexcept
     other.fileMapping_ = nullptr;
     other.mappedView_ = nullptr;
     other.fileSize_ = 0ull;
+    other.packFingerprint_ = 0ull;
 }
 
 bool PackCache::Open(const wchar_t* packPath) noexcept
@@ -1139,6 +1142,23 @@ try
     fileSize_ = totalBytes;
     header_ = hdr;
     index_ = std::move(entries);
+    uint64_t fp = 14695981039346656037ull;
+    fp = detail::Fnv1a64Update(fp, &hdr, sizeof(hdr));
+    fp = detail::Fnv1a64Update(fp, &totalBytes, sizeof(totalBytes));
+    for (const auto& entry : index_) {
+        fp = detail::Fnv1a64Update(fp, entry.sourceSha256.data(), entry.sourceSha256.size());
+        fp = detail::Fnv1a64Update(fp, &entry.stage, sizeof(entry.stage));
+        fp = detail::Fnv1a64Update(fp, &entry.featureMask, sizeof(entry.featureMask));
+        fp = detail::Fnv1a64Update(fp, &entry.recordOffset, sizeof(entry.recordOffset));
+        fp = detail::Fnv1a64Update(fp, &entry.recordSize, sizeof(entry.recordSize));
+    }
+    packFingerprint_ = fp ? fp : 1ull;
+    {
+        const std::wstring_view pathView(packPath);
+        const size_t sep = pathView.find_last_of(L"\\/");
+        packFilename_ = std::wstring(
+            sep == std::wstring_view::npos ? pathView : pathView.substr(sep + 1u));
+    }
     // Map the pack file read-only so concurrent PSO preparation workers avoid
     // kernel FILE_OBJECT serialization on synchronous ReadFile calls.
     if (totalBytes <= (std::numeric_limits<size_t>::max)()) {
@@ -1177,6 +1197,8 @@ void PackCache::Close() noexcept
     }
     fileSize_ = 0ull;
     header_ = {};
+    packFingerprint_ = 0ull;
+    packFilename_.clear();
     index_.clear();
     if (audit_) {
         std::lock_guard<std::mutex> lock(audit_->mutex);

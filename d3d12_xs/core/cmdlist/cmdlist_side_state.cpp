@@ -1940,7 +1940,7 @@ void ScarlettCommandList::EnqueuePostDispatchUavBarriers(
         return;
     }
     // An exposed native list can be used without passing through the wrapper.
-    if (auto* side = (defer && !nativeIdentityPinned) ? GetOrCreateSideState(this) : nullptr) {
+    if (auto* side = (defer && !externalNativeUnwrapActive) ? GetOrCreateSideState(this) : nullptr) {
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         for (auto* resource : resources) {

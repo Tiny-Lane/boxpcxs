@@ -330,7 +330,8 @@ int main() {
         slotsOk &= isolated.AllocateDynamicSlice(7u, divider);
         slotsOk &= isolated.AllocateDynamicSlice(4u, tail, false, true) && tail == 1028u;
         isolated.ReleaseDynamicSlice(gap, 1u);
-        // Best fit used to put the raw view in the exact-fit low gap.
+        // High-end address ordering keeps small leases packed against the top
+        // of the pool rather than invading low-end gaps.
         slotsOk &= isolated.AllocateDynamicSlice(1u, view, false, true) && view == 1027u;
         slotsOk &= isolated.AllocateDynamicSlice(5u, reusedSrv, false, true) && reusedSrv == 1022u;
         const auto fragmentedStats = isolated.SnapshotTelemetry();
@@ -386,6 +387,148 @@ int main() {
         pressured.ReleaseDynamicSlice(tail, 144u);
         slotsOk &= pressured.freeCount.load() == pressured.capacity &&
             pressured.LargestFreeRunLocked() == pressured.capacity;
+    }
+    {
+        // Low-end wide allocations (>128) prefer a run leaving 0 or >=129 remainder
+        // inside the same bucket rather than carving a 256-slot run into a 71-slot hole.
+        DescriptorPool noOrphan;
+        noOrphan.Init(3000u, 1024u);
+        UINT run256 = 0u, guardA = 0u, run185 = 0u, guardB = 0u;
+        slotsOk &= noOrphan.AllocateDynamicSlice(256u, run256, false, false) &&
+            noOrphan.AllocateDynamicSlice(16u, guardA, false, false) &&
+            noOrphan.AllocateDynamicSlice(185u, run185, false, false) &&
+            noOrphan.AllocateDynamicSlice(16u, guardB, false, false);
+        noOrphan.ReleaseDynamicSlice(run256, 256u);
+        noOrphan.ReleaseDynamicSlice(run185, 185u);
+        UINT picked = 0u;
+        slotsOk &= noOrphan.AllocateDynamicSlice(185u, picked, false, false) &&
+            picked == run185;
+        noOrphan.ReleaseDynamicSlice(picked, 185u);
+        noOrphan.ReleaseDynamicSlice(guardA, 16u);
+        noOrphan.ReleaseDynamicSlice(guardB, 16u);
+        slotsOk &= noOrphan.freeCount.load() == noOrphan.capacity &&
+            noOrphan.LargestFreeRunLocked() == noOrphan.capacity;
+    }
+    {
+        // Low-end wide allocations (>128) must prefer a run leaving rem >= count
+        // (can still hold another same-width table) over leaving a 169-slot hole.
+        DescriptorPool sameWidthPref;
+        sameWidthPref.Init(3000u, 2048u);
+        UINT run350 = 0u, guardA = 0u, run400 = 0u, guardB = 0u;
+        slotsOk &= sameWidthPref.AllocateDynamicSlice(350u, run350, false, false) &&
+            sameWidthPref.AllocateDynamicSlice(16u, guardA, false, false) &&
+            sameWidthPref.AllocateDynamicSlice(400u, run400, false, false) &&
+            sameWidthPref.AllocateDynamicSlice(16u, guardB, false, false);
+        sameWidthPref.ReleaseDynamicSlice(run350, 350u);
+        sameWidthPref.ReleaseDynamicSlice(run400, 400u);
+        UINT picked = 0u;
+        slotsOk &= sameWidthPref.AllocateDynamicSlice(181u, picked, false, false) &&
+            picked == run400;
+        sameWidthPref.ReleaseDynamicSlice(picked, 181u);
+        sameWidthPref.ReleaseDynamicSlice(guardA, 16u);
+        sameWidthPref.ReleaseDynamicSlice(guardB, 16u);
+        slotsOk &= sameWidthPref.freeCount.load() == sameWidthPref.capacity &&
+            sameWidthPref.LargestFreeRunLocked() == sameWidthPref.capacity;
+    }
+    {
+        // Regression: once a permanent reservation pins capacity-1, high-end
+        // small leases (1..16 slots) must NOT chew into freed 181-slot low-end
+        // wide-table holes when a larger bulk free run is available.
+        DescriptorPool pinnedTail;
+        pinnedTail.Init(3000u, 2048u);
+        UINT permanentTail = 0u;
+        slotsOk &= pinnedTail.AllocateDynamicSlice(32u, permanentTail, false, true) &&
+            permanentTail == 3000u + 2048u - 32u;
+        std::vector<UINT> wideBases;
+        for (int i = 0; i < 6; ++i) {
+            UINT wb = 0u;
+            slotsOk &= pinnedTail.AllocateDynamicSlice(181u, wb, false, false);
+            wideBases.push_back(wb);
+        }
+        // Release alternating 181-slot tables to create isolated 181-slot holes.
+        pinnedTail.ReleaseDynamicSlice(wideBases[0], 181u);
+        pinnedTail.ReleaseDynamicSlice(wideBases[2], 181u);
+        pinnedTail.ReleaseDynamicSlice(wideBases[4], 181u);
+        // Allocate 64 small high-end leases (1..8 slots); they must carve from
+        // the right edge of the bulk run rather than shrinking any 181-slot hole.
+        std::vector<std::pair<UINT, UINT>> smallLeases;
+        for (UINT i = 0; i < 64u; ++i) {
+            const UINT sz = (i & 3u) == 0u ? 1u : ((i & 3u) == 1u ? 4u : 8u);
+            UINT sb = 0u;
+            slotsOk &= pinnedTail.AllocateDynamicSlice(sz, sb, false, true);
+            smallLeases.emplace_back(sb, sz);
+        }
+        // All 3 freed 181-slot holes must still accept 181-slot allocations!
+        UINT reA = 0u, reB = 0u, reC = 0u;
+        slotsOk &= pinnedTail.AllocateDynamicSlice(181u, reA, false, false) &&
+            pinnedTail.AllocateDynamicSlice(181u, reB, false, false) &&
+            pinnedTail.AllocateDynamicSlice(181u, reC, false, false);
+        const auto isOneOfFreed = [&](UINT b) {
+            return b == wideBases[0] || b == wideBases[2] || b == wideBases[4];
+        };
+        slotsOk &= isOneOfFreed(reA) && isOneOfFreed(reB) && isOneOfFreed(reC);
+        pinnedTail.ReleaseDynamicSlice(reA, 181u);
+        pinnedTail.ReleaseDynamicSlice(reB, 181u);
+        pinnedTail.ReleaseDynamicSlice(reC, 181u);
+        pinnedTail.ReleaseDynamicSlice(wideBases[1], 181u);
+        pinnedTail.ReleaseDynamicSlice(wideBases[3], 181u);
+        pinnedTail.ReleaseDynamicSlice(wideBases[5], 181u);
+        for (const auto& [sb, sz] : smallLeases) {
+            pinnedTail.ReleaseDynamicSlice(sb, sz);
+        }
+        pinnedTail.ReleaseDynamicSlice(permanentTail, 32u);
+        slotsOk &= pinnedTail.freeCount.load() == pinnedTail.capacity &&
+            pinnedTail.LargestFreeRunLocked() == pinnedTail.capacity;
+    }
+    // Stress spatial segregation at high utilization (~85% full) with a pinned
+    // permanent tail, thousands of churned small high-end leases (1..16), and
+    // wide low-end tables (130..185): high-end leases must stay glued near the
+    // top of the pool so wide low-end allocations never OOM on fragmentation.
+    {
+        DescriptorPool stress;
+        stress.Init(10000u, 65536u);
+        UINT pinned = 0u;
+        slotsOk &= stress.AllocateDynamicSlice(64u, pinned, false, true) &&
+            pinned == 10000u + 65536u - 64u;
+        std::vector<std::pair<UINT, UINT>> smallRing;
+        std::vector<std::pair<UINT, UINT>> wideRing;
+        smallRing.reserve(3000u);
+        wideRing.reserve(200u);
+        for (UINT i = 0u; i < 2400u; ++i) {
+            const UINT sz = 1u + (i % 16u);
+            UINT slotBase = 0u;
+            slotsOk &= stress.AllocateDynamicSlice(sz, slotBase, false, true);
+            smallRing.emplace_back(slotBase, sz);
+        }
+        for (UINT i = 0u; i < 160u; ++i) {
+            const UINT sz = (i & 1u) ? 185u : 181u;
+            UINT slotBase = 0u;
+            slotsOk &= stress.AllocateDynamicSlice(sz, slotBase, false, false);
+            wideRing.emplace_back(slotBase, sz);
+        }
+        for (UINT wave = 0u; wave < 24u; ++wave) {
+            for (size_t i = wave % 3u; i < smallRing.size(); i += 3u) {
+                stress.ReleaseDynamicSlice(smallRing[i].first, smallRing[i].second);
+                const UINT newSz = 1u + ((wave * 7u + static_cast<UINT>(i)) % 16u);
+                UINT slotBase = 0u;
+                slotsOk &= stress.AllocateDynamicSlice(newSz, slotBase, false, true);
+                // High-end small leases must remain strictly above low-end wide tables.
+                slotsOk &= (slotBase >= 10000u + 32000u);
+                smallRing[i] = {slotBase, newSz};
+            }
+            for (size_t i = wave % 2u; i < wideRing.size(); i += 2u) {
+                stress.ReleaseDynamicSlice(wideRing[i].first, wideRing[i].second);
+                const UINT newSz = ((wave + static_cast<UINT>(i)) % 3u == 0u) ? 185u : 181u;
+                UINT slotBase = 0u;
+                slotsOk &= stress.AllocateDynamicSlice(newSz, slotBase, false, false);
+                wideRing[i] = {slotBase, newSz};
+            }
+        }
+        for (const auto& [slotBase, sz] : smallRing) stress.ReleaseDynamicSlice(slotBase, sz);
+        for (const auto& [slotBase, sz] : wideRing) stress.ReleaseDynamicSlice(slotBase, sz);
+        stress.ReleaseDynamicSlice(pinned, 64u);
+        slotsOk &= stress.freeCount.load() == stress.capacity &&
+            stress.LargestFreeRunLocked() == stress.capacity;
     }
     std::puts(slotsOk ? "PASS: mixed-width descriptor leases preserve wide ranges and coalesce"
                       : "FAIL: mixed-width descriptor best-fit allocator");

@@ -466,6 +466,27 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Lookup(uint32_t recordId, u
     return rec;
 }
 
+bool ScarlettDescriptorBridge::CpuMirrorRecordStore::IsRecordLive(
+    uint32_t recordId, uint32_t expectedGen) const noexcept
+{
+    if (recordId == 0u || expectedGen == 0u) {
+        return false;
+    }
+    const uint32_t raw = recordId - 1u;
+    const uint32_t shardIdx = raw & (kShardCount - 1u);
+    const uint32_t localSlot = raw >> 6u;
+    if (localSlot >= kShardCapacity) {
+        return false;
+    }
+    const Shard& shard = shards_[shardIdx];
+    std::shared_lock lock(shard.lock);
+    if (localSlot >= shard.slots.size()) {
+        return false;
+    }
+    const auto& rec = shard.slots[localSlot];
+    return rec && rec->generation == expectedGen;
+}
+
 bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ForgetResource(
     ID3D12Resource* resource,
     bool allowComDeref,

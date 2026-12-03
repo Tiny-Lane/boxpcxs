@@ -85,8 +85,9 @@ driver-cache reuse is not shared across executables.
 - The submit scheduler retains closed guest recordings until they reach the native queue.
   A value wait that follows a recorded write starts a new native segment. A sealed
   prefix owns its resources through replay and GPU retirement.
-  Debug names follow the logical list across native rotations. Direct and Copy
-  recordings with a pinned native identity retain their whole-list waits.
+  Debug names and COM private data follow the logical list across native rotations and
+  prefix splits. External native command-list unwrap pins expire on pass completion or
+  reset so pooled Direct lists always split value-wait prefixes cleanly.
 - Directory uploads and pre-readback snapshots restore buffer state to COMMON
   before the first guest list. These lists share a native ExecuteCommandLists call.
   Guest lists and post-readback snapshots keep separate calls where they rely on

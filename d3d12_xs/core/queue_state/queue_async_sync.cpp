@@ -18,6 +18,75 @@ using namespace queue_sync_detail;
 
 namespace {
 
+struct SyncTimeoutPayload {
+    const char* site = nullptr;
+    UINT64 tickMs = 0ull;
+    DWORD tid = 0u;
+    DWORD pad = 0u;
+    UINT64 elapsedMs = 0ull;
+    UINT64 queuePtr = 0ull;
+    UINT64 targetPtr = 0ull;
+    UINT64 arg0 = 0ull;
+    UINT64 arg1 = 0ull;
+    UINT64 arg2 = 0ull;
+    UINT64 arg3 = 0ull;
+    UINT64 arg4 = 0ull;
+    UINT64 arg5 = 0ull;
+};
+
+struct SyncTimeoutRecord {
+    // Seqlock + writer CAS: even = stable, odd = writer holds exclusive slot.
+    std::atomic<uint32_t> seq{0u};
+    SyncTimeoutPayload payload{};
+};
+
+SyncTimeoutRecord g_lastSyncTimeout{};
+
+void RecordSyncTimeout(const char* site, UINT64 elapsedMs, UINT64 queuePtr, UINT64 targetPtr,
+                       UINT64 arg0 = 0ull, UINT64 arg1 = 0ull, UINT64 arg2 = 0ull,
+                       UINT64 arg3 = 0ull, UINT64 arg4 = 0ull, UINT64 arg5 = 0ull) noexcept
+{
+    // Reuse sync_diag when enabled so .sync.bin captures every timeout site uniformly.
+    sync_diag::Note(sync_diag::RetainedTimeout, queuePtr, targetPtr, elapsedMs, arg0, arg1, arg2, arg3);
+
+    // Claim exclusive write access via CAS on even sequence; bounded spin avoids
+    // indefinite blocking if another thread crashed mid-update.
+    uint32_t expected = g_lastSyncTimeout.seq.load(std::memory_order_relaxed);
+    bool claimed = false;
+    for (int spin = 0; spin < 64; ++spin) {
+        if ((expected & 1u) != 0u) {
+            YieldProcessor();
+            expected = g_lastSyncTimeout.seq.load(std::memory_order_relaxed);
+            continue;
+        }
+        if (g_lastSyncTimeout.seq.compare_exchange_weak(
+                expected, expected + 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            claimed = true;
+            break;
+        }
+    }
+    if (!claimed) return;
+
+    SyncTimeoutPayload next{};
+    next.site = site;
+    next.tickMs = GetTickCount64();
+    next.tid = GetCurrentThreadId();
+    next.elapsedMs = elapsedMs;
+    next.queuePtr = queuePtr;
+    next.targetPtr = targetPtr;
+    next.arg0 = arg0;
+    next.arg1 = arg1;
+    next.arg2 = arg2;
+    next.arg3 = arg3;
+    next.arg4 = arg4;
+    next.arg5 = arg5;
+    g_lastSyncTimeout.payload = next;
+    std::atomic_thread_fence(std::memory_order_release);
+    uint32_t nextEven = expected + 2u;
+    if (nextEven == 0u) nextEven = 2u;
+    g_lastSyncTimeout.seq.store(nextEven, std::memory_order_release);
+}
+
 __declspec(noinline) bool TryReadSyncMemoryValue(UINT64 resolvedAddress, bool is64Bit, UINT64& outValue) noexcept
 {
     outValue = 0ull;
@@ -773,7 +842,8 @@ HRESULT HeldQueueHub::WaitForRetained(
     const auto startTime = std::chrono::steady_clock::now();
     const auto hardDeadline = startTime + std::chrono::milliseconds(kRetainedHardTimeoutMs);
     auto idleDeadline = (std::min)(startTime + idleWindow, hardDeadline);
-    uint64_t lastProgress = progressEpoch_.load(std::memory_order_acquire);
+    const uint64_t initialProgress = progressEpoch_.load(std::memory_order_acquire);
+    uint64_t lastProgress = initialProgress;
     const auto references = [list, allocator](const QueueSubmissionPacket& packet) noexcept {
         return list ? packet.References(list) : allocator ? packet.References(allocator) : true;
     };
@@ -804,6 +874,35 @@ HRESULT HeldQueueHub::WaitForRetained(
         }
         const auto waitDeadline = (std::min)(idleDeadline, hardDeadline);
         if (now >= waitDeadline) {
+            UINT64 blockedKind = 0ull;
+            UINT64 blockedWaitAddr = 0ull;
+            UINT64 blockedWaitRef = 0ull;
+            UINT64 blockedWaitCur = 0ull;
+            UINT64 blockedQueuePtr = sync_diag::Ptr(queue);
+            for (const auto& [candidate, state] : queues_) {
+                if (!state || (queue && candidate != queue) || state->ops.empty()) continue;
+                const auto& front = state->ops.front();
+                blockedQueuePtr = sync_diag::Ptr(candidate);
+                blockedKind = static_cast<UINT64>(front.kind);
+                if (!front.waits.empty()) {
+                    blockedWaitAddr = front.waits.front().resolvedAddress;
+                    blockedWaitRef = front.waits.front().referenceValue;
+                    (void)TryReadSyncMemoryValue(blockedWaitAddr, front.waits.front().is64Bit, blockedWaitCur);
+                } else {
+                    blockedWaitAddr = sync_diag::Ptr(front.fence.Get());
+                    blockedWaitRef = front.fenceValue;
+                    if (front.fence) blockedWaitCur = front.fence->GetCompletedValue();
+                }
+                break;
+            }
+            const UINT64 elapsedMs = static_cast<UINT64>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - startTime).count());
+            RecordSyncTimeout(
+                "WaitForRetained", elapsedMs, blockedQueuePtr,
+                list ? sync_diag::Ptr(list) : sync_diag::Ptr(allocator),
+                totalHeldOps_.load(std::memory_order_relaxed),
+                curProgress - initialProgress,
+                blockedKind, blockedWaitAddr, blockedWaitRef, blockedWaitCur);
             sync_diag::Note(sync_diag::RetainedTimeout, sync_diag::Ptr(queue),
                 sync_diag::Ptr(list), sync_diag::Ptr(allocator),
                 totalHeldOps_.load(std::memory_order_relaxed));
@@ -1181,6 +1280,25 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
         UINT64 retryValue = 0ull;
         bool retryHasStatus = false;
         if (unresolvedForcedWait) {
+            UINT64 waitAddr = 0ull;
+            UINT64 waitRef = 0ull;
+            UINT64 waitCur = 0ull;
+            if (!op.waits.empty()) {
+                waitAddr = op.waits.front().resolvedAddress;
+                waitRef = op.waits.front().referenceValue;
+                (void)TryReadSyncMemoryValue(waitAddr, op.waits.front().is64Bit, waitCur);
+            } else {
+                waitAddr = sync_diag::Ptr(op.fence.Get());
+                waitRef = op.fenceValue;
+                if (op.fence) waitCur = op.fence->GetCompletedValue();
+            }
+            RecordSyncTimeout(
+                "DrainForcedWait", kMandatoryDrainMs, sync_diag::Ptr(queue),
+                op.lists.empty() ? 0ull : sync_diag::Ptr(op.lists.front()),
+                totalHeldOps_.load(std::memory_order_relaxed),
+                static_cast<UINT64>(op.kind),
+                static_cast<UINT64>(op.waits.size()),
+                waitAddr, waitRef, waitCur);
             RecordQueueDependencyFailure(queue, HRESULT_FROM_WIN32(ERROR_TIMEOUT));
         } else if (op.kind == HeldQueueOp::Kind::Signal) {
             ScopedBlockerCapture signalCapture;
@@ -1744,6 +1862,12 @@ HRESULT OrderedAsyncSubmitLane::WaitForSeqLocked(
         if (timeoutMs != INFINITE) {
             const UINT64 elapsed = GetTickCount64() - start;
             if (elapsed >= timeoutMs) {
+                RecordSyncTimeout(
+                    "AsyncLaneWaitSeq", elapsed, sync_diag::Ptr(inFlightQueue_),
+                    sync_diag::Ptr(inFlightPacket_),
+                    targetSeq, completedSeq_, inFlightSeq_,
+                    static_cast<UINT64>(ops_.size()),
+                    HeldQueueHub::Instance().HasAnyHeld() ? 1ull : 0ull);
                 result = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
                 break;
             }
@@ -2198,7 +2322,11 @@ HRESULT QueueWritebackTimeline::ReadbackOrderGuard::Prepare(
         // Other queues can submit and retire while we await publication.
         lock.unlock();
         const UINT64 now = GetTickCount64();
-        if (now >= deadline) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        if (now >= deadline) {
+            RecordSyncTimeout("ReadbackOrderWait", 5000ull, 0ull, 0ull,
+                waitPoint.value, static_cast<UINT64>(consumesArenaUploads));
+            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        }
         hr = WaitFenceBoundedOrDeviceRemoved(waitPoint.fence.Get(), waitPoint.value,
             next.device.Get(), static_cast<DWORD>(deadline - now), waitPoint.status.get());
         if (FAILED(hr)) return hr;
@@ -2458,6 +2586,48 @@ void DrainOrderedAsyncSubmitLaneForGlobalSync() noexcept
     if (HeldQueueHub::Instance().HasAnyHeld()) {
         HeldQueueHub::Instance().ReleaseReadyQueues(/*forceAll=*/true);
     }
+}
+
+size_t FormatLastSyncTimeoutForCrash(char* out, size_t capacity) noexcept
+{
+    if (!out || capacity == 0u) return 0u;
+    SyncTimeoutPayload snap{};
+    bool valid = false;
+    // Bounded seqlock read: never blocks inside a VEH crash handler.
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const uint32_t s1 = g_lastSyncTimeout.seq.load(std::memory_order_acquire);
+        if (s1 == 0u) return 0u;
+        if ((s1 & 1u) != 0u) {
+            YieldProcessor();
+            continue;
+        }
+        snap = g_lastSyncTimeout.payload;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t s2 = g_lastSyncTimeout.seq.load(std::memory_order_relaxed);
+        if (s1 == s2 && snap.site != nullptr) {
+            valid = true;
+            break;
+        }
+    }
+    if (!valid) return 0u;
+    const int n = std::snprintf(
+        out, capacity,
+        "SYNC_TIMEOUT site=%s tid=%lu elapsed=%llums age=%llums q=0x%llX target=0x%llX "
+        "a0=%llu a1=%llu a2=%llu a3=0x%llX a4=0x%llX a5=0x%llX\r\n",
+        snap.site,
+        static_cast<unsigned long>(snap.tid),
+        static_cast<unsigned long long>(snap.elapsedMs),
+        static_cast<unsigned long long>(GetTickCount64() - snap.tickMs),
+        static_cast<unsigned long long>(snap.queuePtr),
+        static_cast<unsigned long long>(snap.targetPtr),
+        static_cast<unsigned long long>(snap.arg0),
+        static_cast<unsigned long long>(snap.arg1),
+        static_cast<unsigned long long>(snap.arg2),
+        static_cast<unsigned long long>(snap.arg3),
+        static_cast<unsigned long long>(snap.arg4),
+        static_cast<unsigned long long>(snap.arg5));
+    if (n <= 0) return 0u;
+    return static_cast<size_t>(n) >= capacity ? (capacity - 1u) : static_cast<size_t>(n);
 }
 
 } // namespace pc_compat::d3d12_internal

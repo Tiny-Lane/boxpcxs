@@ -306,7 +306,7 @@ bool RecordedCmdListNeedsDecayAfter(const ScarlettCommandList* list) noexcept
 {
     if (!list ||
         list->standardView ||
-        list->nativeIdentityPinned ||
+        list->externalNativeUsedInRecording ||
         list->recordingOwner != nullptr ||
         !list->segmentObjects.empty() ||
         list->slotMemoryUsedInList ||
@@ -611,6 +611,7 @@ public:
         if (!owner_) {
             return;
         }
+        owner_->externalNativeUnwrapActive = false;
         owner_->computeRecording.InvalidateDesktopPipeline();
         owner_->activeDesktopGraphicsRoot = nullptr;
         owner_->desktopGraphicsRootClobbered = true;
@@ -728,9 +729,12 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::QueryInterface(void* list, REFIID
         if (!self->desktop) {
             return E_FAIL;
         }
-        // An external native reference may outlive this recording. Preserve
-        // the exposed COM identity for the remainder of this wrapper's life.
-        self->nativeIdentityPinned = true;
+        // Track the active external native pass only until OnAfterExternalNativeCompute
+        // (or recording Reset/SealValuePrefix), so pooled title lists are not permanently
+        // prevented from rotating native lists or splitting value-wait prefixes.
+        self->desktopEverUnwrapped = true;
+        self->externalNativeUnwrapActive = true;
+        self->externalNativeUsedInRecording = true;
         if (!self->closed) {
             FlushPendingBarriersIfAny(self);
             self->RestoreTextureStates();
@@ -786,14 +790,13 @@ ULONG STDMETHODCALLTYPE ScarlettCommandList::Release(void* list)
             side->DetachAllocatorReclaimToken();
         }
         DestroySideState(self);
-        if (!self->nativeIdentityPinned &&
-            self->activePassShared &&
+        if (self->activePassShared &&
             self->activePassShared.use_count() > 1 &&
             self->cachedDesktopDevice) {
             const ActivePassSharedState* const session = self->activePassShared.get();
             ID3D12Device* const dev = self->cachedDesktopDevice.Get();
             auto& nativePool = GetNativeCommandListPool();
-            if (self->nativeSpare.list) {
+            if (self->nativeSpare.list && !self->nativeSpare.everUnwrapped) {
                 const D3D12_COMMAND_LIST_TYPE spareType = self->nativeSpare.list->GetType();
                 nativePool.Recycle(
                     session, dev, self->nativeNodeMask, spareType,
@@ -801,7 +804,9 @@ ULONG STDMETHODCALLTYPE ScarlettCommandList::Release(void* list)
                     std::move(self->nativeSpare.fence),
                     std::exchange(self->nativeSpare.value, 0ull));
             }
-            if (self->desktop && self->closed && SUCCEEDED(self->recordingStatus)) {
+            if (self->desktop && !self->desktopEverUnwrapped &&
+                !self->externalNativeUnwrapActive &&
+                self->closed && SUCCEEDED(self->recordingStatus)) {
                 const D3D12_COMMAND_LIST_TYPE mainType = self->desktop->GetType();
                 nativePool.Recycle(
                     session, dev, self->nativeNodeMask, mainType,
@@ -1260,7 +1265,7 @@ HRESULT ResetCommandListWithInitialState(
             completed != UINT64_MAX && completed < self->translatedSubmitValue;
         auto& spare = self->nativeSpare;
         bool rotated = false;
-        if (nativeBusy && !self->nativeIdentityPinned && self->cachedDesktopDevice &&
+        if (nativeBusy && !self->externalNativeUnwrapActive && self->cachedDesktopDevice &&
             !self->slotMemoryUsedInList && !self->indirectClampScratch &&
             self->scratchArenaBlocks.empty()) {
             const UINT64 spareCompleted = spare.fence ? spare.fence->GetCompletedValue() : 0ull;
@@ -1277,10 +1282,12 @@ HRESULT ResetCommandListWithInitialState(
             if (spareReady || spareBusySameQueue) {
                 ComPtr<ID3D12GraphicsCommandList> next;
                 bool reuse = false;
+                bool nextEverUnwrapped = false;
                 if (spareReady && spare.list) {
                     hr = spare.list->Reset(targetNativeAllocator, nativeInitialState);
                     if (SUCCEEDED(hr)) {
                         next = std::move(spare.list);
+                        nextEverUnwrapped = std::exchange(spare.everUnwrapped, false);
                         reuse = true;
                     }
                 } else {
@@ -1305,19 +1312,35 @@ HRESULT ResetCommandListWithInitialState(
                     }
                 }
                 if (SUCCEEDED(hr) && next) {
-                    if (side && side->hasDebugName) static_cast<void>(next->SetName(side->debugName.c_str()));
-                    if (spareBusySameQueue && self->activePassShared) {
-                        const D3D12_COMMAND_LIST_TYPE spareType = spare.list->GetType();
-                        GetNativeCommandListPool().Recycle(
-                            self->activePassShared.get(), self->cachedDesktopDevice.Get(),
-                            self->nativeNodeMask, spareType,
-                            std::move(spare.list), std::move(spare.fence),
-                            std::exchange(spare.value, 0ull));
+                    // Keep GPU debugger label synchronized without making native PrivateData authoritative.
+                    static_cast<void>(next->SetName(
+                        (side && side->hasDebugName) ? side->debugName.c_str() : L""));
+                    if (spareBusySameQueue) {
+                        if (!spare.everUnwrapped && self->activePassShared) {
+                            const D3D12_COMMAND_LIST_TYPE spareType = spare.list->GetType();
+                            GetNativeCommandListPool().Recycle(
+                                self->activePassShared.get(), self->cachedDesktopDevice.Get(),
+                                self->nativeNodeMask, spareType,
+                                std::move(spare.list), std::move(spare.fence),
+                                std::exchange(spare.value, 0ull));
+                        } else {
+                            spare.list.Reset();
+                            spare.fence.Reset();
+                            spare.value = 0ull;
+                        }
+                        spare.everUnwrapped = false;
                     }
-                    spare.list = std::move(self->desktop);
-                    spare.fence = std::move(self->translatedSubmitFence);
-                    spare.value = std::exchange(self->translatedSubmitValue, 0ull);
+                    if (!self->desktopEverUnwrapped) {
+                        spare.list = std::move(self->desktop);
+                        spare.fence = std::move(self->translatedSubmitFence);
+                        spare.value = std::exchange(self->translatedSubmitValue, 0ull);
+                        spare.everUnwrapped = false;
+                    } else {
+                        self->translatedSubmitFence.Reset();
+                        self->translatedSubmitValue = 0ull;
+                    }
                     self->desktop = std::move(next);
+                    self->desktopEverUnwrapped = nextEverUnwrapped;
                     rotated = true;
                     auto& phase = GetPhaseProfileCounters();
                     (reuse ? phase.nativeRecordingReused : phase.nativeRecordingCreated)
@@ -1357,9 +1380,15 @@ HRESULT ResetCommandListWithInitialState(
     }
 
     self->closed = false;
+    self->externalNativeUnwrapActive = false;
+    self->externalNativeUsedInRecording = false;
     self->recordingStatus = S_OK;
     ++self->recordingGeneration;
     ++self->indirectClampBarrierEpoch;
+    // Release previous recording's dynamic descriptor leases immediately on Reset()
+    // so lists reused for copy/barrier/UI passes never carry stale leases forward
+    // into Close() or ExecuteCommandLists() keep-alive retention.
+    self->PrepareDynamicTableLeases();
     self->recentOpTotal = 0u;
     if (self->lastPipelineWasCompute) {
         self->lastPipelineWasCompute = false;
@@ -1672,7 +1701,7 @@ namespace cmdlist_core_detail {
 HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& side)
 {
     const auto type = GetCachedListTypeFromSide(self, side);
-    if (self->nativeIdentityPinned || (type != D3D12_COMMAND_LIST_TYPE_COMPUTE &&
+    if ((type != D3D12_COMMAND_LIST_TYPE_COMPUTE &&
         type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_COPY)) {
         return E_NOTIMPL;
     }
@@ -1728,6 +1757,7 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         ComPtr<ID3D12GraphicsCommandList> next;
         auto* allocator = pc_compat::ScarlettCommandAllocator::Unwrap(self->allocator.Get());
         bool reusedNative = false;
+        bool nextEverUnwrapped = false;
         auto& spare = self->nativeSpare;
         if (spare.list && spare.list->GetType() == type) {
             const UINT64 spareCompleted = spare.fence ? spare.fence->GetCompletedValue() : 0ull;
@@ -1737,6 +1767,7 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
                 next = std::move(spare.list);
                 spare.fence.Reset();
                 spare.value = 0ull;
+                nextEverUnwrapped = std::exchange(spare.everUnwrapped, false);
                 reusedNative = true;
             }
         }
@@ -1758,11 +1789,14 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
             (reusedNative ? phase.nativeRecordingReused : phase.nativeRecordingCreated)
                 .fetch_add(1ull, std::memory_order_relaxed);
         }
-        if (side.hasDebugName) static_cast<void>(next->SetName(side.debugName.c_str()));
+        static_cast<void>(next->SetName(side.hasDebugName ? side.debugName.c_str() : L""));
 
         prefix->recordingOwner = self;
         prefix->activePassShared = self->activePassShared;
         prefix->nativeNodeMask = self->nativeNodeMask;
+        prefix->desktopEverUnwrapped = std::exchange(self->desktopEverUnwrapped, nextEverUnwrapped);
+        prefix->externalNativeUsedInRecording = std::exchange(self->externalNativeUsedInRecording, false);
+        self->externalNativeUnwrapActive = false;
         prefix->titleListType = self->titleListType;
         prefix->recordingGeneration = self->recordingGeneration;
         prefix->submittedRecordingGeneration = self->submittedRecordingGeneration;
@@ -1848,23 +1882,109 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
 
 namespace {
 
+// Standard WKPDID_D3DDebugObjectNameW GUID (matches desktop D3D12 SetName storage).
+constexpr GUID kCmdListDebugObjectNameW = {
+    0x429b8c22u, 0x9188u, 0x4b0cu,
+    {0x87u, 0x42u, 0xacu, 0xb0u, 0xbfu, 0x85u, 0xc2u, 0x00u}};
+
+HRESULT StoreCommandListPrivateBytesLocked(
+    CommandListCoreSideState& side, REFGUID guid, UINT dataSize, const void* pData) noexcept
+{
+    auto it = std::find_if(side.privateData.begin(), side.privateData.end(),
+        [&](const CommandListCoreSideState::PrivateDataEntry& e) { return IsEqualGUID(e.guid, guid); });
+    if (dataSize == 0u || !pData) {
+        if (it != side.privateData.end()) side.privateData.erase(it);
+        return S_OK;
+    }
+    try {
+        const auto* src = static_cast<const uint8_t*>(pData);
+        if (it == side.privateData.end()) {
+            CommandListCoreSideState::PrivateDataEntry entry{};
+            entry.guid = guid;
+            entry.bytes.assign(src, src + dataSize);
+            side.privateData.push_back(std::move(entry));
+        } else {
+            it->iface.Reset();
+            it->isInterface = false;
+            it->bytes.assign(src, src + dataSize);
+        }
+        return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
+}
+
 HRESULT STDMETHODCALLTYPE ScarlettCommandListGetPrivateData(
     ScarlettCommandList* self, REFGUID guid, UINT* pDataSize, void* pData)
 {
     if (!self) return E_POINTER;
+    if (!pDataSize) return E_INVALIDARG;
     std::lock_guard submitLock(self->translatedSubmitMutex);
-    if (!self->desktop) return E_POINTER;
-    return self->desktop->GetPrivateData(guid, pDataSize, pData);
+    // Wrapper side-state is the single authoritative PrivateData store across native rotations.
+    if (auto* side = FindSideState(self)) {
+        for (const auto& entry : side->privateData) {
+            if (!IsEqualGUID(entry.guid, guid)) continue;
+            if (entry.isInterface) {
+                constexpr UINT kPtrSize = static_cast<UINT>(sizeof(IUnknown*));
+                if (!pData) {
+                    *pDataSize = kPtrSize;
+                    return S_OK;
+                }
+                if (*pDataSize < kPtrSize) {
+                    *pDataSize = kPtrSize;
+                    return DXGI_ERROR_MORE_DATA;
+                }
+                *pDataSize = kPtrSize;
+                IUnknown* raw = entry.iface.Get();
+                if (raw) raw->AddRef();
+                std::memcpy(pData, &raw, kPtrSize);
+                return S_OK;
+            }
+            const UINT reqSize = static_cast<UINT>(entry.bytes.size());
+            if (!pData) {
+                *pDataSize = reqSize;
+                return S_OK;
+            }
+            if (*pDataSize < reqSize) {
+                *pDataSize = reqSize;
+                return DXGI_ERROR_MORE_DATA;
+            }
+            *pDataSize = reqSize;
+            if (reqSize != 0u) std::memcpy(pData, entry.bytes.data(), reqSize);
+            return S_OK;
+        }
+    }
+    *pDataSize = 0u;
+    return DXGI_ERROR_NOT_FOUND;
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandListSetPrivateData(
     ScarlettCommandList* self, REFGUID guid, UINT dataSize, const void* pData)
 {
     if (!self) return E_POINTER;
+    if (dataSize > 0u && !pData) return E_INVALIDARG;
     std::lock_guard submitLock(self->translatedSubmitMutex);
-    if (!self->desktop) return E_POINTER;
-    const HRESULT hr = self->desktop->SetPrivateData(guid, dataSize, pData);
-    if (SUCCEEDED(hr)) self->nativeIdentityPinned = true;
+    auto* side = GetOrCreateSideState(self);
+    if (!side) return E_OUTOFMEMORY;
+    const HRESULT hr = StoreCommandListPrivateBytesLocked(*side, guid, dataSize, pData);
+    if (SUCCEEDED(hr) && IsEqualGUID(guid, kCmdListDebugObjectNameW)) {
+        if (dataSize == 0u || !pData) {
+            side->debugName.clear();
+            side->hasDebugName = false;
+            if (self->desktop) static_cast<void>(self->desktop->SetName(L""));
+        } else {
+            const size_t wcharCount = dataSize / sizeof(wchar_t);
+            const auto* wsrc = static_cast<const wchar_t*>(pData);
+            size_t len = 0u;
+            while (len < wcharCount && wsrc[len] != L'\0') ++len;
+            try {
+                side->debugName.assign(wsrc, len);
+                side->hasDebugName = true;
+                if (self->desktop) static_cast<void>(self->desktop->SetName(side->debugName.c_str()));
+            } catch (const std::bad_alloc&) {
+            }
+        }
+    }
     return hr;
 }
 
@@ -1873,10 +1993,30 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandListSetPrivateDataInterface(
 {
     if (!self) return E_POINTER;
     std::lock_guard submitLock(self->translatedSubmitMutex);
-    if (!self->desktop) return E_POINTER;
-    const HRESULT hr = self->desktop->SetPrivateDataInterface(guid, pData);
-    if (SUCCEEDED(hr)) self->nativeIdentityPinned = true;
-    return hr;
+    auto* side = GetOrCreateSideState(self);
+    if (!side) return E_OUTOFMEMORY;
+    auto it = std::find_if(side->privateData.begin(), side->privateData.end(),
+        [&](const CommandListCoreSideState::PrivateDataEntry& e) { return IsEqualGUID(e.guid, guid); });
+    if (!pData) {
+        if (it != side->privateData.end()) side->privateData.erase(it);
+        return S_OK;
+    }
+    try {
+        if (it == side->privateData.end()) {
+            CommandListCoreSideState::PrivateDataEntry entry{};
+            entry.guid = guid;
+            entry.iface = const_cast<IUnknown*>(pData);
+            entry.isInterface = true;
+            side->privateData.push_back(std::move(entry));
+        } else {
+            it->bytes.clear();
+            it->iface = const_cast<IUnknown*>(pData);
+            it->isInterface = true;
+        }
+        return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandListSetName(
@@ -1885,20 +2025,30 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandListSetName(
     if (!self) return E_POINTER;
     std::lock_guard submitLock(self->translatedSubmitMutex);
     if (!self->desktop) return E_POINTER;
+    if (!name) return E_INVALIDARG;
     auto* side = GetOrCreateSideState(self);
     if (!side) return E_OUTOFMEMORY;
     std::wstring debugName;
     try {
-        if (name) debugName.assign(name);
+        debugName.assign(name);
     } catch (const std::bad_alloc&) {
         return E_OUTOFMEMORY;
     } catch (const std::length_error&) {
         return E_OUTOFMEMORY;
     }
+    const size_t byteLen = debugName.size() * sizeof(wchar_t);
+    if (byteLen > (std::numeric_limits<UINT>::max)()) {
+        return E_INVALIDARG;
+    }
     const HRESULT hr = self->desktop->SetName(name);
     if (SUCCEEDED(hr)) {
         side->debugName = std::move(debugName);
         side->hasDebugName = true;
+        // Keep WKPDID_D3DDebugObjectNameW in the single PrivateData store.
+        const HRESULT privHr = StoreCommandListPrivateBytesLocked(
+            *side, kCmdListDebugObjectNameW, static_cast<UINT>(byteLen),
+            byteLen != 0u ? static_cast<const void*>(side->debugName.data()) : nullptr);
+        if (FAILED(privHr)) return privHr;
     }
     return hr;
 }
