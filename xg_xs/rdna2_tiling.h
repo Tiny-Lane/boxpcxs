@@ -375,34 +375,6 @@ inline constexpr bool isBankRotatedMode(XG_SWIZZLE_MODE mode) noexcept {
     return mode >= XG_SWIZZLE_MODE_64KB_Z_X && mode <= XG_SWIZZLE_MODE_64KB_R_X;
 }
 
-// Only exact additive equations are eligible for the ordinary CPU/GPU kernels.
-// XOR/T and layout-only geometry must be selected separately.
-inline constexpr const Pattern* ordinaryPattern2D(XG_SWIZZLE_MODE mode, UINT bytes) noexcept {
-    if (!isValidElementBytes(bytes)) return nullptr;
-    UINT index = 0u;
-    for (; bytes > 1u; bytes >>= 1u) ++index;
-    switch (mode) {
-    case XG_SWIZZLE_MODE_256B_S: return &tile256B_S[index];
-    case XG_SWIZZLE_MODE_256B_D: return &tile256B_D[index];
-    case XG_SWIZZLE_MODE_4KB_S: return &tile4KiB_S[index];
-    case XG_SWIZZLE_MODE_4KB_D: return &tile4KiB_D[index];
-    case XG_SWIZZLE_MODE_64KB_S: return &tile64KiB_S[index];
-    case XG_SWIZZLE_MODE_64KB_D: return &tile64KiB_D[index];
-    default: return nullptr;
-    }
-}
-inline constexpr const Pattern3D* ordinaryPattern3D(XG_SWIZZLE_MODE mode, UINT bytes) noexcept {
-    if (!isValidElementBytes(bytes)) return nullptr;
-    UINT index = 0u;
-    for (; bytes > 1u; bytes >>= 1u) ++index;
-    switch (mode) {
-    case XG_SWIZZLE_MODE_256B_S: return &tile256B_3D[index];
-    case XG_SWIZZLE_MODE_4KB_S: return &tile4KiB_3D[index];
-    case XG_SWIZZLE_MODE_64KB_S: return &tile64KiB_3D[index];
-    default: return nullptr;
-    }
-}
-
 // Shared packed-tail geometry. ABI metadata and physical transfer windows are
 // deliberately left to their consumers; a nominal tail offset is not a safe
 // start address for a GF(2) transfer.
