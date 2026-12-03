@@ -2,6 +2,7 @@
 #include "../acphal/audio_trace.h"
 #include "pc_compat_audio/audio_decoders.h"
 #include "pc_compat_audio/audio_shared_host.h"
+#include "pc_compat_audio/audio_mixer.h"
 
 #include <algorithm>
 #include <array>
@@ -135,6 +136,15 @@ struct alignas(64) VoiceState {
     uint32_t monoSampleRate    = 0u;
     std::unique_ptr<audio::OpusStreamDecoder> stereoDecoder;
     uint32_t stereoSampleRate  = 0u;
+    float* processingBuffer = nullptr;
+    uint32_t processingBytes = 0u;
+    uint32_t converterInputFrames = 0u;
+    uint32_t converterOutputFrames = 0u;
+    double converterPosition = 0.0;
+    float startPitch = 1.0f;
+    float currentPitch = 1.0f;
+    std::array<float, 2> previousInput{};
+    bool hasPreviousInput = false;
 };
 
 struct VoiceHandle {
@@ -1223,6 +1233,241 @@ HRESULT enqueueOpusDecode(Session& session,
     return S_OK;
 }
 
+// The processing-buffer layout is specified by GDKX: two 960-frame
+// input blocks followed by a single maxFrameCountPerOutput output block.
+constexpr uint32_t kConvertInputCapacity = 1920u;
+
+bool SharedAlignedRange(const Session& s, const void* ptr, size_t bytes) noexcept {
+    if (!ptr || !s.sharedBuffer) return false;
+    const auto base = reinterpret_cast<uintptr_t>(s.sharedBuffer);
+    const auto p = reinterpret_cast<uintptr_t>(ptr);
+    return !(p & 15u) && p >= base && p - base <= s.sharedBufferBytes &&
+           bytes <= s.sharedBufferBytes - (p - base);
+}
+
+bool Overlaps(const void* a, size_t na, const void* b, size_t nb) noexcept {
+    const auto x = reinterpret_cast<uintptr_t>(a);
+    const auto y = reinterpret_cast<uintptr_t>(b);
+    return na && nb && (x <= y ? y - x < na : x - y < nb);
+}
+
+bool ValidPitch(float pitch) noexcept {
+    return std::isfinite(pitch) && pitch >= 0.125f && pitch <= 8.0f;
+}
+
+void ResetConverter(VoiceState& v) noexcept {
+    v.converterInputFrames = 0;
+    v.converterOutputFrames = 0;
+    v.converterPosition = 0.0;
+    v.currentPitch = v.startPitch;
+    v.previousInput = {};
+    v.hasPreviousInput = false;
+}
+
+HRESULT processConvert(Session& s, VoiceState& v, const XAPU_DECODE_COMMAND& cmd,
+                       XAPU_RESULT& result) {
+    const uint32_t ch = v.channels;
+    const uint32_t block = s.config.reserved0;
+    const uint32_t outputBytes = block * ch * 4u;
+    const bool planarIn = (s.config.flags & XAPU_CONNECT_OPT_DEINTERLEAVED_INPUT) != 0u;
+    const bool planarOut = (s.config.flags & XAPU_CONNECT_OPT_DEINTERLEAVED_OUTPUT) != 0u;
+    const bool flush = (cmd.options & XAPU_CMD_OPT_FLUSH) != 0u;
+    const bool opus = s.config.codecOrVersion == 2u;
+    result.inputData = cmd.inputPtr;
+    result.inputDataLength = cmd.inputBytes;
+    result.outputPtr = cmd.outputPtr;
+    result.currentPitch = v.currentPitch;
+    if (!ValidPitch(cmd.sampleRateOrPitch) || !std::isfinite(cmd.pitchRampRate) ||
+        cmd.pitchRampRate < 0.0f || (cmd.outputBytes & 15u)) return E_INVALIDARG;
+    if (cmd.outputBytes < outputBytes) return XAPU_E_BUFFER_TOO_SMALL;
+    if (!SharedAlignedRange(s, cmd.outputPtr, cmd.outputBytes) ||
+        !pc_compat::audio_rt::ProbeWritablePages(cmd.outputPtr, outputBytes) ||
+        !pc_compat::audio_rt::ProbeWritablePages(v.processingBuffer, v.processingBytes) ||
+        Overlaps(cmd.outputPtr, outputBytes, v.processingBuffer, v.processingBytes)) return E_INVALIDARG;
+    if (cmd.inputBytes && (!SharedAlignedRange(s, cmd.inputPtr, cmd.inputBytes) ||
+        Overlaps(cmd.inputPtr, cmd.inputBytes, v.processingBuffer, v.processingBytes) ||
+        Overlaps(cmd.inputPtr, cmd.inputBytes, cmd.outputPtr, outputBytes))) return E_INVALIDARG;
+
+    std::array<float, 960u * 2u> scratch{};
+    uint32_t frames = 0u;
+    uint32_t first = 0u;
+    if (cmd.inputBytes) {
+        if (opus) {
+            std::array<uint8_t, 1280u> packet{};
+            audio::OpusPacketInfo info{};
+            if (cmd.inputBytes > packet.size() ||
+                !copyBytes(packet.data(), cmd.inputPtr, cmd.inputBytes) ||
+                !audio::InspectOpusPacket(packet.data(), cmd.inputBytes, audio::kDefaultSampleRate, info) ||
+                info.totalSamples > 960u || !info.totalSamples) return XAPU_E_BAD_OPUS_PACKET;
+            if (cmd.streamParam > info.totalSamples) return E_INVALIDARG;
+            first = cmd.streamParam;
+            frames = std::min(info.totalSamples - first, cmd.frameSamples);
+            if (frames > kConvertInputCapacity - v.converterInputFrames) return XAPU_E_BUFFER_TOO_SMALL;
+            auto& decoder = ch == 1u ? v.monoDecoder : v.stereoDecoder;
+            uint32_t decoded = 0;
+            if (!decoder || !audio::Succeeded(decoder->DecodeFloat(
+                    packet.data(), cmd.inputBytes, scratch.data(), info.totalSamples, decoded)) ||
+                decoded != info.totalSamples) return XAPU_E_BAD_OPUS_PACKET;
+        } else {
+            frames = cmd.frameSamples;
+            const uint32_t multiple = ch == 2u && !planarIn ? 8u : 4u;
+            if (frames < multiple || frames > 960u || frames % multiple ||
+                cmd.streamParam || cmd.inputBytes != frames * ch * 4u) return E_INVALIDARG;
+            if (frames > kConvertInputCapacity - v.converterInputFrames) return XAPU_E_BUFFER_TOO_SMALL;
+            if (!copyBytes(scratch.data(), cmd.inputPtr, cmd.inputBytes)) return E_INVALIDARG;
+        }
+    }
+    float* input = v.processingBuffer;
+    float* output = input + kConvertInputCapacity * ch;
+    for (uint32_t f = 0; f < frames; ++f) {
+        for (uint32_t c = 0; c < ch; ++c) {
+            const size_t index = !opus && planarIn ? size_t(c) * frames + f : size_t(first + f) * ch + c;
+            input[size_t(v.converterInputFrames + f) * ch + c] = audio::dsp::Sanitize(scratch[index]);
+        }
+    }
+    v.converterInputFrames += frames;
+    auto canProduce = [&]() noexcept {
+        const auto i = static_cast<uint32_t>(v.converterPosition);
+        return i < v.converterInputFrames &&
+            (flush || v.converterPosition == static_cast<double>(i) || i + 2u < v.converterInputFrames);
+    };
+    while (v.converterOutputFrames < block && canProduce()) {
+        const auto i = static_cast<uint32_t>(v.converterPosition);
+        const float frac = static_cast<float>(v.converterPosition - i);
+        for (uint32_t c = 0; c < ch; ++c) {
+            const float y1 = input[size_t(i) * ch + c];
+            float value = y1;
+            if (frac != 0.0f) {
+                const float y0 = i ? input[size_t(i - 1u) * ch + c] :
+                    (v.hasPreviousInput ? v.previousInput[c] : y1);
+                const float y2 = input[size_t(std::min(i + 1u, v.converterInputFrames - 1u)) * ch + c];
+                const float y3 = input[size_t(std::min(i + 2u, v.converterInputFrames - 1u)) * ch + c];
+                value = audio::dsp::Hermite4(y0, y1, y2, y3, frac);
+            }
+            output[size_t(v.converterOutputFrames) * ch + c] = value;
+        }
+        ++v.converterOutputFrames;
+        v.converterPosition += v.currentPitch;
+        const float delta = cmd.sampleRateOrPitch - v.currentPitch;
+        v.currentPitch += std::clamp(delta, -cmd.pitchRampRate, cmd.pitchRampRate);
+    }
+    const uint32_t consumed = std::min(static_cast<uint32_t>(v.converterPosition), v.converterInputFrames);
+    if (consumed) {
+        for (uint32_t c = 0; c < ch; ++c)
+            v.previousInput[c] = input[size_t(consumed - 1u) * ch + c];
+        v.hasPreviousInput = true;
+        v.converterInputFrames -= consumed;
+        v.converterPosition -= consumed;
+        std::memmove(input, input + size_t(consumed) * ch, size_t(v.converterInputFrames) * ch * sizeof(float));
+    }
+    if (v.converterOutputFrames == block || (flush && v.converterOutputFrames)) {
+        const uint32_t count = v.converterOutputFrames;
+        auto* dst = static_cast<float*>(cmd.outputPtr);
+        if (planarOut && ch == 2u) {
+            for (uint32_t f = 0; f < count; ++f) {
+                dst[f] = output[size_t(f) * 2u];
+                dst[block + f] = output[size_t(f) * 2u + 1u];
+            }
+        } else {
+            std::memcpy(dst, output, size_t(count) * ch * sizeof(float));
+        }
+        result.outputFrameCount = count;
+        result.outputBytes = count * ch * 4u;
+        result.state |= XAPU_STATE_OUTPUT_READY;
+        v.converterOutputFrames = 0;
+    }
+    result.state |= canProduce() ? XAPU_STATE_MORE_OUTPUT_AVAILABLE : XAPU_STATE_NEED_MORE_INPUT;
+    if (v.converterInputFrames == kConvertInputCapacity) result.state |= XAPU_STATE_OUTPUT_SATURATION;
+    if (opus) {
+        result.stateData = uint64_t(v.converterOutputFrames) |
+            (uint64_t(consumed) << 16u) | (uint64_t(v.converterInputFrames) << 48u);
+    }
+    result.currentPitch = v.currentPitch;
+    return S_OK;
+}
+
+HRESULT enqueueConvert(Session& s, const void* input, XAPU_RESULT& result) {
+    if (result.opcode == XAPU_CMD_OPEN_STREAM) {
+        XAPU_ACTIVATE_COMMAND cmd{};
+        if (!copyBytes(&cmd, input, sizeof(cmd))) return E_INVALIDARG;
+        const uint32_t ch = cmd.channelCount;
+        if (ch < 1u || ch > 2u || cmd.initializeDataLength || cmd.initializeData ||
+            !ValidPitch(cmd.startPitch) || (cmd.processingBufferLength & 15u)) {
+            result.errorCode = E_INVALIDARG;
+            return S_OK;
+        }
+        const uint32_t required = (kConvertInputCapacity + s.config.reserved0) * ch * 4u;
+        if (cmd.processingBufferLength < required) {
+            result.errorCode = XAPU_E_BUFFER_TOO_SMALL;
+            return S_OK;
+        }
+        if (!SharedAlignedRange(s, cmd.processingBuffer, cmd.processingBufferLength) ||
+            !pc_compat::audio_rt::ProbeWritablePages(cmd.processingBuffer, required)) {
+            result.errorCode = E_INVALIDARG;
+            return S_OK;
+        }
+        auto vh = s.GetOrCreateVoice(result.voiceIndex);
+        auto& v = *vh.ptr;
+        std::lock_guard lock(v.mutex);
+        if (v.open) { result.errorCode = XAPU_E_ALREADY_ACTIVE; return S_OK; }
+        if (s.config.codecOrVersion == 2u) {
+            auto decoder = std::make_unique<audio::OpusStreamDecoder>();
+            const auto st = decoder->Initialize(audio::kDefaultSampleRate, ch);
+            if (!audio::Succeeded(st)) {
+                result.errorCode = st == audio::AudioStatus::OutOfMemory ? E_OUTOFMEMORY : XAPU_E_PROCESSING_ERROR;
+                return S_OK;
+            }
+            (ch == 1u ? v.monoDecoder : v.stereoDecoder) = std::move(decoder);
+        }
+        v.channels = ch;
+        v.processingBuffer = static_cast<float*>(cmd.processingBuffer);
+        v.processingBytes = required;
+        v.startPitch = cmd.startPitch;
+        ResetConverter(v);
+        v.open = true;
+        ++v.generation;
+        v.meta.store(PackVoiceMeta(true, ch, v.generation), std::memory_order_release);
+        s.activeVoiceCount.fetch_add(1u, std::memory_order_relaxed);
+        return S_OK;
+    }
+    if (result.opcode != XAPU_CMD_CLOSE_STREAM && result.opcode != XAPU_CMD_RESET_STREAM &&
+        result.opcode != XAPU_CMD_DECODE_PACKET) {
+        result.errorCode = XAPU_E_INVALID_COMMAND;
+        return S_OK;
+    }
+    auto vh = s.FindVoice(result.voiceIndex);
+    if (!vh) { result.errorCode = HRESULT_FROM_WIN32(ERROR_INVALID_STATE); return S_OK; }
+    auto& v = *vh.ptr;
+    std::lock_guard lock(v.mutex);
+    if (!v.open) { result.errorCode = HRESULT_FROM_WIN32(ERROR_INVALID_STATE); return S_OK; }
+    switch (result.opcode) {
+    case XAPU_CMD_CLOSE_STREAM:
+        v.open = false;
+        v.processingBuffer = nullptr;
+        v.processingBytes = 0;
+        v.monoDecoder.reset();
+        v.stereoDecoder.reset();
+        ResetConverter(v);
+        ++v.generation;
+        v.meta.store(PackVoiceMeta(false, 0u, v.generation), std::memory_order_release);
+        s.activeVoiceCount.fetch_sub(1u, std::memory_order_relaxed);
+        break;
+    case XAPU_CMD_RESET_STREAM: {
+        if (!(result.options & XAPU_CMD_OPT_DECODER) || s.config.codecOrVersion == 3u) ResetConverter(v);
+        auto& decoder = v.channels == 1u ? v.monoDecoder : v.stereoDecoder;
+        if (decoder && !audio::Succeeded(decoder->Reset())) result.errorCode = XAPU_E_PROCESSING_ERROR;
+        break;
+    }
+    case XAPU_CMD_DECODE_PACKET: {
+        XAPU_DECODE_COMMAND cmd{};
+        if (!copyBytes(&cmd, input, sizeof(cmd))) return E_INVALIDARG;
+        result.errorCode = processConvert(s, v, cmd, result);
+        break;
+    }
+    }
+    return S_OK;
+}
+
 HRESULT enqueueOpus(Session& session,
                     const void* input,
                     const uint8_t* prefetchedCmd64,
@@ -1403,7 +1648,12 @@ HRESULT WINAPI XApuConnect(const XAPU_CONNECT_CONFIG* config,
         cfg.flags = 1u;
     }
 
-    if (cfg.sharedMemoryBytes > XAPU_MAX_SHARED_MEM_BYTES ||
+    const bool convert = cfg.codecOrVersion == 2u || cfg.codecOrVersion == 3u;
+    const bool validOutputFrames = cfg.reserved0 == 256u || cfg.reserved0 == 480u || cfg.reserved0 == 512u ||
+                                   cfg.reserved0 == 960u || cfg.reserved0 == 1024u;
+    if ((cfg.codecOrVersion != 1u && !convert) || (convert ? !validOutputFrames : cfg.reserved0 != 0u) ||
+        (cfg.flags & ~15u) != 0u ||
+        cfg.sharedMemoryBytes > XAPU_MAX_SHARED_MEM_BYTES ||
         cfg.maxContexts == 0u || cfg.maxContexts > XAPU_MAX_STREAM_COUNT ||
         cfg.maxChannelsOrSlots == 0u || cfg.maxChannelsOrSlots > XAPU_MAX_QUEUED_COMMANDS_PER_STREAM) {
         return E_INVALIDARG;
@@ -1570,7 +1820,14 @@ HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_
     bool fastSkipped = false;
     TelemetryPending pendingTelemetry{};
 
-    if (session.opusEnabled) {
+    if (session.config.codecOrVersion != 1u) {
+        try {
+            const HRESULT hr = enqueueConvert(session, input, result);
+            if (FAILED(hr)) return hr;
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+    } else if (session.opusEnabled) {
         try {
             const auto status = enqueueOpus(
                 session, input, prefetchedCmd64, result, pushedResult, fastSkipped, pendingTelemetry);

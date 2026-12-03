@@ -902,6 +902,112 @@ void testAsyncBatchOrderingSlotReuseAndPerf(PFN_XApuConnect connect, PFN_XApuDis
                 unordered ? "unordered" : "FIFO", reordered, avgEnqueueUs);
 }
 
+void testConverters(PFN_XApuConnect connect, PFN_XApuDisconnect disconnect,
+                    PFN_XApuEnqueueCommand enqueue, PFN_XApuDequeueResult dequeue) {
+    using namespace pc_compat::audio;
+    for (const uint32_t type : {2u, 3u}) {
+        const uint32_t block = type == 2u ? 480u : 256u;
+        const uint32_t ch = type == 2u ? 1u : 2u;
+        XAPU_CONNECT_CONFIG cfg{type, 4u, 4u, 0x10000u, block,
+            XAPU_CONNECT_OPT_DEINTERLEAVED_INPUT | XAPU_CONNECT_OPT_DEINTERLEAVED_OUTPUT};
+        XAPU_HANDLE session{};
+        XAPU_SHARED_MEMORY shared{};
+        CHECK(connect(&cfg, &shared, &session) == S_OK);
+        auto* base = static_cast<uint8_t*>(shared.baseAddress);
+        auto* input = reinterpret_cast<float*>(base);
+        auto* output = reinterpret_cast<float*>(base + 0x2000u);
+        auto submit = [&](const void* cmd, HRESULT expected = S_OK) {
+            CHECK(enqueue(session, cmd, nullptr) == S_OK);
+            XAPU_RESULT result{};
+            CHECK(WaitDequeue(dequeue, session, &result) == S_OK);
+            CHECK(result.errorCode == expected);
+            return result;
+        };
+        XAPU_ACTIVATE_COMMAND open{};
+        open.id.opcode = XAPU_CMD_OPEN_STREAM;
+        open.startPitch = 1.0f;
+        open.channelCount = ch;
+        open.processingBuffer = base + 0x4000u;
+        open.processingBufferLength = (1920u + block) * ch * 4u - 16u;
+        submit(&open, XAPU_E_BUFFER_TOO_SMALL);
+        open.processingBufferLength += 16u;
+        submit(&open);
+        submit(&open, XAPU_E_ALREADY_ACTIVE);
+        XAPU_DECODE_COMMAND process{};
+        process.opcode = XAPU_CMD_DECODE_PACKET;
+        process.sampleRateOrPitch = 1.0f;
+        process.inputPtr = input;
+        process.outputPtr = output;
+        process.outputBytes = block * ch * 4u;
+        if (type == 2u) {
+            std::array<float, 960> source{}, reference{};
+            for (uint32_t i = 0; i < 960u; ++i)
+                source[i] = 0.3f * std::sin(static_cast<float>(i) * 0.07f);
+            std::vector<uint8_t> packet;
+            CHECK(Succeeded(EncodeTestOpusCelt20msPacket(source.data(), 1u, packet)));
+            OpusStreamDecoder decoder;
+            CHECK(Succeeded(decoder.Initialize(48000u, 1u)));
+            uint32_t decoded = 0u;
+            CHECK(Succeeded(decoder.DecodeFloat(packet.data(), packet.size(), reference.data(), 960u, decoded)));
+            CHECK(decoded == 960u);
+            std::memcpy(input, packet.data(), packet.size());
+            process.inputBytes = static_cast<uint32_t>(packet.size());
+            process.frameSamples = 0xFFFFFFFFu;
+            auto r = submit(&process);
+            CHECK(r.outputFrameCount == block && (r.state & XAPU_STATE_MORE_OUTPUT_AVAILABLE));
+            for (uint32_t i = 0; i < block; ++i) CHECK(std::abs(output[i] - reference[i]) < 1e-6f);
+            process.inputBytes = 0u;
+            r = submit(&process);
+            CHECK(r.outputFrameCount == block && (r.state & XAPU_STATE_NEED_MORE_INPUT));
+            for (uint32_t i = 0; i < block; ++i) CHECK(std::abs(output[i] - reference[block + i]) < 1e-6f);
+        } else {
+            process.frameSamples = 128u;
+            process.inputBytes = process.frameSamples * ch * 4u;
+            for (uint32_t part = 0; part < 2u; ++part) {
+                for (uint32_t i = 0; i < 128u; ++i) {
+                    input[i] = static_cast<float>(part * 128u + i) / 256.0f;
+                    input[128u + i] = -input[i];
+                }
+                const auto r = submit(&process);
+                CHECK(r.outputFrameCount == (part ? block : 0u));
+            }
+            for (uint32_t i = 0; i < block; ++i) {
+                CHECK(output[i] == static_cast<float>(i) / 256.0f);
+                CHECK(output[block + i] == -output[i]);
+            }
+            process.options = XAPU_CMD_OPT_FLUSH;
+            auto r = submit(&process);
+            CHECK(r.outputFrameCount == 128u && r.outputBytes == 1024u);
+            for (uint32_t i = 0; i < 128u; ++i) {
+                CHECK(output[i] == input[i] && output[block + i] == input[128u + i]);
+            }
+            XAPU_COMMAND_HEADER reset{XAPU_CMD_RESET_STREAM};
+            submit(&reset);
+            process.options = 0u;
+            process.sampleRateOrPitch = 2.0f;
+            process.pitchRampRate = 1.0f;
+            process.frameSamples = 512u;
+            process.inputBytes = 512u * ch * 4u;
+            for (uint32_t i = 0; i < 512u; ++i) {
+                input[i] = static_cast<float>(i) / 512.0f;
+                input[512u + i] = -input[i];
+            }
+            r = submit(&process);
+            CHECK(r.outputFrameCount == block && r.currentPitch == 2.0f);
+            for (uint32_t i = 0; i < block; ++i) {
+                const uint32_t frame = i ? i * 2u - 1u : 0u;
+                CHECK(output[i] == input[frame] && output[block + i] == -input[frame]);
+            }
+            process.outputBytes = 16u;
+            submit(&process, XAPU_E_BUFFER_TOO_SMALL);
+        }
+        XAPU_COMMAND_HEADER close{XAPU_CMD_CLOSE_STREAM};
+        submit(&close);
+        CHECK(disconnect(session) == S_OK);
+    }
+    std::puts("PASS: DecodeConvertOpus and ConvertPCM, processing buffer, planar output, pitch ramp, partial flush and reset");
+}
+
 void testGdkxEventAndCounters(PFN_XApuConnect connect, PFN_XApuDisconnect disconnect,
                               PFN_XApuEnqueueCommand enqueue, PFN_XApuGetResultCount count,
                               PFN_XApuDequeueResult dequeue) {
@@ -1113,6 +1219,7 @@ int main() {
     std::puts("PASS: Silence-stub fallback, caller ABI, and concurrent result ring wrap");
     testGdkxEventAndCounters(connect, disconnect, enqueue, count, dequeue);
     testOpus(connect, disconnect, enqueue, count, dequeue);
+    testConverters(connect, disconnect, enqueue, dequeue);
     testDefaultOnAndDisableToggle(connect, disconnect, enqueue, count, dequeue);
     testMultiRateFrameSizesAndStreamParam(connect, disconnect, enqueue, count, dequeue);
     testStreamParamPreSkipAndMmcssNoDemote(path.parent_path(), connect, disconnect, enqueue, dequeue);
