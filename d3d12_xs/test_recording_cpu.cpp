@@ -3,6 +3,7 @@
 #include "scarlett_translated_shader_cache.h"
 #include "scarlett_fallback_sampler_heap.h"
 #include "scarlett_frame_timing.h"
+#include "d3d12_xs_abi.h"
 #include "core/binding/uav_shadow_copy.h"
 #include "translated/compute_dispatch_geometry.h"
 #include "translated/compute_resource_access.h"
@@ -13,6 +14,22 @@
 
 namespace {
 using namespace pc_compat::translated_shader_cache;
+
+bool TestSyncParamValidation()
+{
+    const ScarlettResourceBarrierSyncParams top{0x4000u, 0u, 0u, kScarlettFlushRangeAll};
+    const ScarlettResourceBarrierSyncParams bottom{0x700000u, 0u, 0x10000u, 0x20000u};
+    const ScarlettResourceBarrierSyncParams reserved{0x10000u, 0u, 0u, 0u};
+    const ScarlettResourceBarrierSyncParams reservedControl{0u, 1u, 0u, 0u};
+    const ScarlettResourceBarrierSyncParams overflow{0x4000u, 0u, UINT64_MAX - 7u, 16u};
+    return ValidateScarlettSyncParams(nullptr, true) == S_OK &&
+        ValidateScarlettSyncParams(&top, true) == S_OK &&
+        ValidateScarlettSyncParams(&bottom, false) == S_OK &&
+        ValidateScarlettSyncParams(&bottom, true) == E_INVALIDARG &&
+        ValidateScarlettSyncParams(&reserved, false) == E_INVALIDARG &&
+        ValidateScarlettSyncParams(&reservedControl, true) == E_INVALIDARG &&
+        ValidateScarlettSyncParams(&overflow, true) == E_INVALIDARG;
+}
 
 bool TestFrameStatistics()
 {
@@ -471,6 +488,11 @@ bool TestPacking()
 
 int main()
 {
+    if (!TestSyncParamValidation()) {
+        std::puts("FAIL GDKX sync stage, flags and range validation");
+        return 1;
+    }
+    std::puts("PASS GDKX sync stage, flags and range validation");
     if (!TestFrameStatistics()) {
         std::puts("FAIL measured frame statistics and token lifetime");
         return 1;
