@@ -9,6 +9,7 @@
 #include "../cpu_isa_compat/cpu_isa_compat.h"
 #include "xmem_write_watch.h"
 #include "xmem_region_metadata.h"
+#include "../common/scarlett_page_mapping_abi.h"
 
 #include <array>
 #include <bit>
@@ -114,20 +115,7 @@ static_assert(offsetof(XMemWorkingSetStatistics, GameUsedPeak) == 0x58u);
 static_assert(offsetof(XMemWorkingSetStatistics, CpuPageTableSize) == 0x64u);
 static_assert(offsetof(XMemWorkingSetStatistics, reserved1) == 0x68u);
 
-struct ScarlettVmMappingOp {
-    UINT32 op;
-    UINT32 srcPageIndex;
-    UINT32 numPages;
-};
-static_assert(sizeof(ScarlettVmMappingOp) == 12u);
-
-struct ScarlettVmRange {
-    UINT64 dstGpuVa;
-    UINT32 numOps;
-    UINT32 reserved;
-    const ScarlettVmMappingOp* pOps;
-};
-static_assert(sizeof(ScarlettVmRange) == 24u);
+using namespace pc_compat::page_mapping;
 
 // Official GDKX 261000 MAKE_XALLOC_ATTRIBUTES bit layout (xbox/include/xmem.h):
 //   ObjectType[13:0], PageSize[15:14], AllocatorId[23:16],
@@ -477,7 +465,7 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
     using WritePagesFn = BOOL(WINAPI*)(const ULONG_PTR*, SIZE_T, UINT16, const void*, SIZE_T);
     using ReadPagesFn = BOOL(WINAPI*)(const ULONG_PTR*, SIZE_T, UINT16, void*, SIZE_T);
     using TranslateAliasFn = UINT64(WINAPI*)(UINT64);
-    using UpdateGpuMapFn = BOOL(WINAPI*)(UINT32, const void*, UINT64, UINT32, UINT64*, UINT64*);
+    using UpdateGpuMapFn = UpdateGpuPageMappingsFn;
     using QueryUmaRangeFn = DWORD(WINAPI*)(UINT64, SIZE_T, UINT64*);
     using GetMapGenFn = UINT64(WINAPI*)();
     using QueryIdentityFn = int(WINAPI*)(UINT64, UINT64, SIZE_T, UINT64*);
@@ -500,7 +488,7 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
           ResolveSymbol(xmem, "XMemCompatWritePhysicalPages", wPages) &&
           ResolveSymbol(xmem, "XMemCompatReadPhysicalPages", rPages) &&
           ResolveSymbol(xmem, "XMemCompatTranslateAliasAddress", xlatAlias) &&
-          ResolveSymbol(xmem, "XMemCompatUpdateGpuPageMappings", updateGpuMap) &&
+          ResolveSymbol(xmem, "XMemCompatUpdateGpuPageMappingsV2", updateGpuMap) &&
           ResolveSymbol(xmem, "XMemCompatQueryUmaRange", queryUma) &&
           ResolveSymbol(xmem, "XMemCompatGetMappingGeneration", getGen) &&
           ResolveSymbol(xmem, "XMemCompatQueryMappedIdentity", queryIdentity) &&
@@ -548,14 +536,27 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
     UINT64 aliasIdentity = 0;
     CHECK(queryIdentity(reinterpret_cast<UINT64>(poolB) + kOff, resolved, 4, &aliasIdentity) == 1 &&
           aliasIdentity == pfns[0] + kOff / 4096, "Alias physical identity mismatch");
-    const ScarlettVmMappingOp mapOps[] = {{1u, 0u, 4u}};
+    const ScarlettVmMappingOp mapOps[] = {{kIncrementing, 0u, 4u}};
     const ScarlettVmRange mapRange = {reinterpret_cast<uintptr_t>(poolB), 1u, 0u, mapOps};
     UINT64 mapped = 0u, unmapped = 0u;
+    struct ChangedRanges {
+        struct Range { UINT64 begin, end; bool map; };
+        Range ranges[8]{};
+        size_t count = 0;
+        static void Report(void* ctx, uint64_t begin, uint64_t end, bool map) noexcept {
+            auto& self = *static_cast<ChangedRanges*>(ctx);
+            if (self.count < 8u) self.ranges[self.count++] = {begin, end, map};
+        }
+    } changed;
     CHECK(updateGpuMap(1u, &mapRange, reinterpret_cast<uintptr_t>(poolA),
-                       static_cast<UINT32>(kPages), &mapped, &unmapped) &&
+                       static_cast<UINT32>(kPages), 0u, &mapped, &unmapped, &ChangedRanges::Report, &changed) &&
           mapped == 4u && unmapped == 0u &&
           std::memcmp(poolB + kOff, src.data(), kLen) == 0,
           "XMemCompatUpdateGpuPageMappings coalesced MAP failed");
+    CHECK(changed.count == 1u && changed.ranges[0].map &&
+          changed.ranges[0].begin == reinterpret_cast<UINT64>(poolB) &&
+          changed.ranges[0].end == reinterpret_cast<UINT64>(poolB) + 4u * kPage64KiB,
+          "Publication must report the coalesced backing span");
 
     // Reverse section index: one PFN mapped at Pool A page 1 and Pool B page 1
     // must report both CPU aliases (DirectStorage write notification fan-out).
@@ -576,10 +577,10 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
         CHECK(sawA && sawB && hits.n == 2u, "EnumMappedRanges must report both Pool A/B aliases");
     }
 
-    const ScarlettVmMappingOp unmapMid = {2u, 0u, 1u};
+    const ScarlettVmMappingOp unmapMid = {kNull, 0u, 1u};
     const ScarlettVmRange unmapRange = {reinterpret_cast<uintptr_t>(poolB) + kPage64KiB, 1u, 0u, &unmapMid};
     CHECK(updateGpuMap(1u, &unmapRange, reinterpret_cast<uintptr_t>(poolA),
-                       static_cast<UINT32>(kPages), &mapped, &unmapped) &&
+                       static_cast<UINT32>(kPages), 0u, &mapped, &unmapped, nullptr, nullptr) &&
           mapped == 0u && unmapped == 1u,
           "XMemCompatUpdateGpuPageMappings mid-view UNMAP failed");
     {
@@ -594,6 +595,28 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
         CHECK(hits.n == 1u && hits.va[0] == wantA && hits.bytes[0] == 0x200u,
               "EnumMappedRanges retained an unmapped alias");
     }
+
+    // Constant repeats the physical page; SKIP must preserve the preceding mapping.
+    const ScarlettVmMappingOp repeatOps[] = {{kSkip, 0u, 1u}, {kConstant, 3u, 2u}};
+    const ScarlettVmRange repeatRange = {reinterpret_cast<UINT64>(poolB), 2u, 0u, repeatOps};
+    poolA[3u * kPage64KiB] = 0x6Bu;
+    CHECK(updateGpuMap(1u, &repeatRange, reinterpret_cast<UINT64>(poolA),
+                       static_cast<UINT32>(kPages), kNoHazard, &mapped, &unmapped, nullptr, nullptr) &&
+          mapped == 2u && unmapped == 0u &&
+          poolB[kPage64KiB] == 0x6Bu && poolB[2u * kPage64KiB] == 0x6Bu,
+          "Constant page index or skip failed");
+    // Different virtual pointers can alias a physical page; force fresh loads.
+    static_cast<volatile uint8_t*>(poolB)[2u * kPage64KiB] = 0x7Cu;
+    CHECK(static_cast<volatile uint8_t*>(poolB)[kPage64KiB] == 0x7Cu &&
+          static_cast<volatile uint8_t*>(poolA)[3u * kPage64KiB] == 0x7Cu,
+          "Constant page aliases must share writes");
+    const ScarlettVmMappingOp badOp = {kIncrementing, static_cast<UINT32>(kPages), 1u};
+    const ScarlettVmRange badRange = {reinterpret_cast<UINT64>(poolB), 1u, 0u, &badOp};
+    changed.count = 0;
+    CHECK(!updateGpuMap(1u, &badRange, reinterpret_cast<UINT64>(poolA),
+                        static_cast<UINT32>(kPages), 0u, &mapped, &unmapped, &ChangedRanges::Report, &changed) &&
+          GetLastError() == ERROR_INVALID_PARAMETER && mapped == 0u && unmapped == 0u &&
+          changed.count == 0u && poolB[kPage64KiB] == 0x7Cu, "Out-of-range source must fail without changing mappings");
 
     PVOID midVa[1] = {poolA + 2u * kPage64KiB};
     ULONG_PTR zeroPfn[1] = {0u};
@@ -670,6 +693,27 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
     CHECK(va2m && api.XMemMapPhysicalPages(va2m, 1u, &pfn2m), "2 MiB XMemMapPhysicalPages failed");
     va2m[0] = 0x5Au;
     va2m[kPage2MiB - 1u] = 0xA5u;
+    auto* gpu2m = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, 2u * kPage2MiB, MEM_RESERVE | kXboxMem2MbPages, 0x23ull,
+        PAGE_READWRITE | PAGE_GRAPHICS_READWRITE));
+    CHECK(gpu2m, "2 MiB destination reserve");
+    const ScarlettVmMappingOp map2m = {kConstant, 0u, 2u};
+    const ScarlettVmRange range2m = {reinterpret_cast<UINT64>(gpu2m), 1u, 0u, &map2m};
+    CHECK(updateGpuMap(1u, &range2m, reinterpret_cast<UINT64>(va2m), 1u,
+                       k2MiB, &mapped, &unmapped, nullptr, nullptr) && mapped == 64u && unmapped == 0u,
+          "2 MiB constant mapping");
+    CHECK(gpu2m[0] == 0x5Au && gpu2m[kPage2MiB - 1u] == 0xA5u &&
+          gpu2m[kPage2MiB] == 0x5Au && gpu2m[2u * kPage2MiB - 1u] == 0xA5u,
+          "2 MiB mapping must repeat the whole page");
+    static_cast<volatile uint8_t*>(gpu2m)[2u * kPage2MiB - 1u] = 0x4Bu;
+    CHECK(static_cast<volatile uint8_t*>(va2m)[kPage2MiB - 1u] == 0x4Bu &&
+          static_cast<volatile uint8_t*>(gpu2m)[kPage2MiB - 1u] == 0x4Bu,
+          "2 MiB mapping CPU coherency");
+    const ScarlettVmMappingOp unmap2m = {kNull, 0u, 2u};
+    const ScarlettVmRange clear2m = {reinterpret_cast<UINT64>(gpu2m), 1u, 0u, &unmap2m};
+    CHECK(updateGpuMap(1u, &clear2m, 0u, 0u, k2MiB, &mapped, &unmapped, nullptr, nullptr) &&
+          mapped == 0u && unmapped == 64u && VirtualFree(gpu2m, 0, MEM_RELEASE),
+          "2 MiB null mapping without source pool");
     CHECK(api.XMemMapPhysicalPages(va2m, 1u, nullptr) && VirtualFree(va2m, 0, MEM_RELEASE) &&
           api.XMemFreePhysicalPages(1u, &pfn2m), "2 MiB cleanup failed");
 

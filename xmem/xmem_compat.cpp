@@ -1,4 +1,5 @@
 #include "xmem_internal.h"
+#include "../common/scarlett_page_mapping_abi.h"
 
 #include <algorithm>
 #include <cstring>
@@ -266,23 +267,7 @@ bool TryReadPageNumber(const ULONG_PTR* pages, SIZE_T index, ULONG_PTR& out) noe
     }
 }
 
-struct ScarlettVmMappingOp { // 12 bytes (0x0C)
-    UINT32 op;           // 1 = MAP from srcPoolBaseVa + (srcPageIndex << 16), 2 = UNMAP
-    UINT32 srcPageIndex; // 64 KiB page index within srcPoolBaseVa (0 for op==2)
-    UINT32 numPages;     // 1 for op==1; contiguous 64 KiB run length for op==2
-};
-static_assert(sizeof(ScarlettVmMappingOp) == 12u, "ScarlettVmMappingOp ABI must be 12 bytes");
-
-struct ScarlettVmRange { // 24 bytes (0x18)
-    UINT64 dstGpuVa;     // Pool B VA, 64 KiB aligned
-    UINT32 numOps;       // count of ScarlettVmMappingOp
-    UINT32 reserved;
-    const ScarlettVmMappingOp* pOps;
-};
-static_assert(sizeof(ScarlettVmRange) == 24u, "ScarlettVmRange ABI must be 24 bytes");
-
-constexpr UINT32 kScarlettVmOpMap = 1u;
-constexpr UINT32 kScarlettVmOpUnmap = 2u;
+using namespace pc_compat::page_mapping;
 constexpr UINT32 kMaxGpuPageMapRanges = 1u << 20;
 constexpr SIZE_T kMaxGpuPageMapTotalOps = 1u << 22;
 
@@ -501,14 +486,14 @@ uint32_t PinCompatSection(
 bool ResolvePoolCPageLocked(
     const XMemState& state,
     uintptr_t srcPoolBaseVa,
-    UINT32 srcPoolPageCount,
+    UINT64 srcPoolPageCount,
     UINT64 pageIndex,
     const ActiveMappingRecord*& cachedSrcMap,
     const PhysicalAllocChunk*& physChunkHint,
     std::vector<std::shared_ptr<SectionBlock>>& pinnedSections,
     const SectionBlock*& lastPinnedRaw,
     uint32_t& lastPinIdx,
-    ResolvedPhysPage& outPage) noexcept {
+    ResolvedPhysPage& outPage) {
     if (srcPoolBaseVa == 0 || pageIndex >= static_cast<UINT64>(srcPoolPageCount)) {
         return false;
     }
@@ -1064,22 +1049,32 @@ UINT64 WINAPI XMemCompatGetMappingGeneration() {
     }
 }
 
-BOOL WINAPI XMemCompatUpdateGpuPageMappings(
+// Private inter-DLL ABI: output counts always describe 64 KiB backing pages.
+BOOL WINAPI XMemCompatUpdateGpuPageMappingsV2(
     UINT32 NumRanges,
     const void* Ranges,
     UINT64 SrcPoolBaseVa,
     UINT32 SrcPoolPageCount,
+    UINT32 Flags,
     UINT64* OutMappedPages,
-    UINT64* OutUnmappedPages) {
+    UINT64* OutUnmappedPages,
+    ChangedRangeFn ReportRange,
+    void* ReportContext) try {
     if (OutMappedPages) {
         *OutMappedPages = 0ull;
     }
     if (OutUnmappedPages) {
         *OutUnmappedPages = 0ull;
     }
+    if ((Flags & ~kValidFlags) != 0u) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (NumRanges == 0u) {
         return TRUE;
     }
+    const UINT64 pageBytes = PageBytes(Flags);
+    const UINT64 backingPagesPerPage = pageBytes / kPage64KiB;
     if (!Ranges || NumRanges > kMaxGpuPageMapRanges) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1126,18 +1121,18 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappings(
         UINT64 rangePages = 0ull;
         for (UINT32 oi = 0u; oi < r.numOps; ++oi) {
             const ScarlettVmMappingOp& op = allOps[opsOffset + oi];
-            if (op.op != kScarlettVmOpMap && op.op != kScarlettVmOpUnmap) {
+            if (op.op > kSkip) {
                 SetLastError(ERROR_INVALID_PARAMETER);
                 return FALSE;
             }
-            if (op.op == kScarlettVmOpMap && op.numPages > 0u) {
+            if (IsMap(op.op) && op.numPages > 0u) {
                 hasAnyMapOp = true;
-                if (static_cast<UINT64>(op.numPages) >
-                    static_cast<UINT64>(kMaxGpuPageMapTotalOps) - totalMapPages) {
+                const UINT64 backingPages = static_cast<UINT64>(op.numPages) * backingPagesPerPage;
+                if (backingPages > static_cast<UINT64>(kMaxGpuPageMapTotalOps) - totalMapPages) {
                     SetLastError(ERROR_INVALID_PARAMETER);
                     return FALSE;
                 }
-                totalMapPages += static_cast<UINT64>(op.numPages);
+                totalMapPages += backingPages;
             }
             if (rangePages > (std::numeric_limits<UINT64>::max)() - static_cast<UINT64>(op.numPages)) {
                 SetLastError(ERROR_INVALID_PARAMETER);
@@ -1165,8 +1160,8 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappings(
 
     const uintptr_t srcBase = static_cast<uintptr_t>(SrcPoolBaseVa);
     const ActiveMappingRecord* cachedSrcMap = nullptr;
-    if (hasAnyMapOp || srcBase != 0) {
-        if (srcBase == 0 || (srcBase % kPage64KiB) != 0u || (hasAnyMapOp && SrcPoolPageCount == 0u)) {
+    if (hasAnyMapOp) {
+        if (srcBase == 0 || (srcBase % pageBytes) != 0u || SrcPoolPageCount == 0u) {
             return lastError.Return(ERROR_INVALID_PARAMETER);
         }
         const auto baseSrcIt = FindMappingContainingLocked(state, srcBase);
@@ -1193,14 +1188,17 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappings(
 
         for (size_t ri = 0u; ri < ranges.size(); ++ri) {
             CopiedVmRange& r = ranges[ri];
-            if (r.dstGpuVa == 0 || (r.dstGpuVa % kPage64KiB) != 0u) {
+            if (r.dstGpuVa == 0 || (r.dstGpuVa % pageBytes) != 0u) {
                 return lastError.Return(ERROR_INVALID_ADDRESS);
             }
             const UINT64 checkPages = (r.totalPages > 0ull) ? r.totalPages : 1ull;
-            if (checkPages > static_cast<UINT64>((std::numeric_limits<SIZE_T>::max)() / kPage64KiB)) {
+            if (checkPages > static_cast<UINT64>((std::numeric_limits<SIZE_T>::max)() / pageBytes)) {
                 return lastError.Return(ERROR_INVALID_ADDRESS);
             }
-            const SIZE_T rangeBytes = static_cast<SIZE_T>(checkPages) * kPage64KiB;
+            const SIZE_T rangeBytes = static_cast<SIZE_T>(checkPages * pageBytes);
+            if (r.dstGpuVa > UINTPTR_MAX - rangeBytes) {
+                return lastError.Return(ERROR_INVALID_ADDRESS);
+            }
             PlaceholderRegion* dstRegion = nullptr;
             if (cachedDstRegion &&
                 r.dstGpuVa >= cachedDstRegion->baseAddr &&
@@ -1235,11 +1233,11 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappings(
 
             for (UINT32 oi = 0u; oi < r.numOps; ++oi) {
                 const ScarlettVmMappingOp& op = allOps[r.opsOffset + oi];
-                if (op.op != kScarlettVmOpMap || op.numPages == 0u) {
+                if (!IsMap(op.op) || op.numPages == 0u) {
                     continue;
                 }
                 const UINT64 endSrcPage =
-                    static_cast<UINT64>(op.srcPageIndex) + static_cast<UINT64>(op.numPages);
+                    static_cast<UINT64>(op.srcPageIndex) + (op.op == kConstant ? 1ull : op.numPages);
                 if (endSrcPage > static_cast<UINT64>(SrcPoolPageCount)) {
                     if (IsXMemTraceEnabled()) {
                         static std::atomic<UINT64> s_oobSrcCount{0};
@@ -1253,21 +1251,26 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappings(
                     }
                     return lastError.Return(ERROR_INVALID_PARAMETER);
                 }
-                for (UINT32 k = 0u; k < op.numPages; ++k) {
+                const UINT64 numBackingPages = static_cast<UINT64>(op.numPages) * backingPagesPerPage;
+                for (UINT64 k = 0u; k < numBackingPages; ++k) {
+                    // A constant 2 MiB range repeats the entire 2 MiB source page,
+                    // not its first 64 KiB backing page.
+                    const UINT64 srcIndex = static_cast<UINT64>(op.srcPageIndex) * backingPagesPerPage +
+                        (op.op == kConstant ? k % backingPagesPerPage : k);
                     ResolvedPhysPage page{};
                     if (!ResolvePoolCPageLocked(
-                            state, srcBase, SrcPoolPageCount,
-                            static_cast<UINT64>(op.srcPageIndex) + static_cast<UINT64>(k),
+                            state, srcBase, static_cast<UINT64>(SrcPoolPageCount) * backingPagesPerPage,
+                            srcIndex,
                             cachedSrcMap, physChunkHint, pinnedSections, lastPinnedRaw, lastPinIdx, page)) {
                         if (IsXMemTraceEnabled()) {
                             static std::atomic<UINT64> s_missSrcCount{0};
                             const UINT64 idx = s_missSrcCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
                             if (idx <= 16u || (idx & (idx - 1u)) == 0u) {
                                 pc_compat::Trace(
-                                    "[pc_compat][xmem] CompatUpdateGpuPageMappings src miss #%llu srcBase=0x%llX srcIdx=%u+%u/%u",
+                                    "[pc_compat][xmem] CompatUpdateGpuPageMappings src miss #%llu srcBase=0x%llX srcIdx=%u+%llu/%u",
                                     static_cast<unsigned long long>(idx),
                                     static_cast<unsigned long long>(srcBase),
-                                    op.srcPageIndex, k, SrcPoolPageCount);
+                                    op.srcPageIndex, static_cast<unsigned long long>(k), SrcPoolPageCount);
                             }
                         }
                         return lastError.Return(ERROR_INVALID_PARAMETER);
@@ -1297,9 +1300,14 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappings(
                 if (op.numPages == 0u) {
                     continue;
                 }
-                const SIZE_T opBytes = static_cast<SIZE_T>(op.numPages) * kPage64KiB;
+                const UINT64 backingPages = static_cast<UINT64>(op.numPages) * backingPagesPerPage;
+                const SIZE_T opBytes = static_cast<SIZE_T>(backingPages * kPage64KiB);
                 const uintptr_t endVa = dstVa + opBytes;
-                const bool isMap = (op.op == kScarlettVmOpMap);
+                if (op.op == kSkip) {
+                    dstVa = endVa;
+                    continue;
+                }
+                const bool isMap = IsMap(op.op);
                 VmBatchInterval iv{};
                 iv.endVa = endVa;
                 iv.ownerRegionBase = r.ownerRegionBase;
@@ -1308,10 +1316,10 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappings(
                 iv.isMap = isMap;
                 if (isMap) {
                     iv.resolvedStart = buildResolvedIdx;
-                    buildResolvedIdx += static_cast<size_t>(op.numPages);
-                    inputMapPages += static_cast<UINT64>(op.numPages);
+                    buildResolvedIdx += static_cast<size_t>(backingPages);
+                    inputMapPages += backingPages;
                 } else {
-                    inputUnmapPages += static_cast<UINT64>(op.numPages);
+                    inputUnmapPages += backingPages;
                 }
                 if (!batchIntervals.empty() && batchIntervals.back().second.endVa > dstVa) {
                     isStrictlyAscending = false;
@@ -1416,10 +1424,16 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappings(
             firstRes.allocationCaller,
         };
         MapFailure failure{};
-        if (!MapContiguousRunLocked(
-                state, pendingMap.startVa, firstPage, pendingMap.runPages, nullptr, failure, /*commitOnMap=*/true,
-                pendingMap.ownerRegion)) {
-            const DWORD err = failure.error ? failure.error : GetLastError();
+        const bool mapped = MapContiguousRunLocked(
+            state, pendingMap.startVa, firstPage, pendingMap.runPages, nullptr, failure,
+            /*commitOnMap=*/true, pendingMap.ownerRegion);
+        const DWORD mapError = mapped ? ERROR_SUCCESS : (failure.error ? failure.error : GetLastError());
+        // A failed replacement may have unmapped the old view. Report even
+        // that attempted range, conservatively as an unmap on failure.
+        if (ReportRange) ReportRange(ReportContext, pendingMap.startVa,
+            pendingMap.startVa + pendingMap.runPages * kPage64KiB, mapped);
+        if (!mapped) {
+            const DWORD err = mapError ? mapError : ERROR_GEN_FAILURE;
             if (OutMappedPages) {
                 *OutMappedPages = mappedPages;
             }
@@ -1451,6 +1465,8 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappings(
         if (pendingUnmap.bytes == 0u) {
             return true;
         }
+        if (ReportRange) ReportRange(ReportContext, pendingUnmap.startVa,
+            pendingUnmap.startVa + pendingUnmap.bytes, false);
         if (!HasOverlappingActiveMappingLocked(
                 state, pendingUnmap.startVa, pendingUnmap.startVa + pendingUnmap.bytes)) {
             unmappedPages += pendingUnmap.pages;
@@ -1530,6 +1546,7 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappings(
 
                 if (IsPageAlreadyIdenticallyMappedLocked(
                         state, dstVa, page, expectedOwnerBase, cachedExistingMap)) {
+                    if (ReportRange) ReportRange(ReportContext, dstVa, dstVa + kPage64KiB, true);
                     ++mappedPages;
                     ++skippedPages;
                     dstVa += kPage64KiB;
@@ -1609,6 +1626,12 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappings(
     }
     return TRUE;
 }
+catch (const std::bad_alloc&) {
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return FALSE;
+}
+
+static_assert(std::is_same_v<decltype(&XMemCompatUpdateGpuPageMappingsV2), UpdateGpuPageMappingsFn>);
 
 BOOL WINAPI XMemCompatHasWriteWatch(
     const void* address,
