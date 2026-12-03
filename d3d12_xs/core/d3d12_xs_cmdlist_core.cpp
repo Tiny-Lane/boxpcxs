@@ -2042,16 +2042,41 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandListSetName(
     if (byteLen > (std::numeric_limits<UINT>::max)()) {
         return E_INVALIDARG;
     }
-    const HRESULT hr = self->desktop->SetName(name);
-    if (SUCCEEDED(hr)) {
-        side->debugName = std::move(debugName);
-        side->hasDebugName = true;
-        // Keep WKPDID_D3DDebugObjectNameW in the single PrivateData store.
-        const HRESULT privHr = StoreCommandListPrivateBytesLocked(
-            *side, kCmdListDebugObjectNameW, static_cast<UINT>(byteLen),
-            byteLen != 0u ? static_cast<const void*>(side->debugName.data()) : nullptr);
-        if (FAILED(privHr)) return privHr;
+    // Stage every allocation before touching the native debug label. Once
+    // SetName succeeds the wrapper commit consists only of noexcept moves.
+    CommandListCoreSideState::PrivateDataEntry staged{};
+    staged.guid = kCmdListDebugObjectNameW;
+    auto findName = [&]() {
+        return std::find_if(side->privateData.begin(), side->privateData.end(),
+            [](const auto& entry) { return IsEqualGUID(entry.guid, kCmdListDebugObjectNameW); });
+    };
+    try {
+        if (byteLen) {
+            const auto* bytes = reinterpret_cast<const uint8_t*>(debugName.data());
+            staged.bytes.assign(bytes, bytes + byteLen);
+            if (findName() == side->privateData.end()) {
+                side->privateData.reserve(side->privateData.size() + 1u);
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    } catch (const std::length_error&) {
+        return E_OUTOFMEMORY;
     }
+    const HRESULT hr = self->desktop->SetName(name);
+    if (FAILED(hr)) return hr;
+    auto it = findName();
+    if (byteLen) {
+        if (it == side->privateData.end()) {
+            side->privateData.push_back(std::move(staged));
+        } else {
+            *it = std::move(staged);
+        }
+    } else if (it != side->privateData.end()) {
+        side->privateData.erase(it);
+    }
+    side->debugName = std::move(debugName);
+    side->hasDebugName = true;
     return hr;
 }
 
@@ -2110,8 +2135,15 @@ void STDMETHODCALLTYPE VTablePipelineSyncX(
                             syncFlags, controlFlags, baseAddress);
         return;
     }
-    // Empty requests need no GPU barrier. Preserve the existing conservative
-    // global barrier for nonempty requests pending a resource/phase oracle.
+    const ScarlettResourceBarrierSyncParams params{syncFlags, controlFlags, baseAddress, sizeBytes};
+    const HRESULT validation = ValidateScarlettSyncParams(&params, Slot == 0x418);
+    if (FAILED(validation)) {
+        self->RecordFailure("PipelineSyncX", Slot, _ReturnAddress(), validation,
+                            syncFlags, controlFlags, baseAddress);
+        return;
+    }
+    // Empty requests need no GPU barrier. Keep the existing conservative
+    // global UAV barrier pending a resource/phase oracle for non-UAV accesses.
     if (syncFlags == 0u && controlFlags == 0u) {
         return;
     }

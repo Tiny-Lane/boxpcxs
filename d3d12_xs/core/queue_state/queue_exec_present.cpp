@@ -874,6 +874,10 @@ HRESULT DispatchTitleFenceOp(ScarlettCommandQueue* self, ID3D12Fence* fence,
                              UINT64 value, bool signal)
 {
     if (!self || !fence) return E_POINTER;
+    // UINT64_MAX is D3D12's device-removed sentinel, never a title fence point.
+    // Validate before asynchronous admission, where an error would otherwise
+    // be returned only after the caller has already observed S_OK.
+    if (value == pc_compat::ScarlettFence::kRemoved) return E_INVALIDARG;
     const HRESULT dependencyHr = self->dependencyFailure.load(std::memory_order_acquire);
     if (FAILED(dependencyHr)) return dependencyHr;
     if (!OrderedAsyncSubmitLane::IsOnWorkerThread()) {
@@ -2819,34 +2823,48 @@ void STDMETHODCALLTYPE ScarlettCommandQueueEndEvent(ScarlettCommandQueue*)
 {
 }
 
+void TraceQueueSyncParams(const char* site, ScarlettCommandQueue* queue, ID3D12Fence* fence,
+                          UINT64 value, const ScarlettResourceBarrierSyncParams* params,
+                          HRESULT hr)
+{
+    if (!params || (!params->syncFlags && !params->controlFlags)) return;
+    static std::atomic<UINT64> traces{0};
+    if (pc_compat::ShouldSampleHotTrace(traces, FAILED(hr))) {
+        pc_compat::Trace("[pc_compat] %s queue=%p fence=%p value=%llu flags=0x%X control=0x%X base=0x%llX size=%llu hr=0x%08lX",
+                         site, queue, fence, value, params->syncFlags, params->controlFlags,
+                         params->baseAddress, static_cast<UINT64>(params->sizeBytes), static_cast<DWORD>(hr));
+    }
+}
+
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueueSignal2X(
     ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value,
     ScarlettResourceBarrierSyncParams* bottom, ScarlettResourceBarrierSyncParams* top)
 {
-    // A PC queue signal supplies ordering, but not explicit Xbox cache/engine
-    // operations. Reject requests we cannot yet translate rather than signal
-    // a fence whose advertised synchronization was never performed.
-    if ((bottom && (bottom->syncFlags || bottom->controlFlags)) ||
-        (top && (top->syncFlags || top->controlFlags))) {
-        pc_compat::Trace("[pc_compat] Unsupported Signal2X sync params queue=%p bottom=0x%X/0x%X top=0x%X/0x%X",
-                         self,
-                         bottom ? bottom->syncFlags : 0u, bottom ? bottom->controlFlags : 0u,
-                         top ? top->syncFlags : 0u, top ? top->controlFlags : 0u);
-        return E_NOTIMPL;
-    }
+    if (!self || !fence) return E_POINTER;
+    const HRESULT bottomHr = ValidateScarlettSyncParams(bottom, false);
+    const HRESULT topHr = ValidateScarlettSyncParams(top, true);
+    TraceQueueSyncParams("Signal2X.bottom", self, fence, value, bottom, bottomHr);
+    TraceQueueSyncParams("Signal2X.top", self, fence, value, top, topHr);
+    if (FAILED(bottomHr)) return bottomHr;
+    if (FAILED(topHr)) return topHr;
+    // The PC signal is a full native queue retirement point, not an Xbox
+    // partial-pipeline signal. DispatchTitleFenceOp also gates it on CPU
+    // writeback publication. Native resource state transitions still belong
+    // to the command lists; a fence does not repair an invalid resource state.
     return ScarlettCommandQueue::Signal(self, fence, value);
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueueSignalX(
     ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value, UINT flushFlags)
 {
-    if (!self) {
-        return E_POINTER;
+    if (!self || !fence) return E_POINTER;
+    const HRESULT hr = (flushFlags & ~kScarlettFlushMask) ? E_INVALIDARG : S_OK;
+    static std::atomic<UINT64> traces{0};
+    if (flushFlags && pc_compat::ShouldSampleHotTrace(traces, FAILED(hr))) {
+        pc_compat::Trace("[pc_compat] SignalX queue=%p fence=%p value=%llu flush=0x%X hr=0x%08lX",
+                         self, fence, value, flushFlags, static_cast<DWORD>(hr));
     }
-    if (flushFlags != 0u) {
-        pc_compat::Trace("[pc_compat] Unsupported SignalX flushFlags=0x%X queue=%p", flushFlags, self);
-        return E_NOTIMPL;
-    }
+    if (FAILED(hr)) return hr;
     return ScarlettCommandQueue::Signal(self, fence, value);
 }
 
@@ -2879,14 +2897,12 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueueWaitX(
     ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value,
     ScarlettResourceBarrierSyncParams* top)
 {
-    if (!self) {
-        return E_POINTER;
-    }
-    if (top && (top->syncFlags || top->controlFlags)) {
-        pc_compat::Trace("[pc_compat] Unsupported WaitX top sync params=0x%X/0x%X queue=%p",
-                         top->syncFlags, top->controlFlags, self);
-        return E_NOTIMPL;
-    }
+    if (!self || !fence) return E_POINTER;
+    const HRESULT hr = ValidateScarlettSyncParams(top, true);
+    TraceQueueSyncParams("WaitX.top", self, fence, value, top, hr);
+    if (FAILED(hr)) return hr;
+    // The held-queue path gates all subsequent submissions on completion of
+    // the producer fence. This is stronger than a top-of-pipe partial wait.
     return ScarlettCommandQueue::Wait(self, fence, value);
 }
 
