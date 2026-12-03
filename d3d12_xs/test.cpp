@@ -2351,6 +2351,47 @@ bool TestScarlettDebugLayer(const LoadedExports& api, bool testStandardLists)
         const auto execLists = std::bit_cast<ExecListsFn>(qVt[0x50 / sizeof(FARPROC)]);
         const auto signalQ = std::bit_cast<SignalFn>(qVt[0x80 / sizeof(FARPROC)]);
 
+        // Agent06: exercise the actual 0x428 ABI, not just the policy function.
+        // An explicit UAV buffer must retain its capability after lazy materialization.
+        const bool placedBufferCapabilitiesOk = [&]() {
+            constexpr SIZE_T bytes = 256u * 1024u;
+            void* backing = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!backing) return false;
+            const bool ok = [&]() {
+                D3D12_RESOURCE_DESC1 desc{};
+                desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                desc.Width = bytes;
+                desc.Height = 1;
+                desc.DepthOrArraySize = 1;
+                desc.MipLevels = 1;
+                desc.Format = DXGI_FORMAT_UNKNOWN;
+                desc.SampleDesc = {1u, 0u};
+                desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                ComPtr<ID3D12Resource> proxy;
+                if (FAILED(createPlacedX1(rawScarlettDev, reinterpret_cast<UINT_PTR>(backing),
+                                          &desc, D3D12_BARRIER_LAYOUT_COMMON, nullptr,
+                                          IID_PPV_ARGS(proxy.GetAddressOf()))) || !proxy)
+                    return false;
+                ComPtr<ID3D12Resource> native;
+                if (!pc_compat::UnwrapScarlettNativeResource(proxy.Get(), native) || !native)
+                    return false;
+                const auto requested = proxy->GetDesc();
+                const auto actual = native->GetDesc();
+                return requested.Width == bytes && actual.Width == bytes &&
+                    (requested.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
+                    (actual.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
+                    actual.SampleDesc.Count == 1;
+            }();
+            VirtualFree(backing, 0, MEM_RELEASE);
+            return ok;
+        }();
+        if (!placedBufferCapabilitiesOk) {
+            std::fputs("FAIL: 0x428 explicit UAV buffer capability lost\\n", stderr);
+            break;
+        }
+        std::puts("PASS: 0x428 explicit UAV buffer native capability");
+
         // Non-RT, non-DS 9-mip BC1 textures (subresources 0..8) created via 0x428 and 0x3F8.
         D3D12_RESOURCE_DESC1 texDesc1{};
         texDesc1.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
