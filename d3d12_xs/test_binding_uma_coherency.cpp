@@ -3465,6 +3465,9 @@ static int TestNativeSlotSubmissionRetirement()
 
 int main(int argc, char** argv)
 {
+    using TableMemo = pc_compat::d3d12_internal::uma_refresh_detail::ThreadLocalScratch;
+    std::printf("TableMemo storage: %zu bytes/thread; entry %zu bytes (excluding dynamic plans)\n",
+        sizeof(TableMemo::TableMemoStorage), sizeof(TableMemo::TableMemoEntry));
     if (argc == 2 && std::strcmp(argv[1], "--backing-retirement") == 0) {
         const int binding = TestNativeBackingRetirement();
         return binding == 0 ? TestNativeSlotSubmissionRetirement() : binding;

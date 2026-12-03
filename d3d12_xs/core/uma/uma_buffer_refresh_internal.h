@@ -562,8 +562,6 @@ struct ThreadLocalScratch {
         UINT64 resetEpoch = 0ull;
         UINT64 bridgeGeneration = 0ull;
         UINT64 registryBufferEpoch = 0ull;
-        const void* listKey = nullptr;
-        UINT64 listGeneration = 0ull;
         UINT64 wwStripeEpochSum = 0ull;
         const pc_compat::ScarlettWriteWatchJournal* wwJournal = nullptr;
         UINT64 xmemMapGen = 0ull;
@@ -587,12 +585,27 @@ struct ThreadLocalScratch {
         uint8_t planLifetimeCount = 0u;
         uint8_t unresolvedResCount = 0u;
         uint8_t hasUnresolvedOverflow = 0u;
-        std::array<pc_compat::ScarlettReadOnlyPageGuard::FaultPageRange, kMaxInlinePlanSpans> spanPages{};
-        std::array<CoalescedBufferSpan, kMaxInlinePlanSpans> planSpans{};
-        std::array<std::weak_ptr<const void>, kMaxPlanLifetimes> planLifetimes{};
-        std::array<std::weak_ptr<const BufferState>, kMaxInlinePlanSpans> planBufferStates{};
-        std::array<ID3D12Resource*, kMaxUnresolvedRes> unresolvedRes{};
+        // Allocate only the resolved spans/lifetimes actually used by this
+        // entry. A recording thread can touch thousands of mostly short
+        // tables; the previous inline maximum was paid even for empty plans.
+        std::vector<pc_compat::ScarlettReadOnlyPageGuard::FaultPageRange> spanPages;
+        std::vector<CoalescedBufferSpan> planSpans;
+        std::vector<std::weak_ptr<const void>> planLifetimes;
+        std::vector<std::weak_ptr<const BufferState>> planBufferStates;
+        std::vector<ID3D12Resource*> unresolvedRes;
+
+        void Invalidate() noexcept {
+            hasResolvedPlan = 0u;
+            eventProtectedSpanMask = 0u;
+            planSpans.clear();
+            spanPages.clear();
+            planLifetimes.clear();
+            planBufferStates.clear();
+            unresolvedRes.clear();
+        }
     };
+    static_assert(sizeof(TableMemoEntry) <= 320u,
+                  "Table memo metadata must not embed worst-case plan arrays");
     static constexpr size_t kTableMemoSets = 256u;
     static constexpr size_t kTableMemoWays = 4u;
     static constexpr size_t kTableMemoSlots = kTableMemoSets * kTableMemoWays;

@@ -473,8 +473,7 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
 
             const bool regEpochChanged = (tm.registryBufferEpoch != curRegistryEpoch);
             if (regEpochChanged && tm.hasUnresolvedOverflow != 0u) {
-                tm.hasResolvedPlan = 0u;
-                tm.eventProtectedSpanMask = 0u;
+                tm.Invalidate();
                 break;
             }
 
@@ -510,8 +509,7 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
                 for (uint8_t si = 0u; si < tm.planSpanCount; ++si) {
                     planBufferStates[si].reset();
                 }
-                tm.hasResolvedPlan = 0u;
-                tm.eventProtectedSpanMask = 0u;
+                tm.Invalidate();
                 break;
             }
 
@@ -545,8 +543,7 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
                     for (uint8_t si = 0u; si < tm.planSpanCount; ++si) {
                         planBufferStates[si].reset();
                     }
-                    tm.hasResolvedPlan = 0u;
-                    tm.eventProtectedSpanMask = 0u;
+                    tm.Invalidate();
                     break;
                 }
                 if (!isVersionUnchanged()) {
@@ -691,7 +688,7 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
                 }
                 break;
             }
-            planSpanPages = tm.spanPages;
+            std::copy(tm.spanPages.begin(), tm.spanPages.end(), planSpanPages.begin());
             cleanSkipMask = candidateMask;
             skippedStreamingMask = (tm.streamingSpanMask & cleanSkipMask);
             skippedRoGuardMask = (tm.roGuardSpanMask & cleanSkipMask);
@@ -1122,6 +1119,21 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
                 : 0ull;
             auto& dst = tableMemoStore->entries[base + targetWay];
             if (!hitLayer1Plan) {
+                // Prepare variable-sized storage before publishing the entry.
+                // A failed cache allocation cannot fail the actual refresh.
+                dst.Invalidate();
+                try {
+                    dst.planSpans.assign(tls.tableSpans.begin(), tls.tableSpans.end());
+                    dst.planLifetimes.assign(pendingPlanLifetimes.begin(),
+                        pendingPlanLifetimes.begin() + pendingPlanLifetimeCount);
+                    dst.unresolvedRes.assign(pendingUnresolvedRes.begin(),
+                        pendingUnresolvedRes.begin() + pendingUnresolvedResCount);
+                    dst.spanPages.resize(mergedSpanCount);
+                    dst.planBufferStates.resize(mergedSpanCount);
+                } catch (...) {
+                    dst.Invalidate();
+                    return syncedCount;
+                }
                 dst.resetEpoch = curEpoch;
                 dst.bridgeGeneration = bridgeGeneration;
                 dst.srvTokenCount = srvTokenCount;
@@ -1132,35 +1144,12 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
                 dst.planLifetimeCount = pendingPlanLifetimeCount;
                 dst.unresolvedResCount = pendingUnresolvedResCount;
                 dst.hasUnresolvedOverflow = pendingUnresolvedOverflow ? uint8_t{1u} : uint8_t{0u};
-                for (size_t i = 0u; i < mergedSpanCount; ++i) {
-                    dst.planSpans[i] = tls.tableSpans[i];
-                }
-                for (uint8_t li = 0u; li < pendingPlanLifetimeCount; ++li) {
-                    dst.planLifetimes[li] = std::move(pendingPlanLifetimes[li]);
-                }
-                for (size_t li = pendingPlanLifetimeCount;
-                     li < ThreadLocalScratch::TableMemoEntry::kMaxPlanLifetimes; ++li) {
-                    dst.planLifetimes[li].reset();
-                }
-                for (uint8_t ui = 0u; ui < pendingUnresolvedResCount; ++ui) {
-                    dst.unresolvedRes[ui] = pendingUnresolvedRes[ui];
-                }
-                for (size_t ui = pendingUnresolvedResCount;
-                     ui < ThreadLocalScratch::TableMemoEntry::kMaxUnresolvedRes; ++ui) {
-                    dst.unresolvedRes[ui] = nullptr;
-                }
             }
             dst.registryBufferEpoch = curRegistryEpoch;
             for (size_t i = 0u; i < mergedSpanCount; ++i) {
                 dst.spanPages[i] = planSpanPages[i];
                 dst.planBufferStates[i] = planBufferStates[i];
             }
-            for (size_t i = mergedSpanCount;
-                 i < ThreadLocalScratch::TableMemoEntry::kMaxInlinePlanSpans; ++i) {
-                dst.planBufferStates[i].reset();
-            }
-            dst.listKey = ctx.listKey;
-            dst.listGeneration = ctx.listGeneration;
             dst.wwStripeEpochSum = tableWwSum;
             dst.wwJournal = wwJournal;
             dst.xmemMapGen = storedXmemGen;
@@ -1179,8 +1168,7 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
         } else if (hitLayer1Plan && matchedPlanWay < ThreadLocalScratch::kTableMemoWays) {
             auto& dst = tableMemoStore->entries[
                 tableMemoSet * ThreadLocalScratch::kTableMemoWays + matchedPlanWay];
-            dst.hasResolvedPlan = 0u;
-            dst.eventProtectedSpanMask = 0u;
+            dst.Invalidate();
         }
     }
 
