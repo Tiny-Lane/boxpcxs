@@ -1537,6 +1537,7 @@ public:
     }
 
     CpuMirrorStats GetCpuMirrorStats() const noexcept;
+    size_t CpuMirrorRecordSlotCapacity() const noexcept;
     struct DescriptorPoolTelemetry {
         UINT64 heapId = 0ull;
         UINT baseSlot = 0u;
@@ -2488,6 +2489,7 @@ private:
         std::shared_ptr<const MirrorViewRecord> Lookup(uint32_t recordId, uint32_t expectedGen) const noexcept;
 
         bool IsRecordLive(uint32_t recordId, uint32_t expectedGen) const noexcept;
+        size_t SlotCapacity() const noexcept;
 
         bool ForgetResource(ID3D12Resource* resource,
                             bool allowComDeref = true,
@@ -2546,18 +2548,31 @@ private:
             }
         }
 
+        static constexpr uint32_t kNoFreeSlot = UINT32_MAX;
+
+        struct Slot {
+            std::shared_ptr<const MirrorViewRecord> record;
+            MirrorViewKey key{};
+            uint32_t generation = 0u;
+            uint32_t nextFree = kNoFreeSlot;
+        };
+
         struct Shard {
             mutable descriptor_bridge_detail::SrwLock lock;
             std::atomic<uint32_t> liveCount{0u};
-            std::vector<std::shared_ptr<const MirrorViewRecord>> slots;
-            std::vector<uint32_t> slotGenerations;
-            std::vector<MirrorViewKey> slotKeys;
+            // IDs are indices, not addresses. Allocate only as records are
+            // issued, and keep generation history for recycled IDs.
+            std::vector<Slot> slots;
             std::unordered_map<MirrorViewKey, uint32_t, MirrorViewKeyHash> dedupMap;
             std::unordered_map<const ID3D12Resource*, SmallSlotSet> resourceIndex;
             std::unordered_map<const ScarlettResourceLazyHandle*, SmallSlotSet> lazyIndex;
-            std::vector<uint32_t> freeList;
-            uint32_t nextAllocCursor = 0u;
+            uint32_t freeHead = kNoFreeSlot;
             uint32_t evictCursor = 0u;
+
+            void ReleaseSlot(uint32_t index) noexcept {
+                slots[index].nextFree = freeHead;
+                freeHead = index;
+            }
         };
 
         static void AddRecordToIndicesLocked(Shard& shard, const MirrorViewRecord& rec, uint32_t localSlot);

@@ -1111,6 +1111,86 @@ static int TestUmaSpanCoalescing()
     return failed ? 1 : 0;
 }
 
+static int TestSparseMirrorRecordSlots()
+{
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    using Microsoft::WRL::ComPtr;
+    const HMODULE dll = LoadLibraryW(L"d3d12.dll");
+    const auto create = dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(dll, "D3D12CreateDevice")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) return 2;
+    const UINT inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (inc != sizeof(Bridge::CpuMirrorToken)) return 2;
+    constexpr UINT count = 2048u;
+    std::vector<Bridge::CpuMirrorToken> tokens(count);
+    const auto base = reinterpret_cast<UINT64>(tokens.data());
+    Bridge bridge(device.Get());
+    bridge.SetCpuCopyMirrorEnabled(true);
+    Bridge::HeapOptions opts{};
+    opts.xboxCpu = {base, inc};
+    opts.xboxGpu = {base, inc};
+    opts.mirrorXboxCpu = true;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, count,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> heap;
+    if (FAILED(bridge.CreateHeap(hd, opts, heap)) || !heap) return 2;
+    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = 65536ull;
+    rd.Height = 1u;
+    rd.DepthOrArraySize = 1u;
+    rd.MipLevels = 1u;
+    rd.SampleDesc.Count = 1u;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> buffer;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&buffer)))) return 2;
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = DXGI_FORMAT_R32_UINT;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Buffer.NumElements = 4u;
+    auto populate = [&]() {
+        for (UINT i = 0; i < count; ++i) {
+            srv.Buffer.FirstElement = i * 4u;
+            if (FAILED(bridge.CreateShaderResourceView(buffer.Get(), &srv,
+                {static_cast<SIZE_T>(base + UINT64{i} * inc)}))) return false;
+        }
+        return true;
+    };
+    auto check = [&](const auto& values, bool live) {
+        for (UINT i = 0; i < count; ++i) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC actual{};
+            ComPtr<ID3D12Resource> found;
+            bridge.InspectCpuMirrorSrv(values[i], actual, found);
+            if (live ? (found.Get() != buffer.Get() || actual.Buffer.FirstElement != i * 4u ||
+                actual.Buffer.NumElements != 4u) : static_cast<bool>(found)) return false;
+        }
+        return true;
+    };
+    if (!populate() || !check(tokens, true)) {
+        std::puts("FAIL: sparse mirror growth/readback");
+        return 1;
+    }
+    const auto old = tokens;
+    const size_t capacity = bridge.CpuMirrorRecordSlotCapacity();
+    if (capacity < count || capacity > count * 3u) {
+        std::printf("FAIL: sparse mirror capacity=%zu for %u records\n", capacity, count);
+        return 1;
+    }
+    bridge.ForgetMirroredResource(buffer.Get(), true, false);
+    if (!check(old, false) || !populate() || !check(tokens, true) || !check(old, false) ||
+        bridge.CpuMirrorRecordSlotCapacity() != capacity) {
+        std::puts("FAIL: sparse mirror slot retirement/reuse or stale generation");
+        return 1;
+    }
+    std::printf("PASS: sparse mirror records=%u capacity=%zu; recycled IDs reject stale tokens\n", count, capacity);
+    return 0;
+}
+
 static int TestGfxSharedTableScan()
 {
     using namespace pc_compat;
@@ -3802,6 +3882,8 @@ int main(int argc, char** argv)
     if (argc == 2 && std::strcmp(argv[1], "--arena-retirement") == 0)
         return TestNativeSlotSubmissionRetirement(true);
     if (argc == 2 && std::strcmp(argv[1], "--physical-srv") == 0) return TestPhysicalSrvBacking();
+    if (argc == 2 && std::strcmp(argv[1], "--sparse-mirror") == 0) return TestSparseMirrorRecordSlots();
+    if (const int sparse = TestSparseMirrorRecordSlots(); sparse != 0) return sparse;
     if (const int physical = TestPhysicalSrvBacking(); physical != 0) return physical;
     if (const int window = TestWindowedSrvBacking(); window != 0) return window;
     if (argc == 2 && std::strcmp(argv[1], "--windowed-srv") == 0) return 0;

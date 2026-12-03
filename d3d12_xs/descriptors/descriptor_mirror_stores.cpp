@@ -351,13 +351,14 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
     const uint32_t shardIdx = static_cast<uint32_t>(hash & (kShardCount - 1u));
     Shard& shard = shards_[shardIdx];
     std::shared_ptr<const MirrorViewRecord> evicted;
+    std::shared_ptr<MirrorViewRecord> rec;
     {
         std::unique_lock lock(shard.lock);
         const auto it = shard.dedupMap.find(key);
         if (it != shard.dedupMap.end()) {
             const uint32_t localSlot = it->second;
-            if (localSlot < shard.slots.size() && shard.slots[localSlot]) {
-                const auto& existing = shard.slots[localSlot];
+            if (localSlot < shard.slots.size() && shard.slots[localSlot].record) {
+                const auto& existing = shard.slots[localSlot].record;
                 out.recordId = EncodeRecordId(shardIdx, localSlot);
                 out.generation = existing->generation;
                 out.contentHash = existing->contentHash;
@@ -366,35 +367,39 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
             }
             shard.dedupMap.erase(it);
         }
+        uint32_t localSlot = kNoFreeSlot;
         try {
-            if (shard.slots.empty()) {
-                shard.slots.resize(kShardCapacity);
-                shard.slotGenerations.resize(kShardCapacity, 0u);
-                shard.slotKeys.resize(kShardCapacity);
-            }
-            uint32_t localSlot = 0u;
-            if (!shard.freeList.empty()) {
-                localSlot = shard.freeList.back();
-                shard.freeList.pop_back();
-            } else if (shard.nextAllocCursor < kShardCapacity) {
-                localSlot = shard.nextAllocCursor++;
+            if (shard.freeHead != kNoFreeSlot) {
+                localSlot = shard.freeHead;
+                shard.freeHead = shard.slots[localSlot].nextFree;
+                shard.slots[localSlot].nextFree = kNoFreeSlot;
+            } else if (shard.slots.size() < kShardCapacity) {
+                if (shard.slots.size() == shard.slots.capacity()) {
+                    const size_t nextCapacity = (std::min)(size_t{kShardCapacity},
+                        (std::max)(size_t{16u}, shard.slots.size() * 2u));
+                    shard.slots.reserve(nextCapacity);
+                }
+                shard.slots.emplace_back();
+                localSlot = static_cast<uint32_t>(shard.slots.size() - 1u);
             } else {
                 localSlot = shard.evictCursor;
                 shard.evictCursor = (shard.evictCursor + 1u) % kShardCapacity;
-                if (shard.slots[localSlot]) {
-                    RemoveRecordFromIndicesLocked(shard, *shard.slots[localSlot], localSlot);
-                    shard.dedupMap.erase(shard.slotKeys[localSlot]);
-                    evicted = std::move(shard.slots[localSlot]);
+                auto& victim = shard.slots[localSlot];
+                if (victim.record) {
+                    RemoveRecordFromIndicesLocked(shard, *victim.record, localSlot);
+                    shard.dedupMap.erase(victim.key);
+                    evicted = std::move(victim.record);
                     evictionEpoch.fetch_add(1ull, std::memory_order_release);
-                    shard.slotKeys[localSlot] = {};
+                    victim.key = {};
                     shard.liveCount.fetch_sub(1u, std::memory_order_release);
                 }
             }
-            uint32_t gen = (shard.slotGenerations[localSlot] + 1u) & 0x0FFFFFFFu;
+            auto& slot = shard.slots[localSlot];
+            uint32_t gen = (slot.generation + 1u) & 0x0FFFFFFFu;
             if (gen == 0u) {
                 gen = 1u;
             }
-            auto rec = std::make_shared<MirrorViewRecord>();
+            rec = std::make_shared<MirrorViewRecord>();
             rec->resource = resource;
             rec->counter = counter;
             rec->lazyHandle = lazyHandle;
@@ -425,9 +430,9 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
                 shard.dedupMap.erase(key);
                 throw;
             }
-            shard.slotGenerations[localSlot] = gen;
-            shard.slotKeys[localSlot] = key;
-            shard.slots[localSlot] = std::move(rec);
+            slot.generation = gen;
+            slot.key = key;
+            slot.record = std::move(rec);
             shard.liveCount.fetch_add(1u, std::memory_order_release);
 
             out.recordId = EncodeRecordId(shardIdx, localSlot);
@@ -436,9 +441,13 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
             out.ok = true;
             out.evicted = (evicted != nullptr);
         } catch (const std::bad_alloc&) {
+            if (localSlot != kNoFreeSlot) {
+                shard.ReleaseSlot(localSlot);
+            }
             out = {};
         }
     }
+    rec.reset();
     evicted.reset();
     return out;
 }
@@ -459,7 +468,7 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Lookup(uint32_t recordId, u
     if (localSlot >= shard.slots.size()) {
         return nullptr;
     }
-    const auto& rec = shard.slots[localSlot];
+    const auto& rec = shard.slots[localSlot].record;
     if (!rec || rec->generation != expectedGen) {
         return nullptr;
     }
@@ -483,8 +492,24 @@ bool ScarlettDescriptorBridge::CpuMirrorRecordStore::IsRecordLive(
     if (localSlot >= shard.slots.size()) {
         return false;
     }
-    const auto& rec = shard.slots[localSlot];
+    const auto& rec = shard.slots[localSlot].record;
     return rec && rec->generation == expectedGen;
+}
+
+size_t ScarlettDescriptorBridge::CpuMirrorRecordStore::SlotCapacity() const noexcept
+{
+    size_t capacity = 0u;
+    for (const auto& shard : shards_) {
+        std::shared_lock lock(shard.lock);
+        capacity += shard.slots.capacity();
+    }
+    return capacity;
+}
+
+size_t ScarlettDescriptorBridge::CpuMirrorRecordSlotCapacity() const noexcept
+{
+    const auto* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
+    return store ? store->SlotCapacity() : 0u;
 }
 
 bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ForgetResource(
@@ -556,7 +581,7 @@ bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ForgetResource(
                 bool madeProgress = false;
                 for (size_t i = 0u; i < matchedCount; ++i) {
                     const uint32_t slot = matchedSlots[i];
-                    if (slot >= shard.slots.size() || !shard.slots[slot]) {
+                    if (slot >= shard.slots.size() || !shard.slots[slot].record) {
                         RemoveKeySlotLocked(shard.resourceIndex, resource, slot);
                         if (unwrapped && unwrapped != resource) {
                             RemoveKeySlotLocked(shard.resourceIndex, unwrapped, slot);
@@ -567,24 +592,22 @@ bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ForgetResource(
                         madeProgress = true;
                         continue;
                     }
-                    const auto& rec = shard.slots[slot];
+                    auto& entry = shard.slots[slot];
+                    const auto& rec = entry.record;
                     if (rec->referencedByPendingRaw.load(std::memory_order_acquire)) {
                         removedPendingRaw = true;
                     }
                     RemoveRecordFromIndicesLocked(shard, *rec, slot);
-                    shard.dedupMap.erase(shard.slotKeys[slot]);
-                    dropped[droppedCount++] = std::move(shard.slots[slot]);
-                    shard.slotKeys[slot] = {};
-                    uint32_t gen = (shard.slotGenerations[slot] + 1u) & 0x0FFFFFFFu;
+                    shard.dedupMap.erase(entry.key);
+                    dropped[droppedCount++] = std::move(entry.record);
+                    entry.key = {};
+                    uint32_t gen = (entry.generation + 1u) & 0x0FFFFFFFu;
                     if (gen == 0u) {
                         gen = 1u;
                     }
-                    shard.slotGenerations[slot] = gen;
+                    entry.generation = gen;
                     shard.liveCount.fetch_sub(1u, std::memory_order_release);
-                    try {
-                        shard.freeList.push_back(slot);
-                    } catch (const std::bad_alloc&) {
-                    }
+                    shard.ReleaseSlot(slot);
                     madeProgress = true;
                 }
                 if (!madeProgress) {
