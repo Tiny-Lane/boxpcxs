@@ -145,8 +145,6 @@ private:
     void*              memoryBuffer_      = nullptr;
     uint32_t           memoryBufferBytes_ = 0u;
     uint32_t           maxStreams_        = 0u;
-    uint32_t           queueDepth_        = 0u;
-    uint32_t           flags_             = 0u;
     XDspStreamId       nextStreamId_      = 1u;
 
     uint32_t activeStreamCount_      = 0u;

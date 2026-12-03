@@ -74,6 +74,11 @@ bool TestValidationAndInvalidHandles(const ChadApi& api)
     // aggregateImpulseResponseInSeconds == 0 is valid (used for non-convolution FFT sessions).
     HANDLE fftSession = nullptr;
     CHECK(api.connect(mem.data(), static_cast<UINT32>(mem.size()), 0u, 8u, 2u, &fftSession) == S_OK && fftSession != nullptr);
+    const XDspActivateConfig convolution{1u, 0u, 1024u, 1u, 0u, nullptr};
+    XDspStreamStatus* rejectedStatus = nullptr;
+    HANDLE rejectedStream = nullptr;
+    CHECK(api.activate(fftSession, &convolution, &rejectedStatus, &rejectedStream) == E_INVALIDARG);
+    CHECK(rejectedStatus == nullptr && rejectedStream == nullptr);
     CHECK(api.disconnect(fftSession) == S_OK);
 
     XDspActivateConfig cfg{1u, 0u, 0x400u, 1u, 0u, nullptr};
@@ -103,10 +108,10 @@ bool TestValidationAndInvalidHandles(const ChadApi& api)
 bool TestScarlettLifecycleAndCompletion(const ChadApi& api)
 {
     // Standard Scarlett startup sequence:
-    // XDspConnectWithMaximumStreamLimit(mem(0x60000), 0x60000, 30, 0x80, 1, &session)
+    // Stereo stream requires a stereo-capable session.
     std::vector<uint8_t> mem(0x60000u, 0xAAu);
     HANDLE session = nullptr;
-    CHECK(api.connect(mem.data(), static_cast<UINT32>(mem.size()), 30u, 0x80u, 1u, &session) == S_OK);
+    CHECK(api.connect(mem.data(), static_cast<UINT32>(mem.size()), 30u, 0x80u, 2u, &session) == S_OK);
     CHECK(session != nullptr);
 
     // XDspActivate(session, &cfg, &statusBlock, &streamHandle)
@@ -180,6 +185,12 @@ bool TestStreamLimitAndConcurrency(const ChadApi& api)
     CHECK(api.connect(mem.data(), static_cast<UINT32>(mem.size()), 30u, 4u, 1u, &session) == S_OK);
 
     XDspActivateConfig cfg{1u, 0u, 0x400u, 1u, 0u, nullptr};
+    XDspActivateConfig stereo = cfg;
+    stereo.channels = 2u;
+    XDspStreamStatus* rejectedStatus = nullptr;
+    HANDLE rejectedStream = nullptr;
+    CHECK(api.activate(session, &stereo, &rejectedStatus, &rejectedStream) == E_INVALIDARG);
+    CHECK(rejectedStatus == nullptr && rejectedStream == nullptr);
     HANDLE streams[4]{};
     XDspStreamStatus* statuses[4]{};
     for (int i = 0; i < 4; ++i) {
@@ -214,11 +225,12 @@ bool TestStreamLimitAndConcurrency(const ChadApi& api)
     }
     CHECK(ok.load());
 
-    // Disconnect frees active streams cleanly.
-    CHECK(api.disconnect(session) == S_OK);
+    // A failed disconnect preserves every stream handle.
+    CHECK(api.disconnect(session) == XDSP_E_NOT_ALL_HANDLES_DEACTIVATED);
     for (HANDLE s : streams) {
-        CHECK(api.deactivate(s) == E_HANDLE);
+        CHECK(api.deactivate(s) == S_OK);
     }
+    CHECK(api.disconnect(session) == S_OK);
 
     std::puts("PASS: maxStreams enforcement and multi-threaded XDspSubmitCommand verified");
     return true;
@@ -285,6 +297,8 @@ bool TestRealDspGainAndMemoryBounds(const ChadApi& api)
     CHECK(api.deactivate(stream) == S_OK);
     CHECK(status->lastSubmittedCommandSequence == 3u && status->lastProcessedCommandSequence == 3u &&
           status->result == S_OK);
+    CHECK(api.disconnect(session) == XDSP_E_NOT_ALL_HANDLES_DEACTIVATED);
+    CHECK(api.deactivate(unknown) == S_OK);
     CHECK(api.disconnect(session) == S_OK);
     CHECK(api.submit(unknown, &desc, &id) == E_HANDLE);
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
@@ -355,6 +369,7 @@ bool TestRealDspConvolution(const ChadApi& api)
     CHECK(output == expectedFirst && id == 1u &&
           wetOnlyStatus->lastSubmittedCommandSequence == id && wetOnlyStatus->lastProcessedCommandSequence == id);
 
+    CHECK(api.deactivate(wetOnlyStream) == S_OK);
     CHECK(api.disconnect(session) == S_OK);
     std::puts("PASS: real-DSP pure-wet direct convolution (zero dry leak), cross-block tail, failed-write retry and stream reuse");
     return true;
@@ -385,6 +400,7 @@ bool TestRealDspFftIr(const ChadApi& api)
     CHECK(std::fabs(output[0] - 0.75f) < 1e-5f);
     CHECK(std::fabs(output[1]) < 1e-5f && std::fabs(output[2]) < 1e-5f && std::fabs(output[3]) < 1e-5f);
 
+    CHECK(api.deactivate(stream) == S_OK);
     config.irSamples = 1024u; // Unverified mode-2 layout follows the legacy path.
     config.irDataPtr = reinterpret_cast<const void*>(1u);
     CHECK(api.activate(session, &config, &status, &stream) == S_OK);
@@ -392,6 +408,7 @@ bool TestRealDspFftIr(const ChadApi& api)
     const std::array<float, 4> silence{};
     CHECK(output == silence && id == 1u &&
           status->lastSubmittedCommandSequence == id && status->lastProcessedCommandSequence == id);
+    CHECK(api.deactivate(stream) == S_OK);
     CHECK(api.disconnect(session) == S_OK);
     std::puts("PASS: real-DSP 2048-float FFT-IR partition and fallback for unverified mode-2 layout");
     return true;
@@ -432,6 +449,7 @@ bool TestDefaultOnRealDspAndDisableToggle(const ChadApi& api)
     const std::array<float, 4> zeroed{};
     CHECK(out == zeroed && cmdId == 1u &&
           status->lastSubmittedCommandSequence == 1u && status->lastProcessedCommandSequence == 1u);
+    CHECK(api.deactivate(stream) == S_OK);
     CHECK(api.disconnect(session) == S_OK);
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
     std::puts("PASS: default-ON real DSP and PC_COMPAT_AUDIO_REAL_DSP=0 legacy fallback verified");

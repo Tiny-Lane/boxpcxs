@@ -381,7 +381,7 @@ AudioStatus ChadXdspBackend::Connect(
     uint32_t memoryBufferBytes,
     uint32_t maxStreams,
     uint32_t queueDepth,
-    uint32_t flags)
+    uint32_t /*flags*/)
 {
     if (maxStreams == 0u || maxStreams > kXDspMaxStreamLimit) {
         return AudioStatus::InvalidArg;
@@ -400,8 +400,6 @@ AudioStatus ChadXdspBackend::Connect(
     memoryBuffer_ = memoryBuffer;
     memoryBufferBytes_ = memoryBufferBytes;
     maxStreams_ = maxStreams;
-    queueDepth_ = queueDepth;
-    flags_ = flags;
     activeStreamCount_ = 0u;
     peakActiveStreamCount_ = 0u;
     totalCommandsSubmitted_ = 0u;

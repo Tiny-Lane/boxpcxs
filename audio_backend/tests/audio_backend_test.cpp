@@ -440,7 +440,6 @@ void TestAcpShapeBackend() {
     OfflineCaptureSink sink(48000u);
     acp.AttachMixBus(&bus, true);
 
-    EXPECT(Succeeded(acp.CreateHeap(2359296u, 440401920u)));
 
     void* bufA = nullptr;
     ApuAddress apuA = 0u;

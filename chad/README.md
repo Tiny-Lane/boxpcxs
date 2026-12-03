@@ -8,9 +8,12 @@ exports `XDspActivate`, `XDspConnectWithMaximumStreamLimit`, `XDspDeactivate`,
 
 `XDspConnectWithMaximumStreamLimit` returns an opaque session handle and
 retains the caller's memory range for bounds checks. `XDspActivate` enforces
-the session's stream limit and returns a stream handle and a 16-byte status
-block. `XDspDeactivate` invalidates the stream handle and sets its state to
-inactive. The caller may read that status block until session disconnect.
+the session's stream and channel limits and returns a stream handle and a
+16-byte status block. Convolution requires a nonzero aggregate IR budget.
+`XDspDeactivate` invalidates the stream handle and releases its DSP resources.
+The caller may read that status block until session disconnect.
+`XDspDisconnect` rejects sessions with active streams without invalidating
+their handles.
 
 The default submit path clears the output within the existing 64 KiB cap
 and the remaining bytes of the session range when the destination starts
@@ -32,7 +35,7 @@ semantics remain unverified.
 | Mode 0, 1-2048 float IR taps | Direct convolution scaled by `param0`, plus dry input scaled by `param1`. |
 | Mode 2, one 2048-float FFT-IR partition | Decoded convolution with the same wet and dry gains. |
 
-CPU DSP requires stream type 1, 1-8192 frames, 1-8 channels, a full block of
+CPU DSP requires stream type 1, 1-8192 frames, 1-2 channels, a full block of
 at most 64 KiB, both audio pointers, and zero command flags. The DLL copies
 the IR at activation. It stages input and output for each synchronous submit,
 which supports aliased buffers. The caller must provide valid buffers for

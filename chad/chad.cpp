@@ -141,11 +141,13 @@ struct XDspStream {
 };
 
 struct XDspSession {
-    XDspSession(void* mem, UINT32 memBytes, UINT32 maxStr,
+    XDspSession(void* mem, UINT32 memBytes, UINT32 maxStr, UINT32 maxChannels, UINT32 aggregateIrSeconds,
                 bool enableDsp, bool tapOffload, const audio::PcCompatAudioSharedHostV1* host) noexcept
         : memoryBuffer(mem),
           memoryBufferBytes(memBytes),
           maximumStreamCount(maxStr),
+          maximumChannelCount(maxChannels),
+          aggregateImpulseResponseInSeconds(aggregateIrSeconds),
           softwareDsp(enableDsp),
           tapOffloadToMixBus(tapOffload),
           sharedHost(host)
@@ -155,9 +157,11 @@ struct XDspSession {
     void* const memoryBuffer;
     const UINT32 memoryBufferBytes;
     const UINT32 maximumStreamCount;
+    const UINT32 maximumChannelCount;
+    const UINT32 aggregateImpulseResponseInSeconds;
     const bool softwareDsp;
     const bool tapOffloadToMixBus;
-    const audio::PcCompatAudioSharedHostV1* sharedHost = nullptr;
+    std::atomic<const audio::PcCompatAudioSharedHostV1*> sharedHost{nullptr};
     std::atomic<bool> connected{true};
     UINT32 activeStreamCount = 0u;
     std::atomic<UINT32> activeStreamCountAtomic{0u};
@@ -315,7 +319,8 @@ public:
         }
 
         auto session = std::make_shared<XDspSession>(
-            baseBuffer, baseBufferLength, maximumStreamCount,
+            baseBuffer, baseBufferLength, maximumStreamCount, maximumChannelCount,
+            aggregateImpulseResponseInSeconds,
             SoftwareDspEnabled(), audio::OffloadTapToMixBusEnabledFromEnv(),
             audio::ResolveProcessSharedAudioHost());
 
@@ -355,36 +360,26 @@ public:
 
         std::shared_ptr<XDspSession> session;
         {
-            std::unique_lock<std::shared_mutex> lock(mutex_);
+            std::shared_lock<std::shared_mutex> lock(mutex_);
             const auto it = sessions_.find(key);
             if (it == sessions_.end()) {
                 return E_HANDLE;
             }
-            session = std::move(it->second);
-            sessions_.erase(it);
+            session = it->second;
         }
 
+        // Match Activate's session -> registry lock order. A rejected disconnect
+        // must leave all handles and resources intact for the caller to deactivate.
         std::lock_guard<std::mutex> slock(session->mutex);
+        if (!session->connected) {
+            return E_HANDLE;
+        }
+        if (session->activeStreamCount != 0u) {
+            return XDSP_E_NOT_ALL_HANDLES_DEACTIVATED;
+        }
         session->connected = false;
-        session->activeStreamCount = 0u;
-        session->activeStreamCountAtomic.store(0u, std::memory_order_relaxed);
-        const auto* sharedHost = session->sharedHost ? session->sharedHost : audio::ResolveProcessSharedAudioHost();
-        for (const auto& stream : session->ownedStreams) {
-            std::lock_guard<std::mutex> stlock(stream->mutex);
-            stream->active = false;
-            if (stream->tapStream != audio::kInvalidPcmStreamHandle && sharedHost && sharedHost->DestroyPcmStream) {
-                (void)sharedHost->DestroyPcmStream(stream->tapStream);
-                stream->tapStream = audio::kInvalidPcmStreamHandle;
-            }
-            stream->dsp.reset();
-        }
-        if (sharedHost && sharedHost->ReportSubsystemActivity) {
-            sharedHost->ReportSubsystemActivity(audio::PcCompatAudioSubsysChad, 0u, 0u, 0u);
-        }
         std::unique_lock<std::shared_mutex> lock(mutex_);
-        for (const auto& stream : session->ownedStreams) {
-            streams_.erase(stream->handleKey);
-        }
+        sessions_.erase(key);
         return S_OK;
     }
 
@@ -435,15 +430,23 @@ public:
         stream->blockSamples = (cfg.blockSize > 0u && cfg.blockSize <= kMaxBlockSamples)
             ? cfg.blockSize
             : XDSP_DEFAULT_BLOCK_SAMPLES;
-        stream->channels = (cfg.channels > 0u && cfg.channels <= audio::kMaxMixChannels) ? cfg.channels : 1u;
+        stream->channels = cfg.channels;
 
         // Publish the handle and status together with session ownership before disconnect can run.
         std::lock_guard<std::mutex> slock(session->mutex);
         if (!session->connected) {
             return E_HANDLE;
         }
-        // Refresh cached shared host on Activate in case AcpHal.dll was loaded after Connect.
-        session->sharedHost = audio::ResolveProcessSharedAudioHost();
+        if (cfg.channels == 0u || cfg.channels > session->maximumChannelCount) {
+            return E_INVALIDARG;
+        }
+        if (cfg.streamType == 1u && session->aggregateImpulseResponseInSeconds == 0u) {
+            return E_INVALIDARG;
+        }
+        // Refresh the cached host if AcpHal.dll was loaded after Connect.
+        if (const auto* host = audio::ResolveProcessSharedAudioHost()) {
+            session->sharedHost.store(host, std::memory_order_release);
+        }
         if (session->activeStreamCount >= session->maximumStreamCount) {
             return XDSP_E_STREAM_LIMIT_REACHED;
         }
@@ -512,8 +515,10 @@ public:
 
         bool wasActive = false;
         const auto session = stream->session.lock();
-        const audio::PcCompatAudioSharedHostV1* sharedHost =
-            (session && session->sharedHost) ? session->sharedHost : audio::ResolveProcessSharedAudioHost();
+        const auto* sharedHost = session ? session->sharedHost.load(std::memory_order_acquire) : nullptr;
+        if (!sharedHost) {
+            sharedHost = audio::ResolveProcessSharedAudioHost();
+        }
         {
             std::lock_guard<std::mutex> stlock(stream->mutex);
             wasActive = stream->active;
@@ -767,7 +772,7 @@ HRESULT WINAPI XDspSubmitCommand(
                     return result;
                 }
                 usedDsp = true;
-                if (const auto* sharedHost = session->sharedHost) {
+                if (const auto* sharedHost = session->sharedHost.load(std::memory_order_acquire)) {
                     if (sharedHost->ReportSubsystemActivity) {
                         sharedHost->ReportSubsystemActivity(
                             audio::PcCompatAudioSubsysChad,
