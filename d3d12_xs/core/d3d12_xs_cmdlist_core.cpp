@@ -2096,19 +2096,27 @@ void STDMETHODCALLTYPE VTableEndEventX(ScarlettCommandList*)
 }
 
 template<UINT Slot>
-HRESULT STDMETHODCALLTYPE VTablePipelineSyncX(
-    ScarlettCommandList* self, UINT64 arg0, UINT64 arg1, UINT64 arg2, UINT64 arg3)
+void STDMETHODCALLTYPE VTablePipelineSyncX(
+    ScarlettCommandList* self, UINT syncFlags, UINT controlFlags,
+    D3D12_GPU_VIRTUAL_ADDRESS baseAddress, SIZE_T sizeBytes)
 {
-    (void)arg3;
-    if (!self) {
-        return E_POINTER;
-    }
-    if (FAILED(self->recordingStatus)) {
-        return self->recordingStatus;
+    if (!self || FAILED(self->recordingStatus)) {
+        return;
     }
     if (self->closed) {
-        self->RecordFailure("PipelineSyncX", Slot, _ReturnAddress(), DXGI_ERROR_INVALID_CALL, arg0, arg1, arg2);
-        return DXGI_ERROR_INVALID_CALL;
+        self->RecordFailure("PipelineSyncX", Slot, _ReturnAddress(), DXGI_ERROR_INVALID_CALL,
+                            syncFlags, controlFlags, baseAddress);
+        return;
+    }
+    // Empty requests need no GPU barrier. Preserve the existing conservative
+    // global barrier for nonempty requests pending a resource/phase oracle.
+    if (syncFlags == 0u && controlFlags == 0u) {
+        return;
+    }
+    static std::atomic<uint64_t> syncTrace{0};
+    if (pc_compat::ShouldSampleHotTrace(syncTrace, false)) {
+        pc_compat::Trace("[pc_compat] PipelineSyncX slot=0x%X flags=0x%X control=0x%X base=0x%llX size=%llu",
+                         Slot, syncFlags, controlFlags, baseAddress, static_cast<UINT64>(sizeBytes));
     }
     FlushPendingBarriersIfAny(self);
     self->NotifyIndirectClampBarrierOrWrite(nullptr);
@@ -2128,7 +2136,6 @@ HRESULT STDMETHODCALLTYPE VTablePipelineSyncX(
         }
     }
     cmdlist_telemetry::IncBarriers();
-    return S_OK;
 }
 
 // Thin vtable thunks for barrier flushing and dirty-flag tracking (keep full binary/header compatibility).
@@ -2201,26 +2208,36 @@ void STDMETHODCALLTYPE VTableSetGraphicsRoot32BitConstantsX(
     }
 }
 
+// One validation and staging path for all translated graphics root views.
+// The translated binder consumes these title addresses/handles at draw time.
+bool PrepareGraphicsRootView(ScarlettCommandList* self, UINT slot, UINT parameter,
+                             UINT64 value, void* caller)
+{
+    if (!self || FAILED(self->recordingStatus)) return false;
+    const HRESULT hr = self->closed ? DXGI_ERROR_INVALID_CALL
+        : parameter >= ScarlettCommandList::kTranslatedGraphicsRootSlots ? E_INVALIDARG
+        : pipeline_binding::detail::ValidateVtableRecording(self->stream);
+    if (FAILED(hr)) {
+        self->RecordFailure("SetGraphicsRootViewX", slot, caller, hr, parameter, value);
+        return false;
+    }
+    return true;
+}
+
 void STDMETHODCALLTYPE VTableSetGraphicsRootDescriptorTableX(
     ScarlettCommandList* self, UINT parameter, UINT64 titleHandle)
 {
-    ScarlettCommandList::SetGraphicsRootDescriptorTableX(self, parameter, titleHandle);
-    if (SUCCEEDED(self->recordingStatus) && !self->closed &&
-        parameter < self->translatedGraphicsTables.size()) {
-        self->InvalidateTranslatedGraphicsArgument(parameter);
-        self->translatedGraphicsTables[parameter] = {titleHandle != 0, titleHandle};
-    }
+    if (!PrepareGraphicsRootView(self, 0x120, parameter, titleHandle, _ReturnAddress())) return;
+    self->InvalidateTranslatedGraphicsArgument(parameter);
+    self->translatedGraphicsTables[parameter] = {titleHandle != 0, titleHandle};
 }
 
-void STDMETHODCALLTYPE VTableSetGraphicsRootSrvX(ScarlettCommandList* self, UINT parameter, UINT64 titleVA)
+template<UINT Slot, D3D12_ROOT_PARAMETER_TYPE Type>
+void STDMETHODCALLTYPE VTableSetGraphicsRootViewX(ScarlettCommandList* self, UINT parameter, UINT64 titleVA)
 {
-    ScarlettCommandList::SetGraphicsRootSrvX(self, parameter, titleVA);
-    if (SUCCEEDED(self->recordingStatus) && !self->closed &&
-        parameter < self->translatedGraphicsRootDescriptors.size()) {
-        self->InvalidateTranslatedGraphicsArgument(parameter);
-        self->translatedGraphicsRootDescriptors[parameter] =
-            {titleVA != 0, D3D12_ROOT_PARAMETER_TYPE_SRV, titleVA};
-    }
+    if (!PrepareGraphicsRootView(self, Slot, parameter, titleVA, _ReturnAddress())) return;
+    self->InvalidateTranslatedGraphicsArgument(parameter);
+    self->translatedGraphicsRootDescriptors[parameter] = {titleVA != 0, Type, titleVA};
 }
 
 void STDMETHODCALLTYPE VTableSetGraphicsRoot32BitConstantX(
@@ -2236,26 +2253,15 @@ void STDMETHODCALLTYPE VTableSetGraphicsRoot32BitConstantX(
     }
 }
 
-void STDMETHODCALLTYPE VTableSetGraphicsRootCbvX(ScarlettCommandList* self, UINT parameter, UINT64 titleVA)
+// The SDK returns a 64-bit result, not HRESULT or void. Unsupported driver
+// features invalidate this recording; do not fabricate a previous hint value.
+UINT64 STDMETHODCALLTYPE VTableDriverHintX(ScarlettCommandList* self, UINT64 feature, UINT64 value)
 {
-    if (SUCCEEDED(self->recordingStatus) && !self->closed &&
-        parameter < self->translatedGraphicsRootDescriptors.size()) {
-        self->InvalidateTranslatedGraphicsArgument(parameter);
-        self->translatedGraphicsRootDescriptors[parameter] =
-            {titleVA != 0, D3D12_ROOT_PARAMETER_TYPE_CBV, titleVA};
+    if (self && SUCCEEDED(self->recordingStatus)) {
+        self->RecordFailure("DriverHintX", 0x328, _ReturnAddress(),
+            self->closed ? DXGI_ERROR_INVALID_CALL : E_NOTIMPL, feature, value);
     }
-    ScarlettCommandList::MockOrRejectRecordingX<0x150, UINT, UINT64>(self, parameter, titleVA);
-}
-
-void STDMETHODCALLTYPE VTableSetGraphicsRootUavX(ScarlettCommandList* self, UINT parameter, UINT64 titleVA)
-{
-    if (SUCCEEDED(self->recordingStatus) && !self->closed &&
-        parameter < self->translatedGraphicsRootDescriptors.size()) {
-        self->InvalidateTranslatedGraphicsArgument(parameter);
-        self->translatedGraphicsRootDescriptors[parameter] =
-            {titleVA != 0, D3D12_ROOT_PARAMETER_TYPE_UAV, titleVA};
-    }
-    ScarlettCommandList::MockOrRejectRecordingX<0x170, UINT, UINT64>(self, parameter, titleVA);
+    return 0;
 }
 
 void STDMETHODCALLTYPE VTableDispatchMesh(
@@ -2504,11 +2510,44 @@ void STDMETHODCALLTYPE VTableExecuteBundle(ScarlettCommandList* self, ID3D12Grap
     self->desktop->ExecuteBundle(bundle);
 }
 
+// All unsupported GDKX recording entries preserve their verified x64
+// argument and result classes. Void and non-HRESULT methods propagate
+// failure through the recording status read by Close/submit.
+template<UINT Slot, class Result, class... Args>
+Result STDMETHODCALLTYPE RejectScarlettRecordingSlot(ScarlettCommandList* self, Args...)
+{
+    if (self) {
+        self->RecordFailure("UnsupportedGdkxRecording", Slot, _ReturnAddress(), E_NOTIMPL);
+    }
+    if constexpr (std::is_same_v<Result, HRESULT>) {
+        return E_NOTIMPL;
+    } else if constexpr (!std::is_void_v<Result>) {
+        return Result{};
+    }
+}
+
+template<UINT Slot>
+void STDMETHODCALLTYPE RejectDeprecatedRecordingSlot()
+{
+    // These two deprecated SDK entries have no self parameter.
+    pc_compat::Trace("[pc_compat] Unsupported deprecated GDKX list slot=0x%X", Slot);
+}
+
+UINT64 STDMETHODCALLTYPE VTableLegacyResourceBarrierX(
+    ScarlettCommandList* self, UINT count, const D3D12_RESOURCE_BARRIER* barriers)
+{
+    if (self) ScarlettCommandList::ResourceBarrierX(self, count, barriers);
+    // The translated legacy path records desktop synchronization itself.
+    // No deferred Xbox cache-action flags remain for the caller to execute.
+    // Recording errors are preserved in recordingStatus, not an action mask.
+    return 0;
+}
+
 auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bool standardView = false)
 {
-    // Cover through 0x600 so Scarlett ID3D12GraphicsCommandList7..10 / console extension slots
-    // (such as Enhanced Barriers at +0x490) never index past the vtable into adjacent static tables.
-    std::array<FARPROC, 0x600 / sizeof(FARPROC) + 1> table{};
+    // GDKX 261000 ends at GraphicsCommandList8 (0x4A8).
+    // Preserve all four wrapper views, but do not invent extension slots.
+    std::array<FARPROC, 0x4A8 / sizeof(FARPROC) + 1> table{};
     table[0] = std::bit_cast<FARPROC>(&ScarlettCommandList::QueryInterface);
     table[1] = std::bit_cast<FARPROC>(&ScarlettCommandList::AddRef);
     table[2] = std::bit_cast<FARPROC>(&ScarlettCommandList::Release);
@@ -2527,7 +2566,7 @@ auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bo
     table[0x80 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::CopyTextureRegionX);
     table[0x88 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::CopyResourceX);
     table[0x98 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::ResolveSubresourceX);
-    table[0xD0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::ResourceBarrierX);
+    table[0xD0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableLegacyResourceBarrierX);
     table[0x2A8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::CopyTextureRegionFlagsX);
     table[0x2B0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::CopyResourceFlagsX);
     if (computeBinding) {
@@ -2559,9 +2598,9 @@ auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bo
         table[0x120 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootDescriptorTableX);
         table[0x130 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRoot32BitConstantX);
         table[0x140 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRoot32BitConstantsX);
-        table[0x150 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootCbvX);
-        table[0x160 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootSrvX);
-        table[0x170 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootUavX);
+        table[0x150 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootViewX<0x150, D3D12_ROOT_PARAMETER_TYPE_CBV>);
+        table[0x160 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootViewX<0x160, D3D12_ROOT_PARAMETER_TYPE_SRV>);
+        table[0x170 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootViewX<0x170, D3D12_ROOT_PARAMETER_TYPE_UAV>);
         table[0x178 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetIndexBufferX);
         table[0x180 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetVertexBuffersX);
         table[0x190 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetRenderTargetsX);
@@ -2587,7 +2626,7 @@ auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bo
     table[0x248 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableWaitValue32X);
     table[0x250 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::WriteCompletionX);
     table[0x328 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(
-        &ScarlettCommandList::MockOrRejectRecordingX<0x328, UINT, UINT>);
+        &VTableDriverHintX);
     table[0x3F0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::SetShadingRateX);
     table[0x320 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableDispatchMeshX);
     table[0x408 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableDispatchMesh);
@@ -2634,7 +2673,21 @@ auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bo
         table[0x190 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetRenderTargetsX);
         forward.operator()<0x1E8, &List::ExecuteIndirect, draw>();
     }
-    FillNullVtableSlots<ScarlettCommandList>(table);
+    // Conditional slots receive a typed rejection only in views that do not
+    // implement them. The same manifest is checked against real SDK types.
+#define SCARLETT_LIST_FALLBACK(Slot, SdkTable, Name, ...) \
+    if (!table[Slot / sizeof(FARPROC)]) table[Slot / sizeof(FARPROC)] = \
+        std::bit_cast<FARPROC>(&RejectScarlettRecordingSlot<Slot, __VA_ARGS__>);
+#define SCARLETT_LIST_DEPRECATED(Slot, SdkTable, Name) \
+    if (!table[Slot / sizeof(FARPROC)]) table[Slot / sizeof(FARPROC)] = \
+        std::bit_cast<FARPROC>(&RejectDeprecatedRecordingSlot<Slot>);
+#include "../scarlett_list_fallback_slots.inl"
+#undef SCARLETT_LIST_DEPRECATED
+#undef SCARLETT_LIST_FALLBACK
+    // A missing manifest entry is a programming error, not an ABI fallback.
+    for (const auto entry : table) {
+        if (!entry) std::terminate();
+    }
     return table;
 }
 

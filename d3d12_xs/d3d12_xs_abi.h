@@ -146,12 +146,55 @@ struct D3D12XBOX_DXGI_FORMAT_INFO {
     D3D12_FORMAT_SUPPORT2 Support2;
 };
 
+namespace pc_compat {
+inline constexpr UINT kScarlettCommandQueueFlagPriorityMask = 0x0F000000u;
+
+// Xbox priorities are relative within a compute pipe. WDDM exposes only
+// NORMAL, HIGH and privileged GLOBAL_REALTIME; never map a title priority
+// or physical pipe number to GLOBAL_REALTIME.
+constexpr HRESULT MapScarlettQueuePriority(UINT flags, INT requested, INT& nativePriority) noexcept
+{
+    const UINT encoded = (flags & kScarlettCommandQueueFlagPriorityMask) >> 24u;
+    if (encoded == 0u) {
+        nativePriority = requested;
+        return S_OK;
+    }
+    INT mapped;
+    switch (encoded) {
+    case 0x8u: case 0xAu: case 0xDu:
+        mapped = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+        break;
+    case 0x3u: case 0x5u: case 0x7u:
+        mapped = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+        break;
+    default:
+        return E_INVALIDARG;
+    }
+    if (requested != D3D12_COMMAND_QUEUE_PRIORITY_NORMAL && requested != mapped) {
+        return E_INVALIDARG;
+    }
+    nativePriority = mapped;
+    return S_OK;
+}
+} // namespace pc_compat
+
 struct ScarlettCommandQueueDesc {
     D3D12_COMMAND_LIST_TYPE type;
     D3D12_COMMAND_QUEUE_FLAGS flags;
     UINT engineOrPipeIndex;
     UINT queueIndex;
 };
+
+// GDKX 261000 D3D12XBOX_SYNC_PARAMS. Shared by queue and list ABI entries.
+struct ScarlettResourceBarrierSyncParams {
+    UINT syncFlags;
+    UINT controlFlags;
+    D3D12_GPU_VIRTUAL_ADDRESS baseAddress;
+    SIZE_T sizeBytes;
+};
+static_assert(sizeof(ScarlettResourceBarrierSyncParams) == 24u);
+static_assert(offsetof(ScarlettResourceBarrierSyncParams, baseAddress) == 8u);
+static_assert(offsetof(ScarlettResourceBarrierSyncParams, sizeBytes) == 16u);
 
 struct ScarlettCommandListDesc {
     D3D12_COMMAND_LIST_TYPE type;

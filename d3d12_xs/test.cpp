@@ -947,7 +947,7 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
         ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
     using Close = HRESULT (STDMETHODCALLTYPE*)(void*);
     using Release = ULONG (STDMETHODCALLTYPE*)(void*);
-    using Record = HRESULT (STDMETHODCALLTYPE*)(void*, UINT, UINT, UINT, UINT64);
+    using Record = void (STDMETHODCALLTYPE*)(void*, UINT, UINT, D3D12_GPU_VIRTUAL_ADDRESS, SIZE_T);
     using WaitFrame = HRESULT (STDMETHODCALLTYPE*)(void*, UINT, UINT, const void*, UINT, UINT64*);
     const auto createQueue = std::bit_cast<CreateQueue>(vtable[0x180 / sizeof(FARPROC)]);
     const auto createList = std::bit_cast<CreateList>(vtable[0x248 / sizeof(FARPROC)]);
@@ -968,6 +968,14 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
         return false;
     }
     const auto queueTable = *reinterpret_cast<const FARPROC* const*>(directQueue.Get());
+    for (UINT i = 0; i < 38u; ++i) {
+        if (!queueTable[i]) {
+            std::fprintf(stderr, "FAIL: null GDKX queue slot 0x%X\n", i * 8u);
+            return false;
+        }
+    }
+    using Kickoff = void (STDMETHODCALLTYPE*)(void*);
+    std::bit_cast<Kickoff>(queueTable[0xD8 / sizeof(FARPROC)])(directQueue.Get());
     const auto frequency = std::bit_cast<TimestampFrequency>(queueTable[0x90 / sizeof(FARPROC)]);
     constexpr UINT64 guard = 0xBC67EADBA0784512ULL;
     UINT64 output[2]{0, guard};
@@ -975,9 +983,39 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
         std::fputs("FAIL: Scarlett slot 0x90 did not write exactly one GPU timestamp frequency\n", stderr);
         return false;
     }
+    using ClockCalibration = HRESULT (STDMETHODCALLTYPE*)(void*, UINT64*, UINT64*);
+    using QueueGetDesc = void (STDMETHODCALLTYPE*)(void*, D3D12_COMMAND_QUEUE_DESC*);
+    const auto calibration = std::bit_cast<ClockCalibration>(queueTable[0x98 / sizeof(FARPROC)]);
+    const auto getDesc = std::bit_cast<QueueGetDesc>(queueTable[0xE0 / sizeof(FARPROC)]);
+    struct { D3D12_COMMAND_QUEUE_DESC desc; UINT64 guard; } descOutput{{}, guard};
+    getDesc(directQueue.Get(), &descOutput.desc);
+    UINT64 gpuTime[2]{0, guard}, cpuTime[2]{0, guard};
+    if (descOutput.guard != guard || descOutput.desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+        FAILED(calibration(directQueue.Get(), gpuTime, cpuTime)) ||
+        gpuTime[1] != guard || cpuTime[1] != guard || cpuTime[0] == 0) {
+        std::fputs("FAIL: queue descriptor or clock calibration ABI\n", stderr);
+        return false;
+    }
     ComPtr<ID3D12Fence> fence;
     if (FAILED(desktop->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())))) {
         std::fputs("FAIL: CreateFence failed for the Scarlett queue signal test\n", stderr);
+        return false;
+    }
+    using Signal2X = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64,
+        ScarlettResourceBarrierSyncParams*, ScarlettResourceBarrierSyncParams*);
+    using WaitX = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64,
+        ScarlettResourceBarrierSyncParams*);
+    using SignalX = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64, UINT);
+    const auto signal2 = std::bit_cast<Signal2X>(queueTable[0x110 / sizeof(FARPROC)]);
+    const auto waitX = std::bit_cast<WaitX>(queueTable[0x128 / sizeof(FARPROC)]);
+    const auto signalX = std::bit_cast<SignalX>(queueTable[0xC8 / sizeof(FARPROC)]);
+    ScarlettResourceBarrierSyncParams unsupported{0x700000u, 0u, 0u, 0xffffffffff00ULL};
+    if (signal2(directQueue.Get(), fence.Get(), 100, &unsupported, nullptr) != E_NOTIMPL ||
+        signal2(directQueue.Get(), fence.Get(), 100, nullptr, &unsupported) != E_NOTIMPL ||
+        waitX(directQueue.Get(), fence.Get(), 100, &unsupported) != E_NOTIMPL ||
+        signalX(directQueue.Get(), fence.Get(), 100, 0x00200000u) != E_NOTIMPL ||
+        fence->GetCompletedValue() != 0) {
+        std::fputs("FAIL: unsupported queue synchronization was accepted\n", stderr);
         return false;
     }
     const auto signal = std::bit_cast<Signal>(queueTable[0x80 / sizeof(FARPROC)]);
@@ -994,6 +1032,44 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
     if (!fencePassed) {
         std::fputs("FAIL: Scarlett slot 0x80 did not signal the native D3D12 fence\n", stderr);
         return false;
+    }
+
+    {
+        using CreateFence = HRESULT (STDMETHODCALLTYPE*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**);
+        using MultipleFenceEvent = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12Fence* const*,
+            const UINT64*, UINT, D3D12_MULTIPLE_FENCE_WAIT_FLAGS, HANDLE);
+        const auto createFence = std::bit_cast<CreateFence>(vtable[0x120 / sizeof(FARPROC)]);
+        const auto multiEvent = std::bit_cast<MultipleFenceEvent>(vtable[0x2A0 / sizeof(FARPROC)]);
+        ComPtr<ID3D12Fence> wrappedFence, nativeFence;
+        ComPtr<ID3D12Device> nativeOwner;
+        if (FAILED(createFence(device, 0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&wrappedFence))) ||
+            FAILED(wrappedFence->GetDevice(IID_PPV_ARGS(&nativeOwner))) ||
+            FAILED(nativeOwner->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&nativeFence)))) {
+            std::fputs("FAIL: multi-fence event setup\n", stderr);
+            return false;
+        }
+        const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!event) return false;
+        ID3D12Fence* fences[]{wrappedFence.Get(), nativeFence.Get()};
+        const UINT64 allTargets[]{1u, 1u};
+        const UINT64 anyTargets[]{2u, 2u};
+        // Exercise ALL with a CPU producer and a real GPU queue signal;
+        // ANY must complete without waiting for the other unsignaled fence.
+        const bool all = SUCCEEDED(multiEvent(device, fences, allTargets, 2u, D3D12_MULTIPLE_FENCE_WAIT_FLAG_ALL, event)) &&
+            SUCCEEDED(wrappedFence->Signal(1u)) && WaitForSingleObject(event, 0u) == WAIT_TIMEOUT &&
+            SUCCEEDED(signal(directQueue.Get(), nativeFence.Get(), 1u)) &&
+            WaitForSingleObject(event, 5000u) == WAIT_OBJECT_0;
+        const bool any = all &&
+            SUCCEEDED(multiEvent(device, fences, anyTargets, 2u, D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY, event)) &&
+            SUCCEEDED(signal(directQueue.Get(), wrappedFence.Get(), 2u)) &&
+            WaitForSingleObject(event, 5000u) == WAIT_OBJECT_0 && nativeFence->GetCompletedValue() == 1u &&
+            SUCCEEDED(multiEvent(device, fences, allTargets, 2u, D3D12_MULTIPLE_FENCE_WAIT_FLAG_ALL, nullptr));
+        CloseHandle(event);
+        if (!all || !any) {
+            std::fputs("FAIL: multi-fence ALL/ANY completion semantics\n", stderr);
+            return false;
+        }
+        std::puts("PASS: mixed wrapped/native multi-fence ALL and ANY events, GPU signal and synchronous wait");
     }
 
     if (!TestScarlettFenceHeldRecordingGeneration(device, desktop, vtable, directQueue.Get())) return false;
@@ -1022,10 +1098,26 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
     const auto record = std::bit_cast<Record>(listVtable[0x420 / sizeof(FARPROC)]);
     const auto close = std::bit_cast<Close>(listVtable[0x48 / sizeof(FARPROC)]);
     const auto release = std::bit_cast<Release>(listVtable[2]);
-    const HRESULT recordHr = record(list, 0x700000, 0, 0, 0xffffffffff00ULL);
+    constexpr UINT list8Slots = 150u;
+    for (UINT slot = 0; slot < list8Slots; ++slot) {
+        if (!listVtable[slot]) {
+            release(list);
+            std::fprintf(stderr, "FAIL: null GDKX list slot 0x%X\n", slot * 8u);
+            return false;
+        }
+    }
+    using LegacyBarrier = UINT64 (STDMETHODCALLTYPE*)(void*, UINT, const D3D12_RESOURCE_BARRIER*);
+    const auto barrier = std::bit_cast<LegacyBarrier>(listVtable[0xD0 / sizeof(FARPROC)]);
+    if (barrier(list, 0u, nullptr) != 0u) {
+        close(list);
+        release(list);
+        std::fputs("FAIL: empty ResourceBarrier returned deferred Xbox actions\n", stderr);
+        return false;
+    }
+    record(list, 0x700000, 0, 0, 0xffffffffff00ULL);
     const HRESULT closeHr = close(list);
     const ULONG refs = release(list);
-    using Slot328 = void (STDMETHODCALLTYPE*)(void*, UINT, UINT);
+    using Slot328 = UINT64 (STDMETHODCALLTYPE*)(void*, UINT64, UINT64);
     using DispatchMeshX = void (STDMETHODCALLTYPE*)(void*, UINT, UINT64, UINT64, UINT64);
     using DispatchMesh = void (STDMETHODCALLTYPE*)(void*, UINT, UINT, UINT);
     bool extraSlotsPassed = false;
@@ -1035,14 +1127,14 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
         list2) {
         const FARPROC* list2Vtable = *static_cast<const FARPROC* const*>(list2);
         const auto slot328 = std::bit_cast<Slot328>(list2Vtable[0x328 / sizeof(FARPROC)]);
-        slot328(list2, 2u, 1u);
+        const UINT64 hintResult = slot328(list2, 2u, 1u);
         const HRESULT slotHr = close(list2);
         const ULONG slotRefs = release(list2);
-        extraSlotsPassed = slotHr == S_OK && slotRefs == 0;
+        extraSlotsPassed = hintResult == 0u && slotHr == E_NOTIMPL && slotRefs == 0;
         // A real graphics/compute workload without a pipeline is not an
         // optional console-only ABI operation: Close must reject it.
         const ScarlettCommandListDesc bindingDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 6u, 1u, 0u};
-        for (UINT kind = 0u; kind < 7u && extraSlotsPassed; ++kind) {
+        for (UINT kind = 0u; kind < 11u && extraSlotsPassed; ++kind) {
             void* rejected = nullptr;
             if (FAILED(allocator->Reset()) ||
                 FAILED(createList(device, &bindingDesc, allocator.Get(), nullptr,
@@ -1063,11 +1155,26 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
                 rejected, 3u, 1u, 0u, 0, 0u);
             else if (kind == 5u) std::bit_cast<Draw>(rejectedVtable[0x280 / sizeof(FARPROC)])(
                 rejected, 1u, 1u, 1u, 0u);
-            else std::bit_cast<DispatchMesh>(rejectedVtable[0x70 / sizeof(FARPROC)])(
+            else if (kind == 7u) {
+                using GetCommandSize = UINT (STDMETHODCALLTYPE*)(void*);
+                extraSlotsPassed = std::bit_cast<GetCommandSize>(rejectedVtable[0x2E8 / sizeof(FARPROC)])(rejected) == 0u;
+            } else if (kind == 8u) {
+                using DepthBias = void (STDMETHODCALLTYPE*)(void*, INT, FLOAT, FLOAT, BOOL);
+                std::bit_cast<DepthBias>(rejectedVtable[0x300 / sizeof(FARPROC)])(rejected, 1, 0.5f, 2.0f, TRUE);
+            } else if (kind == 9u) {
+                using LiveDebug = HRESULT (STDMETHODCALLTYPE*)(void*, void*);
+                extraSlotsPassed = std::bit_cast<LiveDebug>(rejectedVtable[0x480 / sizeof(FARPROC)])(rejected, nullptr) == E_NOTIMPL;
+            } else if (kind == 10u) {
+                using RootView = void (STDMETHODCALLTYPE*)(void*, UINT, UINT64);
+                // SDK allows slot 32, but the current translated binder stores only 32 slots.
+                // Reject the unsupported index instead of silently dropping the descriptor.
+                std::bit_cast<RootView>(rejectedVtable[0x150 / sizeof(FARPROC)])(rejected, 32u, 0x10000ull);
+            } else std::bit_cast<DispatchMesh>(rejectedVtable[0x70 / sizeof(FARPROC)])(
                 rejected, kind == 6u ? 0u : 1u, 1u, 1u);
             const HRESULT rejectedHr = close(rejected);
             const ULONG rejectedRefs = release(rejected);
-            extraSlotsPassed = (kind == 6u ? SUCCEEDED(rejectedHr) : FAILED(rejectedHr)) && rejectedRefs == 0;
+            extraSlotsPassed = extraSlotsPassed &&
+                (kind == 6u ? SUCCEEDED(rejectedHr) : FAILED(rejectedHr)) && rejectedRefs == 0;
             if (!extraSlotsPassed) {
                 std::fprintf(stderr, "FAIL: workload case %u Close=0x%08lX refs=%lu\n",
                              kind, static_cast<DWORD>(rejectedHr), rejectedRefs);
@@ -1080,7 +1187,7 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
     const HRESULT firstWait = waitFrame(device, 0, 0, nullptr, 0, &firstToken);
     const HRESULT secondWait = waitFrame(device, 0, 0, nullptr, 0, &secondToken);
     const bool tokensMatch = firstToken != 0 && secondToken == firstToken + 1;
-    const bool passed = recordHr == S_OK && closeHr == S_OK && refs == 0 && extraSlotsPassed &&
+    const bool passed = closeHr == S_OK && refs == 0 && extraSlotsPassed &&
         firstWait == S_OK && secondWait == S_OK && tokensMatch;
     std::puts(passed
         ? "PASS: console-only and zero-group recording; missing draw/mesh/compute PSO rejection"
@@ -1317,6 +1424,63 @@ bool TestScarlettDeviceAbi(const LoadedExports& api, ID3D12Device* desktop, ID3D
     D3D12_RESOURCE_ALLOCATION_INFO actual{};
     passed &= allocationInfo(&actual, device, 1, 1, &buffer) == &actual &&
               actual.SizeInBytes == expected.SizeInBytes && actual.Alignment == expected.Alignment;
+
+    // All three allocation interfaces use the same packing core, with
+    // distinct SDK DESC/DESC1 strides and per-resource offsets.
+    using AllocationInfo1 = D3D12_RESOURCE_ALLOCATION_INFO* (STDMETHODCALLTYPE*)(
+        D3D12_RESOURCE_ALLOCATION_INFO*, void*, UINT, UINT,
+        const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_ALLOCATION_INFO1*);
+    using AllocationInfo2 = D3D12_RESOURCE_ALLOCATION_INFO* (STDMETHODCALLTYPE*)(
+        D3D12_RESOURCE_ALLOCATION_INFO*, void*, UINT, UINT,
+        const D3D12_RESOURCE_DESC1*, D3D12_RESOURCE_ALLOCATION_INFO1*);
+    const auto allocation1 = std::bit_cast<AllocationInfo1>(vtable[0x2F8 / sizeof(FARPROC)]);
+    const auto allocation2 = std::bit_cast<AllocationInfo2>(vtable[0x360 / sizeof(FARPROC)]);
+    D3D12_RESOURCE_DESC pair[2]{buffer, buffer};
+    pair[1].Width *= 2;
+    D3D12_RESOURCE_DESC1 pair1[2]{};
+    std::memcpy(&pair1[0], &pair[0], sizeof(buffer));
+    std::memcpy(&pair1[1], &pair[1], sizeof(buffer));
+    struct AllocationDetails { D3D12_RESOURCE_ALLOCATION_INFO1 entries[2]; UINT64 guard; };
+    constexpr UINT64 allocationGuard = 0x94FEDEAD12AB8071ull;
+    AllocationDetails details1{{}, allocationGuard}, details2{{}, allocationGuard};
+    D3D12_RESOURCE_ALLOCATION_INFO total0{}, total1{}, total2{};
+    passed &= allocationInfo(&total0, device, 1, 2, pair) == &total0;
+    passed &= allocation1(&total1, device, 1, 2, pair, details1.entries) == &total1;
+    passed &= allocation2(&total2, device, 1, 2, pair1, details2.entries) == &total2;
+    passed &= total0.SizeInBytes == 3 * buffer.Width && total0.Alignment == expected.Alignment &&
+              total0.SizeInBytes == total1.SizeInBytes && total0.Alignment == total1.Alignment &&
+              total0.SizeInBytes == total2.SizeInBytes && total0.Alignment == total2.Alignment &&
+              details1.entries[0].Offset == 0 && details1.entries[0].SizeInBytes == buffer.Width &&
+              details1.entries[1].Offset == buffer.Width && details1.entries[1].SizeInBytes == 2 * buffer.Width &&
+              std::memcmp(details1.entries, details2.entries, sizeof(details1.entries)) == 0 &&
+              details1.guard == allocationGuard && details2.guard == allocationGuard;
+
+    using Footprints1 = void (STDMETHODCALLTYPE*)(void*, const D3D12_RESOURCE_DESC1*, UINT, UINT, UINT64,
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT*, UINT*, UINT64*, UINT64*);
+    const auto footprints1 = std::bit_cast<Footprints1>(vtable[0x380 / sizeof(FARPROC)]);
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT nativeFootprint{}, actualFootprint{};
+    UINT nativeRows = 0, actualRows = 0;
+    UINT64 nativeRowBytes = 0, actualRowBytes = 0, nativeTotal = 0, actualTotal = 0;
+    desktop->GetCopyableFootprints(&buffer, 0, 1, 0, &nativeFootprint, &nativeRows, &nativeRowBytes, &nativeTotal);
+    footprints1(device, &pair1[0], 0, 1, 0, &actualFootprint, &actualRows, &actualRowBytes, &actualTotal);
+    passed &= actualTotal == nativeTotal && actualRowBytes == nativeRowBytes &&
+              actualRows == nativeRows && actualFootprint.Offset == nativeFootprint.Offset &&
+              actualFootprint.Footprint.RowPitch == nativeFootprint.Footprint.RowPitch;
+
+    for (UINT i = 0; i < 139u; ++i) passed &= vtable[i] != nullptr;
+    using CreateList1 = HRESULT (STDMETHODCALLTYPE*)(void*, UINT, D3D12_COMMAND_LIST_TYPE,
+        D3D12_COMMAND_LIST_FLAGS, REFIID, void**);
+    struct RejectedOutput { void* object; UINT64 guard; } rejected{device, allocationGuard};
+    const auto unsupportedCreate = std::bit_cast<CreateList1>(vtable[0x2D0 / sizeof(FARPROC)]);
+    passed &= unsupportedCreate(device, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT,
+        D3D12_COMMAND_LIST_FLAG_NONE, __uuidof(ID3D12GraphicsCommandList), &rejected.object) == E_NOTIMPL &&
+        rejected.object == nullptr && rejected.guard == allocationGuard;
+    using EnumerateMetaCommands = HRESULT (STDMETHODCALLTYPE*)(void*, UINT*, void*);
+    UINT metaCount = 1u;
+    passed &= std::bit_cast<EnumerateMetaCommands>(vtable[0x310 / sizeof(FARPROC)])(
+        device, &metaCount, nullptr) == E_NOTIMPL && metaCount == 0;
+    std::puts(passed ? "PASS: allocation interfaces, footprints1, typed rejection outputs and SDK vtable extents"
+                     : "FAIL: allocation interfaces, footprints1 or typed rejection outputs");
 
     // Verify RDNA2 narrow tiled texture allocation floor.
     {

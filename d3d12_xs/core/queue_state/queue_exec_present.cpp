@@ -750,7 +750,8 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::SetName(
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::GetTimestampFrequency(ScarlettCommandQueue* self, UINT64* frequency)
 {
-    if (!frequency) {
+    if (frequency) *frequency = 0;
+    if (!self || !self->desktop || !frequency) {
         return E_POINTER;
     }
     const HRESULT hr = self->desktop->GetTimestampFrequency(frequency);
@@ -916,6 +917,12 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::Wait(ScarlettCommandQueue* self,
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* self, UINT count,
                                                          const pc_compat::ScarlettPresentPlane* planes, const void*)
 {
+    if (!self) return E_POINTER;
+    LARGE_INTEGER apiStart{};
+    UINT submittedPlaneMask = 0u;
+    if (self->frameTiming && count && count <= 2u && planes) {
+        QueryPerformanceCounter(&apiStart);
+    }
     const HRESULT asyncHr = FlushTitleQueueAsyncLane(self);
     if (FAILED(asyncHr)) return asyncHr;
     HRESULT observedRemoved = S_OK;
@@ -1047,7 +1054,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
         // Scarlett present planes transition to COMMON (desktop PRESENT) before PresentX.
         hr = self->presenter.Present(
             activeQueue.Get(), count, planes, activeFactory.Get(),
-            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON);
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON, &submittedPlaneMask);
         pc_compat::translated_gfx::LazyGraphicsPsoMaterializer::ResetFramePsoWaitBudget();
         if (SUCCEEDED(hr)) {
             if (auto descBridge = LockExecDescriptorBridge()) {
@@ -1189,6 +1196,18 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
             recordedPresMs,
             recordedReclaimMs);
         self->activePassShared->ResetFrameCounters();
+    }
+    if (hr == S_OK && apiStart.QuadPart > 0 && submittedPlaneMask && self->frameTiming) {
+        LARGE_INTEGER apiReturn{};
+        QueryPerformanceCounter(&apiReturn);
+        if (apiReturn.QuadPart >= apiStart.QuadPart) {
+            for (UINT plane = 0; plane < count; ++plane) {
+                if (submittedPlaneMask & (1u << plane)) {
+                    self->frameTiming->RecordPresent(planes[plane].token, plane, count,
+                        static_cast<UINT64>(apiStart.QuadPart), static_cast<UINT64>(apiReturn.QuadPart));
+                }
+            }
+        }
     }
     return hr;
 }
@@ -2764,45 +2783,102 @@ void STDMETHODCALLTYPE ScarlettCommandQueueEndEvent(ScarlettCommandQueue*)
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueueSignal2X(
-    ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value, UINT64, UINT64)
+    ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value,
+    ScarlettResourceBarrierSyncParams* bottom, ScarlettResourceBarrierSyncParams* top)
 {
-    return ScarlettCommandQueue::Signal(self, fence, value);
-}
-
-HRESULT STDMETHODCALLTYPE ScarlettCommandQueueSignalX(
-    ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value, UINT)
-{
-    if (!self) {
-        return E_POINTER;
+    // A PC queue signal supplies ordering, but not explicit Xbox cache/engine
+    // operations. Reject requests we cannot yet translate rather than signal
+    // a fence whose advertised synchronization was never performed.
+    if ((bottom && (bottom->syncFlags || bottom->controlFlags)) ||
+        (top && (top->syncFlags || top->controlFlags))) {
+        return E_NOTIMPL;
     }
     return ScarlettCommandQueue::Signal(self, fence, value);
 }
 
-D3D12_COMMAND_QUEUE_DESC* STDMETHODCALLTYPE ScarlettCommandQueueGetDesc(
+HRESULT STDMETHODCALLTYPE ScarlettCommandQueueSignalX(
+    ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value, UINT flushFlags)
+{
+    if (!self) {
+        return E_POINTER;
+    }
+    if (flushFlags != 0u) {
+        return E_NOTIMPL;
+    }
+    return ScarlettCommandQueue::Signal(self, fence, value);
+}
+
+void STDMETHODCALLTYPE ScarlettCommandQueueGetDesc(
     ScarlettCommandQueue* self, D3D12_COMMAND_QUEUE_DESC* outDesc)
 {
     if (!outDesc) {
-        return nullptr;
+        return;
     }
     *outDesc = {};
     if (self && self->desktop) {
         *outDesc = self->desktop->GetDesc();
         outDesc->Type = self->gdkxQueueType;
+        outDesc->Flags = self->gdkxQueueFlags;
     }
-    return outDesc;
+}
+
+HRESULT STDMETHODCALLTYPE ScarlettCommandQueueGetClockCalibration(
+    ScarlettCommandQueue* self, UINT64* gpuTimestamp, UINT64* cpuTimestamp)
+{
+    if (gpuTimestamp) *gpuTimestamp = 0;
+    if (cpuTimestamp) *cpuTimestamp = 0;
+    if (!self || !self->desktop || !gpuTimestamp || !cpuTimestamp) {
+        return E_POINTER;
+    }
+    return self->desktop->GetClockCalibration(gpuTimestamp, cpuTimestamp);
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueueWaitX(
-    ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value, const void*)
+    ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value,
+    ScarlettResourceBarrierSyncParams* top)
 {
     if (!self) {
         return E_POINTER;
     }
+    if (top && (top->syncFlags || top->controlFlags)) {
+        return E_NOTIMPL;
+    }
     return ScarlettCommandQueue::Wait(self, fence, value);
 }
 
+// These console-only HRESULT slots have no native equivalent. The typed
+// thunk preserves the SDK argument count and widths without claiming success.
+struct ScarlettLiveDebuggingParameters;
+
+template<UINT Slot, class Result, class... Args>
+Result STDMETHODCALLTYPE RejectScarlettQueueSlot(ScarlettCommandQueue* self, Args...)
+{
+    pc_compat::Trace("[pc_compat] Unsupported GDKX queue slot=0x%X queue=%p", Slot, self);
+    if constexpr (std::is_same_v<Result, HRESULT>) {
+        return self ? E_NOTIMPL : E_POINTER;
+    } else if constexpr (Slot == 0x40 || Slot == 0x48 || Slot == 0xD0) {
+        // These void calls change memory mappings/coherency. Do not let
+        // later Execute/Signal report successful completion of skipped work.
+        queue_sync_detail::RecordQueueDependencyFailure(self, E_NOTIMPL);
+    }
+    // Xbox profiling markers have no native opcode equivalent and do not
+    // affect GPU execution; only report their unsupported instrumentation.
+}
+
+void STDMETHODCALLTYPE ScarlettCommandQueueKickoffX(ScarlettCommandQueue* self)
+{
+    if (!self) return;
+    const HRESULT hr = FlushTitleQueueAsyncLane(self);
+    if (FAILED(hr)) {
+        queue_sync_detail::RecordQueueDependencyFailure(self, hr);
+        return;
+    }
+    // Release work that is already runnable, never force a future producer's wait.
+    HeldQueueHub::Instance().ReleaseReadyQueues(false);
+}
+
 const auto kScarlettCommandQueueVTable = [] {
-    std::array<FARPROC, 0x180 / sizeof(FARPROC) + 1> table{};
+    std::array<FARPROC, 38> table{};
     table[0] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::QueryInterface);
     table[1] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::AddRef);
     table[2] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::Release);
@@ -2819,6 +2895,10 @@ const auto kScarlettCommandQueueVTable = [] {
     table[0x88 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::Wait);
     // The same slot is GetDesc on desktop and writes a 16-byte structure.
     table[0x90 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::GetTimestampFrequency);
+    table[0x98 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueueGetClockCalibration);
+    table[0xA0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectScarlettQueueSlot<0xA0, HRESULT, UINT, LPCWSTR>);
+    table[0xA8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectScarlettQueueSlot<0xA8, HRESULT, UINT, LPCWSTR>);
+    table[0xB0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectScarlettQueueSlot<0xB0, HRESULT>);
     table[0xB8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::SuspendX);
     table[0xC0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::ResumeX);
     table[0xC8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueueSignalX);
@@ -2827,10 +2907,21 @@ const auto kScarlettCommandQueueVTable = [] {
     table[0xF0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::ClearPageMappingsX);
     table[0xF8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::CopyPageMappingsBatchX);
     table[0x100 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::PresentX);
+    table[0x108 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectScarlettQueueSlot<0x108, HRESULT, ID3D12Resource*>);
     table[0x110 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueueSignal2X);
     table[0x118 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::ExecuteCommandListsX);
+    table[0x120 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(
+        &RejectScarlettQueueSlot<0x120, HRESULT, ScarlettLiveDebuggingParameters*>);
     table[0x128 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueueWaitX);
-    FillNullVtableSlots<ScarlettCommandQueue>(table);
+    table[0xD8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueueKickoffX);
+#define SCARLETT_QUEUE_FALLBACK(Slot, SdkTable, Name, ...) \
+    if (!table[Slot / sizeof(FARPROC)]) table[Slot / sizeof(FARPROC)] = \
+        std::bit_cast<FARPROC>(&RejectScarlettQueueSlot<Slot, __VA_ARGS__>);
+#include "../../scarlett_queue_fallback_slots.inl"
+#undef SCARLETT_QUEUE_FALLBACK
+    for (const auto entry : table) {
+        if (!entry) std::terminate();
+    }
     return table;
 }();
 

@@ -7,8 +7,9 @@ namespace pc_compat {
 HRESULT ScarlettPresenter::Present(
     ID3D12CommandQueue* queue, UINT planeCount, const ScarlettPresentPlane* planes,
     IDXGIFactory2* factory, D3D12_RESOURCE_STATES plane0InitialState,
-    D3D12_RESOURCE_STATES plane1InitialState)
+    D3D12_RESOURCE_STATES plane1InitialState, UINT* submittedPlaneMask)
 {
+    if (submittedPlaneMask) *submittedPlaneMask = 0u;
     std::lock_guard lock(mutex_);
     if (FAILED(queueStatus_)) {
         if (IsDeviceLostHr(queueStatus_) ||
@@ -340,6 +341,9 @@ HRESULT ScarlettPresenter::Present(
         is3dFrame, waitTicks, waitBlocked, callTicks, totalTicks, QueryPerfFreqCachedPresenter());
     copySlotIndex_ = (copySlotIndex_ + 1u) % kCopySlotCount;
     ++presentCount_;
+    if (submittedPlaneMask && present == S_OK) {
+        *submittedPlaneMask = (source0 ? 1u : 0u) | (source1 ? 2u : 0u);
+    }
     return present;
 }
 

@@ -205,17 +205,6 @@ inline UINT_PTR ResolveCallerRva(void* caller) noexcept
     return reinterpret_cast<UINT_PTR>(caller) - reinterpret_cast<UINT_PTR>(module);
 }
 
-inline void TraceUnimplementedVtableSlot(const char* objectKind, UINT slot, void* self, void* caller,
-                                         UINT_PTR arg1, UINT_PTR arg2, UINT_PTR arg3, UINT_PTR arg4) noexcept
-{
-    const UINT_PTR rva = ResolveCallerRva(caller);
-    pc_compat::Trace("[pc_compat] Scarlett unimplemented vtable slot object=%s slot=0x%X self=%p "
-                     "caller=%p rva=0x%llX args=0x%llX,0x%llX,0x%llX,0x%llX -> 0x80004001",
-                     objectKind, slot, self, caller, static_cast<unsigned long long>(rva),
-                     static_cast<unsigned long long>(arg1), static_cast<unsigned long long>(arg2),
-                     static_cast<unsigned long long>(arg3), static_cast<unsigned long long>(arg4));
-}
-
 inline bool ShouldSampleTrace(std::atomic<UINT64>& counter, UINT64& sampleOut) noexcept
 {
     const UINT64 sample = counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -455,22 +444,6 @@ UINT64 TraceArgValue(T value) noexcept
     } else {
         return static_cast<UINT64>(value);
     }
-}
-
-template<typename Owner, std::size_t... Indices>
-void FillNullVtableSlotsImpl(std::array<FARPROC, sizeof...(Indices)>& table,
-                             std::index_sequence<Indices...>) noexcept
-{
-    ((table[Indices] ? void()
-                     : void(table[Indices] = std::bit_cast<FARPROC>(
-                           &Owner::template UnimplementedSlot<static_cast<UINT>(Indices * sizeof(FARPROC))>))),
-     ...);
-}
-
-template<typename Owner, std::size_t Count>
-void FillNullVtableSlots(std::array<FARPROC, Count>& table) noexcept
-{
-    FillNullVtableSlotsImpl<Owner>(table, std::make_index_sequence<Count>{});
 }
 
 // ---------------------------------------------------------------------------
@@ -924,6 +897,8 @@ struct ScarlettCommandQueue {
     std::atomic<HRESULT> dependencyFailure{S_OK};
     // Per-queue publication ordering; unrelated queues never share a lock stripe.
     mutable std::mutex publicationSubmitMutex;
+    std::shared_ptr<pc_compat::ScarlettFrameTiming> frameTiming;
+    D3D12_COMMAND_QUEUE_FLAGS gdkxQueueFlags{D3D12_COMMAND_QUEUE_FLAG_NONE};
 
     static HRESULT STDMETHODCALLTYPE QueryInterface(ScarlettCommandQueue* self, REFIID iid, void** out);
     static ULONG STDMETHODCALLTYPE AddRef(ScarlettCommandQueue* self);
@@ -949,13 +924,6 @@ struct ScarlettCommandQueue {
     static HRESULT STDMETHODCALLTYPE CopyPageMappingsBatchX(
         ScarlettCommandQueue* self, UINT count, const void* ranges, UINT64 gpuBase, UINT pageCount, UINT flags);
 
-    template<UINT Slot>
-    static HRESULT STDMETHODCALLTYPE UnimplementedSlot(
-        void* self, UINT_PTR arg1, UINT_PTR arg2, UINT_PTR arg3, UINT_PTR arg4)
-    {
-        TraceUnimplementedVtableSlot("CommandQueue", Slot, self, _ReturnAddress(), arg1, arg2, arg3, arg4);
-        return E_NOTIMPL;
-    }
 };
 
 static_assert(std::is_standard_layout_v<ScarlettCommandQueue>);
@@ -1458,37 +1426,6 @@ struct ScarlettCommandList {
     static void STDMETHODCALLTYPE SetRenderTargetsX(ScarlettCommandList* self, UINT count,
         const D3D12_CPU_DESCRIPTOR_HANDLE* targets, BOOL contiguous, const D3D12_CPU_DESCRIPTOR_HANDLE* depth);
 
-    template<UINT Slot, class... Args>
-    static void STDMETHODCALLTYPE MockOrRejectRecordingX(ScarlettCommandList* self, Args... args)
-    {
-        if (FAILED(self->recordingStatus)) {
-            return;
-        }
-        if (self->closed) {
-            self->RecordFailure("MockOrRejectRecordingX", Slot, _ReturnAddress(), DXGI_ERROR_INVALID_CALL);
-            return;
-        }
-        constexpr std::size_t kValueSlots = (sizeof...(Args) > 5) ? sizeof...(Args) : 5;
-        std::array<UINT64, kValueSlots> values{};
-        std::size_t index = 0;
-        ((values[index++] = TraceArgValue(args)), ...);
-        (void)index;
-        static std::atomic<UINT64> mockCount{0};
-        UINT64 sample = 0;
-        if (ShouldSampleTrace(mockCount, sample)) {
-            const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
-            pc_compat::Trace("[pc_compat] Scarlett graphics mock slot=0x%X list=%p pso=%p rva=0x%llX "
-                             "argc=%zu args=%016llX,%016llX,%016llX,%016llX,%016llX -> 0x00000000 (sample=%llu)",
-                             Slot, self, self->graphicsPipelineIdentity, static_cast<unsigned long long>(rva),
-                             sizeof...(Args), values[0], values[1], values[2], values[3], values[4],
-                             static_cast<unsigned long long>(sample));
-        }
-    }
-
-    __declspec(noinline) static void STDMETHODCALLTYPE SetGraphicsRootSrvX(ScarlettCommandList* self,
-                                                                            UINT parameter, UINT64 titleVA);
-    static void STDMETHODCALLTYPE SetGraphicsRootDescriptorTableX(
-        ScarlettCommandList* self, UINT rootParameterIndex, UINT64 baseDescriptor);
     static void STDMETHODCALLTYPE DrawIndexedInstancedX(
         ScarlettCommandList* self, UINT indexCount, UINT instanceCount,
         UINT startIndex, INT baseVertex, UINT startInstance);
@@ -1567,17 +1504,7 @@ struct ScarlettCommandList {
     static void STDMETHODCALLTYPE BarrierX(
         ScarlettCommandList* self, UINT32 numBarrierGroups, const void* barrierGroups);
 
-    template<UINT Slot>
-    static HRESULT STDMETHODCALLTYPE UnimplementedSlot(
-        void* list, UINT_PTR arg1, UINT_PTR arg2, UINT_PTR arg3, UINT_PTR arg4)
-    {
-        const auto self = static_cast<ScarlettCommandList*>(list);
-        if (self && SUCCEEDED(self->recordingStatus)) {
-            self->recordingStatus = E_NOTIMPL;
-        }
-        TraceUnimplementedVtableSlot("CommandList", Slot, list, _ReturnAddress(), arg1, arg2, arg3, arg4);
-        return E_NOTIMPL;
-    }
+
 };
 
 static_assert(std::is_standard_layout_v<ScarlettCommandList>);
@@ -1850,8 +1777,7 @@ struct ScarlettDevice {
     UINT8 gdkxOutOfLineFlags{0x1u};
     UINT8 gdkxReservedPad[63]{};
     ComPtr<ID3D12Device> desktop;
-    pc_compat::ScarlettFrameTiming frameTiming{
-        pc_compat::SelectScarlettFrameTimingMode(true)};
+    std::shared_ptr<pc_compat::ScarlettFrameTiming> frameTiming;
     std::shared_ptr<pc_compat::ScarlettDescriptorBridge> descriptors;
     std::shared_ptr<pipeline_binding::GraphicsPipelineRegistry> pipelineRegistry;
     std::shared_ptr<pc_compat::scarlett_compute::ComputePipelineRegistry> computeRegistry;
@@ -1881,7 +1807,7 @@ struct ScarlettDevice {
         D3D12_HEAP_PROPERTIES* out, void* device, UINT nodeMask, D3D12_HEAP_TYPE type);
     static D3D12_RESOURCE_ALLOCATION_INFO* STDMETHODCALLTYPE GetResourceAllocationInfoX(
         D3D12_RESOURCE_ALLOCATION_INFO* out, void* device, UINT visibleMask,
-        UINT count, const D3D12_RESOURCE_DESC* descs, D3D12_RESOURCE_ALLOCATION_INFO1* details);
+        UINT count, const D3D12_RESOURCE_DESC1* descs, D3D12_RESOURCE_ALLOCATION_INFO1* details);
     static LUID STDMETHODCALLTYPE GetAdapterLuid(ScarlettDevice* self) noexcept;
     static HRESULT STDMETHODCALLTYPE CreateCommandQueue(
         ScarlettDevice* self, const D3D12_COMMAND_QUEUE_DESC* desc, REFIID iid, void** out);
@@ -1928,9 +1854,9 @@ struct ScarlettDevice {
         REFIID iid, void** out);
     static HRESULT STDMETHODCALLTYPE WaitFrameEventX(ScarlettDevice* self, UINT event, UINT timeoutMs,
                                                     const void* parameters, UINT flags, UINT64* token);
-    static HRESULT STDMETHODCALLTYPE GetFrameEventsX(ScarlettDevice* self, UINT64 frameToken, UINT eventMask,
+    static HRESULT STDMETHODCALLTYPE GetFrameStatisticsX(ScarlettDevice* self, UINT64 frameToken, UINT eventMask,
                                                      UINT* pInOutCount,
-                                                     pc_compat::ScarlettFrameEventRecord* pOutEvents);
+                                                     pc_compat::ScarlettFrameStatistics* pOutEvents);
     static UINT64 ComputeMockBackingBytes(ID3D12Device& desktop, const D3D12_RESOURCE_DESC& requested,
                                           const D3D12_RESOURCE_DESC& native) noexcept;
     static void OnScarlettResourceDestroyed(void* ctx, ID3D12Resource* nativeRes,
@@ -1976,13 +1902,6 @@ struct ScarlettDevice {
     static HRESULT STDMETHODCALLTYPE DeserializeGraphicsPipelineStateX(
         ScarlettDevice* self, const void* desc, REFIID iid, void** out);
 
-    template<UINT Slot>
-    static HRESULT STDMETHODCALLTYPE UnimplementedSlot(
-        void* device, UINT_PTR arg1, UINT_PTR arg2, UINT_PTR arg3, UINT_PTR arg4)
-    {
-        TraceUnimplementedVtableSlot("Device", Slot, device, _ReturnAddress(), arg1, arg2, arg3, arg4);
-        return E_NOTIMPL;
-    }
 };
 
 static_assert(std::is_standard_layout_v<ScarlettDevice>);

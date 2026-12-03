@@ -204,7 +204,6 @@ HRESULT CreateWithOomRetry(
 inline constexpr UINT kScarlettFenceFlagDstorageDebugUseAfterFree = 0x80u;
 inline constexpr UINT kScarlettDescriptorHeapTypeSamplerUnbounded = 4u;
 inline constexpr UINT kScarlettCommandListTypeDma = 16u;
-inline constexpr UINT kScarlettCommandQueueFlagPriorityMask = 0x0F000000u;
 inline constexpr UINT kScarlettPipelineStateFlagToolDebug = 0x80000000u;
 inline constexpr UINT kScarlettPipelineStateXboxOnlyFlagsMask =
     0x00008000u | // D3D12XBOX_PIPELINE_STATE_FLAG_DISABLE_RB_PLUS
