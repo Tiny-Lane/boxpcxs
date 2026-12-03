@@ -392,7 +392,8 @@ try
         auto completion = arenaBvhCompletions.try_emplace(page).first;
         auto ticket = GetBvhBuildCompletionLocked(completion->second);
         if (ticket.keepAlive) {
-            heldIt->second.ownership = ArenaPageOwnership::GpuOutputPinned;
+            // Protect the mapping without certifying initial CPU/GPU data.
+            heldIt->second.bvhOutputPinned = true;
             heldIt->second.lastTouchedFrame = currentFrame;
         } else if (!completion->second.marker) {
             arenaBvhCompletions.erase(completion);

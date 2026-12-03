@@ -1187,6 +1187,14 @@ int main() {
         const auto pendingAfter = directory.SnapshotStats();
         CHECK(pendingAfter.arenaRefreshPiecesRead == pendingBefore.arenaRefreshPiecesRead);
         CHECK(pendingAfter.arenaPageUploads == pendingBefore.arenaPageUploads);
+        // A freshly mapped BVH output is pinned at recording time. It must
+        // still undergo the initial full upload and reject partial reads.
+        ScarlettTranslatedPageDirectory::BvhBuildCompletionTicket initialBvhTicket{};
+        req.bvhOutput = {newAddress, 64u};
+        req.bvhCompletion = &initialBvhTicket;
+        CHECK(directory.PrepareForDispatch(req).ready && initialBvhTicket.keepAlive);
+        req.bvhCompletion = nullptr;
+        req.bvhOutput = {};
         // Pending initial snapshots still react to newly observed CPU writes.
         memory.ptr[pageBytes] = 0x7d;
         CHECK(journal.QueryDirtySubPages(memory.ptr + pageBytes, pageBytes,
@@ -1253,7 +1261,7 @@ int main() {
         CHECK(!upload.list);
         const auto failedCount = directory.SnapshotStats().arenaSubmitRefreshFailures;
         CHECK(VirtualProtect(memory.ptr + pageBytes + 4096, 4096, oldProtection, &oldProtection));
-        std::puts("PASS: unrelated incomplete arena page deferred, required page still fails closed");
+        std::puts("PASS: pinned fresh BVH page rejects partial initial reads; unrelated incomplete page deferred");
         const auto beforeRetry = directory.SnapshotStats();
         CHECK(directory.PrepareSubmissionUpload(qd.Type, upload) == S_OK && upload.list);
         const auto afterRetry = directory.SnapshotStats();

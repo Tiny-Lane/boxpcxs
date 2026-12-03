@@ -281,6 +281,16 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
     return enabled;
 }
 
+// USER_BVH_EMPTY is a dispatch-wide opt-out, not proof about any specific
+// node address. The existing PCSH traversal handles absent pages with
+// address-level misses and fault publication. Never suppress those faults
+// merely because a CPU-side completion marker has not been observed yet:
+// a producer may be recorded earlier in the same list or another queue.
+[[nodiscard]] inline constexpr bool BvhEmptyUserData(bool traversalEnabled) noexcept
+{
+    return !traversalEnabled;
+}
+
 // Optional override: compile graphics/mesh cold misses synchronously on first bind
 // (default OFF; disk PipelineLibrary cache hits always resolve inline in <1ms).
 [[nodiscard]] inline bool LazyTranslatedPsoSyncOnFirstBind() noexcept

@@ -27,49 +27,24 @@ namespace cache = pc_compat::translated_shader_cache;
 namespace translated_gfx_detail {
 namespace {
 
-void WaitForDemandedGraphicsOverlay(
+HRESULT WaitForDemandedGraphicsOverlay(
     const pipeline_binding::GraphicsPipelineRegistry::Binding& binding,
     bool indirectDemand) noexcept
 {
     const auto& slot = binding.translatedOverlay.Slot();
-    if (!slot || slot->LoadRaw() || !slot->HasPendingCompilation()) {
-        return;
-    }
-    const bool screenPriority = slot->IsScreenPassPriority();
-    // Bound individual demand and the total shared wait time for the frame.
+    if (!slot) return E_FAIL;
+    if (slot->LoadRaw()) return S_OK;
+    if (!slot->HasPendingCompilation()) return slot->DemandStatus();
     constexpr uint32_t waitMs = cache::kCriticalPsoDemandTimeoutMs;
     const auto start = std::chrono::steady_clock::now();
-    const auto deadline = start + std::chrono::milliseconds(waitMs);
     sync_diag::Note(sync_diag::GfxWaitBegin, sync_diag::Ptr(slot.get()), waitMs,
-        screenPriority, indirectDemand);
-    while (!slot->LoadRaw() && slot->HasPendingCompilation()) {
-        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
-            deadline - std::chrono::steady_clock::now()).count();
-        if (remaining <= 0) {
-            break;
-        }
-        // A retryable completion wakes waiters. Only the slot can claim a new
-        // attempt; other recording threads keep waiting on that same request.
-        slot->PromotePendingCompile();
-        (void)slot->TriggerLazyCompile();
-        const auto left = std::chrono::ceil<std::chrono::milliseconds>(
-            deadline - std::chrono::steady_clock::now()).count();
-        if (left <= 0) {
-            break;
-        }
-        // Share the same ledger as worker waits. A demand is still promoted
-        // above even when this frame cannot wait for it.
-        const auto wantMs = (std::min)(left, static_cast<decltype(left)>(cache::kPsoDemandPollMs));
-        cache::GraphicsPsoWaitSlice slice(screenPriority, static_cast<uint64_t>(wantMs) * 1000ull);
-        if (slice.GrantedUs() == 0ull) {
-            break;
-        }
-        (void)slot->WaitForPendingOverlay(static_cast<uint32_t>((slice.GrantedUs() + 999ull) / 1000ull));
-    }
+        slot->IsScreenPassPriority(), indirectDemand);
+    const HRESULT hr = slot->ResolveDemandedOverlay(waitMs, cache::kPsoDemandPollMs);
     sync_diag::Note(sync_diag::GfxWaitEnd, sync_diag::Ptr(slot.get()),
         static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - start).count()),
-        slot->LoadRaw() != nullptr, static_cast<uint32_t>(slot->LastLazyCompileHr()));
+        slot->LoadRaw() != nullptr, static_cast<uint32_t>(hr));
+    return hr;
 }
 
 UINT ComputeExactTableDescriptorSpan(
@@ -2418,11 +2393,11 @@ DemandedGraphicsPipeline ResolveDemandedGraphicsPipeline(
     }
     // The demand waiter schedules and promotes the lazy compile. Do not
     // charge a second independent wait before starting its deadline.
-    WaitForDemandedGraphicsOverlay(binding, indirectDemand);
+    const HRESULT waitHr = WaitForDemandedGraphicsOverlay(binding, indirectDemand);
     auto target = select();
     const auto& slot = binding.translatedOverlay.Slot();
     if (!target.pipeline && slot) {
-        const HRESULT demandHr = slot->DemandStatus();
+        const HRESULT demandHr = FAILED(waitHr) ? waitHr : slot->DemandStatus();
         if (demandHr == S_OK) {
             // Publication may have raced the first selection. A missing
             // target variant remains a real recording error.
@@ -2545,9 +2520,7 @@ PreparedDrawContextStatus PrepareTranslatedDrawContextAndRetain(
     outCtx.indexBuffer = ready.indexBuffer;
     outCtx.allowZeroDefaultConstants = true;
     outCtx.rectListExpandedByGs = rectListExpandedByGs;
-    outCtx.bvhEmpty =
-        !(list.bvhRaytracingActive && list.translatedPageDirectory &&
-          list.translatedPageDirectory->HasCompletedBvhBuild());
+    outCtx.bvhEmpty = cache::BvhEmptyUserData(list.bvhRaytracingActive);
     if (plan.memory.Required()) {
         outCtx.pageDirectory = PrepareGraphicsPageDirectory(list, boundViewHeap, plan);
     }
@@ -2824,7 +2797,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     const auto* targetPlan = target.plan;
     const bool rectListExpandedByGs = target.rectListExpandedByGs;
     if (!targetPso || !targetRoot || !targetPlan) {
-        if (FAILED(target.failure) && target.failure != E_PENDING) {
+        if (FAILED(target.failure)) {
             const UINT slot = command.operation == TranslatedGraphicsOperation::DrawIndexed ? 0x68u :
                 (command.operation == TranslatedGraphicsOperation::DispatchMesh ? 0x320u : 0x60u);
             RecordFailure("Graphics: demanded PSO unavailable", slot, _ReturnAddress(),
@@ -2836,9 +2809,8 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         GetTranslatedGfxBindFilterCache().InvalidateStreak(this);
         g_translatedGfxNoOverlay.fetch_add(1ull, std::memory_order_relaxed);
         RecordGfxNoOverlayDiag(*binding, graphicsPipelineIdentity, false, static_cast<UINT>(command.operation));
-        // True means handled (including a diagnosed pending-PSO no-op).
-        // False would trigger the public Draw/Mesh fail-closed wrapper.
-        return target.failure == E_PENDING;
+        // A failed demand is a recording failure, never a handled no-op.
+        return false;
     }
     const auto skip = [&](TraceKind kind, SkipBucket bucket, const char* reason,
                           UINT64 a = 0, UINT64 b = 0, bool poisonList = false) {

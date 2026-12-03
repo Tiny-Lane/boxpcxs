@@ -1164,6 +1164,9 @@ bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
             // retries immediately; a never-uploaded page stays pending so
             // required submissions fail closed instead of publishing zeros.
             held.MarkPendingInitialSnapshot();
+            // The old physical mapping's completion ticket cannot certify
+            // the replacement page, even if its queue completes later.
+            held.bvhOutputPinned = false;
             MarkArenaPageDirtyLocked(outcome.page, held);
             const auto completion = arenaBvhCompletions.find(outcome.page);
             if (completion != arenaBvhCompletions.end()) {
@@ -1215,7 +1218,8 @@ bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
         held.physicalPfn = outcome.preIdentity.pfn;
         ++held.mappingRevision;
         held.lastMappingGen = 0ull;
-        held.ownership = ArenaPageOwnership::PendingInitialSnapshot;
+        held.MarkPendingInitialSnapshot();
+        held.bvhOutputPinned = false;
         held.readOnlyGuardArmFailures = 0u;
         held.readOnlyGuardRetryAfterMs = 0ull;
         held.lastLookedFrame = UINT64_MAX;

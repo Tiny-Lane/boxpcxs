@@ -1422,7 +1422,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     const auto* targetPlan = target.plan;
     const bool rectListExpandedByGs = target.rectListExpandedByGs;
     if (!targetPso || !targetRoot || !targetPlan) {
-        if (FAILED(target.failure) && target.failure != E_PENDING) {
+        if (FAILED(target.failure)) {
             RecordFailure("ExecuteIndirectX: demanded graphics PSO unavailable", 0x1E8,
                           _ReturnAddress(), target.failure, maxCount);
         }
@@ -1437,9 +1437,10 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         }
         g_translatedGfxNoOverlay.fetch_add(1ull, std::memory_order_relaxed);
         RecordGfxNoOverlayDiag(*binding, graphicsPipelineIdentity, true, static_cast<UINT>(kind));
-        return target.failure == E_PENDING
-            ? skipIndirect(IndirectSkipBucket::GfxPending, /*poisonList=*/false)
-            : skipIndirect(IndirectSkipBucket::GfxNoOverlay, /*poisonList=*/true);
+        const bool timedOut = target.failure == HRESULT_FROM_WIN32(ERROR_TIMEOUT) ||
+            target.failure == E_PENDING;
+        return skipIndirect(timedOut ? IndirectSkipBucket::GfxPending : IndirectSkipBucket::GfxNoOverlay,
+                            /*poisonList=*/true);
     }
     const auto& plan = *targetPlan;
     if (lastPipelineWasCompute || isMesh != plan.hasMs ||

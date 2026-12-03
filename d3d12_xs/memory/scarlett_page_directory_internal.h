@@ -78,12 +78,11 @@ inline uint64_t QpcDeltaUs(uint64_t start, uint64_t end) noexcept
     return secs * 1000000ull + (rem * 1000000ull) / s_freq;
 }
 
-// Unified CPU/GPU ownership and initial-publication state for an arena page.
+// Initial-publication state. BVH eviction pinning is independent of it.
 enum class ArenaPageOwnership : uint8_t {
     PendingInitialSnapshot = 0u, // Initial full CPU snapshot never uploaded to GPU yet.
     DeferredIncomplete     = 1u, // Initial read failed for a non-required submission; directory hidden.
     Active                 = 2u, // Published on GPU; future CPU writes merge as DWORD deltas.
-    GpuOutputPinned        = 3u, // GPU-written BVH output pinned against automatic reclaim/eviction.
 };
 
 // Per-page WriteWatch applicability classification so non-WriteWatch memory
@@ -358,6 +357,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
             page_dir_detail::ArenaPageOwnership::PendingInitialSnapshot;
         bool readOnlyGuardTracked = false;
         bool faultMapped = false;
+        bool bvhOutputPinned = false;
         std::shared_ptr<const void> lifetimeLease;
 
         [[nodiscard]] bool IsDirtyForGpuUpload() const noexcept { return dirtyIndex != SIZE_MAX; }
@@ -372,19 +372,15 @@ struct ScarlettTranslatedPageDirectory::Impl {
         }
         [[nodiscard]] bool IsBvhOutputPinned() const noexcept
         {
-            return ownership == page_dir_detail::ArenaPageOwnership::GpuOutputPinned;
+            return bvhOutputPinned;
         }
         void MarkUploadedActive() noexcept
         {
-            if (ownership != page_dir_detail::ArenaPageOwnership::GpuOutputPinned) {
-                ownership = page_dir_detail::ArenaPageOwnership::Active;
-            }
+            ownership = page_dir_detail::ArenaPageOwnership::Active;
         }
         void MarkPendingInitialSnapshot() noexcept
         {
-            if (ownership != page_dir_detail::ArenaPageOwnership::GpuOutputPinned) {
-                ownership = page_dir_detail::ArenaPageOwnership::PendingInitialSnapshot;
-            }
+            ownership = page_dir_detail::ArenaPageOwnership::PendingInitialSnapshot;
         }
     };
 

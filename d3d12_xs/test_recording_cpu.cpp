@@ -12,6 +12,7 @@
 #include "translated/graphics_resource_access.h"
 
 #include <cstdio>
+#include <thread>
 
 namespace {
 using namespace pc_compat::translated_shader_cache;
@@ -368,7 +369,26 @@ bool TestGraphicsPendingPromotion()
     slot.FinishLazyCompileFailure(attempt, E_FAIL, true);
     slot.PromotePendingCompile();
     if (slot.HasPendingCompilation() || promotions != 2 || slot.DemandStatus() != E_FAIL) return false;
-    std::puts("PASS Graphics demand distinguishes pending, retryable and terminal failure; promotion and stale attempts");
+    // Actual foreground demand may outlast speculative frame budget. A
+    // delayed publication must be observed, while a stalled compile reports
+    // a bounded error rather than masquerading as a successful draw.
+    Slot delayed;
+    std::jthread publisher;
+    if (!delayed.SetLazyCompile([&](uint64_t id) -> HRESULT {
+        publisher = std::jthread([&delayed, id] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            delayed.PublishLazyOverlay(id, {});
+        });
+        return S_FALSE;
+    })) return false;
+    if (delayed.ResolveDemandedOverlay(500u, 5u) != S_OK || !delayed.LoadRaw()) return false;
+    Slot stalled;
+    if (!stalled.SetLazyCompile([](uint64_t) { return S_FALSE; }) ||
+        stalled.ResolveDemandedOverlay(10u, 2u) != HRESULT_FROM_WIN32(ERROR_TIMEOUT) ||
+        stalled.DemandStatus() != E_PENDING) return false;
+    if (BvhEmptyUserData(true) || !BvhEmptyUserData(false)) return false;
+    std::puts("PASS Graphics demand waits for delayed publication, reports a bounded timeout, and rejects stale attempts");
+    std::puts("PASS BVH user data disables traversal only by explicit policy, not CPU completion");
     return true;
 }
 

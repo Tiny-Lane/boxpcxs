@@ -371,6 +371,27 @@ public:
             return lazyCompileReady.load(std::memory_order_acquire) && !LoadRaw();
         }
 
+        // Foreground demand is a correctness dependency, not speculative
+        // prewarm. Use one wall-clock deadline and do not consume the shared
+        // frame budget (which may already have been exhausted by other PSOs).
+        [[nodiscard]] HRESULT ResolveDemandedOverlay(uint32_t timeoutMs, uint32_t pollMs) noexcept
+        {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+            do {
+                if (const HRESULT hr = DemandStatus(); hr != E_PENDING) return hr;
+                PromotePendingCompile();
+                (void)TriggerLazyCompile();
+                if (const HRESULT hr = DemandStatus(); hr != E_PENDING) return hr;
+                const auto left = std::chrono::ceil<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now()).count();
+                if (left <= 0) break;
+                (void)WaitForPendingOverlay(static_cast<uint32_t>(
+                    (std::min)(left, static_cast<decltype(left)>((std::max)(1u, pollMs)))));
+            } while (std::chrono::steady_clock::now() < deadline);
+            const HRESULT hr = DemandStatus();
+            return hr == E_PENDING ? HRESULT_FROM_WIN32(ERROR_TIMEOUT) : hr;
+        }
+
         [[nodiscard]] HRESULT LastLazyCompileHr() const noexcept
         {
             return lazyCompileHr.load(std::memory_order_acquire);
@@ -680,9 +701,13 @@ public:
             return get() != nullptr;
         }
 
-        bool TriggerLazyCompile() const noexcept
+        // A real title bind is a useful prewarm signal even before the
+        // matching title root has been bound. Preparation uses the PSO spec.
+        void RequestDemandPrewarm() const noexcept
         {
-            return slot_ && slot_->TriggerLazyCompile();
+            if (!slot_ || slot_->LoadRaw()) return;
+            slot_->PromotePendingCompile();
+            (void)slot_->TriggerLazyCompile();
         }
 
         [[nodiscard]] const std::shared_ptr<TranslatedOverlaySlot>& Slot() const noexcept

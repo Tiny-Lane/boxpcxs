@@ -145,13 +145,13 @@ bool TryRecordTranslatedComputeOptimized(
         (activePso->ambientRole != pc_compat::translated_shader_cache::AmbientPassRole::None)
             ? activePso->ambientRole
             : plan.ambientRole;
-    const bool bvhTraversalReady =
-        self->bvhRaytracingActive &&
-        (!self->translatedPageDirectory || self->translatedPageDirectory->HasCompletedBvhBuild());
+    // CPU completion observation is only telemetry. Traversal can consume a
+    // prior GPU build in the same recording and can fault in mapped nodes.
+    const bool bvhTraversalEnabled = self->bvhRaytracingActive;
     const bool hasAmbientHook =
         !execIn.isIndirect &&
         ambientRole != pc_compat::translated_shader_cache::AmbientPassRole::None &&
-        pc_compat::ScarlettTranslatedAmbientPass::ShouldRunForBvhState(bvhTraversalReady);
+        pc_compat::ScarlettTranslatedAmbientPass::ShouldRunForBvhState(bvhTraversalEnabled);
     const bool tracksBvhBuild = !execIn.isIndirect && self->bvhRaytracingActive &&
         self->translatedPageDirectory && IsBvh4Constructor(*activePso);
     const bool readsBvhState = self->bvhRaytracingActive &&
@@ -467,8 +467,7 @@ bool TryRecordTranslatedComputeOptimized(
     specialCtx.resolveViewBias = &OptSpecialUdHelper::ResolveViewBias;
     specialCtx.resolveRootAddress = &OptSpecialUdHelper::ResolveRootAddress;
     specialCtx.dispatchThreadsX = rawThreadsX;
-    specialCtx.bvhEmpty = !readsBvhState || !self->translatedPageDirectory ||
-        !self->translatedPageDirectory->HasCompletedBvhBuild();
+    specialCtx.bvhEmpty = pc_compat::translated_shader_cache::BvhEmptyUserData(bvhTraversalEnabled);
 
     pc_compat::translated_shader_cache::TranslatedPageDirectoryBinding memBinding{};
     pc_compat::ScarlettTranslatedPageDirectory::BvhBuildCompletionTicket slotMemoryBvhCompletion{};
@@ -1743,14 +1742,14 @@ bool TryRecordTranslatedComputeOptimized(
     }
     ComPtr<ID3D12Resource> ambientWrittenResource;
     bool recordedAmbient = false;
-    const bool bvhEnabled = bvhTraversalReady;
+    const bool bvhEnabled = bvhTraversalEnabled;
     if (ambientRole != pc_compat::translated_shader_cache::AmbientPassRole::None) {
         pc_compat::ScarlettTranslatedAmbientPass::NoteDispatchSeen(execIn.isIndirect);
     }
     if (ambientRole != pc_compat::translated_shader_cache::AmbientPassRole::None &&
         pc_compat::ScarlettTranslatedAmbientPass::ShouldRunForBvhState(bvhEnabled)) {
-        // When traversal is enabled, leave the title's lighting outputs intact
-        // while GPU-side BVH completion and hit coverage are still unknown.
+        // Automatic estimates are for explicitly disabled traversal only;
+        // never replace valid lighting simply because a CPU marker is late.
         if (hasAmbientHook && state.viewHeap && descriptors) {
             ID3D12Device* dev = resolveCtx.desktopDevice;
             ComPtr<ID3D12Device> fallbackDev;
@@ -2141,9 +2140,8 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
             self->lastPipelineWasCompute = false;
             self->computeRecording.OnGraphicsPipelineBound();
             const auto& binding = self->graphicsRecording.Active();
-            if (!binding->pipeline && binding->titleRoot &&
-                binding->titleRoot == self->lastBoundTitleRoot) {
-                (void)binding->translatedOverlay.TriggerLazyCompile();
+            if (binding && !binding->pipeline) {
+                binding->translatedOverlay.RequestDemandPrewarm();
             }
             if (pc_compat::TraceEnabled()) {
                 static std::atomic<uint64_t> s_bindC8Trace{0};

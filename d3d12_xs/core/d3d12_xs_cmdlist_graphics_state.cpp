@@ -56,7 +56,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRootSignatureX(ScarlettCo
         self->desktopGraphicsRootClobbered = false;
         if (!self->lastPipelineWasCompute && self->graphicsPipelineIdentity &&
             binding && binding->titleRoot == titleRoot && !binding->pipeline) {
-            (void)binding->translatedOverlay.TriggerLazyCompile();
+            binding->translatedOverlay.RequestDemandPrewarm();
         }
     }
     if (pc_compat::TraceEnabled()) {
