@@ -3556,6 +3556,124 @@ static int TestWindowedSrvBacking()
     return 0;
 }
 
+// Real XMem physical alias oracle: two 4 MiB VAs share an immutable GPU
+// snapshot, diverge on remap, and reconverge without overwriting in-flight bytes.
+static int TestPhysicalSrvBacking()
+{
+    using Microsoft::WRL::ComPtr;
+    const HMODULE xmem = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll");
+    if (!xmem) {
+        std::puts("SKIP: physical SRV backing (xmem unavailable)");
+        return 0;
+    }
+    using AllocFn = BOOL(WINAPI*)(ULONGLONG, PULONG_PTR, PULONG_PTR);
+    using MapFn = PVOID(WINAPI*)(PVOID, ULONG_PTR, PULONG_PTR);
+    using FreeFn = BOOL(WINAPI*)(ULONG_PTR, PULONG_PTR);
+    const auto reserve = std::bit_cast<XMemVirtualAllocFn>(GetProcAddress(xmem, "XMemVirtualAlloc"));
+    const auto alloc = std::bit_cast<AllocFn>(GetProcAddress(xmem, "XMemAllocatePhysicalPages"));
+    const auto map = std::bit_cast<MapFn>(GetProcAddress(xmem, "XMemMapPhysicalPages"));
+    const auto freePages = std::bit_cast<FreeFn>(GetProcAddress(xmem, "XMemFreePhysicalPages"));
+    if (!reserve || !alloc || !map || !freePages) return 2;
+    constexpr ULONG_PTR pages = 64;
+    constexpr UINT64 bytes = pages * 65536ull;
+    constexpr size_t words = bytes / sizeof(uint32_t);
+    constexpr size_t changedWord = 262147;
+    ULONG_PTR pfns[2 * pages]{}, count = 2 * pages;
+    if (!alloc(0x280ull, &count, pfns) || count != 2 * pages) return 2;
+    auto* a = static_cast<uint32_t*>(reserve(nullptr, bytes, MEM_RESERVE | 0x20400000u, 0x21ull, PAGE_READWRITE));
+    auto* b = static_cast<uint32_t*>(reserve(nullptr, bytes, MEM_RESERVE | 0x20400000u, 0x21ull, PAGE_READWRITE));
+    if (!a || !b || map(a, pages, pfns) != a || map(b, pages, pfns) != b) return 2;
+    std::fill_n(a, words, 0x12345678u);
+    const HMODULE dll = LoadLibraryW(L"d3d12.dll");
+    const auto createDevice = dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(dll, "D3D12CreateDevice")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!createDevice || FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) return 2;
+    auto backing = pc_compat::ScarlettSrvBackingResolver::Create(device.Get(), nullptr);
+    if (!backing) return 2;
+    using Srv = pc_compat::ScarlettDescriptorBridge::NativeSrv;
+    const auto decode = [&](uint32_t* va, Srv& srv) {
+        std::array<uint8_t, 64> resource{}, view{};
+        const auto put = [](auto& data, size_t offset, auto value) {
+            std::memcpy(data.data() + offset, &value, sizeof(value));
+        };
+        put(resource, 0x00, UINT{D3D12_RESOURCE_DIMENSION_BUFFER});
+        put(resource, 0x10, bytes);
+        put(view, 0x00, UINT{DXGI_FORMAT_UNKNOWN});
+        put(view, 0x04, UINT{D3D12_SRV_DIMENSION_BUFFER});
+        put(view, 0x08, UINT{D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING});
+        put(view, 0x18, static_cast<UINT>(words));
+        put(view, 0x1c, UINT{4});
+        put(view, 0x28, reinterpret_cast<UINT64>(va));
+        return SUCCEEDED(backing->Decode(resource.data(), view.data(), srv)) &&
+            srv.resource && srv.resource->GetDesc().Width == bytes &&
+            srv.desc.Buffer.FirstElement == 0 && srv.desc.Buffer.NumElements == words;
+    };
+    Srv oldA{}, oldB{}, newA{}, newB{}, other{}, again{};
+    if (!decode(a, oldA) || !decode(b, oldB) ||
+        oldA.resource.Get() != oldB.resource.Get() || backing->LiveUmaBufferBytes() != bytes) {
+        std::puts("FAIL: physical SRV aliases must share one 4 MiB resource");
+        return 1;
+    }
+    b[changedWord] = 0xabcdef01u;
+    if (!decode(b, newB) || !decode(a, newA) || newB.resource.Get() == oldA.resource.Get() ||
+        newA.resource.Get() != newB.resource.Get() || backing->LiveUmaBufferBytes() != bytes) return 1;
+    if (map(b, pages, pfns + pages) != b) return 2;
+    std::fill_n(b, words, 0xfedcba98u);
+    if (!decode(b, other) || other.resource.Get() == newA.resource.Get() ||
+        backing->LiveUmaBufferBytes() != 2 * bytes) return 1;
+    if (map(b, pages, pfns) != b || !decode(b, again) ||
+        again.resource.Get() != newA.resource.Get()) return 1;
+
+    // Keep each historical resource alive through an actual GPU copy.
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+    auto desc = oldA.resource->GetDesc();
+    desc.Width = 3 * bytes;
+    ComPtr<ID3D12Resource> readback;
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))) ||
+        FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) ||
+        FAILED(device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0, qd.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&list))) ||
+        FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return 2;
+    list->CopyBufferRegion(readback.Get(), 0, oldA.resource.Get(), 0, bytes);
+    list->CopyBufferRegion(readback.Get(), bytes, newB.resource.Get(), 0, bytes);
+    list->CopyBufferRegion(readback.Get(), 2 * bytes, other.resource.Get(), 0, bytes);
+    if (FAILED(list->Close())) return 2;
+    ID3D12CommandList* lists[]{list.Get()};
+    queue->ExecuteCommandLists(1, lists);
+    if (FAILED(queue->Signal(fence.Get(), 1)) ||
+        FAILED(fence->SetEventOnCompletion(1, nullptr))) return 2;
+    void* mapped = nullptr;
+    const D3D12_RANGE range{0, 3 * bytes};
+    if (FAILED(readback->Map(0, &range, &mapped)) || !mapped) return 2;
+    const auto* data = static_cast<const uint32_t*>(mapped);
+    bool exact = true;
+    for (size_t i = 0; i < words; ++i) {
+        if (data[i] != 0x12345678u ||
+            data[words + i] != (i == changedWord ? 0xabcdef01u : 0x12345678u) ||
+            data[2 * words + i] != 0xfedcba98u) {
+            exact = false;
+            break;
+        }
+    }
+    const D3D12_RANGE noWrite{0, 0};
+    readback->Unmap(0, &noWrite);
+    if (map(a, pages, nullptr) != a || map(b, pages, nullptr) != b ||
+        !VirtualFree(a, 0, MEM_RELEASE) || !VirtualFree(b, 0, MEM_RELEASE) ||
+        !freePages(2 * pages, pfns)) return 2;
+    if (!exact) return 1;
+    std::puts("PASS: 2 x 4 MiB physical SRVs share 4 MiB GPU backing; mutation and A-B-A remap, 12 MiB exact GPU readback");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     using TableMemo = pc_compat::d3d12_internal::uma_refresh_detail::ThreadLocalScratch;
@@ -3565,6 +3683,8 @@ int main(int argc, char** argv)
         const int binding = TestNativeBackingRetirement();
         return binding == 0 ? TestNativeSlotSubmissionRetirement() : binding;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--physical-srv") == 0) return TestPhysicalSrvBacking();
+    if (const int physical = TestPhysicalSrvBacking(); physical != 0) return physical;
     if (const int window = TestWindowedSrvBacking(); window != 0) return window;
     if (argc == 2 && std::strcmp(argv[1], "--windowed-srv") == 0) return 0;
     if (const int backing = TestNativeBackingRetirement(); backing != 0) return backing;

@@ -369,11 +369,16 @@ private:
     static_assert(offsetof(D3D12_RESOURCE_DESC, Flags) == 0x30u);
 
     struct UmaBufferKey {
-        UINT64 address = 0;
+        UINT64 address = 0; // CPU VA, or first PFN for explicit physical spans
         UINT64 bytes = 0;
+        UINT64 physicalByteOffset = 0;
+        bool physical = false;
         bool operator<(const UmaBufferKey& o) const noexcept
         {
-            return address != o.address ? address < o.address : bytes < o.bytes;
+            if (physical != o.physical) return physical < o.physical;
+            if (address != o.address) return address < o.address;
+            if (physicalByteOffset != o.physicalByteOffset) return physicalByteOffset < o.physicalByteOffset;
+            return bytes < o.bytes;
         }
     };
 
@@ -487,7 +492,8 @@ private:
                               UINT64* droppedTexBytesOut = nullptr,
                               UINT64* droppedBufBytesOut = nullptr) noexcept;
     HRESULT GetOrCreateUploadBuffer(UINT64 titleAddr, UINT64 copyBytes,
-                                    Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
+                                    Microsoft::WRL::ComPtr<ID3D12Resource>& out,
+                                    bool allowPhysical = true) noexcept;
     HRESULT GetOrCreateFallbackBuffer(Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
     enum class TagBufferKind { None, Reserved, CommittedL0, CommittedDefault };
     struct TagBufferCreation {

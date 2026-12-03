@@ -1,5 +1,6 @@
 #include "../scarlett_srv_backing.h"
 #include "../memory/scarlett_upload_policy.h"
+#include "../memory/scarlett_mapped_identity.h"
 #include "../scarlett_resource_format_policy.h"
 
 namespace pc_compat {
@@ -407,7 +408,7 @@ UINT64 ScarlettSrvBackingResolver::TrimUmaBuffersTo(UINT64 targetBytes) noexcept
 
 HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
     UINT64 titleAddr, UINT64 copyBytes,
-    Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept
+    Microsoft::WRL::ComPtr<ID3D12Resource>& out, bool allowPhysical) noexcept
 {
     out.Reset();
     const UINT64 allocBytes = srv_backing::AlignUp256(copyBytes);
@@ -416,9 +417,25 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
     }
     const UINT64 backingBytes = srv_backing::RoundUploadRecycleBucketBytes(allocBytes);
     const bool usePersistentPool = (backingBytes >= srv_backing::UmaUploadRecyclePool::kMinRecycleBytes);
-    const UmaBufferKey key{titleAddr, allocBytes};
-    const auto shard = ((titleAddr >> 8u) ^ (titleAddr >> 20u) ^ (allocBytes >> 8u)) % umaBufferCreationLocks_.size();
+    // Only explicit, fully committed physical spans can share immutable snapshots.
+    const auto physical = allowPhysical
+        ? mapped_identity::QueryDirectPhysicalSpan(titleAddr, static_cast<SIZE_T>(copyBytes))
+        : mapped_identity::DirectPhysicalSpan{};
+    const UmaBufferKey key = physical.Valid()
+        ? UmaBufferKey{physical.firstPfn, copyBytes, physical.byteOffset, true}
+        : UmaBufferKey{titleAddr, allocBytes, 0ull, false};
+    const auto shard = (key.address ^ (key.address >> 12u) ^
+                        (key.bytes >> 8u) ^ key.physicalByteOffset) % umaBufferCreationLocks_.size();
     std::unique_lock creationLock(umaBufferCreationLocks_[shard]);
+    const auto mappingCurrent = [&]() noexcept {
+        return !key.physical || physical.SameObservation(
+            mapped_identity::QueryDirectPhysicalSpan(titleAddr, static_cast<SIZE_T>(copyBytes)));
+    };
+    const auto retryUnshared = [&]() noexcept {
+        creationLock.unlock();
+        return GetOrCreateUploadBuffer(titleAddr, copyBytes, out, false);
+    };
+    if (!mappingCurrent()) return retryUnshared();
     const UINT64 ownerEpoch = umaTextureResolverEpoch_.load(std::memory_order_acquire);
     Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
     UINT64 cachedCopyBytes = 0ull;
@@ -444,11 +461,13 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
     // buffer bytes are unchanged. If cached bytes changed, allocate a fresh UPLOAD buffer
     // and retire the previous one so in-flight GPU draws never read torn or overwritten data.
     constexpr UINT64 kFullDigestMaxBytes = 256ull * 1024ull;
-    const bool fullDigest = (copyBytes <= kFullDigestMaxBytes);
+    // Sampling cannot establish equivalence of different virtual aliases.
+    const bool fullDigest = key.physical || (copyBytes <= kFullDigestMaxBytes);
     uint64_t digestLo = 0ull;
     uint64_t digestHi = 0ull;
     const bool hasDigest = srv_backing::SafeHashUmaBytes128(
         titleAddr, copyBytes, fullDigest, digestLo, digestHi);
+    if (key.physical && (!hasDigest || !mappingCurrent())) return retryUnshared();
     if (buffer && hasDigest && cachedHasDigest &&
         cachedCopyBytes == copyBytes &&
         cachedDigestLo == digestLo &&
@@ -505,12 +524,22 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
             dstBytes = static_cast<std::byte*>(mapped);
             mappedLocally = true;
         }
-        srv_backing::CopyUmaBytesWithPageFallback(titleAddr, dstBytes, copyBytes, allocBytes);
+        bool copied = true;
+        if (key.physical) {
+            // The cache digest describes the bytes actually copied, not an earlier observation.
+            copied = srv_backing::SafeHashUmaBytes128(
+                titleAddr, copyBytes, true, digestLo, digestHi, dstBytes);
+            if (copied && allocBytes > copyBytes) {
+                std::memset(dstBytes + copyBytes, 0, static_cast<size_t>(allocBytes - copyBytes));
+            }
+        } else {
+            srv_backing::CopyUmaBytesWithPageFallback(titleAddr, dstBytes, copyBytes, allocBytes);
+        }
         if (mappedLocally) {
             const D3D12_RANGE written{0, static_cast<SIZE_T>(allocBytes)};
             dstRes.Unmap(0, &written);
         }
-        return true;
+        return copied && mappingCurrent();
     };
 
     const auto finishEvictionAndBudget = [&](
@@ -557,7 +586,12 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
         if (FAILED(hr) || !fresh) {
             return FAILED(hr) ? hr : E_FAIL;
         }
-        const bool storeDigest = copyIntoUploadResource(*fresh.Get(), freshMapped) && hasDigest;
+        if (!copyIntoUploadResource(*fresh.Get(), freshMapped)) {
+            (void)recyclePool.TryRecycleOrForget(this, device_.Get(), ownerEpoch, fresh);
+            fresh.Reset();
+            return key.physical ? retryUnshared() : E_FAIL;
+        }
+        const bool storeDigest = hasDigest;
 
         TextureEvictionFn evictionFn = nullptr;
         void* evictionCtx = nullptr;
@@ -636,7 +670,12 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
     if (FAILED(hr) || !created) {
         return FAILED(hr) ? hr : E_FAIL;
     }
-    const bool storeDigest = copyIntoUploadResource(*created.Get(), createdMapped) && hasDigest;
+    if (!copyIntoUploadResource(*created.Get(), createdMapped)) {
+        (void)recyclePool.TryRecycleOrForget(this, device_.Get(), ownerEpoch, created);
+        created.Reset();
+        return key.physical ? retryUnshared() : E_FAIL;
+    }
+    const bool storeDigest = hasDigest;
 
     TextureEvictionFn evictionFn = nullptr;
     void* evictionCtx = nullptr;

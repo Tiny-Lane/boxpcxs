@@ -641,7 +641,7 @@ inline __declspec(noinline) int SafeTryVerifyOrCopyCbv128(
 // hashes head (8 KiB), tail (8 KiB), and 64 evenly spaced 256-byte stripes across the span.
 inline __declspec(noinline) bool SafeHashUmaBytes128(
     UINT64 address, UINT64 copyBytes, bool fullHash,
-    uint64_t& outLo, uint64_t& outHi) noexcept
+    uint64_t& outLo, uint64_t& outHi, std::byte* copyDst = nullptr) noexcept
 {
     outLo = 0ull;
     outHi = 0ull;
@@ -657,7 +657,11 @@ inline __declspec(noinline) bool SafeHashUmaBytes128(
     InitUmaDigest128State(copyBytes, a0, a1, a2, a3);
 
     __try {
-        SampleOrCopyUmaDigest128Unchecked<false>(src, nullptr, copyBytes, fullHash, a0, a1, a2, a3);
+        if (copyDst) {
+            SampleOrCopyUmaDigest128Unchecked<true>(src, copyDst, copyBytes, fullHash, a0, a1, a2, a3);
+        } else {
+            SampleOrCopyUmaDigest128Unchecked<false>(src, nullptr, copyBytes, fullHash, a0, a1, a2, a3);
+        }
     } __except (uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
         return false;
     }
