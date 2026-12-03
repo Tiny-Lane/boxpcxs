@@ -244,10 +244,15 @@ int main()
     std::uint32_t age = 0;
     bool hasPriv = false;
     std::uint32_t denyReason = 99;
-    CHECK(Slot<HRESULT(WINAPI*)(void*, void*, std::uint64_t*)>(users, 0x48)(users, userHandle, &xuid) == S_OK);
+    CHECK(Slot<HRESULT(WINAPI*)(void*, void*, std::uint64_t*)>(users, 0x58)(users, userHandle, &xuid) == S_OK);
     CHECK(xuid == 0x000901F012345678ULL);
-    CHECK(Slot<HRESULT(WINAPI*)(void*, void*, std::uint64_t*)>(users, 0x50)(users, userHandle, &localId) == S_OK);
+    CHECK(Slot<HRESULT(WINAPI*)(void*, void*, std::uint64_t*)>(users, 0x48)(users, userHandle, &localId) == S_OK);
     CHECK(localId == 0x0000000100000001ULL);
+    void* foundUser = nullptr;
+    using FindUser = HRESULT(WINAPI*)(void*, std::uint64_t, void**);
+    CHECK(Slot<FindUser>(users, 0x50)(users, localId, &foundUser) == S_OK && foundUser == userHandle);
+    CHECK(Slot<FindUser>(users, 0x60)(users, xuid, &foundUser) == S_OK && foundUser == userHandle);
+    CHECK(FAILED(Slot<FindUser>(users, 0x60)(users, 0, &foundUser)) && foundUser == nullptr);
     CHECK(Slot<HRESULT(WINAPI*)(void*, void*, bool*)>(users, 0x68)(users, userHandle, &isGuest) == S_OK);
     CHECK(!isGuest);
     CHECK(Slot<HRESULT(WINAPI*)(void*, void*, std::uint32_t*)>(users, 0x70)(users, userHandle, &state) == S_OK);

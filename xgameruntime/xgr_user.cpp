@@ -1,6 +1,7 @@
 #include "xgr_internal.h"
 
 #include <cstring>
+#include <XUser.h>
 
 namespace xgr {
 
@@ -72,20 +73,16 @@ std::uint64_t WINAPI UsersAddResult(StubObject*, XAsyncBlockLayout*, void** newU
     return S_OK;
 }
 
-std::uint64_t WINAPI UsersGetLocalId(StubObject*, void*, std::uint64_t* localId)
+HRESULT WINAPI UsersGetLocalId(StubObject*, XUserHandle, XUserLocalId* localId) noexcept
 {
-    if (!localId) {
-        return static_cast<std::uint64_t>(E_POINTER);
-    }
-    *localId = g_fakeUser.localId;
+    if (!localId) return E_POINTER;
+    localId->value = g_fakeUser.localId;
     return S_OK;
 }
 
-std::uint64_t WINAPI UsersGetId(StubObject*, void*, std::uint64_t* userId)
+HRESULT WINAPI UsersGetId(StubObject*, XUserHandle, std::uint64_t* userId) noexcept
 {
-    if (!userId) {
-        return static_cast<std::uint64_t>(E_POINTER);
-    }
+    if (!userId) return E_POINTER;
     *userId = g_fakeUser.xuid;
     if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
         static volatile LONG s_hits = 0;
@@ -93,6 +90,26 @@ std::uint64_t WINAPI UsersGetId(StubObject*, void*, std::uint64_t* userId)
             Trace("Users::XUserGetId -> 0x%llX", static_cast<unsigned long long>(g_fakeUser.xuid));
         }
     }
+    return S_OK;
+}
+
+// GDKX Find calls take an ID by value and return an opaque user handle.
+// They must never write the numeric ID to the handle output.
+HRESULT WINAPI UsersFindById(StubObject*, std::uint64_t id, XUserHandle* out) noexcept
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (id != g_fakeUser.xuid) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    *out = reinterpret_cast<XUserHandle>(&g_fakeUser);
+    return S_OK;
+}
+
+HRESULT WINAPI UsersFindByLocalId(StubObject*, XUserLocalId id, XUserHandle* out) noexcept
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (id.value != g_fakeUser.localId) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    *out = reinterpret_cast<XUserHandle>(&g_fakeUser);
     return S_OK;
 }
 
@@ -342,10 +359,11 @@ void** UsersVtable() noexcept
         slots[0x28 / sizeof(void*)] = reinterpret_cast<void*>(&UsersCompare);
         slots[0x38 / sizeof(void*)] = reinterpret_cast<void*>(&UsersAddAsync);
         slots[0x40 / sizeof(void*)] = reinterpret_cast<void*>(&UsersAddResult);
-        slots[0x48 / sizeof(void*)] = reinterpret_cast<void*>(&UsersGetId);
-        slots[0x50 / sizeof(void*)] = reinterpret_cast<void*>(&UsersGetLocalId);
-        slots[0x58 / sizeof(void*)] = reinterpret_cast<void*>(&UsersGetLocalId);
-        slots[0x60 / sizeof(void*)] = reinterpret_cast<void*>(&UsersGetId);
+        // GDKX 261000 xgameruntime.lib XUser wrappers dispatch to these offsets.
+        slots[0x48 / sizeof(void*)] = reinterpret_cast<void*>(&UsersGetLocalId);
+        slots[0x50 / sizeof(void*)] = reinterpret_cast<void*>(&UsersFindByLocalId);
+        slots[0x58 / sizeof(void*)] = reinterpret_cast<void*>(&UsersGetId);
+        slots[0x60 / sizeof(void*)] = reinterpret_cast<void*>(&UsersFindById);
         slots[0x68 / sizeof(void*)] = reinterpret_cast<void*>(&UsersGetIsGuest);
         slots[0x70 / sizeof(void*)] = reinterpret_cast<void*>(&UsersGetState);
         slots[0x80 / sizeof(void*)] = reinterpret_cast<void*>(&UsersGetGamerPictureAsync);
