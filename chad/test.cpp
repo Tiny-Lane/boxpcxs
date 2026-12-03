@@ -275,7 +275,7 @@ bool TestRealDspGainAndMemoryBounds(const ChadApi& api)
           status->result == S_OK);
 
     std::array<float, 5> data{1.0f, -0.5f, 0.25f, -1.0f, 42.0f};
-    XDspSubmitCommandDesc desc{0.5f, 1.0f, data.data(), data.data(), nullptr};
+    XDspSubmitCommandDesc desc{0.5f, 0.5f, data.data(), data.data(), nullptr};
     UINT32 id = 0u;
     CHECK(api.submit(stream, &desc, &id) == S_OK);
     const std::array<float, 5> expected{0.5f, -0.25f, 0.125f, -0.5f, 42.0f};
@@ -323,7 +323,7 @@ bool TestRealDspGainAndMemoryBounds(const ChadApi& api)
     auto fft = gainConfig;
     fft.streamType = 2u;
     fft.channels = 1u;
-    CHECK(api.activate(session, &fft, &unknownStatus, &unknown) == E_NOTIMPL);
+    CHECK(api.activate(session, &fft, &unknownStatus, &unknown) == E_INVALIDARG); // Invalid FFT block size.
     CHECK(api.deactivate(stream) == S_OK);
     CHECK(status->lastSubmittedCommandSequence == 1u && status->lastProcessedCommandSequence == 1u &&
           status->result == S_OK);
@@ -358,7 +358,7 @@ bool TestRealDspConvolution(const ChadApi& api)
     std::array<float, 4> output{};
     // Scarlett callers broadcast 1.0f to both param0 and param1 on pure-wet reverb buses;
     // convolution output must be pure-wet (wet * param0) with ZERO dry leak from param1.
-    XDspSubmitCommandDesc desc{0.5f, 0.125f, impulse.data(), output.data(), nullptr};
+    XDspSubmitCommandDesc desc{0.5f, 0.5f, impulse.data(), output.data(), nullptr};
     UINT32 id = 0u;
     CHECK(api.submit(stream, &desc, &id) == S_OK);
     const std::array<float, 4> expectedFirst{0.0f, 0.0f, 0.0f, 0.25f};
@@ -392,7 +392,7 @@ bool TestRealDspConvolution(const ChadApi& api)
     HANDLE wetOnlyStream = nullptr;
     XDspStreamStatus* wetOnlyStatus = nullptr;
     CHECK(api.activate(session, &config, &wetOnlyStatus, &wetOnlyStream) == S_OK);
-    XDspSubmitCommandDesc wetOnlyDesc{0.5f, 1.0f, impulse.data(), output.data(), nullptr};
+    XDspSubmitCommandDesc wetOnlyDesc{0.5f, 0.5f, impulse.data(), output.data(), nullptr};
     CHECK(api.submit(wetOnlyStream, &wetOnlyDesc, &id) == S_OK);
     CHECK(output == expectedFirst && id == 1u &&
           wetOnlyStatus->lastSubmittedCommandSequence == id && wetOnlyStatus->lastProcessedCommandSequence == id);
@@ -420,7 +420,7 @@ bool TestRealDspFftIr(const ChadApi& api)
     CHECK(api.activate(session, &config, &status, &stream) == S_OK);
     const std::array<float, 4> impulse{1.0f, 0.0f, 0.0f, 0.0f};
     std::array<float, 4> output{};
-    const XDspSubmitCommandDesc desc{1.0f, 0.0f, impulse.data(), output.data(), nullptr};
+    const XDspSubmitCommandDesc desc{1.0f, 1.0f, impulse.data(), output.data(), nullptr};
     UINT32 id = 0u;
     CHECK(api.submit(stream, &desc, &id) == S_OK);
     CHECK(id == 1u && status->lastSubmittedCommandSequence == id &&
@@ -452,7 +452,7 @@ bool TestDefaultOnRealDspAndDisableToggle(const ChadApi& api)
 
     const std::array<float, 4> in{2.0f, -4.0f, 1.0f, 0.5f};
     std::array<float, 4> out{};
-    XDspSubmitCommandDesc desc{0.5f, 0.0f, in.data(), out.data(), nullptr};
+    XDspSubmitCommandDesc desc{0.5f, 0.5f, in.data(), out.data(), nullptr};
     UINT32 cmdId = 0u;
     CHECK(api.submit(stream, &desc, &cmdId) == S_OK);
     const std::array<float, 4> expectedGain{1.0f, -2.0f, 0.5f, 0.25f};
@@ -480,6 +480,55 @@ bool TestDefaultOnRealDspAndDisableToggle(const ChadApi& api)
     return true;
 }
 
+bool TestFftAndScaleRamp(const ChadApi& api)
+{
+    HANDLE session = nullptr;
+    CHECK(api.connect(nullptr, 0u, 2u, 8u, 2u, &session) == S_OK);
+    for (UINT32 frames : {512u, 1024u, 2048u}) {
+        for (UINT32 mode : {0u, 4u}) {
+            XDspActivateConfig forward{2u, mode, frames, 1u, 0u, nullptr};
+            XDspActivateConfig inverse{3u, mode, frames, 1u, 0u, nullptr};
+            XDspStreamStatus *fs = nullptr, *is = nullptr;
+            HANDLE f = nullptr, inv = nullptr;
+            CHECK(api.activate(session, &forward, &fs, &f) == S_OK);
+            CHECK(api.activate(session, &inverse, &is, &inv) == S_OK);
+            std::vector<float> input(frames), multiplier(frames, 0.5f), spectrum(frames), output(frames);
+            for (UINT32 i = 0; i < frames; ++i) {
+                input[i] = static_cast<float>(0.25 + 0.5 * std::cos(6.283185307179586 * 7.0 * i / frames));
+            }
+            XDspSubmitCommandDesc fd{0.0f, 0.0f, input.data(), spectrum.data(), multiplier.data()};
+            XDspSubmitCommandDesc id{0.0f, 0.0f, spectrum.data(), output.data(), nullptr};
+            UINT32 seq = 0;
+            CHECK(api.submit(f, &fd, &seq) == S_OK && seq == 1u);
+            CHECK(std::fabs(spectrum[0] - frames * 0.125f) < 1e-3f);
+            CHECK(std::fabs(spectrum[14] - frames * 0.125f) < 1e-3f);
+            CHECK(std::fabs(spectrum[15]) < 1e-3f);
+            CHECK(api.submit(inv, &id, &seq) == S_OK && seq == 1u);
+            for (UINT32 i = 0; i < frames; ++i) CHECK(std::fabs(output[i] - input[i] * 0.5f) < 1e-5f);
+            id.blockBufferMultiplier = multiplier.data();
+            CHECK(api.submit(inv, &id, &seq) == E_INVALIDARG);
+            CHECK(api.deactivate(f) == S_OK && api.deactivate(inv) == S_OK);
+        }
+    }
+    for (UINT32 mode : {0u, 2u}) {
+        XDspActivateConfig cfg{1u, mode, 4u, 2u, 0u, nullptr};
+        XDspStreamStatus* status = nullptr;
+        HANDLE stream = nullptr;
+        CHECK(api.activate(session, &cfg, &status, &stream) == S_OK);
+        std::array<float, 8> input{1,1,1,1,1,1,1,1}, output{};
+        XDspSubmitCommandDesc d{0.0f, 1.0f, input.data(), output.data(), nullptr};
+        UINT32 seq = 0;
+        CHECK(api.submit(stream, &d, &seq) == S_OK);
+        for (UINT32 i = 0; i < 4; ++i) for (UINT32 c = 0; c < 2; ++c) {
+            CHECK(output[mode == 2u ? c*4u+i : i*2u+c] == i*0.25f);
+        }
+        CHECK(api.deactivate(stream) == S_OK);
+    }
+    CHECK(api.disconnect(session) == S_OK);
+    std::puts("PASS: FFT/IFFT 512/1024/2048 Cartesian/polar, multiplier and stereo scale ramps");
+    return true;
+}
+
 bool TestLongMode0IrFullConvolution(const ChadApi& api)
 {
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
@@ -503,7 +552,7 @@ bool TestLongMode0IrFullConvolution(const ChadApi& api)
     std::vector<float> impulse(1024u, 0.0f);
     impulse[0] = 1.0f;
     std::vector<float> out(1024u, 0.0f);
-    XDspSubmitCommandDesc desc{1.0f, 0.0f, impulse.data(), out.data(), nullptr};
+    XDspSubmitCommandDesc desc{1.0f, 1.0f, impulse.data(), out.data(), nullptr};
     UINT32 cmdId = 0u;
     CHECK(api.submit(streamTrunc, &desc, &cmdId) == S_OK);
     CHECK(cmdId == 1u && statusTrunc->lastSubmittedCommandSequence == 1u &&
@@ -529,7 +578,7 @@ bool TestLongMode0IrFullConvolution(const ChadApi& api)
 
     std::vector<float> toneIn(1024u, 0.8f);
     toneIn[1] = -0.4f;
-    XDspSubmitCommandDesc descGain{0.5f, 0.0f, toneIn.data(), out.data(), nullptr};
+    XDspSubmitCommandDesc descGain{0.5f, 0.5f, toneIn.data(), out.data(), nullptr};
     CHECK(api.submit(streamZero, &descGain, &cmdId) == S_OK);
     CHECK(cmdId == 1u && statusZero->lastSubmittedCommandSequence == 1u &&
           statusZero->lastProcessedCommandSequence == 1u && statusZero->result == S_OK);
@@ -602,8 +651,8 @@ bool TestCrossDllSharedHostAndMultiBlockFft(const ChadApi& api)
     std::vector<float> out0(1024u, 0.0f);
     std::vector<float> out1(1024u, 0.0f);
     UINT32 cmdId = 0u;
-    XDspSubmitCommandDesc d0{1.0f, 0.0f, impulse.data(), out0.data(), nullptr};
-    XDspSubmitCommandDesc d1{1.0f, 0.0f, silence.data(), out1.data(), nullptr};
+    XDspSubmitCommandDesc d0{1.0f, 1.0f, impulse.data(), out0.data(), nullptr};
+    XDspSubmitCommandDesc d1{1.0f, 1.0f, silence.data(), out1.data(), nullptr};
     CHECK(api.submit(stream, &d0, &cmdId) == S_OK);
     CHECK(api.submit(stream, &d1, &cmdId) == S_OK);
     CHECK(std::fabs(out0[0] - 0.5f) < 1e-4f);
@@ -701,7 +750,7 @@ bool TestPlanarStereoAndScarlettFftIrModes(const ChadApi& api)
     CHECK(std::fabs(stereoPlanarOut[0] - 0.75f) < 1e-4f);
     CHECK(std::fabs(stereoPlanarOut[5]) < 1e-4f);
     CHECK(std::fabs(stereoPlanarOut[1024]) < 1e-4f);
-    CHECK(std::fabs(stereoPlanarOut[1024 + 5] - 0.75f) < 1e-4f);
+    CHECK(std::fabs(stereoPlanarOut[1024 + 5] - 0.50f) < 1e-4f); // Independent right-channel IR.
     CHECK(api.deactivate(hM10) == S_OK);
 
     // 3. Burst activation of 30 streams with 2048-tap IRs exercises the shared FFT plan cache.
@@ -758,6 +807,7 @@ int main()
         TestRealDspConvolution(api) &&
         TestRealDspFftIr(api) &&
         TestDefaultOnRealDspAndDisableToggle(api) &&
+        TestFftAndScaleRamp(api) &&
         TestLongMode0IrFullConvolution(api) &&
         TestCrossDllSharedHostAndMultiBlockFft(api) &&
         TestPlanarStereoAndScarlettFftIrModes(api);

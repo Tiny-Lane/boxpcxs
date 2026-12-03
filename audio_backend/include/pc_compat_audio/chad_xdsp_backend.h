@@ -102,6 +102,8 @@ private:
         bool               active            = false;
         uint32_t           blockSamples      = kXDspDefaultBlockSamples;
         uint32_t           channels          = 1u;
+        uint32_t           processType       = 1u;
+        bool               polarFormat       = false;
         uint32_t           nextCommandId     = 1u;
         uint64_t           commandsSubmitted = 0u;
         XDspStreamStatus   status{1u, 0u, 0u, 0u};

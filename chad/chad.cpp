@@ -93,8 +93,14 @@ struct SoftwareDsp {
     std::vector<float> tapInterleaved;
     audio::ChadXdspBackend backend;
     audio::XDspStreamId streamId = audio::kInvalidXDspStreamId;
+    std::unique_ptr<audio::ChadXdspBackend> rightBackend;
+    audio::XDspStreamId rightStreamId = audio::kInvalidXDspStreamId;
+    std::vector<float> multiplier;
+    std::vector<float> planarScratch;
     UINT32 blockSamples = 0u;
     UINT32 channels = 1u;
+    UINT32 processType = 1u;
+    bool planar = false;
 
     HRESULT Submit(const XDspSubmitCommandDesc& desc, std::size_t bytes, bool& outHasNonZero, bool& outFastSkipped) noexcept
     {
@@ -104,20 +110,53 @@ struct SoftwareDsp {
             !SafeCopyBytes(input.data(), desc.inputBuffer, bytes)) {
             return E_INVALIDARG;
         }
-        // Scarlett titles pass 2-channel CHAD buffers in planar layout
-        // (ch0[0..blockSamples-1], ch1[0..blockSamples-1]).
-        const HRESULT hr = BackendResult(backend.SubmitSingleStreamFast(
-            streamId,
-            desc.beginScale,
-            desc.endScale,
-            input.data(),
-            output.data(),
-            blockSamples,
-            &outHasNonZero,
-            &outFastSkipped,
-            channels > 1u));
-        if (FAILED(hr)) {
-            return hr;
+        if (desc.blockBufferMultiplier) {
+            if (processType != 2u || !SafeCopyBytes(multiplier.data(), desc.blockBufferMultiplier, bytes)) return E_INVALIDARG;
+            for (UINT32 i = 0; i < blockSamples; ++i) input[i] *= multiplier[i];
+        }
+        const float begin = std::isfinite(desc.beginScale) ? desc.beginScale : 0.0f;
+        const float end = std::isfinite(desc.endScale) ? desc.endScale : 0.0f;
+        const bool ramp = processType == 1u && begin != end;
+        const float backendScale = processType == 1u && !ramp ? begin : 1.0f;
+        const float* in = input.data();
+        if (rightBackend && !planar) {
+            for (UINT32 i = 0; i < blockSamples; ++i) {
+                planarScratch[i] = input[2u*i];
+                planarScratch[blockSamples+i] = input[2u*i+1u];
+            }
+            in = planarScratch.data();
+        }
+        HRESULT hr = BackendResult(backend.SubmitSingleStreamFast(
+            streamId, backendScale, backendScale, in, output.data(), blockSamples,
+            &outHasNonZero, &outFastSkipped, planar));
+        if (FAILED(hr)) return hr;
+        if (rightBackend) {
+            bool nz = false, skipped = false;
+            hr = BackendResult(rightBackend->SubmitSingleStreamFast(
+                rightStreamId, backendScale, backendScale, in + blockSamples, output.data() + blockSamples,
+                blockSamples, &nz, &skipped, false));
+            if (FAILED(hr)) return hr;
+            outFastSkipped &= skipped;
+            outHasNonZero |= nz;
+            if (!planar) {
+                for (UINT32 i = 0; i < blockSamples; ++i) {
+                    planarScratch[2u*i] = output[i];
+                    planarScratch[2u*i+1u] = output[blockSamples+i];
+                }
+                std::copy(planarScratch.begin(), planarScratch.end(), output.begin());
+            }
+        }
+        if (ramp) {
+            const float step = (end - begin) / static_cast<float>(blockSamples);
+            outHasNonZero = false;
+            for (UINT32 i = 0; i < blockSamples; ++i) {
+                const float gain = begin + static_cast<float>(i) * step;
+                for (UINT32 c = 0; c < channels; ++c) {
+                    float& sample = output[planar ? size_t{c} * blockSamples + i : size_t{i} * channels + c];
+                    sample *= gain;
+                    outHasNonZero |= std::fabs(sample) > 1e-6f;
+                }
+            }
         }
         return SafeCopyBytes(desc.outputBuffer, output.data(), bytes) ? S_OK : E_INVALIDARG;
     }
@@ -134,6 +173,7 @@ struct XDspStream {
     UINT32                       tapStream = audio::kInvalidPcmStreamHandle;
     UINT32                       blockSamples = XDSP_DEFAULT_BLOCK_SAMPLES;
     UINT32                       channels     = 1u;
+    UINT32                       processType = 1u;
     UINT32                       nextCommandId = 1u;
     uint64_t                     irBudgetFrames = 0u;
     XDspStreamStatus             status{0u, 0u, 0u, S_OK};
@@ -187,8 +227,13 @@ HRESULT InitializeSoftwareDsp(XDspStream& stream, const XDspSession& session, co
         cfg.channels == 0u || cfg.channels > 2u || samples > XDSP_MAX_OUTPUT_ZERO_BYTES / sizeof(float)) {
         return E_INVALIDARG;
     }
-    if (cfg.streamType != 1u) {
-        return cfg.streamType == 2u || cfg.streamType == 3u ? E_NOTIMPL : E_INVALIDARG;
+    const bool transform = cfg.streamType == 2u || cfg.streamType == 3u;
+    if (transform) {
+        if (cfg.channels != 1u || cfg.irSamples != 0u || cfg.irDataPtr ||
+            (cfg.mode & ~4u) != 0u ||
+            (cfg.blockSize != 512u && cfg.blockSize != 1024u && cfg.blockSize != 2048u)) return E_INVALIDARG;
+    } else if (cfg.streamType != 1u) {
+        return E_INVALIDARG;
     }
     if ((cfg.irDataPtr == nullptr) != (cfg.irSamples == 0u)) return E_INVALIDARG;
     if (!session.softwareDsp) return S_OK; // Explicit diagnostic opt-out only.
@@ -198,14 +243,15 @@ HRESULT InitializeSoftwareDsp(XDspStream& stream, const XDspSession& session, co
     const bool validScarlettFftIr = ((cfg.mode == 8u || cfg.mode == 10u) && cfg.irDataPtr &&
                                      cfg.irSamples >= kFftIrPartitionFloats &&
                                      (cfg.irSamples % kFftIrPartitionFloats) == 0u);
-    if (!validDirect && !validLegacyFftIr && !validScarlettFftIr) {
+    if (!transform && !validDirect && !validLegacyFftIr && !validScarlettFftIr) {
         return XDSP_E_INVALID_IMPULSE_RESPONSE_LENGTH;
     }
 
     auto dsp = std::make_unique<SoftwareDsp>();
     std::vector<float> ir;
+    const bool stereoIr = cfg.streamType == 1u && (cfg.mode & 8u) && cfg.channels == 2u;
     if (cfg.irSamples > 0u) {
-        ir.resize(cfg.irSamples);
+        ir.resize(size_t{cfg.irSamples} * (stereoIr ? 2u : 1u));
         const std::size_t irBytes = ir.size() * sizeof(float);
         if (session.ClampToMemory(cfg.irDataPtr, irBytes) != irBytes ||
             !SafeCopyBytes(ir.data(), cfg.irDataPtr, irBytes) ||
@@ -217,19 +263,31 @@ HRESULT InitializeSoftwareDsp(XDspStream& stream, const XDspSession& session, co
     dsp->output.resize(samples);
     dsp->blockSamples = cfg.blockSize;
     dsp->channels = cfg.channels;
+    dsp->processType = cfg.streamType;
+    dsp->planar = cfg.channels == 2u && (cfg.mode & 2u) != 0u;
+    if (cfg.streamType == 2u) dsp->multiplier.resize(samples);
+    if (stereoIr && !dsp->planar) dsp->planarScratch.resize(samples);
     // The adapter enforces the session's public stream limit and memory bounds.
     const HRESULT connect = BackendResult(dsp->backend.Connect(nullptr, 0u, 1u, XDSP_COMMAND_RING_CAPACITY, 0u));
     if (FAILED(connect)) {
         return connect;
     }
     const audio::XDspActivateConfig config{
-        cfg.streamType, cfg.mode, cfg.blockSize, cfg.channels, cfg.irSamples, ir.empty() ? nullptr : ir.data()
+        cfg.streamType, stereoIr ? 8u : cfg.mode, cfg.blockSize, stereoIr ? 1u : cfg.channels, cfg.irSamples, ir.empty() ? nullptr : ir.data()
     };
     const HRESULT activate = BackendResult(dsp->backend.Activate(&config, nullptr, dsp->streamId));
-    if (SUCCEEDED(activate)) {
-        stream.dsp = std::move(dsp);
+    if (FAILED(activate)) return activate;
+    if (stereoIr) {
+        dsp->rightBackend = std::make_unique<audio::ChadXdspBackend>();
+        HRESULT hr = BackendResult(dsp->rightBackend->Connect(nullptr, 0u, 1u, XDSP_COMMAND_RING_CAPACITY, 0u));
+        if (FAILED(hr)) return hr;
+        auto right = config;
+        right.irDataPtr = ir.data() + cfg.irSamples;
+        hr = BackendResult(dsp->rightBackend->Activate(&right, nullptr, dsp->rightStreamId));
+        if (FAILED(hr)) return hr;
     }
-    return activate;
+    stream.dsp = std::move(dsp);
+    return S_OK;
 }
 
 class ChadRegistry {
@@ -364,6 +422,7 @@ public:
             ? cfg.blockSize
             : XDSP_DEFAULT_BLOCK_SAMPLES;
         stream->channels = cfg.channels;
+        stream->processType = cfg.streamType;
 
         // Publish the handle and status together with session ownership before disconnect can run.
         std::lock_guard<std::mutex> slock(session->mutex);
@@ -701,7 +760,7 @@ HRESULT WINAPI XDspSubmitCommand(
         bool truncated = false;
         bool fastSkipped = false;
         const bool hasMultiplier = (desc.blockBufferMultiplier != nullptr);
-        if (!desc.inputBuffer || !desc.outputBuffer || hasMultiplier) return E_INVALIDARG;
+        if (!desc.inputBuffer || !desc.outputBuffer || (hasMultiplier && stream->processType != 2u)) return E_INVALIDARG;
         const UINT32 blkSamples = stream->blockSamples;
         const UINT32 blkChannels = stream->channels;
         if (desc.outputBuffer) {
@@ -711,7 +770,8 @@ HRESULT WINAPI XDspSubmitCommand(
             truncated = (targetBytes != blockBytes);
             if (targetBytes != blockBytes) return E_INVALIDARG;
             if (stream->dsp) {
-                if (session->ClampToMemory(desc.inputBuffer, blockBytes) != blockBytes) {
+                if (session->ClampToMemory(desc.inputBuffer, blockBytes) != blockBytes ||
+                    (hasMultiplier && session->ClampToMemory(desc.blockBufferMultiplier, blockBytes) != blockBytes)) {
                     return E_INVALIDARG;
                 }
                 bool hasNonZero = false;
@@ -728,7 +788,7 @@ HRESULT WINAPI XDspSubmitCommand(
                             hasNonZero ? stream->blockSamples : 0u,
                             session->activeStreamCountAtomic.load(std::memory_order_relaxed));
                     }
-                    if (session->tapOffloadToMixBus && sharedHost->CreatePcmStream && sharedHost->PushPcmStreamFloat) {
+                    if (stream->processType == 1u && session->tapOffloadToMixBus && sharedHost->CreatePcmStream && sharedHost->PushPcmStreamFloat) {
                         if (stream->tapStream == audio::kInvalidPcmStreamHandle) {
                             stream->tapStream = sharedHost->CreatePcmStream(
                                 audio::kDefaultSampleRate,
@@ -738,7 +798,7 @@ HRESULT WINAPI XDspSubmitCommand(
                                 1.0f);
                         }
                         if (stream->tapStream != audio::kInvalidPcmStreamHandle) {
-                            if (stream->channels <= 1u) {
+                            if (!stream->dsp->planar) {
                                 (void)sharedHost->PushPcmStreamFloat(
                                     stream->tapStream, stream->dsp->output.data(), stream->blockSamples);
                             } else {

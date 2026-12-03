@@ -473,6 +473,20 @@ AudioStatus ChadXdspBackend::Activate(
     slot->channels = (cfg.channels > 0u && cfg.channels <= kMaxMixChannels) ? cfg.channels : 1u;
     slot->active = true;
     slot->status = XDspStreamStatus{1u, 0u, 0u, 0u};
+    slot->processType = cfg.streamType;
+    slot->polarFormat = (cfg.mode & 4u) != 0u;
+    if (cfg.streamType == 2u || cfg.streamType == 3u) {
+        if (cfg.channels != 1u || cfg.irSamples || cfg.irDataPtr ||
+            (cfg.mode & ~4u) != 0u ||
+            (cfg.blockSize != 512u && cfg.blockSize != 1024u && cfg.blockSize != 2048u)) {
+            return AudioStatus::InvalidArg;
+        }
+        slot->fftPlan = GetCachedRealFftPlan(cfg.blockSize * 2u);
+        slot->fftBufRe.resize(cfg.blockSize);
+        slot->fftBufIm.resize(cfg.blockSize);
+    } else if (cfg.streamType != 1u) {
+        return AudioStatus::InvalidArg;
+    }
 
     // Load optional convolution impulse response:
     //   - mode==8 or mode==10: Scarlett partitioned 2048-float real half-spectrum FFT-IR (AdatCodecId::FftIr)
@@ -651,6 +665,40 @@ void ChadXdspBackend::ProcessStreamAudio(
             std::memset(outF, 0, totalSamples * sizeof(float));
         }
         outFastSkipped = true;
+        return;
+    }
+
+    if (slot.processType == 2u || slot.processType == 3u) {
+        const auto& plan = *slot.fftPlan;
+        float* re = slot.fftBufRe.data();
+        float* im = slot.fftBufIm.data();
+        if (slot.processType == 2u) {
+            for (uint32_t i = 0; i < frames; ++i) re[i] = dsp::Sanitize(inF[i]);
+            std::fill_n(im, frames, 0.0f);
+            Radix2FftUnscaled(re, im, frames, plan.bitRev.data(), plan.fwdRe.data(), plan.fwdIm.data(), false);
+            // Packed real spectrum: DC, Nyquist, then positive-frequency pairs.
+            outF[0] = re[0];
+            outF[1] = re[frames / 2u];
+            for (uint32_t k = 1; k < frames / 2u; ++k) {
+                outF[2u*k] = slot.polarFormat ? std::hypot(re[k], im[k]) : re[k];
+                outF[2u*k+1u] = slot.polarFormat ? std::atan2(im[k], re[k]) : im[k];
+            }
+        } else {
+            re[0] = dsp::Sanitize(inF[0]);
+            re[frames / 2u] = dsp::Sanitize(inF[1]);
+            im[0] = im[frames / 2u] = 0.0f;
+            for (uint32_t k = 1; k < frames / 2u; ++k) {
+                const float a = dsp::Sanitize(inF[2u*k]), b = dsp::Sanitize(inF[2u*k+1u]);
+                re[k] = slot.polarFormat ? a * std::cos(b) : a;
+                im[k] = slot.polarFormat ? a * std::sin(b) : b;
+                re[frames-k] = re[k];
+                im[frames-k] = -im[k];
+            }
+            Radix2FftUnscaled(re, im, frames, plan.bitRev.data(), plan.invRe.data(), plan.invIm.data(), true);
+            const float invN = 1.0f / static_cast<float>(frames);
+            for (uint32_t i = 0; i < frames; ++i) outF[i] = re[i] * invN;
+        }
+        outHasNonZero = std::any_of(outF, outF + frames, [](float x) { return std::fabs(x) > 1e-6f; });
         return;
     }
 
