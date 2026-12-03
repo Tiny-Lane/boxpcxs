@@ -805,7 +805,7 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
         ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
     using Close = HRESULT (STDMETHODCALLTYPE*)(void*);
     using Release = ULONG (STDMETHODCALLTYPE*)(void*);
-    using Record = HRESULT (STDMETHODCALLTYPE*)(void*, UINT, UINT, UINT, UINT64);
+    using Record = void (STDMETHODCALLTYPE*)(void*, UINT, UINT, D3D12_GPU_VIRTUAL_ADDRESS, SIZE_T);
     using WaitFrame = HRESULT (STDMETHODCALLTYPE*)(void*, UINT, UINT, const void*, UINT, UINT64*);
     const auto createQueue = std::bit_cast<CreateQueue>(vtable[0x180 / sizeof(FARPROC)]);
     const auto createList = std::bit_cast<CreateList>(vtable[0x248 / sizeof(FARPROC)]);
@@ -833,9 +833,39 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
         std::fputs("FAIL: Scarlett slot 0x90 did not write exactly one GPU timestamp frequency\n", stderr);
         return false;
     }
+    using ClockCalibration = HRESULT (STDMETHODCALLTYPE*)(void*, UINT64*, UINT64*);
+    using QueueGetDesc = void (STDMETHODCALLTYPE*)(void*, D3D12_COMMAND_QUEUE_DESC*);
+    const auto calibration = std::bit_cast<ClockCalibration>(queueTable[0x98 / sizeof(FARPROC)]);
+    const auto getDesc = std::bit_cast<QueueGetDesc>(queueTable[0xE0 / sizeof(FARPROC)]);
+    struct { D3D12_COMMAND_QUEUE_DESC desc; UINT64 guard; } descOutput{{}, guard};
+    getDesc(directQueue.Get(), &descOutput.desc);
+    UINT64 gpuTime[2]{0, guard}, cpuTime[2]{0, guard};
+    if (descOutput.guard != guard || descOutput.desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+        FAILED(calibration(directQueue.Get(), gpuTime, cpuTime)) ||
+        gpuTime[1] != guard || cpuTime[1] != guard || cpuTime[0] == 0) {
+        std::fputs("FAIL: queue descriptor or clock calibration ABI\n", stderr);
+        return false;
+    }
     ComPtr<ID3D12Fence> fence;
     if (FAILED(desktop->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())))) {
         std::fputs("FAIL: CreateFence failed for the Scarlett queue signal test\n", stderr);
+        return false;
+    }
+    using Signal2X = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64,
+        ScarlettResourceBarrierSyncParams*, ScarlettResourceBarrierSyncParams*);
+    using WaitX = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64,
+        ScarlettResourceBarrierSyncParams*);
+    using SignalX = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64, UINT);
+    const auto signal2 = std::bit_cast<Signal2X>(queueTable[0x110 / sizeof(FARPROC)]);
+    const auto waitX = std::bit_cast<WaitX>(queueTable[0x128 / sizeof(FARPROC)]);
+    const auto signalX = std::bit_cast<SignalX>(queueTable[0xC8 / sizeof(FARPROC)]);
+    ScarlettResourceBarrierSyncParams unsupported{0x700000u, 0u, 0u, 0xffffffffff00ULL};
+    if (signal2(directQueue.Get(), fence.Get(), 100, &unsupported, nullptr) != E_NOTIMPL ||
+        signal2(directQueue.Get(), fence.Get(), 100, nullptr, &unsupported) != E_NOTIMPL ||
+        waitX(directQueue.Get(), fence.Get(), 100, &unsupported) != E_NOTIMPL ||
+        signalX(directQueue.Get(), fence.Get(), 100, 0x00200000u) != E_NOTIMPL ||
+        fence->GetCompletedValue() != 0) {
+        std::fputs("FAIL: unsupported queue synchronization was accepted\n", stderr);
         return false;
     }
     const auto signal = std::bit_cast<Signal>(queueTable[0x80 / sizeof(FARPROC)]);
@@ -879,7 +909,7 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
     const auto record = std::bit_cast<Record>(listVtable[0x420 / sizeof(FARPROC)]);
     const auto close = std::bit_cast<Close>(listVtable[0x48 / sizeof(FARPROC)]);
     const auto release = std::bit_cast<Release>(listVtable[2]);
-    const HRESULT recordHr = record(list, 0x700000, 0, 0, 0xffffffffff00ULL);
+    record(list, 0x700000, 0, 0, 0xffffffffff00ULL);
     const HRESULT closeHr = close(list);
     const ULONG refs = release(list);
     using Slot328 = void (STDMETHODCALLTYPE*)(void*, UINT, UINT);
@@ -937,7 +967,7 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
     const HRESULT firstWait = waitFrame(device, 0, 0, nullptr, 0, &firstToken);
     const HRESULT secondWait = waitFrame(device, 0, 0, nullptr, 0, &secondToken);
     const bool tokensMatch = firstToken != 0 && secondToken == firstToken + 1;
-    const bool passed = recordHr == S_OK && closeHr == S_OK && refs == 0 && extraSlotsPassed &&
+    const bool passed = closeHr == S_OK && refs == 0 && extraSlotsPassed &&
         firstWait == S_OK && secondWait == S_OK && tokensMatch;
     std::puts(passed
         ? "PASS: console-only and zero-group recording; missing draw/mesh/compute PSO rejection"

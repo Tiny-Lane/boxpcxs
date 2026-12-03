@@ -153,6 +153,17 @@ struct ScarlettCommandQueueDesc {
     UINT queueIndex;
 };
 
+// GDKX 261000 D3D12XBOX_SYNC_PARAMS. Shared by queue and list ABI entries.
+struct ScarlettResourceBarrierSyncParams {
+    UINT syncFlags;
+    UINT controlFlags;
+    D3D12_GPU_VIRTUAL_ADDRESS baseAddress;
+    SIZE_T sizeBytes;
+};
+static_assert(sizeof(ScarlettResourceBarrierSyncParams) == 24u);
+static_assert(offsetof(ScarlettResourceBarrierSyncParams, baseAddress) == 8u);
+static_assert(offsetof(ScarlettResourceBarrierSyncParams, sizeBytes) == 16u);
+
 struct ScarlettCommandListDesc {
     D3D12_COMMAND_LIST_TYPE type;
     UINT flags;

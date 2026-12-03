@@ -1946,19 +1946,27 @@ void STDMETHODCALLTYPE VTableEndEventX(ScarlettCommandList*)
 }
 
 template<UINT Slot>
-HRESULT STDMETHODCALLTYPE VTablePipelineSyncX(
-    ScarlettCommandList* self, UINT64 arg0, UINT64 arg1, UINT64 arg2, UINT64 arg3)
+void STDMETHODCALLTYPE VTablePipelineSyncX(
+    ScarlettCommandList* self, UINT syncFlags, UINT controlFlags,
+    D3D12_GPU_VIRTUAL_ADDRESS baseAddress, SIZE_T sizeBytes)
 {
-    (void)arg3;
-    if (!self) {
-        return E_POINTER;
-    }
-    if (FAILED(self->recordingStatus)) {
-        return self->recordingStatus;
+    if (!self || FAILED(self->recordingStatus)) {
+        return;
     }
     if (self->closed) {
-        self->RecordFailure("PipelineSyncX", Slot, _ReturnAddress(), DXGI_ERROR_INVALID_CALL, arg0, arg1, arg2);
-        return DXGI_ERROR_INVALID_CALL;
+        self->RecordFailure("PipelineSyncX", Slot, _ReturnAddress(), DXGI_ERROR_INVALID_CALL,
+                            syncFlags, controlFlags, baseAddress);
+        return;
+    }
+    // Empty requests need no GPU barrier. Preserve the existing conservative
+    // global barrier for nonempty requests pending a resource/phase oracle.
+    if (syncFlags == 0u && controlFlags == 0u) {
+        return;
+    }
+    static std::atomic<uint64_t> syncTrace{0};
+    if (pc_compat::ShouldSampleHotTrace(syncTrace, false)) {
+        pc_compat::Trace("[pc_compat] PipelineSyncX slot=0x%X flags=0x%X control=0x%X base=0x%llX size=%llu",
+                         Slot, syncFlags, controlFlags, baseAddress, static_cast<UINT64>(sizeBytes));
     }
     FlushPendingBarriersIfAny(self);
     self->NotifyIndirectClampBarrierOrWrite(nullptr);
@@ -1978,7 +1986,6 @@ HRESULT STDMETHODCALLTYPE VTablePipelineSyncX(
         }
     }
     cmdlist_telemetry::IncBarriers();
-    return S_OK;
 }
 
 // Thin vtable thunks for barrier flushing and dirty-flag tracking (keep full binary/header compatibility).

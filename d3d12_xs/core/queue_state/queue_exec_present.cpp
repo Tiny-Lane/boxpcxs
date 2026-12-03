@@ -2844,39 +2844,64 @@ void STDMETHODCALLTYPE ScarlettCommandQueueEndEvent(ScarlettCommandQueue*)
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueueSignal2X(
-    ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value, UINT64, UINT64)
+    ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value,
+    ScarlettResourceBarrierSyncParams* bottom, ScarlettResourceBarrierSyncParams* top)
 {
-    return ScarlettCommandQueue::Signal(self, fence, value);
-}
-
-HRESULT STDMETHODCALLTYPE ScarlettCommandQueueSignalX(
-    ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value, UINT)
-{
-    if (!self) {
-        return E_POINTER;
+    // A PC queue signal supplies ordering, but not explicit Xbox cache/engine
+    // operations. Reject requests we cannot yet translate rather than signal
+    // a fence whose advertised synchronization was never performed.
+    if ((bottom && (bottom->syncFlags || bottom->controlFlags)) ||
+        (top && (top->syncFlags || top->controlFlags))) {
+        return E_NOTIMPL;
     }
     return ScarlettCommandQueue::Signal(self, fence, value);
 }
 
-D3D12_COMMAND_QUEUE_DESC* STDMETHODCALLTYPE ScarlettCommandQueueGetDesc(
+HRESULT STDMETHODCALLTYPE ScarlettCommandQueueSignalX(
+    ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value, UINT flushFlags)
+{
+    if (!self) {
+        return E_POINTER;
+    }
+    if (flushFlags != 0u) {
+        return E_NOTIMPL;
+    }
+    return ScarlettCommandQueue::Signal(self, fence, value);
+}
+
+void STDMETHODCALLTYPE ScarlettCommandQueueGetDesc(
     ScarlettCommandQueue* self, D3D12_COMMAND_QUEUE_DESC* outDesc)
 {
     if (!outDesc) {
-        return nullptr;
+        return;
     }
     *outDesc = {};
     if (self && self->desktop) {
         *outDesc = self->desktop->GetDesc();
         outDesc->Type = self->gdkxQueueType;
     }
-    return outDesc;
+}
+
+HRESULT STDMETHODCALLTYPE ScarlettCommandQueueGetClockCalibration(
+    ScarlettCommandQueue* self, UINT64* gpuTimestamp, UINT64* cpuTimestamp)
+{
+    if (gpuTimestamp) *gpuTimestamp = 0;
+    if (cpuTimestamp) *cpuTimestamp = 0;
+    if (!self || !self->desktop || !gpuTimestamp || !cpuTimestamp) {
+        return E_POINTER;
+    }
+    return self->desktop->GetClockCalibration(gpuTimestamp, cpuTimestamp);
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueueWaitX(
-    ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value, const void*)
+    ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value,
+    ScarlettResourceBarrierSyncParams* top)
 {
     if (!self) {
         return E_POINTER;
+    }
+    if (top && (top->syncFlags || top->controlFlags)) {
+        return E_NOTIMPL;
     }
     return ScarlettCommandQueue::Wait(self, fence, value);
 }
@@ -2899,6 +2924,7 @@ const auto kScarlettCommandQueueVTable = [] {
     table[0x88 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::Wait);
     // The same slot is GetDesc on desktop and writes a 16-byte structure.
     table[0x90 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::GetTimestampFrequency);
+    table[0x98 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueueGetClockCalibration);
     table[0xB8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::SuspendX);
     table[0xC0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::ResumeX);
     table[0xC8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueueSignalX);

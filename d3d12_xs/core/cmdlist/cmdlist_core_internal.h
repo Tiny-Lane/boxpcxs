@@ -446,20 +446,12 @@ bool TryQueueBufferCpuReadback(
 HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& side);
 
 // Barrier/query/clear vtable handlers implemented in cmdlist_barriers_queries.cpp.
-struct ScarlettResourceBarrierSyncParams {
-    UINT syncFlags;
-    UINT controlFlags;
-    UINT64 baseAddress;
-    SIZE_T sizeBytes;
-};
-
 struct ScarlettResourceBarrierSummary {
     ScarlettResourceBarrierSyncParams bottomOfPipe;
     ScarlettResourceBarrierSyncParams topOfPipe;
     UINT supplemental;
 };
 
-static_assert(sizeof(ScarlettResourceBarrierSyncParams) == 24u);
 static_assert(sizeof(ScarlettResourceBarrierSummary) == 56u);
 static_assert(offsetof(ScarlettResourceBarrierSummary, supplemental) == 48u);
 

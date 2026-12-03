@@ -1,0 +1,82 @@
+// Compile with the Xbox SDK and the desktop shim in separate translation units.
+// The SDK side intentionally never includes the shim's ABI declarations.
+#include <cstddef>
+#include <type_traits>
+
+#ifdef BOXPCXS_SDK_ABI_ORACLE
+#include <d3d12_xs.h>
+
+static_assert(sizeof(void*) == 8);
+static_assert(D3D12_SDK_VERSION == 0x00020004u);
+static_assert(sizeof(D3D12XBOX_CREATE_DEVICE_PARAMETERS) == 80);
+static_assert(sizeof(D3D12XBOX_COMMAND_QUEUE_DESC) == 16);
+static_assert(offsetof(D3D12XBOX_COMMAND_QUEUE_DESC, Flags) == 4);
+static_assert(offsetof(D3D12XBOX_COMMAND_QUEUE_DESC, EngineOrPipeIndex) == 8);
+static_assert(offsetof(D3D12XBOX_COMMAND_QUEUE_DESC, QueueIndex) == 12);
+static_assert(sizeof(D3D12XBOX_COMMAND_LIST_DESC) == 16);
+static_assert(sizeof(D3D12XBOX_SYNC_PARAMS) == 24);
+static_assert(alignof(D3D12XBOX_SYNC_PARAMS) == 8);
+static_assert(offsetof(D3D12XBOX_SYNC_PARAMS, SyncFlags) == 0);
+static_assert(offsetof(D3D12XBOX_SYNC_PARAMS, ControlFlags) == 4);
+static_assert(offsetof(D3D12XBOX_SYNC_PARAMS, BaseAddress) == 8);
+static_assert(offsetof(D3D12XBOX_SYNC_PARAMS, SizeInBytes) == 16);
+static_assert(sizeof(D3D12XBOX_FRAME_STATISTICS) == 56);
+static_assert(offsetof(D3D12XBOX_FRAME_STATISTICS, Present) == 8);
+static_assert(offsetof(D3D12XBOX_PRESENT_STATISTICS, PresentQueueTime) == 16);
+static_assert(offsetof(D3D12XBOX_DISPLAY_STATISTICS, FlipTime) == 16);
+static_assert(D3D12XBOX_FRAME_STATISTICS_TYPE_PRESENT == 0x1000);
+static_assert(D3D12XBOX_FRAME_STATISTICS_TYPE_DISPLAY == 0x10000);
+
+using Q = D3D12CommandQueue_Function_Table;
+using L = D3D12GraphicsCommandList6_Function_Table;
+static_assert(sizeof(Q) == 38 * 8);
+static_assert(sizeof(L) == 146 * 8);
+static_assert(sizeof(D3D12GraphicsCommandList8_Function_Table) == 150 * 8);
+static_assert(sizeof(D3D12Device11_Function_Table) == 139 * 8);
+static_assert(sizeof(D3D12Resource2_Function_Table) == 20 * 8);
+static_assert(sizeof(D3D12DescriptorHeap_Function_Table) == 12 * 8);
+static_assert(sizeof(D3D12Fence1_Function_Table) == 13 * 8);
+static_assert(offsetof(Q, GetClockCalibration) == 0x98);
+static_assert(offsetof(Q, SignalX) == 0xC8);
+static_assert(offsetof(Q, GetDesc) == 0xE0);
+static_assert(offsetof(Q, Signal2X) == 0x110);
+static_assert(offsetof(Q, ExecuteCommandLists2X) == 0x118);
+static_assert(offsetof(Q, WaitX) == 0x128);
+static_assert(offsetof(L, SyncTopOfPipeX) == 0x418);
+static_assert(offsetof(L, SyncBottomOfPipeX) == 0x420);
+static_assert(offsetof(L, ResourceBarrierX) == 0x460);
+static_assert(offsetof(D3D12Fence1_Function_Table, GetGpuAddressX) == 0x60);
+static_assert(offsetof(D3D12DescriptorHeap_Function_Table, GetDesc) == 0x40);
+
+using Sync = void (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList6*,
+    D3D12XBOX_SYNC_FLAGS, D3D12XBOX_SYNC_CONTROL_FLAGS, D3D12_GPU_VIRTUAL_ADDRESS, SIZE_T);
+static_assert(std::is_same_v<decltype(L::SyncTopOfPipeX), Sync>);
+static_assert(std::is_same_v<decltype(L::SyncBottomOfPipeX), Sync>);
+static_assert(std::is_same_v<decltype(Q::GetDesc),
+    void (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, D3D12_COMMAND_QUEUE_DESC*)>);
+static_assert(std::is_same_v<decltype(Q::Signal2X),
+    HRESULT (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, ID3D12Fence*, UINT64,
+        D3D12XBOX_SYNC_PARAMS*, D3D12XBOX_SYNC_PARAMS*)>);
+static_assert(std::is_same_v<decltype(Q::WaitX),
+    HRESULT (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, ID3D12Fence*, UINT64, D3D12XBOX_SYNC_PARAMS*)>);
+static_assert(std::is_same_v<decltype(D3D12Fence1_Function_Table::GetGpuAddressX),
+    D3D12_GPU_VIRTUAL_ADDRESS (STDMETHODCALLTYPE*)(ID3D12Fence1*)>);
+static_assert(sizeof(D3D12XBOX_SYNC_FLAGS) == 4);
+static_assert(sizeof(D3D12XBOX_SYNC_CONTROL_FLAGS) == 4);
+#else
+#include "d3d12_xs_abi.h"
+
+static_assert(sizeof(void*) == 8);
+static_assert(sizeof(D3D12XBOX_CREATE_DEVICE_PARAMETERS) == 80);
+static_assert(sizeof(ScarlettCommandQueueDesc) == 16);
+static_assert(offsetof(ScarlettCommandQueueDesc, flags) == 4);
+static_assert(offsetof(ScarlettCommandQueueDesc, engineOrPipeIndex) == 8);
+static_assert(offsetof(ScarlettCommandQueueDesc, queueIndex) == 12);
+static_assert(sizeof(ScarlettCommandListDesc) == 16);
+static_assert(sizeof(ScarlettResourceBarrierSyncParams) == 24);
+static_assert(alignof(ScarlettResourceBarrierSyncParams) == 8);
+static_assert(offsetof(ScarlettResourceBarrierSyncParams, syncFlags) == 0);
+static_assert(offsetof(ScarlettResourceBarrierSyncParams, controlFlags) == 4);
+static_assert(offsetof(ScarlettResourceBarrierSyncParams, baseAddress) == 8);
+static_assert(offsetof(ScarlettResourceBarrierSyncParams, sizeBytes) == 16);
+#endif
