@@ -350,23 +350,31 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
     const uint64_t hash = HashMirrorViewKey(key);
     const uint32_t shardIdx = static_cast<uint32_t>(hash & (kShardCount - 1u));
     Shard& shard = shards_[shardIdx];
+    // Interning an already published immutable record only reads the shard.
+    // Concurrent producers of the same descriptor need not serialize against
+    // each other. Recheck under the exclusive lock before allocating on a miss.
+    const auto findLive = [&]() noexcept {
+        const auto it = shard.dedupMap.find(key);
+        if (it == shard.dedupMap.end()) return false;
+        const uint32_t localSlot = it->second;
+        if (localSlot >= shard.slots.size() || !shard.slots[localSlot].record) return false;
+        const auto& existing = shard.slots[localSlot].record;
+        out.recordId = EncodeRecordId(shardIdx, localSlot);
+        out.generation = existing->generation;
+        out.contentHash = existing->contentHash;
+        out.ok = true;
+        return true;
+    };
+    {
+        std::shared_lock lock(shard.lock);
+        if (findLive()) return out;
+    }
     std::shared_ptr<const MirrorViewRecord> evicted;
     std::shared_ptr<MirrorViewRecord> rec;
     {
         std::unique_lock lock(shard.lock);
-        const auto it = shard.dedupMap.find(key);
-        if (it != shard.dedupMap.end()) {
-            const uint32_t localSlot = it->second;
-            if (localSlot < shard.slots.size() && shard.slots[localSlot].record) {
-                const auto& existing = shard.slots[localSlot].record;
-                out.recordId = EncodeRecordId(shardIdx, localSlot);
-                out.generation = existing->generation;
-                out.contentHash = existing->contentHash;
-                out.ok = true;
-                return out;
-            }
-            shard.dedupMap.erase(it);
-        }
+        if (findLive()) return out;
+        shard.dedupMap.erase(key);
         uint32_t localSlot = kNoFreeSlot;
         try {
             if (shard.freeHead != kNoFreeSlot) {

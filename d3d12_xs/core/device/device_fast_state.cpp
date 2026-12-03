@@ -1214,9 +1214,14 @@ void STDMETHODCALLTYPE CreateShaderResourceViewFast(
             }
         }
         translated.Shader4ComponentMapping = SanitizeSrvComponentMapping(translated.Shader4ComponentMapping);
-        D3D12_RESOURCE_DESC rdesc{};
-        if (TryGetResourceDescWithoutMaterializing(self, resource, rdesc)) {
-            ClampSrvDescToResource(rdesc, translated);
+        // The texture pre-clamp is a no-op for buffer/acceleration-structure
+        // views. Reconciliation below still validates their actual byte range.
+        if (translated.ViewDimension != D3D12_SRV_DIMENSION_BUFFER &&
+            translated.ViewDimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
+            D3D12_RESOURCE_DESC rdesc{};
+            if (TryGetResourceDescWithoutMaterializing(self, resource, rdesc)) {
+                ClampSrvDescToResource(rdesc, translated);
+            }
         }
         effectiveDesc = &translated;
     }
@@ -1274,9 +1279,11 @@ void STDMETHODCALLTYPE CreateUnorderedAccessViewFast(
                 translated.Format = mapped;
             }
         }
-        D3D12_RESOURCE_DESC rdesc{};
-        if (TryGetResourceDescWithoutMaterializing(self, resource, rdesc)) {
-            ClampUavDescToResourceLocal(rdesc, translated);
+        if (translated.ViewDimension != D3D12_UAV_DIMENSION_BUFFER) {
+            D3D12_RESOURCE_DESC rdesc{};
+            if (TryGetResourceDescWithoutMaterializing(self, resource, rdesc)) {
+                ClampUavDescToResourceLocal(rdesc, translated);
+            }
         }
         effectiveDesc = &translated;
     }

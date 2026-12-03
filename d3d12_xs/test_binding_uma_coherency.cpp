@@ -1176,6 +1176,31 @@ static int TestSparseMirrorRecordSlots()
         return 1;
     }
     const auto old = tokens;
+    // Four recording workers rewrite disjoint slots with the same immutable
+    // SRV. All hits must resolve to the original record, not allocate copies.
+    constexpr UINT workers = 4u;
+    std::atomic<bool> writesOk{true};
+    std::array<std::thread, workers> threads;
+    for (UINT worker = 0; worker < workers; ++worker) {
+        threads[worker] = std::thread([&, worker] {
+            auto view = srv;
+            view.Buffer.FirstElement = 0u;
+            for (UINT i = worker; i < count; i += workers) {
+                if (FAILED(bridge.CreateShaderResourceView(buffer.Get(), &view,
+                    {static_cast<SIZE_T>(base + UINT64{i} * inc)}))) {
+                    writesOk.store(false, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    if (!writesOk.load(std::memory_order_relaxed)) return 1;
+    for (const auto& token : tokens) {
+        if (std::memcmp(&token, &old[0], sizeof(token)) != 0) {
+            std::puts("FAIL: concurrent mirror hit duplicated immutable record");
+            return 1;
+        }
+    }
     const size_t capacity = bridge.CpuMirrorRecordSlotCapacity();
     if (capacity < count || capacity > count * 3u) {
         std::printf("FAIL: sparse mirror capacity=%zu for %u records\n", capacity, count);
