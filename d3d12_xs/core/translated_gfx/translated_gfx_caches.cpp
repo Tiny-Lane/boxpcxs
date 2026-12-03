@@ -642,6 +642,7 @@ TranslatedRtvMismatchRing& GetTranslatedRtvMismatchRing() noexcept
 namespace translated_gfx_detail {
 
 gfx::TranslatedDrawCounters g_translatedGfxCounters{};
+gfx::TranslatedDrawCounters g_translatedIndirectGfxCounters{};
 std::atomic<UINT64> g_translatedGfxNoOverlay{0ull};
 std::atomic<UINT64> g_gfxTableResolveOom{0ull};
 std::atomic<UINT64> g_gfxTableResolveInv{0ull};
@@ -1785,7 +1786,7 @@ void GetTranslatedGraphicsTelemetrySnapshot(
 
 UINT64 GetNativeGraphicsIndirectChunkCount() noexcept
 {
-    return g_translatedGfxCounters.execExecuteIndirect.load(std::memory_order_relaxed);
+    return g_translatedIndirectGfxCounters.execExecuteIndirect.load(std::memory_order_relaxed);
 }
 
 void GetTranslatedIndirectTelemetrySnapshot(

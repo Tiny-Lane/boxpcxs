@@ -119,6 +119,7 @@ enum class TraceKind : size_t {
 };
 
 extern pc_compat::translated_gfx::TranslatedDrawCounters g_translatedGfxCounters;
+extern pc_compat::translated_gfx::TranslatedDrawCounters g_translatedIndirectGfxCounters;
 extern std::atomic<UINT64> g_translatedGfxNoOverlay;
 extern std::atomic<UINT64> g_gfxTableResolveOom;
 extern std::atomic<UINT64> g_gfxTableResolveInv;
@@ -178,6 +179,7 @@ struct TranslatedResolvers {
     UINT uavShadowSyncCount = 0u;
     HRESULT lastTableResolveHr = S_OK;
     ID3D12DescriptorHeap* boundViewHeap = nullptr;
+    bool isIndirect = false;
 };
 
 struct BuiltinProviderScratch {

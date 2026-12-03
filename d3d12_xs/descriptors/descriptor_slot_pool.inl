@@ -9,13 +9,33 @@ inline void ScarlettDescriptorBridge::DynamicTablePool::Init(UINT baseSlot, UINT
 {
     activeShare_.reset();
     activeShareHits.store(0ull, std::memory_order_relaxed);
+    shareDiag_.liveRecHits.store(0ull, std::memory_order_relaxed);
+    shareDiag_.notShareHalf.store(0ull, std::memory_order_relaxed);
+    shareDiag_.notShareNonTok.store(0ull, std::memory_order_relaxed);
+    shareDiag_.notShareCbvLim.store(0ull, std::memory_order_relaxed);
+    shareDiag_.notShareCbvFail.store(0ull, std::memory_order_relaxed);
+    shareDiag_.notShareEpoch.store(0ull, std::memory_order_relaxed);
+    shareDiag_.epochReject.store(0ull, std::memory_order_relaxed);
+    shareDiag_.prefixShort.store(0ull, std::memory_order_relaxed);
+    shareDiag_.keyDiffCbvOnly.store(0ull, std::memory_order_relaxed);
+    shareDiag_.srcEvicts.store(0ull, std::memory_order_relaxed);
+    shareDiag_.contentEvicts.store(0ull, std::memory_order_relaxed);
+    liveBucketLeases_.fill(0u);
+    liveBucketSlots_.fill(0u);
     base = baseSlot;
     capacity = size;
     runs_.assign(size, {});
     endTags_.assign(size, 0u);
-    lengthHeads_.assign(size_t{size} + 1u, kNone);
-    lengthBits_.assign((size_t{size} + 64u) / 64u, 0ull);
-    nonemptyWords_.assign((lengthBits_.size() + 63u) / 64u, 0ull);
+    const UINT bucketCount =
+        (size + ((1u << kBucketShift) - 1u)) >> kBucketShift;
+    segBase_ = 0u;
+    if (bucketCount != 0u) {
+        UINT p = 1u;
+        while (p < bucketCount) p <<= 1u;
+        segBase_ = p;
+    }
+    bucketHeads_.assign(bucketCount, kNone);
+    segMax_.assign(segBase_ ? (size_t{segBase_} * 2u) : 0u, 0u);
     telemetry_ = {};
     telemetry_.minFreeSlots = size;
     pressureDrainCalls_.store(0ull, std::memory_order_relaxed);
@@ -23,69 +43,57 @@ inline void ScarlettDescriptorBridge::DynamicTablePool::Init(UINT baseSlot, UINT
     freeCount.store(size, std::memory_order_relaxed);
 }
 
-inline void ScarlettDescriptorBridge::DynamicTablePool::MarkLength(UINT length, bool present) noexcept
+inline void ScarlettDescriptorBridge::DynamicTablePool::UpdateBucketMax(
+    UINT bucket, UINT newMax) noexcept
 {
-    const UINT word = length >> 6u;
-    const uint64_t bit = uint64_t{1} << (length & 63u);
-    if (present) lengthBits_[word] |= bit;
-    else lengthBits_[word] &= ~bit;
-    const uint64_t summaryBit = uint64_t{1} << (word & 63u);
-    if (lengthBits_[word]) nonemptyWords_[word >> 6u] |= summaryBit;
-    else nonemptyWords_[word >> 6u] &= ~summaryBit;
+    UINT idx = segBase_ + bucket;
+    if (segMax_[idx] == newMax) return;
+    segMax_[idx] = newMax;
+    for (idx >>= 1u; idx != 0u; idx >>= 1u) {
+        const UINT merged = (std::max)(segMax_[idx << 1u], segMax_[(idx << 1u) | 1u]);
+        if (segMax_[idx] == merged) break;
+        segMax_[idx] = merged;
+    }
 }
 
 inline void ScarlettDescriptorBridge::DynamicTablePool::InsertFreeRun(UINT start, UINT length) noexcept
 {
-    const UINT head = lengthHeads_[length];
+    const UINT bucket = start >> kBucketShift;
+    const UINT head = bucketHeads_[bucket];
     runs_[start] = Run{length, kNone, head};
     endTags_[start + length - 1u] = length;
     if (head != kNone) runs_[head].prev = start;
-    else MarkLength(length, true);
-    lengthHeads_[length] = start;
+    bucketHeads_[bucket] = start;
+    if (length > segMax_[segBase_ + bucket]) {
+        UpdateBucketMax(bucket, length);
+    }
     ++telemetry_.freeRunCount;
 }
 
 inline void ScarlettDescriptorBridge::DynamicTablePool::RemoveFreeRun(UINT start) noexcept
 {
     const Run run = runs_[start];
+    const UINT bucket = start >> kBucketShift;
     if (run.prev != kNone) runs_[run.prev].next = run.next;
-    else lengthHeads_[run.length] = run.next;
+    else bucketHeads_[bucket] = run.next;
     if (run.next != kNone) runs_[run.next].prev = run.prev;
-    if (lengthHeads_[run.length] == kNone) MarkLength(run.length, false);
     endTags_[start + run.length - 1u] = 0u;
     runs_[start] = {};
     --telemetry_.freeRunCount;
-}
-
-inline UINT ScarlettDescriptorBridge::DynamicTablePool::FindFreeLength(UINT minimum) const noexcept
-{
-    if (!minimum || minimum > capacity) return 0u;
-    UINT word = minimum >> 6u;
-    uint64_t bits = lengthBits_[word] & (~uint64_t{0} << (minimum & 63u));
-    if (bits) return (word << 6u) + static_cast<UINT>(std::countr_zero(bits));
-    // The summary skips 4096 absent lengths at a time. Select the smallest
-    // remaining interval that fits, including across bitmap word boundaries.
-    ++word;
-    if (word >= lengthBits_.size()) return 0u;
-    for (UINT summary = word >> 6u; summary < nonemptyWords_.size(); ++summary) {
-        uint64_t candidates = nonemptyWords_[summary];
-        if (summary == (word >> 6u)) candidates &= ~uint64_t{0} << (word & 63u);
-        if (!candidates) continue;
-        const UINT found = (summary << 6u) + static_cast<UINT>(std::countr_zero(candidates));
-        return (found << 6u) + static_cast<UINT>(std::countr_zero(lengthBits_[found]));
+    if (run.length == segMax_[segBase_ + bucket]) {
+        UINT newMax = 0u;
+        for (UINT cur = bucketHeads_[bucket]; cur != kNone; cur = runs_[cur].next) {
+            if (runs_[cur].length > newMax) {
+                newMax = runs_[cur].length;
+            }
+        }
+        UpdateBucketMax(bucket, newMax);
     }
-    return 0u;
 }
 
 inline UINT ScarlettDescriptorBridge::DynamicTablePool::LargestFreeRunLocked() const noexcept
 {
-    for (size_t i = nonemptyWords_.size(); i > 0u; --i) {
-        const uint64_t words = nonemptyWords_[i - 1u];
-        if (!words) continue;
-        const size_t word = ((i - 1u) << 6u) + std::bit_width(words) - 1u;
-        return static_cast<UINT>((word << 6u) + std::bit_width(lengthBits_[word]) - 1u);
-    }
-    return 0u;
+    return segMax_.size() > 1u ? segMax_[1] : 0u;
 }
 
 inline bool ScarlettDescriptorBridge::DynamicTablePool::TriggerPressureDrain(
@@ -131,6 +139,17 @@ ScarlettDescriptorBridge::DynamicTablePool::SnapshotTelemetry() const noexcept
     snapshot.largestFreeRun = LargestFreeRunLocked();
     snapshot.pressureDrainCalls = pressureDrainCalls_.load(std::memory_order_relaxed);
     snapshot.activeShareHits = activeShareHits.load(std::memory_order_relaxed);
+    snapshot.shareLiveRecHits = shareDiag_.liveRecHits.load(std::memory_order_relaxed);
+    snapshot.shareNotShareHalf = shareDiag_.notShareHalf.load(std::memory_order_relaxed);
+    snapshot.shareNotShareNonTok = shareDiag_.notShareNonTok.load(std::memory_order_relaxed);
+    snapshot.shareNotShareCbvLim = shareDiag_.notShareCbvLim.load(std::memory_order_relaxed);
+    snapshot.shareNotShareCbvFail = shareDiag_.notShareCbvFail.load(std::memory_order_relaxed);
+    snapshot.shareNotShareEpoch = shareDiag_.notShareEpoch.load(std::memory_order_relaxed);
+    snapshot.shareEpochReject = shareDiag_.epochReject.load(std::memory_order_relaxed);
+    snapshot.sharePrefixShort = shareDiag_.prefixShort.load(std::memory_order_relaxed);
+    snapshot.shareKeyDiffCbvOnly = shareDiag_.keyDiffCbvOnly.load(std::memory_order_relaxed);
+    snapshot.shareSrcEvicts = shareDiag_.srcEvicts.load(std::memory_order_relaxed);
+    snapshot.shareContentEvicts = shareDiag_.contentEvicts.load(std::memory_order_relaxed);
     return snapshot;
 }
 
@@ -158,33 +177,114 @@ inline bool ScarlettDescriptorBridge::DynamicTablePool::AllocateDynamicSlice(
 inline bool ScarlettDescriptorBridge::DynamicTablePool::TryAllocateLocked(
     UINT count, UINT& outBase, bool fromHighEnd) noexcept
 {
-    if (count > freeCount.load(std::memory_order_relaxed)) return false;
-    UINT length = 0u;
-    UINT start = 0u;
-    if (fromHighEnd) {
-        // End tags also describe allocated runs. Verify the run is free before
-        // using the tail, otherwise carve the right side of the largest run.
-        const UINT tailLength = endTags_[capacity - 1u];
-        const UINT tailStart = capacity - tailLength;
-        if (tailLength >= count && runs_[tailStart].length == tailLength) {
-            length = tailLength;
-            start = tailStart;
-        } else {
-            // Keep single-slot root views clustered, while larger high-end
-            // leases use the tightest fitting run to preserve wide table spans.
-            if (count == 1u) {
-                length = LargestFreeRunLocked();
-            } else {
-                length = FindFreeLength(count);
+    if (!count || count > freeCount.load(std::memory_order_relaxed) ||
+        segMax_.size() <= 1u || segMax_[1] < count) {
+        return false;
+    }
+    // Because coalesced free runs are disjoint, ordering by start address is
+    // identical to ordering by end address. Descending right-first finds the
+    // globally highest-address run >= count (for small/pinned high-end leases);
+    // descending left-first finds the globally lowest-address run >= count (for
+    // wide low-end tables), keeping the two streams spatially segregated.
+    const auto findFirstBucketAtOrAfter = [&](UINT minBucket) noexcept -> UINT {
+        const UINT numBuckets = static_cast<UINT>(bucketHeads_.size());
+        if (minBucket >= numBuckets || segBase_ == 0u) return kNone;
+        UINT n = segBase_ + minBucket;
+        if (segMax_[n] >= count) return minBucket;
+        while (n > 1u) {
+            if ((n & 1u) == 0u && segMax_[n | 1u] >= count) {
+                n |= 1u;
+                while (n < segBase_) {
+                    const UINT left = n << 1u;
+                    n = (segMax_[left] >= count) ? left : (left | 1u);
+                }
+                const UINT b = n - segBase_;
+                return b < numBuckets ? b : kNone;
             }
-            if (length < count) return false;
-            start = lengthHeads_[length];
+            n >>= 1u;
+        }
+        return kNone;
+    };
+    UINT node = 1u;
+    if (fromHighEnd) {
+        while (node < segBase_) {
+            const UINT right = (node << 1u) | 1u;
+            node = (segMax_[right] >= count) ? right : (node << 1u);
         }
     } else {
-        length = FindFreeLength(count);
-        if (!length) return false;
-        start = lengthHeads_[length];
+        while (node < segBase_) {
+            const UINT left = node << 1u;
+            node = (segMax_[left] >= count) ? left : (left | 1u);
+        }
     }
+    const UINT bucket = node - segBase_;
+    UINT start = kNone;
+    UINT length = 0u;
+    const bool preferNoOrphanWide = (!fromHighEnd && count > 128u);
+    UINT exactStart = kNone;
+    UINT exactLength = 0u;
+    UINT sameWidthStart = kNone;
+    UINT sameWidthLength = 0u;
+    UINT wideRemStart = kNone;
+    UINT wideRemLength = 0u;
+    const auto considerWideRun = [&](UINT cur, UINT curLen) noexcept {
+        const UINT rem = curLen - count;
+        if (rem == 0u) {
+            if (exactStart == kNone || cur < exactStart) {
+                exactStart = cur;
+                exactLength = curLen;
+            }
+        } else if (rem >= count) {
+            if (sameWidthStart == kNone || cur < sameWidthStart) {
+                sameWidthStart = cur;
+                sameWidthLength = curLen;
+            }
+        } else if (rem >= 129u) {
+            if (wideRemStart == kNone || cur < wideRemStart) {
+                wideRemStart = cur;
+                wideRemLength = curLen;
+            }
+        }
+    };
+    for (UINT cur = bucketHeads_[bucket]; cur != kNone; cur = runs_[cur].next) {
+        const UINT curLen = runs_[cur].length;
+        if (curLen < count) continue;
+        if (start == kNone || (fromHighEnd ? (cur > start) : (cur < start))) {
+            start = cur;
+            length = curLen;
+        }
+        if (preferNoOrphanWide) {
+            considerWideRun(cur, curLen);
+        }
+    }
+    // For low-end wide tables (>128 slots), probe subsequent eligible buckets to
+    // prefer exact fits (rem==0) or same-width-preserving runs (rem>=count) before
+    // splitting a run into a 129..180 remainder that cannot hold another 181-slot table.
+    if (preferNoOrphanWide && exactStart == kNone) {
+        UINT probeBucket = bucket;
+        for (UINT probes = 0u; probes < 31u && exactStart == kNone; ++probes) {
+            probeBucket = findFirstBucketAtOrAfter(probeBucket + 1u);
+            if (probeBucket == kNone) break;
+            for (UINT cur = bucketHeads_[probeBucket]; cur != kNone; cur = runs_[cur].next) {
+                const UINT curLen = runs_[cur].length;
+                if (curLen < count) continue;
+                considerWideRun(cur, curLen);
+            }
+        }
+    }
+    if (preferNoOrphanWide) {
+        if (exactStart != kNone) {
+            start = exactStart;
+            length = exactLength;
+        } else if (sameWidthStart != kNone) {
+            start = sameWidthStart;
+            length = sameWidthLength;
+        } else if (wideRemStart != kNone) {
+            start = wideRemStart;
+            length = wideRemLength;
+        }
+    }
+    if (start == kNone) return false;
 
     RemoveFreeRun(start);
     const UINT remainder = length - count;
@@ -195,7 +295,14 @@ inline bool ScarlettDescriptorBridge::DynamicTablePool::TryAllocateLocked(
     runs_[allocStart].length = count | kAllocated;
     endTags_[allocStart + count - 1u] = count;
     const UINT freeAfter = freeCount.fetch_sub(count, std::memory_order_relaxed) - count;
-    telemetry_.minFreeSlots = (std::min)(telemetry_.minFreeSlots, freeAfter);
+    const size_t sizeBucket = BucketForCount(count);
+    ++liveBucketLeases_[sizeBucket];
+    liveBucketSlots_[sizeBucket] += count;
+    if (freeAfter < telemetry_.minFreeSlots) {
+        telemetry_.minFreeSlots = freeAfter;
+        telemetry_.peakBucketLeases = liveBucketLeases_;
+        telemetry_.peakBucketSlots = liveBucketSlots_;
+    }
     ++telemetry_.liveLeaseCount;
     telemetry_.peakLiveLeaseCount = (std::max)(telemetry_.peakLiveLeaseCount, telemetry_.liveLeaseCount);
     ++telemetry_.totalAllocCount;
@@ -295,6 +402,10 @@ inline void ScarlettDescriptorBridge::DynamicTablePool::ReleaseDynamicSliceLocke
     }
     InsertFreeRun(start, length);
     freeCount.fetch_add(count, std::memory_order_relaxed);
+    const size_t sizeBucket = BucketForCount(count);
+    if (liveBucketLeases_[sizeBucket] != 0u) --liveBucketLeases_[sizeBucket];
+    liveBucketSlots_[sizeBucket] = (liveBucketSlots_[sizeBucket] >= count)
+        ? (liveBucketSlots_[sizeBucket] - count) : 0u;
     --telemetry_.liveLeaseCount;
     ++telemetry_.totalReleaseCount;
 }

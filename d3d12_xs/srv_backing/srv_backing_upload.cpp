@@ -165,6 +165,7 @@ HRESULT ScarlettSrvBackingResolver::StageConstantBufferView(
     // 64 KiB per-thread slices cut shared cursor atomics 4x and divide 4 MiB evenly (0 boundary splits).
     constexpr UINT64 kCbvTotalRingBytes = kCbvRingBytes * static_cast<UINT64>(srv_backing::kCbvRingMaxSlabs);
     constexpr UINT64 kCbvSliceBytes = 64ull * 1024ull;
+    static_assert(kMaxCbvBytes <= 65536u);
     constexpr UINT64 kCbvMemoSafeWindowBytes = (kCbvTotalRingBytes * 3ull) / 4ull;
     constexpr UINT64 kCbvMemoCursorRefreshMargin = 2ull * 1024ull * 1024ull;
     static_assert((kCbvRingBytes & (kCbvRingBytes - 1ull)) == 0ull);
@@ -198,7 +199,6 @@ HRESULT ScarlettSrvBackingResolver::StageConstantBufferView(
     // Consolidated single-TLS CBV staging state (zero dynamic destructors, 1 TLS lookup per call).
     constexpr uint32_t kCbvExactStatThreshold = 64u;
     constexpr uint32_t kCbvStatFlushBatch = 256u;
-    constexpr UINT kMaxCbvMemoBytes = 8192u;
     constexpr size_t kTlCbvMemoSets = 2048u;
 #ifdef _MSC_VER
 #pragma warning(push)
@@ -213,8 +213,8 @@ HRESULT ScarlettSrvBackingResolver::StageConstantBufferView(
         UINT64 monotonicStart = 0ull;
         D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
         uint32_t tailWordLo = 0u;
-        UINT16 titleSizeBytes = 0u;
-        UINT16 alignedSize = 0u;
+        UINT16 titleSizeM1 = 0u;      // titleSizeBytes - 1 (covers 1..65536)
+        UINT16 alignedBlocksM1 = 0u;  // (alignedSize >> 8) - 1 (covers 256..65536)
     };
 #ifdef _MSC_VER
 #pragma warning(pop)
@@ -239,18 +239,12 @@ HRESULT ScarlettSrvBackingResolver::StageConstantBufferView(
         uint32_t ownerStagedCount = 0u;
         uint32_t pendingStaged = 0u;
         uint32_t callsSinceCursorPoll = 0u;
-        bool useAvx2 = false;
-        bool avx2Checked = false;
         // bit 0: MRU way (0/1), bit 1: way0 promoted to L2, bit 2: way1 promoted to L2
         std::array<uint8_t, kTlCbvMemoSets> mruAndPromo{};
         std::array<std::array<TlCbvMemoEntry, 2u>, kTlCbvMemoSets> memo{};
     };
     static thread_local TlCbvState tlState{};
 
-    if (!tlState.avx2Checked) {
-        tlState.useAvx2 = srv_backing::HasAvx2Runtime();
-        tlState.avx2Checked = true;
-    }
     if (tlState.owner != this ||
         tlState.mappedBase0 != mappedBase0 ||
         tlState.ringEpoch != ringEpoch ||
@@ -323,6 +317,8 @@ HRESULT ScarlettSrvBackingResolver::StageConstantBufferView(
     const uint64_t ownerEpochTag =
         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this)) ^
         (ringEpoch * 0x9E3779B97F4A7C15ull);
+    const UINT16 titleSizeM1 = static_cast<UINT16>(titleSizeBytes - 1u);
+    const UINT16 alignedBlocksM1 = static_cast<UINT16>((alignedSize >> 8u) - 1u);
 
     const auto publishToSharedMemo = [&](size_t l2IdxArg,
                                          UINT64 monotonicVal,
@@ -343,197 +339,248 @@ HRESULT ScarlettSrvBackingResolver::StageConstantBufferView(
             l2.headWord.store(headW, std::memory_order_relaxed);
             l2.monotonicStart.store(monotonicVal, std::memory_order_relaxed);
             const uint64_t packedSizeTail =
-                static_cast<uint64_t>(static_cast<UINT16>(titleSizeBytes)) |
-                (static_cast<uint64_t>(static_cast<UINT16>(alignedSize)) << 16u) |
+                static_cast<uint64_t>(titleSizeM1) |
+                (static_cast<uint64_t>(alignedBlocksM1) << 16u) |
                 (static_cast<uint64_t>(tailW) << 32u);
             l2.sizeAndTail.store(packedSizeTail, std::memory_order_relaxed);
             l2.seq.store(seq + 2ull, std::memory_order_release);
         }
     };
 
-    const bool useMemo = (titleSizeBytes <= kMaxCbvMemoBytes);
-    TlCbvMemoEntry* memoSlot = nullptr;
-    size_t setIdx = 0u;
-    size_t targetWay = 0u;
-    size_t l2Idx = 0u;
-    bool l2MatchedAddr = false;
-
-    if (useMemo) {
-        uint64_t keyMix = titleAddr ^ (static_cast<uint64_t>(titleSizeBytes) * 0x9E3779B97F4A7C15ull);
-        keyMix ^= keyMix >> 33u;
-        keyMix *= 0xFF51AFD7ED558CCDull;
-        keyMix ^= keyMix >> 33u;
-        setIdx = static_cast<size_t>(keyMix) & (kTlCbvMemoSets - 1u);
-        l2Idx = static_cast<size_t>(keyMix) & (srv_backing::kSharedCbvMemoSlots - 1u);
-        auto& memoSet = tlState.memo[setIdx];
-        size_t hitWay = 2u;
-        for (size_t w = 0u; w < 2u; ++w) {
-            const auto& e = memoSet[w];
-            if (e.ownerEpochTag == ownerEpochTag &&
-                e.titleAddr == titleAddr &&
-                e.titleSizeBytes == titleSizeBytes &&
-                e.alignedSize == alignedSize) {
-                hitWay = w;
-                break;
-            }
+    uint64_t keyMix = titleAddr ^ (static_cast<uint64_t>(titleSizeBytes) * 0x9E3779B97F4A7C15ull);
+    keyMix ^= keyMix >> 33u;
+    keyMix *= 0xFF51AFD7ED558CCDull;
+    keyMix ^= keyMix >> 33u;
+    const size_t setIdx = static_cast<size_t>(keyMix) & (kTlCbvMemoSets - 1u);
+    const size_t l2Idx = static_cast<size_t>(keyMix) & (srv_backing::kSharedCbvMemoSlots - 1u);
+    auto& memoSet = tlState.memo[setIdx];
+    size_t hitWay = 2u;
+    for (size_t w = 0u; w < 2u; ++w) {
+        const auto& e = memoSet[w];
+        if (e.ownerEpochTag == ownerEpochTag &&
+            e.titleAddr == titleAddr &&
+            e.titleSizeM1 == titleSizeM1 &&
+            e.alignedBlocksM1 == alignedBlocksM1) {
+            hitWay = w;
+            break;
         }
-        if (hitWay < 2u) {
-            targetWay = hitWay;
-            memoSlot = &memoSet[hitWay];
-            const UINT64 monotonicEnd = memoSlot->monotonicStart + static_cast<UINT64>(alignedSize);
-            const bool nearBoundary =
-                (tlState.observedCursor < monotonicEnd) ||
-                ((tlState.observedCursor - memoSlot->monotonicStart) >=
-                 (kCbvMemoSafeWindowBytes - kCbvMemoCursorRefreshMargin));
-            const UINT64 curCursor = pollObservedCursor(nearBoundary);
-            if (curCursor >= monotonicEnd &&
-                (curCursor - memoSlot->monotonicStart) < kCbvMemoSafeWindowBytes) {
-                // If this thread's slice has contiguous room and is not lapped, fuse verify+copy
-                // into a single SEH frame so same-VA mutations avoid two noinline SEH calls.
-                const bool sliceReady =
-                    (tlState.slabMapped != nullptr &&
-                     tlState.end > 0ull &&
-                     tlState.cursor + alignedSize <= tlState.end &&
-                     curCursor >= tlState.rawSliceStart &&
-                     (curCursor - tlState.rawSliceStart) < kCbvMemoSafeWindowBytes);
-                const uint8_t promoBit = static_cast<uint8_t>(2u << hitWay);
-                const auto markHitAndMaybePromote = [&]() noexcept {
-                    uint8_t curMeta = tlState.mruAndPromo[setIdx];
-                    if ((curMeta & promoBit) == 0u) {
-                        publishToSharedMemo(
-                            l2Idx, memoSlot->monotonicStart, memoSlot->hashLo, memoSlot->hashHi,
-                            memoSlot->headWord, memoSlot->tailWordLo);
-                        curMeta |= promoBit;
-                    }
-                    tlState.mruAndPromo[setIdx] = static_cast<uint8_t>((curMeta & 0x6u) | static_cast<uint8_t>(hitWay));
-                };
-                if (sliceReady) {
-                    const srv_backing::CbvVerifyExpect expect{
-                        memoSlot->hashLo, memoSlot->hashHi, memoSlot->headWord,
-                        memoSlot->tailWordLo, titleSizeBytes, alignedSize};
-                    srv_backing::CbvHashResult hashRes{};
-                    const int fused = srv_backing::SafeTryVerifyOrCopyCbv128(
-                        titleAddr, tlState.slabMapped + tlState.cursor, expect, hashRes);
-                    if (fused < 0) {
-                        cbvFailed_.fetch_add(1u, std::memory_order_relaxed);
-                        return E_NOINTERFACE;
-                    }
-                    if (fused > 0) {
-                        markHitAndMaybePromote();
-                        outDesc.BufferLocation = memoSlot->gpuVa;
-                        outDesc.SizeInBytes = alignedSize;
-                        recordCbvStaged();
-                        return S_OK;
-                    }
-                    // Mutated and already copied into tlState.slabMapped + tlState.cursor!
-                    const UINT64 newMonotonic = tlState.rawSliceStart + tlState.cursor;
-                    const D3D12_GPU_VIRTUAL_ADDRESS newGpuVa = tlState.slabGpuBase + tlState.cursor;
-                    tlState.cursor += alignedSize;
-                    memoSlot->hashLo = hashRes.hashLo;
-                    memoSlot->hashHi = hashRes.hashHi;
-                    memoSlot->headWord = hashRes.headWord;
-                    memoSlot->tailWordLo = hashRes.tailWordLo;
-                    memoSlot->monotonicStart = newMonotonic;
-                    memoSlot->gpuVa = newGpuVa;
-                    tlState.mruAndPromo[setIdx] =
-                        static_cast<uint8_t>((tlState.mruAndPromo[setIdx] & ~promoBit & 0x6u) | static_cast<uint8_t>(hitWay));
-                    outDesc.BufferLocation = newGpuVa;
-                    outDesc.SizeInBytes = alignedSize;
-                    recordCbvStaged();
-                    return S_OK;
+    }
+    const size_t targetWay = (hitWay < 2u)
+        ? hitWay
+        : (((tlState.mruAndPromo[setIdx] & 1u) == 0u) ? 1u : 0u);
+    TlCbvMemoEntry* const memoSlot = &memoSet[targetWay];
+    const uint8_t promoBit = static_cast<uint8_t>(2u << targetWay);
+
+    const auto adoptL1MemoEntry = [&](UINT64 monStart,
+                                      D3D12_GPU_VIRTUAL_ADDRESS hitGpuVa,
+                                      uint64_t hLo,
+                                      uint64_t hHi,
+                                      uint64_t headW,
+                                      uint32_t tailW) noexcept {
+        memoSlot->ownerEpochTag = ownerEpochTag;
+        memoSlot->titleAddr = titleAddr;
+        memoSlot->titleSizeM1 = titleSizeM1;
+        memoSlot->alignedBlocksM1 = alignedBlocksM1;
+        memoSlot->hashLo = hLo;
+        memoSlot->hashHi = hHi;
+        memoSlot->headWord = headW;
+        memoSlot->tailWordLo = tailW;
+        memoSlot->monotonicStart = monStart;
+        memoSlot->gpuVa = hitGpuVa;
+        tlState.mruAndPromo[setIdx] =
+            static_cast<uint8_t>(((tlState.mruAndPromo[setIdx] & 0x6u) | promoBit) | static_cast<uint8_t>(targetWay));
+        outDesc.BufferLocation = hitGpuVa;
+        outDesc.SizeInBytes = alignedSize;
+        recordCbvStaged();
+    };
+
+    // Lock-free seqlock L2 lookup using an already-computed content hash (0 extra title reads).
+    const auto tryHitSharedMemoKnownHash = [&](uint64_t hLo, uint64_t hHi,
+                                               uint64_t headW, uint32_t tailW) noexcept -> bool {
+        const auto& l2 = state->sharedMemo[l2Idx];
+        const uint64_t s1 = l2.seq.load(std::memory_order_acquire);
+        if ((s1 & 1ull) != 0ull || s1 == 0ull) return false;
+        const uint64_t l2Tag = l2.ownerEpochTag.load(std::memory_order_relaxed);
+        const UINT64 l2Addr = l2.titleAddr.load(std::memory_order_relaxed);
+        const uint64_t l2SizeTail = l2.sizeAndTail.load(std::memory_order_relaxed);
+        const UINT16 l2TitleSizeM1 = static_cast<UINT16>(l2SizeTail & 0xFFFFull);
+        const UINT16 l2AlignedBlocksM1 = static_cast<UINT16>((l2SizeTail >> 16u) & 0xFFFFull);
+        const uint32_t l2TailLo = static_cast<uint32_t>(l2SizeTail >> 32u);
+        if (l2Tag != ownerEpochTag || l2Addr != titleAddr ||
+            l2TitleSizeM1 != titleSizeM1 || l2AlignedBlocksM1 != alignedBlocksM1 ||
+            l2TailLo != tailW) {
+            return false;
+        }
+        const uint64_t l2HashLo = l2.hashLo.load(std::memory_order_relaxed);
+        const uint64_t l2HashHi = l2.hashHi.load(std::memory_order_relaxed);
+        const uint64_t l2Head = l2.headWord.load(std::memory_order_relaxed);
+        const UINT64 l2Monotonic = l2.monotonicStart.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (l2.seq.load(std::memory_order_relaxed) != s1 ||
+            l2HashLo != hLo || l2HashHi != hHi || l2Head != headW) {
+            return false;
+        }
+        const UINT64 l2End = l2Monotonic + static_cast<UINT64>(alignedSize);
+        const bool nearBoundary =
+            (tlState.observedCursor < l2End) ||
+            ((tlState.observedCursor - l2Monotonic) >=
+             (kCbvMemoSafeWindowBytes - kCbvMemoCursorRefreshMargin));
+        const UINT64 curCursor = pollObservedCursor(nearBoundary);
+        if (curCursor < l2End || (curCursor - l2Monotonic) >= kCbvMemoSafeWindowBytes) {
+            return false;
+        }
+        const size_t l2SlabIdx = static_cast<size_t>(
+            (l2Monotonic / kCbvRingBytes) & (srv_backing::kCbvRingMaxSlabs - 1u));
+        const D3D12_GPU_VIRTUAL_ADDRESS l2SlabGpuBase =
+            state->slabGpuBase[l2SlabIdx].load(std::memory_order_acquire);
+        if (l2SlabGpuBase == 0ull) return false;
+        const D3D12_GPU_VIRTUAL_ADDRESS hitGpuVa =
+            l2SlabGpuBase + (l2Monotonic & (kCbvRingBytes - 1ull));
+        adoptL1MemoEntry(l2Monotonic, hitGpuVa, l2HashLo, l2HashHi, l2Head, l2TailLo);
+        return true;
+    };
+
+    // Lock-free seqlock L2 lookup with full title-memory verification (1 = hit, 0 = miss, -1 = fault).
+    const auto tryHitSharedMemoAndVerify = [&]() noexcept -> int {
+        const auto& l2 = state->sharedMemo[l2Idx];
+        const uint64_t s1 = l2.seq.load(std::memory_order_acquire);
+        if ((s1 & 1ull) != 0ull || s1 == 0ull) return 0;
+        const uint64_t l2Tag = l2.ownerEpochTag.load(std::memory_order_relaxed);
+        const UINT64 l2Addr = l2.titleAddr.load(std::memory_order_relaxed);
+        const uint64_t l2SizeTail = l2.sizeAndTail.load(std::memory_order_relaxed);
+        const UINT16 l2TitleSizeM1 = static_cast<UINT16>(l2SizeTail & 0xFFFFull);
+        const UINT16 l2AlignedBlocksM1 = static_cast<UINT16>((l2SizeTail >> 16u) & 0xFFFFull);
+        if (l2Tag != ownerEpochTag || l2Addr != titleAddr ||
+            l2TitleSizeM1 != titleSizeM1 || l2AlignedBlocksM1 != alignedBlocksM1) {
+            return 0;
+        }
+        const uint64_t l2HashLo = l2.hashLo.load(std::memory_order_relaxed);
+        const uint64_t l2HashHi = l2.hashHi.load(std::memory_order_relaxed);
+        const uint64_t l2Head = l2.headWord.load(std::memory_order_relaxed);
+        const UINT64 l2Monotonic = l2.monotonicStart.load(std::memory_order_relaxed);
+        const uint32_t l2TailLo = static_cast<uint32_t>(l2SizeTail >> 32u);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (l2.seq.load(std::memory_order_relaxed) != s1) return 0;
+        const UINT64 l2End = l2Monotonic + static_cast<UINT64>(alignedSize);
+        const bool nearBoundary =
+            (tlState.observedCursor < l2End) ||
+            ((tlState.observedCursor - l2Monotonic) >=
+             (kCbvMemoSafeWindowBytes - kCbvMemoCursorRefreshMargin));
+        const UINT64 curCursor = pollObservedCursor(nearBoundary);
+        if (curCursor < l2End || (curCursor - l2Monotonic) >= kCbvMemoSafeWindowBytes) {
+            return 0;
+        }
+        const size_t l2SlabIdx = static_cast<size_t>(
+            (l2Monotonic / kCbvRingBytes) & (srv_backing::kCbvRingMaxSlabs - 1u));
+        const D3D12_GPU_VIRTUAL_ADDRESS l2SlabGpuBase =
+            state->slabGpuBase[l2SlabIdx].load(std::memory_order_acquire);
+        if (l2SlabGpuBase == 0ull) return 0;
+        uint64_t checkLo = 0ull;
+        uint64_t checkHi = 0ull;
+        const int hashState = srv_backing::SafeHashCbv128(
+            titleAddr, titleSizeBytes, /*checkHead=*/(titleSizeBytes >= 8u),
+            l2Head, l2TailLo, checkLo, checkHi);
+        if (hashState < 0) return -1;
+        if (hashState > 0 && checkLo == l2HashLo && checkHi == l2HashHi) {
+            const D3D12_GPU_VIRTUAL_ADDRESS hitGpuVa =
+                l2SlabGpuBase + (l2Monotonic & (kCbvRingBytes - 1ull));
+            adoptL1MemoEntry(l2Monotonic, hitGpuVa, l2HashLo, l2HashHi, l2Head, l2TailLo);
+            return 1;
+        }
+        return 0;
+    };
+
+    if (hitWay < 2u) {
+        const UINT64 monotonicEnd = memoSlot->monotonicStart + static_cast<UINT64>(alignedSize);
+        const bool nearBoundary =
+            (tlState.observedCursor < monotonicEnd) ||
+            ((tlState.observedCursor - memoSlot->monotonicStart) >=
+             (kCbvMemoSafeWindowBytes - kCbvMemoCursorRefreshMargin));
+        const UINT64 curCursor = pollObservedCursor(nearBoundary);
+        if (curCursor >= monotonicEnd &&
+            (curCursor - memoSlot->monotonicStart) < kCbvMemoSafeWindowBytes) {
+            // If this thread's slice has contiguous room and is not lapped, fuse verify+copy
+            // into a single SEH frame so same-VA mutations avoid two noinline SEH calls.
+            const bool sliceReady =
+                (tlState.slabMapped != nullptr &&
+                 tlState.end > 0ull &&
+                 tlState.cursor + alignedSize <= tlState.end &&
+                 curCursor >= tlState.rawSliceStart &&
+                 (curCursor - tlState.rawSliceStart) < kCbvMemoSafeWindowBytes);
+            const auto markHitAndMaybePromote = [&]() noexcept {
+                uint8_t curMeta = tlState.mruAndPromo[setIdx];
+                if ((curMeta & promoBit) == 0u) {
+                    publishToSharedMemo(
+                        l2Idx, memoSlot->monotonicStart, memoSlot->hashLo, memoSlot->hashHi,
+                        memoSlot->headWord, memoSlot->tailWordLo);
+                    curMeta |= promoBit;
                 }
-                uint64_t checkLo = 0ull;
-                uint64_t checkHi = 0ull;
-                const int hashState = srv_backing::SafeHashCbv128(
-                    titleAddr, titleSizeBytes, /*checkHead=*/(titleSizeBytes >= 8u),
-                    memoSlot->headWord, memoSlot->tailWordLo, checkLo, checkHi);
-                if (hashState < 0) {
+                tlState.mruAndPromo[setIdx] = static_cast<uint8_t>((curMeta & 0x6u) | static_cast<uint8_t>(hitWay));
+            };
+            if (sliceReady) {
+                const srv_backing::CbvVerifyExpect expect{
+                    memoSlot->hashLo, memoSlot->hashHi, memoSlot->headWord,
+                    memoSlot->tailWordLo, titleSizeBytes, alignedSize};
+                srv_backing::CbvHashResult hashRes{};
+                const int fused = srv_backing::SafeTryVerifyOrCopyCbv128(
+                    titleAddr, tlState.slabMapped + tlState.cursor, expect, hashRes);
+                if (fused < 0) {
                     cbvFailed_.fetch_add(1u, std::memory_order_relaxed);
                     return E_NOINTERFACE;
                 }
-                if (hashState > 0 && checkLo == memoSlot->hashLo && checkHi == memoSlot->hashHi) {
+                if (fused > 0) {
                     markHitAndMaybePromote();
                     outDesc.BufferLocation = memoSlot->gpuVa;
                     outDesc.SizeInBytes = alignedSize;
                     recordCbvStaged();
                     return S_OK;
                 }
-            }
-        } else {
-            // Replace LRU way without swapping 64-byte structs.
-            targetWay = ((tlState.mruAndPromo[setIdx] & 1u) == 0u) ? 1u : 0u;
-            memoSlot = &memoSet[targetWay];
-
-            // Read-only lock-free seqlock L2 lookup for cross-thread static/shared CBV reuse.
-            const auto& l2 = state->sharedMemo[l2Idx];
-            const uint64_t s1 = l2.seq.load(std::memory_order_acquire);
-            if ((s1 & 1ull) == 0ull && s1 != 0ull) {
-                const uint64_t l2Tag = l2.ownerEpochTag.load(std::memory_order_relaxed);
-                const UINT64 l2Addr = l2.titleAddr.load(std::memory_order_relaxed);
-                const uint64_t l2SizeTail = l2.sizeAndTail.load(std::memory_order_relaxed);
-                const UINT16 l2TitleSize = static_cast<UINT16>(l2SizeTail & 0xFFFFull);
-                const UINT16 l2AlignedSize = static_cast<UINT16>((l2SizeTail >> 16u) & 0xFFFFull);
-                if (l2Tag == ownerEpochTag &&
-                    l2Addr == titleAddr &&
-                    l2TitleSize == titleSizeBytes &&
-                    l2AlignedSize == alignedSize) {
-                    l2MatchedAddr = true;
-                    const uint64_t l2HashLo = l2.hashLo.load(std::memory_order_relaxed);
-                    const uint64_t l2HashHi = l2.hashHi.load(std::memory_order_relaxed);
-                    const uint64_t l2Head = l2.headWord.load(std::memory_order_relaxed);
-                    const UINT64 l2Monotonic = l2.monotonicStart.load(std::memory_order_relaxed);
-                    const uint32_t l2TailLo = static_cast<uint32_t>(l2SizeTail >> 32u);
-                    std::atomic_thread_fence(std::memory_order_acquire);
-                    if (l2.seq.load(std::memory_order_relaxed) == s1) {
-                        const UINT64 l2End = l2Monotonic + static_cast<UINT64>(alignedSize);
-                        const bool nearBoundary =
-                            (tlState.observedCursor < l2End) ||
-                            ((tlState.observedCursor - l2Monotonic) >=
-                             (kCbvMemoSafeWindowBytes - kCbvMemoCursorRefreshMargin));
-                        const UINT64 curCursor = pollObservedCursor(nearBoundary);
-                        if (curCursor >= l2End &&
-                            (curCursor - l2Monotonic) < kCbvMemoSafeWindowBytes) {
-                            const size_t l2SlabIdx = static_cast<size_t>(
-                                (l2Monotonic / kCbvRingBytes) & (srv_backing::kCbvRingMaxSlabs - 1u));
-                            const D3D12_GPU_VIRTUAL_ADDRESS l2SlabGpuBase =
-                                state->slabGpuBase[l2SlabIdx].load(std::memory_order_acquire);
-                            if (l2SlabGpuBase != 0ull) {
-                                uint64_t checkLo = 0ull;
-                                uint64_t checkHi = 0ull;
-                                const int hashState = srv_backing::SafeHashCbv128(
-                                    titleAddr, titleSizeBytes, /*checkHead=*/(titleSizeBytes >= 8u),
-                                    l2Head, l2TailLo, checkLo, checkHi);
-                                if (hashState < 0) {
-                                    cbvFailed_.fetch_add(1u, std::memory_order_relaxed);
-                                    return E_NOINTERFACE;
-                                }
-                                if (hashState > 0 && checkLo == l2HashLo && checkHi == l2HashHi) {
-                                    const D3D12_GPU_VIRTUAL_ADDRESS hitGpuVa =
-                                        l2SlabGpuBase + (l2Monotonic & (kCbvRingBytes - 1ull));
-                                    memoSlot->ownerEpochTag = ownerEpochTag;
-                                    memoSlot->titleAddr = titleAddr;
-                                    memoSlot->titleSizeBytes = static_cast<UINT16>(titleSizeBytes);
-                                    memoSlot->alignedSize = static_cast<UINT16>(alignedSize);
-                                    memoSlot->hashLo = l2HashLo;
-                                    memoSlot->hashHi = l2HashHi;
-                                    memoSlot->headWord = l2Head;
-                                    memoSlot->tailWordLo = l2TailLo;
-                                    memoSlot->monotonicStart = l2Monotonic;
-                                    memoSlot->gpuVa = hitGpuVa;
-                                    const uint8_t promoBit = static_cast<uint8_t>(2u << targetWay);
-                                    tlState.mruAndPromo[setIdx] =
-                                        static_cast<uint8_t>(((tlState.mruAndPromo[setIdx] & 0x6u) | promoBit) | static_cast<uint8_t>(targetWay));
-                                    outDesc.BufferLocation = hitGpuVa;
-                                    outDesc.SizeInBytes = alignedSize;
-                                    recordCbvStaged();
-                                    return S_OK;
-                                }
-                            }
-                        }
-                    }
+                // Content mutated relative to this thread's L1. Before consuming our slice
+                // and publishing a duplicate VA, check if another worker thread already staged
+                // this exact new content into L2 (zero extra title reads).
+                if (tryHitSharedMemoKnownHash(
+                        hashRes.hashLo, hashRes.hashHi, hashRes.headWord, hashRes.tailWordLo)) {
+                    return S_OK;
                 }
+                // Genuine new CBV content; commit the already-copied bytes in our slice.
+                const UINT64 newMonotonic = tlState.rawSliceStart + tlState.cursor;
+                const D3D12_GPU_VIRTUAL_ADDRESS newGpuVa = tlState.slabGpuBase + tlState.cursor;
+                tlState.cursor += alignedSize;
+                adoptL1MemoEntry(
+                    newMonotonic, newGpuVa, hashRes.hashLo, hashRes.hashHi,
+                    hashRes.headWord, hashRes.tailWordLo);
+                publishToSharedMemo(
+                    l2Idx, newMonotonic, hashRes.hashLo, hashRes.hashHi,
+                    hashRes.headWord, hashRes.tailWordLo);
+                return S_OK;
+            }
+            uint64_t checkLo = 0ull;
+            uint64_t checkHi = 0ull;
+            const int hashState = srv_backing::SafeHashCbv128(
+                titleAddr, titleSizeBytes, /*checkHead=*/(titleSizeBytes >= 8u),
+                memoSlot->headWord, memoSlot->tailWordLo, checkLo, checkHi);
+            if (hashState < 0) {
+                cbvFailed_.fetch_add(1u, std::memory_order_relaxed);
+                return E_NOINTERFACE;
+            }
+            if (hashState > 0 && checkLo == memoSlot->hashLo && checkHi == memoSlot->hashHi) {
+                markHitAndMaybePromote();
+                outDesc.BufferLocation = memoSlot->gpuVa;
+                outDesc.SizeInBytes = alignedSize;
+                recordCbvStaged();
+                return S_OK;
             }
         }
+    }
+    // Consult shared L2 on L1 miss, L1 window expiry, or !sliceReady L1 content mismatch
+    // so worker threads converge on a single canonical BufferLocation per CBV version.
+    const int l2Res = tryHitSharedMemoAndVerify();
+    if (l2Res > 0) {
+        return S_OK;
+    }
+    if (l2Res < 0) {
+        cbvFailed_.fetch_add(1u, std::memory_order_relaxed);
+        return E_NOINTERFACE;
     }
 
     UINT64 monotonicStart = 0ull;
@@ -590,6 +637,13 @@ HRESULT ScarlettSrvBackingResolver::StageConstantBufferView(
         bool needNewLarge = (tlState.largeSlabMapped == nullptr ||
                              tlState.largeEnd == 0ull ||
                              tlState.largeCursor + alignedSize > tlState.largeEnd);
+        if (!needNewLarge) {
+            const UINT64 curCursor = pollObservedCursor(/*force=*/false);
+            if (curCursor < tlState.largeRawSliceStart ||
+                (curCursor - tlState.largeRawSliceStart) >= kCbvMemoSafeWindowBytes) {
+                needNewLarge = true;
+            }
+        }
         if (needNewLarge) {
             const UINT64 rawStart = state->cursor.fetch_add(kCbvSliceBytes, std::memory_order_relaxed);
             std::byte* slabMapped = nullptr;
@@ -623,50 +677,27 @@ HRESULT ScarlettSrvBackingResolver::StageConstantBufferView(
             tlState.largeCursor -= alignedSize;
         }
     };
-    if (useMemo) {
-        uint64_t contentHashLo = 0ull;
-        uint64_t contentHashHi = 0ull;
-        uint64_t capturedHead = 0ull;
-        uint32_t capturedTailLo = 0u;
-        if (!srv_backing::SafeCopyAndHashCbv128(
-                titleAddr, dstPtr, titleSizeBytes, alignedSize,
-                contentHashLo, contentHashHi, capturedHead, capturedTailLo)) {
-            rollbackAlloc();
-            cbvFailed_.fetch_add(1u, std::memory_order_relaxed);
-            return E_NOINTERFACE;
-        }
-        memoSlot->ownerEpochTag = ownerEpochTag;
-        memoSlot->titleAddr = titleAddr;
-        memoSlot->titleSizeBytes = static_cast<UINT16>(titleSizeBytes);
-        memoSlot->alignedSize = static_cast<UINT16>(alignedSize);
-        memoSlot->hashLo = contentHashLo;
-        memoSlot->hashHi = contentHashHi;
-        memoSlot->headWord = capturedHead;
-        memoSlot->tailWordLo = capturedTailLo;
-        memoSlot->monotonicStart = monotonicStart;
-        memoSlot->gpuVa = gpuVa;
-        const uint8_t promoBit = static_cast<uint8_t>(2u << targetWay);
-        tlState.mruAndPromo[setIdx] =
-            static_cast<uint8_t>((tlState.mruAndPromo[setIdx] & ~promoBit & 0x6u) | static_cast<uint8_t>(targetWay));
-
-        // Only refresh shared L2 memo here if l2 already tracked this VA (avoiding cross-core
-        // cache-line bouncing on one-shot bump-allocated CBVs; L1 hits promote static CBVs).
-        if (l2MatchedAddr) {
-            publishToSharedMemo(
-                l2Idx, monotonicStart, contentHashLo, contentHashHi, capturedHead, capturedTailLo);
-            tlState.mruAndPromo[setIdx] |= promoBit;
-        }
-    } else {
-        if (!srv_backing::SafeCopyZeroCbvNoHash(
-                titleAddr, dstPtr, titleSizeBytes, alignedSize, tlState.useAvx2)) {
-            rollbackAlloc();
-            cbvFailed_.fetch_add(1u, std::memory_order_relaxed);
-            return E_NOINTERFACE;
-        }
+    uint64_t contentHashLo = 0ull;
+    uint64_t contentHashHi = 0ull;
+    uint64_t capturedHead = 0ull;
+    uint32_t capturedTailLo = 0u;
+    if (!srv_backing::SafeCopyAndHashCbv128(
+            titleAddr, dstPtr, titleSizeBytes, alignedSize,
+            contentHashLo, contentHashHi, capturedHead, capturedTailLo)) {
+        rollbackAlloc();
+        cbvFailed_.fetch_add(1u, std::memory_order_relaxed);
+        return E_NOINTERFACE;
     }
-    outDesc.BufferLocation = gpuVa;
-    outDesc.SizeInBytes = alignedSize;
-    recordCbvStaged();
+    // Close simultaneous cold/mutation races: if another worker published this exact
+    // content while we copied, roll back our bump and reuse its canonical BufferLocation.
+    if (tryHitSharedMemoKnownHash(contentHashLo, contentHashHi, capturedHead, capturedTailLo)) {
+        rollbackAlloc();
+        return S_OK;
+    }
+    adoptL1MemoEntry(
+        monotonicStart, gpuVa, contentHashLo, contentHashHi, capturedHead, capturedTailLo);
+    publishToSharedMemo(
+        l2Idx, monotonicStart, contentHashLo, contentHashHi, capturedHead, capturedTailLo);
     return S_OK;
 }
 

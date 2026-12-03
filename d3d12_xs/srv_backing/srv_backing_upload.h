@@ -589,33 +589,6 @@ inline __declspec(noinline) bool SafeCopyAndHashCbv128(
     return ok;
 }
 
-// Single-pass SEH-guarded AVX2 WC copy + tail-zero for large (>8 KiB) unmemoized CBVs.
-inline __declspec(noinline) bool SafeCopyZeroCbvNoHash(
-    UINT64 address, std::byte* dst, UINT len, UINT alignedLen, bool useAvx2Hint) noexcept
-{
-    if (address == 0ull || !dst || len == 0u || alignedLen < len) {
-        return false;
-    }
-    const UINT64 maxAddress = static_cast<UINT64>((std::numeric_limits<uintptr_t>::max)());
-    if (static_cast<UINT64>(len - 1u) > maxAddress - address) {
-        return false;
-    }
-    const auto* src = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(address));
-    const bool useAvx2 = useAvx2Hint && ((reinterpret_cast<uintptr_t>(dst) & 31u) == 0u);
-    bool ok = false;
-    __try {
-        uma_upload_detail::StreamCopyUmaUnchecked(dst, src, static_cast<SIZE_T>(len));
-        if (alignedLen > len) {
-            std::memset(dst + len, 0, static_cast<size_t>(alignedLen - len));
-        }
-        ok = true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        ok = false;
-    }
-    (void)useAvx2;
-    return ok;
-}
-
 struct CbvVerifyExpect {
     uint64_t hashLo = 0ull;
     uint64_t hashHi = 0ull;

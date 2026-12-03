@@ -40,7 +40,7 @@ namespace {
 
 using pc_compat::runtime_context::IsTestProcess;
 
-constexpr uint32_t kDefaultFramePsoWaitBudgetMs = 500u;
+constexpr uint32_t kDefaultFramePsoWaitBudgetMs = 2000u;
 constexpr uint32_t kScreenPassPsoWaitBudgetMs = 2500u;
 constexpr uint32_t kDefaultFrameComputePsoBudgetMs = 3000u;
 constexpr uint32_t kMaxFramePsoWaitBudgetMs = 30000u;

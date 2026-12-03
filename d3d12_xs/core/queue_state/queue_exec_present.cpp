@@ -1592,7 +1592,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     retain(list.transferResources);
                     retain(list.boundDescriptorHeaps);
                     retain(list.clearResources);
-                    retain(list.dynamicTableLeases);
+                    if (list.dynamicTableLeasesGeneration == list.recordingGeneration) {
+                        retain(list.dynamicTableLeases);
+                    }
                     PushUniqueKeepAlive(list.slotMemoryReferences.Get());
                     list.vertexBufferStaging.AppendSubmissionObjects(tempAppend);
                     list.graphicsRecording.AppendSubmissionObjects(tempAppend);

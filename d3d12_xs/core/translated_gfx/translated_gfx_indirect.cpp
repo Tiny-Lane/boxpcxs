@@ -1517,6 +1517,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         nullptr,
         plan
     };
+    resolvers.isIndirect = true;
     gfx::TranslatedDrawContext ctx{};
     RetainedDrawBindingsMark retainMark{};
     if (PrepareTranslatedDrawContextAndRetain(
@@ -1585,7 +1586,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 hasCount ? clampedOffset + chunkArgBytes : 0ull,
                 isMesh,
                 isIndexed,
-                g_translatedGfxCounters,
+                g_translatedIndirectGfxCounters,
                 &reason);
             (void)FinishUavShadowPostSyncForDraw(desktop.Get(), descriptors.get(), recorded, resolvers);
             EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers, postBarriers.data(), barrierCount);

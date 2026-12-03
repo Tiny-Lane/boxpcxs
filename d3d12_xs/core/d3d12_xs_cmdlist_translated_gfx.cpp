@@ -996,10 +996,12 @@ try
     }
     if (FAILED(resolveHr)) {
         state.lastTableResolveHr = resolveHr;
-        if (resolveHr == E_OUTOFMEMORY) {
-            g_gfxTableResolveOom.fetch_add(1ull, std::memory_order_relaxed);
-        } else {
-            g_gfxTableResolveInv.fetch_add(1ull, std::memory_order_relaxed);
+        if (!state.isIndirect) {
+            if (resolveHr == E_OUTOFMEMORY) {
+                g_gfxTableResolveOom.fetch_add(1ull, std::memory_order_relaxed);
+            } else {
+                g_gfxTableResolveInv.fetch_add(1ull, std::memory_order_relaxed);
+            }
         }
         if (pc_compat::TraceEnabled()) {
             static std::atomic<UINT64> s_tableResolveFail{0ull};
@@ -1345,10 +1347,12 @@ try
         if (FAILED(hr)) {
             lastResolveHr = hr;
             state.lastTableResolveHr = hr;
-            if (hr == E_OUTOFMEMORY) {
-                g_gfxTableResolveOom.fetch_add(1ull, std::memory_order_relaxed);
-            } else {
-                g_gfxTableResolveInv.fetch_add(1ull, std::memory_order_relaxed);
+            if (!state.isIndirect) {
+                if (hr == E_OUTOFMEMORY) {
+                    g_gfxTableResolveOom.fetch_add(1ull, std::memory_order_relaxed);
+                } else {
+                    g_gfxTableResolveInv.fetch_add(1ull, std::memory_order_relaxed);
+                }
             }
             return false;
         }

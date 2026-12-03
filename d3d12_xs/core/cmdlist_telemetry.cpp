@@ -1169,6 +1169,7 @@ private:
                             static_cast<unsigned long long>(ms.profUdSyncCbvCalls),
                             static_cast<unsigned long long>(ms.profUdSyncMatCalls)));
                     }
+                    const auto epochs = bridge->SnapshotMirrorEpochs();
                     for (const auto& entry : bridge->SnapshotDescriptorPools()) {
                         const auto& pool = entry.pool;
                         appendFmt(std::snprintf(line, sizeof(line),
@@ -1188,6 +1189,35 @@ private:
                             static_cast<unsigned long long>(pool.pressureDrainSucceeded),
                             static_cast<unsigned long long>(pool.pressureDrainFailed),
                             static_cast<unsigned long long>(pool.activeShareHits)));
+                        appendFmt(std::snprintf(line, sizeof(line),
+                            "[pc_compat][descriptor_pool_diag] heapId=%llu "
+                            "peakBuckets(1=%u/%u 2-16=%u/%u 17-64=%u/%u 65-128=%u/%u 129-256=%u/%u >256=%u/%u) "
+                            "share(liveRec=%llu epRej=%llu prefShort=%llu cbvVaDiff=%llu evict=%llu/%llu "
+                            "unshare[half=%llu nonTok=%llu cbvLim=%llu cbvFail=%llu ep=%llu]) "
+                            "epochs(dir=%llu inv=%llu rec=%llu tex=%llu top=%llu)\n",
+                            static_cast<unsigned long long>(entry.heapId),
+                            pool.peakBucketLeases[0], pool.peakBucketSlots[0],
+                            pool.peakBucketLeases[1], pool.peakBucketSlots[1],
+                            pool.peakBucketLeases[2], pool.peakBucketSlots[2],
+                            pool.peakBucketLeases[3], pool.peakBucketSlots[3],
+                            pool.peakBucketLeases[4], pool.peakBucketSlots[4],
+                            pool.peakBucketLeases[5], pool.peakBucketSlots[5],
+                            static_cast<unsigned long long>(pool.shareLiveRecHits),
+                            static_cast<unsigned long long>(pool.shareEpochReject),
+                            static_cast<unsigned long long>(pool.sharePrefixShort),
+                            static_cast<unsigned long long>(pool.shareKeyDiffCbvOnly),
+                            static_cast<unsigned long long>(pool.shareSrcEvicts),
+                            static_cast<unsigned long long>(pool.shareContentEvicts),
+                            static_cast<unsigned long long>(pool.shareNotShareHalf),
+                            static_cast<unsigned long long>(pool.shareNotShareNonTok),
+                            static_cast<unsigned long long>(pool.shareNotShareCbvLim),
+                            static_cast<unsigned long long>(pool.shareNotShareCbvFail),
+                            static_cast<unsigned long long>(pool.shareNotShareEpoch),
+                            static_cast<unsigned long long>(epochs.directMirror),
+                            static_cast<unsigned long long>(epochs.vaInvalidation),
+                            static_cast<unsigned long long>(epochs.recordEvict),
+                            static_cast<unsigned long long>(epochs.deferredTexEvict),
+                            static_cast<unsigned long long>(epochs.vaTopology)));
                     }
                     appendFmt(std::snprintf(line, sizeof(line),
                         "[pc_compat][srv_table_reuse] candidates=%llu hits=%llu pendingCandidates=%llu pendingHits=%llu\n",

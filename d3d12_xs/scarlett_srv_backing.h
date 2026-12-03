@@ -55,7 +55,7 @@ struct alignas(64) SharedCbvMemoSlot {
     std::atomic<uint64_t> hashHi{0ull};
     std::atomic<uint64_t> headWord{0ull};
     std::atomic<UINT64> monotonicStart{0ull};
-    std::atomic<uint64_t> sizeAndTail{0ull}; // [15:0]=titleSize, [31:16]=alignedSize, [63:32]=tailWordLo
+    std::atomic<uint64_t> sizeAndTail{0ull}; // [15:0]=titleSize-1, [31:16]=(alignedSize>>8)-1, [63:32]=tailWordLo
 };
 static_assert(sizeof(SharedCbvMemoSlot) == 64u);
 

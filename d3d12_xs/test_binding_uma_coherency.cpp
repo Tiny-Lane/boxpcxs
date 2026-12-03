@@ -10,6 +10,7 @@
 #include "memory/scarlett_write_watch_journal.h"
 #include "scarlett_resource_proxy.h"
 #include "scarlett_resource_registry.h"
+#include "scarlett_gpu_written_tracker.h"
 #include "scarlett_srv_backing.h"
 #include "translated/compute_resource_access.h"
 #include "uma_upload/uma_upload_memory.h"
@@ -21,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <vector>
 
 using pc_compat::d3d12_internal::cmdlist_binding_detail::OptComputeListState;
@@ -1839,6 +1841,7 @@ static int TestDeferredUmaPrologueCrossListAndQueue()
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(rbBuf.GetAddressOf())))) {
         return 1;
     }
+    pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(defBuf.Get());
     UmaForgetGuard forgetGuard{defBuf.Get()};
 
     ComPtr<ID3D12CommandAllocator> allocA, allocB;
@@ -2022,6 +2025,7 @@ static int TestHotSubPagePartialSliceRoReArm()
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(rbBuf.GetAddressOf())))) {
         return 1;
     }
+    pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(defBuf.Get());
     struct LocalUmaForgetGuard {
         ID3D12Resource* res;
         ~LocalUmaForgetGuard() { if (res) ForgetUmaRefreshedBuffer(res); }
@@ -2036,6 +2040,11 @@ static int TestHotSubPagePartialSliceRoReArm()
     std::vector<ComPtr<ID3D12Resource>> transfers;
     UINT64 fenceVal = 0ull;
     auto execAndReadWord = [&](UINT64 byteOff, uint32_t& outWord) -> bool {
+        D3D12_RESOURCE_BARRIER toCopySrc{};
+        toCopySrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toCopySrc.Transition = {defBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        list->ResourceBarrier(1u, &toCopySrc);
         list->CopyBufferRegion(rbBuf.Get(), byteOff, defBuf.Get(), byteOff, sizeof(uint32_t));
         if (FAILED(list->Close())) {
             return false;
@@ -2389,6 +2398,206 @@ static int TestWcStreamingReadAndHash()
     return 0;
 }
 
+static int TestHalfViewAndCrossThreadCbvActiveSharing()
+{
+    using Microsoft::WRL::ComPtr;
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    const HMODULE d3d12Dll = LoadLibraryW(L"d3d12.dll");
+    const auto createDevice = d3d12Dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(d3d12Dll, "D3D12CreateDevice")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!createDevice || FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))) || !device) {
+        std::puts("DESC-SHARE-01 SKIP: D3D12CreateDevice unavailable");
+        return 0;
+    }
+
+    auto srvBackingPtr = pc_compat::ScarlettSrvBackingResolver::Create(device.Get(), nullptr);
+    if (!srvBackingPtr) {
+        std::puts("FAIL: DESC-SHARE-01 srvBacking creation failed");
+        return 1;
+    }
+    auto& srvBacking = *srvBackingPtr;
+    alignas(256) std::array<uint32_t, 64u> cbvData{};
+    for (uint32_t i = 0u; i < cbvData.size(); ++i) cbvData[i] = 0x13579B00u + i;
+    const UINT64 cbvAddr = reinterpret_cast<UINT64>(cbvData.data());
+    const UINT cbvBytes = static_cast<UINT>(cbvData.size() * sizeof(uint32_t));
+
+    // 1. Cross-thread CBV staging must publish immediately to L2 AND a persistent
+    //    worker thread with a warm (now stale) L1 entry must converge on L2 after
+    //    another thread mutates and publishes the CBV (including >16 KiB CBVs).
+    D3D12_CONSTANT_BUFFER_VIEW_DESC descA1{};
+    D3D12_CONSTANT_BUFFER_VIEW_DESC descB1{};
+    D3D12_CONSTANT_BUFFER_VIEW_DESC descA2{};
+    D3D12_CONSTANT_BUFFER_VIEW_DESC descB2{};
+    if (FAILED(srvBacking.StageConstantBufferView(cbvAddr, cbvBytes, descA1))) {
+        std::puts("FAIL: DESC-SHARE-01 initial CBV stage failed");
+        return 1;
+    }
+    std::atomic<int> workerStep{0};
+    std::atomic<int> workerDone{0};
+    std::vector<uint32_t> largeCbvData(24576u / sizeof(uint32_t), 0x33445566u);
+    const UINT64 largeCbvAddr = reinterpret_cast<UINT64>(largeCbvData.data());
+    const UINT largeCbvBytes = static_cast<UINT>(largeCbvData.size() * sizeof(uint32_t));
+    D3D12_CONSTANT_BUFFER_VIEW_DESC largeA{}, largeB{};
+    std::thread warmWorker([&]() {
+        (void)srvBacking.StageConstantBufferView(cbvAddr, cbvBytes, descB1);
+        workerDone.store(1, std::memory_order_release);
+        while (workerStep.load(std::memory_order_acquire) < 1) {
+            std::this_thread::yield();
+        }
+        // Same persistent thread now has stale descB1 in its TLS L1; must hit L2 for descA2!
+        (void)srvBacking.StageConstantBufferView(cbvAddr, cbvBytes, descB2);
+        (void)srvBacking.StageConstantBufferView(largeCbvAddr, largeCbvBytes, largeB);
+        workerDone.store(2, std::memory_order_release);
+    });
+    while (workerDone.load(std::memory_order_acquire) < 1) {
+        std::this_thread::yield();
+    }
+    if (descB1.BufferLocation == 0ull || descB1.BufferLocation != descA1.BufferLocation) {
+        workerStep.store(1, std::memory_order_release);
+        warmWorker.join();
+        std::printf("FAIL: DESC-SHARE-01 cross-thread CBV VA diverged on initial publish (A=0x%llx B=0x%llx)\n",
+            static_cast<unsigned long long>(descA1.BufferLocation),
+            static_cast<unsigned long long>(descB1.BufferLocation));
+        return 1;
+    }
+    cbvData[0] ^= 0x55AA55AAu;
+    if (FAILED(srvBacking.StageConstantBufferView(cbvAddr, cbvBytes, descA2)) ||
+        descA2.BufferLocation == descA1.BufferLocation ||
+        FAILED(srvBacking.StageConstantBufferView(largeCbvAddr, largeCbvBytes, largeA))) {
+        workerStep.store(1, std::memory_order_release);
+        warmWorker.join();
+        std::puts("FAIL: DESC-SHARE-01 mutated/large CBV stage failed");
+        return 1;
+    }
+    workerStep.store(1, std::memory_order_release);
+    warmWorker.join();
+    if (descB2.BufferLocation != descA2.BufferLocation) {
+        std::printf("FAIL: DESC-SHARE-01 persistent-worker CBV VA diverged after mutation (A=0x%llx B=0x%llx)\n",
+            static_cast<unsigned long long>(descA2.BufferLocation),
+            static_cast<unsigned long long>(descB2.BufferLocation));
+        return 1;
+    }
+    if (largeB.BufferLocation == 0ull || largeB.BufferLocation != largeA.BufferLocation) {
+        std::printf("FAIL: DESC-SHARE-01 >16KiB CBV VA diverged across threads (A=0x%llx B=0x%llx)\n",
+            static_cast<unsigned long long>(largeA.BufferLocation),
+            static_cast<unsigned long long>(largeB.BufferLocation));
+        return 1;
+    }
+
+    // 2. Active lease sharing must deduplicate half-view tables AND keep half-view
+    //    vs normal-view leases at the same source index cleanly segregated.
+    const UINT inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (inc != sizeof(Bridge::CpuMirrorToken)) {
+        std::puts("DESC-SHARE-01 SKIP: incompatible descriptor increment");
+        return 0;
+    }
+    constexpr UINT kLogicalSlots = 128u;
+    constexpr UINT kViewLimit = 63u; // forces dynamicPool_ and overflows directLimit for idx >= 48
+    std::vector<Bridge::CpuMirrorToken> visTokens(kLogicalSlots);
+    const UINT64 visBase = reinterpret_cast<UINT64>(visTokens.data());
+
+    Bridge bridge(device.Get());
+    bridge.SetCpuCopyMirrorEnabled(true);
+    bridge.SetTranslatedHeapLayout(kViewLimit, 0u);
+    bridge.SetCbvRestageCallback(
+        [](void* ctx, UINT64 addr, UINT bytes, D3D12_CONSTANT_BUFFER_VIEW_DESC& out) noexcept {
+            return static_cast<pc_compat::ScarlettSrvBackingResolver*>(ctx)->StageConstantBufferView(addr, bytes, out);
+        },
+        &srvBacking);
+    Bridge::HeapOptions opts{};
+    opts.xboxCpu = {visBase, inc};
+    opts.xboxGpu = {visBase, inc};
+    opts.mirrorXboxCpu = true;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kLogicalSlots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> visHeap;
+    if (FAILED(bridge.CreateHeap(hd, opts, visHeap)) || !visHeap) {
+        std::puts("FAIL: DESC-SHARE-01 heap creation failed");
+        return 1;
+    }
+
+    ComPtr<ID3D12Resource> structBuf;
+    {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC bd{};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = 4096u;
+        bd.Height = 1u;
+        bd.DepthOrArraySize = 1u;
+        bd.MipLevels = 1u;
+        bd.SampleDesc.Count = 1u;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(device->CreateCommittedResource(
+                &hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&structBuf)))) {
+            std::puts("FAIL: DESC-SHARE-01 buffer creation failed");
+            return 1;
+        }
+    }
+    const UINT tblIdx = 80u; // > kViewLimit -> guaranteed dynamicPool_ path
+    // Slot 0: typed R16G16B16A16_FLOAT buffer SRV (triggers half-view uint reinterpretation).
+    D3D12_SHADER_RESOURCE_VIEW_DESC typedHalfSrv{};
+    typedHalfSrv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    typedHalfSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    typedHalfSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    typedHalfSrv.Buffer.FirstElement = 0u;
+    typedHalfSrv.Buffer.NumElements = 256u;
+    typedHalfSrv.Buffer.StructureByteStride = 0u;
+    // Slot 4: structured buffer SRV (positively verified as not needing half-view reinterpretation).
+    D3D12_SHADER_RESOURCE_VIEW_DESC structSrv{};
+    structSrv.Format = DXGI_FORMAT_UNKNOWN;
+    structSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    structSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    structSrv.Buffer.FirstElement = 0u;
+    structSrv.Buffer.NumElements = 256u;
+    structSrv.Buffer.StructureByteStride = 16u;
+    if (FAILED(bridge.CreateShaderResourceView(structBuf.Get(), &typedHalfSrv, {static_cast<SIZE_T>(visBase + (tblIdx + 0u) * inc)})) ||
+        FAILED(bridge.CreateShaderResourceView(structBuf.Get(), &structSrv, {static_cast<SIZE_T>(visBase + (tblIdx + 4u) * inc)}))) {
+        std::puts("FAIL: DESC-SHARE-01 SRV creation failed");
+        return 1;
+    }
+    D3D12_CONSTANT_BUFFER_VIEW_DESC cbvIn{cbvAddr, cbvBytes};
+    if (FAILED(bridge.CreateConstantBufferView(&cbvIn, {static_cast<SIZE_T>(visBase + (tblIdx + 1u) * inc)})) ||
+        FAILED(bridge.CreateConstantBufferView(&cbvIn, {static_cast<SIZE_T>(visBase + (tblIdx + 5u) * inc)}))) {
+        std::puts("FAIL: DESC-SHARE-01 CBV creation failed");
+        return 1;
+    }
+
+    const std::array<uint32_t, 1u> halfSlots{0u};
+    D3D12_GPU_DESCRIPTOR_HANDLE gpuN1{}, gpuN2{}, gpuH1{}, gpuH2{};
+    ComPtr<Bridge::DynamicTableLease> leaseN1, leaseN2, leaseH1, leaseH2;
+    const UINT64 tblHandle = visBase + UINT64{tblIdx} * inc;
+    if (FAILED(bridge.ResolveGpuTableForTranslated(tblHandle, 2u, gpuN1, nullptr, nullptr, nullptr, &leaseN1, true, true, {})) ||
+        FAILED(bridge.ResolveGpuTableForTranslated(tblHandle, 2u, gpuH1, nullptr, nullptr, nullptr, &leaseH1, true, true, halfSlots)) ||
+        FAILED(bridge.ResolveGpuTableForTranslated(tblHandle, 2u, gpuN2, nullptr, nullptr, nullptr, &leaseN2, true, true, {})) ||
+        FAILED(bridge.ResolveGpuTableForTranslated(tblHandle, 2u, gpuH2, nullptr, nullptr, nullptr, &leaseH2, true, true, halfSlots))) {
+        std::puts("FAIL: DESC-SHARE-01 resolve failed");
+        return 1;
+    }
+    if (!leaseN1 || !leaseH1 || leaseN1.Get() == leaseH1.Get()) {
+        std::puts("FAIL: DESC-SHARE-01 half-view and normal-view falsely aliased");
+        return 1;
+    }
+    if (leaseN2.Get() != leaseN1.Get() || leaseH2.Get() != leaseH1.Get()) {
+        std::puts("FAIL: DESC-SHARE-01 active lease sharing failed for normal/half-view tables");
+        return 1;
+    }
+    // Non-reinterpretable structured SRV table must positively verify no-twin and share
+    // directly with normal resolves even when shader metadata lists slot 0 in halfSlots.
+    D3D12_GPU_DESCRIPTOR_HANDLE gpuS1{}, gpuS2{};
+    ComPtr<Bridge::DynamicTableLease> leaseS1, leaseS2;
+    const UINT64 structTblHandle = visBase + UINT64{tblIdx + 4u} * inc;
+    if (FAILED(bridge.ResolveGpuTableForTranslated(structTblHandle, 2u, gpuS1, nullptr, nullptr, nullptr, &leaseS1, true, true, {})) ||
+        FAILED(bridge.ResolveGpuTableForTranslated(structTblHandle, 2u, gpuS2, nullptr, nullptr, nullptr, &leaseS2, true, true, halfSlots)) ||
+        !leaseS1 || leaseS2.Get() != leaseS1.Get()) {
+        std::puts("FAIL: DESC-SHARE-01 verified non-half table failed to share with normal lease");
+        return 1;
+    }
+    std::puts("PASS: DESC-SHARE-01 cross-thread CBV L2 immediate publish and half-view active lease sharing");
+    return 0;
+}
+
 int main()
 {
     const int uma = TestUmaMemo();
@@ -2401,9 +2610,10 @@ int main()
     const int prologue = TestDeferredUmaPrologueCrossListAndQueue();
     const int hotSubRo = TestHotSubPagePartialSliceRoReArm();
     const int wcStream = TestWcStreamingReadAndHash();
-    if (uma != 0 || xmemUma != 0 || ambient != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0) {
-        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d AMB-01=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d)\n",
-            uma, xmemUma, ambient, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream);
+    const int descShare = TestHalfViewAndCrossThreadCbvActiveSharing();
+    if (uma != 0 || xmemUma != 0 || ambient != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0) {
+        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d AMB-01=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d)\n",
+            uma, xmemUma, ambient, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare);
         return 1;
     }
     std::puts("PASS: binding/UMA coherency, ambient views, span coalescing, graphics scans, and post-dispatch UAV barriers");
