@@ -1124,6 +1124,67 @@ void TestLiveXMemMetadata(const wchar_t* dllPath) noexcept {
     auto hole = QueryScarlettXMemRegionMetadata(reinterpret_cast<UINT64>(p), page * 2);
     CHECK(hole.mappingCategory == ScarlettPhysicalMappingCategory::ReservedOrUnmapped);
     CHECK(VirtualFree(p, 0, MEM_RELEASE));
+
+    // Real dynamic physical pool: placement may use its GPU bandwidth hint
+    // even though importing its remappable backing is prohibited.
+    using PhysicalAllocFn = BOOL (WINAPI*)(ULONGLONG, PULONG_PTR, PULONG_PTR);
+    using PhysicalFreeFn = BOOL (WINAPI*)(ULONG_PTR, PULONG_PTR);
+    using MapFn = void* (WINAPI*)(void*, ULONG_PTR, PULONG_PTR);
+    const auto allocPhysical = reinterpret_cast<PhysicalAllocFn>(
+        GetProcAddress(dll, "XMemAllocatePhysicalPages"));
+    const auto freePhysical = reinterpret_cast<PhysicalFreeFn>(
+        GetProcAddress(dll, "XMemFreePhysicalPages"));
+    const auto map = reinterpret_cast<MapFn>(GetProcAddress(dll, "XMemMapPhysicalPages"));
+    CHECK(allocPhysical && freePhysical && map);
+    if (!allocPhysical || !freePhysical || !map) return;
+    ULONG_PTR gpuPfn = 0, cpuPfn = 0, gpuCount = 1, cpuCount = 1;
+    const bool gpuAllocated = allocPhysical(kXMemFlagGpuOptimalBandwidthRequired, &gpuCount, &gpuPfn) && gpuCount == 1;
+    const bool cpuAllocated = allocPhysical(kXMemFlagStandardBandwidthPreferred, &cpuCount, &cpuPfn) && cpuCount == 1;
+    CHECK(gpuAllocated && cpuAllocated);
+    auto* pool = static_cast<unsigned char*>(allocate(nullptr, page * 2,
+        MEM_RESERVE | 0x20400000u, kXMemFlagCpu | kXMemFlagMappable, PAGE_READWRITE));
+    CHECK(pool != nullptr);
+    if (pool && gpuAllocated && cpuAllocated) {
+        const auto va = reinterpret_cast<UINT64>(pool);
+        CHECK(map(pool, 1, &gpuPfn) == pool);
+        const auto gpu = QueryScarlettXMemRegionMetadata(va, page);
+        CHECK(gpu.mappingCategory == ScarlettPhysicalMappingCategory::DynamicPhysicalPool);
+        CHECK(gpu.hasPhysicalFlags && gpu.physicalFlags == kXMemFlagGpuOptimalBandwidthRequired);
+        CHECK(gpu.mappingGeneration.has_value());
+        const auto gpuSem = DecodeScarlettXMemSemantics(gpu);
+        CHECK(gpuSem.isGpuOptimalBandwidth && gpuSem.inPlaceMappingForbidden);
+        ScarlettResourcePlacementRequest req{};
+        req.hasTitleAddress = true;
+        req.byteSize = page;
+        req.xmem = gpu;
+        ScarlettPlacementEnvironment env{};
+        env.inPlacePolicyEnabled = true;
+        env.inPlaceAddressSupported = true;
+        env.hasLiveBudget = true;
+        const auto decision = DecideScarlettResourcePlacement(req, env);
+        CHECK(decision.preferL1ForGpuOptimalBandwidth);
+        CHECK(decision.strategy == ScarlettBackingStrategy::DefaultL1);
+        const auto unmapped = QueryScarlettXMemRegionMetadata(va, page * 2);
+        CHECK(unmapped.mappingCategory == ScarlettPhysicalMappingCategory::ReservedOrUnmapped);
+        CHECK(map(pool + page, 1, &cpuPfn) == pool + page);
+        const auto cpu = QueryScarlettXMemRegionMetadata(va + page, page);
+        CHECK(cpu.mappingCategory == ScarlettPhysicalMappingCategory::DynamicPhysicalPool);
+        CHECK(DecodeScarlettXMemSemantics(cpu).isStandardBandwidth);
+        const auto mixed = QueryScarlettXMemRegionMetadata(va, page * 2);
+        CHECK(mixed.mappingCategory == ScarlettPhysicalMappingCategory::ReservedOrUnmapped);
+        CHECK(map(pool, 1, nullptr) == pool);
+        CHECK(map(pool + page, 1, nullptr) == pool + page);
+        CHECK(map(pool, 1, &cpuPfn) == pool);
+        const auto remapped = QueryScarlettXMemRegionMetadata(va, page);
+        CHECK(DecodeScarlettXMemSemantics(remapped).isStandardBandwidth);
+        CHECK(remapped.mappingGeneration.has_value() &&
+              remapped.mappingGeneration != gpu.mappingGeneration);
+        CHECK(map(pool, 1, nullptr) == pool);
+    }
+    if (pool) CHECK(VirtualFree(pool, 0, MEM_RELEASE));
+    if (gpuAllocated) CHECK(freePhysical(1, &gpuPfn));
+    if (cpuAllocated) CHECK(freePhysical(1, &cpuPfn));
+    std::puts("PASS: live dynamic XMem placement hints, mixed spans, holes and remap");
     // Keep the module loaded: mapped_identity caches exported function addresses.
 }
 

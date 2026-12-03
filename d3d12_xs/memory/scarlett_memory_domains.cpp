@@ -390,8 +390,13 @@ ScarlettXMemRegionMetadata QueryScarlettXMemRegionMetadata(UINT64 address, UINT6
         return unknown;
     }
     const auto category = ConvertXMemCompatMappingCategory(first.mappingCategory);
-    if (category != ScarlettPhysicalMappingCategory::PrivateCommitted &&
-        category != ScarlettPhysicalMappingCategory::StaticGraphicsSection) {
+    // Placement hints and import eligibility are separate contracts. Direct
+    // managed physical mappings have authoritative flags/protection even though
+    // they cannot be imported as a long-lived static heap.
+    const bool mappedSection =
+        category == ScarlettPhysicalMappingCategory::StaticGraphicsSection ||
+        category == ScarlettPhysicalMappingCategory::DynamicPhysicalPool;
+    if (category != ScarlettPhysicalMappingCategory::PrivateCommitted && !mappedSection) {
         rejected.mappingCategory = category;
         return rejected;
     }
@@ -421,7 +426,7 @@ ScarlettXMemRegionMetadata QueryScarlettXMemRegionMetadata(UINT64 address, UINT6
         if (!VirtualQuery(reinterpret_cast<const void*>(cursor), &mbi, sizeof(mbi)) ||
             mbi.State != MEM_COMMIT ||
             (category == ScarlettPhysicalMappingCategory::PrivateCommitted && mbi.Type != MEM_PRIVATE) ||
-            (category == ScarlettPhysicalMappingCategory::StaticGraphicsSection && mbi.Type != MEM_MAPPED))
+            (mappedSection && mbi.Type != MEM_MAPPED))
             return rejected;
         const UINT64 base = reinterpret_cast<UINT64>(mbi.BaseAddress);
         if (base > cursor || mbi.RegionSize > UINT64_MAX - base ||
@@ -431,8 +436,16 @@ ScarlettXMemRegionMetadata QueryScarlettXMemRegionMetadata(UINT64 address, UINT6
         if (current.regionBase > cursor ||
             cursor - current.regionBase >= current.regionSize ||
             current.regionSize > UINT64_MAX - current.regionBase) return rejected;
-        cursor = (std::min)((std::min)(end, base + mbi.RegionSize),
-                            current.regionBase + current.regionSize);
+        UINT64 next = (std::min)((std::min)(end, base + mbi.RegionSize),
+                                  current.regionBase + current.regionSize);
+        if (mappedSection) {
+            // Physical allocation flags, demand commitment and pending unmap
+            // can change inside a placeholder reservation or OS region.
+            constexpr UINT64 pageBytes = 64ull * 1024ull;
+            const UINT64 pageRemaining = pageBytes - (cursor & (pageBytes - 1ull));
+            next = (std::min)(next, cursor + (std::min)(end - cursor, pageRemaining));
+        }
+        cursor = next;
     }
     if (api.mappingGen() != generation) return rejected;
     ScarlettXMemRegionMetadata result{};

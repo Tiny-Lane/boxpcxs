@@ -243,7 +243,7 @@ struct LazyUmaMaterializerContext {
     D3D12_HEAP_PROPERTIES baseHeap{};
     D3D12_RESOURCE_STATES baseInitialState = D3D12_RESOURCE_STATE_COMMON;
     std::optional<D3D12_HEAP_PROPERTIES> requestedHeapProperties;
-    pc_compat::ScarlettXMemRegionMetadata xmemMetadata{};
+    UINT64 titleMetadataBytes = 0ull;
     pc_compat::MemoryArchitecture cachedArch{};
     bool hasCachedArch = false;
     bool isDefaultHeap = true;
@@ -284,22 +284,28 @@ HRESULT MaterializeLazyUmaResource(
     const bool explicitTitleUav =
         (ctx->scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
 
-    // Re-evaluate placement with live budget at materialization time; disable InPlace
-    // (hasTitleAddress = false) because lazy resources always materialize into a committed resource.
+    // Preserve the title address contract. Only disable the InPlace strategy:
+    // a deferred committed resource cannot acquire an imported heap here.
+    // Query the live XMem mapping again rather than keeping stale placement
+    // hints across a potentially long deferred lifetime.
     pc_compat::ScarlettResourcePlacementRequest placeReq{};
     placeReq.dimension = native.Dimension;
     placeReq.flags = native.Flags;
     placeReq.byteSize = estBytes;
-    placeReq.hasTitleAddress = false;
+    placeReq.hasTitleAddress = self.TitleAddress() != 0ull;
     placeReq.requestedHeapProperties = ctx->requestedHeapProperties;
     placeReq.gpuWrite = isRtOrDs || explicitTitleUav;
     placeReq.isLongLivedPool = isBuffer && estBytes >= 256ull * 1024ull;
-    placeReq.xmem = ctx->xmemMetadata;
-    const auto placement = pc_compat::EvaluateScarlettResourcePlacement(
-        ctx->desktopDevice.Get(),
+    if (placeReq.hasTitleAddress && ctx->titleMetadataBytes) {
+        placeReq.xmem = pc_compat::QueryScarlettXMemRegionMetadata(
+            self.TitleAddress(), ctx->titleMetadataBytes);
+    }
+    const auto headroom = pc_compat::QueryDynamicGpuUploadHeadroom(
+        ctx->desktopDevice.Get(), budget.get(), 8ull * 1024ull * 1024ull);
+    const auto placement = pc_compat::EvaluateScarlettResourcePlacementFromHeadroom(
+        headroom,
         placeReq,
-        budget.get(),
-        8ull * 1024ull * 1024ull,
+        pc_compat::ScarlettInPlaceHeapMode::Disabled,
         /*staticGraphicsInPlaceEnabled=*/false,
         /*inPlaceUavOptIn=*/false,
         ctx->hasCachedArch ? &ctx->cachedArch : nullptr);
@@ -3077,11 +3083,17 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         }
     }
 
-    // Step 2: Query GDKX 261000 XMem region metadata for title-backed addresses.
+    // Step 2: XMem describes the Xbox allocation, not the desktop heap
+    // footprint. Desktop alignment/format expansion can exceed its extent.
+    pc_compat::ScarlettTextureLayout scarlettTexLayout{};
+    const bool hasScarlettTexLayout = !isBuffer &&
+        pc_compat::ComputeScarlettTextureLayout(*desc, scarlettTexLayout) == S_OK;
+    const UINT64 titleMetadataBytes = isBuffer ? desc->Width :
+        (hasScarlettTexLayout ? static_cast<UINT64>(scarlettTexLayout.totalSizeBytes) : 0ull);
     pc_compat::ScarlettXMemRegionMetadata xmemMetadata{};
-    if (titleAddress != nullptr && estBytes > 0ull) {
+    if (titleAddress != nullptr && titleMetadataBytes > 0ull) {
         xmemMetadata = pc_compat::QueryScarlettXMemRegionMetadata(
-            static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(titleAddress)), estBytes);
+            static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(titleAddress)), titleMetadataBytes);
     }
 
     // Step 3: Build unified placement request and evaluate once with cached adapter features.
@@ -3303,10 +3315,6 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
             ResolveEffectiveScarlettClearValue(native, desc, clear, nativeClear);
 
         UINT64 backingBytes = pc_compat::ComputeScarlettBackingBytes(*self->desktop.Get(), *desc, native);
-        pc_compat::ScarlettTextureLayout scarlettTexLayout{};
-        const bool hasScarlettTexLayout =
-            native.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
-            pc_compat::ComputeScarlettTextureLayout(*desc, scarlettTexLayout) == S_OK;
         if (hasScarlettTexLayout &&
             static_cast<UINT64>(scarlettTexLayout.totalSizeBytes) > backingBytes) {
             backingBytes = static_cast<UINT64>(scarlettTexLayout.totalSizeBytes);
@@ -3325,7 +3333,7 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         matCtx->baseHeap = heap;
         matCtx->baseInitialState = initialState;
         matCtx->requestedHeapProperties = requestedHeapProps;
-        matCtx->xmemMetadata = xmemMetadata;
+        matCtx->titleMetadataBytes = titleMetadataBytes;
         matCtx->cachedArch = knownArch;
         matCtx->hasCachedArch = self->cachedFeatures.initialized;
         matCtx->isDefaultHeap = isDefaultHeap;
@@ -3482,10 +3490,6 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
     if (SUCCEEDED(hr)) {
         NameScarlettDebugResource(nativeResource.Get(), native, L"UMA");
         backingBytes = pc_compat::ComputeScarlettBackingBytes(*self->desktop.Get(), *desc, native);
-        pc_compat::ScarlettTextureLayout scarlettTexLayout{};
-        const bool hasScarlettTexLayout =
-            native.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
-            pc_compat::ComputeScarlettTextureLayout(*desc, scarlettTexLayout) == S_OK;
         if (hasScarlettTexLayout &&
             static_cast<UINT64>(scarlettTexLayout.totalSizeBytes) > backingBytes) {
             backingBytes = static_cast<UINT64>(scarlettTexLayout.totalSizeBytes);
