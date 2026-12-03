@@ -64,7 +64,6 @@ HRESULT STDMETHODCALLTYPE AcpHalImpl::Connect(UINT32 commandQueueLength, UINT32 
 
     commandRing_.assign(commandQueueLength, CommandEntry{});
     messageRing_.assign(messageQueueLength, ACP_MESSAGE{});
-    cmdHead_ = 0u;
     cmdTail_ = 0u;
     cmdCount_ = 0u;
     msgHead_ = 0u;
@@ -97,7 +96,6 @@ HRESULT STDMETHODCALLTYPE AcpHalImpl::Disconnect()
         connected_ = false;
         commandRing_.clear();
         messageRing_.clear();
-        cmdHead_ = 0u;
         cmdTail_ = 0u;
         cmdCount_ = 0u;
         msgHead_ = 0u;
@@ -304,7 +302,6 @@ HRESULT STDMETHODCALLTYPE AcpHalImpl::SubmitCommand(
     }
 
     // Retire command from command ring buffer.
-    cmdHead_ = (cmdHead_ + 1u) % static_cast<UINT32>(commandRing_.size());
     --cmdCount_;
     ++totalCommandsCompleted_;
 
@@ -430,7 +427,6 @@ HRESULT STDMETHODCALLTYPE AcpHalImpl::FlushCommands()
     if (!connected_) {
         return HRESULT_FROM_WIN32(ERROR_NOT_READY);
     }
-    cmdHead_ = 0u;
     cmdTail_ = 0u;
     cmdCount_ = 0u;
     return S_OK;

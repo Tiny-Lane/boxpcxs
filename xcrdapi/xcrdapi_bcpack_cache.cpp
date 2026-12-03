@@ -683,7 +683,6 @@ private:
         m_savedUs.store(0ULL, std::memory_order_relaxed);
         m_writes.store(0ULL, std::memory_order_relaxed);
         m_writeDrops.store(0ULL, std::memory_order_relaxed);
-        m_currentDataBytes.store(0ULL, std::memory_order_relaxed);
         m_telemetryCounter.store(0ULL, std::memory_order_relaxed);
         m_dataWriteOffset = 0ULL;
 
@@ -879,7 +878,6 @@ private:
         m_dataReadHandle   = hDataRead;
         m_indexHandle      = hIndex;
         m_dataWriteOffset  = maxDataEnd;
-        m_currentDataBytes.store(maxDataEnd, std::memory_order_relaxed);
         m_capReached.store(maxDataEnd >= maxBytes, std::memory_order_relaxed);
 
         size_t entryCount = 0u;
@@ -1075,7 +1073,6 @@ private:
         }
 
         m_dataWriteOffset += entryDiskBytes;
-        m_currentDataBytes.store(m_dataWriteOffset, std::memory_order_relaxed);
 
         CacheEntry ce{};
         ce.payloadOffset = payloadOffset;
@@ -1130,7 +1127,6 @@ private:
     std::atomic<uint64_t> m_savedUs{0ULL};
     std::atomic<uint64_t> m_writes{0ULL};
     std::atomic<uint64_t> m_writeDrops{0ULL};
-    std::atomic<uint64_t> m_currentDataBytes{0ULL};
     std::atomic<uint64_t> m_telemetryCounter{0ULL};
 };
 

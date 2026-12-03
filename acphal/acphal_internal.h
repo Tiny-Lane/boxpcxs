@@ -333,7 +333,6 @@ private:
     bool                                       connected_              = false;
     std::vector<CommandEntry>                  commandRing_;
     std::vector<ACP_MESSAGE>                   messageRing_;
-    UINT32                                     cmdHead_                = 0u;
     UINT32                                     cmdTail_                = 0u;
     UINT32                                     cmdCount_               = 0u;
     UINT32                                     msgHead_                = 0u;
