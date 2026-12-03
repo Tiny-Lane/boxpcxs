@@ -965,7 +965,7 @@ static int TestAmbientViews()
     // Stencil identifies the resource and mip range; equal-size unrelated depth
     // and color views must never win, regardless of descriptor order.
     D3D12_RESOURCE_DESC rdDepthStencil = rdDepth;
-    rdDepthStencil.MipLevels = 1u;
+    rdDepthStencil.MipLevels = 2u;
     rdDepthStencil.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
     ComPtr<ID3D12Resource> depthStencilTex;
     if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rdDepthStencil,
@@ -1053,6 +1053,18 @@ static int TestAmbientViews()
                 tables, {0u, 0u}, 64u, 32u, got, format, gpu, &gotRes, &fbMip) ||
             gotRes.Get() != depthStencilTex.Get() || gpu.ptr != bound.ptr + UINT64{2u} * inc) {
             std::puts("FAIL: AMB-01 swapped depth views changed identity");
+            failed = true;
+        }
+        // Equal resource and base dimensions are insufficient if the mip range differs.
+        auto wrongMipRange = srvDepthPlane;
+        wrongMipRange.Texture2D.MipLevels = 2u;
+        if (FAILED(bridge.CreateShaderResourceView(depthStencilTex.Get(), &wrongMipRange, {static_cast<SIZE_T>(base + 2u * inc)}))) {
+            std::puts("AMB-01 BLOCKED: mismatched mip range creation failed");
+            return 2;
+        }
+        if (TryFindAmbientDepthFallbackView(&bridge, native, inc, native->GetDesc().NumDescriptors,
+                tables, {0u, 0u}, 64u, 32u, got, format, gpu, &gotRes, &fbMip) || gotRes || gpu.ptr != 0u) {
+            std::puts("FAIL: AMB-01 accepted a different mip range on the same resource");
             failed = true;
         }
         if (FAILED(bridge.CreateShaderResourceView(unrelatedDepthTex.Get(), &srvDepthPlane, {static_cast<SIZE_T>(base + 2u * inc)}))) {
