@@ -123,11 +123,12 @@ AudioStatus DecodeFftIrToFloat(
     size_t              dataBytes,
     uint32_t            validSampleCount,
     std::vector<float>& outFloat,
-    DecodeResult*       outInfo)
+    DecodeResult*       outInfo,
+    bool                normalize)
 {
     outFloat.clear();
     constexpr size_t kPartBytes = static_cast<size_t>(kFftSize) * sizeof(float); // 8192 bytes per 1024-sample partition
-    if (!data || dataBytes < kPartBytes) {
+    if (!data || dataBytes < kPartBytes || dataBytes % kPartBytes != 0u) {
         if (outInfo) {
             *outInfo = {AudioStatus::MalformedData, 0u, kDefaultSampleRate, 1u,
                         "FFT-IR payload is null or smaller than one 8192-byte partition"};
@@ -165,12 +166,12 @@ AudioStatus DecodeFftIrToFloat(
             maxAbs = std::max(maxAbs, std::fabs(ir[i]));
         }
     }
-    const float scale = (maxAbs > 1.0f) ? (1.0f / maxAbs) : 1.0f;
+    const float scale = (normalize && maxAbs > 1.0f) ? (1.0f / maxAbs) : 1.0f;
 
     outFloat.resize(outLen);
     for (size_t i = 0; i < outLen; ++i) {
         const float v = std::isfinite(ir[i]) ? (ir[i] * scale) : 0.0f;
-        outFloat[i] = std::clamp(v, -1.0f, 1.0f);
+        outFloat[i] = normalize ? std::clamp(v, -1.0f, 1.0f) : v;
     }
 
     if (outInfo) {

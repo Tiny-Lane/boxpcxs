@@ -1,12 +1,13 @@
 LIBRARY AcpHal
 EXPORTS
-    AcpHalAllocateShapeContexts
-    AcpHalCreate
-    AcpHalReleaseShapeContexts
-    ApuAlloc
-    ApuCreateHeap
-    ApuFree
-    ApuIsVirtualAddressValid
-    ApuMapApuAddress
-    ApuMapVirtualAddress
-    PcCompatAudioGetSharedHost
+    AcpHalAllocateShapeContexts @1
+    AcpHalCreate @2
+    AcpHalReleaseShapeContexts @3
+    ApuAlloc @4
+    ApuCreateHeap @5
+    ApuFree @6
+    ApuIsVirtualAddressValid @7
+    ApuMapApuAddress @8
+    ApuMapVirtualAddress @9
+    PcCompatAudioGetSharedHost @10
+    ApuHeapGetState @11

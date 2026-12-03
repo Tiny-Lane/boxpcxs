@@ -93,7 +93,8 @@ AudioStatus DecodeFftIrToFloat(
     size_t              dataBytes,
     uint32_t            validSampleCount,
     std::vector<float>& outFloat,
-    DecodeResult*       outInfo = nullptr);
+    DecodeResult*       outInfo = nullptr,
+    bool                normalize = true);
 
 AudioStatus DecodeFftIrToInt16(
     const uint8_t*        data,

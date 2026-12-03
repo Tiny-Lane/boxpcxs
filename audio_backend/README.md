@@ -46,7 +46,7 @@ This module builds into `build/pc_compat_audio_backend.lib` and is linked by `ac
 `pc_compat_audio_backend.lib` (linked with `ole32.lib`) backs the audio compatibility DLLs:
 
 1. **`AcpHal.dll` (`acphal/`)**:
-   - Forward `ApuCreateHeap` / `ApuAlloc` / `ApuFree` / `ApuMapVirtualAddress` / `ApuMapApuAddress` either directly to `AcpShapeBackend` or register existing heap segments via `RegisterExternalMapping`.
+   - The production APU heap is owned by `ApuHeapManager` in AcpHal. Register its live mappings with `AcpShapeBackend::RegisterExternalMapping`; the backend's owned allocations are for standalone contexts, not a second SDK heap budget.
    - Route `AcpHalAllocateShapeContexts` (350 contexts) and `ScarlettAcpHal::SubmitCommand` (opcodes `2`, `5`, `7`, `0x12`) into `AcpShapeBackend::SubmitScarlettCommand`, triggering `ProcessShapeContext` when XMA/PCM buffers become valid.
 2. **`xapu.dll` (`xapu/`)**:
    - Replace the zero-fill stub in `XAPU_CMD_DECODE_PACKET` with `XApuQueueBackend`, keeping the exact `0x104000` shared memory layout (`[base + slot*0x280]` input -> `[base + 0x14000 + slot*0x1E00]` decoded float32 output) and 64-byte `XAPU_RESULT` ring.

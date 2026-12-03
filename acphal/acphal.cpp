@@ -165,11 +165,15 @@ void AudioHostController::ReleaseTapVoice(uint32_t voiceIdx)
     }
 }
 
-void AudioHostController::RegisterApuMapping(void* virtualBase, APU_ADDRESS apuBase, UINT32 sizeInBytes, UINT32 flags)
+HRESULT AudioHostController::RegisterApuMapping(void* virtualBase, APU_ADDRESS apuBase, UINT32 sizeInBytes, UINT32 flags)
 {
     const UINT32 backendFlags =
         ((flags & APU_ALLOC_NONCACHED) != 0u) ? audio::kApuAllocNonCached : audio::kApuAllocCached;
-    (void)AcpShape().RegisterExternalMapping(virtualBase, apuBase, sizeInBytes, backendFlags);
+    try {
+        return ShapeResult(AcpShape().RegisterExternalMapping(virtualBase, apuBase, sizeInBytes, backendFlags));
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
 }
 
 void AudioHostController::UnregisterApuMapping(void* virtualBase)
@@ -314,25 +318,44 @@ HRESULT STDAPICALLTYPE ApuAlloc(void** virtualAddress,
     PC_COMPAT_AUDIO_TRACE("AcpHal.dll", "ApuAlloc ordinal=4",
                           "outVirtual=%p outApu=%p bytes=%u alignment=%u flags=0x%X",
                           virtualAddress, apuAddress, sizeInBytes, alignmentInBytes, flags);
-    return ApuHeapManager::Instance().Alloc(virtualAddress, apuAddress, sizeInBytes,
-                                            alignmentInBytes, flags);
+    if ((virtualAddress && !IsWritableBuffer(virtualAddress, sizeof(*virtualAddress))) ||
+        (apuAddress && !IsWritableBuffer(apuAddress, sizeof(*apuAddress)))) return E_INVALIDARG;
+    void* ptr = nullptr;
+    APU_ADDRESS address = APU_INVALID_ADDRESS;
+    const HRESULT hr = ApuHeapManager::Instance().Alloc(virtualAddress ? &ptr : nullptr,
+        apuAddress ? &address : nullptr, sizeInBytes, alignmentInBytes, flags);
+    if ((virtualAddress && !SafeCopyBytes(virtualAddress, &ptr, sizeof(ptr))) ||
+        (apuAddress && !SafeCopyBytes(apuAddress, &address, sizeof(address)))) {
+        if (ptr) (void)ApuHeapManager::Instance().Free(ptr);
+        return E_INVALIDARG;
+    }
+    return hr;
 }
 
-HRESULT STDAPICALLTYPE ApuFree(void* virtualAddress)
+void STDAPICALLTYPE ApuFree(void* virtualAddress)
 {
-    PC_COMPAT_AUDIO_TRACE("AcpHal.dll", "ApuFree ordinal=6", "virtualAddress=%p", virtualAddress);
-    return ApuHeapManager::Instance().Free(virtualAddress);
+    HRESULT hr = ApuHeapManager::Instance().EnsureInitialized();
+    if (SUCCEEDED(hr)) hr = ApuHeapManager::Instance().Free(virtualAddress);
+    PC_COMPAT_AUDIO_TRACE("AcpHal.dll", "ApuFree ordinal=6", "virtualAddress=%p hr=0x%08lX",
+                          virtualAddress, static_cast<unsigned long>(hr));
+}
+
+HRESULT STDAPICALLTYPE ApuHeapGetState(ApuHeapState* state, UINT32 flags)
+{
+    return ApuHeapManager::Instance().GetState(state, flags);
 }
 
 APU_ADDRESS STDAPICALLTYPE ApuMapVirtualAddress(const void* virtualAddress)
 {
     PC_COMPAT_AUDIO_TRACE("AcpHal.dll", "ApuMapVirtualAddress ordinal=9", "virtualAddress=%p", virtualAddress);
+    if (FAILED(ApuHeapManager::Instance().EnsureInitialized())) return APU_INVALID_ADDRESS;
     return ApuHeapManager::Instance().MapVirtual(virtualAddress);
 }
 
 void* STDAPICALLTYPE ApuMapApuAddress(APU_ADDRESS apuAddress)
 {
     PC_COMPAT_AUDIO_TRACE("AcpHal.dll", "ApuMapApuAddress ordinal=8", "apuAddress=0x%X", apuAddress);
+    if (FAILED(ApuHeapManager::Instance().EnsureInitialized())) return nullptr;
     return ApuHeapManager::Instance().MapApu(apuAddress);
 }
 
@@ -342,12 +365,15 @@ bool STDAPICALLTYPE ApuIsVirtualAddressValid(const void* virtualAddress,
     PC_COMPAT_AUDIO_TRACE("AcpHal.dll", "ApuIsVirtualAddressValid ordinal=7",
                           "virtualAddress=%p physicalAlignmentInBytes=%u",
                           virtualAddress, physicalAlignmentInBytes);
+    if (FAILED(ApuHeapManager::Instance().EnsureInitialized())) return false;
     return ApuHeapManager::Instance().IsVirtualValid(virtualAddress, physicalAlignmentInBytes);
 }
 
 HRESULT STDAPICALLTYPE AcpHalAllocateShapeContexts(ACP_SHAPE_CONTEXTS* contextData)
 {
     PC_COMPAT_AUDIO_TRACE("AcpHal.dll", "AcpHalAllocateShapeContexts ordinal=1", "contextData=%p", contextData);
+    const HRESULT init = ApuHeapManager::Instance().EnsureInitialized();
+    if (FAILED(init)) return init;
     const HRESULT hr = ShapeContextManager::Instance().Allocate(contextData);
     if (SUCCEEDED(hr) && contextData) {
         PC_COMPAT_AUDIO_TRACE(
@@ -363,6 +389,8 @@ HRESULT STDAPICALLTYPE AcpHalAllocateShapeContexts(ACP_SHAPE_CONTEXTS* contextDa
 HRESULT STDAPICALLTYPE AcpHalReleaseShapeContexts()
 {
     PC_COMPAT_AUDIO_TRACE("AcpHal.dll", "AcpHalReleaseShapeContexts ordinal=3", "args=%s", "none");
+    const HRESULT init = ApuHeapManager::Instance().EnsureInitialized();
+    if (FAILED(init)) return init;
     return ShapeContextManager::Instance().Release();
 }
 
@@ -373,6 +401,8 @@ HRESULT STDAPICALLTYPE AcpHalCreate(AcpHalFactoryObject** acpHal)
         return E_POINTER;
     }
     *acpHal = nullptr;
+    const HRESULT init = ApuHeapManager::Instance().EnsureInitialized();
+    if (FAILED(init)) return init;
 
     try {
 #ifdef PC_ACPHAL_DESKTOP_TEST

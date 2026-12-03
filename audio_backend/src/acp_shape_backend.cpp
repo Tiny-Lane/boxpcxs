@@ -61,16 +61,6 @@ void AcpShapeBackend::AttachMixBus(AudioMixBus* mixBus, bool tapAudioToBus) noex
     tapAudioToBus_ = tapAudioToBus;
 }
 
-AudioStatus AcpShapeBackend::CreateHeap(uint32_t cachedSizeBytes, uint32_t nonCachedSizeBytes) {
-    if (cachedSizeBytes == 0u && nonCachedSizeBytes == 0u) {
-        return AudioStatus::InvalidArg;
-    }
-    std::unique_lock<std::shared_mutex> lock(mapMutex_);
-    cachedHeapBudget_ = cachedSizeBytes;
-    nonCachedHeapBudget_ = nonCachedSizeBytes;
-    return AudioStatus::Ok;
-}
-
 AudioStatus AcpShapeBackend::ApuAlloc(
     void**      outVirtualAddress,
     ApuAddress* outApuAddress,
@@ -91,7 +81,6 @@ AudioStatus AcpShapeBackend::ApuAlloc(
         return AudioStatus::InvalidArg;
     }
 
-    const bool nonCached = (flags & kApuAllocNonCached) != 0u;
     const size_t extraAlign = (alignment > 65536u) ? static_cast<size_t>(alignment) : 0u;
     const size_t allocBytes = static_cast<size_t>(sizeInBytes) + extraAlign;
 
@@ -127,13 +116,7 @@ AudioStatus AcpShapeBackend::ApuAlloc(
 
     virtToMap_[entry.virtStart] = entry;
     apuToMap_[entry.apuStart] = entry;
-    ownedAllocs_[alignedPtr] = OwnedAlloc{rawPtr, alignedPtr, apuBase, sizeInBytes, flags};
-
-    if (nonCached) {
-        nonCachedHeapUsed_ += sizeInBytes;
-    } else {
-        cachedHeapUsed_ += sizeInBytes;
-    }
+    ownedAllocs_[alignedPtr] = OwnedAlloc{rawPtr, alignedPtr, apuBase};
 
     *outVirtualAddress = alignedPtr;
     if (outApuAddress) {
@@ -159,11 +142,6 @@ AudioStatus AcpShapeBackend::ApuFree(void* virtualAddress) {
         virtToMap_.erase(reinterpret_cast<uintptr_t>(alloc.aligned));
         apuToMap_.erase(alloc.apuBase);
 
-        if ((alloc.flags & kApuAllocNonCached) != 0u) {
-            nonCachedHeapUsed_ = (nonCachedHeapUsed_ >= alloc.sizeBytes) ? (nonCachedHeapUsed_ - alloc.sizeBytes) : 0u;
-        } else {
-            cachedHeapUsed_ = (cachedHeapUsed_ >= alloc.sizeBytes) ? (cachedHeapUsed_ - alloc.sizeBytes) : 0u;
-        }
         rawToFree = alloc.rawBase;
     }
 
@@ -221,8 +199,21 @@ AudioStatus AcpShapeBackend::RegisterExternalMapping(
     entry.flags     = flags;
     entry.owned     = false;
 
-    virtToMap_[entry.virtStart] = entry;
-    apuToMap_[entry.apuStart] = entry;
+    try {
+        const auto [virtIt, inserted] = virtToMap_.emplace(entry.virtStart, entry);
+        if (!inserted) return AudioStatus::InvalidArg;
+        try {
+            if (!apuToMap_.emplace(entry.apuStart, entry).second) {
+                virtToMap_.erase(virtIt);
+                return AudioStatus::InvalidArg;
+            }
+        } catch (...) {
+            virtToMap_.erase(virtIt);
+            throw;
+        }
+    } catch (const std::bad_alloc&) {
+        return AudioStatus::OutOfMemory;
+    }
     if (entry.apuEnd > nextApuAddr_ && entry.apuEnd < kApuAddressMaxLimit) {
         nextApuAddr_ = static_cast<ApuAddress>(AlignUpU64(entry.apuEnd, kApuCacheLineAlignment));
     }

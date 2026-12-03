@@ -8,6 +8,9 @@
 #include <windows.h>
 #include <objbase.h>
 #include <xaudio2.h>
+#include <x3daudio.h>
+
+struct SHARED_SHAPE_CONTEXTS;
 
 #include "../acphal/audio_trace.h"
 
@@ -31,11 +34,11 @@ constexpr IID kIidIXAudio2 = {
 
 using PFN_XAudio2Create = HRESULT(WINAPI*)(IXAudio2**, UINT32, XAUDIO2_PROCESSOR);
 using PFN_XAudio2CreateWithVersionInfo = HRESULT(WINAPI*)(IXAudio2**, UINT32, XAUDIO2_PROCESSOR, DWORD);
-using PFN_XAudio2CreateWithSharedContexts = HRESULT(WINAPI*)(IXAudio2**, UINT32, XAUDIO2_PROCESSOR, void*);
+using PFN_XAudio2CreateWithSharedContexts = HRESULT(WINAPI*)(IXAudio2**, UINT32, XAUDIO2_PROCESSOR, SHARED_SHAPE_CONTEXTS*);
 using PFN_CreateApo = HRESULT(WINAPI*)(IUnknown**);
 using PFN_CreateFX = HRESULT(WINAPI*)(REFCLSID, IUnknown**, const void*, UINT32);
-using PFN_X3DAudioInitialize = HRESULT(WINAPI*)(UINT32, float, BYTE*);
-using PFN_X3DAudioCalculate = void(WINAPI*)(const BYTE*, const void*, const void*, UINT32, void*);
+using PFN_X3DAudioInitialize = decltype(&X3DAudioInitialize);
+using PFN_X3DAudioCalculate = decltype(&X3DAudioCalculate);
 
 struct SystemXAudio2 {
     std::once_flag once;
@@ -343,11 +346,13 @@ HRESULT WINAPI Shim_XAudio2CreateWithSharedContexts(
     IXAudio2** ppXAudio2,
     UINT32 Flags,
     XAUDIO2_PROCESSOR XAudio2Processor,
-    void* pSharedContexts) {
+    SHARED_SHAPE_CONTEXTS* pSharedContexts) {
     (void)pc_compat::audio_rt::AcquireAudioTimerResolution1ms();
     auto& sys = SystemXAudio2::Instance();
-    if (!sys.EnsureLoaded() || !sys.pXAudio2CreateWithSharedContexts) {
-        return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+    if (!sys.EnsureLoaded()) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+    if (!sys.pXAudio2CreateWithSharedContexts) {
+        if (ppXAudio2) *ppXAudio2 = nullptr;
+        return E_NOTIMPL;
     }
     const HRESULT hr = sys.pXAudio2CreateWithSharedContexts(ppXAudio2, Flags, XAudio2Processor, pSharedContexts);
     return WrapCreatedXAudio2(hr, ppXAudio2);
@@ -395,10 +400,10 @@ HRESULT WINAPI Shim_X3DAudioInitialize(UINT32 SpeakerChannelMask, float SpeedOfS
 
 void WINAPI Shim_X3DAudioCalculate(
     const BYTE* Instance,
-    const void* pListener,
-    const void* pEmitter,
+    const X3DAUDIO_LISTENER* pListener,
+    const X3DAUDIO_EMITTER* pEmitter,
     UINT32 Flags,
-    void* pDSPSettings) {
+    X3DAUDIO_DSP_SETTINGS* pDSPSettings) {
     auto& sys = SystemXAudio2::Instance();
     if (!sys.EnsureLoaded() || !sys.pX3DAudioCalculate) {
         return;

@@ -17,85 +17,59 @@ ApuHeapManager& ApuHeapManager::Instance() noexcept
 HRESULT ApuHeapManager::CreateHeap(UINT32 cachedSizeInBytes, UINT32 nonCachedSizeInBytes)
 {
     std::unique_lock<std::shared_mutex> lock(mutex_);
+    if (initialized_) {
+        return APU_E_HEAP_ALREADY_ALLOCATED;
+    }
+    if (cachedSizeInBytes == 0u) {
+        return E_INVALIDARG;
+    }
     EnsureSystemGranularityLocked();
-
-    if (!initialized_) {
-        size_t cachedTarget = 0;
-        if (cachedSizeInBytes == 0u) {
-            cachedTarget = kDefaultCachedHeapBytes;
-        } else if (!AlignUpSize(cachedSizeInBytes, allocGranularity_, &cachedTarget)) {
-            return E_OUTOFMEMORY;
-        }
-
-        size_t nonCachedTarget = 0;
-        if (nonCachedSizeInBytes == 0u) {
-            nonCachedTarget = kDefaultNonCachedHeapBytes;
-        } else if (!AlignUpSize(nonCachedSizeInBytes, allocGranularity_, &nonCachedTarget)) {
-            return E_OUTOFMEMORY;
-        }
-
-        const APU_ADDRESS savedNextApu = nextApuAddress_;
-        const size_t savedSegCount = segments_.size();
-
-        HRESULT hr = CreateSegmentLocked(PoolKind::Cached, cachedTarget,
-                                         static_cast<uint32_t>(allocGranularity_));
-        if (FAILED(hr)) {
-            return hr;
-        }
-
-        hr = CreateSegmentLocked(PoolKind::NonCached, nonCachedTarget,
-                                 static_cast<uint32_t>(allocGranularity_));
-        if (FAILED(hr)) {
-            RollbackSegmentsLocked(savedSegCount, savedNextApu);
-            return hr;
-        }
-
-        initialized_ = true;
-        return S_OK;
-    }
-
-    size_t currentCached = 0;
-    size_t currentNonCached = 0;
-    for (const HeapSegment& seg : segments_) {
-        if (seg.pool == PoolKind::Cached) {
-            currentCached += seg.capacity;
-        } else {
-            currentNonCached += seg.capacity;
-        }
-    }
 
     const APU_ADDRESS savedNextApu = nextApuAddress_;
     const size_t savedSegCount = segments_.size();
-
-    if (cachedSizeInBytes > currentCached) {
-        size_t delta = 0;
-        if (!AlignUpSize(static_cast<size_t>(cachedSizeInBytes) - currentCached,
-                         allocGranularity_, &delta)) {
-            return E_OUTOFMEMORY;
-        }
-        const HRESULT hr = CreateSegmentLocked(PoolKind::Cached, delta,
-                                               static_cast<uint32_t>(allocGranularity_));
-        if (FAILED(hr)) {
-            return hr;
-        }
+    HRESULT hr = CreateSegmentLocked(PoolKind::Cached, cachedSizeInBytes);
+    if (FAILED(hr)) {
+        return hr;
     }
-
-    if (nonCachedSizeInBytes > currentNonCached) {
-        size_t delta = 0;
-        if (!AlignUpSize(static_cast<size_t>(nonCachedSizeInBytes) - currentNonCached,
-                         allocGranularity_, &delta)) {
-            RollbackSegmentsLocked(savedSegCount, savedNextApu);
-            return E_OUTOFMEMORY;
-        }
-        const HRESULT hr = CreateSegmentLocked(PoolKind::NonCached, delta,
-                                               static_cast<uint32_t>(allocGranularity_));
-        if (FAILED(hr)) {
-            RollbackSegmentsLocked(savedSegCount, savedNextApu);
-            return hr;
-        }
+    hr = CreateSegmentLocked(PoolKind::NonCached,
+                             nonCachedSizeInBytes == 0u ? kDefaultNonCachedHeapBytes : nonCachedSizeInBytes);
+    if (FAILED(hr)) {
+        RollbackSegmentsLocked(savedSegCount, savedNextApu);
+        return hr;
     }
-
+    initialized_ = true;
     return S_OK;
+}
+
+HRESULT ApuHeapManager::EnsureInitialized()
+{
+    if (initialized_.load(std::memory_order_acquire)) return S_OK;
+    std::unique_lock lock(mutex_);
+    if (initialized_) return S_OK;
+    EnsureSystemGranularityLocked();
+    return LazyInitLocked();
+}
+
+HRESULT ApuHeapManager::GetState(ApuHeapState* state, UINT32 flags) const noexcept
+{
+    if (!state || (flags != APU_ALLOC_CACHED && flags != APU_ALLOC_NONCACHED)) return E_INVALIDARG;
+    const PoolKind pool = flags == APU_ALLOC_CACHED ? PoolKind::Cached : PoolKind::NonCached;
+    ApuHeapState out{};
+    std::shared_lock lock(mutex_);
+    if (!initialized_) return APU_E_HEAP_NOT_ALLOCATED;
+    for (const auto& seg : segments_) {
+        if (seg.pool != pool) continue;
+        size_t freeBytes = 0u;
+        for (const auto& range : seg.freeList) {
+            freeBytes += range.size;
+            out.maximumBlockSizeAvailable = std::max(out.maximumBlockSizeAvailable, static_cast<UINT32>(range.size));
+        }
+        out.bytesFree += static_cast<UINT32>(freeBytes);
+        out.bytesAllocated += static_cast<UINT32>(seg.capacity - freeBytes);
+        out.allocationCount += static_cast<UINT32>(seg.allocationCount);
+    }
+    // Alignment padding stays on the free list, so no bytes are permanently lost.
+    return SafeCopyBytes(state, &out, sizeof(out)) ? S_OK : E_INVALIDARG;
 }
 
 HRESULT ApuHeapManager::Alloc(void** virtualAddress,
@@ -114,12 +88,11 @@ HRESULT ApuHeapManager::Alloc(void** virtualAddress,
     if (!virtualAddress || sizeInBytes == 0u || sizeInBytes > kMaxSingleAllocBytes) {
         return E_INVALIDARG;
     }
-    if (alignmentInBytes != 0u &&
-        (!IsPowerOfTwo(alignmentInBytes) || (alignmentInBytes & 0x3u) != 0u ||
-         alignmentInBytes > kMaxAlignmentBytes)) {
+    if (!IsPowerOfTwo(alignmentInBytes) || (alignmentInBytes & 0x3u) != 0u ||
+        alignmentInBytes > kMaxAlignmentBytes) {
         return E_INVALIDARG;
     }
-    if (flags != 0u && flags != APU_ALLOC_CACHED && flags != APU_ALLOC_NONCACHED) {
+    if (flags != APU_ALLOC_CACHED && flags != APU_ALLOC_NONCACHED) {
         return E_INVALIDARG;
     }
 
@@ -152,27 +125,8 @@ HRESULT ApuHeapManager::Alloc(void** virtualAddress,
         }
     }
 
-    size_t growBytes = (std::max)(kGrowthSegmentBytes, static_cast<size_t>(sizeInBytes));
-    if (effectiveAlign > allocGranularity_) {
-        if (growBytes > (std::numeric_limits<size_t>::max)() - effectiveAlign) {
-            return E_OUTOFMEMORY;
-        }
-        growBytes += effectiveAlign;
-    }
-    size_t alignedGrowBytes = 0;
-    if (!AlignUpSize(growBytes, allocGranularity_, &alignedGrowBytes)) {
-        return E_OUTOFMEMORY;
-    }
-
-    const HRESULT segHr = CreateSegmentLocked(pool, alignedGrowBytes, effectiveAlign);
-    if (FAILED(segHr)) {
-        return segHr;
-    }
-
-    const size_t newIdx = segments_.size() - 1u;
-    const HRESULT allocHr = TryAllocFromSegmentLocked(newIdx, sizeInBytes, effectiveAlign,
-                                                      virtualAddress, apuAddress, shapeContext);
-    return (allocHr == S_OK) ? S_OK : E_OUTOFMEMORY;
+    // The process heap has a fixed budget; exhaustion must not silently grow it.
+    return E_OUTOFMEMORY;
 }
 
 HRESULT ApuHeapManager::Free(void* virtualAddress, bool shapeContext)
@@ -201,7 +155,9 @@ HRESULT ApuHeapManager::Free(void* virtualAddress, bool shapeContext)
     }
     AudioHostController::Instance().UnregisterApuMapping(virtualAddress);
 
-    ReturnRangeToSegmentLocked(segments_[rec.segmentIndex], rec.offsetInSegment, rec.size);
+    auto& seg = segments_[rec.segmentIndex];
+    ReturnRangeToSegmentLocked(seg, rec.offsetInSegment, rec.size);
+    --seg.allocationCount;
     return S_OK;
 }
 
@@ -352,14 +308,12 @@ HRESULT ApuHeapManager::LazyInitLocked()
     const APU_ADDRESS savedNextApu = nextApuAddress_;
     const size_t savedSegCount = segments_.size();
 
-    HRESULT hr = CreateSegmentLocked(PoolKind::Cached, kDefaultCachedHeapBytes,
-                                     static_cast<uint32_t>(allocGranularity_));
+    HRESULT hr = CreateSegmentLocked(PoolKind::Cached, kDefaultCachedHeapBytes);
     if (FAILED(hr)) {
         return hr;
     }
 
-    hr = CreateSegmentLocked(PoolKind::NonCached, kDefaultNonCachedHeapBytes,
-                             static_cast<uint32_t>(allocGranularity_));
+    hr = CreateSegmentLocked(PoolKind::NonCached, kDefaultNonCachedHeapBytes);
     if (FAILED(hr)) {
         RollbackSegmentsLocked(savedSegCount, savedNextApu);
         return hr;
@@ -380,7 +334,7 @@ void ApuHeapManager::RollbackSegmentsLocked(size_t savedSegCount, APU_ADDRESS sa
     nextApuAddress_ = savedNextApu;
 }
 
-HRESULT ApuHeapManager::CreateSegmentLocked(PoolKind pool, size_t capacityBytes, uint32_t requiredAlignment)
+HRESULT ApuHeapManager::CreateSegmentLocked(PoolKind pool, size_t capacityBytes)
 {
     size_t alignedCapacity = 0;
     if (!AlignUpSize(capacityBytes, allocGranularity_, &alignedCapacity) ||
@@ -389,43 +343,18 @@ HRESULT ApuHeapManager::CreateSegmentLocked(PoolKind pool, size_t capacityBytes,
         return E_OUTOFMEMORY;
     }
 
-    const uint64_t alignStep =
-        (requiredAlignment > allocGranularity_) ? static_cast<uint64_t>(requiredAlignment)
-                                                : static_cast<uint64_t>(allocGranularity_);
-    uint64_t worstCaseBase = 0;
-    if (!AlignUpU64(static_cast<uint64_t>(nextApuAddress_), alignStep, &worstCaseBase)) {
-        return E_OUTOFMEMORY;
-    }
-    if (worstCaseBase + static_cast<uint64_t>(alignedCapacity) >
-        static_cast<uint64_t>(APU_ADDRESS_MAX_LIMIT)) {
-        return E_OUTOFMEMORY;
-    }
-
     void* reserved = VirtualAlloc(nullptr, alignedCapacity, MEM_RESERVE, PAGE_NOACCESS);
     if (!reserved) {
         return E_OUTOFMEMORY;
     }
 
-    uint64_t apuBase64 = 0;
-    if (requiredAlignment <= allocGranularity_) {
-        if (!AlignUpU64(static_cast<uint64_t>(nextApuAddress_),
-                        static_cast<uint64_t>(allocGranularity_), &apuBase64)) {
-            VirtualFree(reserved, 0, MEM_RELEASE);
-            return E_OUTOFMEMORY;
-        }
-    } else {
-        // Match virtual base low bits modulo requiredAlignment so aligning virtAddr also aligns apuAddr.
-        const uint64_t virtMod =
-            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(reserved) &
-                                  (static_cast<uintptr_t>(requiredAlignment) - 1u));
-        uint64_t alignedApu = 0;
-        if (!AlignUpU64(static_cast<uint64_t>(nextApuAddress_),
-                        static_cast<uint64_t>(requiredAlignment), &alignedApu)) {
-            VirtualFree(reserved, 0, MEM_RELEASE);
-            return E_OUTOFMEMORY;
-        }
-        apuBase64 = alignedApu + virtMod;
-    }
+    // Select the first non-overlapping synthetic address with the same low
+    // bits as the host reservation for every supported power-of-two alignment.
+    // Otherwise an aligned VA can never have an aligned APU alias.
+    const uint64_t mask = static_cast<uint64_t>(kMaxAlignmentBytes) - 1u;
+    const uint64_t next = nextApuAddress_;
+    const uint64_t virt = reinterpret_cast<uintptr_t>(reserved);
+    const uint64_t apuBase64 = next + ((virt - next) & mask);
 
     if (apuBase64 < static_cast<uint64_t>(APU_ADDRESS_BASE_DEFAULT) ||
         apuBase64 + static_cast<uint64_t>(alignedCapacity) >
@@ -438,10 +367,14 @@ HRESULT ApuHeapManager::CreateSegmentLocked(PoolKind pool, size_t capacityBytes,
     seg.pool = pool;
     seg.virtBase = static_cast<uint8_t*>(reserved);
     seg.apuBase = static_cast<APU_ADDRESS>(apuBase64);
-    seg.capacity = alignedCapacity;
-    seg.freeList.push_back(FreeRange{0u, alignedCapacity});
-
-    segments_.push_back(std::move(seg));
+    seg.capacity = capacityBytes;
+    try {
+        seg.freeList.push_back(FreeRange{0u, capacityBytes});
+        segments_.push_back(std::move(seg));
+    } catch (const std::bad_alloc&) {
+        VirtualFree(reserved, 0, MEM_RELEASE);
+        return E_OUTOFMEMORY;
+    }
     nextApuAddress_ = static_cast<APU_ADDRESS>(apuBase64 + alignedCapacity);
     return S_OK;
 }
@@ -477,7 +410,7 @@ HRESULT ApuHeapManager::TryAllocFromSegmentLocked(size_t segIndex,
         const size_t allocOffset = range.offset + pad;
         const APU_ADDRESS apuAddr = seg.apuBase + static_cast<APU_ADDRESS>(allocOffset);
         if ((apuAddr & (effectiveAlign - 1u)) != 0u) {
-            // Segment virtual/APU congruence cannot simultaneously satisfy alignments > 64 KiB.
+            // Defensive check: every supported alignment must preserve alias congruence.
             continue;
         }
 
@@ -487,6 +420,19 @@ HRESULT ApuHeapManager::TryAllocFromSegmentLocked(size_t segIndex,
             return E_OUTOFMEMORY;
         }
 
+        // Reserve every fallible metadata allocation before publishing either
+        // index. Free never allocates: a segment reserves room for its maximum
+        // possible free-range count while accepting each allocation.
+        const auto reserveFor = [](auto& values, size_t needed) {
+            if (values.capacity() < needed) values.reserve(std::max(needed, values.capacity() * 2u));
+        };
+        try {
+            reserveFor(virtSorted_, virtSorted_.size() + 1u);
+            reserveFor(apuSorted_, apuSorted_.size() + 1u);
+            reserveFor(seg.freeList, seg.allocationCount + 2u);
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
         if (!VirtualAlloc(reinterpret_cast<void*>(commitStart),
                           commitEnd - commitStart,
                           MEM_COMMIT,
@@ -496,6 +442,9 @@ HRESULT ApuHeapManager::TryAllocFromSegmentLocked(size_t segIndex,
 
         void* const ptr = reinterpret_cast<void*>(alignedVirt);
         std::memset(ptr, 0, sizeInBytes);
+        const UINT32 regFlags = (seg.pool == PoolKind::NonCached) ? APU_ALLOC_NONCACHED : APU_ALLOC_CACHED;
+        const HRESULT registered = AudioHostController::Instance().RegisterApuMapping(ptr, apuAddr, sizeInBytes, regFlags);
+        if (FAILED(registered)) return registered;
 
         const size_t tailOffset = allocOffset + sizeInBytes;
         const size_t tailSize = (range.offset + range.size) - tailOffset;
@@ -530,9 +479,7 @@ HRESULT ApuHeapManager::TryAllocFromSegmentLocked(size_t segIndex,
             [](const AllocRecord& r, APU_ADDRESS target) noexcept { return r.apuStart < target; });
         apuSorted_.insert(aPos, rec);
 
-        const UINT32 regFlags = (seg.pool == PoolKind::NonCached) ? APU_ALLOC_NONCACHED : APU_ALLOC_CACHED;
-        AudioHostController::Instance().RegisterApuMapping(ptr, apuAddr, sizeInBytes, regFlags);
-
+        ++seg.allocationCount;
         *outVirt = ptr;
         if (outApu) {
             *outApu = apuAddr;

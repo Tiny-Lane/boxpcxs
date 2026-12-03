@@ -61,7 +61,8 @@ public:
         const XDspActivateConfig* config,
         XDspStreamStatus**        outStatusBlock,
         XDspStreamId&             outStreamId,
-        const VoiceParams&        busVoiceParams = VoiceParams{1.0f, 0.0f, 1.0f, false, MixBusId::Xdsp, ResampleQuality::Hermite4});
+        const VoiceParams&        busVoiceParams = VoiceParams{1.0f, 0.0f, 1.0f, false, MixBusId::Xdsp, ResampleQuality::Hermite4},
+        bool enableEnvelope = false);
 
     AudioStatus SubmitCommand(
         XDspStreamId                 streamId,
@@ -81,7 +82,8 @@ public:
         uint32_t     frames,
         bool*        outHasNonZero = nullptr,
         bool*        outFastSkipped = nullptr,
-        bool         planarLayout = false) noexcept;
+        bool         planarLayout = false,
+        const float* envelope = nullptr) noexcept;
 
     AudioStatus Deactivate(XDspStreamId streamId);
 
@@ -100,9 +102,10 @@ private:
     struct StreamSlot {
         XDspStreamId       id                = kInvalidXDspStreamId;
         bool               active            = false;
-        XDspActivateConfig config{};
         uint32_t           blockSamples      = kXDspDefaultBlockSamples;
         uint32_t           channels          = 1u;
+        uint32_t           processType       = 1u;
+        bool               polarFormat       = false;
         uint32_t           nextCommandId     = 1u;
         uint64_t           commandsSubmitted = 0u;
         XDspStreamStatus   status{1u, 0u, 0u, 0u};
@@ -122,6 +125,16 @@ private:
         std::vector<float> fftBufRe;
         std::vector<float> fftBufIm;
         std::vector<float> convOutScratch;
+        // Long-IR uniform partitioned convolution. Spectra are 2*blockSamples
+        // complex bins; all per-submit scratch and delay-line storage is preallocated.
+        size_t partitionCount = 0u;
+        size_t partitionHead = 0u;
+        size_t partitionHistoryCount = 0u;
+        std::vector<float> partitionGains;
+        std::vector<float> partitionIrRe, partitionIrIm;
+        std::vector<float> partitionHistoryRe, partitionHistoryIm;
+        std::vector<uint8_t> partitionHistoryActive;
+        std::vector<size_t> nonzeroPartitions;
 
         PcmStreamHandle busStream = kInvalidPcmStreamHandle;
         std::array<CommandRecord, kXDspCommandRingCapacity> ring{};
@@ -137,7 +150,8 @@ private:
         bool         planarLayout,
         bool&        outUsedConvolution,
         bool&        outHasNonZero,
-        bool&        outFastSkipped) noexcept;
+        bool&        outFastSkipped,
+        const float* envelope = nullptr) noexcept;
 
     mutable std::mutex mutex_;
     std::shared_ptr<StreamSlot> singleStreamFast_;
@@ -145,8 +159,6 @@ private:
     void*              memoryBuffer_      = nullptr;
     uint32_t           memoryBufferBytes_ = 0u;
     uint32_t           maxStreams_        = 0u;
-    uint32_t           queueDepth_        = 0u;
-    uint32_t           flags_             = 0u;
     XDspStreamId       nextStreamId_      = 1u;
 
     uint32_t activeStreamCount_      = 0u;

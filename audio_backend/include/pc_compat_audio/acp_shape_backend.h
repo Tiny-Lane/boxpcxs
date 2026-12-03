@@ -48,7 +48,6 @@ public:
 
     void AttachMixBus(AudioMixBus* mixBus, bool tapAudioToBus = false) noexcept;
 
-    AudioStatus CreateHeap(uint32_t cachedSizeBytes, uint32_t nonCachedSizeBytes);
     AudioStatus ApuAlloc(
         void**      outVirtualAddress,
         ApuAddress* outApuAddress,
@@ -119,8 +118,6 @@ private:
         void*      rawBase   = nullptr;
         void*      aligned   = nullptr;
         ApuAddress apuBase   = 0u;
-        uint32_t   sizeBytes = 0u;
-        uint32_t   flags     = 0u;
     };
 
     struct ScarlettVoiceTrack {
@@ -140,10 +137,6 @@ private:
     std::map<uintptr_t, MappingEntry>  virtToMap_;
     std::map<ApuAddress, MappingEntry> apuToMap_;
     ApuAddress                         nextApuAddr_         = kApuAddressBaseDefault;
-    uint32_t                           cachedHeapBudget_    = 0u;
-    uint32_t                           nonCachedHeapBudget_ = 0u;
-    uint32_t                           cachedHeapUsed_      = 0u;
-    uint32_t                           nonCachedHeapUsed_   = 0u;
     std::unordered_map<void*, OwnedAlloc> ownedAllocs_;
 
     mutable std::mutex shapeMutex_;

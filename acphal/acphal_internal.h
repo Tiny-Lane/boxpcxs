@@ -25,8 +25,7 @@ static_assert(ACP_SHAPE_CONTEXT_TYPE_PCM == static_cast<UINT32>(audio::AcpShapeC
 static_assert(ACP_SHAPE_CONTEXT_TYPE_XMA == static_cast<UINT32>(audio::AcpShapeContextType::Xma));
 
 inline constexpr size_t kDefaultCachedHeapBytes    = 64u * 1024u * 1024u;
-inline constexpr size_t kDefaultNonCachedHeapBytes = 16u * 1024u * 1024u;
-inline constexpr size_t kGrowthSegmentBytes        = 16u * 1024u * 1024u;
+inline constexpr size_t kDefaultNonCachedHeapBytes = 1u * 1024u * 1024u;
 inline constexpr uint32_t kMaxSingleAllocBytes     = 1024u * 1024u * 1024u;
 inline constexpr uint32_t kMaxAlignmentBytes       = 64u * 1024u * 1024u;
 
@@ -48,16 +47,6 @@ constexpr bool AlignUpSize(size_t value, size_t alignment, size_t* out) noexcept
 constexpr size_t AlignDownSize(size_t value, size_t alignment) noexcept
 {
     return value & ~(alignment - 1u);
-}
-
-constexpr bool AlignUpU64(uint64_t value, uint64_t alignment, uint64_t* out) noexcept
-{
-    const uint64_t mask = alignment - 1u;
-    if (value > (std::numeric_limits<uint64_t>::max)() - mask) {
-        return false;
-    }
-    *out = (value + mask) & ~mask;
-    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -88,7 +77,7 @@ public:
     void TapDecodedInt16IfEnabled(uint32_t voiceIdx, const int16_t* pcm, uint32_t frameCount,
                                   uint32_t sampleRate, uint32_t channels);
     void ReleaseTapVoice(uint32_t voiceIdx);
-    void RegisterApuMapping(void* virtualBase, APU_ADDRESS apuBase, UINT32 sizeInBytes, UINT32 flags);
+    HRESULT RegisterApuMapping(void* virtualBase, APU_ADDRESS apuBase, UINT32 sizeInBytes, UINT32 flags);
     void UnregisterApuMapping(void* virtualBase);
     audio::AudioStatus EnsureBackendShapeContexts();
     void OnSessionConnected();
@@ -130,6 +119,7 @@ struct HeapSegment
     uint8_t*               virtBase = nullptr;
     APU_ADDRESS            apuBase  = APU_INVALID_ADDRESS;
     size_t                 capacity = 0;
+    size_t                 allocationCount = 0;
     std::vector<FreeRange> freeList;
 };
 
@@ -150,6 +140,8 @@ public:
     static ApuHeapManager& Instance() noexcept;
 
     HRESULT CreateHeap(UINT32 cachedSizeInBytes, UINT32 nonCachedSizeInBytes);
+    HRESULT EnsureInitialized();
+    HRESULT GetState(ApuHeapState* state, UINT32 flags) const noexcept;
     HRESULT Alloc(void** virtualAddress,
                   APU_ADDRESS* apuAddress,
                   UINT32 sizeInBytes,
@@ -184,7 +176,7 @@ private:
     void EnsureSystemGranularityLocked() noexcept;
     HRESULT LazyInitLocked();
     void RollbackSegmentsLocked(size_t savedSegCount, APU_ADDRESS savedNextApu) noexcept;
-    HRESULT CreateSegmentLocked(PoolKind pool, size_t capacityBytes, uint32_t requiredAlignment);
+    HRESULT CreateSegmentLocked(PoolKind pool, size_t capacityBytes);
     HRESULT TryAllocFromSegmentLocked(size_t segIndex,
                                       uint32_t sizeInBytes,
                                       uint32_t effectiveAlign,
@@ -203,7 +195,7 @@ private:
     size_t                             pageSize_           = APU_PAGE_SIZE;
     size_t                             allocGranularity_   = 64u * 1024u;
     bool                               granularityQueried_ = false;
-    bool                               initialized_        = false;
+    std::atomic<bool>                  initialized_{false};
 };
 
 // ---------------------------------------------------------------------------

@@ -2,6 +2,7 @@
 #include "../acphal/audio_trace.h"
 #include "pc_compat_audio/audio_decoders.h"
 #include "pc_compat_audio/audio_shared_host.h"
+#include "pc_compat_audio/audio_mixer.h"
 
 #include <algorithm>
 #include <array>
@@ -87,6 +88,9 @@ constexpr uint8_t kSlotPending = 1u;
 constexpr uint8_t kSlotReady   = 2u;
 
 std::atomic<bool> gProcessDetaching{false};
+// Software capacity policy: one 500-stream pool per processing type.
+// Mono and stereo use the same stream slot budget.
+std::array<std::atomic<uint32_t>, 4> gActiveStreams{};
 
 constexpr uint32_t LaneForVoice(uint32_t voiceIndex) noexcept {
     return (voiceIndex ^ (voiceIndex >> 2u) ^ (voiceIndex >> 4u)) & (kDecodeWorkers - 1u);
@@ -112,9 +116,11 @@ constexpr uint64_t UnpackVoiceGeneration(uint64_t meta) noexcept {
 
 #pragma warning(push)
 #pragma warning(disable : 4324) // Intentional cache-line alignment to avoid cross-core false sharing.
+constexpr size_t kNoResultSlot = static_cast<size_t>(-1);
 struct alignas(64) ResultSlot {
-    XAPU_RESULT          result{};
-    std::atomic<uint8_t> state{kSlotEmpty};
+    XAPU_RESULT result{};
+    size_t next = kNoResultSlot;
+    uint8_t state = kSlotEmpty; // All accesses are protected by Session::mutex.
 };
 
 struct alignas(64) VoiceState {
@@ -133,6 +139,15 @@ struct alignas(64) VoiceState {
     uint32_t monoSampleRate    = 0u;
     std::unique_ptr<audio::OpusStreamDecoder> stereoDecoder;
     uint32_t stereoSampleRate  = 0u;
+    float* processingBuffer = nullptr;
+    uint32_t processingBytes = 0u;
+    uint32_t converterInputFrames = 0u;
+    uint32_t converterOutputFrames = 0u;
+    double converterPosition = 0.0;
+    float startPitch = 1.0f;
+    float currentPitch = 1.0f;
+    std::array<float, 2> previousInput{};
+    bool hasPreviousInput = false;
 };
 
 struct VoiceHandle {
@@ -182,7 +197,17 @@ struct Session {
           resultReadyEvent(readyEvent),
           resultSlots(std::make_unique<ResultSlot[]>(resultCap)),
           resultCapacity(resultCap),
+          streamCredits(cfg.maxContexts, 0u),
+          submitLocks(std::make_unique<std::mutex[]>(cfg.maxContexts)),
+          unorderedResults((cfg.flags & XAPU_CONNECT_OPT_DISABLE_FIFO_ORDERING) != 0u),
           fastVoices(std::make_unique<VoiceState[]>(kFastVoiceSlots)) {
+        if (unorderedResults) {
+            freeResults.reserve(resultCap);
+            readyResults.resize(resultCap);
+            streamHeads.assign(cfg.maxContexts, kNoResultSlot);
+            streamTails.assign(cfg.maxContexts, kNoResultSlot);
+            for (size_t i = resultCap; i > 0u; --i) freeResults.push_back(i - 1u);
+        }
         for (auto& owner : outputSlotOwner) {
             owner.store(kOutputSlotFree, std::memory_order_relaxed);
         }
@@ -190,6 +215,8 @@ struct Session {
 
     ~Session() {
         ShutdownWorkers();
+        gActiveStreams[config.codecOrVersion].fetch_sub(activeVoiceCount.load(std::memory_order_relaxed),
+                                                        std::memory_order_relaxed);
         const auto* host = sharedHost.load(std::memory_order_acquire);
         if (!host && !gProcessDetaching.load(std::memory_order_acquire)) {
             host = audio::ResolveProcessSharedAudioHost();
@@ -224,6 +251,23 @@ struct Session {
         }
     }
 
+    bool TryAcquireVoice() noexcept {
+        auto& active = gActiveStreams[config.codecOrVersion];
+        uint32_t count = active.load(std::memory_order_relaxed);
+        while (count < XAPU_MAX_STREAM_COUNT) {
+            if (active.compare_exchange_weak(count, count + 1u, std::memory_order_acq_rel)) {
+                activeVoiceCount.fetch_add(1u, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    uint32_t ReleaseVoice() noexcept {
+        gActiveStreams[config.codecOrVersion].fetch_sub(1u, std::memory_order_release);
+        return activeVoiceCount.fetch_sub(1u, std::memory_order_relaxed) - 1u;
+    }
+
     void SignalResultReadyIfNeeded(uint32_t cmdOptions) noexcept {
         if (resultReadyEvent && (cmdOptions & XAPU_CMD_OPT_SIGNAL_ON_COMPLETION) != 0u) {
             (void)SetEvent(resultReadyEvent);
@@ -238,12 +282,32 @@ struct Session {
         if (workersStarted.load(std::memory_order_relaxed)) {
             return;
         }
-        for (uint32_t i = 0u; i < kDecodeWorkers; ++i) {
-            lanes[i].ring = std::make_unique<DecodeJob[]>(kLaneJobQueueCapacity);
-            lanes[i].decodeScratch = std::make_unique<float[]>(kOpusDecodeScratchFloats);
-        }
-        for (uint32_t i = 0u; i < kDecodeWorkers; ++i) {
-            lanes[i].worker = std::thread(WorkerLoop, this, i);
+        try {
+            for (auto& lane : lanes) {
+                lane.ring = std::make_unique<DecodeJob[]>(kLaneJobQueueCapacity);
+                lane.decodeScratch = std::make_unique<float[]>(kOpusDecodeScratchFloats);
+            }
+            for (uint32_t i = 0u; i < kDecodeWorkers; ++i) {
+                lanes[i].worker = std::thread(WorkerLoop, this, i);
+            }
+        } catch (...) {
+            // No job can be published until startup completes. Stop any
+            // partially created workers before releasing their storage.
+            for (auto& lane : lanes) {
+                if (!lane.worker.joinable()) continue;
+                {
+                    std::lock_guard lock(lane.mutex);
+                    lane.stopping = true;
+                }
+                lane.jobCv.notify_one();
+            }
+            for (auto& lane : lanes) {
+                if (lane.worker.joinable()) lane.worker.join();
+                lane.stopping = false;
+                lane.ring.reset();
+                lane.decodeScratch.reset();
+            }
+            throw;
         }
         workersStarted.store(true, std::memory_order_release);
     }
@@ -363,42 +427,79 @@ struct Session {
         return removed;
     }
 
-    size_t ReserveResultSlot(const XAPU_RESULT& initialResult, uint8_t initialState) {
-        std::unique_lock lock(mutex);
-        for (;;) {
-            if (resultLen == resultCapacity) {
-                const size_t oldestIdx = resultHead;
-                if (resultSlots[oldestIdx].state.load(std::memory_order_acquire) == kSlotPending) {
-                    slotWaiters.fetch_add(1u, std::memory_order_seq_cst);
-                    if (resultSlots[oldestIdx].state.load(std::memory_order_seq_cst) == kSlotPending) {
-                        slotReadyCv.wait(lock, [&]() {
-                            return resultLen < resultCapacity ||
-                                   resultHead != oldestIdx ||
-                                   resultSlots[oldestIdx].state.load(std::memory_order_acquire) != kSlotPending;
-                        });
-                    }
-                    slotWaiters.fetch_sub(1u, std::memory_order_seq_cst);
-                    continue;
-                }
-                resultSlots[oldestIdx].state.store(kSlotEmpty, std::memory_order_relaxed);
-                if (++resultHead == resultCapacity) {
-                    resultHead = 0u;
-                }
-                --resultLen;
+    // Admission happens before any command side effects. A successful command
+    // owns one credit until its result has been consumed.
+    bool TryAdmitCommand(uint32_t voiceIndex) noexcept {
+        std::lock_guard lock(mutex);
+        auto& used = streamCredits[voiceIndex];
+        if (used >= config.maxChannelsOrSlots) return false;
+        ++used;
+        return true;
+    }
+
+    void ReturnCommandCredit(uint32_t voiceIndex) noexcept {
+        std::lock_guard lock(mutex);
+        --streamCredits[voiceIndex];
+    }
+
+    // FIFO mode publishes the global contiguous prefix. Unordered mode only
+    // waits for preceding commands on the same stream, never other streams.
+    void AdvanceReadyLocked(uint32_t voiceIndex) noexcept {
+        uint32_t options = 0u;
+        if (unorderedResults) {
+            auto& head = streamHeads[voiceIndex];
+            while (head != kNoResultSlot && resultSlots[head].state == kSlotReady) {
+                const size_t idx = head;
+                head = resultSlots[idx].next;
+                readyResults[(resultHead + readyCount) % resultCapacity] = idx;
+                ++readyCount;
+                options |= resultSlots[idx].result.options;
             }
-            size_t slotIdx = resultHead + resultLen;
-            if (slotIdx >= resultCapacity) {
-                slotIdx -= resultCapacity;
+            if (head == kNoResultSlot) streamTails[voiceIndex] = kNoResultSlot;
+        } else {
+            while (readyCount < resultLen) {
+                const size_t idx = (resultHead + readyCount) % resultCapacity;
+                if (resultSlots[idx].state != kSlotReady) break;
+                ++readyCount;
+                options |= resultSlots[idx].result.options;
             }
-            if (initialState != kSlotPending) {
-                resultSlots[slotIdx].result = initialResult;
-            }
-            resultSlots[slotIdx].state.store(initialState, std::memory_order_release);
-            ++resultLen;
-            resultCount.store(resultLen, std::memory_order_release);
-            totalResultsProduced.fetch_add(1u, std::memory_order_release);
-            return slotIdx;
         }
+        SignalResultReadyIfNeeded(options);
+    }
+
+    void PublishResult(size_t index, const XAPU_RESULT& result) noexcept {
+        std::lock_guard lock(mutex);
+        resultSlots[index].result = result;
+        resultSlots[index].state = kSlotReady;
+        ++totalResultsProduced;
+        AdvanceReadyLocked(result.voiceIndex);
+    }
+
+    size_t ReserveResultSlot(const XAPU_RESULT& initialResult, uint8_t initialState) {
+        std::lock_guard lock(mutex);
+        // Every producer already owns a credit, so there is room.
+        size_t slotIdx;
+        if (unorderedResults) {
+            slotIdx = freeResults.back();
+            freeResults.pop_back();
+            const uint32_t voice = initialResult.voiceIndex;
+            auto& tail = streamTails[voice];
+            if (tail == kNoResultSlot) streamHeads[voice] = slotIdx;
+            else resultSlots[tail].next = slotIdx;
+            tail = slotIdx;
+        } else {
+            slotIdx = (resultHead + resultLen) % resultCapacity;
+        }
+        auto& slot = resultSlots[slotIdx];
+        slot.next = kNoResultSlot;
+        if (initialState != kSlotPending) slot.result = initialResult;
+        slot.state = initialState;
+        ++resultLen;
+        if (initialState == kSlotReady) {
+            ++totalResultsProduced;
+            AdvanceReadyLocked(initialResult.voiceIndex);
+        }
+        return slotIdx;
     }
 
     // Immutable / read-mostly session fields first (keeps std::make_shared control block
@@ -409,6 +510,10 @@ struct Session {
     HANDLE resultReadyEvent = nullptr;
     std::unique_ptr<ResultSlot[]> resultSlots;
     size_t resultCapacity = 0u;
+    std::vector<uint32_t> streamCredits;
+    std::unique_ptr<std::mutex[]> submitLocks;
+    const bool unorderedResults;
+    std::vector<size_t> freeResults, readyResults, streamHeads, streamTails;
     std::unique_ptr<VoiceState[]> fastVoices;
     bool opusEnabled = false;
     bool asyncDecodeEnabled = true;
@@ -417,16 +522,16 @@ struct Session {
     std::atomic<const audio::PcCompatAudioSharedHostV1*> sharedHost{nullptr};
     std::atomic<bool> sharedHostBoundPrimary{false};
 
+    // Disconnect excludes new callers and waits for current API calls to leave.
+    std::shared_mutex lifecycleMutex;
+    bool closed = false;
+
     // Result ring synchronization (producer + consumer).
     alignas(64) std::mutex mutex;
     size_t resultHead = 0u;
     size_t resultLen  = 0u;
-    std::atomic<size_t> resultCount{0u};
-    std::atomic<uint64_t> totalResultsProduced{0u};
-    std::condition_variable slotReadyCv;
-
-    // Read by every worker on completion; isolated so resultCount updates do not invalidate it.
-    alignas(64) std::atomic<uint32_t> slotWaiters{0u};
+    size_t readyCount = 0u;
+    uint64_t totalResultsProduced = 0u;
 
     // Per-output-slot ownership table (0xFF = free, 0..kDecodeWorkers-1 = owning lane).
     alignas(64) std::array<std::atomic<uint8_t>, kOutputSlotTableSize> outputSlotOwner{};
@@ -983,14 +1088,7 @@ void WorkerLoop(Session* session, uint32_t laneIdx) noexcept {
 
         ReleaseOutputSlot(*session, job.outputSlotBit);
 
-        auto& slot = session->resultSlots[job.resultSlotIdx];
-        slot.result = completed;
-        slot.state.store(kSlotReady, std::memory_order_seq_cst);
-        session->SignalResultReadyIfNeeded(job.cmdId.options);
-        if (session->slotWaiters.load(std::memory_order_seq_cst) > 0u) {
-            std::lock_guard slk(session->mutex);
-            session->slotReadyCv.notify_all();
-        }
+        session->PublishResult(job.resultSlotIdx, completed);
 
         hasCompletedPrev = true;
     }
@@ -1157,6 +1255,246 @@ HRESULT enqueueOpusDecode(Session& session,
     return S_OK;
 }
 
+// The processing-buffer layout is specified by GDKX: two 960-frame
+// input blocks followed by a single maxFrameCountPerOutput output block.
+constexpr uint32_t kConvertInputCapacity = 1920u;
+
+bool SharedAlignedRange(const Session& s, const void* ptr, size_t bytes) noexcept {
+    if (!ptr || !s.sharedBuffer) return false;
+    const auto base = reinterpret_cast<uintptr_t>(s.sharedBuffer);
+    const auto p = reinterpret_cast<uintptr_t>(ptr);
+    return !(p & 15u) && p >= base && p - base <= s.sharedBufferBytes &&
+           bytes <= s.sharedBufferBytes - (p - base);
+}
+
+bool Overlaps(const void* a, size_t na, const void* b, size_t nb) noexcept {
+    const auto x = reinterpret_cast<uintptr_t>(a);
+    const auto y = reinterpret_cast<uintptr_t>(b);
+    return na && nb && (x <= y ? y - x < na : x - y < nb);
+}
+
+bool ValidPitch(float pitch) noexcept {
+    return std::isfinite(pitch) && pitch >= 0.125f && pitch <= 8.0f;
+}
+
+void ResetConverter(VoiceState& v) noexcept {
+    v.converterInputFrames = 0;
+    v.converterOutputFrames = 0;
+    v.converterPosition = 0.0;
+    v.currentPitch = v.startPitch;
+    v.previousInput = {};
+    v.hasPreviousInput = false;
+}
+
+HRESULT processConvert(Session& s, VoiceState& v, const XAPU_DECODE_COMMAND& cmd,
+                       XAPU_RESULT& result) {
+    const uint32_t ch = v.channels;
+    const uint32_t block = s.config.reserved0;
+    const uint32_t outputBytes = block * ch * 4u;
+    const bool planarIn = (s.config.flags & XAPU_CONNECT_OPT_DEINTERLEAVED_INPUT) != 0u;
+    const bool planarOut = (s.config.flags & XAPU_CONNECT_OPT_DEINTERLEAVED_OUTPUT) != 0u;
+    const bool flush = (cmd.options & XAPU_CMD_OPT_FLUSH) != 0u;
+    const bool opus = s.config.codecOrVersion == 2u;
+    result.inputData = cmd.inputPtr;
+    result.inputDataLength = cmd.inputBytes;
+    result.outputPtr = cmd.outputPtr;
+    result.currentPitch = v.currentPitch;
+    if (!ValidPitch(cmd.sampleRateOrPitch) || !std::isfinite(cmd.pitchRampRate) ||
+        cmd.pitchRampRate < 0.0f || (cmd.outputBytes & 15u)) return E_INVALIDARG;
+    if (cmd.outputBytes < outputBytes) return XAPU_E_BUFFER_TOO_SMALL;
+    if (!SharedAlignedRange(s, cmd.outputPtr, cmd.outputBytes) ||
+        !pc_compat::audio_rt::ProbeWritablePages(cmd.outputPtr, outputBytes) ||
+        !pc_compat::audio_rt::ProbeWritablePages(v.processingBuffer, v.processingBytes) ||
+        Overlaps(cmd.outputPtr, outputBytes, v.processingBuffer, v.processingBytes)) return E_INVALIDARG;
+    if (cmd.inputBytes && (!SharedAlignedRange(s, cmd.inputPtr, cmd.inputBytes) ||
+        Overlaps(cmd.inputPtr, cmd.inputBytes, v.processingBuffer, v.processingBytes) ||
+        Overlaps(cmd.inputPtr, cmd.inputBytes, cmd.outputPtr, outputBytes))) return E_INVALIDARG;
+
+    std::array<float, 960u * 2u> scratch{};
+    uint32_t frames = 0u;
+    uint32_t first = 0u;
+    if (cmd.inputBytes) {
+        if (opus) {
+            std::array<uint8_t, 1280u> packet{};
+            audio::OpusPacketInfo info{};
+            if (cmd.inputBytes > packet.size() ||
+                !copyBytes(packet.data(), cmd.inputPtr, cmd.inputBytes) ||
+                !audio::InspectOpusPacket(packet.data(), cmd.inputBytes, audio::kDefaultSampleRate, info) ||
+                info.totalSamples > 960u || !info.totalSamples) return XAPU_E_BAD_OPUS_PACKET;
+            if (cmd.streamParam > info.totalSamples) return E_INVALIDARG;
+            first = cmd.streamParam;
+            frames = std::min(info.totalSamples - first, cmd.frameSamples);
+            if (frames > kConvertInputCapacity - v.converterInputFrames) return XAPU_E_BUFFER_TOO_SMALL;
+            auto& decoder = ch == 1u ? v.monoDecoder : v.stereoDecoder;
+            uint32_t decoded = 0;
+            if (!decoder || !audio::Succeeded(decoder->DecodeFloat(
+                    packet.data(), cmd.inputBytes, scratch.data(), info.totalSamples, decoded)) ||
+                decoded != info.totalSamples) return XAPU_E_BAD_OPUS_PACKET;
+        } else {
+            frames = cmd.frameSamples;
+            const uint32_t multiple = ch == 2u && !planarIn ? 8u : 4u;
+            if (frames < multiple || frames > 960u || frames % multiple ||
+                cmd.streamParam || cmd.inputBytes != frames * ch * 4u) return E_INVALIDARG;
+            if (frames > kConvertInputCapacity - v.converterInputFrames) return XAPU_E_BUFFER_TOO_SMALL;
+            if (!copyBytes(scratch.data(), cmd.inputPtr, cmd.inputBytes)) return E_INVALIDARG;
+        }
+    }
+    float* input = v.processingBuffer;
+    float* output = input + kConvertInputCapacity * ch;
+    for (uint32_t f = 0; f < frames; ++f) {
+        for (uint32_t c = 0; c < ch; ++c) {
+            const size_t index = !opus && planarIn ? size_t(c) * frames + f : size_t(first + f) * ch + c;
+            input[size_t(v.converterInputFrames + f) * ch + c] = audio::dsp::Sanitize(scratch[index]);
+        }
+    }
+    v.converterInputFrames += frames;
+    auto canProduce = [&]() noexcept {
+        const auto i = static_cast<uint32_t>(v.converterPosition);
+        return i < v.converterInputFrames &&
+            (flush || v.converterPosition == static_cast<double>(i) || i + 2u < v.converterInputFrames);
+    };
+    while (v.converterOutputFrames < block && canProduce()) {
+        const auto i = static_cast<uint32_t>(v.converterPosition);
+        const float frac = static_cast<float>(v.converterPosition - i);
+        for (uint32_t c = 0; c < ch; ++c) {
+            const float y1 = input[size_t(i) * ch + c];
+            float value = y1;
+            if (frac != 0.0f) {
+                const float y0 = i ? input[size_t(i - 1u) * ch + c] :
+                    (v.hasPreviousInput ? v.previousInput[c] : y1);
+                const float y2 = input[size_t(std::min(i + 1u, v.converterInputFrames - 1u)) * ch + c];
+                const float y3 = input[size_t(std::min(i + 2u, v.converterInputFrames - 1u)) * ch + c];
+                value = audio::dsp::Hermite4(y0, y1, y2, y3, frac);
+            }
+            output[size_t(v.converterOutputFrames) * ch + c] = value;
+        }
+        ++v.converterOutputFrames;
+        v.converterPosition += v.currentPitch;
+        const float delta = cmd.sampleRateOrPitch - v.currentPitch;
+        v.currentPitch += std::clamp(delta, -cmd.pitchRampRate, cmd.pitchRampRate);
+    }
+    const uint32_t consumed = std::min(static_cast<uint32_t>(v.converterPosition), v.converterInputFrames);
+    if (consumed) {
+        for (uint32_t c = 0; c < ch; ++c)
+            v.previousInput[c] = input[size_t(consumed - 1u) * ch + c];
+        v.hasPreviousInput = true;
+        v.converterInputFrames -= consumed;
+        v.converterPosition -= consumed;
+        std::memmove(input, input + size_t(consumed) * ch, size_t(v.converterInputFrames) * ch * sizeof(float));
+    }
+    if (v.converterOutputFrames == block || (flush && v.converterOutputFrames)) {
+        const uint32_t count = v.converterOutputFrames;
+        auto* dst = static_cast<float*>(cmd.outputPtr);
+        if (planarOut && ch == 2u) {
+            for (uint32_t f = 0; f < count; ++f) {
+                dst[f] = output[size_t(f) * 2u];
+                dst[block + f] = output[size_t(f) * 2u + 1u];
+            }
+        } else {
+            std::memcpy(dst, output, size_t(count) * ch * sizeof(float));
+        }
+        result.outputFrameCount = count;
+        result.outputBytes = count * ch * 4u;
+        result.state |= XAPU_STATE_OUTPUT_READY;
+        v.converterOutputFrames = 0;
+    }
+    result.state |= canProduce() ? XAPU_STATE_MORE_OUTPUT_AVAILABLE : XAPU_STATE_NEED_MORE_INPUT;
+    if (v.converterInputFrames == kConvertInputCapacity) result.state |= XAPU_STATE_OUTPUT_SATURATION;
+    if (opus) {
+        result.stateData = uint64_t(v.converterOutputFrames) |
+            (uint64_t(consumed) << 16u) | (uint64_t(v.converterInputFrames) << 48u);
+    }
+    result.currentPitch = v.currentPitch;
+    return S_OK;
+}
+
+HRESULT enqueueConvert(Session& s, const void* input, XAPU_RESULT& result) {
+    if (result.opcode == XAPU_CMD_OPEN_STREAM) {
+        XAPU_ACTIVATE_COMMAND cmd{};
+        if (!copyBytes(&cmd, input, sizeof(cmd))) return E_INVALIDARG;
+        const uint32_t ch = cmd.channelCount;
+        if (ch < 1u || ch > 2u || cmd.initializeDataLength || cmd.initializeData ||
+            !ValidPitch(cmd.startPitch) || (cmd.processingBufferLength & 15u)) {
+            result.errorCode = E_INVALIDARG;
+            return S_OK;
+        }
+        const uint32_t required = (kConvertInputCapacity + s.config.reserved0) * ch * 4u;
+        if (cmd.processingBufferLength < required) {
+            result.errorCode = XAPU_E_BUFFER_TOO_SMALL;
+            return S_OK;
+        }
+        if (!SharedAlignedRange(s, cmd.processingBuffer, cmd.processingBufferLength) ||
+            !pc_compat::audio_rt::ProbeWritablePages(cmd.processingBuffer, required)) {
+            result.errorCode = E_INVALIDARG;
+            return S_OK;
+        }
+        auto vh = s.GetOrCreateVoice(result.voiceIndex);
+        auto& v = *vh.ptr;
+        std::lock_guard lock(v.mutex);
+        if (v.open) { result.errorCode = XAPU_E_ALREADY_ACTIVE; return S_OK; }
+        if (s.config.codecOrVersion == 2u) {
+            auto decoder = std::make_unique<audio::OpusStreamDecoder>();
+            const auto st = decoder->Initialize(audio::kDefaultSampleRate, ch);
+            if (!audio::Succeeded(st)) {
+                result.errorCode = st == audio::AudioStatus::OutOfMemory ? E_OUTOFMEMORY : XAPU_E_PROCESSING_ERROR;
+                return S_OK;
+            }
+            (ch == 1u ? v.monoDecoder : v.stereoDecoder) = std::move(decoder);
+        }
+        if (!s.TryAcquireVoice()) {
+            v.monoDecoder.reset();
+            v.stereoDecoder.reset();
+            result.errorCode = XAPU_E_NO_DEVICE_RESOURCES;
+            return S_OK;
+        }
+        v.channels = ch;
+        v.processingBuffer = static_cast<float*>(cmd.processingBuffer);
+        v.processingBytes = required;
+        v.startPitch = cmd.startPitch;
+        ResetConverter(v);
+        v.open = true;
+        ++v.generation;
+        v.meta.store(PackVoiceMeta(true, ch, v.generation), std::memory_order_release);
+        return S_OK;
+    }
+    if (result.opcode != XAPU_CMD_CLOSE_STREAM && result.opcode != XAPU_CMD_RESET_STREAM &&
+        result.opcode != XAPU_CMD_DECODE_PACKET) {
+        result.errorCode = XAPU_E_INVALID_COMMAND;
+        return S_OK;
+    }
+    auto vh = s.FindVoice(result.voiceIndex);
+    if (!vh) { result.errorCode = HRESULT_FROM_WIN32(ERROR_INVALID_STATE); return S_OK; }
+    auto& v = *vh.ptr;
+    std::lock_guard lock(v.mutex);
+    if (!v.open) { result.errorCode = HRESULT_FROM_WIN32(ERROR_INVALID_STATE); return S_OK; }
+    switch (result.opcode) {
+    case XAPU_CMD_CLOSE_STREAM:
+        v.open = false;
+        v.processingBuffer = nullptr;
+        v.processingBytes = 0;
+        v.monoDecoder.reset();
+        v.stereoDecoder.reset();
+        ResetConverter(v);
+        ++v.generation;
+        v.meta.store(PackVoiceMeta(false, 0u, v.generation), std::memory_order_release);
+        s.ReleaseVoice();
+        break;
+    case XAPU_CMD_RESET_STREAM: {
+        if (!(result.options & XAPU_CMD_OPT_DECODER) || s.config.codecOrVersion == 3u) ResetConverter(v);
+        auto& decoder = v.channels == 1u ? v.monoDecoder : v.stereoDecoder;
+        if (decoder && !audio::Succeeded(decoder->Reset())) result.errorCode = XAPU_E_PROCESSING_ERROR;
+        break;
+    }
+    case XAPU_CMD_DECODE_PACKET: {
+        XAPU_DECODE_COMMAND cmd{};
+        if (!copyBytes(&cmd, input, sizeof(cmd))) return E_INVALIDARG;
+        result.errorCode = processConvert(s, v, cmd, result);
+        break;
+    }
+    }
+    return S_OK;
+}
+
 HRESULT enqueueOpus(Session& session,
                     const void* input,
                     const uint8_t* prefetchedCmd64,
@@ -1193,6 +1531,7 @@ HRESULT enqueueOpus(Session& session,
             voice.tapStream = audio::kInvalidPcmStreamHandle;
         }
         const bool wasOpen = voice.open;
+        if (!wasOpen && !session.TryAcquireVoice()) { result.errorCode = XAPU_E_NO_DEVICE_RESOURCES; break; }
         voice.open = true;
         voice.channels = channels;
         voice.sampleRate = audio::kDefaultSampleRate;
@@ -1204,9 +1543,6 @@ HRESULT enqueueOpus(Session& session,
         }
         ++voice.generation;
         voice.meta.store(PackVoiceMeta(true, channels, voice.generation), std::memory_order_release);
-        if (!wasOpen) {
-            session.activeVoiceCount.fetch_add(1u, std::memory_order_relaxed);
-        }
         result.errorCode = S_OK;
         break;
     }
@@ -1247,7 +1583,7 @@ HRESULT enqueueOpus(Session& session,
             }
         }
         if (wasOpen) {
-            const uint32_t rem = session.activeVoiceCount.fetch_sub(1u, std::memory_order_relaxed) - 1u;
+            const uint32_t rem = session.ReleaseVoice();
             if (const auto* sharedHost = session.sharedHost.load(std::memory_order_acquire);
                 sharedHost && sharedHost->ReportSubsystemActivity) {
                 sharedHost->ReportSubsystemActivity(audio::PcCompatAudioSubsysXApu, 0u, 0u, rem);
@@ -1337,18 +1673,21 @@ HRESULT WINAPI XApuConnect(const XAPU_CONNECT_CONFIG* config,
         cfg.flags = 1u;
     }
 
-    if (cfg.sharedMemoryBytes > XAPU_MAX_SHARED_MEM_BYTES ||
-        cfg.maxContexts > XAPU_MAX_QUEUE_CAPACITY) {
+    const bool convert = cfg.codecOrVersion == 2u || cfg.codecOrVersion == 3u;
+    const bool validOutputFrames = cfg.reserved0 == 256u || cfg.reserved0 == 480u || cfg.reserved0 == 512u ||
+                                   cfg.reserved0 == 960u || cfg.reserved0 == 1024u;
+    if ((cfg.codecOrVersion != 1u && !convert) || (convert ? !validOutputFrames : cfg.reserved0 != 0u) ||
+        (cfg.flags & ~15u) != 0u ||
+        cfg.sharedMemoryBytes > XAPU_MAX_SHARED_MEM_BYTES ||
+        cfg.maxContexts == 0u || cfg.maxContexts > XAPU_MAX_STREAM_COUNT ||
+        cfg.maxChannelsOrSlots == 0u || cfg.maxChannelsOrSlots > XAPU_MAX_QUEUED_COMMANDS_PER_STREAM) {
         return E_INVALIDARG;
     }
 
     const size_t sharedBytes = cfg.sharedMemoryBytes
         ? static_cast<size_t>(cfg.sharedMemoryBytes)
         : (outSharedMemory ? static_cast<size_t>(XAPU_DEFAULT_SHARED_MEM_BYTES) : 0u);
-    const size_t resultCap = std::clamp<size_t>(
-        cfg.maxContexts ? static_cast<size_t>(cfg.maxContexts) * 4u : XAPU_DEFAULT_QUEUE_CAPACITY,
-        XAPU_DEFAULT_QUEUE_CAPACITY,
-        XAPU_MAX_QUEUE_CAPACITY);
+    const size_t resultCap = static_cast<size_t>(cfg.maxContexts) * cfg.maxChannelsOrSlots;
 
     void* sharedPtr = nullptr;
     if (sharedBytes > 0u) {
@@ -1384,12 +1723,13 @@ HRESULT WINAPI XApuConnect(const XAPU_CONNECT_CONFIG* config,
         const auto token = reinterpret_cast<XAPU_HANDLE>(nextToken);
         const XAPU_SHARED_MEMORY sharedOut{session->sharedBuffer, session->resultReadyEvent};
         const size_t fastIdx = static_cast<size_t>((nextToken - 1u) % kFastSessionSlots);
+        const size_t allocatedBytes = session->sharedBufferBytes;
+        // Publish the fallible registry insertion before updating the fast cache.
+        sessions.emplace(token, session);
         if (fastSessions[fastIdx].handle == nullptr) {
             fastSessions[fastIdx].handle = token;
             fastSessions[fastIdx].session = session;
         }
-        const size_t allocatedBytes = session->sharedBufferBytes;
-        sessions.emplace(token, std::move(session));
         ++nextToken;
 
         if (outSharedMemory && !copyBytes(outSharedMemory, &sharedOut, sizeof(sharedOut))) {
@@ -1438,7 +1778,15 @@ HRESULT WINAPI XApuDisconnect(XAPU_HANDLE handle) {
             }
         }
     }
-    return S_OK;
+    std::unique_lock lifecycle(removed->lifecycleMutex);
+    removed->closed = true;
+    bool pending;
+    {
+        std::lock_guard lock(removed->mutex);
+        pending = removed->readyCount != removed->resultLen;
+    }
+    removed->ShutdownWorkers();
+    return pending ? XAPU_E_PENDING_RESULTS : S_OK;
 }
 
 HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_t* totalCommandCount) {
@@ -1449,6 +1797,8 @@ HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_
     std::shared_ptr<Session> sessionPtr = FindSession(handle);
     if (!sessionPtr) return E_HANDLE;
     auto& session = *sessionPtr;
+    std::shared_lock lifecycle(session.lifecycleMutex);
+    if (session.closed) return E_HANDLE;
 
     if (!input) return E_INVALIDARG;
     if (totalCommandCount &&
@@ -1470,6 +1820,19 @@ HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_
         if (!copyBytes(&header, input, XAPU_MIN_COMMAND_HEADER_BYTES)) return E_INVALIDARG;
     }
 
+    if (header.voiceIndex >= session.config.maxContexts) return XAPU_E_INVALID_STREAM_INDEX;
+    // Serialize admission/dispatch on each stream, without serializing other streams.
+    std::lock_guard submitLock(session.submitLocks[header.voiceIndex]);
+    if (!session.TryAdmitCommand(header.voiceIndex)) return XAPU_E_QUEUE_FULL;
+    struct CommandCredit {
+        Session& session;
+        uint32_t voiceIndex;
+        bool committed = false;
+        ~CommandCredit() {
+            if (!committed) session.ReturnCommandCredit(voiceIndex);
+        }
+    } credit{session, header.voiceIndex};
+
     XAPU_RESULT result{};
     result.opcode = header.opcode;
     result.voiceIndex = header.voiceIndex;
@@ -1482,13 +1845,22 @@ HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_
     bool fastSkipped = false;
     TelemetryPending pendingTelemetry{};
 
-    if (session.opusEnabled) {
+    if (session.config.codecOrVersion != 1u) {
+        try {
+            const HRESULT hr = enqueueConvert(session, input, result);
+            if (FAILED(hr)) return hr;
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+    } else if (session.opusEnabled) {
         try {
             const auto status = enqueueOpus(
                 session, input, prefetchedCmd64, result, pushedResult, fastSkipped, pendingTelemetry);
             if (FAILED(status)) return status;
         } catch (const std::bad_alloc&) {
             return E_OUTOFMEMORY;
+        } catch (const std::system_error&) {
+            return XAPU_E_NO_DEVICE_RESOURCES;
         }
     } else switch (header.opcode) {
     case XAPU_CMD_OPEN_STREAM: {
@@ -1505,13 +1877,11 @@ HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_
         VoiceHandle vh = session.GetOrCreateVoice(header.voiceIndex);
         const std::lock_guard vlock(vh.ptr->mutex);
         const bool wasOpen = vh.ptr->open;
+        if (!wasOpen && !session.TryAcquireVoice()) { result.errorCode = XAPU_E_NO_DEVICE_RESOURCES; break; }
         vh.ptr->open = true;
         vh.ptr->channels = channels;
         ++vh.ptr->generation;
         vh.ptr->meta.store(PackVoiceMeta(true, channels, vh.ptr->generation), std::memory_order_release);
-        if (!wasOpen) {
-            session.activeVoiceCount.fetch_add(1u, std::memory_order_relaxed);
-        }
         break;
     }
     case XAPU_CMD_CLOSE_STREAM: {
@@ -1531,7 +1901,7 @@ HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_
             removed->meta.store(PackVoiceMeta(false, 0u, removed->generation), std::memory_order_release);
         }
         if (wasOpen) {
-            session.activeVoiceCount.fetch_sub(1u, std::memory_order_relaxed);
+            session.ReleaseVoice();
         } else {
             fastSkipped = true;
         }
@@ -1566,11 +1936,12 @@ HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_
         {
             const std::lock_guard vlock(vh.ptr->mutex);
             const bool wasOpen = vh.ptr->open;
+            if (!wasOpen && !session.TryAcquireVoice()) { result.errorCode = XAPU_E_NO_DEVICE_RESOURCES; break; }
             vh.ptr->open = true;
             if (!wasOpen) {
                 ++vh.ptr->generation;
                 vh.ptr->meta.store(PackVoiceMeta(true, vh.ptr->channels, vh.ptr->generation), std::memory_order_release);
-                session.activeVoiceCount.fetch_add(1u, std::memory_order_relaxed);
+
             }
         }
 
@@ -1605,8 +1976,8 @@ HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_
     const uint64_t newTotalCommands = session.commandsEnqueued.fetch_add(1u, std::memory_order_relaxed) + 1u;
     if (!pushedResult) {
         (void)session.ReserveResultSlot(result, kSlotReady);
-        session.SignalResultReadyIfNeeded(header.options);
     }
+    credit.committed = true;
     if (totalCommandCount) {
         const uint32_t total32 = static_cast<uint32_t>(newTotalCommands);
         (void)copyBytes(totalCommandCount, &total32, sizeof(total32));
@@ -1617,75 +1988,49 @@ HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_
     }
     return S_OK;
 }
+HRESULT WINAPI XApuGetUtilization(uint32_t processType, uint32_t channelCount, XAPU_UTILIZATION* utilization) {
+    if (processType < 1u || processType > 3u || channelCount < 1u || channelCount > 2u || !utilization)
+        return E_INVALIDARG;
+    const uint32_t active = gActiveStreams[processType].load(std::memory_order_acquire);
+    const XAPU_UTILIZATION value{XAPU_MAX_STREAM_COUNT - active, XAPU_MAX_STREAM_COUNT};
+    return copyBytes(utilization, &value, sizeof(value)) ? S_OK : E_INVALIDARG;
+}
 
 uint32_t WINAPI XApuGetResultCount(XAPU_HANDLE handle, uint32_t* totalResultCount) {
     PC_COMPAT_AUDIO_TRACE("xapu.dll", "XApuGetResultCount ordinal=5",
                           "handle=%p outTotal=%p", handle, totalResultCount);
-    if (!handle) {
-        if (totalResultCount) {
-            const uint32_t zero = 0u;
-            (void)copyBytes(totalResultCount, &zero, sizeof(zero));
+    const auto session = FindSession(handle);
+    uint32_t total = 0u, ready = 0u;
+    if (session) {
+        std::shared_lock lifecycle(session->lifecycleMutex);
+        if (!session->closed) {
+            std::lock_guard lock(session->mutex);
+            total = static_cast<uint32_t>(session->totalResultsProduced);
+            ready = static_cast<uint32_t>(session->readyCount);
         }
-        return 0u;
     }
-    const std::shared_lock lock(sessionsMutex);
-    const uintptr_t raw = reinterpret_cast<uintptr_t>(handle);
-    const size_t fastIdx = static_cast<size_t>((raw - 1u) % kFastSessionSlots);
-    if (fastSessions[fastIdx].handle == handle && fastSessions[fastIdx].session) {
-        const auto& sess = *fastSessions[fastIdx].session;
-        if (totalResultCount) {
-            const uint32_t total32 = static_cast<uint32_t>(sess.totalResultsProduced.load(std::memory_order_acquire));
-            (void)copyBytes(totalResultCount, &total32, sizeof(total32));
-        }
-        return static_cast<uint32_t>(sess.resultCount.load(std::memory_order_acquire));
-    }
-    const auto entry = sessions.find(handle);
-    if (entry != sessions.end() && entry->second) {
-        const auto& sess = *entry->second;
-        if (totalResultCount) {
-            const uint32_t total32 = static_cast<uint32_t>(sess.totalResultsProduced.load(std::memory_order_acquire));
-            (void)copyBytes(totalResultCount, &total32, sizeof(total32));
-        }
-        return static_cast<uint32_t>(sess.resultCount.load(std::memory_order_acquire));
-    }
-    if (totalResultCount) {
-        const uint32_t zero = 0u;
-        (void)copyBytes(totalResultCount, &zero, sizeof(zero));
-    }
-    return 0u;
+    if (totalResultCount) (void)copyBytes(totalResultCount, &total, sizeof(total));
+    return ready;
 }
 
 HRESULT WINAPI XApuDequeueResult(XAPU_HANDLE handle, XAPU_RESULT* outResult) {
     PC_COMPAT_AUDIO_TRACE("xapu.dll", "XApuDequeueResult ordinal=2",
                           "handle=%p outResult=%p", handle, outResult);
-    std::shared_ptr<Session> sessionPtr = FindSession(handle);
-    if (!sessionPtr) return E_HANDLE;
+    const auto session = FindSession(handle);
+    if (!session) return E_HANDLE;
     if (!outResult) return E_INVALIDARG;
-    auto& session = *sessionPtr;
-    std::unique_lock sessionLock(session.mutex);
-    for (;;) {
-        if (session.resultLen == 0u) return XAPU_E_PENDING_RESULTS;
-        const size_t headIdx = session.resultHead;
-        if (session.resultSlots[headIdx].state.load(std::memory_order_acquire) == kSlotReady) {
-            if (!copyBytes(outResult, &session.resultSlots[headIdx].result, sizeof(*outResult))) {
-                return E_INVALIDARG;
-            }
-            session.resultSlots[headIdx].state.store(kSlotEmpty, std::memory_order_relaxed);
-            if (++session.resultHead == session.resultCapacity) {
-                session.resultHead = 0u;
-            }
-            --session.resultLen;
-            session.resultCount.store(session.resultLen, std::memory_order_release);
-            return S_OK;
-        }
-        session.slotWaiters.fetch_add(1u, std::memory_order_seq_cst);
-        if (session.resultSlots[headIdx].state.load(std::memory_order_seq_cst) != kSlotReady) {
-            session.slotReadyCv.wait(sessionLock, [&]() {
-                return session.resultLen == 0u ||
-                       session.resultHead != headIdx ||
-                       session.resultSlots[headIdx].state.load(std::memory_order_acquire) == kSlotReady;
-            });
-        }
-        session.slotWaiters.fetch_sub(1u, std::memory_order_seq_cst);
-    }
+    std::shared_lock lifecycle(session->lifecycleMutex);
+    if (session->closed) return E_HANDLE;
+    std::lock_guard lock(session->mutex);
+    if (session->readyCount == 0u) return XAPU_E_PENDING_RESULTS;
+    const size_t index = session->unorderedResults ? session->readyResults[session->resultHead] : session->resultHead;
+    auto& slot = session->resultSlots[index];
+    if (!copyBytes(outResult, &slot.result, sizeof(*outResult))) return E_INVALIDARG;
+    --session->streamCredits[slot.result.voiceIndex];
+    slot.state = kSlotEmpty;
+    if (session->unorderedResults) session->freeResults.push_back(index);
+    session->resultHead = (session->resultHead + 1u) % session->resultCapacity;
+    --session->resultLen;
+    --session->readyCount;
+    return S_OK;
 }
