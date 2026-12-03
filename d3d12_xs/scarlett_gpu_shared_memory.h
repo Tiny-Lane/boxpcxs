@@ -71,6 +71,8 @@ enum class ScarlettInPlaceHeapFailureReason : uint8_t {
     PrivateDataAttachFailed,
     FinalizeFailed,
     Unknown,
+    MappingChangedDuringImport,
+    PrivateSpanPolicyRejected,
     Count
 };
 
@@ -119,6 +121,8 @@ inline constexpr const char* ScarlettInPlaceHeapFailureReasonName(
     case ScarlettInPlaceHeapFailureReason::AllocationFailed: return "allocation_failed";
     case ScarlettInPlaceHeapFailureReason::PrivateDataAttachFailed: return "private_data_attach_failed";
     case ScarlettInPlaceHeapFailureReason::FinalizeFailed: return "finalize_failed";
+    case ScarlettInPlaceHeapFailureReason::MappingChangedDuringImport: return "mapping_changed_during_import";
+    case ScarlettInPlaceHeapFailureReason::PrivateSpanPolicyRejected: return "private_span_policy_rejected";
     case ScarlettInPlaceHeapFailureReason::Unknown:
     case ScarlettInPlaceHeapFailureReason::Count:
     default:

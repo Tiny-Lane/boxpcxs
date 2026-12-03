@@ -220,7 +220,7 @@ bool TrySelectInPlaceZeroCopy(const ScarlettResourcePlacementRequest& request,
         request.byteSize > kScarlettInPlaceMaxBytes) {
         return false;
     }
-    if (xmemSem.inPlaceMappingForbidden || xmemSem.hasPendingUnmap ||
+    if (xmemSem.gpuNoAccessKnown || xmemSem.inPlaceMappingForbidden || xmemSem.hasPendingUnmap ||
         (xmemSem.isDemandCommit && !xmemSem.isCommittedKnown)) {
         return false;
     }
@@ -384,7 +384,10 @@ ScarlettXMemRegionMetadata QueryScarlettXMemRegionMetadata(UINT64 address, UINT6
     if (!query(address, &first)) {
         // Untracked Win32 private allocations still have a separate full-span
         // committed/private validation at the import site.
-        return api.mappingGen() == generation ? ScarlettXMemRegionMetadata{} : rejected;
+        if (api.mappingGen() != generation) return rejected;
+        ScarlettXMemRegionMetadata unknown{};
+        unknown.mappingGeneration = generation;
+        return unknown;
     }
     const auto category = ConvertXMemCompatMappingCategory(first.mappingCategory);
     if (category != ScarlettPhysicalMappingCategory::PrivateCommitted &&
@@ -406,6 +409,7 @@ ScarlettXMemRegionMetadata QueryScarlettXMemRegionMetadata(UINT64 address, UINT6
             current.mappingCategory != first.mappingCategory ||
             current.memoryType != first.memoryType ||
             current.originalProtect != first.originalProtect ||
+            current.originalAllocType != first.originalAllocType ||
             current.xmemFlags != first.xmemFlags ||
             current.physicalFlags != first.physicalFlags ||
             current.flags != first.flags ||
@@ -422,7 +426,13 @@ ScarlettXMemRegionMetadata QueryScarlettXMemRegionMetadata(UINT64 address, UINT6
         const UINT64 base = reinterpret_cast<UINT64>(mbi.BaseAddress);
         if (base > cursor || mbi.RegionSize > UINT64_MAX - base ||
             base + mbi.RegionSize <= cursor) return rejected;
-        cursor = (std::min)(end, base + mbi.RegionSize);
+        // VirtualQuery may describe a larger host span than the XMem metadata.
+        // Never advance across a metadata boundary without querying the next region.
+        if (current.regionBase > cursor ||
+            cursor - current.regionBase >= current.regionSize ||
+            current.regionSize > UINT64_MAX - current.regionBase) return rejected;
+        cursor = (std::min)((std::min)(end, base + mbi.RegionSize),
+                            current.regionBase + current.regionSize);
     }
     if (api.mappingGen() != generation) return rejected;
     ScarlettXMemRegionMetadata result{};
@@ -436,6 +446,7 @@ ScarlettXMemRegionMetadata QueryScarlettXMemRegionMetadata(UINT64 address, UINT6
     result.memoryType = static_cast<ScarlettXAllocMemoryType>(first.memoryType);
     result.regionFlags = first.flags;
     result.mappingCategory = category;
+    result.mappingGeneration = generation;
     return result;
 }
 

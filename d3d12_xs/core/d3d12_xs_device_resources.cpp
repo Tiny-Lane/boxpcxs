@@ -4,6 +4,7 @@
 #include "uma/uma_buffer_refresh.h"
 #include "../../common/title_hooks_abi.h"
 #include "../memory/scarlett_memory_domains.h"
+#include "../memory/scarlett_mapped_identity.h"
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../memory/scarlett_upload_policy.h"
 #include "../scarlett_gpu_written_tracker.h"
@@ -3096,7 +3097,17 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         const bool inPlaceSpanEligible = useStaticGraphics
             ? true
             : IsEligiblePrivateCommitted64KBuffer(titleAddress, native.Width, isReadbackHeap);
-        if (inPlaceSpanEligible) {
+        const auto mappingStillCurrent = [&]() noexcept {
+            return !xmemMetadata.mappingGeneration.has_value() ||
+                *xmemMetadata.mappingGeneration == pc_compat::mapped_identity::MappingGeneration();
+        };
+        if (!mappingStillCurrent()) {
+            pc_compat::ScarlettInPlaceHeapTelemetry::Instance().RecordFallback(
+                pc_compat::ScarlettInPlaceHeapFailureReason::MappingChangedDuringImport, E_ABORT);
+        } else if (!inPlaceSpanEligible) {
+            pc_compat::ScarlettInPlaceHeapTelemetry::Instance().RecordFallback(
+                pc_compat::ScarlettInPlaceHeapFailureReason::PrivateSpanPolicyRejected, E_INVALIDARG);
+        } else {
             struct InPlaceResourceOwner {
                 std::shared_ptr<ResourceLifecycleState> lifecycleState;
                 pc_compat::ScarlettZeroCopyBufferBinding binding;
@@ -3121,7 +3132,14 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                     useStaticGraphics);
                 ID3D12Resource* inPlaceRes = inPlaceOwner->binding.Resource();
                 // TryOpenScarlettInPlaceBuffer has already attached the heap lease.
-                if (SUCCEEDED(inPlaceHr) && inPlaceRes != nullptr &&
+                // A remap between metadata selection and lease acquisition must not
+                // publish a resource backed by a different physical allocation.
+                const bool currentMapping = mappingStillCurrent();
+                if (SUCCEEDED(inPlaceHr) && !currentMapping) {
+                    pc_compat::ScarlettInPlaceHeapTelemetry::Instance().RecordFallback(
+                        pc_compat::ScarlettInPlaceHeapFailureReason::MappingChangedDuringImport, E_ABORT);
+                }
+                if (SUCCEEDED(inPlaceHr) && currentMapping && inPlaceRes != nullptr &&
                     inPlaceOwner->binding.ByteOffsetInResource() == 0u &&
                     SUCCEEDED(inPlaceRes->SetPrivateData(
                         kScarlettInPlaceBufferGuid, sizeof(kScarlettInPlaceBufferTag),
@@ -3167,6 +3185,13 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
             }
         }
 
+        // A changed mapping invalidates the old protection and bandwidth metadata
+        // for the committed fallback as well. Refresh only when the epoch changed.
+        if (!mappingStillCurrent()) {
+            xmemMetadata = pc_compat::QueryScarlettXMemRegionMetadata(
+                reinterpret_cast<UINT64>(titleAddress), native.Width);
+            placeReq.xmem = xmemMetadata;
+        }
         // InPlace path declined or failed: re-evaluate with InPlace disabled so
         // CreateCommittedResource never receives InPlace-specific L0 CUSTOM heap/initialState.
         const auto fallbackHeadroom = pc_compat::QueryDynamicGpuUploadHeadroom(

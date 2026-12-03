@@ -996,6 +996,70 @@ void TestResourceCreationCapabilityFallback() noexcept {
     CHECK(calls == 1u);
 }
 
+void TestPlacedResourcePolicyDelta() noexcept {
+    GpuUploadHeadroomState h{};
+    h.inPlaceAddressSupported = true;
+    h.inPlaceFileMappingSupported = true;
+    const auto eval = [&](const ScarlettResourcePlacementRequest& req) {
+        return EvaluateScarlettResourcePlacementFromHeadroom(
+            h, req, ScarlettInPlaceHeapMode::Auto, true, false);
+    };
+    ScarlettResourcePlacementRequest req{};
+    req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    req.byteSize = 32ull * 1024ull * 1024ull;
+    req.hasTitleAddress = true;
+    req.isLongLivedPool = true;
+    // Replay the old upload-only request construction and current 0x428
+    // construction against the same policy/environment.
+    const auto oldRequest = [](ScarlettResourcePlacementRequest r) {
+        r.cpuWriteFrequent = true;
+        r.uploadPathOnly = true;
+        return r;
+    };
+    for (auto cat : {ScarlettPhysicalMappingCategory::Unknown,
+                     ScarlettPhysicalMappingCategory::PrivateCommitted}) {
+        req.xmem.mappingCategory = cat;
+        CHECK(eval(oldRequest(req)).strategy == ScarlettBackingStrategy::InPlaceZeroCopyL0);
+        CHECK(eval(req).strategy != ScarlettBackingStrategy::InPlaceZeroCopyL0);
+        CHECK(eval(req).allowSyntheticUavFlag);
+    }
+    req.xmem.hasOriginalProtect = true;
+    req.xmem.originalProtect = PAGE_READWRITE | kPageGraphicsReadOnly;
+    for (auto cat : {ScarlettPhysicalMappingCategory::PrivateCommitted,
+                     ScarlettPhysicalMappingCategory::StaticGraphicsSection}) {
+        req.xmem.mappingCategory = cat;
+        CHECK(eval(oldRequest(req)).strategy == ScarlettBackingStrategy::InPlaceZeroCopyL0);
+        CHECK(eval(req).strategy == ScarlettBackingStrategy::InPlaceZeroCopyL0);
+        CHECK(!eval(req).allowSyntheticUavFlag);
+    }
+    req.xmem.mappingCategory = ScarlettPhysicalMappingCategory::PrivateCommitted;
+    req.gpuWrite = true;
+    req.flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    CHECK(eval(oldRequest(req)).strategy != ScarlettBackingStrategy::InPlaceZeroCopyL0);
+    CHECK(eval(req).strategy != ScarlettBackingStrategy::InPlaceZeroCopyL0);
+    req.gpuWrite = false;
+    req.flags = D3D12_RESOURCE_FLAG_NONE;
+    req.xmem.originalProtect = PAGE_READWRITE | kPageGraphicsNoAccess;
+    CHECK(eval(oldRequest(req)).strategy != ScarlettBackingStrategy::InPlaceZeroCopyL0);
+    CHECK(eval(req).strategy != ScarlettBackingStrategy::InPlaceZeroCopyL0);
+}
+
+void TestInPlaceImportedBytes() noexcept {
+    ScarlettInPlaceHeapTelemetry telemetry;
+    telemetry.RecordCreated(65536ull, ScarlettInPlaceHeapSource::Address);
+    telemetry.RecordCreated(131072ull, ScarlettInPlaceHeapSource::FileMapping);
+    telemetry.RecordDestroyed(65536ull);
+    auto snap = telemetry.Snapshot();
+    CHECK(snap.inPlaceHeapBytes == 196608ull);
+    CHECK(snap.inPlaceHeapLiveBytes == 131072ull);
+    CHECK(snap.inPlaceHeapPeakBytes == 196608ull);
+    telemetry.RecordDestroyed(131072ull);
+    snap = telemetry.Snapshot();
+    CHECK(snap.inPlaceHeapLiveBytes == 0ull);
+    CHECK(snap.inPlaceHeapBytes == 196608ull);
+    CHECK(snap.inPlaceHeapPeakBytes == 196608ull);
+}
+
 } // namespace
 
 int main() {
@@ -1005,6 +1069,8 @@ int main() {
     TestInPlaceAndSyntheticUavSafetyBoundaries();
     TestRequestedHeapPropertiesAndUmaCoherency();
     TestResourceCreationCapabilityFallback();
+    TestPlacedResourcePolicyDelta();
+    TestInPlaceImportedBytes();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_placement_policy: %d failure(s)\n", g_failures);
