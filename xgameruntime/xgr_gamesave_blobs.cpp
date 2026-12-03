@@ -378,7 +378,7 @@ std::uint64_t WINAPI GameSaveSubmitUpdateResult(StubObject*, XAsyncBlockLayout* 
         }
         return static_cast<std::uint64_t>(res.hr);
     }
-    return S_OK;
+    return static_cast<std::uint64_t>(E_INVALIDARG);
 }
 
 } // namespace xgr

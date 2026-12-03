@@ -51,14 +51,8 @@ const char* StubTag(const GUID& iid) noexcept
     if (SameGuid(iid, kIidUsers2)) {
         return "Users2";
     }
-    if (SameGuid(iid, kIidGameUi) || SameGuid(iid, kIidGameUiClass)) {
-        return "GameUI";
-    }
     if (SameGuid(iid, kIidGameSave) || SameGuid(iid, kIidGameSaveProvider)) {
         return "GameSave";
-    }
-    if (std::memcmp(&iid, &kIidPackage, sizeof(GUID)) == 0) {
-        return "Package";
     }
     if (std::memcmp(&iid, &kIidDisplayMode, sizeof(GUID)) == 0) {
         return "DisplayMode";
@@ -68,9 +62,6 @@ const char* StubTag(const GUID& iid) noexcept
     }
     if (std::memcmp(&iid, &kIidPersistentLocalStorage, sizeof(GUID)) == 0) {
         return "PersistentLocalStorage";
-    }
-    if (SameGuid(iid, kIidGameAccessibility)) {
-        return "GameAccessibility";
     }
     if (SameGuid(iid, kIidStore) || SameGuid(iid, kIidStore2)) {
         return "Store";
@@ -102,8 +93,6 @@ HRESULT BuildStub(const GUID& iid, const char* tag, void** out) noexcept
         object->vtable = GameSaveVtable();
     } else if (SameGuid(iid, kIidPersistentLocalStorage)) {
         object->vtable = PlsVtable();
-    } else if (SameGuid(iid, kIidGameUi) || SameGuid(iid, kIidGameUiClass)) {
-        object->vtable = UiVtable();
     } else if (SameGuid(iid, kIidStore) || SameGuid(iid, kIidStore2)) {
         object->vtable = StoreVtable();
     } else if (SameGuid(iid, kIidAnalyticsInfo)) {
@@ -111,7 +100,8 @@ HRESULT BuildStub(const GUID& iid, const char* tag, void** out) noexcept
     } else if (SameGuid(iid, kIidDisplayMode)) {
         object->vtable = DisplayModeVtable();
     } else {
-        object->vtable = StubVtable();
+        HeapFree(GetProcessHeap(), 0, object);
+        return E_NOINTERFACE;
     }
     if (!object->vtable) {
         HeapFree(GetProcessHeap(), 0, object);
@@ -184,13 +174,6 @@ bool MockEnabled() noexcept
     return true;
 }
 
-bool PackageForwarded() noexcept
-{
-    wchar_t value[2]{};
-    return GetEnvironmentVariableW(L"PC_COMPAT_XGR_FORWARD_PACKAGE", value, 2) == 1 &&
-           value[0] == L'1';
-}
-
 void Trace(const char* format, ...) noexcept
 {
     char body[512]{};
@@ -261,7 +244,6 @@ HRESULT WINAPI QueryApiImpl(const GUID& apiId, const GUID& iid, void** out)
     char iidText[80]{};
     if (probe) FormatIid(&iid, iidText, sizeof(iidText));
     const char* tag = MockEnabled() ? StubTag(iid) : nullptr;
-    if (tag && PackageForwarded() && SameGuid(iid, kIidPackage)) tag = nullptr;
     if (tag) {
         const HRESULT hr = BuildStub(iid, tag, out);
         if (probe) {

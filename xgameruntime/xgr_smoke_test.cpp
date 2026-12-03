@@ -19,8 +19,6 @@ constexpr GUID kIidGameUi{0xEAF669DF, 0x5542, 0x4590,
                           {0x99, 0xA3, 0x8D, 0xC0, 0x61, 0xF8, 0x37, 0xCC}};
 constexpr GUID kIidPackage{0x0B9D556E, 0xAB70, 0x43F4,
                            {0xBA, 0xA0, 0x99, 0x99, 0xAC, 0x4C, 0xB0, 0x40}};
-constexpr GUID kIidDisplayMode{0x35F07670, 0x706E, 0x4BFB,
-                               {0x94, 0x76, 0x09, 0x07, 0x98, 0xC5, 0xEB, 0xF3}};
 constexpr GUID kIidNetworking{0xBF2346B2, 0x39AF, 0x4658,
                               {0xB5, 0xEA, 0x44, 0x71, 0x3C, 0x7E, 0x83, 0xB3}};
 constexpr GUID kIidPls{0x41A4E10C, 0x5A7E, 0x41D9,
@@ -407,31 +405,30 @@ int main()
         CHECK(tok > 100);
     }
 
-    // 6. GameUI structural async completion + E_ABORT switch + generic stubs
-    void* gameUi = queryIid(kIidGameUi);
-    void* pkg = queryIid(kIidPackage);
-    void* disp = queryIid(kIidDisplayMode);
-    void* acc = queryIid(kIidAccessibility);
-    CHECK(gameUi != nullptr && pkg != nullptr && disp != nullptr && acc != nullptr);
+    // 6. Unsupported local services are forwarded to the real runtime.
     {
-        XAsyncBlock ab{};
-        ab.context = ev;
-        ab.callback = &SignalEventCb;
-        CHECK(Slot<HRESULT(WINAPI*)(void*, XAsyncBlock*, std::uint64_t, std::uint64_t, std::uint64_t)>(
-                  gameUi, 0x20)(gameUi, &ab, 0, 0, 0) == S_OK);
-        CHECK(WaitEvent(ev));
-
-        SetEnvironmentVariableW(L"PC_COMPAT_XGR_UI_ABORT", L"1");
-        CHECK(Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t)>(
-                  gameUi, 0x28)(gameUi, 0, 0, 0, 0) == E_ABORT);
-        SetEnvironmentVariableW(L"PC_COMPAT_XGR_UI_ABORT", nullptr);
-
-        CHECK(Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t)>(
-                  pkg, 0x18)(pkg, 0, 0, 0) == S_OK);
-        CHECK(Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t)>(
-                  disp, 0x18)(disp, 0, 0, 0) == S_OK);
-        CHECK(Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t)>(
-                  acc, 0x18)(acc, 0, 0, 0) == S_OK);
+        wchar_t systemPath[MAX_PATH]{};
+        CHECK(GetSystemDirectoryW(systemPath, MAX_PATH) != 0);
+        const std::wstring runtimePath = std::wstring(systemPath) + L"\\xgameruntime.dll";
+        HMODULE native = LoadLibraryExW(runtimePath.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        CHECK(native != nullptr && native != mod);
+        auto nativeQuery = reinterpret_cast<QueryApiImplFn>(GetProcAddress(native, "QueryApiImpl"));
+        CHECK(nativeQuery != nullptr);
+        for (const GUID& iid : {kIidGameUi, kIidPackage, kIidAccessibility}) {
+            void* expected = nullptr;
+            void* actual = nullptr;
+            const HRESULT expectedHr = nativeQuery(iid, iid, &expected);
+            const HRESULT actualHr = queryApi(iid, iid, &actual);
+            CHECK(actualHr == expectedHr);
+            if (SUCCEEDED(actualHr)) {
+                CHECK(expected != nullptr && actual != nullptr);
+                Slot<FnRef>(expected, 0x10)(expected);
+                Slot<FnRef>(actual, 0x10)(actual);
+            } else {
+                CHECK(actual == nullptr);
+            }
+        }
+        FreeLibrary(native);
     }
 
     // 7. XSystem device/analytics/runtime/memory profile reporting (XSX Anaconda vs XSS Lockhart)
