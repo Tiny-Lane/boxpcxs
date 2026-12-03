@@ -1904,9 +1904,11 @@ HRESULT StoreCommandListPrivateBytesLocked(
             entry.bytes.assign(src, src + dataSize);
             side.privateData.push_back(std::move(entry));
         } else {
+            // Finish the potentially allocating operation before changing the
+            // authoritative value or releasing its existing COM reference.
+            it->bytes.assign(src, src + dataSize);
             it->iface.Reset();
             it->isInterface = false;
-            it->bytes.assign(src, src + dataSize);
         }
         return S_OK;
     } catch (const std::bad_alloc&) {

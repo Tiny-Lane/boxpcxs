@@ -35,7 +35,7 @@ struct SyncTimeoutPayload {
 };
 
 struct SyncTimeoutRecord {
-    // Seqlock + writer CAS: even = stable, odd = writer holds exclusive slot.
+    // Bounded CAS acquisition by readers and writers: odd = exclusive payload access.
     std::atomic<uint32_t> seq{0u};
     SyncTimeoutPayload payload{};
 };
@@ -2593,21 +2593,21 @@ size_t FormatLastSyncTimeoutForCrash(char* out, size_t capacity) noexcept
     if (!out || capacity == 0u) return 0u;
     SyncTimeoutPayload snap{};
     bool valid = false;
-    // Bounded seqlock read: never blocks inside a VEH crash handler.
+    // A sequence check alone does not legalize concurrent reads of plain C++
+    // payload fields. Claim the same slot as writers, with bounded retries so
+    // a VEH handler interrupted inside a writer never waits indefinitely.
     for (int attempt = 0; attempt < 16; ++attempt) {
-        const uint32_t s1 = g_lastSyncTimeout.seq.load(std::memory_order_acquire);
-        if (s1 == 0u) return 0u;
-        if ((s1 & 1u) != 0u) {
+        uint32_t stable = g_lastSyncTimeout.seq.load(std::memory_order_acquire);
+        if (stable == 0u) return 0u;
+        if ((stable & 1u) != 0u || !g_lastSyncTimeout.seq.compare_exchange_weak(
+                stable, stable + 1u, std::memory_order_acquire, std::memory_order_relaxed)) {
             YieldProcessor();
             continue;
         }
         snap = g_lastSyncTimeout.payload;
-        std::atomic_thread_fence(std::memory_order_acquire);
-        const uint32_t s2 = g_lastSyncTimeout.seq.load(std::memory_order_relaxed);
-        if (s1 == s2 && snap.site != nullptr) {
-            valid = true;
-            break;
-        }
+        g_lastSyncTimeout.seq.store(stable, std::memory_order_release);
+        valid = snap.site != nullptr;
+        break;
     }
     if (!valid) return 0u;
     const int n = std::snprintf(
