@@ -2194,7 +2194,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             result = E_FAIL;
                         } else {
                             const UINT64 smStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
-                            result = slotMemory->PrepareSubmissionUpload(queueType, upload, nullptr, slotRecordings);
+                            result = slotMemory->PrepareSubmissionUpload(queueType, upload, nullptr,
+                                slotRecordings, /*retainNativeBackings=*/true);
                             // ERROR_RETRY reports arena pressure before upload state was
                             // consumed; drain completed GPU batches and retry the same recordings.
                             for (UINT retryAttempt = 0u;
@@ -2202,7 +2203,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                  ++retryAttempt) {
                                 upload = {};
                                 pc_compat::ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(250u);
-                                result = slotMemory->PrepareSubmissionUpload(queueType, upload, nullptr, slotRecordings);
+                                result = slotMemory->PrepareSubmissionUpload(queueType, upload, nullptr,
+                                    slotRecordings, /*retainNativeBackings=*/true);
                             }
                             if (phaseProfileEnabled) {
                                 const UINT64 smEnd = queryNowTicks();
@@ -2230,8 +2232,11 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     if (SUCCEEDED(result) && native.size() > UINT_MAX - prologueCount - static_cast<UINT>(appendSnapshot)) {
                         result = E_OUTOFMEMORY;
                     }
-                    if (SUCCEEDED(result) && prologueCount) {
+                    if (SUCCEEDED(result) && (prologueCount || upload.nativeLifetime)) {
                         try {
+                            // Native raw UAVs must survive the consumer fence,
+                            // including read-only batches with no upload list.
+                            tlExecScratch.PushUniqueKeepAlive(upload.nativeLifetime.Get());
                             const auto retain = [&](std::span<IUnknown* const> objects) {
                                 for (auto* object : objects) tlExecScratch.PushUniqueKeepAlive(object);
                             };

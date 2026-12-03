@@ -11,6 +11,7 @@
 #include "scarlett_resource_proxy.h"
 #include "scarlett_resource_registry.h"
 #include "scarlett_gpu_written_tracker.h"
+#include "memory/scarlett_backing_budget.h"
 #include "scarlett_srv_backing.h"
 #include "translated/compute_resource_access.h"
 #include "uma_upload/uma_upload_memory.h"
@@ -2974,8 +2975,276 @@ static int TestHalfViewAndCrossThreadCbvActiveSharing()
     return 0;
 }
 
+static int TestNativeBackingRetirement()
+{
+    using namespace pc_compat;
+    using namespace pc_compat::d3d12_internal;
+    using Microsoft::WRL::ComPtr;
+    const HMODULE dll = LoadLibraryW(L"d3d12.dll");
+    const auto createDevice = dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(dll, "D3D12CreateDevice")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!createDevice || FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))))
+        return 2;
+    const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, 65536u, 1u, 1u, 1u,
+        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    ComPtr<ID3D12Resource> native;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc,
+        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&native)))) return 2;
+    auto registry = ScarlettResourceAddressRegistry::Create();
+    auto state = std::make_shared<ResourceLifecycleState>();
+    auto budget = std::make_shared<ScarlettVramBudget>();
+    state->vramBudget = budget;
+    const auto retire = +[](void* ctx, ID3D12Resource* resource) noexcept {
+        GpuWrittenResourceTracker::Instance().RetireNativeResource(resource);
+        static_cast<ResourceLifecycleState*>(ctx)->nativeBufferGpuVas.Unregister(resource);
+    };
+    const auto check = [](bool good, const char* reason) {
+        if (!good) std::printf("FAIL BACKING-RETIRE: %s\n", reason);
+        return good;
+    };
+    auto* const identity = native.Get();
+    const UINT64 gpuVa = native->GetGPUVirtualAddress();
+    const UINT64 a = 0x1900000000ull, b = a + 65536;
+    if (!registry || !check(ScarlettBackingBudgetTag::AttachResource(native.Get(), budget,
+        desc.Width, true, state, retire) == S_OK, "attach native tag") ||
+        !check(ScarlettBackingBudgetTag::AttachResource(native.Get(), budget,
+        0, false, state, retire) == S_FALSE, "uncharged alias reuses tag"))
+        return 1;
+    state->nativeBufferGpuVas.Register(identity, gpuVa, desc.Width);
+    auto wrap = [&](UINT64 base, ComPtr<ID3D12Resource>& out) {
+        ScarlettResourceDestroyHook hook{&ScarlettDevice::OnScarlettResourceDestroyed,
+            state, nullptr, 0ull, false};
+        return SUCCEEDED(ScarlettResource::Wrap(identity, base, desc.Width, true,
+            __uuidof(ID3D12Resource), reinterpret_cast<void**>(out.GetAddressOf()),
+            registry, &desc, std::move(hook)));
+    };
+    ComPtr<ID3D12Resource> first, sameBase, second;
+    if (!wrap(a, first) || !wrap(a, sameBase) || !wrap(b, second)) return 2;
+    auto& tracker = GpuWrittenResourceTracker::Instance();
+    tracker.MarkWritten(identity, 16, 32);
+    const auto epoch = tracker.QueryWriteEpoch(identity);
+    if (!check(epoch != 0, "initial ownership epoch")) return 1;
+    first.Reset();
+    if (!check(tracker.QueryWriteEpoch(identity) == epoch, "same-base release preserves GPU ownership")) return 1;
+    ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
+    if (!check(registry->ResolveAny(a, resolved) && resolved.native.Get() == identity,
+        "same-base binding survives")) return 1;
+    resolved = {};
+    sameBase.Reset();
+    if (!check(!registry->ResolveAny(a, resolved), "last same-base binding removed") ||
+        !check(registry->ResolveAny(b, resolved), "other VA survives") ||
+        !check(tracker.QueryOwnership(identity, 16, 16).rangeWritten, "alias retains written range")) return 1;
+    resolved = {};
+    second.Reset();
+    UINT64 remaining = 0;
+    if (!check(!registry->ResolveAny(b, resolved), "final VA removed") ||
+        !check(tracker.QueryWriteEpoch(identity) == epoch, "native reference retains ownership after all proxies") ||
+        !check(state->nativeBufferGpuVas.TryResolve(gpuVa, remaining) && remaining == desc.Width,
+               "native VA index remains until backing retirement") ||
+        !check(budget->SnapshotStats().liveUmaL1Bytes == desc.Width, "budget retained")) return 1;
+    native.Reset();
+    if (!check(tracker.QueryWriteEpoch(identity) == 0, "final native release retires tracker identity") ||
+        !check(!state->nativeBufferGpuVas.TryResolve(gpuVa, remaining), "final native release retires native VA") ||
+        !check(budget->SnapshotStats().liveUmaL1Bytes == 0, "final native release frees budget")) return 1;
+    std::puts("PASS: same-base and distinct VA proxy retirement preserves native GPU ownership, VA and budget until COM release");
+    return 0;
+}
+
+// Submit a real raw-UAV consumer behind an unsignaled GPU queue fence.
+// Unregister two native backings while that consumer is pending, then verify
+// both descriptor slots and allocation lifetimes survive until completion.
+static int TestNativeSlotSubmissionRetirement()
+{
+    using namespace pc_compat;
+    using Microsoft::WRL::ComPtr;
+    using Directory = ScarlettTranslatedPageDirectory;
+    const auto check = [](bool ok, const char* where) {
+        if (!ok) std::printf("FAIL NATIVE-SLOT-RETIRE: %s\n", where);
+        return ok;
+    };
+    const HMODULE dll = LoadLibraryW(L"d3d12.dll");
+    const auto create = dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(dll, "D3D12CreateDevice")) : nullptr;
+    const auto serialize = dll ? std::bit_cast<decltype(&D3D12SerializeRootSignature)>(
+        GetProcAddress(dll, "D3D12SerializeRootSignature")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!create || !serialize || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) return 2;
+    constexpr UINT64 bytes = Directory::kPageBytes;
+    constexpr UINT64 va[2]{0x1900000000ull, 0x1900010000ull};
+    constexpr UINT values[2]{0x1234abcdu, 0x9876fedcu};
+    const auto makeBuffer = [&](D3D12_HEAP_TYPE heapType, UINT64 size, D3D12_RESOURCE_FLAGS flags,
+                                D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& buffer) {
+        const D3D12_HEAP_PROPERTIES hp{heapType, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+        const D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, size,
+            1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
+        return SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+            state, nullptr, IID_PPV_ARGS(&buffer)));
+    };
+    ComPtr<ID3D12Resource> buffers[2], upload, output, readback;
+    auto budget = std::make_shared<ScarlettVramBudget>();
+    Directory directory;
+    Directory::Config config{};
+    config.maxCopies = 8;
+    config.useSharedWriteWatchJournal = false;
+    if (FAILED(directory.Initialize(device.Get(), {}, {}, nullptr, config))) return 2;
+    for (UINT i = 0; i < 2; ++i) {
+        if (!makeBuffer(D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COMMON, buffers[i]) ||
+            FAILED(ScarlettBackingBudgetTag::Attach(buffers[i].Get(), budget, bytes, true)) ||
+            !directory.RegisterTitleBuffer(buffers[i].Get(), va[i], bytes, true)) return 2;
+    }
+    if (!makeBuffer(D3D12_HEAP_TYPE_UPLOAD, sizeof(values), D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, upload) ||
+        !makeBuffer(D3D12_HEAP_TYPE_DEFAULT, sizeof(values), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COMMON, output) ||
+        !makeBuffer(D3D12_HEAP_TYPE_READBACK, sizeof(values), D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_COPY_DEST, readback)) return 2;
+    void* mapped = nullptr;
+    const D3D12_RANGE noRead{0,0};
+    if (FAILED(upload->Map(0, &noRead, &mapped))) return 2;
+    std::memcpy(mapped, values, sizeof(values));
+    upload->Unmap(0, nullptr);
+    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 9,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    ComPtr<ID3D12DescriptorHeap> heap;
+    if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)))) return 2;
+    Directory::HeapRunAllocation run{};
+    run.visibleHeap = heap.Get();
+    run.cpuStart = heap->GetCPUDescriptorHandleForHeapStart();
+    run.descriptorIncrement = device->GetDescriptorHandleIncrementSize(hd.Type);
+    run.slotCount = hd.NumDescriptors;
+    if (FAILED(directory.RegisterHeapRun(run)) || !directory.BuildBindingForHeap(heap.Get()).ready) return 2;
+    UINT indices[2]{};
+    for (UINT i = 0; i < 2; ++i) {
+        translated_shader_cache::PageDirectoryEntry entry{};
+        if (!directory.LookupPageEntry(va[i] / bytes, entry)) return 1;
+        indices[i] = translated_shader_cache::DecodePageDirectoryCopyIndex(entry.copyIndexAndFlags);
+        if (!indices[i]) return 1;
+    }
+    static constexpr char shader[] =
+        "RWByteAddressBuffer a : register(u0); RWByteAddressBuffer b : register(u1);"
+        "RWByteAddressBuffer dst : register(u2);"
+        "[numthreads(1,1,1)] void main(){dst.Store2(0,uint2(a.Load(0),b.Load(0)));}";
+    std::vector<uint8_t> code;
+    D3D12_DESCRIPTOR_RANGE ranges[2]{};
+    D3D12_ROOT_PARAMETER params[3]{};
+    for (UINT i = 0; i < 2; ++i) {
+        ranges[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        ranges[i].NumDescriptors = 1;
+        ranges[i].BaseShaderRegister = i;
+        params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[i].DescriptorTable = {1, &ranges[i]};
+    }
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params[2].Descriptor.ShaderRegister = 2;
+    const D3D12_ROOT_SIGNATURE_DESC rsDesc{3, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ComPtr<ID3DBlob> rootBlob;
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pso;
+    if (!CompileHlslComputeShader(shader, "native_slot_retire.hlsl", code) ||
+        FAILED(serialize(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rootBlob, nullptr)) ||
+        FAILED(device->CreateRootSignature(0, rootBlob->GetBufferPointer(), rootBlob->GetBufferSize(),
+                                           IID_PPV_ARGS(&root)))) return 2;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psDesc{};
+    psDesc.pRootSignature = root.Get();
+    psDesc.CS = {code.data(), code.size()};
+    if (FAILED(device->CreateComputePipelineState(&psDesc, IID_PPV_ARGS(&pso)))) return 2;
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence, gate;
+    if (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) ||
+        FAILED(device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0, qd.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&list))) ||
+        FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) ||
+        FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)))) return 2;
+    const auto wait = [&](UINT64 value) {
+        const ULONGLONG start = GetTickCount64();
+        while (fence->GetCompletedValue() < value && GetTickCount64() - start < 10000) Sleep(1);
+        return fence->GetCompletedValue() == value && SUCCEEDED(device->GetDeviceRemovedReason());
+    };
+    for (UINT i = 0; i < 2; ++i) list->CopyBufferRegion(buffers[i].Get(), 0, upload.Get(), i * 4, 4);
+    Directory::SubmissionUpload initial;
+    if (directory.PrepareSubmissionUpload(qd.Type, initial) != S_OK ||
+        !initial.list || FAILED(list->Close())) return 2;
+    ID3D12CommandList* setup[]{initial.list.Get(), list.Get()};
+    queue->ExecuteCommandLists(2, setup);
+    if (FAILED(queue->Signal(fence.Get(), 1)) || !wait(1)) return 1;
+    initial = {};
+    const auto recordConsumer = [&]() {
+        if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), pso.Get()))) return false;
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {output.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        list->ResourceBarrier(1, &barrier);
+        ID3D12DescriptorHeap* heaps[]{heap.Get()};
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(root.Get());
+        for (UINT i = 0; i < 2; ++i) {
+            auto h = heap->GetGPUDescriptorHandleForHeapStart();
+            h.ptr += UINT64{indices[i]} * run.descriptorIncrement;
+            list->SetComputeRootDescriptorTable(i, h);
+        }
+        list->SetComputeRootUnorderedAccessView(2, output->GetGPUVirtualAddress());
+        list->Dispatch(1, 1, 1);
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        list->ResourceBarrier(1, &barrier);
+        list->CopyBufferRegion(readback.Get(), 0, output.Get(), 0, sizeof(values));
+        return SUCCEEDED(list->Close());
+    };
+    Directory::SubmissionUpload consumer;
+    if (!check(directory.PrepareSubmissionUpload(qd.Type, consumer, nullptr, {}, true) == S_FALSE &&
+               !consumer.list && consumer.nativeLifetime, "clean submission retains a native epoch") ||
+        !recordConsumer()) return 1;
+    if (FAILED(queue->Wait(gate.Get(), 1))) return 2;
+    ID3D12CommandList* work[]{list.Get()};
+    queue->ExecuteCommandLists(1, work);
+    const HRESULT signaled = queue->Signal(fence.Get(), 2);
+    const bool removedA = directory.UnregisterTitleBuffer(buffers[0].Get());
+    const bool removedB = directory.UnregisterTitleBuffer(buffers[1].Get());
+    for (auto& buffer : buffers) buffer.Reset();
+    const bool alive = budget->SnapshotStats().liveUmaL1Bytes == 2 * bytes;
+    // Always unblock the GPU before reporting an assertion failure.
+    if (FAILED(gate->Signal(1)) || FAILED(signaled) || !wait(2)) return 1;
+    if (!check(removedA && removedB && alive, "both retired backings stay charged behind queue fence")) return 1;
+    if (FAILED(readback->Map(0, nullptr, &mapped))) return 2;
+    const bool exact = std::memcmp(mapped, values, sizeof(values)) == 0;
+    readback->Unmap(0, &noRead);
+    if (!check(exact, "in-flight raw UAV reads remain exact after VA removal")) return 1;
+    consumer.nativeLifetime.Reset();
+    if (!check(budget->SnapshotStats().liveUmaL1Bytes == 0, "old epoch chain releases both resources")) return 1;
+    Directory::SubmissionUpload tombstones;
+    if (!check(directory.PrepareSubmissionUpload(qd.Type, tombstones, nullptr, {}, true) == S_OK &&
+               tombstones.list && tombstones.nativeLifetime, "publish removed VA mappings") ||
+        !recordConsumer()) return 1;
+    ID3D12CommandList* finalWork[]{tombstones.list.Get(), list.Get()};
+    queue->ExecuteCommandLists(2, finalWork);
+    if (FAILED(queue->Signal(fence.Get(), 3)) || !wait(3)) return 1;
+    if (FAILED(readback->Map(0, nullptr, &mapped))) return 2;
+    const UINT zero[2]{};
+    const bool cleared = std::memcmp(mapped, zero, sizeof(zero)) == 0;
+    readback->Unmap(0, &noRead);
+    if (!check(cleared, "retired descriptor slots are null after old consumers complete")) return 1;
+    std::puts("PASS: clean native slot submission retains two retired raw UAVs through a blocked GPU fence; exact readback and null retirement");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "--backing-retirement") == 0) {
+        const int binding = TestNativeBackingRetirement();
+        return binding == 0 ? TestNativeSlotSubmissionRetirement() : binding;
+    }
+    if (const int backing = TestNativeBackingRetirement(); backing != 0) return backing;
+    if (const int slots = TestNativeSlotSubmissionRetirement(); slots != 0) return slots;
     if (argc == 2 && std::strcmp(argv[1], "--cbv-wrap-oracle") == 0) {
         const int root = TestConcurrentCbvGpuReadback(true);
         return root == 0 ? TestConcurrentCbvGpuReadback(true, true) : root;

@@ -1861,7 +1861,8 @@ struct ScarlettDevice {
     static UINT64 ComputeMockBackingBytes(ID3D12Device& desktop, const D3D12_RESOURCE_DESC& requested,
                                           const D3D12_RESOURCE_DESC& native) noexcept;
     static void OnScarlettResourceDestroyed(void* ctx, ID3D12Resource* nativeRes,
-                                            UINT64 accountedBytes, bool isL1) noexcept;
+                                            UINT64 accountedBytes, bool isL1,
+                                            const pc_compat::ScarlettResourceRetirement& retirement) noexcept;
     static void OnScarlettLazyResourceDestroyed(void* ctx, pc_compat::ScarlettResource* self,
                                                 UINT64 lazyDeferredBytes) noexcept;
     static HRESULT WrapScarlettResource(ScarlettDevice* self, ID3D12Resource* native, const void* titleAddress,

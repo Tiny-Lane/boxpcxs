@@ -340,11 +340,12 @@ public:
         bool writable = false,
         uint64_t nativeOffset = 0ull) noexcept;
 
-    // Remove a single explicit VA binding. Caller must retire work that can
-    // access this binding before unmapping. Other aliases keep the raw UAV.
+    // Remove a single explicit VA binding. Other aliases keep the raw UAV.
+    // Previously submitted consumers retain retired raw UAVs via nativeLifetime.
     bool UnregisterTitleBufferBinding(ID3D12Resource* nativeBuffer,
                                       uint64_t titleBaseAddress) noexcept;
-    // Retire all recorded GPU uses before invalidating published descriptors.
+    // Withdraw all title bindings; defer published descriptor/backing
+    // retirement while earlier submitted consumers retain nativeLifetime.
     bool UnregisterTitleBuffer(ID3D12Resource* nativeBuffer) noexcept;
 
     bool MapPage(uint64_t pageIndex, bool allowArenaFallback = true) noexcept;
@@ -367,12 +368,15 @@ public:
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> resources;
         std::vector<Microsoft::WRL::ComPtr<IUnknown>> leaseHolders;
         std::vector<IUnknown*> keepAlive;
+        // Retain until the consumer batch's fence, even with S_FALSE/no upload.
+        Microsoft::WRL::ComPtr<IUnknown> nativeLifetime;
     };
     // HRESULT_FROM_WIN32(ERROR_RETRY) reports arena pressure before upload
     // state was consumed. The caller can retry the same recordings.
     HRESULT PrepareSubmissionUpload(D3D12_COMMAND_LIST_TYPE type, SubmissionUpload& upload,
         const std::unordered_set<uint64_t>* referencedArenaPages = nullptr,
-        std::span<RecordingReferences* const> recordings = {}) noexcept;
+        std::span<RecordingReferences* const> recordings = {},
+        bool retainNativeBackings = false) noexcept;
     // Snapshot the bounded output pages before and after the consumer batch.
     // The final snapshot requires the consumer's buffer state decay.
     struct ArenaReadbackBatch {

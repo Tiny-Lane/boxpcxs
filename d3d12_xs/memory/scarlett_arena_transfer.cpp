@@ -473,7 +473,8 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
     D3D12_COMMAND_LIST_TYPE type,
     SubmissionUpload& upload,
     const std::unordered_set<uint64_t>* referencedArenaPages,
-    std::span<RecordingReferences* const> recordings)
+    std::span<RecordingReferences* const> recordings,
+    bool retainNativeBackings)
 {
     upload = {};
     if (type != D3D12_COMMAND_LIST_TYPE_DIRECT &&
@@ -483,7 +484,8 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
     if (submissionSyncFailed.load(std::memory_order_acquire)) {
         return E_FAIL;
     }
-    if (recordings.empty() && (!referencedArenaPages || referencedArenaPages->empty()) &&
+    if (!retainNativeBackings && recordings.empty() &&
+        (!referencedArenaPages || referencedArenaPages->empty()) &&
         !hasDirtyGpuWorkAtomic.load(std::memory_order_acquire)) {
         return S_FALSE;
     }
@@ -493,6 +495,13 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
     arenaLockWaitUs += QpcDeltaUs(lockWaitStart, QpcNow());
     if (!initialized || shuttingDown || !device) {
         return E_NOT_VALID_STATE;
+    }
+
+    ReapNativeDescriptorRetirementsLocked();
+    if (retainNativeBackings) {
+        // Even a clean directory can be read by this submission. Retain its
+        // native epoch independently of whether an upload list is required.
+        upload.nativeLifetime = nativeSubmissionEpoch;
     }
 
     uint32_t submissionRoArmBudget = 2048u;
@@ -1059,14 +1068,16 @@ HRESULT ScarlettTranslatedPageDirectory::PrepareSubmissionUpload(
     D3D12_COMMAND_LIST_TYPE type,
     SubmissionUpload& upload,
     const std::unordered_set<uint64_t>* referencedArenaPages,
-    std::span<RecordingReferences* const> recordings) noexcept
+    std::span<RecordingReferences* const> recordings,
+    bool retainNativeBackings) noexcept
 try
 {
     upload = {};
     if (!impl_) {
         return E_INVALIDARG;
     }
-    return impl_->PrepareSubmissionUploadImpl(type, upload, referencedArenaPages, recordings);
+    return impl_->PrepareSubmissionUploadImpl(type, upload, referencedArenaPages, recordings,
+                                               retainNativeBackings);
 }
 catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;

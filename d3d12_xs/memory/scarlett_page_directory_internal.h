@@ -54,6 +54,21 @@ public:
     std::vector<std::shared_ptr<const void>> leases;
 };
 
+// A batch retains the current epoch once, regardless of the number of
+// native buffers reachable through its raw page-directory UAVs. On removal
+// the old epoch owns the resource and links its successor: even an older
+// in-flight batch protects buffers retired by later epochs. New batches do
+// not pin older retired buffers. Successors are preallocated at registration.
+class NativeCopySubmissionEpoch final : public Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
+public:
+    explicit NativeCopySubmissionEpoch(std::shared_ptr<const uint8_t> token) noexcept
+        : marker(std::move(token)) {}
+    std::shared_ptr<const uint8_t> marker;
+    Microsoft::WRL::ComPtr<NativeCopySubmissionEpoch> next;
+    Microsoft::WRL::ComPtr<ID3D12Resource> retiredResource;
+};
+
 inline uint64_t QpcNow() noexcept
 {
     LARGE_INTEGER li{};
@@ -308,6 +323,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
     struct CopyEntry {
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
         std::vector<TitleBufferBinding> titleBindings;
+        Microsoft::WRL::ComPtr<page_dir_detail::NativeCopySubmissionEpoch> retirementSuccessor;
+        std::weak_ptr<const uint8_t> retiredDescriptorMarker;
         uint64_t byteSize = 0ull;
         CopyKind kind = CopyKind::TitleBuffer;
         bool openForAddressWrites = false;
@@ -476,6 +493,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
     bool PopulateTitleBufferPagesLocked(uint32_t copyIndex, size_t bindingIndex);
     void OpenTitleBindingForWritesLocked(uint32_t copyIndex, size_t bindingIndex) noexcept;
     bool InvalidateTitleBufferCopyLocked(ID3D12Resource* nativeBuffer) noexcept;
+    void ReapNativeDescriptorRetirementsLocked() noexcept;
     bool OpenMappedTitleBufferForWritesLocked(uint64_t titleAddress, uint32_t copyIndex) noexcept;
     BvhBuildCompletionTicket GetBvhBuildCompletionLocked(BvhOutputCompletion& completion) noexcept;
     bool ObserveBvhBuildCompletionLocked(BvhOutputCompletion& completion) noexcept;
@@ -602,7 +620,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
         D3D12_COMMAND_LIST_TYPE type,
         SubmissionUpload& upload,
         const std::unordered_set<uint64_t>* referencedArenaPages,
-        std::span<RecordingReferences* const> recordings);
+        std::span<RecordingReferences* const> recordings,
+        bool retainNativeBackings);
     HRESULT PrepareArenaReadbackImpl(
         D3D12_COMMAND_LIST_TYPE type,
         const std::unordered_set<uint64_t>& pages,
@@ -659,6 +678,11 @@ struct ScarlettTranslatedPageDirectory::Impl {
     // --- Residency & Copy Tables ---
     std::vector<CopyEntry> copies;
     std::unordered_map<const ID3D12Resource*, uint32_t> copyIndexByNative;
+    Microsoft::WRL::ComPtr<page_dir_detail::NativeCopySubmissionEpoch> nativeSubmissionEpoch;
+    // FIFO order follows the epoch chain. Reserve the maximum slot count at
+    // initialization so final VA removal cannot fail from a new allocation.
+    std::vector<uint32_t> pendingNativeDescriptorSlots;
+    size_t pendingNativeDescriptorHead = 0u;
     std::vector<Arena> arenas;
     std::vector<FreeArenaSlot> freeArenaSlots;
     std::unordered_map<uint64_t, HeldArenaPage> heldArenaPages;

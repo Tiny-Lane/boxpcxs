@@ -239,6 +239,9 @@ bool ScarlettTranslatedPageDirectory::Impl::RegisterTitleBufferCopyLocked(
     }
     if (copies.size() + pendingArenaAllocations >= config.maxCopies) return false;
     CopyEntry entry{};
+    entry.retirementSuccessor = Microsoft::WRL::Make<page_dir_detail::NativeCopySubmissionEpoch>(
+        std::make_shared<const uint8_t>(uint8_t{0}));
+    if (!entry.retirementSuccessor) return false;
     entry.resource = nativeBuffer;
     entry.titleBindings.push_back(binding);
     entry.byteSize = resourceWidthBytes;
@@ -869,6 +872,13 @@ try
     }
     (void)faultBuf->SetName(L"ScarlettSlotMemory_FaultBuffer");
 
+    auto nativeEpoch = Microsoft::WRL::Make<page_dir_detail::NativeCopySubmissionEpoch>(
+        std::make_shared<const uint8_t>(uint8_t{0}));
+    if (!nativeEpoch) return E_OUTOFMEMORY;
+    m.pendingNativeDescriptorSlots.reserve(config.maxCopies);
+    m.nativeSubmissionEpoch = std::move(nativeEpoch);
+    m.pendingNativeDescriptorHead = 0u;
+
     m.shuttingDown = false;
     m.inFlightUnlockedOps = 0u;
     m.pendingArenaAllocations = 0u;
@@ -957,6 +967,9 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.freeArenaSlots.clear();
     m.copyIndexByNative.clear();
     m.copies.clear();
+    m.nativeSubmissionEpoch.Reset();
+    m.pendingNativeDescriptorSlots.clear();
+    m.pendingNativeDescriptorHead = 0u;
     m.refusedPages.clear();
 
     const auto budget = ScarlettVramBudget::GetPrimaryInstance();
@@ -1271,7 +1284,16 @@ bool ScarlettTranslatedPageDirectory::Impl::InvalidateTitleBufferCopyLocked(ID3D
     }
     entry.mappedPages.clear();
     entry.titleBindings.clear();
-    entry.resource.Reset();
+    // Old consumers can still have the previous page directory on the GPU.
+    // Do not overwrite their raw UAV or destroy its resource. Each new epoch
+    // is preallocated, and the old node releases its resource on retirement.
+    auto oldEpoch = std::move(m.nativeSubmissionEpoch);
+    auto nextEpoch = std::move(entry.retirementSuccessor);
+    oldEpoch->retiredResource = std::move(entry.resource);
+    oldEpoch->next = nextEpoch;
+    entry.retiredDescriptorMarker = oldEpoch->marker;
+    m.nativeSubmissionEpoch = std::move(nextEpoch);
+    oldEpoch.Reset();
     entry.kind = Impl::CopyKind::Invalidated;
     entry.byteSize = 0ull;
     m.ForgetBvhBuildCompletionLocked(entry.bvhCompletion);
@@ -1284,12 +1306,29 @@ bool ScarlettTranslatedPageDirectory::Impl::InvalidateTitleBufferCopyLocked(ID3D
     }
     ++m.titleBuffersUnregistered;
 
-    for (auto& kv : m.heaps) {
-        if (copyIndex <= kv.second.publishedCopyCount) {
-            m.WriteNullRawUavLocked(kv.second, copyIndex);
-        }
-    }
+    m.pendingNativeDescriptorSlots.push_back(copyIndex);
+    m.ReapNativeDescriptorRetirementsLocked();
     return true;
+}
+
+void ScarlettTranslatedPageDirectory::Impl::ReapNativeDescriptorRetirementsLocked() noexcept
+{
+    while (pendingNativeDescriptorHead < pendingNativeDescriptorSlots.size()) {
+        const uint32_t index = pendingNativeDescriptorSlots[pendingNativeDescriptorHead];
+        auto& entry = copies[index - 1u];
+        if (!entry.retiredDescriptorMarker.expired()) break;
+        // No earlier submitted batch can still reach this slot. Indices are
+        // not reused; subsequent batches see the updated page directory.
+        for (auto& kv : heaps) {
+            if (index <= kv.second.publishedCopyCount) WriteNullRawUavLocked(kv.second, index);
+        }
+        entry.retiredDescriptorMarker.reset();
+        ++pendingNativeDescriptorHead;
+    }
+    if (pendingNativeDescriptorHead == pendingNativeDescriptorSlots.size()) {
+        pendingNativeDescriptorSlots.clear();
+        pendingNativeDescriptorHead = 0u;
+    }
 }
 
 bool ScarlettTranslatedPageDirectory::UnregisterTitleBuffer(ID3D12Resource* nativeBuffer) noexcept

@@ -90,6 +90,16 @@ public:
         UINT64 misses = 0;
     };
 
+    // Result of a single removal transaction. Native is borrowed; the
+    // caller's resource reference must outlive any cleanup using this result.
+    struct BindingRemoval {
+        ID3D12Resource* native = nullptr;
+        UINT64 baseAddress = 0;
+        size_t remainingNativeBindings = 0;
+        bool sameBaseStillBound = false;
+        bool lastTextureBinding = false;
+    };
+
     class Registration {
     public:
         Registration() noexcept = default;
@@ -133,7 +143,7 @@ public:
             return owner_->AttachNative(baseAddress_, token_, native, actualDesc);
         }
 
-        void Reset() noexcept;
+        BindingRemoval Reset() noexcept;
 
     private:
         friend class ScarlettResourceAddressRegistry;
@@ -441,7 +451,7 @@ private:
                                  bool checkLarge,
                                  const ResolveOptions& options,
                                  ResolvedEntry& out) const noexcept;
-    ID3D12Resource* Unregister(UINT64 baseAddress, UINT64 token) noexcept;
+    BindingRemoval Unregister(UINT64 baseAddress, UINT64 token) noexcept;
     void NotifyVaMutationLocked(UINT64 baseAddress, UINT64 spanBytes, bool isClear) const noexcept;
     static std::atomic<NativeUnregisterHookFn>& NativeUnregisterHookStorage() noexcept
     {
@@ -467,18 +477,19 @@ private:
     void* vaMutationCtx_ = nullptr;
 };
 
-inline void ScarlettResourceAddressRegistry::Registration::Reset() noexcept
+inline ScarlettResourceAddressRegistry::BindingRemoval
+ScarlettResourceAddressRegistry::Registration::Reset() noexcept
 {
+    BindingRemoval result{};
     if (owner_ && token_ != 0ull) {
-        // Determine the last binding in the same write transaction as
-        // removal, rather than peeking under a separate read lock.
-        ID3D12Resource* lastTextureBinding = owner_->Unregister(baseAddress_, token_);
+        result = owner_->Unregister(baseAddress_, token_);
         const auto hook = ScarlettResourceAddressRegistry::GetNativeUnregisterHook();
-        if (hook && lastTextureBinding) hook(lastTextureBinding);
+        if (hook && result.lastTextureBinding) hook(result.native);
     }
     owner_.reset();
     baseAddress_ = 0ull;
     token_ = 0ull;
+    return result;
 }
 
 } // namespace pc_compat

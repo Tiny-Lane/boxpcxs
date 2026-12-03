@@ -228,8 +228,15 @@ struct ScarlettResourceLazySpec {
     std::shared_ptr<ScarlettResourceAddressRegistry> registry;
 };
 
+struct ScarlettResourceRetirement {
+    ScarlettResourceAddressRegistry::BindingRemoval owned;
+    ScarlettResourceAddressRegistry::BindingRemoval primary;
+    bool hasSurvivingNativeBinding = false;
+};
+
 using ScarlettResourceDestroyCallback =
-    void (*)(void* ctx, ID3D12Resource* nativeResource, UINT64 accountedBytes, bool isL1) noexcept;
+    void (*)(void* ctx, ID3D12Resource* nativeResource, UINT64 accountedBytes,
+             bool isL1, const ScarlettResourceRetirement& retirement) noexcept;
 
 using ScarlettResourceLazyDestroyCallback =
     void (*)(void* ctx, ScarlettResource* self, UINT64 lazyDeferredBytes) noexcept;
@@ -1002,8 +1009,23 @@ private:
         // Unregister BOTH handles BEFORE running destroy hooks, freeing ownedBacking_,
         // or releasing native_ so any concurrent ResolveBuffer/ResolveAny sees a live
         // native_ COM refcount and cannot re-insert stale entries during cache purge.
-        ownedRegistration_.Reset();
-        registration_.Reset();
+        ScarlettResourceRetirement retirement{};
+        retirement.owned = ownedRegistration_.Reset();
+        retirement.primary = registration_.Reset();
+        // The final removal of this proxy's registrations is authoritative
+        // for the remaining native bindings. A proxy without a registered
+        // title address may still coexist with another registered alias.
+        if (native_) {
+            if (retirement.primary.native == native_.Get()) {
+                retirement.hasSurvivingNativeBinding = retirement.primary.remainingNativeBindings != 0;
+            } else if (retirement.owned.native == native_.Get()) {
+                retirement.hasSurvivingNativeBinding = retirement.owned.remainingNativeBindings != 0;
+            } else if (registry_) {
+                ScarlettResourceAddressRegistry::SpanMetadata metadata{};
+                retirement.hasSurvivingNativeBinding =
+                    registry_->TryPeekByNativeMetadata(native_.Get(), metadata);
+            }
+        }
         void* const hookCtx = destroyHook_.ctx ? destroyHook_.ctx : destroyHook_.owner.get();
         const UINT64 deferredBytes = lazyDeferredBytes_.load(std::memory_order_acquire);
         const UINT64 accounted = accountedBytes_.load(std::memory_order_acquire);
@@ -1012,7 +1034,7 @@ private:
             destroyHook_.lazyDestroyFn(hookCtx, this, deferredBytes);
         }
         if (destroyHook_.fn && (native_.Get() != nullptr || accounted != 0ull)) {
-            destroyHook_.fn(hookCtx, native_.Get(), accounted, isL1);
+            destroyHook_.fn(hookCtx, native_.Get(), accounted, isL1, retirement);
         }
         void* backing = ownedBacking_.exchange(nullptr, std::memory_order_acq_rel);
         if (backing) {

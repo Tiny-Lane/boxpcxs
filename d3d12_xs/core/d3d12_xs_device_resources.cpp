@@ -254,6 +254,17 @@ struct LazyUmaMaterializerContext {
     UINT64 backingBytes = 0ull;
 };
 
+// Native lifetime callback: only pointer-keyed metadata here. Never call
+// methods on the dying object or release descriptor/page-directory owners
+// from inside its final COM destruction.
+void RetireNativeResourceIdentity(void* ctx, ID3D12Resource* native) noexcept
+{
+    pc_compat::GpuWrittenResourceTracker::Instance().RetireNativeResource(native);
+    if (auto* state = static_cast<ResourceLifecycleState*>(ctx)) {
+        state->nativeBufferGpuVas.Unregister(native);
+    }
+}
+
 HRESULT MaterializeLazyUmaResource(
     void* rawCtx,
     pc_compat::ScarlettResource& self,
@@ -406,10 +417,11 @@ HRESULT MaterializeLazyUmaResource(
         actualHeap.Type != D3D12_HEAP_TYPE_READBACK) {
         MarkScarlettClearResource(created.Get());
     }
+    const HRESULT chargeHr = pc_compat::ScarlettBackingBudgetTag::AttachResource(
+        created.Get(), budget, budget ? actualBytes : 0ull, placedInL1,
+        life, &RetireNativeResourceIdentity);
+    if (FAILED(chargeHr)) return chargeHr;
     if (budget) {
-        const HRESULT chargeHr = pc_compat::ScarlettBackingBudgetTag::Attach(
-            created.Get(), budget, actualBytes, placedInL1);
-        if (FAILED(chargeHr)) return chargeHr;
         const UINT64 deferredBytes = self.LazyDeferredBytes();
         if (deferredBytes > 0ull) {
             budget->RecordLazyUmaFree(deferredBytes);
@@ -2933,7 +2945,8 @@ UINT64 ScarlettDevice::ComputeMockBackingBytes(ID3D12Device& desktop, const D3D1
 }
 
 void ScarlettDevice::OnScarlettResourceDestroyed(
-    void* ctx, ID3D12Resource* nativeRes, UINT64 accountedBytes, bool isL1) noexcept
+    void* ctx, ID3D12Resource* nativeRes, UINT64 accountedBytes, bool isL1,
+    const pc_compat::ScarlettResourceRetirement& retirement) noexcept
 {
     if (!ctx) {
         return;
@@ -2942,12 +2955,26 @@ void ScarlettDevice::OnScarlettResourceDestroyed(
     if (auto budget = state->vramBudget.lock()) {
         budget->RecordUmaFree(accountedBytes, isL1);
     }
+    if (nativeRes && retirement.hasSurvivingNativeBinding) {
+        // Other title VAs still use the same native backing. Unlink only
+        // the retired VA(s), not the shared resource or its ownership state.
+        if (auto pageDir = state->translatedPageDirectory.lock()) {
+            const auto unlink = [&](const auto& binding) {
+                if (binding.native == nativeRes && !binding.sameBaseStillBound)
+                    pageDir->UnregisterTitleBufferBinding(nativeRes, binding.baseAddress);
+            };
+            unlink(retirement.owned);
+            unlink(retirement.primary);
+        }
+        return;
+    }
     if (nativeRes) {
-        pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(nativeRes);
+        // Revoke VA-dependent owners on final binding removal so they cannot
+        // keep the native object alive forever. GPU ownership and native VA
+        // identity are retired separately by its native lifetime tag.
         ShadowUavTwinPool::Instance().EraseForSource(nativeRes);
         const D3D12_RESOURCE_DESC destroyedDesc = nativeRes->GetDesc();
         if (destroyedDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-            state->nativeBufferGpuVas.Unregister(nativeRes);
             if (auto pageDir = state->translatedPageDirectory.lock()) {
                 pageDir->UnregisterTitleBuffer(nativeRes);
             }
@@ -2985,9 +3012,10 @@ HRESULT ScarlettDevice::WrapScarlettResource(ScarlettDevice* self, ID3D12Resourc
     if (outWrapped) {
         *outWrapped = false;
     }
-    if (self && self->vramBudget && destroyHook.accountedBytes) {
-        const HRESULT chargeHr = pc_compat::ScarlettBackingBudgetTag::Attach(
-            native, self->vramBudget, destroyHook.accountedBytes, destroyHook.isL1);
+    if (self && self->lifecycleState) {
+        const HRESULT chargeHr = pc_compat::ScarlettBackingBudgetTag::AttachResource(
+            native, self->vramBudget, self->vramBudget ? destroyHook.accountedBytes : 0ull,
+            destroyHook.isL1, self->lifecycleState, &RetireNativeResourceIdentity);
         if (FAILED(chargeHr)) return chargeHr;
         destroyHook.accountedBytes = 0ull;
     }

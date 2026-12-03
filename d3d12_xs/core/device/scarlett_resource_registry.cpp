@@ -1070,12 +1070,13 @@ bool ScarlettResourceAddressRegistry::TryNextLiveInTierLocked(
     }
 }
 
-ID3D12Resource* ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 token) noexcept
+ScarlettResourceAddressRegistry::BindingRemoval
+ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 token) noexcept
 {
     ScopedWriteLock lock(*this);
     const auto tokenIt = entriesByToken_.find(token);
     if (tokenIt == entriesByToken_.end() || tokenIt->second.baseAddress != baseAddress) {
-        return nullptr;
+        return {};
     }
     const Entry* entryPtr = &tokenIt->second;
     if (entryPtr->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
@@ -1083,7 +1084,9 @@ ID3D12Resource* ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, 
         lock.MarkBuffersMutated();
     }
     ID3D12Resource* removedNative = entryPtr->native;
-    ID3D12Resource* lastTextureBinding = nullptr;
+    BindingRemoval result{};
+    result.native = removedNative;
+    result.baseAddress = baseAddress;
     const UINT64 removedBytes = entryPtr->backingBytes;
 
     if (removedBytes > kLargeEntryThresholdBytes) {
@@ -1103,12 +1106,14 @@ ID3D12Resource* ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, 
         const auto nit = entriesByNative_.find(removedNative);
         if (nit != entriesByNative_.end() && !nit->second.empty()) {
             nativeTable_.UpdateExisting(removedNative, nit->second.back());
+            result.remainingNativeBindings = nit->second.size();
+            result.sameBaseStillBound = std::any_of(nit->second.begin(), nit->second.end(),
+                [baseAddress](const Entry* entry) { return entry->baseAddress == baseAddress; });
         } else {
             nativeTable_.Erase(removedNative);
-            if (entryPtr->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-                entryPtr->scarlettDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-                lastTextureBinding = removedNative;
-            }
+            result.lastTextureBinding =
+                entryPtr->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                entryPtr->scarlettDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
         }
     }
     entriesByToken_.erase(tokenIt);
@@ -1117,7 +1122,7 @@ ID3D12Resource* ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, 
     }
     ++totalUnregistered_;
     NotifyVaMutationLocked(baseAddress, removedBytes, false);
-    return lastTextureBinding;
+    return result;
 }
 
 void ScarlettResourceAddressRegistry::NotifyVaMutationLocked(

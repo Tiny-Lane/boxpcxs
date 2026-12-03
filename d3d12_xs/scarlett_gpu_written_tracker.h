@@ -40,8 +40,10 @@ public:
 
     static GpuWrittenResourceTracker& Instance() noexcept
     {
-        static GpuWrittenResourceTracker s_instance;
-        return s_instance;
+        // Native private-data retirement callbacks can run during device
+        // teardown. Keep the process-wide identity table alive until exit.
+        static auto* const instance = new GpuWrittenResourceTracker();
+        return *instance;
     }
 
     static UINT64 EstimateFormatElementBytes(DXGI_FORMAT fmt) noexcept
@@ -510,6 +512,26 @@ public:
         }
         ReleaseSRWLockShared(&shard.lock);
         return hit;
+    }
+
+    // Called from the final native allocation lifetime tag. At this point
+    // no COM owner can access the resource; erase even a detached alias marker.
+    // Do not dereference the dying native object.
+    void RetireNativeResource(ID3D12Resource* native) noexcept
+    {
+        if (!native) return;
+        auto& shard = ShardFor(native);
+        AcquireSRWLockExclusive(&shard.lock);
+        const auto it = shard.entries.find(native);
+        if (it != shard.entries.end()) {
+            if (it->second.wholeResource || !it->second.ranges.empty())
+                cpuReclaimEpoch_.fetch_add(1ull, std::memory_order_release);
+            if (it->second.aliasSource)
+                aliasWriteEpoch_.fetch_add(1ull, std::memory_order_release);
+            EraseEntryLocked(shard, it);
+            shard.writeEpoch.fetch_add(1ull, std::memory_order_release);
+        }
+        ReleaseSRWLockExclusive(&shard.lock);
     }
 
     void ForgetResource(ID3D12Resource* native) noexcept
