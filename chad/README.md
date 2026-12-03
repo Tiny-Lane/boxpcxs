@@ -2,7 +2,7 @@
 
 Windows x64 implementation of the CHAD / XDSP compatibility interface. The C ABI
 exports `XDspActivate`, `XDspConnectWithMaximumStreamLimit`, `XDspDeactivate`,
-`XDspDisconnect`, and `XDspSubmitCommand`.
+`XDspDisconnect`, `XDspSubmitCommand`, `XDspConnect`, and `XDspSubmitCommandWithEnvelope`.
 
 ## Session and stream contract
 
@@ -31,8 +31,9 @@ semantics remain unverified.
 | Activation | Interleaved float32 output |
 | --- | --- |
 | Mode 0, no IR | Input scaled by `param0`. |
-| Mode 0, 1-2048 float IR taps | Direct convolution scaled by `param0`, plus dry input scaled by `param1`. |
-| Mode 2, one 2048-float FFT-IR partition | Decoded convolution with the same wet and dry gains. |
+| Mode 0, direct IR | Full-length pure-wet convolution; short filters use direct/FFT overlap-add, long filters use partitioned FFT. |
+| Title FFT-IR modes 2/8/10 | Decoded convolution, including independent stereo IRs. |
+| Forward/inverse FFT | 512/1024/2048-point Cartesian or polar transforms. |
 
 CPU DSP supports convolution (type 1), power-of-two blocks of 1–8192 frames
 (including smaller synthetic test blocks), and 1–2 channels, subject to the
@@ -41,14 +42,12 @@ The caller must supply valid buffers for the entire synchronous submit.
 The temporary IR copy is released after the backend takes ownership of the
 coefficients. Invalid pointers, short output ranges, unsupported IR layouts,
 and non-null convolution multipliers fail without publishing a completion ID.
-Standalone forward and inverse FFT return E_NOTIMPL. An all-zero IR remains
-a valid zero convolution filter. The existing 2048-tap compatibility cap
-and title-specific IR representation still need replacement and hardware validation.
+An all-zero IR remains a valid zero convolution filter. There is no 2048-tap truncation. Per-partition envelope gains and per-frame begin/end scale ramps are supported. The hardware frequency packing and legacy title IR representation still need differential validation.
 
 CPU DSP writes to the caller's output buffer. Shared playback would require
 a cross-DLL interface with a single audio host for registering a PCM stream,
 submitting interleaved frames, and releasing the stream. The static library's
-`AttachMixBus` takes an in-process C++ object pointer. The five XDSP exports
+`AttachMixBus` takes an in-process C++ object pointer. The XDSP exports
 provide no way to obtain a shared host endpoint or identify which XDSP
 buffers represent the final mix.
 
@@ -75,7 +74,7 @@ FFT-IR using synthetic buffers.
 ## Audio startup diagnostics
 
 The [shared audio trace](../acphal/README.md#audio-startup-diagnostics) covers
-all five XDSP exports, with their PE ordinals and parameters from `chad_abi.h`.
+the original five XDSP exports, with their PE ordinals and parameters from `chad_abi.h`.
 A successful connection also emits the opaque handle handed to the caller.
 The handle is used by the C exports and has no COM vtable.
 
