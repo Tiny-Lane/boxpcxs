@@ -28,7 +28,7 @@
 | D3D12 SDK and memory SDK 261000 independent probes | PASS |
 | Runner precompile 11 and tests 26 | PASS (37 total; initial 36 passed before new gauge test) |
 | CBV first-touch, 16KiB boundary, mutation (default) | PASS |
-| CBV wrap diagnostic | FAIL; separate explicit GPU oracle, see below |
+| CBV wrap diagnostic | Historical FAIL at integration baseline; PASS at b88459e for root and descriptor-table bindings (see follow-up) |
 | Other unchanged module suites, demo matrix, title game and performance A/B | NOT RUN in this integration pass |
 
 ## Release blockers and remaining work
@@ -49,3 +49,11 @@ Required production follow-up: make staged CBV snapshots carry a lifetime-bearin
 - Do not mark real-game verification or release CLOSED. No deploy or main merge. Known data corruption gate must be addressed before recommending main merge.
 
 git diff --check passed for runtime and runner changes.
+
+## Follow-up — b88459e
+
+V-02: the reproduced CBV overwrite is repaired. Replaced fixed modulo upload slabs and unsafe unaligned scratch reuse with immutable snapshot ownership. The pooled allocator has coalescing 256-byte free ranges, reclaim on last owner, weak content memoization and per-slab VRAM budget lifetime. Initial creation, token restaging, direct and dynamic descriptor leases and native view storage now retain snapshot backing. Callback invocation is protected against teardown; title-backed token rematerialization cannot reuse a stale upload address just because it is aligned. Clear can release the allocator state without destroying outstanding snapshots. The standalone bridge fallback uses a dedicated upload resource.
+
+GPU verification on RTX 4070 Laptop: both root and direct/dynamic table modes of --cbv-wrap-oracle pass. Tests retain 544 x 64 KiB allocations concurrently and clear the resolver before submitting the earlier recording; both wrap modes are now part of the default suite. Complete build_all.ps1 -Jobs 8 (14 modules, no Deploy) passes, including XGR, FFX hardware/WARP, XMem and CPU ISA smoke. Explicit placement test with ../../xmem/build/xmem.dll also passes. No main change or deployment.
+
+Remaining: the new CBV allocator serializes shared staging allocation/memo publication and uses a captured CPU buffer; title workload A/B is needed for performance and memory retention. Combined actual title descriptor mutation/replay/queue pressure remains a title acceptance gate. M-03 requires coordinated translator and PCSH dynamic descriptor-address metadata, S-05/V-01 still need non-UAV ordering and complete cache semantics, S-12 still needs a real GPU-visible fence contract distinct from the title CPU completion cell. The GDKX 261000 header was rechecked for flush/sync flags; no unsupported GPU address or barrier behavior was fabricated. The existing host path explicitly prohibits mixing enhanced and legacy barriers after device hangs, so an untested enhanced-barrier insertion was not made. Other open gates above remain open. No fresh game run or controlled performance A/B was performed.
