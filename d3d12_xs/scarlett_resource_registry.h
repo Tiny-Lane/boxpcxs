@@ -239,10 +239,10 @@ public:
         void* ctx, UINT64 baseAddress, UINT64 spanBytes, bool isClear) noexcept;
     void SetVaMutationCallback(VaMutationCallbackFn fn, void* ctx) noexcept;
 
-    // Optional lock-free hook invoked AFTER Unregister() releases all registry
-    // locks whenever a non-buffer native ID3D12Resource* is unregistered.
-    // Used by UmaTextureCoherencyCache to erase stale entries without coupling
-    // standalone registry unit tests to srv_backing.
+    // Optional hook invoked AFTER Unregister() releases all registry locks,
+    // only when the last VA binding of a native texture is removed. Removing
+    // one alias must not discard coherency state used by surviving bindings.
+    // This is a VA registry notification, not a native COM retirement signal.
     using NativeUnregisterHookFn = void (*)(ID3D12Resource* native) noexcept;
     static void SetNativeUnregisterHook(NativeUnregisterHookFn fn) noexcept
     {
@@ -441,7 +441,7 @@ private:
                                  bool checkLarge,
                                  const ResolveOptions& options,
                                  ResolvedEntry& out) const noexcept;
-    void Unregister(UINT64 baseAddress, UINT64 token) noexcept;
+    ID3D12Resource* Unregister(UINT64 baseAddress, UINT64 token) noexcept;
     void NotifyVaMutationLocked(UINT64 baseAddress, UINT64 spanBytes, bool isClear) const noexcept;
     static std::atomic<NativeUnregisterHookFn>& NativeUnregisterHookStorage() noexcept
     {
@@ -470,25 +470,11 @@ private:
 inline void ScarlettResourceAddressRegistry::Registration::Reset() noexcept
 {
     if (owner_ && token_ != 0ull) {
-        ID3D12Resource* removedNative = nullptr;
+        // Determine the last binding in the same write transaction as
+        // removal, rather than peeking under a separate read lock.
+        ID3D12Resource* lastTextureBinding = owner_->Unregister(baseAddress_, token_);
         const auto hook = ScarlettResourceAddressRegistry::GetNativeUnregisterHook();
-        if (hook != nullptr && owner_->sync_ != nullptr) {
-            auto& stripeLock = owner_->sync_->stripes[0].lock;
-            AcquireSRWLockShared(&stripeLock);
-            const auto it = owner_->entriesByToken_.find(token_);
-            if (it != owner_->entriesByToken_.end() &&
-                it->second.baseAddress == baseAddress_ &&
-                (it->second.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-                 it->second.scarlettDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)) {
-                removedNative = it->second.native;
-            }
-            ReleaseSRWLockShared(&stripeLock);
-        }
-        owner_->Unregister(baseAddress_, token_);
-        // Invoke after Unregister() has released all registry locks to preserve lock order.
-        if (hook != nullptr && removedNative != nullptr) {
-            hook(removedNative);
-        }
+        if (hook && lastTextureBinding) hook(lastTextureBinding);
     }
     owner_.reset();
     baseAddress_ = 0ull;

@@ -2695,6 +2695,47 @@ int main() {
         }
         CHECK(log.calls == 6u);
         std::puts("PASS: resource registry VA mutation callback linearizes Register/Lazy/Attach/Unregister/Clear");
+
+        // A native texture may be registered under multiple explicit VAs.
+        // Removing one VA must leave the other and its coherency record live.
+        D3D12_RESOURCE_DESC textureDesc = bufDesc;
+        textureDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        textureDesc.Width = 64;
+        textureDesc.Height = 64;
+        textureDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        textureDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        ComPtr<ID3D12Resource> texture;
+        CHECK(SUCCEEDED(device->CreateCommittedResource(
+            &defaultHeap, D3D12_HEAP_FLAG_NONE, &textureDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(texture.GetAddressOf()))));
+        static unsigned textureUnregisters = 0;
+        static ID3D12Resource* lastTexture = nullptr;
+        textureUnregisters = 0;
+        lastTexture = nullptr;
+        const auto priorHook = ScarlettResourceAddressRegistry::GetNativeUnregisterHook();
+        ScarlettResourceAddressRegistry::SetNativeUnregisterHook(
+            [](ID3D12Resource* native) noexcept { ++textureUnregisters; lastTexture = native; });
+        auto a = reg->Register(kVaA, 65536ull, texture.Get(), &textureDesc);
+        auto b = reg->Register(kVaB, 65536ull, texture.Get(), &textureDesc);
+        CHECK(a.Valid() && b.Valid());
+        ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
+        CHECK(reg->ResolveByNative(texture.Get(), resolved) && resolved.baseAddress == kVaB);
+        b.Reset();
+        CHECK(textureUnregisters == 0);
+        CHECK(!reg->ResolveAny(kVaB, resolved));
+        CHECK(reg->ResolveByNative(texture.Get(), resolved) && resolved.baseAddress == kVaA);
+        CHECK(reg->ResolveAny(kVaA, resolved) && resolved.native.Get() == texture.Get());
+        // Hold a real native COM reference across removal of the final VA.
+        auto retained = resolved.native;
+        a.Reset();
+        CHECK(textureUnregisters == 1 && lastTexture == texture.Get());
+        CHECK(!reg->ResolveByNative(texture.Get(), resolved));
+        CHECK(retained->GetDesc().Width == 64);
+        b.Reset();
+        a.Reset();
+        CHECK(textureUnregisters == 1);
+        ScarlettResourceAddressRegistry::SetNativeUnregisterHook(priorHook);
+        std::puts("PASS: shared native texture survives alias unregister; last-binding hook runs once");
     }
     return 0;
 }

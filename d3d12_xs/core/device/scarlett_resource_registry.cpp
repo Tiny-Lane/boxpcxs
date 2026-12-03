@@ -1070,12 +1070,12 @@ bool ScarlettResourceAddressRegistry::TryNextLiveInTierLocked(
     }
 }
 
-void ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 token) noexcept
+ID3D12Resource* ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 token) noexcept
 {
     ScopedWriteLock lock(*this);
     const auto tokenIt = entriesByToken_.find(token);
     if (tokenIt == entriesByToken_.end() || tokenIt->second.baseAddress != baseAddress) {
-        return;
+        return nullptr;
     }
     const Entry* entryPtr = &tokenIt->second;
     if (entryPtr->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
@@ -1083,6 +1083,7 @@ void ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 toke
         lock.MarkBuffersMutated();
     }
     ID3D12Resource* removedNative = entryPtr->native;
+    ID3D12Resource* lastTextureBinding = nullptr;
     const UINT64 removedBytes = entryPtr->backingBytes;
 
     if (removedBytes > kLargeEntryThresholdBytes) {
@@ -1104,6 +1105,10 @@ void ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 toke
             nativeTable_.UpdateExisting(removedNative, nit->second.back());
         } else {
             nativeTable_.Erase(removedNative);
+            if (entryPtr->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                entryPtr->scarlettDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+                lastTextureBinding = removedNative;
+            }
         }
     }
     entriesByToken_.erase(tokenIt);
@@ -1112,6 +1117,7 @@ void ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 toke
     }
     ++totalUnregistered_;
     NotifyVaMutationLocked(baseAddress, removedBytes, false);
+    return lastTextureBinding;
 }
 
 void ScarlettResourceAddressRegistry::NotifyVaMutationLocked(
