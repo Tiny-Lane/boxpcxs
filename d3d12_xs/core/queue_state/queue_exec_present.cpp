@@ -1219,8 +1219,25 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::ResumeX(ScarlettCommandQueue* se
     return hr;
 }
 
-// Flushes Scarlett GPU page-table mappings after XMemMapPhysicalPagesScatter.
-HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::FlushGpuPageTableX(
+HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::CopyPageMappingsX(
+    ScarlettCommandQueue* self, UINT64 destination, UINT count, const void* ranges,
+    UINT64 gpuBase, UINT pageCount, UINT flags)
+{
+    const pc_compat::page_mapping::ScarlettVmRange batch{
+        destination, count, 0, static_cast<const pc_compat::page_mapping::ScarlettVmMappingOp*>(ranges)};
+    return CopyPageMappingsBatchX(self, 1u, &batch, gpuBase, pageCount, flags);
+}
+
+HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::ClearPageMappingsX(
+    ScarlettCommandQueue* self, UINT64 destination, UINT pageCount, UINT flags)
+{
+    const pc_compat::page_mapping::ScarlettVmMappingOp range{
+        pc_compat::page_mapping::kNull, 0u, pageCount};
+    return CopyPageMappingsX(self, destination, 1u, &range, 0u, 0u, flags);
+}
+
+// All three GDKX page mapping methods share one backend and hazard boundary.
+HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::CopyPageMappingsBatchX(
     ScarlettCommandQueue* self, UINT count, const void* ranges, UINT64 gpuBase, UINT pageCount, UINT flags) try
 {
     using namespace pc_compat::page_mapping;
@@ -1302,6 +1319,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::FlushGpuPageTableX(
 }
 catch (const std::bad_alloc&) {
     // The mappings are already applied. Drop cached UMA contents if the batch could not be built.
+    InvalidateUmaBufferPoolRanges(nullptr, 1u);
     InvalidateRecordedValueProducers(0ull, UINT64_MAX);
     static_cast<void>(pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(
         0ull, (std::numeric_limits<UINT64>::max)()));
@@ -2803,7 +2821,9 @@ const auto kScarlettCommandQueueVTable = [] {
     table[0xC0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::ResumeX);
     table[0xC8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueueSignalX);
     table[0xE0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueueGetDesc);
-    table[0xF8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::FlushGpuPageTableX);
+    table[0xE8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::CopyPageMappingsX);
+    table[0xF0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::ClearPageMappingsX);
+    table[0xF8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::CopyPageMappingsBatchX);
     table[0x100 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::PresentX);
     table[0x110 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueueSignal2X);
     table[0x118 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::ExecuteCommandListsX);

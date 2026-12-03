@@ -940,7 +940,12 @@ struct ScarlettCommandQueue {
     static HRESULT STDMETHODCALLTYPE ResumeX(ScarlettCommandQueue* self);
     static void STDMETHODCALLTYPE ExecuteCommandListsX(ScarlettCommandQueue* self, UINT count,
                                                         void* const* lists, UINT64 frameToken, UINT flags);
-    static HRESULT STDMETHODCALLTYPE FlushGpuPageTableX(
+    static HRESULT STDMETHODCALLTYPE CopyPageMappingsX(
+        ScarlettCommandQueue* self, UINT64 destination, UINT count, const void* ranges,
+        UINT64 gpuBase, UINT pageCount, UINT flags);
+    static HRESULT STDMETHODCALLTYPE ClearPageMappingsX(
+        ScarlettCommandQueue* self, UINT64 destination, UINT pageCount, UINT flags);
+    static HRESULT STDMETHODCALLTYPE CopyPageMappingsBatchX(
         ScarlettCommandQueue* self, UINT count, const void* ranges, UINT64 gpuBase, UINT pageCount, UINT flags);
 
     template<UINT Slot>
