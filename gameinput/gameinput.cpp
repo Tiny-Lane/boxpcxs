@@ -8,6 +8,8 @@
 #include <windows.h>
 #include <GameInput.h>
 #include <algorithm>
+#include <array>
+#include <new>
 #include <atomic>
 #include <cerrno>
 #include <cmath>
@@ -1247,102 +1249,101 @@ public:
 
     HRESULT STDMETHODCALLTYPE GetCurrentReading(GameInputKind kind, IGameInputDevice* dev, IGameInputReading** reading) override {
         if (!reading) return E_POINTER;
+        *reading = nullptr;
         if (virtualDev_ && dev == virtualDev_) {
-            if ((kind & GameInputKindGamepad) == 0) {
-                *reading = nullptr;
-                return GAMEINPUT_E_READING_NOT_FOUND;
-            }
-            const Snapshot snap = SampleAndAdvance();
-            *reading = new VirtualGamepadReading(virtualDev_, snap.seq, snap.ts, snap.state);
-            return S_OK;
+            if ((kind & GameInputKindGamepad) == 0) return GAMEINPUT_E_READING_NOT_FOUND;
+            return MakeReading(SampleAndAdvance(), reading);
         }
-        if (virtualDev_ && dev == nullptr && (kind & GameInputKindGamepad) != 0) {
-            const Snapshot snap = SampleAndAdvance();
+        const bool allowVirtual = virtualDev_ && !dev && (kind & GameInputKindGamepad) != 0;
+        Snapshot snap{};
+        if (allowVirtual) {
+            snap = SampleAndAdvance();
             const bool active = IsStateActive(snap.state);
-            if (active || snap.xinputConnected || wasVirtualActive_.load(std::memory_order_relaxed)) {
-                wasVirtualActive_.store(active, std::memory_order_relaxed);
-                *reading = new VirtualGamepadReading(virtualDev_, snap.seq, snap.ts, snap.state);
-                return S_OK;
+            const bool wasActive = wasVirtualActive_.exchange(active, std::memory_order_relaxed);
+            if (active || snap.xinputConnected || wasActive) {
+                return MakeReading(snap, reading);
             }
         }
         const HRESULT hr = real_->GetCurrentReading(kind, dev, reading);
-        if (FAILED(hr) && virtualDev_ && dev == nullptr && (kind & GameInputKindGamepad) != 0) {
-            const Snapshot snap = SampleAndAdvance();
-            *reading = new VirtualGamepadReading(virtualDev_, snap.seq, snap.ts, snap.state);
-            return S_OK;
+        if (allowVirtual && IsReadingUnavailable(hr)) {
+            return MakeReading(snap, reading);
         }
         return hr;
     }
 
     HRESULT STDMETHODCALLTYPE GetNextReading(IGameInputReading* refReading, GameInputKind kind, IGameInputDevice* dev, IGameInputReading** reading) override {
         if (!reading) return E_POINTER;
-        if (!refReading) { *reading = nullptr; return E_INVALIDARG; }
+        *reading = nullptr;
+        if (!refReading) return E_INVALIDARG;
         const bool virtualReference = IsVirtualReading(refReading);
         if (virtualDev_ && (dev == virtualDev_ || virtualReference)) {
-            if ((kind & GameInputKindGamepad) != 0 && virtualReference && (!dev || dev == virtualDev_)) {
-                const uint64_t refSeq = refReading->GetSequenceNumber(GameInputKindGamepad);
-                std::lock_guard<std::mutex> lock(sampleMutex_);
-                const Snapshot cur = SampleAndAdvanceLocked();
-                if (prevSeq_ != 0 && refSeq < prevSeq_) {
-                    wasVirtualActive_.store(IsStateActive(prevState_), std::memory_order_relaxed);
-                    *reading = new VirtualGamepadReading(virtualDev_, prevSeq_, prevTs_, prevState_);
-                    return S_OK;
-                }
-                if (refSeq < cur.seq) {
-                    wasVirtualActive_.store(IsStateActive(cur.state), std::memory_order_relaxed);
-                    *reading = new VirtualGamepadReading(virtualDev_, cur.seq, cur.ts, cur.state);
-                    return S_OK;
+            if ((kind & GameInputKindGamepad) == 0 || !virtualReference || (dev && dev != virtualDev_))
+                return GAMEINPUT_E_READING_NOT_FOUND;
+            const uint64_t seq = refReading->GetSequenceNumber(GameInputKindGamepad);
+            std::lock_guard<std::mutex> lock(sampleMutex_);
+            SampleAndAdvanceLocked();
+            if (seq < HistoryAt(0).seq) return GAMEINPUT_E_REFERENCE_READING_TOO_OLD;
+            if (seq >= HistoryAt(historyCount_ - 1).seq) return GAMEINPUT_E_READING_NOT_FOUND;
+            const auto& next = HistoryAt(static_cast<size_t>(seq - HistoryAt(0).seq + 1));
+            wasVirtualActive_.store(IsStateActive(next.state), std::memory_order_relaxed);
+            return MakeReading(next, reading);
+        }
+        if (!virtualDev_ || dev || !(kind & GameInputKindGamepad))
+            return real_->GetNextReading(refReading, kind, dev, reading);
+
+        // A native reference cannot be used to fabricate a virtual successor.
+        // Compare timestamps with the real stream and return the earlier candidate.
+        Snapshot candidate{};
+        const uint64_t ts = refReading->GetTimestamp();
+        {
+            std::lock_guard<std::mutex> lock(sampleMutex_);
+            SampleAndAdvanceLocked();
+            for (size_t i = 0; i < historyCount_; ++i) {
+                const auto& entry = HistoryAt(i);
+                if (entry.ts > ts && (entry.xinputConnected || IsStateActive(entry.state) ||
+                    (i && IsStateActive(HistoryAt(i - 1).state)))) {
+                    candidate = entry;
+                    break;
                 }
             }
-            *reading = nullptr;
-            return GAMEINPUT_E_READING_NOT_FOUND;
         }
-        if (virtualDev_ && dev == nullptr && (kind & GameInputKindGamepad) != 0) {
-            const Snapshot snap = SampleAndAdvance();
-            const bool active = IsStateActive(snap.state);
-            if (active || snap.xinputConnected || wasVirtualActive_.load(std::memory_order_relaxed)) {
-                wasVirtualActive_.store(active, std::memory_order_relaxed);
-                *reading = new VirtualGamepadReading(virtualDev_, snap.seq, snap.ts, snap.state);
-                return S_OK;
-            }
-        }
-        return real_->GetNextReading(refReading, kind, dev, reading);
+        const HRESULT hr = real_->GetNextReading(refReading, kind, dev, reading);
+        if (!candidate.seq || (FAILED(hr) && !IsReadingUnavailable(hr))) return hr;
+        if (SUCCEEDED(hr) && *reading && (*reading)->GetTimestamp() <= candidate.ts) return hr;
+        if (*reading) { (*reading)->Release(); *reading = nullptr; }
+        return MakeReading(candidate, reading);
     }
 
     HRESULT STDMETHODCALLTYPE GetPreviousReading(IGameInputReading* refReading, GameInputKind kind, IGameInputDevice* dev, IGameInputReading** reading) override {
         if (!reading) return E_POINTER;
-        if (!refReading) { *reading = nullptr; return E_INVALIDARG; }
+        *reading = nullptr;
+        if (!refReading) return E_INVALIDARG;
         const bool virtualReference = IsVirtualReading(refReading);
         if (virtualDev_ && (dev == virtualDev_ || virtualReference)) {
-            if ((kind & GameInputKindGamepad) != 0 && virtualReference && (!dev || dev == virtualDev_)) {
-                const uint64_t refSeq = refReading->GetSequenceNumber(GameInputKindGamepad);
-                std::lock_guard<std::mutex> lock(sampleMutex_);
-                if (prevSeq_ != 0 && refSeq == curSeq_) {
-                    *reading = new VirtualGamepadReading(virtualDev_, prevSeq_, prevTs_, prevState_);
-                    return S_OK;
-                }
-            }
-            *reading = nullptr;
-            return GAMEINPUT_E_READING_NOT_FOUND;
+            if ((kind & GameInputKindGamepad) == 0 || !virtualReference || (dev && dev != virtualDev_))
+                return GAMEINPUT_E_READING_NOT_FOUND;
+            const uint64_t seq = refReading->GetSequenceNumber(GameInputKindGamepad);
+            std::lock_guard<std::mutex> lock(sampleMutex_);
+            if (!historyCount_) return GAMEINPUT_E_READING_NOT_FOUND;
+            const auto oldest = HistoryAt(0).seq;
+            if (seq < oldest) return GAMEINPUT_E_REFERENCE_READING_TOO_OLD;
+            if (seq == oldest || seq > HistoryAt(historyCount_ - 1).seq)
+                return GAMEINPUT_E_READING_NOT_FOUND;
+            return MakeReading(HistoryAt(static_cast<size_t>(seq - oldest - 1)), reading);
         }
         return real_->GetPreviousReading(refReading, kind, dev, reading);
     }
 
     HRESULT STDMETHODCALLTYPE GetTemporalReading(uint64_t ts, IGameInputDevice* dev, IGameInputReading** reading) override {
         if (!reading) return E_POINTER;
+        *reading = nullptr;
         if (virtualDev_ && dev == virtualDev_) {
-            // Do not label current input as an arbitrary historical reading.
             std::lock_guard<std::mutex> lock(sampleMutex_);
-            const Snapshot snap = SampleAndAdvanceLocked();
-            if (ts == snap.ts) {
-                *reading = new VirtualGamepadReading(virtualDev_, snap.seq, snap.ts, snap.state);
-                return S_OK;
+            for (size_t i = 0; i < historyCount_; ++i) {
+                const auto& entry = HistoryAt(i);
+                if (entry.ts == ts) return MakeReading(entry, reading);
+                if (entry.ts > ts) break;
             }
-            if (prevSeq_ && ts == prevTs_) {
-                *reading = new VirtualGamepadReading(virtualDev_, prevSeq_, prevTs_, prevState_);
-                return S_OK;
-            }
-            *reading = nullptr;
             return GAMEINPUT_E_TIMESTAMP_OUT_OF_RANGE;
         }
         return real_->GetTemporalReading(ts, dev, reading);
@@ -1428,6 +1429,27 @@ private:
         bool xinputConnected = false;
     };
 
+    static constexpr size_t kHistoryCapacity = 256;
+    const Snapshot& HistoryAt(size_t index) const noexcept {
+        return history_[(historyStart_ + index) % kHistoryCapacity];
+    }
+    void PushSnapshot(const Snapshot& snap) noexcept {
+        if (historyCount_ == kHistoryCapacity) {
+            history_[historyStart_] = snap;
+            historyStart_ = (historyStart_ + 1) % kHistoryCapacity;
+        } else {
+            history_[(historyStart_ + historyCount_) % kHistoryCapacity] = snap;
+            ++historyCount_;
+        }
+    }
+    HRESULT MakeReading(const Snapshot& snap, IGameInputReading** reading) noexcept {
+        *reading = new (std::nothrow) VirtualGamepadReading(virtualDev_, snap.seq, snap.ts, snap.state);
+        return *reading ? S_OK : E_OUTOFMEMORY;
+    }
+    static bool IsReadingUnavailable(HRESULT hr) noexcept {
+        return hr == GAMEINPUT_E_READING_NOT_FOUND || hr == GAMEINPUT_E_DEVICE_NOT_FOUND;
+    }
+
     uint64_t NextTimestamp() noexcept {
         uint64_t now = real_ ? real_->GetCurrentTimestamp() : 0;
         if (now == 0) {
@@ -1501,17 +1523,12 @@ private:
             lastLiveSeq_ = liveSeq;
         }
         constexpr uint64_t kRefreshIntervalUs = 8000ull; // ~125 Hz baseline refresh
-        if (curSeq_ == 0 || !AreStatesEqual(st, curState_) || (nowTs >= curTs_ && (nowTs - curTs_) >= kRefreshIntervalUs)) {
-            if (curSeq_ != 0) {
-                prevState_ = curState_;
-                prevSeq_ = curSeq_;
-                prevTs_ = curTs_;
-            }
-            curState_ = st;
-            curSeq_ = ++seq_;
-            curTs_ = nowTs;
+        const Snapshot last = historyCount_ ? HistoryAt(historyCount_ - 1) : Snapshot{};
+        if (!last.seq || !AreStatesEqual(st, last.state) || xinputConnected != last.xinputConnected ||
+            (nowTs >= last.ts && (nowTs - last.ts) >= kRefreshIntervalUs)) {
+            PushSnapshot(Snapshot{st, last.seq + 1, nowTs, xinputConnected});
         }
-        return Snapshot{ curState_, curSeq_, curTs_, xinputConnected };
+        return HistoryAt(historyCount_ - 1);
     }
 
     Snapshot SampleAndAdvance() noexcept {
@@ -1531,20 +1548,17 @@ private:
     std::atomic<ULONG> ref_{1};
     IGameInput* real_ = nullptr;
     VirtualGamepadDevice* virtualDev_ = nullptr;
-    std::atomic<uint64_t> seq_{1};
     std::atomic<uint64_t> lastTs_{0};
     std::atomic<bool> wasVirtualActive_{false};
     std::mutex sampleMutex_;
     MouseLookTracker mouseTracker_{};
-    GameInputGamepadState curState_{};
-    GameInputGamepadState prevState_{};
+    // Fixed storage: bounded memory, no allocation or shifting on sampling.
+    std::array<Snapshot, kHistoryCapacity> history_{};
+    size_t historyStart_ = 0;
+    size_t historyCount_ = 0;
     GameInputGamepadState lastScriptState_{};
     GameInputGamepadState lastLiveState_{};
     uint64_t lastLiveSeq_ = 0;
-    uint64_t curSeq_ = 0;
-    uint64_t prevSeq_ = 0;
-    uint64_t curTs_ = 0;
-    uint64_t prevTs_ = 0;
 };
 
 } // namespace pc_compat_gameinput
