@@ -863,8 +863,10 @@ bool TestScarlettUnwrappedAndPrivateDataValueSplit(void* device, ID3D12Device* d
     if (FAILED(setPriv(directList.Get(), kTestBytesGuid, sizeof(privMagic), &privMagic)) ||
         FAILED(setPrivIface(directList.Get(), kTestIfaceGuid, privFence.Get())) ||
         FAILED(setName(directList.Get(), kListLabel))) return false;
+    // Keep an external COM reference alive across Reset and prefix sealing,
+    // rather than testing only a completed external pass with no reference.
+    ComPtr<ID3D12GraphicsCommandList> nativeCmd;
     {
-        ComPtr<ID3D12GraphicsCommandList> nativeCmd;
         bool wrapped = false;
         if (!pc_compat::UnwrapScarlettNativeCommandList(directList.Get(), nativeCmd, &wrapped) ||
             !wrapped || !nativeCmd) return false;
@@ -874,6 +876,9 @@ bool TestScarlettUnwrappedAndPrivateDataValueSplit(void* device, ID3D12Device* d
     }
     if (FAILED(dClose(directList.Get()))) return false;
     if (FAILED(dReset(directList.Get(), directAlloc[1].Get(), nullptr, 0u))) return false;
+    ComPtr<ID3D12Device> retainedOwner;
+    if (FAILED(nativeCmd->GetDevice(IID_PPV_ARGS(&retainedOwner))) ||
+        nativeCmd->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
 
     // Frame 2: same Direct list reused for Write(FA10=1) -> Wait(FA18==1), while Compute waits FA10 -> writes FA18.
     auto* values = static_cast<volatile UINT64*>(VirtualAlloc(
@@ -935,6 +940,10 @@ bool TestScarlettUnwrappedAndPrivateDataValueSplit(void* device, ID3D12Device* d
     if (event) CloseHandle(event);
     directList.Reset();
     computeList.Reset();
+    // The old native view remains a valid COM object even after the logical
+    // wrapper is released; its reference is not a permanent wrapper pin.
+    if (ok) ok = nativeCmd->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT;
+    nativeCmd.Reset();
     if (ok) VirtualFree(const_cast<UINT64*>(values), 0, MEM_RELEASE);
     std::puts(ok ? "PASS: externally unwrapped + private-data Direct list splits value-wait prefix without deadlock"
                  : "FAIL: externally unwrapped Direct list deadlocked or lost private data");
