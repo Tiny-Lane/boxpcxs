@@ -736,12 +736,12 @@ void testCrossDllSharedHost(const std::filesystem::path& xapuDir,
 
 void testAsyncBatchOrderingSlotReuseAndPerf(PFN_XApuConnect connect, PFN_XApuDisconnect disconnect,
                                             PFN_XApuEnqueueCommand enqueue, PFN_XApuGetResultCount count,
-                                            PFN_XApuDequeueResult dequeue) {
+                                            PFN_XApuDequeueResult dequeue, bool unordered) {
     using namespace pc_compat::audio;
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_XAPU_ASYNC_DECODE", nullptr));
 
-    XAPU_CONNECT_CONFIG cfg{1u, 256u, 4u, XAPU_DEFAULT_SHARED_MEM_BYTES, 0u, 1u};
+    XAPU_CONNECT_CONFIG cfg{1u, 256u, 4u, XAPU_DEFAULT_SHARED_MEM_BYTES, 0u, unordered ? XAPU_CONNECT_OPT_DISABLE_FIFO_ORDERING : XAPU_CONNECT_OPT_NONE};
     XAPU_SHARED_MEMORY shared{};
     XAPU_HANDLE session = nullptr;
     CHECK(connect(&cfg, &shared, &session) == S_OK && session && shared.baseAddress);
@@ -808,20 +808,25 @@ void testAsyncBatchOrderingSlotReuseAndPerf(PFN_XApuConnect connect, PFN_XApuDis
         }
     }
     CHECK(WaitReadyCount(count, session, nullptr, kTotalJobs) == kTotalJobs);
-    for (uint32_t round = 0u; round < kRounds; ++round) {
-        for (uint32_t v = 0u; v < kVoices; ++v) {
-            const uint32_t slot = round * kVoices + v;
-            auto* outSlot = base + kXApuOutputRegionOffset + static_cast<size_t>(slot) * kXApuOutputSlotStride;
-            XAPU_RESULT r{};
-            CHECK(WaitDequeue(dequeue, session, &r) == S_OK);
-            CHECK(r.opcode == XAPU_CMD_DECODE_PACKET && r.voiceIndex == v * 2u &&
-                  r.sequence == 0x100u + slot && r.errorCode == S_OK &&
-                  r.outputPtr == outSlot && r.outputBytes == kXApuOutputSlotStride);
-            std::vector<float> got(static_cast<size_t>(kFrames) * kChannels);
-            std::memcpy(got.data(), outSlot, kXApuOutputSlotStride);
-            for (size_t i = 0u; i < got.size(); ++i) {
-                CHECK(std::abs(got[i] - expectedPcm[v][round][i]) < 1.e-6f);
-            }
+    std::array<uint32_t, kVoices> nextRound{};
+    uint32_t reordered = 0u;
+    for (uint32_t i = 0u; i < kTotalJobs; ++i) {
+        XAPU_RESULT r{};
+        CHECK(WaitDequeue(dequeue, session, &r) == S_OK);
+        CHECK(r.sequence >= 0x100u && r.sequence < 0x100u + kTotalJobs);
+        const uint32_t slot = r.sequence - 0x100u;
+        const uint32_t v = slot % kVoices;
+        const uint32_t round = slot / kVoices;
+        CHECK(round == nextRound[v]++);
+        if (slot != i) ++reordered;
+        CHECK(unordered || slot == i);
+        auto* outSlot = base + kXApuOutputRegionOffset + static_cast<size_t>(slot) * kXApuOutputSlotStride;
+        CHECK(r.opcode == XAPU_CMD_DECODE_PACKET && r.voiceIndex == v * 2u &&
+              r.errorCode == S_OK && r.outputPtr == outSlot && r.outputBytes == kXApuOutputSlotStride);
+        std::vector<float> got(static_cast<size_t>(kFrames) * kChannels);
+        std::memcpy(got.data(), outSlot, kXApuOutputSlotStride);
+        for (size_t sample = 0u; sample < got.size(); ++sample) {
+            CHECK(std::abs(got[sample] - expectedPcm[v][round][sample]) < 1.e-6f);
         }
     }
     CHECK(count(session, nullptr) == 0u);
@@ -882,15 +887,19 @@ void testAsyncBatchOrderingSlotReuseAndPerf(PFN_XApuConnect connect, PFN_XApuDis
         }
         QueryPerformanceCounter(&t1);
         totalEnqueueUs += static_cast<double>(t1.QuadPart - t0.QuadPart) * 1e6 / static_cast<double>(freq.QuadPart);
+        nextRound.fill(0u);
         for (uint32_t s = 0u; s < kTotalJobs; ++s) {
             XAPU_RESULT r{};
-            CHECK(WaitDequeue(dequeue, session, &r) == S_OK && r.errorCode == S_OK && r.sequence == s);
+            CHECK(WaitDequeue(dequeue, session, &r) == S_OK && r.errorCode == S_OK);
+            CHECK(r.sequence < kTotalJobs && r.sequence / kVoices == nextRound[r.sequence % kVoices]++);
+            CHECK(unordered || r.sequence == s);
+            if (r.sequence != s) ++reordered;
         }
     }
     const double avgEnqueueUs = totalEnqueueUs / static_cast<double>(kPerfBatches * kTotalJobs);
     CHECK(disconnect(session) == S_OK);
-    std::printf("PASS: Async 16-voice 64-in-flight batch ordering, slot reuse/reset, avgEnqueue=%.2f us\n",
-                avgEnqueueUs);
+    std::printf("PASS: Async %s 16-voice 64-in-flight batch, per-stream ordering, reordered=%u, avgEnqueue=%.2f us\n",
+                unordered ? "unordered" : "FIFO", reordered, avgEnqueueUs);
 }
 
 void testGdkxEventAndCounters(PFN_XApuConnect connect, PFN_XApuDisconnect disconnect,
@@ -1108,7 +1117,8 @@ int main() {
     testMultiRateFrameSizesAndStreamParam(connect, disconnect, enqueue, count, dequeue);
     testStreamParamPreSkipAndMmcssNoDemote(path.parent_path(), connect, disconnect, enqueue, dequeue);
     testCrossDllSharedHost(path.parent_path(), connect, disconnect, enqueue, dequeue);
-    testAsyncBatchOrderingSlotReuseAndPerf(connect, disconnect, enqueue, count, dequeue);
+    testAsyncBatchOrderingSlotReuseAndPerf(connect, disconnect, enqueue, count, dequeue, false);
+    testAsyncBatchOrderingSlotReuseAndPerf(connect, disconnect, enqueue, count, dequeue, true);
 
     CHECK(FreeLibrary(dll));
     std::puts("ALL XAPU TESTS PASSED");

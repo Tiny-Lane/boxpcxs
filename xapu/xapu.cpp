@@ -112,9 +112,11 @@ constexpr uint64_t UnpackVoiceGeneration(uint64_t meta) noexcept {
 
 #pragma warning(push)
 #pragma warning(disable : 4324) // Intentional cache-line alignment to avoid cross-core false sharing.
+constexpr size_t kNoResultSlot = static_cast<size_t>(-1);
 struct alignas(64) ResultSlot {
-    XAPU_RESULT          result{};
-    std::atomic<uint8_t> state{kSlotEmpty};
+    XAPU_RESULT result{};
+    size_t next = kNoResultSlot;
+    uint8_t state = kSlotEmpty; // All accesses are protected by Session::mutex.
 };
 
 struct alignas(64) VoiceState {
@@ -183,7 +185,16 @@ struct Session {
           resultSlots(std::make_unique<ResultSlot[]>(resultCap)),
           resultCapacity(resultCap),
           streamCredits(cfg.maxContexts, 0u),
+          submitLocks(std::make_unique<std::mutex[]>(cfg.maxContexts)),
+          unorderedResults((cfg.flags & XAPU_CONNECT_OPT_DISABLE_FIFO_ORDERING) != 0u),
           fastVoices(std::make_unique<VoiceState[]>(kFastVoiceSlots)) {
+        if (unorderedResults) {
+            freeResults.reserve(resultCap);
+            readyResults.resize(resultCap);
+            streamHeads.assign(cfg.maxContexts, kNoResultSlot);
+            streamTails.assign(cfg.maxContexts, kNoResultSlot);
+            for (size_t i = resultCap; i > 0u; --i) freeResults.push_back(i - 1u);
+        }
         for (auto& owner : outputSlotOwner) {
             owner.store(kOutputSlotFree, std::memory_order_relaxed);
         }
@@ -399,37 +410,62 @@ struct Session {
         --streamCredits[voiceIndex];
     }
 
-    // Maintain only the contiguous ready prefix; the public FIFO cannot
-    // advertise a completion that cannot yet be dequeued.
-    void AdvanceReadyPrefixLocked() noexcept {
-        while (readyCount < resultLen) {
-            const size_t idx = (resultHead + readyCount) % resultCapacity;
-            if (resultSlots[idx].state.load(std::memory_order_acquire) != kSlotReady) break;
-            ++readyCount;
+    // FIFO mode publishes the global contiguous prefix. Unordered mode only
+    // waits for preceding commands on the same stream, never other streams.
+    void AdvanceReadyLocked(uint32_t voiceIndex) noexcept {
+        uint32_t options = 0u;
+        if (unorderedResults) {
+            auto& head = streamHeads[voiceIndex];
+            while (head != kNoResultSlot && resultSlots[head].state == kSlotReady) {
+                const size_t idx = head;
+                head = resultSlots[idx].next;
+                readyResults[(resultHead + readyCount) % resultCapacity] = idx;
+                ++readyCount;
+                options |= resultSlots[idx].result.options;
+            }
+            if (head == kNoResultSlot) streamTails[voiceIndex] = kNoResultSlot;
+        } else {
+            while (readyCount < resultLen) {
+                const size_t idx = (resultHead + readyCount) % resultCapacity;
+                if (resultSlots[idx].state != kSlotReady) break;
+                ++readyCount;
+                options |= resultSlots[idx].result.options;
+            }
         }
+        SignalResultReadyIfNeeded(options);
     }
 
     void PublishResult(size_t index, const XAPU_RESULT& result) noexcept {
         std::lock_guard lock(mutex);
         resultSlots[index].result = result;
-        resultSlots[index].state.store(kSlotReady, std::memory_order_release);
+        resultSlots[index].state = kSlotReady;
         ++totalResultsProduced;
-        AdvanceReadyPrefixLocked();
+        AdvanceReadyLocked(result.voiceIndex);
     }
 
     size_t ReserveResultSlot(const XAPU_RESULT& initialResult, uint8_t initialState) {
         std::lock_guard lock(mutex);
-        // Every producer already owns a credit, so there is room in the ring.
-        size_t slotIdx = resultHead + resultLen;
-        if (slotIdx >= resultCapacity) slotIdx -= resultCapacity;
-        if (initialState != kSlotPending) {
-            resultSlots[slotIdx].result = initialResult;
+        // Every producer already owns a credit, so there is room.
+        size_t slotIdx;
+        if (unorderedResults) {
+            slotIdx = freeResults.back();
+            freeResults.pop_back();
+            const uint32_t voice = initialResult.voiceIndex;
+            auto& tail = streamTails[voice];
+            if (tail == kNoResultSlot) streamHeads[voice] = slotIdx;
+            else resultSlots[tail].next = slotIdx;
+            tail = slotIdx;
+        } else {
+            slotIdx = (resultHead + resultLen) % resultCapacity;
         }
-        resultSlots[slotIdx].state.store(initialState, std::memory_order_release);
+        auto& slot = resultSlots[slotIdx];
+        slot.next = kNoResultSlot;
+        if (initialState != kSlotPending) slot.result = initialResult;
+        slot.state = initialState;
         ++resultLen;
         if (initialState == kSlotReady) {
             ++totalResultsProduced;
-            AdvanceReadyPrefixLocked();
+            AdvanceReadyLocked(initialResult.voiceIndex);
         }
         return slotIdx;
     }
@@ -443,6 +479,9 @@ struct Session {
     std::unique_ptr<ResultSlot[]> resultSlots;
     size_t resultCapacity = 0u;
     std::vector<uint32_t> streamCredits;
+    std::unique_ptr<std::mutex[]> submitLocks;
+    const bool unorderedResults;
+    std::vector<size_t> freeResults, readyResults, streamHeads, streamTails;
     std::unique_ptr<VoiceState[]> fastVoices;
     bool opusEnabled = false;
     bool asyncDecodeEnabled = true;
@@ -1018,7 +1057,6 @@ void WorkerLoop(Session* session, uint32_t laneIdx) noexcept {
         ReleaseOutputSlot(*session, job.outputSlotBit);
 
         session->PublishResult(job.resultSlotIdx, completed);
-        session->SignalResultReadyIfNeeded(job.cmdId.options);
 
         hasCompletedPrev = true;
     }
@@ -1508,6 +1546,8 @@ HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_
     }
 
     if (header.voiceIndex >= session.config.maxContexts) return XAPU_E_INVALID_STREAM_INDEX;
+    // Serialize admission/dispatch on each stream, without serializing other streams.
+    std::lock_guard submitLock(session.submitLocks[header.voiceIndex]);
     if (!session.TryAdmitCommand(header.voiceIndex)) return XAPU_E_QUEUE_FULL;
     struct CommandCredit {
         Session& session;
@@ -1655,7 +1695,6 @@ HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_
     const uint64_t newTotalCommands = session.commandsEnqueued.fetch_add(1u, std::memory_order_relaxed) + 1u;
     if (!pushedResult) {
         (void)session.ReserveResultSlot(result, kSlotReady);
-        session.SignalResultReadyIfNeeded(header.options);
     }
     credit.committed = true;
     if (totalCommandCount) {
@@ -1695,10 +1734,12 @@ HRESULT WINAPI XApuDequeueResult(XAPU_HANDLE handle, XAPU_RESULT* outResult) {
     if (session->closed) return E_HANDLE;
     std::lock_guard lock(session->mutex);
     if (session->readyCount == 0u) return XAPU_E_PENDING_RESULTS;
-    auto& slot = session->resultSlots[session->resultHead];
+    const size_t index = session->unorderedResults ? session->readyResults[session->resultHead] : session->resultHead;
+    auto& slot = session->resultSlots[index];
     if (!copyBytes(outResult, &slot.result, sizeof(*outResult))) return E_INVALIDARG;
     --session->streamCredits[slot.result.voiceIndex];
-    slot.state.store(kSlotEmpty, std::memory_order_relaxed);
+    slot.state = kSlotEmpty;
+    if (session->unorderedResults) session->freeResults.push_back(index);
     session->resultHead = (session->resultHead + 1u) % session->resultCapacity;
     --session->resultLen;
     --session->readyCount;
