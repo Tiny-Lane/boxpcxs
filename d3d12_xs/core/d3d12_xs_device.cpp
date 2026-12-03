@@ -772,6 +772,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandQueue(
     if (!queue) {
         return E_OUTOFMEMORY;
     }
+    queue->frameTiming = self->frameTiming;
     queue->vramBudget = self->vramBudget;
     queue->srvBacking = self->srvBacking;
     queue->descriptors = self->descriptors;
@@ -1199,7 +1200,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
 HRESULT STDMETHODCALLTYPE ScarlettDevice::SetFrameIntervalX(ScarlettDevice* self, IDXGIOutput* output,
                                                             UINT intervalUs, UINT period, UINT flags)
 {
-    const HRESULT hr = self->frameTiming.SetFrameIntervalX(output, intervalUs, period, flags);
+    const HRESULT hr = self->frameTiming->SetFrameIntervalX(output, intervalUs, period, flags);
     pc_compat::Trace("[pc_compat] Scarlett SetFrameIntervalX intervalUs=%u period=%u flags=%u -> 0x%08lX",
                      intervalUs, period, flags, static_cast<DWORD>(hr));
     return hr;
@@ -1208,7 +1209,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::SetFrameIntervalX(ScarlettDevice* self
 HRESULT STDMETHODCALLTYPE ScarlettDevice::ScheduleFrameEventX(ScarlettDevice* self, UINT event, UINT offsetUs,
                                                               const void* parameters, UINT flags)
 {
-    const HRESULT hr = self->frameTiming.ScheduleFrameEventX(event, offsetUs, parameters, flags);
+    const HRESULT hr = self->frameTiming->ScheduleFrameEventX(event, offsetUs, parameters, flags);
     pc_compat::Trace("[pc_compat] Scarlett ScheduleFrameEventX event=%u offsetUs=%u flags=%u -> 0x%08lX",
                      event, offsetUs, flags, static_cast<DWORD>(hr));
     return hr;
@@ -1358,7 +1359,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandSignature(
 HRESULT STDMETHODCALLTYPE ScarlettDevice::WaitFrameEventX(ScarlettDevice* self, UINT event, UINT timeoutMs,
                                                           const void* parameters, UINT flags, UINT64* token)
 {
-    const HRESULT hr = self->frameTiming.WaitFrameEventX(event, timeoutMs, parameters, flags, token);
+    const HRESULT hr = self->frameTiming->WaitFrameEventX(event, timeoutMs, parameters, flags, token);
     static std::atomic<uint64_t> s_waitFrameTrace{0};
     if (pc_compat::ShouldSampleHotTrace(s_waitFrameTrace, FAILED(hr))) {
         pc_compat::Trace("[pc_compat] Scarlett WaitFrameEventX event=%u timeout=%u flags=%u -> 0x%08lX",
@@ -1367,42 +1368,18 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::WaitFrameEventX(ScarlettDevice* self, 
     return hr;
 }
 
-// Scarlett device slot 0x288:
-// HRESULT(self, UINT64 frameToken, UINT mask, UINT* pInOutCount, ScarlettFrameEventRecord* pOutEvents)
-HRESULT STDMETHODCALLTYPE ScarlettDevice::GetFrameEventsX(ScarlettDevice* self, UINT64 frameToken, UINT eventMask,
-                                                          UINT* pInOutCount,
-                                                          pc_compat::ScarlettFrameEventRecord* pOutEvents)
+// GDKX GetFrameStatisticsX at slot 0x288.
+HRESULT STDMETHODCALLTYPE ScarlettDevice::GetFrameStatisticsX(
+    ScarlettDevice* self, UINT64 frameToken, UINT typeSet,
+    UINT* count, pc_compat::ScarlettFrameStatistics* out)
 {
-    if (!pInOutCount) {
-        static std::atomic<UINT> nullCountTraces{0};
-        const UINT sample = nullCountTraces.fetch_add(1u, std::memory_order_relaxed) + 1u;
-        if (sample <= 4u) {
-            pc_compat::Trace("[pc_compat] Scarlett GetFrameEventsX 0x288 token=%llu mask=0x%X "
-                             "countPtr=null -> 0x80070057 (sample %u/4)",
-                             static_cast<unsigned long long>(frameToken), eventMask, sample);
-        }
-        return E_INVALIDARG;
-    }
-    const UINT inCount = *pInOutCount;
-    if (inCount > 0u && !pOutEvents) {
-        static std::atomic<UINT> nullOutTraces{0};
-        const UINT sample = nullOutTraces.fetch_add(1u, std::memory_order_relaxed) + 1u;
-        if (sample <= 4u) {
-            pc_compat::Trace("[pc_compat] Scarlett GetFrameEventsX 0x288 token=%llu mask=0x%X "
-                             "inCount=%u out=null -> 0x80070057 (sample %u/4)",
-                             static_cast<unsigned long long>(frameToken), eventMask, inCount, sample);
-        }
-        return E_INVALIDARG;
-    }
-    const HRESULT hr = self->frameTiming.GetFrameEventsX(
-        frameToken, eventMask, pInOutCount, pOutEvents, /*allowDiagnosticFallback=*/true);
-    static std::atomic<UINT> callTraces{0};
-    const UINT sample = callTraces.fetch_add(1u, std::memory_order_relaxed) + 1u;
-    if (sample <= 4u) {
-        pc_compat::Trace("[pc_compat] Scarlett GetFrameEventsX 0x288 token=%llu mask=0x%X "
-                         "inCount=%u outCount=%u -> 0x%08lX (sample %u/4)",
-                         static_cast<unsigned long long>(frameToken), eventMask, inCount,
-                         *pInOutCount, static_cast<DWORD>(hr), sample);
+    if (!self || !self->frameTiming || !count) return E_POINTER;
+    const UINT capacity = *count;
+    const HRESULT hr = self->frameTiming->GetFrameStatisticsX(frameToken, typeSet, count, out);
+    static std::atomic<uint64_t> calls{0};
+    if (pc_compat::ShouldSampleHotTrace(calls, FAILED(hr))) {
+        pc_compat::Trace("[pc_compat] GetFrameStatisticsX token=%llu types=0x%X capacity=%u written=%u -> 0x%08lX",
+                         frameToken, typeSet, capacity, *count, static_cast<DWORD>(hr));
     }
     return hr;
 }
@@ -2361,7 +2338,7 @@ const auto kScarlettDeviceVTable = [] {
     table[0x270 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::SetFrameIntervalX);
     table[0x278 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::ScheduleFrameEventX);
     table[0x280 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::WaitFrameEventX);
-    table[0x288 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::GetFrameEventsX);
+    table[0x288 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::GetFrameStatisticsX);
     table[0x2B0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::CreateGraphicsStreamX);
     table[0x360 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::GetResourceAllocationInfoX);
     table[0x3F8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::CreateCommittedResourceX);

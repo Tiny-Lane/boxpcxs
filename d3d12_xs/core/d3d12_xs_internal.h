@@ -923,6 +923,7 @@ struct ScarlettCommandQueue {
     std::atomic<HRESULT> dependencyFailure{S_OK};
     // Per-queue publication ordering; unrelated queues never share a lock stripe.
     mutable std::mutex publicationSubmitMutex;
+    std::shared_ptr<pc_compat::ScarlettFrameTiming> frameTiming;
 
     static HRESULT STDMETHODCALLTYPE QueryInterface(ScarlettCommandQueue* self, REFIID iid, void** out);
     static ULONG STDMETHODCALLTYPE AddRef(ScarlettCommandQueue* self);
@@ -1841,8 +1842,7 @@ struct ScarlettDevice {
     UINT8 gdkxOutOfLineFlags{0x1u};
     UINT8 gdkxReservedPad[63]{};
     ComPtr<ID3D12Device> desktop;
-    pc_compat::ScarlettFrameTiming frameTiming{
-        pc_compat::SelectScarlettFrameTimingMode(true)};
+    std::shared_ptr<pc_compat::ScarlettFrameTiming> frameTiming;
     std::shared_ptr<pc_compat::ScarlettDescriptorBridge> descriptors;
     std::shared_ptr<pipeline_binding::GraphicsPipelineRegistry> pipelineRegistry;
     std::shared_ptr<pc_compat::scarlett_compute::ComputePipelineRegistry> computeRegistry;
@@ -1919,9 +1919,9 @@ struct ScarlettDevice {
         REFIID iid, void** out);
     static HRESULT STDMETHODCALLTYPE WaitFrameEventX(ScarlettDevice* self, UINT event, UINT timeoutMs,
                                                     const void* parameters, UINT flags, UINT64* token);
-    static HRESULT STDMETHODCALLTYPE GetFrameEventsX(ScarlettDevice* self, UINT64 frameToken, UINT eventMask,
+    static HRESULT STDMETHODCALLTYPE GetFrameStatisticsX(ScarlettDevice* self, UINT64 frameToken, UINT eventMask,
                                                      UINT* pInOutCount,
-                                                     pc_compat::ScarlettFrameEventRecord* pOutEvents);
+                                                     pc_compat::ScarlettFrameStatistics* pOutEvents);
     static UINT64 ComputeMockBackingBytes(ID3D12Device& desktop, const D3D12_RESOURCE_DESC& requested,
                                           const D3D12_RESOURCE_DESC& native) noexcept;
     static void OnScarlettResourceDestroyed(void* ctx, ID3D12Resource* nativeRes,

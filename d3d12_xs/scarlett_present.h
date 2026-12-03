@@ -206,7 +206,8 @@ public:
     HRESULT Present(ID3D12CommandQueue* queue, UINT planeCount, const ScarlettPresentPlane* planes,
                     IDXGIFactory2* factory,
                     D3D12_RESOURCE_STATES plane0InitialState = D3D12_RESOURCE_STATE_COMMON,
-                    D3D12_RESOURCE_STATES plane1InitialState = D3D12_RESOURCE_STATE_COMMON);
+                    D3D12_RESOURCE_STATES plane1InitialState = D3D12_RESOURCE_STATE_COMMON,
+                    UINT* submittedPlaneMask = nullptr);
 
 private:
     template<class Interface>

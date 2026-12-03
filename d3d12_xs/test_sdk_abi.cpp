@@ -21,6 +21,14 @@ static_assert(offsetof(D3D12XBOX_SYNC_PARAMS, ControlFlags) == 4);
 static_assert(offsetof(D3D12XBOX_SYNC_PARAMS, BaseAddress) == 8);
 static_assert(offsetof(D3D12XBOX_SYNC_PARAMS, SizeInBytes) == 16);
 static_assert(sizeof(D3D12XBOX_FRAME_STATISTICS) == 56);
+static_assert(alignof(D3D12XBOX_FRAME_STATISTICS) == 8);
+static_assert(sizeof(D3D12XBOX_FRAME_INTERVAL_STATISTICS) == 12);
+static_assert(sizeof(D3D12XBOX_FRAME_EVENT_STATISTICS) == 48);
+static_assert(sizeof(D3D12XBOX_INPUT_STATISTICS) == 32);
+static_assert(sizeof(D3D12XBOX_RENDER_STATISTICS) == 24);
+static_assert(sizeof(D3D12XBOX_PRESENT_STATISTICS) == 48);
+static_assert(sizeof(D3D12XBOX_DISPLAY_STATISTICS) == 32);
+static_assert(sizeof(D3D12XBOX_POWERSCALING_STATISTICS) == 24);
 static_assert(offsetof(D3D12XBOX_FRAME_STATISTICS, Present) == 8);
 static_assert(offsetof(D3D12XBOX_PRESENT_STATISTICS, PresentQueueTime) == 16);
 static_assert(offsetof(D3D12XBOX_DISPLAY_STATISTICS, FlipTime) == 16);
@@ -65,7 +73,9 @@ static_assert(sizeof(D3D12XBOX_SYNC_FLAGS) == 4);
 static_assert(sizeof(D3D12XBOX_SYNC_CONTROL_FLAGS) == 4);
 #else
 #include "d3d12_xs_abi.h"
+#include "scarlett_frame_timing.h"
 
+using namespace pc_compat;
 static_assert(sizeof(void*) == 8);
 static_assert(sizeof(D3D12XBOX_CREATE_DEVICE_PARAMETERS) == 80);
 static_assert(sizeof(ScarlettCommandQueueDesc) == 16);
@@ -79,4 +89,18 @@ static_assert(offsetof(ScarlettResourceBarrierSyncParams, syncFlags) == 0);
 static_assert(offsetof(ScarlettResourceBarrierSyncParams, controlFlags) == 4);
 static_assert(offsetof(ScarlettResourceBarrierSyncParams, baseAddress) == 8);
 static_assert(offsetof(ScarlettResourceBarrierSyncParams, sizeBytes) == 16);
+static_assert(sizeof(ScarlettFrameStatistics) == 56);
+static_assert(alignof(ScarlettFrameStatistics) == 8);
+static_assert(sizeof(ScarlettFrameIntervalStatistics) == 12);
+static_assert(sizeof(ScarlettFrameEventStatistics) == 48);
+static_assert(sizeof(ScarlettInputStatistics) == 32);
+static_assert(sizeof(ScarlettRenderStatistics) == 24);
+static_assert(sizeof(ScarlettPresentStatistics) == 48);
+static_assert(sizeof(ScarlettDisplayStatistics) == 32);
+static_assert(sizeof(ScarlettPowerScalingStatistics) == 24);
+static_assert(offsetof(ScarlettFrameStatistics, present) == 8);
+static_assert(offsetof(ScarlettPresentStatistics, presentQueueTime) == 16);
+static_assert(offsetof(ScarlettDisplayStatistics, flipTime) == 16);
+static_assert(ScarlettFrameTiming::StatisticsPresent == 0x1000);
+static_assert(ScarlettFrameTiming::StatisticsDisplay == 0x10000);
 #endif

@@ -1025,6 +1025,12 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::Wait(ScarlettCommandQueue* self,
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* self, UINT count,
                                                          const pc_compat::ScarlettPresentPlane* planes, const void*)
 {
+    if (!self) return E_POINTER;
+    LARGE_INTEGER apiStart{};
+    UINT submittedPlaneMask = 0u;
+    if (self->frameTiming && count && count <= 2u && planes) {
+        QueryPerformanceCounter(&apiStart);
+    }
     const HRESULT asyncHr = FlushTitleQueueAsyncLane(self);
     if (FAILED(asyncHr)) return asyncHr;
     HRESULT observedRemoved = S_OK;
@@ -1156,7 +1162,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
         // Scarlett present planes transition to COMMON (desktop PRESENT) before PresentX.
         hr = self->presenter.Present(
             activeQueue.Get(), count, planes, activeFactory.Get(),
-            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON);
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON, &submittedPlaneMask);
         pc_compat::translated_gfx::LazyGraphicsPsoMaterializer::ResetFramePsoWaitBudget();
         if (SUCCEEDED(hr)) {
             if (auto descBridge = LockExecDescriptorBridge()) {
@@ -1298,6 +1304,18 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
             recordedPresMs,
             recordedReclaimMs);
         self->activePassShared->ResetFrameCounters();
+    }
+    if (hr == S_OK && apiStart.QuadPart > 0 && submittedPlaneMask && self->frameTiming) {
+        LARGE_INTEGER apiReturn{};
+        QueryPerformanceCounter(&apiReturn);
+        if (apiReturn.QuadPart >= apiStart.QuadPart) {
+            for (UINT plane = 0; plane < count; ++plane) {
+                if (submittedPlaneMask & (1u << plane)) {
+                    self->frameTiming->RecordPresent(planes[plane].token, plane, count,
+                        static_cast<UINT64>(apiStart.QuadPart), static_cast<UINT64>(apiReturn.QuadPart));
+                }
+            }
+        }
     }
     return hr;
 }

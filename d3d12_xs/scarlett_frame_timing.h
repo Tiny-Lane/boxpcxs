@@ -10,19 +10,42 @@
 
 namespace pc_compat {
 
-struct ScarlettFrameEventRecord {
-    UINT32 eventType;      // +0x00: 0x1000 / 0x10000
-    UINT32 reserved04;     // +0x04
-    UINT8 status;          // +0x08: 0 == completed/ok
-    UINT8 reserved09[7];   // +0x09..+0x0F
-    UINT64 reserved10;     // +0x10
-    UINT64 timestamp;      // +0x18: QueryPerformanceCounter ticks
-    UINT64 reserved20[3];  // +0x20..+0x37
+// GDKX 261000 tagged-union payloads. Time fields are QPC ticks; zero in
+// unmeasured fields is an unavailable value, not a synthesized measurement.
+struct ScarlettFrameIntervalStatistics { UINT32 lengthUs, period, flags; };
+struct ScarlettFrameEventStatistics {
+    UINT eventType;
+    UINT64 waitCallTime, signalTime, waitReturnTime;
+    UINT32 intervalOffsetUs, signalFlags, statisticsFlags;
 };
-static_assert(sizeof(ScarlettFrameEventRecord) == 0x38);
-static_assert(offsetof(ScarlettFrameEventRecord, eventType) == 0x00);
-static_assert(offsetof(ScarlettFrameEventRecord, status) == 0x08);
-static_assert(offsetof(ScarlettFrameEventRecord, timestamp) == 0x18);
+struct ScarlettInputStatistics { UINT64 context, originTime, availableTime, queryTime; };
+struct ScarlettRenderStatistics { UINT8 planeIndex; UINT64 gpuWriteCompleteTime, gpuBusyDuration; };
+struct ScarlettPresentStatistics {
+    UINT8 planeIndex, planeCount, viewCount;
+    UINT64 presentCallTime, presentQueueTime, presentReturnTime, gpuProcessTime;
+    UINT8 queuedFrameCount;
+    UINT16 planeSwapMask;
+    UINT flags;
+};
+struct ScarlettDisplayStatistics { UINT8 planeIndex; UINT64 vsyncTime, flipTime; FLOAT percentScanned; };
+struct ScarlettPowerScalingStatistics { UINT8 planeIndex; UINT64 gpuBusyDurationScaled; double scaleFactor; };
+struct ScarlettFrameStatistics {
+    UINT type;
+    union {
+        ScarlettFrameIntervalStatistics interval;
+        ScarlettFrameEventStatistics event;
+        ScarlettInputStatistics input;
+        ScarlettRenderStatistics render;
+        ScarlettPresentStatistics present;
+        ScarlettDisplayStatistics display;
+        ScarlettPowerScalingStatistics powerScaling;
+    };
+};
+static_assert(sizeof(ScarlettFrameStatistics) == 56u);
+static_assert(alignof(ScarlettFrameStatistics) == 8u);
+static_assert(offsetof(ScarlettFrameStatistics, present) == 8u);
+static_assert(offsetof(ScarlettPresentStatistics, presentQueueTime) == 16u);
+static_assert(offsetof(ScarlettDisplayStatistics, flipTime) == 16u);
 
 enum class ScarlettFrameTimingMode {
     Disabled,
@@ -53,8 +76,8 @@ public:
     static constexpr UINT WaitFlagAllowMissed = 1u;
     static constexpr UINT WaitFlagTokenOnTimeout = 2u;
     static constexpr UINT WaitFlagKnownMask = WaitFlagAllowMissed | WaitFlagTokenOnTimeout;
-    static constexpr UINT FrameEventPresent = 0x1000u;
-    static constexpr UINT FrameEventFlip = 0x10000u;
+    static constexpr UINT StatisticsPresent = 0x1000u;
+    static constexpr UINT StatisticsDisplay = 0x10000u;
 
     explicit ScarlettFrameTiming(ScarlettFrameTimingMode mode = ScarlettFrameTimingMode::Disabled) noexcept
         : mode_(mode)
@@ -192,62 +215,45 @@ public:
         return DXGI_ERROR_INVALID_CALL;
     }
 
-    // Scarlett device slot 0x288.
-    // Populates 0x38-byte frame event records with QPC timestamps matching the
-    // caller's QueryPerformanceCounter domain when frameToken was issued by
-    // WaitFrameEventX. Returns S_OK with *pInOutCount = 0 for unissued tokens
-    // or zero capacity.
-    HRESULT GetFrameEventsX(UINT64 frameToken, UINT eventMask, UINT* pInOutCount,
-                            ScarlettFrameEventRecord* pOutEvents, bool allowDiagnosticFallback = false)
+    // Only publish statistics for a real successful PresentX on a known token.
+    // The PC presenter has no Xbox queue/scanout timestamps: do not invent them.
+    void RecordPresent(UINT64 token, UINT planeIndex, UINT planeCount,
+                       UINT64 callTime, UINT64 returnTime) noexcept
     {
-        if (mode_ == ScarlettFrameTimingMode::Disabled && !allowDiagnosticFallback) {
-            return E_NOTIMPL;
-        }
-        if (!pInOutCount) {
-            return E_INVALIDARG;
-        }
-        const UINT capacity = *pInOutCount;
-        if (capacity > 0 && !pOutEvents) {
-            return E_INVALIDARG;
-        }
-        *pInOutCount = 0;
-        if (capacity == 0 || frameToken == 0) {
-            return S_OK;
-        }
+        if (!token || planeCount == 0u || planeCount > 2u || planeIndex >= planeCount ||
+            !callTime || returnTime < callTime) return;
+        std::lock_guard lock(mutex_);
+        auto& entry = tokenHistory_[static_cast<std::size_t>(token % tokenHistory_.size())];
+        if (entry.token != token) return;
+        ScarlettPresentStatistics record{};
+        record.planeIndex = static_cast<UINT8>(planeIndex);
+        record.planeCount = static_cast<UINT8>(planeCount);
+        record.viewCount = 1u; // The desktop presenter supports one composed view.
+        record.presentCallTime = callTime;
+        record.presentReturnTime = returnTime;
+        entry.present[planeIndex] = record;
+        entry.presentMask |= 1u << planeIndex;
+    }
 
-        UINT64 originQpc = 0;
-        bool found = false;
-        {
-            std::lock_guard lock(mutex_);
-            const auto& entry = tokenHistory_[static_cast<std::size_t>(frameToken % tokenHistory_.size())];
-            if (entry.token == frameToken && entry.qpc != 0) {
-                originQpc = entry.qpc;
-                found = true;
-            }
-        }
-        if (!found) {
-            return S_OK;
-        }
+    HRESULT GetFrameStatisticsX(UINT64 frameToken, UINT typeSet, UINT* count,
+                                ScarlettFrameStatistics* out)
+    {
+        if (!count) return E_INVALIDARG;
+        const UINT capacity = *count;
+        *count = 0;
+        if (capacity && !out) return E_INVALIDARG;
+        if (!capacity || !frameToken || !(typeSet & StatisticsPresent)) return S_OK;
 
-        const UINT64 nowQpc = QueryQpc();
-        const UINT64 flipQpc = nowQpc >= originQpc ? nowQpc : originQpc;
-        UINT written = 0;
-        const auto emit = [&](UINT32 eventType, UINT64 timestamp) {
-            if (written < capacity) {
-                ScarlettFrameEventRecord record{};
-                record.eventType = eventType;
-                record.status = 0;
-                record.timestamp = timestamp;
-                pOutEvents[written++] = record;
-            }
-        };
-        if ((eventMask & FrameEventPresent) != 0u) {
-            emit(FrameEventPresent, originQpc);
+        std::lock_guard lock(mutex_);
+        const auto& entry = tokenHistory_[static_cast<std::size_t>(frameToken % tokenHistory_.size())];
+        if (entry.token != frameToken) return S_OK;
+        for (UINT plane = 0; plane < entry.present.size() && *count < capacity; ++plane) {
+            if (!(entry.presentMask & (1u << plane))) continue;
+            ScarlettFrameStatistics record{};
+            record.type = StatisticsPresent;
+            record.present = entry.present[plane];
+            out[(*count)++] = record;
         }
-        if ((eventMask & FrameEventFlip) != 0u) {
-            emit(FrameEventFlip, flipQpc);
-        }
-        *pInOutCount = written;
         return S_OK;
     }
 
@@ -256,9 +262,10 @@ private:
     // timeline in that clock also makes it independent of system time changes.
     using Clock = std::chrono::steady_clock;
 
-    struct TokenTimestamp {
+    struct TokenStatistics {
         UINT64 token = 0;
-        UINT64 qpc = 0;
+        UINT presentMask = 0;
+        std::array<ScarlettPresentStatistics, 2> present{};
     };
 
     struct EventState {
@@ -266,13 +273,6 @@ private:
         Clock::time_point nextTick{};
         bool scheduled = false;
     };
-
-    static UINT64 QueryQpc() noexcept
-    {
-        LARGE_INTEGER counter{};
-        QueryPerformanceCounter(&counter);
-        return counter.QuadPart > 0 ? static_cast<UINT64>(counter.QuadPart) : 1ull;
-    }
 
     HRESULT NonClockStatus() const noexcept
     {
@@ -297,7 +297,7 @@ private:
             nextToken_ = 1;
         }
         const UINT64 token = nextToken_++;
-        tokenHistory_[static_cast<std::size_t>(token % tokenHistory_.size())] = {token, QueryQpc()};
+        tokenHistory_[static_cast<std::size_t>(token % tokenHistory_.size())] = {token};
         return token;
     }
 
@@ -308,7 +308,7 @@ private:
     Clock::time_point epoch_{};
     std::array<EventState, EventCount> events_{};
     UINT64 nextToken_{1};
-    std::array<TokenTimestamp, 64> tokenHistory_{};
+    std::array<TokenStatistics, 64> tokenHistory_{};
 };
 
 } // namespace pc_compat
