@@ -1,5 +1,6 @@
 // Compile with the Xbox SDK and the desktop shim in separate translation units.
 // The SDK side intentionally never includes the shim's ABI declarations.
+#include <array>
 #include <cstddef>
 #include <type_traits>
 
@@ -101,6 +102,45 @@ static_assert(D3D12XBOX_COMMAND_QUEUE_FLAG_PRIORITY_HIGHER == 0x05000000u);
 static_assert(D3D12XBOX_COMMAND_QUEUE_FLAG_PRIORITY_HIGHEST == 0x07000000u);
 static_assert(sizeof(D3D12XBOX_SYNC_FLAGS) == 4);
 static_assert(sizeof(D3D12XBOX_SYNC_CONTROL_FLAGS) == 4);
+static_assert(offsetof(D3D12GraphicsCommandList_Function_Table, ResourceBarrier) == 0xD0);
+static_assert(std::is_same_v<decltype(D3D12GraphicsCommandList_Function_Table::ResourceBarrier),
+    D3D12XBOX_RESOURCE_BARRIER_ACTIONS (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*)>);
+static_assert(sizeof(D3D12XBOX_RESOURCE_BARRIER_ACTIONS) == 8);
+
+// Distinguish pointer, scalar and floating-point register/stack classes.
+// Descriptor handles are the only by-value aggregate in this fallback
+// manifest; check the aggregate's x64 passing size separately.
+template<class T>
+constexpr unsigned AbiClass()
+{
+    if constexpr (std::is_void_v<T>) return 0;
+    else if constexpr (std::is_pointer_v<T> || std::is_reference_v<T>) return 1;
+    else if constexpr (std::is_integral_v<T> || std::is_enum_v<T>) return 10 + sizeof(T);
+    else if constexpr (std::is_floating_point_v<T>) return 20 + sizeof(T);
+    else {
+        static_assert(std::is_same_v<T, D3D12_GPU_DESCRIPTOR_HANDLE>);
+        static_assert(sizeof(T) == 8 && alignof(T) == 8 && std::is_trivially_copyable_v<T>);
+        return 18;
+    }
+}
+template<class Fn> struct AbiSignature;
+template<class Result, class... Args>
+struct AbiSignature<Result (STDMETHODCALLTYPE*)(Args...)> {
+    static constexpr std::array<unsigned, 1 + sizeof...(Args)> classes{
+        AbiClass<Result>(), AbiClass<Args>()...};
+};
+template<class Result, class... Args>
+using ExpectedAbiSignature = AbiSignature<Result (STDMETHODCALLTYPE*)(const void*, Args...)>;
+#define SCARLETT_LIST_FALLBACK(Slot, SdkTable, Name, ...) \
+    static_assert(offsetof(SdkTable, Name) == Slot); \
+    static_assert(AbiSignature<decltype(SdkTable::Name)>::classes == \
+        ExpectedAbiSignature<__VA_ARGS__>::classes);
+#define SCARLETT_LIST_DEPRECATED(Slot, SdkTable, Name) \
+    static_assert(offsetof(SdkTable, Name) == Slot); \
+    static_assert(std::is_same_v<decltype(SdkTable::Name), void (STDMETHODCALLTYPE*)()>);
+#include "scarlett_list_fallback_slots.inl"
+#undef SCARLETT_LIST_DEPRECATED
+#undef SCARLETT_LIST_FALLBACK
 #else
 #include "d3d12_xs_abi.h"
 #include "scarlett_frame_timing.h"

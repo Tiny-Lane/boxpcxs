@@ -909,6 +909,22 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
     const auto record = std::bit_cast<Record>(listVtable[0x420 / sizeof(FARPROC)]);
     const auto close = std::bit_cast<Close>(listVtable[0x48 / sizeof(FARPROC)]);
     const auto release = std::bit_cast<Release>(listVtable[2]);
+    constexpr UINT list8Slots = 150u;
+    for (UINT slot = 0; slot < list8Slots; ++slot) {
+        if (!listVtable[slot]) {
+            release(list);
+            std::fprintf(stderr, "FAIL: null GDKX list slot 0x%X\n", slot * 8u);
+            return false;
+        }
+    }
+    using LegacyBarrier = UINT64 (STDMETHODCALLTYPE*)(void*, UINT, const D3D12_RESOURCE_BARRIER*);
+    const auto barrier = std::bit_cast<LegacyBarrier>(listVtable[0xD0 / sizeof(FARPROC)]);
+    if (barrier(list, 0u, nullptr) != 0u) {
+        close(list);
+        release(list);
+        std::fputs("FAIL: empty ResourceBarrier returned deferred Xbox actions\n", stderr);
+        return false;
+    }
     record(list, 0x700000, 0, 0, 0xffffffffff00ULL);
     const HRESULT closeHr = close(list);
     const ULONG refs = release(list);
@@ -929,7 +945,7 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
         // A real graphics/compute workload without a pipeline is not an
         // optional console-only ABI operation: Close must reject it.
         const ScarlettCommandListDesc bindingDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 6u, 1u, 0u};
-        for (UINT kind = 0u; kind < 7u && extraSlotsPassed; ++kind) {
+        for (UINT kind = 0u; kind < 11u && extraSlotsPassed; ++kind) {
             void* rejected = nullptr;
             if (FAILED(allocator->Reset()) ||
                 FAILED(createList(device, &bindingDesc, allocator.Get(), nullptr,
@@ -950,11 +966,26 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
                 rejected, 3u, 1u, 0u, 0, 0u);
             else if (kind == 5u) std::bit_cast<Draw>(rejectedVtable[0x280 / sizeof(FARPROC)])(
                 rejected, 1u, 1u, 1u, 0u);
-            else std::bit_cast<DispatchMesh>(rejectedVtable[0x70 / sizeof(FARPROC)])(
+            else if (kind == 7u) {
+                using GetCommandSize = UINT (STDMETHODCALLTYPE*)(void*);
+                extraSlotsPassed = std::bit_cast<GetCommandSize>(rejectedVtable[0x2E8 / sizeof(FARPROC)])(rejected) == 0u;
+            } else if (kind == 8u) {
+                using DepthBias = void (STDMETHODCALLTYPE*)(void*, INT, FLOAT, FLOAT, BOOL);
+                std::bit_cast<DepthBias>(rejectedVtable[0x300 / sizeof(FARPROC)])(rejected, 1, 0.5f, 2.0f, TRUE);
+            } else if (kind == 9u) {
+                using LiveDebug = HRESULT (STDMETHODCALLTYPE*)(void*, void*);
+                extraSlotsPassed = std::bit_cast<LiveDebug>(rejectedVtable[0x480 / sizeof(FARPROC)])(rejected, nullptr) == E_NOTIMPL;
+            } else if (kind == 10u) {
+                using RootView = void (STDMETHODCALLTYPE*)(void*, UINT, UINT64);
+                // SDK allows slot 32, but the current translated binder stores only 32 slots.
+                // Reject the unsupported index instead of silently dropping the descriptor.
+                std::bit_cast<RootView>(rejectedVtable[0x150 / sizeof(FARPROC)])(rejected, 32u, 0x10000ull);
+            } else std::bit_cast<DispatchMesh>(rejectedVtable[0x70 / sizeof(FARPROC)])(
                 rejected, kind == 6u ? 0u : 1u, 1u, 1u);
             const HRESULT rejectedHr = close(rejected);
             const ULONG rejectedRefs = release(rejected);
-            extraSlotsPassed = (kind == 6u ? SUCCEEDED(rejectedHr) : FAILED(rejectedHr)) && rejectedRefs == 0;
+            extraSlotsPassed = extraSlotsPassed &&
+                (kind == 6u ? SUCCEEDED(rejectedHr) : FAILED(rejectedHr)) && rejectedRefs == 0;
             if (!extraSlotsPassed) {
                 std::fprintf(stderr, "FAIL: workload case %u Close=0x%08lX refs=%lu\n",
                              kind, static_cast<DWORD>(rejectedHr), rejectedRefs);

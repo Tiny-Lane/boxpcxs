@@ -2360,22 +2360,44 @@ void STDMETHODCALLTYPE VTableExecuteBundle(ScarlettCommandList* self, ID3D12Grap
     self->desktop->ExecuteBundle(bundle);
 }
 
-// Known GDKX 261000 void slots must fail the recording, not return an
-// HRESULT through an unrelated function signature. UINT represents the
-// SDK's fixed-underlying-type UINT flags at this binary boundary.
-template<UINT Slot, class... Args>
-void STDMETHODCALLTYPE RejectScarlettRecordingSlot(ScarlettCommandList* self, Args...)
+// All unsupported GDKX recording entries preserve their verified x64
+// argument and result classes. Void and non-HRESULT methods propagate
+// failure through the recording status read by Close/submit.
+template<UINT Slot, class Result, class... Args>
+Result STDMETHODCALLTYPE RejectScarlettRecordingSlot(ScarlettCommandList* self, Args...)
 {
     if (self) {
         self->RecordFailure("UnsupportedGdkxRecording", Slot, _ReturnAddress(), E_NOTIMPL);
     }
+    if constexpr (std::is_same_v<Result, HRESULT>) {
+        return E_NOTIMPL;
+    } else if constexpr (!std::is_void_v<Result>) {
+        return Result{};
+    }
+}
+
+template<UINT Slot>
+void STDMETHODCALLTYPE RejectDeprecatedRecordingSlot()
+{
+    // These two deprecated SDK entries have no self parameter.
+    pc_compat::Trace("[pc_compat] Unsupported deprecated GDKX list slot=0x%X", Slot);
+}
+
+UINT64 STDMETHODCALLTYPE VTableLegacyResourceBarrierX(
+    ScarlettCommandList* self, UINT count, const D3D12_RESOURCE_BARRIER* barriers)
+{
+    if (self) ScarlettCommandList::ResourceBarrierX(self, count, barriers);
+    // The translated legacy path records desktop synchronization itself.
+    // No deferred Xbox cache-action flags remain for the caller to execute.
+    // Recording errors are preserved in recordingStatus, not an action mask.
+    return 0;
 }
 
 auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bool standardView = false)
 {
-    // Cover through 0x600 so Scarlett ID3D12GraphicsCommandList7..10 / console extension slots
-    // (such as Enhanced Barriers at +0x490) never index past the vtable into adjacent static tables.
-    std::array<FARPROC, 0x600 / sizeof(FARPROC) + 1> table{};
+    // GDKX 261000 ends at GraphicsCommandList8 (0x4A8).
+    // Preserve all four wrapper views, but do not invent extension slots.
+    std::array<FARPROC, 0x4A8 / sizeof(FARPROC) + 1> table{};
     table[0] = std::bit_cast<FARPROC>(&ScarlettCommandList::QueryInterface);
     table[1] = std::bit_cast<FARPROC>(&ScarlettCommandList::AddRef);
     table[2] = std::bit_cast<FARPROC>(&ScarlettCommandList::Release);
@@ -2394,7 +2416,7 @@ auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bo
     table[0x80 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::CopyTextureRegionX);
     table[0x88 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::CopyResourceX);
     table[0x98 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::ResolveSubresourceX);
-    table[0xD0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::ResourceBarrierX);
+    table[0xD0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableLegacyResourceBarrierX);
     table[0x2A8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::CopyTextureRegionFlagsX);
     table[0x2B0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::CopyResourceFlagsX);
     if (computeBinding) {
@@ -2458,12 +2480,6 @@ auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bo
     table[0x3F0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::SetShadingRateX);
     table[0x320 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableDispatchMeshX);
     table[0x408 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableDispatchMesh);
-    table[0x228 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(
-        &RejectScarlettRecordingSlot<0x228, UINT, D3D12_GPU_VIRTUAL_ADDRESS, SIZE_T>);
-    table[0x448 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(
-        &RejectScarlettRecordingSlot<0x448, D3D12_GPU_VIRTUAL_ADDRESS, UINT, UINT, UINT, UINT>);
-    table[0x450 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(
-        &RejectScarlettRecordingSlot<0x450, D3D12_GPU_VIRTUAL_ADDRESS, UINT64, UINT, UINT, UINT>);
     table[0x418 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTablePipelineSyncX<0x418>);
     table[0x420 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTablePipelineSyncX<0x420>);
     table[0x458 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableResetX);
@@ -2507,7 +2523,21 @@ auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bo
         table[0x190 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetRenderTargetsX);
         forward.operator()<0x1E8, &List::ExecuteIndirect, draw>();
     }
-    FillNullVtableSlots<ScarlettCommandList>(table);
+    // Conditional slots receive a typed rejection only in views that do not
+    // implement them. The same manifest is checked against real SDK types.
+#define SCARLETT_LIST_FALLBACK(Slot, SdkTable, Name, ...) \
+    if (!table[Slot / sizeof(FARPROC)]) table[Slot / sizeof(FARPROC)] = \
+        std::bit_cast<FARPROC>(&RejectScarlettRecordingSlot<Slot, __VA_ARGS__>);
+#define SCARLETT_LIST_DEPRECATED(Slot, SdkTable, Name) \
+    if (!table[Slot / sizeof(FARPROC)]) table[Slot / sizeof(FARPROC)] = \
+        std::bit_cast<FARPROC>(&RejectDeprecatedRecordingSlot<Slot>);
+#include "../scarlett_list_fallback_slots.inl"
+#undef SCARLETT_LIST_DEPRECATED
+#undef SCARLETT_LIST_FALLBACK
+    // A missing manifest entry is a programming error, not an ABI fallback.
+    for (const auto entry : table) {
+        if (!entry) std::terminate();
+    }
     return table;
 }
 

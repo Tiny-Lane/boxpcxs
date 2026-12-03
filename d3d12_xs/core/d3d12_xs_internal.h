@@ -1529,17 +1529,7 @@ struct ScarlettCommandList {
     static void STDMETHODCALLTYPE BarrierX(
         ScarlettCommandList* self, UINT32 numBarrierGroups, const void* barrierGroups);
 
-    template<UINT Slot>
-    static HRESULT STDMETHODCALLTYPE UnimplementedSlot(
-        void* list, UINT_PTR arg1, UINT_PTR arg2, UINT_PTR arg3, UINT_PTR arg4)
-    {
-        const auto self = static_cast<ScarlettCommandList*>(list);
-        if (self && SUCCEEDED(self->recordingStatus)) {
-            self->recordingStatus = E_NOTIMPL;
-        }
-        TraceUnimplementedVtableSlot("CommandList", Slot, list, _ReturnAddress(), arg1, arg2, arg3, arg4);
-        return E_NOTIMPL;
-    }
+
 };
 
 static_assert(std::is_standard_layout_v<ScarlettCommandList>);
