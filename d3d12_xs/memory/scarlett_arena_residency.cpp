@@ -576,6 +576,8 @@ bool ScarlettTranslatedPageDirectory::Impl::MapPageWithLock(
                 capture->identityUs += QpcDeltaUs(idStart2, QpcNow());
 
                 if (readOk && capture->postIdentity.kind >= 0 &&
+                    capture->preIdentity.kind == capture->postIdentity.kind &&
+                    capture->preIdentity.aliasVa == capture->postIdentity.aliasVa &&
                     capture->preIdentity.pfn == capture->postIdentity.pfn) {
                     capture->valid = true;
                 } else if (capture->preArm.armed) {
@@ -619,18 +621,6 @@ bool ScarlettTranslatedPageDirectory::Impl::MapPageWithLock(
     }
 
     Arena& arena = arenas[slot.arenaIndex];
-    // Reserve the full address range once; commit only a validated live slot.
-    // No mirror access is permitted before this commit succeeds.
-    uint8_t* const mirrorPage = arena.cpuMirror + slot.offsetInArena;
-    if (!::VirtualAlloc(mirrorPage, kPageBytes, MEM_COMMIT, PAGE_READWRITE)) {
-        if (capture->preArm.armed) {
-            readOnlyPageGuard.DisarmRange(capture->preArm.primaryPage, kPageBytes);
-        }
-        return false;
-    }
-    arena.mirrorCommittedBytes += kPageBytes;
-    std::memcpy(mirrorPage, capture->bytes.data(), kPageBytes);
-
     HeldArenaPage held{};
     held.physicalPfn = capture->preIdentity.pfn;
     held.identityKind = static_cast<int8_t>(capture->postIdentity.kind);
@@ -668,7 +658,29 @@ bool ScarlettTranslatedPageDirectory::Impl::MapPageWithLock(
     held.dirtyIndex = dirtyArenaPages.size();
     held.sampleCommitSeq = 1ull;
 
-    auto inserted = heldArenaPages.emplace(pageIndex, std::move(held)).first;
+    // Allocate the map node before committing backing: an allocation failure
+    // must not leave a committed but free slot or inflate the byte counter.
+    decltype(heldArenaPages)::iterator inserted;
+    try {
+        inserted = heldArenaPages.emplace(pageIndex, std::move(held)).first;
+    } catch (const std::bad_alloc&) {
+        if (capture->preArm.armed) {
+            readOnlyPageGuard.DisarmRange(capture->preArm.primaryPage, kPageBytes);
+        }
+        return false;
+    }
+    // The provisional node is invisible outside the directory lock. Publish
+    // it only after the exact slot's mirror backing has been committed.
+    uint8_t* const mirrorPage = arena.cpuMirror + slot.offsetInArena;
+    if (!::VirtualAlloc(mirrorPage, kPageBytes, MEM_COMMIT, PAGE_READWRITE)) {
+        heldArenaPages.erase(inserted);
+        if (capture->preArm.armed) {
+            readOnlyPageGuard.DisarmRange(capture->preArm.primaryPage, kPageBytes);
+        }
+        return false;
+    }
+    arena.mirrorCommittedBytes += kPageBytes;
+    std::memcpy(mirrorPage, capture->bytes.data(), kPageBytes);
     ++arenaInitialSnapshotPages;
     arenaPageOrder.push_back(pageIndex);
     dirtyArenaPages.push_back(pageIndex);
@@ -1014,6 +1026,7 @@ void ScarlettTranslatedPageDirectory::Impl::SamplePageOutsideLock(
     out.identityUs += QpcDeltaUs(verifyIdStart, QpcNow());
     if (out.postIdentity.kind < 0 ||
         out.postIdentity.kind != out.preIdentity.kind ||
+        out.postIdentity.aliasVa != out.preIdentity.aliasVa ||
         out.postIdentity.pfn != out.preIdentity.pfn) {
         out.postIdentityMismatch = true;
         out.allRead = false;
