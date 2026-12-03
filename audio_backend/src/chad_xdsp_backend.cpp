@@ -452,7 +452,8 @@ AudioStatus ChadXdspBackend::Activate(
     const XDspActivateConfig* config,
     XDspStreamStatus**        outStatusBlock,
     XDspStreamId&             outStreamId,
-    const VoiceParams&        busVoiceParams)
+    const VoiceParams&        busVoiceParams,
+    bool                      enableEnvelope)
 {
     outStreamId = kInvalidXDspStreamId;
     if (outStatusBlock) {
@@ -511,7 +512,7 @@ AudioStatus ChadXdspBackend::Activate(
                 c = dsp::Sanitize(c);
             }
         }
-        if (slot->irCoeffs.size() > std::max<size_t>(2048u, size_t{slot->blockSamples} * 4u)) {
+        if (slot->irCoeffs.size() > (enableEnvelope ? size_t{slot->blockSamples} : std::max<size_t>(2048u, size_t{slot->blockSamples} * 4u)) && slot->blockSamples >= 2u) {
             const size_t block = slot->blockSamples;
             if ((block & (block - 1u)) != 0u || block < 2u) return AudioStatus::InvalidArg;
             const uint32_t n = slot->blockSamples * 2u;
@@ -522,9 +523,12 @@ AudioStatus ChadXdspBackend::Activate(
             const auto& plan = *slot->fftPlan;
             slot->partitionIrRe.resize(bins);
             slot->partitionIrIm.resize(bins);
-            slot->partitionHistoryRe.resize(bins * slot->channels);
-            slot->partitionHistoryIm.resize(bins * slot->channels);
-            slot->partitionHistoryActive.resize(parts * slot->channels);
+            slot->partitionHistoryCount = parts + (enableEnvelope ? 1u : 0u);
+            const size_t historyBins = slot->partitionHistoryCount * n * slot->channels;
+            slot->partitionHistoryRe.resize(historyBins);
+            slot->partitionHistoryIm.resize(historyBins);
+            slot->partitionHistoryActive.resize(slot->partitionHistoryCount * slot->channels);
+            if (enableEnvelope) slot->partitionGains.assign(parts, 1.0f);
             slot->fftBufRe.resize(n);
             slot->fftBufIm.resize(n);
             slot->overlapTail.resize(block * slot->channels);
@@ -652,7 +656,8 @@ void ChadXdspBackend::ProcessStreamAudio(
     bool         planarLayout,
     bool&        outUsedConvolution,
     bool&        outHasNonZero,
-    bool&        outFastSkipped) noexcept
+    bool&        outFastSkipped,
+    const float* envelope) noexcept
 {
     (void)p1; // Scarlett callers broadcast 1.0f to both param0 and param1 (pure-wet convolution bus, NOT dry gain).
     outUsedConvolution = false;
@@ -704,13 +709,19 @@ void ChadXdspBackend::ProcessStreamAudio(
 
     if (slot.partitionCount != 0u) {
         outUsedConvolution = true;
-        const size_t parts = slot.partitionCount;
+        const size_t historyCount = slot.partitionHistoryCount;
         const uint32_t n = frames * 2u;
         const auto& plan = *slot.fftPlan;
         const size_t head = slot.partitionHead;
+        bool gainChanged = false;
+        for (size_t p = 0; p < slot.partitionGains.size(); ++p) {
+            const float gain = envelope ? envelope[p] : 1.0f;
+            gainChanged |= gain != slot.partitionGains[p];
+            slot.partitionGains[p] = gain;
+        }
         bool anyTransform = false;
         for (uint32_t c = 0; c < ch; ++c) {
-            const size_t historyBase = size_t{c} * parts;
+            const size_t historyBase = size_t{c} * historyCount;
             const size_t index = historyBase + head;
             float* xr = slot.partitionHistoryRe.data() + index * n;
             float* xi = slot.partitionHistoryIm.data() + index * n;
@@ -728,29 +739,42 @@ void ChadXdspBackend::ProcessStreamAudio(
             }
             float* yr = slot.fftBufRe.data();
             float* yi = slot.fftBufIm.data();
-            std::fill_n(yr, n, 0.0f);
-            std::fill_n(yi, n, 0.0f);
-            bool hasSpectrum = false;
-            for (size_t p : slot.nonzeroPartitions) {
-                const size_t hist = historyBase + (head + parts - p) % parts;
-                if (!slot.partitionHistoryActive[hist]) continue;
-                hasSpectrum = true;
-                const float* ar = slot.partitionHistoryRe.data() + hist * n;
-                const float* ai = slot.partitionHistoryIm.data() + hist * n;
-                const float* br = slot.partitionIrRe.data() + p * n;
-                const float* bi = slot.partitionIrIm.data() + p * n;
-                for (uint32_t k = 0; k < n; k += 4u) {
-                    const __m128 a = _mm_loadu_ps(ar+k), b = _mm_loadu_ps(ai+k);
-                    const __m128 r = _mm_loadu_ps(br+k), i = _mm_loadu_ps(bi+k);
-                    _mm_storeu_ps(yr+k, _mm_add_ps(_mm_loadu_ps(yr+k), _mm_sub_ps(_mm_mul_ps(a,r), _mm_mul_ps(b,i))));
-                    _mm_storeu_ps(yi+k, _mm_add_ps(_mm_loadu_ps(yi+k), _mm_add_ps(_mm_mul_ps(a,i), _mm_mul_ps(b,r))));
+            auto convolve = [&](size_t at) {
+                std::fill_n(yr, n, 0.0f);
+                std::fill_n(yi, n, 0.0f);
+                bool hasSpectrum = false;
+                for (size_t p : slot.nonzeroPartitions) {
+                    const size_t hist = historyBase + (at + historyCount - p) % historyCount;
+                    const float gain = envelope ? envelope[p] : 1.0f;
+                    if (!slot.partitionHistoryActive[hist] || gain == 0.0f) continue;
+                    hasSpectrum = true;
+                    const float* ar = slot.partitionHistoryRe.data() + hist * n;
+                    const float* ai = slot.partitionHistoryIm.data() + hist * n;
+                    const float* br = slot.partitionIrRe.data() + p * n;
+                    const float* bi = slot.partitionIrIm.data() + p * n;
+                    const __m128 g = _mm_set1_ps(gain);
+                    for (uint32_t k = 0; k < n; k += 4u) {
+                        const __m128 a = _mm_loadu_ps(ar+k), b = _mm_loadu_ps(ai+k);
+                        __m128 r = _mm_loadu_ps(br+k), i = _mm_loadu_ps(bi+k);
+                        if (gain != 1.0f) { r = _mm_mul_ps(r,g); i = _mm_mul_ps(i,g); }
+                        _mm_storeu_ps(yr+k, _mm_add_ps(_mm_loadu_ps(yr+k), _mm_sub_ps(_mm_mul_ps(a,r), _mm_mul_ps(b,i))));
+                        _mm_storeu_ps(yi+k, _mm_add_ps(_mm_loadu_ps(yi+k), _mm_add_ps(_mm_mul_ps(a,i), _mm_mul_ps(b,r))));
+                    }
                 }
-            }
-            if (hasSpectrum) {
-                Radix2FftUnscaled(yr, yi, n, plan.bitRev.data(), plan.invRe.data(), plan.invIm.data(), true);
-                anyTransform = true;
-            }
+                if (hasSpectrum) {
+                    Radix2FftUnscaled(yr, yi, n, plan.bitRev.data(), plan.invRe.data(), plan.invIm.data(), true);
+                    anyTransform = true;
+                }
+            };
             float* tail = slot.overlapTail.data() + size_t{c} * frames;
+            // Keep one extra input spectrum when envelopes are supported.
+            // Only a gain change requires recomputing the previous block's
+            // overlap tail. Unchanged gains retain the normal fast path.
+            if (gainChanged) {
+                convolve((head + historyCount - 1u) % historyCount);
+                std::copy_n(yr + frames, frames, tail);
+            }
+            convolve(head);
             for (uint32_t i = 0; i < frames; ++i) {
                 const float y = dsp::FlushDenormal((tail[i] + yr[i]) * p0);
                 outF[planarLayout ? size_t{c} * frames + i : size_t{i} * ch + c] = y;
@@ -759,7 +783,7 @@ void ChadXdspBackend::ProcessStreamAudio(
             }
             anyTransform |= nonzero;
         }
-        slot.partitionHead = (head + 1u) % parts;
+        slot.partitionHead = (head + 1u) % historyCount;
         outFastSkipped = !anyTransform;
         return;
     }
@@ -1079,7 +1103,8 @@ AudioStatus ChadXdspBackend::SubmitSingleStreamFast(
     uint32_t     frames,
     bool*        outHasNonZero,
     bool*        outFastSkipped,
-    bool         planarLayout) noexcept
+    bool         planarLayout,
+    const float* envelope) noexcept
 {
     StreamSlot* slot = singleStreamFast_.get();
     if (!slot || !connected_ || !slot->active || slot->id != streamId || !outputBuffer) {
@@ -1091,7 +1116,12 @@ AudioStatus ChadXdspBackend::SubmitSingleStreamFast(
     bool usedConv = false;
     bool hasNonZero = false;
     bool fastSkipped = false;
-    ProcessStreamAudio(*slot, inputBuffer, outputBuffer, frames, p0, p1, planarLayout, usedConv, hasNonZero, fastSkipped);
+    if (envelope && slot->partitionCount && slot->partitionGains.empty()) return AudioStatus::InvalidArg;
+    if (envelope && slot->processType == 1u && slot->partitionCount == 0u &&
+        slot->irCoeffs.size() > frames) return AudioStatus::InvalidArg;
+    const float scale = envelope && slot->processType == 1u && slot->partitionCount == 0u &&
+        !slot->irCoeffs.empty() ? p0 * envelope[0] : p0;
+    ProcessStreamAudio(*slot, inputBuffer, outputBuffer, frames, scale, p1, planarLayout, usedConv, hasNonZero, fastSkipped, envelope);
     if (usedConv) {
         ++convolutionCommands_;
     } else {

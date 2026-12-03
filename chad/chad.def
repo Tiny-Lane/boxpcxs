@@ -1,7 +1,9 @@
 LIBRARY chad
 EXPORTS
-    XDspActivate
-    XDspConnectWithMaximumStreamLimit
-    XDspDeactivate
-    XDspDisconnect
-    XDspSubmitCommand
+    XDspActivate @1
+    XDspConnectWithMaximumStreamLimit @2
+    XDspDeactivate @3
+    XDspDisconnect @4
+    XDspSubmitCommand @5
+    XDspConnect @6
+    XDspSubmitCommandWithEnvelope @7

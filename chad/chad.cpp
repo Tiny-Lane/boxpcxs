@@ -97,12 +97,14 @@ struct SoftwareDsp {
     audio::XDspStreamId rightStreamId = audio::kInvalidXDspStreamId;
     std::vector<float> multiplier;
     std::vector<float> planarScratch;
+    std::vector<float> envelopeGains;
+    size_t envelopeStride = 0u;
     UINT32 blockSamples = 0u;
     UINT32 channels = 1u;
     UINT32 processType = 1u;
     bool planar = false;
 
-    HRESULT Submit(const XDspSubmitCommandDesc& desc, std::size_t bytes, bool& outHasNonZero, bool& outFastSkipped) noexcept
+    HRESULT Submit(const XDspSubmitCommandDesc& desc, std::size_t bytes, bool& outHasNonZero, bool& outFastSkipped, const float* envelope) noexcept
     {
         outHasNonZero = false;
         outFastSkipped = false;
@@ -114,6 +116,12 @@ struct SoftwareDsp {
             if (processType != 2u || !SafeCopyBytes(multiplier.data(), desc.blockBufferMultiplier, bytes)) return E_INVALIDARG;
             for (UINT32 i = 0; i < blockSamples; ++i) input[i] *= multiplier[i];
         }
+        if (envelope && !envelopeGains.empty()) {
+            if (!SafeCopyBytes(envelopeGains.data(), envelope, envelopeGains.size() * sizeof(float)) ||
+                !std::all_of(envelopeGains.begin(), envelopeGains.end(), [](float gain) { return std::isfinite(gain); }))
+                return E_INVALIDARG;
+        }
+        const float* gains = envelope && !envelopeGains.empty() ? envelopeGains.data() : nullptr;
         const float begin = std::isfinite(desc.beginScale) ? desc.beginScale : 0.0f;
         const float end = std::isfinite(desc.endScale) ? desc.endScale : 0.0f;
         const bool ramp = processType == 1u && begin != end;
@@ -128,13 +136,13 @@ struct SoftwareDsp {
         }
         HRESULT hr = BackendResult(backend.SubmitSingleStreamFast(
             streamId, backendScale, backendScale, in, output.data(), blockSamples,
-            &outHasNonZero, &outFastSkipped, planar));
+            &outHasNonZero, &outFastSkipped, planar, gains));
         if (FAILED(hr)) return hr;
         if (rightBackend) {
             bool nz = false, skipped = false;
             hr = BackendResult(rightBackend->SubmitSingleStreamFast(
                 rightStreamId, backendScale, backendScale, in + blockSamples, output.data() + blockSamples,
-                blockSamples, &nz, &skipped, false));
+                blockSamples, &nz, &skipped, false, gains ? gains + envelopeStride : nullptr));
             if (FAILED(hr)) return hr;
             outFastSkipped &= skipped;
             outHasNonZero |= nz;
@@ -266,6 +274,12 @@ HRESULT InitializeSoftwareDsp(XDspStream& stream, const XDspSession& session, co
     dsp->processType = cfg.streamType;
     dsp->planar = cfg.channels == 2u && (cfg.mode & 2u) != 0u;
     if (cfg.streamType == 2u) dsp->multiplier.resize(samples);
+    if (cfg.streamType == 1u && cfg.irSamples) {
+        const size_t taps = validLegacyFftIr || validScarlettFftIr ? cfg.irSamples / 2u : cfg.irSamples;
+        const size_t partitions = (taps + cfg.blockSize - 1u) / cfg.blockSize;
+        dsp->envelopeStride = (partitions + 3u) & ~size_t{3u};
+        dsp->envelopeGains.resize(dsp->envelopeStride * (stereoIr ? 2u : 1u));
+    }
     if (stereoIr && !dsp->planar) dsp->planarScratch.resize(samples);
     // The adapter enforces the session's public stream limit and memory bounds.
     const HRESULT connect = BackendResult(dsp->backend.Connect(nullptr, 0u, 1u, XDSP_COMMAND_RING_CAPACITY, 0u));
@@ -275,7 +289,7 @@ HRESULT InitializeSoftwareDsp(XDspStream& stream, const XDspSession& session, co
     const audio::XDspActivateConfig config{
         cfg.streamType, stereoIr ? 8u : cfg.mode, cfg.blockSize, stereoIr ? 1u : cfg.channels, cfg.irSamples, ir.empty() ? nullptr : ir.data()
     };
-    const HRESULT activate = BackendResult(dsp->backend.Activate(&config, nullptr, dsp->streamId));
+    const HRESULT activate = BackendResult(dsp->backend.Activate(&config, nullptr, dsp->streamId, audio::VoiceParams{}, true));
     if (FAILED(activate)) return activate;
     if (stereoIr) {
         dsp->rightBackend = std::make_unique<audio::ChadXdspBackend>();
@@ -283,7 +297,7 @@ HRESULT InitializeSoftwareDsp(XDspStream& stream, const XDspSession& session, co
         if (FAILED(hr)) return hr;
         auto right = config;
         right.irDataPtr = ir.data() + cfg.irSamples;
-        hr = BackendResult(dsp->rightBackend->Activate(&right, nullptr, dsp->rightStreamId));
+        hr = BackendResult(dsp->rightBackend->Activate(&right, nullptr, dsp->rightStreamId, audio::VoiceParams{}, true));
         if (FAILED(hr)) return hr;
     }
     stream.dsp = std::move(dsp);
@@ -716,9 +730,10 @@ HRESULT WINAPI XDspDeactivate(HANDLE streamHandle)
     }
 }
 
-HRESULT WINAPI XDspSubmitCommand(
+HRESULT WINAPI XDspSubmitCommandWithEnvelope(
     HANDLE                       streamHandle,
     const XDspSubmitCommandDesc* commandDesc,
+    const float*                 envelope,
     UINT32*                      outCommandId)
 {
     pc_compat::audio_rt::BoostAudioThreadPriorityOnce();
@@ -775,7 +790,15 @@ HRESULT WINAPI XDspSubmitCommand(
                     return E_INVALIDARG;
                 }
                 bool hasNonZero = false;
-                const HRESULT result = stream->dsp->Submit(desc, blockBytes, hasNonZero, fastSkipped);
+                if (envelope && stream->processType == 1u && !stream->dsp->envelopeGains.empty()) {
+                    const size_t bytes = stream->dsp->envelopeGains.size() * sizeof(float);
+                    const auto base = reinterpret_cast<uintptr_t>(session->memoryBuffer);
+                    const auto ptr = reinterpret_cast<uintptr_t>(envelope);
+                    if (!base || (ptr & 15u) || ptr < base || ptr - base > session->memoryBufferBytes ||
+                        bytes > session->memoryBufferBytes - (ptr - base)) return E_INVALIDARG;
+                }
+                const HRESULT result = stream->dsp->Submit(desc, blockBytes, hasNonZero, fastSkipped,
+                    stream->processType == 1u ? envelope : nullptr);
                 if (FAILED(result)) {
                     return result;
                 }
@@ -847,6 +870,20 @@ HRESULT WINAPI XDspSubmitCommand(
     } catch (...) {
         return E_UNEXPECTED;
     }
+}
+
+HRESULT WINAPI XDspSubmitCommand(HANDLE streamHandle, const XDspSubmitCommandDesc* commandDesc,
+                                UINT32* outCommandId)
+{
+    return XDspSubmitCommandWithEnvelope(streamHandle, commandDesc, nullptr, outCommandId);
+}
+
+HRESULT WINAPI XDspConnect(float* baseBuffer, UINT32 baseBufferLength,
+                          UINT32 aggregateImpulseResponseInSeconds, HANDLE* outSessionHandle)
+{
+    // The no-limit SDK entry point uses the software backend's supported maximum.
+    return XDspConnectWithMaximumStreamLimit(baseBuffer, baseBufferLength,
+        aggregateImpulseResponseInSeconds, XDSP_MAX_STREAM_LIMIT, 2u, outSessionHandle);
 }
 
 } // extern "C"

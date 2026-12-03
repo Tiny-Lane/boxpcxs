@@ -27,6 +27,8 @@ struct ChadApi {
     PFN_XDspActivate                      activate   = nullptr;
     PFN_XDspDeactivate                    deactivate = nullptr;
     PFN_XDspSubmitCommand                 submit     = nullptr;
+    decltype(&XDspConnect) connectDefault = nullptr;
+    decltype(&XDspSubmitCommandWithEnvelope) envelope = nullptr;
 };
 
 template <typename Fn>
@@ -48,13 +50,16 @@ bool ResolveExports(HMODULE mod, ChadApi& api)
     CHECK(LoadExport(mod, "XDspActivate", api.activate));
     CHECK(LoadExport(mod, "XDspDeactivate", api.deactivate));
     CHECK(LoadExport(mod, "XDspSubmitCommand", api.submit));
+    CHECK(LoadExport(mod, "XDspConnect", api.connectDefault));
+    CHECK(LoadExport(mod, "XDspSubmitCommandWithEnvelope", api.envelope));
     const char* names[] = {
-        "XDspActivate", "XDspConnectWithMaximumStreamLimit", "XDspDeactivate", "XDspDisconnect", "XDspSubmitCommand"
+        "XDspActivate", "XDspConnectWithMaximumStreamLimit", "XDspDeactivate", "XDspDisconnect", "XDspSubmitCommand",
+        "XDspConnect", "XDspSubmitCommandWithEnvelope"
     };
     for (WORD ordinal = 1; ordinal <= std::size(names); ++ordinal) {
         CHECK(GetProcAddress(mod, MAKEINTRESOURCEA(ordinal)) == GetProcAddress(mod, names[ordinal - 1u]));
     }
-    std::puts("PASS: resolved all 5 chad.dll exports by name and checked ordinals");
+    std::puts("PASS: resolved all 7 chad.dll exports by name and checked ordinals");
     return true;
 }
 
@@ -775,6 +780,46 @@ bool TestPlanarStereoAndScarlettFftIrModes(const ChadApi& api)
     return true;
 }
 
+bool TestEnvelope(const ChadApi& api)
+{
+    constexpr UINT32 block = 512u;
+    std::vector<float> mem(16384u, 0.0f);
+    HANDLE session = nullptr;
+    CHECK(api.connectDefault(mem.data(), static_cast<UINT32>(mem.size() * sizeof(float)), 2u, &session) == S_OK);
+    std::vector<float> ir(block * 2u, 0.0f);
+    ir[0] = 1.0f;
+    ir[1] = 0.25f;
+    ir[block] = 0.5f;
+    ir[block + 1u] = 0.125f;
+    XDspActivateConfig cfg{1u, 0u, block, 1u, static_cast<UINT32>(ir.size()), ir.data()};
+    XDspStreamStatus* status = nullptr;
+    HANDLE stream = nullptr;
+    CHECK(api.activate(session, &cfg, &status, &stream) == S_OK);
+    float* input = mem.data();
+    float* output = input + block;
+    float* gains = output + block;
+    gains[0] = 2.0f;
+    gains[1] = 3.0f;
+    input[block-1u] = 1.0f;
+    XDspSubmitCommandDesc desc{1.0f, 1.0f, input, output, nullptr};
+    UINT32 seq = 0;
+    CHECK(api.envelope(stream, &desc, gains + 1, &seq) == E_INVALIDARG);
+    CHECK(api.envelope(stream, &desc, gains, &seq) == S_OK && seq == 1u);
+    CHECK(std::fabs(output[block-1u] - 2.0f) < 1e-5f);
+    std::fill_n(input, block, 0.0f);
+    gains[0] = 4.0f;
+    gains[1] = 6.0f;
+    CHECK(api.envelope(stream, &desc, gains, &seq) == S_OK && seq == 2u);
+    CHECK(std::fabs(output[0] - 1.0f) < 1e-5f);
+    CHECK(std::fabs(output[block-1u] - 3.0f) < 1e-5f);
+    CHECK(api.submit(stream, &desc, &seq) == S_OK && seq == 3u);
+    CHECK(std::fabs(output[0] - 0.125f) < 1e-5f);
+    CHECK(api.deactivate(stream) == S_OK);
+    CHECK(api.disconnect(session) == S_OK);
+    std::puts("PASS: XDspConnect and per-partition envelope, changing gains, cross-block history and envelope removal");
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -810,7 +855,7 @@ int main()
         TestFftAndScaleRamp(api) &&
         TestLongMode0IrFullConvolution(api) &&
         TestCrossDllSharedHostAndMultiBlockFft(api) &&
-        TestPlanarStereoAndScarlettFftIrModes(api);
+        TestPlanarStereoAndScarlettFftIrModes(api) && TestEnvelope(api);
 
     FreeLibrary(chadModule);
 

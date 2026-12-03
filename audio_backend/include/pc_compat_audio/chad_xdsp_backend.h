@@ -61,7 +61,8 @@ public:
         const XDspActivateConfig* config,
         XDspStreamStatus**        outStatusBlock,
         XDspStreamId&             outStreamId,
-        const VoiceParams&        busVoiceParams = VoiceParams{1.0f, 0.0f, 1.0f, false, MixBusId::Xdsp, ResampleQuality::Hermite4});
+        const VoiceParams&        busVoiceParams = VoiceParams{1.0f, 0.0f, 1.0f, false, MixBusId::Xdsp, ResampleQuality::Hermite4},
+        bool enableEnvelope = false);
 
     AudioStatus SubmitCommand(
         XDspStreamId                 streamId,
@@ -81,7 +82,8 @@ public:
         uint32_t     frames,
         bool*        outHasNonZero = nullptr,
         bool*        outFastSkipped = nullptr,
-        bool         planarLayout = false) noexcept;
+        bool         planarLayout = false,
+        const float* envelope = nullptr) noexcept;
 
     AudioStatus Deactivate(XDspStreamId streamId);
 
@@ -127,6 +129,8 @@ private:
         // complex bins; all per-submit scratch and delay-line storage is preallocated.
         size_t partitionCount = 0u;
         size_t partitionHead = 0u;
+        size_t partitionHistoryCount = 0u;
+        std::vector<float> partitionGains;
         std::vector<float> partitionIrRe, partitionIrIm;
         std::vector<float> partitionHistoryRe, partitionHistoryIm;
         std::vector<uint8_t> partitionHistoryActive;
@@ -146,7 +150,8 @@ private:
         bool         planarLayout,
         bool&        outUsedConvolution,
         bool&        outHasNonZero,
-        bool&        outFastSkipped) noexcept;
+        bool&        outFastSkipped,
+        const float* envelope = nullptr) noexcept;
 
     mutable std::mutex mutex_;
     std::shared_ptr<StreamSlot> singleStreamFast_;

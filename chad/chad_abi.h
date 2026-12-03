@@ -107,6 +107,11 @@ typedef HRESULT (WINAPI* PFN_XDspSubmitCommand)(
     const XDspSubmitCommandDesc* commandDesc,
     UINT32*                      outCommandId);
 
+HRESULT WINAPI XDspConnect(float* baseBuffer, UINT32 baseBufferLength,
+                          UINT32 aggregateImpulseResponseInSeconds, HANDLE* outSessionHandle);
+HRESULT WINAPI XDspSubmitCommandWithEnvelope(HANDLE streamHandle,
+    const XDspSubmitCommandDesc* commandDesc, const float* envelope, UINT32* outCommandId);
+
 HRESULT WINAPI XDspConnectWithMaximumStreamLimit(
     void*   baseBuffer,
     UINT32  baseBufferLength,
