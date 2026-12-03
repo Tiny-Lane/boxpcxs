@@ -1249,7 +1249,6 @@ public:
         std::array<Range, 2> gpuRanges_{};
         std::shared_ptr<DynamicTablePool> dynamicPool_;
         ComPtr<ID3D12DescriptorHeap> nullHeap_;
-        UINT nullHeapCount_ = 0u;
         D3D12_CPU_DESCRIPTOR_HANDLE nullDescriptor_{};
         ComPtr<ID3D12DescriptorHeap> nullRawHeap_;
         UINT nullRawHeapCount_ = 0u;

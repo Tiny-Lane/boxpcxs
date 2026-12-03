@@ -34,7 +34,6 @@ FastPlaceholderPoolSlot g_fastPools[kMaxFastPlaceholderPools]{};
 std::unique_ptr<std::atomic<uint64_t>[]> g_fastPoolOwnedBuffers[kMaxFastPlaceholderPools]{};
 std::vector<std::unique_ptr<std::atomic<uint64_t>[]>> g_retiredFastPoolBuffers;
 std::atomic<size_t> g_nonFastPlaceholderPoolCount{0};
-std::atomic<uint32_t> g_fastPoolCount{0u};
 std::atomic<uint32_t> g_fastPoolActiveMask{0u};
 std::atomic<uintptr_t> g_fastPoolMinBase{(std::numeric_limits<uintptr_t>::max)()};
 std::atomic<uintptr_t> g_fastPoolMaxEnd{0u};
@@ -91,14 +90,12 @@ void RecomputeFastPoolBoundsLocked() noexcept {
     }
     if (count == 0u) {
         g_fastPoolActiveMask.store(0u, std::memory_order_release);
-        g_fastPoolCount.store(0u, std::memory_order_release);
         g_fastPoolMinBase.store((std::numeric_limits<uintptr_t>::max)(), std::memory_order_release);
         g_fastPoolMaxEnd.store(0u, std::memory_order_release);
     } else {
         g_fastPoolMinBase.store(minBase, std::memory_order_release);
         g_fastPoolMaxEnd.store(maxEnd, std::memory_order_release);
         g_fastPoolActiveMask.store(activeMask, std::memory_order_release);
-        g_fastPoolCount.store(count, std::memory_order_release);
     }
 }
 

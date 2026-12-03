@@ -703,7 +703,6 @@ struct Page64kHashes {
 };
 void ComputePage64kHashes(const std::byte* pageData, size_t pageLen, Page64kHashes& out) noexcept;
 UINT64 HashZeroPiece16k(size_t bytes) noexcept;
-UINT64 HashZeroPage64k(size_t pageLen) noexcept;
 bool HashAndProbeTitleUmaPage(
     UINT64 titleVa,
     std::byte* scratchBuf,

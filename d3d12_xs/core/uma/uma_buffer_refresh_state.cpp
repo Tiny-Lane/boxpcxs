@@ -1110,30 +1110,6 @@ UINT64 HashZeroPiece16k(size_t bytes) noexcept
     return CombineHashWords(subs, subCount, clamped);
 }
 
-UINT64 HashZeroPage64k(size_t pageLen) noexcept
-{
-    static const UINT64 s_fullZeroPageHash = []() noexcept -> UINT64 {
-        const UINT64 p = HashZeroPiece16k(static_cast<size_t>(kPiece16kBytes));
-        const UINT64 pieces[4] = {p, p, p, p};
-        return CombineHashWords(pieces, 4u, static_cast<size_t>(kTitlePageBytes));
-    }();
-    const size_t clamped = (std::min)(pageLen, static_cast<size_t>(kTitlePageBytes));
-    if (clamped == static_cast<size_t>(kTitlePageBytes)) {
-        return s_fullZeroPageHash;
-    }
-    if (clamped == 0u) {
-        return CombineHashWords(nullptr, 0u, 0u);
-    }
-    const size_t pieceCount = (clamped + static_cast<size_t>(kPiece16kBytes - 1ull)) >> 14u;
-    UINT64 pieces[4]{};
-    for (size_t q = 0u; q < pieceCount && q < 4u; ++q) {
-        const size_t pieceOff = q << 14u;
-        const size_t pieceLen = (std::min)(static_cast<size_t>(kPiece16kBytes), clamped - pieceOff);
-        pieces[q] = HashZeroPiece16k(pieceLen);
-    }
-    return CombineHashWords(pieces, pieceCount, clamped);
-}
-
 // Zero-copy in-place hash when [titleVa, titleVa + bytes) stays inside one 64 KiB title page;
 // falls back to ReadTitleUmaRange + HashAndProbePage when crossing a 64 KiB alias boundary.
 bool HashAndProbeTitleUmaPage(
