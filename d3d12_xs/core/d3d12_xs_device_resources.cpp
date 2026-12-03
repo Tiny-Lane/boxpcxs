@@ -265,13 +265,6 @@ HRESULT MaterializeLazyUmaResource(
     placeReq.gpuWrite = isRtOrDs || explicitTitleUav;
     placeReq.isLongLivedPool = isBuffer && estBytes >= 256ull * 1024ull;
     placeReq.xmem = ctx->xmemMetadata;
-    if (budget) {
-        const auto dynBudget = budget->ComputeDynamicBudgetThresholds(8ull * 1024ull * 1024ull);
-        if (!dynBudget.isUma && dynBudget.hasLocalBudget &&
-            estBytes > dynBudget.availableLocalHeadroomBytes) {
-            placeReq.localVramBudgetExhausted = true;
-        }
-    }
     const auto placement = pc_compat::EvaluateScarlettResourcePlacement(
         ctx->desktopDevice.Get(),
         placeReq,
@@ -3080,13 +3073,6 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
     placeReq.gpuWrite = isRtOrDs || explicitTitleUav;
     placeReq.isLongLivedPool = isBuffer && estBytes >= 256ull * 1024ull;
     placeReq.xmem = xmemMetadata;
-    if (self->vramBudget) {
-        const auto dynBudget = self->vramBudget->ComputeDynamicBudgetThresholds(8ull * 1024ull * 1024ull);
-        if (!dynBudget.isUma && dynBudget.hasLocalBudget &&
-            estBytes > dynBudget.availableLocalHeadroomBytes) {
-            placeReq.localVramBudgetExhausted = true;
-        }
-    }
 
     pc_compat::MemoryArchitecture knownArch{};
     if (self->cachedFeatures.initialized) {

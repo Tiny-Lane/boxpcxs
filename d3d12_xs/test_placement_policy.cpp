@@ -451,6 +451,27 @@ void TestDiscreteGpuOptimalBandwidthStaysInL1() noexcept {
         const auto dec = DecideScarlettResourcePlacement(req, discreteEnv);
         CHECK(dec.preferL1ForGpuOptimalBandwidth);
         CHECK(dec.strategy == ScarlettBackingStrategy::InPlaceZeroCopyL0);
+
+        // Production evaluator derives exhaustion from the *same* headroom as
+        // pressure and placement. Unknown local budget and exact fit must not
+        // be interpreted as an exhausted L1 budget.
+        req.localVramBudgetExhausted = false;
+        GpuUploadHeadroomState headroom{};
+        headroom.hasBudget = true;
+        headroom.localVramUnderPressure = true;
+        headroom.inPlaceAddressSupported = true;
+        CHECK(EvaluateScarlettResourcePlacementFromHeadroom(headroom, req).strategy ==
+              ScarlettBackingStrategy::DefaultL1);
+        headroom.hasLocalBudget = true;
+        headroom.availableLocalHeadroomBytes = req.byteSize;
+        CHECK(EvaluateScarlettResourcePlacementFromHeadroom(headroom, req).strategy ==
+              ScarlettBackingStrategy::DefaultL1);
+        headroom.availableLocalHeadroomBytes--;
+        CHECK(EvaluateScarlettResourcePlacementFromHeadroom(headroom, req).strategy ==
+              ScarlettBackingStrategy::InPlaceZeroCopyL0);
+        headroom.nonLocalUnderPressure = true;
+        CHECK(EvaluateScarlettResourcePlacementFromHeadroom(headroom, req).strategy ==
+              ScarlettBackingStrategy::DefaultL1);
     }
 
     // On UMA, GPU-optimal-bandwidth has no PCIe penalty and may use L0 in-place directly.
