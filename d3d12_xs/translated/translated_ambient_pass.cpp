@@ -281,11 +281,6 @@ cbuffer AmbientParams : register(b0)
 RWStructuredBuffer<float4> g_gridCells : register(u1);
 RWStructuredBuffer<float4> g_probeField : register(u2);
 
-bool IsFiniteFloat(float x)
-{
-    return (asuint(x) & 0x7FFFFFFFu) < 0x7F800000u;
-}
-
 bool IsNonNegFiniteFloat(float x)
 {
     return asuint(x) < 0x7F800000u;

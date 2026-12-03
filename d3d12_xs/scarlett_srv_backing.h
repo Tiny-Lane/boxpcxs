@@ -512,8 +512,7 @@ private:
                                     Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
     HRESULT GetOrCreateFallbackBuffer(Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
     HRESULT CreateZeroVramTagBuffer(UINT64 byteSize,
-                                    Microsoft::WRL::ComPtr<ID3D12Resource>& out,
-                                    bool& outReserved) noexcept;
+                                    Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
     HRESULT EnsureTagBufferLocked() noexcept;
     HRESULT GetOrCreateTagBuffer(Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
     uint32_t GetOrAssignTagBufId(const TagBufKey& key, UINT64 maxSlots,
@@ -611,7 +610,6 @@ private:
     UINT64 cbvRingAccountedL0Bytes_ = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> fallbackBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> tagBuffer_;
-    bool tagBufferReserved_ = false;
     std::unordered_map<TagBufKey, uint32_t, TagBufKeyHash> tagBufIds_;
     std::deque<TagBufKey> tagBufOrder_;
     uint32_t nextTagBufId_ = 1u;
@@ -661,7 +659,6 @@ private:
     std::atomic<UINT64> cbvFailed_{0};
     UINT64 cbvStatsPadAfter_[8]{};
     std::atomic<UINT64> liveUmaTextureBytes_{0};
-    std::atomic<UINT64> liveCommittedUmaTextureBytes_{0};
     std::atomic<UINT64> liveUmaBufferBytes_{0};
     std::atomic<bool> lazyWorldTextures_{false};
 };

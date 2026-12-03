@@ -1,7 +1,6 @@
 #include "d3d12_xs_internal.h"
 #include "../scarlett_command_allocator.h"
 #include "../scarlett_resource_bridge.h"
-#include "../scarlett_srv_decode.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../../common/title_hooks_abi.h"
 #include "../memory/scarlett_memory_domains.h"

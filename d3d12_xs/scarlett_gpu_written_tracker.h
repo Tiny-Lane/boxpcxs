@@ -190,13 +190,6 @@ public:
         return ShardFor(native).writeEpoch.load(std::memory_order_acquire);
     }
 
-    // Monotonic epoch bumped whenever GPU-written range ownership changes
-    // (GPU write, CPU range reclaim, or resource destruction).
-    [[nodiscard]] uint64_t OwnershipEpoch() const noexcept
-    {
-        return ownershipEpoch_.load(std::memory_order_acquire);
-    }
-
     // Monotonic epoch bumped ONLY when previously GPU-written ranges are
     // reclaimed back to CPU ownership (ClearWrittenRange or Forget of a
     // resource with tracked GPU-written ranges). New GPU writes never revoke
@@ -224,7 +217,6 @@ private:
         try {
             auto& entry = GetOrCreateEntryLocked(shard, native);
             entry.writeEpoch = NextWriteEpoch();
-            ownershipEpoch_.fetch_add(1ull, std::memory_order_release);
             if (entry.aliasSource) {
                 aliasWriteEpoch_.fetch_add(1ull, std::memory_order_release);
             }
@@ -295,7 +287,6 @@ public:
                 cleared = SubtractRangeLocked(entry, begin, end);
             }
             if (cleared) {
-                ownershipEpoch_.fetch_add(1ull, std::memory_order_release);
                 cpuReclaimEpoch_.fetch_add(1ull, std::memory_order_release);
                 shard.writeEpoch.fetch_add(1ull, std::memory_order_release);
             }
@@ -547,7 +538,6 @@ public:
             } else {
                 EraseEntryLocked(shard, it);
             }
-            ownershipEpoch_.fetch_add(1ull, std::memory_order_release);
             if (hadWrittenRanges) {
                 cpuReclaimEpoch_.fetch_add(1ull, std::memory_order_release);
             }
@@ -683,7 +673,6 @@ private:
     std::atomic<uint64_t> globalWriteEpoch_{0ull};
     std::atomic<uint64_t> unknownWriteEpoch_{0ull};
     std::atomic<uint64_t> aliasWriteEpoch_{0ull};
-    std::atomic<uint64_t> ownershipEpoch_{0ull};
     std::atomic<uint64_t> cpuReclaimEpoch_{0ull};
 };
 

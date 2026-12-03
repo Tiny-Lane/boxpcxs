@@ -313,7 +313,6 @@ HRESULT ScarlettDescriptorBridge::InitializeViewHeaps(Heap& heap, UINT increment
             }
         }
         heap.nullHeap_ = seed;
-        heap.nullHeapCount_ = seedCount;
         heap.nullDescriptor_ = seed->GetCPUDescriptorHandleForHeapStart();
     }
     const UINT maxCount = (std::max)(heap.LogicalCount(), heap.VisibleCount());

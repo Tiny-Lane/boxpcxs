@@ -1407,18 +1407,6 @@ public:
     {
         return nativeDiagnostics_;
     }
-    [[nodiscard]] HRESULT LastNativeOpenHr() const noexcept { return nativeDiagnostics_.hr; }
-    [[nodiscard]] ScarlettInPlaceHeapFailureReason NativeFailureReason() const noexcept
-    {
-        return nativeDiagnostics_.failureReason;
-    }
-    [[nodiscard]] D3D12_CPU_PAGE_PROPERTY HeapCpuPageProperty() const noexcept
-    {
-        return nativeDiagnostics_.cpuPageProperty;
-    }
-    [[nodiscard]] D3D12_MEMORY_POOL HeapMemoryPool() const noexcept { return nativeDiagnostics_.memoryPool; }
-    [[nodiscard]] bool IsHeapWriteCombined() const noexcept { return nativeDiagnostics_.heapIsWriteCombined; }
-    [[nodiscard]] bool IsHeapCpuReadbackSafe() const noexcept { return nativeDiagnostics_.cpuReadbackSafe; }
 
 private:
     static bool IsWritableProtection(DWORD protect) noexcept

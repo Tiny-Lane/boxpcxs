@@ -475,15 +475,6 @@ size_t ScarlettReadOnlyPageGuard::ArmLockIndexForPage(uint64_t pageAddr) noexcep
     return static_cast<size_t>(SplitMix64Ro(pageAddr >> 16u)) & (kArmLockStripes - 1u);
 }
 
-size_t ScarlettReadOnlyPageGuard::FaultStripeIndexForPage(uint64_t pageAddr) noexcept {
-    return static_cast<size_t>((pageAddr / kFaultStripeBytes) % kFaultStripeCount);
-}
-
-void ScarlettReadOnlyPageGuard::BumpFaultStripeForPage(uint64_t pageAddr) noexcept {
-    faultStripes_[FaultStripeIndexForPage(pageAddr)].epoch.fetch_add(
-        1ull, std::memory_order_release);
-}
-
 void ScarlettReadOnlyPageGuard::RecordFaultLogPage(uint64_t page64k) noexcept {
     // Wait-free, lock-free, zero-allocation, zero-syscall publication safe inside VEH.
     // Single 64-bit atomic slot eliminates torn reads and stalled-writer clobbering.
@@ -674,15 +665,11 @@ LONG CALLBACK ScarlettReadOnlyPageGuard::VehHandler(EXCEPTION_POINTERS* exceptio
     }
 
     if (transitionedFromArmed) {
-        // Publish fault counts and striped fault/disarm epochs BEFORE restoring
+        // Publish fault counts and the exact fault log BEFORE restoring
         // PAGE_READWRITE so any thread observing a subsequent CPU write is
         // guaranteed to observe the advanced epoch.
         const uint64_t peerPage = slot->peerPageAddr.load(std::memory_order_acquire);
         self.faultCount_.fetch_add(1ull, std::memory_order_release);
-        self.BumpFaultStripeForPage(faultPage);
-        if (peerPage != 0ull && peerPage != faultPage) {
-            self.BumpFaultStripeForPage(peerPage);
-        }
         self.RecordFaultLogEntry(faultPage, (peerPage != faultPage) ? peerPage : 0ull);
         bool protOk = true;
         if (baseProt == PAGE_READONLY) {
@@ -1248,7 +1235,6 @@ void ScarlettReadOnlyPageGuard::DisarmSinglePageLocked(
             DecrementSaturating(armedCount_);
             if (bumpEpoch) {
                 const uint64_t peerPage = slot->peerPageAddr.load(std::memory_order_acquire);
-                BumpFaultStripeForPage(pageAddr);
                 RecordFaultLogEntry(pageAddr, (peerPage != pageAddr) ? peerPage : 0ull);
             }
             RestorePageReadWriteIfReadOnly(pageAddr);
@@ -1314,59 +1300,8 @@ uint64_t ScarlettReadOnlyPageGuard::FaultCount() const noexcept {
     return faultCount_.load(std::memory_order_acquire);
 }
 
-uint64_t ScarlettReadOnlyPageGuard::ComputeFaultStripeMask(
-    uint64_t startAddr, uint64_t sizeBytes) noexcept {
-    if (!startAddr || sizeBytes == 0ull) {
-        return 0ull;
-    }
-    if (sizeBytes >= uint64_t{kFaultStripeBytes} * kFaultStripeCount) {
-        return ~uint64_t{0ull};
-    }
-    const uint64_t endAddr = (sizeBytes > ((std::numeric_limits<uint64_t>::max)() - startAddr))
-        ? (std::numeric_limits<uint64_t>::max)()
-        : (startAddr + sizeBytes);
-    if (endAddr <= startAddr) {
-        return 0ull;
-    }
-    const uint64_t first = startAddr / kFaultStripeBytes;
-    const uint64_t last = (endAddr - 1ull) / kFaultStripeBytes;
-    const uint64_t count = (last >= first) ? (last - first + 1ull) : 1ull;
-    if (count >= kFaultStripeCount) {
-        return ~uint64_t{0ull};
-    }
-    uint64_t mask = 0ull;
-    for (uint64_t i = 0ull; i < count; ++i) {
-        mask |= (uint64_t{1ull} << static_cast<uint32_t>((first + i) % kFaultStripeCount));
-    }
-    return mask;
-}
-
-uint64_t ScarlettReadOnlyPageGuard::FaultStripeEpochSum(uint64_t stripeMask) const noexcept {
-    uint64_t sum = 0ull;
-    uint64_t m = stripeMask;
-    while (m != 0ull) {
-        const unsigned idx = static_cast<unsigned>(std::countr_zero(m));
-        m &= m - 1ull;
-        sum += faultStripes_[idx].epoch.load(std::memory_order_acquire);
-    }
-    return sum;
-}
-
-uint64_t ScarlettReadOnlyPageGuard::PageFaultEpoch(uint64_t pageAddr) const noexcept {
-    return faultStripes_[FaultStripeIndexForPage(pageAddr)].epoch.load(std::memory_order_acquire);
-}
-
 uint64_t ScarlettReadOnlyPageGuard::CurrentFaultLogSeq() const noexcept {
     return faultLogWriteCursor_.value.load(std::memory_order_acquire);
-}
-
-bool ScarlettReadOnlyPageGuard::HasFaultOverlapSince(
-    uint64_t sinceSeq,
-    uint64_t firstPage64k,
-    uint64_t lastPage64k,
-    uint64_t* outObservedSeq) const noexcept {
-    return HasFaultOverlapRangesSince(
-        sinceSeq, firstPage64k, lastPage64k, 0ull, 0ull, outObservedSeq);
 }
 
 bool ScarlettReadOnlyPageGuard::HasFaultOverlapRangesSince(

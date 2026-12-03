@@ -387,9 +387,6 @@ struct UmaTextureLifecycleHelper {
                     }
                     UmaTextureCoherencyCache::Instance().Erase(req.oldResource);
                     self.liveUmaTextureBytes_.store(self.umaTextureBytes_, std::memory_order_release);
-                    self.liveCommittedUmaTextureBytes_.store(
-                        self.umaTextureBytes_ + self.retiredTextureBytes_,
-                        std::memory_order_relaxed);
                     self.umaTextureMetaGeneration_.fetch_add(1ull, std::memory_order_release);
                     out.swapped = true;
                 }
@@ -1188,7 +1185,6 @@ UINT64 ScarlettSrvBackingResolver::TrimUmaTexturesTo(UINT64 targetBytes) noexcep
             evictTailOnce(vit);
         }
         liveUmaTextureBytes_.store(umaTextureBytes_, std::memory_order_release);
-        liveCommittedUmaTextureBytes_.store(umaTextureBytes_ + retiredTextureBytes_, std::memory_order_relaxed);
     }
     if (evictionFn) {
         for (const auto& evictedRes : evictedKeepAlive) {
@@ -1238,7 +1234,6 @@ UINT64 ScarlettSrvBackingResolver::DrainRetiredResources() noexcept
         retiredBytes_ = 0ull;
         retiredTextureBytes_ = 0ull;
         retiredBufferBytes_ = 0ull;
-        liveCommittedUmaTextureBytes_.store(umaTextureBytes_, std::memory_order_relaxed);
     }
     UINT64 drainedDeadTexBytes = 0ull;
     srv_backing::DeferredTextureReclaimPool::Instance().DrainForOwner(
@@ -1352,14 +1347,12 @@ void ScarlettSrvBackingResolver::Clear() noexcept
         umaTextureBytes_ = 0ull;
         pinnedUmaTextureBytes_ = 0ull;
         liveUmaTextureBytes_.store(0ull, std::memory_order_relaxed);
-        liveCommittedUmaTextureBytes_.store(0ull, std::memory_order_relaxed);
         oldRetired.swap(retiredResources_);
         retiredBytes_ = 0ull;
         retiredTextureBytes_ = 0ull;
         retiredBufferBytes_ = 0ull;
         oldFallback = std::move(fallbackBuffer_);
         oldTagBuf = std::move(tagBuffer_);
-        tagBufferReserved_ = false;
         tagBufIds_.clear();
         tagBufOrder_.clear();
         nextTagBufId_ = 1u;
@@ -1637,8 +1630,6 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                     outWork.budget = self->vramBudget_;
                     outWork.pruneDevice = self->device_.Get();
                     self->liveUmaTextureBytes_.store(self->umaTextureBytes_, std::memory_order_release);
-                    self->liveCommittedUmaTextureBytes_.store(
-                        self->umaTextureBytes_ + self->retiredTextureBytes_, std::memory_order_relaxed);
                 }
             }
             if (purged > 0u) {
@@ -2002,7 +1993,6 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                 }
             }
             liveUmaTextureBytes_.store(umaTextureBytes_, std::memory_order_release);
-            liveCommittedUmaTextureBytes_.store(umaTextureBytes_ + retiredTextureBytes_, std::memory_order_relaxed);
             outTex = std::move(created);
         }
     }

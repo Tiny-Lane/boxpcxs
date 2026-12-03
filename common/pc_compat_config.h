@@ -928,27 +928,6 @@ inline RuntimeConfig GetRuntimeConfig()
     }
 }
 
-inline RuntimeConfig ReloadRuntimeConfig(const std::wstring* customPath = nullptr)
-{
-    try {
-        RuntimeConfig loaded = LoadConfigOrDefault(customPath, false);
-        RuntimeConfig result{};
-        auto& store = detail::GetConfigStore();
-        {
-            detail::ScopedSrwExclusive exclusiveLock(store.lock);
-            store.cached = loaded;
-            store.initialized = true;
-            result = store.cached;
-        }
-        ApplyEnvOverrides(result);
-        return result;
-    } catch (...) {
-        RuntimeConfig fallback{};
-        ApplyEnvOverrides(fallback);
-        return fallback;
-    }
-}
-
 inline bool UpdateRuntimeConfig(const RuntimeConfig& cfg, bool saveToDisk = true,
                                 const std::wstring* customPath = nullptr)
 {

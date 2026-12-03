@@ -1079,61 +1079,6 @@ void ComputePage64kHashes(const std::byte* pageData, size_t pageLen, Page64kHash
     out.pageHash = CombineHashWords(out.pieceHashes.data(), (std::min)(pieceCount, size_t{4u}), pageLen);
 }
 
-UINT64 HashZeroPiece16k(size_t bytes) noexcept
-{
-    static const std::array<std::byte, 4096u> s_zeroSub4k{};
-    static const UINT64 s_zeroSub4kHash = []() noexcept -> UINT64 {
-        bool nz = false;
-        return HashAndProbePage(s_zeroSub4k.data(), s_zeroSub4k.size(), nz);
-    }();
-    static const UINT64 s_fullZeroPieceHash = []() noexcept -> UINT64 {
-        const UINT64 subs[4] = {s_zeroSub4kHash, s_zeroSub4kHash, s_zeroSub4kHash, s_zeroSub4kHash};
-        return CombineHashWords(subs, 4u, static_cast<size_t>(kPiece16kBytes));
-    }();
-    const size_t clamped = (std::min)(bytes, static_cast<size_t>(kPiece16kBytes));
-    if (clamped == static_cast<size_t>(kPiece16kBytes)) {
-        return s_fullZeroPieceHash;
-    }
-    if (clamped == 0u) {
-        return CombineHashWords(nullptr, 0u, 0u);
-    }
-    const size_t subCount = (clamped + 4095u) >> 12u;
-    UINT64 subs[4]{};
-    for (size_t s = 0u; s < subCount && s < 4u; ++s) {
-        const size_t subOff = s << 12u;
-        const size_t subLen = (std::min)(size_t{4096u}, clamped - subOff);
-        bool nz = false;
-        subs[s] = (subLen == 4096u)
-            ? s_zeroSub4kHash
-            : HashAndProbePage(s_zeroSub4k.data(), subLen, nz);
-    }
-    return CombineHashWords(subs, subCount, clamped);
-}
-
-UINT64 HashZeroPage64k(size_t pageLen) noexcept
-{
-    static const UINT64 s_fullZeroPageHash = []() noexcept -> UINT64 {
-        const UINT64 p = HashZeroPiece16k(static_cast<size_t>(kPiece16kBytes));
-        const UINT64 pieces[4] = {p, p, p, p};
-        return CombineHashWords(pieces, 4u, static_cast<size_t>(kTitlePageBytes));
-    }();
-    const size_t clamped = (std::min)(pageLen, static_cast<size_t>(kTitlePageBytes));
-    if (clamped == static_cast<size_t>(kTitlePageBytes)) {
-        return s_fullZeroPageHash;
-    }
-    if (clamped == 0u) {
-        return CombineHashWords(nullptr, 0u, 0u);
-    }
-    const size_t pieceCount = (clamped + static_cast<size_t>(kPiece16kBytes - 1ull)) >> 14u;
-    UINT64 pieces[4]{};
-    for (size_t q = 0u; q < pieceCount && q < 4u; ++q) {
-        const size_t pieceOff = q << 14u;
-        const size_t pieceLen = (std::min)(static_cast<size_t>(kPiece16kBytes), clamped - pieceOff);
-        pieces[q] = HashZeroPiece16k(pieceLen);
-    }
-    return CombineHashWords(pieces, pieceCount, clamped);
-}
-
 // Zero-copy in-place hash when [titleVa, titleVa + bytes) stays inside one 64 KiB title page;
 // falls back to ReadTitleUmaRange + HashAndProbePage when crossing a 64 KiB alias boundary.
 bool HashAndProbeTitleUmaPage(
