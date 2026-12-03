@@ -459,6 +459,7 @@ ScarlettIndirectClampPass::ListScratch::~ListScratch() noexcept
 ScarlettIndirectClampPass::ListScratch::ListScratch(ListScratch&& other) noexcept
     : arguments_(std::move(other.arguments_)),
       budget_(std::move(other.budget_)),
+      budgetProbe_(std::move(other.budgetProbe_)),
       budgetNeedsReset_(other.budgetNeedsReset_),
       budgetInUav_(other.budgetInUav_),
       batchJobTable_(std::move(other.batchJobTable_)),
@@ -498,6 +499,7 @@ ScarlettIndirectClampPass::ListScratch::operator=(ListScratch&& other) noexcept
     ReleaseBatchJobTableMapping();
     arguments_ = std::move(other.arguments_);
     budget_ = std::move(other.budget_);
+    budgetProbe_ = std::move(other.budgetProbe_);
     budgetNeedsReset_ = other.budgetNeedsReset_;
     budgetInUav_ = other.budgetInUav_;
     batchJobTable_ = std::move(other.batchJobTable_);
@@ -980,7 +982,7 @@ HRESULT ScarlettIndirectClampPass::CreateListScratch(
         return E_FAIL;
     }
     ComPtr<ID3D12Resource> budget;
-    const HRESULT budgetHr = translated_detail::CreateDefaultBuffer(device_.Get(), 8ull, true, budget);
+    const HRESULT budgetHr = translated_detail::CreateDefaultBuffer(device_.Get(), kBudgetBytes, true, budget);
     if (FAILED(budgetHr)) return budgetHr;
     static_cast<void>(budget->SetName(L"Scarlett indirect recording budget"));
     scratch.budget_.Swap(budget);
@@ -1112,6 +1114,7 @@ void ScarlettIndirectClampPass::RecycleListScratch(ListScratch&& scratch) noexce
 
     scratch.liveBatch_.reset();
     scratch.ResetRecordingCursors(0ull);
+    scratch.budgetProbe_.Reset();
     scratch.retainedGeneration_ = 0ull;
     const UINT64 footprint = scratch.TotalFootprintBytes();
     const std::lock_guard lock(poolMutex_);
@@ -1168,6 +1171,7 @@ HRESULT ScarlettIndirectClampPass::BeginList(
     }
     scratch.retiredBatchJobTables_.clear();
     scratch.ResetRecordingCursors(recordingGeneration);
+    scratch.budgetProbe_.Reset();
     scratch.budgetNeedsReset_ = true;
     scratch.budgetInUav_ = false;
     return S_OK;
@@ -1563,9 +1567,30 @@ HRESULT ScarlettIndirectClampPass::AppendLiveBatchJob(
     return S_OK;
 }
 
+ComPtr<ID3D12Resource> ScarlettIndirectClampPass::CreateBudgetProbe() const noexcept
+{
+    ComPtr<ID3D12Resource> probe;
+    if (device_) {
+        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_READBACK,
+            D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = kBudgetBytes;
+        desc.Height = 1u;
+        desc.DepthOrArraySize = 1u;
+        desc.MipLevels = 1u;
+        desc.SampleDesc.Count = 1u;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        (void)device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(probe.GetAddressOf()));
+    }
+    return probe;
+}
+
 void ScarlettIndirectClampPass::FinalizeListToCommon(
     ID3D12GraphicsCommandList* list,
-    ListScratch& scratch) noexcept
+    ListScratch& scratch,
+    ID3D12Resource* budgetProbe) noexcept
 {
     scratch.CloseLiveBatch();
     if (!list || !scratch.NeedsFinalizeToCommon()) {
@@ -1579,13 +1604,22 @@ void ScarlettIndirectClampPass::FinalizeListToCommon(
             scratch.arguments_.Get(), scratch.argumentState_, D3D12_RESOURCE_STATE_COMMON);
         scratch.argumentState_ = D3D12_RESOURCE_STATE_COMMON;
     }
+    const bool copyBudget = scratch.budgetInUav_ && budgetProbe;
     if (scratch.budgetInUav_) {
         barriers[barrierCount++] = translated_detail::MakeTransitionBarrier(
-            scratch.budget_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+            scratch.budget_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            copyBudget ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COMMON);
         scratch.budgetInUav_ = false;
     }
     if (barrierCount > 0u) {
         list->ResourceBarrier(barrierCount, barriers);
+    }
+    if (copyBudget) {
+        scratch.budgetProbe_ = budgetProbe;
+        list->CopyBufferRegion(budgetProbe, 0ull, scratch.budget_.Get(), 0ull, kBudgetBytes);
+        const auto restore = translated_detail::MakeTransitionBarrier(
+            scratch.budget_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        list->ResourceBarrier(1u, &restore);
     }
     scratch.ResetRecordingCursors(0ull);
 }

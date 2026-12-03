@@ -2378,6 +2378,34 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 if (submitted) {
                     ensureCurrentQueueFence();
                     for (auto* list : guardedLists) {
+                        // Map only after the native retirement fence and leave title publication alone.
+                        if (completionFence && list->indirectClampScratch &&
+                            list->submittedRecordingGeneration != list->recordingGeneration) {
+                            if (auto* probe = list->indirectClampScratch->BudgetProbe()) {
+                                const auto nativeList = sync_diag::Ptr(list->desktop.Get());
+                                const auto generation = list->recordingGeneration;
+                                pc_compat::DeferredCompletionOptions diag{};
+                                diag.onGpuComplete = pc_compat::CompletionCallback::Create(
+                                    [probe = ComPtr<ID3D12Resource>(probe), nativeList, generation, frameToken]
+                                    (HRESULT status) noexcept {
+                                        if (SUCCEEDED(status)) {
+                                            const D3D12_RANGE read{0u, pc_compat::ScarlettIndirectClampPass::kBudgetBytes};
+                                            if (void* data = nullptr; SUCCEEDED(probe->Map(0u, &read, &data)) && data) {
+                                                std::array<UINT32, 2u> budget{};
+                                                std::memcpy(budget.data(), data, sizeof(budget));
+                                                const D3D12_RANGE written{};
+                                                probe->Unmap(0u, &written);
+                                                sync_diag::Note(sync_diag::IndirectBudgetSample,
+                                                    nativeList, generation, frameToken, budget[0], budget[1]);
+                                            }
+                                        }
+                                        return status;
+                                    });
+                                if (diag.onGpuComplete) {
+                                    (void)self->submission.AttachDeferredCompletion(completionFence, std::move(diag));
+                                }
+                            }
+                        }
                         UINT64 retirementValue = completionFence;
                         if (retirementValue) {
                             if (list->translatedSubmitFence.Get() != currentQueueFence) {

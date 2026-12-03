@@ -38,6 +38,7 @@ public:
     static constexpr UINT kMaxBatchInputBuffers = 8u;
     static constexpr UINT kMaxBatchTotalRecords = 16384u;
     static constexpr UINT kLiveBatchHeaderBytes = 16u;
+    static constexpr UINT kBudgetBytes = 2u * sizeof(UINT32);
     static constexpr UINT kLiveBatchJobDescBytes = 64u;
     static constexpr UINT kLiveBatchTableBytes =
         kLiveBatchHeaderBytes + kMaxBatchJobs * kLiveBatchJobDescBytes;
@@ -136,6 +137,7 @@ public:
 
         ID3D12Resource* Arguments() const noexcept { return arguments_.Get(); }
         ID3D12Resource* Budget() const noexcept { return budget_.Get(); }
+        ID3D12Resource* BudgetProbe() const noexcept { return budgetProbe_.Get(); }
         // Transfer a finalized scratch's budget when growing within the
         // same recording. Earlier GPU work still references this resource.
         void ContinueBudgetFrom(ListScratch& previous) noexcept
@@ -238,6 +240,7 @@ public:
         }
         Microsoft::WRL::ComPtr<ID3D12Resource> arguments_;
         Microsoft::WRL::ComPtr<ID3D12Resource> budget_;
+        Microsoft::WRL::ComPtr<ID3D12Resource> budgetProbe_;
         bool budgetNeedsReset_ = true;
         bool budgetInUav_ = false;
         Microsoft::WRL::ComPtr<ID3D12Resource> batchJobTable_;
@@ -317,8 +320,10 @@ public:
         UINT32 ownerThreadId,
         const BatchJob& job) noexcept;
 
-    // Transitions the argument buffer back to COMMON in a single ResourceBarrier call before Close().
-    void FinalizeListToCommon(ID3D12GraphicsCommandList* list, ListScratch& scratch) noexcept;
+    [[nodiscard]] Microsoft::WRL::ComPtr<ID3D12Resource> CreateBudgetProbe() const noexcept;
+    // Restores the scratch states before Close. The caller retains an opt-in probe with the recording.
+    void FinalizeListToCommon(ID3D12GraphicsCommandList* list, ListScratch& scratch,
+                              ID3D12Resource* budgetProbe = nullptr) noexcept;
 
 private:
     static constexpr size_t kMaxPooledScratches = 64u;

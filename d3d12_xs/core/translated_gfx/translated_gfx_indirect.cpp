@@ -1111,7 +1111,17 @@ void ScarlettCommandList::FinalizeTranslatedIndirectScratch() noexcept
         return;
     }
     if (indirectClampScratch->NeedsFinalizeToCommon()) {
-        indirectClampPass->FinalizeListToCommon(desktop.Get(), *indirectClampScratch);
+        static std::atomic_uint64_t probeSequence{0u};
+        const bool sampleBudget = sync_diag::ActiveRing() &&
+            (probeSequence.fetch_add(1u, std::memory_order_relaxed) & 31u) == 0u;
+        ComPtr<ID3D12Resource> probe;
+        if (sampleBudget) {
+            probe = indirectClampPass->CreateBudgetProbe();
+            if (probe && !computeRecording.RetainExternalObject(probe.Get())) {
+                probe.Reset();
+            }
+        }
+        indirectClampPass->FinalizeListToCommon(desktop.Get(), *indirectClampScratch, probe.Get());
     }
 }
 

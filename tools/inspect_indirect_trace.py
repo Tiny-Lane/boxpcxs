@@ -12,6 +12,9 @@ import struct
 HEADER = struct.Struct("<qQQQ")
 ENTRY = struct.Struct("<qQII7Q")
 INPUT, PRODUCER, PENDING, EXECUTION = 59, 60, 61, 62
+BUDGET_SAMPLE = 63
+LIST_BUDGET = 1 << 27
+MAX_RECORD_COST = 1 << 26
 COUNTED, SECOND_FLAG = 0x100, 0x200
 MASK32 = (1 << 32) - 1
 
@@ -75,6 +78,16 @@ def analyze(rows, resource=None):
             stats["live_batch_appends"] += bool(a[6] & SECOND_FLAG)
             stats["possible_merge_pairs"] += merge_candidate(prior_execution.get(list_key), a)
             prior_execution[list_key] = a
+        elif kind == BUDGET_SAMPLE:
+            cost, limited = a[3:5]
+            stats["gpu_budget_samples"] += 1
+            stats["gpu_budget_peak_cost"] = max(stats["gpu_budget_peak_cost"], cost)
+            stats["gpu_limited_records"] += limited
+            stats["gpu_samples_with_limits"] += bool(limited)
+            stats["gpu_samples_at_budget"] += cost == LIST_BUDGET
+            # If even the final remainder holds a largest record, it could
+            # not have been rejected by the cumulative cap in this recording.
+            stats["gpu_limited_samples_near_budget"] += bool(limited and cost > LIST_BUDGET - MAX_RECORD_COST)
     return stats, consumers, pending
 
 
@@ -87,9 +100,9 @@ def describe_writer(candidate):
 
 
 def self_test():
-    capacity = 8
+    capacity = 9
     data = bytearray(HEADER.size + capacity * ENTRY.size)
-    HEADER.pack_into(data, 0, 10, capacity, 2, 123)
+    HEADER.pack_into(data, 0, 11, capacity, 2, 123)
     def put(seq, kind, args, committed=True):
         ENTRY.pack_into(data, HEADER.size + ((seq - 1) % capacity) * ENTRY.size,
                         seq if committed else -seq, 0, 1, kind, *args)
@@ -102,10 +115,13 @@ def self_test():
     put(8, EXECUTION, (1, 2, 5, 6, 32, 1 | (16 << 32), (3 << 32) | SECOND_FLAG | COUNTED))
     put(9, PRODUCER, (1, 2, 0x55, 0x444, 4, 0, 0), False)
     put(10, PENDING, (1, 2, 4, 0x222, 32, 1, 1))
+    put(11, BUDGET_SAMPLE, (1, 2, 13, LIST_BUDGET, 2, 0, 0))
     stats, inputs, pending = analyze(entries(data))
     assert stats["possible_merge_pairs"] == 1
     assert stats["known_writer_candidates"] == 1
     assert stats["recorded_indirect_chunks"] == 3
+    assert stats["gpu_budget_samples"] == stats["gpu_limited_samples_near_budget"] == 1
+    assert stats["gpu_limited_records"] == 2
     assert len(inputs) == 1 and inputs[0][2][0] == 3 and inputs[0][3][0] == 4
     assert len(pending) == 1
     print("PASS: wrapped ring, incomplete entry, writer association, counted merge exclusion and pending work")

@@ -251,7 +251,10 @@ int main()
     guarded.srcArgsOffsetBytes = 64u;
     guarded.dstArgsOffsetBytes = 16u;
     CHECK(SUCCEEDED(pass.Record(list.Get(), grown, guardUpload.Get(), nullptr, guarded)));
-    pass.FinalizeListToCommon(list.Get(), grown);
+    auto budgetProbe = pass.CreateBudgetProbe();
+    CHECK(budgetProbe);
+    pass.FinalizeListToCommon(list.Get(), grown, budgetProbe.Get());
+    CHECK(grown.BudgetProbe() == budgetProbe.Get());
 
     const auto copyCommon = [&](ID3D12Resource* res, UINT dst, UINT bytes) {
         D3D12_RESOURCE_BARRIER transition{};
@@ -967,6 +970,16 @@ int main()
     CHECK(std::memcmp(words + 512u / 4u, expectedGuard, sizeof(expectedGuard)) == 0);
     CHECK(std::memcmp(words + 560u / 4u, expectedGrown, sizeof(expectedGrown)) == 0);
     CHECK(words[592u / 4u] == (1u << 27) && words[596u / 4u] == 4u);
+    {
+        // The opt-in path must observe the same saturation and rejected work.
+        void* probeData = nullptr;
+        const D3D12_RANGE probeRead{0u, ScarlettIndirectClampPass::kBudgetBytes};
+        CHECK(SUCCEEDED(budgetProbe->Map(0u, &probeRead, &probeData)) && probeData);
+        const bool same = std::memcmp(probeData, words + 592u / 4u, ScarlettIndirectClampPass::kBudgetBytes) == 0;
+        const D3D12_RANGE noWrites{};
+        budgetProbe->Unmap(0u, &noWrites);
+        CHECK(same);
+    }
     CHECK(std::memcmp(words + 608u / 4u, expectedReset, sizeof(expectedReset)) == 0);
     CHECK(words[624u / 4u] == 3u && words[628u / 4u] == 0u);
     const UINT expectedWide[]{
