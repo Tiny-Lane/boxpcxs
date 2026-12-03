@@ -3177,9 +3177,17 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         const bool inPlaceSpanEligible = useStaticGraphics
             ? true
             : IsEligiblePrivateCommitted64KBuffer(titleAddress, native.Width, isReadbackHeap);
+        const auto physicalSpan = useStaticGraphics
+            ? pc_compat::mapped_identity::QueryDirectPhysicalSpan(
+                reinterpret_cast<UINT64>(titleAddress), static_cast<SIZE_T>(native.Width))
+            : pc_compat::mapped_identity::DirectPhysicalSpan{};
         const auto mappingStillCurrent = [&]() noexcept {
-            return !xmemMetadata.mappingGeneration.has_value() ||
-                *xmemMetadata.mappingGeneration == pc_compat::mapped_identity::MappingGeneration();
+            if (xmemMetadata.mappingGeneration.has_value() &&
+                *xmemMetadata.mappingGeneration != pc_compat::mapped_identity::MappingGeneration())
+                return false;
+            if (!useStaticGraphics) return true;
+            return physicalSpan.SameObservation(pc_compat::mapped_identity::QueryDirectPhysicalSpan(
+                reinterpret_cast<UINT64>(titleAddress), static_cast<SIZE_T>(native.Width)));
         };
         if (!mappingStillCurrent()) {
             pc_compat::ScarlettInPlaceHeapTelemetry::Instance().RecordFallback(

@@ -770,7 +770,12 @@ PVOID WINAPI XMemCompatOpenStaticGraphicsView(UINT64 address, SIZE_T bytes) {
         SrwSharedLock mapping(state.mappingLock);
         SrwSharedLock physical(state.physicalLock);
         const UINT64 end = address + bytes;
-        if (state.deferredUnmap.HasOverlappingPending(address, end)) return nullptr;
+        // Certify the complete byte span once under the same mapping and
+        // physical locks used for the lease. Per-view validation alone
+        // cannot establish continuity across adjacent OS views.
+        UINT64 identity = 0;
+        if (QueryMappedIdentityLocked(state, address, address, bytes, identity) != 1 ||
+            identity == 0) return nullptr;
         // Require explicit GRAPHICS_32BIT_ADDRESS | MAPPABLE metadata for
         // every covered virtual region, not simply an address below 4 GiB.
         for (UINT64 cursor = address; cursor < end;) {
@@ -801,9 +806,6 @@ PVOID WINAPI XMemCompatOpenStaticGraphicsView(UINT64 address, SIZE_T bytes) {
                        offset != sectionOffset + cursor - address) {
                 return nullptr;
             }
-            UINT64 identity = 0;
-            if (QueryMappedIdentityLocked(state, cursor, cursor, span, identity) != 1 ||
-                !section->AreSectionPagesCommitted(offset, span)) return nullptr;
             cursor += span;
         }
         if (!section || sectionOffset % kPage64KiB ||

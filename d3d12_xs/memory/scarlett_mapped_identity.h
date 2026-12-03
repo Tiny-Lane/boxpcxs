@@ -165,6 +165,35 @@ inline PageIdentity QueryPageIdentity(
     return out;
 }
 
+// Reuse keys are valid only for explicit direct, contiguous physical
+// mappings. The page identity alone omits the byte offset and full extent.
+// Keep the observation generation separate from physical byte equivalence:
+// A-B-A must invalidate an old observation even when the PFNs match again.
+struct DirectPhysicalSpan {
+    uint64_t firstPfn = 0ull;
+    uint64_t byteOffset = 0ull;
+    uint64_t bytes = 0ull;
+    uint64_t mappingGeneration = 0ull;
+
+    [[nodiscard]] bool Valid() const noexcept {
+        return firstPfn != 0ull && bytes != 0ull && mappingGeneration != 0ull;
+    }
+    [[nodiscard]] bool SamePhysicalBytes(const DirectPhysicalSpan& other) const noexcept {
+        return Valid() && other.Valid() && firstPfn == other.firstPfn &&
+            byteOffset == other.byteOffset && bytes == other.bytes;
+    }
+    [[nodiscard]] bool SameObservation(const DirectPhysicalSpan& other) const noexcept {
+        return SamePhysicalBytes(other) && mappingGeneration == other.mappingGeneration;
+    }
+};
+
+inline DirectPhysicalSpan QueryDirectPhysicalSpan(UINT64 titleVa, SIZE_T bytes) noexcept {
+    if (!titleVa || !bytes) return {};
+    const auto observed = QueryPageIdentity(titleVa, bytes, titleVa);
+    if (observed.kind != 1 || !observed.pfn || !observed.stableMappingGen) return {};
+    return {observed.pfn, titleVa & 4095ull, bytes, observed.stableMappingGen};
+}
+
 inline bool IsProtectionReadable(DWORD protect) noexcept {
     if ((protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0u) {
         return false;

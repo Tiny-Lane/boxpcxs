@@ -814,13 +814,19 @@ void ScarlettTranslatedPageDirectory::Impl::SamplePageOutsideLock(
 
     if (!out.pfnChanged && job.readOnlyGuardTracked && !job.initialUploadDeferred) {
         if (out.preIdentity.kind == 1) {
-            if (readOnlyPageGuard.IsPageStillClean(
+            // Mapping changes can add a new writable alias without changing
+            // this VA's first PFN. The previous guard is not a proof for the
+            // new mapping generation; re-read before accepting its contents.
+            if (out.preIdentity.stableMappingGen != 0ull &&
+                out.preIdentity.stableMappingGen == job.lastMappingGen &&
+                readOnlyPageGuard.IsPageStillClean(
                     job.readOnlyGuardPrimaryPage,
                     job.readOnlyGuardPfnSlot,
                     job.readOnlyGuardEpoch)) {
                 out.status = PageSampleStatus::SkippedCleanRoGuard;
                 return;
             }
+            readOnlyPageGuard.DisarmRange(job.readOnlyGuardPrimaryPage, kPageBytes);
         } else if (out.preIdentity.kind == 0 && job.readOnlyGuardAllocationBase != 0ull) {
             if (readOnlyPageGuard.IsPrivatePageStillClean(
                     job.readOnlyGuardPrimaryPage,

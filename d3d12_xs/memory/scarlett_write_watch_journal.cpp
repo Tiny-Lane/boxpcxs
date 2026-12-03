@@ -758,6 +758,13 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
         peerPage = 0ull;
     }
     const uint32_t maskedPfn = pfnSlot & static_cast<uint32_t>(kRoPfnMask);
+    // An arbitrary mapped section may have additional writable VAs that
+    // are invisible to this two-address guard. Unknown-PFN guards are
+    // valid only for private memory, not guessed physical aliases.
+    if (maskedPfn == kUnknownPfnSlot &&
+        (peerPage != 0ull || QueryPrivateGuardableAllocationBase(primaryPage) == 0ull)) {
+        return false;
+    }
 
     // Lock arm stripe(s) in ascending index order to prevent deadlock.
     const size_t lockA = ArmLockIndexForPage(primaryPage);
