@@ -152,6 +152,11 @@ using ExpectedAbiSignature = AbiSignature<Result (STDMETHODCALLTYPE*)(const void
 #include "scarlett_queue_fallback_slots.inl"
 #undef SCARLETT_QUEUE_FALLBACK
 
+static_assert(offsetof(D3D12Device1_Function_Table, SetEventOnMultipleFenceCompletion) == 0x2A0);
+static_assert(std::is_same_v<decltype(D3D12Device1_Function_Table::SetEventOnMultipleFenceCompletion),
+    HRESULT (STDMETHODCALLTYPE*)(ID3D12Device1*, ID3D12Fence* const*, const UINT64*, UINT,
+        D3D12_MULTIPLE_FENCE_WAIT_FLAGS, HANDLE)>);
+static_assert(D3D12_MULTIPLE_FENCE_WAIT_FLAG_ALL == 0 && D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY == 1);
 static_assert(sizeof(D3D12_RESOURCE_DESC) == 56);
 static_assert(sizeof(D3D12_RESOURCE_DESC1) == 64);
 static_assert(sizeof(D3D12_RESOURCE_ALLOCATION_INFO) == 16);

@@ -2232,6 +2232,47 @@ void STDMETHODCALLTYPE ScarlettGetCopyableFootprints(
     }
 }
 
+HRESULT STDMETHODCALLTYPE ScarlettSetEventOnMultipleFenceCompletion(
+    ScarlettDevice* self, ID3D12Fence* const* fences, const UINT64* values, UINT count,
+    D3D12_MULTIPLE_FENCE_WAIT_FLAGS flags, HANDLE event)
+{
+    if (!self || !self->desktop || !fences || !values) return E_POINTER;
+    if (!count || (flags != D3D12_MULTIPLE_FENCE_WAIT_FLAG_ALL &&
+                   flags != D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY)) return E_INVALIDARG;
+    ComPtr<ID3D12Device1> nativeDevice;
+    HRESULT hr = self->desktop.As(&nativeDevice);
+    if (FAILED(hr)) return hr;
+
+    // The normal small fence set needs no heap allocation. Retain native
+    // references until registration (or a synchronous NULL-event wait) ends.
+    constexpr UINT kStackFences = 8u;
+    std::array<ComPtr<ID3D12Fence>, kStackFences> stackRefs{};
+    std::array<ID3D12Fence*, kStackFences> stackPointers{};
+    std::vector<ComPtr<ID3D12Fence>> heapRefs;
+    std::vector<ID3D12Fence*> heapPointers;
+    auto* refs = stackRefs.data();
+    auto* pointers = stackPointers.data();
+    if (count > kStackFences) {
+        try {
+            heapRefs.resize(count);
+            heapPointers.resize(count);
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        } catch (const std::length_error&) {
+            return E_OUTOFMEMORY;
+        }
+        refs = heapRefs.data();
+        pointers = heapPointers.data();
+    }
+    for (UINT i = 0; i < count; ++i) {
+        if (!fences[i] || values[i] == pc_compat::ScarlettFence::kRemoved) return E_INVALIDARG;
+        refs[i] = pc_compat::ScarlettFence::NativeReference(fences[i]);
+        if (!refs[i]) return E_INVALIDARG;
+        pointers[i] = refs[i].Get();
+    }
+    return nativeDevice->SetEventOnMultipleFenceCompletion(pointers, values, count, flags, event);
+}
+
 // Preserve a typed ABI for missing methods and clear object outputs. For
 // void/unsigned-return console methods there is no HRESULT channel; emit a
 // diagnostic and return no usable object/value instead of a fabricated handle.
@@ -2403,6 +2444,7 @@ const auto kScarlettDeviceVTable = [] {
     table[0x278 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::ScheduleFrameEventX);
     table[0x280 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::WaitFrameEventX);
     table[0x288 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::GetFrameStatisticsX);
+    table[0x2A0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettSetEventOnMultipleFenceCompletion);
     table[0x2B0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::CreateGraphicsStreamX);
     table[0x360 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::GetResourceAllocationInfoX);
     table[0x3F8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::CreateCommittedResourceX);

@@ -892,6 +892,44 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
         return false;
     }
 
+    {
+        using CreateFence = HRESULT (STDMETHODCALLTYPE*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**);
+        using MultipleFenceEvent = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12Fence* const*,
+            const UINT64*, UINT, D3D12_MULTIPLE_FENCE_WAIT_FLAGS, HANDLE);
+        const auto createFence = std::bit_cast<CreateFence>(vtable[0x120 / sizeof(FARPROC)]);
+        const auto multiEvent = std::bit_cast<MultipleFenceEvent>(vtable[0x2A0 / sizeof(FARPROC)]);
+        ComPtr<ID3D12Fence> wrappedFence, nativeFence;
+        ComPtr<ID3D12Device> nativeOwner;
+        if (FAILED(createFence(device, 0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&wrappedFence))) ||
+            FAILED(wrappedFence->GetDevice(IID_PPV_ARGS(&nativeOwner))) ||
+            FAILED(nativeOwner->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&nativeFence)))) {
+            std::fputs("FAIL: multi-fence event setup\n", stderr);
+            return false;
+        }
+        const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!event) return false;
+        ID3D12Fence* fences[]{wrappedFence.Get(), nativeFence.Get()};
+        const UINT64 allTargets[]{1u, 1u};
+        const UINT64 anyTargets[]{2u, 2u};
+        // Exercise ALL with a CPU producer and a real GPU queue signal;
+        // ANY must complete without waiting for the other unsignaled fence.
+        const bool all = SUCCEEDED(multiEvent(device, fences, allTargets, 2u, D3D12_MULTIPLE_FENCE_WAIT_FLAG_ALL, event)) &&
+            SUCCEEDED(wrappedFence->Signal(1u)) && WaitForSingleObject(event, 0u) == WAIT_TIMEOUT &&
+            SUCCEEDED(signal(directQueue.Get(), nativeFence.Get(), 1u)) &&
+            WaitForSingleObject(event, 5000u) == WAIT_OBJECT_0;
+        const bool any = all &&
+            SUCCEEDED(multiEvent(device, fences, anyTargets, 2u, D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY, event)) &&
+            SUCCEEDED(signal(directQueue.Get(), wrappedFence.Get(), 2u)) &&
+            WaitForSingleObject(event, 5000u) == WAIT_OBJECT_0 && nativeFence->GetCompletedValue() == 1u &&
+            SUCCEEDED(multiEvent(device, fences, allTargets, 2u, D3D12_MULTIPLE_FENCE_WAIT_FLAG_ALL, nullptr));
+        CloseHandle(event);
+        if (!all || !any) {
+            std::fputs("FAIL: multi-fence ALL/ANY completion semantics\n", stderr);
+            return false;
+        }
+        std::puts("PASS: mixed wrapped/native multi-fence ALL and ANY events, GPU signal and synchronous wait");
+    }
+
     if (!TestScarlettFenceHeldRecordingGeneration(device, desktop, vtable, directQueue.Get())) return false;
     if (!TestScarlettFutureFenceProducer(device, desktop, vtable, directQueue.Get(), computeQueue.Get())) return false;
     if (!TestScarlettDelayedValueProducer(device, desktop, vtable, directQueue.Get(), computeQueue.Get())) return false;

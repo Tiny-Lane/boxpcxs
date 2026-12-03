@@ -20,7 +20,6 @@ SCARLETT_DEVICE_FALLBACK(0x258, D3D12Device_Function_Table, UnregisterPagePoolX,
 SCARLETT_DEVICE_FALLBACK(0x268, D3D12Device_Function_Table, CreateComponentPlacedResourceX1, HRESULT, const void*, const void*, UINT, const void*, const void*, void**)
 SCARLETT_DEVICE_FALLBACK(0x290, D3D12Device_Function_Table, CreateCounterSetX, HRESULT, const void*, const void*, void**)
 SCARLETT_DEVICE_FALLBACK(0x298, D3D12Device1_Function_Table, CreatePipelineLibrary, HRESULT, const void*, SIZE_T, const void*, void**)
-SCARLETT_DEVICE_FALLBACK(0x2A0, D3D12Device1_Function_Table, SetEventOnMultipleFenceCompletion, HRESULT, const void*, const void*, UINT, UINT, const void*)
 SCARLETT_DEVICE_FALLBACK(0x2A8, D3D12Device1_Function_Table, SetResidencyPriority, HRESULT, UINT, const void*, const void*)
 SCARLETT_DEVICE_FALLBACK(0x2B8, D3D12Device3_Function_Table, OpenExistingHeapFromAddress, HRESULT, const void*, const void*, void**)
 SCARLETT_DEVICE_FALLBACK(0x2C0, D3D12Device3_Function_Table, OpenExistingHeapFromFileMapping, HRESULT, const void*, const void*, void**)
