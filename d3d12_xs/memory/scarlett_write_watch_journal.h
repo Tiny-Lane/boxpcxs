@@ -115,6 +115,7 @@ private:
         // Shared lock for non-resetting clean probes; exclusive lock only on dirty reset.
         std::shared_mutex ask;
         mutable std::shared_mutex history;
+        // Last published global askingSeq_, not a count of dirty resets.
         std::atomic<uint64_t> dirtyEpoch{0ull};
         std::map<uintptr_t, SubPageEpochs> pages;
     };
