@@ -136,22 +136,6 @@ struct TranslatedResolvers {
         UINT64 titleHandle = 0ull;
         UINT tableCount = 0u;
         pc_compat::translated_gfx::ResolvedGraphicsTable resolved{};
-        bool hasTokenDigest = false;
-        bool isDirectVisible = false;
-        bool hasUnresolvedSlot = false;
-        uint64_t tokenDigestLo = 0ull;
-        uint64_t tokenDigestHi = 0ull;
-        UINT populatedEnd = 0u;
-        uint64_t populatedDigestLo = 0ull;
-        uint64_t populatedDigestHi = 0ull;
-        size_t leaseIndex = SIZE_MAX;
-        const void* leasePtr = nullptr;
-        bool umaBuffersRefreshed = false;
-        UINT64 aliasTwinCreateSeq = 0ull;
-        UINT64 aliasRegistryEpoch = 0ull;
-        cmdlist_binding_detail::AliasTableAccess aliasAccess;
-        uint64_t bridgeEpoch = 0ull;
-        uint64_t heapGen = 0ull;
         uint64_t halfViewSig = 0ull;
     };
     struct SyncedUavShadow {
@@ -219,134 +203,6 @@ struct DemandedGraphicsPipeline {
 // Cross-draw / cross-list caches and deferred output barrier tracker
 // ---------------------------------------------------------------------------
 
-struct TranslatedTableLeaseListCache {
-    struct Entry {
-        const ScarlettCommandList* list = nullptr;
-        UINT64 generation = 0ull;
-        UINT64 cpuCopyEpoch = 0ull;
-        UINT64 titleHandle = 0ull;
-        UINT tableCount = 0u;
-        uint64_t digestLo = 0ull;
-        uint64_t digestHi = 0ull;
-        UINT populatedEnd = 0u;
-        uint64_t populatedDigestLo = 0ull;
-        uint64_t populatedDigestHi = 0ull;
-        size_t leaseIndex = SIZE_MAX;
-        const void* leasePtr = nullptr;
-        bool isDirectVisible = false;
-        bool hasUnresolvedSlot = false;
-        bool umaBuffersRefreshed = false;
-        pc_compat::translated_gfx::ResolvedGraphicsTable resolved{};
-        UINT64 aliasTwinCreateSeq = 0ull;
-        UINT64 aliasRegistryEpoch = 0ull;
-        cmdlist_binding_detail::AliasTableAccess aliasAccess;
-        uint64_t bridgeEpoch = 0ull;
-        uint64_t heapGen = 0ull;
-        uint64_t halfViewSig = 0ull;
-    };
-
-    static constexpr size_t kSetCount = 256u;
-    static constexpr size_t kWays = 4u;
-    static_assert((kSetCount & (kSetCount - 1u)) == 0u);
-    static_assert((kWays & (kWays - 1u)) == 0u);
-
-    std::array<std::array<Entry, kWays>, kSetCount> sets{};
-    std::array<uint8_t, kSetCount> nextWay{};
-
-    static size_t SetIndex(const ScarlettCommandList* list, UINT64 gen, UINT64 handle,
-                           uint64_t halfViewSig) noexcept;
-    Entry* Find(const ScarlettCommandList* list, UINT64 gen, UINT64 copyEpoch,
-                UINT64 handle, UINT count, uint64_t digestLo, uint64_t digestHi,
-                UINT populatedEnd, uint64_t populatedDigestLo, uint64_t populatedDigestHi,
-                uint64_t bridgeEpoch, uint64_t heapGen,
-                uint64_t halfViewSig = 0ull) noexcept;
-    void Insert(const ScarlettCommandList* list,
-                UINT64 gen,
-                UINT64 copyEpoch,
-                UINT64 handle,
-                UINT count,
-                uint64_t digestLo,
-                uint64_t digestHi,
-                UINT populatedEnd,
-                uint64_t populatedDigestLo,
-                uint64_t populatedDigestHi,
-                size_t leaseIndex,
-                const void* leasePtr,
-                bool isDirectVisible,
-                bool hasUnresolvedSlot,
-                bool umaBuffersRefreshed,
-                const pc_compat::translated_gfx::ResolvedGraphicsTable& resolved,
-                UINT64 aliasTwinCreateSeq,
-                UINT64 aliasRegistryEpoch,
-                cmdlist_binding_detail::AliasTableAccess&& aliasAccess,
-                uint64_t bridgeEpoch = 0ull,
-                uint64_t heapGen = 0ull,
-                uint64_t halfViewSig = 0ull) noexcept;
-};
-
-struct TranslatedGfxBindFilterCache {
-    const ScarlettCommandList* list = nullptr;
-    UINT64 generation = 0ull;
-    uint64_t heapGeneration = 0ull;
-    ID3D12GraphicsCommandList* desktop = nullptr;
-    ID3D12RootSignature* lastTranslatedRoot = nullptr;
-    bool streakActive = false;
-
-    // Cached descriptor heap scan.
-    UINT cachedHeapCount = 0u;
-    std::array<ID3D12DescriptorHeap*, 2u> cachedHeaps{};
-    ID3D12DescriptorHeap* cachedViewHeap = nullptr;
-    ID3D12DescriptorHeap* cachedSamplerHeap = nullptr;
-
-    // Cached stride buffer validation metadata.
-    const ID3D12Resource* cachedStrideRes = nullptr;
-    D3D12_GPU_VIRTUAL_ADDRESS cachedStrideVa = 0ull;
-    UINT64 cachedStrideBytes = 0ull;
-    bool cachedStrideValid = false;
-
-    // Cached OM/RS state emitted during the active translated draw streak.
-    bool omValid = false;
-    UINT omRtvCount = 0u;
-    std::array<SIZE_T, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> omRtvPtrs{};
-    std::array<const ID3D12Resource*, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> omRtvResources{};
-    std::array<DXGI_FORMAT, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> omRtvFormats{};
-    std::array<UINT, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> omRtvMips{};
-    std::array<UINT, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> omRtvPlanes{};
-    SIZE_T omDsvPtr = 0u;
-    const ID3D12Resource* omDsvResource = nullptr;
-    DXGI_FORMAT omDsvFormat = DXGI_FORMAT_UNKNOWN;
-    UINT omDsvMip = 0u;
-    UINT omDsvPlane = 0u;
-    D3D12_DSV_FLAGS omDsvFlags = D3D12_DSV_FLAG_NONE;
-
-    bool vpValid = false;
-    UINT vpCount = 0u;
-    std::array<D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> vps{};
-    bool hasViewportBind = false;
-
-    bool scValid = false;
-    UINT scCount = 0u;
-    std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> scs{};
-    bool hasScissorBind = false;
-
-    bool stencilValid = false;
-    UINT stencilRef = 0u;
-
-    bool blendValid = false;
-    std::array<FLOAT, 4u> blendFactor{};
-
-    bool depthBoundsValid = false;
-    FLOAT depthBoundsMin = 0.0f;
-    FLOAT depthBoundsMax = 1.0f;
-
-    void ResetOmRsState() noexcept;
-    void EnsureList(const ScarlettCommandList& cmdList) noexcept;
-    void InvalidateStreak(const ScarlettCommandList* cmdList) noexcept;
-    void InvalidateOm(const ScarlettCommandList* cmdList) noexcept;
-    void Invalidate(const ScarlettCommandList* cmdList) noexcept;
-    void MarkStreakCommitted(const ScarlettCommandList& cmdList, ID3D12RootSignature* targetRoot) noexcept;
-};
-
 // ---------------------------------------------------------------------------
 // Functions provided by translated_gfx_caches.cpp
 // ---------------------------------------------------------------------------
@@ -384,8 +240,6 @@ UmaBufferRefreshContext MakeTranslatedBufRefreshCtx(
 UINT64 CurrentTranslatedFrameIndex(const ScarlettCommandList& list) noexcept;
 bool RetainResource(ScarlettCommandList& list, ID3D12Resource* resource) noexcept;
 
-TranslatedTableLeaseListCache& GetTranslatedTableLeaseListCache() noexcept;
-TranslatedGfxBindFilterCache& GetTranslatedGfxBindFilterCache() noexcept;
 BuiltinProviderScratch& GetBuiltinProviderScratch() noexcept;
 const AttachmentMetaCacheEntry& QueryAttachmentMetaCached(
     const ScarlettCommandList& list, ID3D12Resource* res) noexcept;
@@ -434,9 +288,6 @@ GraphicsTableTokenScan ScanGraphicsCpuMirrorTableTokens(
     UINT64 titleHandle,
     UINT tableCount,
     std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> prefixOut = {}) noexcept;
-void CommitResolvedTableLeasesToCache(
-    const ScarlettCommandList& list,
-    TranslatedResolvers& resolvers) noexcept;
 void SyncTranslatedTableUmaTextures(
     ScarlettCommandList& list,
     UINT64 titleHandle,
@@ -444,12 +295,11 @@ void SyncTranslatedTableUmaTextures(
     bool& outRecordedUpload,
     const cmdlist_binding_detail::OptComputeTableScan* scan = nullptr,
     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens = {}) noexcept;
-void ResolveBoundDescriptorHeapsCached(
+void ResolveGraphicsDescriptorHeaps(
     const ScarlettCommandList& list,
     ID3D12DescriptorHeap*& outViewHeap,
     ID3D12DescriptorHeap*& outSamplerHeap) noexcept;
-bool ValidateStrideBufferCached(
-    const ScarlettCommandList& list,
+bool ValidateGraphicsStrideBuffer(
     ID3D12Resource* strideBuffer,
     D3D12_GPU_VIRTUAL_ADDRESS& outVa,
     UINT64& outBytes) noexcept;
@@ -489,7 +339,6 @@ PreparedDrawContextStatus PrepareTranslatedDrawContextAndRetain(
     ID3D12GraphicsCommandList6** outMeshList6 = nullptr) noexcept;
 void CommitTranslatedGraphicsDrawSuccess(
     ScarlettCommandList& list,
-    TranslatedResolvers& resolvers,
     ID3D12RootSignature* targetRoot,
     bool isMesh) noexcept;
 bool StageTranslatedIndexBuffer(

@@ -1129,7 +1129,6 @@ void ScarlettCommandList::FinalizeTranslatedIndirectScratch() noexcept
         pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().OnCommandListClosing(
             desktop.Get(), recordingGeneration);
     }
-    GetTranslatedGfxBindFilterCache().Invalidate(this);
     if (!desktop || closed || !indirectClampPass || !indirectClampScratch ||
         !indirectClampScratch->IsValid()) {
         return;
@@ -1158,7 +1157,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         if (desktop) {
             RestoreTextureStates();
         }
-        GetTranslatedGfxBindFilterCache().InvalidateStreak(this);
         RecordIndirectSkip(bucket);
         // Drop only this indirect workload on transient runtime misses (descriptor/VA/
         // stride/resource state) so the rest of the render pass remains alive.
@@ -1628,7 +1626,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             if (!recorded) {
                 NotifyIndirectClampBarrierOrWrite(nullptr);
                 RestoreTextureStates();
-                GetTranslatedGfxBindFilterCache().InvalidateStreak(this);
                 // Keep transferResources intact because ClampIndirectChunk already recorded GPU work referencing them.
                 if (chunkRecordBase == 0ull) {
                     boundDescriptorHeaps.resize(retainMark.heapsBefore);
@@ -1659,7 +1656,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         return skipIndirect(gfxFailBucket);
     }
 
-    CommitTranslatedGraphicsDrawSuccess(*this, resolvers, targetRoot, isMesh);
+    CommitTranslatedGraphicsDrawSuccess(*this, targetRoot, isMesh);
     if (isMesh) {
         g_translatedIndirectCounters.execDispatchMesh.fetch_add(1ull, std::memory_order_relaxed);
     } else if (isIndexed) {

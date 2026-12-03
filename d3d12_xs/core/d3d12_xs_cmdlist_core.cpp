@@ -31,7 +31,6 @@
 
 namespace pc_compat::d3d12_internal {
 
-void InvalidateTranslatedGfxOmState(const ScarlettCommandList* list) noexcept;
 void DumpDeviceRemovedForensics(ID3D12Device* dev, const char* contextTag) noexcept;
 
 using namespace cmdlist_telemetry;
@@ -934,8 +933,8 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         self->transferResources.empty() &&
         self->clearResources.empty() &&
         self->deferredCompletionWrites.empty() &&
-        !self->hasLastViewport &&
-        !self->hasLastScissor &&
+        !self->viewportStateSet &&
+        !self->scissorStateSet &&
         self->topology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED &&
         !self->lastPipelineWasCompute &&
         (!side || (side->pendingBarrierCount == 0u && !side->pendingRegistered &&
@@ -1475,12 +1474,14 @@ HRESULT ResetCommandListWithInitialState(
     if (self->topology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED) {
         self->topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     }
-    if (self->hasLastViewport || self->lastViewportCount != 0u) {
+    if (self->viewportStateSet) {
+        self->viewportStateSet = false;
         self->lastViewport = {};
         self->hasLastViewport = false;
         self->lastViewportCount = 0u;
     }
-    if (self->hasLastScissor || self->lastScissorCount != 0u) {
+    if (self->scissorStateSet) {
+        self->scissorStateSet = false;
         self->lastScissor = {};
         self->hasLastScissor = false;
         self->lastScissorCount = 0u;
@@ -1600,12 +1601,13 @@ void STDMETHODCALLTYPE VTableClearState(
     self->activeDesktopDescriptorHeaps = {};
     self->activeDesktopDescriptorHeapCount = 0;
     ResetBoundAttachmentsInPlace(self->clearAttachments);
-    InvalidateTranslatedGfxOmState(self);
     self->topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     self->lastViewport = {};
+    self->viewportStateSet = false;
     self->hasLastViewport = false;
     self->lastViewportCount = 0u;
     self->lastScissor = {};
+    self->scissorStateSet = false;
     self->hasLastScissor = false;
     self->lastScissorCount = 0u;
     self->hasLastDepthBounds = false;
@@ -1852,7 +1854,6 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         ++self->cpuCopyMutationEpoch;
         self->computeRecording.BeginNativeSegment();
         self->graphicsRecording.BeginNativeSegment(self->desktop.Get(), !self->lastPipelineWasCompute);
-        InvalidateTranslatedGfxOmState(self);
         self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
         if (type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
             self->desktop->OMSetStencilRef(self->lastStencilRef);
@@ -2365,7 +2366,6 @@ void STDMETHODCALLTYPE VTableSetRenderTargetsX(
     ScarlettCommandList* self, UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE* targets,
     BOOL contiguous, const D3D12_CPU_DESCRIPTOR_HANDLE* depth)
 {
-    InvalidateTranslatedGfxOmState(self);
     PrepareWorkAndMarkDirty(self, kDirtyClearAttach);
     return ScarlettCommandList::SetRenderTargetsX(self, count, targets, contiguous, depth);
 }

@@ -1219,15 +1219,15 @@ struct ScarlettCommandList {
             rtvCount > 0u ? &rtvStart : nullptr,
             TRUE,
             hasDsv ? &dsvStart : nullptr);
-        if (hasLastViewport && lastViewportCount > 0u) {
+        if (viewportStateSet) {
             const UINT vpCount = (std::min)(
                 lastViewportCount, static_cast<UINT>(lastViewports.size()));
-            desktop->RSSetViewports(vpCount, lastViewports.data());
+            desktop->RSSetViewports(vpCount, vpCount ? lastViewports.data() : nullptr);
         }
-        if (hasLastScissor && lastScissorCount > 0u) {
+        if (scissorStateSet) {
             const UINT scCount = (std::min)(
                 lastScissorCount, static_cast<UINT>(lastScissors.size()));
-            desktop->RSSetScissorRects(scCount, lastScissors.data());
+            desktop->RSSetScissorRects(scCount, scCount ? lastScissors.data() : nullptr);
         }
         if (topology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED) {
             desktop->IASetPrimitiveTopology(topology);
@@ -1292,10 +1292,12 @@ struct ScarlettCommandList {
     D3D12_INDEX_BUFFER_VIEW lastNativeIbView{};
     D3D12_VIEWPORT lastViewport{};
     bool hasLastViewport = false;
+    bool viewportStateSet = false; // Includes explicit zero-count binds.
     std::array<D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> lastViewports{};
     UINT lastViewportCount = 0u;
     D3D12_RECT lastScissor{};
     bool hasLastScissor = false;
+    bool scissorStateSet = false;
     std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> lastScissors{};
     UINT lastScissorCount = 0u;
     bool hasLastDepthBounds = false;

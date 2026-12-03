@@ -724,198 +724,6 @@ UmaBufferRefreshContext MakeTranslatedBufRefreshCtx(
         recordedGpuCopy);
 }
 
-size_t TranslatedTableLeaseListCache::SetIndex(const ScarlettCommandList* list, UINT64 gen, UINT64 handle,
-                       uint64_t halfViewSig) noexcept
-{
-    uint64_t x = handle ^
-                 (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(list)) * 0x9E3779B185EBCA87ull) ^
-                 (gen * 0xBF58476D1CE4E5B9ull) ^
-                 (halfViewSig * 0x517CC1B727220A95ull);
-    x ^= x >> 30u;
-    x *= 0xBF58476D1CE4E5B9ull;
-    x ^= x >> 27u;
-    return static_cast<size_t>(x) & (kSetCount - 1u);
-}
-
-TranslatedTableLeaseListCache::Entry* TranslatedTableLeaseListCache::Find(const ScarlettCommandList* list, UINT64 gen, UINT64 copyEpoch,
-            UINT64 handle, UINT count, uint64_t digestLo, uint64_t digestHi,
-            UINT populatedEnd, uint64_t populatedDigestLo, uint64_t populatedDigestHi,
-            uint64_t bridgeEpoch, uint64_t heapGen,
-            uint64_t halfViewSig) noexcept
-{
-    const size_t setIdx = SetIndex(list, gen, handle, halfViewSig);
-    auto& ways = sets[setIdx];
-    for (size_t w = 0u; w < kWays; ++w) {
-        auto& e = ways[w];
-        if (e.list != list || e.generation != gen ||
-            e.cpuCopyEpoch != copyEpoch ||
-            e.titleHandle != handle ||
-            e.bridgeEpoch != bridgeEpoch ||
-            e.heapGen != heapGen ||
-            e.halfViewSig != halfViewSig) {
-            continue;
-        }
-        if (e.tableCount == count &&
-            e.digestLo == digestLo &&
-            e.digestHi == digestHi) {
-            return &e;
-        }
-        if (e.resolved.resolvedSpan >= count &&
-            populatedEnd > 0u &&
-            e.populatedEnd == populatedEnd &&
-            e.populatedEnd <= count &&
-            e.populatedDigestLo == populatedDigestLo &&
-            e.populatedDigestHi == populatedDigestHi) {
-            return &e;
-        }
-    }
-    return nullptr;
-}
-
-void TranslatedTableLeaseListCache::Insert(const ScarlettCommandList* list,
-            UINT64 gen,
-            UINT64 copyEpoch,
-            UINT64 handle,
-            UINT count,
-            uint64_t digestLo,
-            uint64_t digestHi,
-            UINT populatedEnd,
-            uint64_t populatedDigestLo,
-            uint64_t populatedDigestHi,
-            size_t leaseIndex,
-            const void* leasePtr,
-            bool isDirectVisible,
-            bool hasUnresolvedSlot,
-            bool umaBuffersRefreshed,
-            const gfx::ResolvedGraphicsTable& resolved,
-            UINT64 aliasTwinCreateSeq,
-            UINT64 aliasRegistryEpoch,
-            cmdlist_binding_detail::AliasTableAccess&& aliasAccess,
-            uint64_t bridgeEpoch,
-            uint64_t heapGen,
-            uint64_t halfViewSig) noexcept
-{
-    const size_t setIdx = SetIndex(list, gen, handle, halfViewSig);
-    auto& ways = sets[setIdx];
-    for (size_t w = 0u; w < kWays; ++w) {
-        if (ways[w].list == list && ways[w].generation == gen &&
-            ways[w].titleHandle == handle && ways[w].tableCount == count &&
-            ways[w].halfViewSig == halfViewSig) {
-            ways[w] = Entry{
-                list, gen, copyEpoch, handle, count, digestLo, digestHi,
-                populatedEnd, populatedDigestLo, populatedDigestHi,
-                leaseIndex, leasePtr, isDirectVisible, hasUnresolvedSlot, umaBuffersRefreshed, resolved,
-                aliasTwinCreateSeq, aliasRegistryEpoch, std::move(aliasAccess),
-                bridgeEpoch, heapGen, halfViewSig};
-            return;
-        }
-    }
-    const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & (kWays - 1u));
-    ways[victim] = Entry{
-        list, gen, copyEpoch, handle, count, digestLo, digestHi,
-        populatedEnd, populatedDigestLo, populatedDigestHi,
-        leaseIndex, leasePtr, isDirectVisible, hasUnresolvedSlot, umaBuffersRefreshed, resolved,
-        aliasTwinCreateSeq, aliasRegistryEpoch, std::move(aliasAccess),
-        bridgeEpoch, heapGen, halfViewSig};
-}
-
-TranslatedTableLeaseListCache& GetTranslatedTableLeaseListCache() noexcept
-{
-    thread_local TranslatedTableLeaseListCache s_translatedTableLeaseCache{};
-    return s_translatedTableLeaseCache;
-}
-
-void TranslatedGfxBindFilterCache::ResetOmRsState() noexcept
-{
-    streakActive = false;
-    lastTranslatedRoot = nullptr;
-    omValid = false;
-    vpValid = false;
-    scValid = false;
-    stencilValid = false;
-    blendValid = false;
-    depthBoundsValid = false;
-}
-
-void TranslatedGfxBindFilterCache::EnsureList(const ScarlettCommandList& cmdList) noexcept
-{
-    ID3D12GraphicsCommandList* const curDesktop = cmdList.desktop.Get();
-    const uint64_t currentHeapGeneration = descriptor_bridge_detail::HeapGeneration();
-    if (list != &cmdList || generation != cmdList.recordingGeneration || desktop != curDesktop ||
-        heapGeneration != currentHeapGeneration) {
-        heapGeneration = currentHeapGeneration;
-        list = &cmdList;
-        generation = cmdList.recordingGeneration;
-        desktop = curDesktop;
-        cachedHeapCount = 0u;
-        cachedHeaps = {};
-        cachedViewHeap = nullptr;
-        cachedSamplerHeap = nullptr;
-        cachedStrideRes = nullptr;
-        cachedStrideVa = 0ull;
-        cachedStrideBytes = 0ull;
-        cachedStrideValid = false;
-        hasViewportBind = false;
-        hasScissorBind = false;
-        ResetOmRsState();
-        return;
-    }
-    if (streakActive &&
-        (!cmdList.desktopGraphicsRootClobbered ||
-         cmdList.activeDesktopGraphicsRoot != lastTranslatedRoot)) {
-        ResetOmRsState();
-    }
-}
-
-void TranslatedGfxBindFilterCache::InvalidateStreak(const ScarlettCommandList* cmdList) noexcept
-{
-    if (list == cmdList) {
-        ResetOmRsState();
-    }
-}
-
-void TranslatedGfxBindFilterCache::InvalidateOm(const ScarlettCommandList* cmdList) noexcept
-{
-    if (list == cmdList) {
-        omValid = false;
-    }
-}
-
-void TranslatedGfxBindFilterCache::Invalidate(const ScarlettCommandList* cmdList) noexcept
-{
-    if (list == cmdList) {
-        list = nullptr;
-        generation = 0ull;
-        desktop = nullptr;
-        cachedHeapCount = 0u;
-        cachedHeaps = {};
-        cachedViewHeap = nullptr;
-        cachedSamplerHeap = nullptr;
-        cachedStrideRes = nullptr;
-        cachedStrideVa = 0ull;
-        cachedStrideBytes = 0ull;
-        cachedStrideValid = false;
-        hasViewportBind = false;
-        hasScissorBind = false;
-        ResetOmRsState();
-    }
-}
-
-void TranslatedGfxBindFilterCache::MarkStreakCommitted(const ScarlettCommandList& cmdList, ID3D12RootSignature* targetRoot) noexcept
-{
-    if (list == &cmdList && generation == cmdList.recordingGeneration &&
-        desktop == cmdList.desktop.Get()) {
-        lastTranslatedRoot = targetRoot;
-        streakActive = true;
-    }
-}
-
-TranslatedGfxBindFilterCache& GetTranslatedGfxBindFilterCache() noexcept
-{
-    thread_local TranslatedGfxBindFilterCache s_translatedGfxBindFilter{};
-    return s_translatedGfxBindFilter;
-}
-
 BuiltinProviderScratch& GetBuiltinProviderScratch() noexcept
 {
     thread_local BuiltinProviderScratch s_builtinScratch{};
@@ -1049,45 +857,6 @@ GraphicsTableTokenScan ScanGraphicsCpuMirrorTableTokens(
     out.allTokensMirrored = reusable && scan.allSlotsMirrored;
     out.scanCompletedNoCbv = scanned && !scan.hasCbvToken;
     return out;
-}
-
-void CommitResolvedTableLeasesToCache(
-    const ScarlettCommandList& list,
-    TranslatedResolvers& resolvers) noexcept
-{
-    const bool leasesLive = (list.dynamicTableLeasesGeneration == list.recordingGeneration);
-    for (UINT i = 0u; i < resolvers.cachedTableCount; ++i) {
-        auto& ct = resolvers.cachedTables[i];
-        if (!ct.hasTokenDigest) {
-            continue;
-        }
-        if (ct.isDirectVisible) {
-            GetTranslatedTableLeaseListCache().Insert(
-                &list, list.recordingGeneration, list.cpuCopyMutationEpoch, ct.titleHandle, ct.tableCount,
-                ct.tokenDigestLo, ct.tokenDigestHi,
-                ct.populatedEnd, ct.populatedDigestLo, ct.populatedDigestHi,
-                SIZE_MAX, nullptr, true, ct.hasUnresolvedSlot,
-                ct.umaBuffersRefreshed, ct.resolved,
-                ct.aliasTwinCreateSeq, ct.aliasRegistryEpoch, std::move(ct.aliasAccess),
-                ct.bridgeEpoch, ct.heapGen, ct.halfViewSig);
-            continue;
-        }
-        if (!leasesLive || !ct.leasePtr || ct.leaseIndex >= list.dynamicTableLeases.size()) {
-            continue;
-        }
-        auto* const lease = list.dynamicTableLeases[ct.leaseIndex].Get();
-        if (lease != ct.leasePtr) {
-            continue;
-        }
-        GetTranslatedTableLeaseListCache().Insert(
-            &list, list.recordingGeneration, list.cpuCopyMutationEpoch, ct.titleHandle, ct.tableCount,
-            ct.tokenDigestLo, ct.tokenDigestHi,
-            ct.populatedEnd, ct.populatedDigestLo, ct.populatedDigestHi,
-            ct.leaseIndex, ct.leasePtr, false, ct.hasUnresolvedSlot,
-            ct.umaBuffersRefreshed, ct.resolved,
-            ct.aliasTwinCreateSeq, ct.aliasRegistryEpoch, std::move(ct.aliasAccess),
-            ct.bridgeEpoch, ct.heapGen, ct.halfViewSig);
-    }
 }
 
 void SyncTranslatedTableUmaTextures(
@@ -1495,70 +1264,33 @@ void RecordTranslatedFrameDrawCounters(const ScarlettCommandList& list, bool isM
     }
 }
 
-void ResolveBoundDescriptorHeapsCached(
+void ResolveGraphicsDescriptorHeaps(
     const ScarlettCommandList& list,
     ID3D12DescriptorHeap*& outViewHeap,
     ID3D12DescriptorHeap*& outSamplerHeap) noexcept
 {
-    outViewHeap = nullptr;
-    outSamplerHeap = nullptr;
-    GetTranslatedGfxBindFilterCache().EnsureList(list);
-    auto& bf = GetTranslatedGfxBindFilterCache();
     const UINT count = (std::min)(
         list.activeDesktopDescriptorHeapCount,
         static_cast<UINT>(list.activeDesktopDescriptorHeaps.size()));
-    ID3D12DescriptorHeap* const h0 = (count > 0u) ? list.activeDesktopDescriptorHeaps[0] : nullptr;
-    ID3D12DescriptorHeap* const h1 = (count > 1u) ? list.activeDesktopDescriptorHeaps[1] : nullptr;
-    if (bf.cachedHeapCount == count && bf.cachedHeaps[0] == h0 && bf.cachedHeaps[1] == h1 &&
-        count > 0u) {
-        outViewHeap = bf.cachedViewHeap;
-        outSamplerHeap = bf.cachedSamplerHeap;
-        return;
-    }
     const auto heaps = binding_detail::ResolveBoundDescriptorHeaps(
         {list.activeDesktopDescriptorHeaps.data(), count});
     outViewHeap = heaps.view;
     outSamplerHeap = heaps.sampler;
-    bf.cachedHeapCount = count;
-    bf.cachedHeaps[0] = h0;
-    bf.cachedHeaps[1] = h1;
-    bf.cachedViewHeap = outViewHeap;
-    bf.cachedSamplerHeap = outSamplerHeap;
 }
 
-bool ValidateStrideBufferCached(
-    const ScarlettCommandList& list,
+bool ValidateGraphicsStrideBuffer(
     ID3D12Resource* strideBuffer,
     D3D12_GPU_VIRTUAL_ADDRESS& outVa,
     UINT64& outBytes) noexcept
 {
     outVa = 0ull;
     outBytes = 0ull;
-    if (!strideBuffer) {
-        return true;
-    }
-    GetTranslatedGfxBindFilterCache().EnsureList(list);
-    auto& bf = GetTranslatedGfxBindFilterCache();
-    if (bf.cachedStrideRes == strideBuffer) {
-        if (!bf.cachedStrideValid) {
-            return false;
-        }
-        outVa = bf.cachedStrideVa;
-        outBytes = bf.cachedStrideBytes;
-        return true;
-    }
+    if (!strideBuffer) return true;
     const auto desc = strideBuffer->GetDesc();
-    const D3D12_GPU_VIRTUAL_ADDRESS va = strideBuffer->GetGPUVirtualAddress();
+    const auto va = strideBuffer->GetGPUVirtualAddress();
     constexpr UINT64 strideBytes = UINT64{gfx::kStrideDwords} * sizeof(UINT);
-    const bool valid = (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-                        desc.Width >= strideBytes &&
-                        (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0 &&
-                        va != 0ull);
-    bf.cachedStrideRes = strideBuffer;
-    bf.cachedStrideVa = valid ? va : 0ull;
-    bf.cachedStrideBytes = valid ? desc.Width : 0ull;
-    bf.cachedStrideValid = valid;
-    if (!valid) {
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || desc.Width < strideBytes ||
+        (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0 || !va) {
         return false;
     }
     outVa = va;
@@ -1767,11 +1499,6 @@ void FormatTranslatedComputeDropSummary(char* outBuf, size_t outBufBytes) noexce
         outBuf[used++] = ']';
         outBuf[used] = '\0';
     }
-}
-
-void InvalidateTranslatedGfxOmState(const ScarlettCommandList* list) noexcept
-{
-    GetTranslatedGfxBindFilterCache().InvalidateOm(list);
 }
 
 void FormatTranslatedIndirectSkipSummary(char* outBuf, size_t outBufBytes) noexcept

@@ -4,8 +4,6 @@ namespace pc_compat::d3d12_internal {
 
 using namespace binding_detail;
 
-void InvalidateTranslatedGfxOmState(const ScarlettCommandList* list) noexcept;
-
 void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRootSignatureX(ScarlettCommandList* self, const void* titleRoot)
 {
     if (FAILED(self->recordingStatus)) {
@@ -206,6 +204,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetScissorRectsX(ScarlettCommandList
             if (values[i].bottom < values[i].top) values[i].bottom = values[i].top;
         }
         list.RSSetScissorRects(count, count ? values.data() : nullptr);
+        self->scissorStateSet = true;
         self->hasLastScissor = count > 0;
         self->lastScissorCount = count;
         if (count > 0) {
@@ -242,6 +241,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetViewportsX(ScarlettCommandList* s
             }
         }
         list.RSSetViewports(count, count ? values.data() : nullptr);
+        self->viewportStateSet = true;
         self->hasLastViewport = count > 0;
         self->lastViewportCount = count;
         if (count > 0) {
@@ -396,7 +396,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetRenderTargetsX(ScarlettCommandLis
         }
     }
     if (SUCCEEDED(self->recordingStatus)) {
-        InvalidateTranslatedGfxOmState(self);
         if (self->activePassShared && count >= 3u &&
             self->clearAttachments.color[0].resource && self->clearAttachments.depth.resource) {
             self->activePassShared->RecordGBufferTargets(
