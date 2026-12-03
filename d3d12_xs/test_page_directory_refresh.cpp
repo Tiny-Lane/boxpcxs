@@ -796,8 +796,7 @@ static int CheckInPlaceHeapCapabilityMatrix(ID3D12Device* device) {
             CHECK(SUCCEEDED(shm.Open(device, shmPage.ptr)));
             const auto& diagnostics = shm.LastNativeDiagnostics();
             if (!shm.IsCpuFallback()) {
-                CHECK(SUCCEEDED(diagnostics.hr) &&
-                      diagnostics.failureReason == ScarlettInPlaceHeapFailureReason::None);
+                CHECK(diagnostics.Succeeded());
                 CHECK(diagnostics.cpuReadbackSafe == !diagnostics.heapIsWriteCombined);
                 std::printf(
                     "PASS: ScarlettGpuSharedMemory opened native heap (cpuPage=%s wc=%d readbackSafe=%d)\n",
