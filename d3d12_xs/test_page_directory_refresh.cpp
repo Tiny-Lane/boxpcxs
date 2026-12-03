@@ -2931,7 +2931,7 @@ int main(int argc, char** argv) {
             CHECK(r1.Valid() && log.calls == 1u && log.lastBase == kVaA && log.lastSpan == 65536ull && !log.lastClear);
             auto r2 = reg->RegisterLazy(kVaB, 65536ull, bufA.Get(), bufDesc, &bufDesc);
             CHECK(r2.Valid() && log.calls == 2u && log.lastBase == kVaB && !log.lastClear);
-            CHECK(reg->AttachNative(kVaB, r2.Token(), bufA.Get(), &bufDesc));
+            CHECK(r2.AttachNative(bufA.Get(), &bufDesc));
             CHECK(log.calls == 3u && log.lastBase == kVaB && !log.lastClear);
             r2.Reset();
             CHECK(log.calls == 4u && log.lastBase == kVaB && !log.lastClear);

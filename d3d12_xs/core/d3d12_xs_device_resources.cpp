@@ -268,13 +268,9 @@ void RetireNativeResourceIdentity(void* ctx, ID3D12Resource* native) noexcept
 HRESULT MaterializeLazyUmaResource(
     void* rawCtx,
     pc_compat::ScarlettResource& self,
-    ComPtr<ID3D12Resource>& outNative,
-    UINT64& outAccountedBytes,
-    bool& outIsL1) noexcept
+    ComPtr<ID3D12Resource>& outNative) noexcept
 {
     outNative.Reset();
-    outAccountedBytes = 0ull;
-    outIsL1 = false;
 
     auto* ctx = static_cast<LazyUmaMaterializerContext*>(rawCtx);
     if (!ctx || !ctx->desktopDevice) {
@@ -421,13 +417,6 @@ HRESULT MaterializeLazyUmaResource(
         created.Get(), budget, budget ? actualBytes : 0ull, placedInL1,
         life, &RetireNativeResourceIdentity);
     if (FAILED(chargeHr)) return chargeHr;
-    if (budget) {
-        const UINT64 deferredBytes = self.LazyDeferredBytes();
-        if (deferredBytes > 0ull) {
-            budget->RecordLazyUmaFree(deferredBytes);
-        }
-    }
-
     // Non-DEFAULT materialized buffers expose native->GetGPUVirtualAddress() to the title.
     if (!ctx->isDefaultHeap && actualDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && life) {
         const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = created->GetGPUVirtualAddress();
@@ -460,9 +449,6 @@ HRESULT MaterializeLazyUmaResource(
     }
 
     outNative = std::move(created);
-    // The native backing owns its budget charge until final COM release.
-    outAccountedBytes = 0ull;
-    outIsL1 = placedInL1;
     if (actualDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
         if (const UINT64 titleVa = self.TitleAddress();
             titleVa != 0ull && life &&
@@ -2945,16 +2931,13 @@ UINT64 ScarlettDevice::ComputeMockBackingBytes(ID3D12Device& desktop, const D3D1
 }
 
 void ScarlettDevice::OnScarlettResourceDestroyed(
-    void* ctx, ID3D12Resource* nativeRes, UINT64 accountedBytes, bool isL1,
+    void* ctx, ID3D12Resource* nativeRes,
     const pc_compat::ScarlettResourceRetirement& retirement) noexcept
 {
     if (!ctx) {
         return;
     }
     auto* state = static_cast<ResourceLifecycleState*>(ctx);
-    if (auto budget = state->vramBudget.lock()) {
-        budget->RecordUmaFree(accountedBytes, isL1);
-    }
     if (nativeRes && retirement.hasSurvivingNativeBinding) {
         // Other title VAs still use the same native backing. Unlink only
         // the retired VA(s), not the shared resource or its ownership state.
@@ -3007,6 +2990,7 @@ HRESULT ScarlettDevice::WrapScarlettResource(ScarlettDevice* self, ID3D12Resourc
                                              const D3D12_RESOURCE_DESC* scarlettDesc,
                                              bool isDefaultHeap,
                                              pc_compat::ScarlettResourceDestroyHook destroyHook,
+                                             UINT64 nativeAllocationBytes, bool nativeAllocationL1,
                                              bool* outWrapped) noexcept
 {
     if (outWrapped) {
@@ -3014,10 +2998,9 @@ HRESULT ScarlettDevice::WrapScarlettResource(ScarlettDevice* self, ID3D12Resourc
     }
     if (self && self->lifecycleState) {
         const HRESULT chargeHr = pc_compat::ScarlettBackingBudgetTag::AttachResource(
-            native, self->vramBudget, self->vramBudget ? destroyHook.accountedBytes : 0ull,
-            destroyHook.isL1, self->lifecycleState, &RetireNativeResourceIdentity);
+            native, self->vramBudget, self->vramBudget ? nativeAllocationBytes : 0ull,
+            nativeAllocationL1, self->lifecycleState, &RetireNativeResourceIdentity);
         if (FAILED(chargeHr)) return chargeHr;
-        destroyHook.accountedBytes = 0ull;
     }
     const HRESULT wrapHr = pc_compat::ScarlettResource::Wrap(
         native, reinterpret_cast<UINT64>(titleAddress), backingBytes, isDefaultHeap, iid, out,
@@ -3239,8 +3222,6 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                         inPlaceHook.fn = &OnScarlettResourceDestroyed;
                         inPlaceHook.owner = inPlaceOwner;
                         inPlaceHook.ctx = self->lifecycleState.get();
-                        inPlaceHook.accountedBytes = 0ull;
-                        inPlaceHook.isL1 = false;
                     } else {
                         inPlaceHook.owner = inPlaceOwner;
                     }
@@ -3250,7 +3231,7 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                     // over the same RAM while the GPU executes the copy.
                     const HRESULT wrapHr = WrapScarlettResource(
                         self, inPlaceRes, titleAddress, inPlaceBackingBytes,
-                        iid, out, desc, /*isDefaultHeap=*/false, std::move(inPlaceHook), &wasWrapped);
+                        iid, out, desc, /*isDefaultHeap=*/false, std::move(inPlaceHook), 0ull, false, &wasWrapped);
                     if (SUCCEEDED(wrapHr) && wasWrapped && *out) {
                         static std::atomic<uint64_t> s_inPlaceUmaTrace{0};
                         if (pc_compat::ShouldSampleHotTrace(s_inPlaceUmaTrace, false)) {
@@ -3414,8 +3395,6 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
             destroyHook.fn = &OnScarlettResourceDestroyed;
             destroyHook.owner = self->lifecycleState;
             destroyHook.ctx = nullptr;
-            destroyHook.accountedBytes = 0ull;
-            destroyHook.isL1 = false;
             destroyHook.lazyDeferredBytes = estBytes;
             destroyHook.lazyDestroyFn = &OnScarlettLazyResourceDestroyed;
         }
@@ -3555,11 +3534,10 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         pc_compat::ScarlettResourceDestroyHook destroyHook{};
         if (self->lifecycleState) {
             destroyHook = pc_compat::ScarlettResourceDestroyHook{
-                &OnScarlettResourceDestroyed, self->lifecycleState, nullptr,
-                actualBytes, placedInL1};
+                &OnScarlettResourceDestroyed, self->lifecycleState, nullptr};
         }
         hr = WrapScarlettResource(self, nativeResource.Get(), titleAddress, backingBytes,
-                                  iid, out, desc, isDefaultHeap, std::move(destroyHook));
+                                  iid, out, desc, isDefaultHeap, std::move(destroyHook), actualBytes, placedInL1);
         if (SUCCEEDED(hr) && titleAddress != nullptr &&
             native.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
             (isRtOrDs || (native.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0u)) {
@@ -3647,13 +3625,12 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommittedResourceX(
                         pc_compat::ScarlettResourceDestroyHook destroyHook{};
                         if (self->lifecycleState) {
                             destroyHook = pc_compat::ScarlettResourceDestroyHook{
-                                &OnScarlettResourceDestroyed, self->lifecycleState, nullptr,
-                                accountedBytes, placedInL1};
+                                &OnScarlettResourceDestroyed, self->lifecycleState, nullptr};
                         }
                         void* wrapped = nullptr;
                         if (SUCCEEDED(WrapScarlettResource(self, nativeRes.Get(), nullptr, backingBytes,
                                                            iid, &wrapped, desc, true,
-                                                           std::move(destroyHook)))) {
+                                                           std::move(destroyHook), accountedBytes, placedInL1))) {
                             static_cast<IUnknown*>(*out)->Release();
                             *out = wrapped;
                         }
@@ -3691,11 +3668,10 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommittedResourceX(
             pc_compat::ScarlettResourceDestroyHook destroyHook{};
             if (self->lifecycleState) {
                 destroyHook = pc_compat::ScarlettResourceDestroyHook{
-                    &OnScarlettResourceDestroyed, self->lifecycleState, nullptr,
-                    info.SizeInBytes, true};
+                    &OnScarlettResourceDestroyed, self->lifecycleState, nullptr};
             }
             finalStatus = WrapScarlettResource(self, resource.Get(), titleMemory, info.SizeInBytes,
-                                               iid, out, desc, true, std::move(destroyHook));
+                                               iid, out, desc, true, std::move(destroyHook), info.SizeInBytes, true);
             if (FAILED(finalStatus) && titleMemory) {
                 VirtualFree(titleMemory, 0u, MEM_RELEASE);
                 titleMemory = nullptr;

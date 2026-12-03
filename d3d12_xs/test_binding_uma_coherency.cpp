@@ -878,14 +878,11 @@ static int TestAmbientViews()
     {
         ScarlettResourceLazySpec spec{};
         spec.ctx = device.Get();
-        spec.fn = [](void* rawCtx, ScarlettResource& self, ComPtr<ID3D12Resource>& native,
-                     UINT64& outBytes, bool& outIsL1) noexcept -> HRESULT {
+        spec.fn = [](void* rawCtx, ScarlettResource& self, ComPtr<ID3D12Resource>& native) noexcept -> HRESULT {
             auto* dev = static_cast<ID3D12Device*>(rawCtx);
             const D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_DEFAULT,
                 D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
             const auto desc = self.PlannedNativeDesc();
-            outBytes = 65536ull;
-            outIsL1 = true;
             return dev->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
                 D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(native.GetAddressOf()));
         };
@@ -1647,8 +1644,7 @@ static int TestLazyDirectVisibleMaterialization()
         td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         ScarlettResourceLazySpec spec{};
         spec.ctx = device.Get();
-        spec.fn = [](void* rawCtx, ScarlettResource& self, ComPtr<ID3D12Resource>& outNat,
-                     UINT64& outBytes, bool& outIsL1) noexcept -> HRESULT {
+        spec.fn = [](void* rawCtx, ScarlettResource& self, ComPtr<ID3D12Resource>& outNat) noexcept -> HRESULT {
             auto* dev = static_cast<ID3D12Device*>(rawCtx);
             D3D12_HEAP_PROPERTIES hp{};
             hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -1656,8 +1652,6 @@ static int TestLazyDirectVisibleMaterialization()
             const HRESULT hr = dev->CreateCommittedResource(
                 &hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON,
                 nullptr, IID_PPV_ARGS(outNat.GetAddressOf()));
-            outBytes = 65536ull;
-            outIsL1 = true;
             return hr;
         };
         spec.desktopDevice = device.Get();
@@ -3017,7 +3011,7 @@ static int TestNativeBackingRetirement()
     state->nativeBufferGpuVas.Register(identity, gpuVa, desc.Width);
     auto wrap = [&](UINT64 base, ComPtr<ID3D12Resource>& out) {
         ScarlettResourceDestroyHook hook{&ScarlettDevice::OnScarlettResourceDestroyed,
-            state, nullptr, 0ull, false};
+            state, nullptr};
         return SUCCEEDED(ScarlettResource::Wrap(identity, base, desc.Width, true,
             __uuidof(ID3D12Resource), reinterpret_cast<void**>(out.GetAddressOf()),
             registry, &desc, std::move(hook)));
@@ -3053,12 +3047,12 @@ static int TestNativeBackingRetirement()
     ScarlettResourceDestroyHook pausedHook{};
     pausedHook.ctx = &paused;
     pausedHook.owner = state;
-    pausedHook.fn = +[](void* ctx, ID3D12Resource* resource, UINT64 bytes, bool l1,
+    pausedHook.fn = +[](void* ctx, ID3D12Resource* resource,
                         const ScarlettResourceRetirement& retirement) noexcept {
         auto& pause = *static_cast<PausedCleanup*>(ctx);
         SetEvent(pause.entered);
         if (WaitForSingleObject(pause.proceed, 10000) == WAIT_OBJECT_0) {
-            ScarlettDevice::OnScarlettResourceDestroyed(pause.state, resource, bytes, l1, retirement);
+            ScarlettDevice::OnScarlettResourceDestroyed(pause.state, resource, retirement);
             pause.finished.store(true, std::memory_order_release);
         }
     };
@@ -3139,6 +3133,64 @@ static int TestNativeBackingRetirement()
         "lazy attach succeeds after retirement completion")) return 1;
     deferred.Reset();
     std::puts("PASS: concurrent registered alias retirement excludes rebind and lazy attach; surviving raw UAV and unrelated registrations remain valid");
+
+    // A stale secondary token must not publish the primary alone.
+    auto stale = registry->RegisterLazy(a, desc.Width, unrelated.Get(), desc);
+    registry->Clear();
+    auto fresh = registry->RegisterLazy(b, desc.Width, unrelated.Get(), desc);
+    ScarlettResourceAddressRegistry::SpanMetadata meta{};
+    if (!check(fresh.Valid() && !registry->AttachNativeBindings(fresh, &stale, identity, &desc) &&
+        registry->TryPeekAnyMetadata(b, meta) && !meta.hasNative,
+        "stale secondary token leaves primary deferred")) return 1;
+    fresh.Reset();
+    stale.Reset();
+
+    // A real lazy proxy has both an explicit title VA and a separately
+    // reserved CPU shadow when that VA is not writable on the host.
+    auto gate = registry->Register(a + 4 * desc.Width, desc.Width, identity, &desc);
+    auto retiring = gate.Reset();
+    ScarlettResourceLazySpec spec{};
+    spec.ctx = identity;
+    spec.desktopDevice = device.Get();
+    spec.nativeDesc = desc;
+    spec.estBytes = desc.Width;
+    spec.fn = +[](void* ctx, ScarlettResource&, ComPtr<ID3D12Resource>& out) noexcept -> HRESULT {
+        out = static_cast<ID3D12Resource*>(ctx);
+        return S_OK;
+    };
+    ScarlettResourceDestroyHook lazyHook{};
+    lazyHook.owner = state;
+    lazyHook.fn = &ScarlettDevice::OnScarlettResourceDestroyed;
+    lazyHook.lazyDestroyFn = &ScarlettDevice::OnScarlettLazyResourceDestroyed;
+    lazyHook.lazyDeferredBytes = desc.Width;
+    budget->RecordLazyUmaAlloc(desc.Width);
+    ComPtr<ID3D12Resource> lazy;
+    if (FAILED(ScarlettResource::CreateLazy(spec, a, desc.Width, true, IID_PPV_ARGS(&lazy),
+        registry, &desc, std::move(lazyHook)))) return 2;
+    auto* proxy = ScarlettResource::TryFromResource(lazy.Get());
+    void* shadow = nullptr;
+    if (!check(proxy && SUCCEEDED(lazy->Map(0, nullptr, &shadow)) && shadow,
+        "lazy proxy reserves second VA")) return 1;
+    const auto shadowVa = reinterpret_cast<UINT64>(shadow);
+    if (!check(shadowVa != a, "separate owned backing")) return 1;
+    if (!check(!proxy->EnsureNative() && !proxy->IsMaterialized() &&
+        registry->TryPeekAnyMetadata(a, meta) && !meta.hasNative &&
+        registry->TryPeekAnyMetadata(shadowVa, meta) && !meta.hasNative &&
+        budget->SnapshotStats().liveLazyDeferredUmaBytes == desc.Width &&
+        budget->SnapshotStats().liveUmaL1Bytes == desc.Width,
+        "failed materialization preserves both deferred bindings and estimate")) return 1;
+    retiring.retirement.reset();
+    if (!check(proxy->EnsureNative() == identity && proxy->IsMaterialized() &&
+        registry->TryPeekAnyMetadata(a, meta) && meta.nativeIdentity == reinterpret_cast<UINT64>(identity) &&
+        registry->TryPeekAnyMetadata(shadowVa, meta) && meta.nativeIdentity == reinterpret_cast<UINT64>(identity) &&
+        budget->SnapshotStats().liveLazyDeferredUmaBytes == 0,
+        "retry atomically publishes both bindings and releases deferred charge")) return 1;
+    lazy->Unmap(0, nullptr);
+    lazy.Reset();
+    if (!check(budget->SnapshotStats().liveLazyDeferredUmaBytes == 0 &&
+        budget->SnapshotStats().liveUmaL1Bytes == desc.Width,
+        "destruction does not subtract deferred or native charge twice")) return 1;
+    std::puts("PASS: lazy two-VA attachment is transactional; failed publication preserves deferred charge, retry releases it once");
 
     ComPtr<ID3D12Resource> first, sameBase, second;
     if (!wrap(a, first) || !wrap(a, sameBase) || !wrap(b, second)) return 2;

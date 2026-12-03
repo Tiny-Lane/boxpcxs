@@ -148,7 +148,7 @@ public:
             if (!owner_ || token_ == 0ull) {
                 return false;
             }
-            return owner_->AttachNative(baseAddress_, token_, native, actualDesc);
+            return owner_->AttachNativeBindings(*this, nullptr, native, actualDesc);
         }
 
         BindingRemoval Reset() noexcept;
@@ -187,9 +187,11 @@ public:
                               const D3D12_RESOURCE_DESC* scarlettDesc = nullptr,
                               TryAddRefProxyFn tryAddRefProxy = nullptr) noexcept;
 
-    // Attaches a newly materialized native ID3D12Resource to an existing lazy registration.
-    bool AttachNative(UINT64 baseAddress, UINT64 token, ID3D12Resource* native,
-                      const D3D12_RESOURCE_DESC* actualDesc = nullptr) noexcept;
+    // Attach both proxy registrations in one transaction. A missing/stale
+    // token or retirement conflict must leave every entry unmaterialized.
+    bool AttachNativeBindings(const Registration& primary, const Registration* secondary,
+                              ID3D12Resource* native,
+                              const D3D12_RESOURCE_DESC* actualDesc = nullptr) noexcept;
 
     // Exact-base buffer resolver.
     // Prefers the newest compatible BUFFER resource placed at the exact base

@@ -1287,54 +1287,59 @@ ScarlettResourceAddressRegistry::Registration ScarlettResourceAddressRegistry::R
     }
 }
 
-bool ScarlettResourceAddressRegistry::AttachNative(
-    UINT64 baseAddress, UINT64 token, ID3D12Resource* native,
-    const D3D12_RESOURCE_DESC* actualDesc) noexcept
+bool ScarlettResourceAddressRegistry::AttachNativeBindings(
+    const Registration& primary, const Registration* secondary,
+    ID3D12Resource* native, const D3D12_RESOURCE_DESC* actualDesc) noexcept
 {
-    if (!baseAddress || !token || !native) {
-        return false;
-    }
+    if (!native) return false;
     try {
         ScopedWriteLock lock(*this);
-        const auto tokenIt = entriesByToken_.find(token);
-        if (tokenIt == entriesByToken_.end() || tokenIt->second.baseAddress != baseAddress) {
-            return false;
+        Entry* targets[2]{};
+        size_t count = 0;
+        for (const Registration* binding : {&primary, secondary}) {
+            if (!binding || !binding->Valid()) continue;
+            if (binding->owner_.get() != this) return false;
+            const auto it = entriesByToken_.find(binding->token_);
+            if (it == entriesByToken_.end() ||
+                it->second.baseAddress != binding->baseAddress_) return false;
+            auto* target = &it->second;
+            if (target->native) {
+                if (target->native != native) return false;
+                continue;
+            }
+            if (count && targets[0] == target) continue;
+            targets[count++] = target;
         }
-        Entry* target = &tokenIt->second;
-        if (target->native != nullptr) {
-            return target->native == native;
-        }
+        if (!count) return true;
         if (const auto it = entriesByNative_.find(native);
             it != entriesByNative_.end() && it->second.pendingRetirements) return false;
-        if (target->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
-            target->scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
-            (actualDesc != nullptr && actualDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
-            lock.MarkBuffersMutated();
-        }
-        const D3D12_RESOURCE_DESC prevDesc = target->desc;
-        target->native = native;
-        if (actualDesc) {
-            target->desc = *actualDesc;
-        }
-        bool addedNativeVec = false;
+
+        // Finish all potentially allocating operations before publishing any
+        // entry. Readers are excluded by the same registry write transaction.
         try {
-            entriesByNative_[native].entries.push_back(target);
-            addedNativeVec = true;
-            nativeTable_.Upsert(native, target);
+            auto& entries = entriesByNative_[native].entries;
+            entries.reserve(entries.size() + count);
+            nativeTable_.Upsert(native, targets[count - 1]);
+            for (size_t i = 0; i < count; ++i) entries.push_back(targets[i]);
         } catch (...) {
-            if (addedNativeVec) {
-                EraseEntryPtrPreserveOrderLocked(entriesByNative_, native, target);
-            } else {
-                EraseIfEmptyLocked(entriesByNative_, native);
-            }
-            target->native = nullptr;
-            target->desc = prevDesc;
+            EraseIfEmptyLocked(entriesByNative_, native);
             return false;
         }
-        if (actualDesc && actualDesc->Dimension != prevDesc.Dimension) {
-            UpdateEntryDimensionLocked(*target);
+        for (size_t i = 0; i < count; ++i) {
+            auto& target = *targets[i];
+            if (target.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+                target.scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+                (actualDesc && actualDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
+                lock.MarkBuffersMutated();
+            }
+            const auto prevDimension = target.desc.Dimension;
+            target.native = native;
+            if (actualDesc) target.desc = *actualDesc;
+            if (target.desc.Dimension != prevDimension) UpdateEntryDimensionLocked(target);
         }
-        NotifyVaMutationLocked(baseAddress, target->backingBytes, false);
+        for (size_t i = 0; i < count; ++i) {
+            NotifyVaMutationLocked(targets[i]->baseAddress, targets[i]->backingBytes, false);
+        }
         return true;
     } catch (...) {
         return false;

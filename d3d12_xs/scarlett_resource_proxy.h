@@ -209,9 +209,7 @@ struct ScarlettResourceLazyHandle {
 using ScarlettResourceMaterializerFn = HRESULT (*)(
     void* ctx,
     ScarlettResource& self,
-    Microsoft::WRL::ComPtr<ID3D12Resource>& outNative,
-    UINT64& outAccountedBytes,
-    bool& outIsL1) noexcept;
+    Microsoft::WRL::ComPtr<ID3D12Resource>& outNative) noexcept;
 
 struct ScarlettResourceLazySpec {
     ScarlettResourceMaterializerFn fn = nullptr;
@@ -235,8 +233,8 @@ struct ScarlettResourceRetirement {
 };
 
 using ScarlettResourceDestroyCallback =
-    void (*)(void* ctx, ID3D12Resource* nativeResource, UINT64 accountedBytes,
-             bool isL1, const ScarlettResourceRetirement& retirement) noexcept;
+    void (*)(void* ctx, ID3D12Resource* nativeResource,
+             const ScarlettResourceRetirement& retirement) noexcept;
 
 using ScarlettResourceLazyDestroyCallback =
     void (*)(void* ctx, ScarlettResource* self, UINT64 lazyDeferredBytes) noexcept;
@@ -245,8 +243,6 @@ struct ScarlettResourceDestroyHook {
     ScarlettResourceDestroyCallback fn = nullptr;
     std::shared_ptr<void> owner;
     void* ctx = nullptr;
-    UINT64 accountedBytes = 0ull;
-    bool isL1 = false;
     UINT64 lazyDeferredBytes = 0ull;
     ScarlettResourceLazyDestroyCallback lazyDestroyFn = nullptr;
 };
@@ -264,8 +260,6 @@ struct ScarlettResourceDestroyHook {
 class __declspec(uuid("a3e91f62-4b8c-4d71-9f2a-7c51d8e06b44"))
 ScarlettResource final : public ID3D12Resource {
 public:
-    using DestroyCallback = ScarlettResourceDestroyCallback;
-
     struct Stats {
         UINT64 gpuVaCalls = 0;
         UINT64 titleAddressHits = 0;
@@ -319,21 +313,6 @@ public:
         return S_OK;
     }
 
-    static HRESULT Wrap(ID3D12Resource* native, UINT64 titleAddress, UINT64 backingBytes,
-                        bool isDefaultHeap, REFIID iid, void** out,
-                        const std::shared_ptr<ScarlettResourceAddressRegistry>& registry,
-                        const D3D12_RESOURCE_DESC* scarlettDesc,
-                        DestroyCallback destroyFn,
-                        void* destroyCtx = nullptr,
-                        UINT64 accountedBytes = 0ull,
-                        bool isAccountedL1 = false,
-                        std::shared_ptr<void> destroyOwner = nullptr) noexcept
-    {
-        return Wrap(native, titleAddress, backingBytes, isDefaultHeap, iid, out, registry, scarlettDesc,
-                    ScarlettResourceDestroyHook{destroyFn, std::move(destroyOwner), destroyCtx,
-                                                accountedBytes, isAccountedL1});
-    }
-
     // Creates a lazy ScarlettResource proxy that allocates 0 bytes of Desktop GPU
     // VRAM/L0 until EnsureNative() / Unwrap() is first invoked.
     static HRESULT CreateLazy(
@@ -371,8 +350,6 @@ public:
             return E_OUTOFMEMORY;
         }
 
-        destroyHook.accountedBytes = 0ull;
-        destroyHook.isL1 = false;
         if (destroyHook.lazyDeferredBytes == 0ull) {
             destroyHook.lazyDeferredBytes = spec.estBytes;
         }
@@ -554,34 +531,29 @@ public:
         AcquireSRWLockExclusive(&nativeLock_);
         if (!nativeMaterialized_.load(std::memory_order_relaxed) && lazySpec_.fn) {
             Microsoft::WRL::ComPtr<ID3D12Resource> created;
-            UINT64 accountedBytes = 0ull;
-            bool isL1 = false;
             void* const ctx = lazySpec_.ctx ? lazySpec_.ctx : lazySpec_.owner.get();
-            const HRESULT hr = lazySpec_.fn(ctx, *this, created, accountedBytes, isL1);
+            const HRESULT hr = lazySpec_.fn(ctx, *this, created);
             if (SUCCEEDED(hr) && created) {
                 const D3D12_RESOURCE_DESC actualDesc = created->GetDesc();
                 const bool castable = IsResourcePackedHdrCastable(created.Get());
-                native_ = std::move(created);
-                accountedBytes_.store(accountedBytes, std::memory_order_release);
-                isAccountedL1_.store(isL1, std::memory_order_release);
-                lazyDeferredBytes_.store(0ull, std::memory_order_release);
-                packedHdrCastable_.store(castable, std::memory_order_release);
-                destroyHook_.accountedBytes = accountedBytes;
-                destroyHook_.isL1 = isL1;
-                destroyHook_.lazyDeferredBytes = 0ull;
-                if (registration_.Valid()) {
-                    registration_.AttachNative(native_.Get(), &actualDesc);
-                }
-                nativeMaterialized_.store(true, std::memory_order_release);
                 AcquireSRWLockExclusive(&backingLock_);
-                if (ownedRegistration_.Valid()) {
-                    ownedRegistration_.AttachNative(native_.Get(), &actualDesc);
+                const bool attached = !registry_ || registry_->AttachNativeBindings(
+                    registration_, &ownedRegistration_, created.Get(), &actualDesc);
+                if (attached) {
+                    native_ = std::move(created);
+                    packedHdrCastable_.store(castable, std::memory_order_release);
+                    nativeMaterialized_.store(true, std::memory_order_release);
                 }
                 ReleaseSRWLockExclusive(&backingLock_);
-                lazySpec_.fn = nullptr;
-                lazySpec_.ctx = nullptr;
-                releasedSpecOwner = std::move(lazySpec_.owner);
-                sLazyResourcesMaterialized_.fetch_add(1ull, std::memory_order_relaxed);
+                if (attached) {
+                    ReleaseDeferredCharge();
+                    lazySpec_.fn = nullptr;
+                    lazySpec_.ctx = nullptr;
+                    releasedSpecOwner = std::move(lazySpec_.owner);
+                    sLazyResourcesMaterialized_.fetch_add(1ull, std::memory_order_relaxed);
+                }
+                // Failed attachment keeps the deferred proxy retryable.
+                // The candidate's native lifetime tag owns its charge.
             }
         }
         ID3D12Resource* result = nativeMaterialized_.load(std::memory_order_acquire) ? native_.Get() : nullptr;
@@ -621,11 +593,6 @@ public:
     }
     [[nodiscard]] D3D12_RESOURCE_STATES InitialState() const noexcept { return initialState_; }
     [[nodiscard]] UINT64 EstimatedBytes() const noexcept { return estBytes_; }
-    [[nodiscard]] UINT64 LazyDeferredBytes() const noexcept
-    {
-        return lazyDeferredBytes_.load(std::memory_order_acquire);
-    }
-
     [[nodiscard]] UINT64 TitleAddress() const noexcept { return titleAddress_; }
     [[nodiscard]] const D3D12_RESOURCE_DESC& ScarlettDesc() const noexcept { return scarlettDesc_; }
     [[nodiscard]] D3D12_RESOURCE_DESC1 BuildScarlettDesc1() const noexcept
@@ -967,10 +934,7 @@ private:
           isDefaultHeap_(isDefaultHeap),
           scarlettDesc_(scarlettDesc),
           registry_(registry),
-          destroyHook_(std::move(destroyHook)),
-          accountedBytes_(destroyHook_.accountedBytes),
-          isAccountedL1_(destroyHook_.isL1),
-          lazyDeferredBytes_(destroyHook_.lazyDeferredBytes)
+          destroyHook_(std::move(destroyHook))
     {
         if (registry_ && titleAddress_ != 0ull) {
             // A materialized title buffer still needs its CPU backing owner
@@ -1004,10 +968,7 @@ private:
           isDefaultHeap_(isDefaultHeap),
           scarlettDesc_(scarlettDesc),
           registry_(registry),
-          destroyHook_(std::move(destroyHook)),
-          accountedBytes_(0ull),
-          isAccountedL1_(false),
-          lazyDeferredBytes_(destroyHook_.lazyDeferredBytes)
+          destroyHook_(std::move(destroyHook))
     {
         lazySpec_.registry.reset();
         if (lazyHandle_) {
@@ -1016,6 +977,18 @@ private:
         if (registry_ && titleAddress_ != 0ull) {
             registration_ = registry_->RegisterLazy(titleAddress_, mapBytes_, this, plannedNativeDesc_,
                                                     &scarlettDesc_, &TryAddRefComPtr);
+        }
+    }
+
+    // A deferred estimate is released exactly once, on successful native
+    // publication or destruction before publication. Native charges live
+    // exclusively on ScarlettBackingBudgetTag, never on a proxy.
+    void ReleaseDeferredCharge() noexcept
+    {
+        const UINT64 bytes = std::exchange(destroyHook_.lazyDeferredBytes, 0ull);
+        if (bytes && destroyHook_.lazyDestroyFn) {
+            void* ctx = destroyHook_.ctx ? destroyHook_.ctx : destroyHook_.owner.get();
+            destroyHook_.lazyDestroyFn(ctx, this, bytes);
         }
     }
 
@@ -1042,14 +1015,9 @@ private:
             }
         }
         void* const hookCtx = destroyHook_.ctx ? destroyHook_.ctx : destroyHook_.owner.get();
-        const UINT64 deferredBytes = lazyDeferredBytes_.load(std::memory_order_acquire);
-        const UINT64 accounted = accountedBytes_.load(std::memory_order_acquire);
-        const bool isL1 = isAccountedL1_.load(std::memory_order_acquire);
-        if (destroyHook_.lazyDestroyFn) {
-            destroyHook_.lazyDestroyFn(hookCtx, this, deferredBytes);
-        }
-        if (destroyHook_.fn && (native_.Get() != nullptr || accounted != 0ull)) {
-            destroyHook_.fn(hookCtx, native_.Get(), accounted, isL1, retirement);
+        ReleaseDeferredCharge();
+        if (destroyHook_.fn && native_) {
+            destroyHook_.fn(hookCtx, native_.Get(), retirement);
         }
         void* backing = ownedBacking_.exchange(nullptr, std::memory_order_acq_rel);
         if (backing) {
@@ -1235,9 +1203,6 @@ private:
     ScarlettResourceAddressRegistry::Registration registration_;
     ScarlettResourceAddressRegistry::Registration ownedRegistration_;
     ScarlettResourceDestroyHook destroyHook_{};
-    std::atomic<UINT64> accountedBytes_{0};
-    std::atomic<bool> isAccountedL1_{false};
-    std::atomic<UINT64> lazyDeferredBytes_{0};
 
     inline static std::atomic<UINT64> sGpuVaCalls_{0};
     inline static std::atomic<UINT64> sTitleAddressHits_{0};

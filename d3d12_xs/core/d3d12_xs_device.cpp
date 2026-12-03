@@ -1583,13 +1583,12 @@ inline void FinalizeCreatedDesktopResource(
         // Placed resources alias memory already owned by pHeap (accountVram == false ->
         // 0 accountedBytes), while committed resources account their own allocation.
         destroyHook = pc_compat::ScarlettResourceDestroyHook{
-            &ScarlettDevice::OnScarlettResourceDestroyed, self->lifecycleState, nullptr,
-            accountedBytes, placedInL1};
+            &ScarlettDevice::OnScarlettResourceDestroyed, self->lifecycleState, nullptr};
     }
     void* wrapped = nullptr;
     if (SUCCEEDED(ScarlettDevice::WrapScarlettResource(
             self, nativeRes.Get(), nullptr, backingBytes, riid, &wrapped,
-            &requestedDesc, isDefaultHeap, std::move(destroyHook))) &&
+            &requestedDesc, isDefaultHeap, std::move(destroyHook), accountedBytes, placedInL1)) &&
         wrapped) {
         static_cast<IUnknown*>(*ppvResource)->Release();
         *ppvResource = wrapped;
