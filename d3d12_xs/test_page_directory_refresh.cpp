@@ -1927,6 +1927,9 @@ int main() {
         ScarlettTranslatedPageDirectory tailDirectory;
         CHECK(SUCCEEDED(tailDirectory.Initialize(device.Get(), {}, ranges, &journal, tailConfig)));
         CHECK(tailDirectory.MapPage(first));
+        const auto initialMirror = tailDirectory.SnapshotStats();
+        CHECK(initialMirror.arenaMirrorReservedBytes == 2 * pageBytes);
+        CHECK(initialMirror.arenaMirrorCommittedBytes == pageBytes);
         {
             CHECK(SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(tailHeap.GetAddressOf()))));
             auto tailRun = run;
@@ -1965,6 +1968,8 @@ int main() {
         }
         const auto tailStats = tailDirectory.SnapshotStats();
         CHECK(tailStats.arenaPageCount == 3 && tailStats.arenaCount == 2);
+        CHECK(tailStats.arenaMirrorReservedBytes == 3 * pageBytes);
+        CHECK(tailStats.arenaMirrorCommittedBytes == 3 * pageBytes);
         CHECK(tailDirectory.PrepareSubmissionUpload(qd.Type, upload) == S_OK);
         CHECK(tailDirectory.SnapshotStats().arenaSubmitRefreshPages == tailStats.arenaSubmitRefreshPages + 3);
         CHECK(tailDirectory.SnapshotStats().arenaPageUploads == tailStats.arenaPageUploads + 3);
@@ -1973,9 +1978,14 @@ int main() {
         CHECK(tailDirectory.UnmapArenaPage(first + 3));
         CHECK(tailDirectory.UnmapArenaPage(first));
         CHECK(tailDirectory.UnmapArenaPage(first + 2));
-        CHECK(tailDirectory.SnapshotStats().arenaPageCount == 0);
+        const auto emptyMirror = tailDirectory.SnapshotStats();
+        CHECK(emptyMirror.arenaPageCount == 0);
+        CHECK(emptyMirror.arenaMirrorReservedBytes == 3 * pageBytes);
+        CHECK(emptyMirror.arenaMirrorCommittedBytes == 0);
         CHECK(tailDirectory.MapPage(first + 3) && tailDirectory.MapPage(first) && tailDirectory.MapPage(first + 2));
-        CHECK(tailDirectory.SnapshotStats().arenaCount == 2);
+        const auto recommittedMirror = tailDirectory.SnapshotStats();
+        CHECK(recommittedMirror.arenaCount == 2);
+        CHECK(recommittedMirror.arenaMirrorCommittedBytes == 3 * pageBytes);
         std::puts("PASS: partial arena budget and repeated slot reclamation preserve exact live dirty work");
 
         // Two packed sources: one valid header with an unmapped second

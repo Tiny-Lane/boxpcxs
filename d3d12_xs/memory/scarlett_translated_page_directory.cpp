@@ -1367,6 +1367,10 @@ ScarlettTranslatedPageDirectory::Stats ScarlettTranslatedPageDirectory::Snapshot
     s.arenaCount = static_cast<uint32_t>(m.arenas.size());
     s.populatedPageCount = m.populatedPageCount;
     s.arenaPageCount = static_cast<uint32_t>(m.heldArenaPages.size());
+    for (const auto& arena : m.arenas) {
+        s.arenaMirrorReservedBytes += arena.mirrorReservedBytes;
+        s.arenaMirrorCommittedBytes += arena.mirrorCommittedBytes;
+    }
     s.boundHeapCount = static_cast<uint32_t>(m.heaps.size());
     s.faultsDrained = m.faultsDrained;
     s.faultPagesMapped = m.faultPagesMapped;

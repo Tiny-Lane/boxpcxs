@@ -170,7 +170,7 @@ bool ScarlettTranslatedPageDirectory::Impl::EnsureArenaSlotAvailable(
                     (void)gpuBuf->SetName(L"ScarlettSlotMemory_ArenaGpu");
                     cpuMem = ::VirtualAlloc(
                         nullptr, static_cast<SIZE_T>(arenaBytes),
-                        MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                        MEM_RESERVE, PAGE_READWRITE);
                     allocOk = (cpuMem != nullptr);
                 }
             }
@@ -213,6 +213,7 @@ bool ScarlettTranslatedPageDirectory::Impl::EnsureArenaSlotAvailable(
             Arena arena{};
             arena.gpuBuffer = std::move(gpuBuf);
             arena.cpuMirror = static_cast<uint8_t*>(cpuMem);
+            arena.mirrorReservedBytes = arenaBytes;
             arena.copyIndex = copyIndex;
             arena.currentState = D3D12_RESOURCE_STATE_COMMON;
             if (auto budget = ScarlettVramBudget::GetPrimaryInstance(); budget && arenaBytes > 0ull) {
@@ -277,6 +278,13 @@ bool ScarlettTranslatedPageDirectory::Impl::ReclaimArenaPageLocked(uint64_t page
     if (it->second.lifetimeLease && it->second.lifetimeLease.use_count() > 1) {
         return false;
     }
+    // A leased page may still be sampled or read back by another queue. Only
+    // decommit after the existing lifetime check, before publishing a free slot.
+    Arena& arena = arenas[it->second.arenaIndex];
+    if (!::VirtualFree(arena.cpuMirror + it->second.offsetInArena, kPageBytes, MEM_DECOMMIT)) {
+        return false;
+    }
+    arena.mirrorCommittedBytes -= kPageBytes;
     if (it->second.readOnlyGuardTracked) {
         ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(
             it->second.readOnlyGuardPrimaryPage, kPageBytes);
@@ -611,7 +619,17 @@ bool ScarlettTranslatedPageDirectory::Impl::MapPageWithLock(
     }
 
     Arena& arena = arenas[slot.arenaIndex];
-    std::memcpy(arena.cpuMirror + slot.offsetInArena, capture->bytes.data(), kPageBytes);
+    // Reserve the full address range once; commit only a validated live slot.
+    // No mirror access is permitted before this commit succeeds.
+    uint8_t* const mirrorPage = arena.cpuMirror + slot.offsetInArena;
+    if (!::VirtualAlloc(mirrorPage, kPageBytes, MEM_COMMIT, PAGE_READWRITE)) {
+        if (capture->preArm.armed) {
+            readOnlyPageGuard.DisarmRange(capture->preArm.primaryPage, kPageBytes);
+        }
+        return false;
+    }
+    arena.mirrorCommittedBytes += kPageBytes;
+    std::memcpy(mirrorPage, capture->bytes.data(), kPageBytes);
 
     HeldArenaPage held{};
     held.physicalPfn = capture->preIdentity.pfn;

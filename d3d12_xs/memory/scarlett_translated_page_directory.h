@@ -234,6 +234,9 @@ public:
         uint32_t arenaCount = 0u;
         uint32_t populatedPageCount = 0u;
         uint32_t arenaPageCount = 0u;
+        // CPU mirror only, excluding GPU resource and driver allocations.
+        uint64_t arenaMirrorReservedBytes = 0ull;
+        uint64_t arenaMirrorCommittedBytes = 0ull;
         uint32_t boundHeapCount = 0u;
         uint64_t faultsDrained = 0ull;
         uint64_t faultPagesMapped = 0ull;
