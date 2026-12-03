@@ -2864,9 +2864,11 @@ static int TestHalfViewAndCrossThreadCbvActiveSharing()
         std::puts("FAIL: DESC-SHARE-01 SRV creation failed");
         return 1;
     }
-    D3D12_CONSTANT_BUFFER_VIEW_DESC cbvIn{cbvAddr, cbvBytes};
-    if (FAILED(bridge.CreateConstantBufferView(&cbvIn, {static_cast<SIZE_T>(visBase + (tblIdx + 1u) * inc)})) ||
-        FAILED(bridge.CreateConstantBufferView(&cbvIn, {static_cast<SIZE_T>(visBase + (tblIdx + 5u) * inc)}))) {
+    // A native D3D12 CBV needs the staged GPU VA, never the title CPU pointer.
+    // Preserve the title address in the token so later resolves restage content.
+    D3D12_CONSTANT_BUFFER_VIEW_DESC cbvIn = descA2;
+    if (FAILED(bridge.CreateConstantBufferView(&cbvIn, {static_cast<SIZE_T>(visBase + (tblIdx + 1u) * inc)}, cbvAddr, cbvBytes)) ||
+        FAILED(bridge.CreateConstantBufferView(&cbvIn, {static_cast<SIZE_T>(visBase + (tblIdx + 5u) * inc)}, cbvAddr, cbvBytes))) {
         std::puts("FAIL: DESC-SHARE-01 CBV creation failed");
         return 1;
     }
@@ -2899,6 +2901,17 @@ static int TestHalfViewAndCrossThreadCbvActiveSharing()
         FAILED(bridge.ResolveGpuTableForTranslated(structTblHandle, 2u, gpuS2, nullptr, nullptr, nullptr, &leaseS2, true, true, halfSlots)) ||
         !leaseS1 || leaseS2.Get() != leaseS1.Get()) {
         std::puts("FAIL: DESC-SHARE-01 verified non-half table failed to share with normal lease");
+        return 1;
+    }
+    // Keep all previous leases alive (not yet submitted). A changed CBV at
+    // the same title address must not share the old table's active lease.
+    cbvData[0] ^= 0xA5A5A5A5u;
+    D3D12_GPU_DESCRIPTOR_HANDLE gpuChanged{};
+    ComPtr<Bridge::DynamicTableLease> changedLease;
+    if (FAILED(bridge.ResolveGpuTableForTranslated(tblHandle, 2u, gpuChanged, nullptr, nullptr, nullptr,
+                                                    &changedLease, true, true, halfSlots)) ||
+        !changedLease || changedLease.Get() == leaseH1.Get() || gpuChanged.ptr == gpuH1.ptr) {
+        std::puts("FAIL: DESC-SHARE-01 changed CBV aliased an unsubmitted half-view lease");
         return 1;
     }
     std::puts("PASS: DESC-SHARE-01 cross-thread CBV L2 immediate publish and half-view active lease sharing");
