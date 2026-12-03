@@ -1060,9 +1060,37 @@ void TestInPlaceImportedBytes() noexcept {
     CHECK(snap.inPlaceHeapPeakBytes == 196608ull);
 }
 
+void TestLiveXMemMetadata(const wchar_t* dllPath) noexcept {
+    HMODULE dll = LoadLibraryW(dllPath);
+    if (!dll) {
+        CHECK(dll != nullptr);
+        return;
+    }
+    using AllocFn = void* (WINAPI*)(void*, SIZE_T, DWORD, ULONGLONG, DWORD);
+    const auto allocate = reinterpret_cast<AllocFn>(GetProcAddress(dll, "XMemVirtualAlloc"));
+    CHECK(allocate != nullptr);
+    if (!allocate) return;
+    constexpr UINT64 page = 65536;
+    auto* p = static_cast<unsigned char*>(allocate(nullptr, page * 2,
+        MEM_RESERVE | MEM_COMMIT, 7ull, PAGE_READWRITE | kPageGraphicsReadOnly));
+    CHECK(p != nullptr);
+    if (!p) return;
+    auto meta = QueryScarlettXMemRegionMetadata(reinterpret_cast<UINT64>(p), page * 2);
+    CHECK(meta.mappingCategory == ScarlettPhysicalMappingCategory::PrivateCommitted);
+    CHECK(meta.mappingGeneration.has_value());
+    CHECK(DecodeScarlettXMemSemantics(meta).gpuReadOnlyKnown);
+    auto beyond = QueryScarlettXMemRegionMetadata(reinterpret_cast<UINT64>(p), page * 2 + 1);
+    CHECK(beyond.mappingCategory == ScarlettPhysicalMappingCategory::ReservedOrUnmapped);
+    CHECK(VirtualFree(p + page, page, MEM_DECOMMIT));
+    auto hole = QueryScarlettXMemRegionMetadata(reinterpret_cast<UINT64>(p), page * 2);
+    CHECK(hole.mappingCategory == ScarlettPhysicalMappingCategory::ReservedOrUnmapped);
+    CHECK(VirtualFree(p, 0, MEM_RELEASE));
+    // Keep the module loaded: mapped_identity caches exported function addresses.
+}
+
 } // namespace
 
-int main() {
+int wmain(int argc, wchar_t** argv) {
     TestGdkxXMemSemanticsDecoding();
     TestUnknownMetadataPreservesLegacyBehavior();
     TestDiscreteGpuOptimalBandwidthStaysInL1();
@@ -1071,6 +1099,8 @@ int main() {
     TestResourceCreationCapabilityFallback();
     TestPlacedResourcePolicyDelta();
     TestInPlaceImportedBytes();
+    if (argc > 1) TestLiveXMemMetadata(argv[1]);
+    else std::puts("SKIP: live XMem metadata (pass xmem.dll path)");
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_placement_policy: %d failure(s)\n", g_failures);
