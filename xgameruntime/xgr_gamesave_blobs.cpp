@@ -5,6 +5,22 @@
 
 namespace xgr {
 
+namespace {
+// Reservations pin updates through native Begin, queue dispatch and
+// cancellation. Closing a public update handle cannot destroy queued work.
+struct UpdateReservation
+{
+    std::shared_ptr<GameSaveUpdateHandleObj> update;
+    explicit UpdateReservation(std::shared_ptr<GameSaveUpdateHandleObj> value)
+        : update(std::move(value)) {}
+    ~UpdateReservation() {
+        auto& state = GetGameSaveState();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        update->inFlight = false;
+    }
+};
+} // namespace
+
 std::uint64_t WINAPI GameSaveEnumerateBlobInfoByName(StubObject*, void* container,
                                                      const char* prefix, void* context,
                                                      GameSaveBlobInfoCallback callback)
@@ -20,32 +36,31 @@ std::uint64_t WINAPI GameSaveEnumerateBlobInfoByName(StubObject*, void* containe
         if (state.containers.count(container) == 0) {
             return static_cast<std::uint64_t>(E_INVALIDARG);
         }
-        const auto* cont = static_cast<const GameSaveContainerHandleObj*>(container);
+        const auto& cont = state.containers.at(container);
         containerName = cont->containerName;
-        const std::filesystem::path& containerDir = cont->containerDir;
+        GameSaveDiskLock diskLock(cont->rootDir);
+        if (FAILED(diskLock.Status())) return static_cast<std::uint64_t>(diskLock.Status());
+        std::filesystem::path committedDir;
+        const HRESULT hr = ResolveCommittedContainer(cont->containerDir, committedDir);
+        if (FAILED(hr)) return static_cast<std::uint64_t>(hr);
         std::error_code ec;
-        if (std::filesystem::is_directory(containerDir, ec)) {
-            const std::string_view prefixView = prefix ? std::string_view(prefix)
-                                                       : std::string_view{};
-            for (const auto& entry : std::filesystem::directory_iterator(containerDir, ec)) {
-                if (ec || !entry.is_regular_file(ec)) {
-                    continue;
-                }
-                const std::wstring fname = entry.path().filename().wstring();
-                if (IsInternalGameSaveEntry(fname)) {
-                    continue;
-                }
-                const std::string logicalName = DecodeFsName(fname);
-                if (!prefixView.empty() && logicalName.rfind(prefixView, 0) != 0) {
-                    continue;
-                }
-                const std::uint64_t sz = entry.file_size(ec);
-                if (ec) {
-                    continue;
-                }
-                items.push_back(BlobDiskEntry{logicalName, static_cast<std::uint32_t>(sz)});
+        const std::string_view prefixView = prefix ? std::string_view(prefix) : std::string_view{};
+        for (auto it = std::filesystem::directory_iterator(committedDir, ec);
+             !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+            const auto fname = it->path().filename().wstring();
+            if (IsInternalGameSaveEntry(fname)) continue;
+            if (!it->is_regular_file(ec)) {
+                if (ec) break;
+                continue;
             }
+            const auto logicalName = DecodeFsName(fname);
+            if (!prefixView.empty() && logicalName.rfind(prefixView, 0) != 0) continue;
+            const auto bytes = it->file_size(ec);
+            if (ec) break;
+            if (bytes > kGameSaveMaxBlobBytes) return static_cast<std::uint64_t>(kHrGameSaveUpdateTooBig);
+            items.push_back(BlobDiskEntry{logicalName, static_cast<std::uint32_t>(bytes)});
         }
+        if (ec) return static_cast<std::uint64_t>(HRESULT_FROM_WIN32(ec.value()));
     }
     std::sort(items.begin(), items.end(), [](const BlobDiskEntry& a, const BlobDiskEntry& b) {
         return a.name < b.name;
@@ -95,10 +110,9 @@ std::uint64_t WINAPI GameSaveReadBlobDataSync(StubObject*, void* container, cons
             *countOfBlobs = 0;
             return static_cast<std::uint64_t>(E_INVALIDARG);
         }
-        const auto* cont = static_cast<const GameSaveContainerHandleObj*>(container);
+        const auto& cont = state.containers.at(container);
         containerName = cont->containerName;
-        const std::filesystem::path& containerDir = cont->containerDir;
-        hr = ReadBlobsFromContainerDir(containerDir, blobNames, *countOfBlobs, blobs);
+        hr = ReadBlobsFromContainerDir(cont->containerDir, blobNames, *countOfBlobs, blobs);
     }
     if (FAILED(hr)) {
         *countOfBlobs = 0;
@@ -126,95 +140,55 @@ std::uint64_t WINAPI GameSaveReadBlobDataSync(StubObject*, void* container, cons
 std::uint64_t WINAPI GameSaveReadBlobDataAsync(StubObject*, void* container, const char** blobNames,
                                                std::uint32_t countOfBlobs, XAsyncBlockLayout* async)
 {
-    if (!async || !blobNames || countOfBlobs == 0) {
+    if (!async || !blobNames || countOfBlobs == 0)
         return static_cast<std::uint64_t>(E_INVALIDARG);
-    }
+    std::vector<std::string> names;
+    names.reserve(countOfBlobs);
     for (std::uint32_t i = 0; i < countOfBlobs; ++i) {
-        if (!blobNames[i] || blobNames[i][0] == '\0') {
-            return static_cast<std::uint64_t>(E_INVALIDARG);
-        }
+        if (!ValidBlobName(blobNames[i])) return static_cast<std::uint64_t>(E_INVALIDARG);
+        names.emplace_back(blobNames[i]);
     }
-    GameSaveAsyncResult res;
-    std::string containerName;
+    std::shared_ptr<GameSaveContainerHandleObj> cont;
     {
         auto& state = GetGameSaveState();
         std::lock_guard<std::mutex> lock(state.mutex);
-        if (state.containers.count(container) == 0) {
-            return static_cast<std::uint64_t>(E_INVALIDARG);
-        }
-        const auto* cont = static_cast<const GameSaveContainerHandleObj*>(container);
-        containerName = cont->containerName;
-        const std::filesystem::path& containerDir = cont->containerDir;
-        res.hr = ReadBlobsFromContainerDir(containerDir, blobNames, countOfBlobs, res.blobs);
+        const auto it = state.containers.find(container);
+        if (it == state.containers.end()) return static_cast<std::uint64_t>(E_INVALIDARG);
+        cont = it->second;
     }
-    const HRESULT readHr = res.hr;
-    const std::size_t resultSize = SUCCEEDED(readHr) ? ComputePackedBlobsSize(res.blobs) : 0;
-    StoreAsyncResult(async, std::move(res));
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
-        static volatile LONG s_hits = 0;
-        if (InterlockedIncrement(&s_hits) <= 32) {
-            Trace("GameSave::ReadBlobDataAsync container=%s req=%u hr=0x%08lX bytes=%zu async=%p",
-                  containerName.c_str(), countOfBlobs, static_cast<unsigned long>(readHr),
-                  resultSize, static_cast<void*>(async));
-        }
-    }
-    return static_cast<std::uint64_t>(ScheduleAsyncCompletion(async, readHr, resultSize));
+    return static_cast<std::uint64_t>(StartGameSaveAsync(GameSaveOperationKind::Read, async,
+        [cont = std::move(cont), names = std::move(names)](GameSaveAsyncOperation& res) {
+            std::vector<const char*> namePointers;
+            namePointers.reserve(names.size());
+            for (const auto& name : names) namePointers.push_back(name.c_str());
+            return ReadBlobsFromContainerDir(cont->containerDir, namePointers.data(),
+                static_cast<std::uint32_t>(namePointers.size()), res.blobs);
+        }));
 }
 
 std::uint64_t WINAPI GameSaveReadBlobDataResult(StubObject*, XAsyncBlockLayout* async,
                                                 std::size_t blobsSize, void* blobData,
                                                 std::uint32_t* countOfBlobs)
 {
-    if (!async) {
-        if (countOfBlobs) {
-            *countOfBlobs = 0;
-        }
-        return static_cast<std::uint64_t>(E_INVALIDARG);
-    }
-    if (!countOfBlobs) {
-        return static_cast<std::uint64_t>(E_POINTER);
-    }
+    if (!countOfBlobs) return static_cast<std::uint64_t>(E_POINTER);
     *countOfBlobs = 0;
-    auto& state = GetGameSaveState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    const auto it = state.asyncResults.find(async);
-    if (it == state.asyncResults.end()) {
-        if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
-            static volatile LONG s_hits = 0;
-            if (InterlockedIncrement(&s_hits) <= 32) {
-                Trace("GameSave::ReadBlobDataResult async=%p -> missing result (0x%08lX)",
-                      static_cast<void*>(async),
-                      static_cast<unsigned long>(kHrGameSaveBlobNotFound));
-            }
-        }
-        return static_cast<std::uint64_t>(kHrGameSaveBlobNotFound);
-    }
-    if (FAILED(it->second.hr)) {
-        const HRESULT hr = it->second.hr;
-        state.asyncResults.erase(it);
-        if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
-            static volatile LONG s_hits = 0;
-            if (InterlockedIncrement(&s_hits) <= 32) {
-                Trace("GameSave::ReadBlobDataResult async=%p -> failed 0x%08lX",
-                      static_cast<void*>(async), static_cast<unsigned long>(hr));
-            }
-        }
-        return static_cast<std::uint64_t>(hr);
-    }
-    const HRESULT packHr =
-        PackBlobsIntoCallerBuffer(it->second.blobs, blobsSize, blobData, countOfBlobs);
-    if (packHr != kHrGameSaveBufferTooSmall) {
-        state.asyncResults.erase(it);
-    }
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
-        static volatile LONG s_hits = 0;
-        if (InterlockedIncrement(&s_hits) <= 32) {
-            Trace("GameSave::ReadBlobDataResult async=%p buf=%zu out=%u -> 0x%08lX",
-                  static_cast<void*>(async), blobsSize, *countOfBlobs,
-                  static_cast<unsigned long>(packHr));
-        }
-    }
-    return static_cast<std::uint64_t>(packHr);
+    if (!blobData) return static_cast<std::uint64_t>(E_POINTER);
+    std::size_t used = 0;
+    const HRESULT hr = GetGameSaveAsyncResult(GameSaveOperationKind::Read, async,
+        blobsSize, blobData, &used);
+    if (FAILED(hr)) return static_cast<std::uint64_t>(hr);
+    // The packed ABI places all headers first, then names/data. The first
+    // name pointer is the end of the header array, so no private count bytes
+    // need to be added to XAsyncGetResultSize's public buffer requirement.
+    if (used < sizeof(GameSaveBlobLayout)) return static_cast<std::uint64_t>(E_UNEXPECTED);
+    const auto* first = static_cast<const GameSaveBlobLayout*>(blobData);
+    const auto begin = reinterpret_cast<std::uintptr_t>(blobData);
+    const auto namesBegin = reinterpret_cast<std::uintptr_t>(first->info.name);
+    if (namesBegin < begin || namesBegin - begin > used ||
+        (namesBegin - begin) % sizeof(GameSaveBlobLayout) != 0)
+        return static_cast<std::uint64_t>(E_UNEXPECTED);
+    *countOfBlobs = static_cast<std::uint32_t>((namesBegin - begin) / sizeof(GameSaveBlobLayout));
+    return S_OK;
 }
 
 std::uint64_t WINAPI GameSaveCreateUpdate(StubObject*, void* container, const char* displayName,
@@ -224,72 +198,67 @@ std::uint64_t WINAPI GameSaveCreateUpdate(StubObject*, void* container, const ch
         return static_cast<std::uint64_t>(E_POINTER);
     }
     *outUpdate = nullptr;
+    if (displayName && std::strlen(displayName) >= kGameSaveMaxDisplayName)
+        return static_cast<std::uint64_t>(E_INVALIDARG);
     auto& state = GetGameSaveState();
     std::lock_guard<std::mutex> lock(state.mutex);
     if (state.containers.count(container) == 0) {
         return static_cast<std::uint64_t>(E_INVALIDARG);
     }
-    const auto* cont = static_cast<const GameSaveContainerHandleObj*>(container);
-    auto* upd = new GameSaveUpdateHandleObj();
+    const auto& cont = state.containers.at(container);
+    auto upd = std::make_shared<GameSaveUpdateHandleObj>();
     upd->containerDir = cont->containerDir;
     upd->containerName = cont->containerName;
     if (displayName) {
         upd->hasDisplayName = true;
         upd->displayName = displayName;
     }
-    state.updates.insert(upd);
-    *outUpdate = upd;
+    const auto handle = state.AllocateHandle();
+    state.updates.emplace(handle, std::move(upd));
+    *outUpdate = handle;
     return S_OK;
 }
 
 std::uint64_t WINAPI GameSaveCloseUpdate(StubObject*, void* update)
 {
-    if (!update) {
-        return S_OK;
-    }
-    GameSaveUpdateHandleObj* victim = nullptr;
-    {
-        auto& state = GetGameSaveState();
-        std::lock_guard<std::mutex> lock(state.mutex);
-        if (state.updates.erase(update) != 0) {
-            victim = static_cast<GameSaveUpdateHandleObj*>(update);
-        }
-    }
-    delete victim;
+    auto& state = GetGameSaveState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.updates.erase(update);
     return S_OK;
 }
 
 std::uint64_t WINAPI GameSaveSubmitBlobWrite(StubObject*, void* update, const char* blobName,
                                              const std::uint8_t* data, std::size_t byteCount)
 {
-    if (!blobName || blobName[0] == '\0' || (byteCount > 0 && !data)) {
+    if (!ValidBlobName(blobName) || (byteCount > 0 && !data))
         return static_cast<std::uint64_t>(E_INVALIDARG);
-    }
+    if (byteCount > kGameSaveMaxBlobBytes)
+        return static_cast<std::uint64_t>(kHrGameSaveUpdateTooBig);
     auto& state = GetGameSaveState();
     std::lock_guard<std::mutex> lock(state.mutex);
     if (state.updates.count(update) == 0) {
         return static_cast<std::uint64_t>(E_INVALIDARG);
     }
-    auto* upd = static_cast<GameSaveUpdateHandleObj*>(update);
-    if (upd->submitted) {
+    const auto& upd = state.updates.at(update);
+    if (upd->submitted || upd->inFlight)
         return static_cast<std::uint64_t>(kHrGameSaveHandleExpired);
-    }
     const std::string key(blobName);
-    if (upd->pendingOps.find(key) == upd->pendingOps.end()) {
-        upd->opOrder.push_back(key);
-    }
+    const auto previous = upd->pendingOps.find(key);
+    const auto previousBytes = previous == upd->pendingOps.end() ? 0 : previous->second.data.size();
+    const auto newBytes = upd->pendingBytes - previousBytes + byteCount;
+    if (newBytes > static_cast<std::size_t>(kFakeGameSaveQuotaBytes))
+        return static_cast<std::uint64_t>(kHrGameSaveUpdateTooBig);
     GameSavePendingBlobOp op;
-    op.isDelete = false;
-    if (byteCount > 0) {
-        op.data.assign(data, data + byteCount);
-    }
+    if (byteCount > 0) op.data.assign(data, data + byteCount);
+    if (previous == upd->pendingOps.end()) upd->opOrder.push_back(key);
     upd->pendingOps.insert_or_assign(key, std::move(op));
+    upd->pendingBytes = newBytes;
     return S_OK;
 }
 
 std::uint64_t WINAPI GameSaveSubmitBlobDelete(StubObject*, void* update, const char* blobName)
 {
-    if (!blobName || blobName[0] == '\0') {
+    if (!ValidBlobName(blobName)) {
         return static_cast<std::uint64_t>(E_INVALIDARG);
     }
     auto& state = GetGameSaveState();
@@ -297,14 +266,13 @@ std::uint64_t WINAPI GameSaveSubmitBlobDelete(StubObject*, void* update, const c
     if (state.updates.count(update) == 0) {
         return static_cast<std::uint64_t>(E_INVALIDARG);
     }
-    auto* upd = static_cast<GameSaveUpdateHandleObj*>(update);
-    if (upd->submitted) {
+    const auto& upd = state.updates.at(update);
+    if (upd->submitted || upd->inFlight)
         return static_cast<std::uint64_t>(kHrGameSaveHandleExpired);
-    }
     const std::string key(blobName);
-    if (upd->pendingOps.find(key) == upd->pendingOps.end()) {
-        upd->opOrder.push_back(key);
-    }
+    const auto previous = upd->pendingOps.find(key);
+    if (previous == upd->pendingOps.end()) upd->opOrder.push_back(key);
+    else upd->pendingBytes -= previous->second.data.size();
     GameSavePendingBlobOp op;
     op.isDelete = true;
     upd->pendingOps.insert_or_assign(key, std::move(op));
@@ -318,10 +286,11 @@ std::uint64_t WINAPI GameSaveSubmitUpdate(StubObject*, void* update)
     if (state.updates.count(update) == 0) {
         return static_cast<std::uint64_t>(E_INVALIDARG);
     }
-    auto* upd = static_cast<GameSaveUpdateHandleObj*>(update);
+    const auto& upd = state.updates.at(update);
+    if (upd->inFlight) return static_cast<std::uint64_t>(kHrGameSaveHandleExpired);
     const std::string containerName = upd->containerName;
     const std::size_t opCount = upd->opOrder.size();
-    const HRESULT hr = CommitUpdateToDisk(upd);
+    const HRESULT hr = CommitUpdateToDisk(upd.get());
     if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 32) {
@@ -334,51 +303,31 @@ std::uint64_t WINAPI GameSaveSubmitUpdate(StubObject*, void* update)
 
 std::uint64_t WINAPI GameSaveSubmitUpdateAsync(StubObject*, void* update, XAsyncBlockLayout* async)
 {
-    if (!async) {
-        return static_cast<std::uint64_t>(E_INVALIDARG);
-    }
-    HRESULT commitHr = S_OK;
-    std::string containerName;
-    std::size_t opCount = 0;
+    if (!async) return static_cast<std::uint64_t>(E_INVALIDARG);
+    std::shared_ptr<UpdateReservation> reservation;
     {
         auto& state = GetGameSaveState();
         std::lock_guard<std::mutex> lock(state.mutex);
-        if (state.updates.count(update) == 0) {
-            return static_cast<std::uint64_t>(E_INVALIDARG);
-        }
-        auto* upd = static_cast<GameSaveUpdateHandleObj*>(update);
-        containerName = upd->containerName;
-        opCount = upd->opOrder.size();
-        commitHr = CommitUpdateToDisk(upd);
+        const auto it = state.updates.find(update);
+        if (it == state.updates.end()) return static_cast<std::uint64_t>(E_INVALIDARG);
+        if (it->second->submitted || it->second->inFlight)
+            return static_cast<std::uint64_t>(kHrGameSaveHandleExpired);
+        reservation = std::make_shared<UpdateReservation>(it->second);
+        it->second->inFlight = true;
     }
-    GameSaveAsyncResult res;
-    res.hr = commitHr;
-    StoreAsyncResult(async, std::move(res));
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
-        static volatile LONG s_hits = 0;
-        if (InterlockedIncrement(&s_hits) <= 32) {
-            Trace("GameSave::SubmitUpdateAsync container=%s ops=%zu async=%p -> 0x%08lX",
-                  containerName.c_str(), opCount, static_cast<void*>(async),
-                  static_cast<unsigned long>(commitHr));
-        }
-    }
-    return static_cast<std::uint64_t>(ScheduleAsyncCompletion(async, commitHr, 0));
+    // Begin failure or cancellation destroys the reservation without I/O.
+    // Accepted work owns the update even if the caller closes its handle.
+    return static_cast<std::uint64_t>(StartGameSaveAsync(GameSaveOperationKind::Submit, async,
+        [reservation = std::move(reservation)](GameSaveAsyncOperation&) {
+            auto& state = GetGameSaveState();
+            std::lock_guard<std::mutex> lock(state.mutex);
+            return CommitUpdateToDisk(reservation->update.get());
+        }));
 }
 
 std::uint64_t WINAPI GameSaveSubmitUpdateResult(StubObject*, XAsyncBlockLayout* async)
 {
-    GameSaveAsyncResult res;
-    if (async && TakeAsyncResult(async, res)) {
-        if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
-            static volatile LONG s_hits = 0;
-            if (InterlockedIncrement(&s_hits) <= 32) {
-                Trace("GameSave::SubmitUpdateResult async=%p -> 0x%08lX",
-                      static_cast<void*>(async), static_cast<unsigned long>(res.hr));
-            }
-        }
-        return static_cast<std::uint64_t>(res.hr);
-    }
-    return static_cast<std::uint64_t>(E_INVALIDARG);
+    return static_cast<std::uint64_t>(GetGameSaveAsyncResult(GameSaveOperationKind::Submit, async));
 }
 
 } // namespace xgr

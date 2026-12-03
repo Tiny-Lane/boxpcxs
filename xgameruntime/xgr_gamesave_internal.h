@@ -6,11 +6,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <utility>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace xgr {
@@ -25,7 +26,13 @@ constexpr std::int64_t kFakeGameSaveQuotaBytes = 256LL * 1024 * 1024;
 constexpr HRESULT kHrGameSaveInvalidContainerName = static_cast<HRESULT>(0x80830001u);
 constexpr HRESULT kHrGameSaveBufferTooSmall = static_cast<HRESULT>(0x80830007u);
 constexpr HRESULT kHrGameSaveBlobNotFound = static_cast<HRESULT>(0x80830008u);
-constexpr HRESULT kHrGameSaveHandleExpired = static_cast<HRESULT>(0x8083000Au);
+constexpr HRESULT kHrGameSaveHandleExpired = static_cast<HRESULT>(0x8083000Du);
+constexpr HRESULT kHrGameSaveUpdateTooBig = static_cast<HRESULT>(0x80830005u);
+constexpr HRESULT kHrGameSaveQuotaExceeded = static_cast<HRESULT>(0x80830006u);
+constexpr std::size_t kGameSaveMaxBlobBytes = 16ULL * 1024 * 1024;
+constexpr std::size_t kGameSaveMaxBlobName = 65;
+constexpr std::size_t kGameSaveMaxDisplayName = 128;
+constexpr std::size_t kGameSaveMaxScid = 65;
 constexpr wchar_t kGameSaveMetaFileName[] = L"__gs_container.meta";
 constexpr char kGameSaveMetaMagic[4] = {'G', 'S', 'M', '1'};
 
@@ -91,7 +98,9 @@ struct GameSaveUpdateHandleObj
     std::string displayName;
     std::vector<std::string> opOrder;
     std::unordered_map<std::string, GameSavePendingBlobOp> pendingOps;
+    std::size_t pendingBytes{0};
     bool submitted{false};
+    bool inFlight{false}; // Reserved while native async submit owns the update.
 };
 
 struct GameSaveBlobPayload
@@ -100,22 +109,69 @@ struct GameSaveBlobPayload
     std::vector<std::uint8_t> data;
 };
 
-struct GameSaveAsyncResult
+enum class GameSaveOperationKind : std::size_t { Initialize, Quota, Delete, Read, Submit };
+
+const void* GameSaveOperationIdentity(GameSaveOperationKind kind) noexcept;
+const char* GameSaveOperationName(GameSaveOperationKind kind) noexcept;
+
+struct GameSaveAsyncOperation final : LocalAsyncOperation
 {
-    HRESULT hr{S_OK};
-    void* handle{nullptr};
+    using Work = std::function<HRESULT(GameSaveAsyncOperation&)>;
+    GameSaveOperationKind kind;
+    Work work;
+    void* handle{nullptr}; // Owns an unclaimed provider until native GetResult.
     std::int64_t remainingQuota{0};
     std::vector<GameSaveBlobPayload> blobs;
+
+    GameSaveAsyncOperation(GameSaveOperationKind operationKind, Work operationWork)
+        : kind(operationKind), work(std::move(operationWork)) {}
+    ~GameSaveAsyncOperation() override;
+    HRESULT Run(std::size_t& resultSize) override;
+    HRESULT GetResult(void* buffer, std::size_t bufferSize) override;
 };
+
+template <typename Work>
+HRESULT StartGameSaveAsync(GameSaveOperationKind kind, XAsyncBlockLayout* async, Work&& work) noexcept
+{
+    try {
+        auto operation = std::make_unique<GameSaveAsyncOperation>(kind, std::forward<Work>(work));
+        return StartLocalAsyncOperation(async, GameSaveOperationIdentity(kind),
+            GameSaveOperationName(kind), std::move(operation));
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    } catch (...) {
+        return E_FAIL;
+    }
+}
 
 struct GameSaveState
 {
     std::mutex mutex;
-    std::unordered_set<void*> providers;
-    std::unordered_set<void*> containers;
-    std::unordered_set<void*> updates;
-    std::unordered_map<const void*, GameSaveAsyncResult> asyncResults;
+    std::unordered_map<void*, std::shared_ptr<GameSaveProviderHandleObj>> providers;
+    std::unordered_map<void*, std::shared_ptr<GameSaveContainerHandleObj>> containers;
+    std::unordered_map<void*, std::shared_ptr<GameSaveUpdateHandleObj>> updates;
     std::atomic<std::uint64_t> tempSeq{1};
+    // Opaque non-reused identity tokens; handles are never dereferenced.
+    // Async work holds the object independently of the public handle.
+    std::uintptr_t nextHandle{0x475300000000ULL};
+    void* AllocateHandle() noexcept {
+        nextHandle += 16;
+        return reinterpret_cast<void*>(nextHandle);
+    }
+};
+
+// Per-provider cross-process storage serialization. The in-process state
+// mutex is always acquired before this lock when both are required.
+class GameSaveDiskLock
+{
+    HANDLE file_{INVALID_HANDLE_VALUE};
+    HRESULT hr_{E_FAIL};
+public:
+    explicit GameSaveDiskLock(const std::filesystem::path& providerRoot);
+    ~GameSaveDiskLock();
+    GameSaveDiskLock(const GameSaveDiskLock&) = delete;
+    GameSaveDiskLock& operator=(const GameSaveDiskLock&) = delete;
+    HRESULT Status() const noexcept { return hr_; }
 };
 
 struct ContainerDiskSnapshot
@@ -139,12 +195,19 @@ std::string WideToUtf8(std::wstring_view wide);
 std::wstring EncodeFsName(std::string_view name);
 std::string DecodeFsName(std::wstring_view wideName);
 bool IsInternalGameSaveEntry(std::wstring_view fileName) noexcept;
-bool BuildContainerSnapshot(const std::filesystem::path& containerDir,
+// Resolve the one published generation; never fall back after a corrupt manifest.
+HRESULT ResolveCommittedContainer(const std::filesystem::path& containerDir,
+                                  std::filesystem::path& committedDir);
+HRESULT BuildContainerSnapshot(const std::filesystem::path& containerDir,
                             std::string_view containerName, ContainerDiskSnapshot& out);
 bool ValidContainerName(const char* name) noexcept;
-std::int64_t ComputeRemainingQuotaForProvider(const std::filesystem::path& rootDir);
-void StoreAsyncResult(const void* async, GameSaveAsyncResult&& res);
-bool TakeAsyncResult(const void* async, GameSaveAsyncResult& out);
+HRESULT ComputeRemainingQuotaForProvider(const std::filesystem::path& rootDir,
+                                        std::int64_t& remaining);
+bool ValidBlobName(const char* name) noexcept;
+void CloseGameSaveProviderHandle(void* provider) noexcept;
+HRESULT GetGameSaveAsyncResult(GameSaveOperationKind kind, XAsyncBlockLayout* async,
+                               std::size_t bufferSize = 0, void* buffer = nullptr,
+                               std::size_t* bufferUsed = nullptr) noexcept;
 std::size_t ComputePackedBlobsSize(const std::vector<GameSaveBlobPayload>& blobs) noexcept;
 HRESULT PackBlobsIntoCallerBuffer(const std::vector<GameSaveBlobPayload>& blobs,
                                   std::size_t blobsSize, void* blobData,
@@ -153,8 +216,11 @@ HRESULT ReadBlobsFromContainerDir(const std::filesystem::path& containerDir,
                                   const char** blobNames, std::uint32_t countOfBlobs,
                                   std::vector<GameSaveBlobPayload>& outBlobs);
 HRESULT CommitUpdateToDisk(GameSaveUpdateHandleObj* upd);
-void* CreateProviderHandle(const char* scid, std::filesystem::path& outRoot);
-HRESULT DeleteContainerOnDisk(void* provider, const char* name);
+HRESULT CreateProviderHandle(std::uint64_t userId, const char* scid, std::filesystem::path& outRoot,
+                             void** outProvider);
+HRESULT ResolveGameSaveUserId(void* user, std::uint64_t& userId) noexcept;
+HRESULT DeleteContainerOnDisk(const std::filesystem::path& rootDir, const char* name);
+HRESULT ResolveProviderRoot(void* provider, std::filesystem::path& rootDir);
 
 // Blob and update COM vtable methods (xgr_gamesave_blobs.cpp).
 std::uint64_t WINAPI GameSaveEnumerateBlobInfoByName(StubObject*, void* container,

@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -70,6 +72,14 @@ void WINAPI SignalEventCallback(XAsyncBlock* async)
     SetEvent(ev);
 }
 
+std::filesystem::path ActiveContainerDir(const std::filesystem::path& logicalDir)
+{
+    std::ifstream manifest(logicalDir / L"__gs_current", std::ios::binary);
+    const std::string generation((std::istreambuf_iterator<char>(manifest)),
+                                  std::istreambuf_iterator<char>());
+    return generation.empty() ? logicalDir : logicalDir / generation;
+}
+
 bool WaitAsync(XAsyncBlock& async, HANDLE ev)
 {
     const DWORD w = WaitForSingleObject(ev, 5000);
@@ -98,7 +108,11 @@ int main()
     std::error_code ec;
     std::filesystem::remove_all(testDir, ec);
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_DIR", testDir.c_str()));
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_IMPORT_LEGACY", nullptr));
     SetEnvironmentVariableW(L"PC_COMPAT_XGR_QUIET", L"1");
+    constexpr char scid[] = "00000000-0000-0000-0000-000000000001";
+    const auto providerRoot = testDir / L"__gs_namespaces" /
+        std::to_wstring(0x000901F012345678ULL) / scid;
 
     HMODULE mod = LoadLibraryW(L"xgameruntime.dll");
     CHECK(mod != nullptr);
@@ -184,7 +198,7 @@ int main()
         XAsyncBlock ab{};
         ab.context = ev;
         ab.callback = &SignalEventCallback;
-        CHECK(Slot<FnInitAsync>(gs, 0x20)(gs, nullptr, "00000000-0000-0000-0000-000000000001", 0,
+        CHECK(Slot<FnInitAsync>(gs, 0x20)(gs, nullptr, scid, 0,
                                           &ab) == S_OK);
         CHECK(WaitAsync(ab, ev));
         CHECK(Slot<FnInitResult>(gs, 0x28)(gs, &ab, &provider) == S_OK);
@@ -271,14 +285,16 @@ int main()
     provider = nullptr;
 
     // Verify physical files on disk
-    CHECK(std::filesystem::is_directory(testDir / L"Player"));
-    CHECK(std::filesystem::is_regular_file(testDir / L"Player" / L"eula"));
-    CHECK(std::filesystem::is_regular_file(testDir / L"Player" / L"settings.bin"));
-    CHECK(!std::filesystem::exists(testDir / L"Player" / L"temp_blob"));
-    CHECK(std::filesystem::is_directory(testDir / L"PlayerCrossSlot"));
+    CHECK(std::filesystem::is_directory(providerRoot / L"Player"));
+    const auto activePlayer = ActiveContainerDir(providerRoot / L"Player");
+    CHECK(activePlayer != providerRoot / L"Player");
+    CHECK(std::filesystem::is_regular_file(activePlayer / L"eula"));
+    CHECK(std::filesystem::is_regular_file(activePlayer / L"settings.bin"));
+    CHECK(!std::filesystem::exists(activePlayer / L"temp_blob"));
+    CHECK(std::filesystem::is_directory(providerRoot / L"PlayerCrossSlot"));
 
     // 5. Re-open provider ("launch 2") using gs2
-    CHECK(Slot<FnInitSync>(gs2, 0x18)(gs2, nullptr, nullptr, 0, &provider) == S_OK);
+    CHECK(Slot<FnInitSync>(gs2, 0x18)(gs2, nullptr, scid, 0, &provider) == S_OK);
     CHECK(provider != nullptr);
 
     // Quota should reflect written bytes
@@ -484,10 +500,10 @@ int main()
         CHECK(Slot<FnDeleteAsync>(gs2, 0x58)(gs2, provider, "PlayerCrossSlot", &ab) == S_OK);
         CHECK(WaitAsync(ab, ev));
         CHECK(Slot<FnDeleteResult>(gs2, 0x60)(gs2, &ab) == S_OK);
-        CHECK(!std::filesystem::exists(testDir / L"PlayerCrossSlot"));
+        CHECK(!std::filesystem::exists(providerRoot / L"PlayerCrossSlot"));
 
         CHECK(Slot<FnDeleteSync>(gs2, 0x50)(gs2, provider, "Player") == S_OK);
-        CHECK(!std::filesystem::exists(testDir / L"Player"));
+        CHECK(!std::filesystem::exists(providerRoot / L"Player"));
 
         int called = 0;
         auto cb = +[](const XGameSaveContainerInfo*, void* ctx) -> bool {
@@ -501,8 +517,7 @@ int main()
 
     CHECK(Slot<FnCloseProvider>(gs2, 0x30)(gs2, provider) == S_OK);
 
-    // 7. Verify default sibling pc_compat_gamesave fallback when PC_COMPAT_GAMESAVE_DIR is unset
-    // 8. Reproduce exact game reload sequence: XAsyncGetStatus + XAsyncGetResultSize -> ReadBlobDataResult
+    // 7. Reproduce exact game reload sequence: XAsyncGetStatus + XAsyncGetResultSize -> ReadBlobDataResult
     {
         CHECK(SetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_DIR", testDir.c_str()));
         void* relProv1 = nullptr;
@@ -620,21 +635,182 @@ int main()
         CHECK(Slot<FnCloseProvider>(gs2, 0x30)(gs2, relProv2) == S_OK);
     }
 
+    // Keep all regression writes inside the unique temporary save sandbox.
+    // A null SCID still has an explicit offline namespace.
     {
-        CHECK(SetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_DIR", nullptr));
         void* defProv = nullptr;
         CHECK(Slot<FnInitSync>(gs2, 0x18)(gs2, nullptr, nullptr, 0, &defProv) == S_OK);
         CHECK(defProv != nullptr);
-        const std::string probeName = "__test_probe_" + std::to_string(GetCurrentProcessId());
-        void* defCont = nullptr;
-        CHECK(Slot<FnCreateContainer>(gs2, 0x80)(gs2, defProv, probeName.c_str(), &defCont) ==
-              S_OK);
-        const std::filesystem::path expectedSibling =
-            std::filesystem::path(tmpBase) / L"pc_compat_gamesave";
-        CHECK(std::filesystem::is_directory(expectedSibling));
-        CHECK(Slot<FnCloseContainer>(gs2, 0x88)(gs2, defCont) == S_OK);
-        CHECK(Slot<FnDeleteSync>(gs2, 0x50)(gs2, defProv, probeName.c_str()) == S_OK);
+        std::int64_t remaining = 0;
+        CHECK(Slot<FnQuotaSync>(gs2, 0x38)(gs2, defProv, &remaining) == S_OK);
+        CHECK(remaining == initialQuota);
         CHECK(Slot<FnCloseProvider>(gs2, 0x30)(gs2, defProv) == S_OK);
+    }
+
+    // Native manual work queue: Begin rejection and cancellation cannot mutate disk.
+    {
+        using QueueCreate = HRESULT(WINAPI*)(void*, std::uint32_t, std::uint32_t, void**);
+        using QueueDispatch = bool(WINAPI*)(void*, void*, std::uint32_t, std::uint32_t);
+        using QueueClose = void(WINAPI*)(void*, void*);
+        using AsyncCancel = void(WINAPI*)(void*, XAsyncBlock*);
+        auto dispatch = Slot<QueueDispatch>(asyncApi, 0x80);
+        void* queue = nullptr;
+        CHECK(Slot<QueueCreate>(asyncApi, 0x60)(asyncApi, 0, 0, &queue) == S_OK);
+        void* p = nullptr;
+        void* c = nullptr;
+        void* u = nullptr;
+        CHECK(Slot<FnInitSync>(gs, 0x18)(gs, nullptr, scid, 0, &p) == S_OK);
+        CHECK(Slot<FnCreateContainer>(gs, 0x80)(gs, p, "AtomicTest", &c) == S_OK);
+        CHECK(Slot<FnCreateUpdate>(gs, 0xB8)(gs, c, "Atomic test", &u) == S_OK);
+        const std::uint8_t payload[] = {4, 5, 6};
+        CHECK(Slot<FnSubmitWrite>(gs, 0xC8)(gs, u, "new", payload, sizeof(payload)) == S_OK);
+
+        XAsyncBlock pending{};
+        pending.queue = queue;
+        CHECK(Slot<FnQuotaAsync>(gs, 0x40)(gs, p, &pending) == S_OK);
+        CHECK(Slot<FnAsyncGetStatus>(asyncApi, 0x18)(asyncApi, &pending, false) == E_PENDING);
+        CHECK(FAILED(Slot<FnDeleteAsync>(gs, 0x58)(gs, p, "AtomicTest", &pending)));
+        CHECK(FAILED(Slot<FnSubmitUpdateAsync>(gs, 0xE0)(gs, u, &pending)));
+        CHECK(std::filesystem::is_directory(providerRoot / L"AtomicTest"));
+        CHECK(!std::filesystem::exists(providerRoot / L"AtomicTest" / L"__gs_current"));
+        CHECK(dispatch(asyncApi, queue, 0, 1000));
+        CHECK(Slot<FnDeleteResult>(gs, 0x60)(gs, &pending) == E_INVALIDARG);
+        std::int64_t rem = -1;
+        CHECK(Slot<FnQuotaResult>(gs, 0x48)(gs, &pending, &rem) == S_OK);
+        CHECK(Slot<FnQuotaResult>(gs, 0x48)(gs, &pending, &rem) == E_INVALIDARG);
+
+        XAsyncBlock cancelled{};
+        cancelled.queue = queue;
+        CHECK(Slot<FnSubmitUpdateAsync>(gs, 0xE0)(gs, u, &cancelled) == S_OK);
+        Slot<AsyncCancel>(asyncApi, 0x28)(asyncApi, &cancelled);
+        while (dispatch(asyncApi, queue, 0, 0)) {}
+        while (dispatch(asyncApi, queue, 1, 0)) {}
+        CHECK(Slot<FnAsyncGetStatus>(asyncApi, 0x18)(asyncApi, &cancelled, false) == E_ABORT);
+        CHECK(Slot<FnSubmitUpdateResult>(gs, 0xE8)(gs, &cancelled) == E_ABORT);
+        CHECK(!std::filesystem::exists(providerRoot / L"AtomicTest" / L"__gs_current"));
+
+        XAsyncBlock pinned{};
+        pinned.queue = queue;
+        CHECK(Slot<FnSubmitUpdateAsync>(gs, 0xE0)(gs, u, &pinned) == S_OK);
+        CHECK(Slot<FnCloseUpdate>(gs, 0xC0)(gs, u) == S_OK);
+        CHECK(Slot<FnCloseContainer>(gs, 0x88)(gs, c) == S_OK);
+        CHECK(Slot<FnCloseProvider>(gs, 0x30)(gs, p) == S_OK);
+        CHECK(dispatch(asyncApi, queue, 0, 1000));
+        CHECK(Slot<FnSubmitUpdateResult>(gs, 0xE8)(gs, &pinned) == S_OK);
+        const auto logical = providerRoot / L"AtomicTest";
+        CHECK(std::filesystem::file_size(ActiveContainerDir(logical) / L"new") == sizeof(payload));
+        Slot<QueueClose>(asyncApi, 0x88)(asyncApi, queue);
+
+        // An interrupted staging generation is never visible and is reclaimed on reopen.
+        const auto active = ActiveContainerDir(logical);
+        const auto orphan = logical / L"__gs_gen_999999_999999";
+        CHECK(std::filesystem::create_directory(orphan));
+        std::ofstream(orphan / L"unpublished", std::ios::binary) << "not committed";
+        CHECK(Slot<FnInitSync>(gs, 0x18)(gs, nullptr, scid, 0, &p) == S_OK);
+        CHECK(ActiveContainerDir(logical) == active);
+        CHECK(!std::filesystem::exists(orphan));
+
+        // Deny replacement of the commit manifest after all staged writes.
+        // The original generation and its bytes must remain unchanged.
+        CHECK(Slot<FnCreateContainer>(gs, 0x80)(gs, p, "AtomicTest", &c) == S_OK);
+        CHECK(Slot<FnCreateUpdate>(gs, 0xB8)(gs, c, "Changed", &u) == S_OK);
+        CHECK(Slot<FnSubmitDelete>(gs, 0xD0)(gs, u, "new") == S_OK);
+        CHECK(Slot<FnSubmitWrite>(gs, 0xC8)(gs, u, "first", payload, sizeof(payload)) == S_OK);
+        CHECK(Slot<FnSubmitWrite>(gs, 0xC8)(gs, u, "second", payload, sizeof(payload)) == S_OK);
+        HANDLE locked = CreateFileW((logical / L"__gs_current").c_str(), GENERIC_READ,
+                                    FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(locked != INVALID_HANDLE_VALUE);
+        const HRESULT commitHr = Slot<FnSubmitUpdateSync>(gs, 0xD8)(gs, u);
+        CHECK(CloseHandle(locked));
+        CHECK(commitHr == HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION) ||
+              commitHr == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED));
+        CHECK(ActiveContainerDir(logical) == active);
+        CHECK(std::filesystem::file_size(active / L"new") == sizeof(payload));
+        CHECK(!std::filesystem::exists(active / L"first"));
+        CHECK(Slot<FnSubmitUpdateSync>(gs, 0xD8)(gs, u) == S_OK);
+        CHECK(Slot<FnSubmitUpdateSync>(gs, 0xD8)(gs, u) == static_cast<HRESULT>(0x8083000Du));
+        CHECK(!std::filesystem::exists(ActiveContainerDir(logical) / L"new"));
+        CHECK(std::filesystem::file_size(ActiveContainerDir(logical) / L"second") == sizeof(payload));
+        CHECK(Slot<FnCloseUpdate>(gs, 0xC0)(gs, u) == S_OK);
+        CHECK(Slot<FnCloseContainer>(gs, 0x88)(gs, c) == S_OK);
+        // Retain completed quota payloads until the registry rejects a new
+        // request. The oldest payload must survive capacity exhaustion.
+        void* capacityQueue = nullptr;
+        CHECK(Slot<QueueCreate>(asyncApi, 0x60)(asyncApi, 0, 0, &capacityQueue) == S_OK);
+        std::vector<XAsyncBlock> outstanding(4097);
+        std::size_t accepted = 0;
+        for (; accepted < outstanding.size(); ++accepted) {
+            auto& block = outstanding[accepted];
+            block.queue = capacityQueue;
+            const HRESULT hr = Slot<FnQuotaAsync>(gs, 0x40)(gs, p, &block);
+            if (hr == E_OUTOFMEMORY) break;
+            CHECK(hr == S_OK);
+            CHECK(dispatch(asyncApi, capacityQueue, 0, 1000));
+        }
+        CHECK(accepted > 4000 && accepted <= 4096);
+        for (std::size_t i = 0; i < accepted; ++i) {
+            std::int64_t remaining = -1;
+            CHECK(Slot<FnQuotaResult>(gs, 0x48)(gs, &outstanding[i], &remaining) == S_OK);
+            CHECK(remaining >= 0);
+        }
+        XAsyncBlock recovered{};
+        recovered.queue = capacityQueue;
+        CHECK(Slot<FnQuotaAsync>(gs, 0x40)(gs, p, &recovered) == S_OK);
+        CHECK(dispatch(asyncApi, capacityQueue, 0, 1000));
+        CHECK(Slot<FnQuotaResult>(gs, 0x48)(gs, &recovered, &rem) == S_OK);
+        Slot<QueueClose>(asyncApi, 0x88)(asyncApi, capacityQueue);
+        CHECK(Slot<FnCloseProvider>(gs, 0x30)(gs, p) == S_OK);
+    }
+
+    // A different SCID gets independent quota and container state; initialization
+    // errors propagate even when the save root is a regular file.
+    {
+        void* p = nullptr;
+        void* c = nullptr;
+        void* u = nullptr;
+        CHECK(Slot<FnInitSync>(gs, 0x18)(gs, nullptr, "agent01-other", 0, &p) == S_OK);
+        std::int64_t rem = 0;
+        CHECK(Slot<FnQuotaSync>(gs, 0x38)(gs, p, &rem) == S_OK);
+        CHECK(rem == initialQuota);
+        // Seed 240 MiB of logical legacy data in a different container. The
+        // next transaction can use precisely the remaining 16 MiB.
+        const auto otherRoot = testDir / L"__gs_namespaces" /
+            std::to_wstring(0x000901F012345678ULL) / L"agent01-other";
+        const auto quotaSeed = otherRoot / L"QuotaSeed";
+        CHECK(std::filesystem::create_directory(quotaSeed));
+        for (unsigned i = 0; i < 15; ++i) {
+            const auto file = quotaSeed / std::to_wstring(i);
+            std::ofstream(file, std::ios::binary).close();
+            std::filesystem::resize_file(file, 16ULL * 1024 * 1024);
+        }
+        CHECK(Slot<FnCreateContainer>(gs, 0x80)(gs, p, "AtomicTest", &c) == S_OK);
+        CHECK(Slot<FnCreateUpdate>(gs, 0xB8)(gs, c, nullptr, &u) == S_OK);
+        std::vector<std::uint8_t> data(16ULL * 1024 * 1024 + 1, 0x35);
+        CHECK(Slot<FnSubmitWrite>(gs, 0xC8)(gs, u, "big", data.data(), data.size()) ==
+              static_cast<HRESULT>(0x80830005u));
+        CHECK(Slot<FnSubmitWrite>(gs, 0xC8)(gs, u, "big", data.data(), data.size() - 1) == S_OK);
+        CHECK(Slot<FnSubmitUpdateSync>(gs, 0xD8)(gs, u) == S_OK);
+        CHECK(Slot<FnQuotaSync>(gs, 0x38)(gs, p, &rem) == S_OK);
+        CHECK(rem == 0);
+        CHECK(Slot<FnCloseUpdate>(gs, 0xC0)(gs, u) == S_OK);
+        CHECK(Slot<FnCreateUpdate>(gs, 0xB8)(gs, c, nullptr, &u) == S_OK);
+        CHECK(Slot<FnSubmitWrite>(gs, 0xC8)(gs, u, "one", data.data(), 1) == S_OK);
+        CHECK(Slot<FnSubmitUpdateSync>(gs, 0xD8)(gs, u) == static_cast<HRESULT>(0x80830006u));
+        CHECK(Slot<FnSubmitDelete>(gs, 0xD0)(gs, u, "big") == S_OK);
+        CHECK(Slot<FnSubmitUpdateSync>(gs, 0xD8)(gs, u) == S_OK);
+        CHECK(Slot<FnQuotaSync>(gs, 0x38)(gs, p, &rem) == S_OK);
+        CHECK(rem == 16LL * 1024 * 1024 - 1);
+        CHECK(Slot<FnCloseUpdate>(gs, 0xC0)(gs, u) == S_OK);
+        CHECK(Slot<FnCloseContainer>(gs, 0x88)(gs, c) == S_OK);
+        CHECK(Slot<FnCloseProvider>(gs, 0x30)(gs, p) == S_OK);
+
+        const auto invalidRoot = testDir / L"root-is-file";
+        std::ofstream(invalidRoot) << "file";
+        CHECK(SetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_DIR", invalidRoot.c_str()));
+        p = nullptr;
+        CHECK(FAILED(Slot<FnInitSync>(gs, 0x18)(gs, nullptr, scid, 0, &p)));
+        CHECK(p == nullptr);
+        CHECK(SetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_DIR", testDir.c_str()));
     }
 
     CloseHandle(ev);
