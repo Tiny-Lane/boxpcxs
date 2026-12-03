@@ -437,7 +437,12 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
 
 BVH-enabled translated shaders use the completion status of the recognized
 BVH build. That status is published after the build's submission fence.
-The ambient estimation pass runs only with BVH traversal disabled.
+Ambient estimation is opt-in. Auto mode runs while BVH traversal is unavailable.
+Screen-probe resolve checks the primary SRV and, when it cannot use that view,
+looks for a same-size depth plane in the bound depth table. It rejects stencil
+and transitions the selected depth subresources through the compute texture
+state tracker. In `ambient_fallback_telemetry`, `depthFb` counts fallback
+selections and `resFail` is the sum of `imgFail` and `depthFail`.
 
 With phase profiling enabled, `phase_profile_exec` reports command-list reuse
 fence waits, descriptor mirror synchronization and upload synchronization as

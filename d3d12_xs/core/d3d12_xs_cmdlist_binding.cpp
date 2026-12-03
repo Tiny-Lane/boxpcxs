@@ -1774,21 +1774,38 @@ bool TryRecordTranslatedComputeOptimized(
                 DXGI_FORMAT imageFmt = DXGI_FORMAT_UNKNOWN;
                 D3D12_GPU_DESCRIPTOR_HANDLE imageHandle{};
                 ComPtr<ID3D12Resource> imageRes;
-                bool viewsValid = TryResolveAmbientTableView(
+                const bool imageValid = TryResolveAmbientTableView(
                     descriptors, state.viewHeap, descInc, viewHeapSize,
                     ambientTables, imageRef, /*expectUav=*/true,
                     imageDesc, imageFmt, imageHandle, &imageRes);
                 D3D12_RESOURCE_DESC depthDesc{};
                 DXGI_FORMAT depthFmt = DXGI_FORMAT_UNKNOWN;
                 D3D12_GPU_DESCRIPTOR_HANDLE depthHandle{};
-                if (viewsValid && ambientRole == Role::ScreenProbesResolve) {
-                    viewsValid = TryResolveAmbientTableView(
+                ComPtr<ID3D12Resource> depthRes;
+                UINT depthFirstMip = 0u;
+                bool viewsValid = imageValid;
+                if (!imageValid) {
+                    AmbientPass::NoteResolveImageFail();
+                } else if (ambientRole == Role::ScreenProbesResolve) {
+                    const bool directDepthOk = TryResolveAmbientTableView(
                         descriptors, state.viewHeap, descInc, viewHeapSize,
                         ambientTables, AmbientPass::kResolveDepthSource, /*expectUav=*/false,
-                        depthDesc, depthFmt, depthHandle);
-                }
-                if (!viewsValid) {
-                    AmbientPass::NoteResolveFail();
+                        depthDesc, depthFmt, depthHandle, &depthRes, &depthFirstMip) &&
+                        depthDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                        depthDesc.Width == imageDesc.Width &&
+                        depthDesc.Height == imageDesc.Height;
+                    if (!directDepthOk) {
+                        viewsValid = TryFindAmbientDepthFallbackView(
+                            descriptors, state.viewHeap, descInc, viewHeapSize,
+                            ambientTables, AmbientPass::kResolveDepthSource,
+                            imageDesc.Width, imageDesc.Height,
+                            depthDesc, depthFmt, depthHandle, &depthRes, &depthFirstMip);
+                        if (viewsValid) {
+                            AmbientPass::NoteResolveDepthFallbackHit();
+                        } else {
+                            AmbientPass::NoteResolveDepthFail();
+                        }
+                    }
                 }
                 if (viewsValid) {
                     const bool is3D = (imageDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D);
@@ -1798,10 +1815,7 @@ bool TryRecordTranslatedComputeOptimized(
                         shapeOk = is2D && imageFmt == DXGI_FORMAT_R11G11B10_FLOAT;
                     } else if (ambientRole == Role::ScreenProbesResolve) {
                         shapeOk = is2D &&
-                            (imageFmt == DXGI_FORMAT_R32_UINT || imageFmt == DXGI_FORMAT_R32_TYPELESS) &&
-                            depthDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-                            depthDesc.Width == imageDesc.Width &&
-                            depthDesc.Height == imageDesc.Height;
+                            (imageFmt == DXGI_FORMAT_R32_UINT || imageFmt == DXGI_FORMAT_R32_TYPELESS);
                     } else if (ambientRole == Role::VolumetricInscattering) {
                         shapeOk = is3D && imageFmt == DXGI_FORMAT_R11G11B10_FLOAT &&
                             imageDesc.DepthOrArraySize > 0u && imageDesc.DepthOrArraySize <= 2048u;
@@ -1813,23 +1827,34 @@ bool TryRecordTranslatedComputeOptimized(
                         AmbientPass::NoteShapeFail();
                     } else {
                         if (auto ambientPass = AmbientPass::AcquireForDevice(dev)) {
-                            AmbientPass::Views v{};
-                            v.imageHandle = imageHandle;
-                            v.depthHandle = depthHandle;
-                            v.width = static_cast<uint32_t>(imageDesc.Width);
-                            v.height = imageDesc.Height;
-                            v.depthSlices = is3D ? static_cast<uint32_t>(imageDesc.DepthOrArraySize) : 1u;
-                            // The hook uses the UAV handle bound by the dispatch. Keep it
-                            // before copy-back so any shadow carries the final lighting.
-                            if (ambientPass->RecordAfterDispatch(
-                                    desktop, ambientRole, v, bvhEnabled,
-                                    &RetainObjectForAmbientPassTrampoline, self)) {
-                                recordedAmbient = true;
-                                if (ambientRole != Role::ScreenSpaceRadiance) {
-                                    ambientWrittenResource = std::move(imageRes);
+                            HRESULT depthHr = S_OK;
+                            if (depthRes && (depthDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u) {
+                                // Compute texture preparation transitions just the bound depth plane.
+                                const TextureViewAccess depthView{depthRes, depthFirstMip, depthDesc.MipLevels, 0u, 1u, 0u, false};
+                                depthHr = PrepareComputeTextureViews(*self, std::span(&depthView, 1u), {});
+                            } else if (depthRes && !self->computeRecording.RetainExternalObject(depthRes.Get())) {
+                                depthHr = E_OUTOFMEMORY;
+                            }
+                            if (FAILED(depthHr)) {
+                                self->RecordFailure("AmbientDepthTextureState", 0u, nullptr, depthHr);
+                            } else if (self->computeRecording.RetainExternalObject(imageRes.Get())) {
+                                AmbientPass::Views v{};
+                                v.imageHandle = imageHandle;
+                                v.depthHandle = depthHandle;
+                                v.width = static_cast<uint32_t>(imageDesc.Width);
+                                v.height = imageDesc.Height;
+                                v.depthSlices = is3D ? static_cast<uint32_t>(imageDesc.DepthOrArraySize) : 1u;
+                                // Run before UAV shadow copy-back so it includes the final lighting.
+                                if (ambientPass->RecordAfterDispatch(
+                                        desktop, ambientRole, v, bvhEnabled,
+                                        &RetainObjectForAmbientPassTrampoline, self)) {
+                                    recordedAmbient = true;
+                                    if (ambientRole != Role::ScreenSpaceRadiance) {
+                                        ambientWrittenResource = std::move(imageRes);
+                                    }
+                                    state.InvalidateBindFilter();
+                                    bindSameEligible = false;
                                 }
-                                state.InvalidateBindFilter();
-                                bindSameEligible = false;
                             }
                         }
                     }

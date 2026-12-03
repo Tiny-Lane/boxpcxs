@@ -59,6 +59,9 @@ public:
         uint64_t dispatchesSeen = 0ull;
         uint64_t indirectSeen = 0ull;
         uint64_t resolveFail = 0ull;
+        uint64_t resolveImgFail = 0ull;
+        uint64_t resolveDepthFail = 0ull;
+        uint64_t resolveDepthFallback = 0ull;
         uint64_t shapeFail = 0ull;
         bool active = false;
     };
@@ -82,7 +85,9 @@ public:
 
     static void NoteMatchedPso(Role role) noexcept;
     static void NoteDispatchSeen(bool isIndirect) noexcept;
-    static void NoteResolveFail() noexcept;
+    static void NoteResolveImageFail() noexcept;
+    static void NoteResolveDepthFail() noexcept;
+    static void NoteResolveDepthFallbackHit() noexcept;
     static void NoteShapeFail() noexcept;
 
     // Records the compensation compute pass immediately after the title's

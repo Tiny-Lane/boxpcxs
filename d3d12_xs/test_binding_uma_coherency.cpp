@@ -894,8 +894,9 @@ static int TestAmbientViews()
         D3D12_RESOURCE_DESC got{};
         DXGI_FORMAT format{};
         D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+        UINT firstMip = 99u;
         const bool ok = TryResolveAmbientTableView(&bridge, native, inc, native->GetDesc().NumDescriptors,
-            tables, {0u, 0u}, false, got, format, gpu);
+            tables, {0u, 0u}, false, got, format, gpu, nullptr, &firstMip);
         const UINT64 expW = rdDepth.Width >> mip;
         const UINT expH = rdDepth.Height >> mip;
         const UINT16 expMips = (mip == 0u) ? 3u : 1u;
@@ -904,7 +905,146 @@ static int TestAmbientViews()
             static_cast<unsigned long long>(got.Width), got.Height, static_cast<unsigned>(got.MipLevels),
             static_cast<int>(ok));
         if (!ok || got.Width != expW || got.Height != expH ||
-            got.MipLevels != expMips || format != DXGI_FORMAT_R32_FLOAT) {
+            got.MipLevels != expMips || format != DXGI_FORMAT_R32_FLOAT || firstMip != mip) {
+            failed = true;
+        }
+    }
+
+    // The descriptor bridge upgrades a default LazySrv to a typed view on bind.
+    // A copied LazySrv token can still lack the explicit format.
+    {
+        ScarlettResourceLazySpec spec{};
+        spec.ctx = device.Get();
+        spec.fn = [](void* rawCtx, ScarlettResource& self, ComPtr<ID3D12Resource>& native,
+                     UINT64& outBytes, bool& outIsL1) noexcept -> HRESULT {
+            auto* dev = static_cast<ID3D12Device*>(rawCtx);
+            const D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_DEFAULT,
+                D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+            const auto desc = self.PlannedNativeDesc();
+            outBytes = 65536ull;
+            outIsL1 = true;
+            return dev->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(native.GetAddressOf()));
+        };
+        spec.desktopDevice = device.Get();
+        spec.nativeDesc = rdDepth;
+        spec.plannedHeap = hp;
+        spec.estBytes = 65536ull;
+        spec.initialState = D3D12_RESOURCE_STATE_COMMON;
+        ComPtr<ID3D12Resource> lazyDepth;
+        if (FAILED(ScarlettResource::CreateLazy(
+                spec, 0x30000000ull, 65536ull, true, &rdDepth, nullptr, lazyDepth.GetAddressOf())) ||
+            FAILED(bridge.CreateShaderResourceView(lazyDepth.Get(), nullptr, {static_cast<SIZE_T>(base)})) ||
+            (tokens[0].kindAndGen & 0xFu) != Bridge::kCpuMirrorKindLazySrv) {
+            std::puts("AMB-01 BLOCKED: lazy depth SRV creation failed");
+            return 2;
+        }
+        const auto lazyToken = tokens[0];
+        D3D12_GPU_DESCRIPTOR_HANDLE bound{};
+        ID3D12DescriptorHeap* boundHeap = nullptr;
+        UINT idx = 0u;
+        ComPtr<Bridge::DynamicTableLease> lease;
+        if (FAILED(bridge.ResolveGpuTableForTranslated(base, 1u, bound, &boundHeap, &idx, nullptr, &lease)) ||
+            boundHeap != native) {
+            std::puts("AMB-01 BLOCKED: lazy ambient depth table resolution failed");
+            return 2;
+        }
+        tables[0] = {true, base, idx, 1u, true, 0u, lazyToken};
+        D3D12_RESOURCE_DESC got{};
+        DXGI_FORMAT format{};
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+        if (!TryResolveAmbientTableView(&bridge, native, inc, native->GetDesc().NumDescriptors,
+                tables, {0u, 0u}, false, got, format, gpu) ||
+            got.Width != rdDepth.Width || got.Height != rdDepth.Height ||
+            format != DXGI_FORMAT_R32_TYPELESS || gpu.ptr != bound.ptr) {
+            std::puts("FAIL: AMB-01 default LazySrv token for R32_TYPELESS depth was rejected");
+            failed = true;
+        }
+    }
+
+    // Verify stencil-plane SRV at primary slot is rejected and fallback scan locates
+    // the same-size depth-plane SRV while skipping non-depth R32_FLOAT color textures.
+    D3D12_RESOURCE_DESC rdDepthStencil = rdDepth;
+    rdDepthStencil.MipLevels = 1u;
+    rdDepthStencil.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+    ComPtr<ID3D12Resource> depthStencilTex;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rdDepthStencil,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&depthStencilTex)))) {
+        std::puts("AMB-01 BLOCKED: depth-stencil texture creation failed");
+        return 2;
+    }
+    D3D12_RESOURCE_DESC rdColorR32 = rdDepthStencil;
+    rdColorR32.Format = DXGI_FORMAT_R32_FLOAT;
+    rdColorR32.Flags = D3D12_RESOURCE_FLAG_NONE;
+    ComPtr<ID3D12Resource> colorR32Tex;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rdColorR32,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&colorR32Tex)))) {
+        std::puts("AMB-01 BLOCKED: color R32_FLOAT texture creation failed");
+        return 2;
+    }
+    D3D12_RESOURCE_DESC rdSmallDepth = rdDepthStencil;
+    rdSmallDepth.Width = 32u;
+    rdSmallDepth.Height = 16u;
+    ComPtr<ID3D12Resource> smallDepthTex;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rdSmallDepth,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&smallDepthTex)))) {
+        std::puts("AMB-01 BLOCKED: small depth-stencil texture creation failed");
+        return 2;
+    }
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srvStencil{};
+    srvStencil.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+    srvStencil.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srvStencil.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srvStencil.Texture2D.MipLevels = 1u;
+    srvStencil.Texture2D.PlaneSlice = 1u;
+    D3D12_SHADER_RESOURCE_VIEW_DESC srvColorR32{};
+    srvColorR32.Format = DXGI_FORMAT_R32_FLOAT;
+    srvColorR32.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srvColorR32.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srvColorR32.Texture2D.MipLevels = 1u;
+    D3D12_SHADER_RESOURCE_VIEW_DESC srvDepthPlane{};
+    srvDepthPlane.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    srvDepthPlane.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srvDepthPlane.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srvDepthPlane.Texture2D.MipLevels = 1u;
+    srvDepthPlane.Texture2D.PlaneSlice = 0u;
+
+    if (FAILED(bridge.CreateShaderResourceView(depthStencilTex.Get(), &srvStencil, {static_cast<SIZE_T>(base + 0u * inc)})) ||
+        FAILED(bridge.CreateShaderResourceView(colorR32Tex.Get(), &srvColorR32, {static_cast<SIZE_T>(base + 1u * inc)})) ||
+        FAILED(bridge.CreateShaderResourceView(smallDepthTex.Get(), &srvDepthPlane, {static_cast<SIZE_T>(base + 2u * inc)})) ||
+        FAILED(bridge.CreateShaderResourceView(depthStencilTex.Get(), &srvDepthPlane, {static_cast<SIZE_T>(base + 3u * inc)}))) {
+        std::puts("AMB-01 BLOCKED: fallback table SRV creation failed");
+        return 2;
+    }
+    {
+        D3D12_GPU_DESCRIPTOR_HANDLE bound{};
+        ID3D12DescriptorHeap* boundHeap = nullptr;
+        UINT idx = 0u;
+        if (FAILED(bridge.ResolveGpuSlot(base, 4u, bound, &boundHeap, &idx, nullptr, true)) || boundHeap != native) {
+            std::puts("AMB-01 BLOCKED: fallback table resolution failed");
+            return 2;
+        }
+        tables = {};
+        tables[0] = {true, base, idx, 4u};
+        D3D12_RESOURCE_DESC got{};
+        DXGI_FORMAT format{};
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+        ComPtr<ID3D12Resource> gotRes;
+        if (TryResolveAmbientTableView(&bridge, native, inc, native->GetDesc().NumDescriptors,
+                tables, {0u, 0u}, false, got, format, gpu, &gotRes)) {
+            std::puts("FAIL: AMB-01 accepted stencil plane SRV at primary depth slot");
+            failed = true;
+        }
+        UINT fbMip = 99u;
+        const bool fbOk = TryFindAmbientDepthFallbackView(
+            &bridge, native, inc, native->GetDesc().NumDescriptors,
+            tables, {0u, 0u}, 64u, 32u, got, format, gpu, &gotRes, &fbMip);
+        const UINT64 expectedPtr = bound.ptr + UINT64{3u} * UINT64{inc};
+        if (!fbOk || gotRes.Get() != depthStencilTex.Get() || gpu.ptr != expectedPtr ||
+            got.Width != 64u || got.Height != 32u ||
+            format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS || fbMip != 0u) {
+            std::puts("FAIL: AMB-01 depth fallback scan selected wrong view");
             failed = true;
         }
     }

@@ -225,7 +225,9 @@ struct GlobalTelemetryCounters {
     std::atomic<uint64_t> matchedPso{0ull};
     std::atomic<uint64_t> dispatchesSeen{0ull};
     std::atomic<uint64_t> indirectSeen{0ull};
-    std::atomic<uint64_t> resolveFail{0ull};
+    std::atomic<uint64_t> resolveImgFail{0ull};
+    std::atomic<uint64_t> resolveDepthFail{0ull};
+    std::atomic<uint64_t> resolveDepthFallback{0ull};
     std::atomic<uint64_t> shapeFail{0ull};
     std::atomic<bool> active{false};
 };
@@ -895,7 +897,10 @@ ScarlettTranslatedAmbientPass::SnapshotGlobalTelemetry() noexcept
     snap.matchedPso = c.matchedPso.load(std::memory_order_relaxed);
     snap.dispatchesSeen = c.dispatchesSeen.load(std::memory_order_relaxed);
     snap.indirectSeen = c.indirectSeen.load(std::memory_order_relaxed);
-    snap.resolveFail = c.resolveFail.load(std::memory_order_relaxed);
+    snap.resolveImgFail = c.resolveImgFail.load(std::memory_order_relaxed);
+    snap.resolveDepthFail = c.resolveDepthFail.load(std::memory_order_relaxed);
+    snap.resolveFail = snap.resolveImgFail + snap.resolveDepthFail;
+    snap.resolveDepthFallback = c.resolveDepthFallback.load(std::memory_order_relaxed);
     snap.shapeFail = c.shapeFail.load(std::memory_order_relaxed);
     snap.active = c.active.load(std::memory_order_relaxed);
     return snap;
@@ -917,9 +922,19 @@ void ScarlettTranslatedAmbientPass::NoteDispatchSeen(bool isIndirect) noexcept
     }
 }
 
-void ScarlettTranslatedAmbientPass::NoteResolveFail() noexcept
+void ScarlettTranslatedAmbientPass::NoteResolveImageFail() noexcept
 {
-    TelemetryCounters().resolveFail.fetch_add(1ull, std::memory_order_relaxed);
+    TelemetryCounters().resolveImgFail.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+void ScarlettTranslatedAmbientPass::NoteResolveDepthFail() noexcept
+{
+    TelemetryCounters().resolveDepthFail.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+void ScarlettTranslatedAmbientPass::NoteResolveDepthFallbackHit() noexcept
+{
+    TelemetryCounters().resolveDepthFallback.fetch_add(1ull, std::memory_order_relaxed);
 }
 
 void ScarlettTranslatedAmbientPass::NoteShapeFail() noexcept

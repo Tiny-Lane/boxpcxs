@@ -1397,6 +1397,7 @@ constexpr UINT ComputeMipDimension32(UINT base, UINT mip) noexcept
 
 struct ResolvedTextureSubresourceView {
     D3D12_RESOURCE_DESC viewDesc{};
+    UINT firstMip = 0u;
     UINT planeSlice = 0u;
     bool is2D = false;
     bool is3D = false;
@@ -1570,9 +1571,22 @@ bool ResolveTexture2DSrvSubresourceView(
     out.viewDesc.Height = ComputeMipDimension32(resDesc.Height, mostDetailedMip);
     out.viewDesc.DepthOrArraySize = 1u;
     out.viewDesc.MipLevels = static_cast<UINT16>(visibleMips);
+    out.firstMip = mostDetailedMip;
     out.planeSlice = planeSlice;
     out.is2D = true;
     return out.viewDesc.Width != 0ull && out.viewDesc.Height != 0u;
+}
+
+// Mirror records for a default lazy SRV can still name the depth backing's
+// format. Validate it as depth only when the backing actually supports DSVs.
+bool IsAmbientDepthViewFormat(DXGI_FORMAT fmt, bool defaultDepthView) noexcept
+{
+    if (defaultDepthView) {
+        const auto dsv = pc_compat::DefaultDsvFormatForTypeless(fmt);
+        fmt = pc_compat::MapDepthFormatToSrvFormat(dsv != DXGI_FORMAT_UNKNOWN ? dsv : fmt);
+    }
+    return fmt == DXGI_FORMAT_R32_FLOAT || fmt == DXGI_FORMAT_R16_UNORM ||
+           (pc_compat::IsDepthStencilSrvViewFormat(fmt) && !pc_compat::IsStencilSrvViewFormat(fmt));
 }
 
 } // namespace
@@ -1588,13 +1602,17 @@ bool TryResolveAmbientTableView(
     D3D12_RESOURCE_DESC& outResDesc,
     DXGI_FORMAT& outViewFormat,
     D3D12_GPU_DESCRIPTOR_HANDLE& outGpuHandle,
-    ComPtr<ID3D12Resource>* outResource) noexcept
+    ComPtr<ID3D12Resource>* outResource,
+    UINT* outFirstMip) noexcept
 {
     outResDesc = {};
     outViewFormat = DXGI_FORMAT_UNKNOWN;
     outGpuHandle = {};
     if (outResource) {
         outResource->Reset();
+    }
+    if (outFirstMip) {
+        *outFirstMip = 0u;
     }
     if (!descriptors || !viewHeap || descriptorIncrement == 0u ||
         slotRef.rootParam >= ambientTables.size()) {
@@ -1623,54 +1641,88 @@ bool TryResolveAmbientTableView(
         return false;
     }
     ComPtr<ID3D12Resource> res;
+    ResolvedTextureSubresourceView view{};
     if (expectUav) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
         bool isNull = false;
         if (!pc_compat::scarlett_compute::ResolveComputeUavTokenResource(
-                descriptors, tok, res, isNull, &uavDesc) ||
-            isNull || !res) {
+                descriptors, tok, res, isNull, &uavDesc) || isNull || !res) {
             return false;
         }
-        const D3D12_RESOURCE_DESC resDesc = res->GetDesc();
-        ResolvedTextureSubresourceView view{};
+        const auto resDesc = res->GetDesc();
         if (!ResolveTextureUavSubresourceView(resDesc, uavDesc, view) ||
             view.planeSlice != 0u || (!view.is2D && !view.is3D)) {
             return false;
         }
-        outResDesc = view.viewDesc;
-        outViewFormat = (uavDesc.Format != DXGI_FORMAT_UNKNOWN) ? uavDesc.Format : resDesc.Format;
+        outViewFormat = uavDesc.Format != DXGI_FORMAT_UNKNOWN ? uavDesc.Format : resDesc.Format;
     } else {
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
         descriptors->InspectCpuMirrorSrv(tok, srvDesc, res);
         if (!res) {
             return false;
         }
-        const D3D12_RESOURCE_DESC resDesc = res->GetDesc();
-        ResolvedTextureSubresourceView view{};
-        if (!ResolveTexture2DSrvSubresourceView(resDesc, srvDesc, view) || view.planeSlice != 0u) {
+        const auto resDesc = res->GetDesc();
+        const bool defaultFormat = srvDesc.Format == DXGI_FORMAT_UNKNOWN;
+        const auto viewFormat = defaultFormat ? resDesc.Format : srvDesc.Format;
+        if (!IsAmbientDepthViewFormat(viewFormat, defaultFormat &&
+                (resDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u) ||
+            !ResolveTexture2DSrvSubresourceView(resDesc, srvDesc, view) || view.planeSlice != 0u) {
             return false;
         }
-        const DXGI_FORMAT viewFmt =
-            (srvDesc.Format != DXGI_FORMAT_UNKNOWN) ? srvDesc.Format : resDesc.Format;
-        switch (viewFmt) {
-        case DXGI_FORMAT_R32_FLOAT:
-        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-        case DXGI_FORMAT_R16_UNORM:
-            break;
-        default:
-            return false;
-        }
-        outResDesc = view.viewDesc;
-        outViewFormat = viewFmt;
+        outViewFormat = viewFormat;
     }
+    outResDesc = view.viewDesc;
     if (outResource) {
-        *outResource = res;
+        *outResource = std::move(res);
+    }
+    if (outFirstMip) {
+        *outFirstMip = view.firstMip;
     }
     const D3D12_GPU_DESCRIPTOR_HANDLE heapStart = viewHeap->GetGPUDescriptorHandleForHeapStart();
     outGpuHandle.ptr =
         heapStart.ptr + UINT64{tbl.heapIndex + descIdx} * UINT64{descriptorIncrement};
     return outGpuHandle.ptr != 0ull;
+}
+
+bool TryFindAmbientDepthFallbackView(
+    const pc_compat::ScarlettDescriptorBridge* descriptors,
+    ID3D12DescriptorHeap* viewHeap,
+    UINT descriptorIncrement,
+    UINT viewHeapSize,
+    const std::array<AmbientBoundTable, 4u>& ambientTables,
+    pc_compat::ScarlettTranslatedAmbientPass::TableSlotRef preferredSlot,
+    UINT64 targetWidth,
+    UINT targetHeight,
+    D3D12_RESOURCE_DESC& outResDesc,
+    DXGI_FORMAT& outViewFormat,
+    D3D12_GPU_DESCRIPTOR_HANDLE& outGpuHandle,
+    ComPtr<ID3D12Resource>* outResource,
+    UINT* outFirstMip) noexcept
+{
+    if (preferredSlot.rootParam >= ambientTables.size()) {
+        return false;
+    }
+    const auto& table = ambientTables[preferredSlot.rootParam];
+    if (!table.bound || table.heapIndex >= viewHeapSize) {
+        return false;
+    }
+    // The primary slot can name the stencil plane. Inspect only the bound depth
+    // table and require a depth-stencil backing so same-size R32 color is excluded.
+    constexpr UINT kMaxFallbackSlots = 512u;
+    const UINT count = (std::min)({table.resolvedCount, viewHeapSize - table.heapIndex, kMaxFallbackSlots});
+    for (UINT i = 0u; i < count; ++i) {
+        if (i == preferredSlot.DescriptorIndex()) {
+            continue;
+        }
+        if (TryResolveAmbientTableView(descriptors, viewHeap, descriptorIncrement, viewHeapSize,
+                ambientTables, {preferredSlot.rootParam, i * 8u}, false,
+                outResDesc, outViewFormat, outGpuHandle, outResource, outFirstMip) &&
+            (outResDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u &&
+            outResDesc.Width == targetWidth && outResDesc.Height == targetHeight) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool CollectAndSyncOptUavShadows(

@@ -556,7 +556,23 @@ bool TryResolveAmbientTableView(
     D3D12_RESOURCE_DESC& outResDesc,
     DXGI_FORMAT& outViewFormat,
     D3D12_GPU_DESCRIPTOR_HANDLE& outGpuHandle,
-    ComPtr<ID3D12Resource>* outResource = nullptr) noexcept;
+    ComPtr<ID3D12Resource>* outResource = nullptr,
+    UINT* outFirstMip = nullptr) noexcept;
+
+bool TryFindAmbientDepthFallbackView(
+    const pc_compat::ScarlettDescriptorBridge* descriptors,
+    ID3D12DescriptorHeap* viewHeap,
+    UINT descriptorIncrement,
+    UINT viewHeapSize,
+    const std::array<AmbientBoundTable, 4u>& ambientTables,
+    pc_compat::ScarlettTranslatedAmbientPass::TableSlotRef preferredSlot,
+    UINT64 targetWidth,
+    UINT targetHeight,
+    D3D12_RESOURCE_DESC& outResDesc,
+    DXGI_FORMAT& outViewFormat,
+    D3D12_GPU_DESCRIPTOR_HANDLE& outGpuHandle,
+    ComPtr<ID3D12Resource>* outResource = nullptr,
+    UINT* outFirstMip = nullptr) noexcept;
 
 using OptDirectUavShadowTable = OptComputeListState::DirectUavShadowTable;
 

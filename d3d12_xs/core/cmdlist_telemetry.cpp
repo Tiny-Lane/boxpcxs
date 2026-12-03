@@ -832,7 +832,8 @@ private:
                 appendFmt(std::snprintf(
                     line, sizeof(line),
                     "[pc_compat][ambient_fallback_telemetry] radiance=%llu resolve=%llu air=%llu active=%u "
-                    "matchedPso=%llu seen=%llu ind=%llu resFail=%llu shapeFail=%llu\n",
+                    "matchedPso=%llu seen=%llu ind=%llu resFail=%llu imgFail=%llu depthFail=%llu "
+                    "depthFb=%llu shapeFail=%llu\n",
                     static_cast<unsigned long long>(amb.radiance),
                     static_cast<unsigned long long>(amb.resolve),
                     static_cast<unsigned long long>(amb.air),
@@ -841,6 +842,9 @@ private:
                     static_cast<unsigned long long>(amb.dispatchesSeen),
                     static_cast<unsigned long long>(amb.indirectSeen),
                     static_cast<unsigned long long>(amb.resolveFail),
+                    static_cast<unsigned long long>(amb.resolveImgFail),
+                    static_cast<unsigned long long>(amb.resolveDepthFail),
+                    static_cast<unsigned long long>(amb.resolveDepthFallback),
                     static_cast<unsigned long long>(amb.shapeFail)));
             }
             {
