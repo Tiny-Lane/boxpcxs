@@ -1469,12 +1469,18 @@ ScarlettTranslatedPageDirectory::Impl::ExecuteArenaSampleBatch(
                         continue;
                     }
                     HeldArenaPage& held = it->second;
-                    // Already-uploaded pages that are unmapped by XMem streaming
-                    // keep their last valid committed snapshot in cpuMirror and
-                    // the GPU arena; only never-uploaded pages fail closed here.
-                    // Mid-read PFN remaps (postIdentity.kind >= 0) retry above
-                    // and still fail closed below on retry exhaustion.
+                    // Already-uploaded pages retain their last GPU snapshot.
+                    // A never-uploaded page that is now genuinely unmapped has
+                    // no backing to publish, so hide it until remapping permits
+                    // a fresh initial snapshot. Live PFN remaps retry above and
+                    // still fail closed below on retry exhaustion.
                     if (held.IsNeverUploaded()) {
+                        if (held.identityKind < 0) {
+                            ClearDirectoryEntryLocked(oc.page);
+                            held.ownership = ArenaPageOwnership::DeferredIncomplete;
+                            held.retryReadAfterMs = GetTickCount64() + 16ull;
+                            continue;
+                        }
                         if (oc.required) {
                             sync_diag::Note(
                                 sync_diag::ArenaFailure, oc.page, oc.diagnosticStage,
@@ -1499,6 +1505,13 @@ ScarlettTranslatedPageDirectory::Impl::ExecuteArenaSampleBatch(
         if (submissionMode) {
             for (const auto& pending : workList) {
                 const auto it = heldArenaPages.find(pending.page);
+                if (it != heldArenaPages.end() && it->second.IsNeverUploaded() &&
+                    it->second.identityKind < 0) {
+                    ClearDirectoryEntryLocked(pending.page);
+                    it->second.ownership = ArenaPageOwnership::DeferredIncomplete;
+                    it->second.retryReadAfterMs = GetTickCount64() + 16ull;
+                    continue;
+                }
                 if (pending.required) {
                     const uint64_t pfn = (it != heldArenaPages.end())
                         ? it->second.physicalPfn : pending.physicalPfn;

@@ -17,9 +17,16 @@ using translated_shader_cache::PageDirectoryEntry;
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (false)
 
+static bool IsRequireInPlaceHwEnabled() noexcept {
+    wchar_t value[8]{};
+    const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_REQUIRE_INPLACE_HW", value, 8u);
+    return len == 1u && value[0] == L'1';
+}
+
 // Exercise the actual host import, not just CPU aliasing. A driver that
 // refuses existing-address heaps is a supported fallback, not a test failure.
 static int CheckStaticGraphicsNativeHeap(ID3D12Device* device) {
+    const bool requireHw = IsRequireInPlaceHwEnabled();
     const HMODULE xmem = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll");
     if (!xmem) {
         std::puts("SKIP: native static graphics heap (xmem unavailable)");
@@ -59,6 +66,9 @@ static int CheckStaticGraphicsNativeHeap(ID3D12Device* device) {
     ClearScarlettInPlaceHeapModeOverride();
     if (SUCCEEDED(opened)) {
         CHECK(binding.Resource() && binding.ByteOffsetInResource() == 0);
+        CHECK(binding.FailureReason() == ScarlettInPlaceHeapFailureReason::None);
+        CHECK(binding.IsCpuReadbackSafe() == !binding.IsWriteCombined());
+        const ScarlettInPlaceHeapSource openedSource = binding.Source();
         ComPtr<ID3D12Resource> native = binding.Resource();
         binding.Reset(); // GPU resource alone must retain the heap AND its independent view.
         title[0] = 0x53;
@@ -96,10 +106,20 @@ static int CheckStaticGraphicsNativeHeap(ID3D12Device* device) {
         const D3D12_RANGE noWrite{0, 0};
         readback->Unmap(0, &noWrite);
         CHECK(shared);
-        std::puts("PASS: native static graphics heap reads live title writes after binding retirement");
+        std::printf(
+            "PASS: native static graphics heap reads live title writes after binding retirement (source=%s)\n",
+            ScarlettInPlaceHeapSourceName(openedSource));
     } else {
         CHECK(SUCCEEDED(device->GetDeviceRemovedReason()));
-        std::printf("SKIP: native static graphics heap declined by host (0x%08lX)\\n", static_cast<unsigned long>(opened));
+        CHECK(binding.FailureReason() != ScarlettInPlaceHeapFailureReason::None);
+        std::printf(
+            "SKIP: native static graphics heap declined by host (hr=0x%08lX reason=%s openHr=0x%08lX cpuPage=%s wc=%d)\n",
+            static_cast<unsigned long>(opened),
+            ScarlettInPlaceHeapFailureReasonName(binding.FailureReason()),
+            static_cast<unsigned long>(binding.Diagnostics().openHr),
+            ScarlettInPlaceHeapCpuPagePropertyName(binding.Diagnostics().cpuPageProperty),
+            binding.IsWriteCombined() ? 1 : 0);
+        CHECK(!requireHw);
     }
     for (size_t i = 0; i < 2; ++i) {
         auto* va = title + i * page;
@@ -107,6 +127,697 @@ static int CheckStaticGraphicsNativeHeap(ID3D12Device* device) {
     }
     CHECK(freePages(2, pfns));
     // Keep the module loaded for the other cross-DLL tests.
+    return 0;
+}
+
+// Verifies the three-API in-place heap capability matrix (Address1, Address,
+// FileMapping), deterministic failure-reason & telemetry classification, and
+// WC/readback/L0-UAV diagnostics while preserving host-unsupported paths as
+// SKIP classifications rather than reporting them as PASS.
+static int CheckInPlaceHeapCapabilityMatrix(ID3D12Device* device) {
+    const bool requireHw = IsRequireInPlaceHwEnabled();
+    struct ModeOverrideGuard {
+        ~ModeOverrideGuard() { ClearScarlettInPlaceHeapModeOverride(); }
+    } modeGuard;
+    struct VirtualAllocGuard {
+        void* ptr = nullptr;
+        ~VirtualAllocGuard() {
+            if (ptr) {
+                VirtualFree(ptr, 0, MEM_RELEASE);
+            }
+        }
+    };
+    struct HandleGuard {
+        HANDLE handle = nullptr;
+        ~HandleGuard() {
+            if (handle && handle != INVALID_HANDLE_VALUE) {
+                CloseHandle(handle);
+            }
+        }
+    };
+    struct ViewGuard {
+        void* view = nullptr;
+        ~ViewGuard() {
+            if (view) {
+                UnmapViewOfFile(view);
+            }
+        }
+    };
+
+    constexpr SIZE_T kPage = ScarlettInPlaceHeap::kAlignmentBytes;
+    const auto makeBufferDesc = [](UINT64 widthBytes, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = widthBytes;
+        desc.Height = 1u;
+        desc.DepthOrArraySize = 1u;
+        desc.MipLevels = 1u;
+        desc.Format = DXGI_FORMAT_UNKNOWN;
+        desc.SampleDesc.Count = 1u;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        desc.Flags = flags;
+        return desc;
+    };
+
+    const ScarlettInPlaceHeapCapabilities caps = ProbeScarlettInPlaceHeapCapabilities(device, true);
+    const LUID adapterLuid = device->GetAdapterLuid();
+    CHECK(caps.probed);
+    CHECK(caps.adapterLuid.LowPart == adapterLuid.LowPart &&
+          caps.adapterLuid.HighPart == adapterLuid.HighPart);
+    CHECK(caps.supportsOpenFromAddress1 == caps.address1.supported);
+    CHECK(caps.supportsOpenFromAddress == caps.address0.supported);
+    CHECK(caps.supportsOpenFromFileMapping == caps.fileMapping.supported);
+    CHECK(caps.supportsAddress1PlacedBufferUav ==
+          (caps.address1.supported && caps.address1.placedBufferUavSupported));
+    CHECK(caps.supportsAddress0PlacedBufferUav ==
+          (caps.address0.supported && caps.address0.placedBufferUavSupported));
+    CHECK(caps.supportsFileMappingPlacedBufferUav ==
+          (caps.fileMapping.supported && caps.fileMapping.placedBufferUavSupported));
+    CHECK(caps.SupportsAddressZeroCopy() == (caps.address1.supported || caps.address0.supported));
+    CHECK(caps.SupportsAddressPlacedBufferUav() ==
+          (caps.supportsOpenFromAddress1 ? caps.supportsAddress1PlacedBufferUav
+                                         : (caps.supportsOpenFromAddress && caps.supportsAddress0PlacedBufferUav)));
+    CHECK(caps.SupportsFileMappingPlacedBufferUav() ==
+          (caps.supportsOpenFromFileMapping && caps.supportsFileMappingPlacedBufferUav));
+    CHECK(caps.supportsPlacedBufferUav ==
+          (caps.address1.placedBufferUavSupported ||
+           caps.address0.placedBufferUavSupported ||
+           caps.fileMapping.placedBufferUavSupported));
+
+    const auto verifyProbePath = [](const char* label, const ScarlettInPlaceHeapPathProbe& p) -> int {
+        if (p.supported) {
+            CHECK(p.attempted && p.heapOpened && SUCCEEDED(p.openHr) && SUCCEEDED(p.bufferHr));
+            CHECK(p.failureReason == ScarlettInPlaceHeapFailureReason::None);
+            CHECK(p.cpuReadbackSafe == !p.isWriteCombined);
+            CHECK(p.placedBufferUavSupported == SUCCEEDED(p.uavHr));
+            std::printf(
+                "PASS: in-place probe %s supported (openHr=0x%08lX bufHr=0x%08lX uavHr=0x%08lX uav=%d cpuPage=%s wc=%d readbackSafe=%d)\n",
+                label,
+                static_cast<unsigned long>(p.openHr),
+                static_cast<unsigned long>(p.bufferHr),
+                static_cast<unsigned long>(p.uavHr),
+                p.placedBufferUavSupported ? 1 : 0,
+                ScarlettInPlaceHeapCpuPagePropertyName(p.cpuPageProperty),
+                p.isWriteCombined ? 1 : 0,
+                p.cpuReadbackSafe ? 1 : 0);
+        } else {
+            CHECK(p.failureReason != ScarlettInPlaceHeapFailureReason::None);
+            CHECK(!p.placedBufferUavSupported && !p.cpuReadbackSafe);
+            if (!p.attempted) {
+                CHECK(p.failureReason == ScarlettInPlaceHeapFailureReason::InterfaceUnavailable ||
+                      p.failureReason == ScarlettInPlaceHeapFailureReason::ProbeAllocationFailed);
+            } else if (!p.heapOpened) {
+                CHECK(FAILED(p.openHr));
+            } else {
+                CHECK(FAILED(p.bufferHr));
+            }
+            std::printf(
+                "SKIP: in-place probe %s unsupported by host (reason=%s openHr=0x%08lX bufHr=0x%08lX uavHr=0x%08lX)\n",
+                label,
+                ScarlettInPlaceHeapFailureReasonName(p.failureReason),
+                static_cast<unsigned long>(p.openHr),
+                static_cast<unsigned long>(p.bufferHr),
+                static_cast<unsigned long>(p.uavHr));
+        }
+        return 0;
+    };
+    CHECK(verifyProbePath("Address1", caps.address1) == 0);
+    CHECK(verifyProbePath("Address", caps.address0) == 0);
+    CHECK(verifyProbePath("FileMapping", caps.fileMapping) == 0);
+
+    VirtualAllocGuard rwSpan;
+    rwSpan.ptr = VirtualAlloc(nullptr, 2u * kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(rwSpan.ptr != nullptr);
+
+    HandleGuard section;
+    section.handle = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0u, static_cast<DWORD>(2u * kPage), nullptr);
+    CHECK(section.handle != nullptr);
+    ViewGuard sectionView;
+    sectionView.view = MapViewOfFile(section.handle, FILE_MAP_ALL_ACCESS, 0u, 0u, 2u * kPage);
+    CHECK(sectionView.view != nullptr);
+
+    // Lightweight direct queue + upload/readback/UAV helpers for real GPU data-path checks.
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12Fence> fence;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> cmdList;
+    CHECK(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))));
+    CHECK(SUCCEEDED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))));
+    CHECK(SUCCEEDED(device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(allocator.GetAddressOf()))));
+    CHECK(SUCCEEDED(device->CreateCommandList(0u, qd.Type, allocator.Get(), nullptr, IID_PPV_ARGS(cmdList.GetAddressOf()))));
+    CHECK(SUCCEEDED(cmdList->Close()));
+    uint64_t nextFenceVal = 1ull;
+
+    D3D12_HEAP_PROPERTIES rbHeapProps{};
+    rbHeapProps.Type = D3D12_HEAP_TYPE_READBACK;
+    rbHeapProps.CreationNodeMask = rbHeapProps.VisibleNodeMask = 1u;
+    ComPtr<ID3D12Resource> rbBuf;
+    const auto smallBufDesc = makeBufferDesc(256u);
+    CHECK(SUCCEEDED(device->CreateCommittedResource(
+        &rbHeapProps, D3D12_HEAP_FLAG_NONE, &smallBufDesc,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(rbBuf.GetAddressOf()))));
+
+    D3D12_HEAP_PROPERTIES upHeapProps{};
+    upHeapProps.Type = D3D12_HEAP_TYPE_UPLOAD;
+    upHeapProps.CreationNodeMask = upHeapProps.VisibleNodeMask = 1u;
+    ComPtr<ID3D12Resource> upBuf;
+    CHECK(SUCCEEDED(device->CreateCommittedResource(
+        &upHeapProps, D3D12_HEAP_FLAG_NONE, &smallBufDesc,
+        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(upBuf.GetAddressOf()))));
+
+    D3D12_DESCRIPTOR_HEAP_DESC visHeapDesc{};
+    visHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    visHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    visHeapDesc.NumDescriptors = 1u;
+    ComPtr<ID3D12DescriptorHeap> uavVisHeap;
+    CHECK(SUCCEEDED(device->CreateDescriptorHeap(&visHeapDesc, IID_PPV_ARGS(uavVisHeap.GetAddressOf()))));
+
+    D3D12_DESCRIPTOR_HEAP_DESC cpuHeapDesc = visHeapDesc;
+    cpuHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    ComPtr<ID3D12DescriptorHeap> uavCpuHeap;
+    CHECK(SUCCEEDED(device->CreateDescriptorHeap(&cpuHeapDesc, IID_PPV_ARGS(uavCpuHeap.GetAddressOf()))));
+
+    auto submitAndWait = [&]() -> bool {
+        ID3D12CommandList* lists[] = {cmdList.Get()};
+        queue->ExecuteCommandLists(1u, lists);
+        const uint64_t val = nextFenceVal++;
+        if (FAILED(queue->Signal(fence.Get(), val))) {
+            return false;
+        }
+        const ULONGLONG start = GetTickCount64();
+        while (fence->GetCompletedValue() < val && GetTickCount64() - start < 10000ull) {
+            Sleep(1u);
+        }
+        return fence->GetCompletedValue() >= val && SUCCEEDED(device->GetDeviceRemovedReason());
+    };
+
+    auto gpuReadDword = [&](ID3D12Resource* src, UINT64 offset, uint32_t& outVal) -> bool {
+        outVal = 0u;
+        if (FAILED(allocator->Reset()) || FAILED(cmdList->Reset(allocator.Get(), nullptr))) {
+            return false;
+        }
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {src, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        cmdList->ResourceBarrier(1u, &b);
+        cmdList->CopyBufferRegion(rbBuf.Get(), 0ull, src, offset, sizeof(uint32_t));
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+        cmdList->ResourceBarrier(1u, &b);
+        if (FAILED(cmdList->Close()) || !submitAndWait()) {
+            return false;
+        }
+        void* mapped = nullptr;
+        const D3D12_RANGE readRange{0u, sizeof(uint32_t)};
+        if (FAILED(rbBuf->Map(0u, &readRange, &mapped)) || !mapped) {
+            return false;
+        }
+        std::memcpy(&outVal, mapped, sizeof(uint32_t));
+        const D3D12_RANGE noWrite{0u, 0u};
+        rbBuf->Unmap(0u, &noWrite);
+        return true;
+    };
+
+    auto gpuWriteDword = [&](ID3D12Resource* dst, UINT64 offset, uint32_t val) -> bool {
+        void* mapped = nullptr;
+        const D3D12_RANGE noRead{0u, 0u};
+        if (FAILED(upBuf->Map(0u, &noRead, &mapped)) || !mapped) {
+            return false;
+        }
+        std::memcpy(mapped, &val, sizeof(uint32_t));
+        const D3D12_RANGE writeRange{0u, sizeof(uint32_t)};
+        upBuf->Unmap(0u, &writeRange);
+        if (FAILED(allocator->Reset()) || FAILED(cmdList->Reset(allocator.Get(), nullptr))) {
+            return false;
+        }
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+        cmdList->ResourceBarrier(1u, &b);
+        cmdList->CopyBufferRegion(dst, offset, upBuf.Get(), 0ull, sizeof(uint32_t));
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+        cmdList->ResourceBarrier(1u, &b);
+        return SUCCEEDED(cmdList->Close()) && submitAndWait();
+    };
+
+    auto gpuClearUavUint = [&](ID3D12Resource* uavBuf, UINT64 widthBytes, uint32_t clearVal) -> bool {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+        uavDesc.Format = DXGI_FORMAT_R32_UINT;
+        uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        uavDesc.Buffer.FirstElement = 0ull;
+        uavDesc.Buffer.NumElements = static_cast<UINT>(widthBytes / sizeof(uint32_t));
+        uavDesc.Buffer.StructureByteStride = 0u;
+        uavDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+        device->CreateUnorderedAccessView(
+            uavBuf, nullptr, &uavDesc, uavCpuHeap->GetCPUDescriptorHandleForHeapStart());
+        device->CreateUnorderedAccessView(
+            uavBuf, nullptr, &uavDesc, uavVisHeap->GetCPUDescriptorHandleForHeapStart());
+
+        if (FAILED(allocator->Reset()) || FAILED(cmdList->Reset(allocator.Get(), nullptr))) {
+            return false;
+        }
+        ID3D12DescriptorHeap* heaps[] = {uavVisHeap.Get()};
+        cmdList->SetDescriptorHeaps(1u, heaps);
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {uavBuf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        cmdList->ResourceBarrier(1u, &b);
+        const UINT clearValues[4] = {clearVal, clearVal, clearVal, clearVal};
+        cmdList->ClearUnorderedAccessViewUint(
+            uavVisHeap->GetGPUDescriptorHandleForHeapStart(),
+            uavCpuHeap->GetCPUDescriptorHandleForHeapStart(),
+            uavBuf, clearValues, 0u, nullptr);
+        D3D12_RESOURCE_BARRIER post[2]{};
+        post[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        post[0].UAV.pResource = uavBuf;
+        post[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        post[1].Transition = {uavBuf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON};
+        cmdList->ResourceBarrier(2u, post);
+        return SUCCEEDED(cmdList->Close()) && submitAndWait();
+    };
+
+    // Deterministic failure-reason & telemetry checks (independent of host support).
+    const auto beforeSnap = ScarlettInPlaceHeapTelemetry::Instance().Snapshot();
+    {
+        SetScarlettInPlaceHeapModeOverride(ScarlettInPlaceHeapMode::Disabled);
+        ScarlettInPlaceHeap disabledAddr;
+        CHECK(disabledAddr.OpenFromAddress(device, rwSpan.ptr, kPage) == DXGI_ERROR_UNSUPPORTED);
+        CHECK(disabledAddr.LastDiagnostics().failureReason == ScarlettInPlaceHeapFailureReason::ModeDisabled);
+        CHECK(!disabledAddr.LastDiagnostics().IsHardwareUnsupported());
+
+        ScarlettInPlaceHeap disabledMap;
+        CHECK(disabledMap.OpenFromFileMapping(device, section.handle, kPage, sectionView.view) ==
+              DXGI_ERROR_UNSUPPORTED);
+        CHECK(disabledMap.LastDiagnostics().failureReason == ScarlettInPlaceHeapFailureReason::ModeDisabled);
+        CHECK(!disabledMap.LastDiagnostics().IsHardwareUnsupported());
+    }
+    {
+        SetScarlettInPlaceHeapModeOverride(ScarlettInPlaceHeapMode::ForceOn);
+
+        ScarlettInPlaceHeap alignHeap;
+        ScarlettInPlaceHeapOpenOptions alignOpts{};
+        alignOpts.allowSubrangeRounding = false;
+        CHECK(alignHeap.OpenFromAddress(
+                  device, static_cast<const uint8_t*>(rwSpan.ptr) + 4096u, kPage, alignOpts) == E_INVALIDARG);
+        CHECK(alignHeap.LastDiagnostics().failureReason == ScarlettInPlaceHeapFailureReason::AlignmentRequired);
+
+        ScarlettInPlaceHeap sizeHeap;
+        ScarlettInPlaceHeapOpenOptions sizeOpts{};
+        sizeOpts.minHeapBytes = 2u * kPage;
+        CHECK(sizeHeap.OpenFromAddress(device, rwSpan.ptr, kPage, sizeOpts) == DXGI_ERROR_UNSUPPORTED);
+        CHECK(sizeHeap.LastDiagnostics().failureReason == ScarlettInPlaceHeapFailureReason::SizeOutOfRange);
+
+        VirtualAllocGuard reservedOnly;
+        reservedOnly.ptr = VirtualAlloc(nullptr, kPage, MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(reservedOnly.ptr != nullptr);
+        ScarlettInPlaceHeap uncommittedHeap;
+        CHECK(uncommittedHeap.OpenFromAddress(device, reservedOnly.ptr, kPage) == E_INVALIDARG);
+        CHECK(uncommittedHeap.LastDiagnostics().failureReason == ScarlettInPlaceHeapFailureReason::CpuSpanNotCommitted);
+
+        // Uncommitted and partially committed SEC_RESERVE sections must fail cleanly.
+        HandleGuard reserveSection;
+        reserveSection.handle = CreateFileMappingW(
+            INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE,
+            0u, static_cast<DWORD>(2u * kPage), nullptr);
+        CHECK(reserveSection.handle != nullptr);
+        {
+            ScarlettInPlaceHeap secReserveHeap;
+            CHECK(secReserveHeap.OpenFromFileMapping(device, reserveSection.handle, kPage, nullptr) ==
+                  E_INVALIDARG);
+            CHECK(secReserveHeap.LastDiagnostics().failureReason ==
+                  ScarlettInPlaceHeapFailureReason::SectionNotCommitted);
+        }
+        {
+            ViewGuard reserveView;
+            reserveView.view = MapViewOfFile(reserveSection.handle, FILE_MAP_ALL_ACCESS, 0u, 0u, 2u * kPage);
+            CHECK(reserveView.view != nullptr);
+            CHECK(VirtualAlloc(reserveView.view, kPage, MEM_COMMIT, PAGE_READWRITE) == reserveView.view);
+            ScarlettInPlaceHeap secPartialHeap;
+            CHECK(secPartialHeap.OpenFromFileMapping(device, reserveSection.handle, kPage, reserveView.view) ==
+                  E_INVALIDARG);
+            CHECK(secPartialHeap.LastDiagnostics().failureReason ==
+                  ScarlettInPlaceHeapFailureReason::SectionNotCommitted);
+        }
+
+        VirtualAllocGuard noAccess;
+        noAccess.ptr = VirtualAlloc(nullptr, kPage, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        CHECK(noAccess.ptr != nullptr);
+        ScarlettInPlaceHeap unreadableHeap;
+        CHECK(unreadableHeap.OpenFromAddress(device, noAccess.ptr, kPage) == HRESULT_FROM_WIN32(ERROR_NOACCESS));
+        CHECK(unreadableHeap.LastDiagnostics().failureReason == ScarlettInPlaceHeapFailureReason::CpuPagesNotReadable);
+
+        VirtualAllocGuard readOnly;
+        readOnly.ptr = VirtualAlloc(nullptr, kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+        CHECK(readOnly.ptr != nullptr);
+        ScarlettInPlaceHeap nonWritableHeap;
+        ScarlettInPlaceHeapOpenOptions writeOpts{};
+        writeOpts.requireWritableCpuPages = true;
+        CHECK(nonWritableHeap.OpenFromAddress(device, readOnly.ptr, kPage, writeOpts) ==
+              HRESULT_FROM_WIN32(ERROR_NOACCESS));
+        CHECK(nonWritableHeap.LastDiagnostics().failureReason == ScarlettInPlaceHeapFailureReason::CpuPagesNotWritable);
+
+        VirtualAllocGuard wcPage;
+        wcPage.ptr = VirtualAlloc(nullptr, kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_WRITECOMBINE);
+        if (!wcPage.ptr) {
+            wcPage.ptr = VirtualAlloc(nullptr, kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_NOCACHE);
+        }
+        if (wcPage.ptr) {
+            ScarlettInPlaceHeap wcHeap;
+            ScarlettInPlaceHeapOpenOptions rbOpts{};
+            rbOpts.requireCpuReadbackSafe = true;
+            CHECK(wcHeap.OpenFromAddress(device, wcPage.ptr, kPage, rbOpts) == DXGI_ERROR_UNSUPPORTED);
+            CHECK(wcHeap.LastDiagnostics().failureReason ==
+                  ScarlettInPlaceHeapFailureReason::CpuReadbackUnsafeWriteCombined);
+            CHECK(wcHeap.LastDiagnostics().cpuPagesWriteCombined &&
+                  wcHeap.LastDiagnostics().heapIsWriteCombined &&
+                  !wcHeap.LastDiagnostics().cpuReadbackSafe);
+        } else {
+            std::puts("SKIP: WC/uncached CPU page allocation unavailable for readback-safety check");
+        }
+
+        ScarlettZeroCopyBufferBinding bridgeBinding;
+        D3D12_RESOURCE_DESC texDesc{};
+        texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        texDesc.Width = 64u;
+        texDesc.Height = 64u;
+        texDesc.DepthOrArraySize = 1u;
+        texDesc.MipLevels = 1u;
+        texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        texDesc.SampleDesc.Count = 1u;
+        CHECK(TryOpenScarlettInPlaceBuffer(*device, rwSpan.ptr, texDesc, &bridgeBinding) == DXGI_ERROR_UNSUPPORTED);
+        CHECK(bridgeBinding.FailureReason() == ScarlettInPlaceHeapFailureReason::UnsupportedResourceDesc);
+
+        const auto rtDesc = makeBufferDesc(kPage, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        CHECK(TryOpenScarlettInPlaceBuffer(*device, rwSpan.ptr, rtDesc, &bridgeBinding) == DXGI_ERROR_UNSUPPORTED);
+        CHECK(bridgeBinding.FailureReason() == ScarlettInPlaceHeapFailureReason::UnsupportedResourceFlags);
+
+        const auto uavDesc = makeBufferDesc(kPage, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        CHECK(TryOpenScarlettInPlaceBuffer(
+                  *device, rwSpan.ptr, uavDesc, &bridgeBinding, nullptr, false, {}, nullptr, true) ==
+              DXGI_ERROR_UNSUPPORTED);
+        CHECK(bridgeBinding.FailureReason() == ScarlettInPlaceHeapFailureReason::StaticGraphicsPolicyRejected);
+    }
+    const auto afterDeterministicSnap = ScarlettInPlaceHeapTelemetry::Instance().Snapshot();
+    CHECK(afterDeterministicSnap.FallbackCount(ScarlettInPlaceHeapFailureReason::ModeDisabled) ==
+          beforeSnap.FallbackCount(ScarlettInPlaceHeapFailureReason::ModeDisabled) + 2ull);
+    CHECK(afterDeterministicSnap.FallbackCount(ScarlettInPlaceHeapFailureReason::AlignmentRequired) ==
+          beforeSnap.FallbackCount(ScarlettInPlaceHeapFailureReason::AlignmentRequired) + 1ull);
+    CHECK(afterDeterministicSnap.FallbackCount(ScarlettInPlaceHeapFailureReason::SizeOutOfRange) ==
+          beforeSnap.FallbackCount(ScarlettInPlaceHeapFailureReason::SizeOutOfRange) + 1ull);
+    CHECK(afterDeterministicSnap.FallbackCount(ScarlettInPlaceHeapFailureReason::CpuSpanNotCommitted) ==
+          beforeSnap.FallbackCount(ScarlettInPlaceHeapFailureReason::CpuSpanNotCommitted) + 1ull);
+    CHECK(afterDeterministicSnap.FallbackCount(ScarlettInPlaceHeapFailureReason::SectionNotCommitted) ==
+          beforeSnap.FallbackCount(ScarlettInPlaceHeapFailureReason::SectionNotCommitted) + 2ull);
+    CHECK(afterDeterministicSnap.FallbackCount(ScarlettInPlaceHeapFailureReason::CpuPagesNotReadable) ==
+          beforeSnap.FallbackCount(ScarlettInPlaceHeapFailureReason::CpuPagesNotReadable) + 1ull);
+    CHECK(afterDeterministicSnap.FallbackCount(ScarlettInPlaceHeapFailureReason::CpuPagesNotWritable) ==
+          beforeSnap.FallbackCount(ScarlettInPlaceHeapFailureReason::CpuPagesNotWritable) + 1ull);
+    CHECK(afterDeterministicSnap.FallbackCount(ScarlettInPlaceHeapFailureReason::UnsupportedResourceDesc) ==
+          beforeSnap.FallbackCount(ScarlettInPlaceHeapFailureReason::UnsupportedResourceDesc) + 1ull);
+    CHECK(afterDeterministicSnap.FallbackCount(ScarlettInPlaceHeapFailureReason::UnsupportedResourceFlags) ==
+          beforeSnap.FallbackCount(ScarlettInPlaceHeapFailureReason::UnsupportedResourceFlags) + 1ull);
+    CHECK(afterDeterministicSnap.FallbackCount(ScarlettInPlaceHeapFailureReason::StaticGraphicsPolicyRejected) ==
+          beforeSnap.FallbackCount(ScarlettInPlaceHeapFailureReason::StaticGraphicsPolicyRejected) + 1ull);
+    std::puts("PASS: in-place failure-reason and telemetry classification verified");
+
+    // Live Auto-mode verification: distinguish actual success from unsupported hardware.
+    SetScarlettInPlaceHeapModeOverride(ScarlettInPlaceHeapMode::Auto);
+    {
+        ScarlettZeroCopyBufferBinding addrBinding;
+        const auto fullDesc = makeBufferDesc(2u * kPage);
+        const auto beforeLive = ScarlettInPlaceHeapTelemetry::Instance().Snapshot();
+        const HRESULT addrHr = TryOpenScarlettInPlaceBuffer(
+            *device, rwSpan.ptr, fullDesc, &addrBinding, nullptr, false, {}, L"inplace addr test", false);
+        if (caps.SupportsAddressZeroCopy()) {
+            CHECK(SUCCEEDED(addrHr));
+            CHECK(addrBinding.Resource() != nullptr && addrBinding.ByteOffsetInResource() == 0u);
+            CHECK(addrBinding.FailureReason() == ScarlettInPlaceHeapFailureReason::None);
+            const ScarlettInPlaceHeapSource expectedSource = caps.address1.supported
+                ? ScarlettInPlaceHeapSource::Address1
+                : ScarlettInPlaceHeapSource::Address;
+            CHECK(addrBinding.Source() == expectedSource);
+            CHECK(addrBinding.IsCpuReadbackSafe() == !addrBinding.IsWriteCombined());
+            CHECK(!addrBinding.HasUav());
+            const auto midLive = ScarlettInPlaceHeapTelemetry::Instance().Snapshot();
+            CHECK(midLive.inPlaceHeapCreated == beforeLive.inPlaceHeapCreated + 1ull);
+            CHECK(midLive.inPlaceHeapLiveCount == beforeLive.inPlaceHeapLiveCount + 1ull);
+            // Verify real GPU read and GPU write visibility on the in-place address buffer.
+            {
+                auto* cpuBytes = static_cast<uint8_t*>(rwSpan.ptr);
+                const uint32_t kCpuWord = 0xA11CE001u;
+                const uint32_t kGpuWord = 0xB0B00002u;
+                std::memcpy(cpuBytes, &kCpuWord, sizeof(kCpuWord));
+                uint32_t gpuObserved = 0u;
+                CHECK(gpuReadDword(addrBinding.Resource(), 0ull, gpuObserved));
+                CHECK(gpuObserved == kCpuWord);
+                CHECK(gpuWriteDword(addrBinding.Resource(), 256ull, kGpuWord));
+                uint32_t cpuObserved = 0u;
+                std::memcpy(&cpuObserved, cpuBytes + 256u, sizeof(cpuObserved));
+                CHECK(cpuObserved == kGpuWord);
+            }
+            std::printf(
+                "PASS: in-place address heap GPU read/write verified (source=%s cpuPage=%s wc=%d readbackSafe=%d)\n",
+                ScarlettInPlaceHeapSourceName(addrBinding.Source()),
+                ScarlettInPlaceHeapCpuPagePropertyName(addrBinding.Diagnostics().cpuPageProperty),
+                addrBinding.IsWriteCombined() ? 1 : 0,
+                addrBinding.IsCpuReadbackSafe() ? 1 : 0);
+            addrBinding.Reset();
+            CHECK(ScarlettInPlaceHeapTelemetry::Instance().Snapshot().inPlaceHeapLiveCount ==
+                  beforeLive.inPlaceHeapLiveCount);
+
+            // Sub-range test distinguishes Address1 support from Address0-only hosts.
+            ScarlettInPlaceHeap subrangeHeap;
+            ScarlettInPlaceHeapOpenOptions subOpts{};
+            subOpts.allowSubrangeRounding = false;
+            const HRESULT subHr = subrangeHeap.OpenFromAddress(
+                device, static_cast<const uint8_t*>(rwSpan.ptr) + kPage, kPage, subOpts);
+            if (caps.address1.supported) {
+                CHECK(SUCCEEDED(subHr) && subrangeHeap.Source() == ScarlettInPlaceHeapSource::Address1);
+                auto* page0 = static_cast<uint8_t*>(rwSpan.ptr);
+                auto* page1 = page0 + kPage;
+                const uint32_t kPage0Sentinel = 0xDEADBEEFu;
+                const uint32_t kSubCpuWord0 = 0x51A1C0DEu;
+                const uint32_t kSubCpuWord1 = 0x51A1BEEFu;
+                const uint32_t kSubGpuWord = 0x600DF00Du;
+                std::memcpy(page0, &kPage0Sentinel, sizeof(kPage0Sentinel));
+                std::memcpy(page1, &kSubCpuWord0, sizeof(kSubCpuWord0));
+                std::memcpy(page1 + 256u, &kSubCpuWord1, sizeof(kSubCpuWord1));
+                uint32_t read0 = 0u;
+                uint32_t read1 = 0u;
+                CHECK(gpuReadDword(subrangeHeap.Resource(), 0ull, read0) && read0 == kSubCpuWord0);
+                CHECK(gpuReadDword(subrangeHeap.Resource(), 256ull, read1) && read1 == kSubCpuWord1);
+                CHECK(gpuWriteDword(subrangeHeap.Resource(), 512ull, kSubGpuWord));
+                uint32_t cpuSubObserved = 0u;
+                uint32_t sentinelAfter = 0u;
+                std::memcpy(&cpuSubObserved, page1 + 512u, sizeof(cpuSubObserved));
+                std::memcpy(&sentinelAfter, page0, sizeof(sentinelAfter));
+                CHECK(cpuSubObserved == kSubGpuWord && sentinelAfter == kPage0Sentinel);
+                std::puts("PASS: in-place Address1 sub-range heap GPU read/write verified");
+            } else {
+                CHECK(FAILED(subHr));
+                CHECK(subrangeHeap.LastDiagnostics().failureReason ==
+                      ScarlettInPlaceHeapFailureReason::SubrangeRequiresAddress1);
+                CHECK(subrangeHeap.LastDiagnostics().IsHardwareUnsupported());
+                std::puts("SKIP: in-place sub-range heap unsupported without Address1");
+            }
+
+            // L0 UAV capability verification.
+            ScarlettZeroCopyBufferBinding uavBinding;
+            const auto uavDesc = makeBufferDesc(2u * kPage, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            const HRESULT uavHr = TryOpenScarlettInPlaceBuffer(
+                *device, rwSpan.ptr, uavDesc, &uavBinding, nullptr, false, {}, L"inplace addr uav", false);
+            const bool expectedAddrUav = caps.address1.supported
+                ? caps.address1.placedBufferUavSupported
+                : caps.address0.placedBufferUavSupported;
+            if (expectedAddrUav) {
+                CHECK(SUCCEEDED(uavHr) && uavBinding.HasUav() && SUCCEEDED(uavBinding.Diagnostics().uavHr));
+                auto* cpuBytes = static_cast<uint8_t*>(rwSpan.ptr);
+                const uint32_t kBeforeUav = 0x11223344u;
+                const uint32_t kUavClearVal = 0x7A7B7C7Du;
+                std::memcpy(cpuBytes, &kBeforeUav, sizeof(kBeforeUav));
+                uint32_t beforeRead = 0u;
+                CHECK(gpuReadDword(uavBinding.Resource(), 0ull, beforeRead) && beforeRead == kBeforeUav);
+                CHECK(gpuClearUavUint(uavBinding.Resource(), 2u * kPage, kUavClearVal));
+                uint32_t cpuWord0 = 0u;
+                uint32_t cpuWordPage1 = 0u;
+                uint32_t gpuWord0 = 0u;
+                uint32_t gpuWordPage1 = 0u;
+                std::memcpy(&cpuWord0, cpuBytes, sizeof(cpuWord0));
+                std::memcpy(&cpuWordPage1, cpuBytes + kPage, sizeof(cpuWordPage1));
+                CHECK(gpuReadDword(uavBinding.Resource(), 0ull, gpuWord0));
+                CHECK(gpuReadDword(uavBinding.Resource(), kPage, gpuWordPage1));
+                CHECK(cpuWord0 == kUavClearVal && cpuWordPage1 == kUavClearVal);
+                CHECK(gpuWord0 == kUavClearVal && gpuWordPage1 == kUavClearVal);
+                std::puts("PASS: in-place address L0 UAV buffer GPU clear + CPU/GPU readback verified");
+            } else {
+                CHECK(FAILED(uavHr));
+                CHECK(uavBinding.FailureReason() == ScarlettInPlaceHeapFailureReason::PlacedBufferUavUnsupported);
+                CHECK(uavBinding.IsUnsupportedHardware() && FAILED(uavBinding.Diagnostics().uavHr));
+                std::printf(
+                    "SKIP: in-place address L0 UAV unsupported by host (uavHr=0x%08lX)\n",
+                    static_cast<unsigned long>(uavBinding.Diagnostics().uavHr));
+            }
+
+            // CPU readback safety verification.
+            ScarlettZeroCopyBufferBinding rbBinding;
+            const HRESULT rbHr = TryOpenScarlettInPlaceBuffer(
+                *device, rwSpan.ptr, fullDesc, &rbBinding, nullptr, true, {}, L"inplace addr rb", false);
+            if (caps.addressHeapIsWriteCombined) {
+                CHECK(rbHr == DXGI_ERROR_UNSUPPORTED);
+                CHECK(rbBinding.FailureReason() ==
+                      ScarlettInPlaceHeapFailureReason::CpuReadbackUnsafeWriteCombined);
+                CHECK(rbBinding.IsWriteCombined() && !rbBinding.IsCpuReadbackSafe());
+                std::puts("PASS: WC in-place address heap rejected when CPU readback safety is required");
+            } else {
+                CHECK(SUCCEEDED(rbHr) && rbBinding.IsCpuReadbackSafe() && !rbBinding.IsWriteCombined());
+                std::puts("PASS: readback-safe in-place address heap succeeded");
+            }
+        } else {
+            CHECK(addrHr == DXGI_ERROR_UNSUPPORTED);
+            CHECK(addrBinding.IsUnsupportedHardware());
+            CHECK(addrBinding.FailureReason() == ScarlettInPlaceHeapFailureReason::HardwareUnsupported ||
+                  addrBinding.FailureReason() == ScarlettInPlaceHeapFailureReason::InterfaceUnavailable);
+            std::printf(
+                "SKIP: in-place address heap unsupported by host (reason=%s openHr=0x%08lX)\n",
+                ScarlettInPlaceHeapFailureReasonName(addrBinding.FailureReason()),
+                static_cast<unsigned long>(addrBinding.Diagnostics().openHr));
+            CHECK(!requireHw);
+        }
+    }
+
+    {
+        ScarlettZeroCopyBufferBinding mapBinding;
+        const auto mapDesc = makeBufferDesc(kPage);
+        const HRESULT mapHr = TryOpenScarlettInPlaceBuffer(
+            *device, sectionView.view, mapDesc, &mapBinding, section.handle, false, {}, L"inplace map test", false);
+        if (caps.supportsOpenFromFileMapping) {
+            CHECK(SUCCEEDED(mapHr));
+            CHECK(mapBinding.Resource() != nullptr && mapBinding.Source() == ScarlettInPlaceHeapSource::FileMapping);
+            CHECK(mapBinding.FailureReason() == ScarlettInPlaceHeapFailureReason::None);
+            CHECK(mapBinding.IsCpuReadbackSafe() == !mapBinding.IsWriteCombined());
+            // Verify placed buffer honors requestedBytes (kPage) inside the larger 2*kPage section heap.
+            CHECK(mapBinding.Resource()->GetDesc().Width == kPage);
+            CHECK(mapBinding.inPlaceHeap->BufferSizeBytes() == kPage);
+            CHECK(mapBinding.inPlaceHeap->HeapSizeBytes() == 2u * kPage);
+            {
+                auto* secBytes = static_cast<uint8_t*>(sectionView.view);
+                const uint32_t kMapCpuWord = 0xF11E1234u;
+                const uint32_t kMapGpuWord = 0xCAFEBABEu;
+                std::memcpy(secBytes, &kMapCpuWord, sizeof(kMapCpuWord));
+                uint32_t gpuRead = 0u;
+                CHECK(gpuReadDword(mapBinding.Resource(), 0ull, gpuRead) && gpuRead == kMapCpuWord);
+                CHECK(gpuWriteDword(mapBinding.Resource(), 1024ull, kMapGpuWord));
+                uint32_t cpuRead = 0u;
+                std::memcpy(&cpuRead, secBytes + 1024u, sizeof(cpuRead));
+                CHECK(cpuRead == kMapGpuWord);
+            }
+            std::printf(
+                "PASS: in-place file-mapping heap GPU read/write & sub-size verified (cpuPage=%s wc=%d readbackSafe=%d)\n",
+                ScarlettInPlaceHeapCpuPagePropertyName(mapBinding.Diagnostics().cpuPageProperty),
+                mapBinding.IsWriteCombined() ? 1 : 0,
+                mapBinding.IsCpuReadbackSafe() ? 1 : 0);
+            mapBinding.Reset();
+
+            ScarlettZeroCopyBufferBinding mapUavBinding;
+            const auto mapUavDesc = makeBufferDesc(kPage, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            const HRESULT mapUavHr = TryOpenScarlettInPlaceBuffer(
+                *device, sectionView.view, mapUavDesc, &mapUavBinding, section.handle, false, {},
+                L"inplace map uav", false);
+            if (caps.fileMapping.placedBufferUavSupported) {
+                CHECK(SUCCEEDED(mapUavHr) && mapUavBinding.HasUav() && SUCCEEDED(mapUavBinding.Diagnostics().uavHr));
+                auto* secBytes = static_cast<uint8_t*>(sectionView.view);
+                const uint32_t kBeforeMapUav = 0x22334455u;
+                const uint32_t kMapUavClearVal = 0x6E6F7071u;
+                std::memcpy(secBytes, &kBeforeMapUav, sizeof(kBeforeMapUav));
+                uint32_t beforeRead = 0u;
+                CHECK(gpuReadDword(mapUavBinding.Resource(), 0ull, beforeRead) && beforeRead == kBeforeMapUav);
+                CHECK(gpuClearUavUint(mapUavBinding.Resource(), kPage, kMapUavClearVal));
+                uint32_t cpuWord0 = 0u;
+                uint32_t cpuWord4k = 0u;
+                uint32_t gpuWord0 = 0u;
+                uint32_t gpuWord4k = 0u;
+                std::memcpy(&cpuWord0, secBytes, sizeof(cpuWord0));
+                std::memcpy(&cpuWord4k, secBytes + 4096u, sizeof(cpuWord4k));
+                CHECK(gpuReadDword(mapUavBinding.Resource(), 0ull, gpuWord0));
+                CHECK(gpuReadDword(mapUavBinding.Resource(), 4096ull, gpuWord4k));
+                CHECK(cpuWord0 == kMapUavClearVal && cpuWord4k == kMapUavClearVal);
+                CHECK(gpuWord0 == kMapUavClearVal && gpuWord4k == kMapUavClearVal);
+                std::puts("PASS: in-place file-mapping L0 UAV buffer GPU clear + CPU/GPU readback verified");
+            } else {
+                CHECK(FAILED(mapUavHr));
+                CHECK(mapUavBinding.FailureReason() == ScarlettInPlaceHeapFailureReason::PlacedBufferUavUnsupported);
+                CHECK(mapUavBinding.IsUnsupportedHardware() && FAILED(mapUavBinding.Diagnostics().uavHr));
+                std::printf(
+                    "SKIP: in-place file-mapping L0 UAV unsupported by host (uavHr=0x%08lX)\n",
+                    static_cast<unsigned long>(mapUavBinding.Diagnostics().uavHr));
+            }
+
+            ScarlettZeroCopyBufferBinding mapRbBinding;
+            const HRESULT mapRbHr = TryOpenScarlettInPlaceBuffer(
+                *device, sectionView.view, mapDesc, &mapRbBinding, section.handle, true, {},
+                L"inplace map rb", false);
+            if (caps.fileMappingHeapIsWriteCombined) {
+                CHECK(mapRbHr == DXGI_ERROR_UNSUPPORTED);
+                CHECK(mapRbBinding.FailureReason() ==
+                      ScarlettInPlaceHeapFailureReason::CpuReadbackUnsafeWriteCombined);
+                std::puts("PASS: WC in-place file-mapping heap rejected when CPU readback safety is required");
+            } else {
+                CHECK(SUCCEEDED(mapRbHr) && mapRbBinding.IsCpuReadbackSafe() && !mapRbBinding.IsWriteCombined());
+                std::puts("PASS: readback-safe in-place file-mapping heap succeeded");
+            }
+        } else {
+            CHECK(mapHr == DXGI_ERROR_UNSUPPORTED);
+            CHECK(mapBinding.IsUnsupportedHardware());
+            CHECK(mapBinding.FailureReason() == ScarlettInPlaceHeapFailureReason::HardwareUnsupported ||
+                  mapBinding.FailureReason() == ScarlettInPlaceHeapFailureReason::InterfaceUnavailable);
+            std::printf(
+                "SKIP: in-place file-mapping heap unsupported by host (reason=%s openHr=0x%08lX)\n",
+                ScarlettInPlaceHeapFailureReasonName(mapBinding.FailureReason()),
+                static_cast<unsigned long>(mapBinding.Diagnostics().openHr));
+            CHECK(!requireHw);
+        }
+    }
+
+    {
+        VirtualAllocGuard shmPage;
+        shmPage.ptr = VirtualAlloc(nullptr, kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(shmPage.ptr != nullptr);
+        const auto beforeShm = ScarlettInPlaceHeapTelemetry::Instance().Snapshot();
+        {
+            ScarlettGpuSharedMemory shm;
+            CHECK(SUCCEEDED(shm.Open(device, shmPage.ptr)));
+            if (!shm.IsCpuFallback()) {
+                CHECK(SUCCEEDED(shm.LastNativeOpenHr()) &&
+                      shm.NativeFailureReason() == ScarlettInPlaceHeapFailureReason::None);
+                CHECK(shm.IsHeapCpuReadbackSafe() == !shm.IsHeapWriteCombined());
+                std::printf(
+                    "PASS: ScarlettGpuSharedMemory opened native heap (cpuPage=%s wc=%d readbackSafe=%d)\n",
+                    ScarlettInPlaceHeapCpuPagePropertyName(shm.HeapCpuPageProperty()),
+                    shm.IsHeapWriteCombined() ? 1 : 0,
+                    shm.IsHeapCpuReadbackSafe() ? 1 : 0);
+            } else {
+                CHECK(FAILED(shm.LastNativeOpenHr()) &&
+                      shm.NativeFailureReason() != ScarlettInPlaceHeapFailureReason::None);
+                std::printf(
+                    "SKIP: ScarlettGpuSharedMemory fell back to CPU (hr=0x%08lX reason=%s)\n",
+                    static_cast<unsigned long>(shm.LastNativeOpenHr()),
+                    ScarlettInPlaceHeapFailureReasonName(shm.NativeFailureReason()));
+                CHECK(!requireHw);
+            }
+        }
+        CHECK(ScarlettInPlaceHeapTelemetry::Instance().Snapshot().inPlaceHeapLiveCount ==
+              beforeShm.inPlaceHeapLiveCount);
+    }
+
+    CHECK(SUCCEEDED(device->GetDeviceRemovedReason()));
     return 0;
 }
 
@@ -290,6 +1001,7 @@ int main() {
     ComPtr<ID3D12Device> device;
     CHECK(create && SUCCEEDED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))));
     CHECK(CheckStaticGraphicsNativeHeap(device.Get()) == 0);
+    CHECK(CheckInPlaceHeapCapabilityMatrix(device.Get()) == 0);
 
     // Reserve a real title-range WriteWatch allocation with an unmapped hole.
     struct Allocation {
@@ -1734,9 +2446,8 @@ int main() {
                     std::puts("PASS: real XMem mid-read remap rejects torn bytes and completes A-B-A cycle cleanly");
 
                     // Case 4: Real XMem streaming unmap of an already-uploaded Active page
-                    // must preserve its last committed GPU snapshot (not fail submission with
-                    // ERROR_PARTIAL_COPY), while unmapping a never-uploaded required page must
-                    // still fail closed with ERROR_PARTIAL_COPY.
+                    // must preserve its last committed GPU snapshot. A required page unmapped
+                    // before its first snapshot must be hidden until it can be remapped.
                     // Covers both mappable placeholder pools (kind == -1 InvalidIdentity) and
                     // replaced 64 KiB regions (kind == 0, pfn == 0, unreadable).
                     {
@@ -1828,8 +2539,8 @@ int main() {
                         readback->Unmap(0, &noWrite);
                         CHECK(preservedWord == kActiveWord);
 
-                        // Prepare a never-uploaded page, unmap it via XMem BEFORE its first
-                        // upload, and verify submission still fails closed with ERROR_PARTIAL_COPY.
+                        // Prepare a never-uploaded page, unmap it via XMem before its first
+                        // upload, and verify submission hides the missing directory entry.
                         const uint64_t neverAddr = reinterpret_cast<uint64_t>(neverVa);
                         const uint64_t neverPage = neverAddr / pageBytes;
                         ComPtr<ScarlettTranslatedPageDirectory::RecordingReferences> neverRefs;
@@ -1843,14 +2554,20 @@ int main() {
                         CHECK(unmapDir.PrepareForDispatch(neverReq).ready);
                         CHECK(mapFn(neverVa, 1u, nullptr) == neverVa);
                         ScarlettTranslatedPageDirectory::RecordingReferences* neverRecs[]{neverRefs.Get()};
-                        CHECK(unmapDir.PrepareSubmissionUpload(qd.Type, unmapUpload, nullptr, neverRecs) ==
-                              HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY));
-                        CHECK(!unmapUpload.list);
+                        const HRESULT missingPageHr = unmapDir.PrepareSubmissionUpload(
+                            qd.Type, unmapUpload, nullptr, neverRecs);
+                        CHECK(SUCCEEDED(missingPageHr));
+                        uint64_t unmapFenceValue = 39ull;
+                        if (unmapUpload.list) {
+                            CHECK(submitWait(unmapUpload.list.Get(), unmapFenceValue++));
+                        }
+                        PageDirectoryEntry missingEntry{};
+                        CHECK(!unmapDir.LookupPageEntry(neverPage, missingEntry));
                         // Remap and verify clean recovery.
                         CHECK(mapFn(neverVa, 1u, &unmapPfns[2]) == neverVa);
                         std::memcpy(neverVa, &kNeverWord, sizeof(kNeverWord));
                         CHECK(unmapDir.PrepareSubmissionUpload(qd.Type, unmapUpload, nullptr, neverRecs) == S_OK);
-                        CHECK(unmapUpload.list && submitWait(unmapUpload.list.Get(), 39));
+                        CHECK(unmapUpload.list && submitWait(unmapUpload.list.Get(), unmapFenceValue++));
                         PageDirectoryEntry neverEntry{};
                         CHECK(unmapDir.LookupPageEntry(neverPage, neverEntry));
                         auto neverArena = unmapDir.ArenaResourceForTesting(neverPage);
@@ -1863,7 +2580,7 @@ int main() {
                         listB->ResourceBarrier(1, &barrier);
                         listB->CopyBufferRegion(readback.Get(), 0, neverArena.Get(), neverEntry.byteOffsetInCopy, sizeof(uint32_t));
                         CHECK(SUCCEEDED(listB->Close()));
-                        CHECK(submitWait(listB.Get(), 40));
+                        CHECK(submitWait(listB.Get(), unmapFenceValue++));
                         void* neverData = nullptr;
                         CHECK(SUCCEEDED(readback->Map(0, nullptr, &neverData)) && neverData);
                         uint32_t recoveredWord = 0u;
@@ -1879,7 +2596,7 @@ int main() {
                         CHECK(VirtualFree(activeSplitVa, 0, MEM_RELEASE));
                         CHECK(mapFn(neverVa, 1u, nullptr) == neverVa && VirtualFree(neverVa, 0, MEM_RELEASE));
                         CHECK(freePages(2u, &unmapPfns[1]));
-                        std::puts("PASS: real XMem unmap of Active page preserves GPU snapshot while never-uploaded page fails closed");
+                        std::puts("PASS: real XMem unmap preserves Active snapshots, hides missing initial pages, and recovers after remap");
                     }
                 }
             }

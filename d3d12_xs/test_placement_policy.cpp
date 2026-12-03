@@ -1,0 +1,830 @@
+#include "memory/scarlett_memory_domains.h"
+#include "memory/scarlett_upload_policy.h"
+
+#include <cstdio>
+#include <cstdlib>
+
+using namespace pc_compat;
+
+namespace {
+
+int g_failures = 0;
+
+void Check(bool cond, const char* expr, int line) noexcept {
+    if (!cond) {
+        std::fprintf(stderr, "[FAIL] test_placement_policy.cpp:%d: %s\n", line, expr);
+        ++g_failures;
+    }
+}
+
+#define CHECK(expr) Check((expr), #expr, __LINE__)
+
+D3D12_HEAP_PROPERTIES MakeHeapProps(D3D12_HEAP_TYPE type,
+                                    D3D12_CPU_PAGE_PROPERTY cpuProp = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                    D3D12_MEMORY_POOL pool = D3D12_MEMORY_POOL_UNKNOWN) noexcept {
+    D3D12_HEAP_PROPERTIES props{};
+    props.Type = type;
+    props.CPUPageProperty = cpuProp;
+    props.MemoryPoolPreference = pool;
+    props.CreationNodeMask = 1u;
+    props.VisibleNodeMask = 1u;
+    return props;
+}
+
+void TestGdkxXMemSemanticsDecoding() noexcept {
+    // Bandwidth flags share bit 7 (0x80) in GDKX 261000 xmem.h.
+    {
+        ScarlettXMemRegionMetadata meta{};
+        meta.hasXMemFlags = true;
+        meta.xmemFlags = kXMemFlagGraphics | kXMemFlagStandardBandwidthRequired;
+        const auto sem = DecodeScarlettXMemSemantics(meta);
+        CHECK(sem.bandwidthHint == ScarlettXMemBandwidthHint::StandardRequired);
+        CHECK(sem.isStandardBandwidth);
+        CHECK(!sem.isGpuOptimalBandwidth);
+        CHECK(!sem.isGraphics32BitAddress);
+    }
+    {
+        ScarlettXMemRegionMetadata meta{};
+        meta.hasXMemFlags = true;
+        meta.xmemFlags = kXMemFlagGraphics32BitAddress | kXMemFlagMappable |
+                         kXMemFlagStandardBandwidthPreferred;
+        const auto sem = DecodeScarlettXMemSemantics(meta);
+        CHECK(sem.bandwidthHint == ScarlettXMemBandwidthHint::StandardPreferred);
+        CHECK(sem.isStandardBandwidth);
+        CHECK(!sem.isGpuOptimalBandwidth);
+        CHECK(sem.isGraphics32BitAddress);
+        CHECK(sem.isMappable);
+    }
+    {
+        ScarlettXMemRegionMetadata meta{};
+        meta.hasXMemFlags = true;
+        meta.xmemFlags = kXMemFlagGraphics | kXMemFlagGpuOptimalBandwidthRequired;
+        const auto sem = DecodeScarlettXMemSemantics(meta);
+        CHECK(sem.bandwidthHint == ScarlettXMemBandwidthHint::GpuOptimalRequired);
+        CHECK(sem.isGpuOptimalBandwidth);
+        CHECK(!sem.isStandardBandwidth);
+    }
+    {
+        ScarlettXMemRegionMetadata meta{};
+        meta.hasXMemFlags = true;
+        meta.xmemFlags = kXMemFlagGraphics | kXMemFlagGpuOptimalBandwidthPreferred;
+        const auto sem = DecodeScarlettXMemSemantics(meta);
+        CHECK(sem.bandwidthHint == ScarlettXMemBandwidthHint::GpuOptimalPreferred);
+        CHECK(sem.isGpuOptimalBandwidth);
+        CHECK(!sem.isStandardBandwidth);
+    }
+
+    // PAGE_GRAPHICS_READONLY + PAGE_WRITECOMBINE proves GPU read-only and CPU WC.
+    {
+        ScarlettXMemRegionMetadata meta{};
+        meta.hasOriginalProtect = true;
+        meta.originalProtect = PAGE_READWRITE | PAGE_WRITECOMBINE | kPageGraphicsReadOnly;
+        const auto sem = DecodeScarlettXMemSemantics(meta);
+        CHECK(sem.gpuReadOnlyKnown);
+        CHECK(!sem.gpuWriteAllowedKnown);
+        CHECK(sem.cpuWriteCombine);
+        CHECK(!sem.cpuCacheable);
+        CHECK(!sem.cpuReadOnly);
+    }
+
+    // Explicit PAGE_GRAPHICS_READWRITE wins conservatively over a RO memoryType hint.
+    {
+        ScarlettXMemRegionMetadata meta{};
+        meta.hasOriginalProtect = true;
+        meta.originalProtect = PAGE_READWRITE | kPageGraphicsReadWrite | kPageGraphicsCoherent;
+        meta.hasMemoryType = true;
+        meta.memoryType = ScarlettXAllocMemoryType::GraphicsWriteCombineGpuReadOnly;
+        const auto sem = DecodeScarlettXMemSemantics(meta);
+        CHECK(sem.gpuWriteAllowedKnown);
+        CHECK(!sem.gpuReadOnlyKnown);
+        CHECK(sem.cpuCacheable);
+        CHECK(!sem.cpuWriteCombine);
+        CHECK(sem.gpuCoherentOrUncached);
+    }
+
+    // Win32-only protect without PAGE_GRAPHICS_* falls back to XALLOC_MEMTYPE_*.
+    {
+        ScarlettXMemRegionMetadata meta{};
+        meta.hasOriginalProtect = true;
+        meta.originalProtect = PAGE_READWRITE;
+        meta.hasMemoryType = true;
+        meta.memoryType = ScarlettXAllocMemoryType::GraphicsCacheableNonCoherentGpuReadOnly;
+        const auto sem = DecodeScarlettXMemSemantics(meta);
+        CHECK(sem.gpuReadOnlyKnown);
+        CHECK(!sem.gpuWriteAllowedKnown);
+        CHECK(sem.cpuCacheable);
+    }
+    // Plain Win32 PAGE_READWRITE must NOT block XALLOC_MEMTYPE_*_WRITECOMBINE / *_UNCACHED.
+    {
+        ScarlettXMemRegionMetadata meta{};
+        meta.hasOriginalProtect = true;
+        meta.originalProtect = PAGE_READWRITE;
+        meta.hasMemoryType = true;
+        meta.memoryType = ScarlettXAllocMemoryType::GraphicsWriteCombineGpuReadOnly;
+        const auto sem = DecodeScarlettXMemSemantics(meta);
+        CHECK(sem.gpuReadOnlyKnown);
+        CHECK(!sem.gpuWriteAllowedKnown);
+        CHECK(sem.cpuWriteCombine);
+        CHECK(!sem.cpuCacheable);
+        CHECK(!sem.cpuUncached);
+    }
+    {
+        ScarlettXMemRegionMetadata meta{};
+        meta.hasOriginalProtect = true;
+        meta.originalProtect = PAGE_READWRITE;
+        meta.hasMemoryType = true;
+        meta.memoryType = ScarlettXAllocMemoryType::PhysicalUncached;
+        const auto sem = DecodeScarlettXMemSemantics(meta);
+        CHECK(sem.cpuUncached);
+        CHECK(!sem.cpuCacheable);
+        CHECK(!sem.cpuWriteCombine);
+    }
+    {
+        ScarlettXMemRegionMetadata meta{};
+        meta.hasMemoryType = true;
+        meta.memoryType = ScarlettXAllocMemoryType::GraphicsGpuUncached;
+        const auto sem = DecodeScarlettXMemSemantics(meta);
+        CHECK(sem.gpuCoherentOrUncached);
+        CHECK(sem.gpuWriteAllowedKnown);
+        CHECK(!sem.gpuReadOnlyKnown);
+    }
+
+    // physicalFlags GPU_OPTIMAL_BANDWIDTH_* and regionFlags decoding.
+    {
+        ScarlettXMemRegionMetadata meta{};
+        meta.hasXMemFlags = true;
+        meta.xmemFlags = kXMemFlagGraphics;
+        meta.hasPhysicalFlags = true;
+        meta.physicalFlags = kXMemFlagGpuOptimalBandwidthRequired;
+        const auto sem = DecodeScarlettXMemSemantics(meta);
+        CHECK(sem.bandwidthHint == ScarlettXMemBandwidthHint::GpuOptimalRequired);
+        CHECK(sem.isGpuOptimalBandwidth);
+        CHECK(!sem.isStandardBandwidth);
+    }
+    {
+        ScarlettXMemRegionMetadata meta{};
+        meta.physicalFlags = kXMemFlagGpuOptimalBandwidthPreferred;
+        const auto sem = DecodeScarlettXMemSemantics(meta);
+        CHECK(sem.bandwidthHint == ScarlettXMemBandwidthHint::GpuOptimalPreferred);
+        CHECK(sem.isGpuOptimalBandwidth);
+        CHECK(!sem.isStandardBandwidth);
+    }
+    {
+        ScarlettXMemRegionMetadata meta{};
+        meta.mappingCategory = ScarlettPhysicalMappingCategory::PrivateCommitted;
+        meta.regionFlags = kXMemRegionFlagPendingUnmap | kXMemRegionFlagCommitted;
+        const auto sem = DecodeScarlettXMemSemantics(meta);
+        CHECK(sem.hasPendingUnmap);
+        CHECK(sem.inPlaceMappingForbidden);
+        CHECK(!sem.inPlaceMappingEligible);
+    }
+    {
+        ScarlettXMemRegionMetadata meta{};
+        meta.mappingCategory = ScarlettPhysicalMappingCategory::StaticGraphicsSection;
+        meta.regionFlags = kXMemRegionFlagDemandCommit;
+        const auto sem = DecodeScarlettXMemSemantics(meta);
+        CHECK(sem.isDemandCommit);
+        CHECK(!sem.isCommittedKnown);
+        CHECK(sem.inPlaceMappingForbidden);
+        CHECK(!sem.inPlaceMappingEligible);
+    }
+    {
+        CHECK(ConvertXMemCompatMappingCategory(0u) == ScarlettPhysicalMappingCategory::Unknown);
+        CHECK(ConvertXMemCompatMappingCategory(1u) == ScarlettPhysicalMappingCategory::PrivateCommitted);
+        CHECK(ConvertXMemCompatMappingCategory(2u) == ScarlettPhysicalMappingCategory::PrivateCommitted);
+        CHECK(ConvertXMemCompatMappingCategory(3u) == ScarlettPhysicalMappingCategory::PrivateCommitted);
+        CHECK(ConvertXMemCompatMappingCategory(4u) == ScarlettPhysicalMappingCategory::StaticGraphicsSection);
+        CHECK(ConvertXMemCompatMappingCategory(5u) == ScarlettPhysicalMappingCategory::DynamicPhysicalPool);
+        CHECK(ConvertXMemCompatMappingCategory(6u) == ScarlettPhysicalMappingCategory::AliasedPhysicalSection);
+        CHECK(ConvertXMemCompatMappingCategory(7u) == ScarlettPhysicalMappingCategory::ReservedOrUnmapped);
+        CHECK(ConvertXMemCompatMappingCategory(8u) == ScarlettPhysicalMappingCategory::ReservedOrUnmapped);
+    }
+}
+
+void TestUnknownMetadataPreservesLegacyBehavior() noexcept {
+    MemoryArchitecture discreteRebar{};
+    discreteRebar.uma = false;
+    discreteRebar.gpuUploadHeapSupported = true;
+
+    MemoryArchitecture umaNonCoherent{};
+    umaNonCoherent.uma = true;
+    umaNonCoherent.cacheCoherentUma = false;
+
+    // 1. Non-titleAddress CPU-frequent buffer on discrete ReBAR uses GPU_UPLOAD within limit.
+    {
+        ScarlettResourcePlacementRequest req{};
+        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        req.byteSize = 2ull * 1024ull * 1024ull;
+        req.cpuWriteFrequent = true;
+        const auto plan = PlanScarlettResourceMemory(req, discreteRebar, true);
+        CHECK(plan.domain == MemoryDomain::SharedUmaBridge);
+        CHECK(plan.primary.has_value());
+        CHECK(plan.primary->Type == D3D12_HEAP_TYPE_GPU_UPLOAD);
+        CHECK(!plan.trackCpuDirtyPages);
+        CHECK(!plan.deferGpuLanding);
+    }
+
+    // 2. TitleAddress buffer stays DEFAULT + UPLOAD staging + dirty tracking in legacy Plan API.
+    {
+        ScarlettResourcePlacementRequest req{};
+        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        req.byteSize = 2ull * 1024ull * 1024ull;
+        req.hasTitleAddress = true;
+        req.cpuWriteFrequent = true;
+        const auto plan = PlanScarlettResourceMemory(req, discreteRebar, true);
+        CHECK(plan.primary.has_value());
+        CHECK(plan.primary->Type == D3D12_HEAP_TYPE_DEFAULT);
+        CHECK(plan.upload.has_value());
+        CHECK(plan.upload->Type == D3D12_HEAP_TYPE_UPLOAD);
+        CHECK(plan.trackCpuDirtyPages);
+    }
+
+    // 3. Non-coherent UMA direct CPU-to-GPU upload uses CUSTOM WRITE_COMBINE L0.
+    {
+        ScarlettResourcePlacementRequest req{};
+        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        req.byteSize = 1024ull * 1024ull;
+        req.cpuWriteFrequent = true;
+        const auto plan = PlanScarlettResourceMemory(req, umaNonCoherent, false);
+        CHECK(plan.primary.has_value());
+        CHECK(plan.primary->Type == D3D12_HEAP_TYPE_CUSTOM);
+        CHECK(plan.primary->CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE);
+        CHECK(plan.primary->MemoryPoolPreference == D3D12_MEMORY_POOL_L0);
+    }
+
+    // 4. GPU write domain classification matches existing flags.
+    {
+        ScarlettResourcePlacementRequest uavReq{};
+        uavReq.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        uavReq.flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        CHECK(IsScarlettResourceGpuWriteDomain(uavReq));
+
+        ScarlettResourcePlacementRequest srvTex{};
+        srvTex.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        CHECK(!IsScarlettResourceGpuWriteDomain(srvTex));
+
+        ScarlettResourcePlacementRequest rtTex{};
+        rtTex.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rtTex.flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        CHECK(IsScarlettResourceGpuWriteDomain(rtTex));
+    }
+
+    // 5. Legacy SelectDynamicBufferUploadPathFromHeadroom with unknown metadata.
+    {
+        GpuUploadHeadroomState headroom{};
+        headroom.hardwareSupported = true;
+        headroom.hasBudget = true;
+        headroom.inPlaceAddressSupported = true;
+        headroom.inPlaceAddressWriteCombined = true;
+        headroom.availableLocalUploadHeadroomBytes = 256ull * 1024ull * 1024ull;
+        headroom.maxSingleDirectUploadBytes = 64ull * 1024ull * 1024ull;
+        headroom.dynamicLargeBufferSpillBytes = 16ull * 1024ull * 1024ull;
+        headroom.dynamicSystemStagingCapBytes = 96ull * 1024ull * 1024ull;
+
+        // Large CPU-backed write-only pool picks InPlaceZeroCopyHeap.
+        const auto inPlace = SelectDynamicBufferUploadPathFromHeadroom(
+            headroom, ScarlettInPlaceHeapMode::Auto,
+            32ull * 1024ull * 1024ull, true, false, true);
+        CHECK(inPlace.path == ScarlettUploadPath::InPlaceZeroCopyHeap);
+        CHECK(!inPlace.allowCpuReadback);
+        CHECK(!inPlace.requiresStagingCopy);
+
+        // CPU readback rejects WC in-place and WC ReBAR, falling back to SystemUploadHeap.
+        const auto readback = SelectDynamicBufferUploadPathFromHeadroom(
+            headroom, ScarlettInPlaceHeapMode::Auto,
+            32ull * 1024ull * 1024ull, true, true, true);
+        CHECK(readback.path == ScarlettUploadPath::SystemUploadHeap);
+        CHECK(readback.allowCpuReadback);
+        CHECK(readback.requiresStagingCopy);
+
+        // Small non-long-lived write-only buffer picks DiscreteGpuUploadBar.
+        const auto bar = SelectDynamicBufferUploadPathFromHeadroom(
+            headroom, ScarlettInPlaceHeapMode::Auto,
+            1024ull * 1024ull, false, false, false);
+        CHECK(bar.path == ScarlettUploadPath::DiscreteGpuUploadBar);
+        CHECK(!bar.allowCpuReadback);
+        CHECK(!bar.requiresStagingCopy);
+    }
+}
+
+void TestDiscreteGpuOptimalBandwidthStaysInL1() noexcept {
+    ScarlettPlacementEnvironment discreteEnv{};
+    discreteEnv.architecture.uma = false;
+    discreteEnv.architecture.gpuUploadHeapSupported = true;
+    discreteEnv.gpuUploadPolicyEnabled = true;
+    discreteEnv.inPlacePolicyEnabled = true;
+    discreteEnv.inPlaceAddressSupported = true;
+    discreteEnv.inPlaceFileMappingSupported = true;
+    discreteEnv.inPlaceUavSupported = true;
+    discreteEnv.staticGraphicsInPlaceEnabled = true;
+    discreteEnv.hasLiveBudget = true;
+    discreteEnv.maxSingleDirectUploadBytes = 32ull * 1024ull * 1024ull;
+
+    // Large GPU-optimal-bandwidth allocation under soft local pressure must stay in DEFAULT L1.
+    {
+        ScarlettResourcePlacementRequest req{};
+        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        req.byteSize = 32ull * 1024ull * 1024ull;
+        req.hasTitleAddress = true;
+        req.cpuWriteFrequent = true;
+        req.isLongLivedPool = true;
+        req.localVramUnderPressure = true;
+        req.largeBufferSpillBytes = 16ull * 1024ull * 1024ull;
+        req.xmem.hasXMemFlags = true;
+        req.xmem.xmemFlags = kXMemFlagGraphics | kXMemFlagGpuOptimalBandwidthRequired;
+        req.xmem.hasOriginalProtect = true;
+        req.xmem.originalProtect = PAGE_READWRITE | PAGE_WRITECOMBINE | kPageGraphicsReadOnly;
+        req.xmem.mappingCategory = ScarlettPhysicalMappingCategory::PrivateCommitted;
+
+        const auto dec = DecideScarlettResourcePlacement(req, discreteEnv);
+        CHECK(dec.preferL1ForGpuOptimalBandwidth);
+        CHECK(!dec.allowSyntheticUavFlag);
+        CHECK(dec.strategy == ScarlettBackingStrategy::DefaultL1);
+        CHECK(dec.placement.primary.has_value());
+        CHECK(dec.placement.primary->Type == D3D12_HEAP_TYPE_DEFAULT);
+        CHECK(dec.shouldReclaimL1);
+    }
+
+    // Same metadata with XMEM_GPU_OPTIMAL_BANDWIDTH_PREFERRED also stays in L1.
+    {
+        ScarlettResourcePlacementRequest req{};
+        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        req.byteSize = 32ull * 1024ull * 1024ull;
+        req.hasTitleAddress = true;
+        req.cpuWriteFrequent = true;
+        req.isLongLivedPool = true;
+        req.largeBufferSpillBytes = 16ull * 1024ull * 1024ull;
+        req.xmem.hasXMemFlags = true;
+        req.xmem.xmemFlags = kXMemFlagGraphics | kXMemFlagGpuOptimalBandwidthPreferred;
+        req.xmem.hasOriginalProtect = true;
+        req.xmem.originalProtect = PAGE_READWRITE | kPageGraphicsReadOnly;
+        req.xmem.mappingCategory = ScarlettPhysicalMappingCategory::PrivateCommitted;
+
+        const auto dec = DecideScarlettResourcePlacement(req, discreteEnv);
+        CHECK(dec.preferL1ForGpuOptimalBandwidth);
+        CHECK(dec.strategy == ScarlettBackingStrategy::DefaultL1);
+    }
+
+    // physicalFlags GPU_OPTIMAL_BANDWIDTH_REQUIRED also keeps discrete allocation in DEFAULT L1.
+    {
+        ScarlettResourcePlacementRequest req{};
+        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        req.byteSize = 32ull * 1024ull * 1024ull;
+        req.hasTitleAddress = true;
+        req.cpuWriteFrequent = true;
+        req.isLongLivedPool = true;
+        req.localVramUnderPressure = true;
+        req.xmem.hasXMemFlags = true;
+        req.xmem.xmemFlags = kXMemFlagGraphics;
+        req.xmem.hasPhysicalFlags = true;
+        req.xmem.physicalFlags = kXMemFlagGpuOptimalBandwidthRequired;
+        req.xmem.hasOriginalProtect = true;
+        req.xmem.originalProtect = PAGE_READWRITE | kPageGraphicsReadOnly;
+        req.xmem.mappingCategory = ScarlettPhysicalMappingCategory::PrivateCommitted;
+
+        const auto dec = DecideScarlettResourcePlacement(req, discreteEnv);
+        CHECK(dec.preferL1ForGpuOptimalBandwidth);
+        CHECK(dec.strategy == ScarlettBackingStrategy::DefaultL1);
+        CHECK(dec.shouldReclaimL1);
+    }
+
+    // Upload-path query with GPU-optimal-bandwidth skips L0 in-place and prefers L1 ReBAR.
+    {
+        GpuUploadHeadroomState headroom{};
+        headroom.hardwareSupported = true;
+        headroom.hasBudget = true;
+        headroom.inPlaceAddressSupported = true;
+        headroom.availableLocalUploadHeadroomBytes = 128ull * 1024ull * 1024ull;
+        headroom.maxSingleDirectUploadBytes = 64ull * 1024ull * 1024ull;
+        headroom.dynamicLargeBufferSpillBytes = 16ull * 1024ull * 1024ull;
+
+        ScarlettXMemRegionMetadata meta{};
+        meta.hasXMemFlags = true;
+        meta.xmemFlags = kXMemFlagGraphics | kXMemFlagGpuOptimalBandwidthRequired;
+        meta.mappingCategory = ScarlettPhysicalMappingCategory::PrivateCommitted;
+
+        const auto dec = SelectDynamicBufferUploadPathFromHeadroom(
+            headroom, ScarlettInPlaceHeapMode::Auto,
+            32ull * 1024ull * 1024ull, true, false, true, meta);
+        CHECK(dec.path == ScarlettUploadPath::DiscreteGpuUploadBar);
+    }
+
+    // Concrete L0 evidence (localVramBudgetExhausted && !nonLocalUnderPressure) permits L0 fallback.
+    {
+        ScarlettResourcePlacementRequest req{};
+        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        req.byteSize = 32ull * 1024ull * 1024ull;
+        req.hasTitleAddress = true;
+        req.cpuWriteFrequent = true;
+        req.isLongLivedPool = true;
+        req.localVramUnderPressure = true;
+        req.localVramBudgetExhausted = true;
+        req.nonLocalUnderPressure = false;
+        req.xmem.hasXMemFlags = true;
+        req.xmem.xmemFlags = kXMemFlagGraphics | kXMemFlagGpuOptimalBandwidthRequired;
+        req.xmem.hasOriginalProtect = true;
+        req.xmem.originalProtect = PAGE_READWRITE | kPageGraphicsReadOnly;
+        req.xmem.mappingCategory = ScarlettPhysicalMappingCategory::PrivateCommitted;
+
+        const auto dec = DecideScarlettResourcePlacement(req, discreteEnv);
+        CHECK(dec.preferL1ForGpuOptimalBandwidth);
+        CHECK(dec.strategy == ScarlettBackingStrategy::InPlaceZeroCopyL0);
+    }
+
+    // On UMA, GPU-optimal-bandwidth has no PCIe penalty and may use L0 in-place directly.
+    {
+        ScarlettPlacementEnvironment umaEnv = discreteEnv;
+        umaEnv.architecture.uma = true;
+        umaEnv.architecture.cacheCoherentUma = true;
+        umaEnv.architecture.gpuUploadHeapSupported = false;
+        umaEnv.gpuUploadPolicyEnabled = false;
+
+        ScarlettResourcePlacementRequest req{};
+        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        req.byteSize = 32ull * 1024ull * 1024ull;
+        req.hasTitleAddress = true;
+        req.cpuWriteFrequent = true;
+        req.isLongLivedPool = true;
+        req.xmem.hasXMemFlags = true;
+        req.xmem.xmemFlags = kXMemFlagGraphics | kXMemFlagGpuOptimalBandwidthRequired;
+        req.xmem.hasOriginalProtect = true;
+        req.xmem.originalProtect = PAGE_READWRITE | kPageGraphicsReadOnly;
+        req.xmem.mappingCategory = ScarlettPhysicalMappingCategory::PrivateCommitted;
+
+        const auto dec = DecideScarlettResourcePlacement(req, umaEnv);
+        CHECK(!dec.preferL1ForGpuOptimalBandwidth);
+        CHECK(dec.strategy == ScarlettBackingStrategy::InPlaceZeroCopyL0);
+    }
+}
+
+void TestInPlaceAndSyntheticUavSafetyBoundaries() noexcept {
+    ScarlettPlacementEnvironment env{};
+    env.architecture.uma = false;
+    env.inPlacePolicyEnabled = true;
+    env.inPlaceAddressSupported = true;
+    env.inPlaceFileMappingSupported = true;
+    env.inPlaceAddressWriteCombined = true;
+    env.inPlaceUavSupported = false;
+    env.staticGraphicsInPlaceEnabled = true;
+
+    // 1. PAGE_GRAPHICS_READONLY + WC on PrivateCommitted skips synthetic UAV and enters in-place
+    //    even when the driver does not support L0 UAVs and returns a WC heap.
+    {
+        ScarlettResourcePlacementRequest req{};
+        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        req.byteSize = 256ull * 1024ull;
+        req.hasTitleAddress = true;
+        req.xmem.hasXMemFlags = true;
+        req.xmem.xmemFlags = kXMemFlagGraphics | kXMemFlagStandardBandwidthPreferred;
+        req.xmem.hasOriginalProtect = true;
+        req.xmem.originalProtect = PAGE_READWRITE | PAGE_WRITECOMBINE | kPageGraphicsReadOnly;
+        req.xmem.mappingCategory = ScarlettPhysicalMappingCategory::PrivateCommitted;
+
+        const auto dec = DecideScarlettResourcePlacement(req, env);
+        CHECK(!dec.allowSyntheticUavFlag);
+        CHECK(dec.strategy == ScarlettBackingStrategy::InPlaceZeroCopyL0);
+        CHECK(dec.inPlaceKind == ScarlettInPlaceBackingKind::PrivateAddress);
+        CHECK(!dec.placement.deferGpuLanding);
+    }
+
+    // 2. PAGE_GRAPHICS_READWRITE keeps allowSyntheticUavFlag=true and stays DEFAULT L1
+    //    when the driver does not support L0 UAVs.
+    {
+        ScarlettResourcePlacementRequest req{};
+        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        req.byteSize = 20ull * 1024ull * 1024ull;
+        req.hasTitleAddress = true;
+        req.isLongLivedPool = true;
+        req.xmem.hasOriginalProtect = true;
+        req.xmem.originalProtect = PAGE_READWRITE | PAGE_WRITECOMBINE | kPageGraphicsReadWrite;
+        req.xmem.mappingCategory = ScarlettPhysicalMappingCategory::PrivateCommitted;
+
+        const auto dec = DecideScarlettResourcePlacement(req, env);
+        CHECK(dec.allowSyntheticUavFlag);
+        CHECK(dec.strategy == ScarlettBackingStrategy::DefaultL1);
+        CHECK(dec.inPlaceKind == ScarlettInPlaceBackingKind::None);
+    }
+
+    // 2b. PAGE_GRAPHICS_READWRITE + hardware UAV support MUST NOT enter default InPlace
+    //     without explicit inPlaceUavOptIn (both via BuildPlacementEnvironmentFromHeadroom
+    //     and via SelectDynamicBufferUploadPathFromHeadroom).
+    {
+        GpuUploadHeadroomState headroom{};
+        headroom.hasBudget = true;
+        headroom.inPlaceAddressSupported = true;
+        headroom.inPlaceFileMappingSupported = true;
+        headroom.inPlaceAddressUavSupported = true;
+        headroom.inPlaceFileMappingUavSupported = false;
+        headroom.inPlacePlacedBufferUavSupported = true;
+        headroom.dynamicLargeBufferSpillBytes = 16ull * 1024ull * 1024ull;
+
+        const auto defaultEnv = BuildPlacementEnvironmentFromHeadroom(
+            headroom, ScarlettInPlaceHeapMode::Auto, /*staticGraphicsInPlaceEnabled=*/true);
+        CHECK(defaultEnv.inPlaceUavSupported);
+        CHECK(defaultEnv.inPlaceAddressUavSupported);
+        CHECK(!defaultEnv.inPlaceFileMappingUavSupported);
+        CHECK(!defaultEnv.inPlaceUavOptIn);
+
+        ScarlettResourcePlacementRequest req{};
+        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        req.byteSize = 20ull * 1024ull * 1024ull;
+        req.hasTitleAddress = true;
+        req.isLongLivedPool = true;
+        req.xmem.hasOriginalProtect = true;
+        req.xmem.originalProtect = PAGE_READWRITE | kPageGraphicsReadWrite;
+        req.xmem.mappingCategory = ScarlettPhysicalMappingCategory::PrivateCommitted;
+
+        const auto defaultDec = DecideScarlettResourcePlacement(req, defaultEnv);
+        CHECK(defaultDec.allowSyntheticUavFlag);
+        CHECK(defaultDec.strategy == ScarlettBackingStrategy::DefaultL1);
+        CHECK(defaultDec.inPlaceKind == ScarlettInPlaceBackingKind::None);
+
+        // Even uploadPathOnly must keep PAGE_GRAPHICS_READWRITE out of default InPlace.
+        const auto uploadDefault = SelectDynamicBufferUploadPathFromHeadroom(
+            headroom, ScarlettInPlaceHeapMode::Auto,
+            20ull * 1024ull * 1024ull, true, false, true, req.xmem, true, false);
+        CHECK(uploadDefault.path != ScarlettUploadPath::InPlaceZeroCopyHeap);
+
+        // Explicit opt-in + matching hardware UAV capability permits PrivateAddress InPlace.
+        const auto optInEnv = BuildPlacementEnvironmentFromHeadroom(
+            headroom, ScarlettInPlaceHeapMode::Auto, /*staticGraphicsInPlaceEnabled=*/true,
+            /*inPlaceUavOptIn=*/true);
+        CHECK(optInEnv.inPlaceUavOptIn);
+        const auto optInDec = DecideScarlettResourcePlacement(req, optInEnv);
+        CHECK(optInDec.strategy == ScarlettBackingStrategy::InPlaceZeroCopyL0);
+        CHECK(optInDec.inPlaceKind == ScarlettInPlaceBackingKind::PrivateAddress);
+
+        // Per-API UAV isolation: FileMapping path lacks UAV support, so StaticGraphicsSection
+        // must stay out of InPlace even when Address path supports UAV and opt-in is enabled.
+        ScarlettResourcePlacementRequest fmReq = req;
+        fmReq.xmem.mappingCategory = ScarlettPhysicalMappingCategory::StaticGraphicsSection;
+        const auto fmDec = DecideScarlettResourcePlacement(fmReq, optInEnv);
+        CHECK(fmDec.strategy == ScarlettBackingStrategy::DefaultL1);
+        CHECK(fmDec.inPlaceKind == ScarlettInPlaceBackingKind::None);
+
+        // Explicit opt-in WITHOUT hardware UAV support must still reject InPlace.
+        GpuUploadHeadroomState noUavHw = headroom;
+        noUavHw.inPlaceAddressUavSupported = false;
+        noUavHw.inPlaceFileMappingUavSupported = false;
+        noUavHw.inPlacePlacedBufferUavSupported = false;
+        const auto optInNoHwEnv = BuildPlacementEnvironmentFromHeadroom(
+            noUavHw, ScarlettInPlaceHeapMode::Auto, true, true);
+        const auto optInNoHwDec = DecideScarlettResourcePlacement(req, optInNoHwEnv);
+        CHECK(optInNoHwDec.strategy == ScarlettBackingStrategy::DefaultL1);
+    }
+
+    // 2c. Unknown mapping category must NOT select StaticGraphicsSection when
+    //     staticGraphicsInPlaceEnabled is false.
+    {
+        ScarlettPlacementEnvironment fmOnlyEnv{};
+        fmOnlyEnv.inPlacePolicyEnabled = true;
+        fmOnlyEnv.inPlaceAddressSupported = false;
+        fmOnlyEnv.inPlaceFileMappingSupported = true;
+        fmOnlyEnv.staticGraphicsInPlaceEnabled = false;
+
+        ScarlettResourcePlacementRequest req{};
+        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        req.byteSize = 20ull * 1024ull * 1024ull;
+        req.hasTitleAddress = true;
+        req.isLongLivedPool = true;
+        req.xmem.hasOriginalProtect = true;
+        req.xmem.originalProtect = PAGE_READWRITE | kPageGraphicsReadOnly;
+        req.xmem.mappingCategory = ScarlettPhysicalMappingCategory::Unknown;
+
+        const auto blocked = DecideScarlettResourcePlacement(req, fmOnlyEnv);
+        CHECK(blocked.strategy != ScarlettBackingStrategy::InPlaceZeroCopyL0);
+        CHECK(blocked.inPlaceKind == ScarlettInPlaceBackingKind::None);
+
+        fmOnlyEnv.staticGraphicsInPlaceEnabled = true;
+        const auto allowed = DecideScarlettResourcePlacement(req, fmOnlyEnv);
+        CHECK(allowed.strategy == ScarlettBackingStrategy::InPlaceZeroCopyL0);
+        CHECK(allowed.inPlaceKind == ScarlettInPlaceBackingKind::StaticGraphicsSection);
+    }
+
+    // 2d. PENDING_UNMAP and unbacked DEMAND_COMMIT regions are never imported in-place.
+    {
+        ScarlettPlacementEnvironment forceEnv = env;
+        forceEnv.inPlaceForceOn = true;
+        forceEnv.inPlaceUavSupported = true;
+        forceEnv.inPlaceUavOptIn = true;
+
+        ScarlettResourcePlacementRequest pendingReq{};
+        pendingReq.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        pendingReq.byteSize = 20ull * 1024ull * 1024ull;
+        pendingReq.hasTitleAddress = true;
+        pendingReq.isLongLivedPool = true;
+        pendingReq.xmem.hasOriginalProtect = true;
+        pendingReq.xmem.originalProtect = PAGE_READWRITE | kPageGraphicsReadOnly;
+        pendingReq.xmem.mappingCategory = ScarlettPhysicalMappingCategory::PrivateCommitted;
+        pendingReq.xmem.regionFlags = kXMemRegionFlagPendingUnmap | kXMemRegionFlagCommitted;
+
+        const auto pendingDec = DecideScarlettResourcePlacement(pendingReq, forceEnv);
+        CHECK(pendingDec.strategy != ScarlettBackingStrategy::InPlaceZeroCopyL0);
+        CHECK(pendingDec.inPlaceKind == ScarlettInPlaceBackingKind::None);
+
+        ScarlettResourcePlacementRequest demandReq = pendingReq;
+        demandReq.xmem.mappingCategory = ScarlettPhysicalMappingCategory::StaticGraphicsSection;
+        demandReq.xmem.regionFlags = kXMemRegionFlagDemandCommit;
+        const auto demandDec = DecideScarlettResourcePlacement(demandReq, forceEnv);
+        CHECK(demandDec.strategy != ScarlettBackingStrategy::InPlaceZeroCopyL0);
+        CHECK(demandDec.inPlaceKind == ScarlettInPlaceBackingKind::None);
+    }
+
+    // 3. StaticGraphicsSection + XALLOC_MEMTYPE_GRAPHICS_WRITECOMBINE_GPU_READONLY works with
+    //    properties==nullptr (no requestedHeapProperties) and WC in-place heap.
+    {
+        ScarlettPlacementEnvironment fmWcEnv = env;
+        fmWcEnv.inPlaceFileMappingWriteCombined = true;
+
+        ScarlettResourcePlacementRequest req{};
+        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        req.byteSize = 256ull * 1024ull;
+        req.hasTitleAddress = true;
+        req.xmem.hasXMemFlags = true;
+        req.xmem.xmemFlags = kXMemFlagGraphics32BitAddress | kXMemFlagStandardBandwidthPreferred;
+        req.xmem.hasMemoryType = true;
+        req.xmem.memoryType = ScarlettXAllocMemoryType::GraphicsWriteCombineGpuReadOnly;
+        req.xmem.mappingCategory = ScarlettPhysicalMappingCategory::StaticGraphicsSection;
+
+        const auto dec = DecideScarlettResourcePlacement(req, fmWcEnv);
+        CHECK(!dec.allowSyntheticUavFlag);
+        CHECK(dec.strategy == ScarlettBackingStrategy::InPlaceZeroCopyL0);
+        CHECK(dec.inPlaceKind == ScarlettInPlaceBackingKind::StaticGraphicsSection);
+        CHECK(!dec.allowCpuReadback);
+        CHECK(dec.placement.primary->CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE);
+
+        // When CPU readback is required and file-mapping heap is WC, reject WC in-place.
+        ScarlettResourcePlacementRequest rbReq = req;
+        rbReq.cpuReadback = true;
+        const auto rbDec = DecideScarlettResourcePlacement(rbReq, fmWcEnv);
+        CHECK(rbDec.strategy != ScarlettBackingStrategy::InPlaceZeroCopyL0);
+    }
+
+    // 4. DynamicPhysicalPool / AliasedPhysicalSection / ReservedOrUnmapped are never imported in-place.
+    constexpr ScarlettPhysicalMappingCategory kForbiddenCategories[] = {
+        ScarlettPhysicalMappingCategory::DynamicPhysicalPool,
+        ScarlettPhysicalMappingCategory::AliasedPhysicalSection,
+        ScarlettPhysicalMappingCategory::ReservedOrUnmapped,
+    };
+    for (const auto cat : kForbiddenCategories) {
+        ScarlettPlacementEnvironment forceEnv = env;
+        forceEnv.inPlaceForceOn = true;
+        forceEnv.inPlaceUavSupported = true;
+
+        ScarlettResourcePlacementRequest req{};
+        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        req.byteSize = 32ull * 1024ull * 1024ull;
+        req.hasTitleAddress = true;
+        req.isLongLivedPool = true;
+        req.xmem.hasOriginalProtect = true;
+        req.xmem.originalProtect = PAGE_READWRITE | kPageGraphicsReadOnly;
+        req.xmem.mappingCategory = cat;
+
+        const auto dec = DecideScarlettResourcePlacement(req, forceEnv);
+        CHECK(dec.strategy != ScarlettBackingStrategy::InPlaceZeroCopyL0);
+        CHECK(dec.inPlaceKind == ScarlettInPlaceBackingKind::None);
+    }
+
+    // 5. Explicit D3D12 UAV flag overrides GPU-RO XMem metadata and stays on DEFAULT L1.
+    {
+        ScarlettPlacementEnvironment uavEnv = env;
+        uavEnv.inPlaceUavSupported = true;
+
+        ScarlettResourcePlacementRequest req{};
+        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        req.flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        req.byteSize = 1024ull * 1024ull;
+        req.hasTitleAddress = true;
+        req.isLongLivedPool = true;
+        req.xmem.hasOriginalProtect = true;
+        req.xmem.originalProtect = PAGE_READWRITE | kPageGraphicsReadOnly;
+        req.xmem.mappingCategory = ScarlettPhysicalMappingCategory::PrivateCommitted;
+
+        const auto dec = DecideScarlettResourcePlacement(req, uavEnv);
+        CHECK(dec.use == MemoryUse::ComputeOutput);
+        CHECK(dec.strategy == ScarlettBackingStrategy::DefaultL1);
+        CHECK(dec.allowSyntheticUavFlag);
+    }
+}
+
+void TestRequestedHeapPropertiesAndUmaCoherency() noexcept {
+    ScarlettPlacementEnvironment discreteEnv{};
+    discreteEnv.architecture.uma = false;
+    discreteEnv.architecture.gpuUploadHeapSupported = true;
+    discreteEnv.gpuUploadPolicyEnabled = true;
+
+    // 1. Requested READBACK heap maps to SystemReadbackHeap / COPY_DEST.
+    {
+        ScarlettResourcePlacementRequest req{};
+        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        req.byteSize = 64ull * 1024ull;
+        req.requestedHeapProperties = MakeHeapProps(D3D12_HEAP_TYPE_READBACK);
+
+        const auto dec = DecideScarlettResourcePlacement(req, discreteEnv);
+        CHECK(dec.strategy == ScarlettBackingStrategy::SystemReadbackHeap);
+        CHECK(dec.initialState == D3D12_RESOURCE_STATE_COPY_DEST);
+        CHECK(!dec.isDefaultHeap);
+        CHECK(!dec.allowSyntheticUavFlag);
+    }
+
+    // 2. Requested CUSTOM WRITE_COMBINE without titleAddress uses ReBAR GPU_UPLOAD when within limit,
+    //    and SystemUploadHeap when exceeding limit.
+    {
+        ScarlettResourcePlacementRequest smallReq{};
+        smallReq.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        smallReq.byteSize = 1024ull * 1024ull;
+        smallReq.requestedHeapProperties = MakeHeapProps(
+            D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE, D3D12_MEMORY_POOL_L0);
+
+        const auto smallDec = DecideScarlettResourcePlacement(smallReq, discreteEnv);
+        CHECK(smallDec.strategy == ScarlettBackingStrategy::DiscreteGpuUploadBar);
+        CHECK(smallDec.placement.primary->Type == D3D12_HEAP_TYPE_GPU_UPLOAD);
+
+        ScarlettResourcePlacementRequest hugeReq = smallReq;
+        hugeReq.byteSize = 32ull * 1024ull * 1024ull;
+        const auto hugeDec = DecideScarlettResourcePlacement(hugeReq, discreteEnv);
+        CHECK(hugeDec.strategy == ScarlettBackingStrategy::SystemUploadHeap);
+        CHECK(hugeDec.initialState == D3D12_RESOURCE_STATE_GENERIC_READ);
+    }
+
+    // 3. Requested CUSTOM WRITE_BACK stays DEFAULT L1 (matching TranslateScarlettHeapProperties).
+    {
+        ScarlettResourcePlacementRequest req{};
+        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        req.byteSize = 1024ull * 1024ull;
+        req.requestedHeapProperties = MakeHeapProps(
+            D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0);
+
+        const auto dec = DecideScarlettResourcePlacement(req, discreteEnv);
+        CHECK(dec.strategy == ScarlettBackingStrategy::DefaultL1);
+        CHECK(dec.isDefaultHeap);
+    }
+
+    // 4. CacheCoherentUMA with requested UPLOAD selects UmaWriteBackL0.
+    {
+        ScarlettPlacementEnvironment coherentUma{};
+        coherentUma.architecture.uma = true;
+        coherentUma.architecture.cacheCoherentUma = true;
+
+        ScarlettResourcePlacementRequest req{};
+        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        req.byteSize = 1024ull * 1024ull;
+        req.requestedHeapProperties = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
+
+        const auto dec = DecideScarlettResourcePlacement(req, coherentUma);
+        CHECK(dec.strategy == ScarlettBackingStrategy::UmaWriteBackL0);
+        CHECK(dec.placement.primary->Type == D3D12_HEAP_TYPE_CUSTOM);
+        CHECK(dec.placement.primary->CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK);
+        CHECK(dec.placement.primary->MemoryPoolPreference == D3D12_MEMORY_POOL_L0);
+        CHECK(dec.allowCpuReadback);
+    }
+
+    // 5. EvaluateScarlettResourcePlacementFromHeadroom respects knownArchitecture and PC_COMPAT_GPU_UPLOAD_HEAP=0.
+    {
+        MemoryArchitecture knownDiscreteRebar{};
+        knownDiscreteRebar.uma = false;
+        knownDiscreteRebar.gpuUploadHeapSupported = true;
+        knownDiscreteRebar.nodeIndex = 0u;
+
+        GpuUploadHeadroomState emptyHeadroom{};
+        ScarlettResourcePlacementRequest req{};
+        req.dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        req.byteSize = 1024ull * 1024ull;
+        req.cpuWriteFrequent = true;
+
+        wchar_t prevVal[16]{};
+        const DWORD prevLen = GetEnvironmentVariableW(L"PC_COMPAT_GPU_UPLOAD_HEAP", prevVal, 16u);
+        CHECK(SetEnvironmentVariableW(L"PC_COMPAT_GPU_UPLOAD_HEAP", L"0") != FALSE);
+        const auto disabledDec = EvaluateScarlettResourcePlacementFromHeadroom(
+            emptyHeadroom, req, ScarlettInPlaceHeapMode::Auto, false, false, &knownDiscreteRebar);
+        CHECK(disabledDec.strategy != ScarlettBackingStrategy::DiscreteGpuUploadBar);
+
+        CHECK(SetEnvironmentVariableW(L"PC_COMPAT_GPU_UPLOAD_HEAP", L"1") != FALSE);
+        const auto enabledDec = EvaluateScarlettResourcePlacementFromHeadroom(
+            emptyHeadroom, req, ScarlettInPlaceHeapMode::Auto, false, false, &knownDiscreteRebar);
+        CHECK(enabledDec.strategy == ScarlettBackingStrategy::DiscreteGpuUploadBar);
+
+        if (prevLen > 0u && prevLen < 16u) {
+            SetEnvironmentVariableW(L"PC_COMPAT_GPU_UPLOAD_HEAP", prevVal);
+        } else {
+            SetEnvironmentVariableW(L"PC_COMPAT_GPU_UPLOAD_HEAP", nullptr);
+        }
+    }
+}
+
+} // namespace
+
+int main() {
+    TestGdkxXMemSemanticsDecoding();
+    TestUnknownMetadataPreservesLegacyBehavior();
+    TestDiscreteGpuOptimalBandwidthStaysInL1();
+    TestInPlaceAndSyntheticUavSafetyBoundaries();
+    TestRequestedHeapPropertiesAndUmaCoherency();
+
+    if (g_failures != 0) {
+        std::fprintf(stderr, "test_placement_policy: %d failure(s)\n", g_failures);
+        return EXIT_FAILURE;
+    }
+    std::printf("test_placement_policy: PASS\n");
+    return EXIT_SUCCESS;
+}

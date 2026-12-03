@@ -650,13 +650,38 @@ inline HRESULT ValidateScarlettAddressRange(
 // The caller must keep the underlying heap/resource alive across pending GPU work.
 struct ScarlettZeroCopyBufferBinding {
     std::unique_ptr<ScarlettInPlaceHeap> inPlaceHeap;
+    ScarlettInPlaceHeapOpenDiagnostics diagnostics{};
 
-    void Reset() noexcept { inPlaceHeap.reset(); }
+    void Reset() noexcept {
+        inPlaceHeap.reset();
+        diagnostics = {};
+    }
     [[nodiscard]] ID3D12Resource* Resource() const noexcept {
         return inPlaceHeap ? inPlaceHeap->Resource() : nullptr;
     }
     [[nodiscard]] SIZE_T ByteOffsetInResource() const noexcept {
         return inPlaceHeap ? inPlaceHeap->ByteOffsetInHeap() : 0u;
+    }
+    [[nodiscard]] const ScarlettInPlaceHeapOpenDiagnostics& Diagnostics() const noexcept {
+        return diagnostics;
+    }
+    [[nodiscard]] ScarlettInPlaceHeapFailureReason FailureReason() const noexcept {
+        return diagnostics.failureReason;
+    }
+    [[nodiscard]] ScarlettInPlaceHeapSource Source() const noexcept {
+        return inPlaceHeap ? inPlaceHeap->Source() : diagnostics.source;
+    }
+    [[nodiscard]] bool IsUnsupportedHardware() const noexcept {
+        return diagnostics.IsHardwareUnsupported();
+    }
+    [[nodiscard]] bool IsWriteCombined() const noexcept {
+        return diagnostics.heapIsWriteCombined;
+    }
+    [[nodiscard]] bool IsCpuReadbackSafe() const noexcept {
+        return diagnostics.cpuReadbackSafe;
+    }
+    [[nodiscard]] bool HasUav() const noexcept {
+        return diagnostics.hasUav;
     }
 };
 
@@ -746,49 +771,65 @@ inline HRESULT TryOpenScarlettInPlaceBuffer(
         return E_POINTER;
     }
     out->Reset();
+    const auto recordBridgeFailure =
+        [&](ScarlettInPlaceHeapFailureReason reason, HRESULT failHr) noexcept -> HRESULT {
+            out->diagnostics.failureReason = reason;
+            out->diagnostics.hr = failHr;
+            ScarlettInPlaceHeapTelemetry::Instance().RecordFallback(reason, failHr);
+            return failHr;
+        };
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
         desc.Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR ||
         desc.Width == 0ull || desc.Width > SIZE_MAX ||
         desc.Height != 1u || desc.DepthOrArraySize != 1u || desc.MipLevels != 1u ||
         desc.Format != DXGI_FORMAT_UNKNOWN ||
         desc.SampleDesc.Count != 1u || desc.SampleDesc.Quality != 0u) {
-        ScarlettInPlaceHeapTelemetry::Instance().RecordFallback();
-        return DXGI_ERROR_UNSUPPORTED;
+        return recordBridgeFailure(
+            ScarlettInPlaceHeapFailureReason::UnsupportedResourceDesc, DXGI_ERROR_UNSUPPORTED);
     }
 
     const bool wantsUav = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
     const D3D12_RESOURCE_FLAGS allowedFlags = static_cast<D3D12_RESOURCE_FLAGS>(
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
     if ((static_cast<UINT>(desc.Flags) & ~static_cast<UINT>(allowedFlags)) != 0u) {
-        ScarlettInPlaceHeapTelemetry::Instance().RecordFallback();
-        return DXGI_ERROR_UNSUPPORTED;
+        return recordBridgeFailure(
+            ScarlettInPlaceHeapFailureReason::UnsupportedResourceFlags, DXGI_ERROR_UNSUPPORTED);
     }
 
     ScarlettInPlaceHeapOpenOptions opts{};
     opts.allowUav = wantsUav;
     opts.requireUav = wantsUav;
     opts.requireCpuReadbackSafe = requireCpuReadbackSafe;
+    opts.deferTelemetryCommit = true;
     opts.debugName = debugName;
 
     Microsoft::WRL::ComPtr<InPlaceBackingLease> backingLease;
     if (staticGraphicsView) {
         // Do not enable GPU-write paths until their synchronization and remap
         // contracts are validated. No writable/UAV or readback buffer import.
-        if (wantsUav || requireCpuReadbackSafe || !StaticGraphicsInPlaceEnabled()) {
-            return DXGI_ERROR_UNSUPPORTED;
+        if (wantsUav || requireCpuReadbackSafe) {
+            out->diagnostics.uavRequested = wantsUav;
+            out->diagnostics.uavRequired = wantsUav;
+            return recordBridgeFailure(
+                ScarlettInPlaceHeapFailureReason::StaticGraphicsPolicyRejected, DXGI_ERROR_UNSUPPORTED);
+        }
+        if (!StaticGraphicsInPlaceEnabled()) {
+            return recordBridgeFailure(
+                ScarlettInPlaceHeapFailureReason::StaticGraphicsDisabled, DXGI_ERROR_UNSUPPORTED);
         }
         backingLease = OpenStaticGraphicsView(address, static_cast<SIZE_T>(desc.Width));
-        if (!backingLease) return DXGI_ERROR_UNSUPPORTED;
+        if (!backingLease) {
+            return recordBridgeFailure(
+                ScarlettInPlaceHeapFailureReason::StaticGraphicsViewUnavailable, DXGI_ERROR_UNSUPPORTED);
+        }
         address = backingLease->View();
         opts.allowSubrangeRounding = false;
         opts.requireWritableCpuPages = true;
-        opts.requireCpuReadbackSafe = true;
     }
 
     std::unique_ptr<ScarlettInPlaceHeap> heap(new (std::nothrow) ScarlettInPlaceHeap());
     if (!heap) {
-        ScarlettInPlaceHeapTelemetry::Instance().RecordFallback();
-        return E_OUTOFMEMORY;
+        return recordBridgeFailure(ScarlettInPlaceHeapFailureReason::AllocationFailed, E_OUTOFMEMORY);
     }
 
     HRESULT hr = DXGI_ERROR_UNSUPPORTED;
@@ -798,33 +839,51 @@ inline HRESULT TryOpenScarlettInPlaceBuffer(
     } else if (address != nullptr) {
         hr = heap->OpenFromAddress(&device, address, static_cast<SIZE_T>(desc.Width), opts);
     } else {
-        ScarlettInPlaceHeapTelemetry::Instance().RecordFallback();
-        return E_INVALIDARG;
+        return recordBridgeFailure(ScarlettInPlaceHeapFailureReason::InvalidArgument, E_INVALIDARG);
     }
     if (FAILED(hr) || !heap->IsOpen()) {
-        return FAILED(hr) ? hr : DXGI_ERROR_UNSUPPORTED;
+        out->diagnostics = heap->LastDiagnostics();
+        const HRESULT resolvedHr = FAILED(hr) ? hr : DXGI_ERROR_UNSUPPORTED;
+        out->diagnostics.hr = resolvedHr;
+        if (out->diagnostics.failureReason == ScarlettInPlaceHeapFailureReason::None) {
+            out->diagnostics.failureReason = ScarlettInPlaceHeapFailureReason::Unknown;
+        }
+        return resolvedHr;
     }
 
     if (!backingLease) {
         backingLease.Attach(new (std::nothrow) InPlaceBackingLease());
-        if (!backingLease) return E_OUTOFMEMORY;
+        if (!backingLease) {
+            out->diagnostics = heap->LastDiagnostics();
+            return recordBridgeFailure(ScarlettInPlaceHeapFailureReason::AllocationFailed, E_OUTOFMEMORY);
+        }
     }
     // The backing view and budget accounting follow the native heap lifetime,
     // not the proxy lifetime. No reference from the lease to the heap.
     static constexpr GUID leaseGuid = {
         0x572e3d80u, 0xc753u, 0x45a5u, {0xbau, 0x43u, 0x32u, 0xe4u, 0x25u, 0x9bu, 0xf2u, 0x61u}};
     const HRESULT keepHr = heap->Heap()->SetPrivateDataInterface(leaseGuid, backingLease.Get());
-    if (FAILED(keepHr)) return keepHr;
+    if (FAILED(keepHr)) {
+        out->diagnostics = heap->LastDiagnostics();
+        return recordBridgeFailure(ScarlettInPlaceHeapFailureReason::PrivateDataAttachFailed, keepHr);
+    }
     // The resource may be retained by a submitted command list after its
     // proxy/binding dies. Attach the heap to the resource without a cycle.
     static constexpr GUID heapKeepAliveGuid = {
         0x7e2d90a4u, 0x5f3bu, 0x48c1u, {0xa2u, 0x19u, 0x6cu, 0x38u, 0xe9u, 0xb7u, 0xd1u, 0x04u}};
     const HRESULT retained = heap->Resource()->SetPrivateDataInterface(heapKeepAliveGuid, heap->Heap());
-    if (FAILED(retained)) return retained;
+    if (FAILED(retained)) {
+        out->diagnostics = heap->LastDiagnostics();
+        return recordBridgeFailure(ScarlettInPlaceHeapFailureReason::PrivateDataAttachFailed, retained);
+    }
     if (!budget) {
         budget = ScarlettVramBudget::GetPrimaryInstance();
     }
     backingLease->Account(budget, static_cast<UINT64>(heap->HeapSizeBytes()));
+    // Commit Created/Live telemetry only after all private-data attachments
+    // and backing lease setup succeed so fallback never inflates Created/Bytes.
+    heap->CommitDeferredTelemetry();
+    out->diagnostics = heap->LastDiagnostics();
     out->inPlaceHeap = std::move(heap);
     return S_OK;
 }
