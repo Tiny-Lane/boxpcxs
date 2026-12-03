@@ -741,6 +741,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandQueue(
         return E_POINTER;
     }
     *out = nullptr;
+    if (!self || !self->desktop) return E_POINTER;
     if (!desc) {
         return E_INVALIDARG;
     }
@@ -748,6 +749,14 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandQueue(
     const auto titleType = device_detail::TranslateScarlettCommandListType(desc->Type);
     nativeDesc.Type = NativeTitleCommandType(titleType);
     nativeDesc.Flags = device_detail::SanitizeScarlettCommandQueueFlags(desc->Flags);
+    const HRESULT priorityHr = pc_compat::MapScarlettQueuePriority(
+        static_cast<UINT>(desc->Flags), desc->Priority, nativeDesc.Priority);
+    if (FAILED(priorityHr)) return priorityHr;
+    if (static_cast<UINT>(desc->Flags) & pc_compat::kScarlettCommandQueueFlagPriorityMask) {
+        pc_compat::Trace("[pc_compat] Xbox queue priority code=0x%X mapped to WDDM priority=%d (coarse classes)",
+            (static_cast<UINT>(desc->Flags) & pc_compat::kScarlettCommandQueueFlagPriorityMask) >> 24u,
+            nativeDesc.Priority);
+    }
     RegisterPrimaryDesktopDeviceForCrashForensics(self->desktop.Get());
     ComPtr<ID3D12CommandQueue> native;
     const HRESULT hr = device_detail::CreateWithOomRetry(
@@ -768,11 +777,12 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandQueue(
         static_cast<void>(native->SetName(qName));
     }
     auto* queue = new (std::nothrow) ScarlettCommandQueue{
-        GetScarlettCommandQueueVTable(), 0u, 1u, titleType, std::move(native), self->activePassShared};
+        GetScarlettCommandQueueVTable(), 0u, 1u, desc->Type, std::move(native), self->activePassShared};
     if (!queue) {
         return E_OUTOFMEMORY;
     }
     queue->frameTiming = self->frameTiming;
+    queue->gdkxQueueFlags = desc->Flags;
     queue->vramBudget = self->vramBudget;
     queue->srvBacking = self->srvBacking;
     queue->descriptors = self->descriptors;
@@ -796,9 +806,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandQueueX(
     // creates its own queue and WDDM schedules it on the adapter.
     D3D12_COMMAND_QUEUE_DESC native{};
     native.Type = desc->type;
-    native.Flags = static_cast<D3D12_COMMAND_QUEUE_FLAGS>(
-        static_cast<UINT>(device_detail::SanitizeScarlettCommandQueueFlags(desc->flags)) &
-        static_cast<UINT>(D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT));
+    native.Flags = desc->flags;
     native.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
     const auto self = static_cast<ScarlettDevice*>(device);
     const HRESULT hr = CreateCommandQueue(self, &native, iid, out);

@@ -69,6 +69,14 @@ static_assert(std::is_same_v<decltype(Q::WaitX),
     HRESULT (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, ID3D12Fence*, UINT64, D3D12XBOX_SYNC_PARAMS*)>);
 static_assert(std::is_same_v<decltype(D3D12Fence1_Function_Table::GetGpuAddressX),
     D3D12_GPU_VIRTUAL_ADDRESS (STDMETHODCALLTYPE*)(ID3D12Fence1*)>);
+static_assert(D3D12XBOX_COMMAND_QUEUE_FLAG_PRIORITY_MASK == 0x0F000000u);
+static_assert(D3D12XBOX_COMMAND_QUEUE_FLAG_PRIORITY_LOWEST == 0x08000000u);
+static_assert(D3D12XBOX_COMMAND_QUEUE_FLAG_PRIORITY_LOWER == 0x0A000000u);
+static_assert(D3D12XBOX_COMMAND_QUEUE_FLAG_PRIORITY_LOW == 0x0D000000u);
+static_assert(D3D12XBOX_COMMAND_QUEUE_FLAG_PRIORITY_MEDIUM == 0);
+static_assert(D3D12XBOX_COMMAND_QUEUE_FLAG_PRIORITY_HIGH == 0x03000000u);
+static_assert(D3D12XBOX_COMMAND_QUEUE_FLAG_PRIORITY_HIGHER == 0x05000000u);
+static_assert(D3D12XBOX_COMMAND_QUEUE_FLAG_PRIORITY_HIGHEST == 0x07000000u);
 static_assert(sizeof(D3D12XBOX_SYNC_FLAGS) == 4);
 static_assert(sizeof(D3D12XBOX_SYNC_CONTROL_FLAGS) == 4);
 #else
@@ -103,4 +111,19 @@ static_assert(offsetof(ScarlettPresentStatistics, presentQueueTime) == 16);
 static_assert(offsetof(ScarlettDisplayStatistics, flipTime) == 16);
 static_assert(ScarlettFrameTiming::StatisticsPresent == 0x1000);
 static_assert(ScarlettFrameTiming::StatisticsDisplay == 0x10000);
+constexpr bool QueuePriorityMapping()
+{
+    INT priority = -1;
+    for (UINT code : {0u, 8u, 10u, 13u}) {
+        if (FAILED(MapScarlettQueuePriority(code << 24u, 0, priority)) ||
+            priority != D3D12_COMMAND_QUEUE_PRIORITY_NORMAL) return false;
+    }
+    for (UINT code : {3u, 5u, 7u}) {
+        if (FAILED(MapScarlettQueuePriority(code << 24u, 0, priority)) ||
+            priority != D3D12_COMMAND_QUEUE_PRIORITY_HIGH) return false;
+    }
+    return MapScarlettQueuePriority(1u << 24u, 0, priority) == E_INVALIDARG &&
+        MapScarlettQueuePriority(7u << 24u, D3D12_COMMAND_QUEUE_PRIORITY_GLOBAL_REALTIME, priority) == E_INVALIDARG;
+}
+static_assert(QueuePriorityMapping());
 #endif

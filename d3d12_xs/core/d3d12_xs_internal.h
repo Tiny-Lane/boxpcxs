@@ -924,6 +924,7 @@ struct ScarlettCommandQueue {
     // Per-queue publication ordering; unrelated queues never share a lock stripe.
     mutable std::mutex publicationSubmitMutex;
     std::shared_ptr<pc_compat::ScarlettFrameTiming> frameTiming;
+    D3D12_COMMAND_QUEUE_FLAGS gdkxQueueFlags{D3D12_COMMAND_QUEUE_FLAG_NONE};
 
     static HRESULT STDMETHODCALLTYPE QueryInterface(ScarlettCommandQueue* self, REFIID iid, void** out);
     static ULONG STDMETHODCALLTYPE AddRef(ScarlettCommandQueue* self);

@@ -2897,6 +2897,7 @@ void STDMETHODCALLTYPE ScarlettCommandQueueGetDesc(
     if (self && self->desktop) {
         *outDesc = self->desktop->GetDesc();
         outDesc->Type = self->gdkxQueueType;
+        outDesc->Flags = self->gdkxQueueFlags;
     }
 }
 
