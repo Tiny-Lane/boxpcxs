@@ -1,5 +1,4 @@
 #include "xgr_internal.h"
-#include "../common/runtime_context.h"
 
 #include <utility>
 #include <XAsyncProvider.h>
@@ -49,68 +48,6 @@ std::uint64_t WINAPI StubTracedNoop(StubObject* self, std::uint64_t a1, std::uin
     return S_OK;
 }
 
-bool UiAbortEnabled() noexcept
-{
-    return Enabled(L"PC_COMPAT_XGR_UI_ABORT");
-}
-
-// Distinguish title callbacks from unrelated argument data using the actual mapped image.
-bool LooksLikeAsyncBlock(const void* candidate) noexcept
-{
-    if (!candidate || candidate == &g_fakeUser || IsGameSaveHandle(candidate)) {
-        return false;
-    }
-    const auto image = pc_compat::runtime_context::TitleImageRange();
-    if (!image) {
-        return false;
-    }
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(candidate, &mbi, sizeof(mbi)) != sizeof(mbi)) {
-        return false;
-    }
-    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
-        return false;
-    }
-    const auto* async = static_cast<const XAsyncBlockLayout*>(candidate);
-    const auto address = reinterpret_cast<std::uintptr_t>(candidate);
-    if (address + sizeof(XAsyncBlockLayout) >
-        reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize) {
-        return false;
-    }
-    const auto callback = reinterpret_cast<std::uintptr_t>(async->callback);
-    return image.Contains(callback);
-}
-
-// Mock UI completion uses native XAsync state; no time-based suppression cache.
-std::uint64_t CompleteUiCall(const char* tag, std::size_t slot, std::uint64_t a1,
-                             std::uint64_t a2, std::uint64_t a3, std::uint64_t a4,
-                             bool verbose) noexcept
-{
-    if (UiAbortEnabled()) return static_cast<std::uint64_t>(E_ABORT);
-    const std::uint64_t args[]{a1, a2, a3, a4};
-    for (const auto arg : args) {
-        if (!LooksLikeAsyncBlock(reinterpret_cast<const void*>(arg))) continue;
-        const HRESULT hr = ScheduleAsyncCompletion(reinterpret_cast<XAsyncBlockLayout*>(arg));
-        if (verbose) Trace("UI mock tag=%s slot=0x%zX completion=0x%08lX",
-                           tag, slot, static_cast<unsigned long>(hr));
-        return static_cast<std::uint64_t>(hr);
-    }
-    return S_OK;
-}
-
-template <std::size_t Slot>
-std::uint64_t WINAPI UiTracedStub(StubObject* self, std::uint64_t a1, std::uint64_t a2,
-                                  std::uint64_t a3, std::uint64_t a4)
-{
-    bool verbose = false;
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
-        static volatile LONG s_hits = 0;
-        verbose = InterlockedIncrement(&s_hits) <= 16;
-    }
-    return CompleteUiCall(self && self->tag ? self->tag : "?", Slot * sizeof(void*), a1, a2, a3,
-                          a4, verbose);
-}
-
 HRESULT WINAPI StubQueryInterface(StubObject* self, const GUID* riid, void** out)
 {
     if (!out) {
@@ -146,12 +83,6 @@ template <std::size_t... Is>
 void FillTracedSlots(void** slots, std::index_sequence<Is...>) noexcept
 {
     ((slots[Is] = reinterpret_cast<void*>(&StubTracedNoop<Is>)), ...);
-}
-
-template <std::size_t... Is>
-void FillUiSlots(void** slots, std::index_sequence<Is...>) noexcept
-{
-    ((slots[Is] = reinterpret_cast<void*>(&UiTracedStub<Is>)), ...);
 }
 
 HRESULT GetRealAsyncApi(Microsoft::WRL::ComPtr<IUnknown>& api) noexcept
@@ -208,30 +139,6 @@ void** AllocateTracedVtable() noexcept
     slots[1] = reinterpret_cast<void*>(&StubAddRef);
     slots[2] = reinterpret_cast<void*>(&StubRelease);
     return slots;
-}
-
-void** AllocateUiVtable() noexcept
-{
-    auto** slots = AllocateTracedVtable();
-    if (!slots) return nullptr;
-    // Keep the corrected COM slots; only replace the compatibility service slots.
-    FillUiSlots(slots, std::make_index_sequence<kTracedSlots>{});
-    for (std::size_t i = kTracedSlots; i < kStubSlots; ++i)
-        slots[i] = reinterpret_cast<void*>(&UiTracedStub<kTracedSlots>);
-    slots[0] = reinterpret_cast<void*>(&StubQueryInterface);
-    slots[1] = reinterpret_cast<void*>(&StubAddRef);
-    slots[2] = reinterpret_cast<void*>(&StubRelease);
-    return slots;
-}
-
-void** UiVtable() noexcept
-{
-    static void** table = []() noexcept {
-        auto** slots = AllocateUiVtable();
-        if (slots) FinalizeReadOnlyVtable(slots);
-        return slots;
-    }();
-    return table;
 }
 
 void** StubVtable() noexcept

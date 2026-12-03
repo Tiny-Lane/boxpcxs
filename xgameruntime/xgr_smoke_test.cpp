@@ -415,12 +415,16 @@ int main()
         ab.context = ev;
         ab.callback = &SignalEventCb;
         ResetEvent(ev);
-        CHECK(Slot<HRESULT(WINAPI*)(void*, XAsyncBlock*, std::uint64_t, std::uint64_t, std::uint64_t)>(
-                  gameUi, 0x20)(gameUi, &ab, 0, 0, 0) == S_OK);
+        // 0x70/0x78 are ErrorDialog Begin/Result, not a generic async scan.
+        CHECK(Slot<HRESULT(WINAPI*)(void*, XAsyncBlock*, HRESULT, const char*)>(
+                  gameUi, 0x70)(gameUi, &ab, E_FAIL, nullptr) == S_OK);
         CHECK(WaitEvent(ev));
+        CHECK(Slot<HRESULT(WINAPI*)(void*, XAsyncBlock*)>(
+                  gameUi, 0x78)(gameUi, &ab) == S_OK);
         SetEnvironmentVariableW(L"PC_COMPAT_XGR_UI_ABORT", L"1");
-        CHECK(Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t)>(
-                  gameUi, 0x28)(gameUi, 0, 0, 0, 0) == E_ABORT);
+        XAsyncBlock aborted{};
+        CHECK(Slot<HRESULT(WINAPI*)(void*, XAsyncBlock*, HRESULT, const char*)>(
+                  gameUi, 0x70)(gameUi, &aborted, E_FAIL, nullptr) == E_ABORT);
         SetEnvironmentVariableW(L"PC_COMPAT_XGR_UI_ABORT", nullptr);
         CHECK(Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t)>(
                   pkg, 0x18)(pkg, 0, 0, 0) == S_OK);
