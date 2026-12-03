@@ -88,6 +88,50 @@ bool TestLazyInitAndReload(const wchar_t* dllFullPath) {
     return true;
 }
 
+bool TestNonCachedGranularityAndBudget(const wchar_t* dllFullPath) {
+    const HMODULE mod = LoadLibraryExW(
+        dllFullPath, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!mod) {
+        std::fprintf(stderr, "FAIL: LoadLibraryExW(%ls) err=%lu\n", dllFullPath, GetLastError());
+        return false;
+    }
+    AcpHalExports api{};
+    if (!ResolveAllExports(mod, &api)) {
+        FreeLibrary(mod);
+        return false;
+    }
+
+    // Reproduces title non-cached budget (0x226E00 -> 64 KiB aligned 0x230000):
+    // 350 XMA contexts (0x5780) + 0x800-aligned 0x222E00 block = 0x228600 <= 0x230000,
+    // while still failing with E_OUTOFMEMORY once the 64 KiB-aligned budget is exhausted.
+    ACP_SHAPE_CONTEXTS ctx{};
+    ctx.numPcmContexts = 350u;
+    void* nonCachedBuf = nullptr;
+    APU_ADDRESS nonCachedApu = 0u;
+    void* overflowBuf = reinterpret_cast<void*>(0x1234);
+    APU_ADDRESS overflowApu = 0x5678u;
+    const bool ok =
+        api.apuCreateHeap(4u * 1024u * 1024u, 0x00226E00u) == S_OK &&
+        api.allocateShapeContexts(&ctx) == S_OK &&
+        ctx.aPcmContexts != nullptr &&
+        api.apuAlloc(&nonCachedBuf, &nonCachedApu, 0x00222E00u, 0x800u, APU_ALLOC_NONCACHED) == S_OK &&
+        nonCachedBuf != nullptr && (nonCachedApu & 0x7FFu) == 0u &&
+        api.apuAlloc(&overflowBuf, &overflowApu, 0x00008000u, 64u, APU_ALLOC_NONCACHED) == E_OUTOFMEMORY &&
+        overflowBuf == nullptr && overflowApu == 0u;
+
+    if (nonCachedBuf) {
+        api.apuFree(nonCachedBuf);
+    }
+    (void)api.releaseShapeContexts();
+    FreeLibrary(mod);
+    if (!ok) {
+        std::fputs("FAIL: non-cached 64 KiB granularity and fixed-budget check failed\n", stderr);
+        return false;
+    }
+    std::puts("PASS: non-cached 64 KiB heap granularity and fixed-budget ceiling verified");
+    return true;
+}
+
 bool TestHeapAndShapeContexts(const AcpHalExports& api) {
     if (api.apuCreateHeap(0u, 0u) != E_INVALIDARG ||
         api.apuCreateHeap(96u * 1024u * 1024u, 24u * 1024u * 1024u) != S_OK ||
@@ -539,6 +583,7 @@ int main() {
     std::memcpy(exePath + dirLen, kDllName, sizeof(kDllName));
 
     if (!TestLazyInitAndReload(exePath)) return 1;
+    if (!TestNonCachedGranularityAndBudget(exePath)) return 1;
 
     HMODULE acphal = LoadLibraryExW(
         exePath, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);

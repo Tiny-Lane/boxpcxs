@@ -297,9 +297,10 @@ void ApuHeapManager::EnsureSystemGranularityLocked() noexcept
     SYSTEM_INFO info{};
     GetSystemInfo(&info);
     pageSize_ = (info.dwPageSize != 0u) ? static_cast<size_t>(info.dwPageSize) : APU_PAGE_SIZE;
-    allocGranularity_ = (info.dwAllocationGranularity != 0u)
-                            ? static_cast<size_t>(info.dwAllocationGranularity)
-                            : (64u * 1024u);
+    const size_t sysGranularity = (info.dwAllocationGranularity != 0u)
+                                      ? static_cast<size_t>(info.dwAllocationGranularity)
+                                      : (64u * 1024u);
+    allocGranularity_ = (std::max)(sysGranularity, static_cast<size_t>(64u * 1024u));
     granularityQueried_ = true;
 }
 
@@ -363,13 +364,16 @@ HRESULT ApuHeapManager::CreateSegmentLocked(PoolKind pool, size_t capacityBytes)
         return E_OUTOFMEMORY;
     }
 
+    // Xbox APU physical heaps are backed in 64 KiB granularity (matching
+    // allocGranularity_), so expose the aligned reservation while keeping a
+    // fixed budget without unbounded growth.
     HeapSegment seg{};
     seg.pool = pool;
     seg.virtBase = static_cast<uint8_t*>(reserved);
     seg.apuBase = static_cast<APU_ADDRESS>(apuBase64);
-    seg.capacity = capacityBytes;
+    seg.capacity = alignedCapacity;
     try {
-        seg.freeList.push_back(FreeRange{0u, capacityBytes});
+        seg.freeList.push_back(FreeRange{0u, alignedCapacity});
         segments_.push_back(std::move(seg));
     } catch (const std::bad_alloc&) {
         VirtualFree(reserved, 0, MEM_RELEASE);
