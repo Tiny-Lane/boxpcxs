@@ -102,6 +102,19 @@ static_assert(D3D12XBOX_COMMAND_QUEUE_FLAG_PRIORITY_HIGHER == 0x05000000u);
 static_assert(D3D12XBOX_COMMAND_QUEUE_FLAG_PRIORITY_HIGHEST == 0x07000000u);
 static_assert(sizeof(D3D12XBOX_SYNC_FLAGS) == 4);
 static_assert(sizeof(D3D12XBOX_SYNC_CONTROL_FLAGS) == 4);
+static_assert(D3D12XBOX_SYNC_FLAG_TOP_MASK == 0xE702DFFFu);
+static_assert(D3D12XBOX_SYNC_FLAG_BOP_MASK == 0x98FEDF70u);
+static_assert((D3D12XBOX_SYNC_CONTROL_FLAG_TOP_SELECT_ENGINE_PFP |
+    D3D12XBOX_SYNC_CONTROL_FLAG_TOP_SELECT_ENGINE_CE |
+    D3D12XBOX_SYNC_CONTROL_FLAG_IDLE_SELECT_ENGINE_PFP |
+    D3D12XBOX_SYNC_CONTROL_FLAG_CPDMA_SELECT_ENGINE_PFP |
+    D3D12XBOX_SYNC_CONTROL_FLAG_GCR_SEQUENCE_FORWARD |
+    D3D12XBOX_SYNC_CONTROL_FLAG_GCR_SEQUENCE_REVERSE) == 0xE1030000u);
+static_assert((D3D12XBOX_FLUSH_TOP_MASK | D3D12XBOX_FLUSH_BOP_MASK |
+    D3D12XBOX_FLUSH_IDLE) == 0xEFFE7C7Du);
+static_assert(D3D12XBOX_FLUSH_RANGE_ALL == 0xFFFFFFFFFF00ull);
+static_assert(std::is_same_v<decltype(Q::SignalX),
+    HRESULT (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, ID3D12Fence*, UINT64, D3D12XBOX_FLUSH)>);
 static_assert(offsetof(D3D12GraphicsCommandList_Function_Table, ResourceBarrier) == 0xD0);
 static_assert(std::is_same_v<decltype(D3D12GraphicsCommandList_Function_Table::ResourceBarrier),
     D3D12XBOX_RESOURCE_BARRIER_ACTIONS (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*)>);
@@ -194,6 +207,11 @@ CHECK_SPECIAL_DEVICE(0x450, D3D12Device11_Function_Table, QueryBVHStatsCPUX, HRE
 #include "scarlett_frame_timing.h"
 
 using namespace pc_compat;
+static_assert(kScarlettSyncTopMask == 0xE702DFFFu);
+static_assert(kScarlettSyncBottomMask == 0x98FEDF70u);
+static_assert(kScarlettSyncControlMask == 0xE1030000u);
+static_assert(kScarlettFlushMask == 0xEFFE7C7Du);
+static_assert(kScarlettFlushRangeAll == 0xFFFFFFFFFF00ull);
 static_assert(sizeof(void*) == 8);
 static_assert(sizeof(D3D12XBOX_CREATE_DEVICE_PARAMETERS) == 80);
 static_assert(sizeof(ScarlettCommandQueueDesc) == 16);

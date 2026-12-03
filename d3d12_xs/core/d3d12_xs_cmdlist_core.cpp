@@ -2110,8 +2110,15 @@ void STDMETHODCALLTYPE VTablePipelineSyncX(
                             syncFlags, controlFlags, baseAddress);
         return;
     }
-    // Empty requests need no GPU barrier. Preserve the existing conservative
-    // global barrier for nonempty requests pending a resource/phase oracle.
+    const ScarlettResourceBarrierSyncParams params{syncFlags, controlFlags, baseAddress, sizeBytes};
+    const HRESULT validation = ValidateScarlettSyncParams(&params, Slot == 0x418);
+    if (FAILED(validation)) {
+        self->RecordFailure("PipelineSyncX", Slot, _ReturnAddress(), validation,
+                            syncFlags, controlFlags, baseAddress);
+        return;
+    }
+    // Empty requests need no GPU barrier. Keep the existing conservative
+    // global UAV barrier pending a resource/phase oracle for non-UAV accesses.
     if (syncFlags == 0u && controlFlags == 0u) {
         return;
     }

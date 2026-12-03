@@ -588,12 +588,16 @@ bool TestScarlettFutureFenceProducer(void* device, ID3D12Device* desktop,
     ok &= event != nullptr;
     if (ok) {
         void* c[]{list[0].Get()}, *p[]{list[1].Get()};
-        ok &= SUCCEEDED(std::bit_cast<FenceOp>(ct[0x88 / sizeof(FARPROC)])(consumer, gate.Get(), 1));
+        using WaitX = HRESULT(STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64, ScarlettResourceBarrierSyncParams*);
+        using Signal2X = HRESULT(STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64, ScarlettResourceBarrierSyncParams*, ScarlettResourceBarrierSyncParams*);
+        ScarlettResourceBarrierSyncParams top{0x4000, 0, 0, kScarlettFlushRangeAll};
+        ScarlettResourceBarrierSyncParams bottom{0x00108000, 0, reinterpret_cast<UINT_PTR>(values), 16};
+        ok &= SUCCEEDED(std::bit_cast<WaitX>(ct[0x128 / sizeof(FARPROC)])(consumer, gate.Get(), 1, &top));
         std::bit_cast<Execute>(ct[0x118 / sizeof(FARPROC)])(consumer, 1, c, 1, 0);
         ok &= SUCCEEDED(std::bit_cast<FenceOp>(ct[0x80 / sizeof(FARPROC)])(consumer, done.Get(), 1));
         ok &= values[0] == 0 && done->GetCompletedValue() == 0;
         std::bit_cast<Execute>(pt[0x118 / sizeof(FARPROC)])(producer, 1, p, 1, 0);
-        ok &= SUCCEEDED(std::bit_cast<FenceOp>(pt[0x80 / sizeof(FARPROC)])(producer, gate.Get(), 1));
+        ok &= SUCCEEDED(std::bit_cast<Signal2X>(pt[0x110 / sizeof(FARPROC)])(producer, gate.Get(), 1, &bottom, &top));
         ok &= SUCCEEDED(done->SetEventOnCompletion(1, event)) &&
               WaitForSingleObject(event, 5000) == WAIT_OBJECT_0;
         ok &= gate->GetCompletedValue() == 1 && values[0] == 71 && values[1] == 72;
@@ -1009,13 +1013,41 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
     const auto signal2 = std::bit_cast<Signal2X>(queueTable[0x110 / sizeof(FARPROC)]);
     const auto waitX = std::bit_cast<WaitX>(queueTable[0x128 / sizeof(FARPROC)]);
     const auto signalX = std::bit_cast<SignalX>(queueTable[0xC8 / sizeof(FARPROC)]);
-    ScarlettResourceBarrierSyncParams unsupported{0x700000u, 0u, 0u, 0xffffffffff00ULL};
-    if (signal2(directQueue.Get(), fence.Get(), 100, &unsupported, nullptr) != E_NOTIMPL ||
-        signal2(directQueue.Get(), fence.Get(), 100, nullptr, &unsupported) != E_NOTIMPL ||
-        waitX(directQueue.Get(), fence.Get(), 100, &unsupported) != E_NOTIMPL ||
-        signalX(directQueue.Get(), fence.Get(), 100, 0x00200000u) != E_NOTIMPL ||
+    ScarlettResourceBarrierSyncParams invalid{0x00010000u, 0u, 0u, 0xffffffffff00ULL};
+    ScarlettResourceBarrierSyncParams bottom{0x700000u, 0u, 0u, 0xffffffffff00ULL};
+    ScarlettResourceBarrierSyncParams top{0x00004000u, 0u, 0u, 0xffffffffff00ULL};
+    ScarlettResourceBarrierSyncParams overflow{0x00004000u, 0u, UINT64_MAX - 7u, 16u};
+    if (signal2(directQueue.Get(), fence.Get(), 100, &invalid, nullptr) != E_INVALIDARG ||
+        signal2(directQueue.Get(), fence.Get(), 100, nullptr, &bottom) != E_INVALIDARG ||
+        waitX(directQueue.Get(), fence.Get(), 100, &overflow) != E_INVALIDARG ||
+        signalX(directQueue.Get(), fence.Get(), 100, 0x00000002u) != E_INVALIDARG ||
+        signalX(directQueue.Get(), fence.Get(), UINT64_MAX, 0u) != E_INVALIDARG ||
+        waitX(directQueue.Get(), fence.Get(), UINT64_MAX, nullptr) != E_INVALIDARG ||
         fence->GetCompletedValue() != 0) {
-        std::fputs("FAIL: unsupported queue synchronization was accepted\n", stderr);
+        std::fputs("FAIL: invalid queue synchronization was accepted\n", stderr);
+        return false;
+    }
+    // Valid cache/phase flags must follow the same native retirement and CPU
+    // publication ordering as a plain signal. Use a second title queue to
+    // consume the point before signaling another fence value.
+    const auto computeTable = *reinterpret_cast<const FARPROC* const*>(computeQueue.Get());
+    const auto waitComputeX = std::bit_cast<WaitX>(computeTable[0x128 / sizeof(FARPROC)]);
+    const auto signalComputeX = std::bit_cast<SignalX>(computeTable[0xC8 / sizeof(FARPROC)]);
+    if (FAILED(waitComputeX(computeQueue.Get(), fence.Get(), 1u, &top)) ||
+        FAILED(signalComputeX(computeQueue.Get(), fence.Get(), 2u, 0x00200000u)) ||
+        fence->GetCompletedValue() != 0u ||
+        FAILED(signal2(directQueue.Get(), fence.Get(), 1u, &bottom, &top))) {
+        std::fputs("FAIL: valid cross-queue synchronization flags\n", stderr);
+        return false;
+    }
+    HANDLE phaseEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!phaseEvent) return false;
+    const bool phasePassed = SUCCEEDED(fence->SetEventOnCompletion(2u, phaseEvent)) &&
+        WaitForSingleObject(phaseEvent, 5000u) == WAIT_OBJECT_0 &&
+        fence->GetCompletedValue() == 2u;
+    CloseHandle(phaseEvent);
+    if (!phasePassed) {
+        std::fputs("FAIL: cross-queue synchronization retirement\n", stderr);
         return false;
     }
     const auto signal = std::bit_cast<Signal>(queueTable[0x80 / sizeof(FARPROC)]);

@@ -196,6 +196,31 @@ static_assert(sizeof(ScarlettResourceBarrierSyncParams) == 24u);
 static_assert(offsetof(ScarlettResourceBarrierSyncParams, baseAddress) == 8u);
 static_assert(offsetof(ScarlettResourceBarrierSyncParams, sizeBytes) == 16u);
 
+// GDKX 261000 masks, independently checked by test_sdk_abi.cpp.
+// Cache ranges may be widened to the full queue boundary on PC, but a
+// top-only opcode must not be interpreted as a bottom-of-pipe opcode.
+inline constexpr UINT kScarlettSyncTopMask = 0xE702DFFFu;
+inline constexpr UINT kScarlettSyncBottomMask = 0x98FEDF70u;
+inline constexpr UINT kScarlettSyncControlMask = 0xE1030000u;
+inline constexpr UINT kScarlettFlushMask = 0xEFFE7C7Du;
+inline constexpr UINT64 kScarlettFlushRangeAll = 0xFFFFFFFFFF00ull;
+
+inline HRESULT ValidateScarlettSyncParams(const ScarlettResourceBarrierSyncParams* params,
+                                          bool top) noexcept
+{
+    if (!params) return S_OK;
+    if ((params->syncFlags & ~(top ? kScarlettSyncTopMask : kScarlettSyncBottomMask)) ||
+        (params->controlFlags & ~kScarlettSyncControlMask)) {
+        return E_INVALIDARG;
+    }
+    // Range is in the title VA space, not a native CPU pointer. Never
+    // dereference it or accept an overflowing half-open address interval.
+    if (params->baseAddress && params->sizeBytes > UINT64_MAX - params->baseAddress) {
+        return E_INVALIDARG;
+    }
+    return S_OK;
+}
+
 struct ScarlettCommandListDesc {
     D3D12_COMMAND_LIST_TYPE type;
     UINT flags;
