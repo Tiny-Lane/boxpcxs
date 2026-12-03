@@ -19,6 +19,7 @@ if (-not (Test-Path (Join-Path $gdkInclude 'XSystem.h'))) {
 
 $sources = @(
     '..\xgr_async.cpp',
+    '..\xgr_gameui.cpp',
     '..\xgr_user.cpp',
     '..\xgr_gamesave_storage.cpp',
     '..\xgr_gamesave.cpp',
@@ -30,6 +31,7 @@ $sources = @(
 $objs = @(
     'xgameruntime.obj',
     'xgr_async.obj',
+    'xgr_gameui.obj',
     'xgr_user.obj',
     'xgr_gamesave_storage.obj',
     'xgr_gamesave.obj',
@@ -49,6 +51,8 @@ try {
     if (-not $SkipTests) {
         Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments @('/nologo', '/W4', '/WX', '/O2', '/MT', '/EHsc', '/std:c++20', "/I$gdkInclude", '/Fo:xgr_sdk_abi_test.obj', '/Fe:xgr_sdk_abi_test.exe', '..\xgr_sdk_abi_test.cpp', '/link', '/INCREMENTAL:NO') -FailureMessage 'xgr_sdk_abi_test build failed'
         Invoke-BoxPcXsChecked -Executable (Join-Path $out 'xgr_sdk_abi_test.exe') -FailureMessage 'xgr_sdk_abi_test failed'
+        Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments @('/nologo', '/W4', '/WX', '/O2', '/MT', '/EHsc', '/std:c++20', "/I$gdkInclude", '/Fo:test_gameui.obj', '/Fe:test_gameui.exe', '..\test_gameui.cpp', '/link', '/INCREMENTAL:NO') -FailureMessage 'test_gameui build failed'
+        Invoke-BoxPcXsChecked -Executable (Join-Path $out 'test_gameui.exe') -FailureMessage 'test_gameui failed'
         if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'test_gamesave.cpp') -PathType Leaf) {
             Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments @('/nologo', '/W4', '/WX', '/O2', '/Gy', '/MT', '/EHsc', '/std:c++20', '/Fo:test_gamesave.obj', '/Fe:test_gamesave.exe', '..\test_gamesave.cpp', '/link', '/INCREMENTAL:NO') -FailureMessage 'test_gamesave build failed'
             Invoke-BoxPcXsChecked -Executable (Join-Path $out 'test_gamesave.exe') -FailureMessage 'test_gamesave failed'
