@@ -48,6 +48,9 @@ void OnUnifiedXcrdapiRangeWritten(uint64_t va, uint64_t byteSize) noexcept
 
 void OnUnifiedXcrdapiOverflow() noexcept
 {
+    // Arena refresh also uses per-slot RO guard proofs (not the buffer-only
+    // DirectStorage tracker). Lost notifications must invalidate both paths.
+    pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().DisarmAll();
     uma_refresh_detail::GetDirectStorageDirtyTracker().InvalidateAll();
 }
 
@@ -2484,13 +2487,14 @@ void MarkCardDirtyRangeInternal(UINT64 titleOrCpuVa, UINT64 sizeBytes, bool coun
     // Otherwise a later writer can publish before an older writer marks its pages.
     AcquireSRWLockExclusive(&tracker.publicationLock);
     const UINT64 epoch = tracker.nextEpoch.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-    roGuard.DisarmRange(titleOrCpuVa, sizeBytes);
     bool anyNonStreaming = false;
     UINT64 minCanon = UINT64_MAX;
     UINT64 maxCanon = 0ull;
     UINT64 minAlt = UINT64_MAX;
     UINT64 maxAlt = 0ull;
     for (UINT64 page = firstPage; ; ) {
+        // The guard resolves both streaming peers; do this once per page.
+        roGuard.DisarmRange(page, kTitlePageBytes);
         const UINT64 canonicalKey = pc_compat::CanonicalizeStreamingPageAddress(page);
         tracker.MarkPage(canonicalKey, epoch);
         if (canonicalKey < minCanon) {
@@ -2501,14 +2505,10 @@ void MarkCardDirtyRangeInternal(UINT64 titleOrCpuVa, UINT64 sizeBytes, bool coun
         }
         uint64_t poolAPage = 0ull;
         uint64_t poolBPage = 0ull;
-        if (pc_compat::ResolveStreamingPoolPeerPages(page, poolAPage, poolBPage)) {
-            if (poolAPage >= 0x10000ull && poolAPage != page) {
-                roGuard.DisarmRange(poolAPage, kTitlePageBytes);
-            }
-            if (poolBPage >= 0x10000ull && poolBPage != page) {
-                roGuard.DisarmRange(poolBPage, kTitlePageBytes);
-            }
-        } else {
+        // DisarmRange above already disarms both streaming peers for each
+        // page. Resolve only to classify the event and avoid disarming the
+        // same alias again below.
+        if (!pc_compat::ResolveStreamingPoolPeerPages(page, poolAPage, poolBPage)) {
             anyNonStreaming = true;
         }
         const UINT64 cpuAlias = pc_compat::TranslateScarlettUmaAlias(page);

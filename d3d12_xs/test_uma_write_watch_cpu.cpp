@@ -70,5 +70,34 @@ int main()
     CHECK(journal.QueryDirtySubPages(left, subPage * 2u, journal.CurrentEpoch(), dirty, clean));
     CHECK(dirty.empty());
     std::puts("PASS: write-watch cross-stripe history and concurrent consumers");
+
+    // Simulate loss of Storage notification ranges. Both per-page guard
+    // consumers (Arena) and the existing fault-ring consumers must invalidate.
+    auto& guard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
+    if (!guard.IsEnabled()) {
+        std::puts("SKIP: RO guard disabled by configuration");
+        return 0;
+    }
+    constexpr size_t guardPage = pc_compat::ScarlettReadOnlyPageGuard::kPageBytes;
+    const uint64_t first = reinterpret_cast<uint64_t>(memory.ptr);
+    const uint64_t second = first + guardPage;
+    uint64_t firstEpoch = 0, secondEpoch = 0;
+    const auto unknown = pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
+    CHECK(guard.TryArmPage(first, 0u, unknown, firstEpoch));
+    CHECK(guard.TryArmPage(second, 0u, unknown, secondEpoch));
+    CHECK(guard.IsPrivatePageStillClean(first, first, firstEpoch));
+    CHECK(guard.IsPrivatePageStillClean(second, first, secondEpoch));
+    const uint64_t oldFaultSeq = guard.CurrentFaultLogSeq();
+    guard.DisarmAll();
+    CHECK(!guard.IsPageStillClean(first, unknown, firstEpoch));
+    CHECK(!guard.IsPageStillClean(second, unknown, secondEpoch));
+    const uint64_t unrelated = (second + guardPage) / guardPage;
+    CHECK(guard.HasFaultOverlapRangesSince(oldFaultSeq, unrelated, unrelated, 0u, 0u));
+    // Protection is restored, not left in a stale armed state.
+    MEMORY_BASIC_INFORMATION mbi{};
+    CHECK(VirtualQuery(memory.ptr, &mbi, sizeof(mbi)) == sizeof(mbi));
+    CHECK((mbi.Protect & 0xFFu) == PAGE_READWRITE);
+    memory.ptr[0] = 9;
+    std::puts("PASS: lost Storage notifications invalidate arena and ring guard proofs");
     return 0;
 }

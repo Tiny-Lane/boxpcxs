@@ -1304,6 +1304,27 @@ void ScarlettReadOnlyPageGuard::DisarmRange(uint64_t titleOrCpuVa, uint64_t size
     }
 }
 
+void ScarlettReadOnlyPageGuard::DisarmAll() noexcept {
+    // Rare overflow/reconnect path. Freeze arming in the same ascending lock
+    // order as TryArmPage; the VEH can still resolve writes lock-free.
+    for (auto& lock : armLocks_) {
+        AcquireSRWLockExclusive(&lock);
+    }
+    if (Slot* table = slots_.load(std::memory_order_acquire)) {
+        for (size_t i = 0u; i < kTotalSlots; ++i) {
+            Slot& slot = table[i];
+            if (RoState(slot.meta.load(std::memory_order_acquire)) == kRoStateArmed) {
+                DisarmSinglePageLocked(table, slot.pageAddr.load(std::memory_order_acquire), true);
+            }
+        }
+    }
+    // Also invalidate FaultLogRing range proofs that are not per-slot checks.
+    RecordFaultLogPage(0ull);
+    for (size_t i = kArmLockStripes; i != 0u; --i) {
+        ReleaseSRWLockExclusive(&armLocks_[i - 1u]);
+    }
+}
+
 uint64_t ScarlettReadOnlyPageGuard::FaultCount() const noexcept {
     return faultCount_.load(std::memory_order_acquire);
 }
