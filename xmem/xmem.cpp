@@ -123,16 +123,19 @@ void __cdecl HostTraceLine(const char* text) noexcept {
 
 void* AllocateWithAlignment(
     SIZE_T size,
-    SIZE_T alignment,
-    bool zeroInit,
-    bool /*isPhysical*/,
+    const DecodedAllocAttributes& attrs,
+    ULONGLONG allocXMemFlags,
     AllocBackend& outBackend,
     SIZE_T& outTrackedBytes,
     bool& outHasWriteWatch) noexcept {
     const auto& api = Api();
     outHasWriteWatch = false;
 
-    if (alignment >= kPage64KiB) {
+    const bool requiresVirtualRange =
+        attrs.address32BitMapping ||
+        attrs.isPhysical ||
+        attrs.alignment >= kPage64KiB;
+    if (requiresVirtualRange) {
         const SIZE_T commitSize = AlignUp(size, kPage4KiB);
         if (commitSize == 0) {
             return nullptr;
@@ -147,7 +150,7 @@ void* AllocateWithAlignment(
                 commitSize,
                 MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
                 PAGE_READWRITE,
-                alignment, kXboxXMemCpu);
+                attrs.alignment, allocXMemFlags);
             if (ptr) {
                 outHasWriteWatch = true;
             }
@@ -158,20 +161,20 @@ void* AllocateWithAlignment(
                 commitSize,
                 MEM_RESERVE | MEM_COMMIT,
                 PAGE_READWRITE,
-                alignment, kXboxXMemCpu);
+                attrs.alignment, allocXMemFlags);
         }
         if (ptr) {
             outBackend = AllocBackend::VirtualAllocPage;
             outTrackedBytes = commitSize;
             return ptr;
         }
+        // Never fall back to the 64-bit CRT heap when Xbox VA/alignment/physical
+        // semantics require a virtual range allocation.
+        return nullptr;
     }
 
-    void* ptr = _aligned_malloc(size, alignment);
+    void* ptr = _aligned_malloc(size, attrs.alignment);
     if (ptr) {
-        if (zeroInit) {
-            std::memset(ptr, 0, size);
-        }
         outBackend = AllocBackend::AlignedHeap;
         outTrackedBytes = size;
     }
@@ -254,24 +257,43 @@ PVOID WINAPI XMemAllocDefault(SIZE_T dwSize, ULONGLONG dwAllocAttributes) {
     EnsureTitleHooksLoadedOutsideDllMain();
     const SIZE_T actualSize = (dwSize == 0) ? 1u : dwSize;
     const DecodedAllocAttributes attrs = DecodeAllocAttributes(dwAllocAttributes);
+    const ULONGLONG allocXMemFlags = DeriveXMemFlagsForAlloc(attrs);
+    const DWORD allocOriginalProtect = DeriveOriginalProtectForAlloc(attrs.memType);
 
     AllocBackend backend = AllocBackend::AlignedHeap;
     SIZE_T trackedBytes = 0;
     bool hasWriteWatch = false;
     void* ptr = AllocateWithAlignment(
-        actualSize, attrs.alignment, attrs.zeroInit, attrs.isPhysical, backend, trackedBytes, hasWriteWatch);
+        actualSize, attrs, allocXMemFlags, backend, trackedBytes, hasWriteWatch);
     if (!ptr) {
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
 
     auto& state = State();
-    if (hasWriteWatch) {
-        RegisterWriteWatchRegion(
-            state, reinterpret_cast<uintptr_t>(ptr), trackedBytes, false);
-    } else if (backend == AllocBackend::VirtualAllocPage) {
-        UnregisterOverlappingWriteWatchRegions(
-            state, reinterpret_cast<uintptr_t>(ptr), trackedBytes);
+    if (backend == AllocBackend::VirtualAllocPage) {
+        // Reuse state.virtualRegions so XMemVirtualQuery and XMemCompatQueryRegionMetadata
+        // resolve both base and interior addresses without a parallel interval tree.
+        // committedBytes stays 0 because accounting lives in physicalCurrentBytes/conventionalCurrentBytes.
+        const uintptr_t baseKey = reinterpret_cast<uintptr_t>(ptr);
+        SrwUniqueLock mapGuard(state.mappingLock);
+        EraseOverlappingRegionsLocked(state, baseKey, trackedBytes);
+        state.virtualRegions[baseKey] = VirtualRegionRecord{
+            baseKey,
+            trackedBytes,
+            0u,
+            static_cast<DWORD>(MEM_RESERVE | MEM_COMMIT | (hasWriteWatch ? MEM_WRITE_WATCH : 0u)),
+            allocOriginalProtect,
+            false,
+            hasWriteWatch,
+            allocXMemFlags,
+            true,
+            static_cast<uint8_t>(attrs.memType),
+        };
+        UpdateVirtualBoundsLocked(state);
+        if (hasWriteWatch) {
+            RegisterWriteWatchRegion(state, baseKey, trackedBytes, false);
+        }
     }
     {
         auto& shard = state.heapShards[XMemState::HeapShardIndex(ptr)];
@@ -337,6 +359,15 @@ VOID WINAPI XMemFreeDefault(PVOID pAddress, ULONGLONG dwAllocAttributes) {
     }
 
     if (record.backend == AllocBackend::VirtualAllocPage) {
+        {
+            SrwUniqueLock mapGuard(state.mappingLock);
+            const uintptr_t baseKey = reinterpret_cast<uintptr_t>(record.rawBase);
+            const auto vrIt = state.virtualRegions.find(baseKey);
+            if (vrIt != state.virtualRegions.end() && vrIt->second.fromXMemAlloc) {
+                state.virtualRegions.erase(vrIt);
+                UpdateVirtualBoundsLocked(state);
+            }
+        }
         if (record.hasWriteWatch) {
             UnregisterWriteWatchRegion(state, reinterpret_cast<uintptr_t>(record.rawBase));
         }

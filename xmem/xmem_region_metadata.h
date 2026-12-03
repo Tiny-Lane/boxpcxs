@@ -1,0 +1,81 @@
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+/* Public C-ABI declarations for xmem.dll read-only region metadata queries.
+ * Downstream callers (e.g. d3d12_xs) may include this header from C or C++,
+ * or resolve XMemCompatQueryRegionMetadata via GetProcAddress(hXmem, ...). */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define XMEM_COMPAT_MEMORY_TYPE_NONE 0xFFu
+
+typedef enum XMemCompatMappingCategory {
+    XMEM_COMPAT_MAPPING_UNKNOWN = 0,
+    XMEM_COMPAT_MAPPING_PRIVATE_VIRTUAL = 1,
+    XMEM_COMPAT_MAPPING_XMEM_ALLOC_HEAP = 2,
+    XMEM_COMPAT_MAPPING_XMEM_ALLOC_VIRTUAL = 3,
+    XMEM_COMPAT_MAPPING_EXTERNAL_PLACEHOLDER_DIRECT = 4,
+    XMEM_COMPAT_MAPPING_MANAGED_POOL_DIRECT = 5,
+    XMEM_COMPAT_MAPPING_MANAGED_POOL_ALIAS = 6,
+    XMEM_COMPAT_MAPPING_PLACEHOLDER_UNMAPPED = 7,
+    XMEM_COMPAT_MAPPING_PRIVATE_RESERVED = 8
+} XMemCompatMappingCategory;
+
+#define XMEM_COMPAT_REGION_FLAG_HAS_WRITE_WATCH 0x0001u
+#define XMEM_COMPAT_REGION_FLAG_ADDRESS_32BIT   0x0002u
+#define XMEM_COMPAT_REGION_FLAG_DEMAND_COMMIT   0x0004u
+#define XMEM_COMPAT_REGION_FLAG_GPU_OPTIMAL     0x0008u
+#define XMEM_COMPAT_REGION_FLAG_PENDING_UNMAP   0x0010u
+#define XMEM_COMPAT_REGION_FLAG_COMMITTED       0x0020u
+
+typedef struct _XMEM_COMPAT_REGION_METADATA {
+    UINT32 structSize;
+    UINT8 mappingCategory;
+    UINT8 memoryType;
+    UINT16 flags;
+    DWORD originalProtect;
+    DWORD originalAllocType;
+    ULONGLONG xmemFlags;
+    ULONGLONG physicalFlags;
+    UINT64 regionBase;
+    UINT64 regionSize;
+} XMEM_COMPAT_REGION_METADATA;
+
+/* Query read-only XMem/GDKX metadata for an address tracked by xmem.dll.
+ * - On input, outMetadata must be non-null; outMetadata->structSize may be 0
+ *   or >= sizeof(XMEM_COMPAT_REGION_METADATA).
+ * - Returns TRUE when address resolves to a live tracked xmem region and fills
+ *   all fields; returns FALSE (with mappingCategory = XMEM_COMPAT_MAPPING_UNKNOWN
+ *   and memoryType = XMEM_COMPAT_MEMORY_TYPE_NONE) when untracked, stale, or invalid.
+ * - For XMemAlloc allocations backed by the CRT aligned heap (MemoryType == 0,
+ *   alignment < 64 KiB, non-32-bit), lookup matches the allocation base address.
+ *   All virtual-backed XMemAlloc and XMemVirtualAlloc regions resolve both base
+ *   and interior addresses. */
+BOOL WINAPI XMemCompatQueryRegionMetadata(
+    UINT64 address,
+    XMEM_COMPAT_REGION_METADATA* outMetadata);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+typedef BOOL(WINAPI* PfnXMemCompatQueryRegionMetadata)(
+    UINT64 address,
+    XMEM_COMPAT_REGION_METADATA* outMetadata);
+
+#ifdef __cplusplus
+static_assert(sizeof(XMEM_COMPAT_REGION_METADATA) == 48u,
+              "XMEM_COMPAT_REGION_METADATA must remain a packed 48-byte C-ABI struct");
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+_Static_assert(sizeof(XMEM_COMPAT_REGION_METADATA) == 48u,
+               "XMEM_COMPAT_REGION_METADATA must remain a packed 48-byte C-ABI struct");
+#endif

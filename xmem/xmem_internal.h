@@ -20,6 +20,7 @@
 #include "../debug_trace.h"
 #include "../page_audit_ring.h"
 #include "xmem_write_watch.h"
+#include "xmem_region_metadata.h"
 #include "xmem_defer_unmap.h"
 
 #include <algorithm>
@@ -53,7 +54,7 @@ inline constexpr UINT64 kXMemXsxGameLimitMiB = 13824ull;
 inline constexpr UINT64 kXMemXsxGpuOptLimitMiB = 10240ull;
 inline constexpr UINT64 kXMemMinGpuOptBudgetMiB = 3584ull;
 inline constexpr SIZE_T kMinAllocAlignment = 64u;
-inline constexpr SIZE_T kMaxAllocAlignment = kPage4MiB;
+inline constexpr SIZE_T kMaxAllocAlignment = kPage2MiB;
 inline constexpr SIZE_T kMaxCoalescedViewBytes = 64u * 1024u * 1024u;
 inline constexpr SIZE_T kDemandCommitSectionThresholdBytes = 256u * 1024u * 1024u;
 inline constexpr SIZE_T kDemandCommitBulkMapThresholdBytes = 128u * 1024u * 1024u;
@@ -88,6 +89,12 @@ inline constexpr DWORD kXboxXMemStdBwReq = 0x00000080u;
 inline constexpr DWORD kXboxXMemStdBwPref = 0x00000180u;
 inline constexpr DWORD kXboxXMemGpuOptBwReq = 0x00000280u;
 inline constexpr DWORD kXboxXMemGpuOptBwPref = 0x00000380u;
+inline constexpr DWORD kXboxXMemBandwidthMask = 0x00000380u;
+
+constexpr bool IsGpuOptimalBandwidthFlags(ULONGLONG flags) noexcept {
+    const ULONGLONG bw = flags & static_cast<ULONGLONG>(kXboxXMemBandwidthMask);
+    return bw == kXboxXMemGpuOptBwReq || bw == kXboxXMemGpuOptBwPref;
+}
 
 inline constexpr DWORD kXboxPageGraphicsNoAccess = PAGE_GRAPHICS_NOACCESS;                 // 0x00000800
 inline constexpr DWORD kXboxPageGraphicsReadOnly = PAGE_GRAPHICS_READONLY;                 // 0x00001000 (PAGE_GPU_READONLY)
@@ -226,46 +233,109 @@ constexpr bool IsCpuReadableProtect(DWORD win32Protect) noexcept {
            base == PAGE_EXECUTE_WRITECOPY;
 }
 
+// Official GDKX 261000 XALLOC_PAGESIZE_* constants (xbox/include/xmem.h).
+inline constexpr uint32_t kXAllocPageSize4Kb = 0u;
+inline constexpr uint32_t kXAllocPageSize64Kb = 1u;
+inline constexpr uint32_t kXAllocPageSize2Mb = 2u;
+
+// Official GDKX 261000 XALLOC_MEMTYPE_* constants (xbox/include/xmem.h).
+inline constexpr uint32_t kXAllocMemTypeHeapCacheable = 0x0u;
+inline constexpr uint32_t kXAllocMemTypeGraphicsWriteCombine = 0x1u;
+inline constexpr uint32_t kXAllocMemTypeGraphicsWriteCombineGpuReadOnly = 0x2u;
+inline constexpr uint32_t kXAllocMemTypeGraphicsCacheable = 0x3u;
+inline constexpr uint32_t kXAllocMemTypeGraphicsCacheableNonCoherentGpuReadOnly = 0x4u;
+inline constexpr uint32_t kXAllocMemTypeGraphicsCommandBufferWriteCombine = 0x5u;
+inline constexpr uint32_t kXAllocMemTypeGraphicsCommandBufferCacheable = 0x6u;
+inline constexpr uint32_t kXAllocMemTypePhysicalCacheable = 0x7u;
+inline constexpr uint32_t kXAllocMemTypePhysicalWriteCombine = 0x8u;
+inline constexpr uint32_t kXAllocMemTypePhysicalUncached = 0x9u;
+inline constexpr uint32_t kXAllocMemTypeGraphicsGpuUncached = 0xAu;
+inline constexpr uint32_t kXAllocMemTypeGraphicsShaderCacheableNonCoherent = 0xBu;
+inline constexpr uint32_t kXAllocMemTypeGraphicsExecutableWriteCombine = 0xCu;
+
+// Official GDKX 261000 XALLOC_ALIGNMENT_* bit-encoded log2 values (xbox/include/xmem.h).
+inline constexpr uint32_t kXAllocAlignmentAny = 0x0u;
+inline constexpr uint32_t kXAllocAlignment4 = 0x2u;
+inline constexpr uint32_t kXAllocAlignment8 = 0x3u;
+inline constexpr uint32_t kXAllocAlignment16 = 0x4u;
+inline constexpr uint32_t kXAllocAlignment32 = 0x5u;
+inline constexpr uint32_t kXAllocAlignment64 = 0x6u;
+inline constexpr uint32_t kXAllocAlignment128 = 0x7u;
+inline constexpr uint32_t kXAllocAlignment256 = 0x8u;
+inline constexpr uint32_t kXAllocAlignment512 = 0x9u;
+inline constexpr uint32_t kXAllocAlignment1K = 0xAu;
+inline constexpr uint32_t kXAllocAlignment2K = 0xBu;
+inline constexpr uint32_t kXAllocAlignment4K = 0xCu;
+inline constexpr uint32_t kXAllocAlignment8K = 0xDu;
+inline constexpr uint32_t kXAllocAlignment16K = 0xEu;
+inline constexpr uint32_t kXAllocAlignment32K = 0xFu;
+inline constexpr uint32_t kXAllocAlignment64K = 0x10u;
+inline constexpr uint32_t kXAllocAlignment128K = 0x11u;
+inline constexpr uint32_t kXAllocAlignment256K = 0x12u;
+inline constexpr uint32_t kXAllocAlignment512K = 0x13u;
+
+// Official GDKX 261000 XALLOC_ATTRIBUTES layout (xbox/include/xmem.h):
+//   bits [13:0]  ObjectType          (14 bits)
+//   bits [15:14] PageSize            (2 bits: 0=4KB, 1=64KB, 2=2MB)
+//   bits [23:16] AllocatorId         (8 bits)
+//   bits [28:24] Alignment           (5 bits: 0=any, N>=2 -> 1<<N bytes, up to 0x13=512KB)
+//   bits [32:29] MemoryType          (4 bits: XALLOC_MEMTYPE_*, 0=HEAP_CACHEABLE)
+//   bit  [33]    Address32BitMapping (1 bit)
+//   bits [63:34] reserved            (30 bits)
+constexpr bool IsGraphicsAllocMemType(uint32_t memType) noexcept {
+    switch (memType) {
+    case kXAllocMemTypeGraphicsWriteCombine:
+    case kXAllocMemTypeGraphicsWriteCombineGpuReadOnly:
+    case kXAllocMemTypeGraphicsCacheable:
+    case kXAllocMemTypeGraphicsCacheableNonCoherentGpuReadOnly:
+    case kXAllocMemTypeGraphicsCommandBufferWriteCombine:
+    case kXAllocMemTypeGraphicsCommandBufferCacheable:
+    case kXAllocMemTypeGraphicsGpuUncached:
+    case kXAllocMemTypeGraphicsShaderCacheableNonCoherent:
+    case kXAllocMemTypeGraphicsExecutableWriteCombine:
+        return true;
+    default:
+        // XALLOC_MEMTYPE_HEAP_CACHEABLE (0x0), XALLOC_MEMTYPE_PHYSICAL_* (0x7..0x9),
+        // and reserved values (0xD..0xF) are CPU-domain memory types.
+        return false;
+    }
+}
+
 struct DecodedAllocAttributes {
     uint32_t objectType = 0;
-    bool heapTracksAttributes = false;
     uint32_t pageSizeCode = 0;
     uint32_t allocatorId = 0;
     uint32_t alignCode = 0;
-    uint32_t memProtectCode = 0;
-    bool zeroInit = false;
     uint32_t memType = 0;
+    bool address32BitMapping = false;
     SIZE_T alignment = kMinAllocAlignment;
     bool isPhysical = false;
+    bool isGraphics = false;
 };
 
 constexpr DecodedAllocAttributes DecodeAllocAttributes(ULONGLONG raw) noexcept {
     DecodedAllocAttributes d{};
-    d.objectType = static_cast<uint32_t>(raw & 0x1FFFULL);
-    d.heapTracksAttributes = ((raw >> 13u) & 0x1ULL) != 0u;
+    d.objectType = static_cast<uint32_t>(raw & 0x3FFFULL);
     d.pageSizeCode = static_cast<uint32_t>((raw >> 14u) & 0x3ULL);
     d.allocatorId = static_cast<uint32_t>((raw >> 16u) & 0xFFULL);
-    d.alignCode = static_cast<uint32_t>((raw >> 24u) & 0xFULL);
-    d.memProtectCode = static_cast<uint32_t>((raw >> 28u) & 0x3ULL);
-    d.zeroInit = ((raw >> 30u) & 0x1ULL) != 0u;
-    d.memType = static_cast<uint32_t>((raw >> 31u) & 0xFULL);
-    d.isPhysical = (d.memType != 0u);
+    d.alignCode = static_cast<uint32_t>((raw >> 24u) & 0x1FULL);
+    d.memType = static_cast<uint32_t>((raw >> 29u) & 0xFULL);
+    d.address32BitMapping = ((raw >> 33u) & 0x1ULL) != 0u;
+    d.isPhysical = (d.memType != kXAllocMemTypeHeapCacheable);
+    d.isGraphics = IsGraphicsAllocMemType(d.memType);
 
     SIZE_T alignment = kMinAllocAlignment;
     if (d.alignCode > 0u) {
-        const SIZE_T decoded = SIZE_T{2} << d.alignCode;
+        const SIZE_T decoded = SIZE_T{1} << d.alignCode;
         alignment = std::clamp<SIZE_T>(decoded, kMinAllocAlignment, kMaxAllocAlignment);
     }
 
     switch (d.pageSizeCode) {
-    case 1u:
+    case kXAllocPageSize64Kb:
         alignment = (std::max)(alignment, kPage64KiB);
         break;
-    case 2u:
+    case kXAllocPageSize2Mb:
         alignment = (std::max)(alignment, kPage2MiB);
-        break;
-    case 3u:
-        alignment = (std::max)(alignment, kPage4MiB);
         break;
     default:
         break;
@@ -278,6 +348,89 @@ constexpr DecodedAllocAttributes DecodeAllocAttributes(ULONGLONG raw) noexcept {
     d.alignment = std::clamp<SIZE_T>(alignment, kMinAllocAlignment, kMaxAllocAlignment);
     return d;
 }
+
+constexpr ULONGLONG DeriveXMemFlagsForAlloc(const DecodedAllocAttributes& attrs) noexcept {
+    ULONGLONG flags = attrs.address32BitMapping
+        ? static_cast<ULONGLONG>(kXboxXMemGraphics32Bit)
+        : static_cast<ULONGLONG>(attrs.isGraphics ? kXboxXMemGraphics : kXboxXMemCpu);
+    // Only an explicit XALLOC_PAGESIZE_2MB request implies XMEM_2MB_ALIGN;
+    // out-of-range alignCode (0x15..0x1F) clamped to 2 MiB must not fabricate it.
+    if (attrs.pageSizeCode == kXAllocPageSize2Mb) {
+        flags |= static_cast<ULONGLONG>(kXboxXMem2MbAlign);
+    }
+    return flags;
+}
+
+constexpr DWORD DeriveOriginalProtectForAlloc(uint32_t memType) noexcept {
+    switch (memType) {
+    case kXAllocMemTypeHeapCacheable:
+        return PAGE_READWRITE;
+    case kXAllocMemTypeGraphicsWriteCombine:
+        return PAGE_READWRITE | PAGE_WRITECOMBINE | kXboxPageGraphicsReadWrite;
+    case kXAllocMemTypeGraphicsWriteCombineGpuReadOnly:
+        return PAGE_READWRITE | PAGE_WRITECOMBINE | kXboxPageGraphicsReadOnly;
+    case kXAllocMemTypeGraphicsCacheable:
+        return PAGE_READWRITE | kXboxPageGraphicsReadWrite | kXboxPageGraphicsCoherent;
+    case kXAllocMemTypeGraphicsCacheableNonCoherentGpuReadOnly:
+        return PAGE_READWRITE | kXboxPageGraphicsReadOnly;
+    case kXAllocMemTypeGraphicsCommandBufferWriteCombine:
+        return PAGE_READWRITE | PAGE_WRITECOMBINE | kXboxPageGraphicsExecuteRead;
+    case kXAllocMemTypeGraphicsCommandBufferCacheable:
+        return PAGE_READWRITE | kXboxPageGraphicsExecuteRead | kXboxPageGraphicsCoherent;
+    case kXAllocMemTypePhysicalCacheable:
+        return PAGE_READWRITE;
+    case kXAllocMemTypePhysicalWriteCombine:
+        return PAGE_READWRITE | PAGE_WRITECOMBINE;
+    case kXAllocMemTypePhysicalUncached:
+        return PAGE_READWRITE | PAGE_NOCACHE;
+    case kXAllocMemTypeGraphicsGpuUncached:
+        return PAGE_READWRITE | kXboxPageGraphicsReadWrite | kXboxPageGraphicsNoCache;
+    case kXAllocMemTypeGraphicsShaderCacheableNonCoherent:
+        return PAGE_READWRITE | kXboxPageGraphicsReadWrite;
+    case kXAllocMemTypeGraphicsExecutableWriteCombine:
+        return PAGE_READWRITE | PAGE_WRITECOMBINE | kXboxPageGraphicsExecuteRead;
+    default:
+        return PAGE_READWRITE;
+    }
+}
+
+// Compile-time verification against GDKX 261000 XALLOC_ATTRIBUTES bit positions.
+static_assert(DecodeAllocAttributes(0x3FFFULL).objectType == 0x3FFFu &&
+              DecodeAllocAttributes(0x3FFFULL).pageSizeCode == 0u);
+static_assert(DecodeAllocAttributes(ULONGLONG{kXAllocPageSize64Kb} << 14u).alignment == kPage64KiB);
+static_assert(DecodeAllocAttributes(ULONGLONG{kXAllocPageSize2Mb} << 14u).alignment == kPage2MiB);
+static_assert(DecodeAllocAttributes(ULONGLONG{0xABu} << 16u).allocatorId == 0xABu);
+static_assert(DecodeAllocAttributes(ULONGLONG{kXAllocAlignment4K} << 24u).alignment == kPage4KiB);
+static_assert(DecodeAllocAttributes(ULONGLONG{kXAllocAlignment64K} << 24u).alignment == kPage64KiB);
+static_assert(DecodeAllocAttributes(ULONGLONG{kXAllocAlignment512K} << 24u).alignment == (512u * 1024u));
+static_assert(DecodeAllocAttributes(ULONGLONG{kXAllocMemTypeGraphicsWriteCombineGpuReadOnly} << 29u).memType ==
+              kXAllocMemTypeGraphicsWriteCombineGpuReadOnly);
+static_assert(DecodeAllocAttributes(ULONGLONG{kXAllocMemTypeGraphicsExecutableWriteCombine} << 29u).memType ==
+              kXAllocMemTypeGraphicsExecutableWriteCombine);
+static_assert(DecodeAllocAttributes(1ULL << 33u).address32BitMapping &&
+              DecodeAllocAttributes(1ULL << 33u).memType == kXAllocMemTypeHeapCacheable);
+static_assert(!DecodeAllocAttributes(ULONGLONG{kXAllocMemTypePhysicalCacheable} << 29u).isGraphics &&
+              DeriveXMemFlagsForAlloc(DecodeAllocAttributes(ULONGLONG{kXAllocMemTypePhysicalCacheable} << 29u)) == kXboxXMemCpu);
+static_assert(!DecodeAllocAttributes(ULONGLONG{kXAllocMemTypePhysicalWriteCombine} << 29u).isGraphics &&
+              DeriveXMemFlagsForAlloc(DecodeAllocAttributes(ULONGLONG{kXAllocMemTypePhysicalWriteCombine} << 29u)) == kXboxXMemCpu);
+static_assert(!DecodeAllocAttributes(ULONGLONG{kXAllocMemTypePhysicalUncached} << 29u).isGraphics &&
+              DeriveXMemFlagsForAlloc(DecodeAllocAttributes(ULONGLONG{kXAllocMemTypePhysicalUncached} << 29u)) == kXboxXMemCpu);
+static_assert(!DecodeAllocAttributes(ULONGLONG{0xDu} << 29u).isGraphics &&
+              DeriveXMemFlagsForAlloc(DecodeAllocAttributes(ULONGLONG{0xDu} << 29u)) == kXboxXMemCpu);
+static_assert(!DecodeAllocAttributes(ULONGLONG{0xFu} << 29u).isGraphics &&
+              DeriveXMemFlagsForAlloc(DecodeAllocAttributes(ULONGLONG{0xFu} << 29u)) == kXboxXMemCpu);
+static_assert(DecodeAllocAttributes(ULONGLONG{0x15u} << 24u).alignment == kPage2MiB &&
+              (DeriveXMemFlagsForAlloc(DecodeAllocAttributes(ULONGLONG{0x15u} << 24u)) & kXboxXMem2MbAlign) == 0u);
+static_assert(DecodeAllocAttributes(ULONGLONG{0x1Fu} << 24u).alignment == kPage2MiB &&
+              (DeriveXMemFlagsForAlloc(DecodeAllocAttributes(ULONGLONG{0x1Fu} << 24u)) & kXboxXMem2MbAlign) == 0u);
+static_assert((DeriveXMemFlagsForAlloc(DecodeAllocAttributes(ULONGLONG{kXAllocPageSize2Mb} << 14u)) & kXboxXMem2MbAlign) != 0u);
+static_assert(!IsGpuOptimalBandwidthFlags(kXboxXMemStdBwReq) &&
+              !IsGpuOptimalBandwidthFlags(kXboxXMemStdBwPref) &&
+              IsGpuOptimalBandwidthFlags(kXboxXMemGpuOptBwReq) &&
+              IsGpuOptimalBandwidthFlags(kXboxXMemGpuOptBwPref));
+static_assert(DeriveOriginalProtectForAlloc(kXAllocMemTypeGraphicsWriteCombineGpuReadOnly) ==
+              (PAGE_READWRITE | PAGE_WRITECOMBINE | kXboxPageGraphicsReadOnly));
+static_assert(DeriveOriginalProtectForAlloc(kXAllocMemTypePhysicalUncached) == (PAGE_READWRITE | PAGE_NOCACHE));
 
 enum class AllocBackend : uint8_t {
     AlignedHeap = 0,
@@ -471,6 +624,8 @@ struct VirtualRegionRecord {
     bool isPlaceholder = false;
     bool hasWriteWatch = false;
     ULONGLONG xmemFlags = 0;
+    bool fromXMemAlloc = false;
+    uint8_t allocMemoryType = XMEM_COMPAT_MEMORY_TYPE_NONE;
 };
 
 struct WriteWatchRegion {
@@ -842,6 +997,28 @@ PVOID AllocVirtualInXboxRange(const KernelMemoryApi& api, SIZE_T size, ULONG all
 uintptr_t XboxAddressCeiling(ULONGLONG xmemFlags) noexcept;
 SIZE_T ResolvePhysicalPageSize(DWORD flFlags) noexcept;
 DWORD SanitizeWin32Protect(DWORD flProtect, bool allowGuard, bool defaultReadWriteIfZero) noexcept;
+
+inline bool IsPrivateVirtualRecordLive(
+    uintptr_t expectedBase,
+    DWORD expectedOrigProtect,
+    bool isFromXMemAlloc,
+    const MEMORY_BASIC_INFORMATION& mbi) noexcept {
+    if (mbi.State == MEM_FREE ||
+        reinterpret_cast<uintptr_t>(mbi.AllocationBase) != expectedBase ||
+        mbi.Type != MEM_PRIVATE) {
+        return false;
+    }
+    const DWORD origBaseProt = isFromXMemAlloc
+        ? PAGE_READWRITE
+        : (SanitizeWin32Protect(expectedOrigProtect, false, false) & 0xFFu);
+    if (mbi.State == MEM_RESERVE &&
+        mbi.AllocationProtect == PAGE_NOACCESS &&
+        origBaseProt != PAGE_NOACCESS) {
+        return false;
+    }
+    return true;
+}
+
 DWORD FileMapAccessFromProtect(DWORD win32Protect) noexcept;
 
 void InstallTransientSplitVeh() noexcept;

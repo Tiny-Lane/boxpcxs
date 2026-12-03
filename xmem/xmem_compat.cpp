@@ -1748,4 +1748,266 @@ BOOL WINAPI XMemCompatResetWriteWatch(
     return FALSE;
 }
 
+BOOL WINAPI XMemCompatQueryRegionMetadata(
+    UINT64 address,
+    XMEM_COMPAT_REGION_METADATA* outMetadata) {
+    if (!outMetadata ||
+        (outMetadata->structSize != 0u &&
+         outMetadata->structSize < sizeof(XMEM_COMPAT_REGION_METADATA))) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    const auto resetOut = [&]() noexcept {
+        std::memset(outMetadata, 0, sizeof(*outMetadata));
+        outMetadata->structSize = static_cast<UINT32>(sizeof(*outMetadata));
+        outMetadata->mappingCategory = XMEM_COMPAT_MAPPING_UNKNOWN;
+        outMetadata->memoryType = XMEM_COMPAT_MEMORY_TYPE_NONE;
+    };
+    resetOut();
+    if (address == 0ull) {
+        return FALSE;
+    }
+
+    const uintptr_t va = static_cast<uintptr_t>(address);
+    auto& state = State();
+
+    enum class LiveCheckKind : uint8_t {
+        None = 0,
+        PrivateVirtual = 1,
+        PlaceholderRange = 2,
+    };
+
+    bool matched = false;
+    LiveCheckKind liveCheck = LiveCheckKind::None;
+    uintptr_t expectedBase = 0u;
+    SIZE_T expectedSize = 0u;
+    DWORD expectedOrigProtect = 0u;
+    bool isFromXMemAlloc = false;
+    bool vaHasOwnPendingUnmap = false;
+    {
+        SrwSharedLock guard(state.mappingLock);
+
+        const VirtualRegionRecord* vrec = nullptr;
+        if (!state.virtualRegions.empty()) {
+            auto it = state.virtualRegions.upper_bound(va);
+            if (it != state.virtualRegions.begin()) {
+                --it;
+                if (va >= it->first && va - it->first < it->second.regionSize) {
+                    vrec = &it->second;
+                }
+            }
+        }
+
+        const PlaceholderRegion* ph = nullptr;
+        if (!state.placeholderRegions.empty()) {
+            auto it = state.placeholderRegions.upper_bound(va);
+            if (it != state.placeholderRegions.begin()) {
+                --it;
+                if (va >= it->first && va - it->first < it->second.totalSize) {
+                    ph = &it->second;
+                }
+            }
+        }
+
+        const auto mapIt = FindMappingContainingLocked(state, va);
+        const ActiveMappingRecord* directMap =
+            (mapIt != state.activeMappings.end()) ? &mapIt->second : nullptr;
+
+        if (vrec && vrec->fromXMemAlloc) {
+            matched = true;
+            liveCheck = LiveCheckKind::PrivateVirtual;
+            expectedBase = vrec->baseAddr;
+            expectedSize = vrec->regionSize;
+            expectedOrigProtect = vrec->originalProtect;
+            isFromXMemAlloc = true;
+            outMetadata->mappingCategory = XMEM_COMPAT_MAPPING_XMEM_ALLOC_VIRTUAL;
+            outMetadata->memoryType = vrec->allocMemoryType;
+            outMetadata->originalProtect = vrec->originalProtect;
+            outMetadata->originalAllocType = vrec->originalAllocType;
+            outMetadata->xmemFlags = vrec->xmemFlags;
+            outMetadata->regionBase = static_cast<UINT64>(vrec->baseAddr);
+            outMetadata->regionSize = static_cast<UINT64>(vrec->regionSize);
+            if (vrec->hasWriteWatch) {
+                outMetadata->flags |= XMEM_COMPAT_REGION_FLAG_HAS_WRITE_WATCH;
+            }
+        } else if (vrec && !vrec->isPlaceholder && !ph && !directMap) {
+            matched = true;
+            liveCheck = LiveCheckKind::PrivateVirtual;
+            expectedBase = vrec->baseAddr;
+            expectedSize = vrec->regionSize;
+            expectedOrigProtect = vrec->originalProtect;
+            outMetadata->mappingCategory = XMEM_COMPAT_MAPPING_PRIVATE_VIRTUAL;
+            outMetadata->originalProtect = vrec->originalProtect;
+            outMetadata->originalAllocType = vrec->originalAllocType;
+            outMetadata->xmemFlags = vrec->xmemFlags;
+            outMetadata->regionBase = static_cast<UINT64>(vrec->baseAddr);
+            outMetadata->regionSize = static_cast<UINT64>(vrec->regionSize);
+            if (vrec->hasWriteWatch) {
+                outMetadata->flags |= XMEM_COMPAT_REGION_FLAG_HAS_WRITE_WATCH;
+            }
+        } else if (vrec || ph || directMap) {
+            matched = true;
+            if (vrec) {
+                outMetadata->originalProtect = vrec->originalProtect;
+                outMetadata->originalAllocType = vrec->originalAllocType;
+                outMetadata->xmemFlags = vrec->xmemFlags;
+                outMetadata->regionBase = static_cast<UINT64>(vrec->baseAddr);
+                outMetadata->regionSize = static_cast<UINT64>(vrec->regionSize);
+                if (vrec->hasWriteWatch) {
+                    outMetadata->flags |= XMEM_COMPAT_REGION_FLAG_HAS_WRITE_WATCH;
+                }
+            } else if (ph) {
+                outMetadata->regionBase = static_cast<UINT64>(ph->baseAddr);
+                outMetadata->regionSize = static_cast<UINT64>(ph->totalSize);
+            } else if (directMap) {
+                outMetadata->originalProtect = directMap->viewProtect;
+                outMetadata->regionBase = static_cast<UINT64>(directMap->viewAddr);
+                outMetadata->regionSize = static_cast<UINT64>(directMap->viewSize);
+            }
+
+            const uintptr_t endVa = (va < (std::numeric_limits<uintptr_t>::max)()) ? (va + 1u) : va;
+            if (endVa > va && state.deferredUnmap.HasOverlappingPending(va, endVa)) {
+                vaHasOwnPendingUnmap = true;
+                outMetadata->flags |= XMEM_COMPAT_REGION_FLAG_PENDING_UNMAP;
+            }
+
+            if (directMap) {
+                outMetadata->physicalFlags = directMap->originalFlags;
+                if (directMap->section && directMap->section->demandCommit) {
+                    outMetadata->flags |= XMEM_COMPAT_REGION_FLAG_DEMAND_COMMIT;
+                    const UINT64 secOff = directMap->sectionOffset +
+                        static_cast<UINT64>(va - directMap->viewAddr);
+                    if (directMap->section->AreSectionPagesCommitted(secOff, 1u)) {
+                        outMetadata->flags |= XMEM_COMPAT_REGION_FLAG_COMMITTED;
+                    }
+                } else {
+                    outMetadata->flags |= XMEM_COMPAT_REGION_FLAG_COMMITTED;
+                }
+                outMetadata->mappingCategory = static_cast<UINT8>(ph
+                    ? XMEM_COMPAT_MAPPING_MANAGED_POOL_DIRECT
+                    : XMEM_COMPAT_MAPPING_EXTERNAL_PLACEHOLDER_DIRECT);
+            } else if (ph) {
+                liveCheck = LiveCheckKind::PlaceholderRange;
+                expectedBase = ph->baseAddr;
+                expectedSize = ph->totalSize;
+                const UINT64 offset = static_cast<UINT64>(va - ph->baseAddr);
+                const ActiveMappingRecord* aliasMap = nullptr;
+                uintptr_t aliasPeerVa = 0u;
+                for (const auto& [peerBase, peer] : state.placeholderRegions) {
+                    if (peerBase == ph->baseAddr || peer.totalSize != ph->totalSize) {
+                        continue;
+                    }
+                    const uintptr_t peerVa = static_cast<uintptr_t>(peerBase + offset);
+                    const uintptr_t peerEndVa =
+                        (peerVa < (std::numeric_limits<uintptr_t>::max)()) ? (peerVa + 1u) : peerVa;
+                    if (peerEndVa > peerVa &&
+                        state.deferredUnmap.HasOverlappingPending(peerVa, peerEndVa)) {
+                        outMetadata->flags |= XMEM_COMPAT_REGION_FLAG_PENDING_UNMAP;
+                    }
+                    if (!aliasMap) {
+                        const auto peerIt = FindMappingContainingLocked(state, peerVa);
+                        if (peerIt != state.activeMappings.end()) {
+                            aliasMap = &peerIt->second;
+                            aliasPeerVa = peerVa;
+                        }
+                    }
+                }
+                if (aliasMap) {
+                    outMetadata->mappingCategory = XMEM_COMPAT_MAPPING_MANAGED_POOL_ALIAS;
+                    outMetadata->physicalFlags = aliasMap->originalFlags;
+                    if (aliasMap->section && aliasMap->section->demandCommit) {
+                        outMetadata->flags |= XMEM_COMPAT_REGION_FLAG_DEMAND_COMMIT;
+                        const UINT64 secOff = aliasMap->sectionOffset +
+                            static_cast<UINT64>(aliasPeerVa - aliasMap->viewAddr);
+                        if (aliasMap->section->AreSectionPagesCommitted(secOff, 1u)) {
+                            outMetadata->flags |= XMEM_COMPAT_REGION_FLAG_COMMITTED;
+                        }
+                    } else {
+                        outMetadata->flags |= XMEM_COMPAT_REGION_FLAG_COMMITTED;
+                    }
+                } else {
+                    outMetadata->mappingCategory = XMEM_COMPAT_MAPPING_PLACEHOLDER_UNMAPPED;
+                }
+            } else {
+                liveCheck = LiveCheckKind::PlaceholderRange;
+                expectedBase = vrec->baseAddr;
+                expectedSize = vrec->regionSize;
+                outMetadata->mappingCategory = XMEM_COMPAT_MAPPING_PLACEHOLDER_UNMAPPED;
+            }
+        }
+    }
+
+    if (matched && liveCheck == LiveCheckKind::PrivateVirtual) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(va), &mbi, sizeof(mbi)) == 0 ||
+            !IsPrivateVirtualRecordLive(expectedBase, expectedOrigProtect, isFromXMemAlloc, mbi)) {
+            resetOut();
+            return FALSE;
+        }
+        if (mbi.State == MEM_COMMIT) {
+            outMetadata->flags |= XMEM_COMPAT_REGION_FLAG_COMMITTED;
+        } else {
+            outMetadata->mappingCategory = XMEM_COMPAT_MAPPING_PRIVATE_RESERVED;
+        }
+    } else if (matched && liveCheck == LiveCheckKind::PlaceholderRange) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(va), &mbi, sizeof(mbi)) == 0 ||
+            mbi.State == MEM_FREE) {
+            resetOut();
+            return FALSE;
+        }
+        // When va itself has an in-flight deferred UnmapViewOfFile2, its OS state may still
+        // briefly observe MEM_MAPPED until the worker completes. Otherwise the placeholder VA
+        // must remain a MEM_RESERVE MEM_PRIVATE reservation inside expectedBase..expectedEnd.
+        if (!vaHasOwnPendingUnmap) {
+            const uintptr_t allocBase = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+            if (mbi.State != MEM_RESERVE ||
+                mbi.Type != MEM_PRIVATE ||
+                allocBase < expectedBase ||
+                allocBase - expectedBase >= expectedSize) {
+                resetOut();
+                return FALSE;
+            }
+        }
+    }
+
+    if (!matched) {
+        void* const ptr = reinterpret_cast<void*>(va);
+        auto& shard = state.heapShards[XMemState::HeapShardIndex(ptr)];
+        SrwSharedLock shardGuard(shard.lock);
+        const auto it = shard.allocs.find(ptr);
+        if (it != shard.allocs.end()) {
+            const HeapAllocRecord& rec = it->second;
+            const DecodedAllocAttributes attrs = DecodeAllocAttributes(rec.attributes);
+            matched = true;
+            outMetadata->mappingCategory = static_cast<UINT8>((rec.backend == AllocBackend::VirtualAllocPage)
+                ? XMEM_COMPAT_MAPPING_XMEM_ALLOC_VIRTUAL
+                : XMEM_COMPAT_MAPPING_XMEM_ALLOC_HEAP);
+            outMetadata->memoryType = static_cast<UINT8>(attrs.memType);
+            outMetadata->originalProtect = DeriveOriginalProtectForAlloc(attrs.memType);
+            outMetadata->xmemFlags = DeriveXMemFlagsForAlloc(attrs);
+            outMetadata->regionBase = reinterpret_cast<UINT64>(rec.rawBase);
+            outMetadata->regionSize = static_cast<UINT64>(rec.trackedBytes);
+            outMetadata->flags |= XMEM_COMPAT_REGION_FLAG_COMMITTED;
+            if (rec.hasWriteWatch) {
+                outMetadata->flags |= XMEM_COMPAT_REGION_FLAG_HAS_WRITE_WATCH;
+            }
+        }
+    }
+
+    if (!matched) {
+        return FALSE;
+    }
+
+    if ((outMetadata->xmemFlags & kXboxXMemGraphics32Bit) == kXboxXMemGraphics32Bit) {
+        outMetadata->flags |= XMEM_COMPAT_REGION_FLAG_ADDRESS_32BIT;
+    }
+    if (IsGpuOptimalBandwidthFlags(outMetadata->xmemFlags) ||
+        IsGpuOptimalBandwidthFlags(outMetadata->physicalFlags)) {
+        outMetadata->flags |= XMEM_COMPAT_REGION_FLAG_GPU_OPTIMAL;
+    }
+    return TRUE;
+}
+
 } // extern "C"

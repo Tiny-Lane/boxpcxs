@@ -9,7 +9,7 @@ namespace {
 // Count actual committed subregions of a reservation. Repeated MEM_COMMIT is
 // idempotent, and callers may also decommit through native VirtualFree.
 SIZE_T QueryCommittedBytes(const VirtualRegionRecord& region) noexcept {
-    if (region.isPlaceholder || region.regionSize == 0u ||
+    if (region.isPlaceholder || region.fromXMemAlloc || region.regionSize == 0u ||
         region.baseAddr > (std::numeric_limits<uintptr_t>::max)() - region.regionSize) {
         return 0u;
     }
@@ -44,8 +44,12 @@ void ReconcileVirtualRegionsLocked(XMemState& state) noexcept {
     bool erasedAny = false;
     for (auto it = state.virtualRegions.begin(); it != state.virtualRegions.end();) {
         MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<LPCVOID>(it->first), &mbi, sizeof(mbi)) == 0 ||
-            mbi.State == MEM_FREE) {
+        const bool queried = VirtualQuery(reinterpret_cast<LPCVOID>(it->first), &mbi, sizeof(mbi)) != 0;
+        const bool stale = !queried || mbi.State == MEM_FREE ||
+            (!it->second.isPlaceholder &&
+             !IsPrivateVirtualRecordLive(
+                 it->first, it->second.originalProtect, it->second.fromXMemAlloc, mbi));
+        if (stale) {
             erasedAny = true;
             if (it->second.isPlaceholder) {
                 const auto phIt = state.placeholderRegions.find(it->first);
@@ -63,7 +67,7 @@ void ReconcileVirtualRegionsLocked(XMemState& state) noexcept {
             }
             it = state.virtualRegions.erase(it);
         } else {
-            if (!it->second.isPlaceholder) {
+            if (!it->second.isPlaceholder && !it->second.fromXMemAlloc) {
                 it->second.committedBytes = QueryCommittedBytes(it->second);
             }
             recomputedCommitted += it->second.committedBytes;
@@ -229,7 +233,9 @@ PVOID VirtualAllocImpl(
             SetLastError(ERROR_NOT_SUPPORTED);
             return nullptr;
         }
-        const DWORD protect = reservePlaceholder ? PAGE_NOACCESS : SanitizeWin32Protect(flProtect, true, false);
+        const DWORD protect = reservePlaceholder
+            ? PAGE_NOACCESS
+            : SanitizeWin32Protect(flProtect, (flAllocationType & MEM_COMMIT) != 0u, false);
         void* reserved = nullptr;
         bool replacedWithWriteWatch = false;
         if (reservePlaceholder && lpAddress == nullptr) {
@@ -275,12 +281,30 @@ PVOID VirtualAllocImpl(
             SrwUniqueLock guard(state.mappingLock);
             EraseOverlappingRegionsLocked(state, reinterpret_cast<uintptr_t>(reserved), dwSize);
         } else if (reserved) {
-            const SIZE_T watchSize = AlignUp(dwSize, kPage4KiB);
-            const SIZE_T trackedSize = (watchSize != 0u) ? watchSize : dwSize;
+            const uintptr_t resAddr = reinterpret_cast<uintptr_t>(reserved);
+            const SIZE_T alignedSize = AlignUp(dwSize, kPage4KiB);
+            const SIZE_T trackedSize = (alignedSize != 0u) ? alignedSize : dwSize;
+            const SIZE_T committed =
+                ((flAllocationType & MEM_COMMIT) != 0u) ? trackedSize : 0u;
+            auto& state = State();
+            SrwUniqueLock guard(state.mappingLock);
+            EraseOverlappingRegionsLocked(state, resAddr, trackedSize);
+            state.virtualRegions[resAddr] = VirtualRegionRecord{
+                resAddr,
+                trackedSize,
+                committed,
+                flAllocationType,
+                flProtect,
+                false,
+                replacedWithWriteWatch,
+                xmemFlags,
+            };
+            UpdateVirtualBoundsLocked(state);
             if (replacedWithWriteWatch) {
-                RegisterWriteWatchRegion(State(), reinterpret_cast<uintptr_t>(reserved), trackedSize, true);
-            } else {
-                UnregisterOverlappingWriteWatchRegions(State(), reinterpret_cast<uintptr_t>(reserved), trackedSize);
+                RegisterWriteWatchRegion(state, resAddr, trackedSize, true);
+            }
+            if (committed != 0u) {
+                state.AddVirtualBytes(committed);
             }
         }
         return reserved;
@@ -483,7 +507,7 @@ PVOID VirtualAllocImpl(
             if (it != state.virtualRegions.begin()) {
                 --it;
                 if (resAddr >= it->first && resAddr < it->first + it->second.regionSize) {
-                    if (!it->second.isPlaceholder) {
+                    if (!it->second.isPlaceholder && !it->second.fromXMemAlloc) {
                         const SIZE_T previous = it->second.committedBytes;
                         const SIZE_T current = QueryCommittedBytes(it->second);
                         it->second.committedBytes = current;
@@ -630,11 +654,16 @@ BOOL WINAPI XMemVirtualQuery(HANDLE process, PVOID address, XMemBasicInformation
         if (it != state.virtualRegions.begin()) {
             --it;
             if (va - it->first < it->second.regionSize) {
-                result.XMemFlags = it->second.xmemFlags;
-                result.AllocationProtect = it->second.originalProtect;
-                if (mbi.State == MEM_COMMIT) {
-                    result.Protect = (mbi.Protect & ~kXboxPageGraphicsMask) |
-                        (it->second.originalProtect & kXboxPageGraphicsMask);
+                const bool recordMatches = it->second.isPlaceholder ||
+                    IsPrivateVirtualRecordLive(
+                        it->first, it->second.originalProtect, it->second.fromXMemAlloc, mbi);
+                if (recordMatches) {
+                    result.XMemFlags = it->second.xmemFlags;
+                    result.AllocationProtect = it->second.originalProtect;
+                    if (mbi.State == MEM_COMMIT) {
+                        result.Protect = (mbi.Protect & ~kXboxPageGraphicsMask) |
+                            (it->second.originalProtect & kXboxPageGraphicsMask);
+                    }
                 }
             }
         }

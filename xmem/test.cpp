@@ -8,6 +8,7 @@
 #include <windows.h>
 #include "../cpu_isa_compat/cpu_isa_compat.h"
 #include "xmem_write_watch.h"
+#include "xmem_region_metadata.h"
 
 #include <array>
 #include <bit>
@@ -22,6 +23,7 @@ namespace {
 
 constexpr SIZE_T kPage4KiB = 4u * 1024u;
 constexpr SIZE_T kPage64KiB = 64u * 1024u;
+constexpr SIZE_T kPage512KiB = 512u * 1024u;
 constexpr SIZE_T kPage2MiB = 2u * 1024u * 1024u;
 constexpr SIZE_T kPage4MiB = 4u * 1024u * 1024u;
 
@@ -31,7 +33,44 @@ constexpr DWORD kXboxMem2MbPages = 0x20000000u;                     // GDKX MEM_
 constexpr DWORD kXboxMem64kPages = kXboxMem2MbPages | MEM_PHYSICAL; // GDKX MEM_64K_PAGES (0x20400000)
 constexpr DWORD kXboxMem4MbPages = MEM_4MB_PAGES;                   // Legacy ERA 4 MiB (0x80000000)
 constexpr DWORD kXboxPageGpuReadOnly = PAGE_GRAPHICS_READONLY;
+constexpr DWORD kXboxPageGpuReadWrite = PAGE_GRAPHICS_READWRITE;
+constexpr DWORD kXboxPageGpuExecuteRead = PAGE_GRAPHICS_EXECUTE_READ;
 constexpr DWORD kXboxPageGpuCoherent = PAGE_GRAPHICS_COHERENT;
+constexpr DWORD kXboxPageGpuNoCache = 0x40000u; // GDKX PAGE_GRAPHICS_NOCACHE
+
+constexpr ULONGLONG kXboxXMemCpu = 0x00000001ull;
+constexpr ULONGLONG kXboxXMemGraphics = 0x00000003ull;
+constexpr ULONGLONG kXboxXMemGraphics32Bit = 0x00000007ull;
+constexpr ULONGLONG kXboxXMem2MbAlign = 0x00000040ull;
+constexpr ULONGLONG kXboxXMemStdBwReq = 0x00000080ull;
+constexpr ULONGLONG kXboxXMemStdBwPref = 0x00000180ull;
+constexpr ULONGLONG kXboxXMemGpuOptBwReq = 0x00000280ull;
+constexpr ULONGLONG kXboxXMemGpuOptBwPref = 0x00000380ull;
+
+constexpr uint32_t kXAllocPageSize4Kb = 0u;
+constexpr uint32_t kXAllocPageSize64Kb = 1u;
+constexpr uint32_t kXAllocPageSize2Mb = 2u;
+
+constexpr uint32_t kXAllocMemTypeHeapCacheable = 0x0u;
+constexpr uint32_t kXAllocMemTypeGraphicsWriteCombine = 0x1u;
+constexpr uint32_t kXAllocMemTypeGraphicsWriteCombineGpuReadOnly = 0x2u;
+constexpr uint32_t kXAllocMemTypeGraphicsCacheable = 0x3u;
+constexpr uint32_t kXAllocMemTypeGraphicsCacheableNonCoherentGpuReadOnly = 0x4u;
+constexpr uint32_t kXAllocMemTypeGraphicsCommandBufferWriteCombine = 0x5u;
+constexpr uint32_t kXAllocMemTypeGraphicsCommandBufferCacheable = 0x6u;
+constexpr uint32_t kXAllocMemTypePhysicalCacheable = 0x7u;
+constexpr uint32_t kXAllocMemTypePhysicalWriteCombine = 0x8u;
+constexpr uint32_t kXAllocMemTypePhysicalUncached = 0x9u;
+constexpr uint32_t kXAllocMemTypeGraphicsGpuUncached = 0xAu;
+constexpr uint32_t kXAllocMemTypeGraphicsShaderCacheableNonCoherent = 0xBu;
+constexpr uint32_t kXAllocMemTypeGraphicsExecutableWriteCombine = 0xCu;
+
+constexpr uint32_t kXAllocAlignmentAny = 0x0u;
+constexpr uint32_t kXAllocAlignment4 = 0x2u;
+constexpr uint32_t kXAllocAlignment64 = 0x6u;
+constexpr uint32_t kXAllocAlignment4K = 0xCu;
+constexpr uint32_t kXAllocAlignment64K = 0x10u;
+constexpr uint32_t kXAllocAlignment512K = 0x13u;
 
 static_assert(kXboxMem2MbPages == 0x20000000u, "GDKX MEM_2MB_PAGES mismatch");
 static_assert(kXboxMem64kPages == 0x20400000u, "GDKX MEM_64K_PAGES mismatch");
@@ -90,17 +129,37 @@ struct ScarlettVmRange {
 };
 static_assert(sizeof(ScarlettVmRange) == 24u);
 
+// Official GDKX 261000 MAKE_XALLOC_ATTRIBUTES bit layout (xbox/include/xmem.h):
+//   ObjectType[13:0], PageSize[15:14], AllocatorId[23:16],
+//   Alignment[28:24], MemoryType[32:29], Address32BitMapping[33].
 constexpr ULONGLONG MakeXAllocAttributes(
-    uint32_t objectType, uint32_t pageSizeCode, uint32_t allocatorId,
-    uint32_t alignCode, uint32_t memProtect, bool zeroInit, uint32_t memType) noexcept {
-    return (static_cast<ULONGLONG>(objectType & 0x1FFFu) << 0u) |
+    uint32_t allocatorId,
+    uint32_t objectType,
+    uint32_t memType,
+    uint32_t pageSizeCode,
+    uint32_t alignCode,
+    bool address32BitMapping) noexcept {
+    return (static_cast<ULONGLONG>(objectType & 0x3FFFu) << 0u) |
            (static_cast<ULONGLONG>(pageSizeCode & 0x3u) << 14u) |
            (static_cast<ULONGLONG>(allocatorId & 0xFFu) << 16u) |
-           (static_cast<ULONGLONG>(alignCode & 0xFu) << 24u) |
-           (static_cast<ULONGLONG>(memProtect & 0x3u) << 28u) |
-           (static_cast<ULONGLONG>(zeroInit ? 1u : 0u) << 30u) |
-           (static_cast<ULONGLONG>(memType & 0xFu) << 31u);
+           (static_cast<ULONGLONG>(alignCode & 0x1Fu) << 24u) |
+           (static_cast<ULONGLONG>(memType & 0xFu) << 29u) |
+           (static_cast<ULONGLONG>(address32BitMapping ? 1u : 0u) << 33u);
 }
+
+static_assert(MakeXAllocAttributes(0u, 0x3FFFu, 0u, 0u, 0u, false) == 0x0000000000003FFFull,
+              "GDKX ObjectType occupies bits [13:0]");
+static_assert(MakeXAllocAttributes(0u, 0u, 0u, kXAllocPageSize2Mb, 0u, false) == (2ull << 14u),
+              "GDKX PageSize occupies bits [15:14]");
+static_assert(MakeXAllocAttributes(0x80u, 0u, 0u, 0u, 0u, false) == (0x80ull << 16u),
+              "GDKX AllocatorId occupies bits [23:16]");
+static_assert(MakeXAllocAttributes(0u, 0u, 0u, 0u, kXAllocAlignment64K, false) == (0x10ull << 24u),
+              "GDKX Alignment occupies 5 bits [28:24]");
+static_assert(MakeXAllocAttributes(0u, 0u, kXAllocMemTypeGraphicsWriteCombineGpuReadOnly, 0u, 0u, false) ==
+                  (0x2ull << 29u),
+              "GDKX MemoryType occupies 4 bits [32:29]");
+static_assert(MakeXAllocAttributes(0u, 0u, 0u, 0u, 0u, true) == (1ull << 33u),
+              "GDKX Address32BitMapping occupies bit [33]");
 
 struct XMemBasicInformation {
     PVOID BaseAddress, AllocationBase;
@@ -241,21 +300,17 @@ bool TestAllocStatsTransferAndVirtualAlloc(const XMemExports& api) {
 
     struct Case { SIZE_T size; ULONGLONG attrs; SIZE_T align; };
     const Case cases[] = {
-        {512u,    MakeXAllocAttributes(1, 0, 1, 0,  1, false, 0), 64u},
-        {8192u,   MakeXAllocAttributes(3, 0, 1, 11, 1, true,  0), 4096u},
-        {16384u,  MakeXAllocAttributes(4, 1, 1, 0,  1, true,  0), kPage64KiB},
-        {65536u,  MakeXAllocAttributes(5, 2, 1, 0,  1, true,  0), kPage2MiB},
-        {131072u, MakeXAllocAttributes(6, 3, 1, 0,  1, true,  1), kPage4MiB},
+        {512u,    MakeXAllocAttributes(1u, 1u, kXAllocMemTypeHeapCacheable, kXAllocPageSize4Kb, kXAllocAlignmentAny, false), 64u},
+        {8192u,   MakeXAllocAttributes(1u, 3u, kXAllocMemTypeHeapCacheable, kXAllocPageSize4Kb, kXAllocAlignment4K, false), kPage4KiB},
+        {16384u,  MakeXAllocAttributes(1u, 4u, kXAllocMemTypeHeapCacheable, kXAllocPageSize64Kb, kXAllocAlignmentAny, false), kPage64KiB},
+        {32768u,  MakeXAllocAttributes(1u, 5u, kXAllocMemTypeGraphicsWriteCombine, kXAllocPageSize4Kb, kXAllocAlignment512K, false), kPage512KiB},
+        {131072u, MakeXAllocAttributes(1u, 6u, kXAllocMemTypeGraphicsWriteCombineGpuReadOnly, kXAllocPageSize2Mb, kXAllocAlignment64K, false), kPage2MiB},
     };
     std::vector<std::pair<void*, ULONGLONG>> live;
     for (size_t i = 0u; i < std::size(cases); ++i) {
         const auto& c = cases[i];
         void* p = (i % 2u == 0u) ? api.XMemAlloc(c.size, c.attrs) : api.XMemAllocDefault(c.size, c.attrs);
         CHECK(p != nullptr && (reinterpret_cast<uintptr_t>(p) % c.align) == 0u, "XMemAlloc alignment");
-        if (((c.attrs >> 30u) & 1ULL) != 0u) {
-            CHECK(static_cast<const uint8_t*>(p)[0] == 0u &&
-                  static_cast<const uint8_t*>(p)[c.size - 1u] == 0u, "zero-init check");
-        }
         live.emplace_back(p, c.attrs);
     }
 
@@ -736,7 +791,8 @@ bool TestWriteWatch(HMODULE xmem, const XMemExports& api) {
           "stale replaced placeholder write-watch region was not pruned");
     VirtualFree(phBase, 0, MEM_RELEASE);
 
-    const ULONGLONG phys64kAttrs = MakeXAllocAttributes(6, 1, 1, 0, 1, true, 1);
+    const ULONGLONG phys64kAttrs = MakeXAllocAttributes(
+        1u, 6u, kXAllocMemTypeGraphicsWriteCombine, kXAllocPageSize64Kb, kXAllocAlignmentAny, false);
     auto* physAlloc = static_cast<uint8_t*>(api.XMemAlloc(kPage64KiB, phys64kAttrs));
     CHECK(physAlloc != nullptr && hasWw(physAlloc, kPage64KiB) == TRUE && resetWw(physAlloc, kPage64KiB) == TRUE,
           "physical 64KiB XMemAlloc auto write-watch failed");
@@ -754,6 +810,456 @@ bool TestWriteWatch(HMODULE xmem, const XMemExports& api) {
     api.XMemFree(physAlloc, phys64kAttrs);
 
     std::puts("PASS: XMemCompat*WriteWatch (dirty 4KiB detection, reset, non-watched FALSE fallback) verified");
+    return true;
+}
+
+bool TestGdkxAttributesAndRegionMetadata(HMODULE xmem, const XMemExports& api) {
+    PfnXMemCompatQueryRegionMetadata queryMeta = nullptr;
+    CHECK(ResolveSymbol(xmem, "XMemCompatQueryRegionMetadata", queryMeta),
+          "missing XMemCompatQueryRegionMetadata export");
+
+    XMEM_COMPAT_REGION_METADATA meta{};
+    CHECK(queryMeta(0ull, nullptr) == FALSE, "null outMetadata must fail");
+    meta.structSize = 4u;
+    CHECK(queryMeta(0x10000ull, &meta) == FALSE, "undersized structSize must fail");
+    meta = {};
+    CHECK(queryMeta(0ull, &meta) == FALSE &&
+          meta.mappingCategory == XMEM_COMPAT_MAPPING_UNKNOWN &&
+          meta.memoryType == XMEM_COMPAT_MEMORY_TYPE_NONE,
+          "zero address must return UNKNOWN");
+
+    auto* untracked = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, kPage4KiB, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    CHECK(untracked != nullptr, "plain VirtualAlloc failed");
+    meta = {};
+    CHECK(queryMeta(reinterpret_cast<UINT64>(untracked), &meta) == FALSE &&
+          meta.mappingCategory == XMEM_COMPAT_MAPPING_UNKNOWN &&
+          meta.memoryType == XMEM_COMPAT_MEMORY_TYPE_NONE,
+          "untracked VirtualAlloc must return FALSE/UNKNOWN");
+    VirtualFree(untracked, 0, MEM_RELEASE);
+
+    // 1) GDKX XMemAlloc heap vs graphics/physical memory types, alignments, and 32-bit mapping.
+    const ULONGLONG heapAttrs = MakeXAllocAttributes(
+        128u, 0x2AAAu, kXAllocMemTypeHeapCacheable, kXAllocPageSize4Kb, kXAllocAlignment64, false);
+    auto* heapPtr = static_cast<uint8_t*>(api.XMemAlloc(512u, heapAttrs));
+    CHECK(heapPtr != nullptr && (reinterpret_cast<uintptr_t>(heapPtr) % 64u) == 0u,
+          "GDKX heap allocation failed");
+    meta = {};
+    CHECK(queryMeta(reinterpret_cast<UINT64>(heapPtr), &meta) == TRUE &&
+          meta.mappingCategory == XMEM_COMPAT_MAPPING_XMEM_ALLOC_HEAP &&
+          meta.memoryType == kXAllocMemTypeHeapCacheable &&
+          meta.xmemFlags == kXboxXMemCpu &&
+          meta.originalProtect == PAGE_READWRITE &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_COMMITTED) != 0u &&
+          meta.regionBase == reinterpret_cast<UINT64>(heapPtr) &&
+          meta.regionSize == 512u,
+          "heap XMemAlloc region metadata mismatch");
+    api.XMemFree(heapPtr, heapAttrs);
+    meta = {};
+    CHECK(queryMeta(reinterpret_cast<UINT64>(heapPtr), &meta) == FALSE,
+          "freed heap XMemAlloc must not remain queryable");
+
+    struct MemTypeCase {
+        uint32_t memType;
+        uint32_t pageSizeCode;
+        uint32_t alignCode;
+        bool addr32Bit;
+        ULONGLONG upperReservedBits;
+        SIZE_T expectedAlign;
+        ULONGLONG expectedXMemFlags;
+        DWORD expectedProtect;
+    };
+    const MemTypeCase mtCases[] = {
+        // Graphics memory types (0x1..0x6, 0xA..0xC) -> XMEM_GRAPHICS + exact protection semantics.
+        {kXAllocMemTypeGraphicsWriteCombine, kXAllocPageSize4Kb, kXAllocAlignment4K, false, 0ull,
+         kPage4KiB, kXboxXMemGraphics, PAGE_READWRITE | PAGE_WRITECOMBINE | kXboxPageGpuReadWrite},
+        {kXAllocMemTypeGraphicsWriteCombineGpuReadOnly, kXAllocPageSize4Kb, kXAllocAlignment4K, false, 0ull,
+         kPage4KiB, kXboxXMemGraphics, PAGE_READWRITE | PAGE_WRITECOMBINE | kXboxPageGpuReadOnly},
+        {kXAllocMemTypeGraphicsCacheable, kXAllocPageSize4Kb, kXAllocAlignment64K, false, 0ull,
+         kPage64KiB, kXboxXMemGraphics, PAGE_READWRITE | kXboxPageGpuReadWrite | kXboxPageGpuCoherent},
+        {kXAllocMemTypeGraphicsCacheableNonCoherentGpuReadOnly, kXAllocPageSize4Kb, kXAllocAlignment64K, false, 0ull,
+         kPage64KiB, kXboxXMemGraphics, PAGE_READWRITE | kXboxPageGpuReadOnly},
+        {kXAllocMemTypeGraphicsCommandBufferWriteCombine, kXAllocPageSize4Kb, kXAllocAlignment4K, false, 0ull,
+         kPage4KiB, kXboxXMemGraphics, PAGE_READWRITE | PAGE_WRITECOMBINE | kXboxPageGpuExecuteRead},
+        {kXAllocMemTypeGraphicsCommandBufferCacheable, kXAllocPageSize4Kb, kXAllocAlignment4K, false, 0ull,
+         kPage4KiB, kXboxXMemGraphics, PAGE_READWRITE | kXboxPageGpuExecuteRead | kXboxPageGpuCoherent},
+        {kXAllocMemTypeGraphicsGpuUncached, kXAllocPageSize4Kb, kXAllocAlignment4K, false, 0ull,
+         kPage4KiB, kXboxXMemGraphics, PAGE_READWRITE | kXboxPageGpuReadWrite | kXboxPageGpuNoCache},
+        {kXAllocMemTypeGraphicsShaderCacheableNonCoherent, kXAllocPageSize4Kb, kXAllocAlignment4K, false, 0ull,
+         kPage4KiB, kXboxXMemGraphics, PAGE_READWRITE | kXboxPageGpuReadWrite},
+        {kXAllocMemTypeGraphicsExecutableWriteCombine, kXAllocPageSize2Mb, kXAllocAlignment4, false, 0ull,
+         kPage2MiB, kXboxXMemGraphics | kXboxXMem2MbAlign, PAGE_READWRITE | PAGE_WRITECOMBINE | kXboxPageGpuExecuteRead},
+        // Physical CPU memory types (0x7..0x9) -> XMEM_CPU (NOT XMEM_GRAPHICS) + WC/NC preserved.
+        {kXAllocMemTypePhysicalCacheable, kXAllocPageSize4Kb, kXAllocAlignment512K, false, 0ull,
+         kPage512KiB, kXboxXMemCpu, PAGE_READWRITE},
+        {kXAllocMemTypePhysicalWriteCombine, kXAllocPageSize4Kb, kXAllocAlignment64K, false, 0ull,
+         kPage64KiB, kXboxXMemCpu, PAGE_READWRITE | PAGE_WRITECOMBINE},
+        {kXAllocMemTypePhysicalUncached, kXAllocPageSize4Kb, kXAllocAlignment4K, false, 0ull,
+         kPage4KiB, kXboxXMemCpu, PAGE_READWRITE | PAGE_NOCACHE},
+        // Reserved memory types (0xD, 0xF) -> XMEM_CPU (NOT XMEM_GRAPHICS).
+        {0xDu, kXAllocPageSize4Kb, kXAllocAlignment4K, false, 0ull,
+         kPage4KiB, kXboxXMemCpu, PAGE_READWRITE},
+        {0xFu, 3u, 1u, false, 0x3FFFFFFFull << 34u,
+         kPage4KiB, kXboxXMemCpu, PAGE_READWRITE},
+        // Out-of-range alignCode (0x15, 0x1F) clamped to 2 MiB must NOT falsely set XMEM_2MB_ALIGN.
+        {kXAllocMemTypeHeapCacheable, kXAllocPageSize4Kb, 0x15u, false, 0ull,
+         kPage2MiB, kXboxXMemCpu, PAGE_READWRITE},
+        {kXAllocMemTypeGraphicsWriteCombine, kXAllocPageSize4Kb, 0x1Fu, false, 0ull,
+         kPage2MiB, kXboxXMemGraphics, PAGE_READWRITE | PAGE_WRITECOMBINE | kXboxPageGpuReadWrite},
+        // 32-bit address mapping cases.
+        {kXAllocMemTypeHeapCacheable, kXAllocPageSize4Kb, kXAllocAlignmentAny, true, 0ull,
+         kPage64KiB, kXboxXMemGraphics32Bit, PAGE_READWRITE},
+        {kXAllocMemTypeGraphicsWriteCombineGpuReadOnly, kXAllocPageSize4Kb, kXAllocAlignment4K, true, 0ull,
+         kPage64KiB, kXboxXMemGraphics32Bit, PAGE_READWRITE | PAGE_WRITECOMBINE | kXboxPageGpuReadOnly},
+    };
+    constexpr uintptr_t kLimit32Bit = 0x100000000ull;
+    constexpr uintptr_t kLimit40Bit = 1ull << 40u;
+    for (const auto& tc : mtCases) {
+        const ULONGLONG attrs = MakeXAllocAttributes(
+            0xFFu, 0x3FFFu, tc.memType, tc.pageSizeCode, tc.alignCode, tc.addr32Bit) |
+            tc.upperReservedBits;
+        constexpr SIZE_T kAllocBytes = 12288u;
+        auto* p = static_cast<uint8_t*>(api.XMemAlloc(kAllocBytes, attrs));
+        CHECK(p != nullptr, "GDKX XMemAlloc virtual-backed case failed");
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        CHECK((addr % tc.expectedAlign) == 0u, "GDKX XMemAlloc alignment mismatch");
+        if (tc.addr32Bit) {
+            CHECK(addr + kAllocBytes <= kLimit32Bit, "GDKX Address32BitMapping exceeded 4 GiB");
+        } else {
+            CHECK(addr + kAllocBytes <= kLimit40Bit, "GDKX graphics/physical alloc exceeded 40-bit VA ceiling");
+        }
+        // Query both base and interior offset.
+        for (const SIZE_T offset : {SIZE_T{0u}, SIZE_T{4100u}}) {
+            meta = {};
+            meta.structSize = sizeof(meta);
+            CHECK(queryMeta(static_cast<UINT64>(addr + offset), &meta) == TRUE &&
+                  meta.mappingCategory == XMEM_COMPAT_MAPPING_XMEM_ALLOC_VIRTUAL &&
+                  meta.memoryType == tc.memType &&
+                  meta.originalProtect == tc.expectedProtect &&
+                  meta.xmemFlags == tc.expectedXMemFlags &&
+                  meta.regionBase == static_cast<UINT64>(addr) &&
+                  meta.regionSize >= kAllocBytes &&
+                  (meta.flags & XMEM_COMPAT_REGION_FLAG_COMMITTED) != 0u &&
+                  (meta.flags & XMEM_COMPAT_REGION_FLAG_HAS_WRITE_WATCH) != 0u &&
+                  (((meta.flags & XMEM_COMPAT_REGION_FLAG_ADDRESS_32BIT) != 0u) == tc.addr32Bit),
+                  "GDKX XMemAlloc virtual metadata mismatch");
+        }
+        XMemBasicInformation mbi{};
+        CHECK(api.XMemVirtualQuery(GetCurrentProcess(), p, &mbi) == TRUE &&
+              mbi.State == MEM_COMMIT &&
+              mbi.XMemFlags == tc.expectedXMemFlags &&
+              mbi.AllocationProtect == tc.expectedProtect,
+              "XMemVirtualQuery on virtual-backed XMemAlloc failed");
+        api.XMemFree(p, attrs);
+        meta = {};
+        CHECK(queryMeta(static_cast<UINT64>(addr), &meta) == FALSE &&
+              meta.mappingCategory == XMEM_COMPAT_MAPPING_UNKNOWN,
+              "freed virtual-backed XMemAlloc remained queryable");
+    }
+
+    // 2) Bandwidth flags (0x380/0x280 GPU_OPTIMAL vs 0x080/0x180 standard), MEM_RESERVE,
+    //    MEM_DECOMMIT, MEM_RELEASE + address reuse (shifted AllocationBase and MEM_MAPPED),
+    //    and non-physical MEM_REPLACE_PLACEHOLDER tracking.
+    struct BwCase {
+        ULONGLONG bwFlag;
+        bool expectGpuOptimal;
+    };
+    const BwCase bwCases[] = {
+        {kXboxXMemStdBwReq, false},
+        {kXboxXMemStdBwPref, false},
+        {kXboxXMemGpuOptBwReq, true},
+        {kXboxXMemGpuOptBwPref, true},
+    };
+    constexpr DWORD kPrivProtect = PAGE_READWRITE | kXboxPageGpuReadOnly | kXboxPageGpuCoherent | kXboxPageGpuNoCache;
+    for (const auto& bc : bwCases) {
+        const ULONGLONG flags = 0x7003ull | bc.bwFlag;
+        auto* privVirt = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+            nullptr, 2u * kPage64KiB, MEM_RESERVE | MEM_COMMIT | kXboxMem64kPages, flags, kPrivProtect));
+        CHECK(privVirt != nullptr, "private XMemVirtualAlloc for bandwidth metadata test failed");
+        meta = {};
+        CHECK(queryMeta(reinterpret_cast<UINT64>(privVirt + 8192u), &meta) == TRUE &&
+              meta.mappingCategory == XMEM_COMPAT_MAPPING_PRIVATE_VIRTUAL &&
+              meta.memoryType == XMEM_COMPAT_MEMORY_TYPE_NONE &&
+              meta.xmemFlags == flags &&
+              meta.originalProtect == kPrivProtect &&
+              (meta.flags & XMEM_COMPAT_REGION_FLAG_COMMITTED) != 0u &&
+              (((meta.flags & XMEM_COMPAT_REGION_FLAG_GPU_OPTIMAL) != 0u) == bc.expectGpuOptimal) &&
+              meta.regionBase == reinterpret_cast<UINT64>(privVirt) &&
+              meta.regionSize == 2u * kPage64KiB,
+              "private XMemVirtualAlloc bandwidth metadata mismatch");
+        CHECK(VirtualFree(privVirt, 0, MEM_RELEASE) != FALSE, "VirtualFree private region failed");
+        meta = {};
+        CHECK(queryMeta(reinterpret_cast<UINT64>(privVirt + 8192u), &meta) == FALSE &&
+              meta.mappingCategory == XMEM_COMPAT_MAPPING_UNKNOWN,
+              "VirtualFree'd private region must report FALSE/UNKNOWN");
+    }
+
+    // MEM_RESERVE -> partial MEM_COMMIT -> MEM_DECOMMIT -> MEM_RELEASE + address reuse checks.
+    constexpr ULONGLONG kResFlags = kXboxXMemGraphics | kXboxXMemGpuOptBwPref;
+    auto* resVirt = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, 4u * kPage64KiB, MEM_RESERVE, kResFlags, kPrivProtect));
+    CHECK(resVirt != nullptr, "MEM_RESERVE XMemVirtualAlloc failed");
+    meta = {};
+    CHECK(queryMeta(reinterpret_cast<UINT64>(resVirt + 4096u), &meta) == TRUE &&
+          meta.mappingCategory == XMEM_COMPAT_MAPPING_PRIVATE_RESERVED &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_COMMITTED) == 0u &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_GPU_OPTIMAL) != 0u &&
+          meta.xmemFlags == kResFlags &&
+          meta.originalProtect == kPrivProtect,
+          "MEM_RESERVE region must report PRIVATE_RESERVED without COMMITTED");
+    CHECK(api.XMemVirtualAlloc(resVirt, kPage64KiB, MEM_COMMIT, kResFlags, kPrivProtect) == resVirt,
+          "MEM_COMMIT on first 64KiB failed");
+    meta = {};
+    CHECK(queryMeta(reinterpret_cast<UINT64>(resVirt + 4096u), &meta) == TRUE &&
+          meta.mappingCategory == XMEM_COMPAT_MAPPING_PRIVATE_VIRTUAL &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_COMMITTED) != 0u,
+          "committed subrange must report PRIVATE_VIRTUAL + COMMITTED");
+    meta = {};
+    CHECK(queryMeta(reinterpret_cast<UINT64>(resVirt + kPage64KiB + 4096u), &meta) == TRUE &&
+          meta.mappingCategory == XMEM_COMPAT_MAPPING_PRIVATE_RESERVED &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_COMMITTED) == 0u,
+          "uncommitted subrange must remain PRIVATE_RESERVED");
+    CHECK(VirtualFree(resVirt, kPage64KiB, MEM_DECOMMIT) != FALSE, "MEM_DECOMMIT failed");
+    meta = {};
+    CHECK(queryMeta(reinterpret_cast<UINT64>(resVirt + 4096u), &meta) == TRUE &&
+          meta.mappingCategory == XMEM_COMPAT_MAPPING_PRIVATE_RESERVED &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_COMMITTED) == 0u,
+          "MEM_DECOMMIT subrange must revert to PRIVATE_RESERVED without COMMITTED");
+
+    // Release via native VirtualFree(MEM_RELEASE) and reuse interior VA with shifted AllocationBase.
+    uint8_t* const shiftedReuseAddr = resVirt + kPage64KiB;
+    CHECK(VirtualFree(resVirt, 0, MEM_RELEASE) != FALSE, "MEM_RELEASE failed");
+    void* shiftedReuse = VirtualAlloc(
+        shiftedReuseAddr, kPage64KiB, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(shiftedReuse == shiftedReuseAddr, "shifted-base VirtualAlloc reuse failed");
+    meta = {};
+    CHECK(queryMeta(reinterpret_cast<UINT64>(shiftedReuseAddr), &meta) == FALSE &&
+          meta.mappingCategory == XMEM_COMPAT_MAPPING_UNKNOWN,
+          "shifted AllocationBase address reuse must NOT hit stale virtualRegions");
+    CHECK(VirtualFree(shiftedReuse, 0, MEM_RELEASE) != FALSE, "shifted reuse cleanup failed");
+
+    // Release via native VirtualFree(MEM_RELEASE) and reuse exact base with MEM_MAPPED section view.
+    auto* mapReuseBase = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, kPage64KiB, MEM_RESERVE | MEM_COMMIT, kResFlags, kPrivProtect));
+    CHECK(mapReuseBase != nullptr, "XMemVirtualAlloc for MEM_MAPPED reuse test failed");
+    CHECK(VirtualFree(mapReuseBase, 0, MEM_RELEASE) != FALSE, "MEM_RELEASE for MEM_MAPPED reuse failed");
+    HANDLE reuseSec = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, static_cast<DWORD>(kPage64KiB), nullptr);
+    CHECK(reuseSec != nullptr, "CreateFileMappingW for reuse test failed");
+    void* mappedReuse = MapViewOfFileEx(reuseSec, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, kPage64KiB, mapReuseBase);
+    CHECK(mappedReuse == mapReuseBase, "MapViewOfFileEx exact-base reuse failed");
+    meta = {};
+    CHECK(queryMeta(reinterpret_cast<UINT64>(mapReuseBase), &meta) == FALSE &&
+          meta.mappingCategory == XMEM_COMPAT_MAPPING_UNKNOWN,
+          "MEM_MAPPED address reuse at exact base must NOT hit stale virtualRegions");
+    CHECK(UnmapViewOfFile(mappedReuse) != FALSE && CloseHandle(reuseSec) != FALSE,
+          "MEM_MAPPED reuse cleanup failed");
+
+    // Non-physical MEM_REPLACE_PLACEHOLDER must be recorded in virtualRegions and invalidated on preserve-release.
+    constexpr DWORD kReservePlaceholder = 0x40000u;
+    constexpr DWORD kReplacePlaceholder = 0x4000u;
+    constexpr DWORD kStaticProtect = PAGE_READWRITE | kXboxPageGpuReadOnly;
+    auto* nonPhysPh = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, kPage64KiB, MEM_RESERVE | kReservePlaceholder, kXboxXMemGraphics32Bit, PAGE_NOACCESS));
+    CHECK(nonPhysPh != nullptr, "placeholder reserve for non-physical replace failed");
+    constexpr ULONGLONG kReplaceFlags = kXboxXMemGraphics32Bit | kXboxXMemStdBwPref;
+    auto* nonPhysReplaced = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nonPhysPh, kPage64KiB, MEM_RESERVE | kReplacePlaceholder | MEM_COMMIT, kReplaceFlags, kStaticProtect));
+    CHECK(nonPhysReplaced == nonPhysPh, "non-physical MEM_REPLACE_PLACEHOLDER failed");
+    meta = {};
+    CHECK(queryMeta(reinterpret_cast<UINT64>(nonPhysReplaced + 256u), &meta) == TRUE &&
+          meta.mappingCategory == XMEM_COMPAT_MAPPING_PRIVATE_VIRTUAL &&
+          meta.xmemFlags == kReplaceFlags &&
+          meta.originalProtect == kStaticProtect &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_COMMITTED) != 0u &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_HAS_WRITE_WATCH) != 0u &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_ADDRESS_32BIT) != 0u &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_GPU_OPTIMAL) == 0u,
+          "non-physical MEM_REPLACE_PLACEHOLDER metadata mismatch");
+    CHECK(VirtualFree(nonPhysReplaced, kPage64KiB, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != FALSE,
+          "MEM_PRESERVE_PLACEHOLDER release for metadata test failed");
+    meta = {};
+    CHECK(queryMeta(reinterpret_cast<UINT64>(nonPhysReplaced + 256u), &meta) == FALSE &&
+          meta.mappingCategory == XMEM_COMPAT_MAPPING_UNKNOWN,
+          "preserved placeholder after non-physical replace must not hit stale virtualRegions");
+    CHECK(VirtualFree(nonPhysPh, 0, MEM_RELEASE) != FALSE, "non-physical placeholder cleanup failed");
+
+    // 3) External split placeholder (32-bit static graphics pool) + managed pool direct/alias/unmapped.
+    auto* extBase = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, kPage64KiB, MEM_RESERVE | kReservePlaceholder, 0x7ull, PAGE_NOACCESS));
+    CHECK(extBase != nullptr, "external placeholder reserve failed");
+    CHECK(api.XMemVirtualAlloc(
+              extBase, kPage64KiB, MEM_RESERVE | kReplacePlaceholder | kXboxMem64kPages,
+              0x27ull, kStaticProtect) == extBase,
+          "external placeholder retype failed");
+    meta = {};
+    CHECK(queryMeta(reinterpret_cast<UINT64>(extBase + 128u), &meta) == TRUE &&
+          meta.mappingCategory == XMEM_COMPAT_MAPPING_PLACEHOLDER_UNMAPPED &&
+          meta.xmemFlags == 0x27ull &&
+          meta.originalProtect == kStaticProtect &&
+          meta.physicalFlags == 0ull &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_ADDRESS_32BIT) != 0u,
+          "unmapped external placeholder metadata mismatch");
+    ULONG_PTR pfns[2]{};
+    ULONG_PTR pfnCount = 2u;
+    CHECK(api.XMemAllocatePhysicalPages(0x280ull, &pfnCount, pfns) && pfnCount == 2u,
+          "physical alloc for metadata test failed");
+    CHECK(api.XMemMapPhysicalPages(extBase, 1u, pfns) == extBase, "external placeholder map failed");
+    meta = {};
+    CHECK(queryMeta(reinterpret_cast<UINT64>(extBase + 256u), &meta) == TRUE &&
+          meta.mappingCategory == XMEM_COMPAT_MAPPING_EXTERNAL_PLACEHOLDER_DIRECT &&
+          meta.memoryType == XMEM_COMPAT_MEMORY_TYPE_NONE &&
+          meta.xmemFlags == 0x27ull &&
+          meta.originalProtect == kStaticProtect &&
+          meta.physicalFlags == 0x280ull &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_ADDRESS_32BIT) != 0u &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_COMMITTED) != 0u &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_GPU_OPTIMAL) != 0u,
+          "mapped external placeholder metadata mismatch");
+    CHECK(api.XMemMapPhysicalPages(extBase, 1u, nullptr) == extBase, "external placeholder unmap failed");
+    CHECK(VirtualFree(extBase, 0, MEM_RELEASE) != FALSE, "external placeholder release failed");
+
+    auto* poolA = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, 2u * kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
+    auto* poolB = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, 2u * kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x23ull, kStaticProtect));
+    CHECK(poolA && poolB && api.XMemMapPhysicalPages(poolA, 1u, pfns + 1u) == poolA,
+          "managed pool setup for metadata test failed");
+    meta = {};
+    CHECK(queryMeta(reinterpret_cast<UINT64>(poolA + 512u), &meta) == TRUE &&
+          meta.mappingCategory == XMEM_COMPAT_MAPPING_MANAGED_POOL_DIRECT &&
+          meta.xmemFlags == 0x21ull &&
+          meta.originalProtect == PAGE_READWRITE &&
+          meta.physicalFlags == 0x280ull &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_COMMITTED) != 0u &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_GPU_OPTIMAL) != 0u,
+          "managed pool direct metadata mismatch");
+    meta = {};
+    CHECK(queryMeta(reinterpret_cast<UINT64>(poolB + 512u), &meta) == TRUE &&
+          meta.mappingCategory == XMEM_COMPAT_MAPPING_MANAGED_POOL_ALIAS &&
+          meta.xmemFlags == 0x23ull &&
+          meta.originalProtect == kStaticProtect &&
+          meta.physicalFlags == 0x280ull &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_COMMITTED) != 0u &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_GPU_OPTIMAL) != 0u,
+          "managed pool alias metadata mismatch");
+    meta = {};
+    CHECK(queryMeta(reinterpret_cast<UINT64>(poolB + kPage64KiB + 512u), &meta) == TRUE &&
+          meta.mappingCategory == XMEM_COMPAT_MAPPING_PLACEHOLDER_UNMAPPED &&
+          meta.xmemFlags == 0x23ull &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_COMMITTED) == 0u &&
+          meta.physicalFlags == 0ull,
+          "managed pool unmapped page metadata mismatch");
+    CHECK(api.XMemMapPhysicalPages(poolA, 1u, nullptr) == poolA &&
+          VirtualFree(poolB, 0, MEM_RELEASE) != FALSE &&
+          VirtualFree(poolA, 0, MEM_RELEASE) != FALSE &&
+          api.XMemFreePhysicalPages(2u, pfns) != FALSE,
+          "managed pool cleanup failed");
+    meta = {};
+    CHECK(queryMeta(reinterpret_cast<UINT64>(poolB + 512u), &meta) == FALSE,
+          "released managed pool must return FALSE");
+
+    // 4) Demand-commit physical section (256 MiB SEC_RESERVE) sets XMEM_COMPAT_REGION_FLAG_DEMAND_COMMIT
+    //    and verifies standard-bandwidth 0x180 does NOT set GPU_OPTIMAL on direct or alias views.
+    constexpr ULONG_PTR kDemandPages = 4096u; // 4096 * 64 KiB = 256 MiB (>= demand-commit threshold)
+    std::vector<ULONG_PTR> demandPfns(kDemandPages, 0u);
+    ULONG_PTR gotDemand = kDemandPages;
+    CHECK(api.XMemAllocatePhysicalPages(kXboxXMemStdBwPref, &gotDemand, demandPfns.data()) &&
+          gotDemand == kDemandPages,
+          "256 MiB demand-commit physical allocation failed");
+    auto* dcPoolA = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
+    auto* dcPoolB = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x23ull, kStaticProtect));
+    CHECK(dcPoolA && dcPoolB && api.XMemMapPhysicalPages(dcPoolA, 1u, demandPfns.data()) == dcPoolA,
+          "demand-commit pool setup failed");
+    meta = {};
+    CHECK(queryMeta(reinterpret_cast<UINT64>(dcPoolA + 64u), &meta) == TRUE &&
+          meta.mappingCategory == XMEM_COMPAT_MAPPING_MANAGED_POOL_DIRECT &&
+          meta.physicalFlags == kXboxXMemStdBwPref &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_DEMAND_COMMIT) != 0u &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_COMMITTED) != 0u &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_GPU_OPTIMAL) == 0u,
+          "demand-commit direct pool metadata mismatch");
+    meta = {};
+    CHECK(queryMeta(reinterpret_cast<UINT64>(dcPoolB + 64u), &meta) == TRUE &&
+          meta.mappingCategory == XMEM_COMPAT_MAPPING_MANAGED_POOL_ALIAS &&
+          meta.physicalFlags == kXboxXMemStdBwPref &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_DEMAND_COMMIT) != 0u &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_COMMITTED) != 0u &&
+          (meta.flags & XMEM_COMPAT_REGION_FLAG_GPU_OPTIMAL) == 0u,
+          "demand-commit alias pool metadata mismatch");
+    CHECK(api.XMemMapPhysicalPages(dcPoolA, 1u, nullptr) == dcPoolA &&
+          VirtualFree(dcPoolB, 0, MEM_RELEASE) != FALSE &&
+          VirtualFree(dcPoolA, 0, MEM_RELEASE) != FALSE &&
+          api.XMemFreePhysicalPages(kDemandPages, demandPfns.data()) != FALSE,
+          "demand-commit cleanup failed");
+
+    // 5) Pool B alias PENDING_UNMAP detection when paired Pool A has deferred unmaps in flight.
+    constexpr ULONG_PTR kBurstPages = 128u;
+    std::vector<ULONG_PTR> burstPfns(kBurstPages, 0u);
+    ULONG_PTR gotBurst = kBurstPages;
+    CHECK(api.XMemAllocatePhysicalPages(kXboxXMemGpuOptBwPref, &gotBurst, burstPfns.data()) &&
+          gotBurst == kBurstPages,
+          "burst physical allocation for Pool B PENDING_UNMAP test failed");
+    // Reverse PFN order so pages cannot coalesce into a single view, producing 128 FIFO deferred unmaps.
+    std::vector<ULONG_PTR> revPfns(burstPfns.rbegin(), burstPfns.rend());
+    const SIZE_T burstBytes = static_cast<SIZE_T>(kBurstPages) * kPage64KiB;
+    auto* deferPoolA = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, burstBytes, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
+    auto* deferPoolB = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, burstBytes, MEM_RESERVE | kXboxMem64kPages, 0x23ull, kStaticProtect));
+    CHECK(deferPoolA && deferPoolB, "deferred unmap test pools reserve failed");
+
+    bool observedPoolBPendingUnmap = false;
+    for (int attempt = 0; attempt < 4 && !observedPoolBPendingUnmap; ++attempt) {
+        CHECK(api.XMemMapPhysicalPages(deferPoolA, kBurstPages, revPfns.data()) == deferPoolA,
+              "burst map into Pool A failed");
+        meta = {};
+        CHECK(queryMeta(reinterpret_cast<UINT64>(deferPoolB + (kBurstPages - 1u) * kPage64KiB + 128u), &meta) == TRUE &&
+              meta.mappingCategory == XMEM_COMPAT_MAPPING_MANAGED_POOL_ALIAS &&
+              (meta.flags & XMEM_COMPAT_REGION_FLAG_GPU_OPTIMAL) != 0u &&
+              (meta.flags & XMEM_COMPAT_REGION_FLAG_PENDING_UNMAP) == 0u,
+              "Pool B pre-unmap alias metadata mismatch");
+
+        // Keep page 0 mapped so FinalizeEmptyDeferredRegionsLocked does not synchronously
+        // drain the entire pool before returning; pages 1..kBurstPages-1 unmap asynchronously.
+        CHECK(api.XMemMapPhysicalPages(deferPoolA + kPage64KiB, kBurstPages - 1u, nullptr) == deferPoolA + kPage64KiB,
+              "burst deferred unmap on Pool A failed");
+        // Inspect from the tail of the FIFO queue so the worker is still draining earlier views.
+        for (ULONG_PTR i = kBurstPages; i > 1u; --i) {
+            meta = {};
+            if (queryMeta(reinterpret_cast<UINT64>(deferPoolB + (i - 1u) * kPage64KiB + 128u), &meta) == TRUE &&
+                (meta.flags & XMEM_COMPAT_REGION_FLAG_PENDING_UNMAP) != 0u) {
+                observedPoolBPendingUnmap = true;
+                break;
+            }
+        }
+        // Page 0 remains mapped on Pool A, so Pool B page 0 stays MANAGED_POOL_ALIAS without PENDING_UNMAP.
+        meta = {};
+        CHECK(queryMeta(reinterpret_cast<UINT64>(deferPoolB + 128u), &meta) == TRUE &&
+              meta.mappingCategory == XMEM_COMPAT_MAPPING_MANAGED_POOL_ALIAS &&
+              (meta.flags & XMEM_COMPAT_REGION_FLAG_PENDING_UNMAP) == 0u,
+              "Pool B mapped page 0 should remain MANAGED_POOL_ALIAS without PENDING_UNMAP");
+        // Drain all pending unmaps via XMemGetWorkingSetStatistics before checking cleared state.
+        XMemWorkingSetStatistics ws{};
+        CHECK(api.XMemGetWorkingSetStatistics(kXMemWorkingSetTitle, &ws) == TRUE,
+              "XMemGetWorkingSetStatistics drain failed");
+        meta = {};
+        CHECK(queryMeta(reinterpret_cast<UINT64>(deferPoolB + (kBurstPages - 1u) * kPage64KiB + 128u), &meta) == TRUE &&
+              meta.mappingCategory == XMEM_COMPAT_MAPPING_PLACEHOLDER_UNMAPPED &&
+              (meta.flags & XMEM_COMPAT_REGION_FLAG_PENDING_UNMAP) == 0u,
+              "Pool B PENDING_UNMAP did not clear after deferred-unmap drain");
+        CHECK(api.XMemMapPhysicalPages(deferPoolA, 1u, nullptr) == deferPoolA,
+              "unmap Pool A page 0 failed");
+    }
+    CHECK(observedPoolBPendingUnmap,
+          "Pool B alias failed to observe XMEM_COMPAT_REGION_FLAG_PENDING_UNMAP during Pool A deferred unmap");
+    CHECK(VirtualFree(deferPoolB, 0, MEM_RELEASE) != FALSE &&
+          VirtualFree(deferPoolA, 0, MEM_RELEASE) != FALSE &&
+          api.XMemFreePhysicalPages(kBurstPages, burstPfns.data()) != FALSE,
+          "Pool B PENDING_UNMAP test cleanup failed");
+
+    std::puts("PASS: GDKX 261000 XALLOC_ATTRIBUTES bit encodings and XMemCompatQueryRegionMetadata verified");
     return true;
 }
 
@@ -780,7 +1286,8 @@ int main() {
         TestAllocStatsTransferAndVirtualAlloc(api) &&
         TestSplitGraphicsPool(xmem, api) &&
         TestPhysicalPagesAndCompatBridge(xmem, api) &&
-        TestWriteWatch(xmem, api);
+        TestWriteWatch(xmem, api) &&
+        TestGdkxAttributesAndRegionMetadata(xmem, api);
     FreeLibrary(xmem);
     if (ok) {
         std::puts("ALL XMEM TESTS PASSED");
