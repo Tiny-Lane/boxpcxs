@@ -1304,7 +1304,6 @@ struct ScarlettCommandList {
     FLOAT lastDepthBoundsMin = 0.0f;
     FLOAT lastDepthBoundsMax = 1.0f;
     UINT lastStencilRef = 0u;
-    bool hasLastBlendFactor = false;
     std::array<FLOAT, 4> lastBlendFactor{1.0f, 1.0f, 1.0f, 1.0f};
     CachedDeviceFeatures cachedFeatures{};
     D3D_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;

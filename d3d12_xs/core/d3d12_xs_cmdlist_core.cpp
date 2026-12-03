@@ -1492,10 +1492,7 @@ HRESULT ResetCommandListWithInitialState(
         self->lastDepthBoundsMax = 1.0f;
     }
     self->lastStencilRef = 0u;
-    if (self->hasLastBlendFactor) {
-        self->hasLastBlendFactor = false;
-        self->lastBlendFactor = {1.0f, 1.0f, 1.0f, 1.0f};
-    }
+    self->lastBlendFactor = {1.0f, 1.0f, 1.0f, 1.0f};
     if (!self->stream.Reset({})) {
         return E_UNEXPECTED;
     }
@@ -1614,7 +1611,6 @@ void STDMETHODCALLTYPE VTableClearState(
     self->lastDepthBoundsMin = 0.0f;
     self->lastDepthBoundsMax = 1.0f;
     self->lastStencilRef = 0u;
-    self->hasLastBlendFactor = false;
     self->lastBlendFactor = {1.0f, 1.0f, 1.0f, 1.0f};
     self->vertexBufferStaging.pendingVbValidMask = 0u;
     self->vertexBufferStaging.pendingVbDirtyMask = 0u;
@@ -1857,7 +1853,7 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
         if (type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
             self->desktop->OMSetStencilRef(self->lastStencilRef);
-            if (self->hasLastBlendFactor) self->desktop->OMSetBlendFactor(self->lastBlendFactor.data());
+            self->desktop->OMSetBlendFactor(self->lastBlendFactor.data());
             if (self->hasLastDepthBounds) {
                 ComPtr<ID3D12GraphicsCommandList1> list1;
                 if (FAILED(self->desktop.As(&list1))) return E_NOINTERFACE;

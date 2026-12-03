@@ -2045,7 +2045,7 @@ void BindTranslatedOutputAndRasterState(
         list.desktop->RSSetScissorRects(0u, nullptr);
     }
     list.desktop->OMSetStencilRef(list.lastStencilRef);
-    list.desktop->OMSetBlendFactor(list.hasLastBlendFactor ? list.lastBlendFactor.data() : nullptr);
+    list.desktop->OMSetBlendFactor(list.lastBlendFactor.data());
     if (!list.cachedFeatures.initialized) {
         ComPtr<ID3D12Device> devHold;
         if (ID3D12Device* dev = ResolveDesktopDevice(list, devHold)) {

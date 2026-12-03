@@ -169,20 +169,15 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetBlendFactorX(ScarlettCommandList*
         if (factors && !pc_compat::detail::SehCopyCurrentProcessMemory(values.data(), factors, sizeof(values))) {
             return E_INVALIDARG;
         }
-        if (factors) {
-            for (FLOAT& v : values) {
-                if (!std::isfinite(v)) {
-                    v = 0.0f;
-                }
+        for (FLOAT& v : values) {
+            if (!std::isfinite(v)) {
+                v = 0.0f;
             }
-            list.OMSetBlendFactor(values.data());
-            self->hasLastBlendFactor = true;
-            self->lastBlendFactor = values;
-        } else {
-            list.OMSetBlendFactor(nullptr);
-            self->hasLastBlendFactor = false;
-            self->lastBlendFactor = {1.0f, 1.0f, 1.0f, 1.0f};
         }
+        // Represent the default blend factor explicitly. Some native
+        // drivers dereference the argument even for the default state.
+        list.OMSetBlendFactor(values.data());
+        self->lastBlendFactor = values;
         return S_OK;
     }, TraceArgValue(factors));
 }
