@@ -942,6 +942,7 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     std::unique_lock<std::mutex> lock(m.mutex);
     m.runtimeWiringReady.store(false, std::memory_order_release);
     m.shuttingDown = true;
+    m.arenaGrowthCv.notify_all();
     m.shutdownCv.wait(lock, [&]() noexcept { return m.inFlightUnlockedOps == 0u; });
     m.initialized = false;
 

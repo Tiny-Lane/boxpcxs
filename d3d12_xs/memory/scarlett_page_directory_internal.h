@@ -648,6 +648,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
     // --- Synchronization & Core State ---
     mutable std::mutex mutex;
     std::condition_variable shutdownCv;
+    std::condition_variable arenaGrowthCv;
     uint32_t inFlightUnlockedOps = 0u;
     uint32_t pendingArenaAllocations = 0u;
     bool shuttingDown = false;

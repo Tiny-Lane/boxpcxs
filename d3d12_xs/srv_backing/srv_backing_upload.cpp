@@ -416,9 +416,10 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
     }
     const UINT64 backingBytes = srv_backing::RoundUploadRecycleBucketBytes(allocBytes);
     const bool usePersistentPool = (backingBytes >= srv_backing::UmaUploadRecyclePool::kMinRecycleBytes);
-    const UINT64 ownerEpoch = umaTextureResolverEpoch_.load(std::memory_order_acquire);
-
     const UmaBufferKey key{titleAddr, allocBytes};
+    const auto shard = ((titleAddr >> 8u) ^ (titleAddr >> 20u) ^ (allocBytes >> 8u)) % umaBufferCreationLocks_.size();
+    std::unique_lock creationLock(umaBufferCreationLocks_[shard]);
+    const UINT64 ownerEpoch = umaTextureResolverEpoch_.load(std::memory_order_acquire);
     Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
     UINT64 cachedCopyBytes = 0ull;
     uint64_t cachedDigestLo = 0ull;
@@ -621,6 +622,7 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
                 liveUmaBufferBytes_.store(umaUploadBytes_, std::memory_order_relaxed);
             }
         }
+        creationLock.unlock();
         finishEvictionAndBudget(
             evictionFn, evictionCtx, budget, evictedKeepAlive, droppedRetired,
             /*recordAlloc=*/true, droppedTexBytes, droppedBufBytes);
@@ -718,6 +720,7 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
         (void)recyclePool.TryRecycleOrForget(this, device_.Get(), ownerEpoch, unusedCreated);
         unusedCreated.Reset();
     }
+    creationLock.unlock();
     finishEvictionAndBudget(
         evictionFn, evictionCtx, budget, evictedKeepAlive, droppedRetired,
         insertedNewBuffer, droppedTexBytes, droppedBufBytes);

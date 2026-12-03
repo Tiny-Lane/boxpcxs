@@ -570,6 +570,8 @@ private:
     std::shared_ptr<ScarlettResourceAddressRegistry> registry_;
 
     mutable std::mutex mutex_;
+    // Serialize lookup and allocation of each immutable upload snapshot.
+    std::array<std::mutex, 64> umaBufferCreationLocks_;
     std::list<UmaBufferKey> umaBufferLru_;
     std::map<UmaBufferKey, UmaBufferCacheNode> umaBuffers_;
     UINT64 umaUploadBytes_ = 0;

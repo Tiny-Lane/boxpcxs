@@ -2231,6 +2231,34 @@ int main(int argc, char** argv) {
             std::puts("PASS: PAGE_WRITECOMBINE RO-guard preserves WC attributes across arm and VEH restore");
         }
 
+        // Concurrent first-touch must grow only one GPU arena for four pages.
+        {
+            auto parallelConfig = config;
+            parallelConfig.arenaBytes = 16 * pageBytes;
+            parallelConfig.maxArenaPages = 64;
+            ScarlettTranslatedPageDirectory parallelDirectory;
+            CHECK(SUCCEEDED(parallelDirectory.Initialize(device.Get(), {}, ranges, &journal, parallelConfig)));
+            CHECK(VirtualAlloc(memory.ptr + pageBytes, pageBytes, MEM_COMMIT, PAGE_READWRITE));
+            std::atomic<unsigned> ready{0};
+            std::atomic<bool> go{false}, ok{true};
+            std::array<std::thread, 4> threads;
+            for (unsigned i = 0; i < threads.size(); ++i) {
+                threads[i] = std::thread([&, i] {
+                    ready.fetch_add(1);
+                    while (!go.load()) std::this_thread::yield();
+                    if (!parallelDirectory.MapPage(first + i)) ok.store(false);
+                });
+            }
+            while (ready.load() != threads.size()) std::this_thread::yield();
+            go.store(true);
+            for (auto& thread : threads) thread.join();
+            CHECK(ok.load());
+            const auto stats = parallelDirectory.SnapshotStats();
+            CHECK(stats.arenaCount == 1 && stats.arenaPageCount == 4);
+            CHECK(parallelDirectory.ArenaResourceForTesting(first)->GetDesc().Width == 16 * pageBytes);
+            std::puts("PASS: concurrent first-touch shares one committed GPU arena");
+        }
+
         // A non-multiple budget must not allocate an unused tail of GPU
         // memory or CPU mirror. Repeated explicit remaps before submission
         // must also retain only one dirty entry per live slot.

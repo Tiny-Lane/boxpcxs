@@ -3463,6 +3463,99 @@ static int TestNativeSlotSubmissionRetirement()
     return 0;
 }
 
+static int TestWindowedSrvBacking()
+{
+    using Microsoft::WRL::ComPtr;
+    const HMODULE dll = LoadLibraryW(L"d3d12.dll");
+    const auto createDevice = dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(dll, "D3D12CreateDevice")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!createDevice || FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) return 2;
+    auto backing = pc_compat::ScarlettSrvBackingResolver::Create(device.Get(), nullptr);
+    if (!backing) return 2;
+    constexpr UINT64 poolBytes = 16ull * 1024 * 1024;
+    constexpr UINT64 viewOffset = 8ull * 1024 * 1024;
+    constexpr UINT viewBytes = 64u * 1024u;
+    std::vector<uint32_t> source(poolBytes / sizeof(uint32_t), 0x12345678u);
+    source[viewOffset / 4] = 0xabcdef01u;
+    source[(viewOffset + viewBytes) / 4 - 1] = 0x56781234u;
+    std::array<uint8_t, 64> resource{}, view{};
+    const auto put = [](auto& bytes, size_t offset, auto value) {
+        std::memcpy(bytes.data() + offset, &value, sizeof(value));
+    };
+    put(resource, 0x00, UINT{D3D12_RESOURCE_DIMENSION_BUFFER});
+    put(resource, 0x10, poolBytes);
+    put(view, 0x00, UINT{DXGI_FORMAT_UNKNOWN});
+    put(view, 0x04, UINT{D3D12_SRV_DIMENSION_BUFFER});
+    put(view, 0x08, UINT{D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING});
+    put(view, 0x10, viewOffset / 4);
+    put(view, 0x18, UINT{viewBytes / 4});
+    put(view, 0x1c, UINT{4});
+    put(view, 0x28, reinterpret_cast<UINT64>(source.data()));
+    using Srv = pc_compat::ScarlettDescriptorBridge::NativeSrv;
+    std::array<Srv, 4> result{};
+    std::array<std::thread, 4> threads;
+    std::atomic<unsigned> ready{0};
+    std::atomic<bool> go{false}, ok{true};
+    for (unsigned i = 0; i < threads.size(); ++i) {
+        threads[i] = std::thread([&, i] {
+            ready.fetch_add(1);
+            while (!go.load()) std::this_thread::yield();
+            if (FAILED(backing->Decode(resource.data(), view.data(), result[i]))) ok.store(false);
+        });
+    }
+    while (ready.load() != threads.size()) std::this_thread::yield();
+    go.store(true);
+    for (auto& thread : threads) thread.join();
+    if (!ok.load() || !result[0].resource) return 1;
+    for (auto& srv : result) {
+        if (srv.resource.Get() != result[0].resource.Get() ||
+            srv.desc.Buffer.FirstElement != 0 || srv.desc.Buffer.NumElements != viewBytes / 4) return 1;
+    }
+    if (result[0].resource->GetDesc().Width != viewBytes || backing->LiveUmaBufferBytes() != viewBytes) return 1;
+    // The old snapshot must survive a changed CPU source and a fresh decode.
+    source[viewOffset / 4] = 0x11223344u;
+    Srv changed{};
+    if (FAILED(backing->Decode(resource.data(), view.data(), changed)) || !changed.resource ||
+        changed.resource.Get() == result[0].resource.Get()) return 1;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+    auto desc = result[0].resource->GetDesc();
+    desc.Width = 2ull * viewBytes;
+    ComPtr<ID3D12Resource> readback;
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))) ||
+        FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) ||
+        FAILED(device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0, qd.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&list))) ||
+        FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return 2;
+    list->CopyBufferRegion(readback.Get(), 0, result[0].resource.Get(), 0, viewBytes);
+    list->CopyBufferRegion(readback.Get(), viewBytes, changed.resource.Get(), 0, viewBytes);
+    if (FAILED(list->Close())) return 2;
+    ID3D12CommandList* lists[]{list.Get()};
+    queue->ExecuteCommandLists(1, lists);
+    if (FAILED(queue->Signal(fence.Get(), 1)) ||
+        FAILED(fence->SetEventOnCompletion(1, nullptr))) return 2;
+    void* mapped = nullptr;
+    const D3D12_RANGE range{0, 2u * viewBytes};
+    if (FAILED(readback->Map(0, &range, &mapped)) || !mapped) return 2;
+    const auto* data = static_cast<const uint32_t*>(mapped);
+    const bool valid = data[0] == 0xabcdef01u && data[viewBytes / 4] == 0x11223344u &&
+        std::memcmp(data + 1, source.data() + viewOffset / 4 + 1, viewBytes - 4) == 0 &&
+        std::memcmp(data + viewBytes / 4, source.data() + viewOffset / 4, viewBytes) == 0;
+    const D3D12_RANGE noWrite{0, 0};
+    readback->Unmap(0, &noWrite);
+    if (!valid) return 1;
+    std::puts("PASS: four SRVs share one 64 KiB backing for a 16 MiB pool; old/new GPU readback exact");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     using TableMemo = pc_compat::d3d12_internal::uma_refresh_detail::ThreadLocalScratch;
@@ -3472,6 +3565,8 @@ int main(int argc, char** argv)
         const int binding = TestNativeBackingRetirement();
         return binding == 0 ? TestNativeSlotSubmissionRetirement() : binding;
     }
+    if (const int window = TestWindowedSrvBacking(); window != 0) return window;
+    if (argc == 2 && std::strcmp(argv[1], "--windowed-srv") == 0) return 0;
     if (const int backing = TestNativeBackingRetirement(); backing != 0) return backing;
     if (const int slots = TestNativeSlotSubmissionRetirement(); slots != 0) return slots;
     if (argc == 2 && std::strcmp(argv[1], "--cbv-wrap-oracle") == 0) {

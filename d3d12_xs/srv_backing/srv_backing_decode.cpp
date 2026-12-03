@@ -1894,10 +1894,40 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
 
     // 2) Upload committed UMA CPU memory into a cached Desktop UPLOAD buffer (with
     //    view-range windowing when the enclosing title buffer exceeds kMaxSingleUmaBufferBytes).
+    // Native SRV decoding can also refer to a small view of a large UMA pool.
+    // Upload the exact view first, but only if its complete element range is readable.
+    // Preserve the old whole-buffer fallback for partially committed ranges.
     const bool preferWindowedUpload =
-        allowUmaBufferSlab && viewByteSpan > 0ull && neededBytes > viewByteSpan &&
+        viewByteSpan > 0ull && neededBytes > viewByteSpan &&
         neededBytes > 64ull * 1024ull;
-    if (!preferWindowedUpload && neededBytes <= kMaxSingleUmaBufferBytes) {
+    if (!allowUmaBufferSlab && preferWindowedUpload && neededBytes <= kMaxSingleUmaBufferBytes) {
+        const UINT64 viewStartBytes = effectiveFirstElement * static_cast<UINT64>(elemBytes);
+        if (viewStartBytes <= UINT64_MAX - titleAddr) {
+            UINT count = effectiveNumElements;
+            UINT64 sliceBytes = 0ull;
+            UINT64 cpuWindowAddr = 0ull;
+            if (srv_backing::ProbeWindowedUmaBufferSpan(
+                    titleAddr + viewStartBytes, elemBytes, 0ull, count, sliceBytes, cpuWindowAddr) &&
+                count == effectiveNumElements && sliceBytes == viewByteSpan &&
+                pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(cpuWindowAddr, static_cast<size_t>(sliceBytes)).readable) {
+                Microsoft::WRL::ComPtr<ID3D12Resource> uploadBuf;
+                if (SUCCEEDED(GetOrCreateUploadBuffer(cpuWindowAddr, sliceBytes, uploadBuf)) && uploadBuf) {
+                    out.resource = std::move(uploadBuf);
+                    out.useDefaultDesc = false;
+                    out.desc.Format = viewFmt;
+                    out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                    out.desc.Shader4ComponentMapping = mapping;
+                    out.desc.Buffer = {0ull, count, effectiveStride, effectiveFlags};
+                    srv_backing::SetDecodedBufferMeta(
+                        outBufMeta, titleAddr, resByteSize, effectiveFirstElement, count,
+                        effectiveStride, effectiveFlags, 0ull, false);
+                    bufUmaUpload_.fetch_add(1u, std::memory_order_relaxed);
+                    return S_OK;
+                }
+            }
+        }
+    }
+    if ((!preferWindowedUpload || !allowUmaBufferSlab) && neededBytes <= kMaxSingleUmaBufferBytes) {
         UINT64 cpuBaseAddr = titleAddr;
         const auto baseProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(cpuBaseAddr, 1u);
         bool readable = baseProbe.readable;

@@ -242,6 +242,21 @@ bool ScarlettTranslatedPageDirectory::Impl::EnsureArenaSlotAvailable(
     if (!initialized || shuttingDown || !device) {
         return false;
     }
+    // One committed arena is enough to satisfy many concurrent page faults.
+    // Wait for the current grower instead of allocating a whole arena per fault.
+    while (pendingArenaAllocations != 0u) {
+        ++inFlightUnlockedOps;
+        arenaGrowthCv.wait(lock, [&] {
+            return pendingArenaAllocations == 0u || shuttingDown;
+        });
+        --inFlightUnlockedOps;
+        if (shuttingDown) {
+            if (inFlightUnlockedOps == 0u) shutdownCv.notify_all();
+            return false;
+        }
+        if (!initialized || !device) return false;
+        if (!freeArenaSlots.empty()) return true;
+    }
     const uint32_t pagesPerArena = static_cast<uint32_t>(config.arenaBytes / kPageBytes);
     const uint32_t reservedCapacity =
         static_cast<uint32_t>(arenas.size() + pendingArenaAllocations) * pagesPerArena;
@@ -288,6 +303,8 @@ bool ScarlettTranslatedPageDirectory::Impl::EnsureArenaSlotAvailable(
             }
         }
         --pendingArenaAllocations;
+        // Publication below is protected by the same mutex as the wait predicate.
+        arenaGrowthCv.notify_all();
 
         if (!allocOk || !initialized || shuttingDown || copies.size() >= config.maxCopies) {
             if (cpuMem) {
