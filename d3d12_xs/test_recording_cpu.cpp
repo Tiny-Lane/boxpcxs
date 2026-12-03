@@ -1,6 +1,7 @@
 #include "../common/reserve_for_append.h"
 #include "../common/recording_pointer_set.h"
 #include "scarlett_translated_shader_cache.h"
+#include "scarlett_compute_binding.h"
 #include "scarlett_fallback_sampler_heap.h"
 #include "scarlett_frame_timing.h"
 #include "d3d12_xs_abi.h"
@@ -448,6 +449,46 @@ bool TestGrowth()
     return exact == geometric && geometricAlloc < 40u && geometricMoves < 32768u;
 }
 
+bool TestTitleRootSlotBoundaries()
+{
+    using Constants = pc_compat::scarlett_compute::StagedRootConstants;
+    Constants constants;
+    TranslatedStagePlan plan;
+    plan.userDataDwords = 4u;
+    constexpr std::array<uint8_t, 4> slots{31u, 32u, 63u, 127u};
+    for (uint32_t i = 0; i < slots.size(); ++i) {
+        const UINT32 value = 0x12340000u + slots[i];
+        if (FAILED(constants.Stage(slots[i], std::span(&value, 1u), 63u))) return false;
+        plan.userData.push_back({i, slots[i], kRootKindConstants, 0u, 63u});
+    }
+    const UINT32 bad = 0xDEADBEEFu;
+    if (constants.Stage(128u, std::span(&bad, 1u), 0u) != E_INVALIDARG ||
+        constants.Stage(127u, std::span(&bad, 1u), 64u) != E_INVALIDARG) return false;
+    const UINT32 pair[] = {bad, bad};
+    if (constants.Stage(127u, pair, 63u) != E_INVALIDARG) return false;
+    std::array<uint32_t, kMaxUserDataDwords> packed{};
+    uint32_t count = 0;
+    auto getConst = [&](uint8_t slot, uint32_t dword, uint32_t& value) noexcept {
+        const UINT32* data = nullptr;
+        UINT size = 0;
+        if (!constants.TryGetPadded(slot, data, size) || dword >= size) return false;
+        value = data[dword];
+        return true;
+    };
+    auto noTable = [](uint8_t, uint32_t&, bool&) noexcept { return false; };
+    if (!FillTranslatedUserDataDwords(plan, getConst, noTable, packed, count) || count != slots.size())
+        return false;
+    for (uint32_t i = 0; i < count; ++i)
+        if (packed[i] != 0x12340000u + slots[i]) return false;
+    constants.Reset();
+    for (const UINT slot : slots) {
+        const UINT32* data = nullptr;
+        UINT size = 0;
+        if (constants.TryGetPadded(slot, data, size)) return false;
+    }
+    return true;
+}
+
 bool TestPacking()
 {
     TranslatedStagePlan plan;
@@ -486,8 +527,15 @@ bool TestPacking()
 }
 }
 
-int main()
+int main(int argc, char** argv)
 {
+    if (!TestTitleRootSlotBoundaries()) {
+        std::puts("FAIL S-18 title root staging and PC user-data packing");
+        return 1;
+    }
+    std::puts("PASS S-18 title root staging and PC user-data packing");
+    // CPU-only gate for parallel agents; the full suite creates a native heap.
+    if (argc == 2 && std::strcmp(argv[1], "--title-root-only") == 0) return 0;
     if (!TestSyncParamValidation()) {
         std::puts("FAIL GDKX sync stage, flags and range validation");
         return 1;

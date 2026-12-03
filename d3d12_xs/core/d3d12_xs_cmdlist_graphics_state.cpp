@@ -86,40 +86,33 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRoot32BitConstantsX(
                             streamHr, rootParameterIndex, num32BitValues, destOffsetIn32BitValues);
         return;
     }
-    constexpr UINT kStackConstantDwords = 64u;
-    UINT32 stackValues[kStackConstantDwords];
-    std::vector<UINT32> heapValues;
-    const UINT32* stagedPtr = nullptr;
-    if (num32BitValues > 0u) {
-        if (!pSrcData || num32BitValues > (std::numeric_limits<SIZE_T>::max)() / sizeof(UINT32)) {
-            self->RecordFailure("SetGraphicsRoot32BitConstantsX", 0x140, _ReturnAddress(),
-                                E_INVALIDARG, rootParameterIndex, num32BitValues, destOffsetIn32BitValues);
-            return;
-        }
-        UINT32* dst = stackValues;
-        if (num32BitValues > kStackConstantDwords) {
-            try {
-                heapValues.resize(num32BitValues);
-                dst = heapValues.data();
-            } catch (const std::bad_alloc&) {
-                self->RecordFailure("SetGraphicsRoot32BitConstantsX", 0x140, _ReturnAddress(),
-                                    E_OUTOFMEMORY, rootParameterIndex, num32BitValues, destOffsetIn32BitValues);
-                return;
-            }
-        }
-        const SIZE_T want = static_cast<SIZE_T>(num32BitValues) * sizeof(UINT32);
-        if (!pc_compat::detail::SehCopyCurrentProcessMemory(dst, pSrcData, want)) {
-            self->RecordFailure("SetGraphicsRoot32BitConstantsX", 0x140, _ReturnAddress(),
-                                E_INVALIDARG, rootParameterIndex, num32BitValues, destOffsetIn32BitValues);
-            return;
-        }
-        stagedPtr = dst;
+    using Constants = pc_compat::scarlett_compute::StagedRootConstants;
+    constexpr UINT kStackConstantDwords = Constants::kMaxDwordsPerParam;
+    if (rootParameterIndex >= Constants::kMaxParams ||
+        destOffsetIn32BitValues > kStackConstantDwords ||
+        num32BitValues > kStackConstantDwords - destOffsetIn32BitValues) {
+        self->RecordFailure("SetGraphicsRoot32BitConstantsX", 0x140, _ReturnAddress(),
+                            E_INVALIDARG, rootParameterIndex, num32BitValues, destOffsetIn32BitValues);
+        return;
     }
-
-    self->stagedGraphicsRootConstants.Stage(
+    if (num32BitValues == 0u) return;
+    UINT32 stackValues[kStackConstantDwords];
+    const SIZE_T want = static_cast<SIZE_T>(num32BitValues) * sizeof(UINT32);
+    if (!pSrcData || !pc_compat::detail::SehCopyCurrentProcessMemory(stackValues, pSrcData, want)) {
+        self->RecordFailure("SetGraphicsRoot32BitConstantsX", 0x140, _ReturnAddress(),
+                            E_INVALIDARG, rootParameterIndex, num32BitValues, destOffsetIn32BitValues);
+        return;
+    }
+    const UINT32* stagedPtr = stackValues;
+    const HRESULT stageHr = self->stagedGraphicsRootConstants.Stage(
         rootParameterIndex,
         std::span<const UINT32>(stagedPtr, num32BitValues),
         destOffsetIn32BitValues);
+    if (FAILED(stageHr)) {
+        self->RecordFailure("SetGraphicsRoot32BitConstantsX", 0x140, _ReturnAddress(),
+                            stageHr, rootParameterIndex, num32BitValues, destOffsetIn32BitValues);
+        return;
+    }
 
     bool canForwardNative = false;
     if (!self->desktopGraphicsRootClobbered && self->activeDesktopGraphicsRoot &&

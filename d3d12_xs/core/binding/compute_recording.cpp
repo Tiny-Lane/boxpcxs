@@ -463,19 +463,22 @@ void ComputeCommandRecording::StageDescriptorTable(UINT rootParamIndex, UINT64 b
     }
 }
 
-void ComputeCommandRecording::StageRoot32BitConstant(UINT rootParamIndex, UINT srcData, UINT destOffset) noexcept
+HRESULT ComputeCommandRecording::StageRoot32BitConstant(UINT rootParamIndex, UINT srcData, UINT destOffset) noexcept
 {
     const UINT32 value = srcData;
-    StageRoot32BitConstants(rootParamIndex, std::span<const UINT32>(&value, 1u), destOffset);
+    return StageRoot32BitConstants(rootParamIndex, std::span<const UINT32>(&value, 1u), destOffset);
 }
 
-void ComputeCommandRecording::StageRoot32BitConstants(UINT rootParamIndex, std::span<const UINT32> src, UINT destOffset) noexcept
+HRESULT ComputeCommandRecording::StageRoot32BitConstants(UINT rootParamIndex, std::span<const UINT32> src, UINT destOffset) noexcept
 {
-    if (rootParamIndex < kMaxRootTables) {
-        stagedConstants_.Stage(rootParamIndex, src, destOffset);
-        stagedConstantsDirty_[rootParamIndex] = true;
+    const HRESULT hr = stagedConstants_.Stage(rootParamIndex, src, destOffset);
+    if (SUCCEEDED(hr) && !src.empty()) {
+        if (rootParamIndex < stagedConstantsDirty_.size()) {
+            stagedConstantsDirty_[rootParamIndex] = true;
+        }
         ++stageConstEpoch_;
     }
+    return hr;
 }
 
 void ComputeCommandRecording::StageRootCbv(UINT rootParamIndex, UINT64 titleVa) noexcept

@@ -28,6 +28,7 @@
 #include <cstring>
 #include <cwchar>
 #include <map>
+#include <new>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -369,8 +370,10 @@ private:
 
 class StagedRootConstants {
 public:
-    static constexpr UINT kMaxParams = 32u;
-    static constexpr UINT kMaxDwordsPerParam = 64u;
+    // GDKX 261000 D3D12XBOX_ROOT_PARAMETER_MAX_INDEX = 127.
+    // This is the title namespace, not the desktop root signature DWORD cost.
+    static constexpr UINT kMaxParams = 128u;
+    static constexpr UINT kMaxDwordsPerParam = D3D12_MAX_ROOT_COST;
 
     struct Slot {
         bool bound = false;
@@ -378,41 +381,55 @@ public:
         std::array<UINT32, kMaxDwordsPerParam> values{};
     };
 
-    void Stage(UINT paramIndex, std::span<const UINT32> src, UINT destOffset) noexcept
+    HRESULT Stage(UINT paramIndex, std::span<const UINT32> src, UINT destOffset) noexcept
     {
-        if (paramIndex >= kMaxParams) {
-            return;
+        if (paramIndex >= kMaxParams || destOffset > kMaxDwordsPerParam ||
+            src.size() > kMaxDwordsPerParam - destOffset) {
+            return E_INVALIDARG;
         }
-        auto& slot = slots_[paramIndex];
-        slot.bound = true;
-        if (destOffset < kMaxDwordsPerParam && !src.empty()) {
-            const UINT copyCount = static_cast<UINT>((std::min)(
-                src.size(), static_cast<size_t>(kMaxDwordsPerParam - destOffset)));
-            std::memcpy(slot.values.data() + destOffset, src.data(),
-                        static_cast<size_t>(copyCount) * sizeof(UINT32));
-            slot.dwordCount = (std::max)(slot.dwordCount, destOffset + copyCount);
+        if (src.empty()) return S_OK;
+        Slot* slot = nullptr;
+        if (paramIndex < inlineSlots_.size()) {
+            slot = &inlineSlots_[paramIndex];
+        } else {
+            auto& entry = extendedSlots_[paramIndex - inlineSlots_.size()];
+            if (!entry) entry.reset(new (std::nothrow) Slot{});
+            if (!entry) return E_OUTOFMEMORY;
+            slot = entry.get();
         }
+        slot->bound = true;
+        std::memcpy(slot->values.data() + destOffset, src.data(), src.size_bytes());
+        slot->dwordCount = (std::max)(slot->dwordCount, destOffset + static_cast<UINT>(src.size()));
+        return S_OK;
     }
 
     bool TryGetPadded(UINT paramIndex, const UINT32*& outPtr, UINT& outStagedCount) const noexcept
     {
-        if (paramIndex >= kMaxParams || !slots_[paramIndex].bound) {
+        const Slot* slot = paramIndex >= kMaxParams ? nullptr :
+            (paramIndex < inlineSlots_.size() ? &inlineSlots_[paramIndex] :
+                extendedSlots_[paramIndex - inlineSlots_.size()].get());
+        if (!slot || !slot->bound) {
             outPtr = nullptr;
             outStagedCount = 0u;
             return false;
         }
-        outPtr = slots_[paramIndex].values.data();
-        outStagedCount = slots_[paramIndex].dwordCount;
+        outPtr = slot->values.data();
+        outStagedCount = slot->dwordCount;
         return true;
     }
 
     void Reset() noexcept
     {
-        slots_ = {};
+        inlineSlots_ = {};
+        extendedSlots_ = {};
     }
 
 private:
-    std::array<Slot, kMaxParams> slots_{};
+    // Keep the common low slots allocation-free. High slots allocate only when
+    // used, instead of multiplying the 64-DWORD matrix by four per command list.
+    static constexpr UINT kInlineParams = 32u;
+    std::array<Slot, kInlineParams> inlineSlots_{};
+    std::array<std::unique_ptr<Slot>, kMaxParams - kInlineParams> extendedSlots_{};
 };
 
 using ResolveRootGpuVaFn = bool (*)(
@@ -491,7 +508,8 @@ inline TranslatedComputeDispatchCounters& GetTranslatedComputeDispatchCounters()
 
 class ComputeCommandRecording {
 public:
-    static constexpr UINT kMaxRootTables = 32u;
+    static constexpr UINT kMaxRootTables = D3D12_MAX_ROOT_COST;
+    static constexpr UINT kMaxTitleRootParams = StagedRootConstants::kMaxParams;
 
     enum class DispatchOutcome {
         RecordedNative,
@@ -577,8 +595,8 @@ public:
         std::shared_ptr<const RootSignatureCatalog::Entry> entry) noexcept;
 
     void StageDescriptorTable(UINT rootParamIndex, UINT64 baseDescriptor) noexcept;
-    void StageRoot32BitConstant(UINT rootParamIndex, UINT srcData, UINT destOffset) noexcept;
-    void StageRoot32BitConstants(UINT rootParamIndex, std::span<const UINT32> src, UINT destOffset) noexcept;
+    HRESULT StageRoot32BitConstant(UINT rootParamIndex, UINT srcData, UINT destOffset) noexcept;
+    HRESULT StageRoot32BitConstants(UINT rootParamIndex, std::span<const UINT32> src, UINT destOffset) noexcept;
     void StageRootCbv(UINT rootParamIndex, UINT64 titleVa) noexcept;
     void StageRootSrv(UINT rootParamIndex, UINT64 titleVa) noexcept;
     void StageRootUav(UINT rootParamIndex, UINT64 titleVa) noexcept;
@@ -649,10 +667,10 @@ private:
     const void* activeTitlePso_ = nullptr;
     std::shared_ptr<const RootSignatureCatalog::Entry> activeRootEntry_;
     const void* activeTitleRoot_ = nullptr;
-    std::array<StagedTable, kMaxRootTables> stagedTables_{};
+    std::array<StagedTable, kMaxTitleRootParams> stagedTables_{};
     StagedRootConstants stagedConstants_{};
     std::array<bool, kMaxRootTables> stagedConstantsDirty_{};
-    std::array<StagedRootDescriptor, kMaxRootTables> stagedRootDescriptors_{};
+    std::array<StagedRootDescriptor, kMaxTitleRootParams> stagedRootDescriptors_{};
     std::array<D3D12_GPU_VIRTUAL_ADDRESS, kMaxRootTables> lastDesktopRootGpuVas_{};
     ID3D12PipelineState* lastDesktopPso_ = nullptr;
     ID3D12RootSignature* lastDesktopRoot_ = nullptr;

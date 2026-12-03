@@ -1589,6 +1589,26 @@ bool IsAmbientDepthViewFormat(DXGI_FORMAT fmt, bool defaultDepthView) noexcept
            (pc_compat::IsDepthStencilSrvViewFormat(fmt) && !pc_compat::IsStencilSrvViewFormat(fmt));
 }
 
+// Resolve the original mirror identity even when the bound SRV names stencil.
+bool TryReadAmbientToken(const AmbientBoundTable& tbl, UINT descIdx,
+    pc_compat::ScarlettDescriptorBridge::CpuMirrorToken& tok) noexcept
+{
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    if (!tbl.bound || tbl.titleHandle < 0x10000ull || descIdx >= tbl.resolvedCount) {
+        return false;
+    }
+    if (tbl.hasPrefetchedToken && tbl.prefetchedDescIndex == descIdx) {
+        tok = tbl.prefetchedToken;
+    } else if (!pc_compat::detail::SehCopyCurrentProcessMemory(
+                   &tok,
+                   reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(tbl.titleHandle)) +
+                       static_cast<SIZE_T>(descIdx) * sizeof(Bridge::CpuMirrorToken),
+                   sizeof(tok))) {
+        return false;
+    }
+    return tok.magic == Bridge::kCpuMirrorTokenMagic;
+}
+
 } // namespace
 
 bool TryResolveAmbientTableView(
@@ -1625,19 +1645,8 @@ bool TryResolveAmbientTableView(
         UINT64{tbl.heapIndex} + UINT64{descIdx} >= UINT64{viewHeapSize}) {
         return false;
     }
-    using Bridge = pc_compat::ScarlettDescriptorBridge;
-    Bridge::CpuMirrorToken tok{};
-    if (tbl.hasPrefetchedToken && tbl.prefetchedDescIndex == descIdx) {
-        // Reuse the mirror token already read during compute table resolution.
-        tok = tbl.prefetchedToken;
-    } else if (!pc_compat::detail::SehCopyCurrentProcessMemory(
-                   &tok,
-                   reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(tbl.titleHandle)) +
-                       static_cast<SIZE_T>(descIdx) * sizeof(Bridge::CpuMirrorToken),
-                   sizeof(tok))) {
-        return false;
-    }
-    if (tok.magic != Bridge::kCpuMirrorTokenMagic) {
+    pc_compat::ScarlettDescriptorBridge::CpuMirrorToken tok{};
+    if (!TryReadAmbientToken(tbl, descIdx, tok)) {
         return false;
     }
     ComPtr<ID3D12Resource> res;
@@ -1699,26 +1708,59 @@ bool TryFindAmbientDepthFallbackView(
     ComPtr<ID3D12Resource>* outResource,
     UINT* outFirstMip) noexcept
 {
-    if (preferredSlot.rootParam >= ambientTables.size()) {
+    outResDesc = {};
+    outViewFormat = DXGI_FORMAT_UNKNOWN;
+    outGpuHandle = {};
+    if (outResource) outResource->Reset();
+    if (outFirstMip) *outFirstMip = 0u;
+    if (!descriptors || !viewHeap || descriptorIncrement == 0u ||
+        preferredSlot.rootParam >= ambientTables.size()) {
         return false;
     }
     const auto& table = ambientTables[preferredSlot.rootParam];
-    if (!table.bound || table.heapIndex >= viewHeapSize) {
+    const UINT preferredIndex = preferredSlot.DescriptorIndex();
+    if (!table.bound || UINT64{table.heapIndex} + preferredIndex >= viewHeapSize) {
         return false;
     }
-    // The primary slot can name the stencil plane. Inspect only the bound depth
-    // table and require a depth-stencil backing so same-size R32 color is excluded.
+    pc_compat::ScarlettDescriptorBridge::CpuMirrorToken token{};
+    if (!TryReadAmbientToken(table, preferredIndex, token)) return false;
+    D3D12_SHADER_RESOURCE_VIEW_DESC preferredSrv{};
+    ComPtr<ID3D12Resource> preferredResource;
+    descriptors->InspectCpuMirrorSrv(token, preferredSrv, preferredResource);
+    if (!preferredResource) return false;
+    const auto preferredDesc = preferredResource->GetDesc();
+    ResolvedTextureSubresourceView preferredView{};
+    // Only a known stencil binding can identify the corresponding depth plane.
+    // A different DSV with equal dimensions is never evidence of identity.
+    if (!(preferredDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+        !pc_compat::IsStencilSrvViewFormat(preferredSrv.Format) ||
+        !ResolveTexture2DSrvSubresourceView(preferredDesc, preferredSrv, preferredView) ||
+        preferredView.planeSlice != 1u ||
+        preferredView.viewDesc.Width != targetWidth ||
+        preferredView.viewDesc.Height != targetHeight) {
+        return false;
+    }
     constexpr UINT kMaxFallbackSlots = 512u;
     const UINT count = (std::min)({table.resolvedCount, viewHeapSize - table.heapIndex, kMaxFallbackSlots});
     for (UINT i = 0u; i < count; ++i) {
-        if (i == preferredSlot.DescriptorIndex()) {
-            continue;
-        }
+        if (i == preferredIndex) continue;
+        D3D12_RESOURCE_DESC candidateDesc{};
+        DXGI_FORMAT candidateFormat{};
+        D3D12_GPU_DESCRIPTOR_HANDLE candidateHandle{};
+        ComPtr<ID3D12Resource> candidateResource;
+        UINT candidateMip = 0u;
         if (TryResolveAmbientTableView(descriptors, viewHeap, descriptorIncrement, viewHeapSize,
                 ambientTables, {preferredSlot.rootParam, i * 8u}, false,
-                outResDesc, outViewFormat, outGpuHandle, outResource, outFirstMip) &&
-            (outResDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u &&
-            outResDesc.Width == targetWidth && outResDesc.Height == targetHeight) {
+                candidateDesc, candidateFormat, candidateHandle, &candidateResource, &candidateMip) &&
+            candidateResource.Get() == preferredResource.Get() &&
+            candidateMip == preferredView.firstMip &&
+            candidateDesc.MipLevels == preferredView.viewDesc.MipLevels &&
+            candidateDesc.Width == targetWidth && candidateDesc.Height == targetHeight) {
+            outResDesc = candidateDesc;
+            outViewFormat = candidateFormat;
+            outGpuHandle = candidateHandle;
+            if (outResource) *outResource = std::move(candidateResource);
+            if (outFirstMip) *outFirstMip = candidateMip;
             return true;
         }
     }
@@ -2270,7 +2312,7 @@ void BuildPreResolvedComputeBinding(
     if (plan.memory.Required()) {
         const UINT paramLimit = static_cast<UINT>((std::min)(
             activeRoot.params.size(),
-            static_cast<size_t>(pc_compat::scarlett_compute::ComputeCommandRecording::kMaxRootTables)));
+            static_cast<size_t>(pc_compat::scarlett_compute::ComputeCommandRecording::kMaxTitleRootParams)));
         for (UINT slot = 0u; slot < paramLimit; ++slot) {
             if (activeRoot.params[slot].type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
                 out.memBuilderUavRootSlots.push_back(static_cast<uint8_t>(slot));
