@@ -295,37 +295,42 @@ bool TestRealDspGainAndMemoryBounds(const ChadApi& api)
     desc.inputBuffer = data.data();
     desc.outputBuffer = memory.data() + 14;
     memory[14] = memory[15] = memory[16] = 42.0f;
-    CHECK(api.submit(stream, &desc, &id) == S_OK);
-    CHECK(id == 2u && status->lastSubmittedCommandSequence == id && status->lastProcessedCommandSequence == id);
-    CHECK(memory[14] == 0.0f && memory[15] == 0.0f && memory[16] == 42.0f);
+    CHECK(api.submit(stream, &desc, &id) == E_INVALIDARG);
+    CHECK(id == 0u && status->lastSubmittedCommandSequence == 1u && status->lastProcessedCommandSequence == 1u);
+    CHECK(memory[14] == 42.0f && memory[15] == 42.0f && memory[16] == 42.0f);
 
     desc.inputBuffer = reinterpret_cast<const void*>(1u);
     desc.outputBuffer = data.data();
     desc.blockBufferMultiplier = memory.data();
-    CHECK(api.submit(stream, &desc, &id) == S_OK);
-    CHECK(id == 3u && status->lastSubmittedCommandSequence == id && status->lastProcessedCommandSequence == id);
-    const std::array<float, 5> silenceWithGuard{0.0f, 0.0f, 0.0f, 0.0f, 42.0f};
-    CHECK(data == silenceWithGuard);
+    CHECK(api.submit(stream, &desc, &id) == E_INVALIDARG);
+    CHECK(id == 0u && status->lastSubmittedCommandSequence == 1u && status->lastProcessedCommandSequence == 1u);
+    CHECK(data == expected);
+    desc.inputBuffer = nullptr;
+    desc.blockBufferMultiplier = nullptr;
+    CHECK(api.submit(stream, &desc, &id) == E_INVALIDARG);
+    desc.inputBuffer = data.data();
+    desc.outputBuffer = nullptr;
+    CHECK(api.submit(stream, &desc, &id) == E_INVALIDARG);
+    desc.outputBuffer = data.data();
+    CHECK(api.submit(stream, &desc, nullptr) == E_POINTER);
 
     const XDspActivateConfig unknownConfig{1u, 8u, 2u, 2u, 2u, reinterpret_cast<const void*>(1u)};
     XDspStreamStatus* unknownStatus = nullptr;
     HANDLE unknown = nullptr;
-    CHECK(api.activate(session, &unknownConfig, &unknownStatus, &unknown) == S_OK);
-    data.fill(42.0f);
-    desc.blockBufferMultiplier = nullptr;
-    CHECK(api.submit(unknown, &desc, &id) == S_OK);
-    CHECK(data == silenceWithGuard && id == 1u &&
-          unknownStatus->lastSubmittedCommandSequence == id && unknownStatus->lastProcessedCommandSequence == id);
-
+    CHECK(api.activate(session, &unknownConfig, &unknownStatus, &unknown) == XDSP_E_INVALID_IMPULSE_RESPONSE_LENGTH);
+    CHECK(unknown == nullptr && unknownStatus == nullptr);
+    CHECK(api.activate(session, nullptr, &unknownStatus, &unknown) == E_INVALIDARG);
+    auto fft = gainConfig;
+    fft.streamType = 2u;
+    fft.channels = 1u;
+    CHECK(api.activate(session, &fft, &unknownStatus, &unknown) == E_NOTIMPL);
     CHECK(api.deactivate(stream) == S_OK);
-    CHECK(status->lastSubmittedCommandSequence == 3u && status->lastProcessedCommandSequence == 3u &&
+    CHECK(status->lastSubmittedCommandSequence == 1u && status->lastProcessedCommandSequence == 1u &&
           status->result == S_OK);
-    CHECK(api.disconnect(session) == XDSP_E_NOT_ALL_HANDLES_DEACTIVATED);
-    CHECK(api.deactivate(unknown) == S_OK);
     CHECK(api.disconnect(session) == S_OK);
-    CHECK(api.submit(unknown, &desc, &id) == E_HANDLE);
+    CHECK(api.submit(stream, &desc, &id) == E_HANDLE);
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
-    std::puts("PASS: real-DSP stereo gain, session selection, in-place buffers, bounds, fallback and status lifetime");
+    std::puts("PASS: real-DSP stereo gain, bounds, unsupported activation rejection and status lifetime");
     return true;
 }
 
@@ -424,16 +429,12 @@ bool TestRealDspFftIr(const ChadApi& api)
     CHECK(std::fabs(output[1]) < 1e-5f && std::fabs(output[2]) < 1e-5f && std::fabs(output[3]) < 1e-5f);
 
     CHECK(api.deactivate(stream) == S_OK);
-    config.irSamples = 1024u; // Unverified mode-2 layout follows the legacy path.
+    config.irSamples = 1024u; // Reject unsupported mode-2 IR length instead of reporting silence.
     config.irDataPtr = reinterpret_cast<const void*>(1u);
-    CHECK(api.activate(session, &config, &status, &stream) == S_OK);
-    CHECK(api.submit(stream, &desc, &id) == S_OK);
-    const std::array<float, 4> silence{};
-    CHECK(output == silence && id == 1u &&
-          status->lastSubmittedCommandSequence == id && status->lastProcessedCommandSequence == id);
-    CHECK(api.deactivate(stream) == S_OK);
+    CHECK(api.activate(session, &config, &status, &stream) == XDSP_E_INVALID_IMPULSE_RESPONSE_LENGTH);
+    CHECK(status == nullptr && stream == nullptr);
     CHECK(api.disconnect(session) == S_OK);
-    std::puts("PASS: real-DSP 2048-float FFT-IR partition and fallback for unverified mode-2 layout");
+    std::puts("PASS: real-DSP 2048-float FFT-IR partition and rejection of unsupported layout");
     return true;
 }
 
@@ -510,7 +511,7 @@ bool TestLongMode0IrTruncationAndFallback(const ChadApi& api)
     CHECK(std::fabs(out[1] - 0.25f) < 1e-5f);
     CHECK(std::fabs(out[2] - 0.0f) < 1e-5f);
 
-    // 2. mode=0, irSamples=208896 with all-zero IR buffer -> must fall back to gain-scaled passthrough, not silence.
+    // 2. An all-zero IR is valid and produces zero convolution output.
     std::vector<float> zeroIr(208896u, 0.0f);
     XDspActivateConfig cfgZeroIr{1u, 0u, 1024u, 1u, static_cast<UINT32>(zeroIr.size()), zeroIr.data()};
     XDspStreamStatus* statusZero = nullptr;
@@ -523,26 +524,19 @@ bool TestLongMode0IrTruncationAndFallback(const ChadApi& api)
     CHECK(api.submit(streamZero, &descGain, &cmdId) == S_OK);
     CHECK(cmdId == 1u && statusZero->lastSubmittedCommandSequence == 1u &&
           statusZero->lastProcessedCommandSequence == 1u && statusZero->result == S_OK);
-    CHECK(std::fabs(out[0] - 0.4f) < 1e-5f);
-    CHECK(std::fabs(out[1] - (-0.2f)) < 1e-5f);
+    CHECK(std::all_of(out.begin(), out.end(), [](float v) { return std::fabs(v) < 1e-5f; }));
 
-    // 3. mode=0, irSamples=145408 with unreadable irDataPtr -> must fall back cleanly to gain-scaled passthrough.
+    // 3. An unreadable long IR must fail activation.
     XDspActivateConfig cfgBadPtr{1u, 0u, 1024u, 1u, 145408u, reinterpret_cast<const void*>(1u)};
     XDspStreamStatus* statusBad = nullptr;
     HANDLE streamBad = nullptr;
-    CHECK(api.activate(session, &cfgBadPtr, &statusBad, &streamBad) == S_OK);
-    std::fill(out.begin(), out.end(), 0.0f);
-    CHECK(api.submit(streamBad, &descGain, &cmdId) == S_OK);
-    CHECK(cmdId == 1u && statusBad->lastSubmittedCommandSequence == 1u &&
-          statusBad->lastProcessedCommandSequence == 1u && statusBad->result == S_OK);
-    CHECK(std::fabs(out[0] - 0.4f) < 1e-5f);
-    CHECK(std::fabs(out[1] - (-0.2f)) < 1e-5f);
+    CHECK(api.activate(session, &cfgBadPtr, &statusBad, &streamBad) == E_INVALIDARG);
+    CHECK(statusBad == nullptr && streamBad == nullptr);
 
     CHECK(api.deactivate(streamTrunc) == S_OK);
     CHECK(api.deactivate(streamZero) == S_OK);
-    CHECK(api.deactivate(streamBad) == S_OK);
     CHECK(api.disconnect(session) == S_OK);
-    std::puts("PASS: mode=0 irSamples>2048 truncation to 2048 taps and passthrough fallback verified");
+    std::puts("PASS: long IR compatibility cap, zero IR output, and invalid pointer rejection");
     return true;
 }
 

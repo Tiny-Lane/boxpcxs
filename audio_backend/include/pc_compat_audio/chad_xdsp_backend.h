@@ -100,7 +100,6 @@ private:
     struct StreamSlot {
         XDspStreamId       id                = kInvalidXDspStreamId;
         bool               active            = false;
-        XDspActivateConfig config{};
         uint32_t           blockSamples      = kXDspDefaultBlockSamples;
         uint32_t           channels          = 1u;
         uint32_t           nextCommandId     = 1u;

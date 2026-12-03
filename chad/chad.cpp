@@ -89,7 +89,6 @@ HRESULT BackendResult(audio::AudioStatus status) noexcept
 
 // Keep the backend away from caller-owned audio buffers and the public status block.
 struct SoftwareDsp {
-    std::vector<float> impulseResponse;
     std::vector<float> input;
     std::vector<float> output;
     std::vector<float> tapInterleaved;
@@ -184,10 +183,16 @@ struct XDspSession {
 HRESULT InitializeSoftwareDsp(XDspStream& stream, const XDspSession& session, const XDspActivateConfig& cfg)
 {
     const std::size_t samples = static_cast<std::size_t>(cfg.blockSize) * cfg.channels;
-    if (!session.softwareDsp || cfg.streamType != 1u || cfg.blockSize == 0u || cfg.blockSize > kMaxBlockSamples ||
-        cfg.channels == 0u || cfg.channels > audio::kMaxMixChannels || samples > XDSP_MAX_OUTPUT_ZERO_BYTES / sizeof(float)) {
-        return S_OK;
+    if (cfg.blockSize == 0u || cfg.blockSize > kMaxBlockSamples ||
+        (cfg.blockSize & (cfg.blockSize - 1u)) != 0u ||
+        cfg.channels == 0u || cfg.channels > 2u || samples > XDSP_MAX_OUTPUT_ZERO_BYTES / sizeof(float)) {
+        return E_INVALIDARG;
     }
+    if (cfg.streamType != 1u) {
+        return cfg.streamType == 2u || cfg.streamType == 3u ? E_NOTIMPL : E_INVALIDARG;
+    }
+    if ((cfg.irDataPtr == nullptr) != (cfg.irSamples == 0u)) return E_INVALIDARG;
+    if (!session.softwareDsp) return S_OK; // Explicit diagnostic opt-out only.
 
     const bool noImpulseResponse = !cfg.irDataPtr && cfg.irSamples == 0u;
     const bool validDirectIr = cfg.irDataPtr && cfg.irSamples > 0u && cfg.irSamples <= kMaxIrTaps;
@@ -199,11 +204,11 @@ HRESULT InitializeSoftwareDsp(XDspStream& stream, const XDspSession& session, co
                                      cfg.irSamples >= kFftIrPartitionFloats &&
                                      (cfg.irSamples % kFftIrPartitionFloats) == 0u);
     if (!validDirect && !validLegacyFftIr && !validScarlettFftIr) {
-        return S_OK;
+        return XDSP_E_INVALID_IMPULSE_RESPONSE_LENGTH;
     }
 
     auto dsp = std::make_unique<SoftwareDsp>();
-    auto& ir = dsp->impulseResponse;
+    std::vector<float> ir;
     UINT32 effectiveIrSamples = 0u;
     UINT32 effectiveMode = cfg.mode;
     if (validScarlettFftIr) {
@@ -213,27 +218,13 @@ HRESULT InitializeSoftwareDsp(XDspStream& stream, const XDspSession& session, co
         const UINT32 copyFloats = std::min<UINT32>(cfg.irSamples, kMaxFftIrFloats);
         std::vector<float> cappedSpec(copyFloats);
         const std::size_t capBytes = cappedSpec.size() * sizeof(float);
-        bool usableSpec = session.ClampToMemory(cfg.irDataPtr, capBytes) == capBytes &&
-                          SafeCopyBytes(cappedSpec.data(), cfg.irDataPtr, capBytes);
-        if (usableSpec) {
-            bool hasNonZero = false;
-            for (float v : cappedSpec) {
-                if (!std::isfinite(v)) {
-                    usableSpec = false;
-                    break;
-                }
-                if (std::fabs(v) > 0.0f) {
-                    hasNonZero = true;
-                }
-            }
-            usableSpec = usableSpec && hasNonZero;
+        if (session.ClampToMemory(cfg.irDataPtr, capBytes) != capBytes ||
+            !SafeCopyBytes(cappedSpec.data(), cfg.irDataPtr, capBytes) ||
+            !std::all_of(cappedSpec.begin(), cappedSpec.end(), [](float v) { return std::isfinite(v); })) {
+            return E_INVALIDARG;
         }
-        if (usableSpec) {
-            ir = std::move(cappedSpec);
-            effectiveIrSamples = copyFloats;
-        } else {
-            effectiveMode = 0u;
-        }
+        ir = std::move(cappedSpec);
+        effectiveIrSamples = copyFloats;
         PC_COMPAT_AUDIO_TRACE("chad.dll", "XDspActivate phase=fft_ir",
                               "mode=%u origIrSamples=%u usedSpecFloats=%u fallback=%s",
                               cfg.mode, cfg.irSamples, effectiveIrSamples,
@@ -241,26 +232,13 @@ HRESULT InitializeSoftwareDsp(XDspStream& stream, const XDspSession& session, co
     } else if (longDirectIr) {
         std::vector<float> cappedIr(kMaxIrTaps);
         const std::size_t capBytes = cappedIr.size() * sizeof(float);
-        bool usableIr = cfg.irDataPtr != nullptr &&
-                        session.ClampToMemory(cfg.irDataPtr, capBytes) == capBytes &&
-                        SafeCopyBytes(cappedIr.data(), cfg.irDataPtr, capBytes);
-        if (usableIr) {
-            bool hasNonZero = false;
-            for (float v : cappedIr) {
-                if (!std::isfinite(v) || std::fabs(v) > 16.0f) {
-                    usableIr = false;
-                    break;
-                }
-                if (std::fabs(v) > 0.0f) {
-                    hasNonZero = true;
-                }
-            }
-            usableIr = usableIr && hasNonZero;
+        if (session.ClampToMemory(cfg.irDataPtr, capBytes) != capBytes ||
+            !SafeCopyBytes(cappedIr.data(), cfg.irDataPtr, capBytes) ||
+            !std::all_of(cappedIr.begin(), cappedIr.end(), [](float v) { return std::isfinite(v); })) {
+            return E_INVALIDARG;
         }
-        if (usableIr) {
-            ir = std::move(cappedIr);
-            effectiveIrSamples = kMaxIrTaps;
-        }
+        ir = std::move(cappedIr);
+        effectiveIrSamples = kMaxIrTaps;
         PC_COMPAT_AUDIO_TRACE("chad.dll", "XDspActivate phase=long_ir",
                               "origIrSamples=%u usedIrTaps=%u fallback=%s",
                               cfg.irSamples, effectiveIrSamples,
@@ -402,15 +380,7 @@ public:
         }
 
         XDspActivateConfig cfg{};
-        if (config) {
-            if (!SafeCopyBytes(&cfg, config, sizeof(cfg))) {
-                return E_INVALIDARG;
-            }
-        } else {
-            cfg.streamType = 1u;
-            cfg.blockSize = XDSP_DEFAULT_BLOCK_SAMPLES;
-            cfg.channels = 1u;
-        }
+        if (!config || !SafeCopyBytes(&cfg, config, sizeof(cfg))) return E_INVALIDARG;
 
         const std::uintptr_t skey = ValidateKey(sessionHandle, kSessionHandleTag);
         if (skey == 0u) {
@@ -737,6 +707,7 @@ HRESULT WINAPI XDspSubmitCommand(
                           "stream=%p commandDesc=%p outCommandId=%p",
                           streamHandle, commandDesc, outCommandId);
     try {
+        if (!outCommandId) return E_POINTER;
         if (outCommandId) {
             const UINT32 zero = 0u;
             if (!SafeCopyBytes(outCommandId, &zero, sizeof(zero))) {
@@ -769,6 +740,7 @@ HRESULT WINAPI XDspSubmitCommand(
         bool truncated = false;
         bool fastSkipped = false;
         const bool hasMultiplier = (desc.blockBufferMultiplier != nullptr);
+        if (!desc.inputBuffer || !desc.outputBuffer || hasMultiplier) return E_INVALIDARG;
         const UINT32 blkSamples = stream->blockSamples;
         const UINT32 blkChannels = stream->channels;
         if (desc.outputBuffer) {
@@ -776,7 +748,8 @@ HRESULT WINAPI XDspSubmitCommand(
             const std::size_t targetBytes = session->ClampToMemory(
                 desc.outputBuffer, std::min<std::size_t>(blockBytes, XDSP_MAX_OUTPUT_ZERO_BYTES));
             truncated = (targetBytes != blockBytes);
-            if (stream->dsp && desc.inputBuffer && !hasMultiplier && targetBytes == blockBytes) {
+            if (targetBytes != blockBytes) return E_INVALIDARG;
+            if (stream->dsp) {
                 if (session->ClampToMemory(desc.inputBuffer, blockBytes) != blockBytes) {
                     return E_INVALIDARG;
                 }

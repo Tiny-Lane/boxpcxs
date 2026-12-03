@@ -470,7 +470,6 @@ AudioStatus ChadXdspBackend::Activate(
     }
 
     auto slot = std::make_shared<StreamSlot>();
-    slot->config = cfg;
     slot->blockSamples = (cfg.blockSize > 0u && cfg.blockSize <= 8192u) ? cfg.blockSize : kXDspDefaultBlockSamples;
     slot->channels = (cfg.channels > 0u && cfg.channels <= kMaxMixChannels) ? cfg.channels : 1u;
     slot->active = true;
