@@ -199,8 +199,21 @@ AudioStatus AcpShapeBackend::RegisterExternalMapping(
     entry.flags     = flags;
     entry.owned     = false;
 
-    virtToMap_[entry.virtStart] = entry;
-    apuToMap_[entry.apuStart] = entry;
+    try {
+        const auto [virtIt, inserted] = virtToMap_.emplace(entry.virtStart, entry);
+        if (!inserted) return AudioStatus::InvalidArg;
+        try {
+            if (!apuToMap_.emplace(entry.apuStart, entry).second) {
+                virtToMap_.erase(virtIt);
+                return AudioStatus::InvalidArg;
+            }
+        } catch (...) {
+            virtToMap_.erase(virtIt);
+            throw;
+        }
+    } catch (const std::bad_alloc&) {
+        return AudioStatus::OutOfMemory;
+    }
     if (entry.apuEnd > nextApuAddr_ && entry.apuEnd < kApuAddressMaxLimit) {
         nextApuAddr_ = static_cast<ApuAddress>(AlignUpU64(entry.apuEnd, kApuCacheLineAlignment));
     }

@@ -41,6 +41,37 @@ HRESULT ApuHeapManager::CreateHeap(UINT32 cachedSizeInBytes, UINT32 nonCachedSiz
     return S_OK;
 }
 
+HRESULT ApuHeapManager::EnsureInitialized()
+{
+    if (initialized_.load(std::memory_order_acquire)) return S_OK;
+    std::unique_lock lock(mutex_);
+    if (initialized_) return S_OK;
+    EnsureSystemGranularityLocked();
+    return LazyInitLocked();
+}
+
+HRESULT ApuHeapManager::GetState(ApuHeapState* state, UINT32 flags) const noexcept
+{
+    if (!state || (flags != APU_ALLOC_CACHED && flags != APU_ALLOC_NONCACHED)) return E_INVALIDARG;
+    const PoolKind pool = flags == APU_ALLOC_CACHED ? PoolKind::Cached : PoolKind::NonCached;
+    ApuHeapState out{};
+    std::shared_lock lock(mutex_);
+    if (!initialized_) return APU_E_HEAP_NOT_ALLOCATED;
+    for (const auto& seg : segments_) {
+        if (seg.pool != pool) continue;
+        size_t freeBytes = 0u;
+        for (const auto& range : seg.freeList) {
+            freeBytes += range.size;
+            out.maximumBlockSizeAvailable = std::max(out.maximumBlockSizeAvailable, static_cast<UINT32>(range.size));
+        }
+        out.bytesFree += static_cast<UINT32>(freeBytes);
+        out.bytesAllocated += static_cast<UINT32>(seg.capacity - freeBytes);
+        out.allocationCount += static_cast<UINT32>(seg.allocationCount);
+    }
+    // Alignment padding stays on the free list, so no bytes are permanently lost.
+    return SafeCopyBytes(state, &out, sizeof(out)) ? S_OK : E_INVALIDARG;
+}
+
 HRESULT ApuHeapManager::Alloc(void** virtualAddress,
                               APU_ADDRESS* apuAddress,
                               UINT32 sizeInBytes,
@@ -124,7 +155,9 @@ HRESULT ApuHeapManager::Free(void* virtualAddress, bool shapeContext)
     }
     AudioHostController::Instance().UnregisterApuMapping(virtualAddress);
 
-    ReturnRangeToSegmentLocked(segments_[rec.segmentIndex], rec.offsetInSegment, rec.size);
+    auto& seg = segments_[rec.segmentIndex];
+    ReturnRangeToSegmentLocked(seg, rec.offsetInSegment, rec.size);
+    --seg.allocationCount;
     return S_OK;
 }
 
@@ -387,6 +420,19 @@ HRESULT ApuHeapManager::TryAllocFromSegmentLocked(size_t segIndex,
             return E_OUTOFMEMORY;
         }
 
+        // Reserve every fallible metadata allocation before publishing either
+        // index. Free never allocates: a segment reserves room for its maximum
+        // possible free-range count while accepting each allocation.
+        const auto reserveFor = [](auto& values, size_t needed) {
+            if (values.capacity() < needed) values.reserve(std::max(needed, values.capacity() * 2u));
+        };
+        try {
+            reserveFor(virtSorted_, virtSorted_.size() + 1u);
+            reserveFor(apuSorted_, apuSorted_.size() + 1u);
+            reserveFor(seg.freeList, seg.allocationCount + 2u);
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
         if (!VirtualAlloc(reinterpret_cast<void*>(commitStart),
                           commitEnd - commitStart,
                           MEM_COMMIT,
@@ -396,6 +442,9 @@ HRESULT ApuHeapManager::TryAllocFromSegmentLocked(size_t segIndex,
 
         void* const ptr = reinterpret_cast<void*>(alignedVirt);
         std::memset(ptr, 0, sizeInBytes);
+        const UINT32 regFlags = (seg.pool == PoolKind::NonCached) ? APU_ALLOC_NONCACHED : APU_ALLOC_CACHED;
+        const HRESULT registered = AudioHostController::Instance().RegisterApuMapping(ptr, apuAddr, sizeInBytes, regFlags);
+        if (FAILED(registered)) return registered;
 
         const size_t tailOffset = allocOffset + sizeInBytes;
         const size_t tailSize = (range.offset + range.size) - tailOffset;
@@ -430,9 +479,7 @@ HRESULT ApuHeapManager::TryAllocFromSegmentLocked(size_t segIndex,
             [](const AllocRecord& r, APU_ADDRESS target) noexcept { return r.apuStart < target; });
         apuSorted_.insert(aPos, rec);
 
-        const UINT32 regFlags = (seg.pool == PoolKind::NonCached) ? APU_ALLOC_NONCACHED : APU_ALLOC_CACHED;
-        AudioHostController::Instance().RegisterApuMapping(ptr, apuAddr, sizeInBytes, regFlags);
-
+        ++seg.allocationCount;
         *outVirt = ptr;
         if (outApu) {
             *outApu = apuAddr;

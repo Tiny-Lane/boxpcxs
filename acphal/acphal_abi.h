@@ -58,6 +58,15 @@ inline constexpr UINT32 APU_CACHE_LINE_ALIGNMENT       = 64u;
 inline constexpr UINT32 APU_XMA_BUFFER_ALIGNMENT       = 2048u;
 inline constexpr UINT32 APU_PAGE_SIZE                  = 4096u;
 
+struct ApuHeapState {
+    UINT32 bytesFree;
+    UINT32 bytesAllocated;
+    UINT32 bytesLost;
+    UINT32 maximumBlockSizeAvailable;
+    UINT32 allocationCount;
+};
+static_assert(sizeof(ApuHeapState) == 20u);
+
 // ---------------------------------------------------------------------------
 // Documented SHAPE Hardware Audio Engine Context Layouts (64-byte aligned)
 // ---------------------------------------------------------------------------
@@ -478,6 +487,7 @@ HRESULT STDAPICALLTYPE ApuAlloc(void** virtualAddress,
                                 UINT32 flags);
 HRESULT STDAPICALLTYPE ApuCreateHeap(UINT32 cachedSizeInBytes, UINT32 nonCachedSizeInBytes);
 void STDAPICALLTYPE ApuFree(void* virtualAddress);
+HRESULT STDAPICALLTYPE ApuHeapGetState(ApuHeapState* state, UINT32 flags);
 bool STDAPICALLTYPE ApuIsVirtualAddressValid(const void* virtualAddress,
                                              UINT32 physicalAlignmentInBytes);
 void* STDAPICALLTYPE ApuMapApuAddress(APU_ADDRESS apuAddress);

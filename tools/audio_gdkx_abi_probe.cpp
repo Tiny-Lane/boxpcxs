@@ -126,7 +126,13 @@ int wmain(int argc, wchar_t** argv) {
     auto alloc = load<decltype(&ApuAlloc)>(acp, "ApuAlloc", 4);
     auto freeAlloc = load<decltype(&ApuFree)>(acp, "ApuFree", 6);
     CHECK(createHeap && alloc && freeAlloc);
+    auto heapState = std::bit_cast<decltype(&ApuHeapGetState)>(GetProcAddress(acp, "ApuHeapGetState"));
+    CHECK(heapState);
+    static_assert(sizeof(ApuHeapState) == 20u);
+    ApuHeapState hs{};
+    CHECK(heapState(&hs, APU_ALLOC_CACHED) == APU_E_HEAP_NOT_ALLOCATED);
     CHECK(createHeap(4u * 1024u * 1024u, 0u) == S_OK);
+    CHECK(heapState(&hs, APU_ALLOC_CACHED) == S_OK && hs.bytesFree == 4u * 1024u * 1024u && hs.allocationCount == 0u);
     CHECK(createHeap(65536u, 0u) == APU_E_HEAP_ALREADY_ALLOCATED);
     void* ptr{};
     APU_ADDRESS address{};
@@ -135,8 +141,11 @@ int wmain(int argc, wchar_t** argv) {
     CHECK((address & 0x1fffffu) == 0u && (reinterpret_cast<uintptr_t>(ptr) & 0x1fffffu) == 0u);
     auto map = load<decltype(&ApuMapVirtualAddress)>(acp, "ApuMapVirtualAddress", 9);
     CHECK(map && map(ptr) == address);
+    CHECK(heapState(&hs, APU_ALLOC_CACHED) == S_OK && hs.bytesAllocated == 4096u && hs.allocationCount == 1u);
+    CHECK(hs.bytesFree + hs.bytesAllocated == 4u * 1024u * 1024u);
     freeAlloc(ptr);
     CHECK(map(ptr) == 0u);
+    CHECK(heapState(&hs, APU_ALLOC_CACHED) == S_OK && hs.bytesFree == hs.maximumBlockSizeAvailable && hs.allocationCount == 0u);
     FreeLibrary(acp);
     std::puts("PASS: GDKX APU constants, named/ordinal exports and typed calls");
     return 0;
