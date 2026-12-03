@@ -1071,7 +1071,8 @@ bool ScarlettResourceAddressRegistry::TryNextLiveInTierLocked(
 }
 
 ScarlettResourceAddressRegistry::BindingRemoval
-ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 token) noexcept
+ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 token,
+    const std::shared_ptr<ScarlettResourceAddressRegistry>& owner) noexcept
 {
     ScopedWriteLock lock(*this);
     const auto tokenIt = entriesByToken_.find(token);
@@ -1102,12 +1103,20 @@ ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 token) no
         RemoveFromBucketsLocked(entryPtr);
     }
     if (removedNative) {
-        EraseEntryPtrPreserveOrderLocked(entriesByNative_, removedNative, entryPtr);
         const auto nit = entriesByNative_.find(removedNative);
-        if (nit != entriesByNative_.end() && !nit->second.empty()) {
-            nativeTable_.UpdateExisting(removedNative, nit->second.back());
-            result.remainingNativeBindings = nit->second.size();
-            result.sameBaseStillBound = std::any_of(nit->second.begin(), nit->second.end(),
+        // The native record is allocated by Register/AttachNative. Keep it
+        // alive across callbacks, including when the last entry is removed.
+        if (nit != entriesByNative_.end()) {
+            ++nit->second.pendingRetirements;
+            result.retirement = decltype(result.retirement)(
+                removedNative, NativeRetirementDeleter{owner});
+        }
+        EraseEntryPtrPreserveOrderLocked(entriesByNative_, removedNative, entryPtr);
+        if (nit != entriesByNative_.end() && !nit->second.entries.empty()) {
+            const auto& entries = nit->second.entries;
+            nativeTable_.UpdateExisting(removedNative, entries.back());
+            result.remainingNativeBindings = entries.size();
+            result.sameBaseStillBound = std::any_of(entries.begin(), entries.end(),
                 [baseAddress](const Entry* entry) { return entry->baseAddress == baseAddress; });
         } else {
             nativeTable_.Erase(removedNative);
@@ -1123,6 +1132,15 @@ ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 token) no
     ++totalUnregistered_;
     NotifyVaMutationLocked(baseAddress, removedBytes, false);
     return result;
+}
+
+void ScarlettResourceAddressRegistry::CompleteNativeRetirement(ID3D12Resource* native) noexcept
+{
+    ScopedWriteLock lock(*this);
+    const auto it = entriesByNative_.find(native);
+    if (it == entriesByNative_.end() || !it->second.pendingRetirements) return;
+    --it->second.pendingRetirements;
+    EraseIfEmptyLocked(entriesByNative_, native);
 }
 
 void ScarlettResourceAddressRegistry::NotifyVaMutationLocked(
@@ -1171,6 +1189,10 @@ ScarlettResourceAddressRegistry::Registration ScarlettResourceAddressRegistry::R
         const bool isBuffer = (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) ||
             (scarlettDesc != nullptr && scarlettDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
         ScopedWriteLock lock(*this, isBuffer);
+        // Never wait for a cleanup callback while holding an outer device
+        // lock. A reuse candidate can instead fall back to a fresh backing.
+        if (const auto it = entriesByNative_.find(native);
+            it != entriesByNative_.end() && it->second.pendingRetirements) return {};
         const UINT64 token = ++nextToken_;
         auto [tokenIt, inserted] = entriesByToken_.emplace(
             token,
@@ -1184,7 +1206,7 @@ ScarlettResourceAddressRegistry::Registration ScarlettResourceAddressRegistry::R
         bool addedNative = false;
         bool addedNativeTable = false;
         try {
-            entriesByNative_[native].push_back(entryPtr);
+            entriesByNative_[native].entries.push_back(entryPtr);
             addedNative = true;
             nativeTable_.Upsert(native, entryPtr);
             addedNativeTable = true;
@@ -1202,8 +1224,8 @@ ScarlettResourceAddressRegistry::Registration ScarlettResourceAddressRegistry::R
             }
             if (addedNativeTable) {
                 const auto nit = entriesByNative_.find(native);
-                if (nit != entriesByNative_.end() && !nit->second.empty()) {
-                    nativeTable_.UpdateExisting(native, nit->second.back());
+                if (nit != entriesByNative_.end() && !nit->second.entries.empty()) {
+                    nativeTable_.UpdateExisting(native, nit->second.entries.back());
                 } else {
                     nativeTable_.Erase(native);
                 }
@@ -1282,6 +1304,8 @@ bool ScarlettResourceAddressRegistry::AttachNative(
         if (target->native != nullptr) {
             return target->native == native;
         }
+        if (const auto it = entriesByNative_.find(native);
+            it != entriesByNative_.end() && it->second.pendingRetirements) return false;
         if (target->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
             target->scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
             (actualDesc != nullptr && actualDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
@@ -1294,7 +1318,7 @@ bool ScarlettResourceAddressRegistry::AttachNative(
         }
         bool addedNativeVec = false;
         try {
-            entriesByNative_[native].push_back(target);
+            entriesByNative_[native].entries.push_back(target);
             addedNativeVec = true;
             nativeTable_.Upsert(native, target);
         } catch (...) {
@@ -1760,7 +1784,7 @@ bool ScarlettResourceAddressRegistry::ResolveByNative(
     // any older live registration sharing the same native resource pointer.
     const auto nit = entriesByNative_.find(native);
     if (nit != entriesByNative_.end()) {
-        const auto& vec = nit->second;
+        const auto& vec = nit->second.entries;
         for (size_t i = vec.size(); i > 0u; --i) {
             const Entry* cand = vec[i - 1u];
             if (cand && cand != latest && TryFillResolved(*cand, 0ull, true, options, out)) {
@@ -1813,7 +1837,13 @@ void ScarlettResourceAddressRegistry::Clear() noexcept
     largeMaxEnd_ = 0ull;
     bucketTable_.Clear();
     nativeTable_.Clear();
-    entriesByNative_.clear();
+    // Clear is normally teardown, but a cleanup token may still be alive.
+    // Retain those gates until their callbacks return.
+    for (auto it = entriesByNative_.begin(); it != entriesByNative_.end();) {
+        it->second.entries.clear();
+        if (it->second.pendingRetirements) ++it;
+        else it = entriesByNative_.erase(it);
+    }
     entriesByToken_.clear();
     NotifyVaMutationLocked(0ull, 0ull, true);
 }

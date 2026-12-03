@@ -90,14 +90,22 @@ public:
         UINT64 misses = 0;
     };
 
-    // Result of a single removal transaction. Native is borrowed; the
-    // caller's resource reference must outlive any cleanup using this result.
+    // Keep the removed native's registration gate closed until the
+    // caller finishes its VA-dependent cleanup. No lock crosses a callback.
+    struct NativeRetirementDeleter {
+        std::shared_ptr<ScarlettResourceAddressRegistry> owner;
+        void operator()(ID3D12Resource* native) const noexcept;
+    };
+
+    // Move-only removal transaction. Native is borrowed; the caller's
+    // resource reference must outlive cleanup (including retirement reset).
     struct BindingRemoval {
         ID3D12Resource* native = nullptr;
         UINT64 baseAddress = 0;
         size_t remainingNativeBindings = 0;
         bool sameBaseStillBound = false;
         bool lastTextureBinding = false;
+        std::unique_ptr<ID3D12Resource, NativeRetirementDeleter> retirement;
     };
 
     class Registration {
@@ -405,7 +413,7 @@ private:
     static void EraseIfEmptyLocked(MapT& map, const KeyT& key) noexcept
     {
         const auto it = map.find(key);
-        if (it != map.end() && it->second.empty()) {
+        if (it != map.end() && it->second.entries.empty() && !it->second.pendingRetirements) {
             map.erase(it);
         }
     }
@@ -417,14 +425,14 @@ private:
         if (it == map.end()) {
             return;
         }
-        auto& vec = it->second;
+        auto& vec = it->second.entries;
         for (auto vit = vec.begin(); vit != vec.end(); ++vit) {
             if (*vit == entryPtr) {
                 vec.erase(vit);
                 break;
             }
         }
-        if (vec.empty()) {
+        if (vec.empty() && !it->second.pendingRetirements) {
             map.erase(it);
         }
     }
@@ -451,7 +459,9 @@ private:
                                  bool checkLarge,
                                  const ResolveOptions& options,
                                  ResolvedEntry& out) const noexcept;
-    BindingRemoval Unregister(UINT64 baseAddress, UINT64 token) noexcept;
+    BindingRemoval Unregister(UINT64 baseAddress, UINT64 token,
+                              const std::shared_ptr<ScarlettResourceAddressRegistry>& owner) noexcept;
+    void CompleteNativeRetirement(ID3D12Resource* native) noexcept;
     void NotifyVaMutationLocked(UINT64 baseAddress, UINT64 spanBytes, bool isClear) const noexcept;
     static std::atomic<NativeUnregisterHookFn>& NativeUnregisterHookStorage() noexcept
     {
@@ -463,7 +473,13 @@ private:
     StripeBlock* sync_ = nullptr;
     // Canonical storage: node-based unordered_map keeps Entry* pointers stable across inserts/rehashes.
     std::unordered_map<UINT64, Entry> entriesByToken_;
-    std::unordered_map<ID3D12Resource*, std::vector<Entry*>> entriesByNative_;
+    struct NativeBindings {
+        std::vector<Entry*> entries;
+        size_t pendingRetirements = 0u;
+    };
+    // Records are allocated at registration; unregister never allocates.
+    // Keep an empty record until its last cleanup token is released.
+    std::unordered_map<ID3D12Resource*, NativeBindings> entriesByNative_;
     FlatBucketTable bucketTable_;
     FlatNativeTable nativeTable_;
     std::vector<SpanItem> largeSpans_;
@@ -477,12 +493,18 @@ private:
     void* vaMutationCtx_ = nullptr;
 };
 
+inline void ScarlettResourceAddressRegistry::NativeRetirementDeleter::operator()(
+    ID3D12Resource* native) const noexcept
+{
+    if (owner && native) owner->CompleteNativeRetirement(native);
+}
+
 inline ScarlettResourceAddressRegistry::BindingRemoval
 ScarlettResourceAddressRegistry::Registration::Reset() noexcept
 {
     BindingRemoval result{};
     if (owner_ && token_ != 0ull) {
-        result = owner_->Unregister(baseAddress_, token_);
+        result = owner_->Unregister(baseAddress_, token_, owner_);
         const auto hook = ScarlettResourceAddressRegistry::GetNativeUnregisterHook();
         if (hook && result.lastTextureBinding) hook(result.native);
     }

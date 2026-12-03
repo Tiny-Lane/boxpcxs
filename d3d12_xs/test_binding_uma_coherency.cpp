@@ -3022,6 +3022,92 @@ static int TestNativeBackingRetirement()
             __uuidof(ID3D12Resource), reinterpret_cast<void**>(out.GetAddressOf()),
             registry, &desc, std::move(hook)));
     };
+    // Test a deterministic overlap of real proxy destruction and registry
+    // re-registration. The destroy callback pauses after the VA mutation,
+    // so the test does not depend on thread scheduling luck.
+    struct PausedCleanup {
+        ResourceLifecycleState* state;
+        HANDLE entered;
+        HANDLE proceed;
+        std::atomic<bool> finished{false};
+    } paused{state.get(), CreateEventW(nullptr, TRUE, FALSE, nullptr),
+             CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    if (!paused.entered || !paused.proceed) {
+        if (paused.entered) CloseHandle(paused.entered);
+        if (paused.proceed) CloseHandle(paused.proceed);
+        return 2;
+    }
+    ComPtr<ID3D12Resource> pending, survivor, unrelated;
+    ScarlettResourceDestroyHook pausedHook{};
+    pausedHook.ctx = &paused;
+    pausedHook.owner = state;
+    pausedHook.fn = +[](void* ctx, ID3D12Resource* resource, UINT64 bytes, bool l1,
+                        const ScarlettResourceRetirement& retirement) noexcept {
+        auto& pause = *static_cast<PausedCleanup*>(ctx);
+        SetEvent(pause.entered);
+        if (WaitForSingleObject(pause.proceed, 10000) == WAIT_OBJECT_0) {
+            ScarlettDevice::OnScarlettResourceDestroyed(pause.state, resource, bytes, l1, retirement);
+            pause.finished.store(true, std::memory_order_release);
+        }
+    };
+    if (FAILED(ScarlettResource::Wrap(identity, a, desc.Width, true,
+            IID_PPV_ARGS(&pending), registry, &desc, std::move(pausedHook))) ||
+        !wrap(b, survivor) ||
+        FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&unrelated)))) {
+        SetEvent(paused.proceed);
+        pending.Reset();
+        CloseHandle(paused.entered);
+        CloseHandle(paused.proceed);
+        return 2;
+    }
+    std::thread retireThread([&] { pending.Reset(); });
+    const bool entered = WaitForSingleObject(paused.entered, 10000) == WAIT_OBJECT_0;
+    bool gateCorrect = false;
+    if (entered) {
+        ScarlettResourceAddressRegistry::ResolvedEntry live{};
+        const bool survivorVisible = registry->ResolveAny(b, live) && live.native.Get() == identity;
+        const bool removedInvisible = !registry->ResolveAny(a, live);
+        auto rejected = registry->Register(a, desc.Width, identity, &desc);
+        auto unrelatedBinding = registry->Register(a, desc.Width, unrelated.Get(), &desc);
+        auto deferred = registry->RegisterLazy(a + 2 * desc.Width, desc.Width, unrelated.Get(), desc);
+        const bool lazyBlocked = deferred.Valid() && !deferred.AttachNative(identity, &desc);
+        ComPtr<ID3D12Resource> retry;
+        const bool proxyBlocked = !wrap(a, retry) && !retry;
+        gateCorrect = survivorVisible && removedInvisible && !rejected.Valid() &&
+            unrelatedBinding.Valid() && lazyBlocked && proxyBlocked;
+    }
+    SetEvent(paused.proceed);
+    retireThread.join();
+    CloseHandle(paused.entered);
+    CloseHandle(paused.proceed);
+    if (!check(entered && gateCorrect && paused.finished.load(std::memory_order_acquire),
+        "concurrent cleanup excludes only the retiring native registration")) return 1;
+    ComPtr<ID3D12Resource> rebound;
+    if (!check(wrap(a, rebound), "re-registration after cleanup")) return 1;
+    rebound.Reset();
+    survivor.Reset();
+
+    // Multiple removal tokens protect the same backing independently. A
+    // registry clear must not discard a still-live cleanup exclusion.
+    auto ra = registry->Register(a, desc.Width, identity, &desc);
+    auto rb = registry->Register(b, desc.Width, identity, &desc);
+    auto removalA = ra.Reset();
+    auto removalB = rb.Reset();
+    if (!check(removalA.native == identity && removalB.native == identity &&
+        removalA.remainingNativeBindings == 1 && removalB.remainingNativeBindings == 0,
+        "overlapping retirement transactions")) return 1;
+    removalA.retirement.reset();
+    registry->Clear();
+    if (!check(!registry->Register(a, desc.Width, identity, &desc).Valid(),
+        "remaining retirement survives clear")) return 1;
+    removalB.retirement.reset();
+    auto deferred = registry->RegisterLazy(a, desc.Width, unrelated.Get(), desc);
+    if (!check(deferred.Valid() && deferred.AttachNative(identity, &desc),
+        "lazy attach succeeds after retirement completion")) return 1;
+    deferred.Reset();
+    std::puts("PASS: concurrent registered alias retirement excludes rebind and lazy attach without blocking unrelated native resources");
+
     ComPtr<ID3D12Resource> first, sameBase, second;
     if (!wrap(a, first) || !wrap(a, sameBase) || !wrap(b, second)) return 2;
     auto& tracker = GpuWrittenResourceTracker::Instance();

@@ -307,6 +307,14 @@ public:
         if (!wrapper) {
             return E_OUTOFMEMORY;
         }
+        if (registry && titleAddress && !wrapper->registration_.Valid()) {
+            // Never publish a missing title binding or purge another owner's
+            // native state if an allocation/reuse registration was refused.
+            wrapper->destroyHook_.fn = nullptr;
+            wrapper->destroyHook_.lazyDestroyFn = nullptr;
+            delete wrapper;
+            return HRESULT_FROM_WIN32(ERROR_RETRY);
+        }
         *out = wrapper->Interface(iid);
         return S_OK;
     }
@@ -374,6 +382,13 @@ public:
             spec, titleAddress, backingBytes, isDefaultHeap, effectiveRegistry,
             resolvedScarlettDesc, std::move(destroyHook), std::move(handle));
         if (!wrapper) {
+            return E_OUTOFMEMORY;
+        }
+        if (effectiveRegistry && titleAddress && !wrapper->registration_.Valid()) {
+            // Caller rolls back deferred allocation accounting on failure.
+            wrapper->destroyHook_.fn = nullptr;
+            wrapper->destroyHook_.lazyDestroyFn = nullptr;
+            delete wrapper;
             return E_OUTOFMEMORY;
         }
         sLazyResourcesCreated_.fetch_add(1ull, std::memory_order_relaxed);
@@ -828,7 +843,7 @@ public:
                         !ownedBacking_.load(std::memory_order_relaxed)) {
                         ownedRegistration_ = registry_->Register(
                             natVa, mapBytes_, nat, &scarlettDesc_);
-                        nativeVaRegistered_.store(true, std::memory_order_release);
+                        nativeVaRegistered_.store(ownedRegistration_.Valid(), std::memory_order_release);
                     }
                     ReleaseSRWLockExclusive(&backingLock_);
                 }
@@ -1041,6 +1056,9 @@ private:
             scarlett_resource_detail::DemandCommitRegistry::Instance().Unregister(backing);
             VirtualFree(backing, 0, MEM_RELEASE);
         }
+        // Finish VA cleanup while the proxy still owns the native reference.
+        retirement.owned.retirement.reset();
+        retirement.primary.retirement.reset();
         native_.Reset();
         desktopDevice_.Reset();
         lazySpec_.owner.reset();
@@ -1127,8 +1145,14 @@ private:
                             &scarlettDesc_, &TryAddRefComPtr);
                     }
                 }
-                ownedBacking_.store(result, std::memory_order_release);
-                sLazyBackingAllocs_.fetch_add(1, std::memory_order_relaxed);
+                if (registry_ && !ownedRegistration_.Valid()) {
+                    scarlett_resource_detail::DemandCommitRegistry::Instance().Unregister(result);
+                    VirtualFree(result, 0, MEM_RELEASE);
+                    result = nullptr;
+                } else {
+                    ownedBacking_.store(result, std::memory_order_release);
+                    sLazyBackingAllocs_.fetch_add(1, std::memory_order_relaxed);
+                }
             }
         }
         ReleaseSRWLockExclusive(&backingLock_);
