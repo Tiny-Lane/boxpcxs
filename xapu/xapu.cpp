@@ -239,12 +239,32 @@ struct Session {
         if (workersStarted.load(std::memory_order_relaxed)) {
             return;
         }
-        for (uint32_t i = 0u; i < kDecodeWorkers; ++i) {
-            lanes[i].ring = std::make_unique<DecodeJob[]>(kLaneJobQueueCapacity);
-            lanes[i].decodeScratch = std::make_unique<float[]>(kOpusDecodeScratchFloats);
-        }
-        for (uint32_t i = 0u; i < kDecodeWorkers; ++i) {
-            lanes[i].worker = std::thread(WorkerLoop, this, i);
+        try {
+            for (auto& lane : lanes) {
+                lane.ring = std::make_unique<DecodeJob[]>(kLaneJobQueueCapacity);
+                lane.decodeScratch = std::make_unique<float[]>(kOpusDecodeScratchFloats);
+            }
+            for (uint32_t i = 0u; i < kDecodeWorkers; ++i) {
+                lanes[i].worker = std::thread(WorkerLoop, this, i);
+            }
+        } catch (...) {
+            // No job can be published until startup completes. Stop any
+            // partially created workers before releasing their storage.
+            for (auto& lane : lanes) {
+                if (!lane.worker.joinable()) continue;
+                {
+                    std::lock_guard lock(lane.mutex);
+                    lane.stopping = true;
+                }
+                lane.jobCv.notify_one();
+            }
+            for (auto& lane : lanes) {
+                if (lane.worker.joinable()) lane.worker.join();
+                lane.stopping = false;
+                lane.ring.reset();
+                lane.decodeScratch.reset();
+            }
+            throw;
         }
         workersStarted.store(true, std::memory_order_release);
     }
@@ -430,6 +450,10 @@ struct Session {
     std::atomic<bool> workersStarted{false};
     std::atomic<const audio::PcCompatAudioSharedHostV1*> sharedHost{nullptr};
     std::atomic<bool> sharedHostBoundPrimary{false};
+
+    // Disconnect excludes new callers and waits for current API calls to leave.
+    std::shared_mutex lifecycleMutex;
+    bool closed = false;
 
     // Result ring synchronization (producer + consumer).
     alignas(64) std::mutex mutex;
@@ -1386,12 +1410,13 @@ HRESULT WINAPI XApuConnect(const XAPU_CONNECT_CONFIG* config,
         const auto token = reinterpret_cast<XAPU_HANDLE>(nextToken);
         const XAPU_SHARED_MEMORY sharedOut{session->sharedBuffer, session->resultReadyEvent};
         const size_t fastIdx = static_cast<size_t>((nextToken - 1u) % kFastSessionSlots);
+        const size_t allocatedBytes = session->sharedBufferBytes;
+        // Publish the fallible registry insertion before updating the fast cache.
+        sessions.emplace(token, session);
         if (fastSessions[fastIdx].handle == nullptr) {
             fastSessions[fastIdx].handle = token;
             fastSessions[fastIdx].session = session;
         }
-        const size_t allocatedBytes = session->sharedBufferBytes;
-        sessions.emplace(token, std::move(session));
         ++nextToken;
 
         if (outSharedMemory && !copyBytes(outSharedMemory, &sharedOut, sizeof(sharedOut))) {
@@ -1440,7 +1465,15 @@ HRESULT WINAPI XApuDisconnect(XAPU_HANDLE handle) {
             }
         }
     }
-    return S_OK;
+    std::unique_lock lifecycle(removed->lifecycleMutex);
+    removed->closed = true;
+    bool pending;
+    {
+        std::lock_guard lock(removed->mutex);
+        pending = removed->readyCount != removed->resultLen;
+    }
+    removed->ShutdownWorkers();
+    return pending ? XAPU_E_PENDING_RESULTS : S_OK;
 }
 
 HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_t* totalCommandCount) {
@@ -1451,6 +1484,8 @@ HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_
     std::shared_ptr<Session> sessionPtr = FindSession(handle);
     if (!sessionPtr) return E_HANDLE;
     auto& session = *sessionPtr;
+    std::shared_lock lifecycle(session.lifecycleMutex);
+    if (session.closed) return E_HANDLE;
 
     if (!input) return E_INVALIDARG;
     if (totalCommandCount &&
@@ -1502,6 +1537,8 @@ HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_
             if (FAILED(status)) return status;
         } catch (const std::bad_alloc&) {
             return E_OUTOFMEMORY;
+        } catch (const std::system_error&) {
+            return XAPU_E_NO_DEVICE_RESOURCES;
         }
     } else switch (header.opcode) {
     case XAPU_CMD_OPEN_STREAM: {
@@ -1637,9 +1674,12 @@ uint32_t WINAPI XApuGetResultCount(XAPU_HANDLE handle, uint32_t* totalResultCoun
     const auto session = FindSession(handle);
     uint32_t total = 0u, ready = 0u;
     if (session) {
-        std::lock_guard lock(session->mutex);
-        total = static_cast<uint32_t>(session->totalResultsProduced);
-        ready = static_cast<uint32_t>(session->readyCount);
+        std::shared_lock lifecycle(session->lifecycleMutex);
+        if (!session->closed) {
+            std::lock_guard lock(session->mutex);
+            total = static_cast<uint32_t>(session->totalResultsProduced);
+            ready = static_cast<uint32_t>(session->readyCount);
+        }
     }
     if (totalResultCount) (void)copyBytes(totalResultCount, &total, sizeof(total));
     return ready;
@@ -1651,6 +1691,8 @@ HRESULT WINAPI XApuDequeueResult(XAPU_HANDLE handle, XAPU_RESULT* outResult) {
     const auto session = FindSession(handle);
     if (!session) return E_HANDLE;
     if (!outResult) return E_INVALIDARG;
+    std::shared_lock lifecycle(session->lifecycleMutex);
+    if (session->closed) return E_HANDLE;
     std::lock_guard lock(session->mutex);
     if (session->readyCount == 0u) return XAPU_E_PENDING_RESULTS;
     auto& slot = session->resultSlots[session->resultHead];
