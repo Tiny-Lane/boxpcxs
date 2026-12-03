@@ -1229,7 +1229,10 @@ public:
             AddRef();
             return S_OK;
         }
-        return real_->QueryInterface(riid, ppv);
+        // The host and title share an IID but differ at the Guide/SystemButton
+        // slot. Never return an unaudited raw host interface from this proxy.
+        *ppv = nullptr;
+        return E_NOINTERFACE;
     }
     ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_; }
     ULONG STDMETHODCALLTYPE Release() override {
@@ -1273,8 +1276,10 @@ public:
 
     HRESULT STDMETHODCALLTYPE GetNextReading(IGameInputReading* refReading, GameInputKind kind, IGameInputDevice* dev, IGameInputReading** reading) override {
         if (!reading) return E_POINTER;
-        if (virtualDev_ && (dev == virtualDev_ || IsVirtualReading(refReading))) {
-            if ((kind & GameInputKindGamepad) != 0 && refReading && IsVirtualReading(refReading)) {
+        if (!refReading) { *reading = nullptr; return E_INVALIDARG; }
+        const bool virtualReference = IsVirtualReading(refReading);
+        if (virtualDev_ && (dev == virtualDev_ || virtualReference)) {
+            if ((kind & GameInputKindGamepad) != 0 && virtualReference && (!dev || dev == virtualDev_)) {
                 const uint64_t refSeq = refReading->GetSequenceNumber(GameInputKindGamepad);
                 std::lock_guard<std::mutex> lock(sampleMutex_);
                 const Snapshot cur = SampleAndAdvanceLocked();
@@ -1306,8 +1311,10 @@ public:
 
     HRESULT STDMETHODCALLTYPE GetPreviousReading(IGameInputReading* refReading, GameInputKind kind, IGameInputDevice* dev, IGameInputReading** reading) override {
         if (!reading) return E_POINTER;
-        if (virtualDev_ && (dev == virtualDev_ || IsVirtualReading(refReading))) {
-            if ((kind & GameInputKindGamepad) != 0 && refReading && IsVirtualReading(refReading)) {
+        if (!refReading) { *reading = nullptr; return E_INVALIDARG; }
+        const bool virtualReference = IsVirtualReading(refReading);
+        if (virtualDev_ && (dev == virtualDev_ || virtualReference)) {
+            if ((kind & GameInputKindGamepad) != 0 && virtualReference && (!dev || dev == virtualDev_)) {
                 const uint64_t refSeq = refReading->GetSequenceNumber(GameInputKindGamepad);
                 std::lock_guard<std::mutex> lock(sampleMutex_);
                 if (prevSeq_ != 0 && refSeq == curSeq_) {
@@ -1324,17 +1331,27 @@ public:
     HRESULT STDMETHODCALLTYPE GetTemporalReading(uint64_t ts, IGameInputDevice* dev, IGameInputReading** reading) override {
         if (!reading) return E_POINTER;
         if (virtualDev_ && dev == virtualDev_) {
-            const Snapshot snap = SampleAndAdvance();
-            *reading = new VirtualGamepadReading(virtualDev_, snap.seq, ts, snap.state);
-            return S_OK;
+            // Do not label current input as an arbitrary historical reading.
+            std::lock_guard<std::mutex> lock(sampleMutex_);
+            const Snapshot snap = SampleAndAdvanceLocked();
+            if (ts == snap.ts) {
+                *reading = new VirtualGamepadReading(virtualDev_, snap.seq, snap.ts, snap.state);
+                return S_OK;
+            }
+            if (prevSeq_ && ts == prevTs_) {
+                *reading = new VirtualGamepadReading(virtualDev_, prevSeq_, prevTs_, prevState_);
+                return S_OK;
+            }
+            *reading = nullptr;
+            return GAMEINPUT_E_TIMESTAMP_OUT_OF_RANGE;
         }
         return real_->GetTemporalReading(ts, dev, reading);
     }
 
     HRESULT STDMETHODCALLTYPE RegisterReadingCallback(IGameInputDevice* dev, GameInputKind kind, float thresh, void* ctx, GameInputReadingCallback cb, GameInputCallbackToken* tok) override {
         if (virtualDev_ && dev == virtualDev_) {
-            if (tok) *tok = 0x70000001ull;
-            return S_OK;
+            if (tok) *tok = 0;
+            return E_NOTIMPL;
         }
         return real_->RegisterReadingCallback(dev, kind, thresh, ctx, cb, tok);
     }
@@ -1343,46 +1360,53 @@ public:
         IGameInputDevice* dev, GameInputKind kind, GameInputDeviceStatus filter,
         GameInputEnumerationKind enumKind, void* ctx, GameInputDeviceCallback cb,
         GameInputCallbackToken* tok) override {
+        // A virtual device is not a valid host GameInput device pointer.
+        if (virtualDev_ && dev == virtualDev_) {
+            if (tok) *tok = 0;
+            return E_NOTIMPL;
+        }
         const HRESULT hr = real_->RegisterDeviceCallback(dev, kind, filter, enumKind, ctx, cb, tok);
+        if (FAILED(hr)) return hr;
         if (virtualDev_ && cb &&
             (dev == nullptr || dev == virtualDev_) &&
             (kind & GameInputKindGamepad) != 0 &&
             (filter & GameInputDeviceConnected) != 0 &&
             enumKind != GameInputNoEnumeration) {
-            const GameInputCallbackToken t = (tok && *tok) ? *tok : 0x70000002ull;
-            if (FAILED(hr) && tok) *tok = t;
+            const GameInputCallbackToken t = tok ? *tok : 0;
             cb(t, ctx, virtualDev_, NextTimestamp(),
                static_cast<GameInputDeviceStatus>(GameInputDeviceConnected | GameInputDeviceInputEnabled),
                GameInputDeviceNoStatus);
             pc_compat::Trace("[pc_compat][gameinput] notified virtual gamepad connected");
-            if (FAILED(hr)) return S_OK;
         }
         return hr;
     }
 
-    HRESULT STDMETHODCALLTYPE RegisterSystemButtonCallback(IGameInputDevice* dev, GameInputSystemButtons filter, void* ctx, GameInputSystemButtonCallback cb, GameInputCallbackToken* tok) override {
-        if (virtualDev_ && dev == virtualDev_) {
-            if (tok) *tok = 0x70000003ull;
-            return S_OK;
-        }
-        return real_->RegisterSystemButtonCallback(dev, filter, ctx, cb, tok);
+    HRESULT STDMETHODCALLTYPE RegisterGuideButtonCallback(IGameInputDevice*, void*, GameInputGuideButtonCallback cb, GameInputCallbackToken* tok) override {
+        if (tok) *tok = 0;
+        if (!cb) return E_INVALIDARG;
+        // Windows SDK 28000 uses a different five-argument SystemButton slot
+        // with the same IID. Reject until a host-version-aware bridge exists.
+        return E_NOTIMPL;
     }
 
     HRESULT STDMETHODCALLTYPE RegisterKeyboardLayoutCallback(IGameInputDevice* dev, void* ctx, GameInputKeyboardLayoutCallback cb, GameInputCallbackToken* tok) override {
+        if (virtualDev_ && dev == virtualDev_) {
+            if (tok) *tok = 0;
+            return E_NOTIMPL;
+        }
         return real_->RegisterKeyboardLayoutCallback(dev, ctx, cb, tok);
     }
 
     void STDMETHODCALLTYPE StopCallback(GameInputCallbackToken tok) override {
-        if (tok >= 0x70000000ull) return;
         real_->StopCallback(tok);
     }
     bool STDMETHODCALLTYPE UnregisterCallback(GameInputCallbackToken tok, uint64_t timeoutUs) override {
-        if (tok >= 0x70000000ull) return true;
         return real_->UnregisterCallback(tok, timeoutUs);
     }
     HRESULT STDMETHODCALLTYPE CreateDispatcher(IGameInputDispatcher** d) override { return real_->CreateDispatcher(d); }
     HRESULT STDMETHODCALLTYPE CreateAggregateDevice(GameInputKind k, IGameInputDevice** d) override { return real_->CreateAggregateDevice(k, d); }
     HRESULT STDMETHODCALLTYPE FindDeviceFromId(APP_LOCAL_DEVICE_ID const* id, IGameInputDevice** d) override {
+        if (!d) return E_POINTER;
         if (virtualDev_ && id && std::memcmp(id, &virtualDev_->GetDeviceInfo()->deviceId, sizeof(*id)) == 0) {
             *d = virtualDev_;
             virtualDev_->AddRef();
@@ -1534,13 +1558,16 @@ HRESULT WINAPI GameInputCreate(IGameInput** gameInput) {
     if (!pc_compat_gameinput::EnsureRealLoaded()) return E_FAIL;
     IGameInput* real = nullptr;
     const HRESULT hr = pc_compat_gameinput::g_realCreate(&real);
-    if (FAILED(hr) || !real) return hr;
-    if (!pc_compat_gameinput::GetVirtualConfig().enabled) {
-        *gameInput = real;
+    if (FAILED(hr)) return hr;
+    if (!real) return E_UNEXPECTED;
+    // Always expose the GDKX ABI, including when virtual input is disabled.
+    try {
+        *gameInput = new pc_compat_gameinput::GameInputProxy(real);
         return S_OK;
+    } catch (const std::bad_alloc&) {
+        real->Release();
+        return E_OUTOFMEMORY;
     }
-    *gameInput = new pc_compat_gameinput::GameInputProxy(real);
-    return S_OK;
 }
 
 HRESULT WINAPI DllCanUnloadNow() {

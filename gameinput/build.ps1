@@ -7,7 +7,8 @@ param(
     [Alias('SkipTest')]
     [switch]$SkipTests,
     [string]$VsInstallPath,
-    [string]$VcVars
+    [string]$VcVars,
+    [string]$GdkRoot = (Join-Path ${env:ProgramFiles(x86)} 'Microsoft GDK\261000')
 )
 
 Set-StrictMode -Version Latest
@@ -22,8 +23,13 @@ $Jobs = Resolve-BoxPcXsBuildJobs -Jobs $Jobs
 $buildDir = Reset-BoxPcXsBuildDir -BuildDir (Join-Path $PSScriptRoot 'build') -Clean:$Clean
 $prefixBytes = Get-BoxPcXsMsvcDepsPrefixBytes -ClPath $vsInfo.ClPath -CacheDir $buildDir
 
+$gdkInclude = Join-Path $GdkRoot 'xbox\include'
+if (-not (Test-Path -LiteralPath (Join-Path $gdkInclude 'GameInput.h') -PathType Leaf)) {
+    throw "GDKX 261000 GameInput.h not found under $gdkInclude"
+}
+
 $ninjaBody = @'
-cflags = /nologo /showIncludes /W4 /WX /O2 /MT /EHsc /std:c++20
+cflags = /nologo /showIncludes /W4 /WX /O2 /MT /EHsc /std:c++20 /I"$gdk_include"
 
 rule cxx
   deps = msvc
@@ -48,14 +54,18 @@ build GameInput.dll: link_dll obj\gameinput.obj | ..\GameInput.def
 build obj\gameinput_test.obj: cxx ..\gameinput_test.cpp
 build gameinput_test.exe: link_exe obj\gameinput_test.obj
 
+build obj\gameinput_sdk_abi_test.obj: cxx ..\gameinput_sdk_abi_test.cpp
+build gameinput_sdk_abi_test.exe: link_exe obj\gameinput_sdk_abi_test.obj
+
 default GameInput.dll
 '@
 
+$ninjaBody = "gdk_include = $gdkInclude`n" + $ninjaBody
 Write-BoxPcXsNinjaFileIfChanged -BuildDir $buildDir -Body $ninjaBody -MsvcDepsPrefixBytes $prefixBytes
 
 $targets = @('GameInput.dll')
 if (-not $SkipTests) {
-    $targets = @('GameInput.dll', 'gameinput_test.exe')
+    $targets = @('GameInput.dll', 'gameinput_test.exe', 'gameinput_sdk_abi_test.exe')
 }
 
 Invoke-BoxPcXsNinja -NinjaExe $ninjaExe -BuildDir $buildDir -Jobs $Jobs -Targets $targets
@@ -65,6 +75,6 @@ if ($Deploy) {
 }
 
 if (-not $SkipTests) {
-    Invoke-BoxPcXsTests -BuildDir $buildDir -Executables @('gameinput_test.exe')
+    Invoke-BoxPcXsTests -BuildDir $buildDir -Executables @('gameinput_test.exe', 'gameinput_sdk_abi_test.exe')
 }
 Write-Output "Built: $buildDir\GameInput.dll"
