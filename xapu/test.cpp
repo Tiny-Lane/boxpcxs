@@ -268,17 +268,20 @@ void testOpus(PFN_XApuConnect connect, PFN_XApuDisconnect disconnect, PFN_XApuEn
     constexpr uint32_t extraResults = 9u;
     for (uint32_t i = 0; i < XAPU_DEFAULT_QUEUE_CAPACITY + extraResults; ++i) {
         command.sequence = i;
-        CHECK(enqueue(session, &command, nullptr) == S_OK);
+        CHECK(enqueue(session, &command, nullptr) ==
+              (i < XAPU_DEFAULT_QUEUE_CAPACITY ? S_OK : XAPU_E_QUEUE_FULL));
     }
     CHECK(count(session, nullptr) == XAPU_DEFAULT_QUEUE_CAPACITY);
     CHECK(dequeue(session, reinterpret_cast<XAPU_RESULT*>(1)) == E_INVALIDARG);
-    for (uint32_t i = extraResults; i < XAPU_DEFAULT_QUEUE_CAPACITY + extraResults; ++i) {
+    for (uint32_t i = 0; i < XAPU_DEFAULT_QUEUE_CAPACITY; ++i) {
         XAPU_RESULT result{};
         CHECK(dequeue(session, &result) == S_OK);
         CHECK(result.sequence == i && result.opcode == command.opcode && result.errorCode == E_NOTIMPL);
     }
     XAPU_RESULT result{};
     CHECK(dequeue(session, &result) == XAPU_E_PENDING_RESULTS);
+    CHECK(enqueue(session, &command, nullptr) == S_OK);
+    CHECK(dequeue(session, &result) == S_OK && result.sequence == command.sequence);
     CHECK(disconnect(session) == S_OK);
     CHECK(dequeue(session, &result) == E_HANDLE && enqueue(session, &decode, nullptr) == E_HANDLE);
     CHECK(disconnect(session) == E_HANDLE && count(session, nullptr) == 0u);
@@ -1063,14 +1066,15 @@ int main() {
         workers.emplace_back([&, t]() {
             for (uint32_t i = 0; i < 400u; ++i) {
                 XAPU_COMMAND_HEADER h{XAPU_CMD_RESET_STREAM, static_cast<uint32_t>(t * 1000 + i), 0u};
-                CHECK(enqueue(mtSession, &h, nullptr) == S_OK);
+                const HRESULT hr = enqueue(mtSession, &h, nullptr);
+                CHECK(hr == S_OK || hr == XAPU_E_QUEUE_FULL);
             }
         });
     }
     for (auto& th : workers) th.join();
     uint32_t mtTotalRes = 0u;
     const uint32_t remaining = count(mtSession, &mtTotalRes);
-    CHECK(remaining == XAPU_DEFAULT_QUEUE_CAPACITY && mtTotalRes == 1600u);
+    CHECK(remaining == XAPU_DEFAULT_QUEUE_CAPACITY && mtTotalRes == remaining);
     for (uint32_t i = 0; i < remaining; ++i) {
         XAPU_RESULT r{};
         CHECK(dequeue(mtSession, &r) == S_OK && r.opcode == XAPU_CMD_RESET_STREAM);

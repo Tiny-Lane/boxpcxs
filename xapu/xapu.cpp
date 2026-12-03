@@ -363,42 +363,30 @@ struct Session {
         return removed;
     }
 
-    size_t ReserveResultSlot(const XAPU_RESULT& initialResult, uint8_t initialState) {
-        std::unique_lock lock(mutex);
-        for (;;) {
-            if (resultLen == resultCapacity) {
-                const size_t oldestIdx = resultHead;
-                if (resultSlots[oldestIdx].state.load(std::memory_order_acquire) == kSlotPending) {
-                    slotWaiters.fetch_add(1u, std::memory_order_seq_cst);
-                    if (resultSlots[oldestIdx].state.load(std::memory_order_seq_cst) == kSlotPending) {
-                        slotReadyCv.wait(lock, [&]() {
-                            return resultLen < resultCapacity ||
-                                   resultHead != oldestIdx ||
-                                   resultSlots[oldestIdx].state.load(std::memory_order_acquire) != kSlotPending;
-                        });
-                    }
-                    slotWaiters.fetch_sub(1u, std::memory_order_seq_cst);
-                    continue;
-                }
-                resultSlots[oldestIdx].state.store(kSlotEmpty, std::memory_order_relaxed);
-                if (++resultHead == resultCapacity) {
-                    resultHead = 0u;
-                }
-                --resultLen;
-            }
-            size_t slotIdx = resultHead + resultLen;
-            if (slotIdx >= resultCapacity) {
-                slotIdx -= resultCapacity;
-            }
-            if (initialState != kSlotPending) {
-                resultSlots[slotIdx].result = initialResult;
-            }
-            resultSlots[slotIdx].state.store(initialState, std::memory_order_release);
-            ++resultLen;
-            resultCount.store(resultLen, std::memory_order_release);
-            totalResultsProduced.fetch_add(1u, std::memory_order_release);
-            return slotIdx;
+    // Admission happens before any command side effects. A successful command
+    // owns one credit until its result has been consumed.
+    bool TryAdmitCommand() noexcept {
+        size_t count = outstandingCommands.load(std::memory_order_relaxed);
+        while (count < resultCapacity) {
+            if (outstandingCommands.compare_exchange_weak(count, count + 1u,
+                    std::memory_order_acq_rel, std::memory_order_relaxed)) return true;
         }
+        return false;
+    }
+
+    size_t ReserveResultSlot(const XAPU_RESULT& initialResult, uint8_t initialState) {
+        std::lock_guard lock(mutex);
+        // Every producer already owns a credit, so there is room in the ring.
+        size_t slotIdx = resultHead + resultLen;
+        if (slotIdx >= resultCapacity) slotIdx -= resultCapacity;
+        if (initialState != kSlotPending) {
+            resultSlots[slotIdx].result = initialResult;
+        }
+        resultSlots[slotIdx].state.store(initialState, std::memory_order_release);
+        ++resultLen;
+        resultCount.store(resultLen, std::memory_order_release);
+        totalResultsProduced.fetch_add(1u, std::memory_order_release);
+        return slotIdx;
     }
 
     // Immutable / read-mostly session fields first (keeps std::make_shared control block
@@ -422,6 +410,7 @@ struct Session {
     size_t resultHead = 0u;
     size_t resultLen  = 0u;
     std::atomic<size_t> resultCount{0u};
+    std::atomic<size_t> outstandingCommands{0u};
     std::atomic<uint64_t> totalResultsProduced{0u};
     std::condition_variable slotReadyCv;
 
@@ -1470,6 +1459,15 @@ HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_
         if (!copyBytes(&header, input, XAPU_MIN_COMMAND_HEADER_BYTES)) return E_INVALIDARG;
     }
 
+    if (!session.TryAdmitCommand()) return XAPU_E_QUEUE_FULL;
+    struct CommandCredit {
+        Session& session;
+        bool committed = false;
+        ~CommandCredit() {
+            if (!committed) session.outstandingCommands.fetch_sub(1u, std::memory_order_release);
+        }
+    } credit{session};
+
     XAPU_RESULT result{};
     result.opcode = header.opcode;
     result.voiceIndex = header.voiceIndex;
@@ -1607,6 +1605,7 @@ HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_
         (void)session.ReserveResultSlot(result, kSlotReady);
         session.SignalResultReadyIfNeeded(header.options);
     }
+    credit.committed = true;
     if (totalCommandCount) {
         const uint32_t total32 = static_cast<uint32_t>(newTotalCommands);
         (void)copyBytes(totalCommandCount, &total32, sizeof(total32));
@@ -1676,6 +1675,7 @@ HRESULT WINAPI XApuDequeueResult(XAPU_HANDLE handle, XAPU_RESULT* outResult) {
             }
             --session.resultLen;
             session.resultCount.store(session.resultLen, std::memory_order_release);
+            session.outstandingCommands.fetch_sub(1u, std::memory_order_release);
             return S_OK;
         }
         session.slotWaiters.fetch_add(1u, std::memory_order_seq_cst);
