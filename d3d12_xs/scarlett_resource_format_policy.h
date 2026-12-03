@@ -14,6 +14,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -1202,7 +1203,7 @@ inline UINT64 ComputeScarlettBackingBytes(
 }
 
 // Thread-safe interval table tracking title virtual address ranges registered
-// through Scarlett device slot 0x250 (RegisterAddressRangeX).
+// through Scarlett device slots 0x250/0x258. Coverage is not CPU readability.
 class ScarlettAddressRangeTable final {
 public:
     struct Stats {
@@ -1211,44 +1212,54 @@ public:
         UINT64 totalBytes = 0;
     };
 
-    HRESULT Register(const void* address, UINT pages, const ScarlettAddressRange& validatedRange) noexcept
+    HRESULT Register(UINT64 begin, UINT pages, HANDLE* out) noexcept
     {
-        if (!address || pages == 0u) {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        const UINT64 bytes = UINT64{pages} * kScarlettAddressPageBytes;
+        if (!begin || !bytes || begin % kScarlettAddressPageBytes || begin > UINT64_MAX - bytes)
             return E_INVALIDARG;
-        }
-        const UINT64 begin = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(address));
-        if ((begin % kScarlettAddressPageBytes) != 0ull) {
-            return E_INVALIDARG;
-        }
-        const UINT64 rangeBytes = static_cast<UINT64>(pages) * static_cast<UINT64>(kScarlettAddressPageBytes);
-        if (rangeBytes == 0ull || begin > UINT64_MAX - rangeBytes) {
-            return E_INVALIDARG;
-        }
-        if (validatedRange.begin != 0u || validatedRange.bytes != 0u) {
-            if (static_cast<UINT64>(validatedRange.begin) != begin ||
-                static_cast<UINT64>(validatedRange.bytes) != rangeBytes) {
-                return E_INVALIDARG;
-            }
-        }
-
         try {
-            AcquireSRWLockExclusive(&lock_);
-            struct UnlockGuard {
-                SRWLOCK* l;
-                ~UnlockGuard() noexcept { ReleaseSRWLockExclusive(l); }
-            } guard{&lock_};
-            const auto key = std::make_pair(begin, rangeBytes);
-            const auto existing = entries_.find(key);
-            if (existing != entries_.end()) {
-                existing->second.validatedRange = validatedRange;
-                return S_OK;
-            }
-
-            entries_.emplace(key, Entry{begin, rangeBytes, pages, validatedRange});
-            MergeCoverageLocked(begin, begin + rangeBytes);
+            std::lock_guard guard(mutex_);
+            if (stats_.totalBytes > UINT64_MAX - bytes) return E_OUTOFMEMORY;
+            UINT_PTR token = nextHandle_.load(std::memory_order_relaxed);
+            do {
+                if (token == UINTPTR_MAX) return E_OUTOFMEMORY;
+            } while (!nextHandle_.compare_exchange_weak(token, token + 1, std::memory_order_relaxed));
+            auto coverage = mergedCoverage_;
+            MergeCoverage(coverage, begin, begin + bytes);
+            entries_.emplace(token, Entry{begin, bytes, pages});
+            mergedCoverage_.swap(coverage);
             ++stats_.registeredRanges;
             stats_.totalPages += pages;
-            stats_.totalBytes += rangeBytes;
+            stats_.totalBytes += bytes;
+            generation_.fetch_add(1, std::memory_order_release);
+            *out = reinterpret_cast<HANDLE>(token);
+            return S_OK;
+        } catch (...) {
+            return E_OUTOFMEMORY;
+        }
+    }
+
+    HRESULT Unregister(HANDLE handle) noexcept
+    {
+        try {
+            std::lock_guard guard(mutex_);
+            const auto it = entries_.find(reinterpret_cast<UINT_PTR>(handle));
+            if (it == entries_.end()) return E_INVALIDARG;
+            // Rebuild before publishing: overlapping and duplicate registrations
+            // retain coverage, and allocation failure leaves the table unchanged.
+            std::map<UINT64, UINT64> coverage;
+            for (auto cur = entries_.begin(); cur != entries_.end(); ++cur) {
+                if (cur != it)
+                    MergeCoverage(coverage, cur->second.begin, cur->second.begin + cur->second.bytes);
+            }
+            --stats_.registeredRanges;
+            stats_.totalPages -= it->second.pages;
+            stats_.totalBytes -= it->second.bytes;
+            entries_.erase(it);
+            mergedCoverage_.swap(coverage);
+            generation_.fetch_add(1, std::memory_order_release);
             return S_OK;
         } catch (...) {
             return E_OUTOFMEMORY;
@@ -1261,11 +1272,7 @@ public:
             return false;
         }
         const UINT64 end = address + bytes;
-        AcquireSRWLockShared(&lock_);
-        struct SharedGuard {
-            SRWLOCK* l;
-            ~SharedGuard() noexcept { ReleaseSRWLockShared(l); }
-        } guard{&lock_};
+        std::shared_lock guard(mutex_);
         if (mergedCoverage_.empty()) {
             return false;
         }
@@ -1284,11 +1291,7 @@ public:
         if (!address) {
             return false;
         }
-        AcquireSRWLockShared(&lock_);
-        struct SharedGuard {
-            SRWLOCK* l;
-            ~SharedGuard() noexcept { ReleaseSRWLockShared(l); }
-        } guard{&lock_};
+        std::shared_lock guard(mutex_);
         if (mergedCoverage_.empty()) {
             return false;
         }
@@ -1304,23 +1307,21 @@ public:
         return false;
     }
 
+    [[nodiscard]] uint64_t Generation() const noexcept { return generation_.load(std::memory_order_acquire); }
+
     [[nodiscard]] Stats SnapshotStats() const noexcept
     {
-        AcquireSRWLockShared(&lock_);
-        struct SharedGuard {
-            SRWLOCK* l;
-            ~SharedGuard() noexcept { ReleaseSRWLockShared(l); }
-        } guard{&lock_};
+        std::shared_lock guard(mutex_);
         return stats_;
     }
 
     void Clear() noexcept
     {
-        AcquireSRWLockExclusive(&lock_);
+        std::lock_guard guard(mutex_);
         entries_.clear();
         mergedCoverage_.clear();
         stats_ = {};
-        ReleaseSRWLockExclusive(&lock_);
+        generation_.fetch_add(1, std::memory_order_release);
     }
 
 private:
@@ -1328,30 +1329,31 @@ private:
         UINT64 begin = 0;
         UINT64 bytes = 0;
         UINT pages = 0;
-        ScarlettAddressRange validatedRange{};
     };
 
-    void MergeCoverageLocked(UINT64 begin, UINT64 end)
+    static void MergeCoverage(std::map<UINT64, UINT64>& coverage, UINT64 begin, UINT64 end)
     {
-        auto it = mergedCoverage_.lower_bound(begin);
-        if (it != mergedCoverage_.begin()) {
+        auto it = coverage.lower_bound(begin);
+        if (it != coverage.begin()) {
             auto prev = it;
             --prev;
             if (prev->second >= begin) {
                 begin = prev->first;
                 end = (std::max)(end, prev->second);
-                mergedCoverage_.erase(prev);
+                coverage.erase(prev);
             }
         }
-        while (it != mergedCoverage_.end() && it->first <= end) {
+        while (it != coverage.end() && it->first <= end) {
             end = (std::max)(end, it->second);
-            it = mergedCoverage_.erase(it);
+            it = coverage.erase(it);
         }
-        mergedCoverage_.emplace(begin, end);
+        coverage.emplace(begin, end);
     }
 
-    mutable SRWLOCK lock_ = SRWLOCK_INIT;
-    std::map<std::pair<UINT64, UINT64>, Entry> entries_;
+    mutable std::shared_mutex mutex_;
+    inline static std::atomic<UINT_PTR> nextHandle_{1};
+    std::atomic<uint64_t> generation_{0};
+    std::map<UINT_PTR, Entry> entries_;
     std::map<UINT64, UINT64> mergedCoverage_;
     Stats stats_{};
 };

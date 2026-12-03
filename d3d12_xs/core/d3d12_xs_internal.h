@@ -1956,7 +1956,8 @@ struct ScarlettDevice {
     static void STDMETHODCALLTYPE WriteSamplerX(ScarlettDevice* self, const void* sampler, SIZE_T destination);
     static void STDMETHODCALLTYPE FlushDescriptorWritesX(ScarlettDevice* self, UINT count, SIZE_T destination,
                                                          UINT64 source, UINT type);
-    static HRESULT STDMETHODCALLTYPE RegisterAddressRangeX(void* device, const void* address, UINT pages, UINT64* out);
+    static HRESULT STDMETHODCALLTYPE RegisterPagePoolX(ScarlettDevice* self, UINT64 address, UINT pages, HANDLE* out);
+    static HRESULT STDMETHODCALLTYPE UnregisterPagePoolX(ScarlettDevice* self, HANDLE handle);
     static HRESULT STDMETHODCALLTYPE CreateRootSignature(
         ScarlettDevice* self, UINT nodeMask, const void* blob, SIZE_T blobBytes, REFIID iid, void** out);
     static HRESULT STDMETHODCALLTYPE CreateDerivedGraphicsPipelineX(

@@ -3786,29 +3786,18 @@ void STDMETHODCALLTYPE ScarlettDevice::WriteUnorderedAccessViewX(
         rawView, static_cast<uint8_t>(rawViewRead), destination);
 }
 
-HRESULT STDMETHODCALLTYPE ScarlettDevice::RegisterAddressRangeX(void* device, const void* address, UINT pages, UINT64* out)
+HRESULT STDMETHODCALLTYPE ScarlettDevice::RegisterPagePoolX(ScarlettDevice* self, UINT64 address, UINT pages, HANDLE* out)
 {
-    if (!out) {
-        return E_POINTER;
-    }
-    *out = 0;
-    if (!address || !pages) {
-        return E_INVALIDARG;
-    }
-    pc_compat::ScarlettAddressRange range{};
-    const HRESULT hr = pc_compat::ValidateScarlettAddressRange(address, pages, &range);
-    const auto self = static_cast<ScarlettDevice*>(device);
-    const HRESULT registered = self->addressRanges->Register(address, pages, range);
-    if (FAILED(registered)) {
-        return registered;
-    }
-    *out = reinterpret_cast<UINT64>(address);
-    static std::atomic<uint64_t> s_addrRangeTrace{0};
-    if (pc_compat::ShouldSampleHotTrace(s_addrRangeTrace, FAILED(hr))) {
-        pc_compat::Trace("[pc_compat] Scarlett address range address=%p pages=%u validation=0x%08lX",
-                         address, pages, static_cast<DWORD>(hr));
-    }
-    return S_OK;
+    // GPU-only and reserved ranges are legal registrations. Every CPU
+    // consumer must independently prove that the bytes it accesses are live.
+    return self->addressRanges->Register(address, pages, out);
+}
+
+HRESULT STDMETHODCALLTYPE ScarlettDevice::UnregisterPagePoolX(ScarlettDevice* self, HANDLE handle)
+{
+    // Registration is coverage, not ownership of the XMem mapping or of
+    // native resources already retained by submitted command lists.
+    return self->addressRanges->Unregister(handle);
 }
 
 } // namespace pc_compat::d3d12_internal

@@ -184,6 +184,7 @@ public:
         uint64_t preparedFrame = UINT64_MAX;
         uint64_t preparedDirectoryRevision = UINT64_MAX;
         uint64_t preparedMappingGeneration = UINT64_MAX;
+        uint64_t preparedPoolGeneration = UINT64_MAX;
     };
 
     struct DispatchPrepareRequest {
