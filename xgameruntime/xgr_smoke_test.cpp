@@ -205,12 +205,30 @@ int main()
     CHECK(users != nullptr && users2 != nullptr);
 
     using FnQI = HRESULT(WINAPI*)(void*, const GUID*, void**);
-    using FnRef = std::uint64_t(WINAPI*)(void*);
+    using FnRef = ULONG(WINAPI*)(void*);
     void* qiOut = nullptr;
     CHECK(Slot<FnQI>(users, 0x00)(users, &kIidUsers, &qiOut) == S_OK);
     CHECK(qiOut == users);
     CHECK(Slot<FnRef>(users, 0x08)(users) == 3);
     CHECK(Slot<FnRef>(users, 0x10)(users) == 2);
+    CHECK(Slot<FnRef>(users, 0x10)(users) == 1); // balance QueryInterface
+    const GUID unknown{0xDEADBEEF, 0xBAAD, 0x4BAD, {0x88, 0x11, 2, 3, 4, 5, 6, 7}};
+    qiOut = users;
+    CHECK(Slot<FnQI>(users, 0x00)(users, &unknown, &qiOut) == E_NOINTERFACE);
+    CHECK(qiOut == nullptr);
+    CHECK(Slot<FnQI>(users, 0x00)(users, &kIidUsers, nullptr) == E_POINTER);
+    CHECK(Slot<FnQI>(users, 0x00)(users, &__uuidof(IUnknown), &qiOut) == S_OK);
+    CHECK(qiOut == users);
+    CHECK(Slot<FnRef>(users, 0x10)(users) == 1);
+    void* unknownOut = users;
+    CHECK(FAILED(static_cast<HRESULT>(queryApi(reinterpret_cast<std::uint64_t>(&unknown), reinterpret_cast<std::uint64_t>(&unknown),
+                                                reinterpret_cast<std::uint64_t>(&unknownOut), 0))));
+    CHECK(unknownOut == nullptr);
+    for (int i = 0; i < 100; ++i) {
+        void* temporary = queryIid(kIidUsers);
+        CHECK(temporary != nullptr);
+        CHECK(Slot<FnRef>(temporary, 0x10)(temporary) == 0);
+    }
 
     void* userHandle = nullptr;
     {

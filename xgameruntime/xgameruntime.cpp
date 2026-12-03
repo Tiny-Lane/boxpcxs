@@ -78,8 +78,9 @@ HRESULT BuildStub(const GUID& iid, const char* tag, void** out) noexcept
     if (!out) {
         return E_POINTER;
     }
+    *out = nullptr;
     auto* object = static_cast<StubObject*>(
-        VirtualAlloc(nullptr, sizeof(StubObject), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(StubObject)));
     if (!object) {
         return E_OUTOFMEMORY;
     }
@@ -105,6 +106,7 @@ HRESULT BuildStub(const GUID& iid, const char* tag, void** out) noexcept
         object->vtable = StubVtable();
     }
     if (!object->vtable) {
+        HeapFree(GetProcessHeap(), 0, object);
         return E_OUTOFMEMORY;
     }
     object->iid = iid;
@@ -270,14 +272,8 @@ std::uint64_t WINAPI QueryApiImpl(std::uint64_t apiId, std::uint64_t arg2,
         return static_cast<std::uint64_t>(stubHr);
     }
     if (!EnsureReal() || !g_query) {
-        if (arg2 && arg3 && MockEnabled()) {
-            const HRESULT stubHr = BuildStub(*reinterpret_cast<const GUID*>(arg2), "FallbackNoReal",
-                                             reinterpret_cast<void**>(arg3));
-            if (probe) {
-                Trace("QueryApiImpl apiId=0x%llX %s MOCK-FALLBACK(no-real) -> 0x%08lX",
-                      static_cast<unsigned long long>(apiId), iidText, static_cast<DWORD>(stubHr));
-            }
-            return static_cast<std::uint64_t>(stubHr);
+        if (arg3) {
+            *reinterpret_cast<void**>(arg3) = nullptr;
         }
         if (probe) {
             Trace("QueryApiImpl apiId=0x%llX %s -> E_NOTIMPL (no real)",
@@ -287,15 +283,9 @@ std::uint64_t WINAPI QueryApiImpl(std::uint64_t apiId, std::uint64_t arg2,
     }
     const auto fn = reinterpret_cast<Fn4>(g_query);
     const std::uint64_t hr = fn(apiId, arg2, arg3, arg4);
-    if (FAILED(static_cast<HRESULT>(hr)) && arg2 && arg3 && MockEnabled()) {
-        const HRESULT stubHr = BuildStub(*reinterpret_cast<const GUID*>(arg2), "FallbackOnFail",
-                                         reinterpret_cast<void**>(arg3));
-        if (probe) {
-            Trace("QueryApiImpl apiId=0x%llX %s real=0x%08lX MOCK-FALLBACK -> 0x%08lX out=%p",
-                  static_cast<unsigned long long>(apiId), iidText, static_cast<unsigned long>(hr),
-                  static_cast<DWORD>(stubHr), reinterpret_cast<const void*>(arg3));
-        }
-        return static_cast<std::uint64_t>(stubHr);
+    // An unknown IID has no verified vtable. Preserve the native failure.
+    if (FAILED(static_cast<HRESULT>(hr)) && arg3) {
+        *reinterpret_cast<void**>(arg3) = nullptr;
     }
     if (probe) {
         Trace("QueryApiImpl apiId=0x%llX %s out=%p -> 0x%08lX",
@@ -347,10 +337,6 @@ std::uint64_t WINAPI InitializeApiImplEx2(std::uint64_t apiId, std::uint64_t arg
     const std::uint64_t hr = reinterpret_cast<Fn4>(g_initEx2)(apiId, arg2, arg3, arg4);
     Trace("InitializeApiImplEx2 apiId=0x%llX -> 0x%08lX", static_cast<unsigned long long>(apiId),
           static_cast<unsigned long>(hr));
-    if (FAILED(static_cast<HRESULT>(hr)) && MockEnabled()) {
-        Trace("InitializeApiImplEx2 MOCK -> S_OK");
-        return S_OK;
-    }
     return hr;
 }
 

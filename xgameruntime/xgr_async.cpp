@@ -183,23 +183,35 @@ std::uint64_t WINAPI UiTracedStub(StubObject* self, std::uint64_t a1, std::uint6
                           a4, verbose);
 }
 
-std::uint64_t WINAPI StubQueryInterface(StubObject* self, const GUID* /*riid*/, void** out)
+HRESULT WINAPI StubQueryInterface(StubObject* self, const GUID* riid, void** out)
 {
-    if (out) {
-        *out = self;
+    if (!out) {
+        return E_POINTER;
     }
-    self->refs++;
+    *out = nullptr;
+    if (!riid) {
+        return E_INVALIDARG;
+    }
+    if (!SameGuid(*riid, self->iid) && !SameGuid(*riid, __uuidof(IUnknown))) {
+        return E_NOINTERFACE;
+    }
+    InterlockedIncrement(&self->refs);
+    *out = self;
     return S_OK;
 }
 
-std::uint64_t WINAPI StubAddRef(StubObject* self)
+ULONG WINAPI StubAddRef(StubObject* self)
 {
-    return static_cast<std::uint64_t>(++self->refs);
+    return static_cast<ULONG>(InterlockedIncrement(&self->refs));
 }
 
-std::uint64_t WINAPI StubRelease(StubObject* self)
+ULONG WINAPI StubRelease(StubObject* self)
 {
-    return static_cast<std::uint64_t>(--self->refs);
+    const ULONG remaining = static_cast<ULONG>(InterlockedDecrement(&self->refs));
+    if (remaining == 0) {
+        HeapFree(GetProcessHeap(), 0, self);
+    }
+    return remaining;
 }
 
 template <std::size_t... Is>
