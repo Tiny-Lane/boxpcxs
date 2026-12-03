@@ -1191,7 +1191,7 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
         // A real graphics/compute workload without a pipeline is not an
         // optional console-only ABI operation: Close must reject it.
         const ScarlettCommandListDesc bindingDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 6u, 1u, 0u};
-        for (UINT kind = 0u; kind < 11u && extraSlotsPassed; ++kind) {
+        for (UINT kind = 0u; kind < 12u && extraSlotsPassed; ++kind) {
             void* rejected = nullptr;
             if (FAILED(allocator->Reset()) ||
                 FAILED(createList(device, &bindingDesc, allocator.Get(), nullptr,
@@ -1221,17 +1221,16 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
             } else if (kind == 9u) {
                 using LiveDebug = HRESULT (STDMETHODCALLTYPE*)(void*, void*);
                 extraSlotsPassed = std::bit_cast<LiveDebug>(rejectedVtable[0x480 / sizeof(FARPROC)])(rejected, nullptr) == E_NOTIMPL;
-            } else if (kind == 10u) {
+            } else if (kind == 10u || kind == 11u) {
                 using RootView = void (STDMETHODCALLTYPE*)(void*, UINT, UINT64);
-                // SDK allows slot 32, but the current translated binder stores only 32 slots.
-                // Reject the unsupported index instead of silently dropping the descriptor.
-                std::bit_cast<RootView>(rejectedVtable[0x150 / sizeof(FARPROC)])(rejected, 32u, 0x10000ull);
+                // SDK title slots include 32 through 127; 128 must still fail recording.
+                std::bit_cast<RootView>(rejectedVtable[0x150 / sizeof(FARPROC)])(rejected, kind == 10u ? 32u : 128u, 0x10000ull);
             } else std::bit_cast<DispatchMesh>(rejectedVtable[0x70 / sizeof(FARPROC)])(
                 rejected, kind == 6u ? 0u : 1u, 1u, 1u);
             const HRESULT rejectedHr = close(rejected);
             const ULONG rejectedRefs = release(rejected);
             extraSlotsPassed = extraSlotsPassed &&
-                (kind == 6u ? SUCCEEDED(rejectedHr) : FAILED(rejectedHr)) && rejectedRefs == 0;
+                ((kind == 6u || kind == 10u) ? SUCCEEDED(rejectedHr) : FAILED(rejectedHr)) && rejectedRefs == 0;
             if (!extraSlotsPassed) {
                 std::fprintf(stderr, "FAIL: workload case %u Close=0x%08lX refs=%lu\n",
                              kind, static_cast<DWORD>(rejectedHr), rejectedRefs);

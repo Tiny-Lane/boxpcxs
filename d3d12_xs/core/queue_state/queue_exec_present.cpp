@@ -3145,7 +3145,7 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
         const auto inPlaceSnap = pc_compat::ScarlettInPlaceHeapTelemetry::Instance().Snapshot();
         if (inPlaceSnap.inPlaceHeapCreated > 0ull || inPlaceSnap.inPlaceHeapFallback > 0ull) {
             constexpr double kInvMiB = 1.0 / (1024.0 * 1024.0);
-            char inPlaceLine[768]{};
+            char inPlaceLine[2048]{};
             size_t pos = 0u;
             auto appendChunk = [&](int written) noexcept {
                 if (written > 0 && pos < sizeof(inPlaceLine) - 1u) {
@@ -3156,12 +3156,16 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
             appendChunk(std::snprintf(
                 inPlaceLine + pos, sizeof(inPlaceLine) - pos,
                 "[pc_compat][inplace_heap] created=%llu live=%llu liveMB=%.1f peakMB=%.1f "
+                "importedBytes=%llu liveImportedBytes=%llu peakImportedBytes=%llu "
                 "addr1=%llu addr0=%llu fileMap=%llu wc=%llu rbSafe=%llu uav=%llu "
                 "fallback=%llu lastReason=%s lastHr=0x%08lX",
                 static_cast<unsigned long long>(inPlaceSnap.inPlaceHeapCreated),
                 static_cast<unsigned long long>(inPlaceSnap.inPlaceHeapLiveCount),
                 static_cast<double>(inPlaceSnap.inPlaceHeapLiveBytes) * kInvMiB,
                 static_cast<double>(inPlaceSnap.inPlaceHeapPeakBytes) * kInvMiB,
+                static_cast<unsigned long long>(inPlaceSnap.inPlaceHeapBytes),
+                static_cast<unsigned long long>(inPlaceSnap.inPlaceHeapLiveBytes),
+                static_cast<unsigned long long>(inPlaceSnap.inPlaceHeapPeakBytes),
                 static_cast<unsigned long long>(inPlaceSnap.inPlaceHeapAddress1Count),
                 static_cast<unsigned long long>(inPlaceSnap.inPlaceHeapAddress0Count),
                 static_cast<unsigned long long>(inPlaceSnap.inPlaceHeapFileMappingCount),

@@ -57,6 +57,8 @@ try {
             Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments @('/nologo', '/W4', '/WX', '/O2', '/Gy', '/MT', '/EHsc', '/std:c++20', '/Fo:test_gamesave.obj', '/Fe:test_gamesave.exe', '..\test_gamesave.cpp', '/link', '/INCREMENTAL:NO') -FailureMessage 'test_gamesave build failed'
             Invoke-BoxPcXsChecked -Executable (Join-Path $out 'test_gamesave.exe') -FailureMessage 'test_gamesave failed'
         }
+        Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments @('/nologo', '/W4', '/WX', '/O2', '/MT', '/EHsc', '/std:c++20', '/Fo:test_gamesave_storage.obj', '/Fe:test_gamesave_storage.exe', '..\test_gamesave_storage.cpp', '/link', '/INCREMENTAL:NO') -FailureMessage 'test_gamesave_storage build failed'
+        Invoke-BoxPcXsChecked -Executable (Join-Path $out 'test_gamesave_storage.exe') -FailureMessage 'test_gamesave_storage failed'
         if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'xgr_smoke_test.cpp') -PathType Leaf) {
             Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments @('/nologo', '/W4', '/WX', '/O2', '/Gy', '/MT', '/EHsc', '/std:c++20', '/Fo:xgr_smoke_test.obj', '/Fe:xgr_smoke_test.exe', '..\xgr_smoke_test.cpp', 'advapi32.lib', '/link', '/INCREMENTAL:NO') -FailureMessage 'xgr_smoke_test build failed'
             Invoke-BoxPcXsChecked -Executable (Join-Path $out 'xgr_smoke_test.exe') -FailureMessage 'xgr_smoke_test failed'
