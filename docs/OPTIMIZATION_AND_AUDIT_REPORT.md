@@ -57,9 +57,42 @@ Game preset: `raw_views_precise_direct_heap`, XSS, 150-second passive workload.
 - `verify_indirect_range_base` (`eb2bc29`, DLL `4A03516E39C0F85F714A39807841B60E1AA7E1B1203D9DCFD9D81ADB1D42D32B`) and `verify_indirect_range_exact` (candidate DLL `30A96476731C0C8C06C278D86E75043C591A071F15DC14B47C5A48B14D80F404`) used the same preset, Shader Pack, XSS, upscaler Off, Ambient on, BVH off and 155-second runner limit. They reached 42 and 66 observed 3D frames and recorded 108,835 and 231,552 compute dispatches. Both had zero Compute, Graphics and Indirect skips, and the candidate process returned `0xC0000005` near the runner limit. A pre-candidate run had previously returned the same exception code. The launch had no debugger and did not identify the fault location. Workload and launch-time variation prevent a frame-time conclusion, and comparable cutscene checkpoints did not establish a consistent CPU gain. The candidate was removed from the working source after review. Its patch and binaries are preserved under `d3d12_xs/build_ninja/indirect_range_validation` for reproduction.
 - The candidate passed the D3D12 suite and three serial Heavy Stress runs (`20261203-163155-699-r1`, `20261203-163202-668-r2`, `20261203-163209-408-r3`). All integer errors were zero, Cold/Warm images matched, and native PC RGB mean error stayed at `0.0108822`.
 
+## Stage 3: UMA, Arena and Process Commit
+
+Baseline reviewed against `31641ee`. The live UMA creation path already queries `XMemCompatQueryRegionMetadata` through `QueryScarlettXMemRegionMetadata`, evaluates the unified placement policy, and attempts InPlace import before adding synthetic UAV capability. Stage 3 uses that path and the existing refresh and mapping identities. The reviewed BoxPCXS and ViceBox Git checkouts each showed one clean main worktree.
+
+| Live run | Recorded compute dispatches | Compute CPU μs/dispatch | UMA Table Refresh | Slot Memory | Bindless UMA | Share of Compute CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `verify_indirect_mesh_args` | 293,737 | 500.4 | 213.2 | 89.2 | 69.4 | 74.3% |
+| `verify_indirect_budget_sample` | 233,083 | 524.9 | 249.4 | 97.7 | 52.1 | 76.1% |
+
+The CPU values come from cumulative recording timers divided by dispatch count. The runs cover different workloads and serve as priority evidence. The latest run contained 68 observed 3D frames.
+
+### CPU and mirror work in parallel
+
+1. **UMA Table Refresh and Bindless UMA.** Within the same comparable scene window, measure repeated validation of the same backing range in different tables and recordings. Split metadata resolution, clean checks and actual upload bytes in the existing telemetry. Verify when `PreScannedTableUmaHint`, the recorded range, and `CleanSpan` can share proof of validity through the existing mutation and ownership checks. Preserve actual V3 dynamic descriptor dependencies, CPU writes, GPU writes, remaps and cross-queue handoffs. The exact-span indirect experiment above remains unmerged pending a controlled result.
+2. **Slot Memory and Arena snapshots.** Attribute the latest run’s 176,367 existing-page submission refreshes, 851,366 existing 4 KiB reads and 41,373 arena uploads to recording, submit-time validation or real changes. Use physical page identity, mapping revision and byte range to establish when recording and submission observe the same data. The counters alone do not identify redundant work. Reuse the existing journal, guard, recording windows and submission prologue, and remove any scan or copy the verified path supersedes.
+3. **Raw Arena CPU Commit and same-source backing.** Arena growth commits the entire CPU mirror and allocates an equal-size DEFAULT GPU buffer. At 48 × 16 MiB this is 768 MiB of CPU Commit plus 768 MiB of GPU buffer capacity. The GPU capacity is included in `internalL1MB`. The latest final snapshot occupied 12,244 of 12,288 slots, so committing only occupied slots would save at most 2.75 MiB at that point. Classify active snapshots by whether they can be reconstructed after retirement. `scarlett_arena_residency.cpp` uses them for dirty-DWORD comparisons, and `scarlett_arena_transfer.cpp` also uses them for staging and GPU writeback publication. Only release pages once those uses, remap validity and replay are covered. For repeated backing, compare physical segments and offsets with the existing InPlace policy, preserving local placement for GPU-heavy reads on discrete adapters and validating the UMA adapter separately.
+
+### Account for the late Commit increase independently
+
+| Live run | Wall-clock samples | Private Commit MiB | Working Set MiB | DXGI local / non-local MiB at the later sample |
+| --- | --- | --- | --- | --- |
+| `verify_indirect_budget_sample` | 90.595 → 149.228 s | 16,526.5 → 18,775.1 (+2,248.6) | 18,523.2 → 15,928.1 | 5,798.4 / 3,422.2 |
+| `verify_indirect_mesh_args` | 90.206 → 147.551 s | 16,367.4 → 18,392.2 (+2,024.8) | 18,803.2 → 15,619.4 | 5,649.2 / 3,260.7 |
+
+Join `process_memory_timeline.jsonl` and `telemetry_timeline.jsonl` by run and wall time, using the latest available resource snapshot at each process sample. Both intervals held 48 arenas and 848 MiB of internal L1. The available samples establish continued process Commit growth at fixed Arena capacity. Pending attribution covers actual XMem section commitment, private allocations by game callers, and driver or compatibility runtime allocations. Use the existing XMem audit and scoped allocation stacks for the growth window, and keep reservations, process Commit, Working Set and DXGI residency as separate measurements.
+
+The final Mesh capture reports 157 live `Address1` InPlace heaps totaling 9.8 MiB in the standalone heap telemetry, with 1,823.2 MiB attributed to UMA L1 in the budget snapshot. The same snapshot shows `inPlaceHeapMB=0.0`. Reconcile the accounting scope of the two InPlace counters before using them for a coverage or Commit savings claim. Report both alongside the process measurements until the allocation sets are established.
+
+### Acceptance
+
+- Match scene, Shader Pack, adapter, run configuration, and actual Draw, Dispatch and Indirect counts for performance A/B. Publish CPU time per dispatch, actual frame intervals, bytes read/uploaded, Arena slot use, and the separate process and DXGI memory measures.
+- Run the existing page-directory and binding/UMA tests with remap, GPU-write publication and multi-queue cases. Run three serial UMA Heavy Stress rounds with zero integer errors, unchanged workload counts and Cold/Warm image parity. Verify the affected game workload before accepting any production change or deleting replaced logic.
+
 ## Remaining Stages
 
 1. Compare culling UAV output at its producer with the exact Mesh input range and trace the Mesh shader's geometry output for nonzero dispatches. Keep the dynamic `CS_TraceShadowRays` descriptor-address translation issue separate until a visual A/B establishes its effect.
 2. Identify the faulting instruction and wait object behind the observed exits. Track the `0xC0000005` access violation and the `0x800705B4` timeout breakpoint independently.
-3. Measure and reduce duplicate UMA refresh validation and binding work while preserving CPU/GPU ownership semantics.
+3. Advance the Stage 3 CPU, Arena and Commit work in parallel, coordinating changes at the existing submission and placement interfaces.
 4. Audit remaining tracker and cache overlap, remove obsolete profiling code, then run the final regression and live-game suite.
