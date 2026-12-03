@@ -577,49 +577,73 @@ D3D12_RESOURCE_ALLOCATION_INFO ComputeSingleScarlettAllocationInfo(
 
 } // namespace
 
+namespace {
+
+// Common packing and overflow handling for Device, Device4 and Device8.
+// Preserve the result-first MSVC x64 structure-return convention.
+template<class Desc>
+D3D12_RESOURCE_ALLOCATION_INFO* GetScarlettAllocationInfo(
+    D3D12_RESOURCE_ALLOCATION_INFO* out, void* device, UINT visibleMask,
+    UINT count, const Desc* descs, D3D12_RESOURCE_ALLOCATION_INFO1* details)
+{
+    static_assert(sizeof(D3D12_RESOURCE_DESC) == 56u);
+    static_assert(sizeof(D3D12_RESOURCE_DESC1) == 64u);
+    if (!out) return nullptr;
+    const auto self = static_cast<ScarlettDevice*>(device);
+    const auto fail = [&]() {
+        *out = {UINT64_MAX, 0ull};
+        if (details) {
+            for (UINT i = 0; i < count; ++i)
+                details[i] = {UINT64_MAX, 0ull, UINT64_MAX};
+        }
+        return out;
+    };
+    if (!self || !self->desktop || (count && !descs)) return fail();
+    if (!count) {
+        *out = self->desktop->GetResourceAllocationInfo(visibleMask, 0u, nullptr);
+        return out;
+    }
+    UINT64 totalSize = 0ull;
+    UINT64 maxAlign = count == 1u ? 0ull : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    for (UINT i = 0; i < count; ++i) {
+        D3D12_RESOURCE_DESC baseDesc{};
+        if constexpr (std::is_same_v<Desc, D3D12_RESOURCE_DESC1>) {
+            const auto& region = descs[i].SamplerFeedbackMipRegion;
+            if (region.Width || region.Height || region.Depth) return fail();
+            std::memcpy(&baseDesc, &descs[i], sizeof(baseDesc));
+        } else {
+            baseDesc = descs[i];
+        }
+        const auto one = ComputeSingleScarlettAllocationInfo(self, visibleMask, baseDesc);
+        if (one.SizeInBytes == UINT64_MAX) return fail();
+        const UINT64 align = one.Alignment ? one.Alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        const UINT64 rem = totalSize % align;
+        const UINT64 pad = rem ? align - rem : 0ull;
+        if (totalSize > UINT64_MAX - pad || one.SizeInBytes > UINT64_MAX - (totalSize + pad))
+            return fail();
+        const UINT64 offset = totalSize + pad;
+        if (details) details[i] = {offset, count == 1u ? one.Alignment : align, one.SizeInBytes};
+        totalSize = offset + one.SizeInBytes;
+        maxAlign = (std::max)(maxAlign, count == 1u ? one.Alignment : align);
+    }
+    *out = {totalSize, maxAlign};
+    return out;
+}
+
+D3D12_RESOURCE_ALLOCATION_INFO* STDMETHODCALLTYPE ScarlettGetResourceAllocationInfo1(
+    D3D12_RESOURCE_ALLOCATION_INFO* out, void* device, UINT visibleMask,
+    UINT count, const D3D12_RESOURCE_DESC* descs, D3D12_RESOURCE_ALLOCATION_INFO1* details)
+{
+    return GetScarlettAllocationInfo(out, device, visibleMask, count, descs, details);
+}
+
+} // namespace
+
 D3D12_RESOURCE_ALLOCATION_INFO* STDMETHODCALLTYPE ScarlettDevice::GetResourceAllocationInfo(
     D3D12_RESOURCE_ALLOCATION_INFO* out, void* device, UINT visibleMask,
     UINT count, const D3D12_RESOURCE_DESC* descs)
 {
-    if (!out) {
-        return nullptr;
-    }
-    const auto self = static_cast<ScarlettDevice*>(device);
-    if (!self || !self->desktop) {
-        *out = {UINT64_MAX, 0ull};
-        return out;
-    }
-    if (count == 0u || !descs) {
-        *out = self->desktop->GetResourceAllocationInfo(visibleMask, count, descs);
-        return out;
-    }
-    if (count == 1u) {
-        *out = ComputeSingleScarlettAllocationInfo(self, visibleMask, descs[0]);
-        return out;
-    }
-    UINT64 totalSize = 0ull;
-    UINT64 maxAlign = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-    for (UINT i = 0u; i < count; ++i) {
-        const D3D12_RESOURCE_ALLOCATION_INFO one =
-            ComputeSingleScarlettAllocationInfo(self, visibleMask, descs[i]);
-        if (one.SizeInBytes == UINT64_MAX) {
-            *out = {UINT64_MAX, 0ull};
-            return out;
-        }
-        const UINT64 elemAlign =
-            (one.Alignment != 0ull) ? one.Alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-        const UINT64 rem = totalSize % elemAlign;
-        const UINT64 pad = (rem == 0ull) ? 0ull : (elemAlign - rem);
-        if (totalSize > UINT64_MAX - pad || one.SizeInBytes > UINT64_MAX - (totalSize + pad)) {
-            *out = {UINT64_MAX, 0ull};
-            return out;
-        }
-        const UINT64 offset = totalSize + pad;
-        totalSize = offset + one.SizeInBytes;
-        maxAlign = (std::max)(maxAlign, elemAlign);
-    }
-    *out = {totalSize, maxAlign};
-    return out;
+    return GetScarlettAllocationInfo(out, device, visibleMask, count, descs, nullptr);
 }
 
 D3D12_HEAP_PROPERTIES* STDMETHODCALLTYPE ScarlettDevice::GetCustomHeapProperties(
@@ -638,83 +662,9 @@ D3D12_HEAP_PROPERTIES* STDMETHODCALLTYPE ScarlettDevice::GetCustomHeapProperties
 
 D3D12_RESOURCE_ALLOCATION_INFO* STDMETHODCALLTYPE ScarlettDevice::GetResourceAllocationInfoX(
     D3D12_RESOURCE_ALLOCATION_INFO* out, void* device, UINT visibleMask,
-    UINT count, const D3D12_RESOURCE_DESC* descs, D3D12_RESOURCE_ALLOCATION_INFO1* details)
+    UINT count, const D3D12_RESOURCE_DESC1* descs, D3D12_RESOURCE_ALLOCATION_INFO1* details)
 {
-    // Slot 0x360 is ID3D12Device8::GetResourceAllocationInfo2, which takes
-    // D3D12_RESOURCE_DESC1 elements (64 bytes) rather than D3D12_RESOURCE_DESC (56 bytes).
-    static_assert(sizeof(D3D12_RESOURCE_DESC) == 56u);
-    static_assert(sizeof(D3D12_RESOURCE_DESC1) == 64u);
-    if (!out) {
-        return nullptr;
-    }
-    const auto self = static_cast<ScarlettDevice*>(device);
-    if (!self || !self->desktop) {
-        *out = {UINT64_MAX, 0ull};
-        return out;
-    }
-    const auto* descs1 = reinterpret_cast<const D3D12_RESOURCE_DESC1*>(descs);
-    if (count == 0u) {
-        *out = self->desktop->GetResourceAllocationInfo(visibleMask, 0u, nullptr);
-        return out;
-    }
-    if (!descs1) {
-        if (details) {
-            for (UINT i = 0u; i < count; ++i) {
-                details[i] = {UINT64_MAX, 0ull, UINT64_MAX};
-            }
-        }
-        *out = {UINT64_MAX, 0ull};
-        return out;
-    }
-    if (count == 1u) {
-        D3D12_RESOURCE_DESC baseDesc{};
-        std::memcpy(&baseDesc, &descs1[0], sizeof(baseDesc));
-        *out = ComputeSingleScarlettAllocationInfo(self, visibleMask, baseDesc);
-        if (details) {
-            *details = (out->SizeInBytes == UINT64_MAX)
-                ? D3D12_RESOURCE_ALLOCATION_INFO1{UINT64_MAX, 0ull, UINT64_MAX}
-                : D3D12_RESOURCE_ALLOCATION_INFO1{0ull, out->Alignment, out->SizeInBytes};
-        }
-        return out;
-    }
-    UINT64 totalSize = 0ull;
-    UINT64 maxAlign = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-    for (UINT i = 0u; i < count; ++i) {
-        D3D12_RESOURCE_DESC baseDesc{};
-        std::memcpy(&baseDesc, &descs1[i], sizeof(baseDesc));
-        const D3D12_RESOURCE_ALLOCATION_INFO one =
-            ComputeSingleScarlettAllocationInfo(self, visibleMask, baseDesc);
-        if (one.SizeInBytes == UINT64_MAX) {
-            if (details) {
-                for (UINT j = i; j < count; ++j) {
-                    details[j] = {UINT64_MAX, 0ull, UINT64_MAX};
-                }
-            }
-            *out = {UINT64_MAX, 0ull};
-            return out;
-        }
-        const UINT64 elemAlign =
-            (one.Alignment != 0ull) ? one.Alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-        const UINT64 rem = totalSize % elemAlign;
-        const UINT64 pad = (rem == 0ull) ? 0ull : (elemAlign - rem);
-        if (totalSize > UINT64_MAX - pad || one.SizeInBytes > UINT64_MAX - (totalSize + pad)) {
-            if (details) {
-                for (UINT j = i; j < count; ++j) {
-                    details[j] = {UINT64_MAX, 0ull, UINT64_MAX};
-                }
-            }
-            *out = {UINT64_MAX, 0ull};
-            return out;
-        }
-        const UINT64 offset = totalSize + pad;
-        if (details) {
-            details[i] = {offset, elemAlign, one.SizeInBytes};
-        }
-        totalSize = offset + one.SizeInBytes;
-        maxAlign = (std::max)(maxAlign, elemAlign);
-    }
-    *out = {totalSize, maxAlign};
-    return out;
+    return GetScarlettAllocationInfo(out, device, visibleMask, count, descs, details);
 }
 
 LUID STDMETHODCALLTYPE ScarlettDevice::GetAdapterLuid(ScarlettDevice* self) noexcept
@@ -2282,8 +2232,114 @@ void STDMETHODCALLTYPE ScarlettGetCopyableFootprints(
     }
 }
 
+// Preserve a typed ABI for missing methods and clear object outputs. For
+// void/unsigned-return console methods there is no HRESULT channel; emit a
+// diagnostic and return no usable object/value instead of a fabricated handle.
+template<class T>
+void ClearRejectedDeviceOutput(T value) noexcept
+{
+    if constexpr (std::is_same_v<T, void**>) {
+        if (value) *value = nullptr;
+    }
+}
+
+template<UINT Slot, class Result, class... Args>
+Result STDMETHODCALLTYPE RejectScarlettDeviceSlot(ScarlettDevice* self, Args... args)
+{
+    (ClearRejectedDeviceOutput(args), ...);
+    pc_compat::Trace("[pc_compat] Unsupported GDKX device slot=0x%X device=%p", Slot, self);
+    if constexpr (std::is_same_v<Result, HRESULT>) {
+        return self ? E_NOTIMPL : E_POINTER;
+    } else if constexpr (!std::is_void_v<Result>) {
+        return Result{};
+    }
+}
+
+// These output-only records have independently checked SDK sizes. They contain
+// no retained input, and clearing them on E_NOTIMPL avoids leaking stale data.
+template<UINT Slot, size_t Bytes>
+HRESULT STDMETHODCALLTYPE RejectSerializePipeline(ScarlettDevice* self, const void*, UINT, void* out)
+{
+    if (out) std::memset(out, 0, Bytes);
+    return RejectScarlettDeviceSlot<Slot, HRESULT>(self);
+}
+
+struct ScarlettGpuHardwareConfiguration {
+    UINT64 frequency;
+    UINT version;
+};
+static_assert(sizeof(ScarlettGpuHardwareConfiguration) == 16);
+void STDMETHODCALLTYPE RejectGpuHardwareConfiguration(ScarlettDevice* self, ScarlettGpuHardwareConfiguration* out)
+{
+    if (out) *out = {0, UINT_MAX}; // No measured Xbox hardware clock/version.
+    RejectScarlettDeviceSlot<0x220, void>(self);
+}
+
+HRESULT STDMETHODCALLTYPE RejectEnumerateMetaCommands(ScarlettDevice* self, UINT* count, void*)
+{
+    if (count) *count = 0;
+    return RejectScarlettDeviceSlot<0x310, HRESULT>(self);
+}
+
+HRESULT STDMETHODCALLTYPE RejectEnumerateMetaCommandParameters(
+    ScarlettDevice* self, REFGUID, UINT, UINT* bytes, UINT* count, void*)
+{
+    if (bytes) *bytes = 0;
+    if (count) *count = 0;
+    return RejectScarlettDeviceSlot<0x318, HRESULT>(self);
+}
+
+void STDMETHODCALLTYPE RejectRaytracingPrebuildInfo(
+    ScarlettDevice* self, const void*, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO* out)
+{
+    if (out) *out = {};
+    RejectScarlettDeviceSlot<0x330, void>(self);
+}
+
+void STDMETHODCALLTYPE RejectRaytracingPrebuildInfoX(
+    ScarlettDevice* self, const void*, const void*, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO* out)
+{
+    if (out) *out = {};
+    RejectScarlettDeviceSlot<0x3A0, void>(self);
+}
+
+D3D12_DRIVER_MATCHING_IDENTIFIER_STATUS STDMETHODCALLTYPE RejectDriverMatchingIdentifier(
+    ScarlettDevice* self, D3D12_SERIALIZED_DATA_TYPE, const D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER*)
+{
+    RejectScarlettDeviceSlot<0x338, void>(self);
+    return D3D12_DRIVER_MATCHING_IDENTIFIER_UNSUPPORTED_TYPE;
+}
+
+HRESULT STDMETHODCALLTYPE RejectBackgroundProcessingMode(
+    ScarlettDevice* self, UINT, UINT, HANDLE, BOOL* furtherMeasurements)
+{
+    if (furtherMeasurements) *furtherMeasurements = FALSE;
+    return RejectScarlettDeviceSlot<0x348, HRESULT>(self);
+}
+
+void STDMETHODCALLTYPE ScarlettGetCopyableFootprints1(
+    ScarlettDevice* self, const D3D12_RESOURCE_DESC1* desc, UINT first, UINT count, UINT64 base,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT* layouts, UINT* rows, UINT64* rowBytes, UINT64* total)
+{
+    if (!desc || desc->SamplerFeedbackMipRegion.Width ||
+        desc->SamplerFeedbackMipRegion.Height || desc->SamplerFeedbackMipRegion.Depth) {
+        if (total) *total = UINT64_MAX;
+        RejectScarlettDeviceSlot<0x380, void>(self);
+        return;
+    }
+    D3D12_RESOURCE_DESC plain{};
+    std::memcpy(&plain, desc, sizeof(plain));
+    ScarlettGetCopyableFootprints(self, &plain, first, count, base, layouts, rows, rowBytes, total);
+}
+
+HRESULT STDMETHODCALLTYPE RejectQueryBVHStats(ScarlettDevice* self, const void*, void* out)
+{
+    if (out) std::memset(out, 0, 28u);
+    return RejectScarlettDeviceSlot<0x450, HRESULT>(self);
+}
+
 const auto kScarlettDeviceVTable = [] {
-    std::array<FARPROC, 0x500 / sizeof(FARPROC) + 1> table{
+    std::array<FARPROC, 139> table{
         std::bit_cast<FARPROC>(&ScarlettDevice::QueryInterface),
         std::bit_cast<FARPROC>(&ScarlettDevice::AddRef),
         std::bit_cast<FARPROC>(&ScarlettDevice::Release),
@@ -2351,7 +2407,26 @@ const auto kScarlettDeviceVTable = [] {
     table[0x360 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::GetResourceAllocationInfoX);
     table[0x3F8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::CreateCommittedResourceX);
     table[0x428 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&CreatePlacedResourceX1);
-    FillNullVtableSlots<ScarlettDevice>(table);
+    table[0x1C0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectSerializePipeline<0x1C0, 128>);
+    table[0x210 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectSerializePipeline<0x210, 32>);
+    table[0x220 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectGpuHardwareConfiguration);
+    table[0x2F8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettGetResourceAllocationInfo1);
+    table[0x310 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectEnumerateMetaCommands);
+    table[0x318 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectEnumerateMetaCommandParameters);
+    table[0x330 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectRaytracingPrebuildInfo);
+    table[0x338 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectDriverMatchingIdentifier);
+    table[0x348 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectBackgroundProcessingMode);
+    table[0x380 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettGetCopyableFootprints1);
+    table[0x3A0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectRaytracingPrebuildInfoX);
+    table[0x450 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectQueryBVHStats);
+#define SCARLETT_DEVICE_FALLBACK(Slot, SdkTable, Name, ...) \
+    if (!table[Slot / sizeof(FARPROC)]) table[Slot / sizeof(FARPROC)] = \
+        std::bit_cast<FARPROC>(&RejectScarlettDeviceSlot<Slot, __VA_ARGS__>);
+#include "../scarlett_device_fallback_slots.inl"
+#undef SCARLETT_DEVICE_FALLBACK
+    for (const auto entry : table) {
+        if (!entry) std::terminate();
+    }
     return table;
 }();
 

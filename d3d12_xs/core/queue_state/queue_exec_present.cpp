@@ -2930,16 +2930,35 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueueWaitX(
 // thunk preserves the SDK argument count and widths without claiming success.
 struct ScarlettLiveDebuggingParameters;
 
-template<UINT Slot, class... Args>
-HRESULT STDMETHODCALLTYPE RejectScarlettQueueSlot(ScarlettCommandQueue* self, Args...)
+template<UINT Slot, class Result, class... Args>
+Result STDMETHODCALLTYPE RejectScarlettQueueSlot(ScarlettCommandQueue* self, Args...)
 {
-    if (!self) return E_POINTER;
     pc_compat::Trace("[pc_compat] Unsupported GDKX queue slot=0x%X queue=%p", Slot, self);
-    return E_NOTIMPL;
+    if constexpr (std::is_same_v<Result, HRESULT>) {
+        return self ? E_NOTIMPL : E_POINTER;
+    } else if constexpr (Slot == 0x40 || Slot == 0x48 || Slot == 0xD0) {
+        // These void calls change memory mappings/coherency. Do not let
+        // later Execute/Signal report successful completion of skipped work.
+        queue_sync_detail::RecordQueueDependencyFailure(self, E_NOTIMPL);
+    }
+    // Xbox profiling markers have no native opcode equivalent and do not
+    // affect GPU execution; only report their unsupported instrumentation.
+}
+
+void STDMETHODCALLTYPE ScarlettCommandQueueKickoffX(ScarlettCommandQueue* self)
+{
+    if (!self) return;
+    const HRESULT hr = FlushTitleQueueAsyncLane(self);
+    if (FAILED(hr)) {
+        queue_sync_detail::RecordQueueDependencyFailure(self, hr);
+        return;
+    }
+    // Release work that is already runnable, never force a future producer's wait.
+    HeldQueueHub::Instance().ReleaseReadyQueues(false);
 }
 
 const auto kScarlettCommandQueueVTable = [] {
-    std::array<FARPROC, 0x180 / sizeof(FARPROC) + 1> table{};
+    std::array<FARPROC, 38> table{};
     table[0] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::QueryInterface);
     table[1] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::AddRef);
     table[2] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::Release);
@@ -2957,22 +2976,30 @@ const auto kScarlettCommandQueueVTable = [] {
     // The same slot is GetDesc on desktop and writes a 16-byte structure.
     table[0x90 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::GetTimestampFrequency);
     table[0x98 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueueGetClockCalibration);
-    table[0xA0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectScarlettQueueSlot<0xA0, UINT, LPCWSTR>);
-    table[0xA8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectScarlettQueueSlot<0xA8, UINT, LPCWSTR>);
-    table[0xB0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectScarlettQueueSlot<0xB0>);
+    table[0xA0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectScarlettQueueSlot<0xA0, HRESULT, UINT, LPCWSTR>);
+    table[0xA8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectScarlettQueueSlot<0xA8, HRESULT, UINT, LPCWSTR>);
+    table[0xB0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectScarlettQueueSlot<0xB0, HRESULT>);
     table[0xB8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::SuspendX);
     table[0xC0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::ResumeX);
     table[0xC8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueueSignalX);
     table[0xE0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueueGetDesc);
     table[0xF8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::FlushGpuPageTableX);
     table[0x100 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::PresentX);
-    table[0x108 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectScarlettQueueSlot<0x108, ID3D12Resource*>);
+    table[0x108 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&RejectScarlettQueueSlot<0x108, HRESULT, ID3D12Resource*>);
     table[0x110 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueueSignal2X);
     table[0x118 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::ExecuteCommandListsX);
     table[0x120 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(
-        &RejectScarlettQueueSlot<0x120, ScarlettLiveDebuggingParameters*>);
+        &RejectScarlettQueueSlot<0x120, HRESULT, ScarlettLiveDebuggingParameters*>);
     table[0x128 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueueWaitX);
-    FillNullVtableSlots<ScarlettCommandQueue>(table);
+    table[0xD8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueueKickoffX);
+#define SCARLETT_QUEUE_FALLBACK(Slot, SdkTable, Name, ...) \
+    if (!table[Slot / sizeof(FARPROC)]) table[Slot / sizeof(FARPROC)] = \
+        std::bit_cast<FARPROC>(&RejectScarlettQueueSlot<Slot, __VA_ARGS__>);
+#include "../../scarlett_queue_fallback_slots.inl"
+#undef SCARLETT_QUEUE_FALLBACK
+    for (const auto entry : table) {
+        if (!entry) std::terminate();
+    }
     return table;
 }();
 

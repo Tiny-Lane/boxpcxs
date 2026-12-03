@@ -826,6 +826,14 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
         return false;
     }
     const auto queueTable = *reinterpret_cast<const FARPROC* const*>(directQueue.Get());
+    for (UINT i = 0; i < 38u; ++i) {
+        if (!queueTable[i]) {
+            std::fprintf(stderr, "FAIL: null GDKX queue slot 0x%X\n", i * 8u);
+            return false;
+        }
+    }
+    using Kickoff = void (STDMETHODCALLTYPE*)(void*);
+    std::bit_cast<Kickoff>(queueTable[0xD8 / sizeof(FARPROC)])(directQueue.Get());
     const auto frequency = std::bit_cast<TimestampFrequency>(queueTable[0x90 / sizeof(FARPROC)]);
     constexpr UINT64 guard = 0xBC67EADBA0784512ULL;
     UINT64 output[2]{0, guard};
@@ -1235,6 +1243,63 @@ bool TestScarlettDeviceAbi(const LoadedExports& api, ID3D12Device* desktop, ID3D
     D3D12_RESOURCE_ALLOCATION_INFO actual{};
     passed &= allocationInfo(&actual, device, 1, 1, &buffer) == &actual &&
               actual.SizeInBytes == expected.SizeInBytes && actual.Alignment == expected.Alignment;
+
+    // All three allocation interfaces use the same packing core, with
+    // distinct SDK DESC/DESC1 strides and per-resource offsets.
+    using AllocationInfo1 = D3D12_RESOURCE_ALLOCATION_INFO* (STDMETHODCALLTYPE*)(
+        D3D12_RESOURCE_ALLOCATION_INFO*, void*, UINT, UINT,
+        const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_ALLOCATION_INFO1*);
+    using AllocationInfo2 = D3D12_RESOURCE_ALLOCATION_INFO* (STDMETHODCALLTYPE*)(
+        D3D12_RESOURCE_ALLOCATION_INFO*, void*, UINT, UINT,
+        const D3D12_RESOURCE_DESC1*, D3D12_RESOURCE_ALLOCATION_INFO1*);
+    const auto allocation1 = std::bit_cast<AllocationInfo1>(vtable[0x2F8 / sizeof(FARPROC)]);
+    const auto allocation2 = std::bit_cast<AllocationInfo2>(vtable[0x360 / sizeof(FARPROC)]);
+    D3D12_RESOURCE_DESC pair[2]{buffer, buffer};
+    pair[1].Width *= 2;
+    D3D12_RESOURCE_DESC1 pair1[2]{};
+    std::memcpy(&pair1[0], &pair[0], sizeof(buffer));
+    std::memcpy(&pair1[1], &pair[1], sizeof(buffer));
+    struct AllocationDetails { D3D12_RESOURCE_ALLOCATION_INFO1 entries[2]; UINT64 guard; };
+    constexpr UINT64 allocationGuard = 0x94FEDEAD12AB8071ull;
+    AllocationDetails details1{{}, allocationGuard}, details2{{}, allocationGuard};
+    D3D12_RESOURCE_ALLOCATION_INFO total0{}, total1{}, total2{};
+    passed &= allocationInfo(&total0, device, 1, 2, pair) == &total0;
+    passed &= allocation1(&total1, device, 1, 2, pair, details1.entries) == &total1;
+    passed &= allocation2(&total2, device, 1, 2, pair1, details2.entries) == &total2;
+    passed &= total0.SizeInBytes == 3 * buffer.Width && total0.Alignment == expected.Alignment &&
+              total0.SizeInBytes == total1.SizeInBytes && total0.Alignment == total1.Alignment &&
+              total0.SizeInBytes == total2.SizeInBytes && total0.Alignment == total2.Alignment &&
+              details1.entries[0].Offset == 0 && details1.entries[0].SizeInBytes == buffer.Width &&
+              details1.entries[1].Offset == buffer.Width && details1.entries[1].SizeInBytes == 2 * buffer.Width &&
+              std::memcmp(details1.entries, details2.entries, sizeof(details1.entries)) == 0 &&
+              details1.guard == allocationGuard && details2.guard == allocationGuard;
+
+    using Footprints1 = void (STDMETHODCALLTYPE*)(void*, const D3D12_RESOURCE_DESC1*, UINT, UINT, UINT64,
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT*, UINT*, UINT64*, UINT64*);
+    const auto footprints1 = std::bit_cast<Footprints1>(vtable[0x380 / sizeof(FARPROC)]);
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT nativeFootprint{}, actualFootprint{};
+    UINT nativeRows = 0, actualRows = 0;
+    UINT64 nativeRowBytes = 0, actualRowBytes = 0, nativeTotal = 0, actualTotal = 0;
+    desktop->GetCopyableFootprints(&buffer, 0, 1, 0, &nativeFootprint, &nativeRows, &nativeRowBytes, &nativeTotal);
+    footprints1(device, &pair1[0], 0, 1, 0, &actualFootprint, &actualRows, &actualRowBytes, &actualTotal);
+    passed &= actualTotal == nativeTotal && actualRowBytes == nativeRowBytes &&
+              actualRows == nativeRows && actualFootprint.Offset == nativeFootprint.Offset &&
+              actualFootprint.Footprint.RowPitch == nativeFootprint.Footprint.RowPitch;
+
+    for (UINT i = 0; i < 139u; ++i) passed &= vtable[i] != nullptr;
+    using CreateList1 = HRESULT (STDMETHODCALLTYPE*)(void*, UINT, D3D12_COMMAND_LIST_TYPE,
+        D3D12_COMMAND_LIST_FLAGS, REFIID, void**);
+    struct RejectedOutput { void* object; UINT64 guard; } rejected{device, allocationGuard};
+    const auto unsupportedCreate = std::bit_cast<CreateList1>(vtable[0x2D0 / sizeof(FARPROC)]);
+    passed &= unsupportedCreate(device, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT,
+        D3D12_COMMAND_LIST_FLAG_NONE, __uuidof(ID3D12GraphicsCommandList), &rejected.object) == E_NOTIMPL &&
+        rejected.object == nullptr && rejected.guard == allocationGuard;
+    using EnumerateMetaCommands = HRESULT (STDMETHODCALLTYPE*)(void*, UINT*, void*);
+    UINT metaCount = 1u;
+    passed &= std::bit_cast<EnumerateMetaCommands>(vtable[0x310 / sizeof(FARPROC)])(
+        device, &metaCount, nullptr) == E_NOTIMPL && metaCount == 0;
+    std::puts(passed ? "PASS: allocation interfaces, footprints1, typed rejection outputs and SDK vtable extents"
+                     : "FAIL: allocation interfaces, footprints1 or typed rejection outputs");
 
     // Verify RDNA2 narrow tiled texture allocation floor.
     {

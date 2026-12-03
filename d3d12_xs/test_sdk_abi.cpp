@@ -118,7 +118,7 @@ constexpr unsigned AbiClass()
     else if constexpr (std::is_integral_v<T> || std::is_enum_v<T>) return 10 + sizeof(T);
     else if constexpr (std::is_floating_point_v<T>) return 20 + sizeof(T);
     else {
-        static_assert(std::is_same_v<T, D3D12_GPU_DESCRIPTOR_HANDLE>);
+        static_assert(std::is_same_v<T, D3D12_GPU_DESCRIPTOR_HANDLE> || std::is_same_v<T, D3D12_CPU_DESCRIPTOR_HANDLE>);
         static_assert(sizeof(T) == 8 && alignof(T) == 8 && std::is_trivially_copyable_v<T>);
         return 18;
     }
@@ -141,6 +141,49 @@ using ExpectedAbiSignature = AbiSignature<Result (STDMETHODCALLTYPE*)(const void
 #include "scarlett_list_fallback_slots.inl"
 #undef SCARLETT_LIST_DEPRECATED
 #undef SCARLETT_LIST_FALLBACK
+#define SCARLETT_DEVICE_FALLBACK(Slot, SdkTable, Name, ...) \
+    static_assert(offsetof(SdkTable, Name) == Slot); \
+    static_assert(AbiSignature<decltype(SdkTable::Name)>::classes == ExpectedAbiSignature<__VA_ARGS__>::classes);
+#include "scarlett_device_fallback_slots.inl"
+#undef SCARLETT_DEVICE_FALLBACK
+#define SCARLETT_QUEUE_FALLBACK(Slot, SdkTable, Name, ...) \
+    static_assert(offsetof(SdkTable, Name) == Slot); \
+    static_assert(AbiSignature<decltype(SdkTable::Name)>::classes == ExpectedAbiSignature<__VA_ARGS__>::classes);
+#include "scarlett_queue_fallback_slots.inl"
+#undef SCARLETT_QUEUE_FALLBACK
+
+static_assert(sizeof(D3D12_RESOURCE_DESC) == 56);
+static_assert(sizeof(D3D12_RESOURCE_DESC1) == 64);
+static_assert(sizeof(D3D12_RESOURCE_ALLOCATION_INFO) == 16);
+static_assert(sizeof(D3D12_RESOURCE_ALLOCATION_INFO1) == 24);
+static_assert(offsetof(D3D12Device4_Function_Table, GetResourceAllocationInfo1) == 0x2F8);
+static_assert(std::is_same_v<decltype(D3D12Device4_Function_Table::GetResourceAllocationInfo1),
+    D3D12_RESOURCE_ALLOCATION_INFO (STDMETHODCALLTYPE*)(ID3D12Device4*, UINT, UINT,
+        const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_ALLOCATION_INFO1*)>);
+static_assert(offsetof(D3D12Device8_Function_Table, GetResourceAllocationInfo2) == 0x360);
+static_assert(std::is_same_v<decltype(D3D12Device8_Function_Table::GetResourceAllocationInfo2),
+    D3D12_RESOURCE_ALLOCATION_INFO (STDMETHODCALLTYPE*)(ID3D12Device8*, UINT, UINT,
+        const D3D12_RESOURCE_DESC1*, D3D12_RESOURCE_ALLOCATION_INFO1*)>);
+static_assert(sizeof(D3D12XBOX_SERIALIZE_GRAPHICS_PIPELINE_STATE) == 128);
+static_assert(sizeof(D3D12XBOX_SERIALIZE_COMPUTE_PIPELINE_STATE) == 32);
+static_assert(sizeof(D3D12XBOX_GPU_HARDWARE_CONFIGURATION) == 16);
+static_assert(offsetof(D3D12XBOX_GPU_HARDWARE_CONFIGURATION, HardwareVersion) == 8);
+static_assert(sizeof(D3D12XBOX_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_OFFLINE_STATISTICS_DESC) == 28);
+#define CHECK_SPECIAL_DEVICE(Slot, SdkTable, Name, ...) \
+    static_assert(offsetof(SdkTable, Name) == Slot); \
+    static_assert(AbiSignature<decltype(SdkTable::Name)>::classes == ExpectedAbiSignature<__VA_ARGS__>::classes);
+CHECK_SPECIAL_DEVICE(0x1C0, D3D12Device_Function_Table, SerializeGraphicsPipelineStateX, HRESULT, const void*, UINT, void*)
+CHECK_SPECIAL_DEVICE(0x210, D3D12Device_Function_Table, SerializeComputePipelineStateX, HRESULT, const void*, UINT, void*)
+CHECK_SPECIAL_DEVICE(0x220, D3D12Device_Function_Table, GetGpuHardwareConfigurationX, void, void*)
+CHECK_SPECIAL_DEVICE(0x310, D3D12Device5_Function_Table, EnumerateMetaCommands, HRESULT, UINT*, void*)
+CHECK_SPECIAL_DEVICE(0x318, D3D12Device5_Function_Table, EnumerateMetaCommandParameters, HRESULT, REFGUID, UINT, UINT*, UINT*, void*)
+CHECK_SPECIAL_DEVICE(0x330, D3D12Device5_Function_Table, GetRaytracingAccelerationStructurePrebuildInfo, void, const void*, void*)
+CHECK_SPECIAL_DEVICE(0x338, D3D12Device5_Function_Table, CheckDriverMatchingIdentifier, UINT, UINT, const void*)
+CHECK_SPECIAL_DEVICE(0x348, D3D12Device6_Function_Table, SetBackgroundProcessingMode, HRESULT, UINT, UINT, HANDLE, BOOL*)
+CHECK_SPECIAL_DEVICE(0x380, D3D12Device8_Function_Table, GetCopyableFootprints1, void, const void*, UINT, UINT, UINT64, void*, UINT*, UINT64*, UINT64*)
+CHECK_SPECIAL_DEVICE(0x3A0, D3D12Device8_Function_Table, GetRaytracingAccelerationStructurePrebuildInfoX, void, const void*, const void*, void*)
+CHECK_SPECIAL_DEVICE(0x450, D3D12Device11_Function_Table, QueryBVHStatsCPUX, HRESULT, const void*, void*)
+#undef CHECK_SPECIAL_DEVICE
 #else
 #include "d3d12_xs_abi.h"
 #include "scarlett_frame_timing.h"
