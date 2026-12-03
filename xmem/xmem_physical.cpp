@@ -699,7 +699,11 @@ BOOL WINAPI XMemAllocatePhysicalPages(
     // Never reuse a COW backing window for distinct physical pages.
     const SIZE_T sectionBytes = totalBytes;
     const DWORD baseSectionProtect = PAGE_READWRITE;
-    bool useDemandCommit = sectionBytes >= kDemandCommitSectionThresholdBytes;
+    // A multi-PFN allocation is a physical pool: each PFN may be mapped,
+    // accessed or freed independently. Reserve its shared section once,
+    // then commit only the ranges actually accessed. A single PFN has no
+    // unused sibling range and retains the eager allocation path.
+    bool useDemandCommit = requested > 1u;
     DWORD sectionProtect = baseSectionProtect | (useDemandCommit ? SEC_RESERVE : SEC_COMMIT);
     const char* allocHost = useDemandCommit ? "CreateFileMappingW.demand" : "CreateFileMappingW";
 

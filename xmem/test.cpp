@@ -1380,9 +1380,16 @@ static bool TestPhysicalSectionAccounting(HMODULE dll, const XMemExports& api) {
           "accounting allocation");
     CHECK(query(&allocated) && allocated.sectionCount == before.sectionCount + 1 &&
           allocated.sectionBytes == before.sectionBytes + 2 * kPage64KiB &&
-          allocated.sectionCommittedBytes == before.sectionCommittedBytes + 2 * kPage64KiB &&
+          allocated.sectionCommittedBytes == before.sectionCommittedBytes &&
           allocated.physicalBytes == before.physicalBytes + 2 * kPage64KiB,
-          "eager section accounted exactly once");
+          "small multi-PFN section starts reserved");
+    auto* both = api.XMemVirtualAlloc(nullptr, 2 * kPage64KiB, MEM_RESERVE | kXboxMem64kPages,
+                                      0x21ull, PAGE_READWRITE);
+    CHECK(both && api.XMemMapPhysicalPages(both, 2, pfns) == both &&
+          query(&allocated) && allocated.sectionCommittedBytes == before.sectionCommittedBytes + 2 * kPage64KiB,
+          "mapping commits both live pages");
+    CHECK(api.XMemMapPhysicalPages(both, 2, nullptr) == both && VirtualFree(both, 0, MEM_RELEASE),
+          "unmap both pages");
     CHECK(api.XMemFreePhysicalPages(1, pfns) && query(&partial) &&
           partial.physicalBytes == before.physicalBytes + kPage64KiB &&
           partial.sectionCommittedBytes == allocated.sectionCommittedBytes &&
@@ -1392,6 +1399,14 @@ static bool TestPhysicalSectionAccounting(HMODULE dll, const XMemExports& api) {
           released.sectionCommittedBytes == before.sectionCommittedBytes &&
           released.sectionBytes == before.sectionBytes && released.sectionCount == before.sectionCount &&
           released.physicalBytes == before.physicalBytes, "last PFN releases section charge");
+
+    // Single-PFN allocations still commit immediately.
+    count = 1;
+    CHECK(api.XMemAllocatePhysicalPages(kXboxXMemGpuOptBwReq, &count, pfns) && count == 1 &&
+          query(&allocated) && allocated.sectionCommittedBytes == before.sectionCommittedBytes + kPage64KiB,
+          "single PFN remains eager");
+    CHECK(api.XMemFreePhysicalPages(1, pfns) && query(&released) &&
+          released.sectionCommittedBytes == before.sectionCommittedBytes, "single PFN final free");
 
     constexpr ULONG_PTR n = 4096;
     std::vector<ULONG_PTR> pages(n);

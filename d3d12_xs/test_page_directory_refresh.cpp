@@ -1023,6 +1023,9 @@ static int CheckPhysicalAliasArenaStress(ID3D12Device* device, bool requireXmem)
     CHECK(accounting(&before));
     ULONG_PTR pfns[2 * pages]{}, count = 2 * pages;
     CHECK(alloc(0x280ull, &count, pfns) && count == 2 * pages);
+    XMEM_COMPAT_MEMORY_ACCOUNTING reserved{};
+    CHECK(accounting(&reserved) && reserved.physicalBytes - before.physicalBytes == 2 * bytes &&
+          reserved.sectionCommittedBytes == before.sectionCommittedBytes);
     auto* a = static_cast<uint8_t*>(reserve(nullptr, bytes, MEM_RESERVE | 0x20400000u, 0x21ull, PAGE_READWRITE));
     auto* b = static_cast<uint8_t*>(reserve(nullptr, bytes, MEM_RESERVE | 0x20400000u, 0x21ull, PAGE_READWRITE));
     CHECK(a && b && a != b);
@@ -1030,7 +1033,7 @@ static int CheckPhysicalAliasArenaStress(ID3D12Device* device, bool requireXmem)
     const UINT64 vaA = reinterpret_cast<UINT64>(a);
     const UINT64 vaB = reinterpret_cast<UINT64>(b);
     CHECK(accounting(&mapped));
-    CHECK(mapped.sectionCommittedBytes - before.sectionCommittedBytes == 2 * bytes);
+    CHECK(mapped.sectionCommittedBytes - before.sectionCommittedBytes == bytes);
     const auto firstA = mapped_identity::QueryDirectPhysicalSpan(vaA, bytes);
     const auto firstB = mapped_identity::QueryDirectPhysicalSpan(vaB, bytes);
     CHECK(firstA.SameObservation(firstB));
@@ -1138,6 +1141,8 @@ static int CheckPhysicalAliasArenaStress(ID3D12Device* device, bool requireXmem)
     CHECK(verify());
     // Change only alias B; the original VA must continue to read its old PFNs.
     CHECK(map(b, pages, pfns + pages) == b);
+    XMEM_COMPAT_MEMORY_ACCOUNTING remapped{};
+    CHECK(accounting(&remapped) && remapped.sectionCommittedBytes - before.sectionCommittedBytes == 2 * bytes);
     fill(b, 0xabcdef01u);
     CHECK(!firstA.SamePhysicalBytes(mapped_identity::QueryDirectPhysicalSpan(vaB, bytes)));
     CHECK(!firstB.SameObservation(mapped_identity::QueryDirectPhysicalSpan(vaB, bytes)));
@@ -1156,9 +1161,10 @@ static int CheckPhysicalAliasArenaStress(ID3D12Device* device, bool requireXmem)
     CHECK(freePages(2 * pages, pfns) && accounting(&released));
     CHECK(released.sectionCommittedBytes == before.sectionCommittedBytes &&
           released.physicalBytes == before.physicalBytes);
-    std::printf("PASS: physical alias stress, 4 x %llu GPU readback bytes, XMem section delta=%llu, arena mirror peak=%llu, final section/mirror delta=0\n",
+    std::printf("PASS: physical alias stress, 4 x %llu GPU readback bytes, XMem initial section delta=%llu, remapped section delta=%llu, arena mirror peak=%llu, final section/mirror delta=0\n",
         static_cast<unsigned long long>(2 * bytes),
         static_cast<unsigned long long>(mapped.sectionCommittedBytes - before.sectionCommittedBytes),
+        static_cast<unsigned long long>(remapped.sectionCommittedBytes - before.sectionCommittedBytes),
         static_cast<unsigned long long>(firstStats.arenaMirrorCommittedBytes));
     return 0;
 }

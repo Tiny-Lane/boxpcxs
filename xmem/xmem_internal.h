@@ -56,7 +56,6 @@ inline constexpr UINT64 kXMemMinGpuOptBudgetMiB = 3584ull;
 inline constexpr SIZE_T kMinAllocAlignment = 64u;
 inline constexpr SIZE_T kMaxAllocAlignment = kPage2MiB;
 inline constexpr SIZE_T kMaxCoalescedViewBytes = 64u * 1024u * 1024u;
-inline constexpr SIZE_T kDemandCommitSectionThresholdBytes = 256u * 1024u * 1024u;
 inline constexpr SIZE_T kDemandCommitBulkMapThresholdBytes = 128u * 1024u * 1024u;
 inline constexpr SIZE_T kDemandCommitVehChunkBytes = 2u * 1024u * 1024u;
 inline constexpr uintptr_t kXbox40BitMaxEnd = 0x000000FFFFFFFFFFull;
