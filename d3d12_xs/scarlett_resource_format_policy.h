@@ -952,8 +952,28 @@ inline constexpr bool PreservesScarlettRequiredResourceCapabilities(
         D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
         D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE;
-    const UINT required = static_cast<UINT>(
+    UINT required = static_cast<UINT>(
         TranslateScarlettResourceFlagsToDesktop(requested.Flags, requested.Dimension)) & requiredMask;
+    // Single-plane depth resources have a real colour UAV twin. The descriptor
+    // bridge seeds and copies back each bound subresource (including array
+    // slices) using the identical R16/R32 typeless family. Desktop forbids
+    // DS+UAV on one resource, so validate the combined backing contract here.
+    // Do not admit unrelated format substitutions or multisample shadows.
+    constexpr UINT depthUav = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if ((required & depthUav) == depthUav &&
+        (native.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 &&
+        requested.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+        requested.SampleDesc.Count <= 1u && native.SampleDesc.Count == 1u &&
+        requested.Width == native.Width && requested.Height == native.Height &&
+        requested.DepthOrArraySize == native.DepthOrArraySize &&
+        requested.MipLevels == native.MipLevels &&
+        ((native.Format == DXGI_FORMAT_R16_TYPELESS &&
+          (requested.Format == DXGI_FORMAT_R16_TYPELESS || requested.Format == DXGI_FORMAT_D16_UNORM)) ||
+         (native.Format == DXGI_FORMAT_R32_TYPELESS &&
+          (requested.Format == DXGI_FORMAT_R32_TYPELESS || requested.Format == DXGI_FORMAT_D32_FLOAT)))) {
+        required &= ~static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    }
     return native.Dimension == requested.Dimension &&
         native.SampleDesc.Count == (requested.SampleDesc.Count ? requested.SampleDesc.Count : 1u) &&
         (static_cast<UINT>(native.Flags) & required) == required;

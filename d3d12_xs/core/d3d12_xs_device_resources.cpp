@@ -27,6 +27,35 @@ namespace pc_compat::d3d12_internal {
 
 namespace {
 
+// Creation errors must survive title assertions even with hot tracing disabled.
+void LogUmaResourceFailure(const char* source, HRESULT hr,
+                           const D3D12_RESOURCE_DESC& title,
+                           const D3D12_RESOURCE_DESC& native) noexcept
+{
+    wchar_t path[1024]{};
+    const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_TELEMETRY_FILE", path, 996u);
+    if (!len || len >= 996u) return;
+    wcscat_s(path, L".resource_fail.txt");
+    char line[512]{};
+    const int n = std::snprintf(line, sizeof(line),
+        "UMA src=%s hr=0x%08lX dim=%u width=%llu height=%u depth=%u mip=%u "
+        "titleFmt=%u nativeFmt=%u titleFlags=0x%X nativeFlags=0x%X titleSamples=%u nativeSamples=%u layout=%u alignment=%llu\n",
+        source, static_cast<DWORD>(hr), static_cast<UINT>(title.Dimension),
+        static_cast<unsigned long long>(title.Width), title.Height, static_cast<UINT>(title.DepthOrArraySize),
+        static_cast<UINT>(title.MipLevels), static_cast<UINT>(title.Format), static_cast<UINT>(native.Format),
+        static_cast<UINT>(title.Flags), static_cast<UINT>(native.Flags), title.SampleDesc.Count,
+        native.SampleDesc.Count, static_cast<UINT>(title.Layout),
+        static_cast<unsigned long long>(title.Alignment));
+    if (n <= 0) return;
+    HANDLE file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(file, line, static_cast<DWORD>((std::min)(static_cast<size_t>(n), sizeof(line) - 1)), &written, nullptr);
+        CloseHandle(file);
+    }
+}
+
 HRESULT ReserveScarlettDisplayMemory(SIZE_T bytes, void** memory) noexcept
 {
     if (!memory) {
@@ -3020,6 +3049,7 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         pc_compat::Trace("[pc_compat] Scarlett UMA unsupported capabilities src=%s requestedFlags=0x%X nativeFlags=0x%X requestedSamples=%u nativeSamples=%u",
                          sourceTag, static_cast<UINT>(desc->Flags), static_cast<UINT>(native.Flags),
                          desc->SampleDesc.Count, native.SampleDesc.Count);
+        LogUmaResourceFailure(sourceTag, DXGI_ERROR_UNSUPPORTED, *desc, native);
         return DXGI_ERROR_UNSUPPORTED;
     }
     const bool isBuffer = (native.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
@@ -3528,6 +3558,7 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                          native.SampleDesc.Count, native.SampleDesc.Quality, sourceTag, titleAddress,
                          poolTag, static_cast<unsigned long long>(backingBytes), static_cast<DWORD>(hr));
     }
+    if (FAILED(hr)) LogUmaResourceFailure(sourceTag, hr, *desc, native);
     return hr;
 }
 

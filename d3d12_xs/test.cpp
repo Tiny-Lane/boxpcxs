@@ -2432,6 +2432,63 @@ bool TestScarlettDebugLayer(const LoadedExports& api, bool testStandardLists)
         }
         std::puts("PASS: 0x428 explicit UAV buffer native capability");
 
+        // Reproduce the exact six-slice D16/UAV resource that the title creates.
+        // Desktop depth and writable colour backing are intentionally separate.
+        const bool depthArrayCapabilitiesOk = [&]() {
+            void* backing = VirtualAlloc(nullptr, 8u * 1024u * 1024u,
+                                         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!backing) return false;
+            const bool ok = [&]() {
+                D3D12_RESOURCE_DESC1 desc{};
+                desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                desc.Width = 512;
+                desc.Height = 512;
+                desc.DepthOrArraySize = 6;
+                desc.MipLevels = 1;
+                desc.Format = DXGI_FORMAT_R16_TYPELESS;
+                desc.SampleDesc = {1u, 0u};
+                desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(0x80300006u);
+                ComPtr<ID3D12Resource> proxy;
+                const HRESULT hr = createPlacedX1(rawScarlettDev,
+                    reinterpret_cast<UINT_PTR>(backing), &desc,
+                    D3D12_BARRIER_LAYOUT_COMMON, nullptr,
+                    IID_PPV_ARGS(proxy.GetAddressOf()));
+                if (FAILED(hr) || !proxy) {
+                    std::printf("Depth array CreatePlacedResourceX1 hr=0x%08lX\n", static_cast<DWORD>(hr));
+                    return false;
+                }
+                ComPtr<ID3D12Resource> native;
+                if (!pc_compat::UnwrapScarlettNativeResource(proxy.Get(), native) || !native) {
+                    std::puts("Depth array unwrap failed");
+                    return false;
+                }
+                // GetDesc is desktop-facing; Xbox GetPlacementDescX returns the title description.
+                D3D12_RESOURCE_DESC title{};
+                using PlacementDescFn = D3D12_RESOURCE_DESC*(STDMETHODCALLTYPE*)(D3D12_RESOURCE_DESC*, void*);
+                const auto* vt = *reinterpret_cast<const FARPROC* const*>(proxy.Get());
+                if (std::bit_cast<PlacementDescFn>(vt[0x78 / sizeof(FARPROC)])(&title, proxy.Get()) != &title)
+                    return false;
+                const auto actual = native->GetDesc();
+                std::printf("Depth array titleFlags=0x%X nativeFlags=0x%X fmt=%u size=%llux%u layers=%u samples=%u\n",
+                    static_cast<UINT>(title.Flags), static_cast<UINT>(actual.Flags), static_cast<UINT>(actual.Format),
+                    static_cast<unsigned long long>(actual.Width), actual.Height, static_cast<UINT>(actual.DepthOrArraySize), actual.SampleDesc.Count);
+                return title.Flags == desc.Flags && actual.Width == 512u &&
+                    actual.Height == 512u && actual.DepthOrArraySize == 6u &&
+                    actual.Format == DXGI_FORMAT_R16_TYPELESS &&
+                    actual.SampleDesc.Count == 1u &&
+                    (actual.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
+                    !(actual.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            }();
+            VirtualFree(backing, 0, MEM_RELEASE);
+            return ok;
+        }();
+        if (!depthArrayCapabilitiesOk) {
+            std::fputs("FAIL: 0x428 single-plane depth UAV array capability\n", stderr);
+            break;
+        }
+        std::puts("PASS: 0x428 single-plane depth UAV array capability");
+
         // Non-RT, non-DS 9-mip BC1 textures (subresources 0..8) created via 0x428 and 0x3F8.
         D3D12_RESOURCE_DESC1 texDesc1{};
         texDesc1.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;

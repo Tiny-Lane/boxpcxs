@@ -936,6 +936,30 @@ void TestResourceCreationCapabilityFallback() noexcept {
     CHECK(clearHr == E_INVALIDARG && calls == 1u);
     CHECK(PreservesScarlettRequiredResourceCapabilities(requested, native));
 
+    // Exact single-plane DS+UAV array from the title crash: the native depth
+    // resource keeps DSV capability and the existing UAV twin handles writes.
+    D3D12_RESOURCE_DESC depthArray{};
+    depthArray.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    depthArray.Width = 512u;
+    depthArray.Height = 512u;
+    depthArray.DepthOrArraySize = 6u;
+    depthArray.MipLevels = 1u;
+    depthArray.Format = DXGI_FORMAT_R16_TYPELESS;
+    depthArray.SampleDesc = {1u, 0u};
+    depthArray.Flags = static_cast<D3D12_RESOURCE_FLAGS>(0x80300006u);
+    auto depthNative = depthArray;
+    depthNative.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    CHECK(PreservesScarlettRequiredResourceCapabilities(depthArray, depthNative));
+    depthNative.DepthOrArraySize = 1u;
+    CHECK(!PreservesScarlettRequiredResourceCapabilities(depthArray, depthNative));
+    depthNative = depthArray;
+    depthNative.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    depthNative.Format = DXGI_FORMAT_R32_TYPELESS;
+    CHECK(!PreservesScarlettRequiredResourceCapabilities(depthArray, depthNative));
+    depthNative = depthArray;
+    depthNative.Flags = D3D12_RESOURCE_FLAG_NONE;
+    CHECK(!PreservesScarlettRequiredResourceCapabilities(depthArray, depthNative));
+
     // Depth/stencil and explicit UAV flags cannot be silently removed.
     requested.SampleDesc = {1u, 0u};
     requested.Format = DXGI_FORMAT_D32_FLOAT;
