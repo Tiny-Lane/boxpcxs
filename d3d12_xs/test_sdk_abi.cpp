@@ -51,6 +51,9 @@ static_assert(offsetof(Q, PIXGpuEndCapture) == 0xB0);
 static_assert(offsetof(Q, SetHDRToneMapperX) == 0x108);
 static_assert(offsetof(Q, EnableLiveDebuggingX) == 0x120);
 static_assert(offsetof(D3D12GraphicsCommandList_Function_Table, FlushPipelineX) == 0x228);
+static_assert(offsetof(D3D12GraphicsCommandList_Function_Table, DriverHintX) == 0x328);
+static_assert(std::is_same_v<decltype(D3D12GraphicsCommandList_Function_Table::DriverHintX),
+    UINT64 (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT64, UINT64)>);
 static_assert(offsetof(L, Write32BitValueBottomOfPipe2X) == 0x448);
 static_assert(offsetof(L, Write64BitValueBottomOfPipe2X) == 0x450);
 static_assert(std::is_same_v<decltype(Q::PIXGpuCaptureNextFrame), HRESULT (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, LPCWSTR)>);

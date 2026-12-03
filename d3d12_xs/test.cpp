@@ -912,7 +912,7 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
     record(list, 0x700000, 0, 0, 0xffffffffff00ULL);
     const HRESULT closeHr = close(list);
     const ULONG refs = release(list);
-    using Slot328 = void (STDMETHODCALLTYPE*)(void*, UINT, UINT);
+    using Slot328 = UINT64 (STDMETHODCALLTYPE*)(void*, UINT64, UINT64);
     using DispatchMeshX = void (STDMETHODCALLTYPE*)(void*, UINT, UINT64, UINT64, UINT64);
     using DispatchMesh = void (STDMETHODCALLTYPE*)(void*, UINT, UINT, UINT);
     bool extraSlotsPassed = false;
@@ -922,10 +922,10 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
         list2) {
         const FARPROC* list2Vtable = *static_cast<const FARPROC* const*>(list2);
         const auto slot328 = std::bit_cast<Slot328>(list2Vtable[0x328 / sizeof(FARPROC)]);
-        slot328(list2, 2u, 1u);
+        const UINT64 hintResult = slot328(list2, 2u, 1u);
         const HRESULT slotHr = close(list2);
         const ULONG slotRefs = release(list2);
-        extraSlotsPassed = slotHr == S_OK && slotRefs == 0;
+        extraSlotsPassed = hintResult == 0u && slotHr == E_NOTIMPL && slotRefs == 0;
         // A real graphics/compute workload without a pipeline is not an
         // optional console-only ABI operation: Close must reject it.
         const ScarlettCommandListDesc bindingDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 6u, 1u, 0u};

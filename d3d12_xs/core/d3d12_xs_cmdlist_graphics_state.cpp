@@ -426,29 +426,4 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetRenderTargetsX(ScarlettCommandLis
     }
 }
 
-__declspec(noinline) void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRootSrvX(ScarlettCommandList* self,
-                                                                                     UINT parameter, UINT64 titleVA)
-{
-    if (FAILED(self->recordingStatus)) {
-        return;
-    }
-    if (self->closed) {
-        self->RecordFailure("SetGraphicsRootSrvX", 0x160, _ReturnAddress(), DXGI_ERROR_INVALID_CALL, parameter, titleVA);
-        return;
-    }
-}
-
-void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRootDescriptorTableX(
-    ScarlettCommandList* self, UINT rootParameterIndex, UINT64 baseDescriptor)
-{
-    if (FAILED(self->recordingStatus)) {
-        return;
-    }
-    if (self->closed) {
-        self->RecordFailure("SetGraphicsRootDescriptorTableX", 0x120, _ReturnAddress(),
-                            DXGI_ERROR_INVALID_CALL, rootParameterIndex, baseDescriptor);
-        return;
-    }
-}
-
 } // namespace pc_compat::d3d12_internal

@@ -1451,37 +1451,6 @@ struct ScarlettCommandList {
     static void STDMETHODCALLTYPE SetRenderTargetsX(ScarlettCommandList* self, UINT count,
         const D3D12_CPU_DESCRIPTOR_HANDLE* targets, BOOL contiguous, const D3D12_CPU_DESCRIPTOR_HANDLE* depth);
 
-    template<UINT Slot, class... Args>
-    static void STDMETHODCALLTYPE MockOrRejectRecordingX(ScarlettCommandList* self, Args... args)
-    {
-        if (FAILED(self->recordingStatus)) {
-            return;
-        }
-        if (self->closed) {
-            self->RecordFailure("MockOrRejectRecordingX", Slot, _ReturnAddress(), DXGI_ERROR_INVALID_CALL);
-            return;
-        }
-        constexpr std::size_t kValueSlots = (sizeof...(Args) > 5) ? sizeof...(Args) : 5;
-        std::array<UINT64, kValueSlots> values{};
-        std::size_t index = 0;
-        ((values[index++] = TraceArgValue(args)), ...);
-        (void)index;
-        static std::atomic<UINT64> mockCount{0};
-        UINT64 sample = 0;
-        if (ShouldSampleTrace(mockCount, sample)) {
-            const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
-            pc_compat::Trace("[pc_compat] Scarlett graphics mock slot=0x%X list=%p pso=%p rva=0x%llX "
-                             "argc=%zu args=%016llX,%016llX,%016llX,%016llX,%016llX -> 0x00000000 (sample=%llu)",
-                             Slot, self, self->graphicsPipelineIdentity, static_cast<unsigned long long>(rva),
-                             sizeof...(Args), values[0], values[1], values[2], values[3], values[4],
-                             static_cast<unsigned long long>(sample));
-        }
-    }
-
-    __declspec(noinline) static void STDMETHODCALLTYPE SetGraphicsRootSrvX(ScarlettCommandList* self,
-                                                                            UINT parameter, UINT64 titleVA);
-    static void STDMETHODCALLTYPE SetGraphicsRootDescriptorTableX(
-        ScarlettCommandList* self, UINT rootParameterIndex, UINT64 baseDescriptor);
     static void STDMETHODCALLTYPE DrawIndexedInstancedX(
         ScarlettCommandList* self, UINT indexCount, UINT instanceCount,
         UINT startIndex, INT baseVertex, UINT startInstance);

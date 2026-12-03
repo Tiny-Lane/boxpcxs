@@ -2058,26 +2058,36 @@ void STDMETHODCALLTYPE VTableSetGraphicsRoot32BitConstantsX(
     }
 }
 
+// One validation and staging path for all translated graphics root views.
+// The translated binder consumes these title addresses/handles at draw time.
+bool PrepareGraphicsRootView(ScarlettCommandList* self, UINT slot, UINT parameter,
+                             UINT64 value, void* caller)
+{
+    if (!self || FAILED(self->recordingStatus)) return false;
+    const HRESULT hr = self->closed ? DXGI_ERROR_INVALID_CALL
+        : parameter >= ScarlettCommandList::kTranslatedGraphicsRootSlots ? E_INVALIDARG
+        : pipeline_binding::detail::ValidateVtableRecording(self->stream);
+    if (FAILED(hr)) {
+        self->RecordFailure("SetGraphicsRootViewX", slot, caller, hr, parameter, value);
+        return false;
+    }
+    return true;
+}
+
 void STDMETHODCALLTYPE VTableSetGraphicsRootDescriptorTableX(
     ScarlettCommandList* self, UINT parameter, UINT64 titleHandle)
 {
-    ScarlettCommandList::SetGraphicsRootDescriptorTableX(self, parameter, titleHandle);
-    if (SUCCEEDED(self->recordingStatus) && !self->closed &&
-        parameter < self->translatedGraphicsTables.size()) {
-        self->InvalidateTranslatedGraphicsArgument(parameter);
-        self->translatedGraphicsTables[parameter] = {titleHandle != 0, titleHandle};
-    }
+    if (!PrepareGraphicsRootView(self, 0x120, parameter, titleHandle, _ReturnAddress())) return;
+    self->InvalidateTranslatedGraphicsArgument(parameter);
+    self->translatedGraphicsTables[parameter] = {titleHandle != 0, titleHandle};
 }
 
-void STDMETHODCALLTYPE VTableSetGraphicsRootSrvX(ScarlettCommandList* self, UINT parameter, UINT64 titleVA)
+template<UINT Slot, D3D12_ROOT_PARAMETER_TYPE Type>
+void STDMETHODCALLTYPE VTableSetGraphicsRootViewX(ScarlettCommandList* self, UINT parameter, UINT64 titleVA)
 {
-    ScarlettCommandList::SetGraphicsRootSrvX(self, parameter, titleVA);
-    if (SUCCEEDED(self->recordingStatus) && !self->closed &&
-        parameter < self->translatedGraphicsRootDescriptors.size()) {
-        self->InvalidateTranslatedGraphicsArgument(parameter);
-        self->translatedGraphicsRootDescriptors[parameter] =
-            {titleVA != 0, D3D12_ROOT_PARAMETER_TYPE_SRV, titleVA};
-    }
+    if (!PrepareGraphicsRootView(self, Slot, parameter, titleVA, _ReturnAddress())) return;
+    self->InvalidateTranslatedGraphicsArgument(parameter);
+    self->translatedGraphicsRootDescriptors[parameter] = {titleVA != 0, Type, titleVA};
 }
 
 void STDMETHODCALLTYPE VTableSetGraphicsRoot32BitConstantX(
@@ -2093,26 +2103,15 @@ void STDMETHODCALLTYPE VTableSetGraphicsRoot32BitConstantX(
     }
 }
 
-void STDMETHODCALLTYPE VTableSetGraphicsRootCbvX(ScarlettCommandList* self, UINT parameter, UINT64 titleVA)
+// The SDK returns a 64-bit result, not HRESULT or void. Unsupported driver
+// features invalidate this recording; do not fabricate a previous hint value.
+UINT64 STDMETHODCALLTYPE VTableDriverHintX(ScarlettCommandList* self, UINT64 feature, UINT64 value)
 {
-    if (SUCCEEDED(self->recordingStatus) && !self->closed &&
-        parameter < self->translatedGraphicsRootDescriptors.size()) {
-        self->InvalidateTranslatedGraphicsArgument(parameter);
-        self->translatedGraphicsRootDescriptors[parameter] =
-            {titleVA != 0, D3D12_ROOT_PARAMETER_TYPE_CBV, titleVA};
+    if (self && SUCCEEDED(self->recordingStatus)) {
+        self->RecordFailure("DriverHintX", 0x328, _ReturnAddress(),
+            self->closed ? DXGI_ERROR_INVALID_CALL : E_NOTIMPL, feature, value);
     }
-    ScarlettCommandList::MockOrRejectRecordingX<0x150, UINT, UINT64>(self, parameter, titleVA);
-}
-
-void STDMETHODCALLTYPE VTableSetGraphicsRootUavX(ScarlettCommandList* self, UINT parameter, UINT64 titleVA)
-{
-    if (SUCCEEDED(self->recordingStatus) && !self->closed &&
-        parameter < self->translatedGraphicsRootDescriptors.size()) {
-        self->InvalidateTranslatedGraphicsArgument(parameter);
-        self->translatedGraphicsRootDescriptors[parameter] =
-            {titleVA != 0, D3D12_ROOT_PARAMETER_TYPE_UAV, titleVA};
-    }
-    ScarlettCommandList::MockOrRejectRecordingX<0x170, UINT, UINT64>(self, parameter, titleVA);
+    return 0;
 }
 
 void STDMETHODCALLTYPE VTableDispatchMesh(
@@ -2427,9 +2426,9 @@ auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bo
         table[0x120 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootDescriptorTableX);
         table[0x130 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRoot32BitConstantX);
         table[0x140 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRoot32BitConstantsX);
-        table[0x150 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootCbvX);
-        table[0x160 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootSrvX);
-        table[0x170 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootUavX);
+        table[0x150 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootViewX<0x150, D3D12_ROOT_PARAMETER_TYPE_CBV>);
+        table[0x160 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootViewX<0x160, D3D12_ROOT_PARAMETER_TYPE_SRV>);
+        table[0x170 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootViewX<0x170, D3D12_ROOT_PARAMETER_TYPE_UAV>);
         table[0x178 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetIndexBufferX);
         table[0x180 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetVertexBuffersX);
         table[0x190 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetRenderTargetsX);
@@ -2455,7 +2454,7 @@ auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bo
     table[0x248 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableWaitValue32X);
     table[0x250 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::WriteCompletionX);
     table[0x328 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(
-        &ScarlettCommandList::MockOrRejectRecordingX<0x328, UINT, UINT>);
+        &VTableDriverHintX);
     table[0x3F0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::SetShadingRateX);
     table[0x320 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableDispatchMeshX);
     table[0x408 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableDispatchMesh);
