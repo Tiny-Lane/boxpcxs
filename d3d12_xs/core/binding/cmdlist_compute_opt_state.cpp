@@ -248,40 +248,6 @@ void RefreshComputeTableUmaBuffersTrampoline(
     }
 }
 
-bool HashOptTableTokenPrefix(
-    UINT64 titleHandle,
-    UINT count,
-    uint64_t& outLo,
-    uint64_t& outHi,
-    std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> tokensOut) noexcept
-{
-    outLo = 0ull;
-    outHi = 0ull;
-    if (titleHandle < 0x10000ull || count == 0u || count > 256u) {
-        return false;
-    }
-    using Bridge = pc_compat::ScarlettDescriptorBridge;
-    constexpr size_t kQwordsPerToken = sizeof(Bridge::CpuMirrorToken) / sizeof(uint64_t);
-    Bridge::CpuMirrorToken buf[256u];
-    const SIZE_T byteCount = static_cast<SIZE_T>(count) * sizeof(Bridge::CpuMirrorToken);
-    if (!CopyTitleTableBytes(buf, reinterpret_cast<const void*>(static_cast<UINT_PTR>(titleHandle)), byteCount)) {
-        return false;
-    }
-    if (!tokensOut.empty()) {
-        const UINT copyN = (std::min)(count, static_cast<UINT>(tokensOut.size()));
-        std::memcpy(tokensOut.data(), buf, static_cast<size_t>(copyN) * sizeof(Bridge::CpuMirrorToken));
-    }
-    uint64_t h0 = 0xCBF29CE484222325ull;
-    uint64_t h1 = 0x9E3779B97F4A7C15ull ^ titleHandle;
-    for (UINT i = 0u; i < count; ++i) {
-        uint64_t q[kQwordsPerToken];
-        std::memcpy(q, &buf[i], sizeof(q));
-        HashOptTokenStep(q, h0, h1);
-    }
-    FinalizeOptTokenDigest(h0, h1, count, outLo, outHi);
-    return true;
-}
-
 void ScanOptComputeTableTokensInto(
     UINT64 titleHandle,
     UINT tableCount,
@@ -563,7 +529,6 @@ void OptComputeListState::InvalidateBindFilter() noexcept
     lastUdParam = UINT_MAX;
     lastUdCount = 0u;
     lastRootVaValidMask = 0ull;
-    bindSame.valid = false;
 }
 
 void OptComputeListState::ResetForGeneration(
@@ -594,108 +559,6 @@ void OptComputeListState::ResetForGeneration(
     retainedStride = nullptr;
     bindFilterEpoch = UINT64_MAX;
     InvalidateBindFilter();
-    for (auto& e : tableCache) {
-        e.valid = false;
-    }
-    tableSetVictim.fill(0u);
-}
-
-void OptComputeListState::InvalidateResourcePreparation(binding_common::BindingCacheVersion version) noexcept
-{
-    bindingVersion = version;
-    bindSame.valid = false;
-    for (auto& e : tableCache) {
-        e.valid = false;
-    }
-}
-
-void OptComputeListState::OnRegistryOrCopyEpochChanged(binding_common::BindingCacheVersion version) noexcept
-{
-    const bool copiesChanged = (bindingVersion.copies != version.copies);
-    bindingVersion = version;
-    bindSame.valid = false;
-    if (copiesChanged) {
-        for (auto& e : tableCache) {
-            if (e.valid && e.isDirectVisible) {
-                e.uavShadowChecked = false;
-                e.hasDirectUavShadows = true;
-            }
-        }
-    }
-}
-
-size_t OptComputeListState::HashHandleSet(UINT64 titleHandle, size_t setMask) noexcept
-{
-    uint64_t h = titleHandle >> 5u;
-    h ^= h >> 33u;
-    h *= 0xFF51AFD7ED558CCDull;
-    h ^= h >> 33u;
-    return static_cast<size_t>(h) & setMask;
-}
-
-OptComputeListState::TableCacheEntry* OptComputeListState::FindTableForScan(
-    UINT64 titleHandle,
-    UINT requestedCount,
-    const OptComputeTableScan& scan,
-    uint64_t directMirrorEpoch,
-    ID3D12DescriptorHeap* expectedHeap,
-    uint64_t halfViewSig,
-    bool needsVerifiedCbv,
-    bool requireFullSpan) noexcept
-{
-    // Source writes affect twin contents, while descriptor identity and
-    // table coverage determine whether this scan can be reused.
-    const size_t base = HashHandleSet(titleHandle, kTableCacheSets - 1u) * kTableCacheWays;
-    for (size_t w = 0u; w < kTableCacheWays; ++w) {
-        auto& e = tableCache[base + w];
-        if (!e.valid || e.isSampler || e.titleHandle != titleHandle ||
-            e.heap != expectedHeap || e.directMirrorEpoch != directMirrorEpoch ||
-            e.halfViewSig != halfViewSig ||
-            (needsVerifiedCbv && !e.cbvVerified) ||
-            (requireFullSpan && e.resolvedCount < requestedCount) ||
-            e.cbvDigestLo != scan.cbvDigestLo || e.cbvDigestHi != scan.cbvDigestHi) {
-            continue;
-        }
-        if (e.requestedCount == requestedCount &&
-            e.tokenDigestLo == scan.tokenDigestLo &&
-            e.tokenDigestHi == scan.tokenDigestHi) {
-            return &e;
-        }
-        if (e.resolvedCount >= requestedCount &&
-            scan.hasAnyToken && !scan.hasNonTokenNonZero && !e.hasNonTokenNonZero &&
-            e.populatedEnd == scan.populatedEnd &&
-            e.populatedEnd <= requestedCount &&
-            e.populatedDigestLo == scan.populatedDigestLo &&
-            e.populatedDigestHi == scan.populatedDigestHi) {
-            return &e;
-        }
-    }
-    return nullptr;
-}
-
-OptComputeListState::TableCacheEntry* OptComputeListState::InsertTable(const TableCacheEntry& entry) noexcept
-{
-    const size_t setIdx = HashHandleSet(entry.titleHandle, kTableCacheSets - 1u);
-    const size_t base = setIdx * kTableCacheWays;
-    size_t emptyWay = kTableCacheWays;
-    for (size_t w = 0u; w < kTableCacheWays; ++w) {
-        auto& e = tableCache[base + w];
-        if (e.valid && e.titleHandle == entry.titleHandle &&
-            e.requestedCount == entry.requestedCount &&
-            e.halfViewSig == entry.halfViewSig) {
-            e = entry;
-            return &e;
-        }
-        if (!e.valid && emptyWay == kTableCacheWays) {
-            emptyWay = w;
-        }
-    }
-    const size_t victimWay = (emptyWay < kTableCacheWays)
-        ? emptyWay
-        : static_cast<size_t>(tableSetVictim[setIdx]++ & (kTableCacheWays - 1u));
-    auto& slot = tableCache[base + victimWay];
-    slot = entry;
-    return &slot;
 }
 
 OptComputeListState* AcquireOptComputeListState(
@@ -727,10 +590,8 @@ OptComputeListState* AcquireOptComputeListState(
                 st.versionBridge != self->descriptors.get() ||
                 st.bindingVersion.heap != version.heap) {
                 st.ResetForGeneration(self, desktop, version);
-            } else if (st.bindingVersion.mirror != version.mirror) {
-                st.InvalidateResourcePreparation(version);
-            } else if (st.bindingVersion != version) {
-                st.OnRegistryOrCopyEpochChanged(version);
+            } else {
+                st.bindingVersion = version;
             }
             return &st;
         }
@@ -1032,243 +893,6 @@ void TraceIndirectProducer(const ScarlettCommandList& list,
     for (UINT i = 0; i < count; ++i) if (resources[i]) emit(resources[i], 0);
     for (UINT i = 0; i < extraCount; ++i) if (extras[i]) emit(extras[i], 4);
     if (opaque) emit(nullptr, 1);
-}
-
-bool TryDispatchBindSameFast(
-    ScarlettCommandList* self,
-    ID3D12GraphicsCommandList* desktop,
-    OptComputeListState& state,
-    const UmaBufferRefreshContext& tableRefreshCtx,
-    const pc_compat::ScarlettDescriptorBridge* descriptors,
-    const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry& activePso,
-    const pc_compat::scarlett_compute::RootSignatureCatalog::Entry& activeRoot,
-    const pc_compat::translated_shader_cache::TranslatedComputePlan& plan,
-    const pc_compat::scarlett_compute::ComputeResourceAccess& access,
-    UINT groupsX,
-    UINT groupsY,
-    UINT groupsZ,
-    UINT rawThreadsX,
-    UINT64 curDesktopEpoch,
-    UINT64 registryEpoch,
-    uint64_t curDirectMirrorEpoch,
-    const binding_detail::PreResolvedComputeBinding* preResolved) noexcept
-{
-    auto& snap = state.bindSame;
-    if (!snap.valid ||
-        snap.uavBarrierCount > snap.uavBarrierResources.size() ||
-        snap.desktopEpoch != curDesktopEpoch ||
-        snap.nonConstEpoch != self->computeRecording.StageNonConstEpoch() ||
-        snap.registryEpoch != registryEpoch ||
-        snap.directMirrorEpoch != curDirectMirrorEpoch ||
-        snap.aliasTwinCreateSeq != pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().CreationEpoch() ||
-        snap.titlePso != self->computeRecording.ActiveTitlePso() ||
-        snap.titleRoot != self->computeRecording.ActiveTitleRoot() ||
-        snap.psoPtr != activePso.pipeline.Get() ||
-        snap.rootPtr != activePso.translatedRoot.Get() ||
-        snap.viewHeap != state.viewHeap ||
-        snap.samplerHeap != state.samplerHeap ||
-        (snap.hasDispatchThreadsX && snap.rawThreadsX != rawThreadsX)) {
-        return false;
-    }
-    if (self->dynamicTableLeasesGeneration != self->recordingGeneration) {
-        snap.valid = false;
-        return false;
-    }
-    using Token = pc_compat::ScarlettDescriptorBridge::CpuMirrorToken;
-    // HashOptTableTokenPrefix writes the verified slots before UMA refresh reads them.
-    // Keep per-table scratch in thread-local storage so multi-table BindSame dispatches
-    // forward preScannedTokens for every bound table without inflating stack usage.
-    static thread_local std::array<std::array<Token, 256u>, OptComputeListState::kMaxBindSameTables> tlsTableTokens{};
-    std::array<UINT, OptComputeListState::kMaxBindSameTables> capturedTokenCounts{};
-    const bool refreshTableUma = tableRefreshCtx.resourceRegistry && descriptors;
-    for (UINT ti = 0u; ti < snap.viewTableCount; ++ti) {
-        const auto& vt = snap.viewTables[ti];
-        if (!vt.isDirectVisible) {
-            if (vt.leaseIndex >= self->dynamicTableLeases.size() ||
-                self->dynamicTableLeases[vt.leaseIndex].Get() != vt.leasePtr) {
-                snap.valid = false;
-                return false;
-            }
-        }
-        uint64_t pLo = 0ull;
-        uint64_t pHi = 0ull;
-        const UINT wantCapture = refreshTableUma
-            ? static_cast<UINT>((std::min)(tlsTableTokens[ti].size(), size_t{vt.verifyCount}))
-            : 0u;
-        const auto captureSpan = (wantCapture > 0u)
-            ? std::span(tlsTableTokens[ti]).first(wantCapture)
-            : std::span<Token>{};
-        if (!HashOptTableTokenPrefix(vt.titleHandle, vt.verifyCount, pLo, pHi, captureSpan) ||
-            pLo != vt.prefixDigestLo || pHi != vt.prefixDigestHi) {
-            snap.valid = false;
-            return false;
-        }
-        capturedTokenCounts[ti] = wantCapture;
-        if (vt.hasCbv) {
-            uint64_t cLo = 0ull;
-            uint64_t cHi = 0ull;
-            if (!HashOptCbvSlices(vt.cbvSlices.data(), vt.cbvSliceCount, cLo, cHi) ||
-                cLo != vt.cbvDigestLo || cHi != vt.cbvDigestHi) {
-                snap.valid = false;
-                return false;
-            }
-        }
-    }
-
-    const UINT64 curConstEpoch = self->computeRecording.StageConstEpoch();
-    if (curConstEpoch != snap.constEpoch) {
-        bool anyChanged = false;
-        if (preResolved && preResolved->canUseFastPack) {
-            for (const auto& run : preResolved->constRuns) {
-                if (UINT32{run.destUdIndex} + UINT32{run.count} > snap.udCount ||
-                    UINT32{run.srcDword} + UINT32{run.count} >
-                        pc_compat::scarlett_compute::StagedRootConstants::kMaxDwordsPerParam) {
-                    snap.valid = false;
-                    return false;
-                }
-                const UINT32* ptr = nullptr;
-                UINT stagedCount = 0u;
-                if (self->computeRecording.TryGetStagedConstantsPadded(run.titleSlot, ptr, stagedCount) && ptr) {
-                    for (UINT i = 0u; i < run.count; ++i) {
-                        const UINT src = UINT{run.srcDword} + i;
-                        const UINT32 val = (src < stagedCount) ? ptr[src] : 0u;
-                        const UINT dst = UINT{run.destUdIndex} + i;
-                        if (snap.udDwords[dst] != val) {
-                            snap.udDwords[dst] = val;
-                            anyChanged = true;
-                        }
-                    }
-                } else if (run.rootAllowsZeroFallback &&
-                           UINT32{run.srcDword} + UINT32{run.count} <= run.rootNum32BitValues) {
-                    for (UINT i = 0u; i < run.count; ++i) {
-                        const UINT dst = UINT{run.destUdIndex} + i;
-                        if (snap.udDwords[dst] != 0u) {
-                            snap.udDwords[dst] = 0u;
-                            anyChanged = true;
-                        }
-                    }
-                } else {
-                    snap.valid = false;
-                    return false;
-                }
-            }
-        } else {
-            for (const auto& u : plan.cs.userData) {
-                if (u.rootKind != pc_compat::translated_shader_cache::kRootKindConstants) {
-                    continue;
-                }
-                if (u.index >= snap.udCount ||
-                    u.dword >= pc_compat::scarlett_compute::StagedRootConstants::kMaxDwordsPerParam) {
-                    snap.valid = false;
-                    return false;
-                }
-                UINT32 val = 0u;
-                const UINT32* ptr = nullptr;
-                UINT stagedCount = 0u;
-                if (self->computeRecording.TryGetStagedConstantsPadded(u.slot, ptr, stagedCount) && ptr) {
-                    val = (u.dword < stagedCount) ? ptr[u.dword] : 0u;
-                } else if (u.slot < activeRoot.params.size() &&
-                           activeRoot.params[u.slot].type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS &&
-                           u.dword < activeRoot.params[u.slot].num32BitValues) {
-                    val = 0u;
-                } else {
-                    snap.valid = false;
-                    return false;
-                }
-                if (snap.udDwords[u.index] != val) {
-                    snap.udDwords[u.index] = val;
-                    anyChanged = true;
-                }
-            }
-        }
-        if (anyChanged && snap.udCount > 0u) {
-            ScopedPhaseTimer subNativeRec(GetPhaseProfileCounters().computeSubNativeRecTicks);
-            desktop->SetComputeRoot32BitConstants(snap.udParamIndex, snap.udCount, snap.udDwords.data(), 0u);
-            subNativeRec.Stop();
-            state.lastUdParam = snap.udParamIndex;
-            state.lastUdCount = snap.udCount;
-            std::memcpy(state.lastUdDwords.data(), snap.udDwords.data(),
-                        static_cast<size_t>(snap.udCount) * sizeof(uint32_t));
-        }
-        snap.constEpoch = curConstEpoch;
-    }
-
-    // Enforce the same UMA buffer coherency contract as the regular compute path
-    // even when descriptors are unchanged across consecutive dispatches.
-    if (refreshTableUma) {
-        bool recordedTexUpload = false;
-        for (UINT ti = 0u; ti < snap.viewTableCount; ++ti) {
-            const auto& vt = snap.viewTables[ti];
-            if (vt.verifyCount == 0u || !vt.hasAnySrv || !vt.mayAccessTextureSrv) {
-                continue;
-            }
-            const auto tableTokens = (capturedTokenCounts[ti] > 0u)
-                ? std::span<const Token>(tlsTableTokens[ti].data(), capturedTokenCounts[ti])
-                : std::span<const Token>{};
-            translated_gfx_detail::SyncTranslatedTableUmaTextures(
-                *self, vt.titleHandle, vt.verifyCount, recordedTexUpload, nullptr, tableTokens);
-        }
-        if (recordedTexUpload) {
-            self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
-            state.InvalidateBindFilter();
-            return false;
-        }
-        for (UINT ti = 0u; ti < snap.viewTableCount; ++ti) {
-            const auto& vt = snap.viewTables[ti];
-            if (vt.umaRefreshCount == 0u || !vt.mayAccessBufferSrv) {
-                continue;
-            }
-            PreScannedTableUmaHint umaHint{};
-            if (vt.umaHintValid) {
-                umaHint.srvTokenCount = vt.umaHintSrvCount;
-                umaHint.tokenDigestLo = vt.umaHintDigestLo;
-                umaHint.tokenDigestHi = vt.umaHintDigestHi;
-                if (vt.umaHintIndexCount == vt.umaHintSrvCount) {
-                    umaHint.srvTokenIndices = std::span<const uint16_t>(
-                        vt.umaHintIndices.data(), vt.umaHintIndexCount);
-                }
-                umaHint.valid = true;
-            }
-            const auto tableTokens = (capturedTokenCounts[ti] > 0u)
-                ? std::span<const Token>(tlsTableTokens[ti].data(), capturedTokenCounts[ti])
-                : std::span<const Token>{};
-            ScopedPhaseTimer subTblUma(GetPhaseProfileCounters().computeSubTblUmaTicks);
-            (void)RefreshTranslatedTableUmaBuffers(
-                tableRefreshCtx, descriptors, vt.titleHandle, vt.umaRefreshCount,
-                tableTokens,
-                umaHint.valid ? &umaHint : nullptr);
-        }
-    }
-
-    if (!snap.boundAliasTwins.empty()) {
-        // Resolve per-source writes on this list even when the descriptors have
-        // not changed. Unrelated alias writes do not invalidate the bind cache.
-        SyncCrossFormatAliasTwinsBeforeCompute(
-            self, desktop,
-            snap.boundAliasTwins.data(), static_cast<UINT>(snap.boundAliasTwins.size()),
-            snap.uavBarrierResources.data(), snap.uavBarrierCount);
-    }
-    const auto uavs = std::span(snap.uavBarrierResources).first(snap.uavBarrierCount);
-    {
-        ScopedPhaseTimer subNativeRec(GetPhaseProfileCounters().computeSubNativeRecTicks);
-        desktop->Dispatch(groupsX, groupsY, groupsZ);
-        self->EnqueuePostDispatchUavBarriers(uavs, snap.needsGlobalUavBarrier);
-    }
-    // A compute snapshot has one stage and shares its coverage state across
-    // both write kinds. Reuse the recorded union with the per-kind write proof.
-    const bool unknownBufferWrites = access.HasUnknownBufferWrites(snap.hasUnknownUavWrites, false);
-    TraceIndirectProducer(*self, plan.sourceSha256.data(), uavs.data(),
-        access.mayWriteBufferUav ? snap.uavBarrierCount : 0u, nullptr, 0u, unknownBufferWrites, false);
-    if (access.mayWriteTextureUav) {
-        const bool unknownTextureWrites = access.HasUnknownTextureWrites(snap.hasUnknownUavWrites, false);
-        MarkCrossFormatAliasSourcesAfterCompute(uavs, unknownTextureWrites);
-    }
-    self->computeRecording.NotifyFastTranslatedDesktopBind();
-    pc_compat::scarlett_compute::GetComputeDispatchCounters()
-        .nativeDispatches.fetch_add(1ull, std::memory_order_relaxed);
-    pc_compat::scarlett_compute::GetTranslatedComputeDispatchCounters()
-        .recorded.fetch_add(1ull, std::memory_order_relaxed);
-    return true;
 }
 
 bool OptSpecialUdHelper::ResolveViewAddress(
@@ -1828,14 +1452,8 @@ try
         candidates.insert(candidates.end(), shadows.begin(), shadows.end());
     }
     for (const auto& table : directTables) {
-        const UINT found = descriptors->CollectUavShadowsForGpuRange(
+        (void)descriptors->CollectUavShadowsForGpuRange(
             D3D12_GPU_DESCRIPTOR_HANDLE{table.titleHandle}, table.count, directScratch);
-        auto* const cached = table.cacheEntry;
-        if (cached && cached->valid && cached->isDirectVisible &&
-            cached->titleHandle == table.titleHandle && cached->resolvedCount == table.count) {
-            cached->uavShadowChecked = true;
-            cached->hasDirectUavShadows = found != 0u;
-        }
         candidates.insert(candidates.end(), directScratch.begin(), directScratch.end());
     }
     // Reserve the copy-back list before recording any pre-copies.
@@ -1942,10 +1560,6 @@ void RefreshOptComputeHeapState(
         if (state.viewHeap != heaps.view) {
             state.strideBridge = nullptr;
             state.liveStride = nullptr;
-            state.bindSame.valid = false;
-        }
-        if (state.samplerHeap != heaps.sampler) {
-            state.bindSame.valid = false;
         }
         state.viewHeap = heaps.view;
         state.viewHeapNumDescriptors = heaps.viewCapacity;

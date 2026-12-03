@@ -199,7 +199,7 @@ struct UmaBufferRefreshStats {
     UINT64 requestedBytes = 0ull) noexcept;
 
 // Optional precomputed SRV/LazySrv token summary produced during descriptor-table
-// scanning (e.g. ScanOptComputeTableTokens or BindSame snapshots). When valid,
+// scanning (e.g. ScanOptComputeTableTokens). When valid,
 // RefreshTranslatedTableUmaBuffers performs O(1) TableMemo Layer-1/Layer-3 lookups
 // without re-copying or re-hashing up to 512 descriptor mirror tokens on every call.
 struct PreScannedTableUmaHint {

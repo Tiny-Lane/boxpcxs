@@ -186,13 +186,6 @@ struct OptComputeTableScan {
     }
 };
 
-bool HashOptTableTokenPrefix(
-    UINT64 titleHandle,
-    UINT count,
-    uint64_t& outLo,
-    uint64_t& outHi,
-    std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> tokensOut = {}) noexcept;
-
 void ScanOptComputeTableTokensInto(
     UINT64 titleHandle,
     UINT tableCount,
@@ -242,106 +235,9 @@ bool BuildOptTableUmaHint(
 
 struct OptComputeListState {
     using Lease = pc_compat::ScarlettDescriptorBridge::DynamicTableLease;
-    static constexpr size_t kTableCacheSets = 32u;
-    static constexpr size_t kTableCacheWays = 4u;
-    static constexpr size_t kTableCacheSlots = kTableCacheSets * kTableCacheWays;
-    static constexpr size_t kMaxBindSameTables = 4u;
-    static constexpr size_t kMaxBindSameCbvSlices = 8u;
-    static constexpr size_t kMaxBindSameUavBarriers = 16u;
-
-    struct TableCacheEntry {
-        bool valid = false;
-        bool isSampler = false;
-        bool isDirectVisible = false;
-        bool cbvVerified = false;
-        bool hasAnyToken = false;
-        bool hasUavToken = false;
-        bool hasSrvOrLazySrvToken = false;
-        bool hasCbvToken = false;
-        bool hasLazyToken = false;
-        bool hasPendingRawToken = false;
-        bool hasNonTokenNonZero = false;
-        bool hasUnresolvedSlot = false;
-        bool uavShadowChecked = false;
-        bool hasDirectUavShadows = true;
-        UINT requestedCount = 0u;
-        UINT resolvedCount = 0u;
-        UINT populatedEnd = 0u;
-        UINT64 titleHandle = 0ull;
-        uint64_t tokenDigestLo = 0ull;
-        uint64_t tokenDigestHi = 0ull;
-        uint64_t populatedDigestLo = 0ull;
-        uint64_t populatedDigestHi = 0ull;
-        uint64_t cbvDigestLo = 0ull;
-        uint64_t cbvDigestHi = 0ull;
-        uint64_t directMirrorEpoch = 0ull;
-        UINT64 registryEpoch = 0ull;
-        uint64_t halfViewSig = 0ull;
-        size_t leaseIndex = SIZE_MAX;
-        const Lease* leasePtr = nullptr;
-        ID3D12DescriptorHeap* heap = nullptr;
-        UINT heapIndex = 0u;
-    };
-
-    struct BindSameTable {
-        static constexpr size_t kMaxUmaSrvIndices = 64u;
-        UINT64 titleHandle = 0ull;
-        UINT verifyCount = 0u;
-        // Narrowed SRV/LazySrv refresh window; 0 means the table has no UMA SRVs to refresh.
-        UINT umaRefreshCount = 0u;
-        bool hasAnySrv = false;
-        bool mayAccessBufferSrv = true;
-        bool mayAccessTextureSrv = true;
-        bool umaHintValid = false;
-        UINT umaHintSrvCount = 0u;
-        uint8_t umaHintIndexCount = 0u;
-        std::array<uint16_t, kMaxUmaSrvIndices> umaHintIndices{};
-        uint64_t umaHintDigestLo = 0ull;
-        uint64_t umaHintDigestHi = 0ull;
-        uint64_t prefixDigestLo = 0ull;
-        uint64_t prefixDigestHi = 0ull;
-        size_t leaseIndex = SIZE_MAX;
-        const Lease* leasePtr = nullptr;
-        bool isDirectVisible = false;
-        bool hasCbv = false;
-        UINT cbvSliceCount = 0u;
-        std::array<OptTrackedCbvSlice, kMaxBindSameCbvSlices> cbvSlices{};
-        uint64_t cbvDigestLo = 0ull;
-        uint64_t cbvDigestHi = 0ull;
-    };
-
-    struct BindSameSnap {
-        bool valid = false;
-        bool hasDispatchThreadsX = false;
-        bool needsGlobalUavBarrier = false;
-        bool hasUnknownUavWrites = false;
-        UINT64 aliasTwinCreateSeq = 0ull;
-        UINT64 desktopEpoch = 0ull;
-        UINT64 nonConstEpoch = 0ull;
-        UINT64 constEpoch = 0ull;
-        UINT64 registryEpoch = 0ull;
-        uint64_t directMirrorEpoch = 0ull;
-        const void* titlePso = nullptr;
-        const void* titleRoot = nullptr;
-        const ID3D12PipelineState* psoPtr = nullptr;
-        const ID3D12RootSignature* rootPtr = nullptr;
-        const ID3D12DescriptorHeap* viewHeap = nullptr;
-        const ID3D12DescriptorHeap* samplerHeap = nullptr;
-        UINT rawThreadsX = 0u;
-        UINT udParamIndex = UINT_MAX;
-        UINT udCount = 0u;
-        std::array<uint32_t, pc_compat::translated_shader_cache::kMaxUserDataDwords> udDwords{};
-        UINT viewTableCount = 0u;
-        std::array<BindSameTable, kMaxBindSameTables> viewTables{};
-        UINT uavBarrierCount = 0u;
-        std::array<ID3D12Resource*, kMaxBindSameUavBarriers> uavBarrierResources{};
-        std::vector<ID3D12Resource*> boundAliasTwins;
-    };
-
     struct DirectUavShadowTable {
         UINT64 titleHandle = 0ull;
         UINT count = 0u;
-        TableCacheEntry* cacheEntry = nullptr;
     };
 
     const ScarlettCommandList* list = nullptr;
@@ -377,10 +273,6 @@ struct OptComputeListState {
     uint64_t lastRootVaValidMask = 0ull;
     std::array<D3D12_GPU_VIRTUAL_ADDRESS, 32u> lastRootVas{};
 
-    std::array<TableCacheEntry, kTableCacheSlots> tableCache{};
-    std::array<UINT8, kTableCacheSets> tableSetVictim{};
-    BindSameSnap bindSame{};
-
     // Reusable per-dispatch scratch storage to eliminate heap churn in
     // TryRecordTranslatedComputeOptimized. Any ComPtr-bearing scratch vectors
     // MUST be cleared via ClearDispatchScratchRefs() before returning.
@@ -407,24 +299,6 @@ struct OptComputeListState {
         ID3D12GraphicsCommandList* inDesktop,
         binding_common::BindingCacheVersion version) noexcept;
 
-    void InvalidateResourcePreparation(binding_common::BindingCacheVersion version) noexcept;
-
-    void OnRegistryOrCopyEpochChanged(binding_common::BindingCacheVersion version) noexcept;
-
-    static size_t HashHandleSet(UINT64 titleHandle, size_t setMask) noexcept;
-
-
-    TableCacheEntry* FindTableForScan(
-        UINT64 titleHandle,
-        UINT requestedCount,
-        const OptComputeTableScan& scan,
-        uint64_t directMirrorEpoch,
-        ID3D12DescriptorHeap* expectedHeap,
-        uint64_t halfViewSig,
-        bool needsVerifiedCbv,
-        bool requireFullSpan) noexcept;
-
-    TableCacheEntry* InsertTable(const TableCacheEntry& entry) noexcept;
 };
 
 OptComputeListState* AcquireOptComputeListState(
@@ -478,25 +352,6 @@ void TraceIndirectProducer(
     UINT extraCount,
     bool opaque,
     bool indirect) noexcept;
-
-bool TryDispatchBindSameFast(
-    ScarlettCommandList* self,
-    ID3D12GraphicsCommandList* desktop,
-    OptComputeListState& state,
-    const UmaBufferRefreshContext& tableRefreshCtx,
-    const pc_compat::ScarlettDescriptorBridge* descriptors,
-    const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry& activePso,
-    const pc_compat::scarlett_compute::RootSignatureCatalog::Entry& activeRoot,
-    const pc_compat::translated_shader_cache::TranslatedComputePlan& plan,
-    const pc_compat::scarlett_compute::ComputeResourceAccess& access,
-    UINT groupsX,
-    UINT groupsY,
-    UINT groupsZ,
-    UINT rawThreadsX,
-    UINT64 curDesktopEpoch,
-    UINT64 registryEpoch,
-    uint64_t curDirectMirrorEpoch,
-    const binding_detail::PreResolvedComputeBinding* preResolved = nullptr) noexcept;
 
 struct OptSpecialUdHelper {
     const ScarlettCommandList* self = nullptr;

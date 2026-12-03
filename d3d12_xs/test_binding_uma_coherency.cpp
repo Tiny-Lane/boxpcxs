@@ -1,4 +1,4 @@
-// Regression suite for UMA buffer refresh coherency (regular, smart, BindSame
+// Regression suite for UMA buffer refresh coherency (regular and smart
 // with native and XMem WriteWatch + GPU dispatch readback), ambient subresource view
 // resolution (2D/3D UAV and 2D depth SRV), UMA span coalescing, and shared
 // graphics descriptor-table scan reuse.
@@ -538,7 +538,8 @@ static int TestUmaMemo(XMemVirtualAllocFn allocateXmem = nullptr)
         return 2;
     }
 
-    // 5. BindSame fast path must also enforce the same UMA coherency contract.
+    // 5. Reuse an unchanged descriptor table after another CPU mutation.
+    // Exercise the common resource preparation path and real queued UAV barrier.
     memory[0] = 0xCAFEBABEu;
     if (!beginAndBind()) {
         std::puts("UMA-01 BLOCKED: command list reset failed (step 5)");
@@ -548,61 +549,22 @@ static int TestUmaMemo(XMemVirtualAllocFn allocateXmem = nullptr)
     std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> fakeList(
         new ScarlettCommandList(std::move(cmdListCopy), alloc.Get(), false, nullptr),
         &ScarlettCommandList::Release);
-    fakeList->recordingGeneration = 1ull;
-    fakeList->dynamicTableLeasesGeneration = 1ull;
-    auto optState = std::make_unique<OptComputeListState>();
-    optState->viewHeap = boundHeap;
-    optState->samplerHeap = nullptr;
-    pc_compat::scarlett_compute::ComputePipelineRegistry::Entry fakePso{};
-    fakePso.pipeline = pso;
-    fakePso.translatedRoot = rootSig;
-    pc_compat::scarlett_compute::RootSignatureCatalog::Entry fakeRoot{};
-    pc_compat::translated_shader_cache::TranslatedComputePlan fakePlan{};
-    uint64_t prefixLo = 0ull;
-    uint64_t prefixHi = 0ull;
-    if (!HashOptTableTokenPrefix(tableBase, 2u, prefixLo, prefixHi)) {
-        std::puts("UMA-01 BLOCKED: BindSame prefix hash setup failed");
-        return 2;
-    }
-    auto& snap = optState->bindSame;
-    snap.valid = true;
-    snap.desktopEpoch = fakeList->computeRecording.DesktopStateEpoch();
-    snap.nonConstEpoch = fakeList->computeRecording.StageNonConstEpoch();
-    snap.constEpoch = fakeList->computeRecording.StageConstEpoch();
-    snap.registryEpoch = registry->MutationEpoch();
-    snap.directMirrorEpoch = bridge.DirectMirrorCacheEpoch();
-    snap.aliasTwinCreateSeq = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().CreationEpoch();
-    snap.titlePso = fakeList->computeRecording.ActiveTitlePso();
-    snap.titleRoot = fakeList->computeRecording.ActiveTitleRoot();
-    snap.psoPtr = pso.Get();
-    snap.rootPtr = rootSig.Get();
-    snap.viewHeap = boundHeap;
-    snap.samplerHeap = nullptr;
-    snap.viewTableCount = 1u;
-    snap.viewTables[0].titleHandle = tableBase;
-    snap.viewTables[0].verifyCount = 2u;
-    snap.viewTables[0].umaRefreshCount = 1u;
-    snap.viewTables[0].prefixDigestLo = prefixLo;
-    snap.viewTables[0].prefixDigestHi = prefixHi;
-    snap.viewTables[0].isDirectVisible = true;
-    snap.uavBarrierResources[0] = dstBuf.Get();
-    snap.uavBarrierCount = 1u;
-    auto ctxBindSame = makeCtx(1ull);
-    const auto access = scarlett_compute::ClassifyComputeResourceAccess(fakePlan, fakePlan.cs.psv0);
-    const bool bindSameHit = TryDispatchBindSameFast(
-        fakeList.get(), cmdList.Get(), *optState, ctxBindSame, &bridge,
-        fakePso, fakeRoot, fakePlan, access, 1u, 1u, 1u, 0u,
-        snap.desktopEpoch, snap.registryEpoch, snap.directMirrorEpoch);
-    const auto* const bindSameSide = FindSideState(fakeList.get());
-    if (!bindSameSide || bindSameSide->pendingBarrierCount != 1u ||
-        bindSameSide->pendingBarriers[0].Type != D3D12_RESOURCE_BARRIER_TYPE_UAV ||
-        bindSameSide->pendingBarriers[0].UAV.pResource != dstBuf.Get()) {
-        std::puts("FAIL: UMA-01 BindSame did not queue its targeted UAV barrier");
+    auto ctxRepeated = makeCtx(1ull);
+    const UINT syncedRepeated = RefreshTranslatedTableUmaBuffers(
+        ctxRepeated, &bridge, tableBase, 2u, std::span<const Bridge::CpuMirrorToken>(tokens.data(), 2u));
+    cmdList->Dispatch(1u, 1u, 1u);
+    ID3D12Resource* writer = dstBuf.Get();
+    fakeList->EnqueuePostDispatchUavBarriers(std::span(&writer, 1u), false);
+    const auto* const side = FindSideState(fakeList.get());
+    if (!side || side->pendingBarrierCount != 1u ||
+        side->pendingBarriers[0].Type != D3D12_RESOURCE_BARRIER_TYPE_UAV ||
+        side->pendingBarriers[0].UAV.pResource != dstBuf.Get()) {
+        std::puts("FAIL: UMA-01 targeted UAV barrier not queued");
         return 1;
     }
     PrepareWorkAndMarkDirty(fakeList.get(), kDirtyTransfers);
-    if (bindSameSide->pendingBarrierCount != 0u || bindSameSide->pendingRegistered) {
-        std::puts("FAIL: UMA-01 next work did not flush the BindSame UAV barrier");
+    if (side->pendingBarrierCount != 0u || side->pendingRegistered) {
+        std::puts("FAIL: UMA-01 next work did not flush the UAV barrier");
         return 1;
     }
     uint32_t gpuVal4 = 0u;
@@ -612,18 +574,18 @@ static int TestUmaMemo(XMemVirtualAllocFn allocateXmem = nullptr)
     }
 
     std::printf(
-        "UMA-01: synced(init=%u clean=%u sameList=%u) bindSame=%d readback=(0x%08X 0x%08X 0x%08X 0x%08X)\n",
-        synced1, syncedClean, syncedSameList, static_cast<int>(bindSameHit),
+        "UMA-01: synced(init=%u clean=%u sameList=%u repeated=%u) readback=(0x%08X 0x%08X 0x%08X 0x%08X)\n",
+        synced1, syncedClean, syncedSameList, syncedRepeated,
         gpuVal1, gpuVal2, gpuVal3, gpuVal4);
     const bool ok =
-        synced1 >= 1u && syncedClean == 0u && syncedSameList >= 1u && bindSameHit &&
+        synced1 >= 1u && syncedClean == 0u && syncedSameList >= 1u && syncedRepeated >= 1u &&
         gpuVal1 == 0x11223344u && gpuVal2 == 0x55667788u &&
         gpuVal3 == 0x99AABBCCu && gpuVal4 == 0xCAFEBABEu;
     if (!ok) {
         std::puts("FAIL: UMA-01 coherency verification failed");
         return 1;
     }
-    std::puts("PASS: UMA-01 real WriteWatch + Compute Dispatch + GPU Readback verified across regular, smart, and BindSame paths");
+    std::puts("PASS: UMA-01 real WriteWatch + Compute Dispatch + GPU Readback verified across regular, smart, and repeated table refresh");
     return 0;
 }
 
