@@ -758,6 +758,54 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
     CHECK(api.XMemMapPhysicalPages(page, 1, nullptr) && VirtualFree(page, 0, MEM_RELEASE) &&
           api.XMemFreePhysicalPages(1, ids), "Identity test cleanup failed");
     std::puts("PASS: stale GPU write rejected after same-VA physical remap and PFN free");
+
+    // Physical backing identity must survive a change in OS view shape.
+    // Explicitly map two adjacent PFNs separately, then alias them in one view.
+    ULONG_PTR contiguous[3]{}, contiguousCount = 3;
+    CHECK(api.XMemAllocatePhysicalPages(kXboxMem64kPages | PAGE_READWRITE,
+              &contiguousCount, contiguous) && contiguousCount == 3,
+          "Contiguous identity allocation failed");
+    auto reserveSpan = [&]() {
+        return static_cast<uint8_t*>(api.XMemVirtualAlloc(nullptr, 2 * kPage64KiB,
+            MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
+    };
+    auto* split = reserveSpan();
+    auto* aliasSpan = reserveSpan();
+    CHECK(split && aliasSpan, "Contiguous identity reserve failed");
+    CHECK(api.XMemMapPhysicalPages(split, 1, contiguous) == split &&
+          api.XMemMapPhysicalPages(split + kPage64KiB, 1, contiguous + 1) == split + kPage64KiB &&
+          api.XMemMapPhysicalPages(aliasSpan, 2, contiguous) == aliasSpan,
+          "Contiguous identity map failed");
+    const UINT64 splitVa = reinterpret_cast<UINT64>(split);
+    const UINT64 aliasVa = reinterpret_cast<UINT64>(aliasSpan);
+    UINT64 splitIdentity = 0, contiguousAliasIdentity = 0;
+    CHECK(queryIdentity(splitVa, splitVa, 2 * kPage64KiB, &splitIdentity) == 1 &&
+          queryIdentity(aliasVa, aliasVa, 2 * kPage64KiB, &contiguousAliasIdentity) == 1 &&
+          splitIdentity == contiguous[0] && contiguousAliasIdentity == splitIdentity,
+          "Identical physical span across split views and direct alias");
+    const UINT64 crossVa = splitVa + kPage64KiB - 4;
+    UINT64 crossIdentity = 0;
+    CHECK(queryIdentity(crossVa, crossVa, 8, &crossIdentity) == 1,
+          "Cross-view identity failed");
+    const UINT32 crossWords[2]{0x13579bdfu, 0x2468ace0u};
+    CHECK(writeChecked(crossVa, crossVa, crossIdentity, crossWords, sizeof(crossWords)) &&
+          std::memcmp(aliasSpan + kPage64KiB - 4, crossWords, sizeof(crossWords)) == 0,
+          "Cross-view write must reach same physical backing");
+    // A matching first PFN is insufficient when the second page changes.
+    CHECK(api.XMemMapPhysicalPages(split + kPage64KiB, 1, nullptr) == split + kPage64KiB,
+          "Split unmap failed");
+    CHECK(queryIdentity(splitVa, splitVa, 2 * kPage64KiB, &splitIdentity) == -1,
+          "Hole accepted as contiguous physical backing");
+    CHECK(api.XMemMapPhysicalPages(split + kPage64KiB, 1, contiguous + 2) == split + kPage64KiB,
+          "Split remap failed");
+    CHECK(queryIdentity(splitVa, splitVa, 2 * kPage64KiB, &splitIdentity) == -1 &&
+          !writeChecked(crossVa, crossVa, crossIdentity, crossWords, sizeof(crossWords)),
+          "Discontinuous PFNs accepted with matching first page");
+    CHECK(api.XMemMapPhysicalPages(split, 2, nullptr) &&
+          api.XMemMapPhysicalPages(aliasSpan, 2, nullptr) &&
+          VirtualFree(split, 0, MEM_RELEASE) && VirtualFree(aliasSpan, 0, MEM_RELEASE) &&
+          api.XMemFreePhysicalPages(3, contiguous), "Contiguous identity cleanup failed");
+    std::puts("PASS: canonical physical span across split views, aliases, holes and remaps");
     std::puts("PASS: Physical pages (64KiB/2MiB), scatter/pfn==0 unmap, CompatUpdateGpuPageMappings, and UMA bridge verified");
     return true;
 }

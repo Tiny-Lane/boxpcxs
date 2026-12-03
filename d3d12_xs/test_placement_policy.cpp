@@ -1179,11 +1179,17 @@ void TestLiveXMemMetadata(const wchar_t* dllPath) noexcept {
         CHECK(DecodeScarlettXMemSemantics(remapped).isStandardBandwidth);
         CHECK(remapped.mappingGeneration.has_value() &&
               remapped.mappingGeneration != gpu.mappingGeneration);
+        // The OS can still report MEM_MAPPED/MEM_COMMIT after physical free.
+        // Placement must use live physical identity, not just that OS view.
+        CHECK(freePhysical(1, &cpuPfn));
+        cpuPfn = 0;
+        const auto freed = QueryScarlettXMemRegionMetadata(va, page);
+        CHECK(freed.mappingCategory == ScarlettPhysicalMappingCategory::ReservedOrUnmapped);
         CHECK(map(pool, 1, nullptr) == pool);
     }
     if (pool) CHECK(VirtualFree(pool, 0, MEM_RELEASE));
     if (gpuAllocated) CHECK(freePhysical(1, &gpuPfn));
-    if (cpuAllocated) CHECK(freePhysical(1, &cpuPfn));
+    if (cpuAllocated && cpuPfn) CHECK(freePhysical(1, &cpuPfn));
     std::puts("PASS: live dynamic XMem placement hints, mixed spans, holes and remap");
     // Keep the module loaded: mapped_identity caches exported function addresses.
 }

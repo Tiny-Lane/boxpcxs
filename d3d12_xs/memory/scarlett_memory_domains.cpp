@@ -444,6 +444,12 @@ ScarlettXMemRegionMetadata QueryScarlettXMemRegionMetadata(UINT64 address, UINT6
             constexpr UINT64 pageBytes = 64ull * 1024ull;
             const UINT64 pageRemaining = pageBytes - (cursor & (pageBytes - 1ull));
             next = (std::min)(next, cursor + (std::min)(end - cursor, pageRemaining));
+            // OS commitment alone is not a live XMem allocation: a freed PFN
+            // can retain its mapped view until the next unmap. Use the same
+            // canonical physical range validation as GPU writeback and Arena.
+            UINT64 identity = 0;
+            if (!api.query || api.query(cursor, cursor, static_cast<SIZE_T>(next - cursor), &identity) != 1 ||
+                identity == 0) return rejected;
         }
         cursor = next;
     }

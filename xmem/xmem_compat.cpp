@@ -607,49 +607,74 @@ int QueryMappedIdentityLocked(XMemState& state, UINT64 titleVa, UINT64 cpuVa,
         if (next != state.activeMappings.end() && next->first < cpuVa + bytes) return -1;
         return 0;
     }
-    const auto& view = mapping->second;
-    const UINT64 offset = cpuVa - view.viewAddr;
-    if (bytes > view.viewSize - offset || !view.section) return -1;
     if (titleVa != cpuVa) {
-        // A direct mapping of the title VA takes precedence over an alias.
-        if (FindMappingContainingLocked(state, static_cast<uintptr_t>(titleVa)) != state.activeMappings.end()) return -1;
+        // The title alias must be entirely unmapped, not just its first byte.
+        // Preserve the current pool translation contract; a direct mapping
+        // anywhere in the requested range takes precedence.
+        const auto next = state.activeMappings.lower_bound(static_cast<uintptr_t>(titleVa));
+        if (FindMappingContainingLocked(state, static_cast<uintptr_t>(titleVa)) != state.activeMappings.end() ||
+            (next != state.activeMappings.end() && next->first < titleVa + bytes)) return -1;
         const auto* titlePool = enclosing(titleVa);
         const auto* cpuPool = enclosing(cpuVa);
         if (!titlePool || !cpuPool || titlePool->totalSize != cpuPool->totalSize ||
             titleVa - titlePool->baseAddr != cpuVa - cpuPool->baseAddr ||
             bytes > titlePool->totalSize - (titleVa - titlePool->baseAddr)) return -1;
     }
-    const UINT64 firstPfn = view.pfn + offset / kPage4KiB;
-    const UINT64 lastPfn = view.pfn + (offset + bytes - 1) / kPage4KiB;
+    if (state.deferredUnmap.HasOverlappingPending(cpuVa, cpuVa + bytes) ||
+        state.deferredUnmap.HasOverlappingPending(titleVa, titleVa + bytes)) return -1;
+
     struct LazyPhysicalSharedGuard {
         pc_compat::SrwLock* lock = nullptr;
         explicit LazyPhysicalSharedGuard(pc_compat::SrwLock* target) noexcept : lock(target) {
-            if (lock) {
-                lock->lock_shared();
-            }
+            if (lock) lock->lock_shared();
         }
         ~LazyPhysicalSharedGuard() {
-            if (lock) {
-                lock->unlock_shared();
-            }
+            if (lock) lock->unlock_shared();
         }
     } physicalGuard{physicalLockHeld ? nullptr : &state.physicalLock};
-    UINT64 pfn = firstPfn;
-    while (pfn <= lastPfn) {
-        // A 64 KiB view can name a subrange of a 2/4 MiB allocation.
-        auto it = std::upper_bound(state.physicalChunks.begin(), state.physicalChunks.end(), pfn,
-            [](UINT64 value, const PhysicalAllocChunk& chunk) { return value < chunk.firstPfn; });
-        if (it == state.physicalChunks.begin()) return -1;
-        --it;
-        if (pfn >= it->endPfn || !it->pfnStride || it->section.get() != view.section.get()) return -1;
-        const auto idx = (pfn - it->firstPfn) / it->pfnStride;
-        if (!it->IsLiveIndex(idx)) return -1;
-        const UINT64 basePfn = it->firstPfn + idx * it->pfnStride;
-        const UINT64 expected = it->SectionOffsetForIndex(idx) + (pfn - basePfn) * kPage4KiB;
-        const UINT64 actual = view.sectionOffset + (pfn - view.pfn) * kPage4KiB;
-        if (expected != actual) return -1;
-        if (lastPfn - pfn < it->pfnStride - (pfn - basePfn)) break;
-        pfn = basePfn + it->pfnStride;
+
+    // Physical identity is independent of OS view splitting/coalescing.
+    // Require one continuous PFN/section byte range, with every allocation
+    // live and committed. The first PFN alone cannot certify later bytes.
+    const auto& firstView = mapping->second;
+    const UINT64 firstOffset = cpuVa - firstView.viewAddr;
+    if (!firstView.section) return -1;
+    const UINT64 firstPfn = firstView.pfn + firstOffset / kPage4KiB;
+    const UINT64 firstSectionOffset = firstView.sectionOffset + firstOffset;
+    const UINT64 firstPageOffset = firstOffset % kPage4KiB;
+    const auto* section = firstView.section.get();
+    const UINT64 end = cpuVa + bytes;
+
+    for (UINT64 cursor = cpuVa; cursor < end;) {
+        const auto it = FindMappingContainingLocked(state, static_cast<uintptr_t>(cursor));
+        if (it == state.activeMappings.end()) return -1;
+        const auto& view = it->second;
+        const UINT64 offset = cursor - view.viewAddr;
+        if (view.section.get() != section || offset >= view.viewSize) return -1;
+        const UINT64 span = (std::min)(end - cursor, UINT64{view.viewSize} - offset);
+        const UINT64 delta = cursor - cpuVa;
+        const UINT64 viewOffset = view.sectionOffset + offset;
+        const UINT64 pfnBegin = view.pfn + offset / kPage4KiB;
+        if (viewOffset != firstSectionOffset + delta ||
+            pfnBegin != firstPfn + (firstPageOffset + delta) / kPage4KiB ||
+            !section->AreSectionPagesCommitted(viewOffset, static_cast<SIZE_T>(span))) return -1;
+        const UINT64 lastPfn = view.pfn + (offset + span - 1u) / kPage4KiB;
+        for (UINT64 pfn = pfnBegin; pfn <= lastPfn;) {
+            const auto chunk = std::upper_bound(state.physicalChunks.begin(), state.physicalChunks.end(), pfn,
+                [](UINT64 value, const PhysicalAllocChunk& c) { return value < c.firstPfn; });
+            if (chunk == state.physicalChunks.begin()) return -1;
+            const auto& c = *std::prev(chunk);
+            if (pfn >= c.endPfn || !c.pfnStride || c.section.get() != section) return -1;
+            const auto idx = (pfn - c.firstPfn) / c.pfnStride;
+            if (!c.IsLiveIndex(idx)) return -1;
+            const UINT64 basePfn = c.firstPfn + idx * c.pfnStride;
+            const UINT64 expected = c.SectionOffsetForIndex(idx) + (pfn - basePfn) * kPage4KiB;
+            const UINT64 actual = view.sectionOffset + (pfn - view.pfn) * kPage4KiB;
+            if (expected != actual) return -1;
+            if (lastPfn - pfn < c.pfnStride - (pfn - basePfn)) break;
+            pfn = basePfn + c.pfnStride;
+        }
+        cursor += span;
     }
     identity = firstPfn;
     return 1;
