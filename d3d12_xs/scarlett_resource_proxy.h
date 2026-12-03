@@ -301,7 +301,7 @@ public:
         if (!wrapper) {
             return E_OUTOFMEMORY;
         }
-        if (registry && titleAddress && !wrapper->registration_.Valid()) {
+        if (registry && !wrapper->nativeOwnerRegistered_) {
             // Never publish a missing title binding or purge another owner's
             // native state if an allocation/reuse registration was refused.
             wrapper->destroyHook_.fn = nullptr;
@@ -538,8 +538,10 @@ public:
                 const bool castable = IsResourcePackedHdrCastable(created.Get());
                 AcquireSRWLockExclusive(&backingLock_);
                 const bool attached = !registry_ || registry_->AttachNativeBindings(
-                    registration_, &ownedRegistration_, created.Get(), &actualDesc);
+                    registration_, &ownedRegistration_, created.Get(), &actualDesc,
+                    /*retainProxyOwner=*/true);
                 if (attached) {
+                    nativeOwnerRegistered_ = registry_ != nullptr;
                     native_ = std::move(created);
                     packedHdrCastable_.store(castable, std::memory_order_release);
                     nativeMaterialized_.store(true, std::memory_order_release);
@@ -941,7 +943,11 @@ private:
             // for fence-delayed writeback. Keep the registry reference weak.
             const bool buffer = scarlettDesc_.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
             registration_ = registry_->Register(titleAddress_, mapBytes_, native_.Get(), &scarlettDesc_,
-                buffer ? this : nullptr, buffer ? &TryAddRefComPtr : nullptr);
+                buffer ? this : nullptr, buffer ? &TryAddRefComPtr : nullptr,
+                /*retainProxyOwner=*/true);
+            nativeOwnerRegistered_ = registration_.Valid();
+        } else if (registry_) {
+            nativeOwnerRegistered_ = registry_->AcquireNativeOwner(native_.Get());
         }
     }
 
@@ -1000,19 +1006,16 @@ private:
         ScarlettResourceRetirement retirement{};
         retirement.owned = ownedRegistration_.Reset();
         retirement.primary = registration_.Reset();
-        // The final removal of this proxy's registrations is authoritative
-        // for the remaining native bindings. A proxy without a registered
-        // title address may still coexist with another registered alias.
-        if (native_) {
-            if (retirement.primary.native == native_.Get()) {
-                retirement.hasSurvivingNativeBinding = retirement.primary.remainingNativeBindings != 0;
-            } else if (retirement.owned.native == native_.Get()) {
-                retirement.hasSurvivingNativeBinding = retirement.owned.remainingNativeBindings != 0;
-            } else if (registry_) {
-                ScarlettResourceAddressRegistry::SpanMetadata metadata{};
-                retirement.hasSurvivingNativeBinding =
-                    registry_->TryPeekByNativeMetadata(native_.Get(), metadata);
-            }
+        // One owner per materialized proxy, independent of the number of
+        // address registrations. Its removal closes the rebind gate even
+        // when this proxy never exposed a title VA.
+        ScarlettResourceAddressRegistry::BindingRemoval ownerRemoval{};
+        if (nativeOwnerRegistered_) {
+            ownerRemoval = registry_->ReleaseNativeOwner(native_.Get(),
+                scarlettDesc_.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                plannedNativeDesc_.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
+            retirement.hasSurvivingNativeBinding =
+                ownerRemoval.remainingNativeOwners != 0 || ownerRemoval.remainingNativeBindings != 0;
         }
         void* const hookCtx = destroyHook_.ctx ? destroyHook_.ctx : destroyHook_.owner.get();
         ReleaseDeferredCharge();
@@ -1027,6 +1030,7 @@ private:
         // Finish VA cleanup while the proxy still owns the native reference.
         retirement.owned.retirement.reset();
         retirement.primary.retirement.reset();
+        ownerRemoval.retirement.reset();
         native_.Reset();
         desktopDevice_.Reset();
         lazySpec_.owner.reset();
@@ -1202,6 +1206,7 @@ private:
     std::shared_ptr<ScarlettResourceAddressRegistry> registry_;
     ScarlettResourceAddressRegistry::Registration registration_;
     ScarlettResourceAddressRegistry::Registration ownedRegistration_;
+    bool nativeOwnerRegistered_ = false;
     ScarlettResourceDestroyHook destroyHook_{};
 
     inline static std::atomic<UINT64> sGpuVaCalls_{0};

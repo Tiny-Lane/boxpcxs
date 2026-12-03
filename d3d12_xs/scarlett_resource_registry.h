@@ -103,6 +103,7 @@ public:
         ID3D12Resource* native = nullptr;
         UINT64 baseAddress = 0;
         size_t remainingNativeBindings = 0;
+        size_t remainingNativeOwners = 0;
         bool sameBaseStillBound = false;
         bool lastTextureBinding = false;
         std::unique_ptr<ID3D12Resource, NativeRetirementDeleter> retirement;
@@ -177,7 +178,8 @@ public:
     Registration Register(UINT64 baseAddress, UINT64 backingBytes, ID3D12Resource* native,
                           const D3D12_RESOURCE_DESC* scarlettDesc = nullptr,
                           ID3D12Resource* proxy = nullptr,
-                          TryAddRefProxyFn tryAddRefProxy = nullptr) noexcept;
+                          TryAddRefProxyFn tryAddRefProxy = nullptr,
+                          bool retainProxyOwner = false) noexcept;
 
     // Registers an unmaterialized lazy ScarlettResource proxy at baseAddress.
     // entry.native starts as nullptr and entriesByNative_ is NOT populated until
@@ -191,7 +193,13 @@ public:
     // token or retirement conflict must leave every entry unmaterialized.
     bool AttachNativeBindings(const Registration& primary, const Registration* secondary,
                               ID3D12Resource* native,
-                              const D3D12_RESOURCE_DESC* actualDesc = nullptr) noexcept;
+                              const D3D12_RESOURCE_DESC* actualDesc = nullptr,
+                              bool retainProxyOwner = false) noexcept;
+
+    // A committed resource can have a live proxy before any VA is exposed.
+    // Its owner participates in the same native retirement gate as VA entries.
+    bool AcquireNativeOwner(ID3D12Resource* native) noexcept;
+    BindingRemoval ReleaseNativeOwner(ID3D12Resource* native, bool texture) noexcept;
 
     // Exact-base buffer resolver.
     // Prefers the newest compatible BUFFER resource placed at the exact base
@@ -415,7 +423,7 @@ private:
     static void EraseIfEmptyLocked(MapT& map, const KeyT& key) noexcept
     {
         const auto it = map.find(key);
-        if (it != map.end() && it->second.entries.empty() && !it->second.pendingRetirements) {
+        if (it != map.end() && it->second.entries.empty() && !it->second.pendingRetirements && !it->second.proxyOwners) {
             map.erase(it);
         }
     }
@@ -434,7 +442,7 @@ private:
                 break;
             }
         }
-        if (vec.empty() && !it->second.pendingRetirements) {
+        if (vec.empty() && !it->second.pendingRetirements && !it->second.proxyOwners) {
             map.erase(it);
         }
     }
@@ -478,6 +486,7 @@ private:
     struct NativeBindings {
         std::vector<Entry*> entries;
         size_t pendingRetirements = 0u;
+        size_t proxyOwners = 0u;
     };
     // Records are allocated at registration; unregister never allocates.
     // Keep an empty record until its last cleanup token is released.

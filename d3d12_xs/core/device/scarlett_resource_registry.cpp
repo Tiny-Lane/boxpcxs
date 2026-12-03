@@ -1108,6 +1108,7 @@ ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 token,
         // alive across callbacks, including when the last entry is removed.
         if (nit != entriesByNative_.end()) {
             ++nit->second.pendingRetirements;
+            result.remainingNativeOwners = nit->second.proxyOwners;
             result.retirement = decltype(result.retirement)(
                 removedNative, NativeRetirementDeleter{owner});
         }
@@ -1120,9 +1121,9 @@ ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 token,
                 [baseAddress](const Entry* entry) { return entry->baseAddress == baseAddress; });
         } else {
             nativeTable_.Erase(removedNative);
-            result.lastTextureBinding =
-                entryPtr->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-                entryPtr->scarlettDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
+            result.lastTextureBinding = !result.remainingNativeOwners &&
+                (entryPtr->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                 entryPtr->scarlettDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
         }
     }
     entriesByToken_.erase(tokenIt);
@@ -1177,7 +1178,7 @@ ScarlettResourceAddressRegistry::Registration ScarlettResourceAddressRegistry::R
     UINT64 baseAddress, UINT64 backingBytes, ID3D12Resource* native,
     const D3D12_RESOURCE_DESC* scarlettDesc,
     ID3D12Resource* proxy,
-    TryAddRefProxyFn tryAddRefProxy) noexcept
+    TryAddRefProxyFn tryAddRefProxy, bool retainProxyOwner) noexcept
 {
     if (!baseAddress || !backingBytes || !native) {
         return {};
@@ -1233,6 +1234,7 @@ ScarlettResourceAddressRegistry::Registration ScarlettResourceAddressRegistry::R
             entriesByToken_.erase(tokenIt);
             throw;
         }
+        if (retainProxyOwner) ++entriesByNative_.find(native)->second.proxyOwners;
         ++activeEntries_;
         ++totalRegistered_;
         NotifyVaMutationLocked(baseAddress, effectiveBytes, false);
@@ -1289,7 +1291,8 @@ ScarlettResourceAddressRegistry::Registration ScarlettResourceAddressRegistry::R
 
 bool ScarlettResourceAddressRegistry::AttachNativeBindings(
     const Registration& primary, const Registration* secondary,
-    ID3D12Resource* native, const D3D12_RESOURCE_DESC* actualDesc) noexcept
+    ID3D12Resource* native, const D3D12_RESOURCE_DESC* actualDesc,
+    bool retainProxyOwner) noexcept
 {
     if (!native) return false;
     try {
@@ -1310,17 +1313,21 @@ bool ScarlettResourceAddressRegistry::AttachNativeBindings(
             if (count && targets[0] == target) continue;
             targets[count++] = target;
         }
-        if (!count) return true;
+        if (!count && !retainProxyOwner) return true;
         if (const auto it = entriesByNative_.find(native);
             it != entriesByNative_.end() && it->second.pendingRetirements) return false;
 
         // Finish all potentially allocating operations before publishing any
         // entry. Readers are excluded by the same registry write transaction.
         try {
-            auto& entries = entriesByNative_[native].entries;
-            entries.reserve(entries.size() + count);
-            nativeTable_.Upsert(native, targets[count - 1]);
-            for (size_t i = 0; i < count; ++i) entries.push_back(targets[i]);
+            auto& record = entriesByNative_[native];
+            auto& entries = record.entries;
+            if (count) {
+                entries.reserve(entries.size() + count);
+                nativeTable_.Upsert(native, targets[count - 1]);
+                for (size_t i = 0; i < count; ++i) entries.push_back(targets[i]);
+            }
+            if (retainProxyOwner) ++record.proxyOwners;
         } catch (...) {
             EraseIfEmptyLocked(entriesByNative_, native);
             return false;
@@ -1344,6 +1351,43 @@ bool ScarlettResourceAddressRegistry::AttachNativeBindings(
     } catch (...) {
         return false;
     }
+}
+
+bool ScarlettResourceAddressRegistry::AcquireNativeOwner(ID3D12Resource* native) noexcept
+{
+    if (!native) return false;
+    try {
+        ScopedWriteLock lock(*this);
+        auto& record = entriesByNative_[native];
+        if (record.pendingRetirements) return false;
+        ++record.proxyOwners;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+ScarlettResourceAddressRegistry::BindingRemoval
+ScarlettResourceAddressRegistry::ReleaseNativeOwner(ID3D12Resource* native, bool texture) noexcept
+{
+    BindingRemoval result{};
+    {
+        ScopedWriteLock lock(*this);
+        const auto it = entriesByNative_.find(native);
+        if (it == entriesByNative_.end() || !it->second.proxyOwners) return result;
+        auto& record = it->second;
+        result.native = native;
+        result.remainingNativeOwners = --record.proxyOwners;
+        result.remainingNativeBindings = record.entries.size();
+        ++record.pendingRetirements;
+        result.retirement = decltype(result.retirement)(
+            native, NativeRetirementDeleter{weak_from_this().lock()});
+        result.lastTextureBinding = texture && !result.remainingNativeOwners &&
+            !result.remainingNativeBindings;
+    }
+    const auto hook = GetNativeUnregisterHook();
+    if (hook && result.lastTextureBinding) hook(native);
+    return result;
 }
 
 HRESULT ScarlettResourceAddressRegistry::ResolveBuffer(
@@ -1846,7 +1890,7 @@ void ScarlettResourceAddressRegistry::Clear() noexcept
     // Retain those gates until their callbacks return.
     for (auto it = entriesByNative_.begin(); it != entriesByNative_.end();) {
         it->second.entries.clear();
-        if (it->second.pendingRetirements) ++it;
+        if (it->second.pendingRetirements || it->second.proxyOwners) ++it;
         else it = entriesByNative_.erase(it);
     }
     entriesByToken_.clear();

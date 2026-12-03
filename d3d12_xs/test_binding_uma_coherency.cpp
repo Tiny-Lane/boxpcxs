@@ -3192,6 +3192,62 @@ static int TestNativeBackingRetirement()
         "destruction does not subtract deferred or native charge twice")) return 1;
     std::puts("PASS: lazy two-VA attachment is transactional; failed publication preserves deferred charge, retry releases it once");
 
+    // Real texture proxies with no title VA used to purge native
+    // coherency metadata on every release. Check the notification and
+    // gate with a mix of VA, unbound and materialized lazy owners.
+    D3D12_RESOURCE_DESC textureDesc = desc;
+    textureDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    textureDesc.Width = 64;
+    textureDesc.Height = 64;
+    textureDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    textureDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    ComPtr<ID3D12Resource> texture, unbound, bound, lazyUnbound;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &textureDesc,
+        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&texture)))) return 2;
+    static unsigned textureNotifications = 0;
+    static ID3D12Resource* observedTexture = nullptr;
+    textureNotifications = 0;
+    observedTexture = texture.Get();
+    struct RestoreHook {
+        ScarlettResourceAddressRegistry::NativeUnregisterHookFn old;
+        ~RestoreHook() { ScarlettResourceAddressRegistry::SetNativeUnregisterHook(old); }
+    } restore{ScarlettResourceAddressRegistry::GetNativeUnregisterHook()};
+    ScarlettResourceAddressRegistry::SetNativeUnregisterHook(+[](ID3D12Resource* n) noexcept {
+        if (n == observedTexture) ++textureNotifications;
+    });
+    if (FAILED(ScarlettResource::Wrap(texture.Get(), 0, desc.Width, true,
+        IID_PPV_ARGS(&unbound), registry, &textureDesc)) ||
+        FAILED(ScarlettResource::Wrap(texture.Get(), a, desc.Width, true,
+        IID_PPV_ARGS(&bound), registry, &textureDesc))) return 2;
+    auto texSpec = spec;
+    texSpec.ctx = texture.Get();
+    texSpec.nativeDesc = textureDesc;
+    if (FAILED(ScarlettResource::CreateLazy(texSpec, 0, desc.Width, true,
+        IID_PPV_ARGS(&lazyUnbound), registry, &textureDesc))) return 2;
+    auto* lazyTex = ScarlettResource::TryFromResource(lazyUnbound.Get());
+    if (!check(lazyTex && lazyTex->EnsureNative() == texture.Get(), "zero-VA lazy owner published")) return 1;
+    bound.Reset();
+    if (!check(textureNotifications == 0, "last VA release preserves unbound texture owners")) return 1;
+    unbound.Reset();
+    if (!check(textureNotifications == 0, "unbound eager owner release preserves lazy owner")) return 1;
+    lazyUnbound.Reset();
+    if (!check(textureNotifications == 1, "last zero-VA owner triggers exactly one native texture notification")) return 1;
+
+    // A zero-VA-only retirement must exclude even a new zero-VA wrap.
+    if (!check(registry->AcquireNativeOwner(texture.Get()), "acquire owner without VA")) return 1;
+    auto zeroRemoval = registry->ReleaseNativeOwner(texture.Get(), true);
+    if (!check(zeroRemoval.retirement && !registry->AcquireNativeOwner(texture.Get()) &&
+        FAILED(ScarlettResource::Wrap(texture.Get(), 0, desc.Width, true,
+            IID_PPV_ARGS(&unbound), registry, &textureDesc)) && !unbound,
+        "zero-VA retirement closes owner registration gate")) return 1;
+    registry->Clear();
+    if (!check(!registry->AcquireNativeOwner(texture.Get()), "clear preserves zero-VA retirement")) return 1;
+    zeroRemoval.retirement.reset();
+    if (!check(SUCCEEDED(ScarlettResource::Wrap(texture.Get(), 0, desc.Width, true,
+        IID_PPV_ARGS(&unbound), registry, &textureDesc)), "zero-VA rebind after cleanup")) return 1;
+    unbound.Reset();
+    std::puts("PASS: zero-VA eager and lazy owners preserve texture identity until final owner; retirement gate covers addressless rebind");
+
     ComPtr<ID3D12Resource> first, sameBase, second;
     if (!wrap(a, first) || !wrap(a, sameBase) || !wrap(b, second)) return 2;
     auto& tracker = GpuWrittenResourceTracker::Instance();
