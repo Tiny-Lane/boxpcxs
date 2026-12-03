@@ -7,194 +7,124 @@ namespace xgr {
 
 namespace {
 
-std::uint64_t WINAPI GameSaveInitializeProvider(StubObject*, void*, const char* scid,
+std::uint64_t WINAPI GameSaveInitializeProvider(StubObject*, void* user, const char* scid,
                                                 std::uint8_t, void** outProvider)
 {
-    if (!outProvider) {
-        return static_cast<std::uint64_t>(E_POINTER);
-    }
+    if (!outProvider) return static_cast<std::uint64_t>(E_POINTER);
+    *outProvider = nullptr;
+    std::uint64_t userId = 0;
+    HRESULT hr = ResolveGameSaveUserId(user, userId);
+    if (FAILED(hr)) return static_cast<std::uint64_t>(hr);
     std::filesystem::path rootDir;
-    *outProvider = CreateProviderHandle(scid, rootDir);
+    hr = CreateProviderHandle(userId, scid, rootDir, outProvider);
     if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
         static volatile LONG s_hits = 0;
-        if (InterlockedIncrement(&s_hits) <= 8) {
-            Trace("GameSave::InitializeProvider scid=%s dir=%s -> %p",
-                  scid ? scid : "(null)", WideToUtf8(rootDir.wstring()).c_str(), *outProvider);
-        }
+        if (InterlockedIncrement(&s_hits) <= 8)
+            Trace("GameSave::InitializeProvider scid=%s dir=%s -> 0x%08lX %p",
+                  scid ? scid : "(null)", WideToUtf8(rootDir.wstring()).c_str(),
+                  static_cast<unsigned long>(hr), *outProvider);
     }
-    return S_OK;
+    return static_cast<std::uint64_t>(hr);
 }
 
-std::uint64_t WINAPI GameSaveInitializeProviderAsync(StubObject*, void*, const char* scid,
-                                                     std::uint8_t syncOnDemand,
-                                                     XAsyncBlockLayout* async)
+std::uint64_t WINAPI GameSaveInitializeProviderAsync(StubObject*, void* user, const char* scid,
+                                                     std::uint8_t, XAsyncBlockLayout* async)
 {
-    if (!async) {
+    if (!async || (scid && std::strlen(scid) >= kGameSaveMaxScid))
         return static_cast<std::uint64_t>(E_INVALIDARG);
-    }
-    std::filesystem::path rootDir;
-    void* provider = CreateProviderHandle(scid, rootDir);
-    GameSaveAsyncResult res;
-    res.hr = S_OK;
-    res.handle = provider;
-    StoreAsyncResult(async, std::move(res));
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
-        static volatile LONG s_hits = 0;
-        if (InterlockedIncrement(&s_hits) <= 8) {
-            Trace("GameSave::InitializeProviderAsync scid=%s sync=%u dir=%s async=%p",
-                  scid ? scid : "(null)", static_cast<unsigned>(syncOnDemand),
-                  WideToUtf8(rootDir.wstring()).c_str(), static_cast<void*>(async));
-        }
-    }
-    return static_cast<std::uint64_t>(ScheduleAsyncCompletion(async));
+    std::uint64_t userId = 0;
+    const HRESULT hr = ResolveGameSaveUserId(user, userId);
+    if (FAILED(hr)) return static_cast<std::uint64_t>(hr);
+    // Capture the resolved user ID and SCID before the caller may close/free
+    // its arguments. Directory creation and migration are native async work.
+    return static_cast<std::uint64_t>(StartGameSaveAsync(GameSaveOperationKind::Initialize, async,
+        [userId, configuration = std::string(scid ? scid : "")](GameSaveAsyncOperation& res) {
+            std::filesystem::path rootDir;
+            return CreateProviderHandle(userId, configuration.c_str(), rootDir, &res.handle);
+        }));
 }
 
 std::uint64_t WINAPI GameSaveInitializeProviderResult(StubObject*, XAsyncBlockLayout* async,
                                                       void** outProvider)
 {
-    if (!outProvider) {
-        return static_cast<std::uint64_t>(E_POINTER);
-    }
-    GameSaveAsyncResult res;
-    if (async && TakeAsyncResult(async, res)) {
-        *outProvider = res.handle;
-        if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
-            static volatile LONG s_hits = 0;
-            if (InterlockedIncrement(&s_hits) <= 16) {
-                Trace("GameSave::InitializeProviderResult async=%p -> hr=0x%08lX provider=%p",
-                      static_cast<void*>(async), static_cast<unsigned long>(res.hr), *outProvider);
-            }
-        }
-        return static_cast<std::uint64_t>(res.hr);
-    }
+    if (!outProvider) return static_cast<std::uint64_t>(E_POINTER);
     *outProvider = nullptr;
-    return static_cast<std::uint64_t>(E_INVALIDARG);
+    return static_cast<std::uint64_t>(GetGameSaveAsyncResult(GameSaveOperationKind::Initialize,
+        async, sizeof(*outProvider), outProvider));
 }
 
 std::uint64_t WINAPI GameSaveCloseProvider(StubObject*, void* provider)
 {
-    if (!provider) {
-        return S_OK;
-    }
-    GameSaveProviderHandleObj* victim = nullptr;
-    {
-        auto& state = GetGameSaveState();
-        std::lock_guard<std::mutex> lock(state.mutex);
-        if (state.providers.erase(provider) != 0) {
-            victim = static_cast<GameSaveProviderHandleObj*>(provider);
-        }
-    }
-    delete victim;
+    CloseGameSaveProviderHandle(provider);
     return S_OK;
 }
 
 std::uint64_t WINAPI GameSaveCloseContainer(StubObject*, void* container)
 {
-    if (!container) {
-        return S_OK;
-    }
-    GameSaveContainerHandleObj* victim = nullptr;
-    {
-        auto& state = GetGameSaveState();
-        std::lock_guard<std::mutex> lock(state.mutex);
-        if (state.containers.erase(container) != 0) {
-            victim = static_cast<GameSaveContainerHandleObj*>(container);
-        }
-    }
-    delete victim;
+    auto& state = GetGameSaveState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.containers.erase(container);
     return S_OK;
 }
 
 std::uint64_t WINAPI GameSaveGetRemainingQuota(StubObject*, void* provider, std::int64_t* remaining)
 {
-    if (!remaining) {
-        return static_cast<std::uint64_t>(E_POINTER);
-    }
+    if (!remaining) return static_cast<std::uint64_t>(E_POINTER);
+    *remaining = 0;
     std::filesystem::path rootDir;
-    {
-        auto& state = GetGameSaveState();
-        std::lock_guard<std::mutex> lock(state.mutex);
-        if (state.providers.count(provider) == 0) {
-            return static_cast<std::uint64_t>(E_INVALIDARG);
-        }
-        rootDir = static_cast<GameSaveProviderHandleObj*>(provider)->rootDir;
-    }
-    *remaining = ComputeRemainingQuotaForProvider(rootDir);
-    return S_OK;
+    const HRESULT hr = ResolveProviderRoot(provider, rootDir);
+    if (FAILED(hr)) return static_cast<std::uint64_t>(hr);
+    return static_cast<std::uint64_t>(ComputeRemainingQuotaForProvider(rootDir, *remaining));
 }
 
 std::uint64_t WINAPI GameSaveGetRemainingQuotaAsync(StubObject*, void* provider,
                                                     XAsyncBlockLayout* async)
 {
-    if (!async) {
-        return static_cast<std::uint64_t>(E_INVALIDARG);
-    }
+    if (!async) return static_cast<std::uint64_t>(E_INVALIDARG);
     std::filesystem::path rootDir;
-    {
-        auto& state = GetGameSaveState();
-        std::lock_guard<std::mutex> lock(state.mutex);
-        if (state.providers.count(provider) == 0) {
-            return static_cast<std::uint64_t>(E_INVALIDARG);
-        }
-        rootDir = static_cast<GameSaveProviderHandleObj*>(provider)->rootDir;
-    }
-    GameSaveAsyncResult res;
-    res.hr = S_OK;
-    res.remainingQuota = ComputeRemainingQuotaForProvider(rootDir);
-    StoreAsyncResult(async, std::move(res));
-    return static_cast<std::uint64_t>(ScheduleAsyncCompletion(async, S_OK, 0));
+    const HRESULT hr = ResolveProviderRoot(provider, rootDir);
+    if (FAILED(hr)) return static_cast<std::uint64_t>(hr);
+    return static_cast<std::uint64_t>(StartGameSaveAsync(GameSaveOperationKind::Quota, async,
+        [rootDir = std::move(rootDir)](GameSaveAsyncOperation& res) {
+            return ComputeRemainingQuotaForProvider(rootDir, res.remainingQuota);
+        }));
 }
 
 std::uint64_t WINAPI GameSaveGetRemainingQuotaResult(StubObject*, XAsyncBlockLayout* async,
                                                      std::int64_t* remaining)
 {
-    if (!remaining) {
-        return static_cast<std::uint64_t>(E_POINTER);
-    }
-    GameSaveAsyncResult res;
-    if (async && TakeAsyncResult(async, res)) {
-        *remaining = res.remainingQuota;
-        return static_cast<std::uint64_t>(res.hr);
-    }
+    if (!remaining) return static_cast<std::uint64_t>(E_POINTER);
     *remaining = 0;
-    return static_cast<std::uint64_t>(E_INVALIDARG);
+    return static_cast<std::uint64_t>(GetGameSaveAsyncResult(GameSaveOperationKind::Quota,
+        async, sizeof(*remaining), remaining));
 }
 
 std::uint64_t WINAPI GameSaveDeleteContainer(StubObject*, void* provider, const char* name)
 {
-    return static_cast<std::uint64_t>(DeleteContainerOnDisk(provider, name));
+    if (!ValidContainerName(name)) return static_cast<std::uint64_t>(kHrGameSaveInvalidContainerName);
+    std::filesystem::path rootDir;
+    const HRESULT hr = ResolveProviderRoot(provider, rootDir);
+    if (FAILED(hr)) return static_cast<std::uint64_t>(hr);
+    return static_cast<std::uint64_t>(DeleteContainerOnDisk(rootDir, name));
 }
 
 std::uint64_t WINAPI GameSaveDeleteContainerAsync(StubObject*, void* provider, const char* name,
                                                   XAsyncBlockLayout* async)
 {
-    if (!async) {
-        return static_cast<std::uint64_t>(E_INVALIDARG);
-    }
-    if (!ValidContainerName(name)) {
-        return static_cast<std::uint64_t>(kHrGameSaveInvalidContainerName);
-    }
-    GameSaveAsyncResult res;
-    res.hr = DeleteContainerOnDisk(provider, name);
-    const HRESULT hr = res.hr;
-    StoreAsyncResult(async, std::move(res));
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
-        static volatile LONG s_hits = 0;
-        if (InterlockedIncrement(&s_hits) <= 16) {
-            Trace("GameSave::DeleteContainerAsync name=%s -> hr=0x%08lX", name,
-                  static_cast<unsigned long>(hr));
-        }
-    }
-    return static_cast<std::uint64_t>(ScheduleAsyncCompletion(async, hr, 0));
+    if (!async) return static_cast<std::uint64_t>(E_INVALIDARG);
+    if (!ValidContainerName(name)) return static_cast<std::uint64_t>(kHrGameSaveInvalidContainerName);
+    std::filesystem::path rootDir;
+    const HRESULT hr = ResolveProviderRoot(provider, rootDir);
+    if (FAILED(hr)) return static_cast<std::uint64_t>(hr);
+    return static_cast<std::uint64_t>(StartGameSaveAsync(GameSaveOperationKind::Delete, async,
+        [rootDir = std::move(rootDir), containerName = std::string(name)](GameSaveAsyncOperation&) {
+            return DeleteContainerOnDisk(rootDir, containerName.c_str());
+        }));
 }
 
 std::uint64_t WINAPI GameSaveDeleteContainerResult(StubObject*, XAsyncBlockLayout* async)
 {
-    GameSaveAsyncResult res;
-    if (async && TakeAsyncResult(async, res)) {
-        return static_cast<std::uint64_t>(res.hr);
-    }
-    return static_cast<std::uint64_t>(E_INVALIDARG);
+    return static_cast<std::uint64_t>(GetGameSaveAsyncResult(GameSaveOperationKind::Delete, async));
 }
 
 std::uint64_t WINAPI GameSaveGetContainerInfo(StubObject*, void* provider, const char* name,
@@ -209,26 +139,28 @@ std::uint64_t WINAPI GameSaveGetContainerInfo(StubObject*, void* provider, const
     }
     std::filesystem::path containerDir;
     ContainerDiskSnapshot snap;
-    bool found = false;
+    HRESULT snapshotHr = S_OK;
     {
         auto& state = GetGameSaveState();
         std::lock_guard<std::mutex> lock(state.mutex);
         if (state.providers.count(provider) == 0) {
             return static_cast<std::uint64_t>(E_INVALIDARG);
         }
-        containerDir =
-            static_cast<GameSaveProviderHandleObj*>(provider)->rootDir / EncodeFsName(name);
-        found = BuildContainerSnapshot(containerDir, name, snap);
+        const auto& rootDir = state.providers.at(provider)->rootDir;
+        GameSaveDiskLock diskLock(rootDir);
+        if (FAILED(diskLock.Status())) return static_cast<std::uint64_t>(diskLock.Status());
+        containerDir = rootDir / EncodeFsName(name);
+        snapshotHr = BuildContainerSnapshot(containerDir, name, snap);
     }
-    if (!found) {
+    if (FAILED(snapshotHr)) {
         if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
             static volatile LONG s_hits = 0;
             if (InterlockedIncrement(&s_hits) <= 32) {
-                Trace("GameSave::GetContainerInfo name=%s -> not found (0x%08lX)", name,
-                      static_cast<unsigned long>(kHrGameSaveBlobNotFound));
+                Trace("GameSave::GetContainerInfo name=%s -> 0x%08lX", name,
+                      static_cast<unsigned long>(snapshotHr));
             }
         }
-        return static_cast<std::uint64_t>(kHrGameSaveBlobNotFound);
+        return static_cast<std::uint64_t>(snapshotHr);
     }
     if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
         static volatile LONG s_hits = 0;
@@ -262,30 +194,27 @@ std::uint64_t WINAPI GameSaveEnumerateContainerInfoByName(StubObject*, void* pro
         if (state.providers.count(provider) == 0) {
             return static_cast<std::uint64_t>(E_INVALIDARG);
         }
-        const std::filesystem::path& rootDir =
-            static_cast<GameSaveProviderHandleObj*>(provider)->rootDir;
+        const auto& rootDir = state.providers.at(provider)->rootDir;
+        GameSaveDiskLock diskLock(rootDir);
+        if (FAILED(diskLock.Status())) return static_cast<std::uint64_t>(diskLock.Status());
         std::error_code ec;
-        if (std::filesystem::is_directory(rootDir, ec)) {
-            const std::string_view prefixView = prefix ? std::string_view(prefix)
-                                                       : std::string_view{};
-            for (const auto& entry : std::filesystem::directory_iterator(rootDir, ec)) {
-                if (ec || !entry.is_directory(ec)) {
-                    continue;
-                }
-                const std::wstring dirName = entry.path().filename().wstring();
-                if (IsInternalGameSaveEntry(dirName)) {
-                    continue;
-                }
-                const std::string logicalName = DecodeFsName(dirName);
-                if (!prefixView.empty() && logicalName.rfind(prefixView, 0) != 0) {
-                    continue;
-                }
-                ContainerDiskSnapshot snap;
-                if (BuildContainerSnapshot(entry.path(), logicalName, snap)) {
-                    items.push_back(std::move(snap));
-                }
+        const std::string_view prefixView = prefix ? std::string_view(prefix) : std::string_view{};
+        for (auto it = std::filesystem::directory_iterator(rootDir, ec);
+             !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+            const auto dirName = it->path().filename().wstring();
+            if (IsInternalGameSaveEntry(dirName)) continue;
+            if (!it->is_directory(ec)) {
+                if (ec) break;
+                continue;
             }
+            const auto logicalName = DecodeFsName(dirName);
+            if (!prefixView.empty() && logicalName.rfind(prefixView, 0) != 0) continue;
+            ContainerDiskSnapshot snap;
+            const HRESULT hr = BuildContainerSnapshot(it->path(), logicalName, snap);
+            if (FAILED(hr)) return static_cast<std::uint64_t>(hr);
+            items.push_back(std::move(snap));
         }
+        if (ec) return static_cast<std::uint64_t>(HRESULT_FROM_WIN32(ec.value()));
     }
     std::sort(items.begin(), items.end(),
               [](const ContainerDiskSnapshot& a, const ContainerDiskSnapshot& b) {
@@ -335,20 +264,20 @@ std::uint64_t WINAPI GameSaveCreateContainer(StubObject*, void* provider, const 
     if (state.providers.count(provider) == 0) {
         return static_cast<std::uint64_t>(E_INVALIDARG);
     }
-    const std::filesystem::path& rootDir =
-        static_cast<GameSaveProviderHandleObj*>(provider)->rootDir;
-    const std::filesystem::path containerDir = rootDir / EncodeFsName(name);
+    const auto& rootDir = state.providers.at(provider)->rootDir;
+    GameSaveDiskLock diskLock(rootDir);
+    if (FAILED(diskLock.Status())) return static_cast<std::uint64_t>(diskLock.Status());
+    const auto containerDir = rootDir / EncodeFsName(name);
     std::error_code ec;
     std::filesystem::create_directories(containerDir, ec);
-    if (!std::filesystem::is_directory(containerDir, ec)) {
-        return static_cast<std::uint64_t>(E_FAIL);
-    }
-    auto* obj = new GameSaveContainerHandleObj();
+    if (ec) return static_cast<std::uint64_t>(HRESULT_FROM_WIN32(ec.value()));
+    auto obj = std::make_shared<GameSaveContainerHandleObj>();
     obj->rootDir = rootDir;
     obj->containerDir = containerDir;
     obj->containerName = name;
-    state.containers.insert(obj);
-    *outContainer = obj;
+    const auto handle = state.AllocateHandle();
+    state.containers.emplace(handle, std::move(obj));
+    *outContainer = handle;
     if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 8) {

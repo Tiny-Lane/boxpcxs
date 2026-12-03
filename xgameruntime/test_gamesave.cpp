@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -70,6 +72,14 @@ void WINAPI SignalEventCallback(XAsyncBlock* async)
     SetEvent(ev);
 }
 
+std::filesystem::path ActiveContainerDir(const std::filesystem::path& logicalDir)
+{
+    std::ifstream manifest(logicalDir / L"__gs_current", std::ios::binary);
+    const std::string generation((std::istreambuf_iterator<char>(manifest)),
+                                  std::istreambuf_iterator<char>());
+    return generation.empty() ? logicalDir : logicalDir / generation;
+}
+
 bool WaitAsync(XAsyncBlock& async, HANDLE ev)
 {
     const DWORD w = WaitForSingleObject(ev, 5000);
@@ -98,7 +108,11 @@ int main()
     std::error_code ec;
     std::filesystem::remove_all(testDir, ec);
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_DIR", testDir.c_str()));
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_IMPORT_LEGACY", nullptr));
     SetEnvironmentVariableW(L"PC_COMPAT_XGR_QUIET", L"1");
+    constexpr char scid[] = "00000000-0000-0000-0000-000000000001";
+    const auto providerRoot = testDir / L"__gs_namespaces" /
+        std::to_wstring(0x000901F012345678ULL) / scid;
 
     HMODULE mod = LoadLibraryW(L"xgameruntime.dll");
     CHECK(mod != nullptr);
@@ -184,7 +198,7 @@ int main()
         XAsyncBlock ab{};
         ab.context = ev;
         ab.callback = &SignalEventCallback;
-        CHECK(Slot<FnInitAsync>(gs, 0x20)(gs, nullptr, "00000000-0000-0000-0000-000000000001", 0,
+        CHECK(Slot<FnInitAsync>(gs, 0x20)(gs, nullptr, scid, 0,
                                           &ab) == S_OK);
         CHECK(WaitAsync(ab, ev));
         CHECK(Slot<FnInitResult>(gs, 0x28)(gs, &ab, &provider) == S_OK);
@@ -271,14 +285,16 @@ int main()
     provider = nullptr;
 
     // Verify physical files on disk
-    CHECK(std::filesystem::is_directory(testDir / L"Player"));
-    CHECK(std::filesystem::is_regular_file(testDir / L"Player" / L"eula"));
-    CHECK(std::filesystem::is_regular_file(testDir / L"Player" / L"settings.bin"));
-    CHECK(!std::filesystem::exists(testDir / L"Player" / L"temp_blob"));
-    CHECK(std::filesystem::is_directory(testDir / L"PlayerCrossSlot"));
+    CHECK(std::filesystem::is_directory(providerRoot / L"Player"));
+    const auto activePlayer = ActiveContainerDir(providerRoot / L"Player");
+    CHECK(activePlayer != providerRoot / L"Player");
+    CHECK(std::filesystem::is_regular_file(activePlayer / L"eula"));
+    CHECK(std::filesystem::is_regular_file(activePlayer / L"settings.bin"));
+    CHECK(!std::filesystem::exists(activePlayer / L"temp_blob"));
+    CHECK(std::filesystem::is_directory(providerRoot / L"PlayerCrossSlot"));
 
     // 5. Re-open provider ("launch 2") using gs2
-    CHECK(Slot<FnInitSync>(gs2, 0x18)(gs2, nullptr, nullptr, 0, &provider) == S_OK);
+    CHECK(Slot<FnInitSync>(gs2, 0x18)(gs2, nullptr, scid, 0, &provider) == S_OK);
     CHECK(provider != nullptr);
 
     // Quota should reflect written bytes
@@ -484,10 +500,10 @@ int main()
         CHECK(Slot<FnDeleteAsync>(gs2, 0x58)(gs2, provider, "PlayerCrossSlot", &ab) == S_OK);
         CHECK(WaitAsync(ab, ev));
         CHECK(Slot<FnDeleteResult>(gs2, 0x60)(gs2, &ab) == S_OK);
-        CHECK(!std::filesystem::exists(testDir / L"PlayerCrossSlot"));
+        CHECK(!std::filesystem::exists(providerRoot / L"PlayerCrossSlot"));
 
         CHECK(Slot<FnDeleteSync>(gs2, 0x50)(gs2, provider, "Player") == S_OK);
-        CHECK(!std::filesystem::exists(testDir / L"Player"));
+        CHECK(!std::filesystem::exists(providerRoot / L"Player"));
 
         int called = 0;
         auto cb = +[](const XGameSaveContainerInfo*, void* ctx) -> bool {
@@ -501,8 +517,7 @@ int main()
 
     CHECK(Slot<FnCloseProvider>(gs2, 0x30)(gs2, provider) == S_OK);
 
-    // 7. Verify default sibling pc_compat_gamesave fallback when PC_COMPAT_GAMESAVE_DIR is unset
-    // 8. Reproduce exact game reload sequence: XAsyncGetStatus + XAsyncGetResultSize -> ReadBlobDataResult
+    // 7. Reproduce exact game reload sequence: XAsyncGetStatus + XAsyncGetResultSize -> ReadBlobDataResult
     {
         CHECK(SetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_DIR", testDir.c_str()));
         void* relProv1 = nullptr;
@@ -620,20 +635,15 @@ int main()
         CHECK(Slot<FnCloseProvider>(gs2, 0x30)(gs2, relProv2) == S_OK);
     }
 
+    // Keep all regression writes inside the unique temporary save sandbox.
+    // A null SCID still has an explicit offline namespace.
     {
-        CHECK(SetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_DIR", nullptr));
         void* defProv = nullptr;
         CHECK(Slot<FnInitSync>(gs2, 0x18)(gs2, nullptr, nullptr, 0, &defProv) == S_OK);
         CHECK(defProv != nullptr);
-        const std::string probeName = "__test_probe_" + std::to_string(GetCurrentProcessId());
-        void* defCont = nullptr;
-        CHECK(Slot<FnCreateContainer>(gs2, 0x80)(gs2, defProv, probeName.c_str(), &defCont) ==
-              S_OK);
-        const std::filesystem::path expectedSibling =
-            std::filesystem::path(tmpBase) / L"pc_compat_gamesave";
-        CHECK(std::filesystem::is_directory(expectedSibling));
-        CHECK(Slot<FnCloseContainer>(gs2, 0x88)(gs2, defCont) == S_OK);
-        CHECK(Slot<FnDeleteSync>(gs2, 0x50)(gs2, defProv, probeName.c_str()) == S_OK);
+        std::int64_t remaining = 0;
+        CHECK(Slot<FnQuotaSync>(gs2, 0x38)(gs2, defProv, &remaining) == S_OK);
+        CHECK(remaining == initialQuota);
         CHECK(Slot<FnCloseProvider>(gs2, 0x30)(gs2, defProv) == S_OK);
     }
 
