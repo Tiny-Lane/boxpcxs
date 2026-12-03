@@ -186,6 +186,8 @@ uint32_t WINAPI XApuGetResultCount(
     XAPU_HANDLE session,
     uint32_t*   totalResultCount);
 
+HRESULT WINAPI XApuGetUtilization(uint32_t processType, uint32_t channelCount, XAPU_UTILIZATION* utilization);
+
 HRESULT WINAPI XApuDequeueResult(
     XAPU_HANDLE  session,
     XAPU_RESULT* outResult);

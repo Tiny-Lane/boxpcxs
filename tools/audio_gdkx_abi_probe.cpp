@@ -49,7 +49,9 @@ int wmain(int argc, wchar_t** argv) {
     auto deactivateDsp = load<decltype(&XDspDeactivate)>(chad, "XDspDeactivate", 3);
     auto disconnectDsp = load<decltype(&XDspDisconnect)>(chad, "XDspDisconnect", 4);
     auto submitDsp = load<decltype(&XDspSubmitCommand)>(chad, "XDspSubmitCommand", 5);
-    CHECK(connectDsp && activateDsp && deactivateDsp && disconnectDsp && submitDsp);
+    auto connectDefault = load<decltype(&XDspConnect)>(chad, "XDspConnect", 6);
+    auto submitEnvelope = load<decltype(&XDspSubmitCommandWithEnvelope)>(chad, "XDspSubmitCommandWithEnvelope", 7);
+    CHECK(connectDsp && activateDsp && deactivateDsp && disconnectDsp && submitDsp && connectDefault && submitEnvelope);
     alignas(16) static float mem[16384]{};
     XDspClientHandle client{};
     CHECK(connectDsp(mem, sizeof(mem), 1u, 2u, 1u, &client) == S_OK);
@@ -72,6 +74,11 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(disconnectDsp(client) == XDSP_E_NOT_ALL_HANDLES_DEACTIVATED);
     CHECK(deactivateDsp(stream) == S_OK);
     CHECK(disconnectDsp(client) == S_OK);
+    CHECK(connectDefault(mem, sizeof(mem), 1u, &client) == S_OK);
+    CHECK(activateDsp(client, &config, &status, &stream) == S_OK);
+    command.outputBlockBuffer = mem + 1024;
+    CHECK(submitEnvelope(stream, &command, nullptr, &sequence) == S_OK);
+    CHECK(deactivateDsp(stream) == S_OK && disconnectDsp(client) == S_OK);
     FreeLibrary(chad);
     std::puts("PASS: GDKX XDSP layouts, named/ordinal exports and typed calls");
 
@@ -82,7 +89,11 @@ int wmain(int argc, wchar_t** argv) {
     auto disconnectApu = load<decltype(&XApuDisconnect)>(xapu, "XApuDisconnect", 3);
     auto enqueue = load<decltype(&XApuEnqueueCommand)>(xapu, "XApuEnqueueCommand", 4);
     auto count = load<decltype(&XApuGetResultCount)>(xapu, "XApuGetResultCount", 5);
-    CHECK(connectApu && dequeue && disconnectApu && enqueue && count);
+    auto utilization = load<decltype(&XApuGetUtilization)>(xapu, "XApuGetUtilization", 6);
+    CHECK(connectApu && dequeue && disconnectApu && enqueue && count && utilization);
+    XApuUtilization usage{};
+    CHECK(utilization(static_cast<XApuProcessType>(1), 2u, &usage) == S_OK);
+    CHECK(usage.availableStreamCount == usage.maximumStreamCount && usage.maximumStreamCount > 0u);
     XApuConnectInputParameters input{};
     input.processType = static_cast<XApuProcessType>(1);
     input.maxStreamCount = 2;

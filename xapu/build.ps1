@@ -81,7 +81,7 @@ $actual = @(Get-Content -LiteralPath (Join-Path $buildDir 'xapu_exports.txt') | 
         $Matches[2]
     }
 })
-if ($expected.Count -ne 5 -or $actual.Count -ne 5 -or
+if ($expected.Count -ne 6 -or $actual.Count -ne 6 -or
     (Compare-Object -ReferenceObject $expected -DifferenceObject $actual -CaseSensitive)) {
     throw 'Unexpected xapu.dll exports.'
 }

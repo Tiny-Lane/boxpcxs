@@ -1220,6 +1220,38 @@ int main() {
     testGdkxEventAndCounters(connect, disconnect, enqueue, count, dequeue);
     testOpus(connect, disconnect, enqueue, count, dequeue);
     testConverters(connect, disconnect, enqueue, dequeue);
+    {
+        auto utilization = load<decltype(&XApuGetUtilization)>(dll, "XApuGetUtilization");
+        CHECK(GetProcAddress(dll, MAKEINTRESOURCEA(6)) == GetProcAddress(dll, "XApuGetUtilization"));
+        XAPU_UTILIZATION u{};
+        CHECK(utilization(0u, 1u, &u) == E_INVALIDARG);
+        CHECK(utilization(1u, 3u, &u) == E_INVALIDARG);
+        CHECK(utilization(1u, 2u, &u) == S_OK && u.availableStreamCount == u.maximumStreamCount);
+        XAPU_HANDLE a{}, b{};
+        XAPU_SHARED_MEMORY sa{}, sb{};
+        XAPU_CONNECT_CONFIG capacityCfg{1u, 500u, 1u, 0x10000u, 0u, 0u};
+        CHECK(connect(&capacityCfg, &sa, &a) == S_OK && connect(&capacityCfg, &sb, &b) == S_OK);
+        XAPU_ACTIVATE_COMMAND open{};
+        open.id.opcode = XAPU_CMD_OPEN_STREAM;
+        open.channelCount = 2u;
+        XAPU_RESULT result{};
+        for (uint32_t v = 0; v < XAPU_MAX_STREAM_COUNT; ++v) {
+            open.id.voiceIndex = v;
+            CHECK(enqueue(a, &open, nullptr) == S_OK);
+            CHECK(WaitDequeue(dequeue, a, &result) == S_OK && result.errorCode == S_OK);
+        }
+        CHECK(utilization(1u, 1u, &u) == S_OK && u.availableStreamCount == 0u);
+        open.id.voiceIndex = 0;
+        CHECK(enqueue(b, &open, nullptr) == S_OK);
+        CHECK(WaitDequeue(dequeue, b, &result) == S_OK && result.errorCode == XAPU_E_NO_DEVICE_RESOURCES);
+        CHECK(disconnect(a) == S_OK);
+        CHECK(enqueue(b, &open, nullptr) == S_OK);
+        CHECK(WaitDequeue(dequeue, b, &result) == S_OK && result.errorCode == S_OK);
+        CHECK(utilization(1u, 2u, &u) == S_OK && u.availableStreamCount + 1u == u.maximumStreamCount);
+        CHECK(disconnect(b) == S_OK);
+        CHECK(utilization(1u, 2u, &u) == S_OK && u.availableStreamCount == u.maximumStreamCount);
+        std::puts("PASS: utilization, global software capacity, saturation and reclamation");
+    }
     testDefaultOnAndDisableToggle(connect, disconnect, enqueue, count, dequeue);
     testMultiRateFrameSizesAndStreamParam(connect, disconnect, enqueue, count, dequeue);
     testStreamParamPreSkipAndMmcssNoDemote(path.parent_path(), connect, disconnect, enqueue, dequeue);
