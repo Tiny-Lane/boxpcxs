@@ -87,7 +87,7 @@ QueryApiFn GetRealQueryApi() noexcept;
 // Shared typed operation contract (Agent01/02): native Begin owns a unique
 // context, identity must match the Result call. Work is invoked only after
 // Begin succeeds. Cleanup destroys unclaimed payload/handles; GetResult
-// transfers ownership only on successful packing. No secondary block cache.
+// transfers ownership only on successful packing. No secondary payload cache.
 struct LocalAsyncOperation
 {
     virtual ~LocalAsyncOperation() = default;
