@@ -349,7 +349,10 @@ struct ScarlettTranslatedPageDirectory::Impl {
         D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON;
         ID3D12GraphicsCommandList* lastStateCmdList = nullptr;
         uint64_t lastStateFrame = UINT64_MAX;
-        uint64_t accountedL1Bytes = 0ull;
+        // Capacity is retained for a dormant arena index; GPU/CPU storage is not.
+        uint64_t capacityBytes = 0ull;
+        uint32_t usedGpuSlots = 0u; // mapped pages plus out-of-lock reservations
+        uint64_t idleSinceFrame = UINT64_MAX;
     };
 
     struct FreeArenaSlot {
@@ -550,6 +553,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         RecordingReferences* refs = nullptr);
     bool ReclaimArenaPageLocked(uint64_t pageIndex) noexcept;
     void SweepArenaPages(std::unique_lock<std::mutex>& lock) noexcept;
+    void TrimEmptyArenasLocked(uint64_t frame) noexcept;
     uint32_t TryEvictColdArenaPagesLocked(uint32_t targetCount) noexcept;
     void MarkArenaPageDirtyLocked(uint64_t page, HeldArenaPage& held) noexcept;
     using SampleScratchPool =
@@ -700,7 +704,6 @@ struct ScarlettTranslatedPageDirectory::Impl {
     // FIFO order follows the epoch chain. Reserve the maximum slot count at
     // initialization so final VA removal cannot fail from a new allocation.
     std::vector<uint32_t> pendingNativeDescriptorSlots;
-    size_t pendingNativeDescriptorHead = 0u;
     std::vector<Arena> arenas;
     std::vector<FreeArenaSlot> freeArenaSlots;
     std::vector<FreeArenaSlot> freeMirrorSlots;

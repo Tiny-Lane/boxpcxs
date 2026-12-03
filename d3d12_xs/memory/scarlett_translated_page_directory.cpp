@@ -877,7 +877,6 @@ try
     if (!nativeEpoch) return E_OUTOFMEMORY;
     m.pendingNativeDescriptorSlots.reserve(config.maxCopies);
     m.nativeSubmissionEpoch = std::move(nativeEpoch);
-    m.pendingNativeDescriptorHead = 0u;
 
     m.shuttingDown = false;
     m.inFlightUnlockedOps = 0u;
@@ -972,7 +971,6 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.copies.clear();
     m.nativeSubmissionEpoch.Reset();
     m.pendingNativeDescriptorSlots.clear();
-    m.pendingNativeDescriptorHead = 0u;
     m.refusedPages.clear();
 
     const auto budget = ScarlettVramBudget::GetPrimaryInstance();
@@ -981,12 +979,7 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
             ::VirtualFree(arena.cpuMirror, 0u, MEM_RELEASE);
             arena.cpuMirror = nullptr;
         }
-        if (arena.accountedL1Bytes > 0ull) {
-            if (budget) {
-                budget->RecordInternalL1Free(arena.accountedL1Bytes);
-            }
-            arena.accountedL1Bytes = 0ull;
-        }
+        // Native allocation accounting follows the resource's lifetime tag.
         arena.gpuBuffer.Reset();
     }
     m.arenas.clear();
@@ -1316,8 +1309,9 @@ bool ScarlettTranslatedPageDirectory::Impl::InvalidateTitleBufferCopyLocked(ID3D
 
 void ScarlettTranslatedPageDirectory::Impl::ReapNativeDescriptorRetirementsLocked() noexcept
 {
-    while (pendingNativeDescriptorHead < pendingNativeDescriptorSlots.size()) {
-        const uint32_t index = pendingNativeDescriptorSlots[pendingNativeDescriptorHead];
+    size_t completed = 0u;
+    while (completed < pendingNativeDescriptorSlots.size()) {
+        const uint32_t index = pendingNativeDescriptorSlots[completed];
         auto& entry = copies[index - 1u];
         if (!entry.retiredDescriptorMarker.expired()) break;
         // No earlier submitted batch can still reach this slot. Indices are
@@ -1326,11 +1320,13 @@ void ScarlettTranslatedPageDirectory::Impl::ReapNativeDescriptorRetirementsLocke
             if (index <= kv.second.publishedCopyCount) WriteNullRawUavLocked(kv.second, index);
         }
         entry.retiredDescriptorMarker.reset();
-        ++pendingNativeDescriptorHead;
+        ++completed;
     }
-    if (pendingNativeDescriptorHead == pendingNativeDescriptorSlots.size()) {
-        pendingNativeDescriptorSlots.clear();
-        pendingNativeDescriptorHead = 0u;
+    // Arena indices can be reused after retirement. Compact completed entries
+    // so the pre-reserved vector remains bounded by the number of copy slots.
+    if (completed != 0u) {
+        pendingNativeDescriptorSlots.erase(pendingNativeDescriptorSlots.begin(),
+            pendingNativeDescriptorSlots.begin() + completed);
     }
 }
 
@@ -1459,10 +1455,15 @@ ScarlettTranslatedPageDirectory::Stats ScarlettTranslatedPageDirectory::Snapshot
     s.copyCount = static_cast<uint32_t>(m.copies.size());
     s.activeCopyCount = m.activeCopyCount;
     s.titleBufferCopyCount = m.titleBufferCopyCount;
-    s.arenaCount = static_cast<uint32_t>(m.arenas.size());
     s.populatedPageCount = m.populatedPageCount;
     s.arenaPageCount = static_cast<uint32_t>(m.heldArenaPages.size());
     for (const auto& arena : m.arenas) {
+        if (arena.gpuBuffer) {
+            ++s.arenaCount;
+            s.arenaGpuBytes += arena.capacityBytes;
+        } else if (!m.copies[arena.copyIndex - 1u].retiredDescriptorMarker.expired()) {
+            s.arenaRetiredGpuBytes += arena.capacityBytes;
+        }
         s.arenaMirrorReservedBytes += arena.mirrorReservedBytes;
         s.arenaMirrorCommittedBytes += arena.mirrorCommittedBytes;
     }

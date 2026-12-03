@@ -1,5 +1,6 @@
 #include "scarlett_page_directory_internal.h"
 #include "../scarlett_vram_budget.h"
+#include "scarlett_backing_budget.h"
 
 namespace pc_compat {
 
@@ -257,14 +258,25 @@ bool ScarlettTranslatedPageDirectory::Impl::EnsureArenaSlotAvailable(
         if (!initialized || !device) return false;
         if (!freeArenaSlots.empty()) return true;
     }
+    ReapNativeDescriptorRetirementsLocked();
+    uint32_t reuseIndex = UINT32_MAX;
+    for (uint32_t i = 0; i < arenas.size(); ++i) {
+        const auto& candidate = arenas[i];
+        if (!candidate.gpuBuffer &&
+            copies[candidate.copyIndex - 1u].retiredDescriptorMarker.expired()) {
+            reuseIndex = i;
+            break;
+        }
+    }
     const uint32_t pagesPerArena = static_cast<uint32_t>(config.arenaBytes / kPageBytes);
     const uint32_t reservedCapacity =
         static_cast<uint32_t>(arenas.size() + pendingArenaAllocations) * pagesPerArena;
-    if (pagesPerArena > 0u &&
-        reservedCapacity < config.maxArenaPages &&
-        (copies.size() + pendingArenaAllocations) < config.maxCopies) {
-        const uint32_t allowedPages = (std::min)(
-            pagesPerArena, config.maxArenaPages - reservedCapacity);
+    const bool canAppend = reservedCapacity < config.maxArenaPages &&
+        (copies.size() + pendingArenaAllocations) < config.maxCopies;
+    if (pagesPerArena > 0u && (reuseIndex != UINT32_MAX || canAppend)) {
+        const uint32_t allowedPages = reuseIndex != UINT32_MAX
+            ? static_cast<uint32_t>(arenas[reuseIndex].capacityBytes / kPageBytes)
+            : (std::min)(pagesPerArena, config.maxArenaPages - reservedCapacity);
         const uint64_t arenaBytes = uint64_t{allowedPages} * kPageBytes;
         Microsoft::WRL::ComPtr<ID3D12Device> localDevice = device;
         ++pendingArenaAllocations;
@@ -295,10 +307,14 @@ bool ScarlettTranslatedPageDirectory::Impl::EnsureArenaSlotAvailable(
                         D3D12_RESOURCE_STATE_COMMON, nullptr,
                         IID_PPV_ARGS(gpuBuf.GetAddressOf()))) && gpuBuf) {
                     (void)gpuBuf->SetName(L"ScarlettSlotMemory_ArenaGpu");
-                    cpuMem = ::VirtualAlloc(
-                        nullptr, static_cast<SIZE_T>(arenaBytes),
-                        MEM_RESERVE, PAGE_READWRITE);
-                    allocOk = (cpuMem != nullptr);
+                    const auto budget = ScarlettVramBudget::GetPrimaryInstance();
+                    if (!budget || SUCCEEDED(ScarlettBackingBudgetTag::AttachInternalL1(
+                            gpuBuf.Get(), budget, arenaBytes))) {
+                        cpuMem = ::VirtualAlloc(
+                            nullptr, static_cast<SIZE_T>(arenaBytes),
+                            MEM_RESERVE, PAGE_READWRITE);
+                        allocOk = (cpuMem != nullptr);
+                    }
                 }
             }
         }
@@ -306,7 +322,8 @@ bool ScarlettTranslatedPageDirectory::Impl::EnsureArenaSlotAvailable(
         // Publication below is protected by the same mutex as the wait predicate.
         arenaGrowthCv.notify_all();
 
-        if (!allocOk || !initialized || shuttingDown || copies.size() >= config.maxCopies) {
+        if (!allocOk || !initialized || shuttingDown ||
+            (reuseIndex == UINT32_MAX && copies.size() >= config.maxCopies)) {
             if (cpuMem) {
                 ::VirtualFree(cpuMem, 0u, MEM_RELEASE);
             }
@@ -315,9 +332,14 @@ bool ScarlettTranslatedPageDirectory::Impl::EnsureArenaSlotAvailable(
             }
         } else {
             const uint32_t currentArenaCapacity = static_cast<uint32_t>(arenas.size()) * pagesPerArena;
-            const size_t totalSlots = size_t{currentArenaCapacity} + allowedPages;
+            const size_t totalSlots = size_t{currentArenaCapacity} +
+                (reuseIndex != UINT32_MAX ? 0u : allowedPages);
             std::vector<MirrorPage> mirrorPages;
+            Microsoft::WRL::ComPtr<NativeCopySubmissionEpoch> successor;
             try {
+                successor = Microsoft::WRL::Make<NativeCopySubmissionEpoch>(
+                    std::make_shared<const uint8_t>(uint8_t{0}));
+                if (!successor) throw std::bad_alloc();
                 mirrorPages.resize(allowedPages);
                 freeMirrorSlots.reserve(totalSlots);
                 freeArenaSlots.reserve(totalSlots);
@@ -330,16 +352,29 @@ bool ScarlettTranslatedPageDirectory::Impl::EnsureArenaSlotAvailable(
                 return !freeArenaSlots.empty();
             }
 
-            const uint32_t arenaIdx = static_cast<uint32_t>(arenas.size());
+            const bool reuse = reuseIndex != UINT32_MAX;
+            const uint32_t arenaIdx = reuse ? reuseIndex : static_cast<uint32_t>(arenas.size());
+            const uint32_t copyIndex = reuse ? arenas[arenaIdx].copyIndex :
+                static_cast<uint32_t>(copies.size() + 1u);
             CopyEntry copy{};
             copy.resource = gpuBuf;
+            copy.retirementSuccessor = std::move(successor);
             copy.byteSize = arenaBytes;
             copy.kind = CopyKind::Arena;
             copy.openForAddressWrites = true;
             copy.arenaIndex = arenaIdx;
-            copies.push_back(std::move(copy));
-            const uint32_t copyIndex = static_cast<uint32_t>(copies.size());
-            copyCountAtomic.store(copyIndex, std::memory_order_release);
+            if (reuse) {
+                copies[copyIndex - 1u] = std::move(copy);
+                // The previous generation is no longer reachable by submitted work.
+                // Publish the replacement descriptor before any new directory entry.
+                for (auto& kv : heaps) {
+                    if (copyIndex <= kv.second.publishedCopyCount)
+                        WriteCopyRawUavLocked(kv.second, copyIndex, copies[copyIndex - 1u]);
+                }
+            } else {
+                copies.push_back(std::move(copy));
+                copyCountAtomic.store(copyIndex, std::memory_order_release);
+            }
             ++activeCopyCount;
 
             Arena arena{};
@@ -347,13 +382,11 @@ bool ScarlettTranslatedPageDirectory::Impl::EnsureArenaSlotAvailable(
             arena.cpuMirror = static_cast<uint8_t*>(cpuMem);
             arena.mirrorPages = std::move(mirrorPages);
             arena.mirrorReservedBytes = arenaBytes;
+            arena.capacityBytes = arenaBytes;
             arena.copyIndex = copyIndex;
             arena.currentState = D3D12_RESOURCE_STATE_COMMON;
-            if (auto budget = ScarlettVramBudget::GetPrimaryInstance(); budget && arenaBytes > 0ull) {
-                budget->RecordInternalL1Alloc(arenaBytes);
-                arena.accountedL1Bytes = arenaBytes;
-            }
-            arenas.push_back(std::move(arena));
+            if (reuse) arenas[arenaIdx] = std::move(arena);
+            else arenas.push_back(std::move(arena));
 
             for (uint32_t i = allowedPages; i > 0u; --i) {
                 const uint32_t slotIdx = i - 1u;
@@ -439,6 +472,9 @@ bool ScarlettTranslatedPageDirectory::Impl::ReclaimArenaPageLocked(uint64_t page
     heldArenaPages.erase(it);
     ClearDirectoryEntryLocked(pageIndex);
     freeArenaSlots.push_back(FreeArenaSlot{arenaIndex, offsetInArena});
+    auto& arena = arenas[arenaIndex];
+    --arena.usedGpuSlots;
+    if (arena.usedGpuSlots == 0u) arena.idleSinceFrame = UINT64_MAX;
     nextEvictionDrainMs = 0ull;
     if (wasFaultMapped && faultPagesMappedTotal > 0u) {
         --faultPagesMappedTotal;
@@ -451,6 +487,59 @@ bool ScarlettTranslatedPageDirectory::Impl::ReclaimArenaPageLocked(uint64_t page
         }
     }
     return true;
+}
+
+void ScarlettTranslatedPageDirectory::Impl::TrimEmptyArenasLocked(uint64_t frame) noexcept
+{
+    if (!initialized || shuttingDown || pendingArenaAllocations != 0u) return;
+    ReapNativeDescriptorRetirementsLocked();
+    // usedGpuSlots includes out-of-lock reservations. A shared CPU mirror
+    // may still be owned by a page in another arena.
+    bool keptWarm = false;
+    for (uint32_t i = 0; i < arenas.size(); ++i) {
+        auto& arena = arenas[i];
+        if (!arena.gpuBuffer || arena.usedGpuSlots || arena.mirrorCommittedBytes) {
+            arena.idleSinceFrame = UINT64_MAX;
+            continue;
+        }
+        const auto belongs = [i](const FreeArenaSlot& s) { return s.arenaIndex == i; };
+        if (!keptWarm) {
+            keptWarm = true;
+            arena.idleSinceFrame = UINT64_MAX;
+            continue;
+        }
+        constexpr uint64_t kIdleFrames = 60u;
+        if (arena.idleSinceFrame == UINT64_MAX || frame < arena.idleSinceFrame) {
+            arena.idleSinceFrame = frame;
+            continue;
+        }
+        if (frame - arena.idleSinceFrame < kIdleFrames) continue;
+        auto& entry = copies[arena.copyIndex - 1u];
+        if (!entry.retirementSuccessor || !nativeSubmissionEpoch) continue;
+        // Free CPU reservation only when all mirror owners (including other
+        // arenas' VAs) are gone. Keep GPU resource and descriptor alive through
+        // the exact same submission epoch chain as native title buffers.
+        if (!::VirtualFree(arena.cpuMirror, 0u, MEM_RELEASE)) continue;
+        arena.cpuMirror = nullptr;
+        arena.mirrorReservedBytes = 0u;
+        std::vector<MirrorPage>().swap(arena.mirrorPages);
+        std::erase_if(freeArenaSlots, belongs);
+        std::erase_if(freeMirrorSlots, belongs);
+        auto oldEpoch = std::move(nativeSubmissionEpoch);
+        auto nextEpoch = std::move(entry.retirementSuccessor);
+        oldEpoch->retiredResource = std::move(entry.resource);
+        oldEpoch->next = nextEpoch;
+        entry.retiredDescriptorMarker = oldEpoch->marker;
+        nativeSubmissionEpoch = std::move(nextEpoch);
+        arena.gpuBuffer.Reset();
+        entry.kind = CopyKind::Invalidated;
+        entry.byteSize = 0u;
+        entry.openForAddressWrites = false;
+        --activeCopyCount;
+        pendingNativeDescriptorSlots.push_back(arena.copyIndex);
+        oldEpoch.Reset();
+        ReapNativeDescriptorRetirementsLocked();
+    }
 }
 
 void ScarlettTranslatedPageDirectory::Impl::SweepArenaPages(
@@ -506,6 +595,7 @@ void ScarlettTranslatedPageDirectory::Impl::SweepArenaPages(
             (void)ReclaimArenaPageLocked(page);
         }
     }
+    TrimEmptyArenasLocked(currentFrame);
 }
 
 uint32_t ScarlettTranslatedPageDirectory::Impl::TryEvictColdArenaPagesLocked(
@@ -647,7 +737,10 @@ bool ScarlettTranslatedPageDirectory::Impl::MapPageWithLock(
     // validated capture from its commit. Return the slot on every early exit.
     const FreeArenaSlot slot = freeArenaSlots.back();
     freeArenaSlots.pop_back();
+    ++arenas[slot.arenaIndex].usedGpuSlots;
+    arenas[slot.arenaIndex].idleSinceFrame = UINT64_MAX;
     const auto returnSlot = [this](const FreeArenaSlot* reserved) noexcept {
+        --arenas[reserved->arenaIndex].usedGpuSlots;
         freeArenaSlots.push_back(*reserved);
     };
     std::unique_ptr<const FreeArenaSlot, decltype(returnSlot)> reservation(&slot, returnSlot);
@@ -2430,6 +2523,13 @@ try
 }
 catch (...) {
     return false;
+}
+
+void ScarlettTranslatedPageDirectory::TrimEmptyArenas(uint64_t frame) noexcept
+{
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->TrimEmptyArenasLocked(frame);
 }
 
 uint32_t ScarlettTranslatedPageDirectory::RefreshArenaPages(

@@ -757,7 +757,7 @@ private:
                     "[pc_compat][slot_memory_telemetry] init=%u ready=%u cpuFault=%u synced=%u "
                     "copies=%u active=%u titleBufs=%u arenas=%u pages=%u arenaPages=%u heaps=%u "
                     "faultsDrained=%llu faultPages=%llu dirSyncs=%llu dirChunks=%llu "
-                    "arenaUploads=%llu dwordsMerged=%llu openedWr=%llu unreg=%llu bvhReady=%u pendingFaults=%u residentFaultArena=%u faultRefresh=%llu faultRetry=%llu arenaRead4k=%llu arenaSkip4k=%llu arenaReadFail=%llu retrySuppressed=%llu submitRefresh=%llu submitRefreshFail=%llu arenaMirrorReservedBytes=%llu arenaMirrorCommittedBytes=%llu\n",
+                    "arenaUploads=%llu dwordsMerged=%llu openedWr=%llu unreg=%llu bvhReady=%u pendingFaults=%u residentFaultArena=%u faultRefresh=%llu faultRetry=%llu arenaRead4k=%llu arenaSkip4k=%llu arenaReadFail=%llu retrySuppressed=%llu submitRefresh=%llu submitRefreshFail=%llu arenaMirrorReservedBytes=%llu arenaMirrorCommittedBytes=%llu arenaGpuBytes=%llu arenaRetiredGpuBytes=%llu\n",
                     sm.initialized ? 1u : 0u,
                     sm.runtimeWiringReady ? 1u : 0u,
                     sm.faultBufferCpuMapped ? 1u : 0u,
@@ -789,7 +789,9 @@ private:
                     static_cast<unsigned long long>(sm.arenaSubmitRefreshPages),
                     static_cast<unsigned long long>(sm.arenaSubmitRefreshFailures),
                     static_cast<unsigned long long>(sm.arenaMirrorReservedBytes),
-                    static_cast<unsigned long long>(sm.arenaMirrorCommittedBytes)));
+                    static_cast<unsigned long long>(sm.arenaMirrorCommittedBytes),
+                    static_cast<unsigned long long>(sm.arenaGpuBytes),
+                    static_cast<unsigned long long>(sm.arenaRetiredGpuBytes)));
                 appendFmt(std::snprintf(
                     line, sizeof(line),
                     "[pc_compat][arena_refresh_telemetry] initialSnapshots=%llu initialRead4k=%llu existingRead4k=%llu readCalls=%llu submitInitial=%llu submitExisting=%llu "

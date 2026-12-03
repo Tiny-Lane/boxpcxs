@@ -234,6 +234,8 @@ public:
         uint32_t arenaCount = 0u;
         uint32_t populatedPageCount = 0u;
         uint32_t arenaPageCount = 0u;
+        uint64_t arenaGpuBytes = 0ull; // active native resource capacity
+        uint64_t arenaRetiredGpuBytes = 0ull; // pending submission-epoch retirement
         // CPU mirror only, excluding GPU resource and driver allocations.
         uint64_t arenaMirrorReservedBytes = 0ull;
         uint64_t arenaMirrorCommittedBytes = 0ull;
@@ -354,6 +356,8 @@ public:
     [[nodiscard]] bool IsWritableTitleBufferRange(uint64_t titleAddress, uint64_t byteLength,
         ID3D12Resource* nativeBuffer, uint64_t nativeOffset) const noexcept;
     bool UnmapArenaPage(uint64_t pageIndex) noexcept;
+    // Release long-idle completely empty arenas, retaining one warm slab.
+    void TrimEmptyArenas(uint64_t frame) noexcept;
 
     uint32_t RefreshArenaPages(
         uint64_t firstPage,

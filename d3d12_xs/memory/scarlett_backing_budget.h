@@ -21,6 +21,15 @@ public:
         return AttachImpl(backing, budget, bytes, isL1, nullptr, {}, nullptr);
     }
 
+    // Internal GPU buffers use the same lifetime tag but a separate budget bucket.
+    static HRESULT AttachInternalL1(ID3D12Object* backing,
+                                    const std::shared_ptr<ScarlettVramBudget>& budget,
+                                    UINT64 bytes) noexcept
+    {
+        if (!budget || !bytes) return E_INVALIDARG;
+        return AttachImpl(backing, budget, bytes, true, nullptr, {}, nullptr, true);
+    }
+
     // Placed and imported resources may carry a native retirement callback
     // without a separate allocation charge (their heap owns that charge).
     static HRESULT AttachResource(ID3D12Resource* resource,
@@ -60,7 +69,7 @@ private:
                               UINT64 bytes, bool isL1,
                               ID3D12Resource* resource,
                               std::shared_ptr<void> retireOwner,
-                              RetireResourceFn retireFn) noexcept
+                              RetireResourceFn retireFn, bool internal = false) noexcept
     {
         if (!backing) return E_INVALIDARG;
         // This lock covers allocation/wrapping only, never GPU command recording.
@@ -77,7 +86,7 @@ private:
             keep.Attach(existing);
             const auto* tag = static_cast<const ScarlettBackingBudgetTag*>(existing);
             const bool sameCharge = tag->budget_.get() == budget.get() &&
-                tag->bytes_ == bytes && tag->isL1_ == isL1;
+                tag->bytes_ == bytes && tag->isL1_ == isL1 && tag->internal_ == internal;
             const bool unchargedAlias = resource && bytes == 0;
             return (sameCharge || unchargedAlias) && tag->resource_ == resource &&
                    tag->retireOwner_.get() == retireOwner.get() &&
@@ -86,19 +95,23 @@ private:
         if (queryHr != DXGI_ERROR_NOT_FOUND) return queryHr;
         Microsoft::WRL::ComPtr<ScarlettBackingBudgetTag> tag;
         tag.Attach(new (std::nothrow) ScarlettBackingBudgetTag(
-            budget, bytes, isL1, resource, std::move(retireOwner), retireFn));
+            budget, bytes, isL1, resource, std::move(retireOwner), retireFn, internal));
         if (!tag) return E_OUTOFMEMORY;
         const HRESULT hr = backing->SetPrivateDataInterface(key, tag.Get());
         if (FAILED(hr)) return hr;
-        if (bytes) budget->RecordUmaAlloc(bytes, isL1);
+        if (bytes) {
+            if (internal) budget->RecordInternalL1Alloc(bytes);
+            else budget->RecordUmaAlloc(bytes, isL1);
+        }
         tag->active_ = true;
         return S_OK;
     }
 
     ScarlettBackingBudgetTag(std::shared_ptr<ScarlettVramBudget> budget,
                              UINT64 bytes, bool isL1, ID3D12Resource* resource,
-                             std::shared_ptr<void> retireOwner, RetireResourceFn retireFn) noexcept
-        : budget_(std::move(budget)), bytes_(bytes), isL1_(isL1),
+                             std::shared_ptr<void> retireOwner, RetireResourceFn retireFn,
+                             bool internal) noexcept
+        : budget_(std::move(budget)), bytes_(bytes), isL1_(isL1), internal_(internal),
           resource_(resource), retireOwner_(std::move(retireOwner)), retireFn_(retireFn) {}
     ~ScarlettBackingBudgetTag() noexcept
     {
@@ -106,12 +119,16 @@ private:
         // The callback may use the resource pointer as an identity only:
         // the native object is already being destroyed.
         if (retireFn_) retireFn_(retireOwner_.get(), resource_);
-        if (bytes_) budget_->RecordUmaFree(bytes_, isL1_);
+        if (bytes_) {
+            if (internal_) budget_->RecordInternalL1Free(bytes_);
+            else budget_->RecordUmaFree(bytes_, isL1_);
+        }
     }
     std::atomic<ULONG> refs_{1u};
     std::shared_ptr<ScarlettVramBudget> budget_;
     UINT64 bytes_ = 0;
     bool isL1_ = false;
+    bool internal_ = false;
     bool active_ = false;
     ID3D12Resource* resource_ = nullptr;
     std::shared_ptr<void> retireOwner_;

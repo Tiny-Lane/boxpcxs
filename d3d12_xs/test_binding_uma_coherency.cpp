@@ -3283,7 +3283,7 @@ static int TestNativeBackingRetirement()
 // Submit a real raw-UAV consumer behind an unsignaled GPU queue fence.
 // Unregister two native backings while that consumer is pending, then verify
 // both descriptor slots and allocation lifetimes survive until completion.
-static int TestNativeSlotSubmissionRetirement()
+static int TestNativeSlotSubmissionRetirement(bool useArena = false)
 {
     using namespace pc_compat;
     using Microsoft::WRL::ComPtr;
@@ -3300,8 +3300,20 @@ static int TestNativeSlotSubmissionRetirement()
     ComPtr<ID3D12Device> device;
     if (!create || !serialize || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) return 2;
     constexpr UINT64 bytes = Directory::kPageBytes;
-    constexpr UINT64 va[2]{0x1900000000ull, 0x1900010000ull};
+    const UINT64 arenaBytes = useArena ? 16ull * 1024ull * 1024ull : bytes;
+    const UINT64 va[2]{0x1900000000ull, 0x1900000000ull + arenaBytes};
     constexpr UINT values[2]{0x1234abcdu, 0x9876fedcu};
+    struct TitleAllocation {
+        void* ptr = nullptr;
+        ~TitleAllocation() { if (ptr) VirtualFree(ptr, 0, MEM_RELEASE); }
+    } title;
+    if (useArena) {
+        title.ptr = VirtualAlloc(reinterpret_cast<void*>(va[0]), 2 * arenaBytes,
+            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!title.ptr) return 2;
+        for (UINT i = 0; i < 2; ++i)
+            std::memcpy(reinterpret_cast<void*>(va[i]), &values[i], sizeof(UINT));
+    }
     const auto makeBuffer = [&](D3D12_HEAP_TYPE heapType, UINT64 size, D3D12_RESOURCE_FLAGS flags,
                                 D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& buffer) {
         const D3D12_HEAP_PROPERTIES hp{heapType, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
@@ -3313,12 +3325,26 @@ static int TestNativeSlotSubmissionRetirement()
     };
     ComPtr<ID3D12Resource> buffers[2], upload, output, readback;
     auto budget = std::make_shared<ScarlettVramBudget>();
+    struct PrimaryBudgetScope {
+        std::shared_ptr<ScarlettVramBudget> old = ScarlettVramBudget::GetPrimaryInstance();
+        ~PrimaryBudgetScope() { ScarlettVramBudget::SetPrimaryInstance(old); }
+    } primary;
+    if (useArena) ScarlettVramBudget::SetPrimaryInstance(budget);
     Directory directory;
     Directory::Config config{};
-    config.maxCopies = 8;
+    config.maxCopies = useArena ? 2u : 8u;
+    config.arenaBytes = arenaBytes;
+    config.maxArenaPages = static_cast<UINT>(2 * arenaBytes / bytes);
     config.useSharedWriteWatchJournal = false;
     if (FAILED(directory.Initialize(device.Get(), {}, {}, nullptr, config))) return 2;
-    for (UINT i = 0; i < 2; ++i) {
+    const UINT64 initialInternalBytes = budget->SnapshotStats().liveInternalL1Bytes;
+    if (useArena) {
+        for (UINT64 addr = va[0]; addr < va[0] + 2 * arenaBytes; addr += bytes)
+            if (!directory.MapPage(addr / bytes)) return 2;
+        if (!check(directory.SnapshotStats().arenaGpuBytes == 2 * arenaBytes,
+                   "two real 16 MiB arena allocations")) return 1;
+    }
+    for (UINT i = 0; i < 2 && !useArena; ++i) {
         if (!makeBuffer(D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_COMMON, buffers[i]) ||
             FAILED(ScarlettBackingBudgetTag::Attach(buffers[i].Get(), budget, bytes, true)) ||
@@ -3395,7 +3421,8 @@ static int TestNativeSlotSubmissionRetirement()
         while (fence->GetCompletedValue() < value && GetTickCount64() - start < 10000) Sleep(1);
         return fence->GetCompletedValue() == value && SUCCEEDED(device->GetDeviceRemovedReason());
     };
-    for (UINT i = 0; i < 2; ++i) list->CopyBufferRegion(buffers[i].Get(), 0, upload.Get(), i * 4, 4);
+    if (!useArena)
+        for (UINT i = 0; i < 2; ++i) list->CopyBufferRegion(buffers[i].Get(), 0, upload.Get(), i * 4, 4);
     Directory::SubmissionUpload initial;
     if (directory.PrepareSubmissionUpload(qd.Type, initial) != S_OK ||
         !initial.list || FAILED(list->Close())) return 2;
@@ -3434,6 +3461,62 @@ static int TestNativeSlotSubmissionRetirement()
     ID3D12CommandList* work[]{list.Get()};
     queue->ExecuteCommandLists(1, work);
     const HRESULT signaled = queue->Signal(fence.Get(), 2);
+    if (useArena) {
+        // All recorded pages have no explicit leases in this synthetic raw
+        // descriptor consumer. The submission epoch alone must protect the
+        // retired arena, just as for late shader-directory lookups.
+        bool unmapped = true;
+        for (UINT64 end = va[0] + 2 * arenaBytes; end > va[0]; end -= bytes)
+            unmapped &= directory.UnmapArenaPage((end - bytes) / bytes);
+        directory.TrimEmptyArenas(1);
+        directory.TrimEmptyArenas(61);
+        const auto pending = directory.SnapshotStats();
+        const bool retained = pending.arenaGpuBytes == arenaBytes &&
+            pending.arenaRetiredGpuBytes == arenaBytes &&
+            budget->SnapshotStats().liveInternalL1Bytes == initialInternalBytes + 2 * arenaBytes;
+        // Refill the warm slab. The retired copy index must not be reused
+        // while the old raw UAV consumer remains blocked.
+        bool mappedWarm = true;
+        for (UINT64 addr = va[0]; addr < va[0] + arenaBytes; addr += bytes)
+            mappedWarm &= directory.MapPage(addr / bytes);
+        const bool blocked = !directory.MapPage(va[1] / bytes);
+        if (FAILED(gate->Signal(1)) || FAILED(signaled) || !wait(2)) return 1;
+        if (!check(unmapped && retained && mappedWarm && blocked,
+                   "retired arena stays charged and its descriptor is not reused before fence")) return 1;
+        if (FAILED(readback->Map(0, nullptr, &mapped))) return 2;
+        const bool oldExact = std::memcmp(mapped, values, sizeof(values)) == 0;
+        readback->Unmap(0, &noRead);
+        if (!check(oldExact, "in-flight arena raw UAV reads remain exact")) return 1;
+        consumer.nativeLifetime.Reset();
+        if (!check(budget->SnapshotStats().liveInternalL1Bytes == initialInternalBytes + arenaBytes &&
+                   directory.SnapshotStats().arenaRetiredGpuBytes == 0,
+                   "actual native allocation charge falls by 16 MiB after fence")) return 1;
+        // Allocate in the same two-copy budget. The dormant descriptor must
+        // be republished to the new native resource rather than consuming a
+        // third index or leaving a stale/null raw UAV.
+        constexpr UINT replacement = 0xaabbccddu;
+        std::memcpy(reinterpret_cast<void*>(va[1]), &replacement, sizeof(replacement));
+        if (!directory.MapPage(va[1] / bytes)) return 1;
+        translated_shader_cache::PageDirectoryEntry newEntry{};
+        if (!check(directory.LookupPageEntry(va[1] / bytes, newEntry) &&
+                   translated_shader_cache::DecodePageDirectoryCopyIndex(newEntry.copyIndexAndFlags) == indices[1] &&
+                   directory.SnapshotStats().copyCount == 2 &&
+                   directory.SnapshotStats().arenaGpuBytes == 2 * arenaBytes,
+                   "retired copy index reused under fixed descriptor budget")) return 1;
+        Directory::SubmissionUpload replacementUpload;
+        if (directory.PrepareSubmissionUpload(qd.Type, replacementUpload, nullptr, {}, true) != S_OK ||
+            !recordConsumer()) return 1;
+        ID3D12CommandList* replaceWork[]{replacementUpload.list.Get(), list.Get()};
+        queue->ExecuteCommandLists(2, replaceWork);
+        if (FAILED(queue->Signal(fence.Get(), 3)) || !wait(3)) return 1;
+        if (FAILED(readback->Map(0, nullptr, &mapped))) return 2;
+        const UINT expected[]{values[0], replacement};
+        const bool newExact = std::memcmp(mapped, expected, sizeof(expected)) == 0;
+        readback->Unmap(0, &noRead);
+        if (!check(newExact, "reactivated arena raw UAV reads replacement data")) return 1;
+        std::puts("PASS: idle arena GPU backing 32 MiB -> 16 MiB after fence, descriptor reuse and exact GPU data");
+        return 0;
+    }
     const bool removedA = directory.UnregisterTitleBuffer(buffers[0].Get());
     const bool removedB = directory.UnregisterTitleBuffer(buffers[1].Get());
     for (auto& buffer : buffers) buffer.Reset();
@@ -3688,7 +3771,10 @@ int main(int argc, char** argv)
     if (const int window = TestWindowedSrvBacking(); window != 0) return window;
     if (argc == 2 && std::strcmp(argv[1], "--windowed-srv") == 0) return 0;
     if (const int backing = TestNativeBackingRetirement(); backing != 0) return backing;
+    if (argc == 2 && std::strcmp(argv[1], "--arena-retirement") == 0)
+        return TestNativeSlotSubmissionRetirement(true);
     if (const int slots = TestNativeSlotSubmissionRetirement(); slots != 0) return slots;
+    if (const int arenas = TestNativeSlotSubmissionRetirement(true); arenas != 0) return arenas;
     if (argc == 2 && std::strcmp(argv[1], "--cbv-wrap-oracle") == 0) {
         const int root = TestConcurrentCbvGpuReadback(true);
         return root == 0 ? TestConcurrentCbvGpuReadback(true, true) : root;
