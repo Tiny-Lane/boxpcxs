@@ -1611,15 +1611,18 @@ bool ScarlettTranslatedPageDirectory::Impl::MapAndRefreshWindow(
     bool boundedWrittenSpan)
 {
     const uint64_t mappingGen = refs ? mapped_identity::MappingGeneration() : 0ull;
+    const uint64_t poolGen = addressRanges ? addressRanges->Generation() : 0ull;
     auto refreshWindowEpoch = [&]() {
         if (refs && (refs->preparedFrame != frameIndex ||
                      refs->preparedDirectoryRevision != recordingWindowRevision ||
-                     refs->preparedMappingGeneration != mappingGen)) {
+                     refs->preparedMappingGeneration != mappingGen ||
+                     refs->preparedPoolGeneration != poolGen)) {
             refs->preparedArenaWindows.clear();
             refs->preparedNativeAddresses.clear();
             refs->preparedFrame = frameIndex;
             refs->preparedDirectoryRevision = recordingWindowRevision;
             refs->preparedMappingGeneration = mappingGen;
+            refs->preparedPoolGeneration = poolGen;
         }
     };
     refreshWindowEpoch();
@@ -1667,7 +1670,8 @@ bool ScarlettTranslatedPageDirectory::Impl::MapAndRefreshWindow(
     }
 
     if (fullyPinnedArena && allRefreshed && firstMapped &&
-        mapped_identity::MappingGeneration() == mappingGen) {
+        mapped_identity::MappingGeneration() == mappingGen &&
+        (!addressRanges || addressRanges->Generation() == poolGen)) {
         for (uint64_t page = firstPage; page < endPage; ++page) {
             const auto it = heldArenaPages.find(page);
             if (it == heldArenaPages.end() || it->second.IsInitialDeferred() ||
@@ -1762,12 +1766,14 @@ ScarlettTranslatedPageDirectory::Impl::TryFastLockFreeDispatchPrepare(
 
     const uint64_t dirRev = recordingWindowRevisionAtomic.load(std::memory_order_acquire);
     const uint64_t mapGen = mapped_identity::MappingGeneration();
+    const uint64_t poolGen = addressRanges ? addressRanges->Generation() : 0ull;
     const uint64_t minAddr = minTitlePage << kPageShift;
     const bool refsEpochValid =
         refs != nullptr &&
         refs->preparedFrame == req.frameIndex &&
         refs->preparedDirectoryRevision == dirRev &&
-        refs->preparedMappingGeneration == mapGen;
+        refs->preparedMappingGeneration == mapGen &&
+        refs->preparedPoolGeneration == poolGen;
 
     auto isPageWindowCovered = [&](uint64_t firstPage, uint64_t endPage) noexcept -> bool {
         if (!refsEpochValid) {
@@ -1832,6 +1838,7 @@ ScarlettTranslatedPageDirectory::Impl::TryFastLockFreeDispatchPrepare(
         if (recordingWindowRevisionAtomic.load(std::memory_order_acquire) != dirRev ||
             currentFrameAtomic.load(std::memory_order_acquire) != req.frameIndex ||
             mapped_identity::MappingGeneration() != mapGen ||
+            (addressRanges && addressRanges->Generation() != poolGen) ||
             submissionSyncFailed.load(std::memory_order_acquire)) {
             return {};
         }
@@ -1908,6 +1915,7 @@ ScarlettTranslatedPageDirectory::Impl::TryFastLockFreeDispatchPrepare(
     if (recordingWindowRevisionAtomic.load(std::memory_order_acquire) != dirRev ||
         currentFrameAtomic.load(std::memory_order_acquire) != req.frameIndex ||
         mapped_identity::MappingGeneration() != mapGen ||
+        (addressRanges && addressRanges->Generation() != poolGen) ||
         submissionSyncFailed.load(std::memory_order_acquire)) {
         return {};
     }
@@ -2057,14 +2065,17 @@ ScarlettTranslatedPageDirectory::Impl::PrepareForDispatchImpl(
             return;
         }
         const uint64_t curMapGen = mapped_identity::MappingGeneration();
+        const uint64_t poolGen = addressRanges ? addressRanges->Generation() : 0ull;
         if (refs->preparedFrame != req.frameIndex ||
             refs->preparedDirectoryRevision != recordingWindowRevision ||
-            refs->preparedMappingGeneration != curMapGen) {
+            refs->preparedMappingGeneration != curMapGen ||
+            refs->preparedPoolGeneration != poolGen) {
             refs->preparedArenaWindows.clear();
             refs->preparedNativeAddresses.clear();
             refs->preparedFrame = req.frameIndex;
             refs->preparedDirectoryRevision = recordingWindowRevision;
             refs->preparedMappingGeneration = curMapGen;
+            refs->preparedPoolGeneration = poolGen;
         }
         try {
             refs->preparedNativeAddresses.insert(titleAddr);

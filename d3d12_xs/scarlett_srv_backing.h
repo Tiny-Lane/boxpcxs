@@ -512,9 +512,8 @@ private:
                                     Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
     HRESULT GetOrCreateFallbackBuffer(Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
     HRESULT CreateZeroVramTagBuffer(UINT64 byteSize,
-                                    Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
+                                    Microsoft::WRL::ComPtr<ID3D12Resource>& out, bool& outReserved) noexcept;
     HRESULT EnsureTagBufferLocked() noexcept;
-    HRESULT GetOrCreateTagBuffer(Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
     uint32_t GetOrAssignTagBufId(const TagBufKey& key, UINT64 maxSlots,
                                 Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
     uint32_t& SelectTagBufCounterLocked(const TagBufKey& key) noexcept

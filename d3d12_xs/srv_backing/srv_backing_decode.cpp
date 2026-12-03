@@ -1715,29 +1715,15 @@ uint32_t ScarlettSrvBackingResolver::GetOrAssignTagBufId(
     }
     static srv_backing::ShardedTagLookupCache<TagBufKey, TagBufKeyHash> s_tagBufShards;
     const size_t keyHash = TagBufKeyHash{}(key);
-    ID3D12Resource* curTagBuf =
-        std::atomic_ref<ID3D12Resource*>(*tagBuffer_.GetAddressOf()).load(std::memory_order_acquire);
-    uint64_t curEpoch = srv_backing::g_tagBufCreationEpoch.load(std::memory_order_acquire);
+    ID3D12Resource* curTagBuf = nullptr;
+    uint64_t curEpoch = 0;
     uint32_t cachedSlot = 0u;
-    if (curTagBuf &&
-        s_tagBufShards.Lookup(this, curTagBuf, curEpoch, key, keyHash, cachedSlot) &&
-        cachedSlot != 0u &&
-        static_cast<UINT64>(cachedSlot) < maxSlots) {
-        out = curTagBuf;
-        return cachedSlot;
-    }
 
     bool shouldLogWrap = false;
     uint32_t wrappedRawId = 0u;
     uint32_t wrappedSlot = 0u;
     uint32_t slot = 0u;
     std::vector<TagBufKey> evictedKeys;
-    if (!curTagBuf) {
-        Microsoft::WRL::ComPtr<ID3D12Resource> ensuredTagBuf;
-        if (FAILED(GetOrCreateTagBuffer(ensuredTagBuf)) || !ensuredTagBuf) {
-            return 0u;
-        }
-    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!tagBuffer_) {
@@ -1747,6 +1733,13 @@ uint32_t ScarlettSrvBackingResolver::GetOrAssignTagBufId(
         }
         curTagBuf = tagBuffer_.Get();
         curEpoch = srv_backing::g_tagBufCreationEpoch.load(std::memory_order_acquire);
+        // Keep a strong reference while the resolver lock prevents Clear()
+        // from retiring the resource between lookup and AddRef.
+        if (s_tagBufShards.Lookup(this, curTagBuf, curEpoch, key, keyHash, cachedSlot) &&
+            cachedSlot != 0u && static_cast<UINT64>(cachedSlot) < maxSlots) {
+            out = tagBuffer_;
+            return cachedSlot;
+        }
         const auto it = tagBufIds_.find(key);
         if (it != tagBufIds_.end()) {
             uint32_t existing = it->second;

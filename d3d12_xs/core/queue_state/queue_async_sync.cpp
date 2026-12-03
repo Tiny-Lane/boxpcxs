@@ -1661,15 +1661,15 @@ bool OrderedAsyncSubmitLane::TryEnqueueFenceOpIfQueueActive(
     return false;
 }
 
-void OrderedAsyncSubmitLane::DrainAll(DrainReason reason) noexcept
+HRESULT OrderedAsyncSubmitLane::DrainAll(DrainReason reason, DWORD timeoutMs) noexcept
 {
     if (IsOnWorkerThread() || !HasPendingOrInFlight()) {
-        return;
+        return S_OK;
     }
     const bool phaseProfile = Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
     std::unique_lock<std::mutex> lock(mutex_);
     if (ops_.empty() && inFlightSeq_ == 0ull) {
-        return;
+        return S_OK;
     }
     const uint64_t targetSeq = !ops_.empty() ? ops_.back().seq : inFlightSeq_;
     switch (reason) {
@@ -1683,7 +1683,7 @@ void OrderedAsyncSubmitLane::DrainAll(DrainReason reason) noexcept
         drainedByFallback_.fetch_add(1ull, std::memory_order_relaxed);
         break;
     }
-    WaitForSeqLocked(lock, targetSeq, phaseProfile);
+    return WaitForSeqLocked(lock, targetSeq, phaseProfile, timeoutMs);
 }
 
 HRESULT OrderedAsyncSubmitLane::FlushQueue(const ScarlettCommandQueue* queue, bool eraseAfter, DWORD timeoutMs) noexcept
@@ -2500,13 +2500,13 @@ std::shared_ptr<std::atomic<HRESULT>> QueueWritebackTimeline::FindPublicationSta
     return {};
 }
 
-// Present and page-table flush retain their short best-effort budget. They
-// wait on actual CPU publication and never hold registry or submission locks.
-void QueueWritebackTimeline::EnsureLanded(DWORD budgetMs)
+HRESULT QueueWritebackTimeline::EnsureLanded(DWORD budgetMs)
 {
-    if (IsProcessShuttingDownForQueueWorkers() || IsDeviceRemovedObserved()) {
-        return;
+    if (IsProcessShuttingDownForQueueWorkers()) {
+        return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
     }
+    HRESULT removed = S_OK;
+    if (IsDeviceRemovedObserved(&removed)) return removed;
     std::vector<Point> pending;
     {
         std::lock_guard lock(mutex_);
@@ -2516,15 +2516,17 @@ void QueueWritebackTimeline::EnsureLanded(DWORD budgetMs)
                 ? entry.submitted.status->load(std::memory_order_acquire) : S_OK;
             if (IsDeviceRemovedHResult(status)) {
                 MarkDeviceRemovedObserved(status);
-                return;
+                return status;
             }
+            if (FAILED(status)) return status;
             if (entry.submitted.value <= entry.landedValue) continue;
             const HRESULT hr = pc_compat::CheckFenceProgress(entry.submitted.fence.Get(),
                 entry.submitted.value, nullptr, entry.submitted.status.get());
             if (IsDeviceRemovedHResult(hr)) {
                 MarkDeviceRemovedObserved(hr);
-                return;
+                return hr;
             }
+            if (FAILED(hr)) return hr;
             if (hr == S_FALSE) pending.push_back(entry.submitted);
             else if (hr == S_OK) entry.landedValue = entry.submitted.value;
         }
@@ -2532,11 +2534,12 @@ void QueueWritebackTimeline::EnsureLanded(DWORD budgetMs)
     const UINT64 deadline = GetTickCount64() + budgetMs;
     for (const auto& point : pending) {
         const UINT64 now = GetTickCount64();
-        if (now >= deadline) return;
+        if (now >= deadline) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
         const HRESULT hr = WaitFenceBoundedOrDeviceRemoved(point.fence.Get(), point.value, nullptr,
             static_cast<DWORD>(deadline - now), point.status.get());
-        if (FAILED(hr)) return;
+        if (FAILED(hr)) return hr;
     }
+    return S_OK;
 }
 
 } // namespace queue_sync_detail

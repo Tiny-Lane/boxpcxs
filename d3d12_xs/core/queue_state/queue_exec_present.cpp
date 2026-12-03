@@ -1,4 +1,5 @@
 #include "queue_state_internal.h"
+#include "../../../common/scarlett_page_mapping_abi.h"
 #include "queue_async_sync.h"
 #include "queue_execution_metrics.h"
 #include "queue_recorded_sync.h"
@@ -493,28 +494,6 @@ private:
     std::array<Shard, kShardCount> shards_{};
 };
 
-template<typename T>
-UINT32 SehCopyArrayPrefix(const std::byte* srcBase, UINT32 count, T* dst) noexcept
-{
-    if (!srcBase || !dst || count == 0u) {
-        return 0u;
-    }
-    const UINT64 srcAddr = static_cast<UINT64>(reinterpret_cast<uintptr_t>(srcBase));
-    const SIZE_T totalBytes = static_cast<SIZE_T>(count) * sizeof(T);
-    if (SafeCopyUmaAddrZeroExcept(srcAddr, dst, totalBytes)) {
-        return count;
-    }
-    UINT32 copied = 0u;
-    for (; copied < count; ++copied) {
-        const UINT64 elemOff = static_cast<UINT64>(copied) * sizeof(T);
-        if (elemOff > (std::numeric_limits<UINT64>::max)() - srcAddr ||
-            !SafeCopyUmaAddrZeroExcept(srcAddr + elemOff, dst + copied, sizeof(T))) {
-            break;
-        }
-    }
-    return copied;
-}
-
 using UmaTextureRange = std::pair<UINT64, UINT64>;
 
 UINT64 UmaRangeEnd(UINT64 base, UINT64 bytes) noexcept
@@ -549,6 +528,20 @@ struct FlushGpuPageTableScratch {
     std::vector<UmaTextureRange> mapCpuRanges;
     std::vector<UmaTextureRange> unmapTitleRanges;
     std::vector<UmaTextureRange> unmapCpuRanges;
+    bool overflow = false;
+
+    static void Report(void* context, uint64_t begin, uint64_t end, bool isMap) noexcept
+    {
+        auto& self = *static_cast<FlushGpuPageTableScratch*>(context);
+        if (self.overflow || begin >= end) return;
+        auto& dst = isMap ? self.mapTitleRanges : self.unmapTitleRanges;
+        try {
+            if (!dst.empty() && dst.back().second == begin) dst.back().second = end;
+            else dst.emplace_back(begin, end);
+        } catch (const std::bad_alloc&) {
+            self.overflow = true;
+        }
+    }
 
     void Reset() noexcept
     {
@@ -563,6 +556,7 @@ struct FlushGpuPageTableScratch {
         resetVec(mapCpuRanges, 512u);
         resetVec(unmapTitleRanges, 512u);
         resetVec(unmapCpuRanges, 512u);
+        overflow = false;
     }
 };
 
@@ -574,117 +568,14 @@ FlushGpuPageTableScratch& AcquireFlushGpuPageTableScratch() noexcept
 
 } // namespace
 
-// Invalidates recorded value producers, RO-guard pages, deferred writes, and
-// UMA buffer pools for ranges touched by FlushGpuPageTableX.
-void ProcessFlushGpuPageTableInvalidations(
-    UINT count,
-    const void* ranges,
-    UINT64 mappedPages,
-    UINT64 unmappedPages)
+// XMem publishes the actual processed/attempted ranges from its validated
+// snapshot. Never re-read the title's arrays after mutating the page table.
+void ProcessFlushGpuPageTableInvalidations(FlushGpuPageTableScratch& scratch)
 {
-    if (mappedPages == 0ull && unmappedPages == 0ull) {
-        return;
-    }
-    struct ScarlettVmMappingOp {
-        UINT32 op;
-        UINT32 srcPageIndex;
-        UINT32 numPages;
-    };
-    struct ScarlettVmRange {
-        UINT64 dstGpuVa;
-        UINT32 numOps;
-        UINT32 reserved;
-        const ScarlettVmMappingOp* pOps;
-    };
-    static_assert(sizeof(ScarlettVmMappingOp) == 12u, "ScarlettVmMappingOp ABI must be 12 bytes");
-    static_assert(sizeof(ScarlettVmRange) == 24u, "ScarlettVmRange ABI must be 24 bytes");
-
-    constexpr UINT32 kScarlettVmOpMap = 1u;
-    constexpr UINT32 kMaxRanges = 1u << 20u;
-    constexpr UINT32 kMaxOpsPerRange = 1u << 20u;
-    constexpr UINT64 kPage64KiB = 65536ull;
-    const UINT32 safeCount = (std::min)(static_cast<UINT32>(count), kMaxRanges);
-    const auto* rangeBase = static_cast<const std::byte*>(ranges);
-    std::array<ScarlettVmRange, 64> rangeChunk{};
-    std::array<ScarlettVmMappingOp, 64> opChunk{};
-
-    auto& scratch = AcquireFlushGpuPageTableScratch();
-    struct ScratchResetGuard {
-        FlushGpuPageTableScratch& s;
-        ~ScratchResetGuard() noexcept { s.Reset(); }
-    } scratchGuard{scratch};
     auto& mapTitleRanges = scratch.mapTitleRanges;
     auto& mapCpuRanges = scratch.mapCpuRanges;
     auto& unmapTitleRanges = scratch.unmapTitleRanges;
     auto& unmapCpuRanges = scratch.unmapCpuRanges;
-    mapTitleRanges.clear();
-    mapCpuRanges.clear();
-    unmapTitleRanges.clear();
-    unmapCpuRanges.clear();
-
-    for (UINT32 ri = 0u; ri < safeCount; ) {
-        const UINT32 batch = (std::min)(safeCount - ri, static_cast<UINT32>(rangeChunk.size()));
-        const UINT32 readRanges = SehCopyArrayPrefix(
-            rangeBase + static_cast<SIZE_T>(ri) * sizeof(ScarlettVmRange),
-            batch,
-            rangeChunk.data());
-        if (readRanges == 0u) {
-            break;
-        }
-        for (UINT32 rj = 0u; rj < readRanges; ++rj) {
-            const ScarlettVmRange& r = rangeChunk[rj];
-            if (r.dstGpuVa == 0ull || r.numOps == 0u || !r.pOps) {
-                continue;
-            }
-            const UINT32 safeOps = (std::min)(r.numOps, kMaxOpsPerRange);
-            const auto* opBase = reinterpret_cast<const std::byte*>(r.pOps);
-            UINT64 curVa = r.dstGpuVa;
-            bool vaOverflowed = false;
-            for (UINT32 oi = 0u; oi < safeOps && !vaOverflowed; ) {
-                const UINT32 opBatch = (std::min)(safeOps - oi, static_cast<UINT32>(opChunk.size()));
-                const UINT32 readOps = SehCopyArrayPrefix(
-                    opBase + static_cast<SIZE_T>(oi) * sizeof(ScarlettVmMappingOp),
-                    opBatch,
-                    opChunk.data());
-                if (readOps == 0u) {
-                    break;
-                }
-                for (UINT32 oj = 0u; oj < readOps; ++oj) {
-                    const UINT64 np = static_cast<UINT64>(opChunk[oj].numPages);
-                    if (np == 0ull) {
-                        continue;
-                    }
-                    const UINT64 maxPages =
-                        ((std::numeric_limits<UINT64>::max)() - curVa) / kPage64KiB;
-                    const UINT64 clampedPages = (std::min)(np, maxPages);
-                    if (clampedPages > 0ull) {
-                        const UINT64 endVa = curVa + clampedPages * kPage64KiB;
-                        auto& dstVec = (opChunk[oj].op == kScarlettVmOpMap)
-                            ? mapTitleRanges
-                            : unmapTitleRanges;
-                        if (!dstVec.empty() && dstVec.back().second == curVa) {
-                            dstVec.back().second = endVa;
-                        } else {
-                            dstVec.emplace_back(curVa, endVa);
-                        }
-                        curVa = endVa;
-                    }
-                    if (clampedPages < np) {
-                        vaOverflowed = true;
-                        break;
-                    }
-                }
-                if (readOps < opBatch) {
-                    break;
-                }
-                oi += readOps;
-            }
-        }
-        if (readRanges < batch) {
-            break;
-        }
-        ri += readRanges;
-    }
 
     if (mapTitleRanges.empty() && unmapTitleRanges.empty()) {
         return;
@@ -1328,33 +1219,53 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::ResumeX(ScarlettCommandQueue* se
     return hr;
 }
 
-// Flushes Scarlett GPU page-table mappings after XMemMapPhysicalPagesScatter.
-HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::FlushGpuPageTableX(
+HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::CopyPageMappingsX(
+    ScarlettCommandQueue* self, UINT64 destination, UINT count, const void* ranges,
+    UINT64 gpuBase, UINT pageCount, UINT flags)
+{
+    const pc_compat::page_mapping::ScarlettVmRange batch{
+        destination, count, 0, static_cast<const pc_compat::page_mapping::ScarlettVmMappingOp*>(ranges)};
+    return CopyPageMappingsBatchX(self, 1u, &batch, gpuBase, pageCount, flags);
+}
+
+HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::ClearPageMappingsX(
+    ScarlettCommandQueue* self, UINT64 destination, UINT pageCount, UINT flags)
+{
+    const pc_compat::page_mapping::ScarlettVmMappingOp range{
+        pc_compat::page_mapping::kNull, 0u, pageCount};
+    return CopyPageMappingsX(self, destination, 1u, &range, 0u, 0u, flags);
+}
+
+// All three GDKX page mapping methods share one backend and hazard boundary.
+HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::CopyPageMappingsBatchX(
     ScarlettCommandQueue* self, UINT count, const void* ranges, UINT64 gpuBase, UINT pageCount, UINT flags) try
 {
-    (void)flags;
-    if (count > 0u && ranges != nullptr && gpuBase != 0ull && pageCount > 0u) {
+    using namespace pc_compat::page_mapping;
+    if ((flags & ~kValidFlags) != 0u) return E_INVALIDARG;
+    if (count == 0u) return S_OK;
+    if (!ranges) return E_INVALIDARG;
+    {
+        // NO_HAZARD does not authorize skipping host-side publication. Keep
+        // the same conservative synchronization for both flag values.
         if (!OrderedAsyncSubmitLane::IsOnWorkerThread()) {
             if (auto* asyncLane = OrderedAsyncSubmitLane::Instance();
                 asyncLane && asyncLane->HasPendingOrInFlight()) {
-                asyncLane->DrainAll(OrderedAsyncSubmitLane::DrainReason::PageTable);
+                const HRESULT hr = asyncLane->DrainAll(OrderedAsyncSubmitLane::DrainReason::PageTable, 5000u);
+                if (FAILED(hr)) return hr;
             }
         }
-        QueueWritebackTimeline::Instance().EnsureLanded(25u);
-        using PfnUpdateGpuPageMappings = BOOL (WINAPI*)(
-            UINT32 NumRanges,
-            const void* Ranges,
-            UINT64 SrcPoolBaseVa,
-            UINT32 SrcPoolPageCount,
-            UINT64* OutMappedPages,
-            UINT64* OutUnmappedPages);
-
-        static std::atomic<PfnUpdateGpuPageMappings> s_updateFn{nullptr};
-        PfnUpdateGpuPageMappings updateFn = s_updateFn.load(std::memory_order_acquire);
+        const HRESULT heldHr = HeldQueueHub::Instance().WaitForRetained(self);
+        if (FAILED(heldHr)) return heldHr;
+        const HRESULT dependencyHr = self->dependencyFailure.load(std::memory_order_acquire);
+        if (FAILED(dependencyHr)) return dependencyHr;
+        const HRESULT landedHr = QueueWritebackTimeline::Instance().EnsureLanded(5000u);
+        if (FAILED(landedHr)) return landedHr;
+        static std::atomic<UpdateGpuPageMappingsFn> s_updateFn{nullptr};
+        UpdateGpuPageMappingsFn updateFn = s_updateFn.load(std::memory_order_acquire);
         if (!updateFn) {
             if (const HMODULE xmemMod = GetModuleHandleW(L"xmem.dll")) {
-                updateFn = reinterpret_cast<PfnUpdateGpuPageMappings>(
-                    GetProcAddress(xmemMod, "XMemCompatUpdateGpuPageMappings"));
+                updateFn = reinterpret_cast<UpdateGpuPageMappingsFn>(
+                    GetProcAddress(xmemMod, "XMemCompatUpdateGpuPageMappingsV2"));
                 if (updateFn) {
                     s_updateFn.store(updateFn, std::memory_order_release);
                 }
@@ -1363,14 +1274,20 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::FlushGpuPageTableX(
 
         UINT64 mappedPages = 0ull;
         UINT64 unmappedPages = 0ull;
-        const BOOL ok = updateFn
-            ? updateFn(count, ranges, gpuBase, pageCount, &mappedPages, &unmappedPages)
-            : FALSE;
+        if (!updateFn) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+        auto& scratch = AcquireFlushGpuPageTableScratch();
+        struct ScratchResetGuard {
+            FlushGpuPageTableScratch& s;
+            ~ScratchResetGuard() noexcept { s.Reset(); }
+        } scratchGuard{scratch};
+        scratch.Reset();
+        SetLastError(ERROR_SUCCESS);
+        const BOOL ok = updateFn(count, ranges, gpuBase, pageCount, flags, &mappedPages, &unmappedPages,
+            &FlushGpuPageTableScratch::Report, &scratch);
+        const DWORD mappingError = ok ? ERROR_SUCCESS : GetLastError();
 
-        if (mappedPages > 0ull || unmappedPages > 0ull) {
-            ProcessFlushGpuPageTableInvalidations(
-                count, ranges, mappedPages, unmappedPages);
-        }
+        if (scratch.overflow) throw std::bad_alloc{};
+        ProcessFlushGpuPageTableInvalidations(scratch);
 
         static std::atomic<UINT64> s_callCount{0};
         static std::atomic<UINT64> s_failCount{0};
@@ -1397,18 +1314,19 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::FlushGpuPageTableX(
                              static_cast<unsigned long long>(totalMapped),
                              static_cast<unsigned long long>(totalUnmapped));
         }
+        return ok ? S_OK : (mappingError ? HRESULT_FROM_WIN32(mappingError) : E_FAIL);
     }
-    return S_OK;
 }
 catch (const std::bad_alloc&) {
     // The mappings are already applied. Drop cached UMA contents if the batch could not be built.
+    InvalidateUmaBufferPoolRanges(nullptr, 1u);
     InvalidateRecordedValueProducers(0ull, UINT64_MAX);
     static_cast<void>(pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(
         0ull, (std::numeric_limits<UINT64>::max)()));
     if (self && self->activePassShared) {
         self->activePassShared->InvalidateUmaTextureRange(0ull, (std::numeric_limits<UINT64>::max)());
     }
-    return S_OK;
+    return E_OUTOFMEMORY;
 }
 
 namespace queue_sync_detail {
@@ -2905,7 +2823,9 @@ const auto kScarlettCommandQueueVTable = [] {
     table[0xC0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::ResumeX);
     table[0xC8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueueSignalX);
     table[0xE0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueueGetDesc);
-    table[0xF8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::FlushGpuPageTableX);
+    table[0xE8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::CopyPageMappingsX);
+    table[0xF0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::ClearPageMappingsX);
+    table[0xF8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::CopyPageMappingsBatchX);
     table[0x100 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::PresentX);
     table[0x110 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueueSignal2X);
     table[0x118 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandQueue::ExecuteCommandListsX);

@@ -941,7 +941,12 @@ struct ScarlettCommandQueue {
     static HRESULT STDMETHODCALLTYPE ResumeX(ScarlettCommandQueue* self);
     static void STDMETHODCALLTYPE ExecuteCommandListsX(ScarlettCommandQueue* self, UINT count,
                                                         void* const* lists, UINT64 frameToken, UINT flags);
-    static HRESULT STDMETHODCALLTYPE FlushGpuPageTableX(
+    static HRESULT STDMETHODCALLTYPE CopyPageMappingsX(
+        ScarlettCommandQueue* self, UINT64 destination, UINT count, const void* ranges,
+        UINT64 gpuBase, UINT pageCount, UINT flags);
+    static HRESULT STDMETHODCALLTYPE ClearPageMappingsX(
+        ScarlettCommandQueue* self, UINT64 destination, UINT pageCount, UINT flags);
+    static HRESULT STDMETHODCALLTYPE CopyPageMappingsBatchX(
         ScarlettCommandQueue* self, UINT count, const void* ranges, UINT64 gpuBase, UINT pageCount, UINT flags);
 
     template<UINT Slot>
@@ -1960,7 +1965,8 @@ struct ScarlettDevice {
     static void STDMETHODCALLTYPE WriteSamplerX(ScarlettDevice* self, const void* sampler, SIZE_T destination);
     static void STDMETHODCALLTYPE FlushDescriptorWritesX(ScarlettDevice* self, UINT count, SIZE_T destination,
                                                          UINT64 source, UINT type);
-    static HRESULT STDMETHODCALLTYPE RegisterAddressRangeX(void* device, const void* address, UINT pages, UINT64* out);
+    static HRESULT STDMETHODCALLTYPE RegisterPagePoolX(ScarlettDevice* self, UINT64 address, UINT pages, HANDLE* out);
+    static HRESULT STDMETHODCALLTYPE UnregisterPagePoolX(ScarlettDevice* self, HANDLE handle);
     static HRESULT STDMETHODCALLTYPE CreateRootSignature(
         ScarlettDevice* self, UINT nodeMask, const void* blob, SIZE_T blobBytes, REFIID iid, void** out);
     static HRESULT STDMETHODCALLTYPE CreateDerivedGraphicsPipelineX(

@@ -143,6 +143,9 @@ struct ScarlettXMemRegionMetadata {
     ScarlettPhysicalMappingCategory mappingCategory = ScarlettPhysicalMappingCategory::Unknown;
 };
 
+// Snapshot the metadata for the entire candidate span, not just its first page.
+[[nodiscard]] ScarlettXMemRegionMetadata QueryScarlettXMemRegionMetadata(UINT64 address, UINT64 bytes) noexcept;
+
 struct ScarlettXMemSemantics {
     ScarlettXMemBandwidthHint bandwidthHint = ScarlettXMemBandwidthHint::Unspecified;
     bool isGpuOptimalBandwidth = false;

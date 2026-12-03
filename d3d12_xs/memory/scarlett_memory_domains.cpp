@@ -1,4 +1,5 @@
 #include "scarlett_memory_domains.h"
+#include "scarlett_mapped_identity.h"
 
 #include "../../page_audit_ring.h"
 #include "../../common/title_hooks_abi.h"
@@ -366,6 +367,77 @@ bool CanUseDirectGpuUploadHeap(const ScarlettResourcePlacementRequest& request,
 }
 
 } // namespace
+
+ScarlettXMemRegionMetadata QueryScarlettXMemRegionMetadata(UINT64 address, UINT64 bytes) noexcept
+{
+    ScarlettXMemRegionMetadata rejected{};
+    rejected.mappingCategory = ScarlettPhysicalMappingCategory::ReservedOrUnmapped;
+    if (!address || !bytes || bytes > UINT64_MAX - address) return rejected;
+    const auto module = GetModuleHandleW(L"xmem.dll");
+    const auto query = module ? reinterpret_cast<PfnXMemCompatQueryRegionMetadata>(
+        GetProcAddress(module, "XMemCompatQueryRegionMetadata")) : nullptr;
+    if (!query) return {};
+    const auto api = mapped_identity::Resolve();
+    if (!api.mappingGen) return rejected;
+    const UINT64 generation = api.mappingGen();
+    XMEM_COMPAT_REGION_METADATA first{};
+    if (!query(address, &first)) {
+        // Untracked Win32 private allocations still have a separate full-span
+        // committed/private validation at the import site.
+        return api.mappingGen() == generation ? ScarlettXMemRegionMetadata{} : rejected;
+    }
+    const auto category = ConvertXMemCompatMappingCategory(first.mappingCategory);
+    if (category != ScarlettPhysicalMappingCategory::PrivateCommitted &&
+        category != ScarlettPhysicalMappingCategory::StaticGraphicsSection) {
+        rejected.mappingCategory = category;
+        return rejected;
+    }
+    if (first.mappingCategory == XMEM_COMPAT_MAPPING_XMEM_ALLOC_HEAP) return rejected;
+    const UINT64 end = address + bytes;
+    // For private allocations require one complete allocation. For static
+    // mapped views, OpenStaticGraphicsView additionally validates every
+    // physical span and acquires its independent lease under the XMem lock.
+    if (category == ScarlettPhysicalMappingCategory::PrivateCommitted &&
+        (address < first.regionBase || address - first.regionBase >= first.regionSize ||
+         bytes > first.regionSize - (address - first.regionBase))) return rejected;
+    for (UINT64 cursor = address; cursor < end;) {
+        XMEM_COMPAT_REGION_METADATA current{};
+        if (!query(cursor, &current) ||
+            current.mappingCategory != first.mappingCategory ||
+            current.memoryType != first.memoryType ||
+            current.originalProtect != first.originalProtect ||
+            current.xmemFlags != first.xmemFlags ||
+            current.physicalFlags != first.physicalFlags ||
+            current.flags != first.flags ||
+            !(current.flags & XMEM_COMPAT_REGION_FLAG_COMMITTED) ||
+            (current.flags & XMEM_COMPAT_REGION_FLAG_PENDING_UNMAP) ||
+            (category == ScarlettPhysicalMappingCategory::PrivateCommitted &&
+             current.regionBase != first.regionBase)) return rejected;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(cursor), &mbi, sizeof(mbi)) ||
+            mbi.State != MEM_COMMIT ||
+            (category == ScarlettPhysicalMappingCategory::PrivateCommitted && mbi.Type != MEM_PRIVATE) ||
+            (category == ScarlettPhysicalMappingCategory::StaticGraphicsSection && mbi.Type != MEM_MAPPED))
+            return rejected;
+        const UINT64 base = reinterpret_cast<UINT64>(mbi.BaseAddress);
+        if (base > cursor || mbi.RegionSize > UINT64_MAX - base ||
+            base + mbi.RegionSize <= cursor) return rejected;
+        cursor = (std::min)(end, base + mbi.RegionSize);
+    }
+    if (api.mappingGen() != generation) return rejected;
+    ScarlettXMemRegionMetadata result{};
+    result.hasXMemFlags = first.xmemFlags != 0;
+    result.xmemFlags = first.xmemFlags;
+    result.hasPhysicalFlags = first.physicalFlags != 0;
+    result.physicalFlags = first.physicalFlags;
+    result.hasOriginalProtect = first.originalProtect != 0;
+    result.originalProtect = first.originalProtect;
+    result.hasMemoryType = first.memoryType != XMEM_COMPAT_MEMORY_TYPE_NONE;
+    result.memoryType = static_cast<ScarlettXAllocMemoryType>(first.memoryType);
+    result.regionFlags = first.flags;
+    result.mappingCategory = category;
+    return result;
+}
 
 ScarlettXMemSemantics DecodeScarlettXMemSemantics(
     const ScarlettXMemRegionMetadata& metadata) noexcept {

@@ -217,7 +217,7 @@ public:
         ID3D12Fence* fence,
         UINT64 value) noexcept;
 
-    void DrainAll(DrainReason reason) noexcept;
+    HRESULT DrainAll(DrainReason reason, DWORD timeoutMs = INFINITE) noexcept;
     HRESULT FlushQueue(const ScarlettCommandQueue* queue, bool eraseAfter, DWORD timeoutMs = INFINITE) noexcept;
     HRESULT FlushForCommandList(const ScarlettCommandList* list) noexcept;
     HRESULT FlushForAllocator(const ID3D12CommandAllocator* allocator) noexcept;
@@ -359,9 +359,10 @@ public:
 
     void ForgetQueue(ScarlettCommandQueue* queue);
 
-    // Present and page-table flush retain their short best-effort budget. They
-    // wait on actual CPU publication and never hold registry or submission locks.
-    void EnsureLanded(DWORD budgetMs);
+    // Wait on actual CPU publication, without holding registry or submission
+    // locks. Present may choose a best-effort budget; remap callers must
+    // propagate failure before modifying physical mappings.
+    HRESULT EnsureLanded(DWORD budgetMs);
 
 private:
     struct Entry {

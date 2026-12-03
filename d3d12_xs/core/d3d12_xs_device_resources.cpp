@@ -2994,16 +2994,22 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         native.Width <= (512ull * 1024ull * 1024ull) &&
         pc_compat::QueryScarlettInPlaceHeapMode() != pc_compat::ScarlettInPlaceHeapMode::Disabled &&
         pc_compat::SupportsInPlaceZeroCopyHeap(self->desktop.Get(), isReadbackHeap)) {
-        const auto uploadDecision = pc_compat::SelectDynamicBufferUploadPath(
-            self->desktop.Get(),
-            native.Width,
-            /*hasExistingCpuBacking=*/true,
-            /*cpuReadbackNeeded=*/isReadbackHeap,
-            /*isLongLivedPool=*/(native.Width >= 256ull * 1024ull),
-            self->vramBudget.get());
+        pc_compat::ScarlettResourcePlacementRequest request{};
+        request.dimension = native.Dimension;
+        request.flags = desc->Flags;
+        request.byteSize = native.Width;
+        request.hasTitleAddress = true;
+        request.cpuWriteFrequent = true;
+        request.cpuReadback = isReadbackHeap;
+        request.isLongLivedPool = native.Width >= 256ull * 1024ull;
+        request.uploadPathOnly = true;
+        request.xmem = pc_compat::QueryScarlettXMemRegionMetadata(
+            reinterpret_cast<UINT64>(titleAddress), native.Width);
+        const auto placement = pc_compat::EvaluateScarlettResourcePlacement(
+            self->desktop.Get(), request, self->vramBudget.get(), 8ull * 1024ull * 1024ull,
+            pc_compat::StaticGraphicsInPlaceEnabled());
         const bool policyWantsInPlace =
-            (uploadDecision.path == pc_compat::ScarlettUploadPath::InPlaceZeroCopyHeap) ||
-            (pc_compat::QueryScarlettInPlaceHeapMode() == pc_compat::ScarlettInPlaceHeapMode::ForceOn);
+            placement.strategy == pc_compat::ScarlettBackingStrategy::InPlaceZeroCopyL0;
         auto isEligiblePrivateCommitted64KBuffer =
             [](const void* addr, UINT64 byteSize, bool forbidWriteCombine) noexcept -> bool {
                 const auto start = reinterpret_cast<std::uintptr_t>(addr);
@@ -3013,6 +3019,7 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                     return false;
                 }
                 const std::uintptr_t end = start + static_cast<SIZE_T>(byteSize);
+                const void* allocationBase = nullptr;
                 for (std::uintptr_t cursor = start; cursor < end;) {
                     MEMORY_BASIC_INFORMATION mbi{};
                     if (!VirtualQuery(reinterpret_cast<const void*>(cursor), &mbi, sizeof(mbi))) {
@@ -3021,6 +3028,8 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                     if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE) {
                         return false;
                     }
+                    if (!allocationBase) allocationBase = mbi.AllocationBase;
+                    if (mbi.AllocationBase != allocationBase) return false;
                     if ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
                         return false;
                     }
@@ -3046,9 +3055,12 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                 return true;
             };
         const bool privateCommitted = policyWantsInPlace &&
+            placement.inPlaceKind == pc_compat::ScarlettInPlaceBackingKind::PrivateAddress &&
             isEligiblePrivateCommitted64KBuffer(titleAddress, native.Width, isReadbackHeap);
         const UINT64 titleVa = reinterpret_cast<UINT64>(titleAddress);
-        const bool staticGraphicsCandidate = policyWantsInPlace && !privateCommitted &&
+        const bool staticGraphicsCandidate = policyWantsInPlace &&
+            placement.inPlaceKind == pc_compat::ScarlettInPlaceBackingKind::StaticGraphicsSection &&
+            request.xmem.mappingCategory == pc_compat::ScarlettPhysicalMappingCategory::StaticGraphicsSection &&
             pc_compat::StaticGraphicsInPlaceEnabled() && isCpuUploadHeap &&
             !(native.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
             titleVa < (1ull << 32) && native.Width <= (1ull << 32) - titleVa;
@@ -3785,29 +3797,18 @@ void STDMETHODCALLTYPE ScarlettDevice::WriteUnorderedAccessViewX(
         rawView, static_cast<uint8_t>(rawViewRead), destination);
 }
 
-HRESULT STDMETHODCALLTYPE ScarlettDevice::RegisterAddressRangeX(void* device, const void* address, UINT pages, UINT64* out)
+HRESULT STDMETHODCALLTYPE ScarlettDevice::RegisterPagePoolX(ScarlettDevice* self, UINT64 address, UINT pages, HANDLE* out)
 {
-    if (!out) {
-        return E_POINTER;
-    }
-    *out = 0;
-    if (!address || !pages) {
-        return E_INVALIDARG;
-    }
-    pc_compat::ScarlettAddressRange range{};
-    const HRESULT hr = pc_compat::ValidateScarlettAddressRange(address, pages, &range);
-    const auto self = static_cast<ScarlettDevice*>(device);
-    const HRESULT registered = self->addressRanges->Register(address, pages, range);
-    if (FAILED(registered)) {
-        return registered;
-    }
-    *out = reinterpret_cast<UINT64>(address);
-    static std::atomic<uint64_t> s_addrRangeTrace{0};
-    if (pc_compat::ShouldSampleHotTrace(s_addrRangeTrace, FAILED(hr))) {
-        pc_compat::Trace("[pc_compat] Scarlett address range address=%p pages=%u validation=0x%08lX",
-                         address, pages, static_cast<DWORD>(hr));
-    }
-    return S_OK;
+    // GPU-only and reserved ranges are legal registrations. Every CPU
+    // consumer must independently prove that the bytes it accesses are live.
+    return self->addressRanges->Register(address, pages, out);
+}
+
+HRESULT STDMETHODCALLTYPE ScarlettDevice::UnregisterPagePoolX(ScarlettDevice* self, HANDLE handle)
+{
+    // Registration is coverage, not ownership of the XMem mapping or of
+    // native resources already retained by submitted command lists.
+    return self->addressRanges->Unregister(handle);
 }
 
 } // namespace pc_compat::d3d12_internal

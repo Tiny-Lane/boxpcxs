@@ -1223,9 +1223,10 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateFallbackBuffer(
 
 HRESULT ScarlettSrvBackingResolver::CreateZeroVramTagBuffer(
     UINT64 byteSize,
-    Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept
+    Microsoft::WRL::ComPtr<ID3D12Resource>& out, bool& outReserved) noexcept
 {
     out.Reset();
+    outReserved = false;
     if (!device_ || byteSize == 0ull) {
         return E_INVALIDARG;
     }
@@ -1238,6 +1239,7 @@ HRESULT ScarlettSrvBackingResolver::CreateZeroVramTagBuffer(
         &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
         IID_PPV_ARGS(out.GetAddressOf()));
     if (SUCCEEDED(hr) && out) {
+        outReserved = true;
         return S_OK;
     }
 
@@ -1267,44 +1269,19 @@ HRESULT ScarlettSrvBackingResolver::CreateZeroVramTagBuffer(
 
 HRESULT ScarlettSrvBackingResolver::EnsureTagBufferLocked() noexcept
 {
-    if (tagBuffer_) {
-        return S_OK;
-    }
+    if (tagBuffer_) return S_OK;
     Microsoft::WRL::ComPtr<ID3D12Resource> created;
-    const HRESULT hr = CreateZeroVramTagBuffer(kTagBufferBytes, created);
-    if (FAILED(hr) || !created) {
-        return FAILED(hr) ? hr : E_FAIL;
-    }
+    bool reserved = false;
+    const HRESULT hr = CreateZeroVramTagBuffer(kTagBufferBytes, created, reserved);
+    char message[192]{};
+    std::snprintf(message, sizeof(message),
+        "[pc_compat][srv_backing] tag buffer bytes=%llu reserved=%u hr=0x%08lX\n",
+        static_cast<unsigned long long>(kTagBufferBytes), reserved ? 1u : 0u,
+        static_cast<unsigned long>(hr));
+    OutputDebugStringA(message);
+    if (FAILED(hr) || !created) return FAILED(hr) ? hr : E_FAIL;
+    tagBuffer_ = std::move(created);
     srv_backing::g_tagBufCreationEpoch.fetch_add(1ull, std::memory_order_release);
-    std::atomic_ref<ID3D12Resource*>(*tagBuffer_.GetAddressOf()).store(
-        created.Detach(), std::memory_order_release);
-    return S_OK;
-}
-
-HRESULT ScarlettSrvBackingResolver::GetOrCreateTagBuffer(
-    Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept
-{
-    out.Reset();
-    if (ID3D12Resource* existing =
-            std::atomic_ref<ID3D12Resource*>(*tagBuffer_.GetAddressOf()).load(std::memory_order_acquire)) {
-        out = existing;
-        return S_OK;
-    }
-    // Create reserved tag buffer OUTSIDE mutex_ and double-check publish under lock.
-    Microsoft::WRL::ComPtr<ID3D12Resource> created;
-    const HRESULT hr = CreateZeroVramTagBuffer(kTagBufferBytes, created);
-    if (FAILED(hr) || !created) {
-        return FAILED(hr) ? hr : E_FAIL;
-    }
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!tagBuffer_) {
-            srv_backing::g_tagBufCreationEpoch.fetch_add(1ull, std::memory_order_release);
-            std::atomic_ref<ID3D12Resource*>(*tagBuffer_.GetAddressOf()).store(
-                created.Detach(), std::memory_order_release);
-        }
-        out = tagBuffer_;
-    }
     return S_OK;
 }
 

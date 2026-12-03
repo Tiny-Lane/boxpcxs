@@ -71,6 +71,7 @@ Invoke-BoxPcXsWithBuildTempEnv -TempDir $buildDir -Action {
         (Join-Path $parentDir 'common\runtime_context.h'),
         (Join-Path $parentDir 'common\pc_compat_config.h'),
         (Join-Path $parentDir 'common\srw_lock.h'),
+        (Join-Path $parentDir 'common\scarlett_page_mapping_abi.h'),
         (Join-Path $parentDir 'page_audit_ring.h'),
         (Join-Path $cpuIsaDir 'cpu_isa_compat.h')
     )
@@ -122,7 +123,7 @@ Invoke-BoxPcXsWithBuildTempEnv -TempDir $buildDir -Action {
         if (-not $SkipTests) {
             $testExe = Join-Path $buildDir 'xmem_test.exe'
             $testSrc = Join-Path $PSScriptRoot 'test.cpp'
-            $testInputsLatest = Get-LatestWriteTimeUtc @($testSrc, $cpuIsaLib, (Join-Path $PSScriptRoot 'xmem_write_watch.h'), (Join-Path $PSScriptRoot 'xmem_region_metadata.h'), (Join-Path $cpuIsaDir 'cpu_isa_compat.h'))
+            $testInputsLatest = Get-LatestWriteTimeUtc @($testSrc, $cpuIsaLib, (Join-Path $parentDir 'common\scarlett_page_mapping_abi.h'), (Join-Path $PSScriptRoot 'xmem_write_watch.h'), (Join-Path $PSScriptRoot 'xmem_region_metadata.h'), (Join-Path $cpuIsaDir 'cpu_isa_compat.h'))
             $needTestBuild = $Clean -or -not (Test-Path -LiteralPath $testExe -PathType Leaf) -or
                              ((Get-Item -LiteralPath $testExe).LastWriteTimeUtc -lt $testInputsLatest)
             if ($needTestBuild) {

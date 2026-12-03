@@ -1062,7 +1062,19 @@ int main() {
     // Heuristic windows must not consume unrelated readable pages after a hole.
     CHECK(!directory.LookupPageEntry(first + 2, entries[2]));
     CHECK(!directory.LookupPageEntry(first + 3, entries[3]));
-    CHECK(SUCCEEDED(ranges->Register(memory.ptr + 2 * pageBytes, 2, {})));
+    HANDLE pool = nullptr;
+    CHECK(SUCCEEDED(ranges->Register(address + 2 * pageBytes, 2, &pool)));
+    HANDLE duplicate = nullptr, overlap = nullptr;
+    CHECK(SUCCEEDED(ranges->Register(address + 2 * pageBytes, 2, &duplicate)));
+    CHECK(SUCCEEDED(ranges->Register(address + pageBytes, 2, &overlap)));
+    CHECK(pool && duplicate && overlap && pool != duplicate && pool != overlap);
+    CHECK(ranges->Contains(address + pageBytes, 3 * pageBytes));
+    CHECK(SUCCEEDED(ranges->Unregister(duplicate)));
+    CHECK(ranges->Unregister(duplicate) == E_INVALIDARG);
+    CHECK(SUCCEEDED(ranges->Unregister(overlap)));
+    CHECK(!ranges->Contains(address + pageBytes));
+    CHECK(ranges->Contains(address + 2 * pageBytes, 2 * pageBytes));
+    CHECK(ranges->SnapshotStats().registeredRanges == 1);
     // A traversal-only dispatch may name an address through constants and
     // have no root descriptors. This must bypass the steady-state fast path.
     const uint64_t traversalAddress = address + 2 * pageBytes + 256;
