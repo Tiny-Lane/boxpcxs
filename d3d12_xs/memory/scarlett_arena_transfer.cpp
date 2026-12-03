@@ -135,12 +135,33 @@ bool ScarlettTranslatedPageDirectory::Impl::SnapshotPendingUploadsLocked(
 
             if (stagingBytes != 0ull) {
                 out.arenaPayload.Allocate(static_cast<size_t>(stagingBytes));
+                // GPU destinations remain coalesced, but CPU baselines
+                // may occupy shared or relocated mirror slots. Walk the
+                // same sorted dirty pages to gather each span exactly.
+                size_t itemIndex = 0u;
                 for (const auto& span : out.arenaSpans) {
-                    const Arena& arena = arenas[span.arenaIndex];
-                    std::memcpy(
-                        out.arenaPayload.data() + span.stagingOffset,
-                        arena.cpuMirror + span.destination,
-                        static_cast<size_t>(span.byteCount));
+                    uint64_t copied = 0ull;
+                    while (copied < span.byteCount) {
+                        const uint64_t dest = span.destination + copied;
+                        while (itemIndex < items.size() &&
+                            (items[itemIndex].arenaIndex < span.arenaIndex ||
+                             (items[itemIndex].arenaIndex == span.arenaIndex &&
+                              uint64_t{items[itemIndex].offsetInArena} + kPageBytes <= dest))) {
+                            ++itemIndex;
+                        }
+                        if (itemIndex == items.size() ||
+                            items[itemIndex].arenaIndex != span.arenaIndex ||
+                            items[itemIndex].offsetInArena > dest) {
+                            throw std::logic_error("arena upload span has no CPU baseline");
+                        }
+                        const auto& item = items[itemIndex];
+                        const uint64_t within = dest - item.offsetInArena;
+                        const uint64_t count = (std::min)(span.byteCount - copied, kPageBytes - within);
+                        std::memcpy(out.arenaPayload.data() + span.stagingOffset + copied,
+                            ArenaMirrorDataLocked(item.page->mirrorSlot) + within,
+                            static_cast<size_t>(count));
+                        copied += count;
+                    }
                 }
                 const D3D12_RESOURCE_STATES afterState = finishInCommon
                     ? D3D12_RESOURCE_STATE_COMMON
@@ -1025,12 +1046,16 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PublishArenaReadbackImpl(
     // GPU-origin CPU publications must update the CPU baseline and bump
     // sampleCommitSeq under the directory mutex so concurrent out-of-lock
     // samplers retry instead of re-uploading stale bytes over newer GPU output.
+    // Publication can change the historical CPU baseline of this VA.
+    // Split a shared baseline before touching title memory; on allocation
+    // failure leave the publication retryable and do not alter either VA.
+    if (!EnsureWritableArenaMirrorLocked(held)) return E_OUTOFMEMORY;
     struct MirrorUpdate {
         uint64_t base = 0ull;
         uint8_t* mirror = nullptr;
         HeldArenaPage* page = nullptr;
         bool updated = false;
-    } update{base, arena.cpuMirror + held.offsetInArena, &held, false};
+    } update{base, ArenaMirrorDataLocked(held.mirrorSlot), &held, false};
 
     const HRESULT hr = record.Publish(
         [](void* context, UINT64 address, const std::byte* bytes, size_t count) noexcept {

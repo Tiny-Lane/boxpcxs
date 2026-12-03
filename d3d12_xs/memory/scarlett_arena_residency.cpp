@@ -121,6 +121,118 @@ uint32_t ScarlettTranslatedPageDirectory::Impl::MergeChangedDwords(
     return changed;
 }
 
+uint8_t* ScarlettTranslatedPageDirectory::Impl::ArenaMirrorDataLocked(FreeArenaSlot slot) noexcept
+{
+    return arenas[slot.arenaIndex].cpuMirror + slot.offsetInArena;
+}
+
+ScarlettTranslatedPageDirectory::Impl::MirrorPage&
+ScarlettTranslatedPageDirectory::Impl::ArenaMirrorPageLocked(FreeArenaSlot slot) noexcept
+{
+    return arenas[slot.arenaIndex].mirrorPages[slot.offsetInArena / kPageBytes];
+}
+
+void ScarlettTranslatedPageDirectory::Impl::UnindexArenaMirrorLocked(FreeArenaSlot slot) noexcept
+{
+    auto& mirror = ArenaMirrorPageLocked(slot);
+    if (mirror.indexedPfn) {
+        mirrorByPfn.erase(mirror.indexedPfn);
+        mirror.indexedPfn = 0ull;
+    }
+}
+
+bool ScarlettTranslatedPageDirectory::Impl::AcquireArenaMirrorLocked(
+    const uint8_t* bytes, uint64_t directPfn, FreeArenaSlot& out) noexcept
+{
+    if (directPfn) {
+        const auto it = mirrorByPfn.find(directPfn);
+        if (it != mirrorByPfn.end() &&
+            std::memcmp(ArenaMirrorDataLocked(it->second), bytes, kPageBytes) == 0) {
+            out = it->second;
+            ++ArenaMirrorPageLocked(out).owners;
+            return true;
+        }
+    }
+    if (freeMirrorSlots.empty()) return false;
+    const auto slot = freeMirrorSlots.back();
+    auto* const data = ArenaMirrorDataLocked(slot);
+    if (!::VirtualAlloc(data, kPageBytes, MEM_COMMIT, PAGE_READWRITE)) return false;
+    freeMirrorSlots.pop_back();
+    auto& arena = arenas[slot.arenaIndex];
+    auto& mirror = ArenaMirrorPageLocked(slot);
+    mirror.owners = 1u;
+    arena.mirrorCommittedBytes += kPageBytes;
+    std::memcpy(data, bytes, kPageBytes);
+    out = slot;
+    // The index is only an optimization. Failure to allocate index metadata
+    // leaves a valid, privately owned baseline.
+    if (directPfn) {
+        try {
+            const auto [it, inserted] = mirrorByPfn.try_emplace(directPfn, slot);
+            if (inserted) mirror.indexedPfn = directPfn;
+        } catch (...) {}
+    }
+    return true;
+}
+
+bool ScarlettTranslatedPageDirectory::Impl::ReleaseArenaMirrorLocked(FreeArenaSlot slot) noexcept
+{
+    auto& mirror = ArenaMirrorPageLocked(slot);
+    if (mirror.owners > 1u) {
+        --mirror.owners;
+        return true;
+    }
+    if (!::VirtualFree(ArenaMirrorDataLocked(slot), kPageBytes, MEM_DECOMMIT)) return false;
+    UnindexArenaMirrorLocked(slot);
+    mirror.owners = 0u;
+    arenas[slot.arenaIndex].mirrorCommittedBytes -= kPageBytes;
+    freeMirrorSlots.push_back(slot);
+    return true;
+}
+
+bool ScarlettTranslatedPageDirectory::Impl::EnsureWritableArenaMirrorLocked(HeldArenaPage& held) noexcept
+{
+    const auto old = held.mirrorSlot;
+    if (ArenaMirrorPageLocked(old).owners == 1u) {
+        UnindexArenaMirrorLocked(old);
+        return true;
+    }
+    // One mirror slot per possible GPU slot guarantees spare capacity when
+    // a shared baseline needs to diverge. Host commit can still fail.
+    FreeArenaSlot replacement{};
+    if (!AcquireArenaMirrorLocked(ArenaMirrorDataLocked(old), 0ull, replacement)) return false;
+    (void)ReleaseArenaMirrorLocked(old); // shared: cannot decommit/fail
+    held.mirrorSlot = replacement;
+    return true;
+}
+
+void ScarlettTranslatedPageDirectory::Impl::ShareArenaMirrorLocked(
+    HeldArenaPage& held, uint64_t directPfn) noexcept
+{
+    if (!directPfn) return;
+    const auto slot = held.mirrorSlot;
+    auto& mirror = ArenaMirrorPageLocked(slot);
+    if (mirror.indexedPfn == directPfn) return;
+    const auto existing = mirrorByPfn.find(directPfn);
+    if (existing != mirrorByPfn.end()) {
+        const auto candidate = existing->second;
+        if (std::memcmp(ArenaMirrorDataLocked(candidate), ArenaMirrorDataLocked(slot), kPageBytes) == 0) {
+            if (!ReleaseArenaMirrorLocked(slot)) return;
+            ++ArenaMirrorPageLocked(candidate).owners;
+            held.mirrorSlot = candidate;
+            return;
+        }
+        // Prefer the latest fully sampled baseline. Older snapshots remain
+        // owned by their respective VAs until they refresh or retire.
+        UnindexArenaMirrorLocked(candidate);
+    }
+    UnindexArenaMirrorLocked(slot);
+    try {
+        const auto [it, inserted] = mirrorByPfn.try_emplace(directPfn, slot);
+        if (inserted) mirror.indexedPfn = directPfn;
+    } catch (...) {}
+}
+
 bool ScarlettTranslatedPageDirectory::Impl::EnsureArenaSlotAvailable(
     std::unique_lock<std::mutex>& lock)
 {
@@ -187,7 +299,10 @@ bool ScarlettTranslatedPageDirectory::Impl::EnsureArenaSlotAvailable(
         } else {
             const uint32_t currentArenaCapacity = static_cast<uint32_t>(arenas.size()) * pagesPerArena;
             const size_t totalSlots = size_t{currentArenaCapacity} + allowedPages;
+            std::vector<MirrorPage> mirrorPages;
             try {
+                mirrorPages.resize(allowedPages);
+                freeMirrorSlots.reserve(totalSlots);
                 freeArenaSlots.reserve(totalSlots);
                 arenaPageOrder.reserve(totalSlots);
                 dirtyArenaPages.reserve(totalSlots);
@@ -213,6 +328,7 @@ bool ScarlettTranslatedPageDirectory::Impl::EnsureArenaSlotAvailable(
             Arena arena{};
             arena.gpuBuffer = std::move(gpuBuf);
             arena.cpuMirror = static_cast<uint8_t*>(cpuMem);
+            arena.mirrorPages = std::move(mirrorPages);
             arena.mirrorReservedBytes = arenaBytes;
             arena.copyIndex = copyIndex;
             arena.currentState = D3D12_RESOURCE_STATE_COMMON;
@@ -224,7 +340,9 @@ bool ScarlettTranslatedPageDirectory::Impl::EnsureArenaSlotAvailable(
 
             for (uint32_t i = allowedPages; i > 0u; --i) {
                 const uint32_t slotIdx = i - 1u;
-                freeArenaSlots.push_back(FreeArenaSlot{arenaIdx, slotIdx * kPageBytes});
+                const FreeArenaSlot slot{arenaIdx, slotIdx * kPageBytes};
+                freeArenaSlots.push_back(slot);
+                freeMirrorSlots.push_back(slot);
             }
             return true;
         }
@@ -280,11 +398,7 @@ bool ScarlettTranslatedPageDirectory::Impl::ReclaimArenaPageLocked(uint64_t page
     }
     // A leased page may still be sampled or read back by another queue. Only
     // decommit after the existing lifetime check, before publishing a free slot.
-    Arena& arena = arenas[it->second.arenaIndex];
-    if (!::VirtualFree(arena.cpuMirror + it->second.offsetInArena, kPageBytes, MEM_DECOMMIT)) {
-        return false;
-    }
-    arena.mirrorCommittedBytes -= kPageBytes;
+    if (!ReleaseArenaMirrorLocked(it->second.mirrorSlot)) return false;
     if (it->second.readOnlyGuardTracked) {
         ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(
             it->second.readOnlyGuardPrimaryPage, kPageBytes);
@@ -669,18 +783,20 @@ bool ScarlettTranslatedPageDirectory::Impl::MapPageWithLock(
         }
         return false;
     }
-    // The provisional node is invisible outside the directory lock. Publish
-    // it only after the exact slot's mirror backing has been committed.
-    uint8_t* const mirrorPage = arena.cpuMirror + slot.offsetInArena;
-    if (!::VirtualAlloc(mirrorPage, kPageBytes, MEM_COMMIT, PAGE_READWRITE)) {
+    // Explicit full-page PFN identity plus exact bytes can share a CPU
+    // baseline. Inferred peer mappings never participate in this index.
+    const auto& identity = capture->postIdentity;
+    const uint64_t directPfn = identity.kind == 1 && identity.aliasVa == pageStart &&
+        identity.stableMappingGen != 0ull &&
+        identity.stableMappingGen == capture->preIdentity.stableMappingGen &&
+        identity.stableMappingGen == mapped_identity::MappingGeneration() ? identity.pfn : 0ull;
+    if (!AcquireArenaMirrorLocked(capture->bytes.data(), directPfn, inserted->second.mirrorSlot)) {
         heldArenaPages.erase(inserted);
         if (capture->preArm.armed) {
             readOnlyPageGuard.DisarmRange(capture->preArm.primaryPage, kPageBytes);
         }
         return false;
     }
-    arena.mirrorCommittedBytes += kPageBytes;
-    std::memcpy(mirrorPage, capture->bytes.data(), kPageBytes);
     ++arenaInitialSnapshotPages;
     arenaPageOrder.push_back(pageIndex);
     dirtyArenaPages.push_back(pageIndex);
@@ -1339,16 +1455,51 @@ bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
         (outcome.allRead || !held.IsNeverUploaded());
     if (canMergeMirror) {
         const uint64_t mergeStart = QpcNow();
-        Arena& arena = arenas[held.arenaIndex];
-        uint8_t* mirrorBase = arena.cpuMirror + held.offsetInArena;
+        uint8_t* mirrorBase = ArenaMirrorDataLocked(held.mirrorSlot);
         const uint8_t* sampledData = scratchPool[outcome.scratchSlot].data();
         uint32_t mask = outcome.validPieceMask;
+        if (ArenaMirrorPageLocked(held.mirrorSlot).owners > 1u) {
+            bool differs = false;
+            for (uint32_t checkMask = mask; checkMask; checkMask &= checkMask - 1u) {
+                const uint32_t off = static_cast<uint32_t>(std::countr_zero(checkMask)) * kMergePieceBytes;
+                if (std::memcmp(sampledData + off, mirrorBase + off, kMergePieceBytes) != 0) {
+                    differs = true;
+                    break;
+                }
+            }
+            if (!differs) {
+                mask = 0u;
+            } else {
+                if (!EnsureWritableArenaMirrorLocked(held)) {
+                    if (outcome.roGuardArm.armed)
+                        readOnlyPageGuard.DisarmRange(outcome.roGuardArm.primaryPage, kPageBytes);
+                    held.readOnlyGuardTracked = false;
+                    held.lastLookedFrame = UINT64_MAX;
+                    ++held.sampleCommitSeq;
+                    outNeedsRetry = true;
+                    outComplete = false;
+                    return false;
+                }
+                mirrorBase = ArenaMirrorDataLocked(held.mirrorSlot);
+            }
+        }
         while (mask != 0u) {
             const uint32_t pieceIdx = static_cast<uint32_t>(std::countr_zero(mask));
             mask &= (mask - 1u);
             const uint32_t off = pieceIdx * kMergePieceBytes;
             changedDwords += MergeChangedDwords(
                 sampledData + off, mirrorBase + off, off, held);
+        }
+        if (changedDwords) UnindexArenaMirrorLocked(held.mirrorSlot);
+        // Rejoin converged baselines only after a full stable direct sample.
+        // Each VA keeps its own dirty words and its own GPU allocation.
+        const auto& identity = outcome.postIdentity;
+        constexpr uint32_t fullMask = (1u << (kPageBytes / kMergePieceBytes)) - 1u;
+        if (outcome.allRead && outcome.validPieceMask == fullMask && identity.kind == 1 &&
+            identity.aliasVa == (outcome.page << kPageShift) &&
+            identity.stableMappingGen != 0ull &&
+            identity.stableMappingGen == mapped_identity::MappingGeneration()) {
+            ShareArenaMirrorLocked(held, identity.pfn);
         }
         arenaReadMergeUs += QpcDeltaUs(mergeStart, QpcNow());
     }

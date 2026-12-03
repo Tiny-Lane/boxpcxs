@@ -1133,12 +1133,13 @@ static int CheckPhysicalAliasArenaStress(ID3D12Device* device, bool requireXmem)
     };
     CHECK(verify());
     const auto firstStats = dir.SnapshotStats();
-    CHECK(firstStats.arenaPageCount == 2 * pages && firstStats.arenaMirrorCommittedBytes == 2 * bytes);
+    CHECK(firstStats.arenaPageCount == 2 * pages && firstStats.arenaMirrorCommittedBytes == bytes);
     // Write through the second explicit alias without a mapping generation
     // change. Neither independent arena copy may reuse a stale guard proof.
     fill(b, 0x3456789au);
     CHECK(firstA.SameObservation(mapped_identity::QueryDirectPhysicalSpan(vaA, bytes)));
     CHECK(verify());
+    CHECK(dir.SnapshotStats().arenaMirrorCommittedBytes == bytes);
     // Change only alias B; the original VA must continue to read its old PFNs.
     CHECK(map(b, pages, pfns + pages) == b);
     XMEM_COMPAT_MEMORY_ACCOUNTING remapped{};
@@ -1147,13 +1148,60 @@ static int CheckPhysicalAliasArenaStress(ID3D12Device* device, bool requireXmem)
     CHECK(!firstA.SamePhysicalBytes(mapped_identity::QueryDirectPhysicalSpan(vaB, bytes)));
     CHECK(!firstB.SameObservation(mapped_identity::QueryDirectPhysicalSpan(vaB, bytes)));
     CHECK(verify());
+    CHECK(dir.SnapshotStats().arenaMirrorCommittedBytes == 2 * bytes);
     CHECK(map(b, pages, pfns) == b);
     const auto again = mapped_identity::QueryDirectPhysicalSpan(vaB, bytes);
     CHECK(firstB.SamePhysicalBytes(again) && !firstB.SameObservation(again));
     fill(b, 0x87654321u);
     CHECK(verify());
-    // Exercise real physical and mirror retirement after all GPU work has completed.
-    for (const UINT64 index : refs) CHECK(dir.UnmapArenaPage(index));
+    CHECK(dir.SnapshotStats().arenaMirrorCommittedBytes == bytes);
+    // GPU writes must split a shared historical CPU baseline before
+    // publishing a delta; a neighboring CPU write must remain intact.
+    {
+        const uint64_t pageA = vaA / page;
+        auto arena = dir.ArenaResourceForTesting(pageA);
+        PageDirectoryEntry entry{};
+        CHECK(arena && dir.LookupPageEntry(pageA, entry));
+        ScarlettTranslatedPageDirectory::ArenaReadbackBatch batch;
+        CHECK(dir.PrepareArenaReadback(qd.Type, {pageA}, batch) == S_OK);
+        CHECK(batch.records.size() == 1 && submit(batch.before.list.Get()));
+        constexpr uint32_t gpuWord = 0xfaceb00cu;
+        constexpr uint32_t cpuWord = 0x10293847u;
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+        hp.CreationNodeMask = hp.VisibleNodeMask = 1;
+        auto uploadDesc = desc;
+        uploadDesc.Width = sizeof(gpuWord);
+        ComPtr<ID3D12Resource> source;
+        CHECK(SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &uploadDesc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&source))));
+        void* dst = nullptr;
+        const D3D12_RANGE noRead{0,0};
+        CHECK(SUCCEEDED(source->Map(0, &noRead, &dst)) && dst);
+        std::memcpy(dst, &gpuWord, sizeof(gpuWord));
+        source->Unmap(0, nullptr);
+        CHECK(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr)));
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {arena.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+        list->ResourceBarrier(1, &barrier);
+        list->CopyBufferRegion(arena.Get(), entry.byteOffsetInCopy, source.Get(), 0, sizeof(gpuWord));
+        CHECK(SUCCEEDED(list->Close()) && submit(list.Get()));
+        std::memcpy(b + sizeof(uint32_t), &cpuWord, sizeof(cpuWord));
+        CHECK(submit(batch.after.list.Get()));
+        CHECK(dir.PublishArenaReadback(batch.records[0]) == S_OK);
+        CHECK(std::memcmp(a, &gpuWord, sizeof(gpuWord)) == 0 &&
+              std::memcmp(b + sizeof(uint32_t), &cpuWord, sizeof(cpuWord)) == 0);
+        CHECK(dir.SnapshotStats().arenaMirrorCommittedBytes == bytes + page);
+        CHECK(verify());
+        CHECK(dir.SnapshotStats().arenaMirrorCommittedBytes == bytes);
+    }
+    // Removing the first VA must not retire a shared CPU baseline still
+    // needed by the other VA. Release the remaining owner last.
+    for (ULONG_PTR i = 0; i < pages; ++i) CHECK(dir.UnmapArenaPage(vaA / page + i));
+    CHECK(dir.SnapshotStats().arenaMirrorCommittedBytes == bytes);
+    for (ULONG_PTR i = 0; i < pages; ++i) CHECK(dir.UnmapArenaPage(vaB / page + i));
     const auto finalStats = dir.SnapshotStats();
     CHECK(finalStats.arenaPageCount == 0 && finalStats.arenaMirrorCommittedBytes == 0);
     CHECK(map(a, pages, nullptr) == a && map(b, pages, nullptr) == b);
@@ -1161,11 +1209,12 @@ static int CheckPhysicalAliasArenaStress(ID3D12Device* device, bool requireXmem)
     CHECK(freePages(2 * pages, pfns) && accounting(&released));
     CHECK(released.sectionCommittedBytes == before.sectionCommittedBytes &&
           released.physicalBytes == before.physicalBytes);
-    std::printf("PASS: physical alias stress, 4 x %llu GPU readback bytes, XMem initial section delta=%llu, remapped section delta=%llu, arena mirror peak=%llu, final section/mirror delta=0\n",
+    std::printf("PASS: physical alias stress, 5 x %llu GPU readback bytes, XMem initial section delta=%llu, remapped section delta=%llu, arena shared mirror=%llu, remapped mirror=%llu, final section/mirror delta=0\n",
         static_cast<unsigned long long>(2 * bytes),
         static_cast<unsigned long long>(mapped.sectionCommittedBytes - before.sectionCommittedBytes),
         static_cast<unsigned long long>(remapped.sectionCommittedBytes - before.sectionCommittedBytes),
-        static_cast<unsigned long long>(firstStats.arenaMirrorCommittedBytes));
+        static_cast<unsigned long long>(firstStats.arenaMirrorCommittedBytes),
+        static_cast<unsigned long long>(2 * bytes));
     return 0;
 }
 

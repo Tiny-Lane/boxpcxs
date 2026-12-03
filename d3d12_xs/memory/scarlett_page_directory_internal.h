@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -333,8 +334,14 @@ struct ScarlettTranslatedPageDirectory::Impl {
         std::vector<uint64_t> mappedPages;
     };
 
+    struct MirrorPage {
+        uint32_t owners = 0u;
+        uint64_t indexedPfn = 0ull;
+    };
+
     struct Arena {
         Microsoft::WRL::ComPtr<ID3D12Resource> gpuBuffer;
+        std::vector<MirrorPage> mirrorPages;
         uint8_t* cpuMirror = nullptr;
         uint64_t mirrorReservedBytes = 0ull;
         uint64_t mirrorCommittedBytes = 0ull;
@@ -357,6 +364,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
         uint32_t copyIndex = 0u;
         uint32_t arenaIndex = 0u;
         uint32_t offsetInArena = 0u;
+        // CPU baseline storage is independent of the writable GPU slot.
+        FreeArenaSlot mirrorSlot{UINT32_MAX, 0u};
         uint64_t lastWriteWatchEpoch = 0ull;
         uint64_t lastJournalStripeEpoch = 0ull;
         bool watchJournalAdvance = false;
@@ -524,6 +533,14 @@ struct ScarlettTranslatedPageDirectory::Impl {
     static uint32_t MergeChangedDwords(
         const uint8_t* titlePiece, uint8_t* mirrorPiece, uint32_t pieceOffset, HeldArenaPage& held) noexcept;
     bool EnsureArenaSlotAvailable(std::unique_lock<std::mutex>& lock);
+    [[nodiscard]] uint8_t* ArenaMirrorDataLocked(FreeArenaSlot slot) noexcept;
+    [[nodiscard]] MirrorPage& ArenaMirrorPageLocked(FreeArenaSlot slot) noexcept;
+    void UnindexArenaMirrorLocked(FreeArenaSlot slot) noexcept;
+    bool AcquireArenaMirrorLocked(const uint8_t* bytes, uint64_t directPfn,
+                                  FreeArenaSlot& out) noexcept;
+    bool ReleaseArenaMirrorLocked(FreeArenaSlot slot) noexcept;
+    bool EnsureWritableArenaMirrorLocked(HeldArenaPage& held) noexcept;
+    void ShareArenaMirrorLocked(HeldArenaPage& held, uint64_t directPfn) noexcept;
     bool MapPageWithLock(
         std::unique_lock<std::mutex>& lock,
         uint64_t pageIndex,
@@ -685,6 +702,10 @@ struct ScarlettTranslatedPageDirectory::Impl {
     size_t pendingNativeDescriptorHead = 0u;
     std::vector<Arena> arenas;
     std::vector<FreeArenaSlot> freeArenaSlots;
+    std::vector<FreeArenaSlot> freeMirrorSlots;
+    // Index only live, exact CPU baselines of explicit physical pages.
+    // No entries or committed memory survive the final mirror owner.
+    std::unordered_map<uint64_t, FreeArenaSlot> mirrorByPfn;
     std::unordered_map<uint64_t, HeldArenaPage> heldArenaPages;
     std::unordered_map<uint64_t, BvhOutputCompletion> arenaBvhCompletions;
     std::vector<uint64_t> arenaPageOrder;

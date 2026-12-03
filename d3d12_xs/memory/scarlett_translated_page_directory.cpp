@@ -965,6 +965,8 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.arenaPageOrder.clear();
     m.arenaSweepCursor = 0u;
     m.freeArenaSlots.clear();
+    m.freeMirrorSlots.clear();
+    m.mirrorByPfn.clear();
     m.copyIndexByNative.clear();
     m.copies.clear();
     m.nativeSubmissionEpoch.Reset();
