@@ -37,7 +37,7 @@ Fn Slot(void* obj, size_t offset)
 
 bool CheckStorageAndNetworking(HMODULE mod)
 {
-    using QueryFn = HRESULT(WINAPI*)(const GUID*, const GUID*, void**);
+    using QueryFn = HRESULT(WINAPI*)(const GUID&, const GUID&, void**);
     const auto query = reinterpret_cast<QueryFn>(GetProcAddress(mod, "QueryApiImpl"));
     CHECK(query);
     constexpr GUID plsApi{0xf4faf4d4, 0x2d04, 0x4fce, {0xb3,0xe0,0x47,0x4a,0x71,0x3a,0x3e,0x84}};
@@ -45,7 +45,7 @@ bool CheckStorageAndNetworking(HMODULE mod)
     constexpr GUID netApi{0x37e56907, 0x2f10, 0x41e8, {0xb7,0x2f,0x36,0xed,0xb1,0x85,0x33,0x1a}};
     constexpr GUID netIid{0xbf2346b2, 0x39af, 0x4658, {0xb5,0xea,0x44,0x71,0x3c,0x7e,0x83,0xb3}};
     void* obj = nullptr;
-    CHECK(query(&plsApi, &plsIid, &obj) == S_OK && obj);
+    CHECK(query(plsApi, plsIid, &obj) == S_OK && obj);
     const auto pathSize = Slot<HRESULT(WINAPI*)(void*, size_t*)>(obj, 0x18);
     const auto path = Slot<HRESULT(WINAPI*)(void*, size_t, char*, size_t*)>(obj, 0x20);
     const auto space = Slot<HRESULT(WINAPI*)(void*, XPersistentLocalStorageSpaceInfo*)>(obj, 0x28);
@@ -84,7 +84,7 @@ bool CheckStorageAndNetworking(HMODULE mod)
     CHECK(Slot<ULONG(WINAPI*)(void*)>(obj, 0x10)(obj) == 0);
 
     obj = nullptr;
-    CHECK(query(&netApi, &netIid, &obj) == S_OK && obj);
+    CHECK(query(netApi, netIid, &obj) == S_OK && obj);
     XNetworkingConnectivityHint hint{};
     CHECK(Slot<HRESULT(WINAPI*)(void*, XNetworkingConnectivityHint*)>(obj, 0x78)(obj, &hint) == S_OK);
     CHECK(hint.networkInitialized && !hint.roaming);

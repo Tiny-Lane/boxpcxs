@@ -100,15 +100,11 @@ void ResolveBaseOsVersions(XVersionLayout& outOs, XVersionLayout& outHost) noexc
     static const CachedVersions s_versions = []() noexcept -> CachedVersions {
         CachedVersions res{kMinScarlettOsVersion, kMinScarlettOsVersion};
         if (EnsureReal()) {
-            FARPROC realQuery = GetRealQueryApi();
+            const auto realQuery = GetRealQueryApi();
             if (realQuery) {
                 void* obj = nullptr;
-                const auto fn = reinterpret_cast<Fn4>(realQuery);
-                const std::uint64_t hr =
-                    fn(reinterpret_cast<std::uint64_t>(&kIidAnalyticsInfo),
-                       reinterpret_cast<std::uint64_t>(&kIidAnalyticsInfo),
-                       reinterpret_cast<std::uint64_t>(&obj), 0);
-                if (SUCCEEDED(static_cast<HRESULT>(hr)) && obj) {
+                const HRESULT hr = realQuery(kIidAnalyticsInfo, kIidAnalyticsInfo, &obj);
+                if (SUCCEEDED(hr) && obj) {
                     using GetInfoFn =
                         XSystemAnalyticsInfoLayout*(WINAPI*)(void*, XSystemAnalyticsInfoLayout*);
                     using ReleaseFn = ULONG(WINAPI*)(void*);

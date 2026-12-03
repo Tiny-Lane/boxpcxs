@@ -53,8 +53,7 @@ struct XGameSaveBlob
 };
 static_assert(sizeof(XGameSaveBlob) == 24);
 
-using QueryApiImplFn = std::uint64_t(WINAPI*)(std::uint64_t, std::uint64_t, std::uint64_t,
-                                              std::uint64_t);
+using QueryApiImplFn = HRESULT(WINAPI*)(const GUID&, const GUID&, void**);
 using ContainerCallback = bool(CALLBACK*)(const XGameSaveContainerInfo*, void*);
 using BlobCallback = bool(CALLBACK*)(const XGameSaveBlobInfo*, void*);
 
@@ -107,19 +106,17 @@ int main()
     CHECK(queryApi != nullptr);
 
     void* gs = nullptr;
-    CHECK(static_cast<HRESULT>(queryApi(0, reinterpret_cast<std::uint64_t>(&kIidGameSave),
-                                        reinterpret_cast<std::uint64_t>(&gs), 0)) == S_OK);
+    constexpr GUID apiGameSave{0x704c3f58,0xe629,0x4cc2,{0xb1,0x97,0x30,0x51,0x1b,0x99,0x6f,0xe2}};
+    CHECK(queryApi(apiGameSave, kIidGameSave, &gs) == S_OK);
     CHECK(gs != nullptr);
 
     void* gs2 = nullptr;
-    CHECK(static_cast<HRESULT>(queryApi(0, reinterpret_cast<std::uint64_t>(&kIidGameSaveProvider),
-                                        reinterpret_cast<std::uint64_t>(&gs2), 0)) == S_OK);
+    constexpr GUID apiGameSave2{0x704c3f58,0xe629,0x4cc2,{0xb1,0x97,0x30,0x51,0x1b,0x99,0x6f,0xe2}};
+    CHECK(queryApi(apiGameSave2, kIidGameSaveProvider, &gs2) == S_OK);
     CHECK(gs2 != nullptr);
 
     void* asyncApi = nullptr;
-    CHECK(static_cast<HRESULT>(queryApi(reinterpret_cast<std::uint64_t>(&kIidAsyncApi),
-                                        reinterpret_cast<std::uint64_t>(&kIidAsyncApi),
-                                        reinterpret_cast<std::uint64_t>(&asyncApi), 0)) == S_OK);
+    CHECK(queryApi(kIidAsyncApi, kIidAsyncApi, &asyncApi) == S_OK);
     CHECK(asyncApi != nullptr);
 
     using FnAsyncGetStatus = HRESULT(WINAPI*)(void*, XAsyncBlock*, bool);

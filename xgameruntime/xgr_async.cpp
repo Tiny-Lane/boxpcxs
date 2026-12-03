@@ -232,18 +232,11 @@ void* GetRealAsyncApi() noexcept
         if (!EnsureReal()) {
             return nullptr;
         }
-        FARPROC realQuery = GetRealQueryApi();
-        if (!realQuery) {
-            return nullptr;
-        }
+        const auto realQuery = GetRealQueryApi();
+        if (!realQuery) return nullptr;
         void* obj = nullptr;
-        const auto fn = reinterpret_cast<Fn4>(realQuery);
-        const std::uint64_t hr = fn(
-            reinterpret_cast<std::uint64_t>(&kIidAsyncApi),
-            reinterpret_cast<std::uint64_t>(&kIidAsyncApi),
-            reinterpret_cast<std::uint64_t>(&obj),
-            0);
-        if (static_cast<HRESULT>(hr) >= 0 && obj) {
+        const HRESULT hr = realQuery(kIidAsyncApi, kIidAsyncApi, &obj);
+        if (SUCCEEDED(hr) && obj) {
             return obj;
         }
         return nullptr;

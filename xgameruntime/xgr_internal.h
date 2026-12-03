@@ -11,8 +11,8 @@ namespace xgr {
 constexpr std::size_t kStubSlots = 0x1000 / sizeof(void*);
 constexpr std::size_t kTracedSlots = 128;
 
-using Fn4 = std::uint64_t (*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
-using Fn0 = std::uint64_t (*)(void);
+// Derived from SDK 261000 xgameruntime.lib g_queryApiImpl symbol.
+using QueryApiFn = HRESULT (WINAPI*)(const GUID&, const GUID&, void**);
 
 struct StubObject
 {
@@ -81,7 +81,7 @@ bool MockEnabled() noexcept;
 bool PackageForwarded() noexcept;
 void Trace(const char* format, ...) noexcept;
 bool EnsureReal() noexcept;
-FARPROC GetRealQueryApi() noexcept;
+QueryApiFn GetRealQueryApi() noexcept;
 
 // Async completion and shared COM stub vtable builders (xgr_async.cpp).
 HRESULT ScheduleAsyncCompletion(XAsyncBlockLayout* async, HRESULT resultHr = S_OK,

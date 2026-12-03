@@ -96,8 +96,7 @@ struct StoreGameLicense
     std::int64_t expirationDate;
 };
 
-using QueryApiImplFn = std::uint64_t(WINAPI*)(std::uint64_t, std::uint64_t, std::uint64_t,
-                                              std::uint64_t);
+using QueryApiImplFn = HRESULT(WINAPI*)(const GUID&, const GUID&, void**);
 
 template <typename Fn>
 Fn Slot(void* obj, std::size_t byteOffset)
@@ -190,9 +189,7 @@ int main()
 
     auto queryIid = [&](const GUID& iid) -> void* {
         void* out = nullptr;
-        const HRESULT hr = static_cast<HRESULT>(
-            queryApi(0, reinterpret_cast<std::uint64_t>(&iid), reinterpret_cast<std::uint64_t>(&out),
-                     0));
+        const HRESULT hr = queryApi(iid, iid, &out);
         return SUCCEEDED(hr) ? out : nullptr;
     };
 
@@ -221,8 +218,7 @@ int main()
     CHECK(qiOut == users);
     CHECK(Slot<FnRef>(users, 0x10)(users) == 1);
     void* unknownOut = users;
-    CHECK(FAILED(static_cast<HRESULT>(queryApi(reinterpret_cast<std::uint64_t>(&unknown), reinterpret_cast<std::uint64_t>(&unknown),
-                                                reinterpret_cast<std::uint64_t>(&unknownOut), 0))));
+    CHECK(FAILED(queryApi(unknown, unknown, &unknownOut)));
     CHECK(unknownOut == nullptr);
     for (int i = 0; i < 100; ++i) {
         void* temporary = queryIid(kIidUsers);
