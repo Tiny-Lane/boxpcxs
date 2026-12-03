@@ -28,5 +28,6 @@ EXPORTS
     XMemCompatResetWriteWatch
     XMemCompatHasWriteWatch
     XMemCompatQueryRegionMetadata
+    XMemCompatQueryMemoryAccounting
     XMemCompatHasSystemProfileHooks
     g_xmemPageAuditRing DATA

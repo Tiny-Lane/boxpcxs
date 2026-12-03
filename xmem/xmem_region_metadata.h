@@ -64,6 +64,27 @@ BOOL WINAPI XMemCompatQueryRegionMetadata(
     UINT64 address,
     XMEM_COMPAT_REGION_METADATA* outMetadata);
 
+/* Non-blocking accounting snapshot. Logical title allocation sizes and
+ * live XMem-owned section commitment are different, overlapping views.
+ * Section bytes are counted once per SectionBlock, not per mapped alias.
+ * Exported/imported OS section leases outside XMem ownership are excluded.
+ * Fields are atomic samples, not one globally synchronized transaction. */
+typedef struct _XMEM_COMPAT_MEMORY_ACCOUNTING {
+    UINT32 structSize;
+    UINT32 reserved;
+    UINT64 conventionalBytes;
+    UINT64 physicalBytes;
+    UINT64 virtualBytes;
+    UINT64 gpuOptimalBytes;
+    UINT64 sectionCount;
+    UINT64 sectionBytes;
+    UINT64 sectionCommittedBytes;
+    UINT64 demandSectionBytes;
+    UINT64 demandCommittedBytes;
+} XMEM_COMPAT_MEMORY_ACCOUNTING;
+
+BOOL WINAPI XMemCompatQueryMemoryAccounting(XMEM_COMPAT_MEMORY_ACCOUNTING* outAccounting);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

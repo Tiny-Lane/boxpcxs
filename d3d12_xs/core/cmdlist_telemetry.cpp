@@ -12,6 +12,7 @@
 #include "../translated/translated_graphics_bridge.h"
 #include "../translated/translated_root_signature_cache.h"
 #include "uma/uma_buffer_refresh.h"
+#include "../../xmem/xmem_region_metadata.h"
 
 #include <algorithm>
 #include <array>
@@ -885,6 +886,30 @@ private:
                 static_cast<unsigned long long>(rawDescWork[6]),
                 static_cast<unsigned long long>(rawDescWork[7])));
 
+            // Snapshot without reconciling mappings or draining deferred
+            // unmaps. The title logical counters and section commitment are
+            // separate accounting dimensions and must not be summed.
+            if (const HMODULE xmem = GetModuleHandleW(L"xmem.dll")) {
+                using QueryAccounting = BOOL (WINAPI*)(XMEM_COMPAT_MEMORY_ACCOUNTING*);
+                const auto query = reinterpret_cast<QueryAccounting>(
+                    GetProcAddress(xmem, "XMemCompatQueryMemoryAccounting"));
+                XMEM_COMPAT_MEMORY_ACCOUNTING a{};
+                if (query && query(&a)) {
+                    appendFmt(std::snprintf(line, sizeof(line),
+                        "[pc_compat][xmem_accounting] conventionalBytes=%llu physicalBytes=%llu virtualBytes=%llu "
+                        "gpuOptimalBytes=%llu sectionCount=%llu sectionBytes=%llu sectionCommittedBytes=%llu "
+                        "demandSectionBytes=%llu demandCommittedBytes=%llu\n",
+                        static_cast<unsigned long long>(a.conventionalBytes),
+                        static_cast<unsigned long long>(a.physicalBytes),
+                        static_cast<unsigned long long>(a.virtualBytes),
+                        static_cast<unsigned long long>(a.gpuOptimalBytes),
+                        static_cast<unsigned long long>(a.sectionCount),
+                        static_cast<unsigned long long>(a.sectionBytes),
+                        static_cast<unsigned long long>(a.sectionCommittedBytes),
+                        static_cast<unsigned long long>(a.demandSectionBytes),
+                        static_cast<unsigned long long>(a.demandCommittedBytes)));
+                }
+            }
             AppendExecSubphaseAndVramTelemetryLines(out, msPerTick);
             {
                 const auto allocStats = pc_compat::ScarlettCommandAllocator::GetRebuildStats();

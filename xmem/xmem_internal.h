@@ -459,16 +459,7 @@ struct SectionBlock {
     std::mutex viewInitMutex;
 
     SectionBlock(HANDLE h, SIZE_T bytes, bool isDemandCommit = false) noexcept;
-    ~SectionBlock() {
-        uint8_t* view = persistentView.load(std::memory_order_relaxed);
-        if (view) {
-            UnmapViewOfFile(view);
-            persistentView.store(nullptr, std::memory_order_relaxed);
-        }
-        if (handle) {
-            CloseHandle(handle);
-        }
-    }
+    ~SectionBlock() noexcept;
 
     SectionBlock(const SectionBlock&) = delete;
     SectionBlock& operator=(const SectionBlock&) = delete;
@@ -484,6 +475,8 @@ struct SectionBlock {
         DWORD commitProtect) noexcept;
     uint8_t* EnsurePersistentView() noexcept;
 };
+
+void SnapshotSectionAccounting(XMEM_COMPAT_MEMORY_ACCOUNTING& out) noexcept;
 
 struct PhysicalPageRecord {
     ULONG_PTR pfn = 0;

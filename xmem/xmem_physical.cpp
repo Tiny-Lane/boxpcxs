@@ -760,6 +760,11 @@ BOOL WINAPI XMemAllocatePhysicalPages(
     }
 
     auto sectionBlock = std::make_shared<SectionBlock>(hSection, sectionBytes, useDemandCommit);
+    if (useDemandCommit && !sectionBlock->committedPages) {
+        *NumberOfPages = 0;
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     auto& state = State();
     ULONG_PTR firstPfn = 0;
     const ULONG_PTR pfnStride = static_cast<ULONG_PTR>(pageSize / kPage4KiB);

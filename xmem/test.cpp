@@ -1369,6 +1369,58 @@ bool TestGdkxAttributesAndRegionMetadata(HMODULE xmem, const XMemExports& api) {
 
 } // namespace
 
+static bool TestPhysicalSectionAccounting(HMODULE dll, const XMemExports& api) {
+    using QueryFn = BOOL (WINAPI*)(XMEM_COMPAT_MEMORY_ACCOUNTING*);
+    const auto query = reinterpret_cast<QueryFn>(GetProcAddress(dll, "XMemCompatQueryMemoryAccounting"));
+    CHECK(query, "physical accounting export missing");
+    XMEM_COMPAT_MEMORY_ACCOUNTING before{}, allocated{}, partial{}, released{};
+    CHECK(query(&before), "initial accounting snapshot");
+    ULONG_PTR pfns[2]{}, count = 2;
+    CHECK(api.XMemAllocatePhysicalPages(kXboxXMemGpuOptBwReq, &count, pfns) && count == 2,
+          "accounting allocation");
+    CHECK(query(&allocated) && allocated.sectionCount == before.sectionCount + 1 &&
+          allocated.sectionBytes == before.sectionBytes + 2 * kPage64KiB &&
+          allocated.sectionCommittedBytes == before.sectionCommittedBytes + 2 * kPage64KiB &&
+          allocated.physicalBytes == before.physicalBytes + 2 * kPage64KiB,
+          "eager section accounted exactly once");
+    CHECK(api.XMemFreePhysicalPages(1, pfns) && query(&partial) &&
+          partial.physicalBytes == before.physicalBytes + kPage64KiB &&
+          partial.sectionCommittedBytes == allocated.sectionCommittedBytes &&
+          partial.sectionCount == allocated.sectionCount,
+          "partial physical free retains whole section commitment");
+    CHECK(api.XMemFreePhysicalPages(1, pfns + 1) && query(&released) &&
+          released.sectionCommittedBytes == before.sectionCommittedBytes &&
+          released.sectionBytes == before.sectionBytes && released.sectionCount == before.sectionCount &&
+          released.physicalBytes == before.physicalBytes, "last PFN releases section charge");
+
+    constexpr ULONG_PTR n = 4096;
+    std::vector<ULONG_PTR> pages(n);
+    count = n;
+    CHECK(api.XMemAllocatePhysicalPages(kXboxXMemStdBwPref, &count, pages.data()) && count == n,
+          "demand accounting allocation");
+    CHECK(query(&allocated) && allocated.demandSectionBytes == before.demandSectionBytes + n * kPage64KiB &&
+          allocated.demandCommittedBytes == before.demandCommittedBytes,
+          "reserved physical pages do not commit host backing");
+    auto* a = api.XMemVirtualAlloc(nullptr, kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE);
+    auto* b = api.XMemVirtualAlloc(nullptr, kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE);
+    CHECK(a && b && api.XMemMapPhysicalPages(a, 1, pages.data()) == a &&
+          query(&partial) && partial.demandCommittedBytes == before.demandCommittedBytes + kPage64KiB,
+          "single mapped physical page commits one page");
+    CHECK(api.XMemMapPhysicalPages(b, 1, pages.data()) == b &&
+          query(&released) && released.sectionCommittedBytes == partial.sectionCommittedBytes &&
+          released.sectionCount == partial.sectionCount, "alias does not duplicate section commitment");
+    CHECK(api.XMemMapPhysicalPages(a, 1, nullptr) == a &&
+          api.XMemMapPhysicalPages(b, 1, nullptr) == b &&
+          VirtualFree(a, 0, MEM_RELEASE) && VirtualFree(b, 0, MEM_RELEASE) &&
+          api.XMemFreePhysicalPages(n, pages.data()), "accounting demand cleanup");
+    CHECK(query(&released) && released.sectionCount == before.sectionCount &&
+          released.demandSectionBytes == before.demandSectionBytes &&
+          released.demandCommittedBytes == before.demandCommittedBytes,
+          "demand section final release");
+    std::puts("PASS: physical section commitment, partial free, demand reserve and alias accounting");
+    return true;
+}
+
 int main() {
     if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)) {
         std::fprintf(stderr, "FAIL: SetDefaultDllDirectories err=%lu\n", GetLastError());
@@ -1391,7 +1443,8 @@ int main() {
         TestSplitGraphicsPool(xmem, api) &&
         TestPhysicalPagesAndCompatBridge(xmem, api) &&
         TestWriteWatch(xmem, api) &&
-        TestGdkxAttributesAndRegionMetadata(xmem, api);
+        TestGdkxAttributesAndRegionMetadata(xmem, api) &&
+        TestPhysicalSectionAccounting(xmem, api);
     FreeLibrary(xmem);
     if (ok) {
         std::puts("ALL XMEM TESTS PASSED");

@@ -1796,6 +1796,24 @@ BOOL WINAPI XMemCompatResetWriteWatch(
     return FALSE;
 }
 
+BOOL WINAPI XMemCompatQueryMemoryAccounting(XMEM_COMPAT_MEMORY_ACCOUNTING* outAccounting) {
+    if (!outAccounting ||
+        (outAccounting->structSize != 0u && outAccounting->structSize < sizeof(*outAccounting))) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    XMEM_COMPAT_MEMORY_ACCOUNTING snapshot{};
+    snapshot.structSize = static_cast<UINT32>(sizeof(snapshot));
+    auto& state = State();
+    snapshot.conventionalBytes = state.conventionalCurrentBytes.load(std::memory_order_relaxed);
+    snapshot.physicalBytes = state.physicalCurrentBytes.load(std::memory_order_relaxed);
+    snapshot.virtualBytes = state.virtualCurrentBytes.load(std::memory_order_relaxed);
+    snapshot.gpuOptimalBytes = state.gpuOptimalCurrentBytes.load(std::memory_order_relaxed);
+    SnapshotSectionAccounting(snapshot);
+    *outAccounting = snapshot;
+    return TRUE;
+}
+
 BOOL WINAPI XMemCompatQueryRegionMetadata(
     UINT64 address,
     XMEM_COMPAT_REGION_METADATA* outMetadata) {

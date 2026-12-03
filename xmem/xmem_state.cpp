@@ -510,7 +510,7 @@ bool TryHandleDemandCommitFault(uintptr_t faultAddr, ULONG_PTR accessType) noexc
                     static_cast<unsigned long long>(viewStart),
                     static_cast<unsigned long long>(viewEnd),
                     prot,
-                    static_cast<unsigned long long>((totalCommittedPages * kPage64KiB) / (1024u * 1024u)));
+                    static_cast<unsigned long long>((totalCommittedPages * kPage4KiB) / (1024u * 1024u)));
             }
         }
         return true;
@@ -565,10 +565,52 @@ BOOL CALLBACK InitXMemStateCallback(PINIT_ONCE, PVOID, PVOID*) {
 
 } // namespace
 
+namespace {
+std::atomic<UINT64> g_sectionCount{0};
+std::atomic<UINT64> g_sectionBytes{0};
+std::atomic<UINT64> g_sectionCommittedBytes{0};
+std::atomic<UINT64> g_demandSectionBytes{0};
+std::atomic<UINT64> g_demandCommittedBytes{0};
+}
+
+void SnapshotSectionAccounting(XMEM_COMPAT_MEMORY_ACCOUNTING& out) noexcept {
+    out.sectionCount = g_sectionCount.load(std::memory_order_relaxed);
+    out.sectionBytes = g_sectionBytes.load(std::memory_order_relaxed);
+    out.sectionCommittedBytes = g_sectionCommittedBytes.load(std::memory_order_relaxed);
+    out.demandSectionBytes = g_demandSectionBytes.load(std::memory_order_relaxed);
+    out.demandCommittedBytes = g_demandCommittedBytes.load(std::memory_order_relaxed);
+}
+
+SectionBlock::~SectionBlock() noexcept {
+    if (auto* view = persistentView.load(std::memory_order_relaxed)) {
+        UnmapViewOfFile(view);
+    }
+    if (handle) CloseHandle(handle);
+    const UINT64 committed = demandCommit
+        ? committedPageCount.load(std::memory_order_relaxed) * kPage4KiB
+        : totalBytes;
+    g_sectionCommittedBytes.fetch_sub(committed, std::memory_order_relaxed);
+    if (demandCommit) {
+        g_demandSectionBytes.fetch_sub(totalBytes, std::memory_order_relaxed);
+        g_demandCommittedBytes.fetch_sub(committed, std::memory_order_relaxed);
+    }
+    g_sectionBytes.fetch_sub(totalBytes, std::memory_order_relaxed);
+    g_sectionCount.fetch_sub(1u, std::memory_order_relaxed);
+}
+
 SectionBlock::SectionBlock(HANDLE h, SIZE_T bytes, bool isDemandCommit) noexcept
     : handle(h), totalBytes(bytes), demandCommit(isDemandCommit) {
+    g_sectionCount.fetch_add(1u, std::memory_order_relaxed);
+    g_sectionBytes.fetch_add(bytes, std::memory_order_relaxed);
+    if (!isDemandCommit) {
+        g_sectionCommittedBytes.fetch_add(bytes, std::memory_order_relaxed);
+    } else {
+        g_demandSectionBytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
     if (isDemandCommit && bytes > 0u) {
-        const size_t numPages = static_cast<size_t>((bytes + (kPage64KiB - 1u)) / kPage64KiB);
+        // Windows commits 4 KiB pages, including the VEH fallback. Keep the
+        // bitmap at host commitment granularity rather than Xbox page size.
+        const size_t numPages = bytes / kPage4KiB + (bytes % kPage4KiB != 0);
         const size_t words = (numPages + 63u) >> 6u;
         try {
             auto buf = std::make_unique<std::atomic<uint64_t>[]>(words);
@@ -592,8 +634,8 @@ bool SectionBlock::AreSectionPagesCommitted(UINT64 sectionOffset, SIZE_T byteCou
         byteCount > totalBytes - static_cast<SIZE_T>(sectionOffset)) {
         return false;
     }
-    const size_t firstPage = static_cast<size_t>(sectionOffset >> 16u);
-    const size_t lastPage = static_cast<size_t>((sectionOffset + static_cast<UINT64>(byteCount) - 1u) >> 16u);
+    const size_t firstPage = static_cast<size_t>(sectionOffset / kPage4KiB);
+    const size_t lastPage = static_cast<size_t>((sectionOffset + static_cast<UINT64>(byteCount) - 1u) / kPage4KiB);
     return AreAllBitmapBits(committedPages.get(), commitBitmapWords, firstPage, lastPage);
 }
 
@@ -603,16 +645,10 @@ void SectionBlock::MarkSectionPagesCommitted(UINT64 sectionOffset, SIZE_T byteCo
         return;
     }
     const SIZE_T clamped = (std::min)(byteCount, totalBytes - static_cast<SIZE_T>(sectionOffset));
-    // Only mark 64 KiB pages that are completely covered by [sectionOffset, sectionOffset + clamped).
-    const UINT64 rawEnd = sectionOffset + static_cast<UINT64>(clamped);
-    const UINT64 alignedStart =
-        (sectionOffset + static_cast<UINT64>(kPage64KiB - 1u)) & ~static_cast<UINT64>(kPage64KiB - 1u);
-    const UINT64 alignedEnd = rawEnd & ~static_cast<UINT64>(kPage64KiB - 1u);
-    if (alignedEnd <= alignedStart) {
-        return;
-    }
-    const size_t firstPage = static_cast<size_t>(alignedStart >> 16u);
-    const size_t lastPage = static_cast<size_t>((alignedEnd - 1u) >> 16u);
+    // Successful VirtualAlloc commits all touched host pages. Its callers
+    // supply the actual committed range, including 4 KiB fallback ranges.
+    const size_t firstPage = static_cast<size_t>(sectionOffset / kPage4KiB);
+    const size_t lastPage = static_cast<size_t>((sectionOffset + clamped - 1u) / kPage4KiB);
     const size_t firstWord = firstPage >> 6u;
     const size_t lastWord = lastPage >> 6u;
     if (lastWord >= commitBitmapWords) {
@@ -645,6 +681,9 @@ void SectionBlock::MarkSectionPagesCommitted(UINT64 sectionOffset, SIZE_T byteCo
     }
     if (newlyCommitted != 0ull) {
         committedPageCount.fetch_add(newlyCommitted, std::memory_order_relaxed);
+        const UINT64 committedBytes = newlyCommitted * kPage4KiB;
+        g_sectionCommittedBytes.fetch_add(committedBytes, std::memory_order_relaxed);
+        g_demandCommittedBytes.fetch_add(committedBytes, std::memory_order_relaxed);
     }
 }
 
