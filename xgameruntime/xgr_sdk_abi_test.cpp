@@ -4,6 +4,8 @@
 #include <XSystem.h>
 #include <XPersistentLocalStorage.h>
 #include <XNetworking.h>
+#include <XUser.h>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <vector>
@@ -100,6 +102,54 @@ bool CheckStorageAndNetworking(HMODULE mod)
     return true;
 }
 
+void CALLBACK CountCompletion(XAsyncBlock* block)
+{
+    static_cast<std::atomic<unsigned>*>(block->context)->fetch_add(1);
+}
+
+bool CheckAsyncQueue(HMODULE mod)
+{
+    using QueryFn = HRESULT(WINAPI*)(const GUID&, const GUID&, void**);
+    const auto query = reinterpret_cast<QueryFn>(GetProcAddress(mod, "QueryApiImpl"));
+    constexpr GUID asyncIid{0x073b7dcb,0x1fcf,0x4030,{0x94,0xbe,0xe3,0xc9,0xeb,0x62,0x34,0x28}};
+    constexpr GUID usersIid{0x01acd177,0x91f9,0x4763,{0xa3,0x8e,0xcc,0xbb,0x55,0xce,0x32,0xe0}};
+    void* api = nullptr;
+    void* users = nullptr;
+    CHECK(query(asyncIid, asyncIid, &api) == S_OK && api);
+    CHECK(query(usersIid, usersIid, &users) == S_OK && users);
+    const auto create = Slot<HRESULT(WINAPI*)(void*, XTaskQueueDispatchMode, XTaskQueueDispatchMode, XTaskQueueHandle*)>(api, 0x60);
+    const auto dispatch = Slot<bool(WINAPI*)(void*, XTaskQueueHandle, XTaskQueuePort, uint32_t)>(api, 0x80);
+    const auto close = Slot<void(WINAPI*)(void*, XTaskQueueHandle)>(api, 0x88);
+    const auto status = Slot<HRESULT(WINAPI*)(void*, XAsyncBlock*, bool)>(api, 0x18);
+    const auto add = Slot<HRESULT(WINAPI*)(void*, XUserAddOptions, XAsyncBlock*)>(users, 0x38);
+    const auto result = Slot<HRESULT(WINAPI*)(void*, XAsyncBlock*, XUserHandle*)>(users, 0x40);
+    XTaskQueueHandle queue{};
+    CHECK(create(api, XTaskQueueDispatchMode::Manual, XTaskQueueDispatchMode::Manual, &queue) == S_OK);
+    std::atomic<unsigned> callbacks{0};
+    XAsyncBlock block{};
+    block.queue = queue;
+    block.context = &callbacks;
+    block.callback = &CountCompletion;
+    CHECK(add(users, static_cast<XUserAddOptions>(0), &block) == S_OK);
+    CHECK(status(api, &block, false) == S_OK);
+    CHECK(callbacks.load() == 0);
+    CHECK(dispatch(api, queue, XTaskQueuePort::Completion, 1000));
+    CHECK(callbacks.load() == 1);
+    CHECK(!dispatch(api, queue, XTaskQueuePort::Completion, 0));
+    XUserHandle user{};
+    CHECK(result(users, &block, &user) == S_OK && user);
+    // Completion must also establish native XAsync status without a callback.
+    XAsyncBlock pollOnly{};
+    pollOnly.queue = queue;
+    CHECK(add(users, static_cast<XUserAddOptions>(0), &pollOnly) == S_OK);
+    CHECK(status(api, &pollOnly, false) == S_OK);
+    CHECK(result(users, &pollOnly, &user) == S_OK);
+    close(api, queue);
+    CHECK(Slot<ULONG(WINAPI*)(void*)>(users, 0x10)(users) == 0);
+    Slot<ULONG(WINAPI*)(void*)>(api, 0x10)(api);
+    return true;
+}
+
 int main()
 {
     wchar_t path[MAX_PATH]{};
@@ -136,6 +186,7 @@ int main()
     const auto runtime = getRuntime();
     if (!runtime.runtimeVersion.major || !runtime.availableVersion.major) return 7;
     if (!CheckStorageAndNetworking(mod)) return 8;
+    if (!CheckAsyncQueue(mod)) return 9;
     FreeLibrary(mod);
     std::puts("[PASS] XGameRuntime GDKX SDK layouts, exports and typed XSystem calls");
     return 0;

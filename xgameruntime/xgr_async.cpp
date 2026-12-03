@@ -2,48 +2,28 @@
 #include "../common/runtime_context.h"
 
 #include <utility>
+#include <XAsyncProvider.h>
+#include <wrl/client.h>
 
 namespace xgr {
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// Async block completion (uses real XTaskQueueSubmitDelayedCallback when
-// available so manual/threadpool queues execute callbacks on their expected
-// port, with a Win32 threadpool fallback).
-// ---------------------------------------------------------------------------
-
-void WINAPI TaskQueueAsyncTrampoline(void* context, bool canceled)
+// The real runtime owns XAsync state, queue dispatch and completion.
+// Generic local operations provide status only. Their specialized Result
+// methods retrieve their own payloads; do not manufacture a generic buffer.
+HRESULT CALLBACK LocalCompletionProvider(XAsyncOp op, const XAsyncProviderData*) noexcept
 {
-    if (canceled || !context) {
-        return;
+    switch (op) {
+    case XAsyncOp::Begin:
+    case XAsyncOp::Cleanup:
+    case XAsyncOp::Cancel:
+        return S_OK;
+    case XAsyncOp::GetResult:
+    case XAsyncOp::DoWork:
+        return E_NOTIMPL;
     }
-    auto* async = static_cast<XAsyncBlockLayout*>(context);
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
-        Trace("TaskQueueAsyncTrampoline fire async=%p cb=%p", static_cast<void*>(async),
-              reinterpret_cast<void*>(async->callback));
-    }
-    if (async->callback) {
-        async->callback(async);
-    }
-}
-
-DWORD WINAPI WorkItemAsyncTrampoline(void* context)
-{
-    auto* async = static_cast<XAsyncBlockLayout*>(context);
-    if (async && async->callback) {
-        if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
-            Trace("WorkItemAsyncTrampoline fire async=%p cb=%p", static_cast<void*>(async),
-                  reinterpret_cast<void*>(async->callback));
-        }
-        async->callback(async);
-    }
-    return 0;
-}
-
-HRESULT CALLBACK NoopAsyncProvider(std::uint32_t /*op*/, const void* /*data*/) noexcept
-{
-    return S_OK;
+    return E_INVALIDARG;
 }
 
 // Slot signatures on x64 all take the object in RCX; the remaining argument
@@ -226,22 +206,17 @@ void FillUiSlots(void** slots, std::index_sequence<Is...>) noexcept
     ((slots[Is] = reinterpret_cast<void*>(&UiTracedStub<Is>)), ...);
 }
 
-void* GetRealAsyncApi() noexcept
+HRESULT GetRealAsyncApi(Microsoft::WRL::ComPtr<IUnknown>& api) noexcept
 {
-    static void* s_asyncApi = []() noexcept -> void* {
-        if (!EnsureReal()) {
-            return nullptr;
-        }
-        const auto realQuery = GetRealQueryApi();
-        if (!realQuery) return nullptr;
-        void* obj = nullptr;
-        const HRESULT hr = realQuery(kIidAsyncApi, kIidAsyncApi, &obj);
-        if (SUCCEEDED(hr) && obj) {
-            return obj;
-        }
-        return nullptr;
-    }();
-    return s_asyncApi;
+    if (!EnsureReal()) return E_NOTIMPL;
+    const auto realQuery = GetRealQueryApi();
+    if (!realQuery) return E_NOTIMPL;
+    void* obj = nullptr;
+    const HRESULT hr = realQuery(kIidAsyncApi, kIidAsyncApi, &obj);
+    if (FAILED(hr)) return hr;
+    if (!obj) return E_UNEXPECTED;
+    api.Attach(static_cast<IUnknown*>(obj));
+    return S_OK;
 }
 
 } // namespace
@@ -249,63 +224,25 @@ void* GetRealAsyncApi() noexcept
 HRESULT ScheduleAsyncCompletion(XAsyncBlockLayout* async, HRESULT resultHr,
                                 std::size_t resultSize) noexcept
 {
-    if (!async) {
-        return E_INVALIDARG;
-    }
-    void* api = GetRealAsyncApi();
-    if (api) {
-        using AsyncProviderFn = HRESULT(CALLBACK*)(std::uint32_t op, const void* data);
-        using AsyncBeginFn = HRESULT(WINAPI*)(void* self, XAsyncBlockLayout* async, void* context,
-                                              const void* identity, const char* identityName,
-                                              AsyncProviderFn provider);
-        using AsyncCompleteFn = void(WINAPI*)(void* self, XAsyncBlockLayout* async, HRESULT result,
-                                              std::size_t requiredBufferSize);
-        auto** vt = *reinterpret_cast<void***>(api);
-        const auto beginFn = reinterpret_cast<AsyncBeginFn>(vt[0x38 / sizeof(void*)]);
-        const auto completeFn = reinterpret_cast<AsyncCompleteFn>(vt[0x50 / sizeof(void*)]);
-        const HRESULT beginHr =
-            beginFn(api, async, async->context, reinterpret_cast<const void*>(&NoopAsyncProvider),
-                    "pc_compat_async", &NoopAsyncProvider);
-        if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
-            static volatile LONG s_hits = 0;
-            if (InterlockedIncrement(&s_hits) <= 32 || FAILED(beginHr)) {
-                Trace("ScheduleAsyncCompletion XAsyncBegin/Complete async=%p queue=%p "
-                      "hr=0x%08lX size=%zu -> 0x%08lX",
-                      static_cast<void*>(async), async->queue,
-                      static_cast<unsigned long>(resultHr), resultSize,
-                      static_cast<unsigned long>(beginHr));
-            }
-        }
-        if (SUCCEEDED(beginHr)) {
-            completeFn(api, async, resultHr, resultSize);
-            return S_OK;
-        }
-    }
-    if (!async->callback) {
-        return S_OK;
-    }
-    if (api && async->queue) {
-        using SubmitFn = HRESULT(WINAPI*)(void* self, void* queue, std::uint32_t port,
-                                          std::uint32_t delayMs, void* ctx,
-                                          void(WINAPI* cb)(void*, bool));
-        auto** vt = *reinterpret_cast<void***>(api);
-        const auto submit = reinterpret_cast<SubmitFn>(vt[0x98 / sizeof(void*)]);
-        const HRESULT hr = submit(api, async->queue, 1u, 0u, async, &TaskQueueAsyncTrampoline);
-        if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
-            static volatile LONG s_hits = 0;
-            if (InterlockedIncrement(&s_hits) <= 32 || FAILED(hr)) {
-                Trace("ScheduleAsyncCompletion submit(0x98) queue=%p -> 0x%08lX", async->queue,
-                      static_cast<unsigned long>(hr));
-            }
-        }
-        if (SUCCEEDED(hr)) {
-            return S_OK;
-        }
-    }
-    if (QueueUserWorkItem(&WorkItemAsyncTrampoline, async, WT_EXECUTEDEFAULT)) {
-        return S_OK;
-    }
-    return HRESULT_FROM_WIN32(GetLastError());
+    if (!async) return E_INVALIDARG;
+    Microsoft::WRL::ComPtr<IUnknown> api;
+    const HRESULT queryHr = GetRealAsyncApi(api);
+    if (FAILED(queryHr)) return queryHr;
+    // Confirmed SDK 261000 IAsyncImpl1 vtable slots.
+    using BeginFn = HRESULT(WINAPI*)(IUnknown*, XAsyncBlock*, void*, const void*,
+                                      const char*, XAsyncProvider*);
+    using CompleteFn = void(WINAPI*)(IUnknown*, XAsyncBlock*, HRESULT, std::size_t);
+    auto** vt = *reinterpret_cast<void***>(api.Get());
+    const auto begin = reinterpret_cast<BeginFn>(vt[0x38 / sizeof(void*)]);
+    const auto complete = reinterpret_cast<CompleteFn>(vt[0x50 / sizeof(void*)]);
+    auto* block = reinterpret_cast<XAsyncBlock*>(async);
+    const HRESULT hr = begin(api.Get(), block, nullptr,
+        reinterpret_cast<const void*>(&LocalCompletionProvider),
+        "pc_compat_async", &LocalCompletionProvider);
+    // A failed Begin must never be converted to an out-of-band callback.
+    if (FAILED(hr)) return hr;
+    complete(api.Get(), block, resultHr, resultSize);
+    return S_OK;
 }
 
 void** AllocateTracedVtable() noexcept
