@@ -198,30 +198,61 @@ bool ScarlettTranslatedPageDirectory::Impl::RegisterTitleBufferCopyLocked(
     uint64_t titleBaseAddress,
     uint64_t effectiveSpanBytes,
     uint64_t resourceWidthBytes,
+    uint64_t nativeOffset,
     uint32_t& outCopyIndex,
+    size_t& outBindingIndex,
     bool& outFresh)
 {
     outCopyIndex = 0u;
+    outBindingIndex = 0u;
     outFresh = false;
+    constexpr uint64_t maxTitleEnd = uint64_t{kClampSentinelPage} << kPageShift;
+    if (!nativeBuffer || !titleBaseAddress || (titleBaseAddress & 3u) != 0u ||
+        titleBaseAddress >= maxTitleEnd || effectiveSpanBytes < kPageBytes ||
+        effectiveSpanBytes > maxTitleEnd - titleBaseAddress ||
+        nativeOffset > resourceWidthBytes ||
+        effectiveSpanBytes > resourceWidthBytes - nativeOffset ||
+        (nativeOffset & 3u) != 0u) return false;
+    const TitleBufferBinding binding{titleBaseAddress, effectiveSpanBytes, nativeOffset, false};
     const auto existing = copyIndexByNative.find(nativeBuffer);
     if (existing != copyIndexByNative.end()) {
+        auto& entry = copies[existing->second - 1u];
+        if (entry.kind != CopyKind::TitleBuffer || entry.byteSize != resourceWidthBytes) return false;
+        for (size_t i = 0; i < entry.titleBindings.size(); ++i) {
+            const auto& old = entry.titleBindings[i];
+            if (old.base == binding.base && old.span == binding.span &&
+                old.nativeOffset == binding.nativeOffset) {
+                outCopyIndex = existing->second;
+                outBindingIndex = i;
+                return true;
+            }
+            const uint64_t overlap = (std::max)(old.base, binding.base);
+            if (overlap < (std::min)(old.base + old.span, binding.base + binding.span) &&
+                old.nativeOffset + (overlap - old.base) !=
+                binding.nativeOffset + (overlap - binding.base)) return false;
+        }
+        entry.titleBindings.push_back(binding);
         outCopyIndex = existing->second;
+        outBindingIndex = entry.titleBindings.size() - 1u;
+        outFresh = true;
         return true;
     }
-    if (copies.size() + pendingArenaAllocations >= config.maxCopies) {
-        return false;
-    }
+    if (copies.size() + pendingArenaAllocations >= config.maxCopies) return false;
     CopyEntry entry{};
     entry.resource = nativeBuffer;
-    entry.titleBaseAddress = titleBaseAddress;
-    entry.effectiveSpanBytes = effectiveSpanBytes;
+    entry.titleBindings.push_back(binding);
     entry.byteSize = resourceWidthBytes;
     entry.kind = CopyKind::TitleBuffer;
-    entry.openForAddressWrites = false;
-    copies.push_back(std::move(entry));
-    const uint32_t copyIndex = static_cast<uint32_t>(copies.size());
+    const uint32_t copyIndex = static_cast<uint32_t>(copies.size() + 1u);
+    const auto [it, inserted] = copyIndexByNative.emplace(nativeBuffer, copyIndex);
+    if (!inserted) return false;
+    try {
+        copies.push_back(std::move(entry));
+    } catch (...) {
+        copyIndexByNative.erase(it);
+        throw;
+    }
     copyCountAtomic.store(copyIndex, std::memory_order_release);
-    copyIndexByNative[nativeBuffer] = copyIndex;
     ++activeCopyCount;
     ++titleBufferCopyCount;
     outCopyIndex = copyIndex;
@@ -230,57 +261,52 @@ bool ScarlettTranslatedPageDirectory::Impl::RegisterTitleBufferCopyLocked(
 }
 
 bool ScarlettTranslatedPageDirectory::Impl::PopulateTitleBufferPagesLocked(
-    uint32_t copyIndex, bool readOnly)
+    uint32_t copyIndex, size_t bindingIndex)
 {
-    if (copyIndex == 0u || copyIndex > copies.size()) {
-        return false;
-    }
-    CopyEntry& entry = copies[copyIndex - 1u];
-    if (entry.kind != CopyKind::TitleBuffer || entry.effectiveSpanBytes < kPageBytes) {
-        return false;
-    }
-    const uint64_t first = entry.titleBaseAddress;
-    const uint64_t end = first + entry.effectiveSpanBytes;
-    const uint64_t alignedStart = (first + kPageBytes - 1ull) & ~(uint64_t{kPageBytes} - 1ull);
+    if (copyIndex == 0u || copyIndex > copies.size()) return false;
+    auto& entry = copies[copyIndex - 1u];
+    if (entry.kind != CopyKind::TitleBuffer || bindingIndex >= entry.titleBindings.size()) return false;
+    const auto& binding = entry.titleBindings[bindingIndex];
+    const uint64_t end = binding.base + binding.span;
+    const uint64_t alignedStart = (binding.base + kPageBytes - 1ull) & ~(uint64_t{kPageBytes} - 1ull);
     bool anyMapped = false;
-    for (uint64_t at = alignedStart; at + kPageBytes <= end; at += kPageBytes) {
+    for (uint64_t at = alignedStart; at <= end && end - at >= kPageBytes; at += kPageBytes) {
         const uint64_t page = at >> kPageShift;
-        if (page < minTitlePage || page >= kClampSentinelPage) {
-            continue;
-        }
-        const uint64_t byteOffset = at - first;
-        if (byteOffset > UINT32_MAX || byteOffset + kPageBytes > entry.byteSize) {
-            break;
-        }
-        if (translated_shader_cache::DecodePageDirectoryCopyIndex(
-                directoryShadow[page].copyIndexAndFlags) == 0u) {
-            WriteDirectoryEntryLocked(
-                page, copyIndex, static_cast<uint32_t>(byteOffset), readOnly);
+        if (page < minTitlePage || page >= kClampSentinelPage) continue;
+        const uint64_t byteOffset = binding.nativeOffset + (at - binding.base);
+        if (byteOffset > UINT32_MAX || byteOffset + kPageBytes > entry.byteSize) break;
+        const auto old = directoryShadow[page];
+        const auto oldCopy = translated_shader_cache::DecodePageDirectoryCopyIndex(old.copyIndexAndFlags);
+        if (!oldCopy) {
+            // Reserve bookkeeping before publishing the directory entry.
             entry.mappedPages.push_back(page);
+            WriteDirectoryEntryLocked(page, copyIndex, static_cast<uint32_t>(byteOffset), !binding.writable);
+            anyMapped = true;
+        } else if (oldCopy == copyIndex && old.byteOffsetInCopy == byteOffset) {
+            if (binding.writable)
+                WriteDirectoryEntryLocked(page, copyIndex, old.byteOffsetInCopy, false);
             anyMapped = true;
         }
     }
     return anyMapped;
 }
 
-void ScarlettTranslatedPageDirectory::Impl::OpenCopyForWritesLocked(
-    uint32_t copyIndex) noexcept
+void ScarlettTranslatedPageDirectory::Impl::OpenTitleBindingForWritesLocked(
+    uint32_t copyIndex, size_t bindingIndex) noexcept
 {
-    if (copyIndex == 0u || copyIndex > copies.size()) {
-        return;
-    }
-    CopyEntry& entry = copies[copyIndex - 1u];
-    if (entry.kind != CopyKind::TitleBuffer || entry.openForAddressWrites) {
-        return;
-    }
+    if (!copyIndex || copyIndex > copies.size()) return;
+    auto& entry = copies[copyIndex - 1u];
+    if (entry.kind != CopyKind::TitleBuffer || bindingIndex >= entry.titleBindings.size()) return;
+    auto& binding = entry.titleBindings[bindingIndex];
+    if (binding.writable) return;
+    binding.writable = true;
+    if (!entry.openForAddressWrites) ++titleBuffersOpenedForWrite;
     entry.openForAddressWrites = true;
-    ++titleBuffersOpenedForWrite;
     for (uint64_t page : entry.mappedPages) {
-        if (page < kClampSentinelPage &&
-            translated_shader_cache::DecodePageDirectoryCopyIndex(
-                directoryShadow[page].copyIndexAndFlags) == copyIndex) {
-            WriteDirectoryEntryLocked(
-                page, copyIndex, directoryShadow[page].byteOffsetInCopy, false);
+        const auto& mapped = directoryShadow[page];
+        if (translated_shader_cache::DecodePageDirectoryCopyIndex(mapped.copyIndexAndFlags) == copyIndex &&
+            binding.Covers(page << kPageShift, mapped.byteOffsetInCopy, kPageBytes)) {
+            WriteDirectoryEntryLocked(page, copyIndex, mapped.byteOffsetInCopy, false);
         }
     }
 }
@@ -288,20 +314,24 @@ void ScarlettTranslatedPageDirectory::Impl::OpenCopyForWritesLocked(
 bool ScarlettTranslatedPageDirectory::Impl::OpenMappedTitleBufferForWritesLocked(
     uint64_t titleAddress, uint32_t copyIndex) noexcept
 {
-    if (copyIndex == 0u || copyIndex > copies.size()) {
-        return false;
-    }
-    const auto& entry = copies[copyIndex - 1u];
+    if (!copyIndex || copyIndex > copies.size()) return false;
+    auto& entry = copies[copyIndex - 1u];
     const auto& page = directoryShadow[titleAddress >> kPageShift];
-    const uint64_t pageOffset = titleAddress & (kPageBytes - 1ull);
+    const uint64_t offset = uint64_t{page.byteOffsetInCopy} + (titleAddress & (kPageBytes - 1ull));
     if (entry.kind != CopyKind::TitleBuffer || !entry.resource ||
-        titleAddress < entry.titleBaseAddress ||
-        titleAddress - entry.titleBaseAddress >= entry.effectiveSpanBytes ||
-        translated_shader_cache::DecodePageDirectoryCopyIndex(page.copyIndexAndFlags) != copyIndex ||
-        titleAddress - entry.titleBaseAddress != uint64_t{page.byteOffsetInCopy} + pageOffset) {
-        return false;
+        translated_shader_cache::DecodePageDirectoryCopyIndex(page.copyIndexAndFlags) != copyIndex) return false;
+    size_t candidate = SIZE_MAX;
+    for (size_t i = 0; i < entry.titleBindings.size(); ++i) {
+        const auto& binding = entry.titleBindings[i];
+        if (!binding.Covers(titleAddress, offset, 1u)) continue;
+        if (binding.writable) return true;
+        // Prefer the narrowest explicit binding instead of broadening an
+        // unrelated overlapping range's permissions.
+        if (candidate == SIZE_MAX || binding.span < entry.titleBindings[candidate].span)
+            candidate = i;
     }
-    OpenCopyForWritesLocked(copyIndex);
+    if (candidate == SIZE_MAX) return false;
+    OpenTitleBindingForWritesLocked(copyIndex, candidate);
     return true;
 }
 
@@ -372,10 +402,9 @@ try
         return {};
     }
     if (entry.kind == CopyKind::TitleBuffer) {
-        if (output.titleAddress < entry.titleBaseAddress ||
-            output.titleAddress - entry.titleBaseAddress != offset ||
-            offset > entry.effectiveSpanBytes ||
-            output.headerBytes > entry.effectiveSpanBytes - offset) {
+        if (std::none_of(entry.titleBindings.begin(), entry.titleBindings.end(), [&](const auto& binding) {
+                return binding.writable && binding.Covers(output.titleAddress, offset, output.headerBytes);
+            })) {
             return {};
         }
         return GetBvhBuildCompletionLocked(entry.bvhCompletion);
@@ -433,27 +462,22 @@ bool ScarlettTranslatedPageDirectory::Impl::TryMapTitleBufferPageLocked(uint64_t
         return false;
     }
     uint32_t copyIndex = 0u;
+    size_t bindingIndex = 0u;
     bool isFresh = false;
     if (!RegisterTitleBufferCopyLocked(
-            resolved.native.Get(),
-            resolved.baseAddress,
-            effectiveSpan,
-            resolved.desc.Width,
-            copyIndex,
-            isFresh)) {
-        return false;
+            resolved.native.Get(), resolved.baseAddress, effectiveSpan, resolved.desc.Width,
+            0ull, copyIndex, bindingIndex, isFresh)) return false;
+    if (isFresh) (void)PopulateTitleBufferPagesLocked(copyIndex, bindingIndex);
+    const auto& mapped = directoryShadow[pageIndex];
+    const auto oldCopy = translated_shader_cache::DecodePageDirectoryCopyIndex(mapped.copyIndexAndFlags);
+    if (!oldCopy) {
+        auto& entry = copies[copyIndex - 1u];
+        entry.mappedPages.push_back(pageIndex);
+        WriteDirectoryEntryLocked(pageIndex, copyIndex, static_cast<uint32_t>(offsetInBuf),
+                                  !entry.titleBindings[bindingIndex].writable);
+        return true;
     }
-    const bool readOnly = !copies[copyIndex - 1u].openForAddressWrites;
-    if (isFresh) {
-        (void)PopulateTitleBufferPagesLocked(copyIndex, readOnly);
-    }
-    if (translated_shader_cache::DecodePageDirectoryCopyIndex(
-            directoryShadow[pageIndex].copyIndexAndFlags) == 0u) {
-        WriteDirectoryEntryLocked(
-            pageIndex, copyIndex, static_cast<uint32_t>(offsetInBuf), readOnly);
-        copies[copyIndex - 1u].mappedPages.push_back(pageIndex);
-    }
-    return true;
+    return oldCopy == copyIndex && mapped.byteOffsetInCopy == offsetInBuf;
 }
 
 bool ScarlettTranslatedPageDirectory::Impl::OpenTitleBufferAtAddressLocked(uint64_t titleAddress)
@@ -496,19 +520,12 @@ bool ScarlettTranslatedPageDirectory::Impl::OpenTitleBufferAtAddressLocked(uint6
         return false;
     }
     uint32_t copyIndex = 0u;
+    size_t bindingIndex = 0u;
     bool isFresh = false;
     if (!RegisterTitleBufferCopyLocked(
-            resolved.native.Get(),
-            resolved.baseAddress,
-            effectiveSpan,
-            resolved.desc.Width,
-            copyIndex,
-            isFresh)) {
-        return false;
-    }
-    if (isFresh) {
-        (void)PopulateTitleBufferPagesLocked(copyIndex, false);
-    }
+            resolved.native.Get(), resolved.baseAddress, effectiveSpan, resolved.desc.Width,
+            0ull, copyIndex, bindingIndex, isFresh)) return false;
+    (void)PopulateTitleBufferPagesLocked(copyIndex, bindingIndex);
     return OpenMappedTitleBufferForWritesLocked(titleAddress, copyIndex);
 }
 
@@ -1197,7 +1214,8 @@ bool ScarlettTranslatedPageDirectory::RegisterTitleBuffer(
     ID3D12Resource* nativeBuffer,
     uint64_t titleBaseAddress,
     uint64_t backingBytes,
-    bool writable) noexcept
+    bool writable,
+    uint64_t nativeOffset) noexcept
 try
 {
     if (!impl_) {
@@ -1213,37 +1231,24 @@ try
         (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0u) {
         return false;
     }
-    const uint64_t effectiveBytes = (std::min)(backingBytes, desc.Width);
-    if (effectiveBytes < kPageBytes || (desc.Width / sizeof(uint32_t)) > UINT32_MAX) {
-        return false;
-    }
+    if (nativeOffset > desc.Width) return false;
+    const uint64_t effectiveBytes = (std::min)(backingBytes, desc.Width - nativeOffset);
+    if (effectiveBytes < kPageBytes || (desc.Width / sizeof(uint32_t)) > UINT32_MAX) return false;
     uint32_t copyIndex = 0u;
+    size_t bindingIndex = 0u;
     bool isFresh = false;
-    if (!m.RegisterTitleBufferCopyLocked(
-            nativeBuffer, titleBaseAddress, effectiveBytes, desc.Width, copyIndex, isFresh)) {
-        return false;
-    }
-    const bool readOnly = !writable && !m.copies[copyIndex - 1u].openForAddressWrites;
-    const bool mappedAny = m.PopulateTitleBufferPagesLocked(copyIndex, readOnly);
-    if (writable) {
-        m.OpenCopyForWritesLocked(copyIndex);
-    }
-    return mappedAny || !m.copies[copyIndex - 1u].mappedPages.empty();
+    if (!m.RegisterTitleBufferCopyLocked(nativeBuffer, titleBaseAddress, effectiveBytes, desc.Width,
+            nativeOffset, copyIndex, bindingIndex, isFresh)) return false;
+    if (writable) m.OpenTitleBindingForWritesLocked(copyIndex, bindingIndex);
+    return m.PopulateTitleBufferPagesLocked(copyIndex, bindingIndex);
 }
 catch (...) {
     return false;
 }
 
-bool ScarlettTranslatedPageDirectory::UnregisterTitleBuffer(ID3D12Resource* nativeBuffer) noexcept
+bool ScarlettTranslatedPageDirectory::Impl::InvalidateTitleBufferCopyLocked(ID3D12Resource* nativeBuffer) noexcept
 {
-    if (!impl_ || !nativeBuffer) {
-        return false;
-    }
-    Impl& m = *impl_;
-    std::lock_guard<std::mutex> lock(m.mutex);
-    if (!m.initialized) {
-        return false;
-    }
+    auto& m = *this;
     const auto it = m.copyIndexByNative.find(nativeBuffer);
     if (it == m.copyIndexByNative.end()) {
         return false;
@@ -1265,6 +1270,7 @@ bool ScarlettTranslatedPageDirectory::UnregisterTitleBuffer(ID3D12Resource* nati
         }
     }
     entry.mappedPages.clear();
+    entry.titleBindings.clear();
     entry.resource.Reset();
     entry.kind = Impl::CopyKind::Invalidated;
     entry.byteSize = 0ull;
@@ -1283,6 +1289,51 @@ bool ScarlettTranslatedPageDirectory::UnregisterTitleBuffer(ID3D12Resource* nati
             m.WriteNullRawUavLocked(kv.second, copyIndex);
         }
     }
+    return true;
+}
+
+bool ScarlettTranslatedPageDirectory::UnregisterTitleBuffer(ID3D12Resource* nativeBuffer) noexcept
+{
+    if (!impl_ || !nativeBuffer) return false;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->initialized && impl_->InvalidateTitleBufferCopyLocked(nativeBuffer);
+}
+
+bool ScarlettTranslatedPageDirectory::UnregisterTitleBufferBinding(
+    ID3D12Resource* nativeBuffer, uint64_t titleBaseAddress) noexcept
+{
+    if (!impl_ || !nativeBuffer || !titleBaseAddress) return false;
+    auto& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    if (!m.initialized) return false;
+    const auto it = m.copyIndexByNative.find(nativeBuffer);
+    if (it == m.copyIndexByNative.end()) return false;
+    const uint32_t copyIndex = it->second;
+    auto& entry = m.copies[copyIndex - 1u];
+    if (!std::erase_if(entry.titleBindings, [&](const auto& binding) {
+            return binding.base == titleBaseAddress;
+        })) return false;
+    if (entry.titleBindings.empty()) return m.InvalidateTitleBufferCopyLocked(nativeBuffer);
+
+    // Keep pages covered by surviving bindings, including overlapping aliases
+    // with the same native offset. Recompute their per-VA write permission.
+    std::erase_if(entry.mappedPages, [&](uint64_t page) {
+        const auto mapped = m.directoryShadow[page];
+        if (translated_shader_cache::DecodePageDirectoryCopyIndex(mapped.copyIndexAndFlags) != copyIndex)
+            return true;
+        bool covered = false, writable = false;
+        for (const auto& binding : entry.titleBindings) {
+            if (binding.Covers(page << kPageShift, mapped.byteOffsetInCopy, kPageBytes)) {
+                covered = true;
+                writable |= binding.writable;
+            }
+        }
+        if (!covered) m.ClearDirectoryEntryLocked(page);
+        else m.WriteDirectoryEntryLocked(page, copyIndex, mapped.byteOffsetInCopy, !writable);
+        return !covered;
+    });
+    entry.openForAddressWrites = std::any_of(entry.titleBindings.begin(), entry.titleBindings.end(),
+        [](const auto& binding) { return binding.writable; });
     return true;
 }
 
@@ -1311,10 +1362,11 @@ bool ScarlettTranslatedPageDirectory::IsWritableTitleBufferRange(
         const uint64_t within = titleAddress & (kPageBytes - 1ull);
         const uint64_t chunk = (std::min)(remaining, kPageBytes - within);
         if (copy.kind != Impl::CopyKind::TitleBuffer || copy.resource.Get() != nativeBuffer ||
-            !copy.openForAddressWrites || titleAddress < copy.titleBaseAddress ||
-            titleAddress - copy.titleBaseAddress != nativeOffset ||
+            !copy.openForAddressWrites ||
             uint64_t{page.byteOffsetInCopy} + within != nativeOffset ||
-            nativeOffset > copy.effectiveSpanBytes || chunk > copy.effectiveSpanBytes - nativeOffset) {
+            std::none_of(copy.titleBindings.begin(), copy.titleBindings.end(), [&](const auto& binding) {
+                return binding.writable && binding.Covers(titleAddress, nativeOffset, chunk);
+            })) {
             return false;
         }
         titleAddress += chunk;

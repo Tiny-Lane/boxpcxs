@@ -337,8 +337,13 @@ public:
         ID3D12Resource* nativeBuffer,
         uint64_t titleBaseAddress,
         uint64_t backingBytes,
-        bool writable = false) noexcept;
+        bool writable = false,
+        uint64_t nativeOffset = 0ull) noexcept;
 
+    // Remove a single explicit VA binding. Caller must retire work that can
+    // access this binding before unmapping. Other aliases keep the raw UAV.
+    bool UnregisterTitleBufferBinding(ID3D12Resource* nativeBuffer,
+                                      uint64_t titleBaseAddress) noexcept;
     // Retire all recorded GPU uses before invalidating published descriptors.
     bool UnregisterTitleBuffer(ID3D12Resource* nativeBuffer) noexcept;
 

@@ -1577,7 +1577,85 @@ int main() {
         CHECK(VirtualProtect(title.ptr + 4096, 4096, protection, &protection));
         CHECK(delta.Publish() == S_OK);
         std::puts("PASS: protected 4 KiB subpage rejects the entire queued writeback");
-        CHECK(directory.UnregisterTitleBuffer(native.Get()));
+
+        // Explicit subrange aliases of the same native buffer share its raw
+        // UAV slot, while keeping separate virtual extents and permissions.
+        Allocation alias;
+        for (uintptr_t va = 0x1a80000000ull; va < 0x1b00000000ull && !alias.ptr; va += 0x1000000ull) {
+            alias.ptr = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(va), pageBytes,
+                MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        }
+        CHECK(alias.ptr);
+        const uint64_t aliasVa = reinterpret_cast<uint64_t>(alias.ptr);
+        const auto copiesBeforeAlias = directory.SnapshotStats().titleBufferCopyCount;
+        PageDirectoryEntry primaryEntry{}, aliasEntry{};
+        CHECK(directory.LookupPageEntry((titleVa + pageBytes) / pageBytes, primaryEntry));
+        CHECK(directory.RegisterTitleBuffer(native.Get(), aliasVa, pageBytes, false, pageBytes));
+        CHECK(directory.LookupPageEntry(aliasVa / pageBytes, aliasEntry));
+        CHECK(translated_shader_cache::DecodePageDirectoryCopyIndex(aliasEntry.copyIndexAndFlags) ==
+              translated_shader_cache::DecodePageDirectoryCopyIndex(primaryEntry.copyIndexAndFlags));
+        CHECK(aliasEntry.byteOffsetInCopy == pageBytes &&
+              aliasEntry.byteOffsetInCopy == primaryEntry.byteOffsetInCopy);
+        CHECK(directory.SnapshotStats().titleBufferCopyCount == copiesBeforeAlias);
+        CHECK(!directory.IsWritableTitleBufferRange(aliasVa, 4, native.Get(), pageBytes));
+        CHECK(directory.IsWritableTitleBufferRange(titleVa + pageBytes, 4, native.Get(), pageBytes));
+        CHECK(!directory.RegisterTitleBuffer(native.Get(), aliasVa, pageBytes, true, 0u));
+        CHECK(directory.RegisterTitleBuffer(native.Get(), aliasVa, pageBytes, true, pageBytes));
+        CHECK(directory.IsWritableTitleBufferRange(aliasVa, 4, native.Get(), pageBytes));
+        CHECK(!directory.IsWritableTitleBufferRange(aliasVa, 4, native.Get(), 0u));
+        CHECK(!directory.IsWritableTitleBufferRange(aliasVa, pageBytes + 4, native.Get(), pageBytes));
+
+        CHECK(directory.UnregisterTitleBufferBinding(native.Get(), titleVa));
+        CHECK(!directory.IsWritableTitleBufferRange(titleVa + pageBytes, 4, native.Get(), pageBytes));
+        CHECK(directory.IsWritableTitleBufferRange(aliasVa, 4, native.Get(), pageBytes));
+        CHECK(directory.SnapshotStats().titleBufferCopyCount == copiesBeforeAlias);
+
+        // Verify the alias and removed VA in the actual GPU directory, not
+        // just the CPU shadow. Read the data at the alias's native offset too.
+        CHECK(directory.LookupPageEntry(aliasVa / pageBytes, aliasEntry));
+        const std::unordered_set<uint64_t> noArenaPages;
+        ScarlettTranslatedPageDirectory::SubmissionUpload aliasUpload;
+        CHECK(directory.PrepareSubmissionUpload(qd.Type, aliasUpload, &noArenaPages) == S_OK);
+        ComPtr<ID3D12Fence> aliasFence;
+        CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&aliasFence))));
+        const auto waitAlias = [&](ID3D12CommandList* cmd, uint64_t value) {
+            queue->ExecuteCommandLists(1, &cmd);
+            if (FAILED(queue->Signal(aliasFence.Get(), value))) return false;
+            const auto start = GetTickCount64();
+            while (aliasFence->GetCompletedValue() < value && GetTickCount64() - start < 10000) Sleep(1);
+            return aliasFence->GetCompletedValue() == value && SUCCEEDED(device->GetDeviceRemovedReason());
+        };
+        CHECK(aliasUpload.list && waitAlias(aliasUpload.list.Get(), 1));
+        CHECK(SUCCEEDED(allocatorB->Reset()));
+        CHECK(SUCCEEDED(listB->Reset(allocatorB.Get(), nullptr)));
+        barrier.Transition.pResource = directory.DirectoryGpuResourceForTesting();
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        listB->ResourceBarrier(1, &barrier);
+        listB->CopyBufferRegion(readback.Get(), 0, barrier.Transition.pResource,
+            (titleVa + pageBytes) / pageBytes * sizeof(PageDirectoryEntry), sizeof(PageDirectoryEntry));
+        listB->CopyBufferRegion(readback.Get(), sizeof(PageDirectoryEntry), barrier.Transition.pResource,
+            aliasVa / pageBytes * sizeof(PageDirectoryEntry), sizeof(PageDirectoryEntry));
+        barrier.Transition.pResource = native.Get();
+        listB->ResourceBarrier(1, &barrier);
+        listB->CopyBufferRegion(readback.Get(), 2 * sizeof(PageDirectoryEntry),
+            native.Get(), aliasEntry.byteOffsetInCopy, 2 * sizeof(uint32_t));
+        CHECK(SUCCEEDED(listB->Close()) && waitAlias(listB.Get(), 2));
+        void* aliasData = nullptr;
+        CHECK(SUCCEEDED(readback->Map(0, nullptr, &aliasData)) && aliasData);
+        PageDirectoryEntry gpuEntries[2]{};
+        uint32_t gpuWords[2]{};
+        std::memcpy(gpuEntries, aliasData, sizeof(gpuEntries));
+        std::memcpy(gpuWords, static_cast<const uint8_t*>(aliasData) + sizeof(gpuEntries), sizeof(gpuWords));
+        readback->Unmap(0, &noWrite);
+        CHECK(gpuEntries[0].copyIndexAndFlags == 0 && gpuEntries[0].byteOffsetInCopy == 0);
+        CHECK(std::memcmp(&gpuEntries[1], &aliasEntry, sizeof(aliasEntry)) == 0);
+        CHECK(gpuWords[0] == snapshots[4] && gpuWords[1] == snapshots[5]);
+        CHECK(directory.UnregisterTitleBufferBinding(native.Get(), aliasVa));
+        CHECK(!directory.IsWritableTitleBufferRange(aliasVa, 4, native.Get(), pageBytes));
+        CHECK(directory.SnapshotStats().titleBufferCopyCount + 1 == copiesBeforeAlias);
+        CHECK(!directory.UnregisterTitleBuffer(native.Get()));
+        std::puts("PASS: explicit VA subrange aliases share one native raw UAV; GPU directory and native data readback exact");
 
         // Optional cross-DLL regression; the xmem build is independent of
         // this smoke target. Keep the module loaded for cached bridge pointers.

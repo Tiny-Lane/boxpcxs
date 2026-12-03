@@ -289,10 +289,25 @@ struct ScarlettTranslatedPageDirectory::Impl {
         bool published = false;
     };
 
+    // A native backing can serve several explicit title ranges. The raw UAV
+    // descriptor covers the native resource; each VA binding supplies its offset.
+    struct TitleBufferBinding {
+        uint64_t base = 0ull;
+        uint64_t span = 0ull;
+        uint64_t nativeOffset = 0ull;
+        bool writable = false;
+
+        [[nodiscard]] bool Covers(uint64_t va, uint64_t offset, uint64_t bytes) const noexcept
+        {
+            if (va < base || offset < nativeOffset) return false;
+            const uint64_t delta = va - base;
+            return delta == offset - nativeOffset && delta < span && bytes <= span - delta;
+        }
+    };
+
     struct CopyEntry {
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
-        uint64_t titleBaseAddress = 0ull;
-        uint64_t effectiveSpanBytes = 0ull;
+        std::vector<TitleBufferBinding> titleBindings;
         uint64_t byteSize = 0ull;
         CopyKind kind = CopyKind::TitleBuffer;
         bool openForAddressWrites = false;
@@ -454,10 +469,13 @@ struct ScarlettTranslatedPageDirectory::Impl {
         uint64_t titleBaseAddress,
         uint64_t effectiveSpanBytes,
         uint64_t resourceWidthBytes,
+        uint64_t nativeOffset,
         uint32_t& outCopyIndex,
+        size_t& outBindingIndex,
         bool& outFresh);
-    bool PopulateTitleBufferPagesLocked(uint32_t copyIndex, bool readOnly);
-    void OpenCopyForWritesLocked(uint32_t copyIndex) noexcept;
+    bool PopulateTitleBufferPagesLocked(uint32_t copyIndex, size_t bindingIndex);
+    void OpenTitleBindingForWritesLocked(uint32_t copyIndex, size_t bindingIndex) noexcept;
+    bool InvalidateTitleBufferCopyLocked(ID3D12Resource* nativeBuffer) noexcept;
     bool OpenMappedTitleBufferForWritesLocked(uint64_t titleAddress, uint32_t copyIndex) noexcept;
     BvhBuildCompletionTicket GetBvhBuildCompletionLocked(BvhOutputCompletion& completion) noexcept;
     bool ObserveBvhBuildCompletionLocked(BvhOutputCompletion& completion) noexcept;
