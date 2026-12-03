@@ -86,6 +86,10 @@ QueryApiFn GetRealQueryApi() noexcept;
 HRESULT ScheduleAsyncCompletion(XAsyncBlockLayout* async, HRESULT resultHr = S_OK,
                                 std::size_t resultSize = 0) noexcept;
 void** AllocateTracedVtable() noexcept;
+void** AllocateUiVtable() noexcept;
+void** UiVtable() noexcept;
+void** StubVtable() noexcept;
+bool IsGameSaveHandle(const void* candidate) noexcept;
 void FinalizeReadOnlyVtable(void** slots) noexcept;
 
 // Subsystem COM vtables.

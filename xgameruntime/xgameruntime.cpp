@@ -51,6 +51,9 @@ const char* StubTag(const GUID& iid) noexcept
     if (SameGuid(iid, kIidUsers2)) {
         return "Users2";
     }
+    if (SameGuid(iid, kIidGameUi) || SameGuid(iid, kIidGameUiClass)) return "GameUI";
+    if (SameGuid(iid, kIidPackage)) return "Package";
+    if (SameGuid(iid, kIidGameAccessibility)) return "GameAccessibility";
     if (SameGuid(iid, kIidGameSave) || SameGuid(iid, kIidGameSaveProvider)) {
         return "GameSave";
     }
@@ -99,6 +102,10 @@ HRESULT BuildStub(const GUID& iid, const char* tag, void** out) noexcept
         object->vtable = AnalyticsInfoVtable();
     } else if (SameGuid(iid, kIidDisplayMode)) {
         object->vtable = DisplayModeVtable();
+    } else if (SameGuid(iid, kIidGameUi) || SameGuid(iid, kIidGameUiClass)) {
+        object->vtable = UiVtable();
+    } else if (SameGuid(iid, kIidPackage) || SameGuid(iid, kIidGameAccessibility)) {
+        object->vtable = StubVtable();
     } else {
         HeapFree(GetProcessHeap(), 0, object);
         return E_NOINTERFACE;
@@ -244,6 +251,8 @@ HRESULT WINAPI QueryApiImpl(const GUID& apiId, const GUID& iid, void** out)
     char iidText[80]{};
     if (probe) FormatIid(&iid, iidText, sizeof(iidText));
     const char* tag = MockEnabled() ? StubTag(iid) : nullptr;
+    if (tag && SameGuid(iid, kIidPackage) && Enabled(L"PC_COMPAT_XGR_FORWARD_PACKAGE"))
+        tag = nullptr;
     if (tag) {
         const HRESULT hr = BuildStub(iid, tag, out);
         if (probe) {
@@ -278,7 +287,13 @@ HRESULT WINAPI InitializeApiImplEx2(std::uint64_t version, std::uint64_t flags,
                                     std::uint64_t arg3, _INITIALIZE_OPTIONS* options)
 {
     using namespace xgr;
-    return EnsureReal() && g_initEx2 ? g_initEx2(version, flags, arg3, options) : E_NOTIMPL;
+    if (!EnsureReal() || !g_initEx2) return E_NOTIMPL;
+    const HRESULT hr = g_initEx2(version, flags, arg3, options);
+    if (FAILED(hr) && MockEnabled()) {
+        Trace("InitializeApiImplEx2 local compatibility -> S_OK (native=0x%08lX)", static_cast<unsigned long>(hr));
+        return S_OK;
+    }
+    return hr;
 }
 
 void WINAPI UninitializeApiImpl(void)

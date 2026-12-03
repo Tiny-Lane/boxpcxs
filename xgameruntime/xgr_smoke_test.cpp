@@ -405,8 +405,35 @@ int main()
         CHECK(tok > 100);
     }
 
-    // 6. Unsupported local services are forwarded to the real runtime.
+    // 6. Preserve the title's headless compatibility routes in mock mode.
     {
+        void* gameUi = queryIid(kIidGameUi);
+        void* pkg = queryIid(kIidPackage);
+        void* acc = queryIid(kIidAccessibility);
+        CHECK(gameUi && pkg && acc);
+        XAsyncBlock ab{};
+        ab.context = ev;
+        ab.callback = &SignalEventCb;
+        ResetEvent(ev);
+        CHECK(Slot<HRESULT(WINAPI*)(void*, XAsyncBlock*, std::uint64_t, std::uint64_t, std::uint64_t)>(
+                  gameUi, 0x20)(gameUi, &ab, 0, 0, 0) == S_OK);
+        CHECK(WaitEvent(ev));
+        SetEnvironmentVariableW(L"PC_COMPAT_XGR_UI_ABORT", L"1");
+        CHECK(Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t)>(
+                  gameUi, 0x28)(gameUi, 0, 0, 0, 0) == E_ABORT);
+        SetEnvironmentVariableW(L"PC_COMPAT_XGR_UI_ABORT", nullptr);
+        CHECK(Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t)>(
+                  pkg, 0x18)(pkg, 0, 0, 0) == S_OK);
+        CHECK(Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t)>(
+                  acc, 0x18)(acc, 0, 0, 0) == S_OK);
+        CHECK(Slot<FnRef>(gameUi, 0x10)(gameUi) == 0);
+        CHECK(Slot<FnRef>(pkg, 0x10)(pkg) == 0);
+        CHECK(Slot<FnRef>(acc, 0x10)(acc) == 0);
+    }
+
+    // Mock-disabled mode retains native HRESULT and output semantics.
+    {
+        SetEnvironmentVariableW(L"PC_COMPAT_XGR_MOCK", L"0");
         wchar_t systemPath[MAX_PATH]{};
         CHECK(GetSystemDirectoryW(systemPath, MAX_PATH) != 0);
         const std::wstring runtimePath = std::wstring(systemPath) + L"\\xgameruntime.dll";
@@ -429,6 +456,7 @@ int main()
             }
         }
         FreeLibrary(native);
+        SetEnvironmentVariableW(L"PC_COMPAT_XGR_MOCK", L"1");
     }
 
     // 7. XSystem device/analytics/runtime/memory profile reporting (XSX Anaconda vs XSS Lockhart)

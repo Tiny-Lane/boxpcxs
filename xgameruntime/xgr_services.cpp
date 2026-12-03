@@ -4,6 +4,8 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <mutex>
+#include <unordered_set>
 #include <XPersistentLocalStorage.h>
 #include <XNetworking.h>
 
@@ -34,6 +36,12 @@ HRESULT WINAPI NetworkingVerifyServerCertificate(StubObject*, void*,
     return E_NOTIMPL;
 }
 
+// Fixed virtual profile: registrations are valid until explicitly removed.
+// No connectivity-change callback is synthesized for an unchanged profile.
+std::mutex g_networkRegistrationMutex;
+std::unordered_set<std::uint64_t> g_networkRegistrations;
+std::uint64_t g_nextNetworkToken = 1;
+
 HRESULT WINAPI NetworkingRegisterConnectivityHintChanged(StubObject*, XTaskQueueHandle,
     void*, XNetworkingConnectivityHintChangedCallback* callback,
     XTaskQueueRegistrationToken* token) noexcept
@@ -41,7 +49,15 @@ HRESULT WINAPI NetworkingRegisterConnectivityHintChanged(StubObject*, XTaskQueue
     if (!token) return E_POINTER;
     *token = {};
     if (!callback) return E_INVALIDARG;
-    return E_NOTIMPL;
+    try {
+        std::lock_guard lock(g_networkRegistrationMutex);
+        const auto id = g_nextNetworkToken++;
+        g_networkRegistrations.insert(id);
+        token->token = id;
+        return S_OK;
+    } catch (...) {
+        return E_OUTOFMEMORY;
+    }
 }
 
 HRESULT WINAPI NetworkingGetConnectivityHint(StubObject*, XNetworkingConnectivityHint* hint)
@@ -56,10 +72,11 @@ HRESULT WINAPI NetworkingGetConnectivityHint(StubObject*, XNetworkingConnectivit
     return S_OK;
 }
 
-bool WINAPI NetworkingUnregisterConnectivityHintChanged(StubObject*, XTaskQueueRegistrationToken,
+bool WINAPI NetworkingUnregisterConnectivityHintChanged(StubObject*, XTaskQueueRegistrationToken token,
                                                          bool) noexcept
 {
-    return false;
+    std::lock_guard lock(g_networkRegistrationMutex);
+    return g_networkRegistrations.erase(token.token) != 0;
 }
 
 // ---------------------------------------------------------------------------

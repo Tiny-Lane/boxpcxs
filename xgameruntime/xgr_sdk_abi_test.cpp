@@ -95,8 +95,9 @@ bool CheckStorageAndNetworking(HMODULE mod)
     XTaskQueueRegistrationToken token{99};
     const auto callback = +[](void*, const XNetworkingConnectivityHint*) {};
     CHECK(Slot<HRESULT(WINAPI*)(void*, XTaskQueueHandle, void*, XNetworkingConnectivityHintChangedCallback*, XTaskQueueRegistrationToken*)>(
-        obj, 0x80)(obj, nullptr, nullptr, callback, &token) == E_NOTIMPL);
-    CHECK(token.token == 0);
+        obj, 0x80)(obj, nullptr, nullptr, callback, &token) == S_OK);
+    CHECK(token.token != 0);
+    CHECK(Slot<bool(WINAPI*)(void*, XTaskQueueRegistrationToken, bool)>(obj, 0x88)(obj, token, true));
     CHECK(!Slot<bool(WINAPI*)(void*, XTaskQueueRegistrationToken, bool)>(obj, 0x88)(obj, token, true));
     CHECK(Slot<ULONG(WINAPI*)(void*)>(obj, 0x10)(obj) == 0);
     return true;
