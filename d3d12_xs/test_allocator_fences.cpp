@@ -201,7 +201,10 @@ int main() {
     bool slotsOk = slots.AllocateDynamicSlice(63, a) && a == 500 &&
         slots.AllocateDynamicSlice(65, b) && b == 563 &&
         slots.AllocateDynamicSlice(2, c) && c == 628;
-    slotsOk &= !slots.AllocateDynamicSlice(1, d) && slots.freeCount.load() == 0;
+    DescriptorPool::AllocationFailure exhausted{};
+    slotsOk &= !slots.AllocateDynamicSlice(1, d, false, false, &exhausted) && slots.freeCount.load() == 0 &&
+        exhausted.requested == 1u && exhausted.capacity == 130u && exhausted.freeSlots == 0u &&
+        exhausted.largestFreeRun == 0u && exhausted.liveLeases == 3u;
     slots.ReleaseDynamicSlice(a + 1u, 62); // Interior release must not free live slots.
     slots.ReleaseDynamicSlice(a, 128); // Adjacent live allocations are not one lease.
     slotsOk &= slots.freeCount.load() == 0;
@@ -260,6 +263,14 @@ int main() {
         fragmented.ReleaseDynamicSlice(held[i].first, held[i].second);
     const UINT beforeLarge = fragmented.LargestFreeRunLocked();
     slotsOk &= beforeLarge == 512u;
+    // Capture a real fragmented allocation under the allocator lock. Later retirement
+    // must not rewrite the evidence or classify this as capacity exhaustion.
+    DescriptorPool::AllocationFailure fragmentFailure{};
+    UINT failedBase = 0u;
+    slotsOk &= !fragmented.AllocateDynamicSlice(513u, failedBase, false, false, &fragmentFailure) &&
+        fragmentFailure.requested == 513u && fragmentFailure.capacity == 262144u &&
+        fragmentFailure.freeSlots >= 513u && fragmentFailure.largestFreeRun == 512u &&
+        fragmentFailure.liveLeases > 0u && fragmentFailure.freeRuns > 1u;
     for (UINT i = 0; i < 512u && slotsOk; ++i) {
         UINT offset = 0;
         slotsOk &= fragmented.AllocateDynamicSlice(64u, offset);
