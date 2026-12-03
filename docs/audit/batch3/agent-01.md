@@ -31,13 +31,10 @@ unscoped default save namespace are replaced. Supported local-save operations
 remain implemented; no unknown-IID blanket success restored.
 
 Storage layout: `<PC_COMPAT_GAMESAVE_DIR>/__gs_namespaces/<decimal XUID>/<encoded lowercase SCID>/<container>/__gs_current`.
-Published generation directory contains blobs and metadata; an existing flat
-container is readable until its first successful versioned commit. Old
-unscoped containers are not implicitly copied to each user/title.
-Set `PC_COMPAT_GAMESAVE_IMPORT_LEGACY=<decimal XUID>/<lowercase SCID>` to
-explicitly import into exactly one namespace, without overwriting existing
-containers or deleting the original. Remove the setting after migration.
-Marker prevents a deleted imported container from being resurrected.
+Published generation directory contains blobs and metadata. Follow-up:
+the unreleased project uses fresh-format saves exclusively; old unscoped
+containers are ignored and legacy import has been removed. A container
+without a published generation is valid only before its first commit.
 
 Agent 02/09 shared contract (xgr_internal.h):
 - `LocalAsyncOperation::Run(size_t&)`, `GetResult(void*,size_t)`.

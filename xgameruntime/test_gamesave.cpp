@@ -108,7 +108,6 @@ int main()
     std::error_code ec;
     std::filesystem::remove_all(testDir, ec);
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_DIR", testDir.c_str()));
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_IMPORT_LEGACY", nullptr));
     SetEnvironmentVariableW(L"PC_COMPAT_XGR_QUIET", L"1");
     constexpr char scid[] = "00000000-0000-0000-0000-000000000001";
     const auto providerRoot = testDir / L"__gs_namespaces" /
@@ -772,14 +771,16 @@ int main()
         std::int64_t rem = 0;
         CHECK(Slot<FnQuotaSync>(gs, 0x38)(gs, p, &rem) == S_OK);
         CHECK(rem == initialQuota);
-        // Seed 240 MiB of logical legacy data in a different container. The
-        // next transaction can use precisely the remaining 16 MiB.
+        // Seed 240 MiB in a published generation in a different container.
+        // The next transaction can use precisely the remaining 16 MiB.
         const auto otherRoot = testDir / L"__gs_namespaces" /
             std::to_wstring(0x000901F012345678ULL) / L"agent01-other";
         const auto quotaSeed = otherRoot / L"QuotaSeed";
-        CHECK(std::filesystem::create_directory(quotaSeed));
+        const auto seedGeneration = quotaSeed / L"__gs_gen_1";
+        CHECK(std::filesystem::create_directories(seedGeneration));
+        std::ofstream(quotaSeed / L"__gs_current", std::ios::binary) << "__gs_gen_1";
         for (unsigned i = 0; i < 15; ++i) {
-            const auto file = quotaSeed / std::to_wstring(i);
+            const auto file = seedGeneration / std::to_wstring(i);
             std::ofstream(file, std::ios::binary).close();
             std::filesystem::resize_file(file, 16ULL * 1024 * 1024);
         }

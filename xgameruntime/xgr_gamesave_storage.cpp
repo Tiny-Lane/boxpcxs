@@ -329,12 +329,7 @@ void ReclaimGenerations(const std::filesystem::path& logicalDir,
         if (it->path() == committedDir) continue;
         const bool orphan = name.rfind(kGenerationPrefix, 0) == 0 ||
                             name.rfind(L"__gs_tmp_", 0) == 0;
-        // Legacy flat files are no longer reachable once a manifest exists.
-        const bool legacy = committedDir != logicalDir &&
-            (name == kGameSaveMetaFileName || !IsInternalGameSaveEntry(name)) &&
-            it->is_regular_file(ec);
-        if (ec) break;
-        if (orphan || legacy) {
+        if (orphan) {
             std::error_code ignored;
             std::filesystem::remove_all(it->path(), ignored);
         }
@@ -480,7 +475,16 @@ HRESULT ResolveCommittedContainer(const std::filesystem::path& containerDir,
         std::error_code ec;
         if (!std::filesystem::is_directory(containerDir, ec))
             return ec ? FsError(ec) : HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
-        committedDir = containerDir; // Original flat-container layout.
+        // A newly created container (or interrupted first commit) has no
+        // published generation. It must contain no flat-format blobs.
+        for (auto it = std::filesystem::directory_iterator(containerDir, ec);
+             !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+            const auto name = it->path().filename().wstring();
+            if (!IsInternalGameSaveEntry(name) || name == kGameSaveMetaFileName)
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        if (ec) return FsError(ec);
+        committedDir = containerDir;
         return S_OK;
     }
     if (FAILED(hr)) return hr;
@@ -900,45 +904,12 @@ HRESULT CreateProviderHandle(std::uint64_t userId, const char* scid, std::filesy
     if (FAILED(hr)) return hr;
     if (!DeleteFileW(probe.c_str())) return HRESULT_FROM_WIN32(GetLastError());
 
-    // Explicit opt-in, exact target only; never silently import another
-    // user's/title's legacy saves. Copy (do not delete) the old directory.
-    // Migration can be retried after partial copy; an existing container wins.
-    const auto marker = outRoot / L"__gs_legacy_imported";
-    const auto migrationTarget = std::to_wstring(userId) + L"/" + Utf8ToWide(configuration);
-    std::wstring migrationValue(migrationTarget.size() + 1, L'\0');
-    const DWORD migrationLength = GetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_IMPORT_LEGACY",
-        migrationValue.data(), static_cast<DWORD>(migrationValue.size()));
-    migrationValue.resize(migrationLength < migrationValue.size() ? migrationLength : 0);
-    const bool migrated = std::filesystem::exists(marker, ec);
-    if (ec) return FsError(ec);
-    if (!migrated && migrationValue == migrationTarget) {
-        for (auto it = std::filesystem::directory_iterator(base, ec);
-             !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
-            const auto name = it->path().filename().wstring();
-            if (IsInternalGameSaveEntry(name) || !it->is_directory(ec)) continue;
-            const auto target = outRoot / name;
-            if (std::filesystem::exists(target, ec)) continue;
-            if (ec) break;
-            const auto stage = outRoot / NewInternalName(L"__gs_import_");
-            std::filesystem::copy(it->path(), stage, std::filesystem::copy_options::recursive, ec);
-            if (!ec && !MoveFileExW(stage.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH))
-                hr = HRESULT_FROM_WIN32(GetLastError());
-            else if (ec) hr = FsError(ec);
-            if (FAILED(hr)) {
-                std::error_code ignored;
-                std::filesystem::remove_all(stage, ignored);
-                return hr;
-            }
-        }
-        if (ec) return FsError(ec);
-        hr = WriteFileAtomically(marker, nullptr, 0);
-        if (FAILED(hr)) return hr;
-    }
+    // Fresh-format saves only: each user/title has its own namespace.
     // Recover interrupted transactions by removing only unreachable data.
     for (auto it = std::filesystem::directory_iterator(outRoot, ec);
          !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
         const auto name = it->path().filename().wstring();
-        if (name.rfind(L"__gs_deleted_", 0) == 0 || name.rfind(L"__gs_import_", 0) == 0) {
+        if (name.rfind(L"__gs_deleted_", 0) == 0) {
             std::error_code ignored;
             std::filesystem::remove_all(it->path(), ignored);
         } else if (!IsInternalGameSaveEntry(name) && it->is_directory(ec)) {

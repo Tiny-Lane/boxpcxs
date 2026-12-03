@@ -91,7 +91,6 @@ int wmain(int argc, wchar_t** argv)
     const auto base = fs::path(tmp) / (L"gs_fault_" + std::to_wstring(GetCurrentProcessId()));
     fs::remove_all(base);
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_DIR",base.c_str()));
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_IMPORT_LEGACY",nullptr));
     fs::path root, otherUser, otherScid;
     void* handle = nullptr;
     void* h2 = nullptr;
@@ -152,20 +151,14 @@ int wmain(int argc, wchar_t** argv)
         CHECK(CreateProviderHandle(100,"test",root,&handle) == S_OK);
         CHECK(StateMatches(logical,std::wstring_view(phase) == L"after"));
     }
-    // Explicit one-time migration is scoped to the designated user/SCID.
+    // Previous unscoped saves are ignored; never import across namespaces.
     const auto legacy = base / L"legacy";
     CHECK(fs::create_directory(legacy));
     std::ofstream(legacy / L"blob",std::ios::binary) << "legacy";
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_IMPORT_LEGACY",L"100/test"));
-    CloseGameSaveProviderHandle(handle);
-    CHECK(CreateProviderHandle(100,"test",root,&handle) == S_OK);
-    CHECK(fs::exists(root / L"legacy" / L"blob"));
-    CHECK(fs::exists(legacy / L"blob"));
-    CHECK(!fs::exists(otherUser / L"legacy"));
-    CHECK(DeleteContainerOnDisk(root,"legacy") == S_OK);
     CloseGameSaveProviderHandle(handle);
     CHECK(CreateProviderHandle(100,"test",root,&handle) == S_OK);
     CHECK(!fs::exists(root / L"legacy"));
+    CHECK(!fs::exists(otherUser / L"legacy"));
     CloseGameSaveProviderHandle(handle);
     CloseGameSaveProviderHandle(h2);
     CloseGameSaveProviderHandle(h3);
