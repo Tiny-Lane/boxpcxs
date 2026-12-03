@@ -1331,7 +1331,11 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::GetFrameStatisticsX(
     ScarlettDevice* self, UINT64 frameToken, UINT typeSet,
     UINT* count, pc_compat::ScarlettFrameStatistics* out)
 {
-    if (!self || !self->frameTiming || !count) return E_POINTER;
+    if (!count) return E_POINTER;
+    if (!self || !self->frameTiming) {
+        *count = 0;
+        return E_POINTER;
+    }
     const UINT capacity = *count;
     const HRESULT hr = self->frameTiming->GetFrameStatisticsX(frameToken, typeSet, count, out);
     static std::atomic<uint64_t> calls{0};
