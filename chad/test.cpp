@@ -480,7 +480,7 @@ bool TestDefaultOnRealDspAndDisableToggle(const ChadApi& api)
     return true;
 }
 
-bool TestLongMode0IrTruncationAndFallback(const ChadApi& api)
+bool TestLongMode0IrFullConvolution(const ChadApi& api)
 {
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
 
@@ -492,7 +492,8 @@ bool TestLongMode0IrTruncationAndFallback(const ChadApi& api)
     longIr[0] = 0.5f;
     longIr[1] = 0.25f;
     longIr[2047] = 0.125f;
-    longIr[3000] = 0.9f; // Beyond 2048-tap cap
+    longIr[3000] = 0.9f;
+    longIr.back() = -0.625f; // Verify the very last coefficient, not just the first partitions.
 
     XDspActivateConfig cfgTrunc{1u, 0u, 1024u, 1u, static_cast<UINT32>(longIr.size()), longIr.data()};
     XDspStreamStatus* statusTrunc = nullptr;
@@ -510,6 +511,14 @@ bool TestLongMode0IrTruncationAndFallback(const ChadApi& api)
     CHECK(std::fabs(out[0] - 0.5f) < 1e-5f);
     CHECK(std::fabs(out[1] - 0.25f) < 1e-5f);
     CHECK(std::fabs(out[2] - 0.0f) < 1e-5f);
+    std::fill(impulse.begin(), impulse.end(), 0.0f);
+    for (size_t base = 1024; base < longIr.size() + 1024; base += 1024) {
+        CHECK(api.submit(streamTrunc, &desc, &cmdId) == S_OK);
+        for (size_t i = 0; i < out.size(); ++i) {
+            const float expected = base + i < longIr.size() ? longIr[base + i] : 0.0f;
+            CHECK(std::fabs(out[i] - expected) < 2e-4f);
+        }
+    }
 
     // 2. An all-zero IR is valid and produces zero convolution output.
     std::vector<float> zeroIr(208896u, 0.0f);
@@ -536,7 +545,7 @@ bool TestLongMode0IrTruncationAndFallback(const ChadApi& api)
     CHECK(api.deactivate(streamTrunc) == S_OK);
     CHECK(api.deactivate(streamZero) == S_OK);
     CHECK(api.disconnect(session) == S_OK);
-    std::puts("PASS: long IR compatibility cap, zero IR output, and invalid pointer rejection");
+    std::puts("PASS: full 145408-tap partitioned IR, including last tap, zero IR and invalid pointer rejection");
     return true;
 }
 
@@ -749,7 +758,7 @@ int main()
         TestRealDspConvolution(api) &&
         TestRealDspFftIr(api) &&
         TestDefaultOnRealDspAndDisableToggle(api) &&
-        TestLongMode0IrTruncationAndFallback(api) &&
+        TestLongMode0IrFullConvolution(api) &&
         TestCrossDllSharedHostAndMultiBlockFft(api) &&
         TestPlanarStereoAndScarlettFftIrModes(api);
 

@@ -13,7 +13,6 @@ namespace pc_compat::audio {
 
 namespace {
 constexpr size_t   kMaxOutputBytesPerSubmit = 64u * 1024u;
-constexpr uint32_t kMaxTimeDomainIrTaps     = 2048u;
 constexpr size_t   kFftOverlapAddThreshold  = 64u;
 constexpr double   kTwoPi                   = 6.283185307179586476925286766559;
 constexpr float    kSilenceThreshold        = 1e-7f;
@@ -478,30 +477,57 @@ AudioStatus ChadXdspBackend::Activate(
     // Load optional convolution impulse response:
     //   - mode==8 or mode==10: Scarlett partitioned 2048-float real half-spectrum FFT-IR (AdatCodecId::FftIr)
     //   - mode==2 with ch==1 && irSamples==2048: legacy single-partition FFT-IR
-    //   - mode==0 or mode==2 (ch==2): direct time-domain float32 IR (capped to kMaxTimeDomainIrTaps)
+    //   - mode==0 or mode==2 (ch==2): title-compatible direct time-domain float32 IR
     if (cfg.irDataPtr && cfg.irSamples > 0u) {
         const bool isFftIr =
             ((cfg.mode == 8u || cfg.mode == 10u) && cfg.irSamples >= 2048u) ||
             (cfg.mode == 2u && slot->channels == 1u && cfg.irSamples == 2048u);
         if (isFftIr) {
-            constexpr uint32_t kMaxFftIrFloats = (kMaxTimeDomainIrTaps / 1024u) * 2048u;
-            const uint32_t decodeFloats = std::min<uint32_t>(cfg.irSamples, kMaxFftIrFloats);
-            const size_t byteLen = static_cast<size_t>(decodeFloats) * sizeof(float);
-            std::vector<float> decodedIr;
-            if (Succeeded(DecodeFftIrToFloat(static_cast<const uint8_t*>(cfg.irDataPtr), byteLen, 0u, decodedIr))) {
-                const size_t taps = std::min<size_t>(decodedIr.size(), kMaxTimeDomainIrTaps);
-                slot->irCoeffs.assign(decodedIr.begin(), decodedIr.begin() + static_cast<ptrdiff_t>(taps));
-            }
+            if (cfg.irSamples % 2048u != 0u) return AudioStatus::MalformedData;
+            const size_t byteLen = static_cast<size_t>(cfg.irSamples) * sizeof(float);
+            const auto result = DecodeFftIrToFloat(static_cast<const uint8_t*>(cfg.irDataPtr),
+                byteLen, cfg.irSamples / 2u, slot->irCoeffs, nullptr, false);
+            if (!Succeeded(result)) return result;
         }
         if (slot->irCoeffs.empty()) {
-            const uint32_t taps = std::min<uint32_t>(cfg.irSamples, kMaxTimeDomainIrTaps);
+            const uint32_t taps = cfg.irSamples;
             slot->irCoeffs.resize(taps);
             std::memcpy(slot->irCoeffs.data(), cfg.irDataPtr, static_cast<size_t>(taps) * sizeof(float));
             for (float& c : slot->irCoeffs) {
                 c = dsp::Sanitize(c);
             }
         }
-        if (!slot->irCoeffs.empty()) {
+        if (slot->irCoeffs.size() > std::max<size_t>(2048u, size_t{slot->blockSamples} * 4u)) {
+            const size_t block = slot->blockSamples;
+            if ((block & (block - 1u)) != 0u || block < 2u) return AudioStatus::InvalidArg;
+            const uint32_t n = slot->blockSamples * 2u;
+            const size_t parts = (slot->irCoeffs.size() + block - 1u) / block;
+            const size_t bins = parts * n;
+            slot->partitionCount = parts;
+            slot->fftPlan = GetCachedRealFftPlan(n * 2u);
+            const auto& plan = *slot->fftPlan;
+            slot->partitionIrRe.resize(bins);
+            slot->partitionIrIm.resize(bins);
+            slot->partitionHistoryRe.resize(bins * slot->channels);
+            slot->partitionHistoryIm.resize(bins * slot->channels);
+            slot->partitionHistoryActive.resize(parts * slot->channels);
+            slot->fftBufRe.resize(n);
+            slot->fftBufIm.resize(n);
+            slot->overlapTail.resize(block * slot->channels);
+            for (size_t p = 0; p < parts; ++p) {
+                const auto first = slot->irCoeffs.begin() + static_cast<ptrdiff_t>(p * block);
+                const auto count = std::min(block, slot->irCoeffs.size() - p * block);
+                if (std::all_of(first, first + count, [](float x) { return x == 0.0f; })) continue;
+                slot->nonzeroPartitions.push_back(p);
+                float* re = slot->partitionIrRe.data() + p * n;
+                float* im = slot->partitionIrIm.data() + p * n;
+                std::copy_n(first, count, re);
+                Radix2FftUnscaled(re, im, n, plan.bitRev.data(), plan.fwdRe.data(), plan.fwdIm.data(), false);
+                const float scale = 1.0f / static_cast<float>(n);
+                for (size_t k = 0; k < n; ++k) { re[k] *= scale; im[k] *= scale; }
+            }
+            std::vector<float>().swap(slot->irCoeffs); // Spectra now own the full filter.
+        } else if (!slot->irCoeffs.empty()) {
             slot->overlapTail.assign(slot->irCoeffs.size() * static_cast<size_t>(slot->channels), 0.0f);
             slot->tailActiveSamples.assign(slot->channels, 0u);
             slot->nextTailScratch.assign(slot->irCoeffs.size(), 0.0f);
@@ -625,6 +651,68 @@ void ChadXdspBackend::ProcessStreamAudio(
             std::memset(outF, 0, totalSamples * sizeof(float));
         }
         outFastSkipped = true;
+        return;
+    }
+
+    if (slot.partitionCount != 0u) {
+        outUsedConvolution = true;
+        const size_t parts = slot.partitionCount;
+        const uint32_t n = frames * 2u;
+        const auto& plan = *slot.fftPlan;
+        const size_t head = slot.partitionHead;
+        bool anyTransform = false;
+        for (uint32_t c = 0; c < ch; ++c) {
+            const size_t historyBase = size_t{c} * parts;
+            const size_t index = historyBase + head;
+            float* xr = slot.partitionHistoryRe.data() + index * n;
+            float* xi = slot.partitionHistoryIm.data() + index * n;
+            bool nonzero = false;
+            for (uint32_t i = 0; i < frames; ++i) {
+                const float sample = dsp::Sanitize(inF[planarLayout ? size_t{c} * frames + i : size_t{i} * ch + c]);
+                xr[i] = sample;
+                nonzero |= sample != 0.0f;
+            }
+            slot.partitionHistoryActive[index] = nonzero;
+            if (nonzero) {
+                std::fill(xr + frames, xr + n, 0.0f);
+                std::fill(xi, xi + n, 0.0f);
+                Radix2FftUnscaled(xr, xi, n, plan.bitRev.data(), plan.fwdRe.data(), plan.fwdIm.data(), false);
+            }
+            float* yr = slot.fftBufRe.data();
+            float* yi = slot.fftBufIm.data();
+            std::fill_n(yr, n, 0.0f);
+            std::fill_n(yi, n, 0.0f);
+            bool hasSpectrum = false;
+            for (size_t p : slot.nonzeroPartitions) {
+                const size_t hist = historyBase + (head + parts - p) % parts;
+                if (!slot.partitionHistoryActive[hist]) continue;
+                hasSpectrum = true;
+                const float* ar = slot.partitionHistoryRe.data() + hist * n;
+                const float* ai = slot.partitionHistoryIm.data() + hist * n;
+                const float* br = slot.partitionIrRe.data() + p * n;
+                const float* bi = slot.partitionIrIm.data() + p * n;
+                for (uint32_t k = 0; k < n; k += 4u) {
+                    const __m128 a = _mm_loadu_ps(ar+k), b = _mm_loadu_ps(ai+k);
+                    const __m128 r = _mm_loadu_ps(br+k), i = _mm_loadu_ps(bi+k);
+                    _mm_storeu_ps(yr+k, _mm_add_ps(_mm_loadu_ps(yr+k), _mm_sub_ps(_mm_mul_ps(a,r), _mm_mul_ps(b,i))));
+                    _mm_storeu_ps(yi+k, _mm_add_ps(_mm_loadu_ps(yi+k), _mm_add_ps(_mm_mul_ps(a,i), _mm_mul_ps(b,r))));
+                }
+            }
+            if (hasSpectrum) {
+                Radix2FftUnscaled(yr, yi, n, plan.bitRev.data(), plan.invRe.data(), plan.invIm.data(), true);
+                anyTransform = true;
+            }
+            float* tail = slot.overlapTail.data() + size_t{c} * frames;
+            for (uint32_t i = 0; i < frames; ++i) {
+                const float y = dsp::FlushDenormal((tail[i] + yr[i]) * p0);
+                outF[planarLayout ? size_t{c} * frames + i : size_t{i} * ch + c] = y;
+                outHasNonZero |= std::fabs(y) > 1e-6f;
+                tail[i] = yr[frames + i];
+            }
+            anyTransform |= nonzero;
+        }
+        slot.partitionHead = (head + 1u) % parts;
+        outFastSkipped = !anyTransform;
         return;
     }
 
@@ -949,6 +1037,7 @@ AudioStatus ChadXdspBackend::SubmitSingleStreamFast(
     if (!slot || !connected_ || !slot->active || slot->id != streamId || !outputBuffer) {
         return AudioStatus::NotReady;
     }
+    if (frames != slot->blockSamples || !inputBuffer) return AudioStatus::InvalidArg;
     const float p0 = dsp::Sanitize(param0);
     const float p1 = dsp::Sanitize(param1);
     bool usedConv = false;
@@ -1014,6 +1103,7 @@ AudioStatus ChadXdspBackend::SubmitCommand(
         }
 
         const uint32_t frames = static_cast<uint32_t>(targetBytes / (static_cast<size_t>(ch) * sizeof(float)));
+        if (frames != slot.blockSamples || !commandDesc.inputBuffer || !commandDesc.outputBuffer) return AudioStatus::InvalidArg;
         const size_t totalSamples = static_cast<size_t>(frames) * ch;
         if (slot.scratchOut.size() < totalSamples) {
             slot.scratchOut.resize(totalSamples, 0.0f);

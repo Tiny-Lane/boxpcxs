@@ -25,7 +25,6 @@ constexpr std::uintptr_t kHandleTagMask     = static_cast<std::uintptr_t>(0xFFFF
 constexpr std::uintptr_t kSessionHandleTag  = static_cast<std::uintptr_t>(0x4348414400000000ULL); // 'CHAD'
 constexpr std::uintptr_t kStreamHandleTag   = static_cast<std::uintptr_t>(0x4348535400000000ULL); // 'CHST'
 constexpr UINT32 kMaxBlockSamples = 8192u;
-constexpr UINT32 kMaxIrTaps = 2048u;
 constexpr UINT32 kFftIrPartitionFloats = 2048u;
 
 // Real CPU DSP is enabled by default unless PC_COMPAT_AUDIO_REAL_DSP is explicitly "0".
@@ -194,11 +193,7 @@ HRESULT InitializeSoftwareDsp(XDspStream& stream, const XDspSession& session, co
     if ((cfg.irDataPtr == nullptr) != (cfg.irSamples == 0u)) return E_INVALIDARG;
     if (!session.softwareDsp) return S_OK; // Explicit diagnostic opt-out only.
 
-    const bool noImpulseResponse = !cfg.irDataPtr && cfg.irSamples == 0u;
-    const bool validDirectIr = cfg.irDataPtr && cfg.irSamples > 0u && cfg.irSamples <= kMaxIrTaps;
-    const bool isDirectMode = (cfg.mode == 0u) || (cfg.mode == 2u && cfg.channels == 2u);
-    const bool longDirectIr = isDirectMode && cfg.irSamples > kMaxIrTaps;
-    const bool validDirect = isDirectMode && (noImpulseResponse || validDirectIr || longDirectIr);
+    const bool validDirect = (cfg.mode == 0u) || (cfg.mode == 2u && cfg.channels == 2u);
     const bool validLegacyFftIr = (cfg.mode == 2u && cfg.channels == 1u && cfg.irDataPtr && cfg.irSamples == kFftIrPartitionFloats);
     const bool validScarlettFftIr = ((cfg.mode == 8u || cfg.mode == 10u) && cfg.irDataPtr &&
                                      cfg.irSamples >= kFftIrPartitionFloats &&
@@ -209,48 +204,14 @@ HRESULT InitializeSoftwareDsp(XDspStream& stream, const XDspSession& session, co
 
     auto dsp = std::make_unique<SoftwareDsp>();
     std::vector<float> ir;
-    UINT32 effectiveIrSamples = 0u;
-    UINT32 effectiveMode = cfg.mode;
-    if (validScarlettFftIr) {
-        // Partitioned 2048-float real half-spectrum FFT-IR (AdatCodecId::FftIr = 2, mode 8=mono / 10=stereo).
-        // Cap to 2 partitions (4096 floats -> 2048 time-domain taps) to avoid stall bursts on XDspActivate.
-        constexpr UINT32 kMaxFftIrFloats = (kMaxIrTaps / 1024u) * kFftIrPartitionFloats;
-        const UINT32 copyFloats = std::min<UINT32>(cfg.irSamples, kMaxFftIrFloats);
-        std::vector<float> cappedSpec(copyFloats);
-        const std::size_t capBytes = cappedSpec.size() * sizeof(float);
-        if (session.ClampToMemory(cfg.irDataPtr, capBytes) != capBytes ||
-            !SafeCopyBytes(cappedSpec.data(), cfg.irDataPtr, capBytes) ||
-            !std::all_of(cappedSpec.begin(), cappedSpec.end(), [](float v) { return std::isfinite(v); })) {
-            return E_INVALIDARG;
-        }
-        ir = std::move(cappedSpec);
-        effectiveIrSamples = copyFloats;
-        PC_COMPAT_AUDIO_TRACE("chad.dll", "XDspActivate phase=fft_ir",
-                              "mode=%u origIrSamples=%u usedSpecFloats=%u fallback=%s",
-                              cfg.mode, cfg.irSamples, effectiveIrSamples,
-                              ir.empty() ? "passthrough" : "fft_ir_2048");
-    } else if (longDirectIr) {
-        std::vector<float> cappedIr(kMaxIrTaps);
-        const std::size_t capBytes = cappedIr.size() * sizeof(float);
-        if (session.ClampToMemory(cfg.irDataPtr, capBytes) != capBytes ||
-            !SafeCopyBytes(cappedIr.data(), cfg.irDataPtr, capBytes) ||
-            !std::all_of(cappedIr.begin(), cappedIr.end(), [](float v) { return std::isfinite(v); })) {
-            return E_INVALIDARG;
-        }
-        ir = std::move(cappedIr);
-        effectiveIrSamples = kMaxIrTaps;
-        PC_COMPAT_AUDIO_TRACE("chad.dll", "XDspActivate phase=long_ir",
-                              "origIrSamples=%u usedIrTaps=%u fallback=%s",
-                              cfg.irSamples, effectiveIrSamples,
-                              ir.empty() ? "passthrough" : "truncated_2048");
-    } else if (cfg.irSamples > 0u) {
+    if (cfg.irSamples > 0u) {
         ir.resize(cfg.irSamples);
         const std::size_t irBytes = ir.size() * sizeof(float);
         if (session.ClampToMemory(cfg.irDataPtr, irBytes) != irBytes ||
-            !SafeCopyBytes(ir.data(), cfg.irDataPtr, irBytes)) {
+            !SafeCopyBytes(ir.data(), cfg.irDataPtr, irBytes) ||
+            !std::all_of(ir.begin(), ir.end(), [](float v) { return std::isfinite(v); })) {
             return E_INVALIDARG;
         }
-        effectiveIrSamples = cfg.irSamples;
     }
     dsp->input.resize(samples);
     dsp->output.resize(samples);
@@ -262,7 +223,7 @@ HRESULT InitializeSoftwareDsp(XDspStream& stream, const XDspSession& session, co
         return connect;
     }
     const audio::XDspActivateConfig config{
-        cfg.streamType, effectiveMode, cfg.blockSize, cfg.channels, effectiveIrSamples, ir.empty() ? nullptr : ir.data()
+        cfg.streamType, cfg.mode, cfg.blockSize, cfg.channels, cfg.irSamples, ir.empty() ? nullptr : ir.data()
     };
     const HRESULT activate = BackendResult(dsp->backend.Activate(&config, nullptr, dsp->streamId));
     if (SUCCEEDED(activate)) {

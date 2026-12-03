@@ -121,6 +121,14 @@ private:
         std::vector<float> fftBufRe;
         std::vector<float> fftBufIm;
         std::vector<float> convOutScratch;
+        // Long-IR uniform partitioned convolution. Spectra are 2*blockSamples
+        // complex bins; all per-submit scratch and delay-line storage is preallocated.
+        size_t partitionCount = 0u;
+        size_t partitionHead = 0u;
+        std::vector<float> partitionIrRe, partitionIrIm;
+        std::vector<float> partitionHistoryRe, partitionHistoryIm;
+        std::vector<uint8_t> partitionHistoryActive;
+        std::vector<size_t> nonzeroPartitions;
 
         PcmStreamHandle busStream = kInvalidPcmStreamHandle;
         std::array<CommandRecord, kXDspCommandRingCapacity> ring{};
