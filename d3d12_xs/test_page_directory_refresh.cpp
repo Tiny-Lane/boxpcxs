@@ -1,4 +1,5 @@
 #include "memory/scarlett_translated_page_directory.h"
+#include "memory/scarlett_backing_budget.h"
 #include "memory/scarlett_texture_readback.h"
 #include "scarlett_resource_proxy.h"
 #include "scarlett_gpu_written_tracker.h"
@@ -2715,6 +2716,14 @@ int main() {
         const auto priorHook = ScarlettResourceAddressRegistry::GetNativeUnregisterHook();
         ScarlettResourceAddressRegistry::SetNativeUnregisterHook(
             [](ID3D12Resource* native) noexcept { ++textureUnregisters; lastTexture = native; });
+        auto backingBudget = std::make_shared<ScarlettVramBudget>();
+        const UINT64 allocationBytes =
+            device->GetResourceAllocationInfo(0u, 1u, &textureDesc).SizeInBytes;
+        CHECK(allocationBytes && allocationBytes != UINT64_MAX);
+        CHECK(ScarlettBackingBudgetTag::Attach(texture.Get(), backingBudget, allocationBytes, true) == S_OK);
+        CHECK(ScarlettBackingBudgetTag::Attach(texture.Get(), backingBudget, allocationBytes, true) == S_FALSE);
+        CHECK(ScarlettBackingBudgetTag::Attach(texture.Get(), backingBudget, allocationBytes, false) == E_INVALIDARG);
+        CHECK(backingBudget->SnapshotStats().liveUmaL1Bytes == allocationBytes);
         auto a = reg->Register(kVaA, 65536ull, texture.Get(), &textureDesc);
         auto b = reg->Register(kVaB, 65536ull, texture.Get(), &textureDesc);
         CHECK(a.Valid() && b.Valid());
@@ -2734,8 +2743,13 @@ int main() {
         b.Reset();
         a.Reset();
         CHECK(textureUnregisters == 1);
+        texture.Reset();
+        CHECK(backingBudget->SnapshotStats().liveUmaL1Bytes == allocationBytes);
+        retained.Reset();
+        CHECK(backingBudget->SnapshotStats().liveUmaL1Bytes == 0);
+        CHECK(backingBudget->SnapshotStats().liveUmaL0Bytes == 0);
         ScarlettResourceAddressRegistry::SetNativeUnregisterHook(priorHook);
-        std::puts("PASS: shared native texture survives alias unregister; last-binding hook runs once");
+        std::puts("PASS: shared native texture survives alias unregister; native budget charged once until last COM release");
     }
     return 0;
 }

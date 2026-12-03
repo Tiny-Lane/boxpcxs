@@ -2,6 +2,7 @@
 #include "../scarlett_command_allocator.h"
 #include "../scarlett_fence.h"
 #include "../scarlett_resource_bridge.h"
+#include "../memory/scarlett_backing_budget.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../../xg_xs/xg_xs_abi.h"
 
@@ -1586,14 +1587,10 @@ inline void FinalizeCreatedDesktopResource(
             accountedBytes, placedInL1};
     }
     void* wrapped = nullptr;
-    bool wasWrapped = false;
     if (SUCCEEDED(ScarlettDevice::WrapScarlettResource(
             self, nativeRes.Get(), nullptr, backingBytes, riid, &wrapped,
-            &requestedDesc, isDefaultHeap, std::move(destroyHook), &wasWrapped)) &&
+            &requestedDesc, isDefaultHeap, std::move(destroyHook))) &&
         wrapped) {
-        if (accountVram && wasWrapped && self->vramBudget) {
-            self->vramBudget->RecordUmaAlloc(accountedBytes, placedInL1);
-        }
         static_cast<IUnknown*>(*ppvResource)->Release();
         *ppvResource = wrapped;
     }
@@ -1678,61 +1675,6 @@ HRESULT STDMETHODCALLTYPE CreateCommittedResourceWithClear(
     return hr;
 }
 
-// Private-data lifetime tag attached to title-created ID3D12Heap objects so
-// placed-resource backing heaps are accurately accounted in ScarlettVramBudget.
-class TitleHeapVramBudgetTag final : public IUnknown {
-public:
-    TitleHeapVramBudgetTag(
-        std::shared_ptr<pc_compat::ScarlettVramBudget> budget,
-        UINT64 bytes,
-        bool isL1) noexcept
-        : budget_(std::move(budget)), bytes_(bytes), isL1_(isL1) {}
-
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
-    {
-        if (!out) {
-            return E_POINTER;
-        }
-        *out = nullptr;
-        if (!IsEqualIID(iid, __uuidof(IUnknown))) {
-            return E_NOINTERFACE;
-        }
-        *out = static_cast<IUnknown*>(this);
-        AddRef();
-        return S_OK;
-    }
-
-    ULONG STDMETHODCALLTYPE AddRef() noexcept override
-    {
-        return refs_.fetch_add(1u, std::memory_order_relaxed) + 1u;
-    }
-
-    ULONG STDMETHODCALLTYPE Release() noexcept override
-    {
-        const ULONG remaining = refs_.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
-        if (remaining == 0u) {
-            delete this;
-        }
-        return remaining;
-    }
-
-    void Activate() noexcept { active_ = true; }
-
-private:
-    ~TitleHeapVramBudgetTag() noexcept
-    {
-        if (active_ && budget_ && bytes_ > 0ull) {
-            budget_->RecordUmaFree(bytes_, isL1_);
-        }
-    }
-
-    std::atomic<ULONG> refs_{1u};
-    std::shared_ptr<pc_compat::ScarlettVramBudget> budget_;
-    UINT64 bytes_ = 0ull;
-    bool isL1_ = false;
-    bool active_ = false;
-};
-
 HRESULT STDMETHODCALLTYPE CreateHeapWithOomRecovery(
     ScarlettDevice* self,
     const D3D12_HEAP_DESC* pDesc,
@@ -1768,17 +1710,8 @@ HRESULT STDMETHODCALLTYPE CreateHeapWithOomRecovery(
                     actualDesc.Properties.Type == D3D12_HEAP_TYPE_GPU_UPLOAD ||
                     (actualDesc.Properties.Type == D3D12_HEAP_TYPE_CUSTOM &&
                      actualDesc.Properties.MemoryPoolPreference == D3D12_MEMORY_POOL_L1);
-                constexpr GUID kTitleHeapBudgetGuid{
-                    0x7a4e91c3u, 0x2f61u, 0x4b8du,
-                    {0x91u, 0x5cu, 0x38u, 0x6au, 0x0du, 0xe4u, 0x72u, 0x1bu}};
-                ComPtr<TitleHeapVramBudgetTag> tag;
-                tag.Attach(new (std::nothrow) TitleHeapVramBudgetTag(
-                    self->vramBudget, actualDesc.SizeInBytes, placedInL1));
-                if (tag && SUCCEEDED(heapObj->SetPrivateDataInterface(
-                        kTitleHeapBudgetGuid, tag.Get()))) {
-                    tag->Activate();
-                    self->vramBudget->RecordUmaAlloc(actualDesc.SizeInBytes, placedInL1);
-                }
+                (void)pc_compat::ScarlettBackingBudgetTag::Attach(
+                    heapObj.Get(), self->vramBudget, actualDesc.SizeInBytes, placedInL1);
             }
         }
     }
