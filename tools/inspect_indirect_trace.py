@@ -12,7 +12,7 @@ import struct
 HEADER = struct.Struct("<qQQQ")
 ENTRY = struct.Struct("<qQII7Q")
 INPUT, PRODUCER, PENDING, EXECUTION = 59, 60, 61, 62
-BUDGET_SAMPLE = 63
+BUDGET_SAMPLE, MESH_PROBE, MESH_SAMPLE = 63, 64, 65
 LIST_BUDGET = 1 << 27
 MAX_RECORD_COST = 1 << 26
 COUNTED, SECOND_FLAG = 0x100, 0x200
@@ -53,8 +53,10 @@ def merge_candidate(previous, current):
 
 def analyze(rows, resource=None):
     latest = {}
+    list_writers = {}
     opaque = {}
     prior_execution = {}
+    mesh_probes = {}
     consumers, pending = [], []
     stats = Counter()
     for seq, kind, a in rows:
@@ -62,6 +64,7 @@ def analyze(rows, resource=None):
         if kind == PRODUCER:
             if a[2]:
                 latest[a[2]] = (seq, a)
+                list_writers[a[:3]] = (seq, a)
                 stats["known_writer_candidates"] += 1
             else:
                 opaque[list_key] = (seq, a)
@@ -88,6 +91,21 @@ def analyze(rows, resource=None):
             # If even the final remainder holds a largest record, it could
             # not have been rejected by the cumulative cap in this recording.
             stats["gpu_limited_samples_near_budget"] += bool(limited and cost > LIST_BUDGET - MAX_RECORD_COST)
+        elif kind == MESH_PROBE:
+            mesh_probes[list_key] = list_writers.get(a[:3])
+        elif kind == MESH_SAMPLE:
+            source_x, converted_x = a[4] & MASK32, a[4] >> 32
+            stats["gpu_mesh_samples"] += 1
+            stats["gpu_mesh_source_zero"] += source_x == 0
+            stats["gpu_mesh_changed_x"] += source_x != converted_x
+            stats["gpu_mesh_nonzero_to_zero"] += source_x != 0 and converted_x == 0
+            stats["gpu_mesh_nonunit_y_or_z"] += a[5:7] != (1, 1)
+            stats["gpu_mesh_converted_nonzero"] += converted_x != 0
+            writer = mesh_probes.pop(list_key, None)
+            if writer:
+                prefix = f"gpu_mesh_writer_{writer[1][3]:016x}"
+                stats[f"{prefix}_samples"] += 1
+                stats[f"{prefix}_source_zero"] += source_x == 0
     return stats, consumers, pending
 
 
@@ -100,9 +118,9 @@ def describe_writer(candidate):
 
 
 def self_test():
-    capacity = 9
+    capacity = 11
     data = bytearray(HEADER.size + capacity * ENTRY.size)
-    HEADER.pack_into(data, 0, 11, capacity, 2, 123)
+    HEADER.pack_into(data, 0, 13, capacity, 2, 123)
     def put(seq, kind, args, committed=True):
         ENTRY.pack_into(data, HEADER.size + ((seq - 1) % capacity) * ENTRY.size,
                         seq if committed else -seq, 0, 1, kind, *args)
@@ -116,12 +134,16 @@ def self_test():
     put(9, PRODUCER, (1, 2, 0x55, 0x444, 4, 0, 0), False)
     put(10, PENDING, (1, 2, 4, 0x222, 32, 1, 1))
     put(11, BUDGET_SAMPLE, (1, 2, 13, LIST_BUDGET, 2, 0, 0))
+    put(12, MESH_PROBE, (1, 2, 0x55, 16, 0x19000, 4, 0))
+    put(13, MESH_SAMPLE, (1, 2, 13, 27, 7 | (7 << 32), 1, 1))
     stats, inputs, pending = analyze(entries(data))
     assert stats["possible_merge_pairs"] == 1
     assert stats["known_writer_candidates"] == 1
     assert stats["recorded_indirect_chunks"] == 3
     assert stats["gpu_budget_samples"] == stats["gpu_limited_samples_near_budget"] == 1
     assert stats["gpu_limited_records"] == 2
+    assert stats["gpu_mesh_samples"] == stats["gpu_mesh_converted_nonzero"] == 1
+    assert stats["gpu_mesh_writer_0000000000000222_samples"] == 1
     assert len(inputs) == 1 and inputs[0][2][0] == 3 and inputs[0][3][0] == 4
     assert len(pending) == 1
     print("PASS: wrapped ring, incomplete entry, writer association, counted merge exclusion and pending work")

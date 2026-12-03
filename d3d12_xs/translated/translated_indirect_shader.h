@@ -195,6 +195,10 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
     bool limited = false;
     if (active) {
         first.x = LoadInput(job.srcSlot, src);
+#ifdef INDIRECT_MESH_PROBE
+        // One uncounted, one-record Mesh job per recording supplies the sample.
+        if ((job.flags & (1u << 30)) != 0u) g_budget.Store(8u, first.x);
+#endif
         if (draw) {
             first.y = LoadInput(job.srcSlot, src + 4u);
             first.zw = uint2(LoadInput(job.srcSlot, src + 8u), LoadInput(job.srcSlot, src + 12u));
@@ -261,6 +265,9 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
         }
     }
     g_dstArgs.Store3(dst, first.xyz);
+#ifdef INDIRECT_MESH_PROBE
+    if ((job.flags & (1u << 30)) != 0u) g_budget.Store3(12u, first.xyz);
+#endif
     if (wordCount >= 4u) {
         g_dstArgs.Store(dst + 12u, first.w);
     }

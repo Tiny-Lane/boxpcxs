@@ -816,7 +816,8 @@ bool ClampIndirectChunk(
     outAppendedClamp = false;
     // The trace joins resolved input identities to producer candidates
     // and native submission history, without a synchronous GPU readback.
-    if (sync_diag::ActiveRing()) {
+    const bool traceEnabled = sync_diag::ActiveRing() != nullptr;
+    if (traceEnabled) {
         const UINT64 packed = UINT64(chunkRecords) | (UINT64(ctx.sig.sigMeta.byteStride) << 32);
         const UINT64 flags = UINT64(ctx.sig.kind) | (ctx.hasCount ? 0x100ull : 0ull);
         sync_diag::Note(sync_diag::IndirectInput, sync_diag::Ptr(list.desktop.Get()),
@@ -878,6 +879,22 @@ bool ClampIndirectChunk(
     clampOpts.knownSource = MakeKnownBufferInfo(ctx.resolvedArg);
     if (ctx.hasCount) {
         clampOpts.knownCount = MakeKnownBufferInfo(ctx.resolvedCount);
+    }
+    if (traceEnabled && clampRecords == 1u && !ctx.hasCount &&
+        ctx.sig.kind == pc_compat::IndirectArgumentKind::DispatchMesh && IndirectConversion::MeshProbeEnabled() &&
+        (!list.indirectClampScratch || list.indirectClampScratch->RecordingGeneration() != list.recordingGeneration ||
+         !list.indirectClampScratch->HasMeshProbe())) {
+        static std::atomic_uint64_t probeSequence{0u};
+        if ((probeSequence.fetch_add(1u, std::memory_order_relaxed) & 31u) == 0u) {
+            clampOpts.flags |= IndirectConversion::kFlagMeshProbe;
+            const UINT64 titleBase = ctx.resolvedArg.titleBaseVa;
+            const UINT64 payloadOffset = chunkSrcOffset + ctx.sig.payloadOffset;
+            const UINT64 titleVa = titleBase && payloadOffset <= UINT64_MAX - titleBase
+                ? titleBase + payloadOffset : 0u;
+            sync_diag::Note(sync_diag::IndirectMeshProbe, sync_diag::Ptr(list.desktop.Get()),
+                list.recordingGeneration, sync_diag::Ptr(ctx.resolvedArg.resource.Get()),
+                payloadOffset, titleVa, list.recentOpTotal);
+        }
     }
 
     std::array<ID3D12Resource*, pc_compat::scarlett_compute::ComputeCommandRecording::kMaxRootTables> clampRestore{};
@@ -1112,8 +1129,8 @@ void ScarlettCommandList::FinalizeTranslatedIndirectScratch() noexcept
     }
     if (indirectClampScratch->NeedsFinalizeToCommon()) {
         static std::atomic_uint64_t probeSequence{0u};
-        const bool sampleBudget = sync_diag::ActiveRing() &&
-            (probeSequence.fetch_add(1u, std::memory_order_relaxed) & 31u) == 0u;
+        const bool sampleBudget = sync_diag::ActiveRing() && (indirectClampScratch->HasMeshProbe() ||
+            (probeSequence.fetch_add(1u, std::memory_order_relaxed) & 31u) == 0u);
         ComPtr<ID3D12Resource> probe;
         if (sampleBudget) {
             probe = indirectClampPass->CreateBudgetProbe();

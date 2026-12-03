@@ -27,7 +27,8 @@ enum Kind : UINT32 {
     NativeListProgress = 55, NativeProgressSample = 56,
     NativeListIdentity = 57, NativeListRecentOp = 58,
     IndirectInput = 59, IndirectProducer = 60, PendingComputeWork = 61,
-    IndirectExecution = 62, IndirectBudgetSample = 63
+    IndirectExecution = 62, IndirectBudgetSample = 63,
+    IndirectMeshProbe = 64, IndirectMeshSample = 65
 };
 
 // Native submission history must retain the producer of a stalled marker

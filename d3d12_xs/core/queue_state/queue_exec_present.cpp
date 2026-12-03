@@ -2384,19 +2384,27 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             if (auto* probe = list->indirectClampScratch->BudgetProbe()) {
                                 const auto nativeList = sync_diag::Ptr(list->desktop.Get());
                                 const auto generation = list->recordingGeneration;
+                                const bool meshProbe = list->indirectClampScratch->HasMeshProbe();
                                 pc_compat::DeferredCompletionOptions diag{};
                                 diag.onGpuComplete = pc_compat::CompletionCallback::Create(
-                                    [probe = ComPtr<ID3D12Resource>(probe), nativeList, generation, frameToken]
+                                    [probe = ComPtr<ID3D12Resource>(probe), nativeList, generation, frameToken,
+                                     completionFence, meshProbe]
                                     (HRESULT status) noexcept {
                                         if (SUCCEEDED(status)) {
-                                            const D3D12_RANGE read{0u, pc_compat::ScarlettIndirectClampPass::kBudgetBytes};
+                                            using Clamp = pc_compat::ScarlettIndirectClampPass;
+                                            const D3D12_RANGE read{0u, meshProbe ? Clamp::kMeshProbeBytes : Clamp::kBudgetBytes};
                                             if (void* data = nullptr; SUCCEEDED(probe->Map(0u, &read, &data)) && data) {
-                                                std::array<UINT32, 2u> budget{};
-                                                std::memcpy(budget.data(), data, sizeof(budget));
+                                                std::array<UINT32, Clamp::kMeshProbeBytes / sizeof(UINT32)> words{};
+                                                std::memcpy(words.data(), data, read.End);
                                                 const D3D12_RANGE written{};
                                                 probe->Unmap(0u, &written);
                                                 sync_diag::Note(sync_diag::IndirectBudgetSample,
-                                                    nativeList, generation, frameToken, budget[0], budget[1]);
+                                                    nativeList, generation, frameToken, words[0], words[1]);
+                                                if (meshProbe) {
+                                                    sync_diag::Note(sync_diag::IndirectMeshSample,
+                                                        nativeList, generation, frameToken, completionFence,
+                                                        UINT64(words[2]) | (UINT64(words[3]) << 32), words[4], words[5]);
+                                                }
                                             }
                                         }
                                         return status;

@@ -328,6 +328,8 @@ int main()
     std::memcpy(cpu, meshInput, sizeof(meshInput));
     meshUpload->Unmap(0, nullptr);
 
+    const bool probeMesh = ScarlettIndirectClampPass::MeshProbeEnabled();
+    std::array<ComPtr<ID3D12Resource>, 2u> meshProbes;
     for (const bool batched : {false, true}) {
         const UINT64 generation = batched ? 8u : 7u;
         CHECK(SUCCEEDED(pass.BeginList(wideScratch, generation)));
@@ -347,6 +349,10 @@ int main()
         mesh.options.flags = ScarlettIndirectClampPass::kFlagXboxMeshX;
         auto truncated = mesh;
         truncated.options.strideBytes = 16u; // After the 4-byte prefix, only a plain mesh payload fits.
+        if (probeMesh) {
+            mesh.options.maxRecords = 1u;
+            mesh.options.flags |= ScarlettIndirectClampPass::kFlagMeshProbe;
+        }
         if (batched) {
             CHECK(pass.AppendLiveBatchJob(wideScratch, 5u, generation, thread, truncated) == E_INVALIDARG);
             CHECK(SUCCEEDED(pass.AppendLiveBatchJob(wideScratch, 5u, generation, thread, mesh)));
@@ -354,7 +360,21 @@ int main()
             CHECK(pass.Record(list.Get(), wideScratch, mesh.source, nullptr, truncated.options) == E_INVALIDARG);
             CHECK(SUCCEEDED(pass.Record(list.Get(), wideScratch, mesh.source, nullptr, mesh.options)));
         }
-        pass.FinalizeListToCommon(list.Get(), wideScratch);
+        auto& meshProbe = meshProbes[batched ? 1u : 0u];
+        if (probeMesh) {
+            CHECK(wideScratch.HasMeshProbe());
+            mesh.options.flags &= ~ScarlettIndirectClampPass::kFlagMeshProbe;
+            mesh.options.srcArgsOffsetBytes += meshStride;
+            mesh.options.dstArgsOffsetBytes += meshStride;
+            if (batched) {
+                CHECK(SUCCEEDED(pass.AppendLiveBatchJob(wideScratch, 5u, generation, thread, mesh)));
+            } else {
+                CHECK(SUCCEEDED(pass.Record(list.Get(), wideScratch, mesh.source, nullptr, mesh.options)));
+            }
+            meshProbe = pass.CreateBudgetProbe();
+            CHECK(meshProbe);
+        }
+        pass.FinalizeListToCommon(list.Get(), wideScratch, meshProbe.Get());
         const UINT readAt = batched ? meshBatchAt : meshSingleAt;
         copyCommon(wideScratch.Arguments(), readAt, sizeof(meshInput));
         copyCommon(wideScratch.Budget(), readAt + sizeof(meshInput), 8u);
@@ -945,6 +965,17 @@ int main()
     const D3D12_RANGE readRange{0, rbCursor};
     CHECK(SUCCEEDED(readback->Map(0, &readRange, &cpu)));
     const auto* words = static_cast<const UINT*>(cpu);
+    if (probeMesh) {
+        for (const auto& probe : meshProbes) {
+            void* meshData = nullptr;
+            const D3D12_RANGE range{0u, ScarlettIndirectClampPass::kMeshProbeBytes};
+            CHECK(SUCCEEDED(probe->Map(0u, &range, &meshData)) && meshData);
+            const UINT expected[]{7u, 7u, 1u, 1u};
+            const bool exact = std::memcmp(static_cast<const UINT*>(meshData) + 2u, expected, sizeof(expected)) == 0;
+            probe->Unmap(0u, &noRead);
+            CHECK(exact);
+        }
+    }
     const auto matches = [words](UINT offset, UINT x, UINT y, UINT z, UINT trail = 0u) {
         const UINT expected[]{x, y, z, trail, 0u, 0u};
         return std::memcmp(words + offset / sizeof(UINT), expected, sizeof(expected)) == 0;

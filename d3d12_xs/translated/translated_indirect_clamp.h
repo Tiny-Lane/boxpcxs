@@ -39,6 +39,9 @@ public:
     static constexpr UINT kMaxBatchTotalRecords = 16384u;
     static constexpr UINT kLiveBatchHeaderBytes = 16u;
     static constexpr UINT kBudgetBytes = 2u * sizeof(UINT32);
+    static constexpr UINT kMeshProbeBytes = 6u * sizeof(UINT32);
+    static constexpr UINT kFlagMeshProbe = 1u << 30;
+    static bool MeshProbeEnabled() noexcept;
     static constexpr UINT kLiveBatchJobDescBytes = 64u;
     static constexpr UINT kLiveBatchTableBytes =
         kLiveBatchHeaderBytes + kMaxBatchJobs * kLiveBatchJobDescBytes;
@@ -138,6 +141,7 @@ public:
         ID3D12Resource* Arguments() const noexcept { return arguments_.Get(); }
         ID3D12Resource* Budget() const noexcept { return budget_.Get(); }
         ID3D12Resource* BudgetProbe() const noexcept { return budgetProbe_.Get(); }
+        bool HasMeshProbe() const noexcept { return hasMeshProbe_; }
         // Transfer a finalized scratch's budget when growing within the
         // same recording. Earlier GPU work still references this resource.
         void ContinueBudgetFrom(ListScratch& previous) noexcept
@@ -145,6 +149,7 @@ public:
             budget_.Swap(previous.budget_);
             std::swap(budgetNeedsReset_, previous.budgetNeedsReset_);
             std::swap(budgetInUav_, previous.budgetInUav_);
+            std::swap(hasMeshProbe_, previous.hasMeshProbe_);
         }
         ID3D12Resource* BatchJobTable() const noexcept { return batchJobTable_.Get(); }
         UINT BatchJobTableCapacityBytes() const noexcept { return batchJobTableCapacityBytes_; }
@@ -243,6 +248,7 @@ public:
         Microsoft::WRL::ComPtr<ID3D12Resource> budgetProbe_;
         bool budgetNeedsReset_ = true;
         bool budgetInUav_ = false;
+        bool hasMeshProbe_ = false;
         Microsoft::WRL::ComPtr<ID3D12Resource> batchJobTable_;
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retiredBatchJobTables_;
         void* batchJobTableMapped_ = nullptr;
