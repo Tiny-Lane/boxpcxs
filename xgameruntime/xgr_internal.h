@@ -11,8 +11,8 @@ namespace xgr {
 constexpr std::size_t kStubSlots = 0x1000 / sizeof(void*);
 constexpr std::size_t kTracedSlots = 128;
 
-using Fn4 = std::uint64_t (*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
-using Fn0 = std::uint64_t (*)(void);
+// Derived from SDK 261000 xgameruntime.lib g_queryApiImpl symbol.
+using QueryApiFn = HRESULT (WINAPI*)(const GUID&, const GUID&, void**);
 
 struct StubObject
 {
@@ -78,22 +78,15 @@ inline bool SameGuid(const GUID& a, const GUID& b) noexcept
 // Runtime dispatch, environment toggles, and diagnostics (xgameruntime.cpp).
 bool Enabled(const wchar_t* name) noexcept;
 bool MockEnabled() noexcept;
-bool PackageForwarded() noexcept;
 void Trace(const char* format, ...) noexcept;
 bool EnsureReal() noexcept;
-FARPROC GetRealQueryApi() noexcept;
+QueryApiFn GetRealQueryApi() noexcept;
 
 // Async completion and shared COM stub vtable builders (xgr_async.cpp).
 HRESULT ScheduleAsyncCompletion(XAsyncBlockLayout* async, HRESULT resultHr = S_OK,
                                 std::size_t resultSize = 0) noexcept;
 void** AllocateTracedVtable() noexcept;
-void** AllocateUiVtable() noexcept;
 void FinalizeReadOnlyVtable(void** slots) noexcept;
-void** StubVtable() noexcept;
-void** UiVtable() noexcept;
-
-// GameSave handle predicate used by structural async detection (xgr_gamesave_storage.cpp).
-bool IsGameSaveHandle(const void* candidate) noexcept;
 
 // Subsystem COM vtables.
 void** UsersVtable() noexcept;      // xgr_user.cpp

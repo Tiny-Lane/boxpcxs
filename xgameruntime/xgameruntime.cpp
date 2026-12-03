@@ -18,22 +18,30 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+
+// Private runtime initialization options are forwarded unchanged.
+struct _INITIALIZE_OPTIONS;
 
 namespace xgr {
 
 namespace {
 
-constexpr wchar_t kRealPath[] = L"C:\\Windows\\System32\\xgameruntime.dll";
+using InitializeFn = HRESULT (WINAPI*)(std::uint64_t, std::uint64_t);
+using InitializeExFn = HRESULT (WINAPI*)(std::uint64_t, std::uint64_t, std::uint64_t);
+using InitializeEx2Fn = HRESULT (WINAPI*)(std::uint64_t, std::uint64_t, std::uint64_t, _INITIALIZE_OPTIONS*);
+using UninitializeFn = void (WINAPI*)();
+using ErrorReportFn = void (WINAPI*)(HRESULT, const char*);
 
 HMODULE g_real = nullptr;
-bool g_initDone = false;
+std::once_flag g_initOnce;
 
-FARPROC g_query = nullptr;
-FARPROC g_init = nullptr;
-FARPROC g_initEx = nullptr;
-FARPROC g_initEx2 = nullptr;
-FARPROC g_uninit = nullptr;
-FARPROC g_errorReport = nullptr;
+QueryApiFn g_query = nullptr;
+InitializeFn g_init = nullptr;
+InitializeExFn g_initEx = nullptr;
+InitializeEx2Fn g_initEx2 = nullptr;
+UninitializeFn g_uninit = nullptr;
+ErrorReportFn g_errorReport = nullptr;
 
 const char* StubTag(const GUID& iid) noexcept
 {
@@ -43,14 +51,8 @@ const char* StubTag(const GUID& iid) noexcept
     if (SameGuid(iid, kIidUsers2)) {
         return "Users2";
     }
-    if (SameGuid(iid, kIidGameUi) || SameGuid(iid, kIidGameUiClass)) {
-        return "GameUI";
-    }
     if (SameGuid(iid, kIidGameSave) || SameGuid(iid, kIidGameSaveProvider)) {
         return "GameSave";
-    }
-    if (std::memcmp(&iid, &kIidPackage, sizeof(GUID)) == 0) {
-        return "Package";
     }
     if (std::memcmp(&iid, &kIidDisplayMode, sizeof(GUID)) == 0) {
         return "DisplayMode";
@@ -60,9 +62,6 @@ const char* StubTag(const GUID& iid) noexcept
     }
     if (std::memcmp(&iid, &kIidPersistentLocalStorage, sizeof(GUID)) == 0) {
         return "PersistentLocalStorage";
-    }
-    if (SameGuid(iid, kIidGameAccessibility)) {
-        return "GameAccessibility";
     }
     if (SameGuid(iid, kIidStore) || SameGuid(iid, kIidStore2)) {
         return "Store";
@@ -78,8 +77,9 @@ HRESULT BuildStub(const GUID& iid, const char* tag, void** out) noexcept
     if (!out) {
         return E_POINTER;
     }
+    *out = nullptr;
     auto* object = static_cast<StubObject*>(
-        VirtualAlloc(nullptr, sizeof(StubObject), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(StubObject)));
     if (!object) {
         return E_OUTOFMEMORY;
     }
@@ -93,8 +93,6 @@ HRESULT BuildStub(const GUID& iid, const char* tag, void** out) noexcept
         object->vtable = GameSaveVtable();
     } else if (SameGuid(iid, kIidPersistentLocalStorage)) {
         object->vtable = PlsVtable();
-    } else if (SameGuid(iid, kIidGameUi) || SameGuid(iid, kIidGameUiClass)) {
-        object->vtable = UiVtable();
     } else if (SameGuid(iid, kIidStore) || SameGuid(iid, kIidStore2)) {
         object->vtable = StoreVtable();
     } else if (SameGuid(iid, kIidAnalyticsInfo)) {
@@ -102,9 +100,11 @@ HRESULT BuildStub(const GUID& iid, const char* tag, void** out) noexcept
     } else if (SameGuid(iid, kIidDisplayMode)) {
         object->vtable = DisplayModeVtable();
     } else {
-        object->vtable = StubVtable();
+        HeapFree(GetProcessHeap(), 0, object);
+        return E_NOINTERFACE;
     }
     if (!object->vtable) {
+        HeapFree(GetProcessHeap(), 0, object);
         return E_OUTOFMEMORY;
     }
     object->iid = iid;
@@ -174,13 +174,6 @@ bool MockEnabled() noexcept
     return true;
 }
 
-bool PackageForwarded() noexcept
-{
-    wchar_t value[2]{};
-    return GetEnvironmentVariableW(L"PC_COMPAT_XGR_FORWARD_PACKAGE", value, 2) == 1 &&
-           value[0] == L'1';
-}
-
 void Trace(const char* format, ...) noexcept
 {
     char body[512]{};
@@ -206,28 +199,28 @@ bool EnsureReal() noexcept
 {
     // Retry the deferred hosted-title installation outside loader attach.
     InstallSystemProfileHooks();
-    if (g_initDone) {
-        return g_real != nullptr;
-    }
-    g_initDone = true;
-    g_real = LoadLibraryExW(kRealPath, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!g_real) {
-        Trace("real runtime load failed win32=%lu", GetLastError());
-        return false;
-    }
-    g_query = GetProcAddress(g_real, "QueryApiImpl");
-    g_init = GetProcAddress(g_real, "InitializeApiImpl");
-    g_initEx = GetProcAddress(g_real, "InitializeApiImplEx");
-    g_initEx2 = GetProcAddress(g_real, "InitializeApiImplEx2");
-    g_uninit = GetProcAddress(g_real, "UninitializeApiImpl");
-    g_errorReport = GetProcAddress(g_real, "XErrorReport");
-    Trace("real runtime bound query=%d init=%d initEx=%d initEx2=%d errorReport=%d",
-          g_query != nullptr, g_init != nullptr, g_initEx != nullptr, g_initEx2 != nullptr,
-          g_errorReport != nullptr);
-    return true;
+    std::call_once(g_initOnce, [] {
+        wchar_t path[MAX_PATH]{};
+        constexpr wchar_t suffix[] = L"\\xgameruntime.dll";
+        const UINT size = GetSystemDirectoryW(path, MAX_PATH);
+        if (!size || size >= MAX_PATH || size + _countof(suffix) > MAX_PATH) return;
+        std::memcpy(path + size, suffix, sizeof(suffix));
+        g_real = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!g_real) {
+            Trace("real runtime load failed win32=%lu", GetLastError());
+            return;
+        }
+        g_query = reinterpret_cast<QueryApiFn>(GetProcAddress(g_real, "QueryApiImpl"));
+        g_init = reinterpret_cast<InitializeFn>(GetProcAddress(g_real, "InitializeApiImpl"));
+        g_initEx = reinterpret_cast<InitializeExFn>(GetProcAddress(g_real, "InitializeApiImplEx"));
+        g_initEx2 = reinterpret_cast<InitializeEx2Fn>(GetProcAddress(g_real, "InitializeApiImplEx2"));
+        g_uninit = reinterpret_cast<UninitializeFn>(GetProcAddress(g_real, "UninitializeApiImpl"));
+        g_errorReport = reinterpret_cast<ErrorReportFn>(GetProcAddress(g_real, "XErrorReport"));
+    });
+    return g_real != nullptr;
 }
 
-FARPROC GetRealQueryApi() noexcept
+QueryApiFn GetRealQueryApi() noexcept
 {
     return g_query;
 }
@@ -241,139 +234,63 @@ HRESULT WINAPI DllCanUnloadNow(void)
 
 extern "C" {
 
-std::uint64_t WINAPI QueryApiImpl(std::uint64_t apiId, std::uint64_t arg2,
-                                  std::uint64_t arg3, std::uint64_t arg4)
+// SDK 261000 static runtime library symbol signatures, not guessed register lists.
+HRESULT WINAPI QueryApiImpl(const GUID& apiId, const GUID& iid, void** out)
 {
     using namespace xgr;
+    if (!out) return E_POINTER;
+    *out = nullptr;
     const bool probe = !Enabled(L"PC_COMPAT_XGR_QUIET");
     char iidText[80]{};
-    if (probe) {
-        FormatIid(reinterpret_cast<const void*>(arg2), iidText, sizeof(iidText));
-    }
-    const char* tag = arg2 && MockEnabled() ? StubTag(*reinterpret_cast<const GUID*>(arg2)) : nullptr;
-    if (tag && PackageForwarded() &&
-        SameGuid(*reinterpret_cast<const GUID*>(arg2), kIidPackage)) {
-        tag = nullptr;
-    }
+    if (probe) FormatIid(&iid, iidText, sizeof(iidText));
+    const char* tag = MockEnabled() ? StubTag(iid) : nullptr;
     if (tag) {
-        const HRESULT stubHr = BuildStub(*reinterpret_cast<const GUID*>(arg2), tag,
-                                         reinterpret_cast<void**>(arg3));
+        const HRESULT hr = BuildStub(iid, tag, out);
         if (probe) {
             static volatile LONG s_mockQueries = 0;
-            const LONG qHit = InterlockedIncrement(&s_mockQueries);
-            if (qHit <= 40 || (qHit & (qHit - 1)) == 0) {
-                Trace("QueryApiImpl apiId=0x%llX %s MOCK(%s) -> 0x%08lX out=%p (#%ld)",
-                      static_cast<unsigned long long>(apiId), iidText, tag,
-                      static_cast<DWORD>(stubHr), reinterpret_cast<const void*>(arg3), qHit);
-            }
+            const LONG hit = InterlockedIncrement(&s_mockQueries);
+            if (hit <= 40 || (hit & (hit - 1)) == 0)
+                Trace("QueryApiImpl %s local(%s) -> 0x%08lX (#%ld)", iidText, tag,
+                      static_cast<DWORD>(hr), hit);
         }
-        return static_cast<std::uint64_t>(stubHr);
+        return hr;
     }
-    if (!EnsureReal() || !g_query) {
-        if (arg2 && arg3 && MockEnabled()) {
-            const HRESULT stubHr = BuildStub(*reinterpret_cast<const GUID*>(arg2), "FallbackNoReal",
-                                             reinterpret_cast<void**>(arg3));
-            if (probe) {
-                Trace("QueryApiImpl apiId=0x%llX %s MOCK-FALLBACK(no-real) -> 0x%08lX",
-                      static_cast<unsigned long long>(apiId), iidText, static_cast<DWORD>(stubHr));
-            }
-            return static_cast<std::uint64_t>(stubHr);
-        }
-        if (probe) {
-            Trace("QueryApiImpl apiId=0x%llX %s -> E_NOTIMPL (no real)",
-                  static_cast<unsigned long long>(apiId), iidText);
-        }
-        return static_cast<std::uint64_t>(E_NOTIMPL);
-    }
-    const auto fn = reinterpret_cast<Fn4>(g_query);
-    const std::uint64_t hr = fn(apiId, arg2, arg3, arg4);
-    if (FAILED(static_cast<HRESULT>(hr)) && arg2 && arg3 && MockEnabled()) {
-        const HRESULT stubHr = BuildStub(*reinterpret_cast<const GUID*>(arg2), "FallbackOnFail",
-                                         reinterpret_cast<void**>(arg3));
-        if (probe) {
-            Trace("QueryApiImpl apiId=0x%llX %s real=0x%08lX MOCK-FALLBACK -> 0x%08lX out=%p",
-                  static_cast<unsigned long long>(apiId), iidText, static_cast<unsigned long>(hr),
-                  static_cast<DWORD>(stubHr), reinterpret_cast<const void*>(arg3));
-        }
-        return static_cast<std::uint64_t>(stubHr);
-    }
-    if (probe) {
-        Trace("QueryApiImpl apiId=0x%llX %s out=%p -> 0x%08lX",
-              static_cast<unsigned long long>(apiId), iidText,
-              reinterpret_cast<const void*>(arg3), static_cast<unsigned long>(hr));
-    }
+    if (!EnsureReal() || !g_query) return E_NOTIMPL;
+    const HRESULT hr = g_query(apiId, iid, out);
+    if (FAILED(hr)) *out = nullptr;
+    if (probe) Trace("QueryApiImpl %s -> 0x%08lX", iidText, static_cast<DWORD>(hr));
     return hr;
 }
 
-std::uint64_t WINAPI InitializeApiImpl(std::uint64_t apiId, std::uint64_t arg2,
-                                       std::uint64_t arg3, std::uint64_t arg4)
+HRESULT WINAPI InitializeApiImpl(std::uint64_t version, std::uint64_t flags)
 {
     using namespace xgr;
-    if (!EnsureReal() || !g_init) {
-        Trace("InitializeApiImpl apiId=0x%llX -> E_NOTIMPL (no real)",
-              static_cast<unsigned long long>(apiId));
-        return static_cast<std::uint64_t>(E_NOTIMPL);
-    }
-    const std::uint64_t hr = reinterpret_cast<Fn4>(g_init)(apiId, arg2, arg3, arg4);
-    Trace("InitializeApiImpl apiId=0x%llX -> 0x%08lX", static_cast<unsigned long long>(apiId),
-          static_cast<unsigned long>(hr));
-    return hr;
+    return EnsureReal() && g_init ? g_init(version, flags) : E_NOTIMPL;
 }
 
-std::uint64_t WINAPI InitializeApiImplEx(std::uint64_t apiId, std::uint64_t arg2,
-                                         std::uint64_t arg3, std::uint64_t arg4)
+HRESULT WINAPI InitializeApiImplEx(std::uint64_t version, std::uint64_t flags, std::uint64_t arg3)
 {
     using namespace xgr;
-    if (!EnsureReal() || !g_initEx) {
-        Trace("InitializeApiImplEx apiId=0x%llX -> E_NOTIMPL (no real)",
-              static_cast<unsigned long long>(apiId));
-        return static_cast<std::uint64_t>(E_NOTIMPL);
-    }
-    const std::uint64_t hr = reinterpret_cast<Fn4>(g_initEx)(apiId, arg2, arg3, arg4);
-    Trace("InitializeApiImplEx apiId=0x%llX -> 0x%08lX", static_cast<unsigned long long>(apiId),
-          static_cast<unsigned long>(hr));
-    return hr;
+    return EnsureReal() && g_initEx ? g_initEx(version, flags, arg3) : E_NOTIMPL;
 }
 
-std::uint64_t WINAPI InitializeApiImplEx2(std::uint64_t apiId, std::uint64_t arg2,
-                                          std::uint64_t arg3, std::uint64_t arg4)
+HRESULT WINAPI InitializeApiImplEx2(std::uint64_t version, std::uint64_t flags,
+                                    std::uint64_t arg3, _INITIALIZE_OPTIONS* options)
 {
     using namespace xgr;
-    if (!EnsureReal() || !g_initEx2) {
-        Trace("InitializeApiImplEx2 apiId=0x%llX -> E_NOTIMPL (no real)",
-              static_cast<unsigned long long>(apiId));
-        return static_cast<std::uint64_t>(E_NOTIMPL);
-    }
-    const std::uint64_t hr = reinterpret_cast<Fn4>(g_initEx2)(apiId, arg2, arg3, arg4);
-    Trace("InitializeApiImplEx2 apiId=0x%llX -> 0x%08lX", static_cast<unsigned long long>(apiId),
-          static_cast<unsigned long>(hr));
-    if (FAILED(static_cast<HRESULT>(hr)) && MockEnabled()) {
-        Trace("InitializeApiImplEx2 MOCK -> S_OK");
-        return S_OK;
-    }
-    return hr;
+    return EnsureReal() && g_initEx2 ? g_initEx2(version, flags, arg3, options) : E_NOTIMPL;
 }
 
 void WINAPI UninitializeApiImpl(void)
 {
     using namespace xgr;
-    if (!EnsureReal() || !g_uninit) {
-        Trace("UninitializeApiImpl -> no real");
-        return;
-    }
-    reinterpret_cast<Fn0>(g_uninit)();
-    Trace("UninitializeApiImpl");
+    if (EnsureReal() && g_uninit) g_uninit();
 }
 
-void WINAPI XErrorReport(std::uint64_t arg1, std::uint64_t arg2, std::uint64_t arg3,
-                         std::uint64_t arg4)
+void WINAPI XErrorReport(HRESULT error, const char* message)
 {
     using namespace xgr;
-    if (!EnsureReal() || !g_errorReport) {
-        Trace("XErrorReport -> no real");
-        return;
-    }
-    reinterpret_cast<Fn4>(g_errorReport)(arg1, arg2, arg3, arg4);
+    if (EnsureReal() && g_errorReport) g_errorReport(error, message);
 }
 
 } // extern "C"

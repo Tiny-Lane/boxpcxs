@@ -53,8 +53,7 @@ struct XGameSaveBlob
 };
 static_assert(sizeof(XGameSaveBlob) == 24);
 
-using QueryApiImplFn = std::uint64_t(WINAPI*)(std::uint64_t, std::uint64_t, std::uint64_t,
-                                              std::uint64_t);
+using QueryApiImplFn = HRESULT(WINAPI*)(const GUID&, const GUID&, void**);
 using ContainerCallback = bool(CALLBACK*)(const XGameSaveContainerInfo*, void*);
 using BlobCallback = bool(CALLBACK*)(const XGameSaveBlobInfo*, void*);
 
@@ -107,19 +106,16 @@ int main()
     CHECK(queryApi != nullptr);
 
     void* gs = nullptr;
-    CHECK(static_cast<HRESULT>(queryApi(0, reinterpret_cast<std::uint64_t>(&kIidGameSave),
-                                        reinterpret_cast<std::uint64_t>(&gs), 0)) == S_OK);
+    constexpr GUID apiGameSave{0x704c3f58,0xe629,0x4cc2,{0xb1,0x97,0x30,0x51,0x1b,0x99,0x6f,0xe2}};
+    CHECK(queryApi(apiGameSave, kIidGameSave, &gs) == S_OK);
     CHECK(gs != nullptr);
 
     void* gs2 = nullptr;
-    CHECK(static_cast<HRESULT>(queryApi(0, reinterpret_cast<std::uint64_t>(&kIidGameSaveProvider),
-                                        reinterpret_cast<std::uint64_t>(&gs2), 0)) == S_OK);
+    CHECK(queryApi(apiGameSave, kIidGameSaveProvider, &gs2) == S_OK);
     CHECK(gs2 != nullptr);
 
     void* asyncApi = nullptr;
-    CHECK(static_cast<HRESULT>(queryApi(reinterpret_cast<std::uint64_t>(&kIidAsyncApi),
-                                        reinterpret_cast<std::uint64_t>(&kIidAsyncApi),
-                                        reinterpret_cast<std::uint64_t>(&asyncApi), 0)) == S_OK);
+    CHECK(queryApi(kIidAsyncApi, kIidAsyncApi, &asyncApi) == S_OK);
     CHECK(asyncApi != nullptr);
 
     using FnAsyncGetStatus = HRESULT(WINAPI*)(void*, XAsyncBlock*, bool);
@@ -161,6 +157,26 @@ int main()
     using FnSubmitUpdateSync = HRESULT(WINAPI*)(void*, void*);
     using FnSubmitUpdateAsync = HRESULT(WINAPI*)(void*, void*, XAsyncBlock*);
     using FnSubmitUpdateResult = HRESULT(WINAPI*)(void*, XAsyncBlock*);
+    // Result methods must not synthesize state for an unstarted operation.
+    {
+        XAsyncBlock unstarted{};
+        void* missingProvider = gs;
+        std::int64_t missingQuota = 123;
+        CHECK(Slot<FnInitResult>(gs, 0x28)(gs, &unstarted, &missingProvider) == E_INVALIDARG);
+        CHECK(missingProvider == nullptr);
+        CHECK(Slot<FnQuotaResult>(gs, 0x48)(gs, &unstarted, &missingQuota) == E_INVALIDARG);
+        CHECK(missingQuota == 0);
+        CHECK(Slot<FnDeleteResult>(gs, 0x60)(gs, &unstarted) == E_INVALIDARG);
+        CHECK(Slot<FnSubmitUpdateResult>(gs, 0xE8)(gs, &unstarted) == E_INVALIDARG);
+        char folder[8] = "old";
+        CHECK(Slot<HRESULT(WINAPI*)(void*, void*, const char*, XAsyncBlock*)>(
+            gs, 0xF0)(gs, nullptr, "test", &unstarted) == E_NOTIMPL);
+        CHECK(Slot<HRESULT(WINAPI*)(void*, XAsyncBlock*, std::size_t, char*)>(
+            gs, 0xF8)(gs, &unstarted, sizeof(folder), folder) == E_NOTIMPL);
+        CHECK(folder[0] == '\0');
+        CHECK(Slot<HRESULT(WINAPI*)(void*, void*, const char*, std::int64_t*)>(
+            gs, 0x100)(gs, nullptr, "test", &missingQuota) == E_NOTIMPL);
+    }
 
     // 1. Initialize provider async
     void* provider = nullptr;
@@ -221,6 +237,7 @@ int main()
         CHECK(Slot<FnSubmitUpdateAsync>(gs, 0xE0)(gs, upd, &ab) == S_OK);
         CHECK(WaitAsync(ab, ev));
         CHECK(Slot<FnSubmitUpdateResult>(gs, 0xE8)(gs, &ab) == S_OK);
+        CHECK(Slot<FnSubmitUpdateResult>(gs, 0xE8)(gs, &ab) == E_INVALIDARG);
 
         CHECK(Slot<FnCloseUpdate>(gs, 0xC0)(gs, upd) == S_OK);
         CHECK(Slot<FnCloseContainer>(gs, 0x88)(gs, cont) == S_OK);

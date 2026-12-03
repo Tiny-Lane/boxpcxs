@@ -19,8 +19,6 @@ constexpr GUID kIidGameUi{0xEAF669DF, 0x5542, 0x4590,
                           {0x99, 0xA3, 0x8D, 0xC0, 0x61, 0xF8, 0x37, 0xCC}};
 constexpr GUID kIidPackage{0x0B9D556E, 0xAB70, 0x43F4,
                            {0xBA, 0xA0, 0x99, 0x99, 0xAC, 0x4C, 0xB0, 0x40}};
-constexpr GUID kIidDisplayMode{0x35F07670, 0x706E, 0x4BFB,
-                               {0x94, 0x76, 0x09, 0x07, 0x98, 0xC5, 0xEB, 0xF3}};
 constexpr GUID kIidNetworking{0xBF2346B2, 0x39AF, 0x4658,
                               {0xB5, 0xEA, 0x44, 0x71, 0x3C, 0x7E, 0x83, 0xB3}};
 constexpr GUID kIidPls{0x41A4E10C, 0x5A7E, 0x41D9,
@@ -96,8 +94,7 @@ struct StoreGameLicense
     std::int64_t expirationDate;
 };
 
-using QueryApiImplFn = std::uint64_t(WINAPI*)(std::uint64_t, std::uint64_t, std::uint64_t,
-                                              std::uint64_t);
+using QueryApiImplFn = HRESULT(WINAPI*)(const GUID&, const GUID&, void**);
 
 template <typename Fn>
 Fn Slot(void* obj, std::size_t byteOffset)
@@ -190,9 +187,7 @@ int main()
 
     auto queryIid = [&](const GUID& iid) -> void* {
         void* out = nullptr;
-        const HRESULT hr = static_cast<HRESULT>(
-            queryApi(0, reinterpret_cast<std::uint64_t>(&iid), reinterpret_cast<std::uint64_t>(&out),
-                     0));
+        const HRESULT hr = queryApi(iid, iid, &out);
         return SUCCEEDED(hr) ? out : nullptr;
     };
 
@@ -205,12 +200,29 @@ int main()
     CHECK(users != nullptr && users2 != nullptr);
 
     using FnQI = HRESULT(WINAPI*)(void*, const GUID*, void**);
-    using FnRef = std::uint64_t(WINAPI*)(void*);
+    using FnRef = ULONG(WINAPI*)(void*);
     void* qiOut = nullptr;
     CHECK(Slot<FnQI>(users, 0x00)(users, &kIidUsers, &qiOut) == S_OK);
     CHECK(qiOut == users);
     CHECK(Slot<FnRef>(users, 0x08)(users) == 3);
     CHECK(Slot<FnRef>(users, 0x10)(users) == 2);
+    CHECK(Slot<FnRef>(users, 0x10)(users) == 1); // balance QueryInterface
+    const GUID unknown{0xDEADBEEF, 0xBAAD, 0x4BAD, {0x88, 0x11, 2, 3, 4, 5, 6, 7}};
+    qiOut = users;
+    CHECK(Slot<FnQI>(users, 0x00)(users, &unknown, &qiOut) == E_NOINTERFACE);
+    CHECK(qiOut == nullptr);
+    CHECK(Slot<FnQI>(users, 0x00)(users, &kIidUsers, nullptr) == E_POINTER);
+    CHECK(Slot<FnQI>(users, 0x00)(users, &__uuidof(IUnknown), &qiOut) == S_OK);
+    CHECK(qiOut == users);
+    CHECK(Slot<FnRef>(users, 0x10)(users) == 1);
+    void* unknownOut = users;
+    CHECK(FAILED(queryApi(unknown, unknown, &unknownOut)));
+    CHECK(unknownOut == nullptr);
+    for (int i = 0; i < 100; ++i) {
+        void* temporary = queryIid(kIidUsers);
+        CHECK(temporary != nullptr);
+        CHECK(Slot<FnRef>(temporary, 0x10)(temporary) == 0);
+    }
 
     void* userHandle = nullptr;
     {
@@ -306,14 +318,17 @@ int main()
         CHECK(hint.connectivityLevel == 1 && hint.networkInitialized == 1);
         SetEnvironmentVariableW(L"PC_COMPAT_NET_LEVEL", L"3");
         CHECK(Slot<HRESULT(WINAPI*)(void*, ConnectivityHint*)>(net, 0x78)(net, &hint) == S_OK);
-        CHECK(hint.connectivityLevel == 3 && hint.ianaInterfaceType == 6);
+        CHECK(hint.connectivityLevel == 3 && hint.ianaInterfaceType == 0);
         SetEnvironmentVariableW(L"PC_COMPAT_NET_LEVEL", nullptr);
-        std::uint64_t tok = 0;
+        // SDK slot 0x70 is certificate verification with two arguments.
+        CHECK(Slot<HRESULT(WINAPI*)(void*, void*, const void*)>(
+                  net, 0x70)(net, nullptr, nullptr) == E_NOTIMPL);
+        std::uint64_t tok = 99;
         CHECK(Slot<HRESULT(WINAPI*)(void*, void*, void*, void*, std::uint64_t*)>(
-                  net, 0x70)(net, nullptr, nullptr, nullptr, &tok) == S_OK);
-        CHECK(tok >= 1);
-        CHECK(Slot<std::uint64_t(WINAPI*)(void*, std::uint64_t, std::uint8_t)>(
-                  net, 0x88)(net, tok, 1) == 1);
+                  net, 0x80)(net, nullptr, nullptr, nullptr, &tok) == E_INVALIDARG);
+        CHECK(tok == 0);
+        CHECK(!Slot<bool(WINAPI*)(void*, std::uint64_t, bool)>(
+                  net, 0x88)(net, tok, true));
     }
 
     // 4. PersistentLocalStorage
@@ -329,9 +344,15 @@ int main()
         CHECK(Slot<HRESULT(WINAPI*)(void*, std::size_t, char*, std::size_t*)>(
                   pls, 0x20)(pls, pathBuf.size(), pathBuf.data(), &used) == S_OK);
         CHECK(std::filesystem::is_directory(pathBuf.c_str()));
-        std::uint64_t avail = 0;
-        CHECK(Slot<HRESULT(WINAPI*)(void*, std::uint64_t*)>(pls, 0x28)(pls, &avail) == S_OK);
-        CHECK(avail == 16ULL * 1024 * 1024 * 1024);
+        std::size_t required = 0;
+        CHECK(Slot<HRESULT(WINAPI*)(void*, std::size_t*)>(pls, 0x18)(pls, &required) == S_OK);
+        CHECK(required == used);
+        struct SpaceInfo { std::uint64_t available, free, used, total; };
+        struct { SpaceInfo space; std::uint64_t guard; } result{{}, 0x12345678abcdefULL};
+        CHECK(Slot<HRESULT(WINAPI*)(void*, SpaceInfo*)>(pls, 0x28)(pls, &result.space) == S_OK);
+        CHECK(result.guard == 0x12345678abcdefULL);
+        CHECK(result.space.available == result.space.free);
+        CHECK(result.space.total == result.space.used + result.space.free);
     }
 
     // 5. Store + Store2
@@ -384,31 +405,30 @@ int main()
         CHECK(tok > 100);
     }
 
-    // 6. GameUI structural async completion + E_ABORT switch + generic stubs
-    void* gameUi = queryIid(kIidGameUi);
-    void* pkg = queryIid(kIidPackage);
-    void* disp = queryIid(kIidDisplayMode);
-    void* acc = queryIid(kIidAccessibility);
-    CHECK(gameUi != nullptr && pkg != nullptr && disp != nullptr && acc != nullptr);
+    // 6. Unsupported local services are forwarded to the real runtime.
     {
-        XAsyncBlock ab{};
-        ab.context = ev;
-        ab.callback = &SignalEventCb;
-        CHECK(Slot<HRESULT(WINAPI*)(void*, XAsyncBlock*, std::uint64_t, std::uint64_t, std::uint64_t)>(
-                  gameUi, 0x20)(gameUi, &ab, 0, 0, 0) == S_OK);
-        CHECK(WaitEvent(ev));
-
-        SetEnvironmentVariableW(L"PC_COMPAT_XGR_UI_ABORT", L"1");
-        CHECK(Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t)>(
-                  gameUi, 0x28)(gameUi, 0, 0, 0, 0) == E_ABORT);
-        SetEnvironmentVariableW(L"PC_COMPAT_XGR_UI_ABORT", nullptr);
-
-        CHECK(Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t)>(
-                  pkg, 0x18)(pkg, 0, 0, 0) == S_OK);
-        CHECK(Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t)>(
-                  disp, 0x18)(disp, 0, 0, 0) == S_OK);
-        CHECK(Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t)>(
-                  acc, 0x18)(acc, 0, 0, 0) == S_OK);
+        wchar_t systemPath[MAX_PATH]{};
+        CHECK(GetSystemDirectoryW(systemPath, MAX_PATH) != 0);
+        const std::wstring runtimePath = std::wstring(systemPath) + L"\\xgameruntime.dll";
+        HMODULE native = LoadLibraryExW(runtimePath.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        CHECK(native != nullptr && native != mod);
+        auto nativeQuery = reinterpret_cast<QueryApiImplFn>(GetProcAddress(native, "QueryApiImpl"));
+        CHECK(nativeQuery != nullptr);
+        for (const GUID& iid : {kIidGameUi, kIidPackage, kIidAccessibility}) {
+            void* expected = nullptr;
+            void* actual = nullptr;
+            const HRESULT expectedHr = nativeQuery(iid, iid, &expected);
+            const HRESULT actualHr = queryApi(iid, iid, &actual);
+            CHECK(actualHr == expectedHr);
+            if (SUCCEEDED(actualHr)) {
+                CHECK(expected != nullptr && actual != nullptr);
+                Slot<FnRef>(expected, 0x10)(expected);
+                Slot<FnRef>(actual, 0x10)(actual);
+            } else {
+                CHECK(actual == nullptr);
+            }
+        }
+        FreeLibrary(native);
     }
 
     // 7. XSystem device/analytics/runtime/memory profile reporting (XSX Anaconda vs XSS Lockhart)

@@ -1113,25 +1113,15 @@ void RunUpscaleEndToEndTest(
     CHECK(shim.Query(&ctx, &qMem.header) == FFX_API_RETURN_OK);
     CHECK(memUsage.totalUsageInBytes > 0u);
 
-    // Exercise ffxConfigure: GlobalDebug2 (type 7), PC KeyValue, and benign Xbox-only key
-    pc_compat::ffx_xbox::FfxConfigureDescGlobalDebug2 dbg2{};
-    dbg2.header.type = pc_compat::ffx_xbox::kFfxApiConfigureDescTypeGlobalDebug2;
-    dbg2.effectId = FFX_API_EFFECT_ID_UPSCALE;
-    dbg2.debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_ERRORS;
-    CHECK(shim.Configure(nullptr, &dbg2.header) == FFX_API_RETURN_OK);
-
-    float velFactor = 0.5f;
-    ffxConfigureDescUpscaleKeyValue kvPc{};
-    kvPc.header.type = FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE;
-    kvPc.key = FFX_API_CONFIGURE_UPSCALE_KEY_FVELOCITYFACTOR;
-    kvPc.ptr = &velFactor;
-    CHECK(shim.Configure(&ctx, &kvPc.header) == FFX_API_RETURN_OK);
-
-    ffxConfigureDescUpscaleKeyValue kvXbox{};
-    kvXbox.header.type = FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE;
-    kvXbox.key = 99u;
-    kvXbox.u64 = 1u;
-    CHECK(shim.Configure(&ctx, &kvXbox.header) == FFX_API_RETURN_OK);
+    // Only a real temporal provider implements these configuration keys.
+    if (expectRealPcSdk) {
+        float velFactor = 0.5f;
+        ffxConfigureDescUpscaleKeyValue kvPc{};
+        kvPc.header.type = FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE;
+        kvPc.key = FFX_API_CONFIGURE_UPSCALE_KEY_FVELOCITYFACTOR;
+        kvPc.ptr = &velFactor;
+        CHECK(shim.Configure(&ctx, &kvPc.header) == FFX_API_RETURN_OK);
+    }
 
     // Create textures:
     // If useScarlettMocks is true, keep ALL native resources in D3D12_RESOURCE_STATE_COMMON
@@ -1352,6 +1342,14 @@ void RunDynamicResFallbackAndConcurrencyTest(const LoadedShim& shim, D3D12Harnes
     createDesc.maxRenderSize = {kTexW, kTexH};
     createDesc.maxUpscaleSize = {kOutW, kOutH};
 
+    // WARP can support the temporal SDK on recent Windows builds.
+    // Force spatial fallback so this test actually exercises that provider.
+    pc_compat::ffx_xbox::FfxConfigureDescPcCompatControl force{};
+    force.header.type = pc_compat::ffx_xbox::kFfxApiConfigureDescTypePcCompatControl;
+    force.structSize = sizeof(force);
+    force.updateMask = pc_compat::ffx_xbox::kFsrControlUpdateForceFallback;
+    force.forceFallback = 1u;
+    CHECK(shim.Configure(nullptr, &force.header) == FFX_API_RETURN_OK);
     ffxContext ctx = nullptr;
     CHECK(shim.CreateContext(&ctx, &createDesc.header, nullptr) == FFX_API_RETURN_OK);
     CHECK(ctx != nullptr);
@@ -1377,7 +1375,26 @@ void RunDynamicResFallbackAndConcurrencyTest(const LoadedShim& shim, D3D12Harnes
                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     warpGpu.UploadTex2D(texColor.Get(), D3D12_RESOURCE_STATE_COMMON, colorData.data(), kTexW * 8u, kTexH);
 
+    // Unsupported operations must fail rather than claim work or state changes.
+    ffxConfigureDescUpscaleKeyValue unknownKey{};
+    unknownKey.header.type = FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE;
+    unknownKey.key = 99u;
+    CHECK(shim.Configure(&ctx, &unknownKey.header) == FFX_API_RETURN_ERROR_PARAMETER);
+    ffxConfigureDescHeader unknownDesc{};
+    unknownDesc.type = 0x7fff1234u;
+    CHECK(shim.Configure(&ctx, &unknownDesc) == FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE);
+
+    auto reactiveOut = warpGpu.CreateTex2D(kDynW, kDynH, DXGI_FORMAT_R8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     warpGpu.ResetList();
+    ffxDispatchDescUpscaleGenerateReactiveMask reactive{};
+    reactive.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE_GENERATEREACTIVEMASK;
+    reactive.commandList = warpGpu.cmdList.Get();
+    reactive.colorOpaqueOnly.resource = texColor.Get();
+    reactive.colorPreUpscale.resource = texColor.Get();
+    reactive.outReactive.resource = reactiveOut.Get();
+    reactive.renderSize = {kDynW, kDynH};
+    CHECK(shim.Dispatch(&ctx, &reactive.header) == FFX_API_RETURN_NO_PROVIDER);
     ffxDispatchDescUpscale disp{};
     disp.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
     disp.commandList = warpGpu.cmdList.Get();
@@ -1429,7 +1446,7 @@ void RunDynamicResFallbackAndConcurrencyTest(const LoadedShim& shim, D3D12Harnes
                     kv.header.type = FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE;
                     kv.key = FFX_API_CONFIGURE_UPSCALE_KEY_FVELOCITYFACTOR;
                     kv.ptr = &vel;
-                    if (shim.Configure(&ctx, &kv.header) != FFX_API_RETURN_OK) {
+                    if (shim.Configure(&ctx, &kv.header) != FFX_API_RETURN_NO_PROVIDER) {
                         mtFailures.fetch_add(1u, std::memory_order_relaxed);
                     }
                 }
@@ -1442,9 +1459,47 @@ void RunDynamicResFallbackAndConcurrencyTest(const LoadedShim& shim, D3D12Harnes
     CHECK(mtFailures.load() == 0u);
 
     CHECK(shim.DestroyContext(&ctx, nullptr) == FFX_API_RETURN_OK);
+    force.forceFallback = 0u;
+    CHECK(shim.Configure(nullptr, &force.header) == FFX_API_RETURN_OK);
     CHECK(warpGpu.DrainDebugErrors("7_DYNRES_FALLBACK") == 0u);
     std::printf("  Dynamic-res clamp [%.3f..%.3f] & 2000-iter MT query/configure PASS.\n",
                 minChannel, maxChannel);
+}
+
+void RunDescriptorValidationTest(const LoadedShim& shim)
+{
+    std::printf("[TEST 8] Reject invalid descriptor chains and unimplemented queries...\n");
+    ffxContext context = nullptr;
+    ffxCreateContextDescUpscale create{};
+    create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+    ffxApiHeader unknown{};
+    unknown.type = 0x7fff1234u;
+    create.header.pNext = &unknown;
+    CHECK(shim.CreateContext(&context, &create.header, nullptr) == FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE);
+    CHECK(context == nullptr);
+    create.header.pNext = &create.header;
+    CHECK(shim.CreateContext(&context, &create.header, nullptr) == FFX_API_RETURN_ERROR_PARAMETER);
+    CHECK(context == nullptr);
+    ffxCreateBackendDX12Desc backendA{}, backendB{};
+    backendA.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+    backendB.header.type = pc_compat::ffx_xbox::kFfxApiCreateContextDescTypeBackendDx12Xbox;
+    create.header.pNext = &backendA.header;
+    backendA.header.pNext = &backendB.header;
+    CHECK(shim.CreateContext(&context, &create.header, nullptr) == FFX_API_RETURN_ERROR_PARAMETER);
+    CHECK(context == nullptr);
+
+    pc_compat::ffx_xbox::FfxQueryDescUpscaleXboxExtendedA extension{};
+    extension.header.type = pc_compat::ffx_xbox::kFfxApiQueryDescTypeUpscaleXboxExtendedA;
+    extension.value0 = 123;
+    extension.value1 = 456;
+    CHECK(shim.Query(nullptr, &extension.header) == FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE);
+    CHECK(extension.value0 == 123 && extension.value1 == 456);
+
+    FfxApiEffectMemoryUsage usage{};
+    ffxQueryDescUpscaleGetGPUMemoryUsage mem{};
+    mem.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE;
+    mem.gpuMemoryUsageUpscaler = &usage;
+    CHECK(shim.Query(nullptr, &mem.header) == FFX_API_RETURN_ERROR_PARAMETER);
 }
 
 } // namespace
@@ -1535,7 +1590,7 @@ int main()
         CHECK(createFail == 0u);
         CHECK(destroyOk == 6u);
         CHECK(queryOk >= 30u);
-        CHECK(configureOk == 18u);
+        CHECK(configureOk == 4u);
         CHECK(dispatchSdkOk >= 12u);
         CHECK(dispatchFbOk >= 8u);
         CHECK(dispatchSdkOk + dispatchFbOk == 24u);
@@ -1558,6 +1613,9 @@ int main()
     if (hasWarp) {
         RunDynamicResFallbackAndConcurrencyTest(loaderShim, warpGpu);
     }
+
+    RunDescriptorValidationTest(loaderShim);
+    RunDescriptorValidationTest(upscalerShim);
 
     // Unload shims explicitly to exercise DLL_PROCESS_DETACH flush, then clean up temp dir
     if (upscalerShim.mod) {

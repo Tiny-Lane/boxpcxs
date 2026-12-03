@@ -1,4 +1,5 @@
 #include "xgr_internal.h"
+#include <XSystem.h>
 #include "../common/runtime_context.h"
 #include "../common/system_profile_hooks.h"
 
@@ -11,29 +12,11 @@
 
 namespace xgr {
 
-struct XVersionLayout
-{
-    std::uint16_t major;
-    std::uint16_t minor;
-    std::uint16_t build;
-    std::uint16_t revision;
-};
+using XVersionLayout = XVersion;
+using XSystemAnalyticsInfoLayout = XSystemAnalyticsInfo;
+using XSystemRuntimeInfoLayout = XSystemRuntimeInfo;
 static_assert(sizeof(XVersionLayout) == 8);
-
-struct XSystemAnalyticsInfoLayout
-{
-    XVersionLayout osVersion;
-    XVersionLayout hostingOsVersion;
-    char family[64];
-    char form[64];
-};
 static_assert(sizeof(XSystemAnalyticsInfoLayout) == 144);
-
-struct XSystemRuntimeInfoLayout
-{
-    XVersionLayout runtimeVersion;
-    XVersionLayout availableVersion;
-};
 static_assert(sizeof(XSystemRuntimeInfoLayout) == 16);
 
 namespace {
@@ -117,15 +100,11 @@ void ResolveBaseOsVersions(XVersionLayout& outOs, XVersionLayout& outHost) noexc
     static const CachedVersions s_versions = []() noexcept -> CachedVersions {
         CachedVersions res{kMinScarlettOsVersion, kMinScarlettOsVersion};
         if (EnsureReal()) {
-            FARPROC realQuery = GetRealQueryApi();
+            const auto realQuery = GetRealQueryApi();
             if (realQuery) {
                 void* obj = nullptr;
-                const auto fn = reinterpret_cast<Fn4>(realQuery);
-                const std::uint64_t hr =
-                    fn(reinterpret_cast<std::uint64_t>(&kIidAnalyticsInfo),
-                       reinterpret_cast<std::uint64_t>(&kIidAnalyticsInfo),
-                       reinterpret_cast<std::uint64_t>(&obj), 0);
-                if (SUCCEEDED(static_cast<HRESULT>(hr)) && obj) {
+                const HRESULT hr = realQuery(kIidAnalyticsInfo, kIidAnalyticsInfo, &obj);
+                if (SUCCEEDED(hr) && obj) {
                     using GetInfoFn =
                         XSystemAnalyticsInfoLayout*(WINAPI*)(void*, XSystemAnalyticsInfoLayout*);
                     using ReleaseFn = ULONG(WINAPI*)(void*);
@@ -721,18 +700,18 @@ void RemoveSystemProfileHooks() noexcept
 
 extern "C" {
 
-std::uint32_t WINAPI XSystemGetDeviceType(void)
+XSystemDeviceType WINAPI XSystemGetDeviceType(void) noexcept
 {
     const pc_compat::ConsoleHardwareSpecs specs = pc_compat::GetActiveConsoleHardwareSpecs();
-    return static_cast<std::uint32_t>(specs.deviceType);
+    return static_cast<XSystemDeviceType>(specs.deviceType);
 }
 
-xgr::XSystemAnalyticsInfoLayout WINAPI XSystemGetAnalyticsInfo(void)
+XSystemAnalyticsInfo WINAPI XSystemGetAnalyticsInfo(void) noexcept
 {
     return xgr::BuildProfileAnalyticsInfo();
 }
 
-xgr::XSystemRuntimeInfoLayout WINAPI XSystemGetRuntimeInfo(void)
+XSystemRuntimeInfo WINAPI XSystemGetRuntimeInfo(void) noexcept
 {
     xgr::XSystemRuntimeInfoLayout info{};
     xgr::ResolveBaseOsVersions(info.runtimeVersion, info.availableVersion);

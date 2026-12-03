@@ -67,9 +67,8 @@ std::uint64_t WINAPI GameSaveInitializeProviderResult(StubObject*, XAsyncBlockLa
         }
         return static_cast<std::uint64_t>(res.hr);
     }
-    std::filesystem::path rootDir;
-    *outProvider = CreateProviderHandle(nullptr, rootDir);
-    return S_OK;
+    *outProvider = nullptr;
+    return static_cast<std::uint64_t>(E_INVALIDARG);
 }
 
 std::uint64_t WINAPI GameSaveCloseProvider(StubObject*, void* provider)
@@ -157,8 +156,8 @@ std::uint64_t WINAPI GameSaveGetRemainingQuotaResult(StubObject*, XAsyncBlockLay
         *remaining = res.remainingQuota;
         return static_cast<std::uint64_t>(res.hr);
     }
-    *remaining = kFakeGameSaveQuotaBytes;
-    return S_OK;
+    *remaining = 0;
+    return static_cast<std::uint64_t>(E_INVALIDARG);
 }
 
 std::uint64_t WINAPI GameSaveDeleteContainer(StubObject*, void* provider, const char* name)
@@ -195,7 +194,7 @@ std::uint64_t WINAPI GameSaveDeleteContainerResult(StubObject*, XAsyncBlockLayou
     if (async && TakeAsyncResult(async, res)) {
         return static_cast<std::uint64_t>(res.hr);
     }
-    return S_OK;
+    return static_cast<std::uint64_t>(E_INVALIDARG);
 }
 
 std::uint64_t WINAPI GameSaveGetContainerInfo(StubObject*, void* provider, const char* name,
@@ -361,10 +360,28 @@ std::uint64_t WINAPI GameSaveCreateContainer(StubObject*, void* provider, const 
 
 } // namespace
 
+// File-based cloud saves are distinct from the local container backend.
+static HRESULT WINAPI UnsupportedFilesGetFolderAsync(StubObject*, void*, const char*, XAsyncBlockLayout*) noexcept
+{
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI UnsupportedFilesGetFolderResult(StubObject*, XAsyncBlockLayout*, std::size_t size, char* folder) noexcept
+{
+    if (folder && size) folder[0] = '\0';
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI UnsupportedFilesGetQuota(StubObject*, void*, const char*, std::int64_t* remaining) noexcept
+{
+    if (remaining) *remaining = 0;
+    return E_NOTIMPL;
+}
+
 void** GameSaveVtable() noexcept
 {
     static void** table = []() noexcept -> void** {
-        void** slots = AllocateUiVtable();
+        void** slots = AllocateTracedVtable();
         if (!slots) {
             return nullptr;
         }
@@ -395,6 +412,9 @@ void** GameSaveVtable() noexcept
         slots[0xD8 / sizeof(void*)] = reinterpret_cast<void*>(&GameSaveSubmitUpdate);
         slots[0xE0 / sizeof(void*)] = reinterpret_cast<void*>(&GameSaveSubmitUpdateAsync);
         slots[0xE8 / sizeof(void*)] = reinterpret_cast<void*>(&GameSaveSubmitUpdateResult);
+        slots[0xF0 / sizeof(void*)] = reinterpret_cast<void*>(&UnsupportedFilesGetFolderAsync);
+        slots[0xF8 / sizeof(void*)] = reinterpret_cast<void*>(&UnsupportedFilesGetFolderResult);
+        slots[0x100 / sizeof(void*)] = reinterpret_cast<void*>(&UnsupportedFilesGetQuota);
         FinalizeReadOnlyVtable(slots);
         return slots;
     }();

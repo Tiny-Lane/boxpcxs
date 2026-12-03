@@ -1,5 +1,6 @@
 param(
     [string]$VcVars,
+    [string]$GdkRoot = (Join-Path ${env:ProgramFiles(x86)} 'Microsoft GDK\261000'),
     [switch]$SkipTests
 )
 Set-StrictMode -Version Latest
@@ -10,6 +11,11 @@ $compatRoot = Split-Path -Parent $PSScriptRoot
 
 $out = Reset-BoxPcXsBuildDir -BuildDir (Join-Path $PSScriptRoot 'build')
 Initialize-BoxPcXsVsEnv -CompatRoot $compatRoot -VcVars $VcVars | Out-Null
+
+$gdkInclude = Join-Path $GdkRoot 'xbox\include'
+if (-not (Test-Path (Join-Path $gdkInclude 'XSystem.h'))) {
+    throw "GDKX 261000 headers not found: $gdkInclude"
+}
 
 $sources = @(
     '..\xgr_async.cpp',
@@ -34,13 +40,15 @@ $objs = @(
 
 Push-Location $out
 try {
-    Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments (@('/nologo', '/MP', '/W4', '/WX', '/O2', '/Gy', '/MT', '/EHsc', '/std:c++20', '/c') + $sources) -FailureMessage 'cl.exe failed'
+    Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments (@('/nologo', '/MP', '/W4', '/WX', '/O2', '/Gy', '/MT', '/EHsc', '/std:c++20', "/I$gdkInclude", '/c') + $sources) -FailureMessage 'cl.exe failed'
     Invoke-BoxPcXsChecked -Executable 'link.exe' -Arguments (@('/nologo', '/DLL', '/OPT:REF', '/DEF:..\xgameruntime.def', '/OUT:xgameruntime.dll', '/IMPLIB:xgameruntime.lib', '/INCREMENTAL:NO') + $objs) -FailureMessage 'link.exe failed'
 
     & dumpbin.exe /nologo /exports xgameruntime.dll | Set-Content -LiteralPath (Join-Path $out 'exports.txt') -Encoding ASCII
     if ($LASTEXITCODE -ne 0) { throw "dumpbin.exe failed ($LASTEXITCODE)" }
 
     if (-not $SkipTests) {
+        Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments @('/nologo', '/W4', '/WX', '/O2', '/MT', '/EHsc', '/std:c++20', "/I$gdkInclude", '/Fo:xgr_sdk_abi_test.obj', '/Fe:xgr_sdk_abi_test.exe', '..\xgr_sdk_abi_test.cpp', '/link', '/INCREMENTAL:NO') -FailureMessage 'xgr_sdk_abi_test build failed'
+        Invoke-BoxPcXsChecked -Executable (Join-Path $out 'xgr_sdk_abi_test.exe') -FailureMessage 'xgr_sdk_abi_test failed'
         if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'test_gamesave.cpp') -PathType Leaf) {
             Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments @('/nologo', '/W4', '/WX', '/O2', '/Gy', '/MT', '/EHsc', '/std:c++20', '/Fo:test_gamesave.obj', '/Fe:test_gamesave.exe', '..\test_gamesave.cpp', '/link', '/INCREMENTAL:NO') -FailureMessage 'test_gamesave build failed'
             Invoke-BoxPcXsChecked -Executable (Join-Path $out 'test_gamesave.exe') -FailureMessage 'test_gamesave failed'

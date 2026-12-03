@@ -260,18 +260,6 @@ GameSaveState& GetGameSaveState() noexcept
     return *s_state;
 }
 
-bool IsGameSaveHandle(const void* candidate) noexcept
-{
-    if (!candidate) {
-        return false;
-    }
-    auto& state = GetGameSaveState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    void* key = const_cast<void*>(candidate);
-    return state.providers.count(key) != 0 || state.containers.count(key) != 0 ||
-           state.updates.count(key) != 0;
-}
-
 std::string WideToUtf8(std::wstring_view wide)
 {
     if (wide.empty()) {
