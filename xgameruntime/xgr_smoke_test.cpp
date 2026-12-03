@@ -324,14 +324,17 @@ int main()
         CHECK(hint.connectivityLevel == 1 && hint.networkInitialized == 1);
         SetEnvironmentVariableW(L"PC_COMPAT_NET_LEVEL", L"3");
         CHECK(Slot<HRESULT(WINAPI*)(void*, ConnectivityHint*)>(net, 0x78)(net, &hint) == S_OK);
-        CHECK(hint.connectivityLevel == 3 && hint.ianaInterfaceType == 6);
+        CHECK(hint.connectivityLevel == 3 && hint.ianaInterfaceType == 0);
         SetEnvironmentVariableW(L"PC_COMPAT_NET_LEVEL", nullptr);
-        std::uint64_t tok = 0;
+        // SDK slot 0x70 is certificate verification with two arguments.
+        CHECK(Slot<HRESULT(WINAPI*)(void*, void*, const void*)>(
+                  net, 0x70)(net, nullptr, nullptr) == E_NOTIMPL);
+        std::uint64_t tok = 99;
         CHECK(Slot<HRESULT(WINAPI*)(void*, void*, void*, void*, std::uint64_t*)>(
-                  net, 0x70)(net, nullptr, nullptr, nullptr, &tok) == S_OK);
-        CHECK(tok >= 1);
-        CHECK(Slot<std::uint64_t(WINAPI*)(void*, std::uint64_t, std::uint8_t)>(
-                  net, 0x88)(net, tok, 1) == 1);
+                  net, 0x80)(net, nullptr, nullptr, nullptr, &tok) == E_INVALIDARG);
+        CHECK(tok == 0);
+        CHECK(!Slot<bool(WINAPI*)(void*, std::uint64_t, bool)>(
+                  net, 0x88)(net, tok, true));
     }
 
     // 4. PersistentLocalStorage
@@ -347,9 +350,15 @@ int main()
         CHECK(Slot<HRESULT(WINAPI*)(void*, std::size_t, char*, std::size_t*)>(
                   pls, 0x20)(pls, pathBuf.size(), pathBuf.data(), &used) == S_OK);
         CHECK(std::filesystem::is_directory(pathBuf.c_str()));
-        std::uint64_t avail = 0;
-        CHECK(Slot<HRESULT(WINAPI*)(void*, std::uint64_t*)>(pls, 0x28)(pls, &avail) == S_OK);
-        CHECK(avail == 16ULL * 1024 * 1024 * 1024);
+        std::size_t required = 0;
+        CHECK(Slot<HRESULT(WINAPI*)(void*, std::size_t*)>(pls, 0x18)(pls, &required) == S_OK);
+        CHECK(required == used);
+        struct SpaceInfo { std::uint64_t available, free, used, total; };
+        struct { SpaceInfo space; std::uint64_t guard; } result{{}, 0x12345678abcdefULL};
+        CHECK(Slot<HRESULT(WINAPI*)(void*, SpaceInfo*)>(pls, 0x28)(pls, &result.space) == S_OK);
+        CHECK(result.guard == 0x12345678abcdefULL);
+        CHECK(result.space.available == result.space.free);
+        CHECK(result.space.total == result.space.used + result.space.free);
     }
 
     // 5. Store + Store2

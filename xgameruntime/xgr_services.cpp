@@ -2,6 +2,10 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <limits>
+#include <XPersistentLocalStorage.h>
+#include <XNetworking.h>
 
 namespace xgr {
 
@@ -12,122 +16,148 @@ namespace {
 // threads finish startup cleanly instead of spinning forever on zeroed hints.
 // ---------------------------------------------------------------------------
 
-struct FakeNetworkingConnectivityHint
-{
-    std::uint32_t connectivityLevel;
-    std::uint32_t connectivityCost;
-    std::uint32_t ianaInterfaceType;
-    std::uint8_t networkInitialized;
-    std::uint8_t approachedDataLimit;
-    std::uint8_t overDataLimit;
-    std::uint8_t reserved;
-};
-
-std::uint32_t ConfiguredConnectivityLevel() noexcept
+XNetworkingConnectivityLevelHint ConfiguredConnectivityLevel() noexcept
 {
     wchar_t value[4]{};
     if (GetEnvironmentVariableW(L"PC_COMPAT_NET_LEVEL", value, 4) == 1 &&
         value[0] >= L'0' && value[0] <= L'4') {
-        return static_cast<std::uint32_t>(value[0] - L'0');
+        return static_cast<XNetworkingConnectivityLevelHint>(value[0] - L'0');
     }
-    return 1u; // None (offline) by default
+    return XNetworkingConnectivityLevelHint::None;
 }
 
-std::uint64_t WINAPI NetworkingRegisterConnectivityHintChanged(StubObject*, void*, void*, void*,
-                                                               std::uint64_t* token)
+// GDKX 261000: 0x70 is certificate verification, not callback registration.
+// A local networking shim cannot authenticate a remote peer.
+HRESULT WINAPI NetworkingVerifyServerCertificate(StubObject*, void*,
+    const XNetworkingSecurityInformation*) noexcept
 {
-    static volatile LONG64 s_netToken = 1;
-    if (token) {
-        *token = static_cast<std::uint64_t>(InterlockedIncrement64(&s_netToken));
-    }
+    return E_NOTIMPL;
+}
+
+HRESULT WINAPI NetworkingRegisterConnectivityHintChanged(StubObject*, XTaskQueueHandle,
+    void*, XNetworkingConnectivityHintChangedCallback* callback,
+    XTaskQueueRegistrationToken* token) noexcept
+{
+    if (!token) return E_POINTER;
+    *token = {};
+    if (!callback) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
+
+HRESULT WINAPI NetworkingGetConnectivityHint(StubObject*, XNetworkingConnectivityHint* hint)
+{
+    if (!hint) return E_POINTER;
+    *hint = {};
+    hint->connectivityLevel = ConfiguredConnectivityLevel();
+    hint->connectivityCost = XNetworkingConnectivityCostHint::Unknown;
+    hint->networkInitialized = true;
+    // The environment override is a virtual profile, not a detected interface.
+    // Leave ianaInterfaceType unknown instead of inventing an Ethernet adapter.
     return S_OK;
 }
 
-std::uint64_t WINAPI NetworkingGetConnectivityHint(StubObject*,
-                                                   FakeNetworkingConnectivityHint* hint)
+bool WINAPI NetworkingUnregisterConnectivityHintChanged(StubObject*, XTaskQueueRegistrationToken,
+                                                         bool) noexcept
 {
-    if (!hint) {
-        return static_cast<std::uint64_t>(E_POINTER);
-    }
-    const std::uint32_t level = ConfiguredConnectivityLevel();
-    hint->connectivityLevel = level;
-    hint->connectivityCost = 1u; // Unrestricted
-    hint->ianaInterfaceType = (level >= 2u) ? 6u : 0u;
-    hint->networkInitialized = 1u;
-    hint->approachedDataLimit = 0u;
-    hint->overDataLimit = 0u;
-    hint->reserved = 0u;
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
-        static volatile LONG s_hits = 0;
-        if (InterlockedIncrement(&s_hits) <= 4) {
-            Trace("Networking::GetConnectivityHint level=%u initialized=1", level);
-        }
-    }
-    return S_OK;
-}
-
-std::uint64_t WINAPI NetworkingUnregisterConnectivityHintChanged(StubObject*, std::uint64_t,
-                                                                 std::uint8_t)
-{
-    return 1;
+    return false;
 }
 
 // ---------------------------------------------------------------------------
-// Virtual XPersistentLocalStorage (41A4E10C): hands out a real writable local
-// directory and non-zero available space instead of leaving the path empty.
-// ---------------------------------------------------------------------------
-
-const char* EnsurePlsDirectory() noexcept
+// Local PLS backing directory. SDK 261000 dispatch uses offsets 0x18,
+// 0x20 and 0x28 for PathSize, Path and SpaceInfo respectively.
+// There is no artificial console quota: report the real host storage budget.
+struct PlsDirectory
 {
-    static char s_plsPath[MAX_PATH]{};
-    if (s_plsPath[0] != '\0') {
-        return s_plsPath;
-    }
-    char tmp[MAX_PATH]{};
-    const DWORD len = GetTempPathA(static_cast<DWORD>(sizeof(tmp)), tmp);
-    if (len > 0 && len < sizeof(tmp) - 24) {
-        std::snprintf(s_plsPath, sizeof(s_plsPath), "%spc_compat_pls", tmp);
-    } else {
-        std::snprintf(s_plsPath, sizeof(s_plsPath), "C:\\Temp\\pc_compat_pls");
-    }
-    CreateDirectoryA(s_plsPath, nullptr);
-    return s_plsPath;
-}
+    wchar_t wide[MAX_PATH]{};
+    char utf8[MAX_PATH * 4]{};
+    std::size_t size = 0;
+};
 
-std::uint64_t WINAPI PlsGetPath(StubObject*, std::size_t pathSize, char* path,
-                                std::size_t* pathUsed)
+HRESULT ResolvePlsDirectory(PlsDirectory& dir) noexcept
 {
-    const char* dir = EnsurePlsDirectory();
-    const std::size_t needed = std::strlen(dir) + 1;
-    if (pathUsed) {
-        *pathUsed = needed;
+    constexpr wchar_t suffix[] = L"pc_compat_pls";
+    const DWORD len = GetTempPathW(MAX_PATH, dir.wide);
+    if (!len) return HRESULT_FROM_WIN32(GetLastError());
+    if (len >= MAX_PATH || len + _countof(suffix) > MAX_PATH)
+        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    std::memcpy(dir.wide + len, suffix, sizeof(suffix));
+    if (!CreateDirectoryW(dir.wide, nullptr)) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_ALREADY_EXISTS) return HRESULT_FROM_WIN32(error);
     }
-    if (!path || pathSize < needed) {
-        return static_cast<std::uint64_t>(HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
-    }
-    std::memcpy(path, dir, needed);
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
-        static volatile LONG s_hits = 0;
-        if (InterlockedIncrement(&s_hits) <= 4) {
-            Trace("PLS::GetPath -> %s (%zu bytes)", dir, needed);
-        }
-    }
+    const DWORD attributes = GetFileAttributesW(dir.wide);
+    if (attributes == INVALID_FILE_ATTRIBUTES) return HRESULT_FROM_WIN32(GetLastError());
+    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) return HRESULT_FROM_WIN32(ERROR_DIRECTORY);
+    const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, dir.wide, -1,
+                                         dir.utf8, static_cast<int>(sizeof(dir.utf8)), nullptr, nullptr);
+    if (!size) return HRESULT_FROM_WIN32(GetLastError());
+    dir.size = static_cast<std::size_t>(size);
     return S_OK;
 }
 
-std::uint64_t WINAPI PlsGetAvailableSpace(StubObject*, std::uint64_t* outBytes)
+HRESULT WINAPI PlsGetPathSize(StubObject*, std::size_t* pathSize)
 {
-    if (!outBytes) {
-        return static_cast<std::uint64_t>(E_POINTER);
-    }
-    *outBytes = 16ULL * 1024 * 1024 * 1024; // 16 GiB
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
-        static volatile LONG s_hits = 0;
-        if (InterlockedIncrement(&s_hits) <= 4) {
-            Trace("PLS::GetAvailableSpace -> %llu", static_cast<unsigned long long>(*outBytes));
-        }
-    }
+    if (!pathSize) return E_POINTER;
+    *pathSize = 0;
+    PlsDirectory dir{};
+    const HRESULT hr = ResolvePlsDirectory(dir);
+    if (SUCCEEDED(hr)) *pathSize = dir.size;
+    return hr;
+}
+
+HRESULT WINAPI PlsGetPath(StubObject*, std::size_t pathSize, char* path, std::size_t* pathUsed)
+{
+    if (pathUsed) *pathUsed = 0;
+    PlsDirectory dir{};
+    const HRESULT hr = ResolvePlsDirectory(dir);
+    if (FAILED(hr)) return hr;
+    if (pathUsed) *pathUsed = dir.size;
+    if (!path || pathSize < dir.size)
+        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    std::memcpy(path, dir.utf8, dir.size);
     return S_OK;
+}
+
+HRESULT WINAPI PlsGetSpaceInfo(StubObject*, XPersistentLocalStorageSpaceInfo* out)
+{
+    if (!out) return E_POINTER;
+    *out = {};
+    PlsDirectory dir{};
+    const HRESULT hr = ResolvePlsDirectory(dir);
+    if (FAILED(hr)) return hr;
+    ULARGE_INTEGER available{};
+    if (!GetDiskFreeSpaceExW(dir.wide, &available, nullptr, nullptr))
+        return HRESULT_FROM_WIN32(GetLastError());
+    try {
+        std::error_code ec;
+        std::uint64_t used = 0;
+        const std::filesystem::recursive_directory_iterator end;
+        std::filesystem::recursive_directory_iterator it(dir.wide, ec);
+        while (!ec && it != end) {
+            const auto status = it->symlink_status(ec);
+            if (ec) break;
+            if (std::filesystem::is_regular_file(status)) {
+                const auto bytes = it->file_size(ec);
+                if (ec) break;
+                if (bytes > (std::numeric_limits<std::uint64_t>::max)() - used)
+                    return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
+                used += bytes;
+            }
+            it.increment(ec);
+        }
+        if (ec) return HRESULT_FROM_WIN32(ec.value());
+        if (available.QuadPart > (std::numeric_limits<std::uint64_t>::max)() - used)
+            return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
+        out->availableFreeBytes = available.QuadPart;
+        out->totalFreeBytes = available.QuadPart;
+        out->usedBytes = used;
+        out->totalBytes = available.QuadPart + used;
+        return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    } catch (...) {
+        return E_FAIL;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -366,9 +396,10 @@ void** NetworkingVtable() noexcept
         if (!slots) {
             return nullptr;
         }
-        slots[0x70 / sizeof(void*)] =
-            reinterpret_cast<void*>(&NetworkingRegisterConnectivityHintChanged);
+        slots[0x70 / sizeof(void*)] = reinterpret_cast<void*>(&NetworkingVerifyServerCertificate);
         slots[0x78 / sizeof(void*)] = reinterpret_cast<void*>(&NetworkingGetConnectivityHint);
+        slots[0x80 / sizeof(void*)] =
+            reinterpret_cast<void*>(&NetworkingRegisterConnectivityHintChanged);
         slots[0x88 / sizeof(void*)] =
             reinterpret_cast<void*>(&NetworkingUnregisterConnectivityHintChanged);
         FinalizeReadOnlyVtable(slots);
@@ -384,8 +415,9 @@ void** PlsVtable() noexcept
         if (!slots) {
             return nullptr;
         }
+        slots[0x18 / sizeof(void*)] = reinterpret_cast<void*>(&PlsGetPathSize);
         slots[0x20 / sizeof(void*)] = reinterpret_cast<void*>(&PlsGetPath);
-        slots[0x28 / sizeof(void*)] = reinterpret_cast<void*>(&PlsGetAvailableSpace);
+        slots[0x28 / sizeof(void*)] = reinterpret_cast<void*>(&PlsGetSpaceInfo);
         FinalizeReadOnlyVtable(slots);
         return slots;
     }();
