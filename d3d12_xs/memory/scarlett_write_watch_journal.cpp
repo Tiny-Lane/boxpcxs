@@ -58,88 +58,7 @@ bool QuerySingleNativePrivateReservation(
     return false;
 }
 
-thread_local ScarlettWriteWatchJournal::ScopedDispatchCleanBatch* t_activeDispatchBatch = nullptr;
-
 } // namespace
-
-ScarlettWriteWatchJournal::ScopedDispatchCleanBatch::ScopedDispatchCleanBatch(
-    ScarlettWriteWatchJournal& journal) noexcept
-    : journal_(journal), prev_(t_activeDispatchBatch) {
-    t_activeDispatchBatch = this;
-}
-
-ScarlettWriteWatchJournal::ScopedDispatchCleanBatch::~ScopedDispatchCleanBatch() noexcept {
-    t_activeDispatchBatch = prev_;
-}
-
-bool ScarlettWriteWatchJournal::ScopedDispatchCleanBatch::TryMatchClean(
-    const ScarlettWriteWatchJournal* journal,
-    uintptr_t start,
-    uintptr_t end,
-    uint64_t& outWatermark) const noexcept {
-    const uintptr_t windowBase = AlignDown(start, kStripeBytes);
-    for (const ScopedDispatchCleanBatch* b = this; b != nullptr; b = b->prev_) {
-        if (&b->journal_ != journal) {
-            continue;
-        }
-        for (size_t i = 0u; i < b->count_; ++i) {
-            const auto& w = b->windows_[i];
-            if (w.windowBase == windowBase &&
-                w.verifiedMin <= start &&
-                end <= w.verifiedMax) {
-                outWatermark = w.verifiedWatermark;
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-void ScarlettWriteWatchJournal::ScopedDispatchCleanBatch::PreProbeWindow(
-    uintptr_t startAddr, uintptr_t endAddr) noexcept {
-    if (count_ >= kMaxWindows || startAddr == 0u || endAddr <= startAddr ||
-        endAddr > AlignDown(kAddressMax, kSubPageBytes)) {
-        return;
-    }
-    const uintptr_t pStart = AlignDown(startAddr, kSubPageBytes);
-    const uintptr_t pEnd = AlignDown(endAddr + kSubPageBytes - 1u, kSubPageBytes);
-    if (pEnd <= pStart || SliceEnd(pStart, pEnd, kStripeBytes) != pEnd) {
-        return;
-    }
-    const uintptr_t windowBase = AlignDown(pStart, kStripeBytes);
-    for (size_t i = 0u; i < count_; ++i) {
-        const auto& w = windows_[i];
-        if (w.windowBase == windowBase && w.verifiedMin <= pStart && pEnd <= w.verifiedMax) {
-            return;
-        }
-    }
-    const uint8_t wwKind =
-        journal_.stripes_[(pStart / kStripeBytes) % kStripeCount].confirmedWw.load(
-            std::memory_order_acquire);
-    if (wwKind == 0u) {
-        return;
-    }
-    const bool useXmem = (wwKind == 1u);
-    if (useXmem) {
-        if (!journal_.BindXmem()) {
-            return;
-        }
-    } else if (!journal_.allowNativeFallback_) {
-        return;
-    }
-    try {
-        static thread_local std::unique_ptr<WriteWatchPages> s_preProbeScratch;
-        if (!s_preProbeScratch) {
-            s_preProbeScratch = std::make_unique<WriteWatchPages>();
-        }
-        uint64_t cleanWm = 0ull;
-        if (journal_.SampleStripe(pStart, pEnd, useXmem, *s_preProbeScratch,
-                                  /*cleanOnly=*/true, &cleanWm)) {
-            windows_[count_++] = Window{windowBase, pStart, pEnd, cleanWm};
-        }
-    } catch (...) {
-    }
-}
 
 ScarlettWriteWatchJournal::ScarlettWriteWatchJournal(bool allowNativeFallback) noexcept
     : allowNativeFallback_(allowNativeFallback) {}
@@ -180,9 +99,7 @@ bool ScarlettWriteWatchJournal::BindXmem() {
 }
 
 bool ScarlettWriteWatchJournal::SampleStripe(uintptr_t start, uintptr_t end, bool useXmem,
-                                             WriteWatchPages& scratch,
-                                             bool cleanOnly,
-                                             uint64_t* outCleanWatermark) {
+                                             WriteWatchPages& scratch) {
     auto& stripe = stripes_[(start / kStripeBytes) % kStripeCount];
     const uintptr_t windowBase = AlignDown(start, kStripeBytes);
     auto probeCleanNoReset = [&](uintptr_t probeStart, uintptr_t probeEnd, bool probeUseXmem,
@@ -233,16 +150,9 @@ bool ScarlettWriteWatchJournal::SampleStripe(uintptr_t start, uintptr_t end, boo
             if (myBatchGen != 0ull && stripe.completedBatchGen >= myBatchGen) {
                 const bool clean =
                     (stripe.completedBatchGen == myBatchGen && stripe.completedBatchClean);
-                const uint64_t batchWm = clean ? stripe.completedBatchWatermark : 0ull;
                 ReleaseSRWLockExclusive(&stripe.ask);
                 if (clean) {
-                    if (outCleanWatermark) {
-                        *outCleanWatermark = batchWm;
-                    }
                     return true;
-                }
-                if (cleanOnly) {
-                    return false;
                 }
                 allowCoalesce = false;
                 continue;
@@ -261,13 +171,11 @@ bool ScarlettWriteWatchJournal::SampleStripe(uintptr_t start, uintptr_t end, boo
         ReleaseSRWLockExclusive(&stripe.ask);
 
         bool finishBatchClean = false;
-        uint64_t finishBatchWatermark = 0ull;
         auto releaseInFlight = [&]() noexcept {
             AcquireSRWLockExclusive(&stripe.ask);
             if (runBatchGen != 0ull) {
                 stripe.completedBatchGen = runBatchGen;
                 stripe.completedBatchClean = finishBatchClean;
-                stripe.completedBatchWatermark = finishBatchClean ? finishBatchWatermark : 0ull;
             }
             stripe.probeInFlight = false;
             const bool hasWaiters = (stripe.waiters != 0u);
@@ -280,23 +188,9 @@ bool ScarlettWriteWatchJournal::SampleStripe(uintptr_t start, uintptr_t end, boo
         ULONG_PTR probeCount = 0u;
         const bool probeOk = probeCleanNoReset(runStart, runEnd, runUseXmem, probeCount);
         if (probeOk && probeCount == 0u) {
-            const uint64_t cleanWm = askingSeq_.load(std::memory_order_acquire);
-            if (stripe.confirmedWw.load(std::memory_order_relaxed) == 0u) {
-                stripe.confirmedWw.store(
-                    runUseXmem ? uint8_t{1u} : uint8_t{2u}, std::memory_order_release);
-            }
             finishBatchClean = true;
-            finishBatchWatermark = cleanWm;
-            if (outCleanWatermark) {
-                *outCleanWatermark = cleanWm;
-            }
             releaseInFlight();
             return true;
-        }
-        if (cleanOnly) {
-            finishBatchClean = false;
-            releaseInFlight();
-            return false;
         }
         if (runIsMerged) {
             finishBatchClean = false;
@@ -358,10 +252,6 @@ bool ScarlettWriteWatchJournal::SampleStripe(uintptr_t start, uintptr_t end, boo
                 }
             }
             return false;
-        }
-        if (stripe.confirmedWw.load(std::memory_order_relaxed) == 0u) {
-            stripe.confirmedWw.store(
-                useXmem ? uint8_t{1u} : uint8_t{2u}, std::memory_order_release);
         }
         if (count == 0) {
             return true;
@@ -447,19 +337,6 @@ ScarlettWriteWatchJournal::QueryStatus ScarlettWriteWatchJournal::QueryDirtySubP
             return QueryStatus::TransientFailure;
         }
         const bool singleStripe = (SliceEnd(start, end, kStripeBytes) == end);
-        if (singleStripe && outAllocationBase == nullptr && t_activeDispatchBatch != nullptr) {
-            uint64_t batchWatermark = 0ull;
-            if (t_activeDispatchBatch->TryMatchClean(this, start, end, batchWatermark) &&
-                batchWatermark >= consumerLastEpoch) {
-                if (batchWatermark > consumerLastEpoch) {
-                    const auto first = reinterpret_cast<uintptr_t>(address);
-                    AppendDirtyRanges(start, end, first, first + sizeBytes,
-                                      consumerLastEpoch, outDirtyRanges);
-                }
-                observedEpoch = batchWatermark;
-                return QueryStatus::Ok;
-            }
-        }
         static thread_local std::unique_ptr<WriteWatchPages> s_wwScratch;
         if (!s_wwScratch) {
             s_wwScratch = std::make_unique<WriteWatchPages>();
@@ -2877,6 +2754,99 @@ uint64_t ScarlettReadOnlyPageGuard::FaultOverlapMaskSince(
         *outObservedSeq = cur;
     }
     return overlapMask;
+}
+
+bool ScarlettReadOnlyPageGuard::CollectFaultPagesSince(
+    uint64_t sinceSeq,
+    uint64_t firstPage64k,
+    uint64_t lastPage64k,
+    uint64_t altFirstPage64k,
+    uint64_t altLastPage64k,
+    uint64_t primaryFirst64k,
+    uint64_t primaryLast64k,
+    uint64_t* outPrimaryPages64k,
+    size_t maxOut,
+    size_t& outCount,
+    uint64_t* outObservedSeq) const noexcept {
+    outCount = 0u;
+    if (outObservedSeq) {
+        *outObservedSeq = sinceSeq;
+    }
+    if (!outPrimaryPages64k || maxOut == 0u ||
+        firstPage64k > lastPage64k || primaryFirst64k > primaryLast64k) {
+        return false;
+    }
+    const bool hasAlt = (altFirstPage64k != 0ull && altFirstPage64k <= altLastPage64k);
+    if (hasAlt && altFirstPage64k == 1ull && altLastPage64k == (std::numeric_limits<uint64_t>::max)()) {
+        return false;
+    }
+    const uint64_t cur = faultLogWriteCursor_.value.load(std::memory_order_acquire);
+    if (cur <= sinceSeq) {
+        if (outObservedSeq) {
+            *outObservedSeq = sinceSeq;
+        }
+        return true;
+    }
+    if ((cur - sinceSeq) > (kFaultLogSize - kFaultLogSafetyMargin)) {
+        return false;
+    }
+    const uint64_t primarySpan = primaryLast64k - primaryFirst64k;
+    const bool canonLinear = (lastPage64k - firstPage64k) == primarySpan;
+    const bool altLinear = hasAlt && ((altLastPage64k - altFirstPage64k) == primarySpan);
+    for (uint64_t t = sinceSeq + 1ull; t <= cur; ++t) {
+        const uint64_t packed =
+            faultLog_[static_cast<size_t>(t & (kFaultLogSize - 1u))].packed.load(
+                std::memory_order_acquire);
+        const uint64_t expectedTag = EncodeFaultLogTag(t);
+        const uint64_t slotTag = packed >> kFaultLogPageBits;
+        const uint64_t pageIdx = packed & kFaultLogPageMask;
+        if (slotTag != expectedTag || pageIdx == 0ull) {
+            outCount = 0u;
+            return false;
+        }
+        const uint64_t p0 = pageIdx << 16u;
+        uint64_t mappedPrimary = 0ull;
+        if (p0 >= primaryFirst64k && p0 <= primaryLast64k) {
+            mappedPrimary = p0;
+        } else if (p0 >= firstPage64k && p0 <= lastPage64k) {
+            if (!canonLinear) {
+                outCount = 0u;
+                return false;
+            }
+            mappedPrimary = primaryFirst64k + (p0 - firstPage64k);
+        } else if (hasAlt && p0 >= altFirstPage64k && p0 <= altLastPage64k) {
+            if (!altLinear) {
+                outCount = 0u;
+                return false;
+            }
+            mappedPrimary = primaryFirst64k + (p0 - altFirstPage64k);
+        } else {
+            continue;
+        }
+        bool dup = false;
+        for (size_t i = 0u; i < outCount; ++i) {
+            if (outPrimaryPages64k[i] == mappedPrimary) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            if (outCount >= maxOut) {
+                outCount = 0u;
+                return false;
+            }
+            outPrimaryPages64k[outCount++] = mappedPrimary;
+        }
+    }
+    const uint64_t afterCur = faultLogWriteCursor_.value.load(std::memory_order_acquire);
+    if ((afterCur - sinceSeq) > (kFaultLogSize - kFaultLogSafetyMargin)) {
+        outCount = 0u;
+        return false;
+    }
+    if (outObservedSeq) {
+        *outObservedSeq = cur;
+    }
+    return true;
 }
 
 } // namespace pc_compat

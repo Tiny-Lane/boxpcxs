@@ -21,7 +21,7 @@ inline constexpr GUID kImmediateAsyncRingGuid = {
 // D3D12_COMMAND_LIST_TYPE_COPY command queue + 16-slot ring + fence so COMMON async
 // immediate DMA uploads execute on the hardware GPU Copy Engine off the 3D queue via
 // implicit COMMON -> COPY_DEST -> COMMON promotion/decay.
-class ImmediateAsyncRingObject final : public IUnknown {
+class ImmediateAsyncRingObject final : public pool_core::RefCountedIUnknownBase<ImmediateAsyncRingObject> {
 public:
     static constexpr size_t kSlotCount = 16u;
     static constexpr UINT64 kMaxInFlightStagingBytes = 32ull * 1024ull * 1024ull;
@@ -51,58 +51,21 @@ public:
     std::atomic<UINT64> latestCopyFenceValue{0ull};
     std::atomic<UINT64> copySubmittedCount{0ull};
 
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) noexcept override
-    {
-        if (!ppvObject) {
-            return E_POINTER;
-        }
-        if (IsEqualIID(riid, IID_IUnknown)) {
-            *ppvObject = static_cast<IUnknown*>(this);
-            AddRef();
-            return S_OK;
-        }
-        *ppvObject = nullptr;
-        return E_NOINTERFACE;
-    }
-
-    ULONG STDMETHODCALLTYPE AddRef() noexcept override
-    {
-        return refs_.fetch_add(1u, std::memory_order_relaxed) + 1u;
-    }
-
-    ULONG STDMETHODCALLTYPE Release() noexcept override
-    {
-        const ULONG remaining = refs_.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
-        if (remaining == 0u) {
-            delete this;
-        }
-        return remaining;
-    }
-
 private:
+    friend class pool_core::RefCountedIUnknownBase<ImmediateAsyncRingObject>;
     ~ImmediateAsyncRingObject() noexcept
     {
         const auto drainFence = [](ID3D12Fence* f, UINT64 target) noexcept {
-            if (!f || target == 0ull) {
-                return;
-            }
-            static_cast<void>(WaitForFenceProgress(f, target, 5000u));
+            if (f && target != 0ull) static_cast<void>(WaitForFenceProgress(f, target, 5000u));
         };
         drainFence(fence.Get(), maxSubmittedFenceValue);
         drainFence(copyFence.Get(), maxSubmittedCopyFenceValue);
-        const auto resetSlots = [](auto& arr) noexcept {
-            for (auto& slot : arr) {
-                slot = {};
-            }
-        };
-        resetSlots(slots);
-        resetSlots(copySlots);
+        slots.fill({});
+        copySlots.fill({});
         fence.Reset();
         copyFence.Reset();
         copyQueue.Reset();
     }
-
-    std::atomic<ULONG> refs_{1u};
 };
 
 inline HRESULT WaitForFenceCompletion(
@@ -127,23 +90,16 @@ inline D3D12_RESOURCE_BARRIER MakeUmaTransitionBarrier(
 }
 
 inline bool EnsureRingSlotRecorder(
-    ID3D12Device* device,
-    D3D12_COMMAND_LIST_TYPE listType,
+    ID3D12Device* device, D3D12_COMMAND_LIST_TYPE listType,
     ImmediateAsyncRingObject::Slot& slot) noexcept
 {
-    if (slot.allocator != nullptr && slot.list != nullptr) {
-        return true;
-    }
-    if (!device) {
-        return false;
-    }
+    if (slot.allocator && slot.list) return true;
+    if (!device) return false;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
-    if (SUCCEEDED(device->CreateCommandAllocator(listType, IID_PPV_ARGS(alloc.GetAddressOf()))) &&
-        alloc &&
+    if (SUCCEEDED(device->CreateCommandAllocator(listType, IID_PPV_ARGS(alloc.GetAddressOf()))) && alloc &&
         SUCCEEDED(device->CreateCommandList(0u, listType, alloc.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))) &&
-        list &&
-        SUCCEEDED(list->Close())) {
+        list && SUCCEEDED(list->Close())) {
         slot.allocator = std::move(alloc);
         slot.list = std::move(list);
         return true;
@@ -241,38 +197,24 @@ inline bool& ThreadPreferImmediateCopyQueue() noexcept
 
 struct ScopedPreferImmediateCopyQueue {
     bool prev = false;
-    explicit ScopedPreferImmediateCopyQueue(bool enable) noexcept
-        : prev(ThreadPreferImmediateCopyQueue())
+    explicit ScopedPreferImmediateCopyQueue(bool enable) noexcept : prev(ThreadPreferImmediateCopyQueue())
     {
         ThreadPreferImmediateCopyQueue() = enable;
     }
-    ~ScopedPreferImmediateCopyQueue() noexcept
-    {
-        ThreadPreferImmediateCopyQueue() = prev;
-    }
+    ~ScopedPreferImmediateCopyQueue() noexcept { ThreadPreferImmediateCopyQueue() = prev; }
 };
 
 inline bool EnsureCopyQueueLocked(ImmediateAsyncRingObject& ring, ID3D12Device* device) noexcept
 {
-    if (ring.copyQueue && ring.copyFence) {
-        return true;
-    }
-    if (ring.copyInitAttempted || !device) {
-        return false;
-    }
+    if (ring.copyQueue && ring.copyFence) return true;
+    if (ring.copyInitAttempted || !device) return false;
     ring.copyInitAttempted = true;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
     const D3D12_COMMAND_QUEUE_DESC qDesc{
-        D3D12_COMMAND_LIST_TYPE_COPY,
-        D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
-        D3D12_COMMAND_QUEUE_FLAG_NONE,
-        0u,
-    };
-    if (FAILED(device->CreateCommandQueue(&qDesc, IID_PPV_ARGS(queue.GetAddressOf()))) || !queue) {
-        return false;
-    }
+        D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
-    if (FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))) || !fence) {
+    if (FAILED(device->CreateCommandQueue(&qDesc, IID_PPV_ARGS(queue.GetAddressOf()))) || !queue ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))) || !fence) {
         return false;
     }
     ring.copyQueue = std::move(queue);
@@ -281,13 +223,10 @@ inline bool EnsureCopyQueueLocked(ImmediateAsyncRingObject& ring, ID3D12Device* 
 }
 
 inline Microsoft::WRL::ComPtr<ImmediateAsyncRingObject> GetOrCreateImmediateAsyncRing(
-    ID3D12CommandQueue* queue,
-    ID3D12Fence* fence) noexcept
+    ID3D12CommandQueue* queue, ID3D12Fence* fence) noexcept
 {
     Microsoft::WRL::ComPtr<ImmediateAsyncRingObject> ring;
-    if (!queue || !fence) {
-        return ring;
-    }
+    if (!queue || !fence) return ring;
     IUnknown* rawUnk = nullptr;
     UINT dataSize = sizeof(rawUnk);
     if (SUCCEEDED(queue->GetPrivateData(kImmediateAsyncRingGuid, &dataSize, &rawUnk)) &&
@@ -296,13 +235,9 @@ inline Microsoft::WRL::ComPtr<ImmediateAsyncRingObject> GetOrCreateImmediateAsyn
         return ring;
     }
     ring.Attach(new (std::nothrow) ImmediateAsyncRingObject());
-    if (!ring) {
-        return ring;
-    }
+    if (!ring) return ring;
     ring->fence = fence;
-    if (FAILED(queue->SetPrivateDataInterface(kImmediateAsyncRingGuid, ring.Get()))) {
-        ring.Reset();
-    }
+    if (FAILED(queue->SetPrivateDataInterface(kImmediateAsyncRingGuid, ring.Get()))) ring.Reset();
     return ring;
 }
 
@@ -421,200 +356,128 @@ inline void WaitPendingAsyncUploadsOnQueue(ID3D12CommandQueue* consumerQueue) no
 inline void ScarlettUmaUploader::SyncPendingImmediateUploadsOnQueue(
     ID3D12CommandQueue* consumerQueue) noexcept
 {
-    if (!consumerQueue) {
-        return;
-    }
+    if (!consumerQueue) return;
     if (latestAsyncSubmittedFenceValue_.load(std::memory_order_acquire) == 0ull &&
         !uma_upload_detail::GlobalAnyAsyncCopySubmittedFlag().load(std::memory_order_acquire)) {
         return;
     }
     std::lock_guard<std::mutex> lock(immediateMutex_);
-    if (!immediateQueue_) {
-        return;
-    }
-    auto ring = uma_upload_detail::GetOrCreateImmediateAsyncRing(
-        immediateQueue_.Get(), immediateFence_.Get());
-    if (ring) {
-        uma_upload_detail::SweepCompletedRingSlots(*ring.Get());
-    }
+    if (!immediateQueue_) return;
+    auto ring = uma_upload_detail::GetOrCreateImmediateAsyncRing(immediateQueue_.Get(), immediateFence_.Get());
+    if (ring) uma_upload_detail::SweepCompletedRingSlots(*ring.Get());
+
+    const auto isFencePending = [&](ID3D12CommandQueue* ownQueue, ID3D12Fence* f, UINT64 target) noexcept {
+        if (target == 0ull || !f || !ownQueue || ownQueue == consumerQueue) return false;
+        const UINT64 completed = f->GetCompletedValue();
+        return completed != UINT64_MAX && completed < target;
+    };
     const UINT64 latestDirect = latestAsyncSubmittedFenceValue_.load(std::memory_order_acquire);
     const UINT64 latestCopy = ring ? ring->latestCopyFenceValue.load(std::memory_order_acquire) : 0ull;
-    const bool needDirectWait =
-        (latestDirect != 0ull) && immediateFence_ && (immediateQueue_.Get() != consumerQueue);
-    const bool needCopyWait =
-        (latestCopy != 0ull) && ring && ring->copyFence && ring->copyQueue &&
-        (ring->copyQueue.Get() != consumerQueue);
-    if (!needDirectWait && !needCopyWait) {
-        return;
-    }
-    const bool directPending = needDirectWait && [&]() noexcept {
-        const UINT64 completed = immediateFence_->GetCompletedValue();
-        return completed != UINT64_MAX && completed < latestDirect;
-    }();
-    const bool copyPending = needCopyWait && [&]() noexcept {
-        const UINT64 completed = ring->copyFence->GetCompletedValue();
-        return completed != UINT64_MAX && completed < latestCopy;
-    }();
-    if (!directPending && !copyPending) {
-        return;
-    }
+    const bool directPending = isFencePending(immediateQueue_.Get(), immediateFence_.Get(), latestDirect);
+    const bool copyPending = ring && isFencePending(ring->copyQueue.Get(), ring->copyFence.Get(), latestCopy);
+    if (!directPending && !copyPending) return;
     if (device_) {
         Microsoft::WRL::ComPtr<ID3D12Device> consumerDevice;
-        if (FAILED(consumerQueue->GetDevice(IID_PPV_ARGS(consumerDevice.GetAddressOf()))) ||
-            !consumerDevice) {
-            return;
-        }
+        if (FAILED(consumerQueue->GetDevice(IID_PPV_ARGS(consumerDevice.GetAddressOf()))) || !consumerDevice) return;
         if (consumerDevice.Get() != device_.Get()) {
-            Microsoft::WRL::ComPtr<IUnknown> consumerUnk;
-            Microsoft::WRL::ComPtr<IUnknown> uploaderUnk;
-            if (FAILED(consumerDevice.As(&consumerUnk)) ||
-                FAILED(device_.As(&uploaderUnk)) ||
+            Microsoft::WRL::ComPtr<IUnknown> consumerUnk, uploaderUnk;
+            if (FAILED(consumerDevice.As(&consumerUnk)) || FAILED(device_.As(&uploaderUnk)) ||
                 consumerUnk.Get() != uploaderUnk.Get()) {
                 return;
             }
         }
     }
-    if (directPending) {
-        static_cast<void>(consumerQueue->Wait(immediateFence_.Get(), latestDirect));
-    }
-    if (copyPending) {
-        static_cast<void>(consumerQueue->Wait(ring->copyFence.Get(), latestCopy));
-    }
+    if (directPending) static_cast<void>(consumerQueue->Wait(immediateFence_.Get(), latestDirect));
+    if (copyPending) static_cast<void>(consumerQueue->Wait(ring->copyFence.Get(), latestCopy));
 }
 
 inline HRESULT ScarlettUmaUploader::RecordTextureUpload(
-    ID3D12GraphicsCommandList& list,
-    ID3D12Resource& destTexture,
-    const D3D12_RESOURCE_DESC& scarlettDesc,
-    const void* cpuSrc,
+    ID3D12GraphicsCommandList& list, ID3D12Resource& destTexture,
+    const D3D12_RESOURCE_DESC& scarlettDesc, const void* cpuSrc,
     D3D12_RESOURCE_STATES currentState,
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& retainedStaging,
-    UINT firstSubresource,
-    UINT subresourceCount,
-    bool skipIfAllZero,
-    bool skipRangeValidation,
+    UINT firstSubresource, UINT subresourceCount,
+    bool skipIfAllZero, bool skipRangeValidation,
     const ScarlettTextureLayout* precomputedLayout) noexcept
 {
-    if (!device_) {
-        RecordFailure();
-        return E_UNEXPECTED;
-    }
+    if (!device_) { RecordFailure(); return E_UNEXPECTED; }
     if (list.GetType() == D3D12_COMMAND_LIST_TYPE_COPY &&
-        currentState != D3D12_RESOURCE_STATE_COMMON &&
-        currentState != D3D12_RESOURCE_STATE_COPY_DEST) {
+        currentState != D3D12_RESOURCE_STATE_COMMON && currentState != D3D12_RESOURCE_STATE_COPY_DEST) {
         RecordFailure();
         return E_INVALIDARG;
     }
-
     PreparedTextureUpload prepared;
     const HRESULT hr = PrepareTextureStaging(
         destTexture, scarlettDesc, cpuSrc, firstSubresource, subresourceCount,
         skipIfAllZero, StagingUsage::RecordedTexture, prepared, skipRangeValidation, precomputedLayout);
-    if (hr != S_OK) {
-        return hr;
-    }
-
+    if (hr != S_OK) return hr;
     try {
         retainedStaging.push_back(prepared.staging);
     } catch (...) {
         RecordFailure();
         return E_OUTOFMEMORY;
     }
-
     const HRESULT recHr = EmitTextureCopyCommands(list, destTexture, prepared, currentState);
     if (FAILED(recHr)) {
         retainedStaging.pop_back();
         RecordFailure();
         return recHr;
     }
-
     texturesUploaded_.fetch_add(1u, std::memory_order_relaxed);
     bytesUploaded_.fetch_add(prepared.stagingBytes, std::memory_order_relaxed);
     return S_OK;
 }
 
 inline HRESULT ScarlettUmaUploader::UploadBufferNow(
-    ID3D12Resource& destBuffer,
-    const void* cpuSrc,
-    UINT64 byteCount,
-    UINT64 destOffset,
-    D3D12_RESOURCE_STATES currentState,
-    bool skipIfAllZero) noexcept
+    ID3D12Resource& destBuffer, const void* cpuSrc, UINT64 byteCount,
+    UINT64 destOffset, D3D12_RESOURCE_STATES currentState, bool skipIfAllZero) noexcept
 {
-    if (!device_) {
-        RecordFailure();
-        return E_UNEXPECTED;
-    }
+    if (!device_) { RecordFailure(); return E_UNEXPECTED; }
     const bool asyncMode = uma_upload::IsAsyncImmediateUploader(this);
     const StagingUsage stagingUsage = asyncMode ? StagingUsage::Dedicated : StagingUsage::Immediate;
     Microsoft::WRL::ComPtr<ID3D12Resource> staging;
+    const auto prepare = [&]() noexcept {
+        return PrepareBufferStaging(destBuffer, cpuSrc, byteCount, destOffset, skipIfAllZero, stagingUsage, staging);
+    };
     if (asyncMode) {
-        // Prepare dedicated staging buffer & memcpy OUTSIDE immediateMutex_ so concurrent
-        // upload callers do not serialize CPU copies on the GPU submission mutex.
-        const HRESULT prepHr = PrepareBufferStaging(destBuffer, cpuSrc, byteCount, destOffset,
-                                                    skipIfAllZero, stagingUsage, staging);
-        if (prepHr != S_OK) {
-            return prepHr;
-        }
+        const HRESULT prepHr = prepare();
+        if (prepHr != S_OK) return prepHr;
     }
-
     std::lock_guard<std::mutex> lock(immediateMutex_);
-    if (FAILED(immediateSubmissionError_)) {
-        RecordFailure();
-        return immediateSubmissionError_;
-    }
-
+    if (FAILED(immediateSubmissionError_)) { RecordFailure(); return immediateSubmissionError_; }
     if (!asyncMode) {
-        const HRESULT prepHr = PrepareBufferStaging(destBuffer, cpuSrc, byteCount, destOffset,
-                                                    skipIfAllZero, stagingUsage, staging);
-        if (prepHr != S_OK) {
-            return prepHr;
-        }
+        const HRESULT prepHr = prepare();
+        if (prepHr != S_OK) return prepHr;
     }
-
     const uma_upload_detail::ScopedPreferImmediateCopyQueue copyHint(
         asyncMode && (currentState == D3D12_RESOURCE_STATE_COMMON));
     const HRESULT execHr = ExecuteImmediateLocked(destBuffer, staging, [&](ID3D12GraphicsCommandList& list) noexcept {
         EmitBufferCopyCommands(list, destBuffer, *staging.Get(), byteCount, destOffset, currentState);
         return S_OK;
     });
-    if (FAILED(execHr)) {
-        RecordFailure();
-        return execHr;
-    }
-
+    if (FAILED(execHr)) { RecordFailure(); return execHr; }
     buffersUploaded_.fetch_add(1u, std::memory_order_relaxed);
     bytesUploaded_.fetch_add(byteCount, std::memory_order_relaxed);
     return S_OK;
 }
 
 inline HRESULT ScarlettUmaUploader::UploadTextureNow(
-    ID3D12Resource& destTexture,
-    const D3D12_RESOURCE_DESC& scarlettDesc,
-    const void* cpuSrc,
-    D3D12_RESOURCE_STATES currentState,
-    bool skipIfAllZero,
-    const ScarlettTextureLayout* precomputedLayout) noexcept
+    ID3D12Resource& destTexture, const D3D12_RESOURCE_DESC& scarlettDesc,
+    const void* cpuSrc, D3D12_RESOURCE_STATES currentState,
+    bool skipIfAllZero, const ScarlettTextureLayout* precomputedLayout) noexcept
 {
-    if (!device_) {
-        RecordFailure();
-        return E_UNEXPECTED;
-    }
+    if (!device_) { RecordFailure(); return E_UNEXPECTED; }
     const bool asyncMode = uma_upload::IsAsyncImmediateUploader(this);
     const StagingUsage stagingUsage = asyncMode ? StagingUsage::RecordedTexture : StagingUsage::Immediate;
 
     ScarlettTextureLayout computedLayout{};
     const ScarlettTextureLayout* layoutPtr = precomputedLayout;
-    if (!layoutPtr && ComputeScarlettTextureLayout(scarlettDesc, computedLayout) == S_OK) {
-        layoutPtr = &computedLayout;
-    }
+    if (!layoutPtr && ComputeScarlettTextureLayout(scarlettDesc, computedLayout) == S_OK) layoutPtr = &computedLayout;
 
-    // Translated-path async GPU Compute detile (Rdna2AsyncTextureUploader) and
-    // async Copy Queue (UmaTextureAheadUploader) fast path for COMMON textures.
+    // Translated-path async GPU Compute detile / async Copy Queue fast path for COMMON textures.
     if (asyncMode && currentState == D3D12_RESOURCE_STATE_COMMON && layoutPtr != nullptr) {
         uma_upload::TranslatedAsyncUploadHooks asyncHooks{};
-        if (uma_upload::SnapshotTranslatedAsyncUploadHooks(asyncHooks) &&
-            asyncHooks.trySubmitAsyncTexture != nullptr) {
+        if (uma_upload::SnapshotTranslatedAsyncUploadHooks(asyncHooks) && asyncHooks.trySubmitAsyncTexture) {
             UINT64 asyncUploadedBytes = 0ull;
             const HRESULT asyncHr = asyncHooks.trySubmitAsyncTexture(
                 this, device_.Get(), destTexture, scarlettDesc, *layoutPtr,
@@ -622,14 +485,10 @@ inline HRESULT ScarlettUmaUploader::UploadTextureNow(
             if (asyncHr == S_OK) {
                 texturesUploaded_.fetch_add(1u, std::memory_order_relaxed);
                 bytesUploaded_.fetch_add(asyncUploadedBytes, std::memory_order_relaxed);
-                uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().fetch_add(
-                    1ull, std::memory_order_relaxed);
+                uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().fetch_add(1ull, std::memory_order_relaxed);
                 return S_OK;
             }
-            if (asyncHr == S_FALSE) {
-                RecordAllZero();
-                return S_FALSE;
-            }
+            if (asyncHr == S_FALSE) { RecordAllZero(); return S_FALSE; }
             if (asyncHr == HRESULT_FROM_WIN32(ERROR_NOACCESS) || asyncHr == E_POINTER) {
                 RecordUnreadable();
                 return asyncHr;
@@ -637,46 +496,28 @@ inline HRESULT ScarlettUmaUploader::UploadTextureNow(
         }
     }
 
-    const auto prepareTexture = [&](PreparedTextureUpload& prepared) noexcept {
-        return PrepareTextureStaging(destTexture, scarlettDesc, cpuSrc,
-                                     0u, UINT_MAX, skipIfAllZero, stagingUsage, prepared,
-                                     /*skipRangeValidation=*/false, layoutPtr);
-    };
-
     PreparedTextureUpload prepared;
+    const auto prepareTexture = [&]() noexcept {
+        return PrepareTextureStaging(destTexture, scarlettDesc, cpuSrc, 0u, UINT_MAX,
+                                     skipIfAllZero, stagingUsage, prepared, false, layoutPtr);
+    };
     if (asyncMode) {
-        // Detile & copy texture into recorded staging chunk OUTSIDE immediateMutex_ so
-        // multi-threaded uploads run CPU detiling in parallel without blocking queue submission.
-        const HRESULT prepHr = prepareTexture(prepared);
-        if (prepHr != S_OK) {
-            return prepHr;
-        }
+        const HRESULT prepHr = prepareTexture();
+        if (prepHr != S_OK) return prepHr;
     }
-
     std::lock_guard<std::mutex> lock(immediateMutex_);
-    if (FAILED(immediateSubmissionError_)) {
-        RecordFailure();
-        return immediateSubmissionError_;
-    }
-
+    if (FAILED(immediateSubmissionError_)) { RecordFailure(); return immediateSubmissionError_; }
     if (!asyncMode) {
-        const HRESULT prepHr = prepareTexture(prepared);
-        if (prepHr != S_OK) {
-            return prepHr;
-        }
+        const HRESULT prepHr = prepareTexture();
+        if (prepHr != S_OK) return prepHr;
     }
-
     const uma_upload_detail::ScopedPreferImmediateCopyQueue copyHint(
         asyncMode && (currentState == D3D12_RESOURCE_STATE_COMMON));
     const HRESULT execHr = ExecuteImmediateLocked(
         destTexture, prepared.staging, [&](ID3D12GraphicsCommandList& list) noexcept {
             return EmitTextureCopyCommands(list, destTexture, prepared, currentState);
         });
-    if (FAILED(execHr)) {
-        RecordFailure();
-        return execHr;
-    }
-
+    if (FAILED(execHr)) { RecordFailure(); return execHr; }
     uma_upload::NotifySubresourceDedupInvalidated(&destTexture);
     texturesUploaded_.fetch_add(1u, std::memory_order_relaxed);
     bytesUploaded_.fetch_add(prepared.stagingBytes, std::memory_order_relaxed);
@@ -684,104 +525,76 @@ inline HRESULT ScarlettUmaUploader::UploadTextureNow(
 }
 
 inline HRESULT ScarlettUmaUploader::UploadTextureCallback(
-    void* context,
-    ID3D12Device& device,
-    ID3D12Resource& destTexture,
-    const D3D12_RESOURCE_DESC& scarlettDesc,
-    const void* cpuSrc) noexcept
+    void* context, ID3D12Device& device, ID3D12Resource& destTexture,
+    const D3D12_RESOURCE_DESC& scarlettDesc, const void* cpuSrc) noexcept
 {
     static_cast<void>(device);
-    if (!context) {
-        return E_POINTER;
-    }
-    return static_cast<ScarlettUmaUploader*>(context)->UploadTextureNow(
-        destTexture, scarlettDesc, cpuSrc, D3D12_RESOURCE_STATE_COMMON);
+    return context
+        ? static_cast<ScarlettUmaUploader*>(context)->UploadTextureNow(
+              destTexture, scarlettDesc, cpuSrc, D3D12_RESOURCE_STATE_COMMON)
+        : E_POINTER;
 }
 
 inline void ScarlettUmaUploader::EmitBufferCopyCommands(
-    ID3D12GraphicsCommandList& list,
-    ID3D12Resource& destBuffer,
-    ID3D12Resource& stagingBuffer,
-    UINT64 byteCount,
-    UINT64 destOffset,
-    D3D12_RESOURCE_STATES currentState) noexcept
+    ID3D12GraphicsCommandList& list, ID3D12Resource& destBuffer, ID3D12Resource& stagingBuffer,
+    UINT64 byteCount, UINT64 destOffset, D3D12_RESOURCE_STATES currentState) noexcept
 {
-    const bool copyQueueImplicitCommon =
-        (list.GetType() == D3D12_COMMAND_LIST_TYPE_COPY) &&
-        (currentState == D3D12_RESOURCE_STATE_COMMON);
-    if (currentState != D3D12_RESOURCE_STATE_COPY_DEST && !copyQueueImplicitCommon) {
+    const bool needBarrier = (currentState != D3D12_RESOURCE_STATE_COPY_DEST) &&
+        !(list.GetType() == D3D12_COMMAND_LIST_TYPE_COPY && currentState == D3D12_RESOURCE_STATE_COMMON);
+    if (needBarrier) {
         const auto toCopy = uma_upload_detail::MakeUmaTransitionBarrier(
-            &destBuffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            currentState, D3D12_RESOURCE_STATE_COPY_DEST);
+            &destBuffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, currentState, D3D12_RESOURCE_STATE_COPY_DEST);
         list.ResourceBarrier(1u, &toCopy);
     }
     list.CopyBufferRegion(&destBuffer, destOffset, &stagingBuffer, 0ull, byteCount);
-    if (currentState != D3D12_RESOURCE_STATE_COPY_DEST && !copyQueueImplicitCommon) {
+    if (needBarrier) {
         const auto restore = uma_upload_detail::MakeUmaTransitionBarrier(
-            &destBuffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            D3D12_RESOURCE_STATE_COPY_DEST, currentState);
+            &destBuffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, currentState);
         list.ResourceBarrier(1u, &restore);
     }
 }
 
 inline HRESULT ScarlettUmaUploader::EmitTextureCopyCommands(
-    ID3D12GraphicsCommandList& list,
-    ID3D12Resource& destTexture,
-    const PreparedTextureUpload& prepared,
-    D3D12_RESOURCE_STATES currentState) noexcept
+    ID3D12GraphicsCommandList& list, ID3D12Resource& destTexture,
+    const PreparedTextureUpload& prepared, D3D12_RESOURCE_STATES currentState) noexcept
 {
     const bool allSubresources =
         prepared.firstSubresource == 0u && prepared.subresourceCount == prepared.totalNativeSubresources;
+    const bool needBarrier = (currentState != D3D12_RESOURCE_STATE_COPY_DEST) &&
+        !(list.GetType() == D3D12_COMMAND_LIST_TYPE_COPY && currentState == D3D12_RESOURCE_STATE_COMMON);
     std::vector<D3D12_RESOURCE_BARRIER> barriers;
-    const bool copyQueueImplicitCommon =
-        (list.GetType() == D3D12_COMMAND_LIST_TYPE_COPY) &&
-        (currentState == D3D12_RESOURCE_STATE_COMMON);
-    const bool needBarrier = (currentState != D3D12_RESOURCE_STATE_COPY_DEST && !copyQueueImplicitCommon);
     if (needBarrier) {
         if (allSubresources) {
             const auto toCopy = uma_upload_detail::MakeUmaTransitionBarrier(
-                &destTexture, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                currentState, D3D12_RESOURCE_STATE_COPY_DEST);
+                &destTexture, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, currentState, D3D12_RESOURCE_STATE_COPY_DEST);
             list.ResourceBarrier(1u, &toCopy);
         } else {
-            try {
-                barriers.resize(prepared.subresourceCount);
-            } catch (...) {
-                return E_OUTOFMEMORY;
-            }
+            try { barriers.resize(prepared.subresourceCount); } catch (...) { return E_OUTOFMEMORY; }
             for (UINT i = 0u; i < prepared.subresourceCount; ++i) {
                 barriers[i] = uma_upload_detail::MakeUmaTransitionBarrier(
-                    &destTexture, prepared.firstSubresource + i,
-                    currentState, D3D12_RESOURCE_STATE_COPY_DEST);
+                    &destTexture, prepared.firstSubresource + i, currentState, D3D12_RESOURCE_STATE_COPY_DEST);
             }
             list.ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
         }
     }
-
     for (UINT i = 0u; i < prepared.subresourceCount; ++i) {
         D3D12_TEXTURE_COPY_LOCATION dstLoc{};
         dstLoc.pResource = &destTexture;
         dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         dstLoc.SubresourceIndex = prepared.firstSubresource + i;
-
         D3D12_TEXTURE_COPY_LOCATION srcLoc{};
         srcLoc.pResource = prepared.staging.Get();
         srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         srcLoc.PlacedFootprint = prepared.footprints[i];
-
         list.CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
     }
-
     if (needBarrier) {
         if (allSubresources) {
             const auto restore = uma_upload_detail::MakeUmaTransitionBarrier(
-                &destTexture, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                D3D12_RESOURCE_STATE_COPY_DEST, currentState);
+                &destTexture, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, currentState);
             list.ResourceBarrier(1u, &restore);
         } else {
-            for (auto& b : barriers) {
-                std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-            }
+            for (auto& b : barriers) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
             list.ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
         }
     }
@@ -790,50 +603,25 @@ inline HRESULT ScarlettUmaUploader::EmitTextureCopyCommands(
 
 inline HRESULT ScarlettUmaUploader::EnsureImmediatePipelineLocked() noexcept
 {
-    if (immediateQueue_ && immediateAllocator_ && immediateList_ && immediateFence_ && immediateEvent_) {
-        return S_OK;
-    }
-
+    if (immediateQueue_ && immediateAllocator_ && immediateList_ && immediateFence_ && immediateEvent_) return S_OK;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
     const D3D12_COMMAND_QUEUE_DESC queueDesc{
-        D3D12_COMMAND_LIST_TYPE_DIRECT,
-        D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
-        D3D12_COMMAND_QUEUE_FLAG_NONE,
-        0u,
-    };
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
     HRESULT hr = device_->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(queue.GetAddressOf()));
-    if (FAILED(hr) || !queue) {
-        return FAILED(hr) ? hr : E_FAIL;
-    }
-
+    if (FAILED(hr) || !queue) return FAILED(hr) ? hr : E_FAIL;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
-    hr = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                         IID_PPV_ARGS(allocator.GetAddressOf()));
-    if (FAILED(hr) || !allocator) {
-        return FAILED(hr) ? hr : E_FAIL;
-    }
-
+    hr = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.GetAddressOf()));
+    if (FAILED(hr) || !allocator) return FAILED(hr) ? hr : E_FAIL;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
-    hr = device_->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
-                                    IID_PPV_ARGS(list.GetAddressOf()));
-    if (FAILED(hr) || !list) {
-        return FAILED(hr) ? hr : E_FAIL;
-    }
-    hr = list->Close();
-    if (FAILED(hr)) {
-        return hr;
-    }
-
+    hr = device_->CreateCommandList(
+        0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()));
+    if (FAILED(hr) || !list) return FAILED(hr) ? hr : E_FAIL;
+    if (FAILED(hr = list->Close())) return hr;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     hr = device_->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()));
-    if (FAILED(hr) || !fence) {
-        return FAILED(hr) ? hr : E_FAIL;
-    }
-
+    if (FAILED(hr) || !fence) return FAILED(hr) ? hr : E_FAIL;
     HANDLE eventHandle = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!eventHandle) {
-        return HRESULT_FROM_WIN32(GetLastError());
-    }
+    if (!eventHandle) return HRESULT_FROM_WIN32(GetLastError());
 
     immediateQueue_ = std::move(queue);
     immediateAllocator_ = std::move(allocator);

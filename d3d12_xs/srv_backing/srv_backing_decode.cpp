@@ -377,14 +377,16 @@ public:
 
     static constexpr UINT64 kSlabBytes = 4ull * 1024ull * 1024ull;
     static constexpr UINT64 kMaxSlabBufferBytes = 4ull * 1024ull * 1024ull;
-    static constexpr UINT64 kMaxPooledGpuUploadSlabBudgetBytes = 64ull * 1024ull * 1024ull;
+    static constexpr UINT64 kMaxPooledGpuUploadSlabBudgetBytes = 96ull * 1024ull * 1024ull;
     static constexpr size_t kMaxStaticSlabs = 2u;
     static constexpr size_t kDynamicSlabCount = 4u;
     static constexpr size_t kMaxRecycledDynamicSlabs = 2u;
-    static constexpr uint32_t kDetachedPresentGraceCycles = 1u;
-    static constexpr uint32_t kDetachedReevictPresentCycles = 2u;
-    static constexpr size_t kMaxGraceDetachedSlabs = 2u;
-    static constexpr size_t kEmergencyDetachedCap = 8u;
+    static constexpr uint32_t kDetachedPresentGraceCycles = 2u;
+    static constexpr ULONGLONG kDetachedInitialGraceMs = 150ull;
+    static constexpr ULONGLONG kDetachedReevictIntervalMs = 500ull;
+    static constexpr uint32_t kMaxDetachedReevicts = 3u;
+    static constexpr size_t kMaxGraceDetachedSlabs = 3u;
+    static constexpr size_t kEmergencyDetachedCap = 6u;
     static constexpr size_t kIndexShardCount = 64u;
     static constexpr size_t kMaxShardEntries = 4096u;
     static constexpr size_t kRegionShardCount = 64u;
@@ -609,7 +611,9 @@ private:
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
         std::byte* mapped = nullptr;
         uint32_t presentCycles = 0u;
-        uint32_t cyclesSinceEvict = 0u;
+        uint32_t evictCount = 0u;
+        ULONGLONG detachTickMs = 0ull;
+        ULONGLONG lastEvictTickMs = 0ull;
         bool evictedFromMirror = false;
     };
 
@@ -653,7 +657,8 @@ private:
         s.generation.fetch_add(1ull, std::memory_order_release);
         if (s.resource) {
             try {
-                detachedSlabs_.push_back(DetachedSlab{std::move(s.resource), s.mapped, 0u, 0u, false});
+                detachedSlabs_.push_back(DetachedSlab{
+                    std::move(s.resource), s.mapped, 0u, 0u, GetTickCount64(), 0ull, false});
                 detachedCount_.store(detachedSlabs_.size(), std::memory_order_release);
             } catch (...) {
                 PushDroppedOrRelease(std::move(s.resource), s.mapped, outFallbackDropped);
@@ -1097,12 +1102,14 @@ public:
             }
         }
         ReleaseDroppedSlabs(dropped);
+        if (!fullReset && detachedCount_.load(std::memory_order_acquire) > 0u) {
+            FlushDetachedEvictions(ownerResolver, 0u);
+        }
     }
 
     // Invoked once per PresentX frame outside ResolvePendingRawToken and descriptor locks.
-    // Purges mirror records for detached dynamic slabs after 1 Present grace cycle so their
-    // COM refcounts drop to 1 once GPU keepAlives retire, enabling instant slab recycling or
-    // WDDM NonLocal deallocation without causing mid-frame descriptor races.
+    // Rate-limits mirror eviction by wall-clock milliseconds so high-FPS UI/load loops
+    // do not spam BumpPendingRawInvalidationEpoch(), while still releasing detached slabs.
     void FlushDetachedEvictions(const void* ownerResolver, size_t maxEmergencyBatch = 0u) noexcept
     {
         if (pc_compat::pool_core::IsProcessShuttingDown() ||
@@ -1111,6 +1118,7 @@ public:
             detachedCount_.load(std::memory_order_acquire) == 0u) {
             return;
         }
+        const ULONGLONG nowTickMs = GetTickCount64();
         QueryEvictFn qfn = nullptr;
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> toEvict;
         std::vector<ID3D12Resource*> evictedRaw;
@@ -1131,13 +1139,14 @@ public:
                                ? (unEvictedCount - kMaxGraceDetachedSlabs)
                                : 0u);
                 for (auto& d : detachedSlabs_) {
-                    if (!d.resource) {
-                        continue;
-                    }
+                    if (!d.resource) continue;
                     if (d.evictedFromMirror) {
-                        if (maxEmergencyBatch == 0u) {
-                            ++d.cyclesSinceEvict;
-                            if (d.cyclesSinceEvict >= kDetachedReevictPresentCycles) {
+                        if (maxEmergencyBatch == 0u && d.evictCount < kMaxDetachedReevicts) {
+                            const ULONGLONG intervalMs = (d.evictCount <= 1u)
+                                ? kDetachedReevictIntervalMs
+                                : (kDetachedReevictIntervalMs * 4ull);
+                            if (nowTickMs >= d.lastEvictTickMs &&
+                                (nowTickMs - d.lastEvictTickMs) >= intervalMs) {
                                 try {
                                     toEvict.push_back(d.resource);
                                     evictedRaw.push_back(d.resource.Get());
@@ -1149,15 +1158,15 @@ public:
                         continue;
                     }
                     const bool matured = (maxEmergencyBatch == 0u) &&
-                                         (d.presentCycles >= kDetachedPresentGraceCycles);
+                                         (d.presentCycles >= kDetachedPresentGraceCycles) &&
+                                         (nowTickMs >= d.detachTickMs) &&
+                                         ((nowTickMs - d.detachTickMs) >= kDetachedInitialGraceMs);
                     const bool forceSurplus = (surplusEvict > 0u);
                     if (matured || forceSurplus) {
                         try {
                             toEvict.push_back(d.resource);
                             evictedRaw.push_back(d.resource.Get());
-                            if (forceSurplus) {
-                                --surplusEvict;
-                            }
+                            if (forceSurplus) --surplusEvict;
                         } catch (...) {
                             break;
                         }
@@ -1174,25 +1183,21 @@ public:
             qfn(ownerResolver, evictionFn, evictionCtx);
             if (evictionFn != nullptr) {
                 for (const auto& res : toEvict) {
-                    if (res) {
-                        evictionFn(evictionCtx, res.Get());
-                    }
+                    if (res) evictionFn(evictionCtx, res.Get());
                 }
                 ranEvict = true;
             }
         }
-        // Release local ComPtr refs before IsComExclusivelyOwned check.
         toEvict.clear();
         if (ranEvict) {
             ExclusiveSrwLockGuard lock(allocLock_);
             if (ownerResolver_.load(std::memory_order_relaxed) == ownerResolver) {
                 for (auto& d : detachedSlabs_) {
-                    if (!d.resource) {
-                        continue;
-                    }
+                    if (!d.resource) continue;
                     if (std::find(evictedRaw.begin(), evictedRaw.end(), d.resource.Get()) != evictedRaw.end()) {
                         d.evictedFromMirror = true;
-                        d.cyclesSinceEvict = 0u;
+                        d.lastEvictTickMs = nowTickMs;
+                        ++d.evictCount;
                     }
                 }
                 ReclaimExclusivelyOwnedDetachedLocked(toRelease, /*allowRecycle=*/true);

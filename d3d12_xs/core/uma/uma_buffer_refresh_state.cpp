@@ -1362,7 +1362,8 @@ bool BufferState::IsNonStreamRoBlockStillClean(
     UINT32 pagePfnSlot,
     UINT64 pageRoEpoch,
     const pc_compat::ScarlettReadOnlyPageGuard& roGuard,
-    bool* outIsXmemMapped) const noexcept
+    bool* outIsXmemMapped,
+    UINT64 hoistedXmemMapGen) const noexcept
 {
     if (outIsXmemMapped) {
         *outIsXmemMapped = false;
@@ -1374,6 +1375,11 @@ bool BufferState::IsNonStreamRoBlockStillClean(
                 *outIsXmemMapped = true;
             }
             uint64_t obsGen = blk->observedGlobalMapGen.load(std::memory_order_acquire);
+            if (hoistedXmemMapGen != 0ull && obsGen == hoistedXmemMapGen) {
+                return roGuard.IsPageStillClean(blk->primaryPage, blk->pfnSlot, pageRoEpoch) &&
+                    (blk->peerPage == 0ull ||
+                     roGuard.IsPageStillClean(blk->peerPage, blk->pfnSlot, pageRoEpoch));
+            }
             const bool clean = (blk->aliasCount != 0u && blk->aliasSetHash != 0ull)
                 ? roGuard.IsXmemMappedPageStillClean(
                       blk->primaryPage, blk->pfnSlot, pageRoEpoch,

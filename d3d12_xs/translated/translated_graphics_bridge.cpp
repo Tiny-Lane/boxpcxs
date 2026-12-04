@@ -3158,7 +3158,12 @@ try
                 templateStore;
             auto legacyRemaining = std::make_shared<std::atomic<size_t>>(legacyTotal);
             auto migrationAborted = std::make_shared<std::atomic<bool>>(false);
+            constexpr uint64_t kMaxPrewarmInFlight = 256u;
             for (const auto& entry : entries) {
+                while (!stop.stop_requested() &&
+                       g_gfxPrewarmOutstanding.load(std::memory_order_relaxed) >= kMaxPrewarmInFlight) {
+                    Sleep(2u);
+                }
                 if (stop.stop_requested()) {
                     migrationAborted->store(true, std::memory_order_release);
                     break;

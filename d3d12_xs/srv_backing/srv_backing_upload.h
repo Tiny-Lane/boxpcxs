@@ -642,9 +642,9 @@ void FlushUmaBufferSlabPoolDetachedForOwner(const void* ownerResolver) noexcept;
 class UmaUploadRecyclePool final {
 public:
     static constexpr UINT64 kMinRecycleBytes = 64ull * 1024ull;
-    static constexpr UINT64 kMaxRecycleBytes = 8ull * 1024ull * 1024ull;
-    static constexpr UINT64 kMaxPooledBytes = 8ull * 1024ull * 1024ull;
-    static constexpr size_t kMaxPooledCount = 8u;
+    static constexpr UINT64 kMaxRecycleBytes = 4ull * 1024ull * 1024ull;
+    static constexpr UINT64 kMaxPooledBytes = 4ull * 1024ull * 1024ull;
+    static constexpr size_t kMaxPooledCount = 4u;
 
     static UmaUploadRecyclePool& Instance() noexcept
     {

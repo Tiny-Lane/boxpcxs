@@ -749,6 +749,7 @@ bool TryReclaimVramOnOom(ScarlettDevice* self) noexcept
     }
     const UINT64 liveTex = self->srvBacking->LiveUmaTextureBytes();
     self->srvBacking->TrimUmaTexturesTo(liveTex / 2ull);
+    self->srvBacking->TrimUmaBuffersTo(16ull * 1024ull * 1024ull);
     self->srvBacking->DrainRetiredResources();
     return true;
 }

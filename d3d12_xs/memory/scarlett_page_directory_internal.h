@@ -862,6 +862,35 @@ struct ScarlettTranslatedPageDirectory::Impl {
     std::atomic<uint32_t> completedBvhOutputs{0u};
     std::array<FastHeapCacheEntry, kFastHeapCacheSlots> fastHeapCache{};
 
+    // Directory-wide current-frame prepared window cache shared across command lists
+    // under a reader-writer SRWLOCK (never acquires Impl::mutex on the fast path).
+    // Holds weak page leases only so SweepArenaPages eviction (use_count() == 1) is
+    // never blocked; gated by (frame, dirRev, mapGen, poolGen) + FaultLogRing/WW epoch.
+    struct FramePreparedWindowEntry {
+        uint64_t endPage = 0ull;
+        uint64_t roFaultLogSeq = 0ull;
+        uint64_t canonFirst64k = 0ull;
+        uint64_t canonLast64k = 0ull;
+        uint64_t altFirst64k = 0ull;
+        uint64_t altLast64k = 0ull;
+        uint64_t wwStripeEpochSum = 0ull;
+        uint32_t wwStripeMask = 0u;
+        bool writableOpened = false;
+        bool firstMapped = true;
+        bool hasRefusedHole = false;
+        bool hasRoGuardedPages = false;
+        bool hasNonRoArenaPages = false;
+        std::vector<std::pair<uint64_t, std::weak_ptr<const void>>> arenaPageLeases;
+    };
+    static constexpr size_t kMaxFramePreparedWindows = 4096u;
+    mutable SRWLOCK framePreparedLock = SRWLOCK_INIT;
+    uint64_t framePreparedFrame = UINT64_MAX;
+    uint64_t framePreparedDirRev = UINT64_MAX;
+    uint64_t framePreparedMapGen = UINT64_MAX;
+    uint64_t framePreparedPoolGen = UINT64_MAX;
+    std::map<uint64_t, FramePreparedWindowEntry> framePreparedWindows;
+    std::unordered_set<uint64_t> framePreparedNativeAddresses;
+
     // --- Residency & Copy Tables ---
     std::vector<CopyEntry> copies;
     std::unordered_map<const ID3D12Resource*, uint32_t> copyIndexByNative;

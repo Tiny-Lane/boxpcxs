@@ -73,8 +73,10 @@ struct VertexUploadSlice {
 
 struct VertexBufferStagingPool {
     static constexpr UINT64 kMaxStagedVertexBytes = 64ull * 1024ull * 1024ull;
-    static constexpr size_t kMaxRecycledChunks = 2u;
+    static constexpr size_t kMaxRecycledChunks = 1u;
     static constexpr UINT64 kMaxRecycledChunkBytes = 2ull * 1024ull * 1024ull;
+    static constexpr uint32_t kMaxUnusedResetsBeforeTrim = 2u;
+    static constexpr UINT64 kImmediateIdleTrimStagingBytes = 64ull * 1024ull * 1024ull;
 
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> uploads;
     std::vector<StagedVertexRegion> regions;
@@ -86,6 +88,7 @@ struct VertexBufferStagingPool {
     UINT64 totalChunkReuses = 0;
     UINT64 totalSubrangeHits = 0;
     UINT64 totalCloseRefreshes = 0;
+    uint32_t unusedResetStreak = 0u;
     // Generated vertex-ID quad indices share the recording's upload ownership.
     D3D12_INDEX_BUFFER_VIEW quadListIndexView{};
 
@@ -138,7 +141,44 @@ struct VertexBufferStagingPool {
             ReleaseChunk(recycledChunks.front());
             recycledChunks.erase(recycledChunks.begin());
         }
+        if (recycledChunks.empty()) {
+            unusedResetStreak = 0u;
+        }
         return freedBytes;
+    }
+
+    // Swaps idle recycled chunks out under a short lock so callers can unmap
+    // and release COM references outside the lock via ReleaseDetachedChunks().
+    void DetachRecycledChunks(std::vector<MappedVertexUploadChunk>& out) noexcept
+    {
+        out.swap(recycledChunks);
+        unusedResetStreak = 0u;
+    }
+
+    static void ReleaseDetachedChunks(std::vector<MappedVertexUploadChunk>& chunks) noexcept
+    {
+        for (auto& chunk : chunks) {
+            ReleaseChunk(chunk);
+        }
+        chunks.clear();
+    }
+
+    void NoteUnusedReset(bool allowKeepWarm = true) noexcept
+    {
+        if (recycledChunks.empty()) {
+            unusedResetStreak = 0u;
+            return;
+        }
+        ++unusedResetStreak;
+        if (!allowKeepWarm || unusedResetStreak >= kMaxUnusedResetsBeforeTrim) {
+            static_cast<void>(TrimRecycledChunks(0u));
+            return;
+        }
+        if (auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
+            if (budget->SnapshotStats().liveStagingL0Bytes >= kImmediateIdleTrimStagingBytes) {
+                static_cast<void>(TrimRecycledChunks(0u));
+            }
+        }
     }
 
     void ClearPendingIaState() noexcept
@@ -241,6 +281,7 @@ struct VertexBufferStagingPool {
     void Reset(bool recycleActive = true) noexcept
     {
         ClearTransientRefs();
+        const bool stagedAnyChunk = !activeMappedChunks.empty();
         for (auto& chunk : activeMappedChunks) {
             // Submission keeps the resource alive, but not its contents immutable
             // if we put the same mapped memory back into the recording pool.
@@ -260,6 +301,11 @@ struct VertexBufferStagingPool {
             }
         }
         activeMappedChunks.clear();
+        if (stagedAnyChunk) {
+            unusedResetStreak = 0u;
+        } else {
+            NoteUnusedReset(recycleActive);
+        }
         uploadCursor = 0;
         uploadCapacity = 0;
         quadListIndexView = {};

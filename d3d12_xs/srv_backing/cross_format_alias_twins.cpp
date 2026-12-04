@@ -1,4 +1,5 @@
 #include "srv_backing_formats.h"
+#include "../memory/scarlett_resource_pool_core.h"
 #include "../scarlett_gpu_written_tracker.h"
 #include "../scarlett_vram_budget.h"
 #include "../view_reconcile/packed_hdr.h"
@@ -237,50 +238,21 @@ CrossFormatAliasTwinRegistry& CrossFormatAliasTwinRegistry::Instance() noexcept
 
 // The native twin retains this tag for as long as descriptor records and GPU
 // work keep the resource alive. The tag never AddRefs its owning twin.
-class CrossFormatAliasTwinRegistry::TwinLifetimeTag final : public IUnknown {
+class CrossFormatAliasTwinRegistry::TwinLifetimeTag final
+    : public pc_compat::pool_core::RefCountedIUnknownBase<TwinLifetimeTag> {
 public:
     TwinLifetimeTag(CrossFormatAliasTwinRegistry& registry, ID3D12Resource* twin) noexcept
         : registry_(registry), twin_(twin) {}
 
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
-    {
-        if (!out) {
-            return E_POINTER;
-        }
-        *out = nullptr;
-        if (!IsEqualIID(iid, __uuidof(IUnknown))) {
-            return E_NOINTERFACE;
-        }
-        *out = static_cast<IUnknown*>(this);
-        AddRef();
-        return S_OK;
-    }
-
-    ULONG STDMETHODCALLTYPE AddRef() noexcept override
-    {
-        return refs_.fetch_add(1u, std::memory_order_relaxed) + 1u;
-    }
-
-    ULONG STDMETHODCALLTYPE Release() noexcept override
-    {
-        const ULONG remaining = refs_.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
-        if (remaining == 0u) {
-            delete this;
-        }
-        return remaining;
-    }
-
     TwinEntry entry;
 
 private:
+    friend class pc_compat::pool_core::RefCountedIUnknownBase<TwinLifetimeTag>;
     ~TwinLifetimeTag() noexcept
     {
-        if (entry.identity != 0ull) {
-            registry_.OnTwinDestroyed(twin_, entry);
-        }
+        if (entry.identity != 0ull) registry_.OnTwinDestroyed(twin_, entry);
     }
 
-    std::atomic<ULONG> refs_{1u};
     CrossFormatAliasTwinRegistry& registry_;
     ID3D12Resource* const twin_;
 };
@@ -411,30 +383,26 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
         return false;
     }
 
-    D3D12_RESOURCE_DESC twinDesc = srcDesc;
-    twinDesc.Alignment = 0ull;
-    twinDesc.Format = desiredFmt;
-    twinDesc.SampleDesc = {1u, 0u};
-    twinDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    twinDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    const auto makeCopyDesc = [&](DXGI_FORMAT fmt) noexcept {
+        D3D12_RESOURCE_DESC d = srcDesc;
+        d.Alignment = 0ull;
+        d.Format = fmt;
+        d.SampleDesc = {1u, 0u};
+        d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        return d;
+    };
+    const D3D12_RESOURCE_DESC twinDesc = makeCopyDesc(desiredFmt);
+    const D3D12_RESOURCE_DESC srcCopyDesc = makeCopyDesc(srcCopyFmt);
 
-    D3D12_RESOURCE_DESC srcCopyDesc = srcDesc;
-    srcCopyDesc.Alignment = 0ull;
-    srcCopyDesc.Format = srcCopyFmt;
-    srcCopyDesc.SampleDesc = {1u, 0u};
-    srcCopyDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    srcCopyDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-
-    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> srcFootprints;
-    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> srcFootprints, footprints;
     try {
         srcFootprints.resize(totalSubresources);
         footprints.resize(totalSubresources);
     } catch (...) {
         return false;
     }
-    UINT64 srcTotalBytes = 0ull;
-    UINT64 totalBytes = 0ull;
+    UINT64 srcTotalBytes = 0ull, totalBytes = 0ull;
     device->GetCopyableFootprints(
         &srcCopyDesc, 0u, totalSubresources, 0ull, srcFootprints.data(), nullptr, nullptr, &srcTotalBytes);
     device->GetCopyableFootprints(
@@ -446,33 +414,25 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
     for (UINT sub = 0u; sub < totalSubresources; ++sub) {
         const auto& a = srcFootprints[sub];
         const auto& b = footprints[sub];
-        if (a.Offset != b.Offset ||
-            a.Footprint.Format != srcCopyFmt || b.Footprint.Format != desiredFmt ||
-            a.Footprint.Width != b.Footprint.Width ||
-            a.Footprint.Height != b.Footprint.Height ||
-            a.Footprint.Depth != b.Footprint.Depth ||
-            a.Footprint.RowPitch != b.Footprint.RowPitch) {
+        if (a.Offset != b.Offset || a.Footprint.Format != srcCopyFmt || b.Footprint.Format != desiredFmt ||
+            a.Footprint.Width != b.Footprint.Width || a.Footprint.Height != b.Footprint.Height ||
+            a.Footprint.Depth != b.Footprint.Depth || a.Footprint.RowPitch != b.Footprint.RowPitch) {
             return false;
         }
     }
     const D3D12_HEAP_PROPERTIES defaultHeap{
-        D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
     Microsoft::WRL::ComPtr<ID3D12Resource> createdTwin;
     if (FAILED(device->CreateCommittedResource(
-            &defaultHeap, D3D12_HEAP_FLAG_NONE, &twinDesc,
-            D3D12_RESOURCE_STATE_COMMON, nullptr,
-            IID_PPV_ARGS(createdTwin.GetAddressOf()))) ||
-        !createdTwin) {
+            &defaultHeap, D3D12_HEAP_FLAG_NONE, &twinDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            IID_PPV_ARGS(createdTwin.GetAddressOf()))) || !createdTwin) {
         return false;
     }
 
     constexpr GUID lifetimeTagGuid{0x6b340575, 0x8d33, 0x4e91, {0x83, 0x58, 0x58, 0x0c, 0x7a, 0x22, 0xaf, 0x91}};
     Microsoft::WRL::ComPtr<TwinLifetimeTag> lifetime;
     lifetime.Attach(new (std::nothrow) TwinLifetimeTag(*this, createdTwin.Get()));
-    if (!lifetime || FAILED(createdTwin->SetPrivateDataInterface(lifetimeTagGuid, lifetime.Get()))) {
-        return false;
-    }
+    if (!lifetime || FAILED(createdTwin->SetPrivateDataInterface(lifetimeTagGuid, lifetime.Get()))) return false;
     auto& entry = lifetime->entry;
     entry.device = device;
     entry.sourceNative = srcNative;
@@ -483,15 +443,13 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
         srcDesc.Format, entry.twinDesc.Format);
     entry.sourceFootprints = std::move(srcFootprints);
     entry.twinFootprints = std::move(footprints);
-    const D3D12_RESOURCE_ALLOCATION_INFO twinAllocInfo =
-        device->GetResourceAllocationInfo(0u, 1u, &entry.twinDesc);
-    const UINT64 twinL1Bytes = (twinAllocInfo.SizeInBytes != 0ull && twinAllocInfo.SizeInBytes != UINT64_MAX) ? twinAllocInfo.SizeInBytes : totalBytes;
+    const D3D12_RESOURCE_ALLOCATION_INFO twinAllocInfo = device->GetResourceAllocationInfo(0u, 1u, &entry.twinDesc);
+    const UINT64 twinL1Bytes = (twinAllocInfo.SizeInBytes != 0ull && twinAllocInfo.SizeInBytes != UINT64_MAX)
+        ? twinAllocInfo.SizeInBytes : totalBytes;
 
     SrwExclusiveGuard guard(lock_);
     if (const auto* cached = FindCachedTwinLocked(device, srcNative, desiredFmt)) {
-        if (!CopyDescsMatch(cached->entry->srcDesc, srcDesc)) {
-            return false;
-        }
+        if (!CopyDescsMatch(cached->entry->srcDesc, srcDesc)) return false;
         outTwin = cached->resource;
         outTwinDesc = cached->entry->twinDesc;
         return true;
@@ -499,9 +457,7 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
     ID3D12Resource* const twinResource = createdTwin.Get();
     auto& tracker = GpuWrittenResourceTracker::Instance();
     const bool firstTwin = sourceToTwins_.find(srcNative) == sourceToTwins_.end();
-    if (firstTwin && !tracker.RegisterAliasSource(srcNative)) {
-        return false;
-    }
+    if (firstTwin && !tracker.RegisterAliasSource(srcNative)) return false;
     try {
         auto& group = sourceToTwins_[srcNative];
         twinToEntry_.emplace(twinResource, &entry);
@@ -509,19 +465,12 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
         group.cached.push_back(CachedTwin{&entry, createdTwin});
     } catch (...) {
         twinToEntry_.erase(twinResource);
-        const auto sourceIt = sourceToTwins_.find(srcNative);
-        if (sourceIt != sourceToTwins_.end()) {
+        if (const auto sourceIt = sourceToTwins_.find(srcNative); sourceIt != sourceToTwins_.end()) {
             auto& live = sourceIt->second.live;
-            if (!live.empty() && live.back() == &entry) {
-                live.pop_back();
-            }
-            if (live.empty()) {
-                sourceToTwins_.erase(sourceIt);
-            }
+            if (!live.empty() && live.back() == &entry) live.pop_back();
+            if (live.empty()) sourceToTwins_.erase(sourceIt);
         }
-        if (firstTwin) {
-            tracker.UnregisterAliasSource(srcNative);
-        }
+        if (firstTwin) tracker.UnregisterAliasSource(srcNative);
         return false;
     }
     entry.cacheOwned = true;
@@ -534,10 +483,8 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
     entry.identity = creationEpoch_.fetch_add(1ull, std::memory_order_release) + 1ull;
     aliasTwinCreated_.fetch_add(1ull, std::memory_order_relaxed);
 
-    const UINT32 sf = static_cast<UINT32>(srcCopyFmt);
-    const UINT32 df = static_cast<UINT32>(desiredFmt);
-    const UINT32 sw = static_cast<UINT32>((std::min)(srcDesc.Width, UINT64{UINT32_MAX}));
-    const UINT32 sh = srcDesc.Height;
+    const UINT32 sf = static_cast<UINT32>(srcCopyFmt), df = static_cast<UINT32>(desiredFmt);
+    const UINT32 sw = static_cast<UINT32>((std::min)(srcDesc.Width, UINT64{UINT32_MAX})), sh = srcDesc.Height;
     bool recordedPair = false;
     for (UINT32 pi = 0u; pi < pairSampleCount_; ++pi) {
         auto& pair = pairSamples_[pi];

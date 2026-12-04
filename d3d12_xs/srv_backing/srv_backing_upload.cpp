@@ -474,6 +474,31 @@ void ScarlettSrvBackingResolver::RetireResourceLocked(
             retiredTextureBytes_ += bytes;
         } else {
             retiredBufferBytes_ += bytes;
+            // Proactively shed exclusively-owned dead UPLOAD buffers so retired staging
+            // does not linger up to kRetiredRingMaxBytes when no texture drain is pending.
+            constexpr UINT64 kRetiredBufReclaimThreshold = 8ull * 1024ull * 1024ull;
+            if (retiredBufferBytes_ > kRetiredBufReclaimThreshold) {
+                for (auto it = retiredResources_.begin(); it != retiredResources_.end(); ) {
+                    if (!it->isTexture &&
+                        (!it->resource || pc_compat::pool_core::IsComExclusivelyOwned(it->resource.Get()))) {
+                        const UINT64 b = it->bytes;
+                        retiredBytes_ = (retiredBytes_ >= b) ? (retiredBytes_ - b) : 0ull;
+                        retiredBufferBytes_ = (retiredBufferBytes_ >= b) ? (retiredBufferBytes_ - b) : 0ull;
+                        if (droppedBufBytesOut) {
+                            *droppedBufBytesOut += b;
+                        }
+                        if (droppedOut && it->resource) {
+                            try {
+                                droppedOut->push_back(std::move(it->resource));
+                            } catch (...) {
+                            }
+                        }
+                        it = retiredResources_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
         }
         while (retiredResources_.size() > kRetiredRingMaxCount ||
                (retiredResources_.size() > 1u && retiredBytes_ > kRetiredRingMaxBytes)) {
@@ -874,11 +899,11 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
             buffer = it->second.resource;
             unusedCreated = std::move(created);
         } else {
-            // Keep UMA upload buffer retention bounded (64 MiB default, tightening to
-            // 32 MiB once total staging reaches 96 MiB) so cached upload buffers shed promptly.
-            constexpr UINT64 kSoftUmaBufferCapBytes = 64ull * 1024ull * 1024ull;
-            constexpr UINT64 kTightUmaBufferCapBytes = 32ull * 1024ull * 1024ull;
-            constexpr UINT64 kStagingSoftTightenBytes = 96ull * 1024ull * 1024ull;
+            // Keep UMA upload buffer retention bounded (32 MiB default, tightening to
+            // 16 MiB once total staging reaches 64 MiB) so cached upload buffers shed promptly.
+            constexpr UINT64 kSoftUmaBufferCapBytes = 32ull * 1024ull * 1024ull;
+            constexpr UINT64 kTightUmaBufferCapBytes = 16ull * 1024ull * 1024ull;
+            constexpr UINT64 kStagingSoftTightenBytes = 64ull * 1024ull * 1024ull;
             const bool stagingUnderPressure =
                 budget && (budget->StagingBytes() >= kStagingSoftTightenBytes);
             const UINT64 effectiveBufCap = stagingUnderPressure
@@ -949,6 +974,9 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateFallbackBuffer(
     if (FAILED(hr) || !created) {
         return FAILED(hr) ? hr : E_FAIL;
     }
+    pc_compat::pool_core::AttachVramBudgetTag(
+        created.Get(), (std::max)(kFallbackBufferBytes, 64ull * 1024ull),
+        pc_compat::pool_core::PoolBudgetKind::Staging);
     void* mapped = nullptr;
     const D3D12_RANGE noRead{0, 0};
     if (SUCCEEDED(created->Map(0, &noRead, &mapped)) && mapped) {

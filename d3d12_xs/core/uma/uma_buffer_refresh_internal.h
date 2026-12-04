@@ -517,7 +517,8 @@ struct BufferState {
         UINT32 pagePfnSlot,
         UINT64 pageRoEpoch,
         const pc_compat::ScarlettReadOnlyPageGuard& roGuard,
-        bool* outIsXmemMapped = nullptr) const noexcept;
+        bool* outIsXmemMapped = nullptr,
+        UINT64 hoistedXmemMapGen = 0ull) const noexcept;
     [[nodiscard]] bool NoteRoBlockArmed(
         size_t pageIdx, UINT64 primaryPage, UINT32 pfnSlot, UINT64 roEpoch,
         UINT64 peerPage = 0ull, UINT64 physicalId = 0ull,

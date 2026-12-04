@@ -235,190 +235,138 @@ inline constexpr ScarlettInPlaceHeapFailureReason ClassifyOpenHeapFailure(HRESUL
     return ScarlettInPlaceHeapFailureReason::OpenHeapFailed;
 }
 
-inline HRESULT OpenExistingHeapByAddress1(
+template <typename DevT>
+inline HRESULT ResolveDeviceInterface(
+    ID3D12Device* device, DevT* known, Microsoft::WRL::ComPtr<DevT>& local, DevT*& out) noexcept
+{
+    if (known) {
+        out = known;
+        return S_OK;
+    }
+    const HRESULT hr = device->QueryInterface(IID_PPV_ARGS(local.GetAddressOf()));
+    if (FAILED(hr) || !local) {
+        out = nullptr;
+        return FAILED(hr) ? hr : E_NOINTERFACE;
+    }
+    out = local.Get();
+    return S_OK;
+}
+
+template <typename DevT, typename OpenFn>
+inline HRESULT OpenExistingHeapViaDevice(
     ID3D12Device* device,
-    const void* address,
-    SIZE_T bytes,
+    DevT* knownDevice,
     Microsoft::WRL::ComPtr<ID3D12Heap>& outHeap,
-    ID3D12Device13* knownDevice13 = nullptr) noexcept
+    OpenFn&& openFn) noexcept
 {
     outHeap.Reset();
-    if (!device || !address || bytes == 0u) {
-        return E_INVALIDARG;
-    }
-    Microsoft::WRL::ComPtr<ID3D12Device13> localDevice13;
-    ID3D12Device13* dev13 = knownDevice13;
-    if (!dev13) {
-        const HRESULT qiHr = device->QueryInterface(IID_PPV_ARGS(localDevice13.GetAddressOf()));
-        if (FAILED(qiHr) || !localDevice13) {
-            return FAILED(qiHr) ? qiHr : E_NOINTERFACE;
-        }
-        dev13 = localDevice13.Get();
-    }
-    const HRESULT hr = dev13->OpenExistingHeapFromAddress1(
-        address, bytes, IID_PPV_ARGS(outHeap.GetAddressOf()));
+    Microsoft::WRL::ComPtr<DevT> localDev;
+    DevT* dev = nullptr;
+    const HRESULT qiHr = ResolveDeviceInterface(device, knownDevice, localDev, dev);
+    if (FAILED(qiHr)) return qiHr;
+    const HRESULT hr = openFn(dev, outHeap.GetAddressOf());
     if (FAILED(hr) || !outHeap) {
         outHeap.Reset();
         return FAILED(hr) ? hr : DXGI_ERROR_UNSUPPORTED;
     }
     return S_OK;
+}
+
+inline HRESULT OpenExistingHeapByAddress1(
+    ID3D12Device* device, const void* address, SIZE_T bytes,
+    Microsoft::WRL::ComPtr<ID3D12Heap>& outHeap, ID3D12Device13* knownDevice13 = nullptr) noexcept
+{
+    if (!device || !address || bytes == 0u) {
+        outHeap.Reset();
+        return E_INVALIDARG;
+    }
+    return OpenExistingHeapViaDevice(device, knownDevice13, outHeap,
+        [&](ID3D12Device13* dev, ID3D12Heap** out) noexcept {
+            return dev->OpenExistingHeapFromAddress1(address, bytes, IID_PPV_ARGS(out));
+        });
 }
 
 inline HRESULT OpenExistingHeapByAddress(
-    ID3D12Device* device,
-    const void* address,
-    Microsoft::WRL::ComPtr<ID3D12Heap>& outHeap,
-    ID3D12Device3* knownDevice3 = nullptr) noexcept
+    ID3D12Device* device, const void* address,
+    Microsoft::WRL::ComPtr<ID3D12Heap>& outHeap, ID3D12Device3* knownDevice3 = nullptr) noexcept
 {
-    outHeap.Reset();
     if (!device || !address) {
+        outHeap.Reset();
         return E_INVALIDARG;
     }
-    Microsoft::WRL::ComPtr<ID3D12Device3> localDevice3;
-    ID3D12Device3* dev3 = knownDevice3;
-    if (!dev3) {
-        const HRESULT qiHr = device->QueryInterface(IID_PPV_ARGS(localDevice3.GetAddressOf()));
-        if (FAILED(qiHr) || !localDevice3) {
-            return FAILED(qiHr) ? qiHr : E_NOINTERFACE;
-        }
-        dev3 = localDevice3.Get();
-    }
-    const HRESULT hr = dev3->OpenExistingHeapFromAddress(
-        address, IID_PPV_ARGS(outHeap.GetAddressOf()));
-    if (FAILED(hr) || !outHeap) {
-        outHeap.Reset();
-        return FAILED(hr) ? hr : DXGI_ERROR_UNSUPPORTED;
-    }
-    return S_OK;
+    return OpenExistingHeapViaDevice(device, knownDevice3, outHeap,
+        [&](ID3D12Device3* dev, ID3D12Heap** out) noexcept {
+            return dev->OpenExistingHeapFromAddress(address, IID_PPV_ARGS(out));
+        });
 }
 
 inline HRESULT OpenExistingHeapByFileMapping(
-    ID3D12Device* device,
-    HANDLE fileMappingHandle,
-    Microsoft::WRL::ComPtr<ID3D12Heap>& outHeap,
-    ID3D12Device3* knownDevice3 = nullptr) noexcept
+    ID3D12Device* device, HANDLE fileMappingHandle,
+    Microsoft::WRL::ComPtr<ID3D12Heap>& outHeap, ID3D12Device3* knownDevice3 = nullptr) noexcept
 {
-    outHeap.Reset();
     if (!device || !fileMappingHandle || fileMappingHandle == INVALID_HANDLE_VALUE) {
+        outHeap.Reset();
         return E_INVALIDARG;
     }
-    Microsoft::WRL::ComPtr<ID3D12Device3> localDevice3;
-    ID3D12Device3* dev3 = knownDevice3;
-    if (!dev3) {
-        const HRESULT qiHr = device->QueryInterface(IID_PPV_ARGS(localDevice3.GetAddressOf()));
-        if (FAILED(qiHr) || !localDevice3) {
-            return FAILED(qiHr) ? qiHr : E_NOINTERFACE;
-        }
-        dev3 = localDevice3.Get();
-    }
-    const HRESULT hr = dev3->OpenExistingHeapFromFileMapping(
-        fileMappingHandle, IID_PPV_ARGS(outHeap.GetAddressOf()));
-    if (FAILED(hr) || !outHeap) {
-        outHeap.Reset();
-        return FAILED(hr) ? hr : DXGI_ERROR_UNSUPPORTED;
-    }
-    return S_OK;
+    return OpenExistingHeapViaDevice(device, knownDevice3, outHeap,
+        [&](ID3D12Device3* dev, ID3D12Heap** out) noexcept {
+            return dev->OpenExistingHeapFromFileMapping(fileMappingHandle, IID_PPV_ARGS(out));
+        });
 }
 
 inline HRESULT TryCreatePlacedBufferOnExistingHeap(
-    ID3D12Device* device,
-    ID3D12Heap* heap,
-    UINT64 widthBytes,
-    bool allowUav,
-    bool requireUav,
-    Microsoft::WRL::ComPtr<ID3D12Resource>& outBuffer,
-    bool& outHasUav,
-    HRESULT* outUavHr = nullptr,
-    HRESULT* outBufferHr = nullptr) noexcept
+    ID3D12Device* device, ID3D12Heap* heap, UINT64 widthBytes,
+    bool allowUav, bool requireUav, Microsoft::WRL::ComPtr<ID3D12Resource>& outBuffer,
+    bool& outHasUav, HRESULT* outUavHr = nullptr, HRESULT* outBufferHr = nullptr) noexcept
 {
     outBuffer.Reset();
     outHasUav = false;
-    if (outUavHr) {
-        *outUavHr = E_NOTIMPL;
-    }
-    if (outBufferHr) {
-        *outBufferHr = E_NOTIMPL;
-    }
-    if (!device || !heap || widthBytes == 0ull) {
-        if (outBufferHr) {
-            *outBufferHr = E_INVALIDARG;
-        }
-        return E_INVALIDARG;
-    }
+    if (outUavHr) *outUavHr = E_NOTIMPL;
+    if (outBufferHr) *outBufferHr = E_NOTIMPL;
+    const auto failBuf = [&](HRESULT hr) noexcept {
+        if (outBufferHr) *outBufferHr = hr;
+        return hr;
+    };
+    if (!device || !heap || widthBytes == 0ull) return failBuf(E_INVALIDARG);
     const D3D12_HEAP_DESC heapDesc = heap->GetDesc();
-    if (heapDesc.SizeInBytes < widthBytes) {
-        if (outBufferHr) {
-            *outBufferHr = E_INVALIDARG;
-        }
-        return E_INVALIDARG;
-    }
-    if ((heapDesc.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS) != 0) {
-        if (outBufferHr) {
-            *outBufferHr = DXGI_ERROR_UNSUPPORTED;
-        }
-        return DXGI_ERROR_UNSUPPORTED;
-    }
+    if (heapDesc.SizeInBytes < widthBytes) return failBuf(E_INVALIDARG);
+    if ((heapDesc.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS) != 0) return failBuf(DXGI_ERROR_UNSUPPORTED);
 
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Alignment = 0ull;
-    desc.Width = widthBytes;
-    desc.Height = 1u;
-    desc.DepthOrArraySize = 1u;
-    desc.MipLevels = 1u;
-    desc.Format = DXGI_FORMAT_UNKNOWN;
-    desc.SampleDesc.Count = 1u;
-    desc.SampleDesc.Quality = 0u;
-    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-    if ((heapDesc.Flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER) != 0) {
-        desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
-            static_cast<UINT>(desc.Flags) | static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER));
-    }
+    D3D12_RESOURCE_DESC desc{
+        D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, widthBytes, 1u, 1u, 1u,
+        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        (heapDesc.Flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER) != 0
+            ? D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER
+            : D3D12_RESOURCE_FLAG_NONE};
+
+    const auto tryPlaced = [&](const D3D12_RESOURCE_DESC& d, Microsoft::WRL::ComPtr<ID3D12Resource>& res) noexcept {
+        const HRESULT hr = device->CreatePlacedResource(
+            heap, 0ull, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(res.GetAddressOf()));
+        if (FAILED(hr)) return hr;
+        if (!res) return E_FAIL;
+        return (res->GetGPUVirtualAddress() != 0ull) ? S_OK : DXGI_ERROR_UNSUPPORTED;
+    };
 
     if (allowUav || requireUav) {
         D3D12_RESOURCE_DESC uavDesc = desc;
         uavDesc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
             static_cast<UINT>(uavDesc.Flags) | static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
         Microsoft::WRL::ComPtr<ID3D12Resource> uavBuf;
-        const HRESULT hrUav = device->CreatePlacedResource(
-            heap, 0ull, &uavDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
-            IID_PPV_ARGS(uavBuf.GetAddressOf()));
-        const HRESULT resolvedUavHr = FAILED(hrUav)
-            ? hrUav
-            : ((uavBuf && uavBuf->GetGPUVirtualAddress() != 0ull) ? S_OK : DXGI_ERROR_UNSUPPORTED);
-        if (outUavHr) {
-            *outUavHr = resolvedUavHr;
-        }
+        const HRESULT resolvedUavHr = tryPlaced(uavDesc, uavBuf);
+        if (outUavHr) *outUavHr = resolvedUavHr;
         if (SUCCEEDED(resolvedUavHr)) {
-            if (outBufferHr) {
-                *outBufferHr = S_OK;
-            }
+            if (outBufferHr) *outBufferHr = S_OK;
             outBuffer.Swap(uavBuf);
             outHasUav = true;
             return S_OK;
         }
-        if (requireUav) {
-            if (outBufferHr) {
-                *outBufferHr = resolvedUavHr;
-            }
-            return resolvedUavHr;
-        }
+        if (requireUav) return failBuf(resolvedUavHr);
     }
 
     Microsoft::WRL::ComPtr<ID3D12Resource> buf;
-    const HRESULT hr = device->CreatePlacedResource(
-        heap, 0ull, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
-        IID_PPV_ARGS(buf.GetAddressOf()));
-    const HRESULT resolvedBufHr = FAILED(hr)
-        ? hr
-        : (!buf ? E_FAIL : ((buf->GetGPUVirtualAddress() == 0ull) ? DXGI_ERROR_UNSUPPORTED : S_OK));
-    if (outBufferHr) {
-        *outBufferHr = resolvedBufHr;
-    }
-    if (FAILED(resolvedBufHr)) {
-        return resolvedBufHr;
-    }
+    const HRESULT resolvedBufHr = tryPlaced(desc, buf);
+    if (outBufferHr) *outBufferHr = resolvedBufHr;
+    if (FAILED(resolvedBufHr)) return resolvedBufHr;
     outBuffer.Swap(buf);
     outHasUav = false;
     return S_OK;
@@ -538,21 +486,21 @@ inline HRESULT CreatePlacedBufferWithDiagnostics(
 }
 
 inline HRESULT ValidateCommittedCpuSpan(
-    std::uintptr_t spanBegin,
-    SIZE_T spanBytes,
-    bool requireMappedType,
-    bool requireWritableCpuPages,
+    std::uintptr_t spanBegin, SIZE_T spanBytes,
+    bool requireMappedType, bool requireWritableCpuPages,
     ScarlettInPlaceHeapFailureReason uncommittedReason,
-    bool& outSingleFullAllocation,
-    bool& outAnyWriteCombinedPage,
+    bool& outSingleFullAllocation, bool& outAnyWriteCombinedPage,
     ScarlettInPlaceHeapFailureReason& outFailureReason) noexcept
 {
     outSingleFullAllocation = false;
     outAnyWriteCombinedPage = false;
     outFailureReason = ScarlettInPlaceHeapFailureReason::None;
+    const auto fail = [&](ScarlettInPlaceHeapFailureReason reason, HRESULT hr) noexcept {
+        outFailureReason = reason;
+        return hr;
+    };
     if (spanBegin == 0u || spanBytes == 0u || spanBytes > (static_cast<SIZE_T>(-1) - spanBegin)) {
-        outFailureReason = ScarlettInPlaceHeapFailureReason::InvalidArgument;
-        return E_INVALIDARG;
+        return fail(ScarlettInPlaceHeapFailureReason::InvalidArgument, E_INVALIDARG);
     }
     const std::uintptr_t spanEnd = spanBegin + spanBytes;
     bool firstRegion = true;
@@ -561,36 +509,26 @@ inline HRESULT ValidateCommittedCpuSpan(
         MEMORY_BASIC_INFORMATION mbi{};
         if (!VirtualQuery(reinterpret_cast<const void*>(cursor), &mbi, sizeof(mbi)) ||
             mbi.State != MEM_COMMIT ||
-            (requireMappedType ? (mbi.Type != MEM_MAPPED)
-                               : (mbi.Type != MEM_PRIVATE && mbi.Type != MEM_MAPPED))) {
-            outFailureReason = uncommittedReason;
-            return E_INVALIDARG;
+            (requireMappedType ? (mbi.Type != MEM_MAPPED) : (mbi.Type != MEM_PRIVATE && mbi.Type != MEM_MAPPED))) {
+            return fail(uncommittedReason, E_INVALIDARG);
         }
         if (!IsPageReadable(mbi.Protect)) {
-            outFailureReason = ScarlettInPlaceHeapFailureReason::CpuPagesNotReadable;
-            return HRESULT_FROM_WIN32(ERROR_NOACCESS);
+            return fail(ScarlettInPlaceHeapFailureReason::CpuPagesNotReadable, HRESULT_FROM_WIN32(ERROR_NOACCESS));
         }
         if (requireWritableCpuPages && !IsPageWritable(mbi.Protect)) {
-            outFailureReason = ScarlettInPlaceHeapFailureReason::CpuPagesNotWritable;
-            return HRESULT_FROM_WIN32(ERROR_NOACCESS);
+            return fail(ScarlettInPlaceHeapFailureReason::CpuPagesNotWritable, HRESULT_FROM_WIN32(ERROR_NOACCESS));
         }
-        if (IsPageWriteCombinedOrUncached(mbi.Protect)) {
-            outAnyWriteCombinedPage = true;
-        }
+        if (IsPageWriteCombinedOrUncached(mbi.Protect)) outAnyWriteCombinedPage = true;
         const auto regionBegin = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
-        if (mbi.RegionSize == 0u ||
-            mbi.RegionSize > (static_cast<SIZE_T>(-1) - regionBegin) ||
+        if (mbi.RegionSize == 0u || mbi.RegionSize > (static_cast<SIZE_T>(-1) - regionBegin) ||
             regionBegin + mbi.RegionSize <= cursor) {
-            outFailureReason = uncommittedReason;
-            return E_INVALIDARG;
+            return fail(uncommittedReason, E_INVALIDARG);
         }
         if (firstRegion) {
             firstRegion = false;
             firstAllocBase = mbi.AllocationBase;
-            outSingleFullAllocation =
-                (mbi.AllocationBase == reinterpret_cast<void*>(spanBegin)) &&
-                (mbi.BaseAddress == reinterpret_cast<void*>(spanBegin)) &&
-                (mbi.RegionSize == spanBytes);
+            outSingleFullAllocation = (mbi.AllocationBase == reinterpret_cast<void*>(spanBegin)) &&
+                (mbi.BaseAddress == reinterpret_cast<void*>(spanBegin)) && (mbi.RegionSize == spanBytes);
         } else if (mbi.AllocationBase != firstAllocBase) {
             outSingleFullAllocation = false;
         }
@@ -599,23 +537,15 @@ inline HRESULT ValidateCommittedCpuSpan(
     return S_OK;
 }
 
-// Validates that the entire Win32 section behind fileMappingHandle is backed by
-// committed pages (rejecting uncommitted or partially committed SEC_RESERVE
-// sections cleanly before calling OpenExistingHeapFromFileMapping).
 inline HRESULT ValidateCommittedFileMappingSection(
-    HANDLE fileMappingHandle,
-    SIZE_T minSectionBytes,
-    SIZE_T maxSectionBytes,
-    SIZE_T requiredCoveredBytes,
-    bool requireWritable,
-    SIZE_T& outSectionBytes,
-    bool& outAnyWriteCombined,
+    HANDLE fileMappingHandle, SIZE_T minSectionBytes, SIZE_T maxSectionBytes,
+    SIZE_T requiredCoveredBytes, bool requireWritable,
+    SIZE_T& outSectionBytes, bool& outAnyWriteCombined,
     ScarlettInPlaceHeapFailureReason& outFailureReason) noexcept
 {
     outSectionBytes = 0u;
     outAnyWriteCombined = false;
     outFailureReason = ScarlettInPlaceHeapFailureReason::None;
-
     void* fullView = MapViewOfFile(fileMappingHandle, FILE_MAP_READ, 0u, 0u, 0u);
     if (!fullView) {
         const DWORD err = GetLastError();
@@ -630,6 +560,11 @@ inline HRESULT ValidateCommittedFileMappingSection(
         outFailureReason = ScarlettInPlaceHeapFailureReason::CpuPagesNotReadable;
         return HRESULT_FROM_WIN32(err ? err : ERROR_ACCESS_DENIED);
     }
+    const auto failView = [&](ScarlettInPlaceHeapFailureReason reason, HRESULT hr) noexcept {
+        UnmapViewOfFile(fullView);
+        outFailureReason = reason;
+        return hr;
+    };
 
     SIZE_T totalBytes = 0u;
     bool anyWc = false;
@@ -637,42 +572,25 @@ inline HRESULT ValidateCommittedFileMappingSection(
     for (;;) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (!VirtualQuery(reinterpret_cast<const void*>(cursor), &mbi, sizeof(mbi))) {
-            if (totalBytes > 0u) {
-                break;
-            }
-            UnmapViewOfFile(fullView);
-            outFailureReason = ScarlettInPlaceHeapFailureReason::SectionNotCommitted;
-            return E_INVALIDARG;
+            if (totalBytes > 0u) break;
+            return failView(ScarlettInPlaceHeapFailureReason::SectionNotCommitted, E_INVALIDARG);
         }
-        if (mbi.AllocationBase != fullView) {
-            break;
-        }
+        if (mbi.AllocationBase != fullView) break;
         if (mbi.Type != MEM_MAPPED || mbi.State != MEM_COMMIT) {
-            UnmapViewOfFile(fullView);
-            outFailureReason = ScarlettInPlaceHeapFailureReason::SectionNotCommitted;
-            return E_INVALIDARG;
+            return failView(ScarlettInPlaceHeapFailureReason::SectionNotCommitted, E_INVALIDARG);
         }
         if (!IsPageReadable(mbi.Protect)) {
-            UnmapViewOfFile(fullView);
-            outFailureReason = ScarlettInPlaceHeapFailureReason::CpuPagesNotReadable;
-            return HRESULT_FROM_WIN32(ERROR_NOACCESS);
+            return failView(ScarlettInPlaceHeapFailureReason::CpuPagesNotReadable, HRESULT_FROM_WIN32(ERROR_NOACCESS));
         }
-        if (IsPageWriteCombinedOrUncached(mbi.Protect)) {
-            anyWc = true;
-        }
+        if (IsPageWriteCombinedOrUncached(mbi.Protect)) anyWc = true;
         const auto regionBegin = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
-        if (mbi.RegionSize == 0u ||
-            mbi.RegionSize > (static_cast<SIZE_T>(-1) - regionBegin) ||
+        if (mbi.RegionSize == 0u || mbi.RegionSize > (static_cast<SIZE_T>(-1) - regionBegin) ||
             regionBegin + mbi.RegionSize <= cursor) {
-            UnmapViewOfFile(fullView);
-            outFailureReason = ScarlettInPlaceHeapFailureReason::SectionNotCommitted;
-            return E_INVALIDARG;
+            return failView(ScarlettInPlaceHeapFailureReason::SectionNotCommitted, E_INVALIDARG);
         }
         const SIZE_T step = static_cast<SIZE_T>((regionBegin + mbi.RegionSize) - cursor);
         if (step > (static_cast<SIZE_T>(-1) - totalBytes)) {
-            UnmapViewOfFile(fullView);
-            outFailureReason = ScarlettInPlaceHeapFailureReason::SizeOutOfRange;
-            return DXGI_ERROR_UNSUPPORTED;
+            return failView(ScarlettInPlaceHeapFailureReason::SizeOutOfRange, DXGI_ERROR_UNSUPPORTED);
         }
         totalBytes += step;
         cursor = regionBegin + mbi.RegionSize;
@@ -694,7 +612,6 @@ inline HRESULT ValidateCommittedFileMappingSection(
         }
         UnmapViewOfFile(rwView);
     }
-
     outSectionBytes = totalBytes;
     outAnyWriteCombined = anyWc;
     return S_OK;
@@ -934,23 +851,12 @@ inline ScarlettInPlaceHeapMode ReadModeFromEnvironment() noexcept
 {
     wchar_t value[32]{};
     const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_INPLACE_HEAP", value, 32u);
-    if (len == 0u || len >= 32u) {
-        return ScarlettInPlaceHeapMode::Auto;
+    if (len == 0u || len >= 32u) return ScarlettInPlaceHeapMode::Auto;
+    for (const wchar_t* tok : {L"0", L"off", L"false", L"disable", L"disabled"}) {
+        if (EqualsIgnoreCaseAscii(value, tok)) return ScarlettInPlaceHeapMode::Disabled;
     }
-    if (EqualsIgnoreCaseAscii(value, L"0") ||
-        EqualsIgnoreCaseAscii(value, L"off") ||
-        EqualsIgnoreCaseAscii(value, L"false") ||
-        EqualsIgnoreCaseAscii(value, L"disable") ||
-        EqualsIgnoreCaseAscii(value, L"disabled")) {
-        return ScarlettInPlaceHeapMode::Disabled;
-    }
-    if (EqualsIgnoreCaseAscii(value, L"1") ||
-        EqualsIgnoreCaseAscii(value, L"on") ||
-        EqualsIgnoreCaseAscii(value, L"true") ||
-        EqualsIgnoreCaseAscii(value, L"force") ||
-        EqualsIgnoreCaseAscii(value, L"enable") ||
-        EqualsIgnoreCaseAscii(value, L"enabled")) {
-        return ScarlettInPlaceHeapMode::ForceOn;
+    for (const wchar_t* tok : {L"1", L"on", L"true", L"force", L"enable", L"enabled"}) {
+        if (EqualsIgnoreCaseAscii(value, tok)) return ScarlettInPlaceHeapMode::ForceOn;
     }
     return ScarlettInPlaceHeapMode::Auto;
 }
@@ -1081,24 +987,31 @@ inline ScarlettInPlaceHeapCapabilities ProbeScarlettInPlaceHeapCapabilities(
                             device13 != nullptr;
 
     constexpr SIZE_T kProbeBytes = scarlett_inplace_detail::kInPlacePageBytes;
-    void* probePage = VirtualAlloc(nullptr, kProbeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (probePage) {
+    const auto applyProbeCaps = [&](const ScarlettInPlaceHeapPathProbe& p, bool& outOpen, bool& outUav,
+                                    bool& outWc, bool updateWc) noexcept {
+        if (!p.supported) return;
+        outOpen = true;
+        outUav = p.placedBufferUavSupported;
+        if (updateWc) outWc = p.isWriteCombined;
+        caps.supportsPlacedBufferUav = caps.supportsPlacedBufferUav || p.placedBufferUavSupported;
+    };
+    const auto markUnavailable = [](ScarlettInPlaceHeapPathProbe& p, HRESULT hr,
+                                    ScarlettInPlaceHeapFailureReason reason) noexcept {
+        p.openHr = hr;
+        p.failureReason = reason;
+    };
+
+    if (void* probePage = VirtualAlloc(nullptr, kProbeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) {
         if (caps.supportsDevice13) {
             Microsoft::WRL::ComPtr<ID3D12Heap> heap;
             const HRESULT hr = scarlett_inplace_detail::OpenExistingHeapByAddress1(
                 device, probePage, kProbeBytes, heap, device13.Get());
             scarlett_inplace_detail::EvaluateProbedExistingHeap(
                 device, heap, hr, kProbeBytes, caps.address1, caps.lastAddress1Hr);
-            if (caps.address1.supported) {
-                caps.supportsOpenFromAddress1 = true;
-                caps.supportsAddress1PlacedBufferUav = caps.address1.placedBufferUavSupported;
-                caps.addressHeapIsWriteCombined = caps.address1.isWriteCombined;
-                caps.supportsPlacedBufferUav =
-                    caps.supportsPlacedBufferUav || caps.address1.placedBufferUavSupported;
-            }
+            applyProbeCaps(caps.address1, caps.supportsOpenFromAddress1,
+                           caps.supportsAddress1PlacedBufferUav, caps.addressHeapIsWriteCombined, true);
         } else {
-            caps.address1.openHr = E_NOINTERFACE;
-            caps.address1.failureReason = ScarlettInPlaceHeapFailureReason::InterfaceUnavailable;
+            markUnavailable(caps.address1, E_NOINTERFACE, ScarlettInPlaceHeapFailureReason::InterfaceUnavailable);
         }
         if (caps.supportsDevice3) {
             Microsoft::WRL::ComPtr<ID3D12Heap> heap;
@@ -1106,57 +1019,40 @@ inline ScarlettInPlaceHeapCapabilities ProbeScarlettInPlaceHeapCapabilities(
                 device, probePage, heap, device3.Get());
             scarlett_inplace_detail::EvaluateProbedExistingHeap(
                 device, heap, hr, kProbeBytes, caps.address0, caps.lastAddress0Hr);
-            if (caps.address0.supported) {
-                caps.supportsOpenFromAddress = true;
-                caps.supportsAddress0PlacedBufferUav = caps.address0.placedBufferUavSupported;
-                if (!caps.supportsOpenFromAddress1) {
-                    caps.addressHeapIsWriteCombined = caps.address0.isWriteCombined;
-                }
-                caps.supportsPlacedBufferUav =
-                    caps.supportsPlacedBufferUav || caps.address0.placedBufferUavSupported;
-            }
+            applyProbeCaps(caps.address0, caps.supportsOpenFromAddress,
+                           caps.supportsAddress0PlacedBufferUav, caps.addressHeapIsWriteCombined,
+                           !caps.supportsOpenFromAddress1);
         } else {
-            caps.address0.openHr = E_NOINTERFACE;
-            caps.address0.failureReason = ScarlettInPlaceHeapFailureReason::InterfaceUnavailable;
+            markUnavailable(caps.address0, E_NOINTERFACE, ScarlettInPlaceHeapFailureReason::InterfaceUnavailable);
         }
         VirtualFree(probePage, 0, MEM_RELEASE);
     } else {
         const HRESULT allocHr = HRESULT_FROM_WIN32(GetLastError());
-        caps.address1.openHr = caps.supportsDevice13 ? allocHr : E_NOINTERFACE;
-        caps.address1.failureReason = caps.supportsDevice13
-            ? ScarlettInPlaceHeapFailureReason::ProbeAllocationFailed
-            : ScarlettInPlaceHeapFailureReason::InterfaceUnavailable;
-        caps.address0.openHr = caps.supportsDevice3 ? allocHr : E_NOINTERFACE;
-        caps.address0.failureReason = caps.supportsDevice3
-            ? ScarlettInPlaceHeapFailureReason::ProbeAllocationFailed
-            : ScarlettInPlaceHeapFailureReason::InterfaceUnavailable;
+        markUnavailable(caps.address1, caps.supportsDevice13 ? allocHr : E_NOINTERFACE,
+                        caps.supportsDevice13 ? ScarlettInPlaceHeapFailureReason::ProbeAllocationFailed
+                                              : ScarlettInPlaceHeapFailureReason::InterfaceUnavailable);
+        markUnavailable(caps.address0, caps.supportsDevice3 ? allocHr : E_NOINTERFACE,
+                        caps.supportsDevice3 ? ScarlettInPlaceHeapFailureReason::ProbeAllocationFailed
+                                             : ScarlettInPlaceHeapFailureReason::InterfaceUnavailable);
     }
 
     if (caps.supportsDevice3) {
-        HANDLE probeMapping = CreateFileMappingW(
-            INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0u,
-            static_cast<DWORD>(kProbeBytes), nullptr);
-        if (probeMapping) {
+        if (HANDLE probeMapping = CreateFileMappingW(
+                INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0u, static_cast<DWORD>(kProbeBytes), nullptr)) {
             Microsoft::WRL::ComPtr<ID3D12Heap> heap;
             const HRESULT hr = scarlett_inplace_detail::OpenExistingHeapByFileMapping(
                 device, probeMapping, heap, device3.Get());
             scarlett_inplace_detail::EvaluateProbedExistingHeap(
                 device, heap, hr, kProbeBytes, caps.fileMapping, caps.lastFileMappingHr);
-            if (caps.fileMapping.supported) {
-                caps.supportsOpenFromFileMapping = true;
-                caps.supportsFileMappingPlacedBufferUav = caps.fileMapping.placedBufferUavSupported;
-                caps.fileMappingHeapIsWriteCombined = caps.fileMapping.isWriteCombined;
-                caps.supportsPlacedBufferUav =
-                    caps.supportsPlacedBufferUav || caps.fileMapping.placedBufferUavSupported;
-            }
+            applyProbeCaps(caps.fileMapping, caps.supportsOpenFromFileMapping,
+                           caps.supportsFileMappingPlacedBufferUav, caps.fileMappingHeapIsWriteCombined, true);
             CloseHandle(probeMapping);
         } else {
-            caps.fileMapping.openHr = HRESULT_FROM_WIN32(GetLastError());
-            caps.fileMapping.failureReason = ScarlettInPlaceHeapFailureReason::ProbeAllocationFailed;
+            markUnavailable(caps.fileMapping, HRESULT_FROM_WIN32(GetLastError()),
+                            ScarlettInPlaceHeapFailureReason::ProbeAllocationFailed);
         }
     } else {
-        caps.fileMapping.openHr = E_NOINTERFACE;
-        caps.fileMapping.failureReason = ScarlettInPlaceHeapFailureReason::InterfaceUnavailable;
+        markUnavailable(caps.fileMapping, E_NOINTERFACE, ScarlettInPlaceHeapFailureReason::InterfaceUnavailable);
     }
 
     {
@@ -1208,21 +1104,16 @@ public:
     ScarlettInPlaceHeap& operator=(const ScarlettInPlaceHeap&) = delete;
 
     HRESULT OpenFromAddress(
-        ID3D12Device* device,
-        const void* cpuAddress,
-        SIZE_T requestedBytes,
+        ID3D12Device* device, const void* cpuAddress, SIZE_T requestedBytes,
         const ScarlettInPlaceHeapOpenOptions& options = {}) noexcept
     {
-        if (IsOpen()) {
-            return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
-        }
+        if (IsOpen()) return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
         ScarlettInPlaceHeapOpenDiagnostics diag{};
         diag.uavRequested = options.allowUav || options.requireUav;
         diag.uavRequired = options.requireUav;
         if (!device || !cpuAddress || requestedBytes == 0u) {
             return FailOpen(diag, ScarlettInPlaceHeapFailureReason::InvalidArgument, E_INVALIDARG);
         }
-
         const ScarlettInPlaceHeapMode mode = QueryScarlettInPlaceHeapMode();
         if (mode == ScarlettInPlaceHeapMode::Disabled) {
             return FailOpen(diag, ScarlettInPlaceHeapFailureReason::ModeDisabled, DXGI_ERROR_UNSUPPORTED);
@@ -1240,8 +1131,7 @@ public:
             }
             alignedBegin = rawBegin & ~(static_cast<std::uintptr_t>(kAlignmentBytes - 1u));
             const std::uintptr_t rawEnd = rawBegin + requestedBytes;
-            if (alignedBegin < kAlignmentBytes ||
-                rawEnd > (static_cast<std::uintptr_t>(-1) - (kAlignmentBytes - 1u))) {
+            if (alignedBegin < kAlignmentBytes || rawEnd > (static_cast<std::uintptr_t>(-1) - (kAlignmentBytes - 1u))) {
                 return FailOpen(diag, ScarlettInPlaceHeapFailureReason::InvalidArgument, E_INVALIDARG);
             }
             const std::uintptr_t alignedEnd =
@@ -1255,30 +1145,16 @@ public:
             return FailOpen(diag, ScarlettInPlaceHeapFailureReason::SizeOutOfRange, DXGI_ERROR_UNSUPPORTED);
         }
 
-        // Walk VirtualQuery over the full aligned span to ensure every page is
-        // committed and check write-combined / writability attributes.
-        bool singleFullAllocation = false;
-        bool anyWriteCombinedPage = false;
-        {
-            ScarlettInPlaceHeapFailureReason spanFail = ScarlettInPlaceHeapFailureReason::None;
-            const HRESULT spanHr = scarlett_inplace_detail::ValidateCommittedCpuSpan(
-                alignedBegin, alignedBytes, /*requireMappedType=*/false,
-                options.requireWritableCpuPages,
-                ScarlettInPlaceHeapFailureReason::CpuSpanNotCommitted,
-                singleFullAllocation, anyWriteCombinedPage, spanFail);
-            if (FAILED(spanHr)) {
-                return FailOpen(diag, spanFail, spanHr);
-            }
-        }
+        bool singleFullAllocation = false, anyWriteCombinedPage = false;
+        ScarlettInPlaceHeapFailureReason spanFail = ScarlettInPlaceHeapFailureReason::None;
+        const HRESULT spanHr = scarlett_inplace_detail::ValidateCommittedCpuSpan(
+            alignedBegin, alignedBytes, /*requireMappedType=*/false, options.requireWritableCpuPages,
+            ScarlettInPlaceHeapFailureReason::CpuSpanNotCommitted,
+            singleFullAllocation, anyWriteCombinedPage, spanFail);
+        if (FAILED(spanHr)) return FailOpen(diag, spanFail, spanHr);
 
         diag.cpuPagesWriteCombined = anyWriteCombinedPage;
-        if (options.requireCpuReadbackSafe && anyWriteCombinedPage) {
-            diag.heapIsWriteCombined = true;
-            diag.cpuReadbackSafe = false;
-            return FailOpen(
-                diag, ScarlettInPlaceHeapFailureReason::CpuReadbackUnsafeWriteCombined,
-                DXGI_ERROR_UNSUPPORTED);
-        }
+        if (options.requireCpuReadbackSafe && anyWriteCombinedPage) return FailReadbackWriteCombined(diag, false);
 
         ScarlettInPlaceHeapCapabilities caps{};
         if (mode == ScarlettInPlaceHeapMode::Auto) {
@@ -1286,36 +1162,27 @@ public:
             if (!caps.SupportsAddressZeroCopy()) {
                 diag.openHr = caps.supportsDevice13 ? caps.address1.openHr : caps.address0.openHr;
                 diag.bufferHr = caps.supportsDevice13 ? caps.address1.bufferHr : caps.address0.bufferHr;
-                const ScarlettInPlaceHeapFailureReason reason =
-                    (!caps.supportsDevice13 && !caps.supportsDevice3)
-                        ? ScarlettInPlaceHeapFailureReason::InterfaceUnavailable
-                        : ScarlettInPlaceHeapFailureReason::HardwareUnsupported;
+                const auto reason = (!caps.supportsDevice13 && !caps.supportsDevice3)
+                    ? ScarlettInPlaceHeapFailureReason::InterfaceUnavailable
+                    : ScarlettInPlaceHeapFailureReason::HardwareUnsupported;
                 return FailOpen(diag, reason, DXGI_ERROR_UNSUPPORTED);
             }
             if (options.requireCpuReadbackSafe && caps.addressHeapIsWriteCombined) {
-                diag.heapIsWriteCombined = true;
-                diag.cpuReadbackSafe = false;
-                diag.cpuPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
-                return FailOpen(
-                    diag, ScarlettInPlaceHeapFailureReason::CpuReadbackUnsafeWriteCombined,
-                    DXGI_ERROR_UNSUPPORTED);
+                return FailReadbackWriteCombined(diag, true);
             }
         }
 
         Microsoft::WRL::ComPtr<ID3D12Heap> heap;
         ScarlettInPlaceHeapSource source = ScarlettInPlaceHeapSource::None;
         bool attemptedAnyOpen = false;
-        const bool tryAddress1 =
-            (mode == ScarlettInPlaceHeapMode::ForceOn) || caps.supportsOpenFromAddress1;
-        const bool tryAddress0 =
-            ((mode == ScarlettInPlaceHeapMode::ForceOn) || caps.supportsOpenFromAddress);
+        const bool tryAddress1 = (mode == ScarlettInPlaceHeapMode::ForceOn) || caps.supportsOpenFromAddress1;
+        const bool tryAddress0 = (mode == ScarlettInPlaceHeapMode::ForceOn) || caps.supportsOpenFromAddress;
         const HRESULT openHr = scarlett_inplace_detail::OpenAddressHeapForSpan(
             device, reinterpret_cast<const void*>(alignedBegin), alignedBytes,
             singleFullAllocation, tryAddress1, tryAddress0, heap, source, attemptedAnyOpen);
-
         if (!heap) {
             diag.openHr = openHr;
-            ScarlettInPlaceHeapFailureReason reason = ScarlettInPlaceHeapFailureReason::HardwareUnsupported;
+            auto reason = ScarlettInPlaceHeapFailureReason::HardwareUnsupported;
             if (!attemptedAnyOpen) {
                 if (!singleFullAllocation && caps.supportsOpenFromAddress && !caps.supportsOpenFromAddress1) {
                     reason = ScarlettInPlaceHeapFailureReason::SubrangeRequiresAddress1;
@@ -1329,35 +1196,21 @@ public:
         diag.source = source;
         diag.openHr = openHr;
         return CompleteOpenedHeap(
-            device,
-            std::move(heap),
-            source,
-            alignedBytes,
-            alignedBytes,
-            static_cast<SIZE_T>(rawBegin - alignedBegin),
-            anyWriteCombinedPage,
-            nullptr,
-            options,
-            diag);
+            device, std::move(heap), source, alignedBytes, alignedBytes,
+            static_cast<SIZE_T>(rawBegin - alignedBegin), anyWriteCombinedPage, nullptr, options, diag);
     }
 
     HRESULT OpenFromFileMapping(
-        ID3D12Device* device,
-        HANDLE fileMappingHandle,
-        SIZE_T requestedBytes = 0u,
-        const void* cpuView = nullptr,
-        const ScarlettInPlaceHeapOpenOptions& options = {}) noexcept
+        ID3D12Device* device, HANDLE fileMappingHandle, SIZE_T requestedBytes = 0u,
+        const void* cpuView = nullptr, const ScarlettInPlaceHeapOpenOptions& options = {}) noexcept
     {
-        if (IsOpen()) {
-            return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
-        }
+        if (IsOpen()) return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
         ScarlettInPlaceHeapOpenDiagnostics diag{};
         diag.uavRequested = options.allowUav || options.requireUav;
         diag.uavRequired = options.requireUav;
         if (!device || !fileMappingHandle || fileMappingHandle == INVALID_HANDLE_VALUE) {
             return FailOpen(diag, ScarlettInPlaceHeapFailureReason::InvalidArgument, E_INVALIDARG);
         }
-
         const ScarlettInPlaceHeapMode mode = QueryScarlettInPlaceHeapMode();
         if (mode == ScarlettInPlaceHeapMode::Disabled) {
             return FailOpen(diag, ScarlettInPlaceHeapFailureReason::ModeDisabled, DXGI_ERROR_UNSUPPORTED);
@@ -1372,74 +1225,52 @@ public:
                 if (requestedBytes > (static_cast<SIZE_T>(-1) - (kAlignmentBytes - 1u))) {
                     return FailOpen(diag, ScarlettInPlaceHeapFailureReason::SizeOutOfRange, DXGI_ERROR_UNSUPPORTED);
                 }
-                alignedRequestedBytes =
-                    (requestedBytes + (kAlignmentBytes - 1u)) & ~(kAlignmentBytes - 1u);
+                alignedRequestedBytes = (requestedBytes + (kAlignmentBytes - 1u)) & ~(kAlignmentBytes - 1u);
             } else {
                 alignedRequestedBytes = requestedBytes;
             }
-            if (alignedRequestedBytes < options.minHeapBytes ||
-                alignedRequestedBytes > options.maxHeapBytes) {
+            if (alignedRequestedBytes < options.minHeapBytes || alignedRequestedBytes > options.maxHeapBytes) {
                 return FailOpen(diag, ScarlettInPlaceHeapFailureReason::SizeOutOfRange, DXGI_ERROR_UNSUPPORTED);
             }
         }
 
-        // Validate full section commitment so uncommitted or partially committed
-        // SEC_RESERVE sections fail deterministically before calling into D3D12.
         SIZE_T sectionBytes = 0u;
         bool sectionWriteCombined = false;
-        {
-            ScarlettInPlaceHeapFailureReason secFail = ScarlettInPlaceHeapFailureReason::None;
-            const HRESULT secHr = scarlett_inplace_detail::ValidateCommittedFileMappingSection(
-                fileMappingHandle, options.minHeapBytes, options.maxHeapBytes,
-                alignedRequestedBytes, options.requireWritableCpuPages,
-                sectionBytes, sectionWriteCombined, secFail);
-            if (FAILED(secHr)) {
-                return FailOpen(diag, secFail, secHr);
-            }
-        }
+        ScarlettInPlaceHeapFailureReason secFail = ScarlettInPlaceHeapFailureReason::None;
+        const HRESULT secHr = scarlett_inplace_detail::ValidateCommittedFileMappingSection(
+            fileMappingHandle, options.minHeapBytes, options.maxHeapBytes,
+            alignedRequestedBytes, options.requireWritableCpuPages,
+            sectionBytes, sectionWriteCombined, secFail);
+        if (FAILED(secHr)) return FailOpen(diag, secFail, secHr);
 
         bool viewWriteCombined = sectionWriteCombined;
         if (cpuView) {
-            const SIZE_T viewCheckBytes = alignedRequestedBytes > 0u ? alignedRequestedBytes : sectionBytes;
-            bool unusedSingleAlloc = false;
-            bool cpuViewWc = false;
+            bool unusedSingleAlloc = false, cpuViewWc = false;
             ScarlettInPlaceHeapFailureReason viewFail = ScarlettInPlaceHeapFailureReason::None;
             const HRESULT viewHr = scarlett_inplace_detail::ValidateCommittedCpuSpan(
-                reinterpret_cast<std::uintptr_t>(cpuView), viewCheckBytes,
+                reinterpret_cast<std::uintptr_t>(cpuView),
+                alignedRequestedBytes > 0u ? alignedRequestedBytes : sectionBytes,
                 /*requireMappedType=*/true, options.requireWritableCpuPages,
                 ScarlettInPlaceHeapFailureReason::SectionNotCommitted,
                 unusedSingleAlloc, cpuViewWc, viewFail);
-            if (FAILED(viewHr)) {
-                return FailOpen(diag, viewFail, viewHr);
-            }
+            if (FAILED(viewHr)) return FailOpen(diag, viewFail, viewHr);
             viewWriteCombined = viewWriteCombined || cpuViewWc;
         }
         diag.cpuPagesWriteCombined = viewWriteCombined;
-        if (options.requireCpuReadbackSafe && viewWriteCombined) {
-            diag.heapIsWriteCombined = true;
-            diag.cpuReadbackSafe = false;
-            return FailOpen(
-                diag, ScarlettInPlaceHeapFailureReason::CpuReadbackUnsafeWriteCombined,
-                DXGI_ERROR_UNSUPPORTED);
-        }
+        if (options.requireCpuReadbackSafe && viewWriteCombined) return FailReadbackWriteCombined(diag, false);
 
         if (mode == ScarlettInPlaceHeapMode::Auto) {
             const auto caps = ProbeScarlettInPlaceHeapCapabilities(device);
             if (!caps.supportsOpenFromFileMapping) {
                 diag.openHr = caps.fileMapping.openHr;
                 diag.bufferHr = caps.fileMapping.bufferHr;
-                const ScarlettInPlaceHeapFailureReason reason = caps.supportsDevice3
-                    ? ScarlettInPlaceHeapFailureReason::HardwareUnsupported
-                    : ScarlettInPlaceHeapFailureReason::InterfaceUnavailable;
-                return FailOpen(diag, reason, DXGI_ERROR_UNSUPPORTED);
+                return FailOpen(diag,
+                    caps.supportsDevice3 ? ScarlettInPlaceHeapFailureReason::HardwareUnsupported
+                                         : ScarlettInPlaceHeapFailureReason::InterfaceUnavailable,
+                    DXGI_ERROR_UNSUPPORTED);
             }
             if (options.requireCpuReadbackSafe && caps.fileMappingHeapIsWriteCombined) {
-                diag.heapIsWriteCombined = true;
-                diag.cpuReadbackSafe = false;
-                diag.cpuPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
-                return FailOpen(
-                    diag, ScarlettInPlaceHeapFailureReason::CpuReadbackUnsafeWriteCombined,
-                    DXGI_ERROR_UNSUPPORTED);
+                return FailReadbackWriteCombined(diag, true);
             }
         }
 
@@ -1452,23 +1283,18 @@ public:
         }
 
         HANDLE retainedHandle = nullptr;
-        if (options.retainMappingHandle) {
-            if (!DuplicateHandle(
-                    GetCurrentProcess(), fileMappingHandle, GetCurrentProcess(),
-                    &retainedHandle, 0u, FALSE, DUPLICATE_SAME_ACCESS)) {
-                return FailOpen(
-                    diag, ScarlettInPlaceHeapFailureReason::HandleDuplicateFailed,
-                    HRESULT_FROM_WIN32(GetLastError()));
-            }
+        if (options.retainMappingHandle &&
+            !DuplicateHandle(GetCurrentProcess(), fileMappingHandle, GetCurrentProcess(),
+                             &retainedHandle, 0u, FALSE, DUPLICATE_SAME_ACCESS)) {
+            return FailOpen(diag, ScarlettInPlaceHeapFailureReason::HandleDuplicateFailed,
+                            HRESULT_FROM_WIN32(GetLastError()));
         }
 
         Microsoft::WRL::ComPtr<ID3D12Heap> heap;
         hr = scarlett_inplace_detail::OpenExistingHeapByFileMapping(
             device, retainedHandle ? retainedHandle : fileMappingHandle, heap, device3.Get());
         if (FAILED(hr) || !heap) {
-            if (retainedHandle) {
-                CloseHandle(retainedHandle);
-            }
+            if (retainedHandle) CloseHandle(retainedHandle);
             const HRESULT resolvedHr = FAILED(hr) ? hr : DXGI_ERROR_UNSUPPORTED;
             diag.openHr = resolvedHr;
             return FailOpen(diag, scarlett_inplace_detail::ClassifyOpenHeapFailure(resolvedHr), resolvedHr);
@@ -1476,34 +1302,21 @@ public:
 
         const D3D12_HEAP_DESC heapDesc = heap->GetDesc();
         const SIZE_T heapSize = static_cast<SIZE_T>(heapDesc.SizeInBytes);
-        const SIZE_T bufferWidthBytes =
-            (alignedRequestedBytes > 0u) ? alignedRequestedBytes : heapSize;
+        const SIZE_T bufferWidthBytes = (alignedRequestedBytes > 0u) ? alignedRequestedBytes : heapSize;
         if (heapDesc.SizeInBytes == 0ull || heapDesc.SizeInBytes > SIZE_MAX ||
-            heapSize < options.minHeapBytes || heapSize > options.maxHeapBytes ||
-            bufferWidthBytes > heapSize) {
+            heapSize < options.minHeapBytes || heapSize > options.maxHeapBytes || bufferWidthBytes > heapSize) {
             heap.Reset();
-            if (retainedHandle) {
-                CloseHandle(retainedHandle);
-            }
+            if (retainedHandle) CloseHandle(retainedHandle);
             diag.openHr = hr;
-            return FailOpen(
-                diag, ScarlettInPlaceHeapFailureReason::SizeOutOfRange, DXGI_ERROR_UNSUPPORTED);
+            return FailOpen(diag, ScarlettInPlaceHeapFailureReason::SizeOutOfRange, DXGI_ERROR_UNSUPPORTED);
         }
 
         diag.source = ScarlettInPlaceHeapSource::FileMapping;
         diag.openHr = hr;
         diag.cpuPagesWriteCombined = viewWriteCombined;
         return CompleteOpenedHeap(
-            device,
-            std::move(heap),
-            ScarlettInPlaceHeapSource::FileMapping,
-            heapSize,
-            bufferWidthBytes,
-            0u,
-            viewWriteCombined,
-            retainedHandle,
-            options,
-            diag);
+            device, std::move(heap), ScarlettInPlaceHeapSource::FileMapping,
+            heapSize, bufferWidthBytes, 0u, viewWriteCombined, retainedHandle, options, diag);
     }
 
     // Commits deferred Created/Live telemetry after caller-side post-open
@@ -1564,6 +1377,15 @@ public:
     }
 
 private:
+    HRESULT FailReadbackWriteCombined(ScarlettInPlaceHeapOpenDiagnostics& diag, bool setPageProp) noexcept
+    {
+        diag.heapIsWriteCombined = true;
+        diag.cpuReadbackSafe = false;
+        if (setPageProp) diag.cpuPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+        return FailOpen(diag, ScarlettInPlaceHeapFailureReason::CpuReadbackUnsafeWriteCombined,
+                        DXGI_ERROR_UNSUPPORTED);
+    }
+
     HRESULT FailOpen(
         ScarlettInPlaceHeapOpenDiagnostics& diag,
         ScarlettInPlaceHeapFailureReason reason,
@@ -1671,6 +1493,14 @@ public:
         }
         mappedWrite64Ring_.store(nullptr, std::memory_order_release);
         pool_core::SafeReleaseComOnTeardown(write64Ring_);
+        static_cast<void>(inPlaceHeap_.ResetAndRelease());
+        if (accountedInPlaceBytes_ != 0ull && !pool_core::IsProcessShuttingDown()) {
+            if (auto budget = inPlaceBudgetWeak_.lock()) {
+                budget->RecordInPlaceHeapFree(accountedInPlaceBytes_);
+            }
+        }
+        accountedInPlaceBytes_ = 0ull;
+        inPlaceBudgetWeak_.reset();
     }
 
     // Call once per allocation, with its exact Win32 base. Keep the allocation
@@ -1737,6 +1567,12 @@ public:
                 const D3D12_HEAP_DESC heapDesc = inPlaceHeap_.Heap()->GetDesc();
                 if (heapDesc.SizeInBytes == region.RegionSize) {
                     inPlaceHeap_.CommitDeferredTelemetry();
+                    if (const auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+                        const UINT64 bytes = static_cast<UINT64>(region.RegionSize);
+                        budget->RecordInPlaceHeapAlloc(bytes);
+                        inPlaceBudgetWeak_ = budget;
+                        accountedInPlaceBytes_ = bytes;
+                    }
                     deviceIdentity_.Swap(deviceIdentity);
                     cpuBase_ = reinterpret_cast<std::uintptr_t>(allocationBase);
                     regionBytes_ = region.RegionSize;
@@ -1938,28 +1774,21 @@ private:
         if (FAILED(hr) || !device) {
             return FAILED(hr) ? hr : E_FAIL;
         }
-        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-                                        D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
-        D3D12_RESOURCE_DESC desc{};
-        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        desc.Width = kWrite64RingBytes;
-        desc.Height = 1;
-        desc.DepthOrArraySize = 1;
-        desc.MipLevels = 1;
-        desc.SampleDesc.Count = 1;
-        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        const D3D12_HEAP_PROPERTIES heap{
+            D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        const D3D12_RESOURCE_DESC desc{
+            D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kWrite64RingBytes, 1u, 1u, 1u,
+            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
         Microsoft::WRL::ComPtr<ID3D12Resource> ring;
         hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
                                              D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&ring));
-        if (FAILED(hr) || !ring) {
-            return FAILED(hr) ? hr : E_FAIL;
-        }
+        if (FAILED(hr) || !ring) return FAILED(hr) ? hr : E_FAIL;
         void* mapped = nullptr;
         const D3D12_RANGE noRead{0, 0};
         hr = ring->Map(0, &noRead, &mapped);
-        if (FAILED(hr) || !mapped) {
-            return FAILED(hr) ? hr : E_FAIL;
-        }
+        if (FAILED(hr) || !mapped) return FAILED(hr) ? hr : E_FAIL;
+        pool_core::AttachVramBudgetTag(
+            ring.Get(), kWrite64RingBytes, pool_core::PoolBudgetKind::Staging);
         write64Ring_.Swap(ring);
         outMapped = static_cast<std::byte*>(mapped);
         mappedWrite64Ring_.store(outMapped, std::memory_order_release);
@@ -1968,6 +1797,8 @@ private:
 
     Microsoft::WRL::ComPtr<IUnknown> deviceIdentity_;
     ScarlettInPlaceHeap inPlaceHeap_;
+    std::weak_ptr<ScarlettVramBudget> inPlaceBudgetWeak_;
+    UINT64 accountedInPlaceBytes_ = 0ull;
     mutable std::mutex write64RingMutex_;
     mutable Microsoft::WRL::ComPtr<ID3D12Resource> write64Ring_;
     mutable std::atomic<std::byte*> mappedWrite64Ring_{nullptr};

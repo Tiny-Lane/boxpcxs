@@ -672,6 +672,29 @@ bool ScarlettIndirectClampPass::ListScratch::LiveBatchTracksResource(
     return false;
 }
 
+bool ScarlettIndirectClampPass::ListScratch::InvalidateLiveBatchResource(
+    const ID3D12Resource* resource) noexcept
+{
+    if (!resource || !HasOpenLiveBatch()) {
+        return false;
+    }
+    bool matched = false;
+    UINT remainingValid = 0u;
+    for (UINT s = 0u; s < liveBatch_->inputCount; ++s) {
+        if (liveBatch_->inputs[s].resource == resource) {
+            liveBatch_->inputs[s].resource = nullptr;
+            liveBatch_->inputs[s].baseShift = 0ull;
+            matched = true;
+        } else if (liveBatch_->inputs[s].resource != nullptr) {
+            ++remainingValid;
+        }
+    }
+    if (matched && remainingValid == 0u) {
+        CloseLiveBatch();
+    }
+    return matched;
+}
+
 bool ScarlettIndirectClampPass::ListScratch::LiveBatchInputsMayBeWritten(
     std::span<ID3D12Resource* const> writers, bool unknownWrites) const noexcept
 {

@@ -465,37 +465,32 @@ struct DredReportSink {
     char buf[2048]{};
     size_t pos = 0u;
 
-    void Flush() noexcept
+    void WriteRaw(const char* text, size_t len) noexcept
     {
-        if (pos == 0u) {
-            return;
-        }
-        buf[pos] = '\0';
         if (fileHandle != INVALID_HANDLE_VALUE) {
             DWORD written = 0u;
-            WriteFile(fileHandle, buf, static_cast<DWORD>(pos), &written, nullptr);
+            WriteFile(fileHandle, text, static_cast<DWORD>(len), &written, nullptr);
         }
-        OutputDebugStringA(buf);
+        OutputDebugStringA(text);
+    }
+
+    void Flush() noexcept
+    {
+        if (pos == 0u) return;
+        buf[pos] = '\0';
+        WriteRaw(buf, pos);
         pos = 0u;
     }
 
     void AppendBytes(const char* text, size_t len) noexcept
     {
-        if (!text || len == 0u) {
-            return;
-        }
+        if (!text || len == 0u) return;
         if (len >= sizeof(buf) - 1u) {
             Flush();
-            if (fileHandle != INVALID_HANDLE_VALUE) {
-                DWORD written = 0u;
-                WriteFile(fileHandle, text, static_cast<DWORD>(len), &written, nullptr);
-            }
-            OutputDebugStringA(text);
+            WriteRaw(text, len);
             return;
         }
-        if (pos + len >= sizeof(buf) - 1u) {
-            Flush();
-        }
+        if (pos + len >= sizeof(buf) - 1u) Flush();
         std::memcpy(buf + pos, text, len);
         pos += len;
         buf[pos] = '\0';
@@ -503,21 +498,16 @@ struct DredReportSink {
 
     void AppendFmt(const char* fmt, ...) noexcept
     {
-        if (!fmt) {
-            return;
-        }
+        if (!fmt) return;
         char line[1536]{};
         va_list args;
         va_start(args, fmt);
         const int n = std::vsnprintf(line, sizeof(line), fmt, args);
         va_end(args);
-        if (n <= 0) {
-            return;
+        if (n > 0) {
+            AppendBytes(line, (static_cast<size_t>(n) < sizeof(line) - 1u)
+                                  ? static_cast<size_t>(n) : (sizeof(line) - 1u));
         }
-        const size_t len = (static_cast<size_t>(n) < sizeof(line) - 1u)
-            ? static_cast<size_t>(n)
-            : (sizeof(line) - 1u);
-        AppendBytes(line, len);
     }
 };
 
@@ -533,95 +523,68 @@ const char* InfoQueueSeverityName(D3D12_MESSAGE_SEVERITY sev) noexcept
     default: return "UNKNOWN";
     }
 }
-#endif
 
-#if defined(__ID3D12InfoQueue_INTERFACE_DEFINED__)
 __declspec(noinline) void SafeDumpInfoQueue(ID3D12Device* dev, DredReportSink* sink) noexcept
 {
-    if (!dev || !sink) {
-        return;
-    }
+    if (!dev || !sink) return;
     // Guarded by g_dredDumpInProgress so static storage avoids both heap and crash-stack pressure.
     static alignas(D3D12_MESSAGE) unsigned char s_infoQueueMsgBuf[8192]{};
     ID3D12InfoQueue* iq = nullptr;
     __try {
-        const HRESULT qiHr = dev->QueryInterface(
-            __uuidof(ID3D12InfoQueue),
-            reinterpret_cast<void**>(&iq));
+        const HRESULT qiHr = dev->QueryInterface(__uuidof(ID3D12InfoQueue), reinterpret_cast<void**>(&iq));
         if (FAILED(qiHr) || !iq) {
             sink->AppendFmt("INFO_QUEUE unavailable qiHr=0x%08lX\r\n", static_cast<DWORD>(qiHr));
             return;
         }
-
         const UINT64 totalStored = iq->GetNumStoredMessages();
         const UINT64 numAllowed = iq->GetNumStoredMessagesAllowedByRetrievalFilter();
-        sink->AppendFmt(
-            "INFO_QUEUE stored=%llu allowed=%llu\r\n",
-            static_cast<unsigned long long>(totalStored),
-            static_cast<unsigned long long>(numAllowed));
+        sink->AppendFmt("INFO_QUEUE stored=%llu allowed=%llu\r\n",
+                        static_cast<unsigned long long>(totalStored),
+                        static_cast<unsigned long long>(numAllowed));
         constexpr UINT64 kMaxMessages = 64ull;
-        const UINT64 startIdx = (numAllowed > kMaxMessages) ? (numAllowed - kMaxMessages) : 0ull;
-        for (UINT64 i = startIdx; i < numAllowed; ++i) {
+        for (UINT64 i = (numAllowed > kMaxMessages) ? (numAllowed - kMaxMessages) : 0ull; i < numAllowed; ++i) {
             SIZE_T msgBytes = 0u;
             const HRESULT sizeHr = iq->GetMessage(i, nullptr, &msgBytes);
             if (FAILED(sizeHr) || msgBytes == 0u) {
-                sink->AppendFmt(
-                    "  msg[%llu] query-size-failed hr=0x%08lX\r\n",
-                    static_cast<unsigned long long>(i),
-                    static_cast<DWORD>(sizeHr));
+                sink->AppendFmt("  msg[%llu] query-size-failed hr=0x%08lX\r\n",
+                                static_cast<unsigned long long>(i), static_cast<DWORD>(sizeHr));
                 continue;
             }
             if (msgBytes > sizeof(s_infoQueueMsgBuf)) {
-                sink->AppendFmt(
-                    "  msg[%llu] skipped-oversize bytes=%llu\r\n",
-                    static_cast<unsigned long long>(i),
-                    static_cast<unsigned long long>(msgBytes));
+                sink->AppendFmt("  msg[%llu] skipped-oversize bytes=%llu\r\n",
+                                static_cast<unsigned long long>(i), static_cast<unsigned long long>(msgBytes));
                 continue;
             }
             auto* msg = reinterpret_cast<D3D12_MESSAGE*>(s_infoQueueMsgBuf);
             const HRESULT getHr = iq->GetMessage(i, msg, &msgBytes);
             if (FAILED(getHr)) {
-                sink->AppendFmt(
-                    "  msg[%llu] get-failed hr=0x%08lX\r\n",
-                    static_cast<unsigned long long>(i),
-                    static_cast<DWORD>(getHr));
+                sink->AppendFmt("  msg[%llu] get-failed hr=0x%08lX\r\n",
+                                static_cast<unsigned long long>(i), static_cast<DWORD>(getHr));
                 continue;
             }
             char descSanitized[1024]{};
             size_t outPos = 0u;
             if (msg->pDescription) {
                 const size_t maxSrc = (msg->DescriptionByteLength > 0u)
-                    ? msg->DescriptionByteLength
-                    : (sizeof(descSanitized) - 1u);
+                    ? msg->DescriptionByteLength : (sizeof(descSanitized) - 1u);
                 for (size_t c = 0u; c < maxSrc && outPos + 1u < sizeof(descSanitized); ++c) {
                     const char ch = msg->pDescription[c];
-                    if (ch == '\0') {
-                        break;
-                    }
+                    if (ch == '\0') break;
                     const unsigned char uch = static_cast<unsigned char>(ch);
-                    if (ch == '\r' || ch == '\n' || ch == '\t') {
-                        descSanitized[outPos++] = ' ';
-                    } else {
-                        descSanitized[outPos++] = (uch >= 0x20u && uch <= 0x7Eu) ? ch : '?';
-                    }
+                    descSanitized[outPos++] = (ch == '\r' || ch == '\n' || ch == '\t')
+                        ? ' ' : ((uch >= 0x20u && uch <= 0x7Eu) ? ch : '?');
                 }
             }
             descSanitized[outPos] = '\0';
-            sink->AppendFmt(
-                "  msg[%llu] sev=%s id=%d desc=%s\r\n",
-                static_cast<unsigned long long>(i),
-                InfoQueueSeverityName(msg->Severity),
-                static_cast<int>(msg->ID),
-                descSanitized);
+            sink->AppendFmt("  msg[%llu] sev=%s id=%d desc=%s\r\n",
+                            static_cast<unsigned long long>(i), InfoQueueSeverityName(msg->Severity),
+                            static_cast<int>(msg->ID), descSanitized);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         sink->AppendFmt("INFO_QUEUE exception caught while reading stored messages\r\n");
     }
     if (iq) {
-        __try {
-            iq->Release();
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-        }
+        __try { iq->Release(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
 }
 #endif
@@ -629,19 +592,13 @@ __declspec(noinline) void SafeDumpInfoQueue(ID3D12Device* dev, DredReportSink* s
 __declspec(noinline) void SafeReadCrashBytes(
     UINT_PTR startAddr, size_t count, unsigned char* outBytes, bool* outValid) noexcept
 {
-    if (!outBytes || !outValid) {
-        return;
-    }
+    if (!outBytes || !outValid) return;
     for (size_t i = 0u; i < count; ++i) {
         outBytes[i] = 0u;
         outValid[i] = false;
-        if (startAddr == 0u || startAddr > (static_cast<UINT_PTR>(~static_cast<UINT_PTR>(0u)) - i)) {
-            continue;
-        }
+        if (startAddr == 0u || startAddr > (static_cast<UINT_PTR>(~static_cast<UINT_PTR>(0u)) - i)) continue;
         const UINT_PTR addr = startAddr + i;
-        if (addr < 0x10000u) {
-            continue;
-        }
+        if (addr < 0x10000u) continue;
         __try {
             outBytes[i] = *reinterpret_cast<const volatile unsigned char*>(addr);
             outValid[i] = true;
@@ -652,74 +609,47 @@ __declspec(noinline) void SafeReadCrashBytes(
 }
 
 __declspec(noinline) size_t CaptureCrashStackFramesFromContext(
-    const CONTEXT* srcCtx,
-    UINT_PTR exceptionAddr,
-    UINT_PTR* outFrames,
-    size_t maxFrames,
-    bool allowCurrentThreadFallback = true) noexcept
+    const CONTEXT* srcCtx, UINT_PTR exceptionAddr,
+    UINT_PTR* outFrames, size_t maxFrames, bool allowCurrentThreadFallback = true) noexcept
 {
     size_t count = 0u;
-    if (!outFrames || maxFrames == 0u) {
-        return 0u;
-    }
+    if (!outFrames || maxFrames == 0u) return 0u;
 #if defined(_M_AMD64)
     if (srcCtx) {
         CONTEXT ctx{};
         __try {
             ctx = *srcCtx;
-            if (ctx.Rip != 0ull) {
-                outFrames[count++] = static_cast<UINT_PTR>(ctx.Rip);
-            } else if (exceptionAddr != 0u) {
-                outFrames[count++] = exceptionAddr;
-            }
+            if (ctx.Rip != 0ull) outFrames[count++] = static_cast<UINT_PTR>(ctx.Rip);
+            else if (exceptionAddr != 0u) outFrames[count++] = exceptionAddr;
             while (count < maxFrames && ctx.Rip != 0ull) {
-                const DWORD64 prevRip = ctx.Rip;
-                const DWORD64 prevRsp = ctx.Rsp;
+                const DWORD64 prevRip = ctx.Rip, prevRsp = ctx.Rsp;
                 DWORD64 imageBase = 0ull;
-                PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &imageBase, nullptr);
-                if (fn) {
+                if (PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &imageBase, nullptr)) {
                     PVOID handlerData = nullptr;
                     DWORD64 establisherFrame = 0ull;
-                    RtlVirtualUnwind(
-                        UNW_FLAG_NHANDLER,
-                        imageBase,
-                        ctx.Rip,
-                        fn,
-                        &ctx,
-                        &handlerData,
-                        &establisherFrame,
-                        nullptr);
+                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, ctx.Rip, fn, &ctx,
+                                     &handlerData, &establisherFrame, nullptr);
                 } else {
-                    if (ctx.Rsp < 0x10000ull || (ctx.Rsp & 7ull) != 0ull) {
-                        break;
-                    }
-                    const DWORD64 retAddr = *reinterpret_cast<const DWORD64*>(static_cast<UINT_PTR>(ctx.Rsp));
-                    ctx.Rip = retAddr;
+                    if (ctx.Rsp < 0x10000ull || (ctx.Rsp & 7ull) != 0ull) break;
+                    ctx.Rip = *reinterpret_cast<const DWORD64*>(static_cast<UINT_PTR>(ctx.Rsp));
                     ctx.Rsp += 8ull;
                 }
-                if (ctx.Rip == 0ull || (ctx.Rip == prevRip && ctx.Rsp == prevRsp)) {
-                    break;
-                }
+                if (ctx.Rip == 0ull || (ctx.Rip == prevRip && ctx.Rsp == prevRsp)) break;
                 outFrames[count++] = static_cast<UINT_PTR>(ctx.Rip);
             }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-        }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
 #else
     (void)srcCtx;
 #endif
-    if (count == 0u && exceptionAddr != 0u) {
-        outFrames[count++] = exceptionAddr;
-    }
+    if (count == 0u && exceptionAddr != 0u) outFrames[count++] = exceptionAddr;
     if (allowCurrentThreadFallback && count < 2u && count < maxFrames) {
         void* bt[24]{};
-        const ULONG req = static_cast<ULONG>((maxFrames < std::size(bt)) ? maxFrames : std::size(bt));
-        const USHORT captured = RtlCaptureStackBackTrace(0u, req, bt, nullptr);
+        const USHORT captured = RtlCaptureStackBackTrace(
+            0u, static_cast<ULONG>((std::min)(maxFrames, std::size(bt))), bt, nullptr);
         for (USHORT i = 0u; i < captured && count < maxFrames; ++i) {
             const UINT_PTR pc = reinterpret_cast<UINT_PTR>(bt[i]);
-            if (pc != 0u && (count == 0u || outFrames[count - 1u] != pc)) {
-                outFrames[count++] = pc;
-            }
+            if (pc != 0u && (count == 0u || outFrames[count - 1u] != pc)) outFrames[count++] = pc;
         }
     }
     return count;

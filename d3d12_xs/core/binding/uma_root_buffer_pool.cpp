@@ -33,19 +33,14 @@ bool DispatchThreadDimensionsEnabledUncached() noexcept
 {
     wchar_t value[2]{};
     const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_DISPATCH_THREAD_DIMENSIONS", value, 2);
-    if (len == 1u && value[0] == L'0') {
-        return false;
-    }
-    return true;
+    return !(len == 1u && value[0] == L'0');
 }
 
 namespace uma_root_detail {
 
 constexpr bool IsReadableUmaProtect(DWORD protect) noexcept
 {
-    if ((protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
-        return false;
-    }
+    if ((protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) return false;
     switch (protect & 0xFFu) {
     case PAGE_READONLY:
     case PAGE_READWRITE:
@@ -61,47 +56,23 @@ constexpr bool IsReadableUmaProtect(DWORD protect) noexcept
 
 constexpr bool IsWritableUmaProtect(DWORD protect) noexcept
 {
-    if ((protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
-        return false;
-    }
-    switch (protect & 0xFFu) {
-    case PAGE_READWRITE:
-    case PAGE_EXECUTE_READWRITE:
-        return true;
-    default:
-        return false;
-    }
-}
-
-UINT64 TranslateUmaAliasVa(UINT64 titleVa) noexcept
-{
-    return pc_compat::TranslateScarlettUmaAlias(titleVa);
-}
-
-DWORD QueryUmaRange(UINT64 titleVa, SIZE_T bytes, UINT64* outCpuVa) noexcept
-{
-    return pc_compat::mapped_identity::QueryUmaRange(titleVa, bytes, outCpuVa);
+    if ((protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) return false;
+    const DWORD base = protect & 0xFFu;
+    return base == PAGE_READWRITE || base == PAGE_EXECUTE_READWRITE;
 }
 
 __declspec(noinline) bool ScanNonZeroUmaSpanGuarded(
-    const unsigned char* src,
-    SIZE_T byteCount,
-    SIZE_T& outFirstNonZero,
-    SIZE_T& outLastNonZeroEnd) noexcept
+    const unsigned char* src, SIZE_T byteCount,
+    SIZE_T& outFirstNonZero, SIZE_T& outLastNonZeroEnd) noexcept
 {
     outFirstNonZero = 0u;
     outLastNonZeroEnd = 0u;
-    if (!src || byteCount == 0u) {
-        return true;
-    }
+    if (!src || byteCount == 0u) return true;
     __try {
-        SIZE_T first = 0u;
-        SIZE_T lastEnd = 0u;
+        SIZE_T first = 0u, lastEnd = 0u;
         pc_compat::uma_upload_detail::StreamFindNonZeroSpanUmaUnchecked(
             reinterpret_cast<const std::byte*>(src), byteCount, first, lastEnd);
-        if (lastEnd == 0u) {
-            return true;
-        }
+        if (lastEnd == 0u) return true;
         outFirstNonZero = first & ~static_cast<SIZE_T>(255u);
         const SIZE_T alignedEnd = (lastEnd + 255u) & ~static_cast<SIZE_T>(255u);
         outLastNonZeroEnd = (alignedEnd < byteCount) ? alignedEnd : byteCount;
@@ -211,23 +182,55 @@ UINT64 ResolveConfiguredMaxPoolBytes() noexcept
 
 UINT64 ComputeZeroSpanHash(SIZE_T byteCount) noexcept
 {
-    if (byteCount == 0u) {
-        return 0xCBF29CE484222325ull;
-    }
+    if (byteCount == 0u) return 0xCBF29CE484222325ull;
     UINT64 h = 0x9E3779B97F4A7C15ull ^ (static_cast<UINT64>(byteCount) * 0xBF58476D1CE4E5B9ull);
-    SIZE_T i = 0u;
-    for (; i + sizeof(UINT64) <= byteCount; i += sizeof(UINT64)) {
-        h ^= 0x9E3779B97F4A7C15ull + (h << 6u) + (h >> 2u);
-        h *= 0x94D049BB133111EBull;
-    }
-    if (i < byteCount) {
-        h ^= 0x9E3779B97F4A7C15ull + (h << 6u) + (h >> 2u);
-        h *= 0x94D049BB133111EBull;
-    }
+    const SIZE_T fullWords = byteCount / sizeof(UINT64);
+    const SIZE_T totalMixes = fullWords + ((byteCount % sizeof(UINT64)) != 0u ? 1u : 0u);
+    for (SIZE_T i = 0u; i < totalMixes; ++i) uma_root_detail::MixUmaRootWord(h, 0ull);
     h ^= h >> 33u;
     h *= 0xFF51AFD7ED558CCDull;
     h ^= h >> 33u;
     return h;
+}
+
+bool CreateCommittedRootBuffer(
+    ID3D12Device* device,
+    D3D12_HEAP_TYPE heapType,
+    UINT64 widthBytes,
+    D3D12_RESOURCE_FLAGS flags,
+    D3D12_RESOURCE_STATES initialState,
+    Microsoft::WRL::ComPtr<ID3D12Resource>& outBuf) noexcept
+{
+    outBuf.Reset();
+    const D3D12_HEAP_PROPERTIES heap{
+        heapType, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_RESOURCE_DESC desc{
+        D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, widthBytes, 1u, 1u, 1u,
+        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
+    return SUCCEEDED(device->CreateCommittedResource(
+               &heap, D3D12_HEAP_FLAG_NONE, &desc, initialState, nullptr,
+               IID_PPV_ARGS(outBuf.GetAddressOf()))) &&
+           outBuf != nullptr;
+}
+
+template <typename EntryMapT, typename EntryPtrT>
+EntryPtrT FindLivePoolEntryLocked(
+    const EntryMapT& entries,
+    UINT64 queryCpuVa,
+    bool needWritable,
+    UINT64 minRequiredBytes,
+    UINT64 alignMask,
+    UINT64 currentEpoch) noexcept
+{
+    if ((queryCpuVa & alignMask) != 0ull || entries.empty()) return nullptr;
+    auto nextIt = entries.upper_bound(queryCpuVa);
+    if (nextIt == entries.begin()) return nullptr;
+    const auto& cand = std::prev(nextIt)->second;
+    if (!cand || cand->evicted.load(std::memory_order_acquire) || cand->epoch != currentEpoch) return nullptr;
+    if (queryCpuVa < cand->cpuBase || queryCpuVa > cand->cpuBase + cand->sizeBytes ||
+        (cand->cpuBase + cand->sizeBytes - queryCpuVa) < minRequiredBytes) return nullptr;
+    if (needWritable && !cand->writable) return nullptr;
+    return cand;
 }
 
 UINT64 HashZeroBytes(SIZE_T byteCount) noexcept
@@ -319,28 +322,19 @@ std::array<UINT, 3> ResolveTranslatedComputeThreadGroupDimensionsBySha256(
 
 bool RootSignatureCatalog::Entry::Accepts32BitConstants(UINT paramIndex, UINT num32BitValues, UINT destOffset) const noexcept
 {
-    if (paramIndex >= params.size()) {
-        return false;
-    }
+    if (paramIndex >= params.size()) return false;
     const auto& p = params[paramIndex];
-    if (p.type != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
-        return false;
-    }
-    return destOffset <= p.num32BitValues && num32BitValues <= p.num32BitValues - destOffset;
+    return p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS &&
+           destOffset <= p.num32BitValues && num32BitValues <= p.num32BitValues - destOffset;
 }
 
 bool RootSignatureCatalog::Entry::TableHasCbvRange(UINT paramIndex) const noexcept
 {
-    if (paramIndex >= params.size() ||
-        params[paramIndex].type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+    if (paramIndex >= params.size() || params[paramIndex].type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
         return false;
     }
-    for (const auto& r : params[paramIndex].ranges) {
-        if (r.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
-            return true;
-        }
-    }
-    return false;
+    return std::any_of(params[paramIndex].ranges.begin(), params[paramIndex].ranges.end(),
+        [](const DescriptorRangeInfo& r) noexcept { return r.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV; });
 }
 
 UINT RootSignatureCatalog::Entry::EstimateTableDescriptorCount(
@@ -348,21 +342,12 @@ UINT RootSignatureCatalog::Entry::EstimateTableDescriptorCount(
 {
     const UINT safeMax = (maxCount > 0u) ? maxCount : 1u;
     const UINT safeFallback = (std::min)((std::max)(fallbackCount, 1u), safeMax);
-    if (paramIndex >= params.size()) {
+    if (paramIndex >= params.size() || params[paramIndex].type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
         return safeFallback;
     }
     const auto& p = params[paramIndex];
-    if (p.type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
-        return safeFallback;
-    }
-    if (p.tableHasUnboundedRange) {
-        const UINT bounded = (std::max)(p.tableDescriptorCount, safeFallback);
-        return (std::min)((std::max)(bounded, 1u), safeMax);
-    }
-    if (p.tableDescriptorCount == 0u) {
-        return safeFallback;
-    }
-    return (std::min)(p.tableDescriptorCount, safeMax);
+    if (p.tableHasUnboundedRange) return (std::min)((std::max)((std::max)(p.tableDescriptorCount, safeFallback), 1u), safeMax);
+    return (p.tableDescriptorCount == 0u) ? safeFallback : (std::min)(p.tableDescriptorCount, safeMax);
 }
 
 bool RootSignatureCatalog::Entry::AllParamsSupportedForCompute() const noexcept
@@ -414,8 +399,7 @@ HRESULT RootSignatureCatalog::Register(
                     info.numRanges = src.DescriptorTable.NumDescriptorRanges;
                     if (src.DescriptorTable.pDescriptorRanges && src.DescriptorTable.NumDescriptorRanges > 0u) {
                         info.ranges.reserve(src.DescriptorTable.NumDescriptorRanges);
-                        UINT64 cursor = 0ull;
-                        UINT64 maxEnd = 0ull;
+                        UINT64 cursor = 0ull, maxEnd = 0ull;
                         bool unbounded = false;
                         for (UINT r = 0u; r < src.DescriptorTable.NumDescriptorRanges; ++r) {
                             const auto& dr = src.DescriptorTable.pDescriptorRanges[r];
@@ -426,24 +410,13 @@ HRESULT RootSignatureCatalog::Register(
                                 (dr.OffsetInDescriptorsFromTableStart == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND)
                                     ? cursor
                                     : static_cast<UINT64>(dr.OffsetInDescriptorsFromTableStart);
-                            if (dr.NumDescriptors == UINT_MAX) {
-                                unbounded = true;
-                                if (rangeStart + 1ull > maxEnd) {
-                                    maxEnd = rangeStart + 1ull;
-                                }
-                                cursor = rangeStart + 1ull;
-                            } else {
-                                const UINT64 rangeEnd = rangeStart + static_cast<UINT64>(dr.NumDescriptors);
-                                if (rangeEnd > maxEnd) {
-                                    maxEnd = rangeEnd;
-                                }
-                                cursor = rangeEnd;
-                            }
+                            const UINT64 step = (dr.NumDescriptors == UINT_MAX) ? 1ull : static_cast<UINT64>(dr.NumDescriptors);
+                            if (dr.NumDescriptors == UINT_MAX) unbounded = true;
+                            cursor = rangeStart + step;
+                            if (cursor > maxEnd) maxEnd = cursor;
                         }
                         info.tableHasUnboundedRange = unbounded;
-                        info.tableDescriptorCount = (maxEnd > static_cast<UINT64>(UINT_MAX))
-                            ? UINT_MAX
-                            : static_cast<UINT>(maxEnd);
+                        info.tableDescriptorCount = (maxEnd > UINT_MAX) ? UINT_MAX : static_cast<UINT>(maxEnd);
                     }
                 }
                 entry->params.push_back(std::move(info));
@@ -452,25 +425,17 @@ HRESULT RootSignatureCatalog::Register(
         if (createVersionedDeserializer) {
             Microsoft::WRL::ComPtr<ID3D12VersionedRootSignatureDeserializer> deserializer;
             HRESULT hr = createVersionedDeserializer(blob, blobBytes, IID_PPV_ARGS(deserializer.GetAddressOf()));
-            if (FAILED(hr) || !deserializer) {
-                return FAILED(hr) ? hr : E_FAIL;
-            }
+            if (FAILED(hr) || !deserializer) return FAILED(hr) ? hr : E_FAIL;
             const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc = nullptr;
             hr = deserializer->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &desc);
-            if (FAILED(hr) || !desc) {
-                return FAILED(hr) ? hr : E_FAIL;
-            }
+            if (FAILED(hr) || !desc) return FAILED(hr) ? hr : E_FAIL;
             appendParams(desc->Desc_1_1.NumParameters, desc->Desc_1_1.pParameters);
         } else {
             Microsoft::WRL::ComPtr<ID3D12RootSignatureDeserializer> deserializer;
             const HRESULT hr = createDeserializer(blob, blobBytes, IID_PPV_ARGS(deserializer.GetAddressOf()));
-            if (FAILED(hr) || !deserializer) {
-                return FAILED(hr) ? hr : E_FAIL;
-            }
+            if (FAILED(hr) || !deserializer) return FAILED(hr) ? hr : E_FAIL;
             const D3D12_ROOT_SIGNATURE_DESC* desc = deserializer->GetRootSignatureDesc();
-            if (!desc) {
-                return E_FAIL;
-            }
+            if (!desc) return E_FAIL;
             appendParams(desc->NumParameters, desc->pParameters);
         }
         std::lock_guard<std::mutex> lock(mutex_);
@@ -485,9 +450,7 @@ HRESULT RootSignatureCatalog::Register(
 
 std::shared_ptr<const RootSignatureCatalog::Entry> RootSignatureCatalog::Find(const void* root) const noexcept
 {
-    if (!root) {
-        return nullptr;
-    }
+    if (!root) return nullptr;
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = entries_.find(root);
     return it == entries_.end() ? nullptr : it->second;
@@ -751,60 +714,43 @@ bool UmaRootBufferPool::ResolveWithBounds(
         }
         return true;
     };
-    auto queryCommitted = [&](UINT64 va, MEMORY_BASIC_INFORMATION& info, bool& outWritable) noexcept -> bool {
+    auto querySpan = [&](UINT64 va, bool demandReserve, MEMORY_BASIC_INFORMATION& info, bool& outWritable) noexcept -> bool {
         outWritable = false;
-        if (va < kMinValidVa || va > kMaxPtrVa - 4ull) {
+        if (va < kMinValidVa || va > kMaxPtrVa - 4ull || !doVirtualQuery(va, info) || info.RegionSize < 4u) {
             return false;
         }
-        if (!doVirtualQuery(va, info)) {
-            return false;
-        }
-        if (info.State != MEM_COMMIT || info.RegionSize < 4u) {
-            return false;
-        }
-        outWritable = uma_root_detail::IsWritableUmaProtect(info.Protect);
-        return (paramType == D3D12_ROOT_PARAMETER_TYPE_UAV)
-            ? outWritable
-            : uma_root_detail::IsReadableUmaProtect(info.Protect);
-    };
-    auto queryDemandReserve = [&](UINT64 va, MEMORY_BASIC_INFORMATION& info, bool& outWritable) noexcept -> bool {
-        outWritable = false;
-        if (va < kMinValidVa || va > kMaxPtrVa - 4ull) {
-            return false;
-        }
-        if (!doVirtualQuery(va, info)) {
-            return false;
-        }
-        if (info.State != MEM_RESERVE || info.RegionSize < 4u) {
-            return false;
-        }
-        if ((info.AllocationProtect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
-            return false;
-        }
-        if (info.AllocationProtect != 0u) {
+        if (demandReserve) {
+            if (info.State != MEM_RESERVE || (info.AllocationProtect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
+                return false;
+            }
+            if (info.AllocationProtect == 0u) {
+                outWritable = true;
+                return true;
+            }
             outWritable = uma_root_detail::IsWritableUmaProtect(info.AllocationProtect);
             return (paramType == D3D12_ROOT_PARAMETER_TYPE_UAV)
                 ? outWritable
                 : uma_root_detail::IsReadableUmaProtect(info.AllocationProtect);
         }
-        outWritable = true;
-        return true;
+        if (info.State != MEM_COMMIT) return false;
+        outWritable = uma_root_detail::IsWritableUmaProtect(info.Protect);
+        return (paramType == D3D12_ROOT_PARAMETER_TYPE_UAV)
+            ? outWritable
+            : uma_root_detail::IsReadableUmaProtect(info.Protect);
     };
     auto tryAcceptXmemConfirmed = [&](UINT64 queryVa) noexcept -> bool {
         UINT64 fastCpuVa = queryVa;
-        if (uma_root_detail::QueryUmaRange(queryVa, 4u, &fastCpuVa) != MEM_COMMIT) {
-            return false;
-        }
+        if (pc_compat::mapped_identity::QueryUmaRange(queryVa, 4u, &fastCpuVa) != MEM_COMMIT) return false;
         const UINT64 candidateVa = fastCpuVa ? fastCpuVa : queryVa;
         if (candidateVa < kMinValidVa || (candidateVa & alignMask) != 0ull || candidateVa > kMaxPtrVa - 4ull) {
             return false;
         }
-        if (queryCommitted(candidateVa, mbi, isWritableMapping)) {
+        if (querySpan(candidateVa, false, mbi, isWritableMapping)) {
             cpuVa = candidateVa;
             isDemandReserve = false;
             return true;
         }
-        if (queryDemandReserve(candidateVa, mbi, isWritableMapping)) {
+        if (querySpan(candidateVa, true, mbi, isWritableMapping)) {
             cpuVa = candidateVa;
             isDemandReserve = true;
             return true;
@@ -812,55 +758,42 @@ bool UmaRootBufferPool::ResolveWithBounds(
         return false;
     };
 
-    if (!queryCommitted(cpuVa, mbi, isWritableMapping)) {
-        if (!tryAcceptXmemConfirmed(titleVa)) {
-            const UINT64 aliasedVa = uma_root_detail::TranslateUmaAliasVa(titleVa);
-            if (aliasedVa >= kMinValidVa && aliasedVa != titleVa && (aliasedVa & alignMask) == 0ull &&
-                aliasedVa <= kMaxPtrVa - 4ull) {
-                if (queryCommitted(aliasedVa, mbi, isWritableMapping)) {
-                    cpuVa = aliasedVa;
-                    isDemandReserve = false;
-                } else if (!tryAcceptXmemConfirmed(aliasedVa)) {
-                    if (!isBoundsRecovery || !queryDemandReserve(aliasedVa, mbi, isWritableMapping)) {
-                        return false;
-                    }
-                    cpuVa = aliasedVa;
-                    isDemandReserve = true;
-                }
-            } else if (isBoundsRecovery && queryDemandReserve(titleVa, mbi, isWritableMapping)) {
-                cpuVa = titleVa;
+    if (!querySpan(cpuVa, false, mbi, isWritableMapping) && !tryAcceptXmemConfirmed(titleVa)) {
+        const UINT64 aliasedVa = pc_compat::TranslateScarlettUmaAlias(titleVa);
+        if (aliasedVa >= kMinValidVa && aliasedVa != titleVa && (aliasedVa & alignMask) == 0ull &&
+            aliasedVa <= kMaxPtrVa - 4ull) {
+            if (querySpan(aliasedVa, false, mbi, isWritableMapping)) {
+                cpuVa = aliasedVa;
+                isDemandReserve = false;
+            } else if (!tryAcceptXmemConfirmed(aliasedVa)) {
+                if (!isBoundsRecovery || !querySpan(aliasedVa, true, mbi, isWritableMapping)) return false;
+                cpuVa = aliasedVa;
                 isDemandReserve = true;
-            } else {
-                return false;
             }
+        } else if (isBoundsRecovery && querySpan(titleVa, true, mbi, isWritableMapping)) {
+            cpuVa = titleVa;
+            isDemandReserve = true;
+        } else {
+            return false;
         }
     }
 
-    // If titleVa resolved via an alias to a different cpuVa, check the L2 cache for cpuVa
-    // before allocating a new GPU backing buffer, and cache the alias range for future hits.
     if (cpuVa != titleVa) {
         std::shared_ptr<PoolEntryData> hitEntry;
-        if (TryLookupByCpuVaShared(device, cpuVa, needWritable, effectiveMinBytes, currentEpoch, hitEntry)) {
-            if (FinalizeExistingEntryHit(
-                    registryKey, registryEpoch, device, titleVa, cpuVa,
-                    paramType, currentEpoch, hitEntry, out, /*publishAlias=*/true)) {
-                return true;
-            }
+        if (TryLookupByCpuVaShared(device, cpuVa, needWritable, effectiveMinBytes, currentEpoch, hitEntry) &&
+            FinalizeExistingEntryHit(
+                registryKey, registryEpoch, device, titleVa, cpuVa,
+                paramType, currentEpoch, hitEntry, out, /*publishAlias=*/true)) {
+            return true;
         }
     }
 
     const UINT64 regionBegin = static_cast<UINT64>(reinterpret_cast<uintptr_t>(mbi.BaseAddress));
     const UINT64 regionSize = static_cast<UINT64>(mbi.RegionSize);
-    if (regionSize == 0ull || regionSize > kMaxPtrVa - regionBegin) {
-        return false;
-    }
+    if (regionSize == 0ull || regionSize > kMaxPtrVa - regionBegin) return false;
     const UINT64 regionEnd = regionBegin + regionSize;
-    if (cpuVa < regionBegin || cpuVa + 4ull > regionEnd) {
-        return false;
-    }
+    if (cpuVa < regionBegin || cpuVa + 4ull > regionEnd) return false;
 
-    // For committed CPU-only Root CBVs not covered by any GPU-written entry, serve directly
-    // from the persistent UPLOAD ring without allocating a 4 MiB DEFAULT VRAM tile.
     if (paramType == D3D12_ROOT_PARAMETER_TYPE_CBV && !isDemandReserve && (cpuVa & 255ull) == 0ull) {
         const UINT64 titleOffset = cpuVa - regionBegin;
         const UINT64 spanTitleBase = (titleVa >= titleOffset) ? (titleVa - titleOffset) : titleVa;
@@ -873,8 +806,6 @@ bool UmaRootBufferPool::ResolveWithBounds(
         }
     }
 
-    // Serialize cold creation only within the same CPU tile. Recheck after
-    // claiming it so concurrent recording threads never upload duplicate backing.
     std::unique_lock<std::mutex> creationLock(
         creationLocks_[(cpuVa / tileBytes_) % creationLocks_.size()]);
     {
@@ -889,15 +820,13 @@ bool UmaRootBufferPool::ResolveWithBounds(
                     paramType, currentEpoch, sharedEntry, out, /*publishAlias=*/false)) {
                 return true;
             }
-        } else if (cpuVa != titleVa) {
-            std::shared_ptr<PoolEntryData> hitEntry;
-            if (TryLookupByCpuVaShared(device, cpuVa, needWritable, effectiveMinBytes, currentEpoch, hitEntry)) {
-                creationLock.unlock();
-                if (FinalizeExistingEntryHit(
-                        registryKey, registryEpoch, device, titleVa, cpuVa,
-                        paramType, currentEpoch, hitEntry, out, /*publishAlias=*/true)) {
-                    return true;
-                }
+        } else if (cpuVa != titleVa &&
+                   TryLookupByCpuVaShared(device, cpuVa, needWritable, effectiveMinBytes, currentEpoch, sharedEntry)) {
+            creationLock.unlock();
+            if (FinalizeExistingEntryHit(
+                    registryKey, registryEpoch, device, titleVa, cpuVa,
+                    paramType, currentEpoch, sharedEntry, out, /*publishAlias=*/true)) {
+                return true;
             }
         }
     }
@@ -1072,14 +1001,8 @@ bool UmaRootBufferPool::ResolveWithBounds(
         chunkSize = chunkEnd - chunkBegin;
     }
 
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    heap.CreationNodeMask = 1u;
-    heap.VisibleNodeMask = 1u;
-
     // Round physical backing up to 64 KiB and append a 64 KiB zeroed guard tail so
-    // root-descriptor overruns near the logical UMA span boundary hit valid zeroed VRAM
-    // instead of faulting the GPU SM warp MMU.
+    // root-descriptor overruns near the logical UMA span boundary hit valid zeroed VRAM.
     constexpr UINT64 kGuardAlignBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     const UINT64 alignedChunkBytes =
         (chunkSize <= kMaxPtrVa - (kGuardAlignBytes - 1ull))
@@ -1090,23 +1013,10 @@ bool UmaRootBufferPool::ResolveWithBounds(
             ? (alignedChunkBytes + kGuardAlignBytes)
             : alignedChunkBytes;
 
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = allocWidth;
-    desc.Height = 1u;
-    desc.DepthOrArraySize = 1u;
-    desc.MipLevels = 1u;
-    desc.Format = DXGI_FORMAT_UNKNOWN;
-    desc.SampleDesc = {1u, 0u};
-    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-
     Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
-    if (FAILED(device->CreateCommittedResource(
-            &heap, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_COMMON, nullptr,
-            IID_PPV_ARGS(buffer.GetAddressOf()))) ||
-        !buffer) {
+    if (!CreateCommittedRootBuffer(
+            device, D3D12_HEAP_TYPE_DEFAULT, allocWidth,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, buffer)) {
         return false;
     }
     const D3D12_GPU_VIRTUAL_ADDRESS baseGpuVa = buffer->GetGPUVirtualAddress();
@@ -1344,33 +1254,30 @@ void UmaRootBufferPool::Clear() noexcept
         std::lock_guard<std::mutex> cbvLock(cbvMutex_);
         cbvSpanCache_ = {};
         cbvRingCache_ = {};
-        if (cbvRingBuffer_ && cbvRingMapped_) {
-            const D3D12_RANGE emptyRange{0u, 0u};
-            cbvRingBuffer_->Unmap(0u, &emptyRange);
-        }
+        pc_compat::pool_core::SafeUnmapIfSoleOwner(cbvRingBuffer_.Get(), cbvRingMapped_);
         cbvRingMapped_ = nullptr;
-        cbvRingBuffer_.Reset();
-        cbvRingDevice_.Reset();
+        pc_compat::pool_core::SafeReleaseComOnTeardown(cbvRingBuffer_);
+        pc_compat::pool_core::SafeReleaseComOnTeardown(cbvRingDevice_);
         cbvRingGpuBase_ = 0ull;
         cbvRingCapacity_ = 0ull;
         cbvRingCursor_ = 0ull;
+        for (auto& seg : cbvRetiredSegments_) {
+            pc_compat::pool_core::SafeReleaseComOnTeardown(seg.resource);
+        }
         cbvRetiredSegments_.clear();
         cbvRetiredBytes_ = 0ull;
     }
     {
         std::lock_guard<std::mutex> lock(uploadMutex_);
-        if (uploadStaging_ && uploadStagingMapped_) {
-            const D3D12_RANGE emptyRange{0u, 0u};
-            uploadStaging_->Unmap(0u, &emptyRange);
-        }
+        pc_compat::pool_core::SafeUnmapIfSoleOwner(uploadStaging_.Get(), uploadStagingMapped_);
         uploadStagingMapped_ = nullptr;
-        uploadStaging_.Reset();
+        pc_compat::pool_core::SafeReleaseComOnTeardown(uploadStaging_);
         uploadStagingCapacity_ = 0ull;
-        uploadList_.Reset();
-        uploadAllocator_.Reset();
-        uploadFence_.Reset();
-        uploadQueue_.Reset();
-        uploadDevice_.Reset();
+        pc_compat::pool_core::SafeReleaseComOnTeardown(uploadList_);
+        pc_compat::pool_core::SafeReleaseComOnTeardown(uploadAllocator_);
+        pc_compat::pool_core::SafeReleaseComOnTeardown(uploadFence_);
+        pc_compat::pool_core::SafeReleaseComOnTeardown(uploadQueue_);
+        pc_compat::pool_core::SafeReleaseComOnTeardown(uploadDevice_);
         uploadFenceValue_ = 0ull;
         if (uploadEvent_) {
             ::CloseHandle(uploadEvent_);
@@ -1586,6 +1493,8 @@ bool UmaRootBufferPool::ResolveCpuCbvFromUploadRing(
     const UINT64 paddedBytes = (clampedBytes + 255ull) & ~255ull;
     const size_t cacheIdx = static_cast<size_t>(((cpuVa >> 8u) * 0x9E3779B97F4A7C15ull) >> 58u) & (kCbvCacheSize - 1u);
 
+    // Destroy dropped COM segments after cbvMutex_ unlocks.
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> droppedCbvRings;
     std::lock_guard<std::mutex> lock(cbvMutex_);
     auto& cached = cbvRingCache_[cacheIdx];
     if (cached.device == device && cached.epoch == currentEpoch &&
@@ -1601,26 +1510,42 @@ bool UmaRootBufferPool::ResolveCpuCbvFromUploadRing(
 
     if (cbvRingDevice_.Get() != device || !cbvRingBuffer_ || !cbvRingMapped_ ||
         cbvRingCursor_ + paddedBytes > cbvRingCapacity_) {
-        // Recycle an idle retired ring segment on the same device before allocating fresh 8 MiB upload buffers.
+        // Recycle one idle retired segment on the same device and shed any surplus idle segments.
         Microsoft::WRL::ComPtr<ID3D12Resource> recycledRing;
         UINT64 recycledBytes = 0ull;
-        for (auto it = cbvRetiredSegments_.begin(); it != cbvRetiredSegments_.end(); ++it) {
-            if (!it->resource || it->sizeBytes < paddedBytes ||
-                !pc_compat::pool_core::IsComExclusivelyOwned(it->resource.Get())) {
+        size_t writePos = 0u;
+        for (size_t i = 0u; i < cbvRetiredSegments_.size(); ++i) {
+            auto& seg = cbvRetiredSegments_[i];
+            if (!seg.resource) {
+                cbvRetiredBytes_ = (cbvRetiredBytes_ >= seg.sizeBytes) ? (cbvRetiredBytes_ - seg.sizeBytes) : 0ull;
                 continue;
             }
-            Microsoft::WRL::ComPtr<ID3D12Device> segDev;
-            if (SUCCEEDED(it->resource->GetDevice(IID_PPV_ARGS(segDev.GetAddressOf()))) &&
-                segDev.Get() == device) {
-                recycledRing = std::move(it->resource);
-                recycledBytes = it->sizeBytes;
-                cbvRetiredBytes_ = (cbvRetiredBytes_ >= recycledBytes)
-                    ? (cbvRetiredBytes_ - recycledBytes)
-                    : 0ull;
-                cbvRetiredSegments_.erase(it);
-                break;
+            if (pc_compat::pool_core::IsComExclusivelyOwned(seg.resource.Get())) {
+                if (!recycledRing && seg.sizeBytes >= paddedBytes) {
+                    Microsoft::WRL::ComPtr<ID3D12Device> segDev;
+                    if (SUCCEEDED(seg.resource->GetDevice(IID_PPV_ARGS(segDev.GetAddressOf()))) &&
+                        segDev.Get() == device) {
+                        recycledRing = std::move(seg.resource);
+                        recycledBytes = seg.sizeBytes;
+                        cbvRetiredBytes_ = (cbvRetiredBytes_ >= recycledBytes)
+                            ? (cbvRetiredBytes_ - recycledBytes)
+                            : 0ull;
+                        continue;
+                    }
+                }
+                cbvRetiredBytes_ = (cbvRetiredBytes_ >= seg.sizeBytes) ? (cbvRetiredBytes_ - seg.sizeBytes) : 0ull;
+                try {
+                    droppedCbvRings.push_back(std::move(seg.resource));
+                } catch (...) {
+                }
+                continue;
             }
+            if (writePos != i) {
+                cbvRetiredSegments_[writePos] = std::move(seg);
+            }
+            ++writePos;
         }
+        cbvRetiredSegments_.resize(writePos);
 
         if (cbvRingBuffer_) {
             if (cbvRingMapped_) {
@@ -1632,12 +1557,16 @@ bool UmaRootBufferPool::ResolveCpuCbvFromUploadRing(
             try {
                 cbvRetiredBytes_ += cbvRingCapacity_;
                 cbvRetiredSegments_.push_back(RetiredEntry{std::move(cbvRingBuffer_), cbvRingCapacity_});
-                const UINT64 maxCbvRetireBytes = 64ull * 1024ull * 1024ull;
-                while (cbvRetiredSegments_.size() > 16u ||
-                       (cbvRetiredSegments_.size() > 4u && cbvRetiredBytes_ > maxCbvRetireBytes)) {
+                constexpr UINT64 kMaxCbvRetireBytes = 16ull * 1024ull * 1024ull;
+                while (cbvRetiredSegments_.size() > 4u ||
+                       (cbvRetiredSegments_.size() > 1u && cbvRetiredBytes_ > kMaxCbvRetireBytes)) {
                     cbvRetiredBytes_ = (cbvRetiredBytes_ >= cbvRetiredSegments_.front().sizeBytes)
                         ? (cbvRetiredBytes_ - cbvRetiredSegments_.front().sizeBytes)
                         : 0ull;
+                    try {
+                        droppedCbvRings.push_back(std::move(cbvRetiredSegments_.front().resource));
+                    } catch (...) {
+                    }
                     cbvRetiredSegments_.erase(cbvRetiredSegments_.begin());
                 }
             } catch (const std::bad_alloc&) {
@@ -1653,28 +1582,13 @@ bool UmaRootBufferPool::ResolveCpuCbvFromUploadRing(
         Microsoft::WRL::ComPtr<ID3D12Resource> newRing = std::move(recycledRing);
         if (!newRing) {
             segBytes = (std::max)(kCbvRingSegmentBytes, paddedBytes);
-            D3D12_HEAP_PROPERTIES uploadHeap{};
-            uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
-            uploadHeap.CreationNodeMask = 1u;
-            uploadHeap.VisibleNodeMask = 1u;
-            D3D12_RESOURCE_DESC ringDesc{};
-            ringDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            ringDesc.Width = segBytes;
-            ringDesc.Height = 1u;
-            ringDesc.DepthOrArraySize = 1u;
-            ringDesc.MipLevels = 1u;
-            ringDesc.Format = DXGI_FORMAT_UNKNOWN;
-            ringDesc.SampleDesc = {1u, 0u};
-            ringDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            ringDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-
-            if (FAILED(device->CreateCommittedResource(
-                    &uploadHeap, D3D12_HEAP_FLAG_NONE, &ringDesc,
-                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                    IID_PPV_ARGS(newRing.GetAddressOf()))) ||
-                !newRing) {
+            if (!CreateCommittedRootBuffer(
+                    device, D3D12_HEAP_TYPE_UPLOAD, segBytes,
+                    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, newRing)) {
                 return false;
             }
+            pc_compat::pool_core::AttachVramBudgetTag(
+                newRing.Get(), segBytes, pc_compat::pool_core::PoolBudgetKind::Staging);
         }
         const D3D12_GPU_VIRTUAL_ADDRESS gpuBase = newRing->GetGPUVirtualAddress();
         if (gpuBase == 0ull || (gpuBase & 255ull) != 0ull) {
@@ -1728,56 +1642,27 @@ bool UmaRootBufferPool::ResolveCpuCbvFromUploadRing(
 }
 
 bool UmaRootBufferPool::FinalizeExistingEntryHit(
-    const void* registryKey,
-    UINT64 registryEpoch,
-    ID3D12Device* device,
-    UINT64 titleVa,
-    UINT64 cpuVa,
-    D3D12_ROOT_PARAMETER_TYPE paramType,
-    UINT64 currentEpoch,
-    const std::shared_ptr<PoolEntryData>& sp,
-    ResolvedRootGpuVa& out,
-    bool publishAlias) noexcept
+    const void* registryKey, UINT64 registryEpoch, ID3D12Device* device,
+    UINT64 titleVa, UINT64 cpuVa, D3D12_ROOT_PARAMETER_TYPE paramType,
+    UINT64 currentEpoch, const std::shared_ptr<PoolEntryData>& sp,
+    ResolvedRootGpuVa& out, bool publishAlias) noexcept
 {
-    if (!sp) {
-        return false;
-    }
+    if (!sp) return false;
     const UINT64 offset = cpuVa - sp->cpuBase;
     const UINT64 gpuMin = sp->gpuWrittenMinOffset.load(std::memory_order_acquire);
-    if (paramType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
-        if (offset < gpuMin) {
-            if (sp->writable && !sp->isDemandReserve) {
-                RefreshCpuUpdatedSrvRange(device, *sp, offset, gpuMin);
+    if (paramType == D3D12_ROOT_PARAMETER_TYPE_CBV) {
+        if ((cpuVa & 255ull) != 0ull) return false;
+        if (offset < gpuMin && sp->writable && !sp->isDemandReserve) {
+            const UINT64 committedBytes = ComputeCommittedBytesFromOffset(*sp, offset, (std::min)(sp->sizeBytes, gpuMin));
+            if (committedBytes > 0ull && ResolveCpuCbvFromUploadRing(device, currentEpoch, cpuVa, committedBytes, out)) {
+                return true;
             }
+        }
+    } else if (offset < gpuMin) {
+        if (sp->writable && !sp->isDemandReserve) RefreshCpuUpdatedSrvRange(device, *sp, offset, gpuMin);
+        if (paramType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
             LowerGpuWrittenOffset(*sp, offset & ~(kCoherencyPageBytes - 1ull));
         }
-        RecordAliasAndTls(registryKey, registryEpoch, device, titleVa, cpuVa, sp, currentEpoch, publishAlias);
-        FillResolved(*sp, cpuVa, out);
-        return true;
-    }
-    if (paramType == D3D12_ROOT_PARAMETER_TYPE_SRV) {
-        if (offset < gpuMin && sp->writable && !sp->isDemandReserve) {
-            RefreshCpuUpdatedSrvRange(device, *sp, offset, gpuMin);
-        }
-        RecordAliasAndTls(registryKey, registryEpoch, device, titleVa, cpuVa, sp, currentEpoch, publishAlias);
-        FillResolved(*sp, cpuVa, out);
-        return true;
-    }
-    // D3D12_ROOT_PARAMETER_TYPE_CBV:
-    if ((cpuVa & 255ull) != 0ull) {
-        return false;
-    }
-    // GPU-written, read-only, or demand-reserve ranges must read directly from the pool's GPU buffer.
-    if (offset >= gpuMin || !sp->writable || sp->isDemandReserve) {
-        RecordAliasAndTls(registryKey, registryEpoch, device, titleVa, cpuVa, sp, currentEpoch, publishAlias);
-        FillResolved(*sp, cpuVa, out);
-        return true;
-    }
-    // CPU-writable non-GPU-written CBV inside an existing pool entry: serve fresh bytes from upload ring.
-    const UINT64 committedBytes = ComputeCommittedBytesFromOffset(*sp, offset, (std::min)(sp->sizeBytes, gpuMin));
-    if (committedBytes > 0ull &&
-        ResolveCpuCbvFromUploadRing(device, currentEpoch, cpuVa, committedBytes, out)) {
-        return true;
     }
     RecordAliasAndTls(registryKey, registryEpoch, device, titleVa, cpuVa, sp, currentEpoch, publishAlias);
     FillResolved(*sp, cpuVa, out);
@@ -1785,99 +1670,47 @@ bool UmaRootBufferPool::FinalizeExistingEntryHit(
 }
 
 bool UmaRootBufferPool::TryLookupByCpuVaShared(
-    ID3D12Device* device,
-    UINT64 cpuVa,
-    bool needWritable,
-    UINT64 minRequiredBytes,
-    UINT64 currentEpoch,
+    ID3D12Device* device, UINT64 cpuVa, bool needWritable,
+    UINT64 minRequiredBytes, UINT64 currentEpoch,
     std::shared_ptr<PoolEntryData>& outEntry) noexcept
 {
     std::shared_lock<std::shared_mutex> lock(mutex_);
-    if (ownerDevice_ != device || entries_.empty()) {
-        return false;
-    }
-    auto nextIt = entries_.upper_bound(cpuVa);
-    if (nextIt == entries_.begin()) {
-        return false;
-    }
-    auto prevIt = std::prev(nextIt);
-    const auto& sp = prevIt->second;
-    if (!sp || sp->evicted.load(std::memory_order_acquire) || sp->epoch != currentEpoch) {
-        return false;
-    }
-    if (cpuVa < sp->cpuBase || cpuVa > sp->cpuBase + sp->sizeBytes ||
-        (sp->cpuBase + sp->sizeBytes - cpuVa) < minRequiredBytes) {
-        return false;
-    }
-    if (needWritable && !sp->writable) {
-        return false;
-    }
-    sp->lastUsedSeq.store(
-        useSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull,
-        std::memory_order_relaxed);
+    if (ownerDevice_ != device) return false;
+    auto sp = FindLivePoolEntryLocked<decltype(entries_), std::shared_ptr<PoolEntryData>>(
+        entries_, cpuVa, needWritable, minRequiredBytes, 0ull, currentEpoch);
+    if (!sp) return false;
+    sp->lastUsedSeq.store(useSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull, std::memory_order_relaxed);
     hits_.fetch_add(1ull, std::memory_order_relaxed);
-    outEntry = sp;
+    outEntry = std::move(sp);
     return true;
 }
 
 bool UmaRootBufferPool::TryFastLookupSharedEntry(
-    ID3D12Device* device,
-    UINT64 titleVa,
-    bool needWritable,
-    UINT64 minRequiredBytes,
-    UINT64 alignMask,
-    UINT64 currentEpoch,
-    std::shared_ptr<PoolEntryData>& outEntry,
-    UINT64& outCpuVa) noexcept
+    ID3D12Device* device, UINT64 titleVa, bool needWritable,
+    UINT64 minRequiredBytes, UINT64 alignMask, UINT64 currentEpoch,
+    std::shared_ptr<PoolEntryData>& outEntry, UINT64& outCpuVa) noexcept
 {
     outEntry.reset();
     outCpuVa = titleVa;
     std::shared_lock<std::shared_mutex> lock(mutex_);
-    if (ownerDevice_ != device || entries_.empty()) {
-        return false;
-    }
-    auto findInEntries = [&](UINT64 queryCpuVa) noexcept -> std::shared_ptr<PoolEntryData> {
-        if ((queryCpuVa & alignMask) != 0ull) {
-            return nullptr;
-        }
-        auto nextIt = entries_.upper_bound(queryCpuVa);
-        if (nextIt == entries_.begin()) {
-            return nullptr;
-        }
-        auto prevIt = std::prev(nextIt);
-        const auto& cand = prevIt->second;
-        if (!cand || cand->evicted.load(std::memory_order_acquire) || cand->epoch != currentEpoch) {
-            return nullptr;
-        }
-        if (queryCpuVa < cand->cpuBase || queryCpuVa > cand->cpuBase + cand->sizeBytes ||
-            (cand->cpuBase + cand->sizeBytes - queryCpuVa) < minRequiredBytes) {
-            return nullptr;
-        }
-        if (needWritable && !cand->writable) {
-            return nullptr;
-        }
-        return cand;
-    };
-    std::shared_ptr<PoolEntryData> sp = findInEntries(titleVa);
+    if (ownerDevice_ != device || entries_.empty()) return false;
+    std::shared_ptr<PoolEntryData> sp = FindLivePoolEntryLocked<decltype(entries_), std::shared_ptr<PoolEntryData>>(
+        entries_, titleVa, needWritable, minRequiredBytes, alignMask, currentEpoch);
     UINT64 resolvedCpuVa = titleVa;
     if (!sp && !aliasRanges_.empty()) {
         auto aliasNext = aliasRanges_.upper_bound(titleVa);
         if (aliasNext != aliasRanges_.begin()) {
-            auto aliasPrev = std::prev(aliasNext);
-            const auto& ar = aliasPrev->second;
+            const auto& ar = std::prev(aliasNext)->second;
             if (titleVa >= ar.titleBase && titleVa <= ar.titleBase + ar.sizeBytes &&
                 (ar.titleBase + ar.sizeBytes - titleVa) >= minRequiredBytes) {
                 resolvedCpuVa = ar.cpuBase + (titleVa - ar.titleBase);
-                sp = findInEntries(resolvedCpuVa);
+                sp = FindLivePoolEntryLocked<decltype(entries_), std::shared_ptr<PoolEntryData>>(
+                    entries_, resolvedCpuVa, needWritable, minRequiredBytes, alignMask, currentEpoch);
             }
         }
     }
-    if (!sp) {
-        return false;
-    }
-    sp->lastUsedSeq.store(
-        useSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull,
-        std::memory_order_relaxed);
+    if (!sp) return false;
+    sp->lastUsedSeq.store(useSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull, std::memory_order_relaxed);
     hits_.fetch_add(1ull, std::memory_order_relaxed);
     outEntry = std::move(sp);
     outCpuVa = resolvedCpuVa;
@@ -1945,6 +1778,21 @@ void UmaRootBufferPool::RetireEntryLocked(std::shared_ptr<PoolEntryData>&& victi
         try {
             retiredBytes_ += victim->sizeBytes;
             retiredEntries_.push_back(RetiredEntry{std::move(victim->resource), victim->sizeBytes});
+            if (retiredBytes_ > 32ull * 1024ull * 1024ull) {
+                size_t writePos = 0u;
+                for (size_t i = 0u; i < retiredEntries_.size(); ++i) {
+                    auto& e = retiredEntries_[i];
+                    if (!e.resource || pc_compat::pool_core::IsComExclusivelyOwned(e.resource.Get())) {
+                        retiredBytes_ = (retiredBytes_ >= e.sizeBytes) ? (retiredBytes_ - e.sizeBytes) : 0ull;
+                        continue;
+                    }
+                    if (writePos != i) {
+                        retiredEntries_[writePos] = std::move(e);
+                    }
+                    ++writePos;
+                }
+                retiredEntries_.resize(writePos);
+            }
             const UINT64 maxRetireBytes = (std::max)(maxPoolBytes_, 64ull * 1024ull * 1024ull);
             while (retiredEntries_.size() > kMaxRetiredHoldCount ||
                    (retiredEntries_.size() > kMinRetiredHoldCount && retiredBytes_ > maxRetireBytes)) {
@@ -1982,7 +1830,7 @@ void UmaRootBufferPool::FillResolved(
 
 bool UmaRootBufferPool::EnsureUploadPipelineLocked(ID3D12Device* device) noexcept
 {
-    if (uploadDevice_.Get() != device) {
+    const auto resetPipeline = [&]() noexcept {
         if (uploadStaging_ && uploadStagingMapped_) {
             const D3D12_RANGE emptyRange{0u, 0u};
             uploadStaging_->Unmap(0u, &emptyRange);
@@ -1996,45 +1844,28 @@ bool UmaRootBufferPool::EnsureUploadPipelineLocked(ID3D12Device* device) noexcep
         uploadQueue_.Reset();
         uploadDevice_.Reset();
         uploadFenceValue_ = 0ull;
-    }
-    if (uploadQueue_ && uploadAllocator_ && uploadList_ && uploadFence_) {
-        return true;
-    }
+    };
+    if (uploadDevice_.Get() != device) resetPipeline();
+    if (uploadQueue_ && uploadAllocator_ && uploadList_ && uploadFence_) return true;
+
     D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_COPY;
     D3D12_COMMAND_QUEUE_DESC qDesc{};
     qDesc.Type = listType;
-    HRESULT hr = device->CreateCommandQueue(&qDesc, IID_PPV_ARGS(uploadQueue_.GetAddressOf()));
-    if (FAILED(hr) || !uploadQueue_) {
+    if (FAILED(device->CreateCommandQueue(&qDesc, IID_PPV_ARGS(uploadQueue_.GetAddressOf()))) || !uploadQueue_) {
         listType = D3D12_COMMAND_LIST_TYPE_DIRECT;
         qDesc.Type = listType;
-        hr = device->CreateCommandQueue(&qDesc, IID_PPV_ARGS(uploadQueue_.GetAddressOf()));
-        if (FAILED(hr) || !uploadQueue_) {
+        if (FAILED(device->CreateCommandQueue(&qDesc, IID_PPV_ARGS(uploadQueue_.GetAddressOf()))) || !uploadQueue_) {
             return false;
         }
     }
-    if (FAILED(device->CreateCommandAllocator(listType, IID_PPV_ARGS(uploadAllocator_.GetAddressOf()))) ||
-        !uploadAllocator_) {
-        uploadQueue_.Reset();
+    if (FAILED(device->CreateCommandAllocator(listType, IID_PPV_ARGS(uploadAllocator_.GetAddressOf()))) || !uploadAllocator_ ||
+        FAILED(device->CreateCommandList(0u, listType, uploadAllocator_.Get(), nullptr, IID_PPV_ARGS(uploadList_.GetAddressOf()))) ||
+        !uploadList_ || FAILED(uploadList_->Close()) ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(uploadFence_.GetAddressOf()))) || !uploadFence_) {
+        resetPipeline();
         return false;
     }
-    if (FAILED(device->CreateCommandList(
-            0u, listType, uploadAllocator_.Get(), nullptr, IID_PPV_ARGS(uploadList_.GetAddressOf()))) ||
-        !uploadList_ || FAILED(uploadList_->Close())) {
-        uploadList_.Reset();
-        uploadAllocator_.Reset();
-        uploadQueue_.Reset();
-        return false;
-    }
-    if (FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(uploadFence_.GetAddressOf()))) ||
-        !uploadFence_) {
-        uploadList_.Reset();
-        uploadAllocator_.Reset();
-        uploadQueue_.Reset();
-        return false;
-    }
-    if (!uploadEvent_) {
-        uploadEvent_ = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    }
+    if (!uploadEvent_) uploadEvent_ = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
     uploadDevice_ = device;
     uploadFenceValue_ = 0ull;
     return true;
@@ -2042,42 +1873,20 @@ bool UmaRootBufferPool::EnsureUploadPipelineLocked(ID3D12Device* device) noexcep
 
 bool UmaRootBufferPool::EnsureStagingLocked(ID3D12Device* device, UINT64 requiredBytes) noexcept
 {
-    if (uploadStaging_ && uploadStagingMapped_ && uploadStagingCapacity_ >= requiredBytes) {
-        return true;
-    }
+    if (uploadStaging_ && uploadStagingMapped_ && uploadStagingCapacity_ >= requiredBytes) return true;
     UINT64 allocBytes = (std::max)(requiredBytes, 256ull * 1024ull);
-    if (allocBytes <= kMaxPersistentStagingBytes) {
-        allocBytes = std::bit_ceil(allocBytes);
-    }
-    D3D12_HEAP_PROPERTIES uploadHeap{};
-    uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
-    uploadHeap.CreationNodeMask = 1u;
-    uploadHeap.VisibleNodeMask = 1u;
-
-    D3D12_RESOURCE_DESC stagingDesc{};
-    stagingDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    stagingDesc.Width = allocBytes;
-    stagingDesc.Height = 1u;
-    stagingDesc.DepthOrArraySize = 1u;
-    stagingDesc.MipLevels = 1u;
-    stagingDesc.Format = DXGI_FORMAT_UNKNOWN;
-    stagingDesc.SampleDesc = {1u, 0u};
-    stagingDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    stagingDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-
+    if (allocBytes <= kMaxPersistentStagingBytes) allocBytes = std::bit_ceil(allocBytes);
     Microsoft::WRL::ComPtr<ID3D12Resource> newStaging;
-    if (FAILED(device->CreateCommittedResource(
-            &uploadHeap, D3D12_HEAP_FLAG_NONE, &stagingDesc,
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-            IID_PPV_ARGS(newStaging.GetAddressOf()))) ||
-        !newStaging) {
+    if (!CreateCommittedRootBuffer(
+            device, D3D12_HEAP_TYPE_UPLOAD, allocBytes,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, newStaging)) {
         return false;
     }
     void* mapped = nullptr;
     const D3D12_RANGE noRead{0u, 0u};
-    if (FAILED(newStaging->Map(0u, &noRead, &mapped)) || !mapped) {
-        return false;
-    }
+    if (FAILED(newStaging->Map(0u, &noRead, &mapped)) || !mapped) return false;
+    pc_compat::pool_core::AttachVramBudgetTag(
+        newStaging.Get(), allocBytes, pc_compat::pool_core::PoolBudgetKind::Staging);
     if (uploadStaging_ && uploadStagingMapped_) {
         const D3D12_RANGE emptyRange{0u, 0u};
         uploadStaging_->Unmap(0u, &emptyRange);
@@ -2089,58 +1898,49 @@ bool UmaRootBufferPool::EnsureStagingLocked(ID3D12Device* device, UINT64 require
 }
 
 bool UmaRootBufferPool::UploadUmaSlices(
-    ID3D12Device* device,
-    ID3D12Resource* destBuffer,
-    UINT64 chunkCpuBase,
-    std::span<const UploadSlice> slices) noexcept
+    ID3D12Device* device, ID3D12Resource* destBuffer,
+    UINT64 chunkCpuBase, std::span<const UploadSlice> slices) noexcept
 {
-    if (!device || !destBuffer || slices.empty()) {
-        return false;
-    }
+    if (!device || !destBuffer || slices.empty()) return false;
     UINT64 totalUploadBytes = 0ull;
-    for (const auto& s : slices) {
-        totalUploadBytes += s.bytes;
-    }
-    if (totalUploadBytes == 0ull) {
-        return false;
-    }
+    for (const auto& s : slices) totalUploadBytes += s.bytes;
+    if (totalUploadBytes == 0ull) return false;
 
     std::lock_guard<std::mutex> lock(uploadMutex_);
-    if (!EnsureUploadPipelineLocked(device) || !EnsureStagingLocked(device, totalUploadBytes)) {
-        return false;
-    }
+    if (!EnsureUploadPipelineLocked(device) || !EnsureStagingLocked(device, totalUploadBytes)) return false;
     auto* mapped = static_cast<unsigned char*>(uploadStagingMapped_);
     UINT64 stagingOffset = 0ull;
     for (const auto& s : slices) {
         if (!pc_compat::uma_upload_detail::CopyUmaBytesGuarded(
                 reinterpret_cast<const void*>(static_cast<uintptr_t>(chunkCpuBase + s.offset)),
-                mapped + stagingOffset,
-                static_cast<SIZE_T>(s.bytes))) {
+                mapped + stagingOffset, static_cast<SIZE_T>(s.bytes))) {
             return false;
         }
         stagingOffset += s.bytes;
     }
-    if (FAILED(uploadAllocator_->Reset()) ||
-        FAILED(uploadList_->Reset(uploadAllocator_.Get(), nullptr))) {
-        return false;
-    }
-    // Dest buffer is created in D3D12_RESOURCE_STATE_COMMON; CopyBufferRegion
-    // implicitly promotes it to COPY_DEST and decays back to COMMON on completion.
+    if (FAILED(uploadAllocator_->Reset()) || FAILED(uploadList_->Reset(uploadAllocator_.Get(), nullptr))) return false;
     stagingOffset = 0ull;
     for (const auto& s : slices) {
         uploadList_->CopyBufferRegion(destBuffer, s.offset, uploadStaging_.Get(), stagingOffset, s.bytes);
         stagingOffset += s.bytes;
     }
-    if (FAILED(uploadList_->Close())) {
-        return false;
-    }
+    if (FAILED(uploadList_->Close())) return false;
     ID3D12CommandList* lists[1]{uploadList_.Get()};
     uploadQueue_->ExecuteCommandLists(1u, lists);
     const UINT64 target = ++uploadFenceValue_;
-    if (FAILED(uploadQueue_->Signal(uploadFence_.Get(), target))) {
-        return false;
+    if (FAILED(uploadQueue_->Signal(uploadFence_.Get(), target))) return false;
+    const bool waitOk = SUCCEEDED(pc_compat::WaitForFenceWithEvent(uploadFence_.Get(), target, uploadEvent_, INFINITE));
+    // Shed oversized (> kMaxPersistentStagingBytes) synchronous staging immediately once the GPU copy finishes.
+    if (waitOk && uploadStaging_ && uploadStagingCapacity_ > kMaxPersistentStagingBytes) {
+        if (uploadStagingMapped_) {
+            const D3D12_RANGE emptyRange{0u, 0u};
+            uploadStaging_->Unmap(0u, &emptyRange);
+            uploadStagingMapped_ = nullptr;
+        }
+        uploadStaging_.Reset();
+        uploadStagingCapacity_ = 0ull;
     }
-    return SUCCEEDED(pc_compat::WaitForFenceWithEvent(uploadFence_.Get(), target, uploadEvent_, INFINITE));
+    return waitOk;
 }
 
 HRESULT ComputePipelineRegistry::Register(

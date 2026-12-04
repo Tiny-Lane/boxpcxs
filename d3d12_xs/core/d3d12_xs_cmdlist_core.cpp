@@ -728,6 +728,7 @@ void SwapAndReleaseClosedListLeases(
     std::vector<ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease>> releasedLeases;
     std::vector<ComPtr<IUnknown>> releasedPrefixes;
     std::vector<ComPtr<IUnknown>> releasedClearLeases;
+    std::vector<pc_compat::scarlett_pipeline::MappedVertexUploadChunk> releasedVbChunks;
     {
         AcquireSRWLockExclusive(tokenLock);
         auto* const self = static_cast<ScarlettCommandList*>(*listPtr);
@@ -736,6 +737,7 @@ void SwapAndReleaseClosedListLeases(
             releasedLeases.swap(self->dynamicTableLeases);
             self->dynamicTableLeasesGeneration = 0ull;
             releasedPrefixes.swap(self->recordingPrefixes);
+            self->vertexBufferStaging.DetachRecycledChunks(releasedVbChunks);
             if (side) {
                 releasedClearLeases.swap(side->retainedClearLeases);
             }
@@ -745,9 +747,12 @@ void SwapAndReleaseClosedListLeases(
         *sidePtr = nullptr;
         ReleaseSRWLockExclusive(tokenLock);
     }
+    const std::uint64_t reclaimedCount = static_cast<std::uint64_t>(
+        releasedLeases.size() + releasedPrefixes.size() +
+        releasedClearLeases.size() + releasedVbChunks.size());
+    pc_compat::scarlett_pipeline::VertexBufferStagingPool::ReleaseDetachedChunks(releasedVbChunks);
     if (outReclaimedLeases) {
-        *outReclaimedLeases = static_cast<std::uint64_t>(
-            releasedLeases.size() + releasedPrefixes.size() + releasedClearLeases.size());
+        *outReclaimedLeases = reclaimedCount;
     }
 }
 
@@ -1062,9 +1067,13 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
     self->closed = SUCCEEDED(hr);
     if (self->closed) {
         NoteHeldQueueProgress();
+        if (keptNativeOpen && !self->vertexBufferStaging.recycledChunks.empty()) {
+            self->vertexBufferStaging.NoteUnusedReset(/*allowKeepWarm=*/true);
+        }
         const bool hasRetainedLeases =
             !self->dynamicTableLeases.empty() ||
             !self->recordingPrefixes.empty() ||
+            !self->vertexBufferStaging.recycledChunks.empty() ||
             (side && !side->retainedClearLeases.empty());
         if (hasRetainedLeases && self->allocator && (!side || !side->sealingValuePrefix)) {
             CommandListCoreSideState* const reclaimSide = side ? side : GetOrCreateSideState(self);
@@ -1507,6 +1516,8 @@ HRESULT ResetCommandListWithInitialState(
             self->vertexBufferStaging.pendingIbUnbindRequested;
         if (vbStagingUsed) {
             self->vertexBufferStaging.Reset(recordingRetired);
+        } else if (!self->vertexBufferStaging.recycledChunks.empty()) {
+            self->vertexBufferStaging.NoteUnusedReset(recordingRetired);
         }
         if (self->lastStagedVbVa != 0ull || vbStagingUsed) {
             self->lastStagedVbVa = 0;
@@ -1519,6 +1530,8 @@ HRESULT ResetCommandListWithInitialState(
             self->lastNativeIbView = {};
         }
         self->ClearStagedIbFastCache();
+    } else if (!self->vertexBufferStaging.recycledChunks.empty()) {
+        self->vertexBufferStaging.NoteUnusedReset(recordingRetired);
     }
     if ((dirty & kDirtyDescHeaps) != 0u) {
         ClearVectorCapped(self->boundDescriptorHeaps, 1024u);

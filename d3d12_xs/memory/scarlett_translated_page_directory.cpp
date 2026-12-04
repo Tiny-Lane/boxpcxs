@@ -1188,6 +1188,14 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.titleBufferCopyCount = 0u;
     ++m.recordingWindowRevision;
     m.recordingWindowRevisionAtomic.store(m.recordingWindowRevision, std::memory_order_release);
+    AcquireSRWLockExclusive(&m.framePreparedLock);
+    m.framePreparedWindows.clear();
+    m.framePreparedNativeAddresses.clear();
+    m.framePreparedFrame = UINT64_MAX;
+    m.framePreparedDirRev = UINT64_MAX;
+    m.framePreparedMapGen = UINT64_MAX;
+    m.framePreparedPoolGen = UINT64_MAX;
+    ReleaseSRWLockExclusive(&m.framePreparedLock);
     m.gpuDirectorySynced = false;
     m.faultPagesMappedTotal = 0u;
     m.frameFaultPagesServiced = 0u;

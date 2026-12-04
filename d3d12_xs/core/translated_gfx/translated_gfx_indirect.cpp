@@ -20,6 +20,7 @@ namespace gfx = pc_compat::translated_gfx;
 constexpr UINT kXboxDispatchXArgType = 0x68u;
 constexpr UINT kXboxDispatchMeshXArgType = 0x6Bu;
 constexpr UINT kInitialIndirectClampScratchBytes = 256u * 1024u;
+constexpr UINT kMaxLiveBatchAutoGrowScratchBytes = 2u * 1024u * 1024u;
 constexpr UINT kMaxIndirectClampScratchBytes = 64u * 1024u * 1024u;
 
 struct IndirectClampPassCache {
@@ -459,6 +460,7 @@ struct RecentIndirectBatchInputs {
         ID3D12Resource* primaryCount,
         UINT64 primaryCountBaseShift,
         bool wantUploadOnly,
+        UINT maxCrossListPrime,
         pc_compat::ScarlettIndirectClampPass::LiveBatchInputSpec* outSpecs,
         UINT maxSpecs) noexcept
     {
@@ -490,14 +492,16 @@ struct RecentIndirectBatchInputs {
             outSpecs[outCount++] = pc_compat::ScarlettIndirectClampPass::LiveBatchInputSpec{
                 e.resource, e.baseShift, !e.isUploadHeap};
         }
-        // Safely prime from prior command-list hot indirect inputs by verifying live
-        // residency via resourceRegistry->ResolveByNative (opaque key lookup, zero raw deref).
-        if (cur.resourceRegistry && crossListCount > 0u && outCount < maxSpecs) {
+        // Safely prime from prior command-list hot indirect inputs in the same
+        // domain (compute vs graphics) by verifying live residency via
+        // resourceRegistry->ResolveByNative (opaque key lookup, zero raw deref).
+        if (cur.resourceRegistry && crossListCount > 0u && maxCrossListPrime > 0u && outCount < maxSpecs) {
             pc_compat::ScarlettResourceAddressRegistry::ResolveOptions regOpts{};
             regOpts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
             regOpts.includeProxy = false;
             regOpts.includeNative = true;
-            for (UINT i = 0u; i < crossListCount && outCount < maxSpecs; ++i) {
+            UINT crossAdded = 0u;
+            for (UINT i = 0u; i < crossListCount && outCount < maxSpecs && crossAdded < maxCrossListPrime; ++i) {
                 const auto& e = crossListEntries[i];
                 if (!e.resource || alreadyOut(e.resource, e.baseShift)) {
                     continue;
@@ -519,12 +523,22 @@ struct RecentIndirectBatchInputs {
                 }
                 outSpecs[outCount++] = pc_compat::ScarlettIndirectClampPass::LiveBatchInputSpec{
                     regEntry.native.Get(), e.baseShift, !e.isUploadHeap};
+                ++crossAdded;
             }
         }
         return outCount;
     }
 };
-thread_local RecentIndirectBatchInputs g_recentIndirectBatchInputs{};
+// Keep compute and graphics indirect input histories disjoint so compute cull
+// dispatches do not pre-bind downstream graphics argument buffers (which they
+// themselves write, triggering LiveBatchInputsMayBeWritten self-closes).
+thread_local RecentIndirectBatchInputs g_recentComputeIndirectBatchInputs{};
+thread_local RecentIndirectBatchInputs g_recentGraphicsIndirectBatchInputs{};
+
+RecentIndirectBatchInputs& GetRecentIndirectBatchInputs(bool isComputeDispatch) noexcept
+{
+    return isComputeDispatch ? g_recentComputeIndirectBatchInputs : g_recentGraphicsIndirectBatchInputs;
+}
 
 // Buffer-only indirect batch epoch. Texture/RT/DS state transitions, post-submit
 // CPU completion writes, and unrelated GPU frame markers do not mutate indirect inputs.
@@ -553,17 +567,19 @@ UINT64 SplitRawViewBaseShift(UINT64 offsetBytes, UINT64 spanBytes) noexcept
 
 void RecordRecentIndirectInputs(
     const ScarlettCommandList& list,
+    bool isComputeDispatch,
     const ResolvedIndirectBuffer& resolvedArg,
     UINT64 chunkSrcOffset,
     UINT64 clampArgBytes,
     bool hasCount,
     const ResolvedIndirectBuffer& resolvedCount) noexcept
 {
+    auto& recent = GetRecentIndirectBatchInputs(isComputeDispatch);
     const UINT64 argBaseShift = SplitRawViewBaseShift(chunkSrcOffset, clampArgBytes);
-    g_recentIndirectBatchInputs.Record(list, resolvedArg.resource.Get(), argBaseShift, resolvedArg.isUploadHeap);
+    recent.Record(list, resolvedArg.resource.Get(), argBaseShift, resolvedArg.isUploadHeap);
     if (hasCount && resolvedCount.resource) {
         const UINT64 cntBaseShift = SplitRawViewBaseShift(resolvedCount.byteOffset, 4ull);
-        g_recentIndirectBatchInputs.Record(list, resolvedCount.resource.Get(), cntBaseShift, resolvedCount.isUploadHeap);
+        recent.Record(list, resolvedCount.resource.Get(), cntBaseShift, resolvedCount.isUploadHeap);
     }
 }
 
@@ -687,7 +703,8 @@ bool PrepareIndirectCommandSignature(
 bool EnsureIndirectClampScratchAndReserve(
     ScarlettCommandList& list,
     UINT requiredBytes,
-    UINT64& outClampedOffset) noexcept
+    UINT64& outClampedOffset,
+    bool growOnWrap = false) noexcept
 try
 {
     outClampedOffset = 0ull;
@@ -737,7 +754,10 @@ try
         return false;
     }
     if (!list.indirectClampScratch->TryReserveRange(alignedReq, outClampedOffset)) {
-        if (alignedReq <= list.indirectClampScratch->CapacityBytes()) {
+        const UINT prevCap = list.indirectClampScratch->CapacityBytes();
+        const bool shouldGrowForBatch =
+            growOnWrap && prevCap < kMaxLiveBatchAutoGrowScratchBytes;
+        if (!shouldGrowForBatch && alignedReq <= prevCap) {
             list.indirectClampScratch->ResetCursor();
             if (list.indirectClampScratch->TryReserveRange(alignedReq, outClampedOffset)) {
                 return RetainIndirectClampScratch(
@@ -749,7 +769,6 @@ try
             return false;
         }
         list.indirectClampPass->FinalizeListToCommon(list.desktop.Get(), *list.indirectClampScratch);
-        const UINT prevCap = list.indirectClampScratch->CapacityBytes();
         const UINT64 doubled = static_cast<UINT64>(prevCap) * 2ull;
         const UINT64 target = (std::min)(
             static_cast<UINT64>(kMaxIndirectClampScratchBytes),
@@ -938,6 +957,7 @@ bool ClampIndirectChunk(
 
     // Fast path: append to an already-open live batch in the exact same write/barrier
     // epoch with zero additional GPU dispatches or resource barriers.
+    bool batchOverflowedScratch = false;
     if (canAppendToLiveBatch &&
         clampRestoreCount == 0u &&
         list.indirectClampPass &&
@@ -975,7 +995,7 @@ bool ClampIndirectChunk(
                             outClampedOffset = reservedOffset;
                             outAppendedClamp = true;
                             RecordRecentIndirectInputs(
-                                list, ctx.resolvedArg, chunkSrcOffset, clampArgBytes,
+                                list, ctx.isComputeDispatch, ctx.resolvedArg, chunkSrcOffset, clampArgBytes,
                                 ctx.hasCount, ctx.resolvedCount);
                             g_translatedIndirectCounters.batchAppends.fetch_add(
                                 1ull, std::memory_order_relaxed);
@@ -990,6 +1010,8 @@ bool ClampIndirectChunk(
             }
         } else if (!compatibleMutability) {
             appendStatus = AppendStatus::InputLayoutChanged;
+        } else if (reqBytes <= capBytes && usedBytes > (capBytes - reqBytes)) {
+            batchOverflowedScratch = true;
         }
         list.indirectClampScratch->CloseLiveBatch();
     } else if (hadOpenBatch) {
@@ -1007,7 +1029,8 @@ bool ClampIndirectChunk(
         }
     }
 
-    if (!EnsureIndirectClampScratchAndReserve(list, static_cast<UINT>(clampReqBytes64), outClampedOffset)) {
+    if (!EnsureIndirectClampScratchAndReserve(
+            list, static_cast<UINT>(clampReqBytes64), outClampedOffset, batchOverflowedScratch)) {
         return false;
     }
     clampOpts.dstArgsOffsetBytes = outClampedOffset;
@@ -1027,7 +1050,8 @@ bool ClampIndirectChunk(
             const UINT64 primaryCountShift =
                 ctx.hasCount ? SplitRawViewBaseShift(ctx.resolvedCount.byteOffset, 4ull) : 0ull;
             std::array<IndirectConversion::LiveBatchInputSpec, IndirectConversion::kMaxBatchInputBuffers> extraInputs{};
-            const UINT extraInputCount = g_recentIndirectBatchInputs.CollectCompatibleExtras(
+            const UINT maxCrossListPrime = ctx.isComputeDispatch ? 4u : 8u;
+            const UINT extraInputCount = GetRecentIndirectBatchInputs(ctx.isComputeDispatch).CollectCompatibleExtras(
                 list,
                 firstJob.source,
                 primaryArgShift,
@@ -1035,6 +1059,7 @@ bool ClampIndirectChunk(
                 firstJob.count,
                 primaryCountShift,
                 ctx.allInputsGpuImmutableUpload,
+                maxCrossListPrime,
                 extraInputs.data(),
                 static_cast<UINT>(extraInputs.size()));
             const UINT64 openEpoch = ctx.allInputsGpuImmutableUpload ? uploadEpoch : batchEpoch;
@@ -1052,7 +1077,7 @@ bool ClampIndirectChunk(
                 firstJob);
             if (SUCCEEDED(openHr)) {
                 RecordRecentIndirectInputs(
-                    list, ctx.resolvedArg, chunkSrcOffset, clampArgBytes,
+                    list, ctx.isComputeDispatch, ctx.resolvedArg, chunkSrcOffset, clampArgBytes,
                     ctx.hasCount, ctx.resolvedCount);
                 list.computeRecording.InvalidateDesktopPipeline();
                 g_translatedIndirectCounters.batchOpens.fetch_add(1ull, std::memory_order_relaxed);
@@ -1082,7 +1107,7 @@ bool ClampIndirectChunk(
                 1ull, std::memory_order_relaxed);
         }
         RecordRecentIndirectInputs(
-            list, ctx.resolvedArg, chunkSrcOffset, clampArgBytes,
+            list, ctx.isComputeDispatch, ctx.resolvedArg, chunkSrcOffset, clampArgBytes,
             ctx.hasCount, ctx.resolvedCount);
     }
     return SUCCEEDED(clampHr);

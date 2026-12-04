@@ -42,9 +42,16 @@ inline HRESULT ScarlettUmaUploader::CreateUploadStagingBuffer(
         D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         D3D12_RESOURCE_FLAG_NONE,
     };
-    return device_->CreateCommittedResource(
+    const HRESULT hr = device_->CreateCommittedResource(
         &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
         IID_PPV_ARGS(outStaging.GetAddressOf()));
+    if (SUCCEEDED(hr) && outStaging) {
+        pool_core::AttachVramBudgetTag(
+            outStaging.Get(),
+            (std::max)(bytes, 64ull * 1024ull),
+            pool_core::PoolBudgetKind::Staging);
+    }
+    return hr;
 }
 
 inline HRESULT ScarlettUmaUploader::CreateMappedStaging(UINT64 bytes, StagingAllocation& allocation) noexcept

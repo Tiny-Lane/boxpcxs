@@ -1272,9 +1272,11 @@ struct ScarlettCommandList {
             }
             return;
         }
-        if (indirectClampScratch && indirectClampScratch->LiveBatchTracksResource(targetResource)) {
-            ++indirectClampBarrierEpoch;
-            indirectClampScratch->CloseLiveBatch();
+        if (indirectClampScratch) {
+            // Evict only the modified resource slot so future appends reading
+            // targetResource fail InputLayoutChanged and reopen cleanly after
+            // this write/barrier, while unrelated live-batch inputs stay open.
+            (void)indirectClampScratch->InvalidateLiveBatchResource(targetResource);
         }
     }
     void NoteRestoredAttachmentTargets(uint64_t targetHash) noexcept

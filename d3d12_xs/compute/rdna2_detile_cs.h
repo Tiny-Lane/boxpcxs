@@ -155,6 +155,10 @@ public:
         std::vector<BakedUploadInput>& outBaked,
         HRESULT* outResults = nullptr) noexcept;
 
+    // Reclaim idle exclusively-owned UPLOAD/UAV chunks (and active chunks when dropActiveIfIdle).
+    // Returns freed UPLOAD staging bytes; optional outFreedUavBytes receives freed DEFAULT UAV bytes.
+    UINT64 TrimIdleChunks(bool dropActiveIfIdle = false, UINT64* outFreedUavBytes = nullptr) noexcept;
+
     Stats SnapshotStats() const noexcept;
 
 private:
@@ -163,15 +167,15 @@ private:
     struct SharedDevicePsoEntry;
 
     static constexpr UINT64 kInitialUploadChunkBytes = 1ull * 1024ull * 1024ull;
-    static constexpr UINT64 kMaxUploadChunkBytes = 16ull * 1024ull * 1024ull;
+    static constexpr UINT64 kMaxUploadChunkBytes = 8ull * 1024ull * 1024ull;
     static constexpr UINT64 kMaxPooledUploadBytes = kMaxUploadChunkBytes;
-    static constexpr size_t kMaxRetiredUploadChunks = 4u;
+    static constexpr size_t kMaxRetiredUploadChunks = 2u;
     static constexpr UINT64 kInitialUavChunkBytes = 1ull * 1024ull * 1024ull;
-    static constexpr UINT64 kMaxUavChunkBytes = 16ull * 1024ull * 1024ull;
+    static constexpr UINT64 kMaxUavChunkBytes = 8ull * 1024ull * 1024ull;
     static constexpr UINT64 kMaxPooledUavSliceBytes = kMaxUavChunkBytes;
-    static constexpr size_t kMaxRetiredUavChunks = 4u;
-    static constexpr size_t kMaxPooledUavBuffers = 8u;
-    static constexpr UINT64 kMaxPooledUavTotalBytes = 64ull * 1024ull * 1024ull;
+    static constexpr size_t kMaxRetiredUavChunks = 2u;
+    static constexpr size_t kMaxPooledUavBuffers = 4u;
+    static constexpr UINT64 kMaxPooledUavTotalBytes = 32ull * 1024ull * 1024ull;
 
     struct MappedUploadChunk {
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
@@ -384,6 +388,7 @@ public:
         std::vector<HRESULT>* outJobResults = nullptr) noexcept;
 
     size_t PollCompleted() noexcept;
+    UINT64 TrimIdleStaging(bool dropActiveIfIdle = true) noexcept;
     HRESULT WaitForFence(UINT64 fenceValue, DWORD timeoutMs = INFINITE) noexcept;
     // Zero-CPU-stall GPU-side fence wait on a consumer Direct or Compute queue.
     HRESULT QueueGpuWait(
@@ -467,6 +472,7 @@ private:
     std::atomic<UINT64> coalescedBatches_{0u};
     std::atomic<UINT64> bakedJobs_{0u};
     std::atomic<UINT64> bakedBytes_{0u};
+    std::atomic<UINT64> lastSubmitTickMs_{0u};
     std::atomic<bool> unpacedLoadingMode_{false};
 };
 

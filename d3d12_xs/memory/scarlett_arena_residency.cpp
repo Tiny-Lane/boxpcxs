@@ -50,6 +50,76 @@ std::atomic<void*> g_submissionDrainContext{nullptr};
     return (std::clamp)(config.ordinaryUavWindowBytes, kMinWindow, kMaxWindow);
 }
 
+template <typename MapT>
+[[nodiscard]] const typename MapT::value_type* FindCoveringWindowEntry(
+    const MapT& windows,
+    uint64_t firstPage,
+    uint64_t endPage,
+    bool requireWritable) noexcept
+{
+    if (windows.empty()) {
+        return nullptr;
+    }
+    auto it = windows.upper_bound(firstPage);
+    for (size_t steps = 0u; steps < 8u && it != windows.begin(); ++steps) {
+        --it;
+        if (it->first > firstPage) {
+            continue;
+        }
+        const auto& w = it->second;
+        if (w.endPage >= endPage &&
+            (!requireWritable || w.writableOpened) &&
+            (it->first == firstPage || !w.hasRefusedHole)) {
+            return &(*it);
+        }
+    }
+    return nullptr;
+}
+
+void ComputeFrameWindowRoRanges(
+    uint64_t firstPage,
+    uint64_t endPage,
+    uint64_t& outCanonFirst,
+    uint64_t& outCanonLast,
+    uint64_t& outAltFirst,
+    uint64_t& outAltLast) noexcept
+{
+    constexpr uint64_t kPage = ScarlettTranslatedPageDirectory::kPageBytes;
+    constexpr uint32_t kShift = ScarlettTranslatedPageDirectory::kPageShift;
+    const uint64_t rawFirst = firstPage << kShift;
+    const uint64_t rawLast = (endPage - 1ull) << kShift;
+    const uint64_t cFirst = CanonicalizeStreamingPageAddress(rawFirst);
+    const uint64_t cLast = CanonicalizeStreamingPageAddress(rawLast);
+    outCanonFirst = (std::min)(cFirst, cLast);
+    outCanonLast = (std::max)(cFirst, cLast);
+    outAltFirst = 0ull;
+    outAltLast = 0ull;
+    const uint64_t spanBytes = (endPage - firstPage) << kShift;
+    if (IsAddressInStreamingPagePool(rawFirst, spanBytes)) {
+        return;
+    }
+    const uint64_t aFirstRaw = TranslateScarlettUmaAlias(rawFirst);
+    const uint64_t aLastRaw = (rawLast == rawFirst)
+        ? aFirstRaw
+        : TranslateScarlettUmaAlias(rawLast);
+    const uint64_t aFirst = (aFirstRaw >= 0x10000ull) ? (aFirstRaw & ~(kPage - 1ull)) : 0ull;
+    const uint64_t aLast = (aLastRaw >= 0x10000ull) ? (aLastRaw & ~(kPage - 1ull)) : 0ull;
+    if (rawFirst != rawLast) {
+        const bool firstHas = (aFirst >= 0x10000ull);
+        const bool lastHas = (aLast >= 0x10000ull);
+        if (firstHas != lastHas ||
+            (firstHas && (aFirst - rawFirst) != (aLast - rawLast))) {
+            outAltFirst = 1ull;
+            outAltLast = UINT64_MAX;
+            return;
+        }
+    }
+    if (aFirst >= 0x10000ull && (aFirst != rawFirst || aLast != rawLast)) {
+        outAltFirst = (std::min)(aFirst, aLast);
+        outAltLast = (std::max)(aFirst, aLast);
+    }
+}
+
 [[nodiscard]] uint64_t ResolveBuilderWrittenWindowBytes(
     const ScarlettTranslatedPageDirectory::Config& config,
     const ScarlettTranslatedPageDirectory::DispatchPrepareRequest& req,
@@ -2172,10 +2242,8 @@ bool ScarlettTranslatedPageDirectory::Impl::MapAndRefreshWindow(
     };
     refreshWindowEpoch();
     if (refs) {
-        const auto cached = refs->preparedArenaWindows.find(firstPage);
-        if (cached != refs->preparedArenaWindows.end() &&
-            cached->second.endPage >= endPage &&
-            (!openedForWrite || cached->second.writableOpened)) {
+        if (const auto* cached = FindCoveringWindowEntry(
+                refs->preparedArenaWindows, firstPage, endPage, openedForWrite)) {
             arenaRecordingWindowHits.fetch_add(1ull, std::memory_order_relaxed);
             arenaRecordingWindowPagesAvoided.fetch_add(endPage - firstPage, std::memory_order_relaxed);
             return cached->second.firstMapped;
@@ -2233,18 +2301,48 @@ bool ScarlettTranslatedPageDirectory::Impl::MapAndRefreshWindow(
     if (fullyPreparedWindow && allRefreshed &&
         mapped_identity::MappingGeneration() == mappingGen &&
         (!addressRanges || addressRanges->Generation() == poolGen)) {
+        const uint64_t preVerifyRoFaultSeq =
+            ScarlettReadOnlyPageGuard::SharedInstance().CurrentFaultLogSeq();
         anyNativePage = false;
+        bool anyRefusedHole = false;
+        bool hasRoGuardedPages = false;
+        bool hasNonRoArenaPages = false;
+        uint32_t nonRoWwStripeMask = 0u;
+        std::vector<std::pair<uint64_t, std::weak_ptr<const void>>> windowArenaLeases;
+        try {
+            windowArenaLeases.reserve(mappedArenaPagesToRefresh.size());
+        } catch (...) {
+        }
         for (uint64_t page = firstPage; page < endPage; ++page) {
             if (IsNativeTitlePageLocked(page)) {
                 anyNativePage = true;
                 continue;
             }
             if (refusedPages.contains(page)) {
+                anyRefusedHole = true;
                 continue;
             }
             const auto it = heldArenaPages.find(page);
             if (it == heldArenaPages.end() || it->second.IsInitialDeferred() ||
                 it->second.lastLookedFrame != frameIndex || !refs->pages.contains(page)) {
+                fullyPreparedWindow = false;
+                break;
+            }
+            if (it->second.readOnlyGuardTracked) {
+                hasRoGuardedPages = true;
+            } else {
+                hasNonRoArenaPages = true;
+                nonRoWwStripeMask |= ScarlettWriteWatchJournal::ComputeStripeMask(
+                    static_cast<uintptr_t>(page << kPageShift), kPageBytes);
+            }
+            if (it->second.lifetimeLease) {
+                try {
+                    windowArenaLeases.emplace_back(page, std::weak_ptr<const void>(it->second.lifetimeLease));
+                } catch (...) {
+                    fullyPreparedWindow = false;
+                    break;
+                }
+            } else {
                 fullyPreparedWindow = false;
                 break;
             }
@@ -2254,18 +2352,72 @@ bool ScarlettTranslatedPageDirectory::Impl::MapAndRefreshWindow(
             const bool winWritable = !anyNativePage || openedForWrite;
             try {
                 auto [it, inserted] = refs->preparedArenaWindows.try_emplace(
-                    firstPage, RecordingReferences::PreparedWindow{endPage, winWritable, firstMapped});
+                    firstPage,
+                    RecordingReferences::PreparedWindow{endPage, winWritable, firstMapped, anyRefusedHole});
                 if (!inserted) {
                     if (endPage > it->second.endPage) {
                         it->second.endPage = endPage;
                         it->second.writableOpened = winWritable;
                         it->second.firstMapped = firstMapped;
+                        it->second.hasRefusedHole = anyRefusedHole;
                     } else if (winWritable) {
                         it->second.writableOpened = true;
                     }
                 }
             } catch (...) {
             }
+
+            // Publish into the directory-wide current-frame window cache so subsequent
+            // fresh command lists in the same frame hit TryFastLockFreeDispatchPrepare
+            // without taking Impl::mutex or re-walking RefreshArenaPagesBatch.
+            FramePreparedWindowEntry sharedEntry{};
+            sharedEntry.endPage = endPage;
+            sharedEntry.roFaultLogSeq = hasRoGuardedPages ? preVerifyRoFaultSeq : 0ull;
+            if (hasRoGuardedPages) {
+                ComputeFrameWindowRoRanges(
+                    firstPage, endPage,
+                    sharedEntry.canonFirst64k, sharedEntry.canonLast64k,
+                    sharedEntry.altFirst64k, sharedEntry.altLast64k);
+            }
+            sharedEntry.wwStripeMask = (hasNonRoArenaPages && writeWatchJournal) ? nonRoWwStripeMask : 0u;
+            sharedEntry.wwStripeEpochSum = (sharedEntry.wwStripeMask != 0u)
+                ? writeWatchJournal->StripeDirtyEpochSum(sharedEntry.wwStripeMask)
+                : 0ull;
+            sharedEntry.writableOpened = winWritable;
+            sharedEntry.firstMapped = firstMapped;
+            sharedEntry.hasRefusedHole = anyRefusedHole;
+            sharedEntry.hasRoGuardedPages = hasRoGuardedPages;
+            sharedEntry.hasNonRoArenaPages = hasNonRoArenaPages;
+            sharedEntry.arenaPageLeases = std::move(windowArenaLeases);
+
+            AcquireSRWLockExclusive(&framePreparedLock);
+            if (framePreparedFrame != frameIndex ||
+                framePreparedDirRev != recordingWindowRevision ||
+                framePreparedMapGen != mappingGen ||
+                framePreparedPoolGen != poolGen) {
+                framePreparedWindows.clear();
+                framePreparedNativeAddresses.clear();
+                framePreparedFrame = frameIndex;
+                framePreparedDirRev = recordingWindowRevision;
+                framePreparedMapGen = mappingGen;
+                framePreparedPoolGen = poolGen;
+            }
+            try {
+                const auto existing = framePreparedWindows.find(firstPage);
+                if (existing != framePreparedWindows.end()) {
+                    if (sharedEntry.endPage > existing->second.endPage) {
+                        existing->second = std::move(sharedEntry);
+                    } else if (sharedEntry.endPage == existing->second.endPage) {
+                        sharedEntry.writableOpened =
+                            sharedEntry.writableOpened || existing->second.writableOpened;
+                        existing->second = std::move(sharedEntry);
+                    }
+                } else if (framePreparedWindows.size() < kMaxFramePreparedWindows) {
+                    framePreparedWindows.emplace(firstPage, std::move(sharedEntry));
+                }
+            } catch (...) {
+            }
+            ReleaseSRWLockExclusive(&framePreparedLock);
         }
     }
     return firstMapped;
@@ -2428,15 +2580,163 @@ ScarlettTranslatedPageDirectory::Impl::TryFastLockFreeDispatchPrepare(
         refs->preparedMappingGeneration == mapGen &&
         refs->preparedPoolGeneration == poolGen;
 
-    auto isPageWindowCovered = [&](uint64_t firstPage, uint64_t endPage,
-                                   bool requireWritable) noexcept -> bool {
-        if (!refsEpochValid) {
+    auto& roGuard = ScarlettReadOnlyPageGuard::SharedInstance();
+    struct SharedFrameCacheGuard {
+        SRWLOCK* lock = nullptr;
+        bool held = false;
+        void Acquire(SRWLOCK* l) noexcept {
+            if (!held) {
+                lock = l;
+                AcquireSRWLockShared(lock);
+                held = true;
+            }
+        }
+        void Release() noexcept {
+            if (held) {
+                ReleaseSRWLockShared(lock);
+                held = false;
+            }
+        }
+        ~SharedFrameCacheGuard() noexcept {
+            Release();
+        }
+    } sharedCacheGuard;
+
+    bool sharedEpochChecked = false;
+    bool sharedEpochValid = false;
+    bool usedSharedFrameCache = false;
+    std::vector<std::pair<uint64_t, std::shared_ptr<const void>>> pendingPins;
+    std::vector<std::pair<uint64_t, RecordingReferences::PreparedWindow>> pendingRefWindows;
+    std::vector<uint64_t> pendingRefNativeAddrs;
+
+    auto ensureSharedEpochValid = [&]() noexcept -> bool {
+        if (!refs) {
             return false;
         }
-        const auto it = refs->preparedArenaWindows.find(firstPage);
-        return it != refs->preparedArenaWindows.end() &&
-            it->second.endPage >= endPage &&
-            (!requireWritable || it->second.writableOpened);
+        if (!sharedEpochChecked) {
+            sharedCacheGuard.Acquire(&framePreparedLock);
+            sharedEpochValid =
+                (framePreparedFrame == req.frameIndex &&
+                 framePreparedDirRev == dirRev &&
+                 framePreparedMapGen == mapGen &&
+                 framePreparedPoolGen == poolGen);
+            sharedEpochChecked = true;
+        }
+        return sharedEpochValid;
+    };
+
+    auto isNativeAddressPrepared = [&](uint64_t addr) noexcept -> bool {
+        if (refsEpochValid && refs->preparedNativeAddresses.contains(addr)) {
+            return true;
+        }
+        if (!ensureSharedEpochValid()) {
+            return false;
+        }
+        if (!framePreparedNativeAddresses.contains(addr)) {
+            return false;
+        }
+        try {
+            pendingRefNativeAddrs.push_back(addr);
+            usedSharedFrameCache = true;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
+
+    auto isPageWindowCovered = [&](uint64_t firstPage, uint64_t endPage,
+                                   bool requireWritable) noexcept -> bool {
+        if (refsEpochValid &&
+            FindCoveringWindowEntry(
+                refs->preparedArenaWindows, firstPage, endPage, requireWritable) != nullptr) {
+            return true;
+        }
+        if (!ensureSharedEpochValid()) {
+            return false;
+        }
+        const auto* sharedHit = FindCoveringWindowEntry(
+            framePreparedWindows, firstPage, endPage, requireWritable);
+        if (!sharedHit) {
+            return false;
+        }
+        const auto& entry = sharedHit->second;
+        if (entry.hasRoGuardedPages) {
+            if (roGuard.CurrentFaultLogSeq() != entry.roFaultLogSeq &&
+                roGuard.HasFaultOverlapRangesSince(
+                    entry.roFaultLogSeq,
+                    entry.canonFirst64k, entry.canonLast64k,
+                    entry.altFirst64k, entry.altLast64k)) {
+                return false;
+            }
+        }
+        if (entry.hasNonRoArenaPages && writeWatchJournal && entry.wwStripeMask != 0u) {
+            if (writeWatchJournal->StripeDirtyEpochSum(entry.wwStripeMask) != entry.wwStripeEpochSum) {
+                return false;
+            }
+        }
+        try {
+            const size_t pinRollbackSize = pendingPins.size();
+            for (const auto& [page, weakLease] : entry.arenaPageLeases) {
+                if (page < firstPage || page >= endPage) {
+                    continue;
+                }
+                if (refs->pages.contains(page)) {
+                    continue;
+                }
+                auto strongLease = weakLease.lock();
+                if (!strongLease) {
+                    pendingPins.resize(pinRollbackSize);
+                    return false;
+                }
+                pendingPins.emplace_back(page, std::move(strongLease));
+            }
+            pendingRefWindows.emplace_back(
+                firstPage,
+                RecordingReferences::PreparedWindow{
+                    endPage,
+                    entry.writableOpened || requireWritable,
+                    entry.firstMapped,
+                    entry.hasRefusedHole});
+            usedSharedFrameCache = true;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
+
+    auto commitSharedHitsToRefs = [&]() noexcept -> bool {
+        if (!usedSharedFrameCache || !refs) {
+            return true;
+        }
+        try {
+            if (!refsEpochValid) {
+                refs->preparedArenaWindows.clear();
+                refs->preparedNativeAddresses.clear();
+                refs->preparedFrame = req.frameIndex;
+                refs->preparedDirectoryRevision = dirRev;
+                refs->preparedMappingGeneration = mapGen;
+                refs->preparedPoolGeneration = poolGen;
+            }
+            for (auto& [page, lease] : pendingPins) {
+                refs->pages.try_emplace(page, std::move(lease));
+            }
+            for (const auto& [wFirst, win] : pendingRefWindows) {
+                auto [it, inserted] = refs->preparedArenaWindows.try_emplace(wFirst, win);
+                if (!inserted) {
+                    if (win.endPage > it->second.endPage) {
+                        it->second = win;
+                    } else if (win.writableOpened) {
+                        it->second.writableOpened = true;
+                    }
+                }
+            }
+            for (const uint64_t nativeAddr : pendingRefNativeAddrs) {
+                refs->preparedNativeAddresses.insert(nativeAddr);
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
     };
 
     uint64_t hitCount = 0ull;
@@ -2487,6 +2787,7 @@ ScarlettTranslatedPageDirectory::Impl::TryFastLockFreeDispatchPrepare(
 
     // Case 1: Zero addresses and non-builder steady-state fast path.
     if (req.rootAddressCount == 0u && req.writtenAddressCount == 0u && !isBuilder) {
+        sharedCacheGuard.Release();
         auto fast = TryBuildFastHeapBindingLockFree(req.visibleHeap);
         if (!fast.ready) {
             return {};
@@ -2498,16 +2799,20 @@ ScarlettTranslatedPageDirectory::Impl::TryFastLockFreeDispatchPrepare(
             submissionSyncFailed.load(std::memory_order_acquire)) {
             return {};
         }
+        if (!commitSharedHitsToRefs()) {
+            return {};
+        }
         if (hitCount > 0ull) {
             arenaRecordingWindowHits.fetch_add(hitCount, std::memory_order_relaxed);
             arenaRecordingWindowPagesAvoided.fetch_add(pagesAvoided, std::memory_order_relaxed);
-            arenaLockFreeWindowHits.fetch_add(1ull, std::memory_order_relaxed);
+            arenaLockFreeWindowHits.fetch_add(hitCount, std::memory_order_relaxed);
         }
         return fast;
     }
 
     // Case 2: Every requested window is already pinned in this recording's
-    // preparedArenaWindows or preparedNativeAddresses under current revision/gen.
+    // preparedArenaWindows/preparedNativeAddresses or the directory-wide current-frame
+    // prepared window cache under current revision/gen.
     for (size_t i = 0u; i < req.writtenAddressCount; ++i) {
         const uint64_t addr = req.writtenAddresses ? req.writtenAddresses[i] : 0ull;
         if (addr < minAddr) {
@@ -2517,10 +2822,10 @@ ScarlettTranslatedPageDirectory::Impl::TryFastLockFreeDispatchPrepare(
         if (firstPage >= kClampSentinelPage) {
             continue;
         }
-        if (!refsEpochValid) {
+        if (!refs) {
             return {};
         }
-        if (refs->preparedNativeAddresses.contains(addr)) {
+        if (isNativeAddressPrepared(addr)) {
             ++hitCount;
             ++pagesAvoided;
             continue;
@@ -2549,7 +2854,7 @@ ScarlettTranslatedPageDirectory::Impl::TryFastLockFreeDispatchPrepare(
         if (firstPage >= kClampSentinelPage) {
             continue;
         }
-        if (!refsEpochValid) {
+        if (!refs) {
             return {};
         }
         if (isBuilder && (addr & (mapped_identity::PackedBvhHeader::kAlignmentBytes - 1u)) == 0u) {
@@ -2560,7 +2865,7 @@ ScarlettTranslatedPageDirectory::Impl::TryFastLockFreeDispatchPrepare(
                     break;
                 }
             }
-            if (!written && !refs->preparedNativeAddresses.contains(addr)) {
+            if (!written && !isNativeAddressPrepared(addr)) {
                 const auto cand = refs->packedSourceCandidates.find(addr);
                 if (cand == refs->packedSourceCandidates.end()) {
                     return {};
@@ -2581,6 +2886,7 @@ ScarlettTranslatedPageDirectory::Impl::TryFastLockFreeDispatchPrepare(
         pagesAvoided += (endPage - firstPage);
     }
 
+    sharedCacheGuard.Release();
     auto fast = TryBuildFastHeapBindingLockFree(req.visibleHeap);
     if (!fast.ready) {
         return {};
@@ -2594,10 +2900,13 @@ ScarlettTranslatedPageDirectory::Impl::TryFastLockFreeDispatchPrepare(
         submissionSyncFailed.load(std::memory_order_acquire)) {
         return {};
     }
+    if (!commitSharedHitsToRefs()) {
+        return {};
+    }
     if (hitCount > 0ull) {
         arenaRecordingWindowHits.fetch_add(hitCount, std::memory_order_relaxed);
         arenaRecordingWindowPagesAvoided.fetch_add(pagesAvoided, std::memory_order_relaxed);
-        arenaLockFreeWindowHits.fetch_add(1ull, std::memory_order_relaxed);
+        arenaLockFreeWindowHits.fetch_add(hitCount, std::memory_order_relaxed);
     }
     return fast;
 }
@@ -2725,6 +3034,25 @@ ScarlettTranslatedPageDirectory::Impl::PrepareForDispatchImpl(
             refs->preparedNativeAddresses.insert(titleAddr);
         } catch (...) {
         }
+        AcquireSRWLockExclusive(&framePreparedLock);
+        if (framePreparedFrame != req.frameIndex ||
+            framePreparedDirRev != recordingWindowRevision ||
+            framePreparedMapGen != curMapGen ||
+            framePreparedPoolGen != poolGen) {
+            framePreparedWindows.clear();
+            framePreparedNativeAddresses.clear();
+            framePreparedFrame = req.frameIndex;
+            framePreparedDirRev = recordingWindowRevision;
+            framePreparedMapGen = curMapGen;
+            framePreparedPoolGen = poolGen;
+        }
+        if (framePreparedNativeAddresses.size() < kMaxFramePreparedWindows) {
+            try {
+                framePreparedNativeAddresses.insert(titleAddr);
+            } catch (...) {
+            }
+        }
+        ReleaseSRWLockExclusive(&framePreparedLock);
     };
 
     bool mappedBvhOutput = false;

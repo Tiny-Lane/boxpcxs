@@ -2469,11 +2469,17 @@ int main(int argc, char** argv) {
             CHECK(afterLf.arenaLockFreeWindowHits >= beforeLf.arenaLockFreeWindowHits + 8u);
             CHECK(afterLf.arenaRecordingWindowHits >= beforeLf.arenaRecordingWindowHits + 8u);
 
-            // Multi-recording submission deduplicates overlapping arena pages in O(1).
+            // Multi-recording submission deduplicates overlapping arena pages in O(1),
+            // and fresh command lists in the same frame hit the cross-list frame cache lock-free
+            // while still pinning arena page leases into uavRefs2->pages.
             ComPtr<ScarlettTranslatedPageDirectory::RecordingReferences> uavRefs2;
             uavReq.recordingReferences = std::addressof(uavRefs2);
+            const auto beforeCrossListLf = uavDir.SnapshotStats();
             CHECK(uavDir.PrepareForDispatch(uavReq).ready);
             CHECK(uavRefs2 && uavRefs2->pages.contains(first));
+            const auto afterCrossListLf = uavDir.SnapshotStats();
+            CHECK(afterCrossListLf.arenaLockFreeWindowHits >= beforeCrossListLf.arenaLockFreeWindowHits + 1u);
+            CHECK(afterCrossListLf.arenaRecordingWindowHits >= beforeCrossListLf.arenaRecordingWindowHits + 1u);
             ScarlettTranslatedPageDirectory::SubmissionUpload dedupUpload;
             ScarlettTranslatedPageDirectory::RecordingReferences* dupRecs[]{uavRefs.Get(), uavRefs2.Get()};
             const auto beforeDedup = uavDir.SnapshotStats();

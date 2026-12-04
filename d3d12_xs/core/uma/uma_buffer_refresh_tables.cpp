@@ -15,83 +15,6 @@
 namespace pc_compat::d3d12_internal {
 namespace uma_refresh_detail {
 
-static void PreProbeDispatchWriteWatchSpans(
-    pc_compat::ScarlettWriteWatchJournal::ScopedDispatchCleanBatch& wwBatch,
-    const std::vector<ThreadLocalScratch::CoalescedBufferSpan>& spans,
-    size_t spanCount,
-    uint32_t skipMask,
-    uint32_t roGuardMask) noexcept
-{
-    if (spanCount < 2u) {
-        return;
-    }
-    constexpr UINT64 kStripeBytes = 2ull * 1024ull * 1024ull;
-    constexpr UINT64 kStripeMask = kStripeBytes - 1ull;
-    constexpr size_t kMaxBuckets = 16u;
-    struct StripeBucket {
-        UINT64 windowBase = 0ull;
-        UINT64 minStart = 0ull;
-        UINT64 maxEnd = 0ull;
-        uint16_t count = 0u;
-    };
-    std::array<StripeBucket, kMaxBuckets> buckets{};
-    size_t bucketCount = 0u;
-
-    for (size_t i = 0u; i < spanCount; ++i) {
-        if (i < 32u) {
-            const uint32_t bit = (uint32_t{1u} << i);
-            if (((skipMask | roGuardMask) & bit) != 0u) {
-                continue;
-            }
-        }
-        const auto& s = spans[i];
-        if (s.baseAddress == 0ull || s.end <= s.begin || s.begin > UINT64_MAX - s.baseAddress) {
-            continue;
-        }
-        const UINT64 spanVa = s.baseAddress + s.begin;
-        const UINT64 spanLen = s.end - s.begin;
-        if (spanLen == 0ull || spanLen > kStripeBytes || spanLen > UINT64_MAX - spanVa) {
-            continue;
-        }
-        const UINT64 spanEnd = spanVa + spanLen;
-        const UINT64 windowBase = spanVa & ~kStripeMask;
-        if (((spanEnd - 1ull) & ~kStripeMask) != windowBase) {
-            continue;
-        }
-        if (pc_compat::IsAddressInStreamingPagePool(spanVa, spanLen)) {
-            continue;
-        }
-        size_t found = bucketCount;
-        for (size_t b = 0u; b < bucketCount; ++b) {
-            if (buckets[b].windowBase == windowBase) {
-                found = b;
-                break;
-            }
-        }
-        if (found < bucketCount) {
-            auto& bkt = buckets[found];
-            if (spanVa < bkt.minStart) {
-                bkt.minStart = spanVa;
-            }
-            if (spanEnd > bkt.maxEnd) {
-                bkt.maxEnd = spanEnd;
-            }
-            if (bkt.count < UINT16_MAX) {
-                ++bkt.count;
-            }
-        } else if (bucketCount < kMaxBuckets) {
-            buckets[bucketCount++] = StripeBucket{windowBase, spanVa, spanEnd, 1u};
-        }
-    }
-    for (size_t b = 0u; b < bucketCount; ++b) {
-        if (buckets[b].count >= 2u) {
-            wwBatch.PreProbeWindow(
-                static_cast<uintptr_t>(buckets[b].minStart),
-                static_cast<uintptr_t>(buckets[b].maxEnd));
-        }
-    }
-}
-
 void AccumulateCoalescedBufferSpan(
     std::vector<ThreadLocalScratch::CoalescedBufferSpan>& spans,
     bool& needsSpanSort,
@@ -1053,13 +976,6 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
         ? static_cast<size_t>(matchedPlanEntry->planSpanCount)
         : CoalesceBufferSpansInPlace(tls.tableSpans, needsSpanSort);
     const UINT64 preLoopRoFaultLogSeq = roGuard.CurrentFaultLogSeq();
-    pc_compat::ScarlettWriteWatchJournal::ScopedDispatchCleanBatch wwBatch(*wwJournal);
-    if (!ctx.forceRescan && mergedSpanCount >= 2u) {
-        const uint32_t knownRoMask = (hitLayer1Plan && matchedPlanEntry != nullptr)
-            ? matchedPlanEntry->roGuardSpanMask
-            : 0u;
-        PreProbeDispatchWriteWatchSpans(wwBatch, activeSpans, mergedSpanCount, cleanSkipMask, knownRoMask);
-    }
     for (size_t idx = 0u; idx < mergedSpanCount; ++idx) {
         const bool inlineIdx = (idx < ThreadLocalScratch::TableMemoEntry::kMaxInlinePlanSpans);
         const uint32_t bit = inlineIdx ? (uint32_t{1u} << idx) : 0u;
@@ -1505,13 +1421,6 @@ UINT RefreshBindlessHeapUmaBuffers(
         (!localCtx.forceRescan && localCtx.listKey != nullptr) ? tls.EnsureMemo() : nullptr;
     UINT64 localMemoSkips = 0ull;
     UINT syncedCount = 0u;
-    auto& bindlessWwJournal = localCtx.writeWatchJournal
-        ? *localCtx.writeWatchJournal
-        : pc_compat::ScarlettWriteWatchJournal::SharedInstance();
-    pc_compat::ScarlettWriteWatchJournal::ScopedDispatchCleanBatch bindlessWwBatch(bindlessWwJournal);
-    if (!localCtx.forceRescan && mergedSpanCount >= 2u) {
-        PreProbeDispatchWriteWatchSpans(bindlessWwBatch, tls.tableSpans, mergedSpanCount, 0u, 0u);
-    }
     for (size_t idx = 0u; idx < mergedSpanCount; ++idx) {
         const auto& merged = tls.tableSpans[idx];
         const UINT64 spanLen = merged.end - merged.begin;

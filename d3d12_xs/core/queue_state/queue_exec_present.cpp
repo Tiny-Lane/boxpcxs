@@ -1865,12 +1865,13 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             minIntervalMs = 0ull;
                             candidateSlots = 65536u;
                         } else if (!is3dSessionActive) {
-                            minIntervalMs = (streak == 0u) ? 100ull
-                                          : ((streak == 1u) ? 200ull : 400ull);
+                            minIntervalMs = (streak == 0u) ? 200ull
+                                          : ((streak == 1u) ? 400ull
+                                          : ((streak == 2u) ? 750ull : 1000ull));
                             candidateSlots = (streak >= 2u) ? 16384u : 65536u;
                         } else {
-                            minIntervalMs = (streak == 0u) ? 32ull
-                                          : ((streak == 1u) ? 64ull : 128ull);
+                            minIntervalMs = (streak == 0u) ? 48ull
+                                          : ((streak == 1u) ? 96ull : 192ull);
                             candidateSlots = (streak >= 2u) ? 32768u : 65536u;
                         }
                         if (!isTestProc && slowBackoff > 0ull) {
@@ -1888,14 +1889,14 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                     usedFallbackSlots = fallbackSlots;
                     bool deferredTexDue = false;
-                    // Drain queued deferred textures across BOTH world-load and 3D on a responsive
-                    // 24-32 ms cadence (costs 0 ms when empty; bounded by DrainDeferredTexPendingLocked's
-                    // built-in 2.2 ms budget so textures stream at full fidelity without starving).
+                    // Drain queued deferred textures across BOTH world-load and 3D on a bounded
+                    // cadence (0 ms when empty; bounded by DrainDeferredTexPendingLocked's 2.2 ms budget).
                     if (fallbackSlots == 0u && execDescriptors->HasAnyShaderVisibleDeferredTexPending()) {
                         static std::atomic<ULONGLONG> s_lastDeferredTexSyncMs{0ull};
                         const ULONGLONG defIntervalMs = isTestProc
                             ? 16ull
-                            : ((is3dSessionActive ? 24ull : 32ull) + (std::min)(slowBackoff, UINT64{32ull}));
+                            : ((is3dSessionActive ? 24ull : 48ull) +
+                               (std::min)(slowBackoff, is3dSessionActive ? UINT64{32ull} : UINT64{48ull}));
                         const ULONGLONG nowDefMs = ::GetTickCount64();
                         ULONGLONG prevDefMs = s_lastDeferredTexSyncMs.load(std::memory_order_relaxed);
                         if (nowDefMs >= prevDefMs + defIntervalMs &&
@@ -1908,7 +1909,11 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     const bool wwActive = (execDescriptors->GetCpuMirrorStats().writeWatchActive != 0ull);
                     const bool needBindlessSync = (fallbackSlots > 0u) || deferredTexDue || wwActive;
                     if (needBindlessSync) {
-                        bool allowDeferredUmaTex = is3dSessionActive;
+                        // Allow deferred UMA texture drains during BOTH world-load and 3D so
+                        // DrainDeferredTexPendingLocked, DrainVaRebindDirtySlots, and the rolling
+                        // cursor actually advance under their QPC budgets instead of spinning with
+                        // allowDeferredUmaTex == false and re-queuing/re-decoding the same slots.
+                        bool allowDeferredUmaTex = !isTestProc || is3dSessionActive || deferredTexDue;
                         if (fallbackSlots > 0u && allowDeferredUmaTex && !isTestProc) {
                             uint32_t cooldown = s_deferredCooldownScans.load(std::memory_order_relaxed);
                             while (cooldown > 0u) {
@@ -1932,52 +1937,58 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                 allowDeferredUmaTex = false;
                             }
                         }
-                        const UINT64 mirrorStart = phaseProfileEnabled ? queryNowTicks() : ::GetTickCount64();
-                        syncedBindlessSlots = execDescriptors->SyncPlacedMirroredHeaps(
-                            queryWwFn, hasWwFn, fallbackSlots, allowDeferredUmaTex);
-                        const UINT64 mirrorEnd = phaseProfileEnabled ? queryNowTicks() : ::GetTickCount64();
-                        if (mirrorEnd >= mirrorStart) {
-                            if (phaseProfileEnabled) {
-                                mirrorSyncTicks = mirrorEnd - mirrorStart;
-                                mirrorElapsedMs = static_cast<double>(mirrorSyncTicks) * msPerTick;
-                            } else {
-                                mirrorElapsedMs = static_cast<double>(mirrorEnd - mirrorStart);
-                            }
-                        }
-                        if (fallbackSlots > 0u) {
-                            if (syncedBindlessSlots == 0u) {
-                                uint32_t prevStreak = s_emptyScanStreak.load(std::memory_order_relaxed);
-                                if (prevStreak < 8u) {
-                                    s_emptyScanStreak.compare_exchange_weak(
-                                        prevStreak, prevStreak + 1u,
-                                        std::memory_order_relaxed, std::memory_order_relaxed);
-                                }
-                            } else if (syncedBindlessSlots >= 16u) {
-                                s_emptyScanStreak.store(0u, std::memory_order_relaxed);
-                            } else {
-                                uint32_t prevStreak = s_emptyScanStreak.load(std::memory_order_relaxed);
-                                if (prevStreak > 1u) {
-                                    s_emptyScanStreak.compare_exchange_weak(
-                                        prevStreak, prevStreak - 1u,
-                                        std::memory_order_relaxed, std::memory_order_relaxed);
+                        if (fallbackSlots == 0u && !wwActive && !allowDeferredUmaTex) {
+                            // Avoid spinning SyncPlacedMirroredHeaps when deferredTexDue was the
+                            // sole trigger and VRAM pressure disabled deferred texture creation.
+                        } else {
+                            const UINT64 mirrorStart = phaseProfileEnabled ? queryNowTicks() : ::GetTickCount64();
+                            syncedBindlessSlots = execDescriptors->SyncPlacedMirroredHeaps(
+                                queryWwFn, hasWwFn, fallbackSlots, allowDeferredUmaTex);
+                            const UINT64 mirrorEnd = phaseProfileEnabled ? queryNowTicks() : ::GetTickCount64();
+                            if (mirrorEnd >= mirrorStart) {
+                                if (phaseProfileEnabled) {
+                                    mirrorSyncTicks = mirrorEnd - mirrorStart;
+                                    mirrorElapsedMs = static_cast<double>(mirrorSyncTicks) * msPerTick;
+                                } else {
+                                    mirrorElapsedMs = static_cast<double>(mirrorEnd - mirrorStart);
                                 }
                             }
-                        }
-                        if (!isTestProc) {
-                            if (mirrorElapsedMs >= 5.0) {
-                                UINT64 nextBackoff = (std::min)(
-                                    UINT64{64ull},
-                                    s_slowScanExtraBackoffMs.load(std::memory_order_relaxed) + 16ull);
-                                s_slowScanExtraBackoffMs.store(nextBackoff, std::memory_order_relaxed);
-                                if (fallbackSlots > 0u && allowDeferredUmaTex) {
-                                    s_deferredCooldownScans.store(2u, std::memory_order_relaxed);
+                            if (fallbackSlots > 0u) {
+                                if (syncedBindlessSlots == 0u) {
+                                    uint32_t prevStreak = s_emptyScanStreak.load(std::memory_order_relaxed);
+                                    if (prevStreak < 8u) {
+                                        s_emptyScanStreak.compare_exchange_weak(
+                                            prevStreak, prevStreak + 1u,
+                                            std::memory_order_relaxed, std::memory_order_relaxed);
+                                    }
+                                } else if (syncedBindlessSlots >= 16u) {
+                                    s_emptyScanStreak.store(0u, std::memory_order_relaxed);
+                                } else {
+                                    uint32_t prevStreak = s_emptyScanStreak.load(std::memory_order_relaxed);
+                                    if (prevStreak > 1u) {
+                                        s_emptyScanStreak.compare_exchange_weak(
+                                            prevStreak, prevStreak - 1u,
+                                            std::memory_order_relaxed, std::memory_order_relaxed);
+                                    }
                                 }
-                            } else if (mirrorElapsedMs < 2.5) {
-                                UINT64 curBackoff = s_slowScanExtraBackoffMs.load(std::memory_order_relaxed);
-                                if (curBackoff > 0ull) {
-                                    s_slowScanExtraBackoffMs.store(
-                                        curBackoff >= 16ull ? (curBackoff - 16ull) : 0ull,
-                                        std::memory_order_relaxed);
+                            }
+                            if (!isTestProc) {
+                                const UINT64 maxBackoffMs = is3dSessionActive ? 64ull : 256ull;
+                                if (mirrorElapsedMs >= 5.0) {
+                                    const UINT64 nextBackoff = (std::min)(
+                                        maxBackoffMs,
+                                        s_slowScanExtraBackoffMs.load(std::memory_order_relaxed) + 16ull);
+                                    s_slowScanExtraBackoffMs.store(nextBackoff, std::memory_order_relaxed);
+                                    if (fallbackSlots > 0u && allowDeferredUmaTex && mirrorElapsedMs >= 8.0) {
+                                        s_deferredCooldownScans.store(1u, std::memory_order_relaxed);
+                                    }
+                                } else if (mirrorElapsedMs < 2.5) {
+                                    const UINT64 curBackoff = s_slowScanExtraBackoffMs.load(std::memory_order_relaxed);
+                                    if (curBackoff > 0ull) {
+                                        s_slowScanExtraBackoffMs.store(
+                                            curBackoff >= 16ull ? (curBackoff - 16ull) : 0ull,
+                                            std::memory_order_relaxed);
+                                    }
                                 }
                             }
                         }

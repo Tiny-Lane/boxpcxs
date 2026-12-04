@@ -2837,14 +2837,24 @@ void InvalidateIndirectBatchAfterGraphics(
     if (!scratch || !scratch->HasOpenLiveBatch() || scratch->IsLiveBatchGpuImmutableInputsOnly()) {
         return;
     }
-    if (gfx::HasUnknownGraphicsBufferUavWrites(plan, resolvers.incompleteTableAccess) ||
-        (gfx::MayWriteGraphicsBufferUav(plan) &&
-         (scratch->LiveBatchInputsMayBeWritten(
-              std::span(resolvers.umaUavResources).first(resolvers.umaUavCount), false) ||
-          scratch->LiveBatchInputsMayBeWritten(
-              std::span(resolvers.aliasTwinWrittenSources).first(resolvers.aliasTwinWrittenSourceCount), false)))) {
+    if (gfx::HasUnknownGraphicsBufferUavWrites(plan, resolvers.incompleteTableAccess)) {
         list.NotifyIndirectClampBarrierOrWrite(nullptr);
         return;
+    }
+    if (gfx::MayWriteGraphicsBufferUav(plan)) {
+        for (UINT i = 0u; i < resolvers.umaUavCount; ++i) {
+            if (auto* resource = resolvers.umaUavResources[i]) {
+                list.NotifyIndirectClampBarrierOrWrite(resource, /*marksUnrestoredDefaultWrite=*/false);
+            }
+        }
+        for (UINT i = 0u; i < resolvers.aliasTwinWrittenSourceCount; ++i) {
+            if (auto* resource = resolvers.aliasTwinWrittenSources[i]) {
+                list.NotifyIndirectClampBarrierOrWrite(resource, /*marksUnrestoredDefaultWrite=*/false);
+            }
+        }
+        if (!scratch->HasOpenLiveBatch()) {
+            return;
+        }
     }
 
     // Color output can also use a buffer-backed RTV (restored to COMMON at Close()).

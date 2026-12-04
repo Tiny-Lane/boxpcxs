@@ -58,40 +58,6 @@ public:
         uint64_t consumerLastEpoch, std::vector<DirtyRange>& outDirtyRanges,
         uint64_t& observedEpoch, uint64_t* outAllocationBase = nullptr);
 
-    // Strictly dispatch-scoped RAII helper that pre-probes a coalesced single-stripe
-    // [startAddr, endAddr) window once when multiple spans in one table/bindless scan
-    // share the same confirmed MEM_WRITE_WATCH 2 MiB stripe. Destroyed on scope exit
-    // so there is zero cross-dispatch staleness; dirty or unknown windows fall back
-    // to exact per-span probes, and AppendDirtyRanges still delivers any history
-    // newer than each consumer's lastEpoch.
-    class ScopedDispatchCleanBatch {
-    public:
-        explicit ScopedDispatchCleanBatch(ScarlettWriteWatchJournal& journal) noexcept;
-        ~ScopedDispatchCleanBatch() noexcept;
-        ScopedDispatchCleanBatch(const ScopedDispatchCleanBatch&) = delete;
-        ScopedDispatchCleanBatch& operator=(const ScopedDispatchCleanBatch&) = delete;
-
-        void PreProbeWindow(uintptr_t startAddr, uintptr_t endAddr) noexcept;
-
-    private:
-        struct Window {
-            uintptr_t windowBase = 0u;
-            uintptr_t verifiedMin = 0u;
-            uintptr_t verifiedMax = 0u;
-            uint64_t verifiedWatermark = 0ull;
-        };
-        static constexpr size_t kMaxWindows = 16u;
-
-        ScarlettWriteWatchJournal& journal_;
-        ScopedDispatchCleanBatch* prev_ = nullptr;
-        size_t count_ = 0u;
-        std::array<Window, kMaxWindows> windows_{};
-
-        friend class ScarlettWriteWatchJournal;
-        [[nodiscard]] bool TryMatchClean(const ScarlettWriteWatchJournal* journal,
-            uintptr_t start, uintptr_t end, uint64_t& outWatermark) const noexcept;
-    };
-
     // Zero-syscall check whether xmem.dll actively tracks [address, address + sizeBytes)
     // with MEM_WRITE_WATCH. Returns false when xmem is absent or range is untracked.
     [[nodiscard]] bool HasXmemWriteWatch(const void* address, size_t sizeBytes) noexcept;
@@ -161,20 +127,15 @@ private:
         uintptr_t pendingEnd = 0u;
         uint64_t pendingBatchGen = 0ull;
         uint64_t completedBatchGen = 0ull;
-        uint64_t completedBatchWatermark = 0ull;
         mutable std::shared_mutex history;
         // Last published global askingSeq_, not a count of dirty resets.
         std::atomic<uint64_t> dirtyEpoch{0ull};
-        // 0=unknown, 1=xmem write-watch, 2=native MEM_WRITE_WATCH.
-        std::atomic<uint8_t> confirmedWw{0u};
         std::map<uintptr_t, SubPageEpochs> pages;
     };
 
     bool BindXmem();
     bool SampleStripe(uintptr_t start, uintptr_t end, bool useXmem,
-                      WriteWatchPages& scratch,
-                      bool cleanOnly = false,
-                      uint64_t* outCleanWatermark = nullptr);
+                      WriteWatchPages& scratch);
     void AppendDirtyRanges(uintptr_t start, uintptr_t end, uintptr_t requestedStart,
                            uintptr_t requestedEnd, uint64_t lastEpoch,
                            std::vector<DirtyRange>& ranges);
@@ -405,6 +366,22 @@ public:
         uint64_t sinceSeq,
         const FaultPageRange* ranges,
         size_t rangeCount,
+        uint64_t* outObservedSeq = nullptr) const noexcept;
+    // Collect distinct 64 KiB faulted primary pages logged since sinceSeq overlapping
+    // [firstPage64k, lastPage64k], [altFirstPage64k, altLastPage64k], or
+    // [primaryFirst64k, primaryLast64k]. Returns false (fail-closed) on ring wrap,
+    // wildcard sentinel, non-linear alias range, or > maxOut distinct pages.
+    [[nodiscard]] bool CollectFaultPagesSince(
+        uint64_t sinceSeq,
+        uint64_t firstPage64k,
+        uint64_t lastPage64k,
+        uint64_t altFirstPage64k,
+        uint64_t altLastPage64k,
+        uint64_t primaryFirst64k,
+        uint64_t primaryLast64k,
+        uint64_t* outPrimaryPages64k,
+        size_t maxOut,
+        size_t& outCount,
         uint64_t* outObservedSeq = nullptr) const noexcept;
 
 private:

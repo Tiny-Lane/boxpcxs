@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <span>
 #include <unordered_map>
@@ -178,12 +179,14 @@ public:
             uint64_t endPage = 0ull;
             bool writableOpened = false;
             bool firstMapped = true;
+            bool hasRefusedHole = false;
         };
         // Successful, fully prepared windows (pinned arena pages and/or native
         // title buffer pages). Recording never uploads arena contents;
         // PrepareSubmissionUpload revalidates every pinned page before execution.
+        // Ordered by firstPage so sub-ranges inside a prepared window hit in O(log N).
         // Invalidated on frame, mapping replacement/removal, or XMem generation changes.
-        std::unordered_map<uint64_t, PreparedWindow> preparedArenaWindows;
+        std::map<uint64_t, PreparedWindow> preparedArenaWindows;
         // Exact written title addresses already confirmed open in a native title buffer
         // under the current frame/directoryRevision/mappingGeneration epoch.
         std::unordered_set<uint64_t> preparedNativeAddresses;

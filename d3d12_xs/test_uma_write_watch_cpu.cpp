@@ -249,85 +249,56 @@ int main()
         std::puts("PASS: EncodeXmemPfnSlot never collides with kUnknownPfnSlot");
     }
 
-    // 4b. Dispatch-scoped WriteWatch clean batch coalescing & coherency:
-    //     - Clean multi-span window serves siblings from pre-probe without missing
-    //       earlier history for consumers lagging behind the current epoch.
-    //     - Dirty sub-page in one sibling forces fallback and reports exact dirty range.
-    //     - Scope exit immediately clears batch cache so next dispatch sees fresh writes.
+    // 4b. Surgical FaultLogRing extraction (CollectFaultPagesSince):
+    //     - Isolates exact 1..N faulted 64 KiB pages within a multi-page span while
+    //       proving clean sibling pages untouched.
+    //     - Fails closed when distinct faults exceed maxOut or on non-linear alias range.
     {
-        constexpr size_t kRegionBytes = 256u * 1024u;
-        auto* const region = static_cast<unsigned char*>(
-            VirtualAlloc(nullptr, kRegionBytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE));
-        CHECK(region != nullptr);
-        std::memset(region, 0, kRegionBytes);
+        auto& faultGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
+        constexpr size_t kGuardPage = pc_compat::ScarlettReadOnlyPageGuard::kPageBytes;
+        constexpr size_t kSpanPages = 4u;
+        auto* const spanMem = static_cast<unsigned char*>(
+            VirtualAlloc(nullptr, kSpanPages * kGuardPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        CHECK(spanMem != nullptr);
+        std::memset(spanMem, 0, kSpanPages * kGuardPage);
 
-        pc_compat::ScarlettWriteWatchJournal batchJournal(/*allowNativeFallback=*/true);
-        std::vector<pc_compat::ScarlettWriteWatchJournal::DirtyRange> batchDirty;
-        uint64_t epA = 0ull;
-        uint64_t epB = 0ull;
-        auto* const bufA = region;
-        auto* const bufB = region + 64u * 1024u;
-        constexpr size_t kBufBytes = 16u * 1024u;
-        // Prime confirmedWw and baseline epochs for both buffers.
-        CHECK(batchJournal.QueryDirtySubPages(bufA, kBufBytes, 0ull, batchDirty, epA));
-        CHECK(batchJournal.QueryDirtySubPages(bufB, kBufBytes, 0ull, batchDirty, epB));
-        CHECK(epA > 0ull && epB > 0ull);
-
-        // Write bufA and drain only bufA's stripe through a separate consumer epoch,
-        // leaving consumerA lagging behind epB so we verify history delivery under batch.
-        const uint64_t staleEpA = epA;
-        bufA[4096u + 16u] = 0x5Au;
-        uint64_t drainEp = 0ull;
-        CHECK(batchJournal.QueryDirtySubPages(bufA, kBufBytes, epA, batchDirty, drainEp));
-        CHECK(batchDirty.size() == 1u && batchDirty[0].offsetBytes == 4096u && batchDirty[0].sizeBytes == 4096u);
-        CHECK(drainEp > staleEpA);
-
-        {
-            pc_compat::ScarlettWriteWatchJournal::ScopedDispatchCleanBatch batch(batchJournal);
-            batch.PreProbeWindow(
-                reinterpret_cast<uintptr_t>(bufA),
-                reinterpret_cast<uintptr_t>(bufB) + kBufBytes);
-
-            // Lagging consumer on bufA MUST still receive the historical dirty sub-page!
-            uint64_t obsA = 0ull;
-            CHECK(batchJournal.QueryDirtySubPages(bufA, kBufBytes, staleEpA, batchDirty, obsA));
-            CHECK(batchDirty.size() == 1u && batchDirty[0].offsetBytes == 4096u && batchDirty[0].sizeBytes == 4096u);
-            CHECK(obsA >= drainEp);
-            epA = obsA;
-
-            // Clean sibling bufB hits batch cleanly with zero dirty ranges.
-            uint64_t obsB = 0ull;
-            CHECK(batchJournal.QueryDirtySubPages(bufB, kBufBytes, epB, batchDirty, obsB));
-            CHECK(batchDirty.empty());
-            epB = obsB;
+        const uint32_t faultUnknown = pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
+        const uint64_t baseAddr = reinterpret_cast<uint64_t>(spanMem);
+        const uint64_t lastAddr = baseAddr + (kSpanPages - 1u) * kGuardPage;
+        uint64_t eps[kSpanPages]{};
+        for (size_t i = 0u; i < kSpanPages; ++i) {
+            CHECK(faultGuard.TryArmPage(baseAddr + i * kGuardPage, 0ull, faultUnknown, eps[i]));
         }
 
-        // Dirty bufB before entering a new dispatch batch: PreProbeWindow must NOT
-        // suppress detection; bufB catches the exact dirty 4 KiB sub-page while bufA stays clean.
-        bufB[8192u + 8u] = 0xA5u;
-        {
-            pc_compat::ScarlettWriteWatchJournal::ScopedDispatchCleanBatch batch(batchJournal);
-            batch.PreProbeWindow(
-                reinterpret_cast<uintptr_t>(bufA),
-                reinterpret_cast<uintptr_t>(bufB) + kBufBytes);
-            uint64_t obsA = 0ull;
-            uint64_t obsB = 0ull;
-            CHECK(batchJournal.QueryDirtySubPages(bufA, kBufBytes, epA, batchDirty, obsA));
-            CHECK(batchDirty.empty());
-            CHECK(batchJournal.QueryDirtySubPages(bufB, kBufBytes, epB, batchDirty, obsB));
-            CHECK(batchDirty.size() == 1u && batchDirty[0].offsetBytes == 8192u && batchDirty[0].sizeBytes == 4096u);
-            epA = obsA;
-            epB = obsB;
-        }
+        const uint64_t seq0 = faultGuard.CurrentFaultLogSeq();
+        spanMem[2u * kGuardPage + 128u] = 0x5Au;
 
-        // Post-scope write MUST be caught immediately on the next dispatch.
-        bufA[12288u] = 0x77u;
-        uint64_t postEpA = 0ull;
-        CHECK(batchJournal.QueryDirtySubPages(bufA, kBufBytes, epA, batchDirty, postEpA));
-        CHECK(batchDirty.size() == 1u && batchDirty[0].offsetBytes == 12288u && batchDirty[0].sizeBytes == 4096u);
+        uint64_t faulted[4]{};
+        size_t faultedCount = 0u;
+        uint64_t obsSeq = 0ull;
+        CHECK(faultGuard.CollectFaultPagesSince(
+            seq0, baseAddr, lastAddr, 0ull, 0ull, baseAddr, lastAddr,
+            faulted, 4u, faultedCount, &obsSeq));
+        CHECK(faultedCount == 1u && faulted[0] == baseAddr + 2u * kGuardPage);
+        CHECK(obsSeq > seq0);
+        CHECK(faultGuard.IsPageStillClean(baseAddr, faultUnknown, eps[0]));
+        CHECK(faultGuard.IsPageStillClean(baseAddr + kGuardPage, faultUnknown, eps[1]));
+        CHECK(!faultGuard.IsPageStillClean(baseAddr + 2u * kGuardPage, faultUnknown, eps[2]));
+        CHECK(faultGuard.IsPageStillClean(baseAddr + 3u * kGuardPage, faultUnknown, eps[3]));
 
-        CHECK(VirtualFree(region, 0, MEM_RELEASE));
-        std::puts("PASS: ScopedDispatchCleanBatch coalescing, lagging history, dirty fallback, and scope isolation");
+        // Overflowing maxOut (2 distinct faults with maxOut=1) must fail closed.
+        spanMem[0u] = 0x33u;
+        CHECK(!faultGuard.CollectFaultPagesSince(
+            seq0, baseAddr, lastAddr, 0ull, 0ull, baseAddr, lastAddr,
+            faulted, 1u, faultedCount, &obsSeq));
+        // Conservative non-linear alt range must fail closed.
+        CHECK(!faultGuard.CollectFaultPagesSince(
+            seq0, baseAddr, lastAddr, 1ull, UINT64_MAX, baseAddr, lastAddr,
+            faulted, 4u, faultedCount, &obsSeq));
+
+        faultGuard.DisarmRange(baseAddr, kSpanPages * kGuardPage);
+        CHECK(VirtualFree(spanMem, 0, MEM_RELEASE));
+        std::puts("PASS: ScarlettReadOnlyPageGuard::CollectFaultPagesSince surgical extraction & fail-closed");
     }
 
     // 5. Certified XMem MEM_MAPPED RO-guard (401fc27 multi-alias + A-B-A section epoch):

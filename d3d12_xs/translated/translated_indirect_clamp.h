@@ -36,7 +36,7 @@ public:
     static constexpr UINT kMaxRecordsPerCall = 64u * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
     static constexpr UINT kMaxBatchJobs = 256u;
     static constexpr UINT kMaxBatchInputBuffers = 20u;
-    static constexpr UINT kMaxBatchTotalRecords = 16384u;
+    static constexpr UINT kMaxBatchTotalRecords = 32768u;
     static constexpr UINT kLiveBatchHeaderBytes = 16u;
     static constexpr UINT kBudgetBytes = 2u * sizeof(UINT32);
     static constexpr UINT kMeshProbeBytes = 6u * sizeof(UINT32);
@@ -196,6 +196,10 @@ public:
         }
         // Returns true when an open live batch references resource in any bound input slot.
         bool LiveBatchTracksResource(const ID3D12Resource* resource) const noexcept;
+        // Invalidates any open live-batch input slot referencing resource without
+        // closing the batch for unrelated inputs. Closes the batch when no valid
+        // input slots remain. Returns true if resource matched a tracked slot.
+        bool InvalidateLiveBatchResource(const ID3D12Resource* resource) noexcept;
         // Includes prebound streams that a subsequent append can read.
         bool LiveBatchInputsMayBeWritten(
             std::span<ID3D12Resource* const> writers, bool unknownWrites) const noexcept;
