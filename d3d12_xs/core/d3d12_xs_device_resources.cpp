@@ -860,10 +860,11 @@ bool TryDecodeUnalignedGpuStructuredBufferSrv(
     const UINT64 totalStartBytes = resolved.offset + viewStartOffsetBytes;
     const UINT64 titleStartAddr = (titleAddr <= UINT64_MAX - viewStartOffsetBytes) ? (titleAddr + viewStartOffsetBytes) : 0ull;
     const UINT sanitizedMapping = pc_compat::srv_backing::SanitizeComponentMapping(pc_compat::srv_backing::ReadU32(viewPtr, 0x08u));
-    D3D12_HEAP_PROPERTIES hp{};
-    const bool gotHp = SUCCEEDED(resolved.native->GetHeapProperties(&hp, nullptr));
-    const bool isUpload = gotHp && (hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE_GPU_UPLOAD);
-    const bool isReadback = gotHp && hp.Type == D3D12_HEAP_TYPE_READBACK;
+    D3D12_HEAP_TYPE hpType = D3D12_HEAP_TYPE_DEFAULT;
+    const bool gotHp = pc_compat::srv_backing::TryGetCachedBufferHeapType(
+        resolved.native.Get(), self->resourceRegistry->BufferMutationEpoch(), hpType);
+    const bool isUpload = gotHp && (hpType == D3D12_HEAP_TYPE_UPLOAD || hpType == D3D12_HEAP_TYPE_GPU_UPLOAD);
+    const bool isReadback = gotHp && hpType == D3D12_HEAP_TYPE_READBACK;
     const D3D12_GPU_VIRTUAL_ADDRESS nativeVa = resolved.native->GetGPUVirtualAddress();
     const bool isGpuWritten = !isUpload && !isReadback &&
         (((resolved.scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) ||
@@ -879,6 +880,7 @@ bool TryDecodeUnalignedGpuStructuredBufferSrv(
         outResult.resource = std::move(res);
         outResult.srvDesc = desc;
         outResult.skipReconcileForTrustedBuffer = true;
+        outResult.resourceIsNativeUnwrapped = true;
         outResult.encodedStride = encStride;
         return true;
     };
@@ -951,6 +953,8 @@ bool DecodePendingRawSrvSnapshot(
     if (TryDecodeUnalignedGpuStructuredBufferSrv(self, req, outResult, &prePeekHint)) {
         return true;
     }
+    bool decodedFromRegistry = false;
+    prePeekHint.outDecodedFromRegistry = &decodedFromRegistry;
     pc_compat::ScarlettDescriptorBridge::NativeSrv decodedView{};
     pc_compat::ScarlettSrvBackingResolver::DecodedBufferMeta bufMeta{};
     pc_compat::ScarlettSrvBackingResolver::DeferredUmaTextureDesc deferredTex{};
@@ -983,8 +987,10 @@ bool DecodePendingRawSrvSnapshot(
     if (finalRes) {
         // Materialize lazy RT/DSV/UAV proxies at pending-raw bind time so CommitPendingResultToNativeSlot
         // never writes a permanent NULL SRV when UnwrapIfMaterialized() returns nullptr.
-        ComPtr<pc_compat::ScarlettResource> sr =
-            pc_compat::ScarlettResource::AcquireFromResource(finalRes.Get());
+        // Buffers already resolved from resourceRegistry are unwrapped native ID3D12Resources.
+        ComPtr<pc_compat::ScarlettResource> sr = decodedFromRegistry
+            ? nullptr
+            : pc_compat::ScarlettResource::AcquireFromResource(finalRes.Get());
         if (sr) {
             if (ID3D12Resource* nat = sr->EnsureNative()) {
                 finalRes = nat;
@@ -1029,12 +1035,13 @@ bool DecodePendingRawSrvSnapshot(
     outResult.useDefaultDesc = useDefaultDesc;
     outResult.resource = std::move(finalRes);
     outResult.srvDesc = finalSrvDesc;
+    outResult.resourceIsNativeUnwrapped = true;
     outResult.skipReconcileForTrustedBuffer =
         !outResult.useDefaultDesc &&
         outResult.resource != nullptr &&
         outResult.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER;
     if (!outResult.useDefaultDesc && outResult.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
-        if (outResult.resource != nullptr && bufMeta.titleAddr != 0ull && self->resourceRegistry) {
+        if (!decodedFromRegistry && outResult.resource != nullptr && bufMeta.titleAddr != 0ull && self->resourceRegistry) {
             if (prePeekHint.active && !prePeekHint.peekHit && prePeekHint.titleAddr == bufMeta.titleAddr) {
                 outResult.umaFallbackBufTitleVa = bufMeta.titleAddr;
             } else {
@@ -1059,16 +1066,17 @@ bool DecodePendingRawSrvSnapshot(
                 if (pc_compat::TryComputeRawBufferSrvRange(
                         outResult.srvDesc, rawStartBytes, rawSpanBytes, needsOffsetZeroShadow) &&
                     needsOffsetZeroShadow) {
-                    D3D12_HEAP_PROPERTIES resHeap{};
-                    D3D12_HEAP_FLAGS resHeapFlags = D3D12_HEAP_FLAG_NONE;
-                    const bool gotResHeap =
-                        SUCCEEDED(outResult.resource->GetHeapProperties(&resHeap, &resHeapFlags));
+                    D3D12_HEAP_TYPE resHeapType = D3D12_HEAP_TYPE_DEFAULT;
+                    const bool gotResHeap = pc_compat::srv_backing::TryGetCachedBufferHeapType(
+                        outResult.resource.Get(),
+                        self->resourceRegistry ? self->resourceRegistry->BufferMutationEpoch() : 0ull,
+                        resHeapType);
                     const bool isUploadHeap =
                         gotResHeap &&
-                        (resHeap.Type == D3D12_HEAP_TYPE_UPLOAD ||
-                         resHeap.Type == D3D12_HEAP_TYPE_GPU_UPLOAD);
+                        (resHeapType == D3D12_HEAP_TYPE_UPLOAD ||
+                         resHeapType == D3D12_HEAP_TYPE_GPU_UPLOAD);
                     const bool isReadbackHeap =
-                        gotResHeap && resHeap.Type == D3D12_HEAP_TYPE_READBACK;
+                        gotResHeap && resHeapType == D3D12_HEAP_TYPE_READBACK;
                     const UINT64 elemBytes = (bufMeta.stride > 0u)
                         ? static_cast<UINT64>(bufMeta.stride)
                         : (((bufMeta.flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u) ? 4ull : 0ull);
@@ -1819,7 +1827,10 @@ void ScarlettDevice::OnScarlettResourceDestroyed(
             ForgetUmaRefreshedBuffer(nativeRes);
         }
         if (auto descs = state->descriptors.lock()) {
-            descs->PurgeClearViewResource(nativeRes);
+            if ((destroyedDesc.Flags &
+                 (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0) {
+                descs->PurgeClearViewResource(nativeRes);
+            }
             descs->ForgetMirroredResource(nativeRes);
         }
         if (auto shared = state->activePassShared.lock()) {

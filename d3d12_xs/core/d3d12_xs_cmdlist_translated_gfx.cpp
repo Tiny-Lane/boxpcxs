@@ -2511,7 +2511,11 @@ void BindTranslatedOutputAndRasterStateImpl(
         ID3D12Resource* const dsv = list.clearAttachments.depth.resource.Get();
         if (list.gbufferCaptureRt0 == rt0 && list.gbufferCaptureDsv == dsv) {
             ++list.gbufferCaptureDraws;
-        } else if (list.gbufferCaptureDraws < 20u) {
+            if (list.clearAttachments.count > list.gbufferCaptureRtCount) {
+                list.gbufferCaptureRtCount = list.clearAttachments.count;
+            }
+        } else if (list.gbufferCaptureDraws < 8u ||
+                   list.clearAttachments.count > list.gbufferCaptureRtCount) {
             list.gbufferCaptureRt0 = rt0;
             list.gbufferCaptureRt1 = rt1;
             list.gbufferCaptureDsv = dsv;
@@ -3098,10 +3102,11 @@ void InvalidateIndirectBatchAfterGraphics(
         return;
     }
     auto* const scratch = list.indirectClampScratch.get();
-    if (scratch && scratch->RecordingGeneration() == list.recordingGeneration) {
+    if (scratch) {
         if (resolvers.umaUavCount > 16u) {
-            scratch->NoteGlobalUavBarrierEmitted(list.indirectClampBarrierEpoch);
-        } else {
+            scratch->NoteGlobalUavBarrierEmittedForGeneration(
+                list.recordingGeneration, list.indirectClampBarrierEpoch);
+        } else if (scratch->RecordingGeneration() == list.recordingGeneration) {
             for (UINT i = 0u; i < resolvers.umaUavCount; ++i) {
                 if (auto* resource = resolvers.umaUavResources[i]) {
                     scratch->NoteResourceUavBarrierEmitted(resource);

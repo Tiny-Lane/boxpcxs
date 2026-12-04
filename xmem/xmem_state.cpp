@@ -15,6 +15,83 @@ std::atomic<uint64_t> g_xmemMappingGen{1ull};
 
 namespace {
 
+struct SectionEpochSlot {
+    std::atomic<uint64_t> bulkEpoch{1ull};
+    std::atomic<uint64_t> chunkEpochs[kSectionEpochChunkCount]{};
+};
+
+SectionEpochSlot g_sectionEpochSlots[kMaxSectionEpochSlots]{};
+std::atomic<uint32_t> g_nextSectionEpochId{0u};
+
+inline SectionEpochSlot& SlotForSectionEpochId(uint32_t sectionSlotId) noexcept {
+    const size_t idx = static_cast<size_t>((sectionSlotId - 1u) & (kMaxSectionEpochSlots - 1u));
+    return g_sectionEpochSlots[idx];
+}
+
+} // namespace
+
+uint32_t AllocateSectionEpochSlotId() noexcept {
+    uint32_t id = g_nextSectionEpochId.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    if (id == 0u) {
+        id = g_nextSectionEpochId.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        if (id == 0u) {
+            id = 1u;
+        }
+    }
+    SlotForSectionEpochId(id).bulkEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+    return id;
+}
+
+void BumpSectionEpochBulk(uint32_t sectionSlotId) noexcept {
+    if (sectionSlotId == 0u) {
+        return;
+    }
+    SlotForSectionEpochId(sectionSlotId).bulkEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+}
+
+void BumpSectionEpochRange(uint32_t sectionSlotId, UINT64 sectionOffset, SIZE_T byteCount) noexcept {
+    if (sectionSlotId == 0u || byteCount == 0u) {
+        return;
+    }
+    auto& slot = SlotForSectionEpochId(sectionSlotId);
+    const uint64_t firstChunk = sectionOffset >> kSectionEpochChunkShift;
+    const uint64_t lastByte = (static_cast<UINT64>(byteCount) - 1ull <= UINT64_MAX - sectionOffset)
+        ? (sectionOffset + static_cast<UINT64>(byteCount) - 1ull)
+        : UINT64_MAX;
+    const uint64_t lastChunk = lastByte >> kSectionEpochChunkShift;
+    const uint64_t chunkCount = (lastChunk >= firstChunk) ? (lastChunk - firstChunk + 1ull) : 1ull;
+    if (chunkCount >= kSectionEpochChunkCount) {
+        slot.bulkEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+        return;
+    }
+    for (uint64_t c = 0ull; c < chunkCount; ++c) {
+        slot.chunkEpochs[static_cast<size_t>((firstChunk + c) & kSectionEpochChunkMask)]
+            .fetch_add(1ull, std::memory_order_acq_rel);
+    }
+}
+
+void BumpAllSectionEpochsBulk() noexcept {
+    for (size_t i = 0u; i < kMaxSectionEpochSlots; ++i) {
+        g_sectionEpochSlots[i].bulkEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+    }
+}
+
+uint64_t ReadSectionEpochRangeSum(
+    uint32_t sectionSlotId, UINT32 firstChunk, UINT32 chunkCount) noexcept {
+    if (sectionSlotId == 0u || chunkCount == 0u || chunkCount > kSectionEpochMaxQueryChunks) {
+        return 0ull;
+    }
+    const auto& slot = SlotForSectionEpochId(sectionSlotId);
+    uint64_t sum = slot.bulkEpoch.load(std::memory_order_acquire);
+    for (UINT32 i = 0u; i < chunkCount; ++i) {
+        sum += slot.chunkEpochs[static_cast<size_t>((static_cast<uint64_t>(firstChunk) + i) & kSectionEpochChunkMask)]
+                   .load(std::memory_order_acquire);
+    }
+    return sum;
+}
+
+namespace {
+
 #pragma warning(push)
 #pragma warning(disable : 4324)
 struct alignas(64) FastPlaceholderPoolSlot {
@@ -582,6 +659,7 @@ void SnapshotSectionAccounting(XMEM_COMPAT_MEMORY_ACCOUNTING& out) noexcept {
 }
 
 SectionBlock::~SectionBlock() noexcept {
+    BumpSectionEpochBulk(sectionSlotId);
     if (auto* view = persistentView.load(std::memory_order_relaxed)) {
         UnmapViewOfFile(view);
     }
@@ -599,7 +677,8 @@ SectionBlock::~SectionBlock() noexcept {
 }
 
 SectionBlock::SectionBlock(HANDLE h, SIZE_T bytes, bool isDemandCommit) noexcept
-    : handle(h), totalBytes(bytes), demandCommit(isDemandCommit) {
+    : handle(h), totalBytes(bytes), demandCommit(isDemandCommit),
+      sectionSlotId(AllocateSectionEpochSlotId()) {
     g_sectionCount.fetch_add(1u, std::memory_order_relaxed);
     g_sectionBytes.fetch_add(bytes, std::memory_order_relaxed);
     if (!isDemandCommit) {
@@ -1018,6 +1097,7 @@ void ResetAllFastPlaceholderPoolsLocked() noexcept {
     RecomputeFastPoolBoundsLocked();
     g_retiredFastPoolBuffers.clear();
     g_nonFastPlaceholderPoolCount.store(0u, std::memory_order_release);
+    BumpAllSectionEpochsBulk();
     BumpMappingGeneration();
 }
 

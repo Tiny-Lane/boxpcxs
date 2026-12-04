@@ -21,6 +21,15 @@ namespace pc_compat {
 
 class ScarlettResource;
 
+struct ReadbackSectionRangeEpoch {
+    UINT32 sectionSlotId = 0u;
+    UINT32 firstChunk = 0u;
+    UINT32 chunkCount = 0u;
+    UINT32 reserved = 0u;
+    UINT64 expectedEpochSum = 0ull;
+    UINT64 mappingGen = 0ull;
+};
+
 struct ReadbackPageSnapshot {
     UINT64 cpuVa = 0;
     UINT64 physicalPfn = 0; // zero: not managed by xmem physical allocator
@@ -94,6 +103,8 @@ private:
     // must still resolve to the same CPU address before publishing.
     std::shared_ptr<const std::vector<ReadbackPageSnapshot>> resolvedCpuPages_;
     UINT64 capturedMappingGen_ = 0ull;
+    ReadbackSectionRangeEpoch capturedSectionEpoch_{};
+    bool hasCapturedSectionEpoch_ = false;
 };
 
 struct PlacedBufferReadbackStats {
@@ -109,6 +120,9 @@ struct PlacedBufferReadbackProfTicks {
     UINT64 mapTicks = 0ull;
     UINT64 diffTicks = 0ull;
     UINT64 verifyTicks = 0ull;
+    UINT64 verifyDisarmTicks = 0ull;
+    UINT64 verifyIdentityTicks = 0ull;
+    UINT64 verifyVqTicks = 0ull;
     UINT64 writeTicks = 0ull;
 };
 

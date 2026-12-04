@@ -451,12 +451,35 @@ struct HeapAllocRecord {
     bool hasWriteWatch = false;
 };
 
+inline constexpr size_t kMaxSectionEpochSlots = 64u;
+inline constexpr uint32_t kSectionEpochChunkShift = 22u; // 4 MiB per chunk
+inline constexpr size_t kSectionEpochChunkCount = 1024u; // 4 GiB direct coverage before modulo wrap
+inline constexpr size_t kSectionEpochChunkMask = kSectionEpochChunkCount - 1u;
+inline constexpr UINT32 kSectionEpochMaxQueryChunks = 64u; // Up to 256 MiB contiguous section span
+
+struct XMemCompatSectionRangeEpoch {
+    UINT32 sectionSlotId;
+    UINT32 firstChunk;
+    UINT32 chunkCount;
+    UINT32 reserved;
+    UINT64 expectedEpochSum;
+    UINT64 mappingGen;
+};
+
+uint32_t AllocateSectionEpochSlotId() noexcept;
+void BumpSectionEpochBulk(uint32_t sectionSlotId) noexcept;
+void BumpSectionEpochRange(uint32_t sectionSlotId, UINT64 sectionOffset, SIZE_T byteCount) noexcept;
+void BumpAllSectionEpochsBulk() noexcept;
+uint64_t ReadSectionEpochRangeSum(
+    uint32_t sectionSlotId, UINT32 firstChunk, UINT32 chunkCount) noexcept;
+
 struct SectionBlock {
     static constexpr size_t kMaxMapEpochStripeCount = 4096u;
 
     HANDLE handle = nullptr;
     SIZE_T totalBytes = 0;
     bool demandCommit = false;
+    uint32_t sectionSlotId = 0u;
     size_t commitBitmapWords = 0;
     std::unique_ptr<std::atomic<uint64_t>[]> committedPages;
     std::atomic<uint64_t> committedPageCount{0};
@@ -478,6 +501,7 @@ struct SectionBlock {
         if (byteCount == 0u) {
             return;
         }
+        BumpSectionEpochRange(sectionSlotId, sectionOffset, byteCount);
         const uint64_t firstPage = sectionOffset >> 16u;
         const uint64_t lastPage = (sectionOffset + static_cast<UINT64>(byteCount) - 1ull) >> 16u;
         const uint64_t pageCount = (lastPage >= firstPage) ? (lastPage - firstPage + 1ull) : 1ull;

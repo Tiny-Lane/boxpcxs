@@ -1686,6 +1686,8 @@ bool TryRecordTranslatedComputeOptimized(
                     false, self->transferResources, &anyDepthBlitClobbered)) {
                 if (outMayMutateLiveBatchInputs && self->indirectClampScratch) {
                     copiedBackToLiveInput |= self->indirectClampScratch->LiveBatchTracksResource(source);
+                } else if (!outMayMutateLiveBatchInputs) {
+                    self->NotifyIndirectClampBarrierOrWrite(source);
                 }
                 // Shadow copy-back is a real write regardless of the shader's UAV ops.
                 if (!hasUnknownTextureWrites &&

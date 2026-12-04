@@ -1951,14 +1951,15 @@ void FlushPendingBarriersLocked(ScarlettCommandList* self, CommandListCoreSideSt
     }
     if (self && self->desktop && !self->closed && SUCCEEDED(self->recordingStatus)) {
         self->desktop->ResourceBarrier(count, side.pendingBarriers.data());
-        if (auto* const scratch = self->indirectClampScratch.get();
-            scratch && scratch->RecordingGeneration() == self->recordingGeneration) {
+        if (auto* const scratch = self->indirectClampScratch.get()) {
+            const bool sameGen = (scratch->RecordingGeneration() == self->recordingGeneration);
             for (uint32_t i = 0u; i < count; ++i) {
                 const auto& b = side.pendingBarriers[i];
                 if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
                     if (b.UAV.pResource == nullptr) {
-                        scratch->NoteGlobalUavBarrierEmitted(self->indirectClampBarrierEpoch);
-                    } else {
+                        scratch->NoteGlobalUavBarrierEmittedForGeneration(
+                            self->recordingGeneration, self->indirectClampBarrierEpoch);
+                    } else if (sameGen) {
                         scratch->NoteResourceUavBarrierEmitted(b.UAV.pResource);
                     }
                 }
@@ -2525,12 +2526,13 @@ void ScarlettCommandList::EnqueuePostDispatchUavBarriers(
     }
     FlushPendingBarriersIfAny(this);
     RecordPostDispatchUavBarriers(*desktop.Get(), resources);
-    if (auto* const scratch = indirectClampScratch.get();
-        scratch && scratch->RecordingGeneration() == recordingGeneration) {
+    if (auto* const scratch = indirectClampScratch.get()) {
+        const bool sameGen = (scratch->RecordingGeneration() == recordingGeneration);
         for (auto* resource : resources) {
             if (resource == nullptr) {
-                scratch->NoteGlobalUavBarrierEmitted(indirectClampBarrierEpoch);
-            } else {
+                scratch->NoteGlobalUavBarrierEmittedForGeneration(
+                    recordingGeneration, indirectClampBarrierEpoch);
+            } else if (sameGen) {
                 scratch->NoteResourceUavBarrierEmitted(resource);
             }
         }

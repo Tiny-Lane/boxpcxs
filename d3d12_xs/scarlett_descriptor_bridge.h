@@ -516,6 +516,7 @@ public:
         bool isUav = false;
         bool skipReconcileForTrustedBuffer = false;
         bool hasNativeResourceDesc = false;
+        bool resourceIsNativeUnwrapped = false;
         ComPtr<ID3D12Resource> resource;
         ComPtr<ID3D12Resource> counter;
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
@@ -524,6 +525,7 @@ public:
         DeferredUmaTexMirrorDesc deferredUmaTex{};
         UINT encodedStride = 0u;
         UINT64 umaFallbackBufTitleVa = 0ull;
+        UINT64 knownTitleVa = 0ull;
         CpuMirrorToken resolvedMirrorToken{};
         UavShadowEntry uavShadow{};
     };
@@ -700,7 +702,19 @@ public:
             uint8_t flags = 0u;
         };
 
+        static constexpr size_t kActiveShareLockShards = 32u;
+        static_assert((kActiveShareLockShards & (kActiveShareLockShards - 1u)) == 0u);
+
+        struct ActiveShareLockShard {
+            mutable descriptor_bridge_detail::SrwLock lock{};
+            uint8_t pad[64u - sizeof(descriptor_bridge_detail::SrwLock)]{};
+        };
+        static_assert(sizeof(ActiveShareLockShard) == 64u);
+
         struct ActiveShareTables {
+            std::array<ActiveShareLockShard, kActiveShareLockShards> srcLocks{};
+            std::array<ActiveShareLockShard, kActiveShareLockShards> contentLocks{};
+            std::array<ActiveShareLockShard, kActiveShareLockShards> rootLocks{};
             std::array<std::array<ActiveTableWay, kActiveWays>, kActiveSrcSets> srcSets{};
             std::array<uint8_t, kActiveSrcSets> srcNextWay{};
             std::array<std::array<ActiveTableWay, kActiveWays>, kActiveContentSets> contentSets{};
@@ -712,13 +726,34 @@ public:
         DynamicTablePool() = default;
         ~DynamicTablePool() noexcept = default;
 
+        ActiveShareTables* ActiveSharePtr() const noexcept
+        {
+            return activeSharePtr_.load(std::memory_order_acquire);
+        }
+
+        ActiveShareTables* EnsureActiveShareTables() const noexcept
+        {
+            if (auto* existing = activeSharePtr_.load(std::memory_order_acquire)) {
+                return existing;
+            }
+            std::lock_guard<std::mutex> initLock(activeShareInitMutex_);
+            if (auto* existing = activeSharePtr_.load(std::memory_order_acquire)) {
+                return existing;
+            }
+            auto* created = new (std::nothrow) ActiveShareTables{};
+            if (!created) return nullptr;
+            activeShare_.reset(created);
+            activeSharePtr_.store(created, std::memory_order_release);
+            return created;
+        }
+
         mutable std::mutex mutex;
-        // Protects activeShare_ and DynamicTableLease::active*Slot_ links separately
-        // from pool.mutex so concurrent recording threads share read-only activeShare_
-        // lookups without colliding with slice allocations or retirement frees.
-        // Never nest activeShareLock_ and mutex.
-        mutable descriptor_bridge_detail::SrwLock activeShareLock_{};
+        // Protects lazy one-time allocation of activeShare_. Each table family inside
+        // ActiveShareTables uses its own 32-way sharded SRW locks (never nested with
+        // each other or with pool.mutex).
+        mutable std::mutex activeShareInitMutex_;
         mutable std::unique_ptr<ActiveShareTables> activeShare_;
+        mutable std::atomic<ActiveShareTables*> activeSharePtr_{nullptr};
         std::atomic<UINT64> activeShareHits{0ull};
         // Lightweight lock-free diagnostics for active-lease sharing effectiveness.
         struct ShareDiagCounters {
@@ -851,10 +886,7 @@ public:
         void InsertFreeRun(UINT start, UINT length) noexcept;
         void RemoveFreeRun(UINT start) noexcept;
         bool TryAllocateLocked(UINT count, UINT& outBase, bool fromHighEnd = false) noexcept;
-        void UnlinkActiveLeaseLocked(const DynamicTableLease* lease,
-                                     int32_t srcSlot,
-                                     int32_t contentSlot,
-                                     int32_t rootSlot) noexcept;
+        void UnlinkActiveLease(DynamicTableLease* lease) noexcept;
         void ReleaseDynamicSliceLocked(UINT first, UINT count) noexcept;
     };
 
@@ -989,6 +1021,41 @@ public:
             CbvSnapshotPtr snapshot;
         };
         static constexpr size_t kInlineDirectCbvCap = 4u;
+        static constexpr size_t kInlineResourceCap = 4u;
+
+        bool HasInlineOrRecentResource(const ID3D12Resource* res) const noexcept
+        {
+            if (!res) return true;
+            for (uint8_t i = 0u; i < inlineResourceCount_; ++i) {
+                if (inlineResources_[i].Get() == res) return true;
+            }
+            const size_t n = resources_.size();
+            const size_t start = (n > 4u) ? (n - 4u) : 0u;
+            for (size_t i = start; i < n; ++i) {
+                if (resources_[i].Get() == res) return true;
+            }
+            return false;
+        }
+
+        void PushResource(ComPtr<ID3D12Resource> res)
+        {
+            if (!res || HasInlineOrRecentResource(res.Get())) return;
+            if (inlineResourceCount_ < kInlineResourceCap) {
+                inlineResources_[inlineResourceCount_++] = std::move(res);
+            } else {
+                resources_.push_back(std::move(res));
+            }
+        }
+
+        void PushResource(ID3D12Resource* res)
+        {
+            if (!res || HasInlineOrRecentResource(res)) return;
+            if (inlineResourceCount_ < kInlineResourceCap) {
+                inlineResources_[inlineResourceCount_++] = res;
+            } else {
+                resources_.emplace_back(res);
+            }
+        }
 
         std::atomic<ULONG> references_{1};
         std::shared_ptr<DynamicTablePool> pool_;
@@ -998,15 +1065,17 @@ public:
         ComPtr<ID3D12Resource> viewAddresses_;
         std::array<DirectCbvItem, kInlineDirectCbvCap> inlineDirectCbvs_{};
         uint8_t inlineDirectCbvCount_ = 0u;
+        uint8_t inlineResourceCount_ = 0u;
+        std::array<ComPtr<ID3D12Resource>, kInlineResourceCap> inlineResources_{};
         std::vector<DirectCbvItem> overflowDirectCbvs_;
         std::vector<std::shared_ptr<const NativeView>> views_;
         std::vector<CbvSnapshotPtr> cbvSnapshots_;
         std::vector<ComPtr<ID3D12Resource>> resources_;
         std::vector<UavShadowEntry> uavShadows_;
         std::vector<DynamicTablePool::ActiveSlotKey> activeSlotKeys_;
-        int32_t activeSrcSlot_ = -1;
-        int32_t activeContentSlot_ = -1;
-        int32_t activeRootSlot_ = -1;
+        std::atomic<int32_t> activeSrcSlot_{-1};
+        std::atomic<int32_t> activeContentSlot_{-1};
+        std::atomic<int32_t> activeRootSlot_{-1};
         UINT base_ = 0;
         UINT count_ = 0;
         UINT maxUavShadowRelSlot_ = 0u;
@@ -1548,6 +1617,10 @@ public:
         mutable std::atomic<UINT> bindlessSyncCursor_{0u};
         mutable std::atomic<uint64_t> lastFailedRetryEpoch_{0ull};
         mutable std::atomic<LONGLONG> lastBindlessRollingScanQpc_{0LL};
+        mutable std::unique_ptr<std::atomic<uint64_t>[]> rollingPageHashes_;
+        mutable std::atomic<std::atomic<uint64_t>*> rollingPageHashesPtr_{nullptr};
+        mutable UINT rollingPageHashCount_ = 0u;
+        mutable std::atomic<uint32_t> clearViewCount_{0u};
         mutable std::mutex pendingRawPageAllocMutex_;
         mutable std::unique_ptr<std::atomic<PendingRawSlot*>[]> pendingRawPages_;
         UINT pendingRawPageCount_ = 0u;
@@ -2544,7 +2617,38 @@ private:
         std::atomic<UINT64> profUdSyncDirCalls{0ull};
         std::atomic<UINT64> profUdSyncCbvCalls{0ull};
         std::atomic<UINT64> profUdSyncMatCalls{0ull};
+        // Zero-overhead-when-off X-ray breakdown (only sampled when PC_COMPAT_D3D12_PHASE_PROFILE=1).
+        std::atomic<UINT64> xrayPopHitLockTicks{0ull};
+        std::atomic<UINT64> xrayPopHitPostTicks{0ull};
+        std::atomic<UINT64> xrayPopFillTicks{0ull};
+        std::atomic<UINT64> xrayPopDispTicks{0ull};
+        std::atomic<UINT64> xrayMatSrvTicks{0ull};
+        std::atomic<UINT64> xrayMatUavTicks{0ull};
+        std::atomic<UINT64> xrayMatLazyTicks{0ull};
+        std::atomic<UINT64> xrayMatRawTwinTicks{0ull};
+        std::atomic<UINT64> xrayPendHistTicks{0ull};
+        std::atomic<UINT64> xrayPendDecTicks{0ull};
+        std::atomic<UINT64> xrayPendInternTicks{0ull};
+        std::atomic<UINT64> xrayPendTrackTicks{0ull};
+        std::atomic<UINT64> xrayOvHits{0ull};
+        std::atomic<UINT64> xrayOvMisses{0ull};
+        std::atomic<UINT64> xrayOvPurgeCalls{0ull};
+        std::atomic<UINT64> xrayOvPurgeHits{0ull};
+        std::atomic<UINT64> xrayOvPurgeAborts{0ull};
+        std::atomic<UINT64> xrayMirrorPagesScanned{0ull};
+        std::atomic<UINT64> xrayMirrorPagesHashSkipped{0ull};
     };
+
+    static bool PhaseProfileRuntimeEnabled() noexcept
+    {
+        static const bool s_enabled = []() noexcept -> bool {
+            char buf[16]{};
+            const DWORD len = ::GetEnvironmentVariableA(
+                "PC_COMPAT_D3D12_PHASE_PROFILE", buf, static_cast<DWORD>(sizeof(buf)));
+            return len > 0u && buf[0] != '0';
+        }();
+        return s_enabled;
+    }
 
     struct MirrorViewRecord {
         ComPtr<ID3D12Resource> resource;
@@ -2784,7 +2888,10 @@ private:
                             const D3D12_UNORDERED_ACCESS_VIEW_DESC* uavDesc,
                             uint32_t encodedStride,
                             const DeferredUmaTexMirrorDesc* deferredUmaTex = nullptr,
-                            const UavShadowEntry* uavShadow = nullptr) noexcept;
+                            const UavShadowEntry* uavShadow = nullptr,
+                            bool referencedByPendingRaw = false,
+                            UINT64 umaFallbackBufTitleVa = 0ull,
+                            UINT64 initialTitleVa = 0ull) noexcept;
 
         std::shared_ptr<const MirrorViewRecord> Lookup(uint32_t recordId, uint32_t expectedGen) const noexcept;
 
@@ -3037,14 +3144,19 @@ private:
                               const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                               UINT encodedStride,
                               CpuMirrorToken& outToken,
-                              const UavShadowEntry* uavShadow = nullptr) const noexcept;
+                              const UavShadowEntry* uavShadow = nullptr,
+                              bool referencedByPendingRaw = false,
+                              UINT64 umaFallbackBufTitleVa = 0ull,
+                              UINT64 initialTitleVa = 0ull) const noexcept;
 
     bool InternUavMirrorToken(ID3D12Resource* resource,
                               ID3D12Resource* counter,
                               const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
                               UINT encodedStride,
                               CpuMirrorToken& outToken,
-                              const UavShadowEntry* uavShadow = nullptr) const noexcept;
+                              const UavShadowEntry* uavShadow = nullptr,
+                              bool referencedByPendingRaw = false,
+                              UINT64 initialTitleVa = 0ull) const noexcept;
 
     bool InternLazySrvMirrorToken(const std::shared_ptr<ScarlettResourceLazyHandle>& lazyHandle,
                                   const D3D12_SHADER_RESOURCE_VIEW_DESC* rawDesc,
@@ -3276,9 +3388,9 @@ private:
 
     // 16-shard SRW-locked bounded pool of offset-0 DEFAULT shadow buffers for unaligned
     // RAW/typed/structured views (4,096 total slots, 128 MiB budget) with power-of-2
-    // size-bucketed idle recycling (4 KiB..16 MiB) and O(1) source-resource presence tracking.
-    // Lock hierarchy (strict): shard.lock -> srcResShards_[k].lock (leaf).
-    // freeBuckets_[b].lock is never acquired while holding shard.lock or srcResShards_[k].lock.
+    // size-bucketed idle recycling (4 KiB..16 MiB) and lock-free per-shard 256-bit Bloom
+    // source-resource filters (0 nested locks on GetOrCreate, 0 shard locks on ForgetResource miss).
+    // freeBuckets_[b].lock is never acquired while holding shard.lock.
     class UnalignedRawBufferShadowPool final {
     public:
         static constexpr size_t kShardCount = 16u;
@@ -3289,7 +3401,7 @@ private:
         static constexpr UINT64 kMaxTotalBytes = 128ull * 1024ull * 1024ull;
         static constexpr UINT64 kMaxIdlePoolBytes = 32ull * 1024ull * 1024ull;
         static constexpr size_t kBucketCount = 13u; // 4 KiB .. 16 MiB
-        static constexpr size_t kSrcResShards = 16u;
+        static constexpr size_t kBloomWords = 4u;   // 256-bit lock-free filter per shard
 
         bool GetOrCreate(ID3D12Device* device, ID3D12Resource* srcRes, UINT64 startBytes, UINT64 spanBytes,
                          bool allowUav, ComPtr<ID3D12Resource>& outShadow, bool poolOwned) noexcept
@@ -3319,71 +3431,9 @@ private:
                 }
             }
 
-            // Fast recycle path 1: pop an idle buffer from the matching power-of-2 bucket (~50 ns).
+            // Fast recycle path: pop an idle buffer from the matching power-of-2 bucket (~50 ns).
             ComPtr<ID3D12Resource> created;
-            const bool poppedIdle = TryPopFreeBucket(bucketIdx, bucketBytes, created);
-
-            // Fast recycle path 2: if bucket was empty, steal an exclusively-owned same-bucket
-            // shadow directly inside this shard and rebind it in-place without CreateCommittedResource.
-            if (!poppedIdle && !poolOwned && shard.entryCount.load(std::memory_order_acquire) > 0u) {
-                ComPtr<ID3D12Resource> stolenFallback;
-                {
-                    std::unique_lock<descriptor_bridge_detail::SrwLock> writeLock(shard.lock);
-                    if (auto it = shard.entries.find(key); it != shard.entries.end() && it->second.shadow) {
-                        const uint64_t cur = shard.clock.load(std::memory_order_relaxed);
-                        if (it->second.lastUse.load(std::memory_order_relaxed) != cur) {
-                            it->second.lastUse.store(cur, std::memory_order_relaxed);
-                        }
-                        outShadow = it->second.shadow;
-                        return true;
-                    }
-                    auto oldest = shard.entries.end();
-                    uint64_t oldestUse = UINT64_MAX;
-                    for (auto it = shard.entries.begin(); it != shard.entries.end(); ++it) {
-                        if (it->second.bucketBytes == bucketBytes &&
-                            !it->second.poolOwned.load(std::memory_order_acquire) &&
-                            it->second.shadow &&
-                            pool_core::IsComExclusivelyOwned(it->second.shadow.Get())) {
-                            const uint64_t u = it->second.lastUse.load(std::memory_order_relaxed);
-                            if (oldest == shard.entries.end() || u < oldestUse) {
-                                oldest = it;
-                                oldestUse = u;
-                            }
-                        }
-                    }
-                    if (oldest != shard.entries.end()) {
-                        ComPtr<ID3D12Resource> stolen = std::move(oldest->second.shadow);
-                        ID3D12Resource* const oldSrc = oldest->first.srcRes;
-                        shard.entries.erase(oldest);
-                        DecSrcResCountLocked(oldSrc);
-                        try {
-                            auto [insIt, inserted] = shard.entries.try_emplace(key);
-                            if (inserted) {
-                                const uint64_t tick = shard.clock.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-                                insIt->second.shadow = stolen;
-                                insIt->second.bucketBytes = bucketBytes;
-                                insIt->second.lastUse.store(tick, std::memory_order_relaxed);
-                                insIt->second.poolOwned.store(false, std::memory_order_release);
-                                IncSrcResCountLocked(srcRes);
-                                shard.entryCount.store(static_cast<uint32_t>(shard.entries.size()),
-                                                       std::memory_order_release);
-                                outShadow = std::move(stolen);
-                                return true;
-                            }
-                        } catch (...) {
-                        }
-                        SubAtomicBytes(liveBytes_, bucketBytes);
-                        shard.entryCount.store(static_cast<uint32_t>(shard.entries.size()),
-                                               std::memory_order_release);
-                        stolenFallback = std::move(stolen);
-                    }
-                }
-                if (stolenFallback) {
-                    outShadow = std::move(stolenFallback);
-                    return true;
-                }
-            }
-
+            static_cast<void>(TryPopFreeBucket(bucketIdx, bucketBytes, created));
             if (!created) {
                 const D3D12_HEAP_PROPERTIES heapProps{
                     D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
@@ -3443,7 +3493,7 @@ private:
                                 insIt->second.bucketBytes = bucketBytes;
                                 insIt->second.lastUse.store(tick, std::memory_order_relaxed);
                                 insIt->second.poolOwned.store(poolOwned, std::memory_order_release);
-                                IncSrcResCountLocked(srcRes);
+                                MarkSrcBloomLocked(shard, srcRes);
                                 shard.entryCount.store(static_cast<uint32_t>(shard.entries.size()),
                                                        std::memory_order_release);
                                 liveBytes_.fetch_add(bucketBytes, std::memory_order_release);
@@ -3472,22 +3522,24 @@ private:
         bool ForgetResource(ID3D12Resource* srcRes, ID3D12Resource* unwrappedAlt = nullptr) noexcept
         {
             if (!srcRes) return false;
-            const bool hasPrimary = HasSrcRes(srcRes);
-            const bool hasAlt = (unwrappedAlt != nullptr && unwrappedAlt != srcRes && HasSrcRes(unwrappedAlt));
-            if (!hasPrimary && !hasAlt) return false;
+            const bool checkAlt = (unwrappedAlt != nullptr && unwrappedAlt != srcRes);
             bool removed = false;
             for (Shard& shard : shards_) {
                 if (shard.entryCount.load(std::memory_order_acquire) == 0u) continue;
+                if (!ShardBloomMayContain(shard, srcRes) &&
+                    (!checkAlt || !ShardBloomMayContain(shard, unwrappedAlt))) {
+                    continue;
+                }
                 std::array<RetiredItem, kMaxEntriesPerShard> dropped{};
                 size_t dropCount = 0u;
                 {
                     std::unique_lock<descriptor_bridge_detail::SrwLock> writeLock(shard.lock);
+                    bool erasedInShard = false;
                     for (auto it = shard.entries.begin(); it != shard.entries.end();) {
                         if (it->first.srcRes == srcRes ||
-                            (unwrappedAlt && it->first.srcRes == unwrappedAlt)) {
+                            (checkAlt && it->first.srcRes == unwrappedAlt)) {
                             const bool isPoolOwned = it->second.poolOwned.load(std::memory_order_acquire);
                             const UINT64 bBytes = it->second.bucketBytes;
-                            ID3D12Resource* const matchedSrc = it->first.srcRes;
                             if (isPoolOwned && shard.detachedCount < kMaxEntriesPerShard) {
                                 shard.detached[shard.detachedCount++] = std::move(it->second.shadow);
                             } else {
@@ -3498,11 +3550,14 @@ private:
                                 }
                             }
                             it = shard.entries.erase(it);
-                            DecSrcResCountLocked(matchedSrc);
+                            erasedInShard = true;
                             removed = true;
                         } else {
                             ++it;
                         }
+                    }
+                    if (erasedInShard) {
+                        RebuildSrcBloomLocked(shard);
                     }
                     shard.entryCount.store(static_cast<uint32_t>(shard.entries.size()),
                                            std::memory_order_release);
@@ -3565,14 +3620,11 @@ private:
             size_t detachedCount = 0u;
             mutable std::atomic<uint64_t> clock{1ull};
             std::atomic<uint32_t> entryCount{0u};
+            std::array<std::atomic<uint64_t>, kBloomWords> srcBloom{};
         };
         struct FreeBucket {
             mutable descriptor_bridge_detail::SrwLock lock{};
             std::vector<ComPtr<ID3D12Resource>> items;
-        };
-        struct SrcResShard {
-            mutable descriptor_bridge_detail::SrwLock lock{};
-            std::unordered_map<const ID3D12Resource*, uint32_t> counts;
         };
 
         static UINT64 BucketBytesFor(UINT64 aligned) noexcept
@@ -3588,9 +3640,58 @@ private:
             return (idx < kBucketCount) ? idx : (kBucketCount - 1u);
         }
 
-        static size_t SrcResShardIndex(const ID3D12Resource* res) noexcept
+        static void ComputeSrcBloomBits(
+            const ID3D12Resource* res, size_t& w0, uint64_t& m0, size_t& w1, uint64_t& m1) noexcept
         {
-            return static_cast<size_t>(SplitMix64(reinterpret_cast<uintptr_t>(res))) & (kSrcResShards - 1u);
+            const uint64_t h = SplitMix64(reinterpret_cast<uintptr_t>(res));
+            const uint32_t b0 = static_cast<uint32_t>(h >> 56u);
+            const uint32_t b1 = static_cast<uint32_t>((h >> 48u) & 0xFFu);
+            w0 = static_cast<size_t>(b0 >> 6u);
+            m0 = uint64_t{1} << (b0 & 63u);
+            w1 = static_cast<size_t>(b1 >> 6u);
+            m1 = uint64_t{1} << (b1 & 63u);
+        }
+
+        static void MarkSrcBloomLocked(Shard& shard, const ID3D12Resource* res) noexcept
+        {
+            if (!res) return;
+            size_t w0 = 0u, w1 = 0u;
+            uint64_t m0 = 0ull, m1 = 0ull;
+            ComputeSrcBloomBits(res, w0, m0, w1, m1);
+            if ((shard.srcBloom[w0].load(std::memory_order_relaxed) & m0) == 0ull) {
+                shard.srcBloom[w0].fetch_or(m0, std::memory_order_release);
+            }
+            if ((shard.srcBloom[w1].load(std::memory_order_relaxed) & m1) == 0ull) {
+                shard.srcBloom[w1].fetch_or(m1, std::memory_order_release);
+            }
+        }
+
+        static bool ShardBloomMayContain(const Shard& shard, const ID3D12Resource* res) noexcept
+        {
+            if (!res) return false;
+            size_t w0 = 0u, w1 = 0u;
+            uint64_t m0 = 0ull, m1 = 0ull;
+            ComputeSrcBloomBits(res, w0, m0, w1, m1);
+            return (shard.srcBloom[w0].load(std::memory_order_acquire) & m0) != 0ull &&
+                   (shard.srcBloom[w1].load(std::memory_order_acquire) & m1) != 0ull;
+        }
+
+        static void RebuildSrcBloomLocked(Shard& shard) noexcept
+        {
+            // Compute into a local array first and store word-by-word so live resource bits
+            // never transiently drop to zero for concurrent lock-free readers.
+            std::array<uint64_t, kBloomWords> next{};
+            for (const auto& kv : shard.entries) {
+                if (!kv.first.srcRes) continue;
+                size_t w0 = 0u, w1 = 0u;
+                uint64_t m0 = 0ull, m1 = 0ull;
+                ComputeSrcBloomBits(kv.first.srcRes, w0, m0, w1, m1);
+                next[w0] |= m0;
+                next[w1] |= m1;
+            }
+            for (size_t w = 0u; w < kBloomWords; ++w) {
+                shard.srcBloom[w].store(next[w], std::memory_order_release);
+            }
         }
 
         static void SubAtomicBytes(std::atomic<UINT64>& target, UINT64 bytes) noexcept
@@ -3602,41 +3703,6 @@ private:
                         cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
                     return;
                 }
-            }
-        }
-
-        bool HasSrcRes(const ID3D12Resource* res) const noexcept
-        {
-            if (!res) return false;
-            if (srcResOverflowed_.load(std::memory_order_acquire)) return true;
-            const auto& s = srcResShards_[SrcResShardIndex(res)];
-            std::shared_lock<descriptor_bridge_detail::SrwLock> readLock(s.lock);
-            return s.counts.find(res) != s.counts.end();
-        }
-
-        void IncSrcResCountLocked(const ID3D12Resource* res) noexcept
-        {
-            if (!res) return;
-            auto& s = srcResShards_[SrcResShardIndex(res)];
-            std::unique_lock<descriptor_bridge_detail::SrwLock> writeLock(s.lock);
-            try {
-                ++s.counts[res];
-            } catch (...) {
-                srcResOverflowed_.store(true, std::memory_order_release);
-            }
-        }
-
-        void DecSrcResCountLocked(const ID3D12Resource* res) noexcept
-        {
-            if (!res) return;
-            auto& s = srcResShards_[SrcResShardIndex(res)];
-            std::unique_lock<descriptor_bridge_detail::SrwLock> writeLock(s.lock);
-            const auto it = s.counts.find(res);
-            if (it == s.counts.end()) return;
-            if (it->second > 1u) {
-                --it->second;
-            } else {
-                s.counts.erase(it);
             }
         }
 
@@ -3719,6 +3785,7 @@ private:
                               std::array<RetiredItem, kMaxEntriesPerShard>& retired,
                               size_t& retiredCount) noexcept
         {
+            bool evictedAny = false;
             while (LiveBytes() > targetBytes ||
                    shard.entries.size() + shard.detachedCount > targetEntries) {
                 auto oldest = shard.entries.end();
@@ -3758,10 +3825,12 @@ private:
                     retired[retiredCount++] = RetiredItem{
                         std::move(oldest->second.shadow), bBytes, canRecycle};
                 }
-                ID3D12Resource* const oldSrc = oldest->first.srcRes;
                 SubAtomicBytes(liveBytes_, bBytes);
                 shard.entries.erase(oldest);
-                DecSrcResCountLocked(oldSrc);
+                evictedAny = true;
+            }
+            if (evictedAny) {
+                RebuildSrcBloomLocked(shard);
             }
             shard.entryCount.store(static_cast<uint32_t>(shard.entries.size()),
                                    std::memory_order_release);
@@ -3769,30 +3838,33 @@ private:
 
         std::array<Shard, kShardCount> shards_{};
         std::array<FreeBucket, kBucketCount> freeBuckets_{};
-        std::array<SrcResShard, kSrcResShards> srcResShards_{};
-        std::atomic<bool> srcResOverflowed_{false};
         std::atomic<UINT64> liveBytes_{0ull};
         std::atomic<UINT64> idleBytes_{0ull};
     };
 
-    // Content-keyed, 2-way set-associative, 128-stripe SRW-locked CPU-only descriptor cache
+    // Content-keyed, 4-way set-associative, 128-stripe SRW-locked CPU-only descriptor cache
     // for overflow ring-buffer token slots (srcSlot >= directLimit, non-CBV, non-half-view).
     // Uses a 64-slot lock-free CPU-only scratch heap so MaterializeCpuMirrorTokenIntoSlot runs
-    // completely outside all stripe locks, plus a 64-shard O(1) resource->stripeMask reverse
-    // index so PurgeOverflowResource skips all 128 stripes on miss in ~25 ns.
-    // Lock hierarchy (strict): stripes[s].lock -> resIndex[r].lock (leaf).
+    // completely outside all stripe locks, plus lock-free per-stripe 512-bit Bloom filters and
+    // a 64-entry recentPurged ring so PurgeOverflowResource skips non-matching stripes with
+    // zero stripe locks AND never aborts concurrent fills for unrelated resources.
+    // Lock hierarchy (strict): stripes[s].lock -> purgeRingLock (shared leaf on rare slow path).
+    // PurgeOverflowResource releases purgeRingLock BEFORE acquiring any stripes[s].lock.
     struct OverflowDescriptorCache final {
         static constexpr uint32_t kSetCount = 16384u;
-        static constexpr uint32_t kWays = 2u;
+        static constexpr uint32_t kWays = 4u;
         static constexpr uint32_t kSlotCount = kSetCount * kWays;
         static constexpr uint32_t kStripeCount = 128u;
         static constexpr uint32_t kSetsPerStripe = kSetCount / kStripeCount;
         static constexpr uint32_t kScratchCount = 64u;
-        static constexpr uint32_t kResIndexShards = 64u;
+        static constexpr size_t kBloomWords = 8u; // 512-bit lock-free Bloom filter per stripe
+        static constexpr size_t kPurgeRingSize = 64u;
         static_assert((kSetCount & (kSetCount - 1u)) == 0u, "kSetCount must be power of 2");
+        static_assert((kWays & (kWays - 1u)) == 0u, "kWays must be power of 2");
         static_assert((kStripeCount & (kStripeCount - 1u)) == 0u, "kStripeCount must be power of 2");
         static_assert(kStripeCount == 128u, "stripeMask[2] assumes 128 stripes");
         static_assert(kSetsPerStripe == 128u, "stripe shift assumes 128 sets per stripe");
+        static_assert((kPurgeRingSize & (kPurgeRingSize - 1u)) == 0u, "kPurgeRingSize must be power of 2");
 
         static constexpr uint8_t kFlagValid              = 1u << 0u;
         static constexpr uint8_t kFlagFailed             = 1u << 1u;
@@ -3806,11 +3878,12 @@ private:
         struct Stripe {
             mutable descriptor_bridge_detail::SrwLock lock{};
             std::atomic<uint32_t> activeCount{0u};
-            uint32_t pad0 = 0u;
+            std::atomic<uint32_t> pendingRawCount{0u};
             uint8_t pad[64u - sizeof(descriptor_bridge_detail::SrwLock) -
-                        sizeof(std::atomic<uint32_t>) - sizeof(uint32_t)]{};
+                        2u * sizeof(std::atomic<uint32_t>)]{};
+            std::array<std::atomic<uint64_t>, kBloomWords> bloom{};
         };
-        static_assert(sizeof(Stripe) == 64u, "OverflowDescriptorCache::Stripe must span one cache line");
+        static_assert(sizeof(Stripe) == 128u, "OverflowDescriptorCache::Stripe must span two cache lines");
 
         struct Entry {
             uint64_t key0 = 0ull;
@@ -3833,184 +3906,127 @@ private:
             UavShadowEntry rawTwinShadowEntry{};
         };
 
-        struct ResStripeMap {
-            struct InlineItem {
-                uint16_t count = 0u;
-                uint8_t stripe = 0u;
-                uint8_t pad = 0u;
-            };
-            uint64_t stripeMask[2]{0ull, 0ull};
-            uint32_t totalRefs = 0u;
-            uint8_t inlineCount = 0u;
-            uint8_t pad0[3]{};
-            std::array<InlineItem, 4u> inlineItems{};
-            std::unique_ptr<std::array<uint16_t, kStripeCount>> denseCounts;
-
-            void Add(uint32_t stripeIdx) noexcept
-            {
-                if (stripeIdx >= kStripeCount) return;
-                const uint32_t word = stripeIdx >> 6u;
-                const uint64_t bit = uint64_t{1} << (stripeIdx & 63u);
-                if (denseCounts) {
-                    ++(*denseCounts)[stripeIdx];
-                    stripeMask[word] |= bit;
-                    ++totalRefs;
-                    return;
-                }
-                for (uint8_t i = 0u; i < inlineCount; ++i) {
-                    if (inlineItems[i].stripe == static_cast<uint8_t>(stripeIdx)) {
-                        ++inlineItems[i].count;
-                        stripeMask[word] |= bit;
-                        ++totalRefs;
-                        return;
-                    }
-                }
-                if (inlineCount < static_cast<uint8_t>(inlineItems.size())) {
-                    inlineItems[inlineCount++] = InlineItem{1u, static_cast<uint8_t>(stripeIdx), 0u};
-                    stripeMask[word] |= bit;
-                    ++totalRefs;
-                    return;
-                }
-                std::unique_ptr<std::array<uint16_t, kStripeCount>> dense(
-                    new (std::nothrow) std::array<uint16_t, kStripeCount>{});
-                if (!dense) {
-                    stripeMask[word] |= bit;
-                    ++totalRefs;
-                    return;
-                }
-                for (uint8_t i = 0u; i < inlineCount; ++i) {
-                    (*dense)[inlineItems[i].stripe] = inlineItems[i].count;
-                }
-                (*dense)[stripeIdx] = 1u;
-                denseCounts = std::move(dense);
-                inlineCount = 0u;
-                stripeMask[word] |= bit;
-                ++totalRefs;
-            }
-
-            bool Remove(uint32_t stripeIdx) noexcept
-            {
-                if (stripeIdx >= kStripeCount) return totalRefs == 0u;
-                const uint32_t word = stripeIdx >> 6u;
-                const uint64_t bit = uint64_t{1} << (stripeIdx & 63u);
-                if (denseCounts) {
-                    uint16_t& c = (*denseCounts)[stripeIdx];
-                    if (c > 0u) {
-                        --c;
-                        if (c == 0u) stripeMask[word] &= ~bit;
-                        if (totalRefs > 0u) --totalRefs;
-                    }
-                    return totalRefs == 0u;
-                }
-                for (uint8_t i = 0u; i < inlineCount; ++i) {
-                    if (inlineItems[i].stripe == static_cast<uint8_t>(stripeIdx)) {
-                        if (inlineItems[i].count > 1u) {
-                            --inlineItems[i].count;
-                        } else {
-                            inlineItems[i] = inlineItems[--inlineCount];
-                            stripeMask[word] &= ~bit;
-                        }
-                        if (totalRefs > 0u) --totalRefs;
-                        return totalRefs == 0u;
-                    }
-                }
-                if (totalRefs > 0u) --totalRefs;
-                return totalRefs == 0u;
-            }
-        };
-
-        struct ResIndexShard {
-            mutable descriptor_bridge_detail::SrwLock lock{};
-            std::unordered_map<const ID3D12Resource*, ResStripeMap> map;
+        struct PurgedRecord {
+            uint64_t seq = 0ull;
+            uintptr_t ptr0 = 0u;
+            uintptr_t ptr1 = 0u;
         };
 
         static constexpr uint32_t StripeForSet(uint32_t setIdx) noexcept { return setIdx >> 7u; }
 
-        static size_t ResShardFor(const ID3D12Resource* res) noexcept
+        static void ComputeBloomBits(
+            const ID3D12Resource* res, uint32_t& w0, uint64_t& m0, uint32_t& w1, uint64_t& m1) noexcept
         {
-            return static_cast<size_t>(SplitMix64(reinterpret_cast<uintptr_t>(res))) & (kResIndexShards - 1u);
+            const uint64_t h = SplitMix64(reinterpret_cast<uintptr_t>(res));
+            const uint32_t b0 = static_cast<uint32_t>(h >> 55u);
+            const uint32_t b1 = static_cast<uint32_t>((h >> 46u) & 0x1FFu);
+            w0 = b0 >> 6u;
+            m0 = uint64_t{1} << (b0 & 63u);
+            w1 = b1 >> 6u;
+            m1 = uint64_t{1} << (b1 & 63u);
         }
 
-        static size_t CollectUniqueResources(const Entry& e, const ID3D12Resource* (&out)[7]) noexcept
+        static bool MarkStripeBloomLocked(
+            Stripe& stripe, const ID3D12Resource* const* ptrs, size_t count) noexcept
         {
-            const ID3D12Resource* const raw[7] = {
-                e.retainedRes.Get(),
-                e.retainedCounter.Get(),
-                e.extraRawShadowRes.Get(),
-                e.shadowEntry.shadowResource.Get(),
-                e.shadowEntry.sourceNativeResource.Get(),
-                e.rawTwinShadowEntry.shadowResource.Get(),
-                e.rawTwinShadowEntry.sourceNativeResource.Get()
-            };
-            size_t count = 0u;
-            for (const ID3D12Resource* p : raw) {
+            bool setAny = false;
+            for (size_t i = 0u; i < count; ++i) {
+                const ID3D12Resource* const p = ptrs[i];
                 if (!p) continue;
-                bool dup = false;
-                for (size_t j = 0u; j < count; ++j) {
-                    if (out[j] == p) { dup = true; break; }
+                uint32_t w0 = 0u, w1 = 0u;
+                uint64_t m0 = 0ull, m1 = 0ull;
+                ComputeBloomBits(p, w0, m0, w1, m1);
+                if ((stripe.bloom[w0].load(std::memory_order_relaxed) & m0) == 0ull) {
+                    stripe.bloom[w0].fetch_or(m0, std::memory_order_seq_cst);
+                    setAny = true;
                 }
-                if (!dup) out[count++] = p;
+                if ((stripe.bloom[w1].load(std::memory_order_relaxed) & m1) == 0ull) {
+                    stripe.bloom[w1].fetch_or(m1, std::memory_order_seq_cst);
+                    setAny = true;
+                }
             }
-            return count;
+            return setAny;
         }
 
-        void AddResToStripe(const ID3D12Resource* res, uint32_t stripeIdx) noexcept
+        static bool StripeBloomMayContain(const Stripe& stripe, const ID3D12Resource* res) noexcept
         {
-            if (!res) return;
-            auto& shard = resIndex[ResShardFor(res)];
-            std::unique_lock<descriptor_bridge_detail::SrwLock> lock(shard.lock);
-            try {
-                shard.map[res].Add(stripeIdx);
-            } catch (...) {
-                resIndexOverflowed.store(true, std::memory_order_release);
+            if (!res) return false;
+            uint32_t w0 = 0u, w1 = 0u;
+            uint64_t m0 = 0ull, m1 = 0ull;
+            ComputeBloomBits(res, w0, m0, w1, m1);
+            return (stripe.bloom[w0].load(std::memory_order_acquire) & m0) != 0ull &&
+                   (stripe.bloom[w1].load(std::memory_order_acquire) & m1) != 0ull;
+        }
+
+        void RebuildStripeBloomLocked(uint32_t stripeIdx) noexcept
+        {
+            if (stripeIdx >= kStripeCount || !entries) return;
+            constexpr uint32_t kSlotsPerStripe = kSetsPerStripe * kWays;
+            const uint32_t start = stripeIdx * kSlotsPerStripe;
+            const uint32_t end = start + kSlotsPerStripe;
+            // Compute locally and publish word-by-word so live resource bits never drop to 0.
+            std::array<uint64_t, kBloomWords> next{};
+            for (uint32_t slot = start; slot < end; ++slot) {
+                const auto& e = entries[slot];
+                if ((e.flags & kFlagValid) == 0u) continue;
+                const ID3D12Resource* const raw[7] = {
+                    e.retainedRes.Get(),
+                    e.retainedCounter.Get(),
+                    e.extraRawShadowRes.Get(),
+                    e.shadowEntry.shadowResource.Get(),
+                    e.shadowEntry.sourceNativeResource.Get(),
+                    e.rawTwinShadowEntry.shadowResource.Get(),
+                    e.rawTwinShadowEntry.sourceNativeResource.Get()
+                };
+                for (const ID3D12Resource* p : raw) {
+                    if (!p) continue;
+                    uint32_t w0 = 0u, w1 = 0u;
+                    uint64_t m0 = 0ull, m1 = 0ull;
+                    ComputeBloomBits(p, w0, m0, w1, m1);
+                    next[w0] |= m0;
+                    next[w1] |= m1;
+                }
+            }
+            auto& stripe = stripes[stripeIdx];
+            for (size_t w = 0u; w < kBloomWords; ++w) {
+                stripe.bloom[w].store(next[w], std::memory_order_release);
             }
         }
 
-        void RemoveResFromStripe(const ID3D12Resource* res, uint32_t stripeIdx) noexcept
+        uint64_t RecordPurgedResource(const ID3D12Resource* p0, const ID3D12Resource* p1) noexcept
         {
-            if (!res) return;
-            auto& shard = resIndex[ResShardFor(res)];
-            std::unique_lock<descriptor_bridge_detail::SrwLock> lock(shard.lock);
-            const auto it = shard.map.find(res);
-            if (it == shard.map.end()) return;
-            if (it->second.Remove(stripeIdx)) {
-                shard.map.erase(it);
+            const uintptr_t u0 = reinterpret_cast<uintptr_t>(p0);
+            const uintptr_t u1 = reinterpret_cast<uintptr_t>(p1);
+            uint64_t nextSeq = 0ull;
+            {
+                std::unique_lock<descriptor_bridge_detail::SrwLock> lock(purgeRingLock);
+                nextSeq = purgeSeq.load(std::memory_order_relaxed) + 1ull;
+                recentPurged[nextSeq & (kPurgeRingSize - 1u)] = PurgedRecord{nextSeq, u0, u1};
+                purgeSeq.store(nextSeq, std::memory_order_seq_cst);
             }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            return nextSeq;
         }
 
-        void RemoveEntryFromResIndex(const Entry& e, uint32_t stripeIdx) noexcept
+        bool WasAnyResourcePurgedSince(
+            uint64_t snapSeq, const ID3D12Resource* const* ptrs, size_t count) const noexcept
         {
-            const ID3D12Resource* ptrs[7]{};
-            const size_t n = CollectUniqueResources(e, ptrs);
-            for (size_t i = 0u; i < n; ++i) {
-                RemoveResFromStripe(ptrs[i], stripeIdx);
+            const uint64_t fastCur = purgeSeq.load(std::memory_order_seq_cst);
+            if (fastCur == snapSeq) return false;
+            if (count == 0u) return false;
+            std::shared_lock<descriptor_bridge_detail::SrwLock> lock(purgeRingLock);
+            const uint64_t cur = purgeSeq.load(std::memory_order_acquire);
+            if (cur == snapSeq) return false;
+            if (cur - snapSeq > kPurgeRingSize) return true;
+            for (uint64_t s = snapSeq + 1ull; s <= cur; ++s) {
+                const auto& rec = recentPurged[s & (kPurgeRingSize - 1u)];
+                if (rec.seq != s) return true;
+                for (size_t i = 0u; i < count; ++i) {
+                    const uintptr_t u = reinterpret_cast<uintptr_t>(ptrs[i]);
+                    if (u != 0u && (u == rec.ptr0 || u == rec.ptr1)) return true;
+                }
             }
-        }
-
-        void QueryResStripeMask(const ID3D12Resource* res, uint64_t (&outMask)[2]) const noexcept
-        {
-            if (!res) return;
-            if (resIndexOverflowed.load(std::memory_order_acquire)) {
-                outMask[0] = ~0ull;
-                outMask[1] = ~0ull;
-                return;
-            }
-            const auto& shard = resIndex[ResShardFor(res)];
-            std::shared_lock<descriptor_bridge_detail::SrwLock> lock(shard.lock);
-            const auto it = shard.map.find(res);
-            if (it != shard.map.end()) {
-                outMask[0] |= it->second.stripeMask[0];
-                outMask[1] |= it->second.stripeMask[1];
-            }
-        }
-
-        void ClearResIndex() noexcept
-        {
-            for (auto& shard : resIndex) {
-                std::unique_lock<descriptor_bridge_detail::SrwLock> lock(shard.lock);
-                shard.map.clear();
-            }
-            resIndexOverflowed.store(false, std::memory_order_release);
+            return false;
         }
 
         bool EnsureRawTwinHeaps(ID3D12Device* device) noexcept
@@ -4103,9 +4119,10 @@ private:
         std::atomic<uint64_t> scratchFreeMask{~0ull};
         std::atomic<uint32_t> activeSweeps{0u};
         std::atomic<uint64_t> sweepSeq{0ull};
+        mutable descriptor_bridge_detail::SrwLock purgeRingLock{};
+        std::atomic<uint64_t> purgeSeq{0ull};
+        std::array<PurgedRecord, kPurgeRingSize> recentPurged{};
         std::array<Stripe, kStripeCount> stripes{};
-        std::array<ResIndexShard, kResIndexShards> resIndex{};
-        std::atomic<bool> resIndexOverflowed{false};
         std::unique_ptr<std::atomic<uint64_t>[]> preTags;
         std::unique_ptr<uint8_t[]> setVictimToggle;
         std::unique_ptr<Entry[]> entries;
@@ -4114,7 +4131,8 @@ private:
     template <typename PredFn>
     static bool SweepOverflowCacheEntries(OverflowDescriptorCache* ov, PredFn&& predicate,
                                           const uint64_t* stripeMask2 = nullptr,
-                                          bool bumpSweepSeq = true) noexcept;
+                                          bool bumpSweepSeq = true,
+                                          bool pendingRawOnly = false) noexcept;
     OverflowDescriptorCache* EnsureOverflowDescriptorCache() const noexcept;
     bool PurgeOverflowResource(ID3D12Resource* resource, ID3D12Resource* unwrappedAlt = nullptr) const noexcept;
     void InvalidateOverflowPendingContentIds(const std::unordered_set<uint32_t>& contentIds,
@@ -4322,6 +4340,7 @@ private:
     mutable std::mutex neutralTexMutex_;
     mutable std::atomic<bool> neutralTexInit_{false};
     mutable ComPtr<ID3D12Resource> neutralTex1D_;
+    mutable ComPtr<ID3D12Resource> neutralTex2D_;
     mutable ComPtr<ID3D12Resource> neutralTex2DArray6_;
     mutable ComPtr<ID3D12Resource> neutralTex3D_;
     mutable std::atomic<uint64_t> deferredTexEvictEpoch_{1ull};
@@ -4359,8 +4378,17 @@ private:
             return hash;
         }
     };
-    mutable descriptor_bridge_detail::SrwLock deferredVaIndexMutex_;
-    mutable std::map<UINT64, std::unordered_set<DeferredVaSlotRef, DeferredVaSlotRefHash>> deferredVaSlotIndex_;
+    static constexpr size_t kDeferredVaShardCount = 64u;
+    static constexpr UINT64 kDeferredVaPageShift = 16u;
+    static constexpr size_t DeferredVaShardIndex(UINT64 va) noexcept
+    {
+        return static_cast<size_t>((va >> kDeferredVaPageShift) & (kDeferredVaShardCount - 1u));
+    }
+    struct DeferredVaShard {
+        mutable descriptor_bridge_detail::SrwLock lock{};
+        std::map<UINT64, std::unordered_set<DeferredVaSlotRef, DeferredVaSlotRefHash>> index;
+    };
+    mutable std::array<DeferredVaShard, kDeferredVaShardCount> deferredVaShards_{};
     mutable std::atomic<uint64_t> deferredVaSlotCount_{0ull};
 
     struct DirectCbvQueueFence {

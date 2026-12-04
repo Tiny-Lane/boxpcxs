@@ -49,7 +49,8 @@ void OnUnifiedXcrdapiOverflow() noexcept
 {
     pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().DisarmAll();
     auto& radix = pc_compat::UmaPageEpochRadix::SharedInstance();
-    radix.StampGlobal(radix.AdvanceEpoch());
+    pc_compat::UmaPageEpochRadix::ScopedStamp stamp(radix);
+    radix.StampGlobal(stamp.Epoch());
 }
 
 bool NativeResourceIsInPlace(ID3D12Resource* nativeBuffer) noexcept
@@ -447,6 +448,76 @@ UINT64 QueryXMemMappingGenerationFast() noexcept
     return cmdlist3d::uma_internal::QueryXMemMappingGeneration();
 }
 
+namespace {
+
+using PfnQueryXMemSectionRangeEpoch = BOOL(WINAPI*)(
+    UINT64 startVa, SIZE_T totalBytes, XmemSectionRangeEpochToken* outEpoch);
+using PfnIsXMemSectionRangeUnchanged = BOOL(WINAPI*)(const XmemSectionRangeEpochToken* token);
+
+struct XMemSectionEpochApi {
+    PfnQueryXMemSectionRangeEpoch query = nullptr;
+    PfnIsXMemSectionRangeUnchanged isUnchanged = nullptr;
+};
+
+XMemSectionEpochApi ResolveXMemSectionEpochApi() noexcept
+{
+    static std::atomic<PfnQueryXMemSectionRangeEpoch> s_query{nullptr};
+    static std::atomic<PfnIsXMemSectionRangeUnchanged> s_isUnchanged{nullptr};
+    static std::atomic<HMODULE> s_checkedMod{nullptr};
+    auto q = s_query.load(std::memory_order_acquire);
+    auto u = s_isUnchanged.load(std::memory_order_acquire);
+    if (!q || !u) {
+        if (const HMODULE mod = ::GetModuleHandleW(L"xmem.dll")) {
+            if (mod != s_checkedMod.load(std::memory_order_acquire)) {
+                if (!q) {
+                    q = reinterpret_cast<PfnQueryXMemSectionRangeEpoch>(
+                        ::GetProcAddress(mod, "XMemCompatQuerySectionRangeEpoch"));
+                    if (q) {
+                        s_query.store(q, std::memory_order_release);
+                    }
+                }
+                if (!u) {
+                    u = reinterpret_cast<PfnIsXMemSectionRangeUnchanged>(
+                        ::GetProcAddress(mod, "XMemCompatIsSectionRangeUnchanged"));
+                    if (u) {
+                        s_isUnchanged.store(u, std::memory_order_release);
+                    }
+                }
+                s_checkedMod.store(mod, std::memory_order_release);
+            }
+        }
+    }
+    return {q, u};
+}
+
+} // namespace
+
+bool QueryXMemSectionRangeEpochFast(
+    UINT64 startVa, UINT64 byteSize, XmemSectionRangeEpochToken& outToken) noexcept
+{
+    outToken = {};
+    if (startVa < 0x10000ull || byteSize == 0ull || byteSize > SIZE_MAX) {
+        return false;
+    }
+    const auto api = ResolveXMemSectionEpochApi();
+    if (!api.query) {
+        return false;
+    }
+    return api.query(startVa, static_cast<SIZE_T>(byteSize), &outToken) != FALSE;
+}
+
+bool IsXMemSectionRangeUnchangedFast(const XmemSectionRangeEpochToken& token) noexcept
+{
+    if (token.sectionSlotId == 0u || token.chunkCount == 0u) {
+        return false;
+    }
+    const auto api = ResolveXMemSectionEpochApi();
+    if (!api.isUnchanged) {
+        return false;
+    }
+    return api.isUnchanged(&token) != FALSE;
+}
+
 bool ReadTitleUmaRange(UINT64 titleVa, std::byte* dst, size_t bytes) noexcept
 {
     return pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(titleVa, dst, bytes);
@@ -737,7 +808,9 @@ bool InitializeBufferRecordLocked(
         rec.roSubFirstPage = 0ull;
         rec.roSubLastPage = 0ull;
         rec.roSubPeerFirstPage = 0ull;
-        rec.roSubPeerLastPage = 0ull;
+        rec.xmemSectionEpoch = {};
+    rec.hasXmemSectionEpoch = false;
+    rec.roSubPeerLastPage = 0ull;
         rec.roSubCanonFirstPage = 0ull;
         rec.roSubCanonLastPage = 0ull;
         rec.roSubAliasFirstPage = 0ull;
@@ -1355,53 +1428,56 @@ void MarkDirectStorageDirtyRange(UINT64 titleOrCpuVa, UINT64 sizeBytes) noexcept
 
     auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
     auto& radix = pc_compat::UmaPageEpochRadix::SharedInstance();
-    const uint64_t epoch = radix.AdvanceEpoch();
+    {
+        pc_compat::UmaPageEpochRadix::ScopedStamp stamp(radix);
+        const uint64_t epoch = stamp.Epoch();
 
-    // Stamp ONLY already-allocated L2 leaves overlapping [titleOrCpuVa, end).
-    // Every tracked UMA buffer pre-allocates its covering L2 leaves before marking
-    // itself landed/clean, so non-buffer DirectStorage texture/audio reads allocate 0 bytes.
-    radix.StampRangeExistingLeavesOnly(titleOrCpuVa, end - titleOrCpuVa, epoch);
+        // Stamp ONLY already-allocated L2 leaves overlapping [titleOrCpuVa, end).
+        // Every tracked UMA buffer pre-allocates its covering L2 leaves before marking
+        // itself landed/clean, so non-buffer DirectStorage texture/audio reads allocate 0 bytes.
+        radix.StampRangeExistingLeavesOnly(titleOrCpuVa, end - titleOrCpuVa, epoch);
 
-    const UINT64 spanPages64k = ((lastPage - firstPage) >> kLargePageShift) + 1ull;
-    if (spanPages64k > kMaxRadixWalkPages) {
-        roGuard.DisarmAll();
-        radix.StampGlobal(epoch);
-    } else {
-        const UINT64 spanBytes = spanPages64k << kLargePageShift;
-        roGuard.DisarmRange(firstPage, spanBytes);
-        const bool maybeStreaming = pc_compat::IsAddressInStreamingPagePool(firstPage, spanBytes);
-        UINT64 directCpu = firstPage;
-        const bool directContig =
-            !maybeStreaming &&
-            spanBytes <= SIZE_MAX &&
-            pc_compat::mapped_identity::QueryUmaRange(firstPage, static_cast<SIZE_T>(spanBytes), &directCpu) == MEM_COMMIT &&
-            directCpu == firstPage;
-        if (!directContig) {
-            for (UINT64 page = firstPage; ; ) {
-                UINT64 canonicalKey = page;
-                uint64_t poolAPage = 0ull;
-                uint64_t poolBPage = 0ull;
-                if (maybeStreaming) {
-                    canonicalKey = pc_compat::CanonicalizeStreamingPageAddress(page);
-                    if (canonicalKey != page && canonicalKey >= 0x10000ull) {
-                        radix.StampRangeExistingLeavesOnly(canonicalKey, kTitlePageBytes, epoch);
+        const UINT64 spanPages64k = ((lastPage - firstPage) >> kLargePageShift) + 1ull;
+        if (spanPages64k > kMaxRadixWalkPages) {
+            roGuard.DisarmAll();
+            radix.StampGlobal(epoch);
+        } else {
+            const UINT64 spanBytes = spanPages64k << kLargePageShift;
+            roGuard.DisarmRange(firstPage, spanBytes);
+            const bool maybeStreaming = pc_compat::IsAddressInStreamingPagePool(firstPage, spanBytes);
+            UINT64 directCpu = firstPage;
+            const bool directContig =
+                !maybeStreaming &&
+                spanBytes <= SIZE_MAX &&
+                pc_compat::mapped_identity::QueryUmaRange(firstPage, static_cast<SIZE_T>(spanBytes), &directCpu) == MEM_COMMIT &&
+                directCpu == firstPage;
+            if (!directContig) {
+                for (UINT64 page = firstPage; ; ) {
+                    UINT64 canonicalKey = page;
+                    uint64_t poolAPage = 0ull;
+                    uint64_t poolBPage = 0ull;
+                    if (maybeStreaming) {
+                        canonicalKey = pc_compat::CanonicalizeStreamingPageAddress(page);
+                        if (canonicalKey != page && canonicalKey >= 0x10000ull) {
+                            radix.StampRangeExistingLeavesOnly(canonicalKey, kTitlePageBytes, epoch);
+                        }
+                        static_cast<void>(pc_compat::ResolveStreamingPoolPeerPages(page, poolAPage, poolBPage));
                     }
-                    static_cast<void>(pc_compat::ResolveStreamingPoolPeerPages(page, poolAPage, poolBPage));
-                }
-                const UINT64 cpuAlias = pc_compat::TranslateScarlettUmaAlias(page);
-                if (cpuAlias >= 0x10000ull) {
-                    const UINT64 cpuAliasPage = cpuAlias & ~(kTitlePageBytes - 1ull);
-                    if (cpuAliasPage != page && cpuAliasPage != canonicalKey) {
-                        radix.StampRangeExistingLeavesOnly(cpuAliasPage, kTitlePageBytes, epoch);
+                    const UINT64 cpuAlias = pc_compat::TranslateScarlettUmaAlias(page);
+                    if (cpuAlias >= 0x10000ull) {
+                        const UINT64 cpuAliasPage = cpuAlias & ~(kTitlePageBytes - 1ull);
+                        if (cpuAliasPage != page && cpuAliasPage != canonicalKey) {
+                            radix.StampRangeExistingLeavesOnly(cpuAliasPage, kTitlePageBytes, epoch);
+                        }
+                        if (cpuAliasPage != page && cpuAliasPage != poolAPage && cpuAliasPage != poolBPage) {
+                            roGuard.DisarmRange(cpuAliasPage, kTitlePageBytes);
+                        }
                     }
-                    if (cpuAliasPage != page && cpuAliasPage != poolAPage && cpuAliasPage != poolBPage) {
-                        roGuard.DisarmRange(cpuAliasPage, kTitlePageBytes);
+                    if (page >= lastPage || page > UINT64_MAX - kTitlePageBytes) {
+                        break;
                     }
+                    page += kTitlePageBytes;
                 }
-                if (page >= lastPage || page > UINT64_MAX - kTitlePageBytes) {
-                    break;
-                }
-                page += kTitlePageBytes;
             }
         }
     }
@@ -1505,9 +1581,13 @@ void NoteGpuReadbackLandedIntoTitleRange(
         const UINT64 firstPage = changedStartVa & ~(kTitlePageBytes - 1ull);
         const UINT64 lastPage = (chEnd - 1ull) & ~(kTitlePageBytes - 1ull);
         const UINT64 spanBytes = (lastPage - firstPage) + kTitlePageBytes;
-        postEpoch = radix.AdvanceEpoch();
-        radix.StampRangeExistingLeavesOnly(changedStartVa, changedBytes, postEpoch);
-        pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(firstPage, spanBytes);
+        {
+            pc_compat::UmaPageEpochRadix::ScopedStamp stamp(radix);
+            postEpoch = stamp.Epoch();
+            radix.StampRangeExistingLeavesOnly(changedStartVa, changedBytes, postEpoch);
+        }
+        pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(
+            firstPage, spanBytes, /*applyCooldown=*/true);
         g_stats.directStorageDirtyMarks.fetch_add(1ull, std::memory_order_relaxed);
     } else {
         MarkDirectStorageDirtyRange(changedStartVa, changedBytes);
@@ -1575,7 +1655,8 @@ void InvalidateUmaBufferPoolRanges(
     }
     g_streamingPoolRemapEpoch.fetch_add(1ull, std::memory_order_acq_rel);
     auto& radix = pc_compat::UmaPageEpochRadix::SharedInstance();
-    const uint64_t epoch = radix.AdvanceEpoch();
+    pc_compat::UmaPageEpochRadix::ScopedStamp stamp(radix);
+    const uint64_t epoch = stamp.Epoch();
     if (!ranges) {
         radix.StampGlobal(epoch);
         return;
@@ -1741,7 +1822,7 @@ bool FormatUmaBufferRefreshProfTelemetry(char* outBuf, size_t outBufBytes, doubl
     const int n = std::snprintf(
         outBuf, outBufBytes,
         "tblScan=%.2fms ww=%.2fms loop=%.2fms(ww=%.2fms) hash=%.2fms up=%.2fms cnt(wwCall=%llu wwSys=%llu roArm=%llu sh=%llu) "
-        "ro(arm=%.2fms fail=%llu reval=%.2fms) rb(pub=%.2fms[m=%.2f d=%.2f v=%.2f w=%.2f] not=%.2fms nlk=%.2fms w32=%.2fms)",
+        "ro(arm=%.2fms fail=%llu reval=%.2fms) rb(pub=%.2fms[m=%.2f d=%.2f v=%.2f(da=%.2f id=%.2f vq=%.2f) w=%.2f] not=%.2fms nlk=%.2fms w32=%.2fms)",
         static_cast<double>(s.profTblScanTicks) * msPerTick,
         static_cast<double>(s.profRangeWwTicks) * msPerTick,
         static_cast<double>(s.profRangeLoopTicks) * msPerTick,
@@ -1759,6 +1840,9 @@ bool FormatUmaBufferRefreshProfTelemetry(char* outBuf, size_t outBufBytes, doubl
         static_cast<double>(rbSub.mapTicks) * msPerTick,
         static_cast<double>(rbSub.diffTicks) * msPerTick,
         static_cast<double>(rbSub.verifyTicks) * msPerTick,
+        static_cast<double>(rbSub.verifyDisarmTicks) * msPerTick,
+        static_cast<double>(rbSub.verifyIdentityTicks) * msPerTick,
+        static_cast<double>(rbSub.verifyVqTicks) * msPerTick,
         static_cast<double>(rbSub.writeTicks) * msPerTick,
         static_cast<double>(rbNotifyTicks) * msPerTick,
         static_cast<double>(rbNotifyLockTicks) * msPerTick,

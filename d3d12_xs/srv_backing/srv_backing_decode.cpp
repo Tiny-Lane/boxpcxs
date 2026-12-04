@@ -2152,14 +2152,17 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                     !(resolved.desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
                     resolved.offset <= resolved.desc.Width &&
                     viewRequiredBytes <= resolved.desc.Width - resolved.offset) {
-                    D3D12_HEAP_PROPERTIES heapProps{};
-                    const bool gotHeapProps =
-                        SUCCEEDED(resolved.native->GetHeapProperties(&heapProps, nullptr));
-                    const bool isReadbackHeap = gotHeapProps && heapProps.Type == D3D12_HEAP_TYPE_READBACK;
+                    D3D12_HEAP_TYPE heapType = D3D12_HEAP_TYPE_DEFAULT;
+                    const bool gotHeapProps = srv_backing::TryGetCachedBufferHeapType(
+                        resolved.native.Get(), registry_->BufferMutationEpoch(), heapType);
+                    const bool isReadbackHeap = gotHeapProps && heapType == D3D12_HEAP_TYPE_READBACK;
                     if (!isReadbackHeap) {
                         if ((resolved.offset % elemBytes) == 0ull) {
                             // Always keep views on their registered native buffer: uma_buffer_refresh
                             // syncs CPU title writes into DEFAULT buffers and GPU UAV writes stay visible.
+                            if (prePeekHint.outDecodedFromRegistry) {
+                                *prePeekHint.outDecodedFromRegistry = true;
+                            }
                             return finishBufferSrv(
                                 std::move(resolved.native),
                                 effectiveFirstElement + (resolved.offset / elemBytes),
@@ -2179,6 +2182,9 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                             ((viewSpanBytes & 3ull) == 0ull) &&
                             viewSpanBytes > 0ull &&
                             (viewSpanBytes / 4ull) <= static_cast<UINT64>(UINT_MAX)) {
+                            if (prePeekHint.outDecodedFromRegistry) {
+                                *prePeekHint.outDecodedFromRegistry = true;
+                            }
                             out.resource = std::move(resolved.native);
                             out.useDefaultDesc = false;
                             out.desc = {};
@@ -2227,6 +2233,9 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                                     !(natDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
                                     resolved.offset <= natDesc.Width &&
                                     viewRequiredBytes <= natDesc.Width - resolved.offset) {
+                                    if (prePeekHint.outDecodedFromRegistry) {
+                                        *prePeekHint.outDecodedFromRegistry = true;
+                                    }
                                     return finishBufferSrv(
                                         nat,
                                         effectiveFirstElement + (resolved.offset / elemBytes),

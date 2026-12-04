@@ -1,4 +1,5 @@
 #include "../scarlett_srv_backing.h"
+#include "uma_reserved_tile_pool.h"
 #include "../../common/pc_compat_hash.h"
 #include "../memory/scarlett_upload_policy.h"
 #include "../memory/scarlett_mapped_identity.h"
@@ -806,6 +807,8 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreatePlaceholderTexture(
             D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(tex.GetAddressOf()));
     }
     if (FAILED(hr) || !tex) return FAILED(hr) ? hr : E_FAIL;
+    (void)srv_backing::UploadNeutralGrayTextureMips(
+        this, device_.Get(), tex.Get(), desc, 0u, desc.MipLevels, /*waitReservedTilePool=*/false);
     const PlaceholderKey finalKey{static_cast<UINT>(dim), static_cast<UINT>(createFmt), slices};
     {
         auto& shard = placeholderShards_[shardIdx(finalKey)];
@@ -819,5 +822,537 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreatePlaceholderTexture(
     }
     return S_OK;
 }
+
+namespace srv_backing {
+namespace {
+
+constexpr std::array<uint8_t, 16u> MakeBc7NeutralGrayBlock() noexcept
+{
+    // BC7 Mode 6 (1 subset, 7-bit RGBA endpoints, unique P-bits, 4-bit indices):
+    // mode=0b1000000 (7b), R0=R1=G0=G1=B0=B1=64 (7b each), A0=A1=127 (7b each),
+    // P0=P1=1 (1b each), all 63 index bits = 0 -> every texel decodes to (129, 129, 129, 255).
+    std::array<uint8_t, 16u> out{};
+    UINT bitPos = 0u;
+    const auto writeBits = [&](uint32_t value, UINT count) noexcept {
+        for (UINT i = 0u; i < count; ++i, ++bitPos) {
+            if ((value >> i) & 1u) {
+                out[bitPos >> 3u] = static_cast<uint8_t>(out[bitPos >> 3u] | (1u << (bitPos & 7u)));
+            }
+        }
+    };
+    writeBits(0x40u, 7u); // Mode 6: bit 6 set
+    writeBits(64u, 7u);   // R0
+    writeBits(64u, 7u);   // R1
+    writeBits(64u, 7u);   // G0
+    writeBits(64u, 7u);   // G1
+    writeBits(64u, 7u);   // B0
+    writeBits(64u, 7u);   // B1
+    writeBits(127u, 7u);  // A0
+    writeBits(127u, 7u);  // A1
+    writeBits(1u, 1u);    // P0 -> (129, 129, 129, 255)
+    writeBits(1u, 1u);    // P1 -> (129, 129, 129, 255)
+    return out;
+}
+
+struct NeutralGrayUploadCtx {
+    static constexpr UINT64 kStagingBytes = 256ull * 1024ull;
+
+    std::mutex mutex;
+    ID3D12Device* device = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+    D3D12_COMMAND_LIST_TYPE queueType = D3D12_COMMAND_LIST_TYPE_COPY;
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList;
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    HANDLE eventHandle = nullptr;
+    UINT64 fenceVal = 0ull;
+    Microsoft::WRL::ComPtr<ID3D12Resource> stagingBuf;
+    std::byte* stagingMapped = nullptr;
+    std::array<std::byte, 16u> cachedPattern{};
+    UINT cachedPatternBytes = 0u;
+    size_t cachedFilledBytes = 0u;
+
+    ~NeutralGrayUploadCtx() noexcept { ResetLocked(); }
+
+    void ResetLocked() noexcept
+    {
+        if (stagingBuf && stagingMapped && !pool_core::IsProcessShuttingDown()) {
+            const D3D12_RANGE written{0u, 0u};
+            stagingBuf->Unmap(0u, &written);
+        }
+        stagingMapped = nullptr;
+        cachedPatternBytes = 0u;
+        cachedFilledBytes = 0u;
+        if (!pool_core::IsProcessShuttingDown()) {
+            stagingBuf.Reset();
+            cmdList.Reset();
+            alloc.Reset();
+            fence.Reset();
+            queue.Reset();
+        } else {
+            (void)stagingBuf.Detach();
+            (void)cmdList.Detach();
+            (void)alloc.Detach();
+            (void)fence.Detach();
+            (void)queue.Detach();
+        }
+        if (eventHandle) {
+            ::CloseHandle(eventHandle);
+            eventHandle = nullptr;
+        }
+        device = nullptr;
+        fenceVal = 0ull;
+    }
+
+    bool EnsureInitializedLocked(ID3D12Device* dev) noexcept
+    {
+        if (!dev) return false;
+        if (device == dev && queue && alloc && cmdList && fence && eventHandle && stagingBuf && stagingMapped) {
+            return true;
+        }
+        ResetLocked();
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+        HRESULT hr = dev->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.ReleaseAndGetAddressOf()));
+        if (SUCCEEDED(hr) && queue) {
+            queueType = D3D12_COMMAND_LIST_TYPE_COPY;
+        } else {
+            qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            hr = dev->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.ReleaseAndGetAddressOf()));
+            if (FAILED(hr) || !queue) {
+                ResetLocked();
+                return false;
+            }
+            queueType = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        }
+        if (FAILED(dev->CreateCommandAllocator(queueType, IID_PPV_ARGS(alloc.ReleaseAndGetAddressOf()))) || !alloc ||
+            FAILED(dev->CreateCommandList(0u, queueType, alloc.Get(), nullptr,
+                                          IID_PPV_ARGS(cmdList.ReleaseAndGetAddressOf()))) || !cmdList ||
+            FAILED(cmdList->Close()) ||
+            FAILED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.ReleaseAndGetAddressOf()))) || !fence) {
+            ResetLocked();
+            return false;
+        }
+        eventHandle = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!eventHandle) {
+            ResetLocked();
+            return false;
+        }
+        const D3D12_HEAP_PROPERTIES upHeap{
+            D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        const D3D12_RESOURCE_DESC upDesc{
+            D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kStagingBytes, 1u, 1u, 1u,
+            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        if (FAILED(dev->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
+                                                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                IID_PPV_ARGS(stagingBuf.ReleaseAndGetAddressOf()))) || !stagingBuf) {
+            ResetLocked();
+            return false;
+        }
+        const D3D12_RANGE noRead{0u, 0u};
+        void* ptr = nullptr;
+        if (FAILED(stagingBuf->Map(0u, &noRead, &ptr)) || !ptr) {
+            ResetLocked();
+            return false;
+        }
+        stagingMapped = static_cast<std::byte*>(ptr);
+        device = dev;
+        fenceVal = 0ull;
+        return true;
+    }
+
+    void EnsurePatternFilledLocked(const std::byte pattern[16], UINT patternBytes, size_t needBytes) noexcept
+    {
+        const size_t clampedNeed = (std::min)(needBytes, static_cast<size_t>(kStagingBytes));
+        if (cachedPatternBytes == patternBytes &&
+            std::memcmp(cachedPattern.data(), pattern, patternBytes) == 0 &&
+            cachedFilledBytes >= clampedNeed) {
+            return;
+        }
+        size_t startOff = 0u;
+        if (cachedPatternBytes == patternBytes &&
+            std::memcmp(cachedPattern.data(), pattern, patternBytes) == 0) {
+            startOff = cachedFilledBytes;
+        } else {
+            std::memcpy(cachedPattern.data(), pattern, patternBytes);
+            cachedPatternBytes = patternBytes;
+            cachedFilledBytes = 0u;
+        }
+        // Round up to a multiple of patternBytes (power of 2 in {1,2,4,8,16}, divides 256).
+        const size_t alignedTarget = (std::min)(
+            static_cast<size_t>(kStagingBytes),
+            (clampedNeed + static_cast<size_t>(patternBytes) - 1u) & ~(static_cast<size_t>(patternBytes) - 1u));
+        if (patternBytes == 1u) {
+            std::memset(stagingMapped + startOff, static_cast<int>(std::to_integer<uint8_t>(pattern[0])),
+                        alignedTarget - startOff);
+        } else {
+            // Seed a 256-byte tile once, then blast 256-byte chunks into write-combined UPLOAD memory.
+            std::byte tile256[256u];
+            for (size_t off = 0u; off < sizeof(tile256); off += patternBytes) {
+                std::memcpy(tile256 + off, pattern, patternBytes);
+            }
+            size_t pos = startOff;
+            while (pos < alignedTarget) {
+                const size_t rem = alignedTarget - pos;
+                const size_t tileOff = pos & 255u;
+                const size_t chunk = (std::min)(rem, sizeof(tile256) - tileOff);
+                std::memcpy(stagingMapped + pos, tile256 + tileOff, chunk);
+                pos += chunk;
+            }
+        }
+        cachedFilledBytes = alignedTarget;
+    }
+
+    HRESULT UploadLocked(
+        ID3D12Device* dev, ID3D12Resource* tex, const D3D12_RESOURCE_DESC& desc,
+        DXGI_FORMAT concreteCopyFmt, UINT firstMip, UINT mipCount, bool waitReservedTilePool,
+        const std::byte blockBytes[16], UINT blockByteSize, UINT blockDim) noexcept
+    {
+        if (!EnsureInitializedLocked(dev)) return S_FALSE;
+        const UINT totalMips = desc.MipLevels ? static_cast<UINT>(desc.MipLevels) : 1u;
+        const UINT endMip = (std::min)(firstMip + mipCount, totalMips);
+        const UINT slices = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+            ? 1u : (std::max)(1u, static_cast<UINT>(desc.DepthOrArraySize));
+
+        // Precompute maximum staging span needed across the requested mip range.
+        size_t maxNeededBytes = 0u;
+        for (UINT mip = firstMip; mip < endMip; ++mip) {
+            const UINT64 mipW = (std::max)(UINT64{1u}, desc.Width >> mip);
+            const UINT mipH = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+                ? 1u : (std::max)(1u, desc.Height >> mip);
+            if (mipW > static_cast<UINT64>(UINT_MAX - blockDim)) return E_INVALIDARG;
+            const UINT alignedW = ((static_cast<UINT>(mipW) + blockDim - 1u) / blockDim) * blockDim;
+            const UINT alignedH = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+                ? 1u : (((mipH + blockDim - 1u) / blockDim) * blockDim);
+            const UINT blocksX = alignedW / blockDim;
+            const UINT blocksY = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) ? 1u : (alignedH / blockDim);
+            const UINT64 rowBytes = UINT64{blocksX} * UINT64{blockByteSize};
+            const UINT64 rowPitch = (rowBytes + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1ull) &
+                ~static_cast<UINT64>(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
+            if (rowPitch == 0ull || rowPitch > kStagingBytes) return S_FALSE;
+            const UINT64 subBytes = rowPitch * UINT64{blocksY};
+            const size_t clamped = static_cast<size_t>((std::min)(subBytes, kStagingBytes));
+            if (clamped > maxNeededBytes) maxNeededBytes = clamped;
+        }
+        if (maxNeededBytes == 0u) return S_FALSE;
+        EnsurePatternFilledLocked(blockBytes, blockByteSize, maxNeededBytes);
+
+        HRESULT hr = alloc->Reset();
+        if (SUCCEEDED(hr)) hr = cmdList->Reset(alloc.Get(), nullptr);
+        if (FAILED(hr)) return hr;
+
+        if (queueType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            D3D12_RESOURCE_BARRIER pre{};
+            pre.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            pre.Transition.pResource = tex;
+            pre.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            pre.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+            pre.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            cmdList->ResourceBarrier(1u, &pre);
+        }
+
+        for (UINT mip = firstMip; mip < endMip; ++mip) {
+            const UINT mipW = static_cast<UINT>((std::max)(UINT64{1u}, desc.Width >> mip));
+            const UINT mipH = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+                ? 1u : (std::max)(1u, desc.Height >> mip);
+            const UINT mipD = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+                ? (std::max)(1u, static_cast<UINT>(desc.DepthOrArraySize) >> mip) : 1u;
+            const UINT alignedW = ((mipW + blockDim - 1u) / blockDim) * blockDim;
+            const UINT alignedH = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+                ? 1u : (((mipH + blockDim - 1u) / blockDim) * blockDim);
+            const UINT blocksX = alignedW / blockDim;
+            const UINT blocksY = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) ? 1u : (alignedH / blockDim);
+            const UINT rowBytes = blocksX * blockByteSize;
+            const UINT rowPitch = (rowBytes + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u) &
+                ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
+            const UINT maxStripBlockRows = (std::max)(1u, static_cast<UINT>(kStagingBytes / rowPitch));
+
+            for (UINT s = 0u; s < slices; ++s) {
+                D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+                dstLoc.pResource = tex;
+                dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dstLoc.SubresourceIndex = s * totalMips + mip;
+
+                for (UINT z = 0u; z < mipD; ++z) {
+                    for (UINT by = 0u; by < blocksY; by += maxStripBlockRows) {
+                        const UINT stripBlockRows = (std::min)(blocksY - by, maxStripBlockRows);
+                        const UINT stripH = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+                            ? 1u : (stripBlockRows * blockDim);
+                        D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+                        srcLoc.pResource = stagingBuf.Get();
+                        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                        srcLoc.PlacedFootprint.Offset = 0ull;
+                        srcLoc.PlacedFootprint.Footprint.Format = concreteCopyFmt;
+                        srcLoc.PlacedFootprint.Footprint.Width = alignedW;
+                        srcLoc.PlacedFootprint.Footprint.Height = stripH;
+                        srcLoc.PlacedFootprint.Footprint.Depth = 1u;
+                        srcLoc.PlacedFootprint.Footprint.RowPitch = rowPitch;
+
+                        const bool fullSubresource =
+                            (by == 0u && stripBlockRows == blocksY && mipD == 1u);
+                        if (fullSubresource) {
+                            cmdList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+                        } else {
+                            const D3D12_BOX srcBox{0u, 0u, 0u, alignedW, stripH, 1u};
+                            const UINT dstY = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+                                ? 0u : (by * blockDim);
+                            cmdList->CopyTextureRegion(&dstLoc, 0u, dstY, z, &srcLoc, &srcBox);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (queueType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            D3D12_RESOURCE_BARRIER post{};
+            post.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            post.Transition.pResource = tex;
+            post.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            post.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            post.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+            cmdList->ResourceBarrier(1u, &post);
+        }
+
+        hr = cmdList->Close();
+        if (FAILED(hr)) return hr;
+
+        if (waitReservedTilePool) {
+            (void)UmaReservedTilePool::Instance().QueueGpuWaitForResource(tex, queue.Get());
+        }
+        ID3D12CommandList* lists[] = {cmdList.Get()};
+        queue->ExecuteCommandLists(1u, lists);
+        const UINT64 targetVal = ++fenceVal;
+        hr = queue->Signal(fence.Get(), targetVal);
+        if (FAILED(hr)) return hr;
+        if (fence->GetCompletedValue() < targetVal) {
+            hr = fence->SetEventOnCompletion(targetVal, eventHandle);
+            if (FAILED(hr)) return hr;
+            ::WaitForSingleObject(eventHandle, INFINITE);
+        }
+        return S_OK;
+    }
+};
+
+class NeutralGrayUploaderPool final {
+public:
+    static NeutralGrayUploaderPool& Instance() noexcept
+    {
+        static auto* s_inst = new NeutralGrayUploaderPool();
+        return *s_inst;
+    }
+
+    std::shared_ptr<NeutralGrayUploadCtx> Acquire(const void* owner) noexcept
+    {
+        if (!owner || pool_core::IsProcessShuttingDown()) return nullptr;
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = byOwner_.find(owner);
+        if (it != byOwner_.end()) return it->second;
+        auto created = std::make_shared<NeutralGrayUploadCtx>();
+        try {
+            byOwner_.emplace(owner, created);
+            return created;
+        } catch (...) {
+            return nullptr;
+        }
+    }
+
+    void Release(const void* owner) noexcept
+    {
+        if (!owner) return;
+        std::shared_ptr<NeutralGrayUploadCtx> doomed;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = byOwner_.find(owner);
+            if (it != byOwner_.end()) {
+                doomed = std::move(it->second);
+                byOwner_.erase(it);
+            }
+        }
+        if (doomed) {
+            std::lock_guard<std::mutex> ctxLock(doomed->mutex);
+            doomed->ResetLocked();
+        }
+    }
+
+private:
+    NeutralGrayUploaderPool() noexcept = default;
+    std::mutex mutex_;
+    std::unordered_map<const void*, std::shared_ptr<NeutralGrayUploadCtx>> byOwner_;
+};
+
+} // namespace
+
+bool FillNeutralGrayBlockBytes(
+    DXGI_FORMAT fmt, std::byte outBlock[16], UINT& outBlockBytes, UINT& outBlockDim) noexcept
+{
+    outBlockBytes = 0u;
+    outBlockDim = 1u;
+    if (!outBlock) return false;
+    std::memset(outBlock, 0, 16u);
+    static constexpr uint8_t kBc1Gray[8u] = {0x10u, 0x84u, 0xEFu, 0x7Bu, 0xAAu, 0xAAu, 0xAAu, 0xAAu};
+    static constexpr uint8_t kBc4Gray[8u] = {0x80u, 0x80u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+    static constexpr auto kBc7Gray = MakeBc7NeutralGrayBlock();
+    switch (fmt) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: {
+        static constexpr uint8_t kRgba8[4u] = {0x80u, 0x80u, 0x80u, 0xFFu};
+        std::memcpy(outBlock, kRgba8, 4u);
+        outBlockBytes = 4u;
+        return true;
+    }
+    case DXGI_FORMAT_R8G8_UNORM: {
+        static constexpr uint8_t kRg8[2u] = {0x80u, 0x80u};
+        std::memcpy(outBlock, kRg8, 2u);
+        outBlockBytes = 2u;
+        return true;
+    }
+    case DXGI_FORMAT_R8_UNORM: {
+        outBlock[0] = std::byte{0x80u};
+        outBlockBytes = 1u;
+        return true;
+    }
+    case DXGI_FORMAT_R10G10B10A2_UNORM: {
+        const uint32_t packed = (3u << 30u) | (512u << 20u) | (512u << 10u) | 512u;
+        std::memcpy(outBlock, &packed, 4u);
+        outBlockBytes = 4u;
+        return true;
+    }
+    case DXGI_FORMAT_R16G16B16A16_UNORM: {
+        static constexpr uint16_t kRgba16[4u] = {0x8000u, 0x8000u, 0x8000u, 0xFFFFu};
+        std::memcpy(outBlock, kRgba16, 8u);
+        outBlockBytes = 8u;
+        return true;
+    }
+    case DXGI_FORMAT_R16G16_UNORM: {
+        static constexpr uint16_t kRg16[2u] = {0x8000u, 0x8000u};
+        std::memcpy(outBlock, kRg16, 4u);
+        outBlockBytes = 4u;
+        return true;
+    }
+    case DXGI_FORMAT_R16_UNORM: {
+        const uint16_t r16 = 0x8000u;
+        std::memcpy(outBlock, &r16, 2u);
+        outBlockBytes = 2u;
+        return true;
+    }
+    case DXGI_FORMAT_BC1_UNORM:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+        std::memcpy(outBlock, kBc1Gray, 8u);
+        outBlockBytes = 8u;
+        outBlockDim = 4u;
+        return true;
+    case DXGI_FORMAT_BC2_UNORM:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+        std::memset(outBlock, 0xFF, 8u);
+        std::memcpy(outBlock + 8u, kBc1Gray, 8u);
+        outBlockBytes = 16u;
+        outBlockDim = 4u;
+        return true;
+    case DXGI_FORMAT_BC3_UNORM:
+    case DXGI_FORMAT_BC3_UNORM_SRGB: {
+        static constexpr uint8_t kBc3Alpha[8u] = {0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+        std::memcpy(outBlock, kBc3Alpha, 8u);
+        std::memcpy(outBlock + 8u, kBc1Gray, 8u);
+        outBlockBytes = 16u;
+        outBlockDim = 4u;
+        return true;
+    }
+    case DXGI_FORMAT_BC4_UNORM:
+        std::memcpy(outBlock, kBc4Gray, 8u);
+        outBlockBytes = 8u;
+        outBlockDim = 4u;
+        return true;
+    case DXGI_FORMAT_BC5_UNORM:
+        std::memcpy(outBlock, kBc4Gray, 8u);
+        std::memcpy(outBlock + 8u, kBc4Gray, 8u);
+        outBlockBytes = 16u;
+        outBlockDim = 4u;
+        return true;
+    case DXGI_FORMAT_BC7_UNORM:
+    case DXGI_FORMAT_BC7_UNORM_SRGB:
+        std::memcpy(outBlock, kBc7Gray.data(), 16u);
+        outBlockBytes = 16u;
+        outBlockDim = 4u;
+        return true;
+    default:
+        return false;
+    }
+}
+
+DXGI_FORMAT ResolveNeutralGrayCopyFormat(DXGI_FORMAT resourceFmt, DXGI_FORMAT semanticHintFmt) noexcept
+{
+    if (!IsTypelessFormat(resourceFmt)) {
+        return resourceFmt;
+    }
+    // Pure UNORM/SRGB typeless families have no float/integer/SNORM members.
+    switch (resourceFmt) {
+    case DXGI_FORMAT_BC1_TYPELESS:      return DXGI_FORMAT_BC1_UNORM;
+    case DXGI_FORMAT_BC2_TYPELESS:      return DXGI_FORMAT_BC2_UNORM;
+    case DXGI_FORMAT_BC3_TYPELESS:      return DXGI_FORMAT_BC3_UNORM;
+    case DXGI_FORMAT_BC7_TYPELESS:      return DXGI_FORMAT_BC7_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS: return DXGI_FORMAT_B8G8R8X8_UNORM;
+    default: break;
+    }
+    // Mixed typeless families (could be UNORM/SRGB or SNORM/UINT/SINT/FLOAT):
+    // require semanticHintFmt to confirm UNORM/SRGB (or R8G8B8A8_TYPELESS default).
+    if (semanticHintFmt != DXGI_FORMAT_UNKNOWN && !IsTypelessFormat(semanticHintFmt)) {
+        std::byte unusedBlock[16u]{};
+        UINT unusedBytes = 0u, unusedDim = 1u;
+        if (IsCompatibleWithTypeless(resourceFmt, semanticHintFmt) &&
+            FillNeutralGrayBlockBytes(semanticHintFmt, unusedBlock, unusedBytes, unusedDim)) {
+            return semanticHintFmt;
+        }
+        return DXGI_FORMAT_UNKNOWN;
+    }
+    if (resourceFmt == DXGI_FORMAT_R8G8B8A8_TYPELESS) {
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+    return DXGI_FORMAT_UNKNOWN;
+}
+
+HRESULT UploadNeutralGrayTextureMips(
+    const void* ownerResolver, ID3D12Device* device, ID3D12Resource* tex,
+    const D3D12_RESOURCE_DESC& desc, UINT firstMip, UINT mipCount,
+    bool waitReservedTilePool, DXGI_FORMAT semanticHintFmt) noexcept
+{
+    if (!device || !tex || mipCount == 0u || desc.SampleDesc.Count > 1u ||
+        (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
+         desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+         desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D)) {
+        return S_FALSE;
+    }
+    const UINT totalMips = desc.MipLevels ? static_cast<UINT>(desc.MipLevels) : 1u;
+    if (firstMip >= totalMips) return S_FALSE;
+    const DXGI_FORMAT concreteCopyFmt = ResolveNeutralGrayCopyFormat(desc.Format, semanticHintFmt);
+    if (concreteCopyFmt == DXGI_FORMAT_UNKNOWN) return S_FALSE;
+    std::byte blockBytes[16u]{};
+    UINT blockByteSize = 0u;
+    UINT blockDim = 1u;
+    if (!FillNeutralGrayBlockBytes(concreteCopyFmt, blockBytes, blockByteSize, blockDim)) {
+        return S_FALSE;
+    }
+    if (ownerResolver) {
+        auto ctx = NeutralGrayUploaderPool::Instance().Acquire(ownerResolver);
+        if (!ctx) return S_FALSE;
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        return ctx->UploadLocked(device, tex, desc, concreteCopyFmt, firstMip, mipCount, waitReservedTilePool,
+                                 blockBytes, blockByteSize, blockDim);
+    }
+    NeutralGrayUploadCtx oneShot;
+    return oneShot.UploadLocked(device, tex, desc, concreteCopyFmt, firstMip, mipCount, waitReservedTilePool,
+                                blockBytes, blockByteSize, blockDim);
+}
+
+void ReleaseNeutralGrayUploaderForOwner(const void* ownerResolver) noexcept
+{
+    NeutralGrayUploaderPool::Instance().Release(ownerResolver);
+}
+
+} // namespace srv_backing
 
 } // namespace pc_compat

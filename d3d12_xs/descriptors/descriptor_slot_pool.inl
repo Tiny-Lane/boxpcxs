@@ -7,6 +7,7 @@ namespace pc_compat {
 
 inline void ScarlettDescriptorBridge::DynamicTablePool::Init(UINT baseSlot, UINT size)
 {
+    activeSharePtr_.store(nullptr, std::memory_order_release);
     activeShare_.reset();
     activeShareHits.store(0ull, std::memory_order_relaxed);
     shareDiag_.liveRecHits.store(0ull, std::memory_order_relaxed);
@@ -379,34 +380,47 @@ inline void ScarlettDescriptorBridge::DynamicTablePool::ReleaseDynamicSlice(
     ReleaseDynamicSliceLocked(first, count);
 }
 
-inline void ScarlettDescriptorBridge::DynamicTablePool::UnlinkActiveLeaseLocked(
-    const DynamicTableLease* lease,
-    int32_t srcSlot,
-    int32_t contentSlot,
-    int32_t rootSlot) noexcept
+inline void ScarlettDescriptorBridge::DynamicTablePool::UnlinkActiveLease(
+    DynamicTableLease* lease) noexcept
 {
-    if (!activeShare_ || !lease) {
+    auto* const tables = activeSharePtr_.load(std::memory_order_acquire);
+    if (!tables || !lease) {
         return;
     }
+    const int32_t srcSlot = lease->activeSrcSlot_.load(std::memory_order_acquire);
     if (srcSlot >= 0) {
         const size_t s = static_cast<size_t>(srcSlot) / kActiveWays;
         const size_t w = static_cast<size_t>(srcSlot) % kActiveWays;
-        if (s < kActiveSrcSets && activeShare_->srcSets[s][w].lease == lease) {
-            activeShare_->srcSets[s][w] = {};
+        if (s < kActiveSrcSets) {
+            std::unique_lock shareLock(tables->srcLocks[s & (kActiveShareLockShards - 1u)].lock);
+            if (tables->srcSets[s][w].lease == lease) {
+                tables->srcSets[s][w] = {};
+            }
+            lease->activeSrcSlot_.store(-1, std::memory_order_release);
         }
     }
+    const int32_t contentSlot = lease->activeContentSlot_.load(std::memory_order_acquire);
     if (contentSlot >= 0) {
         const size_t s = static_cast<size_t>(contentSlot) / kActiveWays;
         const size_t w = static_cast<size_t>(contentSlot) % kActiveWays;
-        if (s < kActiveContentSets && activeShare_->contentSets[s][w].lease == lease) {
-            activeShare_->contentSets[s][w] = {};
+        if (s < kActiveContentSets) {
+            std::unique_lock shareLock(tables->contentLocks[s & (kActiveShareLockShards - 1u)].lock);
+            if (tables->contentSets[s][w].lease == lease) {
+                tables->contentSets[s][w] = {};
+            }
+            lease->activeContentSlot_.store(-1, std::memory_order_release);
         }
     }
+    const int32_t rootSlot = lease->activeRootSlot_.load(std::memory_order_acquire);
     if (rootSlot >= 0) {
         const size_t s = static_cast<size_t>(rootSlot) / kActiveWays;
         const size_t w = static_cast<size_t>(rootSlot) % kActiveWays;
-        if (s < kActiveRootViewSets && activeShare_->rootSets[s][w].lease == lease) {
-            activeShare_->rootSets[s][w] = {};
+        if (s < kActiveRootViewSets) {
+            std::unique_lock shareLock(tables->rootLocks[s & (kActiveShareLockShards - 1u)].lock);
+            if (tables->rootSets[s][w].lease == lease) {
+                tables->rootSets[s][w] = {};
+            }
+            lease->activeRootSlot_.store(-1, std::memory_order_release);
         }
     }
 }
@@ -416,12 +430,7 @@ inline void ScarlettDescriptorBridge::DynamicTablePool::ReleaseLeaseSlice(
     DynamicTableLease* lease) noexcept
 {
     if (lease) {
-        std::unique_lock shareLock(activeShareLock_);
-        UnlinkActiveLeaseLocked(lease, lease->activeSrcSlot_,
-            lease->activeContentSlot_, lease->activeRootSlot_);
-        lease->activeSrcSlot_ = -1;
-        lease->activeContentSlot_ = -1;
-        lease->activeRootSlot_ = -1;
+        UnlinkActiveLease(lease);
     }
     if (count && first >= base) {
         std::lock_guard lock(mutex);

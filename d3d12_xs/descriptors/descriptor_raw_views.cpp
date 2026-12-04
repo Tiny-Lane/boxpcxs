@@ -93,19 +93,18 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
                 if (!useShadowRes && heap->dynamicPool_) {
                     auto& pool = *heap->dynamicPool_;
                     ComPtr<DynamicTableLease> existing;
-                    {
-                        std::shared_lock shareLock(pool.activeShareLock_);
-                        if (pool.activeShare_) {
-                            for (const auto& way : pool.activeShare_->rootSets[shareSetIdx]) {
-                                if (way.lease &&
-                                    way.resource == shareRes &&
-                                    way.alignedOffset == shareOff &&
-                                    way.dwordCount == shareDwords &&
-                                    way.flags == shareFlags &&
-                                    way.lease->TryAddRef()) {
-                                    existing.Attach(way.lease);
-                                    break;
-                                }
+                    if (auto* const tables = pool.ActiveSharePtr()) {
+                        std::shared_lock shareLock(
+                            tables->rootLocks[shareSetIdx & (DynamicTablePool::kActiveShareLockShards - 1u)].lock);
+                        for (const auto& way : tables->rootSets[shareSetIdx]) {
+                            if (way.lease &&
+                                way.resource == shareRes &&
+                                way.alignedOffset == shareOff &&
+                                way.dwordCount == shareDwords &&
+                                way.flags == shareFlags &&
+                                way.lease->TryAddRef()) {
+                                existing.Attach(way.lease);
+                                break;
                             }
                         }
                     }
@@ -210,9 +209,9 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
         }
         if (!bindNullUnaligned) {
             try {
-                lease->resources_.emplace_back(resource);
+                lease->PushResource(resource);
                 if (useShadowRes) {
-                    lease->resources_.emplace_back(shadowRes);
+                    lease->PushResource(shadowRes);
                     lease->uavShadows_.push_back(unalignedShadowEntry);
                 }
             } catch (const std::bad_alloc&) {
@@ -222,15 +221,10 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
         }
         if (!useShadowRes && heap->dynamicPool_) {
             auto& pool = *heap->dynamicPool_;
-            std::unique_lock shareLock(pool.activeShareLock_);
-            if (!pool.activeShare_) {
-                auto* tables = new (std::nothrow) DynamicTablePool::ActiveShareTables{};
-                if (tables) {
-                    pool.activeShare_.reset(tables);
-                }
-            }
-            if (pool.activeShare_) {
-                auto& ways = pool.activeShare_->rootSets[shareSetIdx];
+            if (auto* const tables = pool.EnsureActiveShareTables()) {
+                std::unique_lock shareLock(
+                    tables->rootLocks[shareSetIdx & (DynamicTablePool::kActiveShareLockShards - 1u)].lock);
+                auto& ways = tables->rootSets[shareSetIdx];
                 size_t wayIdx = DynamicTablePool::kActiveWays;
                 for (size_t w = 0u; w < DynamicTablePool::kActiveWays; ++w) {
                     if (!ways[w].lease) {
@@ -239,17 +233,18 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
                     }
                 }
                 if (wayIdx == DynamicTablePool::kActiveWays) {
-                    wayIdx = static_cast<size_t>(pool.activeShare_->rootNextWay[shareSetIdx]++ &
+                    wayIdx = static_cast<size_t>(tables->rootNextWay[shareSetIdx]++ &
                                                  (DynamicTablePool::kActiveWays - 1u));
                 }
                 const int32_t rootSlotId = static_cast<int32_t>(
                     shareSetIdx * DynamicTablePool::kActiveWays + wayIdx);
-                if (ways[wayIdx].lease && ways[wayIdx].lease->activeRootSlot_ == rootSlotId) {
-                    ways[wayIdx].lease->activeRootSlot_ = -1;
+                if (ways[wayIdx].lease &&
+                    ways[wayIdx].lease->activeRootSlot_.load(std::memory_order_relaxed) == rootSlotId) {
+                    ways[wayIdx].lease->activeRootSlot_.store(-1, std::memory_order_release);
                 }
                 ways[wayIdx] = DynamicTablePool::ActiveRootViewWay{
                     lease.Get(), shareRes, shareOff, shareDwords, shareFlags};
-                lease->activeRootSlot_ = rootSlotId;
+                lease->activeRootSlot_.store(rootSlotId, std::memory_order_release);
             }
         }
         if (drainedPool) drainedPool->RecordPressureDrainResult(true);

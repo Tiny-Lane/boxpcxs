@@ -142,6 +142,13 @@ public:
             std::swap(budgetNeedsReset_, previous.budgetNeedsReset_);
             std::swap(budgetInUav_, previous.budgetInUav_);
             std::swap(hasMeshProbe_, previous.hasMeshProbe_);
+            hasGlobalUavSync_ = previous.hasGlobalUavSync_;
+            dirtyUavSyncOverflow_ = previous.dirtyUavSyncOverflow_;
+            syncedBarrierEpoch_ = previous.syncedBarrierEpoch_;
+            dirtyUavSyncResources_ = previous.dirtyUavSyncResources_;
+            dirtyUavSyncCount_ = previous.dirtyUavSyncCount_;
+            pendingGlobalUavGen_ = previous.pendingGlobalUavGen_;
+            pendingGlobalUavEpoch_ = previous.pendingGlobalUavEpoch_;
         }
         ID3D12Resource* BatchJobTable() const noexcept { return batchJobTable_.Get(); }
         UINT BatchJobTableCapacityBytes() const noexcept { return batchJobTableCapacityBytes_; }
@@ -243,8 +250,26 @@ public:
         {
             hasGlobalUavSync_ = true;
             syncedBarrierEpoch_ = barrierEpoch;
+            pendingGlobalUavGen_ = 0ull;
+            pendingGlobalUavEpoch_ = 0ull;
             dirtyUavSyncOverflow_ = false;
             dirtyUavSyncCount_ = 0u;
+        }
+        void NoteGlobalUavBarrierEmittedForGeneration(
+            UINT64 listRecordingGen, UINT64 barrierEpoch) noexcept
+        {
+            if (listRecordingGen == 0ull) return;
+            if (recordingGeneration_ == listRecordingGen) {
+                NoteGlobalUavBarrierEmitted(barrierEpoch);
+                return;
+            }
+            pendingGlobalUavGen_ = listRecordingGen;
+            pendingGlobalUavEpoch_ = barrierEpoch;
+        }
+        void PeekPendingGlobalUav(UINT64& outGen, UINT64& outEpoch) const noexcept
+        {
+            outGen = pendingGlobalUavGen_;
+            outEpoch = pendingGlobalUavEpoch_;
         }
         void NoteResourceUavBarrierEmitted(const ID3D12Resource* resource) noexcept
         {
@@ -262,6 +287,8 @@ public:
         }
         void NotePotentialResourceUavWrite(const ID3D12Resource* resource) noexcept
         {
+            pendingGlobalUavGen_ = 0ull;
+            pendingGlobalUavEpoch_ = 0ull;
             if (!resource) {
                 dirtyUavSyncOverflow_ = true;
                 return;
@@ -416,6 +443,8 @@ public:
         bool hasGlobalUavSync_ = false;
         bool dirtyUavSyncOverflow_ = false;
         UINT64 syncedBarrierEpoch_ = 0ull;
+        UINT64 pendingGlobalUavGen_ = 0ull;
+        UINT64 pendingGlobalUavEpoch_ = 0ull;
         std::array<const ID3D12Resource*, 16u> dirtyUavSyncResources_{};
         UINT dirtyUavSyncCount_ = 0u;
         std::unique_ptr<LiveBatchState> liveBatch_;

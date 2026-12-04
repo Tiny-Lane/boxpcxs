@@ -919,7 +919,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
     }
     self->FinalizeTranslatedIndirectScratch(); // Also restores managed textures before Close.
     if (pc_compat::ScarlettGbufferCapture::IsEnabled() &&
-        self->gbufferCaptureDraws >= 20u &&
+        self->gbufferCaptureDraws >= 8u &&
         self->gbufferCaptureRt0 != nullptr &&
         self->gbufferCaptureDsv != nullptr &&
         self->desktop != nullptr &&

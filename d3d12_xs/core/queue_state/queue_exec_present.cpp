@@ -2221,11 +2221,11 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     const bool wwActive = (execDescriptors->GetCpuMirrorStats().writeWatchActive != 0ull);
                     const bool needBindlessSync = (fallbackSlots > 0u) || deferredTexDue || wwActive;
                     if (needBindlessSync) {
-                        // Allow deferred UMA texture drains during BOTH world-load and 3D so
-                        // DrainDeferredTexPendingLocked, DrainVaRebindDirtySlots, and the rolling
-                        // cursor actually advance under their QPC budgets instead of spinning with
-                        // allowDeferredUmaTex == false and re-queuing/re-decoding the same slots.
-                        bool allowDeferredUmaTex = !isTestProc || is3dSessionActive || deferredTexDue;
+                        // Gate expensive deferred UMA texture creation/drains strictly to the
+                        // bounded fallback-sweep and deferredTexDue cadence (plus unit tests) so
+                        // high-frequency wwActive-only submits per 3D frame do not repeatedly spin
+                        // DrainDeferredTexPendingLocked while still syncing WW-dirty descriptors.
+                        bool allowDeferredUmaTex = isTestProc || (fallbackSlots > 0u) || deferredTexDue;
                         // Never starve deferred texture drains during active 3D via scan-time
                         // cooldown; VRAM pressure below is the sole 3D backpressure gate.
                         if (fallbackSlots > 0u && allowDeferredUmaTex && !isTestProc && !is3dSessionActive) {

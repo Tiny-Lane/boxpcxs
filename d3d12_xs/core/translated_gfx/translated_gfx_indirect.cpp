@@ -491,6 +491,11 @@ try
         if (!list.indirectClampPass) return false;
     }
 
+    UINT64 carriedGlobalUavGen = 0ull;
+    UINT64 carriedGlobalUavEpoch = 0ull;
+    if (list.indirectClampScratch) {
+        list.indirectClampScratch->PeekPendingGlobalUav(carriedGlobalUavGen, carriedGlobalUavEpoch);
+    }
     bool needFresh = !list.indirectClampScratch || !list.indirectClampScratch->IsValid();
     if (!needFresh && list.indirectClampScratch->RecordingGeneration() != list.recordingGeneration) {
         if (list.indirectClampScratch->NeedsFinalizeToCommon()) {
@@ -507,6 +512,9 @@ try
             AlignUp64K((std::max)(alignedReq, kInitialIndirectClampScratchBytes)));
         auto fresh = std::make_unique<pc_compat::ScarlettIndirectClampPass::ListScratch>();
         if (FAILED(list.indirectClampPass->AcquireListScratch(allocCap, *fresh))) return false;
+        if (carriedGlobalUavGen == list.recordingGeneration && carriedGlobalUavGen != 0ull) {
+            fresh->NoteGlobalUavBarrierEmittedForGeneration(carriedGlobalUavGen, carriedGlobalUavEpoch);
+        }
         list.indirectClampScratch = std::move(fresh);
     }
     if (list.indirectClampScratch->RecordingGeneration() != list.recordingGeneration &&

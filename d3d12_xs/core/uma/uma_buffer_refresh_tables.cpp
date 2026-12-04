@@ -367,50 +367,74 @@ UINT RefreshTranslatedTableUmaBuffers(
     cacheHash ^= cacheHash >> 33u;
     cacheHash *= 0xFF51AFD7ED558CCDull;
     cacheHash ^= cacheHash >> 33u;
-    auto& cacheEntry = tls.tableCache[static_cast<size_t>(cacheHash) & (ThreadLocalScratch::kSimpleTableCacheEntries - 1u)];
+    const size_t cacheSetBase =
+        (static_cast<size_t>(cacheHash) & (ThreadLocalScratch::kSimpleTableCacheSets - 1u)) *
+        ThreadLocalScratch::kSimpleTableCacheWays;
 
-    if (!ctx.forceRescan && versionQuiescent && cacheEntry.valid &&
-        cacheEntry.resetEpoch == curResetEpoch &&
-        cacheEntry.titleHandle == titleHandle &&
-        cacheEntry.scanLimit == scanLimit &&
-        cacheEntry.srvTokenCount == srvTokenCount &&
-        cacheEntry.tokenDigestLo == tokenDigestLo &&
-        cacheEntry.tokenDigestHi == tokenDigestHi &&
-        cacheEntry.bridgeGeneration == curBridgeGen &&
-        cacheEntry.registryMutationEpoch == curRegistryEpoch) {
-        std::vector<std::shared_ptr<const void>> pinned;
-        bool lifetimesValid = true;
-        try {
-            pinned.reserve(cacheEntry.lifetimes.size());
-            for (const auto& wk : cacheEntry.lifetimes) {
-                auto sp = wk.lock();
-                if (!sp) {
+    if (!ctx.forceRescan && versionQuiescent) {
+        size_t hitWay = ThreadLocalScratch::kSimpleTableCacheWays;
+        for (size_t way = 0u; way < ThreadLocalScratch::kSimpleTableCacheWays; ++way) {
+            const auto& cand = tls.tableCache[cacheSetBase + way];
+            if (cand.valid &&
+                cand.resetEpoch == curResetEpoch &&
+                cand.titleHandle == titleHandle &&
+                cand.scanLimit == scanLimit &&
+                cand.srvTokenCount == srvTokenCount &&
+                cand.tokenDigestLo == tokenDigestLo &&
+                cand.tokenDigestHi == tokenDigestHi &&
+                cand.bridgeGeneration == curBridgeGen &&
+                cand.registryMutationEpoch == curRegistryEpoch) {
+                hitWay = way;
+                break;
+            }
+        }
+        if (hitWay < ThreadLocalScratch::kSimpleTableCacheWays) {
+            if (hitWay != 0u) {
+                std::swap(tls.tableCache[cacheSetBase], tls.tableCache[cacheSetBase + hitWay]);
+            }
+            auto& cacheEntry = tls.tableCache[cacheSetBase];
+            struct PinnedClearGuard {
+                std::vector<std::shared_ptr<const void>>& v;
+                ~PinnedClearGuard() noexcept { v.clear(); }
+            } pinnedGuard{tls.tablePinnedLifetimes};
+            tls.tablePinnedLifetimes.clear();
+            bool lifetimesValid = true;
+            if (!cacheEntry.lifetimes.empty()) {
+                try {
+                    if (tls.tablePinnedLifetimes.capacity() < cacheEntry.lifetimes.size()) {
+                        tls.tablePinnedLifetimes.reserve(cacheEntry.lifetimes.size());
+                    }
+                    for (const auto& wk : cacheEntry.lifetimes) {
+                        auto sp = wk.lock();
+                        if (!sp) {
+                            lifetimesValid = false;
+                            break;
+                        }
+                        tls.tablePinnedLifetimes.push_back(std::move(sp));
+                    }
+                } catch (...) {
                     lifetimesValid = false;
-                    break;
-                }
-                pinned.push_back(std::move(sp));
-            }
-        } catch (...) {
-            lifetimesValid = false;
-        }
-        if (lifetimesValid &&
-            descriptors->ReadMirrorMetadataVersion() == curMirrorVer &&
-            ctx.resourceRegistry->BufferMutationEpoch() == curRegistryEpoch) {
-            g_stats.tableMemoHits.fetch_add(1ull, std::memory_order_relaxed);
-            if (profEnabled) {
-                g_stats.profTblScanTicks.fetch_add(UmaQpcNow() - profTblStart, std::memory_order_relaxed);
-            }
-            UINT syncedCount = 0u;
-            for (const auto& sp : cacheEntry.spans) {
-                const auto r = RefreshUmaBufferRange(
-                    ctx, sp.res, sp.baseAddress, sp.backingBytes, sp.begin, sp.end - sp.begin);
-                if (r.DidSync()) {
-                    ++syncedCount;
                 }
             }
-            return syncedCount;
+            if (lifetimesValid &&
+                descriptors->ReadMirrorMetadataVersion() == curMirrorVer &&
+                ctx.resourceRegistry->BufferMutationEpoch() == curRegistryEpoch) {
+                g_stats.tableMemoHits.fetch_add(1ull, std::memory_order_relaxed);
+                if (profEnabled) {
+                    g_stats.profTblScanTicks.fetch_add(UmaQpcNow() - profTblStart, std::memory_order_relaxed);
+                }
+                UINT syncedCount = 0u;
+                for (const auto& sp : cacheEntry.spans) {
+                    const auto r = RefreshUmaBufferRange(
+                        ctx, sp.res, sp.baseAddress, sp.backingBytes, sp.begin, sp.end - sp.begin);
+                    if (r.DidSync()) {
+                        ++syncedCount;
+                    }
+                }
+                return syncedCount;
+            }
+            cacheEntry.valid = false;
         }
-        cacheEntry.valid = false;
     }
 
     // Step 3: Cache miss -> resolve buffer SRVs & coalesce spans.
@@ -454,10 +478,28 @@ UINT RefreshTranslatedTableUmaBuffers(
     }
 
     tls.tableSpans.clear();
-    std::vector<ComPtr<ID3D12Resource>> heldResources;
-    std::vector<std::weak_ptr<const void>> planLifetimes;
+    tls.tableHeldResources.clear();
+    tls.tablePlanLifetimes.clear();
+    struct TableMissScratchGuard {
+        ThreadLocalScratch& s;
+        ~TableMissScratchGuard() noexcept
+        {
+            s.tableHeldResources.clear();
+            s.tablePlanLifetimes.clear();
+        }
+    } missGuard{tls};
+    auto& heldResources = tls.tableHeldResources;
+    auto& planLifetimes = tls.tablePlanLifetimes;
     const uint32_t mapGen = tls.NextFastResMapGen();
-    std::array<uint16_t, kMaxTableScanSlots> inspectedSrvIndices{};
+    const bool useDedup = (srvTokenCount > 1u);
+    uint32_t dedupGen = 0u;
+    if (useDedup) {
+        dedupGen = ++tls.inspectedSrvCurGen;
+        if (dedupGen == 0u) {
+            tls.inspectedSrvGen.fill(0u);
+            dedupGen = ++tls.inspectedSrvCurGen;
+        }
+    }
     bool needsSpanSort = false;
     bool cacheable = versionQuiescent && fullCopyOk && !ctx.forceRescan;
     UINT64 localBufSrvs = 0ull;
@@ -467,16 +509,21 @@ UINT RefreshTranslatedTableUmaBuffers(
         for (UINT si = 0u; si < srvTokenCount; ++si) {
             const uint16_t tokIdx = tls.tableSrvIndices[si];
             const auto& token = tokens[tokIdx];
-            const bool isPending = Bridge::IsPendingRawToken(token);
-            const uint32_t pendingCid = isPending ? static_cast<uint32_t>(token.view.reserved >> 32u) : 0u;
-            const UINT64 hashKey = (pendingCid != 0u)
-                ? ((static_cast<UINT64>(Bridge::kPendingRawRecordFlag) << 32u) | static_cast<UINT64>(pendingCid))
-                : (isPending ? token.view.reserved : token.view.recordId);
-            const size_t bucket = static_cast<size_t>(hashKey ^ (hashKey >> 16u)) % inspectedSrvIndices.size();
-            const uint16_t prev = inspectedSrvIndices[bucket];
-            if (prev != 0u && TokensEquivalentForUmaSrv(tokens[prev - 1u], token)) {
-                ++localDedup;
-                continue;
+            size_t bucket = 0u;
+            if (useDedup) {
+                const bool isPending = Bridge::IsPendingRawToken(token);
+                const uint32_t pendingCid = isPending ? static_cast<uint32_t>(token.view.reserved >> 32u) : 0u;
+                const UINT64 hashKey = (pendingCid != 0u)
+                    ? ((static_cast<UINT64>(Bridge::kPendingRawRecordFlag) << 32u) | static_cast<UINT64>(pendingCid))
+                    : (isPending ? token.view.reserved : token.view.recordId);
+                bucket = static_cast<size_t>(hashKey ^ (hashKey >> 16u)) % tls.inspectedSrvIndices.size();
+                if (tls.inspectedSrvGen[bucket] == dedupGen) {
+                    const uint16_t prev = tls.inspectedSrvIndices[bucket];
+                    if (prev != 0u && TokensEquivalentForUmaSrv(tokens[prev - 1u], token)) {
+                        ++localDedup;
+                        continue;
+                    }
+                }
             }
 
             D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
@@ -489,10 +536,16 @@ UINT RefreshTranslatedTableUmaBuffers(
                 continue;
             }
             if (inspectStatus != Bridge::BufferSrvInspectStatus::ResolvedBuffer || !res) {
-                inspectedSrvIndices[bucket] = static_cast<uint16_t>(tokIdx + 1u);
+                if (useDedup) {
+                    tls.inspectedSrvGen[bucket] = dedupGen;
+                    tls.inspectedSrvIndices[bucket] = static_cast<uint16_t>(tokIdx + 1u);
+                }
                 continue;
             }
-            inspectedSrvIndices[bucket] = static_cast<uint16_t>(tokIdx + 1u);
+            if (useDedup) {
+                tls.inspectedSrvGen[bucket] = dedupGen;
+                tls.inspectedSrvIndices[bucket] = static_cast<uint16_t>(tokIdx + 1u);
+            }
             ++localBufSrvs;
 
             ID3D12Resource* const rawRes = res.Get();
@@ -578,10 +631,17 @@ UINT RefreshTranslatedTableUmaBuffers(
         finalHash ^= finalHash >> 33u;
         finalHash *= 0xFF51AFD7ED558CCDull;
         finalHash ^= finalHash >> 33u;
-        auto& dstEntry = tls.tableCache[static_cast<size_t>(finalHash) & (ThreadLocalScratch::kSimpleTableCacheEntries - 1u)];
+        const size_t dstSetBase =
+            (static_cast<size_t>(finalHash) & (ThreadLocalScratch::kSimpleTableCacheSets - 1u)) *
+            ThreadLocalScratch::kSimpleTableCacheWays;
+        // LRU insert into way 0 (shifting previous MRU way 0 into way 1).
+        if (tls.tableCache[dstSetBase].valid) {
+            std::swap(tls.tableCache[dstSetBase], tls.tableCache[dstSetBase + 1u]);
+        }
+        auto& dstEntry = tls.tableCache[dstSetBase];
         try {
             dstEntry.spans = tls.tableSpans;
-            dstEntry.lifetimes = std::move(planLifetimes);
+            dstEntry.lifetimes = planLifetimes;
             dstEntry.resetEpoch = curResetEpoch;
             dstEntry.titleHandle = titleHandle;
             dstEntry.scanLimit = scanLimit;

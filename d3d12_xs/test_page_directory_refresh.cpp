@@ -3599,5 +3599,80 @@ int main(int argc, char** argv) {
               zeroAfter.published == zeroBefore.published + 1ull);
         std::puts("PASS: Phase 11A single-pass SSE differential PlacedBufferReadback::Publish and zero-change fast path");
     }
+    // Phase 12A: Differential PlacedBufferReadback::Publish verifies ONLY distinct touched
+    // 64 KiB pages (skipping untouched gap pages in [min, max) bounding box) and exposes
+    // verify sub-timers (da/id/vq).
+    {
+        constexpr UINT kGapPages = 3u;
+        constexpr UINT kGapSpanBytes = kGapPages * 65536u;
+        constexpr UINT kGapWords = kGapSpanBytes / 4u;
+        Allocation gapTitle;
+        gapTitle.ptr = static_cast<uint8_t*>(
+            VirtualAlloc(nullptr, kGapSpanBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        CHECK(gapTitle.ptr != nullptr);
+        const uint64_t gapTitleVa = reinterpret_cast<uint64_t>(gapTitle.ptr);
+
+        D3D12_RESOURCE_DESC gapBufDesc{
+            D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kGapSpanBytes, 1u, 1u, 1u,
+            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            D3D12_RESOURCE_FLAG_NONE};
+        D3D12_RESOURCE_DESC gapRbDesc = gapBufDesc;
+        gapRbDesc.Width = 2ull * kGapSpanBytes;
+        D3D12_HEAP_PROPERTIES gapDefHeap{
+            D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_HEAP_PROPERTIES gapRbHeap{
+            D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        ComPtr<ID3D12Resource> gapNative, gapReadback;
+        CHECK(SUCCEEDED(device->CreateCommittedResource(
+            &gapDefHeap, D3D12_HEAP_FLAG_NONE, &gapBufDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(gapNative.GetAddressOf()))));
+        CHECK(SUCCEEDED(device->CreateCommittedResource(
+            &gapRbHeap, D3D12_HEAP_FLAG_NONE, &gapRbDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(gapReadback.GetAddressOf()))));
+        auto gapRegistry = ScarlettResourceAddressRegistry::Create();
+        CHECK(gapRegistry != nullptr);
+        ComPtr<ID3D12Resource> gapProxy;
+        CHECK(SUCCEEDED(ScarlettResource::Wrap(
+            gapNative.Get(), gapTitleVa, kGapSpanBytes, true,
+            IID_PPV_ARGS(gapProxy.GetAddressOf()), gapRegistry)));
+
+        std::vector<uint32_t> gapSlab(2u * kGapWords, 0x11111111u);
+        // Mutate ONLY page 0 (index 0) and page 2 (index 2 * 16384); page 1 is untouched.
+        gapSlab[kGapWords + 0u] = 0xAA000001u;
+        gapSlab[kGapWords + (2u * 16384u)] = 0xAA000002u;
+        std::memset(gapTitle.ptr, 0, kGapSpanBytes);
+
+        PlacedBufferReadback gapRb{};
+        gapRb.source = gapRb.destination = gapNative;
+        gapRb.titleBuffer = gapProxy;
+        gapRb.titleBacking = gapTitle.ptr;
+        gapRb.destinationOffset = 0ull;
+        gapRb.titlePitch = gapRb.rowBytes = kGapSpanBytes;
+        gapRb.hostFootprint = {kGapSpanBytes, {DXGI_FORMAT_UNKNOWN, kGapSpanBytes, 1u, 1u, kGapSpanBytes}};
+        gapRb.readback = gapReadback;
+        gapRb.compareBeforeOffset = 0ull;
+        CHECK(gapRb.CaptureMappingGeneration());
+
+        // Mark untouched middle page 1 PAGE_NOACCESS: Publish() must still succeed because
+        // differential verification inspects ONLY touched pages 0 and 2, skipping gap page 1.
+        DWORD oldProt = 0u;
+        CHECK(VirtualProtect(gapTitle.ptr + 65536u, 65536u, PAGE_NOACCESS, &oldProt));
+        CHECK(gapRb.Publish(nullptr, nullptr, nullptr,
+                            reinterpret_cast<const std::byte*>(gapSlab.data())) == S_OK);
+        CHECK(VirtualProtect(gapTitle.ptr + 65536u, 65536u, oldProt, &oldProt));
+
+        uint32_t gotP0 = 0u;
+        uint32_t gotP2 = 0u;
+        std::memcpy(&gotP0, gapTitle.ptr, sizeof(gotP0));
+        std::memcpy(&gotP2, gapTitle.ptr + 2u * 65536u, sizeof(gotP2));
+        CHECK(gotP0 == 0xAA000001u && gotP2 == 0xAA000002u);
+        const auto profTicks = SnapshotPlacedBufferReadbackProfTicks();
+        CHECK(profTicks.verifyDisarmTicks <= profTicks.verifyTicks + 1000000ull &&
+              profTicks.verifyIdentityTicks <= profTicks.verifyTicks + 1000000ull &&
+              profTicks.verifyVqTicks <= profTicks.verifyTicks + 1000000ull);
+        std::puts("PASS: Phase 12A differential PlacedBufferReadback::Publish verifies only touched pages (skips untouched gap pages)");
+    }
     return 0;
 }

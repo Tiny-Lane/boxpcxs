@@ -126,6 +126,15 @@ struct RoBlockState {
     uint8_t faultBackoff = 0u;
 };
 
+struct XmemSectionRangeEpochToken {
+    UINT32 sectionSlotId = 0u;
+    UINT32 firstChunk = 0u;
+    UINT32 chunkCount = 0u;
+    UINT32 reserved = 0u;
+    UINT64 expectedEpochSum = 0ull;
+    UINT64 mappingGen = 0ull;
+};
+
 struct BufferSyncRecord {
     mutable std::shared_mutex syncMutex;
     std::atomic<bool> alive{true};
@@ -139,6 +148,8 @@ struct BufferSyncRecord {
     UINT64 xmemVadBase = 0ull; // Cached AllocationBase for same-VAD WriteWatch coalescing.
     UINT64 cachedXmemGen = 0ull;
     UINT64 cachedStreamRemapEpoch = 0ull;
+    XmemSectionRangeEpochToken xmemSectionEpoch{};
+    bool hasXmemSectionEpoch = false;
     D3D12_HEAP_TYPE heapType = D3D12_HEAP_TYPE_DEFAULT;
     bool isCpuWritableHeap = false;
     std::atomic<bool> initialized{false};
@@ -299,7 +310,10 @@ struct ThreadLocalScratch {
         bool registryMiss = false;
     };
 
-    static constexpr size_t kSimpleTableCacheEntries = 64u;
+    static constexpr size_t kSimpleTableCacheSets = 256u;
+    static constexpr size_t kSimpleTableCacheWays = 2u;
+    static constexpr size_t kSimpleTableCacheEntries = kSimpleTableCacheSets * kSimpleTableCacheWays;
+    static_assert((kSimpleTableCacheSets & (kSimpleTableCacheSets - 1u)) == 0u);
     struct SimpleTableCacheEntry {
         UINT64 resetEpoch = 0ull;
         UINT64 titleHandle = 0ull;
@@ -319,10 +333,16 @@ struct ThreadLocalScratch {
 
     std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, kMaxTableScanSlots> tableTokens{};
     std::array<uint16_t, kMaxTableScanSlots> tableSrvIndices{};
+    std::array<uint16_t, kMaxTableScanSlots> inspectedSrvIndices{};
+    std::array<uint32_t, kMaxTableScanSlots> inspectedSrvGen{};
+    uint32_t inspectedSrvCurGen = 0u;
     std::array<FastResAccumSlot, kFastResMapSlots> fastResMap{};
     uint32_t fastResMapGen = 0u;
     std::array<SimpleTableCacheEntry, kSimpleTableCacheEntries> tableCache{};
     std::vector<CoalescedBufferSpan> tableSpans;
+    std::vector<std::shared_ptr<const void>> tablePinnedLifetimes;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> tableHeldResources;
+    std::vector<std::weak_ptr<const void>> tablePlanLifetimes;
     std::vector<pc_compat::ScarlettDescriptorBridge::DirectBufferSrvEntry> bindlessEntries;
 
     ID3D12Device* cachedDescIncDevice = nullptr;
@@ -348,6 +368,9 @@ extern std::atomic<UINT64> g_streamingPoolRemapEpoch;
 void EnsureDirectStorageNotifyConnected() noexcept;
 pc_compat::ScarlettWriteWatchJournal& GetWriteWatchJournal() noexcept;
 UINT64 QueryXMemMappingGenerationFast() noexcept;
+bool QueryXMemSectionRangeEpochFast(
+    UINT64 startVa, UINT64 byteSize, XmemSectionRangeEpochToken& outToken) noexcept;
+bool IsXMemSectionRangeUnchangedFast(const XmemSectionRangeEpochToken& token) noexcept;
 bool ReadTitleUmaRange(UINT64 titleVa, std::byte* dst, size_t bytes) noexcept;
 bool ResolveContiguousCpuRange(UINT64 titleStart, UINT64 bytes, UINT64& outCpuStart) noexcept;
 UINT64 HashAndProbePage(const std::byte* data, size_t bytes, bool& outHasNonZero) noexcept;

@@ -94,6 +94,51 @@ public:
         return epoch_.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
     }
 
+    // RAII guard for linearizable epoch advancement + stamping:
+    // increments inFlightStamps_ BEFORE advancing epoch_ and decrements it AFTER
+    // all page/range stamps for this epoch complete, allowing readers to snapshot a
+    // quiescent epoch watermark via TrySnapshotQuiescentEpoch().
+    class ScopedStamp final {
+    public:
+        explicit ScopedStamp(UmaPageEpochRadix& radix) noexcept
+            : radix_(radix)
+        {
+            radix_.inFlightStamps_.fetch_add(1u, std::memory_order_seq_cst);
+            epoch_ = radix_.epoch_.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
+        }
+        ~ScopedStamp() noexcept
+        {
+            radix_.inFlightStamps_.fetch_sub(1u, std::memory_order_release);
+        }
+        ScopedStamp(const ScopedStamp&) = delete;
+        ScopedStamp& operator=(const ScopedStamp&) = delete;
+
+        [[nodiscard]] uint64_t Epoch() const noexcept { return epoch_; }
+
+    private:
+        UmaPageEpochRadix& radix_;
+        uint64_t epoch_ = 0ull;
+    };
+
+    // Snapshots a quiescent epoch watermark iff no ScopedStamp writer is concurrently
+    // in flight. Any future writer will receive an epoch strictly greater than outEpoch,
+    // so clean blocks verified <= outEpoch can safely advance their synced epoch to outEpoch.
+    [[nodiscard]] bool TrySnapshotQuiescentEpoch(uint64_t& outEpoch) const noexcept
+    {
+        if (inFlightStamps_.load(std::memory_order_acquire) != 0u) {
+            return false;
+        }
+        const uint64_t ep = epoch_.load(std::memory_order_seq_cst);
+        if (inFlightStamps_.load(std::memory_order_seq_cst) != 0u) {
+            return false;
+        }
+        if (epoch_.load(std::memory_order_acquire) != ep) {
+            return false;
+        }
+        outEpoch = ep;
+        return true;
+    }
+
     void StampGlobal(uint64_t epoch) noexcept
     {
         if (epoch == 0ull) {
@@ -558,6 +603,7 @@ private:
     }
 
     std::atomic<uint64_t> epoch_{1ull};
+    std::atomic<uint32_t> inFlightStamps_{0u};
     std::atomic<uint64_t> globalEpoch_{0ull};
     std::atomic<uint64_t> overflowEpoch_{0ull};
     std::atomic<size_t> allocatedBytes_{0u};

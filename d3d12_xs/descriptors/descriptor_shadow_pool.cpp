@@ -138,17 +138,21 @@ bool ScarlettDescriptorBridge::SweepOverflowCacheEntries(
     OverflowDescriptorCache* ov,
     PredFn&& predicate,
     const uint64_t* stripeMask2,
-    bool bumpSweepSeq) noexcept
+    bool bumpSweepSeq,
+    bool pendingRawOnly) noexcept
 {
     if (!ov) return false;
-    ov->activeSweeps.fetch_add(1u, std::memory_order_seq_cst);
-    if (bumpSweepSeq) {
-        ov->sweepSeq.fetch_add(1ull, std::memory_order_seq_cst);
-    }
     struct SweepGuard {
-        OverflowDescriptorCache* cache;
-        ~SweepGuard() noexcept { cache->activeSweeps.fetch_sub(1u, std::memory_order_release); }
-    } sweepGuard{ov};
+        OverflowDescriptorCache* cache = nullptr;
+        ~SweepGuard() noexcept {
+            if (cache) cache->activeSweeps.fetch_sub(1u, std::memory_order_release);
+        }
+    } sweepGuard{};
+    if (bumpSweepSeq) {
+        ov->activeSweeps.fetch_add(1u, std::memory_order_seq_cst);
+        ov->sweepSeq.fetch_add(1ull, std::memory_order_seq_cst);
+        sweepGuard.cache = ov;
+    }
     using Cache = OverflowDescriptorCache;
     constexpr uint32_t kSlotsPerStripe = Cache::kSetsPerStripe * Cache::kWays;
     constexpr size_t kBatchCap = 64u;
@@ -157,8 +161,10 @@ bool ScarlettDescriptorBridge::SweepOverflowCacheEntries(
     const auto sweepStripe = [&](uint32_t s) noexcept {
         auto& stripe = ov->stripes[s];
         if (stripe.activeCount.load(std::memory_order_acquire) == 0u) return;
+        if (pendingRawOnly && stripe.pendingRawCount.load(std::memory_order_acquire) == 0u) return;
         uint32_t slot = s * kSlotsPerStripe;
         const uint32_t endSlot = slot + kSlotsPerStripe;
+        bool removedAnyInStripe = false;
         while (slot < endSlot) {
             size_t retiredCount = 0u;
             {
@@ -168,8 +174,8 @@ bool ScarlettDescriptorBridge::SweepOverflowCacheEntries(
                     if ((e.flags & Cache::kFlagValid) == 0u) continue;
                     if (!predicate(e)) continue;
                     if (retiredCount + 7u > kBatchCap) break;
+                    const bool wasPendingRaw = (e.flags & Cache::kFlagIsPendingRaw) != 0u;
                     ov->preTags[slot].store(0ull, std::memory_order_release);
-                    ov->RemoveEntryFromResIndex(e, s);
                     auto stash = [&](ComPtr<ID3D12Resource>& r) noexcept {
                         if (r) retired[retiredCount++] = std::move(r);
                     };
@@ -183,7 +189,15 @@ bool ScarlettDescriptorBridge::SweepOverflowCacheEntries(
                     e = Cache::Entry{};
                     const uint32_t prev = stripe.activeCount.load(std::memory_order_relaxed);
                     if (prev > 0u) stripe.activeCount.store(prev - 1u, std::memory_order_release);
+                    if (wasPendingRaw) {
+                        const uint32_t prevPr = stripe.pendingRawCount.load(std::memory_order_relaxed);
+                        if (prevPr > 0u) stripe.pendingRawCount.store(prevPr - 1u, std::memory_order_release);
+                    }
+                    removedAnyInStripe = true;
                     purgedAny = true;
+                }
+                if (slot >= endSlot && removedAnyInStripe) {
+                    ov->RebuildStripeBloomLocked(s);
                 }
             }
             for (size_t i = 0u; i < retiredCount; ++i) {
@@ -215,22 +229,31 @@ bool ScarlettDescriptorBridge::PurgeOverflowResource(
     if (!resource) return false;
     auto* const ov = overflowDescriptorCachePtr_.load(std::memory_order_acquire);
     if (!ov) return false;
-    // Linearize with concurrent 2-step cache fills (which insert into resIndex
-    // BEFORE re-checking sweepSeq with seq_cst). On miss (99.9% of calls), return
-    // immediately with zero stripe locks instead of acquiring all 128 exclusive locks.
-    ov->sweepSeq.fetch_add(1ull, std::memory_order_seq_cst);
+    const bool profOn = PhaseProfileRuntimeEnabled();
+    if (profOn) cpuMirrorStats_.xrayOvPurgeCalls.fetch_add(1ull, std::memory_order_relaxed);
+    // Record (resource, unwrappedAlt) into the bounded purge ring with seq_cst fence BEFORE
+    // scanning per-stripe lock-free Bloom filters. Concurrent fills for unrelated resources
+    // see their own pointers absent from recentPurged and commit without aborting; concurrent
+    // fills for THIS resource either see it in recentPurged and abort, or publish their Bloom
+    // bit first so this scan visits and sweeps their stripe.
+    const ID3D12Resource* const altPtr = (unwrappedAlt != nullptr && unwrappedAlt != resource) ? unwrappedAlt : nullptr;
+    static_cast<void>(ov->RecordPurgedResource(resource, altPtr));
     uint64_t stripeMask[2]{0ull, 0ull};
-    ov->QueryResStripeMask(resource, stripeMask);
-    if (unwrappedAlt && unwrappedAlt != resource) {
-        ov->QueryResStripeMask(unwrappedAlt, stripeMask);
+    for (uint32_t s = 0u; s < OverflowDescriptorCache::kStripeCount; ++s) {
+        const auto& stripe = ov->stripes[s];
+        if (stripe.activeCount.load(std::memory_order_acquire) == 0u) continue;
+        if (OverflowDescriptorCache::StripeBloomMayContain(stripe, resource) ||
+            (altPtr != nullptr && OverflowDescriptorCache::StripeBloomMayContain(stripe, altPtr))) {
+            stripeMask[s >> 6u] |= (uint64_t{1} << (s & 63u));
+        }
     }
     if (stripeMask[0] == 0ull && stripeMask[1] == 0ull) {
         return false;
     }
     const auto matchesPtr = [&](const ID3D12Resource* p) noexcept -> bool {
-        return p != nullptr && (p == resource || (unwrappedAlt != nullptr && p == unwrappedAlt));
+        return p != nullptr && (p == resource || (altPtr != nullptr && p == altPtr));
     };
-    return SweepOverflowCacheEntries(ov, [&](const OverflowDescriptorCache::Entry& e) noexcept {
+    const bool purged = SweepOverflowCacheEntries(ov, [&](const OverflowDescriptorCache::Entry& e) noexcept {
         return matchesPtr(e.retainedRes.Get()) ||
                matchesPtr(e.retainedCounter.Get()) ||
                matchesPtr(e.extraRawShadowRes.Get()) ||
@@ -238,7 +261,9 @@ bool ScarlettDescriptorBridge::PurgeOverflowResource(
                matchesPtr(e.shadowEntry.sourceNativeResource.Get()) ||
                matchesPtr(e.rawTwinShadowEntry.shadowResource.Get()) ||
                matchesPtr(e.rawTwinShadowEntry.sourceNativeResource.Get());
-    }, stripeMask, /*bumpSweepSeq=*/false);
+    }, stripeMask, /*bumpSweepSeq=*/false, /*pendingRawOnly=*/false);
+    if (purged && profOn) cpuMirrorStats_.xrayOvPurgeHits.fetch_add(1ull, std::memory_order_relaxed);
+    return purged;
 }
 
 void ScarlettDescriptorBridge::InvalidateOverflowPendingContentIds(
@@ -259,7 +284,7 @@ void ScarlettDescriptorBridge::InvalidateOverflowPendingContentIds(
             }
         }
         return false;
-    }));
+    }, nullptr, /*bumpSweepSeq=*/true, /*pendingRawOnly=*/(titleVa == 0ull)));
 }
 
 void ScarlettDescriptorBridge::ClearOverflowDescriptorCache() const noexcept
@@ -268,8 +293,7 @@ void ScarlettDescriptorBridge::ClearOverflowDescriptorCache() const noexcept
     if (!ov) return;
     static_cast<void>(SweepOverflowCacheEntries(ov, [](const OverflowDescriptorCache::Entry&) noexcept {
         return true;
-    }));
-    ov->ClearResIndex();
+    }, nullptr, /*bumpSweepSeq=*/true, /*pendingRawOnly=*/false));
 }
 
 // --- Heap lifecycle and non-trivial metadata helpers ---
@@ -619,6 +643,15 @@ void ScarlettDescriptorBridge::Heap::StoreLastSyncedTokenSigNoClear(UINT slot, u
     const UINT w = slot >> 6u;
     const uint64_t bit = uint64_t{1} << (slot & 63u);
     sigs[slot].store(sig, std::memory_order_seq_cst);
+    if (sig == 0ull) {
+        if (auto* const rh = rollingPageHashesPtr_.load(std::memory_order_acquire)) {
+            const UINT pageIdx = slot >> 7u;
+            if (pageIdx < rollingPageHashCount_) {
+                rh[size_t{pageIdx} * 2u + 0u].store(0ull, std::memory_order_release);
+                rh[size_t{pageIdx} * 2u + 1u].store(0ull, std::memory_order_release);
+            }
+        }
+    }
     if (!nz || w >= lastSyncedTokenNonZeroWords_) return;
     if (sig != 0ull) {
         if ((nz[w].load(std::memory_order_seq_cst) & bit) == 0ull) nz[w].fetch_or(bit, std::memory_order_release);
@@ -933,6 +966,9 @@ HRESULT ScarlettDescriptorBridge::WriteClearView(D3D12_DESCRIPTOR_HEAP_TYPE type
         slot.heap->clearViews_[slot.index] = std::move(previous);
         return E_ACCESSDENIED;
     }
+    if (slot.heap->clearViews_[slot.index].resource != nullptr) {
+        slot.heap->clearViewCount_.store(1u, std::memory_order_release);
+    }
     return S_OK;
 }
 
@@ -1143,16 +1179,45 @@ size_t ScarlettDescriptorBridge::PurgeClearViewResource(ID3D12Resource* nativeRe
     std::vector<ComPtr<ID3D12Resource>> toRelease;
     size_t purged = 0u;
     {
-        std::unique_lock lock(mutex_);
-        for (Heap* heap : heaps_) {
-            if (heap->clearViews_.empty()) continue;
-            std::unique_lock heapLock(heap->heapMutex_);
-            for (auto& entry : heap->clearViews_) {
-                if (entry.resource.Get() != nativeResource) continue;
-                try { toRelease.push_back(std::move(entry.resource)); }
-                catch (...) { entry.resource.Reset(); }
-                entry = ClearMetadata{};
-                ++purged;
+        // Shared bridge lock (never exclusive): heapsByType_ is immutable while shared-locked,
+        // and each RTV/DSV heap's heapMutex_ protects its clearViews_ entries.
+        BridgeSharedLockGuard lock(*this);
+        constexpr D3D12_DESCRIPTOR_HEAP_TYPE kClearTypes[2] = {
+            D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+        };
+        for (const D3D12_DESCRIPTOR_HEAP_TYPE clearType : kClearTypes) {
+            for (Heap* heap : heapsByType_[static_cast<size_t>(clearType)]) {
+                if (!heap || heap->clearViews_.empty() ||
+                    heap->clearViewCount_.load(std::memory_order_acquire) == 0u) {
+                    continue;
+                }
+                bool hasMatch = false;
+                {
+                    std::shared_lock heapReadLock(heap->heapMutex_);
+                    for (const auto& entry : heap->clearViews_) {
+                        if (entry.resource.Get() == nativeResource) {
+                            hasMatch = true;
+                            break;
+                        }
+                    }
+                }
+                if (!hasMatch) continue;
+                std::unique_lock heapLock(heap->heapMutex_);
+                bool anyRemaining = false;
+                for (auto& entry : heap->clearViews_) {
+                    if (entry.resource.Get() == nativeResource) {
+                        try { toRelease.push_back(std::move(entry.resource)); }
+                        catch (...) { entry.resource.Reset(); }
+                        entry = ClearMetadata{};
+                        ++purged;
+                    } else if (entry.resource != nullptr) {
+                        anyRemaining = true;
+                    }
+                }
+                if (!anyRemaining) {
+                    heap->clearViewCount_.store(0u, std::memory_order_release);
+                }
             }
         }
     }
@@ -1344,36 +1409,157 @@ ID3D12Resource* ScarlettDescriptorBridge::ResolveNeutralDeferredTexResource(
                 s_magenta ? uint8_t{0xFFu} : uint8_t{0x80u},
                 uint8_t{0xFFu},
             };
-            auto createTinyTex = [&](D3D12_RESOURCE_DIMENSION resDim, UINT16 depthOrArray) noexcept -> ComPtr<ID3D12Resource> {
-                D3D12_RESOURCE_DESC desc{};
-                desc.Dimension = resDim;
-                desc.Width = 1ull;
-                desc.Height = 1u;
-                desc.DepthOrArraySize = depthOrArray;
-                desc.MipLevels = 1u;
-                desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-                desc.SampleDesc = {1u, 0u};
-                const D3D12_RANGE noRead{0u, 0u};
-                for (D3D12_CPU_PAGE_PROPERTY cpuProp : {D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE}) {
-                    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_CUSTOM, cpuProp, D3D12_MEMORY_POOL_L0, 1u, 1u};
+            // Primary path (works on discrete GPUs like RTX 4070, UMA, and WARP):
+            // Create DEFAULT-heap 1x1 textures and upload neutral gray once via COPY (fallback DIRECT) queue.
+            auto initDefaultNeutralTextures = [&]() noexcept -> bool {
+                auto createDefaultTex = [&](D3D12_RESOURCE_DIMENSION resDim, UINT16 depthOrArray) noexcept -> ComPtr<ID3D12Resource> {
+                    D3D12_RESOURCE_DESC desc{};
+                    desc.Dimension = resDim;
+                    desc.Width = 1ull;
+                    desc.Height = 1u;
+                    desc.DepthOrArraySize = depthOrArray;
+                    desc.MipLevels = 1u;
+                    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    desc.SampleDesc = {1u, 0u};
+                    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                    const D3D12_HEAP_PROPERTIES defHeap{
+                        D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
                     ComPtr<ID3D12Resource> tex;
-                    if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                    if (FAILED(device_->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &desc,
                                                                 D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                                                IID_PPV_ARGS(tex.GetAddressOf()))) || !tex) continue;
-                    const UINT subCount = (resDim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 1u : static_cast<UINT>(depthOrArray);
-                    bool ok = true;
-                    for (UINT sub = 0u; sub < subCount && ok; ++sub) {
-                        if (FAILED(tex->Map(sub, &noRead, nullptr))) { ok = false; break; }
-                        ok = SUCCEEDED(tex->WriteToSubresource(sub, nullptr, pixel, 4u, 4u));
-                        tex->Unmap(sub, nullptr);
+                                                                IID_PPV_ARGS(tex.GetAddressOf()))) || !tex) {
+                        return {};
                     }
-                    if (ok) return tex;
+                    return tex;
+                };
+                ComPtr<ID3D12Resource> t1d = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1u);
+                ComPtr<ID3D12Resource> t2dSingle = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u);
+                ComPtr<ID3D12Resource> t2dArr6 = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6u);
+                ComPtr<ID3D12Resource> t3d = createDefaultTex(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1u);
+                if (!t1d || !t2dSingle || !t2dArr6 || !t3d) return false;
+
+                const D3D12_HEAP_PROPERTIES upHeap{
+                    D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                    D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+                const D3D12_RESOURCE_DESC upDesc{
+                    D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 512ull, 1u, 1u, 1u,
+                    DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    D3D12_RESOURCE_FLAG_NONE};
+                ComPtr<ID3D12Resource> upBuf;
+                if (FAILED(device_->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
+                                                            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                            IID_PPV_ARGS(upBuf.GetAddressOf()))) || !upBuf) {
+                    return false;
                 }
-                return {};
+                void* mapped = nullptr;
+                const D3D12_RANGE noRead{0u, 0u};
+                if (FAILED(upBuf->Map(0u, &noRead, &mapped)) || !mapped) return false;
+                std::memset(mapped, 0, 512u);
+                std::memcpy(mapped, pixel, sizeof(pixel));
+                const D3D12_RANGE written{0u, sizeof(pixel)};
+                upBuf->Unmap(0u, &written);
+
+                D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_COPY;
+                D3D12_COMMAND_QUEUE_DESC qDesc{listType, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+                ComPtr<ID3D12CommandQueue> queue;
+                if (FAILED(device_->CreateCommandQueue(&qDesc, IID_PPV_ARGS(queue.GetAddressOf()))) || !queue) {
+                    listType = D3D12_COMMAND_LIST_TYPE_DIRECT;
+                    qDesc.Type = listType;
+                    if (FAILED(device_->CreateCommandQueue(&qDesc, IID_PPV_ARGS(queue.GetAddressOf()))) || !queue) {
+                        return false;
+                    }
+                }
+                ComPtr<ID3D12CommandAllocator> alloc;
+                ComPtr<ID3D12GraphicsCommandList> cmdList;
+                ComPtr<ID3D12Fence> fence;
+                if (FAILED(device_->CreateCommandAllocator(listType, IID_PPV_ARGS(alloc.GetAddressOf()))) || !alloc ||
+                    FAILED(device_->CreateCommandList(0u, listType, alloc.Get(), nullptr, IID_PPV_ARGS(cmdList.GetAddressOf()))) || !cmdList ||
+                    FAILED(device_->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))) || !fence) {
+                    return false;
+                }
+                D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+                srcLoc.pResource = upBuf.Get();
+                srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                srcLoc.PlacedFootprint.Offset = 0ull;
+                srcLoc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                srcLoc.PlacedFootprint.Footprint.Width = 1u;
+                srcLoc.PlacedFootprint.Footprint.Height = 1u;
+                srcLoc.PlacedFootprint.Footprint.Depth = 1u;
+                srcLoc.PlacedFootprint.Footprint.RowPitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+                auto copySub = [&](ID3D12Resource* dst, UINT sub) noexcept {
+                    D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+                    dstLoc.pResource = dst;
+                    dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    dstLoc.SubresourceIndex = sub;
+                    cmdList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+                };
+                copySub(t1d.Get(), 0u);
+                copySub(t2dSingle.Get(), 0u);
+                for (UINT s = 0u; s < 6u; ++s) copySub(t2dArr6.Get(), s);
+                copySub(t3d.Get(), 0u);
+                if (listType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                    D3D12_RESOURCE_BARRIER barriers[4]{};
+                    ID3D12Resource* const targets[4] = {t1d.Get(), t2dSingle.Get(), t2dArr6.Get(), t3d.Get()};
+                    for (size_t i = 0u; i < 4u; ++i) {
+                        barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        barriers[i].Transition = {targets[i], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                  D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
+                    }
+                    cmdList->ResourceBarrier(4u, barriers);
+                }
+                if (FAILED(cmdList->Close())) return false;
+                ID3D12CommandList* const lists[1] = {cmdList.Get()};
+                queue->ExecuteCommandLists(1u, lists);
+                if (FAILED(queue->Signal(fence.Get(), 1ull))) return false;
+                if (fence->GetCompletedValue() < 1ull) {
+                    HANDLE ev = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                    if (!ev) return false;
+                    const HRESULT evHr = fence->SetEventOnCompletion(1ull, ev);
+                    if (SUCCEEDED(evHr)) static_cast<void>(::WaitForSingleObject(ev, 5000u));
+                    ::CloseHandle(ev);
+                    if (FAILED(evHr) || fence->GetCompletedValue() < 1ull) return false;
+                }
+                neutralTex1D_ = std::move(t1d);
+                neutralTex2D_ = std::move(t2dSingle);
+                neutralTex2DArray6_ = std::move(t2dArr6);
+                neutralTex3D_ = std::move(t3d);
+                return true;
             };
-            neutralTex1D_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1u);
-            neutralTex2DArray6_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6u);
-            neutralTex3D_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1u);
+            if (!initDefaultNeutralTextures()) {
+                // Fallback for mock/UMA devices where CreateCommandQueue is stubbed.
+                auto createTinyTex = [&](D3D12_RESOURCE_DIMENSION resDim, UINT16 depthOrArray) noexcept -> ComPtr<ID3D12Resource> {
+                    D3D12_RESOURCE_DESC desc{};
+                    desc.Dimension = resDim;
+                    desc.Width = 1ull;
+                    desc.Height = 1u;
+                    desc.DepthOrArraySize = depthOrArray;
+                    desc.MipLevels = 1u;
+                    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    desc.SampleDesc = {1u, 0u};
+                    const D3D12_RANGE noRead{0u, 0u};
+                    for (D3D12_CPU_PAGE_PROPERTY cpuProp : {D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE}) {
+                        D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_CUSTOM, cpuProp, D3D12_MEMORY_POOL_L0, 1u, 1u};
+                        ComPtr<ID3D12Resource> tex;
+                        if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                                    D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                                    IID_PPV_ARGS(tex.GetAddressOf()))) || !tex) continue;
+                        const UINT subCount = (resDim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 1u : static_cast<UINT>(depthOrArray);
+                        bool ok = true;
+                        for (UINT sub = 0u; sub < subCount && ok; ++sub) {
+                            if (FAILED(tex->Map(sub, &noRead, nullptr))) { ok = false; break; }
+                            ok = SUCCEEDED(tex->WriteToSubresource(sub, nullptr, pixel, 4u, 4u));
+                            tex->Unmap(sub, nullptr);
+                        }
+                        if (ok) return tex;
+                    }
+                    return {};
+                };
+                neutralTex1D_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1u);
+                neutralTex2D_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u);
+                neutralTex2DArray6_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6u);
+                neutralTex3D_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1u);
+            }
             neutralTexInit_.store(true, std::memory_order_release);
         }
     }
@@ -1381,7 +1567,7 @@ ID3D12Resource* ScarlettDescriptorBridge::ResolveNeutralDeferredTexResource(
     case D3D12_SRV_DIMENSION_TEXTURE1D:
     case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:   return neutralTex1D_.Get();
     case D3D12_SRV_DIMENSION_TEXTURE3D:        return neutralTex3D_.Get();
-    case D3D12_SRV_DIMENSION_TEXTURE2D:
+    case D3D12_SRV_DIMENSION_TEXTURE2D:        return neutralTex2D_.Get();
     case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
     case D3D12_SRV_DIMENSION_TEXTURECUBE:
     case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: return neutralTex2DArray6_.Get();
@@ -2162,6 +2348,9 @@ void ScarlettDescriptorBridge::CopyHeapMetadata(const Span& dest, const Span& so
         if (copyClear) {
             std::copy_n(source.heap->clearViews_.begin() + source.index, source.count,
                         dest.heap->clearViews_.begin() + dest.index);
+            if (source.heap->clearViewCount_.load(std::memory_order_acquire) != 0u) {
+                dest.heap->clearViewCount_.store(1u, std::memory_order_release);
+            }
         }
         if (!(srcHasMeta || dstHasMeta)) return;
         const bool checkUav = !source.heap->uavShadowSlots_.empty() || !dest.heap->uavShadowSlots_.empty() ||

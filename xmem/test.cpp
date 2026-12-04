@@ -1792,6 +1792,111 @@ bool TestPhase11aBatchedIdentityAndPageGuardV2(HMODULE xmem, const XMemExports& 
     return true;
 }
 
+bool TestPhase12aLockFreeSectionChunkEpochs(HMODULE xmem, const XMemExports& api) {
+    struct SectionRangeEpoch {
+        UINT32 sectionSlotId;
+        UINT32 firstChunk;
+        UINT32 chunkCount;
+        UINT32 reserved;
+        UINT64 expectedEpochSum;
+        UINT64 mappingGen;
+    };
+    using QuerySectionRangeEpochFn = BOOL(WINAPI*)(
+        UINT64 startVa, SIZE_T totalBytes, SectionRangeEpoch* outEpoch);
+    using IsSectionRangeUnchangedFn = BOOL(WINAPI*)(const SectionRangeEpoch* token);
+    using GetMappingGenFn = UINT64(WINAPI*)();
+
+    QuerySectionRangeEpochFn querySecEpoch = nullptr;
+    IsSectionRangeUnchangedFn isSecUnchanged = nullptr;
+    GetMappingGenFn getMapGen = nullptr;
+    CHECK(ResolveSymbol(xmem, "XMemCompatQuerySectionRangeEpoch", querySecEpoch) &&
+          ResolveSymbol(xmem, "XMemCompatIsSectionRangeUnchanged", isSecUnchanged) &&
+          ResolveSymbol(xmem, "XMemCompatGetMappingGeneration", getMapGen),
+          "Phase 12A section-chunk epoch exports missing");
+
+    constexpr ULONG_PTR kPagesA = 2u;
+    constexpr ULONG_PTR kPagesB = 2u;
+    ULONG_PTR pfnsA[kPagesA]{};
+    ULONG_PTR pfnsB[kPagesB]{};
+    ULONG_PTR countA = kPagesA;
+    ULONG_PTR countB = kPagesB;
+    CHECK(api.XMemAllocatePhysicalPages(kXboxMem64kPages | PAGE_READWRITE, &countA, pfnsA) && countA == kPagesA &&
+          api.XMemAllocatePhysicalPages(kXboxMem64kPages | PAGE_READWRITE, &countB, pfnsB) && countB == kPagesB,
+          "Phase 12A physical alloc failed");
+
+    auto* baseA = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, kPagesA * kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
+    auto* baseB = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, kPagesB * kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
+    auto* aliasA = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
+    CHECK(baseA != nullptr && baseB != nullptr && aliasA != nullptr,
+          "Phase 12A placeholder reserve failed");
+    CHECK(api.XMemMapPhysicalPages(baseA, kPagesA, pfnsA) == baseA &&
+          api.XMemMapPhysicalPages(baseB, kPagesB, pfnsB) == baseB,
+          "Phase 12A initial map failed");
+
+    const UINT64 vaA = reinterpret_cast<UINT64>(baseA);
+    SectionRangeEpoch tokA{};
+    CHECK(querySecEpoch(0ull, kPage64KiB, &tokA) == FALSE &&
+          querySecEpoch(vaA, 0u, &tokA) == FALSE &&
+          isSecUnchanged(nullptr) == FALSE &&
+          isSecUnchanged(&tokA) == FALSE,
+          "Phase 12A section epoch invalid args must fail closed");
+
+    CHECK(querySecEpoch(vaA, kPagesA * kPage64KiB, &tokA) == TRUE &&
+          tokA.sectionSlotId != 0u && tokA.chunkCount >= 1u &&
+          isSecUnchanged(&tokA) == TRUE,
+          "Phase 12A section epoch initial capture failed");
+
+    // Unrelated remap in a separate SectionBlock (baseB) advances global mappingGen
+    // WITHOUT invalidating tokA's lock-free section-chunk epoch!
+    const UINT64 genBeforeB = getMapGen();
+    CHECK(api.XMemMapPhysicalPages(baseB, kPagesB, nullptr) == baseB &&
+          api.XMemMapPhysicalPages(baseB, kPagesB, pfnsB) == baseB,
+          "Phase 12A unrelated baseB remap failed");
+    CHECK(getMapGen() > genBeforeB && isSecUnchanged(&tokA) == TRUE,
+          "Phase 12A unrelated section remap must not invalidate tokA");
+
+    // Mapping a new alias onto baseA's physical page MUST invalidate tokA immediately!
+    CHECK(api.XMemMapPhysicalPages(aliasA, 1u, pfnsA) == aliasA,
+          "Phase 12A aliasA map failed");
+    CHECK(isSecUnchanged(&tokA) == FALSE,
+          "Phase 12A adding alias to baseA section chunk must invalidate tokA");
+
+    // Re-capture tokA after alias map, then unmap aliasA -> must invalidate again!
+    CHECK(querySecEpoch(vaA, kPagesA * kPage64KiB, &tokA) == TRUE &&
+          isSecUnchanged(&tokA) == TRUE,
+          "Phase 12A re-capture after alias failed");
+    CHECK(api.XMemMapPhysicalPages(aliasA, 1u, nullptr) == aliasA,
+          "Phase 12A aliasA unmap failed");
+    CHECK(isSecUnchanged(&tokA) == FALSE,
+          "Phase 12A unmapping aliasA must invalidate tokA");
+
+    // Re-capture tokA, unmap baseA -> querySecEpoch rejects unmapped VA and tokA invalidates.
+    CHECK(querySecEpoch(vaA, kPagesA * kPage64KiB, &tokA) == TRUE &&
+          isSecUnchanged(&tokA) == TRUE,
+          "Phase 12A second re-capture failed");
+    CHECK(api.XMemMapPhysicalPages(baseA, kPagesA, nullptr) == baseA,
+          "Phase 12A baseA unmap failed");
+    CHECK(isSecUnchanged(&tokA) == FALSE,
+          "Phase 12A unmapping baseA must invalidate tokA");
+    SectionRangeEpoch unmappedTok{};
+    CHECK(querySecEpoch(vaA, kPagesA * kPage64KiB, &unmappedTok) == FALSE,
+          "Phase 12A querySecEpoch must reject unmapped range");
+
+    CHECK(api.XMemMapPhysicalPages(baseB, kPagesB, nullptr) == baseB &&
+          VirtualFree(aliasA, 0, MEM_RELEASE) &&
+          VirtualFree(baseB, 0, MEM_RELEASE) &&
+          VirtualFree(baseA, 0, MEM_RELEASE) &&
+          api.XMemFreePhysicalPages(kPagesB, pfnsB) &&
+          api.XMemFreePhysicalPages(kPagesA, pfnsA),
+          "Phase 12A cleanup failed");
+
+    std::puts("PASS: Phase 12A XMemCompatQuerySectionRangeEpoch and lock-free XMemCompatIsSectionRangeUnchanged");
+    return true;
+}
+
 int main() {
     if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)) {
         std::fprintf(stderr, "FAIL: SetDefaultDllDirectories err=%lu\n", GetLastError());
@@ -1817,7 +1922,8 @@ int main() {
         TestGdkxAttributesAndRegionMetadata(xmem, api) &&
         TestPhysicalSectionAccounting(xmem, api) &&
         TestPhase10aBatchedCompatExports(xmem, api) &&
-        TestPhase11aBatchedIdentityAndPageGuardV2(xmem, api);
+        TestPhase11aBatchedIdentityAndPageGuardV2(xmem, api) &&
+        TestPhase12aLockFreeSectionChunkEpochs(xmem, api);
     FreeLibrary(xmem);
     if (ok) {
         std::puts("ALL XMEM TESTS PASSED");

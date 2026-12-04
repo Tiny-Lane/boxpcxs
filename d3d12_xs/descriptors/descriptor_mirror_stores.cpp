@@ -438,18 +438,35 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
                     const D3D12_UNORDERED_ACCESS_VIEW_DESC* uavDesc,
                     uint32_t encodedStride,
                     const DeferredUmaTexMirrorDesc* deferredUmaTex,
-                    const UavShadowEntry* uavShadow) noexcept -> InternResult
+                    const UavShadowEntry* uavShadow,
+                    bool referencedByPendingRaw,
+                    UINT64 umaFallbackBufTitleVa,
+                    UINT64 initialTitleVa) noexcept -> InternResult
 {
     InternResult out{};
     const uint64_t hash = HashMirrorViewKey(key);
     const uint32_t shardIdx = static_cast<uint32_t>(hash & (kShardCount - 1u));
     Shard& shard = shards_[shardIdx];
+    const auto applyPendingMeta = [&](const MirrorViewRecord& r) noexcept {
+        if (referencedByPendingRaw && !r.referencedByPendingRaw.load(std::memory_order_relaxed)) {
+            r.referencedByPendingRaw.store(true, std::memory_order_release);
+        }
+        if (umaFallbackBufTitleVa != 0ull &&
+            r.umaFallbackBufTitleVa.load(std::memory_order_relaxed) == 0ull) {
+            r.umaFallbackBufTitleVa.store(umaFallbackBufTitleVa, std::memory_order_release);
+        }
+        if (initialTitleVa != 0ull && initialTitleVa != UINT64_MAX &&
+            r.cachedTitleVa.load(std::memory_order_relaxed) == 0ull) {
+            r.cachedTitleVa.store(initialTitleVa, std::memory_order_release);
+        }
+    };
     const auto findLive = [&]() noexcept {
         const auto it = shard.dedupMap.find(key);
         if (it == shard.dedupMap.end()) return false;
         const uint32_t localSlot = it->second;
         if (localSlot >= shard.slots.size() || !shard.slots[localSlot].record) return false;
         const auto& existing = shard.slots[localSlot].record;
+        applyPendingMeta(*existing);
         out.recordId = EncodeRecordId(shardIdx, localSlot);
         out.generation = existing->generation;
         out.contentHash = existing->contentHash;
@@ -509,6 +526,7 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
             rec->encodedStride = encodedStride;
             rec->kind = key.kind;
             rec->useDefaultDesc = key.useDefaultDesc;
+            applyPendingMeta(*rec);
             try {
                 AddRecordToIndicesLocked(shard, *rec, localSlot);
                 shard.dedupMap.emplace(key, localSlot);
@@ -1212,7 +1230,10 @@ auto ScarlettDescriptorBridge::EnsureCpuMirrorStore() noexcept -> CpuMirrorRecor
 bool ScarlettDescriptorBridge::InternSrvMirrorToken(ID3D12Resource* resource,
                           const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                           UINT encodedStride, CpuMirrorToken& outToken,
-                          const UavShadowEntry* uavShadow) const noexcept
+                          const UavShadowEntry* uavShadow,
+                          bool referencedByPendingRaw,
+                          UINT64 umaFallbackBufTitleVa,
+                          UINT64 initialTitleVa) const noexcept
 {
     static_assert(sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC) <= 64u);
     outToken = {};
@@ -1222,7 +1243,8 @@ bool ScarlettDescriptorBridge::InternSrvMirrorToken(ID3D12Resource* resource,
     D3D12_SHADER_RESOURCE_VIEW_DESC norm{};
     PopulateMirrorViewKeyDesc(key, desc, norm, [](const auto& d) noexcept { return NormalizeSrvDesc(d); });
     const auto res = store->Intern(
-        key, cpuMirrorRecordEvictionEpoch_, resource, nullptr, {}, {}, desc ? &norm : nullptr, nullptr, encodedStride, nullptr, uavShadow);
+        key, cpuMirrorRecordEvictionEpoch_, resource, nullptr, {}, {}, desc ? &norm : nullptr, nullptr,
+        encodedStride, nullptr, uavShadow, referencedByPendingRaw, umaFallbackBufTitleVa, initialTitleVa);
     return PublishInternedMirrorToken(
         PackKindAndGen(kCpuMirrorKindSrv, res.generation), encodedStride, res, directMirrorCacheEpoch_, outToken);
 }
@@ -1230,7 +1252,9 @@ bool ScarlettDescriptorBridge::InternSrvMirrorToken(ID3D12Resource* resource,
 bool ScarlettDescriptorBridge::InternUavMirrorToken(ID3D12Resource* resource, ID3D12Resource* counter,
                           const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
                           UINT encodedStride, CpuMirrorToken& outToken,
-                          const UavShadowEntry* uavShadow) const noexcept
+                          const UavShadowEntry* uavShadow,
+                          bool referencedByPendingRaw,
+                          UINT64 initialTitleVa) const noexcept
 {
     static_assert(sizeof(D3D12_UNORDERED_ACCESS_VIEW_DESC) <= 64u);
     outToken = {};
@@ -1240,7 +1264,8 @@ bool ScarlettDescriptorBridge::InternUavMirrorToken(ID3D12Resource* resource, ID
     D3D12_UNORDERED_ACCESS_VIEW_DESC norm{};
     PopulateMirrorViewKeyDesc(key, desc, norm, [](const auto& d) noexcept { return NormalizeUavDesc(d); });
     const auto res = store->Intern(
-        key, cpuMirrorRecordEvictionEpoch_, resource, counter, {}, {}, nullptr, desc ? &norm : nullptr, encodedStride, nullptr, uavShadow);
+        key, cpuMirrorRecordEvictionEpoch_, resource, counter, {}, {}, nullptr, desc ? &norm : nullptr,
+        encodedStride, nullptr, uavShadow, referencedByPendingRaw, 0ull, initialTitleVa);
     return PublishInternedMirrorToken(
         PackKindAndGen(kCpuMirrorKindUav, res.generation), encodedStride, res, directMirrorCacheEpoch_, outToken);
 }
@@ -1532,6 +1557,7 @@ bool ScarlettDescriptorBridge::InternTokenFromPendingResult(const PendingRawMate
     }
     if (!cpuCopyMirrorEnabled_.load(std::memory_order_acquire)) return false;
     bool interned = false;
+    bool metaAlreadyApplied = false;
     if (res.isDeferredUmaTex) {
         interned = InternDeferredUmaTexMirrorToken(res.deferredUmaTex, outToken);
     } else if (res.isUav) {
@@ -1539,7 +1565,10 @@ bool ScarlettDescriptorBridge::InternTokenFromPendingResult(const PendingRawMate
         const UINT stride = res.encodedStride ? res.encodedStride : ViewStride(descPtr);
         const UavShadowEntry* shadowPtr = res.uavShadow.shadowResource ? &res.uavShadow : nullptr;
         if (res.resource) {
-            if (ComPtr<ScarlettResource> sr = ScarlettResource::AcquireFromResource(res.resource.Get())) {
+            ComPtr<ScarlettResource> sr = res.resourceIsNativeUnwrapped
+                ? ComPtr<ScarlettResource>{}
+                : ScarlettResource::AcquireFromResource(res.resource.Get());
+            if (sr) {
                 if (!sr->IsMaterialized()) {
                     std::shared_ptr<ScarlettResourceLazyHandle> counterHandle;
                     ID3D12Resource* eagerCounter = res.counter.Get();
@@ -1557,31 +1586,49 @@ bool ScarlettDescriptorBridge::InternTokenFromPendingResult(const PendingRawMate
                         sr->GetLazyHandle(), counterHandle, eagerCounter, descPtr, stride, outToken);
                 } else {
                     interned = InternUavMirrorToken(
-                        sr->NativeResourceIfMaterialized(), res.counter.Get(), descPtr, stride, outToken, shadowPtr);
+                        sr->NativeResourceIfMaterialized(), res.counter.Get(), descPtr, stride, outToken,
+                        shadowPtr, /*referencedByPendingRaw=*/true, res.knownTitleVa);
+                    metaAlreadyApplied = true;
                 }
             } else {
-                interned = InternUavMirrorToken(res.resource.Get(), res.counter.Get(), descPtr, stride, outToken, shadowPtr);
+                interned = InternUavMirrorToken(
+                    res.resource.Get(), res.counter.Get(), descPtr, stride, outToken,
+                    shadowPtr, /*referencedByPendingRaw=*/true, res.knownTitleVa);
+                metaAlreadyApplied = true;
             }
         } else if (res.isNull && descPtr) {
-            interned = InternUavMirrorToken(nullptr, nullptr, descPtr, 0u, outToken);
+            interned = InternUavMirrorToken(nullptr, nullptr, descPtr, 0u, outToken, nullptr, true, 0ull);
+            metaAlreadyApplied = true;
         }
     } else {
         const D3D12_SHADER_RESOURCE_VIEW_DESC* descPtr = res.useDefaultDesc ? nullptr : &res.srvDesc;
         const UINT stride = res.encodedStride ? res.encodedStride : ViewStride(descPtr);
         const UavShadowEntry* shadowPtr = res.uavShadow.shadowResource ? &res.uavShadow : nullptr;
         if (res.resource) {
-            if (ComPtr<ScarlettResource> sr = ScarlettResource::AcquireFromResource(res.resource.Get())) {
-                interned = !sr->IsMaterialized()
-                    ? InternLazySrvMirrorToken(sr->GetLazyHandle(), descPtr, stride, outToken)
-                    : InternSrvMirrorToken(sr->NativeResourceIfMaterialized(), descPtr, stride, outToken, shadowPtr);
+            ComPtr<ScarlettResource> sr = res.resourceIsNativeUnwrapped
+                ? ComPtr<ScarlettResource>{}
+                : ScarlettResource::AcquireFromResource(res.resource.Get());
+            if (sr) {
+                if (!sr->IsMaterialized()) {
+                    interned = InternLazySrvMirrorToken(sr->GetLazyHandle(), descPtr, stride, outToken);
+                } else {
+                    interned = InternSrvMirrorToken(
+                        sr->NativeResourceIfMaterialized(), descPtr, stride, outToken, shadowPtr,
+                        /*referencedByPendingRaw=*/true, res.umaFallbackBufTitleVa, res.knownTitleVa);
+                    metaAlreadyApplied = true;
+                }
             } else {
-                interned = InternSrvMirrorToken(res.resource.Get(), descPtr, stride, outToken, shadowPtr);
+                interned = InternSrvMirrorToken(
+                    res.resource.Get(), descPtr, stride, outToken, shadowPtr,
+                    /*referencedByPendingRaw=*/true, res.umaFallbackBufTitleVa, res.knownTitleVa);
+                metaAlreadyApplied = true;
             }
         } else if (descPtr) {
-            interned = InternSrvMirrorToken(nullptr, descPtr, 0u, outToken);
+            interned = InternSrvMirrorToken(nullptr, descPtr, 0u, outToken, nullptr, true, 0ull, 0ull);
+            metaAlreadyApplied = true;
         }
     }
-    if (interned) markPendingRawRecord(outToken);
+    if (interned && !metaAlreadyApplied) markPendingRawRecord(outToken);
     return interned;
 }
 
@@ -1624,7 +1671,13 @@ UINT ScarlettDescriptorBridge::MaterializePendingRawRangeLocked(Heap& heap, UINT
     bool hasBudgetStart = false;
     std::array<UINT, 64u> contendedSlots{};
     size_t contendedCount = 0u;
+    bool contendedOverflow = false;
     const bool useParallelSteal = (clamped > 64u);
+    const bool fullDirectRange = (index == 0u && clamped == heap.DirectVisibleCount());
+    const auto rangeDirtyZero = [&]() noexcept -> bool {
+        return heap.pendingRawDirtyCount_.load(std::memory_order_acquire) == 0ull ||
+               (fullDirectRange && heap.directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) == 0ull);
+    };
     const auto handleSlot = [&](UINT slot, bool tryClaimOnly) noexcept {
         if (!heap.IsPendingRawDirty(slot)) return;
         bool attemptedTexCreate = false;
@@ -1637,9 +1690,9 @@ UINT ScarlettDescriptorBridge::MaterializePendingRawRangeLocked(Heap& heap, UINT
             if (contendedCount < contendedSlots.size()) {
                 contendedSlots[contendedCount++] = slot;
             } else {
-                // Overflow fallback: wait directly on this slot so none are dropped.
-                (void)MaterializePendingRawSlotLocked(
-                    heap, slot, true, nullptr, nullptr, curAllowDeferredCreate, &attemptedTexCreate, 0ull, &visited);
+                // Never stall mid-Pass-1 on contendedSlots overflow; finish stealing uncontended
+                // slots first and let Pass 2 drain any slots still dirty after Pass 1.
+                contendedOverflow = true;
             }
         }
         if (visited) ++materializedCount;
@@ -1661,7 +1714,7 @@ UINT ScarlettDescriptorBridge::MaterializePendingRawRangeLocked(Heap& heap, UINT
             }
         }
     };
-    const auto processWord = [&](UINT w) noexcept {
+    const auto processWord = [&](UINT w, bool tryClaimOnly) noexcept {
         const UINT wordBase = w << 6u;
         const UINT loBit = (w == firstWord) ? (index & 63u) : 0u;
         const UINT hiBit = (w == lastWord) ? (last & 63u) : 63u;
@@ -1671,33 +1724,51 @@ UINT ScarlettDescriptorBridge::MaterializePendingRawRangeLocked(Heap& heap, UINT
         while (pending != 0ull) {
             const UINT slot = wordBase + static_cast<UINT>(std::countr_zero(pending));
             pending &= pending - 1ull;
-            handleSlot(slot, useParallelSteal);
+            handleSlot(slot, tryClaimOnly);
         }
     };
-    if (heap.pendingRawDirtyL0Bits_ != nullptr && heap.pendingRawDirtyL0WordCount_ > 0u &&
-        (lastWord - firstWord) >= 16u) {
-        const UINT firstL0 = firstWord >> 6u;
-        const UINT lastL0 = (std::min)(lastWord >> 6u, heap.pendingRawDirtyL0WordCount_ - 1u);
-        const UINT l0Span = (lastL0 - firstL0) + 1u;
-        const UINT l0Offset = (useParallelSteal && l0Span > 1u)
-            ? static_cast<UINT>(descriptor_bridge_detail::BridgeThreadStripeSeed() % l0Span)
-            : 0u;
-        for (UINT step = 0u; step < l0Span; ++step) {
-            const UINT l0 = firstL0 + ((step + l0Offset) % l0Span);
-            uint64_t l0Bits = heap.pendingRawDirtyL0Bits_[l0].load(std::memory_order_acquire);
-            while (l0Bits != 0ull) {
-                const UINT w = (l0 << 6u) + static_cast<UINT>(std::countr_zero(l0Bits));
-                l0Bits &= l0Bits - 1ull;
-                if (w >= firstWord && w <= lastWord) processWord(w);
+    const auto scanDirtyRange = [&](bool tryClaimOnly) noexcept {
+        if (heap.pendingRawDirtyL0Bits_ != nullptr && heap.pendingRawDirtyL0WordCount_ > 0u &&
+            (lastWord - firstWord) >= 16u) {
+            const UINT firstL0 = firstWord >> 6u;
+            const UINT lastL0 = (std::min)(lastWord >> 6u, heap.pendingRawDirtyL0WordCount_ - 1u);
+            const UINT l0Span = (lastL0 - firstL0) + 1u;
+            const UINT l0Offset = (useParallelSteal && l0Span > 1u)
+                ? static_cast<UINT>(descriptor_bridge_detail::BridgeThreadStripeSeed() % l0Span)
+                : 0u;
+            for (UINT step = 0u; step < l0Span; ++step) {
+                if (rangeDirtyZero()) break;
+                const UINT l0 = firstL0 + ((step + l0Offset) % l0Span);
+                uint64_t l0Bits = heap.pendingRawDirtyL0Bits_[l0].load(std::memory_order_acquire);
+                while (l0Bits != 0ull) {
+                    const UINT w = (l0 << 6u) + static_cast<UINT>(std::countr_zero(l0Bits));
+                    l0Bits &= l0Bits - 1ull;
+                    if (w >= firstWord && w <= lastWord) processWord(w, tryClaimOnly);
+                }
+            }
+        } else {
+            for (UINT w = firstWord; w <= lastWord; ++w) {
+                if (rangeDirtyZero()) break;
+                processWord(w, tryClaimOnly);
             }
         }
-    } else {
-        for (UINT w = firstWord; w <= lastWord; ++w) processWord(w);
-    }
+    };
+    scanDirtyRange(useParallelSteal);
     // Pass 2: drain any slots that were actively claimed by another worker during Pass 1
     // so every pre-existing dirty slot is guaranteed published before returning.
-    for (size_t i = 0u; i < contendedCount; ++i) {
-        handleSlot(contendedSlots[i], false);
+    // Stagger start index per thread so waiters do not convoy on contendedSlots[0].
+    if (!rangeDirtyZero()) {
+        if (contendedCount != 0u) {
+            const size_t startIdx = static_cast<size_t>(
+                descriptor_bridge_detail::BridgeThreadStripeSeed() % contendedCount);
+            for (size_t k = 0u; k < contendedCount; ++k) {
+                if (rangeDirtyZero()) break;
+                handleSlot(contendedSlots[(startIdx + k) % contendedCount], false);
+            }
+        }
+        if (contendedOverflow && !rangeDirtyZero()) {
+            scanDirtyRange(false);
+        }
     }
     if (materializedCount != 0u) {
         descriptor_bridge_detail::CountRawDescriptorWork(
@@ -1822,6 +1893,55 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
     COPY_STAT(profUdCopyRuns); COPY_STAT(profUdStripeLocks); COPY_STAT(profUdSyncCalls);
     COPY_STAT(profUdSyncDirCalls); COPY_STAT(profUdSyncCbvCalls); COPY_STAT(profUdSyncMatCalls);
     #undef COPY_STAT
+    if (PhaseProfileRuntimeEnabled()) {
+        wchar_t path[1024]{};
+        constexpr wchar_t kSuffix[] = L".ud_xray.txt";
+        constexpr DWORD kCap = static_cast<DWORD>(std::size(path) - std::size(kSuffix));
+        const DWORD len = ::GetEnvironmentVariableW(L"PC_COMPAT_TELEMETRY_FILE", path, kCap);
+        if (len > 0u && len < kCap) {
+            static const double kInvFreqMs = []() noexcept -> double {
+                LARGE_INTEGER f{};
+                ::QueryPerformanceFrequency(&f);
+                return (f.QuadPart > 0LL) ? (1000.0 / static_cast<double>(f.QuadPart)) : 0.0;
+            }();
+            const auto ms = [&](const std::atomic<UINT64>& c) noexcept -> double {
+                return static_cast<double>(c.load(std::memory_order_relaxed)) * kInvFreqMs;
+            };
+            const auto cnt = [&](const std::atomic<UINT64>& c) noexcept -> unsigned long long {
+                return static_cast<unsigned long long>(c.load(std::memory_order_relaxed));
+            };
+            const bool nInit = neutralTexInit_.load(std::memory_order_acquire);
+            char buf[512]{};
+            const int n = std::snprintf(buf, sizeof(buf),
+                "[pc_compat][ud_xray] pop(hitLk=%.2fms hitPost=%.2fms fill=%.2fms disp=%.2fms) "
+                "mat(srv=%.2fms uav=%.2fms lazy=%.2fms rawTwin=%.2fms) "
+                "pend(hist=%.2fms dec=%.2fms intern=%.2fms track=%.2fms) "
+                "ov(hits=%llu misses=%llu purge=%llu/%llu aborts=%llu) "
+                "neutral(init=%u 1d=%u 2d=%u 3d=%u) mirrorScan(pages=%llu skip=%llu)\n",
+                ms(cpuMirrorStats_.xrayPopHitLockTicks), ms(cpuMirrorStats_.xrayPopHitPostTicks),
+                ms(cpuMirrorStats_.xrayPopFillTicks), ms(cpuMirrorStats_.xrayPopDispTicks),
+                ms(cpuMirrorStats_.xrayMatSrvTicks), ms(cpuMirrorStats_.xrayMatUavTicks),
+                ms(cpuMirrorStats_.xrayMatLazyTicks), ms(cpuMirrorStats_.xrayMatRawTwinTicks),
+                ms(cpuMirrorStats_.xrayPendHistTicks), ms(cpuMirrorStats_.xrayPendDecTicks),
+                ms(cpuMirrorStats_.xrayPendInternTicks), ms(cpuMirrorStats_.xrayPendTrackTicks),
+                cnt(cpuMirrorStats_.xrayOvHits), cnt(cpuMirrorStats_.xrayOvMisses),
+                cnt(cpuMirrorStats_.xrayOvPurgeCalls), cnt(cpuMirrorStats_.xrayOvPurgeHits),
+                cnt(cpuMirrorStats_.xrayOvPurgeAborts),
+                nInit ? 1u : 0u, (nInit && neutralTex1D_) ? 1u : 0u,
+                (nInit && neutralTex2D_ && neutralTex2DArray6_) ? 1u : 0u, (nInit && neutralTex3D_) ? 1u : 0u,
+                cnt(cpuMirrorStats_.xrayMirrorPagesScanned), cnt(cpuMirrorStats_.xrayMirrorPagesHashSkipped));
+            if (n > 0) {
+                std::memcpy(path + len, kSuffix, sizeof(kSuffix));
+                HANDLE file = ::CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                            nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (file != INVALID_HANDLE_VALUE) {
+                    DWORD written = 0u;
+                    ::WriteFile(file, buf, static_cast<DWORD>(n), &written, nullptr);
+                    ::CloseHandle(file);
+                }
+            }
+        }
+    }
     return out;
 }
 

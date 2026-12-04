@@ -618,6 +618,16 @@ __declspec(noinline) void ResourceBarrierSlowPath(
                 }
             }
             self->desktop->ResourceBarrier(1u, &b);
+            if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
+                if (auto* const scratch = self->indirectClampScratch.get()) {
+                    if (b.UAV.pResource == nullptr) {
+                        scratch->NoteGlobalUavBarrierEmittedForGeneration(
+                            self->recordingGeneration, self->indirectClampBarrierEpoch);
+                    } else if (scratch->RecordingGeneration() == self->recordingGeneration) {
+                        scratch->NoteResourceUavBarrierEmitted(b.UAV.pResource);
+                    }
+                }
+            }
         }
     }
 }

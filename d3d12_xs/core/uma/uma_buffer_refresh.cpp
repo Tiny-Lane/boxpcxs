@@ -455,6 +455,21 @@ void ClassifyBufferDomainLocked(
         static_cast<void>(EnsureRadixLeavesPreAllocatedLocked(rec, radix));
         return;
     }
+    // Lock-free 2ns SectionOrNoWw fast path on unrelated XMem texture streaming bumps:
+    // if this buffer's own 4 MiB section chunks never remapped/unmapped/freed, advance
+    // cachedXmemGen and armed blocks' observedGlobalMapGen in O(1) with ZERO XMem locks!
+    if (xmemRemapped && rec.domain == SyncDomain::SectionOrNoWw &&
+        rec.hasXmemSectionEpoch && IsXMemSectionRangeUnchangedFast(rec.xmemSectionEpoch)) {
+        rec.cachedXmemGen = curXmemGen;
+        for (auto& blk : rec.roBlocks) {
+            if (blk.armed == 1u && blk.physicalId != 0ull && blk.observedGlobalMapGen < curXmemGen) {
+                blk.observedGlobalMapGen = curXmemGen;
+            }
+        }
+        outRoSummaryRevalidated = (rec.roSummaryAllCleanArmed || rec.roSubSummaryValid);
+        static_cast<void>(EnsureRadixLeavesPreAllocatedLocked(rec, radix));
+        return;
+    }
     // Fast-path SectionOrNoWw revalidation on unrelated XMem texture streaming bumps:
     // verify per-section sectionMapEpoch in batched single-lock XMem calls without
     // re-probing XMem/VirtualQuery per 64 KiB page.
@@ -470,6 +485,10 @@ void ClassifyBufferDomainLocked(
             }
             if (ok) {
                 rec.cachedXmemGen = curXmemGen;
+                if (rec.cpuBaseAddr == rec.titleBaseAddr) {
+                    rec.hasXmemSectionEpoch = QueryXMemSectionRangeEpochFast(
+                        rec.titleBaseAddr, rec.effectiveSpan, rec.xmemSectionEpoch);
+                }
                 outRoSummaryRevalidated = true;
                 static_cast<void>(EnsureRadixLeavesPreAllocatedLocked(rec, radix));
                 return;
@@ -483,6 +502,10 @@ void ClassifyBufferDomainLocked(
             }
             if (ok) {
                 rec.cachedXmemGen = curXmemGen;
+                if (rec.cpuBaseAddr == rec.titleBaseAddr) {
+                    rec.hasXmemSectionEpoch = QueryXMemSectionRangeEpochFast(
+                        rec.titleBaseAddr, rec.effectiveSpan, rec.xmemSectionEpoch);
+                }
                 outRoSummaryRevalidated = true;
                 static_cast<void>(EnsureRadixLeavesPreAllocatedLocked(rec, radix));
                 return;
@@ -581,6 +604,13 @@ void ClassifyBufferDomainLocked(
         rec.radixLeavesPreAllocated = false;
     }
     rec.cachedXmemGen = curXmemGen;
+    if (rec.domain == SyncDomain::SectionOrNoWw && rec.cpuBaseAddr == rec.titleBaseAddr) {
+        rec.hasXmemSectionEpoch = QueryXMemSectionRangeEpochFast(
+            rec.titleBaseAddr, rec.effectiveSpan, rec.xmemSectionEpoch);
+    } else {
+        rec.hasXmemSectionEpoch = false;
+        rec.xmemSectionEpoch = {};
+    }
     static_cast<void>(EnsureRadixLeavesPreAllocatedLocked(rec, radix));
 }
 
@@ -720,7 +750,8 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                        offsetBytes < rec->effectiveSpan) {
                 const bool domainEpochClean = (rec->domain == SyncDomain::StreamingPool)
                     ? (rec->cachedStreamRemapEpoch == curStreamRemapEpoch)
-                    : (rec->cachedXmemGen == curXmemGen);
+                    : (rec->cachedXmemGen == curXmemGen ||
+                       (rec->hasXmemSectionEpoch && IsXMemSectionRangeUnchangedFast(rec->xmemSectionEpoch)));
                 if (domainEpochClean) {
                     auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
                     if (rec->roSummaryAllCleanArmed && rec->roSummarySyncedEpoch > 0ull) {
@@ -1080,7 +1111,10 @@ UmaBufferRefreshResult SyncBufferRangeNow(
     size_t roLoopFirstBlk = 0u;
     size_t roLoopLastBlk = 0u;
 
-    const auto scanInitial4kPage = [&](size_t p, bool& ioReadFailed) noexcept {
+    const auto scanInitial4kPage = [&](size_t p, bool& ioReadFailed, size_t* outSkipReservePages = nullptr) noexcept {
+        if (outSkipReservePages) {
+            *outSkipReservePages = 0u;
+        }
         ++totalPagesInspected;
         const UINT64 pageOff = static_cast<UINT64>(p) << kSmallPageShift;
         const UINT64 pageLen = (std::min)(kSubPageBytes, rec->effectiveSpan - pageOff);
@@ -1090,6 +1124,34 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             return;
         }
         if (!ReadTitleUmaRange(rec->titleBaseAddr + pageOff, tls.pageReadBuf.data(), static_cast<size_t>(pageLen))) {
+            // In partially committed MEM_WRITE_WATCH arenas, uncommitted MEM_RESERVE holes
+            // are demand-zero and will be flagged automatically by GetWriteWatch once committed
+            // and written by CPU; skip the entire reserved span without failing the scan.
+            if (rec->domain == SyncDomain::XmemWriteWatch &&
+                rec->cpuBaseAddr >= 0x10000ull &&
+                pageOff <= UINT64_MAX - rec->cpuBaseAddr) {
+                const UINT64 pageCpu = rec->cpuBaseAddr + pageOff;
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (::VirtualQuery(
+                        reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(pageCpu)),
+                        &mbi, sizeof(mbi)) == sizeof(mbi) &&
+                    mbi.State == MEM_RESERVE) {
+                    g_stats.zeroPageSkips.fetch_add(1ull, std::memory_order_relaxed);
+                    if (outSkipReservePages && mbi.RegionSize > 0u) {
+                        const UINT64 regBase = static_cast<UINT64>(reinterpret_cast<uintptr_t>(mbi.BaseAddress));
+                        if (regBase <= pageCpu && mbi.RegionSize <= UINT64_MAX - regBase) {
+                            const UINT64 regEnd = regBase + static_cast<UINT64>(mbi.RegionSize);
+                            if (regEnd > pageCpu) {
+                                const UINT64 remPages = (regEnd - pageCpu) >> kSmallPageShift;
+                                if (remPages > 1ull) {
+                                    *outSkipReservePages = static_cast<size_t>(remPages - 1ull);
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
             ioReadFailed = true;
             return;
         }
@@ -1260,7 +1322,11 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     radix, rec->titleBaseAddr, rec->cpuBaseAddr, 0ull, rec->effectiveSpan);
                 bool anyReadFailed = false;
                 for (size_t p = 0u; p < totalPages4k; ++p) {
-                    scanInitial4kPage(p, anyReadFailed);
+                    size_t skipReserve = 0u;
+                    scanInitial4kPage(p, anyReadFailed, &skipReserve);
+                    if (skipReserve > 0u) {
+                        p += (std::min)(skipReserve, totalPages4k - 1u - p);
+                    }
                 }
                 if (!anyReadFailed) {
                     targetSyncedEpoch = (std::max)(initMaxEp, 1ull);
@@ -1292,6 +1358,13 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                 }
             }
 
+            // Snapshot a linearizable quiescent radix epoch BEFORE walking blocks so
+            // clean siblings can safely catch up to quiescentPreEp and restore the O(1)
+            // shared-lock fast path on the very next submit (eliminating O(N_blocks) loops
+            // whenever one block of a >4 MiB ring buffer is dirtied).
+            uint64_t quiescentPreEp = 0ull;
+            const bool haveQuiescentEp = !ctx.forceRescan && radix.TrySnapshotQuiescentEpoch(quiescentPreEp);
+
             UINT64 uploadedDirty = 0ull;
             UINT64 cleanPagesSkipped = 0ull;
             for (size_t b = firstBlk; b <= lastBlk; ++b) {
@@ -1309,15 +1382,25 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                         radix, rec->titleBaseAddr, rec->cpuBaseAddr, blkOff, blkLen);
                     bool blkReadFailed = false;
                     for (size_t p = pFirst; p <= pLast; ++p) {
-                        scanInitial4kPage(p, blkReadFailed);
+                        size_t skipReserve = 0u;
+                        scanInitial4kPage(p, blkReadFailed, &skipReserve);
+                        if (skipReserve > 0u) {
+                            p += (std::min)(skipReserve, pLast - p);
+                        }
                     }
                     if (!blkReadFailed) {
-                        try { pendingBlocksToAdvance.push_back(PendingBlockEpochCommit{b, (std::max)(initBlkEp, 1ull)}); } catch (...) {}
+                        const UINT64 targetEp = (std::max)(
+                            initBlkEp,
+                            (std::max)(haveQuiescentEp ? static_cast<UINT64>(quiescentPreEp) : 0ull, 1ull));
+                        try { pendingBlocksToAdvance.push_back(PendingBlockEpochCommit{b, targetEp}); } catch (...) {}
                     }
                 } else {
                     const UINT64 maxEp = QueryRangeRadixMax(
                         radix, rec->titleBaseAddr, rec->cpuBaseAddr, blkOff, blkLen);
                     if (maxEp <= blkEp) {
+                        if (haveQuiescentEp && quiescentPreEp > blkEp) {
+                            rec->blockSyncedEpoch[b] = quiescentPreEp;
+                        }
                         cleanPagesSkipped += static_cast<UINT64>(pLast - pFirst + 1u);
                         continue;
                     }
@@ -1358,7 +1441,10 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                         }
                     }
                     if (!blkReadFailed) {
-                        try { pendingBlocksToAdvance.push_back(PendingBlockEpochCommit{b, (std::max)(blkEp, observedBlkMax)}); } catch (...) {}
+                        const UINT64 targetEp = (std::max)(
+                            blkEp,
+                            (std::max)(observedBlkMax, haveQuiescentEp ? static_cast<UINT64>(quiescentPreEp) : 0ull));
+                        try { pendingBlocksToAdvance.push_back(PendingBlockEpochCommit{b, targetEp}); } catch (...) {}
                     }
                 }
             }
@@ -1655,7 +1741,19 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     wasAlreadyArmedBeforeBlock = true;
                     candidateRo = roBlk;
                 } else {
-                    roFaultedThisBlock = true;
+                    // Only a real CPU write VEH fault since this block was armed proves
+                    // CPU wrote to this 64 KiB page. Sibling readback DisarmRange() or
+                    // XMem remaps must NEVER spoof a CPU reclaim event over GPU-written
+                    // buffers (e.g. indirect-arg / count / hair VB buffers) sharing the page.
+                    const auto primarySt = (roBlk.primaryPage >= 0x10000ull)
+                        ? roGuard.QueryPageState(roBlk.primaryPage)
+                        : pc_compat::ScarlettReadOnlyPageGuard::PageGuardState{};
+                    const auto peerSt = (roBlk.peerPage >= 0x10000ull)
+                        ? roGuard.QueryPageState(roBlk.peerPage)
+                        : pc_compat::ScarlettReadOnlyPageGuard::PageGuardState{};
+                    roFaultedThisBlock =
+                        (primarySt.lastVehFaultEpoch > roBlk.roEpoch) ||
+                        (peerSt.lastVehFaultEpoch > roBlk.roEpoch);
                     roBlk.armed = 0u;
                     roBlk.cleanHashStreak = 0u;
                     if (roBlk.faultBackoff < 8u) {
@@ -1893,6 +1991,66 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     ((blkBufEnd - 1ull) >> kSmallPageShift) - (blkBufBegin >> kSmallPageShift) + 1ull;
                 totalPagesInspected += blkPages4k;
                 gpuSkippedPages += blkPages4k;
+                // Before arming RO-guard for the first time on <= 4 MiB GPU-written buffers
+                // (indirect args, count buffers, hair VBs, frame scratch), seed baseline CPU
+                // sub-page hashes WITHOUT uploading so a subsequent real CPU VEH write on a
+                // sibling buffer sharing the same 64 KiB page never mistakes pre-existing
+                // non-zero CPU template bytes for a CPU reclaim write.
+                if (armedBeforeRead && !wasAlreadyArmedBeforeBlock &&
+                    rec->effectiveSpan <= kWholeBufferSyncCapBytes &&
+                    EnsureSubPageHashesAllocated(*rec)) {
+                    const size_t seedFirst = static_cast<size_t>(blkBufBegin >> kSmallPageShift);
+                    const size_t seedLast = static_cast<size_t>((blkBufEnd - 1ull) >> kSmallPageShift);
+                    bool anyMissingSeed = false;
+                    for (size_t p = seedFirst; p <= seedLast; ++p) {
+                        if (!rec->HasSubPageHash(p)) {
+                            anyMissingSeed = true;
+                            break;
+                        }
+                    }
+                    if (anyMissingSeed) {
+                        const UINT64 seedStartOff = static_cast<UINT64>(seedFirst) << kSmallPageShift;
+                        const UINT64 seedEndOff = (std::min)(
+                            rec->effectiveSpan, static_cast<UINT64>(seedLast + 1u) << kSmallPageShift);
+                        pc_compat::uma_upload::UmaRangeProbeResult seedProbe{};
+                        if (seedEndOff > seedStartOff &&
+                            (seedEndOff - seedStartOff) <= kTitlePageBytes &&
+                            seedStartOff <= UINT64_MAX - rec->titleBaseAddr) {
+                            seedProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
+                                rec->titleBaseAddr + seedStartOff,
+                                static_cast<size_t>(seedEndOff - seedStartOff));
+                        }
+                        for (size_t p = seedFirst; p <= seedLast; ++p) {
+                            if (rec->HasSubPageHash(p)) {
+                                continue;
+                            }
+                            const UINT64 pageOff = static_cast<UINT64>(p) << kSmallPageShift;
+                            const UINT64 pageLen = (std::min)(kSubPageBytes, rec->effectiveSpan - pageOff);
+                            UINT64 seedHash = 0ull;
+                            bool seedNonZero = false;
+                            bool seeded = false;
+                            if (seedProbe.readable && seedProbe.cpuVa >= 0x10000ull) {
+                                seeded = HashAndProbeCpuUmaRangeGuarded(
+                                    seedProbe.cpuVa + (pageOff - seedStartOff),
+                                    static_cast<size_t>(pageLen), seedHash, seedNonZero);
+                            }
+                            if (!seeded &&
+                                ReadTitleUmaRange(
+                                    rec->titleBaseAddr + pageOff, tls.pageReadBuf.data(),
+                                    static_cast<size_t>(pageLen))) {
+                                seedHash = HashAndProbePage(
+                                    tls.pageReadBuf.data(), static_cast<size_t>(pageLen), seedNonZero);
+                                seeded = true;
+                            }
+                            if (seeded) {
+                                try {
+                                    pendingSubHashes.push_back(PendingSubHashCommit{p, seedHash});
+                                } catch (...) {
+                                }
+                            }
+                        }
+                    }
+                }
                 if (armedBeforeRead &&
                     roGuard.IsPageStillClean(candidateRo.primaryPage, candidateRo.pfnSlot, candidateRo.roEpoch) &&
                     (candidateRo.peerPage == 0ull ||
@@ -1925,10 +2083,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             bool blockHadHashChange = false;
             bool blockReadFailed = false;
             size_t blockPagesHashed = 0u;
-            const bool isRealVehRoFault =
-                roFaultedThisBlock &&
-                (roBlk.primaryPage >= 0x10000ull) &&
-                roGuard.QueryPageState(roBlk.primaryPage).faultCooldownActive;
+            const bool isRealVehRoFault = roFaultedThisBlock;
             // Single 64 KiB block probe instead of up to 16 per-4 KiB XMem/VirtualQuery
             // probes, paired with zero-copy direct streaming CRC32C on already-hashed
             // pages (copying into tls.pageReadBuf ONLY when a page's hash actually changed).
@@ -1955,18 +2110,48 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                 const bool pageHasCpuReclaimEvent = roFaultedThisBlock || pageRadixDirty;
                 // Without a verified CPU reclaim event on THIS page (VEH RO fault on this
                 // block or per-4K DirectStorage radix mark), a fully GPU-written 4 KiB page
-                // must NEVER be hashed or overwritten with stale CPU bytes.
+                // must NEVER be overwritten with stale CPU bytes. When first arming RO-guard
+                // on <= 4 MiB buffers, record its baseline CPU hash once without uploading.
                 if (gpuCov == PageGpuCoverage::Full && !pageHasCpuReclaimEvent && !ctx.forceRescan) {
+                    if (armedBeforeRead && !wasAlreadyArmedBeforeBlock &&
+                        rec->effectiveSpan <= kWholeBufferSyncCapBytes && !rec->HasSubPageHash(p)) {
+                        UINT64 seedHash = 0ull;
+                        bool seedNonZero = false;
+                        bool seeded = false;
+                        if (blockProbe.readable && blockProbe.cpuVa >= 0x10000ull) {
+                            seeded = HashAndProbeCpuUmaRangeGuarded(
+                                blockProbe.cpuVa + (pageOff - scanSpanStartOff),
+                                static_cast<size_t>(pageLen), seedHash, seedNonZero);
+                        }
+                        if (!seeded &&
+                            ReadTitleUmaRange(
+                                rec->titleBaseAddr + pageOff, tls.pageReadBuf.data(),
+                                static_cast<size_t>(pageLen))) {
+                            seedHash = HashAndProbePage(
+                                tls.pageReadBuf.data(), static_cast<size_t>(pageLen), seedNonZero);
+                            seeded = true;
+                        }
+                        if (seeded) {
+                            try {
+                                pendingSubHashes.push_back(PendingSubHashCommit{p, seedHash});
+                            } catch (...) {
+                            }
+                        }
+                    }
                     ++gpuSkippedPages;
                     continue;
                 }
                 const bool hadHash = rec->HasSubPageHash(p);
+                const bool overlapsGpu = (gpuCov != PageGpuCoverage::None);
+                // Explicit per-4K DirectStorage / readback write over a GPU-written page
+                // must upload even if CPU RAM happens to match an older baseline hash.
+                const bool explicitDirectStorageOverGpu = overlapsGpu && pageRadixDirty && !isRealVehRoFault;
                 bool hasNonZero = false;
                 UINT64 h = 0ull;
                 bool readAndHashed = false;
                 if (blockProbe.readable && blockProbe.cpuVa >= 0x10000ull) {
                     const UINT64 pageCpuVa = blockProbe.cpuVa + (pageOff - scanSpanStartOff);
-                    if (hadHash && !ctx.forceRescan) {
+                    if (hadHash && !ctx.forceRescan && !explicitDirectStorageOverGpu) {
                         if (HashAndProbeCpuUmaRangeGuarded(
                                 pageCpuVa, static_cast<size_t>(pageLen), h, hasNonZero)) {
                             if (rec->subPageHashes[p] == h) {
@@ -2036,7 +2221,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     g_stats.hashHotSubPages.fetch_add(1ull, std::memory_order_relaxed);
                     g_stats.hashFullNonStreamPages.fetch_add(1ull, std::memory_order_relaxed);
                 }
-                if (hadHash && rec->subPageHashes[p] == h && !ctx.forceRescan) {
+                if (hadHash && rec->subPageHashes[p] == h && !ctx.forceRescan && !explicitDirectStorageOverGpu) {
                     g_stats.hashSkips.fetch_add(1ull, std::memory_order_relaxed);
                     continue;
                 }
@@ -2045,11 +2230,10 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     pendingSubHashes.push_back(PendingSubHashCommit{p, h});
                 } catch (...) {
                 }
-                const bool overlapsGpu = (gpuCov != PageGpuCoverage::None);
                 // Allow CPU zero-writes to overwrite a GPU-written virgin page ONLY on an
                 // explicit per-4K DirectStorage radix dirty mark (not a coarse 64 KiB VEH fault,
                 // which stamps all 16 4-KiB subpages of the faulted 64 KiB block).
-                const bool allowVirginZeroReclaim = overlapsGpu && pageRadixDirty && !isRealVehRoFault;
+                const bool allowVirginZeroReclaim = explicitDirectStorageOverGpu;
                 if (!hadHash && !hasNonZero && !rec->IsPageUploaded(p) && !allowVirginZeroReclaim) {
                     g_stats.zeroPageSkips.fetch_add(1ull, std::memory_order_relaxed);
                     continue;
@@ -2189,6 +2373,18 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     const auto& blk = rec->roBlocks[b];
                     if (rec->blockSyncedEpoch[b] == 0ull || (blk.armed != 1u && blk.armed != 2u)) {
                         return out;
+                    }
+                }
+                const bool summarySectionUnchanged =
+                    !isStreamDom &&
+                    rec->hasXmemSectionEpoch &&
+                    IsXMemSectionRangeUnchangedFast(rec->xmemSectionEpoch);
+                if (summarySectionUnchanged) {
+                    for (size_t b = sFirst; b <= sLast; ++b) {
+                        auto& blk = rec->roBlocks[b];
+                        if (blk.armed == 1u && blk.physicalId != 0ull && blk.observedGlobalMapGen < curXmemGen) {
+                            blk.observedGlobalMapGen = curXmemGen;
+                        }
                     }
                 }
                 if (!RevalidateRoBlocksBatch(

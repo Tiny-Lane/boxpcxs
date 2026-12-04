@@ -495,9 +495,16 @@ void ScarlettIndirectClampPass::ListScratch::ResetRecordingCursors(
     batchJobTableCursorBytes_ = 0u;
     retainedBatchJobTable_ = nullptr;
     pendingMergedExec_ = {};
-    hasGlobalUavSync_ = false;
+    if (recordingGeneration != 0ull && pendingGlobalUavGen_ == recordingGeneration) {
+        hasGlobalUavSync_ = true;
+        syncedBarrierEpoch_ = pendingGlobalUavEpoch_;
+    } else {
+        hasGlobalUavSync_ = false;
+        syncedBarrierEpoch_ = 0ull;
+    }
+    pendingGlobalUavGen_ = 0ull;
+    pendingGlobalUavEpoch_ = 0ull;
     dirtyUavSyncOverflow_ = false;
-    syncedBarrierEpoch_ = 0ull;
     dirtyUavSyncCount_ = 0u;
     recordingGeneration_ = recordingGeneration;
 }

@@ -499,6 +499,9 @@ HRESULT ScarlettDescriptorBridge::EnsureClearViewMaterialized(D3D12_DESCRIPTOR_H
             device_->CreateDepthStencilView(native, effDsvDesc, slot.heap->CpuAt(slot.index));
         }
         entry = std::move(materializedMeta);
+        if (entry.resource) {
+            slot.heap->clearViewCount_.store(1u, std::memory_order_release);
+        }
         if (!Publish(slot)) {
             if (stage) *stage = "mirror-publish-failed";
             return E_ACCESSDENIED;
@@ -880,20 +883,23 @@ void ScarlettDescriptorBridge::TrackDeferredVaSlot(UINT64 titleVa, uint64_t heap
         tokenSig = 0ull;
     }
     const DeferredVaSlotRef ref{heapId, slot, pendingSeq, tokenSig};
+    auto& shard = deferredVaShards_[DeferredVaShardIndex(titleVa)];
     {
-        std::shared_lock readLock(deferredVaIndexMutex_);
-        const auto it = deferredVaSlotIndex_.find(titleVa);
-        if (it != deferredVaSlotIndex_.end() && it->second.find(ref) != it->second.end()) {
+        std::shared_lock readLock(shard.lock);
+        const auto it = shard.index.find(titleVa);
+        if (it != shard.index.end() && it->second.find(ref) != it->second.end()) {
             return;
         }
     }
     try {
-        std::unique_lock lock(deferredVaIndexMutex_);
+        std::unique_lock lock(shard.lock);
         // Multiple bindless heaps can reference the same texture. Deduplicate without
         // dropping live references or scanning every existing slot for this address.
-        deferredVaSlotIndex_[titleVa].insert(ref);
-        deferredVaSlotCount_.store(
-            static_cast<uint64_t>(deferredVaSlotIndex_.size()), std::memory_order_release);
+        const auto [it, insertedKey] = shard.index.try_emplace(titleVa);
+        it->second.insert(ref);
+        if (insertedKey) {
+            deferredVaSlotCount_.fetch_add(1ull, std::memory_order_release);
+        }
     } catch (const std::bad_alloc&) {
     }
 }
@@ -1214,19 +1220,51 @@ try
     if (titleVa == 0ull || deferredVaSlotCount_.load(std::memory_order_acquire) == 0ull) {
         return 0u;
     }
-    // Detach only the affected VA nodes. Once the temporary map is constructed,
-    // node handles move without allocating or copying the reference vectors.
-    decltype(deferredVaSlotIndex_) refs;
+    // Detach only the affected VA nodes across overlapping 64-KiB page shards.
+    std::map<UINT64, std::unordered_set<DeferredVaSlotRef, DeferredVaSlotRefHash>> refs;
     {
-        std::unique_lock lock(deferredVaIndexMutex_);
-        auto it = deferredVaSlotIndex_.lower_bound(titleVa);
-        while (it != deferredVaSlotIndex_.end() &&
-               (titleSizeBytes == 0ull ? it->first == titleVa :
-                   it->first - titleVa < titleSizeBytes)) {
-            refs.insert(deferredVaSlotIndex_.extract(it++));
+        size_t firstShard = 0u;
+        size_t shardCount = kDeferredVaShardCount;
+        if (titleSizeBytes == 0ull) {
+            firstShard = DeferredVaShardIndex(titleVa);
+            shardCount = 1u;
+        } else {
+            const UINT64 firstPage = titleVa >> kDeferredVaPageShift;
+            const UINT64 endVa = (titleVa <= UINT64_MAX - titleSizeBytes)
+                ? (titleVa + titleSizeBytes - 1ull) : UINT64_MAX;
+            const UINT64 lastPage = endVa >> kDeferredVaPageShift;
+            if (lastPage >= firstPage && (lastPage - firstPage) < (kDeferredVaShardCount - 1u)) {
+                firstShard = static_cast<size_t>(firstPage & (kDeferredVaShardCount - 1u));
+                shardCount = static_cast<size_t>((lastPage - firstPage) + 1ull);
+            }
         }
-        deferredVaSlotCount_.store(
-            static_cast<uint64_t>(deferredVaSlotIndex_.size()), std::memory_order_release);
+        uint64_t removedKeys = 0ull;
+        for (size_t step = 0u; step < shardCount; ++step) {
+            auto& shard = deferredVaShards_[(firstShard + step) & (kDeferredVaShardCount - 1u)];
+            {
+                std::shared_lock readLock(shard.lock);
+                auto it = shard.index.lower_bound(titleVa);
+                if (it == shard.index.end() ||
+                    !(titleSizeBytes == 0ull ? it->first == titleVa :
+                        it->first - titleVa < titleSizeBytes)) {
+                    continue;
+                }
+            }
+            std::unique_lock lock(shard.lock);
+            auto it = shard.index.lower_bound(titleVa);
+            while (it != shard.index.end() &&
+                   (titleSizeBytes == 0ull ? it->first == titleVa :
+                       it->first - titleVa < titleSizeBytes)) {
+                refs.insert(shard.index.extract(it++));
+                ++removedKeys;
+            }
+        }
+        if (removedKeys != 0ull) {
+            uint64_t cur = deferredVaSlotCount_.load(std::memory_order_acquire);
+            while (!deferredVaSlotCount_.compare_exchange_weak(
+                cur, (cur > removedKeys) ? (cur - removedKeys) : 0ull,
+                std::memory_order_acq_rel, std::memory_order_acquire)) {}
+        }
     }
     if (refs.empty()) {
         return 0u;
@@ -1304,12 +1342,17 @@ try
     // (e.g. mip 4 -> mip 2 -> mip 0) rebind cleanly without stranding bindless slots.
     if (!retrackRefs.empty()) {
         try {
-            std::unique_lock lock(deferredVaIndexMutex_);
+            uint64_t addedKeys = 0ull;
             for (const auto& [va, ref] : retrackRefs) {
-                deferredVaSlotIndex_[va].insert(ref);
+                auto& shard = deferredVaShards_[DeferredVaShardIndex(va)];
+                std::unique_lock lock(shard.lock);
+                const auto [it, insertedKey] = shard.index.try_emplace(va);
+                it->second.insert(ref);
+                if (insertedKey) ++addedKeys;
             }
-            deferredVaSlotCount_.store(
-                static_cast<uint64_t>(deferredVaSlotIndex_.size()), std::memory_order_release);
+            if (addedKeys != 0ull) {
+                deferredVaSlotCount_.fetch_add(addedKeys, std::memory_order_release);
+            }
         } catch (const std::bad_alloc&) {
         }
     }

@@ -609,17 +609,31 @@ struct ScarlettGbufferCapture final {
     {
         const UINT targetF = Target3dFrame();
         if (targetF == 0u || !OutputDir() || cur3dFrame != targetF ||
-            draws < 20u || rtCount < 3u || !rt0 || !dsv || !dev || !cmd) {
+            draws < 8u || rtCount < 3u || !rt0 || !dsv || !dev || !cmd) {
             return {};
         }
         static std::atomic<UINT> s_hitsForTargetFrame{0u};
+        static std::atomic<UINT> s_maxRtCountSeen{0u};
+        static std::atomic<UINT> s_snapsRecorded{0u};
         const UINT hit = s_hitsForTargetFrame.fetch_add(1u, std::memory_order_relaxed) + 1u;
-        UINT snapIdx = UINT_MAX;
-        if (hit == 1u) snapIdx = 0u;
-        else if (hit == 5u) snapIdx = 1u;
-        else if (hit == 12u) snapIdx = 2u;
-        else if (hit == 25u) snapIdx = 3u;
-        else return {};
+        bool rtCountIncreased = false;
+        UINT prevMaxRt = s_maxRtCountSeen.load(std::memory_order_relaxed);
+        while (rtCount > prevMaxRt) {
+            if (s_maxRtCountSeen.compare_exchange_weak(
+                    prevMaxRt, rtCount, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                rtCountIncreased = true;
+                break;
+            }
+        }
+        const bool scheduledHit =
+            (hit == 1u || hit == 4u || hit == 8u || hit == 14u || hit == 22u || hit == 32u);
+        if (!scheduledHit && !rtCountIncreased) {
+            return {};
+        }
+        const UINT snapIdx = s_snapsRecorded.fetch_add(1u, std::memory_order_relaxed);
+        if (snapIdx >= 6u) {
+            return {};
+        }
 
         auto* lease = new (std::nothrow) Lease();
         if (!lease) return {};

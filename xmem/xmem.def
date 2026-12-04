@@ -24,6 +24,8 @@ EXPORTS
     XMemCompatOpenStaticGraphicsView
     XMemCompatQueryMappedIdentity
     XMemCompatQueryMappedIdentityRange
+    XMemCompatQuerySectionRangeEpoch
+    XMemCompatIsSectionRangeUnchanged
     XMemCompatWriteMappedChecked
     XMemCompatWriteMappedCheckedRuns
     XMemCompatCommitMappedRange

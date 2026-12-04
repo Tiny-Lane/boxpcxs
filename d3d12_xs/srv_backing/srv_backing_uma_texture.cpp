@@ -343,9 +343,10 @@ struct UmaTextureLifecycleHelper {
     {
         ClampedUpgradeOutcome out{};
         if (!self.device_ || !req.oldResource || req.newBaseMip >= req.cohEntry.allocatedBaseMip) return out;
-        // Never replace visible coarse mips with newly-mapped all-zero fine pages.
-        if (req.cohEntry.uploaded &&
-            !HasNonZeroBytesInMipRange(req.fullLayout, req.newResolvedVa, req.newBaseMip, req.cohEntry.allocatedBaseMip)) {
+        // Never replace visible coarse mips (or neutral-gray streaming tails) with
+        // newly-mapped all-zero fine pages before async I/O populates real pixels.
+        const UINT zeroCheckEndMip = req.cohEntry.uploaded ? req.cohEntry.allocatedBaseMip : req.effectiveMips;
+        if (!HasNonZeroBytesInMipRange(req.fullLayout, req.newResolvedVa, req.newBaseMip, zeroCheckEndMip)) {
             out.skippedZeroFineMips = true;
             return out;
         }
@@ -390,7 +391,8 @@ struct UmaTextureLifecycleHelper {
                         *req.oldResource, req.newBaseMip, uploadEndMip,
                         req.newResolvedVa, !req.cohEntry.uploaded);
                 }
-                if (SUCCEEDED(upHr)) {
+                const bool lodReadyToCommit = !needsUpload || (upHr == S_OK);
+                if (SUCCEEDED(upHr) && lodReadyToCommit) {
                     UmaReservedTilePool::Instance().CommitUpgradedLod(req.oldResource, prevLodBase, req.newBaseMip);
                     std::shared_ptr<ScarlettVramBudget> upBudget;
                     const auto key = ToUmaTextureKey(req.lookupKey);
@@ -428,6 +430,26 @@ struct UmaTextureLifecycleHelper {
                     out.inPlaceUpgraded = true;
                     out.uploadedOk = (upHr == S_OK || !needsUpload);
                     out.upgradedTex = req.oldResource;
+                } else if (SUCCEEDED(upHr)) {
+                    // Upload returned S_FALSE (all-zero pages): preserve current ResourceMinLODClamp
+                    // so GPU never samples unuploaded zero tiles; keep VRAM accounting consistent.
+                    if (addedVramBytes > 0ull) {
+                        std::shared_ptr<ScarlettVramBudget> upBudget;
+                        const auto key = ToUmaTextureKey(req.lookupKey);
+                        {
+                            std::lock_guard<std::mutex> lock(self.mutex_);
+                            upBudget = self.vramBudget_;
+                            if (const auto it = self.umaTextures_.find(key);
+                                it != self.umaTextures_.end() && it->second.resource.Get() == req.oldResource) {
+                                it->second.bytes += addedVramBytes;
+                                self.umaTextureBytes_ += addedVramBytes;
+                                if (it->second.pinned) self.pinnedUmaTextureBytes_ += addedVramBytes;
+                                self.liveUmaTextureBytes_.store(self.umaTextureBytes_, std::memory_order_release);
+                            }
+                        }
+                        if (upBudget) upBudget->RecordSrvTextureAlloc(addedVramBytes);
+                    }
+                    out.skippedZeroFineMips = true;
                 }
             }
             return out;
@@ -940,6 +962,16 @@ struct UmaTextureLifecycleHelper {
                         *reservedTex.Get(), uploadStartMip, req.effectiveMips, readableAddr, true);
                     if (SUCCEEDED(uploadHr)) { uploadedMinMip = uploadStartMip; uploadedAny = (uploadHr == S_OK); }
                 }
+                if (SUCCEEDED(uploadHr) && !uploadedAny && (isReservedStreaming || isStreamingCandidate) &&
+                    mappedBaseMip < req.effectiveMips) {
+                    // Seed uncommitted/unwritten streaming tail tiles with neutral mid-gray so
+                    // YCbCr/albedo shaders never decode (0,0,0) as bright green before IO completes.
+                    const DXGI_FORMAT semFmt = TranslateScarlettSrvFormat(req.resolvedScarlettDesc.Format);
+                    (void)UploadNeutralGrayTextureMips(
+                        &self, self.device_.Get(), reservedTex.Get(), nativeDesc,
+                        mappedBaseMip, req.effectiveMips - mappedBaseMip,
+                        /*waitReservedTilePool=*/true, semFmt);
+                }
                 if (FAILED(uploadHr)) {
                     UmaReservedTilePool::Instance().ReleaseTexture(reservedTex.Get());
                     if (req.outFailureStage) *req.outFailureStage = "upload_failed";
@@ -1056,6 +1088,13 @@ struct UmaTextureLifecycleHelper {
             }
             if (req.outFailureStage) *req.outFailureStage = "upload_failed";
             return uploadHr;
+        }
+        if (!uploadedAny &&
+            (isReservedStreaming || (isStreamingCandidate && (allocatedBaseMip > 0u || deferMipClampedUpload)))) {
+            const DXGI_FORMAT semFmt = TranslateScarlettSrvFormat(req.resolvedScarlettDesc.Format);
+            (void)UploadNeutralGrayTextureMips(
+                &self, self.device_.Get(), created.Get(), allocNativeDesc,
+                0u, allocNativeDesc.MipLevels, /*waitReservedTilePool=*/false, semFmt);
         }
 
         self.InsertOrReuseUmaTexture(req.key, std::move(created), vramBytes, req.isPinned,
@@ -1318,6 +1357,7 @@ void ScarlettSrvBackingResolver::Clear() noexcept
     oldFallback.Reset();
     oldTagBuf.Reset();
     oldPlaceholders.clear();
+    srv_backing::ReleaseNeutralGrayUploaderForOwner(this);
     srv_backing::UmaTextureLifecycleHelper::CompleteFreedResourcesAccounting(
         device_.Get(), budget, releaseTexBytes + releaseDeadTexBytes, releaseBufBytes, true);
 }

@@ -175,7 +175,8 @@ private:
     };
     CleanProbeStatus ProbeXmemRangeCleanReadOnly(uintptr_t start, uintptr_t end) noexcept;
     bool SampleMultiStripeXmem(uintptr_t start, uintptr_t end,
-                               uint64_t& ioSyscalls, bool* outHadDirty = nullptr);
+                               uint64_t& ioSyscalls, bool* outHadDirty = nullptr,
+                               bool skipInitialReadOnlyProbe = false);
     void AppendDirtyRanges(uintptr_t start, uintptr_t end, uintptr_t requestedStart,
                            uintptr_t requestedEnd, uint64_t lastEpoch,
                            std::vector<DirtyRange>& ranges);
@@ -216,9 +217,9 @@ public:
     static_assert((kFaultLogSize & (kFaultLogSize - 1u)) == 0u);
     static constexpr uint32_t kUnknownPfnSlot = 0x1FFFFFu;
     static constexpr uint32_t kMaxFaultsBeforeBackoff = 4u;
-    static constexpr uint64_t kFaultWindowMs = 500ull;
+    static constexpr uint64_t kFaultWindowMs = 4000ull;
     static constexpr uint64_t kReArmCooldownMs = 100ull;
-    static constexpr uint64_t kBackedOffReArmCooldownMs = 1000ull;
+    static constexpr uint64_t kBackedOffReArmCooldownMs = 5000ull;
 
     struct FaultPageRange {
         uint64_t firstPage64k = 0ull;
@@ -236,6 +237,7 @@ public:
         uint32_t faultCount = 0u;
         uint32_t pfnSlot = kUnknownPfnSlot;
         uint64_t epoch = 0ull;
+        uint64_t lastVehFaultEpoch = 0ull;
     };
 
     struct XmemMappedPageGuardProof {
@@ -495,7 +497,7 @@ private:
         std::atomic<uint64_t> xmemProofEpoch{0ull};
         std::atomic<uint64_t> xmemProofDigest{0ull};
         std::atomic<uint64_t> xmemVerifiedGen{0ull};
-        uint64_t pad_ = 0ull;
+        std::atomic<uint64_t> lastVehFaultEpoch{0ull};
     };
     static_assert(sizeof(Slot) == 64u);
     static constexpr size_t kTableBytes = kTotalSlots * sizeof(Slot);

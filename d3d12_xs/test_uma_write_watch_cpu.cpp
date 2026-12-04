@@ -983,22 +983,34 @@ int main()
                     (void)sharedJournal.DrainXmemRangesToRadix(vadSpans, &vadQueried, &vadDirty, &vadOk);
                     CHECK(vadOk && vadQueried == 1ull && vadDirty == 0ull);
 
-                    // Write inside the unqueried >2 MiB gap (+1 MiB): Probe(span0..2) sees
-                    // HasDirty (1), sampleRange(span0) is clean (2), and Probe(span1..2) proves
-                    // both remaining spans clean in 1 syscall (3) without resetting the gap!
+                    // Phase 12A: Write inside the unqueried >2 MiB gap (+1 MiB):
+                    // Probe(span0..2) sees HasDirty (1), then drains [grpStart, grpEnd) in
+                    // ONE multi-stripe reset pass (2) stamping the gap page into BOTH
+                    // UmaPageEpochRadix AND journal stripe history (zero lost dirty writes),
+                    // so the subsequent submit returns AllClean in 1 read-only syscall!
                     constexpr SIZE_T kGapOff = 1024u * 1024u;
+                    const uint64_t radixBeforeGap =
+                        pc_compat::UmaPageEpochRadix::SharedInstance().CurrentEpoch();
+                    const uint64_t journalBeforeGap = sharedJournal.CurrentEpoch();
                     vadBoundBuf[kGapOff + 16u] = 0x5Au;
                     vadQueried = 0ull;
                     vadDirty = 0ull;
                     vadOk = false;
                     (void)sharedJournal.DrainXmemRangesToRadix(vadSpans, &vadQueried, &vadDirty, &vadOk);
-                    CHECK(vadOk && vadQueried == 3ull && vadDirty == 0ull);
-                    void* gapPage = nullptr;
-                    ULONG_PTR gapCount = 1u;
-                    DWORD gapGran = 4096u;
-                    CHECK(GetWriteWatch(0u, vadBoundBuf + kGapOff, kSpanSz, &gapPage, &gapCount, &gapGran) == 0u &&
-                          gapCount == 1u && gapPage == vadBoundBuf + kGapOff);
-                    CHECK(ResetWriteWatch(vadBoundBuf + kGapOff, kSpanSz) == 0u);
+                    CHECK(vadOk && vadQueried == 2ull && vadDirty >= 1ull);
+                    CHECK(pc_compat::UmaPageEpochRadix::SharedInstance().RangeMaxEpoch(
+                        static_cast<uint64_t>(vadBoundVa + kGapOff), 4096ull) > radixBeforeGap);
+                    std::vector<Range> gapJournalDirty;
+                    uint64_t gapObs = 0ull;
+                    CHECK(sharedJournal.QueryDirtySubPages(
+                        vadBoundBuf + kGapOff, kSpanSz, journalBeforeGap, gapJournalDirty, gapObs));
+                    CHECK(!gapJournalDirty.empty() && gapJournalDirty[0].offsetBytes == 0u);
+                    // Subsequent clean drain completes in 1 read-only syscall (no O(N^2) re-probe!).
+                    vadQueried = 0ull;
+                    vadDirty = 0ull;
+                    vadOk = false;
+                    (void)sharedJournal.DrainXmemRangesToRadix(vadSpans, &vadQueried, &vadDirty, &vadOk);
+                    CHECK(vadOk && vadQueried == 1ull && vadDirty == 0ull);
 
                     // Write inside queried span 1 (+2.5 MiB + 4 KiB): must be detected and stamped!
                     vadBoundBuf[kStrideSz + 4096u] = 0xA5u;
@@ -1174,7 +1186,49 @@ int main()
         for (auto& th : rReaders) th.join();
         CHECK(!radixError.load(std::memory_order_acquire));
         CHECK(stressRadix.EstimatedMemoryBytes() > 0u);
-        std::puts("PASS: Phase 7A UmaPageEpochRadix 47-bit VA, wait-free VEH StampRangeNoAlloc, and 8-thread stress");
+        // Phase 12A: ScopedStamp + TrySnapshotQuiescentEpoch linearizability check.
+        {
+            uint64_t qEp = 0ull;
+            CHECK(radix.TrySnapshotQuiescentEpoch(qEp) && qEp == radix.CurrentEpoch());
+            {
+                pc_compat::UmaPageEpochRadix::ScopedStamp activeStamp(radix);
+                uint64_t blockedEp = 0ull;
+                CHECK(!radix.TrySnapshotQuiescentEpoch(blockedEp));
+                radix.StampPage(kLowVa, activeStamp.Epoch());
+            }
+            uint64_t qEpAfter = 0ull;
+            CHECK(radix.TrySnapshotQuiescentEpoch(qEpAfter) && qEpAfter > qEp);
+        }
+        // Phase 12A: RO-guard DisarmRange(applyCooldown=true) escalates to backedOff on
+        // 2nd hit and NEVER bumps lastVehFaultEpoch (only real CPU VEH write bumps it).
+        if (pc_compat::ScarlettReadOnlyPageGuard::IsEnabled()) {
+            auto& roGuard12a = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
+            void* roMem = VirtualAlloc(nullptr, 2u * 65536u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            CHECK(roMem != nullptr);
+            const uint64_t pg0 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(roMem));
+            const uint64_t pg1 = pg0 + 65536ull;
+            uint64_t ep0Arm = 0ull;
+            CHECK(roGuard12a.TryArmPage(pg0, 0ull, pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot, ep0Arm));
+            roGuard12a.DisarmRange(pg0, 65536ull, /*applyCooldown=*/true);
+            const auto stAfter1 = roGuard12a.QueryPageState(pg0);
+            CHECK(!stAfter1.armed && stAfter1.faultCooldownActive && !stAfter1.backedOff &&
+                  stAfter1.lastVehFaultEpoch <= ep0Arm);
+            Sleep(static_cast<DWORD>(pc_compat::ScarlettReadOnlyPageGuard::kReArmCooldownMs + 30ull));
+            uint64_t ep0Arm2 = 0ull;
+            CHECK(roGuard12a.TryArmPage(pg0, 0ull, pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot, ep0Arm2));
+            roGuard12a.DisarmRange(pg0, 65536ull, /*applyCooldown=*/true);
+            const auto stAfter2 = roGuard12a.QueryPageState(pg0);
+            CHECK(!stAfter2.armed && stAfter2.backedOff && stAfter2.lastVehFaultEpoch <= ep0Arm2);
+
+            uint64_t ep1Arm = 0ull;
+            CHECK(roGuard12a.TryArmPage(pg1, 0ull, pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot, ep1Arm));
+            *static_cast<volatile uint32_t*>(reinterpret_cast<void*>(static_cast<uintptr_t>(pg1))) = 0x12345678u;
+            const auto stVeh = roGuard12a.QueryPageState(pg1);
+            CHECK(!stVeh.armed && stVeh.lastVehFaultEpoch > ep1Arm);
+            roGuard12a.DisarmRange(pg0, 2u * 65536ull);
+            CHECK(VirtualFree(roMem, 0, MEM_RELEASE));
+        }
+        std::puts("PASS: Phase 7A/12A UmaPageEpochRadix 47-bit VA, quiescent epochs, RO lastVehFaultEpoch & 2nd-disarm backoff");
     }
     return 0;
 }

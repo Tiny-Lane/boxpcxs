@@ -305,9 +305,34 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
                 }
                 return false;
             }
-            while (claim.exchange(NativeCommitClaim::Contended(), std::memory_order_acquire) !=
-                   NativeCommitClaim::Unlocked()) {
-                claim.wait(NativeCommitClaim::Contended(), std::memory_order_relaxed);
+            // Spin briefly before entering kernel WaitOnAddress/WakeByAddressAll so ~2 us
+            // descriptor decodes do not trigger OS wait storms across 12 recording threads.
+            bool claimed = false;
+            for (UINT spin = 0u; spin < 32u; ++spin) {
+                if (!heap.IsPendingRawDirty(slotIndex)) {
+                    return false;
+                }
+                if (claim.load(std::memory_order_relaxed) == NativeCommitClaim::Unlocked()) {
+                    idle = NativeCommitClaim::Unlocked();
+                    if (claim.compare_exchange_weak(idle, NativeCommitClaim::Locked(), std::memory_order_acquire)) {
+                        claimed = true;
+                        break;
+                    }
+                }
+                ::YieldProcessor();
+            }
+            if (!claimed) {
+                while (heap.IsPendingRawDirty(slotIndex)) {
+                    if (claim.exchange(NativeCommitClaim::Contended(), std::memory_order_acquire) ==
+                        NativeCommitClaim::Unlocked()) {
+                        claimed = true;
+                        break;
+                    }
+                    claim.wait(NativeCommitClaim::Contended(), std::memory_order_relaxed);
+                }
+                if (!claimed) {
+                    return false;
+                }
             }
         }
         claimGuard.state = &entry->nativeCommitClaim;
@@ -321,6 +346,8 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
     uint64_t snapSeq = 0ull;
     uint8_t state = Heap::kPendingStatePending;
     CpuMirrorToken cachedTok{};
+    PendingRawWriteRequest req{};
+    bool hasSnapReq = false;
     {
         std::shared_lock stripeLock(heap.PendingRawStripe(slotIndex).lock);
         if ((expectedSourceSeq != 0ull && entry->seq != expectedSourceSeq) ||
@@ -334,6 +361,17 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
         if (entry->HasCurrentMaterializedState(topologyEpoch, invalidationEpoch)) {
             state = entry->state;
             cachedTok = entry->cachedMirrorToken;
+        } else {
+            // Fuse raw payload copy into the initial shared lock on pending misses
+            // to eliminate a second stripe shared_lock before decode.
+            std::memcpy(req.resBytes, entry->resBytes, entry->resLen);
+            std::memcpy(req.viewBytes, entry->viewBytes, entry->viewLen);
+            req.resLen = entry->resLen;
+            req.viewLen = entry->viewLen;
+            req.isUav = entry->isUav != 0u;
+            req.destination = static_cast<SIZE_T>(
+                heap.mirrorXboxCpu_ ? heap.cpuRanges_[0].At(slotIndex) : heap.cpuRanges_[1].At(slotIndex));
+            hasSnapReq = true;
         }
     }
 
@@ -460,8 +498,7 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
             }
         }
     }
-    PendingRawWriteRequest req{};
-    {
+    if (!hasSnapReq) {
         std::shared_lock stripeLock(heap.PendingRawStripe(slotIndex).lock);
         if (entry->seq != snapSeq ||
             (commitNativeSlot && !heap.IsPendingRawDirty(slotIndex))) {
@@ -493,15 +530,21 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
     PendingRawMaterializeResult matRes{};
     descriptor_bridge_detail::CountRawDescriptorWork(
         descriptor_bridge_detail::RawDescriptorWork::MatDecode);
+    const bool xrayOn = PhaseProfileRuntimeEnabled();
+    LARGE_INTEGER tXr0{}, tXr1{}, tXr2{}, tXr3{}, tXr4{};
+    if (xrayOn) ::QueryPerformanceCounter(&tXr0);
     // Register the raw descriptor's VA region BEFORE invoking the decode callback so
     // any racing registry mutation at this VA bumps vaInvalidationEpoch_.
     const UINT64 trackedReqVa = TrackConcretePendingRawVa(req, decodeInvalidationEpoch);
+    if (xrayOn) ::QueryPerformanceCounter(&tXr1);
     // The callback decodes a snapshot. All writes happen in the guarded commit below.
     (void)fn(ctx, req, false, matRes);
+    if (xrayOn) ::QueryPerformanceCounter(&tXr2);
     CpuMirrorToken realTok{};
     if (matRes.ok && mirror) {
         (void)InternTokenFromPendingResult(matRes, realTok);
     }
+    if (xrayOn) ::QueryPerformanceCounter(&tXr3);
     // Register before publishing so a subsequent VA notification can find both
     // the local slot and its history, even if the slot has been overwritten.
     if (matRes.ok && matRes.isDeferredUmaTex && matRes.deferredUmaTex.titleAddr != 0ull) {
@@ -513,6 +556,16 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
                             trackLocalSlot ? heap.heapId_ : 0ull,
                             trackLocalSlot ? slotIndex : 0u,
                             snapSeq);
+    }
+    if (xrayOn) {
+        ::QueryPerformanceCounter(&tXr4);
+        cpuMirrorStats_.xrayPendTrackTicks.fetch_add(
+            static_cast<UINT64>((tXr1.QuadPart - tXr0.QuadPart) + (tXr4.QuadPart - tXr3.QuadPart)),
+            std::memory_order_relaxed);
+        cpuMirrorStats_.xrayPendDecTicks.fetch_add(
+            static_cast<UINT64>(tXr2.QuadPart - tXr1.QuadPart), std::memory_order_relaxed);
+        cpuMirrorStats_.xrayPendInternTicks.fetch_add(
+            static_cast<UINT64>(tXr3.QuadPart - tXr2.QuadPart), std::memory_order_relaxed);
     }
     const bool usesInvalidation = Heap::PendingRawSlot::MaterializedUsesInvalidation(
         matRes.ok ? Heap::kPendingStateMaterializedOk : Heap::kPendingStateMaterializedNull, realTok);
@@ -725,7 +778,7 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
             heap.ClearDeferredTexPending(slot);
         } else {
             ID3D12Resource* natRes = res.resource.Get();
-            if (natRes) {
+            if (natRes && !res.resourceIsNativeUnwrapped) {
                 natRes = ScarlettResource::UnwrapIfMaterialized(natRes);
             }
             const D3D12_SHADER_RESOURCE_VIEW_DESC* srvPtr = res.useDefaultDesc ? nullptr : &res.srvDesc;
@@ -816,9 +869,17 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
 
     // The history key identifies immutable raw bytes, independent of the
     // source heap and slot lifetime. Hot lookups need only the two stores.
+    const bool xrayOn = PhaseProfileRuntimeEnabled();
+    LARGE_INTEGER tHist0{}, tHist1{};
+    if (xrayOn) ::QueryPerformanceCounter(&tHist0);
     CpuMirrorToken historyToken{};
     uint8_t historyState = Heap::kPendingStatePending;
     if (pendingRawHistory_.TryLookupMaterializedState(seq, topologyEpoch, invalidationEpoch, historyState, historyToken)) {
+        if (xrayOn) {
+            ::QueryPerformanceCounter(&tHist1);
+            cpuMirrorStats_.xrayPendHistTicks.fetch_add(
+                static_cast<UINT64>(tHist1.QuadPart - tHist0.QuadPart), std::memory_order_relaxed);
+        }
         if (historyState == Heap::kPendingStateMaterializedNull) {
             return false;
         }
@@ -827,6 +888,10 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
                 descriptor_bridge_detail::RawDescriptorWork::MatHistoryHit);
             return true;
         }
+    } else if (xrayOn) {
+        ::QueryPerformanceCounter(&tHist1);
+        cpuMirrorStats_.xrayPendHistTicks.fetch_add(
+            static_cast<UINT64>(tHist1.QuadPart - tHist0.QuadPart), std::memory_order_relaxed);
     }
 
     {
@@ -911,17 +976,32 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
     PendingRawMaterializeResult matRes{};
     descriptor_bridge_detail::CountRawDescriptorWork(
         descriptor_bridge_detail::RawDescriptorWork::MatDecode);
+    LARGE_INTEGER tXr0{}, tXr1{}, tXr2{}, tXr3{}, tXr4{};
+    if (xrayOn) ::QueryPerformanceCounter(&tXr0);
     const UINT64 trackedReqVa = TrackConcretePendingRawVa(req, histInvalidationEpoch);
+    if (xrayOn) ::QueryPerformanceCounter(&tXr1);
     (void)fn(ctx, req, false, matRes);
+    if (xrayOn) ::QueryPerformanceCounter(&tXr2);
     CpuMirrorToken realTok{};
     if (matRes.ok && cpuCopyMirrorEnabled_.load(std::memory_order_acquire)) {
         (void)InternTokenFromPendingResult(matRes, realTok);
     }
+    if (xrayOn) ::QueryPerformanceCounter(&tXr3);
     if (matRes.ok && matRes.isDeferredUmaTex && matRes.deferredUmaTex.titleAddr != 0ull) {
         TrackDeferredVaSlot(matRes.deferredUmaTex.titleAddr, 0ull, 0u, seq);
     } else if (matRes.ok && matRes.umaFallbackBufTitleVa != 0ull &&
                deferredVaSlotCount_.load(std::memory_order_relaxed) < 32768ull) {
         TrackDeferredVaSlot(matRes.umaFallbackBufTitleVa, 0ull, 0u, seq);
+    }
+    if (xrayOn) {
+        ::QueryPerformanceCounter(&tXr4);
+        cpuMirrorStats_.xrayPendTrackTicks.fetch_add(
+            static_cast<UINT64>((tXr1.QuadPart - tXr0.QuadPart) + (tXr4.QuadPart - tXr3.QuadPart)),
+            std::memory_order_relaxed);
+        cpuMirrorStats_.xrayPendDecTicks.fetch_add(
+            static_cast<UINT64>(tXr2.QuadPart - tXr1.QuadPart), std::memory_order_relaxed);
+        cpuMirrorStats_.xrayPendInternTicks.fetch_add(
+            static_cast<UINT64>(tXr3.QuadPart - tXr2.QuadPart), std::memory_order_relaxed);
     }
     const bool usesInvalidation = Heap::PendingRawSlot::MaterializedUsesInvalidation(
         matRes.ok ? Heap::kPendingStateMaterializedOk : Heap::kPendingStateMaterializedNull, realTok);
@@ -1472,6 +1552,8 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         return va;
     };
     if (kind == kCpuMirrorKindSrv) {
+        LARGE_INTEGER tSrv0{}, tRt0{}, tRt1{}, tSrv1{};
+        if (s_matProf) ::QueryPerformanceCounter(&tSrv0);
         const D3D12_SHADER_RESOURCE_VIEW_DESC* srvDesc = rec->useDefaultDesc ? nullptr : &rec->srv;
         D3D12_SHADER_RESOURCE_VIEW_DESC halfTwinSrv{};
         HalfViewReinterpretInfo halfInfo{};
@@ -1493,10 +1575,16 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             *outShadowEntry = rec->uavShadow;
         }
         if (writeRawTwin) {
+            if (s_matProf) ::QueryPerformanceCounter(&tRt0);
             WriteRawTwinSrvToHandles(
                 *rawTwinHeap, rec->resource.Get(), srvDesc,
                 reinterpretedHalf ? D3D12_CPU_DESCRIPTOR_HANDLE{} : dstRawStaging,
                 dstRawVis, outExtraShadowRes, rawTwinEntryTarget());
+            if (s_matProf) {
+                ::QueryPerformanceCounter(&tRt1);
+                cpuMirrorStats_.xrayMatRawTwinTicks.fetch_add(
+                    static_cast<UINT64>(tRt1.QuadPart - tRt0.QuadPart), std::memory_order_relaxed);
+            }
         }
         if (outSrvDesc && srvDesc) {
             *outSrvDesc = *srvDesc;
@@ -1511,9 +1599,16 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             outOverflowMeta->resolvedKind = kCpuMirrorKindSrv;
         }
         cpuMirrorStats_.srvMirrored.fetch_add(1ull, std::memory_order_relaxed);
+        if (s_matProf) {
+            ::QueryPerformanceCounter(&tSrv1);
+            cpuMirrorStats_.xrayMatSrvTicks.fetch_add(
+                static_cast<UINT64>(tSrv1.QuadPart - tSrv0.QuadPart), std::memory_order_relaxed);
+        }
         return true;
     }
     if (kind == kCpuMirrorKindUav) {
+        LARGE_INTEGER tUav0{}, tRt0{}, tRt1{}, tUav1{};
+        if (s_matProf) ::QueryPerformanceCounter(&tUav0);
         const D3D12_UNORDERED_ACCESS_VIEW_DESC* uavDesc = rec->useDefaultDesc ? nullptr : &rec->uav;
         D3D12_UNORDERED_ACCESS_VIEW_DESC halfTwinUav{};
         HalfViewReinterpretInfo halfInfo{};
@@ -1535,10 +1630,16 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             *outShadowEntry = rec->uavShadow;
         }
         if (writeRawTwin) {
+            if (s_matProf) ::QueryPerformanceCounter(&tRt0);
             WriteRawTwinUavToHandles(
                 *rawTwinHeap, rec->resource.Get(), uavDesc,
                 reinterpretedHalf ? D3D12_CPU_DESCRIPTOR_HANDLE{} : dstRawStaging,
                 dstRawVis, outExtraShadowRes, rawTwinEntryTarget());
+            if (s_matProf) {
+                ::QueryPerformanceCounter(&tRt1);
+                cpuMirrorStats_.xrayMatRawTwinTicks.fetch_add(
+                    static_cast<UINT64>(tRt1.QuadPart - tRt0.QuadPart), std::memory_order_relaxed);
+            }
         }
         GpuWrittenResourceTracker::Instance().MarkUavWritten(rec->resource.Get(), uavDesc);
         if (outTitleVa) {
@@ -1556,9 +1657,30 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             }
         }
         cpuMirrorStats_.uavMirrored.fetch_add(1ull, std::memory_order_relaxed);
+        if (s_matProf) {
+            ::QueryPerformanceCounter(&tUav1);
+            cpuMirrorStats_.xrayMatUavTicks.fetch_add(
+                static_cast<UINT64>(tUav1.QuadPart - tUav0.QuadPart), std::memory_order_relaxed);
+        }
         return true;
     }
     if (kind == kCpuMirrorKindLazySrv) {
+        struct LazyTickGuard {
+            std::atomic<UINT64>* dst = nullptr;
+            LARGE_INTEGER t0{};
+            explicit LazyTickGuard(std::atomic<UINT64>* d) noexcept : dst(d)
+            {
+                if (dst) ::QueryPerformanceCounter(&t0);
+            }
+            ~LazyTickGuard() noexcept
+            {
+                if (dst) {
+                    LARGE_INTEGER t1{};
+                    ::QueryPerformanceCounter(&t1);
+                    dst->fetch_add(static_cast<UINT64>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
+                }
+            }
+        } lazyTickGuard(s_matProf ? &cpuMirrorStats_.xrayMatLazyTicks : nullptr);
         if (!rec->lazyHandle) {
             return false;
         }
@@ -1778,6 +1900,22 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         return true;
     }
     if (kind == kCpuMirrorKindLazyUav) {
+        struct LazyUavTickGuard {
+            std::atomic<UINT64>* dst = nullptr;
+            LARGE_INTEGER t0{};
+            explicit LazyUavTickGuard(std::atomic<UINT64>* d) noexcept : dst(d)
+            {
+                if (dst) ::QueryPerformanceCounter(&t0);
+            }
+            ~LazyUavTickGuard() noexcept
+            {
+                if (dst) {
+                    LARGE_INTEGER t1{};
+                    ::QueryPerformanceCounter(&t1);
+                    dst->fetch_add(static_cast<UINT64>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
+                }
+            }
+        } lazyUavTickGuard(s_matProf ? &cpuMirrorStats_.xrayMatLazyTicks : nullptr);
         if (!rec->lazyHandle) {
             return false;
         }

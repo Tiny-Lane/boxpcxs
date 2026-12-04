@@ -980,6 +980,107 @@ BOOL WINAPI XMemCompatQueryMappedIdentityRange(
     return TRUE;
 }
 
+// Captures a lock-free section-chunk map epoch token for a directly mapped XMem
+// physical range [startVa, startVa + totalBytes). Succeeds ONLY when every byte
+// is directly mapped in state.activeMappings (no unmapped peer-alias indirection,
+// no pending deferred unmaps) inside a single SectionBlock spanning <= 64 x 4 MiB chunks.
+BOOL WINAPI XMemCompatQuerySectionRangeEpoch(
+    UINT64 startVa,
+    SIZE_T totalBytes,
+    XMemCompatSectionRangeEpoch* outEpoch) {
+    if (!outEpoch) {
+        return FALSE;
+    }
+    *outEpoch = {};
+    if (startVa < 0x10000ull || totalBytes == 0u ||
+        totalBytes > static_cast<SIZE_T>(UINTPTR_MAX - startVa)) {
+        return FALSE;
+    }
+    const UINT64 endVa = startVa + static_cast<UINT64>(totalBytes);
+    auto& state = State();
+    SrwSharedLock mapping(state.mappingLock);
+    if (state.deferredUnmap.HasOverlappingPending(
+            static_cast<uintptr_t>(startVa), static_cast<uintptr_t>(endVa))) {
+        return FALSE;
+    }
+    const SectionBlock* section = nullptr;
+    UINT64 minSecOff = UINT64_MAX;
+    UINT64 maxSecEnd = 0ull;
+    for (UINT64 cur = startVa; cur < endVa; ) {
+        const auto it = FindMappingContainingLocked(state, static_cast<uintptr_t>(cur));
+        if (it == state.activeMappings.end()) {
+            return FALSE;
+        }
+        const ActiveMappingRecord& view = it->second;
+        if (!view.section || view.section->sectionSlotId == 0u || cur < view.viewAddr) {
+            return FALSE;
+        }
+        const UINT64 offInView = cur - static_cast<UINT64>(view.viewAddr);
+        if (offInView >= static_cast<UINT64>(view.viewSize)) {
+            return FALSE;
+        }
+        if (!section) {
+            section = view.section.get();
+        } else if (view.section.get() != section) {
+            return FALSE;
+        }
+        const UINT64 span = (std::min)(endVa - cur, static_cast<UINT64>(view.viewSize) - offInView);
+        if (span == 0ull || offInView > UINT64_MAX - view.sectionOffset ||
+            span > UINT64_MAX - (view.sectionOffset + offInView)) {
+            return FALSE;
+        }
+        const UINT64 secStart = view.sectionOffset + offInView;
+        const UINT64 secEnd = secStart + span;
+        if (secStart < minSecOff) {
+            minSecOff = secStart;
+        }
+        if (secEnd > maxSecEnd) {
+            maxSecEnd = secEnd;
+        }
+        cur += span;
+    }
+    if (!section || maxSecEnd <= minSecOff) {
+        return FALSE;
+    }
+    const UINT64 firstChunk64 = minSecOff >> kSectionEpochChunkShift;
+    const UINT64 lastChunk64 = (maxSecEnd - 1ull) >> kSectionEpochChunkShift;
+    if (firstChunk64 > UINT32_MAX || lastChunk64 < firstChunk64) {
+        return FALSE;
+    }
+    const UINT64 chunkCount64 = (lastChunk64 - firstChunk64) + 1ull;
+    if (chunkCount64 == 0ull || chunkCount64 > static_cast<UINT64>(kSectionEpochMaxQueryChunks)) {
+        return FALSE;
+    }
+    const UINT32 firstChunk = static_cast<UINT32>(firstChunk64);
+    const UINT32 chunkCount = static_cast<UINT32>(chunkCount64);
+    const UINT64 expectedSum = ReadSectionEpochRangeSum(section->sectionSlotId, firstChunk, chunkCount);
+    if (expectedSum == 0ull) {
+        return FALSE;
+    }
+    outEpoch->sectionSlotId = section->sectionSlotId;
+    outEpoch->firstChunk = firstChunk;
+    outEpoch->chunkCount = chunkCount;
+    outEpoch->reserved = 0u;
+    outEpoch->expectedEpochSum = expectedSum;
+    outEpoch->mappingGen = XMemCompatGetMappingGeneration();
+    return TRUE;
+}
+
+// Lock-free, zero-syscall check whether any mapping/unmap/remap/free touched
+// the section-chunk range captured in *token (pure atomic acquire loads).
+BOOL WINAPI XMemCompatIsSectionRangeUnchanged(const XMemCompatSectionRangeEpoch* token) {
+    if (!token || token->sectionSlotId == 0u ||
+        token->chunkCount == 0u || token->chunkCount > kSectionEpochMaxQueryChunks) {
+        return FALSE;
+    }
+    if (token->mappingGen != 0ull && XMemCompatGetMappingGeneration() == token->mappingGen) {
+        return TRUE;
+    }
+    const UINT64 curSum = ReadSectionEpochRangeSum(
+        token->sectionSlotId, token->firstChunk, token->chunkCount);
+    return (curSum != 0ull && curSum == token->expectedEpochSum) ? TRUE : FALSE;
+}
+
 BOOL WINAPI XMemCompatWriteMappedChecked(UINT64 titleVa, UINT64 cpuVa, UINT64 identity,
                                         const void* src, SIZE_T bytes) {
     if (!src || !identity) return FALSE;
