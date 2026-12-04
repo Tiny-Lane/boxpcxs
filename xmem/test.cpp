@@ -1501,6 +1501,164 @@ static bool TestPhysicalSectionAccounting(HMODULE dll, const XMemExports& api) {
     return true;
 }
 
+static bool TestPhase10aBatchedCompatExports(HMODULE xmem, const XMemExports& api) {
+    struct WriteRun {
+        UINT64 offsetInPage;
+        const void* src;
+        SIZE_T bytes;
+    };
+    struct PageGuardBatchEntry {
+        UINT64 physicalId;
+        UINT64 sectionMapEpoch;
+        UINT32 writableAliasCount;
+        UINT32 failReason;
+    };
+    using QueryIdentityFn = int(WINAPI*)(UINT64, UINT64, SIZE_T, UINT64*);
+    using WriteRunsFn = BOOL(WINAPI*)(UINT64, UINT64, UINT64, SIZE_T, const WriteRun*, SIZE_T);
+    using CommitRangeFn = BOOL(WINAPI*)(UINT64, SIZE_T);
+    using QueryPgExFn = BOOL(WINAPI*)(UINT64, UINT64*, UINT64*, UINT32, UINT32*, UINT64*, UINT64*, UINT32*);
+    using QueryPgBatchFn = BOOL(WINAPI*)(UINT64, UINT32, PageGuardBatchEntry*, UINT32*, UINT64*);
+    using QueryAcctFn = BOOL(WINAPI*)(XMEM_COMPAT_MEMORY_ACCOUNTING*);
+
+    QueryIdentityFn queryIdentity = nullptr;
+    WriteRunsFn writeRuns = nullptr;
+    CommitRangeFn commitRange = nullptr;
+    QueryPgExFn queryPgEx = nullptr;
+    QueryPgBatchFn queryPgBatch = nullptr;
+    QueryAcctFn queryAcct = nullptr;
+    CHECK(ResolveSymbol(xmem, "XMemCompatQueryMappedIdentity", queryIdentity) &&
+          ResolveSymbol(xmem, "XMemCompatWriteMappedCheckedRuns", writeRuns) &&
+          ResolveSymbol(xmem, "XMemCompatCommitMappedRange", commitRange) &&
+          ResolveSymbol(xmem, "XMemCompatQueryPageGuardInfoEx", queryPgEx) &&
+          ResolveSymbol(xmem, "XMemCompatQueryPageGuardInfoBatch", queryPgBatch) &&
+          ResolveSymbol(xmem, "XMemCompatQueryMemoryAccounting", queryAcct),
+          "missing Phase 10A xmem compat exports");
+
+    // 1) XMemCompatWriteMappedCheckedRuns: multi-run atomic write + untouched gap preservation + remap reject.
+    constexpr ULONG_PTR kPages = 4u;
+    ULONG_PTR pfns[kPages]{};
+    ULONG_PTR count = kPages;
+    CHECK(api.XMemAllocatePhysicalPages(0x380u, &count, pfns) && count == kPages,
+          "Phase 10A physical alloc failed");
+    auto* base = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, kPages * kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
+    CHECK(base != nullptr && api.XMemMapPhysicalPages(base, kPages, pfns) == base,
+          "Phase 10A map 4 pages failed");
+    std::memset(base, 0x5Au, kPage64KiB);
+
+    const UINT64 va0 = reinterpret_cast<UINT64>(base);
+    UINT64 id0 = 0ull;
+    CHECK(queryIdentity(va0, va0, kPage64KiB, &id0) == 1 && id0 == static_cast<UINT64>(pfns[0]),
+          "Phase 10A identity query failed");
+    const uint32_t w0 = 0x11223344u;
+    const uint32_t w1 = 0x55667788u;
+    const uint32_t w2 = 0x99AABBCCu;
+    const WriteRun runs[3] = {
+        {0u, &w0, sizeof(w0)},
+        {64u, &w1, sizeof(w1)},
+        {kPage64KiB - 4u, &w2, sizeof(w2)},
+    };
+    CHECK(writeRuns(va0, va0, id0, kPage64KiB, runs, 3u) == TRUE,
+          "XMemCompatWriteMappedCheckedRuns valid multi-run failed");
+    uint32_t got0 = 0u, got1 = 0u, got2 = 0u;
+    std::memcpy(&got0, base + 0u, sizeof(got0));
+    std::memcpy(&got1, base + 64u, sizeof(got1));
+    std::memcpy(&got2, base + kPage64KiB - 4u, sizeof(got2));
+    CHECK(got0 == w0 && got1 == w1 && got2 == w2 && base[4u] == 0x5Au && base[60u] == 0x5Au &&
+          base[68u] == 0x5Au && base[kPage64KiB - 8u] == 0x5Au,
+          "XMemCompatWriteMappedCheckedRuns corrupted untouched gap bytes");
+
+    // Out-of-bounds run must reject atomically before writing any run.
+    const uint32_t badVal = 0xDEADBEEFu;
+    const WriteRun badRuns[2] = {
+        {16u, &badVal, sizeof(badVal)},
+        {kPage64KiB - 2u, &badVal, sizeof(badVal)},
+    };
+    CHECK(writeRuns(va0, va0, id0, kPage64KiB, badRuns, 2u) == FALSE && base[16u] == 0x5Au,
+          "XMemCompatWriteMappedCheckedRuns must reject OOB run atomically");
+
+    // 2) XMemCompatQueryPageGuardInfoBatch matches XMemCompatQueryPageGuardInfoEx (single & multi alias).
+    PageGuardBatchEntry batchEntries[kPages]{};
+    UINT32 batchCount = 0u;
+    UINT64 batchGen = 0ull;
+    CHECK(queryPgBatch(va0, static_cast<UINT32>(kPages), batchEntries, &batchCount, &batchGen) == TRUE &&
+          batchCount == kPages && batchGen != 0ull,
+          "XMemCompatQueryPageGuardInfoBatch single-alias query failed");
+    for (ULONG_PTR i = 0u; i < kPages; ++i) {
+        UINT64 exPhys = 0ull, exSecEp = 0ull, exGen = 0ull;
+        UINT64 exAliases[4]{};
+        UINT32 exCount = 0u, exFail = 0u;
+        CHECK(queryPgEx(va0 + i * kPage64KiB, &exPhys, exAliases, 4u, &exCount, &exSecEp, &exGen, &exFail) == TRUE,
+              "XMemCompatQueryPageGuardInfoEx failed");
+        CHECK(batchEntries[i].physicalId == exPhys &&
+              batchEntries[i].sectionMapEpoch == exSecEp &&
+              batchEntries[i].writableAliasCount == 1u &&
+              exCount == 1u,
+              "XMemCompatQueryPageGuardInfoBatch single-alias mismatch vs Ex");
+    }
+
+    // Add a second alias on page 2 and verify batch reports aliasCount == 2 on page 2 only.
+    auto* alias2 = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
+    CHECK(alias2 != nullptr && api.XMemMapPhysicalPages(alias2, 1u, pfns + 2u) == alias2,
+          "Phase 10A alias2 map failed");
+    batchCount = 0u;
+    CHECK(queryPgBatch(va0, static_cast<UINT32>(kPages), batchEntries, &batchCount, &batchGen) == TRUE &&
+          batchCount == kPages &&
+          batchEntries[0].writableAliasCount == 1u &&
+          batchEntries[1].writableAliasCount == 1u &&
+          batchEntries[2].writableAliasCount == 2u &&
+          batchEntries[3].writableAliasCount == 1u,
+          "XMemCompatQueryPageGuardInfoBatch mixed-alias count mismatch");
+
+    // Remap page 0 to pfns[1] and confirm stale id0 WriteMappedCheckedRuns rejects cleanly.
+    CHECK(api.XMemMapPhysicalPages(base, 1u, pfns + 1u) == base, "Phase 10A remap page 0 failed");
+    base[0u] = 0x33u;
+    CHECK(writeRuns(va0, va0, id0, kPage64KiB, runs, 3u) == FALSE && base[0u] == 0x33u,
+          "XMemCompatWriteMappedCheckedRuns must reject stale PFN after remap");
+
+    CHECK(api.XMemMapPhysicalPages(alias2, 1u, nullptr) == alias2 &&
+          api.XMemMapPhysicalPages(base, kPages, nullptr) == base &&
+          VirtualFree(alias2, 0, MEM_RELEASE) &&
+          VirtualFree(base, 0, MEM_RELEASE) &&
+          api.XMemFreePhysicalPages(kPages, pfns),
+          "Phase 10A batched runs/pg cleanup failed");
+
+    // 3) XMemCompatCommitMappedRange commits ONLY the exact requested page of a >= 128 MiB
+    //    bulk-mapped SEC_RESERVE demand-commit pool so QueryMappedIdentity succeeds cleanly.
+    constexpr ULONG_PTR kBulkPages = 2048u; // 128 MiB (>= kDemandCommitBulkMapThresholdBytes)
+    std::vector<ULONG_PTR> bulkPfns(kBulkPages, 0u);
+    ULONG_PTR bulkGot = kBulkPages;
+    CHECK(api.XMemAllocatePhysicalPages(kXboxXMemStdBwPref, &bulkGot, bulkPfns.data()) &&
+          bulkGot == kBulkPages,
+          "Phase 10A 128 MiB demand-commit alloc failed");
+    auto* bulkVa = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, kBulkPages * kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
+    CHECK(bulkVa != nullptr && api.XMemMapPhysicalPages(bulkVa, kBulkPages, bulkPfns.data()) == bulkVa,
+          "Phase 10A 128 MiB bulk map failed");
+    XMEM_COMPAT_MEMORY_ACCOUNTING beforeCommit{}, afterCommit{};
+    CHECK(queryAcct(&beforeCommit), "Phase 10A accounting before commit failed");
+    const UINT64 bulkPage0 = reinterpret_cast<UINT64>(bulkVa);
+    UINT64 bulkId = 0ull;
+    CHECK(queryIdentity(bulkPage0, bulkPage0, kPage64KiB, &bulkId) == -1,
+          "uncommitted bulk SEC_RESERVE page must fail strict QueryMappedIdentity before commit");
+    CHECK(commitRange(bulkPage0, kPage64KiB) == TRUE,
+          "XMemCompatCommitMappedRange failed on bulk SEC_RESERVE page");
+    CHECK(queryAcct(&afterCommit) &&
+          afterCommit.demandCommittedBytes == beforeCommit.demandCommittedBytes + kPage64KiB,
+          "XMemCompatCommitMappedRange must commit only the requested 64 KiB page");
+    CHECK(queryIdentity(bulkPage0, bulkPage0, kPage64KiB, &bulkId) == 1 &&
+          bulkId == static_cast<UINT64>(bulkPfns[0]),
+          "QueryMappedIdentity must succeed after XMemCompatCommitMappedRange");
+    CHECK(api.XMemMapPhysicalPages(bulkVa, kBulkPages, nullptr) == bulkVa &&
+          VirtualFree(bulkVa, 0, MEM_RELEASE) &&
+          api.XMemFreePhysicalPages(kBulkPages, bulkPfns.data()),
+          "Phase 10A bulk SEC_RESERVE cleanup failed");
+
+    std::puts("PASS: Phase 10A XMemCompatWriteMappedCheckedRuns, QueryPageGuardInfoBatch, and CommitMappedRange");
+    return true;
+}
+
 int main() {
     if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)) {
         std::fprintf(stderr, "FAIL: SetDefaultDllDirectories err=%lu\n", GetLastError());
@@ -1524,7 +1682,8 @@ int main() {
         TestPhysicalPagesAndCompatBridge(xmem, api) &&
         TestWriteWatch(xmem, api) &&
         TestGdkxAttributesAndRegionMetadata(xmem, api) &&
-        TestPhysicalSectionAccounting(xmem, api);
+        TestPhysicalSectionAccounting(xmem, api) &&
+        TestPhase10aBatchedCompatExports(xmem, api);
     FreeLibrary(xmem);
     if (ok) {
         std::puts("ALL XMEM TESTS PASSED");

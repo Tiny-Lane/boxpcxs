@@ -717,6 +717,10 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 if (found != matchedHeap->uavShadowSlots_.end() && found->second.shadowResource) {
                     pushUavShadow(targetLease, found->second, true, 0u);
                 }
+                const auto rawFound = matchedHeap->rawTwinShadowSlots_.find(s);
+                if (rawFound != matchedHeap->rawTwinShadowSlots_.end() && rawFound->second.shadowResource) {
+                    pushUavShadow(targetLease, rawFound->second, true, 0u);
+                }
             }
         }
         if (matchedHeap->lazyUavCount_.load(std::memory_order_acquire) != 0u) {
@@ -887,9 +891,15 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         const bool tokenCanRematerialize = IsPendingRawToken(curTokens[i]) ||
                             tokenKind == kCpuMirrorKindLazySrv || tokenKind == kCpuMirrorKindLazyUav ||
                             tokenKind == kCpuMirrorKindDeferredUmaTex;
+                        // Only direct-visible slots (< directLimit) use the staging/ViewStripe
+                        // cache. Overflow ring slots (>= directLimit) are transient per-draw/frame
+                        // descriptors and materialize directly into dstVis/dstRawVis without
+                        // ViewStripe mutexes, NativeView heap allocations, NativeViewResIndexShard
+                        // contention, deferredVaIndex locks, or staging->visible copy round-trips.
                         const bool useStagingCache = !isHalfSlot &&
                             (matchedHeap->viewStripes_ && directSigs != nullptr &&
-                             srcSlot < directSigCount && tokenKind != kCpuMirrorKindCbv);
+                             srcSlot < directLimit && srcSlot < directSigCount &&
+                             tokenKind != kCpuMirrorKindCbv);
                         const uint64_t sig = ComputeCpuMirrorTokenSig(curTokens[i]);
                         if (useStagingCache && sig != 0ull) {
                             const auto stagingMatches = [&]() noexcept {
@@ -939,6 +949,11 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     if (uavFound != matchedHeap->uavShadowSlots_.end() &&
                                         uavFound->second.shadowResource) {
                                         pushUavShadow(*lease.Get(), uavFound->second, true, relIdx + 1u);
+                                    }
+                                    const auto rawFound = matchedHeap->rawTwinShadowSlots_.find(srcSlot);
+                                    if (rawFound != matchedHeap->rawTwinShadowSlots_.end() &&
+                                        rawFound->second.shadowResource) {
+                                        pushUavShadow(*lease.Get(), rawFound->second, true, relIdx + 1u);
                                     }
                                 }
                                 const UINT s = matchedHeap->GetSlotEncodedStride(srcSlot);
@@ -1000,6 +1015,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             CbvSnapshotPtr cbvSnapshot;
                             uint32_t encodedStride = 0u;
                             UavShadowEntry shadowEntry{};
+                            UavShadowEntry rawTwinShadowEntry{};
                             const Heap* rawTwinHeap =
                                 matchedHeap->HasRawTwinSlot(dynBase + relIdx) ? matchedHeap : nullptr;
                             const D3D12_CPU_DESCRIPTOR_HANDLE dstRawVis = rawTwinHeap
@@ -1008,20 +1024,30 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 curTokens[i], dstVis, D3D12_CPU_DESCRIPTOR_HANDLE{},
                                 retainedRes, retainedCounter, encodedStride, &shadowEntry,
                                 nullptr, isHalfSlot, rawTwinHeap, dstRawVis, D3D12_CPU_DESCRIPTOR_HANDLE{},
-                                &extraRawShadowRes, &cbvSnapshot, mappedVa ? &chunkViewAddrs[i] : nullptr);
+                                &extraRawShadowRes, &cbvSnapshot, mappedVa ? &chunkViewAddrs[i] : nullptr,
+                                &rawTwinShadowEntry);
                             if (udProfEnabled) {
                                 const UINT64 dt = static_cast<UINT64>(QpcNow()) - t0;
                                 popProf.syncTicks += dt;
                                 (tokenKind == kCpuMirrorKindCbv ? popProf.syncCbvTicks : popProf.syncMatTicks) += dt;
                             }
                             if (matOk) {
+                                ID3D12Resource* const retainedPtr = retainedRes.Get();
+                                ID3D12Resource* const extraRawPtr = extraRawShadowRes.Get();
                                 if (cbvSnapshot) lease->cbvSnapshots_.push_back(std::move(cbvSnapshot));
                                 if (retainedRes) lease->resources_.push_back(std::move(retainedRes));
                                 else if (tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
                                 if (retainedCounter) lease->resources_.push_back(std::move(retainedCounter));
                                 if (extraRawShadowRes) lease->resources_.push_back(std::move(extraRawShadowRes));
                                 if (shadowEntry.shadowResource) {
-                                    pushUavShadow(*lease.Get(), std::move(shadowEntry), false, relIdx + 1u);
+                                    const bool needPush = shadowEntry.shadowResource.Get() != retainedPtr &&
+                                        shadowEntry.shadowResource.Get() != extraRawPtr;
+                                    pushUavShadow(*lease.Get(), std::move(shadowEntry), needPush, relIdx + 1u);
+                                }
+                                if (rawTwinShadowEntry.shadowResource) {
+                                    const bool needPush = rawTwinShadowEntry.shadowResource.Get() != retainedPtr &&
+                                        rawTwinShadowEntry.shadowResource.Get() != extraRawPtr;
+                                    pushUavShadow(*lease.Get(), std::move(rawTwinShadowEntry), needPush, relIdx + 1u);
                                 }
                                 chunkStrides[i] = encodedStride;
                                 if (encodedStride != 0u) chunkHasNonZeroStride = true;
@@ -1063,6 +1089,10 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 const auto found = matchedHeap->uavShadowSlots_.find(srcSlot);
                                 if (found != matchedHeap->uavShadowSlots_.end() && found->second.shadowResource) {
                                     pushUavShadow(*lease.Get(), found->second, true, relIdx + 1u);
+                                }
+                                const auto rawFound = matchedHeap->rawTwinShadowSlots_.find(srcSlot);
+                                if (rawFound != matchedHeap->rawTwinShadowSlots_.end() && rawFound->second.shadowResource) {
+                                    pushUavShadow(*lease.Get(), rawFound->second, true, relIdx + 1u);
                                 }
                             }
                             if (matchedHeap->lazyUavCount_.load(std::memory_order_acquire) != 0u) {
@@ -1272,9 +1302,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             ComPtr<DynamicTableLease> existing;
             bool needRecordLiveCheck = false, sawEpochReject = false, sawPrefixShort = false, sawKeyDiffCbvOnly = false;
             {
-                std::lock_guard poolLock(pool.mutex);
+                std::shared_lock shareLock(pool.activeShareLock_);
                 if (pool.activeShare_) {
-                    for (auto& way : pool.activeShare_->srcSets[srcSetIdx]) {
+                    for (const auto& way : pool.activeShare_->srcSets[srcSetIdx]) {
                         if (!way.lease || way.keyLo != uint64_t{index}) continue;
                         if (way.count < clampedCount) { sawPrefixShort = true; continue; }
                         if (way.maxUavShadowRelSlot > clampedCount) continue;
@@ -1356,7 +1386,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             if (!hasUnres || vaTopologyEpoch_.load(std::memory_order_acquire) == topEpoch) {
                 try {
                     snapshot.activeSlotKeys_.assign(slotKeys.data(), slotKeys.data() + clampedCount);
-                    std::lock_guard poolLock(pool.mutex);
+                    std::unique_lock shareLock(pool.activeShareLock_);
                     if (epochsCurrent()) {
                         if (!pool.activeShare_) {
                             pool.activeShare_.reset(new (std::nothrow) DynamicTablePool::ActiveShareTables{});
@@ -1923,9 +1953,14 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             const D3D12_CPU_DESCRIPTOR_HANDLE rawVis =
                                 (slot < directLimit) ? matchedHeap->RawTwinVisibleCpuAt(slot)
                                                      : D3D12_CPU_DESCRIPTOR_HANDLE{};
+                            UavShadowEntry rawTwinShadow{};
                             if (view.cbvSnapshot) WriteRawTwinCbvToHandles(*matchedHeap, &view.cbvSnapshot->desc, rawStg, rawVis);
-                            else if (view.unordered) WriteRawTwinUavToHandles(*matchedHeap, view.resource.Get(), &view.uav, rawStg, rawVis);
-                            else WriteRawTwinSrvToHandles(*matchedHeap, view.resource.Get(), &view.srv, rawStg, rawVis);
+                            else if (view.unordered) WriteRawTwinUavToHandles(*matchedHeap, view.resource.Get(), &view.uav, rawStg, rawVis, nullptr, &rawTwinShadow);
+                            else WriteRawTwinSrvToHandles(*matchedHeap, view.resource.Get(), &view.srv, rawStg, rawVis, nullptr, &rawTwinShadow);
+                            AttachRawTwinShadowLocked(*matchedHeap, slot, rawTwinShadow);
+                            if (rawTwinShadow.shadowResource) {
+                                pushUavShadow(*lease.Get(), std::move(rawTwinShadow), true, 0u);
+                            }
                         }
                         matchedHeap->SetDirty(slot, false);
                     }

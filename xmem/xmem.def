@@ -24,6 +24,8 @@ EXPORTS
     XMemCompatOpenStaticGraphicsView
     XMemCompatQueryMappedIdentity
     XMemCompatWriteMappedChecked
+    XMemCompatWriteMappedCheckedRuns
+    XMemCompatCommitMappedRange
     XMemCompatQueryWriteWatch
     XMemCompatResetWriteWatch
     XMemCompatHasWriteWatch

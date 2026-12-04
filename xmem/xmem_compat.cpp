@@ -752,6 +752,32 @@ bool CopyMappedBytesGuarded(UINT64 cpuVa, const void* src, SIZE_T bytes) noexcep
 
 extern "C" {
 
+struct XMemCompatWriteRun {
+    UINT64 offsetInPage;
+    const void* src;
+    SIZE_T bytes;
+};
+
+} // extern "C"
+
+namespace {
+
+bool CopyMappedRunsGuarded(UINT64 baseCpuVa, const XMemCompatWriteRun* runs, SIZE_T runCount) noexcept {
+    __try {
+        auto* const dstBase = reinterpret_cast<uint8_t*>(static_cast<UINT_PTR>(baseCpuVa));
+        for (SIZE_T i = 0u; i < runCount; ++i) {
+            std::memcpy(dstBase + runs[i].offsetInPage, runs[i].src, runs[i].bytes);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+} // namespace
+
+extern "C" {
+
 // Return an independently owned view of one live, contiguous section stretch.
 // Only the explicitly typed 32-bit graphics pool is eligible; streaming pools
 // and ordinary private allocations must use their existing synchronization path.
@@ -853,6 +879,70 @@ BOOL WINAPI XMemCompatWriteMappedChecked(UINT64 titleVa, UINT64 cpuVa, UINT64 id
         return FALSE;
     // Prevent xmem remap/free between validation and the actual CPU store.
     return CopyMappedBytesGuarded(cpuVa, src, bytes) ? TRUE : FALSE;
+}
+
+BOOL WINAPI XMemCompatWriteMappedCheckedRuns(UINT64 pageTitleVa, UINT64 pageCpuVa,
+                                            UINT64 pageIdentity, SIZE_T pageSpanBytes,
+                                            const XMemCompatWriteRun* runs, SIZE_T runCount) {
+    if (!pageIdentity || pageSpanBytes == 0u || pageSpanBytes > kPage64KiB ||
+        !runs || runCount == 0u || pageCpuVa < 0x10000ull || pageSpanBytes > UINTPTR_MAX - pageCpuVa) {
+        return FALSE;
+    }
+    for (SIZE_T i = 0u; i < runCount; ++i) {
+        if (!runs[i].src || runs[i].bytes == 0u ||
+            runs[i].offsetInPage > pageSpanBytes ||
+            runs[i].bytes > pageSpanBytes - runs[i].offsetInPage) {
+            return FALSE;
+        }
+    }
+    auto& state = State();
+    SrwSharedLock mapping(state.mappingLock);
+    SrwSharedLock physical(state.physicalLock);
+    UINT64 current = 0;
+    if (QueryMappedIdentityLocked(state, pageTitleVa, pageCpuVa, pageSpanBytes, current) != 1 ||
+        current != pageIdentity) {
+        return FALSE;
+    }
+    return CopyMappedRunsGuarded(pageCpuVa, runs, runCount) ? TRUE : FALSE;
+}
+
+BOOL WINAPI XMemCompatCommitMappedRange(UINT64 cpuVa, SIZE_T bytes) {
+    if (cpuVa < 0x10000ull || bytes == 0u || bytes > UINTPTR_MAX - cpuVa) {
+        return FALSE;
+    }
+    auto& state = State();
+    SrwSharedLock mapping(state.mappingLock);
+    const UINT64 end = cpuVa + bytes;
+    for (UINT64 cursor = cpuVa; cursor < end; ) {
+        const auto it = FindMappingContainingLocked(state, static_cast<uintptr_t>(cursor));
+        if (it == state.activeMappings.end()) {
+            return FALSE;
+        }
+        const auto& view = it->second;
+        if (!view.section || cursor < view.viewAddr) {
+            return FALSE;
+        }
+        const UINT64 offset = cursor - view.viewAddr;
+        if (offset >= view.viewSize) {
+            return FALSE;
+        }
+        const SIZE_T span = static_cast<SIZE_T>((std::min)(end - cursor, UINT64{view.viewSize} - offset));
+        if (span == 0u ||
+            state.deferredUnmap.HasOverlappingPending(
+                static_cast<uintptr_t>(cursor), static_cast<uintptr_t>(cursor + span))) {
+            return FALSE;
+        }
+        if (view.section->demandCommit) {
+            if ((view.viewProtect & 0xFFu) == PAGE_NOACCESS ||
+                !view.section->CommitViewRange(
+                    view.viewAddr, view.viewSize, view.sectionOffset,
+                    static_cast<uintptr_t>(cursor), span, view.viewProtect)) {
+                return FALSE;
+            }
+        }
+        cursor += span;
+    }
+    return TRUE;
 }
 
 

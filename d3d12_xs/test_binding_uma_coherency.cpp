@@ -5549,6 +5549,264 @@ static int TestPhase9aGpuWrittenPreservationAndReadbackSelfEpoch()
     return 0;
 }
 
+// Phase 10A Regression:
+// 1) Transient ReadTitleUmaRange failure (#281 #3) must NEVER advance blockSyncedEpoch or
+//    arm RO-guard on the failed block so pages retry cleanly once readable again.
+// 2) Adaptive RO-guard fault backoff suppresses VirtualProtect re-arm thrashing on hot
+//    large (> 256 KiB) dynamic buffers and re-arms cleanly once cold.
+static int TestPhase10aReadFailureRetryAndAdaptiveRoBackoff()
+{
+    using namespace pc_compat::d3d12_internal;
+    const HMODULE d3d12Dll = LoadLibraryW(L"d3d12.dll");
+    const auto createDevice = d3d12Dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(d3d12Dll, "D3D12CreateDevice")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!createDevice || FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(device.GetAddressOf()))) || !device) {
+        std::puts("SKIP: PHASE10A-RO-01 (no D3D12 device)");
+        return 0;
+    }
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())))) {
+        return 1;
+    }
+    HANDLE fenceEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!fenceEvt) return 1;
+    struct EvtGuard { HANDLE h; ~EvtGuard() { if (h) CloseHandle(h); } } evtGuard{fenceEvt};
+
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf())))) {
+        return 1;
+    }
+
+    D3D12_HEAP_PROPERTIES defHeap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    D3D12_HEAP_PROPERTIES rbHeap{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    D3D12_RESOURCE_DESC rbDesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 4096ull, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> rbBuf;
+    if (FAILED(device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(rbBuf.GetAddressOf())))) {
+        return 1;
+    }
+
+    UINT64 fenceVal = 0ull;
+    auto submitAndReadWord = [&](UINT64 listId, HRESULT& outPrologueHr, uint32_t& outWord) -> bool {
+        UmaBufferPrologueUpload prologue{};
+        const UmaSubmittedListKey key{list.Get(), listId};
+        outPrologueHr = PrepareUmaBufferPrologueUploadForLists(
+            device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, std::span(&key, 1u), prologue);
+        if (FAILED(outPrologueHr)) return false;
+        ID3D12CommandList* batch[2]{};
+        UINT n = 0u;
+        if (prologue.list) batch[n++] = prologue.list.Get();
+        batch[n++] = list.Get();
+        queue->ExecuteCommandLists(n, batch);
+        ++fenceVal;
+        if (FAILED(queue->Signal(fence.Get(), fenceVal)) ||
+            FAILED(fence->SetEventOnCompletion(fenceVal, fenceEvt)) ||
+            WaitForSingleObject(fenceEvt, 10000u) != WAIT_OBJECT_0) {
+            return false;
+        }
+        prologue = {};
+        void* mapped = nullptr;
+        D3D12_RANGE rr{0u, 4u};
+        if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) return false;
+        std::memcpy(&outWord, mapped, sizeof(uint32_t));
+        D3D12_RANGE wr{0u, 0u};
+        rbBuf->Unmap(0u, &wr);
+        return SUCCEEDED(alloc->Reset()) && SUCCEEDED(list->Reset(alloc.Get(), nullptr));
+    };
+
+    // Part 1: Transient ReadTitleUmaRange failure (#281 #3).
+    {
+        constexpr UINT64 kBufBytes = 128ull * 1024ull;
+        constexpr UINT64 kBlk1Off = 65536ull;
+        void* cpuMem = VirtualAlloc(nullptr, kBufBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!cpuMem) return 1;
+        struct MemGuard { void* p; ~MemGuard() { if (p) VirtualFree(p, 0, MEM_RELEASE); } } memGuard{cpuMem};
+        auto* words = static_cast<uint32_t*>(cpuMem);
+        words[0] = 0x13572468u;
+        words[kBlk1Off / 4u] = 0x2468ACE0u;
+
+        D3D12_RESOURCE_DESC bufDesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kBufBytes, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        ComPtr<ID3D12Resource> defBuf;
+        if (FAILED(device->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &bufDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(defBuf.GetAddressOf())))) {
+            return 1;
+        }
+        struct Cleanup {
+            ID3D12Resource* res;
+            ID3D12GraphicsCommandList* key;
+            ~Cleanup() {
+                if (key) ForgetUmaListRefs(key);
+                if (res) ForgetUmaRefreshedBuffer(res);
+            }
+        } cleanup{defBuf.Get(), list.Get()};
+
+        const UINT64 titleBase = reinterpret_cast<UINT64>(cpuMem);
+        UmaBufferRefreshContext ctx{};
+        ctx.device = device.Get();
+        ctx.cmdList = list.Get();
+        ctx.listKey = list.Get();
+        ctx.deferGpuCopyToPrologue = true;
+        ctx.deferSyncToSubmit = true;
+
+        // Make block 1 transiently unreadable during Submit 1.
+        DWORD oldProt = 0u;
+        if (!VirtualProtect(static_cast<std::byte*>(cpuMem) + kBlk1Off, kBlk1Off, PAGE_NOACCESS, &oldProt)) {
+            return 1;
+        }
+        ctx.listIdentity = 10001ull;
+        ctx.listGeneration = 1ull;
+        (void)RefreshUmaBufferRange(ctx, defBuf.Get(), titleBase, kBufBytes, 0ull, kBufBytes);
+        list->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), 0ull, 4ull);
+        if (FAILED(list->Close())) return 1;
+        HRESULT phr = E_FAIL;
+        uint32_t got = 0u;
+        if (!submitAndReadWord(10001ull, phr, got) || phr != S_OK || got != 0x13572468u) {
+            DWORD restoreDummy = 0u;
+            (void)VirtualProtect(static_cast<std::byte*>(cpuMem) + kBlk1Off, kBlk1Off, oldProt, &restoreDummy);
+            std::printf("FAIL: PHASE10A Part 1 Submit 1 block 0 failed (hr=0x%08lX got=0x%08X)\n",
+                static_cast<unsigned long>(phr), got);
+            return 1;
+        }
+
+        // Restore block 1 readability WITHOUT writing new CPU bytes or marking DirectStorage.
+        DWORD restoreDummy = 0u;
+        if (!VirtualProtect(static_cast<std::byte*>(cpuMem) + kBlk1Off, kBlk1Off, oldProt, &restoreDummy)) {
+            return 1;
+        }
+
+        // Submit 2 MUST retry block 1 and upload 0x2468ACE0 (not permanently skipped!).
+        ctx.listIdentity = 10002ull;
+        ctx.listGeneration = 2ull;
+        (void)RefreshUmaBufferRange(ctx, defBuf.Get(), titleBase, kBufBytes, 0ull, kBufBytes);
+        list->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), kBlk1Off, 4ull);
+        if (FAILED(list->Close())) return 1;
+        if (!submitAndReadWord(10002ull, phr, got) || phr != S_OK || got != 0x2468ACE0u) {
+            std::printf("FAIL: PHASE10A Part 1 Submit 2 block 1 permanently skipped! (hr=0x%08lX got=0x%08X)\n",
+                static_cast<unsigned long>(phr), got);
+            return 1;
+        }
+
+        // Submit 3 with no changes MUST be clean UpToDate (S_FALSE).
+        ctx.listIdentity = 10003ull;
+        ctx.listGeneration = 3ull;
+        (void)RefreshUmaBufferRange(ctx, defBuf.Get(), titleBase, kBufBytes, 0ull, kBufBytes);
+        list->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), kBlk1Off, 4ull);
+        if (FAILED(list->Close())) return 1;
+        if (!submitAndReadWord(10003ull, phr, got) || phr != S_FALSE || got != 0x2468ACE0u) {
+            std::printf("FAIL: PHASE10A Part 1 Submit 3 expected clean S_FALSE (hr=0x%08lX got=0x%08X)\n",
+                static_cast<unsigned long>(phr), got);
+            return 1;
+        }
+    }
+
+    // Part 2: Adaptive RO-guard fault backoff on hot large (> 256 KiB) buffer.
+    {
+        constexpr UINT64 kBigBytes = 512ull * 1024ull; // 8 x 64 KiB blocks (> 4-block threshold)
+        void* cpuMem = VirtualAlloc(nullptr, kBigBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!cpuMem) return 1;
+        struct MemGuard { void* p; ~MemGuard() { if (p) VirtualFree(p, 0, MEM_RELEASE); } } memGuard{cpuMem};
+        auto* words = static_cast<uint32_t*>(cpuMem);
+        for (size_t b = 0u; b < 8u; ++b) {
+            words[(b * 65536u) / 4u] = static_cast<uint32_t>(0x3000u + b);
+        }
+
+        D3D12_RESOURCE_DESC bufDesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kBigBytes, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        ComPtr<ID3D12Resource> defBuf;
+        if (FAILED(device->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &bufDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(defBuf.GetAddressOf())))) {
+            return 1;
+        }
+        struct Cleanup {
+            ID3D12Resource* res;
+            ID3D12GraphicsCommandList* key;
+            UINT64 va;
+            UINT64 bytes;
+            ~Cleanup() {
+                pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(va, bytes);
+                if (key) ForgetUmaListRefs(key);
+                if (res) ForgetUmaRefreshedBuffer(res);
+            }
+        } cleanup{defBuf.Get(), list.Get(), reinterpret_cast<UINT64>(cpuMem), kBigBytes};
+
+        const UINT64 titleBase = reinterpret_cast<UINT64>(cpuMem);
+        UmaBufferRefreshContext ctx{};
+        ctx.device = device.Get();
+        ctx.cmdList = list.Get();
+        ctx.listKey = list.Get();
+        ctx.deferGpuCopyToPrologue = true;
+        ctx.deferSyncToSubmit = true;
+
+        // Initial submit arms all 8 blocks in a single batched VirtualProtect.
+        ctx.listIdentity = 10101ull;
+        ctx.listGeneration = 1ull;
+        (void)RefreshUmaBufferRange(ctx, defBuf.Get(), titleBase, kBigBytes, 0ull, kBigBytes);
+        list->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), 0ull, 4ull);
+        if (FAILED(list->Close())) return 1;
+        HRESULT phr = E_FAIL;
+        uint32_t got = 0u;
+        if (!submitAndReadWord(10101ull, phr, got) || phr != S_OK || got != 0x3000u) {
+            std::printf("FAIL: PHASE10A Part 2 initial landing failed (hr=0x%08lX got=0x%08X)\n",
+                static_cast<unsigned long>(phr), got);
+            return 1;
+        }
+
+        // Write to block 0 -> triggers 1 VEH RO fault; then keep writing every submit after
+        // waiting past kReArmCooldownMs so cooldown alone wouldn't block re-arm.
+        words[0] = 0x4001u;
+        ctx.listIdentity = 10102ull;
+        ctx.listGeneration = 2ull;
+        (void)RefreshUmaBufferRange(ctx, defBuf.Get(), titleBase, kBigBytes, 0ull, kBigBytes);
+        list->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), 0ull, 4ull);
+        if (FAILED(list->Close())) return 1;
+        if (!submitAndReadWord(10102ull, phr, got) || phr != S_OK || got != 0x4001u) {
+            return 1;
+        }
+        Sleep(120);
+        const UINT64 faultsAfterFirst = SnapshotUmaBufferRefreshStats().roGuardFaults;
+        for (uint32_t iter = 0u; iter < 3u; ++iter) {
+            words[0] = 0x4002u + iter;
+            ctx.listIdentity = 10103ull + iter;
+            ctx.listGeneration = 3ull + iter;
+            (void)RefreshUmaBufferRange(ctx, defBuf.Get(), titleBase, kBigBytes, 0ull, kBigBytes);
+            list->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), 0ull, 4ull);
+            if (FAILED(list->Close())) return 1;
+            if (!submitAndReadWord(10103ull + iter, phr, got) || phr != S_OK || got != (0x4002u + iter)) {
+                return 1;
+            }
+        }
+        // Adaptive faultBackoff must prevent ANY extra RO re-arm / VEH fault while block 0 is hot!
+        if (SnapshotUmaBufferRefreshStats().roGuardFaults != faultsAfterFirst) {
+            std::printf("FAIL: PHASE10A Part 2 hot block re-armed and VEH-faulted!\n");
+            return 1;
+        }
+
+        // Stop writing: after 2 clean passes (faultBackoff == 1 -> streak >= 2), block 0
+        // cleanly re-arms RO-guard on the 3rd quiet submit and subsequent submits hit roClean!
+        for (uint32_t q = 0u; q < 3u; ++q) {
+            ctx.listIdentity = 10200ull + q;
+            ctx.listGeneration = 10ull + q;
+            (void)RefreshUmaBufferRange(ctx, defBuf.Get(), titleBase, kBigBytes, 0ull, kBigBytes);
+            list->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), 0ull, 4ull);
+            if (FAILED(list->Close())) return 1;
+            if (!submitAndReadWord(10200ull + q, phr, got) || phr != S_FALSE || got != 0x4004u) {
+                return 1;
+            }
+        }
+        const auto pgAfterCold = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().QueryPageState(titleBase);
+        if (!pgAfterCold.armed) {
+            std::printf("FAIL: PHASE10A Part 2 cooled block did not re-arm RO-guard after clean passes\n");
+            return 1;
+        }
+    }
+
+    std::puts("PASS: PHASE10A-RO-01 transient ReadTitleUmaRange retry and adaptive hot-block RO backoff verified");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     using TableCache = pc_compat::d3d12_internal::uma_refresh_detail::ThreadLocalScratch;
@@ -5603,9 +5861,10 @@ int main(int argc, char** argv)
     const int phase7aRing = TestPhase7aPartialRangeLargeRingAndReplay();
     const int phase7aDs = TestPhase7aDirectStorageWakeupAndGpuWrittenReclaim();
     const int phase9aGpu = TestPhase9aGpuWrittenPreservationAndReadbackSelfEpoch();
-    if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0 || phase6b != 0 || phase7aRing != 0 || phase7aDs != 0 || phase9aGpu != 0) {
-        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d BUG-A=%d BUG-B=%d BUG-D=%d PHASE6B=%d PHASE7A-RING=%d PHASE7A-DS=%d PHASE9A-GPU=%d)\n",
-            uma, xmemUma, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare, bugA, bugB, bugD, phase6b, phase7aRing, phase7aDs, phase9aGpu);
+    const int phase10aRo = TestPhase10aReadFailureRetryAndAdaptiveRoBackoff();
+    if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0 || phase6b != 0 || phase7aRing != 0 || phase7aDs != 0 || phase9aGpu != 0 || phase10aRo != 0) {
+        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d BUG-A=%d BUG-B=%d BUG-D=%d PHASE6B=%d PHASE7A-RING=%d PHASE7A-DS=%d PHASE9A-GPU=%d PHASE10A-RO=%d)\n",
+            uma, xmemUma, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare, bugA, bugB, bugD, phase6b, phase7aRing, phase7aDs, phase9aGpu, phase10aRo);
         return 1;
     }
     std::puts("PASS: binding/UMA coherency, span coalescing, graphics scans, and post-dispatch UAV barriers");

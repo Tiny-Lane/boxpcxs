@@ -415,8 +415,8 @@ inline void ScarlettDescriptorBridge::DynamicTablePool::ReleaseLeaseSlice(
     UINT first, UINT count,
     DynamicTableLease* lease) noexcept
 {
-    std::lock_guard lock(mutex);
     if (lease) {
+        std::unique_lock shareLock(activeShareLock_);
         UnlinkActiveLeaseLocked(lease, lease->activeSrcSlot_,
             lease->activeContentSlot_, lease->activeRootSlot_);
         lease->activeSrcSlot_ = -1;
@@ -424,6 +424,7 @@ inline void ScarlettDescriptorBridge::DynamicTablePool::ReleaseLeaseSlice(
         lease->activeRootSlot_ = -1;
     }
     if (count && first >= base) {
+        std::lock_guard lock(mutex);
         ReleaseDynamicSliceLocked(first, count);
     }
 }

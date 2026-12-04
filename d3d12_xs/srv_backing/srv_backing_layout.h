@@ -20,6 +20,38 @@ namespace pc_compat::srv_backing {
 
 inline constexpr UINT kExplicitSwizzleFlag = 0x100u;
 
+struct BufferPrePeekHint {
+    UINT64 titleAddr = 0ull;
+    UINT64 aliasedAddr = 0ull;
+    UINT64 lookupAddr = 0ull;
+    bool active = false;
+    bool peekHit = false;
+    bool hasNative = false;
+};
+
+inline BufferPrePeekHint& ThreadLocalBufferPrePeekHint() noexcept
+{
+    static thread_local BufferPrePeekHint s_hint{};
+    return s_hint;
+}
+
+class ScopedBufferPrePeekHint final {
+public:
+    explicit ScopedBufferPrePeekHint(const BufferPrePeekHint& next) noexcept
+        : prev_(ThreadLocalBufferPrePeekHint())
+    {
+        ThreadLocalBufferPrePeekHint() = next;
+    }
+    ~ScopedBufferPrePeekHint() noexcept
+    {
+        ThreadLocalBufferPrePeekHint() = prev_;
+    }
+    ScopedBufferPrePeekHint(const ScopedBufferPrePeekHint&) = delete;
+    ScopedBufferPrePeekHint& operator=(const ScopedBufferPrePeekHint&) = delete;
+private:
+    BufferPrePeekHint prev_{};
+};
+
 inline bool ReadUmaMemorySafe(UINT64 addr, size_t totalBytes, std::vector<std::byte>& outBuf) noexcept
 {
     if (!addr || !totalBytes || addr > UINT64_MAX - static_cast<UINT64>(totalBytes)) {

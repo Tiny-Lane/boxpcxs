@@ -94,9 +94,9 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
                     auto& pool = *heap->dynamicPool_;
                     ComPtr<DynamicTableLease> existing;
                     {
-                        std::lock_guard poolLock(pool.mutex);
+                        std::shared_lock shareLock(pool.activeShareLock_);
                         if (pool.activeShare_) {
-                            for (auto& way : pool.activeShare_->rootSets[shareSetIdx]) {
+                            for (const auto& way : pool.activeShare_->rootSets[shareSetIdx]) {
                                 if (way.lease &&
                                     way.resource == shareRes &&
                                     way.alignedOffset == shareOff &&
@@ -222,7 +222,7 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
         }
         if (!useShadowRes && heap->dynamicPool_) {
             auto& pool = *heap->dynamicPool_;
-            std::lock_guard poolLock(pool.mutex);
+            std::unique_lock shareLock(pool.activeShareLock_);
             if (!pool.activeShare_) {
                 auto* tables = new (std::nothrow) DynamicTablePool::ActiveShareTables{};
                 if (tables) {
@@ -292,10 +292,12 @@ void ScarlettDescriptorBridge::WriteRawTwinToHandles(const Heap& heap, ID3D12Res
         }
     };
     ComPtr<ID3D12Resource> shadow;
-    const bool hasEntryOwner = outEntry && !outEntry->shadowResource;
-    const bool poolOwned = !outShadow && !hasEntryOwner;
-    if (!build() || (needsShadow && !GetOrCreateUnalignedRawBufferShadow(
-            resource, start, bytes, uav, shadow, poolOwned))) {
+    // Never allocate an unsynced poolOwned unaligned shadow without a UavShadowEntry
+    // owner: without a pre-sync entry, RecordUavShadowPreSync never copies source bytes
+    // into the DEFAULT-heap shadow and shaders read 100% zeros.
+    const bool hasEntryOwner = (outEntry != nullptr && !outEntry->shadowResource);
+    if (!build() || (needsShadow && (!hasEntryOwner || !GetOrCreateUnalignedRawBufferShadow(
+            resource, start, bytes, uav, shadow, /*poolOwned=*/false)))) {
         CopyNullRawTwinToHandle(heap, staging);
         CopyNullRawTwinToHandle(heap, visible);
         return;

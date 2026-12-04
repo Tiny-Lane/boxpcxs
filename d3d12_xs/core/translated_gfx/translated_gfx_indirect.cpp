@@ -837,6 +837,7 @@ bool ClampIndirectChunk(
         list.desktop.Get(), *list.indirectClampScratch, openEpoch,
         list.recordingGeneration, ownerTid, nullptr, 0u, firstJob);
     list.computeRecording.InvalidateDesktopPipeline();
+    list.desktopGfxCache.InvalidatePso();
     if (FAILED(openHr)) return false;
 
     if (!allowBatchOpen) {

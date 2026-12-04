@@ -1112,6 +1112,7 @@ auto ScarlettDescriptorBridge::StoreNativeViewLocked(
 {
     if (newView) {
         newView->isBindlessUmaCandidate =
+            (index < heap.DirectVisibleCount()) &&
             IsDirectBufferSrvView(*newView) && IsBindlessUmaBufferCandidate(newView->resource.Get());
     }
     return StoreNativeViewLocked(heap, index, std::shared_ptr<const NativeView>(std::move(newView)));
@@ -1898,15 +1899,19 @@ try
         }
         if (matchedHeap->uavShadowCount_.load(std::memory_order_acquire) != 0u) {
             std::shared_lock heapLock(matchedHeap->heapMutex_);
-            for (const auto& kv : matchedHeap->uavShadowSlots_) {
-                if (kv.first >= directSlots) continue;
-                const UavShadowEntry& sh = kv.second;
-                if (!sh.readOnly || !sh.sourceNativeResource || sh.copyByteSize == 0ull ||
-                    GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(sh.sourceNativeResource.Get())) {
-                    continue;
+            const auto collectShadowMap = [&](const std::unordered_map<UINT, UavShadowEntry>& shadowMap) {
+                for (const auto& kv : shadowMap) {
+                    if (kv.first >= directSlots) continue;
+                    const UavShadowEntry& sh = kv.second;
+                    if (!sh.readOnly || !sh.sourceNativeResource || sh.copyByteSize == 0ull ||
+                        GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(sh.sourceNativeResource.Get())) {
+                        continue;
+                    }
+                    appendUnique(kv.first, sh.sourceNativeResource, BuildRawSrvDescFromUavShadow(sh));
                 }
-                appendUnique(kv.first, sh.sourceNativeResource, BuildRawSrvDescFromUavShadow(sh));
-            }
+            };
+            collectShadowMap(matchedHeap->uavShadowSlots_);
+            collectShadowMap(matchedHeap->rawTwinShadowSlots_);
         }
         rememberClean();
         return static_cast<UINT>(outEntries.size());

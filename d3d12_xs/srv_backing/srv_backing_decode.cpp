@@ -75,7 +75,8 @@ inline bool ProbeWindowedUmaBufferSpan(
     UINT64 cachedCpuViewVa,
     UINT& ioNumElems,
     UINT64& outSliceBytes,
-    UINT64& outCpuWindowAddr) noexcept
+    UINT64& outCpuWindowAddr,
+    UINT64 precomputedAliasAddr = 0ull) noexcept
 {
     if (elemBytes == 0u || ioNumElems == 0u) {
         return false;
@@ -94,7 +95,8 @@ inline bool ProbeWindowedUmaBufferSpan(
         }
     }
     if (!fullRangeReadable && !readable) {
-        const UINT64 aliased = TranslateScarlettUmaAlias(rawWindowAddr);
+        const UINT64 aliased = (precomputedAliasAddr != 0ull)
+            ? precomputedAliasAddr : TranslateScarlettUmaAlias(rawWindowAddr);
         if (outSliceBytes > 0ull && aliased != 0ull && aliased != rawWindowAddr) {
             const auto aliasFullProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
                 aliased, static_cast<size_t>(outSliceBytes));
@@ -479,7 +481,7 @@ public:
     static constexpr UINT64 kMaxPooledGpuUploadSlabBudgetBytes = 128ull * 1024ull * 1024ull;
     static constexpr size_t kMaxStaticSlabs = 8u;
     static constexpr size_t kDynamicSlabCount = 8u;
-    static constexpr size_t kMaxRecycledDynamicSlabs = 4u;
+    static constexpr size_t kMaxRecycledDynamicSlabs = 8u;
     static constexpr uint32_t kDetachedPresentGraceCycles = 2u;
     static constexpr ULONGLONG kDetachedInitialGraceMs = 150ull;
     static constexpr ULONGLONG kDetachedReevictIntervalMs = 500ull;
@@ -696,7 +698,7 @@ private:
     struct Slab {
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
         std::byte* mapped = nullptr;
-        UINT64 cursor = 0ull;
+        std::atomic<UINT64> cursor{0ull};
         std::atomic<uint64_t> generation{0ull};
         std::atomic<uint32_t> activeWriters{0u};
     };
@@ -748,7 +750,7 @@ private:
         s.generation.fetch_add(1ull, std::memory_order_release);
         PushDroppedOrRelease(std::move(s.resource), s.mapped, outDropped);
         s.mapped = nullptr;
-        s.cursor = 0ull;
+        s.cursor.store(0ull, std::memory_order_release);
     }
 
     void QueueDetachedSlabLocked(Slab& s, std::vector<DroppedSlab>& outFallbackDropped) noexcept
@@ -764,7 +766,7 @@ private:
             }
         }
         s.mapped = nullptr;
-        s.cursor = 0ull;
+        s.cursor.store(0ull, std::memory_order_release);
     }
 
     size_t CountUnevictedDetachedLocked() const noexcept
@@ -1355,6 +1357,58 @@ private:
             return rem ? (v + (align - rem)) : v;
         };
 
+        // Shared-lock atomic CAS bump-allocation fast path: allows parallel recording
+        // workers to claim disjoint slices from the active static or dynamic slab with
+        // zero exclusive lock contention; falls through to exclusive lock only when a
+        // slab needs creation, rollover, or recycling (~once per 8 MiB).
+        {
+            SharedSrwLockGuard readLock(allocLock_);
+            if (ownerDevice_.load(std::memory_order_relaxed) == device) {
+                auto tryClaimShared = [&](Slab& cur, size_t slotIdx) noexcept -> bool {
+                    if (!cur.resource || !cur.mapped) {
+                        return false;
+                    }
+                    UINT64 curPos = cur.cursor.load(std::memory_order_relaxed);
+                    for (;;) {
+                        const UINT64 off = alignUp(curPos, alignBytes);
+                        if (off > kSlabBytes || copyBytes > kSlabBytes - off) {
+                            return false;
+                        }
+                        if (cur.cursor.compare_exchange_weak(
+                                curPos, off + copyBytes,
+                                std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                            cur.activeWriters.fetch_add(1u, std::memory_order_acq_rel);
+                            outWriterGuard = SlabWriterGuard(&cur.activeWriters);
+                            outRes = cur.resource;
+                            outMapped = cur.mapped;
+                            outOffset = off;
+                            outSlabIdx = static_cast<uint32_t>(slotIdx);
+                            outSlabGen = cur.generation.load(std::memory_order_acquire);
+                            return true;
+                        }
+                    }
+                };
+                if (!inOutIsDynamic) {
+                    if (activeStaticSlab_ < kMaxStaticSlabs &&
+                        tryClaimShared(staticSlabs_[activeStaticSlab_], activeStaticSlab_)) {
+                        return true;
+                    }
+                    if (activeStaticSlab_ >= kMaxStaticSlabs) {
+                        const size_t dynIdx = activeDynamicSlab_ % kDynamicSlabCount;
+                        if (tryClaimShared(dynamicSlabs_[dynIdx], dynIdx)) {
+                            inOutIsDynamic = true;
+                            return true;
+                        }
+                    }
+                } else {
+                    const size_t dynIdx = activeDynamicSlab_ % kDynamicSlabCount;
+                    if (tryClaimShared(dynamicSlabs_[dynIdx], dynIdx)) {
+                        return true;
+                    }
+                }
+            }
+        }
+
         struct UniqueExclusiveSrwLock {
             SRWLOCK* srw_ = nullptr;
             bool owned = false;
@@ -1398,7 +1452,7 @@ private:
             if (!slot.resource) {
                 slot.resource = std::move(created);
                 slot.mapped = mapped;
-                slot.cursor = 0ull;
+                slot.cursor.store(0ull, std::memory_order_release);
                 slot.generation.fetch_add(1ull, std::memory_order_release);
             } else if (recycledSlabs_.size() < kMaxRecycledDynamicSlabs) {
                 try {
@@ -1411,11 +1465,12 @@ private:
             }
         };
         auto claimSlice = [&](Slab& cur, size_t slotIdx) noexcept -> bool {
-            const UINT64 off = alignUp(cur.cursor, alignBytes);
+            const UINT64 curPos = cur.cursor.load(std::memory_order_relaxed);
+            const UINT64 off = alignUp(curPos, alignBytes);
             if (off > kSlabBytes || copyBytes > kSlabBytes - off) {
                 return false;
             }
-            cur.cursor = off + copyBytes;
+            cur.cursor.store(off + copyBytes, std::memory_order_release);
             cur.activeWriters.fetch_add(1u, std::memory_order_acq_rel);
             outWriterGuard = SlabWriterGuard(&cur.activeWriters);
             outRes = cur.resource;
@@ -1484,7 +1539,7 @@ private:
                     recycledSlabs_.pop_back();
                     sRecheck.resource = std::move(reused.resource);
                     sRecheck.mapped = reused.mapped;
-                    sRecheck.cursor = 0ull;
+                    sRecheck.cursor.store(0ull, std::memory_order_release);
                     sRecheck.generation.fetch_add(1ull, std::memory_order_release);
                 } else if (!sRecheck.resource) {
                     lock.Unlock();
@@ -1530,7 +1585,7 @@ private:
             if (reusableIdx < kDynamicSlabCount) {
                 activeDynamicSlab_ = reusableIdx;
                 Slab& next = dynamicSlabs_[activeDynamicSlab_];
-                next.cursor = 0ull;
+                next.cursor.store(0ull, std::memory_order_release);
                 next.generation.fetch_add(1ull, std::memory_order_release);
             } else if (detachableIdx < kDynamicSlabCount) {
                 activeDynamicSlab_ = detachableIdx;
@@ -2054,17 +2109,27 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
     };
 
     // 1) Try registered native BUFFER at exact base or element-aligned enclosing offset.
-    if (registry_) {
+    const auto& prePeekHint = srv_backing::ThreadLocalBufferPrePeekHint();
+    const bool hasMatchingPrePeek = prePeekHint.active && prePeekHint.titleAddr == titleAddr;
+    const UINT64 cachedBaseAliasAddr = hasMatchingPrePeek ? prePeekHint.aliasedAddr : 0ull;
+    if (registry_ && !(hasMatchingPrePeek && !prePeekHint.peekHit)) {
         ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
         ScarlettResourceAddressRegistry::SpanMetadata peekMeta{};
         UINT64 lookupBufAddr = titleAddr;
-        bool peekHit = registry_->TryPeekAnyMetadata(titleAddr, peekMeta, D3D12_RESOURCE_DIMENSION_BUFFER);
-        if (!peekHit) {
-            const UINT64 aliasedAddr = TranslateScarlettUmaAlias(titleAddr);
-            if (aliasedAddr != 0ull && aliasedAddr != titleAddr &&
-                registry_->TryPeekAnyMetadata(aliasedAddr, peekMeta, D3D12_RESOURCE_DIMENSION_BUFFER)) {
-                lookupBufAddr = aliasedAddr;
-                peekHit = true;
+        bool peekHit = false;
+        if (hasMatchingPrePeek && prePeekHint.peekHit) {
+            peekHit = true;
+            lookupBufAddr = prePeekHint.lookupAddr;
+            peekMeta.hasNative = prePeekHint.hasNative;
+        } else {
+            peekHit = registry_->TryPeekAnyMetadata(titleAddr, peekMeta, D3D12_RESOURCE_DIMENSION_BUFFER);
+            if (!peekHit) {
+                const UINT64 aliasedAddr = TranslateScarlettUmaAlias(titleAddr);
+                if (aliasedAddr != 0ull && aliasedAddr != titleAddr &&
+                    registry_->TryPeekAnyMetadata(aliasedAddr, peekMeta, D3D12_RESOURCE_DIMENSION_BUFFER)) {
+                    lookupBufAddr = aliasedAddr;
+                    peekHit = true;
+                }
             }
         }
         bool resolvedHit = false;
@@ -2075,7 +2140,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
             resolveOpts.includeNative = true;
             resolvedHit = registry_->ResolveAny(lookupBufAddr, resolved, resolveOpts);
             if (!resolvedHit && lookupBufAddr == titleAddr) {
-                const UINT64 aliasedAddr = TranslateScarlettUmaAlias(titleAddr);
+                const UINT64 aliasedAddr = cachedBaseAliasAddr ? cachedBaseAliasAddr : TranslateScarlettUmaAlias(titleAddr);
                 if (aliasedAddr != 0ull && aliasedAddr != titleAddr) {
                     resolvedHit = registry_->ResolveAny(aliasedAddr, resolved, resolveOpts);
                 }
@@ -2101,19 +2166,16 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                                 effectiveNumElements, effectiveNumElements, resolved.offset, false,
                                 resolved.exactBase ? bufExact_ : bufInterval_);
                         }
-                        // Unaligned offset into a registered DEFAULT/UPLOAD buffer (e.g. +8 into a
-                        // 16-byte structured/raw table): emit a 4-byte-aligned RAW SRV on the live
+                        // Unaligned offset into a registered DEFAULT/UPLOAD buffer (including 12-byte
+                        // RGB32 typed vertex/geometry streams at 16-byte-aligned ring offsets, +8B raw
+                        // views, and structured tables): emit a 4-byte-aligned RAW SRV on the live
                         // native buffer so DecodePendingRawSrvSnapshot routes it through a live GPU
                         // unaligned-raw shadow copy rather than falling back to stale UmaBufferSlabPool.
                         const UINT64 totalOffBytes =
                             resolved.offset + effectiveFirstElement * elemBytes;
                         const UINT64 viewSpanBytes =
                             static_cast<UINT64>(effectiveNumElements) * elemBytes;
-                        const bool isStructuredOrRaw =
-                            (effectiveStride > 0u) ||
-                            ((effectiveFlags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u);
-                        if (isStructuredOrRaw &&
-                            ((totalOffBytes & 3ull) == 0ull) &&
+                        if (((totalOffBytes & 3ull) == 0ull) &&
                             ((viewSpanBytes & 3ull) == 0ull) &&
                             viewSpanBytes > 0ull &&
                             (viewSpanBytes / 4ull) <= static_cast<UINT64>(UINT_MAX)) {
@@ -2225,9 +2287,10 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
             UINT effectiveNumElems = effectiveNumElements;
             UINT64 sliceBytes = 0ull;
             UINT64 cpuWindowAddr = 0ull;
+            const UINT64 preWindowAlias = (viewStartBytes == 0ull) ? cachedBaseAliasAddr : 0ull;
             if (srv_backing::ProbeWindowedUmaBufferSpan(
                     rawWindowAddr, elemBytes, 0ull,
-                    effectiveNumElems, sliceBytes, cpuWindowAddr)) {
+                    effectiveNumElems, sliceBytes, cpuWindowAddr, preWindowAlias)) {
                 Microsoft::WRL::ComPtr<ID3D12Resource> slabBuf;
                 UINT64 slabFirstElem = 0ull;
                 const UINT64 slabOwnerEpoch = umaTextureResolverEpoch_.load(std::memory_order_acquire);

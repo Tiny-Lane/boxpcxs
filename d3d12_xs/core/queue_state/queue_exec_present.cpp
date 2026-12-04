@@ -2461,11 +2461,12 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                 // Reuse one Map() per shared SmallReadbackStagingPool slab across
                                 // all placed-buffer readbacks in this completion batch.
                                 struct BatchSlabMapper {
+                                    enum : size_t { kMaxOpenSlabs = 8u };
                                     struct OpenSlab {
                                         ID3D12Resource* res = nullptr;
                                         const std::byte* base = nullptr;
                                     };
-                                    OpenSlab openSlabs[4]{};
+                                    OpenSlab openSlabs[kMaxOpenSlabs]{};
                                     size_t openCount = 0u;
                                     ~BatchSlabMapper() noexcept {
                                         const D3D12_RANGE noWrites{0u, 0u};
@@ -2480,7 +2481,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                         for (size_t k = 0u; k < openCount; ++k) {
                                             if (openSlabs[k].res == res) return openSlabs[k].base;
                                         }
-                                        if (openCount >= 4u) return nullptr;
+                                        if (openCount >= kMaxOpenSlabs) return nullptr;
                                         void* ptr = nullptr;
                                         if (FAILED(res->Map(0u, nullptr, &ptr)) || !ptr) {
                                             return nullptr;
@@ -2490,6 +2491,21 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                         return bytes;
                                     }
                                 } slabMapper;
+                                // Coalesce consecutive UMA dirty notifications targeting the same
+                                // destination buffer within one completion batch to avoid repeated
+                                // exclusive rec->syncMutex acquisitions and radix/RO scans.
+                                ID3D12Resource* pendingNotifyDest = nullptr;
+                                UINT64 pendingNotifyBegin = 0ull;
+                                UINT64 pendingNotifyEnd = 0ull;
+                                const auto flushUmaNotify = [&]() noexcept {
+                                    if (pendingNotifyEnd > pendingNotifyBegin && pendingNotifyBegin >= 0x10000ull) {
+                                        NoteGpuReadbackLandedIntoTitleRange(
+                                            pendingNotifyDest, pendingNotifyBegin, pendingNotifyEnd - pendingNotifyBegin);
+                                    }
+                                    pendingNotifyDest = nullptr;
+                                    pendingNotifyBegin = 0ull;
+                                    pendingNotifyEnd = 0ull;
+                                };
                                 const bool useBatchSlabMap = (readbacks.size() >= 2u);
                                  for (size_t i = 0; i < readbacks.size(); ++i) {
                                      const auto& readback = readbacks[i];
@@ -2508,10 +2524,21 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                      if (publishHr == S_OK && readback.notifyUmaDirtyOnPublish &&
                                          pubInfo.copiedBytes > 0ull &&
                                          pubInfo.maxChangedRawEnd > pubInfo.minChangedRawVa) {
-                                         NoteGpuReadbackLandedIntoTitleRange(
-                                             readback.destination.Get(),
-                                             pubInfo.minChangedRawVa,
-                                             pubInfo.maxChangedRawEnd - pubInfo.minChangedRawVa);
+                                         ID3D12Resource* const dst = readback.destination.Get();
+                                         const bool canMerge =
+                                             (pendingNotifyEnd > pendingNotifyBegin) &&
+                                             (pendingNotifyDest == dst) &&
+                                             (pubInfo.minChangedRawVa <= pendingNotifyEnd + 65536ull) &&
+                                             (pubInfo.maxChangedRawEnd + 65536ull >= pendingNotifyBegin);
+                                         if (canMerge) {
+                                             pendingNotifyBegin = (std::min)(pendingNotifyBegin, pubInfo.minChangedRawVa);
+                                             pendingNotifyEnd = (std::max)(pendingNotifyEnd, pubInfo.maxChangedRawEnd);
+                                         } else {
+                                             flushUmaNotify();
+                                             pendingNotifyDest = dst;
+                                             pendingNotifyBegin = pubInfo.minChangedRawVa;
+                                             pendingNotifyEnd = pubInfo.maxChangedRawEnd;
+                                         }
                                      }
                                     static std::atomic<uint64_t> s_placedFootprintReadbackTrace{0};
                                     if (pc_compat::ShouldSampleHotTrace(s_placedFootprintReadbackTrace, FAILED(publishHr))) {
@@ -2525,6 +2552,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                     }
                                     if (FAILED(publishHr) && SUCCEEDED(status)) status = publishHr;
                                 }
+                                flushUmaNotify();
                                 if (FAILED(status)) return status;
                                 for (const auto& w32 : writes32) {
                                     if (!TryPublishDeferredCompletionDword(

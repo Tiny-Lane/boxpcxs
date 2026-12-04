@@ -696,6 +696,19 @@ bool InitializeBufferRecordLocked(
         rec.roSummaryCanonLastPage = 0ull;
         rec.roSummaryAliasFirstPage = 0ull;
         rec.roSummaryAliasLastPage = 0ull;
+        rec.roSubSummaryValid = false;
+        rec.roSubFirstBlk = 0u;
+        rec.roSubLastBlk = 0u;
+        rec.roSubFaultSeq = 0ull;
+        rec.roSubSyncedEpoch = 0ull;
+        rec.roSubFirstPage = 0ull;
+        rec.roSubLastPage = 0ull;
+        rec.roSubPeerFirstPage = 0ull;
+        rec.roSubPeerLastPage = 0ull;
+        rec.roSubCanonFirstPage = 0ull;
+        rec.roSubCanonLastPage = 0ull;
+        rec.roSubAliasFirstPage = 0ull;
+        rec.roSubAliasLastPage = 0ull;
 
         // Register native title span so Phase 6B GPU-RO MarkWritten clipping stays authoritative.
         pc_compat::GpuWrittenResourceTracker::Instance().RegisterNativeTitleSpan(
@@ -1438,6 +1451,7 @@ void NoteGpuReadbackLandedIntoTitleRange(
     // misclassify our own MarkDirectStorageDirtyRange disarm as a CPU VEH fault.
     if (trackSelf && postEpoch > 0ull) {
         rec->roSummaryAllCleanArmed = false;
+        rec->roSubSummaryValid = false;
         if (wholeWasClean && rec->syncedEpoch < postEpoch) {
             rec->syncedEpoch = postEpoch;
         }
@@ -1457,7 +1471,11 @@ void NoteGpuReadbackLandedIntoTitleRange(
                 for (size_t b = roFirst; b <= roLast; ++b) {
                     if (rec->roBlocks[b].armed == 1u) {
                         rec->roBlocks[b].armed = 0u;
+                        if (rec->roBlocks[b].faultBackoff < 4u) {
+                            ++rec->roBlocks[b].faultBackoff;
+                        }
                     }
+                    rec->roBlocks[b].cleanHashStreak = 0u;
                 }
             }
         }

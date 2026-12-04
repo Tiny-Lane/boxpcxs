@@ -895,9 +895,63 @@ int main()
                     CHECK(VirtualFree(vadBuf, 0, MEM_RELEASE));
                 }
 
+                // Phase 10A: Multi-stripe (> 2 MiB) DrainXmemRangesToRadix collapses a 6 MiB
+                // XMem WriteWatch span into ONE single kernel GetWriteWatch syscall while
+                // stamping exact dirty pages in both UmaPageEpochRadix and stripe history.
+                {
+                    constexpr SIZE_T kMultiBytes = 6u * 1024u * 1024u;
+                    auto* const multiBuf = static_cast<unsigned char*>(
+                        xmemVirtAlloc(nullptr, kMultiBytes, MEM_RESERVE | MEM_COMMIT | kXbox64kPages,
+                                      kXboxGraphics40Bit, PAGE_READWRITE));
+                    CHECK(multiBuf != nullptr);
+                    const uintptr_t multiVa = reinterpret_cast<uintptr_t>(multiBuf);
+                    MEMORY_BASIC_INFORMATION multiMbi{};
+                    CHECK(VirtualQuery(multiBuf, &multiMbi, sizeof(multiMbi)) == sizeof(multiMbi));
+                    const uintptr_t multiVad = reinterpret_cast<uintptr_t>(multiMbi.AllocationBase);
+                    const pc_compat::ScarlettWriteWatchJournal::XmemPageRange multiSpan[1] = {
+                        {multiVa, multiVa + kMultiBytes, multiVad},
+                    };
+                    bool multiPrimeOk = false;
+                    const uint64_t multiPreRadix = sharedJournal.DrainXmemRangesToRadix(
+                        multiSpan, nullptr, nullptr, &multiPrimeOk);
+                    CHECK(multiPrimeOk && multiPreRadix != 0ull);
+                    const uint64_t multiPreJournal = sharedJournal.CurrentEpoch();
+
+                    multiBuf[0] = 0xA1u;
+                    multiBuf[4u * 1024u * 1024u + subPage] = 0xB2u;
+                    uint64_t multiQueried = 0ull;
+                    uint64_t multiDirty = 0ull;
+                    bool multiAllOk = false;
+                    const uint64_t multiPostRadix = sharedJournal.DrainXmemRangesToRadix(
+                        multiSpan, &multiQueried, &multiDirty, &multiAllOk);
+                    CHECK(multiAllOk && multiQueried == 1ull && multiDirty == 1ull &&
+                          multiPostRadix > multiPreRadix);
+                    CHECK(sharedRadix.RangeMaxEpoch(static_cast<uint64_t>(multiVa), subPage) > multiPreRadix);
+                    CHECK(sharedRadix.RangeMaxEpoch(
+                        static_cast<uint64_t>(multiVa + 4u * 1024u * 1024u + subPage), subPage) > multiPreRadix);
+                    CHECK(sharedRadix.RangeMaxEpoch(
+                        static_cast<uint64_t>(multiVa + 2u * 1024u * 1024u), 64u * 1024u) <= multiPreRadix);
+
+                    std::vector<Range> multiJournalDirty;
+                    uint64_t multiObs = 0ull;
+                    CHECK(sharedJournal.QueryDirtySubPages(
+                        multiBuf, kMultiBytes, multiPreJournal, multiJournalDirty, multiObs));
+                    bool sawStart = false;
+                    bool sawTail = false;
+                    for (const auto& r : multiJournalDirty) {
+                        if (r.offsetBytes == 0u && r.sizeBytes >= subPage) sawStart = true;
+                        if (r.offsetBytes <= 4u * 1024u * 1024u + subPage &&
+                            r.offsetBytes + r.sizeBytes >= 4u * 1024u * 1024u + 2u * subPage) {
+                            sawTail = true;
+                        }
+                    }
+                    CHECK(sawStart && sawTail);
+                    CHECK(VirtualFree(multiBuf, 0, MEM_RELEASE));
+                }
+
                 CHECK(VirtualFree(bufA, 0, MEM_RELEASE));
                 CHECK(VirtualFree(bufB, 0, MEM_RELEASE));
-                std::puts("PASS: Phase 7A/8A/8.5A/9A DrainAllXmemToRadix, DrainXmemRangesToRadix, same-VAD coalescing & per-span mask");
+                std::puts("PASS: Phase 7A/8A/8.5A/9A/10A DrainAllXmemToRadix, DrainXmemRangesToRadix, multi-stripe & per-span mask");
             }
         }
         if (loadedHere) {

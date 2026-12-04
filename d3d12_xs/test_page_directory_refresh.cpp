@@ -2033,6 +2033,36 @@ int main(int argc, char** argv) {
                 CHECK(words[0] == cpuGuardWord);
                 std::puts("PASS: certified single-alias xmem mapped page arms RO-guard, fast-skips unchanged reads, and uploads CPU writes on VEH fault");
             }
+            // Phase 10A: Multi-run differential Publish() on an XMem physical page exercises
+            // single-lock batched XMemCompatWriteMappedCheckedRuns while preserving gap DWORDs.
+            {
+                ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(rawVa, pageBytes);
+                D3D12_HEAP_PROPERTIES multiRbHeap{
+                    D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                    D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+                auto multiRbDesc = desc;
+                multiRbDesc.Width = sizeof(snapshots);
+                ComPtr<ID3D12Resource> multiRb;
+                CHECK(SUCCEEDED(device->CreateCommittedResource(
+                    &multiRbHeap, D3D12_HEAP_FLAG_NONE, &multiRbDesc,
+                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(multiRb.GetAddressOf()))));
+                CHECK(SUCCEEDED(allocatorB->Reset()));
+                CHECK(SUCCEEDED(listB->Reset(allocatorB.Get(), nullptr)));
+                listB->CopyBufferRegion(multiRb.Get(), 0u, gpuWriteSource.Get(), 0u, sizeof(snapshots));
+                CHECK(SUCCEEDED(listB->Close()) && waitAlias(listB.Get(), 3u));
+
+                auto multiRunReadback = oldReadback;
+                multiRunReadback.readback = multiRb;
+                const uint32_t initRawWords[3]{0x10101010u, 0x20202020u, 0x30303030u};
+                std::memcpy(raw, initRawWords, sizeof(initRawWords));
+                CHECK(multiRunReadback.CaptureMappingGeneration());
+                CHECK(multiRunReadback.Publish() == S_OK);
+                uint32_t pubRawWords[3]{};
+                std::memcpy(pubRawWords, raw, sizeof(pubRawWords));
+                CHECK(pubRawWords[0] == snapshots[3] && pubRawWords[1] == 0x20202020u &&
+                      pubRawWords[2] == snapshots[5]);
+                std::puts("PASS: Phase 10A multi-run differential Publish() via XMemCompatWriteMappedCheckedRuns preserves gap DWORD");
+            }
             newBatch = {};
             staleBatch = {};
             CHECK(map(raw, 1, nullptr) && VirtualFree(raw, 0, MEM_RELEASE) && free(2, pfns));

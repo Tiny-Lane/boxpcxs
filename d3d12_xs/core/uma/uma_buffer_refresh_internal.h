@@ -112,6 +112,9 @@ struct RoBlockState {
     // Consecutive clean hash passes survived without CPU mutation before arming
     // PAGE_READONLY (prevents VirtualProtect TLB storms on one-shot/hot buffers).
     uint8_t cleanHashStreak = 0u;
+    // Saturating count of RO faults / readback disarms on this block; drives
+    // exponential clean-pass backoff (2, 4, 8, 16) before re-arming VirtualProtect.
+    uint8_t faultBackoff = 0u;
 };
 
 struct BufferSyncRecord {
@@ -180,6 +183,21 @@ struct BufferSyncRecord {
     UINT64 roSummaryCanonLastPage = 0ull;
     UINT64 roSummaryAliasFirstPage = 0ull;
     UINT64 roSummaryAliasLastPage = 0ull;
+    // Sub-range O(1) shared-lock clean summary for large or mixed-hotness buffers
+    // where [roSubFirstBlk..roSubLastBlk] are all cleanly RO-armed or GpuOnly.
+    bool roSubSummaryValid = false;
+    size_t roSubFirstBlk = 0u;
+    size_t roSubLastBlk = 0u;
+    UINT64 roSubFaultSeq = 0ull;
+    UINT64 roSubSyncedEpoch = 0ull;
+    UINT64 roSubFirstPage = 0ull;
+    UINT64 roSubLastPage = 0ull;
+    UINT64 roSubPeerFirstPage = 0ull;
+    UINT64 roSubPeerLastPage = 0ull;
+    UINT64 roSubCanonFirstPage = 0ull;
+    UINT64 roSubCanonLastPage = 0ull;
+    UINT64 roSubAliasFirstPage = 0ull;
+    UINT64 roSubAliasLastPage = 0ull;
 
     [[nodiscard]] bool IsPageUploaded(size_t page4kIdx) const noexcept
     {

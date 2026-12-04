@@ -4,6 +4,79 @@
 #include "../view_reconcile/packed_hdr_backing.h"
 
 namespace pc_compat {
+namespace {
+
+constexpr bool IsIntegerSrvFormatForLazyNeutral(DXGI_FORMAT fmt) noexcept
+{
+    switch (fmt) {
+    case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT:
+    case DXGI_FORMAT_R32G32B32_UINT:    case DXGI_FORMAT_R32G32B32_SINT:
+    case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R16G16B16A16_SINT:
+    case DXGI_FORMAT_R32G32_UINT:       case DXGI_FORMAT_R32G32_SINT:
+    case DXGI_FORMAT_R10G10B10A2_UINT:
+    case DXGI_FORMAT_R8G8B8A8_UINT:     case DXGI_FORMAT_R8G8B8A8_SINT:
+    case DXGI_FORMAT_R16G16_UINT:       case DXGI_FORMAT_R16G16_SINT:
+    case DXGI_FORMAT_R32_UINT:          case DXGI_FORMAT_R32_SINT:
+    case DXGI_FORMAT_R8G8_UINT:         case DXGI_FORMAT_R8G8_SINT:
+    case DXGI_FORMAT_R16_UINT:          case DXGI_FORMAT_R16_SINT:
+    case DXGI_FORMAT_R8_UINT:           case DXGI_FORMAT_R8_SINT:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool TryBuildNeutralLazyTexSrvDesc(
+    const D3D12_RESOURCE_DESC& plannedDesc,
+    const D3D12_SHADER_RESOURCE_VIEW_DESC* effDesc,
+    D3D12_SHADER_RESOURCE_VIEW_DESC& outDesc) noexcept
+{
+    outDesc = {};
+    if (plannedDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+        plannedDesc.SampleDesc.Count > 1u ||
+        (effDesc && effDesc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER)) {
+        return false;
+    }
+    const DXGI_FORMAT fmt = (effDesc && effDesc->Format != DXGI_FORMAT_UNKNOWN)
+        ? effDesc->Format : plannedDesc.Format;
+    if (IsIntegerSrvFormatForLazyNeutral(fmt)) {
+        return false;
+    }
+    D3D12_SRV_DIMENSION dim = (effDesc && effDesc->ViewDimension != D3D12_SRV_DIMENSION_UNKNOWN)
+        ? effDesc->ViewDimension : D3D12_SRV_DIMENSION_UNKNOWN;
+    if (dim == D3D12_SRV_DIMENSION_UNKNOWN) {
+        if (plannedDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+            dim = (plannedDesc.DepthOrArraySize > 1u)
+                ? D3D12_SRV_DIMENSION_TEXTURE1DARRAY : D3D12_SRV_DIMENSION_TEXTURE1D;
+        } else if (plannedDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+            dim = D3D12_SRV_DIMENSION_TEXTURE3D;
+        } else {
+            dim = (plannedDesc.DepthOrArraySize > 1u)
+                ? D3D12_SRV_DIMENSION_TEXTURE2DARRAY : D3D12_SRV_DIMENSION_TEXTURE2D;
+        }
+    }
+    if (dim == D3D12_SRV_DIMENSION_TEXTURE2DMS || dim == D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY) {
+        return false;
+    }
+    outDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    outDesc.ViewDimension = dim;
+    outDesc.Shader4ComponentMapping = (effDesc && effDesc->Shader4ComponentMapping != 0u)
+        ? effDesc->Shader4ComponentMapping : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    switch (dim) {
+    case D3D12_SRV_DIMENSION_TEXTURE1D:        outDesc.Texture1D = {0u, 1u, 0.0f}; return true;
+    case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:   outDesc.Texture1DArray = {0u, 1u, 0u, 1u, 0.0f}; return true;
+    case D3D12_SRV_DIMENSION_TEXTURE2D:        outDesc.Texture2D = {0u, 1u, 0u, 0.0f}; return true;
+    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:   outDesc.Texture2DArray = {0u, 1u, 0u, 1u, 0u, 0.0f}; return true;
+    case D3D12_SRV_DIMENSION_TEXTURE3D:        outDesc.Texture3D = {0u, 1u, 0.0f}; return true;
+    case D3D12_SRV_DIMENSION_TEXTURECUBE:      outDesc.TextureCube = {0u, 1u, 0.0f}; return true;
+    case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: outDesc.TextureCubeArray = {0u, 1u, 0u, 1u, 0.0f}; return true;
+    default:                                   return false;
+    }
+}
+
+} // namespace
 
 bool ScarlettDescriptorBridge::ResolvePlacedGpuAliasTargetForSrv(
     ScarlettResource* sr,
@@ -254,8 +327,15 @@ HRESULT ScarlettDescriptorBridge::RecordLazyShaderResourceView(ScarlettResource*
         lazySlot.rawDesc = rawCopy;
     }
 
+    const D3D12_RESOURCE_DESC plannedDesc = sr->PlannedNativeDesc();
     const D3D12_SHADER_RESOURCE_VIEW_DESC nullSrv = srvDiag.requiresCrossFormatSrvBacking
-        ? *effDesc : MakeNullSrvDesc(sr->PlannedNativeDesc(), effDesc);
+        ? *effDesc : MakeNullSrvDesc(plannedDesc, effDesc);
+    D3D12_SHADER_RESOURCE_VIEW_DESC neutralLazySrv{};
+    ID3D12Resource* neutralLazyRes = nullptr;
+    if (TryBuildNeutralLazyTexSrvDesc(plannedDesc, effDesc, neutralLazySrv)) {
+        neutralLazyRes = ResolveNeutralDeferredTexResource(
+            neutralLazySrv.ViewDimension, neutralLazySrv.Format);
+    }
     BridgeSharedLockGuard lock(*this);
     const Span span = FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
     if (!span.heap) {
@@ -270,7 +350,11 @@ HRESULT ScarlettDescriptorBridge::RecordLazyShaderResourceView(ScarlettResource*
     span.heap->InvalidateWriteMemo(span.index);
     (void)ResetNativeViewLocked(*span.heap, span.index);
     span.heap->SetEncodedStride(span.index, ViewStride(effDesc));
-    device_->CreateShaderResourceView(nullptr, &nullSrv, nativeSlot);
+    if (neutralLazyRes != nullptr) {
+        device_->CreateShaderResourceView(neutralLazyRes, &neutralLazySrv, nativeSlot);
+    } else {
+        device_->CreateShaderResourceView(nullptr, &nullSrv, nativeSlot);
+    }
     if (span.heap->HasRawTwinStaging()) {
         CopyNullRawTwinToHandle(*span.heap, span.heap->RawTwinStagingCpuAt(span.index));
     }
@@ -288,10 +372,8 @@ HRESULT ScarlettDescriptorBridge::RecordLazyShaderResourceView(ScarlettResource*
     }
     {
         std::unique_lock heapLock(span.heap->heapMutex_);
-        if (!span.heap->uavShadowSlots_.empty()) {
-            if (span.heap->EraseUavShadowLocked(span.index)) {
-                span.heap->SyncUavShadowCountLocked();
-            }
+        if (span.heap->EraseUavShadowLocked(span.index)) {
+            span.heap->SyncUavShadowCountLocked();
         }
         if (!span.heap->lazyUavSlots_.empty()) {
             if (span.heap->lazyUavSlots_.erase(span.index) != 0u) {
@@ -404,10 +486,8 @@ HRESULT ScarlettDescriptorBridge::RecordLazyUnorderedAccessView(ScarlettResource
     }
     {
         std::unique_lock heapLock(span.heap->heapMutex_);
-        if (!span.heap->uavShadowSlots_.empty()) {
-            if (span.heap->EraseUavShadowLocked(span.index)) {
-                span.heap->SyncUavShadowCountLocked();
-            }
+        if (span.heap->EraseUavShadowLocked(span.index)) {
+            span.heap->SyncUavShadowCountLocked();
         }
         if (!span.heap->lazySrvSlots_.empty()) {
             if (span.heap->lazySrvSlots_.erase(span.index) != 0u) {

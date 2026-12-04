@@ -1528,6 +1528,10 @@ bool TryRecordTranslatedComputeOptimized(
     ApplyOptComputePipelineBindings(
         desktop, state, fallbackSamplerHeap, targetRoot, targetPso,
         plan.cs.desktopUserDataParamIndex, udCount, udDwords.data());
+    self->desktopGfxCache.InvalidatePso();
+    if (fallbackSamplerHeap != nullptr) {
+        self->desktopGfxCache.InvalidateHeapsAndRoot();
+    }
     auto bindRootVaIfChanged = [&](UINT paramIdx, D3D12_ROOT_PARAMETER_TYPE ptype,
                                    D3D12_GPU_VIRTUAL_ADDRESS gpuVa) noexcept {
         BindOptComputeRootVa(desktop, state, paramIdx, ptype, gpuVa);

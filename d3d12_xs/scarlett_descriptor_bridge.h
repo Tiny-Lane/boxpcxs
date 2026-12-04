@@ -713,6 +713,11 @@ public:
         ~DynamicTablePool() noexcept = default;
 
         mutable std::mutex mutex;
+        // Protects activeShare_ and DynamicTableLease::active*Slot_ links separately
+        // from pool.mutex so concurrent recording threads share read-only activeShare_
+        // lookups without colliding with slice allocations or retirement frees.
+        // Never nest activeShareLock_ and mutex.
+        mutable descriptor_bridge_detail::SrwLock activeShareLock_{};
         mutable std::unique_ptr<ActiveShareTables> activeShare_;
         std::atomic<UINT64> activeShareHits{0ull};
         // Lightweight lock-free diagnostics for active-lease sharing effectiveness.
@@ -1298,24 +1303,48 @@ public:
             ++retiredUavShadowCursor_;
         }
 
-        bool EraseUavShadowLocked(UINT index) noexcept
+        bool EraseRawTwinShadowLocked(UINT index) noexcept
         {
-            if (uavShadowSlots_.empty()) {
+            if (rawTwinShadowSlots_.empty()) {
                 return false;
             }
-            const auto it = uavShadowSlots_.find(index);
-            if (it == uavShadowSlots_.end()) {
+            const auto it = rawTwinShadowSlots_.find(index);
+            if (it == rawTwinShadowSlots_.end()) {
                 return false;
             }
             RetireUavShadowLocked(std::move(it->second.shadowResource));
-            uavShadowSlots_.erase(it);
+            rawTwinShadowSlots_.erase(it);
             return true;
+        }
+
+        bool EraseUavShadowLocked(UINT index) noexcept
+        {
+            bool erased = false;
+            if (!uavShadowSlots_.empty()) {
+                const auto it = uavShadowSlots_.find(index);
+                if (it != uavShadowSlots_.end()) {
+                    RetireUavShadowLocked(std::move(it->second.shadowResource));
+                    uavShadowSlots_.erase(it);
+                    erased = true;
+                }
+            }
+            if (EraseRawTwinShadowLocked(index)) {
+                erased = true;
+            }
+            return erased;
+        }
+
+        bool HasAnyUavShadowAtLocked(UINT index) const noexcept
+        {
+            return (!uavShadowSlots_.empty() && uavShadowSlots_.find(index) != uavShadowSlots_.end()) ||
+                   (!rawTwinShadowSlots_.empty() && rawTwinShadowSlots_.find(index) != rawTwinShadowSlots_.end());
         }
 
         // Requires heapMutex_. Keeps both per-heap and bridge-wide UAV shadow counters in sync.
         void SyncUavShadowCountLocked() noexcept
         {
-            const uint32_t next = static_cast<uint32_t>(uavShadowSlots_.size());
+            const uint32_t next = static_cast<uint32_t>(
+                uavShadowSlots_.size() + rawTwinShadowSlots_.size());
             const uint32_t prev = uavShadowCount_.exchange(next, std::memory_order_acq_rel);
             if (next != prev && bridgeUavShadowCounter_ != nullptr) {
                 bridgeUavShadowCounter_->fetch_add(
@@ -1344,6 +1373,16 @@ public:
         void SetUavShadowLocked(UINT index, UavShadowEntry&& entry)
         {
             auto [it, inserted] = uavShadowSlots_.try_emplace(index, std::move(entry));
+            if (!inserted) {
+                RetireUavShadowLocked(std::move(it->second.shadowResource));
+                it->second = std::move(entry);
+            }
+            SyncUavShadowCountLocked();
+        }
+
+        void SetRawTwinShadowLocked(UINT index, UavShadowEntry&& entry)
+        {
+            auto [it, inserted] = rawTwinShadowSlots_.try_emplace(index, std::move(entry));
             if (!inserted) {
                 RetireUavShadowLocked(std::move(it->second.shadowResource));
                 it->second = std::move(entry);
@@ -1474,6 +1513,7 @@ public:
         UINT metaWordCount_ = 0;
         std::vector<ClearMetadata> clearViews_;
         std::unordered_map<UINT, UavShadowEntry> uavShadowSlots_;
+        std::unordered_map<UINT, UavShadowEntry> rawTwinShadowSlots_;
         std::atomic<uint32_t> uavShadowCount_{0};
         std::atomic<int64_t>* bridgeUavShadowCounter_ = nullptr;
         // Keep recently replaced/erased UAV shadow resources alive across in-flight frames
@@ -2388,8 +2428,7 @@ private:
         if (span.heap->HasMetaBit(span.index)) {
             span.heap->InvalidateWriteMemo(span.index);
             std::unique_lock heapLock(span.heap->heapMutex_);
-            if (!span.heap->uavShadowSlots_.empty() &&
-                span.heap->EraseUavShadowLocked(span.index)) {
+            if (span.heap->EraseUavShadowLocked(span.index)) {
                 span.heap->SyncUavShadowCountLocked();
             }
             if (!span.heap->lazyUavSlots_.empty() &&
@@ -3038,7 +3077,8 @@ private:
                                            D3D12_CPU_DESCRIPTOR_HANDLE dstRawStaging = {},
                                            ComPtr<ID3D12Resource>* outExtraShadowRes = nullptr,
                                            CbvSnapshotPtr* outCbvSnapshot = nullptr,
-                                           uint64_t* outTitleVa = nullptr) const noexcept;
+                                           uint64_t* outTitleVa = nullptr,
+                                           UavShadowEntry* outRawTwinShadowEntry = nullptr) const noexcept;
 
     struct BridgeSharedLockGuard final {
         const ScarlettDescriptorBridge& owner;
@@ -3263,7 +3303,9 @@ private:
                                           const CpuMirrorToken* materializedToken = nullptr) const noexcept;
 
     // The view stripe protects all native publication and write-memo invalidation.
-    static void UpdateSlotShadowLocked(Heap& heap, UINT slot, UavShadowEntry shadow) noexcept;
+    static void UpdateSlotShadowLocked(Heap& heap, UINT slot, UavShadowEntry shadow,
+                                       UavShadowEntry rawTwinShadow = {}) noexcept;
+    static void AttachRawTwinShadowLocked(Heap& heap, UINT slot, UavShadowEntry rawTwinShadow) noexcept;
     static void PublishPendingMirrorSigLocked(Heap& heap, UINT slot, uint64_t sig,
                                                bool committed) noexcept;
     void WriteDeferredSrvToSlotLocked(Heap& heap, UINT slot, ID3D12Resource* resource,

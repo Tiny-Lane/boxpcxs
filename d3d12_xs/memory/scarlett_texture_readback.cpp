@@ -271,6 +271,53 @@ UINT64 ResolveCpuVaWithoutVirtualQuery(
     return target;
 }
 
+struct XMemCompatWriteRunAbi {
+    UINT64 offsetInPage;
+    const void* src;
+    SIZE_T bytes;
+};
+
+using WriteMappedCheckedRunsFn = BOOL(WINAPI*)(
+    UINT64 pageTitleVa, UINT64 pageCpuVa, UINT64 pageIdentity, SIZE_T pageSpanBytes,
+    const XMemCompatWriteRunAbi* runs, SIZE_T runCount);
+using CommitMappedRangeFn = BOOL(WINAPI*)(UINT64 cpuVa, SIZE_T bytes);
+
+struct ReadbackXmemExtraApi {
+    WriteMappedCheckedRunsFn writeRuns = nullptr;
+    CommitMappedRangeFn commitMappedRange = nullptr;
+};
+
+ReadbackXmemExtraApi ResolveReadbackXmemExtraApi() noexcept
+{
+    static std::atomic<WriteMappedCheckedRunsFn> s_writeRuns{nullptr};
+    static std::atomic<CommitMappedRangeFn> s_commitMapped{nullptr};
+    static std::atomic<HMODULE> s_checkedMod{nullptr};
+    auto wr = s_writeRuns.load(std::memory_order_acquire);
+    auto cm = s_commitMapped.load(std::memory_order_acquire);
+    if (!wr || !cm) {
+        if (const HMODULE mod = ::GetModuleHandleW(L"xmem.dll")) {
+            if (mod != s_checkedMod.load(std::memory_order_acquire)) {
+                if (!wr) {
+                    wr = reinterpret_cast<WriteMappedCheckedRunsFn>(
+                        ::GetProcAddress(mod, "XMemCompatWriteMappedCheckedRuns"));
+                    if (wr) {
+                        s_writeRuns.store(wr, std::memory_order_release);
+                    }
+                }
+                if (!cm) {
+                    cm = reinterpret_cast<CommitMappedRangeFn>(
+                        ::GetProcAddress(mod, "XMemCompatCommitMappedRange"));
+                    if (cm) {
+                        s_commitMapped.store(cm, std::memory_order_release);
+                    }
+                }
+                s_checkedMod.store(mod, std::memory_order_release);
+            }
+        }
+    }
+    return {wr, cm};
+}
+
 bool CapturePhysicalIdentityWithApi(
     const mapped_identity::Api& api,
     UINT64 raw,
@@ -445,16 +492,26 @@ try
     const size_t expectedPages = static_cast<size_t>(
         (((startVa + span - 1ull) >> 16u) - (startVa >> 16u)) + 1ull);
     pages->reserve(expectedPages);
+    const auto extraApi = ResolveReadbackXmemExtraApi();
     CachedCpuAccessRegion accessCache{};
     UINT64 cur = startVa;
     UINT64 remaining = span;
     while (remaining) {
         const UINT64 chunk = (std::min)(remaining, 0x10000ull - (cur & 0xffffull));
         const UINT64 resolved = ResolveCpuVaWithoutVirtualQuery(api, cur, chunk);
+        if (!resolved) {
+            return false;
+        }
+        bool readable = VerifyCpuRangeAccessCached(resolved, chunk, /*requireWritable=*/false, accessCache);
+        if (!readable && extraApi.commitMappedRange &&
+            extraApi.commitMappedRange(resolved, static_cast<SIZE_T>(chunk)) != FALSE) {
+            // A freshly bulk-mapped (>= 128 MiB) SEC_RESERVE physical pool view may
+            // be uncommitted before first CPU touch; commit only this readback span.
+            accessCache = {};
+            readable = VerifyCpuRangeAccessCached(resolved, chunk, /*requireWritable=*/false, accessCache);
+        }
         UINT64 pfn = 0;
-        if (!resolved ||
-            !VerifyCpuRangeAccessCached(resolved, chunk, /*requireWritable=*/false, accessCache) ||
-            !CapturePhysicalIdentityWithApi(api, cur, resolved, chunk, pfn)) {
+        if (!readable || !CapturePhysicalIdentityWithApi(api, cur, resolved, chunk, pfn)) {
             return false;
         }
         pages->push_back({resolved, pfn});
@@ -916,12 +973,123 @@ HRESULT PlacedBufferReadback::Publish(
         }
         return true;
     };
+    const auto extraApi = ResolveReadbackXmemExtraApi();
     bool copied = true;
     if (differential) {
-        for (const auto& run : tlDiffRuns) {
-            if (!copyRun(destRawStart + run.startByte, data + run.startByte, run.runBytes)) {
-                copied = false;
-                break;
+        if (extraApi.writeRuns && tlDiffRuns.size() >= 2u) {
+            // Coalesce all differential DWORD runs targeting the same physical 64 KiB page
+            // into ONE XMemCompatWriteMappedCheckedRuns call (1 mappingLock + 1 physicalLock
+            // + 1 QueryMappedIdentityLocked per page instead of 1 per 4-byte run!).
+            static thread_local std::vector<XMemCompatWriteRunAbi> tlPageRuns;
+            tlPageRuns.clear();
+            UINT64 batchPageIdx = UINT64_MAX;
+            UINT64 batchFirstRaw = 0ull;
+            UINT64 batchLastEnd = 0ull;
+            UINT64 batchTotalBytes = 0ull;
+            const auto flushPageBatch = [&]() noexcept -> bool {
+                if (tlPageRuns.empty()) {
+                    return true;
+                }
+                if (batchPageIdx >= resolvedCpuPages_->size()) {
+                    tlPageRuns.clear();
+                    return false;
+                }
+                const auto& saved = (*resolvedCpuPages_)[static_cast<size_t>(batchPageIdx)];
+                const UINT64 pageStart = (std::max)(destRawStart, batchFirstRaw & ~0xffffull);
+                const UINT64 spanBytes = batchLastEnd - batchFirstRaw;
+                const UINT64 spanCpuVa = saved.cpuVa + (batchFirstRaw - pageStart);
+                const UINT64 spanPfn = saved.physicalPfn + ((batchFirstRaw >> 12u) - (pageStart >> 12u));
+                const bool ok = extraApi.writeRuns(
+                    batchFirstRaw, spanCpuVa, spanPfn, static_cast<SIZE_T>(spanBytes),
+                    tlPageRuns.data(), tlPageRuns.size()) != FALSE;
+                if (ok) {
+                    if (observer) {
+                        for (const auto& r : tlPageRuns) {
+                            observer(context, batchFirstRaw + r.offsetInPage,
+                                     static_cast<const std::byte*>(r.src), static_cast<size_t>(r.bytes));
+                        }
+                    }
+                    copiedBytes += batchTotalBytes;
+                }
+                tlPageRuns.clear();
+                batchPageIdx = UINT64_MAX;
+                batchFirstRaw = 0ull;
+                batchLastEnd = 0ull;
+                batchTotalBytes = 0ull;
+                return ok;
+            };
+
+            for (const auto& run : tlDiffRuns) {
+                UINT64 raw = destRawStart + static_cast<UINT64>(run.startByte);
+                const std::byte* src = data + run.startByte;
+                UINT64 rem = run.runBytes;
+                while (rem > 0ull) {
+                    const UINT64 chunk = (std::min)(rem, 0x10000ull - (raw & 0xffffull));
+                    const UINT64 pageIdx = (raw >> 16u) - (destRawStart >> 16u);
+                    if (pageIdx >= resolvedCpuPages_->size()) {
+                        copied = false;
+                        break;
+                    }
+                    const auto& saved = (*resolvedCpuPages_)[static_cast<size_t>(pageIdx)];
+                    if (saved.physicalPfn != 0ull) {
+                        if (!tlPageRuns.empty() && pageIdx != batchPageIdx) {
+                            if (!flushPageBatch()) {
+                                copied = false;
+                                break;
+                            }
+                        }
+                        if (tlPageRuns.empty()) {
+                            batchPageIdx = pageIdx;
+                            batchFirstRaw = raw;
+                            batchLastEnd = raw + chunk;
+                            batchTotalBytes = 0ull;
+                        }
+                        try {
+                            tlPageRuns.push_back(XMemCompatWriteRunAbi{
+                                raw - batchFirstRaw, src, static_cast<SIZE_T>(chunk)});
+                        } catch (...) {
+                            if (!flushPageBatch() || !copyRun(raw, src, chunk)) {
+                                copied = false;
+                                break;
+                            }
+                            raw += chunk;
+                            src += chunk;
+                            rem -= chunk;
+                            continue;
+                        }
+                        if (raw + chunk > batchLastEnd) {
+                            batchLastEnd = raw + chunk;
+                        }
+                        batchTotalBytes += chunk;
+                    } else {
+                        if (!tlPageRuns.empty() && !flushPageBatch()) {
+                            copied = false;
+                            break;
+                        }
+                        if (!copyRun(raw, src, chunk)) {
+                            copied = false;
+                            break;
+                        }
+                    }
+                    raw += chunk;
+                    src += chunk;
+                    rem -= chunk;
+                }
+                if (!copied) {
+                    break;
+                }
+            }
+            if (copied && !tlPageRuns.empty()) {
+                copied = flushPageBatch();
+            } else {
+                tlPageRuns.clear();
+            }
+        } else {
+            for (const auto& run : tlDiffRuns) {
+                if (!copyRun(destRawStart + run.startByte, data + run.startByte, run.runBytes)) {
+                    copied = false;
+                    break;
+                }
             }
         }
     } else {

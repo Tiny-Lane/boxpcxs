@@ -1136,6 +1136,7 @@ public:
         }
         if (boundInternalCs && scList) {
             scList->computeRecording.InvalidateDesktopPipeline();
+            scList->desktopGfxCache.InvalidatePso();
             scList->NotifyIndirectClampBarrierOrWrite(nullptr);
         }
     }
@@ -1187,6 +1188,7 @@ public:
         ExecuteBlasBatch(dev.Get(), dev5.Get(), scList, list4.Get(), blasRun, boundInternalCs);
         if (boundInternalCs && scList) {
             scList->computeRecording.InvalidateDesktopPipeline();
+            scList->desktopGfxCache.InvalidatePso();
             scList->NotifyIndirectClampBarrierOrWrite(nullptr);
         }
         return S_OK;
@@ -1238,6 +1240,7 @@ public:
                     ExecuteBlasBatch(dev.Get(), dev5.Get(), scList, list4.Get(), one, boundCs, /*forceAll=*/true);
                     if (boundCs && scList) {
                         scList->computeRecording.InvalidateDesktopPipeline();
+                        scList->desktopGfxCache.InvalidatePso();
                         scList->NotifyIndirectClampBarrierOrWrite(nullptr);
                     }
                 }

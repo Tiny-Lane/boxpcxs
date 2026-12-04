@@ -3,12 +3,21 @@
 namespace pc_compat {
 
 void ScarlettDescriptorBridge::UpdateSlotShadowLocked(
-    Heap& heap, UINT slot, UavShadowEntry shadow) noexcept
+    Heap& heap, UINT slot, UavShadowEntry shadow, UavShadowEntry rawTwinShadow) noexcept
 {
+    if (!shadow.shadowResource && rawTwinShadow.shadowResource) {
+        shadow = std::move(rawTwinShadow);
+        rawTwinShadow = {};
+    }
     if (shadow.shadowResource) {
         std::unique_lock heapLock(heap.heapMutex_);
         try {
             heap.SetUavShadowLocked(slot, std::move(shadow));
+            if (rawTwinShadow.shadowResource) {
+                heap.SetRawTwinShadowLocked(slot, std::move(rawTwinShadow));
+            } else if (heap.EraseRawTwinShadowLocked(slot)) {
+                heap.SyncUavShadowCountLocked();
+            }
             heap.SetMetaBit(slot);
         } catch (const std::bad_alloc&) {
         }
@@ -16,6 +25,34 @@ void ScarlettDescriptorBridge::UpdateSlotShadowLocked(
                heap.uavShadowCount_.load(std::memory_order_acquire) != 0u) {
         std::unique_lock heapLock(heap.heapMutex_);
         heap.EraseUavShadowAndRefreshMetaLocked(slot);
+    }
+}
+
+void ScarlettDescriptorBridge::AttachRawTwinShadowLocked(
+    Heap& heap, UINT slot, UavShadowEntry rawTwinShadow) noexcept
+{
+    if (rawTwinShadow.shadowResource) {
+        std::unique_lock heapLock(heap.heapMutex_);
+        try {
+            if (heap.uavShadowSlots_.find(slot) == heap.uavShadowSlots_.end()) {
+                heap.SetUavShadowLocked(slot, std::move(rawTwinShadow));
+            } else {
+                heap.SetRawTwinShadowLocked(slot, std::move(rawTwinShadow));
+            }
+            heap.SetMetaBit(slot);
+        } catch (const std::bad_alloc&) {
+        }
+    } else if (heap.HasMetaBit(slot) &&
+               heap.uavShadowCount_.load(std::memory_order_acquire) != 0u) {
+        std::unique_lock heapLock(heap.heapMutex_);
+        if (heap.EraseRawTwinShadowLocked(slot)) {
+            heap.SyncUavShadowCountLocked();
+            if (!heap.HasAnyUavShadowAtLocked(slot) &&
+                heap.lazyUavSlots_.find(slot) == heap.lazyUavSlots_.end() &&
+                heap.lazySrvSlots_.find(slot) == heap.lazySrvSlots_.end()) {
+                heap.ClearMetaBit(slot);
+            }
+        }
     }
 }
 
@@ -250,6 +287,7 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
             ComPtr<ID3D12Resource> retainedCounter;
             uint32_t encodedStride = 0u;
             UavShadowEntry shadowEntry{};
+            UavShadowEntry rawTwinShadowEntry{};
             D3D12_SHADER_RESOURCE_VIEW_DESC matSrvDesc{};
             CbvSnapshotPtr cbvSnapshot;
             const D3D12_CPU_DESCRIPTOR_HANDLE matPrimary = copyVisible ? dstVis : dstStaging;
@@ -264,7 +302,8 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
                 MaterializeCpuMirrorTokenIntoSlot(
                     realTok, matPrimary, matStaging,
                     retainedRes, retainedCounter, encodedStride,
-                    &shadowEntry, &matSrvDesc, false, rawHeap, rawPrimary, rawStaging, nullptr, &cbvSnapshot)) {
+                    &shadowEntry, &matSrvDesc, false, rawHeap, rawPrimary, rawStaging, nullptr, &cbvSnapshot,
+                    nullptr, &rawTwinShadowEntry)) {
                 const bool unordered = effKind == kCpuMirrorKindUav || effKind == kCpuMirrorKindLazyUav;
                 displacedView = InstallResolvedSlotViewLocked(
                     heap, slot, retainedRes.Get(), retainedCounter.Get(), unordered,
@@ -287,7 +326,7 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
                     }
                 }
                 heap.SetEncodedStride(slot, encodedStride);
-                UpdateSlotShadowLocked(heap, slot, shadowEntry);
+                UpdateSlotShadowLocked(heap, slot, std::move(shadowEntry), std::move(rawTwinShadowEntry));
                 heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
                 PublishPendingMirrorSigLocked(heap, slot, mirrorSig, true);
                 heap.ClearDeferredTexPending(slot);

@@ -193,53 +193,32 @@ bool ScarlettWriteWatchJournal::SampleStripe(uintptr_t start, uintptr_t end, boo
             }
         };
 
-        ULONG_PTR probeCount = 0u;
-        const bool probeOk = probeCleanNoReset(runStart, runEnd, runUseXmem, probeCount);
-        if (probeOk && probeCount == 0u) {
-            finishBatchClean = true;
-            releaseInFlight();
-            return true;
-        }
         if (runIsMerged) {
+            ULONG_PTR probeCount = 0u;
+            const bool probeOk = probeCleanNoReset(runStart, runEnd, runUseXmem, probeCount);
+            if (probeOk && probeCount == 0u) {
+                finishBatchClean = true;
+                releaseInFlight();
+                return true;
+            }
             finishBatchClean = false;
             releaseInFlight();
             allowCoalesce = false;
             continue;
         }
-        if (!probeOk) {
-            finishBatchClean = false;
-            releaseInFlight();
-            return false;
-        }
 
-        // Dirty 4 KiB pages exist for [start, end): keep probeInFlight held across
-        // atomic reset + stripe.pages publication so no concurrent clean probe slips
-        // between WRITE_WATCH_FLAG_RESET and askingSeq_ publication.
+        // Single-syscall direct WRITE_WATCH_FLAG_RESET path:
+        // When clean (count == 0), GetWriteWatch(WRITE_WATCH_FLAG_RESET) performs
+        // zero writes and costs the same as a non-reset probe; when dirty, this
+        // eliminates the duplicate kernel syscall + 32-node std::map pre-allocation!
+        // Keep probeInFlight held across atomic reset + radix/history publication.
         struct InFlightGuard {
             decltype(releaseInFlight)& fn;
             ~InFlightGuard() noexcept { fn(); }
         } inFlightGuard{releaseInFlight};
 
-        const uintptr_t firstPage = AlignDown(start, kPageBytes);
         const auto bytes = end - start;
         auto* const address = reinterpret_cast<void*>(start);
-
-        // Allocate journal slots before resetting the OS bits. Publishing an
-        // observation after reset requires no allocation.
-        {
-            std::unique_lock history(stripe.history);
-            auto entry = stripe.pages.lower_bound(firstPage);
-            for (uintptr_t page = firstPage; page < end; page += kPageBytes) {
-                if (entry == stripe.pages.end() || entry->first != page) {
-                    entry = stripe.pages.emplace_hint(entry, page, SubPageEpochs{});
-                }
-                ++entry;
-                if (end - page <= kPageBytes) {
-                    break;
-                }
-            }
-        }
-
         ULONG_PTR count = (end - start) / kSubPageBytes;
         bool queried = false;
         if (useXmem) {
@@ -250,18 +229,10 @@ bool ScarlettWriteWatchJournal::SampleStripe(uintptr_t start, uintptr_t end, boo
                                     &granularity) == 0 && granularity == kSubPageBytes;
         }
         if (!queried) {
-            std::unique_lock history(stripe.history);
-            auto entry = stripe.pages.lower_bound(firstPage);
-            while (entry != stripe.pages.end() && entry->first < end) {
-                if (std::ranges::all_of(entry->second, [](uint64_t epoch) { return epoch == 0; })) {
-                    entry = stripe.pages.erase(entry);
-                } else {
-                    ++entry;
-                }
-            }
             return false;
         }
         if (count == 0) {
+            finishBatchClean = true;
             return true;
         }
         if (outHadDirty) {
@@ -274,20 +245,187 @@ bool ScarlettWriteWatchJournal::SampleStripe(uintptr_t start, uintptr_t end, boo
         const uint64_t radixEpoch = pageRadix.AdvanceEpoch();
         pageRadix.StampPagesBatch(scratch.data(), static_cast<size_t>(count), radixEpoch);
 
-        std::unique_lock history(stripe.history);
-        const uint64_t epoch = askingSeq_.fetch_add(1, std::memory_order_acq_rel) + 1;
-        for (ULONG_PTR i = 0; i < count; ++i) {
-            const auto page = reinterpret_cast<uintptr_t>(scratch[i]);
-            const auto logicalPage = AlignDown(page, kPageBytes);
-            if (const auto found = stripe.pages.find(logicalPage); found != stripe.pages.end()) {
-                found->second[(page - logicalPage) / kSubPageBytes] = epoch;
+        try {
+            std::unique_lock history(stripe.history);
+            const uint64_t epoch = askingSeq_.fetch_add(1, std::memory_order_acq_rel) + 1;
+            uintptr_t lastLogicalPage = 0u;
+            SubPageEpochs* lastSubEpochs = nullptr;
+            for (ULONG_PTR i = 0; i < count; ++i) {
+                const auto page = reinterpret_cast<uintptr_t>(scratch[i]);
+                const auto logicalPage = AlignDown(page, kPageBytes);
+                if (logicalPage != lastLogicalPage || !lastSubEpochs) {
+                    lastLogicalPage = logicalPage;
+                    lastSubEpochs = &stripe.pages[logicalPage];
+                }
+                (*lastSubEpochs)[(page - logicalPage) / kSubPageBytes] = epoch;
             }
+            // Publish the actual global history watermark only after the dirty records
+            // are installed. Per-stripe stamps remain monotonic for change detection.
+            uint64_t curStripeEpoch = stripe.dirtyEpoch.load(std::memory_order_relaxed);
+            while (curStripeEpoch < epoch &&
+                   !stripe.dirtyEpoch.compare_exchange_weak(
+                       curStripeEpoch, epoch,
+                       std::memory_order_release, std::memory_order_relaxed)) {
+            }
+        } catch (...) {
+            // Fail closed on OOM: bump global radix epoch so no dirty page can be missed.
+            pageRadix.StampGlobal(radixEpoch);
         }
-        // Publish the actual global history watermark only after the dirty records
-        // are installed. Per-stripe stamps remain monotonic for change detection.
-        stripe.dirtyEpoch.store(epoch, std::memory_order_release);
         return true;
     }
+}
+
+bool ScarlettWriteWatchJournal::SampleMultiStripeXmem(
+    uintptr_t start, uintptr_t end, uint64_t& ioSyscalls, bool* outHadDirty) {
+    if (outHadDirty) {
+        *outHadDirty = false;
+    }
+    if (!query_ || end <= start) {
+        return false;
+    }
+    constexpr size_t kChunkPages = 4096u;
+    constexpr size_t kMaxChunkBytes = kChunkPages * kSubPageBytes; // 16 MiB per syscall
+    constexpr uint32_t kMaxDrainsPerChunk = 16u;
+    static thread_local std::vector<void*> tlLargeDirtyBuf;
+    static thread_local std::vector<void*> tlCollectedDirty;
+    if (tlLargeDirtyBuf.size() < kChunkPages) {
+        try {
+            tlLargeDirtyBuf.resize(kChunkPages);
+        } catch (...) {
+            return false;
+        }
+    }
+
+    auto& pageRadix = UmaPageEpochRadix::SharedInstance();
+    bool anyDirty = false;
+
+    for (uintptr_t chunkStart = start; chunkStart < end; ) {
+        const size_t remBytes = end - chunkStart;
+        const size_t chunkBytes = (std::min)(remBytes, kMaxChunkBytes);
+        const uintptr_t chunkEnd = chunkStart + chunkBytes;
+
+        // Acquire probeInFlight on every stripe touched by [chunkStart, chunkEnd) in
+        // strictly ascending index order [0..31] to prevent deadlocks with concurrent callers.
+        const uint32_t stripeMask = ComputeStripeMask(chunkStart, chunkBytes);
+        uint8_t acquiredStripes[kStripeCount]{};
+        size_t acquiredCount = 0u;
+        {
+            uint32_t m = stripeMask;
+            while (m != 0u) {
+                const unsigned sIdx = static_cast<unsigned>(std::countr_zero(m));
+                m &= (m - 1u);
+                auto& stripe = stripes_[sIdx];
+                AcquireSRWLockExclusive(&stripe.ask);
+                ++stripe.waiters;
+                while (stripe.probeInFlight) {
+                    SleepConditionVariableSRW(&stripe.probeCv, &stripe.ask, INFINITE, 0);
+                }
+                --stripe.waiters;
+                stripe.probeInFlight = true;
+                ReleaseSRWLockExclusive(&stripe.ask);
+                acquiredStripes[acquiredCount++] = static_cast<uint8_t>(sIdx);
+            }
+        }
+        auto releaseMultiInFlight = [&]() noexcept {
+            for (size_t i = acquiredCount; i != 0u; --i) {
+                auto& stripe = stripes_[acquiredStripes[i - 1u]];
+                AcquireSRWLockExclusive(&stripe.ask);
+                stripe.probeInFlight = false;
+                const bool hasWaiters = (stripe.waiters != 0u);
+                ReleaseSRWLockExclusive(&stripe.ask);
+                if (hasWaiters) {
+                    WakeAllConditionVariable(&stripe.probeCv);
+                }
+            }
+        };
+        struct MultiGuard {
+            decltype(releaseMultiInFlight)& fn;
+            ~MultiGuard() noexcept { fn(); }
+        } guard{releaseMultiInFlight};
+
+        tlCollectedDirty.clear();
+        bool overflowed = false;
+        for (uint32_t pass = 0u; pass < kMaxDrainsPerChunk; ++pass) {
+            ULONG_PTR count = kChunkPages;
+            const BOOL ok = query_(
+                reinterpret_cast<const void*>(chunkStart),
+                chunkBytes,
+                tlLargeDirtyBuf.data(),
+                &count,
+                TRUE);
+            if (!ok) {
+                return false;
+            }
+            ++ioSyscalls;
+            if (count > 0u) {
+                anyDirty = true;
+                try {
+                    tlCollectedDirty.insert(
+                        tlCollectedDirty.end(), tlLargeDirtyBuf.data(), tlLargeDirtyBuf.data() + count);
+                } catch (...) {
+                    overflowed = true;
+                }
+            }
+            if (count < kChunkPages) {
+                break;
+            }
+            if (pass + 1u == kMaxDrainsPerChunk) {
+                overflowed = true;
+            }
+        }
+
+        if (overflowed) {
+            const uint64_t failEp = pageRadix.AdvanceEpoch();
+            pageRadix.StampGlobal(failEp);
+        } else if (!tlCollectedDirty.empty()) {
+            const uint64_t radixEpoch = pageRadix.AdvanceEpoch();
+            pageRadix.StampPagesBatch(tlCollectedDirty.data(), tlCollectedDirty.size(), radixEpoch);
+
+            const uint64_t journalEpoch = askingSeq_.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
+            std::array<std::vector<uintptr_t>, kStripeCount> byStripe{};
+            try {
+                for (void* p : tlCollectedDirty) {
+                    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+                    if (addr < 0x10000u) {
+                        continue;
+                    }
+                    byStripe[(addr / kStripeBytes) % kStripeCount].push_back(addr);
+                }
+                for (size_t i = 0u; i < acquiredCount; ++i) {
+                    const size_t s = acquiredStripes[i];
+                    if (byStripe[s].empty()) {
+                        continue;
+                    }
+                    auto& stripe = stripes_[s];
+                    std::unique_lock history(stripe.history);
+                    uintptr_t lastLogical = 0u;
+                    SubPageEpochs* lastSub = nullptr;
+                    for (const uintptr_t page : byStripe[s]) {
+                        const uintptr_t logicalPage = AlignDown(page, kPageBytes);
+                        if (logicalPage != lastLogical || !lastSub) {
+                            lastLogical = logicalPage;
+                            lastSub = &stripe.pages[logicalPage];
+                        }
+                        (*lastSub)[(page - logicalPage) / kSubPageBytes] = journalEpoch;
+                    }
+                    uint64_t curStripeEpoch = stripe.dirtyEpoch.load(std::memory_order_relaxed);
+                    while (curStripeEpoch < journalEpoch &&
+                           !stripe.dirtyEpoch.compare_exchange_weak(
+                               curStripeEpoch, journalEpoch,
+                               std::memory_order_release, std::memory_order_relaxed)) {
+                    }
+                }
+            } catch (...) {
+                pageRadix.StampGlobal(radixEpoch);
+            }
+        }
+        chunkStart = chunkEnd;
+    }
+
+    if (outHadDirty) {
+        *outHadDirty = anyDirty;
+    }
+    return true;
 }
 
 void ScarlettWriteWatchJournal::AppendDirtyRanges(uintptr_t start, uintptr_t end,
@@ -464,7 +602,7 @@ uint64_t ScarlettWriteWatchJournal::DrainXmemRangesToRadix(
     }
 
     try {
-        constexpr size_t kMaxSameVadGapBytes = kStripeBytes; // 2 MiB same-VAD gap coalescing
+        constexpr size_t kMaxSameVadGapBytes = 256u * 1024u; // 256 KiB compact same-VAD gap coalescing
         struct NormalizedRange {
             uintptr_t start = 0u;
             uintptr_t end = 0u;
@@ -548,6 +686,24 @@ uint64_t ScarlettWriteWatchJournal::DrainXmemRangesToRadix(
         uint64_t dirtyStripes = 0ull;
         bool allOk = true;
         const auto sampleRange = [&](uintptr_t rangeStart, uintptr_t rangeEnd) -> bool {
+            if (rangeEnd <= rangeStart) {
+                return true;
+            }
+            const uintptr_t firstSliceEnd = SliceEnd(rangeStart, rangeEnd, kStripeBytes);
+            if (firstSliceEnd < rangeEnd) {
+                // Multi-stripe span (> 2 MiB or straddling a 2 MiB boundary): drain up to
+                // 16 MiB per single kernel GetWriteWatch syscall instead of chopping into
+                // dozens of 2 MiB stripe transitions.
+                uint64_t syscalls = 0ull;
+                bool hadDirty = false;
+                if (SampleMultiStripeXmem(rangeStart, rangeEnd, syscalls, &hadDirty)) {
+                    rangesQueried += syscalls;
+                    if (hadDirty) {
+                        ++dirtyStripes;
+                    }
+                    return true;
+                }
+            }
             bool rangeOk = true;
             for (uintptr_t cur = rangeStart; cur < rangeEnd; ) {
                 const uintptr_t next = SliceEnd(cur, rangeEnd, kStripeBytes);
@@ -950,27 +1106,46 @@ void DecrementSaturating(std::atomic<uint64_t>& counter) noexcept {
     }
 }
 
+struct XMemCompatPageGuardBatchEntryAbi {
+    UINT64 physicalId;
+    UINT64 sectionMapEpoch;
+    UINT32 writableAliasCount;
+    UINT32 failReason;
+};
+
 struct XmemPageGuardBridgeApi {
+    using QueryPageGuardInfoBatchFn =
+        BOOL(WINAPI*)(UINT64, UINT32, XMemCompatPageGuardBatchEntryAbi*, UINT32*, UINT64*);
     using QueryPageGuardInfoExFn =
         BOOL(WINAPI*)(UINT64, UINT64*, UINT64*, UINT32, UINT32*, UINT64*, UINT64*, UINT32*);
     using QueryPageGuardInfoFn = BOOL(WINAPI*)(UINT64, UINT64*, UINT64*, UINT32*, UINT64*, UINT64*);
     using MappingGenFn = UINT64(WINAPI*)();
+    QueryPageGuardInfoBatchFn queryPageGuardInfoBatch = nullptr;
     QueryPageGuardInfoExFn queryPageGuardInfoEx = nullptr;
     QueryPageGuardInfoFn queryPageGuardInfo = nullptr;
     MappingGenFn mappingGen = nullptr;
 };
 
 XmemPageGuardBridgeApi ResolveXmemPageGuardBridge() noexcept {
+    static std::atomic<XmemPageGuardBridgeApi::QueryPageGuardInfoBatchFn> s_queryBatch{nullptr};
     static std::atomic<XmemPageGuardBridgeApi::QueryPageGuardInfoExFn> s_queryEx{nullptr};
     static std::atomic<XmemPageGuardBridgeApi::QueryPageGuardInfoFn> s_query{nullptr};
     static std::atomic<XmemPageGuardBridgeApi::MappingGenFn> s_gen{nullptr};
     static std::atomic<HMODULE> s_checkedMod{nullptr};
+    auto qb = s_queryBatch.load(std::memory_order_acquire);
     auto qx = s_queryEx.load(std::memory_order_acquire);
     auto q = s_query.load(std::memory_order_acquire);
     auto g = s_gen.load(std::memory_order_acquire);
-    if (!qx || !q || !g) {
+    if (!qb || !qx || !q || !g) {
         if (const HMODULE mod = GetModuleHandleW(L"xmem.dll")) {
             if (mod != s_checkedMod.load(std::memory_order_acquire)) {
+                if (!qb) {
+                    qb = reinterpret_cast<XmemPageGuardBridgeApi::QueryPageGuardInfoBatchFn>(
+                        GetProcAddress(mod, "XMemCompatQueryPageGuardInfoBatch"));
+                    if (qb) {
+                        s_queryBatch.store(qb, std::memory_order_release);
+                    }
+                }
                 if (!qx) {
                     qx = reinterpret_cast<XmemPageGuardBridgeApi::QueryPageGuardInfoExFn>(
                         GetProcAddress(mod, "XMemCompatQueryPageGuardInfoEx"));
@@ -996,7 +1171,7 @@ XmemPageGuardBridgeApi ResolveXmemPageGuardBridge() noexcept {
             }
         }
     }
-    return {qx, q, g};
+    return {qb, qx, q, g};
 }
 
 } // namespace
@@ -2883,23 +3058,75 @@ size_t ScarlettReadOnlyPageGuard::TryArmContiguousXmemSingleAliasRun(
 
     uint32_t pfnSlots[kMaxBatchArmPages]{};
     size_t candidatePages = 0u;
-    for (size_t k = 0u; k < availPages; ++k) {
-        const uint64_t page = startPage64k + static_cast<uint64_t>(k) * kPageBytes;
-        const auto st = QueryPageState(page);
-        if (st.armed || st.faultCooldownActive || (st.backedOff && !st.backoffCooldownElapsed)) {
-            break;
+    const auto api = ResolveXmemPageGuardBridge();
+    if (api.queryPageGuardInfoBatch) {
+        size_t readyPages = 0u;
+        for (size_t k = 0u; k < availPages; ++k) {
+            const uint64_t page = startPage64k + static_cast<uint64_t>(k) * kPageBytes;
+            const auto st = QueryPageState(page);
+            if (st.armed || st.faultCooldownActive || (st.backedOff && !st.backoffCooldownElapsed)) {
+                break;
+            }
+            ++readyPages;
         }
-        XmemMappedPageGuardProof proof{};
-        if (!QueryXmemMappedPageGuardProof(page, proof) ||
-            proof.writableAliasCount != 1u ||
-            proof.aliasPages[0] != page ||
-            proof.pfnSlot == kUnknownPfnSlot ||
-            proof.aliasSetHash == 0ull) {
-            break;
+        if (readyPages < 2u) {
+            return 0u;
         }
-        outProofs[k] = proof;
-        pfnSlots[k] = proof.pfnSlot;
-        ++candidatePages;
+        XMemCompatPageGuardBatchEntryAbi batchEntries[kMaxBatchArmPages]{};
+        UINT32 batchCount = 0u;
+        UINT64 batchMapGen = 0ull;
+        if (api.queryPageGuardInfoBatch(
+                startPage64k, static_cast<UINT32>(readyPages),
+                batchEntries, &batchCount, &batchMapGen) &&
+            batchMapGen != 0ull && batchCount >= 2u) {
+            const size_t usable = (std::min)(readyPages, static_cast<size_t>(batchCount));
+            for (size_t k = 0u; k < usable; ++k) {
+                const auto& be = batchEntries[k];
+                if (be.writableAliasCount != 1u || be.physicalId == 0ull || be.sectionMapEpoch == 0ull) {
+                    break;
+                }
+                const uint64_t page = startPage64k + static_cast<uint64_t>(k) * kPageBytes;
+                const uint32_t pfnSlot = EncodeXmemPfnSlot(be.physicalId);
+                if (pfnSlot == kUnknownPfnSlot) {
+                    break;
+                }
+                XmemMappedPageGuardProof proof{};
+                proof.primaryPage = page;
+                proof.aliasPages[0] = page;
+                proof.peerPage = 0ull;
+                proof.aliasSetHash = ComputeAliasSetHash(&page, 1u);
+                if (proof.aliasSetHash == 0ull) {
+                    break;
+                }
+                proof.physicalId = be.physicalId;
+                proof.sectionMapEpoch = be.sectionMapEpoch;
+                proof.observedGlobalMapGen = batchMapGen;
+                proof.pfnSlot = pfnSlot;
+                proof.writableAliasCount = 1u;
+                outProofs[k] = proof;
+                pfnSlots[k] = pfnSlot;
+                ++candidatePages;
+            }
+        }
+    } else {
+        for (size_t k = 0u; k < availPages; ++k) {
+            const uint64_t page = startPage64k + static_cast<uint64_t>(k) * kPageBytes;
+            const auto st = QueryPageState(page);
+            if (st.armed || st.faultCooldownActive || (st.backedOff && !st.backoffCooldownElapsed)) {
+                break;
+            }
+            XmemMappedPageGuardProof proof{};
+            if (!QueryXmemMappedPageGuardProof(page, proof) ||
+                proof.writableAliasCount != 1u ||
+                proof.aliasPages[0] != page ||
+                proof.pfnSlot == kUnknownPfnSlot ||
+                proof.aliasSetHash == 0ull) {
+                break;
+            }
+            outProofs[k] = proof;
+            pfnSlots[k] = proof.pfnSlot;
+            ++candidatePages;
+        }
     }
     if (candidatePages < 2u) {
         return 0u;
@@ -2913,13 +3140,28 @@ size_t ScarlettReadOnlyPageGuard::TryArmContiguousXmemSingleAliasRun(
         return 0u;
     }
 
-    const auto api = ResolveXmemPageGuardBridge();
     const uint64_t postGen = api.mappingGen ? static_cast<uint64_t>(api.mappingGen()) : 0ull;
     if (postGen == 0ull) {
         DisarmRange(startPage64k, static_cast<uint64_t>(armedCount) * kPageBytes);
         xmemDiag_.failPostGen.fetch_add(static_cast<uint64_t>(armedCount), std::memory_order_relaxed);
         return 0u;
     }
+
+    bool anyNeedPostCheck = false;
+    for (size_t k = 0u; k < armedCount; ++k) {
+        if (stillArmed[k] != 0u && postGen != outProofs[k].observedGlobalMapGen) {
+            anyNeedPostCheck = true;
+            break;
+        }
+    }
+    XMemCompatPageGuardBatchEntryAbi postEntries[kMaxBatchArmPages]{};
+    UINT32 postBatchCount = 0u;
+    UINT64 postBatchGen = 0ull;
+    const bool havePostBatch = anyNeedPostCheck && api.queryPageGuardInfoBatch &&
+        api.queryPageGuardInfoBatch(
+            startPage64k, static_cast<UINT32>(armedCount),
+            postEntries, &postBatchCount, &postBatchGen) &&
+        postBatchGen != 0ull;
 
     uint64_t verifiedPages = 0ull;
     for (size_t k = 0u; k < armedCount; ++k) {
@@ -2931,18 +3173,32 @@ size_t ScarlettReadOnlyPageGuard::TryArmContiguousXmemSingleAliasRun(
             continue;
         }
         if (postGen != proof.observedGlobalMapGen) {
-            XmemMappedPageGuardProof postProof{};
-            if (!QueryXmemMappedPageGuardProof(page, postProof) ||
-                postProof.physicalId != proof.physicalId ||
-                postProof.sectionMapEpoch != proof.sectionMapEpoch ||
-                postProof.writableAliasCount != proof.writableAliasCount ||
-                postProof.aliasSetHash != proof.aliasSetHash) {
+            bool postMatched = false;
+            if (havePostBatch && k < static_cast<size_t>(postBatchCount)) {
+                const auto& pe = postEntries[k];
+                if (pe.writableAliasCount == 1u &&
+                    pe.physicalId == proof.physicalId &&
+                    pe.sectionMapEpoch == proof.sectionMapEpoch) {
+                    proof.observedGlobalMapGen = postBatchGen;
+                    postMatched = true;
+                }
+            } else {
+                XmemMappedPageGuardProof postProof{};
+                if (QueryXmemMappedPageGuardProof(page, postProof) &&
+                    postProof.physicalId == proof.physicalId &&
+                    postProof.sectionMapEpoch == proof.sectionMapEpoch &&
+                    postProof.writableAliasCount == proof.writableAliasCount &&
+                    postProof.aliasSetHash == proof.aliasSetHash) {
+                    proof.observedGlobalMapGen = postProof.observedGlobalMapGen;
+                    postMatched = true;
+                }
+            }
+            if (!postMatched) {
                 DisarmRange(page, kPageBytes);
                 proof.primaryPage = 0ull;
                 xmemDiag_.failPostGen.fetch_add(1ull, std::memory_order_relaxed);
                 continue;
             }
-            proof.observedGlobalMapGen = postProof.observedGlobalMapGen;
         }
         if (!IsPageStillClean(page, proof.pfnSlot, armedEpoch)) {
             DisarmRange(page, kPageBytes);
@@ -3214,6 +3470,130 @@ bool ScarlettReadOnlyPageGuard::IsXmemMappedPageStillClean(
         expectedAliasCount,
         expectedHash,
         inOutObservedGlobalMapGen);
+}
+
+size_t ScarlettReadOnlyPageGuard::VerifyContiguousXmemSingleAliasRunClean(
+    std::span<const ContiguousXmemCheckBlock> blocks,
+    uint64_t curXmemGen,
+    std::span<uint8_t> outStillClean,
+    std::span<uint64_t> outNewObservedGen) const noexcept {
+    const size_t n = (std::min)(
+        blocks.size(), (std::min)(outStillClean.size(), (std::min)(outNewObservedGen.size(), kMaxBatchArmPages)));
+    if (n == 0u || curXmemGen == 0ull) {
+        return 0u;
+    }
+    for (size_t k = 0u; k < n; ++k) {
+        outStillClean[k] = 0u;
+        outNewObservedGen[k] = blocks[k].observedGlobalMapGen;
+    }
+    Slot* table = slots_.load(std::memory_order_acquire);
+    if (!table) {
+        return n;
+    }
+
+    // Pass 1: Fast lock-free slot check (and already-published cross-buffer proof reuse).
+    uint8_t needBatch[kMaxBatchArmPages]{};
+    size_t firstNeedBatch = n;
+    size_t lastNeedBatch = 0u;
+    for (size_t k = 0u; k < n; ++k) {
+        const auto& b = blocks[k];
+        if (b.primaryPage < 0x10000ull || (b.primaryPage & (kPageBytes - 1u)) != 0ull ||
+            b.roEpoch == 0ull || b.physicalId == 0ull || b.sectionMapEpoch == 0ull ||
+            b.pfnSlot == kUnknownPfnSlot || b.aliasSetHash == 0ull) {
+            continue;
+        }
+        Slot* slot = FindSlotLockFree(table, b.primaryPage);
+        if (!slot) {
+            continue;
+        }
+        const uint32_t maskedPfn = b.pfnSlot & static_cast<uint32_t>(kRoPfnMask);
+        const uint64_t meta1 = slot->meta.load(std::memory_order_acquire);
+        if (RoState(meta1) != kRoStateArmed ||
+            RoPfn(meta1) != maskedPfn ||
+            RoEpoch(meta1) != b.roEpoch) {
+            continue;
+        }
+        if (b.observedGlobalMapGen >= curXmemGen) {
+            outStillClean[k] = 1u;
+            outNewObservedGen[k] = b.observedGlobalMapGen;
+            continue;
+        }
+        uint64_t verifiedGen = 0ull;
+        if (TryVerifyXmemMappedPageLockFree(
+                b.primaryPage, b.pfnSlot, b.roEpoch,
+                b.physicalId, b.sectionMapEpoch, 1u, b.aliasSetHash,
+                curXmemGen, verifiedGen)) {
+            outStillClean[k] = 1u;
+            outNewObservedGen[k] = verifiedGen;
+            continue;
+        }
+        needBatch[k] = 1u;
+        if (firstNeedBatch == n) {
+            firstNeedBatch = k;
+        }
+        lastNeedBatch = k;
+    }
+    if (firstNeedBatch == n) {
+        return n;
+    }
+
+    const auto api = ResolveXmemPageGuardBridge();
+    if (!api.queryPageGuardInfoBatch) {
+        for (size_t k = firstNeedBatch; k <= lastNeedBatch; ++k) {
+            if (needBatch[k] == 0u) {
+                continue;
+            }
+            const auto& b = blocks[k];
+            uint64_t obsGen = b.observedGlobalMapGen;
+            if (IsXmemMappedPageStillClean(
+                    b.primaryPage, b.pfnSlot, b.roEpoch,
+                    b.physicalId, b.sectionMapEpoch, 1u, b.aliasSetHash, obsGen)) {
+                outStillClean[k] = 1u;
+                outNewObservedGen[k] = obsGen;
+            }
+        }
+        return n;
+    }
+
+    // Pass 2: Validate remaining contiguous runs via ONE single-lock XMem batch query per run.
+    size_t idx = firstNeedBatch;
+    while (idx <= lastNeedBatch) {
+        if (needBatch[idx] == 0u) {
+            ++idx;
+            continue;
+        }
+        const uint64_t runStart = blocks[idx].primaryPage;
+        size_t runLen = 1u;
+        while (idx + runLen <= lastNeedBatch &&
+               needBatch[idx + runLen] != 0u &&
+               blocks[idx + runLen].primaryPage == runStart + static_cast<uint64_t>(runLen) * kPageBytes) {
+            ++runLen;
+        }
+        XMemCompatPageGuardBatchEntryAbi batchEntries[kMaxBatchArmPages]{};
+        UINT32 batchCount = 0u;
+        UINT64 batchGen = 0ull;
+        if (api.queryPageGuardInfoBatch(
+                runStart, static_cast<UINT32>(runLen),
+                batchEntries, &batchCount, &batchGen) &&
+            batchGen != 0ull) {
+            const size_t usable = (std::min)(runLen, static_cast<size_t>(batchCount));
+            for (size_t j = 0u; j < usable; ++j) {
+                const size_t k = idx + j;
+                const auto& b = blocks[k];
+                const auto& be = batchEntries[j];
+                if (be.writableAliasCount == 1u &&
+                    be.physicalId == b.physicalId &&
+                    be.sectionMapEpoch == b.sectionMapEpoch &&
+                    ComputeAliasSetHash(&b.primaryPage, 1u) == b.aliasSetHash &&
+                    IsPageStillClean(b.primaryPage, b.pfnSlot, b.roEpoch)) {
+                    outStillClean[k] = 1u;
+                    outNewObservedGen[k] = batchGen;
+                }
+            }
+        }
+        idx += runLen;
+    }
+    return n;
 }
 
 ScarlettReadOnlyPageGuard::PageGuardState ScarlettReadOnlyPageGuard::QueryPageState(

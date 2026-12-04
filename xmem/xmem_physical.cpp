@@ -1612,6 +1612,238 @@ BOOL QueryPageGuardInfoInternal(
 
 extern "C" {
 
+struct XMemCompatPageGuardBatchEntry {
+    UINT64 physicalId;
+    UINT64 sectionMapEpoch;
+    UINT32 writableAliasCount;
+    UINT32 failReason;
+};
+
+__declspec(dllexport) BOOL WINAPI XMemCompatQueryPageGuardInfoBatch(
+    UINT64 startPageVa64k,
+    UINT32 maxPages,
+    XMemCompatPageGuardBatchEntry* outEntries,
+    UINT32* outCount,
+    UINT64* outMappingGeneration) {
+    if (outCount) *outCount = 0u;
+    if (outMappingGeneration) *outMappingGeneration = 0ull;
+    if (!outEntries || !outCount || maxPages == 0u) {
+        return FALSE;
+    }
+    constexpr UINT32 kMaxBatchPages = 128u;
+    const UINT32 limit = (std::min)(maxPages, kMaxBatchPages);
+    std::memset(outEntries, 0, static_cast<size_t>(limit) * sizeof(XMemCompatPageGuardBatchEntry));
+    if (startPageVa64k < 0x10000ull ||
+        (startPageVa64k & (kPage64KiB - 1u)) != 0ull ||
+        static_cast<UINT64>(limit) * kPage64KiB >
+            static_cast<UINT64>((std::numeric_limits<uintptr_t>::max)()) - startPageVa64k) {
+        outEntries[0].failReason = 1u;
+        return FALSE;
+    }
+
+    auto& state = State();
+    SrwSharedLock mapping(state.mappingLock);
+    SrwSharedLock physical(state.physicalLock);
+    const UINT64 mapGen = XMemCompatGetMappingGeneration();
+
+    const PhysicalAllocChunk* chunkHint = nullptr;
+    UINT32 produced = 0u;
+    bool stopped = false;
+
+    while (produced < limit && !stopped) {
+        const uintptr_t runVa = static_cast<uintptr_t>(
+            startPageVa64k + static_cast<UINT64>(produced) * kPage64KiB);
+        const auto mapIt = FindMappingContainingLocked(state, runVa);
+        if (mapIt == state.activeMappings.end()) {
+            if (produced == 0u) outEntries[0].failReason = 2u;
+            break;
+        }
+        const ActiveMappingRecord& view = mapIt->second;
+        if (!view.section || runVa < view.viewAddr) {
+            if (produced == 0u) outEntries[0].failReason = 3u;
+            break;
+        }
+        const SIZE_T offInView = static_cast<SIZE_T>(runVa - view.viewAddr);
+        if (view.viewSize < kPage64KiB || offInView > view.viewSize - kPage64KiB) {
+            if (produced == 0u) outEntries[0].failReason = 3u;
+            break;
+        }
+        const SIZE_T viewAvailPages64 = (view.viewSize - offInView) / kPage64KiB;
+        const UINT32 runPages = static_cast<UINT32>(
+            (std::min<SIZE_T>)(static_cast<SIZE_T>(limit - produced), viewAvailPages64));
+        if (runPages == 0u) {
+            if (produced == 0u) outEntries[0].failReason = 3u;
+            break;
+        }
+
+        const SectionBlock* const section = view.section.get();
+        const UINT64 runSecOff = view.sectionOffset + static_cast<UINT64>(offInView);
+        const SIZE_T runBytes = static_cast<SIZE_T>(runPages) * kPage64KiB;
+        const bool runNoPendingUnmap =
+            !state.deferredUnmap.HasOverlappingPending(runVa, runVa + runBytes);
+        const bool runAllCommitted = section->AreSectionPagesCommitted(runSecOff, runBytes);
+
+        // Single-pass alias check across the entire contiguous view span:
+        // when no other section view overlaps [runSecOff, runSecOff + runBytes),
+        // every page in the run is guaranteed writableAliasCount == 1 in O(1).
+        bool runStrictlySingleAlias = false;
+        if (runNoPendingUnmap && (view.viewAddr & (kPage64KiB - 1u)) == 0u &&
+            (offInView & (kPage64KiB - 1u)) == 0u) {
+            bool sawSelf = false;
+            bool sawOther = false;
+            ForEachSectionViewLocked(
+                state, section, runSecOff, static_cast<UINT64>(runBytes),
+                [&](UINT64 viewSecStart, const SectionViewRef& vref) noexcept {
+                    if (vref.viewAddr == view.viewAddr &&
+                        viewSecStart == view.sectionOffset &&
+                        vref.viewSize == view.viewSize) {
+                        sawSelf = true;
+                    } else {
+                        sawOther = true;
+                    }
+                });
+            runStrictlySingleAlias = (sawSelf && !sawOther);
+        }
+
+        for (UINT32 k = 0u; k < runPages; ++k) {
+            const uintptr_t va = runVa + static_cast<SIZE_T>(k) * kPage64KiB;
+            const SIZE_T pageOffInView = offInView + static_cast<SIZE_T>(k) * kPage64KiB;
+            const UINT64 secOff = runSecOff + static_cast<UINT64>(k) * kPage64KiB;
+            if (!runNoPendingUnmap &&
+                state.deferredUnmap.HasOverlappingPending(va, va + kPage64KiB)) {
+                if (produced == 0u) outEntries[0].failReason = 4u;
+                stopped = true;
+                break;
+            }
+            if (!runAllCommitted && !section->AreSectionPagesCommitted(secOff, kPage64KiB)) {
+                if (produced == 0u) outEntries[0].failReason = 5u;
+                stopped = true;
+                break;
+            }
+
+            const UINT64 firstPfn =
+                static_cast<UINT64>(view.pfn) + static_cast<UINT64>(pageOffInView / kPage4KiB);
+            const UINT64 lastPfn = firstPfn + static_cast<UINT64>(kPage64KiB / kPage4KiB) - 1ull;
+            bool physOk = true;
+            for (UINT64 pfn = firstPfn; pfn <= lastPfn;) {
+                const PhysicalAllocChunk* cPtr = nullptr;
+                if (chunkHint &&
+                    pfn >= static_cast<UINT64>(chunkHint->firstPfn) &&
+                    pfn < static_cast<UINT64>(chunkHint->endPfn)) {
+                    cPtr = chunkHint;
+                } else {
+                    const auto chunkIt = std::upper_bound(
+                        state.physicalChunks.begin(), state.physicalChunks.end(), pfn,
+                        [](UINT64 value, const PhysicalAllocChunk& c) noexcept {
+                            return value < static_cast<UINT64>(c.firstPfn);
+                        });
+                    if (chunkIt == state.physicalChunks.begin()) {
+                        physOk = false;
+                        break;
+                    }
+                    cPtr = &(*std::prev(chunkIt));
+                    chunkHint = cPtr;
+                }
+                const PhysicalAllocChunk& c = *cPtr;
+                if (pfn >= static_cast<UINT64>(c.endPfn) || c.pfnStride == 0u || c.section.get() != section) {
+                    physOk = false;
+                    break;
+                }
+                const ULONG_PTR cIdx =
+                    static_cast<ULONG_PTR>((pfn - static_cast<UINT64>(c.firstPfn)) / c.pfnStride);
+                if (!c.IsLiveIndex(cIdx)) {
+                    physOk = false;
+                    break;
+                }
+                const UINT64 basePfn =
+                    static_cast<UINT64>(c.firstPfn) + static_cast<UINT64>(cIdx) * static_cast<UINT64>(c.pfnStride);
+                const UINT64 expectedSecOff =
+                    c.SectionOffsetForIndex(cIdx) + (pfn - basePfn) * static_cast<UINT64>(kPage4KiB);
+                const UINT64 actualSecOff =
+                    view.sectionOffset + (pfn - static_cast<UINT64>(view.pfn)) * static_cast<UINT64>(kPage4KiB);
+                if (expectedSecOff != actualSecOff) {
+                    physOk = false;
+                    break;
+                }
+                const UINT64 remainInChunk = static_cast<UINT64>(c.pfnStride) - (pfn - basePfn);
+                if (lastPfn - pfn < remainInChunk) {
+                    break;
+                }
+                pfn = basePfn + static_cast<UINT64>(c.pfnStride);
+            }
+            if (!physOk) {
+                if (produced == 0u) outEntries[0].failReason = 6u;
+                stopped = true;
+                break;
+            }
+
+            UINT32 aliasCount = 1u;
+            if (!runStrictlySingleAlias) {
+                constexpr UINT32 kMaxTrackedOthers = 16u;
+                UINT64 otherAliases[kMaxTrackedOthers]{};
+                UINT32 otherCount = 0u;
+                aliasCount = 0u;
+                bool sawPrimary = false;
+                bool invalidAlias = false;
+                ForEachSectionViewLocked(
+                    state, section, secOff, static_cast<UINT64>(kPage64KiB),
+                    [&](UINT64 viewSecStart, const SectionViewRef& vref) noexcept {
+                        const UINT64 viewSecEnd = viewSecStart + static_cast<UINT64>(vref.viewSize);
+                        const UINT64 ovStart = (std::max)(viewSecStart, secOff);
+                        const UINT64 ovEnd = (std::min)(viewSecEnd, secOff + static_cast<UINT64>(kPage64KiB));
+                        if (ovStart >= ovEnd) {
+                            return;
+                        }
+                        const uintptr_t aliasVa = vref.viewAddr + static_cast<uintptr_t>(ovStart - viewSecStart);
+                        const SIZE_T ovBytes = static_cast<SIZE_T>(ovEnd - ovStart);
+                        if (ovStart != secOff || ovBytes != kPage64KiB || (aliasVa & (kPage64KiB - 1u)) != 0u ||
+                            state.deferredUnmap.HasOverlappingPending(aliasVa, aliasVa + ovBytes)) {
+                            invalidAlias = true;
+                            return;
+                        }
+                        const UINT64 aliasVa64 = static_cast<UINT64>(aliasVa);
+                        if (aliasVa == va) {
+                            if (!sawPrimary) {
+                                sawPrimary = true;
+                                ++aliasCount;
+                            }
+                            return;
+                        }
+                        for (UINT32 oi = 0u; oi < otherCount; ++oi) {
+                            if (otherAliases[oi] == aliasVa64) {
+                                return;
+                            }
+                        }
+                        if (otherCount < kMaxTrackedOthers) {
+                            otherAliases[otherCount++] = aliasVa64;
+                        }
+                        ++aliasCount;
+                    });
+                if (invalidAlias) {
+                    if (produced == 0u) outEntries[0].failReason = 7u;
+                    stopped = true;
+                    break;
+                }
+                if (aliasCount == 0u || !sawPrimary) {
+                    if (produced == 0u) outEntries[0].failReason = 9u;
+                    stopped = true;
+                    break;
+                }
+            }
+
+            outEntries[produced].physicalId = firstPfn;
+            outEntries[produced].sectionMapEpoch = section->QueryPageMapEpoch(secOff);
+            outEntries[produced].writableAliasCount = aliasCount;
+            outEntries[produced].failReason = 0u;
+            ++produced;
+        }
+    }
+
+    *outCount = produced;
+    if (outMappingGeneration) *outMappingGeneration = mapGen;
+    return produced > 0u ? TRUE : FALSE;
+}
+
 __declspec(dllexport) BOOL WINAPI XMemCompatQueryPageGuardInfoEx(
     UINT64 pageVa64k,
     UINT64* outPhysicalId,

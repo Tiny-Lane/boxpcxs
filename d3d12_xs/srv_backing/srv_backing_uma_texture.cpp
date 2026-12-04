@@ -614,13 +614,16 @@ struct UmaTextureLifecycleHelper {
             const bool xmemChanged = (curXmemGen != 0ull && curXmemGen != cohEntry.lastCheckedXmemGen);
             const bool wantFinerThanAllocated = (effectiveWantedBaseMip < cohEntry.allocatedBaseMip);
             if (!wantFinerThanAllocated && !xcrdapiDirty && !xmemChanged && cohEntry.uploaded) return;
-            // Same-frame fast skip for Reserved/clamped streaming textures: if we already
-            // probed this texture on the current frame and neither xcrdapi nor XMem mapping
-            // generation changed, avoid repeating ComputeScarlettTextureLayout +
-            // ProbeMipOnDemandActiveBase inline during descriptor resolution.
-            if (cohEntry.uploaded && !xcrdapiDirty && !xmemChanged &&
+            // Same-frame fast skip for Reserved/clamped streaming textures: once we have
+            // already probed this texture on the current frame and xcrdapi has not dirtied
+            // its VA range, avoid repeating ComputeScarlettTextureLayout +
+            // ProbeMipOnDemandActiveBase inline during descriptor resolution even if
+            // unrelated XMem commits bumped the global mapping generation mid-frame.
+            // Any new streaming residency will be picked up by the background recheck
+            // queue or on the next frame.
+            if (cohEntry.uploaded && !xcrdapiDirty &&
                 curCohFrame != 0ull && cohEntry.lastCheckedFrame == curCohFrame) {
-                if (wantFinerThanAllocated && ctx.minResidentMip < cohEntry.wantedBaseMip) {
+                if (wantFinerThanAllocated && (xmemChanged || ctx.minResidentMip < cohEntry.wantedBaseMip)) {
                     UmaStreamingRecheckRegistry::Instance().RegisterOrUpdate(
                         MakeStreamingRecheckEntry(&self, cachedTex, cohEntry.titleAddr, cohEntry.totalBytes,
                             ctx.lookupKey, effectiveWantedBaseMip, cohEntry.allocatedBaseMip,

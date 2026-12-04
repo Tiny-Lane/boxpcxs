@@ -81,9 +81,9 @@ public:
 
     // Range-scoped submission-grouped drain across ONLY the supplied XMem
     // MEM_WRITE_WATCH CPU VA ranges (coalesced per overlapping span or compact
-    // same-VAD gap <= 2 MiB and routed through per-stripe single-flight
-    // SampleStripe so clean ranges take the zero-reset probe path and dirty pages
-    // publish atomically to BOTH UmaPageEpochRadix and journal stripe history).
+    // same-VAD gap <= 256 KiB and routed through single-syscall single/multi-stripe
+    // drains so dirty pages publish atomically to BOTH UmaPageEpochRadix and
+    // journal stripe history).
     // When outSpanSucceeded is non-empty (size >= ranges.size()), sets entry i to 1
     // iff ranges[i] drained cleanly so one freed buffer never invalidates siblings.
     // Returns the post-drain UmaPageEpochRadix epoch (or 0 if xmem unavailable).
@@ -168,6 +168,8 @@ private:
     bool BindXmem();
     bool SampleStripe(uintptr_t start, uintptr_t end, bool useXmem,
                       WriteWatchPages& scratch, bool* outHadDirty = nullptr);
+    bool SampleMultiStripeXmem(uintptr_t start, uintptr_t end,
+                               uint64_t& ioSyscalls, bool* outHadDirty = nullptr);
     void AppendDirtyRanges(uintptr_t start, uintptr_t end, uintptr_t requestedStart,
                            uintptr_t requestedEnd, uint64_t lastEpoch,
                            std::vector<DirtyRange>& ranges);
@@ -357,6 +359,26 @@ public:
         uint64_t expectedSectionMapEpoch,
         uint64_t expectedPeerPage,
         uint64_t& inOutObservedGlobalMapGen) const noexcept;
+
+    struct ContiguousXmemCheckBlock {
+        uint64_t primaryPage = 0ull;
+        uint32_t pfnSlot = kUnknownPfnSlot;
+        uint64_t roEpoch = 0ull;
+        uint64_t physicalId = 0ull;
+        uint64_t sectionMapEpoch = 0ull;
+        uint64_t aliasSetHash = 0ull;
+        uint64_t observedGlobalMapGen = 0ull;
+    };
+
+    // Batched revalidation of up to kMaxBatchArmPages contiguous single-alias
+    // XMem RO-guarded pages across an XMem mapping generation bump in ONE XMem
+    // lock acquisition. Writes outStillClean[k] = 1 and outNewObservedGen[k]
+    // for every verified clean page. Returns the number of entries checked.
+    [[nodiscard]] size_t VerifyContiguousXmemSingleAliasRunClean(
+        std::span<const ContiguousXmemCheckBlock> blocks,
+        uint64_t curXmemGen,
+        std::span<uint8_t> outStillClean,
+        std::span<uint64_t> outNewObservedGen) const noexcept;
 
     // Arms PAGE_READONLY on primaryPage (and optional peerPage alias if distinct
     // and currently PAGE_READWRITE). Returns true and sets outArmedEpoch only if
