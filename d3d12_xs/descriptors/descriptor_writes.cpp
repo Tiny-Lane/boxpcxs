@@ -9,10 +9,12 @@ bool ScarlettDescriptorBridge::ResolvePlacedGpuAliasTargetForSrv(
     ScarlettResource* sr,
     const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
     ComPtr<ScarlettResource>& outProxy,
-    ComPtr<ID3D12Resource>& outNative) const noexcept
+    ComPtr<ID3D12Resource>& outNative,
+    bool* outHasCoLocatedTexture) const noexcept
 {
     outProxy.Reset();
     outNative.Reset();
+    if (outHasCoLocatedTexture) *outHasCoLocatedTexture = false;
     if (!sr) return false;
     const UINT64 titleAddr = sr->TitleAddress();
     if (titleAddr == 0ull) return false;
@@ -45,16 +47,23 @@ bool ScarlettDescriptorBridge::ResolvePlacedGpuAliasTargetForSrv(
         return false;
     }
     ScarlettResourceAddressRegistry::ResolvedEntry target{};
+    bool coLocatedPrimary = false;
     bool found = reg->ResolveExactBaseGpuTarget(
         titleAddr, sDesc.Dimension, sDesc.Width, sDesc.Height,
-        sDesc.DepthOrArraySize, sDesc.MipLevels, target);
+        sDesc.DepthOrArraySize, sDesc.MipLevels, target,
+        outHasCoLocatedTexture ? &coLocatedPrimary : nullptr, sr, selfNative);
+    bool coLocatedAlias = false;
     if (!found) {
         const UINT64 aliasedAddr = TranslateScarlettUmaAlias(titleAddr);
         if (aliasedAddr != 0ull && aliasedAddr != titleAddr) {
             found = reg->ResolveExactBaseGpuTarget(
                 aliasedAddr, sDesc.Dimension, sDesc.Width, sDesc.Height,
-                sDesc.DepthOrArraySize, sDesc.MipLevels, target);
+                sDesc.DepthOrArraySize, sDesc.MipLevels, target,
+                outHasCoLocatedTexture ? &coLocatedAlias : nullptr, sr, selfNative);
         }
+    }
+    if (outHasCoLocatedTexture && (coLocatedPrimary || coLocatedAlias)) {
+        *outHasCoLocatedTexture = true;
     }
     if (!found || target.proxy.Get() == sr ||
         (selfNative && target.native.Get() == selfNative) ||

@@ -2458,24 +2458,60 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                              writes32 = std::move(writes32ToPublish),
                              arenaDirectory = std::move(slotMemoryOwner)](HRESULT status) noexcept -> HRESULT {
                                 if (FAILED(status)) return status;
+                                // Reuse one Map() per shared SmallReadbackStagingPool slab across
+                                // all placed-buffer readbacks in this completion batch.
+                                struct BatchSlabMapper {
+                                    struct OpenSlab {
+                                        ID3D12Resource* res = nullptr;
+                                        const std::byte* base = nullptr;
+                                    };
+                                    OpenSlab openSlabs[4]{};
+                                    size_t openCount = 0u;
+                                    ~BatchSlabMapper() noexcept {
+                                        const D3D12_RANGE noWrites{0u, 0u};
+                                        for (size_t k = 0u; k < openCount; ++k) {
+                                            if (openSlabs[k].res) {
+                                                openSlabs[k].res->Unmap(0u, &noWrites);
+                                            }
+                                        }
+                                    }
+                                    const std::byte* GetOrMap(ID3D12Resource* res) noexcept {
+                                        if (!res) return nullptr;
+                                        for (size_t k = 0u; k < openCount; ++k) {
+                                            if (openSlabs[k].res == res) return openSlabs[k].base;
+                                        }
+                                        if (openCount >= 4u) return nullptr;
+                                        void* ptr = nullptr;
+                                        if (FAILED(res->Map(0u, nullptr, &ptr)) || !ptr) {
+                                            return nullptr;
+                                        }
+                                        const auto* bytes = static_cast<const std::byte*>(ptr);
+                                        openSlabs[openCount++] = OpenSlab{res, bytes};
+                                        return bytes;
+                                    }
+                                } slabMapper;
+                                const bool useBatchSlabMap = (readbacks.size() >= 2u);
                                  for (size_t i = 0; i < readbacks.size(); ++i) {
                                      const auto& readback = readbacks[i];
+                                    pc_compat::PlacedBufferPublishInfo pubInfo{};
+                                    const std::byte* preMapped =
+                                        (useBatchSlabMap && !readback.rawArenaLease && readback.readback)
+                                            ? slabMapper.GetOrMap(readback.readback.Get())
+                                            : nullptr;
                                     const HRESULT publishHr = readback.rawArenaLease
                                         ? (arenaDirectory ? arenaDirectory->PublishArenaReadback(readback) : E_UNEXPECTED)
-                                        : readback.Publish();
+                                        : readback.Publish(nullptr, nullptr, &pubInfo, preMapped);
                                      if (publishHr == S_OK && i < writeEpochs.size() && writeEpochs[i] != 0ull) {
                                          pc_compat::GpuWrittenResourceTracker::Instance().RecordReadbackPublished(
                                              readback.source.Get(), writeEpochs[i]);
                                      }
                                      if (publishHr == S_OK && readback.notifyUmaDirtyOnPublish &&
-                                         readback.titleBacking != nullptr) {
-                                         const UINT64 landedSpan = readback.DestinationSpan();
-                                         if (landedSpan > 0ull) {
-                                             MarkDirectStorageDirtyRange(
-                                                 static_cast<UINT64>(reinterpret_cast<UINT_PTR>(readback.titleBacking)) +
-                                                     readback.destinationOffset,
-                                                 landedSpan);
-                                         }
+                                         pubInfo.copiedBytes > 0ull &&
+                                         pubInfo.maxChangedRawEnd > pubInfo.minChangedRawVa) {
+                                         NoteGpuReadbackLandedIntoTitleRange(
+                                             readback.destination.Get(),
+                                             pubInfo.minChangedRawVa,
+                                             pubInfo.maxChangedRawEnd - pubInfo.minChangedRawVa);
                                      }
                                     static std::atomic<uint64_t> s_placedFootprintReadbackTrace{0};
                                     if (pc_compat::ShouldSampleHotTrace(s_placedFootprintReadbackTrace, FAILED(publishHr))) {

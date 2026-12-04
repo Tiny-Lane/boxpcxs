@@ -81,15 +81,18 @@ public:
 
     // Range-scoped submission-grouped drain across ONLY the supplied XMem
     // MEM_WRITE_WATCH CPU VA ranges (coalesced per overlapping span or compact
-    // same-VAD gap <= 256 KiB and routed through per-stripe single-flight
+    // same-VAD gap <= 2 MiB and routed through per-stripe single-flight
     // SampleStripe so clean ranges take the zero-reset probe path and dirty pages
     // publish atomically to BOTH UmaPageEpochRadix and journal stripe history).
+    // When outSpanSucceeded is non-empty (size >= ranges.size()), sets entry i to 1
+    // iff ranges[i] drained cleanly so one freed buffer never invalidates siblings.
     // Returns the post-drain UmaPageEpochRadix epoch (or 0 if xmem unavailable).
     uint64_t DrainXmemRangesToRadix(
         std::span<const XmemPageRange> ranges,
         uint64_t* outRangesQueried = nullptr,
         uint64_t* outDirtyStripes = nullptr,
-        bool* outAllSucceeded = nullptr) noexcept;
+        bool* outAllSucceeded = nullptr,
+        std::span<uint8_t> outSpanSucceeded = {}) noexcept;
 
     [[nodiscard]] size_t EstimatedMemoryBytes() const noexcept;
 
@@ -194,6 +197,7 @@ private:
 class ScarlettReadOnlyPageGuard {
 public:
     static constexpr size_t kPageBytes = 65536u;
+    static constexpr size_t kMaxBatchArmPages = 128u; // Up to 8 MiB per single VirtualProtect
     static constexpr uint32_t kMaxXmemAliases = 8u;
     static constexpr size_t kFaultLogBits = 10u;
     static constexpr size_t kFaultLogSize = size_t{1u} << kFaultLogBits;
@@ -294,6 +298,28 @@ public:
         XmemMappedPageGuardProof& outProof,
         uint64_t& outArmedEpoch,
         XmemArmStatus* outStatus = nullptr) noexcept;
+
+    // Batched contiguous single-alias XMem MEM_MAPPED arming: arms up to
+    // min(maxPages, kMaxBatchArmPages) contiguous 64 KiB pages inside ONE
+    // VirtualProtect(PAGE_READONLY) syscall (eliminating per-page TLB shootdowns
+    // and VAD fragmentation). Returns the number of contiguous prefix pages
+    // attempted/armed (>= 2 when batched, 0 to fall back to per-page arming).
+    // Entries in outProofs[0..ret-1] with primaryPage != 0 were verified armed.
+    [[nodiscard]] size_t TryArmContiguousXmemSingleAliasRun(
+        uint64_t startPage64k,
+        size_t maxPages,
+        std::span<XmemMappedPageGuardProof> outProofs,
+        uint64_t& outArmedEpoch,
+        bool* outSawPrivateMemory = nullptr) noexcept;
+
+    // Batched contiguous MEM_PRIVATE arming: arms up to min(maxPages, kMaxBatchArmPages)
+    // contiguous 64 KiB private PAGE_READWRITE pages in ONE VirtualProtect syscall.
+    // Returns armed contiguous page count (>= 2 when batched, 0 for per-page fallback).
+    [[nodiscard]] size_t TryArmContiguousPrivateRun(
+        uint64_t startPage64k,
+        size_t maxPages,
+        uint64_t& outAllocationBase,
+        uint64_t& outArmedEpoch) noexcept;
 
     // Strictly lock-free, zero-syscall XMem proof check against the slot's
     // already-published verified mapping generation (safe to call under locks).
@@ -537,6 +563,15 @@ private:
         uint32_t pfnSlot,
         uint64_t& outArmedEpoch,
         RingArmFail* outFail = nullptr) noexcept;
+    [[nodiscard]] size_t TryArmContiguousSingleAliasCore(
+        uint64_t startPage64k,
+        size_t runPages,
+        const uint32_t* pfnSlots,
+        DWORD expectedMemoryType,
+        DWORD expectedOrigProt,
+        uint64_t expectedAllocBase,
+        uint64_t& outArmedEpoch,
+        uint8_t* outPageStillArmed) noexcept;
 
     std::once_flag initOnce_{};
     std::atomic<Slot*> slots_{nullptr};

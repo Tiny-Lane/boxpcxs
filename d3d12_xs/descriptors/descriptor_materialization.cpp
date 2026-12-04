@@ -484,7 +484,7 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
         descriptor_bridge_detail::RawDescriptorWork::MatDecode);
     // Register the raw descriptor's VA region BEFORE invoking the decode callback so
     // any racing registry mutation at this VA bumps vaInvalidationEpoch_.
-    TrackConcretePendingRawVa(req, decodeInvalidationEpoch);
+    const UINT64 trackedReqVa = TrackConcretePendingRawVa(req, decodeInvalidationEpoch);
     // The callback decodes a snapshot. All writes happen in the guarded commit below.
     (void)fn(ctx, req, false, matRes);
     CpuMirrorToken realTok{};
@@ -495,15 +495,21 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
     // the local slot and its history, even if the slot has been overwritten.
     if (matRes.ok && matRes.isDeferredUmaTex && matRes.deferredUmaTex.titleAddr != 0ull) {
         TrackDeferredVaSlot(matRes.deferredUmaTex.titleAddr, heap.heapId_, slotIndex, snapSeq);
+    } else if (matRes.ok && matRes.umaFallbackBufTitleVa != 0ull &&
+               deferredVaSlotCount_.load(std::memory_order_relaxed) < 32768ull) {
+        const bool trackLocalSlot = (slotIndex < heap.DirectVisibleCount());
+        TrackDeferredVaSlot(matRes.umaFallbackBufTitleVa,
+                            trackLocalSlot ? heap.heapId_ : 0ull,
+                            trackLocalSlot ? slotIndex : 0u,
+                            snapSeq);
     }
     const bool usesInvalidation = Heap::PendingRawSlot::MaterializedUsesInvalidation(
         matRes.ok ? Heap::kPendingStateMaterializedOk : Heap::kPendingStateMaterializedNull, realTok);
     const uint64_t materializedEpoch = usesInvalidation ? decodeInvalidationEpoch : decodeTopologyEpoch;
-    if (usesInvalidation) {
-        TrackConcretePendingRawVa(req, decodeInvalidationEpoch);
-        if (matRes.isDeferredUmaTex && matRes.deferredUmaTex.titleAddr != 0ull) {
-            TrackPendingRawVaAddress(matRes.deferredUmaTex.titleAddr, decodeInvalidationEpoch);
-        }
+    if (usesInvalidation && matRes.isDeferredUmaTex &&
+        matRes.deferredUmaTex.titleAddr != 0ull &&
+        matRes.deferredUmaTex.titleAddr != trackedReqVa) {
+        TrackPendingRawVaAddress(matRes.deferredUmaTex.titleAddr, decodeInvalidationEpoch);
     }
     const auto& guardEpochAtomic = usesInvalidation ? vaInvalidationEpoch_ : vaTopologyEpoch_;
     const uint64_t expectedGuardEpoch = usesInvalidation ? decodeInvalidationEpoch : decodeTopologyEpoch;
@@ -892,7 +898,7 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
     PendingRawMaterializeResult matRes{};
     descriptor_bridge_detail::CountRawDescriptorWork(
         descriptor_bridge_detail::RawDescriptorWork::MatDecode);
-    TrackConcretePendingRawVa(req, histInvalidationEpoch);
+    const UINT64 trackedReqVa = TrackConcretePendingRawVa(req, histInvalidationEpoch);
     (void)fn(ctx, req, false, matRes);
     CpuMirrorToken realTok{};
     if (matRes.ok && cpuCopyMirrorEnabled_.load(std::memory_order_acquire)) {
@@ -900,15 +906,17 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
     }
     if (matRes.ok && matRes.isDeferredUmaTex && matRes.deferredUmaTex.titleAddr != 0ull) {
         TrackDeferredVaSlot(matRes.deferredUmaTex.titleAddr, 0ull, 0u, seq);
+    } else if (matRes.ok && matRes.umaFallbackBufTitleVa != 0ull &&
+               deferredVaSlotCount_.load(std::memory_order_relaxed) < 32768ull) {
+        TrackDeferredVaSlot(matRes.umaFallbackBufTitleVa, 0ull, 0u, seq);
     }
     const bool usesInvalidation = Heap::PendingRawSlot::MaterializedUsesInvalidation(
         matRes.ok ? Heap::kPendingStateMaterializedOk : Heap::kPendingStateMaterializedNull, realTok);
     const uint64_t materializedEpoch = usesInvalidation ? histInvalidationEpoch : histTopologyEpoch;
-    if (usesInvalidation) {
-        TrackConcretePendingRawVa(req, histInvalidationEpoch);
-        if (matRes.isDeferredUmaTex && matRes.deferredUmaTex.titleAddr != 0ull) {
-            TrackPendingRawVaAddress(matRes.deferredUmaTex.titleAddr, histInvalidationEpoch);
-        }
+    if (usesInvalidation && matRes.isDeferredUmaTex &&
+        matRes.deferredUmaTex.titleAddr != 0ull &&
+        matRes.deferredUmaTex.titleAddr != trackedReqVa) {
+        TrackPendingRawVaAddress(matRes.deferredUmaTex.titleAddr, histInvalidationEpoch);
     }
     const auto& guardEpochAtomic = usesInvalidation ? vaInvalidationEpoch_ : vaTopologyEpoch_;
     const uint64_t expectedGuardEpoch = usesInvalidation ? histInvalidationEpoch : histTopologyEpoch;
@@ -1500,15 +1508,20 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             return true;
         };
 
-        // Fast path: check once-resolved cache + vaTopologyEpoch_ BEFORE any
-        // ResolvePlacedGpuAliasTargetForSrv registry lock/scan.
-        const uint64_t curTopologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
+        // Fast path: check once-resolved cache + texture-only registry epoch BEFORE
+        // any ResolvePlacedGpuAliasTargetForSrv lookup (buffer churn never invalidates).
+        auto* const lazyReg = resourceRegistry_.load(std::memory_order_acquire);
+        const uint64_t curAliasEpoch = lazyReg
+            ? lazyReg->TextureMutationEpoch()
+            : vaTopologyEpoch_.load(std::memory_order_acquire);
+        const bool curAliasEpochQuiescent = !lazyReg || ((curAliasEpoch & 1ull) == 0ull);
         ID3D12Resource* const materializedSelf = sr->NativeResourceIfMaterialized();
         if (materializedSelf != nullptr &&
             rec->resolvedLazySrvState.load(std::memory_order_acquire) == 2u) {
-            const uint64_t cachedTopoEpoch =
+            const uint64_t cachedAliasEpoch =
                 rec->resolvedLazySrvTopologyEpoch.load(std::memory_order_acquire);
-            if ((cachedTopoEpoch == UINT64_MAX || cachedTopoEpoch == curTopologyEpoch) &&
+            if ((cachedAliasEpoch == UINT64_MAX ||
+                 (curAliasEpochQuiescent && cachedAliasEpoch != 0ull && cachedAliasEpoch == curAliasEpoch)) &&
                 tryEmitCachedLazySrv(materializedSelf)) {
                 return true;
             }
@@ -1531,9 +1544,11 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         ID3D12Resource* reconcileRes = sr.Get();
         ID3D12Resource* nativeRes = nullptr;
         bool redirectedAlias = false;
+        bool hasCoLocatedTexture = false;
         if (aliasCandidate &&
             ResolvePlacedGpuAliasTargetForSrv(
-                sr.Get(), rec->useDefaultDesc ? nullptr : &rec->srv, gpuAliasProxy, gpuAliasNative)) {
+                sr.Get(), rec->useDefaultDesc ? nullptr : &rec->srv,
+                gpuAliasProxy, gpuAliasNative, &hasCoLocatedTexture)) {
             nativeRes = gpuAliasNative.Get();
             if (!nativeRes && gpuAliasProxy) {
                 nativeRes = gpuAliasProxy->EnsureNative();
@@ -1551,10 +1566,12 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         if (!nativeRes) {
             return false;
         }
+        const uint64_t nextCachedAliasEpoch = !aliasCandidate
+            ? UINT64_MAX
+            : ((!hasCoLocatedTexture && curAliasEpochQuiescent) ? curAliasEpoch : 0ull);
         if (!redirectedAlias &&
             rec->resolvedLazySrvState.load(std::memory_order_acquire) == 2u) {
-            rec->resolvedLazySrvTopologyEpoch.store(
-                aliasCandidate ? curTopologyEpoch : UINT64_MAX, std::memory_order_release);
+            rec->resolvedLazySrvTopologyEpoch.store(nextCachedAliasEpoch, std::memory_order_release);
             if (tryEmitCachedLazySrv(nativeRes)) {
                 return true;
             }
@@ -1615,8 +1632,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                 }
                 rec->resolvedLazySrvNeedsUnalignedShadow = false;
                 rec->resolvedLazySrvEncodedStride = encodedStride;
-                rec->resolvedLazySrvTopologyEpoch.store(
-                    aliasCandidate ? curTopologyEpoch : UINT64_MAX, std::memory_order_release);
+                rec->resolvedLazySrvTopologyEpoch.store(nextCachedAliasEpoch, std::memory_order_release);
                 rec->resolvedLazySrvState.store(2u, std::memory_order_release);
             }
         }
@@ -1996,6 +2012,19 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
             const UINT64 dt = static_cast<UINT64>(tDef1.QuadPart - tDef0.QuadPart);
             if (dt != 0ull) {
                 cpuMirrorStats_.profUdSyncDefTexTicks.fetch_add(dt, std::memory_order_relaxed);
+            }
+        }
+    } else if (effectivePendingSeq != 0ull && effectiveValid && effGen != 0u &&
+               effKind == kCpuMirrorKindSrv &&
+               deferredVaSlotCount_.load(std::memory_order_relaxed) < 32768ull) {
+        if (const CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire)) {
+            if (const auto rec = store->Lookup(effectiveTok.view.recordId, effGen);
+                rec && rec->kind == kCpuMirrorKindSrv) {
+                const uint64_t fallbackBufVa =
+                    rec->umaFallbackBufTitleVa.load(std::memory_order_acquire);
+                if (fallbackBufVa != 0ull) {
+                    TrackDeferredVaSlot(fallbackBufVa, heap.heapId_, slot, effectivePendingSeq, sig);
+                }
             }
         }
     }

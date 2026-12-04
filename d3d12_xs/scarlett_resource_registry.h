@@ -220,13 +220,19 @@ public:
     // Finds the newest live non-depth GPU-written texture target (RT/UAV or
     // Flags=0 GPU-copied) at an exact base address whose geometry covers a
     // placed texture view (exact width/height/array and MipLevels >= reqMips).
+    // When outHasCoLocatedTexture is non-null, sets it true if any other
+    // geometry-compatible non-depth texture exists at exact address (excluding
+    // excludeProxy/excludeNative) even if not yet marked GPU-written.
     bool ResolveExactBaseGpuTarget(UINT64 address,
                                    D3D12_RESOURCE_DIMENSION dim,
                                    UINT64 reqWidth,
                                    UINT reqHeight,
                                    UINT16 reqDepthOrArray,
                                    UINT16 reqMips,
-                                   ResolvedEntry& out) const noexcept;
+                                   ResolvedEntry& out,
+                                   bool* outHasCoLocatedTexture = nullptr,
+                                   const ID3D12Resource* excludeProxy = nullptr,
+                                   const ID3D12Resource* excludeNative = nullptr) const noexcept;
 
     // Collects all other live non-depth, non-MSAA native textures registered at
     // exact baseAddress with matching dimension (excluding excludeNative) so
@@ -273,6 +279,12 @@ public:
     [[nodiscard]] UINT64 BufferMutationEpoch() const noexcept
     {
         return sync_->bufferMutationEpoch.load(std::memory_order_acquire);
+    }
+
+    // Monotonic texture-only mutation epoch (even when quiescent; unaffected by buffer churn).
+    [[nodiscard]] UINT64 TextureMutationEpoch() const noexcept
+    {
+        return sync_->textureMutationEpoch.load(std::memory_order_acquire);
     }
 
     Stats SnapshotStats() const noexcept;
@@ -415,7 +427,8 @@ private:
     struct alignas(64) StripeBlock {
         std::atomic<UINT64> mutationEpoch{2ull};
         std::atomic<UINT64> bufferMutationEpoch{2ull};
-        UINT64 epochPad[6]{};
+        std::atomic<UINT64> textureMutationEpoch{2ull};
+        UINT64 epochPad[5]{};
         SRWLOCK writerLock = SRWLOCK_INIT;
         UINT64 writerPad[7]{};
         ReadStripe stripes[kReadLockStripes]{};
@@ -467,7 +480,7 @@ private:
     void EraseFromSingleBucketLocked(UINT64 bucketKey, const Entry* entryPtr) noexcept;
     void InsertIntoBucketsLocked(const SpanItem& item);
     void RemoveFromBucketsLocked(const Entry* entryPtr) noexcept;
-    void UpdateEntryDimensionLocked(const Entry& entry) noexcept;
+    void UpdateEntryDimensionLocked(const Entry& entry, D3D12_RESOURCE_DIMENSION prevDim) noexcept;
     static void FillSpanMetadata(const Entry& entry, UINT64 offset, bool exactBase, SpanMetadata& out) noexcept;
     static bool TryFillResolved(const Entry& entry, UINT64 offset, bool exactBase,
                                 const ResolveOptions& options, ResolvedEntry& out) noexcept;
@@ -509,8 +522,10 @@ private:
     // Keep an empty record until its last cleanup token is released.
     std::unordered_map<ID3D12Resource*, NativeBindings> entriesByNative_;
     FlatBucketTable bucketTable_;
+    FlatBucketTable exactBaseTextures_;
     FlatNativeTable nativeTable_;
     std::vector<SpanItem> largeSpans_;
+    std::vector<SpanItem> largeTextures_;
     UINT64 largeMinBase_ = (std::numeric_limits<UINT64>::max)();
     UINT64 largeMaxEnd_ = 0ull;
     UINT64 nextToken_ = 0ull;

@@ -5351,6 +5351,204 @@ static int TestPhase7aDirectStorageWakeupAndGpuWrittenReclaim()
     return 0;
 }
 
+// Phase 9A: Verify >4 MiB landed buffers NEVER overwrite later GPU-written unlanded blocks
+// with stale CPU bytes, NoteGpuReadbackLandedIntoTitleRange never triggers self-reupload,
+// and CPU zero-writes on a GPU-written virgin page still upload and surgically reclaim.
+static int TestPhase9aGpuWrittenPreservationAndReadbackSelfEpoch()
+{
+    using Microsoft::WRL::ComPtr;
+    using namespace pc_compat::d3d12_internal;
+    const HMODULE d3d12Dll = LoadLibraryW(L"d3d12.dll");
+    const auto createDevice = d3d12Dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(d3d12Dll, "D3D12CreateDevice")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!createDevice || FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(device.GetAddressOf())))) {
+        std::puts("SKIP: PHASE9A-GPU-01 no D3D12 device");
+        return 0;
+    }
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())))) {
+        return 1;
+    }
+    HANDLE fenceEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!fenceEvt) return 1;
+    struct EvtGuard { HANDLE h; ~EvtGuard() { if (h) CloseHandle(h); } } evtGuard{fenceEvt};
+
+    // 6 MiB (> kWholeBufferSyncCapBytes = 4 MiB) uses per-64KiB-block partial-range tracking.
+    constexpr UINT64 kBigBufBytes = 6ull * 1024ull * 1024ull;
+    constexpr UINT64 kGpuBlockOff = 2ull * 1024ull * 1024ull; // block 32
+    constexpr UINT64 kBlockBytes = 65536ull;
+    void* cpuMem = VirtualAlloc(nullptr, kBigBufBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!cpuMem) return 1;
+    struct MemGuard { void* p; ~MemGuard() { if (p) VirtualFree(p, 0, MEM_RELEASE); } } memGuard{cpuMem};
+    auto* words = static_cast<uint32_t*>(cpuMem);
+    words[0] = 0xAAAAAAAAu;
+    words[kGpuBlockOff / 4u] = 0x11111111u; // stale CPU bytes at block 32
+
+    D3D12_HEAP_PROPERTIES defHeap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    D3D12_HEAP_PROPERTIES upHeap{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    D3D12_HEAP_PROPERTIES rbHeap{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    D3D12_RESOURCE_DESC bigDesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kBigBufBytes, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    D3D12_RESOURCE_DESC smallDesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 4096ull, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> defBuf, gpuSrcBuf, rbBuf;
+    if (FAILED(device->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &bigDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(defBuf.GetAddressOf()))) ||
+        FAILED(device->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &smallDesc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(gpuSrcBuf.GetAddressOf()))) ||
+        FAILED(device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &smallDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(rbBuf.GetAddressOf())))) {
+        return 1;
+    }
+    {
+        void* upPtr = nullptr;
+        D3D12_RANGE noRead{0u, 0u};
+        if (FAILED(gpuSrcBuf->Map(0u, &noRead, &upPtr)) || !upPtr) return 1;
+        const uint32_t gpuVal = 0xBEEFCAFEu;
+        std::memcpy(upPtr, &gpuVal, sizeof(gpuVal));
+        gpuSrcBuf->Unmap(0u, nullptr);
+    }
+
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf())))) {
+        return 1;
+    }
+
+    const UINT64 titleBase = reinterpret_cast<UINT64>(cpuMem);
+    auto& gpuTracker = pc_compat::GpuWrittenResourceTracker::Instance();
+    struct Cleanup {
+        ID3D12Resource* res;
+        ID3D12GraphicsCommandList* key;
+        ~Cleanup() {
+            if (key) ForgetUmaListRefs(key);
+            if (res) {
+                ForgetUmaRefreshedBuffer(res);
+                pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(res);
+            }
+        }
+    } cleanup{defBuf.Get(), list.Get()};
+
+    UINT64 fenceVal = 0ull;
+    auto submitAndReadWord = [&](UINT64 readOff, UINT64 listId, HRESULT& outPrologueHr, uint32_t& outWord) -> bool {
+        UmaBufferPrologueUpload prologue{};
+        const UmaSubmittedListKey key{list.Get(), listId};
+        outPrologueHr = PrepareUmaBufferPrologueUploadForLists(
+            device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, std::span(&key, 1u), prologue);
+        if (FAILED(outPrologueHr)) return false;
+        ID3D12CommandList* batch[2]{};
+        UINT n = 0u;
+        if (prologue.list) batch[n++] = prologue.list.Get();
+        batch[n++] = list.Get();
+        queue->ExecuteCommandLists(n, batch);
+        ++fenceVal;
+        if (FAILED(queue->Signal(fence.Get(), fenceVal)) ||
+            FAILED(fence->SetEventOnCompletion(fenceVal, fenceEvt)) ||
+            WaitForSingleObject(fenceEvt, 10000u) != WAIT_OBJECT_0) {
+            return false;
+        }
+        prologue = {};
+        void* mapped = nullptr;
+        D3D12_RANGE rr{0u, 4u};
+        if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) return false;
+        std::memcpy(&outWord, mapped, sizeof(uint32_t));
+        D3D12_RANGE wr{0u, 0u};
+        rbBuf->Unmap(0u, &wr);
+        static_cast<void>(readOff);
+        return SUCCEEDED(alloc->Reset()) && SUCCEEDED(list->Reset(alloc.Get(), nullptr));
+    };
+
+    UmaBufferRefreshContext ctx{};
+    ctx.device = device.Get();
+    ctx.cmdList = list.Get();
+    ctx.listKey = list.Get();
+    ctx.deferGpuCopyToPrologue = true;
+    ctx.deferSyncToSubmit = true;
+
+    // Step 1: Land ONLY block 0 (initialWasGpuWritten == false).
+    ctx.listIdentity = 9001ull;
+    ctx.listGeneration = 1ull;
+    (void)RefreshUmaBufferRange(ctx, defBuf.Get(), titleBase, kBigBufBytes, 0ull, kBlockBytes);
+    list->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), 0ull, 4ull);
+    if (FAILED(list->Close())) return 1;
+    HRESULT phr = E_FAIL;
+    uint32_t got = 0u;
+    if (!submitAndReadWord(0ull, 9001ull, phr, got) || phr != S_OK || got != 0xAAAAAAAAu) {
+        std::printf("FAIL: PHASE9A-GPU-01 Step 1 block 0 landing failed (hr=0x%08lX got=0x%08X)\n",
+            static_cast<unsigned long>(phr), got);
+        return 1;
+    }
+
+    // Step 2: GPU writes 0xBEEFCAFE into unlanded block 32 and marks [2 MiB, 2 MiB + 64K) GPU-written.
+    list->CopyBufferRegion(defBuf.Get(), kGpuBlockOff, gpuSrcBuf.Get(), 0ull, 4ull);
+    D3D12_RESOURCE_BARRIER bCopy{};
+    bCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    bCopy.Transition.pResource = defBuf.Get();
+    bCopy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    bCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    bCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    list->ResourceBarrier(1u, &bCopy);
+    list->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), kGpuBlockOff, 4ull);
+    if (FAILED(list->Close())) return 1;
+    gpuTracker.MarkWritten(defBuf.Get(), kGpuBlockOff, kGpuBlockOff + kBlockBytes);
+    if (!submitAndReadWord(kGpuBlockOff, 9002ull, phr, got) || got != 0xBEEFCAFEu) {
+        std::printf("FAIL: PHASE9A-GPU-01 Step 2 GPU write setup failed (got=0x%08X)\n", got);
+        return 1;
+    }
+
+    // Step 3: Graphics/compute reads block 32 on Submit 3 -> MUST NOT clobber GPU's 0xBEEFCAFE
+    // with stale CPU 0x11111111 even though rec->initialWasGpuWritten was false at Step 1!
+    ctx.listIdentity = 9003ull;
+    ctx.listGeneration = 3ull;
+    (void)RefreshUmaBufferRange(ctx, defBuf.Get(), titleBase, kBigBufBytes, kGpuBlockOff, kBlockBytes);
+    list->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), kGpuBlockOff, 4ull);
+    if (FAILED(list->Close())) return 1;
+    if (!submitAndReadWord(kGpuBlockOff, 9003ull, phr, got) || phr != S_FALSE || got != 0xBEEFCAFEu) {
+        std::printf("FAIL: PHASE9A-GPU-01 Step 3 GPU-written unlanded block clobbered! (hr=0x%08lX got=0x%08X)\n",
+            static_cast<unsigned long>(phr), got);
+        return 1;
+    }
+
+    // Step 4: NoteGpuReadbackLandedIntoTitleRange on defBuf itself must NOT trigger self-reupload
+    // or clear defBuf's GPU-written ownership.
+    NoteGpuReadbackLandedIntoTitleRange(defBuf.Get(), titleBase + kGpuBlockOff, 4096ull);
+    ctx.listIdentity = 9004ull;
+    ctx.listGeneration = 4ull;
+    (void)RefreshUmaBufferRange(ctx, defBuf.Get(), titleBase, kBigBufBytes, kGpuBlockOff, kBlockBytes);
+    list->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), kGpuBlockOff, 4ull);
+    if (FAILED(list->Close())) return 1;
+    if (!submitAndReadWord(kGpuBlockOff, 9004ull, phr, got) || phr != S_FALSE || got != 0xBEEFCAFEu ||
+        !gpuTracker.IsRangeWritten(defBuf.Get(), kGpuBlockOff, 4096ull)) {
+        std::printf("FAIL: PHASE9A-GPU-01 Step 4 NoteGpuReadbackLandedIntoTitleRange clobbered self (hr=0x%08lX got=0x%08X)\n",
+            static_cast<unsigned long>(phr), got);
+        return 1;
+    }
+
+    // Step 5: DirectStorage wakeup + CPU zero-write (0x00000000) to GPU-written virgin page 0 of
+    // block 32 MUST upload 0x00000000 (not zeroPageSkip!) and surgically reclaim only [0..4K).
+    // Match PHASE7A-DS-01 DirectStorage contract: disarm RO-guard via MarkDirectStorageDirtyRange
+    // before writing so CPU write does not trigger a coarse 64 KiB VEH stamp across sibling pages.
+    MarkDirectStorageDirtyRange(titleBase + kGpuBlockOff, 4096ull);
+    words[kGpuBlockOff / 4u] = 0u;
+    MarkDirectStorageDirtyRange(titleBase + kGpuBlockOff, 4096ull);
+    ctx.listIdentity = 9005ull;
+    ctx.listGeneration = 5ull;
+    (void)RefreshUmaBufferRange(ctx, defBuf.Get(), titleBase, kBigBufBytes, kGpuBlockOff, kBlockBytes);
+    list->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), kGpuBlockOff, 4ull);
+    if (FAILED(list->Close())) return 1;
+    if (!submitAndReadWord(kGpuBlockOff, 9005ull, phr, got) || phr != S_OK || got != 0u ||
+        gpuTracker.IsRangeWritten(defBuf.Get(), kGpuBlockOff, 4096ull) ||
+        !gpuTracker.IsRangeWritten(defBuf.Get(), kGpuBlockOff + 4096ull, 4096ull)) {
+        std::printf("FAIL: PHASE9A-GPU-01 Step 5 CPU zero-write reclaim failed (hr=0x%08lX got=0x%08X)\n",
+            static_cast<unsigned long>(phr), got);
+        return 1;
+    }
+
+    std::puts("PASS: PHASE9A-GPU-01 >4MiB GPU-written block preservation, readback self-epoch isolation, and zero-write reclaim verified");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     using TableCache = pc_compat::d3d12_internal::uma_refresh_detail::ThreadLocalScratch;
@@ -5404,9 +5602,10 @@ int main(int argc, char** argv)
     const int phase6b = TestPhase6bGpuRoClipAndSelectiveUavReadback();
     const int phase7aRing = TestPhase7aPartialRangeLargeRingAndReplay();
     const int phase7aDs = TestPhase7aDirectStorageWakeupAndGpuWrittenReclaim();
-    if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0 || phase6b != 0 || phase7aRing != 0 || phase7aDs != 0) {
-        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d BUG-A=%d BUG-B=%d BUG-D=%d PHASE6B=%d PHASE7A-RING=%d PHASE7A-DS=%d)\n",
-            uma, xmemUma, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare, bugA, bugB, bugD, phase6b, phase7aRing, phase7aDs);
+    const int phase9aGpu = TestPhase9aGpuWrittenPreservationAndReadbackSelfEpoch();
+    if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0 || phase6b != 0 || phase7aRing != 0 || phase7aDs != 0 || phase9aGpu != 0) {
+        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d BUG-A=%d BUG-B=%d BUG-D=%d PHASE6B=%d PHASE7A-RING=%d PHASE7A-DS=%d PHASE9A-GPU=%d)\n",
+            uma, xmemUma, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare, bugA, bugB, bugD, phase6b, phase7aRing, phase7aDs, phase9aGpu);
         return 1;
     }
     std::puts("PASS: binding/UMA coherency, span coalescing, graphics scans, and post-dispatch UAV barriers");

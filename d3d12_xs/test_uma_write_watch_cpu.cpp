@@ -492,6 +492,77 @@ int main()
                 vaUnrelated[8] = 0xABu;
             }
 
+            // (f3) Phase 9A: Batched contiguous single-alias VirtualProtect arming for BOTH
+            //      XMem MEM_MAPPED runs and MEM_PRIVATE runs (1 syscall for N pages, isolating
+            //      VEH faults to the single written page while siblings remain armed & clean).
+            {
+                constexpr size_t kBatchRunPages = 4u;
+                ULONG_PTR batchPfns[kBatchRunPages]{};
+                ULONG_PTR batchPfnCount = kBatchRunPages;
+                CHECK(allocPhys(0x180ull, &batchPfnCount, batchPfns) && batchPfnCount == kBatchRunPages);
+                auto* const batchXmemVa = static_cast<unsigned char*>(
+                    reserve(nullptr, kBatchRunPages * guardPage, MEM_RESERVE | mem64k, 0x21ull, PAGE_READWRITE));
+                CHECK(batchXmemVa != nullptr);
+                CHECK(mapPhys(batchXmemVa, kBatchRunPages, batchPfns) == batchXmemVa);
+                for (size_t k = 0u; k < kBatchRunPages; ++k) {
+                    batchXmemVa[k * guardPage] = static_cast<unsigned char>(0x10u + k);
+                }
+
+                const uint64_t batchXmemBase = reinterpret_cast<uint64_t>(batchXmemVa);
+                Guard::XmemMappedPageGuardProof batchProofs[kBatchRunPages]{};
+                uint64_t batchXmemEpoch = 0ull;
+                bool batchSawPrivate = true;
+                const size_t xmemArmedCount = guard.TryArmContiguousXmemSingleAliasRun(
+                    batchXmemBase, kBatchRunPages, batchProofs, batchXmemEpoch, &batchSawPrivate);
+                CHECK(!batchSawPrivate && xmemArmedCount == kBatchRunPages && batchXmemEpoch != 0ull);
+                for (size_t k = 0u; k < kBatchRunPages; ++k) {
+                    const uint64_t pg = batchXmemBase + k * guardPage;
+                    CHECK(batchProofs[k].primaryPage == pg && batchProofs[k].writableAliasCount == 1u);
+                    uint64_t obsBatchGen = batchProofs[k].observedGlobalMapGen;
+                    CHECK(guard.IsXmemMappedPageStillClean(
+                        batchProofs[k].primaryPage, batchProofs[k].pfnSlot, batchXmemEpoch,
+                        batchProofs[k].physicalId, batchProofs[k].sectionMapEpoch,
+                        batchProofs[k].writableAliasCount, batchProofs[k].aliasSetHash, obsBatchGen));
+                }
+                // Fault ONLY page 2 via CPU write; pages 0, 1, 3 must remain armed & clean.
+                batchXmemVa[2u * guardPage + 16u] = 0xFEu;
+                CHECK(!guard.IsPageStillClean(batchXmemBase + 2u * guardPage, batchProofs[2].pfnSlot, batchXmemEpoch));
+                CHECK(guard.IsPageStillClean(batchXmemBase + 0u * guardPage, batchProofs[0].pfnSlot, batchXmemEpoch));
+                CHECK(guard.IsPageStillClean(batchXmemBase + 1u * guardPage, batchProofs[1].pfnSlot, batchXmemEpoch));
+                CHECK(guard.IsPageStillClean(batchXmemBase + 3u * guardPage, batchProofs[3].pfnSlot, batchXmemEpoch));
+                guard.DisarmRange(batchXmemBase, kBatchRunPages * guardPage);
+                CHECK(mapPhys(batchXmemVa, kBatchRunPages, nullptr) == batchXmemVa);
+                CHECK(VirtualFree(batchXmemVa, 0, MEM_RELEASE));
+                CHECK(freePhys(kBatchRunPages, batchPfns));
+
+                // MEM_PRIVATE contiguous batch arming (1 VirtualProtect for 4 private 64 KiB pages).
+                auto* const batchPrivVa = static_cast<unsigned char*>(
+                    VirtualAlloc(nullptr, kBatchRunPages * guardPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+                CHECK(batchPrivVa != nullptr);
+                for (size_t k = 0u; k < kBatchRunPages; ++k) {
+                    batchPrivVa[k * guardPage] = static_cast<unsigned char>(0x20u + k);
+                }
+                const uint64_t batchPrivBase = reinterpret_cast<uint64_t>(batchPrivVa);
+                uint64_t privAllocOut = 0ull;
+                uint64_t privBatchEpoch = 0ull;
+                const size_t privArmedCount = guard.TryArmContiguousPrivateRun(
+                    batchPrivBase, kBatchRunPages, privAllocOut, privBatchEpoch);
+                CHECK(privArmedCount == kBatchRunPages && privAllocOut != 0ull && privBatchEpoch != 0ull);
+                for (size_t k = 0u; k < kBatchRunPages; ++k) {
+                    CHECK(guard.IsPrivatePageStillClean(
+                        batchPrivBase + k * guardPage, privAllocOut, privBatchEpoch));
+                }
+                // Fault ONLY page 1; pages 0, 2, 3 remain armed & clean.
+                batchPrivVa[1u * guardPage + 32u] = 0xEDu;
+                CHECK(!guard.IsPrivatePageStillClean(batchPrivBase + 1u * guardPage, privAllocOut, privBatchEpoch));
+                CHECK(guard.IsPrivatePageStillClean(batchPrivBase + 0u * guardPage, privAllocOut, privBatchEpoch));
+                CHECK(guard.IsPrivatePageStillClean(batchPrivBase + 2u * guardPage, privAllocOut, privBatchEpoch));
+                CHECK(guard.IsPrivatePageStillClean(batchPrivBase + 3u * guardPage, privAllocOut, privBatchEpoch));
+                guard.DisarmRange(batchPrivBase, kBatchRunPages * guardPage);
+                CHECK(VirtualFree(batchPrivVa, 0, MEM_RELEASE));
+                std::puts("PASS: Phase 9A batched contiguous VirtualProtect RO-guard arming (XMem & MEM_PRIVATE)");
+            }
+
             // (g) Multi-threaded concurrent writer + 3-alias XMem arm/disarm race stress:
             //     Verifies zero orphaned PAGE_READONLY pages and zero unhandled 0xC0000005
             //     when writers hammer all 3 aliases simultaneously during mid-arm faults,
@@ -799,16 +870,34 @@ int main()
                     };
                     uint64_t diffVadQueried = 0ull;
                     bool diffVadAllOk = false;
+                    uint8_t diffVadSpanOk[2]{0u, 0u};
                     static_cast<void>(sharedJournal.DrainXmemRangesToRadix(
-                        diffVadSpans, &diffVadQueried, nullptr, &diffVadAllOk));
-                    CHECK(diffVadAllOk && diffVadQueried == 2ull);
+                        diffVadSpans, &diffVadQueried, nullptr, &diffVadAllOk, diffVadSpanOk));
+                    CHECK(diffVadAllOk && diffVadQueried == 2ull &&
+                          diffVadSpanOk[0] == 1u && diffVadSpanOk[1] == 1u);
+
+                    // Phase 9A: Per-span success mask isolates a freed/invalid span so
+                    // healthy sibling spans in the same submit batch keep preDrained.
+                    void* const plainNoWw = VirtualAlloc(nullptr, subPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                    CHECK(plainNoWw != nullptr);
+                    const uintptr_t plainNoWwVa = reinterpret_cast<uintptr_t>(plainNoWw);
+                    const pc_compat::ScarlettWriteWatchJournal::XmemPageRange mixedSpans[2] = {
+                        {static_cast<uintptr_t>(shareVaA), static_cast<uintptr_t>(shareVaA + subPage), vadBaseA},
+                        {plainNoWwVa, plainNoWwVa + subPage, plainNoWwVa},
+                    };
+                    bool mixedAllOk = true;
+                    uint8_t mixedSpanOk[2]{0u, 0u};
+                    static_cast<void>(sharedJournal.DrainXmemRangesToRadix(
+                        mixedSpans, nullptr, nullptr, &mixedAllOk, mixedSpanOk));
+                    CHECK(!mixedAllOk && mixedSpanOk[0] == 1u && mixedSpanOk[1] == 0u);
+                    CHECK(VirtualFree(plainNoWw, 0, MEM_RELEASE));
 
                     CHECK(VirtualFree(vadBuf, 0, MEM_RELEASE));
                 }
 
                 CHECK(VirtualFree(bufA, 0, MEM_RELEASE));
                 CHECK(VirtualFree(bufB, 0, MEM_RELEASE));
-                std::puts("PASS: Phase 7A/8A/8.5A DrainAllXmemToRadix, DrainXmemRangesToRadix & same-VAD coalescing");
+                std::puts("PASS: Phase 7A/8A/8.5A/9A DrainAllXmemToRadix, DrainXmemRangesToRadix, same-VAD coalescing & per-span mask");
             }
         }
         if (loadedHere) {

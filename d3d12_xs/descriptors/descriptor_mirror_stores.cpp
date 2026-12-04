@@ -1487,9 +1487,14 @@ bool ScarlettDescriptorBridge::InternTokenFromPendingResult(const PendingRawMate
     outToken = {};
     if (!res.ok) return false;
     const auto markPendingRawRecord = [&](const CpuMirrorToken& tok) noexcept {
-        if (const auto rec = LookupCpuMirrorViewRecord(tok);
-            rec && !rec->referencedByPendingRaw.load(std::memory_order_relaxed)) {
-            rec->referencedByPendingRaw.store(true, std::memory_order_release);
+        if (const auto rec = LookupCpuMirrorViewRecord(tok)) {
+            if (!rec->referencedByPendingRaw.load(std::memory_order_relaxed)) {
+                rec->referencedByPendingRaw.store(true, std::memory_order_release);
+            }
+            if (res.umaFallbackBufTitleVa != 0ull &&
+                rec->umaFallbackBufTitleVa.load(std::memory_order_relaxed) == 0ull) {
+                rec->umaFallbackBufTitleVa.store(res.umaFallbackBufTitleVa, std::memory_order_release);
+            }
         }
     };
     if (res.resolvedMirrorToken.magic == kCpuMirrorTokenMagic) {

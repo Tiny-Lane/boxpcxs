@@ -348,6 +348,15 @@ void ForgetUmaBufferPrologueDevice(ID3D12Device* device) noexcept;
 // PAGE_READONLY guards covering that range.
 void MarkDirectStorageDirtyRange(UINT64 titleOrCpuVa, UINT64 sizeBytes) noexcept;
 
+// Marks the exact changed byte range landed by a GPU-to-CPU placed-buffer readback
+// dirty for overlapping sibling placed buffers while keeping sourceNative itself from
+// re-uploading its own readback bytes over newer GPU output or falsely clearing its
+// GpuWrittenResourceTracker ownership.
+void NoteGpuReadbackLandedIntoTitleRange(
+    ID3D12Resource* sourceNative,
+    UINT64 changedStartVa,
+    UINT64 changedBytes) noexcept;
+
 // Ensures XCRDAPI.dll write-completion notifications are dynamically hooked (callback or drain
 // fallback) and forwarded into MarkDirectStorageDirtyRange. Safe to call repeatedly; fast no-op
 // once connected.

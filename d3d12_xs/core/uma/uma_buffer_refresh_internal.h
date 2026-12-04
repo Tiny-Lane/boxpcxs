@@ -132,6 +132,9 @@ struct BufferSyncRecord {
     std::atomic<bool> initialized{false};
     bool landed = false;
     bool lazyRegistered = false;
+    // Cached GpuWrittenResourceTracker::ShardWriteEpoch when last confirmed to have
+    // ZERO GPU-written ranges (lock-free fast path skipping shard SRWLock on CPU-only buffers).
+    std::atomic<UINT64> cachedNoGpuWriteEpoch{UINT64_MAX};
     // Captured on first deferred reference BEFORE the caller invokes MarkWritten,
     // so a CPU-initialized buffer bound as RW UAV still uploads its initial CPU contents.
     bool initialWasGpuWritten = false;
@@ -323,6 +326,7 @@ bool ResolveContiguousCpuRange(UINT64 titleStart, UINT64 bytes, UINT64& outCpuSt
 UINT64 HashAndProbePage(const std::byte* data, size_t bytes, bool& outHasNonZero) noexcept;
 
 std::shared_ptr<BufferSyncRecord> AcquireBufferRecord(ID3D12Resource* nativeBuffer) noexcept;
+std::shared_ptr<BufferSyncRecord> FindBufferRecord(ID3D12Resource* nativeBuffer) noexcept;
 bool InitializeBufferRecordLocked(
     BufferSyncRecord& rec,
     ID3D12Resource* nativeBuffer,

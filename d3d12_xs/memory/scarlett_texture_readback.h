@@ -26,6 +26,12 @@ struct ReadbackPageSnapshot {
     UINT64 physicalPfn = 0; // zero: not managed by xmem physical allocator
 };
 
+struct PlacedBufferPublishInfo {
+    UINT64 copiedBytes = 0ull;
+    UINT64 minChangedRawVa = 0ull;
+    UINT64 maxChangedRawEnd = 0ull;
+};
+
 // A GPU copy into a CPU-backed title buffer, published after queue completion.
 // The recorded resources also survive command-list replay until Reset.
 struct PlacedBufferReadback {
@@ -77,12 +83,17 @@ struct PlacedBufferReadback {
     // Include title/CPU addresses and physical byte identities for cross-queue hazards.
     void AppendPublicationRanges(std::vector<ReadbackPublicationRange>& out) const;
     using WriteObserver = void (*)(void*, UINT64, const std::byte*, size_t) noexcept;
-    HRESULT Publish(WriteObserver observer = nullptr, void* context = nullptr) const noexcept;
+    HRESULT Publish(
+        WriteObserver observer = nullptr,
+        void* context = nullptr,
+        PlacedBufferPublishInfo* outInfo = nullptr,
+        const std::byte* preMappedReadbackBase = nullptr) const noexcept;
 
 private:
     // Shared by the recording and completion copies; every 64 KiB alias
     // must still resolve to the same CPU address before publishing.
     std::shared_ptr<const std::vector<ReadbackPageSnapshot>> resolvedCpuPages_;
+    UINT64 capturedMappingGen_ = 0ull;
 };
 
 struct PlacedBufferReadbackStats {

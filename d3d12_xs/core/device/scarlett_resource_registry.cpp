@@ -73,6 +73,12 @@ UINT64 ComputeEffectiveSpan(const D3D12_RESOURCE_DESC& desc, UINT64 backingBytes
     return backingBytes;
 }
 
+constexpr bool IsTextureDimension(D3D12_RESOURCE_DIMENSION dim) noexcept
+{
+    return dim != D3D12_RESOURCE_DIMENSION_UNKNOWN &&
+           dim != D3D12_RESOURCE_DIMENSION_BUFFER;
+}
+
 template <typename SlotT>
 SlotT* FindFlatSlot(std::vector<SlotT>& slots, size_t mask, UINT64 key, UINT64 emptyKey) noexcept
 {
@@ -189,9 +195,13 @@ private:
 
 class ScarlettResourceAddressRegistry::ScopedWriteLock {
 public:
-    explicit ScopedWriteLock(ScarlettResourceAddressRegistry& reg, bool affectsBuffers = false) noexcept
+    explicit ScopedWriteLock(
+        ScarlettResourceAddressRegistry& reg,
+        bool affectsBuffers = false,
+        bool affectsTextures = false) noexcept
         : block_(*reg.sync_)
         , buffersMutated_(affectsBuffers)
+        , texturesMutated_(affectsTextures)
     {
         AcquireSRWLockExclusive(&block_.writerLock);
         for (UINT32 i = 0u; i < kReadLockStripes; ++i) {
@@ -206,6 +216,9 @@ public:
         if (buffersMutated_) {
             block_.bufferMutationEpoch.fetch_add(1ull, std::memory_order_release);
         }
+        if (texturesMutated_) {
+            block_.textureMutationEpoch.fetch_add(1ull, std::memory_order_release);
+        }
     }
 
     void MarkBuffersMutated() noexcept
@@ -216,8 +229,19 @@ public:
         }
     }
 
+    void MarkTexturesMutated() noexcept
+    {
+        if (!texturesMutated_) {
+            texturesMutated_ = true;
+            block_.textureMutationEpoch.fetch_add(1ull, std::memory_order_release);
+        }
+    }
+
     ~ScopedWriteLock() noexcept
     {
+        if (texturesMutated_) {
+            block_.textureMutationEpoch.fetch_add(1ull, std::memory_order_release);
+        }
         if (buffersMutated_) {
             block_.bufferMutationEpoch.fetch_add(1ull, std::memory_order_release);
         }
@@ -236,6 +260,7 @@ public:
 private:
     StripeBlock& block_;
     bool buffersMutated_ = false;
+    bool texturesMutated_ = false;
 };
 
 // Unified thread-local POD cache (2-way set-associative, trivially destructible, zero COM refs).
@@ -484,7 +509,8 @@ struct ScarlettResourceAddressRegistry::TierWinners {
             std::shared_ptr<ScarlettResourceAddressRegistry> self = reg.shared_from_this();
             const bool isBuffer = (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) ||
                 (scarlettDesc != nullptr && scarlettDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
-            ScopedWriteLock lock(reg, isBuffer);
+            const bool isTexture = IsTextureDimension(desc.Dimension);
+            ScopedWriteLock lock(reg, isBuffer, isTexture || !isBuffer);
             // Never wait for a cleanup callback while holding an outer device lock.
             if (native) {
                 if (const auto it = reg.entriesByNative_.find(native);
@@ -500,6 +526,10 @@ struct ScarlettResourceAddressRegistry::TierWinners {
             const SpanItem spanItem = MakeSpanItem(*entryPtr);
             bool addedNative = false;
             bool addedNativeTable = false;
+            bool addedLargeSpan = false;
+            bool addedBuckets = false;
+            bool addedExactBaseTex = false;
+            bool addedLargeTex = false;
             try {
                 if (native) {
                     reg.entriesByNative_[native].entries.push_back(entryPtr);
@@ -509,11 +539,34 @@ struct ScarlettResourceAddressRegistry::TierWinners {
                 }
                 if (effectiveBytes > kLargeEntryThresholdBytes) {
                     reg.largeSpans_.push_back(spanItem);
+                    addedLargeSpan = true;
+                    if (isTexture) {
+                        reg.largeTextures_.push_back(spanItem);
+                        addedLargeTex = true;
+                    }
                     reg.UpdateLargeBoundsOnInsertLocked(spanItem);
                 } else {
                     reg.InsertIntoBucketsLocked(spanItem);
+                    addedBuckets = true;
+                }
+                if (isTexture && baseAddress < FlatBucketTable::kTombstoneKey) {
+                    reg.exactBaseTextures_.PushItem(baseAddress, spanItem);
+                    addedExactBaseTex = true;
                 }
             } catch (...) {
+                if (addedExactBaseTex) {
+                    reg.exactBaseTextures_.EraseEntry(baseAddress, entryPtr);
+                }
+                if (addedLargeTex) {
+                    reg.largeTextures_.pop_back();
+                }
+                if (addedLargeSpan) {
+                    reg.largeSpans_.pop_back();
+                    reg.RecomputeLargeBoundsLocked();
+                }
+                if (addedBuckets) {
+                    reg.RemoveFromBucketsLocked(entryPtr);
+                }
                 if (native) {
                     if (addedNative) {
                         EraseEntryPtrPreserveOrderLocked(reg.entriesByNative_, native, entryPtr);
@@ -535,7 +588,10 @@ struct ScarlettResourceAddressRegistry::TierWinners {
             if (native && retainProxyOwner) ++reg.entriesByNative_.find(native)->second.proxyOwners;
             ++reg.activeEntries_;
             ++reg.totalRegistered_;
-            reg.NotifyVaMutationLocked(baseAddress, effectiveBytes, false);
+            // Textures only ever match at exact base address in DecodeTextureSrv /
+            // DecodePendingRawUavSnapshot; pass span=1 so large RT/texture footprints do
+            // not falsely overlap unrelated buffer VAs inside pendingRawVaSpans_.
+            reg.NotifyVaMutationLocked(baseAddress, isTexture ? 1ull : effectiveBytes, false);
             return Registration(std::move(self), baseAddress, token);
         } catch (...) {
             return {};
@@ -767,19 +823,47 @@ void ScarlettResourceAddressRegistry::RemoveFromBucketsLocked(const Entry* entry
     }
 }
 
-void ScarlettResourceAddressRegistry::UpdateEntryDimensionLocked(const Entry& entry) noexcept
+void ScarlettResourceAddressRegistry::UpdateEntryDimensionLocked(
+    const Entry& entry, D3D12_RESOURCE_DIMENSION prevDim) noexcept
 {
     const UINT64 newTokenAndDim = (entry.token << 8u) | (static_cast<UINT64>(entry.desc.Dimension) & 0xFFull);
-    if (entry.backingBytes > kLargeEntryThresholdBytes) {
+    const bool wasTex = IsTextureDimension(prevDim);
+    const bool nowTex = IsTextureDimension(entry.desc.Dimension);
+    const bool isLarge = entry.backingBytes > kLargeEntryThresholdBytes;
+    if (isLarge) {
         for (SpanItem& item : largeSpans_) {
             if (item.entry == &entry) { item.tokenAndDim = newTokenAndDim; break; }
         }
-        return;
+        if (wasTex && !nowTex) {
+            for (size_t i = 0u; i < largeTextures_.size(); ++i) {
+                if (largeTextures_[i].entry == &entry) {
+                    largeTextures_[i] = largeTextures_.back();
+                    largeTextures_.pop_back();
+                    break;
+                }
+            }
+        } else if (!wasTex && nowTex) {
+            try { largeTextures_.push_back(MakeSpanItem(entry)); } catch (...) {}
+        } else if (wasTex && nowTex) {
+            for (SpanItem& item : largeTextures_) {
+                if (item.entry == &entry) { item.tokenAndDim = newTokenAndDim; break; }
+            }
+        }
+    } else {
+        const auto [firstBucket, lastBucket] = BucketRangeFor(entry.baseAddress, entry.backingBytes);
+        for (UINT64 b = firstBucket;; ++b) {
+            bucketTable_.UpdateEntryTokenAndDim(b, &entry, newTokenAndDim);
+            if (b == lastBucket) break;
+        }
     }
-    const auto [firstBucket, lastBucket] = BucketRangeFor(entry.baseAddress, entry.backingBytes);
-    for (UINT64 b = firstBucket;; ++b) {
-        bucketTable_.UpdateEntryTokenAndDim(b, &entry, newTokenAndDim);
-        if (b == lastBucket) break;
+    if (entry.baseAddress < FlatBucketTable::kTombstoneKey) {
+        if (wasTex && !nowTex) {
+            exactBaseTextures_.EraseEntry(entry.baseAddress, &entry);
+        } else if (!wasTex && nowTex) {
+            try { exactBaseTextures_.PushItem(entry.baseAddress, MakeSpanItem(entry)); } catch (...) {}
+        } else if (wasTex && nowTex) {
+            exactBaseTextures_.UpdateEntryTokenAndDim(entry.baseAddress, &entry, newTokenAndDim);
+        }
     }
 }
 
@@ -898,9 +982,14 @@ ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 token,
         return {};
     }
     const Entry* entryPtr = &tokenIt->second;
-    if (entryPtr->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
-        entryPtr->scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+    const bool isBuffer = (entryPtr->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+                           entryPtr->scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+    const bool wasTexture = IsTextureDimension(entryPtr->desc.Dimension);
+    if (isBuffer) {
         lock.MarkBuffersMutated();
+    }
+    if (wasTexture || !isBuffer) {
+        lock.MarkTexturesMutated();
     }
     ID3D12Resource* removedNative = entryPtr->native;
     BindingRemoval result{};
@@ -908,12 +997,24 @@ ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 token,
     result.baseAddress = baseAddress;
     const UINT64 removedBytes = entryPtr->backingBytes;
 
+    if (wasTexture && baseAddress < FlatBucketTable::kTombstoneKey) {
+        exactBaseTextures_.EraseEntry(baseAddress, entryPtr);
+    }
     if (removedBytes > kLargeEntryThresholdBytes) {
         for (size_t i = 0; i < largeSpans_.size(); ++i) {
             if (largeSpans_[i].entry == entryPtr) {
                 largeSpans_[i] = largeSpans_.back();
                 largeSpans_.pop_back();
                 break;
+            }
+        }
+        if (wasTexture) {
+            for (size_t i = 0; i < largeTextures_.size(); ++i) {
+                if (largeTextures_[i].entry == entryPtr) {
+                    largeTextures_[i] = largeTextures_.back();
+                    largeTextures_.pop_back();
+                    break;
+                }
             }
         }
         RecomputeLargeBoundsLocked();
@@ -949,7 +1050,7 @@ ScarlettResourceAddressRegistry::Unregister(UINT64 baseAddress, UINT64 token,
         --activeEntries_;
     }
     ++totalUnregistered_;
-    NotifyVaMutationLocked(baseAddress, removedBytes, false);
+    NotifyVaMutationLocked(baseAddress, wasTexture ? 1ull : removedBytes, false);
     return result;
 }
 
@@ -1066,13 +1167,20 @@ bool ScarlettResourceAddressRegistry::AttachNativeBindings(
                 (actualDesc && actualDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
                 lock.MarkBuffersMutated();
             }
+            if (IsTextureDimension(target.desc.Dimension) ||
+                IsTextureDimension(target.scarlettDesc.Dimension) ||
+                (actualDesc && IsTextureDimension(actualDesc->Dimension))) {
+                lock.MarkTexturesMutated();
+            }
             const auto prevDimension = target.desc.Dimension;
             target.native = native;
             if (actualDesc) target.desc = *actualDesc;
-            if (target.desc.Dimension != prevDimension) UpdateEntryDimensionLocked(target);
+            if (target.desc.Dimension != prevDimension) UpdateEntryDimensionLocked(target, prevDimension);
         }
         for (size_t i = 0; i < count; ++i) {
-            NotifyVaMutationLocked(targets[i]->baseAddress, targets[i]->backingBytes, false);
+            const bool isTexTarget = IsTextureDimension(targets[i]->desc.Dimension);
+            NotifyVaMutationLocked(
+                targets[i]->baseAddress, isTexTarget ? 1ull : targets[i]->backingBytes, false);
         }
         return true;
     } catch (...) {
@@ -1270,19 +1378,23 @@ bool ScarlettResourceAddressRegistry::ResolveExactBaseGpuTarget(
     UINT reqHeight,
     UINT16 reqDepthOrArray,
     UINT16 reqMips,
-    ResolvedEntry& out) const noexcept
+    ResolvedEntry& out,
+    bool* outHasCoLocatedTexture,
+    const ID3D12Resource* excludeProxy,
+    const ID3D12Resource* excludeNative) const noexcept
 {
     out = {};
-    if (!address || dim == D3D12_RESOURCE_DIMENSION_UNKNOWN ||
+    if (outHasCoLocatedTexture) *outHasCoLocatedTexture = false;
+    if (!address || address >= FlatBucketTable::kTombstoneKey ||
+        dim == D3D12_RESOURCE_DIMENSION_UNKNOWN ||
         dim == D3D12_RESOURCE_DIMENSION_BUFFER) {
         return false;
     }
     const UINT32 stripeIdx = ThreadLocalCache::ThreadStripeIndex();
     ScopedReadLock lock(sync_->stripes[stripeIdx]);
 
-    const BucketView smallBucket = bucketTable_.Find(address >> kBucketShift);
-    const bool checkLarge = !largeSpans_.empty() && address >= largeMinBase_ && address < largeMaxEnd_;
-    if (smallBucket.count == 0u && !checkLarge) return false;
+    const BucketView exactBucket = exactBaseTextures_.Find(address);
+    if (exactBucket.count == 0u) return false;
 
     constexpr D3D12_RESOURCE_FLAGS kGpuColorWriteFlags =
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
@@ -1306,13 +1418,14 @@ bool ScarlettResourceAddressRegistry::ResolveExactBaseGpuTarget(
     std::vector<const SpanItem*> rejected;
     for (;;) {
         RankedCandidate best{};
-        auto consider = [&](const SpanItem& item) noexcept {
+        for (size_t i = 0u; i < exactBucket.count; ++i) {
+            const SpanItem& item = exactBucket.items[i];
             if (item.baseAddress != address || item.Dimension() != dim || !item.entry) {
-                return;
+                continue;
             }
             if (!rejected.empty() &&
                 std::find(rejected.begin(), rejected.end(), &item) != rejected.end()) {
-                return;
+                continue;
             }
             const Entry& e = *item.entry;
             if ((e.scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
@@ -1322,21 +1435,25 @@ bool ScarlettResourceAddressRegistry::ResolveExactBaseGpuTarget(
                 (reqHeight != 0u && e.desc.Height != reqHeight) ||
                 (reqDepthOrArray != 0u && e.desc.DepthOrArraySize != reqDepthOrArray) ||
                 (reqMips != 0u && e.desc.MipLevels < reqMips)) {
-                return;
+                continue;
+            }
+            if (outHasCoLocatedTexture &&
+                (excludeProxy == nullptr || e.proxy != excludeProxy) &&
+                (excludeNative == nullptr || e.native != excludeNative)) {
+                *outHasCoLocatedTexture = true;
             }
             const bool isRtUav = (e.scarlettDesc.Flags & kGpuColorWriteFlags) != 0;
             const bool isGpuCopied = !isRtUav && e.native != nullptr &&
                 gpuTracker.IsRangeWritten(e.native, 0ull, UINT64_MAX);
             if (!isRtUav && !isGpuCopied) {
-                return;
+                continue;
             }
             const RankedCandidate cand{
                 &item, isRtUav, (reqMips == 0u || e.desc.MipLevels == reqMips)};
             if (cand.BetterThan(best)) {
                 best = cand;
             }
-        };
-        ForEachSpanCandidate(smallBucket, largeSpans_, checkLarge, consider);
+        }
         if (!best.item || !best.item->entry) return false;
         ResolveOptions opts{dim, best.item->entry->native == nullptr, true};
         if (TryFillResolved(*best.item->entry, 0ull, true, opts, out)) return true;
@@ -1355,35 +1472,39 @@ UINT ScarlettResourceAddressRegistry::ResolveExactBasePlacedTwins(
     std::vector<ResolvedEntry>& outSiblings) noexcept
 {
     outSiblings.clear();
-    if (!address || dim == D3D12_RESOURCE_DIMENSION_UNKNOWN ||
+    if (!address || address >= FlatBucketTable::kTombstoneKey ||
+        dim == D3D12_RESOURCE_DIMENSION_UNKNOWN ||
         dim == D3D12_RESOURCE_DIMENSION_BUFFER) {
         return 0u;
     }
     const UINT32 stripeIdx = ThreadLocalCache::ThreadStripeIndex();
     ScopedReadLock lock(sync_->stripes[stripeIdx]);
 
-    const BucketView smallBucket = bucketTable_.Find(address >> kBucketShift);
-    const bool checkLarge = !largeSpans_.empty() && address >= largeMinBase_ && address < largeMaxEnd_;
-    if (smallBucket.count == 0u && !checkLarge) {
+    const BucketView exactBucket = exactBaseTextures_.Find(address);
+    if (exactBucket.count == 0u) {
         return 0u;
     }
 
-    auto consider = [&](const SpanItem& item) noexcept {
+    for (size_t i = 0u; i < exactBucket.count; ++i) {
+        const SpanItem& item = exactBucket.items[i];
         if (item.baseAddress != address || item.Dimension() != dim || !item.entry) {
-            return;
+            continue;
         }
         const Entry& e = *item.entry;
         if (!e.native || e.native == excludeNative ||
             e.desc.SampleDesc.Count > 1u ||
             (e.scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
             (e.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) {
-            return;
+            continue;
         }
+        bool duplicate = false;
         for (const auto& existing : outSiblings) {
             if (existing.native.Get() == e.native) {
-                return;
+                duplicate = true;
+                break;
             }
         }
+        if (duplicate) continue;
         ResolvedEntry resolved{};
         const ResolveOptions opts{dim, /*includeProxy=*/false, /*includeNative=*/true};
         if (TryFillResolved(e, 0ull, true, opts, resolved) && resolved.native) {
@@ -1392,8 +1513,7 @@ UINT ScarlettResourceAddressRegistry::ResolveExactBasePlacedTwins(
             } catch (...) {
             }
         }
-    };
-    ForEachSpanCandidate(smallBucket, largeSpans_, checkLarge, consider);
+    }
     return static_cast<UINT>(outSiblings.size());
 }
 
@@ -1438,8 +1558,8 @@ bool ScarlettResourceAddressRegistry::HasForeignTextureInRange(
             }
         }
     }
-    if (!largeSpans_.empty() && rangeEnd > largeMinBase_ && rangeStart < largeMaxEnd_) {
-        for (const auto& item : largeSpans_) {
+    if (!largeTextures_.empty() && rangeEnd > largeMinBase_ && rangeStart < largeMaxEnd_) {
+        for (const auto& item : largeTextures_) {
             if (isForeignOverlap(item)) {
                 return true;
             }
@@ -1610,13 +1730,15 @@ void ScarlettResourceAddressRegistry::SetVaMutationCallback(
 
 void ScarlettResourceAddressRegistry::Clear() noexcept
 {
-    ScopedWriteLock lock(*this, true);
+    ScopedWriteLock lock(*this, true, true);
     totalUnregistered_ += activeEntries_;
     activeEntries_ = 0ull;
     largeSpans_.clear();
+    largeTextures_.clear();
     largeMinBase_ = (std::numeric_limits<UINT64>::max)();
     largeMaxEnd_ = 0ull;
     bucketTable_.Clear();
+    exactBaseTextures_.Clear();
     nativeTable_.Clear();
     // Clear is normally teardown, but a cleanup token may still be alive.
     // Retain those gates until their callbacks return.

@@ -11,6 +11,9 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 
 namespace pc_compat {
 namespace {
@@ -283,38 +286,120 @@ bool CapturePhysicalIdentityWithApi(
     return api.query(raw, cpu, static_cast<SIZE_T>(bytes), &pfn) >= 0;
 }
 
-bool VerifyReadbackDestStillMappedWritable(
+bool VerifyReadbackSubSpanStillMappedWritable(
     const mapped_identity::Api& api,
-    UINT64 rawStart,
-    UINT64 spanBytes,
-    std::span<const ReadbackPageSnapshot> expectedCpuPages) noexcept
+    UINT64 fullDestRawStart,
+    UINT64 subRawStart,
+    UINT64 subSpanBytes,
+    std::span<const ReadbackPageSnapshot> expectedCpuPages,
+    UINT64 capturedMappingGen) noexcept
 {
-    if (rawStart < 0x10000ull || spanBytes == 0ull || spanBytes - 1ull > UINTPTR_MAX - rawStart) {
+    if (fullDestRawStart < 0x10000ull || subRawStart < fullDestRawStart ||
+        subSpanBytes == 0ull || subSpanBytes - 1ull > UINTPTR_MAX - subRawStart) {
         return false;
     }
+    const UINT64 curMapGen = api.mappingGen ? static_cast<UINT64>(api.mappingGen()) : 0ull;
+    const bool xmemGenUnchanged = (capturedMappingGen != 0ull && curMapGen == capturedMappingGen);
     CachedCpuAccessRegion accessCache{};
-    size_t pageIndex = 0u;
-    UINT64 cur = rawStart;
-    UINT64 rem = spanBytes;
+    UINT64 cur = subRawStart;
+    UINT64 rem = subSpanBytes;
     while (rem > 0ull) {
         const UINT64 chunk = (std::min)(rem, 0x10000ull - (cur & 0xFFFFull));
-        const UINT64 targetVa = ResolveCpuVaWithoutVirtualQuery(api, cur, chunk);
-        if (!targetVa || pageIndex >= expectedCpuPages.size()) return false;
-        const auto& saved = expectedCpuPages[pageIndex++];
-        UINT64 pfn = 0;
-        if (targetVa != saved.cpuVa ||
-            !CapturePhysicalIdentityWithApi(api, cur, targetVa, chunk, pfn) ||
-            pfn != saved.physicalPfn) {
+        const UINT64 pageIndex64 = (cur >> 16u) - (fullDestRawStart >> 16u);
+        if (pageIndex64 >= expectedCpuPages.size()) {
             return false;
         }
-        // Single region-cached writable check per 64 KiB page (1 VirtualQuery for contiguous buffers).
-        if (!VerifyCpuRangeAccessCached(targetVa, chunk, /*requireWritable=*/true, accessCache)) {
+        const auto& saved = expectedCpuPages[static_cast<size_t>(pageIndex64)];
+        const UINT64 pageStart = (std::max)(fullDestRawStart, cur & ~0xFFFFull);
+        const UINT64 expectedVa = saved.cpuVa + (cur - pageStart);
+        // When xmem's global mapping generation is unchanged on a physical-PFN page,
+        // the VA->PFN mapping cannot have changed (and api.write atomically re-checks
+        // it under xmem locks); skip redundant xmem SRWLock queries here while still
+        // checking CPU page writability via region-cached VirtualQuery.
+        if (!xmemGenUnchanged || saved.physicalPfn == 0ull) {
+            const UINT64 targetVa = ResolveCpuVaWithoutVirtualQuery(api, cur, chunk);
+            UINT64 pfn = 0ull;
+            if (!targetVa || targetVa != expectedVa ||
+                !CapturePhysicalIdentityWithApi(api, cur, targetVa, chunk, pfn)) {
+                return false;
+            }
+            const UINT64 expectedPfn = saved.physicalPfn
+                ? (saved.physicalPfn + ((cur >> 12u) - (pageStart >> 12u)))
+                : 0ull;
+            if (pfn != expectedPfn) {
+                return false;
+            }
+        }
+        if (!VerifyCpuRangeAccessCached(expectedVa, chunk, /*requireWritable=*/true, accessCache)) {
             return false;
         }
         cur += chunk;
         rem -= chunk;
     }
-    return pageIndex == expectedCpuPages.size();
+    return true;
+}
+
+struct DirtyDwordRun {
+    UINT startByte = 0u;
+    UINT runBytes = 0u;
+};
+
+void CollectDifferentialDwordRuns(
+    const std::byte* before,
+    const std::byte* data,
+    UINT rowBytes,
+    std::vector<DirtyDwordRun>& outRuns,
+    UINT& outMinChangedOff,
+    UINT& outMaxChangedEnd)
+{
+    outRuns.clear();
+    outMinChangedOff = UINT_MAX;
+    outMaxChangedEnd = 0u;
+    const UINT dwordCount = rowBytes >> 2u;
+    UINT wordIdx = 0u;
+    while (wordIdx < dwordCount) {
+#if defined(_M_X64) || defined(__x86_64__)
+        // Fast-skip 16 identical bytes (4 DWORDs) per iteration via SSE2.
+        while (wordIdx + 4u <= dwordCount) {
+            const size_t byteOff = static_cast<size_t>(wordIdx) << 2u;
+            const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(before + byteOff));
+            const __m128i vd = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + byteOff));
+            if (_mm_movemask_epi8(_mm_cmpeq_epi8(vb, vd)) != 0xFFFF) {
+                break;
+            }
+            wordIdx += 4u;
+        }
+        if (wordIdx >= dwordCount) {
+            break;
+        }
+#endif
+        UINT32 bWord = 0u;
+        UINT32 dWord = 0u;
+        std::memcpy(&bWord, before + (static_cast<size_t>(wordIdx) << 2u), 4u);
+        std::memcpy(&dWord, data + (static_cast<size_t>(wordIdx) << 2u), 4u);
+        if (bWord == dWord) {
+            ++wordIdx;
+            continue;
+        }
+        const UINT startWord = wordIdx++;
+        while (wordIdx < dwordCount) {
+            std::memcpy(&bWord, before + (static_cast<size_t>(wordIdx) << 2u), 4u);
+            std::memcpy(&dWord, data + (static_cast<size_t>(wordIdx) << 2u), 4u);
+            if (bWord == dWord) {
+                break;
+            }
+            ++wordIdx;
+        }
+        const UINT startByte = startWord << 2u;
+        const UINT runBytes = (wordIdx - startWord) << 2u;
+        outRuns.push_back(DirtyDwordRun{startByte, runBytes});
+        if (startByte < outMinChangedOff) {
+            outMinChangedOff = startByte;
+        }
+        if (startByte + runBytes > outMaxChangedEnd) {
+            outMaxChangedEnd = startByte + runBytes;
+        }
+    }
 }
 
 } // namespace
@@ -346,6 +431,7 @@ bool PlacedBufferReadback::CaptureMappingGeneration() noexcept
 try
 {
     resolvedCpuPages_.reset();
+    capturedMappingGen_ = 0ull;
     const auto api = mapped_identity::Resolve();
     const UINT64 mappingGeneration = api.mappingGen ? static_cast<UINT64>(api.mappingGen()) : 0ull;
     const auto backing = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(titleBacking));
@@ -393,6 +479,7 @@ try
         }
     }
     resolvedCpuPages_ = std::move(pages);
+    capturedMappingGen_ = postGen;
     return true;
 }
 catch (...) { return false; }
@@ -405,6 +492,7 @@ bool PlacedBufferReadback::CaptureRawArenaPage(
 try
 {
     resolvedCpuPages_.reset();
+    capturedMappingGen_ = 0ull;
     const auto backing = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(titleBacking));
     if (!rawArenaBackingBytes || rawArenaBackingBytes != 0x10000ull ||
         destinationOffset != 0ull || backing != pageStart ||
@@ -424,6 +512,7 @@ try
         auto pages = std::make_shared<std::vector<ReadbackPageSnapshot>>();
         pages->push_back({verifiedCpuVa, verifiedPfn});
         resolvedCpuPages_ = std::move(pages);
+        capturedMappingGen_ = expectedMappingGen;
         return true;
     }
     return CaptureMappingGeneration();
@@ -654,8 +743,15 @@ void PlacedBufferReadback::AppendPublicationRanges(std::vector<ReadbackPublicati
     }
 }
 
-HRESULT PlacedBufferReadback::Publish(WriteObserver observer, void* context) const noexcept
+HRESULT PlacedBufferReadback::Publish(
+    WriteObserver observer,
+    void* context,
+    PlacedBufferPublishInfo* outInfo,
+    const std::byte* preMappedReadbackBase) const noexcept
 {
+    if (outInfo) {
+        *outInfo = {};
+    }
     auto* const proxy = ScarlettResource::TryFromResource(titleBuffer.Get());
     const auto backing = reinterpret_cast<UINT_PTR>(titleBacking);
     const bool rawArena = !proxy && rawArenaLease && rawArenaBackingBytes &&
@@ -676,25 +772,10 @@ HRESULT PlacedBufferReadback::Publish(WriteObserver observer, void* context) con
         GlobalReadbackTelemetry().failed.fetch_add(1ull, std::memory_order_relaxed);
         return E_INVALIDARG;
     }
-    // Global xmem mapping generation advances continuously during background streaming
-    // of unrelated textures. Only drop this readback if this specific destination range
-    // was actually unmapped, remapped to a different backing, or became non-writable.
-    const UINT64 destRawStart = static_cast<UINT64>(backing) + destinationOffset;
-    const auto api = mapped_identity::Resolve();
-    // VirtualProtect/VirtualFree outside xmem do not necessarily bump its
-    // generation. Always validate the destination once before Map; disarm any
-    // armed RO-guard without imposing a fault cooldown (stale dropped-remap
-    // readbacks must not suppress RO arming on the replacement PFN, and
-    // UmaBufferRefresh's cleanHashStreak stability gate prevents hot ping-pong).
-    if (ScarlettReadOnlyPageGuard::IsEnabled()) {
-        ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(destRawStart, destSpan);
-    }
-    if (!resolvedCpuPages_ ||
-        !VerifyReadbackDestStillMappedWritable(api, destRawStart, destSpan, *resolvedCpuPages_)) {
+    if (!resolvedCpuPages_) {
         GlobalReadbackTelemetry().droppedRemap.fetch_add(1ull, std::memory_order_relaxed);
         return S_FALSE;
     }
-    const uint64_t verifiedMapGen = api.mappingGen ? static_cast<uint64_t>(api.mappingGen()) : 0ull;
 
     const auto stagingDesc = readback->GetDesc();
     if (stagingDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
@@ -709,22 +790,87 @@ HRESULT PlacedBufferReadback::Publish(WriteObserver observer, void* context) con
         GlobalReadbackTelemetry().failed.fetch_add(1ull, std::memory_order_relaxed);
         return E_INVALIDARG;
     }
-    void* mapped = nullptr;
-    const D3D12_RANGE readRange{static_cast<SIZE_T>(differential ? compareBeforeOffset : mapOffset),
-        static_cast<SIZE_T>(mapOffset + hostSpan)};
-    const HRESULT hr = readback->Map(0, &readRange, &mapped);
-    if (FAILED(hr)) {
-        GlobalReadbackTelemetry().failed.fetch_add(1ull, std::memory_order_relaxed);
-        return hr;
+
+    const std::byte* mappedBase = preMappedReadbackBase;
+    bool mappedHere = false;
+    if (!mappedBase) {
+        void* mapped = nullptr;
+        const D3D12_RANGE readRange{static_cast<SIZE_T>(differential ? compareBeforeOffset : mapOffset),
+            static_cast<SIZE_T>(mapOffset + hostSpan)};
+        const HRESULT hr = readback->Map(0, &readRange, &mapped);
+        if (FAILED(hr)) {
+            GlobalReadbackTelemetry().failed.fetch_add(1ull, std::memory_order_relaxed);
+            return hr;
+        }
+        if (!mapped) {
+            const D3D12_RANGE noCpuWrites{0, 0};
+            readback->Unmap(0, &noCpuWrites);
+            GlobalReadbackTelemetry().failed.fetch_add(1ull, std::memory_order_relaxed);
+            return E_POINTER;
+        }
+        mappedBase = static_cast<const std::byte*>(mapped);
+        mappedHere = true;
     }
-    const D3D12_RANGE noCpuWrites{0, 0};
-    if (!mapped) {
-        readback->Unmap(0, &noCpuWrites);
-        GlobalReadbackTelemetry().failed.fetch_add(1ull, std::memory_order_relaxed);
-        return E_POINTER;
+    struct UnmapGuard {
+        ID3D12Resource* res = nullptr;
+        ~UnmapGuard() noexcept {
+            if (res) {
+                const D3D12_RANGE noCpuWrites{0, 0};
+                res->Unmap(0, &noCpuWrites);
+            }
+        }
+    } unmapGuard{mappedHere ? readback.Get() : nullptr};
+
+    const UINT64 destRawStart = static_cast<UINT64>(backing) + destinationOffset;
+    const auto api = mapped_identity::Resolve();
+    const auto* const data = mappedBase + static_cast<size_t>(mapOffset);
+
+    static thread_local std::vector<DirtyDwordRun> tlDiffRuns;
+    UINT64 verifyStart = destRawStart;
+    UINT64 verifySpan = destSpan;
+    if (differential) {
+        const auto* const before = mappedBase + static_cast<size_t>(compareBeforeOffset);
+        if (std::memcmp(before, data, rowBytes) == 0) {
+            // Zero changed bytes: skip DisarmRange, VirtualQuery, xmem queries, and writes!
+            // Only drop on remap if xmem's global mapping generation actually changed.
+            const UINT64 curMapGen = api.mappingGen ? static_cast<UINT64>(api.mappingGen()) : 0ull;
+            if (capturedMappingGen_ != 0ull && curMapGen != capturedMappingGen_ &&
+                !VerifyReadbackSubSpanStillMappedWritable(
+                    api, destRawStart, destRawStart, destSpan, *resolvedCpuPages_, capturedMappingGen_)) {
+                GlobalReadbackTelemetry().droppedRemap.fetch_add(1ull, std::memory_order_relaxed);
+                return S_FALSE;
+            }
+            GlobalReadbackTelemetry().published.fetch_add(1ull, std::memory_order_relaxed);
+            return S_OK;
+        }
+        UINT minChangedOff = UINT_MAX;
+        UINT maxChangedEnd = 0u;
+        try {
+            CollectDifferentialDwordRuns(before, data, rowBytes, tlDiffRuns, minChangedOff, maxChangedEnd);
+        } catch (...) {
+            GlobalReadbackTelemetry().failed.fetch_add(1ull, std::memory_order_relaxed);
+            return E_OUTOFMEMORY;
+        }
+        if (tlDiffRuns.empty() || maxChangedEnd <= minChangedOff) {
+            GlobalReadbackTelemetry().published.fetch_add(1ull, std::memory_order_relaxed);
+            return S_OK;
+        }
+        verifyStart = destRawStart + static_cast<UINT64>(minChangedOff);
+        verifySpan = static_cast<UINT64>(maxChangedEnd - minChangedOff);
     }
 
-    const auto* const data = static_cast<const std::byte*>(mapped) + static_cast<size_t>(mapOffset);
+    // Disarm RO-guard and validate writability/identity ONLY on the actual touched
+    // sub-span BEFORE copying any bytes so any invalid/protected subpage rejects cleanly.
+    if (ScarlettReadOnlyPageGuard::IsEnabled()) {
+        ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(verifyStart, verifySpan);
+    }
+    if (!VerifyReadbackSubSpanStillMappedWritable(
+            api, destRawStart, verifyStart, verifySpan, *resolvedCpuPages_, capturedMappingGen_)) {
+        GlobalReadbackTelemetry().droppedRemap.fetch_add(1ull, std::memory_order_relaxed);
+        return S_FALSE;
+    }
+    const uint64_t verifiedMapGen = api.mappingGen ? static_cast<uint64_t>(api.mappingGen()) : 0ull;
+
     UINT64 copiedBytes = 0ull;
     // Track per-page revalidation only if global xmem mapping generation changes mid-publish
     // (avoiding per-4B-run VirtualQuery/XMem lock storms in differential readbacks).
@@ -772,30 +918,11 @@ HRESULT PlacedBufferReadback::Publish(WriteObserver observer, void* context) con
     };
     bool copied = true;
     if (differential) {
-        const auto* before = static_cast<const std::byte*>(mapped) + static_cast<size_t>(compareBeforeOffset);
-        const UINT dwordCount = rowBytes >> 2u;
-        UINT wordIdx = 0u;
-        while (copied && wordIdx < dwordCount) {
-            UINT32 bWord = 0u;
-            UINT32 dWord = 0u;
-            std::memcpy(&bWord, before + static_cast<size_t>(wordIdx) * 4u, 4u);
-            std::memcpy(&dWord, data + static_cast<size_t>(wordIdx) * 4u, 4u);
-            if (bWord == dWord) {
-                ++wordIdx;
-                continue;
+        for (const auto& run : tlDiffRuns) {
+            if (!copyRun(destRawStart + run.startByte, data + run.startByte, run.runBytes)) {
+                copied = false;
+                break;
             }
-            const UINT startWord = wordIdx++;
-            while (wordIdx < dwordCount) {
-                std::memcpy(&bWord, before + static_cast<size_t>(wordIdx) * 4u, 4u);
-                std::memcpy(&dWord, data + static_cast<size_t>(wordIdx) * 4u, 4u);
-                if (bWord == dWord) {
-                    break;
-                }
-                ++wordIdx;
-            }
-            const UINT startByte = startWord << 2u;
-            const UINT runBytes = (wordIdx - startWord) << 2u;
-            copied = copyRun(destRawStart + startByte, data + startByte, runBytes);
         }
     } else {
         for (UINT row = 0; copied && row < hostFootprint.Footprint.Height; ++row) {
@@ -803,7 +930,6 @@ HRESULT PlacedBufferReadback::Publish(WriteObserver observer, void* context) con
                 data + static_cast<size_t>(row) * hostFootprint.Footprint.RowPitch, rowBytes);
         }
     }
-    readback->Unmap(0, &noCpuWrites);
     if (copiedBytes && proxy) {
         if (destination) {
             if (destinationWriteEpoch != 0ull) {
@@ -815,12 +941,24 @@ HRESULT PlacedBufferReadback::Publish(WriteObserver observer, void* context) con
         }
     }
     if (copied) {
+        if (outInfo) {
+            outInfo->copiedBytes = copiedBytes;
+            if (copiedBytes > 0ull) {
+                outInfo->minChangedRawVa = verifyStart;
+                outInfo->maxChangedRawEnd = verifyStart + verifySpan;
+            }
+        }
         GlobalReadbackTelemetry().published.fetch_add(1ull, std::memory_order_relaxed);
         GlobalReadbackTelemetry().publishedBytes.fetch_add(copiedBytes, std::memory_order_relaxed);
-    } else {
-        GlobalReadbackTelemetry().failed.fetch_add(1ull, std::memory_order_relaxed);
+        return S_OK;
     }
-    return copied ? S_OK : HRESULT_FROM_WIN32(ERROR_NOACCESS);
+    const uint64_t postFailGen = api.mappingGen ? static_cast<uint64_t>(api.mappingGen()) : 0ull;
+    if (postFailGen != verifiedMapGen) {
+        GlobalReadbackTelemetry().droppedRemap.fetch_add(1ull, std::memory_order_relaxed);
+        return S_FALSE;
+    }
+    GlobalReadbackTelemetry().failed.fetch_add(1ull, std::memory_order_relaxed);
+    return HRESULT_FROM_WIN32(ERROR_NOACCESS);
 }
 
 } // namespace pc_compat

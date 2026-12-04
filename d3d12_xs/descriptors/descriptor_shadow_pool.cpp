@@ -557,7 +557,9 @@ void ScarlettDescriptorBridge::ForgetMirroredResource(
         batch.bridge = this;
         batch.flushFn = &ScarlettDescriptorBridge::FlushBatchedEvictionEpochs;
     }
-    if (!enqueueRebind && (!batched || !batch.deferredTexEvictBumped)) {
+    const bool isBufferResource =
+        allowComDeref && (resource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+    if (!enqueueRebind && !isBufferResource && (!batched || !batch.deferredTexEvictBumped)) {
         deferredTexEvictEpoch_.fetch_add(1ull, std::memory_order_acq_rel);
         if (batched) batch.deferredTexEvictBumped = true;
     }
@@ -577,8 +579,14 @@ void ScarlettDescriptorBridge::ForgetMirroredResource(
     }
     const bool removedNative = PurgeNativeViewResource(resource, allowComDeref, enqueueRebind);
     if (!(removedShadow || removedMirror || removedNative)) return;
-    const bool needPendingRaw = removedPendingRawMirror || removedShadow ||
-        (!cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && removedNative);
+    // In CPU-copy mirror mode every PendingRaw cache lookup validates the cached
+    // MirrorViewRecord generation via IsCpuMirrorTokenLive / IsRecordLiveWithKind,
+    // and ForgetResource already bumped per-slot generations for only the evicted
+    // resource's records. Do not wipe all unrelated PendingRawHistoryStore entries
+    // on routine buffer-slab or texture evictions.
+    const bool needPendingRaw = removedShadow ||
+        (!cpuCopyMirrorEnabled_.load(std::memory_order_acquire) &&
+         (removedNative || removedPendingRawMirror));
     if (batched) {
         batch.dirtyDirectMirror = true;
         if (needPendingRaw) batch.dirtyPendingRaw = true;

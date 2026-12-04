@@ -160,6 +160,7 @@ try
         {
             if (anyClobbered) {
                 resolvers.list.RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
+                resolvers.list.desktopGfxCache.InvalidateAll();
             }
         }
     } restoreGuard(state);
@@ -234,6 +235,7 @@ try
     if (restoreGuard.anyClobbered) {
         restoreGuard.anyClobbered = false;
         state.list.RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
+        state.list.desktopGfxCache.InvalidateAll();
         if (FAILED(state.list.recordingStatus)) {
             state.lastTableResolveHr = state.list.recordingStatus;
             return false;
@@ -772,6 +774,7 @@ bool FinishUavShadowPostSyncForDraw(
         }
         if (anyDepthBlitClobbered) {
             resolvers.list.RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
+            resolvers.list.desktopGfxCache.InvalidateAll();
             // The restore uses title state, which can differ from the translated
             // attachment subset and sanitized raster state cached for this draw.
         }

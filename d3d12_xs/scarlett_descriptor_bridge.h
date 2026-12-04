@@ -523,6 +523,7 @@ public:
         D3D12_RESOURCE_DESC nativeResourceDesc{};
         DeferredUmaTexMirrorDesc deferredUmaTex{};
         UINT encodedStride = 0u;
+        UINT64 umaFallbackBufTitleVa = 0ull;
         CpuMirrorToken resolvedMirrorToken{};
         UavShadowEntry uavShadow{};
     };
@@ -1739,7 +1740,10 @@ public:
         UINT count,
         std::vector<UavShadowEntry>& outEntries) const noexcept;
 
-    UINT NotifyTitleVaResourceCreated(UINT64 titleVa, UINT64 titleSizeBytes = 0ull) noexcept;
+    UINT NotifyTitleVaResourceCreated(
+        UINT64 titleVa,
+        UINT64 titleSizeBytes = 0ull,
+        bool skipRegistryMutationNotify = false) noexcept;
 
     // Leaf-only VA mutation notification invoked by ScarlettResourceAddressRegistry
     // under its write lock on Register/RegisterLazy/AttachNative/Unregister/Clear.
@@ -2177,7 +2181,8 @@ private:
         ScarlettResource* sr,
         const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
         ComPtr<ScarlettResource>& outProxy,
-        ComPtr<ID3D12Resource>& outNative) const noexcept;
+        ComPtr<ID3D12Resource>& outNative,
+        bool* outHasCoLocatedTexture = nullptr) const noexcept;
 
     void Unregister(Heap* heap);
 
@@ -2533,6 +2538,9 @@ private:
         mutable uint32_t resolvedLazyUavEncodedStride = 0u;
         // Lock-free once-computed view title VA cache (0 = uncached, UINT64_MAX = verified 0).
         mutable std::atomic<uint64_t> cachedTitleVa{0ull};
+        // Non-zero when a PendingRaw buffer SRV fell back to an unregistered UMA upload/slab
+        // resource at this title VA, so mirrored slots rebind if a live GPU buffer materializes.
+        mutable std::atomic<uint64_t> umaFallbackBufTitleVa{0ull};
         // Set when any PendingRaw decode produces or deduplicates onto this record.
         mutable std::atomic<bool> referencedByPendingRaw{false};
     };
@@ -3385,8 +3393,8 @@ private:
     void BumpPendingRawInvalidationEpoch() const noexcept;
     void TrackPendingRawVaRange(UINT64 va, UINT64 spanBytes, uint64_t epoch) const noexcept;
     void TrackPendingRawVaAddress(UINT64 va, uint64_t epoch) const noexcept;
-    void TrackConcretePendingRawVa(const PendingRawWriteRequest& request, uint64_t epoch) const noexcept;
-    mutable std::mutex pendingRawVaMutex_;
+    UINT64 TrackConcretePendingRawVa(const PendingRawWriteRequest& request, uint64_t epoch) const noexcept;
+    mutable descriptor_bridge_detail::SrwLock pendingRawVaMutex_{};
 
     // Shared 1x1 neutral gray (0x80,0x80,0x80,0xFF) placeholder textures (or
     // magenta when PC_COMPAT_D3D12_NULL_MAGENTA=1) for in-flight deferred UMA

@@ -614,6 +614,21 @@ struct UmaTextureLifecycleHelper {
             const bool xmemChanged = (curXmemGen != 0ull && curXmemGen != cohEntry.lastCheckedXmemGen);
             const bool wantFinerThanAllocated = (effectiveWantedBaseMip < cohEntry.allocatedBaseMip);
             if (!wantFinerThanAllocated && !xcrdapiDirty && !xmemChanged && cohEntry.uploaded) return;
+            // Same-frame fast skip for Reserved/clamped streaming textures: if we already
+            // probed this texture on the current frame and neither xcrdapi nor XMem mapping
+            // generation changed, avoid repeating ComputeScarlettTextureLayout +
+            // ProbeMipOnDemandActiveBase inline during descriptor resolution.
+            if (cohEntry.uploaded && !xcrdapiDirty && !xmemChanged &&
+                curCohFrame != 0ull && cohEntry.lastCheckedFrame == curCohFrame) {
+                if (wantFinerThanAllocated && ctx.minResidentMip < cohEntry.wantedBaseMip) {
+                    UmaStreamingRecheckRegistry::Instance().RegisterOrUpdate(
+                        MakeStreamingRecheckEntry(&self, cachedTex, cohEntry.titleAddr, cohEntry.totalBytes,
+                            ctx.lookupKey, effectiveWantedBaseMip, cohEntry.allocatedBaseMip,
+                            ctx.curXcrdapiEpoch, curXmemGen, ::GetTickCount64(),
+                            ctx.isBcCreateFmt, ownedSpanBytes, false, curCohFrame));
+                }
+                return;
+            }
             ScarlettTextureLayout fullLayout{};
             if (pc_compat::ComputeScarlettTextureLayout(cohEntry.resolvedScarlettDesc, fullLayout) != S_OK) return;
             UINT newBaseMip = cohEntry.allocatedBaseMip;
@@ -632,7 +647,11 @@ struct UmaTextureLifecycleHelper {
             };
             if (newAnyMapped && newBaseMip < cohEntry.allocatedBaseMip) {
                 if (cohEntry.uploaded && UmaReservedTilePool::Instance().IsReservedTexture(cachedTex)) {
-                    if (auto b = SnapshotBudget(self); b && b->IsSrvCacheUnderPressure()) return;
+                    if (auto b = SnapshotBudget(self); b && b->IsSrvCacheUnderPressure()) {
+                        UmaTextureCoherencyCache::Instance().NoteCheckedFrame(
+                            cachedTex, curCohFrame, ctx.curXcrdapiEpoch, curXmemGen);
+                        return;
+                    }
                 }
                 const ClampedUpgradeRequest upReq{
                     cachedTex, ctx.lookupKey, cohEntry, fullLayout, ctx.expectedDim, ctx.resWidth, ctx.resHeight,
@@ -640,7 +659,12 @@ struct UmaTextureLifecycleHelper {
                     newBaseMip, newResolvedVa, newHeldBytes, curCohFrame, ctx.curXcrdapiEpoch, curXmemGen,
                     ::GetTickCount64(), false, nullptr, nullptr};
                 ClampedUpgradeOutcome upOut = TryUpgradeClampedTexture(self, upReq);
-                if (upOut.skippedZeroFineMips) { registerRecheck(); return; }
+                if (upOut.skippedZeroFineMips) {
+                    registerRecheck();
+                    UmaTextureCoherencyCache::Instance().NoteCheckedFrame(
+                        cachedTex, curCohFrame, ctx.curXcrdapiEpoch, curXmemGen);
+                    return;
+                }
                 if (upOut.inPlaceUpgraded) {
                     if (upOut.uploadedOk) g_umaInlineMipUpgradesOk.fetch_add(1ull, std::memory_order_relaxed);
                     return;
@@ -663,12 +687,15 @@ struct UmaTextureLifecycleHelper {
                     UmaTextureCoherencyCache::Instance().UpdateIfPresent(
                         cachedTex, false, 0ull, 0ull, cohEntry.allocatedBaseMip,
                         (reupHr == S_OK || cohEntry.uploaded), curCohFrame, ctx.curXcrdapiEpoch);
+                    UmaTextureCoherencyCache::Instance().NoteCheckedFrame(
+                        cachedTex, curCohFrame, ctx.curXcrdapiEpoch, curXmemGen);
                     if (reupHr == S_OK && !cohEntry.uploaded) g_umaInlineMipUpgradesOk.fetch_add(1ull, std::memory_order_relaxed);
                 }
                 if (wantFinerThanAllocated) registerRecheck();
             } else {
                 if (wantFinerThanAllocated) registerRecheck();
-                UmaTextureCoherencyCache::Instance().NoteCheckedFrame(cachedTex, curCohFrame, ctx.curXcrdapiEpoch);
+                UmaTextureCoherencyCache::Instance().NoteCheckedFrame(
+                    cachedTex, curCohFrame, ctx.curXcrdapiEpoch, curXmemGen);
             }
             return;
         }

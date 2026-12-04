@@ -137,14 +137,16 @@ void UmaTextureCoherencyCache::UpdateIfPresent(
     if (xcrdapiWriteEpoch != UINT64_MAX) e.xcrdapiWriteEpoch = xcrdapiWriteEpoch;
 }
 
-void UmaTextureCoherencyCache::NoteCheckedFrame(ID3D12Resource* res, UINT64 frame, uint64_t xcrdapiWriteEpoch) noexcept
+void UmaTextureCoherencyCache::NoteCheckedFrame(
+    ID3D12Resource* res, UINT64 frame, uint64_t xcrdapiWriteEpoch, UINT64 xmemGen) noexcept
 {
-    if (!res || (frame == 0ull && xcrdapiWriteEpoch == UINT64_MAX)) return;
+    if (!res || (frame == 0ull && xcrdapiWriteEpoch == UINT64_MAX && xmemGen == UINT64_MAX)) return;
     auto& shard = shards_[ShardIndex(res)];
     ExclusiveSrwLockGuard guard(shard.lock);
     if (const auto it = shard.entries.find(res); it != shard.entries.end()) {
         if (frame != 0ull) it->second.lastCheckedFrame = frame;
         if (xcrdapiWriteEpoch != UINT64_MAX) it->second.xcrdapiWriteEpoch = xcrdapiWriteEpoch;
+        if (xmemGen != UINT64_MAX) it->second.lastCheckedXmemGen = xmemGen;
     }
 }
 

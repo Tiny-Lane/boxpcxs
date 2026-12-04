@@ -226,17 +226,106 @@ inline __declspec(noinline) int VerifyUmaBoundarySamplesSeh(
     }
 }
 
-inline uint64_t HashChunk4KUnchecked(const std::byte* p, UINT64 len) noexcept
+inline uint64_t FinalizeChunk4KHash(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) noexcept
 {
     constexpr uint64_t kP3 = 0x85EBCA77C2B2AE63ull;
-    uint64_t a0 = 0ull, a1 = 0ull, a2 = 0ull, a3 = 0ull;
-    InitUmaDigest128State(len, a0, a1, a2, a3);
-    HashUmaRangeUnchecked(p, len, a0, a1, a2, a3);
     uint64_t h = (a0 ^ std::rotl(a2, 35)) ^ std::rotl(a1 ^ std::rotl(a3, 33), 19);
     h ^= h >> 33u;
     h *= kP3;
     h ^= h >> 33u;
     return h;
+}
+
+inline uint64_t HashChunk4KUnchecked(const std::byte* p, UINT64 len) noexcept
+{
+    uint64_t a0 = 0ull, a1 = 0ull, a2 = 0ull, a3 = 0ull;
+    InitUmaDigest128State(len, a0, a1, a2, a3);
+    HashUmaRangeUnchecked(p, len, a0, a1, a2, a3);
+    return FinalizeChunk4KHash(a0, a1, a2, a3);
+}
+
+// Single-pass WC-friendly copy + dual hash (updates running whole-span 128-bit
+// digest AND computes this <= 4 KiB chunk's independent hash bit-for-bit identically
+// to ProcessUmaRange128Unchecked<true, false> + HashChunk4KUnchecked).
+inline uint64_t CopyAndDualHashChunk4KUnchecked(
+    const std::byte* src, std::byte* dst, UINT64 len,
+    uint64_t& a0, uint64_t& a1, uint64_t& a2, uint64_t& a3) noexcept
+{
+    uint64_t c0 = 0ull, c1 = 0ull, c2 = 0ull, c3 = 0ull;
+    InitUmaDigest128State(len, c0, c1, c2, c3);
+#if defined(_M_X64) || defined(__x86_64__)
+    const auto dualHashVec2 = [&](__m128i va, __m128i vb) noexcept {
+        const uint64_t w0 = static_cast<uint64_t>(_mm_cvtsi128_si64(va));
+        const uint64_t w1 = static_cast<uint64_t>(_mm_extract_epi64(va, 1));
+        const uint64_t w2 = static_cast<uint64_t>(_mm_cvtsi128_si64(vb));
+        const uint64_t w3 = static_cast<uint64_t>(_mm_extract_epi64(vb, 1));
+        HashLaneStep4(w0, w1, w2, w3, a0, a1, a2, a3);
+        HashLaneStep4(w0, w1, w2, w3, c0, c1, c2, c3);
+    };
+#endif
+    uma_upload_detail::ForEachWcStreamBlock(
+        src,
+        static_cast<SIZE_T>(len),
+        [&](SIZE_T offset, auto v0, auto v1, auto v2, auto v3) noexcept {
+#if defined(_M_X64) || defined(__x86_64__)
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + offset), v0);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + offset + 16u), v1);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + offset + 32u), v2);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + offset + 48u), v3);
+            dualHashVec2(v0, v1);
+            dualHashVec2(v2, v3);
+#else
+            (void)offset; (void)v0; (void)v1; (void)v2; (void)v3;
+#endif
+        },
+        [&](SIZE_T offset, auto v0, auto v1) noexcept {
+#if defined(_M_X64) || defined(__x86_64__)
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + offset), v0);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + offset + 16u), v1);
+            dualHashVec2(v0, v1);
+#else
+            (void)offset; (void)v0; (void)v1;
+#endif
+        },
+        [&](const std::byte* tailSrc, SIZE_T offset, SIZE_T rem) noexcept {
+            std::byte* const tailDst = dst + offset;
+            SIZE_T i = 0u;
+            while (rem - i >= 32u) {
+                uint64_t w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
+                std::memcpy(&w0, tailSrc + i, 8u);
+                std::memcpy(&w1, tailSrc + i + 8u, 8u);
+                std::memcpy(&w2, tailSrc + i + 16u, 8u);
+                std::memcpy(&w3, tailSrc + i + 24u, 8u);
+                std::memcpy(tailDst + i, &w0, 8u);
+                std::memcpy(tailDst + i + 8u, &w1, 8u);
+                std::memcpy(tailDst + i + 16u, &w2, 8u);
+                std::memcpy(tailDst + i + 24u, &w3, 8u);
+                HashLaneStep4(w0, w1, w2, w3, a0, a1, a2, a3);
+                HashLaneStep4(w0, w1, w2, w3, c0, c1, c2, c3);
+                i += 32u;
+            }
+            while (rem - i >= 8u) {
+                uint64_t w = 0ull;
+                std::memcpy(&w, tailSrc + i, 8u);
+                std::memcpy(tailDst + i, &w, 8u);
+                a0 = std::rotl(a0 ^ w, 27) * kUmaDigestP0;
+                a1 = std::rotl(a1 + w, 29) * kUmaDigestP1;
+                c0 = std::rotl(c0 ^ w, 27) * kUmaDigestP0;
+                c1 = std::rotl(c1 + w, 29) * kUmaDigestP1;
+                i += 8u;
+            }
+            if (i < rem) {
+                uint64_t tail = 0ull;
+                const size_t tailBytes = static_cast<size_t>(rem - i);
+                std::memcpy(&tail, tailSrc + i, tailBytes);
+                std::memcpy(tailDst + i, &tail, tailBytes);
+                a2 = std::rotl(a2 ^ tail, 31) * kUmaDigestP2;
+                a3 = std::rotl(a3 + tail, 25) * kUmaDigestP3;
+                c2 = std::rotl(c2 ^ tail, 31) * kUmaDigestP2;
+                c3 = std::rotl(c3 + tail, 25) * kUmaDigestP3;
+            }
+        });
+    return FinalizeChunk4KHash(c0, c1, c2, c3);
 }
 
 // Single-pass SEH-guarded copy from UMA memory to mapped UPLOAD slab while
@@ -267,23 +356,32 @@ inline __declspec(noinline) bool CopyAndHashUmaToSlabSeh(
     constexpr UINT64 kChunkBytes = 4096ull;
 
     const bool exactSpan = (subRelOffset == 0ull && subCopyBytes == totalCopyBytes);
+    const UINT64 totalChunks = (totalCopyBytes + kChunkBytes - 1ull) / kChunkBytes;
+    const bool wantChunks = (outChunkHashes != nullptr && maxChunkHashes > 0u &&
+                             totalChunks <= static_cast<UINT64>(maxChunkHashes));
     uint64_t a0 = 0ull, a1 = 0ull, a2 = 0ull, a3 = 0ull;
     InitUmaDigest128State(subCopyBytes, a0, a1, a2, a3);
 
     __try {
-        if (exactSpan) {
-            SampleOrCopyUmaDigest128Unchecked<true>(
-                src, dstBytes, totalCopyBytes, subFullHash, a0, a1, a2, a3);
+        if (exactSpan && subFullHash && wantChunks) {
+            for (UINT64 c = 0ull; c < totalChunks; ++c) {
+                const UINT64 cOff = c * kChunkBytes;
+                const UINT64 cLen = (std::min)(kChunkBytes, totalCopyBytes - cOff);
+                outChunkHashes[c] = CopyAndDualHashChunk4KUnchecked(
+                    src + cOff, dstBytes + cOff, cLen, a0, a1, a2, a3);
+            }
+            outChunkCount = static_cast<uint16_t>(totalChunks);
         } else {
-            uma_upload_detail::StreamCopyUmaUnchecked(
-                dstBytes, src, static_cast<SIZE_T>(totalCopyBytes));
-            SampleOrCopyUmaDigest128Unchecked<false>(
-                src + subRelOffset, nullptr, subCopyBytes, subFullHash, a0, a1, a2, a3);
-        }
-        CaptureBoundarySamplesUnchecked(src + subRelOffset, subCopyBytes, outSubSamples);
-        if (outChunkHashes && maxChunkHashes > 0u) {
-            const UINT64 totalChunks = (totalCopyBytes + kChunkBytes - 1ull) / kChunkBytes;
-            if (totalChunks <= maxChunkHashes) {
+            if (exactSpan) {
+                SampleOrCopyUmaDigest128Unchecked<true>(
+                    src, dstBytes, totalCopyBytes, subFullHash, a0, a1, a2, a3);
+            } else {
+                uma_upload_detail::StreamCopyUmaUnchecked(
+                    dstBytes, src, static_cast<SIZE_T>(totalCopyBytes));
+                SampleOrCopyUmaDigest128Unchecked<false>(
+                    src + subRelOffset, nullptr, subCopyBytes, subFullHash, a0, a1, a2, a3);
+            }
+            if (wantChunks) {
                 for (UINT64 c = 0ull; c < totalChunks; ++c) {
                     const UINT64 cOff = c * kChunkBytes;
                     const UINT64 cLen = (std::min)(kChunkBytes, totalCopyBytes - cOff);
@@ -292,6 +390,7 @@ inline __declspec(noinline) bool CopyAndHashUmaToSlabSeh(
                 outChunkCount = static_cast<uint16_t>(totalChunks);
             }
         }
+        CaptureBoundarySamplesUnchecked(src + subRelOffset, subCopyBytes, outSubSamples);
     } __except (uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
         outSubSamples = {};
         outChunkCount = 0u;
@@ -357,14 +456,14 @@ inline __declspec(noinline) int VerifySpanChunksAndHashSubSeh(
 
 // Two-tier persistently-mapped UPLOAD / ReBAR GPU_UPLOAD slab pool for TranslatedOnlyMode UMA buffer SRVs.
 // Avoids per-buffer CreateCommittedResource + umaBuffers_ thrashing during world streaming:
-// - Static tier: lazily allocated 4 MiB slabs (up to 2 = 8 MiB), never overwritten in-place;
+// - Static tier: lazily allocated 8 MiB slabs (up to 8 = 64 MiB), never overwritten in-place;
 //   when full, seamlessly spills into the dynamic rotating ring instead of falling back to WDDM allocs.
-// - Dynamic ring tier: up to 4 x 4 MiB lazy slabs (16 MiB) for mutating per-frame buffers; slabs are
+// - Dynamic ring tier: up to 8 x 8 MiB lazy slabs (64 MiB) for mutating per-frame buffers; slabs are
 //   only recycled in-place when activeWriters == 0 and COM refcount == 1. Slabs held by descriptor
 //   mirror records are detached into detachedSlabs_, purged from descriptor mirrors once per PresentX
-//   boundary (with periodic re-eviction if a racing worker mirrored after eviction), and recycled or
-//   freed so staging / NonLocal L0 memory stays strictly bounded.
-// - On discrete ReBAR GPUs with local upload headroom, slabs use GPU_UPLOAD (capped at 64 MiB total
+//   boundary (batched under ScopedEvictionEpochBatch, with periodic re-eviction if a racing worker
+//   mirrored after eviction), and recycled or freed so staging / NonLocal L0 memory stays bounded.
+// - On discrete ReBAR GPUs with local upload headroom, slabs use GPU_UPLOAD (capped at 128 MiB total
 //   pooled GPU_UPLOAD) for full L1 shader-read bandwidth and zero L0 staging bloat; otherwise UPLOAD.
 // - Every slab carries a COM VramBudgetTag (PooledGpuUpload or Staging) so budget telemetry matches
 //   live WDDM slabs until COM destruction, even while detached or retained by GPU keepAlive lists.
@@ -375,18 +474,18 @@ public:
         ScarlettSrvBackingResolver::TextureEvictionFn& outFn,
         void*& outCtx) noexcept;
 
-    static constexpr UINT64 kSlabBytes = 4ull * 1024ull * 1024ull;
+    static constexpr UINT64 kSlabBytes = 8ull * 1024ull * 1024ull;
     static constexpr UINT64 kMaxSlabBufferBytes = 4ull * 1024ull * 1024ull;
-    static constexpr UINT64 kMaxPooledGpuUploadSlabBudgetBytes = 96ull * 1024ull * 1024ull;
-    static constexpr size_t kMaxStaticSlabs = 2u;
-    static constexpr size_t kDynamicSlabCount = 4u;
-    static constexpr size_t kMaxRecycledDynamicSlabs = 2u;
+    static constexpr UINT64 kMaxPooledGpuUploadSlabBudgetBytes = 128ull * 1024ull * 1024ull;
+    static constexpr size_t kMaxStaticSlabs = 8u;
+    static constexpr size_t kDynamicSlabCount = 8u;
+    static constexpr size_t kMaxRecycledDynamicSlabs = 4u;
     static constexpr uint32_t kDetachedPresentGraceCycles = 2u;
     static constexpr ULONGLONG kDetachedInitialGraceMs = 150ull;
     static constexpr ULONGLONG kDetachedReevictIntervalMs = 500ull;
     static constexpr uint32_t kMaxDetachedReevicts = 3u;
-    static constexpr size_t kMaxGraceDetachedSlabs = 3u;
-    static constexpr size_t kEmergencyDetachedCap = 6u;
+    static constexpr size_t kMaxGraceDetachedSlabs = 4u;
+    static constexpr size_t kEmergencyDetachedCap = 12u;
     static constexpr size_t kIndexShardCount = 64u;
     static constexpr size_t kMaxShardEntries = 4096u;
     static constexpr size_t kRegionShardCount = 64u;
@@ -1182,6 +1281,7 @@ public:
             void* evictionCtx = nullptr;
             qfn(ownerResolver, evictionFn, evictionCtx);
             if (evictionFn != nullptr) {
+                ScarlettDescriptorBridge::ScopedEvictionEpochBatch epochBatch;
                 for (const auto& res : toEvict) {
                     if (res) evictionFn(evictionCtx, res.Get());
                 }

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <new>
@@ -436,7 +437,8 @@ uint64_t ScarlettWriteWatchJournal::DrainXmemRangesToRadix(
     std::span<const XmemPageRange> ranges,
     uint64_t* outRangesQueried,
     uint64_t* outDirtyStripes,
-    bool* outAllSucceeded) noexcept {
+    bool* outAllSucceeded,
+    std::span<uint8_t> outSpanSucceeded) noexcept {
     if (outRangesQueried) {
         *outRangesQueried = 0ull;
     }
@@ -445,6 +447,10 @@ uint64_t ScarlettWriteWatchJournal::DrainXmemRangesToRadix(
     }
     if (outAllSucceeded) {
         *outAllSucceeded = false;
+    }
+    if (!outSpanSucceeded.empty()) {
+        const size_t clearCount = (std::min)(outSpanSucceeded.size(), ranges.size());
+        std::memset(outSpanSucceeded.data(), 0, clearCount);
     }
     if (!BindXmem() || !query_) {
         return 0ull;
@@ -458,7 +464,13 @@ uint64_t ScarlettWriteWatchJournal::DrainXmemRangesToRadix(
     }
 
     try {
-        constexpr size_t kMaxSameVadGapBytes = 256u * 1024u;
+        constexpr size_t kMaxSameVadGapBytes = kStripeBytes; // 2 MiB same-VAD gap coalescing
+        struct NormalizedRange {
+            uintptr_t start = 0u;
+            uintptr_t end = 0u;
+            uintptr_t vadBase = 0u;
+            size_t origIdx = 0u;
+        };
         struct MergedSpan {
             uintptr_t start = 0u;
             uintptr_t end = 0u;
@@ -466,7 +478,7 @@ uint64_t ScarlettWriteWatchJournal::DrainXmemRangesToRadix(
             size_t rawBegin = 0u;
             size_t rawEnd = 0u;
         };
-        static thread_local std::vector<XmemPageRange> tlNormalized;
+        static thread_local std::vector<NormalizedRange> tlNormalized;
         static thread_local std::vector<MergedSpan> tlMerged;
         static thread_local std::unique_ptr<WriteWatchPages> tlRangeScratch;
         if (!tlRangeScratch) {
@@ -475,7 +487,8 @@ uint64_t ScarlettWriteWatchJournal::DrainXmemRangesToRadix(
         WriteWatchPages& scratch = *tlRangeScratch;
         tlNormalized.clear();
         tlNormalized.reserve(ranges.size());
-        for (const auto& r : ranges) {
+        for (size_t idx = 0u; idx < ranges.size(); ++idx) {
+            const auto& r = ranges[idx];
             if (r.start < 0x10000u || r.end <= r.start) {
                 continue;
             }
@@ -489,7 +502,7 @@ uint64_t ScarlettWriteWatchJournal::DrainXmemRangesToRadix(
             if (alignedEnd <= alignedStart) {
                 continue;
             }
-            tlNormalized.push_back(XmemPageRange{alignedStart, alignedEnd, r.vadBase});
+            tlNormalized.push_back(NormalizedRange{alignedStart, alignedEnd, r.vadBase, idx});
         }
         if (tlNormalized.empty()) {
             if (outAllSucceeded) {
@@ -500,13 +513,13 @@ uint64_t ScarlettWriteWatchJournal::DrainXmemRangesToRadix(
         if (tlNormalized.size() > 1u) {
             std::sort(
                 tlNormalized.begin(), tlNormalized.end(),
-                [](const XmemPageRange& a, const XmemPageRange& b) noexcept {
+                [](const NormalizedRange& a, const NormalizedRange& b) noexcept {
                     return (a.start != b.start) ? (a.start < b.start) : (a.end < b.end);
                 });
         }
-        // Coalesce strictly overlapping ranges AND small gaps (<= 256 KiB) inside the
-        // exact same VirtualAlloc reservation (matching non-zero vadBase) so dozens of
-        // buffers in one slab collapse into 1-3 kernel GetWriteWatch calls per submit.
+        // Coalesce strictly overlapping ranges AND gaps (<= 2 MiB) inside the exact
+        // same VirtualAlloc reservation (matching non-zero vadBase) so dozens of
+        // buffers in one slab collapse into 1-2 kernel GetWriteWatch calls per submit.
         tlMerged.clear();
         tlMerged.reserve(tlNormalized.size());
         for (size_t i = 0u; i < tlNormalized.size(); ++i) {
@@ -555,13 +568,29 @@ uint64_t ScarlettWriteWatchJournal::DrainXmemRangesToRadix(
             return rangeOk;
         };
 
+        const auto markSpanOk = [&](size_t rawIdx) noexcept {
+            const size_t orig = tlNormalized[rawIdx].origIdx;
+            if (orig < outSpanSucceeded.size()) {
+                outSpanSucceeded[orig] = 1u;
+            }
+        };
+
         for (const auto& m : tlMerged) {
-            if (!sampleRange(m.start, m.end)) {
+            if (sampleRange(m.start, m.end)) {
+                if (!outSpanSucceeded.empty()) {
+                    for (size_t j = m.rawBegin; j < m.rawEnd; ++j) {
+                        markSpanOk(j);
+                    }
+                }
+            } else {
                 // If a gap-merged multi-buffer span failed (e.g. one buffer was concurrently
-                // VirtualFree'd), retry each individual raw span so healthy siblings still drain.
+                // VirtualFree'd or uncommitted hole in gap), retry each individual raw span
+                // so healthy siblings still drain and keep their preDrained epoch.
                 if (m.rawEnd > m.rawBegin + 1u) {
                     for (size_t j = m.rawBegin; j < m.rawEnd; ++j) {
-                        if (!sampleRange(tlNormalized[j].start, tlNormalized[j].end)) {
+                        if (sampleRange(tlNormalized[j].start, tlNormalized[j].end)) {
+                            markSpanOk(j);
+                        } else {
                             allOk = false;
                         }
                     }
@@ -2560,6 +2589,441 @@ bool ScarlettReadOnlyPageGuard::TryArmXmemMappedPage(
     outArmedEpoch = armedEpoch;
     setStatus(XmemArmStatus::Armed);
     return true;
+}
+
+size_t ScarlettReadOnlyPageGuard::TryArmContiguousSingleAliasCore(
+    uint64_t startPage64k,
+    size_t runPages,
+    const uint32_t* pfnSlots,
+    DWORD expectedMemoryType,
+    DWORD expectedOrigProt,
+    uint64_t expectedAllocBase,
+    uint64_t& outArmedEpoch,
+    uint8_t* outPageStillArmed) noexcept {
+    outArmedEpoch = 0ull;
+    if (!IsEnabled() || runPages < 2u || runPages > kMaxBatchArmPages ||
+        startPage64k < 0x10000ull || (startPage64k & (kPageBytes - 1u)) != 0ull ||
+        !pfnSlots || !outPageStillArmed ||
+        !EnsureInitialized()) {
+        return 0u;
+    }
+    const uint64_t maxSpanBytes = static_cast<uint64_t>(runPages) * kPageBytes;
+    if (maxSpanBytes > (std::numeric_limits<uint64_t>::max)() - startPage64k) {
+        return 0u;
+    }
+    Slot* table = slots_.load(std::memory_order_acquire);
+    if (!table) {
+        return 0u;
+    }
+
+    // Acquire all distinct stripe locks touched by [startPage64k, startPage64k + runPages*64K)
+    // in strictly ascending stripe order [0..63] to match TryArmPage/TryArmPagesRing/DisarmAll.
+    uint64_t lockMask = 0ull;
+    for (size_t k = 0u; k < runPages; ++k) {
+        const size_t stripeIdx = ArmLockIndexForPage(startPage64k + static_cast<uint64_t>(k) * kPageBytes);
+        lockMask |= (uint64_t{1ull} << stripeIdx);
+    }
+    uint8_t lockedStripes[kArmLockStripes]{};
+    size_t lockedCount = 0u;
+    {
+        uint64_t bits = lockMask;
+        while (bits != 0ull) {
+            const unsigned bitIdx = static_cast<unsigned>(std::countr_zero(bits));
+            bits &= (bits - 1ull);
+            AcquireSRWLockExclusive(&armLocks_[bitIdx]);
+            lockedStripes[lockedCount++] = static_cast<uint8_t>(bitIdx);
+        }
+    }
+    const auto releaseBatchLocks = [&]() noexcept {
+        for (size_t idx = lockedCount; idx != 0u; --idx) {
+            ReleaseSRWLockExclusive(&armLocks_[lockedStripes[idx - 1u]]);
+        }
+    };
+
+    // Re-verify under armLocks_ that the contiguous region is STILL a single committed
+    // PAGE_READWRITE VAD of the expected type/protection/allocation base.
+    MEMORY_BASIC_INFORMATION lockedMbi{};
+    if (VirtualQuery(
+            reinterpret_cast<const void*>(static_cast<uintptr_t>(startPage64k)),
+            &lockedMbi, sizeof(lockedMbi)) != sizeof(lockedMbi) ||
+        lockedMbi.State != MEM_COMMIT ||
+        lockedMbi.Type != expectedMemoryType ||
+        (lockedMbi.Protect & (PAGE_GUARD | PAGE_NOCACHE)) != 0u ||
+        (lockedMbi.Protect & 0xFFu) != PAGE_READWRITE ||
+        (lockedMbi.Protect & PAGE_WRITECOMBINE) != (expectedOrigProt & PAGE_WRITECOMBINE) ||
+        (expectedAllocBase != 0ull &&
+         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(lockedMbi.AllocationBase)) != expectedAllocBase)) {
+        releaseBatchLocks();
+        return 0u;
+    }
+    const uint64_t mbiBase = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(lockedMbi.BaseAddress));
+    const uint64_t mbiSize = static_cast<uint64_t>(lockedMbi.RegionSize);
+    if (startPage64k < mbiBase || mbiSize <= (startPage64k - mbiBase)) {
+        releaseBatchLocks();
+        return 0u;
+    }
+    const uint64_t availBytes = mbiSize - (startPage64k - mbiBase);
+    size_t effPages = (std::min)(runPages, static_cast<size_t>(availBytes >> 16u));
+    const uint64_t curArmed = armedCount_.load(std::memory_order_relaxed);
+    if (curArmed >= kMaxArmedRoPages) {
+        releaseBatchLocks();
+        return 0u;
+    }
+    effPages = (std::min)(effPages, static_cast<size_t>(kMaxArmedRoPages - curArmed));
+    if (effPages < 2u) {
+        releaseBatchLocks();
+        return 0u;
+    }
+
+    const uint64_t armNowTick = GetTickCount64();
+    Slot* claimedSlots[kMaxBatchArmPages]{};
+    uint32_t carryFaults[kMaxBatchArmPages]{};
+    uint32_t maskedPfns[kMaxBatchArmPages]{};
+    uint64_t expectedMetas[kMaxBatchArmPages]{};
+    size_t claimedCount = 0u;
+
+    for (size_t k = 0u; k < effPages; ++k) {
+        const uint64_t pageAddr = startPage64k + static_cast<uint64_t>(k) * kPageBytes;
+        const size_t setIdx = SetIndexForPage(pageAddr);
+        if (!EnsureSetCommitted(table, setIdx)) {
+            break;
+        }
+        const size_t base = setIdx * kWays;
+        Slot* found = nullptr;
+        Slot* reusable = nullptr;
+        for (size_t w = 0u; w < kWays; ++w) {
+            Slot& s = table[base + w];
+            bool usedInBatch = false;
+            for (size_t prev = 0u; prev < claimedCount; ++prev) {
+                if (claimedSlots[prev] == &s) {
+                    usedInBatch = true;
+                    break;
+                }
+            }
+            if (usedInBatch) {
+                continue;
+            }
+            const uint64_t existing = s.pageAddr.load(std::memory_order_acquire);
+            if (existing == pageAddr) {
+                found = &s;
+                break;
+            }
+            if (!reusable) {
+                const uint64_t st = RoState(s.meta.load(std::memory_order_acquire));
+                if (existing == 0ull || st == kRoStateEmpty) {
+                    reusable = &s;
+                } else if (st == kRoStateFaulted &&
+                           g_roVehDisarmInFlight.load(std::memory_order_acquire) == 0u) {
+                    const uint64_t rawFt = RawTickValue(s.lastFaultTick.load(std::memory_order_relaxed));
+                    if (rawFt != 0ull && armNowTick >= rawFt &&
+                        (armNowTick - rawFt) >= kSlotRecycleMinAgeMs) {
+                        reusable = &s;
+                    }
+                }
+            }
+        }
+        Slot* slot = found ? found : reusable;
+        if (!slot) {
+            break;
+        }
+        const uint32_t maskedPfn = pfnSlots[k] & static_cast<uint32_t>(kRoPfnMask);
+        uint32_t pageCarry = 0u;
+        if (found) {
+            const uint64_t curMeta = slot->meta.load(std::memory_order_acquire);
+            const uint64_t curState = RoState(curMeta);
+            if (curState == kRoStateArmed) {
+                // Stop batch before an already-armed page so the single VirtualProtect
+                // never touches already-RO pages.
+                break;
+            }
+            if (curState != kRoStateEmpty && RoPfn(curMeta) == maskedPfn) {
+                const uint64_t lastTick = slot->lastFaultTick.load(std::memory_order_relaxed);
+                if (curState == kRoStateBackedOff) {
+                    if (IsRealFaultTick(lastTick) && armNowTick >= lastTick &&
+                        (armNowTick - lastTick) < kBackedOffReArmCooldownMs) {
+                        break;
+                    }
+                    pageCarry = 0u;
+                } else if (curState == kRoStateFaulted) {
+                    if (IsRealFaultTick(lastTick) && armNowTick >= lastTick &&
+                        (armNowTick - lastTick) < kReArmCooldownMs) {
+                        break;
+                    }
+                    pageCarry = (IsRealFaultTick(lastTick) && armNowTick >= lastTick &&
+                                 (armNowTick - lastTick) <= kFaultWindowMs)
+                        ? RoFaults(curMeta)
+                        : 0u;
+                }
+            }
+        }
+        claimedSlots[claimedCount] = slot;
+        carryFaults[claimedCount] = pageCarry;
+        maskedPfns[claimedCount] = maskedPfn;
+        ++claimedCount;
+    }
+
+    if (claimedCount < 2u) {
+        releaseBatchLocks();
+        return 0u;
+    }
+
+    const uint64_t rawEpoch =
+        (nextEpoch_.fetch_add(1ull, std::memory_order_acq_rel) + 1ull) & kRoEpochMask;
+    const uint64_t armedEpoch = (rawEpoch != 0ull) ? rawEpoch : 1ull;
+
+    // Pre-allocate radix leaves for the entire run outside VEH.
+    UmaPageEpochRadix::SharedInstance().EnsureRangeAllocated(
+        startPage64k, static_cast<uint64_t>(claimedCount) * kPageBytes);
+
+    // Publish Armed metadata on ALL slots in the run BEFORE calling VirtualProtect
+    // so any immediate concurrent write fault on any page in the run is caught by VEH.
+    for (size_t k = 0u; k < claimedCount; ++k) {
+        const uint64_t pageAddr = startPage64k + static_cast<uint64_t>(k) * kPageBytes;
+        Slot* slot = claimedSlots[k];
+        if (slot->pageAddr.load(std::memory_order_acquire) != pageAddr) {
+            slot->meta.store(kRoStateEmpty, std::memory_order_release);
+            slot->lastFaultTick.store(0ull, std::memory_order_relaxed);
+        }
+        slot->peerPageAddr.store(0ull, std::memory_order_relaxed);
+        slot->xmemProofEpoch.store(0ull, std::memory_order_relaxed);
+        slot->xmemProofDigest.store(0ull, std::memory_order_relaxed);
+        slot->xmemVerifiedGen.store(0ull, std::memory_order_relaxed);
+        const uint64_t armedMeta = PackRoMeta(kRoStateArmed, carryFaults[k], maskedPfns[k], armedEpoch);
+        expectedMetas[k] = armedMeta;
+        slot->pageAddr.store(pageAddr, std::memory_order_release);
+        slot->meta.store(armedMeta, std::memory_order_release);
+    }
+    armedCount_.fetch_add(static_cast<uint64_t>(claimedCount), std::memory_order_relaxed);
+
+    const DWORD armProt = PAGE_READONLY | (expectedOrigProt & PAGE_WRITECOMBINE);
+    const SIZE_T batchBytes = static_cast<SIZE_T>(claimedCount) * kPageBytes;
+    bool batchProtOk = false;
+    {
+        ScopedInFlightDisarm inFlightGuard;
+        DWORD oldProt = 0u;
+        const BOOL vprotRes = VirtualProtect(
+            reinterpret_cast<void*>(static_cast<uintptr_t>(startPage64k)),
+            batchBytes,
+            armProt,
+            &oldProt);
+        batchProtOk = (vprotRes != FALSE) &&
+                      ((oldProt & (PAGE_GUARD | PAGE_NOCACHE)) == 0u) &&
+                      ((oldProt & 0xFFu) == PAGE_READWRITE);
+        if (!batchProtOk) {
+            if (vprotRes != FALSE && (oldProt & 0xFFu) != PAGE_READONLY) {
+                DWORD dummy = 0u;
+                (void)VirtualProtect(
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(startPage64k)),
+                    batchBytes,
+                    oldProt,
+                    &dummy);
+            }
+            for (size_t k = 0u; k < claimedCount; ++k) {
+                DisarmAndForceRestoreLocked(
+                    table, startPage64k + static_cast<uint64_t>(k) * kPageBytes, true, vprotRes != FALSE);
+            }
+            releaseBatchLocks();
+            return 0u;
+        }
+    }
+
+    for (size_t k = 0u; k < claimedCount; ++k) {
+        outPageStillArmed[k] =
+            (claimedSlots[k]->meta.load(std::memory_order_acquire) == expectedMetas[k]) ? 1u : 0u;
+    }
+    releaseBatchLocks();
+    outArmedEpoch = armedEpoch;
+    return claimedCount;
+}
+
+size_t ScarlettReadOnlyPageGuard::TryArmContiguousXmemSingleAliasRun(
+    uint64_t startPage64k,
+    size_t maxPages,
+    std::span<XmemMappedPageGuardProof> outProofs,
+    uint64_t& outArmedEpoch,
+    bool* outSawPrivateMemory) noexcept {
+    outArmedEpoch = 0ull;
+    if (outSawPrivateMemory) {
+        *outSawPrivateMemory = false;
+    }
+    const size_t limit = (std::min)(maxPages, (std::min)(outProofs.size(), kMaxBatchArmPages));
+    if (!IsEnabled() || limit < 2u ||
+        startPage64k < 0x10000ull || (startPage64k & (kPageBytes - 1u)) != 0ull) {
+        return 0u;
+    }
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(
+            reinterpret_cast<const void*>(static_cast<uintptr_t>(startPage64k)),
+            &mbi, sizeof(mbi)) != sizeof(mbi) ||
+        mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE)) != 0u ||
+        (mbi.Protect & 0xFFu) != PAGE_READWRITE) {
+        return 0u;
+    }
+    if (mbi.Type == MEM_PRIVATE) {
+        if (outSawPrivateMemory) {
+            *outSawPrivateMemory = true;
+        }
+        return 0u;
+    }
+    if (mbi.Type != MEM_MAPPED) {
+        return 0u;
+    }
+    const uint64_t mbiBase = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mbi.BaseAddress));
+    const uint64_t mbiSize = static_cast<uint64_t>(mbi.RegionSize);
+    if (startPage64k < mbiBase || mbiSize <= (startPage64k - mbiBase)) {
+        return 0u;
+    }
+    const size_t availPages = (std::min)(
+        limit, static_cast<size_t>((mbiSize - (startPage64k - mbiBase)) >> 16u));
+    if (availPages < 2u) {
+        return 0u;
+    }
+
+    uint32_t pfnSlots[kMaxBatchArmPages]{};
+    size_t candidatePages = 0u;
+    for (size_t k = 0u; k < availPages; ++k) {
+        const uint64_t page = startPage64k + static_cast<uint64_t>(k) * kPageBytes;
+        const auto st = QueryPageState(page);
+        if (st.armed || st.faultCooldownActive || (st.backedOff && !st.backoffCooldownElapsed)) {
+            break;
+        }
+        XmemMappedPageGuardProof proof{};
+        if (!QueryXmemMappedPageGuardProof(page, proof) ||
+            proof.writableAliasCount != 1u ||
+            proof.aliasPages[0] != page ||
+            proof.pfnSlot == kUnknownPfnSlot ||
+            proof.aliasSetHash == 0ull) {
+            break;
+        }
+        outProofs[k] = proof;
+        pfnSlots[k] = proof.pfnSlot;
+        ++candidatePages;
+    }
+    if (candidatePages < 2u) {
+        return 0u;
+    }
+
+    uint8_t stillArmed[kMaxBatchArmPages]{};
+    uint64_t armedEpoch = 0ull;
+    const size_t armedCount = TryArmContiguousSingleAliasCore(
+        startPage64k, candidatePages, pfnSlots, MEM_MAPPED, mbi.Protect, 0ull, armedEpoch, stillArmed);
+    if (armedCount == 0u) {
+        return 0u;
+    }
+
+    const auto api = ResolveXmemPageGuardBridge();
+    const uint64_t postGen = api.mappingGen ? static_cast<uint64_t>(api.mappingGen()) : 0ull;
+    if (postGen == 0ull) {
+        DisarmRange(startPage64k, static_cast<uint64_t>(armedCount) * kPageBytes);
+        xmemDiag_.failPostGen.fetch_add(static_cast<uint64_t>(armedCount), std::memory_order_relaxed);
+        return 0u;
+    }
+
+    uint64_t verifiedPages = 0ull;
+    for (size_t k = 0u; k < armedCount; ++k) {
+        auto& proof = outProofs[k];
+        const uint64_t page = startPage64k + static_cast<uint64_t>(k) * kPageBytes;
+        if (stillArmed[k] == 0u || !IsPageStillClean(page, proof.pfnSlot, armedEpoch)) {
+            proof.primaryPage = 0ull;
+            xmemDiag_.failFaultedMid.fetch_add(1ull, std::memory_order_relaxed);
+            continue;
+        }
+        if (postGen != proof.observedGlobalMapGen) {
+            XmemMappedPageGuardProof postProof{};
+            if (!QueryXmemMappedPageGuardProof(page, postProof) ||
+                postProof.physicalId != proof.physicalId ||
+                postProof.sectionMapEpoch != proof.sectionMapEpoch ||
+                postProof.writableAliasCount != proof.writableAliasCount ||
+                postProof.aliasSetHash != proof.aliasSetHash) {
+                DisarmRange(page, kPageBytes);
+                proof.primaryPage = 0ull;
+                xmemDiag_.failPostGen.fetch_add(1ull, std::memory_order_relaxed);
+                continue;
+            }
+            proof.observedGlobalMapGen = postProof.observedGlobalMapGen;
+        }
+        if (!IsPageStillClean(page, proof.pfnSlot, armedEpoch)) {
+            DisarmRange(page, kPageBytes);
+            proof.primaryPage = 0ull;
+            xmemDiag_.failFaultedMid.fetch_add(1ull, std::memory_order_relaxed);
+            continue;
+        }
+        const uint64_t proofDigest = MixXmemProofDigest(
+            proof.physicalId, proof.sectionMapEpoch, proof.writableAliasCount, proof.aliasSetHash);
+        PublishXmemVerifiedProof(
+            proof.primaryPage, proof.pfnSlot, armedEpoch, proofDigest, proof.observedGlobalMapGen);
+        ++verifiedPages;
+    }
+    if (verifiedPages != 0ull) {
+        xmemDiag_.okAlias1.fetch_add(verifiedPages, std::memory_order_relaxed);
+    }
+    outArmedEpoch = armedEpoch;
+    return armedCount;
+}
+
+size_t ScarlettReadOnlyPageGuard::TryArmContiguousPrivateRun(
+    uint64_t startPage64k,
+    size_t maxPages,
+    uint64_t& outAllocationBase,
+    uint64_t& outArmedEpoch) noexcept {
+    outAllocationBase = 0ull;
+    outArmedEpoch = 0ull;
+    const size_t limit = (std::min)(maxPages, kMaxBatchArmPages);
+    if (!IsEnabled() || limit < 2u ||
+        startPage64k < 0x10000ull || (startPage64k & (kPageBytes - 1u)) != 0ull) {
+        return 0u;
+    }
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(
+            reinterpret_cast<const void*>(static_cast<uintptr_t>(startPage64k)),
+            &mbi, sizeof(mbi)) != sizeof(mbi) ||
+        mbi.State != MEM_COMMIT ||
+        mbi.Type != MEM_PRIVATE ||
+        mbi.AllocationBase == nullptr ||
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE)) != 0u ||
+        (mbi.Protect & 0xFFu) != PAGE_READWRITE) {
+        return 0u;
+    }
+    const uint64_t mbiBase = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mbi.BaseAddress));
+    const uint64_t mbiSize = static_cast<uint64_t>(mbi.RegionSize);
+    if (startPage64k < mbiBase || mbiSize <= (startPage64k - mbiBase)) {
+        return 0u;
+    }
+    const size_t availPages = (std::min)(
+        limit, static_cast<size_t>((mbiSize - (startPage64k - mbiBase)) >> 16u));
+    if (availPages < 2u) {
+        return 0u;
+    }
+
+    uint32_t pfnSlots[kMaxBatchArmPages]{};
+    size_t candidatePages = 0u;
+    for (size_t k = 0u; k < availPages; ++k) {
+        const uint64_t page = startPage64k + static_cast<uint64_t>(k) * kPageBytes;
+        const auto st = QueryPageState(page);
+        if (st.armed || st.faultCooldownActive || (st.backedOff && !st.backoffCooldownElapsed)) {
+            break;
+        }
+        pfnSlots[k] = kUnknownPfnSlot;
+        ++candidatePages;
+    }
+    if (candidatePages < 2u) {
+        return 0u;
+    }
+
+    const uint64_t allocBase = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mbi.AllocationBase));
+    uint8_t stillArmed[kMaxBatchArmPages]{};
+    uint64_t armedEpoch = 0ull;
+    const size_t armedCount = TryArmContiguousSingleAliasCore(
+        startPage64k, candidatePages, pfnSlots, MEM_PRIVATE, mbi.Protect, allocBase, armedEpoch, stillArmed);
+    if (armedCount == 0u) {
+        return 0u;
+    }
+    outAllocationBase = allocBase;
+    outArmedEpoch = armedEpoch;
+    return armedCount;
 }
 
 bool ScarlettReadOnlyPageGuard::TryVerifyXmemMappedPageLockFree(

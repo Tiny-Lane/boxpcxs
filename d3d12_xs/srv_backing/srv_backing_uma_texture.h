@@ -313,7 +313,8 @@ public:
                          UINT64 lastCheckedFrame = 0ull,
                          uint64_t xcrdapiWriteEpoch = UINT64_MAX) noexcept;
     void NoteCheckedFrame(ID3D12Resource* res, UINT64 frame,
-                          uint64_t xcrdapiWriteEpoch = UINT64_MAX) noexcept;
+                          uint64_t xcrdapiWriteEpoch = UINT64_MAX,
+                          UINT64 xmemGen = UINT64_MAX) noexcept;
     void LowerWantedBaseMip(ID3D12Resource* res, UINT wantedBaseMip) noexcept;
     void Erase(ID3D12Resource* res) noexcept;
 

@@ -549,7 +549,8 @@ bool MaterializeUmaUavBuffer(
         D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, allocBytes, 1u, 1u, 1u,
         DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-    return pc_compat::memory::ResourceAliasManager::Instance().MaterializeUmaUavBacking(
+    bool reused = false;
+    const bool ok = pc_compat::memory::ResourceAliasManager::Instance().MaterializeUmaUavBacking(
         self->desktop.Get(), self->lifecycleState, self->vramBudget,
         self->resourceRegistry.get(), titleAddr, D3D12_RESOURCE_DIMENSION_BUFFER,
         desc, allocBytes, L"Scarlett UMA UAV backing buffer",
@@ -559,7 +560,17 @@ bool MaterializeUmaUavBuffer(
                     created, reinterpret_cast<const void*>(static_cast<UINT_PTR>(readableAddr)),
                     allocBytes, 0ull, D3D12_RESOURCE_STATE_COMMON, /*skipIfAllZero=*/true));
             }
-        });
+        }, &reused);
+    if (ok && !reused && self->descriptors && titleAddr != 0ull) {
+        self->descriptors->NotifyTitleVaResourceCreated(
+            titleAddr, allocBytes, /*skipRegistryMutationNotify=*/true);
+        const UINT64 aliasedVa = pc_compat::TranslateScarlettUmaAlias(titleAddr);
+        if (aliasedVa != 0ull && aliasedVa != titleAddr) {
+            self->descriptors->NotifyTitleVaResourceCreated(
+                aliasedVa, allocBytes, /*skipRegistryMutationNotify=*/true);
+        }
+    }
+    return ok;
 }
 
 bool MaterializeUmaUavTexture(
@@ -964,6 +975,12 @@ bool DecodePendingRawSrvSnapshot(
         outResult.resource != nullptr &&
         outResult.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER;
     if (!outResult.useDefaultDesc && outResult.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        if (outResult.resource != nullptr && bufMeta.titleAddr != 0ull && self->resourceRegistry) {
+            pc_compat::ScarlettResourceAddressRegistry::SpanMetadata regMeta{};
+            if (!self->resourceRegistry->TryPeekByNativeMetadata(outResult.resource.Get(), regMeta)) {
+                outResult.umaFallbackBufTitleVa = bufMeta.titleAddr;
+            }
+        }
         outResult.encodedStride = (bufMeta.stride > 0u)
             ? pc_compat::ScarlettDescriptorBridge::EncodeBufferStride(
                   DXGI_FORMAT_UNKNOWN, bufMeta.stride, false)
@@ -1453,6 +1470,18 @@ bool DecodePendingRawUavSnapshot(
                 if (ID3D12Resource* nat = sr->EnsureNative()) {
                     resolved.native = nat;
                     resolved.desc = nat->GetDesc();
+                    if (uavDim == D3D12_UAV_DIMENSION_BUFFER && self->descriptors) {
+                        const UINT64 matTitleVa = sr->TitleAddress();
+                        if (matTitleVa != 0ull && resolved.desc.Width > 0ull) {
+                            self->descriptors->NotifyTitleVaResourceCreated(
+                                matTitleVa, resolved.desc.Width, /*skipRegistryMutationNotify=*/true);
+                            const UINT64 aliasedVa = pc_compat::TranslateScarlettUmaAlias(matTitleVa);
+                            if (aliasedVa != 0ull && aliasedVa != matTitleVa) {
+                                self->descriptors->NotifyTitleVaResourceCreated(
+                                    aliasedVa, resolved.desc.Width, /*skipRegistryMutationNotify=*/true);
+                            }
+                        }
+                    }
                 }
             } else {
                 outResult.ok = true;

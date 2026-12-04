@@ -189,6 +189,7 @@ bool IsOriginalProtectWritableOrUnrestricted(DWORD originalProtect) noexcept
 struct FastXMemReadbackProbe {
     pc_compat::ScarlettXMemSemantics sem{};
     bool hasMetadata = false;
+    bool coversFullRange = false;
     bool confirmedCommittedWritable = false;
 };
 
@@ -237,6 +238,7 @@ FastXMemReadbackProbe ProbeFastXMemRegionForReadback(UINT64 address, UINT64 byte
         first.regionBase <= address &&
         first.regionSize > (address - first.regionBase) &&
         bytes <= (first.regionSize - (address - first.regionBase));
+    out.coversFullRange = coversFullRange;
     const bool liveCommitted =
         (first.flags & XMEM_COMPAT_REGION_FLAG_COMMITTED) != 0u &&
         (first.flags & XMEM_COMPAT_REGION_FLAG_PENDING_UNMAP) == 0u;
@@ -470,8 +472,8 @@ public:
     static constexpr UINT64 kMaxSlabBytes = 4ull * 1024ull * 1024ull;
     static constexpr UINT64 kSlabGranularityBytes = 64ull * 1024ull;
     static constexpr UINT64 kSliceAlignBytes = 256ull;
-    static constexpr size_t kMaxIdleSlabsToKeep = 2u;
-    static constexpr size_t kMaxTotalSlabs = 8u;
+    static constexpr size_t kMaxIdleSlabsToKeep = 4u;
+    static constexpr size_t kMaxTotalSlabs = 24u;
 
     static SmallReadbackStagingPool& Instance() noexcept
     {
@@ -499,16 +501,37 @@ public:
         }
 
         std::vector<std::unique_ptr<SmallReadbackSlab>> dropped;
+        bool needCreateSlab = false;
         bool needOneShot = false;
+        UINT64 targetSlabBytes = 0ull;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             ++useSeq_;
 
+            // O(1) fast path: bump-allocate from the most recently used slab
+            // without running per-slab IsComExclusivelyOwned COM refcount probes.
+            if (activeHint_ < slabs_.size()) {
+                auto& hinted = slabs_[activeHint_];
+                if (hinted && hinted->buffer && hinted->deviceKey == device) {
+                    const UINT64 alignedOff =
+                        (hinted->cursor + (kSliceAlignBytes - 1ull)) & ~(kSliceAlignBytes - 1ull);
+                    if (alignedOff <= hinted->capacity && sizeBytes <= hinted->capacity - alignedOff) {
+                        outBuf = hinted->buffer;
+                        outOffset = alignedOff;
+                        hinted->cursor = alignedOff + sizeBytes;
+                        hinted->lastUsedSeq = useSeq_;
+                        return true;
+                    }
+                }
+            }
+
+            size_t chosenIdx = SIZE_MAX;
             SmallReadbackSlab* chosen = nullptr;
             UINT64 chosenOffset = 0ull;
             size_t idleCount = 0u;
 
-            for (auto& slab : slabs_) {
+            for (size_t idx = 0u; idx < slabs_.size(); ++idx) {
+                auto& slab = slabs_[idx];
                 if (!slab || !slab->buffer) {
                     continue;
                 }
@@ -526,6 +549,7 @@ public:
                     if (!chosen || (slab->cursor > 0ull && chosen->cursor == 0ull) ||
                         (slab->cursor > 0ull && slab->lastUsedSeq > chosen->lastUsedSeq)) {
                         chosen = slab.get();
+                        chosenIdx = idx;
                         chosenOffset = alignedOff;
                     }
                 }
@@ -537,31 +561,16 @@ public:
                 } else {
                     const UINT64 roundedSize =
                         (sizeBytes + (kSlabGranularityBytes - 1ull)) & ~(kSlabGranularityBytes - 1ull);
-                    const UINT64 targetSlabBytes =
+                    targetSlabBytes =
                         (std::min)(kMaxSlabBytes, (std::max)(roundedSize, nextSlabBytes_));
-                    auto created = CreateSlab(device, targetSlabBytes);
-                    if (!created) {
-                        return false;
-                    }
-                    if (nextSlabBytes_ < kMaxSlabBytes) {
-                        const UINT64 grown = (std::max)(nextSlabBytes_, targetSlabBytes);
-                        nextSlabBytes_ = (grown <= (kMaxSlabBytes / 2ull)) ? (grown * 2ull) : kMaxSlabBytes;
-                    }
-                    try {
-                        slabs_.push_back(std::move(created));
-                    } catch (...) {
-                        return false;
-                    }
-                    chosen = slabs_.back().get();
-                    chosenOffset = 0ull;
+                    needCreateSlab = true;
                 }
-            }
-
-            if (!needOneShot && chosen) {
+            } else {
                 outBuf = chosen->buffer;
                 outOffset = chosenOffset;
                 chosen->cursor = chosenOffset + sizeBytes;
                 chosen->lastUsedSeq = useSeq_;
+                activeHint_ = chosenIdx;
 
                 if (idleCount > kMaxIdleSlabsToKeep) {
                     size_t toDrop = idleCount - kMaxIdleSlabsToKeep;
@@ -580,10 +589,50 @@ public:
                             ++it;
                         }
                     }
+                    activeHint_ = 0u;
+                    for (size_t idx = 0u; idx < slabs_.size(); ++idx) {
+                        if (slabs_[idx].get() == chosen) {
+                            activeHint_ = idx;
+                            break;
+                        }
+                    }
                 }
             }
         }
         dropped.clear();
+
+        if (needCreateSlab) {
+            // Allocate new readback slab outside mutex_ so other recording threads never stall.
+            auto created = CreateSlab(device, targetSlabBytes);
+            if (!created || !created->buffer) {
+                return false;
+            }
+            outBuf = created->buffer;
+            outOffset = 0ull;
+            created->cursor = sizeBytes;
+            std::unique_ptr<SmallReadbackSlab> overflowDrop;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++useSeq_;
+                created->lastUsedSeq = useSeq_;
+                if (nextSlabBytes_ < kMaxSlabBytes) {
+                    const UINT64 grown = (std::max)(nextSlabBytes_, targetSlabBytes);
+                    nextSlabBytes_ = (grown <= (kMaxSlabBytes / 2ull)) ? (grown * 2ull) : kMaxSlabBytes;
+                }
+                if (slabs_.size() < kMaxTotalSlabs) {
+                    try {
+                        slabs_.push_back(std::move(created));
+                        activeHint_ = slabs_.size() - 1u;
+                    } catch (...) {
+                        overflowDrop = std::move(created);
+                    }
+                } else {
+                    overflowDrop = std::move(created);
+                }
+            }
+            overflowDrop.reset();
+            return outBuf != nullptr;
+        }
         if (needOneShot) {
             if (sizeBytes > UINT64_MAX - 4095ull) {
                 return false;
@@ -631,6 +680,7 @@ public:
                 }
                 slabs_.erase(victimIt);
             }
+            activeHint_ = 0u;
             if (slabs_.empty()) {
                 nextSlabBytes_ = kInitialSlabBytes;
             }
@@ -658,6 +708,7 @@ public:
                     ++it;
                 }
             }
+            activeHint_ = 0u;
             if (slabs_.empty()) {
                 nextSlabBytes_ = kInitialSlabBytes;
             }
@@ -718,6 +769,7 @@ private:
     std::vector<std::unique_ptr<SmallReadbackSlab>> slabs_;
     UINT64 useSeq_ = 0ull;
     UINT64 nextSlabBytes_ = kInitialSlabBytes;
+    size_t activeHint_ = 0u;
 };
 
 __declspec(noinline) bool SehMemmove(void* dst, const void* src, SIZE_T bytes) noexcept
@@ -2428,11 +2480,146 @@ bool IsNativeResourceInPlaceTagged(ID3D12Resource* native) noexcept
            tag == kScarlettInPlaceBufferTag;
 }
 
+// Per-thread page-level alias translation cache (zero COM refs).
+// Avoids acquiring xmem state.mappingLock when bufMutEpoch bumps while xmemMapGen is stable.
+struct TranslateAliasPageCache {
+    static constexpr size_t kSlots = 128u;
+    struct Entry {
+        UINT64 basePage64k = 0ull;
+        UINT64 xmemMapGen = 0ull;
+        UINT64 aliasPage64k = 0ull;
+        bool valid = false;
+    };
+    std::array<Entry, kSlots> slots{};
+
+    static size_t Index(UINT64 page64k) noexcept
+    {
+        return static_cast<size_t>(((page64k >> 16u) * 11400714819323198485ull) >> 57u) & (kSlots - 1u);
+    }
+
+    UINT64 Translate(UINT64 titleBase, UINT64 curXmemMapGen) noexcept
+    {
+        if (titleBase < 0x10000ull) {
+            return 0ull;
+        }
+        const UINT64 basePage = titleBase & ~0xFFFFull;
+        const UINT64 pageOff = titleBase & 0xFFFFull;
+        if (curXmemMapGen != 0ull) {
+            const Entry& e = slots[Index(basePage)];
+            if (e.valid && e.basePage64k == basePage && e.xmemMapGen == curXmemMapGen) {
+                return e.aliasPage64k != 0ull ? (e.aliasPage64k | pageOff) : 0ull;
+            }
+        }
+        const UINT64 aliasVa = pc_compat::mapped_identity::TranslateAlias(titleBase);
+        if (curXmemMapGen != 0ull &&
+            pc_compat::mapped_identity::MappingGeneration() == curXmemMapGen) {
+            if (aliasVa < 0x10000ull || aliasVa == titleBase) {
+                slots[Index(basePage)] = Entry{basePage, curXmemMapGen, 0ull, true};
+            } else if ((aliasVa & 0xFFFFull) == pageOff) {
+                slots[Index(basePage)] = Entry{basePage, curXmemMapGen, aliasVa & ~0xFFFFull, true};
+            }
+        }
+        return aliasVa;
+    }
+};
+
+// ComPtr-free PlacedBufferReadback capture-template cache (zero COM refs on TLS).
+// Reuses verified resolvedCpuPages_ + capturedMappingGen_ across readbacks of the same
+// committed XMem buffer while mappingGeneration is unchanged, avoiding per-64KiB
+// VirtualQuery + xmem mappingLock loops on every queued readback.
+struct ReadbackCaptureTemplateCache {
+    static constexpr size_t kSets = 64u;
+    static constexpr size_t kWays = 2u;
+    struct Entry {
+        UINT64 token = 0ull;
+        const void* titleBacking = nullptr;
+        UINT64 sliceBegin = 0ull;
+        UINT64 sliceBytes = 0ull;
+        UINT64 xmemMapGen = 0ull;
+        pc_compat::PlacedBufferReadback templateRb{};
+    };
+    std::array<std::array<Entry, kWays>, kSets> sets{};
+    std::array<uint8_t, kSets> nextWay{};
+
+    static size_t SetIndex(UINT64 token, UINT64 sliceBegin) noexcept
+    {
+        const uint64_t h =
+            (token * 11400714819323198485ull) ^
+            ((sliceBegin >> 12u) * 14029467366897019727ull);
+        return static_cast<size_t>(h >> 58u) & (kSets - 1u);
+    }
+
+    bool TryCopyTemplate(
+        UINT64 token,
+        const void* titleBacking,
+        UINT64 sliceBegin,
+        UINT64 sliceBytes,
+        UINT64 curXmemMapGen,
+        pc_compat::PlacedBufferReadback& outRb) const noexcept
+    {
+        if (token == 0ull || !titleBacking || sliceBytes == 0ull || curXmemMapGen == 0ull) {
+            return false;
+        }
+        const auto& ways = sets[SetIndex(token, sliceBegin)];
+        for (size_t w = 0u; w < kWays; ++w) {
+            const auto& e = ways[w];
+            if (e.token == token &&
+                e.titleBacking == titleBacking &&
+                e.sliceBegin == sliceBegin &&
+                e.sliceBytes == sliceBytes &&
+                e.xmemMapGen == curXmemMapGen) {
+                outRb = e.templateRb;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void StoreTemplate(
+        UINT64 token,
+        const void* titleBacking,
+        UINT64 sliceBegin,
+        UINT64 sliceBytes,
+        UINT64 xmemMapGen,
+        const pc_compat::PlacedBufferReadback& capturedRb) noexcept
+    {
+        if (token == 0ull || !titleBacking || sliceBytes == 0ull || xmemMapGen == 0ull) {
+            return;
+        }
+        // Strip every COM ref and external lease before storing in TLS.
+        pc_compat::PlacedBufferReadback cleanCopy = capturedRb;
+        cleanCopy.source.Reset();
+        cleanCopy.destination.Reset();
+        cleanCopy.readback.Reset();
+        cleanCopy.scratch.Reset();
+        cleanCopy.titleBuffer.Reset();
+        cleanCopy.rawArenaLease.reset();
+
+        const size_t setIdx = SetIndex(token, sliceBegin);
+        auto& ways = sets[setIdx];
+        for (size_t w = 0u; w < kWays; ++w) {
+            if (ways[w].token == token &&
+                ways[w].titleBacking == titleBacking &&
+                ways[w].sliceBegin == sliceBegin &&
+                ways[w].sliceBytes == sliceBytes) {
+                ways[w].xmemMapGen = xmemMapGen;
+                ways[w].templateRb = std::move(cleanCopy);
+                return;
+            }
+        }
+        const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & 1u);
+        ways[victim] = Entry{
+            token, titleBacking, sliceBegin, sliceBytes, xmemMapGen, std::move(cleanCopy)};
+    }
+};
+
 bool TryFindOverlappingBufferAlias(
     pc_compat::ScarlettResourceAddressRegistry& registry,
     UINT64 titleBase,
     UINT64 width,
     ID3D12Resource* selfNative,
+    UINT64 curXmemMapGen,
+    TranslateAliasPageCache& aliasCache,
     pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry& outAlias) noexcept
 {
     outAlias = {};
@@ -2455,7 +2642,7 @@ bool TryFindOverlappingBufferAlias(
     if (probe(titleBase)) {
         return true;
     }
-    const UINT64 aliasVa = pc_compat::mapped_identity::TranslateAlias(titleBase);
+    const UINT64 aliasVa = aliasCache.Translate(titleBase, curXmemMapGen);
     if (aliasVa >= 0x10000ull && aliasVa != titleBase && probe(aliasVa)) {
         return true;
     }
@@ -2465,7 +2652,9 @@ bool TryFindOverlappingBufferAlias(
 bool HasOverlappingBufferAliasPeek(
     const pc_compat::ScarlettResourceAddressRegistry& registry,
     UINT64 titleBase,
-    UINT64 selfNativeIdentity) noexcept
+    UINT64 selfNativeIdentity,
+    UINT64 curXmemMapGen,
+    TranslateAliasPageCache& aliasCache) noexcept
 {
     if (titleBase < 0x10000ull || selfNativeIdentity == 0ull) {
         return false;
@@ -2482,16 +2671,16 @@ bool HasOverlappingBufferAliasPeek(
     if (probePeek(titleBase)) {
         return true;
     }
-    const UINT64 aliasVa = pc_compat::mapped_identity::TranslateAlias(titleBase);
+    const UINT64 aliasVa = aliasCache.Translate(titleBase, curXmemMapGen);
     return aliasVa >= 0x10000ull && aliasVa != titleBase && probePeek(aliasVa);
 }
 
-// Per-list POD seen filter (zero COM refs) for PrepareSelectiveComputeUavReadbacks.
-// Keyed by list identity + recordingGen + prefixCount + bufMutEpoch + sideDestroyEpoch
-// (intentionally independent of global xmemMapGen so unrelated texture streaming remaps
-// do not thrash per-list UAV readback filtering).
+// Per-list POD seen filter (zero COM refs, 256x2 = 512 entries) for PrepareSelectiveComputeUavReadbacks.
+// Already-queued and permanently-rejected entries are independent of bufMutEpoch so unrelated
+// buffer creations do not flush the filter.
 struct SelectiveUavListSeenCache {
-    static constexpr size_t kSlots = 128u;
+    static constexpr size_t kSets = 256u;
+    static constexpr size_t kWays = 2u;
     struct Entry {
         const ScarlettCommandList* list = nullptr;
         const ID3D12Resource* native = nullptr;
@@ -2499,15 +2688,17 @@ struct SelectiveUavListSeenCache {
         UINT64 prefixCount = 0ull;
         UINT64 bufMutEpoch = 0ull;
         UINT64 sideDestroyEpoch = 0ull;
+        bool checkBufMutEpoch = false;
     };
-    std::array<Entry, kSlots> slots{};
+    std::array<std::array<Entry, kWays>, kSets> sets{};
+    std::array<uint8_t, kSets> nextWay{};
 
-    static size_t Index(const ScarlettCommandList* list, const ID3D12Resource* native) noexcept
+    static size_t SetIndex(const ScarlettCommandList* list, const ID3D12Resource* native) noexcept
     {
         const uint64_t h =
             (reinterpret_cast<uintptr_t>(list) * 11400714819323198485ull) ^
             (reinterpret_cast<uintptr_t>(native) * 14029467366897019727ull);
-        return static_cast<size_t>((h >> 57u) & (kSlots - 1u));
+        return static_cast<size_t>(h >> 56u) & (kSets - 1u);
     }
 
     bool Contains(
@@ -2515,26 +2706,46 @@ struct SelectiveUavListSeenCache {
         UINT64 recordingGen, UINT64 prefixCount,
         UINT64 bufMutEpoch, UINT64 sideDestroyEpoch) const noexcept
     {
-        const Entry& e = slots[Index(list, native)];
-        return e.list == list && e.native == native &&
-               e.recordingGen == recordingGen && e.prefixCount == prefixCount &&
-               e.bufMutEpoch == bufMutEpoch &&
-               e.sideDestroyEpoch == sideDestroyEpoch;
+        const auto& ways = sets[SetIndex(list, native)];
+        for (size_t w = 0u; w < kWays; ++w) {
+            const Entry& e = ways[w];
+            if (e.list == list && e.native == native &&
+                e.recordingGen == recordingGen && e.prefixCount == prefixCount &&
+                e.sideDestroyEpoch == sideDestroyEpoch &&
+                (!e.checkBufMutEpoch || e.bufMutEpoch == bufMutEpoch)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void Insert(
         const ScarlettCommandList* list, const ID3D12Resource* native,
         UINT64 recordingGen, UINT64 prefixCount,
-        UINT64 bufMutEpoch, UINT64 sideDestroyEpoch) noexcept
+        UINT64 bufMutEpoch, UINT64 sideDestroyEpoch,
+        bool checkBufMutEpoch = false) noexcept
     {
-        slots[Index(list, native)] = Entry{
-            list, native, recordingGen, prefixCount, bufMutEpoch, sideDestroyEpoch};
+        const size_t setIdx = SetIndex(list, native);
+        auto& ways = sets[setIdx];
+        for (size_t w = 0u; w < kWays; ++w) {
+            if (ways[w].list == list && ways[w].native == native &&
+                ways[w].recordingGen == recordingGen && ways[w].prefixCount == prefixCount &&
+                ways[w].sideDestroyEpoch == sideDestroyEpoch) {
+                ways[w].bufMutEpoch = bufMutEpoch;
+                ways[w].checkBufMutEpoch = checkBufMutEpoch;
+                return;
+            }
+        }
+        const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & 1u);
+        ways[victim] = Entry{
+            list, native, recordingGen, prefixCount, bufMutEpoch, sideDestroyEpoch, checkBufMutEpoch};
     }
 };
 
-// Cross-list POD eligibility cache (zero COM refs, ABA-proof via monotonic registry token).
+// Cross-list POD eligibility cache (zero COM refs, 256x2 = 512 entries, ABA-proof via token).
 struct SelectiveUavBufferMetaCache {
-    static constexpr size_t kSlots = 256u;
+    static constexpr size_t kSets = 256u;
+    static constexpr size_t kWays = 2u;
     static constexpr uint8_t kRejectPermanent = 1u;
     static constexpr uint8_t kRejectNeedsAlias = 2u;
     static constexpr uint8_t kEligibleSmallOrCoherent = 3u;
@@ -2546,74 +2757,225 @@ struct SelectiveUavBufferMetaCache {
         UINT64 baseAddress = 0ull;
         UINT64 backingBytes = 0ull;
         UINT64 bufMutEpoch = 0ull;
+        UINT64 xmemMapGen = 0ull;
         uint8_t status = 0u;
     };
-    std::array<Entry, kSlots> slots{};
+    std::array<std::array<Entry, kWays>, kSets> sets{};
+    std::array<uint8_t, kSets> nextWay{};
 
-    static size_t Index(const ID3D12Resource* native, UINT64 token) noexcept
+    static size_t SetIndex(const ID3D12Resource* native, UINT64 token) noexcept
     {
         const uint64_t h =
             (reinterpret_cast<uintptr_t>(native) * 11400714819323198485ull) ^
             (token * 14029467366897019727ull);
-        return static_cast<size_t>((h >> 56u) & (kSlots - 1u));
+        return static_cast<size_t>(h >> 56u) & (kSets - 1u);
     }
 
     uint8_t Lookup(
         const ID3D12Resource* native, UINT64 token, UINT64 baseAddress,
-        UINT64 backingBytes, UINT64 bufMutEpoch) const noexcept
+        UINT64 backingBytes, UINT64 bufMutEpoch, UINT64 curXmemMapGen) const noexcept
     {
-        const Entry& e = slots[Index(native, token)];
-        if (e.native != native || e.token != token ||
-            e.baseAddress != baseAddress || e.backingBytes != backingBytes ||
-            e.status == 0u) {
+        const auto& ways = sets[SetIndex(native, token)];
+        for (size_t w = 0u; w < kWays; ++w) {
+            const Entry& e = ways[w];
+            if (e.native != native || e.token != token ||
+                e.baseAddress != baseAddress || e.backingBytes != backingBytes ||
+                e.status == 0u) {
+                continue;
+            }
+            if (e.status == kRejectPermanent) {
+                return e.status;
+            }
+            if (e.status == kRejectNeedsAlias) {
+                if (e.bufMutEpoch == bufMutEpoch && e.xmemMapGen == curXmemMapGen) {
+                    return e.status;
+                }
+                return 0u;
+            }
+            if (e.status == kEligibleSmallOrCoherentWritable) {
+                // Single-region GPU-writable guarantee holds as long as xmemMapGen is unchanged.
+                if (curXmemMapGen != 0ull && e.xmemMapGen == curXmemMapGen) {
+                    return e.status;
+                }
+                return 0u;
+            }
+            if (curXmemMapGen == 0ull || e.xmemMapGen == curXmemMapGen) {
+                return e.status;
+            }
             return 0u;
         }
-        if (e.status == kRejectNeedsAlias && e.bufMutEpoch != bufMutEpoch) {
-            return 0u;
-        }
-        return e.status;
+        return 0u;
     }
 
     void Insert(
         const ID3D12Resource* native, UINT64 token, UINT64 baseAddress,
-        UINT64 backingBytes, UINT64 bufMutEpoch, uint8_t status) noexcept
+        UINT64 backingBytes, UINT64 bufMutEpoch, UINT64 xmemMapGen, uint8_t status) noexcept
     {
-        slots[Index(native, token)] = Entry{
-            native, token, baseAddress, backingBytes, bufMutEpoch, status};
+        const size_t setIdx = SetIndex(native, token);
+        auto& ways = sets[setIdx];
+        for (size_t w = 0u; w < kWays; ++w) {
+            if (ways[w].native == native && ways[w].token == token) {
+                ways[w] = Entry{
+                    native, token, baseAddress, backingBytes, bufMutEpoch, xmemMapGen, status};
+                return;
+            }
+        }
+        const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & 1u);
+        ways[victim] = Entry{
+            native, token, baseAddress, backingBytes, bufMutEpoch, xmemMapGen, status};
     }
 };
 
-// Negative cross-alias cache (zero COM refs) for PropagateSelectiveComputeUavCrossAliases.
-struct NoBufferAliasCache {
-    static constexpr size_t kSlots = 256u;
+// Per-list pre-registry skip filter (zero COM refs) for PropagateSelectiveComputeUavCrossAliases.
+// Eliminates TryPeekByNativeMetadata shared locks for textures, >=1 MiB buffers, and non-aliased buffers.
+struct CrossAliasListSkipCache {
+    static constexpr size_t kSets = 256u;
+    static constexpr size_t kWays = 2u;
     struct Entry {
+        const ScarlettCommandList* list = nullptr;
         const ID3D12Resource* native = nullptr;
-        UINT64 token = 0ull;
+        UINT64 recordingGen = 0ull;
+        UINT64 prefixCount = 0ull;
         UINT64 bufMutEpoch = 0ull;
+        UINT64 sideDestroyEpoch = 0ull;
+        UINT64 xmemMapGen = 0ull;
+        bool checkEpochs = false;
     };
-    std::array<Entry, kSlots> slots{};
+    std::array<std::array<Entry, kWays>, kSets> sets{};
+    std::array<uint8_t, kSets> nextWay{};
 
-    static size_t Index(const ID3D12Resource* native, UINT64 token) noexcept
+    static size_t SetIndex(const ScarlettCommandList* list, const ID3D12Resource* native) noexcept
+    {
+        const uint64_t h =
+            (reinterpret_cast<uintptr_t>(list) * 11400714819323198485ull) ^
+            (reinterpret_cast<uintptr_t>(native) * 14029467366897019727ull);
+        return static_cast<size_t>(h >> 56u) & (kSets - 1u);
+    }
+
+    bool Contains(
+        const ScarlettCommandList* list, const ID3D12Resource* native,
+        UINT64 recordingGen, UINT64 prefixCount,
+        UINT64 bufMutEpoch, UINT64 sideDestroyEpoch, UINT64 xmemMapGen) const noexcept
+    {
+        const auto& ways = sets[SetIndex(list, native)];
+        for (size_t w = 0u; w < kWays; ++w) {
+            const Entry& e = ways[w];
+            if (e.list == list && e.native == native &&
+                e.recordingGen == recordingGen && e.prefixCount == prefixCount &&
+                e.sideDestroyEpoch == sideDestroyEpoch &&
+                (!e.checkEpochs || (e.bufMutEpoch == bufMutEpoch && e.xmemMapGen == xmemMapGen))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Insert(
+        const ScarlettCommandList* list, const ID3D12Resource* native,
+        UINT64 recordingGen, UINT64 prefixCount,
+        UINT64 bufMutEpoch, UINT64 sideDestroyEpoch, UINT64 xmemMapGen,
+        bool checkEpochs) noexcept
+    {
+        const size_t setIdx = SetIndex(list, native);
+        auto& ways = sets[setIdx];
+        for (size_t w = 0u; w < kWays; ++w) {
+            if (ways[w].list == list && ways[w].native == native &&
+                ways[w].recordingGen == recordingGen && ways[w].prefixCount == prefixCount &&
+                ways[w].sideDestroyEpoch == sideDestroyEpoch) {
+                ways[w].bufMutEpoch = bufMutEpoch;
+                ways[w].xmemMapGen = xmemMapGen;
+                ways[w].checkEpochs = checkEpochs;
+                return;
+            }
+        }
+        const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & 1u);
+        ways[victim] = Entry{
+            list, native, recordingGen, prefixCount, bufMutEpoch, sideDestroyEpoch, xmemMapGen, checkEpochs};
+    }
+};
+
+// Cross-list positive + negative alias cache (zero COM refs) for PropagateSelectiveComputeUavCrossAliases.
+struct BufferAliasMetaCache {
+    static constexpr size_t kSets = 256u;
+    static constexpr size_t kWays = 2u;
+    static constexpr uint8_t kNoAlias = 1u;
+    static constexpr uint8_t kHasAlias = 2u;
+
+    struct Entry {
+        const ID3D12Resource* srcNative = nullptr;
+        UINT64 srcToken = 0ull;
+        UINT64 bufMutEpoch = 0ull;
+        UINT64 xmemMapGen = 0ull;
+        ID3D12Resource* dstNativeRaw = nullptr;
+        UINT64 dstBaseAddr = 0ull;
+        UINT64 dstBackingBytes = 0ull;
+        UINT64 srcOff = 0ull;
+        UINT64 dstOff = 0ull;
+        UINT64 ovBytes = 0ull;
+        uint8_t status = 0u;
+    };
+    std::array<std::array<Entry, kWays>, kSets> sets{};
+    std::array<uint8_t, kSets> nextWay{};
+
+    static size_t SetIndex(const ID3D12Resource* native, UINT64 token) noexcept
     {
         const uint64_t h =
             (reinterpret_cast<uintptr_t>(native) * 11400714819323198485ull) ^
             (token * 14029467366897019727ull);
-        return static_cast<size_t>((h >> 56u) & (kSlots - 1u));
+        return static_cast<size_t>(h >> 56u) & (kSets - 1u);
     }
 
-    bool Contains(
-        const ID3D12Resource* native, UINT64 token, UINT64 bufMutEpoch) const noexcept
+    const Entry* Lookup(
+        const ID3D12Resource* srcNative, UINT64 srcToken,
+        UINT64 bufMutEpoch, UINT64 xmemMapGen) const noexcept
     {
-        const Entry& e = slots[Index(native, token)];
-        return e.native == native && e.token == token && e.bufMutEpoch == bufMutEpoch;
+        const auto& ways = sets[SetIndex(srcNative, srcToken)];
+        for (size_t w = 0u; w < kWays; ++w) {
+            const Entry& e = ways[w];
+            if (e.status != 0u &&
+                e.srcNative == srcNative &&
+                e.srcToken == srcToken &&
+                e.bufMutEpoch == bufMutEpoch &&
+                e.xmemMapGen == xmemMapGen) {
+                return &e;
+            }
+        }
+        return nullptr;
     }
 
-    void Insert(
-        const ID3D12Resource* native, UINT64 token, UINT64 bufMutEpoch) noexcept
+    void Insert(const Entry& entry) noexcept
     {
-        slots[Index(native, token)] = Entry{native, token, bufMutEpoch};
+        const size_t setIdx = SetIndex(entry.srcNative, entry.srcToken);
+        auto& ways = sets[setIdx];
+        for (size_t w = 0u; w < kWays; ++w) {
+            if (ways[w].srcNative == entry.srcNative && ways[w].srcToken == entry.srcToken) {
+                ways[w] = entry;
+                return;
+            }
+        }
+        const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & 1u);
+        ways[victim] = entry;
     }
 };
+
+struct SelectiveUavTlsCaches {
+    TranslateAliasPageCache aliasPageCache{};
+    ReadbackCaptureTemplateCache captureTemplateCache{};
+    SelectiveUavListSeenCache listSeenCache{};
+    SelectiveUavBufferMetaCache bufferMetaCache{};
+    CrossAliasListSkipCache crossAliasSkipCache{};
+    BufferAliasMetaCache bufferAliasMetaCache{};
+    std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> writableRanges;
+};
+
+SelectiveUavTlsCaches* GetSelectiveUavTlsCaches() noexcept
+{
+    thread_local std::unique_ptr<SelectiveUavTlsCaches> s_tls;
+    if (!s_tls) {
+        s_tls.reset(new (std::nothrow) SelectiveUavTlsCaches());
+    }
+    return s_tls.get();
+}
 
 } // namespace
 
@@ -2637,7 +2999,9 @@ try
     }
 
     constexpr UINT64 kMaxCoherentReadbackBytes = 1024ull * 1024ull;
-    constexpr UINT64 kMaxSmallWcReadbackBytes = 256ull * 1024ull;
+    // Small WC cap (64 KiB) retains CPU-readable counter/query/feedback headers while
+    // keeping >64 KiB WC GPU-only cull/indirect/cluster scratch off PCIe readback copies.
+    constexpr UINT64 kMaxSmallWcReadbackBytes = 64ull * 1024ull;
     constexpr UINT64 kMaxAliasedReadbackBytes = 1024ull * 1024ull;
     constexpr size_t kMaxSelectiveEntriesPerList = 32u;
     constexpr UINT64 kMaxSelectiveBytesPerList = 4ull * 1024ull * 1024ull;
@@ -2657,14 +3021,20 @@ try
         return;
     }
 
+    SelectiveUavTlsCaches* const tls = GetSelectiveUavTlsCaches();
+    if (!tls) {
+        return;
+    }
+
     const UINT64 recGen = list->recordingGeneration;
     const UINT64 prefixCount = static_cast<UINT64>(list->recordingPrefixes.size());
     const UINT64 bufMutEpoch = list->resourceRegistry->BufferMutationEpoch();
     const UINT64 sideDestroyEpoch = g_sideStateDestroyEpoch.load(std::memory_order_acquire);
+    const UINT64 curXmemMapGen = pc_compat::mapped_identity::MappingGeneration();
 
-    thread_local SelectiveUavListSeenCache tlSeenCache{};
-    thread_local SelectiveUavBufferMetaCache tlMetaCache{};
-    thread_local std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> tlWritableRanges;
+    auto& tlSeenCache = tls->listSeenCache;
+    auto& tlMetaCache = tls->bufferMetaCache;
+    auto& tlWritableRanges = tls->writableRanges;
 
     ID3D12Device* device = list->cachedDesktopDevice.Get();
     ComPtr<ID3D12Device> holdDevice;
@@ -2690,7 +3060,9 @@ try
                 }
             }
             if (alreadyTracked) {
-                tlSeenCache.Insert(list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch);
+                tlSeenCache.Insert(
+                    list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+                    /*checkBufMutEpoch=*/false);
                 continue;
             }
         }
@@ -2703,15 +3075,25 @@ try
             spanMeta.backingBytes == 0ull ||
             spanMeta.backingBytes > kMaxCoherentReadbackBytes ||
             (spanMeta.backingBytes & 3ull) != 0ull) {
-            tlSeenCache.Insert(list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch);
+            tlSeenCache.Insert(
+                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+                /*checkBufMutEpoch=*/false);
             continue;
         }
 
         const uint8_t cachedMeta = tlMetaCache.Lookup(
-            rawNative, spanMeta.token, spanMeta.baseAddress, spanMeta.backingBytes, bufMutEpoch);
-        if (cachedMeta == SelectiveUavBufferMetaCache::kRejectPermanent ||
-            cachedMeta == SelectiveUavBufferMetaCache::kRejectNeedsAlias) {
-            tlSeenCache.Insert(list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch);
+            rawNative, spanMeta.token, spanMeta.baseAddress, spanMeta.backingBytes,
+            bufMutEpoch, curXmemMapGen);
+        if (cachedMeta == SelectiveUavBufferMetaCache::kRejectPermanent) {
+            tlSeenCache.Insert(
+                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+                /*checkBufMutEpoch=*/false);
+            continue;
+        }
+        if (cachedMeta == SelectiveUavBufferMetaCache::kRejectNeedsAlias) {
+            tlSeenCache.Insert(
+                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+                /*checkBufMutEpoch=*/true);
             continue;
         }
 
@@ -2719,21 +3101,27 @@ try
         if (!list->resourceRegistry->ResolveByNative(rawNative, resolved) ||
             !resolved.native || !resolved.proxy ||
             resolved.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-            tlSeenCache.Insert(list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch);
+            tlSeenCache.Insert(
+                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+                /*checkBufMutEpoch=*/false);
             continue;
         }
         auto* const proxy = pc_compat::ScarlettResource::TryFromResource(resolved.proxy.Get());
         if (!proxy || !proxy->ActiveCpuAddress() ||
             proxy->ScarlettDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
             proxy->TitleAddress() != resolved.baseAddress) {
-            tlSeenCache.Insert(list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch);
+            tlSeenCache.Insert(
+                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+                /*checkBufMutEpoch=*/false);
             continue;
         }
         const UINT64 width = proxy->ScarlettDesc().Width;
         if (width == 0ull || width > kMaxCoherentReadbackBytes || (width & 3ull) != 0ull ||
             width > proxy->ActiveCpuBytes() || width > resolved.backingBytes ||
             width > resolved.desc.Width) {
-            tlSeenCache.Insert(list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch);
+            tlSeenCache.Insert(
+                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+                /*checkBufMutEpoch=*/false);
             continue;
         }
 
@@ -2744,8 +3132,10 @@ try
             if (IsNativeResourceInPlaceTagged(resolved.native.Get())) {
                 tlMetaCache.Insert(
                     rawNative, spanMeta.token, spanMeta.baseAddress, spanMeta.backingBytes,
-                    bufMutEpoch, SelectiveUavBufferMetaCache::kRejectPermanent);
-                tlSeenCache.Insert(list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch);
+                    bufMutEpoch, curXmemMapGen, SelectiveUavBufferMetaCache::kRejectPermanent);
+                tlSeenCache.Insert(
+                    list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+                    /*checkBufMutEpoch=*/false);
                 continue;
             }
             D3D12_HEAP_PROPERTIES heap{};
@@ -2753,55 +3143,77 @@ try
                 (heap.Type != D3D12_HEAP_TYPE_DEFAULT && heap.Type != D3D12_HEAP_TYPE_CUSTOM)) {
                 tlMetaCache.Insert(
                     rawNative, spanMeta.token, spanMeta.baseAddress, spanMeta.backingBytes,
-                    bufMutEpoch, SelectiveUavBufferMetaCache::kRejectPermanent);
-                tlSeenCache.Insert(list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch);
+                    bufMutEpoch, curXmemMapGen, SelectiveUavBufferMetaCache::kRejectPermanent);
+                tlSeenCache.Insert(
+                    list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+                    /*checkBufMutEpoch=*/false);
                 continue;
             }
 
             const auto xmemProbe = ProbeFastXMemRegionForReadback(resolved.baseAddress, width);
-            if (xmemProbe.sem.gpuReadOnlyKnown && !xmemProbe.sem.gpuWriteAllowedKnown) {
+            if (xmemProbe.coversFullRange &&
+                xmemProbe.sem.gpuReadOnlyKnown && !xmemProbe.sem.gpuWriteAllowedKnown) {
                 tlMetaCache.Insert(
                     rawNative, spanMeta.token, spanMeta.baseAddress, spanMeta.backingBytes,
-                    bufMutEpoch, SelectiveUavBufferMetaCache::kRejectPermanent);
-                tlSeenCache.Insert(list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch);
+                    bufMutEpoch, curXmemMapGen, SelectiveUavBufferMetaCache::kRejectPermanent);
+                tlSeenCache.Insert(
+                    list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+                    /*checkBufMutEpoch=*/false);
                 continue;
             }
             xmemConfirmedWritable = xmemProbe.confirmedCommittedWritable;
             const bool isSmallWc = width <= kMaxSmallWcReadbackBytes;
             const bool isCoherent = !xmemProbe.sem.cpuWriteCombine && (width <= kMaxCoherentReadbackBytes);
             if (isSmallWc || isCoherent) {
+                const UINT64 postProbeMapGen = pc_compat::mapped_identity::MappingGeneration();
+                const UINT64 storeMapGen = (postProbeMapGen == curXmemMapGen) ? curXmemMapGen : 0ull;
                 tlMetaCache.Insert(
                     rawNative, spanMeta.token, spanMeta.baseAddress, spanMeta.backingBytes,
-                    bufMutEpoch,
+                    bufMutEpoch, storeMapGen,
                     xmemConfirmedWritable
                         ? SelectiveUavBufferMetaCache::kEligibleSmallOrCoherentWritable
                         : SelectiveUavBufferMetaCache::kEligibleSmallOrCoherent);
             } else {
                 const bool isAliased = (width < kMaxAliasedReadbackBytes) &&
                     HasOverlappingBufferAliasPeek(
-                        *list->resourceRegistry, resolved.baseAddress, spanMeta.nativeIdentity);
+                        *list->resourceRegistry, resolved.baseAddress, spanMeta.nativeIdentity,
+                        curXmemMapGen, tls->aliasPageCache);
                 if (!isAliased) {
                     tlMetaCache.Insert(
                         rawNative, spanMeta.token, spanMeta.baseAddress, spanMeta.backingBytes,
-                        bufMutEpoch, SelectiveUavBufferMetaCache::kRejectNeedsAlias);
-                    tlSeenCache.Insert(list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch);
+                        bufMutEpoch, curXmemMapGen, SelectiveUavBufferMetaCache::kRejectNeedsAlias);
+                    tlSeenCache.Insert(
+                        list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+                        /*checkBufMutEpoch=*/true);
                     continue;
                 }
             }
         }
 
-        pc_compat::GpuWrittenResourceTracker::Instance().RegisterNativeTitleSpan(
-            resolved.native.Get(), resolved.baseAddress, width);
-        if (!pc_compat::GpuWrittenResourceTracker::Instance().QueryClippedGpuWritableSubranges(
-                resolved.native.Get(), 0ull, width, tlWritableRanges) ||
-            tlWritableRanges.empty()) {
-            tlSeenCache.Insert(list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch);
-            continue;
+        // When ProbeFastXMemRegionForReadback confirmed single-region committed GPU-writable
+        // coverage for the entire [0, width), zero GPU-RO subranges can exist inside [0, width);
+        // skip RegisterNativeTitleSpan + QueryClippedGpuWritableSubranges (avoids GpuWritten SRWLOCK
+        // + xmem mappingLock + VirtualQuery on every queued readback).
+        UINT64 sliceBegin = 0ull;
+        UINT64 sliceEnd = width & ~3ull;
+        if (!xmemConfirmedWritable) {
+            pc_compat::GpuWrittenResourceTracker::Instance().RegisterNativeTitleSpan(
+                resolved.native.Get(), resolved.baseAddress, width);
+            if (!pc_compat::GpuWrittenResourceTracker::Instance().QueryClippedGpuWritableSubranges(
+                    resolved.native.Get(), 0ull, width, tlWritableRanges) ||
+                tlWritableRanges.empty()) {
+                tlSeenCache.Insert(
+                    list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+                    /*checkBufMutEpoch=*/false);
+                continue;
+            }
+            sliceBegin = tlWritableRanges.front().begin & ~3ull;
+            sliceEnd = (std::min)(width, tlWritableRanges.back().end) & ~3ull;
         }
-        const UINT64 sliceBegin = tlWritableRanges.front().begin & ~3ull;
-        const UINT64 sliceEnd = (std::min)(width, tlWritableRanges.back().end) & ~3ull;
         if (sliceEnd <= sliceBegin) {
-            tlSeenCache.Insert(list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch);
+            tlSeenCache.Insert(
+                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+                /*checkBufMutEpoch=*/false);
             continue;
         }
         const UINT64 sliceBytes = sliceEnd - sliceBegin;
@@ -2834,11 +3246,15 @@ try
             continue;
         }
 
+        void* const cpuBacking = proxy->ActiveCpuAddress();
         pc_compat::PlacedBufferReadback rb{};
+        const bool reusedCapture = xmemConfirmedWritable &&
+            tls->captureTemplateCache.TryCopyTemplate(
+                spanMeta.token, cpuBacking, sliceBegin, sliceBytes, curXmemMapGen, rb);
         rb.source = resolved.native;
         rb.destination = resolved.native;
         rb.titleBuffer = resolved.proxy;
-        rb.titleBacking = proxy->ActiveCpuAddress();
+        rb.titleBacking = cpuBacking;
         rb.destinationOffset = sliceBegin;
         rb.readback = std::move(staging);
         rb.rowBytes = rb.titlePitch = static_cast<UINT>(sliceBytes);
@@ -2851,8 +3267,15 @@ try
             pc_compat::GpuWrittenResourceTracker::Instance().QueryWriteEpoch(resolved.native.Get());
         rb.deferAfterCopyToSubmit = true;
         rb.notifyUmaDirtyOnPublish = true;
-        if (!rb.CaptureMappingGeneration()) {
-            continue;
+        if (!reusedCapture) {
+            if (!rb.CaptureMappingGeneration()) {
+                continue;
+            }
+            if (xmemConfirmedWritable && curXmemMapGen != 0ull &&
+                pc_compat::mapped_identity::MappingGeneration() == curXmemMapGen) {
+                tls->captureTemplateCache.StoreTemplate(
+                    spanMeta.token, cpuBacking, sliceBegin, sliceBytes, curXmemMapGen, rb);
+            }
         }
 
         side->placedBufferReadbacks.push_back(std::move(rb));
@@ -2867,7 +3290,9 @@ try
             record.readback.Get(), record.compareBeforeOffset, record.source.Get(), record.destinationOffset, sliceBytes);
         barriers.Restore(list->desktop.Get());
         pc_compat::NotePlacedBufferReadbackQueued();
-        tlSeenCache.Insert(list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch);
+        tlSeenCache.Insert(
+            list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+            /*checkBufMutEpoch=*/false);
         ++existingSelectiveCount;
         existingSelectiveBytes += sliceBytes;
     }
@@ -2893,66 +3318,145 @@ try
         return;
     }
 
+    SelectiveUavTlsCaches* const tls = GetSelectiveUavTlsCaches();
+    if (!tls) {
+        return;
+    }
+
     constexpr UINT64 kMaxAliasPropagateBytes = 1024ull * 1024ull;
+    const UINT64 recGen = list->recordingGeneration;
+    const UINT64 prefixCount = static_cast<UINT64>(list->recordingPrefixes.size());
     const UINT64 bufMutEpoch = list->resourceRegistry->BufferMutationEpoch();
-    thread_local NoBufferAliasCache tlNoAliasCache{};
+    const UINT64 sideDestroyEpoch = g_sideStateDestroyEpoch.load(std::memory_order_acquire);
+    const UINT64 curXmemMapGen = pc_compat::mapped_identity::MappingGeneration();
+
+    auto& tlSkipCache = tls->crossAliasSkipCache;
+    auto& tlAliasCache = tls->bufferAliasMetaCache;
 
     for (ID3D12Resource* srcNative : uavResources) {
         if (!srcNative) {
             continue;
         }
+        // Pre-registry fast skip: avoids TryPeekByNativeMetadata shared lock for textures,
+        // >=1 MiB buffers, and known non-aliased buffers already seen on this command list.
+        if (tlSkipCache.Contains(
+                list, srcNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen)) {
+            continue;
+        }
+
         pc_compat::ScarlettResourceAddressRegistry::SpanMetadata srcMeta{};
         if (!list->resourceRegistry->TryPeekByNativeMetadata(srcNative, srcMeta) ||
             srcMeta.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
             srcMeta.baseAddress < 0x10000ull ||
             srcMeta.backingBytes == 0ull ||
             srcMeta.backingBytes >= kMaxAliasPropagateBytes) {
+            tlSkipCache.Insert(
+                list, srcNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                /*checkEpochs=*/false);
             continue;
         }
-        if (tlNoAliasCache.Contains(srcNative, srcMeta.token, bufMutEpoch)) {
-            continue;
-        }
-        if (!HasOverlappingBufferAliasPeek(*list->resourceRegistry, srcMeta.baseAddress, srcMeta.nativeIdentity)) {
-            tlNoAliasCache.Insert(srcNative, srcMeta.token, bufMutEpoch);
-            continue;
-        }
+
+        ID3D12Resource* dstNative = nullptr;
+        UINT64 srcOff = 0ull;
+        UINT64 dstOff = 0ull;
+        UINT64 ovBytes = 0ull;
         pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry aliasEntry{};
-        if (!TryFindOverlappingBufferAlias(
-                *list->resourceRegistry, srcMeta.baseAddress, srcMeta.backingBytes,
-                srcNative, aliasEntry)) {
-            tlNoAliasCache.Insert(srcNative, srcMeta.token, bufMutEpoch);
-            continue;
+
+        if (const auto* cached = tlAliasCache.Lookup(
+                srcNative, srcMeta.token, bufMutEpoch, curXmemMapGen)) {
+            if (cached->status == BufferAliasMetaCache::kNoAlias) {
+                tlSkipCache.Insert(
+                    list, srcNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                    /*checkEpochs=*/true);
+                continue;
+            }
+            if (cached->status == BufferAliasMetaCache::kHasAlias &&
+                cached->dstNativeRaw != nullptr &&
+                list->resourceRegistry->ResolveByNative(cached->dstNativeRaw, aliasEntry) &&
+                aliasEntry.native.Get() == cached->dstNativeRaw &&
+                aliasEntry.baseAddress == cached->dstBaseAddr &&
+                aliasEntry.backingBytes == cached->dstBackingBytes) {
+                dstNative = aliasEntry.native.Get();
+                srcOff = cached->srcOff;
+                dstOff = cached->dstOff;
+                ovBytes = cached->ovBytes;
+            }
         }
-        ID3D12Resource* const dstNative = aliasEntry.native.Get();
-        if (!dstNative || dstNative == srcNative) {
-            continue;
+
+        if (!dstNative) {
+            if (!HasOverlappingBufferAliasPeek(
+                    *list->resourceRegistry, srcMeta.baseAddress, srcMeta.nativeIdentity,
+                    curXmemMapGen, tls->aliasPageCache) ||
+                !TryFindOverlappingBufferAlias(
+                    *list->resourceRegistry, srcMeta.baseAddress, srcMeta.backingBytes,
+                    srcNative, curXmemMapGen, tls->aliasPageCache, aliasEntry)) {
+                BufferAliasMetaCache::Entry neg{};
+                neg.srcNative = srcNative;
+                neg.srcToken = srcMeta.token;
+                neg.bufMutEpoch = bufMutEpoch;
+                neg.xmemMapGen = curXmemMapGen;
+                neg.status = BufferAliasMetaCache::kNoAlias;
+                tlAliasCache.Insert(neg);
+                tlSkipCache.Insert(
+                    list, srcNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                    /*checkEpochs=*/true);
+                continue;
+            }
+            dstNative = aliasEntry.native.Get();
+            if (!dstNative || dstNative == srcNative) {
+                continue;
+            }
+            D3D12_HEAP_PROPERTIES dstHeap{};
+            if (FAILED(dstNative->GetHeapProperties(&dstHeap, nullptr)) ||
+                dstHeap.Type == D3D12_HEAP_TYPE_UPLOAD ||
+                dstHeap.Type == D3D12_HEAP_TYPE_READBACK) {
+                BufferAliasMetaCache::Entry neg{};
+                neg.srcNative = srcNative;
+                neg.srcToken = srcMeta.token;
+                neg.bufMutEpoch = bufMutEpoch;
+                neg.xmemMapGen = curXmemMapGen;
+                neg.status = BufferAliasMetaCache::kNoAlias;
+                tlAliasCache.Insert(neg);
+                tlSkipCache.Insert(
+                    list, srcNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                    /*checkEpochs=*/true);
+                continue;
+            }
+            const UINT64 srcCanon = tls->aliasPageCache.Translate(srcMeta.baseAddress, curXmemMapGen);
+            const UINT64 dstCanon = tls->aliasPageCache.Translate(aliasEntry.baseAddress, curXmemMapGen);
+            const UINT64 srcBase = (srcCanon >= 0x10000ull) ? srcCanon : srcMeta.baseAddress;
+            const UINT64 dstBase = (dstCanon >= 0x10000ull) ? dstCanon : aliasEntry.baseAddress;
+            const UINT64 srcEnd = srcBase + srcMeta.backingBytes;
+            const UINT64 dstEnd = dstBase + aliasEntry.backingBytes;
+            const UINT64 ovBegin = (std::max)(srcBase, dstBase);
+            const UINT64 ovEnd = (std::min)(srcEnd, dstEnd);
+            if (ovEnd <= ovBegin) {
+                continue;
+            }
+            srcOff = ovBegin - srcBase;
+            dstOff = ovBegin - dstBase;
+            ovBytes = (std::min)({
+                ovEnd - ovBegin,
+                (aliasEntry.desc.Width > dstOff) ? (aliasEntry.desc.Width - dstOff) : 0ull
+            });
+            if (ovBytes == 0ull) {
+                continue;
+            }
+            BufferAliasMetaCache::Entry pos{};
+            pos.srcNative = srcNative;
+            pos.srcToken = srcMeta.token;
+            pos.bufMutEpoch = bufMutEpoch;
+            pos.xmemMapGen = curXmemMapGen;
+            pos.dstNativeRaw = dstNative;
+            pos.dstBaseAddr = aliasEntry.baseAddress;
+            pos.dstBackingBytes = aliasEntry.backingBytes;
+            pos.srcOff = srcOff;
+            pos.dstOff = dstOff;
+            pos.ovBytes = ovBytes;
+            pos.status = BufferAliasMetaCache::kHasAlias;
+            tlAliasCache.Insert(pos);
         }
-        D3D12_HEAP_PROPERTIES dstHeap{};
-        if (FAILED(dstNative->GetHeapProperties(&dstHeap, nullptr)) ||
-            dstHeap.Type == D3D12_HEAP_TYPE_UPLOAD ||
-            dstHeap.Type == D3D12_HEAP_TYPE_READBACK) {
-            continue;
-        }
-        const UINT64 srcCanon = pc_compat::mapped_identity::TranslateAlias(srcMeta.baseAddress);
-        const UINT64 dstCanon = pc_compat::mapped_identity::TranslateAlias(aliasEntry.baseAddress);
-        const UINT64 srcBase = (srcCanon >= 0x10000ull) ? srcCanon : srcMeta.baseAddress;
-        const UINT64 dstBase = (dstCanon >= 0x10000ull) ? dstCanon : aliasEntry.baseAddress;
-        const UINT64 srcEnd = srcBase + srcMeta.backingBytes;
-        const UINT64 dstEnd = dstBase + aliasEntry.backingBytes;
-        const UINT64 ovBegin = (std::max)(srcBase, dstBase);
-        const UINT64 ovEnd = (std::min)(srcEnd, dstEnd);
-        if (ovEnd <= ovBegin) {
-            continue;
-        }
-        const UINT64 srcOff = ovBegin - srcBase;
-        const UINT64 dstOff = ovBegin - dstBase;
-        const UINT64 ovBytes = (std::min)({
-            ovEnd - ovBegin,
-            (aliasEntry.desc.Width > dstOff) ? (aliasEntry.desc.Width - dstOff) : 0ull
-        });
-        if (ovBytes == 0ull) {
-            continue;
-        }
+
         if (!list->computeRecording.RetainExternalObject(dstNative)) {
             continue;
         }

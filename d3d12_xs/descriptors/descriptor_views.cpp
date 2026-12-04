@@ -927,7 +927,7 @@ bool ScarlettDescriptorBridge::HasPendingRawInVaRangeLocked(
 
 void ScarlettDescriptorBridge::BumpPendingRawInvalidationEpoch() const noexcept
 {
-    std::lock_guard lock(pendingRawVaMutex_);
+    std::unique_lock lock(pendingRawVaMutex_);
     const uint64_t nextEpoch =
         vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_release) + 1ull;
     ResetPendingRawVaRegionsLocked(nextEpoch);
@@ -945,7 +945,36 @@ void ScarlettDescriptorBridge::TrackPendingRawVaRange(
     }
     const UINT64 effLen = (spanBytes > 0ull) ? spanBytes : 1ull;
     const UINT64 alias = TranslateScarlettUmaAlias(va);
-    std::lock_guard lock(pendingRawVaMutex_);
+    // Shared-lock fast path when the VA (and alias, if distinct) is already covered
+    // in the current invalidation epoch, eliminating exclusive mutex contention across
+    // parallel recording workers while preserving strict linearization with unique-locked
+    // NotifyRegistryVaMutated().
+    {
+        std::shared_lock readLock(pendingRawVaMutex_);
+        const uint64_t curEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
+        if (epoch < curEpoch) {
+            return;
+        }
+        if (pendingRawVaEpoch_ == curEpoch) {
+            if (pendingRawVaOverflowed_) {
+                return;
+            }
+            const auto coversRange = [&](UINT64 start, UINT64 len) noexcept -> bool {
+                const UINT64 end = (len > UINT64_MAX - start) ? UINT64_MAX : (start + len);
+                auto it = pendingRawVaSpans_.upper_bound(start);
+                if (it == pendingRawVaSpans_.begin()) {
+                    return false;
+                }
+                --it;
+                return it->second >= end;
+            };
+            if (coversRange(va, effLen) &&
+                (alias == va || alias == 0ull || coversRange(alias, effLen))) {
+                return;
+            }
+        }
+    }
+    std::unique_lock lock(pendingRawVaMutex_);
     const uint64_t curEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
     if (epoch < curEpoch) {
         return;
@@ -1003,7 +1032,7 @@ void ScarlettDescriptorBridge::TrackPendingRawVaAddress(UINT64 va, uint64_t epoc
     TrackPendingRawVaRange(va, 1ull, epoch);
 }
 
-void ScarlettDescriptorBridge::TrackConcretePendingRawVa(
+UINT64 ScarlettDescriptorBridge::TrackConcretePendingRawVa(
     const PendingRawWriteRequest& request, uint64_t epoch) const noexcept
 {
     // The raw SRV and UAV formats use the same title address field at view+0x28.
@@ -1012,10 +1041,11 @@ void ScarlettDescriptorBridge::TrackConcretePendingRawVa(
     // allows multi-hundred-MB pool descriptors to cover gigabytes of VA space
     // and trigger false invalidation storms on unrelated allocations inside it.
     constexpr size_t kTitleVaOffset = 0x28u;
-    if (request.viewLen < kTitleVaOffset + sizeof(UINT64)) return;
+    if (request.viewLen < kTitleVaOffset + sizeof(UINT64)) return 0ull;
     UINT64 va = 0ull;
     std::memcpy(&va, request.viewBytes + kTitleVaOffset, sizeof(va));
     TrackPendingRawVaAddress(va, epoch);
+    return va;
 }
 
 void ScarlettDescriptorBridge::NotifyRegistryVaMutated(
@@ -1026,7 +1056,7 @@ void ScarlettDescriptorBridge::NotifyRegistryVaMutated(
         // A decode registers its region before checking topology and publishing.
         // Serialize the probe with registration so a racing decode observes the
         // new topology or its tracked region participates in invalidation.
-        std::lock_guard lock(pendingRawVaMutex_);
+        std::unique_lock lock(pendingRawVaMutex_);
         const uint64_t curEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
         if (pendingRawVaEpoch_ != curEpoch) {
             ResetPendingRawVaRegionsLocked(curEpoch);
@@ -1055,10 +1085,13 @@ void ScarlettDescriptorBridge::NotifyRegistryVaMutated(
     }
 }
 
-UINT ScarlettDescriptorBridge::NotifyTitleVaResourceCreated(UINT64 titleVa, UINT64 titleSizeBytes) noexcept
+UINT ScarlettDescriptorBridge::NotifyTitleVaResourceCreated(
+    UINT64 titleVa, UINT64 titleSizeBytes, bool skipRegistryMutationNotify) noexcept
 try
 {
-    NotifyRegistryVaMutated(titleVa, titleSizeBytes, false);
+    if (!skipRegistryMutationNotify) {
+        NotifyRegistryVaMutated(titleVa, titleSizeBytes, false);
+    }
     if (titleVa == 0ull || deferredVaSlotCount_.load(std::memory_order_acquire) == 0ull) {
         return 0u;
     }
@@ -1131,9 +1164,11 @@ try
                             if (heap->mirrorXboxCpu_ && ref.slot < heap->DirectVisibleCount()) {
                                 heap->EnqueueVaRebindDirtySlot(ref.slot);
                             }
-                            try {
-                                retrackRefs.emplace_back(va, ref);
-                            } catch (const std::bad_alloc&) {
+                            if (!skipRegistryMutationNotify) {
+                                try {
+                                    retrackRefs.emplace_back(va, ref);
+                                } catch (const std::bad_alloc&) {
+                                }
                             }
                             touched = true;
                         }

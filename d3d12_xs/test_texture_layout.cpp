@@ -1428,6 +1428,94 @@ int main(int argc, char** argv) {
             std::puts("PASS: async pooled UploadBufferNow preserves exact bytes across sub-allocated staging offsets");
         }
 
+        // Verify ForEachWcStreamBlock produces identical byte/block streams when split on
+        // 4 KiB chunk boundaries vs single whole-span traversal across aligned and unaligned sizes.
+        {
+            std::vector<std::byte> srcBuf(65536u + 64u);
+            uint32_t seed = 0x5A3C96E1u;
+            for (auto& b : srcBuf) {
+                seed ^= seed << 13u;
+                seed ^= seed >> 17u;
+                seed ^= seed << 5u;
+                b = static_cast<std::byte>(seed & 0xFFu);
+            }
+            const auto runDigest = [](const std::byte* p, size_t len, uint64_t& a0, uint64_t& a1) noexcept {
+                auto mix4 = [&](uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3) noexcept {
+                    a0 = std::rotl(a0 ^ w0, 27) * 0x9E3779B185EBCA87ull;
+                    a1 = std::rotl(a1 ^ w1, 29) * 0xC2B2AE3D27D4EB4Full;
+                    a0 = std::rotl(a0 ^ w2, 31) * 0x165667B19E3779F9ull;
+                    a1 = std::rotl(a1 ^ w3, 25) * 0x85EBCA77C2B2AE63ull;
+                };
+                uma_upload_detail::ForEachWcStreamBlock(
+                    p, len,
+                    [&](SIZE_T, auto v0, auto v1, auto v2, auto v3) noexcept {
+#if defined(_M_X64) || defined(__x86_64__)
+                        mix4(static_cast<uint64_t>(_mm_cvtsi128_si64(v0)),
+                             static_cast<uint64_t>(_mm_extract_epi64(v0, 1)),
+                             static_cast<uint64_t>(_mm_cvtsi128_si64(v1)),
+                             static_cast<uint64_t>(_mm_extract_epi64(v1, 1)));
+                        mix4(static_cast<uint64_t>(_mm_cvtsi128_si64(v2)),
+                             static_cast<uint64_t>(_mm_extract_epi64(v2, 1)),
+                             static_cast<uint64_t>(_mm_cvtsi128_si64(v3)),
+                             static_cast<uint64_t>(_mm_extract_epi64(v3, 1)));
+#else
+                        (void)v0; (void)v1; (void)v2; (void)v3;
+#endif
+                    },
+                    [&](SIZE_T, auto v0, auto v1) noexcept {
+#if defined(_M_X64) || defined(__x86_64__)
+                        mix4(static_cast<uint64_t>(_mm_cvtsi128_si64(v0)),
+                             static_cast<uint64_t>(_mm_extract_epi64(v0, 1)),
+                             static_cast<uint64_t>(_mm_cvtsi128_si64(v1)),
+                             static_cast<uint64_t>(_mm_extract_epi64(v1, 1)));
+#else
+                        (void)v0; (void)v1;
+#endif
+                    },
+                    [&](const std::byte* tailSrc, SIZE_T, SIZE_T rem) noexcept {
+                        SIZE_T i = 0u;
+                        while (rem - i >= 32u) {
+                            uint64_t w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
+                            std::memcpy(&w0, tailSrc + i, 8u);
+                            std::memcpy(&w1, tailSrc + i + 8u, 8u);
+                            std::memcpy(&w2, tailSrc + i + 16u, 8u);
+                            std::memcpy(&w3, tailSrc + i + 24u, 8u);
+                            mix4(w0, w1, w2, w3);
+                            i += 32u;
+                        }
+                        while (rem - i >= 8u) {
+                            uint64_t w = 0ull;
+                            std::memcpy(&w, tailSrc + i, 8u);
+                            a0 = std::rotl(a0 ^ w, 27) * 0x9E3779B185EBCA87ull;
+                            a1 = std::rotl(a1 + w, 29) * 0xC2B2AE3D27D4EB4Full;
+                            i += 8u;
+                        }
+                        if (i < rem) {
+                            uint64_t t = 0ull;
+                            std::memcpy(&t, tailSrc + i, rem - i);
+                            a0 = std::rotl(a0 ^ t, 31) * 0x165667B19E3779F9ull;
+                            a1 = std::rotl(a1 + t, 25) * 0x85EBCA77C2B2AE63ull;
+                        }
+                    });
+            };
+            const size_t testSizes[] = {13u, 64u, 4096u, 4100u, 4132u, 12345u, 65536u};
+            const size_t testAligns[] = {0u, 3u, 16u, 29u};
+            for (size_t alignOff : testAligns) {
+                for (size_t sz : testSizes) {
+                    const std::byte* p = srcBuf.data() + alignOff;
+                    uint64_t whole0 = 0x1111111111111111ull, whole1 = 0x2222222222222222ull;
+                    runDigest(p, sz, whole0, whole1);
+                    uint64_t chunk0 = 0x1111111111111111ull, chunk1 = 0x2222222222222222ull;
+                    for (size_t off = 0u; off < sz; off += 4096u) {
+                        const size_t clen = (std::min)(size_t{4096u}, sz - off);
+                        runDigest(p + off, clen, chunk0, chunk1);
+                    }
+                    CHECK(whole0 == chunk0 && whole1 == chunk1);
+                }
+            }
+            std::puts("PASS: 4 KiB chunked WC streaming digest matches whole-span traversal bit-for-bit");
+        }
+
         dev.Reset();
         FreeLibrary(d3d12Mod);
     }

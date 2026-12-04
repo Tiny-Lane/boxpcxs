@@ -899,83 +899,77 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     (!IsPendingRawToken(curTokens[i]) || !matchedHeap->IsPendingRawDirty(srcSlot));
                             };
                             const bool wasAlreadySynced = stagingMatches();
-                            const bool skipStagingSyncForOverflow =
-                                !wasAlreadySynced && srcSlot >= directLimit &&
-                                !IsPendingRawToken(curTokens[i]) &&
-                                tokenKind != kCpuMirrorKindDeferredUmaTex;
-                            if (!skipStagingSyncForOverflow) {
-                                bool syncRan = false;
-                                if (!wasAlreadySynced) {
-                                    flushCopyRun();
-                                    const UINT64 t0 = udProfEnabled ? static_cast<UINT64>(QpcNow()) : 0ull;
-                                    ++popProf.syncCalls;
-                                    ++popProf.syncDirCalls;
-                                    syncRan = SyncDirectMirroredSlot(*matchedHeap, srcSlot, curTokens[i],
-                                        /*allowForceCbvRestage=*/false, sig, 0ull, /*rematerializeIfUninit=*/true);
-                                    if (udProfEnabled) {
-                                        const UINT64 dt = static_cast<UINT64>(QpcNow()) - t0;
-                                        popProf.syncTicks += dt;
-                                        popProf.syncDirTicks += dt;
+                            bool syncRan = false;
+                            if (!wasAlreadySynced) {
+                                flushCopyRun();
+                                const UINT64 t0 = udProfEnabled ? static_cast<UINT64>(QpcNow()) : 0ull;
+                                ++popProf.syncCalls;
+                                ++popProf.syncDirCalls;
+                                syncRan = SyncDirectMirroredSlot(*matchedHeap, srcSlot, curTokens[i],
+                                    /*allowForceCbvRestage=*/false, sig, 0ull, /*rematerializeIfUninit=*/true);
+                                if (udProfEnabled) {
+                                    const UINT64 dt = static_cast<UINT64>(QpcNow()) - t0;
+                                    popProf.syncTicks += dt;
+                                    popProf.syncDirTicks += dt;
+                                }
+                            }
+                            auto& stripe = matchedHeap->ViewStripe(srcSlot);
+                            ++popProf.stripeLocks;
+                            if (stagingLockCount == stagingLocks.size() ||
+                                (copyRunLen != 0u && copyRunStartRel + copyRunLen != relIdx)) {
+                                flushCopyRun();
+                            }
+                            std::unique_lock stripeLock(stripe.mutex, std::defer_lock);
+                            if (!stripeLock.try_lock()) {
+                                flushCopyRun();
+                                stripeLock.lock();
+                            }
+                            if (stagingMatches()) {
+                                const auto found = stripe.views.find(srcSlot);
+                                if (found != stripe.views.end() && found->second != nullptr) {
+                                    if (mappedVa) chunkViewAddrs[i] = ComputeNativeViewTitleVa(*found->second, vaReg);
+                                    lease->views_.push_back(found->second);
+                                } else if (tokenCanRematerialize) {
+                                    lease->hasUnresolvedSlot_ = true;
+                                }
+                                if (matchedHeap->HasMetaBit(srcSlot) &&
+                                    matchedHeap->uavShadowCount_.load(std::memory_order_acquire) != 0u) {
+                                    std::shared_lock heapLock(matchedHeap->heapMutex_);
+                                    const auto uavFound = matchedHeap->uavShadowSlots_.find(srcSlot);
+                                    if (uavFound != matchedHeap->uavShadowSlots_.end() &&
+                                        uavFound->second.shadowResource) {
+                                        pushUavShadow(*lease.Get(), uavFound->second, true, relIdx + 1u);
                                     }
                                 }
-                                auto& stripe = matchedHeap->ViewStripe(srcSlot);
-                                ++popProf.stripeLocks;
-                                if (stagingLockCount == stagingLocks.size() ||
-                                    (copyRunLen != 0u && copyRunStartRel + copyRunLen != relIdx)) {
-                                    flushCopyRun();
+                                const UINT s = matchedHeap->GetSlotEncodedStride(srcSlot);
+                                chunkStrides[i] = s;
+                                if (s != 0u) chunkHasNonZeroStride = true;
+                                queueStagingCopy(relIdx);
+                                stagingLocks[stagingLockCount++] = std::move(stripeLock);
+                                if (wasAlreadySynced) {
+                                    if (tokenKind == kCpuMirrorKindSrv) ++chunkSrvHits;
+                                    else if (tokenKind == kCpuMirrorKindUav) ++chunkUavHits;
+                                    else if (tokenKind == kCpuMirrorKindLazySrv ||
+                                             tokenKind == kCpuMirrorKindLazyUav ||
+                                             tokenKind == kCpuMirrorKindDeferredUmaTex) ++chunkLazyHits;
                                 }
-                                std::unique_lock stripeLock(stripe.mutex, std::defer_lock);
-                                if (!stripeLock.try_lock()) {
-                                    flushCopyRun();
-                                    stripeLock.lock();
+                                continue;
+                            }
+                            // SyncDirectMirroredSlot already resolved and recorded a verified failure
+                            // for this exact token at the current epoch; do not fall through and
+                            // re-run MaterializeCpuMirrorTokenIntoSlot / ResolvePendingRawToken twice.
+                            if (syncRan &&
+                                directSigs[srcSlot].load(std::memory_order_acquire) == ComputeFailedTokenSig(sig)) {
+                                stripeLock.unlock();
+                                if (!IsPendingRawToken(curTokens[i]) && tokenKind == kCpuMirrorKindSrv &&
+                                    curTokens[i].view.encodedStride != 0u) {
+                                    return recordResolveFailure("lease_buffer_srv_materialize_failed", E_FAIL);
                                 }
-                                if (stagingMatches()) {
-                                    const auto found = stripe.views.find(srcSlot);
-                                    if (found != stripe.views.end() && found->second != nullptr) {
-                                        if (mappedVa) chunkViewAddrs[i] = ComputeNativeViewTitleVa(*found->second, vaReg);
-                                        lease->views_.push_back(found->second);
-                                    } else if (tokenCanRematerialize) {
-                                        lease->hasUnresolvedSlot_ = true;
-                                    }
-                                    if (matchedHeap->HasMetaBit(srcSlot) &&
-                                        matchedHeap->uavShadowCount_.load(std::memory_order_acquire) != 0u) {
-                                        std::shared_lock heapLock(matchedHeap->heapMutex_);
-                                        const auto uavFound = matchedHeap->uavShadowSlots_.find(srcSlot);
-                                        if (uavFound != matchedHeap->uavShadowSlots_.end() &&
-                                            uavFound->second.shadowResource) {
-                                            pushUavShadow(*lease.Get(), uavFound->second, true, relIdx + 1u);
-                                        }
-                                    }
-                                    const UINT s = matchedHeap->GetSlotEncodedStride(srcSlot);
-                                    chunkStrides[i] = s;
-                                    if (s != 0u) chunkHasNonZeroStride = true;
-                                    queueStagingCopy(relIdx);
-                                    stagingLocks[stagingLockCount++] = std::move(stripeLock);
-                                    if (wasAlreadySynced) {
-                                        if (tokenKind == kCpuMirrorKindSrv) ++chunkSrvHits;
-                                        else if (tokenKind == kCpuMirrorKindUav) ++chunkUavHits;
-                                        else if (tokenKind == kCpuMirrorKindLazySrv ||
-                                                 tokenKind == kCpuMirrorKindLazyUav ||
-                                                 tokenKind == kCpuMirrorKindDeferredUmaTex) ++chunkLazyHits;
-                                    }
-                                    continue;
-                                }
-                                // SyncDirectMirroredSlot already resolved and recorded a verified failure
-                                // for this exact token at the current epoch; do not fall through and
-                                // re-run MaterializeCpuMirrorTokenIntoSlot / ResolvePendingRawToken twice.
-                                if (syncRan &&
-                                    directSigs[srcSlot].load(std::memory_order_acquire) == ComputeFailedTokenSig(sig)) {
-                                    stripeLock.unlock();
-                                    if (!IsPendingRawToken(curTokens[i]) && tokenKind == kCpuMirrorKindSrv &&
-                                        curTokens[i].view.encodedStride != 0u) {
-                                        return recordResolveFailure("lease_buffer_srv_materialize_failed", E_FAIL);
-                                    }
-                                    if (tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
-                                    chunkViewAddrs[i] = 0ull;
-                                    writeNullDynamicSlot(relIdx, dstVis);
-                                    cpuMirrorStats_.nullSlots.fetch_add(1ull, std::memory_order_relaxed);
-                                    continue;
-                                }
+                                if (tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
+                                chunkViewAddrs[i] = 0ull;
+                                writeNullDynamicSlot(relIdx, dstVis);
+                                cpuMirrorStats_.nullSlots.fetch_add(1ull, std::memory_order_relaxed);
+                                continue;
                             }
                         }
                         flushCopyRun();

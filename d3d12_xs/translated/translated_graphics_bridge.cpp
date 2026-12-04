@@ -1206,6 +1206,12 @@ bool TryRecordTranslatedExecuteIndirect(
     }
     ctx.cmdList->ExecuteIndirect(
         cmdSig, maxCommandCount, argumentBuffer, argumentBufferOffset, countBuffer, countBufferOffset);
+    if (ctx.stateCache) {
+        // Indirect signatures may mutate root constants or IA views on the GPU.
+        ctx.stateCache->InvalidateRootArguments();
+        ctx.stateCache->vbValid = false;
+        ctx.stateCache->ibValid = false;
+    }
     counters.execExecuteIndirect.fetch_add(1, std::memory_order_relaxed);
     return true;
 }

@@ -365,6 +365,7 @@ bool TryRecordTranslatedComputeOptimized(
                 *self, titleHandle, resolvedCount, recordedTexUpload, scan, preScanned);
             if (recordedTexUpload) {
                 self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
+                self->desktopGfxCache.InvalidateAll();
                 state.InvalidateBindFilter();
             }
         }
@@ -1671,6 +1672,7 @@ bool TryRecordTranslatedComputeOptimized(
         }
         if (anyDepthBlitClobbered) {
             self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
+            self->desktopGfxCache.InvalidateAll();
             state.InvalidateBindFilter();
         }
     }
@@ -1856,10 +1858,14 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
         hr = self->graphicsRecording.RecordPipeline(self->desktop.Get(), self->stream, *self->pipelineRegistry,
                                                   titlePipeline);
         if (SUCCEEDED(hr)) {
+            const void* const prevTitlePso = self->graphicsPipelineIdentity;
             self->graphicsPipelineIdentity = titlePipeline;
             self->lastPipelineWasCompute = false;
             self->computeRecording.OnGraphicsPipelineBound();
             const auto& binding = self->graphicsRecording.Active();
+            if (prevTitlePso != titlePipeline || (binding && binding->pipeline != nullptr)) {
+                self->desktopGfxCache.InvalidatePso();
+            }
             if (binding && !binding->pipeline) {
                 binding->translatedOverlay.RequestDemandPrewarm();
             }
@@ -1893,6 +1899,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
         }
         self->graphicsPipelineIdentity = nullptr;
         self->lastPipelineWasCompute = true;
+        self->desktopGfxCache.InvalidatePso();
         self->computeRecording.BindComputePipeline(computeEntry, titlePipeline);
         if (pc_compat::TraceEnabled()) {
             AcquireComputeProbeSlot(self).lastUnregisteredPso = nullptr;

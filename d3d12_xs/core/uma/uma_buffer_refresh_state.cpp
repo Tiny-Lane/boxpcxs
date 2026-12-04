@@ -549,6 +549,21 @@ UINT64 HashAndProbePage(const std::byte* data, size_t bytes, bool& outHasNonZero
     return h;
 }
 
+std::shared_ptr<BufferSyncRecord> FindBufferRecord(ID3D12Resource* nativeBuffer) noexcept
+{
+    if (!nativeBuffer) {
+        return nullptr;
+    }
+    auto& shard = GetBufferShards()[ShardIndexFor(nativeBuffer)];
+    AcquireSRWLockShared(&shard.lock);
+    std::shared_ptr<BufferSyncRecord> found;
+    if (const auto it = shard.entries.find(nativeBuffer); it != shard.entries.end()) {
+        found = it->second;
+    }
+    ReleaseSRWLockShared(&shard.lock);
+    return found;
+}
+
 std::shared_ptr<BufferSyncRecord> AcquireBufferRecord(ID3D12Resource* nativeBuffer) noexcept
 {
     if (!nativeBuffer) {
@@ -659,6 +674,7 @@ bool InitializeBufferRecordLocked(
         rec.heapType = heap.Type;
         rec.isCpuWritableHeap = IsCpuWritableHeap(heap);
         rec.landed = false;
+        rec.cachedNoGpuWriteEpoch.store(UINT64_MAX, std::memory_order_relaxed);
         rec.radixLeavesPreAllocated = false;
         rec.syncedEpoch = 0ull;
         rec.blockSyncedEpoch.clear();
@@ -1332,6 +1348,129 @@ void MarkDirectStorageDirtyRange(UINT64 titleOrCpuVa, UINT64 sizeBytes) noexcept
         }
     }
     g_stats.directStorageDirtyMarks.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+void NoteGpuReadbackLandedIntoTitleRange(
+    ID3D12Resource* sourceNative,
+    UINT64 changedStartVa,
+    UINT64 changedBytes) noexcept
+{
+    if (changedStartVa < 0x10000ull || changedBytes == 0ull) {
+        return;
+    }
+    auto rec = sourceNative ? FindBufferRecord(sourceNative) : nullptr;
+    if (!rec) {
+        MarkDirectStorageDirtyRange(changedStartVa, changedBytes);
+        return;
+    }
+
+    auto& radix = pc_compat::UmaPageEpochRadix::SharedInstance();
+    std::unique_lock<std::shared_mutex> lock(rec->syncMutex);
+    const bool trackSelf =
+        rec->initialized.load(std::memory_order_acquire) &&
+        rec->landed &&
+        rec->domain != SyncDomain::InPlaceOrReadback &&
+        rec->effectiveSpan > 0ull;
+
+    bool wholeWasClean = false;
+    size_t firstBlk = 0u;
+    size_t lastBlk = 0u;
+    std::vector<uint8_t> blockWasClean;
+    if (trackSelf) {
+        auto queryMaxSpan = [&](UINT64 off, UINT64 len) noexcept -> UINT64 {
+            UINT64 maxEp = 0ull;
+            if (rec->titleBaseAddr >= 0x10000ull && off <= UINT64_MAX - rec->titleBaseAddr) {
+                maxEp = radix.RangeMaxEpoch(rec->titleBaseAddr + off, len);
+            }
+            if (rec->cpuBaseAddr >= 0x10000ull &&
+                rec->cpuBaseAddr != rec->titleBaseAddr &&
+                off <= UINT64_MAX - rec->cpuBaseAddr) {
+                const UINT64 cpuEp = radix.RangeMaxEpoch(rec->cpuBaseAddr + off, len);
+                if (cpuEp > maxEp) {
+                    maxEp = cpuEp;
+                }
+            }
+            return maxEp;
+        };
+        if (rec->blockSyncedEpoch.empty()) {
+            if (rec->syncedEpoch > 0ull) {
+                wholeWasClean = (queryMaxSpan(0ull, rec->effectiveSpan) <= rec->syncedEpoch);
+            }
+        } else if (changedStartVa >= rec->titleBaseAddr &&
+                   changedStartVa - rec->titleBaseAddr < rec->effectiveSpan) {
+            const UINT64 relStart = changedStartVa - rec->titleBaseAddr;
+            const UINT64 relEnd = (changedBytes <= rec->effectiveSpan - relStart)
+                ? (relStart + changedBytes)
+                : rec->effectiveSpan;
+            if (relEnd > relStart) {
+                firstBlk = static_cast<size_t>(relStart >> kLargePageShift);
+                lastBlk = (std::min)(
+                    static_cast<size_t>((relEnd - 1ull) >> kLargePageShift),
+                    rec->blockSyncedEpoch.size() - 1u);
+                try {
+                    blockWasClean.assign(lastBlk - firstBlk + 1u, 0u);
+                    for (size_t b = firstBlk; b <= lastBlk; ++b) {
+                        const UINT64 blkEp = rec->blockSyncedEpoch[b];
+                        if (blkEp == 0ull) {
+                            continue;
+                        }
+                        const UINT64 blkOff = static_cast<UINT64>(b) << kLargePageShift;
+                        const UINT64 blkLen = (std::min)(kTitlePageBytes, rec->effectiveSpan - blkOff);
+                        if (queryMaxSpan(blkOff, blkLen) <= blkEp) {
+                            blockWasClean[b - firstBlk] = 1u;
+                        }
+                    }
+                } catch (...) {
+                    blockWasClean.clear();
+                }
+            }
+        }
+    }
+
+    // Notify all overlapping sibling placed copies / windows via radix + RO disarm.
+    MarkDirectStorageDirtyRange(changedStartVa, changedBytes);
+    const UINT64 postEpoch = radix.CurrentEpoch();
+
+    // Advance sourceNative's own synced epoch ONLY for ranges that were already clean
+    // right before our own readback stamp so sourceNative never re-uploads its own
+    // GPU output back over newer GPU writes or falsely clears GpuWritten ownership.
+    // Also clear roBlocks[b].armed on disarmed blocks so the next submit does not
+    // misclassify our own MarkDirectStorageDirtyRange disarm as a CPU VEH fault.
+    if (trackSelf && postEpoch > 0ull) {
+        rec->roSummaryAllCleanArmed = false;
+        if (wholeWasClean && rec->syncedEpoch < postEpoch) {
+            rec->syncedEpoch = postEpoch;
+        }
+        if (!rec->roBlocks.empty() && rec->roBasePage >= 0x10000ull) {
+            const UINT64 chEnd = (changedBytes <= UINT64_MAX - changedStartVa)
+                ? (changedStartVa + changedBytes)
+                : UINT64_MAX;
+            const UINT64 chFirstPage = changedStartVa & ~(kTitlePageBytes - 1ull);
+            const UINT64 chLastPage = (chEnd - 1ull) & ~(kTitlePageBytes - 1ull);
+            if (chLastPage >= rec->roBasePage) {
+                const size_t roFirst = (chFirstPage > rec->roBasePage)
+                    ? static_cast<size_t>((chFirstPage - rec->roBasePage) >> kLargePageShift)
+                    : 0u;
+                const size_t roLast = (std::min)(
+                    static_cast<size_t>((chLastPage - rec->roBasePage) >> kLargePageShift),
+                    rec->roBlocks.size() - 1u);
+                for (size_t b = roFirst; b <= roLast; ++b) {
+                    if (rec->roBlocks[b].armed == 1u) {
+                        rec->roBlocks[b].armed = 0u;
+                    }
+                }
+            }
+        }
+        if (!blockWasClean.empty()) {
+            for (size_t b = firstBlk; b <= lastBlk; ++b) {
+                if (blockWasClean[b - firstBlk] != 0u &&
+                    b < rec->blockSyncedEpoch.size() &&
+                    rec->blockSyncedEpoch[b] < postEpoch) {
+                    rec->blockSyncedEpoch[b] = postEpoch;
+                }
+            }
+        }
+    }
 }
 
 void EnsureDirectStorageWriteNotifyHooked() noexcept

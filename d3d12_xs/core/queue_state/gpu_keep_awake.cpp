@@ -21,12 +21,17 @@ using Microsoft::WRL::ComPtr;
 
 constexpr uint32_t kMinSubmitsPer3dFrame = 8u;
 constexpr uint32_t kQuietFramesToDeactivate3d = 3u;
-constexpr uint64_t kQuietIdleTimeoutMs = 3000ull;
-constexpr uint32_t kKeepAwakeGroupsX = 8u;
-constexpr uint32_t kDefaultAluIterations = 48000u;
+// Bridge multi-second CPU recording/prologue bursts during 3D frames without dropping to P8,
+// while still auto-quieting on menus/idle via NotifyPresent (kQuietFramesToDeactivate3d).
+constexpr uint64_t kQuietIdleTimeoutMs = 15000ull;
+// Span full SM array briefly (~48 groups x 64 threads) with fence-paced 1 ms cadence
+// (strictly 1 ping in flight) so discrete GPUs hold P0 clocks (~2.55 GHz / 8 GHz mem)
+// across CPU stalls without saturating or contending with active 3D queues.
+constexpr uint32_t kKeepAwakeGroupsX = 48u;
+constexpr uint32_t kDefaultAluIterations = 65536u;
 constexpr uint32_t kMinAluIterations = 1024u;
 constexpr uint32_t kMaxAluIterations = 500000u;
-constexpr LONGLONG kPingPaceInterval100ns = -20000LL; // 2 ms high-resolution timer cadence
+constexpr LONGLONG kPingPaceInterval100ns = -10000LL; // 1 ms high-resolution timer cadence
 
 constexpr char kKeepAwakeHlsl[] = R"hlsl(
 cbuffer Params : register(b0)
