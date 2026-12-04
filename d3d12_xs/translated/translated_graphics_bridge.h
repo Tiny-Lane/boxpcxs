@@ -179,7 +179,215 @@ struct TranslatedDrawContext {
     // Permits Direct, Indexed, and ExecuteIndirect RECTLIST draws to execute
     // natively on GPU with D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST and unchanged counts.
     bool rectListExpandedByGs = false;
+
+    // Optional per-command-list native desktop state cache. When non-null,
+    // Prepare/Bind/BindIa filter redundant D3D12 state-setting calls and
+    // heap GetDesc() queries while preserving strict D3D12 dynamic-resource
+    // invalidation rules.
+    struct TranslatedGraphicsStateCache* stateCache = nullptr;
 };
+
+// Standard-layout, non-owning native graphics state cache embedded on
+// ScarlettCommandList to eliminate redundant per-draw D3D12 API calls.
+// Holds zero COM references; invalidated on Reset, ClearState, segment seal,
+// descriptor heap changes, internal blits, external passes, and intervening ops.
+struct TranslatedGraphicsStateCache {
+    struct StageConstCache {
+        bool valid = false;
+        UINT param = UINT_MAX;
+        UINT count = 0u;
+        std::array<uint32_t, translated_shader_cache::kMaxUserDataDwords> data{};
+    };
+
+    ID3D12GraphicsCommandList* cmdList = nullptr;
+    UINT64 recordingGeneration = 0ull;
+    UINT32 lastRecentOpTotal = 0u;
+    const void* boundTitlePso = nullptr;
+
+    bool heapsValid = false;
+    std::array<ID3D12DescriptorHeap*, 2u> boundHeaps{};
+    ID3D12DescriptorHeap* cachedViewHeap = nullptr;
+    UINT cachedViewHeapCount = 0u;
+    ID3D12DescriptorHeap* cachedSamplerHeap = nullptr;
+    UINT cachedSamplerHeapCount = 0u;
+
+    ID3D12Resource* cachedStrideBuffer = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS cachedStrideVa = 0ull;
+    UINT64 cachedStrideBytes = 0ull;
+
+    bool rootSigValid = false;
+    ID3D12RootSignature* boundRootSig = nullptr;
+
+    bool psoValid = false;
+    ID3D12PipelineState* boundPso = nullptr;
+
+    UINT64 rootParamValidMask = 0ull;
+    std::array<uint8_t, 64u> rootParamKinds{};
+    std::array<uint64_t, 64u> rootParamValues{};
+    std::array<StageConstCache, 2u> stageConsts{};
+
+    bool topologyValid = false;
+    D3D_PRIMITIVE_TOPOLOGY boundTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+
+    bool vbValid = false;
+    UINT vbFirstSlot = 0u;
+    UINT vbCount = 0u;
+    std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> boundVbs{};
+
+    bool ibValid = false;
+    D3D12_INDEX_BUFFER_VIEW boundIb{};
+
+    bool omValid = false;
+    UINT boundRtvCount = 0u;
+    std::array<D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> boundRtvHandles{};
+    std::array<const ID3D12Resource*, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> boundRtvResources{};
+    std::array<DXGI_FORMAT, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> boundRtvFormats{};
+    std::array<UINT, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> boundRtvMips{};
+    bool boundHasDsv = false;
+    D3D12_CPU_DESCRIPTOR_HANDLE boundDsvHandle{};
+    const ID3D12Resource* boundDsvResource = nullptr;
+    DXGI_FORMAT boundDsvFormat = DXGI_FORMAT_UNKNOWN;
+    UINT boundDsvMip = 0u;
+    D3D12_DSV_FLAGS boundDsvFlags = D3D12_DSV_FLAG_NONE;
+
+    bool viewportValid = false;
+    UINT boundViewportCount = 0u;
+    std::array<D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> boundViewports{};
+
+    bool scissorValid = false;
+    UINT boundScissorCount = 0u;
+    std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> boundScissors{};
+
+    bool stencilValid = false;
+    UINT boundStencilRef = 0u;
+
+    bool blendFactorValid = false;
+    std::array<FLOAT, 4u> boundBlendFactor{};
+
+    bool depthBoundsValid = false;
+    FLOAT boundDepthBoundsMin = 0.0f;
+    FLOAT boundDepthBoundsMax = 1.0f;
+
+    bool desktopListTypeValid = false;
+    D3D12_COMMAND_LIST_TYPE cachedDesktopListType = D3D12_COMMAND_LIST_TYPE_BUNDLE;
+
+    bool resolvedHeapsValid = false;
+    UINT resolvedHeapInputCount = 0u;
+    std::array<ID3D12DescriptorHeap*, 2u> resolvedHeapInputs{};
+    ID3D12DescriptorHeap* resolvedViewHeap = nullptr;
+    ID3D12DescriptorHeap* resolvedSamplerHeap = nullptr;
+    ID3D12DescriptorHeap* resolvedFallbackSamplerHeap = nullptr;
+
+    const void* cachedPreTablePlanKey = nullptr;
+    const void* cachedPreTablePlanPtr = nullptr;
+
+    bool overlayValid = false;
+    const void* overlayBindingPtr = nullptr;
+    const void* overlayBasePtr = nullptr;
+    D3D_PRIMITIVE_TOPOLOGY overlayTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    ID3D12PipelineState* overlayPso = nullptr;
+    ID3D12RootSignature* overlayRoot = nullptr;
+    const void* overlayPlan = nullptr;
+    bool overlayIsRectList = false;
+
+    bool formatValidated = false;
+    const void* formatValidatedPlan = nullptr;
+
+    UINT64 omTextureStateEpoch = UINT64_MAX;
+    const void* omBoundPlan = nullptr;
+    UINT64 omRtW = 0ull;
+    UINT omRtH = 0u;
+
+    bool bindingsRetained = false;
+    size_t retainedTransfersMin = 0u;
+    size_t retainedHeapsMin = 0u;
+    ID3D12Resource* retainedStrideBuffer = nullptr;
+    ID3D12DescriptorHeap* retainedViewHeap = nullptr;
+    ID3D12DescriptorHeap* retainedSamplerHeap = nullptr;
+    ID3D12DescriptorHeap* retainedFallbackSamplerHeap = nullptr;
+    const void* retainedPlan = nullptr;
+
+    uint32_t fastDirtyFlagsSet = 0u;
+
+    void InvalidateOmAndOverlay() noexcept
+    {
+        omValid = false;
+        omTextureStateEpoch = UINT64_MAX;
+        omBoundPlan = nullptr;
+        omRtW = 0ull;
+        omRtH = 0u;
+        overlayValid = false;
+        overlayBindingPtr = nullptr;
+        overlayBasePtr = nullptr;
+        overlayPso = nullptr;
+        overlayRoot = nullptr;
+        overlayPlan = nullptr;
+        formatValidated = false;
+        formatValidatedPlan = nullptr;
+        bindingsRetained = false;
+    }
+
+    void InvalidateRootArguments() noexcept
+    {
+        rootParamValidMask = 0ull;
+        stageConsts[0].valid = false;
+        stageConsts[1].valid = false;
+    }
+
+    void InvalidatePso() noexcept
+    {
+        psoValid = false;
+        boundPso = nullptr;
+        boundTitlePso = nullptr;
+    }
+
+    void InvalidateHeapsAndRoot() noexcept
+    {
+        heapsValid = false;
+        boundHeaps = {};
+        resolvedHeapsValid = false;
+        resolvedHeapInputCount = 0u;
+        resolvedHeapInputs = {};
+        resolvedViewHeap = nullptr;
+        resolvedSamplerHeap = nullptr;
+        resolvedFallbackSamplerHeap = nullptr;
+        rootSigValid = false;
+        boundRootSig = nullptr;
+        bindingsRetained = false;
+        InvalidateRootArguments();
+    }
+
+    void InvalidateAll() noexcept
+    {
+        cmdList = nullptr;
+        recordingGeneration = 0ull;
+        lastRecentOpTotal = 0u;
+        cachedViewHeap = nullptr;
+        cachedViewHeapCount = 0u;
+        cachedSamplerHeap = nullptr;
+        cachedSamplerHeapCount = 0u;
+        cachedStrideBuffer = nullptr;
+        cachedStrideVa = 0ull;
+        cachedStrideBytes = 0ull;
+        desktopListTypeValid = false;
+        cachedDesktopListType = D3D12_COMMAND_LIST_TYPE_BUNDLE;
+        cachedPreTablePlanKey = nullptr;
+        cachedPreTablePlanPtr = nullptr;
+        fastDirtyFlagsSet = 0u;
+        InvalidateHeapsAndRoot();
+        InvalidatePso();
+        InvalidateOmAndOverlay();
+        topologyValid = false;
+        vbValid = false;
+        ibValid = false;
+        viewportValid = false;
+        scissorValid = false;
+        stencilValid = false;
+        blendFactorValid = false;
+        depthBoundsValid = false;
+    }
+};
+static_assert(std::is_standard_layout_v<TranslatedGraphicsStateCache>);
 
 struct TranslatedDrawCounters {
     std::atomic<UINT64> execDrawIndexed{0};

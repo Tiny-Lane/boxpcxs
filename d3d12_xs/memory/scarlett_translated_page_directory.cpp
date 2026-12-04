@@ -93,13 +93,16 @@ void ScarlettTranslatedPageDirectory::Impl::WriteDirectoryEntryLocked(
         previous.byteOffsetInCopy == encoded.byteOffsetInCopy) {
         return;
     }
+    if (!directoryShadow.Write(pageIndex, encoded)) {
+        return;
+    }
     // Adding a previously unmapped page cannot invalidate a fully mapped,
-    // pinned recording window. Only replacement can do so.
-    if (wasMapped) {
+    // pinned recording window, except when that page was cached as a refused hole.
+    const bool clearedRefusedHole = (!wasMapped && refusedPages.erase(pageIndex) > 0u);
+    if (wasMapped || clearedRefusedHole) {
         ++recordingWindowRevision;
         recordingWindowRevisionAtomic.store(recordingWindowRevision, std::memory_order_release);
     }
-    directoryShadow[pageIndex] = encoded;
 
     if (!wasMapped && copyIndex1Based != 0u) {
         ++populatedPageCount;
@@ -122,7 +125,7 @@ void ScarlettTranslatedPageDirectory::Impl::ClearDirectoryEntryLocked(
     }
     ++recordingWindowRevision;
     recordingWindowRevisionAtomic.store(recordingWindowRevision, std::memory_order_release);
-    directoryShadow[pageIndex] = {};
+    (void)directoryShadow.Write(pageIndex, {});
     if (populatedPageCount > 0u) {
         --populatedPageCount;
         populatedPageCountAtomic.store(populatedPageCount, std::memory_order_release);
@@ -380,7 +383,7 @@ void ScarlettTranslatedPageDirectory::Impl::ForgetBvhBuildCompletionLocked(
 
 ScarlettTranslatedPageDirectory::BvhBuildCompletionTicket
 ScarlettTranslatedPageDirectory::Impl::GetSlotMemoryBvhBuildCompletionLocked(
-    const BvhBuildOutput& output, ID3D12DescriptorHeap* heap) noexcept
+    const BvhBuildOutput& output, ID3D12DescriptorHeap* heap, uint64_t mappedEndPage) noexcept
 try
 {
     const uint64_t page = output.titleAddress >> kPageShift;
@@ -423,10 +426,21 @@ try
         }
         auto completion = arenaBvhCompletions.try_emplace(page).first;
         auto ticket = GetBvhBuildCompletionLocked(completion->second);
-        if (ticket.keepAlive) {
-            // Protect the mapping without certifying initial CPU/GPU data.
-            heldIt->second.bvhOutputPinned = true;
-            heldIt->second.lastTouchedFrame = currentFrame;
+        if (ticket.keepAlive || completion->second.published) {
+            // Pin every Arena page covering the full mapped BVH output extent
+            // so eviction cannot punch holes into pages 1..N-1 of a live BVH.
+            const uint64_t headerEndPage =
+                ((output.titleAddress + uint64_t{output.headerBytes} - 1ull) >> kPageShift) + 1ull;
+            const uint64_t pinEndPage = (std::min)(
+                uint64_t{kClampSentinelPage},
+                (std::max)(headerEndPage, mappedEndPage));
+            for (uint64_t p = page; p < pinEndPage; ++p) {
+                const auto pIt = heldArenaPages.find(p);
+                if (pIt != heldArenaPages.end()) {
+                    pIt->second.bvhOutputPinned = true;
+                    pIt->second.lastTouchedFrame = currentFrame;
+                }
+            }
         } else if (!completion->second.marker) {
             arenaBvhCompletions.erase(completion);
         }
@@ -528,8 +542,33 @@ bool ScarlettTranslatedPageDirectory::Impl::OpenTitleBufferAtAddressLocked(uint6
     if (!RegisterTitleBufferCopyLocked(
             resolved.native.Get(), resolved.baseAddress, effectiveSpan, resolved.desc.Width,
             0ull, copyIndex, bindingIndex, isFresh)) return false;
+    // Open the resolved binding for writes before populating so even unaligned
+    // head/tail buffers mark their full 64 KiB interior pages writable instead
+    // of leaving bit-31 read-only entries that silently drop GPU stores.
+    OpenTitleBindingForWritesLocked(copyIndex, bindingIndex);
     (void)PopulateTitleBufferPagesLocked(copyIndex, bindingIndex);
     return OpenMappedTitleBufferForWritesLocked(titleAddress, copyIndex);
+}
+
+void ScarlettTranslatedPageDirectory::Impl::OpenTitleBuffersInWrittenSpanLocked(
+    uint64_t firstPage, uint64_t endPage) noexcept
+{
+    if (!initialized || !directoryShadow) {
+        return;
+    }
+    const uint64_t clampedEnd = (std::min)(endPage, uint64_t{kClampSentinelPage});
+    for (uint64_t page = (std::max)(firstPage, minTitlePage); page < clampedEnd; ++page) {
+        const auto& entry = directoryShadow[page];
+        if (!translated_shader_cache::IsPageDirectoryEntryReadOnly(entry.copyIndexAndFlags)) {
+            continue;
+        }
+        const uint32_t copyIdx =
+            translated_shader_cache::DecodePageDirectoryCopyIndex(entry.copyIndexAndFlags);
+        if (copyIdx != 0u && copyIdx <= copies.size() &&
+            copies[copyIdx - 1u].kind == CopyKind::TitleBuffer) {
+            (void)OpenMappedTitleBufferForWritesLocked(page << kPageShift, copyIdx);
+        }
+    }
 }
 
 bool ScarlettTranslatedPageDirectory::Impl::IsNativeTitlePageLocked(uint64_t page) const noexcept
@@ -687,6 +726,58 @@ RoGuardArmResult ScarlettTranslatedPageDirectory::Impl::TryArmReadOnlyGuardUnloc
         out.pfnSlot = streamingPage.pfnSlot;
     } else {
         out.nonStreaming = true;
+        const uint64_t xmemCandidate = aliasValid ? alias : pageStart;
+        const auto preState = readOnlyPageGuard.QueryPageState(xmemCandidate);
+        if (preState.faulted && preState.faultCooldownActive) {
+            out.faultCooldown = true;
+            return out;
+        }
+        if (preState.backedOff && !preState.backoffCooldownElapsed) {
+            out.attempted = true;
+            out.backedOff = true;
+            return out;
+        }
+        if (!preState.armed && remainingRoArmBudget && *remainingRoArmBudget == 0u) {
+            return out;
+        }
+        ScarlettReadOnlyPageGuard::XmemMappedPageGuardProof armedProof{};
+        ScarlettReadOnlyPageGuard::XmemArmStatus xmemStatus =
+            ScarlettReadOnlyPageGuard::XmemArmStatus::Failed;
+        const uint64_t armStart = QpcNow();
+        const bool xmemArmed = readOnlyPageGuard.TryArmXmemMappedPage(
+            xmemCandidate, armedProof, out.epoch, &xmemStatus);
+        const uint64_t xmemArmUs = QpcDeltaUs(armStart, QpcNow());
+        if (xmemArmed) {
+            if (!preState.armed && remainingRoArmBudget && *remainingRoArmBudget > 0u) {
+                --(*remainingRoArmBudget);
+            }
+            out.attempted = true;
+            out.armed = true;
+            out.armUs = xmemArmUs;
+            out.isXmemMapped = true;
+            out.primaryPage = armedProof.primaryPage;
+            out.peerPage = armedProof.peerPage;
+            out.aliasCount = armedProof.writableAliasCount;
+            out.aliasSetHash = armedProof.aliasSetHash;
+            out.pfnSlot = armedProof.pfnSlot;
+            out.physicalId = armedProof.physicalId;
+            out.sectionMapEpoch = armedProof.sectionMapEpoch;
+            out.mappingGen = armedProof.observedGlobalMapGen;
+            return out;
+        }
+        if (xmemStatus == ScarlettReadOnlyPageGuard::XmemArmStatus::CooldownOrBackedOff) {
+            out.armUs = xmemArmUs;
+            out.faultCooldown = true;
+            return out;
+        }
+        if (xmemStatus != ScarlettReadOnlyPageGuard::XmemArmStatus::NotXmemMapped) {
+            if (!preState.armed && remainingRoArmBudget && *remainingRoArmBudget > 0u) {
+                --(*remainingRoArmBudget);
+            }
+            out.attempted = true;
+            out.armUs = xmemArmUs;
+            return out;
+        }
         out.primaryPage = pageStart;
         out.peerPage = (aliasValid && alias != pageStart) ? alias : 0ull;
         out.pfnSlot = ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
@@ -694,6 +785,11 @@ RoGuardArmResult ScarlettTranslatedPageDirectory::Impl::TryArmReadOnlyGuardUnloc
 
     const uint32_t maskedPfn = out.pfnSlot & ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
     const auto guardState = readOnlyPageGuard.QueryPageState(out.primaryPage);
+    if (guardState.faulted && guardState.pfnSlot == maskedPfn &&
+        guardState.faultCooldownActive) {
+        out.faultCooldown = true;
+        return out;
+    }
     if (guardState.backedOff && guardState.pfnSlot == maskedPfn &&
         !guardState.backoffCooldownElapsed) {
         out.attempted = true;
@@ -729,33 +825,25 @@ ScarlettTranslatedPageDirectory::~ScarlettTranslatedPageDirectory() noexcept
     Shutdown();
 }
 
-HRESULT ScarlettTranslatedPageDirectory::Initialize(
-    ID3D12Device* device,
-    std::shared_ptr<ScarlettResourceAddressRegistry> resourceRegistry,
-    std::shared_ptr<ScarlettAddressRangeTable> addressRanges,
-    ScarlettWriteWatchJournal* writeWatchJournal,
-    const Config& config) noexcept
+HRESULT ScarlettTranslatedPageDirectory::Impl::MaterializeLocked() noexcept
 try
 {
-    if (!impl_) {
-        impl_.reset(new (std::nothrow) Impl());
-        if (!impl_) {
-            return E_OUTOFMEMORY;
-        }
-    }
-    Impl& m = *impl_;
-    std::lock_guard<std::mutex> lock(m.mutex);
-    if (m.initialized) {
+    if (initialized) {
         return S_OK;
     }
-    if (!device) {
-        return E_INVALIDARG;
+    if (shuttingDown || !device) {
+        return E_NOT_VALID_STATE;
     }
-    if (config.arenaBytes == 0ull || (config.arenaBytes % kPageBytes) != 0ull ||
-        config.arenaBytes > (256ull * 1024ull * 1024ull) ||
-        config.maxCopies == 0u || config.maxCopies > kMaxCopies) {
-        return E_INVALIDARG;
+    if (materializeFailed) {
+        return materializeError;
     }
+    auto recordFailure = [&](HRESULT failHr) noexcept -> HRESULT {
+        const HRESULT outHr = FAILED(failHr) ? failHr : E_FAIL;
+        materializeFailed = true;
+        materializeError = outHr;
+        configuredLazy = false;
+        return outHr;
+    };
 
     D3D12_HEAP_PROPERTIES defaultHeap{};
     defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -777,7 +865,7 @@ try
         D3D12_RESOURCE_STATE_COMMON, nullptr,
         IID_PPV_ARGS(dirGpu.GetAddressOf()));
     if (FAILED(hr) || !dirGpu) {
-        return FAILED(hr) ? hr : E_FAIL;
+        return recordFailure(hr);
     }
     (void)dirGpu->SetName(L"ScarlettSlotMemory_PageDirectoryGpu");
 
@@ -786,12 +874,6 @@ try
     uploadHeap.CreationNodeMask = 1u;
     uploadHeap.VisibleNodeMask = 1u;
     const D3D12_RANGE noRead{0u, 0u};
-
-    std::unique_ptr<translated_shader_cache::PageDirectoryEntry[]> shadow(
-        new (std::nothrow) translated_shader_cache::PageDirectoryEntry[kDirectoryPages]{});
-    if (!shadow) {
-        return E_OUTOFMEMORY;
-    }
 
     D3D12_RESOURCE_DESC faultDesc{};
     faultDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -836,7 +918,7 @@ try
             D3D12_RESOURCE_STATE_COMMON, nullptr,
             IID_PPV_ARGS(faultBuf.GetAddressOf()));
         if (FAILED(hr) || !faultBuf) {
-            return FAILED(hr) ? hr : E_FAIL;
+            return recordFailure(hr);
         }
 
         D3D12_HEAP_PROPERTIES readbackHeap{};
@@ -851,7 +933,7 @@ try
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
             IID_PPV_ARGS(faultReadback.GetAddressOf()));
         if (FAILED(hr) || !faultReadback) {
-            return FAILED(hr) ? hr : E_FAIL;
+            return recordFailure(hr);
         }
         void* mappedRb = nullptr;
         if (SUCCEEDED(faultReadback->Map(0u, nullptr, &mappedRb)) && mappedRb) {
@@ -874,10 +956,87 @@ try
 
     auto nativeEpoch = Microsoft::WRL::Make<page_dir_detail::NativeCopySubmissionEpoch>(
         std::make_shared<const uint8_t>(uint8_t{0}));
-    if (!nativeEpoch) return E_OUTOFMEMORY;
-    m.pendingNativeDescriptorSlots.reserve(config.maxCopies);
-    m.nativeSubmissionEpoch = std::move(nativeEpoch);
+    if (!nativeEpoch) {
+        return recordFailure(E_OUTOFMEMORY);
+    }
+    pendingNativeDescriptorSlots.reserve(config.maxCopies);
+    nativeSubmissionEpoch = std::move(nativeEpoch);
 
+    submissionSyncFailed.store(false, std::memory_order_release);
+    directoryGpuBuffer = std::move(dirGpu);
+    accountedDirectoryL1Bytes = 0ull;
+    if (auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
+        budget->RecordInternalL1Alloc(kDirectoryBytes);
+        accountedDirectoryL1Bytes = kDirectoryBytes;
+    }
+    directoryShadow.Activate();
+    directoryGpuVa = directoryGpuBuffer->GetGPUVirtualAddress();
+    directoryGpuVaAtomic.store(directoryGpuVa, std::memory_order_release);
+    directoryGpuResourceAtomic.store(directoryGpuBuffer.Get(), std::memory_order_release);
+
+    faultBuffer = std::move(faultBuf);
+    faultReadbackBuffer = std::move(faultReadback);
+    faultZeroUploadBuffer = std::move(faultZeroUpload);
+    mappedFaultBuffer = mappedFault;
+    mappedFaultBufferAtomic.store(mappedFault, std::memory_order_release);
+    faultBufferCpuMapped = faultCpuMapped;
+    faultGpuVa = faultBuffer->GetGPUVirtualAddress();
+    faultGpuVaAtomic.store(faultGpuVa, std::memory_order_release);
+    faultResourceAtomic.store(faultBuffer.Get(), std::memory_order_release);
+    nextEvictionDrainMs = 0ull;
+
+    dirtyDirectoryChunks.fill(0ull);
+    ++recordingWindowRevision;
+    recordingWindowRevisionAtomic.store(recordingWindowRevision, std::memory_order_release);
+    gpuDirectorySynced = false;
+    hasDirtyGpuWorkAtomic.store(false, std::memory_order_release);
+    populatedPageCountAtomic.store(0u, std::memory_order_release);
+    copyCountAtomic.store(0u, std::memory_order_release);
+    currentFrameAtomic.store(UINT64_MAX, std::memory_order_release);
+    ClearFastHeapCacheLocked();
+    configuredLazy = false;
+    initialized = true;
+    return S_OK;
+}
+catch (const std::bad_alloc&) {
+    materializeFailed = true;
+    materializeError = E_OUTOFMEMORY;
+    configuredLazy = false;
+    return E_OUTOFMEMORY;
+}
+catch (...) {
+    materializeFailed = true;
+    materializeError = E_FAIL;
+    configuredLazy = false;
+    return E_FAIL;
+}
+
+HRESULT ScarlettTranslatedPageDirectory::ConfigureLazy(
+    ID3D12Device* device,
+    std::shared_ptr<ScarlettResourceAddressRegistry> resourceRegistry,
+    std::shared_ptr<ScarlettAddressRangeTable> addressRanges,
+    ScarlettWriteWatchJournal* writeWatchJournal,
+    const Config& config) noexcept
+{
+    if (!impl_) {
+        impl_.reset(new (std::nothrow) Impl());
+        if (!impl_) {
+            return E_OUTOFMEMORY;
+        }
+    }
+    Impl& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    if (m.initialized || m.configuredLazy) {
+        return S_OK;
+    }
+    if (!device) {
+        return E_INVALIDARG;
+    }
+    if (config.arenaBytes == 0ull || (config.arenaBytes % kPageBytes) != 0ull ||
+        config.arenaBytes > (256ull * 1024ull * 1024ull) ||
+        config.maxCopies == 0u || config.maxCopies > kMaxCopies) {
+        return E_INVALIDARG;
+    }
     m.shuttingDown = false;
     m.inFlightUnlockedOps = 0u;
     m.pendingArenaAllocations = 0u;
@@ -889,47 +1048,52 @@ try
         : (config.useSharedWriteWatchJournal ? &ScarlettWriteWatchJournal::SharedInstance() : nullptr);
     m.config = config;
     m.minTitlePage = (std::max)(uint64_t{1ull}, config.minTitleAddress >> kPageShift);
-
-    m.submissionSyncFailed.store(false, std::memory_order_release);
-    m.directoryGpuBuffer = std::move(dirGpu);
-    m.accountedDirectoryL1Bytes = 0ull;
-    if (auto budget = ScarlettVramBudget::GetPrimaryInstance()) {
-        budget->RecordInternalL1Alloc(kDirectoryBytes);
-        m.accountedDirectoryL1Bytes = kDirectoryBytes;
-    }
-    m.directoryShadow = std::move(shadow);
-    m.directoryGpuVa = m.directoryGpuBuffer->GetGPUVirtualAddress();
-    m.directoryGpuVaAtomic.store(m.directoryGpuVa, std::memory_order_release);
-    m.directoryGpuResourceAtomic.store(m.directoryGpuBuffer.Get(), std::memory_order_release);
-
-    m.faultBuffer = std::move(faultBuf);
-    m.faultReadbackBuffer = std::move(faultReadback);
-    m.faultZeroUploadBuffer = std::move(faultZeroUpload);
-    m.mappedFaultBuffer = mappedFault;
-    m.faultBufferCpuMapped = faultCpuMapped;
-    m.faultGpuVa = m.faultBuffer->GetGPUVirtualAddress();
-    m.faultGpuVaAtomic.store(m.faultGpuVa, std::memory_order_release);
-    m.faultResourceAtomic.store(m.faultBuffer.Get(), std::memory_order_release);
-    m.nextEvictionDrainMs = 0ull;
-
-    m.dirtyDirectoryChunks.fill(0ull);
-    ++m.recordingWindowRevision;
-    m.recordingWindowRevisionAtomic.store(m.recordingWindowRevision, std::memory_order_release);
-    m.gpuDirectorySynced = false;
-    m.hasDirtyGpuWorkAtomic.store(false, std::memory_order_release);
-    m.gpuDirectorySyncedAtomic.store(false, std::memory_order_release);
-    m.populatedPageCountAtomic.store(0u, std::memory_order_release);
-    m.copyCountAtomic.store(0u, std::memory_order_release);
-    m.currentFrameAtomic.store(UINT64_MAX, std::memory_order_release);
-    m.ClearFastHeapCacheLocked();
-    m.initialized = true;
+    m.materializeFailed = false;
+    m.materializeError = S_OK;
+    m.configuredLazy = true;
     return S_OK;
 }
-catch (const std::bad_alloc&) {
-    return E_OUTOFMEMORY;
-}
-catch (...) {
-    return E_FAIL;
+
+HRESULT ScarlettTranslatedPageDirectory::Initialize(
+    ID3D12Device* device,
+    std::shared_ptr<ScarlettResourceAddressRegistry> resourceRegistry,
+    std::shared_ptr<ScarlettAddressRangeTable> addressRanges,
+    ScarlettWriteWatchJournal* writeWatchJournal,
+    const Config& config) noexcept
+{
+    if (!impl_) {
+        impl_.reset(new (std::nothrow) Impl());
+        if (!impl_) {
+            return E_OUTOFMEMORY;
+        }
+    }
+    Impl& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    if (m.initialized) {
+        return S_OK;
+    }
+    if (!device) {
+        return E_INVALIDARG;
+    }
+    if (config.arenaBytes == 0ull || (config.arenaBytes % kPageBytes) != 0ull ||
+        config.arenaBytes > (256ull * 1024ull * 1024ull) ||
+        config.maxCopies == 0u || config.maxCopies > kMaxCopies) {
+        return E_INVALIDARG;
+    }
+    m.shuttingDown = false;
+    m.inFlightUnlockedOps = 0u;
+    m.pendingArenaAllocations = 0u;
+    m.device = device;
+    m.resourceRegistry = std::move(resourceRegistry);
+    m.addressRanges = std::move(addressRanges);
+    m.writeWatchJournal = writeWatchJournal
+        ? writeWatchJournal
+        : (config.useSharedWriteWatchJournal ? &ScarlettWriteWatchJournal::SharedInstance() : nullptr);
+    m.config = config;
+    m.minTitlePage = (std::max)(uint64_t{1ull}, config.minTitleAddress >> kPageShift);
+    m.materializeFailed = false;
+    m.materializeError = S_OK;
+    return m.MaterializeLocked();
 }
 
 void ScarlettTranslatedPageDirectory::Shutdown() noexcept
@@ -944,6 +1108,9 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.arenaGrowthCv.notify_all();
     m.shutdownCv.wait(lock, [&]() noexcept { return m.inFlightUnlockedOps == 0u; });
     m.initialized = false;
+    m.configuredLazy = false;
+    m.materializeFailed = false;
+    m.materializeError = S_OK;
 
     m.heaps.clear();
     m.ClearFastHeapCacheLocked();
@@ -972,6 +1139,7 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.nativeSubmissionEpoch.Reset();
     m.pendingNativeDescriptorSlots.clear();
     m.refusedPages.clear();
+    m.refusedPagesMapGen = 0ull;
 
     const auto budget = ScarlettVramBudget::GetPrimaryInstance();
     for (Impl::Arena& arena : m.arenas) {
@@ -984,6 +1152,7 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     }
     m.arenas.clear();
 
+    m.mappedFaultBufferAtomic.store(nullptr, std::memory_order_release);
     if (m.faultBufferCpuMapped && m.faultBuffer && m.mappedFaultBuffer) {
         m.faultBuffer->Unmap(0u, nullptr);
     } else if (!m.faultBufferCpuMapped && m.faultReadbackBuffer && m.mappedFaultBuffer) {
@@ -1005,7 +1174,7 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
         m.accountedDirectoryL1Bytes = 0ull;
     }
     m.directoryGpuBuffer.Reset();
-    m.directoryShadow.reset();
+    m.directoryShadow.Reset();
     m.directoryGpuVa = 0ull;
     m.directoryGpuVaAtomic.store(0ull, std::memory_order_release);
     m.directoryGpuResourceAtomic.store(nullptr, std::memory_order_release);
@@ -1015,13 +1184,14 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.populatedPageCountAtomic.store(0u, std::memory_order_release);
     m.copyCountAtomic.store(0u, std::memory_order_release);
     m.hasDirtyGpuWorkAtomic.store(false, std::memory_order_release);
-    m.gpuDirectorySyncedAtomic.store(false, std::memory_order_release);
     m.activeCopyCount = 0u;
     m.titleBufferCopyCount = 0u;
     ++m.recordingWindowRevision;
     m.recordingWindowRevisionAtomic.store(m.recordingWindowRevision, std::memory_order_release);
     m.gpuDirectorySynced = false;
     m.faultPagesMappedTotal = 0u;
+    m.frameFaultPagesServiced = 0u;
+    m.frameFaultPagesServicedAtomic.store(0u, std::memory_order_release);
     m.faultBacklog.Clear();
     m.currentFrame = UINT64_MAX;
     m.currentFrameAtomic.store(UINT64_MAX, std::memory_order_release);
@@ -1059,7 +1229,10 @@ bool ScarlettTranslatedPageDirectory::CanEnableSlotMemoryPsoCreation() const noe
         return false;
     }
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    return impl_->initialized && impl_->directoryGpuVa != 0ull && impl_->faultGpuVa != 0ull;
+    if (impl_->initialized) {
+        return impl_->directoryGpuVa != 0ull && impl_->faultGpuVa != 0ull;
+    }
+    return impl_->configuredLazy && !impl_->materializeFailed && impl_->device != nullptr;
 }
 
 bool ScarlettTranslatedPageDirectory::IsHeapRegisteredFast(
@@ -1115,6 +1288,11 @@ try
     }
     Impl& m = *impl_;
     std::unique_lock<std::mutex> lock(m.mutex);
+    if (!m.initialized && m.configuredLazy) {
+        if (FAILED(m.MaterializeLocked())) {
+            return {};
+        }
+    }
     const uint64_t page = titleAddress >> kPageShift;
     if (!m.initialized || page < m.minTitlePage || page >= kClampSentinelPage) {
         return {};
@@ -1162,6 +1340,12 @@ try
     }
     Impl& m = *impl_;
     std::lock_guard<std::mutex> lock(m.mutex);
+    if (!m.initialized && m.configuredLazy) {
+        const HRESULT matHr = m.MaterializeLocked();
+        if (FAILED(matHr)) {
+            return matHr;
+        }
+    }
     if (!m.initialized || !m.device) {
         return E_NOT_VALID_STATE;
     }

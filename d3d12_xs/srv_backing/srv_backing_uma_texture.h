@@ -11,7 +11,7 @@ namespace pc_compat {
 
 namespace srv_backing {
 
-inline constexpr UINT64 kPlacedUmaPoolHeapBytes = 32ull * 1024ull * 1024ull;
+inline constexpr UINT64 kPlacedUmaPoolHeapBytes = 16ull * 1024ull * 1024ull;
 inline constexpr UINT64 kPlacedUmaPoolAlignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
 inline constexpr UINT64 kMaxPlacedUmaTextureBytes = 4ull * 1024ull * 1024ull;
 
@@ -42,14 +42,190 @@ struct UmaTextureLookupKeyHash {
 inline std::atomic<UINT64> g_umaSidecarAttachFailures{0ull};
 inline std::atomic<UINT64> g_umaInlineMipUpgradesOk{0ull};
 
+// Shared 64-way SRWLOCK-sharded open-addressed flat hash table with
+// tombstone-free backward-shift deletion (used by UmaTextureShardedReadCache
+// and UmaTextureMetaByNativeCache to avoid duplicating table mechanics).
+template <typename Key, typename Value, typename KeyHash, size_t kShardCount = 64u>
+class ShardedOpenAddressedTable final {
+public:
+    static_assert((kShardCount & (kShardCount - 1u)) == 0u);
+
+    bool Lookup(const Key& key, Value& out) noexcept
+    {
+        const size_t h = NonZeroHash(key);
+        auto& shard = shards_[h & (kShardCount - 1u)];
+        SharedSrwLockGuard guard(shard.lock);
+        if (shard.count == 0u || shard.slots.empty()) {
+            return false;
+        }
+        const size_t mask = shard.slots.size() - 1u;
+        size_t idx = (h >> 6u) & mask;
+        for (;;) {
+            const auto& slot = shard.slots[idx];
+            if (slot.hash == 0u) {
+                return false;
+            }
+            if (slot.hash == h && slot.key == key) {
+                out = slot.value;
+                return true;
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+
+    void Insert(const Key& key, const Value& value) noexcept
+    {
+        const size_t h = NonZeroHash(key);
+        auto& shard = shards_[h & (kShardCount - 1u)];
+        ExclusiveSrwLockGuard guard(shard.lock);
+        try {
+            if (shard.slots.empty()) {
+                shard.slots.resize(16u);
+            } else if ((shard.count + 1u) * 10u >= shard.slots.size() * 6u) {
+                RehashShardLocked(shard, shard.slots.size() * 2u);
+            }
+            const size_t mask = shard.slots.size() - 1u;
+            size_t idx = (h >> 6u) & mask;
+            for (;;) {
+                auto& slot = shard.slots[idx];
+                if (slot.hash == 0u) {
+                    slot.hash = h;
+                    slot.key = key;
+                    slot.value = value;
+                    ++shard.count;
+                    return;
+                }
+                if (slot.hash == h && slot.key == key) {
+                    slot.value = value;
+                    return;
+                }
+                idx = (idx + 1u) & mask;
+            }
+        } catch (...) {
+            g_umaSidecarAttachFailures.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+
+    template <typename ValuePred>
+    void EraseIf(const Key& key, ValuePred&& pred) noexcept
+    {
+        const size_t h = NonZeroHash(key);
+        auto& shard = shards_[h & (kShardCount - 1u)];
+        ExclusiveSrwLockGuard guard(shard.lock);
+        if (shard.count == 0u || shard.slots.empty()) {
+            return;
+        }
+        const size_t mask = shard.slots.size() - 1u;
+        size_t idx = (h >> 6u) & mask;
+        for (;;) {
+            const auto& slot = shard.slots[idx];
+            if (slot.hash == 0u) {
+                return;
+            }
+            if (slot.hash == h && slot.key == key) {
+                if (pred(slot.value)) {
+                    BackwardShiftEraseLocked(shard, idx, mask);
+                }
+                return;
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+
+    template <typename KeyPred>
+    size_t EraseWhere(KeyPred&& pred) noexcept
+    {
+        size_t erased = 0u;
+        for (auto& shard : shards_) {
+            ExclusiveSrwLockGuard guard(shard.lock);
+            if (shard.count == 0u || shard.slots.empty()) {
+                continue;
+            }
+            const size_t mask = shard.slots.size() - 1u;
+            for (size_t i = 0u; i < shard.slots.size();) {
+                const auto& slot = shard.slots[i];
+                if (slot.hash != 0u && pred(slot.key)) {
+                    BackwardShiftEraseLocked(shard, i, mask);
+                    ++erased;
+                    continue;
+                }
+                ++i;
+            }
+        }
+        return erased;
+    }
+
+private:
+    struct Slot {
+        size_t hash = 0u;
+        Key key{};
+        Value value{};
+    };
+
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324) // Intentional cache-line alignment for SRWLOCK shards
+#endif
+    struct alignas(64) Shard {
+        SRWLOCK lock = SRWLOCK_INIT;
+        size_t count = 0u;
+        std::vector<Slot> slots;
+    };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+    static size_t NonZeroHash(const Key& key) noexcept
+    {
+        const size_t h = KeyHash{}(key);
+        return h ? h : 1u;
+    }
+
+    static void BackwardShiftEraseLocked(Shard& shard, size_t hole, size_t mask) noexcept
+    {
+        size_t cur = (hole + 1u) & mask;
+        while (shard.slots[cur].hash != 0u) {
+            const size_t home = (shard.slots[cur].hash >> 6u) & mask;
+            const bool curWraps = (cur < home);
+            const bool moveCur = curWraps
+                ? (hole >= home || hole < cur)
+                : (hole >= home && hole < cur);
+            if (moveCur) {
+                shard.slots[hole] = shard.slots[cur];
+                hole = cur;
+            }
+            cur = (cur + 1u) & mask;
+        }
+        shard.slots[hole] = Slot{};
+        --shard.count;
+    }
+
+    static void RehashShardLocked(Shard& shard, size_t newCap)
+    {
+        std::vector<Slot> next(newCap);
+        const size_t mask = newCap - 1u;
+        for (const auto& s : shard.slots) {
+            if (s.hash == 0u) {
+                continue;
+            }
+            size_t idx = (s.hash >> 6u) & mask;
+            while (next[idx].hash != 0u) {
+                idx = (idx + 1u) & mask;
+            }
+            next[idx] = s;
+        }
+        shard.slots.swap(next);
+    }
+
+    std::array<Shard, kShardCount> shards_;
+};
+
 // 64-way SRWLOCK-sharded flat open-addressed read cache mirroring umaTextures_ without
-// holding strong COM references. Computes key hash once and probes a contiguous slot array
-// with zero linked-list indirection. Evictions erase under shard exclusive lock before
+// holding strong COM references. Evictions erase under shard exclusive lock before
 // dropping the resource; Clear()/destructor clean up via UmaTextureSidecarHook.
 class UmaTextureShardedReadCache final {
 public:
     static constexpr size_t kShardCount = 64u;
-    static_assert((kShardCount & (kShardCount - 1u)) == 0u);
 
     static UmaTextureShardedReadCache& Instance() noexcept;
 
@@ -61,29 +237,7 @@ public:
 
 private:
     UmaTextureShardedReadCache() noexcept = default;
-
-    struct Slot {
-        size_t hash = 0u;
-        ID3D12Resource* resource = nullptr;
-        UmaTextureLookupKey key{};
-    };
-
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable: 4324) // Intentional cache-line alignment for SRWLOCK shards
-#endif
-    struct alignas(64) Shard {
-        SRWLOCK lock = SRWLOCK_INIT;
-        size_t count = 0u;
-        std::vector<Slot> slots;
-    };
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
-
-    static void RehashShardLocked(Shard& shard, size_t newCap);
-
-    std::array<Shard, kShardCount> shards_;
+    ShardedOpenAddressedTable<UmaTextureLookupKey, ID3D12Resource*, UmaTextureLookupKeyHash, kShardCount> table_;
 };
 
 // 64-way SRWLOCK-sharded flat open-addressed read cache mirroring umaTexturesByNative_
@@ -91,7 +245,6 @@ private:
 class UmaTextureMetaByNativeCache final {
 public:
     static constexpr size_t kShardCount = 64u;
-    static_assert((kShardCount & (kShardCount - 1u)) == 0u);
 
     static UmaTextureMetaByNativeCache& Instance() noexcept;
 
@@ -102,33 +255,17 @@ public:
     void EraseIfMatch(UINT64 ownerEpoch, const ID3D12Resource* native) noexcept;
 
 private:
-    UmaTextureMetaByNativeCache() noexcept = default;
-
-    static size_t HashKey(UINT64 ownerEpoch, const ID3D12Resource* native) noexcept;
-
-    struct Slot {
-        size_t hash = 0u;
+    struct Key {
         UINT64 ownerEpoch = 0ull;
         const ID3D12Resource* native = nullptr;
-        ScarlettSrvBackingResolver::UmaTextureMeta meta{};
+        bool operator==(const Key& o) const noexcept = default;
+    };
+    struct KeyHash {
+        size_t operator()(const Key& k) const noexcept;
     };
 
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable: 4324) // Intentional cache-line alignment for SRWLOCK shards
-#endif
-    struct alignas(64) Shard {
-        SRWLOCK lock = SRWLOCK_INIT;
-        size_t count = 0u;
-        std::vector<Slot> slots;
-    };
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
-
-    static void RehashShardLocked(Shard& shard, size_t newCap);
-
-    std::array<Shard, kShardCount> shards_;
+    UmaTextureMetaByNativeCache() noexcept = default;
+    ShardedOpenAddressedTable<Key, ScarlettSrvBackingResolver::UmaTextureMeta, KeyHash, kShardCount> table_;
 };
 
 // 64-way SRWLOCK-sharded content-coherency tracker for materialized UMA textures.
@@ -189,25 +326,11 @@ public:
                                bool uploaded,
                                UINT minUploadedMip) noexcept
     {
-        if (!res) {
-            return;
-        }
+        if (!res) return;
         auto& shard = shards_[ShardIndex(res)];
         ExclusiveSrwLockGuard guard(shard.lock);
-        const auto it = shard.entries.find(res);
-        if (it == shard.entries.end()) {
-            return;
-        }
-        auto& entry = it->second;
-        entry.hasDigest = hasDigest;
-        entry.digestLo = digestLo;
-        entry.digestHi = digestHi;
-        entry.digestBytes = digestBytes;
-        if (uploaded) {
-            entry.uploaded = true;
-            if (minUploadedMip < entry.minUploadedMip) {
-                entry.minUploadedMip = minUploadedMip;
-            }
+        if (const auto it = shard.entries.find(res); it != shard.entries.end()) {
+            ApplyDigestLocked(it->second, digestBytes, hasDigest, digestLo, digestHi, uploaded, minUploadedMip);
         }
     }
 
@@ -225,28 +348,16 @@ public:
                               UINT minUploadedMip,
                               bool fromRegistry) noexcept
     {
-        if (!res) {
-            return;
-        }
+        if (!res) return;
         if (fromRegistry &&
             ScarlettResourceAddressRegistry::GetNativeUnregisterHook() != &EraseFromRegistryHook) {
             ScarlettResourceAddressRegistry::SetNativeUnregisterHook(&EraseFromRegistryHook);
         }
         auto& shard = shards_[ShardIndex(res)];
         ExclusiveSrwLockGuard guard(shard.lock);
-        const auto it = shard.entries.find(res);
-        if (it != shard.entries.end()) {
+        if (const auto it = shard.entries.find(res); it != shard.entries.end()) {
             auto& entry = it->second;
-            entry.hasDigest = hasDigest;
-            entry.digestLo = digestLo;
-            entry.digestHi = digestHi;
-            entry.digestBytes = digestBytes;
-            if (uploaded) {
-                entry.uploaded = true;
-                if (minUploadedMip < entry.minUploadedMip) {
-                    entry.minUploadedMip = minUploadedMip;
-                }
-            }
+            ApplyDigestLocked(entry, digestBytes, hasDigest, digestLo, digestHi, uploaded, minUploadedMip);
             if (entry.fromRegistry) {
                 entry.titleAddr = titleAddr;
                 entry.totalBytes = (fullBytes != 0ull) ? fullBytes : digestBytes;
@@ -276,6 +387,21 @@ public:
 
 private:
     UmaTextureCoherencyCache() noexcept = default;
+
+    static void ApplyDigestLocked(UmaTextureCoherencyEntry& entry,
+                                  UINT64 digestBytes, bool hasDigest,
+                                  uint64_t digestLo, uint64_t digestHi,
+                                  bool uploaded, UINT minUploadedMip) noexcept
+    {
+        entry.hasDigest = hasDigest;
+        entry.digestLo = digestLo;
+        entry.digestHi = digestHi;
+        entry.digestBytes = digestBytes;
+        if (uploaded) {
+            entry.uploaded = true;
+            if (minUploadedMip < entry.minUploadedMip) entry.minUploadedMip = minUploadedMip;
+        }
+    }
 
     static void EraseFromRegistryHook(ID3D12Resource* res) noexcept
     {
@@ -366,23 +492,51 @@ private:
 namespace pc_compat {
 namespace srv_backing {
 
+// CRTP IUnknown base for SetPrivateDataInterface sidecars/leases (zero extra vtable slots).
+template <typename Derived>
+class PrivateDataIUnknownBase : public IUnknown {
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) noexcept override
+    {
+        if (!ppvObject) return E_POINTER;
+        if (IsEqualIID(riid, IID_IUnknown)) {
+            *ppvObject = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppvObject = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override
+    {
+        return refs_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() noexcept override
+    {
+        const ULONG remaining = refs_.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
+        if (remaining == 0u) delete static_cast<Derived*>(this);
+        return remaining;
+    }
+
+private:
+    std::atomic<ULONG> refs_{1u};
+};
+
 // Attached via SetPrivateDataInterface to every cached UMA texture so Clear() or
 // resolver destruction automatically removes its non-owning entry from UmaTextureShardedReadCache.
-class UmaTextureSidecarHook final : public IUnknown {
+class UmaTextureSidecarHook final : public PrivateDataIUnknownBase<UmaTextureSidecarHook> {
 public:
     UmaTextureSidecarHook(const UmaTextureLookupKey& key, UINT64 ownerEpoch, ID3D12Resource* res) noexcept;
 
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) noexcept override;
-    ULONG STDMETHODCALLTYPE AddRef() noexcept override;
-    ULONG STDMETHODCALLTYPE Release() noexcept override;
-
 private:
+    friend class PrivateDataIUnknownBase<UmaTextureSidecarHook>;
     ~UmaTextureSidecarHook() noexcept;
 
     UmaTextureLookupKey key_{};
     UINT64 ownerEpoch_ = 0ull;
     ID3D12Resource* resourcePtr_ = nullptr;
-    std::atomic<ULONG> refs_{1u};
 };
 
 // Per-key single-flight coordinator eliminating concurrent duplicate D3D12 resource
@@ -470,27 +624,24 @@ struct PlacedPoolHeap {
     bool TryAllocate(UINT64 alignedSize, UINT64& outOffset, bool& outIsRecycled) noexcept;
     bool AllocateLocked(UINT64 alignedSize, UINT64& outOffset, bool& outIsRecycled) noexcept;
     void Free(UINT64 offset, UINT64 alignedSize) noexcept;
+    ~PlacedPoolHeap() noexcept;
 };
 
 // Attached via SetPrivateDataInterface to every placed UMA texture so the backing
 // ID3D12Heap stays alive for the exact lifetime of the placed ID3D12Resource (including
 // retired-ring and in-flight command-list keepAlive references) and returns its slot
 // only after the last COM reference drops to zero (zero aliasing hazard).
-class PlacedHeapLeaseObject final : public IUnknown {
+class PlacedHeapLeaseObject final : public PrivateDataIUnknownBase<PlacedHeapLeaseObject> {
 public:
     PlacedHeapLeaseObject(std::shared_ptr<PlacedPoolHeap> poolHeap, UINT64 offset, UINT64 size) noexcept;
 
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) noexcept override;
-    ULONG STDMETHODCALLTYPE AddRef() noexcept override;
-    ULONG STDMETHODCALLTYPE Release() noexcept override;
-
 private:
+    friend class PrivateDataIUnknownBase<PlacedHeapLeaseObject>;
     ~PlacedHeapLeaseObject() noexcept;
 
     std::shared_ptr<PlacedPoolHeap> poolHeap_;
     UINT64 offset_ = 0ull;
     UINT64 size_ = 0ull;
-    std::atomic<ULONG> refs_{1u};
 };
 
 class PlacedUmaTextureHeapPool final {
@@ -523,6 +674,7 @@ public:
         bool* outNeedsZeroClear = nullptr) noexcept;
 
     void PruneExpired(ID3D12Device* device) noexcept;
+    void ReleaseForDevice(ID3D12Device* device) noexcept;
     UINT64 LiveHeapCapacityBytes() noexcept;
 
 private:
@@ -649,6 +801,61 @@ struct CpuUmaPurgePostWork {
     ID3D12Device* pruneDevice = nullptr;
 };
 
+template <typename Fn>
+class OwnerCallbackRegistry final {
+public:
+    struct Entry {
+        void* owner = nullptr;
+        Fn fn = nullptr;
+    };
+
+    void Register(void* owner, Fn fn) noexcept
+    {
+        if (!owner || !fn) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& entry : entries_) {
+            if (entry.owner == owner) return;
+        }
+        try {
+            entries_.push_back(Entry{owner, fn});
+        } catch (...) {
+        }
+    }
+
+    void Unregister(void* owner) noexcept
+    {
+        if (!owner) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (size_t i = 0u; i < entries_.size(); ++i) {
+            if (entries_[i].owner == owner) {
+                entries_[i] = entries_.back();
+                entries_.pop_back();
+                return;
+            }
+        }
+    }
+
+    Fn Find(void* owner) noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& entry : entries_) {
+            if (entry.owner == owner) return entry.fn;
+        }
+        return nullptr;
+    }
+
+    template <typename Visitor>
+    void ForEachLocked(Visitor&& visitor) noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& entry : entries_) visitor(entry);
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<Entry> entries_;
+};
+
 class CpuUmaPurgeRegistry final {
 public:
     using PurgeLockedFn = size_t (*)(
@@ -656,19 +863,13 @@ public:
 
     static CpuUmaPurgeRegistry& Instance() noexcept;
 
-    void Register(void* owner, PurgeLockedFn fn) noexcept;
-    void Unregister(void* owner) noexcept;
+    void Register(void* owner, PurgeLockedFn fn) noexcept { registry_.Register(owner, fn); }
+    void Unregister(void* owner) noexcept { registry_.Unregister(owner); }
     size_t PurgeAtVa(UINT64 titleAddr) noexcept;
 
 private:
-    struct Entry {
-        void* owner = nullptr;
-        PurgeLockedFn fn = nullptr;
-    };
-
     CpuUmaPurgeRegistry() noexcept = default;
-    std::mutex mutex_;
-    std::vector<Entry> entries_;
+    OwnerCallbackRegistry<PurgeLockedFn> registry_;
 };
 
 size_t PurgeCpuUmaTextureAtVa(UINT64 titleAddr) noexcept;
@@ -690,8 +891,8 @@ public:
 
     static StreamingRecheckResolverRegistry& Instance() noexcept;
 
-    void Register(void* owner, RecheckFn fn) noexcept;
-    void Unregister(void* owner) noexcept;
+    void Register(void* owner, RecheckFn fn) noexcept { registry_.Register(owner, fn); }
+    void Unregister(void* owner) noexcept { registry_.Unregister(owner); }
     void RunForOwner(
         void* owner,
         UINT64 curFrameIndex,
@@ -701,13 +902,8 @@ public:
         StreamingRecheckTelemetry& outTelemetry) noexcept;
 
 private:
-    struct Entry {
-        void* owner = nullptr;
-        RecheckFn fn = nullptr;
-    };
     StreamingRecheckResolverRegistry() noexcept = default;
-    std::mutex mutex_;
-    std::vector<Entry> entries_;
+    OwnerCallbackRegistry<RecheckFn> registry_;
 };
 
 struct PreparedDeferredUmaRequest {

@@ -1,7 +1,41 @@
 // Out-of-line mirror stores, native-view index, pending-raw history, and GPU resolution helpers.
 #include "../scarlett_descriptor_bridge.h"
+#include "../scarlett_resource_registry.h"
 
 namespace pc_compat {
+
+namespace {
+
+UINT64 BufferViewFirstElementBytes(DXGI_FORMAT format, UINT structuredStride, bool isRaw) noexcept
+{
+    if (structuredStride != 0u) {
+        return static_cast<UINT64>(structuredStride);
+    }
+    if (isRaw || format == DXGI_FORMAT_R32_TYPELESS) {
+        return 4ull;
+    }
+    const UINT typed = srv_backing::TypedBufferElementBytes(format);
+    return typed != 0u ? static_cast<UINT64>(typed) : 4ull;
+}
+
+struct VisibleViewHeapEntry {
+    const ScarlettDescriptorBridge* bridge = nullptr;
+    const ScarlettDescriptorBridge::Heap* heap = nullptr;
+};
+
+struct VisibleViewHeapRegistry {
+    std::mutex mutex;
+    std::unordered_map<ID3D12DescriptorHeap*, VisibleViewHeapEntry> entries;
+};
+
+VisibleViewHeapRegistry& GetVisibleViewHeapRegistry() noexcept
+{
+    // Immortal singleton: never destroyed during DLL_PROCESS_DETACH, holds zero COM refs.
+    static VisibleViewHeapRegistry* const s_registry = new VisibleViewHeapRegistry();
+    return *s_registry;
+}
+
+} // namespace
 
 // --- SamplerMirrorStore and direct mirrored sampler sync ---
 
@@ -504,6 +538,27 @@ bool ScarlettDescriptorBridge::CpuMirrorRecordStore::IsRecordLive(
     return rec && rec->generation == expectedGen;
 }
 
+bool ScarlettDescriptorBridge::CpuMirrorRecordStore::IsRecordLiveWithKind(
+    uint32_t recordId, uint32_t expectedGen, uint8_t expectedKind) const noexcept
+{
+    if (recordId == 0u || expectedGen == 0u) {
+        return false;
+    }
+    const uint32_t raw = recordId - 1u;
+    const uint32_t shardIdx = raw & (kShardCount - 1u);
+    const uint32_t localSlot = raw >> 6u;
+    if (localSlot >= kShardCapacity) {
+        return false;
+    }
+    const Shard& shard = shards_[shardIdx];
+    std::shared_lock lock(shard.lock);
+    if (localSlot >= shard.slots.size()) {
+        return false;
+    }
+    const auto& rec = shard.slots[localSlot].record;
+    return rec && rec->generation == expectedGen && rec->kind == expectedKind;
+}
+
 size_t ScarlettDescriptorBridge::CpuMirrorRecordStore::SlotCapacity() const noexcept
 {
     size_t capacity = 0u;
@@ -644,7 +699,10 @@ bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ForgetResource(
 ScarlettDescriptorBridge::PendingRawHistoryStore::~PendingRawHistoryStore() noexcept
 {
     for (auto& shard : dedupShards_) {
-        delete[] shard.table.exchange(nullptr, std::memory_order_relaxed);
+        delete[] shard.table;
+        shard.table = nullptr;
+        shard.slotMask = 0u;
+        shard.entryCount = 0u;
     }
     for (auto& chunk : chunks_) {
         delete[] chunk.exchange(nullptr, std::memory_order_relaxed);
@@ -666,41 +724,49 @@ uint32_t ScarlettDescriptorBridge::PendingRawHistoryStore::InternContent(bool is
         : HashPendingRawBytes(isUav, resBytes, resLen, viewBytes, viewLen);
     const uint64_t tag = (h != 0ull) ? h : 1ull;
     DedupShard& shard = dedupShards_[static_cast<size_t>(h) & (kShardCount - 1u)];
-    const size_t bucket = static_cast<size_t>(h >> 6u) & kShardSlotMask;
 
-    // Lock-free fast path: probe flat open-addressed shard table.
+    // Shared-lock fast path: probe geometrically sized open-addressed shard table.
     // MatchesContentId validates the packed generation under the entry stripe lock.
-    if (const DedupEntry* tbl = shard.table.load(std::memory_order_acquire)) {
-        for (size_t p = 0u; p < kMaxProbe; ++p) {
-            const DedupEntry& entry = tbl[(bucket + p) & kShardSlotMask];
-            const uint64_t entryTag = entry.tag.load(std::memory_order_acquire);
-            if (entryTag == 0ull) {
-                break;
-            }
-            if (entryTag == tag) {
-                const uint32_t id = entry.contentId.load(std::memory_order_acquire);
-                if (id != 0u &&
-                    MatchesContentId(id, uavFlag, resBytes, resLen, viewBytes, viewLen)) {
-                    if (!isUav) descriptor_bridge_detail::CountRawDescriptorWork(
-                        descriptor_bridge_detail::RawDescriptorWork::SrvHistoryReuse);
-                    return id;
+    {
+        std::shared_lock rlock(shard.lock);
+        if (const DedupEntry* tbl = shard.table) {
+            const size_t mask = static_cast<size_t>(shard.slotMask);
+            const size_t bucket = static_cast<size_t>(h >> 6u) & mask;
+            for (size_t p = 0u; p < kMaxProbe; ++p) {
+                const DedupEntry& entry = tbl[(bucket + p) & mask];
+                const uint64_t entryTag = entry.tag.load(std::memory_order_relaxed);
+                if (entryTag == 0ull) {
+                    break;
+                }
+                if (entryTag == tag) {
+                    const uint32_t id = entry.contentId.load(std::memory_order_relaxed);
+                    if (id != 0u &&
+                        MatchesContentId(id, uavFlag, resBytes, resLen, viewBytes, viewLen)) {
+                        if (!isUav) descriptor_bridge_detail::CountRawDescriptorWork(
+                            descriptor_bridge_detail::RawDescriptorWork::SrvHistoryReuse);
+                        return id;
+                    }
                 }
             }
         }
     }
 
     std::unique_lock wlock(shard.lock);
-    DedupEntry* tbl = shard.table.load(std::memory_order_relaxed);
+    DedupEntry* tbl = shard.table;
     if (!tbl) {
-        tbl = new (std::nothrow) DedupEntry[kShardSlots]{};
+        tbl = new (std::nothrow) DedupEntry[kInitialShardSlots]{};
         if (!tbl) {
             return 0u;
         }
-        shard.table.store(tbl, std::memory_order_release);
+        shard.table = tbl;
+        shard.slotMask = static_cast<uint32_t>(kInitialShardSlots - 1u);
+        shard.entryCount = 0u;
     }
+    size_t tableMask = static_cast<size_t>(shard.slotMask);
+    size_t bucket = static_cast<size_t>(h >> 6u) & tableMask;
     size_t emptyProbe = kMaxProbe;
     for (size_t p = 0u; p < kMaxProbe; ++p) {
-        const DedupEntry& entry = tbl[(bucket + p) & kShardSlotMask];
+        const DedupEntry& entry = tbl[(bucket + p) & tableMask];
         const uint64_t entryTag = entry.tag.load(std::memory_order_relaxed);
         if (entryTag == 0ull) {
             emptyProbe = p;
@@ -795,12 +861,66 @@ uint32_t ScarlettDescriptorBridge::PendingRawHistoryStore::InternContent(bool is
         }
     }
 
-    const size_t insertOffset = (emptyProbe < kMaxProbe)
+    const size_t curCap = tableMask + 1u;
+    if (curCap < kShardSlots &&
+        (emptyProbe == kMaxProbe ||
+         (static_cast<size_t>(shard.entryCount) + 1u) * 4u > curCap * 3u)) {
+        const size_t nextCap = (std::min)(kShardSlots, curCap * 2u);
+        const size_t nextMask = nextCap - 1u;
+        if (DedupEntry* newTbl = new (std::nothrow) DedupEntry[nextCap]{}) {
+            uint32_t newCount = 0u;
+            for (size_t i = 0u; i < curCap; ++i) {
+                const uint64_t et = tbl[i].tag.load(std::memory_order_relaxed);
+                if (et == 0ull) {
+                    continue;
+                }
+                const uint32_t eid = tbl[i].contentId.load(std::memory_order_relaxed);
+                const size_t nb = static_cast<size_t>(et >> 6u) & nextMask;
+                size_t dstOffset = kMaxProbe;
+                for (size_t p = 0u; p < kMaxProbe; ++p) {
+                    if (newTbl[(nb + p) & nextMask].tag.load(std::memory_order_relaxed) == 0ull) {
+                        dstOffset = p;
+                        break;
+                    }
+                }
+                const bool slotWasEmpty = (dstOffset < kMaxProbe);
+                if (!slotWasEmpty) {
+                    dstOffset = static_cast<size_t>(shard.evictCursor++) & (kMaxProbe - 1u);
+                }
+                DedupEntry& dstEntry = newTbl[(nb + dstOffset) & nextMask];
+                dstEntry.contentId.store(eid, std::memory_order_relaxed);
+                dstEntry.tag.store(et, std::memory_order_relaxed);
+                if (slotWasEmpty) {
+                    ++newCount;
+                }
+            }
+            delete[] tbl;
+            tbl = newTbl;
+            shard.table = newTbl;
+            shard.slotMask = static_cast<uint32_t>(nextMask);
+            shard.entryCount = newCount;
+            tableMask = nextMask;
+            bucket = static_cast<size_t>(h >> 6u) & tableMask;
+            emptyProbe = kMaxProbe;
+            for (size_t p = 0u; p < kMaxProbe; ++p) {
+                if (tbl[(bucket + p) & tableMask].tag.load(std::memory_order_relaxed) == 0ull) {
+                    emptyProbe = p;
+                    break;
+                }
+            }
+        }
+    }
+
+    const bool insertingIntoEmpty = (emptyProbe < kMaxProbe);
+    const size_t insertOffset = insertingIntoEmpty
         ? emptyProbe
         : (static_cast<size_t>(shard.evictCursor++) & (kMaxProbe - 1u));
-    DedupEntry& target = tbl[(bucket + insertOffset) & kShardSlotMask];
+    DedupEntry& target = tbl[(bucket + insertOffset) & tableMask];
     target.contentId.store(newId, std::memory_order_release);
     target.tag.store(tag, std::memory_order_release);
+    if (insertingIntoEmpty) {
+        ++shard.entryCount;
+    }
     if (!isUav) descriptor_bridge_detail::CountRawDescriptorWork(
         descriptor_bridge_detail::RawDescriptorWork::SrvHistoryNew);
     return newId;
@@ -1177,14 +1297,26 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
                 }
                 heap.slotQuickKeys_[index].store(0u, std::memory_order_release);
                 heap.SetDirty(index, false);
+                if (uint64_t* const mappedVa = heap.liveViewAddressMapped_.load(std::memory_order_acquire);
+                    mappedVa != nullptr && isDirectSlot && index < Heap::kLiveViewAddressEntries) {
+                    mappedVa[index] = 0ull;
+                }
                 throw;
             }
         }
     }
+    const NativeView* committedView = nullptr;
     if (newView) {
         entry->second = std::move(newView);
+        committedView = entry->second.get();
     } else {
         stripe.views.erase(entry);
+    }
+    if (uint64_t* const mappedVa = heap.liveViewAddressMapped_.load(std::memory_order_acquire);
+        mappedVa != nullptr && isDirectSlot && index < Heap::kLiveViewAddressEntries) {
+        mappedVa[index] = committedView
+            ? ComputeNativeViewTitleVa(*committedView, resourceRegistry_.load(std::memory_order_acquire))
+            : 0ull;
     }
     if (oldIsDirectCbv != newIsDirectCbv) {
         if (newIsDirectCbv) stripe.cbvSnapshotCount.fetch_add(1u, std::memory_order_release);
@@ -1287,9 +1419,10 @@ auto ScarlettDescriptorBridge::ResetNativeViewLocked(Heap& heap, UINT index) con
                 UnindexNativeViewLocked(&heap, index, *removed);
             }
         }
-        const auto pinIt = stripe.directCbvPins.find(index);
-        if (pinIt != stripe.directCbvPins.end() && pinIt->second.expired()) {
-            stripe.directCbvPins.erase(pinIt);
+        if (uint64_t* const mappedVa = heap.liveViewAddressMapped_.load(std::memory_order_acquire);
+            mappedVa != nullptr && index < heap.DirectVisibleCount() &&
+            index < Heap::kLiveViewAddressEntries) {
+            mappedVa[index] = 0ull;
         }
     }
     return removed;
@@ -1675,7 +1808,13 @@ bool ScarlettDescriptorBridge::IsCpuMirrorTokenLive(const CpuMirrorToken& tok) c
     if (UnpackKind(tok.kindAndGen) == kCpuMirrorKindCbv) {
         return UnpackGen(tok.kindAndGen) == CbvTokenCheck(tok);
     }
-    return LookupCpuMirrorViewRecord(tok) != nullptr;
+    if (IsPendingRawToken(tok)) {
+        return false;
+    }
+    const auto* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
+    return store != nullptr &&
+        store->IsRecordLiveWithKind(
+            tok.view.recordId, UnpackGen(tok.kindAndGen), UnpackKind(tok.kindAndGen));
 }
 
 uint64_t ScarlettDescriptorBridge::HashPendingRawBytes(bool isUav, const void* resBytes, uint8_t resLen,
@@ -2278,13 +2417,21 @@ try
         std::array<uint32_t, kDedupSize> generations{};
         uint32_t generation = 0;
     };
-    static thread_local DedupCache dedup;
-    if (++dedup.generation == 0u) {
-        dedup.generations.fill(0u);
-        ++dedup.generation;
+    static thread_local std::unique_ptr<DedupCache> dedupPtr;
+    if (!dedupPtr) {
+        dedupPtr.reset(new (std::nothrow) DedupCache{});
+    }
+    DedupCache* const dedup = dedupPtr.get();
+    if (dedup && ++dedup->generation == 0u) {
+        dedup->generations.fill(0u);
+        ++dedup->generation;
     }
     const auto appendUnique = [&](UINT slot, const ComPtr<ID3D12Resource>& resource,
                                   const D3D12_SHADER_RESOURCE_VIEW_DESC& srv) {
+        if (!dedup) {
+            outEntries.push_back(DirectBufferSrvEntry{slot, resource, srv});
+            return;
+        }
         uint64_t h = reinterpret_cast<uintptr_t>(resource.Get());
         h ^= srv.Buffer.FirstElement * 0x9E3779B97F4A7C15ull;
         h ^= (uint64_t{srv.Buffer.NumElements} << 32u) | srv.Buffer.StructureByteStride;
@@ -2295,14 +2442,14 @@ try
         const size_t home = static_cast<size_t>(h) & (kDedupSize - 1u);
         for (size_t probe = 0u; probe < 4u; ++probe) {
             const size_t bucket = (home + probe) & (kDedupSize - 1u);
-            if (dedup.generations[bucket] != dedup.generation) {
+            if (dedup->generations[bucket] != dedup->generation) {
                 const size_t index = outEntries.size();
                 outEntries.push_back(DirectBufferSrvEntry{slot, resource, srv});
-                dedup.indices[bucket] = index;
-                dedup.generations[bucket] = dedup.generation;
+                dedup->indices[bucket] = index;
+                dedup->generations[bucket] = dedup->generation;
                 return;
             }
-            const auto& prev = outEntries[dedup.indices[bucket]];
+            const auto& prev = outEntries[dedup->indices[bucket]];
             if (prev.resource.Get() == resource.Get() && prev.srv.Format == srv.Format &&
                 prev.srv.Buffer.FirstElement == srv.Buffer.FirstElement &&
                 prev.srv.Buffer.NumElements == srv.Buffer.NumElements &&
@@ -2476,11 +2623,15 @@ try
         return 0u;
     }
     const auto& epochs = boundHeap->visibleWorkEpochs_;
-    const uint64_t startEpoch = epochs->directVisiblePendingRawEpoch_.load(std::memory_order_acquire);
+    uint64_t startEpoch = epochs->directVisiblePendingRawEpoch_.load(std::memory_order_acquire);
     UINT total = 0u;
     if (boundHeap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull) {
-        total += MaterializePendingRawRangeLocked(
-            *boundHeap, 0u, boundHeap->DirectVisibleCount(), false, 0LL, 0u);
+        std::lock_guard<std::mutex> matLock(boundHeap->materializeDirtyMutex_);
+        startEpoch = epochs->directVisiblePendingRawEpoch_.load(std::memory_order_acquire);
+        if (boundHeap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull) {
+            total += MaterializePendingRawRangeLocked(
+                *boundHeap, 0u, boundHeap->DirectVisibleCount(), false, 0LL, 0u);
+        }
     }
     if (boundHeap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) == 0ull &&
         epochs->directVisiblePendingRawEpoch_.load(std::memory_order_acquire) == startEpoch &&
@@ -2550,6 +2701,163 @@ ID3D12Resource* ScarlettDescriptorBridge::AcquireLiveStrideBufferForNativeHeap(I
         }
     }
     return nullptr;
+}
+
+uint64_t ScarlettDescriptorBridge::ComputeResourceViewTitleVa(
+    ID3D12Resource* res,
+    bool unordered,
+    const D3D12_SHADER_RESOURCE_VIEW_DESC* srv,
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* uav,
+    const ScarlettResourceAddressRegistry* resourceRegistry) noexcept
+{
+    if (!unordered && srv &&
+        srv->ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
+        return srv->RaytracingAccelerationStructure.Location;
+    }
+    if (!res) {
+        return 0ull;
+    }
+    UINT64 byteOff = 0ull;
+    if (unordered) {
+        if (uav && uav->ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+            const bool isRaw = (uav->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
+            const UINT64 elemBytes = BufferViewFirstElementBytes(
+                uav->Format, uav->Buffer.StructureByteStride, isRaw);
+            byteOff = uav->Buffer.FirstElement * elemBytes;
+        } else if (!uav || uav->ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN) {
+            if (res->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+                return 0ull;
+            }
+        } else {
+            return 0ull;
+        }
+    } else {
+        if (srv && srv->ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+            const bool isRaw = (srv->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
+            const UINT64 elemBytes = BufferViewFirstElementBytes(
+                srv->Format, srv->Buffer.StructureByteStride, isRaw);
+            byteOff = srv->Buffer.FirstElement * elemBytes;
+        } else if (!srv || srv->ViewDimension == D3D12_SRV_DIMENSION_UNKNOWN) {
+            if (res->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+                return 0ull;
+            }
+        } else {
+            return 0ull;
+        }
+    }
+    UINT64 baseAddr = 0ull;
+    if (resourceRegistry) {
+        ScarlettResourceAddressRegistry::SpanMetadata meta{};
+        if (resourceRegistry->TryPeekByNativeMetadata(res, meta) && meta.baseAddress != 0ull) {
+            baseAddr = meta.baseAddress;
+        }
+    }
+    if (baseAddr == 0ull) {
+        baseAddr = res->GetGPUVirtualAddress();
+    }
+    if (baseAddr == 0ull || byteOff > UINT64_MAX - baseAddr) {
+        return 0ull;
+    }
+    return baseAddr + byteOff;
+}
+
+uint64_t ScarlettDescriptorBridge::ComputeNativeViewTitleVa(
+    const NativeView& view,
+    const ScarlettResourceAddressRegistry* resourceRegistry) noexcept
+{
+    if (view.cbvSnapshot) {
+        return 0ull;
+    }
+    return ComputeResourceViewTitleVa(
+        view.resource.Get(), view.unordered,
+        view.unordered ? nullptr : &view.srv,
+        view.unordered ? &view.uav : nullptr,
+        resourceRegistry);
+}
+
+void ScarlettDescriptorBridge::RegisterVisibleViewHeap(
+    ID3D12DescriptorHeap* nativeVisibleHeap,
+    const ScarlettDescriptorBridge* bridge,
+    const Heap* heap) noexcept
+{
+    if (!nativeVisibleHeap || !bridge || !heap) {
+        return;
+    }
+    auto& reg = GetVisibleViewHeapRegistry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    try {
+        reg.entries[nativeVisibleHeap] = VisibleViewHeapEntry{bridge, heap};
+    } catch (...) {
+    }
+}
+
+void ScarlettDescriptorBridge::UnregisterVisibleViewHeap(
+    ID3D12DescriptorHeap* nativeVisibleHeap) noexcept
+{
+    if (!nativeVisibleHeap) {
+        return;
+    }
+    auto& reg = GetVisibleViewHeapRegistry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    reg.entries.erase(nativeVisibleHeap);
+}
+
+void ScarlettDescriptorBridge::UnregisterVisibleViewHeapsForBridge(
+    const ScarlettDescriptorBridge* bridge) noexcept
+{
+    if (!bridge) {
+        return;
+    }
+    auto& reg = GetVisibleViewHeapRegistry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    for (auto it = reg.entries.begin(); it != reg.entries.end();) {
+        if (it->second.bridge == bridge) {
+            it = reg.entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+ID3D12Resource* ScarlettDescriptorBridge::AcquireLiveViewAddressBufferForNativeHeap(
+    ID3D12DescriptorHeap* nativeVisibleHeap,
+    const ScarlettResourceAddressRegistry* resourceRegistry) const noexcept
+{
+    if (!nativeVisibleHeap || !device_) {
+        return nullptr;
+    }
+    const ScarlettResourceAddressRegistry* effectiveRegistry = resourceRegistry;
+    if (effectiveRegistry) {
+        resourceRegistry_.store(effectiveRegistry, std::memory_order_release);
+    } else {
+        effectiveRegistry = resourceRegistry_.load(std::memory_order_acquire);
+    }
+    std::shared_lock lock(mutex_);
+    for (const Heap* heap : heaps_) {
+        if (heap && heap->NativeVisibleHeap() == nativeVisibleHeap) {
+            return heap->AcquireLiveViewAddressBuffer(device_.Get(), effectiveRegistry);
+        }
+    }
+    return nullptr;
+}
+
+Microsoft::WRL::ComPtr<ID3D12Resource> ScarlettDescriptorBridge::AcquireLiveViewAddressBufferByNativeHeap(
+    ID3D12DescriptorHeap* nativeVisibleHeap) noexcept
+{
+    if (!nativeVisibleHeap) {
+        return nullptr;
+    }
+    auto& reg = GetVisibleViewHeapRegistry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    const auto it = reg.entries.find(nativeVisibleHeap);
+    if (it == reg.entries.end() || !it->second.bridge || !it->second.heap ||
+        !it->second.bridge->device_) {
+        return nullptr;
+    }
+    ID3D12Resource* const buf = it->second.heap->AcquireLiveViewAddressBuffer(
+        it->second.bridge->device_.Get(),
+        it->second.bridge->resourceRegistry_.load(std::memory_order_acquire));
+    return Microsoft::WRL::ComPtr<ID3D12Resource>(buf);
 }
 
 HRESULT ScarlettDescriptorBridge::AllocateReservedHeapRun(

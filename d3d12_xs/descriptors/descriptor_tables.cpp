@@ -35,6 +35,14 @@ ScarlettDescriptorBridge::LeaseDynamicViews(const Heap& heap, UINT count,
 
 ScarlettDescriptorBridge::DynamicTableLease::~DynamicTableLease()
 {
+    if (directCbvPinTable_) {
+        for (uint8_t i = 0u; i < inlineDirectCbvCount_; ++i) {
+            directCbvPinTable_->Unpin(inlineDirectCbvs_[i].slot);
+        }
+        for (const auto& item : overflowDirectCbvs_) {
+            directCbvPinTable_->Unpin(item.slot);
+        }
+    }
     if (!count_ || !pool_) {
         return;
     }
@@ -347,51 +355,216 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
 
     // A direct table needs no dynamic slots, but its host-restaged CBVs must
     // be pinned from recording through every submitted execution.
-    ComPtr<DynamicTableLease> directPins;
-    const auto returnDirectVisible = [&](UINT directSyncCount) noexcept -> HRESULT {
+    struct PendingDirectCbvPin {
+        UINT slot = 0u;
+        bool pinned = false;
+        CbvSnapshotPtr snapshot;
+    };
+    std::shared_ptr<DirectCbvPinTable> pendingPinTable;
+    std::array<PendingDirectCbvPin, 8u> inlineDirectCbvs{};
+    UINT inlineDirectCbvCount = 0u;
+    std::vector<PendingDirectCbvPin> overflowDirectCbvs;
+    const auto clearPendingDirectCbvs = [&]() noexcept {
+        for (UINT i = 0u; i < inlineDirectCbvCount; ++i) {
+            if (inlineDirectCbvs[i].pinned && pendingPinTable) {
+                pendingPinTable->Unpin(inlineDirectCbvs[i].slot);
+            }
+            inlineDirectCbvs[i].pinned = false;
+            inlineDirectCbvs[i].snapshot.reset();
+        }
+        for (auto& existing : overflowDirectCbvs) {
+            if (existing.pinned && pendingPinTable) {
+                pendingPinTable->Unpin(existing.slot);
+            }
+            existing.pinned = false;
+        }
+        inlineDirectCbvCount = 0u;
+        overflowDirectCbvs.clear();
+    };
+    struct PendingDirectCbvCleanupGuard {
+        decltype(clearPendingDirectCbvs)& cleanup;
+        ~PendingDirectCbvCleanupGuard() noexcept { cleanup(); }
+    } pendingDirectCbvCleanupGuard{clearPendingDirectCbvs};
+    const auto addPendingDirectCbv = [&](UINT slot,
+                                         const CbvSnapshotPtr& snap) noexcept -> bool {
+        for (UINT i = 0u; i < inlineDirectCbvCount; ++i) {
+            if (inlineDirectCbvs[i].slot == slot) {
+                inlineDirectCbvs[i].snapshot = snap;
+                return true;
+            }
+        }
+        for (auto& existing : overflowDirectCbvs) {
+            if (existing.slot == slot) {
+                existing.snapshot = snap;
+                return true;
+            }
+        }
+        if (!pendingPinTable) {
+            pendingPinTable = matchedHeap->directCbvPinTable_;
+        }
+        if (!pendingPinTable || !pendingPinTable->Pin(slot)) {
+            return false;
+        }
+        if (inlineDirectCbvCount < inlineDirectCbvs.size()) {
+            inlineDirectCbvs[inlineDirectCbvCount++] =
+                PendingDirectCbvPin{slot, true, snap};
+            return true;
+        }
+        try {
+            overflowDirectCbvs.push_back(PendingDirectCbvPin{slot, true, snap});
+            return true;
+        } catch (const std::bad_alloc&) {
+            pendingPinTable->Unpin(slot);
+            return false;
+        }
+    };
+    const auto hasAnyDirtyOrPendingInRange = [&](UINT startSlot, UINT spanLen) noexcept -> bool {
+        if (spanLen == 0u || startSlot >= matchedHeap->LogicalCount()) {
+            return false;
+        }
+        if (matchedHeap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+            matchedHeap->pendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull) {
+            return true;
+        }
+        if (matchedHeap->dirtySlots_.empty()) {
+            return false;
+        }
+        const UINT clamped = (std::min)(spanLen, matchedHeap->LogicalCount() - startSlot);
+        const UINT lastSlot = startSlot + clamped - 1u;
+        const UINT firstWord = startSlot >> 6u;
+        const UINT lastWord = lastSlot >> 6u;
+        for (UINT w = firstWord; w <= lastWord; ++w) {
+            uint64_t bits = matchedHeap->dirtySlots_[w].load(std::memory_order_acquire);
+            if (bits == 0ull) {
+                continue;
+            }
+            if (w == firstWord) {
+                bits &= (~0ull << (startSlot & 63u));
+            }
+            if (w == lastWord) {
+                const UINT endBit = lastSlot & 63u;
+                if (endBit < 63u) {
+                    bits &= ((uint64_t{1} << (endBit + 1u)) - 1ull);
+                }
+            }
+            if (bits != 0ull) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto returnDirectVisible = [&](UINT directSyncCount,
+                                         bool skipStripeCbvScan = false) noexcept -> HRESULT {
         if (!descriptor_bridge_detail::TableResultCovers(
                 clampedCount, directSyncCount, outResolvedCount ? requiredSpan : clampedCount)) {
             return recordResolveFailure("direct_partial_oom", E_OUTOFMEMORY);
         }
-        if (matchedHeap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && directSyncCount > 0u) {
+        if (matchedHeap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+            directSyncCount > 0u &&
+            hasAnyDirtyOrPendingInRange(index, directSyncCount)) {
             MaterializeRange(*matchedHeap, index, directSyncCount);
         }
         // Wide and non-mirrored direct tables can also reference staged CBVs.
         // Retain their snapshots even if no pre-restage step was required.
-        if (matchedHeap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-            try {
+        if (matchedHeap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && !skipStripeCbvScan) {
+            const auto pinStripeSlotLocked = [&](UINT slot,
+                                                 const std::shared_ptr<const NativeView>& view) noexcept -> HRESULT {
+                if (!view || !view->cbvSnapshot) {
+                    return S_OK;
+                }
+                if (!outLease) {
+                    return recordResolveFailure("direct_cbv_no_owner", E_INVALIDARG);
+                }
+                if (!addPendingDirectCbv(slot, view->cbvSnapshot)) {
+                    return recordResolveFailure("direct_cbv_pin_oom", E_OUTOFMEMORY);
+                }
+                return S_OK;
+            };
+            if (directSyncCount <= 64u) {
+                for (UINT rel = 0u; rel < directSyncCount; ++rel) {
+                    const UINT slot = index + rel;
+                    if (matchedHeap->slotQuickKeys_[slot].load(std::memory_order_acquire) == 0ull) {
+                        continue;
+                    }
+                    auto& stripe = matchedHeap->ViewStripe(slot);
+                    if (!stripe.cbvSnapshotCount.load(std::memory_order_acquire)) {
+                        continue;
+                    }
+                    std::lock_guard guard(stripe.mutex);
+                    const auto found = stripe.views.find(slot);
+                    if (found != stripe.views.end()) {
+                        const HRESULT pinHr = pinStripeSlotLocked(slot, found->second);
+                        if (FAILED(pinHr)) return pinHr;
+                    }
+                }
+            } else {
                 for (UINT k = 0; k < (std::min)(directSyncCount, kNativeViewStripeCount); ++k) {
                     auto& stripe = matchedHeap->ViewStripe(index + k);
                     if (!stripe.cbvSnapshotCount.load(std::memory_order_acquire)) continue;
                     std::lock_guard guard(stripe.mutex);
-                    for (const auto& [slot, view] : stripe.views) {
-                        if (slot < index || slot - index >= directSyncCount || !view || !view->cbvSnapshot) continue;
-                        if (!outLease) return recordResolveFailure("direct_cbv_no_owner", E_INVALIDARG);
-                        if (!directPins) {
-                            directPins.Attach(new (std::nothrow) DynamicTableLease());
-                            if (!directPins) return recordResolveFailure("direct_cbv_lease_oom", E_OUTOFMEMORY);
+                    if (directSyncCount < stripe.views.size()) {
+                        for (UINT s = index + k; s < index + directSyncCount; s += kNativeViewStripeCount) {
+                            if (matchedHeap->slotQuickKeys_[s].load(std::memory_order_acquire) == 0ull) {
+                                continue;
+                            }
+                            const auto found = stripe.views.find(s);
+                            if (found != stripe.views.end()) {
+                                const HRESULT pinHr = pinStripeSlotLocked(s, found->second);
+                                if (FAILED(pinHr)) return pinHr;
+                            }
                         }
-                        auto& weakPin = stripe.directCbvPins[slot];
-                        auto pin = weakPin.lock();
-                        if (!pin) {
-                            pin = std::make_shared<const uint8_t>(uint8_t{0});
-                            weakPin = pin;
+                    } else {
+                        for (const auto& [slot, view] : stripe.views) {
+                            if (slot < index || slot - index >= directSyncCount || !view || !view->cbvSnapshot) continue;
+                            const HRESULT pinHr = pinStripeSlotLocked(slot, view);
+                            if (FAILED(pinHr)) return pinHr;
                         }
-                        directPins->directCbvPins_.push_back(std::move(pin));
-                        directPins->cbvSnapshots_.push_back(view->cbvSnapshot);
                     }
+                }
+            }
+        }
+        const UINT totalCbvPins = inlineDirectCbvCount + static_cast<UINT>(overflowDirectCbvs.size());
+        if (totalCbvPins > 0u) {
+            if (!outLease) {
+                return recordResolveFailure("direct_cbv_no_owner", E_INVALIDARG);
+            }
+            const bool noUavShadows =
+                (matchedHeap->uavShadowCount_.load(std::memory_order_acquire) == 0u);
+            ComPtr<DynamicTableLease> directPins;
+            directPins.Attach(new (std::nothrow) DynamicTableLease());
+            if (!directPins) {
+                return recordResolveFailure("direct_cbv_lease_oom", E_OUTOFMEMORY);
+            }
+            try {
+                if (totalCbvPins > DynamicTableLease::kInlineDirectCbvCap) {
+                    directPins->overflowDirectCbvs_.reserve(
+                        totalCbvPins - DynamicTableLease::kInlineDirectCbvCap);
+                }
+                directPins->directCbvPinTable_ = pendingPinTable;
+                for (UINT i = 0u; i < totalCbvPins; ++i) {
+                    auto& item = (i < inlineDirectCbvCount)
+                        ? inlineDirectCbvs[i]
+                        : overflowDirectCbvs[i - inlineDirectCbvCount];
+                    if (directPins->inlineDirectCbvCount_ < DynamicTableLease::kInlineDirectCbvCap) {
+                        directPins->inlineDirectCbvs_[directPins->inlineDirectCbvCount_++] =
+                            DynamicTableLease::DirectCbvItem{item.slot, std::move(item.snapshot)};
+                    } else {
+                        directPins->overflowDirectCbvs_.push_back(
+                            DynamicTableLease::DirectCbvItem{item.slot, std::move(item.snapshot)});
+                    }
+                    item.pinned = false;
                 }
             } catch (const std::bad_alloc&) {
                 return recordResolveFailure("direct_cbv_pin_oom", E_OUTOFMEMORY);
             }
-        }
-        if (directPins) {
             directPins->visible_ = matchedHeap->visible_;
             directPins->base_ = index;
             directPins->count_ = directSyncCount;
-            // Callers use lease metadata rather than scanning a direct table.
-            CollectUavShadowsForGpuRange(
-                D3D12_GPU_DESCRIPTOR_HANDLE{titleHandle}, directSyncCount, directPins->uavShadows_);
+            if (!noUavShadows) {
+                // Callers use lease metadata rather than scanning a direct table.
+                CollectUavShadowsForGpuRange(
+                    D3D12_GPU_DESCRIPTOR_HANDLE{titleHandle}, directSyncCount, directPins->uavShadows_);
+            }
             *outLease = std::move(directPins);
         }
         publishTable(index, directSyncCount);
@@ -525,7 +698,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 : 0ull;
             const bool slotNative = inDirectRange &&
                 (matchedHeap->initialized_[slot].load(std::memory_order_acquire) == Heap::kSlotStateNative);
-            bool slotBound = inDirectRange ? matchedHeap->IsDirectCbvSlotBound(slot) : true;
             // Obtain the current upload address from the staging allocator.
             // Descriptor-side byte counts cannot prove that a ring slice is live.
             D3D12_CONSTANT_BUFFER_VIEW_DESC refreshed{};
@@ -543,11 +715,16 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     baseRelIdx + i, refreshed, true, fullCbvSig, baseSig, snapshot};
                 return false;
             }
-            bool directSafe = isDirectCbvUpdateSafe(prevSig, slotNative, slotBound, baseSig, fullCbvSig);
-            if (!directSafe && slotBound && directCbvHasDrainingGen_.load(std::memory_order_acquire)) {
-                RetireCompletedDirectCbvBoundsLocked(/*allowFlip=*/false);
-                slotBound = matchedHeap->IsDirectCbvSlotBound(slot);
+            const bool unchangedSlot = (prevSig == fullCbvSig && slotNative);
+            bool directSafe = unchangedSlot;
+            if (!directSafe) {
+                bool slotBound = matchedHeap->IsDirectCbvSlotBound(slot);
                 directSafe = isDirectCbvUpdateSafe(prevSig, slotNative, slotBound, baseSig, fullCbvSig);
+                if (!directSafe && slotBound && directCbvHasDrainingGen_.load(std::memory_order_acquire)) {
+                    RetireCompletedDirectCbvBoundsLocked(/*allowFlip=*/false);
+                    slotBound = matchedHeap->IsDirectCbvSlotBound(slot);
+                    directSafe = isDirectCbvUpdateSafe(prevSig, slotNative, slotBound, baseSig, fullCbvSig);
+                }
             }
             outBuf[ioCount++] = PreRestagedCbvSlot{
                 baseRelIdx + i, refreshed, true, fullCbvSig, baseSig, snapshot};
@@ -590,37 +767,16 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     : 0ull;
             const bool curNative =
                 matchedHeap->initialized_[slot].load(std::memory_order_acquire) == Heap::kSlotStateNative;
-            const bool curBound = matchedHeap->IsDirectCbvSlotBound(slot);
+            const bool unchangedNative = (curSig == sig && curNative);
             if (!outLease || !sigs || slot >= matchedHeap->lastSyncedTokenSigCount_ ||
-                !isDirectCbvUpdateSafe(curSig, curNative, curBound, baseSig, sig)) {
+                (!unchangedNative && !isDirectCbvUpdateSafe(
+                    curSig, curNative, matchedHeap->IsDirectCbvSlotBound(slot), baseSig, sig))) {
                 return DirectCbvSyncStatus::Conflict;
             }
-            try {
-                if (!directPins) {
-                    directPins.Attach(new (std::nothrow) DynamicTableLease());
-                    if (!directPins) return DirectCbvSyncStatus::Conflict;
-                }
-                auto& weakPin = stripe.directCbvPins[slot];
-                auto pin = weakPin.lock();
-                if (!pin) {
-                    pin = std::make_shared<const uint8_t>(uint8_t{0});
-                    weakPin = pin;
-                }
-                directPins->directCbvPins_.push_back(std::move(pin));
-                directPins->cbvSnapshots_.push_back(preCbv.snapshot);
-                if (stripe.directCbvPins.size() > 1024u) {
-                    for (auto it = stripe.directCbvPins.begin(); it != stripe.directCbvPins.end();) {
-                        if (it->second.expired()) {
-                            it = stripe.directCbvPins.erase(it);
-                        } else {
-                            ++it;
-                        }
-                    }
-                }
-            } catch (...) {
+            if (!addPendingDirectCbv(slot, preCbv.snapshot)) {
                 return DirectCbvSyncStatus::Conflict;
             }
-            if (curSig == sig && curNative) {
+            if (unchangedNative) {
                 const auto it = stripe.views.find(slot);
                 if (it != stripe.views.end() && it->second &&
                     it->second->cbvSnapshot == preCbv.snapshot) {
@@ -747,7 +903,11 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                          popSyncDirCalls, popSyncCbvCalls, popSyncMatCalls, cpuMirrorStats_};
         std::array<CpuMirrorToken, 256u> chunkTokens{};
         std::array<uint32_t, 256u> chunkStrides{};
+        std::array<uint64_t, 256u> chunkViewAddrs{};
         uint32_t* mapped = matchedHeap->liveStrideMapped_.load(std::memory_order_acquire);
+        uint64_t* const mappedVa = matchedHeap->liveViewAddressMapped_.load(std::memory_order_acquire);
+        const ScarlettResourceAddressRegistry* const vaReg =
+            mappedVa ? resourceRegistry_.load(std::memory_order_acquire) : nullptr;
         ID3D12Resource* strideRes = nullptr;
         std::atomic<uint64_t>* const directSigs =
             matchedHeap->EnsureLastSyncedTokenSigs();
@@ -835,6 +995,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 };
                 for (UINT i = 0u; i < chunkLen; ++i) {
                     chunkStrides[i] = 0u;
+                    chunkViewAddrs[i] = 0ull;
                     const UINT relIdx = chunkBase + i;
                     const UINT srcSlot = index + relIdx;
                     const D3D12_CPU_DESCRIPTOR_HANDLE dstVis{
@@ -867,82 +1028,95 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     (!IsPendingRawToken(stagingTok) || !matchedHeap->IsPendingRawDirty(srcSlot));
                             };
                             const bool wasAlreadySynced = stagingMatches();
-                            if (!wasAlreadySynced) {
-                                flushCopyRun();
-                                const UINT64 tSync0 = s_udProfEnabled ? udQpcNow() : 0ull;
-                                ++popSyncCalls;
-                                ++popSyncDirCalls;
-                                (void)SyncDirectMirroredSlot(
-                                    *matchedHeap, srcSlot, stagingTok,
-                                    /*allowForceCbvRestage=*/false, stagingSig, 0ull,
-                                    /*rematerializeIfUninit=*/true);
-                                if (s_udProfEnabled) {
-                                    const UINT64 dt = udQpcNow() - tSync0;
-                                    popSyncTicks += dt;
-                                    popSyncDirTicks += dt;
-                                }
-                            }
-                            // Copy the descriptor, its stride, and retain its backing
-                            // under the same lock. A later staged write may have another
-                            // descriptor type even when this snapshot still needs an SRV.
-                            auto& stripe = matchedHeap->ViewStripe(srcSlot);
-                            ++popStripeLocks;
-                            if (stagingLockCount == stagingLocks.size() ||
-                                (copyRunLen != 0u && copyRunStartRel + copyRunLen != relIdx)) {
-                                flushCopyRun();
-                            }
-                            std::unique_lock stripeLock(stripe.mutex, std::defer_lock);
-                            if (!stripeLock.try_lock()) {
-                                flushCopyRun();
-                                stripeLock.lock();
-                            }
-                            if (stagingMatches()) {
-                                const auto found = stripe.views.find(srcSlot);
-                                const bool hasStagedView = (found != stripe.views.end() && found->second != nullptr);
-                                bool hasUavShadow = false;
-                                UavShadowEntry stagedShadow{};
-                                if (matchedHeap->HasMetaBit(srcSlot) &&
-                                    matchedHeap->uavShadowCount_.load(std::memory_order_acquire) != 0u) {
-                                    std::shared_lock heapLock(matchedHeap->heapMutex_);
-                                    const auto uavFound = matchedHeap->uavShadowSlots_.find(srcSlot);
-                                    if (uavFound != matchedHeap->uavShadowSlots_.end() &&
-                                        uavFound->second.shadowResource) {
-                                        hasUavShadow = true;
-                                        stagedShadow = uavFound->second;
+                            // Overflow ring slots (srcSlot >= directLimit) are never directly
+                            // GPU-visible; when not already cached in staging, materialize
+                            // straight into dstVis to avoid SyncDirectMirroredSlot + ViewStripe
+                            // lock churn + staging->visible CopyDescriptorsSimple.
+                            const bool skipStagingSyncForOverflow =
+                                !wasAlreadySynced && srcSlot >= directLimit &&
+                                !IsPendingRawToken(stagingTok) &&
+                                tokenKind != kCpuMirrorKindDeferredUmaTex;
+                            if (!skipStagingSyncForOverflow) {
+                                if (!wasAlreadySynced) {
+                                    flushCopyRun();
+                                    const UINT64 tSync0 = s_udProfEnabled ? udQpcNow() : 0ull;
+                                    ++popSyncCalls;
+                                    ++popSyncDirCalls;
+                                    (void)SyncDirectMirroredSlot(
+                                        *matchedHeap, srcSlot, stagingTok,
+                                        /*allowForceCbvRestage=*/false, stagingSig, 0ull,
+                                        /*rematerializeIfUninit=*/true);
+                                    if (s_udProfEnabled) {
+                                        const UINT64 dt = udQpcNow() - tSync0;
+                                        popSyncTicks += dt;
+                                        popSyncDirTicks += dt;
                                     }
                                 }
-                                if (hasStagedView) {
-                                    lease->views_.push_back(found->second);
-                                } else if (tokenCanRematerialize) {
-                                    lease->hasUnresolvedSlot_ = true;
+                                // Copy the descriptor, its stride, and retain its backing
+                                // under the same lock. A later staged write may have another
+                                // descriptor type even when this snapshot still needs an SRV.
+                                auto& stripe = matchedHeap->ViewStripe(srcSlot);
+                                ++popStripeLocks;
+                                if (stagingLockCount == stagingLocks.size() ||
+                                    (copyRunLen != 0u && copyRunStartRel + copyRunLen != relIdx)) {
+                                    flushCopyRun();
                                 }
-                                if (hasUavShadow) {
-                                    lease->resources_.push_back(stagedShadow.shadowResource);
-                                    if (stagedShadow.sourceNativeResource) {
-                                        lease->resources_.push_back(stagedShadow.sourceNativeResource);
+                                std::unique_lock stripeLock(stripe.mutex, std::defer_lock);
+                                if (!stripeLock.try_lock()) {
+                                    flushCopyRun();
+                                    stripeLock.lock();
+                                }
+                                if (stagingMatches()) {
+                                    const auto found = stripe.views.find(srcSlot);
+                                    const bool hasStagedView = (found != stripe.views.end() && found->second != nullptr);
+                                    bool hasUavShadow = false;
+                                    UavShadowEntry stagedShadow{};
+                                    if (matchedHeap->HasMetaBit(srcSlot) &&
+                                        matchedHeap->uavShadowCount_.load(std::memory_order_acquire) != 0u) {
+                                        std::shared_lock heapLock(matchedHeap->heapMutex_);
+                                        const auto uavFound = matchedHeap->uavShadowSlots_.find(srcSlot);
+                                        if (uavFound != matchedHeap->uavShadowSlots_.end() &&
+                                            uavFound->second.shadowResource) {
+                                            hasUavShadow = true;
+                                            stagedShadow = uavFound->second;
+                                        }
                                     }
-                                    lease->uavShadows_.push_back(std::move(stagedShadow));
-                                    lease->maxUavShadowRelSlot_ = (std::max)(lease->maxUavShadowRelSlot_, relIdx + 1u);
-                                }
-                                const UINT s = matchedHeap->GetSlotEncodedStride(srcSlot);
-                                chunkStrides[i] = s;
-                                if (s != 0u) {
-                                    chunkHasNonZeroStride = true;
-                                }
-                                queueStagingCopy(relIdx);
-                                stagingLocks[stagingLockCount++] = std::move(stripeLock);
-                                if (wasAlreadySynced) {
-                                    if (tokenKind == kCpuMirrorKindSrv) {
-                                        ++chunkSrvHits;
-                                    } else if (tokenKind == kCpuMirrorKindUav) {
-                                        ++chunkUavHits;
-                                    } else if (tokenKind == kCpuMirrorKindLazySrv ||
-                                               tokenKind == kCpuMirrorKindLazyUav ||
-                                               tokenKind == kCpuMirrorKindDeferredUmaTex) {
-                                        ++chunkLazyHits;
+                                    if (hasStagedView) {
+                                        if (mappedVa) {
+                                            chunkViewAddrs[i] = ComputeNativeViewTitleVa(*found->second, vaReg);
+                                        }
+                                        lease->views_.push_back(found->second);
+                                    } else if (tokenCanRematerialize) {
+                                        lease->hasUnresolvedSlot_ = true;
                                     }
+                                    if (hasUavShadow) {
+                                        lease->resources_.push_back(stagedShadow.shadowResource);
+                                        if (stagedShadow.sourceNativeResource) {
+                                            lease->resources_.push_back(stagedShadow.sourceNativeResource);
+                                        }
+                                        lease->uavShadows_.push_back(std::move(stagedShadow));
+                                        lease->maxUavShadowRelSlot_ = (std::max)(lease->maxUavShadowRelSlot_, relIdx + 1u);
+                                    }
+                                    const UINT s = matchedHeap->GetSlotEncodedStride(srcSlot);
+                                    chunkStrides[i] = s;
+                                    if (s != 0u) {
+                                        chunkHasNonZeroStride = true;
+                                    }
+                                    queueStagingCopy(relIdx);
+                                    stagingLocks[stagingLockCount++] = std::move(stripeLock);
+                                    if (wasAlreadySynced) {
+                                        if (tokenKind == kCpuMirrorKindSrv) {
+                                            ++chunkSrvHits;
+                                        } else if (tokenKind == kCpuMirrorKindUav) {
+                                            ++chunkUavHits;
+                                        } else if (tokenKind == kCpuMirrorKindLazySrv ||
+                                                   tokenKind == kCpuMirrorKindLazyUav ||
+                                                   tokenKind == kCpuMirrorKindDeferredUmaTex) {
+                                            ++chunkLazyHits;
+                                        }
+                                    }
+                                    continue;
                                 }
-                                continue;
                             }
                         }
                         {
@@ -994,7 +1168,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         retainedRes, retainedCounter, encodedStride, &shadowEntry,
                                         nullptr, isHalfSlot,
                                         rawTwinHeap, dstRawVis, D3D12_CPU_DESCRIPTOR_HANDLE{},
-                                        &extraRawShadowRes, &cbvSnapshot);
+                                        &extraRawShadowRes, &cbvSnapshot,
+                                        mappedVa ? &chunkViewAddrs[i] : nullptr);
                                 if (s_udProfEnabled) {
                                     const UINT64 dt = udQpcNow() - tSync0;
                                     popSyncTicks += dt;
@@ -1038,6 +1213,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     if (tokenCanRematerialize) {
                                         lease->hasUnresolvedSlot_ = true;
                                     }
+                                    chunkViewAddrs[i] = 0ull;
                                     writeNullDynamicSlot(relIdx, dstVis);
                                     cpuMirrorStats_.nullSlots.fetch_add(1ull, std::memory_order_relaxed);
                                 }
@@ -1061,6 +1237,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 const auto found = stripe.views.find(srcSlot);
                                 if (found != stripe.views.end() && found->second) {
                                     slotNativeView = found->second;
+                                    if (mappedVa) {
+                                        chunkViewAddrs[i] = ComputeNativeViewTitleVa(*found->second, vaReg);
+                                    }
                                     lease->views_.push_back(found->second);
                                 }
                             }
@@ -1179,6 +1358,14 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         }
                     }
                 }
+                if (mappedVa) {
+                    for (UINT i = 0u; i < chunkLen; ++i) {
+                        const UINT dstSlot = dynBase + chunkBase + i;
+                        if (dstSlot < Heap::kLiveViewAddressEntries) {
+                            mappedVa[dstSlot] = chunkViewAddrs[i];
+                        }
+                    }
+                }
             }
         } catch (const std::bad_alloc&) {
             return recordResolveFailure("populate_bad_alloc", E_OUTOFMEMORY);
@@ -1189,6 +1376,11 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             }
             if (strideRes) {
                 lease->strides_ = strideRes;
+            }
+        }
+        if (mappedVa) {
+            if (ID3D12Resource* const viewAddrRes = matchedHeap->liveViewAddressBuffer_.Get()) {
+                lease->viewAddresses_ = viewAddrRes;
             }
         }
         return publishLease(lease);
@@ -1647,6 +1839,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                              const CpuMirrorToken* snapshot = nullptr,
                                              UINT snapshotCount = 0u,
                                              bool rematerializeSnapshot = false) noexcept -> bool {
+        if (inlineDirectCbvCount != 0u || !overflowDirectCbvs.empty()) {
+            clearPendingDirectCbvs();
+        }
         auto* const sigs = matchedHeap->lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
         const UINT sigCount = sigs ? matchedHeap->lastSyncedTokenSigCount_ : 0u;
         bool anySynced = false;
@@ -1683,24 +1878,39 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             return true;
         };
 
-        std::array<CpuMirrorToken, 128u> chunk;
         bool ok = true;
-        for (UINT off = 0u; off < syncCount && ok;) {
-            const bool useSnapshot = off < snapshotCount;
-            const UINT available = useSnapshot ? snapshotCount - off : static_cast<UINT>(chunk.size());
-            const UINT length = (std::min)(available, syncCount - off);
-            if (!useSnapshot && !ReadCpuMirrorTokenRange(*matchedHeap, index + off, length, chunk.data())) {
-                ok = false;
-                break;
-            }
-            const auto* tokens = useSnapshot ? snapshot + off : chunk.data();
-            for (UINT i = 0u; i < length; ++i) {
-                if (!sync(tokens[i], off + i)) {
+        UINT off = 0u;
+        if (snapshot != nullptr && snapshotCount > 0u) {
+            const UINT snapLen = (std::min)(snapshotCount, syncCount);
+            for (UINT i = 0u; i < snapLen; ++i) {
+                if (!sync(snapshot[i], i)) {
                     ok = false;
                     break;
                 }
             }
-            off += length;
+            off = snapLen;
+        }
+        if (ok && off < syncCount) {
+            std::vector<CpuMirrorToken> chunk;
+            try {
+                chunk.resize((std::min)(UINT{128u}, syncCount - off));
+            } catch (const std::bad_alloc&) {
+                ok = false;
+            }
+            while (ok && off < syncCount) {
+                const UINT length = (std::min)(static_cast<UINT>(chunk.size()), syncCount - off);
+                if (!ReadCpuMirrorTokenRange(*matchedHeap, index + off, length, chunk.data())) {
+                    ok = false;
+                    break;
+                }
+                for (UINT i = 0u; i < length; ++i) {
+                    if (!sync(chunk[i], off + i)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                off += length;
+            }
         }
         if (anySynced) {
             cpuMirrorStats_.tableSyncs.fetch_add(1ull, std::memory_order_relaxed);
@@ -1879,6 +2089,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             }
             bool anyNonZeroStride = false;
             std::vector<uint32_t> leaseStrides;
+            uint64_t* const halfMappedVa = matchedHeap->liveViewAddressMapped_.load(std::memory_order_acquire);
+            const ScarlettResourceAddressRegistry* const halfVaReg =
+                halfMappedVa ? resourceRegistry_.load(std::memory_order_acquire) : nullptr;
             try {
                 leaseStrides.resize(requiredHalfLeaseSpan, 0u);
                 for (UINT i = 0u; i < requiredHalfLeaseSpan; ++i) {
@@ -1896,6 +2109,10 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 halfLease->views_.push_back(found->second);
                             }
                         }
+                    }
+                    if (halfMappedVa && (dynBase + i) < Heap::kLiveViewAddressEntries) {
+                        halfMappedVa[dynBase + i] =
+                            slotView ? ComputeNativeViewTitleVa(*slotView, halfVaReg) : 0ull;
                     }
                     UINT strideVal = matchedHeap->GetSlotEncodedStride(srcSlot);
                     if (IsRelativeSlotHalfView(halfViewRelSlots, i) &&
@@ -2008,6 +2225,11 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     halfLease->strides_ = strideRes;
                 }
             }
+            if (halfMappedVa) {
+                if (ID3D12Resource* const viewAddrRes = matchedHeap->liveViewAddressBuffer_.Get()) {
+                    halfLease->viewAddresses_ = viewAddrRes;
+                }
+            }
             return publishLease(halfLease);
         }
     }
@@ -2022,11 +2244,17 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                  index < directLimit && clampedCount <= directLimit - index);
             if (requireFullSpan || (clampedCount <= 1024u && index >= directLimit)) {
                 bool wideNeedsLease = !canWideDirectCheck;
-                std::array<PreRestagedCbvSlot, 64u> widePreCbvs{};
+                std::vector<PreRestagedCbvSlot> widePreCbvs;
                 UINT widePreCbvCount = 0u;
                 if (!wideNeedsLease) {
-                    std::array<CpuMirrorToken, 256u> scanChunk{};
+                    std::vector<CpuMirrorToken> scanChunk;
                     bool scanOk = true;
+                    try {
+                        widePreCbvs.resize(64u);
+                        scanChunk.resize(256u);
+                    } catch (const std::bad_alloc&) {
+                        return recordResolveFailure("wide_cbv_scratch_oom", E_OUTOFMEMORY);
+                    }
                     for (UINT off = 0u; off < clampedCount && !wideNeedsLease; off += 256u) {
                         const UINT n = (std::min)(256u, clampedCount - off);
                         if (!ReadCpuMirrorTokenRange(*matchedHeap, index + off, n, scanChunk.data())) {
@@ -2054,7 +2282,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 if (outLease) {
                     if (auto lease = leaseExactCbvTable(clampedCount)) {
                         return populateMirroredLease(
-                            lease, clampedCount, nullptr, 0u, widePreCbvs.data(), widePreCbvCount);
+                            lease, clampedCount, nullptr, 0u,
+                            widePreCbvs.empty() ? nullptr : widePreCbvs.data(), widePreCbvCount);
                     }
                 }
                 if (requireFullSpan) {
@@ -2081,29 +2310,70 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             return recordResolveFailure("cbv_wide_overflow_oom", E_OUTOFMEMORY);
         }
         if (clampedCount <= kSmallMirroredTableMax) {
-            std::array<CpuMirrorToken, kSmallMirroredTableMax> tokens{};
+            // Keep the common <= 64-slot token buffer compact on the stack to avoid
+            // _chkstk probes on every resolve; allocate heap storage only for 65..256.
+            std::array<CpuMirrorToken, 64u> inlineTokens;
+            std::vector<CpuMirrorToken> overflowTokens;
+            CpuMirrorToken* tokenBuf = inlineTokens.data();
+            if (clampedCount > inlineTokens.size()) {
+                try {
+                    overflowTokens.resize(clampedCount);
+                    tokenBuf = overflowTokens.data();
+                } catch (const std::bad_alloc&) {
+                    return recordResolveFailure("small_tok_scratch_oom", E_OUTOFMEMORY);
+                }
+            }
             const bool readOk = ReadCpuMirrorTokenRange(
-                *matchedHeap, index, clampedCount, tokens.data());
+                *matchedHeap, index, clampedCount, tokenBuf);
             if (readOk) {
-                bool hasCbvToken = false;
+                UINT cbvTokenCount = 0u;
+                bool allNonCbvSlotsClean = true;
                 for (UINT i = 0u; i < clampedCount; ++i) {
-                    if (tokens[i].magic == kCpuMirrorTokenMagic) {
-                        if (UnpackKind(tokens[i].kindAndGen) == kCpuMirrorKindCbv &&
-                            tokens[i].cbv.titleAddr != 0ull) {
-                            hasCbvToken = true;
-                            break;
+                    if (tokenBuf[i].magic == kCpuMirrorTokenMagic) {
+                        if (UnpackKind(tokenBuf[i].kindAndGen) == kCpuMirrorKindCbv &&
+                            tokenBuf[i].cbv.titleAddr != 0ull) {
+                            ++cbvTokenCount;
                         }
+                    } else if (matchedHeap->slotQuickKeys_[index + i].load(std::memory_order_acquire) != 0ull) {
+                        allNonCbvSlotsClean = false;
                     }
                 }
+                const bool hasCbvToken = (cbvTokenCount != 0u);
                 const bool overflowsDirect = (index >= directLimit || clampedCount > directLimit - index);
                 const bool needCbvCheck = hasCbvToken && !(requireFullSpan && !requireCbvSnapshot);
-                std::array<PreRestagedCbvSlot, 64u> smallPreCbvs{};
+                const bool skipStripeCbvScan = allNonCbvSlotsClean && (!hasCbvToken || needCbvCheck);
+                if (!needCbvCheck) {
+                    if (overflowsDirect) {
+                        return resolveSmallMirroredLease(
+                            tokenBuf, nullptr, 0u,
+                            hasCbvToken ? "small_cbv_overflow_oom" : "small_overflow_oom");
+                    }
+                    if (!syncDirectMirroredRange(
+                            clampedCount, nullptr, 0u, tokenBuf, clampedCount, true)) {
+                        return resolveSmallMirroredLease(tokenBuf, nullptr,
+                            0u, "small_cbv_conflict_oom");
+                    }
+                    return returnDirectVisible(clampedCount, skipStripeCbvScan);
+                }
+                std::array<PreRestagedCbvSlot, 8u> inlinePreCbvs{};
+                std::vector<PreRestagedCbvSlot> overflowPreCbvs;
+                PreRestagedCbvSlot* preCbvBuf = inlinePreCbvs.data();
+                UINT preCbvCap = static_cast<UINT>(inlinePreCbvs.size());
+                if (cbvTokenCount > preCbvCap) {
+                    try {
+                        overflowPreCbvs.resize(64u);
+                        preCbvBuf = overflowPreCbvs.data();
+                        preCbvCap = static_cast<UINT>(overflowPreCbvs.size());
+                    } catch (const std::bad_alloc&) {
+                        return recordResolveFailure("small_cbv_scratch_oom", E_OUTOFMEMORY);
+                    }
+                }
                 UINT smallPreCbvCount = 0u;
                 bool needsDynamicLease = overflowsDirect;
-                if (!needsDynamicLease && needCbvCheck) {
+                if (!needsDynamicLease) {
                     needsDynamicLease = !tryPrepareDirectCbvs(
-                        tokens.data(), clampedCount, 0u,
-                        smallPreCbvs.data(), static_cast<UINT>(smallPreCbvs.size()),
+                        tokenBuf, clampedCount, 0u,
+                        preCbvBuf, preCbvCap,
                         smallPreCbvCount);
                 }
                 // Only lease a dynamic snapshot slice when the table overflows directLimit
@@ -2113,16 +2383,16 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     // A changed CBV payload requires a separate descriptor snapshot.
                     // A straddling table likewise requires one contiguous leased range.
                     return resolveSmallMirroredLease(
-                        tokens.data(), smallPreCbvs.data(), smallPreCbvCount,
+                        tokenBuf, preCbvBuf, smallPreCbvCount,
                         !overflowsDirect ? "small_cbv_conflict_oom"
                             : hasCbvToken ? "small_cbv_overflow_oom" : "small_overflow_oom");
                 }
                 if (!syncDirectMirroredRange(
-                        clampedCount, smallPreCbvs.data(), smallPreCbvCount, tokens.data(), clampedCount, true)) {
-                    return resolveSmallMirroredLease(tokens.data(), smallPreCbvs.data(),
+                        clampedCount, preCbvBuf, smallPreCbvCount, tokenBuf, clampedCount, true)) {
+                    return resolveSmallMirroredLease(tokenBuf, preCbvBuf,
                         smallPreCbvCount, "small_cbv_conflict_oom");
                 }
-                return returnDirectVisible(clampedCount);
+                return returnDirectVisible(clampedCount, skipStripeCbvScan);
             }
             return recordResolveFailure("small_mirror_unreadable", E_FAIL);
         } else if (index < directLimit) {
@@ -2198,9 +2468,12 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     MaterializeRange(*matchedHeap, index, leaseCount);
     const UINT dynBase = lease->BaseIndex();
 
-    std::array<uint64_t, 256> beforeKeys{};
-    const bool trackKeys = (matchedHeap->viewStripes_ != nullptr && leaseCount <= beforeKeys.size());
+    std::vector<uint64_t> beforeKeys;
+    const bool trackKeys = (matchedHeap->viewStripes_ != nullptr && leaseCount <= 256u);
     try {
+        if (trackKeys) {
+            beforeKeys.resize(leaseCount);
+        }
         if (matchedHeap->viewStripes_) {
             for (UINT i = 0u; i < leaseCount; ++i) {
                 const UINT slot = index + i;
@@ -2383,8 +2656,16 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
             continue;
         }
         const SIZE_T directBytes = static_cast<SIZE_T>(directBytes64);
-        const auto requeueDeferredIfSkipped = [&](UINT slot, const CpuMirrorToken& tok, uint64_t sig) noexcept {
-            if (allowDeferredUmaTex || sig == 0ull) {
+        const auto isDeferredTexPending = [&](UINT slot) noexcept -> bool {
+            const UINT w = slot >> 6u;
+            return heap->deferredTexPendingBits_ != nullptr &&
+                   w < heap->deferredTexPendingWordCount_ &&
+                   (heap->deferredTexPendingBits_[w].load(std::memory_order_acquire) &
+                    (uint64_t{1} << (slot & 63u))) != 0ull;
+        };
+        const auto requeueDeferredIfSkipped =
+            [&](UINT slot, const CpuMirrorToken& tok, uint64_t sig, bool usedAllowDeferredTex) noexcept {
+            if (usedAllowDeferredTex || sig == 0ull || isDeferredTexPending(slot)) {
                 return;
             }
             auto* const curSigs = heap->lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
@@ -2398,6 +2679,16 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
             }
         };
         if (heap->vaRebindDirtyCount_.load(std::memory_order_acquire) != 0u) {
+            static const LONGLONG kRebindTexBudgetTicks = []() noexcept {
+                LARGE_INTEGER freq{};
+                QueryPerformanceFrequency(&freq);
+                // 2.0 ms cap for deferred UMA texture creation during VA rebind drain.
+                return (freq.QuadPart > 0) ? ((freq.QuadPart * 20LL) / 10000LL) : 20000LL;
+            }();
+            LARGE_INTEGER rebindStartQpc{};
+            QueryPerformanceCounter(&rebindStartQpc);
+            bool rebindTexBudgetHit = !allowDeferredUmaTex;
+            UINT rebindSynced = 0u;
             std::vector<UINT> rebindSlots;
             heap->DrainVaRebindDirtySlots(rebindSlots);
             for (UINT slot : rebindSlots) {
@@ -2415,12 +2706,21 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                 }
                 const uint64_t sig =
                     (tok.magic == kCpuMirrorTokenMagic) ? ComputeCpuMirrorTokenSig(tok) : 0ull;
+                const bool allowTexCreate = allowDeferredUmaTex && !rebindTexBudgetHit;
                 if (SyncDirectMirroredSlot(*heap, slot, tok, /*allowForceCbvRestage=*/false, sig,
-                                           0ull, false, allowDeferredUmaTex)) {
+                                           0ull, false, allowTexCreate)) {
                     ++totalSynced;
                     cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
                 } else {
-                    requeueDeferredIfSkipped(slot, tok, sig);
+                    requeueDeferredIfSkipped(slot, tok, sig, allowTexCreate);
+                }
+                ++rebindSynced;
+                if (!rebindTexBudgetHit && (rebindSynced & 15u) == 0u) {
+                    LARGE_INTEGER nowQpc{};
+                    QueryPerformanceCounter(&nowQpc);
+                    if (nowQpc.QuadPart - rebindStartQpc.QuadPart >= kRebindTexBudgetTicks) {
+                        rebindTexBudgetHit = true;
+                    }
                 }
             }
         }
@@ -2518,9 +2818,33 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
              hasFn(reinterpret_cast<LPCVOID>(static_cast<SIZE_T>(baseAddr)), directBytes) != FALSE);
         if (useWatch) {
             ++activeWatchHeaps;
+            static const LONGLONG kBindlessWatchTexBudgetTicks = []() noexcept {
+                LARGE_INTEGER freq{};
+                QueryPerformanceFrequency(&freq);
+                // 2.0 ms cap for deferred UMA texture creation inside dirty-page syncs;
+                // fast buffers/SRVs/UAVs/cached textures still sync immediately.
+                return (freq.QuadPart > 0) ? ((freq.QuadPart * 20LL) / 10000LL) : 20000LL;
+            }();
+            static const LONGLONG kBindlessFailedRetryBudgetTicks = []() noexcept {
+                LARGE_INTEGER freq{};
+                QueryPerformanceFrequency(&freq);
+                // 0.5 ms per-submit budget for rolling failed-slot topology retries.
+                return (freq.QuadPart > 0) ? ((freq.QuadPart * 5LL) / 10000LL) : 5000LL;
+            }();
+            static const LONGLONG kBindlessFailedRetryThrottleTicks = []() noexcept {
+                LARGE_INTEGER freq{};
+                QueryPerformanceFrequency(&freq);
+                // Rate-limit large heaps that already hit the 0.5 ms retry budget to 8.0 ms.
+                return (freq.QuadPart > 0) ? ((freq.QuadPart * 80LL) / 10000LL) : 80000LL;
+            }();
             std::atomic<uint64_t>* const sigs = heap->EnsureLastSyncedTokenSigs();
             const UINT sigCount = sigs ? heap->lastSyncedTokenSigCount_ : 0u;
             std::array<PVOID, 1024u> pages{};
+            std::array<CpuMirrorToken, 256u> watchChunk{};
+            LARGE_INTEGER watchStartQpc{};
+            QueryPerformanceCounter(&watchStartQpc);
+            bool watchTexBudgetHit = !allowDeferredUmaTex;
+            UINT watchSyncCalls = 0u;
             const UINT maxBatches = static_cast<UINT>(((directBytes + 4095u) / 4096u) / 1024u) + 4u;
             for (UINT batch = 0u; batch < maxBatches; ++batch) {
                 ULONG_PTR pageCount = pages.size();
@@ -2549,27 +2873,55 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                     const UINT lastSlotExcl = (std::min)(
                         directSlots,
                         static_cast<UINT>(((clampedEnd - heapBase) + slotStride - 1u) / slotStride));
-                    for (UINT slot = firstSlot; slot < lastSlotExcl; ++slot) {
-                        CpuMirrorToken tok{};
-                        if (!ReadCpuMirrorSlotToken(*heap, slot, tok)) {
-                            break;
-                        }
-                        const uint64_t sig =
-                            (tok.magic == kCpuMirrorTokenMagic) ? ComputeCpuMirrorTokenSig(tok) : 0ull;
-                        const uint64_t prevSig = (sigs && slot < sigCount)
-                            ? sigs[slot].load(std::memory_order_acquire)
-                            : 0ull;
-                        if (prevSig == sig ||
-                            (sig != 0ull && prevSig == ComputeEvictedTokenSig(sig)) ||
-                            (sig != 0ull && !retryFailedSlots && prevSig == ComputeFailedTokenSig(sig))) {
-                            continue;
-                        }
-                        if (SyncDirectMirroredSlot(*heap, slot, tok, /*allowForceCbvRestage=*/false, sig,
-                                                   0ull, false, allowDeferredUmaTex)) {
-                            ++totalSynced;
-                            cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
-                        } else {
-                            requeueDeferredIfSkipped(slot, tok, sig);
+                    bool pageReadFailed = false;
+                    for (UINT chunkStart = firstSlot; chunkStart < lastSlotExcl && !pageReadFailed;
+                         chunkStart += static_cast<UINT>(watchChunk.size())) {
+                        const UINT chunkLen = (std::min)(
+                            static_cast<UINT>(watchChunk.size()), lastSlotExcl - chunkStart);
+                        const bool chunkReadOk = ReadCpuMirrorTokenRange(
+                            *heap, chunkStart, chunkLen, watchChunk.data());
+                        for (UINT ci = 0u; ci < chunkLen; ++ci) {
+                            const UINT slot = chunkStart + ci;
+                            CpuMirrorToken tok{};
+                            if (chunkReadOk) {
+                                tok = watchChunk[ci];
+                            } else if (!ReadCpuMirrorSlotToken(*heap, slot, tok)) {
+                                pageReadFailed = true;
+                                break;
+                            }
+                            const uint64_t sig =
+                                (tok.magic == kCpuMirrorTokenMagic) ? ComputeCpuMirrorTokenSig(tok) : 0ull;
+                            const uint64_t prevSig = (sigs && slot < sigCount)
+                                ? sigs[slot].load(std::memory_order_acquire)
+                                : 0ull;
+                            if (IsTokenSigMatched(tok, sig, prevSig) ||
+                                (sig != 0ull && prevSig == ComputeEvictedTokenSig(sig)) ||
+                                (sig != 0ull && prevSig == ComputeFailedTokenSig(sig))) {
+                                continue;
+                            }
+                            // Slots already queued in deferredTexPendingBits_ with an unchanged
+                            // PendingRaw token are drained under DrainDeferredTexPendingLocked's
+                            // 2.2 ms budget right above; avoid re-entering ResolvePendingRawToken.
+                            if (sig != 0ull && prevSig == 0ull && IsPendingRawToken(tok) &&
+                                isDeferredTexPending(slot)) {
+                                continue;
+                            }
+                            const bool allowTexCreate = allowDeferredUmaTex && !watchTexBudgetHit;
+                            if (SyncDirectMirroredSlot(*heap, slot, tok, /*allowForceCbvRestage=*/false, sig,
+                                                       0ull, false, allowTexCreate)) {
+                                ++totalSynced;
+                                cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
+                            } else {
+                                requeueDeferredIfSkipped(slot, tok, sig, allowTexCreate);
+                            }
+                            ++watchSyncCalls;
+                            if (!watchTexBudgetHit && (watchSyncCalls & 15u) == 0u) {
+                                LARGE_INTEGER nowQpc{};
+                                QueryPerformanceCounter(&nowQpc);
+                                if (nowQpc.QuadPart - watchStartQpc.QuadPart >= kBindlessWatchTexBudgetTicks) {
+                                    watchTexBudgetHit = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -2578,56 +2930,142 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                 }
             }
             if (retryFailedSlots) {
-                bool skippedDeferredRetry = false;
-                const UINT retryLimit = (std::min)(directSlots, sigCount);
-                if (sigs != nullptr && retryLimit > 0u) {
-                    auto* const nzBits =
-                        heap->lastSyncedTokenNonZeroBitsPtr_.load(std::memory_order_acquire);
-                    const UINT nzWords = nzBits ? heap->lastSyncedTokenNonZeroWords_ : 0u;
-                    const auto retrySlot = [&](UINT slot) noexcept {
-                        const uint64_t prevSig = sigs[slot].load(std::memory_order_relaxed);
-                        if (prevSig == 0ull) {
-                            return;
-                        }
-                        CpuMirrorToken tok{};
-                        if (!ReadCpuMirrorSlotToken(*heap, slot, tok) ||
-                            tok.magic != kCpuMirrorTokenMagic) {
-                            return;
-                        }
-                        const uint64_t sig = ComputeCpuMirrorTokenSig(tok);
-                        if (sig == 0ull || prevSig != ComputeFailedTokenSig(sig)) {
-                            return;
-                        }
-                        if (SyncDirectMirroredSlot(*heap, slot, tok, /*allowForceCbvRestage=*/false, sig,
-                                                   0ull, false, allowDeferredUmaTex)) {
-                            ++totalSynced;
-                            cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
-                        } else if (!allowDeferredUmaTex &&
-                                   sigs[slot].load(std::memory_order_acquire) == prevSig) {
-                            skippedDeferredRetry = true;
-                        }
-                    };
-                    if (nzBits != nullptr && nzWords > 0u) {
-                        const UINT maxWord = (std::min)(((retryLimit - 1u) >> 6u) + 1u, nzWords);
-                        for (UINT w = 0u; w < maxWord; ++w) {
-                            uint64_t bits = nzBits[w].load(std::memory_order_acquire);
-                            const UINT wordBase = w << 6u;
-                            while (bits != 0ull) {
-                                const UINT slot = wordBase + static_cast<UINT>(std::countr_zero(bits));
-                                bits &= bits - 1ull;
-                                if (slot < retryLimit) {
-                                    retrySlot(slot);
-                                }
-                            }
-                        }
-                    } else {
-                        for (UINT slot = 0u; slot < retryLimit; ++slot) {
-                            retrySlot(slot);
-                        }
+                LARGE_INTEGER retryStartQpc{};
+                QueryPerformanceCounter(&retryStartQpc);
+                bool throttledRetry = false;
+                if (directSlots > 16384u) {
+                    const LONGLONG prevRetryQpc =
+                        heap->lastBindlessRollingScanQpc_.load(std::memory_order_relaxed);
+                    if (prevRetryQpc != 0LL &&
+                        (retryStartQpc.QuadPart - prevRetryQpc) < kBindlessFailedRetryThrottleTicks) {
+                        throttledRetry = true;
                     }
                 }
-                if (!skippedDeferredRetry) {
-                    heap->lastFailedRetryEpoch_.store(curTopoEpoch, std::memory_order_release);
+                if (!throttledRetry) {
+                    bool skippedDeferredRetry = false;
+                    bool retryBudgetHit = false;
+                    UINT nextRetrySlot = 0u;
+                    UINT retryChecked = 0u;
+                    UINT retryAttempted = 0u;
+                    const UINT retryLimit = (std::min)(directSlots, sigCount);
+                    if (sigs != nullptr && retryLimit > 0u) {
+                        auto* const nzBits =
+                            heap->lastSyncedTokenNonZeroBitsPtr_.load(std::memory_order_acquire);
+                        const UINT nzWords = nzBits ? heap->lastSyncedTokenNonZeroWords_ : 0u;
+                        const UINT startSlot =
+                            heap->bindlessSyncCursor_.load(std::memory_order_relaxed) % retryLimit;
+                        const auto checkRetryBudget = [&](UINT resumeSlot) noexcept -> bool {
+                            LARGE_INTEGER nowQpc{};
+                            QueryPerformanceCounter(&nowQpc);
+                            if (nowQpc.QuadPart - retryStartQpc.QuadPart >= kBindlessFailedRetryBudgetTicks) {
+                                retryBudgetHit = true;
+                                nextRetrySlot = resumeSlot % retryLimit;
+                                return true;
+                            }
+                            return false;
+                        };
+                        const auto retryOneSlot = [&](UINT slot, const CpuMirrorToken* preReadTok) noexcept -> bool {
+                            const uint64_t prevSig = sigs[slot].load(std::memory_order_relaxed);
+                            if (prevSig == 0ull) {
+                                return true;
+                            }
+                            CpuMirrorToken tok{};
+                            if (preReadTok != nullptr) {
+                                tok = *preReadTok;
+                            } else if (!ReadCpuMirrorSlotToken(*heap, slot, tok)) {
+                                return true;
+                            }
+                            if (tok.magic != kCpuMirrorTokenMagic) {
+                                return true;
+                            }
+                            const uint64_t sig = ComputeCpuMirrorTokenSig(tok);
+                            if (sig == 0ull || prevSig != ComputeFailedTokenSig(sig)) {
+                                return true;
+                            }
+                            const bool allowTexCreate = allowDeferredUmaTex && !watchTexBudgetHit;
+                            if (SyncDirectMirroredSlot(*heap, slot, tok, /*allowForceCbvRestage=*/false, sig,
+                                                       0ull, false, allowTexCreate)) {
+                                ++totalSynced;
+                                cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
+                            } else if (!allowTexCreate &&
+                                       sigs[slot].load(std::memory_order_acquire) == prevSig) {
+                                skippedDeferredRetry = true;
+                            }
+                            ++retryAttempted;
+                            if ((retryAttempted & 3u) == 0u && checkRetryBudget(slot + 1u)) {
+                                return false;
+                            }
+                            return true;
+                        };
+                        const auto retryWordRange = [&](UINT firstWord, UINT endWord) noexcept -> bool {
+                            std::array<CpuMirrorToken, 64u> wordTokens{};
+                            for (UINT w = firstWord; w < endWord; ++w) {
+                                uint64_t bits = nzBits[w].load(std::memory_order_acquire);
+                                if (bits == 0ull) {
+                                    continue;
+                                }
+                                const UINT wordBase = w << 6u;
+                                const UINT wordSlots = (std::min)(64u, retryLimit - wordBase);
+                                const bool readWholeWord =
+                                    (std::popcount(bits) > 1) &&
+                                    ReadCpuMirrorTokenRange(*heap, wordBase, wordSlots, wordTokens.data());
+                                while (bits != 0ull) {
+                                    const UINT bitIdx = static_cast<UINT>(std::countr_zero(bits));
+                                    bits &= bits - 1ull;
+                                    const UINT slot = wordBase + bitIdx;
+                                    if (slot >= retryLimit) {
+                                        break;
+                                    }
+                                    ++retryChecked;
+                                    if ((retryChecked & 31u) == 0u && checkRetryBudget(slot)) {
+                                        return false;
+                                    }
+                                    if (!retryOneSlot(slot, readWholeWord ? &wordTokens[bitIdx] : nullptr)) {
+                                        return false;
+                                    }
+                                }
+                            }
+                            return true;
+                        };
+                        if (nzBits != nullptr && nzWords > 0u) {
+                            const UINT maxWord = (std::min)(((retryLimit - 1u) >> 6u) + 1u, nzWords);
+                            const UINT startWord = (startSlot >> 6u) % maxWord;
+                            if (retryWordRange(startWord, maxWord) && startWord > 0u) {
+                                static_cast<void>(retryWordRange(0u, startWord));
+                            }
+                        } else {
+                            auto retryLinear = [&](UINT rangeBegin, UINT rangeEnd) noexcept -> bool {
+                                for (UINT slot = rangeBegin; slot < rangeEnd; ++slot) {
+                                    ++retryChecked;
+                                    if ((retryChecked & 63u) == 0u && checkRetryBudget(slot)) {
+                                        return false;
+                                    }
+                                    if (!retryOneSlot(slot, nullptr)) {
+                                        return false;
+                                    }
+                                }
+                                return true;
+                            };
+                            if (retryLinear(startSlot, retryLimit) && startSlot > 0u) {
+                                static_cast<void>(retryLinear(0u, startSlot));
+                            }
+                        }
+                    }
+                    if (retryBudgetHit) {
+                        heap->bindlessSyncCursor_.store(nextRetrySlot, std::memory_order_relaxed);
+                        if (directSlots > 16384u) {
+                            LARGE_INTEGER endQpc{};
+                            QueryPerformanceCounter(&endQpc);
+                            heap->lastBindlessRollingScanQpc_.store(
+                                endQpc.QuadPart, std::memory_order_relaxed);
+                        }
+                    } else {
+                        heap->bindlessSyncCursor_.store(0u, std::memory_order_relaxed);
+                        heap->lastBindlessRollingScanQpc_.store(0LL, std::memory_order_relaxed);
+                        if (!skippedDeferredRetry) {
+                            heap->lastFailedRetryEpoch_.store(curTopoEpoch, std::memory_order_release);
+                        }
+                    }
                 }
             }
         } else {

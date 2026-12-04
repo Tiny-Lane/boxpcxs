@@ -1,4 +1,6 @@
 #include "d3d12_xs_internal.h"
+#include "dred_dump_common.h"
+#include "../scarlett_resource_format_policy.h"
 #include "../../common/runtime_context.h"
 
 #include <csignal>
@@ -130,116 +132,58 @@ void PopulateWorkspaceDxgiFormatMetadata(
     DXGI_FORMAT format,
     D3D12XBOX_DXGI_FORMAT_INFO& outInfo) noexcept
 {
+    struct FormatMeta {
+        DXGI_FORMAT fmt;
+        DXGI_FORMAT concrete;
+        UINT bytes;
+        BOOL bc;
+        BOOL srgb;
+    };
+    static constexpr FormatMeta kFormats[] = {
+        {DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM, 8u, TRUE, FALSE},
+        {DXGI_FORMAT_BC1_UNORM_SRGB, DXGI_FORMAT_BC1_UNORM_SRGB, 8u, TRUE, TRUE},
+        {DXGI_FORMAT_BC2_TYPELESS, DXGI_FORMAT_BC2_UNORM, 16u, TRUE, FALSE},
+        {DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC2_UNORM, 16u, TRUE, FALSE},
+        {DXGI_FORMAT_BC2_UNORM_SRGB, DXGI_FORMAT_BC2_UNORM_SRGB, 16u, TRUE, TRUE},
+        {DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM, 16u, TRUE, FALSE},
+        {DXGI_FORMAT_BC3_UNORM_SRGB, DXGI_FORMAT_BC3_UNORM_SRGB, 16u, TRUE, TRUE},
+        {DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC4_UNORM, 8u, TRUE, FALSE},
+        {DXGI_FORMAT_BC4_SNORM, DXGI_FORMAT_BC4_SNORM, 8u, TRUE, FALSE},
+        {DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC5_UNORM, 16u, TRUE, FALSE},
+        {DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC5_SNORM, 16u, TRUE, FALSE},
+        {DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC6H_UF16, 16u, TRUE, FALSE},
+        {DXGI_FORMAT_BC6H_SF16, DXGI_FORMAT_BC6H_SF16, 16u, TRUE, FALSE},
+        {DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM, 16u, TRUE, FALSE},
+        {DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_BC7_UNORM_SRGB, 16u, TRUE, TRUE},
+        {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, 8u, FALSE, FALSE},
+        {DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_UNORM, 8u, FALSE, FALSE},
+        {DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, 4u, FALSE, FALSE},
+        {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, 4u, FALSE, FALSE},
+        {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 4u, FALSE, TRUE},
+        {DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_FLOAT, 4u, FALSE, FALSE},
+        {DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT, 4u, FALSE, FALSE},
+        {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, 4u, FALSE, FALSE},
+        {DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, 4u, FALSE, TRUE},
+        {DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8_UNORM, 2u, FALSE, FALSE},
+        {DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_FLOAT, 2u, FALSE, FALSE},
+        {DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_UNORM, 2u, FALSE, FALSE},
+        {DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, 1u, FALSE, FALSE},
+        {DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_A8_UNORM, 1u, FALSE, FALSE},
+    };
     outInfo = {};
     outInfo.InputFormat = format;
     outInfo.ConcreteDesktopFormat = format;
-    outInfo.IsRecognizedWorkspaceFormat = TRUE;
-
-    switch (format) {
-    // Block-compressed formats (BC1..BC7) verified in ttdb_texture_db.cpp
-    case DXGI_FORMAT_BC1_UNORM:      // 71
-        outInfo.BytesPerElementOrBlock = 8u;
-        outInfo.IsBlockCompressed = TRUE;
-        outInfo.IsSrgb = FALSE;
-        break;
-    case DXGI_FORMAT_BC1_UNORM_SRGB: // 72
-        outInfo.BytesPerElementOrBlock = 8u;
-        outInfo.IsBlockCompressed = TRUE;
-        outInfo.IsSrgb = TRUE;
-        break;
-    case DXGI_FORMAT_BC2_TYPELESS:   // 73 -> concrete BC2_UNORM (74)
-        outInfo.ConcreteDesktopFormat = DXGI_FORMAT_BC2_UNORM;
-        outInfo.BytesPerElementOrBlock = 16u;
-        outInfo.IsBlockCompressed = TRUE;
-        outInfo.IsSrgb = FALSE;
-        break;
-    case DXGI_FORMAT_BC2_UNORM:      // 74
-        outInfo.BytesPerElementOrBlock = 16u;
-        outInfo.IsBlockCompressed = TRUE;
-        outInfo.IsSrgb = FALSE;
-        break;
-    case DXGI_FORMAT_BC2_UNORM_SRGB: // 75
-        outInfo.BytesPerElementOrBlock = 16u;
-        outInfo.IsBlockCompressed = TRUE;
-        outInfo.IsSrgb = TRUE;
-        break;
-    case DXGI_FORMAT_BC3_UNORM:      // 77
-        outInfo.BytesPerElementOrBlock = 16u;
-        outInfo.IsBlockCompressed = TRUE;
-        outInfo.IsSrgb = FALSE;
-        break;
-    case DXGI_FORMAT_BC3_UNORM_SRGB: // 78
-        outInfo.BytesPerElementOrBlock = 16u;
-        outInfo.IsBlockCompressed = TRUE;
-        outInfo.IsSrgb = TRUE;
-        break;
-    case DXGI_FORMAT_BC4_UNORM:      // 80
-    case DXGI_FORMAT_BC4_SNORM:      // 81
-        outInfo.BytesPerElementOrBlock = 8u;
-        outInfo.IsBlockCompressed = TRUE;
-        outInfo.IsSrgb = FALSE;
-        break;
-    case DXGI_FORMAT_BC5_UNORM:      // 83
-    case DXGI_FORMAT_BC5_SNORM:      // 84
-    case DXGI_FORMAT_BC6H_UF16:      // 95
-    case DXGI_FORMAT_BC6H_SF16:      // 96
-    case DXGI_FORMAT_BC7_UNORM:      // 98
-        outInfo.BytesPerElementOrBlock = 16u;
-        outInfo.IsBlockCompressed = TRUE;
-        outInfo.IsSrgb = FALSE;
-        break;
-    case DXGI_FORMAT_BC7_UNORM_SRGB: // 99
-        outInfo.BytesPerElementOrBlock = 16u;
-        outInfo.IsBlockCompressed = TRUE;
-        outInfo.IsSrgb = TRUE;
-        break;
-
-    // Uncompressed 64bpp (8 bytes/pixel)
-    case DXGI_FORMAT_R16G16B16A16_FLOAT: // 10
-    case DXGI_FORMAT_R16G16B16A16_UNORM: // 11
-        outInfo.BytesPerElementOrBlock = 8u;
-        outInfo.IsBlockCompressed = FALSE;
-        outInfo.IsSrgb = FALSE;
-        break;
-
-    // Uncompressed 32bpp (4 bytes/pixel)
-    case DXGI_FORMAT_R10G10B10A2_UNORM:  // 24
-    case DXGI_FORMAT_R8G8B8A8_UNORM:     // 28
-    case DXGI_FORMAT_R16G16_FLOAT:       // 34
-    case DXGI_FORMAT_R32_FLOAT:          // 41
-    case DXGI_FORMAT_B8G8R8A8_UNORM:     // 87
-        outInfo.BytesPerElementOrBlock = 4u;
-        outInfo.IsBlockCompressed = FALSE;
-        outInfo.IsSrgb = FALSE;
-        break;
-    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: // 29
-    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: // 91
-        outInfo.BytesPerElementOrBlock = 4u;
-        outInfo.IsBlockCompressed = FALSE;
-        outInfo.IsSrgb = TRUE;
-        break;
-
-    // Uncompressed 16bpp (2 bytes/pixel)
-    case DXGI_FORMAT_R8G8_UNORM:  // 49
-    case DXGI_FORMAT_R16_FLOAT:   // 54
-    case DXGI_FORMAT_R16_UNORM:   // 56
-        outInfo.BytesPerElementOrBlock = 2u;
-        outInfo.IsBlockCompressed = FALSE;
-        outInfo.IsSrgb = FALSE;
-        break;
-
-    // Uncompressed 8bpp (1 byte/pixel)
-    case DXGI_FORMAT_R8_UNORM:    // 61
-    case DXGI_FORMAT_A8_UNORM:    // 65
-        outInfo.BytesPerElementOrBlock = 1u;
-        outInfo.IsBlockCompressed = FALSE;
-        outInfo.IsSrgb = FALSE;
-        break;
-
-    default:
-        outInfo.IsRecognizedWorkspaceFormat = FALSE;
-        break;
+    for (const auto& m : kFormats) {
+        if (m.fmt == format) {
+            outInfo.ConcreteDesktopFormat = m.concrete;
+            outInfo.BytesPerElementOrBlock = m.bytes;
+            outInfo.IsBlockCompressed = m.bc;
+            outInfo.IsSrgb = m.srgb;
+            outInfo.IsRecognizedWorkspaceFormat = TRUE;
+            return;
+        }
     }
+    outInfo.IsRecognizedWorkspaceFormat = FALSE;
 }
 
 } // namespace
@@ -257,74 +201,24 @@ const DesktopRuntime& Runtime() noexcept
 DXGI_FORMAT ResolveMockQueryFormat(DXGI_FORMAT format, bool forDepthStencil, bool forUav) noexcept
 {
     switch (format) {
-    case DXGI_FORMAT_R32G8X24_TYPELESS:
-        return forDepthStencil ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT : DXGI_FORMAT_UNKNOWN;
-    case DXGI_FORMAT_R24G8_TYPELESS:
-        return forDepthStencil ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_UNKNOWN;
-    case DXGI_FORMAT_R32_TYPELESS:
-        return forDepthStencil ? DXGI_FORMAT_D32_FLOAT : (forUav ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R32_FLOAT);
-    case DXGI_FORMAT_R16_TYPELESS:
-        return forDepthStencil ? DXGI_FORMAT_D16_UNORM : (forUav ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R16_FLOAT);
-    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
-        return forDepthStencil ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32G32B32A32_FLOAT;
-    case DXGI_FORMAT_R32G32B32_TYPELESS:
-        return forDepthStencil ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32G32B32_FLOAT;
-    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-        return forDepthStencil ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R16G16B16A16_FLOAT;
-    case DXGI_FORMAT_R32G32_TYPELESS:
-        return forDepthStencil ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32G32_FLOAT;
-    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
-        return forDepthStencil ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R10G10B10A2_UNORM;
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-        return forDepthStencil ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R8G8B8A8_UNORM;
-    case DXGI_FORMAT_R16G16_TYPELESS:
-        return forDepthStencil ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R16G16_FLOAT;
-    case DXGI_FORMAT_R8G8_TYPELESS:
-        return forDepthStencil ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R8G8_UNORM;
-    case DXGI_FORMAT_R8_TYPELESS:
-        return forDepthStencil ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R8_UNORM;
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-        return forDepthStencil ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_B8G8R8A8_UNORM;
-    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
-        return forDepthStencil ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_B8G8R8X8_UNORM;
     case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
     case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
     case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
     case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-    case DXGI_FORMAT_BC1_TYPELESS:
-    case DXGI_FORMAT_BC2_TYPELESS:
-    case DXGI_FORMAT_BC3_TYPELESS:
-    case DXGI_FORMAT_BC4_TYPELESS:
-    case DXGI_FORMAT_BC5_TYPELESS:
-    case DXGI_FORMAT_BC6H_TYPELESS:
-    case DXGI_FORMAT_BC7_TYPELESS:
         return DXGI_FORMAT_UNKNOWN;
     default:
-        return format;
+        return pc_compat::ResolveScarlettQueryFormat(format, forDepthStencil, forUav);
     }
 }
 
 DXGI_FORMAT TranslateScarlettFormatToDesktop(DXGI_FORMAT format, ScarlettFormatUse use) noexcept
 {
-    switch (static_cast<UINT>(format)) {
-    case kScarlettDxgiFormatR10G10B10_7E3_A2_FLOAT:
-    case kScarlettDxgiFormatR10G10B10_6E4_A2_FLOAT:
-        return DXGI_FORMAT_R10G10B10A2_UNORM;
-    case kScarlettDxgiFormatD16_UNORM_S8_UINT:
-        if (use == ScarlettFormatUse::DepthStencil) {
-            return DXGI_FORMAT_D24_UNORM_S8_UINT;
-        }
-        if (use == ScarlettFormatUse::ShaderResource) {
-            return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-        }
-        return DXGI_FORMAT_R24G8_TYPELESS;
-    case kScarlettDxgiFormatR16_UNORM_X8_TYPELESS:
-        return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-    case kScarlettDxgiFormatX16_TYPELESS_G8_UINT:
-        return DXGI_FORMAT_X24_TYPELESS_G8_UINT;
-    default:
-        return format;
-    }
+    static_assert(static_cast<int>(ScarlettFormatUse::Resource) == static_cast<int>(pc_compat::ScarlettFormatUse::Resource) &&
+                  static_cast<int>(ScarlettFormatUse::RenderTarget) == static_cast<int>(pc_compat::ScarlettFormatUse::RenderTarget) &&
+                  static_cast<int>(ScarlettFormatUse::DepthStencil) == static_cast<int>(pc_compat::ScarlettFormatUse::DepthStencil) &&
+                  static_cast<int>(ScarlettFormatUse::ShaderResource) == static_cast<int>(pc_compat::ScarlettFormatUse::ShaderResource) &&
+                  static_cast<int>(ScarlettFormatUse::UnorderedAccess) == static_cast<int>(pc_compat::ScarlettFormatUse::UnorderedAccess));
+    return pc_compat::TranslateScarlettFormatToDesktop(format, static_cast<pc_compat::ScarlettFormatUse>(use));
 }
 
 void MarkScarlettClearResource(IUnknown* object)
@@ -394,372 +288,56 @@ ULONG STDMETHODCALLTYPE XboxDeviceProxy::Release()
     return remaining;
 }
 
-// ID3D12Object
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::GetPrivateData(REFGUID guid, UINT* pDataSize, void* pData)
-{
-    return realDevice_->GetPrivateData(guid, pDataSize, pData);
-}
+// ID3D12Object / ID3D12Device pure passthrough forwarding to realDevice_
+#define XDP_FWD(Ret, Name, Params, Args) \
+    Ret STDMETHODCALLTYPE XboxDeviceProxy::Name Params { return realDevice_->Name Args; }
+#define XDP_FWD_VOID(Name, Params, Args) \
+    void STDMETHODCALLTYPE XboxDeviceProxy::Name Params { realDevice_->Name Args; }
 
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::SetPrivateData(REFGUID guid, UINT DataSize, const void* pData)
-{
-    return realDevice_->SetPrivateData(guid, DataSize, pData);
-}
+XDP_FWD(HRESULT, GetPrivateData, (REFGUID guid, UINT* pDataSize, void* pData), (guid, pDataSize, pData))
+XDP_FWD(HRESULT, SetPrivateData, (REFGUID guid, UINT DataSize, const void* pData), (guid, DataSize, pData))
+XDP_FWD(HRESULT, SetPrivateDataInterface, (REFGUID guid, const IUnknown* pData), (guid, pData))
+XDP_FWD(HRESULT, SetName, (LPCWSTR Name), (Name))
+XDP_FWD(UINT, GetNodeCount, (), ())
+XDP_FWD(HRESULT, CreateCommandQueue, (const D3D12_COMMAND_QUEUE_DESC* pDesc, REFIID riid, void** ppCommandQueue), (pDesc, riid, ppCommandQueue))
+XDP_FWD(HRESULT, CreateCommandAllocator, (D3D12_COMMAND_LIST_TYPE type, REFIID riid, void** ppCommandAllocator), (type, riid, ppCommandAllocator))
+XDP_FWD(HRESULT, CreateGraphicsPipelineState, (const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pDesc, REFIID riid, void** ppPipelineState), (pDesc, riid, ppPipelineState))
+XDP_FWD(HRESULT, CreateComputePipelineState, (const D3D12_COMPUTE_PIPELINE_STATE_DESC* pDesc, REFIID riid, void** ppPipelineState), (pDesc, riid, ppPipelineState))
+XDP_FWD(HRESULT, CreateCommandList, (UINT nodeMask, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator* pCommandAllocator, ID3D12PipelineState* pInitialState, REFIID riid, void** ppCommandList), (nodeMask, type, pCommandAllocator, pInitialState, riid, ppCommandList))
+XDP_FWD(HRESULT, CheckFeatureSupport, (D3D12_FEATURE Feature, void* pFeatureSupportData, UINT FeatureSupportDataSize), (Feature, pFeatureSupportData, FeatureSupportDataSize))
+XDP_FWD(HRESULT, CreateDescriptorHeap, (const D3D12_DESCRIPTOR_HEAP_DESC* pDescriptorHeapDesc, REFIID riid, void** ppvHeap), (pDescriptorHeapDesc, riid, ppvHeap))
+XDP_FWD(UINT, GetDescriptorHandleIncrementSize, (D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapType), (DescriptorHeapType))
+XDP_FWD(HRESULT, CreateRootSignature, (UINT nodeMask, const void* pBlobWithRootSignature, SIZE_T blobLengthInBytes, REFIID riid, void** ppvRootSignature), (nodeMask, pBlobWithRootSignature, blobLengthInBytes, riid, ppvRootSignature))
+XDP_FWD_VOID(CreateConstantBufferView, (const D3D12_CONSTANT_BUFFER_VIEW_DESC* pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor), (pDesc, DestDescriptor))
+XDP_FWD_VOID(CreateShaderResourceView, (ID3D12Resource* pResource, const D3D12_SHADER_RESOURCE_VIEW_DESC* pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor), (pResource, pDesc, DestDescriptor))
+XDP_FWD_VOID(CreateUnorderedAccessView, (ID3D12Resource* pResource, ID3D12Resource* pCounterResource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor), (pResource, pCounterResource, pDesc, DestDescriptor))
+XDP_FWD_VOID(CreateRenderTargetView, (ID3D12Resource* pResource, const D3D12_RENDER_TARGET_VIEW_DESC* pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor), (pResource, pDesc, DestDescriptor))
+XDP_FWD_VOID(CreateDepthStencilView, (ID3D12Resource* pResource, const D3D12_DEPTH_STENCIL_VIEW_DESC* pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor), (pResource, pDesc, DestDescriptor))
+XDP_FWD_VOID(CreateSampler, (const D3D12_SAMPLER_DESC* pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor), (pDesc, DestDescriptor))
+XDP_FWD_VOID(CopyDescriptors, (UINT NumDestDescriptorRanges, const D3D12_CPU_DESCRIPTOR_HANDLE* pDestDescriptorRangeStarts, const UINT* pDestDescriptorRangeSizes, UINT NumSrcDescriptorRanges, const D3D12_CPU_DESCRIPTOR_HANDLE* pSrcDescriptorRangeStarts, const UINT* pSrcDescriptorRangeSizes, D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapsType), (NumDestDescriptorRanges, pDestDescriptorRangeStarts, pDestDescriptorRangeSizes, NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes, DescriptorHeapsType))
+XDP_FWD_VOID(CopyDescriptorsSimple, (UINT NumDescriptors, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptorRangeStart, D3D12_CPU_DESCRIPTOR_HANDLE SrcDescriptorRangeStart, D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapsType), (NumDescriptors, DestDescriptorRangeStart, SrcDescriptorRangeStart, DescriptorHeapsType))
+XDP_FWD(D3D12_RESOURCE_ALLOCATION_INFO, GetResourceAllocationInfo, (UINT visibleMask, UINT numResourceDescs, const D3D12_RESOURCE_DESC* pResourceDescs), (visibleMask, numResourceDescs, pResourceDescs))
+XDP_FWD(D3D12_HEAP_PROPERTIES, GetCustomHeapProperties, (UINT nodeMask, D3D12_HEAP_TYPE heapType), (nodeMask, heapType))
+XDP_FWD(HRESULT, CreateCommittedResource, (const D3D12_HEAP_PROPERTIES* pHeapProperties, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC* pDesc, D3D12_RESOURCE_STATES InitialResourceState, const D3D12_CLEAR_VALUE* pOptimizedClearValue, REFIID riidResource, void** ppvResource), (pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, riidResource, ppvResource))
+XDP_FWD(HRESULT, CreateHeap, (const D3D12_HEAP_DESC* pDesc, REFIID riid, void** ppvHeap), (pDesc, riid, ppvHeap))
+XDP_FWD(HRESULT, CreatePlacedResource, (ID3D12Heap* pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC* pDesc, D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE* pOptimizedClearValue, REFIID riid, void** ppvResource), (pHeap, HeapOffset, pDesc, InitialState, pOptimizedClearValue, riid, ppvResource))
+XDP_FWD(HRESULT, CreateReservedResource, (const D3D12_RESOURCE_DESC* pDesc, D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE* pOptimizedClearValue, REFIID riid, void** ppvResource), (pDesc, InitialState, pOptimizedClearValue, riid, ppvResource))
+XDP_FWD(HRESULT, CreateSharedHandle, (ID3D12DeviceChild* pObject, const SECURITY_ATTRIBUTES* pAttributes, DWORD Access, LPCWSTR Name, HANDLE* pHandle), (pObject, pAttributes, Access, Name, pHandle))
+XDP_FWD(HRESULT, OpenSharedHandle, (HANDLE NTHandle, REFIID riid, void** ppvObj), (NTHandle, riid, ppvObj))
+XDP_FWD(HRESULT, OpenSharedHandleByName, (LPCWSTR Name, DWORD Access, HANDLE* pNTHandle), (Name, Access, pNTHandle))
+XDP_FWD(HRESULT, MakeResident, (UINT NumObjects, ID3D12Pageable* const* ppObjects), (NumObjects, ppObjects))
+XDP_FWD(HRESULT, Evict, (UINT NumObjects, ID3D12Pageable* const* ppObjects), (NumObjects, ppObjects))
+XDP_FWD(HRESULT, CreateFence, (UINT64 InitialValue, D3D12_FENCE_FLAGS Flags, REFIID riid, void** ppFence), (InitialValue, Flags, riid, ppFence))
+XDP_FWD(HRESULT, GetDeviceRemovedReason, (), ())
+XDP_FWD_VOID(GetCopyableFootprints, (const D3D12_RESOURCE_DESC* pResourceDesc, UINT FirstSubresource, UINT NumSubresources, UINT64 BaseOffset, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* pLayouts, UINT* pNumRows, UINT64* pRowSizeInBytes, UINT64* pTotalBytes), (pResourceDesc, FirstSubresource, NumSubresources, BaseOffset, pLayouts, pNumRows, pRowSizeInBytes, pTotalBytes))
+XDP_FWD(HRESULT, CreateQueryHeap, (const D3D12_QUERY_HEAP_DESC* pDesc, REFIID riid, void** ppvHeap), (pDesc, riid, ppvHeap))
+XDP_FWD(HRESULT, SetStablePowerState, (BOOL Enable), (Enable))
+XDP_FWD(HRESULT, CreateCommandSignature, (const D3D12_COMMAND_SIGNATURE_DESC* pDesc, ID3D12RootSignature* pRootSignature, REFIID riid, void** ppvCommandSignature), (pDesc, pRootSignature, riid, ppvCommandSignature))
+XDP_FWD_VOID(GetResourceTiling, (ID3D12Resource* pTiledResource, UINT* pNumTilesForEntireResource, D3D12_PACKED_MIP_INFO* pPackedMipDesc, D3D12_TILE_SHAPE* pStandardTileShapeForNonPackedMips, UINT* pNumSubresourceTilings, UINT FirstSubresourceTilingToGet, D3D12_SUBRESOURCE_TILING* pSubresourceTilingsForNonPackedMips), (pTiledResource, pNumTilesForEntireResource, pPackedMipDesc, pStandardTileShapeForNonPackedMips, pNumSubresourceTilings, FirstSubresourceTilingToGet, pSubresourceTilingsForNonPackedMips))
+XDP_FWD(LUID, GetAdapterLuid, (), ())
 
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::SetPrivateDataInterface(REFGUID guid, const IUnknown* pData)
-{
-    return realDevice_->SetPrivateDataInterface(guid, pData);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::SetName(LPCWSTR Name)
-{
-    return realDevice_->SetName(Name);
-}
-
-// ID3D12Device
-UINT STDMETHODCALLTYPE XboxDeviceProxy::GetNodeCount()
-{
-    return realDevice_->GetNodeCount();
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::CreateCommandQueue(
-    const D3D12_COMMAND_QUEUE_DESC* pDesc,
-    REFIID riid,
-    void** ppCommandQueue)
-{
-    return realDevice_->CreateCommandQueue(pDesc, riid, ppCommandQueue);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::CreateCommandAllocator(
-    D3D12_COMMAND_LIST_TYPE type,
-    REFIID riid,
-    void** ppCommandAllocator)
-{
-    return realDevice_->CreateCommandAllocator(type, riid, ppCommandAllocator);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::CreateGraphicsPipelineState(
-    const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pDesc,
-    REFIID riid,
-    void** ppPipelineState)
-{
-    return realDevice_->CreateGraphicsPipelineState(pDesc, riid, ppPipelineState);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::CreateComputePipelineState(
-    const D3D12_COMPUTE_PIPELINE_STATE_DESC* pDesc,
-    REFIID riid,
-    void** ppPipelineState)
-{
-    return realDevice_->CreateComputePipelineState(pDesc, riid, ppPipelineState);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::CreateCommandList(
-    UINT nodeMask,
-    D3D12_COMMAND_LIST_TYPE type,
-    ID3D12CommandAllocator* pCommandAllocator,
-    ID3D12PipelineState* pInitialState,
-    REFIID riid,
-    void** ppCommandList)
-{
-    return realDevice_->CreateCommandList(
-        nodeMask, type, pCommandAllocator, pInitialState, riid, ppCommandList);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::CheckFeatureSupport(
-    D3D12_FEATURE Feature,
-    void* pFeatureSupportData,
-    UINT FeatureSupportDataSize)
-{
-    return realDevice_->CheckFeatureSupport(Feature, pFeatureSupportData, FeatureSupportDataSize);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::CreateDescriptorHeap(
-    const D3D12_DESCRIPTOR_HEAP_DESC* pDescriptorHeapDesc,
-    REFIID riid,
-    void** ppvHeap)
-{
-    return realDevice_->CreateDescriptorHeap(pDescriptorHeapDesc, riid, ppvHeap);
-}
-
-UINT STDMETHODCALLTYPE XboxDeviceProxy::GetDescriptorHandleIncrementSize(
-    D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapType)
-{
-    return realDevice_->GetDescriptorHandleIncrementSize(DescriptorHeapType);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::CreateRootSignature(
-    UINT nodeMask,
-    const void* pBlobWithRootSignature,
-    SIZE_T blobLengthInBytes,
-    REFIID riid,
-    void** ppvRootSignature)
-{
-    return realDevice_->CreateRootSignature(
-        nodeMask, pBlobWithRootSignature, blobLengthInBytes, riid, ppvRootSignature);
-}
-
-void STDMETHODCALLTYPE XboxDeviceProxy::CreateConstantBufferView(
-    const D3D12_CONSTANT_BUFFER_VIEW_DESC* pDesc,
-    D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor)
-{
-    realDevice_->CreateConstantBufferView(pDesc, DestDescriptor);
-}
-
-void STDMETHODCALLTYPE XboxDeviceProxy::CreateShaderResourceView(
-    ID3D12Resource* pResource,
-    const D3D12_SHADER_RESOURCE_VIEW_DESC* pDesc,
-    D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor)
-{
-    realDevice_->CreateShaderResourceView(pResource, pDesc, DestDescriptor);
-}
-
-void STDMETHODCALLTYPE XboxDeviceProxy::CreateUnorderedAccessView(
-    ID3D12Resource* pResource,
-    ID3D12Resource* pCounterResource,
-    const D3D12_UNORDERED_ACCESS_VIEW_DESC* pDesc,
-    D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor)
-{
-    realDevice_->CreateUnorderedAccessView(pResource, pCounterResource, pDesc, DestDescriptor);
-}
-
-void STDMETHODCALLTYPE XboxDeviceProxy::CreateRenderTargetView(
-    ID3D12Resource* pResource,
-    const D3D12_RENDER_TARGET_VIEW_DESC* pDesc,
-    D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor)
-{
-    realDevice_->CreateRenderTargetView(pResource, pDesc, DestDescriptor);
-}
-
-void STDMETHODCALLTYPE XboxDeviceProxy::CreateDepthStencilView(
-    ID3D12Resource* pResource,
-    const D3D12_DEPTH_STENCIL_VIEW_DESC* pDesc,
-    D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor)
-{
-    realDevice_->CreateDepthStencilView(pResource, pDesc, DestDescriptor);
-}
-
-void STDMETHODCALLTYPE XboxDeviceProxy::CreateSampler(
-    const D3D12_SAMPLER_DESC* pDesc,
-    D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor)
-{
-    realDevice_->CreateSampler(pDesc, DestDescriptor);
-}
-
-void STDMETHODCALLTYPE XboxDeviceProxy::CopyDescriptors(
-    UINT NumDestDescriptorRanges,
-    const D3D12_CPU_DESCRIPTOR_HANDLE* pDestDescriptorRangeStarts,
-    const UINT* pDestDescriptorRangeSizes,
-    UINT NumSrcDescriptorRanges,
-    const D3D12_CPU_DESCRIPTOR_HANDLE* pSrcDescriptorRangeStarts,
-    const UINT* pSrcDescriptorRangeSizes,
-    D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapsType)
-{
-    realDevice_->CopyDescriptors(
-        NumDestDescriptorRanges,
-        pDestDescriptorRangeStarts,
-        pDestDescriptorRangeSizes,
-        NumSrcDescriptorRanges,
-        pSrcDescriptorRangeStarts,
-        pSrcDescriptorRangeSizes,
-        DescriptorHeapsType);
-}
-
-void STDMETHODCALLTYPE XboxDeviceProxy::CopyDescriptorsSimple(
-    UINT NumDescriptors,
-    D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptorRangeStart,
-    D3D12_CPU_DESCRIPTOR_HANDLE SrcDescriptorRangeStart,
-    D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapsType)
-{
-    realDevice_->CopyDescriptorsSimple(
-        NumDescriptors, DestDescriptorRangeStart, SrcDescriptorRangeStart, DescriptorHeapsType);
-}
-
-D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE XboxDeviceProxy::GetResourceAllocationInfo(
-    UINT visibleMask,
-    UINT numResourceDescs,
-    const D3D12_RESOURCE_DESC* pResourceDescs)
-{
-    return realDevice_->GetResourceAllocationInfo(visibleMask, numResourceDescs, pResourceDescs);
-}
-
-D3D12_HEAP_PROPERTIES STDMETHODCALLTYPE XboxDeviceProxy::GetCustomHeapProperties(
-    UINT nodeMask,
-    D3D12_HEAP_TYPE heapType)
-{
-    return realDevice_->GetCustomHeapProperties(nodeMask, heapType);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::CreateCommittedResource(
-    const D3D12_HEAP_PROPERTIES* pHeapProperties,
-    D3D12_HEAP_FLAGS HeapFlags,
-    const D3D12_RESOURCE_DESC* pDesc,
-    D3D12_RESOURCE_STATES InitialResourceState,
-    const D3D12_CLEAR_VALUE* pOptimizedClearValue,
-    REFIID riidResource,
-    void** ppvResource)
-{
-    return realDevice_->CreateCommittedResource(
-        pHeapProperties,
-        HeapFlags,
-        pDesc,
-        InitialResourceState,
-        pOptimizedClearValue,
-        riidResource,
-        ppvResource);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::CreateHeap(
-    const D3D12_HEAP_DESC* pDesc,
-    REFIID riid,
-    void** ppvHeap)
-{
-    return realDevice_->CreateHeap(pDesc, riid, ppvHeap);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::CreatePlacedResource(
-    ID3D12Heap* pHeap,
-    UINT64 HeapOffset,
-    const D3D12_RESOURCE_DESC* pDesc,
-    D3D12_RESOURCE_STATES InitialState,
-    const D3D12_CLEAR_VALUE* pOptimizedClearValue,
-    REFIID riid,
-    void** ppvResource)
-{
-    return realDevice_->CreatePlacedResource(
-        pHeap, HeapOffset, pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::CreateReservedResource(
-    const D3D12_RESOURCE_DESC* pDesc,
-    D3D12_RESOURCE_STATES InitialState,
-    const D3D12_CLEAR_VALUE* pOptimizedClearValue,
-    REFIID riid,
-    void** ppvResource)
-{
-    return realDevice_->CreateReservedResource(
-        pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::CreateSharedHandle(
-    ID3D12DeviceChild* pObject,
-    const SECURITY_ATTRIBUTES* pAttributes,
-    DWORD Access,
-    LPCWSTR Name,
-    HANDLE* pHandle)
-{
-    return realDevice_->CreateSharedHandle(pObject, pAttributes, Access, Name, pHandle);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::OpenSharedHandle(
-    HANDLE NTHandle,
-    REFIID riid,
-    void** ppvObj)
-{
-    return realDevice_->OpenSharedHandle(NTHandle, riid, ppvObj);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::OpenSharedHandleByName(
-    LPCWSTR Name,
-    DWORD Access,
-    HANDLE* pNTHandle)
-{
-    return realDevice_->OpenSharedHandleByName(Name, Access, pNTHandle);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::MakeResident(
-    UINT NumObjects,
-    ID3D12Pageable* const* ppObjects)
-{
-    return realDevice_->MakeResident(NumObjects, ppObjects);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::Evict(
-    UINT NumObjects,
-    ID3D12Pageable* const* ppObjects)
-{
-    return realDevice_->Evict(NumObjects, ppObjects);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::CreateFence(
-    UINT64 InitialValue,
-    D3D12_FENCE_FLAGS Flags,
-    REFIID riid,
-    void** ppFence)
-{
-    return realDevice_->CreateFence(InitialValue, Flags, riid, ppFence);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::GetDeviceRemovedReason()
-{
-    return realDevice_->GetDeviceRemovedReason();
-}
-
-void STDMETHODCALLTYPE XboxDeviceProxy::GetCopyableFootprints(
-    const D3D12_RESOURCE_DESC* pResourceDesc,
-    UINT FirstSubresource,
-    UINT NumSubresources,
-    UINT64 BaseOffset,
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT* pLayouts,
-    UINT* pNumRows,
-    UINT64* pRowSizeInBytes,
-    UINT64* pTotalBytes)
-{
-    realDevice_->GetCopyableFootprints(
-        pResourceDesc,
-        FirstSubresource,
-        NumSubresources,
-        BaseOffset,
-        pLayouts,
-        pNumRows,
-        pRowSizeInBytes,
-        pTotalBytes);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::CreateQueryHeap(
-    const D3D12_QUERY_HEAP_DESC* pDesc,
-    REFIID riid,
-    void** ppvHeap)
-{
-    return realDevice_->CreateQueryHeap(pDesc, riid, ppvHeap);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::SetStablePowerState(BOOL Enable)
-{
-    return realDevice_->SetStablePowerState(Enable);
-}
-
-HRESULT STDMETHODCALLTYPE XboxDeviceProxy::CreateCommandSignature(
-    const D3D12_COMMAND_SIGNATURE_DESC* pDesc,
-    ID3D12RootSignature* pRootSignature,
-    REFIID riid,
-    void** ppvCommandSignature)
-{
-    return realDevice_->CreateCommandSignature(pDesc, pRootSignature, riid, ppvCommandSignature);
-}
-
-void STDMETHODCALLTYPE XboxDeviceProxy::GetResourceTiling(
-    ID3D12Resource* pTiledResource,
-    UINT* pNumTilesForEntireResource,
-    D3D12_PACKED_MIP_INFO* pPackedMipDesc,
-    D3D12_TILE_SHAPE* pStandardTileShapeForNonPackedMips,
-    UINT* pNumSubresourceTilings,
-    UINT FirstSubresourceTilingToGet,
-    D3D12_SUBRESOURCE_TILING* pSubresourceTilingsForNonPackedMips)
-{
-    realDevice_->GetResourceTiling(
-        pTiledResource,
-        pNumTilesForEntireResource,
-        pPackedMipDesc,
-        pStandardTileShapeForNonPackedMips,
-        pNumSubresourceTilings,
-        FirstSubresourceTilingToGet,
-        pSubresourceTilingsForNonPackedMips);
-}
-
-LUID STDMETHODCALLTYPE XboxDeviceProxy::GetAdapterLuid()
-{
-    return realDevice_->GetAdapterLuid();
-}
+#undef XDP_FWD
+#undef XDP_FWD_VOID
 
 // ID3D12XboxDeviceCompat
 HRESULT STDMETHODCALLTYPE XboxDeviceProxy::GetCreateParameters(
@@ -943,122 +521,6 @@ struct DredReportSink {
     }
 };
 
-const char* DeviceRemovedReasonName(HRESULT hr) noexcept
-{
-    switch (hr) {
-    case S_OK: return "S_OK";
-    case DXGI_ERROR_DEVICE_HUNG: return "DXGI_ERROR_DEVICE_HUNG";
-    case DXGI_ERROR_DEVICE_REMOVED: return "DXGI_ERROR_DEVICE_REMOVED";
-    case DXGI_ERROR_DEVICE_RESET: return "DXGI_ERROR_DEVICE_RESET";
-    case DXGI_ERROR_DRIVER_INTERNAL_ERROR: return "DXGI_ERROR_DRIVER_INTERNAL_ERROR";
-    case DXGI_ERROR_INVALID_CALL: return "DXGI_ERROR_INVALID_CALL";
-    case E_OUTOFMEMORY: return "E_OUTOFMEMORY";
-    default: return "OTHER";
-    }
-}
-
-#if defined(__ID3D12DeviceRemovedExtendedData_INTERFACE_DEFINED__)
-const char* AutoBreadcrumbOpName(D3D12_AUTO_BREADCRUMB_OP op) noexcept
-{
-    switch (op) {
-    case D3D12_AUTO_BREADCRUMB_OP_SETMARKER: return "SetMarker";
-    case D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT: return "BeginEvent";
-    case D3D12_AUTO_BREADCRUMB_OP_ENDEVENT: return "EndEvent";
-    case D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED: return "DrawInstanced";
-    case D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED: return "DrawIndexedInstanced";
-    case D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT: return "ExecuteIndirect";
-    case D3D12_AUTO_BREADCRUMB_OP_DISPATCH: return "Dispatch";
-    case D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION: return "CopyBufferRegion";
-    case D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION: return "CopyTextureRegion";
-    case D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE: return "CopyResource";
-    case D3D12_AUTO_BREADCRUMB_OP_COPYTILES: return "CopyTiles";
-    case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE: return "ResolveSubresource";
-    case D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW: return "ClearRenderTargetView";
-    case D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW: return "ClearUnorderedAccessView";
-    case D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW: return "ClearDepthStencilView";
-    case D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER: return "ResourceBarrier";
-    case D3D12_AUTO_BREADCRUMB_OP_EXECUTEBUNDLE: return "ExecuteBundle";
-    case D3D12_AUTO_BREADCRUMB_OP_PRESENT: return "Present";
-    case D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA: return "ResolveQueryData";
-    case D3D12_AUTO_BREADCRUMB_OP_BEGINSUBMISSION: return "BeginSubmission";
-    case D3D12_AUTO_BREADCRUMB_OP_ENDSUBMISSION: return "EndSubmission";
-    case D3D12_AUTO_BREADCRUMB_OP_DECODEFRAME: return "DecodeFrame";
-    case D3D12_AUTO_BREADCRUMB_OP_PROCESSFRAMES: return "ProcessFrames";
-    case D3D12_AUTO_BREADCRUMB_OP_ATOMICCOPYBUFFERUINT: return "AtomicCopyBufferUINT";
-    case D3D12_AUTO_BREADCRUMB_OP_ATOMICCOPYBUFFERUINT64: return "AtomicCopyBufferUINT64";
-    case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCEREGION: return "ResolveSubresourceRegion";
-    case D3D12_AUTO_BREADCRUMB_OP_WRITEBUFFERIMMEDIATE: return "WriteBufferImmediate";
-    case D3D12_AUTO_BREADCRUMB_OP_DECODEFRAME1: return "DecodeFrame1";
-    case D3D12_AUTO_BREADCRUMB_OP_SETPROTECTEDRESOURCESESSION: return "SetProtectedResourceSession";
-    case D3D12_AUTO_BREADCRUMB_OP_DECODEFRAME2: return "DecodeFrame2";
-    case D3D12_AUTO_BREADCRUMB_OP_PROCESSFRAMES1: return "ProcessFrames1";
-    case D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE: return "BuildRaytracingAS";
-    case D3D12_AUTO_BREADCRUMB_OP_EMITRAYTRACINGACCELERATIONSTRUCTUREPOSTBUILDINFO: return "EmitRaytracingASPostbuildInfo";
-    case D3D12_AUTO_BREADCRUMB_OP_COPYRAYTRACINGACCELERATIONSTRUCTURE: return "CopyRaytracingAS";
-    case D3D12_AUTO_BREADCRUMB_OP_DISPATCHRAYS: return "DispatchRays";
-    case D3D12_AUTO_BREADCRUMB_OP_INITIALIZEMETACOMMAND: return "InitializeMetaCommand";
-    case D3D12_AUTO_BREADCRUMB_OP_EXECUTEMETACOMMAND: return "ExecuteMetaCommand";
-    case D3D12_AUTO_BREADCRUMB_OP_ESTIMATEMOTION: return "EstimateMotion";
-    case D3D12_AUTO_BREADCRUMB_OP_RESOLVEMOTIONVECTORHEAP: return "ResolveMotionVectorHeap";
-    case D3D12_AUTO_BREADCRUMB_OP_SETPIPELINESTATE1: return "SetPipelineState1";
-    case D3D12_AUTO_BREADCRUMB_OP_INITIALIZEEXTENSIONCOMMAND: return "InitializeExtensionCommand";
-    case D3D12_AUTO_BREADCRUMB_OP_EXECUTEEXTENSIONCOMMAND: return "ExecuteExtensionCommand";
-    case D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH: return "DispatchMesh";
-    case D3D12_AUTO_BREADCRUMB_OP_ENCODEFRAME: return "EncodeFrame";
-    case D3D12_AUTO_BREADCRUMB_OP_RESOLVEENCODEROUTPUTMETADATA: return "ResolveEncoderOutputMetadata";
-    case D3D12_AUTO_BREADCRUMB_OP_BARRIER: return "Barrier";
-    case D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST: return "BeginCommandList";
-    case D3D12_AUTO_BREADCRUMB_OP_DISPATCHGRAPH: return "DispatchGraph";
-    case D3D12_AUTO_BREADCRUMB_OP_SETPROGRAM: return "SetProgram";
-    default: return "UnknownOp";
-    }
-}
-
-const char* DredAllocationTypeName(D3D12_DRED_ALLOCATION_TYPE type) noexcept
-{
-    switch (type) {
-    case D3D12_DRED_ALLOCATION_TYPE_COMMAND_QUEUE: return "CommandQueue";
-    case D3D12_DRED_ALLOCATION_TYPE_COMMAND_ALLOCATOR: return "CommandAllocator";
-    case D3D12_DRED_ALLOCATION_TYPE_PIPELINE_STATE: return "PipelineState";
-    case D3D12_DRED_ALLOCATION_TYPE_COMMAND_LIST: return "CommandList";
-    case D3D12_DRED_ALLOCATION_TYPE_FENCE: return "Fence";
-    case D3D12_DRED_ALLOCATION_TYPE_DESCRIPTOR_HEAP: return "DescriptorHeap";
-    case D3D12_DRED_ALLOCATION_TYPE_HEAP: return "Heap";
-    case D3D12_DRED_ALLOCATION_TYPE_QUERY_HEAP: return "QueryHeap";
-    case D3D12_DRED_ALLOCATION_TYPE_COMMAND_SIGNATURE: return "CommandSignature";
-    case D3D12_DRED_ALLOCATION_TYPE_PIPELINE_LIBRARY: return "PipelineLibrary";
-    case D3D12_DRED_ALLOCATION_TYPE_VIDEO_DECODER: return "VideoDecoder";
-    case D3D12_DRED_ALLOCATION_TYPE_VIDEO_PROCESSOR: return "VideoProcessor";
-    case D3D12_DRED_ALLOCATION_TYPE_RESOURCE: return "Resource";
-    case D3D12_DRED_ALLOCATION_TYPE_PASS: return "Pass";
-    case D3D12_DRED_ALLOCATION_TYPE_CRYPTOSESSION: return "CryptoSession";
-    case D3D12_DRED_ALLOCATION_TYPE_CRYPTOSESSIONPOLICY: return "CryptoSessionPolicy";
-    case D3D12_DRED_ALLOCATION_TYPE_PROTECTEDRESOURCESESSION: return "ProtectedResourceSession";
-    case D3D12_DRED_ALLOCATION_TYPE_VIDEO_DECODER_HEAP: return "VideoDecoderHeap";
-    case D3D12_DRED_ALLOCATION_TYPE_COMMAND_POOL: return "CommandPool";
-    case D3D12_DRED_ALLOCATION_TYPE_COMMAND_RECORDER: return "CommandRecorder";
-    case D3D12_DRED_ALLOCATION_TYPE_STATE_OBJECT: return "StateObject";
-    case D3D12_DRED_ALLOCATION_TYPE_METACOMMAND: return "MetaCommand";
-    case D3D12_DRED_ALLOCATION_TYPE_SCHEDULINGGROUP: return "SchedulingGroup";
-    case D3D12_DRED_ALLOCATION_TYPE_INVALID: return "Invalid";
-    default: return "Unknown";
-    }
-}
-
-#if defined(__ID3D12DeviceRemovedExtendedData2_INTERFACE_DEFINED__)
-const char* DredDeviceStateName(D3D12_DRED_DEVICE_STATE state) noexcept
-{
-    switch (state) {
-    case D3D12_DRED_DEVICE_STATE_UNKNOWN: return "Unknown";
-    case D3D12_DRED_DEVICE_STATE_HUNG: return "Hung";
-    case D3D12_DRED_DEVICE_STATE_FAULT: return "Fault";
-    case D3D12_DRED_DEVICE_STATE_PAGEFAULT: return "PageFault";
-    default: return "Other";
-    }
-}
-#endif
-#endif
-
 #if defined(__ID3D12InfoQueue_INTERFACE_DEFINED__)
 const char* InfoQueueSeverityName(D3D12_MESSAGE_SEVERITY sev) noexcept
 {
@@ -1069,352 +531,6 @@ const char* InfoQueueSeverityName(D3D12_MESSAGE_SEVERITY sev) noexcept
     case D3D12_MESSAGE_SEVERITY_INFO: return "INFO";
     case D3D12_MESSAGE_SEVERITY_MESSAGE: return "MESSAGE";
     default: return "UNKNOWN";
-    }
-}
-#endif
-
-__declspec(noinline) void SafeFormatDebugName(
-    const char* nameA, const wchar_t* nameW, char* out, size_t outCap) noexcept
-{
-    if (!out || outCap == 0u) {
-        return;
-    }
-    out[0] = '\0';
-    size_t written = 0u;
-    __try {
-        if (nameA && nameA[0] != '\0') {
-            for (size_t i = 0u; i + 1u < outCap && nameA[i] != '\0'; ++i) {
-                const unsigned char ch = static_cast<unsigned char>(nameA[i]);
-                out[written++] = (ch >= 0x20u && ch <= 0x7Eu) ? static_cast<char>(ch) : '?';
-            }
-            out[written] = '\0';
-        } else if (nameW && nameW[0] != L'\0') {
-            for (size_t i = 0u; i + 1u < outCap && nameW[i] != L'\0'; ++i) {
-                const wchar_t wc = nameW[i];
-                out[written++] = (wc >= 0x20 && wc <= 0x7E) ? static_cast<char>(wc) : '?';
-            }
-            out[written] = '\0';
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        written = 0u;
-        out[0] = '\0';
-    }
-    if (written == 0u) {
-        std::snprintf(out, outCap, "<unnamed>");
-    }
-}
-
-#if defined(__ID3D12DeviceRemovedExtendedData_INTERFACE_DEFINED__)
-template<class NodeT>
-__declspec(noinline) void SafeDumpDredAllocNodeList(
-    const char* label,
-    const NodeT* head,
-    DredReportSink* sink) noexcept
-{
-    if (!sink || !label) {
-        return;
-    }
-    constexpr uint32_t kMaxAllocNodes = 32u;
-    uint32_t count = 0u;
-    const NodeT* node = head;
-    __try {
-        while (node && count < kMaxAllocNodes) {
-            char objName[128]{};
-            SafeFormatDebugName(node->ObjectNameA, node->ObjectNameW, objName, sizeof(objName));
-            if constexpr (requires(const NodeT* n) { n->pObject; }) {
-                sink->AppendFmt(
-                    "  %s[%u] type=%s(%u) name=\"%s\" obj=0x%p\r\n",
-                    label,
-                    count,
-                    DredAllocationTypeName(node->AllocationType),
-                    static_cast<unsigned>(node->AllocationType),
-                    objName,
-                    static_cast<const void*>(node->pObject));
-            } else {
-                sink->AppendFmt(
-                    "  %s[%u] type=%s(%u) name=\"%s\"\r\n",
-                    label,
-                    count,
-                    DredAllocationTypeName(node->AllocationType),
-                    static_cast<unsigned>(node->AllocationType),
-                    objName);
-            }
-            node = node->pNext;
-            ++count;
-        }
-        if (node != nullptr) {
-            sink->AppendFmt("  %s truncated after %u nodes\r\n", label, kMaxAllocNodes);
-        } else if (count == 0u) {
-            sink->AppendFmt("  %s count=0\r\n", label);
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        sink->AppendFmt("  %s exception after %u nodes\r\n", label, count);
-    }
-}
-
-template<class BreadcrumbNodeT>
-__declspec(noinline) void SafeDumpDredBreadcrumbsList(
-    const BreadcrumbNodeT* head,
-    DredReportSink* sink) noexcept
-{
-    if (!sink) {
-        return;
-    }
-    if (!head) {
-        sink->AppendFmt("DRED_BREADCRUMB nodes=0\r\n");
-        return;
-    }
-    constexpr uint32_t kMaxBreadcrumbNodes = 16u;
-    constexpr uint32_t kMaxBreadcrumbScan = 16384u;
-    constexpr UINT32 kBreadcrumbWindowHalf = 6u;
-    const BreadcrumbNodeT* selected[kMaxBreadcrumbNodes]{};
-    uint32_t selectedCount = 0u;
-    uint32_t scanned = 0u;
-    const BreadcrumbNodeT* node = head;
-    for (; node && scanned < kMaxBreadcrumbScan; node = node->pNext, ++scanned) {
-        const UINT32 done = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0u;
-        if (done > 0u && done < node->BreadcrumbCount && selectedCount < kMaxBreadcrumbNodes) {
-            selected[selectedCount++] = node;
-        }
-    }
-    if (selectedCount == 0u) {
-        for (node = head; node && selectedCount < kMaxBreadcrumbNodes; node = node->pNext) {
-            selected[selectedCount++] = node;
-        }
-    }
-    sink->AppendFmt("DRED_BREADCRUMB scanned=%u selected=%u\r\n", scanned, selectedCount);
-    for (uint32_t nodeIndex = 0u; nodeIndex < selectedCount; ++nodeIndex) {
-        node = selected[nodeIndex];
-        char listName[128]{};
-        char queueName[128]{};
-        SafeFormatDebugName(
-            node->pCommandListDebugNameA, node->pCommandListDebugNameW,
-            listName, sizeof(listName));
-        SafeFormatDebugName(
-            node->pCommandQueueDebugNameA, node->pCommandQueueDebugNameW,
-            queueName, sizeof(queueName));
-        const UINT32 count = node->BreadcrumbCount;
-        const bool hasLast = (node->pLastBreadcrumbValue != nullptr);
-        const UINT32 lastVal = hasLast ? *node->pLastBreadcrumbValue : 0u;
-        sink->AppendFmt(
-            "DRED_BREADCRUMB node[%u] list=\"%s\" (0x%p) queue=\"%s\" (0x%p) count=%u lastVal=%u%s\r\n",
-            nodeIndex,
-            listName,
-            static_cast<const void*>(node->pCommandList),
-            queueName,
-            static_cast<const void*>(node->pCommandQueue),
-            static_cast<unsigned>(count),
-            static_cast<unsigned>(lastVal),
-            hasLast ? "" : " (null-ptr)");
-        const UINT32 pivot = hasLast ? ((lastVal <= count) ? lastVal : count) : 0u;
-        const UINT32 winStart = (pivot > kBreadcrumbWindowHalf) ? (pivot - kBreadcrumbWindowHalf) : 0u;
-        const UINT32 winEnd = (count - pivot > kBreadcrumbWindowHalf) ? (pivot + kBreadcrumbWindowHalf) : count;
-        if (node->pCommandHistory && count > 0u) {
-            if (hasLast && pivot < count) {
-                const D3D12_AUTO_BREADCRUMB_OP pivotOp = node->pCommandHistory[pivot];
-                UINT32 dispatches = 0u;
-                UINT32 dispatchOrdinal = 0u;
-                UINT32 indirects = 0u;
-                UINT32 indirectOrdinal = 0u;
-                UINT32 meshDispatches = 0u;
-                UINT32 meshOrdinal = 0u;
-                UINT32 legacyBarriers = 0u;
-                UINT32 enhancedBarriers = 0u;
-                for (UINT32 i = 0u; i < count; ++i) {
-                    const auto op = node->pCommandHistory[i];
-                    if (op == D3D12_AUTO_BREADCRUMB_OP_DISPATCH) {
-                        dispatches += 1u;
-                        if (i == pivot) {
-                            dispatchOrdinal = dispatches;
-                        }
-                    } else if (op == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT) {
-                        indirects += 1u;
-                        if (i == pivot) {
-                            indirectOrdinal = indirects;
-                        }
-                    } else if (op == D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH) {
-                        meshDispatches += 1u;
-                        if (i == pivot) {
-                            meshOrdinal = meshDispatches;
-                        }
-                    } else if (op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER) {
-                        legacyBarriers += 1u;
-                    } else if (op == D3D12_AUTO_BREADCRUMB_OP_BARRIER) {
-                        enhancedBarriers += 1u;
-                    }
-                }
-                if (pivotOp == D3D12_AUTO_BREADCRUMB_OP_DISPATCH ||
-                    pivotOp == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT ||
-                    pivotOp == D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH ||
-                    enhancedBarriers != 0u) {
-                    sink->AppendFmt(
-                        "  summary pivot=%s(%u) dispatch=%u/%u indirect=%u/%u mesh=%u/%u barriers(leg=%u enh=%u)\r\n",
-                        AutoBreadcrumbOpName(pivotOp),
-                        static_cast<unsigned>(pivotOp),
-                        dispatchOrdinal, dispatches,
-                        indirectOrdinal, indirects,
-                        meshOrdinal, meshDispatches,
-                        legacyBarriers, enhancedBarriers);
-                }
-            }
-            for (UINT32 i = winStart; i < winEnd; ++i) {
-                const D3D12_AUTO_BREADCRUMB_OP op = node->pCommandHistory[i];
-                const char* stateTag = !hasLast ? "OP"
-                    : ((i < pivot) ? "DONE" : ((i == pivot) ? "NEXT" : "PEND"));
-                sink->AppendFmt(
-                    "  op[%u] %s %s(%u)\r\n",
-                    static_cast<unsigned>(i),
-                    stateTag,
-                    AutoBreadcrumbOpName(op),
-                    static_cast<unsigned>(op));
-            }
-        }
-        if constexpr (requires(const BreadcrumbNodeT* n) { n->BreadcrumbContextsCount; n->pBreadcrumbContexts; }) {
-            if (node->pBreadcrumbContexts && node->BreadcrumbContextsCount > 0u) {
-                constexpr UINT32 kMaxContexts = 16u;
-                UINT32 emitted = 0u;
-                for (UINT32 c = 0u; c < node->BreadcrumbContextsCount && emitted < kMaxContexts; ++c) {
-                    const D3D12_DRED_BREADCRUMB_CONTEXT& ctx = node->pBreadcrumbContexts[c];
-                    if (ctx.BreadcrumbIndex >= winStart && ctx.BreadcrumbIndex <= winEnd) {
-                        char ctxStr[128]{};
-                        SafeFormatDebugName(nullptr, ctx.pContextString, ctxStr, sizeof(ctxStr));
-                        sink->AppendFmt(
-                            "  ctx op[%u] \"%s\"\r\n",
-                            static_cast<unsigned>(ctx.BreadcrumbIndex),
-                            ctxStr);
-                        ++emitted;
-                    }
-                }
-            }
-        }
-    }
-}
-
-__declspec(noinline) void SafeDumpDredData(ID3D12Device* dev, DredReportSink* sink) noexcept
-{
-    if (!dev || !sink) {
-        return;
-    }
-    ID3D12DeviceRemovedExtendedData* dred = nullptr;
-#if defined(__ID3D12DeviceRemovedExtendedData1_INTERFACE_DEFINED__)
-    ID3D12DeviceRemovedExtendedData1* dred1 = nullptr;
-#endif
-#if defined(__ID3D12DeviceRemovedExtendedData2_INTERFACE_DEFINED__)
-    ID3D12DeviceRemovedExtendedData2* dred2 = nullptr;
-#endif
-    __try {
-        HRESULT qiHr = E_NOINTERFACE;
-#if defined(__ID3D12DeviceRemovedExtendedData2_INTERFACE_DEFINED__)
-        qiHr = dev->QueryInterface(
-            __uuidof(ID3D12DeviceRemovedExtendedData2),
-            reinterpret_cast<void**>(&dred2));
-        if (SUCCEEDED(qiHr) && dred2) {
-            dred1 = dred2;
-            dred = dred2;
-        }
-#endif
-#if defined(__ID3D12DeviceRemovedExtendedData1_INTERFACE_DEFINED__)
-        if (!dred) {
-            qiHr = dev->QueryInterface(
-                __uuidof(ID3D12DeviceRemovedExtendedData1),
-                reinterpret_cast<void**>(&dred1));
-            if (SUCCEEDED(qiHr) && dred1) {
-                dred = dred1;
-            }
-        }
-#endif
-        if (!dred) {
-            qiHr = dev->QueryInterface(
-                __uuidof(ID3D12DeviceRemovedExtendedData),
-                reinterpret_cast<void**>(&dred));
-        }
-        if (FAILED(qiHr) || !dred) {
-            sink->AppendFmt("DRED unavailable qiHr=0x%08lX\r\n", static_cast<DWORD>(qiHr));
-            return;
-        }
-
-#if defined(__ID3D12DeviceRemovedExtendedData2_INTERFACE_DEFINED__)
-        if (dred2) {
-            const D3D12_DRED_DEVICE_STATE devState = dred2->GetDeviceState();
-            sink->AppendFmt(
-                "DRED_DEVICE_STATE state=%s(%u)\r\n",
-                DredDeviceStateName(devState),
-                static_cast<unsigned>(devState));
-        }
-#endif
-
-        bool abDumped = false;
-#if defined(__ID3D12DeviceRemovedExtendedData1_INTERFACE_DEFINED__)
-        if (dred1) {
-            D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 abOut1{};
-            const HRESULT ab1Hr = dred1->GetAutoBreadcrumbsOutput1(&abOut1);
-            if (SUCCEEDED(ab1Hr)) {
-                SafeDumpDredBreadcrumbsList(abOut1.pHeadAutoBreadcrumbNode, sink);
-                abDumped = true;
-            }
-        }
-#endif
-        if (!abDumped) {
-            D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT abOut{};
-            const HRESULT abHr = dred->GetAutoBreadcrumbsOutput(&abOut);
-            if (FAILED(abHr)) {
-                sink->AppendFmt("DRED_BREADCRUMB unavailable hr=0x%08lX\r\n", static_cast<DWORD>(abHr));
-            } else {
-                SafeDumpDredBreadcrumbsList(abOut.pHeadAutoBreadcrumbNode, sink);
-            }
-        }
-
-        bool pfDumped = false;
-#if defined(__ID3D12DeviceRemovedExtendedData2_INTERFACE_DEFINED__)
-        if (dred2) {
-            D3D12_DRED_PAGE_FAULT_OUTPUT2 pfOut2{};
-            const HRESULT pf2Hr = dred2->GetPageFaultAllocationOutput2(&pfOut2);
-            if (SUCCEEDED(pf2Hr)) {
-                sink->AppendFmt(
-                    "DRED_PAGE_FAULT va=0x%016llX flags=0x%X api=v2\r\n",
-                    static_cast<unsigned long long>(pfOut2.PageFaultVA),
-                    static_cast<unsigned>(pfOut2.PageFaultFlags));
-                SafeDumpDredAllocNodeList("existing", pfOut2.pHeadExistingAllocationNode, sink);
-                SafeDumpDredAllocNodeList("recentFreed", pfOut2.pHeadRecentFreedAllocationNode, sink);
-                pfDumped = true;
-            }
-        }
-#endif
-#if defined(__ID3D12DeviceRemovedExtendedData1_INTERFACE_DEFINED__)
-        if (!pfDumped && dred1) {
-            D3D12_DRED_PAGE_FAULT_OUTPUT1 pfOut1{};
-            const HRESULT pf1Hr = dred1->GetPageFaultAllocationOutput1(&pfOut1);
-            if (SUCCEEDED(pf1Hr)) {
-                sink->AppendFmt(
-                    "DRED_PAGE_FAULT va=0x%016llX api=v1\r\n",
-                    static_cast<unsigned long long>(pfOut1.PageFaultVA));
-                SafeDumpDredAllocNodeList("existing", pfOut1.pHeadExistingAllocationNode, sink);
-                SafeDumpDredAllocNodeList("recentFreed", pfOut1.pHeadRecentFreedAllocationNode, sink);
-                pfDumped = true;
-            }
-        }
-#endif
-        if (!pfDumped) {
-            D3D12_DRED_PAGE_FAULT_OUTPUT pfOut{};
-            const HRESULT pfHr = dred->GetPageFaultAllocationOutput(&pfOut);
-            if (FAILED(pfHr)) {
-                sink->AppendFmt("DRED_PAGE_FAULT unavailable hr=0x%08lX\r\n", static_cast<DWORD>(pfHr));
-            } else {
-                sink->AppendFmt(
-                    "DRED_PAGE_FAULT va=0x%016llX api=v0\r\n",
-                    static_cast<unsigned long long>(pfOut.PageFaultVA));
-                SafeDumpDredAllocNodeList("existing", pfOut.pHeadExistingAllocationNode, sink);
-                SafeDumpDredAllocNodeList("recentFreed", pfOut.pHeadRecentFreedAllocationNode, sink);
-            }
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        sink->AppendFmt("DRED exception caught while reading DRED buffers\r\n");
-    }
-    if (dred) {
-        __try {
-            dred->Release();
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-        }
     }
 }
 #endif
@@ -1784,6 +900,27 @@ void DumpOtherThreadsCrashForensics(HANDLE h, DWORD crashingTid) noexcept
     VirtualFree(scratch, 0u, MEM_RELEASE);
 }
 
+// Stack-only (heap-allocation-free) sidecar file opener for crash & DRED forensics.
+HANDLE OpenTelemetrySidecarFile(const wchar_t* suffix, DWORD disposition, bool seekEnd) noexcept
+{
+    wchar_t telPath[1024]{};
+    const DWORD len = GetEnvironmentVariableW(
+        L"PC_COMPAT_TELEMETRY_FILE", telPath, static_cast<DWORD>(std::size(telPath) - 16u));
+    if (len == 0u || len >= std::size(telPath) - 16u) {
+        return INVALID_HANDLE_VALUE;
+    }
+    wchar_t outPath[1040]{};
+    std::swprintf(outPath, std::size(outPath), L"%ls%ls", telPath, suffix);
+    HANDLE h = CreateFileW(
+        outPath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+        disposition, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+    if (h != INVALID_HANDLE_VALUE && seekEnd) {
+        LARGE_INTEGER zeroOffset{};
+        SetFilePointerEx(h, zeroOffset, nullptr, FILE_END);
+    }
+    return h;
+}
+
 void WriteCrashForensicsReport(EXCEPTION_POINTERS* ep, const char* sourceTag) noexcept
 {
     if (!ep || !ep->ExceptionRecord) {
@@ -1792,16 +929,7 @@ void WriteCrashForensicsReport(EXCEPTION_POINTERS* ep, const char* sourceTag) no
     if (g_crashLoggedOnce.exchange(1, std::memory_order_acq_rel) != 0) {
         return;
     }
-    wchar_t telPath[1024]{};
-    const DWORD len = GetEnvironmentVariableW(
-        L"PC_COMPAT_TELEMETRY_FILE", telPath, static_cast<DWORD>(std::size(telPath) - 16u));
-    if (len == 0u || len >= std::size(telPath) - 16u) {
-        return;
-    }
-    wchar_t crashPath[1040]{};
-    std::swprintf(crashPath, std::size(crashPath), L"%ls.crash.txt", telPath);
-    HANDLE h = CreateFileW(crashPath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+    HANDLE h = OpenTelemetrySidecarFile(L".crash.txt", CREATE_ALWAYS, false);
     if (h == INVALID_HANDLE_VALUE) {
         return;
     }
@@ -1905,26 +1033,17 @@ void WriteCrashForensicsReport(EXCEPTION_POINTERS* ep, const char* sourceTag) no
         bool ripValid[24]{};
         const UINT_PTR readStart = (ripAddr >= 8u) ? (ripAddr - 8u) : 0u;
         SafeReadCrashBytes(readStart, std::size(ripBytes), ripBytes, ripValid);
-        AppendCrashFmt(buf, sizeof(buf), pos, "RIP_BYTES[-8..+7]:");
-        for (size_t i = 0u; i < 16u; ++i) {
-            if (i == 8u) {
-                AppendCrashFmt(buf, sizeof(buf), pos, " |");
+        const auto dumpBytes = [&](const char* label, size_t begin, size_t end, size_t pipeIdx) noexcept {
+            AppendCrashFmt(buf, sizeof(buf), pos, "%s", label);
+            for (size_t i = begin; i < end; ++i) {
+                if (i == pipeIdx) AppendCrashFmt(buf, sizeof(buf), pos, " |");
+                if (ripValid[i]) AppendCrashFmt(buf, sizeof(buf), pos, " %02X", static_cast<unsigned>(ripBytes[i]));
+                else AppendCrashFmt(buf, sizeof(buf), pos, " ??");
             }
-            if (ripValid[i]) {
-                AppendCrashFmt(buf, sizeof(buf), pos, " %02X", static_cast<unsigned>(ripBytes[i]));
-            } else {
-                AppendCrashFmt(buf, sizeof(buf), pos, " ??");
-            }
-        }
-        AppendCrashFmt(buf, sizeof(buf), pos, "\r\nRIP_BYTES[+0..+15]:");
-        for (size_t i = 8u; i < 24u; ++i) {
-            if (ripValid[i]) {
-                AppendCrashFmt(buf, sizeof(buf), pos, " %02X", static_cast<unsigned>(ripBytes[i]));
-            } else {
-                AppendCrashFmt(buf, sizeof(buf), pos, " ??");
-            }
-        }
-        AppendCrashFmt(buf, sizeof(buf), pos, "\r\n");
+            AppendCrashFmt(buf, sizeof(buf), pos, "\r\n");
+        };
+        dumpBytes("RIP_BYTES[-8..+7]:", 0u, 16u, 8u);
+        dumpBytes("RIP_BYTES[+0..+15]:", 8u, 24u, 24u);
     }
 
     UINT_PTR frames[24]{};
@@ -2107,21 +1226,8 @@ void DumpDeviceRemovedForensics(ID3D12Device* dev, const char* contextTag) noexc
     }
 
     DredReportSink sink{};
-    wchar_t telPath[1024]{};
-    const DWORD telLen = GetEnvironmentVariableW(
-        L"PC_COMPAT_TELEMETRY_FILE", telPath, static_cast<DWORD>(std::size(telPath) - 16u));
-    if (telLen > 0u && telLen < std::size(telPath) - 16u) {
-        wchar_t dredPath[1040]{};
-        std::swprintf(dredPath, std::size(dredPath), L"%ls.dred.txt", telPath);
-        const DWORD disposition = (dumpIndex == 0u) ? CREATE_ALWAYS : OPEN_ALWAYS;
-        sink.fileHandle = CreateFileW(
-            dredPath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-            disposition, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
-        if (sink.fileHandle != INVALID_HANDLE_VALUE && dumpIndex > 0u) {
-            LARGE_INTEGER zeroOffset{};
-            SetFilePointerEx(sink.fileHandle, zeroOffset, nullptr, FILE_END);
-        }
-    }
+    sink.fileHandle = OpenTelemetrySidecarFile(
+        L".dred.txt", (dumpIndex == 0u) ? CREATE_ALWAYS : OPEN_ALWAYS, dumpIndex > 0u);
 
     sink.AppendFmt(
         "=== DRED_FORENSICS dump=%u/%u context=%s tid=%lu dev=0x%p reason=0x%08lX(%s) queried=%u ===\r\n",
@@ -2131,11 +1237,11 @@ void DumpDeviceRemovedForensics(ID3D12Device* dev, const char* contextTag) noexc
         GetCurrentThreadId(),
         static_cast<void*>(dev),
         static_cast<DWORD>(reason),
-        DeviceRemovedReasonName(reason),
+        dred_dump::DeviceRemovedReasonName(reason),
         queriedReason ? 1u : 0u);
 
 #if defined(__ID3D12DeviceRemovedExtendedData_INTERFACE_DEFINED__)
-    SafeDumpDredData(dev, &sink);
+    dred_dump::SafeDumpDredData(dev, &sink);
 #else
     sink.AppendFmt("DRED unavailable (SDK headers lack ID3D12DeviceRemovedExtendedData)\r\n");
 #endif
@@ -2188,14 +1294,29 @@ CachedDeviceFeatures CachedDeviceFeatures::Query(ID3D12Device* device) noexcept
     static std::array<CachedDeviceFeaturesPod, 4u> s_featCache{};
     static size_t s_featCount = 0u;
 
+    const auto lookupAdapter = [&](DXGI_ADAPTER_DESC1* outDesc) noexcept {
+        if (const auto createFactory1 = Runtime().createDxgiFactory1) {
+            ComPtr<IDXGIFactory4> factory4;
+            ComPtr<IDXGIAdapter1> adapter1;
+            if (SUCCEEDED(createFactory1(IID_PPV_ARGS(factory4.GetAddressOf()))) &&
+                SUCCEEDED(factory4->EnumAdapterByLuid(adapterLuid, IID_PPV_ARGS(adapter1.GetAddressOf())))) {
+                if (outDesc) {
+                    (void)adapter1->GetDesc1(outDesc);
+                }
+                adapter1.As(&out.adapter3);
+            }
+        }
+    };
+    const auto luidEq = [](const LUID& a, const LUID& b) noexcept {
+        return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+    };
+
     CachedDeviceFeaturesPod pod{};
     bool cacheHit = false;
     if (!ShouldBypassEnvVarCache()) {
         AcquireSRWLockShared(&s_featLock);
         for (size_t i = 0u; i < s_featCount; ++i) {
-            if (s_featCache[i].valid &&
-                s_featCache[i].adapterLuid.LowPart == adapterLuid.LowPart &&
-                s_featCache[i].adapterLuid.HighPart == adapterLuid.HighPart) {
+            if (s_featCache[i].valid && luidEq(s_featCache[i].adapterLuid, adapterLuid)) {
                 pod = s_featCache[i];
                 cacheHit = true;
                 break;
@@ -2214,14 +1335,7 @@ CachedDeviceFeatures CachedDeviceFeatures::Query(ID3D12Device* device) noexcept
         out.vrsTier = pod.vrsTier;
         out.vrsAdditionalShadingRates = pod.vrsAdditionalShadingRates;
         out.vrsSumCombinerSupported = pod.vrsSumCombinerSupported;
-        if (const auto createFactory1 = Runtime().createDxgiFactory1) {
-            ComPtr<IDXGIFactory4> factory4;
-            ComPtr<IDXGIAdapter1> adapter1;
-            if (SUCCEEDED(createFactory1(IID_PPV_ARGS(factory4.GetAddressOf()))) &&
-                SUCCEEDED(factory4->EnumAdapterByLuid(adapterLuid, IID_PPV_ARGS(adapter1.GetAddressOf())))) {
-                adapter1.As(&out.adapter3);
-            }
-        }
+        lookupAdapter(nullptr);
         out.initialized = true;
         return out;
     }
@@ -2235,20 +1349,10 @@ CachedDeviceFeatures CachedDeviceFeatures::Query(ID3D12Device* device) noexcept
         out.isUma = arch1.UMA != FALSE;
         out.isCacheCoherentUma = out.isUma && (arch1.CacheCoherentUMA != FALSE);
     }
-    if (const auto createFactory1 = Runtime().createDxgiFactory1) {
-        ComPtr<IDXGIFactory4> factory4;
-        if (SUCCEEDED(createFactory1(IID_PPV_ARGS(factory4.GetAddressOf())))) {
-            ComPtr<IDXGIAdapter1> adapter1;
-            if (SUCCEEDED(factory4->EnumAdapterByLuid(adapterLuid, IID_PPV_ARGS(adapter1.GetAddressOf())))) {
-                DXGI_ADAPTER_DESC1 adapterDesc{};
-                if (SUCCEEDED(adapter1->GetDesc1(&adapterDesc))) {
-                    out.dedicatedVideoMemoryBytes = static_cast<UINT64>(adapterDesc.DedicatedVideoMemory);
-                    out.sharedSystemMemoryBytes = static_cast<UINT64>(adapterDesc.SharedSystemMemory);
-                }
-                adapter1.As(&out.adapter3);
-            }
-        }
-    }
+    DXGI_ADAPTER_DESC1 adapterDesc{};
+    lookupAdapter(&adapterDesc);
+    out.dedicatedVideoMemoryBytes = static_cast<UINT64>(adapterDesc.DedicatedVideoMemory);
+    out.sharedSystemMemoryBytes = static_cast<UINT64>(adapterDesc.SharedSystemMemory);
     D3D12_FEATURE_DATA_D3D12_OPTIONS6 opt6{};
     if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &opt6, sizeof(opt6)))) {
         out.vrsTier = opt6.VariableShadingRateTier;
@@ -2264,22 +1368,14 @@ CachedDeviceFeatures CachedDeviceFeatures::Query(ID3D12Device* device) noexcept
     }
     g_lastGpuUploadHeapSupported.store(out.gpuUploadHeapSupported, std::memory_order_relaxed);
     if (!ShouldBypassEnvVarCache()) {
-        pod.adapterLuid = adapterLuid;
-        pod.depthBoundsSupported = out.depthBoundsSupported;
-        pod.isUma = out.isUma;
-        pod.isCacheCoherentUma = out.isCacheCoherentUma;
-        pod.gpuUploadHeapSupported = out.gpuUploadHeapSupported;
-        pod.dedicatedVideoMemoryBytes = out.dedicatedVideoMemoryBytes;
-        pod.sharedSystemMemoryBytes = out.sharedSystemMemoryBytes;
-        pod.vrsTier = out.vrsTier;
-        pod.vrsAdditionalShadingRates = out.vrsAdditionalShadingRates;
-        pod.vrsSumCombinerSupported = out.vrsSumCombinerSupported;
-        pod.valid = true;
+        pod = CachedDeviceFeaturesPod{
+            adapterLuid, out.depthBoundsSupported, out.isUma, out.isCacheCoherentUma,
+            out.gpuUploadHeapSupported, out.dedicatedVideoMemoryBytes, out.sharedSystemMemoryBytes,
+            out.vrsTier, out.vrsAdditionalShadingRates, out.vrsSumCombinerSupported, true};
         AcquireSRWLockExclusive(&s_featLock);
         bool exists = false;
         for (size_t i = 0u; i < s_featCount; ++i) {
-            if (s_featCache[i].adapterLuid.LowPart == adapterLuid.LowPart &&
-                s_featCache[i].adapterLuid.HighPart == adapterLuid.HighPart) {
+            if (luidEq(s_featCache[i].adapterLuid, adapterLuid)) {
                 s_featCache[i] = pod;
                 exists = true;
                 break;

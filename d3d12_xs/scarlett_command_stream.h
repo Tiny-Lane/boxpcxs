@@ -59,7 +59,9 @@ struct ScarlettRecordingState {
 // serialization for every access. A successful Reset invalidates packet views.
 class ScarlettCommandStream {
 public:
-    // Host allocation policy: up to 16 MiB per stream, in DWORDs.
+    // Host allocation policy: start small (4 KiB = 1024 DWORDs) and grow
+    // geometrically up to 16 MiB per stream on demand via EnsureCapacity().
+    static constexpr std::size_t kInitialReserveDwords = 1024;
     static constexpr std::size_t kMaxCapacityDwords = 4 * 1024 * 1024;
 
     ScarlettCommandStream() noexcept = default;
@@ -75,15 +77,54 @@ public:
         if (storage_ || !vtable || capacityDwords == 0 || capacityDwords > kMaxCapacityDwords) {
             return false;
         }
-        auto* storage = new (std::nothrow) std::uint32_t[capacityDwords]{};
+        const std::size_t initialDwords =
+            (capacityDwords < kInitialReserveDwords) ? capacityDwords : kInitialReserveDwords;
+        auto* storage = new (std::nothrow) std::uint32_t[initialDwords]{};
         if (!storage) {
             return false;
         }
 
         storage_ = storage;
-        capacityDwords_ = capacityDwords;
+        capacityDwords_ = initialDwords;
+        maxCapacityDwords_ = capacityDwords;
         prefix_.vtable = vtable;
         return Reset({});
+    }
+
+    // Grow backing storage geometrically up to maxCapacityDwords_ when a caller
+    // needs more than the initial 4 KiB reservation.
+    [[nodiscard]] bool EnsureCapacity(std::size_t requiredDwords) noexcept
+    {
+        if (!storage_ || requiredDwords > maxCapacityDwords_) {
+            return false;
+        }
+        if (requiredDwords <= capacityDwords_) {
+            return true;
+        }
+        std::size_t usedDwords = 0;
+        if (!TrySize(usedDwords)) {
+            return false;
+        }
+        std::size_t nextCapacity = capacityDwords_;
+        while (nextCapacity < requiredDwords) {
+            if (nextCapacity > maxCapacityDwords_ / 2) {
+                nextCapacity = maxCapacityDwords_;
+                break;
+            }
+            nextCapacity *= 2;
+        }
+        auto* nextStorage = new (std::nothrow) std::uint32_t[nextCapacity]{};
+        if (!nextStorage) {
+            return false;
+        }
+        if (usedDwords > 0) {
+            std::memcpy(nextStorage, storage_, usedDwords * sizeof(std::uint32_t));
+        }
+        delete[] storage_;
+        storage_ = nextStorage;
+        capacityDwords_ = nextCapacity;
+        prefix_.cursor = storage_ + usedDwords;
+        return true;
     }
 
     // Call after the native list successfully resets. Seeding the known fields
@@ -142,6 +183,7 @@ private:
     ScarlettCommandListPrefix prefix_{};
     std::uint32_t* storage_ = nullptr;
     std::size_t capacityDwords_ = 0;
+    std::size_t maxCapacityDwords_ = 0;
     const std::uint32_t* expectedFastLimit_ = nullptr;
 };
 

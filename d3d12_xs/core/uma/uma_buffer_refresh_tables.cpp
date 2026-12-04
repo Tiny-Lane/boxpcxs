@@ -15,6 +15,83 @@
 namespace pc_compat::d3d12_internal {
 namespace uma_refresh_detail {
 
+static void PreProbeDispatchWriteWatchSpans(
+    pc_compat::ScarlettWriteWatchJournal::ScopedDispatchCleanBatch& wwBatch,
+    const std::vector<ThreadLocalScratch::CoalescedBufferSpan>& spans,
+    size_t spanCount,
+    uint32_t skipMask,
+    uint32_t roGuardMask) noexcept
+{
+    if (spanCount < 2u) {
+        return;
+    }
+    constexpr UINT64 kStripeBytes = 2ull * 1024ull * 1024ull;
+    constexpr UINT64 kStripeMask = kStripeBytes - 1ull;
+    constexpr size_t kMaxBuckets = 16u;
+    struct StripeBucket {
+        UINT64 windowBase = 0ull;
+        UINT64 minStart = 0ull;
+        UINT64 maxEnd = 0ull;
+        uint16_t count = 0u;
+    };
+    std::array<StripeBucket, kMaxBuckets> buckets{};
+    size_t bucketCount = 0u;
+
+    for (size_t i = 0u; i < spanCount; ++i) {
+        if (i < 32u) {
+            const uint32_t bit = (uint32_t{1u} << i);
+            if (((skipMask | roGuardMask) & bit) != 0u) {
+                continue;
+            }
+        }
+        const auto& s = spans[i];
+        if (s.baseAddress == 0ull || s.end <= s.begin || s.begin > UINT64_MAX - s.baseAddress) {
+            continue;
+        }
+        const UINT64 spanVa = s.baseAddress + s.begin;
+        const UINT64 spanLen = s.end - s.begin;
+        if (spanLen == 0ull || spanLen > kStripeBytes || spanLen > UINT64_MAX - spanVa) {
+            continue;
+        }
+        const UINT64 spanEnd = spanVa + spanLen;
+        const UINT64 windowBase = spanVa & ~kStripeMask;
+        if (((spanEnd - 1ull) & ~kStripeMask) != windowBase) {
+            continue;
+        }
+        if (pc_compat::IsAddressInStreamingPagePool(spanVa, spanLen)) {
+            continue;
+        }
+        size_t found = bucketCount;
+        for (size_t b = 0u; b < bucketCount; ++b) {
+            if (buckets[b].windowBase == windowBase) {
+                found = b;
+                break;
+            }
+        }
+        if (found < bucketCount) {
+            auto& bkt = buckets[found];
+            if (spanVa < bkt.minStart) {
+                bkt.minStart = spanVa;
+            }
+            if (spanEnd > bkt.maxEnd) {
+                bkt.maxEnd = spanEnd;
+            }
+            if (bkt.count < UINT16_MAX) {
+                ++bkt.count;
+            }
+        } else if (bucketCount < kMaxBuckets) {
+            buckets[bucketCount++] = StripeBucket{windowBase, spanVa, spanEnd, 1u};
+        }
+    }
+    for (size_t b = 0u; b < bucketCount; ++b) {
+        if (buckets[b].count >= 2u) {
+            wwBatch.PreProbeWindow(
+                static_cast<uintptr_t>(buckets[b].minStart),
+                static_cast<uintptr_t>(buckets[b].maxEnd));
+        }
+    }
+}
+
 void AccumulateCoalescedBufferSpan(
     std::vector<ThreadLocalScratch::CoalescedBufferSpan>& spans,
     bool& needsSpanSort,
@@ -269,7 +346,11 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     const UINT scanLimit = (tableCount > kGlobalBindlessTableThreshold)
         ? kGlobalBindlessFallbackScanSlots
         : (std::min)(tableCount, kMaxTableScanSlots);
-    auto& tls = GetTlsScratch();
+    ThreadLocalScratch* const tlsPtr = TryGetTlsScratch();
+    if (!tlsPtr) {
+        return 0u;
+    }
+    auto& tls = *tlsPtr;
     UINT copiedCount = 0u;
     const Bridge::CpuMirrorToken* tokens = nullptr;
     auto ensureTokensCopied = [&]() noexcept -> bool {
@@ -372,27 +453,37 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
         UINT64 metadataGeneration = 0ull;
         std::array<CachedSrv, 1024u> entries{};
     };
-    static thread_local MetadataMemo metadataMemo;
+    static thread_local std::unique_ptr<MetadataMemo> metadataMemoStorage;
+    if (!metadataMemoStorage) {
+        metadataMemoStorage.reset(new (std::nothrow) MetadataMemo());
+    }
+    MetadataMemo* const metadataMemoPtr = metadataMemoStorage.get();
     const auto readBridgeVersion = [&]() noexcept {
         return BridgeVersion{descriptors, ctx.resourceRegistry, descriptors->ReadMirrorMetadataVersion()};
     };
     const BridgeVersion bridgeVersion = readBridgeVersion();
     const UINT64 curRegistryEpoch = ctx.resourceRegistry->BufferMutationEpoch();
-    const bool versionQuiescent = allowMetadataMemo && (curRegistryEpoch & 1ull) == 0ull;
-    // Each registry starts at the same epoch, so also detect address reuse.
-    const bool registryExpired = metadataMemo.registryLifetime.expired();
-    const bool bridgeChanged = (metadataMemo.bridgeVersion != bridgeVersion || registryExpired);
-    if (bridgeChanged) {
-        metadataMemo.bridgeVersion = bridgeVersion;
-        metadataMemo.registryLifetime = ctx.resourceRegistry->weak_from_this();
-        ++metadataMemo.bridgeGeneration;
+    const bool versionQuiescent =
+        allowMetadataMemo && metadataMemoPtr != nullptr && (curRegistryEpoch & 1ull) == 0ull;
+    UINT64 bridgeGeneration = 0ull;
+    UINT64 metadataGeneration = 0ull;
+    if (metadataMemoPtr != nullptr) {
+        auto& metadataMemo = *metadataMemoPtr;
+        // Each registry starts at the same epoch, so also detect address reuse.
+        const bool registryExpired = metadataMemo.registryLifetime.expired();
+        const bool bridgeChanged = (metadataMemo.bridgeVersion != bridgeVersion || registryExpired);
+        if (bridgeChanged) {
+            metadataMemo.bridgeVersion = bridgeVersion;
+            metadataMemo.registryLifetime = ctx.resourceRegistry->weak_from_this();
+            ++metadataMemo.bridgeGeneration;
+        }
+        if (bridgeChanged || metadataMemo.registryEpoch != curRegistryEpoch) {
+            metadataMemo.registryEpoch = curRegistryEpoch;
+            ++metadataMemo.metadataGeneration;
+        }
+        bridgeGeneration = metadataMemo.bridgeGeneration;
+        metadataGeneration = metadataMemo.metadataGeneration;
     }
-    if (bridgeChanged || metadataMemo.registryEpoch != curRegistryEpoch) {
-        metadataMemo.registryEpoch = curRegistryEpoch;
-        ++metadataMemo.metadataGeneration;
-    }
-    const UINT64 bridgeGeneration = metadataMemo.bridgeGeneration;
-    const UINT64 metadataGeneration = metadataMemo.metadataGeneration;
     const auto isVersionUnchanged = [&]() noexcept {
         return readBridgeVersion() == bridgeVersion &&
             ctx.resourceRegistry->BufferMutationEpoch() == curRegistryEpoch;
@@ -406,7 +497,7 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     const UINT64 curPoolRemapEpoch = g_streamingPoolRemapEpoch.load(std::memory_order_acquire);
     const UINT64 curRoDisarmSeq = roDisarmTracker.globalSeq.load(std::memory_order_acquire);
     const UINT64 curGpuOwnershipEpoch = pc_compat::GpuWrittenResourceTracker::Instance().CpuReclaimEpoch();
-    const pc_compat::ScarlettWriteWatchJournal* const wwJournal =
+    pc_compat::ScarlettWriteWatchJournal* const wwJournal =
         ctx.writeWatchJournal ? ctx.writeWatchJournal : &pc_compat::ScarlettWriteWatchJournal::SharedInstance();
     size_t tableMemoSet = 0u;
     ThreadLocalScratch::TableMemoStorage* const tableMemoStore =
@@ -437,16 +528,18 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
 
     bool hitLayer1Plan = false;
     size_t matchedPlanWay = ThreadLocalScratch::kTableMemoWays;
+    ThreadLocalScratch::TableMemoEntry* matchedPlanEntry = nullptr;
     uint32_t cleanSkipMask = 0u;
     uint32_t skippedStreamingMask = 0u;
     uint32_t skippedRoGuardMask = 0u;
+    uint32_t skippedXmemRoMask = 0u;
     uint32_t skippedWwGuardMask = 0u;
     uint32_t skippedGpuWrittenMask = 0u;
     uint32_t skippedWwStripeMask = 0u;
     UINT64 skippedObsRoFaultSeq = 0ull;
     std::array<pc_compat::ScarlettReadOnlyPageGuard::FaultPageRange,
                ThreadLocalScratch::TableMemoEntry::kMaxInlinePlanSpans> planSpanPages{};
-    std::array<std::shared_ptr<const BufferState>,
+    std::array<std::shared_ptr<BufferState>,
                ThreadLocalScratch::TableMemoEntry::kMaxInlinePlanSpans> planBufferStates{};
     if (tableMemoStore != nullptr) {
         uint64_t th = tokenDigestLo ^ tokenDigestHi;
@@ -581,10 +674,11 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
                     tm.gpuOwnershipEpoch != curGpuOwnershipEpoch) {
                     candidateMask &= ~tm.gpuWrittenSpanMask;
                 }
-                if ((candidateMask & tm.streamingSpanMask) != 0u) {
+                const uint32_t xmemGenSensitiveMask = (tm.streamingSpanMask | tm.xmemRoSpanMask);
+                if ((candidateMask & xmemGenSensitiveMask) != 0u) {
                     const UINT64 curXmem = getTableXmemMapGen();
                     if (curXmem == 0ull || tm.xmemMapGen != curXmem) {
-                        candidateMask &= ~tm.streamingSpanMask;
+                        candidateMask &= ~xmemGenSensitiveMask;
                     }
                 }
                 if ((candidateMask & tm.wwGuardSpanMask) != 0u) {
@@ -676,28 +770,17 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
                 return RefreshTranslatedTableUmaBuffersImpl(
                     ctx, descriptors, titleHandle, tableCount, preScannedTokens, preScannedHint, false);
             }
-            try {
-                tls.tableSpans.assign(
-                    tm.planSpans.begin(),
-                    tm.planSpans.begin() + static_cast<ptrdiff_t>(tm.planSpanCount));
-            } catch (...) {
-                tls.tableHeldLifetimes.clear();
-                tls.tableSpans.clear();
-                for (uint8_t si = 0u; si < tm.planSpanCount; ++si) {
-                    planBufferStates[si].reset();
-                }
-                break;
-            }
-            std::copy(tm.spanPages.begin(), tm.spanPages.end(), planSpanPages.begin());
             cleanSkipMask = candidateMask;
             skippedStreamingMask = (tm.streamingSpanMask & cleanSkipMask);
             skippedRoGuardMask = (tm.roGuardSpanMask & cleanSkipMask);
+            skippedXmemRoMask = (tm.xmemRoSpanMask & cleanSkipMask);
             skippedWwGuardMask = (tm.wwGuardSpanMask & cleanSkipMask);
             skippedGpuWrittenMask = (tm.gpuWrittenSpanMask & cleanSkipMask);
             skippedWwStripeMask = (skippedWwGuardMask != 0u) ? tm.wwStripeMask : 0u;
             skippedObsRoFaultSeq = obsRoFaultSeq;
             hitLayer1Plan = true;
             matchedPlanWay = w;
+            matchedPlanEntry = &tm;
             g_stats.tableLayer1Hits.fetch_add(1ull, std::memory_order_relaxed);
             break;
         }
@@ -806,26 +889,27 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
                 // duration of this scan. The thread-local cache itself owns no resource refs.
                 const size_t memoIndex = static_cast<size_t>(
                     (token.view.contentHash ^ hashKey) * 0x9E3779B97F4A7C15ull >> 54u);
-                auto& cached = metadataMemo.entries[memoIndex];
+                CachedSrv* const cachedPtr = metadataMemoPtr ? &metadataMemoPtr->entries[memoIndex] : nullptr;
                 bool metadataHit = false;
                 std::weak_ptr<const void> cacheLifetime;
                 std::shared_ptr<const void> pinnedRecord;
                 D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
                 ComPtr<ID3D12Resource> res;
                 ID3D12Resource* rawRes = nullptr;
-                if (versionQuiescent && cached.version == metadataGeneration &&
-                    TokensEquivalentForUmaSrv(cached.token, token)) {
-                    pinnedRecord = cached.lifetime.lock();
+                if (versionQuiescent && cachedPtr != nullptr &&
+                    cachedPtr->version == metadataGeneration &&
+                    TokensEquivalentForUmaSrv(cachedPtr->token, token)) {
+                    pinnedRecord = cachedPtr->lifetime.lock();
                     if (pinnedRecord) {
                         needsVersionCheck = true;
-                        if (cached.byteLen == 0ull) {
-                            recordUnresolvedRes(cached.resource, cached.lifetime);
+                        if (cachedPtr->byteLen == 0ull) {
+                            recordUnresolvedRes(cachedPtr->resource, cachedPtr->lifetime);
                             inspectedSrvIndices[bucket] = static_cast<uint16_t>(tls.tableSrvIndices[si] + 1u);
                             ++localTableBufSrvs;
                             continue;
                         }
-                        rawRes = cached.resource;
-                        cacheLifetime = cached.lifetime;
+                        rawRes = cachedPtr->resource;
+                        cacheLifetime = cachedPtr->lifetime;
                         metadataHit = true;
                     }
                 }
@@ -887,9 +971,9 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
                 if (baseAddr == 0ull) {
                     // A resolved direct SRV can prove the absence of UMA backing for
                     // this registry epoch. A lazy source cannot supply that lifetime.
-                    if (registryMiss && versionQuiescent && !cacheLifetime.expired()) {
+                    if (registryMiss && versionQuiescent && cachedPtr != nullptr && !cacheLifetime.expired()) {
                         recordUnresolvedRes(rawRes, cacheLifetime);
-                        cached = {token, std::move(cacheLifetime), rawRes, 0ull, 0ull, metadataGeneration};
+                        *cachedPtr = {token, std::move(cacheLifetime), rawRes, 0ull, 0ull, metadataGeneration};
                         needsVersionCheck = true;
                     } else {
                         recordUnresolvedRes(rawRes, cacheLifetime);
@@ -902,15 +986,15 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
                 UINT64 byteOffset = 0ull;
                 UINT64 byteLen = 0ull;
                 if (metadataHit) {
-                    byteOffset = cached.byteOffset;
-                    byteLen = cached.byteLen;
+                    byteOffset = cachedPtr->byteOffset;
+                    byteLen = cachedPtr->byteLen;
                 } else {
                     if (!ComputeBufferSrvByteRange(srvDesc, widthVal, byteOffset, byteLen)) {
                         continue;
                     }
-                    if (!cacheLifetime.expired()) {
-                        cached = {token, cacheLifetime, rawRes,
-                                  byteOffset, byteLen, metadataGeneration};
+                    if (cachedPtr != nullptr && !cacheLifetime.expired()) {
+                        *cachedPtr = {token, cacheLifetime, rawRes,
+                                      byteOffset, byteLen, metadataGeneration};
                     }
                 }
                 if (cacheLifetime.expired() || slot == nullptr) {
@@ -957,14 +1041,25 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     uint32_t newEventProtectedMask = 0u;
     uint32_t newStreamingMask = 0u;
     uint32_t newRoGuardMask = 0u;
+    uint32_t newXmemRoMask = 0u;
     uint32_t newWwGuardMask = 0u;
     uint32_t newGpuWrittenMask = 0u;
     uint32_t newlyRefreshedRoMask = 0u;
     uint32_t tableWwStripeMask = 0u;
-    const size_t mergedSpanCount = hitLayer1Plan
-        ? tls.tableSpans.size()
+    const auto& activeSpans = (hitLayer1Plan && matchedPlanEntry != nullptr)
+        ? matchedPlanEntry->planSpans
+        : tls.tableSpans;
+    const size_t mergedSpanCount = (hitLayer1Plan && matchedPlanEntry != nullptr)
+        ? static_cast<size_t>(matchedPlanEntry->planSpanCount)
         : CoalesceBufferSpansInPlace(tls.tableSpans, needsSpanSort);
     const UINT64 preLoopRoFaultLogSeq = roGuard.CurrentFaultLogSeq();
+    pc_compat::ScarlettWriteWatchJournal::ScopedDispatchCleanBatch wwBatch(*wwJournal);
+    if (!ctx.forceRescan && mergedSpanCount >= 2u) {
+        const uint32_t knownRoMask = (hitLayer1Plan && matchedPlanEntry != nullptr)
+            ? matchedPlanEntry->roGuardSpanMask
+            : 0u;
+        PreProbeDispatchWriteWatchSpans(wwBatch, activeSpans, mergedSpanCount, cleanSkipMask, knownRoMask);
+    }
     for (size_t idx = 0u; idx < mergedSpanCount; ++idx) {
         const bool inlineIdx = (idx < ThreadLocalScratch::TableMemoEntry::kMaxInlinePlanSpans);
         const uint32_t bit = inlineIdx ? (uint32_t{1u} << idx) : 0u;
@@ -972,21 +1067,27 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
             newEventProtectedMask |= bit;
             newStreamingMask |= (skippedStreamingMask & bit);
             newRoGuardMask |= (skippedRoGuardMask & bit);
+            newXmemRoMask |= (skippedXmemRoMask & bit);
             newWwGuardMask |= (skippedWwGuardMask & bit);
             newGpuWrittenMask |= (skippedGpuWrittenMask & bit);
             ++localPartialMemoSkips;
             continue;
         }
-        const auto& merged = tls.tableSpans[idx];
+        const auto& merged = activeSpans[idx];
         const UINT64 spanVa = (merged.begin <= UINT64_MAX - merged.baseAddress)
             ? (merged.baseAddress + merged.begin)
             : UINT64_MAX;
         const UINT64 spanLen = merged.end - merged.begin;
         bool spanStreaming = false;
         bool spanRoGuard = false;
+        bool spanXmemRoGuard = false;
         uint8_t spanCleanClass = 0u;
         uint32_t spanWwMask = 0u;
-        std::shared_ptr<const BufferState> spanState;
+        std::shared_ptr<BufferState> spanState;
+        const std::shared_ptr<BufferState>* preState =
+            (hitLayer1Plan && inlineIdx && planBufferStates[idx] != nullptr)
+                ? &planBufferStates[idx]
+                : nullptr;
         ++localRefreshSpans;
         // ListRefreshMemo caches only event-protected spans and RefreshUmaBufferRangeInternal
         // already dispatches ctx.onGpuBufferCopy when a DEFAULT-heap copy is recorded.
@@ -995,7 +1096,9 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
             ctx, merged.res, merged.baseAddress, merged.backingBytes,
             merged.begin, spanLen,
             &spanStreaming, &spanRoGuard, &spanWwMask, &spanCleanClass,
-            inlineIdx ? &spanState : nullptr);
+            (inlineIdx && preState == nullptr) ? &spanState : nullptr,
+            preState,
+            &spanXmemRoGuard);
         if (profEnabled) {
             profRangeCallTicks += (UmaQpcNow() - tRange0);
         }
@@ -1004,7 +1107,11 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
             CanonicalizeTitleRangePages(spanVa, spanLen, pr.firstPage64k, pr.lastPage64k);
             ComputeTitleRangeAltAliasPages(
                 spanVa, spanLen, spanStreaming, pr.altFirstPage64k, pr.altLastPage64k);
-            if (spanState && spanState->alive.load(std::memory_order_acquire)) {
+            if (preState != nullptr) {
+                if (!(*preState)->alive.load(std::memory_order_acquire)) {
+                    allPlanStatesAlive = false;
+                }
+            } else if (spanState && spanState->alive.load(std::memory_order_acquire)) {
                 planBufferStates[idx] = std::move(spanState);
             } else {
                 allPlanStatesAlive = false;
@@ -1014,6 +1121,9 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
             }
             if (spanRoGuard) {
                 newRoGuardMask |= bit;
+            }
+            if (spanXmemRoGuard) {
+                newXmemRoMask |= bit;
             }
             if (spanCleanClass >= 2u) {
                 newEventProtectedMask |= bit;
@@ -1047,6 +1157,13 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     if (tableMemoStore != nullptr && fullCopyOk && isVersionUnchanged()) {
         if (newlyRefreshedRoMask != 0u &&
             mergedSpanCount <= ThreadLocalScratch::TableMemoEntry::kMaxInlinePlanSpans) {
+            if (hitLayer1Plan && matchedPlanEntry != nullptr && cleanSkipMask != 0u) {
+                for (size_t si = 0u; si < mergedSpanCount; ++si) {
+                    if ((cleanSkipMask & (uint32_t{1u} << si)) != 0u) {
+                        planSpanPages[si] = matchedPlanEntry->spanPages[si];
+                    }
+                }
+            }
             const uint64_t postRoOverlap = roGuard.FaultOverlapMaskSince(
                 preLoopRoFaultLogSeq, planSpanPages.data(), mergedSpanCount);
             newEventProtectedMask &= ~(newlyRefreshedRoMask & static_cast<uint32_t>(postRoOverlap));
@@ -1064,10 +1181,11 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
                 }
             }
         }
-        const bool anyProtStreaming = ((newEventProtectedMask & newStreamingMask) != 0u);
-        const UINT64 storedXmemGen = anyProtStreaming ? getTableXmemMapGen() : 0ull;
-        if (anyProtStreaming && storedXmemGen == 0ull) {
-            newEventProtectedMask &= ~newStreamingMask;
+        const uint32_t xmemSensitiveMask = (newStreamingMask | newXmemRoMask);
+        const bool anyProtXmemGen = ((newEventProtectedMask & xmemSensitiveMask) != 0u);
+        const UINT64 storedXmemGen = anyProtXmemGen ? getTableXmemMapGen() : 0ull;
+        if (anyProtXmemGen && storedXmemGen == 0ull) {
+            newEventProtectedMask &= ~xmemSensitiveMask;
         }
         const bool canStorePlan =
             memoizable &&
@@ -1081,7 +1199,6 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
             g_stats.profTableMemoSpanOvf.fetch_add(1ull, std::memory_order_relaxed);
         }
         if (canStorePlan) {
-            g_stats.profTableMemoStores.fetch_add(1ull, std::memory_order_relaxed);
             const size_t base = tableMemoSet * ThreadLocalScratch::kTableMemoWays;
             size_t targetWay = matchedPlanWay;
             if (!hitLayer1Plan) {
@@ -1144,12 +1261,58 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
                 dst.planLifetimeCount = pendingPlanLifetimeCount;
                 dst.unresolvedResCount = pendingUnresolvedResCount;
                 dst.hasUnresolvedOverflow = pendingUnresolvedOverflow ? uint8_t{1u} : uint8_t{0u};
+                for (size_t i = 0u; i < mergedSpanCount; ++i) {
+                    dst.spanPages[i] = planSpanPages[i];
+                    dst.planBufferStates[i] = planBufferStates[i];
+                }
+                g_stats.profTableMemoStores.fetch_add(1ull, std::memory_order_relaxed);
+            } else {
+                // Layer 1 plan hit: avoid redundant weak_ptr refcount churn on skipped
+                // spans and skip no-op stores when masks and epochs did not change.
+                bool anySpanMetaChanged = false;
+                for (size_t i = 0u; i < mergedSpanCount; ++i) {
+                    const uint32_t bit = (uint32_t{1u} << i);
+                    if ((cleanSkipMask & bit) != 0u) {
+                        continue;
+                    }
+                    if (dst.spanPages[i].firstPage64k != planSpanPages[i].firstPage64k ||
+                        dst.spanPages[i].lastPage64k != planSpanPages[i].lastPage64k ||
+                        dst.spanPages[i].altFirstPage64k != planSpanPages[i].altFirstPage64k ||
+                        dst.spanPages[i].altLastPage64k != planSpanPages[i].altLastPage64k) {
+                        dst.spanPages[i] = planSpanPages[i];
+                        anySpanMetaChanged = true;
+                    }
+                    if (dst.planBufferStates[i].owner_before(planBufferStates[i]) ||
+                        planBufferStates[i].owner_before(dst.planBufferStates[i])) {
+                        dst.planBufferStates[i] = planBufferStates[i];
+                        anySpanMetaChanged = true;
+                    }
+                }
+                const bool masksOrEpochsChanged =
+                    anySpanMetaChanged ||
+                    dst.registryBufferEpoch != curRegistryEpoch ||
+                    dst.wwStripeEpochSum != tableWwSum ||
+                    dst.wwJournal != wwJournal ||
+                    dst.xmemMapGen != storedXmemGen ||
+                    dst.wwStripeMask != finalWwMask ||
+                    dst.dsGlobalSeq != curDsGlobalSeq ||
+                    dst.dsNonStreamSeq != curDsNonStreamSeq ||
+                    dst.poolRemapEpoch != curPoolRemapEpoch ||
+                    dst.roFaultLogSeq != storedRoFaultLogSeq ||
+                    dst.roDisarmSeq != curRoDisarmSeq ||
+                    dst.gpuOwnershipEpoch != curGpuOwnershipEpoch ||
+                    dst.eventProtectedSpanMask != newEventProtectedMask ||
+                    dst.streamingSpanMask != newStreamingMask ||
+                    dst.roGuardSpanMask != newRoGuardMask ||
+                    dst.xmemRoSpanMask != newXmemRoMask ||
+                    dst.wwGuardSpanMask != newWwGuardMask ||
+                    dst.gpuWrittenSpanMask != newGpuWrittenMask;
+                if (!masksOrEpochsChanged) {
+                    return syncedCount;
+                }
+                g_stats.profTableMemoStores.fetch_add(1ull, std::memory_order_relaxed);
             }
             dst.registryBufferEpoch = curRegistryEpoch;
-            for (size_t i = 0u; i < mergedSpanCount; ++i) {
-                dst.spanPages[i] = planSpanPages[i];
-                dst.planBufferStates[i] = planBufferStates[i];
-            }
             dst.wwStripeEpochSum = tableWwSum;
             dst.wwJournal = wwJournal;
             dst.xmemMapGen = storedXmemGen;
@@ -1163,6 +1326,7 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
             dst.eventProtectedSpanMask = newEventProtectedMask;
             dst.streamingSpanMask = newStreamingMask;
             dst.roGuardSpanMask = newRoGuardMask;
+            dst.xmemRoSpanMask = newXmemRoMask;
             dst.wwGuardSpanMask = newWwGuardMask;
             dst.gpuWrittenSpanMask = newGpuWrittenMask;
         } else if (hitLayer1Plan && matchedPlanWay < ThreadLocalScratch::kTableMemoWays) {
@@ -1198,7 +1362,11 @@ UINT RefreshBindlessHeapUmaBuffers(
         return 0u;
     }
     EnsureDirectStorageNotifyConnected();
-    auto& tls = GetTlsScratch();
+    ThreadLocalScratch* const tlsPtr = TryGetTlsScratch();
+    if (!tlsPtr) {
+        return 0u;
+    }
+    auto& tls = *tlsPtr;
     struct BindlessScratchGuard {
         ThreadLocalScratch& s;
         ~BindlessScratchGuard() noexcept
@@ -1337,6 +1505,13 @@ UINT RefreshBindlessHeapUmaBuffers(
         (!localCtx.forceRescan && localCtx.listKey != nullptr) ? tls.EnsureMemo() : nullptr;
     UINT64 localMemoSkips = 0ull;
     UINT syncedCount = 0u;
+    auto& bindlessWwJournal = localCtx.writeWatchJournal
+        ? *localCtx.writeWatchJournal
+        : pc_compat::ScarlettWriteWatchJournal::SharedInstance();
+    pc_compat::ScarlettWriteWatchJournal::ScopedDispatchCleanBatch bindlessWwBatch(bindlessWwJournal);
+    if (!localCtx.forceRescan && mergedSpanCount >= 2u) {
+        PreProbeDispatchWriteWatchSpans(bindlessWwBatch, tls.tableSpans, mergedSpanCount, 0u, 0u);
+    }
     for (size_t idx = 0u; idx < mergedSpanCount; ++idx) {
         const auto& merged = tls.tableSpans[idx];
         const UINT64 spanLen = merged.end - merged.begin;

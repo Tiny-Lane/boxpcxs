@@ -27,7 +27,6 @@ bool ScarlettTranslatedPageDirectory::Impl::SnapshotPendingUploadsLocked(
     if (dirtyChunks != 0u) {
         out.directoryDesc = directoryGpuBuffer->GetDesc();
         out.directoryPayload.Allocate(static_cast<size_t>(uint64_t{dirtyChunks} * kDirectoryChunkBytes));
-        const auto* shadowBytes = reinterpret_cast<const uint8_t*>(directoryShadow.get());
 
         uint32_t chunksCopied = 0u;
         uint32_t c = 0u;
@@ -47,10 +46,15 @@ bool ScarlettTranslatedPageDirectory::Impl::SnapshotPendingUploadsLocked(
             const uint64_t byteOffset = uint64_t{runStart} * kDirectoryChunkBytes;
             const uint64_t byteCount = uint64_t{runLen} * kDirectoryChunkBytes;
             const uint64_t uploadOffset = uint64_t{chunksCopied} * kDirectoryChunkBytes;
-            std::memcpy(
-                out.directoryPayload.data() + uploadOffset,
-                shadowBytes + byteOffset,
-                static_cast<size_t>(byteCount));
+            for (uint32_t idx = 0u; idx < runLen; ++idx) {
+                uint8_t* dst = out.directoryPayload.data() + uploadOffset +
+                    uint64_t{idx} * kDirectoryChunkBytes;
+                if (const uint8_t* src = directoryShadow.ChunkBytes(runStart + idx)) {
+                    std::memcpy(dst, src, kDirectoryChunkBytes);
+                } else {
+                    std::memset(dst, 0, kDirectoryChunkBytes);
+                }
+            }
             out.directoryRuns.push_back({byteOffset, uploadOffset, byteCount});
             chunksCopied += runLen;
         }
@@ -196,7 +200,6 @@ bool ScarlettTranslatedPageDirectory::Impl::SnapshotPendingUploadsLocked(
     }
 
     hasDirtyGpuWorkAtomic.store(!dirtyArenaPages.empty(), std::memory_order_release);
-    gpuDirectorySyncedAtomic.store(gpuDirectorySynced, std::memory_order_release);
 
     if (!out.HasWork()) {
         return false;
@@ -618,6 +621,17 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
         }
     }
 
+    // Drain any mid-frame GPU page faults that landed since the last submission
+    // so newly faulted pages upload in this submission's prologue immediately.
+    if (currentFrame != UINT64_MAX &&
+        frameFaultPagesServiced < config.maxFaultPagesPerFrame &&
+        (faultBacklog.Size() > 0u || HasMappedFaultEntriesLocked())) {
+        ServiceFaultPagesLocked(lock, currentFrame, submissionRoArmBudget);
+        if (!initialized || shuttingDown) {
+            return E_NOT_VALID_STATE;
+        }
+    }
+
     // Phase 2: Build out-of-lock sample jobs for all pending dirty pages and
     // referenced clean pages, deduplicating across multiple recordings in O(1)
     // via monotonic submitSequence without heap-allocating temporary sets.
@@ -642,15 +656,7 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
             return;
         }
         held.lastTouchedFrame = currentFrame;
-        if (held.readOnlyGuardTracked &&
-            held.identityKind == 1 &&
-            !held.IsInitialDeferred() &&
-            curXmemGen != 0ull &&
-            curXmemGen == held.lastMappingGen &&
-            readOnlyPageGuard.IsPageStillClean(
-                held.readOnlyGuardPrimaryPage,
-                held.readOnlyGuardPfnSlot,
-                held.readOnlyGuardEpoch)) {
+        if (IsHeldRoGuardFastCleanLocked(page, held, readOnlyPageGuard, curXmemGen)) {
             ++arenaGuardCleanSkips;
             ++arenaGuardFastGenSkips;
             ++arenaSubmitRefreshPages;
@@ -1083,8 +1089,7 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PublishArenaReadbackImpl(
     if (update.updated) {
         // Publication disarms RO-guard on the destination range; reflect that
         // in held metadata and advance OCC sequence so concurrent readers resync.
-        held.readOnlyGuardTracked = false;
-        held.readOnlyGuardAllocationBase = 0ull;
+        held.ClearRoGuardState();
         ++held.sampleCommitSeq;
     }
     return hr;

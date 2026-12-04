@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 static_assert(sizeof(void*) == 8, "Audio probe offsets use the Win64 ABI");
 
@@ -221,6 +222,42 @@ inline bool ProbeReadablePages(const void* source, std::size_t bytes) noexcept {
             ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         return false;
     }
+}
+
+inline bool SafeCopyBytes(void* destination, const void* source, std::size_t bytes) noexcept {
+    if (bytes == 0u) return true;
+    if (!destination || !source) return false;
+    __try {
+        std::memmove(destination, source, bytes);
+        return true;
+    } __except (
+        GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
+        GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ||
+        GetExceptionCode() == STATUS_GUARD_PAGE_VIOLATION
+            ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
+inline bool SafeZeroBytes(void* destination, std::size_t bytes) noexcept {
+    if (bytes == 0u) return true;
+    if (!destination) return false;
+    __try {
+        std::memset(destination, 0, bytes);
+        return true;
+    } __except (
+        GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
+        GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ||
+        GetExceptionCode() == STATUS_GUARD_PAGE_VIOLATION
+            ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
+inline bool ShouldLogSampled(uint64_t count) noexcept {
+    return count == 1u || count == 2u || count == 4u || count == 8u ||
+           count == 64u || count == 512u || count == 4096u ||
+           (count > 4096u && (count & (count - 1u)) == 0u);
 }
 
 inline int64_t QueryQpcTicks() noexcept {

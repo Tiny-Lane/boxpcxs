@@ -68,81 +68,6 @@ enum class Stage : uint32_t {
     Mesh = 13u,
 };
 
-// Compute passes eligible for clean-room indirect lighting and volumetric
-// inscattering compensation when BVH ray-tracing writes are not active.
-enum class AmbientPassRole : uint8_t {
-    None = 0u,
-    ScreenSpaceRadiance = 1u,    // CS_CacheScreenSpaceRadiance
-    ScreenProbesResolve = 2u,    // CS_ScreenProbes_TemporalResolve
-    VolumetricInscattering = 3u, // CS_AccumulateLocalLightInscatteringVolume
-};
-
-[[nodiscard]] inline AmbientPassRole DetectAmbientPassRoleFromName(std::string_view text) noexcept
-{
-    if (text.empty()) {
-        return AmbientPassRole::None;
-    }
-    if (text.find("CS_ScreenProbes_TemporalResolve") != std::string_view::npos) {
-        return AmbientPassRole::ScreenProbesResolve;
-    }
-    if (text.find("CS_CacheScreenSpaceRadiance") != std::string_view::npos) {
-        return AmbientPassRole::ScreenSpaceRadiance;
-    }
-    if (text.find("CS_AccumulateLocalLightInscatteringVolume") != std::string_view::npos) {
-        return AmbientPassRole::VolumetricInscattering;
-    }
-    return AmbientPassRole::None;
-}
-
-[[nodiscard]] inline AmbientPassRole DetectAmbientPassRoleFromBytes(
-    const void* data, size_t byteLength) noexcept
-{
-    if (!data || byteLength < 27u) {
-        return AmbientPassRole::None;
-    }
-    constexpr size_t kMaxScanBytes = 4u * 1024u * 1024u;
-    const size_t clampedLen = (byteLength > kMaxScanBytes) ? kMaxScanBytes : byteLength;
-    return DetectAmbientPassRoleFromName(
-        std::string_view(static_cast<const char*>(data), clampedLen));
-}
-
-// Compute shader families intentionally dropped when BVH ray-tracing traversal
-// is disabled (matching Victory pipeline/make.rs left_out families):
-//   - CS_RaytracingResolve: ~1,000 per-material ray hit shaders
-//   - CS_ScreenProbes_ActivateRays: probe ray activation (runs against empty BVH)
-enum class LeftOutComputeFamily : uint8_t {
-    None = 0u,
-    RaytracingResolve = 1u,
-    ScreenProbesActivateRays = 2u,
-};
-
-[[nodiscard]] inline LeftOutComputeFamily DetectLeftOutComputeFamilyFromName(
-    std::string_view text) noexcept
-{
-    if (text.empty()) {
-        return LeftOutComputeFamily::None;
-    }
-    if (text.find("CS_RaytracingResolve") != std::string_view::npos) {
-        return LeftOutComputeFamily::RaytracingResolve;
-    }
-    if (text.find("CS_ScreenProbes_ActivateRays") != std::string_view::npos) {
-        return LeftOutComputeFamily::ScreenProbesActivateRays;
-    }
-    return LeftOutComputeFamily::None;
-}
-
-[[nodiscard]] inline LeftOutComputeFamily DetectLeftOutComputeFamilyFromBytes(
-    const void* data, size_t byteLength) noexcept
-{
-    if (!data || byteLength < 20u) {
-        return LeftOutComputeFamily::None;
-    }
-    constexpr size_t kMaxScanBytes = 4u * 1024u * 1024u;
-    const size_t clampedLen = (byteLength > kMaxScanBytes) ? kMaxScanBytes : byteLength;
-    return DetectLeftOutComputeFamilyFromName(
-        std::string_view(static_cast<const char*>(data), clampedLen));
-}
-
 inline constexpr uint32_t kFormatVersion = 1u;
 inline constexpr uint32_t kTableSpanRecordVersion = 2u;
 inline constexpr uint32_t kHalfViewsRecordVersion = pc_compat::kHalfViewsRecordVersion;
@@ -154,12 +79,17 @@ inline constexpr uint32_t kMaxUserDataDwords = 64u;
 inline constexpr uint32_t kUserDataSpace = 0u;
 inline constexpr uint32_t kSamplerSpace = 0u;
 inline constexpr uint32_t kRootDescriptorSpace = 1u;
-inline constexpr uint8_t kMinSyntheticRootSlot = 252u;
+inline constexpr uint8_t kMinSyntheticRootSlot = 251u;
 inline constexpr uint8_t kSlotStridesRegister = 255u;
 inline constexpr uint8_t kSlotTableStridesRegister = 252u;
+inline constexpr uint8_t kSlotViewAddressesRegister = 251u;
 inline constexpr uint8_t kSlotMemoryRegister = 254u;
 inline constexpr uint8_t kSlotFaultsRegister = 253u;
 inline constexpr uint32_t kStrideTableDwords = 1u << 21u;
+inline constexpr uint32_t kViewAddressTableEntries = 1u << 21u;
+inline constexpr uint32_t kViewAddressEntryBytes = 8u;
+inline constexpr uint64_t kViewAddressTableBytes =
+    uint64_t{kViewAddressTableEntries} * kViewAddressEntryBytes;
 
 // Verified PCSH v2 flat GPU address-space directory ABI (kFeatSlotMemory).
 // t254 (space 1): 2^21 entries x 8 bytes covering 128 GiB in 64 KiB pages.
@@ -200,6 +130,7 @@ inline constexpr uint32_t kFeatDirectResourceHeapBufferRead  = 1u << 15u;
 inline constexpr uint32_t kFeatDirectResourceHeapTextureRead = 1u << 16u;
 inline constexpr uint32_t kFeatDirectResourceHeapBufferUav   = 1u << 17u;
 inline constexpr uint32_t kFeatDirectResourceHeapTextureUav  = 1u << 18u;
+inline constexpr uint32_t kFeatSlotViewAddresses             = 1u << 19u;
 inline constexpr uint32_t kResourceKindDirectHeapBits =
     kFeatDirectResourceHeapBufferRead | kFeatDirectResourceHeapTextureRead |
     kFeatDirectResourceHeapBufferUav | kFeatDirectResourceHeapTextureUav;
@@ -213,20 +144,19 @@ inline constexpr uint32_t kResourceKindClassTargetFlag = 1u << 5u;
 inline constexpr uint32_t kKnownPcshFeatures = kFeatSlotStrides | kFeatSlotTableStrides |
     kFeatSlotMemory | kFeatSpecialUserData | kFeatRootIndexedViews | kFeatDirectHeap |
     kFeatStaticSamplers | kFeatRootDescriptors | kFeatWaveOps | kFeatHalfViews |
-    kFeatBvhEmptyBranch | kPreciseDirectHeapFeatureBits;
+    kFeatBvhEmptyBranch | kPreciseDirectHeapFeatureBits | kFeatSlotViewAddresses;
 
 // Features requiring auxiliary host buffers not yet wired in the standard fast path.
 inline constexpr uint32_t kDefaultRejectFeatureMask =
-    kFeatSlotStrides | kFeatSlotTableStrides | kFeatSlotMemory |
+    kFeatSlotStrides | kFeatSlotTableStrides | kFeatSlotViewAddresses | kFeatSlotMemory |
     kFeatSpecialUserData | kFeatRootIndexedViews | kFeatHalfViews;
 
-// Permits stride tables (t255/t252) while keeping flat GPU memory/fault slots
-// (kFeatSlotMemory: t254/u253) and root-indexed views gated.
-// Permits kFeatSpecialUserData (0x101..0x108), unlocking the 28 0x08 Compute
-// shaders in shaders_rtx4070.pcshp while keeping the 111 0x0C SlotMemory
-// shaders rejected until flat GPU memory support lands.
+// Permits stride tables (t255/t252) and dynamic view-address table (t251) while
+// keeping flat GPU memory/fault slots (kFeatSlotMemory: t254/u253) and root-indexed
+// views gated. Permits kFeatSpecialUserData (0x101..0x108).
 inline constexpr uint32_t kRejectFeatureMaskWithStrides =
-    kDefaultRejectFeatureMask & ~(kFeatSlotStrides | kFeatSlotTableStrides | kFeatSpecialUserData);
+    kDefaultRejectFeatureMask &
+    ~(kFeatSlotStrides | kFeatSlotTableStrides | kFeatSlotViewAddresses | kFeatSpecialUserData);
 
 // Opt-in masks for callers that establish verified page directory / fault
 // bindings (kFeatSlotMemory) and/or bind-time root-indexed descriptor resolution
@@ -687,10 +617,16 @@ inline TranslatedStagePlan MakeTranslatedStagePlan(TranslatedShaderRecord& recor
 struct TranslatedStrideBindings {
     uint32_t slotStridesParamIndex = UINT_MAX;
     uint32_t slotTableStridesParamIndex = UINT_MAX;
+    uint32_t slotViewAddressesParamIndex = UINT_MAX;
 
     [[nodiscard]] bool Required() const noexcept
     {
         return slotStridesParamIndex != UINT_MAX || slotTableStridesParamIndex != UINT_MAX;
+    }
+
+    [[nodiscard]] bool HasViewAddresses() const noexcept
+    {
+        return slotViewAddressesParamIndex != UINT_MAX;
     }
 };
 
@@ -839,7 +775,6 @@ struct TranslatedComputePlan {
     TranslatedStrideBindings strides{};
     TranslatedMemoryBindings memory{};
     std::shared_ptr<const StrideBuffer> zeroStrideBuffer;
-    AmbientPassRole ambientRole = AmbientPassRole::None;
     std::array<uint8_t, 32> hostPipelineIdentity{};
     bool allStaticSamplersPrimed = false;
 };
@@ -1479,12 +1414,27 @@ try
         if (strides && (s.record->featureMask & kFeatSlotTableStrides) != 0u) {
             views.push_back({kSlotTableStridesRegister, 1u});
         }
+        if (strides && (s.record->featureMask & kFeatSlotViewAddresses) != 0u) {
+            views.push_back({kSlotViewAddressesRegister, 1u});
+        }
         for (uint8_t r : s.record->rootUavs) {
             views.push_back({r, 2u});
         }
     }
     std::sort(views.begin(), views.end());
     views.erase(std::unique(views.begin(), views.end()), views.end());
+
+    const bool anyStageHasViewAddressesFeature = std::any_of(stages.begin(), stages.end(),
+        [](const StageSynthesisInput& stage) noexcept {
+            return (stage.record->featureMask & kFeatSlotViewAddresses) != 0u;
+        });
+    const bool anyViewAddressesView = std::any_of(views.begin(), views.end(),
+        [](const RootViewKey& v) noexcept {
+            return v.kind == 1u && v.slot == kSlotViewAddressesRegister;
+        });
+    if ((anyStageHasViewAddressesFeature || anyViewAddressesView) && !strides) {
+        return DXGI_ERROR_UNSUPPORTED;
+    }
 
     const bool anyStageHasMemoryFeature = std::any_of(stages.begin(), stages.end(),
         [](const StageSynthesisInput& stage) noexcept {
@@ -1539,6 +1489,8 @@ try
             strides->slotStridesParamIndex = desktopParamIndex;
         } else if (strides && v.kind == 1u && v.slot == kSlotTableStridesRegister) {
             strides->slotTableStridesParamIndex = desktopParamIndex;
+        } else if (strides && v.kind == 1u && v.slot == kSlotViewAddressesRegister) {
+            strides->slotViewAddressesParamIndex = desktopParamIndex;
         } else if (memory && v.kind == 1u && v.slot == kSlotMemoryRegister) {
             detectedMemory.slotMemoryParamIndex = desktopParamIndex;
         } else if (memory && v.kind == 2u && v.slot == kSlotFaultsRegister) {

@@ -2,11 +2,15 @@
 #include "../binding/binding_internal.h"
 #include "../binding/cmdlist_binding_internal.h"
 #include "../uma/uma_budget_trim.h"
+#include "../../memory/scarlett_memory_domains.h"
+#include "../../memory/scarlett_write_watch_journal.h"
 #include "../../scarlett_gpu_written_tracker.h"
 
 #include <bit>
 #include <cstdio>
 #include <limits>
+#include <memory>
+#include <new>
 #include <string_view>
 
 namespace pc_compat::d3d12_internal {
@@ -21,8 +25,6 @@ struct TranslatedComputeDropSamples {
         pc_compat::ComputeBytecodeFormat format = pc_compat::ComputeBytecodeFormat::Invalid;
         pc_compat::ComputeTranslationDisposition disposition =
             pc_compat::ComputeTranslationDisposition::UnsupportedConsoleMicrocode;
-        pc_compat::translated_shader_cache::LeftOutComputeFamily family =
-            pc_compat::translated_shader_cache::LeftOutComputeFamily::None;
         bool hasHash = false;
         std::array<unsigned char, 16> shaderHash{};
         UINT64 directSamples = 0ull;
@@ -50,9 +52,9 @@ void AccumulateTranslatedComputePsoDropSampleImpl(
             auto& slot = g_translatedComputeDropSamples.slots[i];
             const bool match = entry->hasHash
                 ? (slot.hasHash && slot.shaderHash == entry->shaderHash &&
-                   slot.creationSlot == entry->creationSlot && slot.family == entry->leftOutFamily)
+                   slot.creationSlot == entry->creationSlot)
                 : (!slot.hasHash && slot.titlePso == titlePso &&
-                   slot.creationSlot == entry->creationSlot && slot.family == entry->leftOutFamily &&
+                   slot.creationSlot == entry->creationSlot &&
                    slot.format == entry->format && slot.disposition == entry->disposition);
             if (match) {
                 if (indirect) {
@@ -71,7 +73,6 @@ void AccumulateTranslatedComputePsoDropSampleImpl(
         slot.creationSlot = entry->creationSlot;
         slot.format = entry->format;
         slot.disposition = entry->disposition;
-        slot.family = entry->leftOutFamily;
         slot.hasHash = entry->hasHash;
         slot.shaderHash = entry->shaderHash;
         slot.titlePso = entry->hasHash ? nullptr : titlePso;
@@ -206,63 +207,6 @@ UINT64 SyncRecencyFrameForTranslatedDraw(const ScarlettCommandList& list) noexce
     return recency.CurrentFrame();
 }
 
-struct RetainedResourceListCache {
-    struct Entry {
-        const ScarlettCommandList* list = nullptr;
-        UINT64 generation = 0ull;
-        const ID3D12Resource* resource = nullptr;
-        size_t index = SIZE_MAX;
-    };
-
-    static constexpr size_t kSetCount = 128u;
-    static constexpr size_t kWays = 2u;
-    static_assert((kSetCount & (kSetCount - 1u)) == 0u);
-
-    std::array<std::array<Entry, kWays>, kSetCount> sets{};
-    std::array<uint8_t, kSetCount> nextWay{};
-
-    static size_t SetIndex(const ScarlettCommandList* list, UINT64 gen, const ID3D12Resource* res) noexcept
-    {
-        uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res)) ^
-                     (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(list)) * 0x9E3779B185EBCA87ull) ^
-                     (gen * 0xBF58476D1CE4E5B9ull);
-        x ^= x >> 30u;
-        x *= 0xBF58476D1CE4E5B9ull;
-        x ^= x >> 27u;
-        return static_cast<size_t>(x) & (kSetCount - 1u);
-    }
-
-    bool ContainsValid(const ScarlettCommandList& list, const ID3D12Resource* res) const noexcept
-    {
-        const auto& ways = sets[SetIndex(&list, list.recordingGeneration, res)];
-        for (size_t w = 0u; w < kWays; ++w) {
-            const auto& e = ways[w];
-            if (e.list == &list && e.generation == list.recordingGeneration && e.resource == res &&
-                e.index < list.transferResources.size() &&
-                list.transferResources[e.index].Get() == res) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void Record(const ScarlettCommandList& list, const ID3D12Resource* res, size_t index) noexcept
-    {
-        const size_t setIdx = SetIndex(&list, list.recordingGeneration, res);
-        auto& ways = sets[setIdx];
-        for (size_t w = 0u; w < kWays; ++w) {
-            if (ways[w].list == &list && ways[w].generation == list.recordingGeneration &&
-                ways[w].resource == res) {
-                ways[w].index = index;
-                return;
-            }
-        }
-        const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & 1u);
-        ways[victim] = Entry{&list, list.recordingGeneration, res, index};
-    }
-};
-thread_local RetainedResourceListCache g_retainedResourceCache{};
-
 struct BoundedRootViewListCache {
     struct Entry {
         const ID3D12DescriptorHeap* heap = nullptr;
@@ -390,52 +334,14 @@ struct BoundedRootViewListCache {
     }
 };
 
-thread_local BoundedRootViewListCache g_boundedRootViewCache{};
-
-struct AttachmentMetaListCache {
-    using Entry = translated_gfx_detail::AttachmentMetaCacheEntry;
-
-    static constexpr size_t kSetCount = 32u;
-    static constexpr size_t kWays = 2u;
-    static_assert((kSetCount & (kSetCount - 1u)) == 0u);
-
-    std::array<std::array<Entry, kWays>, kSetCount> sets{};
-    std::array<uint8_t, kSetCount> nextWay{};
-
-    static size_t SetIndex(const ScarlettCommandList* list, UINT64 gen, const ID3D12Resource* res) noexcept
-    {
-        uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res)) ^
-                     (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(list)) * 0x9E3779B185EBCA87ull) ^
-                     (gen * 0xBF58476D1CE4E5B9ull);
-        x ^= x >> 30u;
-        x *= 0xBF58476D1CE4E5B9ull;
-        x ^= x >> 27u;
-        return static_cast<size_t>(x) & (kSetCount - 1u);
+BoundedRootViewListCache* GetBoundedRootViewListCache() noexcept
+{
+    thread_local std::unique_ptr<BoundedRootViewListCache> s_cache;
+    if (!s_cache) {
+        s_cache.reset(new (std::nothrow) BoundedRootViewListCache());
     }
-
-    const Entry& GetOrQuery(const ScarlettCommandList& list, ID3D12Resource* res) noexcept
-    {
-        const size_t setIdx = SetIndex(&list, list.recordingGeneration, res);
-        auto& ways = sets[setIdx];
-        for (size_t w = 0u; w < kWays; ++w) {
-            if (ways[w].list == &list && ways[w].generation == list.recordingGeneration &&
-                ways[w].resource == res) {
-                return ways[w];
-            }
-        }
-        D3D12_HEAP_PROPERTIES heapProps{};
-        bool isUploadOrReadback = false;
-        if (SUCCEEDED(res->GetHeapProperties(&heapProps, nullptr))) {
-            isUploadOrReadback =
-                (heapProps.Type == D3D12_HEAP_TYPE_UPLOAD ||
-                 heapProps.Type == D3D12_HEAP_TYPE_READBACK);
-        }
-        const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & 1u);
-        ways[victim] = Entry{&list, list.recordingGeneration, res, res->GetDesc(), isUploadOrReadback};
-        return ways[victim];
-    }
-};
-thread_local AttachmentMetaListCache g_attachmentMetaCache{};
+    return s_cache.get();
+}
 
 struct TranslatedRtvMismatchEntry {
     UINT slot = 0u;
@@ -661,7 +567,21 @@ BuiltinProviderScratch& GetBuiltinProviderScratch() noexcept
 const AttachmentMetaCacheEntry& QueryAttachmentMetaCached(
     const ScarlettCommandList& list, ID3D12Resource* res) noexcept
 {
-    return g_attachmentMetaCache.GetOrQuery(list, res);
+    thread_local std::array<AttachmentMetaCacheEntry, 8u> s_recent{};
+    const size_t slot = (reinterpret_cast<uintptr_t>(res) >> 6u) & 7u;
+    auto& e = s_recent[slot];
+    if (e.list == &list && e.generation == list.recordingGeneration && e.resource == res) {
+        return e;
+    }
+    D3D12_HEAP_PROPERTIES heapProps{};
+    bool isUploadOrReadback = false;
+    if (SUCCEEDED(res->GetHeapProperties(&heapProps, nullptr))) {
+        isUploadOrReadback =
+            (heapProps.Type == D3D12_HEAP_TYPE_UPLOAD ||
+             heapProps.Type == D3D12_HEAP_TYPE_READBACK);
+    }
+    e = AttachmentMetaCacheEntry{&list, list.recordingGeneration, res, res->GetDesc(), isUploadOrReadback};
+    return e;
 }
 
 bool LookupBoundedRootViewCached(
@@ -675,7 +595,8 @@ bool LookupBoundedRootViewCached(
     D3D12_GPU_DESCRIPTOR_HANDLE& outHandle,
     UINT& outByteBias) noexcept
 {
-    return g_boundedRootViewCache.Lookup(
+    auto* const cache = GetBoundedRootViewListCache();
+    return cache && cache->Lookup(
         curList, heap, resource, offset, bytes, isUav, allowUnalignedBias,
         outHandle, outByteBias);
 }
@@ -693,9 +614,11 @@ void StoreBoundedRootViewCached(
     const void* leasePtr,
     UINT byteBias) noexcept
 {
-    g_boundedRootViewCache.Store(
-        curList, heap, resource, offset, bytes, isUav, allowUnalignedBias,
-        handle, leaseIndex, leasePtr, byteBias);
+    if (auto* const cache = GetBoundedRootViewListCache()) {
+        cache->Store(
+            curList, heap, resource, offset, bytes, isUav, allowUnalignedBias,
+            handle, leaseIndex, leasePtr, byteBias);
+    }
 }
 
 UINT64 CurrentTranslatedFrameIndex(const ScarlettCommandList& list) noexcept
@@ -781,6 +704,125 @@ GraphicsTableTokenScan ScanGraphicsCpuMirrorTableTokens(
     return out;
 }
 
+namespace {
+
+using MirrorEpochs = pc_compat::ScarlettDescriptorBridge::MirrorEpochSnapshot;
+using CpuToken = pc_compat::ScarlettDescriptorBridge::CpuMirrorToken;
+
+bool MirrorEpochsEqual(const MirrorEpochs& a, const MirrorEpochs& b) noexcept
+{
+    return a.directMirror == b.directMirror &&
+        a.vaInvalidation == b.vaInvalidation &&
+        a.recordEvict == b.recordEvict &&
+        a.deferredTexEvict == b.deferredTexEvict &&
+        a.vaTopology == b.vaTopology;
+}
+
+uint64_t HashMirrorTokens64(std::span<const CpuToken> tokens) noexcept
+{
+    uint64_t h = 14695981039346656037ull;
+    constexpr uint64_t kPrime = 1099511628211ull;
+    for (const auto& t : tokens) {
+        uint64_t words[4]{};
+        std::memcpy(words, &t, sizeof(words));
+        for (const uint64_t w : words) {
+            h ^= w;
+            h *= kPrime;
+        }
+    }
+    return h;
+}
+
+struct UmaTexTableCleanEntry {
+    struct TrackedTex {
+        ID3D12Resource* rawRes = nullptr;
+        uint64_t gpuWrittenShardEpoch = 0ull;
+        UINT64 cpuVa = 0ull;
+        UINT64 checkBytes = 0ull;
+        uint64_t wwObservedEpoch = 0ull;
+        uint64_t wwAllocBase = 0ull;
+        bool isGpuWritten = false;
+    };
+
+    static constexpr size_t kMaxTrackedTextures = 8u;
+
+    bool valid = false;
+    const ScarlettCommandList* list = nullptr;
+    UINT64 bindingIdentity = 0ull;
+    UINT64 recordingGeneration = 0ull;
+    const pc_compat::ScarlettDescriptorBridge* descriptors = nullptr;
+    UINT64 titleHandle = 0ull;
+    UINT effectiveCount = 0u;
+    uint64_t tokenDigest = 0ull;
+
+    MirrorEpochs mirrorEpochs{};
+    UINT64 registryMutationEpoch = 0ull;
+    UINT64 xmemMapGen = 0ull;
+    uint64_t xcrdapiEpoch = 0ull;
+    UINT64 cpuCopyMutationEpoch = 0ull;
+    UINT64 lastRecencyFrame = 0ull;
+
+    UINT uniqueTexCount = 0u;
+    std::array<TrackedTex, kMaxTrackedTextures> uniqueTex{};
+};
+
+struct UmaTexCoherencyTlsCache {
+    static constexpr size_t kTableSlots = 512u;
+    static_assert((kTableSlots & (kTableSlots - 1u)) == 0u);
+
+    std::array<UmaTexTableCleanEntry, kTableSlots> tables{};
+    std::vector<pc_compat::ScarlettWriteWatchJournal::DirtyRange> wwDirtyScratch;
+
+    static size_t TableIndex(
+        const ScarlettCommandList* list,
+        UINT64 titleHandle,
+        UINT effectiveCount) noexcept
+    {
+        uint64_t h = reinterpret_cast<uintptr_t>(list);
+        h ^= titleHandle;
+        h ^= (static_cast<uint64_t>(effectiveCount) << 40u);
+        h ^= (h >> 33u);
+        h *= 0xff51afd7ed558ccdull;
+        h ^= (h >> 33u);
+        return static_cast<size_t>(h) & (kTableSlots - 1u);
+    }
+};
+
+UmaTexCoherencyTlsCache* GetUmaTexCoherencyTlsCache() noexcept
+{
+    thread_local std::unique_ptr<UmaTexCoherencyTlsCache> s_cache;
+    if (!s_cache) {
+        s_cache.reset(new (std::nothrow) UmaTexCoherencyTlsCache());
+    }
+    return s_cache.get();
+}
+
+pc_compat::ScarlettWriteWatchJournal::QueryStatus SafeQueryWriteWatch(
+    pc_compat::ScarlettWriteWatchJournal& journal,
+    UINT64 cpuVa,
+    UINT64 byteCount,
+    uint64_t consumerLastEpoch,
+    std::vector<pc_compat::ScarlettWriteWatchJournal::DirtyRange>& outDirty,
+    uint64_t& outObservedEpoch,
+    uint64_t& outAllocBase) noexcept
+{
+    try {
+        return journal.QueryDirtySubPagesDetailed(
+            reinterpret_cast<const void*>(static_cast<uintptr_t>(cpuVa)),
+            static_cast<size_t>(byteCount),
+            consumerLastEpoch,
+            outDirty,
+            outObservedEpoch,
+            &outAllocBase);
+    } catch (...) {
+        outDirty.clear();
+        outAllocBase = 0ull;
+        return pc_compat::ScarlettWriteWatchJournal::QueryStatus::TransientFailure;
+    }
+}
+
+} // namespace
+
 void SyncTranslatedTableUmaTextures(
     ScarlettCommandList& list,
     UINT64 titleHandle,
@@ -809,50 +851,164 @@ void SyncTranslatedTableUmaTextures(
         }
     }
 
+    UmaTexCoherencyTlsCache* const tlsCachePtr = GetUmaTexCoherencyTlsCache();
+    if (!tlsCachePtr) {
+        return;
+    }
+    auto& tlsCache = *tlsCachePtr;
+    auto& journal = pc_compat::ScarlettWriteWatchJournal::SharedInstance();
+    auto& gpuWritten = pc_compat::GpuWrittenResourceTracker::Instance();
+    auto& recency = pc_compat::srv_backing::UmaTextureRecencyTracker::Instance();
+    const auto mirrorEpochs = list.descriptors->SnapshotMirrorEpochs();
+    const UINT64 regMutationEpoch = list.resourceRegistry ? list.resourceRegistry->MutationEpoch() : 0ull;
+    const UINT64 xmemMapGen = pc_compat::srv_backing::QueryXMemMappingGenerationSrv();
+    const uint64_t curXcrdapiEpoch = pc_compat::srv_backing::XcrdapiDirtyRangeTracker::Instance().CurrentEpoch();
+
+    const bool hasCompletePreScan = (preScannedTokens.size() >= effectiveCount);
+    uint64_t tableTokenDigest = 0ull;
+    const size_t tableCacheSlot = hasCompletePreScan
+        ? UmaTexCoherencyTlsCache::TableIndex(&list, titleHandle, effectiveCount)
+        : 0u;
+    if (hasCompletePreScan) {
+        tableTokenDigest = HashMirrorTokens64(preScannedTokens.first(effectiveCount));
+        auto& tbl = tlsCache.tables[tableCacheSlot];
+        if (tbl.valid &&
+            tbl.list == &list &&
+            tbl.bindingIdentity == list.bindingIdentity &&
+            tbl.recordingGeneration == list.recordingGeneration &&
+            tbl.descriptors == list.descriptors.get() &&
+            tbl.titleHandle == titleHandle &&
+            tbl.effectiveCount == effectiveCount &&
+            tbl.tokenDigest == tableTokenDigest &&
+            tbl.registryMutationEpoch == regMutationEpoch &&
+            tbl.xmemMapGen == xmemMapGen &&
+            tbl.xcrdapiEpoch == curXcrdapiEpoch &&
+            tbl.cpuCopyMutationEpoch == list.cpuCopyMutationEpoch &&
+            MirrorEpochsEqual(tbl.mirrorEpochs, mirrorEpochs)) {
+            bool allClean = true;
+            for (UINT t = 0u; t < tbl.uniqueTexCount; ++t) {
+                auto& tex = tbl.uniqueTex[t];
+                if (gpuWritten.ShardWriteEpoch(tex.rawRes) != tex.gpuWrittenShardEpoch) {
+                    allClean = false;
+                    break;
+                }
+                if (!tex.isGpuWritten) {
+                    uint64_t obsEpoch = 0ull;
+                    uint64_t allocBase = 0ull;
+                    const auto wwStatus = SafeQueryWriteWatch(
+                        journal, tex.cpuVa, tex.checkBytes, tex.wwObservedEpoch,
+                        tlsCache.wwDirtyScratch, obsEpoch, allocBase);
+                    if (wwStatus != pc_compat::ScarlettWriteWatchJournal::QueryStatus::Ok ||
+                        allocBase != tex.wwAllocBase ||
+                        !tlsCache.wwDirtyScratch.empty()) {
+                        allClean = false;
+                        break;
+                    }
+                    tex.wwObservedEpoch = obsEpoch;
+                }
+            }
+            if (allClean) {
+                if (tbl.uniqueTexCount > 0u) {
+                    const UINT64 curFrame = CurrentTranslatedFrameIndex(list);
+                    if (curFrame != 0ull && tbl.lastRecencyFrame != curFrame) {
+                        const UINT64 recFrame = SyncRecencyFrameForTranslatedDraw(list);
+                        for (UINT t = 0u; t < tbl.uniqueTexCount; ++t) {
+                            const auto& tex = tbl.uniqueTex[t];
+                            if (!tex.isGpuWritten && tex.rawRes) {
+                                recency.NoteTouched(tex.rawRes, recFrame);
+                                cmdlist3d::uma_internal::NoteTextureTrueUsed(tex.rawRes, recFrame);
+                            }
+                        }
+                        tbl.lastRecencyFrame = curFrame;
+                    }
+                }
+                return;
+            }
+            tbl.valid = false;
+        }
+    }
+
     constexpr D3D12_RESOURCE_FLAGS kNativeHardGpuWrittenFlags =
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
         D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-    // UAV-capable UMA textures may carry CPU-initialized data before their first GPU UAV
-    // write; GpuWrittenResourceTracker::IsRangeWritten accurately gates once a UAV is used.
     constexpr D3D12_RESOURCE_FLAGS kTitleGpuWrittenFlags =
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
         D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-    auto& recency = pc_compat::srv_backing::UmaTextureRecencyTracker::Instance();
     bool recencyFrameSynced = false;
     UINT64 recencyFrame = 0ull;
 
-    const auto syncToken = [&](const Bridge::CpuMirrorToken& token, UINT i) noexcept {
+    std::array<ID3D12Resource*, 64u> seenRes{};
+    UINT seenResCount = 0u;
+    auto markResSeen = [&](ID3D12Resource* resPtr) noexcept -> bool {
+        for (UINT s = 0u; s < seenResCount; ++s) {
+            if (seenRes[s] == resPtr) {
+                return true;
+            }
+        }
+        if (seenResCount < seenRes.size()) {
+            seenRes[seenResCount++] = resPtr;
+        }
+        return false;
+    };
+
+    bool tableEligibleForCleanCache = hasCompletePreScan && canUpload;
+    std::array<UmaTexTableCleanEntry::TrackedTex, UmaTexTableCleanEntry::kMaxTrackedTextures> tableUniqueTex{};
+    UINT tableUniqueTexCount = 0u;
+    auto recordCleanTableTex = [&](ID3D12Resource* rawRes,
+                                   UINT64 cpuVa,
+                                   UINT64 checkBytes,
+                                   uint64_t wwObservedEpoch,
+                                   uint64_t wwAllocBase,
+                                   uint64_t shardEpoch,
+                                   bool isGpuWritten) noexcept {
+        if (!tableEligibleForCleanCache) {
+            return;
+        }
+        for (UINT t = 0u; t < tableUniqueTexCount; ++t) {
+            if (tableUniqueTex[t].rawRes == rawRes) {
+                return;
+            }
+        }
+        if (tableUniqueTexCount >= tableUniqueTex.size()) {
+            tableEligibleForCleanCache = false;
+            return;
+        }
+        tableUniqueTex[tableUniqueTexCount++] = UmaTexTableCleanEntry::TrackedTex{
+            rawRes, shardEpoch, cpuVa, checkBytes, wwObservedEpoch, wwAllocBase, isGpuWritten};
+    };
+
+    const auto syncToken = [&](const Bridge::CpuMirrorToken& token) noexcept {
         if (token.magic != Bridge::kCpuMirrorTokenMagic) {
             return;
         }
         const uint8_t kind = static_cast<uint8_t>(token.kindAndGen & 0xFu);
-        // Allow SRV, LazySrv, and future SRV-like mirror kinds (e.g. deferred UMA texture
-        // tokens, kind == 6u) to flow through InspectCpuMirrorSrv while skipping non-SRVs.
         if (kind == Bridge::kCpuMirrorKindNone ||
             kind == Bridge::kCpuMirrorKindCbv ||
             kind == Bridge::kCpuMirrorKindUav ||
             kind == Bridge::kCpuMirrorKindLazyUav) {
             return;
         }
+
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
         ComPtr<ID3D12Resource> res;
         list.descriptors->InspectCpuMirrorSrv(token, srvDesc, res);
-        if (!res) {
-            return;
-        }
-        if (srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER ||
+        if (!res ||
+            srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER ||
             srvDesc.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE ||
             srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMS ||
             srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY) {
             return;
         }
 
+        ID3D12Resource* const rawRes = res.Get();
+        if (markResSeen(rawRes)) {
+            return;
+        }
         if (!recencyFrameSynced) {
             recencyFrame = SyncRecencyFrameForTranslatedDraw(list);
             recencyFrameSynced = true;
         }
 
-        ID3D12Resource* const rawRes = res.Get();
         const D3D12_RESOURCE_DESC nativeDesc = rawRes->GetDesc();
         const bool isBasicUploadableTexture =
             (nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
@@ -860,7 +1016,9 @@ void SyncTranslatedTableUmaTextures(
              nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) &&
             nativeDesc.SampleDesc.Count <= 1u &&
             (nativeDesc.Flags & kNativeHardGpuWrittenFlags) == 0;
-        if (!isBasicUploadableTexture) return;
+        if (!isBasicUploadableTexture) {
+            return;
+        }
 
         UINT64 titleBaseAddr = 0ull;
         UINT64 backingBytes = 0ull;
@@ -869,7 +1027,7 @@ void SyncTranslatedTableUmaTextures(
         bool hasUmaSource = false;
         if (list.resourceRegistry) {
             pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry regEntry{};
-            if (list.resourceRegistry->ResolveByNative(res.Get(), regEntry) &&
+            if (list.resourceRegistry->ResolveByNative(rawRes, regEntry) &&
                 regEntry.baseAddress != 0ull && regEntry.backingBytes > 0ull) {
                 titleBaseAddr = regEntry.baseAddress;
                 backingBytes = regEntry.backingBytes;
@@ -880,62 +1038,53 @@ void SyncTranslatedTableUmaTextures(
         }
         if (!hasUmaSource && list.srvBacking) {
             pc_compat::ScarlettSrvBackingResolver::UmaTextureMeta umaMeta{};
-            if (list.srvBacking->ResolveUmaTextureByNative(res.Get(), umaMeta) &&
+            if (list.srvBacking->ResolveUmaTextureByNative(rawRes, umaMeta) &&
                 umaMeta.titleAddress != 0ull && umaMeta.backingBytes > 0ull) {
                 titleBaseAddr = umaMeta.titleAddress;
                 backingBytes = umaMeta.backingBytes;
                 scarlettDesc = umaMeta.scarlettDesc;
-                fromResourceRegistry = false;
                 hasUmaSource = true;
             }
         }
 
-        // CreateUmaResource synthetically injects ALLOW_UNORDERED_ACCESS on non-BC,
-        // non-sRGB DEFAULT textures (including Bink2 R8_UNORM Y/Cb/Cr planes) so compute
-        // shaders can bind UAVs directly without shadow twins. Gate CPU->GPU UMA sync on
-        // title-declared scarlettDesc.Flags plus GpuWrittenResourceTracker rather than
-        // the synthetic native UAV flag.
+        const uint64_t shardEpoch = gpuWritten.ShardWriteEpoch(rawRes);
         const bool isGpuWrittenTexture = hasUmaSource
             ? (((scarlettDesc.Flags & kTitleGpuWrittenFlags) != 0) ||
-               pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(
-                   rawRes, 0ull, UINT64_MAX))
+               gpuWritten.IsRangeWritten(rawRes, 0ull, UINT64_MAX))
             : ((nativeDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0);
-        if (isGpuWrittenTexture) return;
+        if (isGpuWrittenTexture) {
+            if (hasUmaSource && (scarlettDesc.Flags & kTitleGpuWrittenFlags) == 0) {
+                recordCleanTableTex(rawRes, 0ull, 0ull, 0ull, 0ull, shardEpoch, true);
+            }
+            return;
+        }
 
-        // Mark every bound non-RT/DS/GPU-written texture as recently used before any UMA
-        // source or digest early-out so proactive VRAM trimming never evicts active UI,
-        // Bink2, loading, or static BC7/BC1 world textures.
         recency.NoteTouched(rawRes, recencyFrame);
         cmdlist3d::uma_internal::NoteTextureTrueUsed(rawRes, recencyFrame);
-        {
-            const UINT64 slotKey = titleHandle + static_cast<UINT64>(i) * sizeof(Bridge::CpuMirrorToken);
-            cmdlist3d::uma_internal::NoteBindlessSlotSampled(slotKey, rawRes, recencyFrame, backingBytes);
-        }
 
         if (!canUpload || !hasUmaSource || scarlettDesc.Width == 0ull ||
             scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN) {
             return;
         }
-        auto& coherencyCache = pc_compat::srv_backing::UmaTextureCoherencyCache::Instance();
 
+        auto& coherencyCache = pc_compat::srv_backing::UmaTextureCoherencyCache::Instance();
         pc_compat::ScarlettTextureLayout layout{};
         if (pc_compat::ComputeScarlettTextureLayout(scarlettDesc, layout) != S_OK ||
             layout.totalSizeBytes == 0u || layout.mipLevels == 0u) {
+            tableEligibleForCleanCache = false;
             return;
         }
-
         const UINT nativeMips = (std::max)(UINT{1u}, static_cast<UINT>(nativeDesc.MipLevels));
         const UINT nativeSlices = (nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
             ? 1u
             : (std::max)(UINT{1u}, static_cast<UINT>(nativeDesc.DepthOrArraySize));
         const UINT totalSubresources = nativeMips * nativeSlices;
-
-        UINT64 checkBytes = 0ull;
-        UINT64 cpuVa = 0ull;
-        UINT uploadSubresources = 1u;
         const UINT64 fullBytes = static_cast<UINT64>(layout.totalSizeBytes);
         const UINT64 mip0End =
             static_cast<UINT64>(layout.mips[0].offsetBytes) + static_cast<UINT64>(layout.mips[0].sizeBytes);
+        UINT64 checkBytes = 0ull;
+        UINT64 cpuVa = 0ull;
+        UINT uploadSubresources = 1u;
         if (fullBytes <= backingBytes && ProbeUmaTextureRangeReadable(titleBaseAddr, fullBytes, cpuVa)) {
             checkBytes = fullBytes;
             uploadSubresources = totalSubresources;
@@ -944,20 +1093,34 @@ void SyncTranslatedTableUmaTextures(
             checkBytes = mip0End;
             uploadSubresources = 1u;
         } else {
+            tableEligibleForCleanCache = false;
             return;
         }
 
+        uint64_t preWwObsEpoch = 0ull;
+        uint64_t preWwAllocBase = 0ull;
+        const auto wwStatus = SafeQueryWriteWatch(
+            journal, cpuVa, checkBytes, journal.CurrentEpoch(),
+            tlsCache.wwDirtyScratch, preWwObsEpoch, preWwAllocBase);
+        const bool wwSupported = (wwStatus == pc_compat::ScarlettWriteWatchJournal::QueryStatus::Ok);
+
+        const auto noteClean = [&](bool verifiedUploadedNow) noexcept {
+            if (verifiedUploadedNow && wwSupported && preWwObsEpoch != 0ull) {
+                recordCleanTableTex(rawRes, cpuVa, checkBytes, preWwObsEpoch, preWwAllocBase, shardEpoch, false);
+            } else {
+                tableEligibleForCleanCache = false;
+            }
+        };
+
         pc_compat::srv_backing::UmaTextureCoherencyEntry cohEntry{};
-        const bool found = coherencyCache.Lookup(res.Get(), cohEntry);
+        const bool found = coherencyCache.Lookup(rawRes, cohEntry);
         const bool effectivePinned = (found && !cohEntry.fromRegistry) ? cohEntry.isPinned : false;
         const bool fullDigest = pc_compat::srv_backing::ShouldUseFullUmaTextureDigest(
-            checkBytes,
-            scarlettDesc.Format,
-            effectivePinned,
-            found ? cohEntry.uploaded : false);
+            checkBytes, scarlettDesc.Format, effectivePinned, found ? cohEntry.uploaded : false);
         uint64_t curLo = 0ull;
         uint64_t curHi = 0ull;
         if (!pc_compat::srv_backing::SafeHashUmaBytes128(cpuVa, checkBytes, fullDigest, curLo, curHi)) {
+            tableEligibleForCleanCache = false;
             return;
         }
 
@@ -970,89 +1133,61 @@ void SyncTranslatedTableUmaTextures(
             cohEntry.resolvedScarlettDesc.MipLevels == scarlettDesc.MipLevels &&
             cohEntry.resolvedScarlettDesc.Layout == scarlettDesc.Layout &&
             cohEntry.resolvedScarlettDesc.Format == scarlettDesc.Format;
-        // A partial upload or a digest over different bytes cannot certify the
-        // complete texture. A missing digest requires an actual upload.
         const bool bytesMatch = sameMeta && cohEntry.uploaded &&
             cohEntry.minUploadedMip == 0u && cohEntry.digestBytes == checkBytes;
-        if (bytesMatch &&
-            cohEntry.hasDigest &&
-            cohEntry.digestLo == curLo &&
-            cohEntry.digestHi == curHi) {
+        if (bytesMatch && cohEntry.hasDigest && cohEntry.digestLo == curLo && cohEntry.digestHi == curHi) {
+            noteClean(uploadSubresources == totalSubresources);
             return;
         }
 
         const bool prevHasUploaded = sameMeta && cohEntry.uploaded;
-
         const auto recordDigest = [&](bool uploaded) noexcept {
             if (fromResourceRegistry) {
-                // Re-check registration liveness so a concurrent Unregister() cannot
-                // race ahead of this write and leave an orphaned entry behind.
                 pc_compat::ScarlettResourceAddressRegistry::SpanMetadata liveMeta{};
                 if (list.resourceRegistry &&
-                    list.resourceRegistry->TryPeekByNativeMetadata(res.Get(), liveMeta)) {
+                    list.resourceRegistry->TryPeekByNativeMetadata(rawRes, liveMeta)) {
                     coherencyCache.UpdateDigestOrInsert(
-                        res.Get(), titleBaseAddr, fullBytes, checkBytes, scarlettDesc,
+                        rawRes, titleBaseAddr, fullBytes, checkBytes, scarlettDesc,
                         true, curLo, curHi, uploaded, 0u, /*fromRegistry=*/true);
                 }
             } else {
-                coherencyCache.UpdateDigestIfPresent(
-                    res.Get(), checkBytes, true, curLo, curHi, uploaded, 0u);
+                coherencyCache.UpdateDigestIfPresent(rawRes, checkBytes, true, curLo, curHi, uploaded, 0u);
             }
         };
 
         const bool skipIfAllZero = !prevHasUploaded;
-        const bool trackedOnList = list.textureStates.IsTracked(res.Get());
+        const bool trackedOnList = list.textureStates.IsTracked(rawRes);
         HRESULT uploadHr = E_FAIL;
         bool usedInlineRecord = false;
-        // Prefer UploadTextureNow (uploader queue + SyncPendingImmediateUploadsOnQueue
-        // before ExecuteCommandLists) when the texture is untracked on this list and all
-        // subresources are readable: this avoids cross-worker-list ordering races when
-        // multiple threads record command lists in parallel and avoids clobbering the
-        // active command list's pipeline/heap state.
         if (!trackedOnList && uploadSubresources == totalSubresources) {
             uploadHr = list.umaUploader->UploadTextureNow(
-                *res.Get(),
-                scarlettDesc,
-                reinterpret_cast<const void*>(static_cast<UINT_PTR>(cpuVa)),
-                D3D12_RESOURCE_STATE_COMMON,
-                skipIfAllZero,
-                &layout);
+                *rawRes, scarlettDesc, reinterpret_cast<const void*>(static_cast<UINT_PTR>(cpuVa)),
+                D3D12_RESOURCE_STATE_COMMON, skipIfAllZero, &layout);
         }
         if (FAILED(uploadHr)) {
             if (trackedOnList) {
-                list.textureStates.RestoreResource(*list.desktop.Get(), res.Get());
+                list.textureStates.RestoreResource(*list.desktop.Get(), rawRes);
             }
-            // RecordTextureUpload records inline on list.desktop; keep range validation enabled
-            // (arg 10 is skipRangeValidation, not async dispatch).
             uploadHr = list.umaUploader->RecordTextureUpload(
-                *list.desktop.Get(),
-                *res.Get(),
-                scarlettDesc,
+                *list.desktop.Get(), *rawRes, scarlettDesc,
                 reinterpret_cast<const void*>(static_cast<UINT_PTR>(cpuVa)),
-                D3D12_RESOURCE_STATE_COMMON,
-                list.transferResources,
-                0u,
-                uploadSubresources,
-                skipIfAllZero,
-                false,
-                &layout);
-            // Do not certify the full source digest after a mip-0-only retry.
-            // Leave a failed full upload eligible for the next real refresh.
+                D3D12_RESOURCE_STATE_COMMON, list.transferResources,
+                0u, uploadSubresources, skipIfAllZero, false, &layout);
             usedInlineRecord = (uploadHr == S_OK);
         }
         if (uploadHr == S_OK) {
-            (void)RetainResource(list, res.Get());
-            pc_compat::uma_upload::NotifySubresourceDedupInvalidated(res.Get());
-            pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(res.Get());
+            (void)RetainResource(list, rawRes);
+            pc_compat::uma_upload::NotifySubresourceDedupInvalidated(rawRes);
+            pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(rawRes);
             if (usedInlineRecord) {
                 outRecordedUpload = true;
             }
             if (uploadSubresources == totalSubresources) {
                 recordDigest(true);
+                noteClean(true);
             } else {
-                // A prefix upload does not establish the contents of other
-                // array slices or mips. Force later complete refresh.
-                coherencyCache.UpdateDigestIfPresent(res.Get(), 0ull, false, 0ull, 0ull, false, UINT_MAX);
+                coherencyCache.UpdateDigestIfPresent(rawRes, 0ull, false, 0ull, 0ull, false, UINT_MAX);
+                noteClean(false);
             }
             if (TraceTranslatedGfxDrawsEnabled()) {
                 static std::atomic<UINT64> s_umaSyncUploads{0ull};
@@ -1061,25 +1196,44 @@ void SyncTranslatedTableUmaTextures(
                     pc_compat::Trace(
                         "[pc_compat][translated-uma-sync] #%llu res=%p reg=%u fmt=%u %llux%u "
                         "bytes=%llu subres=%u va=0x%llX",
-                        static_cast<unsigned long long>(seq),
-                        static_cast<const void*>(res.Get()),
-                        fromResourceRegistry ? 1u : 0u,
-                        static_cast<UINT>(nativeDesc.Format),
-                        static_cast<unsigned long long>(nativeDesc.Width),
-                        nativeDesc.Height,
-                        static_cast<unsigned long long>(checkBytes),
-                        uploadSubresources,
+                        static_cast<unsigned long long>(seq), static_cast<const void*>(rawRes),
+                        fromResourceRegistry ? 1u : 0u, static_cast<UINT>(nativeDesc.Format),
+                        static_cast<unsigned long long>(nativeDesc.Width), nativeDesc.Height,
+                        static_cast<unsigned long long>(checkBytes), uploadSubresources,
                         static_cast<unsigned long long>(titleBaseAddr));
                 }
             }
+        } else {
+            noteClean(false);
         }
     };
 
     const UINT preCount = (std::min)(effectiveCount, static_cast<UINT>(preScannedTokens.size()));
     for (UINT i = 0u; i < preCount; ++i) {
-        syncToken(preScannedTokens[i], i);
+        syncToken(preScannedTokens[i]);
     }
     if (preCount >= effectiveCount) {
+        if (tableEligibleForCleanCache) {
+            auto& slot = tlsCache.tables[tableCacheSlot];
+            slot.valid = true;
+            slot.list = &list;
+            slot.bindingIdentity = list.bindingIdentity;
+            slot.recordingGeneration = list.recordingGeneration;
+            slot.descriptors = list.descriptors.get();
+            slot.titleHandle = titleHandle;
+            slot.effectiveCount = effectiveCount;
+            slot.tokenDigest = tableTokenDigest;
+            slot.mirrorEpochs = mirrorEpochs;
+            slot.registryMutationEpoch = regMutationEpoch;
+            slot.xmemMapGen = xmemMapGen;
+            slot.xcrdapiEpoch = curXcrdapiEpoch;
+            slot.cpuCopyMutationEpoch = list.cpuCopyMutationEpoch;
+            slot.lastRecencyFrame = CurrentTranslatedFrameIndex(list);
+            slot.uniqueTexCount = tableUniqueTexCount;
+            for (UINT t = 0u; t < tableUniqueTexCount; ++t) {
+                slot.uniqueTex[t] = tableUniqueTex[t];
+            }
+        }
         return;
     }
 
@@ -1090,13 +1244,13 @@ void SyncTranslatedTableUmaTextures(
             static_cast<UINT_PTR>(titleHandle + UINT64{first} * sizeof(Bridge::CpuMirrorToken)));
         if (binding_detail::CopyTitleTableBytes(tokens.data(), source, SIZE_T{count} * sizeof(tokens[0]))) {
             for (UINT i = 0u; i < count; ++i) {
-                syncToken(tokens[i], first + i);
+                syncToken(tokens[i]);
             }
         } else {
             // A chunk may straddle an inaccessible page. Visit every readable slot.
             for (UINT i = 0u; i < count; ++i) {
                 if (binding_detail::CopyTitleTableBytes(&tokens[i], source + i, sizeof(tokens[i]))) {
-                    syncToken(tokens[i], first + i);
+                    syncToken(tokens[i]);
                 }
             }
         }
@@ -1110,21 +1264,15 @@ try
     if (!resource) {
         return false;
     }
-    if (g_retainedResourceCache.ContainsValid(list, resource)) {
-        return true;
-    }
     auto& retained = list.transferResources;
-    constexpr size_t recentLimit = 16;
+    constexpr size_t recentLimit = 16u;
     const size_t start = retained.size() > recentLimit ? retained.size() - recentLimit : 0u;
     for (size_t i = start; i < retained.size(); ++i) {
         if (retained[i].Get() == resource) {
-            g_retainedResourceCache.Record(list, resource, i);
             return true;
         }
     }
-    const size_t newIndex = retained.size();
     retained.emplace_back(resource);
-    g_retainedResourceCache.Record(list, resource, newIndex);
     return true;
 }
 catch (...) {
@@ -1361,9 +1509,9 @@ void FormatTranslatedComputeDropSummary(char* outBuf, size_t outBufBytes) noexce
             }
         }
         const int written = std::snprintf(outBuf + used, outBufBytes - used,
-            "%s(slot=0x%X hash=%s family=%u fmt=%u disp=%u direct=%llu indirect=%llu)",
+            "%s(slot=0x%X hash=%s fmt=%u disp=%u direct=%llu indirect=%llu)",
             i == 0u ? "" : ",", slot.creationSlot, hashHex,
-            static_cast<unsigned>(slot.family), static_cast<unsigned>(slot.format),
+            static_cast<unsigned>(slot.format),
             static_cast<unsigned>(slot.disposition),
             static_cast<unsigned long long>(slot.directSamples),
             static_cast<unsigned long long>(slot.indirectSamples));

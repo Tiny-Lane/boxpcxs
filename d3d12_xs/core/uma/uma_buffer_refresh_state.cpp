@@ -33,7 +33,8 @@ constexpr UINT64 kSmallPageBufferCapBytes = 2ull * 1024ull * 1024ull;
 constexpr UINT64 kDefaultRootSrvCapBytes = 16ull * 1024ull * 1024ull;
 constexpr UINT64 kMinRootSrvCapBytes = 256ull * 1024ull;
 constexpr UINT64 kMaxRootSrvCapBytes = 256ull * 1024ull * 1024ull;
-constexpr UINT64 kStagingBlockBytes = 4ull * 1024ull * 1024ull;
+constexpr UINT64 kInitialStagingBlockBytes = 1024ull * 1024ull;
+constexpr UINT64 kMaxStagingBlockBytes = 4ull * 1024ull * 1024ull;
 constexpr UINT64 kDedicatedStagingThresholdBytes = 2ull * 1024ull * 1024ull;
 constexpr size_t kShardCount = 64u;
 static_assert((kShardCount & (kShardCount - 1u)) == 0u);
@@ -250,6 +251,9 @@ void RefreshStatsAtomics::Reset() noexcept
     hashHotSubArmFailPages.store(0ull, std::memory_order_relaxed);
     hashHotSubStreamPages.store(0ull, std::memory_order_relaxed);
     hashFullNonStreamPages.store(0ull, std::memory_order_relaxed);
+    hashFullNonStreamNoRoPages.store(0ull, std::memory_order_relaxed);
+    hashFullNonStreamArmFailPages.store(0ull, std::memory_order_relaxed);
+    hashFullNonStreamCooldownPages.store(0ull, std::memory_order_relaxed);
     hashFullStreamPages.store(0ull, std::memory_order_relaxed);
     hashPartialGpuPages.store(0ull, std::memory_order_relaxed);
     hashBackedOffRoPages.store(0ull, std::memory_order_relaxed);
@@ -923,66 +927,35 @@ UINT64 HashAndProbePage(const std::byte* data, size_t bytes, bool& outHasNonZero
     UINT64 orAccum = 0ull;
     size_t offset = 0u;
 #if defined(_M_X64) || defined(__x86_64__)
-    if (bytes >= 64u && pc_compat::uma_upload_detail::HasSse41StreamingLoad()) {
-        if ((reinterpret_cast<uintptr_t>(data) & 15u) == 0u) {
-            __m128i vOr = _mm_setzero_si128();
-            for (; bytes - offset >= 64u; offset += 64u) {
-                const __m128i v0 = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(data + offset)));
-                const __m128i v1 = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(data + offset + 16u)));
-                const __m128i v2 = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(data + offset + 32u)));
-                const __m128i v3 = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(data + offset + 48u)));
-                vOr = _mm_or_si128(vOr, _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3)));
-                h0 = _mm_crc32_u64(h0, static_cast<UINT64>(_mm_cvtsi128_si64(v0)));
-                h1 = _mm_crc32_u64(h1, static_cast<UINT64>(_mm_extract_epi64(v0, 1)));
-                h2 = _mm_crc32_u64(h2, static_cast<UINT64>(_mm_cvtsi128_si64(v1)));
-                h3 = _mm_crc32_u64(h3, static_cast<UINT64>(_mm_extract_epi64(v1, 1)));
-                h0 = _mm_crc32_u64(h0, static_cast<UINT64>(_mm_cvtsi128_si64(v2)));
-                h1 = _mm_crc32_u64(h1, static_cast<UINT64>(_mm_extract_epi64(v2, 1)));
-                h2 = _mm_crc32_u64(h2, static_cast<UINT64>(_mm_cvtsi128_si64(v3)));
-                h3 = _mm_crc32_u64(h3, static_cast<UINT64>(_mm_extract_epi64(v3, 1)));
-            }
-            if (bytes - offset >= 32u) {
-                const __m128i v0 = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(data + offset)));
-                const __m128i v1 = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(data + offset + 16u)));
-                vOr = _mm_or_si128(vOr, _mm_or_si128(v0, v1));
-                h0 = _mm_crc32_u64(h0, static_cast<UINT64>(_mm_cvtsi128_si64(v0)));
-                h1 = _mm_crc32_u64(h1, static_cast<UINT64>(_mm_extract_epi64(v0, 1)));
-                h2 = _mm_crc32_u64(h2, static_cast<UINT64>(_mm_cvtsi128_si64(v1)));
-                h3 = _mm_crc32_u64(h3, static_cast<UINT64>(_mm_extract_epi64(v1, 1)));
-                offset += 32u;
-            }
-            orAccum |= static_cast<UINT64>(_mm_cvtsi128_si64(vOr)) |
-                       static_cast<UINT64>(_mm_extract_epi64(vOr, 1));
-        } else {
-            alignas(64) std::byte chunk[512];
-            while (bytes - offset >= 32u) {
-                const size_t chunkBytes = (std::min)(sizeof(chunk), (bytes - offset) & ~size_t{31u});
-                pc_compat::uma_upload_detail::StreamCopyUmaUnchecked(chunk, data + offset, chunkBytes);
-                for (size_t c = 0u; c < chunkBytes; c += 32u) {
-                    UINT64 w0 = 0ull;
-                    UINT64 w1 = 0ull;
-                    UINT64 w2 = 0ull;
-                    UINT64 w3 = 0ull;
-                    std::memcpy(&w0, chunk + c, sizeof(w0));
-                    std::memcpy(&w1, chunk + c + 8u, sizeof(w1));
-                    std::memcpy(&w2, chunk + c + 16u, sizeof(w2));
-                    std::memcpy(&w3, chunk + c + 24u, sizeof(w3));
-                    orAccum |= (w0 | w1 | w2 | w3);
-                    h0 = _mm_crc32_u64(h0, w0);
-                    h1 = _mm_crc32_u64(h1, w1);
-                    h2 = _mm_crc32_u64(h2, w2);
-                    h3 = _mm_crc32_u64(h3, w3);
-                }
-                offset += chunkBytes;
-            }
-        }
-    }
+    __m128i vOr = _mm_setzero_si128();
+    pc_compat::uma_upload_detail::ForEachWcStreamBlock(
+        data,
+        bytes,
+        [&](SIZE_T /*blockOff*/, __m128i v0, __m128i v1, __m128i v2, __m128i v3) noexcept {
+            vOr = _mm_or_si128(vOr, _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3)));
+            h0 = _mm_crc32_u64(h0, static_cast<UINT64>(_mm_cvtsi128_si64(v0)));
+            h1 = _mm_crc32_u64(h1, static_cast<UINT64>(_mm_extract_epi64(v0, 1)));
+            h2 = _mm_crc32_u64(h2, static_cast<UINT64>(_mm_cvtsi128_si64(v1)));
+            h3 = _mm_crc32_u64(h3, static_cast<UINT64>(_mm_extract_epi64(v1, 1)));
+            h0 = _mm_crc32_u64(h0, static_cast<UINT64>(_mm_cvtsi128_si64(v2)));
+            h1 = _mm_crc32_u64(h1, static_cast<UINT64>(_mm_extract_epi64(v2, 1)));
+            h2 = _mm_crc32_u64(h2, static_cast<UINT64>(_mm_cvtsi128_si64(v3)));
+            h3 = _mm_crc32_u64(h3, static_cast<UINT64>(_mm_extract_epi64(v3, 1)));
+            offset += 64u;
+        },
+        [&](SIZE_T /*blockOff*/, __m128i v0, __m128i v1) noexcept {
+            vOr = _mm_or_si128(vOr, _mm_or_si128(v0, v1));
+            h0 = _mm_crc32_u64(h0, static_cast<UINT64>(_mm_cvtsi128_si64(v0)));
+            h1 = _mm_crc32_u64(h1, static_cast<UINT64>(_mm_extract_epi64(v0, 1)));
+            h2 = _mm_crc32_u64(h2, static_cast<UINT64>(_mm_cvtsi128_si64(v1)));
+            h3 = _mm_crc32_u64(h3, static_cast<UINT64>(_mm_extract_epi64(v1, 1)));
+            offset += 32u;
+        },
+        [&](const std::byte* /*tailPtr*/, SIZE_T tailOff, SIZE_T /*tailBytes*/) noexcept {
+            offset = tailOff;
+        });
+    orAccum |= static_cast<UINT64>(_mm_cvtsi128_si64(vOr)) |
+               static_cast<UINT64>(_mm_extract_epi64(vOr, 1));
     for (; bytes - offset >= 32u; offset += 32u) {
         UINT64 w0 = 0ull;
         UINT64 w1 = 0ull;
@@ -1325,12 +1298,27 @@ void BufferState::InvalidateCleanSpansForCommittedPages(
         if (cs.valid == 0u) {
             continue;
         }
-        if (anyArmedRoBlockChanged) {
+        size_t csFirstBlk = 0u;
+        size_t csLastBlk = 0u;
+        const bool hasCsBlks =
+            (anyArmedRoBlockChanged && cs.anyRoGuard != 0u)
+                ? ComputeRoBlockRange(cs.firstPage, cs.lastPage, csFirstBlk, csLastBlk)
+                : false;
+        if (anyArmedRoBlockChanged && cs.anyRoGuard != 0u && !hasCsBlks) {
             cs.valid = 0u;
             continue;
         }
         bool invalidate = false;
         for (const auto& c : commits) {
+            if (anyArmedRoBlockChanged && cs.anyRoGuard != 0u) {
+                size_t cBlk = 0u;
+                size_t cDummy = 0u;
+                if (!ComputeRoBlockRange(c.pageIndex, c.pageIndex, cBlk, cDummy) ||
+                    (cBlk >= csFirstBlk && cBlk <= csLastBlk)) {
+                    invalidate = true;
+                    break;
+                }
+            }
             if (c.pageIndex < cs.firstPage || c.pageIndex > cs.lastPage) {
                 continue;
             }
@@ -1358,9 +1346,68 @@ void BufferState::InvalidateCleanSpansForCommittedPages(
     }
 }
 
-bool BufferState::NoteRoBlockArmed(
-    size_t pageIdx, UINT64 primaryPage, UINT32 pfnSlot, UINT64 roEpoch) noexcept
+const BufferState::RoBlockState* BufferState::FindRoBlockForPage(size_t pageIdx) const noexcept
 {
+    size_t blkIdx = 0u;
+    size_t dummy = 0u;
+    if (!ComputeRoBlockRange(pageIdx, pageIdx, blkIdx, dummy) || blkIdx >= roBlocks.size()) {
+        return nullptr;
+    }
+    return &roBlocks[blkIdx];
+}
+
+bool BufferState::IsNonStreamRoBlockStillClean(
+    size_t pageIdx,
+    UINT64 fallbackAlignedRo,
+    UINT32 pagePfnSlot,
+    UINT64 pageRoEpoch,
+    const pc_compat::ScarlettReadOnlyPageGuard& roGuard,
+    bool* outIsXmemMapped) const noexcept
+{
+    if (outIsXmemMapped) {
+        *outIsXmemMapped = false;
+    }
+    const RoBlockState* blk = FindRoBlockForPage(pageIdx);
+    if (blk && blk->armed == 1u) {
+        if (blk->physicalId != 0ull) {
+            if (outIsXmemMapped) {
+                *outIsXmemMapped = true;
+            }
+            uint64_t obsGen = blk->observedGlobalMapGen.load(std::memory_order_acquire);
+            const bool clean = (blk->aliasCount != 0u && blk->aliasSetHash != 0ull)
+                ? roGuard.IsXmemMappedPageStillClean(
+                      blk->primaryPage, blk->pfnSlot, pageRoEpoch,
+                      blk->physicalId, blk->sectionMapEpoch,
+                      static_cast<uint32_t>(blk->aliasCount), blk->aliasSetHash, obsGen)
+                : roGuard.IsXmemMappedPageStillClean(
+                      blk->primaryPage, blk->pfnSlot, pageRoEpoch,
+                      blk->physicalId, blk->sectionMapEpoch, blk->peerPage, obsGen);
+            if (!clean) {
+                return false;
+            }
+            AtomicAdvanceMax(blk->observedGlobalMapGen, obsGen);
+            return true;
+        }
+        return roGuard.IsPageStillClean(blk->primaryPage, blk->pfnSlot, pageRoEpoch);
+    }
+    if (pagePfnSlot != pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot) {
+        // Non-streaming page carried a certified XMem PFN slot without an active
+        // RoBlockState proof: fail closed so XMem sectionMapEpoch is re-verified.
+        return false;
+    }
+    return roGuard.IsPageStillClean(fallbackAlignedRo, pagePfnSlot, pageRoEpoch);
+}
+
+bool BufferState::NoteRoBlockArmed(
+    size_t pageIdx, UINT64 primaryPage, UINT32 pfnSlot, UINT64 roEpoch,
+    UINT64 peerPage, UINT64 physicalId,
+    UINT64 sectionMapEpoch, UINT64 observedGlobalMapGen,
+    bool* outReplacedExisting,
+    uint8_t aliasCount, UINT64 aliasSetHash) noexcept
+{
+    if (outReplacedExisting) {
+        *outReplacedExisting = false;
+    }
     if (primaryPage < 0x10000ull || roEpoch == 0ull || titleBaseAddr < 0x10000ull ||
         pageIdx >= pages.size()) {
         return false;
@@ -1396,32 +1443,45 @@ bool BufferState::NoteRoBlockArmed(
         return false;
     }
     auto& blk = roBlocks[blkIdx];
-    if (blk.armed == 0u) {
+    const auto storeBlock = [&]() noexcept {
         blk.primaryPage = primaryPage;
+        blk.peerPage = peerPage;
+        blk.aliasSetHash = aliasSetHash;
+        blk.physicalId = physicalId;
+        blk.sectionMapEpoch = sectionMapEpoch;
+        blk.observedGlobalMapGen.store(observedGlobalMapGen, std::memory_order_release);
         blk.roEpoch = roEpoch;
         blk.pfnSlot = pfnSlot;
+        blk.aliasCount = aliasCount;
         blk.armed = 1u;
+    };
+    if (blk.armed == 0u) {
+        storeBlock();
         return true;
     }
     if (blk.armed == 1u &&
         blk.primaryPage == primaryPage &&
+        blk.peerPage == peerPage &&
+        blk.aliasCount == aliasCount &&
+        blk.aliasSetHash == aliasSetHash &&
+        blk.physicalId == physicalId &&
+        blk.sectionMapEpoch == sectionMapEpoch &&
         blk.pfnSlot == pfnSlot &&
         blk.roEpoch == roEpoch) {
+        if (observedGlobalMapGen != 0ull) {
+            AtomicAdvanceMax(blk.observedGlobalMapGen, observedGlobalMapGen);
+        }
         return false;
     }
-    if (pageShift == kLargePageShift) {
-        // 1:1 mapping between pageIdx and 64 KiB block: safe to replace with new epoch.
-        blk.primaryPage = primaryPage;
-        blk.roEpoch = roEpoch;
-        blk.pfnSlot = pfnSlot;
-        blk.armed = 1u;
-        InvalidateCleanSpansCoveringBlock(blkIdx);
-        return true;
-    }
-    // Multiple 4 KiB sub-pages in one 64 KiB block disagreed on RO epoch: mark ambiguous
-    // so CleanSpan fast revalidation falls back safely to the slow path.
-    blk.armed = 2u;
+    // Replace with the new live epoch instead of permanently poisoning blk.armed = 2u
+    // on 4 KiB-paged buffers after a mid-block fault/re-arm. Stale sibling 4 KiB pages
+    // still fail IsNonStreamRoBlockStillClean (which verifies per-page roGuardEpoch),
+    // and outReplacedExisting suppresses CleanSpanEntry installation on the torn pass.
+    storeBlock();
     InvalidateCleanSpansCoveringBlock(blkIdx);
+    if (outReplacedExisting) {
+        *outReplacedExisting = true;
+    }
     return true;
 }
 
@@ -1439,10 +1499,14 @@ void BufferState::ClearRoBlockForPage(size_t pageIdx) noexcept
 }
 
 bool BufferState::BuildCleanSpanRoSignature(
-    size_t firstPage, size_t lastPage, UINT32& outArmedBlocks, UINT64& outHash) const noexcept
+    size_t firstPage, size_t lastPage, UINT32& outArmedBlocks, UINT64& outHash,
+    bool* outAnyXmemRo) const noexcept
 {
     outArmedBlocks = 0u;
     outHash = 0ull;
+    if (outAnyXmemRo) {
+        *outAnyXmemRo = false;
+    }
     size_t firstBlk = 0u;
     size_t lastBlk = 0u;
     if (!ComputeRoBlockRange(firstPage, lastPage, firstBlk, lastBlk)) {
@@ -1453,6 +1517,7 @@ bool BufferState::BuildCleanSpanRoSignature(
     }
     UINT64 h = 0xCBF29CE484222325ull;
     UINT32 count = 0u;
+    bool anyXmem = false;
     for (size_t b = firstBlk; b <= lastBlk; ++b) {
         const auto& blk = roBlocks[b];
         if (blk.armed == 2u) {
@@ -1462,10 +1527,18 @@ bool BufferState::BuildCleanSpanRoSignature(
             if (blk.primaryPage < 0x10000ull || blk.roEpoch == 0ull) {
                 return false;
             }
+            if (blk.physicalId != 0ull) {
+                anyXmem = true;
+            }
             ++count;
             h = (h ^ static_cast<UINT64>(b)) * 0x100000001B3ull;
             h = (h ^ blk.primaryPage) * 0x100000001B3ull;
             h = (h ^ ((static_cast<UINT64>(blk.pfnSlot) << 40u) ^ blk.roEpoch)) * 0x100000001B3ull;
+            if (blk.physicalId != 0ull) {
+                h = (h ^ blk.physicalId) * 0x100000001B3ull;
+                h = (h ^ blk.sectionMapEpoch) * 0x100000001B3ull;
+                h = (h ^ (blk.aliasSetHash ^ static_cast<UINT64>(blk.aliasCount))) * 0x100000001B3ull;
+            }
         }
     }
     h ^= (h >> 33u);
@@ -1473,6 +1546,9 @@ bool BufferState::BuildCleanSpanRoSignature(
     h ^= (h >> 33u);
     outArmedBlocks = count;
     outHash = h;
+    if (outAnyXmemRo) {
+        *outAnyXmemRo = anyXmem;
+    }
     return count > 0u;
 }
 
@@ -1493,20 +1569,51 @@ bool BufferState::RevalidateCleanSpanRoBlocks(
     }
     UINT64 h = 0xCBF29CE484222325ull;
     UINT32 count = 0u;
+    const UINT64 revalXmemGen = QueryXMemMappingGenerationFast();
     for (size_t b = firstBlk; b <= lastBlk; ++b) {
         const auto& blk = roBlocks[b];
         if (blk.armed == 2u) {
             return false;
         }
         if (blk.armed == 1u) {
-            if (blk.primaryPage < 0x10000ull || blk.roEpoch == 0ull ||
-                !roGuard.IsPageStillClean(blk.primaryPage, blk.pfnSlot, blk.roEpoch)) {
+            if (blk.primaryPage < 0x10000ull || blk.roEpoch == 0ull) {
+                return false;
+            }
+            if (blk.physicalId != 0ull) {
+                uint64_t obsGen = blk.observedGlobalMapGen.load(std::memory_order_acquire);
+                bool clean = false;
+                if (revalXmemGen != 0ull && obsGen == revalXmemGen) {
+                    clean = roGuard.IsPageStillClean(blk.primaryPage, blk.pfnSlot, blk.roEpoch) &&
+                        (blk.peerPage == 0ull ||
+                         roGuard.IsPageStillClean(blk.peerPage, blk.pfnSlot, blk.roEpoch));
+                } else {
+                    clean = (blk.aliasCount != 0u && blk.aliasSetHash != 0ull)
+                        ? roGuard.IsXmemMappedPageStillClean(
+                              blk.primaryPage, blk.pfnSlot, blk.roEpoch,
+                              blk.physicalId, blk.sectionMapEpoch,
+                              static_cast<uint32_t>(blk.aliasCount), blk.aliasSetHash, obsGen)
+                        : roGuard.IsXmemMappedPageStillClean(
+                              blk.primaryPage, blk.pfnSlot, blk.roEpoch,
+                              blk.physicalId, blk.sectionMapEpoch, blk.peerPage, obsGen);
+                    if (clean) {
+                        AtomicAdvanceMax(blk.observedGlobalMapGen, obsGen);
+                    }
+                }
+                if (!clean) {
+                    return false;
+                }
+            } else if (!roGuard.IsPageStillClean(blk.primaryPage, blk.pfnSlot, blk.roEpoch)) {
                 return false;
             }
             ++count;
             h = (h ^ static_cast<UINT64>(b)) * 0x100000001B3ull;
             h = (h ^ blk.primaryPage) * 0x100000001B3ull;
             h = (h ^ ((static_cast<UINT64>(blk.pfnSlot) << 40u) ^ blk.roEpoch)) * 0x100000001B3ull;
+            if (blk.physicalId != 0ull) {
+                h = (h ^ blk.physicalId) * 0x100000001B3ull;
+                h = (h ^ blk.sectionMapEpoch) * 0x100000001B3ull;
+                h = (h ^ (blk.aliasSetHash ^ static_cast<UINT64>(blk.aliasCount))) * 0x100000001B3ull;
+            }
         }
     }
     h ^= (h >> 33u);
@@ -1585,7 +1692,8 @@ bool ListRefreshMemo::Contains(const ID3D12Resource* res,
               bool* outUsesRoGuard,
               bool* outEventProtected,
               bool* outHasGpuWritten,
-              std::shared_ptr<const BufferState>* outBufferState) noexcept
+              std::shared_ptr<BufferState>* outBufferState,
+              bool* outUsesXmemRoGuard) noexcept
 {
     if (!res) {
         return false;
@@ -1620,7 +1728,7 @@ bool ListRefreshMemo::Contains(const ID3D12Resource* res,
                 e.stateLifetime.reset();
                 continue;
             }
-            if (e.inStreamingPool != 0u) {
+            if (e.inStreamingPool != 0u || e.usesXmemRoGuard != 0u) {
                 if (ioXmemMapGen == UINT64_MAX) {
                     ioXmemMapGen = QueryXMemMappingGenerationFast();
                 }
@@ -1704,6 +1812,9 @@ bool ListRefreshMemo::Contains(const ID3D12Resource* res,
             if (outHasGpuWritten) {
                 *outHasGpuWritten = (e.hasGpuWritten != 0u);
             }
+            if (outUsesXmemRoGuard) {
+                *outUsesXmemRoGuard = (e.usesXmemRoGuard != 0u);
+            }
             if (outBufferState) {
                 *outBufferState = std::move(liveState);
             }
@@ -1713,7 +1824,7 @@ bool ListRefreshMemo::Contains(const ID3D12Resource* res,
     return false;
 }
 
-void ListRefreshMemo::Record(const std::shared_ptr<const BufferState>& stateLifetime,
+void ListRefreshMemo::Record(const std::shared_ptr<BufferState>& stateLifetime,
             const ID3D12Resource* res,
             UINT64 titleBase, UINT64 offsetBytes, UINT64 rangeBytes,
             UINT64 curEpoch,
@@ -1722,15 +1833,17 @@ void ListRefreshMemo::Record(const std::shared_ptr<const BufferState>& stateLife
             UINT64 roFaultLogSeq, UINT64 curRoDisarmSeq,
             UINT64 gpuOwnershipEpoch,
             bool inStreamingPool, bool usesRoGuard,
-            bool eventProtected, bool hasGpuWritten) noexcept
+            bool eventProtected, bool hasGpuWritten,
+            bool usesXmemRoGuard) noexcept
 {
     if (!res || !stateLifetime || !eventProtected ||
         !stateLifetime->alive.load(std::memory_order_acquire) ||
-        (inStreamingPool && curXmemMapGen == 0ull)) {
+        ((inStreamingPool || usesXmemRoGuard) && curXmemMapGen == 0ull)) {
         return;
     }
     const uint8_t streamFlag = inStreamingPool ? uint8_t{1u} : uint8_t{0u};
     const uint8_t roFlag = usesRoGuard ? uint8_t{1u} : uint8_t{0u};
+    const uint8_t xmemRoFlag = usesXmemRoGuard ? uint8_t{1u} : uint8_t{0u};
     const uint8_t eventProtFlag = eventProtected ? uint8_t{1u} : uint8_t{0u};
     const uint8_t gpuWrFlag = hasGpuWritten ? uint8_t{1u} : uint8_t{0u};
     const UINT64 scopedDsSeq = inStreamingPool ? curDsGlobalSeq : curDsNonStreamSeq;
@@ -1751,7 +1864,7 @@ void ListRefreshMemo::Record(const std::shared_ptr<const BufferState>& stateLife
     size_t freeWay = kWays;
     for (size_t w = 0u; w < kWays; ++w) {
         auto& e = slots[base + w];
-        const auto existingState = (e.nativeBuffer != nullptr) ? e.stateLifetime.lock() : std::shared_ptr<const BufferState>{};
+        const auto existingState = (e.nativeBuffer != nullptr) ? e.stateLifetime.lock() : std::shared_ptr<BufferState>{};
         const bool existingAlive = (existingState != nullptr && existingState->alive.load(std::memory_order_acquire));
         if (e.resetEpoch == curEpoch &&
             existingAlive &&
@@ -1764,11 +1877,13 @@ void ListRefreshMemo::Record(const std::shared_ptr<const BufferState>& stateLife
             const bool epochsMatch =
                 (e.inStreamingPool == streamFlag) &&
                 (e.usesRoGuard == roFlag) &&
+                (e.usesXmemRoGuard == xmemRoFlag) &&
                 (e.eventProtected == eventProtFlag) &&
                 (e.hasGpuWritten == gpuWrFlag) &&
                 (gpuWrFlag == 0u || e.gpuOwnershipEpoch == gpuOwnershipEpoch) &&
                 (e.dsSeq == scopedDsSeq) &&
-                (streamFlag == 0u || (e.poolRemapEpoch == curPoolRemapEpoch && e.xmemMapGen == curXmemMapGen)) &&
+                (streamFlag == 0u || e.poolRemapEpoch == curPoolRemapEpoch) &&
+                ((streamFlag == 0u && xmemRoFlag == 0u) || e.xmemMapGen == curXmemMapGen) &&
                 (roFlag == 0u ||
                  (e.roFaultLogSeq == roFaultLogSeq &&
                   e.roDisarmSeq == curRoDisarmSeq));
@@ -1798,6 +1913,7 @@ void ListRefreshMemo::Record(const std::shared_ptr<const BufferState>& stateLife
                 e.gpuOwnershipEpoch = gpuOwnershipEpoch;
                 e.inStreamingPool = streamFlag;
                 e.usesRoGuard = roFlag;
+                e.usesXmemRoGuard = xmemRoFlag;
                 e.eventProtected = eventProtFlag;
                 e.hasGpuWritten = gpuWrFlag;
                 return;
@@ -1831,6 +1947,7 @@ void ListRefreshMemo::Record(const std::shared_ptr<const BufferState>& stateLife
     dst.gpuOwnershipEpoch = gpuOwnershipEpoch;
     dst.inStreamingPool = streamFlag;
     dst.usesRoGuard = roFlag;
+    dst.usesXmemRoGuard = xmemRoFlag;
     dst.eventProtected = eventProtFlag;
     dst.hasGpuWritten = gpuWrFlag;
 }
@@ -1851,13 +1968,125 @@ void ListRefreshMemo::InvalidateResource(const ID3D12Resource* res) noexcept
     }
 }
 
+class LiveStagingBlockRegistry final {
+public:
+    static LiveStagingBlockRegistry& Instance() noexcept
+    {
+        static LiveStagingBlockRegistry* s_reg = new LiveStagingBlockRegistry();
+        return *s_reg;
+    }
+
+    bool Register(ThreadStagingBlock* block) noexcept
+    {
+        if (!block || pc_compat::pool_core::IsProcessShuttingDown()) {
+            return false;
+        }
+        try {
+            std::lock_guard<std::mutex> lock(mutex_);
+            blocks_.push_back(block);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    void Unregister(ThreadStagingBlock* block) noexcept
+    {
+        if (!block || pc_compat::pool_core::IsProcessShuttingDown()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (size_t i = 0u; i < blocks_.size(); ++i) {
+            if (blocks_[i] == block) {
+                blocks_[i] = blocks_.back();
+                blocks_.pop_back();
+                return;
+            }
+        }
+    }
+
+    void ForgetDevice(ID3D12Device* targetDevice) noexcept
+    {
+        if (!targetDevice || pc_compat::pool_core::IsProcessShuttingDown()) {
+            return;
+        }
+        struct RetiredBlock {
+            ComPtr<ID3D12Resource> resource;
+            std::byte* mapped = nullptr;
+        };
+        std::vector<RetiredBlock> retired;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (ThreadStagingBlock* block : blocks_) {
+                if (!block) {
+                    continue;
+                }
+                std::lock_guard<std::mutex> blockLock(block->stateMutex);
+                if (block->device == targetDevice) {
+                    if (block->resource) {
+                        try {
+                            retired.reserve(retired.size() + 1u);
+                            retired.push_back({std::move(block->resource), block->mapped});
+                        } catch (...) {
+                            if (block->mapped) {
+                                pc_compat::pool_core::SafeUnmapIfSoleOwner(
+                                    block->resource.Get(), block->mapped);
+                            }
+                            block->resource.Reset();
+                        }
+                    }
+                    block->mapped = nullptr;
+                    block->device = nullptr;
+                    block->capacity = 0ull;
+                    block->used = 0ull;
+                    block->resetEpoch = 0ull;
+                    block->nextBlockBytes = 0ull;
+                }
+            }
+        }
+        for (auto& r : retired) {
+            if (r.resource && r.mapped) {
+                pc_compat::pool_core::SafeUnmapIfSoleOwner(r.resource.Get(), r.mapped);
+            }
+            r.resource.Reset();
+        }
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<ThreadStagingBlock*> blocks_;
+};
+
+ThreadStagingBlock::~ThreadStagingBlock() noexcept
+{
+    if (pc_compat::pool_core::IsProcessShuttingDown()) {
+        static_cast<void>(resource.Detach());
+        mapped = nullptr;
+        device = nullptr;
+        capacity = 0ull;
+        used = 0ull;
+        resetEpoch = 0ull;
+        nextBlockBytes = 0ull;
+        registered = false;
+        return;
+    }
+    if (registered) {
+        LiveStagingBlockRegistry::Instance().Unregister(this);
+        registered = false;
+    }
+    Reset();
+}
+
 void ThreadStagingBlock::Reset() noexcept
 {
-    if (resource && mapped) {
-        const D3D12_RANGE writtenRange{0u, static_cast<SIZE_T>((std::min)(used, capacity))};
-        resource->Unmap(0u, &writtenRange);
+    if (pc_compat::pool_core::IsProcessShuttingDown()) {
+        static_cast<void>(resource.Detach());
+    } else {
+        if (resource && mapped) {
+            pc_compat::pool_core::SafeUnmapIfSoleOwner(resource.Get(), mapped);
+        }
+        resource.Reset();
     }
-    resource.Reset();
     mapped = nullptr;
     device = nullptr;
     capacity = 0ull;
@@ -1921,11 +2150,35 @@ bool ThreadStagingBlock::Allocate(ID3D12Device& reqDevice, UINT64 bytes,
         return true;
     }
 
+    // Register before locking stateMutex so lock ordering is strictly
+    // LiveStagingBlockRegistry::mutex_ -> ThreadStagingBlock::stateMutex.
+    if (!registered) {
+        registered = LiveStagingBlockRegistry::Instance().Register(this);
+    }
+    std::lock_guard<std::mutex> blockLock(stateMutex);
+
     const UINT64 curEpoch = g_resetEpoch.load(std::memory_order_acquire);
-    if (resetEpoch != curEpoch || device != &reqDevice || !resource || !mapped ||
-        alignedBytes > capacity - used) {
+    const bool epochOrDeviceChanged = (resetEpoch != curEpoch || device != &reqDevice);
+    if (epochOrDeviceChanged || !resource || !mapped || alignedBytes > capacity - used) {
+        UINT64 allocBytes = kInitialStagingBlockBytes;
+        if (epochOrDeviceChanged || nextBlockBytes == 0ull) {
+            nextBlockBytes = kInitialStagingBlockBytes;
+        } else {
+            const UINT64 grown = (nextBlockBytes <= kMaxStagingBlockBytes / 2ull)
+                ? (nextBlockBytes * 2ull)
+                : kMaxStagingBlockBytes;
+            nextBlockBytes = grown;
+        }
+        allocBytes = nextBlockBytes;
+        if (alignedBytes > allocBytes) {
+            const UINT64 rounded = (alignedBytes + 65535ull) & ~65535ull;
+            allocBytes = (std::min)(kMaxStagingBlockBytes, (std::max)(allocBytes, rounded));
+            if (allocBytes < alignedBytes) {
+                allocBytes = alignedBytes;
+            }
+        }
         Reset();
-        const D3D12_RESOURCE_DESC desc = makeDesc(kStagingBlockBytes);
+        const D3D12_RESOURCE_DESC desc = makeDesc(allocBytes);
         ComPtr<ID3D12Resource> block;
         if (FAILED(reqDevice.CreateCommittedResource(
                 &uploadHeap, D3D12_HEAP_FLAG_NONE, &desc,
@@ -1942,7 +2195,7 @@ bool ThreadStagingBlock::Allocate(ID3D12Device& reqDevice, UINT64 bytes,
         device = &reqDevice;
         resource = std::move(block);
         mapped = static_cast<std::byte*>(ptr);
-        capacity = kStagingBlockBytes;
+        capacity = allocBytes;
         used = 0ull;
     }
 
@@ -2026,10 +2279,26 @@ ThreadLocalScratch::FastResAccumSlot* ThreadLocalScratch::FindOrInsertFastResSlo
     return nullptr;
 }
 
-ThreadLocalScratch& GetTlsScratch() noexcept
+namespace {
+std::unique_ptr<ThreadLocalScratch>& TlsScratchStorage() noexcept
 {
-    static thread_local ThreadLocalScratch s_tls{};
+    static thread_local std::unique_ptr<ThreadLocalScratch> s_tls;
     return s_tls;
+}
+} // namespace
+
+ThreadLocalScratch* TryGetTlsScratch() noexcept
+{
+    auto& slot = TlsScratchStorage();
+    if (!slot) {
+        slot.reset(new (std::nothrow) ThreadLocalScratch());
+    }
+    return slot.get();
+}
+
+ThreadLocalScratch* PeekTlsScratch() noexcept
+{
+    return TlsScratchStorage().get();
 }
 
 bool RetainTransferResourceUnique(
@@ -2099,7 +2368,7 @@ bool EnsureStateInitializedLocked(
             state.partialMeta.clear();
             state.streamingPoolRemapEpoch = g_streamingPoolRemapEpoch.load(std::memory_order_acquire);
             state.cachedContigValid = false;
-            state.cachedContigXmemGen = 0ull;
+            state.cachedContigXmemGen.store(0ull, std::memory_order_relaxed);
             state.cachedContigCpuBase = 0ull;
             state.cachedNoGpuWriteEpoch.store(UINT64_MAX, std::memory_order_relaxed);
             state.verifiedNonStreamDsSeq.store(0ull, std::memory_order_relaxed);
@@ -2156,7 +2425,7 @@ bool EnsureStateInitializedLocked(
         state.partialMeta.clear();
         state.streamingPoolRemapEpoch = g_streamingPoolRemapEpoch.load(std::memory_order_acquire);
         state.cachedContigValid = false;
-        state.cachedContigXmemGen = 0ull;
+        state.cachedContigXmemGen.store(0ull, std::memory_order_relaxed);
         state.cachedContigCpuBase = 0ull;
         state.cachedNoGpuWriteEpoch.store(UINT64_MAX, std::memory_order_relaxed);
         state.verifiedNonStreamDsSeq.store(0ull, std::memory_order_relaxed);
@@ -2354,8 +2623,8 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept
     const bool exists = (shard.entries.find(nativeBuffer) != shard.entries.end());
     ReleaseSRWLockShared(&shard.lock);
     if (!exists) {
-        if (auto* memo = GetTlsScratch().memoPtr.get()) {
-            memo->InvalidateResource(nativeBuffer);
+        if (auto* tls = PeekTlsScratch(); tls != nullptr && tls->memoPtr != nullptr) {
+            tls->memoPtr->InvalidateResource(nativeBuffer);
         }
         return;
     }
@@ -2442,8 +2711,8 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept
         }
     }
 
-    if (auto* memo = GetTlsScratch().memoPtr.get()) {
-        memo->InvalidateResource(nativeBuffer);
+    if (auto* tls = PeekTlsScratch(); tls != nullptr && tls->memoPtr != nullptr) {
+        tls->memoPtr->InvalidateResource(nativeBuffer);
     }
     // Drop any unsubmitted deferred prologue copies targeting the destroyed buffer.
     if (HasPendingUmaBufferPrologueUploads()) {
@@ -2652,6 +2921,9 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.hashHotSubArmFailPages = g_stats.hashHotSubArmFailPages.load(std::memory_order_relaxed);
     s.hashHotSubStreamPages = g_stats.hashHotSubStreamPages.load(std::memory_order_relaxed);
     s.hashFullNonStreamPages = g_stats.hashFullNonStreamPages.load(std::memory_order_relaxed);
+    s.hashFullNonStreamNoRoPages = g_stats.hashFullNonStreamNoRoPages.load(std::memory_order_relaxed);
+    s.hashFullNonStreamArmFailPages = g_stats.hashFullNonStreamArmFailPages.load(std::memory_order_relaxed);
+    s.hashFullNonStreamCooldownPages = g_stats.hashFullNonStreamCooldownPages.load(std::memory_order_relaxed);
     s.hashFullStreamPages = g_stats.hashFullStreamPages.load(std::memory_order_relaxed);
     s.hashPartialGpuPages = g_stats.hashPartialGpuPages.load(std::memory_order_relaxed);
     s.hashBackedOffRoPages = g_stats.hashBackedOffRoPages.load(std::memory_order_relaxed);
@@ -2688,7 +2960,8 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         "opt(pieceDiff=%llu(%.2fMB) lazy=%llu/%llu) "
         "dsMarks=%llu tbl(scans=%llu bufSrvs=%llu) bindless(scans=%llu bufSrvs=%llu) err=%llu "
         "tableOpt(memo=%llu dedup=%llu spans=%llu) "
-        "umaDiag(l1=%llu part=%llu sh=%llu hSub=%llu[noRo=%llu fail=%llu str=%llu] hNonS=%llu hStr=%llu hPart=%llu hBack=%llu)",
+        "umaDiag(l1=%llu part=%llu sh=%llu hSub=%llu[noRo=%llu fail=%llu str=%llu] "
+        "hNonS=%llu[noRo=%llu fail=%llu cool=%llu] hStr=%llu hPart=%llu hBack=%llu)",
         static_cast<unsigned long long>(s.calls),
         static_cast<unsigned long long>(s.uploadHeapSyncs),
         static_cast<double>(s.uploadHeapBytes) / kMiB,
@@ -2724,6 +2997,9 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         static_cast<unsigned long long>(s.hashHotSubArmFailPages),
         static_cast<unsigned long long>(s.hashHotSubStreamPages),
         static_cast<unsigned long long>(s.hashFullNonStreamPages),
+        static_cast<unsigned long long>(s.hashFullNonStreamNoRoPages),
+        static_cast<unsigned long long>(s.hashFullNonStreamArmFailPages),
+        static_cast<unsigned long long>(s.hashFullNonStreamCooldownPages),
         static_cast<unsigned long long>(s.hashFullStreamPages),
         static_cast<unsigned long long>(s.hashPartialGpuPages),
         static_cast<unsigned long long>(s.hashBackedOffRoPages));
@@ -2740,10 +3016,13 @@ bool FormatUmaBufferRefreshProfTelemetry(char* outBuf, size_t outBufBytes, doubl
         return false;
     }
     const UmaBufferRefreshStats s = SnapshotUmaBufferRefreshStats();
+    const auto xr = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().SnapshotXmemRoDiagStats();
     const int n = std::snprintf(
         outBuf, outBufBytes,
         "tblScan=%.2fms memo=%.2fms lock=%.2fms sh=%.2fms clean=%.2fms ww=%.2fms loop=%.2fms hash=%.2fms up=%.2fms "
-        "cnt(excl=%llu wwCall=%llu roArm=%llu roLoop=%llu reval=%llu tmStore=%llu tmOvf=%llu)",
+        "cnt(excl=%llu wwCall=%llu roArm=%llu roLoop=%llu reval=%llu tmStore=%llu tmOvf=%llu) "
+        "xRoOk(a1=%llu a2=%llu a3p=%llu) "
+        "xRoFail(api=%llu map=%llu sz=%llu def=%llu unc=%llu chk=%llu inv=%llu ovr=%llu cap=%llu slt=%llu cld=%llu nrw=%llu vp=%llu flt=%llu gen=%llu)",
         static_cast<double>(s.profTblScanTicks) * msPerTick,
         static_cast<double>(s.profRangeMemoTicks) * msPerTick,
         static_cast<double>(s.profRangeLockTicks) * msPerTick,
@@ -2759,7 +3038,25 @@ bool FormatUmaBufferRefreshProfTelemetry(char* outBuf, size_t outBufBytes, doubl
         static_cast<unsigned long long>(s.profRoLoopCleanPages),
         static_cast<unsigned long long>(s.profRevalCalls),
         static_cast<unsigned long long>(s.profTableMemoStores),
-        static_cast<unsigned long long>(s.profTableMemoSpanOvf));
+        static_cast<unsigned long long>(s.profTableMemoSpanOvf),
+        static_cast<unsigned long long>(xr.okAlias1),
+        static_cast<unsigned long long>(xr.okAlias2),
+        static_cast<unsigned long long>(xr.okAlias3Plus),
+        static_cast<unsigned long long>(xr.failNoApi),
+        static_cast<unsigned long long>(xr.failNoMap),
+        static_cast<unsigned long long>(xr.failViewSz),
+        static_cast<unsigned long long>(xr.failDefer),
+        static_cast<unsigned long long>(xr.failUncomm),
+        static_cast<unsigned long long>(xr.failChunk),
+        static_cast<unsigned long long>(xr.failInvAlias),
+        static_cast<unsigned long long>(xr.failOverAlias),
+        static_cast<unsigned long long>(xr.failMaxArmed),
+        static_cast<unsigned long long>(xr.failSlotFull),
+        static_cast<unsigned long long>(xr.failCooldown),
+        static_cast<unsigned long long>(xr.failNotRw),
+        static_cast<unsigned long long>(xr.failVprot),
+        static_cast<unsigned long long>(xr.failFaultedMid),
+        static_cast<unsigned long long>(xr.failPostGen));
     if (n < 0 || static_cast<size_t>(n) >= outBufBytes) {
         outBuf[0] = 0;
         return false;
@@ -3230,6 +3527,10 @@ void ForgetUmaBufferPrologueQueue(ID3D12CommandQueue* queue) noexcept
 void ForgetUmaBufferPrologueDevice(ID3D12Device* device) noexcept
 {
     PendingUmaBufferUploadHub::Instance().ForgetDevice(device);
+    uma_refresh_detail::LiveStagingBlockRegistry::Instance().ForgetDevice(device);
+    if (device) {
+        uma_refresh_detail::g_resetEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+    }
 }
 
 } // namespace pc_compat::d3d12_internal

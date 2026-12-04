@@ -16,10 +16,6 @@ ComputeShaderInspection InspectComputeShader(const D3D12_SHADER_BYTECODE& byteco
     const auto bytes = std::span<const unsigned char>(
         static_cast<const unsigned char*>(bytecode.pShaderBytecode),
         bytecode.BytecodeLength);
-    info.ambientRole = translated_shader_cache::DetectAmbientPassRoleFromBytes(
-        bytecode.pShaderBytecode, bytecode.BytecodeLength);
-    info.leftOutFamily = translated_shader_cache::DetectLeftOutComputeFamilyFromBytes(
-        bytecode.pShaderBytecode, bytecode.BytecodeLength);
     const compute_detail::ParsedDxbcChunks chunks = compute_detail::ParseDxbcContainer(bytes);
     if (!chunks.valid) {
         return info;

@@ -838,6 +838,12 @@ struct AsyncPsoCompiler::Impl {
 
     std::unordered_map<std::wstring, std::shared_ptr<Job>, PipelineNameHash, std::equal_to<>> jobs;
     std::vector<std::thread> workers;
+    unsigned spawnedCacheWorkers = 0u;
+    unsigned idleCacheWorkers = 0u;
+    unsigned spawnedScreenWorkers = 0u;
+    unsigned idleScreenWorkers = 0u;
+    unsigned spawnedColdWorkers = 0u;
+    unsigned idleColdWorkers = 0u;
     std::thread saver;
     bool stopping = false;
     std::atomic<uint64_t> submissionState{0ull};
@@ -853,28 +859,13 @@ struct AsyncPsoCompiler::Impl {
         maxColdHeavyBackground = (std::max)(size_t{1u}, static_cast<size_t>(alloc.coldWorkers / 4u));
         maxColdHeavyForeground = (std::max)(size_t{1u}, static_cast<size_t>(alloc.coldWorkers / 2u));
 
+        // Reserve thread slots without eagerly spawning idle OS worker threads at
+        // device creation; workers and the periodic saver spawn on demand as jobs enqueue.
         const size_t totalThreads =
             static_cast<size_t>(alloc.cacheLoadWorkers) +
             static_cast<size_t>(alloc.coldWorkers) +
             static_cast<size_t>(alloc.screenWorkers);
         workers.reserve(totalThreads);
-        try {
-            for (unsigned i = 0u; i < alloc.cacheLoadWorkers; ++i) {
-                workers.emplace_back([this] { RunWorker(WorkerRole::CacheLoad); });
-            }
-            for (unsigned i = 0u; i < alloc.screenWorkers; ++i) {
-                workers.emplace_back([this] { RunWorker(WorkerRole::ScreenCritical); });
-            }
-            for (unsigned i = 0u; i < alloc.coldWorkers; ++i) {
-                workers.emplace_back([this] { RunWorker(WorkerRole::ColdCompile); });
-            }
-            if (library && SUCCEEDED(library->Status())) {
-                saver = std::thread([this] { RunSaver(); });
-            }
-        } catch (...) {
-            Shutdown();
-            throw;
-        }
     }
 
     bool TryEnterSubmission() noexcept
@@ -1072,6 +1063,117 @@ struct AsyncPsoCompiler::Impl {
     [[nodiscard]] bool HasBgColdWorkLocked() const noexcept
     {
         return !coldBackgroundQueue.empty() || !coldBackgroundSlowQueue.empty();
+    }
+
+    [[nodiscard]] size_t TotalCacheQueueDepthLocked() const noexcept
+    {
+        return cacheHighWaitQueue.size() + cacheHighQueue.size() +
+            cacheNormalWaitQueue.size() + cacheNormalQueue.size() +
+            cacheBackgroundQueue.size();
+    }
+
+    [[nodiscard]] size_t TotalColdQueueDepthLocked() const noexcept
+    {
+        return coldHighWaitQueue.size() + coldHighQueue.size() +
+            coldNormalWaitQueue.size() + coldNormalQueue.size() +
+            coldBackgroundQueue.size() + coldBackgroundSlowQueue.size();
+    }
+
+    [[nodiscard]] size_t TotalScreenQueueDepthLocked() const noexcept
+    {
+        return cacheHighWaitQueue.size() + cacheHighQueue.size() +
+            coldHighWaitQueue.size() + coldHighQueue.size();
+    }
+
+    void EnsureWorkersForRoleLocked(WorkerRole role, size_t pendingCount)
+    {
+        if (stopping || pendingCount == 0u) {
+            return;
+        }
+        unsigned cap = 0u;
+        unsigned* spawned = nullptr;
+        unsigned* idle = nullptr;
+        switch (role) {
+        case WorkerRole::CacheLoad:
+            cap = alloc.cacheLoadWorkers;
+            spawned = &spawnedCacheWorkers;
+            idle = &idleCacheWorkers;
+            break;
+        case WorkerRole::ScreenCritical:
+            cap = alloc.screenWorkers;
+            spawned = &spawnedScreenWorkers;
+            idle = &idleScreenWorkers;
+            break;
+        case WorkerRole::ColdCompile:
+        default:
+            cap = alloc.coldWorkers;
+            spawned = &spawnedColdWorkers;
+            idle = &idleColdWorkers;
+            break;
+        }
+        if (*spawned >= cap || pendingCount <= static_cast<size_t>(*idle)) {
+            return;
+        }
+        const size_t deficit = pendingCount - static_cast<size_t>(*idle);
+        const size_t room = static_cast<size_t>(cap - *spawned);
+        const size_t toSpawn = (std::min)(deficit, room);
+        for (size_t i = 0u; i < toSpawn; ++i) {
+            try {
+                workers.emplace_back([this, role] { RunWorker(role); });
+                ++(*spawned);
+            } catch (...) {
+                // Keep going if at least one worker is already alive for this role.
+                if (*spawned == 0u) {
+                    throw;
+                }
+                break;
+            }
+        }
+    }
+
+    void EnsureWorkersForQueuedTargetLocked(QueueId targetId)
+    {
+        if (stopping || targetId == QueueId::None) {
+            return;
+        }
+        const bool isPhase1Queue =
+            targetId == QueueId::CacheHighWait ||
+            targetId == QueueId::CacheHigh ||
+            targetId == QueueId::CacheNormalWait ||
+            targetId == QueueId::CacheNormal ||
+            targetId == QueueId::CacheBackground;
+        const bool isHighQueue =
+            targetId == QueueId::CacheHighWait ||
+            targetId == QueueId::CacheHigh ||
+            targetId == QueueId::ColdHighWait ||
+            targetId == QueueId::ColdHigh;
+        if (isPhase1Queue) {
+            if (alloc.cacheLoadWorkers > 0u) {
+                EnsureWorkersForRoleLocked(WorkerRole::CacheLoad, TotalCacheQueueDepthLocked());
+            } else {
+                EnsureWorkersForRoleLocked(WorkerRole::ColdCompile, TotalCacheQueueDepthLocked());
+            }
+        } else {
+            EnsureWorkersForRoleLocked(WorkerRole::ColdCompile, TotalColdQueueDepthLocked());
+        }
+        if (isHighQueue && alloc.screenWorkers > 0u) {
+            try {
+                EnsureWorkersForRoleLocked(WorkerRole::ScreenCritical, TotalScreenQueueDepthLocked());
+            } catch (...) {
+                // ScreenCritical is an accelerator lane; CacheLoad/ColdCompile still drains High queues.
+            }
+        }
+    }
+
+    void EnsureSaverStartedLocked() noexcept
+    {
+        if (stopping || saver.joinable() || !library || FAILED(library->Status())) {
+            return;
+        }
+        try {
+            saver = std::thread([this] { RunSaver(); });
+        } catch (...) {
+        }
     }
 
     [[nodiscard]] static Queue::iterator FindEligibleColdLocked(Queue& q, bool allowHeavy) noexcept
@@ -1391,6 +1493,13 @@ struct AsyncPsoCompiler::Impl {
                             return;
                         }
                     }
+                    unsigned& roleIdle = (role == WorkerRole::CacheLoad) ? idleCacheWorkers
+                        : ((role == WorkerRole::ScreenCritical) ? idleScreenWorkers : idleColdWorkers);
+                    struct IdleGuard {
+                        unsigned& count;
+                        explicit IdleGuard(unsigned& c) noexcept : count(c) { ++count; }
+                        ~IdleGuard() noexcept { --count; }
+                    } idleGuard{roleIdle};
                     if (blockedByMemory) {
                         const auto throttleBegin = Clock::now();
                         workChanged.wait_until(lock, nextMemoryPoll);
@@ -1437,6 +1546,7 @@ struct AsyncPsoCompiler::Impl {
                 if (phase1Hr == S_FALSE && coldCompile) {
                     // Genuine cache miss: transition seamlessly into Phase 2 Cold-Compile lane.
                     bool transitionCancelled = false;
+                    bool transitionSpawnFailed = false;
                     bool coalescedToExisting = false;
                     bool notifyPromotedExisting = false;
                     std::shared_ptr<Job> promotedRunningExisting;
@@ -1480,6 +1590,10 @@ struct AsyncPsoCompiler::Impl {
                                              static_cast<uint8_t>(desired) >= static_cast<uint8_t>(existing->queueId))) {
                                             notifyPromotedExisting =
                                                 MoveQueuedJobLocked(*existing, desired, promoteUrgent);
+                                            try {
+                                                EnsureWorkersForQueuedTargetLocked(desired);
+                                            } catch (...) {
+                                            }
                                         }
                                     } else if (job->urgentDemand || job->priority == PsoCompilePriority::High) {
                                         promotedRunningExisting = existing;
@@ -1510,11 +1624,26 @@ struct AsyncPsoCompiler::Impl {
                             if (!coalescedToExisting) {
                                 const QueueId nextQ = TargetQueueIdForJobLocked(*job);
                                 EnqueueJobLocked(job, nextQ, /*toFront=*/job->urgentDemand);
+                                EnsureSaverStartedLocked();
+                                try {
+                                    EnsureWorkersForQueuedTargetLocked(nextQ);
+                                } catch (...) {
+                                    const bool highServedByScreen =
+                                        (nextQ == QueueId::ColdHighWait || nextQ == QueueId::ColdHigh) &&
+                                        spawnedScreenWorkers > 0u;
+                                    if (spawnedColdWorkers == 0u && !highServedByScreen) {
+                                        QueueForId(nextQ).erase(job->position);
+                                        job->queueId = QueueId::None;
+                                        transitionSpawnFailed = true;
+                                    }
+                                }
                             }
                         }
                     }
                     if (transitionCancelled) {
                         FinishJob(job, HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS), nullptr, false, false);
+                    } else if (transitionSpawnFailed) {
+                        FinishJob(job, E_OUTOFMEMORY, nullptr, false, false);
                     } else if (!coalescedToExisting) {
                         workChanged.notify_all();
                     } else {
@@ -1746,6 +1875,10 @@ struct AsyncPsoCompiler::Impl {
                         ((isHigh || isUrgent) &&
                          static_cast<uint8_t>(desired) >= static_cast<uint8_t>(job->queueId))) {
                         notifyAll = MoveQueuedJobLocked(*job, desired, isHigh || isUrgent);
+                        try {
+                            EnsureWorkersForQueuedTargetLocked(desired);
+                        } catch (...) {
+                        }
                     }
                 } else if (!wantWait && (isUrgent || isHigh)) {
                     boostRunningJob = job;
@@ -1773,7 +1906,12 @@ struct AsyncPsoCompiler::Impl {
                 try {
                     const QueueId qId = TargetQueueIdForJobLocked(*job);
                     EnqueueJobLocked(job, qId, /*toFront=*/isUrgent);
+                    EnsureWorkersForQueuedTargetLocked(qId);
                 } catch (...) {
+                    if (job->queueId != QueueId::None) {
+                        QueueForId(job->queueId).erase(job->position);
+                        job->queueId = QueueId::None;
+                    }
                     jobs.erase(entry);
                     throw;
                 }
@@ -1822,6 +1960,10 @@ struct AsyncPsoCompiler::Impl {
                 if (outWaitJob->queueId != QueueId::None) {
                     const QueueId target = TargetQueueIdForJobLocked(*outWaitJob);
                     notifyPromoted = MoveQueuedJobLocked(*outWaitJob, target, /*toFront=*/true);
+                    try {
+                        EnsureWorkersForQueuedTargetLocked(target);
+                    } catch (...) {
+                    }
                 }
             } else {
                 outInlineJob = std::make_shared<Job>();
@@ -1986,6 +2128,10 @@ struct AsyncPsoCompiler::Impl {
                 pso,
                 fromCache,
                 fromDedup);
+            if (SUCCEEDED(hr) && !fromCache) {
+                const std::lock_guard lock(mutex);
+                EnsureSaverStartedLocked();
+            }
             finishInline(hr, std::move(pso), fromCache, fromDedup);
             return S_OK;
         }
@@ -2090,6 +2236,10 @@ struct AsyncPsoCompiler::Impl {
                 if (static_cast<uint8_t>(desired) > static_cast<uint8_t>(job.queueId) ||
                     (urgent && static_cast<uint8_t>(desired) >= static_cast<uint8_t>(job.queueId))) {
                     moved = MoveQueuedJobLocked(job, desired, urgent);
+                    try {
+                        EnsureWorkersForQueuedTargetLocked(desired);
+                    } catch (...) {
+                    }
                 }
             } else if (urgent) {
                 runningJob = it->second;
@@ -2170,6 +2320,16 @@ struct AsyncPsoCompiler::Impl {
                 drainBg(cacheBackgroundQueue);
                 drainBg(coldBackgroundQueue);
                 drainBg(coldBackgroundSlowQueue);
+                // If any foreground Phase 1 job is still executing and may miss into
+                // Phase 2 cold compile before exit, ensure at least one ColdCompile
+                // worker exists before releasing mutex and joining workers.
+                if (!jobs.empty() && spawnedColdWorkers == 0u && alloc.coldWorkers > 0u) {
+                    try {
+                        workers.emplace_back([this] { RunWorker(WorkerRole::ColdCompile); });
+                        ++spawnedColdWorkers;
+                    } catch (...) {
+                    }
+                }
             }
             workChanged.notify_all();
             lifecycleChanged.notify_all();
@@ -2635,7 +2795,6 @@ struct LazyComputePsoHandle::Impl {
         HRESULT* outHr) noexcept
     {
         bool stillInFlight = false;
-        constexpr auto bucket = pso_internal::PsoBudgetBucket::ComputeCompile;
         constexpr uint64_t kDemandTimeoutUs = uint64_t{kCriticalPsoDemandTimeoutMs} * 1000ull;
         const uint64_t totalCapUs = syncOnMiss ? kDemandTimeoutUs : 0ull;
         if (compilerKeep && !keyCopy.empty()) {
@@ -2667,6 +2826,9 @@ struct LazyComputePsoHandle::Impl {
         if (totalCapUs && inFlight.load(std::memory_order_acquire)) {
             sync_diag::Note(sync_diag::PsoDemand, jobId, totalCapUs);
         }
+        // Urgent compute demand (syncOnMiss) bypasses the shared per-frame compute
+        // budget bucket so producer dispatches wait up to the single 5000ms wall-clock
+        // demand deadline instead of dropping early with E_PENDING.
         for (;;) {
             const uint64_t totalWaitedUs = pso_internal::ElapsedUs(waitBegin);
             if (totalWaitedUs >= totalCapUs) {
@@ -2676,14 +2838,10 @@ struct LazyComputePsoHandle::Impl {
                 !inFlight.load(std::memory_order_acquire)) {
                 break;
             }
-            const uint64_t wantUs = (std::min)(kWaitSliceUs, totalCapUs - totalWaitedUs);
-            pso_internal::ScopedBucketWaitSlice slice(bucket, wantUs);
-            if (slice.grantedUs == 0ull) {
-                break;
-            }
+            const uint64_t waitSliceUs = (std::min)(kWaitSliceUs, totalCapUs - totalWaitedUs);
             std::unique_lock<std::mutex> lock(entryMutex);
             const bool done = readyCv.wait_for(
-                lock, std::chrono::microseconds(slice.grantedUs), [&] {
+                lock, std::chrono::microseconds(waitSliceUs), [&] {
                     return materialized.load(std::memory_order_relaxed) ||
                            permanentlyFailed ||
                            !inFlight.load(std::memory_order_relaxed);
@@ -2719,7 +2877,11 @@ struct LazyComputePsoHandle::Impl {
             return nullptr;
         }
         if (outHr) {
-            *outHr = stillInFlight ? E_PENDING : S_FALSE;
+            if (stillInFlight) {
+                *outHr = syncOnMiss ? HRESULT_FROM_WIN32(ERROR_TIMEOUT) : E_PENDING;
+            } else {
+                *outHr = S_FALSE;
+            }
         }
         return nullptr;
     }

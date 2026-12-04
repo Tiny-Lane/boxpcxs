@@ -124,25 +124,19 @@ void SeedFloat32(uint3 id : SV_DispatchThreadID)
 )hlsl";
 
 HRESULT CompileHlslShader(std::string_view source, const char* entry, const char* target,
-                          ComPtr<ID3DBlob>& outBlob) noexcept
+                          std::vector<uint8_t>& outBytecode) noexcept
 {
-    const auto& comp = translated_detail::GetSystemD3DCompiler();
-    if (FAILED(comp.status) || !comp.compile) {
-        return FAILED(comp.status) ? comp.status : E_FAIL;
-    }
-    ComPtr<ID3DBlob> errors;
-    return comp.compile(
-        source.data(),
-        source.size(),
-        "translated_depth_plane_blit.hlsl",
-        nullptr,
-        nullptr,
-        entry,
-        target,
-        D3DCOMPILE_OPTIMIZATION_LEVEL3,
-        0u,
-        outBlob.ReleaseAndGetAddressOf(),
-        errors.GetAddressOf());
+    return translated_detail::CompileOrLoadCachedDxbc(
+               "depth_plane_blit",
+               source.data(),
+               source.size(),
+               entry,
+               target,
+               D3DCOMPILE_OPTIMIZATION_LEVEL3,
+               nullptr,
+               outBytecode)
+        ? S_OK
+        : E_FAIL;
 }
 
 DXGI_FORMAT ResolveDsvFormatForDepthBlit(DXGI_FORMAT resFormat) noexcept
@@ -331,6 +325,11 @@ void ScarlettDepthPlaneBlitPass::RecordStencilCopyTelemetry() noexcept
     GlobalTelemetry().stencilCopies.fetch_add(1ull, std::memory_order_relaxed);
 }
 
+void ScarlettDepthPlaneBlitPass::RecordBlitFailureTelemetry() noexcept
+{
+    GlobalTelemetry().blitFailures.fetch_add(1ull, std::memory_order_relaxed);
+}
+
 HRESULT ScarlettDepthPlaneBlitPass::EnsureBaseInitialized() noexcept
 {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -376,13 +375,13 @@ HRESULT ScarlettDepthPlaneBlitPass::EnsureBaseInitialized() noexcept
             IID_PPV_ARGS(rootSig_.ReleaseAndGetAddressOf()));
     }
     if (SUCCEEDED(hr)) {
-        hr = CompileHlslShader(kDepthBlitHlsl, "VsFullscreenDepthBlit", "vs_5_1", vsBlob_);
+        hr = CompileHlslShader(kDepthBlitHlsl, "VsFullscreenDepthBlit", "vs_5_1", vsBytecode_);
     }
     if (SUCCEEDED(hr)) {
-        hr = CompileHlslShader(kDepthBlitHlsl, "PsDepthBlitFloat", "ps_5_1", psFloatBlob_);
+        hr = CompileHlslShader(kDepthBlitHlsl, "PsDepthBlitFloat", "ps_5_1", psFloatBytecode_);
     }
     if (SUCCEEDED(hr)) {
-        hr = CompileHlslShader(kDepthBlitHlsl, "PsDepthBlitU16", "ps_5_1", psU16Blob_);
+        hr = CompileHlslShader(kDepthBlitHlsl, "PsDepthBlitU16", "ps_5_1", psU16Bytecode_);
     }
     if (SUCCEEDED(hr)) {
         D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc{};
@@ -400,9 +399,9 @@ HRESULT ScarlettDepthPlaneBlitPass::EnsureBaseInitialized() noexcept
     }
     if (FAILED(hr)) {
         rootSig_.Reset();
-        vsBlob_.Reset();
-        psFloatBlob_.Reset();
-        psU16Blob_.Reset();
+        vsBytecode_.clear();
+        psFloatBytecode_.clear();
+        psU16Bytecode_.clear();
         dsvHeap_.Reset();
     }
     baseInitStatus_ = hr;
@@ -418,18 +417,18 @@ ID3D12PipelineState* ScarlettDepthPlaneBlitPass::GetOrCreatePso(
             return entry.pso.Get();
         }
     }
-    if (!device_ || !rootSig_ || !vsBlob_) {
+    if (!device_ || !rootSig_ || vsBytecode_.empty()) {
         return nullptr;
     }
-    ID3DBlob* const psBlob = useU16Steps ? psU16Blob_.Get() : psFloatBlob_.Get();
-    if (!psBlob) {
+    const auto& psBytecode = useU16Steps ? psU16Bytecode_ : psFloatBytecode_;
+    if (psBytecode.empty()) {
         return nullptr;
     }
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
     desc.pRootSignature = rootSig_.Get();
-    desc.VS = {vsBlob_->GetBufferPointer(), vsBlob_->GetBufferSize()};
-    desc.PS = {psBlob->GetBufferPointer(), psBlob->GetBufferSize()};
+    desc.VS = {vsBytecode_.data(), vsBytecode_.size()};
+    desc.PS = {psBytecode.data(), psBytecode.size()};
     desc.BlendState.AlphaToCoverageEnable = FALSE;
     desc.BlendState.IndependentBlendEnable = FALSE;
     desc.SampleMask = UINT_MAX;
@@ -496,13 +495,13 @@ ID3D12PipelineState* ScarlettDepthPlaneBlitPass::GetOrCreateSeedPso(DXGI_FORMAT 
             return nullptr;
         }
     }
-    ComPtr<ID3DBlob> shader;
-    if (FAILED(CompileHlslShader(kD24SeedHlsl, format->seedEntry, "cs_5_1", shader))) {
+    std::vector<uint8_t> shader;
+    if (FAILED(CompileHlslShader(kD24SeedHlsl, format->seedEntry, "cs_5_1", shader)) || shader.empty()) {
         return nullptr;
     }
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
     desc.pRootSignature = seedRootSig_.Get();
-    desc.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+    desc.CS = {shader.data(), shader.size()};
     ComPtr<ID3D12PipelineState> pso;
     if (FAILED(device_->CreateComputePipelineState(&desc, IID_PPV_ARGS(pso.GetAddressOf())))) {
         return nullptr;
@@ -584,8 +583,11 @@ bool ScarlettDepthPlaneBlitPass::RecordD24Seed(
     bool* outClobberedComputeAndHeaps) noexcept
 {
     if (!cmdList || !depthSrc || !colourTwinDst || !device_ ||
-        !outKeepAlive || !outClobberedComputeAndHeaps ||
-        cmdList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        !outKeepAlive || !outClobberedComputeAndHeaps) {
+        return false;
+    }
+    if (cmdList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        GlobalTelemetry().blitFailures.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
 
@@ -599,6 +601,7 @@ bool ScarlettDepthPlaneBlitPass::RecordD24Seed(
         (dstDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0u ||
         (srcDesc.Format != DXGI_FORMAT_R24G8_TYPELESS && srcDesc.Format != DXGI_FORMAT_D24_UNORM_S8_UINT) ||
         !format || (dstDesc.Format != format->typed && dstDesc.Format != format->typeless)) {
+        GlobalTelemetry().blitFailures.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
 
@@ -715,12 +718,14 @@ bool ScarlettDepthPlaneBlitPass::RecordBlit(
     DXGI_FORMAT twinUavFormat,
     D3D12_RESOURCE_STATES dstCurrentState,
     D3D12_RESOURCE_STATES srcCurrentState,
-    std::vector<ComPtr<ID3D12Resource>>* outKeepAlive) noexcept
+    std::vector<ComPtr<ID3D12Resource>>* outKeepAlive,
+    D3D12_RESOURCE_STATES dstStencilCurrentState) noexcept
 {
     if (!cmdList || !depthDst || !colourTwinSrc || !device_ || !outKeepAlive) {
         return false;
     }
     if (cmdList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        GlobalTelemetry().blitFailures.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
 
@@ -790,6 +795,8 @@ bool ScarlettDepthPlaneBlitPass::RecordBlit(
 
     const bool hasStencil = (dstPlanes == 2u);
     const UINT dstStencilSubresource = dstSubresource + dstMips * dstArray;
+    const D3D12_RESOURCE_STATES effectiveStencilState =
+        (dstStencilCurrentState == kInheritDepthPlaneState) ? dstCurrentState : dstStencilCurrentState;
 
     D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
     dsvDesc.Format = dsvFormat;
@@ -803,7 +810,7 @@ bool ScarlettDepthPlaneBlitPass::RecordBlit(
     batch.AddTransition(*colourTwinSrc, srcSubresource, srcCurrentState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     batch.AddTransition(*depthDst, dstSubresource, dstCurrentState, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     if (hasStencil) {
-        batch.AddTransition(*depthDst, dstStencilSubresource, dstCurrentState, D3D12_RESOURCE_STATE_DEPTH_READ);
+        batch.AddTransition(*depthDst, dstStencilSubresource, effectiveStencilState, D3D12_RESOURCE_STATE_DEPTH_READ);
     }
     batch.Flush(*cmdList);
 
@@ -849,7 +856,7 @@ bool ScarlettDepthPlaneBlitPass::RecordBlit(
     batch.AddTransition(*colourTwinSrc, srcSubresource, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, srcCurrentState);
     batch.AddTransition(*depthDst, dstSubresource, D3D12_RESOURCE_STATE_DEPTH_WRITE, dstCurrentState);
     if (hasStencil) {
-        batch.AddTransition(*depthDst, dstStencilSubresource, D3D12_RESOURCE_STATE_DEPTH_READ, dstCurrentState);
+        batch.AddTransition(*depthDst, dstStencilSubresource, D3D12_RESOURCE_STATE_DEPTH_READ, effectiveStencilState);
     }
     batch.Flush(*cmdList);
 

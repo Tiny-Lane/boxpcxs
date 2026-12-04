@@ -4,6 +4,7 @@
 #include <wrl/client.h>
 
 #include "../../uma_upload/uma_texture_transfer_plan.h"
+#include "../../memory/scarlett_resource_pool_core.h"
 
 #include <array>
 #include <atomic>
@@ -22,10 +23,6 @@
 
 namespace pc_compat {
 struct ScarlettTextureLayout;
-}
-
-namespace pc_compat::d3d12_internal {
-struct ActivePassSharedState;
 }
 
 namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal {
@@ -48,22 +45,6 @@ struct SubresourceDedupStats {
 
 SubresourceDedupStats SnapshotSubresourceDedupStats() noexcept;
 void InvalidateSubresourceDedupTexture(ID3D12Resource* tex) noexcept;
-
-// Loading/transition unpaced upload controller (LOAD_UNPACED):
-// Lifts per-frame upload byte throttling during loading screens, transitions, and
-// high-DirectStorage streaming bursts, then smoothly ramps pacing back in during
-// steady-state 3D rendering (always respecting VRAM pressure safety caps).
-struct LoadUnpacedState {
-    bool unpacedActive = false;
-    UINT32 budgetMultiplierPermille = 1000u; // 1000 = 1.0x steady-state, up to 4000 = 4.0x loading
-    UINT64 recentDStorageBytes = 0ull;
-    UINT64 recentDStorageRanges = 0ull;
-    UINT64 recent3dDraws = 0ull;
-};
-
-LoadUnpacedState QueryLoadUnpacedState(
-    const ActivePassSharedState* shared = nullptr,
-    bool isWarmupFrame = false) noexcept;
 
 
 // Async Copy-Queue Texture Uploader:
@@ -101,7 +82,7 @@ public:
     static std::shared_ptr<UmaTextureAheadUploader> Create(
         ID3D12Device* device) noexcept;
 
-    UmaTextureAheadUploader() noexcept = default;
+    UmaTextureAheadUploader() noexcept;
     ~UmaTextureAheadUploader() noexcept;
 
     UmaTextureAheadUploader(const UmaTextureAheadUploader&) = delete;
@@ -135,8 +116,10 @@ public:
 private:
     struct MappedUploadChunk {
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+        Microsoft::WRL::ComPtr<pc_compat::pool_core::ResourcePoolLeaseToken> lease;
         std::byte* data = nullptr;
         UINT64 capacityBytes = 0ull;
+        bool pooled = false;
         bool trackedInBudget = false;
 
         MappedUploadChunk() noexcept = default;
@@ -194,10 +177,10 @@ private:
     std::atomic<UINT64> lastCompletedFence_{0ull};
     std::atomic<UINT64> uploaderSerial_{0ull};
 
+    pc_compat::pool_core::PooledBufferRecycler stagingPool_;
     std::mutex stagingMutex_;
     std::shared_ptr<MappedUploadChunk> activeStagingChunk_;
     UINT64 activeStagingOffset_ = 0ull;
-    std::vector<std::shared_ptr<MappedUploadChunk>> idleStagingChunks_;
 };
 
 // Translated-path async upload bridge connecting ScarlettUmaUploader::UploadTextureNow

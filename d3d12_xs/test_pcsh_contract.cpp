@@ -842,6 +842,289 @@ static bool TestPreciseDirectHeapClassification(const std::vector<uint8_t>& base
     return ok;
 }
 
+static bool CheckSlotViewAddressesContractAndGpuOracle(const std::vector<uint8_t>& baseline)
+{
+    using Microsoft::WRL::ComPtr;
+    bool ok = true;
+
+    // 1. PCSH ABI constants & reject-mask contract for kFeatSlotViewAddresses (t251, space1).
+    ok = (kFeatSlotViewAddresses == (1u << 19u)) &&
+         (kSlotViewAddressesRegister == 251u) &&
+         (kMinSyntheticRootSlot == 251u) &&
+         (kViewAddressTableEntries == (1u << 21u)) &&
+         (kViewAddressEntryBytes == 8u) &&
+         (kViewAddressTableBytes == 16ull * 1024ull * 1024ull) &&
+         ((kKnownPcshFeatures & kFeatSlotViewAddresses) != 0u) &&
+         ((kDefaultRejectFeatureMask & kFeatSlotViewAddresses) != 0u) &&
+         ((kRejectFeatureMaskWithStrides & kFeatSlotViewAddresses) == 0u) && ok;
+
+    // 2. PCSH v2 pack record carrying kFeatSlotViewAddresses loads under
+    //    kRejectFeatureMaskWithStrides and fails closed under kDefaultRejectFeatureMask.
+    {
+        auto viewAddrPack = baseline;
+        std::vector<uint8_t> source(64u, 0u);
+        std::memcpy(source.data(), "DXBC", 4u);
+        source[4] = 0x51u;
+        Put(source, 20u, 1u);
+        Put(source, 24u, 32u);
+        const auto sha = pc_compat::ComputeSha256Array(source.data(), 32u);
+        std::memcpy(viewAddrPack.data() + kHeader, sha.data(), sha.size());
+        std::memset(viewAddrPack.data() + kHeader + kIndex, 0xFF, 32u);
+        std::memcpy(viewAddrPack.data() + kPayload + 56u, sha.data(), sha.size());
+        Put(viewAddrPack, kHeader + 52u, kFeatSlotViewAddresses);
+        Put(viewAddrPack, kPayload + 104u, kFeatSlotViewAddresses);
+
+        TempFile file;
+        PackCache pack;
+        if (!file.path[0] || !file.Write(viewAddrPack) || !pack.Open(file.path)) {
+            std::puts("FAIL kFeatSlotViewAddresses pack open");
+            return false;
+        }
+        const D3D12_SHADER_BYTECODE shader{source.data(), source.size()};
+        TranslatedShaderRecord rec{};
+        const bool rejectedByDefault = !pack.TryLoad(Stage::Compute, shader, rec, kDefaultRejectFeatureMask);
+        const bool loadedWithStrides = pack.TryLoad(Stage::Compute, shader, rec, kRejectFeatureMaskWithStrides) &&
+            rec.featureMask == kFeatSlotViewAddresses;
+        pack.Close();
+        ok = rejectedByDefault && loadedWithStrides && ok;
+    }
+
+    // 3. Root signature synthesis for t251, space1 + real D3D12 GPU compute readback oracle.
+    const HMODULE dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const HMODULE d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const HMODULE d3dcomp = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto createFactory = dxgi ? reinterpret_cast<decltype(&CreateDXGIFactory1)>(
+        GetProcAddress(dxgi, "CreateDXGIFactory1")) : nullptr;
+    const auto createDevice = d3d12 ? reinterpret_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(d3d12, "D3D12CreateDevice")) : nullptr;
+    using D3DCompileFn = HRESULT(WINAPI*)(
+        LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*,
+        LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+    const auto compileFn = d3dcomp ? reinterpret_cast<D3DCompileFn>(
+        GetProcAddress(d3dcomp, "D3DCompile")) : nullptr;
+
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter1> warp;
+    ComPtr<ID3D12Device> device;
+    if (!createFactory || !createDevice || !compileFn ||
+        FAILED(createFactory(IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) ||
+        FAILED(createDevice(warp.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device)))) {
+        std::puts("FAIL kFeatSlotViewAddresses GPU oracle: cannot initialize D3D12/WARP/d3dcompiler");
+        return false;
+    }
+    const ScopedDeviceTranslationCacheCleanup cleanup(device.Get());
+
+    TranslatedShaderRecord record{};
+    record.stage = Stage::Compute;
+    record.featureMask = kFeatSlotViewAddresses | kFeatRootDescriptors;
+    record.userDataDwords = 4u;
+    record.rootSrvs = {kSlotViewAddressesRegister};
+    record.rootUavs = {0u};
+    const StageSynthesisInput stage[] = {{&record, D3D12_SHADER_VISIBILITY_ALL}};
+
+    // Must fail closed when caller supplies strides == nullptr.
+    {
+        std::vector<DesktopRootDescriptorBind> noStrideRoots;
+        ComPtr<ID3D12RootSignature> noStrideRs;
+        const HRESULT failHr = SynthesizeTranslatedRootSignatureWithStrides(
+            device.Get(), stage, false, noStrideRoots, noStrideRs.GetAddressOf(), nullptr, nullptr);
+        ok = (failHr == DXGI_ERROR_UNSUPPORTED) && !noStrideRs && ok;
+    }
+
+    // With strides != nullptr: u0 -> desktop param 1, t251 -> desktop param 2 (not in rootDescriptors,
+    // and strides.Required() stays false so no stride table is allocated for a t251-only shader).
+    std::vector<DesktopRootDescriptorBind> roots;
+    ComPtr<ID3D12RootSignature> rootSig;
+    TranslatedStrideBindings strides{};
+    std::array<uint8_t, 32> viewAddrIdentity{};
+    if (FAILED(SynthesizeTranslatedRootSignatureWithStrides(
+            device.Get(), stage, false, roots, rootSig.GetAddressOf(), &strides, nullptr, &viewAddrIdentity)) ||
+        !rootSig) {
+        std::puts("FAIL kFeatSlotViewAddresses root signature synthesis");
+        return false;
+    }
+    ok = (roots.size() == 1u) &&
+         (roots[0].titleSlot == 0u) &&
+         (roots[0].desktopParamIndex == 1u) &&
+         (roots[0].paramType == D3D12_ROOT_PARAMETER_TYPE_UAV) &&
+         (strides.slotViewAddressesParamIndex == 2u) &&
+         strides.HasViewAddresses() &&
+         !strides.Required() &&
+         (strides.slotStridesParamIndex == UINT_MAX) &&
+         (strides.slotTableStridesParamIndex == UINT_MAX) && ok;
+
+    // Combined t251 + t252 + t255 ordering and distinct root identity.
+    {
+        TranslatedShaderRecord combined = record;
+        combined.featureMask |= kFeatSlotStrides | kFeatSlotTableStrides;
+        const StageSynthesisInput combinedStage[] = {{&combined, D3D12_SHADER_VISIBILITY_ALL}};
+        std::vector<DesktopRootDescriptorBind> combinedRoots;
+        ComPtr<ID3D12RootSignature> combinedRs;
+        TranslatedStrideBindings combinedStrides{};
+        std::array<uint8_t, 32> combinedIdentity{};
+        const HRESULT combHr = SynthesizeTranslatedRootSignatureWithStrides(
+            device.Get(), combinedStage, false, combinedRoots, combinedRs.GetAddressOf(),
+            &combinedStrides, nullptr, &combinedIdentity);
+        ok = SUCCEEDED(combHr) && combinedRs &&
+             (combinedRoots.size() == 1u) &&
+             (combinedStrides.slotViewAddressesParamIndex == 2u) &&
+             (combinedStrides.slotTableStridesParamIndex == 3u) &&
+             (combinedStrides.slotStridesParamIndex == 4u) &&
+             (combinedIdentity != viewAddrIdentity) && ok;
+    }
+
+    // Real GPU compute readback oracle exercising the synthesized t251, space1 root signature.
+    static constexpr char kOracleHlsl[] =
+        "cbuffer UserData : register(b0, space0) { uint4 g_slots; };\n"
+        "ByteAddressBuffer g_viewAddresses : register(t251, space1);\n"
+        "RWByteAddressBuffer g_out : register(u0, space1);\n"
+        "[numthreads(4, 1, 1)]\n"
+        "void main(uint3 tid : SV_DispatchThreadID) {\n"
+        "    uint slot = (tid.x == 0u) ? g_slots.x :\n"
+        "                (tid.x == 1u) ? g_slots.y :\n"
+        "                (tid.x == 2u) ? g_slots.z : g_slots.w;\n"
+        "    uint clamped = min(slot, 2097151u);\n"
+        "    uint2 va = g_viewAddresses.Load2(clamped << 3u);\n"
+        "    g_out.Store2(tid.x * 8u, va);\n"
+        "}\n";
+    ComPtr<ID3DBlob> csBlob;
+    ComPtr<ID3DBlob> errBlob;
+    if (FAILED(compileFn(kOracleHlsl, sizeof(kOracleHlsl) - 1u, "slot_view_addresses_oracle.hlsl",
+                         nullptr, nullptr, "main", "cs_5_1", 0u, 0u, &csBlob, &errBlob)) || !csBlob) {
+        std::printf("FAIL kFeatSlotViewAddresses HLSL compile: %s\n",
+                    errBlob ? static_cast<const char*>(errBlob->GetBufferPointer()) : "unknown");
+        return false;
+    }
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+    psoDesc.pRootSignature = rootSig.Get();
+    psoDesc.CS = {csBlob->GetBufferPointer(), csBlob->GetBufferSize()};
+    ComPtr<ID3D12PipelineState> pso;
+    if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso))) || !pso) {
+        std::puts("FAIL kFeatSlotViewAddresses CreateComputePipelineState");
+        return false;
+    }
+
+    const D3D12_HEAP_PROPERTIES uploadHeap{D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_HEAP_PROPERTIES defaultHeap{D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_HEAP_PROPERTIES readbackHeap{D3D12_HEAP_TYPE_READBACK,
+        D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_RESOURCE_DESC viewAddrDesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kViewAddressTableBytes,
+        1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    const D3D12_RESOURCE_DESC outDesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 256ull,
+        1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    const D3D12_RESOURCE_DESC rbDesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 256ull,
+        1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+
+    ComPtr<ID3D12Resource> viewAddrBuf;
+    ComPtr<ID3D12Resource> outBuf;
+    ComPtr<ID3D12Resource> rbBuf;
+    D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &viewAddrDesc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&viewAddrBuf))) ||
+        FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &outDesc,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&outBuf))) ||
+        FAILED(device->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rbBuf))) ||
+        FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) ||
+        FAILED(device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&alloc))) ||
+        FAILED(device->CreateCommandList(0u, qd.Type, alloc.Get(), nullptr, IID_PPV_ARGS(&list))) ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+        std::puts("FAIL kFeatSlotViewAddresses GPU resource/queue setup");
+        return false;
+    }
+
+    void* mappedTable = nullptr;
+    const D3D12_RANGE noRead{0u, 0u};
+    if (FAILED(viewAddrBuf->Map(0u, &noRead, &mappedTable)) || !mappedTable) {
+        std::puts("FAIL kFeatSlotViewAddresses Map");
+        return false;
+    }
+    auto* const table = static_cast<uint64_t*>(mappedTable);
+    std::memset(table, 0, static_cast<size_t>(kViewAddressTableBytes));
+    constexpr uint64_t kSrvVa = 0x0000001234567890ull;
+    constexpr uint64_t kUavVa = 0x0000009ABCDEF040ull;
+    constexpr uint64_t kClampVa = 0x00000055AA112233ull;
+    constexpr uint32_t kSlotSrv = 7u;
+    constexpr uint32_t kSlotUav = 19u;
+    constexpr uint32_t kSlotNull = 42u;
+    constexpr uint32_t kSlotOob = 0x00300000u;
+    table[kSlotSrv] = kSrvVa;
+    table[kSlotUav] = kUavVa;
+    table[kSlotNull] = 0ull;
+    table[kViewAddressTableEntries - 1u] = kClampVa;
+
+    auto runDispatchAndCheck = [&](UINT64 fenceVal, const uint32_t slots[4], const uint64_t want[4],
+                                   bool needReset) -> bool {
+        if (needReset) {
+            if (FAILED(alloc->Reset()) || FAILED(list->Reset(alloc.Get(), nullptr))) {
+                return false;
+            }
+            D3D12_RESOURCE_BARRIER toUav{};
+            toUav.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            toUav.Transition = {outBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            list->ResourceBarrier(1u, &toUav);
+        }
+        list->SetComputeRootSignature(rootSig.Get());
+        list->SetPipelineState(pso.Get());
+        list->SetComputeRoot32BitConstants(0u, 4u, slots, 0u);
+        list->SetComputeRootUnorderedAccessView(roots[0].desktopParamIndex, outBuf->GetGPUVirtualAddress());
+        list->SetComputeRootShaderResourceView(strides.slotViewAddressesParamIndex, viewAddrBuf->GetGPUVirtualAddress());
+        list->Dispatch(1u, 1u, 1u);
+
+        D3D12_RESOURCE_BARRIER toCopy{};
+        toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toCopy.Transition = {outBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        list->ResourceBarrier(1u, &toCopy);
+        list->CopyBufferRegion(rbBuf.Get(), 0ull, outBuf.Get(), 0ull, 32ull);
+        if (FAILED(list->Close())) {
+            return false;
+        }
+        ID3D12CommandList* lists[]{list.Get()};
+        queue->ExecuteCommandLists(1u, lists);
+        if (FAILED(queue->Signal(fence.Get(), fenceVal)) ||
+            FAILED(fence->SetEventOnCompletion(fenceVal, nullptr))) {
+            return false;
+        }
+        void* rbMapped = nullptr;
+        const D3D12_RANGE rdRange{0u, 32u};
+        if (FAILED(rbBuf->Map(0u, &rdRange, &rbMapped)) || !rbMapped) {
+            return false;
+        }
+        uint64_t got[4]{};
+        std::memcpy(got, rbMapped, sizeof(got));
+        rbBuf->Unmap(0u, &noRead);
+        return got[0] == want[0] && got[1] == want[1] && got[2] == want[2] && got[3] == want[3];
+    };
+
+    const uint32_t querySlots[4]{kSlotSrv, kSlotUav, kSlotNull, kSlotOob};
+    const uint64_t wantPass1[4]{kSrvVa, kUavVa, 0ull, kClampVa};
+    const bool pass1Ok = runDispatchAndCheck(1ull, querySlots, wantPass1, false);
+
+    // Mutate live mapped table (clear slot 7 to null, copy/update slot 19) and verify coherent readback.
+    constexpr uint64_t kUpdatedVa = 0x0000004433221100ull;
+    table[kSlotSrv] = 0ull;
+    table[kSlotUav] = kUpdatedVa;
+    const uint64_t wantPass2[4]{0ull, kUpdatedVa, 0ull, kClampVa};
+    const bool pass2Ok = pass1Ok && runDispatchAndCheck(2ull, querySlots, wantPass2, true);
+    viewAddrBuf->Unmap(0u, nullptr);
+
+    ok = pass1Ok && pass2Ok && ok;
+    std::printf("%s kFeatSlotViewAddresses (t251, space1) PCSH contract and GPU readback oracle\n",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main()
 {
     const auto baseline = MakePack();
@@ -915,6 +1198,7 @@ int main()
     ok = TestDxilUavWrites() && ok;
     ok = TestGraphicsResourceAccess() && ok;
     ok = TestPreciseDirectHeapClassification(baseline) && ok;
+    ok = CheckSlotViewAddressesContractAndGpuOracle(baseline) && ok;
     std::printf("PCSH contract and resource-access tests: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

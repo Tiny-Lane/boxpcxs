@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../../common/srw_lock.h"
+
 #include <windows.h>
 #include <atomic>
 
@@ -73,21 +75,8 @@ inline UINT64 QueryPerfNow() noexcept
     return now.QuadPart > 0 ? static_cast<UINT64>(now.QuadPart) : 0ull;
 }
 
-struct SrwExclusiveGuard {
-    SRWLOCK* lock = nullptr;
-    explicit SrwExclusiveGuard(SRWLOCK& l) noexcept : lock(&l) { AcquireSRWLockExclusive(lock); }
-    ~SrwExclusiveGuard() noexcept { if (lock) { ReleaseSRWLockExclusive(lock); } }
-    SrwExclusiveGuard(const SrwExclusiveGuard&) = delete;
-    SrwExclusiveGuard& operator=(const SrwExclusiveGuard&) = delete;
-};
-
-struct SrwSharedGuard {
-    SRWLOCK* lock = nullptr;
-    explicit SrwSharedGuard(SRWLOCK& l) noexcept : lock(&l) { AcquireSRWLockShared(lock); }
-    ~SrwSharedGuard() noexcept { if (lock) { ReleaseSRWLockShared(lock); } }
-    SrwSharedGuard(const SrwSharedGuard&) = delete;
-    SrwSharedGuard& operator=(const SrwSharedGuard&) = delete;
-};
+using pc_compat::SrwExclusiveGuard;
+using pc_compat::SrwSharedGuard;
 
 } // namespace cmdlist_support
 } // namespace pc_compat::d3d12_internal

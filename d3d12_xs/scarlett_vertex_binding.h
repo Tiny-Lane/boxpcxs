@@ -110,7 +110,7 @@ struct VertexBufferStagingPool {
 
     static void NotifyStagingFree(UINT64 bytes) noexcept
     {
-        if (bytes == 0u) {
+        if (bytes == 0u || pool_core::IsProcessShuttingDown()) {
             return;
         }
         if (auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
@@ -200,10 +200,34 @@ struct VertexBufferStagingPool {
         pendingIbDirty = markDirty;
     }
 
+    void ClearTransientRefs() noexcept
+    {
+        for (auto& upload : uploads) {
+            pool_core::SafeReleaseComOnTeardown(upload);
+        }
+        uploads.clear();
+        for (auto& region : regions) {
+            pool_core::SafeReleaseComOnTeardown(region.resource);
+            region.mappedBase = nullptr;
+        }
+        regions.clear();
+    }
+
+    void ReleaseForDevice(ID3D12Device* device) noexcept
+    {
+        for (auto it = recycledChunks.begin(); it != recycledChunks.end();) {
+            if (device == nullptr || it->ownerDevice == device) {
+                ReleaseChunk(*it);
+                it = recycledChunks.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     ~VertexBufferStagingPool() noexcept
     {
-        uploads.clear();
-        regions.clear();
+        ClearTransientRefs();
         auto releaseList = [](std::vector<MappedVertexUploadChunk>& chunks) noexcept {
             for (auto& chunk : chunks) {
                 ReleaseChunk(chunk);
@@ -216,12 +240,12 @@ struct VertexBufferStagingPool {
 
     void Reset(bool recycleActive = true) noexcept
     {
-        uploads.clear();
-        regions.clear();
+        ClearTransientRefs();
         for (auto& chunk : activeMappedChunks) {
             // Submission keeps the resource alive, but not its contents immutable
             // if we put the same mapped memory back into the recording pool.
-            if (!recycleActive || !chunk.resource || !chunk.mapped || chunk.capacity > kMaxRecycledChunkBytes) {
+            if (!recycleActive || pool_core::IsProcessShuttingDown() ||
+                !chunk.resource || !chunk.mapped || chunk.capacity > kMaxRecycledChunkBytes) {
                 ReleaseChunk(chunk);
                 continue;
             }

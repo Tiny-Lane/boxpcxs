@@ -195,34 +195,8 @@ HRESULT STDMETHODCALLTYPE AcpHalImpl::SubmitCommand(
         break;
     }
 
-    case ACP_COMMAND_TYPE_FLOWGRAPH_SUSPEND: {
-        if (commandData) {
-            const auto* fg = static_cast<const ACP_FLOWGRAPH_COMMAND_DATA*>(commandData);
-            flowgraphId = fg->flowgraphId;
-            const auto it = flowgraphs_.find(fg->flowgraphId);
-            if (it == flowgraphs_.end()) {
-                cmdResult = HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-            } else {
-                it->second = FlowgraphState::Suspended;
-            }
-        }
-        break;
-    }
-
-    case ACP_COMMAND_TYPE_FLOWGRAPH_RESUME: {
-        if (commandData) {
-            const auto* fg = static_cast<const ACP_FLOWGRAPH_COMMAND_DATA*>(commandData);
-            flowgraphId = fg->flowgraphId;
-            const auto it = flowgraphs_.find(fg->flowgraphId);
-            if (it == flowgraphs_.end()) {
-                cmdResult = HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-            } else {
-                it->second = FlowgraphState::Running;
-            }
-        }
-        break;
-    }
-
+    case ACP_COMMAND_TYPE_FLOWGRAPH_SUSPEND:
+    case ACP_COMMAND_TYPE_FLOWGRAPH_RESUME:
     case ACP_COMMAND_TYPE_FLOWGRAPH_TERMINATE: {
         if (commandData) {
             const auto* fg = static_cast<const ACP_FLOWGRAPH_COMMAND_DATA*>(commandData);
@@ -230,8 +204,12 @@ HRESULT STDMETHODCALLTYPE AcpHalImpl::SubmitCommand(
             const auto it = flowgraphs_.find(fg->flowgraphId);
             if (it == flowgraphs_.end()) {
                 cmdResult = HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-            } else {
+            } else if (commandType == ACP_COMMAND_TYPE_FLOWGRAPH_TERMINATE) {
                 flowgraphs_.erase(it);
+            } else {
+                it->second = (commandType == ACP_COMMAND_TYPE_FLOWGRAPH_SUSPEND)
+                    ? FlowgraphState::Suspended
+                    : FlowgraphState::Running;
             }
         }
         break;

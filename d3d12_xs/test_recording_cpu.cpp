@@ -11,6 +11,7 @@
 #include "translated/compute_resource_access.h"
 #include "translated/graphics_warm_record.h"
 #include "translated/graphics_resource_access.h"
+#include "translated/translated_depth_plane_blit.h"
 
 #include <cstdio>
 #include <thread>
@@ -578,6 +579,36 @@ bool TestPacking()
     return !FillTranslatedUserDataDwords(plan, constant, reject, words, count, &failed, &reason) &&
         failed == 255u && reason != nullptr;
 }
+
+bool TestDepthPlaneSentinelAndPendingInvariants()
+{
+    constexpr D3D12_RESOURCE_STATES sentinel =
+        pc_compat::ScarlettDepthPlaneBlitPass::kInheritDepthPlaneState;
+    constexpr D3D12_RESOURCE_STATES kValidStates[] = {
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+        D3D12_RESOURCE_STATE_INDEX_BUFFER,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+        D3D12_RESOURCE_STATE_DEPTH_READ,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+    };
+    for (const auto state : kValidStates) {
+        if (state == sentinel || static_cast<UINT>(state & sentinel) != 0u) {
+            return false;
+        }
+    }
+    pc_compat::scarlett_compute::ComputePipelineRegistry::Entry pendingEntry{};
+    pendingEntry.pendingTranslation = true;
+    return pendingEntry.pipeline == nullptr && !pendingEntry.dropOnly &&
+        !pendingEntry.unavailableTranslation;
+}
 }
 
 int main(int argc, char** argv)
@@ -609,7 +640,8 @@ int main(int argc, char** argv)
     if (!TestGraphicsIndirectResourceAccess() || !TestDeferredUmaTextureAliasCoverage() ||
         !TestGraphicsWarmRecord() || !TestGraphicsPendingPromotion() ||
         !TestTranslatedDispatchGeometry() || !TestGrowth() || !TestPacking() ||
-        !TestFallbackSamplerReuse() || !TestRetentionIndex()) {
+        !TestFallbackSamplerReuse() || !TestRetentionIndex() ||
+        !TestDepthPlaneSentinelAndPendingInvariants()) {
         std::puts("recording CPU regression FAILED");
         return 1;
     }

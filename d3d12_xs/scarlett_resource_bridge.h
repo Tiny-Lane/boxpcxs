@@ -46,98 +46,6 @@ inline constexpr bool IsStencilSrvViewFormat(DXGI_FORMAT format) noexcept
            format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
 }
 
-inline constexpr bool IsTypelessDxgiFormat(DXGI_FORMAT format) noexcept
-{
-    switch (format) {
-    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
-    case DXGI_FORMAT_R32G32B32_TYPELESS:
-    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-    case DXGI_FORMAT_R32G32_TYPELESS:
-    case DXGI_FORMAT_R32G8X24_TYPELESS:
-    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-    case DXGI_FORMAT_R16G16_TYPELESS:
-    case DXGI_FORMAT_R32_TYPELESS:
-    case DXGI_FORMAT_R24G8_TYPELESS:
-    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-    case DXGI_FORMAT_R8G8_TYPELESS:
-    case DXGI_FORMAT_R16_TYPELESS:
-    case DXGI_FORMAT_R8_TYPELESS:
-    case DXGI_FORMAT_BC1_TYPELESS:
-    case DXGI_FORMAT_BC2_TYPELESS:
-    case DXGI_FORMAT_BC3_TYPELESS:
-    case DXGI_FORMAT_BC4_TYPELESS:
-    case DXGI_FORMAT_BC5_TYPELESS:
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
-    case DXGI_FORMAT_BC6H_TYPELESS:
-    case DXGI_FORMAT_BC7_TYPELESS:
-        return true;
-    default:
-        return false;
-    }
-}
-
-// True for the 22 typeless resource formats (excludes the 4 planar depth/stencil SRV view formats).
-inline constexpr bool IsTypelessResourceFormat(DXGI_FORMAT format) noexcept
-{
-    return IsTypelessDxgiFormat(format) && !IsDepthStencilSrvViewFormat(format);
-}
-
-inline constexpr bool IsBlockCompressedDxgiFormat(DXGI_FORMAT format) noexcept
-{
-    switch (format) {
-    case DXGI_FORMAT_BC1_TYPELESS:
-    case DXGI_FORMAT_BC1_UNORM:
-    case DXGI_FORMAT_BC1_UNORM_SRGB:
-    case DXGI_FORMAT_BC2_TYPELESS:
-    case DXGI_FORMAT_BC2_UNORM:
-    case DXGI_FORMAT_BC2_UNORM_SRGB:
-    case DXGI_FORMAT_BC3_TYPELESS:
-    case DXGI_FORMAT_BC3_UNORM:
-    case DXGI_FORMAT_BC3_UNORM_SRGB:
-    case DXGI_FORMAT_BC4_TYPELESS:
-    case DXGI_FORMAT_BC4_UNORM:
-    case DXGI_FORMAT_BC4_SNORM:
-    case DXGI_FORMAT_BC5_TYPELESS:
-    case DXGI_FORMAT_BC5_UNORM:
-    case DXGI_FORMAT_BC5_SNORM:
-    case DXGI_FORMAT_BC6H_TYPELESS:
-    case DXGI_FORMAT_BC6H_UF16:
-    case DXGI_FORMAT_BC6H_SF16:
-    case DXGI_FORMAT_BC7_TYPELESS:
-    case DXGI_FORMAT_BC7_UNORM:
-    case DXGI_FORMAT_BC7_UNORM_SRGB:
-        return true;
-    default:
-        return false;
-    }
-}
-
-[[nodiscard]] inline constexpr bool IsMultiPlaneDxgiFormat(DXGI_FORMAT format) noexcept
-{
-    switch (format) {
-    case DXGI_FORMAT_R24G8_TYPELESS:
-    case DXGI_FORMAT_D24_UNORM_S8_UINT:
-    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-    case DXGI_FORMAT_R32G8X24_TYPELESS:
-    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-    case DXGI_FORMAT_NV12:
-    case DXGI_FORMAT_420_OPAQUE:
-    case DXGI_FORMAT_P010:
-    case DXGI_FORMAT_P016:
-        return true;
-    default:
-        return false;
-    }
-}
-
 inline constexpr DXGI_FORMAT GetDxgiTypelessFamily(DXGI_FORMAT format) noexcept
 {
     switch (format) {
@@ -258,106 +166,6 @@ inline constexpr DXGI_FORMAT GetDxgiTypelessFamily(DXGI_FORMAT format) noexcept
     }
 }
 
-inline constexpr UINT GetUncompressedDxgiFormatBytes(DXGI_FORMAT format) noexcept
-{
-    switch (format) {
-    case DXGI_FORMAT_R8_TYPELESS:
-    case DXGI_FORMAT_R8_UNORM:
-    case DXGI_FORMAT_R8_UINT:
-    case DXGI_FORMAT_R8_SNORM:
-    case DXGI_FORMAT_R8_SINT:
-    case DXGI_FORMAT_A8_UNORM:
-        return 1u;
-    case DXGI_FORMAT_R16_TYPELESS:
-    case DXGI_FORMAT_R16_FLOAT:
-    case DXGI_FORMAT_D16_UNORM:
-    case DXGI_FORMAT_R16_UNORM:
-    case DXGI_FORMAT_R16_UINT:
-    case DXGI_FORMAT_R16_SNORM:
-    case DXGI_FORMAT_R16_SINT:
-    case DXGI_FORMAT_R8G8_TYPELESS:
-    case DXGI_FORMAT_R8G8_UNORM:
-    case DXGI_FORMAT_R8G8_UINT:
-    case DXGI_FORMAT_R8G8_SNORM:
-    case DXGI_FORMAT_R8G8_SINT:
-    case DXGI_FORMAT_B5G6R5_UNORM:
-    case DXGI_FORMAT_B5G5R5A1_UNORM:
-    case DXGI_FORMAT_B4G4R4A4_UNORM:
-        return 2u;
-    case DXGI_FORMAT_R32_TYPELESS:
-    case DXGI_FORMAT_D32_FLOAT:
-    case DXGI_FORMAT_R32_FLOAT:
-    case DXGI_FORMAT_R32_UINT:
-    case DXGI_FORMAT_R32_SINT:
-    case DXGI_FORMAT_R24G8_TYPELESS:
-    case DXGI_FORMAT_D24_UNORM_S8_UINT:
-    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-    case DXGI_FORMAT_R16G16_TYPELESS:
-    case DXGI_FORMAT_R16G16_FLOAT:
-    case DXGI_FORMAT_R16G16_UNORM:
-    case DXGI_FORMAT_R16G16_UINT:
-    case DXGI_FORMAT_R16G16_SNORM:
-    case DXGI_FORMAT_R16G16_SINT:
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-    case DXGI_FORMAT_R8G8B8A8_UNORM:
-    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-    case DXGI_FORMAT_R8G8B8A8_UINT:
-    case DXGI_FORMAT_R8G8B8A8_SNORM:
-    case DXGI_FORMAT_R8G8B8A8_SINT:
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-    case DXGI_FORMAT_B8G8R8A8_UNORM:
-    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
-    case DXGI_FORMAT_B8G8R8X8_UNORM:
-    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
-    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
-    case DXGI_FORMAT_R10G10B10A2_UNORM:
-    case DXGI_FORMAT_R10G10B10A2_UINT:
-    case DXGI_FORMAT_R11G11B10_FLOAT:
-    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
-        return 4u;
-    case DXGI_FORMAT_R32G32_TYPELESS:
-    case DXGI_FORMAT_R32G32_FLOAT:
-    case DXGI_FORMAT_R32G32_UINT:
-    case DXGI_FORMAT_R32G32_SINT:
-    case DXGI_FORMAT_R32G8X24_TYPELESS:
-    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-    case DXGI_FORMAT_R16G16B16A16_FLOAT:
-    case DXGI_FORMAT_R16G16B16A16_UNORM:
-    case DXGI_FORMAT_R16G16B16A16_UINT:
-    case DXGI_FORMAT_R16G16B16A16_SNORM:
-    case DXGI_FORMAT_R16G16B16A16_SINT:
-        return 8u;
-    case DXGI_FORMAT_R32G32B32_TYPELESS:
-    case DXGI_FORMAT_R32G32B32_FLOAT:
-    case DXGI_FORMAT_R32G32B32_UINT:
-    case DXGI_FORMAT_R32G32B32_SINT:
-        return 12u;
-    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
-    case DXGI_FORMAT_R32G32B32A32_FLOAT:
-    case DXGI_FORMAT_R32G32B32A32_UINT:
-    case DXGI_FORMAT_R32G32B32A32_SINT:
-        return 16u;
-    default:
-        return 0u;
-    }
-}
-
-inline constexpr DXGI_FORMAT DefaultDsvFormatForTypeless(DXGI_FORMAT typelessFmt) noexcept
-{
-    switch (typelessFmt) {
-    case DXGI_FORMAT_R32_TYPELESS:      return DXGI_FORMAT_D32_FLOAT;
-    case DXGI_FORMAT_R16_TYPELESS:      return DXGI_FORMAT_D16_UNORM;
-    case DXGI_FORMAT_R24G8_TYPELESS:    return DXGI_FORMAT_D24_UNORM_S8_UINT;
-    case DXGI_FORMAT_R32G8X24_TYPELESS: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
-    default:                            return DXGI_FORMAT_UNKNOWN;
-    }
-}
-
 inline constexpr DXGI_FORMAT DefaultTypedFormatForTypeless(DXGI_FORMAT typelessFmt) noexcept
 {
     switch (typelessFmt) {
@@ -384,6 +192,90 @@ inline constexpr DXGI_FORMAT DefaultTypedFormatForTypeless(DXGI_FORMAT typelessF
     case DXGI_FORMAT_BC6H_TYPELESS:         return DXGI_FORMAT_BC6H_UF16;
     case DXGI_FORMAT_BC7_TYPELESS:          return DXGI_FORMAT_BC7_UNORM;
     default:                                return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+// True for the 22 typeless resource formats (excludes the 4 planar depth/stencil SRV view formats).
+inline constexpr bool IsTypelessResourceFormat(DXGI_FORMAT format) noexcept
+{
+    return DefaultTypedFormatForTypeless(format) != DXGI_FORMAT_UNKNOWN;
+}
+
+inline constexpr bool IsTypelessDxgiFormat(DXGI_FORMAT format) noexcept
+{
+    return IsTypelessResourceFormat(format) || IsDepthStencilSrvViewFormat(format);
+}
+
+inline constexpr bool IsBlockCompressedDxgiFormat(DXGI_FORMAT format) noexcept
+{
+    switch (GetDxgiTypelessFamily(format)) {
+    case DXGI_FORMAT_BC1_TYPELESS:
+    case DXGI_FORMAT_BC2_TYPELESS:
+    case DXGI_FORMAT_BC3_TYPELESS:
+    case DXGI_FORMAT_BC4_TYPELESS:
+    case DXGI_FORMAT_BC5_TYPELESS:
+    case DXGI_FORMAT_BC6H_TYPELESS:
+    case DXGI_FORMAT_BC7_TYPELESS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+[[nodiscard]] inline constexpr bool IsMultiPlaneDxgiFormat(DXGI_FORMAT format) noexcept
+{
+    const DXGI_FORMAT family = GetDxgiTypelessFamily(format);
+    if (family == DXGI_FORMAT_R24G8_TYPELESS || family == DXGI_FORMAT_R32G8X24_TYPELESS) {
+        return true;
+    }
+    return format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_420_OPAQUE ||
+           format == DXGI_FORMAT_P010 || format == DXGI_FORMAT_P016;
+}
+
+inline constexpr UINT GetUncompressedDxgiFormatBytes(DXGI_FORMAT format) noexcept
+{
+    const DXGI_FORMAT family = GetDxgiTypelessFamily(format);
+    switch (family != DXGI_FORMAT_UNKNOWN ? family : format) {
+    case DXGI_FORMAT_R8_TYPELESS:
+    case DXGI_FORMAT_A8_UNORM:
+        return 1u;
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_R8G8_TYPELESS:
+    case DXGI_FORMAT_B5G6R5_UNORM:
+    case DXGI_FORMAT_B5G5R5A1_UNORM:
+    case DXGI_FORMAT_B4G4R4A4_UNORM:
+        return 2u;
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_R16G16_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
+        return 4u;
+    case DXGI_FORMAT_R32G32_TYPELESS:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        return 8u;
+    case DXGI_FORMAT_R32G32B32_TYPELESS:
+        return 12u;
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+        return 16u;
+    default:
+        return 0u;
+    }
+}
+
+inline constexpr DXGI_FORMAT DefaultDsvFormatForTypeless(DXGI_FORMAT typelessFmt) noexcept
+{
+    switch (typelessFmt) {
+    case DXGI_FORMAT_R32_TYPELESS:      return DXGI_FORMAT_D32_FLOAT;
+    case DXGI_FORMAT_R16_TYPELESS:      return DXGI_FORMAT_D16_UNORM;
+    case DXGI_FORMAT_R24G8_TYPELESS:    return DXGI_FORMAT_D24_UNORM_S8_UINT;
+    case DXGI_FORMAT_R32G8X24_TYPELESS: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    default:                            return DXGI_FORMAT_UNKNOWN;
     }
 }
 
@@ -422,47 +314,7 @@ inline constexpr UINT SanitizeShader4ComponentMapping(UINT mapping) noexcept
         : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 }
 
-// Host-side bounds for a registered CPU view. The owner keeps the allocation
-// alive and synchronizes writes and protection changes while it is being read.
-struct ScarlettAddressRange {
-    UINT_PTR begin{};
-    SIZE_T bytes{};
-    const void* allocationBase{};
-    bool mappedViews{};
-};
-
 namespace scarlett_resource_detail {
-
-inline HRESULT CheckAddressSpan(
-    UINT_PTR begin, SIZE_T bytes, ScarlettAddressRange& range) noexcept
-{
-    if (!begin || !bytes || bytes > UINTPTR_MAX - begin) {
-        return E_INVALIDARG;
-    }
-    const UINT_PTR end = begin + bytes;
-    for (UINT_PTR cursor = begin; cursor < end;) {
-        MEMORY_BASIC_INFORMATION region{};
-        if (!VirtualQuery(reinterpret_cast<const void*>(cursor), &region, sizeof(region)) ||
-            (region.State != MEM_COMMIT && region.State != MEM_RESERVE)) {
-            return E_INVALIDARG;
-        }
-        if (!range.allocationBase) {
-            range.allocationBase = region.AllocationBase;
-            // XMemMapPhysicalPages can map each 64 KiB page as a separate
-            // section view at the next address in the registered span.
-            range.mappedViews = region.Type == MEM_MAPPED;
-        }
-        if (range.mappedViews ? region.Type != MEM_MAPPED : range.allocationBase != region.AllocationBase) {
-            return E_INVALIDARG;
-        }
-        const auto regionBegin = reinterpret_cast<UINT_PTR>(region.BaseAddress);
-        if (region.RegionSize > UINTPTR_MAX - regionBegin || regionBegin + region.RegionSize <= cursor) {
-            return E_INVALIDARG;
-        }
-        cursor = regionBegin + region.RegionSize;
-    }
-    return S_OK;
-}
 
 inline constexpr D3D12_HEAP_PROPERTIES HeapProperties(D3D12_HEAP_TYPE type) noexcept
 {
@@ -618,32 +470,6 @@ inline const D3D12_CLEAR_VALUE* ResolveScarlettOptimizedClearValue(
         }
     }
     return &outClear;
-}
-
-// Validates a 64 KiB page-aligned title address span registered via slot 0x250.
-// An arena can have reserved pages here; readability is checked on upload.
-inline HRESULT ValidateScarlettAddressRange(
-    const void* address, UINT pages, ScarlettAddressRange* out) noexcept
-{
-    if (!out) {
-        return E_POINTER;
-    }
-    *out = {};
-    const auto begin = reinterpret_cast<UINT_PTR>(address);
-    if (begin % kScarlettAddressPageBytes || !pages) {
-        return E_INVALIDARG;
-    }
-    const UINT64 byteCount = static_cast<UINT64>(pages) * kScarlettAddressPageBytes;
-    if (byteCount > SIZE_MAX) {
-        return E_INVALIDARG;
-    }
-    const auto bytes = static_cast<SIZE_T>(byteCount);
-    ScarlettAddressRange detected{begin, bytes};
-    const HRESULT hr = scarlett_resource_detail::CheckAddressSpan(begin, bytes, detected);
-    if (SUCCEEDED(hr)) {
-        *out = detected;
-    }
-    return hr;
 }
 
 // Zero-copy in-place heap binding over committed CPU memory or a file mapping.

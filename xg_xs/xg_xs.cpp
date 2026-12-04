@@ -601,141 +601,66 @@ public:
             formatBits = planeIndex == 0u ? (wide ? 0x00700000u : 0x00100000u)
                                           : (wide ? 0x01700000u : 0x00E00000u);
             selectors = planeIndex == 0u ? 0x204u : 0x22Cu;
+        } else if (format_ == DXGI_FORMAT_D24_UNORM_S8_UINT) {
+            formatBits = planeIndex ? 0x00500000u : 0x08D00000u;
         } else {
             // Gen9 combined format and destination-select encodings, verified
             // with the PC tools for both linear and explicit tiled layouts.
-            switch (format_) {
-            case DXGI_FORMAT_R8_UNORM: formatBits = 0x00100000u; break;
-            case DXGI_FORMAT_R8G8_UNORM: formatBits = 0x00E00000u; selectors = 0x22Cu; break;
-            case DXGI_FORMAT_R16_FLOAT: formatBits = 0x00D00000u; break;
-            case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_D32_FLOAT: formatBits = 0x01600000u; break;
-            case DXGI_FORMAT_R8G8B8A8_UNORM: formatBits = 0x03800000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: formatBits = 0x08200000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_B8G8R8A8_UNORM: formatBits = 0x03800000u; selectors = 0xF2Eu; break;
-            case DXGI_FORMAT_R16G16B16A16_FLOAT: formatBits = 0x04700000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_BC1_UNORM: formatBits = 0x0A900000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_BC3_UNORM: formatBits = 0x0AD00000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_BC4_UNORM: formatBits = 0x0AF00000u; break;
-            case DXGI_FORMAT_BC5_UNORM: formatBits = 0x0B100000u; selectors = 0x22Cu; break;
-            case DXGI_FORMAT_BC6H_UF16: formatBits = 0x0B300000u; selectors = 0x3ACu; break;
-            case DXGI_FORMAT_BC7_UNORM: formatBits = 0x0B500000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_D24_UNORM_S8_UINT: formatBits = planeIndex ? 0x00500000u : 0x08D00000u; break;
-            case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_UINT:
-                formatBits = 0x04B00000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_R32G32B32A32_FLOAT:
-                formatBits = 0x04D00000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_R32G32B32A32_SINT:
-                formatBits = 0x04C00000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_UINT:
-                formatBits = 0x04500000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_R16G16B16A16_UNORM:
-                formatBits = 0x04100000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_R16G16B16A16_SNORM:
-                formatBits = 0x04200000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_R16G16B16A16_SINT:
-                formatBits = 0x04600000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_R32G32_TYPELESS: case DXGI_FORMAT_R32G32_UINT:
-                formatBits = 0x03E00000u; selectors = 0x22Cu; break;
-            case DXGI_FORMAT_R32G32_FLOAT:
-                formatBits = 0x04000000u; selectors = 0x22Cu; break;
-            case DXGI_FORMAT_R32G32_SINT:
-                formatBits = 0x03F00000u; selectors = 0x22Cu; break;
-            case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UINT:
-                formatBits = 0x03600000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_R10G10B10A2_UNORM:
-                formatBits = 0x03200000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_R11G11B10_FLOAT:
-                formatBits = 0x02400000u; selectors = 0x3ACu; break;
-            case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UINT:
-                formatBits = 0x03C00000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_R8G8B8A8_SNORM:
-                formatBits = 0x03900000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_R8G8B8A8_SINT:
-                formatBits = 0x03D00000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_R16G16_TYPELESS: case DXGI_FORMAT_R16G16_UINT:
-                formatBits = 0x01B00000u; selectors = 0x22Cu; break;
-            case DXGI_FORMAT_R16G16_FLOAT:
-                formatBits = 0x01D00000u; selectors = 0x22Cu; break;
-            case DXGI_FORMAT_R16G16_UNORM:
-                formatBits = 0x01700000u; selectors = 0x22Cu; break;
-            case DXGI_FORMAT_R16G16_SNORM:
-                formatBits = 0x01800000u; selectors = 0x22Cu; break;
-            case DXGI_FORMAT_R16G16_SINT:
-                formatBits = 0x01C00000u; selectors = 0x22Cu; break;
-            case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_R32_UINT:
-                formatBits = 0x01400000u; selectors = 0x204u; break;
-            case DXGI_FORMAT_R32_SINT:
-                formatBits = 0x01500000u; selectors = 0x204u; break;
-            case DXGI_FORMAT_R8G8_TYPELESS: case DXGI_FORMAT_R8G8_UINT:
-                formatBits = 0x01200000u; selectors = 0x22Cu; break;
-            case DXGI_FORMAT_R8G8_SNORM:
-                formatBits = 0x00F00000u; selectors = 0x22Cu; break;
-            case DXGI_FORMAT_R8G8_SINT:
-                formatBits = 0x01300000u; selectors = 0x22Cu; break;
-            case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_UINT:
-                formatBits = 0x00B00000u; selectors = 0x204u; break;
-            case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_R16_UNORM:
-                formatBits = 0x00700000u; selectors = 0x204u; break;
-            case DXGI_FORMAT_R16_SNORM:
-                formatBits = 0x00800000u; selectors = 0x204u; break;
-            case DXGI_FORMAT_R16_SINT:
-                formatBits = 0x00C00000u; selectors = 0x204u; break;
-            case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_R8_UINT:
-                formatBits = 0x00500000u; selectors = 0x204u; break;
-            case DXGI_FORMAT_R8_SNORM:
-                formatBits = 0x00200000u; selectors = 0x204u; break;
-            case DXGI_FORMAT_R8_SINT:
-                formatBits = 0x00600000u; selectors = 0x204u; break;
-            case DXGI_FORMAT_A8_UNORM:
-                formatBits = 0x00100000u; selectors = 0x800u; break;
-            case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
-                formatBits = 0x08400000u; selectors = 0x3ACu; break;
-            case DXGI_FORMAT_BC1_TYPELESS:
-                formatBits = 0x0A900000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_BC1_UNORM_SRGB:
-                formatBits = 0x0AA00000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_BC2_TYPELESS: case DXGI_FORMAT_BC2_UNORM:
-                formatBits = 0x0AB00000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_BC2_UNORM_SRGB:
-                formatBits = 0x0AC00000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_BC3_TYPELESS:
-                formatBits = 0x0AD00000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_BC3_UNORM_SRGB:
-                formatBits = 0x0AE00000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_BC4_TYPELESS:
-                formatBits = 0x0AF00000u; selectors = 0x204u; break;
-            case DXGI_FORMAT_BC4_SNORM:
-                formatBits = 0x0B000000u; selectors = 0x204u; break;
-            case DXGI_FORMAT_BC5_TYPELESS:
-                formatBits = 0x0B100000u; selectors = 0x22Cu; break;
-            case DXGI_FORMAT_BC5_SNORM:
-                formatBits = 0x0B200000u; selectors = 0x22Cu; break;
-            case DXGI_FORMAT_B5G6R5_UNORM:
-                formatBits = 0x08500000u; selectors = 0x32Eu; break;
-            case DXGI_FORMAT_B5G5R5A1_UNORM:
-                formatBits = 0x08600000u; selectors = 0xF2Eu; break;
-            case DXGI_FORMAT_B8G8R8X8_UNORM:
-                formatBits = 0x03800000u; selectors = 0x32Eu; break;
-            case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-                formatBits = 0x03C00000u; selectors = 0xF2Eu; break;
-            case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-                formatBits = 0x08200000u; selectors = 0xF2Eu; break;
-            case DXGI_FORMAT_B8G8R8X8_TYPELESS:
-                formatBits = 0x03C00000u; selectors = 0x32Eu; break;
-            case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
-                formatBits = 0x08200000u; selectors = 0x32Eu; break;
-            case DXGI_FORMAT_BC6H_TYPELESS:
-                formatBits = 0x0B300000u; selectors = 0x3ACu; break;
-            case DXGI_FORMAT_BC6H_SF16:
-                formatBits = 0x0B400000u; selectors = 0x3ACu; break;
-            case DXGI_FORMAT_BC7_TYPELESS:
-                formatBits = 0x0B500000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_BC7_UNORM_SRGB:
-                formatBits = 0x0B600000u; selectors = 0xFACu; break;
-            case DXGI_FORMAT_B4G4R4A4_UNORM:
-                formatBits = 0x08800000u; selectors = 0xF2Eu; break;
-            default: return E_NOTIMPL;
+            struct ViewFormatEntry { DXGI_FORMAT fmt; uint8_t code; uint16_t selectors; };
+            static constexpr ViewFormatEntry kViewFormats[] = {
+                {DXGI_FORMAT_R8_UNORM, 0x01u, 0x204u},            {DXGI_FORMAT_R8G8_UNORM, 0x0Eu, 0x22Cu},
+                {DXGI_FORMAT_R16_FLOAT, 0x0Du, 0x204u},           {DXGI_FORMAT_R32_FLOAT, 0x16u, 0x204u},
+                {DXGI_FORMAT_D32_FLOAT, 0x16u, 0x204u},           {DXGI_FORMAT_R8G8B8A8_UNORM, 0x38u, 0xFACu},
+                {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0x82u, 0xFACu}, {DXGI_FORMAT_B8G8R8A8_UNORM, 0x38u, 0xF2Eu},
+                {DXGI_FORMAT_R16G16B16A16_FLOAT, 0x47u, 0xFACu},  {DXGI_FORMAT_BC1_UNORM, 0xA9u, 0xFACu},
+                {DXGI_FORMAT_BC3_UNORM, 0xADu, 0xFACu},           {DXGI_FORMAT_BC4_UNORM, 0xAFu, 0x204u},
+                {DXGI_FORMAT_BC5_UNORM, 0xB1u, 0x22Cu},           {DXGI_FORMAT_BC6H_UF16, 0xB3u, 0x3ACu},
+                {DXGI_FORMAT_BC7_UNORM, 0xB5u, 0xFACu},           {DXGI_FORMAT_R32G32B32A32_TYPELESS, 0x4Bu, 0xFACu},
+                {DXGI_FORMAT_R32G32B32A32_UINT, 0x4Bu, 0xFACu},   {DXGI_FORMAT_R32G32B32A32_FLOAT, 0x4Du, 0xFACu},
+                {DXGI_FORMAT_R32G32B32A32_SINT, 0x4Cu, 0xFACu},   {DXGI_FORMAT_R16G16B16A16_TYPELESS, 0x45u, 0xFACu},
+                {DXGI_FORMAT_R16G16B16A16_UINT, 0x45u, 0xFACu},   {DXGI_FORMAT_R16G16B16A16_UNORM, 0x41u, 0xFACu},
+                {DXGI_FORMAT_R16G16B16A16_SNORM, 0x42u, 0xFACu},  {DXGI_FORMAT_R16G16B16A16_SINT, 0x46u, 0xFACu},
+                {DXGI_FORMAT_R32G32_TYPELESS, 0x3Eu, 0x22Cu},     {DXGI_FORMAT_R32G32_UINT, 0x3Eu, 0x22Cu},
+                {DXGI_FORMAT_R32G32_FLOAT, 0x40u, 0x22Cu},        {DXGI_FORMAT_R32G32_SINT, 0x3Fu, 0x22Cu},
+                {DXGI_FORMAT_R10G10B10A2_TYPELESS, 0x36u, 0xFACu},{DXGI_FORMAT_R10G10B10A2_UINT, 0x36u, 0xFACu},
+                {DXGI_FORMAT_R10G10B10A2_UNORM, 0x32u, 0xFACu},   {DXGI_FORMAT_R11G11B10_FLOAT, 0x24u, 0x3ACu},
+                {DXGI_FORMAT_R8G8B8A8_TYPELESS, 0x3Cu, 0xFACu},   {DXGI_FORMAT_R8G8B8A8_UINT, 0x3Cu, 0xFACu},
+                {DXGI_FORMAT_R8G8B8A8_SNORM, 0x39u, 0xFACu},      {DXGI_FORMAT_R8G8B8A8_SINT, 0x3Du, 0xFACu},
+                {DXGI_FORMAT_R16G16_TYPELESS, 0x1Bu, 0x22Cu},     {DXGI_FORMAT_R16G16_UINT, 0x1Bu, 0x22Cu},
+                {DXGI_FORMAT_R16G16_FLOAT, 0x1Du, 0x22Cu},        {DXGI_FORMAT_R16G16_UNORM, 0x17u, 0x22Cu},
+                {DXGI_FORMAT_R16G16_SNORM, 0x18u, 0x22Cu},        {DXGI_FORMAT_R16G16_SINT, 0x1Cu, 0x22Cu},
+                {DXGI_FORMAT_R32_TYPELESS, 0x14u, 0x204u},        {DXGI_FORMAT_R32_UINT, 0x14u, 0x204u},
+                {DXGI_FORMAT_R32_SINT, 0x15u, 0x204u},            {DXGI_FORMAT_R8G8_TYPELESS, 0x12u, 0x22Cu},
+                {DXGI_FORMAT_R8G8_UINT, 0x12u, 0x22Cu},           {DXGI_FORMAT_R8G8_SNORM, 0x0Fu, 0x22Cu},
+                {DXGI_FORMAT_R8G8_SINT, 0x13u, 0x22Cu},           {DXGI_FORMAT_R16_TYPELESS, 0x0Bu, 0x204u},
+                {DXGI_FORMAT_R16_UINT, 0x0Bu, 0x204u},            {DXGI_FORMAT_D16_UNORM, 0x07u, 0x204u},
+                {DXGI_FORMAT_R16_UNORM, 0x07u, 0x204u},           {DXGI_FORMAT_R16_SNORM, 0x08u, 0x204u},
+                {DXGI_FORMAT_R16_SINT, 0x0Cu, 0x204u},            {DXGI_FORMAT_R8_TYPELESS, 0x05u, 0x204u},
+                {DXGI_FORMAT_R8_UINT, 0x05u, 0x204u},             {DXGI_FORMAT_R8_SNORM, 0x02u, 0x204u},
+                {DXGI_FORMAT_R8_SINT, 0x06u, 0x204u},             {DXGI_FORMAT_A8_UNORM, 0x01u, 0x800u},
+                {DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 0x84u, 0x3ACu},  {DXGI_FORMAT_BC1_TYPELESS, 0xA9u, 0xFACu},
+                {DXGI_FORMAT_BC1_UNORM_SRGB, 0xAAu, 0xFACu},      {DXGI_FORMAT_BC2_TYPELESS, 0xABu, 0xFACu},
+                {DXGI_FORMAT_BC2_UNORM, 0xABu, 0xFACu},           {DXGI_FORMAT_BC2_UNORM_SRGB, 0xACu, 0xFACu},
+                {DXGI_FORMAT_BC3_TYPELESS, 0xADu, 0xFACu},        {DXGI_FORMAT_BC3_UNORM_SRGB, 0xAEu, 0xFACu},
+                {DXGI_FORMAT_BC4_TYPELESS, 0xAFu, 0x204u},        {DXGI_FORMAT_BC4_SNORM, 0xB0u, 0x204u},
+                {DXGI_FORMAT_BC5_TYPELESS, 0xB1u, 0x22Cu},        {DXGI_FORMAT_BC5_SNORM, 0xB2u, 0x22Cu},
+                {DXGI_FORMAT_B5G6R5_UNORM, 0x85u, 0x32Eu},        {DXGI_FORMAT_B5G5R5A1_UNORM, 0x86u, 0xF2Eu},
+                {DXGI_FORMAT_B8G8R8X8_UNORM, 0x38u, 0x32Eu},      {DXGI_FORMAT_B8G8R8A8_TYPELESS, 0x3Cu, 0xF2Eu},
+                {DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, 0x82u, 0xF2Eu}, {DXGI_FORMAT_B8G8R8X8_TYPELESS, 0x3Cu, 0x32Eu},
+                {DXGI_FORMAT_B8G8R8X8_UNORM_SRGB, 0x82u, 0x32Eu}, {DXGI_FORMAT_BC6H_TYPELESS, 0xB3u, 0x3ACu},
+                {DXGI_FORMAT_BC6H_SF16, 0xB4u, 0x3ACu},           {DXGI_FORMAT_BC7_TYPELESS, 0xB5u, 0xFACu},
+                {DXGI_FORMAT_BC7_UNORM_SRGB, 0xB6u, 0xFACu},      {DXGI_FORMAT_B4G4R4A4_UNORM, 0x88u, 0xF2Eu},
+            };
+            bool matched = false;
+            for (const auto& entry : kViewFormats) {
+                if (entry.fmt == format_) {
+                    formatBits = static_cast<UINT>(entry.code) << 20u;
+                    selectors = entry.selectors;
+                    matched = true;
+                    break;
+                }
             }
+            if (!matched) return E_NOTIMPL;
         }
         const auto& mip = planes_[planeIndex].layout.MipLayout[0];
         const UINT width = mip.WidthPixels - 1u, height = mip.HeightPixels - 1u;
@@ -841,72 +766,63 @@ private:
                 : (volume_ && ps.fast2d ? 1u : realDepth);
         }
 
+        const auto assignMipStorage = [&](XG_MIPLEVEL_LAYOUT& mip, UINT isTail, UINT tailX, UINT tailY,
+                                          UINT alignmentBytes, UINT pw, UINT ph, size_t offsetBytes,
+                                          size_t slice2dBytes) noexcept {
+            mip.IsMipTail = isTail;
+            mip.MipTailOffsetElementsX = tailX & 0x7FFu;
+            mip.MipTailOffsetElementsY = tailY & 0x7FFu;
+            mip.MipTailOffsetElementsZ = 0u;
+            mip.AlignmentBytes = alignmentBytes;
+            mip.PaddedWidthElements = pw;
+            mip.PaddedHeightElements = ph;
+            mip.OffsetBytes = offsetBytes;
+            mip.Slice2DSizeBytes = slice2dBytes;
+            mip.PitchPixels = pw * fmt.texels;
+            mip.PitchBytes = pw << ps.bpeShift;
+            // Per GDKX xg_xs.h, XG_MIPLEVEL_LAYOUT::SizeBytes covers contiguous slices
+            // for volume textures only; 1D/2D array mips report a single slice.
+            mip.SizeBytes = volume_ ? (slice2dBytes * mip.PaddedDepthOrArraySize) : slice2dBytes;
+        };
+
         size_t cursor = 0u;
         if (swizzlePlan.tiled) {
             const size_t tileSize = ps.baseAlignmentBytes;
-            const UINT blockW = swizzlePlan.blockW;
-            const UINT blockH = swizzlePlan.blockH;
-            const UINT blockD = swizzlePlan.blockD;
-
             const auto chain = rdna2::planTiledMipChain(mipLevels_, desc.Width, desc.Height, fmt,
-                blockW, blockH, blockD, ps.fast3d != nullptr, volume_, desc.SwizzleMode);
+                swizzlePlan.blockW, swizzlePlan.blockH, swizzlePlan.blockD,
+                ps.fast3d != nullptr, volume_, desc.SwizzleMode);
             const auto& plan = chain.tail;
             ps.tail = plan.first;
             cursor = chain.slabStrideBytes;
-            if (ps.tail < mipLevels_) {
-                for (UINT level = ps.tail; level < mipLevels_; ++level) {
-                    auto& mip = ps.layout.MipLayout[level];
-                    const auto& storage = chain.mips[level];
-                    const auto& location = storage.tailLocation;
-                    const UINT pw = storage.pitchElements, ph = storage.paddedHeight;
-                    ps.mipTailX[level] = location.x;
-                    ps.mipTailY[level] = location.y;
-                    mip.IsMipTail = 1u;
-                    mip.MipTailOffsetElementsX = ps.mipTailX[level] & 0x7FFu;
-                    mip.MipTailOffsetElementsY = ps.mipTailY[level] & 0x7FFu;
-                    mip.MipTailOffsetElementsZ = 0u;
-                    mip.AlignmentBytes = static_cast<UINT>(tileSize);
-                    mip.PaddedWidthElements = pw;
-                    mip.PaddedHeightElements = ph;
-                    mip.OffsetBytes = volume_ ? 0u : location.offsetBytes;
-                    // Thick 3D mip tails report Slice2DSizeBytes == tileSize / blockD
-                    // (e.g., 2048B for 64KB 1B/2B, 4096B for 64KB 4B/8B/16B), and
-                    // thin 3D tails report tileSize, matching GDKX 261000 XG.
-                    mip.Slice2DSizeBytes = ps.fast3d
-                        ? (tileSize / blockD)
-                        : (volume_ && ps.fast2d ? tileSize : storage.nominalSliceBytes);
-                    mip.PitchPixels = pw * fmt.texels;
-                    mip.PitchBytes = pw << ps.bpeShift;
-                    // Thin 3D volume swizzles (64KB_Z_X / 64KB_R_X) report PaddedDepthOrArraySize == 1
-                    // for both standard and tail mips; thick 3D aligns ceil-divided mip depth to microD.
-                    const UINT ceilDepth = rdna2::paddedMipElements(desc.ArraySize, level, 1u);
-                    mip.PaddedDepthOrArraySize = ps.fast3d
-                        ? static_cast<UINT>(rdna2::align(ceilDepth, plan.microD))
-                        : (volume_ && ps.fast2d ? 1u : mipDepth_[level]);
-                    // Per GDKX xg_xs.h, XG_MIPLEVEL_LAYOUT::SizeBytes covers contiguous slices
-                    // for volume textures only; 1D/2D array mips report a single slice.
-                    mip.SizeBytes = volume_ ? (mip.Slice2DSizeBytes * mip.PaddedDepthOrArraySize) : mip.Slice2DSizeBytes;
-                    ps.mipTilesX[level] = 1u;
-                    ps.mipTilesY[level] = 1u;
-                }
+            for (UINT level = ps.tail; level < mipLevels_; ++level) {
+                auto& mip = ps.layout.MipLayout[level];
+                const auto& storage = chain.mips[level];
+                const auto& location = storage.tailLocation;
+                ps.mipTailX[level] = location.x;
+                ps.mipTailY[level] = location.y;
+                // Thin 3D volume swizzles (64KB_Z_X / 64KB_R_X) report PaddedDepthOrArraySize == 1
+                // for both standard and tail mips; thick 3D aligns ceil-divided mip depth to microD.
+                const UINT ceilDepth = rdna2::paddedMipElements(desc.ArraySize, level, 1u);
+                mip.PaddedDepthOrArraySize = ps.fast3d
+                    ? static_cast<UINT>(rdna2::align(ceilDepth, plan.microD))
+                    : (volume_ && ps.fast2d ? 1u : mipDepth_[level]);
+                // Thick 3D mip tails report Slice2DSizeBytes == tileSize / blockD,
+                // thin 3D tails report tileSize, matching GDKX 261000 XG.
+                const size_t slice2d = ps.fast3d
+                    ? (tileSize / swizzlePlan.blockD)
+                    : (volume_ && ps.fast2d ? tileSize : storage.nominalSliceBytes);
+                assignMipStorage(mip, 1u, location.x, location.y, static_cast<UINT>(tileSize),
+                    storage.pitchElements, storage.paddedHeight, volume_ ? 0u : location.offsetBytes, slice2d);
+                ps.mipTilesX[level] = 1u;
+                ps.mipTilesY[level] = 1u;
             }
 
             for (UINT i = ps.tail; i > 0u; --i) {
                 const UINT level = i - 1u;
                 auto& mip = ps.layout.MipLayout[level];
-                mip.IsMipTail = 0u;
-                mip.MipTailOffsetElementsX = 0u;
-                mip.MipTailOffsetElementsY = 0u;
-                mip.MipTailOffsetElementsZ = 0u;
-                mip.AlignmentBytes = ps.baseAlignmentBytes;
                 const auto& storage = chain.mips[level];
-                mip.PaddedWidthElements = storage.pitchElements;
-                mip.PaddedHeightElements = storage.paddedHeight;
-                mip.OffsetBytes = storage.offsetBytes;
-                mip.Slice2DSizeBytes = storage.nominalSliceBytes;
-                mip.PitchPixels = mip.PaddedWidthElements * fmt.texels;
-                mip.PitchBytes = mip.PaddedWidthElements << ps.bpeShift;
-                mip.SizeBytes = volume_ ? (mip.Slice2DSizeBytes * mip.PaddedDepthOrArraySize) : mip.Slice2DSizeBytes;
+                assignMipStorage(mip, 0u, 0u, 0u, ps.baseAlignmentBytes,
+                    storage.pitchElements, storage.paddedHeight, storage.offsetBytes, storage.nominalSliceBytes);
                 if (ps.fast3d) {
                     ps.mipTilesX[level] = mip.PaddedWidthElements >> ps.fast3d->xShift;
                     ps.mipTilesY[level] = mip.PaddedHeightElements >> ps.fast3d->yShift;
@@ -921,19 +837,9 @@ private:
             for (UINT level = 0; level < mipLevels_; ++level) {
                 auto& mip = ps.layout.MipLayout[level];
                 const auto& storage = chain.mips[level];
-                mip.IsMipTail = 0u;
-                mip.MipTailOffsetElementsX = 0u;
-                mip.MipTailOffsetElementsY = 0u;
-                mip.MipTailOffsetElementsZ = 0u;
-                mip.AlignmentBytes = ps.baseAlignmentBytes;
-                mip.PaddedWidthElements = storage.pitchElements;
-                mip.PaddedHeightElements = storage.paddedHeight;
                 if (volume_) mip.PaddedDepthOrArraySize = desc.ArraySize;
-                mip.OffsetBytes = storage.offsetBytes;
-                mip.Slice2DSizeBytes = storage.sliceBytes;
-                mip.PitchPixels = mip.PaddedWidthElements * fmt.texels;
-                mip.PitchBytes = mip.PaddedWidthElements << ps.bpeShift;
-                mip.SizeBytes = volume_ ? (mip.Slice2DSizeBytes * mip.PaddedDepthOrArraySize) : mip.Slice2DSizeBytes;
+                assignMipStorage(mip, 0u, 0u, 0u, ps.baseAlignmentBytes,
+                    storage.pitchElements, storage.paddedHeight, storage.offsetBytes, storage.sliceBytes);
             }
         }
         ps.layout.StandardMipCount = ps.tail;

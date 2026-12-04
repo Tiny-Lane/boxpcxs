@@ -33,45 +33,8 @@ bool SoftwareDspEnabled() noexcept
     return !pc_compat::audio_rt::EnvVarEqualsZero(L"PC_COMPAT_AUDIO_REAL_DSP");
 }
 
-bool SafeCopyBytes(void* destination, const void* source, std::size_t bytes) noexcept
-{
-    if (bytes == 0u) {
-        return true;
-    }
-    if (!destination || !source) {
-        return false;
-    }
-    __try {
-        std::memcpy(destination, source, bytes);
-        return true;
-    } __except (
-        GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
-        GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ||
-        GetExceptionCode() == STATUS_GUARD_PAGE_VIOLATION
-            ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        return false;
-    }
-}
-
-bool SafeZeroBytes(void* destination, std::size_t bytes) noexcept
-{
-    if (bytes == 0u) {
-        return true;
-    }
-    if (!destination) {
-        return false;
-    }
-    __try {
-        std::memset(destination, 0, bytes);
-        return true;
-    } __except (
-        GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
-        GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ||
-        GetExceptionCode() == STATUS_GUARD_PAGE_VIOLATION
-            ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        return false;
-    }
-}
+using pc_compat::audio_rt::SafeCopyBytes;
+using pc_compat::audio_rt::SafeZeroBytes;
 
 HRESULT BackendResult(audio::AudioStatus status) noexcept
 {
@@ -614,30 +577,15 @@ struct XDspSubmitTelemetry {
     std::atomic<uint64_t> multiplierNonNull{0u};
     std::atomic<uint64_t> bytesTruncated{0u};
 
-    static bool ShouldLog(uint64_t count) noexcept
-    {
-        return count == 1u || count == 2u || count == 4u || count == 8u ||
-               count == 64u || count == 512u || count == 4096u ||
-               (count > 4096u && (count & (count - 1u)) == 0u);
-    }
-
     void Record(bool usedDsp, bool zeroed, bool hasMultiplier, bool truncated,
                 UINT32 blockSamples, UINT32 channels, HRESULT hr) noexcept
     {
         const uint64_t count = calls.fetch_add(1u, std::memory_order_relaxed) + 1u;
-        if (usedDsp) {
-            dspOk.fetch_add(1u, std::memory_order_relaxed);
-        }
-        if (zeroed) {
-            zeroFallback.fetch_add(1u, std::memory_order_relaxed);
-        }
-        if (hasMultiplier) {
-            multiplierNonNull.fetch_add(1u, std::memory_order_relaxed);
-        }
-        if (truncated) {
-            bytesTruncated.fetch_add(1u, std::memory_order_relaxed);
-        }
-        if (ShouldLog(count) && pc_compat::audio_rt::AudioTraceEnabled()) {
+        if (usedDsp) dspOk.fetch_add(1u, std::memory_order_relaxed);
+        if (zeroed) zeroFallback.fetch_add(1u, std::memory_order_relaxed);
+        if (hasMultiplier) multiplierNonNull.fetch_add(1u, std::memory_order_relaxed);
+        if (truncated) bytesTruncated.fetch_add(1u, std::memory_order_relaxed);
+        if (pc_compat::audio_rt::ShouldLogSampled(count) && pc_compat::audio_rt::AudioTraceEnabled()) {
             pc_compat::Trace(
                 "[pc_compat] AUDIO chad.dll XDspSubmitTelemetry count=%llu dspOk=%llu zeroFallback=%llu "
                 "multiplierNonNull=%llu bytesTruncated=%llu lastBlock=%u lastCh=%u lastHr=0x%08lX\n",

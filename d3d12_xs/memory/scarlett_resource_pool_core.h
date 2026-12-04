@@ -8,12 +8,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -71,28 +73,19 @@ inline void SafeReleaseComOnTeardown(Microsoft::WRL::ComPtr<T>& ptr) noexcept
     }
 }
 
-// Lightweight COM lease token placed into ScarlettCommandSubmission keepAlive
-// vectors alongside pooled command allocators, command lists, and buffers.
-// Unlike probing driver-internal COM refcounts on D3D12 objects (where a closed
-// CommandList may hold an internal ref on its CommandAllocator), this token's
-// refcount drops to 1 if and only if every caller and fence-backed keepAlive
-// submission referencing it has retired. Optional explicit fence attachment
-// adds an independent GPU fence completion check on top of keepAlive ownership.
-class ResourcePoolLeaseToken final : public IUnknown {
+// CRTP IUnknown base for refcounted COM tokens and SetPrivateDataInterface tags.
+template <typename Derived>
+class RefCountedIUnknownBase : public IUnknown {
 public:
-    ResourcePoolLeaseToken() noexcept = default;
-
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) noexcept override
     {
-        if (!ppvObject) {
-            return E_POINTER;
-        }
+        if (!ppvObject) return E_POINTER;
+        *ppvObject = nullptr;
         if (IsEqualIID(riid, IID_IUnknown)) {
             *ppvObject = static_cast<IUnknown*>(this);
             AddRef();
             return S_OK;
         }
-        *ppvObject = nullptr;
         return E_NOINTERFACE;
     }
 
@@ -104,9 +97,7 @@ public:
     ULONG STDMETHODCALLTYPE Release() noexcept override
     {
         const ULONG remaining = refs_.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
-        if (remaining == 0u) {
-            delete this;
-        }
+        if (remaining == 0u) delete static_cast<Derived*>(this);
         return remaining;
     }
 
@@ -114,6 +105,21 @@ public:
     {
         return refs_.load(std::memory_order_acquire);
     }
+
+private:
+    std::atomic<ULONG> refs_{1u};
+};
+
+// Lightweight COM lease token placed into ScarlettCommandSubmission keepAlive
+// vectors alongside pooled command allocators, command lists, and buffers.
+// Unlike probing driver-internal COM refcounts on D3D12 objects (where a closed
+// CommandList may hold an internal ref on its CommandAllocator), this token's
+// refcount drops to 1 if and only if every caller and fence-backed keepAlive
+// submission referencing it has retired. Optional explicit fence attachment
+// adds an independent GPU fence completion check on top of keepAlive ownership.
+class ResourcePoolLeaseToken final : public RefCountedIUnknownBase<ResourcePoolLeaseToken> {
+public:
+    ResourcePoolLeaseToken() noexcept = default;
 
     void AttachFence(ID3D12Fence* fence, UINT64 value) noexcept
     {
@@ -138,38 +144,23 @@ public:
             fence = fence_;
             target = fenceValue_;
         }
-        if (!fence || target == 0ull) {
-            return true;
-        }
+        if (!fence || target == 0ull) return true;
         const UINT64 completed = fence->GetCompletedValue();
         return completed != UINT64_MAX && completed >= target;
     }
 
     // Idle means the pool holds the sole reference AND any explicit GPU fence has completed.
-    [[nodiscard]] bool IsIdle() const noexcept
-    {
-        return RefCount() == 1u && IsFenceCompleted();
-    }
-
-    void MarkClosed(bool closed) noexcept
-    {
-        closed_.store(closed, std::memory_order_release);
-    }
-
-    [[nodiscard]] bool IsClosed() const noexcept
-    {
-        return closed_.load(std::memory_order_acquire);
-    }
+    [[nodiscard]] bool IsIdle() const noexcept { return RefCount() == 1u && IsFenceCompleted(); }
+    void MarkClosed(bool closed) noexcept { closed_.store(closed, std::memory_order_release); }
+    [[nodiscard]] bool IsClosed() const noexcept { return closed_.load(std::memory_order_acquire); }
 
 private:
+    friend class RefCountedIUnknownBase<ResourcePoolLeaseToken>;
     ~ResourcePoolLeaseToken() noexcept
     {
-        if (IsProcessShuttingDown()) {
-            static_cast<void>(fence_.Detach());
-        }
+        if (IsProcessShuttingDown()) static_cast<void>(fence_.Detach());
     }
 
-    std::atomic<ULONG> refs_{1u};
     std::atomic<bool> closed_{true};
     mutable std::mutex fenceMutex_;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
@@ -262,6 +253,42 @@ inline void RecordBudgetFree(
     }
     accounted = false;
     budgetWeak.reset();
+}
+
+// COM private-data budget tag that charges ScarlettVramBudget on attach and
+// automatically records the matching free when the D3D12 object's final COM
+// refcount drops to 0 (including after GPU keepAlive or mirror references end).
+inline void AttachVramBudgetTag(
+    ID3D12Object* obj, UINT64 bytes, PoolBudgetKind kind) noexcept
+{
+    if (!obj || bytes == 0ull || kind == PoolBudgetKind::None || IsProcessShuttingDown()) {
+        return;
+    }
+    // {7B3C51D9-2E84-4F6A-B108-3E9D7A4C62F1}
+    static constexpr GUID kVramBudgetTagGuid = {
+        0x7B3C51D9u, 0x2E84u, 0x4F6Au,
+        {0xB1u, 0x08u, 0x3Eu, 0x9Du, 0x7Au, 0x4Cu, 0x62u, 0xF1u},
+    };
+    class VramBudgetTag final : public RefCountedIUnknownBase<VramBudgetTag> {
+    public:
+        VramBudgetTag(UINT64 b, PoolBudgetKind k) noexcept : bytes_(b), kind_(k) {}
+        ~VramBudgetTag() noexcept
+        {
+            if (!IsProcessShuttingDown()) RecordBudgetFree(kind_, bytes_, budgetWeak_, accounted_);
+        }
+        void Arm() noexcept { RecordBudgetAlloc(kind_, bytes_, budgetWeak_, accounted_); }
+    private:
+        UINT64 bytes_ = 0ull;
+        PoolBudgetKind kind_ = PoolBudgetKind::None;
+        std::weak_ptr<ScarlettVramBudget> budgetWeak_;
+        bool accounted_ = false;
+    };
+    Microsoft::WRL::ComPtr<VramBudgetTag> tag;
+    tag.Attach(new (std::nothrow) VramBudgetTag(bytes, kind));
+    if (tag && SUCCEEDED(obj->SetPrivateDataInterface(kVramBudgetTagGuid, tag.Get())) &&
+        tag->RefCount() >= 2u) {
+        tag->Arm();
+    }
 }
 
 // Unified best-fit buffer recycler for Upload (persistently mapped), Readback,
@@ -663,10 +690,7 @@ public:
                     ++evictions_;
                     continue;
                 }
-                if (!candLease && e.deviceKey == device && e.type == type &&
-                    e.lease->IsIdle() &&
-                    IsComExclusivelyOwned(e.allocator.Get()) &&
-                    IsComExclusivelyOwned(e.list.Get())) {
+                if (!candLease && e.deviceKey == device && e.type == type && IsEntryIdleAndExclusive(e)) {
                     e.lastUsedSeq = ++useSeq_;
                     e.lease->ClearFence();
                     e.lease->MarkClosed(false);
@@ -693,9 +717,7 @@ public:
                 outAllocator = std::move(candAlloc);
                 outList = std::move(candList);
                 outLease = std::move(candLease);
-                if (outReused) {
-                    *outReused = true;
-                }
+                if (outReused) *outReused = true;
                 return S_OK;
             }
             std::vector<Entry> failedDrop;
@@ -727,14 +749,10 @@ public:
             hr = device->CreateCommandList(
                 0u, type, freshAlloc.Get(), nullptr, IID_PPV_ARGS(freshList.GetAddressOf()));
         }
-        if (FAILED(hr) || !freshAlloc || !freshList) {
-            return FAILED(hr) ? hr : E_OUTOFMEMORY;
-        }
+        if (FAILED(hr) || !freshAlloc || !freshList) return FAILED(hr) ? hr : E_OUTOFMEMORY;
         Microsoft::WRL::ComPtr<ResourcePoolLeaseToken> freshLease;
         freshLease.Attach(new (std::nothrow) ResourcePoolLeaseToken());
-        if (!freshLease) {
-            return E_OUTOFMEMORY;
-        }
+        if (!freshLease) return E_OUTOFMEMORY;
         freshLease->MarkClosed(false);
 
         outAllocator = freshAlloc;
@@ -747,29 +765,7 @@ public:
             ++misses_;
             ++allocations_;
             if (maxRecorders_ > 0u) {
-                while (entries_.size() >= maxRecorders_) {
-                    size_t victimIdx = entries_.size();
-                    UINT64 oldestSeq = UINT64_MAX;
-                    for (size_t i = 0u; i < entries_.size(); ++i) {
-                        if (entries_[i].lease && entries_[i].lease->IsIdle() &&
-                            IsComExclusivelyOwned(entries_[i].allocator.Get()) &&
-                            IsComExclusivelyOwned(entries_[i].list.Get()) &&
-                            entries_[i].lastUsedSeq < oldestSeq) {
-                            oldestSeq = entries_[i].lastUsedSeq;
-                            victimIdx = i;
-                        }
-                    }
-                    if (victimIdx == entries_.size()) {
-                        break;
-                    }
-                    try {
-                        evicted.push_back(std::move(entries_[victimIdx]));
-                    } catch (...) {
-                        break;
-                    }
-                    entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(victimIdx));
-                    ++evictions_;
-                }
+                while (entries_.size() >= maxRecorders_ && EvictOldestIdleLocked(evicted)) {}
                 if (entries_.size() < maxRecorders_) {
                     try {
                         entries_.push_back(Entry{
@@ -792,40 +788,13 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             size_t idleCount = 0u;
             for (const auto& e : entries_) {
-                if (e.lease && e.lease->IsIdle() &&
-                    IsComExclusivelyOwned(e.allocator.Get()) &&
-                    IsComExclusivelyOwned(e.list.Get())) {
-                    ++idleCount;
-                }
+                if (IsEntryIdleAndExclusive(e)) ++idleCount;
             }
-            while (idleCount > maxIdleKeep) {
-                size_t victimIdx = entries_.size();
-                UINT64 oldestSeq = UINT64_MAX;
-                for (size_t i = 0u; i < entries_.size(); ++i) {
-                    if (entries_[i].lease && entries_[i].lease->IsIdle() &&
-                        IsComExclusivelyOwned(entries_[i].allocator.Get()) &&
-                        IsComExclusivelyOwned(entries_[i].list.Get()) &&
-                        entries_[i].lastUsedSeq < oldestSeq) {
-                        oldestSeq = entries_[i].lastUsedSeq;
-                        victimIdx = i;
-                    }
-                }
-                if (victimIdx == entries_.size()) {
-                    break;
-                }
-                try {
-                    dropped.push_back(std::move(entries_[victimIdx]));
-                } catch (...) {
-                    break;
-                }
-                entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(victimIdx));
+            while (idleCount > maxIdleKeep && EvictOldestIdleLocked(dropped)) {
                 --idleCount;
                 ++removed;
-                ++evictions_;
             }
-            if (removed > 0u) {
-                ++trims_;
-            }
+            if (removed > 0u) ++trims_;
         }
         ReleaseEntriesOutsideLock(dropped);
         return removed;
@@ -844,14 +813,7 @@ public:
     [[nodiscard]] PoolMetrics Metrics() const noexcept
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        PoolMetrics m{};
-        m.liveEntries = entries_.size();
-        m.hits = hits_;
-        m.misses = misses_;
-        m.allocations = allocations_;
-        m.evictions = evictions_;
-        m.trims = trims_;
-        return m;
+        return PoolMetrics{entries_.size(), 0ull, hits_, misses_, allocations_, evictions_, trims_};
     }
 
 private:
@@ -863,6 +825,34 @@ private:
         Microsoft::WRL::ComPtr<ResourcePoolLeaseToken> lease;
         UINT64 lastUsedSeq = 0ull;
     };
+
+    static bool IsEntryIdleAndExclusive(const Entry& e) noexcept
+    {
+        return e.lease && e.lease->IsIdle() &&
+               IsComExclusivelyOwned(e.allocator.Get()) &&
+               IsComExclusivelyOwned(e.list.Get());
+    }
+
+    bool EvictOldestIdleLocked(std::vector<Entry>& outDropped) noexcept
+    {
+        size_t victimIdx = entries_.size();
+        UINT64 oldestSeq = UINT64_MAX;
+        for (size_t i = 0u; i < entries_.size(); ++i) {
+            if (IsEntryIdleAndExclusive(entries_[i]) && entries_[i].lastUsedSeq < oldestSeq) {
+                oldestSeq = entries_[i].lastUsedSeq;
+                victimIdx = i;
+            }
+        }
+        if (victimIdx == entries_.size()) return false;
+        try {
+            outDropped.push_back(std::move(entries_[victimIdx]));
+        } catch (...) {
+            return false;
+        }
+        entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(victimIdx));
+        ++evictions_;
+        return true;
+    }
 
     static void ReleaseEntriesOutsideLock(std::vector<Entry>& entries) noexcept
     {
@@ -890,6 +880,213 @@ private:
     UINT64 allocations_ = 0ull;
     UINT64 evictions_ = 0ull;
     UINT64 trims_ = 0ull;
+};
+
+// Lightweight per-key in-flight serialization gate so concurrent callers do not
+// redundantly allocate and register the same backing resource.
+template <typename Key>
+class InFlightKeyGate final {
+public:
+    class ScopedLock final {
+    public:
+        ScopedLock(InFlightKeyGate& gate, const Key& key) noexcept
+            : gate_(&gate), key_(key) {}
+        ScopedLock(const ScopedLock&) = delete;
+        ScopedLock& operator=(const ScopedLock&) = delete;
+        ScopedLock(ScopedLock&& other) noexcept
+            : gate_(other.gate_), key_(std::move(other.key_)), active_(other.active_)
+        {
+            other.gate_ = nullptr;
+            other.active_ = false;
+        }
+        ~ScopedLock() noexcept { Release(); }
+
+        void MarkActive() noexcept { active_ = true; }
+        [[nodiscard]] bool Active() const noexcept { return active_; }
+
+        void Release() noexcept
+        {
+            if (active_ && gate_) {
+                gate_->End(key_);
+                active_ = false;
+            }
+        }
+
+    private:
+        InFlightKeyGate* gate_ = nullptr;
+        Key key_{};
+        bool active_ = false;
+    };
+
+    template <typename ReadyPred>
+    [[nodiscard]] ScopedLock TryEnter(const Key& key, ReadyPred&& alreadyReady) noexcept
+    {
+        ScopedLock guard(*this, key);
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [&]() noexcept {
+            return std::find(inFlight_.begin(), inFlight_.end(), key) == inFlight_.end();
+        });
+        if (alreadyReady()) {
+            return guard;
+        }
+        try {
+            inFlight_.push_back(key);
+            guard.MarkActive();
+        } catch (...) {
+        }
+        return guard;
+    }
+
+private:
+    void End(const Key& key) noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = std::find(inFlight_.begin(), inFlight_.end(), key);
+        if (it != inFlight_.end()) {
+            inFlight_.erase(it);
+        }
+        cv_.notify_all();
+    }
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::vector<Key> inFlight_;
+};
+
+// Generic thread-safe, byte- and entry-bounded LRU cache for device-scoped
+// resource entries. Always destroys pruned/evicted/released entries outside
+// the internal mutex.
+template <typename Key, typename Entry, typename KeyHash = std::hash<Key>>
+class KeyedResourceCache final {
+public:
+    KeyedResourceCache(size_t maxEntries, UINT64 maxTotalBytes) noexcept
+        : maxEntries_(maxEntries), maxTotalBytes_(maxTotalBytes) {}
+
+    template <typename OnFoundFn>
+    bool Find(const Key& key, OnFoundFn&& onFound) noexcept
+    {
+        std::vector<Entry> pruned;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            PruneExpiredLocked(pruned);
+            const auto it = entries_.find(key);
+            if (it != entries_.end() && onFound(it->second.value)) {
+                it->second.lastUse = ++clock_;
+                found = true;
+            }
+        }
+        return found;
+    }
+
+    template <typename CheckExistingFn, typename BuildEntryFn>
+    bool Upsert(
+        const Key& key,
+        UINT64 entryBytes,
+        CheckExistingFn&& checkExisting,
+        BuildEntryFn&& buildEntry,
+        bool* outReusedExisting = nullptr) noexcept
+    {
+        if (outReusedExisting) *outReusedExisting = false;
+        std::vector<Entry> evicted;
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            PruneExpiredLocked(evicted);
+            const auto existingIt = entries_.find(key);
+            if (existingIt != entries_.end()) {
+                if (checkExisting(&existingIt->second.value)) {
+                    existingIt->second.lastUse = ++clock_;
+                    if (outReusedExisting) *outReusedExisting = true;
+                    committed = true;
+                } else {
+                    EvictIteratorLocked(existingIt, evicted);
+                }
+            } else if (checkExisting(nullptr)) {
+                if (outReusedExisting) *outReusedExisting = true;
+                committed = true;
+            }
+            if (!committed) {
+                while (!entries_.empty() &&
+                       (entries_.size() >= maxEntries_ || totalBytes_ + entryBytes > maxTotalBytes_)) {
+                    auto oldest = entries_.begin();
+                    for (auto cur = entries_.begin(); cur != entries_.end(); ++cur) {
+                        if (cur->second.lastUse < oldest->second.lastUse) oldest = cur;
+                    }
+                    EvictIteratorLocked(oldest, evicted);
+                }
+                Entry built{};
+                if (buildEntry(built)) {
+                    const UINT64 builtBytes = built.ByteSize();
+                    try {
+                        entries_.emplace(key, Slot{std::move(built), ++clock_});
+                        totalBytes_ += builtBytes;
+                        committed = true;
+                    } catch (...) {
+                        try { evicted.push_back(std::move(built)); } catch (...) {}
+                    }
+                }
+            }
+        }
+        return committed;
+    }
+
+    template <typename Pred>
+    void EraseIf(Pred&& pred) noexcept
+    {
+        std::vector<Entry> removed;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto it = entries_.begin(); it != entries_.end();) {
+                if (pred(it->first, it->second.value)) {
+                    it = EvictIteratorLocked(it, removed);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+
+    void ReleaseForDevice(ID3D12Device* desktopDevice) noexcept
+    {
+        EraseIf([desktopDevice](const Key&, const Entry& e) noexcept {
+            return (desktopDevice != nullptr && e.DeviceKey() == desktopDevice) || e.IsExpired();
+        });
+    }
+
+private:
+    struct Slot {
+        Entry value{};
+        uint64_t lastUse = 0ull;
+    };
+
+    typename std::unordered_map<Key, Slot, KeyHash>::iterator EvictIteratorLocked(
+        typename std::unordered_map<Key, Slot, KeyHash>::iterator it,
+        std::vector<Entry>& outRemoved) noexcept
+    {
+        const UINT64 b = it->second.value.ByteSize();
+        totalBytes_ = (totalBytes_ >= b) ? (totalBytes_ - b) : 0ull;
+        try { outRemoved.push_back(std::move(it->second.value)); } catch (...) {}
+        return entries_.erase(it);
+    }
+
+    void PruneExpiredLocked(std::vector<Entry>& expired) noexcept
+    {
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            if (it->second.value.IsExpired()) {
+                it = EvictIteratorLocked(it, expired);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    size_t maxEntries_ = 0u;
+    UINT64 maxTotalBytes_ = 0ull;
+    std::mutex mutex_;
+    std::unordered_map<Key, Slot, KeyHash> entries_;
+    UINT64 totalBytes_ = 0ull;
+    uint64_t clock_ = 0ull;
 };
 
 } // namespace pc_compat::pool_core

@@ -37,6 +37,11 @@ public:
     [[nodiscard]] static TelemetrySnapshot SnapshotGlobalTelemetry() noexcept;
     static void RecordSinglePlaneCopyTelemetry() noexcept;
     static void RecordStencilCopyTelemetry() noexcept;
+    static void RecordBlitFailureTelemetry() noexcept;
+
+    // Sentinel for RecordBlit::dstStencilCurrentState indicating plane 1 shares dstCurrentState.
+    static constexpr D3D12_RESOURCE_STATES kInheritDepthPlaneState =
+        static_cast<D3D12_RESOURCE_STATES>(0x40000000);
 
     // Copies one entire D24 plane-0 subresource to a footprint and decodes it into
     // the effective typed UAV's encoding. Requires a DIRECT command list.
@@ -59,7 +64,9 @@ public:
     // Records a fullscreen depth-only triangle draw from colourTwinSrc (srcSubresource)
     // into plane 0 of depthDst (dstSubresource) using the effective typed UAV format.
     // Requires a DIRECT command list.
-    // Leaves both resources in their original states (dstCurrentState / srcCurrentState).
+    // Leaves plane 0 in dstCurrentState, plane 1 (when depthDst has a stencil plane)
+    // in dstStencilCurrentState (or dstCurrentState when kInheritDepthPlaneState),
+    // and colourTwinSrc in srcCurrentState.
     // Clobbers descriptor heaps, graphics root sig, PSO, RTV/DSV, viewport, scissor, topology,
     // and resets VRS to 1x1 when supported; callers MUST restore active graphics state afterward.
     [[nodiscard]] bool RecordBlit(
@@ -71,7 +78,8 @@ public:
         DXGI_FORMAT twinUavFormat,
         D3D12_RESOURCE_STATES dstCurrentState,
         D3D12_RESOURCE_STATES srcCurrentState,
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* outKeepAlive) noexcept;
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* outKeepAlive,
+        D3D12_RESOURCE_STATES dstStencilCurrentState = kInheritDepthPlaneState) noexcept;
 
 private:
     struct CachedPso {
@@ -98,9 +106,9 @@ private:
     HRESULT baseInitStatus_ = E_PENDING;
 
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSig_;
-    Microsoft::WRL::ComPtr<ID3DBlob> vsBlob_;
-    Microsoft::WRL::ComPtr<ID3DBlob> psFloatBlob_;
-    Microsoft::WRL::ComPtr<ID3DBlob> psU16Blob_;
+    std::vector<uint8_t> vsBytecode_;
+    std::vector<uint8_t> psFloatBytecode_;
+    std::vector<uint8_t> psU16Bytecode_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dsvHeap_;
     D3D12_CPU_DESCRIPTOR_HANDLE dsvCpuBase_{};
     UINT viewStep_ = 0u;

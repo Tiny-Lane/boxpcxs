@@ -17,7 +17,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <shared_mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -28,240 +27,9 @@ namespace cmdlist3d::uma_internal {
 
 namespace {
 
-struct BindlessSlotLruSnapshot {
-    UINT64 trackedSlots = 0ull;
-    UINT64 sampleHits = 0ull;
-    UINT64 coldEvictions = 0ull;
-    UINT64 coldEvictedBytes = 0ull;
-    UINT64 lazyRematerializations = 0ull;
-    UINT64 directPurges = 0ull;
-    UINT64 directRestores = 0ull;
-};
-
-// CPU table feedback for diagnostics only. Resource trims own slot invalidation.
-class BindlessLruFeedbackTracker final {
-public:
-    static constexpr size_t kFastSets = 32768u;
-    static constexpr size_t kShards = 64u;
-    static constexpr size_t kMaxEntriesPerShard = 1024u;
-
-    static BindlessLruFeedbackTracker& Instance() noexcept
-    {
-        static BindlessLruFeedbackTracker tracker{};
-        return tracker;
-    }
-
-    void NoteSampled(
-        UINT64 slotKey,
-        ID3D12Resource* resource,
-        UINT64 frame,
-        UINT64 estimatedBytes) noexcept
-    {
-        if (slotKey == 0ull || frame == 0ull) {
-            return;
-        }
-        const UINT64 fastHash = FastHash(slotKey, resource);
-        const size_t fastIdx = static_cast<size_t>(fastHash & (kFastSets - 1u));
-        const UINT64 packed = (fastHash & 0xFFFFFFFFFF000000ull) | (frame & 0xFFFFFFull);
-        if (fastStamps_[fastIdx].load(std::memory_order_relaxed) == packed) {
-            NoteFastSampleHit();
-            return;
-        }
-
-        auto& shard = shards_[ShardIndex(slotKey)];
-        {
-            std::shared_lock<std::shared_mutex> slock(shard.mutex);
-            if (const auto it = shard.map.find(slotKey); it != shard.map.end()) {
-                auto& entry = it->second;
-                if (entry.resource == resource &&
-                    !entry.evictedForLazyRemat.load(std::memory_order_acquire) &&
-                    (estimatedBytes == 0ull || entry.estimatedBytes == estimatedBytes)) {
-                    AtomicMaxU64Release(entry.lastSampledFrame, frame);
-                    fastStamps_[fastIdx].store(packed, std::memory_order_relaxed);
-                    NoteFastSampleHit();
-                    return;
-                }
-            }
-        }
-
-        std::unique_lock<std::shared_mutex> ulock(shard.mutex);
-        auto it = shard.map.find(slotKey);
-        if (it == shard.map.end()) {
-            if (shard.map.size() >= kMaxEntriesPerShard) {
-                EvictOldestShardEntryLocked(shard);
-            }
-            try {
-                auto [insIt, inserted] = shard.map.try_emplace(slotKey);
-                it = insIt;
-                if (inserted) {
-                    trackedSlots_.fetch_add(1ull, std::memory_order_relaxed);
-                }
-            } catch (...) {
-                return;
-            }
-        }
-        auto& entry = it->second;
-        const bool wasEvicted = entry.evictedForLazyRemat.exchange(false, std::memory_order_acq_rel);
-        if (wasEvicted) {
-            lazyRematerializations_.fetch_add(1ull, std::memory_order_relaxed);
-        }
-        if (entry.resource != resource) {
-            if (entry.resource != nullptr) {
-                ClearFastStamp(slotKey, entry.resource);
-            }
-            entry.resource = resource;
-            entry.estimatedBytes = estimatedBytes;
-        } else if (estimatedBytes > 0ull) {
-            entry.estimatedBytes = estimatedBytes;
-        }
-        AtomicMaxU64Release(entry.lastSampledFrame, frame);
-        fastStamps_[fastIdx].store(packed, std::memory_order_relaxed);
-        NoteFastSampleHit();
-    }
-
-    void NoteDirectPurge(UINT64 slotKey, const ID3D12Resource* resource) noexcept
-    {
-        directPurges_.fetch_add(1ull, std::memory_order_relaxed);
-        if (slotKey == 0ull) {
-            return;
-        }
-        auto& shard = shards_[ShardIndex(slotKey)];
-        std::unique_lock<std::shared_mutex> ulock(shard.mutex);
-        const auto it = shard.map.find(slotKey);
-        if (it == shard.map.end()) {
-            return;
-        }
-        auto& entry = it->second;
-        if (entry.resource == resource &&
-            !entry.evictedForLazyRemat.exchange(true, std::memory_order_acq_rel)) {
-            ClearFastStamp(slotKey, entry.resource);
-            coldEvictions_.fetch_add(1ull, std::memory_order_relaxed);
-            if (entry.estimatedBytes > 0ull) {
-                coldEvictedBytes_.fetch_add(entry.estimatedBytes, std::memory_order_relaxed);
-            }
-        }
-    }
-
-    void NoteDirectRestore() noexcept
-    {
-        directRestores_.fetch_add(1ull, std::memory_order_relaxed);
-    }
-
-    BindlessSlotLruSnapshot SnapshotStats() const noexcept
-    {
-        BindlessSlotLruSnapshot snap{};
-        snap.trackedSlots = trackedSlots_.load(std::memory_order_relaxed);
-        snap.sampleHits = sampleHits_.load(std::memory_order_relaxed);
-        snap.coldEvictions = coldEvictions_.load(std::memory_order_relaxed);
-        snap.coldEvictedBytes = coldEvictedBytes_.load(std::memory_order_relaxed);
-        snap.lazyRematerializations = lazyRematerializations_.load(std::memory_order_relaxed);
-        snap.directPurges = directPurges_.load(std::memory_order_relaxed);
-        snap.directRestores = directRestores_.load(std::memory_order_relaxed);
-        return snap;
-    }
-
-private:
-    struct SlotEntry {
-        ID3D12Resource* resource = nullptr;
-        UINT64 estimatedBytes = 0ull;
-        std::atomic<UINT64> lastSampledFrame{0ull};
-        std::atomic<bool> evictedForLazyRemat{false};
-
-        SlotEntry() noexcept = default;
-        SlotEntry(const SlotEntry& other) noexcept
-            : resource(other.resource),
-              estimatedBytes(other.estimatedBytes),
-              lastSampledFrame(other.lastSampledFrame.load(std::memory_order_relaxed)),
-              evictedForLazyRemat(other.evictedForLazyRemat.load(std::memory_order_relaxed))
-        {
-        }
-        SlotEntry& operator=(const SlotEntry& other) noexcept
-        {
-            if (this != &other) {
-                resource = other.resource;
-                estimatedBytes = other.estimatedBytes;
-                lastSampledFrame.store(
-                    other.lastSampledFrame.load(std::memory_order_relaxed),
-                    std::memory_order_relaxed);
-                evictedForLazyRemat.store(
-                    other.evictedForLazyRemat.load(std::memory_order_relaxed),
-                    std::memory_order_relaxed);
-            }
-            return *this;
-        }
-    };
-
-    struct Shard {
-        mutable std::shared_mutex mutex;
-        std::unordered_map<UINT64, SlotEntry> map;
-        uint64_t cacheLinePad[8]{};
-    };
-
-    BindlessLruFeedbackTracker() noexcept = default;
-
-    static size_t ShardIndex(UINT64 slotKey) noexcept
-    {
-        return static_cast<size_t>(SplitMix64(slotKey) & (kShards - 1u));
-    }
-
-    static UINT64 FastHash(UINT64 slotKey, const ID3D12Resource* resource) noexcept
-    {
-        return SplitMix64(slotKey ^ SplitMix64(reinterpret_cast<uintptr_t>(resource)));
-    }
-
-    void ClearFastStamp(UINT64 slotKey, const ID3D12Resource* resource) noexcept
-    {
-        const UINT64 fastHash = FastHash(slotKey, resource);
-        const size_t fastIdx = static_cast<size_t>(fastHash & (kFastSets - 1u));
-        fastStamps_[fastIdx].store(0ull, std::memory_order_release);
-    }
-
-    void NoteFastSampleHit() noexcept
-    {
-        static thread_local UINT64 tlHits = 0ull;
-        if (++tlHits >= 64ull) {
-            sampleHits_.fetch_add(tlHits, std::memory_order_relaxed);
-            tlHits = 0ull;
-        }
-    }
-
-    void EvictOldestShardEntryLocked(Shard& shard) noexcept
-    {
-        auto oldestIt = shard.map.end();
-        UINT64 oldestFrame = UINT64_MAX;
-        for (auto it = shard.map.begin(); it != shard.map.end(); ++it) {
-            const UINT64 f = it->second.lastSampledFrame.load(std::memory_order_relaxed);
-            const bool evicted = it->second.evictedForLazyRemat.load(std::memory_order_relaxed);
-            if (evicted || f < oldestFrame) {
-                oldestFrame = evicted ? 0ull : f;
-                oldestIt = it;
-                if (evicted) {
-                    break;
-                }
-            }
-        }
-        if (oldestIt != shard.map.end()) {
-            ClearFastStamp(oldestIt->first, oldestIt->second.resource);
-            shard.map.erase(oldestIt);
-            DecrementAtomicU64Saturating(trackedSlots_);
-        }
-    }
-
-    std::array<std::atomic<UINT64>, kFastSets> fastStamps_{};
-    std::array<Shard, kShards> shards_{};
-    std::atomic<UINT64> trackedSlots_{0ull};
-    std::atomic<UINT64> sampleHits_{0ull};
-    std::atomic<UINT64> coldEvictions_{0ull};
-    std::atomic<UINT64> coldEvictedBytes_{0ull};
-    std::atomic<UINT64> lazyRematerializations_{0ull};
-    std::atomic<UINT64> directPurges_{0ull};
-    std::atomic<UINT64> directRestores_{0ull};
-};
-
 struct UmaUpgradeState {
     std::atomic<UINT64> lastSmoothVramMaintFrame{UINT64_MAX};
     std::atomic<UINT64> lastSmoothEvictFrame{0ull};
-    std::atomic<UINT64> lastSmoothEvictMs{0ull};
     std::atomic<UINT64> firstPendingRetiredFrame{0ull};
     std::atomic<UINT64> firstPendingRetiredMs{0ull};
     std::atomic<bool> hasPendingRetiredDrain{false};
@@ -328,30 +96,6 @@ UINT64 QueryXMemMappingGeneration() noexcept
 void NoteTextureTrueUsed(const ID3D12Resource* res, UINT64 frame) noexcept
 {
     pc_compat::srv_backing::UmaTextureRecencyTracker::Instance().NoteTouched(res, frame);
-}
-
-void NoteBindlessSlotSampled(
-    UINT64 slotKey,
-    ID3D12Resource* resource,
-    UINT64 frame,
-    UINT64 estimatedBytes) noexcept
-{
-    BindlessLruFeedbackTracker::Instance().NoteSampled(slotKey, resource, frame, estimatedBytes);
-}
-
-void NoteColdBindlessSlotPurged(UINT64 slotKey, const ID3D12Resource* resource) noexcept
-{
-    BindlessLruFeedbackTracker::Instance().NoteDirectPurge(slotKey, resource);
-}
-
-void NoteColdBindlessSlotRestored() noexcept
-{
-    BindlessLruFeedbackTracker::Instance().NoteDirectRestore();
-}
-
-BindlessSlotLruSnapshot SnapshotBindlessLruStats() noexcept
-{
-    return BindlessLruFeedbackTracker::Instance().SnapshotStats();
 }
 
 UmaUpgradeState* GetUmaUpgradeState(const std::shared_ptr<ActivePassSharedState>& shared) noexcept
@@ -475,7 +219,6 @@ void MaybeRunPresentSmoothVramMaintenance(
 
     const auto markRetiredPending = [&]() noexcept {
         upgrades->lastSmoothEvictFrame.store(curFrameIndex, std::memory_order_release);
-        upgrades->lastSmoothEvictMs.store(nowMs, std::memory_order_release);
         UINT64 expectedFrame = 0ull;
         if (upgrades->firstPendingRetiredFrame.compare_exchange_strong(
                 expectedFrame, curFrameIndex, std::memory_order_acq_rel, std::memory_order_relaxed)) {
@@ -679,7 +422,6 @@ bool FormatUmaMemoryDomainTelemetry(char* outBuf, size_t outBufBytes) noexcept
 void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
 {
     const auto& stats = uma_internal::GlobalUmaMaterialTelemetry();
-    const auto bindlessStats = uma_internal::SnapshotBindlessLruStats();
     const auto dedupStats = uma_internal::SnapshotSubresourceDedupStats();
     constexpr double kInvMiB = 1.0 / (1024.0 * 1024.0);
     char buf[1024]{};
@@ -691,8 +433,6 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
         "deltaSubSkipped=%llu deltaSubUploaded=%llu deltaWholeSkipped=%llu deltaSkippedMB=%.1f "
         "smoothColdTrims=%llu smoothColdTrimEvictedMB=%.1f "
         "smoothStagingTrimMB=%.1f smoothRetiredDrainedMB=%.1f "
-        "coldSlotEvicts=%llu coldSlotEvictedMB=%.1f lazyRemat=%llu "
-        "coldSlotPurges=%llu coldSlotDirectRestores=%llu "
         "mipUpgradesOk=%llu reservedStreamRechecks=%llu\n",
         static_cast<unsigned long long>(stats.lazyMaterialized.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(stats.asyncDetileSubmitted.load(std::memory_order_relaxed)),
@@ -709,11 +449,6 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
             pc_compat::srv_backing::g_allocationSmoothTrimBytes.load(std::memory_order_relaxed)) * kInvMiB,
         static_cast<double>(stats.smoothStagingTrimBytes.load(std::memory_order_relaxed)) * kInvMiB,
         static_cast<double>(stats.smoothRetiredDrainedBytes.load(std::memory_order_relaxed)) * kInvMiB,
-        static_cast<unsigned long long>(bindlessStats.coldEvictions),
-        static_cast<double>(bindlessStats.coldEvictedBytes) * kInvMiB,
-        static_cast<unsigned long long>(bindlessStats.lazyRematerializations),
-        static_cast<unsigned long long>(bindlessStats.directPurges),
-        static_cast<unsigned long long>(bindlessStats.directRestores),
         static_cast<unsigned long long>(
             uma_internal::GlobalMipUpgradesOk().load(std::memory_order_relaxed) +
             pc_compat::srv_backing::g_umaInlineMipUpgradesOk.load(std::memory_order_relaxed)),

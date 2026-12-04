@@ -1990,9 +1990,9 @@ int main(int argc, char** argv) {
             CHECK(fresh.PublishArenaReadback(newBatch.records[0]) == S_OK);
             CHECK(*reinterpret_cast<uint32_t*>(raw) == snapshots[0]);
             CHECK(!fresh.UnmapArenaPage(rawPage));
-            // A non-streaming mapped physical page cannot certify all
-            // writable aliases through a single-VA RO guard. Keep the
-            // refresh/readback oracle, but reject the unsafe clean shortcut.
+            // A certified single-alias XMem MEM_MAPPED page arms RO-guard safely
+            // via XMemCompatQueryPageGuardInfo (<=2 aliases certified; >2 aliases
+            // fail closed), skips unchanged re-reads, and catches CPU writes via VEH.
             if (ScarlettReadOnlyPageGuard::IsEnabled()) {
                 ComPtr<ID3D12Fence> roFence;
                 CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(roFence.GetAddressOf()))));
@@ -2004,16 +2004,16 @@ int main(int argc, char** argv) {
                     return roFence->GetCompletedValue() == value && SUCCEEDED(device->GetDeviceRemovedReason());
                 };
                 const auto roInit = fresh.SnapshotStats();
-                CHECK(roInit.arenaGuardPreArms == 0u);
-                CHECK(roInit.arenaGuardNonStreamArms == 0u);
+                CHECK(roInit.arenaGuardPreArms >= 1u);
+                CHECK(roInit.arenaGuardNonStreamArms >= 1u);
                 CHECK(SUCCEEDED(fresh.PrepareSubmissionUpload(qd.Type, upload, &rawReferences)));
                 if (upload.list) CHECK(submitWaitRo(upload.list.Get(), 1));
                 const auto beforeFast = fresh.SnapshotStats();
                 CHECK(fresh.PrepareSubmissionUpload(qd.Type, upload, &rawReferences) == S_FALSE);
                 const auto afterFast = fresh.SnapshotStats();
-                CHECK(afterFast.arenaGuardFastGenSkips == beforeFast.arenaGuardFastGenSkips);
-                CHECK(afterFast.arenaRefreshReadCalls > beforeFast.arenaRefreshReadCalls);
-                // Direct CPU write must be uploaded without a guard fault.
+                CHECK(afterFast.arenaGuardFastGenSkips > beforeFast.arenaGuardFastGenSkips);
+                CHECK(afterFast.arenaRefreshReadCalls == beforeFast.arenaRefreshReadCalls);
+                // Direct CPU write faults the armed single-alias XMem guard and uploads to GPU.
                 constexpr uint32_t cpuGuardWord = 0xCAFEBABEu;
                 std::memcpy(raw + 8u, &cpuGuardWord, sizeof(cpuGuardWord));
                 CHECK(fresh.PrepareSubmissionUpload(qd.Type, upload, &rawReferences) == S_OK);
@@ -2031,7 +2031,7 @@ int main(int argc, char** argv) {
                 std::memcpy(words, mixedData, 4);
                 readback->Unmap(0, &noWrite);
                 CHECK(words[0] == cpuGuardWord);
-                std::puts("PASS: xmem non-streaming mapped page uses safe refresh; CPU writes reach GPU without unsafe guard proof");
+                std::puts("PASS: certified single-alias xmem mapped page arms RO-guard, fast-skips unchanged reads, and uploads CPU writes on VEH fault");
             }
             newBatch = {};
             staleBatch = {};
@@ -2969,6 +2969,192 @@ int main(int argc, char** argv) {
         CHECK(CheckArenaPressure(device.Get(), list.Get(), [&](ID3D12CommandList* command) {
             return submitWait(command, ++pressureFence);
         }) == 0);
+
+        // Regression tests for V2 BVH pinning, >4 MiB builder span, unaligned
+        // TitleBuffer write opening, and mid-frame GPU fault draining.
+        {
+            // (a) Full-extent BVH output pinning: all 3 pages of a 3-page BVH
+            //     output stay pinned under eviction, not just page 0.
+            struct TestMem {
+                uint8_t* ptr = nullptr;
+                explicit TestMem(size_t bytes)
+                {
+                    for (uintptr_t va = 0x1c00000000ull;
+                         va < 0x1d00000000ull && !ptr;
+                         va += 0x1000000ull) {
+                        ptr = static_cast<uint8_t*>(VirtualAlloc(
+                            reinterpret_cast<void*>(va), bytes,
+                            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+                    }
+                }
+                ~TestMem() { if (ptr) VirtualFree(ptr, 0, MEM_RELEASE); }
+            };
+            TestMem bvhMem(7u * pageBytes);
+            CHECK(bvhMem.ptr);
+            const uint64_t bvhBase = reinterpret_cast<uint64_t>(bvhMem.ptr);
+            const uint64_t bvhFirst = bvhBase / pageBytes;
+            ScarlettTranslatedPageDirectory::Config bvhCfg = config;
+            bvhCfg.minTitleAddress = 0x10000ull;
+            bvhCfg.arenaBytes = 6u * pageBytes;
+            bvhCfg.maxArenaPages = 6u;
+            bvhCfg.defaultWrittenWindowBytes = 2u * pageBytes;
+            bvhCfg.defaultViewWindowBytes = pageBytes;
+            bvhCfg.useSharedWriteWatchJournal = false;
+            ScarlettTranslatedPageDirectory bvhDir;
+            CHECK(SUCCEEDED(bvhDir.Initialize(device.Get(), {}, nullptr, nullptr, bvhCfg)));
+            ComPtr<ID3D12DescriptorHeap> bvhHeap;
+            CHECK(SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(bvhHeap.GetAddressOf()))));
+            auto bvhRun = run;
+            bvhRun.visibleHeap = bvhHeap.Get();
+            bvhRun.cpuStart = bvhHeap->GetCPUDescriptorHandleForHeapStart();
+            CHECK(SUCCEEDED(bvhDir.RegisterHeapRun(bvhRun)));
+
+            const uint64_t bvhSpanBytes = 3u * pageBytes;
+            ScarlettTranslatedPageDirectory::BvhBuildCompletionTicket bvhTicket{};
+            ScarlettTranslatedPageDirectory::DispatchPrepareRequest bvhReq{};
+            bvhReq.cmdList = list.Get();
+            bvhReq.visibleHeap = bvhHeap.Get();
+            bvhReq.frameIndex = 10ull;
+            bvhReq.writtenAddresses = &bvhBase;
+            bvhReq.writtenAddressCount = 1u;
+            bvhReq.writtenAddressWindowBytes = &bvhSpanBytes;
+            bvhReq.isBuilder = true;
+            bvhReq.dispatchKind = SlotMemoryDispatchKind::StructureBuilder;
+            bvhReq.bvhOutput = {bvhBase, 64u};
+            bvhReq.bvhCompletion = &bvhTicket;
+            CHECK(bvhDir.PrepareForDispatch(bvhReq).ready && bvhTicket.keepAlive);
+            // Fill the remaining 3 arena slots with non-BVH pages and upload all 6.
+            CHECK(bvhDir.MapPage(bvhFirst + 3u));
+            CHECK(bvhDir.MapPage(bvhFirst + 4u));
+            CHECK(bvhDir.MapPage(bvhFirst + 5u));
+            ScarlettTranslatedPageDirectory::SubmissionUpload bvhUp;
+            CHECK(bvhDir.PrepareSubmissionUpload(qd.Type, bvhUp) == S_OK);
+            CHECK(bvhUp.list && submitWait(bvhUp.list.Get(), ++pressureFence));
+            bvhUp = {};
+            // Advance frame so non-BVH pages are Tier-3 evictable, then map a 7th page.
+            ScarlettTranslatedPageDirectory::DispatchPrepareRequest advReq{};
+            advReq.cmdList = list.Get();
+            advReq.visibleHeap = bvhHeap.Get();
+            advReq.frameIndex = 12ull;
+            CHECK(bvhDir.PrepareForDispatch(advReq).ready);
+            CHECK(bvhDir.MapPage(bvhFirst + 6u));
+            PageDirectoryEntry e{};
+            CHECK(bvhDir.LookupPageEntry(bvhFirst + 0u, e));
+            CHECK(bvhDir.LookupPageEntry(bvhFirst + 1u, e));
+            CHECK(bvhDir.LookupPageEntry(bvhFirst + 2u, e));
+            CHECK(bvhDir.LookupPageEntry(bvhFirst + 6u, e));
+            bvhDir.UnregisterHeap(bvhHeap.Get());
+            std::puts("PASS: full-extent BVH output pins pages 0..N-1 against eviction");
+
+            // (b) StructureBuilder lifts defaultWrittenWindowBytes cap when authoritative
+            //     writtenAddressWindowBytes exceeds defaultWrittenWindowBytes.
+            ScarlettTranslatedPageDirectory spanDir;
+            auto spanCfg = bvhCfg;
+            spanCfg.arenaBytes = 8u * pageBytes;
+            spanCfg.maxArenaPages = 8u;
+            spanCfg.defaultWrittenWindowBytes = 2u * pageBytes;
+            CHECK(SUCCEEDED(spanDir.Initialize(device.Get(), {}, nullptr, nullptr, spanCfg)));
+            ComPtr<ID3D12DescriptorHeap> spanHeap;
+            CHECK(SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(spanHeap.GetAddressOf()))));
+            auto spanRun = run;
+            spanRun.visibleHeap = spanHeap.Get();
+            spanRun.cpuStart = spanHeap->GetCPUDescriptorHandleForHeapStart();
+            CHECK(SUCCEEDED(spanDir.RegisterHeapRun(spanRun)));
+            const uint64_t largeSpan = 6u * pageBytes;
+            ScarlettTranslatedPageDirectory::DispatchPrepareRequest spanReq{};
+            spanReq.cmdList = list.Get();
+            spanReq.visibleHeap = spanHeap.Get();
+            spanReq.frameIndex = 1ull;
+            spanReq.writtenAddresses = &bvhBase;
+            spanReq.writtenAddressCount = 1u;
+            spanReq.writtenAddressWindowBytes = &largeSpan;
+            spanReq.isBuilder = true;
+            spanReq.dispatchKind = SlotMemoryDispatchKind::StructureBuilder;
+            CHECK(spanDir.PrepareForDispatch(spanReq).ready);
+            for (uint64_t p = 0u; p < 6u; ++p) {
+                CHECK(spanDir.LookupPageEntry(bvhFirst + p, e));
+            }
+            CHECK(!spanDir.LookupPageEntry(bvhFirst + 6u, e));
+
+            // (c) Multi-point GPU fault drain within the same frameIndex.
+            if (spanDir.SnapshotStats().faultBufferCpuMapped) {
+                ID3D12Resource* faultRes = spanDir.FaultResourceForTesting();
+                CHECK(faultRes != nullptr);
+                void* mappedFault = nullptr;
+                CHECK(SUCCEEDED(faultRes->Map(0u, nullptr, &mappedFault)) && mappedFault);
+                auto* faultWords = static_cast<uint32_t*>(mappedFault);
+                faultWords[1] = static_cast<uint32_t>(bvhFirst + 6u);
+                faultRes->Unmap(0u, nullptr);
+                // Re-prepare with the EXACT SAME frameIndex (1ull) and verify fault drained.
+                ScarlettTranslatedPageDirectory::DispatchPrepareRequest sameFrameReq{};
+                sameFrameReq.cmdList = list.Get();
+                sameFrameReq.visibleHeap = spanHeap.Get();
+                sameFrameReq.frameIndex = 1ull;
+                CHECK(spanDir.PrepareForDispatch(sameFrameReq).ready);
+                CHECK(spanDir.LookupPageEntry(bvhFirst + 6u, e));
+                CHECK(spanDir.SnapshotStats().faultsDrained >= 1ull);
+                std::puts("PASS: mid-frame GPU fault drain maps faulted page without waiting for next frame");
+            }
+            spanDir.UnregisterHeap(spanHeap.Get());
+            std::puts("PASS: StructureBuilder maps authoritative written spans exceeding defaultWrittenWindowBytes");
+
+            // (d) Unaligned TitleBuffer write open marks interior full pages writable
+            //     and increments titleBuffersOpenedForWrite instead of leaving bit-31 RO.
+            auto tbReg = ScarlettResourceAddressRegistry::Create();
+            CHECK(tbReg != nullptr);
+            D3D12_HEAP_PROPERTIES tbHeapProps{};
+            tbHeapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC tbDesc{};
+            tbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            tbDesc.Width = 3u * pageBytes;
+            tbDesc.Height = 1u;
+            tbDesc.DepthOrArraySize = 1u;
+            tbDesc.MipLevels = 1u;
+            tbDesc.SampleDesc.Count = 1u;
+            tbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            tbDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            ComPtr<ID3D12Resource> tbRes;
+            CHECK(SUCCEEDED(device->CreateCommittedResource(
+                &tbHeapProps, D3D12_HEAP_FLAG_NONE, &tbDesc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(tbRes.GetAddressOf()))));
+            const uint64_t unalignedVa = bvhBase + 4096ull;
+            auto tbRegHandle = tbReg->Register(unalignedVa, 3u * pageBytes, tbRes.Get(), &tbDesc);
+            CHECK(tbRegHandle.Valid());
+            ScarlettTranslatedPageDirectory tbDir;
+            auto tbCfg = bvhCfg;
+            tbCfg.arenaBytes = 4u * pageBytes;
+            tbCfg.maxArenaPages = 4u;
+            CHECK(SUCCEEDED(tbDir.Initialize(device.Get(), tbReg, nullptr, nullptr, tbCfg)));
+            ComPtr<ID3D12DescriptorHeap> tbHeap;
+            CHECK(SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(tbHeap.GetAddressOf()))));
+            auto tbRun = run;
+            tbRun.visibleHeap = tbHeap.Get();
+            tbRun.cpuStart = tbHeap->GetCPUDescriptorHandleForHeapStart();
+            CHECK(SUCCEEDED(tbDir.RegisterHeapRun(tbRun)));
+            CHECK(tbDir.RegisterTitleBuffer(tbRes.Get(), unalignedVa, 3u * pageBytes, false));
+            CHECK(tbDir.LookupPageEntry(bvhFirst + 1u, e) &&
+                  pc_compat::translated_shader_cache::IsPageDirectoryEntryReadOnly(e.copyIndexAndFlags));
+            CHECK(tbDir.SnapshotStats().titleBuffersOpenedForWrite == 0ull);
+            const uint64_t tbSpan = 3u * pageBytes;
+            ScarlettTranslatedPageDirectory::DispatchPrepareRequest tbReq{};
+            tbReq.cmdList = list.Get();
+            tbReq.visibleHeap = tbHeap.Get();
+            tbReq.frameIndex = 1ull;
+            tbReq.writtenAddresses = &unalignedVa;
+            tbReq.writtenAddressCount = 1u;
+            tbReq.writtenAddressWindowBytes = &tbSpan;
+            tbReq.dispatchKind = SlotMemoryDispatchKind::OrdinaryUavWriter;
+            CHECK(tbDir.PrepareForDispatch(tbReq).ready);
+            CHECK(tbDir.SnapshotStats().titleBuffersOpenedForWrite >= 1ull);
+            CHECK(tbDir.LookupPageEntry(bvhFirst + 1u, e) &&
+                  !pc_compat::translated_shader_cache::IsPageDirectoryEntryReadOnly(e.copyIndexAndFlags));
+            CHECK(tbDir.LookupPageEntry(bvhFirst + 2u, e) &&
+                  !pc_compat::translated_shader_cache::IsPageDirectoryEntryReadOnly(e.copyIndexAndFlags));
+            CHECK(tbDir.IsWritableTitleBufferRange(
+                bvhBase + pageBytes, pageBytes, tbRes.Get(), pageBytes - 4096ull));
+            tbDir.UnregisterHeap(tbHeap.Get());
+            std::puts("PASS: unaligned TitleBuffer write open unlocks full interior pages for GPU stores");
+        }
     }
     directory.UnregisterHeap(heap.Get());
     std::puts("PASS: native GPU page directory crosses an unmapped hole and refreshes a same-frame journal write");

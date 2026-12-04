@@ -72,6 +72,25 @@ void SignalCompletionNotification(APU_ADDRESS notification) noexcept
         }
     }
 }
+void TraceStartupRegisterPayload(
+    ScarlettAcpHal* object, const void* payload, UINT32 word, bool readable, HRESULT hr) noexcept
+{
+    static std::atomic<unsigned> samples{0};
+    constexpr unsigned sampleLimit = 8u;
+    if (samples.load(std::memory_order_relaxed) < sampleLimit &&
+        samples.fetch_add(1u, std::memory_order_relaxed) < sampleLimit) {
+        if (readable) {
+            pc_compat::Trace("[pc_compat] AUDIO AcpHal.dll ScarlettAcpHal::SubmitCommand slot=2 "
+                             "phase=startup_payload this=%p payload=%p word=0x%08X hr=0x%08lX\n",
+                             object, payload, word, static_cast<unsigned long>(hr));
+        } else {
+            pc_compat::Trace("[pc_compat] AUDIO AcpHal.dll ScarlettAcpHal::SubmitCommand slot=2 "
+                             "phase=startup_payload this=%p payload=%p read=%s hr=0x%08lX\n",
+                             object, payload, payload ? "unreadable" : "null",
+                             static_cast<unsigned long>(hr));
+        }
+    }
+}
 } // namespace
 
 bool IsStandaloneShapeCommand(UINT32 opcode, UINT32 arg3) noexcept
@@ -255,217 +274,121 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::SubmitCommand(ScarlettAcpHal* obje
             }
             SetLastError(savedLastError);
             return hr;
-        } else if (isUsingBackend) {
-            auto& backend = AudioHostController::Instance().AcpShape();
-            bool fastSkipped = false;
-            const uint32_t backendCmdId = static_cast<uint32_t>(commandId);
-            switch (opcode) {
-            case 2u: {
-                UINT32 word = 0u;
-                const bool readable = SafeCopyBytes(&word, payload, sizeof(word));
-                hr = readable ? S_OK : E_INVALIDARG;
-                if (commandId == 0xf0f0f0f0ull && audioFrame == 0xffffffffu &&
-                    notification == 0u && pc_compat::audio_rt::AudioTraceEnabled()) {
-                    static std::atomic<unsigned> samples{0};
-                    constexpr unsigned sampleLimit = 8u;
-                    if (samples.load(std::memory_order_relaxed) < sampleLimit &&
-                        samples.fetch_add(1u, std::memory_order_relaxed) < sampleLimit) {
-                        if (readable) {
-                            pc_compat::Trace("[pc_compat] AUDIO AcpHal.dll ScarlettAcpHal::SubmitCommand slot=2 "
-                                             "phase=startup_payload this=%p payload=%p word=0x%08X hr=0x%08lX\n",
-                                             object, payload, word, static_cast<unsigned long>(hr));
-                        } else {
-                            pc_compat::Trace("[pc_compat] AUDIO AcpHal.dll ScarlettAcpHal::SubmitCommand slot=2 "
-                                             "phase=startup_payload this=%p payload=%p read=%s hr=0x%08lX\n",
-                                             object, payload, payload ? "unreadable" : "null",
-                                             static_cast<unsigned long>(hr));
-                        }
-                    }
+        }
+        bool fastSkipped = false;
+        const uint32_t backendCmdId = static_cast<uint32_t>(commandId);
+        auto* const backend = isUsingBackend ? &AudioHostController::Instance().AcpShape() : nullptr;
+
+        auto updateRegMask = [&](UINT32 bits, bool enable) noexcept -> bool {
+            std::lock_guard<std::mutex> lock(self->stateMutex);
+            if (!isUsingBackend && !self->connected) {
+                return false;
+            }
+            const UINT32 masked = bits & SCARLETT_ACP_MESSAGE_TYPE_MASK;
+            if (enable) self->registeredMessageMask |= masked;
+            else self->registeredMessageMask &= ~masked;
+            self->registeredMessageMaskAtomic.store(self->registeredMessageMask, std::memory_order_release);
+            return true;
+        };
+
+        switch (opcode) {
+        case 2u: {
+            UINT32 word = 0u;
+            const bool readable = SafeCopyBytes(&word, payload, sizeof(word));
+            hr = readable ? S_OK : E_INVALIDARG;
+            if (commandId == 0xf0f0f0f0ull && audioFrame == 0xffffffffu &&
+                notification == 0u && pc_compat::audio_rt::AudioTraceEnabled()) {
+                TraceStartupRegisterPayload(object, payload, word, readable, hr);
+            }
+            if (readable) {
+                if (!updateRegMask(word, true)) {
+                    SetLastError(savedLastError);
+                    return ACP_E_NOT_CONNECTED;
                 }
-                if (readable) {
-                    {
-                        std::lock_guard<std::mutex> lock(self->stateMutex);
-                        self->registeredMessageMask |= (word & SCARLETT_ACP_MESSAGE_TYPE_MASK);
-                        self->registeredMessageMaskAtomic.store(
-                            self->registeredMessageMask, std::memory_order_release);
-                    }
-                    hr = ShapeResult(backend.SubmitScarlettCommand(
+                if (backend) {
+                    hr = ShapeResult(backend->SubmitScarlettCommand(
                         opcode, backendCmdId, audioFrame, &word, notification));
                 }
+            }
+            break;
+        }
+        case 3u: {
+            UINT32 word = 0u;
+            if (!SafeCopyBytes(&word, payload, sizeof(word))) {
+                hr = E_INVALIDARG;
                 break;
             }
-            case 3u: {
-                UINT32 word = 0u;
-                if (!SafeCopyBytes(&word, payload, sizeof(word))) {
-                    hr = E_INVALIDARG;
-                    break;
-                }
-                {
-                    std::lock_guard<std::mutex> lock(self->stateMutex);
-                    self->registeredMessageMask &= ~(word & SCARLETT_ACP_MESSAGE_TYPE_MASK);
-                    self->registeredMessageMaskAtomic.store(
-                        self->registeredMessageMask, std::memory_order_release);
-                }
-                hr = ShapeResult(backend.SubmitScarlettCommand(
+            if (!updateRegMask(word, false)) {
+                SetLastError(savedLastError);
+                return ACP_E_NOT_CONNECTED;
+            }
+            if (backend) {
+                hr = ShapeResult(backend->SubmitScarlettCommand(
                     opcode, backendCmdId, audioFrame, nullptr, notification));
+            }
+            break;
+        }
+        case 5u:
+        case 7u: {
+            UINT32 voiceIdx = 0u;
+            if (!SafeCopyBytes(&voiceIdx, payload, sizeof(voiceIdx))) {
+                hr = E_INVALIDARG;
                 break;
             }
-            case 5u:
-            case 7u: {
-                UINT32 voiceIdx = 0u;
-                if (!SafeCopyBytes(&voiceIdx, payload, sizeof(voiceIdx))) {
-                    hr = E_INVALIDARG;
-                    break;
-                }
-                hr = ShapeResult(backend.SubmitScarlettCommand(
+            if (backend) {
+                hr = ShapeResult(backend->SubmitScarlettCommand(
                     opcode, backendCmdId, audioFrame, &voiceIdx, notification));
                 if (SUCCEEDED(hr)) {
                     fastSkipped = ShapeContextManager::Instance().HandleScarlettXmaCommand(opcode, voiceIdx, 0u);
                 }
+            }
+            break;
+        }
+        case 0x12u: {
+            SCARLETT_ACP_XMA_CONSUME_PAYLOAD consume{};
+            if (!SafeCopyBytes(&consume, payload, sizeof(consume))) {
+                hr = E_INVALIDARG;
                 break;
             }
-            case 0x12u: {
-                SCARLETT_ACP_XMA_CONSUME_PAYLOAD consume{};
-                if (!SafeCopyBytes(&consume, payload, sizeof(consume))) {
-                    hr = E_INVALIDARG;
-                    break;
-                }
-                hr = ShapeResult(backend.SubmitScarlettCommand(
+            if (backend) {
+                hr = ShapeResult(backend->SubmitScarlettCommand(
                     opcode, backendCmdId, audioFrame, &consume, notification));
                 if (SUCCEEDED(hr)) {
                     fastSkipped = ShapeContextManager::Instance().HandleScarlettXmaCommand(
                         opcode, consume.voiceIndex, consume.consumedBlocksDiv256 << 8u);
                 }
-                break;
             }
-            default: {
-                UINT32 word0 = 0u;
-                const bool readable = payload && SafeCopyBytes(&word0, payload, sizeof(word0));
-                PC_COMPAT_AUDIO_TRACE("AcpHal.dll", "ScarlettAcpHal::SubmitCommand slot=2 phase=other_opcode",
-                                      "this=%p opcode=%u commandId=0x%llX audioFrame=0x%X payload=%p readable=%d word0=0x%08X notification=0x%X",
-                                      object, opcode, static_cast<unsigned long long>(commandId),
-                                      audioFrame, payload, readable ? 1 : 0, word0, notification);
-                hr = ShapeResult(backend.SubmitScarlettCommand(
+            break;
+        }
+        default: {
+            UINT32 word0 = 0u;
+            const bool readable = payload && SafeCopyBytes(&word0, payload, sizeof(word0));
+            PC_COMPAT_AUDIO_TRACE("AcpHal.dll", "ScarlettAcpHal::SubmitCommand slot=2 phase=other_opcode",
+                                  "this=%p opcode=%u commandId=0x%llX audioFrame=0x%X payload=%p readable=%d word0=0x%08X notification=0x%X",
+                                  object, opcode, static_cast<unsigned long long>(commandId),
+                                  audioFrame, payload, readable ? 1 : 0, word0, notification);
+            if (backend) {
+                hr = ShapeResult(backend->SubmitScarlettCommand(
                     opcode, backendCmdId, audioFrame, nullptr, notification));
-                break;
             }
-            }
-            if (SUCCEEDED(hr)) {
-                SignalCompletionNotification(notification);
-                if (commandId != 0u &&
-                    (self->registeredMessageMaskAtomic.load(std::memory_order_acquire) &
-                     SCARLETT_ACP_MESSAGE_TYPE_COMMAND_COMPLETED) != 0u) {
-                    std::lock_guard<std::mutex> lock(self->stateMutex);
-                    if (self->connected) {
-                        PostCommandCompletedLocked(self, opcode, commandId, audioFrame, false);
-                    }
-                }
-            }
-            ScarlettSubmitPerfTracker().Record(pc_compat::audio_rt::QueryQpcTicks() - tStart, fastSkipped);
-            SetLastError(savedLastError);
-            return hr;
+            break;
         }
-
-        {
-            std::lock_guard<std::mutex> lock(self->stateMutex);
-            if (!self->connected) {
-                SetLastError(savedLastError);
-                return ACP_E_NOT_CONNECTED;
-            }
-            switch (opcode) {
-            case 2u: {
-                // ACP_COMMAND_TYPE_REGISTER_MESSAGE (typically 0xC0 = ERROR|DISCONNECTED).
-                UINT32 word = 0u;
-                const bool readable = SafeCopyBytes(&word, payload, sizeof(word));
-                hr = readable ? S_OK : E_INVALIDARG;
-                if (readable) {
-                    self->registeredMessageMask |= (word & SCARLETT_ACP_MESSAGE_TYPE_MASK);
-                    self->registeredMessageMaskAtomic.store(
-                        self->registeredMessageMask, std::memory_order_release);
-                }
-                if (commandId == 0xf0f0f0f0ull && audioFrame == 0xffffffffu &&
-                    notification == 0u && pc_compat::audio_rt::AudioTraceEnabled()) {
-                    static std::atomic<unsigned> samples{0};
-                    constexpr unsigned sampleLimit = 8u;
-                    if (samples.load(std::memory_order_relaxed) < sampleLimit &&
-                        samples.fetch_add(1u, std::memory_order_relaxed) < sampleLimit) {
-                        if (readable) {
-                            pc_compat::Trace("[pc_compat] AUDIO AcpHal.dll ScarlettAcpHal::SubmitCommand slot=2 "
-                                             "phase=startup_payload this=%p payload=%p word=0x%08X hr=0x%08lX\n",
-                                             object, payload, word, static_cast<unsigned long>(hr));
-                        } else {
-                            pc_compat::Trace("[pc_compat] AUDIO AcpHal.dll ScarlettAcpHal::SubmitCommand slot=2 "
-                                             "phase=startup_payload this=%p payload=%p read=%s hr=0x%08lX\n",
-                                             object, payload, payload ? "unreadable" : "null",
-                                             static_cast<unsigned long>(hr));
-                        }
-                    }
-                }
-                break;
-            }
-            case 3u: {
-                UINT32 word = 0u;
-                if (!SafeCopyBytes(&word, payload, sizeof(word))) {
-                    hr = E_INVALIDARG;
-                    break;
-                }
-                self->registeredMessageMask &= ~(word & SCARLETT_ACP_MESSAGE_TYPE_MASK);
-                self->registeredMessageMaskAtomic.store(
-                    self->registeredMessageMask, std::memory_order_release);
-                break;
-            }
-            case 5u: {
-                // Enable/activate voice (commandId=0xF6F6F6F6, payload=&voiceIdx).
-                UINT32 voiceIdx = 0u;
-                if (!SafeCopyBytes(&voiceIdx, payload, sizeof(voiceIdx))) {
-                    hr = E_INVALIDARG;
-                    break;
-                }
-                break;
-            }
-            case 7u: {
-                // Stop/reset voice (commandId=voiceIdx+1, payload=&voiceIdx).
-                UINT32 voiceIdx = 0u;
-                if (!SafeCopyBytes(&voiceIdx, payload, sizeof(voiceIdx))) {
-                    hr = E_INVALIDARG;
-                    break;
-                }
-                break;
-            }
-            case 0x12u: {
-                // XMA output consume (commandId=0xF1F1F1F1, payload=&{voiceIdx, bytes>>8}).
-                SCARLETT_ACP_XMA_CONSUME_PAYLOAD consume{};
-                if (!SafeCopyBytes(&consume, payload, sizeof(consume))) {
-                    hr = E_INVALIDARG;
-                    break;
-                }
-                break;
-            }
-            default: {
-                UINT32 word0 = 0u;
-                const bool readable = payload && SafeCopyBytes(&word0, payload, sizeof(word0));
-                PC_COMPAT_AUDIO_TRACE("AcpHal.dll", "ScarlettAcpHal::SubmitCommand slot=2 phase=other_opcode",
-                                      "this=%p opcode=%u commandId=0x%llX audioFrame=0x%X payload=%p readable=%d word0=0x%08X notification=0x%X",
-                                      object, opcode, static_cast<unsigned long long>(commandId),
-                                      audioFrame, payload, readable ? 1 : 0, word0, notification);
-                hr = S_OK;
-                break;
-            }
-            }
-
-            if (SUCCEEDED(hr)) {
-                PostCommandCompletedLocked(self, opcode, commandId, audioFrame, false);
-            }
         }
-
         if (SUCCEEDED(hr)) {
             SignalCompletionNotification(notification);
+            if (commandId != 0u &&
+                (self->registeredMessageMaskAtomic.load(std::memory_order_acquire) &
+                 SCARLETT_ACP_MESSAGE_TYPE_COMMAND_COMPLETED) != 0u) {
+                std::lock_guard<std::mutex> lock(self->stateMutex);
+                if (self->connected) {
+                    PostCommandCompletedLocked(self, opcode, commandId, audioFrame, false);
+                }
+            }
         }
+        ScarlettSubmitPerfTracker().Record(pc_compat::audio_rt::QueryQpcTicks() - tStart, fastSkipped);
+        SetLastError(savedLastError);
+        return hr;
     }
-
-    ScarlettSubmitPerfTracker().Record(pc_compat::audio_rt::QueryQpcTicks() - tStart, false);
-    SetLastError(savedLastError);
-    return hr;
 }
 
 bool STDMETHODCALLTYPE ScarlettAcpHalImpl::PopMessage(ScarlettAcpHal* object,

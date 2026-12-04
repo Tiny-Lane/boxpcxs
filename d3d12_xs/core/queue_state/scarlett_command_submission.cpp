@@ -388,45 +388,50 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
     // but D3D12 requires that execution to finish before resubmission.
     // Release mutex_ while blocking on GPU so other threads on this queue
     // (PresentX, Signal, Wait, independent Execute) do not stall behind us.
-    for (;;) {
-        UINT64 reuseFence = 0;
-        for (UINT i = 0; i < count; ++i) {
-            const auto previous = inFlightLists_.find(lists[i]);
-            if (previous != inFlightLists_.end()) {
-                reuseFence = (std::max)(reuseFence, previous->second);
+    if (!inFlightLists_.empty()) {
+        for (;;) {
+            UINT64 reuseFence = 0;
+            for (UINT i = 0; i < count; ++i) {
+                const auto previous = inFlightLists_.find(lists[i]);
+                if (previous != inFlightLists_.end()) {
+                    reuseFence = (std::max)(reuseFence, previous->second);
+                }
             }
-        }
-        if (reuseFence == 0) {
-            break;
-        }
-        // A failed Signal does not undo the ExecuteCommandLists call.
-        // A new successful marker covers that earlier execution too.
-        if (reuseFence > lastSignaledValue_) {
-            hr = SignalMarker();
+            if (reuseFence == 0) {
+                break;
+            }
+            // A failed Signal does not undo the ExecuteCommandLists call.
+            // A new successful marker covers that earlier execution too.
+            if (reuseFence > lastSignaledValue_) {
+                hr = SignalMarker();
+                if (FAILED(hr)) {
+                    return hr;
+                }
+                reuseFence = lastSignaledValue_;
+            }
+            Microsoft::WRL::ComPtr<ID3D12Fence> waitFence = fence_;
+            lock.unlock();
+            UINT64 waitTicks = 0;
+            hr = WaitForGpuMarker(waitFence.Get(), reuseFence, timings ? &waitTicks : nullptr);
+            if (timings) timings->reuseFenceWaitTicks += waitTicks;
             if (FAILED(hr)) {
                 return hr;
             }
-            reuseFence = lastSignaledValue_;
-        }
-        Microsoft::WRL::ComPtr<ID3D12Fence> waitFence = fence_;
-        lock.unlock();
-        UINT64 waitTicks = 0;
-        hr = WaitForGpuMarker(waitFence.Get(), reuseFence, timings ? &waitTicks : nullptr);
-        if (timings) timings->reuseFenceWaitTicks += waitTicks;
-        if (FAILED(hr)) {
-            return hr;
-        }
-        lock.lock();
-        hr = ActiveStatus();
-        if (FAILED(hr)) {
-            return hr;
-        }
-        hr = CollectLocked(inlineFallback, /*checkDeviceRemoved=*/false, timings);
-        if (FAILED(hr)) {
-            return hr;
-        }
-        if (lastAttemptedValue_ == kMaxFenceValue) {
-            return E_BOUNDS;
+            lock.lock();
+            hr = ActiveStatus();
+            if (FAILED(hr)) {
+                return hr;
+            }
+            hr = CollectLocked(inlineFallback, /*checkDeviceRemoved=*/false, timings);
+            if (FAILED(hr)) {
+                return hr;
+            }
+            if (lastAttemptedValue_ == kMaxFenceValue) {
+                return E_BOUNDS;
+            }
+            if (inFlightLists_.empty()) {
+                break;
+            }
         }
     }
 
@@ -438,9 +443,16 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
     batch.publication = std::move(completion.publication);
     const std::size_t addedKeepAlive = batch.KeepAliveCount();
     const std::size_t addedDeferredWrites = batch.deferredWrites.size();
+    constexpr UINT kInlineInFlightCache = 16u;
+    std::array<UINT64*, kInlineInFlightCache> inFlightSlots{};
+    const bool useInlineSlots = (count <= kInlineInFlightCache);
     try {
         for (UINT i = 0; i < count; ++i) {
-            inFlightLists_.try_emplace(lists[i], 0);
+            auto [it, inserted] = inFlightLists_.try_emplace(lists[i], 0);
+            (void)inserted;
+            if (useInlineSlots) {
+                inFlightSlots[i] = &it->second;
+            }
         }
         Pending().push_back(std::move(batch));
     } catch (const std::bad_alloc&) {
@@ -456,8 +468,15 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
     }
     pendingKeepAliveObjects_ += addedKeepAlive;
     AddPendingDeferredWrites(addedDeferredWrites);
-    for (UINT i = 0; i < count; ++i) {
-        inFlightLists_.find(lists[i])->second = lastAttemptedValue_ + 1;
+    const UINT64 nextFenceValue = lastAttemptedValue_ + 1;
+    if (useInlineSlots) {
+        for (UINT i = 0; i < count; ++i) {
+            *inFlightSlots[i] = nextFenceValue;
+        }
+    } else {
+        for (UINT i = 0; i < count; ++i) {
+            inFlightLists_.find(lists[i])->second = nextFenceValue;
+        }
     }
 
     sync_diag::Note(sync_diag::NativeSubmit, sync_diag::Ptr(queue_.Get()),
@@ -572,10 +591,12 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
             }
         }
     }
-    static std::atomic<uint64_t> s_execTraceCount{0};
-    if (ShouldSampleHotTrace(s_execTraceCount)) {
-        Trace("[pc_compat] Scarlett native ExecuteCommandLists queue=%p count=%u first=%p",
-              queue_.Get(), count, lists[0]);
+    if (TraceEnabled()) {
+        static std::atomic<uint64_t> s_execTraceCount{0};
+        if (ShouldSampleHotTrace(s_execTraceCount)) {
+            Trace("[pc_compat] Scarlett native ExecuteCommandLists queue=%p count=%u first=%p",
+                  queue_.Get(), count, lists[0]);
+        }
     }
     TraceMarker(marker, hr);
     return hr;
@@ -1402,13 +1423,10 @@ void ScarlettCommandSubmission::PublishBatchDeferredWritesLocked(ScarlettCommand
     }
     const DeferredCompletionPublishFn publishFn =
         batch.publishWrite ? batch.publishWrite : &DefaultPublishDeferredWrite64;
-    UINT64 published = 0ull;
-    UINT64 failed = 0ull;
+    bool anyFailed = false;
     for (const auto& item : batch.deferredWrites) {
-        if (publishFn(item.address, item.value)) {
-            ++published;
-        } else {
-            ++failed;
+        if (!publishFn(item.address, item.value)) {
+            anyFailed = true;
         }
     }
     MemoryBarrier();
@@ -1416,12 +1434,7 @@ void ScarlettCommandSubmission::PublishBatchDeferredWritesLocked(ScarlettCommand
     if (owner) {
         owner->SubPendingDeferredWrites(writeCount);
     }
-    auto& profile = GetScarlettSubmissionWaitProfile();
-    if (published != 0ull) {
-        profile.asyncWritesPublished.fetch_add(published, std::memory_order_relaxed);
-    }
-    if (failed != 0ull) {
-        profile.asyncWritesFailed.fetch_add(failed, std::memory_order_relaxed);
+    if (anyFailed) {
         batch.completionStatus = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
     }
 }
@@ -1691,6 +1704,18 @@ void ScarlettCommandSubmission::EnqueueRetiredInOrderLocked(std::vector<Batch>&&
 UINT64 ScarlettCommandSubmission::ComputeDesiredWatchFenceLocked() const noexcept
 {
     if (!pending_ || pending_->empty()) {
+        return 0ull;
+    }
+    if (pending_->size() == 1u) {
+        const auto& batch = (*pending_)[0];
+        if (batch.value == 0ull) {
+            return 0ull;
+        }
+        if (batch.HasCompletionWork() ||
+            pendingKeepAliveObjects_ >= kProactiveRetireKeepAliveThreshold ||
+            1u >= kProactiveRetireBatchThreshold) {
+            return batch.value;
+        }
         return 0ull;
     }
     for (const auto& batch : *pending_) {

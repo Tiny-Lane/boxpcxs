@@ -162,11 +162,13 @@ private:
 
     struct SharedDevicePsoEntry;
 
-    static constexpr UINT64 kUploadChunkBytes = 16ull * 1024ull * 1024ull;
-    static constexpr UINT64 kMaxPooledUploadBytes = 16ull * 1024ull * 1024ull;
+    static constexpr UINT64 kInitialUploadChunkBytes = 1ull * 1024ull * 1024ull;
+    static constexpr UINT64 kMaxUploadChunkBytes = 16ull * 1024ull * 1024ull;
+    static constexpr UINT64 kMaxPooledUploadBytes = kMaxUploadChunkBytes;
     static constexpr size_t kMaxRetiredUploadChunks = 4u;
-    static constexpr UINT64 kUavChunkBytes = 16ull * 1024ull * 1024ull;
-    static constexpr UINT64 kMaxPooledUavSliceBytes = 16ull * 1024ull * 1024ull;
+    static constexpr UINT64 kInitialUavChunkBytes = 1ull * 1024ull * 1024ull;
+    static constexpr UINT64 kMaxUavChunkBytes = 16ull * 1024ull * 1024ull;
+    static constexpr UINT64 kMaxPooledUavSliceBytes = kMaxUavChunkBytes;
     static constexpr size_t kMaxRetiredUavChunks = 4u;
     static constexpr size_t kMaxPooledUavBuffers = 8u;
     static constexpr UINT64 kMaxPooledUavTotalBytes = 64ull * 1024ull * 1024ull;
@@ -195,6 +197,7 @@ private:
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
         UINT64 offset = 0ull;
         D3D12_GPU_VIRTUAL_ADDRESS gpuBase = 0ull;
+        UINT64 capacityBytes = 0ull;
     };
 
     struct PooledUavEntry {
@@ -222,11 +225,13 @@ private:
     std::mutex uploadPoolMutex_;
     std::shared_ptr<MappedUploadChunk> uploadChunk_;
     UINT64 uploadChunkUsed_ = 0ull;
+    UINT64 nextUploadChunkBytes_ = kInitialUploadChunkBytes;
     std::vector<std::shared_ptr<MappedUploadChunk>> retiredUploadChunks_;
 
     std::mutex uavPoolMutex_;
     UavSlice uavChunk_{};
     UINT64 uavChunkUsed_ = 0ull;
+    UINT64 nextUavChunkBytes_ = kInitialUavChunkBytes;
     std::vector<UavSlice> retiredUavChunks_;
     std::vector<PooledUavEntry> uavPool_;
     UINT64 uavPoolTotalBytes_ = 0ull;

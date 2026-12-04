@@ -1,5 +1,6 @@
 #pragma once
 
+#include "iat_patch.h"
 #include "pc_compat_config.h"
 #include "runtime_context.h"
 #include "../debug_trace.h"
@@ -28,14 +29,7 @@ RegOpenKeyExWFn g_origRegOpenKeyExW = nullptr;
 RegQueryValueExWFn g_origRegQueryValueExW = nullptr;
 RegCloseKeyFn g_origRegCloseKey = nullptr;
 GlobalMemoryStatusExFn g_origGlobalMemoryStatusEx = nullptr;
-struct IatSlotRecord {
-    void** slot;
-    void* original;
-    void* replacement;
-};
-constexpr std::size_t kMaxHookedSlots = 64;
-IatSlotRecord g_hookedSlots[kMaxHookedSlots]{};
-std::size_t g_hookedSlotCount = 0;
+iat_patch::PatchTable<64> g_hookedSlots{};
 
 bool EnvironmentFlagEnabled(const wchar_t* name) noexcept
 {
@@ -163,29 +157,6 @@ BOOL WINAPI HookedGlobalMemoryStatusEx(LPMEMORYSTATUSEX lpBuffer)
     return TRUE;
 }
 
-bool PatchIatSlot(void** slot, void* replacement, void** outOriginal) noexcept
-{
-    if (!slot || !replacement || g_hookedSlotCount >= kMaxHookedSlots) {
-        return false;
-    }
-    void* current = *slot;
-    if (!current || current == replacement) {
-        return false;
-    }
-    DWORD oldProtect = 0;
-    if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProtect) == 0) {
-        return false;
-    }
-    if (outOriginal && *outOriginal == nullptr) {
-        *outOriginal = current;
-    }
-    *slot = replacement;
-    DWORD ignored = 0;
-    (void)VirtualProtect(slot, sizeof(void*), oldProtect, &ignored);
-    g_hookedSlots[g_hookedSlotCount++] = IatSlotRecord{slot, current, replacement};
-    return true;
-}
-
 bool IsRegistryImportDll(const char* dllName) noexcept
 {
     return detail::EqualsIgnoreCaseAscii(dllName, "ADVAPI32.dll") ||
@@ -204,93 +175,51 @@ bool IsSysInfoImportDll(const char* dllName) noexcept
 // Only the already-mapped main image is touched during DLL_PROCESS_ATTACH.
 inline void Install() noexcept
 {
-    if (g_hookedSlotCount != 0 || EnvironmentFlagEnabled(L"PC_COMPAT_XGR_NO_SYSTEM_HOOKS")) {
+    if (!g_hookedSlots.Empty() || EnvironmentFlagEnabled(L"PC_COMPAT_XGR_NO_SYSTEM_HOOKS")) {
         return;
     }
     const HMODULE mod = runtime_context::TitleModule();
     if (!mod) {
         return;
     }
-    auto* base = reinterpret_cast<std::uint8_t*>(mod);
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
-        return;
-    }
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE ||
-        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-        return;
-    }
-    const IMAGE_DATA_DIRECTORY& impDir =
-        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (impDir.VirtualAddress == 0 || impDir.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
-        return;
-    }
-
-    const auto* desc =
-        reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + impDir.VirtualAddress);
-    for (; desc->Name != 0; ++desc) {
-        const char* dllName = reinterpret_cast<const char*>(base + desc->Name);
-        if (desc->OriginalFirstThunk == 0 || desc->FirstThunk == 0) {
-            continue;
-        }
-        const auto* ilt =
-            reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + desc->OriginalFirstThunk);
-        auto* iat = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + desc->FirstThunk);
-        for (; ilt->u1.AddressOfData != 0; ++ilt, ++iat) {
-            if (IMAGE_SNAP_BY_ORDINAL64(ilt->u1.Ordinal)) {
-                continue;
-            }
-            const auto* importByName =
-                reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + ilt->u1.AddressOfData);
-            const char* fnName = reinterpret_cast<const char*>(importByName->Name);
-            void** slot = reinterpret_cast<void**>(&iat->u1.Function);
+    iat_patch::WalkModuleImports(
+        mod,
+        [](const char* dllName) noexcept {
+            return IsRegistryImportDll(dllName) || IsSysInfoImportDll(dllName);
+        },
+        [](const char* dllName, const char* fnName, void** slot) noexcept {
             if (IsRegistryImportDll(dllName)) {
                 if (std::strcmp(fnName, "RegOpenKeyW") == 0) {
-                    (void)PatchIatSlot(slot, reinterpret_cast<void*>(&HookedRegOpenKeyW),
-                                       reinterpret_cast<void**>(&g_origRegOpenKeyW));
+                    (void)g_hookedSlots.PatchSlot(slot, reinterpret_cast<void*>(&HookedRegOpenKeyW),
+                                                  reinterpret_cast<void**>(&g_origRegOpenKeyW));
                 } else if (std::strcmp(fnName, "RegOpenKeyExW") == 0) {
-                    (void)PatchIatSlot(slot, reinterpret_cast<void*>(&HookedRegOpenKeyExW),
-                                       reinterpret_cast<void**>(&g_origRegOpenKeyExW));
+                    (void)g_hookedSlots.PatchSlot(slot, reinterpret_cast<void*>(&HookedRegOpenKeyExW),
+                                                  reinterpret_cast<void**>(&g_origRegOpenKeyExW));
                 } else if (std::strcmp(fnName, "RegQueryValueExW") == 0) {
-                    (void)PatchIatSlot(slot, reinterpret_cast<void*>(&HookedRegQueryValueExW),
-                                       reinterpret_cast<void**>(&g_origRegQueryValueExW));
+                    (void)g_hookedSlots.PatchSlot(slot, reinterpret_cast<void*>(&HookedRegQueryValueExW),
+                                                  reinterpret_cast<void**>(&g_origRegQueryValueExW));
                 } else if (std::strcmp(fnName, "RegCloseKey") == 0) {
-                    (void)PatchIatSlot(slot, reinterpret_cast<void*>(&HookedRegCloseKey),
-                                       reinterpret_cast<void**>(&g_origRegCloseKey));
+                    (void)g_hookedSlots.PatchSlot(slot, reinterpret_cast<void*>(&HookedRegCloseKey),
+                                                  reinterpret_cast<void**>(&g_origRegCloseKey));
                 }
             }
             if (IsSysInfoImportDll(dllName)) {
                 if (std::strcmp(fnName, "GlobalMemoryStatusEx") == 0) {
-                    (void)PatchIatSlot(slot, reinterpret_cast<void*>(&HookedGlobalMemoryStatusEx),
-                                       reinterpret_cast<void**>(&g_origGlobalMemoryStatusEx));
+                    (void)g_hookedSlots.PatchSlot(slot, reinterpret_cast<void*>(&HookedGlobalMemoryStatusEx),
+                                                  reinterpret_cast<void**>(&g_origGlobalMemoryStatusEx));
                 }
             }
-        }
-    }
+        });
 }
 
 inline bool Installed() noexcept
 {
-    return g_hookedSlotCount != 0;
+    return !g_hookedSlots.Empty();
 }
 
 inline void Remove() noexcept
 {
-    while (g_hookedSlotCount > 0) {
-        const IatSlotRecord& rec = g_hookedSlots[--g_hookedSlotCount];
-        if (!rec.slot || !rec.original) {
-            continue;
-        }
-        DWORD oldProtect = 0;
-        if (VirtualProtect(rec.slot, sizeof(void*), PAGE_READWRITE, &oldProtect) != 0) {
-            if (*rec.slot == rec.replacement) {
-                *rec.slot = rec.original;
-            }
-            DWORD ignored = 0;
-            (void)VirtualProtect(rec.slot, sizeof(void*), oldProtect, &ignored);
-        }
-    }
+    g_hookedSlots.RestoreAll();
     g_origRegOpenKeyW = nullptr;
     g_origRegOpenKeyExW = nullptr;
     g_origRegQueryValueExW = nullptr;

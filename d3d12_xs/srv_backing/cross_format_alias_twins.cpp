@@ -14,21 +14,8 @@
 namespace pc_compat::srv_backing {
 namespace {
 
-struct SrwExclusiveGuard {
-    SRWLOCK& lock;
-    explicit SrwExclusiveGuard(SRWLOCK& l) noexcept : lock(l) { AcquireSRWLockExclusive(&lock); }
-    ~SrwExclusiveGuard() noexcept { ReleaseSRWLockExclusive(&lock); }
-    SrwExclusiveGuard(const SrwExclusiveGuard&) = delete;
-    SrwExclusiveGuard& operator=(const SrwExclusiveGuard&) = delete;
-};
-
-struct SrwSharedGuard {
-    SRWLOCK& lock;
-    explicit SrwSharedGuard(SRWLOCK& l) noexcept : lock(l) { AcquireSRWLockShared(&lock); }
-    ~SrwSharedGuard() noexcept { ReleaseSRWLockShared(&lock); }
-    SrwSharedGuard(const SrwSharedGuard&) = delete;
-    SrwSharedGuard& operator=(const SrwSharedGuard&) = delete;
-};
+using pc_compat::SrwExclusiveGuard;
+using pc_compat::SrwSharedGuard;
 
 D3D12_RESOURCE_BARRIER AllSubresourcesTransition(
     ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) noexcept
@@ -317,10 +304,8 @@ bool CrossFormatAliasTwinRegistry::IsTrackedTwin(const ID3D12Resource* res) cons
     if (!MayBeTrackedTwin(res)) {
         return false;
     }
-    AcquireSRWLockShared(&lock_);
-    const bool found = (twinToEntry_.find(res) != twinToEntry_.end());
-    ReleaseSRWLockShared(&lock_);
-    return found;
+    SrwSharedGuard guard(lock_);
+    return twinToEntry_.find(res) != twinToEntry_.end();
 }
 
 bool CrossFormatAliasTwinRegistry::IsTrackedSource(const ID3D12Resource* res) const noexcept
@@ -328,11 +313,9 @@ bool CrossFormatAliasTwinRegistry::IsTrackedSource(const ID3D12Resource* res) co
     if (!MayBeTrackedSource(res)) {
         return false;
     }
-    AcquireSRWLockShared(&lock_);
+    SrwSharedGuard guard(lock_);
     const auto it = sourceToTwins_.find(res);
-    const bool found = (it != sourceToTwins_.end() && !it->second.live.empty());
-    ReleaseSRWLockShared(&lock_);
-    return found;
+    return it != sourceToTwins_.end() && !it->second.live.empty();
 }
 
 CrossFormatAliasTwinStats CrossFormatAliasTwinRegistry::GetStats() const noexcept
@@ -342,12 +325,11 @@ CrossFormatAliasTwinStats CrossFormatAliasTwinRegistry::GetStats() const noexcep
     s.copied = aliasTwinCopied_.load(std::memory_order_relaxed);
     s.skippedClean = aliasTwinSkippedClean_.load(std::memory_order_relaxed);
     s.skippedUnsupported = aliasTwinSkippedUnsupported_.load(std::memory_order_relaxed);
-    AcquireSRWLockShared(&lock_);
+    SrwSharedGuard guard(lock_);
     s.pairSampleCount = pairSampleCount_;
     for (UINT32 i = 0u; i < pairSampleCount_ && i < s.pairSamples.size(); ++i) {
         s.pairSamples[i] = pairSamples_[i];
     }
-    ReleaseSRWLockShared(&lock_);
     return s;
 }
 
@@ -783,6 +765,38 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
             continue;
         }
 
+        const auto makeSubLoc = [](ID3D12Resource* res, UINT sub) noexcept {
+            D3D12_TEXTURE_COPY_LOCATION loc{};
+            loc.pResource = res;
+            loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            loc.SubresourceIndex = sub;
+            return loc;
+        };
+        const auto makeFpLoc = [](ID3D12Resource* res, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp) noexcept {
+            D3D12_TEXTURE_COPY_LOCATION loc{};
+            loc.pResource = res;
+            loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            loc.PlacedFootprint = fp;
+            return loc;
+        };
+        const auto emitSourceUavFlushAndBegin = [&](ID3D12Resource* copyDst) noexcept -> bool {
+            if ((entry->srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
+                sourceState == D3D12_RESOURCE_STATE_COMMON) {
+                D3D12_RESOURCE_BARRIER uavFlush{};
+                uavFlush.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                uavFlush.UAV.pResource = source;
+                desktopList->ResourceBarrier(1u, &uavFlush);
+            }
+            const bool transitionSource = (sourceState & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0;
+            D3D12_RESOURCE_BARRIER begin[2]{
+                AllSubresourcesTransition(copyDst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
+            if (transitionSource) {
+                begin[1] = AllSubresourcesTransition(source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            }
+            desktopList->ResourceBarrier(transitionSource ? 2u : 1u, begin);
+            return transitionSource;
+        };
+        const UINT subresourceCount = static_cast<UINT>(entry->sourceFootprints.size());
         if (entry->useDirectTextureCopy) {
             // Fallback when Relaxed Format Casting is unavailable: D3D12 permits direct
             // single-pass texture-to-texture CopyTextureRegion for typed 32-bit packed HDR
@@ -796,34 +810,12 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
                 retainExtraFn(retainExtraCtx, source);
                 retainExtraFn(retainExtraCtx, twin);
             }
-            if ((entry->srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
-                sourceState == D3D12_RESOURCE_STATE_COMMON) {
-                D3D12_RESOURCE_BARRIER uavFlush{};
-                uavFlush.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                uavFlush.UAV.pResource = source;
-                desktopList->ResourceBarrier(1u, &uavFlush);
-            }
-            const bool transitionSource = (sourceState & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0;
-            D3D12_RESOURCE_BARRIER begin[2]{
-                AllSubresourcesTransition(twin, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
-            if (transitionSource) {
-                begin[1] = AllSubresourcesTransition(source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            }
-            desktopList->ResourceBarrier(transitionSource ? 2u : 1u, begin);
-
-            const UINT subresourceCount = static_cast<UINT>(entry->sourceFootprints.size());
+            const bool transitionSource = emitSourceUavFlushAndBegin(twin);
             for (UINT sub = 0u; sub < subresourceCount; ++sub) {
-                D3D12_TEXTURE_COPY_LOCATION src{};
-                src.pResource = source;
-                src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                src.SubresourceIndex = sub;
-                D3D12_TEXTURE_COPY_LOCATION dst{};
-                dst.pResource = twin;
-                dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                dst.SubresourceIndex = sub;
+                const auto src = makeSubLoc(source, sub);
+                const auto dst = makeSubLoc(twin, sub);
                 desktopList->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
             }
-
             D3D12_RESOURCE_BARRIER end[2]{
                 AllSubresourcesTransition(twin, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)};
             if (transitionSource) {
@@ -844,14 +836,10 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
                     const D3D12_HEAP_PROPERTIES defaultHeap{
                         D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
                         D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-                    D3D12_RESOURCE_DESC desc{};
-                    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-                    desc.Width = entry->totalStagingBytes;
-                    desc.Height = 1u;
-                    desc.DepthOrArraySize = 1u;
-                    desc.MipLevels = 1u;
-                    desc.SampleDesc = {1u, 0u};
-                    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                    const D3D12_RESOURCE_DESC desc{
+                        D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, entry->totalStagingBytes, 1u, 1u, 1u,
+                        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        D3D12_RESOURCE_FLAG_NONE};
                     if (SUCCEEDED(device->CreateCommittedResource(
                             &defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
                             D3D12_RESOURCE_STATE_COMMON, nullptr,
@@ -881,31 +869,10 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
                 retainExtraFn(retainExtraCtx, staging);
             }
 
-            if ((entry->srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
-                sourceState == D3D12_RESOURCE_STATE_COMMON) {
-                D3D12_RESOURCE_BARRIER uavFlush{};
-                uavFlush.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                uavFlush.UAV.pResource = source;
-                desktopList->ResourceBarrier(1u, &uavFlush);
-            }
-            const bool transitionSource = (sourceState & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0;
-            D3D12_RESOURCE_BARRIER begin[2]{
-                AllSubresourcesTransition(staging, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
-            if (transitionSource) {
-                begin[1] = AllSubresourcesTransition(source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            }
-            desktopList->ResourceBarrier(transitionSource ? 2u : 1u, begin);
-
-            const UINT subresourceCount = static_cast<UINT>(entry->sourceFootprints.size());
+            const bool transitionSource = emitSourceUavFlushAndBegin(staging);
             for (UINT sub = 0u; sub < subresourceCount; ++sub) {
-                D3D12_TEXTURE_COPY_LOCATION src{};
-                src.pResource = source;
-                src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                src.SubresourceIndex = sub;
-                D3D12_TEXTURE_COPY_LOCATION dst{};
-                dst.pResource = staging;
-                dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-                dst.PlacedFootprint = entry->sourceFootprints[sub];
+                const auto src = makeSubLoc(source, sub);
+                const auto dst = makeFpLoc(staging, entry->sourceFootprints[sub]);
                 desktopList->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
             }
 
@@ -918,14 +885,8 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
             desktopList->ResourceBarrier(transitionSource ? 3u : 2u, between);
 
             for (UINT sub = 0u; sub < subresourceCount; ++sub) {
-                D3D12_TEXTURE_COPY_LOCATION src{};
-                src.pResource = staging;
-                src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-                src.PlacedFootprint = entry->twinFootprints[sub];
-                D3D12_TEXTURE_COPY_LOCATION dst{};
-                dst.pResource = twin;
-                dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                dst.SubresourceIndex = sub;
+                const auto src = makeFpLoc(staging, entry->twinFootprints[sub]);
+                const auto dst = makeSubLoc(twin, sub);
                 desktopList->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
             }
 

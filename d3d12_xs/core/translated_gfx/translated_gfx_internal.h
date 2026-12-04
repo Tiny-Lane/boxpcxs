@@ -379,4 +379,16 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
     const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan,
     const TranslatedResolvers& resolvers) noexcept;
 
+// ---------------------------------------------------------------------------
+// Functions provided by translated_gfx_indirect.cpp
+// ---------------------------------------------------------------------------
+
+bool ResolveTranslatedComputeIndirectCommandSignature(
+    ID3D12Device* device,
+    ID3D12RootSignature* translatedRoot,
+    const pc_compat::translated_shader_cache::TranslatedStagePlan& csPlan,
+    const CommandSignatureMeta& sigMeta,
+    ComPtr<ID3D12CommandSignature>& outCmdSig) noexcept;
+void ReleaseTranslatedIndirectCachesForDevice(ID3D12Device* device) noexcept;
+
 } // namespace pc_compat::d3d12_internal::translated_gfx_detail

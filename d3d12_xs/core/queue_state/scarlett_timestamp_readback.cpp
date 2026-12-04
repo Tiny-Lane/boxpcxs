@@ -33,13 +33,10 @@ void ScarlettGpuTimestampProfile::RecordFrameDelta(UINT64 freqHz, UINT64 frameTi
         return;
     }
     gpuFrequencyHz.store(freqHz, std::memory_order_relaxed);
-    frameSamplesAll.fetch_add(1ull, std::memory_order_relaxed);
-    frameTicksSumAll.fetch_add(frameTicks, std::memory_order_relaxed);
     if (is3d) {
         frameSamples3d.fetch_add(1ull, std::memory_order_relaxed);
         frameTicksSum3d.fetch_add(frameTicks, std::memory_order_relaxed);
         AtomicUpdateMax(frameTicksMax3d, frameTicks);
-        frameLastTicks3d.store(frameTicks, std::memory_order_relaxed);
         presentCopyTicksSum3d.fetch_add(presentCopyTicks, std::memory_order_relaxed);
         AtomicUpdateMax(presentCopyTicksMax3d, presentCopyTicks);
     }
@@ -51,8 +48,6 @@ void ScarlettGpuTimestampProfile::RecordSubmitActiveGpuTicks(UINT64 freqHz, UINT
     if (freqHz > 0ull) {
         gpuFrequencyHz.store(freqHz, std::memory_order_relaxed);
     }
-    activeGpuSubmitCountAll.fetch_add(1ull, std::memory_order_relaxed);
-    activeGpuTicksSumAll.fetch_add(activeTicks, std::memory_order_relaxed);
     if (is3d) {
         activeGpuSubmitCount3d.fetch_add(1ull, std::memory_order_relaxed);
         activeGpuTicksSum3d.fetch_add(activeTicks, std::memory_order_relaxed);

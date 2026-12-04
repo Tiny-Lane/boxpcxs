@@ -77,6 +77,9 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> hashHotSubArmFailPages{0ull};
     std::atomic<UINT64> hashHotSubStreamPages{0ull};
     std::atomic<UINT64> hashFullNonStreamPages{0ull};
+    std::atomic<UINT64> hashFullNonStreamNoRoPages{0ull};
+    std::atomic<UINT64> hashFullNonStreamArmFailPages{0ull};
+    std::atomic<UINT64> hashFullNonStreamCooldownPages{0ull};
     std::atomic<UINT64> hashFullStreamPages{0ull};
     std::atomic<UINT64> hashPartialGpuPages{0ull};
     std::atomic<UINT64> hashBackedOffRoPages{0ull};
@@ -300,6 +303,14 @@ struct PageCommitRecord {
     uint8_t clearSubPageHashes = 0u;
     UINT64 observedRoFaultEpoch = 0ull;
     UINT64 remapEpoch = 0ull;
+    UINT64 roGuardPeerPage = 0ull;
+    UINT64 roGuardPhysicalId = 0ull;
+    UINT64 roGuardSectionMapEpoch = 0ull;
+    UINT64 roGuardGlobalMapGen = 0ull;
+    UINT64 roGuardAliasSetHash = 0ull;
+    uint16_t wwPendingSubMask = 0u;
+    uint8_t hasWwPendingSubMask = 0u;
+    uint8_t roGuardAliasCount = 0u;
 };
 
 struct PageState {
@@ -321,7 +332,9 @@ struct PageState {
     uint8_t streamKind = 0u;
     uint8_t roArmFailCount = 0u;
     uint8_t flags = 0u;
-    uint8_t reserved[5]{};
+    uint8_t reserved0 = 0u;
+    uint16_t wwPendingSubMask = 0u; // Dirty 4 KiB sub-pages not yet synced on 64 KiB pages
+    uint8_t reserved[2]{};
 
     [[nodiscard]] bool RoGuardTracked() const noexcept { return (flags & kFlagRoGuardTracked) != 0u; }
     void SetRoGuardTracked(bool v) noexcept
@@ -352,18 +365,51 @@ static_assert(sizeof(PageState) == 64u);
 
 struct BufferState {
     // Per-64 KiB block RO-guard metadata for fast lock-free CleanSpan revalidation
-    // across unrelated global roGuard.FaultCount() increments.
+    // across unrelated global roGuard.FaultCount() and xmem mapping generation bumps.
     struct RoBlockState {
         UINT64 primaryPage = 0ull;
+        UINT64 peerPage = 0ull;
+        UINT64 aliasSetHash = 0ull;
+        UINT64 physicalId = 0ull;
+        UINT64 sectionMapEpoch = 0ull;
+        mutable std::atomic<UINT64> observedGlobalMapGen{0ull};
         UINT64 roEpoch = 0ull;
         UINT32 pfnSlot = pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
         uint8_t armed = 0u; // 0=not armed, 1=clean single-epoch armed, 2=mixed/fallback
-        uint8_t pad[3]{};
+        uint8_t aliasCount = 0u;
+        uint8_t pad[2]{};
+
+        RoBlockState() noexcept = default;
+        RoBlockState(const RoBlockState& o) noexcept
+            : primaryPage(o.primaryPage)
+            , peerPage(o.peerPage)
+            , aliasSetHash(o.aliasSetHash)
+            , physicalId(o.physicalId)
+            , sectionMapEpoch(o.sectionMapEpoch)
+            , observedGlobalMapGen(o.observedGlobalMapGen.load(std::memory_order_relaxed))
+            , roEpoch(o.roEpoch)
+            , pfnSlot(o.pfnSlot)
+            , armed(o.armed)
+            , aliasCount(o.aliasCount) {}
+        RoBlockState& operator=(const RoBlockState& o) noexcept {
+            primaryPage = o.primaryPage;
+            peerPage = o.peerPage;
+            aliasSetHash = o.aliasSetHash;
+            physicalId = o.physicalId;
+            sectionMapEpoch = o.sectionMapEpoch;
+            observedGlobalMapGen.store(
+                o.observedGlobalMapGen.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            roEpoch = o.roEpoch;
+            pfnSlot = o.pfnSlot;
+            armed = o.armed;
+            aliasCount = o.aliasCount;
+            return *this;
+        }
     };
 
     struct CleanSpanEntry {
         static constexpr size_t kMaxUnprotectedPages = 64u;
-        static constexpr size_t kMaxFastRevalidateRoBlocks = 2048u;
+        static constexpr size_t kMaxFastRevalidateRoBlocks = 16384u;
 
         size_t firstPage = 0u;
         size_t lastPage = 0u;
@@ -375,9 +421,12 @@ struct BufferState {
         std::atomic<UINT64> dsSeq{0ull};
         std::atomic<UINT64> dsGlobalSeq{0ull};
         std::atomic<UINT64> remapEpoch{0ull};
-        UINT64 xmemMapGen = 0ull;
+        std::atomic<UINT64> xmemMapGen{0ull};
         std::atomic<UINT64> roFaultLogSeq{0ull};
         std::atomic<UINT64> roDisarmSeq{0ull};
+        std::atomic<UINT64> wwMinEpoch{0ull};
+        const pc_compat::ScarlettWriteWatchJournal* wwJournal = nullptr;
+        UINT64 contigCpuBase = 0ull;
         UINT64 roBlockHash = 0ull;
         UINT64 wwStripeEpochSum = 0ull;
         UINT64 gpuOwnershipEpoch = 0ull;
@@ -390,13 +439,15 @@ struct BufferState {
         uint8_t valid = 0u;
         uint8_t inStreamingPool = 0u;
         uint8_t anyRoGuard = 0u;
+        uint8_t anyXmemRoGuard = 0u;
         uint8_t anyGpuOnly = 0u;
         uint8_t eventProtected = 0u;
+        uint8_t wwCleanSpan = 0u;
         uint8_t roBlockRevalidatable = 0u;
         uint8_t unprotectedCount = 0u;
         std::array<uint32_t, kMaxUnprotectedPages> unprotectedPages{};
     };
-    static constexpr size_t kCleanSpanSlots = 16u;
+    static constexpr size_t kCleanSpanSlots = 32u;
 
     std::shared_mutex syncMutex;
     std::atomic<bool> alive{true};
@@ -410,6 +461,7 @@ struct BufferState {
     std::atomic<uint8_t> bindlessSkipKind{0u};
     bool wwUnsupported = false;
     bool preferWriteWatchOverRo = false;
+    std::atomic<UINT64> roCooldownWwUntilTick{0ull};
     bool anyRoArmed = false;
     bool anyWwTracked = false;
     bool initialized = false;
@@ -417,7 +469,7 @@ struct BufferState {
     bool lazyRegistered = false;
     UINT32 pageShift = kSmallPageShift;
     UINT64 streamingPoolRemapEpoch = 0ull;
-    UINT64 cachedContigXmemGen = 0ull;
+    std::atomic<UINT64> cachedContigXmemGen{0ull};
     UINT64 cachedContigCpuBase = 0ull;
     bool cachedContigValid = false;
     std::atomic<UINT64> cachedNoGpuWriteEpoch{UINT64_MAX};
@@ -430,6 +482,7 @@ struct BufferState {
     const pc_compat::ScarlettWriteWatchJournal* wholeBufferWwJournal = nullptr;
     std::atomic<UINT64> wholeBufferWwEpoch{0ull};
     bool wholeGpuRoVerifiedValid = false;
+    bool wholeGpuRoVerifiedAnyXmem = false;
     size_t wholeGpuRoVerifiedFirst = 0u;
     size_t wholeGpuRoVerifiedLast = 0u;
     UINT64 wholeGpuRoVerifiedCanonFirst = 0ull;
@@ -438,6 +491,7 @@ struct BufferState {
     UINT64 wholeGpuRoVerifiedAltLast = 0ull;
     std::atomic<UINT64> wholeGpuRoVerifiedFaultLogSeq{0ull};
     std::atomic<UINT64> wholeGpuRoVerifiedDisarmSeq{0ull};
+    std::atomic<UINT64> wholeGpuRoVerifiedXmemGen{0ull};
     std::array<CleanSpanEntry, kCleanSpanSlots> cleanSpans{};
     uint8_t nextCleanSpanVictim = 0u;
     std::vector<PageState> pages;
@@ -456,11 +510,24 @@ struct BufferState {
     void MaterializeUniformWwEpoch() noexcept;
     [[nodiscard]] bool ComputeRoBlockRange(
         size_t firstPage, size_t lastPage, size_t& outFirstBlock, size_t& outLastBlock) const noexcept;
+    [[nodiscard]] const RoBlockState* FindRoBlockForPage(size_t pageIdx) const noexcept;
+    [[nodiscard]] bool IsNonStreamRoBlockStillClean(
+        size_t pageIdx,
+        UINT64 fallbackAlignedRo,
+        UINT32 pagePfnSlot,
+        UINT64 pageRoEpoch,
+        const pc_compat::ScarlettReadOnlyPageGuard& roGuard,
+        bool* outIsXmemMapped = nullptr) const noexcept;
     [[nodiscard]] bool NoteRoBlockArmed(
-        size_t pageIdx, UINT64 primaryPage, UINT32 pfnSlot, UINT64 roEpoch) noexcept;
+        size_t pageIdx, UINT64 primaryPage, UINT32 pfnSlot, UINT64 roEpoch,
+        UINT64 peerPage = 0ull, UINT64 physicalId = 0ull,
+        UINT64 sectionMapEpoch = 0ull, UINT64 observedGlobalMapGen = 0ull,
+        bool* outReplacedExisting = nullptr,
+        uint8_t aliasCount = 0u, UINT64 aliasSetHash = 0ull) noexcept;
     void ClearRoBlockForPage(size_t pageIdx) noexcept;
     [[nodiscard]] bool BuildCleanSpanRoSignature(
-        size_t firstPage, size_t lastPage, UINT32& outArmedBlocks, UINT64& outHash) const noexcept;
+        size_t firstPage, size_t lastPage, UINT32& outArmedBlocks, UINT64& outHash,
+        bool* outAnyXmemRo = nullptr) const noexcept;
     [[nodiscard]] bool RevalidateCleanSpanRoBlocks(
         const CleanSpanEntry& cs,
         const pc_compat::ScarlettReadOnlyPageGuard& roGuard) const noexcept;
@@ -474,7 +541,7 @@ struct ListRefreshMemo {
 
     struct Entry {
         UINT64 resetEpoch = 0ull;
-        std::weak_ptr<const BufferState> stateLifetime;
+        std::weak_ptr<BufferState> stateLifetime;
         const ID3D12Resource* nativeBuffer = nullptr;
         UINT64 titleBaseAddr = 0ull;
         UINT64 offsetBytes = 0ull;
@@ -492,6 +559,7 @@ struct ListRefreshMemo {
         UINT64 gpuOwnershipEpoch = 0ull;
         uint8_t inStreamingPool = 0u;
         uint8_t usesRoGuard = 0u;
+        uint8_t usesXmemRoGuard = 0u;
         uint8_t eventProtected = 0u;
         uint8_t hasGpuWritten = 0u;
     };
@@ -514,8 +582,9 @@ struct ListRefreshMemo {
                   bool* outUsesRoGuard = nullptr,
                   bool* outEventProtected = nullptr,
                   bool* outHasGpuWritten = nullptr,
-                  std::shared_ptr<const BufferState>* outBufferState = nullptr) noexcept;
-    void Record(const std::shared_ptr<const BufferState>& stateLifetime,
+                  std::shared_ptr<BufferState>* outBufferState = nullptr,
+                  bool* outUsesXmemRoGuard = nullptr) noexcept;
+    void Record(const std::shared_ptr<BufferState>& stateLifetime,
                 const ID3D12Resource* res,
                 UINT64 titleBase, UINT64 offsetBytes, UINT64 rangeBytes,
                 UINT64 curEpoch,
@@ -524,17 +593,26 @@ struct ListRefreshMemo {
                 UINT64 roFaultLogSeq, UINT64 curRoDisarmSeq,
                 UINT64 gpuOwnershipEpoch,
                 bool inStreamingPool, bool usesRoGuard,
-                bool eventProtected = false, bool hasGpuWritten = false) noexcept;
+                bool eventProtected = false, bool hasGpuWritten = false,
+                bool usesXmemRoGuard = false) noexcept;
     void InvalidateResource(const ID3D12Resource* res) noexcept;
 };
 
 struct ThreadStagingBlock {
+    std::mutex stateMutex;
     UINT64 resetEpoch = 0ull;
     ID3D12Device* device = nullptr;
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     std::byte* mapped = nullptr;
     UINT64 capacity = 0ull;
     UINT64 used = 0ull;
+    UINT64 nextBlockBytes = 0ull;
+    bool registered = false;
+
+    ThreadStagingBlock() = default;
+    ~ThreadStagingBlock() noexcept;
+    ThreadStagingBlock(const ThreadStagingBlock&) = delete;
+    ThreadStagingBlock& operator=(const ThreadStagingBlock&) = delete;
 
     void Reset() noexcept;
     bool Allocate(ID3D12Device& reqDevice, UINT64 bytes,
@@ -578,6 +656,7 @@ struct ThreadLocalScratch {
         uint32_t eventProtectedSpanMask = 0u;
         uint32_t streamingSpanMask = 0u;
         uint32_t roGuardSpanMask = 0u;
+        uint32_t xmemRoSpanMask = 0u;
         uint32_t wwGuardSpanMask = 0u;
         uint32_t gpuWrittenSpanMask = 0u;
         uint8_t hasResolvedPlan = 0u;
@@ -591,7 +670,7 @@ struct ThreadLocalScratch {
         std::vector<pc_compat::ScarlettReadOnlyPageGuard::FaultPageRange> spanPages;
         std::vector<CoalescedBufferSpan> planSpans;
         std::vector<std::weak_ptr<const void>> planLifetimes;
-        std::vector<std::weak_ptr<const BufferState>> planBufferStates;
+        std::vector<std::weak_ptr<BufferState>> planBufferStates;
         std::vector<ID3D12Resource*> unresolvedRes;
 
         void Invalidate() noexcept {
@@ -674,7 +753,8 @@ DirectStorageDirtyTracker& GetDirectStorageDirtyTracker() noexcept;
 StreamingRemapTracker& GetStreamingRemapTracker() noexcept;
 RoDisarmTracker& GetRoDisarmTracker() noexcept;
 pc_compat::ScarlettWriteWatchJournal& GetWriteWatchJournal() noexcept;
-ThreadLocalScratch& GetTlsScratch() noexcept;
+ThreadLocalScratch* TryGetTlsScratch() noexcept;
+ThreadLocalScratch* PeekTlsScratch() noexcept;
 
 // XCRDAPI write-notify hookup (defined in uma_buffer_refresh_state.cpp).
 void EnsureDirectStorageNotifyConnected() noexcept;
@@ -759,7 +839,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     bool* outUsedRoGuard,
     uint32_t* outWwStripeMask = nullptr,
     uint8_t* outCleanClass = nullptr,
-    std::shared_ptr<const BufferState>* outBufferState = nullptr) noexcept;
+    std::shared_ptr<BufferState>* outBufferState = nullptr,
+    const std::shared_ptr<BufferState>* preResolvedState = nullptr,
+    bool* outUsesXmemRoGuard = nullptr) noexcept;
 
 // Shared buffer-span accumulation and coalescing helpers (defined in uma_buffer_refresh_tables.cpp).
 void AccumulateCoalescedBufferSpan(

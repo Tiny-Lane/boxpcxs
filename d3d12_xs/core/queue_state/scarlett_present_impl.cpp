@@ -38,7 +38,6 @@ void ScarlettPresentTimingProfile::RecordPresent(bool is3dFrame, UINT64 waitTick
         }
         pres3dCallTicksSum.fetch_add(callTicks, std::memory_order_relaxed);
         AtomicUpdateMax(pres3dCallTicksMax, callTicks);
-        pres3dTotalTicksSum.fetch_add(totalTicks, std::memory_order_relaxed);
         AtomicUpdateMax(pres3dTotalTicksMax, totalTicks);
 
         UINT64 waitUs64 = 0ull;
@@ -53,9 +52,6 @@ void ScarlettPresentTimingProfile::RecordPresent(bool is3dFrame, UINT64 waitTick
         presUiCount.fetch_add(1ull, std::memory_order_relaxed);
         presUiWaitTicksSum.fetch_add(waitTicks, std::memory_order_relaxed);
         AtomicUpdateMax(presUiWaitTicksMax, waitTicks);
-        if (waitBlocked) {
-            presUiWaitBlockedCount.fetch_add(1ull, std::memory_order_relaxed);
-        }
         presUiCallTicksSum.fetch_add(callTicks, std::memory_order_relaxed);
         AtomicUpdateMax(presUiCallTicksMax, callTicks);
     }
@@ -108,8 +104,8 @@ void ScarlettPresentPlaneTelemetry::RecordPlaneSnapshot(
     latestPlane1Format.store(plane1Fmt, std::memory_order_relaxed);
     latestPlane0Width.store(plane0W, std::memory_order_relaxed);
     latestPlane0Height.store(plane0H, std::memory_order_relaxed);
-    latestPlane1Width.store(plane1W, std::memory_order_relaxed);
-    latestPlane1Height.store(plane1H, std::memory_order_relaxed);
+    static_cast<void>(plane1W);
+    static_cast<void>(plane1H);
     latestUseCompose.store(useCompose ? 1u : 0u, std::memory_order_relaxed);
     latestComposeMode.store(composeMode, std::memory_order_relaxed);
     latestSwapchainFormat.store(swapchainFmt, std::memory_order_relaxed);
@@ -166,9 +162,9 @@ struct ScarlettPresenter::ComposeRuntime {
     ComPtr<ID3D12PipelineState> pso1Plane;
     ComPtr<ID3D12PipelineState> pso2Plane;
     ComPtr<ID3D12DescriptorHeap> srvHeap;
-    ComPtr<ID3DBlob> vsBlob;
-    ComPtr<ID3DBlob> ps1Blob;
-    ComPtr<ID3DBlob> ps2Blob;
+    std::vector<uint8_t> vsBytecode;
+    std::vector<uint8_t> ps1Bytecode;
+    std::vector<uint8_t> ps2Bytecode;
     UINT srvStride = 0u;
     DXGI_FORMAT psoFormat = DXGI_FORMAT_UNKNOWN;
     HRESULT initFailure = S_OK;
@@ -176,9 +172,9 @@ struct ScarlettPresenter::ComposeRuntime {
 
     void ResetBlobs() noexcept
     {
-        vsBlob.Reset();
-        ps1Blob.Reset();
-        ps2Blob.Reset();
+        vsBytecode.clear();
+        ps1Bytecode.clear();
+        ps2Bytecode.clear();
     }
 };
 
@@ -968,17 +964,7 @@ HRESULT ScarlettPresenter::EnsureComposeRuntime(DXGI_FORMAT rtvFormat) noexcept
         return S_OK;
     }
 
-    if (!rt.vsBlob || !rt.ps1Blob || !rt.ps2Blob) {
-        const auto compileFn = translated_detail::GetSystemD3DCompiler().compile;
-        if (!compileFn) {
-            const HRESULT hr = HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
-            rt.initFailure = hr;
-            if (rt.failureLogCount < 4u) {
-                ++rt.failureLogCount;
-                Trace("[pc_compat][present_compose] d3dcompiler_47.dll / D3DCompile unavailable");
-            }
-            return hr;
-        }
+    if (rt.vsBytecode.empty() || rt.ps1Bytecode.empty() || rt.ps2Bytecode.empty()) {
         static constexpr char kComposeHlsl[] =
             "cbuffer ComposeParams : register(b0) {\n"
             "    float4 gSrcRect0;\n"
@@ -1166,25 +1152,26 @@ HRESULT ScarlettPresenter::EnsureComposeRuntime(DXGI_FORMAT rtvFormat) noexcept
             "    return float4(EncodeWorking709ToDst(comp, gTransfer.z), 1.0f);\n"
             "}\n";
         constexpr UINT kCompileFlags = (1u << 11) | (1u << 15) | (1u << 18);
-        auto compileStage = [&](const char* entry, const char* target, ComPtr<ID3DBlob>& outBlob) -> HRESULT {
-            ComPtr<ID3DBlob> errors;
-            const HRESULT hr = compileFn(
-                kComposeHlsl, sizeof(kComposeHlsl) - 1u, "scarlett_present_compose.hlsl",
-                nullptr, nullptr, entry, target, kCompileFlags, 0u,
-                outBlob.ReleaseAndGetAddressOf(), errors.GetAddressOf());
-            if (FAILED(hr) && errors && errors->GetBufferPointer()) {
-                Trace("[pc_compat][present_compose] compile %s failed hr=0x%08lX: %.240s",
-                      entry, static_cast<DWORD>(hr),
-                      static_cast<const char*>(errors->GetBufferPointer()));
+        auto compileStage = [&](const char* entry, const char* target, std::vector<uint8_t>& outBytes) -> HRESULT {
+            std::string errMsg;
+            if (translated_detail::CompileOrLoadCachedDxbc(
+                    "present_compose",
+                    kComposeHlsl, sizeof(kComposeHlsl) - 1u,
+                    entry, target, kCompileFlags, nullptr, outBytes, &errMsg)) {
+                return S_OK;
+            }
+            const HRESULT hr = E_FAIL;
+            if (!errMsg.empty()) {
+                Trace("[pc_compat][present_compose] compile %s failed: %.240s", entry, errMsg.c_str());
             }
             return hr;
         };
-        HRESULT hr = compileStage("VSMain", "vs_5_0", rt.vsBlob);
+        HRESULT hr = compileStage("VSMain", "vs_5_0", rt.vsBytecode);
         if (SUCCEEDED(hr)) {
-            hr = compileStage("PSBlit1Plane", "ps_5_0", rt.ps1Blob);
+            hr = compileStage("PSBlit1Plane", "ps_5_0", rt.ps1Bytecode);
         }
         if (SUCCEEDED(hr)) {
-            hr = compileStage("PSCompose2Plane", "ps_5_0", rt.ps2Blob);
+            hr = compileStage("PSCompose2Plane", "ps_5_0", rt.ps2Bytecode);
         }
         if (FAILED(hr)) {
             rt.ResetBlobs();
@@ -1284,7 +1271,7 @@ HRESULT ScarlettPresenter::EnsureComposeRuntime(DXGI_FORMAT rtvFormat) noexcept
     if (!rt.pso1Plane || !rt.pso2Plane || rt.psoFormat != rtvFormat) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
         psoDesc.pRootSignature = rt.rootSignature.Get();
-        psoDesc.VS = {rt.vsBlob->GetBufferPointer(), rt.vsBlob->GetBufferSize()};
+        psoDesc.VS = {rt.vsBytecode.data(), rt.vsBytecode.size()};
         psoDesc.BlendState.AlphaToCoverageEnable = FALSE;
         psoDesc.BlendState.IndependentBlendEnable = FALSE;
         psoDesc.BlendState.RenderTarget[0].BlendEnable = FALSE;
@@ -1301,13 +1288,13 @@ HRESULT ScarlettPresenter::EnsureComposeRuntime(DXGI_FORMAT rtvFormat) noexcept
         psoDesc.RTVFormats[0] = rtvFormat;
         psoDesc.SampleDesc = {1u, 0u};
 
-        psoDesc.PS = {rt.ps1Blob->GetBufferPointer(), rt.ps1Blob->GetBufferSize()};
+        psoDesc.PS = {rt.ps1Bytecode.data(), rt.ps1Bytecode.size()};
         ComPtr<ID3D12PipelineState> pso1;
         HRESULT hr = device_->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(pso1.GetAddressOf()));
         if (FAILED(hr)) {
             return hr;
         }
-        psoDesc.PS = {rt.ps2Blob->GetBufferPointer(), rt.ps2Blob->GetBufferSize()};
+        psoDesc.PS = {rt.ps2Bytecode.data(), rt.ps2Bytecode.size()};
         ComPtr<ID3D12PipelineState> pso2;
         hr = device_->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(pso2.GetAddressOf()));
         if (FAILED(hr)) {

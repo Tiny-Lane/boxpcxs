@@ -3,6 +3,8 @@
 // and ScarlettCommandList vtable construction.
 
 #include "cmdlist/cmdlist_core_internal.h"
+#include "gpu_pass_profiler.h"
+#include "../scarlett_present_capture.h"
 #include "../scarlett_command_allocator.h"
 #include "../scarlett_fence.h"
 #include "../memory/scarlett_translated_page_directory.h"
@@ -299,46 +301,76 @@ NativeCommandListPool& GetNativeCommandListPool() noexcept
     return *s_pool;
 }
 
+inline void MarkListDirtyFast(ScarlettCommandList* self, uint32_t bits) noexcept
+{
+    if (!self) {
+        return;
+    }
+    if ((self->desktopGfxCache.fastDirtyFlagsSet & bits) == bits) {
+        return;
+    }
+    if (auto* side = GetOrCreateSideState(self)) {
+        if ((side->dirtyFlags & bits) != bits) {
+            side->dirtyFlags |= bits;
+        }
+        self->desktopGfxCache.fastDirtyFlagsSet |= bits;
+    }
+}
+
+inline void PrepareWorkAndMarkDirtyFast(ScarlettCommandList* self, uint32_t bits) noexcept
+{
+    if (!self) {
+        return;
+    }
+    if ((self->desktopGfxCache.fastDirtyFlagsSet & bits) == bits &&
+        g_listsWithPendingBarriers.load(std::memory_order_relaxed) == 0u) {
+        return;
+    }
+    if (auto* side = GetOrCreateSideState(self)) {
+        if (side->pendingBarrierCount > 0u) {
+            FlushPendingBarriersLocked(self, *side);
+        }
+        if ((side->dirtyFlags & bits) != bits) {
+            side->dirtyFlags |= bits;
+        }
+        self->desktopGfxCache.fastDirtyFlagsSet |= bits;
+    }
+}
+
 } // namespace
 
 bool RecordedCmdListNeedsDecayAfter(const ScarlettCommandList* list) noexcept
 {
+    // A list unconditionally requires an ExecuteCommandLists decay boundary
+    // after it when it may have left any DEFAULT-heap resource implicitly
+    // promoted to a write state (or modified via external/standard/compute/copy
+    // work) without explicitly restoring it to COMMON before Close().
+    // Pure read-only translated graphics lists (whose RTV/DSV targets and
+    // indirect clamp scratch are explicitly restored to COMMON at Close())
+    // return false here and are evaluated pairwise against the next list in
+    // queue_exec_present.cpp for target/read-stage compatibility.
     if (!list ||
         list->standardView ||
         list->externalNativeUsedInRecording ||
         list->recordingOwner != nullptr ||
         !list->segmentObjects.empty() ||
         list->slotMemoryUsedInList ||
+        list->hasUnrestoredDefaultWrite ||
         list->hasFrameWrites ||
-        list->recentOpTotal != 0u ||
-        list->indirectClampScratch != nullptr ||
-        list->timestamps.HasTimestamps() ||
-        !list->transferResources.empty() ||
-        !list->frameMarkerUploads.empty() ||
-        !list->clearResources.empty() ||
-        !list->dynamicTableLeases.empty() ||
-        !list->scratchArenaBlocks.empty() ||
-        !list->boundDescriptorHeaps.empty() ||
-        !list->vertexBufferStaging.uploads.empty() ||
-        !list->vertexBufferStaging.activeMappedChunks.empty()) {
+        (list->indirectClampScratch != nullptr &&
+         list->indirectClampScratch->NeedsFinalizeToCommon()) ||
+        !list->scratchArenaBlocks.empty()) {
         return true;
     }
     const CommandListCoreSideState* const side = FindSideState(list);
     if (!side) {
         return false;
     }
-    constexpr uint32_t kDecayDirtyMask =
-        kDirtyCompute | kDirtyGraphicsRec | kDirtyClearAttach | kDirtyIa |
-        kDirtyDescHeaps | kDirtyDrawOrIndirect | kDirtyTransfers |
-        kDirtyScratchArena | kDirtyClearRes;
-    if ((side->dirtyFlags & kDecayDirtyMask) != 0u ||
-        side->verifiedResCount != 0u ||
+    constexpr uint32_t kDecayWriteDirtyMask = kDirtyCompute | kDirtyScratchArena;
+    if ((side->dirtyFlags & kDecayWriteDirtyMask) != 0u ||
         side->pendingBarrierCount != 0u ||
         !side->placedBufferReadbacks.empty() ||
-        !side->retainedQueryHeaps.empty() ||
-        !side->retainedClearLeases.empty() ||
-        side->predicationBuffer != nullptr ||
-        side->activeQueryResolved) {
+        side->predicationBuffer != nullptr) {
         return true;
     }
     return false;
@@ -375,6 +407,12 @@ void AppendRecordedSideSubmissionObjects(const ScarlettCommandList* list,
         }
         if (side->activeQueryLease) keepAlive.push_back(side->activeQueryLease.Get());
     }
+    if (list && list->gpuPassProfileLease) {
+        keepAlive.push_back(list->gpuPassProfileLease.Get());
+    }
+    if (list && list->gbufferCaptureLease) {
+        keepAlive.push_back(list->gbufferCaptureLease.Get());
+    }
 }
 
 void TrackRecordedSideSubmission(const ScarlettCommandList* list,
@@ -386,6 +424,12 @@ void TrackRecordedSideSubmission(const ScarlettCommandList* list,
             if (lease->retirementFence.Get() != fence) lease->retirementFence = fence;
             lease->retirementValue = value;
         }
+    }
+    if (list && list->gpuPassProfileLease) {
+        pc_compat::gpu_pass_profiler::StampLeaseFence(list->gpuPassProfileLease.Get(), fence, value);
+    }
+    if (list && list->gbufferCaptureLease) {
+        pc_compat::ScarlettGbufferCapture::StampLeaseFence(list->gbufferCaptureLease.Get(), fence, value);
     }
 }
 
@@ -407,6 +451,7 @@ std::span<const pc_compat::PlacedBufferReadback> RecordedPlacedBufferReadbacks(
 void FlushInProcessTelemetryNow(bool isExit) noexcept
 {
     cmdlist_telemetry::Flush(isExit);
+    pc_compat::gpu_pass_profiler::FlushAndMaybeDetach(isExit);
     if (isExit) {
         DetachCmdListGpuActivePoolsOnExit();
         GetNativeCommandListPool().DetachOnExit();
@@ -611,6 +656,7 @@ public:
             return;
         }
         owner_->externalNativeUnwrapActive = false;
+        owner_->desktopGfxCache.InvalidateAll();
         owner_->computeRecording.InvalidateDesktopPipeline();
         owner_->activeDesktopGraphicsRoot = nullptr;
         owner_->desktopGraphicsRootClobbered = true;
@@ -867,6 +913,34 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         FlushPendingBarriersLocked(self, *side);
     }
     self->FinalizeTranslatedIndirectScratch(); // Also restores managed textures before Close.
+    if (pc_compat::ScarlettGbufferCapture::IsEnabled() &&
+        self->gbufferCaptureDraws >= 20u &&
+        self->gbufferCaptureRt0 != nullptr &&
+        self->gbufferCaptureDsv != nullptr &&
+        self->desktop != nullptr &&
+        SUCCEEDED(self->recordingStatus)) {
+        const UINT cur3dFrame = self->activePassShared
+            ? static_cast<UINT>(self->activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed) + 1ull)
+            : 0u;
+        ComPtr<ID3D12Device> devHold;
+        ID3D12Device* dev = self->cachedDesktopDevice.Get();
+        if (!dev && SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(devHold.GetAddressOf())))) {
+            dev = devHold.Get();
+        }
+        self->gbufferCaptureLease = pc_compat::ScarlettGbufferCapture::TryRecordOnClose(
+            dev, self->desktop.Get(), cur3dFrame,
+            self->gbufferCaptureDraws, self->gbufferCaptureRtCount,
+            self->gbufferCaptureRt0, self->gbufferCaptureRt0Format,
+            self->gbufferCaptureRt1, self->gbufferCaptureRt1Format,
+            self->gbufferCaptureDsv, self->gbufferCaptureDsvFormat);
+        if (self->gbufferCaptureLease) {
+            self->transferResources.emplace_back(self->gbufferCaptureRt0);
+            if (self->gbufferCaptureRt1 && self->gbufferCaptureRt1 != self->gbufferCaptureRt0) {
+                self->transferResources.emplace_back(self->gbufferCaptureRt1);
+            }
+            self->transferResources.emplace_back(self->gbufferCaptureDsv);
+        }
+    }
     if (self->slotMemoryUsedInList && self->translatedPageDirectory && self->desktop &&
         SUCCEEDED(self->recordingStatus)) {
         const D3D12_COMMAND_LIST_TYPE listType = self->desktop->GetType();
@@ -880,12 +954,18 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
             if (curFrame == 0ull || (prevFrame != curFrame &&
                 s_lastFaultReadbackFrame.compare_exchange_strong(
                     prevFrame, curFrame, std::memory_order_acq_rel, std::memory_order_relaxed))) {
+                pc_compat::gpu_pass_profiler::NoteScope(
+                    self->gpuPassProfileLease.Get(), self->desktop.Get(),
+                    pc_compat::gpu_pass_profiler::PassKind::SlotUpload);
                 D3D12_RESOURCE_STATES faultState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                 (void)self->translatedPageDirectory->RecordFaultReadbackAndClear(
                     self->desktop.Get(), &faultState);
             }
         }
         // Keep the usage bit through Close and submission; Reset clears it.
+    }
+    if (self->gpuPassProfileLease && SUCCEEDED(self->recordingStatus)) {
+        pc_compat::gpu_pass_profiler::ResolveLease(self->gpuPassProfileLease.Get(), self->desktop.Get());
     }
     if (side && side->activeQueryPool && side->activeQuerySlot != UINT32_MAX &&
         !side->activeQueryResolved && SUCCEEDED(self->recordingStatus) &&
@@ -937,6 +1017,8 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         !self->scissorStateSet &&
         self->topology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED &&
         !self->lastPipelineWasCompute &&
+        !self->gpuPassProfileLease &&
+        !self->gbufferCaptureLease &&
         (!side || (side->pendingBarrierCount == 0u && !side->pendingRegistered &&
                    !side->activeQueryResolved && side->activeQuerySlot == UINT32_MAX))) {
         std::span<const std::uint32_t> emptyPackets;
@@ -1170,6 +1252,7 @@ void ApplyInitialPipelineState(
         ID3D12PipelineState* const nativeCompute = ScarlettDevice::UnwrapComputePipelineProxy(initialState);
         if (nativeCompute && self->desktop) {
             self->desktop->SetPipelineState(nativeCompute);
+            self->desktopGfxCache.InvalidatePso();
             self->graphicsPipelineIdentity = nullptr;
             self->lastPipelineWasCompute = true;
         }
@@ -1187,6 +1270,7 @@ void ApplyInitialPipelineState(
             : ScarlettDevice::UnwrapComputePipelineProxy(initialState);
     if (nativePso && self->desktop) {
         self->desktop->SetPipelineState(nativePso);
+        self->desktopGfxCache.InvalidatePso();
         self->lastPipelineWasCompute = (graphicsNative == nullptr);
     }
 }
@@ -1265,7 +1349,8 @@ HRESULT ResetCommandListWithInitialState(
         auto& spare = self->nativeSpare;
         bool rotated = false;
         if (nativeBusy && !self->externalNativeUnwrapActive && self->cachedDesktopDevice &&
-            !self->slotMemoryUsedInList && !self->indirectClampScratch &&
+            !self->slotMemoryUsedInList &&
+            (!self->indirectClampScratch || !self->indirectClampScratch->NeedsFinalizeToCommon()) &&
             self->scratchArenaBlocks.empty()) {
             const UINT64 spareCompleted = spare.fence ? spare.fence->GetCompletedValue() : 0ull;
             const bool spareReady = !spare.list ||
@@ -1339,6 +1424,7 @@ HRESULT ResetCommandListWithInitialState(
                         self->translatedSubmitValue = 0ull;
                     }
                     self->desktop = std::move(next);
+                    self->ResetCachedDesktopInterfaces();
                     self->desktopEverUnwrapped = nextEverUnwrapped;
                     rotated = true;
                     auto& phase = GetPhaseProfileCounters();
@@ -1432,6 +1518,7 @@ HRESULT ResetCommandListWithInitialState(
             self->lastStagedIbBytes = 0;
             self->lastNativeIbView = {};
         }
+        self->ClearStagedIbFastCache();
     }
     if ((dirty & kDirtyDescHeaps) != 0u) {
         ClearVectorCapped(self->boundDescriptorHeaps, 1024u);
@@ -1458,10 +1545,27 @@ HRESULT ResetCommandListWithInitialState(
     }
     self->ResetTranslatedGraphicsArguments();
     self->slotMemoryUsedInList = false;
+    self->hasUnrestoredDefaultWrite = false;
+    self->implicitTexReadStageMask = 0u;
+    self->restoredAttachmentTargetHash = 0ull;
+    self->gpuPassProfileLease.Reset();
+    self->gbufferCaptureLease.Reset();
+    self->gbufferCaptureRt0 = nullptr;
+    self->gbufferCaptureRt1 = nullptr;
+    self->gbufferCaptureDsv = nullptr;
+    self->gbufferCaptureRt0Format = DXGI_FORMAT_UNKNOWN;
+    self->gbufferCaptureRt1Format = DXGI_FORMAT_UNKNOWN;
+    self->gbufferCaptureDsvFormat = DXGI_FORMAT_UNKNOWN;
+    self->gbufferCaptureDraws = 0u;
+    self->gbufferCaptureRtCount = 0u;
     self->slotMemoryReferences.Reset();
     self->slotMemoryRawWritePages.clear();
     self->activeDesktopGraphicsRoot = nullptr;
     self->desktopGraphicsRootClobbered = false;
+    self->desktopGfxCache.InvalidateAll();
+    if (self->lastStagedIbResource != nullptr) {
+        self->ClearStagedIbFastCache();
+    }
     if ((dirty & kDirtyDescHeaps) != 0u || self->activeDesktopDescriptorHeapCount != 0u) {
         self->activeDesktopDescriptorHeaps = {};
         self->activeDesktopDescriptorHeapCount = 0;
@@ -1531,6 +1635,15 @@ HRESULT ResetCommandListWithInitialState(
                         }
                     }
                 }
+                if (pc_compat::gpu_pass_profiler::IsEnabled()) {
+                    ComPtr<ID3D12Device> devHold;
+                    ID3D12Device* dev = self->cachedDesktopDevice.Get();
+                    if (!dev && self->desktop && SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(devHold.GetAddressOf())))) {
+                        dev = devHold.Get();
+                    }
+                    self->gpuPassProfileLease = pc_compat::gpu_pass_profiler::AcquireRecordingLease(
+                        dev, self->desktop.Get());
+                }
             }
         }
     }
@@ -1595,6 +1708,10 @@ void STDMETHODCALLTYPE VTableClearState(
     self->ResetTranslatedGraphicsArguments();
     self->activeDesktopGraphicsRoot = nullptr;
     self->desktopGraphicsRootClobbered = false;
+    self->desktopGfxCache.InvalidateAll();
+    if (self->lastStagedIbResource != nullptr) {
+        self->ClearStagedIbFastCache();
+    }
     self->activeDesktopDescriptorHeaps = {};
     self->activeDesktopDescriptorHeapCount = 0;
     ResetBoundAttachmentsInPlace(self->clearAttachments);
@@ -1667,6 +1784,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetDescriptorHeapsX(ScarlettCommandL
     // A guest heap bind can replace an internally installed fallback sampler.
     // Invalidate the native-state proof even when the guest heap set is unchanged.
     self->computeRecording.InvalidateDesktopPipeline();
+    self->desktopGfxCache.InvalidateHeapsAndRoot();
     const auto previousHeaps = std::span(self->activeDesktopDescriptorHeaps.data(),
                                          self->activeDesktopDescriptorHeapCount);
     if (nativeCount != previousHeaps.size() ||
@@ -1678,7 +1796,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetDescriptorHeapsX(ScarlettCommandL
     for (UINT i = 0; i < nativeCount; ++i) {
         self->activeDesktopDescriptorHeaps[i] = native[i];
     }
-    MarkListDirty(self, kDirtyDescHeaps);
+    MarkListDirtyFast(self, kDirtyDescHeaps);
     try {
         for (auto* heap : std::span(native, nativeCount)) {
             const auto same = [heap](const auto& retained) { return retained.Get() == heap; };
@@ -1814,6 +1932,19 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         prefix->umaUploader = self->umaUploader;
         prefix->translatedPageDirectory = self->translatedPageDirectory;
         prefix->slotMemoryUsedInList = std::exchange(self->slotMemoryUsedInList, false);
+        prefix->hasUnrestoredDefaultWrite = std::exchange(self->hasUnrestoredDefaultWrite, false);
+        prefix->implicitTexReadStageMask = std::exchange(self->implicitTexReadStageMask, uint8_t{0u});
+        prefix->restoredAttachmentTargetHash = std::exchange(self->restoredAttachmentTargetHash, 0ull);
+        prefix->gpuPassProfileLease = std::move(self->gpuPassProfileLease);
+        prefix->gbufferCaptureLease = std::move(self->gbufferCaptureLease);
+        self->gbufferCaptureRt0 = nullptr;
+        self->gbufferCaptureRt1 = nullptr;
+        self->gbufferCaptureDsv = nullptr;
+        self->gbufferCaptureRt0Format = DXGI_FORMAT_UNKNOWN;
+        self->gbufferCaptureRt1Format = DXGI_FORMAT_UNKNOWN;
+        self->gbufferCaptureDsvFormat = DXGI_FORMAT_UNKNOWN;
+        self->gbufferCaptureDraws = 0u;
+        self->gbufferCaptureRtCount = 0u;
         prefix->slotMemoryReferences = std::move(self->slotMemoryReferences);
         prefix->slotMemoryRawWritePages.swap(self->slotMemoryRawWritePages);
         prefix->deferredCompletionWrites.swap(self->deferredCompletionWrites);
@@ -1838,6 +1969,9 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         side.ClearPerResetCaches();
         self->recordingPrefixes.push_back(std::move(owned));
         self->desktop = std::move(next);
+        self->ResetCachedDesktopInterfaces();
+        self->desktopGfxCache.InvalidateAll();
+        self->ClearStagedIbFastCache();
         prefix->closed = true;
         self->translatedSubmitFence.Reset();
         self->translatedSubmitValue = 0;
@@ -2174,7 +2308,7 @@ void STDMETHODCALLTYPE VTableDrawInstancedX(
     ScarlettCommandList* self, UINT vertexCount, UINT instanceCount,
     UINT startVertex, UINT startInstance)
 {
-    PrepareWorkAndMarkDirty(self, kDirtyIa | kDirtyDrawOrIndirect | kDirtyTransfers);
+    PrepareWorkAndMarkDirtyFast(self, kDirtyIa | kDirtyDrawOrIndirect | kDirtyTransfers);
     return ScarlettCommandList::DrawInstancedX(self, vertexCount, instanceCount, startVertex, startInstance);
 }
 
@@ -2182,7 +2316,7 @@ void STDMETHODCALLTYPE VTableDrawIndexedInstancedX(
     ScarlettCommandList* self, UINT indexCount, UINT instanceCount,
     UINT startIndex, INT baseVertex, UINT startInstance)
 {
-    PrepareWorkAndMarkDirty(self, kDirtyIa | kDirtyDrawOrIndirect | kDirtyTransfers);
+    PrepareWorkAndMarkDirtyFast(self, kDirtyIa | kDirtyDrawOrIndirect | kDirtyTransfers);
     return ScarlettCommandList::DrawIndexedInstancedX(
         self, indexCount, instanceCount, startIndex, baseVertex, startInstance);
 }
@@ -2190,34 +2324,42 @@ void STDMETHODCALLTYPE VTableDrawIndexedInstancedX(
 void STDMETHODCALLTYPE VTableDispatchX(
     ScarlettCommandList* self, UINT threadGroupCountX, UINT threadGroupCountY, UINT threadGroupCountZ)
 {
-    PrepareWorkAndMarkDirty(self, kDirtyCompute);
+    PrepareWorkAndMarkDirtyFast(self, kDirtyCompute);
     if (self && self->desktop && !self->closed) {
         self->RestoreTextureStates();
     }
     ScarlettCommandList::DispatchCommon<0x70>(
         self, "DispatchX", threadGroupCountX, threadGroupCountY, threadGroupCountZ, 0u, _ReturnAddress());
+    if (self && self->desktopGfxCache.cmdList != nullptr) {
+        self->desktopGfxCache.InvalidatePso();
+        self->desktopGfxCache.InvalidateHeapsAndRoot();
+    }
 }
 
 void STDMETHODCALLTYPE VTableDispatchWithFlagsX(
     ScarlettCommandList* self, UINT threadGroupCountX, UINT threadGroupCountY, UINT threadGroupCountZ, UINT flags)
 {
-    PrepareWorkAndMarkDirty(self, kDirtyCompute);
+    PrepareWorkAndMarkDirtyFast(self, kDirtyCompute);
     if (self && self->desktop && !self->closed) {
         self->RestoreTextureStates();
     }
     ScarlettCommandList::DispatchCommon<0x280>(
         self, "DispatchWithFlagsX", threadGroupCountX, threadGroupCountY, threadGroupCountZ, flags, _ReturnAddress());
+    if (self && self->desktopGfxCache.cmdList != nullptr) {
+        self->desktopGfxCache.InvalidatePso();
+        self->desktopGfxCache.InvalidateHeapsAndRoot();
+    }
 }
 
 void STDMETHODCALLTYPE VTableSetGraphicsPipelineX(ScarlettCommandList* self, const void* titlePipeline)
 {
-    MarkListDirty(self, kDirtyGraphicsRec);
+    MarkListDirtyFast(self, kDirtyGraphicsRec);
     return ScarlettCommandList::SetGraphicsPipelineX(self, titlePipeline);
 }
 
 void STDMETHODCALLTYPE VTableSetGraphicsRootSignatureX(ScarlettCommandList* self, const void* titleRoot)
 {
-    MarkListDirty(self, kDirtyGraphicsRec);
+    MarkListDirtyFast(self, kDirtyGraphicsRec);
     const auto* previous = self->lastBoundTitleRoot;
     ScarlettCommandList::SetGraphicsRootSignatureX(self, titleRoot);
     if (previous != self->lastBoundTitleRoot) {
@@ -2229,7 +2371,7 @@ void STDMETHODCALLTYPE VTableSetGraphicsRoot32BitConstantsX(
     ScarlettCommandList* self, UINT rootParameterIndex, UINT num32BitValues,
     const void* pSrcData, UINT destOffsetIn32BitValues)
 {
-    MarkListDirty(self, kDirtyGraphicsRootC32);
+    MarkListDirtyFast(self, kDirtyGraphicsRootC32);
     ScarlettCommandList::SetGraphicsRoot32BitConstantsX(
         self, rootParameterIndex, num32BitValues, pSrcData, destOffsetIn32BitValues);
     constexpr UINT maxDwords = pc_compat::scarlett_compute::StagedRootConstants::kMaxDwordsPerParam;
@@ -2274,7 +2416,7 @@ void STDMETHODCALLTYPE VTableSetGraphicsRootViewX(ScarlettCommandList* self, UIN
 void STDMETHODCALLTYPE VTableSetGraphicsRoot32BitConstantX(
     ScarlettCommandList* self, UINT rootParameterIndex, UINT srcData, UINT destOffsetIn32BitValues)
 {
-    MarkListDirty(self, kDirtyGraphicsRootC32);
+    MarkListDirtyFast(self, kDirtyGraphicsRootC32);
     const UINT32 val = static_cast<UINT32>(srcData);
     ScarlettCommandList::SetGraphicsRoot32BitConstantsX(
         self, rootParameterIndex, 1u, &val, destOffsetIn32BitValues);
@@ -2347,14 +2489,14 @@ void STDMETHODCALLTYPE VTableDispatchMeshX(
 void STDMETHODCALLTYPE VTableSetIndexBufferX(
     ScarlettCommandList* self, const D3D12_INDEX_BUFFER_VIEW* titleView)
 {
-    MarkListDirty(self, kDirtyIa);
+    MarkListDirtyFast(self, kDirtyIa);
     return ScarlettCommandList::SetIndexBufferX(self, titleView);
 }
 
 void STDMETHODCALLTYPE VTableSetVertexBuffersX(
     ScarlettCommandList* self, UINT first, UINT count, const D3D12_VERTEX_BUFFER_VIEW* views)
 {
-    MarkListDirty(self, kDirtyIa);
+    MarkListDirtyFast(self, kDirtyIa);
     return ScarlettCommandList::SetVertexBuffersX(self, first, count, views);
 }
 
@@ -2362,27 +2504,30 @@ void STDMETHODCALLTYPE VTableSetRenderTargetsX(
     ScarlettCommandList* self, UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE* targets,
     BOOL contiguous, const D3D12_CPU_DESCRIPTOR_HANDLE* depth)
 {
-    PrepareWorkAndMarkDirty(self, kDirtyClearAttach);
+    PrepareWorkAndMarkDirtyFast(self, kDirtyClearAttach);
+    if (self) {
+        self->desktopGfxCache.InvalidateOmAndOverlay();
+    }
     return ScarlettCommandList::SetRenderTargetsX(self, count, targets, contiguous, depth);
 }
 
 void STDMETHODCALLTYPE VTableSetComputeRootSignatureX(ScarlettCommandList* self, const void* titleRoot)
 {
-    MarkListDirty(self, kDirtyCompute);
+    MarkListDirtyFast(self, kDirtyCompute);
     return ScarlettCommandList::SetComputeRootSignatureX(self, titleRoot);
 }
 
 void STDMETHODCALLTYPE VTableSetComputeRootDescriptorTableX(
     ScarlettCommandList* self, UINT rootParameterIndex, UINT64 baseDescriptor)
 {
-    MarkListDirty(self, kDirtyCompute);
+    MarkListDirtyFast(self, kDirtyCompute);
     return ScarlettCommandList::SetComputeRootDescriptorTableX(self, rootParameterIndex, baseDescriptor);
 }
 
 void STDMETHODCALLTYPE VTableSetComputeRoot32BitConstantX(
     ScarlettCommandList* self, UINT rootParameterIndex, UINT srcData, UINT destOffsetIn32BitValues)
 {
-    MarkListDirty(self, kDirtyCompute);
+    MarkListDirtyFast(self, kDirtyCompute);
     return ScarlettCommandList::SetComputeRoot32BitConstantX(
         self, rootParameterIndex, srcData, destOffsetIn32BitValues);
 }
@@ -2391,7 +2536,7 @@ void STDMETHODCALLTYPE VTableSetComputeRoot32BitConstantsX(
     ScarlettCommandList* self, UINT rootParameterIndex, UINT num32BitValues,
     const void* pSrcData, UINT destOffsetIn32BitValues)
 {
-    MarkListDirty(self, kDirtyCompute);
+    MarkListDirtyFast(self, kDirtyCompute);
     return ScarlettCommandList::SetComputeRoot32BitConstantsX(
         self, rootParameterIndex, num32BitValues, pSrcData, destOffsetIn32BitValues);
 }
@@ -2399,21 +2544,21 @@ void STDMETHODCALLTYPE VTableSetComputeRoot32BitConstantsX(
 void STDMETHODCALLTYPE VTableSetComputeRootCbvX(
     ScarlettCommandList* self, UINT rootParameterIndex, UINT64 bufferLocation)
 {
-    MarkListDirty(self, kDirtyCompute);
+    MarkListDirtyFast(self, kDirtyCompute);
     return ScarlettCommandList::SetComputeRootCbvX(self, rootParameterIndex, bufferLocation);
 }
 
 void STDMETHODCALLTYPE VTableSetComputeRootSrvX(
     ScarlettCommandList* self, UINT rootParameterIndex, UINT64 bufferLocation)
 {
-    MarkListDirty(self, kDirtyCompute);
+    MarkListDirtyFast(self, kDirtyCompute);
     return ScarlettCommandList::SetComputeRootSrvX(self, rootParameterIndex, bufferLocation);
 }
 
 void STDMETHODCALLTYPE VTableSetComputeRootUavX(
     ScarlettCommandList* self, UINT rootParameterIndex, UINT64 bufferLocation)
 {
-    MarkListDirty(self, kDirtyCompute);
+    MarkListDirtyFast(self, kDirtyCompute);
     return ScarlettCommandList::SetComputeRootUavX(self, rootParameterIndex, bufferLocation);
 }
 
@@ -2431,9 +2576,13 @@ void STDMETHODCALLTYPE VTableExecuteIndirectX(
         self->RecordFailure("ExecuteIndirectX", 0x1E8, _ReturnAddress(), DXGI_ERROR_INVALID_CALL, maxCount);
         return;
     }
-    PrepareWorkAndMarkDirty(self, kDirtyDrawOrIndirect | kDirtyTransfers);
+    PrepareWorkAndMarkDirtyFast(self, kDirtyDrawOrIndirect | kDirtyTransfers);
     if (self->TryRecordTranslatedExecuteIndirect(
             cmdSig, maxCount, argBuffer, argOffset, countBuffer, countOffset)) {
+        if (self->desktopGfxCache.cmdList != nullptr) {
+            self->desktopGfxCache.InvalidatePso();
+            self->desktopGfxCache.InvalidateHeapsAndRoot();
+        }
         return;
     }
     // The translated recorder normally publishes the precise failure itself.
@@ -2499,6 +2648,7 @@ void STDMETHODCALLTYPE VTableStandardSetPipelineState(ScarlettCommandList* self,
         return;
     }
     self->desktop->SetPipelineState(native);
+    self->desktopGfxCache.InvalidatePso();
 }
 
 template<bool Graphics>
@@ -2547,9 +2697,13 @@ void STDMETHODCALLTYPE VTableExecuteBundle(ScarlettCommandList* self, ID3D12Grap
         }
         bundle = wrapper->desktop.Get();
     }
-    PrepareWorkAndMarkDirty(self, kDirtyIa | kDirtyDrawOrIndirect | kDirtyTransfers);
+    PrepareWorkAndMarkDirtyFast(self, kDirtyIa | kDirtyDrawOrIndirect | kDirtyTransfers);
     self->RestoreTextureStates();
     self->desktop->ExecuteBundle(bundle);
+    if (self->desktopGfxCache.cmdList != nullptr) {
+        self->desktopGfxCache.InvalidatePso();
+        self->desktopGfxCache.InvalidateHeapsAndRoot();
+    }
 }
 
 // All unsupported GDKX recording entries preserve their verified x64

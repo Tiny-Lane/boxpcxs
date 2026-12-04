@@ -7,7 +7,6 @@
 #include "../d3d12_xs_internal.h"
 #include "../uma/uma_buffer_refresh.h"
 #include "uav_shadow_copy.h"
-#include "../../translated/translated_ambient_pass.h"
 
 #include <array>
 #include <climits>
@@ -359,49 +358,8 @@ struct OptResolvedTableInfo {
     bool cbvVerified = false;
 };
 
-struct AmbientBoundTable {
-    bool bound = false;
-    UINT64 titleHandle = 0ull;
-    UINT heapIndex = 0u;
-    UINT resolvedCount = 0u;
-    bool hasPrefetchedToken = false;
-    UINT prefetchedDescIndex = 0u;
-    pc_compat::ScarlettDescriptorBridge::CpuMirrorToken prefetchedToken{};
-};
-
-bool RetainObjectForAmbientPassTrampoline(void* ctx, IUnknown* obj) noexcept;
-
 bool IsBvh4Constructor(
     const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry& pso) noexcept;
-
-bool TryResolveAmbientTableView(
-    const pc_compat::ScarlettDescriptorBridge* descriptors,
-    ID3D12DescriptorHeap* viewHeap,
-    UINT descriptorIncrement,
-    UINT viewHeapSize,
-    const std::array<AmbientBoundTable, 4u>& ambientTables,
-    pc_compat::ScarlettTranslatedAmbientPass::TableSlotRef slotRef,
-    bool expectUav,
-    D3D12_RESOURCE_DESC& outResDesc,
-    DXGI_FORMAT& outViewFormat,
-    D3D12_GPU_DESCRIPTOR_HANDLE& outGpuHandle,
-    ComPtr<ID3D12Resource>* outResource = nullptr,
-    UINT* outFirstMip = nullptr) noexcept;
-
-bool TryFindAmbientDepthFallbackView(
-    const pc_compat::ScarlettDescriptorBridge* descriptors,
-    ID3D12DescriptorHeap* viewHeap,
-    UINT descriptorIncrement,
-    UINT viewHeapSize,
-    const std::array<AmbientBoundTable, 4u>& ambientTables,
-    pc_compat::ScarlettTranslatedAmbientPass::TableSlotRef preferredSlot,
-    UINT64 targetWidth,
-    UINT targetHeight,
-    D3D12_RESOURCE_DESC& outResDesc,
-    DXGI_FORMAT& outViewFormat,
-    D3D12_GPU_DESCRIPTOR_HANDLE& outGpuHandle,
-    ComPtr<ID3D12Resource>* outResource = nullptr,
-    UINT* outFirstMip = nullptr) noexcept;
 
 using OptDirectUavShadowTable = OptComputeListState::DirectUavShadowTable;
 

@@ -339,10 +339,6 @@ public:
         ComputeTranslationDisposition disposition = ComputeTranslationDisposition::UnsupportedConsoleMicrocode;
         UINT creationSlot = 0u;
         ComputePsv0Counts psv0{};
-        translated_shader_cache::AmbientPassRole ambientRole =
-            translated_shader_cache::AmbientPassRole::None;
-        translated_shader_cache::LeftOutComputeFamily leftOutFamily =
-            translated_shader_cache::LeftOutComputeFamily::None;
     };
 
     HRESULT Register(
@@ -547,8 +543,6 @@ public:
     void NotifyFastTranslatedDesktopBind() noexcept;
 
     UINT64 DesktopStateEpoch() const noexcept { return desktopStateEpoch_; }
-    UINT64 StageNonConstEpoch() const noexcept { return stageNonConstEpoch_; }
-    UINT64 StageConstEpoch() const noexcept { return stageConstEpoch_; }
 
     struct StagedTableView {
         bool bound = false;
@@ -676,8 +670,6 @@ private:
     ID3D12RootSignature* lastDesktopRoot_ = nullptr;
     bool rootNeedsRebind_ = false;
     UINT64 desktopStateEpoch_ = 0ull;
-    UINT64 stageNonConstEpoch_ = 1ull;
-    UINT64 stageConstEpoch_ = 1ull;
     FallbackSamplerHeapCache fallbackSamplerHeap_;
     RecordingPointerSet<IUnknown> retainedIndex_;
     Microsoft::WRL::ComPtr<ID3D12Resource> transientReadShadowBuffer_;

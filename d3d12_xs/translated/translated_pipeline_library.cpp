@@ -2,6 +2,7 @@
 #include "translated_pso_internal.h"
 #include "translated_root_signature_cache.h"
 #include "pipeline_cache_file.h"
+#include "../../common/pc_compat_config.h"
 #include "../../common/runtime_context.h"
 
 #include <algorithm>
@@ -34,13 +35,7 @@ uint64_t ElapsedUs(Clock::time_point start) noexcept
 
 bool ReadDefaultEnabledEnvBool(const wchar_t* name) noexcept
 {
-    wchar_t buf[16]{};
-    const DWORD len = GetEnvironmentVariableW(
-        name, buf, static_cast<DWORD>(std::size(buf)));
-    if (len == 0u || len >= std::size(buf)) {
-        return true;
-    }
-    return !(len == 1u && buf[0] == L'0');
+    return pc_compat::ReadEnvBoolFlag(name, true);
 }
 
 bool IsHostRamLimited() noexcept
@@ -65,7 +60,18 @@ using pc_compat::runtime_context::IsTestProcess;
 
 constexpr size_t kMaxWarmGfxPairs = 8192u;
 constexpr size_t kMaxWarmGfxFileBytes = 2u * 1024u * 1024u;
-constexpr size_t kMaxActiveDedupEntries = 16384u;
+constexpr size_t kMaxActiveDedupPerShard = 16u;
+static_assert(kMaxActiveDedupPerShard > 0u);
+
+bool IsPsoExclusivelyOwned(ID3D12PipelineState* pso) noexcept
+{
+    if (!pso) {
+        return false;
+    }
+    const ULONG refs = pso->AddRef();
+    pso->Release();
+    return refs == 2u;
+}
 
 struct AtomicStageTiming {
     std::atomic<uint64_t> count{0ull};
@@ -113,32 +119,56 @@ bool IsStaticSamplerDiskCacheAllowedForVendor(uint32_t vendorId) noexcept
 
 // Configurable read-only ID3D12PipelineLibrary1 shard count. Spreading loads
 // across multiple read-only libraries created over the same mapped snapshot
-// bytes avoids single-library driver mutex serialization (VIctory-NVIDIA
-// pipeline/library.rs::shards).
-uint32_t ResolveConfiguredLibraryShardCount() noexcept
+// bytes avoids single-library driver mutex serialization during startup prewarm.
+// Small snapshots (< 4 MiB) stay single-shard; large snapshots (>= 256 MiB)
+// cap auto sharding to 2 to avoid multi-GiB driver library commit duplication,
+// and all read-only shards are released automatically once prewarm goes idle.
+constexpr size_t kMinPayloadBytesForAutoShards = 4u * 1024u * 1024u;
+constexpr size_t kLargePayloadBytesForTwoShardCap = 256u * 1024u * 1024u;
+constexpr uint64_t kReadOnlyShardIdleReleaseMs = 5000ull;
+
+uint32_t ResolveConfiguredLibraryShardCount(size_t payloadBytes) noexcept
 {
-    auto compute = []() noexcept -> uint32_t {
-        wchar_t buf[16]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_PSOLIB_SHARDS", buf, static_cast<DWORD>(std::size(buf)));
-        if (len > 0u && len < std::size(buf)) {
+    struct ShardPolicy {
+        uint32_t explicitOverride = 0u;
+        uint32_t autoDefault = 1u;
+    };
+    auto compute = []() noexcept -> ShardPolicy {
+        ShardPolicy policy{};
+        std::wstring envBuf;
+        if (pc_compat::ReadEnvString(L"PC_COMPAT_D3D12_PSOLIB_SHARDS", envBuf) && !envBuf.empty()) {
             wchar_t* end = nullptr;
-            const unsigned long parsed = std::wcstoul(buf, &end, 10);
+            const unsigned long parsed = std::wcstoul(envBuf.c_str(), &end, 10);
             if (end && *end == L'\0' && parsed >= 1ul) {
-                return static_cast<uint32_t>(std::clamp(parsed, 1ul, 16ul));
+                policy.explicitOverride = static_cast<uint32_t>(std::clamp(parsed, 1ul, 16ul));
+                policy.autoDefault = policy.explicitOverride;
+                return policy;
             }
         }
         const unsigned hw = std::thread::hardware_concurrency();
         if (pso_internal::IsHostRamLimited() || hw < 8u) {
-            return 1u;
+            policy.autoDefault = 1u;
+        } else {
+            policy.autoDefault = (hw >= 16u) ? 4u : 2u;
         }
-        return (hw >= 16u) ? 4u : 2u;
+        return policy;
     };
-    if (IsTestProcess()) {
-        return compute();
+    const ShardPolicy policy = IsTestProcess()
+        ? compute()
+        : [&]() noexcept -> const ShardPolicy& {
+              static const ShardPolicy cached = compute();
+              return cached;
+          }();
+    if (policy.explicitOverride != 0u) {
+        return policy.explicitOverride;
     }
-    static const uint32_t cached = compute();
-    return cached;
+    if (payloadBytes < kMinPayloadBytesForAutoShards) {
+        return 1u;
+    }
+    if (payloadBytes >= kLargePayloadBytesForTwoShardCap) {
+        return (std::min)(policy.autoDefault, 2u);
+    }
+    return policy.autoDefault;
 }
 
 HRESULT LastErrorHr() noexcept
@@ -669,11 +699,13 @@ struct TranslatedPipelineLibrary::Impl {
 #endif
     struct CachedPsoEntry {
         uint64_t descFingerprint = 0ull;
+        uint64_t lastUseSeq = 0ull;
         ComPtr<ID3D12PipelineState> pso;
     };
 
     struct alignas(64) LoadShard {
         std::mutex mutex;
+        uint64_t useSeq = 0ull;
         std::unordered_map<std::wstring, CachedPsoEntry, PipelineNameHash, std::equal_to<>> activePsos;
     };
 #ifdef _MSC_VER
@@ -684,12 +716,23 @@ struct TranslatedPipelineLibrary::Impl {
     HRESULT status = E_INVALIDARG;
     bool staticSamplerDiskCacheAllowed = false;
     bool warmOnDisk = false;
+    struct LazyReadOnlyShard {
+        std::atomic<ID3D12PipelineLibrary1*> ptr{nullptr};
+        std::atomic<bool> failed{false};
+        ComPtr<ID3D12PipelineLibrary1> owner;
+    };
+
     // Declaration order is safety-critical: D3D12 borrows the mapped snapshot
     // memory for the lifetime of library and readOnlyShards, so snapshot MUST
     // be declared before them so it is unmapped AFTER they are released.
     std::unique_ptr<MappedFile> snapshot;
     ComPtr<ID3D12PipelineLibrary1> library;
-    std::vector<ComPtr<ID3D12PipelineLibrary1>> readOnlyShards;
+    std::unique_ptr<LazyReadOnlyShard[]> readOnlyShards;
+    uint32_t configuredShardCount = 1u;
+    std::mutex readOnlyShardInitMutex;
+    std::atomic<uint32_t> activeLibraryLoads{0u};
+    std::atomic<uint32_t> materializedShardCount{1u};
+    std::atomic<uint64_t> lastReadOnlyShardUseMs{0ull};
     std::shared_mutex libraryMutex;
     std::array<LoadShard, 128> loadShards;
     std::unordered_set<std::wstring, PipelineNameHash, std::equal_to<>> names;
@@ -781,27 +824,21 @@ struct TranslatedPipelineLibrary::Impl {
                 if (SUCCEEDED(status)) {
                     warmOnDisk = true;
                     blobBytes.store(bytes, std::memory_order_relaxed);
-                    // Create additional read-only library shards over the same
-                    // mapped bytes so concurrent cache-load workers do not
-                    // serialize inside one ID3D12PipelineLibrary1 instance.
-                    const uint32_t targetShards = ResolveConfiguredLibraryShardCount();
+                    // Defer creating extra read-only ID3D12PipelineLibrary1 shards
+                    // until concurrent Load*Pipeline contention occurs, avoiding
+                    // eager multi-hundred-MiB driver cache duplication at startup.
+                    const uint32_t targetShards = ResolveConfiguredLibraryShardCount(bytes);
                     if (targetShards > 1u) {
-                        readOnlyShards.reserve(targetShards - 1u);
-                        for (uint32_t s = 1u; s < targetShards; ++s) {
-                            ComPtr<ID3D12PipelineLibrary1> shardLib;
-                            if (SUCCEEDED(device1->CreatePipelineLibrary(
-                                    payload, bytes, IID_PPV_ARGS(shardLib.GetAddressOf()))) &&
-                                shardLib) {
-                                readOnlyShards.push_back(std::move(shardLib));
-                            } else {
-                                break;
-                            }
+                        readOnlyShards.reset(new (std::nothrow) LazyReadOnlyShard[targetShards - 1u]);
+                        if (readOnlyShards) {
+                            configuredShardCount = targetShards;
                         }
                     }
                     return;
                 }
                 library.Reset();
-                readOnlyShards.clear();
+                readOnlyShards.reset();
+                configuredShardCount = 1u;
                 if (!IsStaleLibrary(status)) {
                     snapshot.reset();
                     return;
@@ -810,6 +847,175 @@ struct TranslatedPipelineLibrary::Impl {
             snapshot.reset();
         }
         status = device1->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(library.GetAddressOf()));
+    }
+
+    ID3D12PipelineLibrary1* EnsureReadOnlyShard(size_t roIdx) noexcept
+    {
+        if (!snapshot || !library || !readOnlyShards || roIdx + 1u >= configuredShardCount) {
+            return nullptr;
+        }
+        auto& slot = readOnlyShards[roIdx];
+        if (ID3D12PipelineLibrary1* existing = slot.ptr.load(std::memory_order_acquire)) {
+            return existing;
+        }
+        if (slot.failed.load(std::memory_order_acquire)) {
+            return nullptr;
+        }
+        const std::lock_guard initLock(readOnlyShardInitMutex);
+        if (ID3D12PipelineLibrary1* existing = slot.ptr.load(std::memory_order_relaxed)) {
+            return existing;
+        }
+        if (slot.failed.load(std::memory_order_relaxed)) {
+            return nullptr;
+        }
+        ComPtr<ID3D12Device1> device1;
+        if (FAILED(library->GetDevice(IID_PPV_ARGS(device1.GetAddressOf()))) || !device1) {
+            slot.failed.store(true, std::memory_order_release);
+            return nullptr;
+        }
+        const auto* payload = snapshot->data + sizeof(PipelineCacheHeader);
+        const size_t bytes = snapshot->size - sizeof(PipelineCacheHeader);
+        ComPtr<ID3D12PipelineLibrary1> shardLib;
+        if (SUCCEEDED(device1->CreatePipelineLibrary(
+                payload, bytes, IID_PPV_ARGS(shardLib.GetAddressOf()))) &&
+            shardLib) {
+            ID3D12PipelineLibrary1* raw = shardLib.Get();
+            slot.owner = std::move(shardLib);
+            slot.ptr.store(raw, std::memory_order_release);
+            lastReadOnlyShardUseMs.store(GetTickCount64(), std::memory_order_relaxed);
+            materializedShardCount.fetch_add(1u, std::memory_order_relaxed);
+            return raw;
+        }
+        slot.failed.store(true, std::memory_order_release);
+        return nullptr;
+    }
+
+    // Releases extra read-only ID3D12PipelineLibrary1 shards once prewarm burst
+    // concurrency subsides so multi-hundred-MiB driver library copies are not
+    // retained in process private commit throughout steady-state 3D gameplay.
+    void TrimIdleReadOnlyShards(bool force) noexcept
+    {
+        if (!readOnlyShards || configuredShardCount <= 1u ||
+            materializedShardCount.load(std::memory_order_relaxed) <= 1u) {
+            return;
+        }
+        if (!force) {
+            if (activeLibraryLoads.load(std::memory_order_acquire) != 0u) {
+                return;
+            }
+            const uint64_t lastUse = lastReadOnlyShardUseMs.load(std::memory_order_relaxed);
+            const uint64_t nowMs = GetTickCount64();
+            if (lastUse != 0ull && nowMs >= lastUse &&
+                (nowMs - lastUse) < kReadOnlyShardIdleReleaseMs) {
+                return;
+            }
+        }
+        std::unique_lock<std::shared_mutex> lock(libraryMutex, std::defer_lock);
+        if (force) {
+            lock.lock();
+        } else if (!lock.try_lock()) {
+            return;
+        }
+        if (materializedShardCount.load(std::memory_order_relaxed) <= 1u) {
+            return;
+        }
+        if (!force && activeLibraryLoads.load(std::memory_order_acquire) != 0u) {
+            return;
+        }
+        std::vector<ComPtr<ID3D12PipelineLibrary1>> released;
+        try {
+            released.reserve(configuredShardCount - 1u);
+        } catch (...) {
+        }
+        for (uint32_t i = 0u; i + 1u < configuredShardCount; ++i) {
+            auto& slot = readOnlyShards[i];
+            slot.ptr.store(nullptr, std::memory_order_release);
+            slot.failed.store(false, std::memory_order_release);
+            if (slot.owner) {
+                try {
+                    released.push_back(std::move(slot.owner));
+                } catch (...) {
+                    slot.owner.Reset();
+                }
+            }
+        }
+        materializedShardCount.store(1u, std::memory_order_release);
+        lock.unlock();
+        released.clear();
+    }
+
+    void InsertDedupPsoLocked(
+        LoadShard& shard,
+        std::wstring_view key,
+        uint64_t descFingerprint,
+        ComPtr<ID3D12PipelineState> pso,
+        ComPtr<ID3D12PipelineState>& outEvicted)
+    {
+        if (!pso || descFingerprint == 0ull) {
+            return;
+        }
+        const uint64_t seq = ++shard.useSeq;
+        if (const auto it = shard.activePsos.find(key); it != shard.activePsos.end()) {
+            if (!it->second.pso) {
+                it->second.descFingerprint = descFingerprint;
+                it->second.pso = std::move(pso);
+            }
+            it->second.lastUseSeq = seq;
+            return;
+        }
+        if (shard.activePsos.size() >= kMaxActiveDedupPerShard) {
+            auto victim = shard.activePsos.end();
+            bool victimExclusive = false;
+            uint64_t victimSeq = (std::numeric_limits<uint64_t>::max)();
+            for (auto it = shard.activePsos.begin(); it != shard.activePsos.end(); ++it) {
+                const bool exclusive = !it->second.pso || IsPsoExclusivelyOwned(it->second.pso.Get());
+                if (victim == shard.activePsos.end() ||
+                    (exclusive && !victimExclusive) ||
+                    (exclusive == victimExclusive && it->second.lastUseSeq < victimSeq)) {
+                    victim = it;
+                    victimExclusive = exclusive;
+                    victimSeq = it->second.lastUseSeq;
+                }
+            }
+            if (victim != shard.activePsos.end()) {
+                outEvicted = std::move(victim->second.pso);
+                shard.activePsos.erase(victim);
+                activeDedupEntries.fetch_sub(1, std::memory_order_relaxed);
+            }
+        }
+        if (shard.activePsos.try_emplace(
+                std::wstring(key), CachedPsoEntry{descFingerprint, seq, std::move(pso)}).second) {
+            activeDedupEntries.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    // Releases activePsos entries held solely by the dedup cache (COM refcount == 1)
+    // once prewarm finishes so unused prewarmed PSOs do not pin WDDM NonLocal memory
+    // or process private commit while remaining serialized inside ID3D12PipelineLibrary1.
+    void PruneUnreferencedDedupPsos() noexcept
+    {
+        std::vector<ComPtr<ID3D12PipelineState>> dropped;
+        for (auto& shard : loadShards) {
+            {
+                const std::lock_guard lock(shard.mutex);
+                for (auto it = shard.activePsos.begin(); it != shard.activePsos.end(); ) {
+                    if (!it->second.pso || IsPsoExclusivelyOwned(it->second.pso.Get())) {
+                        if (it->second.pso) {
+                            try {
+                                dropped.push_back(std::move(it->second.pso));
+                            } catch (...) {
+                                it->second.pso.Reset();
+                            }
+                        }
+                        it = shard.activePsos.erase(it);
+                        activeDedupEntries.fetch_sub(1, std::memory_order_relaxed);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            dropped.clear();
+        }
     }
 
     template <typename Load>
@@ -834,6 +1040,7 @@ struct TranslatedPipelineLibrary::Impl {
         const size_t slot = keyHash % loadShards.size();
         const auto start = Clock::now();
         auto& shard = loadShards[slot];
+        ComPtr<ID3D12PipelineState> evictedDedup;
         const std::lock_guard nameLock(shard.mutex);
         if (descFingerprint != 0ull) {
             const auto it = shard.activePsos.find(key);
@@ -841,6 +1048,7 @@ struct TranslatedPipelineLibrary::Impl {
                 it->second.descFingerprint == descFingerprint) {
                 const HRESULT qiHr = it->second.pso->QueryInterface(iid, out);
                 if (SUCCEEDED(qiHr) && *out) {
+                    it->second.lastUseSeq = ++shard.useSeq;
                     const uint64_t elapsed = pso_internal::ElapsedUs(start);
                     loadedCount.fetch_add(1, std::memory_order_relaxed);
                     lazyDedupHitCount.fetch_add(1, std::memory_order_relaxed);
@@ -866,38 +1074,52 @@ struct TranslatedPipelineLibrary::Impl {
             if (!snapshot && !names.contains(key)) {
                 hr = E_INVALIDARG;
             } else {
-                const size_t totalShards = 1u + readOnlyShards.size();
-                const size_t shardIdx = (totalShards > 1u) ? (keyHash % totalShards) : 0u;
-                if (shardIdx == 0u) {
-                    hr = load(library.Get());
-                } else {
-                    hr = load(readOnlyShards[shardIdx - 1u].Get());
-                    if ((FAILED(hr) || !*out) && names.contains(key)) {
-                        *out = nullptr;
-                        hr = load(library.Get());
+                struct ActiveLoadGuard {
+                    std::atomic<uint32_t>& counter;
+                    uint32_t concurrency = 1u;
+                    explicit ActiveLoadGuard(std::atomic<uint32_t>& c) noexcept
+                        : counter(c), concurrency(c.fetch_add(1u, std::memory_order_acq_rel) + 1u) {}
+                    ~ActiveLoadGuard() noexcept
+                    {
+                        counter.fetch_sub(1u, std::memory_order_release);
                     }
+                } loadGuard(activeLibraryLoads);
+
+                ID3D12PipelineLibrary1* targetLib = library.Get();
+                bool usedReadOnlyShard = false;
+                if (configuredShardCount > 1u && readOnlyShards && snapshot) {
+                    const size_t shardIdx = keyHash % configuredShardCount;
+                    if (shardIdx > 0u) {
+                        const size_t roIdx = shardIdx - 1u;
+                        ID3D12PipelineLibrary1* shardPtr =
+                            readOnlyShards[roIdx].ptr.load(std::memory_order_acquire);
+                        if (!shardPtr && loadGuard.concurrency > 1u) {
+                            shardPtr = EnsureReadOnlyShard(roIdx);
+                        }
+                        if (shardPtr) {
+                            targetLib = shardPtr;
+                            usedReadOnlyShard = true;
+                            lastReadOnlyShardUseMs.store(GetTickCount64(), std::memory_order_relaxed);
+                        }
+                    }
+                }
+                hr = load(targetLib);
+                if (usedReadOnlyShard && (FAILED(hr) || !*out) && names.contains(key)) {
+                    *out = nullptr;
+                    hr = load(library.Get());
                 }
             }
         }
         if (SUCCEEDED(hr) && *out) {
             loadedCount.fetch_add(1, std::memory_order_relaxed);
-            if (descFingerprint != 0ull &&
-                activeDedupEntries.load(std::memory_order_relaxed) < kMaxActiveDedupEntries) {
+            if (descFingerprint != 0ull) {
                 ComPtr<ID3D12PipelineState> pso;
                 if (IsEqualIID(iid, __uuidof(ID3D12PipelineState))) {
                     pso = static_cast<ID3D12PipelineState*>(*out);
                 } else {
                     (void)static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(pso.GetAddressOf()));
                 }
-                if (pso) {
-                    const auto [it, inserted] = shard.activePsos.try_emplace(
-                        std::wstring(key), CachedPsoEntry{descFingerprint, std::move(pso)});
-                    if (inserted) {
-                        activeDedupEntries.fetch_add(1, std::memory_order_relaxed);
-                    } else if (!it->second.pso) {
-                        it->second = CachedPsoEntry{descFingerprint, std::move(pso)};
-                    }
-                }
+                InsertDedupPsoLocked(shard, key, descFingerprint, std::move(pso), evictedDedup);
             }
         }
         const uint64_t elapsed = pso_internal::ElapsedUs(start);
@@ -909,20 +1131,16 @@ struct TranslatedPipelineLibrary::Impl {
     void RememberDedupPso(const wchar_t* name, ID3D12PipelineState* pso, uint64_t descFingerprint) noexcept
     try
     {
-        if (!name || !name[0] || !pso || descFingerprint == 0ull ||
-            activeDedupEntries.load(std::memory_order_relaxed) >= kMaxActiveDedupEntries) {
+        if (!name || !name[0] || !pso || descFingerprint == 0ull) {
             return;
         }
         const std::wstring_view key(name);
         const size_t slot = PipelineNameHash{}(key) % loadShards.size();
         auto& shard = loadShards[slot];
-        const std::lock_guard lock(shard.mutex);
-        const auto [it, inserted] = shard.activePsos.try_emplace(
-            std::wstring(key), CachedPsoEntry{descFingerprint, pso});
-        if (inserted) {
-            activeDedupEntries.fetch_add(1, std::memory_order_relaxed);
-        } else if (it->second.descFingerprint == descFingerprint && !it->second.pso) {
-            it->second.pso = pso;
+        ComPtr<ID3D12PipelineState> evictedDedup;
+        {
+            const std::lock_guard lock(shard.mutex);
+            InsertDedupPsoLocked(shard, key, descFingerprint, pso, evictedDedup);
         }
     }
     catch (...) {
@@ -1003,6 +1221,9 @@ struct TranslatedPipelineLibrary::Impl {
             initialBytes > static_cast<uint64_t>((std::numeric_limits<LONGLONG>::max)()) - sizeof(saved)) {
             return E_FAIL;
         }
+        // Shed extra read-only shards before mapping the temporary output snapshot
+        // so Save() does not overlap with multi-hundred-MiB read-only driver copies.
+        TrimIdleReadOnlyShards(/*force=*/true);
         {
             static std::atomic<uint64_t> tempSequence{0};
             temp.path = path;
@@ -1050,30 +1271,16 @@ struct TranslatedPipelineLibrary::Impl {
                 SIZE_T neededBytes = 0u;
                 {
                     const std::shared_lock libraryLock(libraryMutex);
-                    if (!forceRewrite && generation == savedGeneration) {
-                        return warmHr;
-                    }
+                    if (!forceRewrite && generation == savedGeneration) return warmHr;
                     neededBytes = library->GetSerializedSize();
-                    if (neededBytes == allocatedBytes) {
-                        writtenGeneration = generation;
-                        hr = library->Serialize(output.data + sizeof(saved), neededBytes);
-                        if (FAILED(hr)) {
-                            return hr;
-                        }
-                        saved.payloadBytes = neededBytes;
-                        serialized = true;
-                        break;
-                    }
-                    if (attempt == 2) {
-                        hr = remapOutput(neededBytes);
-                        if (FAILED(hr)) {
-                            return hr;
+                    if (neededBytes == allocatedBytes || attempt == 2) {
+                        if (neededBytes != allocatedBytes) {
+                            hr = remapOutput(neededBytes);
+                            if (FAILED(hr)) return hr;
                         }
                         writtenGeneration = generation;
                         hr = library->Serialize(output.data + sizeof(saved), neededBytes);
-                        if (FAILED(hr)) {
-                            return hr;
-                        }
+                        if (FAILED(hr)) return hr;
                         saved.payloadBytes = neededBytes;
                         serialized = true;
                         break;
@@ -1081,9 +1288,7 @@ struct TranslatedPipelineLibrary::Impl {
                 }
                 allocatedBytes = neededBytes;
                 hr = remapOutput(allocatedBytes);
-                if (FAILED(hr)) {
-                    return hr;
-                }
+                if (FAILED(hr)) return hr;
             }
             if (!serialized) {
                 return E_FAIL;
@@ -1117,48 +1322,18 @@ TranslatedPipelineLibrary::TranslatedPipelineLibrary(
     impl_->Open(device, cacheDirectory, driverVersion, flags, openExisting);
 }
 
-TranslatedPipelineLibrary::~TranslatedPipelineLibrary()
-{
-    SaveIfDirty(true);
-}
-
-HRESULT TranslatedPipelineLibrary::Status() const noexcept
-{
-    return impl_->status;
-}
-
-const std::filesystem::path& TranslatedPipelineLibrary::Path() const noexcept
-{
-    return impl_->path;
-}
-
-bool TranslatedPipelineLibrary::StaticSamplerDiskCacheAllowed() const noexcept
-{
-    return impl_->staticSamplerDiskCacheAllowed;
-}
-
-bool TranslatedPipelineLibrary::IsWarmLibrary() const noexcept
-{
-    return impl_->warmOnDisk;
-}
-
-bool TranslatedPipelineLibrary::IsWarmCacheServing() const noexcept
-{
-    return impl_->IsWarmServing();
-}
-
-uint32_t TranslatedPipelineLibrary::LibraryShardCount() const noexcept
-{
-    return static_cast<uint32_t>(1u + impl_->readOnlyShards.size());
-}
+TranslatedPipelineLibrary::~TranslatedPipelineLibrary() { SaveIfDirty(true); }
+HRESULT TranslatedPipelineLibrary::Status() const noexcept { return impl_->status; }
+const std::filesystem::path& TranslatedPipelineLibrary::Path() const noexcept { return impl_->path; }
+bool TranslatedPipelineLibrary::StaticSamplerDiskCacheAllowed() const noexcept { return impl_->staticSamplerDiskCacheAllowed; }
+bool TranslatedPipelineLibrary::IsWarmLibrary() const noexcept { return impl_->warmOnDisk; }
+bool TranslatedPipelineLibrary::IsWarmCacheServing() const noexcept { return impl_->IsWarmServing(); }
+uint32_t TranslatedPipelineLibrary::LibraryShardCount() const noexcept { return impl_->configuredShardCount; }
 
 bool TranslatedPipelineLibrary::CanUseDeterministicStaticSamplerKey(
     bool hasStaticSamplers, bool allStaticSamplersPrimed) const noexcept
 {
-    if (!hasStaticSamplers) {
-        return true;
-    }
-    return impl_->staticSamplerDiskCacheAllowed && allStaticSamplersPrimed;
+    return !hasStaticSamplers || (impl_->staticSamplerDiskCacheAllowed && allStaticSamplersPrimed);
 }
 
 PipelineLibraryTelemetry TranslatedPipelineLibrary::Telemetry() const noexcept
@@ -1181,7 +1356,7 @@ PipelineLibraryTelemetry TranslatedPipelineLibrary::Telemetry() const noexcept
     t.prewarmCompletedCount = impl_->prewarmCompletedCount.load(std::memory_order_relaxed);
     t.warmOnDisk = impl_->warmOnDisk;
     t.warmCacheServing = impl_->IsWarmServing();
-    t.libraryShardCount = static_cast<uint32_t>(1u + impl_->readOnlyShards.size());
+    t.libraryShardCount = impl_->materializedShardCount.load(std::memory_order_relaxed);
     t.queueWait = impl_->queueWaitTiming.Snapshot();
     t.prepare = impl_->prepareTiming.Snapshot();
     t.cacheLoad = impl_->cacheLoadTiming.Snapshot();
@@ -1238,9 +1413,7 @@ uint64_t TranslatedPipelineLibrary::FingerprintStreamDesc(
         h = detail::Fnv1a64Update(h, &type, sizeof(type));
         bool ok = false;
         switch (type) {
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE:
-            ok = AdvanceStreamSubobject<ID3D12RootSignature*>(base, desc.SizeInBytes, offset, h);
-            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE:        ok = AdvanceStreamSubobject<ID3D12RootSignature*>(base, desc.SizeInBytes, offset, h); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS:
@@ -1248,68 +1421,27 @@ uint64_t TranslatedPipelineLibrary::FingerprintStreamDesc(
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS:
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS:
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS:
-            ok = AdvanceStreamSubobject<D3D12_SHADER_BYTECODE>(base, desc.SizeInBytes, offset, h);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND:
-            ok = AdvanceStreamSubobject<D3D12_BLEND_DESC>(base, desc.SizeInBytes, offset, h);
-            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS:                    ok = AdvanceStreamSubobject<D3D12_SHADER_BYTECODE>(base, desc.SizeInBytes, offset, h); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND:                 ok = AdvanceStreamSubobject<D3D12_BLEND_DESC>(base, desc.SizeInBytes, offset, h); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK:
-            ok = AdvanceStreamSubobject<UINT>(base, desc.SizeInBytes, offset, h);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER:
-            ok = AdvanceStreamSubobject<D3D12_RASTERIZER_DESC>(base, desc.SizeInBytes, offset, h);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1:
-            ok = AdvanceStreamSubobject<D3D12_RASTERIZER_DESC1>(base, desc.SizeInBytes, offset, h);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2:
-            ok = AdvanceStreamSubobject<D3D12_RASTERIZER_DESC2>(base, desc.SizeInBytes, offset, h);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL:
-            ok = AdvanceStreamSubobject<D3D12_DEPTH_STENCIL_DESC>(base, desc.SizeInBytes, offset, h);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1:
-            ok = AdvanceStreamSubobject<D3D12_DEPTH_STENCIL_DESC1>(base, desc.SizeInBytes, offset, h);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2:
-            ok = AdvanceStreamSubobject<D3D12_DEPTH_STENCIL_DESC2>(base, desc.SizeInBytes, offset, h);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:
-            ok = AdvanceStreamSubobject<D3D12_INPUT_LAYOUT_DESC>(base, desc.SizeInBytes, offset, h);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT:
-            ok = AdvanceStreamSubobject<D3D12_STREAM_OUTPUT_DESC>(base, desc.SizeInBytes, offset, h);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE:
-            ok = AdvanceStreamSubobject<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>(base, desc.SizeInBytes, offset, h);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY:
-            ok = AdvanceStreamSubobject<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(base, desc.SizeInBytes, offset, h);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS:
-            ok = AdvanceStreamSubobject<D3D12_RT_FORMAT_ARRAY>(base, desc.SizeInBytes, offset, h);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT:
-            ok = AdvanceStreamSubobject<DXGI_FORMAT>(base, desc.SizeInBytes, offset, h);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC:
-            ok = AdvanceStreamSubobject<DXGI_SAMPLE_DESC>(base, desc.SizeInBytes, offset, h);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK:
-            ok = AdvanceStreamSubobject<UINT>(base, desc.SizeInBytes, offset, h);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO:
-            ok = AdvanceStreamSubobject<D3D12_CACHED_PIPELINE_STATE>(base, desc.SizeInBytes, offset, h);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS:
-            ok = AdvanceStreamSubobject<D3D12_PIPELINE_STATE_FLAGS>(base, desc.SizeInBytes, offset, h);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING:
-            ok = AdvanceStreamSubobject<D3D12_VIEW_INSTANCING_DESC>(base, desc.SizeInBytes, offset, h);
-            break;
-        default:
-            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK:             ok = AdvanceStreamSubobject<UINT>(base, desc.SizeInBytes, offset, h); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER:            ok = AdvanceStreamSubobject<D3D12_RASTERIZER_DESC>(base, desc.SizeInBytes, offset, h); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1:           ok = AdvanceStreamSubobject<D3D12_RASTERIZER_DESC1>(base, desc.SizeInBytes, offset, h); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2:           ok = AdvanceStreamSubobject<D3D12_RASTERIZER_DESC2>(base, desc.SizeInBytes, offset, h); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL:         ok = AdvanceStreamSubobject<D3D12_DEPTH_STENCIL_DESC>(base, desc.SizeInBytes, offset, h); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1:        ok = AdvanceStreamSubobject<D3D12_DEPTH_STENCIL_DESC1>(base, desc.SizeInBytes, offset, h); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2:        ok = AdvanceStreamSubobject<D3D12_DEPTH_STENCIL_DESC2>(base, desc.SizeInBytes, offset, h); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:          ok = AdvanceStreamSubobject<D3D12_INPUT_LAYOUT_DESC>(base, desc.SizeInBytes, offset, h); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT:         ok = AdvanceStreamSubobject<D3D12_STREAM_OUTPUT_DESC>(base, desc.SizeInBytes, offset, h); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE:    ok = AdvanceStreamSubobject<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>(base, desc.SizeInBytes, offset, h); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY:    ok = AdvanceStreamSubobject<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(base, desc.SizeInBytes, offset, h); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS: ok = AdvanceStreamSubobject<D3D12_RT_FORMAT_ARRAY>(base, desc.SizeInBytes, offset, h); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT:  ok = AdvanceStreamSubobject<DXGI_FORMAT>(base, desc.SizeInBytes, offset, h); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC:           ok = AdvanceStreamSubobject<DXGI_SAMPLE_DESC>(base, desc.SizeInBytes, offset, h); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO:            ok = AdvanceStreamSubobject<D3D12_CACHED_PIPELINE_STATE>(base, desc.SizeInBytes, offset, h); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS:                 ok = AdvanceStreamSubobject<D3D12_PIPELINE_STATE_FLAGS>(base, desc.SizeInBytes, offset, h); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING:       ok = AdvanceStreamSubobject<D3D12_VIEW_INSTANCING_DESC>(base, desc.SizeInBytes, offset, h); break;
+        default: break;
         }
         if (!ok) {
             h = detail::Fnv1a64Update(h, base + offset, desc.SizeInBytes - offset);
@@ -1422,57 +1554,22 @@ void TranslatedPipelineLibrary::RecordCompileMiss(uint64_t elapsedUs) noexcept
     impl_->totalCompileUs.fetch_add(elapsedUs, std::memory_order_relaxed);
     impl_->coldCompileTiming.Record(elapsedUs);
 }
-
-void TranslatedPipelineLibrary::RecordInFlightCoalesced() noexcept
-{
-    impl_->inFlightCoalescedCount.fetch_add(1, std::memory_order_relaxed);
-}
-
-void TranslatedPipelineLibrary::NoteLazyRegistered() noexcept
-{
-    impl_->lazyRegisteredCount.fetch_add(1, std::memory_order_relaxed);
-}
-
+void TranslatedPipelineLibrary::RecordInFlightCoalesced() noexcept { impl_->inFlightCoalescedCount.fetch_add(1, std::memory_order_relaxed); }
+void TranslatedPipelineLibrary::NoteLazyRegistered() noexcept { impl_->lazyRegisteredCount.fetch_add(1, std::memory_order_relaxed); }
 void TranslatedPipelineLibrary::NoteLazyMaterialized(bool cacheHit, bool dedupHit) noexcept
 {
     // 128-way dedup hits are already counted once at the authoritative point
     // inside Impl::TryLoad(); do not double-count lazyDedupHitCount here.
     (void)dedupHit;
     impl_->lazyMaterializedCount.fetch_add(1, std::memory_order_relaxed);
-    if (cacheHit) {
-        impl_->lazyCacheHitCount.fetch_add(1, std::memory_order_relaxed);
-    }
+    if (cacheHit) impl_->lazyCacheHitCount.fetch_add(1, std::memory_order_relaxed);
 }
-
-void TranslatedPipelineLibrary::NotePrewarmSubmitted() noexcept
-{
-    impl_->prewarmSubmittedCount.fetch_add(1, std::memory_order_relaxed);
-}
-
-void TranslatedPipelineLibrary::NotePrewarmCompleted() noexcept
-{
-    impl_->prewarmCompletedCount.fetch_add(1, std::memory_order_relaxed);
-}
-
-void TranslatedPipelineLibrary::RecordQueueWaitUs(uint64_t elapsedUs) noexcept
-{
-    impl_->queueWaitTiming.Record(elapsedUs);
-}
-
-void TranslatedPipelineLibrary::RecordPrepareUs(uint64_t elapsedUs) noexcept
-{
-    impl_->prepareTiming.Record(elapsedUs);
-}
-
-void TranslatedPipelineLibrary::RecordColdCompileUs(uint64_t elapsedUs) noexcept
-{
-    impl_->coldCompileTiming.Record(elapsedUs);
-}
-
-void TranslatedPipelineLibrary::RecordMemoryThrottleUs(uint64_t elapsedUs) noexcept
-{
-    impl_->memoryThrottleTiming.Record(elapsedUs);
-}
+void TranslatedPipelineLibrary::NotePrewarmSubmitted() noexcept { impl_->prewarmSubmittedCount.fetch_add(1, std::memory_order_relaxed); }
+void TranslatedPipelineLibrary::NotePrewarmCompleted() noexcept { impl_->prewarmCompletedCount.fetch_add(1, std::memory_order_relaxed); }
+void TranslatedPipelineLibrary::RecordQueueWaitUs(uint64_t elapsedUs) noexcept { impl_->queueWaitTiming.Record(elapsedUs); }
+void TranslatedPipelineLibrary::RecordPrepareUs(uint64_t elapsedUs) noexcept { impl_->prepareTiming.Record(elapsedUs); }
+void TranslatedPipelineLibrary::RecordColdCompileUs(uint64_t elapsedUs) noexcept { impl_->coldCompileTiming.Record(elapsedUs); }
+void TranslatedPipelineLibrary::RecordMemoryThrottleUs(uint64_t elapsedUs) noexcept { impl_->memoryThrottleTiming.Record(elapsedUs); }
 
 bool TranslatedPipelineLibrary::IsWarmCompute(const std::array<uint8_t, 32>& sha) const noexcept
 try { return impl_->warmCompute.Contains(ComputeUsageKey(sha)); }
@@ -1509,6 +1606,9 @@ void TranslatedPipelineLibrary::SaveUsageHistory() noexcept
 {
     (void)impl_->warmCompute.Save();
     (void)impl_->slowCompute.Save();
+    impl_->DrainPendingStores();
+    impl_->TrimIdleReadOnlyShards(/*force=*/false);
+    impl_->PruneUnreferencedDedupPsos();
 }
 
 } // namespace pc_compat::translated_shader_cache

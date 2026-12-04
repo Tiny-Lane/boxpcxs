@@ -1,11 +1,14 @@
 #include "d3d12_xs_internal.h"
+#include "device/device_resource_pools_cleanup.h"
 #include "../scarlett_command_allocator.h"
 #include "../scarlett_resource_bridge.h"
 #include "uma/uma_buffer_refresh.h"
+#include "../../common/pc_compat_hash.h"
 #include "../../common/title_hooks_abi.h"
 #include "../memory/scarlett_memory_domains.h"
 #include "../memory/scarlett_backing_budget.h"
 #include "../memory/scarlett_mapped_identity.h"
+#include "../memory/scarlett_resource_pool_core.h"
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../memory/scarlett_upload_policy.h"
 #include "../scarlett_gpu_written_tracker.h"
@@ -615,6 +618,102 @@ inline UINT ResolveConcreteSliceCount(UINT firstSlice, UINT requestedCount, UINT
 // Bounded per-device pool of Desktop ALLOW_UNORDERED_ACCESS buffers materialized on demand
 // for committed UMA buffer UAVs that were never registered through CreateResourceFromAddressX.
 // Uses weak_ptr<ResourceLifecycleState> so stale entries from destroyed devices are pruned
+struct DevAddrKey {
+    ID3D12Device* device = nullptr;
+    UINT64 addr = 0ull;
+    bool operator==(const DevAddrKey&) const noexcept = default;
+};
+
+struct DevAddrKeyHash {
+    size_t operator()(const DevAddrKey& k) const noexcept
+    {
+        return static_cast<size_t>(pc_compat::hash::SplitMix64(
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k.device)) ^
+            pc_compat::hash::FibHash64(k.addr)));
+    }
+};
+
+// Shared RAII entry for internal-L1-budgeted device-scoped resource caches.
+struct BudgetedDeviceEntry {
+    ID3D12Device* desktopDevice = nullptr;
+    std::weak_ptr<ResourceLifecycleState> lifeWeak;
+    ComPtr<ID3D12Resource> resource;
+    pc_compat::ScarlettResourceAddressRegistry::Registration registration;
+    UINT64 bytes = 0ull;
+    bool accountedInBudget = false;
+
+    BudgetedDeviceEntry() noexcept = default;
+    BudgetedDeviceEntry(
+        ID3D12Device* dev,
+        std::weak_ptr<ResourceLifecycleState> life,
+        ComPtr<ID3D12Resource> res,
+        pc_compat::ScarlettResourceAddressRegistry::Registration reg,
+        UINT64 entryBytes,
+        bool accounted) noexcept
+        : desktopDevice(dev),
+          lifeWeak(std::move(life)),
+          resource(std::move(res)),
+          registration(std::move(reg)),
+          bytes(entryBytes),
+          accountedInBudget(accounted) {}
+
+    BudgetedDeviceEntry(const BudgetedDeviceEntry&) = delete;
+    BudgetedDeviceEntry& operator=(const BudgetedDeviceEntry&) = delete;
+
+    BudgetedDeviceEntry(BudgetedDeviceEntry&& other) noexcept
+        : desktopDevice(other.desktopDevice),
+          lifeWeak(std::move(other.lifeWeak)),
+          resource(std::move(other.resource)),
+          registration(std::move(other.registration)),
+          bytes(other.bytes),
+          accountedInBudget(other.accountedInBudget)
+    {
+        other.desktopDevice = nullptr;
+        other.bytes = 0ull;
+        other.accountedInBudget = false;
+    }
+
+    BudgetedDeviceEntry& operator=(BudgetedDeviceEntry&& other) noexcept
+    {
+        if (this != &other) {
+            ReleaseBudget();
+            pc_compat::pool_core::SafeReleaseComOnTeardown(resource);
+            desktopDevice = other.desktopDevice;
+            lifeWeak = std::move(other.lifeWeak);
+            resource = std::move(other.resource);
+            registration = std::move(other.registration);
+            bytes = other.bytes;
+            accountedInBudget = other.accountedInBudget;
+            other.desktopDevice = nullptr;
+            other.bytes = 0ull;
+            other.accountedInBudget = false;
+        }
+        return *this;
+    }
+
+    ~BudgetedDeviceEntry() noexcept
+    {
+        ReleaseBudget();
+        pc_compat::pool_core::SafeReleaseComOnTeardown(resource);
+    }
+
+    [[nodiscard]] bool IsExpired() const noexcept { return lifeWeak.expired(); }
+    [[nodiscard]] ID3D12Device* DeviceKey() const noexcept { return desktopDevice; }
+    [[nodiscard]] UINT64 ByteSize() const noexcept { return bytes; }
+
+    void ReleaseBudget() noexcept
+    {
+        if (accountedInBudget && bytes > 0ull) {
+            if (auto life = lifeWeak.lock()) {
+                if (auto budget = life->vramBudget.lock()) {
+                    budget->RecordInternalL1Free(bytes);
+                }
+            }
+        }
+        accountedInBudget = false;
+    }
+};
+
 // without creating any COM/device reference cycles.
 class UmaBackedUavBufferPool final {
 public:
@@ -642,38 +741,15 @@ public:
         if (allocBytes == 0ull || allocBytes > kMaxSingleBytes) {
             return false;
         }
-
-        {
-            std::unique_lock<std::mutex> lock(mutex_);
-            inFlightCv_.wait(lock, [&]() noexcept {
-                return std::find(inFlightAddrs_.begin(), inFlightAddrs_.end(), titleAddr) ==
-                       inFlightAddrs_.end();
-            });
-            PruneExpiredLocked();
+        const auto isAlreadyRegistered = [&]() noexcept {
             pc_compat::ScarlettResourceAddressRegistry::SpanMetadata existing{};
-            if (self->resourceRegistry->TryPeekAnyMetadata(
-                    titleAddr, existing, D3D12_RESOURCE_DIMENSION_BUFFER)) {
-                return true;
-            }
-            try {
-                inFlightAddrs_.push_back(titleAddr);
-            } catch (...) {
-                return false;
-            }
+            return self->resourceRegistry->TryPeekAnyMetadata(
+                titleAddr, existing, D3D12_RESOURCE_DIMENSION_BUFFER);
+        };
+        auto gateGuard = inFlight_.TryEnter(titleAddr, isAlreadyRegistered);
+        if (!gateGuard.Active()) {
+            return isAlreadyRegistered();
         }
-        struct InFlightGuard {
-            UmaBackedUavBufferPool& pool;
-            UINT64 addr = 0ull;
-            ~InFlightGuard() noexcept
-            {
-                std::lock_guard<std::mutex> lock(pool.mutex_);
-                const auto it = std::find(pool.inFlightAddrs_.begin(), pool.inFlightAddrs_.end(), addr);
-                if (it != pool.inFlightAddrs_.end()) {
-                    pool.inFlightAddrs_.erase(it);
-                }
-                pool.inFlightCv_.notify_all();
-            }
-        } inFlightGuard{*this, titleAddr};
 
         const D3D12_HEAP_PROPERTIES heap{
             D3D12_HEAP_TYPE_DEFAULT,
@@ -693,14 +769,9 @@ public:
             D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
         ComPtr<ID3D12Resource> created;
-        const HRESULT hr = self->desktop->CreateCommittedResource(
-            &heap,
-            D3D12_HEAP_FLAG_NONE,
-            &desc,
-            D3D12_RESOURCE_STATE_COMMON,
-            nullptr,
-            IID_PPV_ARGS(created.GetAddressOf()));
-        if (FAILED(hr) || !created) {
+        if (FAILED(self->desktop->CreateCommittedResource(
+                &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+                nullptr, IID_PPV_ARGS(created.GetAddressOf()))) || !created) {
             return false;
         }
 
@@ -715,132 +786,36 @@ public:
                 /*skipIfAllZero=*/true));
         }
 
-        std::vector<Entry> evicted;
-        bool inserted = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            PruneExpiredLocked();
-            pc_compat::ScarlettResourceAddressRegistry::SpanMetadata existing{};
-            if (self->resourceRegistry->TryPeekAnyMetadata(
-                    titleAddr, existing, D3D12_RESOURCE_DIMENSION_BUFFER)) {
+        const DevAddrKey key{self->desktop.Get(), titleAddr};
+        return cache_.Upsert(
+            key,
+            allocBytes,
+            [&](BudgetedDeviceEntry*) noexcept { return isAlreadyRegistered(); },
+            [&](BudgetedDeviceEntry& outEntry) noexcept -> bool {
+                auto reg = self->resourceRegistry->Register(titleAddr, allocBytes, created.Get(), &desc);
+                if (!reg.Valid()) {
+                    return false;
+                }
+                const bool accountBudget = (self->vramBudget != nullptr);
+                if (accountBudget) {
+                    self->vramBudget->RecordInternalL1Alloc(allocBytes);
+                }
+                outEntry = BudgetedDeviceEntry(
+                    self->desktop.Get(), self->lifecycleState,
+                    std::move(created), std::move(reg), allocBytes, accountBudget);
                 return true;
-            }
-            while (!entries_.empty() &&
-                   (entries_.size() >= kMaxEntries || totalBytes_ + allocBytes > kMaxTotalBytes)) {
-                Entry victim = std::move(entries_.front());
-                entries_.pop_front();
-                totalBytes_ = (totalBytes_ >= victim.bytes) ? (totalBytes_ - victim.bytes) : 0ull;
-                try {
-                    evicted.push_back(std::move(victim));
-                } catch (...) {
-                }
-            }
-            auto reg = self->resourceRegistry->Register(titleAddr, allocBytes, created.Get(), &desc);
-            if (reg.Valid()) {
-                try {
-                    const bool accountBudget = (self->vramBudget != nullptr);
-                    entries_.emplace_back(
-                        self->lifecycleState,
-                        std::move(created),
-                        std::move(reg),
-                        allocBytes,
-                        accountBudget);
-                    if (accountBudget) {
-                        self->vramBudget->RecordInternalL1Alloc(allocBytes);
-                    }
-                    totalBytes_ += allocBytes;
-                    inserted = true;
-                } catch (...) {
-                }
-            }
-        }
-        evicted.clear();
-        return inserted;
+            });
+    }
+
+    void ReleaseForDevice(ID3D12Device* desktopDevice) noexcept
+    {
+        cache_.ReleaseForDevice(desktopDevice);
     }
 
 private:
-    struct Entry {
-        std::weak_ptr<ResourceLifecycleState> lifeWeak;
-        ComPtr<ID3D12Resource> resource;
-        pc_compat::ScarlettResourceAddressRegistry::Registration registration;
-        UINT64 bytes = 0ull;
-        bool accountedInBudget = false;
-
-        Entry(std::weak_ptr<ResourceLifecycleState> life,
-              ComPtr<ID3D12Resource> res,
-              pc_compat::ScarlettResourceAddressRegistry::Registration reg,
-              UINT64 entryBytes,
-              bool accounted) noexcept
-            : lifeWeak(std::move(life)),
-              resource(std::move(res)),
-              registration(std::move(reg)),
-              bytes(entryBytes),
-              accountedInBudget(accounted) {}
-
-        Entry(const Entry&) = delete;
-        Entry& operator=(const Entry&) = delete;
-
-        Entry(Entry&& other) noexcept
-            : lifeWeak(std::move(other.lifeWeak)),
-              resource(std::move(other.resource)),
-              registration(std::move(other.registration)),
-              bytes(other.bytes),
-              accountedInBudget(other.accountedInBudget)
-        {
-            other.bytes = 0ull;
-            other.accountedInBudget = false;
-        }
-
-        Entry& operator=(Entry&& other) noexcept
-        {
-            if (this != &other) {
-                ReleaseBudget();
-                lifeWeak = std::move(other.lifeWeak);
-                resource = std::move(other.resource);
-                registration = std::move(other.registration);
-                bytes = other.bytes;
-                accountedInBudget = other.accountedInBudget;
-                other.bytes = 0ull;
-                other.accountedInBudget = false;
-            }
-            return *this;
-        }
-
-        ~Entry() noexcept
-        {
-            ReleaseBudget();
-        }
-
-        void ReleaseBudget() noexcept
-        {
-            if (accountedInBudget && bytes > 0ull) {
-                if (auto life = lifeWeak.lock()) {
-                    if (auto budget = life->vramBudget.lock()) {
-                        budget->RecordInternalL1Free(bytes);
-                    }
-                }
-            }
-            accountedInBudget = false;
-        }
-    };
-
-    void PruneExpiredLocked() noexcept
-    {
-        for (auto it = entries_.begin(); it != entries_.end();) {
-            if (it->lifeWeak.expired()) {
-                totalBytes_ = (totalBytes_ >= it->bytes) ? (totalBytes_ - it->bytes) : 0ull;
-                it = entries_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
-
-    std::mutex mutex_;
-    std::condition_variable inFlightCv_;
-    std::vector<UINT64> inFlightAddrs_;
-    std::deque<Entry> entries_;
-    UINT64 totalBytes_ = 0ull;
+    pc_compat::pool_core::InFlightKeyGate<UINT64> inFlight_;
+    pc_compat::pool_core::KeyedResourceCache<DevAddrKey, BudgetedDeviceEntry, DevAddrKeyHash> cache_{
+        kMaxEntries, kMaxTotalBytes};
 };
 
 void InvalidateUmaTextureCacheForVa(
@@ -906,14 +881,15 @@ public:
             shadowDesc.Height,
             shadowDesc.DepthOrArraySize,
             shadowDesc.MipLevels};
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            PruneExpiredLocked();
-            for (const auto& e : entries_) {
-                if (e.key == key && e.resource) {
-                    return e.resource;
+        ComPtr<ID3D12Resource> cached;
+        if (cache_.Find(key, [&](const BudgetedDeviceEntry& e) noexcept {
+                if (e.resource) {
+                    cached = e.resource;
+                    return true;
                 }
-            }
+                return false;
+            })) {
+            return cached;
         }
         const auto allocInfo = self->desktop->GetResourceAllocationInfo(0u, 1u, &shadowDesc);
         const UINT64 allocBytes = (shadowDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
@@ -935,44 +911,35 @@ public:
                 ? D3D12_RESOURCE_STATE_COMMON
                 : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         ComPtr<ID3D12Resource> created;
-        const HRESULT hr = self->desktop->CreateCommittedResource(
-            &defaultHeap, D3D12_HEAP_FLAG_NONE, &shadowDesc, initialState,
-            nullptr, IID_PPV_ARGS(created.GetAddressOf()));
-        if (FAILED(hr) || !created) {
+        if (FAILED(self->desktop->CreateCommittedResource(
+                &defaultHeap, D3D12_HEAP_FLAG_NONE, &shadowDesc, initialState,
+                nullptr, IID_PPV_ARGS(created.GetAddressOf()))) || !created) {
             return nullptr;
         }
         static_cast<void>(created->SetName(L"Scarlett UAV colour twin"));
-        std::vector<Entry> evicted;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            PruneExpiredLocked();
-            for (const auto& e : entries_) {
-                if (e.key == key && e.resource) {
-                    return e.resource;
+
+        ComPtr<ID3D12Resource> existing;
+        cache_.Upsert(
+            key,
+            allocBytes,
+            [&](BudgetedDeviceEntry* cur) noexcept {
+                if (cur && cur->resource) {
+                    existing = cur->resource;
+                    return true;
                 }
-            }
-            while (!entries_.empty() &&
-                   (entries_.size() >= kMaxEntries || totalBytes_ + allocBytes > kMaxTotalBytes)) {
-                Entry victim = std::move(entries_.front());
-                entries_.pop_front();
-                totalBytes_ = (totalBytes_ >= victim.bytes) ? (totalBytes_ - victim.bytes) : 0ull;
-                try {
-                    evicted.push_back(std::move(victim));
-                } catch (...) {
-                }
-            }
-            try {
+                return false;
+            },
+            [&](BudgetedDeviceEntry& outEntry) noexcept -> bool {
                 const bool accountBudget = (self->vramBudget != nullptr);
-                entries_.emplace_back(self->lifecycleState, key, created, allocBytes, accountBudget);
                 if (accountBudget) {
                     self->vramBudget->RecordInternalL1Alloc(allocBytes);
                 }
-                totalBytes_ += allocBytes;
-            } catch (...) {
-            }
-        }
-        evicted.clear();
-        return created;
+                outEntry = BudgetedDeviceEntry(
+                    self->desktop.Get(), self->lifecycleState,
+                    created, {}, allocBytes, accountBudget);
+                return true;
+            });
+        return existing ? existing : created;
     }
 
     void EraseForSource(ID3D12Resource* sourceNative) noexcept
@@ -980,23 +947,14 @@ public:
         if (!sourceNative) {
             return;
         }
-        std::vector<Entry> removed;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            for (auto it = entries_.begin(); it != entries_.end();) {
-                if (it->key.source == sourceNative) {
-                    totalBytes_ = (totalBytes_ >= it->bytes) ? (totalBytes_ - it->bytes) : 0ull;
-                    try {
-                        removed.push_back(std::move(*it));
-                    } catch (...) {
-                    }
-                    it = entries_.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        }
-        removed.clear();
+        cache_.EraseIf([sourceNative](const Key& k, const BudgetedDeviceEntry&) noexcept {
+            return k.source == sourceNative;
+        });
+    }
+
+    void ReleaseForDevice(ID3D12Device* desktopDevice) noexcept
+    {
+        cache_.ReleaseForDevice(desktopDevice);
     }
 
 private:
@@ -1010,77 +968,23 @@ private:
         UINT16 mipLevels = 0u;
         bool operator==(const Key&) const noexcept = default;
     };
-
-    struct Entry {
-        std::weak_ptr<ResourceLifecycleState> lifeWeak;
-        Key key{};
-        ComPtr<ID3D12Resource> resource;
-        UINT64 bytes = 0ull;
-        bool accountedInBudget = false;
-
-        Entry(std::weak_ptr<ResourceLifecycleState> life, Key k, ComPtr<ID3D12Resource> res,
-              UINT64 entryBytes, bool accounted) noexcept
-            : lifeWeak(std::move(life)),
-              key(k),
-              resource(std::move(res)),
-              bytes(entryBytes),
-              accountedInBudget(accounted) {}
-        Entry(const Entry&) = delete;
-        Entry& operator=(const Entry&) = delete;
-        Entry(Entry&& other) noexcept
-            : lifeWeak(std::move(other.lifeWeak)),
-              key(other.key),
-              resource(std::move(other.resource)),
-              bytes(other.bytes),
-              accountedInBudget(other.accountedInBudget)
+    struct KeyHash {
+        size_t operator()(const Key& k) const noexcept
         {
-            other.bytes = 0ull;
-            other.accountedInBudget = false;
-        }
-        Entry& operator=(Entry&& other) noexcept
-        {
-            if (this != &other) {
-                ReleaseBudget();
-                lifeWeak = std::move(other.lifeWeak);
-                key = other.key;
-                resource = std::move(other.resource);
-                bytes = other.bytes;
-                accountedInBudget = other.accountedInBudget;
-                other.bytes = 0ull;
-                other.accountedInBudget = false;
-            }
-            return *this;
-        }
-        ~Entry() noexcept { ReleaseBudget(); }
-
-        void ReleaseBudget() noexcept
-        {
-            if (accountedInBudget && bytes > 0ull) {
-                if (auto life = lifeWeak.lock()) {
-                    if (auto budget = life->vramBudget.lock()) {
-                        budget->RecordInternalL1Free(bytes);
-                    }
-                }
-            }
-            accountedInBudget = false;
+            uint64_t h = pc_compat::hash::kFnv1a64OffsetBasis;
+            h = pc_compat::hash::Fnv1a64Value(h, reinterpret_cast<uintptr_t>(k.source));
+            h = pc_compat::hash::Fnv1a64Value(h, k.dim);
+            h = pc_compat::hash::Fnv1a64Value(h, k.format);
+            h = pc_compat::hash::Fnv1a64Value(h, k.width);
+            h = pc_compat::hash::Fnv1a64Value(h, k.height);
+            h = pc_compat::hash::Fnv1a64Value(h, k.depthOrArray);
+            h = pc_compat::hash::Fnv1a64Value(h, k.mipLevels);
+            return static_cast<size_t>(h);
         }
     };
 
-    void PruneExpiredLocked() noexcept
-    {
-        for (auto it = entries_.begin(); it != entries_.end();) {
-            if (it->lifeWeak.expired()) {
-                totalBytes_ = (totalBytes_ >= it->bytes) ? (totalBytes_ - it->bytes) : 0ull;
-                it = entries_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
-
-    std::mutex mutex_;
-    std::deque<Entry> entries_;
-    UINT64 totalBytes_ = 0ull;
+    pc_compat::pool_core::KeyedResourceCache<Key, BudgetedDeviceEntry, KeyHash> cache_{
+        kMaxEntries, kMaxTotalBytes};
 };
 
 // Bounded pool that materializes and registers UAV-capable host textures for placed
@@ -1229,37 +1133,15 @@ public:
             return false;
         }
 
-        {
-            std::unique_lock<std::mutex> lock(mutex_);
-            inFlightCv_.wait(lock, [&]() noexcept {
-                return std::find(inFlightAddrs_.begin(), inFlightAddrs_.end(), titleAddr) ==
-                       inFlightAddrs_.end();
-            });
-            PruneExpiredLocked();
+        const auto isAlreadyRegistered = [&]() noexcept {
             pc_compat::ScarlettResourceAddressRegistry::SpanMetadata existing{};
-            if (self->resourceRegistry->TryPeekAnyMetadata(titleAddr, existing, expectedDim) &&
-                existing.exactBase && existing.desc.Dimension == expectedDim) {
-                return true;
-            }
-            try {
-                inFlightAddrs_.push_back(titleAddr);
-            } catch (...) {
-                return false;
-            }
+            return self->resourceRegistry->TryPeekAnyMetadata(titleAddr, existing, expectedDim) &&
+                   existing.exactBase && existing.desc.Dimension == expectedDim;
+        };
+        auto gateGuard = inFlight_.TryEnter(titleAddr, isAlreadyRegistered);
+        if (!gateGuard.Active()) {
+            return isAlreadyRegistered();
         }
-        struct InFlightGuard {
-            UmaBackedUavTexturePool& pool;
-            UINT64 addr = 0ull;
-            ~InFlightGuard() noexcept
-            {
-                std::lock_guard<std::mutex> lock(pool.mutex_);
-                const auto it = std::find(pool.inFlightAddrs_.begin(), pool.inFlightAddrs_.end(), addr);
-                if (it != pool.inFlightAddrs_.end()) {
-                    pool.inFlightAddrs_.erase(it);
-                }
-                pool.inFlightCv_.notify_all();
-            }
-        } inFlightGuard{*this, titleAddr};
 
         const D3D12_HEAP_PROPERTIES defaultHeap{
             D3D12_HEAP_TYPE_DEFAULT,
@@ -1268,136 +1150,49 @@ public:
             1u,
             1u};
         ComPtr<ID3D12Resource> created;
-        const HRESULT hr = self->desktop->CreateCommittedResource(
-            &defaultHeap, D3D12_HEAP_FLAG_NONE, &texDesc, D3D12_RESOURCE_STATE_COMMON,
-            nullptr, IID_PPV_ARGS(created.GetAddressOf()));
-        if (FAILED(hr) || !created) {
+        if (FAILED(self->desktop->CreateCommittedResource(
+                &defaultHeap, D3D12_HEAP_FLAG_NONE, &texDesc, D3D12_RESOURCE_STATE_COMMON,
+                nullptr, IID_PPV_ARGS(created.GetAddressOf()))) || !created) {
             return false;
         }
         static_cast<void>(created->SetName(L"Scarlett UMA UAV backing texture"));
 
-        std::vector<Entry> evicted;
-        bool inserted = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            PruneExpiredLocked();
-            pc_compat::ScarlettResourceAddressRegistry::SpanMetadata existing{};
-            if (self->resourceRegistry->TryPeekAnyMetadata(titleAddr, existing, expectedDim) &&
-                existing.exactBase && existing.desc.Dimension == expectedDim) {
+        const DevAddrKey key{self->desktop.Get(), titleAddr};
+        bool reused = false;
+        const bool ok = cache_.Upsert(
+            key,
+            allocBytes,
+            [&](BudgetedDeviceEntry*) noexcept { return isAlreadyRegistered(); },
+            [&](BudgetedDeviceEntry& outEntry) noexcept -> bool {
+                auto reg = self->resourceRegistry->Register(titleAddr, allocBytes, created.Get(), &texDesc);
+                if (!reg.Valid()) {
+                    return false;
+                }
+                const bool accountBudget = (self->vramBudget != nullptr);
+                if (accountBudget) {
+                    self->vramBudget->RecordInternalL1Alloc(allocBytes);
+                }
+                outEntry = BudgetedDeviceEntry(
+                    self->desktop.Get(), self->lifecycleState,
+                    std::move(created), std::move(reg), allocBytes, accountBudget);
                 return true;
-            }
-            while (!entries_.empty() &&
-                   (entries_.size() >= kMaxEntries || totalBytes_ + allocBytes > kMaxTotalBytes)) {
-                Entry victim = std::move(entries_.front());
-                entries_.pop_front();
-                totalBytes_ = (totalBytes_ >= victim.bytes) ? (totalBytes_ - victim.bytes) : 0ull;
-                try {
-                    evicted.push_back(std::move(victim));
-                } catch (...) {
-                }
-            }
-            auto reg = self->resourceRegistry->Register(titleAddr, allocBytes, created.Get(), &texDesc);
-            if (reg.Valid()) {
-                try {
-                    const bool accountBudget = (self->vramBudget != nullptr);
-                    entries_.emplace_back(
-                        self->lifecycleState,
-                        std::move(created),
-                        std::move(reg),
-                        allocBytes,
-                        accountBudget);
-                    if (accountBudget) {
-                        self->vramBudget->RecordInternalL1Alloc(allocBytes);
-                    }
-                    totalBytes_ += allocBytes;
-                    inserted = true;
-                } catch (...) {
-                }
-            }
-        }
-        evicted.clear();
-        if (inserted) {
+            },
+            &reused);
+        if (ok && !reused) {
             InvalidateUmaTextureCacheForVa(self, titleAddr, allocBytes);
         }
-        return inserted;
+        return ok;
+    }
+
+    void ReleaseForDevice(ID3D12Device* desktopDevice) noexcept
+    {
+        cache_.ReleaseForDevice(desktopDevice);
     }
 
 private:
-    struct Entry {
-        std::weak_ptr<ResourceLifecycleState> lifeWeak;
-        ComPtr<ID3D12Resource> resource;
-        pc_compat::ScarlettResourceAddressRegistry::Registration registration;
-        UINT64 bytes = 0ull;
-        bool accountedInBudget = false;
-
-        Entry(std::weak_ptr<ResourceLifecycleState> life,
-              ComPtr<ID3D12Resource> res,
-              pc_compat::ScarlettResourceAddressRegistry::Registration reg,
-              UINT64 entryBytes,
-              bool accounted) noexcept
-            : lifeWeak(std::move(life)),
-              resource(std::move(res)),
-              registration(std::move(reg)),
-              bytes(entryBytes),
-              accountedInBudget(accounted) {}
-        Entry(const Entry&) = delete;
-        Entry& operator=(const Entry&) = delete;
-        Entry(Entry&& other) noexcept
-            : lifeWeak(std::move(other.lifeWeak)),
-              resource(std::move(other.resource)),
-              registration(std::move(other.registration)),
-              bytes(other.bytes),
-              accountedInBudget(other.accountedInBudget)
-        {
-            other.bytes = 0ull;
-            other.accountedInBudget = false;
-        }
-        Entry& operator=(Entry&& other) noexcept
-        {
-            if (this != &other) {
-                ReleaseBudget();
-                lifeWeak = std::move(other.lifeWeak);
-                resource = std::move(other.resource);
-                registration = std::move(other.registration);
-                bytes = other.bytes;
-                accountedInBudget = other.accountedInBudget;
-                other.bytes = 0ull;
-                other.accountedInBudget = false;
-            }
-            return *this;
-        }
-        ~Entry() noexcept { ReleaseBudget(); }
-
-        void ReleaseBudget() noexcept
-        {
-            if (accountedInBudget && bytes > 0ull) {
-                if (auto life = lifeWeak.lock()) {
-                    if (auto budget = life->vramBudget.lock()) {
-                        budget->RecordInternalL1Free(bytes);
-                    }
-                }
-            }
-            accountedInBudget = false;
-        }
-    };
-
-    void PruneExpiredLocked() noexcept
-    {
-        for (auto it = entries_.begin(); it != entries_.end();) {
-            if (it->lifeWeak.expired()) {
-                totalBytes_ = (totalBytes_ >= it->bytes) ? (totalBytes_ - it->bytes) : 0ull;
-                it = entries_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
-
-    std::mutex mutex_;
-    std::condition_variable inFlightCv_;
-    std::vector<UINT64> inFlightAddrs_;
-    std::deque<Entry> entries_;
-    UINT64 totalBytes_ = 0ull;
+    pc_compat::pool_core::InFlightKeyGate<UINT64> inFlight_;
+    pc_compat::pool_core::KeyedResourceCache<DevAddrKey, BudgetedDeviceEntry, DevAddrKeyHash> cache_{
+        kMaxEntries, kMaxTotalBytes};
 };
 
 
@@ -1423,7 +1218,7 @@ public:
         ComPtr<ID3D12Resource>& outResource) noexcept
     {
         outResource.Reset();
-        if (!self || !self->desktop || titleStartAddr < 0x10000ull ||
+        if (!self || !self->desktop || !self->lifecycleState || titleStartAddr < 0x10000ull ||
             titleStartAddr >= 0x800000000000ull ||
             spanBytes == 0ull || spanBytes > kMaxSingleBytes) {
             return false;
@@ -1432,63 +1227,47 @@ public:
         if (alignedBytes == 0ull || alignedBytes > kMaxSingleBytes) {
             return false;
         }
-        std::vector<uint8_t> staging;
-        try {
-            staging.resize(static_cast<size_t>(spanBytes));
-        } catch (...) {
-            return false;
-        }
+
         // Walk 64 KiB Scarlett title pages individually because adjacent title pages can
-        // map to non-contiguous CPU alias pages.
+        // map to non-contiguous CPU alias pages. Stream through a 4 KiB L1 stack scratch
+        // buffer to avoid heap staging allocations and double copies.
         constexpr UINT64 kTitlePageBytes = 65536ull;
-        UINT64 copyCur = titleStartAddr;
-        UINT64 copyRem = spanBytes;
-        size_t dstOff = 0u;
-        while (copyRem > 0ull) {
-            const UINT64 pageRem = kTitlePageBytes - (copyCur & (kTitlePageBytes - 1ull));
-            const UINT64 chunk = (std::min)(copyRem, pageRem);
-            if (!FastSehCopyCurrentProcessMemory(
-                    staging.data() + dstOff,
-                    reinterpret_cast<const void*>(static_cast<UINT_PTR>(copyCur)),
-                    static_cast<SIZE_T>(chunk))) {
-                const UINT64 aliased = pc_compat::TranslateScarlettUmaAlias(copyCur);
-                if (aliased == 0ull || aliased == copyCur ||
-                    !FastSehCopyCurrentProcessMemory(
-                        staging.data() + dstOff,
-                        reinterpret_cast<const void*>(static_cast<UINT_PTR>(aliased)),
-                        static_cast<SIZE_T>(chunk))) {
+        constexpr size_t kScratchBytes = 4096u;
+        alignas(16) uint8_t scratch[kScratchBytes];
+
+        pc_compat::hash::StreamFnv1a64 probeHasher{};
+        const bool cachedInScratch = (spanBytes <= kScratchBytes);
+        {
+            UINT64 copyCur = titleStartAddr;
+            UINT64 copyRem = spanBytes;
+            size_t scratchOff = 0u;
+            while (copyRem > 0ull) {
+                const UINT64 pageRem = kTitlePageBytes - (copyCur & (kTitlePageBytes - 1ull));
+                const size_t dstSpace = cachedInScratch ? (kScratchBytes - scratchOff) : kScratchBytes;
+                const UINT64 chunk = (std::min)(copyRem, (std::min)(pageRem, static_cast<UINT64>(dstSpace)));
+                uint8_t* dst = cachedInScratch ? (scratch + scratchOff) : scratch;
+                if (!ReadTitleChunk(copyCur, dst, static_cast<SIZE_T>(chunk))) {
                     return false;
                 }
+                probeHasher.Update(dst, static_cast<size_t>(chunk));
+                copyCur += chunk;
+                copyRem -= chunk;
+                if (cachedInScratch) {
+                    scratchOff += static_cast<size_t>(chunk);
+                }
             }
-            copyCur += chunk;
-            copyRem -= chunk;
-            dstOff += static_cast<size_t>(chunk);
         }
-        uint64_t contentHash = 14695981039346656037ull;
-        const size_t fullQwords = staging.size() / sizeof(uint64_t);
-        const uint8_t* ptr = staging.data();
-        for (size_t i = 0u; i < fullQwords; ++i) {
-            uint64_t q = 0ull;
-            std::memcpy(&q, ptr + i * sizeof(uint64_t), sizeof(q));
-            contentHash ^= q;
-            contentHash *= 1099511628211ull;
-        }
-        for (size_t i = fullQwords * sizeof(uint64_t); i < staging.size(); ++i) {
-            contentHash ^= ptr[i];
-            contentHash *= 1099511628211ull;
-        }
+        uint64_t contentHash = probeHasher.Digest();
 
         const Key key{self->desktop.Get(), titleStartAddr, alignedBytes};
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            const auto it = entries_.find(key);
-            if (it != entries_.end() && it->second.resource && it->second.mapped &&
-                it->second.contentHash == contentHash && it->second.validBytes == spanBytes) {
-                it->second.lastUse = ++clock_;
-                outResource = it->second.resource;
-                return true;
-            }
-            // Never overwrite a mapped UPLOAD buffer in place while GPU lists may still reference it.
+        if (cache_.Find(key, [&](const Entry& e) noexcept {
+                if (e.resource && e.mapped && e.contentHash == contentHash && e.validBytes == spanBytes) {
+                    outResource = e.resource;
+                    return true;
+                }
+                return false;
+            })) {
+            return true;
         }
 
         D3D12_HEAP_PROPERTIES heapProps{};
@@ -1516,99 +1295,161 @@ public:
         if (FAILED(created->Map(0u, &readRange, &mapped)) || !mapped) {
             return false;
         }
-        std::memcpy(mapped, staging.data(), static_cast<size_t>(spanBytes));
+        if (cachedInScratch) {
+            std::memcpy(mapped, scratch, static_cast<size_t>(spanBytes));
+        } else {
+            pc_compat::hash::StreamFnv1a64 uploadHasher{};
+            UINT64 copyCur = titleStartAddr;
+            UINT64 copyRem = spanBytes;
+            size_t dstOff = 0u;
+            while (copyRem > 0ull) {
+                const UINT64 pageRem = kTitlePageBytes - (copyCur & (kTitlePageBytes - 1ull));
+                const UINT64 chunk = (std::min)(copyRem, (std::min)(pageRem, static_cast<UINT64>(kScratchBytes)));
+                if (!ReadTitleChunk(copyCur, scratch, static_cast<SIZE_T>(chunk))) {
+                    created->Unmap(0u, nullptr);
+                    return false;
+                }
+                uploadHasher.Update(scratch, static_cast<size_t>(chunk));
+                std::memcpy(static_cast<uint8_t*>(mapped) + dstOff, scratch, static_cast<size_t>(chunk));
+                copyCur += chunk;
+                copyRem -= chunk;
+                dstOff += static_cast<size_t>(chunk);
+            }
+            contentHash = uploadHasher.Digest();
+        }
         if (alignedBytes > spanBytes) {
             std::memset(static_cast<uint8_t*>(mapped) + spanBytes, 0,
                         static_cast<size_t>(alignedBytes - spanBytes));
         }
 
-        std::vector<Entry> evicted;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            const auto it = entries_.find(key);
-            if (it != entries_.end() && it->second.resource && it->second.mapped) {
-                if (it->second.contentHash == contentHash && it->second.validBytes == spanBytes) {
-                    it->second.lastUse = ++clock_;
-                    outResource = it->second.resource;
-                    created->Unmap(0u, nullptr);
+        bool reusedExisting = false;
+        const bool committed = cache_.Upsert(
+            key,
+            alignedBytes,
+            [&](Entry* cur) noexcept {
+                if (cur && cur->resource && cur->mapped &&
+                    cur->contentHash == contentHash && cur->validBytes == spanBytes) {
+                    outResource = cur->resource;
                     return true;
                 }
-                totalBytes_ = (totalBytes_ >= it->second.bytes) ? (totalBytes_ - it->second.bytes) : 0ull;
-                try {
-                    evicted.push_back(std::move(it->second));
-                } catch (...) {
-                }
-                entries_.erase(it);
-            }
-            while ((entries_.size() >= kMaxEntries || totalBytes_ + alignedBytes > kMaxTotalBytes) &&
-                   !entries_.empty()) {
-                auto oldest = entries_.begin();
-                for (auto cur = entries_.begin(); cur != entries_.end(); ++cur) {
-                    if (cur->second.lastUse < oldest->second.lastUse) {
-                        oldest = cur;
-                    }
-                }
-                totalBytes_ = (totalBytes_ >= oldest->second.bytes) ? (totalBytes_ - oldest->second.bytes) : 0ull;
-                try {
-                    evicted.push_back(std::move(oldest->second));
-                } catch (...) {
-                }
-                entries_.erase(oldest);
-            }
-            try {
-                Entry entry{};
-                entry.resource = created;
-                entry.mapped = mapped;
-                entry.bytes = alignedBytes;
-                entry.validBytes = spanBytes;
-                entry.contentHash = contentHash;
-                entry.lastUse = ++clock_;
-                entries_.emplace(key, std::move(entry));
-                totalBytes_ += alignedBytes;
-            } catch (...) {
-                created->Unmap(0u, nullptr);
-            }
+                return false;
+            },
+            [&](Entry& outEntry) noexcept -> bool {
+                outEntry.desktopDevice = self->desktop.Get();
+                outEntry.lifeWeak = self->lifecycleState;
+                outEntry.resource = created;
+                outEntry.mapped = mapped;
+                outEntry.bytes = alignedBytes;
+                outEntry.validBytes = spanBytes;
+                outEntry.contentHash = contentHash;
+                return true;
+            },
+            &reusedExisting);
+        if (reusedExisting) {
+            created->Unmap(0u, nullptr);
+            return true;
         }
-        for (auto& e : evicted) {
-            if (e.resource && e.mapped) {
-                e.resource->Unmap(0u, nullptr);
-                e.mapped = nullptr;
-            }
+        if (!committed) {
+            pc_compat::pool_core::SafeUnmapIfSoleOwner(created.Get(), mapped);
         }
         outResource = std::move(created);
         return true;
     }
 
+    void ReleaseForDevice(ID3D12Device* desktopDevice) noexcept
+    {
+        cache_.ReleaseForDevice(desktopDevice);
+    }
+
 private:
+    static bool ReadTitleChunk(UINT64 titleCur, uint8_t* dst, SIZE_T chunk) noexcept
+    {
+        if (FastSehCopyCurrentProcessMemory(
+                dst, reinterpret_cast<const void*>(static_cast<UINT_PTR>(titleCur)), chunk)) {
+            return true;
+        }
+        const UINT64 aliased = pc_compat::TranslateScarlettUmaAlias(titleCur);
+        return aliased != 0ull && aliased != titleCur &&
+            FastSehCopyCurrentProcessMemory(
+                dst, reinterpret_cast<const void*>(static_cast<UINT_PTR>(aliased)), chunk);
+    }
+
     struct Key {
         ID3D12Device* device = nullptr;
         UINT64 titleAddr = 0ull;
         UINT64 alignedBytes = 0ull;
-        bool operator==(const Key& o) const noexcept
-        {
-            return device == o.device && titleAddr == o.titleAddr && alignedBytes == o.alignedBytes;
-        }
+        bool operator==(const Key&) const noexcept = default;
     };
     struct KeyHash {
         size_t operator()(const Key& k) const noexcept
         {
-            uint64_t h = reinterpret_cast<uintptr_t>(k.device) ^ (k.titleAddr * 0x9E3779B97F4A7C15ull);
-            h ^= k.alignedBytes + 0x9E3779B97F4A7C15ull + (h << 6u) + (h >> 2u);
+            uint64_t h = reinterpret_cast<uintptr_t>(k.device) ^ pc_compat::hash::FibHash64(k.titleAddr);
+            h ^= k.alignedBytes + pc_compat::hash::kFibHash64Multiplier + (h << 6u) + (h >> 2u);
             return static_cast<size_t>(h);
         }
     };
     struct Entry {
+        ID3D12Device* desktopDevice = nullptr;
+        std::weak_ptr<ResourceLifecycleState> lifeWeak;
         ComPtr<ID3D12Resource> resource;
         void* mapped = nullptr;
         UINT64 bytes = 0ull;
         UINT64 validBytes = 0ull;
         uint64_t contentHash = 0ull;
-        uint64_t lastUse = 0ull;
+
+        Entry() noexcept = default;
+        Entry(const Entry&) = delete;
+        Entry& operator=(const Entry&) = delete;
+        Entry(Entry&& other) noexcept
+            : desktopDevice(other.desktopDevice),
+              lifeWeak(std::move(other.lifeWeak)),
+              resource(std::move(other.resource)),
+              mapped(other.mapped),
+              bytes(other.bytes),
+              validBytes(other.validBytes),
+              contentHash(other.contentHash)
+        {
+            other.desktopDevice = nullptr;
+            other.mapped = nullptr;
+            other.bytes = 0ull;
+            other.validBytes = 0ull;
+        }
+        Entry& operator=(Entry&& other) noexcept
+        {
+            if (this != &other) {
+                ReleaseMappedAndCom();
+                desktopDevice = other.desktopDevice;
+                lifeWeak = std::move(other.lifeWeak);
+                resource = std::move(other.resource);
+                mapped = other.mapped;
+                bytes = other.bytes;
+                validBytes = other.validBytes;
+                contentHash = other.contentHash;
+                other.desktopDevice = nullptr;
+                other.mapped = nullptr;
+                other.bytes = 0ull;
+                other.validBytes = 0ull;
+            }
+            return *this;
+        }
+        ~Entry() noexcept { ReleaseMappedAndCom(); }
+
+        [[nodiscard]] bool IsExpired() const noexcept { return lifeWeak.expired(); }
+        [[nodiscard]] ID3D12Device* DeviceKey() const noexcept { return desktopDevice; }
+        [[nodiscard]] UINT64 ByteSize() const noexcept { return bytes; }
+
+        void ReleaseMappedAndCom() noexcept
+        {
+            if (resource && mapped) {
+                pc_compat::pool_core::SafeUnmapIfSoleOwner(resource.Get(), mapped);
+                mapped = nullptr;
+            }
+            pc_compat::pool_core::SafeReleaseComOnTeardown(resource);
+        }
     };
-    std::mutex mutex_;
-    std::unordered_map<Key, Entry, KeyHash> entries_;
-    UINT64 totalBytes_ = 0ull;
-    uint64_t clock_ = 0ull;
+
+    pc_compat::pool_core::KeyedResourceCache<Key, Entry, KeyHash> cache_{
+        kMaxEntries, kMaxTotalBytes};
 };
 
 // Handle buffer SRVs placed inside a registered native buffer whose offset violates desktop
@@ -3910,6 +3751,14 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::UnregisterPagePoolX(ScarlettDevice* se
     // Registration is coverage, not ownership of the XMem mapping or of
     // native resources already retained by submitted command lists.
     return self->addressRanges->Unregister(handle);
+}
+
+void ReleaseDeviceResourcePoolsForDevice(ID3D12Device* desktopDevice) noexcept
+{
+    UmaBackedUavBufferPool::Instance().ReleaseForDevice(desktopDevice);
+    ShadowUavTwinPool::Instance().ReleaseForDevice(desktopDevice);
+    UmaBackedUavTexturePool::Instance().ReleaseForDevice(desktopDevice);
+    UnalignedRawCpuUploadShadowPool::Instance().ReleaseForDevice(desktopDevice);
 }
 
 } // namespace pc_compat::d3d12_internal

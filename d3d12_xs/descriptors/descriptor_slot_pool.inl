@@ -24,23 +24,55 @@ inline void ScarlettDescriptorBridge::DynamicTablePool::Init(UINT baseSlot, UINT
     liveBucketSlots_.fill(0u);
     base = baseSlot;
     capacity = size;
-    runs_.assign(size, {});
-    endTags_.assign(size, 0u);
-    const UINT bucketCount =
-        (size + ((1u << kBucketShift) - 1u)) >> kBucketShift;
+    // Defer allocating the 8 MiB run/segment-tree metadata until the first
+    // actual dynamic slice lease so direct-only workloads pay zero commit.
+    std::vector<Run>().swap(runs_);
+    std::vector<UINT>().swap(endTags_);
+    std::vector<UINT>().swap(bucketHeads_);
+    std::vector<UINT>().swap(segMax_);
     segBase_ = 0u;
-    if (bucketCount != 0u) {
-        UINT p = 1u;
-        while (p < bucketCount) p <<= 1u;
-        segBase_ = p;
-    }
-    bucketHeads_.assign(bucketCount, kNone);
-    segMax_.assign(segBase_ ? (size_t{segBase_} * 2u) : 0u, 0u);
+    metadataInitialized_ = false;
     telemetry_ = {};
     telemetry_.minFreeSlots = size;
+    telemetry_.freeRunCount = (size != 0u) ? 1u : 0u;
     pressureDrainCalls_.store(0ull, std::memory_order_relaxed);
-    if (size) InsertFreeRun(0u, size);
     freeCount.store(size, std::memory_order_relaxed);
+}
+
+inline bool ScarlettDescriptorBridge::DynamicTablePool::EnsureMetadataInitializedLocked() noexcept
+{
+    if (metadataInitialized_) {
+        return true;
+    }
+    if (capacity == 0u) {
+        metadataInitialized_ = true;
+        return true;
+    }
+    try {
+        runs_.assign(capacity, {});
+        endTags_.assign(capacity, 0u);
+        const UINT bucketCount =
+            (capacity + ((1u << kBucketShift) - 1u)) >> kBucketShift;
+        segBase_ = 0u;
+        if (bucketCount != 0u) {
+            UINT p = 1u;
+            while (p < bucketCount) p <<= 1u;
+            segBase_ = p;
+        }
+        bucketHeads_.assign(bucketCount, kNone);
+        segMax_.assign(segBase_ ? (size_t{segBase_} * 2u) : 0u, 0u);
+    } catch (...) {
+        std::vector<Run>().swap(runs_);
+        std::vector<UINT>().swap(endTags_);
+        std::vector<UINT>().swap(bucketHeads_);
+        std::vector<UINT>().swap(segMax_);
+        segBase_ = 0u;
+        return false;
+    }
+    telemetry_.freeRunCount = 0u;
+    InsertFreeRun(0u, capacity);
+    metadataInitialized_ = true;
+    return true;
 }
 
 inline void ScarlettDescriptorBridge::DynamicTablePool::UpdateBucketMax(
@@ -93,6 +125,9 @@ inline void ScarlettDescriptorBridge::DynamicTablePool::RemoveFreeRun(UINT start
 
 inline UINT ScarlettDescriptorBridge::DynamicTablePool::LargestFreeRunLocked() const noexcept
 {
+    if (!metadataInitialized_) {
+        return capacity;
+    }
     return segMax_.size() > 1u ? segMax_[1] : 0u;
 }
 
@@ -197,8 +232,13 @@ inline bool ScarlettDescriptorBridge::DynamicTablePool::AllocateDynamicSlice(
 inline bool ScarlettDescriptorBridge::DynamicTablePool::TryAllocateLocked(
     UINT count, UINT& outBase, bool fromHighEnd) noexcept
 {
-    if (!count || count > freeCount.load(std::memory_order_relaxed) ||
-        segMax_.size() <= 1u || segMax_[1] < count) {
+    if (!count || count > freeCount.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    if (!EnsureMetadataInitializedLocked()) {
+        return false;
+    }
+    if (segMax_.size() <= 1u || segMax_[1] < count) {
         return false;
     }
     // Because coalesced free runs are disjoint, ordering by start address is
@@ -391,6 +431,10 @@ inline void ScarlettDescriptorBridge::DynamicTablePool::ReleaseLeaseSlice(
 inline void ScarlettDescriptorBridge::DynamicTablePool::ReleaseDynamicSliceLocked(
     UINT first, UINT count) noexcept
 {
+    if (!metadataInitialized_) {
+        OutputDebugStringA("Scarlett descriptor pool: invalid slice release\n");
+        return;
+    }
     const UINT offset = first - base;
     // A partially overlapping or interior release is invalid, even when
     // every descriptor in the requested interval happens to be allocated.

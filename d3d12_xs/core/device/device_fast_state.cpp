@@ -1,9 +1,13 @@
 #include "device_internal.h"
+#include "device_resource_pools_cleanup.h"
+#include "../translated_gfx/translated_gfx_internal.h"
+#include "../uma/uma_native_root_cbv.h"
 #include "../../memory/scarlett_translated_page_directory.h"
 #include "../../memory/scarlett_write_watch_journal.h"
 #include "../../scarlett_resource_bridge.h"
 #include "../../scarlett_sha256.h"
-#include "../../translated/translated_ambient_pass.h"
+#include "../../srv_backing/srv_backing_uma_texture.h"
+#include "../../srv_backing/srv_backing_upload.h"
 #include "../../translated/translated_depth_plane_blit.h"
 #include "../../translated/translated_root_signature_cache.h"
 
@@ -15,6 +19,10 @@ namespace pc_compat::d3d12_internal {
 void DumpDeviceRemovedForensics(ID3D12Device* dev, const char* contextTag) noexcept;
 void NoteSrvSlotInvalidatedShared(SIZE_T destination) noexcept;
 
+namespace cmdlist3d::uma_internal {
+void ReleaseCmdListStagingPoolsForDevice(ID3D12Device* device) noexcept;
+} // namespace cmdlist3d::uma_internal
+
 namespace device_detail {
 
 namespace {
@@ -24,51 +32,24 @@ constexpr GUID kDeviceFastRootSigSentinelGuid = {
     0x5b47c9d1u, 0x82a4u, 0x4e6fu,
     {0xb9u, 0x31u, 0x6fu, 0x8eu, 0x2cu, 0x1au, 0x4du, 0x73u}};
 
-class DeviceFastRootSigSentinel final : public IUnknown {
+class DeviceFastRootSigSentinel final
+    : public pc_compat::srv_backing::PrivateDataIUnknownBase<DeviceFastRootSigSentinel> {
 public:
     DeviceFastRootSigSentinel(
         std::weak_ptr<DeviceFastState> state,
         const void* rawPtr,
         const void* canonicalPtr) noexcept
-        : state_(std::move(state))
-        , rawPtr_(rawPtr)
-        , canonicalPtr_(canonicalPtr)
+        : state_(std::move(state)), rawPtr_(rawPtr), canonicalPtr_(canonicalPtr)
     {
-    }
-
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override
-    {
-        if (!ppvObject) {
-            return E_POINTER;
-        }
-        *ppvObject = nullptr;
-        if (IsEqualIID(riid, __uuidof(IUnknown))) {
-            AddRef();
-            *ppvObject = static_cast<IUnknown*>(this);
-            return S_OK;
-        }
-        return E_NOINTERFACE;
-    }
-
-    ULONG STDMETHODCALLTYPE AddRef() override
-    {
-        return refs_.fetch_add(1u, std::memory_order_relaxed) + 1u;
-    }
-
-    ULONG STDMETHODCALLTYPE Release() override
-    {
-        const ULONG remaining = refs_.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
-        if (remaining == 0u) {
-            if (auto state = state_.lock()) {
-                state->OnRootSignatureDestroyed(rawPtr_, canonicalPtr_);
-            }
-            delete this;
-        }
-        return remaining;
     }
 
 private:
-    std::atomic<ULONG> refs_{1u};
+    friend class pc_compat::srv_backing::PrivateDataIUnknownBase<DeviceFastRootSigSentinel>;
+    ~DeviceFastRootSigSentinel() noexcept
+    {
+        if (auto state = state_.lock()) state->OnRootSignatureDestroyed(rawPtr_, canonicalPtr_);
+    }
+
     std::weak_ptr<DeviceFastState> state_;
     const void* rawPtr_ = nullptr;
     const void* canonicalPtr_ = nullptr;
@@ -128,6 +109,29 @@ inline bool TryGetResourceDescWithoutMaterializing(
     return true;
 }
 
+inline void ClampMipSlice(UINT& mipSlice, UINT mips) noexcept
+{
+    if (mipSlice >= mips) mipSlice = mips - 1u;
+}
+
+inline void ClampArraySliceRange(UINT& first, UINT& count, UINT total) noexcept
+{
+    if (first >= total) first = total - 1u;
+    count = ResolveConcreteViewSliceCount(first, count, total);
+}
+
+inline void ClampPlaneSlice(UINT& planeSlice, DXGI_FORMAT fmt) noexcept
+{
+    planeSlice = (IsMultiPlaneDxgiFormat(fmt) && planeSlice <= 1u) ? planeSlice : 0u;
+}
+
+inline void Clamp3dSliceRange(UINT& mipSlice, UINT& firstW, UINT& wSize, UINT mips, UINT depth) noexcept
+{
+    ClampMipSlice(mipSlice, mips);
+    const UINT mipDepth = (std::max)(1u, depth >> mipSlice);
+    ClampArraySliceRange(firstW, wSize, mipDepth);
+}
+
 inline void ClampSrvDescToResource(
     const D3D12_RESOURCE_DESC& rdesc, D3D12_SHADER_RESOURCE_VIEW_DESC& desc) noexcept
 {
@@ -139,18 +143,10 @@ inline void ClampSrvDescToResource(
     const UINT mips = rdesc.MipLevels ? static_cast<UINT>(rdesc.MipLevels) : 1u;
     const UINT slices = rdesc.DepthOrArraySize ? static_cast<UINT>(rdesc.DepthOrArraySize) : 1u;
     const auto clampMipAndLod = [&](UINT& mostDetailed, UINT& mipLevels, float& minLod) noexcept {
-        if (mostDetailed >= mips) {
-            mostDetailed = mips - 1u;
-        }
+        ClampMipSlice(mostDetailed, mips);
         const UINT rem = mips - mostDetailed;
-        if (mipLevels == 0u) {
-            mipLevels = rem;
-        } else if (mipLevels != UINT_MAX && mipLevels > rem) {
-            mipLevels = rem;
-        }
-        if (!std::isfinite(minLod) || minLod < 0.0f) {
-            minLod = 0.0f;
-        }
+        if (mipLevels == 0u || (mipLevels != UINT_MAX && mipLevels > rem)) mipLevels = rem;
+        if (!std::isfinite(minLod) || minLod < 0.0f) minLod = 0.0f;
     };
     switch (desc.ViewDimension) {
     case D3D12_SRV_DIMENSION_TEXTURE1D:
@@ -158,29 +154,17 @@ inline void ClampSrvDescToResource(
         break;
     case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
         clampMipAndLod(desc.Texture1DArray.MostDetailedMip, desc.Texture1DArray.MipLevels, desc.Texture1DArray.ResourceMinLODClamp);
-        if (desc.Texture1DArray.FirstArraySlice >= slices) {
-            desc.Texture1DArray.FirstArraySlice = slices - 1u;
-        }
-        desc.Texture1DArray.ArraySize = ResolveConcreteViewSliceCount(
-            desc.Texture1DArray.FirstArraySlice, desc.Texture1DArray.ArraySize, slices);
+        ClampArraySliceRange(desc.Texture1DArray.FirstArraySlice, desc.Texture1DArray.ArraySize, slices);
         break;
     case D3D12_SRV_DIMENSION_TEXTURE2D:
         clampMipAndLod(desc.Texture2D.MostDetailedMip, desc.Texture2D.MipLevels, desc.Texture2D.ResourceMinLODClamp);
         break;
     case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
         clampMipAndLod(desc.Texture2DArray.MostDetailedMip, desc.Texture2DArray.MipLevels, desc.Texture2DArray.ResourceMinLODClamp);
-        if (desc.Texture2DArray.FirstArraySlice >= slices) {
-            desc.Texture2DArray.FirstArraySlice = slices - 1u;
-        }
-        desc.Texture2DArray.ArraySize = ResolveConcreteViewSliceCount(
-            desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize, slices);
+        ClampArraySliceRange(desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize, slices);
         break;
     case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY:
-        if (desc.Texture2DMSArray.FirstArraySlice >= slices) {
-            desc.Texture2DMSArray.FirstArraySlice = slices - 1u;
-        }
-        desc.Texture2DMSArray.ArraySize = ResolveConcreteViewSliceCount(
-            desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize, slices);
+        ClampArraySliceRange(desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize, slices);
         break;
     case D3D12_SRV_DIMENSION_TEXTURE3D:
         clampMipAndLod(desc.Texture3D.MostDetailedMip, desc.Texture3D.MipLevels, desc.Texture3D.ResourceMinLODClamp);
@@ -193,14 +177,11 @@ inline void ClampSrvDescToResource(
         if (desc.TextureCubeArray.First2DArrayFace >= slices) {
             desc.TextureCubeArray.First2DArrayFace = 0u;
         }
-        {
-            const UINT maxCubes = (slices - desc.TextureCubeArray.First2DArrayFace) / 6u;
-            if (maxCubes > 0u) {
-                if (desc.TextureCubeArray.NumCubes == 0u ||
-                    desc.TextureCubeArray.NumCubes == UINT_MAX ||
-                    desc.TextureCubeArray.NumCubes > maxCubes) {
-                    desc.TextureCubeArray.NumCubes = maxCubes;
-                }
+        if (const UINT maxCubes = (slices - desc.TextureCubeArray.First2DArrayFace) / 6u; maxCubes > 0u) {
+            if (desc.TextureCubeArray.NumCubes == 0u ||
+                desc.TextureCubeArray.NumCubes == UINT_MAX ||
+                desc.TextureCubeArray.NumCubes > maxCubes) {
+                desc.TextureCubeArray.NumCubes = maxCubes;
             }
         }
         break;
@@ -213,66 +194,16 @@ inline void ClampUavDescToResourceLocal(
     const D3D12_RESOURCE_DESC& rdesc, D3D12_UNORDERED_ACCESS_VIEW_DESC& desc) noexcept
 {
     if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
-        desc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
-        return;
-    }
+        desc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) return;
     const UINT mips = rdesc.MipLevels ? static_cast<UINT>(rdesc.MipLevels) : 1u;
     const UINT slices = rdesc.DepthOrArraySize ? static_cast<UINT>(rdesc.DepthOrArraySize) : 1u;
     switch (desc.ViewDimension) {
-    case D3D12_UAV_DIMENSION_TEXTURE1D:
-        if (desc.Texture1D.MipSlice >= mips) {
-            desc.Texture1D.MipSlice = mips - 1u;
-        }
-        break;
-    case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
-        if (desc.Texture1DArray.MipSlice >= mips) {
-            desc.Texture1DArray.MipSlice = mips - 1u;
-        }
-        if (desc.Texture1DArray.FirstArraySlice >= slices) {
-            desc.Texture1DArray.FirstArraySlice = slices - 1u;
-        }
-        desc.Texture1DArray.ArraySize = ResolveConcreteViewSliceCount(
-            desc.Texture1DArray.FirstArraySlice, desc.Texture1DArray.ArraySize, slices);
-        break;
-    case D3D12_UAV_DIMENSION_TEXTURE2D:
-        if (desc.Texture2D.MipSlice >= mips) {
-            desc.Texture2D.MipSlice = mips - 1u;
-        }
-        if (IsMultiPlaneDxgiFormat(rdesc.Format)) {
-            desc.Texture2D.PlaneSlice = (desc.Texture2D.PlaneSlice <= 1u) ? desc.Texture2D.PlaneSlice : 0u;
-        } else {
-            desc.Texture2D.PlaneSlice = 0u;
-        }
-        break;
-    case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
-        if (desc.Texture2DArray.MipSlice >= mips) {
-            desc.Texture2DArray.MipSlice = mips - 1u;
-        }
-        if (desc.Texture2DArray.FirstArraySlice >= slices) {
-            desc.Texture2DArray.FirstArraySlice = slices - 1u;
-        }
-        desc.Texture2DArray.ArraySize = ResolveConcreteViewSliceCount(
-            desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize, slices);
-        if (IsMultiPlaneDxgiFormat(rdesc.Format)) {
-            desc.Texture2DArray.PlaneSlice = (desc.Texture2DArray.PlaneSlice <= 1u) ? desc.Texture2DArray.PlaneSlice : 0u;
-        } else {
-            desc.Texture2DArray.PlaneSlice = 0u;
-        }
-        break;
-    case D3D12_UAV_DIMENSION_TEXTURE3D: {
-        if (desc.Texture3D.MipSlice >= mips) {
-            desc.Texture3D.MipSlice = mips - 1u;
-        }
-        const UINT mipDepth = (std::max)(1u, slices >> desc.Texture3D.MipSlice);
-        if (desc.Texture3D.FirstWSlice >= mipDepth) {
-            desc.Texture3D.FirstWSlice = mipDepth - 1u;
-        }
-        desc.Texture3D.WSize = ResolveConcreteViewSliceCount(
-            desc.Texture3D.FirstWSlice, desc.Texture3D.WSize, mipDepth);
-        break;
-    }
-    default:
-        break;
+    case D3D12_UAV_DIMENSION_TEXTURE1D:      ClampMipSlice(desc.Texture1D.MipSlice, mips); break;
+    case D3D12_UAV_DIMENSION_TEXTURE1DARRAY: ClampMipSlice(desc.Texture1DArray.MipSlice, mips); ClampArraySliceRange(desc.Texture1DArray.FirstArraySlice, desc.Texture1DArray.ArraySize, slices); break;
+    case D3D12_UAV_DIMENSION_TEXTURE2D:      ClampMipSlice(desc.Texture2D.MipSlice, mips); ClampPlaneSlice(desc.Texture2D.PlaneSlice, rdesc.Format); break;
+    case D3D12_UAV_DIMENSION_TEXTURE2DARRAY: ClampMipSlice(desc.Texture2DArray.MipSlice, mips); ClampArraySliceRange(desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize, slices); ClampPlaneSlice(desc.Texture2DArray.PlaneSlice, rdesc.Format); break;
+    case D3D12_UAV_DIMENSION_TEXTURE3D:      Clamp3dSliceRange(desc.Texture3D.MipSlice, desc.Texture3D.FirstWSlice, desc.Texture3D.WSize, mips, slices); break;
+    default: break;
     }
 }
 
@@ -280,124 +211,83 @@ inline void ClampRtvDescToResourceLocal(
     const D3D12_RESOURCE_DESC& rdesc, D3D12_RENDER_TARGET_VIEW_DESC& desc) noexcept
 {
     if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
-        desc.ViewDimension == D3D12_RTV_DIMENSION_BUFFER) {
-        return;
-    }
+        desc.ViewDimension == D3D12_RTV_DIMENSION_BUFFER) return;
     const UINT mips = rdesc.MipLevels ? static_cast<UINT>(rdesc.MipLevels) : 1u;
     const UINT slices = rdesc.DepthOrArraySize ? static_cast<UINT>(rdesc.DepthOrArraySize) : 1u;
     switch (desc.ViewDimension) {
-    case D3D12_RTV_DIMENSION_TEXTURE1D:
-        if (desc.Texture1D.MipSlice >= mips) {
-            desc.Texture1D.MipSlice = mips - 1u;
-        }
-        break;
-    case D3D12_RTV_DIMENSION_TEXTURE1DARRAY:
-        if (desc.Texture1DArray.MipSlice >= mips) {
-            desc.Texture1DArray.MipSlice = mips - 1u;
-        }
-        if (desc.Texture1DArray.FirstArraySlice >= slices) {
-            desc.Texture1DArray.FirstArraySlice = slices - 1u;
-        }
-        desc.Texture1DArray.ArraySize = ResolveConcreteViewSliceCount(
-            desc.Texture1DArray.FirstArraySlice, desc.Texture1DArray.ArraySize, slices);
-        break;
-    case D3D12_RTV_DIMENSION_TEXTURE2D:
-        if (desc.Texture2D.MipSlice >= mips) {
-            desc.Texture2D.MipSlice = mips - 1u;
-        }
-        if (IsMultiPlaneDxgiFormat(rdesc.Format)) {
-            desc.Texture2D.PlaneSlice = (desc.Texture2D.PlaneSlice <= 1u) ? desc.Texture2D.PlaneSlice : 0u;
-        } else {
-            desc.Texture2D.PlaneSlice = 0u;
-        }
-        break;
-    case D3D12_RTV_DIMENSION_TEXTURE2DARRAY:
-        if (desc.Texture2DArray.MipSlice >= mips) {
-            desc.Texture2DArray.MipSlice = mips - 1u;
-        }
-        if (desc.Texture2DArray.FirstArraySlice >= slices) {
-            desc.Texture2DArray.FirstArraySlice = slices - 1u;
-        }
-        desc.Texture2DArray.ArraySize = ResolveConcreteViewSliceCount(
-            desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize, slices);
-        if (IsMultiPlaneDxgiFormat(rdesc.Format)) {
-            desc.Texture2DArray.PlaneSlice = (desc.Texture2DArray.PlaneSlice <= 1u) ? desc.Texture2DArray.PlaneSlice : 0u;
-        } else {
-            desc.Texture2DArray.PlaneSlice = 0u;
-        }
-        break;
-    case D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY:
-        if (desc.Texture2DMSArray.FirstArraySlice >= slices) {
-            desc.Texture2DMSArray.FirstArraySlice = slices - 1u;
-        }
-        desc.Texture2DMSArray.ArraySize = ResolveConcreteViewSliceCount(
-            desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize, slices);
-        break;
-    case D3D12_RTV_DIMENSION_TEXTURE3D: {
-        if (desc.Texture3D.MipSlice >= mips) {
-            desc.Texture3D.MipSlice = mips - 1u;
-        }
-        const UINT mipDepth = (std::max)(1u, slices >> desc.Texture3D.MipSlice);
-        if (desc.Texture3D.FirstWSlice >= mipDepth) {
-            desc.Texture3D.FirstWSlice = mipDepth - 1u;
-        }
-        desc.Texture3D.WSize = ResolveConcreteViewSliceCount(
-            desc.Texture3D.FirstWSlice, desc.Texture3D.WSize, mipDepth);
-        break;
-    }
-    default:
-        break;
+    case D3D12_RTV_DIMENSION_TEXTURE1D:        ClampMipSlice(desc.Texture1D.MipSlice, mips); break;
+    case D3D12_RTV_DIMENSION_TEXTURE1DARRAY:   ClampMipSlice(desc.Texture1DArray.MipSlice, mips); ClampArraySliceRange(desc.Texture1DArray.FirstArraySlice, desc.Texture1DArray.ArraySize, slices); break;
+    case D3D12_RTV_DIMENSION_TEXTURE2D:        ClampMipSlice(desc.Texture2D.MipSlice, mips); ClampPlaneSlice(desc.Texture2D.PlaneSlice, rdesc.Format); break;
+    case D3D12_RTV_DIMENSION_TEXTURE2DARRAY:   ClampMipSlice(desc.Texture2DArray.MipSlice, mips); ClampArraySliceRange(desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize, slices); ClampPlaneSlice(desc.Texture2DArray.PlaneSlice, rdesc.Format); break;
+    case D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY: ClampArraySliceRange(desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize, slices); break;
+    case D3D12_RTV_DIMENSION_TEXTURE3D:        Clamp3dSliceRange(desc.Texture3D.MipSlice, desc.Texture3D.FirstWSlice, desc.Texture3D.WSize, mips, slices); break;
+    default: break;
     }
 }
 
 inline void ClampDsvDescToResourceLocal(
     const D3D12_RESOURCE_DESC& rdesc, D3D12_DEPTH_STENCIL_VIEW_DESC& desc) noexcept
 {
-    if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        return;
-    }
+    if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return;
     const UINT mips = rdesc.MipLevels ? static_cast<UINT>(rdesc.MipLevels) : 1u;
     const UINT slices = rdesc.DepthOrArraySize ? static_cast<UINT>(rdesc.DepthOrArraySize) : 1u;
     switch (desc.ViewDimension) {
-    case D3D12_DSV_DIMENSION_TEXTURE1D:
-        if (desc.Texture1D.MipSlice >= mips) {
-            desc.Texture1D.MipSlice = mips - 1u;
+    case D3D12_DSV_DIMENSION_TEXTURE1D:        ClampMipSlice(desc.Texture1D.MipSlice, mips); break;
+    case D3D12_DSV_DIMENSION_TEXTURE1DARRAY:   ClampMipSlice(desc.Texture1DArray.MipSlice, mips); ClampArraySliceRange(desc.Texture1DArray.FirstArraySlice, desc.Texture1DArray.ArraySize, slices); break;
+    case D3D12_DSV_DIMENSION_TEXTURE2D:        ClampMipSlice(desc.Texture2D.MipSlice, mips); break;
+    case D3D12_DSV_DIMENSION_TEXTURE2DARRAY:   ClampMipSlice(desc.Texture2DArray.MipSlice, mips); ClampArraySliceRange(desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize, slices); break;
+    case D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY: ClampArraySliceRange(desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize, slices); break;
+    default: break;
+    }
+}
+
+template <typename ProbeFn>
+inline bool QueryCachedTriStateBool(std::atomic<uint8_t>& slot, ID3D12Device* desktop, ProbeFn&& probe) noexcept
+{
+    const uint8_t state = slot.load(std::memory_order_acquire);
+    if (state != 0u) return state == 2u;
+    if (!desktop) return false;
+    const bool supported = probe(desktop);
+    slot.store(supported ? 2u : 1u, std::memory_order_release);
+    return supported;
+}
+
+template <typename DescT, typename ClampFn, typename DesktopCreateFn, typename BridgeCreateFn>
+inline void CreateAttachmentViewSafeImpl(
+    ScarlettDevice* self,
+    ID3D12Resource* resource,
+    const DescT* desc,
+    D3D12_CPU_DESCRIPTOR_HANDLE dest,
+    ScarlettFormatUse formatUse,
+    const char* kindTag,
+    ClampFn&& clampFn,
+    DesktopCreateFn&& desktopCreateFn,
+    BridgeCreateFn&& bridgeCreateFn) noexcept
+{
+    if (!self) return;
+    if (!self->descriptors) {
+        desktopCreateFn(pc_compat::ScarlettResource::Unwrap(resource), desc, dest);
+        return;
+    }
+    DescT translated{};
+    const DescT* effectiveDesc = desc;
+    if (desc && FastSehCopyCurrentProcessMemory(&translated, desc, sizeof(translated))) {
+        translated.Format = TranslateScarlettFormatToDesktop(translated.Format, formatUse);
+        D3D12_RESOURCE_DESC rdesc{};
+        if (TryGetResourceDescWithoutMaterializing(self, resource, rdesc)) {
+            clampFn(rdesc, translated);
         }
-        break;
-    case D3D12_DSV_DIMENSION_TEXTURE1DARRAY:
-        if (desc.Texture1DArray.MipSlice >= mips) {
-            desc.Texture1DArray.MipSlice = mips - 1u;
-        }
-        if (desc.Texture1DArray.FirstArraySlice >= slices) {
-            desc.Texture1DArray.FirstArraySlice = slices - 1u;
-        }
-        desc.Texture1DArray.ArraySize = ResolveConcreteViewSliceCount(
-            desc.Texture1DArray.FirstArraySlice, desc.Texture1DArray.ArraySize, slices);
-        break;
-    case D3D12_DSV_DIMENSION_TEXTURE2D:
-        if (desc.Texture2D.MipSlice >= mips) {
-            desc.Texture2D.MipSlice = mips - 1u;
-        }
-        break;
-    case D3D12_DSV_DIMENSION_TEXTURE2DARRAY:
-        if (desc.Texture2DArray.MipSlice >= mips) {
-            desc.Texture2DArray.MipSlice = mips - 1u;
-        }
-        if (desc.Texture2DArray.FirstArraySlice >= slices) {
-            desc.Texture2DArray.FirstArraySlice = slices - 1u;
-        }
-        desc.Texture2DArray.ArraySize = ResolveConcreteViewSliceCount(
-            desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize, slices);
-        break;
-    case D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY:
-        if (desc.Texture2DMSArray.FirstArraySlice >= slices) {
-            desc.Texture2DMSArray.FirstArraySlice = slices - 1u;
-        }
-        desc.Texture2DMSArray.ArraySize = ResolveConcreteViewSliceCount(
-            desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize, slices);
-        break;
-    default:
-        break;
+        effectiveDesc = &translated;
+    }
+    const HRESULT hr = bridgeCreateFn(resource, effectiveDesc, dest);
+    if (FAILED(hr) || Enabled(L"PC_COMPAT_D3D12_TRACE_ATTACHMENT_WRITES")) {
+        DescT snapshot{};
+        const bool readable = desc && FastSehCopyCurrentProcessMemory(&snapshot, desc, sizeof(snapshot));
+        pc_compat::Trace("[pc_compat] Scarlett attachment write kind=%s title=0x%llX resource=%p "
+                         "desc=%p descReadable=%u viewFormat=%u viewDimension=%u hr=0x%08lX",
+                         kindTag, static_cast<unsigned long long>(dest.ptr), resource, desc,
+                         readable ? 1u : 0u, static_cast<UINT>(snapshot.Format),
+                         static_cast<UINT>(snapshot.ViewDimension), static_cast<DWORD>(hr));
     }
 }
 
@@ -414,7 +304,9 @@ DeviceFastState::EnsureTranslatedPageDirectory(ScarlettDevice* self) noexcept
         translatedPageDirectoryAttempted = true;
         try {
             auto dir = std::make_shared<pc_compat::ScarlettTranslatedPageDirectory>();
-            const HRESULT hr = dir->Initialize(
+            // Defer the 16 MiB GPU page directory and fault buffer allocations
+            // until the first active slot-memory consumer binds a heap or BVH build.
+            const HRESULT hr = dir->ConfigureLazy(
                 self->desktop.Get(),
                 self->resourceRegistry,
                 self->addressRanges,
@@ -442,50 +334,27 @@ bool DeviceFastState::IsTranslatedSlotMemoryReadyForPsoGate(ScarlettDevice* self
 
 bool DeviceFastState::QueryDepthBoundsTestSupportedCached(ID3D12Device* desktop) noexcept
 {
-    const uint8_t state = depthBoundsTestSupport.load(std::memory_order_acquire);
-    if (state != 0u) {
-        return state == 2u;
-    }
-    if (!desktop) {
-        return false;
-    }
-    D3D12_FEATURE_DATA_D3D12_OPTIONS2 opt2{};
-    const bool supported =
-        SUCCEEDED(desktop->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &opt2, sizeof(opt2))) &&
-        opt2.DepthBoundsTestSupported != FALSE;
-    depthBoundsTestSupport.store(supported ? 2u : 1u, std::memory_order_release);
-    return supported;
+    return QueryCachedTriStateBool(depthBoundsTestSupport, desktop, [](ID3D12Device* dev) noexcept {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS2 opt2{};
+        return SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &opt2, sizeof(opt2))) &&
+               opt2.DepthBoundsTestSupported != FALSE;
+    });
 }
 
 bool DeviceFastState::QueryIndependentStencilMasksSupportedCached(ID3D12Device* desktop) noexcept
 {
-    const uint8_t state = independentStencilMaskSupport.load(std::memory_order_acquire);
-    if (state != 0u) {
-        return state == 2u;
-    }
-    if (!desktop) {
-        return false;
-    }
-    const bool supported = translated_gfx::SupportsIndependentStencilMasks(desktop);
-    independentStencilMaskSupport.store(supported ? 2u : 1u, std::memory_order_release);
-    return supported;
+    return QueryCachedTriStateBool(independentStencilMaskSupport, desktop, [](ID3D12Device* dev) noexcept {
+        return translated_gfx::SupportsIndependentStencilMasks(dev);
+    });
 }
 
 bool DeviceFastState::QueryMeshShaderSupportedCached(ID3D12Device* desktop) noexcept
 {
-    const uint8_t state = meshShaderSupport.load(std::memory_order_acquire);
-    if (state != 0u) {
-        return state == 2u;
-    }
-    if (!desktop) {
-        return false;
-    }
-    D3D12_FEATURE_DATA_D3D12_OPTIONS7 opt7{};
-    const bool supported =
-        SUCCEEDED(desktop->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &opt7, sizeof(opt7))) &&
-        opt7.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1;
-    meshShaderSupport.store(supported ? 2u : 1u, std::memory_order_release);
-    return supported;
+    return QueryCachedTriStateBool(meshShaderSupport, desktop, [](ID3D12Device* dev) noexcept {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS7 opt7{};
+        return SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &opt7, sizeof(opt7))) &&
+               opt7.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1;
+    });
 }
 
 std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> DeviceFastState::EnsureTranslatedCompiler(
@@ -804,9 +673,6 @@ std::shared_ptr<DeviceFastState> GetOrCreateDeviceFastStateShared(const Scarlett
                 reg.primaryDevice.store(self, std::memory_order_release);
             }
         }
-        if (resolved && self->desktop) {
-            resolved->EnsureDetilePsoWarmupStarted(self->desktop.Get());
-        }
         return resolved;
     } catch (...) {
         return nullptr;
@@ -850,9 +716,15 @@ void DestroyDeviceFastState(const ScarlettDevice* self) noexcept
         removed->Shutdown();
     }
     if (self->desktop) {
-        pc_compat::ScarlettTranslatedAmbientPass::ReleaseForDevice(self->desktop.Get());
-        pc_compat::ScarlettDepthPlaneBlitPass::ReleaseForDevice(self->desktop.Get());
-        pc_compat::translated_shader_cache::ReleaseDeviceTranslationCaches(self->desktop.Get());
+        ID3D12Device* const desktopDevice = self->desktop.Get();
+        pc_compat::d3d12_internal::ReleaseDeviceResourcePoolsForDevice(desktopDevice);
+        pc_compat::srv_backing::UmaUploadRecyclePool::Instance().ReleaseForDevice(desktopDevice);
+        pc_compat::d3d12_internal::translated_gfx_detail::ReleaseTranslatedIndirectCachesForDevice(desktopDevice);
+        pc_compat::d3d12_internal::cmdlist3d::uma_internal::ReleaseCmdListStagingPoolsForDevice(desktopDevice);
+        pc_compat::srv_backing::PlacedUmaTextureHeapPool::Instance().ReleaseForDevice(desktopDevice);
+        pc_compat::d3d12_internal::InvalidateNativeRootCbvBlocksForDevice(desktopDevice);
+        pc_compat::ScarlettDepthPlaneBlitPass::ReleaseForDevice(desktopDevice);
+        pc_compat::translated_shader_cache::ReleaseDeviceTranslationCaches(desktopDevice);
     }
 }
 
@@ -1311,39 +1183,15 @@ void STDMETHODCALLTYPE CreateRenderTargetViewSafe(
     const D3D12_RENDER_TARGET_VIEW_DESC* desc,
     D3D12_CPU_DESCRIPTOR_HANDLE dest)
 {
-    if (!self) {
-        return;
-    }
-    if (!self->descriptors) {
-        self->desktop->CreateRenderTargetView(pc_compat::ScarlettResource::Unwrap(resource), desc, dest);
-        return;
-    }
-    D3D12_RENDER_TARGET_VIEW_DESC translated{};
-    const D3D12_RENDER_TARGET_VIEW_DESC* effectiveDesc = desc;
-    if (desc && FastSehCopyCurrentProcessMemory(&translated, desc, sizeof(translated))) {
-        {
-            const DXGI_FORMAT mapped = TranslateScarlettFormatToDesktop(
-                translated.Format, ScarlettFormatUse::RenderTarget);
-            if (mapped != translated.Format) {
-                translated.Format = mapped;
-            }
-        }
-        D3D12_RESOURCE_DESC rdesc{};
-        if (TryGetResourceDescWithoutMaterializing(self, resource, rdesc)) {
-            ClampRtvDescToResourceLocal(rdesc, translated);
-        }
-        effectiveDesc = &translated;
-    }
-    const HRESULT hr = self->descriptors->CreateRenderTargetView(resource, effectiveDesc, dest);
-    if (FAILED(hr) || Enabled(L"PC_COMPAT_D3D12_TRACE_ATTACHMENT_WRITES")) {
-        D3D12_RENDER_TARGET_VIEW_DESC snapshot{};
-        const bool readable = desc && FastSehCopyCurrentProcessMemory(&snapshot, desc, sizeof(snapshot));
-        pc_compat::Trace("[pc_compat] Scarlett attachment write kind=RTV title=0x%llX resource=%p "
-                         "desc=%p descReadable=%u viewFormat=%u viewDimension=%u hr=0x%08lX",
-                         static_cast<unsigned long long>(dest.ptr), resource, desc,
-                         readable ? 1u : 0u, static_cast<UINT>(snapshot.Format),
-                         static_cast<UINT>(snapshot.ViewDimension), static_cast<DWORD>(hr));
-    }
+    CreateAttachmentViewSafeImpl(
+        self, resource, desc, dest, ScarlettFormatUse::RenderTarget, "RTV",
+        ClampRtvDescToResourceLocal,
+        [self](ID3D12Resource* r, const D3D12_RENDER_TARGET_VIEW_DESC* d, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+            self->desktop->CreateRenderTargetView(r, d, h);
+        },
+        [self](ID3D12Resource* r, const D3D12_RENDER_TARGET_VIEW_DESC* d, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+            return self->descriptors->CreateRenderTargetView(r, d, h);
+        });
 }
 
 void STDMETHODCALLTYPE CreateDepthStencilViewSafe(
@@ -1352,39 +1200,15 @@ void STDMETHODCALLTYPE CreateDepthStencilViewSafe(
     const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
     D3D12_CPU_DESCRIPTOR_HANDLE dest)
 {
-    if (!self) {
-        return;
-    }
-    if (!self->descriptors) {
-        self->desktop->CreateDepthStencilView(pc_compat::ScarlettResource::Unwrap(resource), desc, dest);
-        return;
-    }
-    D3D12_DEPTH_STENCIL_VIEW_DESC translated{};
-    const D3D12_DEPTH_STENCIL_VIEW_DESC* effectiveDesc = desc;
-    if (desc && FastSehCopyCurrentProcessMemory(&translated, desc, sizeof(translated))) {
-        {
-            const DXGI_FORMAT mapped = TranslateScarlettFormatToDesktop(
-                translated.Format, ScarlettFormatUse::DepthStencil);
-            if (mapped != translated.Format) {
-                translated.Format = mapped;
-            }
-        }
-        D3D12_RESOURCE_DESC rdesc{};
-        if (TryGetResourceDescWithoutMaterializing(self, resource, rdesc)) {
-            ClampDsvDescToResourceLocal(rdesc, translated);
-        }
-        effectiveDesc = &translated;
-    }
-    const HRESULT hr = self->descriptors->CreateDepthStencilView(resource, effectiveDesc, dest);
-    if (FAILED(hr) || Enabled(L"PC_COMPAT_D3D12_TRACE_ATTACHMENT_WRITES")) {
-        D3D12_DEPTH_STENCIL_VIEW_DESC snapshot{};
-        const bool readable = desc && FastSehCopyCurrentProcessMemory(&snapshot, desc, sizeof(snapshot));
-        pc_compat::Trace("[pc_compat] Scarlett attachment write kind=DSV title=0x%llX resource=%p "
-                         "desc=%p descReadable=%u viewFormat=%u viewDimension=%u hr=0x%08lX",
-                         static_cast<unsigned long long>(dest.ptr), resource, desc,
-                         readable ? 1u : 0u, static_cast<UINT>(snapshot.Format),
-                         static_cast<UINT>(snapshot.ViewDimension), static_cast<DWORD>(hr));
-    }
+    CreateAttachmentViewSafeImpl(
+        self, resource, desc, dest, ScarlettFormatUse::DepthStencil, "DSV",
+        ClampDsvDescToResourceLocal,
+        [self](ID3D12Resource* r, const D3D12_DEPTH_STENCIL_VIEW_DESC* d, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+            self->desktop->CreateDepthStencilView(r, d, h);
+        },
+        [self](ID3D12Resource* r, const D3D12_DEPTH_STENCIL_VIEW_DESC* d, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+            return self->descriptors->CreateDepthStencilView(r, d, h);
+        });
 }
 
 } // namespace device_detail

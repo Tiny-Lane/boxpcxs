@@ -381,6 +381,13 @@ public:
         return recycler_.TrimToBytes(targetBytes);
     }
 
+    void ReleaseForDevice(ID3D12Device* device) noexcept
+    {
+        if (device) {
+            recycler_.Clear();
+        }
+    }
+
 private:
     SmallReadbackStagingPool() noexcept
         : recycler_(pc_compat::pool_core::PooledBufferRecycler::Config{
@@ -505,10 +512,12 @@ struct UmaCopyStagingSlab {
 
 class UmaCopyStagingPool final {
 public:
-    static constexpr UINT64 kSlabBytes = 8ull * 1024ull * 1024ull;
+    static constexpr UINT64 kInitialSlabBytes = 1ull * 1024ull * 1024ull;
+    static constexpr UINT64 kMaxSlabBytes = 8ull * 1024ull * 1024ull;
+    static constexpr UINT64 kSlabGranularityBytes = 64ull * 1024ull;
     static constexpr UINT64 kFallbackBarCopyBytes = 64ull * 1024ull;
     static constexpr UINT64 kMaxOneShotBarCopyBytes = 64ull * 1024ull * 1024ull;
-    static constexpr size_t kFallbackMaxBarSlabs = 2u;
+    static constexpr UINT64 kFallbackMaxBarBudgetBytes = 16ull * 1024ull * 1024ull;
     static constexpr size_t kMaxIdleSlabsToKeep = 2u;
 
     static UmaCopyStagingPool& Instance() noexcept
@@ -534,9 +543,9 @@ public:
         if (!device || sizeBytes == 0ull) {
             return false;
         }
-        const auto headroom = pc_compat::QueryDynamicGpuUploadHeadroom(device, nullptr, kSlabBytes);
+        const auto headroom = pc_compat::QueryDynamicGpuUploadHeadroom(device, nullptr, kMaxSlabBytes);
         const UINT64 effectiveAlign = (alignment > 16ull) ? alignment : 16ull;
-        if (sizeBytes > kSlabBytes) {
+        if (sizeBytes > kMaxSlabBytes) {
             const bool tryOneShotBar =
                 allowBar &&
                 headroom.hardwareSupported &&
@@ -558,15 +567,13 @@ public:
 
         const UINT64 dynamicMaxBarCopyBytes =
             headroom.hasBudget ? headroom.maxBarCopyBytes : kFallbackBarCopyBytes;
-        const size_t dynamicMaxBarSlabs =
-            headroom.hasBudget
-                ? static_cast<size_t>(headroom.maxBarStagingBudgetBytes / kSlabBytes)
-                : kFallbackMaxBarSlabs;
+        const UINT64 dynamicMaxBarBudgetBytes =
+            headroom.hasBudget ? headroom.maxBarStagingBudgetBytes : kFallbackMaxBarBudgetBytes;
         const bool preferBar =
             allowBar &&
             headroom.hardwareSupported &&
             !headroom.localVramUnderPressure &&
-            dynamicMaxBarSlabs > 0u &&
+            dynamicMaxBarBudgetBytes >= kInitialSlabBytes &&
             sizeBytes <= dynamicMaxBarCopyBytes;
         std::lock_guard<std::mutex> lock(mutex_);
         ++useSeq_;
@@ -575,7 +582,7 @@ public:
         UINT64 chosenOffset = 0ull;
         UmaCopyStagingSlab* systemFallback = nullptr;
         UINT64 systemOffset = 0ull;
-        size_t barCount = 0u;
+        UINT64 barBytes = 0ull;
         size_t idleCount = 0u;
 
         for (auto& slab : slabs_) {
@@ -590,7 +597,9 @@ public:
             if (slab->deviceKey != device) {
                 continue;
             }
-            barCount += slab->isGpuUploadHeap ? 1u : 0u;
+            if (slab->isGpuUploadHeap) {
+                barBytes += slab->capacity;
+            }
             const UINT64 alignedOff = (slab->cursor + (effectiveAlign - 1ull)) & ~(effectiveAlign - 1ull);
             if (alignedOff <= slab->capacity && sizeBytes <= slab->capacity - alignedOff) {
                 if (slab->isGpuUploadHeap != preferBar) {
@@ -608,10 +617,19 @@ public:
             }
         }
 
+        // Grow pooled slabs geometrically (1 MiB -> 8 MiB) so light UMA copy workloads
+        // do not commit 8-16 MiB upfront.
+        const UINT64 roundedSize =
+            (sizeBytes + (kSlabGranularityBytes - 1ull)) & ~(kSlabGranularityBytes - 1ull);
+        const UINT64 targetSlabBytes =
+            (std::min)(kMaxSlabBytes, (std::max)(roundedSize, nextSlabBytes_));
+
         bool canCreateBar = false;
-        if (!chosen && preferBar && barCount < dynamicMaxBarSlabs) {
+        if (!chosen && preferBar &&
+            targetSlabBytes <= dynamicMaxBarBudgetBytes &&
+            barBytes <= dynamicMaxBarBudgetBytes - targetSlabBytes) {
             if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
-                canCreateBar = budget->HasLocalUploadRoom(kSlabBytes);
+                canCreateBar = budget->HasLocalUploadRoom(targetSlabBytes);
             } else if (!headroom.hasBudget) {
                 canCreateBar = true;
             }
@@ -621,12 +639,16 @@ public:
             chosenOffset = systemOffset;
         }
         if (!chosen) {
-            auto created = CreateSlab(device, canCreateBar);
+            auto created = CreateSlab(device, targetSlabBytes, canCreateBar);
             if (!created) {
                 return false;
             }
             if (created->isGpuUploadHeap) {
-                ++barCount;
+                barBytes += created->capacity;
+            }
+            if (nextSlabBytes_ < kMaxSlabBytes) {
+                const UINT64 grown = (std::max)(nextSlabBytes_, targetSlabBytes);
+                nextSlabBytes_ = (grown <= (kMaxSlabBytes / 2ull)) ? (grown * 2ull) : kMaxSlabBytes;
             }
             try {
                 slabs_.push_back(std::move(created));
@@ -646,13 +668,14 @@ public:
                                                    : g_umaCopySyncTelemetry.systemCopyBytes;
         stagedBytes.fetch_add(sizeBytes, std::memory_order_relaxed);
 
-        if (barCount > dynamicMaxBarSlabs) {
-            for (auto it = slabs_.begin(); it != slabs_.end() && barCount > dynamicMaxBarSlabs;) {
+        if (barBytes > dynamicMaxBarBudgetBytes) {
+            for (auto it = slabs_.begin(); it != slabs_.end() && barBytes > dynamicMaxBarBudgetBytes;) {
                 const auto& s = *it;
-                if (s && s.get() != chosen && s->isGpuUploadHeap && s->buffer &&
+                if (s && s.get() != chosen && s->deviceKey == device && s->isGpuUploadHeap && s->buffer &&
                     s->cursor == 0ull && pc_compat::pool_core::IsComExclusivelyOwned(s->buffer.Get())) {
+                    const UINT64 cap = s->capacity;
                     it = slabs_.erase(it);
-                    --barCount;
+                    barBytes = (barBytes >= cap) ? (barBytes - cap) : 0ull;
                     if (idleCount > 0u) {
                         --idleCount;
                     }
@@ -716,9 +739,38 @@ public:
                 }
                 slabs_.erase(victimIt);
             }
+            if (slabs_.empty()) {
+                nextSlabBytes_ = kInitialSlabBytes;
+            }
         }
         dropped.clear();
         return freedBytes;
+    }
+
+    void ReleaseForDevice(ID3D12Device* device) noexcept
+    {
+        if (!device) {
+            return;
+        }
+        std::vector<std::unique_ptr<UmaCopyStagingSlab>> dropped;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto it = slabs_.begin(); it != slabs_.end();) {
+                if (*it && (*it)->deviceKey == device) {
+                    try {
+                        dropped.push_back(std::move(*it));
+                    } catch (...) {
+                    }
+                    it = slabs_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (slabs_.empty()) {
+                nextSlabBytes_ = kInitialSlabBytes;
+            }
+        }
+        dropped.clear();
     }
 
 private:
@@ -768,11 +820,11 @@ private:
     }
 
     static std::unique_ptr<UmaCopyStagingSlab> CreateSlab(
-        ID3D12Device* device, bool tryGpuUpload) noexcept
+        ID3D12Device* device, UINT64 slabBytes, bool tryGpuUpload) noexcept
     {
         ComPtr<ID3D12Resource> buffer;
         bool usedGpuUpload = false;
-        if (FAILED(CreateUploadBuffer(device, kSlabBytes, tryGpuUpload,
+        if (FAILED(CreateUploadBuffer(device, slabBytes, tryGpuUpload,
                                       buffer, usedGpuUpload)) || !buffer) {
             return nullptr;
         }
@@ -789,14 +841,14 @@ private:
         slab->deviceKey = device;
         slab->buffer = std::move(buffer);
         slab->mapped = static_cast<std::byte*>(mappedPtr);
-        slab->capacity = kSlabBytes;
+        slab->capacity = slabBytes;
         slab->cursor = 0ull;
         slab->isGpuUploadHeap = usedGpuUpload;
         if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
             if (usedGpuUpload) {
-                budget->RecordPooledGpuUploadAlloc(kSlabBytes);
+                budget->RecordPooledGpuUploadAlloc(slabBytes);
             } else {
-                budget->RecordStagingAlloc(kSlabBytes);
+                budget->RecordStagingAlloc(slabBytes);
             }
             slab->budgetWeak = budget;
             slab->accountedInBudget = true;
@@ -844,6 +896,7 @@ private:
     std::mutex mutex_;
     std::vector<std::unique_ptr<UmaCopyStagingSlab>> slabs_;
     UINT64 useSeq_ = 0ull;
+    UINT64 nextSlabBytes_ = kInitialSlabBytes;
 };
 
 bool ComputePlacedFootprintCopySpan(
@@ -2177,6 +2230,15 @@ UINT64 TrimIdleCmdListStagingPools(UINT64 targetUploadBytes, UINT64 targetReadba
     const UINT64 freedUpload = UmaCopyStagingPool::Instance().TrimIdle(targetUploadBytes);
     const UINT64 freedReadback = SmallReadbackStagingPool::Instance().TrimToBytes(targetReadbackBytes);
     return freedUpload + freedReadback;
+}
+
+void ReleaseCmdListStagingPoolsForDevice(ID3D12Device* device) noexcept
+{
+    if (!device) {
+        return;
+    }
+    UmaCopyStagingPool::Instance().ReleaseForDevice(device);
+    SmallReadbackStagingPool::Instance().ReleaseForDevice(device);
 }
 
 } // namespace cmdlist3d::uma_internal

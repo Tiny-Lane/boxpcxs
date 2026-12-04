@@ -31,18 +31,13 @@ struct ScarlettGpuTimestampProfile {
     std::atomic<UINT64> frameSamples3d{0ull};
     std::atomic<UINT64> frameTicksSum3d{0ull};
     std::atomic<UINT64> frameTicksMax3d{0ull};
-    std::atomic<UINT64> frameLastTicks3d{0ull};
     std::atomic<UINT64> presentCopyTicksSum3d{0ull};
     std::atomic<UINT64> presentCopyTicksMax3d{0ull};
-    std::atomic<UINT64> frameSamplesAll{0ull};
-    std::atomic<UINT64> frameTicksSumAll{0ull};
     std::atomic<UINT64> activeGpuTicksSum3d{0ull};
     std::atomic<UINT64> activeGpuTicksMax3d{0ull};
     std::atomic<UINT64> activeGpuLastTicks3d{0ull};
     std::atomic<UINT64> activeGpuFrameSamples3d{0ull};
     std::atomic<UINT64> activeGpuSubmitCount3d{0ull};
-    std::atomic<UINT64> activeGpuTicksSumAll{0ull};
-    std::atomic<UINT64> activeGpuSubmitCountAll{0ull};
     std::atomic<UINT64> readbackFrequencyHz{0ull};
     std::atomic<UINT64> readbackSamples{0ull};
     std::atomic<UINT64> readbackDeltaTicksSum{0ull};

@@ -8,6 +8,8 @@
 #include "../../memory/scarlett_translated_page_directory.h"
 #include "../../srv_backing/srv_backing_formats.h"
 
+#include <memory>
+#include <new>
 #include <utility>
 
 namespace pc_compat::d3d12_internal::binding_detail {
@@ -459,21 +461,25 @@ LookupCachedRootSignature(
     }
     using Entry = pc_compat::scarlett_compute::RootSignatureCatalog::Entry;
     using CacheKey = std::pair<const void*, const void*>;
-    static thread_local TlsTwoWayCache<CacheKey, std::weak_ptr<const Entry>> s_cache{};
+    using CacheType = TlsTwoWayCache<CacheKey, std::weak_ptr<const Entry>>;
+    static thread_local std::unique_ptr<CacheType> s_cache;
+    if (!s_cache) [[unlikely]] {
+        s_cache.reset(new (std::nothrow) CacheType{});
+    }
     const uint64_t hashInput =
         (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(root)) >> 4u) ^
         (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(catalog)) >> 5u);
     const CacheKey key{catalog, root};
     std::shared_ptr<const Entry> hit;
-    if (s_cache.Lookup(hashInput, key, [&](const std::weak_ptr<const Entry>& wp) noexcept {
+    if (s_cache && s_cache->Lookup(hashInput, key, [&](const std::weak_ptr<const Entry>& wp) noexcept {
             hit = wp.lock();
             return hit != nullptr;
         })) {
         return hit;
     }
     auto found = catalog->Find(root);
-    if (found) {
-        s_cache.Store(hashInput, key, found);
+    if (found && s_cache) {
+        s_cache->Store(hashInput, key, found);
     }
     return found;
 }
@@ -490,13 +496,17 @@ LookupCachedComputePipeline(
     }
     using Entry = pc_compat::scarlett_compute::ComputePipelineRegistry::Entry;
     using CacheKey = std::pair<const void*, const void*>;
-    static thread_local TlsTwoWayCache<CacheKey, std::weak_ptr<const Entry>> s_cache{};
+    using CacheType = TlsTwoWayCache<CacheKey, std::weak_ptr<const Entry>>;
+    static thread_local std::unique_ptr<CacheType> s_cache;
+    if (!s_cache) [[unlikely]] {
+        s_cache.reset(new (std::nothrow) CacheType{});
+    }
     const uint64_t hashInput =
         (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(titlePipeline)) >> 4u) ^
         (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(registry)) >> 5u);
     const CacheKey key{registry, titlePipeline};
     std::shared_ptr<const Entry> hit;
-    if (s_cache.Lookup(hashInput, key, [&](const std::weak_ptr<const Entry>& wp) noexcept {
+    if (s_cache && s_cache->Lookup(hashInput, key, [&](const std::weak_ptr<const Entry>& wp) noexcept {
             auto sp = wp.lock();
             if (sp && !sp->pendingTranslation) {
                 hit = std::move(sp);
@@ -507,8 +517,8 @@ LookupCachedComputePipeline(
         return hit;
     }
     auto found = registry->Find(titlePipeline);
-    if (found && !found->pendingTranslation) {
-        s_cache.Store(hashInput, key, found);
+    if (found && !found->pendingTranslation && s_cache) {
+        s_cache->Store(hashInput, key, found);
     }
     return found;
 }
@@ -521,10 +531,14 @@ UINT_PTR ResolveCallerRvaCached(void* caller) noexcept
     if (!caller) {
         return 0u;
     }
-    static thread_local TlsTwoWayCache<void*, UINT_PTR> s_cache{};
+    using CacheType = TlsTwoWayCache<void*, UINT_PTR>;
+    static thread_local std::unique_ptr<CacheType> s_cache;
+    if (!s_cache) [[unlikely]] {
+        s_cache.reset(new (std::nothrow) CacheType{});
+    }
     const uint64_t hashInput = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(caller)) >> 2u;
     UINT_PTR hit = 0u;
-    if (s_cache.Lookup(hashInput, caller, [&](UINT_PTR cachedRva) noexcept {
+    if (s_cache && s_cache->Lookup(hashInput, caller, [&](UINT_PTR cachedRva) noexcept {
             hit = cachedRva;
             return true;
         })) {
@@ -543,7 +557,9 @@ UINT_PTR ResolveCallerRvaCached(void* caller) noexcept
             BindingDecisionCache::Global().Put(l2Key, static_cast<uint32_t>(rva), 1u);
         }
     }
-    s_cache.Store(hashInput, caller, rva);
+    if (s_cache) {
+        s_cache->Store(hashInput, caller, rva);
+    }
     return rva;
 }
 bool CanSatisfyComputeBufferParam(
@@ -875,9 +891,18 @@ void TraceComputeDispatchCountersSummary(const char* trigger, UINT64 sample) noe
 }
 ComputeRootProbeSlot& AcquireComputeProbeSlot(const ScarlettCommandList* self) noexcept
 {
-    static thread_local std::array<ComputeRootProbeSlot, 8> s_slots{};
+    using ProbeSlotArray = std::array<ComputeRootProbeSlot, 8>;
+    static thread_local std::unique_ptr<ProbeSlotArray> s_slotsPtr;
     static thread_local UINT64 s_seq = 0ull;
     static thread_local size_t s_lastIdx = 0u;
+    if (!s_slotsPtr) [[unlikely]] {
+        s_slotsPtr.reset(new (std::nothrow) ProbeSlotArray{});
+        if (!s_slotsPtr) [[unlikely]] {
+            static ComputeRootProbeSlot s_oomFallback{};
+            return s_oomFallback;
+        }
+    }
+    auto& s_slots = *s_slotsPtr;
 
     auto& last = s_slots[s_lastIdx];
     if (last.list == self) {

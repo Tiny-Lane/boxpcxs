@@ -7,14 +7,21 @@
 #define NOMINMAX
 #endif
 
+#include "../../common/pc_compat_hash.h"
+
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
 #include <bit>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <iterator>
+#include <mutex>
+#include <string>
+#include <vector>
 
 namespace pc_compat::translated_detail {
 
@@ -177,6 +184,435 @@ inline void EmitUavBarrier(
 {
     const D3D12_RESOURCE_BARRIER b = MakeUavBarrier(res);
     cmdList->ResourceBarrier(1u, &b);
+}
+
+namespace dxbc_cache_detail {
+
+struct InternalDxbcCacheHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t keyHashLo;
+    uint64_t keyHashHi;
+    uint32_t bytecodeSize;
+    uint32_t reserved;
+    uint64_t payloadChecksum;
+};
+static_assert(sizeof(InternalDxbcCacheHeader) == 40u);
+
+inline constexpr uint32_t kInternalDxbcCacheMagic = 0x43495842u; // "BXIC"
+inline constexpr uint32_t kInternalDxbcCacheVersion = 1u;
+inline constexpr uint32_t kInternalDxbcMaxBytes = 4u * 1024u * 1024u;
+
+inline void ComputeInternalDxbcKey(
+    const char* source,
+    size_t sourceLen,
+    const char* entryPoint,
+    const char* target,
+    UINT compileFlags,
+    const D3D_SHADER_MACRO* defines,
+    uint64_t& outLo,
+    uint64_t& outHi) noexcept
+{
+    const auto mix = [&](const void* ptr, size_t len) noexcept {
+        outLo = pc_compat::hash::Fnv1a64Update(outLo, ptr, len, pc_compat::hash::kFnv1a64Prime);
+        outHi = pc_compat::hash::Fnv1a64Update(outHi, ptr, len, pc_compat::hash::kAltFnv1a64Prime);
+    };
+    outLo = pc_compat::hash::kFnv1a64OffsetBasis;
+    outHi = pc_compat::hash::kAltFnv1a64OffsetBasis;
+    mix(source, sourceLen);
+    mix(entryPoint, std::strlen(entryPoint) + 1u);
+    mix(target, std::strlen(target) + 1u);
+    mix(&compileFlags, sizeof(compileFlags));
+    if (defines) {
+        for (const D3D_SHADER_MACRO* m = defines; m->Name != nullptr; ++m) {
+            mix(m->Name, std::strlen(m->Name) + 1u);
+            if (m->Definition) {
+                mix(m->Definition, std::strlen(m->Definition) + 1u);
+            } else {
+                const uint8_t zero = 0u;
+                mix(&zero, sizeof(zero));
+            }
+        }
+    }
+}
+
+inline bool IsCurrentProcessTestExe() noexcept
+{
+    wchar_t exePath[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    if (len < 9u || len >= MAX_PATH) {
+        return false;
+    }
+    return _wcsicmp(exePath + (len - 9u), L"_test.exe") == 0;
+}
+
+inline bool EnsureDirectoryTree(const std::wstring& dir) noexcept
+{
+    if (dir.empty()) {
+        return false;
+    }
+    if (CreateDirectoryW(dir.c_str(), nullptr) != FALSE || GetLastError() == ERROR_ALREADY_EXISTS) {
+        return true;
+    }
+    size_t pos = 0u;
+    if (dir.size() >= 3u && dir[1] == L':' && (dir[2] == L'\\' || dir[2] == L'/')) {
+        pos = 3u;
+    }
+    while (pos < dir.size()) {
+        const size_t slash = dir.find_first_of(L"\\/", pos);
+        const std::wstring prefix = (slash == std::wstring::npos) ? dir : dir.substr(0u, slash);
+        if (!prefix.empty()) {
+            if (CreateDirectoryW(prefix.c_str(), nullptr) == FALSE) {
+                const DWORD err = GetLastError();
+                if (err != ERROR_ALREADY_EXISTS && err != ERROR_ACCESS_DENIED) {
+                    return false;
+                }
+            }
+        }
+        if (slash == std::wstring::npos) {
+            break;
+        }
+        pos = slash + 1u;
+    }
+    const DWORD attrs = GetFileAttributesW(dir.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u;
+}
+
+inline bool ResolveInternalDxbcCacheDir(std::wstring& outDir) noexcept
+{
+    try {
+        wchar_t buf[2048]{};
+        const auto tryEnv = [&](const wchar_t* name, const wchar_t* suffix) -> bool {
+            const DWORD len = GetEnvironmentVariableW(name, buf, static_cast<DWORD>(std::size(buf)));
+            if (len == 0u || len >= std::size(buf)) {
+                return false;
+            }
+            outDir.assign(buf, len);
+            while (!outDir.empty() && (outDir.back() == L'\\' || outDir.back() == L'/')) {
+                outDir.pop_back();
+            }
+            if (outDir.empty()) {
+                return false;
+            }
+            outDir.append(suffix);
+            return true;
+        };
+        if (tryEnv(L"PC_COMPAT_D3D12_PSO_CACHE_DIR", L"\\internal_dxbc_v1")) {
+            return true;
+        }
+        if (tryEnv(L"PC_COMPAT_D3D12_SHADER_CACHE_DIR", L"\\internal_dxbc_v1")) {
+            return true;
+        }
+        if (!IsCurrentProcessTestExe() &&
+            tryEnv(L"LOCALAPPDATA", L"\\BoxPCXS\\internal_dxbc_v1")) {
+            return true;
+        }
+    } catch (...) {
+    }
+    outDir.clear();
+    return false;
+}
+
+inline bool BuildInternalDxbcCachePath(
+    const char* cachePrefix,
+    uint64_t keyHashLo,
+    std::wstring& outDir,
+    std::wstring& outFile) noexcept
+{
+    try {
+        if (!ResolveInternalDxbcCacheDir(outDir)) {
+            return false;
+        }
+        std::wstring prefix;
+        if (cachePrefix && *cachePrefix) {
+            for (const char* p = cachePrefix; *p != '\0' && prefix.size() < 48u; ++p) {
+                const unsigned char c = static_cast<unsigned char>(*p);
+                const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                                (c >= '0' && c <= '9') || c == '_' || c == '-';
+                prefix.push_back(ok ? static_cast<wchar_t>(c) : L'_');
+            }
+        }
+        if (prefix.empty()) {
+            prefix = L"shader";
+        }
+        wchar_t suffix[32]{};
+        std::swprintf(suffix, std::size(suffix), L"_%016llx.dxbc",
+                      static_cast<unsigned long long>(keyHashLo));
+        outFile = outDir + L"\\" + prefix + suffix;
+        return true;
+    } catch (...) {
+        outDir.clear();
+        outFile.clear();
+        return false;
+    }
+}
+
+inline bool TryLoadInternalDxbcFromDisk(
+    const std::wstring& path,
+    uint64_t keyHashLo,
+    uint64_t keyHashHi,
+    std::vector<uint8_t>& outBytecode) noexcept
+{
+    if (path.empty()) {
+        return false;
+    }
+    HANDLE fh = CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+        nullptr);
+    if (fh == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    LARGE_INTEGER fileSize{};
+    if (GetFileSizeEx(fh, &fileSize) == FALSE ||
+        fileSize.QuadPart < static_cast<LONGLONG>(sizeof(InternalDxbcCacheHeader) + 32u) ||
+        fileSize.QuadPart > static_cast<LONGLONG>(sizeof(InternalDxbcCacheHeader) + kInternalDxbcMaxBytes)) {
+        CloseHandle(fh);
+        return false;
+    }
+    InternalDxbcCacheHeader hdr{};
+    DWORD readBytes = 0u;
+    if (ReadFile(fh, &hdr, static_cast<DWORD>(sizeof(hdr)), &readBytes, nullptr) == FALSE ||
+        readBytes != sizeof(hdr)) {
+        CloseHandle(fh);
+        return false;
+    }
+    const uint64_t expectedPayloadBytes =
+        static_cast<uint64_t>(fileSize.QuadPart) - sizeof(InternalDxbcCacheHeader);
+    if (hdr.magic != kInternalDxbcCacheMagic ||
+        hdr.version != kInternalDxbcCacheVersion ||
+        hdr.reserved != 0u ||
+        hdr.keyHashLo != keyHashLo ||
+        hdr.keyHashHi != keyHashHi ||
+        hdr.bytecodeSize != expectedPayloadBytes ||
+        hdr.bytecodeSize < 32u ||
+        hdr.bytecodeSize > kInternalDxbcMaxBytes) {
+        CloseHandle(fh);
+        return false;
+    }
+    std::vector<uint8_t> payload;
+    try {
+        payload.resize(hdr.bytecodeSize);
+    } catch (...) {
+        CloseHandle(fh);
+        return false;
+    }
+    DWORD payloadRead = 0u;
+    if (ReadFile(fh, payload.data(), hdr.bytecodeSize, &payloadRead, nullptr) == FALSE ||
+        payloadRead != hdr.bytecodeSize) {
+        CloseHandle(fh);
+        return false;
+    }
+    CloseHandle(fh);
+    if (std::memcmp(payload.data(), "DXBC", 4u) != 0) {
+        return false;
+    }
+    if (pc_compat::hash::Fnv1a64Bytes(payload.data(), payload.size()) != hdr.payloadChecksum) {
+        return false;
+    }
+    outBytecode.swap(payload);
+    return true;
+}
+
+inline void SaveInternalDxbcToDisk(
+    const std::wstring& dir,
+    const std::wstring& path,
+    uint64_t keyHashLo,
+    uint64_t keyHashHi,
+    const std::vector<uint8_t>& bytecode) noexcept
+{
+    if (dir.empty() || path.empty() || bytecode.size() < 32u || bytecode.size() > kInternalDxbcMaxBytes) {
+        return;
+    }
+    if (!EnsureDirectoryTree(dir)) {
+        return;
+    }
+    try {
+        wchar_t suffix[48]{};
+        std::swprintf(suffix, std::size(suffix), L".tmp.%lu.%lu",
+                      static_cast<unsigned long>(GetCurrentProcessId()),
+                      static_cast<unsigned long>(GetCurrentThreadId()));
+        const std::wstring tmpPath = path + suffix;
+        HANDLE fh = CreateFileW(
+            tmpPath.c_str(),
+            GENERIC_WRITE,
+            0u,
+            nullptr,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (fh == INVALID_HANDLE_VALUE) {
+            return;
+        }
+        InternalDxbcCacheHeader hdr{};
+        hdr.magic = kInternalDxbcCacheMagic;
+        hdr.version = kInternalDxbcCacheVersion;
+        hdr.keyHashLo = keyHashLo;
+        hdr.keyHashHi = keyHashHi;
+        hdr.bytecodeSize = static_cast<uint32_t>(bytecode.size());
+        hdr.reserved = 0u;
+        hdr.payloadChecksum = pc_compat::hash::Fnv1a64Bytes(bytecode.data(), bytecode.size());
+        DWORD written = 0u;
+        const bool ok =
+            WriteFile(fh, &hdr, static_cast<DWORD>(sizeof(hdr)), &written, nullptr) != FALSE &&
+            written == sizeof(hdr) &&
+            WriteFile(fh, bytecode.data(), hdr.bytecodeSize, &written, nullptr) != FALSE &&
+            written == hdr.bytecodeSize;
+        CloseHandle(fh);
+        if (!ok || MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) == FALSE) {
+            DeleteFileW(tmpPath.c_str());
+        }
+    } catch (...) {
+    }
+}
+
+struct MemDxbcEntry {
+    uint64_t keyHashLo = 0ull;
+    uint64_t keyHashHi = 0ull;
+    std::vector<uint8_t> bytecode;
+};
+
+struct MemDxbcCache {
+    std::mutex mutex;
+    std::vector<MemDxbcEntry> entries;
+};
+
+inline MemDxbcCache& GetMemDxbcCache() noexcept
+{
+    static MemDxbcCache s_cache;
+    return s_cache;
+}
+
+} // namespace dxbc_cache_detail
+
+// Shared validated in-memory + disk DXBC cache for internal BoxPCXS HLSL passes.
+// Avoids loading d3dcompiler_47.dll on warm runs while preserving zero static
+// d3dcompiler.lib imports.
+[[nodiscard]] inline bool CompileOrLoadCachedDxbc(
+    const char* cachePrefix,
+    const char* source,
+    size_t sourceLen,
+    const char* entryPoint,
+    const char* target,
+    UINT compileFlags,
+    const D3D_SHADER_MACRO* defines,
+    std::vector<uint8_t>& outBytecode,
+    std::string* outError = nullptr) noexcept
+{
+    outBytecode.clear();
+    if (outError) {
+        outError->clear();
+    }
+    if (!source || sourceLen == 0u || !entryPoint || !target) {
+        if (outError) {
+            try {
+                *outError = "invalid shader compile arguments";
+            } catch (...) {
+            }
+        }
+        return false;
+    }
+
+    uint64_t keyHashLo = 0ull;
+    uint64_t keyHashHi = 0ull;
+    dxbc_cache_detail::ComputeInternalDxbcKey(
+        source, sourceLen, entryPoint, target, compileFlags, defines, keyHashLo, keyHashHi);
+
+    auto& memCache = dxbc_cache_detail::GetMemDxbcCache();
+    {
+        std::lock_guard<std::mutex> lock(memCache.mutex);
+        for (const auto& entry : memCache.entries) {
+            if (entry.keyHashLo == keyHashLo && entry.keyHashHi == keyHashHi) {
+                try {
+                    outBytecode = entry.bytecode;
+                    return !outBytecode.empty();
+                } catch (...) {
+                    outBytecode.clear();
+                    return false;
+                }
+            }
+        }
+    }
+
+    std::wstring cacheDir;
+    std::wstring cacheFile;
+    const bool hasCachePath =
+        dxbc_cache_detail::BuildInternalDxbcCachePath(cachePrefix, keyHashLo, cacheDir, cacheFile);
+    const bool loadedFromDisk =
+        hasCachePath &&
+        dxbc_cache_detail::TryLoadInternalDxbcFromDisk(cacheFile, keyHashLo, keyHashHi, outBytecode);
+
+    if (!loadedFromDisk) {
+        const auto& compiler = GetSystemD3DCompiler();
+        if (FAILED(compiler.status) || !compiler.compile) {
+            if (outError) {
+                try {
+                    *outError = "d3dcompiler_47.dll unavailable";
+                } catch (...) {
+                }
+            }
+            return false;
+        }
+        Microsoft::WRL::ComPtr<ID3DBlob> code;
+        Microsoft::WRL::ComPtr<ID3DBlob> errors;
+        const char* sourceName = (cachePrefix && *cachePrefix) ? cachePrefix : "internal.hlsl";
+        const HRESULT hr = compiler.compile(
+            source,
+            sourceLen,
+            sourceName,
+            defines,
+            nullptr,
+            entryPoint,
+            target,
+            compileFlags,
+            0u,
+            code.GetAddressOf(),
+            errors.GetAddressOf());
+        if (FAILED(hr) || !code || code->GetBufferSize() == 0u) {
+            if (errors && errors->GetBufferPointer() && errors->GetBufferSize() > 0u) {
+                const auto* errText = static_cast<const char*>(errors->GetBufferPointer());
+                OutputDebugStringA(errText);
+                if (outError) {
+                    try {
+                        outError->assign(errText, errors->GetBufferSize());
+                    } catch (...) {
+                    }
+                }
+            }
+            return false;
+        }
+        try {
+            const auto* bytes = static_cast<const uint8_t*>(code->GetBufferPointer());
+            outBytecode.assign(bytes, bytes + code->GetBufferSize());
+        } catch (...) {
+            outBytecode.clear();
+            return false;
+        }
+        if (hasCachePath) {
+            dxbc_cache_detail::SaveInternalDxbcToDisk(
+                cacheDir, cacheFile, keyHashLo, keyHashHi, outBytecode);
+        }
+    }
+
+    try {
+        std::lock_guard<std::mutex> lock(memCache.mutex);
+        bool exists = false;
+        for (const auto& entry : memCache.entries) {
+            if (entry.keyHashLo == keyHashLo && entry.keyHashHi == keyHashHi) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists && memCache.entries.size() < 64u) {
+            memCache.entries.push_back(dxbc_cache_detail::MemDxbcEntry{keyHashLo, keyHashHi, outBytecode});
+        }
+    } catch (...) {
+    }
+    return !outBytecode.empty();
 }
 
 } // namespace pc_compat::translated_detail

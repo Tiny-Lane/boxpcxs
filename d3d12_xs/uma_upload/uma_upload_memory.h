@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <new>
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
 #include <intrin.h>
@@ -209,6 +211,69 @@ __forceinline void ForEachWcStreamBlock(
     }
 }
 
+// Finds the first non-zero byte index in [src, src + bytes), or bytes if all zero.
+inline SIZE_T StreamFindFirstNonZeroUmaUnchecked(const std::byte* src, SIZE_T bytes) noexcept
+{
+    if (!src || bytes == 0u) {
+        return bytes;
+    }
+    SIZE_T offset = 0u;
+#if defined(_M_X64) || defined(__x86_64__)
+    if (bytes >= 64u && HasSse41StreamingLoad()) {
+        const uintptr_t srcAddr = reinterpret_cast<uintptr_t>(src);
+        const SIZE_T head16 = (16u - (srcAddr & 15u)) & 15u;
+        for (; offset < head16; ++offset) {
+            if (src[offset] != std::byte{0}) {
+                return offset;
+            }
+        }
+        const auto findFirstInVec = [](const __m128i v, SIZE_T baseOff) noexcept -> SIZE_T {
+            const int zeroMask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128()));
+            const unsigned long nonZeroMask = static_cast<unsigned long>(~zeroMask) & 0xFFFFul;
+            unsigned long bit = 0ul;
+            return _BitScanForward(&bit, nonZeroMask) ? (baseOff + static_cast<SIZE_T>(bit)) : baseOff;
+        };
+        for (; bytes - offset >= 64u; offset += 64u) {
+            const __m128i v0 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset)));
+            const __m128i v1 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset + 16u)));
+            const __m128i v2 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset + 32u)));
+            const __m128i v3 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset + 48u)));
+            const __m128i comb = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
+            if (!_mm_testz_si128(comb, comb)) {
+                if (!_mm_testz_si128(v0, v0)) return findFirstInVec(v0, offset);
+                if (!_mm_testz_si128(v1, v1)) return findFirstInVec(v1, offset + 16u);
+                if (!_mm_testz_si128(v2, v2)) return findFirstInVec(v2, offset + 32u);
+                return findFirstInVec(v3, offset + 48u);
+            }
+        }
+        for (; bytes - offset >= 16u; offset += 16u) {
+            const __m128i v = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset)));
+            if (!_mm_testz_si128(v, v)) {
+                return findFirstInVec(v, offset);
+            }
+        }
+    }
+#endif
+    for (; bytes - offset >= sizeof(UINT64); offset += sizeof(UINT64)) {
+        UINT64 word = 0ull;
+        std::memcpy(&word, src + offset, sizeof(word));
+        if (word != 0ull) {
+            for (SIZE_T b = 0u; b < sizeof(UINT64); ++b) {
+                if (src[offset + b] != std::byte{0}) {
+                    return offset + b;
+                }
+            }
+            return offset;
+        }
+    }
+    for (; offset < bytes; ++offset) {
+        if (src[offset] != std::byte{0}) {
+            return offset;
+        }
+    }
+    return bytes;
+}
+
 // Finds the exact non-zero byte span [outFirst, outLastEnd) inside [src, src + bytes).
 // Sets outFirst = outLastEnd = 0 when the entire buffer is zero.
 // Both forward and backward probes use 64B MOVNTDQA bursts + _mm_testz_si128 on x64 SSE4.1.
@@ -220,92 +285,7 @@ inline void StreamFindNonZeroSpanUmaUnchecked(
 {
     outFirst = 0u;
     outLastEnd = 0u;
-    if (!src || bytes == 0u) {
-        return;
-    }
-
-    SIZE_T first = bytes;
-    SIZE_T offset = 0u;
-#if defined(_M_X64) || defined(__x86_64__)
-    const bool useStream = (bytes >= 64u && HasSse41StreamingLoad());
-    if (useStream) {
-        const uintptr_t srcAddr = reinterpret_cast<uintptr_t>(src);
-        const SIZE_T head16 = (16u - (srcAddr & 15u)) & 15u;
-        for (; offset < head16; ++offset) {
-            if (src[offset] != std::byte{0}) {
-                first = offset;
-                break;
-            }
-        }
-        if (first == bytes) {
-            const auto findFirstInVec = [](const __m128i v, SIZE_T baseOff) noexcept -> SIZE_T {
-                const int zeroMask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128()));
-                const unsigned long nonZeroMask = static_cast<unsigned long>(~zeroMask) & 0xFFFFul;
-                unsigned long bit = 0ul;
-                if (_BitScanForward(&bit, nonZeroMask)) {
-                    return baseOff + static_cast<SIZE_T>(bit);
-                }
-                return baseOff;
-            };
-            for (; bytes - offset >= 64u; offset += 64u) {
-                const __m128i v0 = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset)));
-                const __m128i v1 = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset + 16u)));
-                const __m128i v2 = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset + 32u)));
-                const __m128i v3 = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset + 48u)));
-                const __m128i comb = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
-                if (!_mm_testz_si128(comb, comb)) {
-                    if (!_mm_testz_si128(v0, v0)) {
-                        first = findFirstInVec(v0, offset);
-                    } else if (!_mm_testz_si128(v1, v1)) {
-                        first = findFirstInVec(v1, offset + 16u);
-                    } else if (!_mm_testz_si128(v2, v2)) {
-                        first = findFirstInVec(v2, offset + 32u);
-                    } else {
-                        first = findFirstInVec(v3, offset + 48u);
-                    }
-                    break;
-                }
-            }
-            if (first == bytes) {
-                for (; bytes - offset >= 16u; offset += 16u) {
-                    const __m128i v = _mm_stream_load_si128(
-                        reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset)));
-                    if (!_mm_testz_si128(v, v)) {
-                        first = findFirstInVec(v, offset);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-#endif
-    if (first == bytes) {
-        for (; bytes - offset >= sizeof(UINT64); offset += sizeof(UINT64)) {
-            UINT64 word = 0ull;
-            std::memcpy(&word, src + offset, sizeof(word));
-            if (word != 0ull) {
-                for (SIZE_T b = 0u; b < sizeof(UINT64); ++b) {
-                    if (src[offset + b] != std::byte{0}) {
-                        first = offset + b;
-                        break;
-                    }
-                }
-                break;
-            }
-        }
-    }
-    if (first == bytes) {
-        for (; offset < bytes; ++offset) {
-            if (src[offset] != std::byte{0}) {
-                first = offset;
-                break;
-            }
-        }
-    }
+    const SIZE_T first = StreamFindFirstNonZeroUmaUnchecked(src, bytes);
     if (first == bytes) {
         return;
     }
@@ -314,15 +294,14 @@ inline void StreamFindNonZeroSpanUmaUnchecked(
     SIZE_T tail = bytes;
     bool foundLast = false;
 #if defined(_M_X64) || defined(__x86_64__)
-    if (useStream && tail - first >= 64u) {
+    if (bytes >= 64u && HasSse41StreamingLoad() && tail - first >= 64u) {
         const auto findLastEndInVec = [](const __m128i v, SIZE_T baseOff) noexcept -> SIZE_T {
             const int zeroMask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128()));
             const unsigned long nonZeroMask = static_cast<unsigned long>(~zeroMask) & 0xFFFFul;
             unsigned long bit = 0ul;
-            if (_BitScanReverse(&bit, nonZeroMask)) {
-                return baseOff + static_cast<SIZE_T>(bit) + 1u;
-            }
-            return baseOff + 16u;
+            return _BitScanReverse(&bit, nonZeroMask)
+                ? (baseOff + static_cast<SIZE_T>(bit) + 1u)
+                : (baseOff + 16u);
         };
         const SIZE_T tailMisalign = static_cast<SIZE_T>(reinterpret_cast<uintptr_t>(src + tail) & 15u);
         const SIZE_T tailScalar = (std::min)(tailMisalign, tail - first);
@@ -337,25 +316,16 @@ inline void StreamFindNonZeroSpanUmaUnchecked(
         if (!foundLast) {
             while (tail - first >= 64u) {
                 const SIZE_T blockBase = tail - 64u;
-                const __m128i v0 = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + blockBase)));
-                const __m128i v1 = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + blockBase + 16u)));
-                const __m128i v2 = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + blockBase + 32u)));
-                const __m128i v3 = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + blockBase + 48u)));
+                const __m128i v0 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + blockBase)));
+                const __m128i v1 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + blockBase + 16u)));
+                const __m128i v2 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + blockBase + 32u)));
+                const __m128i v3 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + blockBase + 48u)));
                 const __m128i comb = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
                 if (!_mm_testz_si128(comb, comb)) {
-                    if (!_mm_testz_si128(v3, v3)) {
-                        lastEnd = findLastEndInVec(v3, blockBase + 48u);
-                    } else if (!_mm_testz_si128(v2, v2)) {
-                        lastEnd = findLastEndInVec(v2, blockBase + 32u);
-                    } else if (!_mm_testz_si128(v1, v1)) {
-                        lastEnd = findLastEndInVec(v1, blockBase + 16u);
-                    } else {
-                        lastEnd = findLastEndInVec(v0, blockBase);
-                    }
+                    if (!_mm_testz_si128(v3, v3)) lastEnd = findLastEndInVec(v3, blockBase + 48u);
+                    else if (!_mm_testz_si128(v2, v2)) lastEnd = findLastEndInVec(v2, blockBase + 32u);
+                    else if (!_mm_testz_si128(v1, v1)) lastEnd = findLastEndInVec(v1, blockBase + 16u);
+                    else lastEnd = findLastEndInVec(v0, blockBase);
                     foundLast = true;
                     break;
                 }
@@ -365,8 +335,7 @@ inline void StreamFindNonZeroSpanUmaUnchecked(
         if (!foundLast) {
             while (tail - first >= 16u) {
                 const SIZE_T blockBase = tail - 16u;
-                const __m128i v = _mm_stream_load_si128(
-                    reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + blockBase)));
+                const __m128i v = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + blockBase)));
                 if (!_mm_testz_si128(v, v)) {
                     lastEnd = findLastEndInVec(v, blockBase);
                     foundLast = true;
@@ -409,50 +378,8 @@ inline void StreamFindNonZeroSpanUmaUnchecked(
 
 inline void StreamScanNonZeroUmaUnchecked(const std::byte* src, SIZE_T bytes, bool& outHasNonZero) noexcept
 {
-    SIZE_T offset = 0u;
-#if defined(_M_X64) || defined(__x86_64__)
-    if (bytes >= 64u && HasSse41StreamingLoad()) {
-        const uintptr_t srcAddr = reinterpret_cast<uintptr_t>(src);
-        const SIZE_T head16 = (16u - (srcAddr & 15u)) & 15u;
-        for (; offset < head16; ++offset) {
-            if (src[offset] != std::byte{0}) {
-                outHasNonZero = true;
-                return;
-            }
-        }
-        for (; bytes - offset >= 64u; offset += 64u) {
-            const __m128i v0 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset)));
-            const __m128i v1 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset + 16u)));
-            const __m128i v2 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset + 32u)));
-            const __m128i v3 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset + 48u)));
-            const __m128i comb = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
-            if (!_mm_testz_si128(comb, comb)) {
-                outHasNonZero = true;
-                return;
-            }
-        }
-        for (; bytes - offset >= 16u; offset += 16u) {
-            const __m128i v = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<std::byte*>(src + offset)));
-            if (!_mm_testz_si128(v, v)) {
-                outHasNonZero = true;
-                return;
-            }
-        }
-    }
-#endif
-    for (; bytes - offset >= sizeof(UINT64); offset += sizeof(UINT64)) {
-        UINT64 word = 0ull;
-        std::memcpy(&word, src + offset, sizeof(word));
-        if (word != 0ull) {
-            outHasNonZero = true;
-            return;
-        }
-    }
-    for (; offset < bytes; ++offset) {
-        if (src[offset] != std::byte{0}) {
-            outHasNonZero = true;
-            return;
-        }
+    if (StreamFindFirstNonZeroUmaUnchecked(src, bytes) < bytes) {
+        outHasNonZero = true;
     }
 }
 
@@ -498,10 +425,13 @@ struct UmaIntervalCacheEntry {
 inline constexpr size_t kUmaIntervalCacheSize = 512u;
 inline constexpr uint32_t kUmaIntervalCacheMaxHits = 65536u;
 
-inline UmaIntervalCacheEntry* ThreadUmaIntervalCache() noexcept
+inline UmaIntervalCacheEntry* ThreadUmaIntervalCache(bool createIfMissing = true) noexcept
 {
-    thread_local UmaIntervalCacheEntry s_cache[kUmaIntervalCacheSize]{};
-    return s_cache;
+    thread_local std::unique_ptr<UmaIntervalCacheEntry[]> s_cache;
+    if (!s_cache && createIfMissing) [[unlikely]] {
+        s_cache.reset(new (std::nothrow) UmaIntervalCacheEntry[kUmaIntervalCacheSize]{});
+    }
+    return s_cache.get();
 }
 
 inline size_t UmaIntervalCacheIndex(uintptr_t addr) noexcept
@@ -511,7 +441,10 @@ inline size_t UmaIntervalCacheIndex(uintptr_t addr) noexcept
 
 inline void InvalidateUmaIntervalCacheSlot(uint64_t va) noexcept
 {
-    auto* cache = ThreadUmaIntervalCache();
+    auto* cache = ThreadUmaIntervalCache(/*createIfMissing=*/false);
+    if (!cache) {
+        return;
+    }
     UmaIntervalCacheEntry& entry = cache[UmaIntervalCacheIndex(static_cast<uintptr_t>(va))];
     entry.regionBase = 0u;
     entry.regionEnd = 0u;
@@ -558,14 +491,15 @@ inline UmaRangeProbeResult QueryUmaRangeStateZeroExcept(uint64_t va, size_t byte
     const uintptr_t end = begin + static_cast<uintptr_t>(bytes);
 
     auto* cache = uma_upload_detail::ThreadUmaIntervalCache();
-    uma_upload_detail::UmaIntervalCacheEntry& entry =
-        cache[uma_upload_detail::UmaIntervalCacheIndex(begin)];
-    if (entry.hitsRemaining > 0u &&
-        entry.readable &&
-        entry.state == MEM_COMMIT &&
-        begin >= entry.regionBase &&
-        end <= entry.regionEnd) {
-        --entry.hitsRemaining;
+    uma_upload_detail::UmaIntervalCacheEntry* const entry =
+        cache ? &cache[uma_upload_detail::UmaIntervalCacheIndex(begin)] : nullptr;
+    if (entry &&
+        entry->hitsRemaining > 0u &&
+        entry->readable &&
+        entry->state == MEM_COMMIT &&
+        begin >= entry->regionBase &&
+        end <= entry->regionEnd) {
+        --entry->hitsRemaining;
         return UmaRangeProbeResult{MEM_COMMIT, true, va};
     }
 
@@ -609,12 +543,12 @@ inline UmaRangeProbeResult QueryUmaRangeStateZeroExcept(uint64_t va, size_t byte
     }
 
     if (allReadable) {
-        if (regionCount == 1u) {
-            entry.regionBase = singleRegionBase;
-            entry.regionEnd = singleRegionEnd;
-            entry.state = MEM_COMMIT;
-            entry.readable = true;
-            entry.hitsRemaining = uma_upload_detail::kUmaIntervalCacheMaxHits;
+        if (entry && regionCount == 1u) {
+            entry->regionBase = singleRegionBase;
+            entry->regionEnd = singleRegionEnd;
+            entry->state = MEM_COMMIT;
+            entry->readable = true;
+            entry->hitsRemaining = uma_upload_detail::kUmaIntervalCacheMaxHits;
         }
         return UmaRangeProbeResult{MEM_COMMIT, true, va};
     }

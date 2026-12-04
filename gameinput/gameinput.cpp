@@ -284,65 +284,51 @@ bool ApplySingleGamepadToken(const std::wstring& rawToken, GamepadTokenSpec& spe
     const size_t eq = tok.find(L'=');
     if (eq != std::wstring::npos) {
         const std::wstring key = TrimWhitespace(tok.substr(0, eq));
-        const std::wstring valStr = TrimWhitespace(tok.substr(eq + 1));
         float v = 0.0f;
-        if (!ParseFloatStrict(valStr, v)) return false;
-        if (key == L"LX") {
-            spec.leftX = std::clamp(v, -1.0f, 1.0f);
-            return true;
-        }
-        if (key == L"LY") {
-            spec.leftY = std::clamp(v, -1.0f, 1.0f);
-            return true;
-        }
-        if (key == L"RX") {
-            spec.rightX = std::clamp(v, -1.0f, 1.0f);
-            return true;
-        }
-        if (key == L"RY") {
-            spec.rightY = std::clamp(v, -1.0f, 1.0f);
-            return true;
-        }
-        if (key == L"LT") {
-            spec.leftTrigger = std::clamp(v, 0.0f, 1.0f);
-            return true;
-        }
-        if (key == L"RT") {
-            spec.rightTrigger = std::clamp(v, 0.0f, 1.0f);
-            return true;
+        if (!ParseFloatStrict(TrimWhitespace(tok.substr(eq + 1)), v)) return false;
+        struct AxisField { const wchar_t* name; float GamepadTokenSpec::* field; float minVal; };
+        static constexpr AxisField kAxes[] = {
+            {L"LX", &GamepadTokenSpec::leftX, -1.0f},  {L"LY", &GamepadTokenSpec::leftY, -1.0f},
+            {L"RX", &GamepadTokenSpec::rightX, -1.0f}, {L"RY", &GamepadTokenSpec::rightY, -1.0f},
+            {L"LT", &GamepadTokenSpec::leftTrigger, 0.0f}, {L"RT", &GamepadTokenSpec::rightTrigger, 0.0f},
+        };
+        for (const auto& a : kAxes) {
+            if (key == a.name) { spec.*(a.field) = std::clamp(v, a.minVal, 1.0f); return true; }
         }
         return false;
     }
 
-    uint32_t btns = static_cast<uint32_t>(spec.buttons);
-    if (tok == L"A") btns |= GameInputGamepadA;
-    else if (tok == L"B") btns |= GameInputGamepadB;
-    else if (tok == L"X") btns |= GameInputGamepadX;
-    else if (tok == L"Y") btns |= GameInputGamepadY;
-    else if (tok == L"MENU" || tok == L"START") btns |= GameInputGamepadMenu;
-    else if (tok == L"VIEW" || tok == L"BACK") btns |= GameInputGamepadView;
-    else if (tok == L"UP" || tok == L"DPADUP") btns |= GameInputGamepadDPadUp;
-    else if (tok == L"DOWN" || tok == L"DPADDOWN") btns |= GameInputGamepadDPadDown;
-    else if (tok == L"LEFT" || tok == L"DPADLEFT") btns |= GameInputGamepadDPadLeft;
-    else if (tok == L"RIGHT" || tok == L"DPADRIGHT") btns |= GameInputGamepadDPadRight;
-    else if (tok == L"LB") btns |= GameInputGamepadLeftShoulder;
-    else if (tok == L"RB") btns |= GameInputGamepadRightShoulder;
-    else if (tok == L"L3") btns |= GameInputGamepadLeftThumbstick;
-    else if (tok == L"R3") btns |= GameInputGamepadRightThumbstick;
-    else if (tok == L"LT") spec.leftTrigger = 1.0f;
-    else if (tok == L"RT") spec.rightTrigger = 1.0f;
-    else if (tok == L"RDOWN") spec.rightY = -1.0f;
-    else if (tok == L"RUP") spec.rightY = 1.0f;
-    else if (tok == L"RLEFT") spec.rightX = -1.0f;
-    else if (tok == L"RRIGHT") spec.rightX = 1.0f;
-    else if (tok == L"LDOWN") spec.leftY = -1.0f;
-    else if (tok == L"LUP") spec.leftY = 1.0f;
-    else if (tok == L"LLEFT") spec.leftX = -1.0f;
-    else if (tok == L"LRIGHT") spec.leftX = 1.0f;
-    else return false;
-
-    spec.buttons = static_cast<GameInputGamepadButtons>(btns);
-    return true;
+    struct ButtonTok { const wchar_t* name; GameInputGamepadButtons bit; };
+    static constexpr ButtonTok kButtons[] = {
+        {L"A", GameInputGamepadA}, {L"B", GameInputGamepadB},
+        {L"X", GameInputGamepadX}, {L"Y", GameInputGamepadY},
+        {L"MENU", GameInputGamepadMenu}, {L"START", GameInputGamepadMenu},
+        {L"VIEW", GameInputGamepadView}, {L"BACK", GameInputGamepadView},
+        {L"UP", GameInputGamepadDPadUp}, {L"DPADUP", GameInputGamepadDPadUp},
+        {L"DOWN", GameInputGamepadDPadDown}, {L"DPADDOWN", GameInputGamepadDPadDown},
+        {L"LEFT", GameInputGamepadDPadLeft}, {L"DPADLEFT", GameInputGamepadDPadLeft},
+        {L"RIGHT", GameInputGamepadDPadRight}, {L"DPADRIGHT", GameInputGamepadDPadRight},
+        {L"LB", GameInputGamepadLeftShoulder}, {L"RB", GameInputGamepadRightShoulder},
+        {L"L3", GameInputGamepadLeftThumbstick}, {L"R3", GameInputGamepadRightThumbstick},
+    };
+    for (const auto& b : kButtons) {
+        if (tok == b.name) {
+            spec.buttons = static_cast<GameInputGamepadButtons>(static_cast<uint32_t>(spec.buttons) | b.bit);
+            return true;
+        }
+    }
+    struct AxisPreset { const wchar_t* name; float GamepadTokenSpec::* field; float val; };
+    static constexpr AxisPreset kPresets[] = {
+        {L"LT", &GamepadTokenSpec::leftTrigger, 1.0f}, {L"RT", &GamepadTokenSpec::rightTrigger, 1.0f},
+        {L"RDOWN", &GamepadTokenSpec::rightY, -1.0f},  {L"RUP", &GamepadTokenSpec::rightY, 1.0f},
+        {L"RLEFT", &GamepadTokenSpec::rightX, -1.0f},  {L"RRIGHT", &GamepadTokenSpec::rightX, 1.0f},
+        {L"LDOWN", &GamepadTokenSpec::leftY, -1.0f},   {L"LUP", &GamepadTokenSpec::leftY, 1.0f},
+        {L"LLEFT", &GamepadTokenSpec::leftX, -1.0f},   {L"LRIGHT", &GamepadTokenSpec::leftX, 1.0f},
+    };
+    for (const auto& p : kPresets) {
+        if (tok == p.name) { spec.*(p.field) = p.val; return true; }
+    }
+    return false;
 }
 
 bool ParseGamepadTokens(const std::wstring& tokenExpr, GamepadTokenSpec& outSpec) noexcept {
@@ -696,37 +682,26 @@ struct VirtualInputConfig {
     LiveInputController liveController;
 };
 
+bool EnvCharEquals(const wchar_t* name, wchar_t ch) noexcept {
+    wchar_t buf[8]{};
+    return GetEnvironmentVariableW(name, buf, 8) == 1 && buf[0] == ch;
+}
+
 void LoadVirtualConfigInto(VirtualInputConfig& cfg) {
     cfg.startTick = GetTickCount64();
 
-    wchar_t disBuf[8]{};
-    if (GetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_DISABLE", disBuf, 8) == 1 && disBuf[0] == L'1') {
+    if (EnvCharEquals(L"PC_COMPAT_GAMEINPUT_DISABLE", L'1')) {
         cfg.xinputEnabled = false;
         return;
     }
-
-    wchar_t xiBuf[8]{};
-    if (GetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_XINPUT", xiBuf, 8) == 1 && xiBuf[0] == L'0') {
+    if (EnvCharEquals(L"PC_COMPAT_GAMEINPUT_XINPUT", L'0')) {
         cfg.xinputEnabled = false;
     }
 
-    cfg.kbEnabled = true;
-    cfg.enabled = true;
-    wchar_t kbBuf[8]{};
-    if (GetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_KB", kbBuf, 8) == 1 && kbBuf[0] == L'0') {
-        cfg.kbEnabled = false;
-        cfg.enabled = false;
-    }
-
-    wchar_t mouseBuf[8]{};
-    if (GetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_MOUSE", mouseBuf, 8) == 1 && mouseBuf[0] == L'1') {
-        cfg.mouseEnabled = true;
-    }
-
-    wchar_t trapBuf[8]{};
-    if (GetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_MOUSE_TRAP", trapBuf, 8) == 1 && trapBuf[0] == L'1') {
-        cfg.mouseTrap = true;
-    }
+    cfg.kbEnabled = !EnvCharEquals(L"PC_COMPAT_GAMEINPUT_KB", L'0');
+    cfg.enabled = cfg.kbEnabled;
+    cfg.mouseEnabled = EnvCharEquals(L"PC_COMPAT_GAMEINPUT_MOUSE", L'1');
+    cfg.mouseTrap = EnvCharEquals(L"PC_COMPAT_GAMEINPUT_MOUSE_TRAP", L'1');
 
     // Script syntax (comma- or newline-separated, '#' comments supported):
     //   atMs:KEY[:holdMs[:repeatEveryMs[:repeatCount]]]
@@ -797,22 +772,20 @@ bool SampleXInput(GameInputGamepadState& out) noexcept {
         return false;
     }
 
+    static constexpr struct { WORD xi; GameInputGamepadButtons gi; } kButtonMap[] = {
+        {kXInputDpadUp, GameInputGamepadDPadUp}, {kXInputDpadDown, GameInputGamepadDPadDown},
+        {kXInputDpadLeft, GameInputGamepadDPadLeft}, {kXInputDpadRight, GameInputGamepadDPadRight},
+        {kXInputStart, GameInputGamepadMenu}, {kXInputBack, GameInputGamepadView},
+        {kXInputLeftThumb, GameInputGamepadLeftThumbstick}, {kXInputRightThumb, GameInputGamepadRightThumbstick},
+        {kXInputLeftShoulder, GameInputGamepadLeftShoulder}, {kXInputRightShoulder, GameInputGamepadRightShoulder},
+        {kXInputA, GameInputGamepadA}, {kXInputB, GameInputGamepadB},
+        {kXInputX, GameInputGamepadX}, {kXInputY, GameInputGamepadY},
+    };
     uint32_t btns = 0;
     const WORD w = xs.Gamepad.wButtons;
-    if (w & kXInputDpadUp)        btns |= GameInputGamepadDPadUp;
-    if (w & kXInputDpadDown)      btns |= GameInputGamepadDPadDown;
-    if (w & kXInputDpadLeft)      btns |= GameInputGamepadDPadLeft;
-    if (w & kXInputDpadRight)     btns |= GameInputGamepadDPadRight;
-    if (w & kXInputStart)         btns |= GameInputGamepadMenu;
-    if (w & kXInputBack)          btns |= GameInputGamepadView;
-    if (w & kXInputLeftThumb)     btns |= GameInputGamepadLeftThumbstick;
-    if (w & kXInputRightThumb)    btns |= GameInputGamepadRightThumbstick;
-    if (w & kXInputLeftShoulder)  btns |= GameInputGamepadLeftShoulder;
-    if (w & kXInputRightShoulder) btns |= GameInputGamepadRightShoulder;
-    if (w & kXInputA)             btns |= GameInputGamepadA;
-    if (w & kXInputB)             btns |= GameInputGamepadB;
-    if (w & kXInputX)             btns |= GameInputGamepadX;
-    if (w & kXInputY)             btns |= GameInputGamepadY;
+    for (const auto& m : kButtonMap) {
+        if (w & m.xi) btns |= m.gi;
+    }
 
     out.buttons = static_cast<GameInputGamepadButtons>(btns);
     out.leftTrigger = std::clamp(static_cast<float>(xs.Gamepad.bLeftTrigger) / 255.0f, 0.0f, 1.0f);
@@ -1478,47 +1451,38 @@ private:
         ULONGLONG elapsedMs = 0;
         const GameInputGamepadState st = SampleVirtualState(
             mouseTracker_, nowTs, xinputConnected, scriptSt, liveSt, liveSeq, elapsedMs);
-        if (!GetVirtualConfig().script.empty() && !AreStatesEqual(scriptSt, lastScriptState_)) {
-            if (IsStateActive(scriptSt)) {
-                pc_compat::Trace(
-                    "[pc_compat][gameinput] script active buttons=0x%X lt=%.2f rt=%.2f ls=(%.2f,%.2f) rs=(%.2f,%.2f) at=%llums",
-                    static_cast<unsigned>(scriptSt.buttons),
-                    scriptSt.leftTrigger,
-                    scriptSt.rightTrigger,
-                    scriptSt.leftThumbstickX,
-                    scriptSt.leftThumbstickY,
-                    scriptSt.rightThumbstickX,
-                    scriptSt.rightThumbstickY,
+        auto traceState = [&](const char* kind, const GameInputGamepadState& cur,
+                              const GameInputGamepadState& prev, bool hasSeq, uint64_t seq) noexcept {
+            if (IsStateActive(cur)) {
+                if (hasSeq) {
+                    pc_compat::Trace(
+                        "[pc_compat][gameinput] %s active seq=%llu buttons=0x%X lt=%.2f rt=%.2f ls=(%.2f,%.2f) rs=(%.2f,%.2f) at=%llums",
+                        kind, static_cast<unsigned long long>(seq), static_cast<unsigned>(cur.buttons),
+                        cur.leftTrigger, cur.rightTrigger, cur.leftThumbstickX, cur.leftThumbstickY,
+                        cur.rightThumbstickX, cur.rightThumbstickY, static_cast<unsigned long long>(elapsedMs));
+                } else {
+                    pc_compat::Trace(
+                        "[pc_compat][gameinput] %s active buttons=0x%X lt=%.2f rt=%.2f ls=(%.2f,%.2f) rs=(%.2f,%.2f) at=%llums",
+                        kind, static_cast<unsigned>(cur.buttons),
+                        cur.leftTrigger, cur.rightTrigger, cur.leftThumbstickX, cur.leftThumbstickY,
+                        cur.rightThumbstickX, cur.rightThumbstickY, static_cast<unsigned long long>(elapsedMs));
+                }
+            } else if (hasSeq) {
+                pc_compat::Trace("[pc_compat][gameinput] %s released seq=%llu prevButtons=0x%X at=%llums",
+                    kind, static_cast<unsigned long long>(seq), static_cast<unsigned>(prev.buttons),
                     static_cast<unsigned long long>(elapsedMs));
             } else {
-                pc_compat::Trace(
-                    "[pc_compat][gameinput] script released prevButtons=0x%X at=%llums",
-                    static_cast<unsigned>(lastScriptState_.buttons),
-                    static_cast<unsigned long long>(elapsedMs));
+                pc_compat::Trace("[pc_compat][gameinput] %s released prevButtons=0x%X at=%llums",
+                    kind, static_cast<unsigned>(prev.buttons), static_cast<unsigned long long>(elapsedMs));
             }
+        };
+        if (!GetVirtualConfig().script.empty() && !AreStatesEqual(scriptSt, lastScriptState_)) {
+            traceState("script", scriptSt, lastScriptState_, false, 0);
             lastScriptState_ = scriptSt;
         }
         if (GetVirtualConfig().liveController.IsConfigured() &&
             (!AreStatesEqual(liveSt, lastLiveState_) || (IsStateActive(liveSt) && liveSeq != lastLiveSeq_))) {
-            if (IsStateActive(liveSt)) {
-                pc_compat::Trace(
-                    "[pc_compat][gameinput] live active seq=%llu buttons=0x%X lt=%.2f rt=%.2f ls=(%.2f,%.2f) rs=(%.2f,%.2f) at=%llums",
-                    static_cast<unsigned long long>(liveSeq),
-                    static_cast<unsigned>(liveSt.buttons),
-                    liveSt.leftTrigger,
-                    liveSt.rightTrigger,
-                    liveSt.leftThumbstickX,
-                    liveSt.leftThumbstickY,
-                    liveSt.rightThumbstickX,
-                    liveSt.rightThumbstickY,
-                    static_cast<unsigned long long>(elapsedMs));
-            } else {
-                pc_compat::Trace(
-                    "[pc_compat][gameinput] live released seq=%llu prevButtons=0x%X at=%llums",
-                    static_cast<unsigned long long>(liveSeq),
-                    static_cast<unsigned>(lastLiveState_.buttons),
-                    static_cast<unsigned long long>(elapsedMs));
-            }
+            traceState("live", liveSt, lastLiveState_, true, liveSeq);
             lastLiveState_ = liveSt;
             lastLiveSeq_ = liveSeq;
         }

@@ -1,5 +1,4 @@
 #include "../scarlett_descriptor_bridge.h"
-#include "../core/uma/uma_budget_trim.h"
 #include "../uma_upload/uma_upload_memory.h"
 
 namespace pc_compat {
@@ -657,6 +656,16 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
         return false;
     }
     if (entry.arraySliceCount > 1u) {
+        const UINT srcPlaneStride = srcMips * srcArray;
+        const UINT srcStartSlice = (entry.subresource % srcPlaneStride) / srcMips;
+        const UINT shStartSlice = entry.shadowSubresource / shMips;
+        if (entry.arraySliceCount > srcArray - srcStartSlice ||
+            entry.arraySliceCount > shArray - shStartSlice) {
+            if (entry.isDepthStencil) {
+                ScarlettDepthPlaneBlitPass::RecordBlitFailureTelemetry();
+            }
+            return false;
+        }
         // Mips are contiguous within each array slice, not across slices.
         UavShadowEntry slice = entry;
         slice.arraySliceCount = 1u;
@@ -672,6 +681,15 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
     }
 
     if (entry.isDepthStencil) {
+        constexpr D3D12_RESOURCE_STATES kDirectOnlyDepthStates =
+            D3D12_RESOURCE_STATE_DEPTH_WRITE |
+            D3D12_RESOURCE_STATE_DEPTH_READ |
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        if (list->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE &&
+            static_cast<UINT>(sourceCurrentState & kDirectOnlyDepthStates) != 0u) {
+            ScarlettDepthPlaneBlitPass::RecordBlitFailureTelemetry();
+            return false;
+        }
         const bool floatDepthFootprint = entry.plane == 0u &&
             (srcDesc.Format == DXGI_FORMAT_R32G8X24_TYPELESS ||
              srcDesc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) &&
@@ -681,20 +699,23 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
             // are copy-compatible with their typeless colour twin via CopyTextureRegion below.
         } else if (entry.plane == 0u && !floatDepthFootprint) {
             if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-                list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
-                return false;
-            }
-            if (!outClobberedGraphicsAndHeaps) {
+                list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+                !outClobberedGraphicsAndHeaps) {
+                ScarlettDepthPlaneBlitPass::RecordBlitFailureTelemetry();
                 return false;
             }
             auto blitPass = ScarlettDepthPlaneBlitPass::AcquireForDevice(device_.Get());
+            if (!blitPass) {
+                ScarlettDepthPlaneBlitPass::RecordBlitFailureTelemetry();
+                return false;
+            }
             if (isPreSync) {
-                return blitPass && blitPass->RecordD24Seed(
+                return blitPass->RecordD24Seed(
                     list, srcRes, shadowRes, entry.subresource, entry.shadowSubresource,
                     entry.shadowViewFormat, sourceCurrentState, shadowCurrentState,
                     outKeepAlive, outClobberedGraphicsAndHeaps);
             }
-            if (!blitPass || !blitPass->RecordBlit(
+            if (!blitPass->RecordBlit(
                     list, srcRes, shadowRes, entry.subresource, entry.shadowSubresource,
                     entry.shadowViewFormat, sourceCurrentState, shadowCurrentState, outKeepAlive)) {
                 return false;
@@ -704,6 +725,7 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
             return true;
         } else if ((entry.plane != 1u && !floatDepthFootprint) ||
                    srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+            ScarlettDepthPlaneBlitPass::RecordBlitFailureTelemetry();
             return false;
         } else {
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT srcFootprint{};
@@ -1182,9 +1204,6 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
                         }
                         heap.StoreLastSyncedTokenSig(slot, evictedSig);
                         heap.ClearDeferredTexPending(slot);
-                        d3d12_internal::cmdlist3d::uma_internal::NoteColdBindlessSlotPurged(
-                            (evictedSig != 0ull) ? heap.cpuRanges_[0].At(slot) : 0ull,
-                            removed->resource.Get());
                     } else {
                         // Clear lastSyncedTokenSig_[slot] after kSlotStateUninitialized so any
                         // subsequent draw access, vaRebindDirty, or mip-upgrade rebind cleanly

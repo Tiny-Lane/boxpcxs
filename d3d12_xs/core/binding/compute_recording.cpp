@@ -448,17 +448,11 @@ void ComputeCommandRecording::BindComputeRootSignature(
     stagedRootDescriptors_ = {};
     lastDesktopRootGpuVas_ = {};
     rootNeedsRebind_ = true;
-    ++stageNonConstEpoch_;
-    ++stageConstEpoch_;
 }
 
 void ComputeCommandRecording::StageDescriptorTable(UINT rootParamIndex, UINT64 baseDescriptor) noexcept
 {
     if (rootParamIndex < stagedTables_.size()) {
-        const auto& prev = stagedTables_[rootParamIndex];
-        if (!prev.bound || prev.titleHandle != baseDescriptor) {
-            ++stageNonConstEpoch_;
-        }
         stagedTables_[rootParamIndex] = {true, true, baseDescriptor};
     }
 }
@@ -476,7 +470,6 @@ HRESULT ComputeCommandRecording::StageRoot32BitConstants(UINT rootParamIndex, st
         if (rootParamIndex < stagedConstantsDirty_.size()) {
             stagedConstantsDirty_[rootParamIndex] = true;
         }
-        ++stageConstEpoch_;
     }
     return hr;
 }
@@ -484,10 +477,6 @@ HRESULT ComputeCommandRecording::StageRoot32BitConstants(UINT rootParamIndex, st
 void ComputeCommandRecording::StageRootCbv(UINT rootParamIndex, UINT64 titleVa) noexcept
 {
     if (rootParamIndex < stagedRootDescriptors_.size()) {
-        const auto& prev = stagedRootDescriptors_[rootParamIndex];
-        if (!prev.bound || prev.type != D3D12_ROOT_PARAMETER_TYPE_CBV || prev.titleVa != titleVa) {
-            ++stageNonConstEpoch_;
-        }
         stagedRootDescriptors_[rootParamIndex] = {true, true, D3D12_ROOT_PARAMETER_TYPE_CBV, titleVa};
     }
 }
@@ -495,10 +484,6 @@ void ComputeCommandRecording::StageRootCbv(UINT rootParamIndex, UINT64 titleVa) 
 void ComputeCommandRecording::StageRootSrv(UINT rootParamIndex, UINT64 titleVa) noexcept
 {
     if (rootParamIndex < stagedRootDescriptors_.size()) {
-        const auto& prev = stagedRootDescriptors_[rootParamIndex];
-        if (!prev.bound || prev.type != D3D12_ROOT_PARAMETER_TYPE_SRV || prev.titleVa != titleVa) {
-            ++stageNonConstEpoch_;
-        }
         stagedRootDescriptors_[rootParamIndex] = {true, true, D3D12_ROOT_PARAMETER_TYPE_SRV, titleVa};
     }
 }
@@ -506,10 +491,6 @@ void ComputeCommandRecording::StageRootSrv(UINT rootParamIndex, UINT64 titleVa) 
 void ComputeCommandRecording::StageRootUav(UINT rootParamIndex, UINT64 titleVa) noexcept
 {
     if (rootParamIndex < stagedRootDescriptors_.size()) {
-        const auto& prev = stagedRootDescriptors_[rootParamIndex];
-        if (!prev.bound || prev.type != D3D12_ROOT_PARAMETER_TYPE_UAV || prev.titleVa != titleVa) {
-            ++stageNonConstEpoch_;
-        }
         stagedRootDescriptors_[rootParamIndex] = {true, true, D3D12_ROOT_PARAMETER_TYPE_UAV, titleVa};
     }
 }
@@ -1116,8 +1097,6 @@ void ComputeCommandRecording::Reset() noexcept
     lastDesktopRoot_ = nullptr;
     rootNeedsRebind_ = false;
     ++desktopStateEpoch_;
-    ++stageNonConstEpoch_;
-    ++stageConstEpoch_;
     retainedIndex_.Clear();
     retainedObjects_.clear();
     trackedUmaPoolStates_.clear();

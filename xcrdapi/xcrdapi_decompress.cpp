@@ -698,9 +698,10 @@ void StorageQueue::ExecuteRequest(
 
     auto finish = [&](HRESULT result, bool isDecompErr, const char* msg) {
         TraceRead(entry, "finish", nullptr, 0, result);
-        {
+        if (auto* const auditEntries = reinterpret_cast<pc_compat::XcrdapiAuditEntry*>(
+                static_cast<uintptr_t>(g_xcrdapiAuditRing.entriesAddress.load(std::memory_order_acquire)))) {
             const uint64_t seq = g_xcrdapiAuditRing.writeSeq.fetch_add(1ull, std::memory_order_relaxed);
-            auto& rec = g_xcrdapiAuditRing.entries[seq & (pc_compat::kXcrdapiAuditCapacity - 1u)];
+            auto& rec = auditEntries[seq & (pc_compat::kXcrdapiAuditCapacity - 1u)];
             rec.seq           = seq + 1ull;
             rec.dstVa         = (entry.options.DestinationIsPhysicalPages != 0u)
                                     ? 0ull

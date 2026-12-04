@@ -29,13 +29,11 @@ struct ScarlettPresentTimingProfile {
     std::atomic<UINT64> pres3dWaitBlockedCount{0ull};
     std::atomic<UINT64> pres3dCallTicksSum{0ull};
     std::atomic<UINT64> pres3dCallTicksMax{0ull};
-    std::atomic<UINT64> pres3dTotalTicksSum{0ull};
     std::atomic<UINT64> pres3dTotalTicksMax{0ull};
 
     std::atomic<UINT64> presUiCount{0ull};
     std::atomic<UINT64> presUiWaitTicksSum{0ull};
     std::atomic<UINT64> presUiWaitTicksMax{0ull};
-    std::atomic<UINT64> presUiWaitBlockedCount{0ull};
     std::atomic<UINT64> presUiCallTicksSum{0ull};
     std::atomic<UINT64> presUiCallTicksMax{0ull};
 
@@ -68,8 +66,6 @@ struct ScarlettPresentPlaneTelemetry {
     std::atomic<uint32_t> latestPlane1Format{0u};
     std::atomic<uint32_t> latestPlane0Width{0u};
     std::atomic<uint32_t> latestPlane0Height{0u};
-    std::atomic<uint32_t> latestPlane1Width{0u};
-    std::atomic<uint32_t> latestPlane1Height{0u};
     std::atomic<uint32_t> latestUseCompose{0u};
     std::atomic<uint32_t> latestComposeMode{0u};
     std::atomic<uint32_t> latestSwapchainFormat{0u};

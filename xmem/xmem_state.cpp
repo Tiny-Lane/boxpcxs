@@ -607,6 +607,27 @@ SectionBlock::SectionBlock(HANDLE h, SIZE_T bytes, bool isDemandCommit) noexcept
     } else {
         g_demandSectionBytes.fetch_add(bytes, std::memory_order_relaxed);
     }
+    {
+        const size_t pages64k = (bytes > 0u)
+            ? ((bytes / kPage64KiB) + ((bytes % kPage64KiB) != 0u ? 1u : 0u))
+            : 1u;
+        size_t stripes = 1u;
+        while (stripes < pages64k && stripes < kMaxMapEpochStripeCount) {
+            stripes <<= 1u;
+        }
+        try {
+            auto ep = std::make_unique<std::atomic<uint64_t>[]>(stripes);
+            for (size_t i = 0u; i < stripes; ++i) {
+                ep[i].store(0ull, std::memory_order_relaxed);
+            }
+            stripeMapEpochs = std::move(ep);
+            mapEpochStripeCount = stripes;
+            mapEpochStripeMask = stripes - 1u;
+        } catch (...) {
+            mapEpochStripeCount = 1u;
+            mapEpochStripeMask = 0u;
+        }
+    }
     if (isDemandCommit && bytes > 0u) {
         // Windows commits 4 KiB pages, including the VEH fallback. Keep the
         // bitmap at host commitment granularity rather than Xbox page size.

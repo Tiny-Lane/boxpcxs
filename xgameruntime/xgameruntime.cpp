@@ -141,14 +141,14 @@ std::uint64_t WINAPI DisplayModeTryEnableHdr(StubObject* /*self*/, std::uint64_t
     if (Enabled(L"PC_COMPAT_XGR_ALLOW_HDR")) {
         static volatile LONG s_hdrAllowedLogged = 0;
         if (InterlockedCompareExchange(&s_hdrAllowedLogged, 1, 0) == 0 &&
-            !Enabled(L"PC_COMPAT_XGR_QUIET")) {
+            !QuietEnabled()) {
             Trace("DisplayMode::try_enable_hdr -> 1 (HDR allowed via PC_COMPAT_XGR_ALLOW_HDR)");
         }
         return 1u;
     }
     static volatile LONG s_hdrDisabledLogged = 0;
     if (InterlockedCompareExchange(&s_hdrDisabledLogged, 1, 0) == 0 &&
-        !Enabled(L"PC_COMPAT_XGR_QUIET")) {
+        !QuietEnabled()) {
         Trace("DisplayMode::try_enable_hdr -> 2 (HDR disabled / SDR, a1=0x%llX a2=0x%llX a3=0x%llX)",
               static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
               static_cast<unsigned long long>(a3));
@@ -247,7 +247,7 @@ HRESULT WINAPI QueryApiImpl(const GUID& apiId, const GUID& iid, void** out)
     using namespace xgr;
     if (!out) return E_POINTER;
     *out = nullptr;
-    const bool probe = !Enabled(L"PC_COMPAT_XGR_QUIET");
+    const bool probe = !QuietEnabled();
     char iidText[80]{};
     if (probe) FormatIid(&iid, iidText, sizeof(iidText));
     const char* tag = MockEnabled() ? StubTag(iid) : nullptr;

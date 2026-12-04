@@ -535,16 +535,27 @@ struct UmaRootBufferPool::TlsSet {
     Slot ways[2]{};
     uint8_t nextVictim = 0u;
 
-    static TlsSet& ForAddress(const UmaRootBufferPool* pool, UINT64 va) noexcept;
+    static TlsSet* TryForAddress(
+        const UmaRootBufferPool* pool, UINT64 va, bool createIfMissing = true) noexcept;
 };
 
-UmaRootBufferPool::TlsSet& UmaRootBufferPool::TlsSet::ForAddress(
-    const UmaRootBufferPool* pool, UINT64 va) noexcept
+UmaRootBufferPool::TlsSet* UmaRootBufferPool::TlsSet::TryForAddress(
+    const UmaRootBufferPool* pool, UINT64 va, bool createIfMissing) noexcept
 {
-    static thread_local std::array<TlsSet, kSetCount> s_cache{};
+    using TlsCacheArray = std::array<TlsSet, kSetCount>;
+    static thread_local std::unique_ptr<TlsCacheArray> s_cache;
+    if (!s_cache) [[unlikely]] {
+        if (!createIfMissing) {
+            return nullptr;
+        }
+        s_cache.reset(new (std::nothrow) TlsCacheArray{});
+        if (!s_cache) {
+            return nullptr;
+        }
+    }
     const UINT64 h = (va >> 18u) ^ (static_cast<UINT64>(reinterpret_cast<uintptr_t>(pool)) >> 4u);
     const size_t idx = static_cast<size_t>((h * 0x9E3779B97F4A7C15ull) >> 57u) & (kSetCount - 1u);
-    return s_cache[idx];
+    return &(*s_cache)[idx];
 }
 
 UmaRootBufferPool::UmaRootBufferPool(
@@ -581,7 +592,11 @@ bool UmaRootBufferPool::TryFastLookupTls(
     const UINT64 currentEpoch = epoch_.load(std::memory_order_acquire);
     const bool needWritable = (paramType == D3D12_ROOT_PARAMETER_TYPE_UAV);
     const UINT64 needBytes = (std::max)(minRequiredBytes, 4ull);
-    auto& set = TlsSet::ForAddress(this, titleVa);
+    auto* const setPtr = TlsSet::TryForAddress(this, titleVa, /*createIfMissing=*/false);
+    if (!setPtr) {
+        return false;
+    }
+    auto& set = *setPtr;
     for (size_t w = 0u; w < 2u; ++w) {
         const auto& slot = set.ways[w];
         if (slot.pool != this ||
@@ -1900,7 +1915,11 @@ void UmaRootBufferPool::RecordAliasAndTls(
         } catch (const std::bad_alloc&) {
         }
     }
-    auto& set = TlsSet::ForAddress(this, titleVa);
+    auto* const setPtr = TlsSet::TryForAddress(this, titleVa, /*createIfMissing=*/true);
+    if (!setPtr) {
+        return;
+    }
+    auto& set = *setPtr;
     size_t targetWay = set.nextVictim & 1u;
     for (size_t w = 0u; w < 2u; ++w) {
         if (set.ways[w].pool == this && set.ways[w].titleBase == titleBase &&

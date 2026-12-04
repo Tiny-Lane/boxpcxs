@@ -2,6 +2,7 @@
 // and render-target, depth-stencil, UAV clear, shading-rate, and discard recording.
 
 #include "cmdlist_core_internal.h"
+#include "../gpu_pass_profiler.h"
 #include "../../scarlett_gpu_written_tracker.h"
 
 #include <algorithm>
@@ -387,9 +388,16 @@ TransitionBarrierAction ClassifyAndSanitizeTransitionBarrier(
             !NeedsUavBarrierForCommonInvariantTransition(isBuf, rawBefore, rawAfter)) {
             return TransitionBarrierAction::Skip;
         }
-        return ResourceAllowsUavCached(unwrapped, side)
-            ? TransitionBarrierAction::ConvertToTargetedUav
-            : TransitionBarrierAction::ConvertToGlobalUav;
+        if (ResourceAllowsUavCached(unwrapped, side)) {
+            return TransitionBarrierAction::ConvertToTargetedUav;
+        }
+        // A resource without ALLOW_UNORDERED_ACCESS cannot be written as a native UAV;
+        // only order when rawBefore may have produced data via COPY_DEST or shadowed UAV.
+        constexpr auto kPriorWriteStates =
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_COPY_DEST;
+        return ((rawBefore & kPriorWriteStates) != 0)
+            ? TransitionBarrierAction::ConvertToGlobalUav
+            : TransitionBarrierAction::Skip;
     }
     const D3D12_RESOURCE_STATES sanBefore = SanitizeDesktopResourceStates(rawBefore, listType);
     const D3D12_RESOURCE_STATES sanAfter = SanitizeDesktopResourceStates(rawAfter, listType);
@@ -397,10 +405,9 @@ TransitionBarrierAction ClassifyAndSanitizeTransitionBarrier(
     barrier.Transition.StateAfter = sanAfter;
     if (sanBefore == sanAfter) {
         if ((sanAfter & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) != 0 &&
-            listType != D3D12_COMMAND_LIST_TYPE_COPY) {
-            return ResourceAllowsUavCached(unwrapped, side)
-                ? TransitionBarrierAction::ConvertToTargetedUav
-                : TransitionBarrierAction::ConvertToGlobalUav;
+            listType != D3D12_COMMAND_LIST_TYPE_COPY &&
+            ResourceAllowsUavCached(unwrapped, side)) {
+            return TransitionBarrierAction::ConvertToTargetedUav;
         }
         return TransitionBarrierAction::Skip;
     }
@@ -556,9 +563,15 @@ __declspec(noinline) void ResourceBarrierSlowPath(
                     syntheticGlobalUavIndex = outCount;
                     outBuf[outCount++] = uavBarrier;
                     addedGlobalUavForCommonInvariant = true;
+                    pc_compat::gpu_pass_profiler::NoteScope(
+                        self->gpuPassProfileLease.Get(), self->desktop.Get(),
+                        pc_compat::gpu_pass_profiler::PassKind::GlobalBarrier);
                 }
                 cmdlist_telemetry::IncBarriers();
                 continue;
+            }
+            if (action == TransitionBarrierAction::Forward) {
+                self->hasUnrestoredDefaultWrite = true;
             }
         } else if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
             barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
@@ -1962,6 +1975,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResourceBarrierX(
                             uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                             uavBarrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
                             uavBarrier.UAV.pResource = nullptr;
+                            pc_compat::gpu_pass_profiler::NoteScope(
+                                self->gpuPassProfileLease.Get(), self->desktop.Get(),
+                                pc_compat::gpu_pass_profiler::PassKind::GlobalBarrier);
                             // Notify only the known transitioned resource so non-UAV textures
                             // or unrelated buffers do not break an active indirect clamp batch.
                             self->NotifyIndirectClampBarrierOrWrite(unwrapped);
@@ -1970,6 +1986,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResourceBarrierX(
                         cmdlist_telemetry::IncBarriers();
                         return;
                     }
+                    self->hasUnrestoredDefaultWrite = true;
                     PrepareNativeBarrier(*self, b);
                     EnqueueNativeBarrier(self, *side, b);
                     return;
@@ -2136,6 +2153,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         barrier.UAV.pResource = nullptr;
+        pc_compat::gpu_pass_profiler::NoteScope(
+            self->gpuPassProfileLease.Get(), self->desktop.Get(),
+            pc_compat::gpu_pass_profiler::PassKind::GlobalBarrier);
         EnqueueNativeBarrier(self, *side, barrier, /*notifyIndirectClamp=*/false);
         ++globalUavEmitted;
     };
@@ -2340,14 +2360,28 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                             uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                             uavBarrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
                             uavBarrier.UAV.pResource = unwrapped;
-                             PrepareNativeBarrier(*self, uavBarrier);
+                            PrepareNativeBarrier(*self, uavBarrier);
                             EnqueueNativeBarrier(self, *side, uavBarrier, /*notifyIndirectClamp=*/false);
                             ++targetedUavEmitted;
                         } else {
-                            // Non-UAV textures (depth/stencil, MSAA, BC, sRGB) keep the host COMMON
-                            // resting invariant and order through a global UAV barrier. The texture
-                            // was already checked for alias invalidation above and is never a buffer.
-                            needGlobalUav = true;
+                            // Managed non-UAV textures (RTV/DSV/MSAA/BC/sRGB) already have explicit
+                            // COMMON <-> RTV/DSV transitions via textureStates; only emit a global
+                            // barrier when a prior COPY_DEST or shadowed UAV write must be ordered.
+                            constexpr uint32_t kNonUavTexOrderMask =
+                                static_cast<uint32_t>(D3D12_BARRIER_ACCESS_COPY_DEST) |
+                                static_cast<uint32_t>(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS) |
+                                static_cast<uint32_t>(D3D12_BARRIER_ACCESS_RESOLVE_DEST);
+                            const bool needsGlobalForNonUavTex =
+                                (tb.AccessBefore != D3D12_BARRIER_ACCESS_NO_ACCESS &&
+                                 (static_cast<uint32_t>(tb.AccessBefore) & kNonUavTexOrderMask) != 0u) ||
+                                layoutBefore == D3D12_BARRIER_LAYOUT_COPY_DEST ||
+                                layoutBefore == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST ||
+                                layoutBefore == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST ||
+                                layoutBefore == D3D12_BARRIER_LAYOUT_RESOLVE_DEST ||
+                                layoutBefore == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS;
+                            if (needsGlobalForNonUavTex) {
+                                needGlobalUav = true;
+                            }
                         }
                     }
                     bBase += cnt;
@@ -2421,8 +2455,17 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                             }
                             continue;
                         }
-                        if (indirectAfter || !ResourceAllowsUavCached(unwrapped, side)) {
-                            needGlobalUav = true;
+                        if (!ResourceAllowsUavCached(unwrapped, side)) {
+                            // Non-UAV buffer cannot be written as native UAV; only escalate to
+                            // global ordering when a prior write (COPY_DEST / shadowed UAV / COMMON)
+                            // or split-barrier end may have produced data.
+                            const bool priorBufWrite =
+                                isEndSplit(bb.SyncBefore, bb.SyncAfter) ||
+                                isWriteAccess(bb.AccessBefore) ||
+                                bb.AccessBefore == D3D12_BARRIER_ACCESS_COMMON;
+                            if (priorBufWrite) {
+                                needGlobalUav = true;
+                            }
                             if (bufferDone()) {
                                 break;
                             }

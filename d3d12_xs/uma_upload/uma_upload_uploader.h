@@ -3,6 +3,7 @@
 #include "uma_upload_detile.h"
 #include "uma_upload_memory.h"
 #include "uma_texture_transfer_plan.h"
+#include "../memory/scarlett_resource_pool_core.h"
 
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -144,12 +145,31 @@ public:
     ~ScarlettUmaUploader() noexcept
     {
         uma_upload::NotifyTranslatedUploaderDestroyed(this);
+        {
+            std::lock_guard<std::mutex> lock(recordedStagingMutex_);
+            if (!recordedStagingChunk_.pooled) {
+                pool_core::SafeUnmapIfSoleOwner(
+                    recordedStagingChunk_.resource.Get(), recordedStagingChunk_.data);
+            }
+            pool_core::SafeReleaseComOnTeardown(recordedStagingChunk_.resource);
+            pool_core::SafeReleaseComOnTeardown(recordedStagingChunk_.lease);
+            recordedStagingChunk_.data = nullptr;
+            recordedStagingChunk_.pooled = false;
+            recordedStagingUsed_ = 0ull;
+        }
+        recordedStagingPool_.Clear();
         std::lock_guard<std::mutex> lock(immediateMutex_);
+        pool_core::SafeUnmapIfSoleOwner(immediateStaging_.resource.Get(), immediateStaging_.data);
+        pool_core::SafeReleaseComOnTeardown(immediateStaging_.resource);
+        immediateStaging_.data = nullptr;
+        immediateStagingCapacity_ = 0ull;
         latestAsyncSubmittedFenceValue_.store(0ull, std::memory_order_release);
-        immediateList_.Reset();
-        immediateAllocator_.Reset();
-        immediateFence_.Reset();
-        immediateQueue_.Reset();
+        pool_core::SafeReleaseComOnTeardown(immediatePendingStaging_);
+        pool_core::SafeReleaseComOnTeardown(immediatePendingDestination_);
+        pool_core::SafeReleaseComOnTeardown(immediateList_);
+        pool_core::SafeReleaseComOnTeardown(immediateAllocator_);
+        pool_core::SafeReleaseComOnTeardown(immediateFence_);
+        pool_core::SafeReleaseComOnTeardown(immediateQueue_);
         if (immediateEvent_) {
             CloseHandle(immediateEvent_);
             immediateEvent_ = nullptr;
@@ -215,16 +235,18 @@ public:
     }
 
 private:
-    static constexpr UINT64 kTextureStagingChunkBytes = 4ull * 1024ull * 1024ull;
-    static constexpr UINT64 kMaxPooledStagingBytes = 2ull * 1024ull * 1024ull;
+    static constexpr UINT64 kTextureStagingChunkBytes = 1ull * 1024ull * 1024ull;
+    static constexpr UINT64 kMaxPooledStagingBytes = 1ull * 1024ull * 1024ull;
 
     enum class StagingUsage { Dedicated, RecordedTexture, Immediate };
 
     struct StagingAllocation {
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+        Microsoft::WRL::ComPtr<pool_core::ResourcePoolLeaseToken> lease;
         std::byte* data = nullptr;
         UINT64 offset = 0ull;
         bool dedicated = false;
+        bool pooled = false;
 
         void FinishWrite(SIZE_T bytes) const noexcept
         {
@@ -234,6 +256,22 @@ private:
             }
         }
     };
+
+    static pool_core::PooledBufferRecycler::Config MakeRecordedStagingPoolConfig() noexcept
+    {
+        pool_core::PooledBufferRecycler::Config cfg{};
+        cfg.heapType = D3D12_HEAP_TYPE_UPLOAD;
+        cfg.initialState = D3D12_RESOURCE_STATE_GENERIC_READ;
+        cfg.resourceFlags = D3D12_RESOURCE_FLAG_NONE;
+        cfg.persistentMap = true;
+        cfg.policy.maxEntries = 4u;
+        cfg.policy.maxTotalBytes = 4ull * kTextureStagingChunkBytes;
+        cfg.policy.maxEntryBytes = kTextureStagingChunkBytes;
+        cfg.policy.bucketAlignBytes = 64ull * 1024ull;
+        cfg.policy.maxReuseMultiplier = 1u;
+        cfg.policy.budgetKind = pool_core::PoolBudgetKind::Staging;
+        return cfg;
+    }
 
     struct PreparedTextureUpload {
         Microsoft::WRL::ComPtr<ID3D12Resource> staging;
@@ -246,6 +284,7 @@ private:
 
     explicit ScarlettUmaUploader(ID3D12Device* device) noexcept
         : device_(device)
+        , recordedStagingPool_(MakeRecordedStagingPoolConfig())
     {
     }
 
@@ -315,6 +354,7 @@ private:
 
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
 
+    pool_core::PooledBufferRecycler recordedStagingPool_;
     std::mutex recordedStagingMutex_;
     StagingAllocation recordedStagingChunk_;
     UINT64 recordedStagingUsed_ = 0ull;

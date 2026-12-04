@@ -77,14 +77,8 @@ inline D3D12_SHADER_RESOURCE_VIEW_DESC MakeOffsetZeroRawSrvDesc(
 inline D3D12_SHADER_RESOURCE_VIEW_DESC MakeNullRawBufferSrvDesc(
     UINT componentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) noexcept
 {
-    D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
-    desc.Format = DXGI_FORMAT_R32_TYPELESS;
-    desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-    desc.Shader4ComponentMapping = SanitizeShader4ComponentMapping(componentMapping);
-    desc.Buffer.FirstElement = 0ull;
+    D3D12_SHADER_RESOURCE_VIEW_DESC desc = MakeOffsetZeroRawSrvDesc(4ull, componentMapping);
     desc.Buffer.NumElements = 1u;
-    desc.Buffer.StructureByteStride = 0u;
-    desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
     return desc;
 }
 
@@ -168,6 +162,17 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
         }
     }
 
+    const auto resolveTypedSrvFormat = [](DXGI_FORMAT rawFmt) noexcept {
+        DXGI_FORMAT fmt = TranslateScarlettFormatToDesktop(rawFmt, ScarlettFormatUse::ShaderResource);
+        if (IsTypelessResourceFormat(fmt)) {
+            const DXGI_FORMAT concrete = DefaultSrvFormatForTypeless(fmt);
+            if (concrete != DXGI_FORMAT_UNKNOWN) {
+                fmt = concrete;
+            }
+        }
+        return fmt;
+    };
+
     auto reconcileBufferSrv = [&](const D3D12_SHADER_RESOURCE_VIEW_DESC& src,
                                   const D3D12_RESOURCE_DESC* bufferResDesc) noexcept {
         outDesc = src;
@@ -213,14 +218,7 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
             if (isStridedTyped) {
                 // GDKX 261000 gen9/d3d12_xs.h:15914 (D3D12XBOX_BUFFER_SRV_FLAG_STRIDED_TYPED):
                 // NumElements holds byte offset; StructureByteStride is allowed with a known format.
-                DXGI_FORMAT typedFmt = TranslateScarlettFormatToDesktop(
-                    outDesc.Format, ScarlettFormatUse::ShaderResource);
-                if (IsTypelessResourceFormat(typedFmt)) {
-                    const DXGI_FORMAT concrete = DefaultSrvFormatForTypeless(typedFmt);
-                    if (concrete != DXGI_FORMAT_UNKNOWN) {
-                        typedFmt = concrete;
-                    }
-                }
+                const DXGI_FORMAT typedFmt = resolveTypedSrvFormat(outDesc.Format);
                 const UINT elemBytes = GetUncompressedDxgiFormatBytes(typedFmt);
                 if (typedFmt == DXGI_FORMAT_UNKNOWN || elemBytes == 0u) {
                     outDesc.Format = typedFmt;
@@ -263,15 +261,7 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
                 diag.modified = (outDesc.Format != src.Format) || mapChanged || boundsClamped;
                 return finish(&outDesc);
             }
-            DXGI_FORMAT typedFmt = TranslateScarlettFormatToDesktop(
-                outDesc.Format, ScarlettFormatUse::ShaderResource);
-            if (IsTypelessResourceFormat(typedFmt)) {
-                const DXGI_FORMAT concrete = DefaultSrvFormatForTypeless(typedFmt);
-                if (concrete != DXGI_FORMAT_UNKNOWN) {
-                    typedFmt = concrete;
-                }
-            }
-            outDesc.Format = typedFmt;
+            outDesc.Format = resolveTypedSrvFormat(outDesc.Format);
             if (bufferResDesc) {
                 const UINT elemBytes = GetUncompressedDxgiFormatBytes(outDesc.Format);
                 boundsClamped = ClampBufferRange(

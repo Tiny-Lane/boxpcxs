@@ -1,9 +1,11 @@
 #pragma once
 
+#include "../../memory/scarlett_resource_pool_core.h"
 #include "../../scarlett_compute_binding.h"
 #include "../../uma_upload/uma_upload_layout.h"
 #include "../../uma_upload/uma_upload_memory.h"
 
+#include <atomic>
 #include <cstring>
 
 namespace pc_compat::d3d12_internal {
@@ -13,6 +15,12 @@ namespace native_root_cbv_detail {
 inline constexpr UINT64 kMaxCbvBytes =
     UINT64{D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT} * 4ull * sizeof(UINT32);
 inline constexpr UINT64 kAlignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+
+inline std::atomic<UINT64>& NativeRootCbvInvalidationEpoch() noexcept
+{
+    static std::atomic<UINT64> s_epoch{1ull};
+    return s_epoch;
+}
 
 // A root CBV has no explicit byte length, but D3D12 limits it to one 64 KiB
 // window. Read each title page through xmem separately: adjacent title pages
@@ -48,13 +56,39 @@ struct UploadBlock {
     std::byte* mapped = nullptr;
     D3D12_GPU_VIRTUAL_ADDRESS gpuBase = 0ull;
     UINT64 used = 0ull;
+    UINT64 epoch = 0ull;
 
     static constexpr D3D12_RESOURCE_DESC kDesc{
         D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kBytes, 1u, 1u, 1u,
         DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE,
     };
 
-    bool Start(ID3D12Device& requestedDevice) noexcept
+    void Reset() noexcept
+    {
+        if (pc_compat::pool_core::IsProcessShuttingDown()) {
+            device = nullptr;
+            mapped = nullptr;
+            gpuBase = 0ull;
+            used = 0ull;
+            epoch = 0ull;
+            static_cast<void>(resource.Detach());
+            return;
+        }
+        pc_compat::pool_core::SafeUnmapIfSoleOwner(resource.Get(), mapped);
+        resource.Reset();
+        device = nullptr;
+        mapped = nullptr;
+        gpuBase = 0ull;
+        used = 0ull;
+        epoch = 0ull;
+    }
+
+    ~UploadBlock() noexcept
+    {
+        Reset();
+    }
+
+    bool Start(ID3D12Device& requestedDevice, UINT64 requestedEpoch) noexcept
     {
         const D3D12_HEAP_PROPERTIES heap = uma_upload_detail::UploadHeapProperties();
         Microsoft::WRL::ComPtr<ID3D12Resource> upload;
@@ -69,16 +103,36 @@ struct UploadBlock {
         if (!uploadVa || FAILED(upload->Map(0u, &kNoCpuReads, &data)) || !data) {
             return false;
         }
+        Reset();
         device = &requestedDevice;
         resource = std::move(upload);
         mapped = static_cast<std::byte*>(data);
         gpuBase = uploadVa;
         used = 0ull;
+        epoch = requestedEpoch;
         return true;
     }
 };
 
+inline UploadBlock& ThreadLocalNativeRootCbvBlock() noexcept
+{
+    static thread_local UploadBlock block;
+    return block;
+}
+
 } // namespace native_root_cbv_detail
+
+inline void InvalidateNativeRootCbvBlocksForDevice(ID3D12Device* device) noexcept
+{
+    if (!device) {
+        return;
+    }
+    native_root_cbv_detail::NativeRootCbvInvalidationEpoch().fetch_add(1ull, std::memory_order_acq_rel);
+    auto& block = native_root_cbv_detail::ThreadLocalNativeRootCbvBlock();
+    if (block.device == device) {
+        block.Reset();
+    }
+}
 
 // Replace an eligible stale native CBV with a snapshot retained by the
 // caller's normal root resource lifetime. The native resource is never a
@@ -125,9 +179,13 @@ inline bool TryStageNativeRootCbv(
     const UINT64 alignedBytes = (bytes + kAlignment - 1ull) & ~(kAlignment - 1ull);
     // A block is append-only. Recorded command lists hold the old block
     // when this thread moves to a fresh block, with no fence or wraparound.
-    static thread_local UploadBlock block;
-    if ((block.device != device || alignedBytes > UploadBlock::kBytes - block.used) &&
-        !block.Start(*device)) {
+    const UINT64 curEpoch = NativeRootCbvInvalidationEpoch().load(std::memory_order_acquire);
+    UploadBlock& block = ThreadLocalNativeRootCbvBlock();
+    if (block.device != device || block.epoch != curEpoch) {
+        block.Reset();
+    }
+    if ((!block.resource || alignedBytes > UploadBlock::kBytes - block.used) &&
+        !block.Start(*device, curEpoch)) {
         return false;
     }
     const SIZE_T readBytes = static_cast<SIZE_T>(bytes);

@@ -8,30 +8,17 @@
 
 #include "pc_compat_audio/audio_backend.h"
 #include "pc_compat_audio/audio_shared_host.h"
+#include "../../common/pc_compat_config.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstring>
-#include <cwctype>
 #include <mutex>
+#include <string_view>
 
 namespace pc_compat::audio {
 
 namespace {
-
-bool EqualsIgnoreCaseAscii(const wchar_t* a, const wchar_t* b) noexcept {
-    if (!a || !b) {
-        return false;
-    }
-    while (*a && *b) {
-        if (std::towlower(*a) != std::towlower(*b)) {
-            return false;
-        }
-        ++a;
-        ++b;
-    }
-    return *a == L'\0' && *b == L'\0';
-}
 
 std::atomic<ProcessSharedAudioHost*> gBoundAbiHost{nullptr};
 
@@ -147,14 +134,15 @@ PcCompatAudioOutputMode ParseAudioOutputModeFromEnv() noexcept {
     const DWORD outLen = GetEnvironmentVariableW(L"PC_COMPAT_AUDIO_OUTPUT", value, ARRAYSIZE(value));
     if (outLen > 0u && outLen < ARRAYSIZE(value)) {
         SetLastError(savedLastError);
-        if (EqualsIgnoreCaseAscii(value, L"wasapi") || EqualsIgnoreCaseAscii(value, L"1")) {
+        const std::wstring_view text(value, outLen);
+        if (pc_compat::detail::EqualsIgnoreCaseWide(text, L"wasapi") || text == L"1") {
             return PcCompatAudioOutputWasapi;
         }
-        if (EqualsIgnoreCaseAscii(value, L"offline") || EqualsIgnoreCaseAscii(value, L"0") ||
-            EqualsIgnoreCaseAscii(value, L"headless")) {
+        if (pc_compat::detail::EqualsIgnoreCaseWide(text, L"offline") || text == L"0" ||
+            pc_compat::detail::EqualsIgnoreCaseWide(text, L"headless")) {
             return PcCompatAudioOutputOffline;
         }
-        if (EqualsIgnoreCaseAscii(value, L"auto")) {
+        if (pc_compat::detail::EqualsIgnoreCaseWide(text, L"auto")) {
             return PcCompatAudioOutputAuto;
         }
     }

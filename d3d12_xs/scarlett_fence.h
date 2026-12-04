@@ -15,7 +15,6 @@ struct ScarlettFenceWaitProfile {
     std::atomic<UINT64> callCount{0ull};
     std::atomic<UINT64> nullEventCount{0ull};
     std::atomic<UINT64> ticks{0ull};
-    std::atomic<UINT64> nullEventTicks{0ull};
     std::atomic<UINT64> maxNullEventTicks{0ull};
 };
 
@@ -181,7 +180,6 @@ public:
                 const UINT64 elapsed = static_cast<UINT64>(endQpc.QuadPart - startQpc.QuadPart);
                 profile.ticks.fetch_add(elapsed, std::memory_order_relaxed);
                 if (event == nullptr) {
-                    profile.nullEventTicks.fetch_add(elapsed, std::memory_order_relaxed);
                     UINT64 previous = profile.maxNullEventTicks.load(std::memory_order_relaxed);
                     while (previous < elapsed && !profile.maxNullEventTicks.compare_exchange_weak(
                                previous, elapsed, std::memory_order_relaxed)) {

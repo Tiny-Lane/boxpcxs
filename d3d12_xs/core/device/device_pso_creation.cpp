@@ -1,9 +1,10 @@
 #include "device_internal.h"
+#include "../../../common/pc_compat_config.h"
+#include "../../../common/pc_compat_hash.h"
 #include "../../material/scarlett_stream_parser.h"
 #include "../../scarlett_resource_format_policy.h"
 #include "../../scarlett_sha256.h"
 #include "../../scarlett_sync_diagnostics.h"
-#include "../../translated/translated_ambient_pass.h"
 
 #include <climits>
 #include <cstdio>
@@ -251,9 +252,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
     {
-        if (!ppv) {
-            return E_POINTER;
-        }
+        if (!ppv) return E_POINTER;
         *ppv = nullptr;
         if (IsEqualIID(riid, kScarlettComputePsoProxyIid)) {
             AddRef();
@@ -270,10 +269,7 @@ public:
         return E_NOINTERFACE;
     }
 
-    ULONG STDMETHODCALLTYPE AddRef() override
-    {
-        return refs_.fetch_add(1u, std::memory_order_relaxed) + 1u;
-    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return refs_.fetch_add(1u, std::memory_order_relaxed) + 1u; }
 
     ULONG STDMETHODCALLTYPE Release() override
     {
@@ -281,44 +277,25 @@ public:
         if (rem == 0u) {
             pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().Unregister(
                 static_cast<const void*>(this));
-            if (const auto registry = registry_.lock()) {
-                registry->Unregister(this);
-            }
+            if (const auto registry = registry_.lock()) registry->Unregister(this);
             delete this;
         }
         return rem;
     }
 
-    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT* dataSize, void* data) override
-    {
-        return native_ ? native_->GetPrivateData(guid, dataSize, data) : E_FAIL;
-    }
-    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT dataSize, const void* data) override
-    {
-        return native_ ? native_->SetPrivateData(guid, dataSize, data) : E_FAIL;
-    }
-    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown* data) override
-    {
-        return native_ ? native_->SetPrivateDataInterface(guid, data) : E_FAIL;
-    }
-    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR name) override
-    {
-        return native_ ? native_->SetName(name) : S_OK;
-    }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, UINT* sz, void* d) override { return native_ ? native_->GetPrivateData(g, sz, d) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, UINT sz, const void* d) override { return native_ ? native_->SetPrivateData(g, sz, d) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID g, const IUnknown* d) override { return native_ ? native_->SetPrivateDataInterface(g, d) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR n) override { return native_ ? native_->SetName(n) : S_OK; }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** ppvDevice) override
     {
-        if (!ppvDevice) {
-            return E_POINTER;
-        }
+        if (!ppvDevice) return E_POINTER;
         *ppvDevice = nullptr;
-        return native_ ? native_->GetDevice(riid, ppvDevice)
-                       : desktopDevice_->QueryInterface(riid, ppvDevice);
+        return native_ ? native_->GetDevice(riid, ppvDevice) : desktopDevice_->QueryInterface(riid, ppvDevice);
     }
     HRESULT STDMETHODCALLTYPE GetCachedBlob(ID3DBlob** ppBlob) override
     {
-        if (!ppBlob) {
-            return E_POINTER;
-        }
+        if (!ppBlob) return E_POINTER;
         *ppBlob = nullptr;
         return native_ ? native_->GetCachedBlob(ppBlob) : DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
     }
@@ -436,11 +413,8 @@ HRESULT WrapNativeComputePipelineForTitle(
 
 bool AsyncTranslatedPsoEnabled() noexcept
 {
-    static const bool enabled = []() noexcept {
-        wchar_t value[2]{};
-        const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_ASYNC_TRANSLATED_PSO", value, 2u);
-        return !(len == 1u && value[0] == L'0');
-    }();
+    static const bool enabled =
+        pc_compat::ReadEnvBoolFlag(L"PC_COMPAT_D3D12_ASYNC_TRANSLATED_PSO", true);
     return enabled;
 }
 
@@ -670,41 +644,23 @@ void TranslateScarlettGraphicsPsoFormats(
         desc.NumRenderTargets, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
     desc.NumRenderTargets = clampedRts;
     ID3D12Device* desktop = self ? self->desktop.Get() : nullptr;
-    auto resolveConcreteRtvFormat = [](DXGI_FORMAT fmt) noexcept -> DXGI_FORMAT {
-        switch (fmt) {
-        case DXGI_FORMAT_R32G32B32A32_TYPELESS: return DXGI_FORMAT_R32G32B32A32_FLOAT;
-        case DXGI_FORMAT_R32G32B32_TYPELESS:    return DXGI_FORMAT_R32G32B32_FLOAT;
-        case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
-        case DXGI_FORMAT_R32G32_TYPELESS:       return DXGI_FORMAT_R32G32_FLOAT;
-        case DXGI_FORMAT_R10G10B10A2_TYPELESS:  return DXGI_FORMAT_R10G10B10A2_UNORM;
-        case DXGI_FORMAT_R8G8B8A8_TYPELESS:     return DXGI_FORMAT_R8G8B8A8_UNORM;
-        case DXGI_FORMAT_R16G16_TYPELESS:       return DXGI_FORMAT_R16G16_FLOAT;
-        case DXGI_FORMAT_R32_TYPELESS:          return DXGI_FORMAT_R32_FLOAT;
-        case DXGI_FORMAT_R8G8_TYPELESS:         return DXGI_FORMAT_R8G8_UNORM;
-        case DXGI_FORMAT_R16_TYPELESS:          return DXGI_FORMAT_R16_FLOAT;
-        case DXGI_FORMAT_R8_TYPELESS:           return DXGI_FORMAT_R8_UNORM;
-        case DXGI_FORMAT_B8G8R8A8_TYPELESS:     return DXGI_FORMAT_B8G8R8A8_UNORM;
-        case DXGI_FORMAT_B8G8R8X8_TYPELESS:     return DXGI_FORMAT_B8G8R8X8_UNORM;
-        case DXGI_FORMAT_R32G8X24_TYPELESS:
-        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-        case DXGI_FORMAT_R24G8_TYPELESS:
-        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-            return DXGI_FORMAT_R32_FLOAT;
-        case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-        case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-            return DXGI_FORMAT_R8_UINT;
-        default:
-            return fmt;
-        }
-    };
     for (UINT i = 0u; i < clampedRts; ++i) {
         DXGI_FORMAT fmt = TranslateScarlettFormatToDesktop(
             desc.RTVFormats[i], ScarlettFormatUse::RenderTarget);
-        fmt = resolveConcreteRtvFormat(fmt);
-        if (fmt == DXGI_FORMAT_B4G4R4A4_UNORM || fmt == DXGI_FORMAT_B5G5R5A1_UNORM) {
-            if (desktop && !SupportsPsoRenderTargetFormat(desktop, fmt)) {
-                fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        if (fmt == DXGI_FORMAT_R32G8X24_TYPELESS || fmt == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS ||
+            fmt == DXGI_FORMAT_R24G8_TYPELESS || fmt == DXGI_FORMAT_R24_UNORM_X8_TYPELESS) {
+            fmt = DXGI_FORMAT_R32_FLOAT;
+        } else if (pc_compat::IsStencilSrvViewFormat(fmt)) {
+            fmt = DXGI_FORMAT_R8_UINT;
+        } else if (!pc_compat::IsBlockCompressedDxgiFormat(fmt)) {
+            if (const DXGI_FORMAT typed = pc_compat::DefaultTypedFormatForTypeless(fmt);
+                typed != DXGI_FORMAT_UNKNOWN) {
+                fmt = typed;
             }
+        }
+        if ((fmt == DXGI_FORMAT_B4G4R4A4_UNORM || fmt == DXGI_FORMAT_B5G5R5A1_UNORM) &&
+            desktop && !SupportsPsoRenderTargetFormat(desktop, fmt)) {
+            fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
         } else if (fmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) {
             fmt = ResolveRgb9E5PsoFormat(desktop);
         }
@@ -719,27 +675,16 @@ void TranslateScarlettGraphicsPsoFormats(
         } else {
             DXGI_FORMAT dsvFmt = TranslateScarlettFormatToDesktop(
                 desc.DSVFormat, ScarlettFormatUse::DepthStencil);
-            switch (dsvFmt) {
-            case DXGI_FORMAT_R32G8X24_TYPELESS:
-            case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-            case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-                dsvFmt = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
-                break;
-            case DXGI_FORMAT_R24G8_TYPELESS:
-            case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-            case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-                dsvFmt = DXGI_FORMAT_D24_UNORM_S8_UINT;
-                break;
-            case DXGI_FORMAT_R32_TYPELESS:
-            case DXGI_FORMAT_R32_FLOAT:
+            const DXGI_FORMAT familyOrSelf = pc_compat::IsDepthStencilSrvViewFormat(dsvFmt)
+                ? pc_compat::GetDxgiTypelessFamily(dsvFmt)
+                : dsvFmt;
+            if (const DXGI_FORMAT mapped = pc_compat::DefaultDsvFormatForTypeless(familyOrSelf);
+                mapped != DXGI_FORMAT_UNKNOWN) {
+                dsvFmt = mapped;
+            } else if (dsvFmt == DXGI_FORMAT_R32_FLOAT) {
                 dsvFmt = DXGI_FORMAT_D32_FLOAT;
-                break;
-            case DXGI_FORMAT_R16_TYPELESS:
-            case DXGI_FORMAT_R16_UNORM:
+            } else if (dsvFmt == DXGI_FORMAT_R16_UNORM) {
                 dsvFmt = DXGI_FORMAT_D16_UNORM;
-                break;
-            default:
-                break;
             }
             desc.DSVFormat = dsvFmt;
         }
@@ -760,36 +705,21 @@ void ClampScarlettGraphicsPsoSampleDesc(
         return;
     }
     device_detail::DeviceFastState* fast = device_detail::GetOrCreateDeviceFastState(self);
+    auto supportsFormat = [&](DXGI_FORMAT fmt, UINT count) noexcept -> bool {
+        return fast && fast->QueryMsaaSampleCountCached(self->desktop.Get(), fmt, count);
+    };
     auto supportsAllActiveTargets = [&](UINT count) noexcept -> bool {
         bool anyTarget = false;
         for (UINT i = 0u; i < desc.NumRenderTargets && i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
-            const DXGI_FORMAT rtFmt = desc.RTVFormats[i];
-            if (rtFmt == DXGI_FORMAT_UNKNOWN) {
-                continue;
-            }
+            if (desc.RTVFormats[i] == DXGI_FORMAT_UNKNOWN) continue;
             anyTarget = true;
-            const bool ok = fast
-                ? fast->QueryMsaaSampleCountCached(self->desktop.Get(), rtFmt, count)
-                : false;
-            if (!ok) {
-                return false;
-            }
+            if (!supportsFormat(desc.RTVFormats[i], count)) return false;
         }
         if (desc.DSVFormat != DXGI_FORMAT_UNKNOWN) {
             anyTarget = true;
-            const bool ok = fast
-                ? fast->QueryMsaaSampleCountCached(self->desktop.Get(), desc.DSVFormat, count)
-                : false;
-            if (!ok) {
-                return false;
-            }
+            if (!supportsFormat(desc.DSVFormat, count)) return false;
         }
-        if (!anyTarget) {
-            return fast
-                ? fast->QueryMsaaSampleCountCached(self->desktop.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, count)
-                : false;
-        }
-        return true;
+        return anyTarget || supportsFormat(DXGI_FORMAT_R8G8B8A8_UNORM, count);
     };
     UINT selectedCount = 1u;
     if (supportsAllActiveTargets(requestedCount)) {
@@ -951,86 +881,57 @@ try
         constSpec->isMesh, constSpec->inputElements.size(), constSpec->desc));
     const auto materializer = fast ? fast->lazyGfxMaterializer : nullptr;
 
-    if (hasPs && constSpec->desc.NumRenderTargets == 1u &&
-        Registry::AlternateRtvColorSpace(constSpec->desc.RTVFormats[0]) != DXGI_FORMAT_UNKNOWN &&
-        materializer) {
-        slot->SetColorSpaceFactory(
-            [constSpec, desktop = self->desktop,
-             weakMat = std::weak_ptr<LazyGfxMaterializer>(materializer),
-             weakLibrary = std::weak_ptr<TranslatedPipelineLibrary>(lib)]
-            (const Registry::TranslatedOverlay& base, DXGI_FORMAT format)
-                -> std::shared_ptr<const Registry::TranslatedOverlay> {
-                const auto mat = weakMat.lock();
-                if (!mat || !base.root || !base.plan) {
-                    return {};
-                }
-                const auto library = weakLibrary.lock();
-                pc_compat::translated_gfx::MaterializedGraphicsPso variant{};
-                const auto onFatal = MakeDeviceFatalHrCallback(desktop);
-                const HRESULT hr = mat->MaterializeColorSpaceVariant(
-                    desktop.Get(), ObservedTranslatedPack(), library, constSpec,
-                    base.root.Get(), *base.plan, format, variant, onFatal);
-                if (FAILED(hr) || !variant.pipeline || !variant.rootSignature || !variant.plan) {
-                    return {};
-                }
-                return std::make_shared<Registry::TranslatedOverlay>(
-                    ToTranslatedOverlay(std::move(variant)));
-            });
-    }
     if (materializer) {
-        slot->SetTargetVariantFactory(
-            [constSpec, desktop = self->desktop,
-             weakMat = std::weak_ptr<LazyGfxMaterializer>(materializer),
-             weakLibrary = std::weak_ptr<TranslatedPipelineLibrary>(lib)]
-            (const Registry::TranslatedOverlay& base, const Registry::GraphicsTargetSignature& sig)
-                -> std::shared_ptr<const Registry::TranslatedOverlay> {
+        const auto makeVariantFactory = [&](auto invoke) {
+            return [constSpec, desktop = self->desktop,
+                    weakMat = std::weak_ptr<LazyGfxMaterializer>(materializer),
+                    weakLibrary = std::weak_ptr<TranslatedPipelineLibrary>(lib),
+                    invoke = std::move(invoke)]
+                (const Registry::TranslatedOverlay& base, const auto& arg)
+                    -> std::shared_ptr<const Registry::TranslatedOverlay> {
                 const auto mat = weakMat.lock();
-                if (!mat || !base.root || !base.plan) {
-                    return {};
-                }
-                const auto library = weakLibrary.lock();
-                const pc_compat::translated_gfx::GraphicsTargetSignature gfxSig = ToGfxTargetSignature(sig);
+                if (!mat || !base.root || !base.plan) return {};
                 pc_compat::translated_gfx::MaterializedGraphicsPso variant{};
-                const auto onFatal = MakeDeviceFatalHrCallback(desktop);
-                const HRESULT hr = mat->MaterializeTargetVariant(
-                    desktop.Get(), ObservedTranslatedPack(), library, constSpec,
-                    base.root.Get(), *base.plan, gfxSig, variant, onFatal);
-                if (FAILED(hr) || !variant.pipeline || !variant.rootSignature || !variant.plan) {
-                    return {};
-                }
+                const HRESULT hr = invoke(
+                    *mat, desktop.Get(), ObservedTranslatedPack(), weakLibrary.lock(),
+                    constSpec, base.root.Get(), *base.plan, arg, variant,
+                    MakeDeviceFatalHrCallback(desktop));
+                if (FAILED(hr) || !variant.pipeline || !variant.rootSignature || !variant.plan) return {};
                 return std::make_shared<Registry::TranslatedOverlay>(
                     ToTranslatedOverlay(std::move(variant)));
-            });
-    }
-    if (!isMesh && materializer) {
-        slot->SetRectListVariantFactory(
-            [constSpec, desktop = self->desktop,
-             weakMat = std::weak_ptr<LazyGfxMaterializer>(materializer),
-             weakLibrary = std::weak_ptr<TranslatedPipelineLibrary>(lib)]
-            (const Registry::TranslatedOverlay& base, const Registry::GraphicsTargetSignature* sig)
-                -> std::shared_ptr<const Registry::TranslatedOverlay> {
-                const auto mat = weakMat.lock();
-                if (!mat || !base.root || !base.plan) {
-                    return {};
-                }
-                const auto library = weakLibrary.lock();
-                pc_compat::translated_gfx::GraphicsTargetSignature gfxSig{};
-                const pc_compat::translated_gfx::GraphicsTargetSignature* gfxSigPtr = nullptr;
-                if (sig) {
-                    gfxSig = ToGfxTargetSignature(*sig);
-                    gfxSigPtr = &gfxSig;
-                }
-                pc_compat::translated_gfx::MaterializedGraphicsPso variant{};
-                const auto onFatal = MakeDeviceFatalHrCallback(desktop);
-                const HRESULT hr = mat->MaterializeRectListVariant(
-                    desktop.Get(), ObservedTranslatedPack(), library, constSpec,
-                    base.root.Get(), *base.plan, gfxSigPtr, variant, onFatal);
-                if (FAILED(hr) || !variant.pipeline || !variant.rootSignature || !variant.plan) {
-                    return {};
-                }
-                return std::make_shared<Registry::TranslatedOverlay>(
-                    ToTranslatedOverlay(std::move(variant)));
-            });
+            };
+        };
+        if (hasPs && constSpec->desc.NumRenderTargets == 1u &&
+            Registry::AlternateRtvColorSpace(constSpec->desc.RTVFormats[0]) != DXGI_FORMAT_UNKNOWN) {
+            slot->SetColorSpaceFactory(makeVariantFactory(
+                [](LazyGfxMaterializer& mat, ID3D12Device* dev, PackCache& pk,
+                   const std::shared_ptr<TranslatedPipelineLibrary>& library,
+                   const std::shared_ptr<const LazyGfxSpec>& sp, ID3D12RootSignature* root,
+                   const auto& plan, DXGI_FORMAT fmt, auto& var, auto&& onFatal) {
+                    return mat.MaterializeColorSpaceVariant(
+                        dev, pk, library, sp, root, plan, fmt, var, onFatal);
+                }));
+        }
+        slot->SetTargetVariantFactory(makeVariantFactory(
+            [](LazyGfxMaterializer& mat, ID3D12Device* dev, PackCache& pk,
+               const std::shared_ptr<TranslatedPipelineLibrary>& library,
+               const std::shared_ptr<const LazyGfxSpec>& sp, ID3D12RootSignature* root,
+               const auto& plan, const Registry::GraphicsTargetSignature& sig, auto& var, auto&& onFatal) {
+                return mat.MaterializeTargetVariant(
+                    dev, pk, library, sp, root, plan, ToGfxTargetSignature(sig), var, onFatal);
+            }));
+        if (!isMesh) {
+            slot->SetRectListVariantFactory(makeVariantFactory(
+                [](LazyGfxMaterializer& mat, ID3D12Device* dev, PackCache& pk,
+                   const std::shared_ptr<TranslatedPipelineLibrary>& library,
+                   const std::shared_ptr<const LazyGfxSpec>& sp, ID3D12RootSignature* root,
+                   const auto& plan, const Registry::GraphicsTargetSignature* sig, auto& var, auto&& onFatal) {
+                    pc_compat::translated_gfx::GraphicsTargetSignature gfxSig{};
+                    const auto* ptr = sig ? &(gfxSig = ToGfxTargetSignature(*sig)) : nullptr;
+                    return mat.MaterializeRectListVariant(
+                        dev, pk, library, sp, root, plan, ptr, var, onFatal);
+                }));
+        }
     }
 
     if (!materializer) {
@@ -1101,8 +1002,8 @@ try
                     onFatal,
                     [weakSlot, weakCompiler, attempt](const std::wstring& key) {
                         if (const auto target = weakSlot.lock()) {
-                            const auto jobKey = pc_compat::translated_shader_cache::detail::Fnv1a64Update(
-                                14695981039346656037ull, key.data(), key.size() * sizeof(wchar_t));
+                            const auto jobKey = pc_compat::hash::Fnv1a64Bytes(
+                                key.data(), key.size() * sizeof(wchar_t));
                             pc_compat::sync_diag::Note(pc_compat::sync_diag::GfxPendingKey,
                                 pc_compat::sync_diag::Ptr(target.get()), jobKey, attempt);
                             return target->BindPendingPromotion(attempt, [weakCompiler, key] {
@@ -1311,35 +1212,6 @@ bool TryExtractDeserializedComputeDxbc(
                 pc_compat::ComputeShaderInspection info{};
                 if (pc_compat::FindEmbeddedDxbcComputeContainer(fullDxbc, foundOff, foundSize, info) &&
                     foundOff == 0u && foundSize == totalSize) {
-                    // Also scan prefix/suffix of the serialized PSO wrapper if the shader name
-                    // is stored outside the inner DXBC container.
-                    auto fillMissingComputeNameHints = [](pc_compat::ComputeShaderInspection& target,
-                                                          const unsigned char* bytes,
-                                                          size_t len) noexcept {
-                        if (target.ambientRole == pc_compat::translated_shader_cache::AmbientPassRole::None) {
-                            target.ambientRole =
-                                pc_compat::translated_shader_cache::DetectAmbientPassRoleFromBytes(bytes, len);
-                        }
-                        if (target.leftOutFamily == pc_compat::translated_shader_cache::LeftOutComputeFamily::None) {
-                            target.leftOutFamily =
-                                pc_compat::translated_shader_cache::DetectLeftOutComputeFamilyFromBytes(bytes, len);
-                        }
-                    };
-                    fillMissingComputeNameHints(info, probe.data(), probeLen);
-                    const UINT64 tailOff = static_cast<UINT64>(off) + static_cast<UINT64>(totalSize);
-                    if (tailOff < sizeVal &&
-                        (info.ambientRole == pc_compat::translated_shader_cache::AmbientPassRole::None ||
-                         info.leftOutFamily == pc_compat::translated_shader_cache::LeftOutComputeFamily::None)) {
-                        const size_t tailBytes = static_cast<size_t>((std::min)(
-                            sizeVal - tailOff, UINT64{4096u}));
-                        std::array<unsigned char, 4096u> tailBuf{};
-                        if (FastSehCopyCurrentProcessMemory(
-                                tailBuf.data(),
-                                reinterpret_cast<const void*>(static_cast<UINT_PTR>(ptrVal + tailOff)),
-                                tailBytes)) {
-                            fillMissingComputeNameHints(info, tailBuf.data(), tailBytes);
-                        }
-                    }
                     outDxbc = std::move(fullDxbc);
                     outInspection = std::move(info);
                     return true;
@@ -1411,56 +1283,45 @@ bool IsDesktopDxbcOrDxilBytecode(const D3D12_SHADER_BYTECODE& bc) noexcept
             pc_compat::ComputeTranslationDisposition::NativeDesktopPassthrough;
 }
 
+struct SubobjectLayout {
+    UINT desktopTag;
+    uint16_t size;
+    uint8_t align;
+    bool skip;
+
+    template <typename T>
+    static constexpr SubobjectLayout Of(UINT dt) noexcept
+    {
+        return {dt, static_cast<uint16_t>(sizeof(T)), static_cast<uint8_t>(alignof(T)), false};
+    }
+};
+
 bool TranslateScarlettPipelineStateStream(
     ScarlettDevice* self,
     const D3D12_PIPELINE_STATE_STREAM_DESC& stream,
     TranslatedScarlettSubobjectStream& out) noexcept
 {
     out = {};
-    // GDKX 261000 gen9/d3dx12_xs.h defaults: CD3DX12_RASTERIZER_DESC(CD3DX12_DEFAULT),
-    // CD3DX12_DEPTH_STENCIL_DESC1(CD3DX12_DEFAULT) (DepthEnable=TRUE),
-    // CD3DX12_BLEND_DESC(CD3DX12_DEFAULT).
+    // GDKX 261000 gen9/d3dx12_xs.h defaults (DepthEnable=TRUE, BackFace/FrontFace KEEP/ALWAYS).
+    constexpr D3D12_DEPTH_STENCILOP_DESC kDefaultStencilOp{
+        D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+        D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
+    constexpr D3D12_RENDER_TARGET_BLEND_DESC kDefaultRtBlend{
+        FALSE, FALSE, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
+        D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
+        D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL};
     out.graphicsDesc.SampleMask = UINT_MAX;
     out.graphicsDesc.SampleDesc = {1u, 0u};
-    out.graphicsDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-    out.graphicsDesc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
-    out.graphicsDesc.RasterizerState.FrontCounterClockwise = FALSE;
-    out.graphicsDesc.RasterizerState.DepthBias = D3D12_DEFAULT_DEPTH_BIAS;
-    out.graphicsDesc.RasterizerState.DepthBiasClamp = D3D12_DEFAULT_DEPTH_BIAS_CLAMP;
-    out.graphicsDesc.RasterizerState.SlopeScaledDepthBias = D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS;
-    out.graphicsDesc.RasterizerState.DepthClipEnable = TRUE;
-    out.graphicsDesc.RasterizerState.MultisampleEnable = FALSE;
-    out.graphicsDesc.RasterizerState.AntialiasedLineEnable = FALSE;
-    out.graphicsDesc.RasterizerState.ForcedSampleCount = 0u;
-    out.graphicsDesc.RasterizerState.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
-    constexpr D3D12_DEPTH_STENCILOP_DESC kDefaultStencilOp = {
-        D3D12_STENCIL_OP_KEEP,
-        D3D12_STENCIL_OP_KEEP,
-        D3D12_STENCIL_OP_KEEP,
-        D3D12_COMPARISON_FUNC_ALWAYS};
-    out.graphicsDesc.DepthStencilState.DepthEnable = TRUE;
-    out.graphicsDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-    out.graphicsDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
-    out.graphicsDesc.DepthStencilState.StencilEnable = FALSE;
-    out.graphicsDesc.DepthStencilState.StencilReadMask = D3D12_DEFAULT_STENCIL_READ_MASK;
-    out.graphicsDesc.DepthStencilState.StencilWriteMask = D3D12_DEFAULT_STENCIL_WRITE_MASK;
-    out.graphicsDesc.DepthStencilState.FrontFace = kDefaultStencilOp;
-    out.graphicsDesc.DepthStencilState.BackFace = kDefaultStencilOp;
+    out.graphicsDesc.RasterizerState = {
+        D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_BACK, FALSE,
+        D3D12_DEFAULT_DEPTH_BIAS, D3D12_DEFAULT_DEPTH_BIAS_CLAMP, D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS,
+        TRUE, FALSE, FALSE, 0u, D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF};
+    out.graphicsDesc.DepthStencilState = {
+        TRUE, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_COMPARISON_FUNC_LESS, FALSE,
+        D3D12_DEFAULT_STENCIL_READ_MASK, D3D12_DEFAULT_STENCIL_WRITE_MASK,
+        kDefaultStencilOp, kDefaultStencilOp};
     out.graphicsDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    out.graphicsDesc.BlendState.AlphaToCoverageEnable = FALSE;
-    out.graphicsDesc.BlendState.IndependentBlendEnable = FALSE;
-    for (auto& rt : out.graphicsDesc.BlendState.RenderTarget) {
-        rt.BlendEnable = FALSE;
-        rt.LogicOpEnable = FALSE;
-        rt.SrcBlend = D3D12_BLEND_ONE;
-        rt.DestBlend = D3D12_BLEND_ZERO;
-        rt.BlendOp = D3D12_BLEND_OP_ADD;
-        rt.SrcBlendAlpha = D3D12_BLEND_ONE;
-        rt.DestBlendAlpha = D3D12_BLEND_ZERO;
-        rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
-        rt.LogicOp = D3D12_LOGIC_OP_NOOP;
-        rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-    }
+    for (auto& rt : out.graphicsDesc.BlendState.RenderTarget) rt = kDefaultRtBlend;
     constexpr SIZE_T kMaxStreamBytes = 64u * 1024u;
     if (!stream.pPipelineStateSubobjectStream || stream.SizeInBytes < sizeof(UINT) ||
         stream.SizeInBytes > kMaxStreamBytes) {
@@ -1495,172 +1356,84 @@ bool TranslateScarlettPipelineStateStream(
         return true;
     };
 
+    const auto resolveLayout = [](UINT tag, SubobjectLayout& outLayout) noexcept -> bool {
+        auto set = [&](SubobjectLayout l) noexcept { outLayout = l; return true; };
+        switch (tag) {
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE:        return set(SubobjectLayout::Of<ID3D12RootSignature*>(tag));
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS:                    return set(SubobjectLayout::Of<D3D12_SHADER_BYTECODE>(tag));
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT:         return set(SubobjectLayout::Of<D3D12_STREAM_OUTPUT_DESC>(tag));
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND:                 return set(SubobjectLayout::Of<D3D12_BLEND_DESC>(tag));
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK:             return set(SubobjectLayout::Of<UINT>(tag));
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER:            return set(SubobjectLayout::Of<D3D12_RASTERIZER_DESC>(tag));
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL:         return set(SubobjectLayout::Of<D3D12_DEPTH_STENCIL_DESC>(tag));
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:          return set(SubobjectLayout::Of<D3D12_INPUT_LAYOUT_DESC>(tag));
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE:    return set(SubobjectLayout::Of<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>(tag));
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY:    return set(SubobjectLayout::Of<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(tag));
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS: return set(SubobjectLayout::Of<D3D12_RT_FORMAT_ARRAY>(tag));
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT:  return set(SubobjectLayout::Of<DXGI_FORMAT>(tag));
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC:           return set(SubobjectLayout::Of<DXGI_SAMPLE_DESC>(tag));
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO:            return set(SubobjectLayout::Of<D3D12_CACHED_PIPELINE_STATE>(tag));
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS:                 return set(SubobjectLayout::Of<D3D12_PIPELINE_STATE_FLAGS>(tag));
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1:        return set(SubobjectLayout::Of<D3D12_DEPTH_STENCIL_DESC1>(tag));
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING:       return set(SubobjectLayout::Of<D3D12_VIEW_INSTANCING_DESC>(tag));
+        // GDKX 261000 gen9/d3d12_xs.h:14222-14237 Xbox-shifted & Xbox-only subobjects:
+        case 0x17u: return set(SubobjectLayout::Of<D3D12_SHADER_BYTECODE>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS));
+        case 0x18u: return set(SubobjectLayout::Of<D3D12_SHADER_BYTECODE>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS));
+        case 0x19u: return set({tag, 32u, 4u, true}); // PIXEL_SHADER_OPTIONS
+        case 0x1Au: return set({tag, 24u, 4u, true}); // DEPTH_STENCIL_OPTIONS
+        case 0x1Bu: return set({tag, 60u, 4u, true}); // GRAPHICS_SHADER_LIMITS
+        case 0x1Cu: return set({tag, 12u, 4u, true}); // TESSELLATION_PARAMETERS
+        case 0x1Du: return set({tag, 24u, 4u, true}); // COMPUTE_SHADER_LIMITS
+        case 0x64u: return set(SubobjectLayout::Of<D3D12_DEPTH_STENCIL_DESC2>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2));
+        case 0x65u: return set(SubobjectLayout::Of<D3D12_RASTERIZER_DESC1>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1));
+        case 0x66u: return set(SubobjectLayout::Of<D3D12_RASTERIZER_DESC2>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2));
+        default: return false;
+        }
+    };
+    const auto copyRasterCommon = [&](const auto& rs) noexcept {
+        auto& dst = out.graphicsDesc.RasterizerState;
+        dst.FillMode = rs.FillMode;
+        dst.CullMode = rs.CullMode;
+        dst.FrontCounterClockwise = rs.FrontCounterClockwise;
+        dst.DepthBias = static_cast<INT>(rs.DepthBias);
+        dst.DepthBiasClamp = rs.DepthBiasClamp;
+        dst.SlopeScaledDepthBias = rs.SlopeScaledDepthBias;
+        dst.DepthClipEnable = rs.DepthClipEnable;
+        dst.ForcedSampleCount = rs.ForcedSampleCount;
+        dst.ConservativeRaster = rs.ConservativeRaster;
+    };
+
     size_t offset = 0u;
     bool hasDepthStencilSubobject = false;
     bool hasDsOptions = false;
     ScarlettDepthStencilOptionsDesc dsOptions{};
     device_detail::DeviceFastState* fast = device_detail::GetOrCreateDeviceFastState(self);
     while (offset < srcBytes.size()) {
-        if (offset + sizeof(UINT) > srcBytes.size()) {
-            return false;
-        }
+        if (offset + sizeof(UINT) > srcBytes.size()) return false;
         UINT rawTag = UINT_MAX;
         std::memcpy(&rawTag, srcBytes.data() + offset, sizeof(rawTag));
 
-        size_t payloadAlign = 4u;
-        size_t payloadSize = 0u;
-        UINT desktopTag = rawTag;
-        bool skipSubobject = false;
-
-        switch (rawTag) {
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE:
-            payloadAlign = alignof(ID3D12RootSignature*);
-            payloadSize = sizeof(ID3D12RootSignature*);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS:
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS:
-            payloadAlign = alignof(D3D12_SHADER_BYTECODE);
-            payloadSize = sizeof(D3D12_SHADER_BYTECODE);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT:
-            payloadAlign = alignof(D3D12_STREAM_OUTPUT_DESC);
-            payloadSize = sizeof(D3D12_STREAM_OUTPUT_DESC);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND:
-            payloadAlign = alignof(D3D12_BLEND_DESC);
-            payloadSize = sizeof(D3D12_BLEND_DESC);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK:
-            payloadAlign = alignof(UINT);
-            payloadSize = sizeof(UINT);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER:
-            payloadAlign = alignof(D3D12_RASTERIZER_DESC);
-            payloadSize = sizeof(D3D12_RASTERIZER_DESC);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL:
-            payloadAlign = alignof(D3D12_DEPTH_STENCIL_DESC);
-            payloadSize = sizeof(D3D12_DEPTH_STENCIL_DESC);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:
-            payloadAlign = alignof(D3D12_INPUT_LAYOUT_DESC);
-            payloadSize = sizeof(D3D12_INPUT_LAYOUT_DESC);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE:
-            payloadAlign = alignof(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE);
-            payloadSize = sizeof(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY:
-            payloadAlign = alignof(D3D12_PRIMITIVE_TOPOLOGY_TYPE);
-            payloadSize = sizeof(D3D12_PRIMITIVE_TOPOLOGY_TYPE);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS:
-            payloadAlign = alignof(D3D12_RT_FORMAT_ARRAY);
-            payloadSize = sizeof(D3D12_RT_FORMAT_ARRAY);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT:
-            payloadAlign = alignof(DXGI_FORMAT);
-            payloadSize = sizeof(DXGI_FORMAT);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC:
-            payloadAlign = alignof(DXGI_SAMPLE_DESC);
-            payloadSize = sizeof(DXGI_SAMPLE_DESC);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK:
-            payloadAlign = alignof(UINT);
-            payloadSize = sizeof(UINT);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO:
-            payloadAlign = alignof(D3D12_CACHED_PIPELINE_STATE);
-            payloadSize = sizeof(D3D12_CACHED_PIPELINE_STATE);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS:
-            payloadAlign = alignof(D3D12_PIPELINE_STATE_FLAGS);
-            payloadSize = sizeof(D3D12_PIPELINE_STATE_FLAGS);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1:
-            payloadAlign = alignof(D3D12_DEPTH_STENCIL_DESC1);
-            payloadSize = sizeof(D3D12_DEPTH_STENCIL_DESC1);
-            break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING:
-            payloadAlign = alignof(D3D12_VIEW_INSTANCING_DESC);
-            payloadSize = sizeof(D3D12_VIEW_INSTANCING_DESC);
-            break;
-        // GDKX 261000 gen9/d3d12_xs.h:14222-14237 Xbox-shifted & Xbox-only subobjects:
-        case 0x17u: // Xbox AS (23) -> Desktop AS (24 / 0x18)
-            desktopTag = static_cast<UINT>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS);
-            payloadAlign = alignof(D3D12_SHADER_BYTECODE);
-            payloadSize = sizeof(D3D12_SHADER_BYTECODE);
-            break;
-        case 0x18u: // Xbox MS (24) -> Desktop MS (25 / 0x19)
-            desktopTag = static_cast<UINT>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS);
-            payloadAlign = alignof(D3D12_SHADER_BYTECODE);
-            payloadSize = sizeof(D3D12_SHADER_BYTECODE);
-            break;
-        case 0x19u: // D3D12XBOX_PIPELINE_STATE_SUBOBJECT_TYPE_PIXEL_SHADER_OPTIONS (8x enum = 32B)
-            payloadAlign = 4u;
-            payloadSize = 32u;
-            skipSubobject = true;
-            break;
-        case 0x1Au: // D3D12XBOX_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_OPTIONS (4 BOOL + 6 UINT8 + 2B pad = 24B)
-            payloadAlign = 4u;
-            payloadSize = 24u;
-            skipSubobject = true;
-            break;
-        case 0x1Bu: // D3D12XBOX_PIPELINE_STATE_SUBOBJECT_TYPE_GRAPHICS_SHADER_LIMITS (15 UINT = 60B)
-            payloadAlign = 4u;
-            payloadSize = 60u;
-            skipSubobject = true;
-            break;
-        case 0x1Cu: // D3D12XBOX_PIPELINE_STATE_SUBOBJECT_TYPE_TESSELLATION_PARAMETERS (3x 4B = 12B)
-            payloadAlign = 4u;
-            payloadSize = 12u;
-            skipSubobject = true;
-            break;
-        case 0x1Du: // D3D12XBOX_PIPELINE_STATE_SUBOBJECT_TYPE_COMPUTE_SHADER_LIMITS (6x 4B = 24B)
-            payloadAlign = 4u;
-            payloadSize = 24u;
-            skipSubobject = true;
-            break;
-        case 0x64u: // Xbox DEPTH_STENCIL2 (100) -> Desktop DEPTH_STENCIL2 (26 / 0x1A)
-            desktopTag = static_cast<UINT>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2);
-            payloadAlign = alignof(D3D12_DEPTH_STENCIL_DESC2);
-            payloadSize = sizeof(D3D12_DEPTH_STENCIL_DESC2);
-            break;
-        case 0x65u: // Xbox RASTERIZER1 (101) -> Desktop RASTERIZER1 (27 / 0x1B)
-            desktopTag = static_cast<UINT>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1);
-            payloadAlign = alignof(D3D12_RASTERIZER_DESC1);
-            payloadSize = sizeof(D3D12_RASTERIZER_DESC1);
-            break;
-        case 0x66u: // Xbox RASTERIZER2 (102) -> Desktop RASTERIZER2 (28 / 0x1C)
-            desktopTag = static_cast<UINT>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2);
-            payloadAlign = alignof(D3D12_RASTERIZER_DESC2);
-            payloadSize = sizeof(D3D12_RASTERIZER_DESC2);
-            break;
-        default:
-            return false;
-        }
-
+        SubobjectLayout layout{};
+        if (!resolveLayout(rawTag, layout)) return false;
+        const size_t payloadAlign = layout.align;
+        const size_t payloadSize = layout.size;
+        const UINT desktopTag = layout.desktopTag;
         const size_t payloadOff = offset + alignUp(sizeof(UINT), payloadAlign);
-        if (payloadOff + payloadSize > srcBytes.size()) {
-            return false;
-        }
+        if (payloadOff + payloadSize > srcBytes.size()) return false;
         const uint8_t* const payloadPtr = srcBytes.data() + payloadOff;
         const size_t nextOff = offset + alignUp(alignUp(sizeof(UINT), payloadAlign) + payloadSize, sizeof(void*));
-        if (nextOff > srcBytes.size() && payloadOff + payloadSize != srcBytes.size()) {
-            return false;
-        }
+        if (nextOff > srcBytes.size() && payloadOff + payloadSize != srcBytes.size()) return false;
 
-        if (!skipSubobject) {
+        if (!layout.skip) {
             if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE) {
                 std::memcpy(&out.rootSignature, payloadPtr, sizeof(out.rootSignature));
-                if (!appendDesktop(desktopTag, payloadPtr, payloadSize, payloadAlign)) {
-                    return false;
-                }
+                if (!appendDesktop(desktopTag, payloadPtr, payloadSize, payloadAlign)) return false;
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS ||
                        rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS ||
                        rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS ||
@@ -1672,75 +1445,41 @@ bool TranslateScarlettPipelineStateStream(
                 std::memcpy(&bc, payloadPtr, sizeof(bc));
                 if (bc.BytecodeLength > 0u) {
                     out.hasAnyShader = true;
-                    if (!IsDesktopDxbcOrDxilBytecode(bc)) {
-                        out.allShadersDesktopBytecode = false;
-                    }
+                    if (!IsDesktopDxbcOrDxilBytecode(bc)) out.allShadersDesktopBytecode = false;
                 }
+                const bool nonEmpty = bc.pShaderBytecode && bc.BytecodeLength > 0u;
                 if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) {
                     out.ps = bc;
                     out.graphicsDesc.PS = bc;
-                } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS &&
-                           bc.pShaderBytecode && bc.BytecodeLength > 0u) {
+                } else if ((rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS || rawTag == 0x18u) && nonEmpty) {
                     out.primaryShader = bc;
                     out.hasPrimaryShader = true;
-                    out.isMesh = false;
+                    out.isMesh = (rawTag == 0x18u);
                     out.graphicsDesc.VS = bc;
-                } else if (rawTag == 0x18u && bc.pShaderBytecode && bc.BytecodeLength > 0u) {
-                    out.primaryShader = bc;
-                    out.hasPrimaryShader = true;
-                    out.isMesh = true;
-                    out.graphicsDesc.VS = bc;
-                } else if (rawTag == 0x17u && bc.pShaderBytecode && bc.BytecodeLength > 0u) {
+                } else if (rawTag == 0x17u && nonEmpty) {
                     out.hasAmplificationShader = true;
                 } else if ((rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS ||
                             rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS ||
-                            rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS) &&
-                           bc.pShaderBytecode && bc.BytecodeLength > 0u) {
+                            rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS) && nonEmpty) {
                     out.hasUnsupportedStages = true;
-                } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS &&
-                           bc.pShaderBytecode && bc.BytecodeLength > 0u) {
+                } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS && nonEmpty) {
                     out.hasComputeShader = true;
                 }
-                if (!appendDesktop(desktopTag, &bc, sizeof(bc), payloadAlign)) {
-                    return false;
-                }
-            } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND) {
-                D3D12_BLEND_DESC blend{};
-                std::memcpy(&blend, payloadPtr, sizeof(blend));
-                out.graphicsDesc.BlendState = blend;
-                if (!appendDesktop(desktopTag, &blend, sizeof(blend), payloadAlign)) {
-                    return false;
-                }
+                if (!appendDesktop(desktopTag, &bc, sizeof(bc), payloadAlign)) return false;
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER ||
                        rawTag == 0x65u || rawTag == 0x66u) {
                 if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER) {
-                    D3D12_RASTERIZER_DESC rs{};
-                    std::memcpy(&rs, payloadPtr, sizeof(rs));
-                    out.graphicsDesc.RasterizerState = rs;
+                    std::memcpy(&out.graphicsDesc.RasterizerState, payloadPtr, sizeof(D3D12_RASTERIZER_DESC));
                 } else if (rawTag == 0x65u) {
                     D3D12_RASTERIZER_DESC1 rs1{};
                     std::memcpy(&rs1, payloadPtr, sizeof(rs1));
-                    out.graphicsDesc.RasterizerState.FillMode = rs1.FillMode;
-                    out.graphicsDesc.RasterizerState.CullMode = rs1.CullMode;
-                    out.graphicsDesc.RasterizerState.FrontCounterClockwise = rs1.FrontCounterClockwise;
-                    out.graphicsDesc.RasterizerState.DepthBias = static_cast<INT>(rs1.DepthBias);
-                    out.graphicsDesc.RasterizerState.DepthBiasClamp = rs1.DepthBiasClamp;
-                    out.graphicsDesc.RasterizerState.SlopeScaledDepthBias = rs1.SlopeScaledDepthBias;
-                    out.graphicsDesc.RasterizerState.DepthClipEnable = rs1.DepthClipEnable;
+                    copyRasterCommon(rs1);
                     out.graphicsDesc.RasterizerState.MultisampleEnable = rs1.MultisampleEnable;
                     out.graphicsDesc.RasterizerState.AntialiasedLineEnable = rs1.AntialiasedLineEnable;
-                    out.graphicsDesc.RasterizerState.ForcedSampleCount = rs1.ForcedSampleCount;
-                    out.graphicsDesc.RasterizerState.ConservativeRaster = rs1.ConservativeRaster;
                 } else {
                     D3D12_RASTERIZER_DESC2 rs2{};
                     std::memcpy(&rs2, payloadPtr, sizeof(rs2));
-                    out.graphicsDesc.RasterizerState.FillMode = rs2.FillMode;
-                    out.graphicsDesc.RasterizerState.CullMode = rs2.CullMode;
-                    out.graphicsDesc.RasterizerState.FrontCounterClockwise = rs2.FrontCounterClockwise;
-                    out.graphicsDesc.RasterizerState.DepthBias = static_cast<INT>(rs2.DepthBias);
-                    out.graphicsDesc.RasterizerState.DepthBiasClamp = rs2.DepthBiasClamp;
-                    out.graphicsDesc.RasterizerState.SlopeScaledDepthBias = rs2.SlopeScaledDepthBias;
-                    out.graphicsDesc.RasterizerState.DepthClipEnable = rs2.DepthClipEnable;
+                    copyRasterCommon(rs2);
                     out.graphicsDesc.RasterizerState.MultisampleEnable =
                         (rs2.LineRasterizationMode == D3D12_LINE_RASTERIZATION_MODE_QUADRILATERAL_WIDE ||
                          rs2.LineRasterizationMode == D3D12_LINE_RASTERIZATION_MODE_QUADRILATERAL_NARROW)
@@ -1748,34 +1487,23 @@ bool TranslateScarlettPipelineStateStream(
                     out.graphicsDesc.RasterizerState.AntialiasedLineEnable =
                         (rs2.LineRasterizationMode == D3D12_LINE_RASTERIZATION_MODE_ALPHA_ANTIALIASED)
                             ? TRUE : FALSE;
-                    out.graphicsDesc.RasterizerState.ForcedSampleCount = rs2.ForcedSampleCount;
-                    out.graphicsDesc.RasterizerState.ConservativeRaster = rs2.ConservativeRaster;
                 }
-                if (!appendDesktop(desktopTag, payloadPtr, payloadSize, payloadAlign)) {
-                    return false;
-                }
+                if (!appendDesktop(desktopTag, payloadPtr, payloadSize, payloadAlign)) return false;
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL ||
                        rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1 ||
                        rawTag == 0x64u) {
-                if (hasDepthStencilSubobject) {
-                    return false;
-                }
+                if (hasDepthStencilSubobject) return false;
                 hasDepthStencilSubobject = true;
                 if (rawTag == 0x64u) {
                     D3D12_DEPTH_STENCIL_DESC2 ds2{};
                     std::memcpy(&ds2, payloadPtr, sizeof(ds2));
-                    out.graphicsDesc.DepthStencilState.DepthEnable = ds2.DepthEnable;
-                    out.graphicsDesc.DepthStencilState.DepthWriteMask = ds2.DepthWriteMask;
-                    out.graphicsDesc.DepthStencilState.DepthFunc = ds2.DepthFunc;
-                    out.graphicsDesc.DepthStencilState.StencilEnable = ds2.StencilEnable;
-                    out.graphicsDesc.DepthStencilState.StencilReadMask = ds2.FrontFace.StencilReadMask;
-                    out.graphicsDesc.DepthStencilState.StencilWriteMask = ds2.FrontFace.StencilWriteMask;
-                    out.graphicsDesc.DepthStencilState.FrontFace = {
-                        ds2.FrontFace.StencilFailOp, ds2.FrontFace.StencilDepthFailOp,
-                        ds2.FrontFace.StencilPassOp, ds2.FrontFace.StencilFunc};
-                    out.graphicsDesc.DepthStencilState.BackFace = {
-                        ds2.BackFace.StencilFailOp, ds2.BackFace.StencilDepthFailOp,
-                        ds2.BackFace.StencilPassOp, ds2.BackFace.StencilFunc};
+                    out.graphicsDesc.DepthStencilState = {
+                        ds2.DepthEnable, ds2.DepthWriteMask, ds2.DepthFunc, ds2.StencilEnable,
+                        ds2.FrontFace.StencilReadMask, ds2.FrontFace.StencilWriteMask,
+                        {ds2.FrontFace.StencilFailOp, ds2.FrontFace.StencilDepthFailOp,
+                         ds2.FrontFace.StencilPassOp, ds2.FrontFace.StencilFunc},
+                        {ds2.BackFace.StencilFailOp, ds2.BackFace.StencilDepthFailOp,
+                         ds2.BackFace.StencilPassOp, ds2.BackFace.StencilFunc}};
                     out.depthStencil.depthBounds = ds2.DepthBoundsTestEnable != FALSE;
                     if (ds2.StencilEnable != FALSE &&
                         (ds2.FrontFace.StencilReadMask != ds2.BackFace.StencilReadMask ||
@@ -1789,16 +1517,12 @@ bool TranslateScarlettPipelineStateStream(
                     out.depthStencil.depthBounds = ds1.DepthBoundsTestEnable != FALSE;
                     std::memcpy(&out.graphicsDesc.DepthStencilState, &ds1, sizeof(D3D12_DEPTH_STENCIL_DESC));
                 } else {
-                    D3D12_DEPTH_STENCIL_DESC ds{};
-                    std::memcpy(&ds, payloadPtr, sizeof(ds));
-                    out.graphicsDesc.DepthStencilState = ds;
+                    std::memcpy(&out.graphicsDesc.DepthStencilState, payloadPtr, sizeof(D3D12_DEPTH_STENCIL_DESC));
                 }
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS) {
                 D3D12_RT_FORMAT_ARRAY rts{};
                 std::memcpy(&rts, payloadPtr, sizeof(rts));
-                if (rts.NumRenderTargets > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) {
-                    return false;
-                }
+                if (rts.NumRenderTargets > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) return false;
                 out.graphicsDesc.NumRenderTargets = rts.NumRenderTargets;
                 for (UINT i = 0u; i < rts.NumRenderTargets; ++i) {
                     rts.RTFormats[i] = pc_compat::TranslateScarlettFormatToDesktop(
@@ -1808,49 +1532,44 @@ bool TranslateScarlettPipelineStateStream(
                         rts.RTFormats[i] = ResolveRgb9E5PsoFormat(self->desktop.Get());
                     }
                 }
-                if (!appendDesktop(desktopTag, &rts, sizeof(rts), payloadAlign)) {
-                    return false;
-                }
+                if (!appendDesktop(desktopTag, &rts, sizeof(rts), payloadAlign)) return false;
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT) {
                 DXGI_FORMAT dsv = DXGI_FORMAT_UNKNOWN;
                 std::memcpy(&dsv, payloadPtr, sizeof(dsv));
-                dsv = pc_compat::TranslateScarlettFormatToDesktop(
-                    dsv, pc_compat::ScarlettFormatUse::DepthStencil);
+                dsv = pc_compat::TranslateScarlettFormatToDesktop(dsv, pc_compat::ScarlettFormatUse::DepthStencil);
                 out.graphicsDesc.DSVFormat = dsv;
-                if (!appendDesktop(desktopTag, &dsv, sizeof(dsv), payloadAlign)) {
-                    return false;
-                }
+                if (!appendDesktop(desktopTag, &dsv, sizeof(dsv), payloadAlign)) return false;
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS) {
                 D3D12_PIPELINE_STATE_FLAGS psoFlags = D3D12_PIPELINE_STATE_FLAG_NONE;
                 std::memcpy(&psoFlags, payloadPtr, sizeof(psoFlags));
                 psoFlags = device_detail::TranslateScarlettPipelineStateFlags(psoFlags);
                 out.graphicsDesc.Flags = psoFlags;
-                if (!appendDesktop(desktopTag, &psoFlags, sizeof(psoFlags), payloadAlign)) {
-                    return false;
-                }
+                if (!appendDesktop(desktopTag, &psoFlags, sizeof(psoFlags), payloadAlign)) return false;
             } else {
-                if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK) {
-                    std::memcpy(&out.graphicsDesc.SampleMask, payloadPtr, sizeof(out.graphicsDesc.SampleMask));
-                } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT) {
-                    std::memcpy(&out.graphicsDesc.InputLayout, payloadPtr, sizeof(out.graphicsDesc.InputLayout));
-                } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE) {
-                    std::memcpy(&out.graphicsDesc.IBStripCutValue, payloadPtr, sizeof(out.graphicsDesc.IBStripCutValue));
-                } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY) {
-                    std::memcpy(&out.graphicsDesc.PrimitiveTopologyType, payloadPtr, sizeof(out.graphicsDesc.PrimitiveTopologyType));
-                } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC) {
-                    std::memcpy(&out.graphicsDesc.SampleDesc, payloadPtr, sizeof(out.graphicsDesc.SampleDesc));
-                } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK) {
-                    std::memcpy(&out.graphicsDesc.NodeMask, payloadPtr, sizeof(out.graphicsDesc.NodeMask));
-                } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT) {
+                switch (rawTag) {
+                case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND:
+                    std::memcpy(&out.graphicsDesc.BlendState, payloadPtr, sizeof(out.graphicsDesc.BlendState)); break;
+                case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK:
+                    std::memcpy(&out.graphicsDesc.SampleMask, payloadPtr, sizeof(out.graphicsDesc.SampleMask)); break;
+                case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:
+                    std::memcpy(&out.graphicsDesc.InputLayout, payloadPtr, sizeof(out.graphicsDesc.InputLayout)); break;
+                case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE:
+                    std::memcpy(&out.graphicsDesc.IBStripCutValue, payloadPtr, sizeof(out.graphicsDesc.IBStripCutValue)); break;
+                case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY:
+                    std::memcpy(&out.graphicsDesc.PrimitiveTopologyType, payloadPtr, sizeof(out.graphicsDesc.PrimitiveTopologyType)); break;
+                case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC:
+                    std::memcpy(&out.graphicsDesc.SampleDesc, payloadPtr, sizeof(out.graphicsDesc.SampleDesc)); break;
+                case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK:
+                    std::memcpy(&out.graphicsDesc.NodeMask, payloadPtr, sizeof(out.graphicsDesc.NodeMask)); break;
+                case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT: {
                     D3D12_STREAM_OUTPUT_DESC so{};
                     std::memcpy(&so, payloadPtr, sizeof(so));
-                    if (so.NumEntries != 0u) {
-                        out.hasUnsupportedStages = true;
-                    }
+                    if (so.NumEntries != 0u) out.hasUnsupportedStages = true;
+                    break;
                 }
-                if (!appendDesktop(desktopTag, payloadPtr, payloadSize, payloadAlign)) {
-                    return false;
+                default: break;
                 }
+                if (!appendDesktop(desktopTag, payloadPtr, payloadSize, payloadAlign)) return false;
             }
         } else if (rawTag == 0x1Au) {
             std::memcpy(&dsOptions, payloadPtr, sizeof(dsOptions));
@@ -2046,15 +1765,6 @@ HRESULT ScarlettDevice::RegisterComputePipelineObject(
             entry->shaderHash = inspection->shaderHash;
             entry->format = inspection->format;
             entry->disposition = inspection->disposition;
-            entry->ambientRole = inspection->ambientRole;
-            entry->leftOutFamily = inspection->leftOutFamily;
-        }
-        if (entry->ambientRole == pc_compat::translated_shader_cache::AmbientPassRole::None &&
-            entry->translatedPlan) {
-            entry->ambientRole = entry->translatedPlan->ambientRole;
-        }
-        if (entry->ambientRole != pc_compat::translated_shader_cache::AmbientPassRole::None) {
-            pc_compat::ScarlettTranslatedAmbientPass::NoteMatchedPso(entry->ambientRole);
         }
         return self->computeRegistry->Register(createdObj, std::move(entry));
     } catch (const std::bad_alloc&) {

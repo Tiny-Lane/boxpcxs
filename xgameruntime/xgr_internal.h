@@ -78,6 +78,7 @@ inline bool SameGuid(const GUID& a, const GUID& b) noexcept
 
 // Runtime dispatch, environment toggles, and diagnostics (xgameruntime.cpp).
 bool Enabled(const wchar_t* name) noexcept;
+inline bool QuietEnabled() noexcept { return Enabled(L"PC_COMPAT_XGR_QUIET"); }
 bool MockEnabled() noexcept;
 void Trace(const char* format, ...) noexcept;
 bool EnsureReal() noexcept;

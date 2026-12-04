@@ -1,7 +1,10 @@
 #include "../scarlett_srv_backing.h"
+#include "../../common/pc_compat_hash.h"
 #include "../memory/scarlett_upload_policy.h"
 #include "../memory/scarlett_mapped_identity.h"
 #include "../scarlett_resource_format_policy.h"
+
+#include <new>
 
 namespace pc_compat {
 
@@ -11,12 +14,14 @@ namespace srv_backing {
 // is released. Free-list metadata is preallocated, so lease destruction cannot
 // fail or silently lose free space.
 struct CbvUploadSlab {
-    static constexpr UINT kBytes = 4u * 1024u * 1024u;
+    static constexpr UINT kMinBytes = 512u * 1024u;
+    static constexpr UINT kMaxBytes = 2u * 1024u * 1024u;
     static constexpr UINT kBlockBytes = 256u;
     struct Range { UINT first; UINT count; };
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     std::byte* mapped = nullptr;
     D3D12_GPU_VIRTUAL_ADDRESS gpuBase = 0;
+    UINT capacityBytes = kMinBytes;
     std::shared_ptr<ScarlettVramBudget> budget;
     bool gpuUpload = false;
     bool accounted = false;
@@ -27,15 +32,20 @@ struct CbvUploadSlab {
         if (resource && mapped) resource->Unmap(0u, nullptr);
         resource.Reset();
         if (accounted && budget) {
-            if (gpuUpload) budget->RecordPooledGpuUploadFree(kBytes);
-            else budget->RecordStagingFree(kBytes);
+            if (gpuUpload) budget->RecordPooledGpuUploadFree(capacityBytes);
+            else budget->RecordStagingFree(capacityBytes);
         }
     }
-    HRESULT Init(ID3D12Device* device, std::shared_ptr<ScarlettVramBudget> b) {
-        free.reserve(kBytes / kBlockBytes + 1u);
-        free.push_back({0u, kBytes / kBlockBytes});
+    HRESULT Init(ID3D12Device* device, std::shared_ptr<ScarlettVramBudget> b, UINT desiredBytes) {
+        const UINT clampedBytes = (std::min)(
+            kMaxBytes,
+            (std::max)(kMinBytes, static_cast<UINT>(AlignUp256(desiredBytes))));
+        capacityBytes = clampedBytes;
+        const UINT totalBlocks = capacityBytes / kBlockBytes;
+        free.reserve(totalBlocks + 1u);
+        free.push_back({0u, totalBlocks});
         budget = std::move(b);
-        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, kBytes, 1, 1, 1,
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, capacityBytes, 1, 1, 1,
             DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
         const D3D12_RANGE noRead{0, 0};
         const auto create = [&](D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state) noexcept {
@@ -63,7 +73,7 @@ struct CbvUploadSlab {
         };
         HRESULT hr = E_FAIL;
         if (UseGpuUploadForDynamicBuffer(device) &&
-            (!budget || budget->HasLocalUploadRoom(kBytes))) {
+            (!budget || budget->HasLocalUploadRoom(capacityBytes))) {
             hr = create(D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RESOURCE_STATE_COMMON);
             gpuUpload = SUCCEEDED(hr);
         }
@@ -72,8 +82,8 @@ struct CbvUploadSlab {
         }
         if (FAILED(hr)) return hr;
         if (budget) {
-            if (gpuUpload) budget->RecordPooledGpuUploadAlloc(kBytes);
-            else budget->RecordStagingAlloc(kBytes);
+            if (gpuUpload) budget->RecordPooledGpuUploadAlloc(capacityBytes);
+            else budget->RecordStagingAlloc(capacityBytes);
             accounted = true;
         }
         return S_OK;
@@ -114,7 +124,7 @@ struct CbvUploadSlab {
     }
     bool Empty() noexcept {
         std::lock_guard lock(mutex);
-        return free.size() == 1u && free.front().count == kBytes / kBlockBytes;
+        return free.size() == 1u && free.front().count == capacityBytes / kBlockBytes;
     }
 };
 
@@ -124,6 +134,49 @@ struct CbvRangeLease {
     UINT count = 0;
     ~CbvRangeLease() noexcept {
         if (slab) slab->Release(first, count);
+    }
+};
+
+// Sharded shared-lock read-through weak cache so repeated CBV staging hits
+// across parallel workers never contend on cbvStagingMutex_ or mutex_.
+// Holds only weak_ptr entries so no COM/D3D12 object lifetimes are extended.
+struct FastCbvMemoEntry {
+    const ScarlettSrvBackingResolver* owner = nullptr;
+    ID3D12Device* device = nullptr;
+    uint64_t titleAddr = 0ull;
+    uint32_t titleSize = 0u;
+    uint32_t tail = 0u;
+    uint64_t hashLo = 0ull;
+    uint64_t hashHi = 0ull;
+    uint64_t head = 0ull;
+    std::weak_ptr<const ScarlettDescriptorBridge::CbvSnapshot> snapshot;
+};
+
+struct FastCbvMemoShard {
+    static constexpr size_t kSlotsPerShard = 128u;
+    SRWLOCK lock = SRWLOCK_INIT;
+    std::array<FastCbvMemoEntry, kSlotsPerShard> entries{};
+};
+
+struct FastCbvMemoTable {
+    static constexpr size_t kShardCount = 64u;
+    std::array<FastCbvMemoShard, kShardCount> shards{};
+
+    static FastCbvMemoTable* TryGet() noexcept {
+        static std::once_flag initOnce;
+        static std::unique_ptr<FastCbvMemoTable> instance;
+        std::call_once(initOnce, []() noexcept {
+            instance.reset(new (std::nothrow) FastCbvMemoTable());
+        });
+        return instance.get();
+    }
+};
+
+struct AlignedCbvBufferDeleter {
+    void operator()(std::byte* ptr) const noexcept {
+        if (ptr) {
+            ::operator delete[](ptr, std::align_val_t{64});
+        }
     }
 };
 
@@ -142,76 +195,201 @@ HRESULT ScarlettSrvBackingResolver::StageConstantBufferView(
     if (!device_ || !titleAddr || !titleSizeBytes || titleSizeBytes > kMaxCbvBytes)
         return fail(E_INVALIDARG);
     const UINT alignedSize = static_cast<UINT>(srv_backing::AlignUp256(titleSizeBytes));
-    // Capture the title bytes once, outside allocator locks. The hash is over
-    // exactly the same bytes copied into the immutable GPU snapshot.
-    alignas(64) std::array<std::byte, kMaxCbvBytes> bytes;
+    // Capture the title bytes once, outside allocator locks. Use a 1 KiB inline
+    // stack buffer so standard CBVs avoid _chkstk stack probes, a lazy 4 KiB
+    // thread-local buffer (8 B in .tls$) for 1..4 KiB CBVs, and an aligned heap
+    // buffer only for oversized CBVs (> 4 KiB).
+    constexpr UINT kInlineCbvBytes = 1024u;
+    constexpr UINT kTlsCbvBytes = 4096u;
+    alignas(64) std::byte inlineBytes[kInlineCbvBytes];
+    std::unique_ptr<std::byte[], srv_backing::AlignedCbvBufferDeleter> heapBytes;
+    std::byte* copyBuf = inlineBytes;
+    if (alignedSize > kInlineCbvBytes) {
+        if (alignedSize <= kTlsCbvBytes) {
+            static thread_local std::unique_ptr<std::byte[], srv_backing::AlignedCbvBufferDeleter> tlsBytes;
+            if (!tlsBytes) {
+                tlsBytes.reset(static_cast<std::byte*>(
+                    ::operator new[](kTlsCbvBytes, std::align_val_t{64}, std::nothrow)));
+            }
+            if (tlsBytes) {
+                copyBuf = tlsBytes.get();
+            } else {
+                return fail(E_OUTOFMEMORY);
+            }
+        } else {
+            heapBytes.reset(static_cast<std::byte*>(
+                ::operator new[](alignedSize, std::align_val_t{64}, std::nothrow)));
+            if (!heapBytes) {
+                return fail(E_OUTOFMEMORY);
+            }
+            copyBuf = heapBytes.get();
+        }
+    }
     uint64_t lo = 0, hi = 0, head = 0;
     uint32_t tail = 0;
-    if (!srv_backing::SafeCopyAndHashCbv128(titleAddr, bytes.data(), titleSizeBytes,
+    if (!srv_backing::SafeCopyAndHashCbv128(titleAddr, copyBuf, titleSizeBytes,
             alignedSize, lo, hi, head, tail))
         return fail(E_NOINTERFACE);
+
+    const uint64_t key = pc_compat::hash::SplitMix64(
+        titleAddr ^ (uint64_t{titleSizeBytes} * pc_compat::hash::kFibHash64Multiplier));
+    const uint64_t fastKey = key ^ pc_compat::hash::SplitMix64(
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this)));
+    srv_backing::FastCbvMemoTable* const fastTable = srv_backing::FastCbvMemoTable::TryGet();
+    srv_backing::FastCbvMemoShard* const fastShard = fastTable
+        ? &fastTable->shards[(fastKey >> 7u) & (srv_backing::FastCbvMemoTable::kShardCount - 1u)]
+        : nullptr;
+    const size_t fastSlot0 = static_cast<size_t>(fastKey) & (srv_backing::FastCbvMemoShard::kSlotsPerShard - 2u);
+    const size_t fastSlot1 = fastSlot0 | 1u;
+    ID3D12Device* const rawDevice = device_.Get();
+    if (fastShard) {
+        ScarlettDescriptorBridge::CbvSnapshotPtr fastHit;
+        AcquireSRWLockShared(&fastShard->lock);
+        for (const size_t probeSlot : {fastSlot0, fastSlot1}) {
+            const auto& fe = fastShard->entries[probeSlot];
+            if (fe.owner == this && fe.device == rawDevice &&
+                fe.titleAddr == titleAddr && fe.titleSize == titleSizeBytes &&
+                fe.hashLo == lo && fe.hashHi == hi && fe.head == head && fe.tail == tail) {
+                fastHit = fe.snapshot.lock();
+                if (fastHit) {
+                    break;
+                }
+            }
+        }
+        ReleaseSRWLockShared(&fastShard->lock);
+        if (fastHit) {
+            outDesc = fastHit->desc;
+            outSnapshot = std::move(fastHit);
+            cbvStaged_.fetch_add(1u, std::memory_order_relaxed);
+            return S_OK;
+        }
+    }
+
+    const auto publishFastMemo = [&](const ScarlettDescriptorBridge::CbvSnapshotPtr& snap) noexcept {
+        if (!fastShard || !snap) {
+            return;
+        }
+        AcquireSRWLockExclusive(&fastShard->lock);
+        size_t targetSlot = fastSlot0;
+        const auto& e0 = fastShard->entries[fastSlot0];
+        const auto& e1 = fastShard->entries[fastSlot1];
+        if (e0.owner == this && e0.device == rawDevice &&
+            e0.titleAddr == titleAddr && e0.titleSize == titleSizeBytes) {
+            targetSlot = fastSlot0;
+        } else if (e1.owner == this && e1.device == rawDevice &&
+                   e1.titleAddr == titleAddr && e1.titleSize == titleSizeBytes) {
+            targetSlot = fastSlot1;
+        } else if (e0.owner != nullptr && !e0.snapshot.expired()) {
+            targetSlot = (e1.owner == nullptr || e1.snapshot.expired())
+                ? fastSlot1
+                : ((fastKey & 1u) ? fastSlot1 : fastSlot0);
+        }
+        fastShard->entries[targetSlot] = srv_backing::FastCbvMemoEntry{
+            this, rawDevice, titleAddr, titleSizeBytes, tail, lo, hi, head, snap};
+        ReleaseSRWLockExclusive(&fastShard->lock);
+    };
+
     try {
-        std::shared_ptr<ScarlettVramBudget> budget;
+        ScarlettDescriptorBridge::CbvSnapshotPtr resultSnapshot;
+        D3D12_CONSTANT_BUFFER_VIEW_DESC resultDesc{};
+        std::shared_ptr<srv_backing::CbvUploadSlab> discardedSlab;
         {
-            std::lock_guard lock(mutex_);
-            budget = vramBudget_;
-        }
-        std::lock_guard lock(cbvStagingMutex_);
-        if (!cbvState_) cbvState_ = std::make_unique<srv_backing::CbvUploadState>();
-        auto& state = *cbvState_;
-        uint64_t key = titleAddr ^ (uint64_t{titleSizeBytes} * 0x9E3779B97F4A7C15ull);
-        key ^= key >> 33u;
-        key *= 0xFF51AFD7ED558CCDull;
-        key ^= key >> 33u;
-        auto& memo = state.memo[key & (srv_backing::kSharedCbvMemoSlots - 1u)];
-        if (memo.titleAddr == titleAddr && memo.titleSize == titleSizeBytes &&
-            memo.hashLo == lo && memo.hashHi == hi && memo.head == head && memo.tail == tail) {
-            if (auto hit = memo.snapshot.lock()) {
-                outDesc = hit->desc;
-                outSnapshot = std::move(hit);
-                cbvStaged_.fetch_add(1u, std::memory_order_relaxed);
-                return S_OK;
+            std::unique_lock<std::mutex> lock(cbvStagingMutex_);
+            if (!cbvState_) cbvState_ = std::make_unique<srv_backing::CbvUploadState>();
+            auto& state = *cbvState_;
+            auto& memo = state.memo[key & (srv_backing::kSharedCbvMemoSlots - 1u)];
+            if (memo.titleAddr == titleAddr && memo.titleSize == titleSizeBytes &&
+                memo.hashLo == lo && memo.hashHi == hi && memo.head == head && memo.tail == tail) {
+                if (auto hit = memo.snapshot.lock()) {
+                    resultDesc = hit->desc;
+                    resultSnapshot = std::move(hit);
+                }
+            }
+            if (!resultSnapshot) {
+                // A memo is weak. Only descriptors/recordings (and current staging)
+                // keep ranges alive. Keep one empty slab for reuse; return the rest.
+                if (state.slabs.size() > 1u) {
+                    bool keptEmpty = false;
+                    state.slabs.erase(std::remove_if(state.slabs.begin(), state.slabs.end(),
+                        [&](const auto& slab) {
+                            if (!slab->Empty()) return false;
+                            if (keptEmpty) return true;
+                            keptEmpty = true;
+                            return false;
+                        }), state.slabs.end());
+                }
+                auto lease = std::make_shared<srv_backing::CbvRangeLease>();
+                auto snapshot = std::make_shared<ScarlettDescriptorBridge::CbvSnapshot>();
+                constexpr UINT block = srv_backing::CbvUploadSlab::kBlockBytes;
+                const UINT count = alignedSize / block;
+                for (const auto& slab : state.slabs) {
+                    if (slab->Allocate(count, lease->first)) {
+                        lease->slab = slab;
+                        break;
+                    }
+                }
+                if (!lease->slab) {
+                    UINT desiredSlabBytes = srv_backing::CbvUploadSlab::kMinBytes;
+                    for (const auto& existing : state.slabs) {
+                        const UINT doubled = (existing->capacityBytes <= srv_backing::CbvUploadSlab::kMaxBytes / 2u)
+                            ? (existing->capacityBytes * 2u)
+                            : srv_backing::CbvUploadSlab::kMaxBytes;
+                        desiredSlabBytes = (std::max)(desiredSlabBytes, doubled);
+                    }
+                    desiredSlabBytes = (std::max)(desiredSlabBytes, alignedSize);
+                    // Release cbvStagingMutex_ before acquiring mutex_ or calling
+                    // CreateCommittedResource/Map to keep lock ordering clean and
+                    // avoid stalling other threads on D3D12 resource creation.
+                    lock.unlock();
+                    std::shared_ptr<ScarlettVramBudget> budget;
+                    {
+                        std::lock_guard<std::mutex> resolverLock(mutex_);
+                        budget = vramBudget_;
+                    }
+                    auto newSlab = std::make_shared<srv_backing::CbvUploadSlab>();
+                    const HRESULT hr = newSlab->Init(rawDevice, std::move(budget), desiredSlabBytes);
+                    if (FAILED(hr)) return fail(hr);
+                    lock.lock();
+                    if (!cbvState_) cbvState_ = std::make_unique<srv_backing::CbvUploadState>();
+                    auto& memoAfter = cbvState_->memo[key & (srv_backing::kSharedCbvMemoSlots - 1u)];
+                    if (memoAfter.titleAddr == titleAddr && memoAfter.titleSize == titleSizeBytes &&
+                        memoAfter.hashLo == lo && memoAfter.hashHi == hi &&
+                        memoAfter.head == head && memoAfter.tail == tail) {
+                        if (auto hit = memoAfter.snapshot.lock()) {
+                            discardedSlab = std::move(newSlab);
+                            resultDesc = hit->desc;
+                            resultSnapshot = std::move(hit);
+                        }
+                    }
+                    if (!resultSnapshot) {
+                        if (!newSlab->Allocate(count, lease->first)) {
+                            discardedSlab = std::move(newSlab);
+                            return fail(E_UNEXPECTED);
+                        }
+                        lease->slab = newSlab;
+                        cbvState_->slabs.push_back(std::move(newSlab));
+                    }
+                }
+                if (!resultSnapshot) {
+                    lease->count = count;
+                    auto& slab = *lease->slab;
+                    const UINT offset = lease->first * block;
+                    std::memcpy(slab.mapped + offset, copyBuf, alignedSize);
+                    // Publish only after WC upload writes are visible.
+                    _mm_sfence();
+                    snapshot->desc = {slab.gpuBase + offset, alignedSize};
+                    snapshot->backing = std::move(lease);
+                    cbvState_->memo[key & (srv_backing::kSharedCbvMemoSlots - 1u)] = {
+                        titleAddr, titleSizeBytes, lo, hi, head, tail, snapshot};
+                    resultDesc = snapshot->desc;
+                    resultSnapshot = std::move(snapshot);
+                }
             }
         }
-        // A memo is weak. Only descriptors/recordings (and current staging)
-        // keep ranges alive. Keep one empty slab for reuse; return the rest.
-        bool keptEmpty = false;
-        state.slabs.erase(std::remove_if(state.slabs.begin(), state.slabs.end(),
-            [&](const auto& slab) {
-                if (!slab->Empty()) return false;
-                if (keptEmpty) return true;
-                keptEmpty = true;
-                return false;
-            }), state.slabs.end());
-        auto lease = std::make_shared<srv_backing::CbvRangeLease>();
-        auto snapshot = std::make_shared<ScarlettDescriptorBridge::CbvSnapshot>();
-        constexpr UINT block = srv_backing::CbvUploadSlab::kBlockBytes;
-        const UINT count = alignedSize / block;
-        for (const auto& slab : state.slabs) {
-            if (slab->Allocate(count, lease->first)) {
-                lease->slab = slab;
-                break;
-            }
-        }
-        if (!lease->slab) {
-            auto slab = std::make_shared<srv_backing::CbvUploadSlab>();
-            const HRESULT hr = slab->Init(device_.Get(), std::move(budget));
-            if (FAILED(hr)) return fail(hr);
-            state.slabs.push_back(slab);
-            if (!slab->Allocate(count, lease->first)) return fail(E_UNEXPECTED);
-            lease->slab = std::move(slab);
-        }
-        lease->count = count;
-        auto& slab = *lease->slab;
-        const UINT offset = lease->first * block;
-        std::memcpy(slab.mapped + offset, bytes.data(), alignedSize);
-        // Publish only after WC upload writes are visible.
-        _mm_sfence();
-        snapshot->desc = {slab.gpuBase + offset, alignedSize};
-        snapshot->backing = std::move(lease);
-        memo = {titleAddr, titleSizeBytes, lo, hi, head, tail, snapshot};
-        outDesc = snapshot->desc;
-        outSnapshot = std::move(snapshot);
+        discardedSlab.reset();
+        publishFastMemo(resultSnapshot);
+        outDesc = resultDesc;
+        outSnapshot = std::move(resultSnapshot);
         cbvStaged_.fetch_add(1u, std::memory_order_relaxed);
         return S_OK;
     } catch (const std::bad_alloc&) {
@@ -382,6 +560,26 @@ UINT64 ScarlettSrvBackingResolver::TrimUmaBuffersTo(UINT64 targetBytes) noexcept
             }
         }
         liveUmaBufferBytes_.store(umaUploadBytes_, std::memory_order_relaxed);
+        // Also reclaim exclusively owned retired UPLOAD buffers immediately so dead
+        // buffers do not sit in retiredResources_ holding L0 staging commitment.
+        for (auto it = retiredResources_.begin(); it != retiredResources_.end(); ) {
+            if (!it->isTexture &&
+                (!it->resource || pc_compat::pool_core::IsComExclusivelyOwned(it->resource.Get()))) {
+                const UINT64 b = it->bytes;
+                retiredBytes_ = (retiredBytes_ >= b) ? (retiredBytes_ - b) : 0ull;
+                retiredBufferBytes_ = (retiredBufferBytes_ >= b) ? (retiredBufferBytes_ - b) : 0ull;
+                droppedBufBytes += b;
+                if (it->resource) {
+                    try {
+                        droppedRetired.push_back(std::move(it->resource));
+                    } catch (...) {
+                    }
+                }
+                it = retiredResources_.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
     if (evictionFn) {
         for (const auto& evictedRes : evictedKeepAlive) {
@@ -394,6 +592,7 @@ UINT64 ScarlettSrvBackingResolver::TrimUmaBuffersTo(UINT64 targetBytes) noexcept
     srv_backing::UmaUploadRecyclePool::Instance().ForgetDropped(droppedRetired);
     srv_backing::UmaUploadRecyclePool::Instance().TrimTo(
         this, targetBytes == 0ull ? 0ull : (targetBytes / 2ull));
+    srv_backing::TrimUmaBufferSlabPoolForOwner(this);
     droppedRetired.clear();
     if (budget) {
         if (droppedTexBytes > 0ull) {
@@ -416,6 +615,9 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
         return E_OUTOFMEMORY;
     }
     const UINT64 backingBytes = srv_backing::RoundUploadRecycleBucketBytes(allocBytes);
+    // D3D12 committed UPLOAD buffers allocate at least a 64 KiB WDDM segment
+    // page even when Width < 64 KiB; charge actual NonLocal commitment.
+    const UINT64 accountedBytes = (std::max)(backingBytes, 64ull * 1024ull);
     const bool usePersistentPool = (backingBytes >= srv_backing::UmaUploadRecyclePool::kMinRecycleBytes);
     // Only explicit, fully committed physical spans can share immutable snapshots.
     const auto physical = allowPhysical
@@ -567,7 +769,7 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
         dropped.clear();
         if (budget) {
             if (recordAlloc) {
-                budget->RecordStagingAlloc(backingBytes);
+                budget->RecordStagingAlloc(accountedBytes);
             }
             if (droppedTexBytes > 0ull) {
                 budget->RecordSrvTextureFree(droppedTexBytes);
@@ -578,92 +780,8 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
         }
     };
 
-    if (buffer) {
-        buffer.Reset();
-        Microsoft::WRL::ComPtr<ID3D12Resource> fresh;
-        std::byte* freshMapped = nullptr;
-        const HRESULT hr = acquireOrCreateUploadResource(fresh, freshMapped);
-        if (FAILED(hr) || !fresh) {
-            return FAILED(hr) ? hr : E_FAIL;
-        }
-        if (!copyIntoUploadResource(*fresh.Get(), freshMapped)) {
-            (void)recyclePool.TryRecycleOrForget(this, device_.Get(), ownerEpoch, fresh);
-            fresh.Reset();
-            return key.physical ? retryUnshared() : E_FAIL;
-        }
-        const bool storeDigest = hasDigest;
-
-        TextureEvictionFn evictionFn = nullptr;
-        void* evictionCtx = nullptr;
-        std::shared_ptr<ScarlettVramBudget> budget;
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> evictedKeepAlive;
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> droppedRetired;
-        UINT64 droppedTexBytes = 0ull;
-        UINT64 droppedBufBytes = 0ull;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            evictionFn = textureEvictionFn_;
-            evictionCtx = textureEvictionCtx_;
-            budget = vramBudget_;
-            const auto it = umaBuffers_.find(key);
-            if (it != umaBuffers_.end()) {
-                Microsoft::WRL::ComPtr<ID3D12Resource> oldRes = std::move(it->second.resource);
-                const UINT64 oldBytes = it->second.bytes;
-                it->second.resource = fresh;
-                it->second.bytes = backingBytes;
-                it->second.copyBytes = storeDigest ? copyBytes : 0ull;
-                it->second.digestLo = storeDigest ? digestLo : 0ull;
-                it->second.digestHi = storeDigest ? digestHi : 0ull;
-                it->second.hasDigest = storeDigest;
-                if (backingBytes >= oldBytes) {
-                    umaUploadBytes_ += (backingBytes - oldBytes);
-                } else {
-                    umaUploadBytes_ = (umaUploadBytes_ >= (oldBytes - backingBytes))
-                        ? (umaUploadBytes_ - (oldBytes - backingBytes))
-                        : 0ull;
-                }
-                liveUmaBufferBytes_.store(umaUploadBytes_, std::memory_order_relaxed);
-                umaBufferLru_.splice(umaBufferLru_.begin(), umaBufferLru_, it->second.lruIt);
-                if (oldRes) {
-                    if (evictionFn) {
-                        try {
-                            evictedKeepAlive.push_back(oldRes);
-                        } catch (...) {
-                        }
-                    }
-                    RetireResourceLocked(std::move(oldRes), oldBytes, /*isTexture=*/false,
-                                         &droppedRetired, &droppedTexBytes, &droppedBufBytes);
-                }
-            } else {
-                try {
-                    umaBufferLru_.push_front(key);
-                    umaBuffers_.emplace(
-                        key,
-                        UmaBufferCacheNode{
-                            fresh,
-                            backingBytes,
-                            umaBufferLru_.begin(),
-                            storeDigest ? copyBytes : 0ull,
-                            storeDigest ? digestLo : 0ull,
-                            storeDigest ? digestHi : 0ull,
-                            storeDigest});
-                    umaUploadBytes_ += backingBytes;
-                } catch (...) {
-                    if (!umaBufferLru_.empty() && !(umaBufferLru_.front() < key) && !(key < umaBufferLru_.front())) {
-                        umaBufferLru_.pop_front();
-                    }
-                }
-                liveUmaBufferBytes_.store(umaUploadBytes_, std::memory_order_relaxed);
-            }
-        }
-        creationLock.unlock();
-        finishEvictionAndBudget(
-            evictionFn, evictionCtx, budget, evictedKeepAlive, droppedRetired,
-            /*recordAlloc=*/true, droppedTexBytes, droppedBufBytes);
-        out = std::move(fresh);
-        return S_OK;
-    }
-
+    const bool replacingExisting = (buffer != nullptr);
+    buffer.Reset();
     std::byte* createdMapped = nullptr;
     Microsoft::WRL::ComPtr<ID3D12Resource> created;
     const HRESULT hr = acquireOrCreateUploadResource(created, createdMapped);
@@ -684,32 +802,92 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> droppedRetired;
     UINT64 droppedTexBytes = 0ull;
     UINT64 droppedBufBytes = 0ull;
-    bool insertedNewBuffer = false;
+    bool recordAlloc = replacingExisting;
     Microsoft::WRL::ComPtr<ID3D12Resource> unusedCreated;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         evictionFn = textureEvictionFn_;
         evictionCtx = textureEvictionCtx_;
         budget = vramBudget_;
+        const auto insertNewEntryLocked = [&]() noexcept -> bool {
+            bool inserted = false;
+            try {
+                umaBufferLru_.push_front(key);
+                umaBuffers_.emplace(
+                    key,
+                    UmaBufferCacheNode{
+                        created,
+                        accountedBytes,
+                        umaBufferLru_.begin(),
+                        storeDigest ? copyBytes : 0ull,
+                        storeDigest ? digestLo : 0ull,
+                        storeDigest ? digestHi : 0ull,
+                        storeDigest});
+                umaUploadBytes_ += accountedBytes;
+                inserted = true;
+            } catch (...) {
+                if (!umaBufferLru_.empty() && !(umaBufferLru_.front() < key) && !(key < umaBufferLru_.front())) {
+                    umaBufferLru_.pop_front();
+                }
+            }
+            liveUmaBufferBytes_.store(umaUploadBytes_, std::memory_order_relaxed);
+            return inserted;
+        };
         const auto it = umaBuffers_.find(key);
-        if (it != umaBuffers_.end()) {
+        if (replacingExisting) {
+            if (it != umaBuffers_.end()) {
+                Microsoft::WRL::ComPtr<ID3D12Resource> oldRes = std::move(it->second.resource);
+                const UINT64 oldBytes = it->second.bytes;
+                it->second.resource = created;
+                it->second.bytes = accountedBytes;
+                it->second.copyBytes = storeDigest ? copyBytes : 0ull;
+                it->second.digestLo = storeDigest ? digestLo : 0ull;
+                it->second.digestHi = storeDigest ? digestHi : 0ull;
+                it->second.hasDigest = storeDigest;
+                if (accountedBytes >= oldBytes) {
+                    umaUploadBytes_ += (accountedBytes - oldBytes);
+                } else {
+                    umaUploadBytes_ = (umaUploadBytes_ >= (oldBytes - accountedBytes))
+                        ? (umaUploadBytes_ - (oldBytes - accountedBytes))
+                        : 0ull;
+                }
+                liveUmaBufferBytes_.store(umaUploadBytes_, std::memory_order_relaxed);
+                umaBufferLru_.splice(umaBufferLru_.begin(), umaBufferLru_, it->second.lruIt);
+                if (oldRes) {
+                    if (evictionFn) {
+                        try {
+                            evictedKeepAlive.push_back(oldRes);
+                        } catch (...) {
+                        }
+                    }
+                    RetireResourceLocked(std::move(oldRes), oldBytes, /*isTexture=*/false,
+                                         &droppedRetired, &droppedTexBytes, &droppedBufBytes);
+                }
+            } else {
+                (void)insertNewEntryLocked();
+            }
+            buffer = std::move(created);
+        } else if (it != umaBuffers_.end()) {
             if (it->second.lruIt != umaBufferLru_.begin()) {
                 umaBufferLru_.splice(umaBufferLru_.begin(), umaBufferLru_, it->second.lruIt);
             }
             buffer = it->second.resource;
             unusedCreated = std::move(created);
         } else {
-            // Tighten UMA buffer staging retention to 64 MiB under L0 staging pressure so
-            // cached upload buffers shed promptly without thrashing.
+            // Keep UMA upload buffer retention bounded (64 MiB default, tightening to
+            // 32 MiB once total staging reaches 96 MiB) so cached upload buffers shed promptly.
+            constexpr UINT64 kSoftUmaBufferCapBytes = 64ull * 1024ull * 1024ull;
+            constexpr UINT64 kTightUmaBufferCapBytes = 32ull * 1024ull * 1024ull;
+            constexpr UINT64 kStagingSoftTightenBytes = 96ull * 1024ull * 1024ull;
             const bool stagingUnderPressure =
-                budget && (budget->StagingBytes() >= ScarlettVramBudget::kStagingTrimThresholdBytes);
+                budget && (budget->StagingBytes() >= kStagingSoftTightenBytes);
             const UINT64 effectiveBufCap = stagingUnderPressure
-                ? (std::min)(kMaxTotalUmaBufferBytes, ScarlettVramBudget::kStagingTrimTargetBytes)
-                : kMaxTotalUmaBufferBytes;
+                ? (std::min)(kMaxTotalUmaBufferBytes, kTightUmaBufferCapBytes)
+                : (std::min)(kMaxTotalUmaBufferBytes, kSoftUmaBufferCapBytes);
             // Evict strictly against live umaUploadBytes_ (not retiredBufferBytes_) so
             // the 32 MiB retired ring does not shrink live cache capacity down to 96 MiB.
             while (!umaBufferLru_.empty() &&
-                   umaUploadBytes_ + backingBytes > effectiveBufCap) {
+                   umaUploadBytes_ + accountedBytes > effectiveBufCap) {
                 const UmaBufferKey victimKey = umaBufferLru_.back();
                 umaBufferLru_.pop_back();
                 const auto vit = umaBuffers_.find(victimKey);
@@ -732,26 +910,7 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
                     }
                 }
             }
-            try {
-                umaBufferLru_.push_front(key);
-                umaBuffers_.emplace(
-                    key,
-                    UmaBufferCacheNode{
-                        created,
-                        backingBytes,
-                        umaBufferLru_.begin(),
-                        storeDigest ? copyBytes : 0ull,
-                        storeDigest ? digestLo : 0ull,
-                        storeDigest ? digestHi : 0ull,
-                        storeDigest});
-                umaUploadBytes_ += backingBytes;
-                insertedNewBuffer = true;
-            } catch (...) {
-                if (!umaBufferLru_.empty() && !(umaBufferLru_.front() < key) && !(key < umaBufferLru_.front())) {
-                    umaBufferLru_.pop_front();
-                }
-            }
-            liveUmaBufferBytes_.store(umaUploadBytes_, std::memory_order_relaxed);
+            recordAlloc = insertNewEntryLocked();
             buffer = std::move(created);
         }
     }
@@ -762,7 +921,7 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
     creationLock.unlock();
     finishEvictionAndBudget(
         evictionFn, evictionCtx, budget, evictedKeepAlive, droppedRetired,
-        insertedNewBuffer, droppedTexBytes, droppedBufBytes);
+        recordAlloc, droppedTexBytes, droppedBufBytes);
 
     out = std::move(buffer);
     return S_OK;

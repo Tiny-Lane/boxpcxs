@@ -581,14 +581,12 @@ public:
             return;
         }
         if (static_cast<uint64_t>(srcSize) + sizeof(DiskDataHeader) > m_maxCacheBytes) {
-            m_writeDrops.fetch_add(1u, std::memory_order_relaxed);
             return;
         }
 
         // Fast lock-free pre-check before allocating and copying up to 4 MiB.
         if (m_pendingItemCount.load(std::memory_order_relaxed) >= kMaxPendingWriteItems ||
             m_pendingByteCount.load(std::memory_order_relaxed) + static_cast<size_t>(srcSize) > kMaxPendingWriteBytes) {
-            m_writeDrops.fetch_add(1u, std::memory_order_relaxed);
             return;
         }
 
@@ -604,12 +602,10 @@ public:
 
         std::unique_ptr<uint8_t[]> copyBuf(new (std::nothrow) uint8_t[srcSize]);
         if (!copyBuf) {
-            m_writeDrops.fetch_add(1u, std::memory_order_relaxed);
             return;
         }
         DWORD copyExc = 0u;
         if (!TrySafeMemcpyToDest(copyBuf.get(), src, static_cast<size_t>(srcSize), &copyExc)) {
-            m_writeDrops.fetch_add(1u, std::memory_order_relaxed);
             return;
         }
 
@@ -625,7 +621,6 @@ public:
             if (m_stopping ||
                 m_pendingItems.size() >= kMaxPendingWriteItems ||
                 m_pendingBytes + static_cast<size_t>(srcSize) > kMaxPendingWriteBytes) {
-                m_writeDrops.fetch_add(1u, std::memory_order_relaxed);
                 return;
             }
             if (m_inFlightKeys.find(key) != m_inFlightKeys.end()) {
@@ -639,7 +634,6 @@ public:
                 m_pendingByteCount.store(m_pendingBytes, std::memory_order_relaxed);
             } catch (...) {
                 m_inFlightKeys.erase(key);
-                m_writeDrops.fetch_add(1u, std::memory_order_relaxed);
                 return;
             }
         }
@@ -682,7 +676,6 @@ private:
         m_hitBytes.store(0ULL, std::memory_order_relaxed);
         m_savedUs.store(0ULL, std::memory_order_relaxed);
         m_writes.store(0ULL, std::memory_order_relaxed);
-        m_writeDrops.store(0ULL, std::memory_order_relaxed);
         m_telemetryCounter.store(0ULL, std::memory_order_relaxed);
         m_dataWriteOffset = 0ULL;
 
@@ -1016,7 +1009,6 @@ private:
         const uint64_t entryDiskBytes = sizeof(DiskDataHeader) + static_cast<uint64_t>(item.size);
         if (m_dataWriteOffset > m_maxCacheBytes || entryDiskBytes > (m_maxCacheBytes - m_dataWriteOffset)) {
             m_capReached.store(true, std::memory_order_relaxed);
-            m_writeDrops.fetch_add(1u, std::memory_order_relaxed);
             return;
         }
 
@@ -1036,7 +1028,6 @@ private:
             !WriteAllToHandle(m_dataWriteHandle, &dh, sizeof(dh)) ||
             !WriteAllToHandle(m_dataWriteHandle, item.data.get(), static_cast<size_t>(item.size))) {
             m_capReached.store(true, std::memory_order_relaxed);
-            m_writeDrops.fetch_add(1u, std::memory_order_relaxed);
             return;
         }
 
@@ -1068,7 +1059,6 @@ private:
 
         if (!WriteAllToHandle(m_indexHandle, &ir, sizeof(ir))) {
             m_capReached.store(true, std::memory_order_relaxed);
-            m_writeDrops.fetch_add(1u, std::memory_order_relaxed);
             return;
         }
 
@@ -1126,7 +1116,6 @@ private:
     std::atomic<uint64_t> m_hitBytes{0ULL};
     std::atomic<uint64_t> m_savedUs{0ULL};
     std::atomic<uint64_t> m_writes{0ULL};
-    std::atomic<uint64_t> m_writeDrops{0ULL};
     std::atomic<uint64_t> m_telemetryCounter{0ULL};
 };
 

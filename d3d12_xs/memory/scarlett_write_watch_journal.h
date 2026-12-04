@@ -58,6 +58,40 @@ public:
         uint64_t consumerLastEpoch, std::vector<DirtyRange>& outDirtyRanges,
         uint64_t& observedEpoch, uint64_t* outAllocationBase = nullptr);
 
+    // Strictly dispatch-scoped RAII helper that pre-probes a coalesced single-stripe
+    // [startAddr, endAddr) window once when multiple spans in one table/bindless scan
+    // share the same confirmed MEM_WRITE_WATCH 2 MiB stripe. Destroyed on scope exit
+    // so there is zero cross-dispatch staleness; dirty or unknown windows fall back
+    // to exact per-span probes, and AppendDirtyRanges still delivers any history
+    // newer than each consumer's lastEpoch.
+    class ScopedDispatchCleanBatch {
+    public:
+        explicit ScopedDispatchCleanBatch(ScarlettWriteWatchJournal& journal) noexcept;
+        ~ScopedDispatchCleanBatch() noexcept;
+        ScopedDispatchCleanBatch(const ScopedDispatchCleanBatch&) = delete;
+        ScopedDispatchCleanBatch& operator=(const ScopedDispatchCleanBatch&) = delete;
+
+        void PreProbeWindow(uintptr_t startAddr, uintptr_t endAddr) noexcept;
+
+    private:
+        struct Window {
+            uintptr_t windowBase = 0u;
+            uintptr_t verifiedMin = 0u;
+            uintptr_t verifiedMax = 0u;
+            uint64_t verifiedWatermark = 0ull;
+        };
+        static constexpr size_t kMaxWindows = 16u;
+
+        ScarlettWriteWatchJournal& journal_;
+        ScopedDispatchCleanBatch* prev_ = nullptr;
+        size_t count_ = 0u;
+        std::array<Window, kMaxWindows> windows_{};
+
+        friend class ScarlettWriteWatchJournal;
+        [[nodiscard]] bool TryMatchClean(const ScarlettWriteWatchJournal* journal,
+            uintptr_t start, uintptr_t end, uint64_t& outWatermark) const noexcept;
+    };
+
     // Zero-syscall check whether xmem.dll actively tracks [address, address + sizeBytes)
     // with MEM_WRITE_WATCH. Returns false when xmem is absent or range is untracked.
     [[nodiscard]] bool HasXmemWriteWatch(const void* address, size_t sizeBytes) noexcept;
@@ -112,17 +146,35 @@ private:
     using WriteWatchPages = std::array<void*, kStripeBytes / kSubPageBytes>;
 
     struct Stripe {
-        // Shared lock for non-resetting clean probes; exclusive lock only on dirty reset.
-        std::shared_mutex ask;
+        // Single-flight probe coordination: at most one kernel GetWriteWatch
+        // syscall runs per stripe at a time, preventing 16-thread kernel
+        // AddressCreationLock convoys and coalescing concurrent clean probes
+        // into one linearizable syscall whose probe starts after waiters enter.
+        SRWLOCK ask = SRWLOCK_INIT;
+        CONDITION_VARIABLE probeCv = CONDITION_VARIABLE_INIT;
+        bool probeInFlight = false;
+        bool pendingActive = false;
+        bool pendingUseXmem = false;
+        bool completedBatchClean = false;
+        uint32_t waiters = 0u;
+        uintptr_t pendingStart = 0u;
+        uintptr_t pendingEnd = 0u;
+        uint64_t pendingBatchGen = 0ull;
+        uint64_t completedBatchGen = 0ull;
+        uint64_t completedBatchWatermark = 0ull;
         mutable std::shared_mutex history;
         // Last published global askingSeq_, not a count of dirty resets.
         std::atomic<uint64_t> dirtyEpoch{0ull};
+        // 0=unknown, 1=xmem write-watch, 2=native MEM_WRITE_WATCH.
+        std::atomic<uint8_t> confirmedWw{0u};
         std::map<uintptr_t, SubPageEpochs> pages;
     };
 
     bool BindXmem();
     bool SampleStripe(uintptr_t start, uintptr_t end, bool useXmem,
-                      WriteWatchPages& scratch);
+                      WriteWatchPages& scratch,
+                      bool cleanOnly = false,
+                      uint64_t* outCleanWatermark = nullptr);
     void AppendDirtyRanges(uintptr_t start, uintptr_t end, uintptr_t requestedStart,
                            uintptr_t requestedEnd, uint64_t lastEpoch,
                            std::vector<DirtyRange>& ranges);
@@ -150,7 +202,8 @@ private:
 class ScarlettReadOnlyPageGuard {
 public:
     static constexpr size_t kPageBytes = 65536u;
-    static constexpr size_t kFaultLogBits = 9u;
+    static constexpr uint32_t kMaxXmemAliases = 8u;
+    static constexpr size_t kFaultLogBits = 10u;
     static constexpr size_t kFaultLogSize = size_t{1u} << kFaultLogBits;
     static constexpr uint64_t kFaultLogSafetyMargin = 16ull;
     static constexpr uint32_t kFaultLogPageBits = 40u;
@@ -181,8 +234,111 @@ public:
         uint64_t epoch = 0ull;
     };
 
+    struct XmemMappedPageGuardProof {
+        uint64_t primaryPage = 0ull;
+        uint64_t peerPage = 0ull;
+        uint64_t aliasPages[kMaxXmemAliases]{};
+        uint64_t aliasSetHash = 0ull;
+        uint64_t physicalId = 0ull;
+        uint64_t sectionMapEpoch = 0ull;
+        uint64_t observedGlobalMapGen = 0ull;
+        uint32_t pfnSlot = kUnknownPfnSlot;
+        uint32_t writableAliasCount = 0u;
+    };
+
+    struct XmemRoDiagStats {
+        uint64_t okAlias1 = 0ull;
+        uint64_t okAlias2 = 0ull;
+        uint64_t okAlias3Plus = 0ull;
+        uint64_t failNoApi = 0ull;
+        uint64_t failNoMap = 0ull;
+        uint64_t failViewSz = 0ull;
+        uint64_t failDefer = 0ull;
+        uint64_t failUncomm = 0ull;
+        uint64_t failChunk = 0ull;
+        uint64_t failInvAlias = 0ull;
+        uint64_t failOverAlias = 0ull;
+        uint64_t failMaxArmed = 0ull;
+        uint64_t failSlotFull = 0ull;
+        uint64_t failCooldown = 0ull;
+        uint64_t failNotRw = 0ull;
+        uint64_t failVprot = 0ull;
+        uint64_t failFaultedMid = 0ull;
+        uint64_t failPostGen = 0ull;
+    };
+
+    [[nodiscard]] static constexpr uint32_t EncodeXmemPfnSlot(uint64_t physicalId) noexcept {
+        const uint32_t slot = static_cast<uint32_t>((physicalId ^ (physicalId >> 21u)) & kUnknownPfnSlot);
+        return (slot == kUnknownPfnSlot) ? (kUnknownPfnSlot - 1u) : slot;
+    }
+
+    [[nodiscard]] static uint64_t ComputeAliasSetHash(
+        const uint64_t* aliasPages, uint32_t aliasCount) noexcept;
+
     static bool IsEnabled() noexcept;
     static ScarlettReadOnlyPageGuard& SharedInstance() noexcept;
+
+    [[nodiscard]] XmemRoDiagStats SnapshotXmemRoDiagStats() const noexcept;
+    void ResetXmemRoDiagStats() noexcept;
+
+    // Queries xmem.dll for an authoritative physical PFN + exact mapped alias set
+    // + striped section map epoch for a 64 KiB MEM_MAPPED page.
+    [[nodiscard]] static bool QueryXmemMappedPageGuardProof(
+        uint64_t candidatePage64k,
+        XmemMappedPageGuardProof& outProof,
+        uint32_t* outFailReason = nullptr) noexcept;
+
+    enum class XmemArmStatus : uint8_t {
+        Armed = 0u,
+        NotXmemMapped = 1u,
+        CooldownOrBackedOff = 2u,
+        Failed = 3u,
+    };
+
+    // Arms PAGE_READONLY on a certified 1..kMaxXmemAliases XMem MEM_MAPPED page
+    // ring (preserving multi-alias safety: >kMaxXmemAliases or concurrent remaps fail closed).
+    [[nodiscard]] bool TryArmXmemMappedPage(
+        uint64_t candidatePage64k,
+        XmemMappedPageGuardProof& outProof,
+        uint64_t& outArmedEpoch,
+        XmemArmStatus* outStatus = nullptr) noexcept;
+
+    // Strictly lock-free, zero-syscall XMem proof check against the slot's
+    // already-published verified mapping generation (safe to call under locks).
+    [[nodiscard]] bool TryVerifyXmemMappedPageLockFree(
+        uint64_t primaryPage,
+        uint32_t expectedPfnSlot,
+        uint64_t expectedEpoch,
+        uint64_t expectedPhysicalId,
+        uint64_t expectedSectionMapEpoch,
+        uint32_t expectedAliasCount,
+        uint64_t expectedAliasSetHash,
+        uint64_t curGen,
+        uint64_t& outVerifiedGen) const noexcept;
+
+    // Validates a certified 1..kMaxXmemAliases XMem MEM_MAPPED RO-guarded page.
+    // Lock-free when XMem's global mapping generation is unchanged; otherwise
+    // validates this page's striped section map epoch and exact alias set hash
+    // and advances inOutObservedGlobalMapGen if untouched.
+    [[nodiscard]] bool IsXmemMappedPageStillClean(
+        uint64_t primaryPage,
+        uint32_t expectedPfnSlot,
+        uint64_t expectedEpoch,
+        uint64_t expectedPhysicalId,
+        uint64_t expectedSectionMapEpoch,
+        uint32_t expectedAliasCount,
+        uint64_t expectedAliasSetHash,
+        uint64_t& inOutObservedGlobalMapGen) const noexcept;
+
+    // Legacy 1..2-alias overload kept for callers storing only peerPage.
+    [[nodiscard]] bool IsXmemMappedPageStillClean(
+        uint64_t primaryPage,
+        uint32_t expectedPfnSlot,
+        uint64_t expectedEpoch,
+        uint64_t expectedPhysicalId,
+        uint64_t expectedSectionMapEpoch,
+        uint64_t expectedPeerPage,
+        uint64_t& inOutObservedGlobalMapGen) const noexcept;
 
     // Arms PAGE_READONLY on primaryPage (and optional peerPage alias if distinct
     // and currently PAGE_READWRITE). Returns true and sets outArmedEpoch only if
@@ -261,13 +417,27 @@ private:
     static constexpr size_t kWays = 4u;
     static constexpr size_t kTotalSlots = kSets * kWays;
     static constexpr size_t kArmLockStripes = 64u;
+    static constexpr size_t kCommitPageBytes = 4096u;
 
     struct Slot {
         std::atomic<uint64_t> pageAddr{0ull};
         std::atomic<uint64_t> peerPageAddr{0ull};
         std::atomic<uint64_t> meta{0ull};
         std::atomic<uint64_t> lastFaultTick{0ull};
+        std::atomic<uint64_t> xmemProofEpoch{0ull};
+        std::atomic<uint64_t> xmemProofDigest{0ull};
+        std::atomic<uint64_t> xmemVerifiedGen{0ull};
+        uint64_t pad_ = 0ull;
     };
+    static_assert(sizeof(Slot) == 64u);
+    static constexpr size_t kTableBytes = kTotalSlots * sizeof(Slot);
+    static constexpr size_t kSlotsPerCommitPage = kCommitPageBytes / sizeof(Slot);
+    static constexpr size_t kSetsPerCommitPage = kSlotsPerCommitPage / kWays;
+    static constexpr size_t kCommitPageCount = kTableBytes / kCommitPageBytes;
+    static constexpr size_t kCommitWordCount = kCommitPageCount / 64u;
+    static_assert((kCommitPageBytes % (sizeof(Slot) * kWays)) == 0u);
+    static_assert((kTableBytes % kCommitPageBytes) == 0u);
+    static_assert((kCommitPageCount % 64u) == 0u);
 
 #ifdef _MSC_VER
 #pragma warning(push)
@@ -291,9 +461,11 @@ private:
 
     static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* exceptionInfo) noexcept;
     bool EnsureInitialized() noexcept;
+    [[nodiscard]] bool IsSetCommitted(size_t setIdx) const noexcept;
+    bool EnsureSetCommitted(Slot* table, size_t setIdx) noexcept;
     static size_t SetIndexForPage(uint64_t pageAddr) noexcept;
     static size_t ArmLockIndexForPage(uint64_t pageAddr) noexcept;
-    static Slot* FindSlotLockFree(Slot* table, uint64_t pageAddr) noexcept;
+    Slot* FindSlotLockFree(Slot* table, uint64_t pageAddr) const noexcept;
     static constexpr uint64_t EncodeFaultLogTag(uint64_t ticket) noexcept {
         return ((ticket >> kFaultLogBits) % kFaultLogTagModulus) + 1ull;
     }
@@ -306,19 +478,67 @@ private:
             : (kFaultLogTagModulus - myTag + existingTag);
         return dist < (kFaultLogTagModulus >> 1u);
     }
+    enum class RingArmFail : uint8_t {
+        None = 0u,
+        InvalidArgs = 1u,
+        MaxArmed = 2u,
+        SlotFull = 3u,
+        Cooldown = 4u,
+        NotRw = 5u,
+        VprotFail = 6u,
+        FaultedMid = 7u,
+    };
+    struct XmemRoDiagAtomics {
+        std::atomic<uint64_t> okAlias1{0ull};
+        std::atomic<uint64_t> okAlias2{0ull};
+        std::atomic<uint64_t> okAlias3Plus{0ull};
+        std::atomic<uint64_t> failNoApi{0ull};
+        std::atomic<uint64_t> failNoMap{0ull};
+        std::atomic<uint64_t> failViewSz{0ull};
+        std::atomic<uint64_t> failDefer{0ull};
+        std::atomic<uint64_t> failUncomm{0ull};
+        std::atomic<uint64_t> failChunk{0ull};
+        std::atomic<uint64_t> failInvAlias{0ull};
+        std::atomic<uint64_t> failOverAlias{0ull};
+        std::atomic<uint64_t> failMaxArmed{0ull};
+        std::atomic<uint64_t> failSlotFull{0ull};
+        std::atomic<uint64_t> failCooldown{0ull};
+        std::atomic<uint64_t> failNotRw{0ull};
+        std::atomic<uint64_t> failVprot{0ull};
+        std::atomic<uint64_t> failFaultedMid{0ull};
+        std::atomic<uint64_t> failPostGen{0ull};
+    };
+
     void RecordFaultLogPage(uint64_t page64k) noexcept;
     void RecordFaultLogEntry(uint64_t primaryPage64k, uint64_t peerPage64k) noexcept;
     void DisarmSinglePageLocked(Slot* table, uint64_t pageAddr, bool bumpEpoch) noexcept;
+    void DisarmAndForceRestoreLocked(Slot* table, uint64_t pageAddr, bool bumpEpoch, bool forceRestoreRw) noexcept;
+    void DisarmRingUnlocked(Slot* table, uint64_t startPage) noexcept;
+    void PublishXmemVerifiedProof(
+        uint64_t primaryPage,
+        uint32_t expectedPfnSlot,
+        uint64_t expectedEpoch,
+        uint64_t proofDigest,
+        uint64_t verifiedGen) const noexcept;
+    [[nodiscard]] bool TryArmPagesRing(
+        const uint64_t* pages,
+        size_t pageCount,
+        uint32_t pfnSlot,
+        uint64_t& outArmedEpoch,
+        RingArmFail* outFail = nullptr) noexcept;
 
     std::once_flag initOnce_{};
     std::atomic<Slot*> slots_{nullptr};
+    SRWLOCK commitLock_ = SRWLOCK_INIT;
+    std::array<std::atomic<uint64_t>, kCommitWordCount> committedPages_{};
     void* vehHandle_ = nullptr;
     std::atomic<uint64_t> nextEpoch_{1ull};
     std::atomic<uint64_t> faultCount_{0ull};
     std::atomic<uint64_t> armedCount_{0ull};
+    XmemRoDiagAtomics xmemDiag_{};
     AlignedCursor faultLogWriteCursor_{};
     std::array<FaultLogSlot, kFaultLogSize> faultLog_{};
-    std::array<SRWLOCK, kArmLockStripes> armLocks_{};
+    mutable std::array<SRWLOCK, kArmLockStripes> armLocks_{};
 };
 #ifdef _MSC_VER
 #pragma warning(pop)

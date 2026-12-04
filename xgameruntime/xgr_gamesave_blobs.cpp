@@ -65,7 +65,7 @@ std::uint64_t WINAPI GameSaveEnumerateBlobInfoByName(StubObject*, void* containe
     std::sort(items.begin(), items.end(), [](const BlobDiskEntry& a, const BlobDiskEntry& b) {
         return a.name < b.name;
     });
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
+    if (!QuietEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 32) {
             Trace("GameSave::EnumerateBlobInfo container=%s prefix=%s count=%zu -> S_OK",
@@ -116,7 +116,7 @@ std::uint64_t WINAPI GameSaveReadBlobDataSync(StubObject*, void* container, cons
     }
     if (FAILED(hr)) {
         *countOfBlobs = 0;
-        if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
+        if (!QuietEnabled()) {
             static volatile LONG s_hits = 0;
             if (InterlockedIncrement(&s_hits) <= 32) {
                 Trace("GameSave::ReadBlobDataSync container=%s req=%u -> 0x%08lX",
@@ -126,7 +126,7 @@ std::uint64_t WINAPI GameSaveReadBlobDataSync(StubObject*, void* container, cons
         return static_cast<std::uint64_t>(hr);
     }
     const HRESULT packHr = PackBlobsIntoCallerBuffer(blobs, blobsSize, blobData, countOfBlobs);
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
+    if (!QuietEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 32) {
             Trace("GameSave::ReadBlobDataSync container=%s req=%u buf=%zu out=%u -> 0x%08lX",
@@ -291,7 +291,7 @@ std::uint64_t WINAPI GameSaveSubmitUpdate(StubObject*, void* update)
     const std::string containerName = upd->containerName;
     const std::size_t opCount = upd->opOrder.size();
     const HRESULT hr = CommitUpdateToDisk(upd.get());
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
+    if (!QuietEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 32) {
             Trace("GameSave::SubmitUpdate container=%s ops=%zu -> 0x%08lX",

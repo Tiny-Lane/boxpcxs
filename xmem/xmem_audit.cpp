@@ -5,22 +5,35 @@
 #include <cwchar>
 #include <utility>
 
-extern "C" pc_compat::XMemAuditRing g_xmemPageAuditRing = {
-    pc_compat::kXMemAuditMagic,
-    pc_compat::kPageAuditVersion,
-    pc_compat::kXMemAuditCapacity,
-    0u,
-    {0ull},
-    {0ull},
-    0ull, 0ull,
-    0ull, 0ull,
-    0ull, 0ull, 0ull, {0ull},
-    {}
-};
+// Compact v2 audit header (~104 B); entries[] (6 MiB) are lazily VirtualAlloc'd
+// ONLY when PC_COMPAT_XMEM_AUDIT or PC_COMPAT_XMEM_AUDIT_BUDDY_FREE is enabled.
+extern "C" pc_compat::XMemAuditRing g_xmemPageAuditRing{};
 
 namespace {
 
 thread_local uint64_t t_xmemAuditCallerRvas = 0ull;
+
+pc_compat::XMemAuditEntry* EnsureXMemAuditEntries() noexcept {
+    uint64_t addr = g_xmemPageAuditRing.entriesAddress.load(std::memory_order_acquire);
+    if (addr != 0ull) {
+        return reinterpret_cast<pc_compat::XMemAuditEntry*>(static_cast<uintptr_t>(addr));
+    }
+    const SIZE_T bytes =
+        static_cast<SIZE_T>(pc_compat::kXMemAuditCapacity) * sizeof(pc_compat::XMemAuditEntry);
+    void* mem = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!mem) {
+        return nullptr;
+    }
+    const uint64_t newAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mem));
+    g_xmemPageAuditRing.capacity = pc_compat::kXMemAuditCapacity;
+    uint64_t expected = 0ull;
+    if (!g_xmemPageAuditRing.entriesAddress.compare_exchange_strong(
+            expected, newAddr, std::memory_order_release, std::memory_order_acquire)) {
+        VirtualFree(mem, 0u, MEM_RELEASE);
+        return reinterpret_cast<pc_compat::XMemAuditEntry*>(static_cast<uintptr_t>(expected));
+    }
+    return static_cast<pc_compat::XMemAuditEntry*>(mem);
+}
 
 } // namespace
 
@@ -33,6 +46,9 @@ std::atomic<bool> g_xmemDeferUnmapEnabled{true};
 std::atomic<SIZE_T> g_xmemDeferUnmapMaxBytes{kDefaultDeferUnmapMaxPendingBytes};
 
 void InitXMemDiagFlags() noexcept {
+    g_xmemPageAuditRing.magic = pc_compat::kXMemAuditMagic;
+    g_xmemPageAuditRing.version = pc_compat::kPageAuditVersion;
+    g_xmemPageAuditRing.capacity = 0u;
     const DWORD savedError = GetLastError();
     auto readEnvFlag = [](const wchar_t* name) noexcept -> bool {
         wchar_t buf[4]{};
@@ -44,6 +60,9 @@ void InitXMemDiagFlags() noexcept {
         readEnvFlag(L"PC_COMPAT_XMEM_AUDIT_BUDDY_FREE");
     g_xmemTraceEnabled.store(traceOn, std::memory_order_relaxed);
     g_xmemAuditEnabled.store(auditOn, std::memory_order_relaxed);
+    if (auditOn) {
+        static_cast<void>(EnsureXMemAuditEntries());
+    }
     auto readWriteWatchFlag = [](const wchar_t* name) noexcept -> bool {
         constexpr DWORD kBufCap = 16u;
         wchar_t buf[kBufCap]{};
@@ -133,8 +152,12 @@ void RecordXMemAudit(
     if (!IsXMemAuditEnabled()) {
         return;
     }
+    pc_compat::XMemAuditEntry* const entries = EnsureXMemAuditEntries();
+    if (!entries) {
+        return;
+    }
     const uint64_t seq = g_xmemPageAuditRing.writeSeq.fetch_add(1ull, std::memory_order_relaxed);
-    auto& e = g_xmemPageAuditRing.entries[seq & (pc_compat::kXMemAuditCapacity - 1u)];
+    auto& e = entries[seq & (pc_compat::kXMemAuditCapacity - 1u)];
     e.seq   = seq + 1ull;
     e.va    = va;
     e.pfn   = pfn;

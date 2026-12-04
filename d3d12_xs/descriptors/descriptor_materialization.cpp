@@ -1,5 +1,4 @@
 #include "../scarlett_descriptor_bridge.h"
-#include "../core/uma/uma_budget_trim.h"
 #include "../view_reconcile/packed_hdr_backing.h"
 
 namespace pc_compat {
@@ -754,9 +753,27 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
     uint64_t topologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
     uint64_t invalidationEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
     const auto reuseReady = [&](const CpuMirrorToken& ready) noexcept {
-        auto record = LookupCpuMirrorViewRecord(ready);
         const bool usesInvalidation = Heap::PendingRawSlot::MaterializedUsesInvalidation(
             Heap::kPendingStateMaterializedOk, ready);
+        if (!outResult && !outRecord) {
+            if (ready.magic != kCpuMirrorTokenMagic || IsPendingRawToken(ready)) {
+                return false;
+            }
+            const auto* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
+            if (!store || !store->IsRecordLiveWithKind(
+                    ready.view.recordId, UnpackGen(ready.kindAndGen), UnpackKind(ready.kindAndGen))) {
+                return false;
+            }
+            const bool stillCurrent = usesInvalidation
+                ? vaInvalidationEpoch_.load(std::memory_order_acquire) == invalidationEpoch
+                : vaTopologyEpoch_.load(std::memory_order_acquire) == topologyEpoch;
+            if (!stillCurrent) {
+                return false;
+            }
+            outRealToken = ready;
+            return true;
+        }
+        auto record = LookupCpuMirrorViewRecord(ready);
         const bool stillCurrent = usesInvalidation
             ? vaInvalidationEpoch_.load(std::memory_order_acquire) == invalidationEpoch
             : vaTopologyEpoch_.load(std::memory_order_acquire) == topologyEpoch;
@@ -1262,9 +1279,11 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
     D3D12_CPU_DESCRIPTOR_HANDLE dstRawVis,
     D3D12_CPU_DESCRIPTOR_HANDLE dstRawStaging,
     ComPtr<ID3D12Resource>* outExtraShadowRes,
-    CbvSnapshotPtr* outCbvSnapshot) const noexcept
+    CbvSnapshotPtr* outCbvSnapshot,
+    uint64_t* outTitleVa) const noexcept
 {
     if (outCbvSnapshot) outCbvSnapshot->reset();
+    if (outTitleVa) *outTitleVa = 0ull;
     outRetainedRes.Reset();
     outRetainedCounter.Reset();
     outEncodedStride = 0u;
@@ -1361,6 +1380,11 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         if (outSrvDesc && srvDesc) {
             *outSrvDesc = *srvDesc;
         }
+        if (outTitleVa) {
+            *outTitleVa = ComputeResourceViewTitleVa(
+                rec->resource.Get(), false, rec->useDefaultDesc ? nullptr : &rec->srv, nullptr,
+                resourceRegistry_.load(std::memory_order_acquire));
+        }
         outRetainedRes = rec->resource;
         outEncodedStride = reinterpretedHalf ? halfInfo.encodedStride : rec->encodedStride;
         cpuMirrorStats_.srvMirrored.fetch_add(1ull, std::memory_order_relaxed);
@@ -1393,6 +1417,11 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         GpuWrittenResourceTracker::Instance().MarkUavWritten(rec->resource.Get(), uavDesc);
         if (outShadowEntry && rec->uavShadow.shadowResource) {
             *outShadowEntry = rec->uavShadow;
+        }
+        if (outTitleVa) {
+            *outTitleVa = ComputeResourceViewTitleVa(
+                rec->resource.Get(), true, nullptr, rec->useDefaultDesc ? nullptr : &rec->uav,
+                resourceRegistry_.load(std::memory_order_acquire));
         }
         outRetainedRes = rec->resource;
         outRetainedCounter = rec->counter;
@@ -1445,6 +1474,12 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             if (outSrvDesc && cachedDesc) {
                 *outSrvDesc = *cachedDesc;
             }
+            if (outTitleVa) {
+                *outTitleVa = ComputeResourceViewTitleVa(
+                    nativeRes, false,
+                    rec->resolvedLazySrvUseDefault ? nullptr : &rec->resolvedLazySrvDesc, nullptr,
+                    resourceRegistry_.load(std::memory_order_acquire));
+            }
             outRetainedRes = nativeRes;
             outEncodedStride =
                 reinterpretedHalf ? halfInfo.encodedStride : rec->resolvedLazySrvEncodedStride;
@@ -1459,6 +1494,11 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         if (srvDiag.descReadFailed || srvDiag.unsupportedOnDevice) {
             return false;
         }
+        const uint64_t lazyTitleVa = outTitleVa
+            ? ComputeResourceViewTitleVa(
+                  nativeRes, false, effDesc, nullptr,
+                  resourceRegistry_.load(std::memory_order_acquire))
+            : 0ull;
         UINT encodedStride = ViewStride(effDesc);
         HalfViewReinterpretInfo halfInfo{};
         bool reinterpretedHalf = false;
@@ -1517,6 +1557,9 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         if (outSrvDesc && effDesc) {
             *outSrvDesc = *effDesc;
         }
+        if (outTitleVa) {
+            *outTitleVa = lazyTitleVa;
+        }
         outRetainedRes = boundRes;
         outEncodedStride = encodedStride;
         cpuMirrorStats_.lazyMirrored.fetch_add(1ull, std::memory_order_relaxed);
@@ -1562,6 +1605,11 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         if (uavDiag.descReadFailed) {
             return false;
         }
+        const uint64_t lazyUavTitleVa = outTitleVa
+            ? ComputeResourceViewTitleVa(
+                  nativeRes, true, nullptr, effDesc,
+                  resourceRegistry_.load(std::memory_order_acquire))
+            : 0ull;
         const D3D12_RESOURCE_DESC resDesc = nativeRes->GetDesc();
         const bool needsShadow = NeedsUavShadow(resDesc, effDesc, uavDiag);
         if (!needsShadow) {
@@ -1602,6 +1650,9 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                     dstRawVis, outExtraShadowRes, outShadowEntry);
             }
             GpuWrittenResourceTracker::Instance().MarkUavWritten(boundRes, finalDesc);
+            if (outTitleVa) {
+                *outTitleVa = lazyUavTitleVa;
+            }
             outRetainedRes = boundRes;
             outRetainedCounter = counterNative;
             outEncodedStride = encodedStride;
@@ -1635,6 +1686,9 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             *outShadowEntry = BuildUavShadowEntry(
                 shadowResource, nativeRes, resDesc,
                 rec->useDefaultDesc ? effDesc : &rec->uav, shadowUavDesc);
+        }
+        if (outTitleVa) {
+            *outTitleVa = lazyUavTitleVa;
         }
         outRetainedRes = std::move(shadowResource);
         outRetainedCounter = effectiveCounter;
@@ -1950,9 +2004,6 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                 heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
                 heap.StoreLastSyncedTokenSig(slot, sig, forceCbvRestage);
                 heap.ClearDeferredTexPending(slot);
-                if (wasEvicted) {
-                    d3d12_internal::cmdlist3d::uma_internal::NoteColdBindlessSlotRestored();
-                }
                 // A direct table/mirror sync can publish the local pending write
                 // before the bindless dirty sweep reaches it. Retire that exact
                 // write here, never a copied token's source slot or a newer write.

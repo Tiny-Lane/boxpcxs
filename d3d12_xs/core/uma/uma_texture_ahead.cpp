@@ -36,18 +36,28 @@ namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal {
 
 namespace {
 
-inline bool IsDllShutdownInProgress() noexcept
-{
-    return pc_compat::pool_core::IsProcessShuttingDown();
-}
-
-using uma_upload_detail::ProbeStorageAlias;
-
-
-constexpr UINT64 kDefaultStagingChunkBytes = 16ull * 1024ull * 1024ull;
-constexpr size_t kMaxIdleStagingChunks = 6u;
+constexpr UINT64 kDefaultStagingChunkBytes = 4ull * 1024ull * 1024ull;
+constexpr UINT64 kMaxPooledStagingTotalBytes = 16ull * 1024ull * 1024ull;
+constexpr UINT64 kAutoIdleStagingFloorBytes = 4ull * 1024ull * 1024ull;
+constexpr size_t kMaxPooledStagingChunks = 4u;
 constexpr UINT64 kStagingAlignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
 constexpr UINT kMaxDedupSubresourcesPerTexture = 256u;
+
+pc_compat::pool_core::PooledBufferRecycler::Config MakeAheadStagingPoolConfig() noexcept
+{
+    pc_compat::pool_core::PooledBufferRecycler::Config cfg{};
+    cfg.heapType = D3D12_HEAP_TYPE_UPLOAD;
+    cfg.initialState = D3D12_RESOURCE_STATE_GENERIC_READ;
+    cfg.resourceFlags = D3D12_RESOURCE_FLAG_NONE;
+    cfg.persistentMap = true;
+    cfg.policy.maxEntries = kMaxPooledStagingChunks;
+    cfg.policy.maxTotalBytes = kMaxPooledStagingTotalBytes;
+    cfg.policy.maxEntryBytes = kDefaultStagingChunkBytes;
+    cfg.policy.bucketAlignBytes = 64ull * 1024ull;
+    cfg.policy.maxReuseMultiplier = 1u;
+    cfg.policy.budgetKind = pc_compat::pool_core::PoolBudgetKind::Staging;
+    return cfg;
+}
 
 // Unique GUID for lifetime-tracking sidecar on ID3D12Resource (prevents pointer-reuse ABA).
 constexpr GUID kUmaSubresourceDedupSidecarGuid = {
@@ -159,8 +169,6 @@ bool IsSameD3D12Device(ID3D12Device* a, ID3D12Device* b) noexcept
     return ua.Get() == ub.Get();
 }
 
-using pc_compat::uma_upload_detail::FullDigest128State;
-using pc_compat::uma_upload_detail::UpdateFullDigestFromUmaGuarded;
 using pc_compat::uma_upload_detail::ComputeStorageDigestGuarded;
 
 enum class SubresourceQueueKind : uint8_t {
@@ -494,19 +502,7 @@ public:
             return;
         }
         TextureEntry& entry = it->second;
-        if (fenceValue != 0ull && uploaderSerial != 0ull) {
-            if (queueKind == SubresourceQueueKind::AsyncDetile) {
-                if (entry.lastDetileSerial != uploaderSerial || fenceValue > entry.lastDetileFence) {
-                    entry.lastDetileSerial = uploaderSerial;
-                    entry.lastDetileFence = fenceValue;
-                }
-            } else if (queueKind == SubresourceQueueKind::AsyncCopy) {
-                if (entry.lastCopySerial != uploaderSerial || fenceValue > entry.lastCopyFence) {
-                    entry.lastCopySerial = uploaderSerial;
-                    entry.lastCopyFence = fenceValue;
-                }
-            }
-        }
+        UpdateLastQueueFenceLocked(entry, queueKind, uploaderSerial, fenceValue, /*monotonic=*/true);
 
         const bool canCommit =
             !ticket.concurrentConflict &&
@@ -528,17 +524,9 @@ public:
             }
             auto& rec = entry.subresources[c.subresource];
             if (canCommit && c.validToCommit && c.spanBytes > 0ull) {
-                rec.spanBytes = c.spanBytes;
-                rec.digestLo = c.digestLo;
-                rec.digestHi = c.digestHi;
-                rec.xmemMapGen = gen.xmemMapGen;
-                rec.dsEpoch = gen.dsEpoch;
-                rec.uploaderSerial = uploaderSerial;
-                rec.fenceValue = fenceValue;
-                rec.fenceIdentity = fenceIdentity;
-                rec.queueKind = queueKind;
-                rec.valid = true;
-                rec.completedVerified = false;
+                rec = SubresourceRecord{
+                    c.spanBytes, c.digestLo, c.digestHi, gen.xmemMapGen, gen.dsEpoch,
+                    uploaderSerial, fenceValue, fenceIdentity, queueKind, true, false};
             } else {
                 rec.valid = false;
                 rec.completedVerified = false;
@@ -561,21 +549,8 @@ public:
         if (it == shard.map.end() || it->second.resourceSerial != ticket.resourceSerial) {
             return;
         }
-        TextureEntry& entry = it->second;
-        if (fenceValue != 0ull && uploaderSerial != 0ull) {
-            if (queueKind == SubresourceQueueKind::AsyncDetile) {
-                entry.lastDetileSerial = uploaderSerial;
-                entry.lastDetileFence = fenceValue;
-            } else if (queueKind == SubresourceQueueKind::AsyncCopy) {
-                entry.lastCopySerial = uploaderSerial;
-                entry.lastCopyFence = fenceValue;
-            }
-        }
-        for (auto& rec : entry.subresources) {
-            rec.valid = false;
-            rec.completedVerified = false;
-        }
-        entry.uploadSeq += 1ull;
+        UpdateLastQueueFenceLocked(it->second, queueKind, uploaderSerial, fenceValue, /*monotonic=*/false);
+        InvalidateSubresourcesLocked(it->second);
     }
 
     void ReleaseUploadTicket(DedupUploadTicket& ticket) noexcept
@@ -606,11 +581,7 @@ public:
         std::lock_guard<std::mutex> lock(shard.mutex);
         const auto it = shard.map.find(tex);
         if (it != shard.map.end()) {
-            for (auto& rec : it->second.subresources) {
-                rec.valid = false;
-                rec.completedVerified = false;
-            }
-            it->second.uploadSeq += 1ull;
+            InvalidateSubresourcesLocked(it->second);
             invalidations_.fetch_add(1ull, std::memory_order_relaxed);
         }
     }
@@ -776,6 +747,42 @@ private:
         return true;
     }
 
+    static void UpdateLastQueueFenceLocked(
+        TextureEntry& entry,
+        SubresourceQueueKind queueKind,
+        UINT64 uploaderSerial,
+        UINT64 fenceValue,
+        bool monotonic) noexcept
+    {
+        if (fenceValue == 0ull || uploaderSerial == 0ull) {
+            return;
+        }
+        UINT64* dstSerial = nullptr;
+        UINT64* dstFence = nullptr;
+        if (queueKind == SubresourceQueueKind::AsyncDetile) {
+            dstSerial = &entry.lastDetileSerial;
+            dstFence = &entry.lastDetileFence;
+        } else if (queueKind == SubresourceQueueKind::AsyncCopy) {
+            dstSerial = &entry.lastCopySerial;
+            dstFence = &entry.lastCopyFence;
+        } else {
+            return;
+        }
+        if (!monotonic || *dstSerial != uploaderSerial || fenceValue > *dstFence) {
+            *dstSerial = uploaderSerial;
+            *dstFence = fenceValue;
+        }
+    }
+
+    static void InvalidateSubresourcesLocked(TextureEntry& entry) noexcept
+    {
+        for (auto& rec : entry.subresources) {
+            rec.valid = false;
+            rec.completedVerified = false;
+        }
+        entry.uploadSeq += 1ull;
+    }
+
     static bool IsRecordQueueVisibleLocked(
         SubresourceRecord& rec,
         const SubresourceQueueContext& queueCtx,
@@ -791,51 +798,38 @@ private:
         if (rec.completedVerified) {
             return true;
         }
-        if (rec.queueKind == SubresourceQueueKind::AsyncDetile) {
-            if (queueCtx.detileUploader != nullptr &&
-                queueCtx.detileSerial != 0ull &&
-                rec.uploaderSerial == queueCtx.detileSerial &&
-                (rec.fenceIdentity == nullptr || rec.fenceIdentity == detFence)) {
-                if (detCompleted >= rec.fenceValue) {
-                    rec.completedVerified = true;
-                    return true;
-                }
-                if (queueCtx.targetKind == SubresourceQueueKind::AsyncDetile) {
-                    return true;
-                }
-                if (queueCtx.targetKind == SubresourceQueueKind::AsyncCopy) {
-                    if (ioTicket.crossWaitDetileSerial != rec.uploaderSerial ||
-                        rec.fenceValue > ioTicket.crossWaitDetileFence) {
-                        ioTicket.crossWaitDetileSerial = rec.uploaderSerial;
-                        ioTicket.crossWaitDetileFence = rec.fenceValue;
-                    }
-                    return true;
-                }
-            }
+        const bool isDetile = (rec.queueKind == SubresourceQueueKind::AsyncDetile);
+        if (!isDetile && rec.queueKind != SubresourceQueueKind::AsyncCopy) {
             return false;
         }
-        if (rec.queueKind == SubresourceQueueKind::AsyncCopy) {
-            if (queueCtx.copyUploader != nullptr &&
-                queueCtx.copySerial != 0ull &&
-                rec.uploaderSerial == queueCtx.copySerial &&
-                (rec.fenceIdentity == nullptr || rec.fenceIdentity == copyFence)) {
-                if (copyCompleted >= rec.fenceValue) {
-                    rec.completedVerified = true;
-                    return true;
-                }
-                if (queueCtx.targetKind == SubresourceQueueKind::AsyncCopy) {
-                    return true;
-                }
-                if (queueCtx.targetKind == SubresourceQueueKind::AsyncDetile) {
-                    if (ioTicket.crossWaitCopySerial != rec.uploaderSerial ||
-                        rec.fenceValue > ioTicket.crossWaitCopyFence) {
-                        ioTicket.crossWaitCopySerial = rec.uploaderSerial;
-                        ioTicket.crossWaitCopyFence = rec.fenceValue;
-                    }
-                    return true;
-                }
-            }
+        const bool hasUploader = isDetile
+            ? (queueCtx.detileUploader != nullptr)
+            : (queueCtx.copyUploader != nullptr);
+        const UINT64 ctxSerial = isDetile ? queueCtx.detileSerial : queueCtx.copySerial;
+        ID3D12Fence* ctxFence = isDetile ? detFence : copyFence;
+        const UINT64 completed = isDetile ? detCompleted : copyCompleted;
+        if (!hasUploader || ctxSerial == 0ull || rec.uploaderSerial != ctxSerial ||
+            (rec.fenceIdentity != nullptr && rec.fenceIdentity != ctxFence)) {
             return false;
+        }
+        if (completed >= rec.fenceValue) {
+            rec.completedVerified = true;
+            return true;
+        }
+        if (queueCtx.targetKind == rec.queueKind) {
+            return true;
+        }
+        const SubresourceQueueKind otherKind = isDetile
+            ? SubresourceQueueKind::AsyncCopy
+            : SubresourceQueueKind::AsyncDetile;
+        if (queueCtx.targetKind == otherKind) {
+            UINT64& crossSerial = isDetile ? ioTicket.crossWaitDetileSerial : ioTicket.crossWaitCopySerial;
+            UINT64& crossFence = isDetile ? ioTicket.crossWaitDetileFence : ioTicket.crossWaitCopyFence;
+            if (crossSerial != rec.uploaderSerial || rec.fenceValue > crossFence) {
+                crossSerial = rec.uploaderSerial;
+                crossFence = rec.fenceValue;
+            }
+            return true;
         }
         return false;
     }
@@ -877,139 +871,6 @@ private:
     DedupUploadTicket* ticket_ = nullptr;
 };
 
-class LoadUnpacedController final {
-public:
-    static constexpr UINT32 kSteadyMultiplierPermille = 1000u;
-    static constexpr UINT32 kMaxUnpacedMultiplierPermille = 4000u;
-    static constexpr UINT64 kSteady3dDrawThreshold = 64ull;
-    static constexpr UINT32 kMinSteady3dFrames = 15u;
-    static constexpr UINT64 kWindowMs = 500ull;
-    static constexpr UINT64 kHighDStorageBytesPerWindow = 4ull * 1024ull * 1024ull;
-    static constexpr UINT64 kHighDStorageRangesPerWindow = 24ull;
-    static constexpr UINT64 kUnpacedHoldMs = 1500ull;
-    static constexpr UINT64 kRampDownMs = 2000ull;
-
-    static LoadUnpacedController& Instance() noexcept
-    {
-        static auto* s_ctrl = new LoadUnpacedController();
-        return *s_ctrl;
-    }
-
-    LoadUnpacedState Evaluate(const ActivePassSharedState* shared, bool isWarmupFrame) noexcept
-    {
-        LoadUnpacedState out{};
-        out.budgetMultiplierPermille = kSteadyMultiplierPermille;
-
-        const UINT64 nowMs = ::GetTickCount64();
-
-        // Sample DirectStorage (XCRDAPI) streaming burst activity on a sliding 500 ms window.
-        auto& xcrd = pc_compat::srv_backing::XcrdapiDirtyRangeTracker::Instance();
-        static_cast<void>(xcrd.DrainThrottled(false));
-        const auto dsStats = xcrd.SnapshotStats();
-
-        UINT64 recentDsBytes = recentDsBytes_.load(std::memory_order_relaxed);
-        UINT64 recentDsRanges = recentDsRanges_.load(std::memory_order_relaxed);
-        UINT64 prevSampleMs = windowStartMs_.load(std::memory_order_relaxed);
-        if (prevSampleMs == 0ull || nowMs >= prevSampleMs + kWindowMs) {
-            if (windowStartMs_.compare_exchange_strong(
-                    prevSampleMs,
-                    nowMs,
-                    std::memory_order_acq_rel,
-                    std::memory_order_relaxed)) {
-                const UINT64 prevBytes = windowBaseDsBytes_.exchange(
-                    dsStats.drainedBytes, std::memory_order_relaxed);
-                const UINT64 prevRanges = windowBaseDsRanges_.exchange(
-                    dsStats.drainedRanges, std::memory_order_relaxed);
-                recentDsBytes = (dsStats.drainedBytes >= prevBytes)
-                    ? (dsStats.drainedBytes - prevBytes)
-                    : 0ull;
-                recentDsRanges = (dsStats.drainedRanges >= prevRanges)
-                    ? (dsStats.drainedRanges - prevRanges)
-                    : 0ull;
-                recentDsBytes_.store(recentDsBytes, std::memory_order_relaxed);
-                recentDsRanges_.store(recentDsRanges, std::memory_order_relaxed);
-            }
-        }
-
-        UINT64 cur3dDraws = last3dDraws_.load(std::memory_order_relaxed);
-        bool scene3dActive = lastScene3dActive_.load(std::memory_order_relaxed);
-        bool earlyScene3d = false;
-        if (shared) {
-            scene3dActive = shared->IsScene3DActive();
-            cur3dDraws = shared->translated3dDrawsThisFrame.load(std::memory_order_relaxed);
-            const uint32_t presented3d = shared->scene3dFramesPresented.load(std::memory_order_relaxed);
-            earlyScene3d = (presented3d < kMinSteady3dFrames);
-            last3dDraws_.store(cur3dDraws, std::memory_order_relaxed);
-            lastScene3dActive_.store(scene3dActive, std::memory_order_relaxed);
-        }
-
-        const bool highDirectStorage =
-            (recentDsBytes >= kHighDStorageBytesPerWindow) ||
-            (recentDsRanges >= kHighDStorageRangesPerWindow);
-        const bool low3dOrLoading =
-            isWarmupFrame ||
-            earlyScene3d ||
-            !scene3dActive ||
-            (cur3dDraws < kSteady3dDrawThreshold);
-
-        const bool triggerNow = highDirectStorage || low3dOrLoading;
-        if (triggerNow) {
-            AtomicMaxU64Release(lastTriggerMs_, nowMs);
-        }
-        const UINT64 lastTrig = lastTriggerMs_.load(std::memory_order_acquire);
-
-        // Never lift upload pacing when local VRAM is already under pressure.
-        bool vramPressure = false;
-        if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
-            vramPressure = budget->IsL1UnderPressure();
-        }
-
-        out.recentDStorageBytes = recentDsBytes;
-        out.recentDStorageRanges = recentDsRanges;
-        out.recent3dDraws = cur3dDraws;
-        if (vramPressure || lastTrig == 0ull || nowMs < lastTrig) {
-            out.unpacedActive = false;
-            out.budgetMultiplierPermille = kSteadyMultiplierPermille;
-            return out;
-        }
-
-        const UINT64 elapsedSinceTrig = nowMs - lastTrig;
-        if (elapsedSinceTrig <= kUnpacedHoldMs) {
-            out.unpacedActive = true;
-            out.budgetMultiplierPermille = kMaxUnpacedMultiplierPermille;
-            return out;
-        }
-        if (elapsedSinceTrig < kUnpacedHoldMs + kRampDownMs) {
-            // Smooth linear ramp from 4.0x down to 1.0x as steady-state 3D settles.
-            const UINT64 rampElapsed = elapsedSinceTrig - kUnpacedHoldMs;
-            const UINT64 remain = kRampDownMs - rampElapsed;
-            const UINT64 extra =
-                (static_cast<UINT64>(kMaxUnpacedMultiplierPermille - kSteadyMultiplierPermille) * remain) /
-                kRampDownMs;
-            out.unpacedActive = false;
-            out.budgetMultiplierPermille =
-                kSteadyMultiplierPermille + static_cast<UINT32>(extra);
-            return out;
-        }
-
-        out.unpacedActive = false;
-        out.budgetMultiplierPermille = kSteadyMultiplierPermille;
-        return out;
-    }
-
-private:
-    LoadUnpacedController() noexcept = default;
-
-    std::atomic<UINT64> windowStartMs_{0ull};
-    std::atomic<UINT64> windowBaseDsBytes_{0ull};
-    std::atomic<UINT64> windowBaseDsRanges_{0ull};
-    std::atomic<UINT64> recentDsBytes_{0ull};
-    std::atomic<UINT64> recentDsRanges_{0ull};
-    std::atomic<UINT64> last3dDraws_{0ull};
-    std::atomic<bool> lastScene3dActive_{false};
-    std::atomic<UINT64> lastTriggerMs_{0ull};
-};
-
 } // namespace
 
 SubresourceDedupStats SnapshotSubresourceDedupStats() noexcept
@@ -1022,30 +883,29 @@ void InvalidateSubresourceDedupTexture(ID3D12Resource* tex) noexcept
     UmaSubresourceDedupCache::Instance().Invalidate(tex);
 }
 
-LoadUnpacedState QueryLoadUnpacedState(
-    const ActivePassSharedState* shared,
-    bool isWarmupFrame) noexcept
-{
-    return LoadUnpacedController::Instance().Evaluate(shared, isWarmupFrame);
-}
-
 // ---------------------------------------------------------------------------
 // UmaTextureAheadUploader implementation
 // ---------------------------------------------------------------------------
 
 UmaTextureAheadUploader::MappedUploadChunk::~MappedUploadChunk() noexcept
 {
-    if (resource && data) {
-        resource->Unmap(0u, nullptr);
-        data = nullptr;
-    }
-    resource.Reset();
-    if (trackedInBudget) {
-        if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
-            budget->RecordStagingFree(capacityBytes);
+    if (!pooled) {
+        pc_compat::pool_core::SafeUnmapIfSoleOwner(resource.Get(), data);
+        if (trackedInBudget) {
+            if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
+                budget->RecordStagingFree(capacityBytes);
+            }
+            trackedInBudget = false;
         }
-        trackedInBudget = false;
     }
+    data = nullptr;
+    pc_compat::pool_core::SafeReleaseComOnTeardown(resource);
+    pc_compat::pool_core::SafeReleaseComOnTeardown(lease);
+}
+
+UmaTextureAheadUploader::UmaTextureAheadUploader() noexcept
+    : stagingPool_(MakeAheadStagingPoolConfig())
+{
 }
 
 std::shared_ptr<UmaTextureAheadUploader> UmaTextureAheadUploader::Create(
@@ -1139,140 +999,83 @@ HRESULT UmaTextureAheadUploader::AcquireStagingSlice(
         return E_UNEXPECTED;
     }
 
-    std::lock_guard<std::mutex> lock(stagingMutex_);
-    if (activeStagingChunk_) {
-        const UINT64 alignedOff = AlignUpU64(activeStagingOffset_, kStagingAlignment);
-        if (alignedOff <= activeStagingChunk_->capacityBytes &&
-            alignedBytes <= activeStagingChunk_->capacityBytes - alignedOff) {
-            outChunk = activeStagingChunk_;
-            outData = activeStagingChunk_->data + alignedOff;
-            outOffset = alignedOff;
-            activeStagingOffset_ = alignedOff + alignedBytes;
-            return S_OK;
-        }
-        if (activeStagingChunk_.use_count() == 1 &&
-            activeStagingChunk_->capacityBytes >= alignedBytes) {
-            outChunk = activeStagingChunk_;
-            outData = activeStagingChunk_->data;
-            outOffset = 0ull;
-            activeStagingOffset_ = alignedBytes;
-            return S_OK;
-        }
-        if (activeStagingChunk_->capacityBytes <= kDefaultStagingChunkBytes * 2ull) {
-            if (idleStagingChunks_.size() >= kMaxIdleStagingChunks) {
-                for (auto it = idleStagingChunks_.begin(); it != idleStagingChunks_.end(); ++it) {
-                    if (it->use_count() == 1) {
-                        idleStagingChunks_.erase(it);
-                        break;
-                    }
-                }
+    std::shared_ptr<MappedUploadChunk> retiredActive;
+    {
+        std::lock_guard<std::mutex> lock(stagingMutex_);
+        if (activeStagingChunk_) {
+            const UINT64 alignedOff = AlignUpU64(activeStagingOffset_, kStagingAlignment);
+            if (alignedOff <= activeStagingChunk_->capacityBytes &&
+                alignedBytes <= activeStagingChunk_->capacityBytes - alignedOff) {
+                outChunk = activeStagingChunk_;
+                outData = activeStagingChunk_->data + alignedOff;
+                outOffset = alignedOff;
+                activeStagingOffset_ = alignedOff + alignedBytes;
+                return S_OK;
             }
-            if (idleStagingChunks_.size() < kMaxIdleStagingChunks) {
-                try {
-                    idleStagingChunks_.push_back(std::move(activeStagingChunk_));
-                } catch (...) {
-                    activeStagingChunk_.reset();
-                }
-            } else {
-                activeStagingChunk_.reset();
+            if (activeStagingChunk_.use_count() == 1 &&
+                activeStagingChunk_->capacityBytes >= alignedBytes) {
+                outChunk = activeStagingChunk_;
+                outData = activeStagingChunk_->data;
+                outOffset = 0ull;
+                activeStagingOffset_ = alignedBytes;
+                return S_OK;
             }
-        } else {
-            activeStagingChunk_.reset();
-        }
-        activeStagingOffset_ = 0ull;
-    }
-
-    // Recycle an idle staging chunk whose GPU copies have completed (use_count == 1).
-    size_t bestIdx = idleStagingChunks_.size();
-    UINT64 bestCap = (std::numeric_limits<UINT64>::max)();
-    for (size_t i = 0u; i < idleStagingChunks_.size(); ++i) {
-        const auto& c = idleStagingChunks_[i];
-        if (c && c.use_count() == 1 &&
-            c->capacityBytes >= alignedBytes &&
-            c->capacityBytes < bestCap) {
-            bestCap = c->capacityBytes;
-            bestIdx = i;
+            retiredActive = std::move(activeStagingChunk_);
+            activeStagingOffset_ = 0ull;
         }
     }
-    if (bestIdx < idleStagingChunks_.size()) {
-        auto recycled = std::move(idleStagingChunks_[bestIdx]);
-        idleStagingChunks_.erase(idleStagingChunks_.begin() + static_cast<ptrdiff_t>(bestIdx));
-        outChunk = recycled;
-        outData = recycled->data;
-        outOffset = 0ull;
-        if (recycled->capacityBytes <= kDefaultStagingChunkBytes * 2ull) {
-            activeStagingChunk_ = std::move(recycled);
-            activeStagingOffset_ = alignedBytes;
-        }
-        return S_OK;
-    }
+    // Release active handle before acquiring so PooledBufferRecycler can reuse it if idle.
+    retiredActive.reset();
 
     const UINT64 allocCap = (alignedBytes <= kDefaultStagingChunkBytes)
         ? kDefaultStagingChunkBytes
         : alignedBytes;
-    // Optional copy-ahead must leave room for foreground allocations. Existing
-    // committed slices were already tried above and remain usable under pressure.
-    MEMORYSTATUSEX memory{};
-    memory.dwLength = sizeof(memory);
-    if (GlobalMemoryStatusEx(&memory) &&
-        (memory.ullAvailPageFile < kHostCommitGrowthReserveBytes ||
-         allocCap > memory.ullAvailPageFile - kHostCommitGrowthReserveBytes)) {
-        return E_OUTOFMEMORY;
+    if (allocCap > kDefaultStagingChunkBytes) {
+        MEMORYSTATUSEX memory{};
+        memory.dwLength = sizeof(memory);
+        if (GlobalMemoryStatusEx(&memory) &&
+            (memory.ullAvailPageFile < kHostCommitGrowthReserveBytes ||
+             allocCap > memory.ullAvailPageFile - kHostCommitGrowthReserveBytes)) {
+            return E_OUTOFMEMORY;
+        }
     }
-    D3D12_HEAP_PROPERTIES heapProps{};
-    heapProps.Type = D3D12_HEAP_TYPE_UPLOAD;
-    D3D12_RESOURCE_DESC bufDesc{};
-    bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    bufDesc.Alignment = 0ull;
-    bufDesc.Width = allocCap;
-    bufDesc.Height = 1u;
-    bufDesc.DepthOrArraySize = 1u;
-    bufDesc.MipLevels = 1u;
-    bufDesc.Format = DXGI_FORMAT_UNKNOWN;
-    bufDesc.SampleDesc.Count = 1u;
-    bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    bufDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
-    ComPtr<ID3D12Resource> res;
-    HRESULT hr = device_->CreateCommittedResource(
-        &heapProps,
-        D3D12_HEAP_FLAG_NONE,
-        &bufDesc,
-        D3D12_RESOURCE_STATE_GENERIC_READ,
-        nullptr,
-        IID_PPV_ARGS(res.GetAddressOf()));
-    if (FAILED(hr) || !res) {
+    pc_compat::pool_core::PooledBufferRecycler::AcquiredBuffer acquired{};
+    const HRESULT hr = stagingPool_.Acquire(device_.Get(), allocCap, acquired);
+    if (FAILED(hr) || !acquired.resource || !acquired.mapped) {
         return FAILED(hr) ? hr : E_OUTOFMEMORY;
-    }
-
-    const D3D12_RANGE readRange{0u, 0u};
-    void* mapped = nullptr;
-    hr = res->Map(0u, &readRange, &mapped);
-    if (FAILED(hr) || !mapped) {
-        return FAILED(hr) ? hr : E_FAIL;
     }
 
     std::shared_ptr<MappedUploadChunk> chunk;
     try {
         chunk = std::make_shared<MappedUploadChunk>();
     } catch (...) {
-        res->Unmap(0u, nullptr);
+        if (!acquired.pooled) {
+            pc_compat::pool_core::SafeUnmapIfSoleOwner(acquired.resource.Get(), acquired.mapped);
+        }
         return E_OUTOFMEMORY;
     }
-    chunk->resource = std::move(res);
-    chunk->data = static_cast<std::byte*>(mapped);
-    chunk->capacityBytes = allocCap;
-    if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
-        budget->RecordStagingAlloc(allocCap);
-        chunk->trackedInBudget = true;
+    chunk->resource = std::move(acquired.resource);
+    chunk->lease = std::move(acquired.lease);
+    chunk->data = acquired.mapped;
+    chunk->capacityBytes = acquired.capacityBytes;
+    chunk->pooled = acquired.pooled;
+    if (!chunk->pooled) {
+        if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
+            budget->RecordStagingAlloc(chunk->capacityBytes);
+            chunk->trackedInBudget = true;
+        }
     }
 
     outChunk = chunk;
     outData = chunk->data;
     outOffset = 0ull;
-    if (allocCap <= kDefaultStagingChunkBytes * 2ull) {
-        activeStagingChunk_ = std::move(chunk);
-        activeStagingOffset_ = alignedBytes;
+    if (chunk->capacityBytes <= kDefaultStagingChunkBytes) {
+        std::lock_guard<std::mutex> lock(stagingMutex_);
+        if (!activeStagingChunk_) {
+            activeStagingChunk_ = std::move(chunk);
+            activeStagingOffset_ = alignedBytes;
+        }
     }
     return S_OK;
 }
@@ -1604,6 +1407,7 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
 size_t UmaTextureAheadUploader::PollCompleted() noexcept
 {
     std::vector<CompletedItem> readyCallbacks;
+    bool anyActive = false;
     {
         std::lock_guard<std::mutex> lock(ringMutex_);
         if (!fence_) {
@@ -1612,57 +1416,39 @@ size_t UmaTextureAheadUploader::PollCompleted() noexcept
         const UINT64 rawCompleted = fence_->GetCompletedValue();
         const bool deviceRemoved = (rawCompleted == UINT64_MAX);
         CollectCompletedLocked(deviceRemoved ? 0ull : rawCompleted, deviceRemoved, readyCallbacks);
+        for (const auto& s : ring_) {
+            if (s.inFlight || s.recording) {
+                anyActive = true;
+                break;
+            }
+        }
     }
     const size_t count = readyCallbacks.size();
     DispatchCallbacks(readyCallbacks);
+    if (count > 0u && !anyActive) {
+        static_cast<void>(TrimIdleStaging(kAutoIdleStagingFloorBytes));
+    }
     return count;
 }
 
 UINT64 UmaTextureAheadUploader::TrimIdleStaging(UINT64 keepFloorBytes) noexcept
 {
-    std::vector<std::shared_ptr<MappedUploadChunk>> toDrop;
-    UINT64 freedBytes = 0ull;
+    const UINT64 effectiveFloor = (std::min)(keepFloorBytes, kAutoIdleStagingFloorBytes);
+    std::shared_ptr<MappedUploadChunk> droppedActive;
+    UINT64 unpooledFreedBytes = 0ull;
     {
         std::lock_guard<std::mutex> lock(stagingMutex_);
-        UINT64 keptBytes = 0ull;
-        // Preserve one hot reusable active chunk up to keepFloorBytes under mild
-        // pressure so AcquireStagingSlice never starves while growth is gated.
-        if (activeStagingChunk_ && activeStagingChunk_.use_count() == 1) {
-            if (keepFloorBytes > 0ull && activeStagingChunk_->capacityBytes <= keepFloorBytes) {
-                keptBytes += activeStagingChunk_->capacityBytes;
-            } else {
-                freedBytes += activeStagingChunk_->capacityBytes;
-                try {
-                    toDrop.push_back(std::move(activeStagingChunk_));
-                } catch (...) {
-                    activeStagingChunk_.reset();
-                }
-                activeStagingOffset_ = 0ull;
+        if (activeStagingChunk_ && activeStagingChunk_.use_count() == 1 &&
+            (effectiveFloor == 0ull || activeStagingChunk_->capacityBytes > effectiveFloor)) {
+            if (!activeStagingChunk_->pooled) {
+                unpooledFreedBytes = activeStagingChunk_->capacityBytes;
             }
-        }
-        for (auto it = idleStagingChunks_.begin(); it != idleStagingChunks_.end(); ) {
-            if (!(*it) || it->use_count() == 1) {
-                if (*it && keptBytes < keepFloorBytes &&
-                    (*it)->capacityBytes <= (keepFloorBytes - keptBytes)) {
-                    keptBytes += (*it)->capacityBytes;
-                    ++it;
-                    continue;
-                }
-                if (*it) {
-                    freedBytes += (*it)->capacityBytes;
-                    try {
-                        toDrop.push_back(std::move(*it));
-                    } catch (...) {
-                    }
-                }
-                it = idleStagingChunks_.erase(it);
-            } else {
-                ++it;
-            }
+            droppedActive = std::move(activeStagingChunk_);
+            activeStagingOffset_ = 0ull;
         }
     }
-    toDrop.clear();
-    return freedBytes;
+    droppedActive.reset();
+    return unpooledFreedBytes + stagingPool_.TrimToBytes(effectiveFloor);
 }
 
 void UmaTextureAheadUploader::Shutdown() noexcept
@@ -1670,7 +1456,7 @@ void UmaTextureAheadUploader::Shutdown() noexcept
     ready_.store(false, std::memory_order_release);
     uploaderSerial_.store(0ull, std::memory_order_release);
 
-    const bool dllShuttingDown = IsDllShutdownInProgress();
+    const bool dllShuttingDown = pc_compat::pool_core::IsProcessShuttingDown();
 
     std::vector<CompletedItem> remaining;
     {
@@ -1721,6 +1507,7 @@ void UmaTextureAheadUploader::Shutdown() noexcept
     }
     DispatchCallbacks(remaining);
     static_cast<void>(TrimIdleStaging());
+    stagingPool_.Clear();
 }
 
 void UmaTextureAheadUploader::CollectCompletedLocked(
@@ -1841,7 +1628,7 @@ public:
             slots_.erase(it);
             activeCount_.store(static_cast<uint32_t>(slots_.size()), std::memory_order_release);
         }
-        if (removed && !IsDllShutdownInProgress()) {
+        if (removed && !pc_compat::pool_core::IsProcessShuttingDown()) {
             std::shared_ptr<pc_compat::Rdna2AsyncTextureUploader> det;
             std::shared_ptr<UmaTextureAheadUploader> copy;
             {
@@ -1962,54 +1749,41 @@ bool EnsureCrossQueueOrderingBeforeSubmit(
     UmaTextureAheadUploader* copyUploader,
     UINT64 copySerial) noexcept
 {
-    if (!ticket.active) {
+    if (!ticket.active || !detiler || !copyUploader) {
         return true;
     }
-    if (targetKind == SubresourceQueueKind::AsyncDetile) {
-        if (ticket.crossWaitCopySerial != 0ull &&
-            ticket.crossWaitCopySerial == copySerial &&
-            ticket.crossWaitCopyFence != 0ull &&
-            copyUploader != nullptr &&
-            detiler != nullptr) {
-            ID3D12Fence* copyFence = copyUploader->GetCopyFence();
-            const UINT64 copyCompleted = copyFence
-                ? copyFence->GetCompletedValue()
-                : copyUploader->GetCompletedFenceValue();
-            if (copyFence && copyCompleted == UINT64_MAX) {
+    const auto waitProducer = [&](
+        UINT64 needSerial, UINT64 curSerial, UINT64 needFence,
+        ID3D12Fence* prodFence, UINT64 fallbackCompleted,
+        ID3D12CommandQueue* consumerQueue, auto&& queueWaitFn) noexcept -> bool {
+        if (needSerial == 0ull || needSerial != curSerial || needFence == 0ull) {
+            return true;
+        }
+        const UINT64 completed = prodFence ? prodFence->GetCompletedValue() : fallbackCompleted;
+        if (prodFence && completed == UINT64_MAX) {
+            return false;
+        }
+        if (completed < needFence) {
+            if (!consumerQueue || FAILED(queueWaitFn(consumerQueue, needFence))) {
                 return false;
             }
-            if (copyCompleted < ticket.crossWaitCopyFence) {
-                ID3D12CommandQueue* detQueue = detiler->GetCommandQueue();
-                if (!detQueue || FAILED(copyUploader->QueueGpuWait(detQueue, ticket.crossWaitCopyFence))) {
-                    return false;
-                }
-                UmaSubresourceDedupCache::Instance().NoteCrossQueueWait();
-            }
+            UmaSubresourceDedupCache::Instance().NoteCrossQueueWait();
         }
         return true;
+    };
+    if (targetKind == SubresourceQueueKind::AsyncDetile) {
+        return waitProducer(
+            ticket.crossWaitCopySerial, copySerial, ticket.crossWaitCopyFence,
+            copyUploader->GetCopyFence(), copyUploader->GetCompletedFenceValue(),
+            detiler->GetCommandQueue(),
+            [&](ID3D12CommandQueue* q, UINT64 v) noexcept { return copyUploader->QueueGpuWait(q, v); });
     }
     if (targetKind == SubresourceQueueKind::AsyncCopy) {
-        if (ticket.crossWaitDetileSerial != 0ull &&
-            ticket.crossWaitDetileSerial == detilerSerial &&
-            ticket.crossWaitDetileFence != 0ull &&
-            detiler != nullptr &&
-            copyUploader != nullptr) {
-            ID3D12Fence* detFence = detiler->GetFence();
-            const UINT64 detCompleted = detFence
-                ? detFence->GetCompletedValue()
-                : detiler->GetCompletedFenceValue();
-            if (detFence && detCompleted == UINT64_MAX) {
-                return false;
-            }
-            if (detCompleted < ticket.crossWaitDetileFence) {
-                ID3D12CommandQueue* copyQueue = copyUploader->GetCopyQueue();
-                if (!copyQueue || FAILED(detiler->QueueGpuWait(copyQueue, ticket.crossWaitDetileFence))) {
-                    return false;
-                }
-                UmaSubresourceDedupCache::Instance().NoteCrossQueueWait();
-            }
-        }
-        return true;
+        return waitProducer(
+            ticket.crossWaitDetileSerial, detilerSerial, ticket.crossWaitDetileFence,
+            detiler->GetFence(), detiler->GetCompletedFenceValue(),
+            copyUploader->GetCopyQueue(),
+            [&](ID3D12CommandQueue* q, UINT64 v) noexcept { return detiler->QueueGpuWait(q, v); });
     }
     return true;
 }
@@ -2222,70 +1996,80 @@ HRESULT ValidateAndScanTranslatedSubresources(
     return S_OK;
 }
 
+template <typename T, typename CreateFn, typename SerialFn>
+std::shared_ptr<T> GetOrCreateSlotBackend(
+    std::mutex& initMutex,
+    std::shared_ptr<T>& slotPtr,
+    std::atomic<T*>& fastPtr,
+    std::atomic<bool>& attempted,
+    std::atomic<UINT64>& serialOut,
+    ID3D12Device* device,
+    CreateFn&& createFn,
+    SerialFn&& serialFn) noexcept
+{
+    if (!device || (!fastPtr.load(std::memory_order_acquire) &&
+                    attempted.load(std::memory_order_acquire))) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(initMutex);
+    if (slotPtr) {
+        return slotPtr;
+    }
+    if (attempted.load(std::memory_order_relaxed)) {
+        return nullptr;
+    }
+    auto created = createFn(device);
+    if (created && created->IsReady()) {
+        slotPtr = std::move(created);
+        fastPtr.store(slotPtr.get(), std::memory_order_release);
+        serialOut.store(serialFn(*slotPtr), std::memory_order_release);
+    }
+    attempted.store(true, std::memory_order_release);
+    return slotPtr;
+}
+
 std::shared_ptr<pc_compat::Rdna2AsyncTextureUploader> GetOrCreateTranslatedAsyncDetiler(
     TranslatedUploaderSlot& slot,
     ID3D12Device* device) noexcept
 {
-    if (!device) {
-        return nullptr;
-    }
-    if (!slot.asyncDetilerFast.load(std::memory_order_acquire) &&
-        slot.asyncDetilerAttempted.load(std::memory_order_acquire)) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(slot.initMutex);
-    if (slot.asyncDetiler) {
-        return slot.asyncDetiler;
-    }
-    if (slot.asyncDetilerAttempted.load(std::memory_order_relaxed)) {
-        return nullptr;
-    }
-    pc_compat::Rdna2AsyncTextureUploader::Options opts{};
-    opts.preferredQueueType = D3D12_COMMAND_LIST_TYPE_COMPUTE;
-    opts.allowDirectFallback = true;
-    opts.ringSize = pc_compat::Rdna2AsyncTextureUploader::kMaxRingSize;
-    opts.queuePriority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
-    opts.coalesceWindowUs = 0u;
-    auto created = pc_compat::Rdna2AsyncTextureUploader::Create(device, opts);
-    if (created && created->IsReady()) {
-        slot.asyncDetiler = std::move(created);
-        slot.asyncDetilerFast.store(slot.asyncDetiler.get(), std::memory_order_release);
-        slot.asyncDetilerSerial.store(
-            g_nextAsyncQueueSerial.fetch_add(1ull, std::memory_order_relaxed),
-            std::memory_order_release);
-    }
-    slot.asyncDetilerAttempted.store(true, std::memory_order_release);
-    return slot.asyncDetiler;
+    return GetOrCreateSlotBackend(
+        slot.initMutex, slot.asyncDetiler, slot.asyncDetilerFast,
+        slot.asyncDetilerAttempted, slot.asyncDetilerSerial, device,
+        [](ID3D12Device* dev) noexcept {
+            pc_compat::Rdna2AsyncTextureUploader::Options opts{};
+            opts.preferredQueueType = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            opts.allowDirectFallback = true;
+            opts.ringSize = pc_compat::Rdna2AsyncTextureUploader::kMaxRingSize;
+            opts.queuePriority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+            opts.coalesceWindowUs = 0u;
+            return pc_compat::Rdna2AsyncTextureUploader::Create(dev, opts);
+        },
+        [](const pc_compat::Rdna2AsyncTextureUploader&) noexcept {
+            return g_nextAsyncQueueSerial.fetch_add(1ull, std::memory_order_relaxed);
+        });
 }
 
 std::shared_ptr<UmaTextureAheadUploader> GetOrCreateTranslatedAheadCopy(
     TranslatedUploaderSlot& slot,
     ID3D12Device* device) noexcept
 {
-    if (!device) {
-        return nullptr;
+    return GetOrCreateSlotBackend(
+        slot.initMutex, slot.aheadCopy, slot.aheadCopyFast,
+        slot.aheadCopyAttempted, slot.aheadCopySerial, device,
+        [](ID3D12Device* dev) noexcept { return UmaTextureAheadUploader::Create(dev); },
+        [](const UmaTextureAheadUploader& up) noexcept { return up.GetUploaderSerial(); });
+}
+
+bool AllBatchJobsSucceeded(
+    HRESULT submitHr,
+    UINT64 fenceVal,
+    const std::vector<HRESULT>& jobHrs,
+    size_t expectedJobs) noexcept
+{
+    if (FAILED(submitHr) || fenceVal == 0ull || jobHrs.size() != expectedJobs) {
+        return false;
     }
-    if (!slot.aheadCopyFast.load(std::memory_order_acquire) &&
-        slot.aheadCopyAttempted.load(std::memory_order_acquire)) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(slot.initMutex);
-    if (slot.aheadCopy) {
-        return slot.aheadCopy;
-    }
-    if (slot.aheadCopyAttempted.load(std::memory_order_relaxed)) {
-        return nullptr;
-    }
-    auto created = UmaTextureAheadUploader::Create(device);
-    if (created && created->IsReady()) {
-        slot.aheadCopy = std::move(created);
-        slot.aheadCopyFast.store(slot.aheadCopy.get(), std::memory_order_release);
-        slot.aheadCopySerial.store(
-            slot.aheadCopy->GetUploaderSerial(),
-            std::memory_order_release);
-    }
-    slot.aheadCopyAttempted.store(true, std::memory_order_release);
-    return slot.aheadCopy;
+    return std::all_of(jobHrs.begin(), jobHrs.end(), [](HRESULT hr) noexcept { return hr == S_OK; });
 }
 
 bool IsTranslatedTextureAsyncUploadSafe(
@@ -2576,8 +2360,8 @@ HRESULT TranslatedTrySubmitAsyncTexture(
                     if (builtJobs) {
                         UINT64 fenceVal = 0ull;
                         std::vector<HRESULT> jobHrs;
-                        const LoadUnpacedState loadState = QueryLoadUnpacedState(nullptr, false);
-                        asyncDetiler->SetUnpacedLoadingMode(loadState.unpacedActive);
+                        const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance();
+                        asyncDetiler->SetUnpacedLoadingMode(!(budget && budget->IsL1UnderPressure()));
                         const HRESULT submitHr = asyncDetiler->SubmitBatch(
                             std::span<const pc_compat::Rdna2AsyncTextureUploader::TextureUploadJob>(
                                 jobs.data(), jobs.size()),
@@ -2589,17 +2373,7 @@ HRESULT TranslatedTrySubmitAsyncTexture(
                             },
                             &fenceVal,
                             &jobHrs);
-                        bool allJobsOk =
-                            SUCCEEDED(submitHr) && fenceVal != 0ull && jobHrs.size() == jobs.size();
-                        if (allJobsOk) {
-                            for (HRESULT hr : jobHrs) {
-                                if (hr != S_OK) {
-                                    allJobsOk = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if (allJobsOk) {
+                        if (AllBatchJobsSucceeded(submitHr, fenceVal, jobHrs, jobs.size())) {
                             GlobalUmaMaterialTelemetry().asyncDetileSubmitted.fetch_add(
                                 1ull, std::memory_order_relaxed);
                             GlobalUmaDetileTelemetry().gpuHits.fetch_add(1ull, std::memory_order_relaxed);
@@ -2717,16 +2491,7 @@ HRESULT TranslatedTrySubmitAsyncTexture(
         },
         &fenceVal,
         &jobHrs);
-    bool allJobsOk = SUCCEEDED(submitHr) && fenceVal != 0ull && jobHrs.size() == jobs.size();
-    if (allJobsOk) {
-        for (HRESULT hr : jobHrs) {
-            if (hr != S_OK) {
-                allJobsOk = false;
-                break;
-            }
-        }
-    }
-    if (allJobsOk) {
+    if (AllBatchJobsSucceeded(submitHr, fenceVal, jobHrs, jobs.size())) {
         GlobalUmaMaterialTelemetry().asyncCopySubmitted.fetch_add(1ull, std::memory_order_relaxed);
         if (batch.dirtyBytes < minGpuBytes) {
             GlobalUmaDetileTelemetry().cpuFallbackSmall.fetch_add(1ull, std::memory_order_relaxed);
@@ -2756,21 +2521,20 @@ HRESULT TranslatedTrySubmitAsyncTexture(
     return DXGI_ERROR_UNSUPPORTED;
 }
 
-void TranslatedWaitPendingOnQueue(ID3D12CommandQueue* consumerQueue) noexcept
+template <typename Fn>
+void ForEachActiveUploaderSlot(Fn&& fn) noexcept
 {
-    if (!consumerQueue || IsDllShutdownInProgress()) {
+    if (pc_compat::pool_core::IsProcessShuttingDown()) {
         return;
     }
     std::array<std::shared_ptr<TranslatedUploaderSlot>, 4u> inlineSlots{};
     size_t inlineCount = 0u;
     std::vector<std::shared_ptr<TranslatedUploaderSlot>> overflowSlots;
     TranslatedAsyncUploadManager::Instance().SnapshotSlots(inlineSlots, inlineCount, overflowSlots);
-    const auto syncSlot = [&](const std::shared_ptr<TranslatedUploaderSlot>& slot) noexcept {
-        if (!slot) {
-            return;
-        }
-        if (!slot->asyncDetilerFast.load(std::memory_order_acquire) &&
-            !slot->aheadCopyFast.load(std::memory_order_acquire)) {
+    const auto visit = [&](const std::shared_ptr<TranslatedUploaderSlot>& slot) noexcept {
+        if (!slot ||
+            (!slot->asyncDetilerFast.load(std::memory_order_acquire) &&
+             !slot->aheadCopyFast.load(std::memory_order_acquire))) {
             return;
         }
         std::shared_ptr<pc_compat::Rdna2AsyncTextureUploader> det;
@@ -2780,21 +2544,32 @@ void TranslatedWaitPendingOnQueue(ID3D12CommandQueue* consumerQueue) noexcept
             det = slot->asyncDetiler;
             copy = slot->aheadCopy;
         }
-        if (det) {
-            static_cast<void>(det->QueueGpuWait(consumerQueue));
-            static_cast<void>(det->PollCompleted());
-        }
-        if (copy) {
-            static_cast<void>(copy->QueueGpuWait(consumerQueue));
-            static_cast<void>(copy->PollCompleted());
-        }
+        fn(det.get(), copy.get());
     };
     for (size_t i = 0u; i < inlineCount; ++i) {
-        syncSlot(inlineSlots[i]);
+        visit(inlineSlots[i]);
     }
     for (const auto& s : overflowSlots) {
-        syncSlot(s);
+        visit(s);
     }
+}
+
+void TranslatedWaitPendingOnQueue(ID3D12CommandQueue* consumerQueue) noexcept
+{
+    if (!consumerQueue) {
+        return;
+    }
+    ForEachActiveUploaderSlot(
+        [consumerQueue](pc_compat::Rdna2AsyncTextureUploader* det, UmaTextureAheadUploader* copy) noexcept {
+            if (det) {
+                static_cast<void>(det->QueueGpuWait(consumerQueue));
+                static_cast<void>(det->PollCompleted());
+            }
+            if (copy) {
+                static_cast<void>(copy->QueueGpuWait(consumerQueue));
+                static_cast<void>(copy->PollCompleted());
+            }
+        });
 }
 
 void TranslatedPollCompleted(const pc_compat::ScarlettUmaUploader* owner) noexcept
@@ -2832,72 +2607,20 @@ void EnsureTranslatedAsyncUploadBridgeRegistered() noexcept
 
 void PollTranslatedAsyncUploads() noexcept
 {
-    if (IsDllShutdownInProgress()) {
-        return;
-    }
-    std::array<std::shared_ptr<TranslatedUploaderSlot>, 4u> inlineSlots{};
-    size_t inlineCount = 0u;
-    std::vector<std::shared_ptr<TranslatedUploaderSlot>> overflowSlots;
-    TranslatedAsyncUploadManager::Instance().SnapshotSlots(inlineSlots, inlineCount, overflowSlots);
-    const auto pollSlot = [](const std::shared_ptr<TranslatedUploaderSlot>& slot) noexcept {
-        if (!slot) {
-            return;
-        }
-        if (!slot->asyncDetilerFast.load(std::memory_order_acquire) &&
-            !slot->aheadCopyFast.load(std::memory_order_acquire)) {
-            return;
-        }
-        std::shared_ptr<pc_compat::Rdna2AsyncTextureUploader> det;
-        std::shared_ptr<UmaTextureAheadUploader> copy;
-        {
-            std::lock_guard<std::mutex> ilock(slot->initMutex);
-            det = slot->asyncDetiler;
-            copy = slot->aheadCopy;
-        }
-        if (det) {
-            static_cast<void>(det->PollCompleted());
-        }
-        if (copy) {
-            static_cast<void>(copy->PollCompleted());
-        }
-    };
-    for (size_t i = 0u; i < inlineCount; ++i) {
-        pollSlot(inlineSlots[i]);
-    }
-    for (const auto& s : overflowSlots) {
-        pollSlot(s);
-    }
+    ForEachActiveUploaderSlot(
+        [](pc_compat::Rdna2AsyncTextureUploader* det, UmaTextureAheadUploader* copy) noexcept {
+            if (det) static_cast<void>(det->PollCompleted());
+            if (copy) static_cast<void>(copy->PollCompleted());
+        });
 }
 
 UINT64 TrimIdleTranslatedAsyncStaging(UINT64 keepFloorBytes) noexcept
 {
-    if (IsDllShutdownInProgress()) {
-        return 0ull;
-    }
-    std::array<std::shared_ptr<TranslatedUploaderSlot>, 4u> inlineSlots{};
-    size_t inlineCount = 0u;
-    std::vector<std::shared_ptr<TranslatedUploaderSlot>> overflowSlots;
-    TranslatedAsyncUploadManager::Instance().SnapshotSlots(inlineSlots, inlineCount, overflowSlots);
     UINT64 trimmed = 0ull;
-    const auto trimSlot = [&](const std::shared_ptr<TranslatedUploaderSlot>& slot) noexcept {
-        if (!slot || slot->aheadCopyFast.load(std::memory_order_acquire) == nullptr) {
-            return;
-        }
-        std::shared_ptr<UmaTextureAheadUploader> copy;
-        {
-            std::lock_guard<std::mutex> ilock(slot->initMutex);
-            copy = slot->aheadCopy;
-        }
-        if (copy) {
-            trimmed += copy->TrimIdleStaging(keepFloorBytes);
-        }
-    };
-    for (size_t i = 0u; i < inlineCount; ++i) {
-        trimSlot(inlineSlots[i]);
-    }
-    for (const auto& s : overflowSlots) {
-        trimSlot(s);
-    }
+    ForEachActiveUploaderSlot(
+        [&](pc_compat::Rdna2AsyncTextureUploader*, UmaTextureAheadUploader* copy) noexcept {
+            if (copy) trimmed += copy->TrimIdleStaging(keepFloorBytes);
+        });
     return trimmed;
 }
 

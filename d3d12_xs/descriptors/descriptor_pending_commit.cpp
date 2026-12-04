@@ -25,13 +25,8 @@ void ScarlettDescriptorBridge::PublishPendingMirrorSigLocked(
     if (!sig || slot >= heap.DirectVisibleCount()) {
         return;
     }
-    auto* const sigs = heap.EnsureLastSyncedTokenSigs();
-    const bool restored = committed && sigs && slot < heap.lastSyncedTokenSigCount_ &&
-        sigs[slot].load(std::memory_order_acquire) == ComputeEvictedTokenSig(sig);
+    (void)heap.EnsureLastSyncedTokenSigs();
     heap.StoreLastSyncedTokenSig(slot, committed ? sig : ComputeFailedTokenSig(sig));
-    if (restored) {
-        d3d12_internal::cmdlist3d::uma_internal::NoteColdBindlessSlotRestored();
-    }
 }
 
 void ScarlettDescriptorBridge::WriteDeferredSrvToSlotLocked(

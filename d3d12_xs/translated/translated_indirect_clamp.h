@@ -35,7 +35,7 @@ public:
     static constexpr UINT kXboxDispatchXArgumentBytes = 4u * sizeof(UINT);
     static constexpr UINT kMaxRecordsPerCall = 64u * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
     static constexpr UINT kMaxBatchJobs = 256u;
-    static constexpr UINT kMaxBatchInputBuffers = 8u;
+    static constexpr UINT kMaxBatchInputBuffers = 20u;
     static constexpr UINT kMaxBatchTotalRecords = 16384u;
     static constexpr UINT kLiveBatchHeaderBytes = 16u;
     static constexpr UINT kBudgetBytes = 2u * sizeof(UINT32);
@@ -277,6 +277,19 @@ public:
     // Returns the internal 4-byte dummy buffer once the pipeline is initialized.
     ID3D12Resource* DummyResource() const noexcept { return dummy_.Get(); }
 
+    // Controls whether diagnostic budget counters (g_budget UAV + NoteGroupWork)
+    // are compiled and bound. Call before first BeginList/Record/OpenLiveBatch.
+    // Defaults to true for standalone callers/tests; runtime disables unless
+    // sync_diag or mesh probe is active.
+    void SetDiagnosticBudgetEnabled(bool enabled) noexcept
+    {
+        if (!pipelineReady_.load(std::memory_order_acquire) &&
+            !batchPipelineReady_.load(std::memory_order_acquire)) {
+            diagnosticBudgetEnabled_ = enabled || MeshProbeEnabled();
+        }
+    }
+    [[nodiscard]] bool DiagnosticBudgetEnabled() const noexcept { return diagnosticBudgetEnabled_; }
+
     // Acquires a pooled ListScratch with at least minCapacityBytes, or creates one if needed.
     HRESULT AcquireListScratch(UINT minCapacityBytes, ListScratch& scratch) noexcept;
 
@@ -339,12 +352,16 @@ private:
     HRESULT CreateListScratch(UINT capacityBytes, ListScratch& scratch) noexcept;
     HRESULT EnsurePipeline() noexcept;
     HRESULT EnsureBatchPipeline() noexcept;
-    // Emits merged pre-dispatch barriers and handles budget reset. Returns true when
-    // the caller must reset the budget inline inside its upcoming single-group dispatch.
+    // Emits merged pre-dispatch barriers (targeted UAV barriers per UAV-capable
+    // input buffer instead of global nullptr drains) and handles optional
+    // diagnostic budget reset. Returns true when the caller must reset the
+    // budget inline inside its upcoming single-group dispatch.
     bool BeginClampDispatch(
         ID3D12GraphicsCommandList* list,
         ListScratch& scratch,
-        bool syncSourceUavBeforeRead,
+        ID3D12Resource* const* syncUavInputs,
+        UINT syncUavInputCount,
+        bool forceGlobalUavSync,
         bool canInlineBudgetReset) noexcept;
     void EndClampDispatch(ID3D12GraphicsCommandList* list, ListScratch& scratch) noexcept;
     HRESULT EnsureBatchJobTableCapacity(
@@ -365,6 +382,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> batchPipeline_;
     Microsoft::WRL::ComPtr<ID3D12Resource> dummy_;
     UINT64 dummyGpuVa_ = 0ull;
+    bool diagnosticBudgetEnabled_ = true;
     std::atomic<bool> pipelineReady_{false};
     std::atomic<bool> batchPipelineReady_{false};
     std::mutex pipelineMutex_;

@@ -1,4 +1,7 @@
 #include "../scarlett_srv_backing.h"
+#include "../../common/pc_compat_hash.h"
+#include "../memory/scarlett_resource_pool_core.h"
+#include "../memory/scarlett_upload_policy.h"
 
 namespace pc_compat {
 
@@ -352,20 +355,36 @@ inline __declspec(noinline) int VerifySpanChunksAndHashSubSeh(
     return 1;
 }
 
-// Two-tier persistently-mapped UPLOAD slab pool for TranslatedOnlyMode UMA buffer SRVs.
-// Avoids per-buffer CreateCommittedResource + 128 MiB umaBuffers_ thrashing during world streaming:
-// - Static tier: lazily allocated 16 MiB slabs (up to 8 = 128 MiB), never overwritten in-place;
+// Two-tier persistently-mapped UPLOAD / ReBAR GPU_UPLOAD slab pool for TranslatedOnlyMode UMA buffer SRVs.
+// Avoids per-buffer CreateCommittedResource + umaBuffers_ thrashing during world streaming:
+// - Static tier: lazily allocated 4 MiB slabs (up to 2 = 8 MiB), never overwritten in-place;
 //   when full, seamlessly spills into the dynamic rotating ring instead of falling back to WDDM allocs.
-// - Dynamic ring tier: up to 8 x 16 MiB lazy slabs for mutating per-frame buffers; slabs are only
-//   recycled in-place when activeWriters == 0 and COM refcount == 1 (never overwriting in-flight GPU data).
-// - 64-way SRWLOCK-sharded exact-key dedup + 64 KiB region dirty-interval coalescer; single-pass
-//   fused copy+hash avoids double UMA reads and all CPU->UPLOAD copies run outside locks.
+// - Dynamic ring tier: up to 4 x 4 MiB lazy slabs (16 MiB) for mutating per-frame buffers; slabs are
+//   only recycled in-place when activeWriters == 0 and COM refcount == 1. Slabs held by descriptor
+//   mirror records are detached into detachedSlabs_, purged from descriptor mirrors once per PresentX
+//   boundary (with periodic re-eviction if a racing worker mirrored after eviction), and recycled or
+//   freed so staging / NonLocal L0 memory stays strictly bounded.
+// - On discrete ReBAR GPUs with local upload headroom, slabs use GPU_UPLOAD (capped at 64 MiB total
+//   pooled GPU_UPLOAD) for full L1 shader-read bandwidth and zero L0 staging bloat; otherwise UPLOAD.
+// - Every slab carries a COM VramBudgetTag (PooledGpuUpload or Staging) so budget telemetry matches
+//   live WDDM slabs until COM destruction, even while detached or retained by GPU keepAlive lists.
 class UmaBufferSlabPool final {
 public:
-    static constexpr UINT64 kSlabBytes = 16ull * 1024ull * 1024ull;
+    using QueryEvictFn = void (*)(
+        const void* ownerResolver,
+        ScarlettSrvBackingResolver::TextureEvictionFn& outFn,
+        void*& outCtx) noexcept;
+
+    static constexpr UINT64 kSlabBytes = 4ull * 1024ull * 1024ull;
     static constexpr UINT64 kMaxSlabBufferBytes = 4ull * 1024ull * 1024ull;
-    static constexpr size_t kMaxStaticSlabs = 8u;
-    static constexpr size_t kDynamicSlabCount = 8u;
+    static constexpr UINT64 kMaxPooledGpuUploadSlabBudgetBytes = 64ull * 1024ull * 1024ull;
+    static constexpr size_t kMaxStaticSlabs = 2u;
+    static constexpr size_t kDynamicSlabCount = 4u;
+    static constexpr size_t kMaxRecycledDynamicSlabs = 2u;
+    static constexpr uint32_t kDetachedPresentGraceCycles = 1u;
+    static constexpr uint32_t kDetachedReevictPresentCycles = 2u;
+    static constexpr size_t kMaxGraceDetachedSlabs = 2u;
+    static constexpr size_t kEmergencyDetachedCap = 8u;
     static constexpr size_t kIndexShardCount = 64u;
     static constexpr size_t kMaxShardEntries = 4096u;
     static constexpr size_t kRegionShardCount = 64u;
@@ -386,39 +405,16 @@ public:
     bool Acquire(const void* ownerResolver,
                  ID3D12Device* device,
                  UINT64 ownerEpoch,
+                 QueryEvictFn queryEvictFn,
                  UINT64 cpuAddr,
                  UINT64 copyBytes,
                  UINT elemBytes,
                  D3D12_BUFFER_SRV_FLAGS flags,
                  Microsoft::WRL::ComPtr<ID3D12Resource>& outResource,
-                 UINT64& outFirstElement,
-                 bool* outSlabIsDynamic = nullptr,
-                 uint32_t* outSlabIdx = nullptr,
-                 uint64_t* outSlabGen = nullptr,
-                 bool* outHasDigest = nullptr,
-                 uint64_t* outDigestLo = nullptr,
-                 uint64_t* outDigestHi = nullptr) noexcept
+                 UINT64& outFirstElement) noexcept
     {
         outResource.Reset();
         outFirstElement = 0ull;
-        if (outSlabIsDynamic) {
-            *outSlabIsDynamic = false;
-        }
-        if (outSlabIdx) {
-            *outSlabIdx = 0u;
-        }
-        if (outSlabGen) {
-            *outSlabGen = 0ull;
-        }
-        if (outHasDigest) {
-            *outHasDigest = false;
-        }
-        if (outDigestLo) {
-            *outDigestLo = 0ull;
-        }
-        if (outDigestHi) {
-            *outDigestHi = 0ull;
-        }
         if (!ownerResolver || !device || cpuAddr == 0ull ||
             copyBytes == 0ull || copyBytes > kMaxSlabBufferBytes ||
             elemBytes == 0u || (copyBytes % elemBytes) != 0ull) {
@@ -433,7 +429,9 @@ public:
         if (ownerResolver_.load(std::memory_order_acquire) != ownerResolver ||
             ownerDevice_.load(std::memory_order_acquire) != device ||
             ownerEpoch_.load(std::memory_order_acquire) != ownerEpoch) {
-            EnsureOwner(ownerResolver, device, ownerEpoch);
+            EnsureOwner(ownerResolver, device, ownerEpoch, queryEvictFn);
+        } else if (queryEvictFn && queryEvictFn_.load(std::memory_order_relaxed) != queryEvictFn) {
+            queryEvictFn_.store(queryEvictFn, std::memory_order_release);
         }
 
         constexpr UINT64 kFullDigestMaxBytes = 64ull * 1024ull;
@@ -474,24 +472,6 @@ public:
                                             cachedEntry.slabGen, hitRes)) {
                             outResource = std::move(hitRes);
                             outFirstElement = cachedEntry.byteOffset / static_cast<UINT64>(elemBytes);
-                            if (outSlabIsDynamic) {
-                                *outSlabIsDynamic = cachedEntry.isDynamic;
-                            }
-                            if (outSlabIdx) {
-                                *outSlabIdx = cachedEntry.slabIdx;
-                            }
-                            if (outSlabGen) {
-                                *outSlabGen = cachedEntry.slabGen;
-                            }
-                            if (outHasDigest) {
-                                *outHasDigest = true;
-                            }
-                            if (outDigestLo) {
-                                *outDigestLo = dLo;
-                            }
-                            if (outDigestHi) {
-                                *outDigestHi = dHi;
-                            }
                             return true;
                         }
                     } else {
@@ -532,24 +512,6 @@ public:
                             cover.isDynamic, true, subSamples});
                         outResource = std::move(hitRes);
                         outFirstElement = subSlabOffset / static_cast<UINT64>(elemBytes);
-                        if (outSlabIsDynamic) {
-                            *outSlabIsDynamic = cover.isDynamic;
-                        }
-                        if (outSlabIdx) {
-                            *outSlabIdx = cover.slabIdx;
-                        }
-                        if (outSlabGen) {
-                            *outSlabGen = cover.slabGen;
-                        }
-                        if (outHasDigest) {
-                            *outHasDigest = true;
-                        }
-                        if (outDigestLo) {
-                            *outDigestLo = subLo;
-                        }
-                        if (outDigestHi) {
-                            *outDigestHi = subHi;
-                        }
                         return true;
                     }
                 } else if (chunkMatch == 0) {
@@ -626,24 +588,6 @@ public:
 
         outResource = std::move(slabRes);
         outFirstElement = subSlabOffset / static_cast<UINT64>(elemBytes);
-        if (outSlabIsDynamic) {
-            *outSlabIsDynamic = useDynamicTier;
-        }
-        if (outSlabIdx) {
-            *outSlabIdx = allocSlabIdx;
-        }
-        if (outSlabGen) {
-            *outSlabGen = allocSlabGen;
-        }
-        if (outHasDigest) {
-            *outHasDigest = hasDigest;
-        }
-        if (outDigestLo) {
-            *outDigestLo = dLo;
-        }
-        if (outDigestHi) {
-            *outDigestHi = dHi;
-        }
         return true;
     }
 
@@ -655,6 +599,112 @@ private:
         std::atomic<uint64_t> generation{0ull};
         std::atomic<uint32_t> activeWriters{0u};
     };
+
+    struct DroppedSlab {
+        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+        std::byte* mapped = nullptr;
+    };
+
+    struct DetachedSlab {
+        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+        std::byte* mapped = nullptr;
+        uint32_t presentCycles = 0u;
+        uint32_t cyclesSinceEvict = 0u;
+        bool evictedFromMirror = false;
+    };
+
+    static void ReleaseSingleSlab(Microsoft::WRL::ComPtr<ID3D12Resource>& resource, std::byte*& mapped) noexcept
+    {
+        if (!pc_compat::pool_core::IsProcessShuttingDown()) {
+            pc_compat::pool_core::SafeUnmapIfSoleOwner(resource.Get(), mapped);
+        }
+        pc_compat::pool_core::SafeReleaseComOnTeardown(resource);
+        mapped = nullptr;
+    }
+
+    static void PushDroppedOrRelease(
+        Microsoft::WRL::ComPtr<ID3D12Resource>&& resource, std::byte* mapped,
+        std::vector<DroppedSlab>& outDropped) noexcept
+    {
+        if (!resource) return;
+        try {
+            outDropped.push_back(DroppedSlab{std::move(resource), mapped});
+        } catch (...) {
+            ReleaseSingleSlab(resource, mapped);
+        }
+    }
+
+    static void ReleaseDroppedSlabs(std::vector<DroppedSlab>& dropped) noexcept
+    {
+        for (auto& d : dropped) ReleaseSingleSlab(d.resource, d.mapped);
+        dropped.clear();
+    }
+
+    static void DetachSlabLocked(Slab& s, std::vector<DroppedSlab>& outDropped) noexcept
+    {
+        s.generation.fetch_add(1ull, std::memory_order_release);
+        PushDroppedOrRelease(std::move(s.resource), s.mapped, outDropped);
+        s.mapped = nullptr;
+        s.cursor = 0ull;
+    }
+
+    void QueueDetachedSlabLocked(Slab& s, std::vector<DroppedSlab>& outFallbackDropped) noexcept
+    {
+        s.generation.fetch_add(1ull, std::memory_order_release);
+        if (s.resource) {
+            try {
+                detachedSlabs_.push_back(DetachedSlab{std::move(s.resource), s.mapped, 0u, 0u, false});
+                detachedCount_.store(detachedSlabs_.size(), std::memory_order_release);
+            } catch (...) {
+                PushDroppedOrRelease(std::move(s.resource), s.mapped, outFallbackDropped);
+            }
+        }
+        s.mapped = nullptr;
+        s.cursor = 0ull;
+    }
+
+    size_t CountUnevictedDetachedLocked() const noexcept
+    {
+        size_t count = 0u;
+        for (const auto& d : detachedSlabs_) {
+            if (d.resource && !d.evictedFromMirror) ++count;
+        }
+        return count;
+    }
+
+    void ReclaimExclusivelyOwnedDetachedLocked(std::vector<DroppedSlab>& outRelease,
+                                               bool allowRecycle) noexcept
+    {
+        size_t writePos = 0u;
+        for (size_t i = 0u; i < detachedSlabs_.size(); ++i) {
+            auto& d = detachedSlabs_[i];
+            if (!d.resource) {
+                continue;
+            }
+            if (pc_compat::pool_core::IsComExclusivelyOwned(d.resource.Get())) {
+                if (allowRecycle && recycledSlabs_.size() < kMaxRecycledDynamicSlabs) {
+                    try {
+                        recycledSlabs_.push_back(DroppedSlab{std::move(d.resource), d.mapped});
+                        d.mapped = nullptr;
+                        continue;
+                    } catch (...) {
+                    }
+                }
+                try {
+                    outRelease.push_back(DroppedSlab{std::move(d.resource), d.mapped});
+                    d.mapped = nullptr;
+                    continue;
+                } catch (...) {
+                }
+            }
+            if (writePos != i) {
+                detachedSlabs_[writePos] = std::move(d);
+            }
+            ++writePos;
+        }
+        detachedSlabs_.resize(writePos);
+        detachedCount_.store(detachedSlabs_.size(), std::memory_order_release);
+    }
 
     class SlabWriterGuard final {
     public:
@@ -695,11 +745,8 @@ private:
     struct IndexKeyHash {
         size_t operator()(const IndexKey& k) const noexcept
         {
-            uint64_t h = k.cpuAddr ^ (k.copyBytes * 0x9E3779B97F4A7C15ull);
-            h ^= h >> 33u;
-            h *= 0xFF51AFD7ED558CCDull;
-            h ^= h >> 33u;
-            return static_cast<size_t>(h);
+            return static_cast<size_t>(pc_compat::hash::SplitMix64(
+                k.cpuAddr ^ (k.copyBytes * pc_compat::hash::kFibHash64Multiplier)));
         }
     };
 
@@ -755,21 +802,11 @@ private:
         ExclusiveSrwLockGuard writeGuard(shard.lock);
         try {
             if (shard.entries.size() >= kMaxShardEntries) {
-                for (auto it = shard.entries.begin(); it != shard.entries.end(); ) {
-                    if (!IsSlabGenLive(it->second.isDynamic, it->second.slabIdx, it->second.slabGen)) {
-                        it = shard.entries.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
+                std::erase_if(shard.entries, [this](const auto& kv) noexcept {
+                    return !IsSlabGenLive(kv.second.isDynamic, kv.second.slabIdx, kv.second.slabGen);
+                });
                 if (shard.entries.size() >= kMaxShardEntries) {
-                    for (auto it = shard.entries.begin(); it != shard.entries.end(); ) {
-                        if (it->second.isDynamic) {
-                            it = shard.entries.erase(it);
-                        } else {
-                            ++it;
-                        }
-                    }
+                    std::erase_if(shard.entries, [](const auto& kv) noexcept { return kv.second.isDynamic; });
                 }
                 if (shard.entries.size() >= kMaxShardEntries) {
                     const size_t targetEvict = shard.entries.size() / 2u;
@@ -918,37 +955,75 @@ private:
     {
         outRes.Reset();
         outMapped = nullptr;
-        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-                                         D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
         const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, kSlabBytes, 1, 1, 1,
                                        DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                                        D3D12_RESOURCE_FLAG_NONE};
+        const auto tryCreate = [&](D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES initialState,
+                                   Microsoft::WRL::ComPtr<ID3D12Resource>& res,
+                                   std::byte*& mappedOut) noexcept -> HRESULT {
+            res.Reset();
+            mappedOut = nullptr;
+            const D3D12_HEAP_PROPERTIES heap{type, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                             D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+            HRESULT hr = device->CreateCommittedResource(
+                &heap, D3D12_HEAP_FLAG_NONE, &desc, initialState, nullptr,
+                IID_PPV_ARGS(res.GetAddressOf()));
+            if (FAILED(hr) || !res) {
+                res.Reset();
+                return FAILED(hr) ? hr : E_FAIL;
+            }
+            const D3D12_RANGE noRead{0, 0};
+            void* mapped = nullptr;
+            const HRESULT mapHr = res->Map(0, &noRead, &mapped);
+            if (FAILED(mapHr) || !mapped) {
+                res.Reset();
+                return FAILED(mapHr) ? mapHr : E_FAIL;
+            }
+            mappedOut = static_cast<std::byte*>(mapped);
+            return S_OK;
+        };
+
         Microsoft::WRL::ComPtr<ID3D12Resource> created;
-        const HRESULT hr = device->CreateCommittedResource(
-            &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-            IID_PPV_ARGS(created.GetAddressOf()));
-        if (FAILED(hr) || !created) {
-            return FAILED(hr) ? hr : E_FAIL;
+        std::byte* mapped = nullptr;
+        bool usedGpuUpload = false;
+        if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
+            const auto headroom = pc_compat::QueryDynamicGpuUploadHeadroom(device, budget.get(), kSlabBytes);
+            if (headroom.hardwareSupported && !headroom.localVramUnderPressure &&
+                headroom.availableLocalUploadHeadroomBytes >= kSlabBytes) {
+                UINT64 livePooledBar = 0ull;
+                try {
+                    livePooledBar = budget->GetSnapshot().livePooledGpuUploadBytes;
+                } catch (...) {
+                    livePooledBar = kMaxPooledGpuUploadSlabBudgetBytes;
+                }
+                const UINT64 barCap = headroom.hasBudget
+                    ? (std::min)(headroom.maxBarStagingBudgetBytes, kMaxPooledGpuUploadSlabBudgetBytes)
+                    : kMaxPooledGpuUploadSlabBudgetBytes;
+                if (livePooledBar + kSlabBytes <= barCap &&
+                    SUCCEEDED(tryCreate(D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RESOURCE_STATE_COMMON,
+                                        created, mapped))) {
+                    usedGpuUpload = true;
+                }
+            }
         }
-        const D3D12_RANGE noRead{0, 0};
-        void* mapped = nullptr;
-        const HRESULT mapHr = created->Map(0, &noRead, &mapped);
-        if (FAILED(mapHr) || !mapped) {
-            return FAILED(mapHr) ? mapHr : E_FAIL;
+        if (!usedGpuUpload) {
+            const HRESULT hr = tryCreate(
+                D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, created, mapped);
+            if (FAILED(hr) || !created || !mapped) {
+                return FAILED(hr) ? hr : E_FAIL;
+            }
         }
+        pc_compat::pool_core::AttachVramBudgetTag(
+            created.Get(), kSlabBytes,
+            usedGpuUpload ? pc_compat::pool_core::PoolBudgetKind::PooledGpuUpload
+                          : pc_compat::pool_core::PoolBudgetKind::Staging);
         outRes = std::move(created);
-        outMapped = static_cast<std::byte*>(mapped);
+        outMapped = mapped;
         return S_OK;
     }
 
-    void EnsureOwner(const void* ownerResolver, ID3D12Device* device, UINT64 ownerEpoch) noexcept
+    void ClearAllLocked(std::vector<DroppedSlab>& dropped) noexcept
     {
-        ExclusiveSrwLockGuard lock(allocLock_);
-        if (ownerResolver_.load(std::memory_order_relaxed) == ownerResolver &&
-            ownerDevice_.load(std::memory_order_relaxed) == device &&
-            ownerEpoch_.load(std::memory_order_relaxed) == ownerEpoch) {
-            return;
-        }
         for (auto& shard : indexShards_) {
             ExclusiveSrwLockGuard writeGuard(shard.lock);
             shard.entries.clear();
@@ -960,24 +1035,173 @@ private:
             rShard.dirty = {};
             rShard.dirtyCount = 0u;
         }
-        for (auto& s : staticSlabs_) {
-            s.generation.fetch_add(1ull, std::memory_order_release);
-            s.resource.Reset();
-            s.mapped = nullptr;
-            s.cursor = 0ull;
-        }
-        for (auto& s : dynamicSlabs_) {
-            s.generation.fetch_add(1ull, std::memory_order_release);
-            s.resource.Reset();
-            s.mapped = nullptr;
-            s.cursor = 0ull;
-        }
+        for (auto& s : staticSlabs_) DetachSlabLocked(s, dropped);
+        for (auto& s : dynamicSlabs_) DetachSlabLocked(s, dropped);
+        for (auto& r : recycledSlabs_) PushDroppedOrRelease(std::move(r.resource), r.mapped, dropped);
+        recycledSlabs_.clear();
+        for (auto& d : detachedSlabs_) PushDroppedOrRelease(std::move(d.resource), d.mapped, dropped);
+        detachedSlabs_.clear();
+        detachedCount_.store(0u, std::memory_order_release);
         activeStaticSlab_ = 0u;
         activeDynamicSlab_ = 0u;
-        ownerResolver_.store(ownerResolver, std::memory_order_relaxed);
-        ownerDevice_.store(device, std::memory_order_relaxed);
-        ownerEpoch_.store(ownerEpoch, std::memory_order_release);
     }
+
+    void EnsureOwner(const void* ownerResolver,
+                     ID3D12Device* device,
+                     UINT64 ownerEpoch,
+                     QueryEvictFn queryEvictFn) noexcept
+    {
+        std::vector<DroppedSlab> dropped;
+        {
+            ExclusiveSrwLockGuard lock(allocLock_);
+            if (ownerResolver_.load(std::memory_order_relaxed) == ownerResolver &&
+                ownerDevice_.load(std::memory_order_relaxed) == device &&
+                ownerEpoch_.load(std::memory_order_relaxed) == ownerEpoch) {
+                if (queryEvictFn) queryEvictFn_.store(queryEvictFn, std::memory_order_release);
+                return;
+            }
+            ClearAllLocked(dropped);
+            ownerResolver_.store(ownerResolver, std::memory_order_relaxed);
+            ownerDevice_.store(device, std::memory_order_relaxed);
+            queryEvictFn_.store(queryEvictFn, std::memory_order_relaxed);
+            ownerEpoch_.store(ownerEpoch, std::memory_order_release);
+        }
+        ReleaseDroppedSlabs(dropped);
+    }
+
+public:
+    void TrimIdleDynamicSlabs(const void* ownerResolver, bool fullReset = false) noexcept
+    {
+        if (!ownerResolver || ownerResolver_.load(std::memory_order_acquire) != ownerResolver) return;
+        std::vector<DroppedSlab> dropped;
+        {
+            ExclusiveSrwLockGuard lock(allocLock_);
+            if (ownerResolver_.load(std::memory_order_relaxed) != ownerResolver) return;
+            if (fullReset) {
+                ClearAllLocked(dropped);
+                ownerResolver_.store(nullptr, std::memory_order_relaxed);
+                ownerDevice_.store(nullptr, std::memory_order_relaxed);
+                queryEvictFn_.store(nullptr, std::memory_order_relaxed);
+                ownerEpoch_.store(0ull, std::memory_order_release);
+            } else {
+                for (auto& r : recycledSlabs_) PushDroppedOrRelease(std::move(r.resource), r.mapped, dropped);
+                recycledSlabs_.clear();
+                ReclaimExclusivelyOwnedDetachedLocked(dropped, /*allowRecycle=*/false);
+                for (auto& s : dynamicSlabs_) {
+                    if (s.resource &&
+                        s.activeWriters.load(std::memory_order_acquire) == 0u &&
+                        pc_compat::pool_core::IsComExclusivelyOwned(s.resource.Get())) {
+                        DetachSlabLocked(s, dropped);
+                    }
+                }
+            }
+        }
+        ReleaseDroppedSlabs(dropped);
+    }
+
+    // Invoked once per PresentX frame outside ResolvePendingRawToken and descriptor locks.
+    // Purges mirror records for detached dynamic slabs after 1 Present grace cycle so their
+    // COM refcounts drop to 1 once GPU keepAlives retire, enabling instant slab recycling or
+    // WDDM NonLocal deallocation without causing mid-frame descriptor races.
+    void FlushDetachedEvictions(const void* ownerResolver, size_t maxEmergencyBatch = 0u) noexcept
+    {
+        if (pc_compat::pool_core::IsProcessShuttingDown() ||
+            !ownerResolver ||
+            ownerResolver_.load(std::memory_order_acquire) != ownerResolver ||
+            detachedCount_.load(std::memory_order_acquire) == 0u) {
+            return;
+        }
+        QueryEvictFn qfn = nullptr;
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> toEvict;
+        std::vector<ID3D12Resource*> evictedRaw;
+        std::vector<DroppedSlab> toRelease;
+        {
+            ExclusiveSrwLockGuard lock(allocLock_);
+            if (ownerResolver_.load(std::memory_order_relaxed) != ownerResolver || detachedSlabs_.empty()) {
+                return;
+            }
+            qfn = queryEvictFn_.load(std::memory_order_acquire);
+            ReclaimExclusivelyOwnedDetachedLocked(toRelease, /*allowRecycle=*/true);
+            if (qfn != nullptr && !detachedSlabs_.empty()) {
+                const size_t unEvictedCount = CountUnevictedDetachedLocked();
+                size_t surplusEvict =
+                    (maxEmergencyBatch > 0u)
+                        ? maxEmergencyBatch
+                        : ((unEvictedCount > kMaxGraceDetachedSlabs)
+                               ? (unEvictedCount - kMaxGraceDetachedSlabs)
+                               : 0u);
+                for (auto& d : detachedSlabs_) {
+                    if (!d.resource) {
+                        continue;
+                    }
+                    if (d.evictedFromMirror) {
+                        if (maxEmergencyBatch == 0u) {
+                            ++d.cyclesSinceEvict;
+                            if (d.cyclesSinceEvict >= kDetachedReevictPresentCycles) {
+                                try {
+                                    toEvict.push_back(d.resource);
+                                    evictedRaw.push_back(d.resource.Get());
+                                } catch (...) {
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    const bool matured = (maxEmergencyBatch == 0u) &&
+                                         (d.presentCycles >= kDetachedPresentGraceCycles);
+                    const bool forceSurplus = (surplusEvict > 0u);
+                    if (matured || forceSurplus) {
+                        try {
+                            toEvict.push_back(d.resource);
+                            evictedRaw.push_back(d.resource.Get());
+                            if (forceSurplus) {
+                                --surplusEvict;
+                            }
+                        } catch (...) {
+                            break;
+                        }
+                    } else if (maxEmergencyBatch == 0u) {
+                        ++d.presentCycles;
+                    }
+                }
+            }
+        }
+        bool ranEvict = false;
+        if (!toEvict.empty() && qfn != nullptr) {
+            ScarlettSrvBackingResolver::TextureEvictionFn evictionFn = nullptr;
+            void* evictionCtx = nullptr;
+            qfn(ownerResolver, evictionFn, evictionCtx);
+            if (evictionFn != nullptr) {
+                for (const auto& res : toEvict) {
+                    if (res) {
+                        evictionFn(evictionCtx, res.Get());
+                    }
+                }
+                ranEvict = true;
+            }
+        }
+        // Release local ComPtr refs before IsComExclusivelyOwned check.
+        toEvict.clear();
+        if (ranEvict) {
+            ExclusiveSrwLockGuard lock(allocLock_);
+            if (ownerResolver_.load(std::memory_order_relaxed) == ownerResolver) {
+                for (auto& d : detachedSlabs_) {
+                    if (!d.resource) {
+                        continue;
+                    }
+                    if (std::find(evictedRaw.begin(), evictedRaw.end(), d.resource.Get()) != evictedRaw.end()) {
+                        d.evictedFromMirror = true;
+                        d.cyclesSinceEvict = 0u;
+                    }
+                }
+                ReclaimExclusivelyOwnedDetachedLocked(toRelease, /*allowRecycle=*/true);
+            }
+        }
+        ReleaseDroppedSlabs(toRelease);
+    }
+
+private:
 
     bool IsSlabGenLive(bool isDynamic, uint32_t slabIdx, uint64_t expectedGen) const noexcept
     {
@@ -1053,6 +1277,50 @@ private:
             }
         } lock(allocLock_);
 
+        auto unmapUnusedCreated = [&](Microsoft::WRL::ComPtr<ID3D12Resource>& created,
+                                      std::byte* mapped) noexcept {
+            if (created) {
+                lock.Unlock();
+                pc_compat::pool_core::SafeUnmapIfSoleOwner(created.Get(), mapped);
+                created.Reset();
+                lock.Lock();
+            }
+        };
+
+        auto installOrRecycleCreated = [&](Slab& slot,
+                                           Microsoft::WRL::ComPtr<ID3D12Resource>& created,
+                                           std::byte* mapped) noexcept {
+            if (!slot.resource) {
+                slot.resource = std::move(created);
+                slot.mapped = mapped;
+                slot.cursor = 0ull;
+                slot.generation.fetch_add(1ull, std::memory_order_release);
+            } else if (recycledSlabs_.size() < kMaxRecycledDynamicSlabs) {
+                try {
+                    recycledSlabs_.push_back(DroppedSlab{std::move(created), mapped});
+                } catch (...) {
+                    unmapUnusedCreated(created, mapped);
+                }
+            } else {
+                unmapUnusedCreated(created, mapped);
+            }
+        };
+        auto claimSlice = [&](Slab& cur, size_t slotIdx) noexcept -> bool {
+            const UINT64 off = alignUp(cur.cursor, alignBytes);
+            if (off > kSlabBytes || copyBytes > kSlabBytes - off) {
+                return false;
+            }
+            cur.cursor = off + copyBytes;
+            cur.activeWriters.fetch_add(1u, std::memory_order_acq_rel);
+            outWriterGuard = SlabWriterGuard(&cur.activeWriters);
+            outRes = cur.resource;
+            outMapped = cur.mapped;
+            outOffset = off;
+            outSlabIdx = static_cast<uint32_t>(slotIdx);
+            outSlabGen = cur.generation.load(std::memory_order_acquire);
+            return true;
+        };
+
         if (!inOutIsDynamic) {
             while (activeStaticSlab_ < kMaxStaticSlabs) {
                 Slab& s = staticSlabs_[activeStaticSlab_];
@@ -1066,30 +1334,23 @@ private:
                     }
                     lock.Lock();
                     if (ownerDevice_.load(std::memory_order_relaxed) != device) {
+                        unmapUnusedCreated(created, mapped);
                         return false;
                     }
                     if (activeStaticSlab_ != targetIdx) {
+                        unmapUnusedCreated(created, mapped);
                         continue;
                     }
-                    Slab& sAfter = staticSlabs_[targetIdx];
-                    if (!sAfter.resource) {
-                        sAfter.resource = std::move(created);
-                        sAfter.mapped = mapped;
-                        sAfter.cursor = 0ull;
-                        sAfter.generation.fetch_add(1ull, std::memory_order_release);
-                    }
+                    installOrRecycleCreated(staticSlabs_[targetIdx], created, mapped);
+                }
+                if (activeStaticSlab_ >= kMaxStaticSlabs) {
+                    break;
                 }
                 Slab& cur = staticSlabs_[activeStaticSlab_];
-                const UINT64 off = alignUp(cur.cursor, alignBytes);
-                if (off <= kSlabBytes && copyBytes <= kSlabBytes - off) {
-                    cur.cursor = off + copyBytes;
-                    cur.activeWriters.fetch_add(1u, std::memory_order_acq_rel);
-                    outWriterGuard = SlabWriterGuard(&cur.activeWriters);
-                    outRes = cur.resource;
-                    outMapped = cur.mapped;
-                    outOffset = off;
-                    outSlabIdx = static_cast<uint32_t>(activeStaticSlab_);
-                    outSlabGen = cur.generation.load(std::memory_order_acquire);
+                if (!cur.resource) {
+                    continue;
+                }
+                if (claimSlice(cur, activeStaticSlab_)) {
                     return true;
                 }
                 ++activeStaticSlab_;
@@ -1103,40 +1364,48 @@ private:
             const size_t idx = activeDynamicSlab_ % kDynamicSlabCount;
             Slab& s = dynamicSlabs_[idx];
             if (!s.resource) {
-                lock.Unlock();
-                Microsoft::WRL::ComPtr<ID3D12Resource> created;
-                std::byte* mapped = nullptr;
-                if (FAILED(CreateMappedSlab(device, created, mapped)) || !created || !mapped) {
-                    return false;
+                if (recycledSlabs_.empty() && !detachedSlabs_.empty()) {
+                    std::vector<DroppedSlab> excess;
+                    ReclaimExclusivelyOwnedDetachedLocked(excess, /*allowRecycle=*/true);
+                    if (!excess.empty()) {
+                        lock.Unlock();
+                        ReleaseDroppedSlabs(excess);
+                        lock.Lock();
+                    }
                 }
-                lock.Lock();
-                if (ownerDevice_.load(std::memory_order_relaxed) != device) {
-                    return false;
-                }
-                Slab& sAfter = dynamicSlabs_[idx];
-                if (!sAfter.resource) {
-                    sAfter.resource = std::move(created);
-                    sAfter.mapped = mapped;
-                    sAfter.cursor = 0ull;
-                    sAfter.generation.fetch_add(1ull, std::memory_order_release);
+                Slab& sRecheck = dynamicSlabs_[idx];
+                if (!sRecheck.resource && !recycledSlabs_.empty()) {
+                    DroppedSlab reused = std::move(recycledSlabs_.back());
+                    recycledSlabs_.pop_back();
+                    sRecheck.resource = std::move(reused.resource);
+                    sRecheck.mapped = reused.mapped;
+                    sRecheck.cursor = 0ull;
+                    sRecheck.generation.fetch_add(1ull, std::memory_order_release);
+                } else if (!sRecheck.resource) {
+                    lock.Unlock();
+                    Microsoft::WRL::ComPtr<ID3D12Resource> created;
+                    std::byte* mapped = nullptr;
+                    if (FAILED(CreateMappedSlab(device, created, mapped)) || !created || !mapped) {
+                        return false;
+                    }
+                    lock.Lock();
+                    if (ownerDevice_.load(std::memory_order_relaxed) != device) {
+                        unmapUnusedCreated(created, mapped);
+                        return false;
+                    }
+                    installOrRecycleCreated(dynamicSlabs_[idx], created, mapped);
                 }
             }
             Slab& cur = dynamicSlabs_[idx];
-            const UINT64 off = alignUp(cur.cursor, alignBytes);
-            if (off <= kSlabBytes && copyBytes <= kSlabBytes - off) {
-                cur.cursor = off + copyBytes;
-                cur.activeWriters.fetch_add(1u, std::memory_order_acq_rel);
-                outWriterGuard = SlabWriterGuard(&cur.activeWriters);
-                outRes = cur.resource;
-                outMapped = cur.mapped;
-                outOffset = off;
-                outSlabIdx = static_cast<uint32_t>(idx);
-                outSlabGen = cur.generation.load(std::memory_order_acquire);
+            if (!cur.resource) {
+                continue;
+            }
+            if (claimSlice(cur, idx)) {
                 return true;
             }
             // Only recycle a dynamic slab in-place when zero CPU writers and zero GPU/descriptor
-            // holders remain (activeWriters == 0 && COM refcount == 1). Otherwise detach an idle-writer
-            // slot safely and allocate a fresh mapped slab so in-flight GPU reads are never overwritten.
+            // holders remain (activeWriters == 0 && COM refcount == 1). Otherwise move an idle-writer
+            // slot into detachedSlabs_ so PresentX flushes its mirror records and recycles/frees it.
             size_t reusableIdx = kDynamicSlabCount;
             size_t detachableIdx = kDynamicSlabCount;
             for (size_t step = 1u; step < kDynamicSlabCount; ++step) {
@@ -1145,7 +1414,7 @@ private:
                 if (cs.activeWriters.load(std::memory_order_acquire) != 0u) {
                     continue;
                 }
-                if (!cs.resource || ProbeUploadComRefCount(cs.resource.Get()) == 1u) {
+                if (!cs.resource || pc_compat::pool_core::IsComExclusivelyOwned(cs.resource.Get())) {
                     reusableIdx = cand;
                     break;
                 }
@@ -1161,16 +1430,20 @@ private:
             } else if (detachableIdx < kDynamicSlabCount) {
                 activeDynamicSlab_ = detachableIdx;
                 Slab& next = dynamicSlabs_[activeDynamicSlab_];
-                Microsoft::WRL::ComPtr<ID3D12Resource> busyOld = std::move(next.resource);
-                next.mapped = nullptr;
-                next.cursor = 0ull;
-                next.generation.fetch_add(1ull, std::memory_order_release);
-                lock.Unlock();
-                if (busyOld) {
-                    busyOld->Unmap(0, nullptr);
-                    busyOld.Reset();
+                std::vector<DroppedSlab> fallbackDropped;
+                QueueDetachedSlabLocked(next, fallbackDropped);
+                const bool emergencyFlush = (CountUnevictedDetachedLocked() >= kEmergencyDetachedCap);
+                const void* curOwner = ownerResolver_.load(std::memory_order_relaxed);
+                if (!fallbackDropped.empty() || emergencyFlush) {
+                    lock.Unlock();
+                    if (!fallbackDropped.empty()) {
+                        ReleaseDroppedSlabs(fallbackDropped);
+                    }
+                    if (emergencyFlush && curOwner) {
+                        FlushDetachedEvictions(curOwner, /*maxEmergencyBatch=*/4u);
+                    }
+                    lock.Lock();
                 }
-                lock.Lock();
             } else {
                 return false;
             }
@@ -1181,14 +1454,28 @@ private:
     std::atomic<const void*> ownerResolver_{nullptr};
     std::atomic<ID3D12Device*> ownerDevice_{nullptr};
     std::atomic<UINT64> ownerEpoch_{0ull};
+    std::atomic<QueryEvictFn> queryEvictFn_{nullptr};
+    std::atomic<size_t> detachedCount_{0u};
     SRWLOCK allocLock_ = SRWLOCK_INIT;
     std::array<Slab, kMaxStaticSlabs> staticSlabs_{};
     std::array<Slab, kDynamicSlabCount> dynamicSlabs_{};
+    std::vector<DroppedSlab> recycledSlabs_;
+    std::vector<DetachedSlab> detachedSlabs_;
     size_t activeStaticSlab_ = 0u;
     size_t activeDynamicSlab_ = 0u;
     std::array<IndexShard, kIndexShardCount> indexShards_{};
     std::array<RegionCoalesceShard, kRegionShardCount> regionShards_{};
 };
+
+void TrimUmaBufferSlabPoolForOwner(const void* ownerResolver, bool fullReset) noexcept
+{
+    UmaBufferSlabPool::Instance().TrimIdleDynamicSlabs(ownerResolver, fullReset);
+}
+
+void FlushUmaBufferSlabPoolDetachedForOwner(const void* ownerResolver) noexcept
+{
+    UmaBufferSlabPool::Instance().FlushDetachedEvictions(ownerResolver);
+}
 
 } // namespace srv_backing
 
@@ -1264,46 +1551,30 @@ HRESULT ScarlettSrvBackingResolver::Decode(
     const UINT rawMapping = srv_backing::ReadU32(viewPtr, 0x08);
     const UINT mapping = srv_backing::SanitizeComponentMapping(rawMapping);
     const UINT64 titleAddr = srv_backing::ReadU64(viewPtr, 0x28);
+    const auto finishDecode = [&](HRESULT hr) noexcept -> HRESULT {
+        if (FAILED(hr)) {
+            RecordFailure();
+        }
+        return hr;
+    };
+    const bool isTextureDim =
+        viewDim >= D3D12_SRV_DIMENSION_TEXTURE1D && viewDim <= D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
     if (!titleAddr) {
         if (viewDim == D3D12_SRV_DIMENSION_BUFFER) {
-            const HRESULT hr = DecodeNullBufferSrv(viewPtr, rawViewFmt, mapping, out);
-            if (FAILED(hr)) {
-                RecordFailure();
-            }
-            return hr;
+            return finishDecode(DecodeNullBufferSrv(viewPtr, rawViewFmt, mapping, out));
         }
-        if (viewDim >= D3D12_SRV_DIMENSION_TEXTURE1D && viewDim <= D3D12_SRV_DIMENSION_TEXTURECUBEARRAY) {
-            const HRESULT hr = DecodeNullTextureSrv(resPtr, resRead, viewPtr,
-                                                    rawViewFmt, viewDim, mapping, out);
-            if (FAILED(hr)) {
-                RecordFailure();
-            }
-            return hr;
+        if (isTextureDim) {
+            return finishDecode(DecodeNullTextureSrv(resPtr, resRead, viewPtr, rawViewFmt, viewDim, mapping, out));
         }
-        RecordFailure();
-        return E_NOTIMPL;
+        return finishDecode(E_NOTIMPL);
     }
-
     if (viewDim == D3D12_SRV_DIMENSION_BUFFER) {
-        const HRESULT hr = DecodeBufferSrv(resPtr, resRead, viewPtr, rawViewFmt,
-                                           mapping, titleAddr, out, outBufMeta);
-        if (FAILED(hr)) {
-            RecordFailure();
-        }
-        return hr;
+        return finishDecode(DecodeBufferSrv(resPtr, resRead, viewPtr, rawViewFmt, mapping, titleAddr, out, outBufMeta));
     }
-
-    if (viewDim >= D3D12_SRV_DIMENSION_TEXTURE1D && viewDim <= D3D12_SRV_DIMENSION_TEXTURECUBEARRAY) {
-        const HRESULT hr = DecodeTextureSrv(resPtr, resRead, viewPtr, rawViewFmt,
-                                            viewDim, mapping, titleAddr, out, outDeferredTex);
-        if (FAILED(hr)) {
-            RecordFailure();
-        }
-        return hr;
+    if (isTextureDim) {
+        return finishDecode(DecodeTextureSrv(resPtr, resRead, viewPtr, rawViewFmt, viewDim, mapping, titleAddr, out, outDeferredTex));
     }
-
-    RecordFailure();
-    return E_NOTIMPL;
+    return finishDecode(E_NOTIMPL);
 }
 
 HRESULT ScarlettSrvBackingResolver::DecodeNullBufferSrv(
@@ -1314,6 +1585,17 @@ HRESULT ScarlettSrvBackingResolver::DecodeNullBufferSrv(
     const UINT stride = srv_backing::ReadU32(viewBuf, 0x1C);
     const auto flags = static_cast<D3D12_BUFFER_SRV_FLAGS>(srv_backing::ReadU32(viewBuf, 0x20));
     DXGI_FORMAT viewFmt = srv_backing::TranslateScarlettSrvFormat(rawViewFmt);
+    const auto finishNull = [&](Microsoft::WRL::ComPtr<ID3D12Resource> res, DXGI_FORMAT fmt,
+                                UINT elems, UINT str, D3D12_BUFFER_SRV_FLAGS fl) noexcept -> HRESULT {
+        out.resource = std::move(res);
+        out.useDefaultDesc = false;
+        out.desc.Format = fmt;
+        out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        out.desc.Shader4ComponentMapping = mapping;
+        out.desc.Buffer = {0ull, elems, str, fl};
+        bufNullDesc_.fetch_add(1u, std::memory_order_relaxed);
+        return S_OK;
+    };
 
     if ((flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u) {
         // Desktop D3D12 allows R32_TYPELESS + RAW on a null resource or fallback buffer;
@@ -1324,15 +1606,9 @@ HRESULT ScarlettSrvBackingResolver::DecodeNullBufferSrv(
             return FAILED(fbHr) ? fbHr : E_FAIL;
         }
         const UINT maxElems = static_cast<UINT>(kFallbackBufferBytes / 4ull);
-        out.resource = std::move(fallback);
-        out.useDefaultDesc = false;
-        out.desc.Format = DXGI_FORMAT_R32_TYPELESS;
-        out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-        out.desc.Shader4ComponentMapping = mapping;
-        out.desc.Buffer = {0ull, (std::max)(1u, (std::min)(numElements ? numElements : 1u, maxElems)),
-                           0u, D3D12_BUFFER_SRV_FLAG_RAW};
-        bufNullDesc_.fetch_add(1u, std::memory_order_relaxed);
-        return S_OK;
+        return finishNull(std::move(fallback), DXGI_FORMAT_R32_TYPELESS,
+                          (std::max)(1u, (std::min)(numElements ? numElements : 1u, maxElems)),
+                          0u, D3D12_BUFFER_SRV_FLAG_RAW);
     }
 
     if (viewFmt == DXGI_FORMAT_UNKNOWN) {
@@ -1340,28 +1616,14 @@ HRESULT ScarlettSrvBackingResolver::DecodeNullBufferSrv(
         if (stride > 0u && stride <= D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES &&
             stride <= kFallbackBufferBytes) {
             Microsoft::WRL::ComPtr<ID3D12Resource> fallback;
-            const HRESULT fbHr = GetOrCreateFallbackBuffer(fallback);
-            if (SUCCEEDED(fbHr) && fallback) {
+            if (SUCCEEDED(GetOrCreateFallbackBuffer(fallback)) && fallback) {
                 const UINT maxElems = static_cast<UINT>((std::max)(1ull, kFallbackBufferBytes / stride));
-                out.resource = std::move(fallback);
-                out.useDefaultDesc = false;
-                out.desc.Format = DXGI_FORMAT_UNKNOWN;
-                out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                out.desc.Shader4ComponentMapping = mapping;
-                out.desc.Buffer = {0ull, (std::max)(1u, (std::min)(numElements ? numElements : 1u, maxElems)),
-                                   stride, D3D12_BUFFER_SRV_FLAG_NONE};
-                bufNullDesc_.fetch_add(1u, std::memory_order_relaxed);
-                return S_OK;
+                return finishNull(std::move(fallback), DXGI_FORMAT_UNKNOWN,
+                                  (std::max)(1u, (std::min)(numElements ? numElements : 1u, maxElems)),
+                                  stride, D3D12_BUFFER_SRV_FLAG_NONE);
             }
         }
-        out.resource.Reset();
-        out.useDefaultDesc = false;
-        out.desc.Format = DXGI_FORMAT_R32_UINT;
-        out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-        out.desc.Shader4ComponentMapping = mapping;
-        out.desc.Buffer = {0ull, 1u, 0u, D3D12_BUFFER_SRV_FLAG_NONE};
-        bufNullDesc_.fetch_add(1u, std::memory_order_relaxed);
-        return S_OK;
+        return finishNull(nullptr, DXGI_FORMAT_R32_UINT, 1u, 0u, D3D12_BUFFER_SRV_FLAG_NONE);
     }
 
     if (srv_backing::IsTypelessFormat(viewFmt)) {
@@ -1372,14 +1634,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeNullBufferSrv(
     }
     constexpr UINT kMaxNullTypedBufferElements = 1u << 27u;
     const UINT clampedElems = (std::max)(1u, (std::min)(numElements ? numElements : 1u, kMaxNullTypedBufferElements));
-    out.resource.Reset();
-    out.useDefaultDesc = false;
-    out.desc.Format = viewFmt;
-    out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-    out.desc.Shader4ComponentMapping = mapping;
-    out.desc.Buffer = {0ull, clampedElems, 0u, D3D12_BUFFER_SRV_FLAG_NONE};
-    bufNullDesc_.fetch_add(1u, std::memory_order_relaxed);
-    return S_OK;
+    return finishNull(nullptr, viewFmt, clampedElems, 0u, D3D12_BUFFER_SRV_FLAG_NONE);
 }
 
 HRESULT ScarlettSrvBackingResolver::DecodeNullTextureSrv(
@@ -1415,6 +1670,10 @@ HRESULT ScarlettSrvBackingResolver::DecodeNullTextureSrv(
     const UINT reqField1C = srv_backing::ReadU32(viewBuf, 0x1C);
     const UINT reqResDepthOrArray = (resRead >= 0x1Eu) ? static_cast<UINT>(srv_backing::ReadU16(resBuf, 0x1C)) : 1u;
     const UINT planeSlice = srv_backing::StencilPlaneSlice(finalFmt);
+    const auto clampArr = [&](UINT req, UINT maxDim) noexcept {
+        const UINT arr = req ? req : (reqResDepthOrArray ? reqResDepthOrArray : 1u);
+        return (std::max)(1u, (std::min)(arr, maxDim));
+    };
 
     out.resource.Reset();
     out.useDefaultDesc = false;
@@ -1425,61 +1684,35 @@ HRESULT ScarlettSrvBackingResolver::DecodeNullTextureSrv(
 
     switch (viewDim) {
     case D3D12_SRV_DIMENSION_TEXTURE1D:
-        out.desc.Texture1D.MostDetailedMip = 0u;
-        out.desc.Texture1D.MipLevels = 1u;
-        out.desc.Texture1D.ResourceMinLODClamp = 0.0f;
+        out.desc.Texture1D = {0u, 1u, 0.0f};
         break;
-    case D3D12_SRV_DIMENSION_TEXTURE1DARRAY: {
-        const UINT arr = reqField1C ? reqField1C : (reqResDepthOrArray ? reqResDepthOrArray : 1u);
-        out.desc.Texture1DArray.MostDetailedMip = 0u;
-        out.desc.Texture1DArray.MipLevels = 1u;
-        out.desc.Texture1DArray.FirstArraySlice = 0u;
-        out.desc.Texture1DArray.ArraySize = (std::max)(1u, (std::min)(arr, static_cast<UINT>(D3D12_REQ_TEXTURE1D_ARRAY_AXIS_DIMENSION)));
-        out.desc.Texture1DArray.ResourceMinLODClamp = 0.0f;
+    case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
+        out.desc.Texture1DArray = {0u, 1u, 0u, clampArr(reqField1C, D3D12_REQ_TEXTURE1D_ARRAY_AXIS_DIMENSION), 0.0f};
         break;
-    }
     case D3D12_SRV_DIMENSION_TEXTURE2D:
-        out.desc.Texture2D.MostDetailedMip = 0u;
-        out.desc.Texture2D.MipLevels = 1u;
-        out.desc.Texture2D.PlaneSlice = planeSlice;
-        out.desc.Texture2D.ResourceMinLODClamp = 0.0f;
+        out.desc.Texture2D = {0u, 1u, planeSlice, 0.0f};
         break;
-    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY: {
-        const UINT arr = reqField1C ? reqField1C : (reqResDepthOrArray ? reqResDepthOrArray : 1u);
-        out.desc.Texture2DArray.MostDetailedMip = 0u;
-        out.desc.Texture2DArray.MipLevels = 1u;
-        out.desc.Texture2DArray.FirstArraySlice = 0u;
-        out.desc.Texture2DArray.ArraySize = (std::max)(1u, (std::min)(arr, static_cast<UINT>(D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION)));
-        out.desc.Texture2DArray.PlaneSlice = planeSlice;
-        out.desc.Texture2DArray.ResourceMinLODClamp = 0.0f;
+    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+        out.desc.Texture2DArray = {0u, 1u, 0u, clampArr(reqField1C, D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION), planeSlice, 0.0f};
         break;
-    }
     case D3D12_SRV_DIMENSION_TEXTURE2DMS:
-        out.desc.Texture2DMS.UnusedField_NothingToDefine = 0u;
+        out.desc.Texture2DMS = {0u};
         break;
-    case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY: {
-        const UINT arr = reqField14 ? reqField14 : (reqResDepthOrArray ? reqResDepthOrArray : 1u);
-        out.desc.Texture2DMSArray.FirstArraySlice = 0u;
-        out.desc.Texture2DMSArray.ArraySize = (std::max)(1u, (std::min)(arr, static_cast<UINT>(D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION)));
+    case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY:
+        out.desc.Texture2DMSArray = {0u, clampArr(reqField14, D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION)};
         break;
-    }
     case D3D12_SRV_DIMENSION_TEXTURE3D:
-        out.desc.Texture3D.MostDetailedMip = 0u;
-        out.desc.Texture3D.MipLevels = 1u;
-        out.desc.Texture3D.ResourceMinLODClamp = 0.0f;
+        out.desc.Texture3D = {0u, 1u, 0.0f};
         break;
     case D3D12_SRV_DIMENSION_TEXTURECUBE:
-        out.desc.TextureCube.MostDetailedMip = 0u;
-        out.desc.TextureCube.MipLevels = 1u;
-        out.desc.TextureCube.ResourceMinLODClamp = 0.0f;
+        out.desc.TextureCube = {0u, 1u, 0.0f};
         break;
     case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: {
         const UINT cubes = reqField1C ? reqField1C : (reqResDepthOrArray >= 6u ? (reqResDepthOrArray / 6u) : 1u);
-        out.desc.TextureCubeArray.MostDetailedMip = 0u;
-        out.desc.TextureCubeArray.MipLevels = 1u;
-        out.desc.TextureCubeArray.First2DArrayFace = 0u;
-        out.desc.TextureCubeArray.NumCubes = (std::max)(1u, (std::min)(cubes, static_cast<UINT>(D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION / 6u)));
-        out.desc.TextureCubeArray.ResourceMinLODClamp = 0.0f;
+        out.desc.TextureCubeArray = {
+            0u, 1u, 0u,
+            (std::max)(1u, (std::min)(cubes, static_cast<UINT>(D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION / 6u))),
+            0.0f};
         break;
     }
     default:
@@ -1698,6 +1931,22 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
     const UINT64 viewRequiredBytes = endElement * static_cast<UINT64>(elemBytes);
     const UINT64 neededBytes = (std::max)(resByteSize, viewRequiredBytes);
     const UINT64 viewByteSpan = static_cast<UINT64>(effectiveNumElements) * static_cast<UINT64>(elemBytes);
+    const auto finishBufferSrv = [&](Microsoft::WRL::ComPtr<ID3D12Resource> res,
+                                     UINT64 descFirstElem, UINT descNumElems, UINT metaNumElems,
+                                     UINT64 resolvedOffset, bool isFallback,
+                                     std::atomic<UINT64>& counter) noexcept -> HRESULT {
+        out.resource = std::move(res);
+        out.useDefaultDesc = false;
+        out.desc.Format = viewFmt;
+        out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        out.desc.Shader4ComponentMapping = mapping;
+        out.desc.Buffer = {descFirstElem, descNumElems, effectiveStride, effectiveFlags};
+        srv_backing::SetDecodedBufferMeta(
+            outBufMeta, titleAddr, resByteSize, effectiveFirstElement, metaNumElems,
+            effectiveStride, effectiveFlags, resolvedOffset, isFallback);
+        counter.fetch_add(1u, std::memory_order_relaxed);
+        return S_OK;
+    };
 
     // 1) Try registered native BUFFER at exact base or element-aligned enclosing offset.
     if (registry_) {
@@ -1739,24 +1988,13 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                         SUCCEEDED(resolved.native->GetHeapProperties(&heapProps, nullptr));
                     const bool isReadbackHeap = gotHeapProps && heapProps.Type == D3D12_HEAP_TYPE_READBACK;
                     if (!isReadbackHeap) {
-                    // Always keep views on their registered native buffer: uma_buffer_refresh
-                    // syncs CPU title writes into DEFAULT buffers and GPU UAV writes stay visible.
-                    const UINT64 adjustedFirst = effectiveFirstElement + (resolved.offset / elemBytes);
-                    out.resource = std::move(resolved.native);
-                    out.useDefaultDesc = false;
-                    out.desc.Format = viewFmt;
-                    out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                    out.desc.Shader4ComponentMapping = mapping;
-                    out.desc.Buffer = {adjustedFirst, effectiveNumElements, effectiveStride, effectiveFlags};
-                    srv_backing::SetDecodedBufferMeta(
-                        outBufMeta, titleAddr, resByteSize, effectiveFirstElement, effectiveNumElements,
-                        effectiveStride, effectiveFlags, resolved.offset, false);
-                    if (resolved.exactBase) {
-                        bufExact_.fetch_add(1u, std::memory_order_relaxed);
-                    } else {
-                        bufInterval_.fetch_add(1u, std::memory_order_relaxed);
-                    }
-                    return S_OK;
+                        // Always keep views on their registered native buffer: uma_buffer_refresh
+                        // syncs CPU title writes into DEFAULT buffers and GPU UAV writes stay visible.
+                        return finishBufferSrv(
+                            std::move(resolved.native),
+                            effectiveFirstElement + (resolved.offset / elemBytes),
+                            effectiveNumElements, effectiveNumElements, resolved.offset, false,
+                            resolved.exactBase ? bufExact_ : bufInterval_);
                     }
                 }
             } else if (resolved.proxy &&
@@ -1776,41 +2014,25 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                         bool gpuWrittenOrUnreadable =
                             ((origDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0);
                         if (!gpuWrittenOrUnreadable) {
-                            const auto lazyHeadProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(titleAddr, 1u);
-                            bool cpuReadable = lazyHeadProbe.readable;
-                            if (!cpuReadable) {
-                                const UINT64 aliased = TranslateScarlettUmaAlias(titleAddr);
-                                if (aliased != 0ull && aliased != titleAddr) {
-                                    cpuReadable = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(aliased, 1u).readable;
-                                }
-                            }
+                            UINT64 unusedVa = 0ull;
+                            bool cpuReadable = false;
+                            srv_backing::ResolveUmaProbeAddressWithAlias(titleAddr, 1u, unusedVa, cpuReadable);
                             gpuWrittenOrUnreadable = !cpuReadable;
                         }
                         if (gpuWrittenOrUnreadable) {
-                        if (ID3D12Resource* nat = sr->EnsureNative()) {
-                            const D3D12_RESOURCE_DESC natDesc = nat->GetDesc();
-                            if (natDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-                                !(natDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
-                                resolved.offset <= natDesc.Width &&
-                                viewRequiredBytes <= natDesc.Width - resolved.offset) {
-                                const UINT64 adjustedFirst = effectiveFirstElement + (resolved.offset / elemBytes);
-                                out.resource = nat;
-                                out.useDefaultDesc = false;
-                                out.desc.Format = viewFmt;
-                                out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                                out.desc.Shader4ComponentMapping = mapping;
-                                out.desc.Buffer = {adjustedFirst, effectiveNumElements, effectiveStride, effectiveFlags};
-                                srv_backing::SetDecodedBufferMeta(
-                                    outBufMeta, titleAddr, resByteSize, effectiveFirstElement, effectiveNumElements,
-                                    effectiveStride, effectiveFlags, resolved.offset, false);
-                                if (resolved.exactBase) {
-                                    bufExact_.fetch_add(1u, std::memory_order_relaxed);
-                                } else {
-                                    bufInterval_.fetch_add(1u, std::memory_order_relaxed);
+                            if (ID3D12Resource* nat = sr->EnsureNative()) {
+                                const D3D12_RESOURCE_DESC natDesc = nat->GetDesc();
+                                if (natDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+                                    !(natDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
+                                    resolved.offset <= natDesc.Width &&
+                                    viewRequiredBytes <= natDesc.Width - resolved.offset) {
+                                    return finishBufferSrv(
+                                        nat,
+                                        effectiveFirstElement + (resolved.offset / elemBytes),
+                                        effectiveNumElements, effectiveNumElements, resolved.offset, false,
+                                        resolved.exactBase ? bufExact_ : bufInterval_);
                                 }
-                                return S_OK;
                             }
-                        }
                         }
                     }
                 }
@@ -1846,10 +2068,9 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
         out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
         out.desc.Shader4ComponentMapping = mapping;
         out.desc.Buffer = {taggedFirstElement, 1u, effectiveStride, effectiveFlags};
-        if (outBufMeta) {
-            *outBufMeta = {titleAddr, resByteSize, effectiveFirstElement, effectiveNumElements, effectiveStride,
-                           static_cast<UINT>(effectiveFlags), 0ull, true};
-        }
+        srv_backing::SetDecodedBufferMeta(
+            outBufMeta, titleAddr, resByteSize, effectiveFirstElement, effectiveNumElements,
+            effectiveStride, effectiveFlags, 0ull, true);
         return true;
     };
 
@@ -1871,22 +2092,26 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                 Microsoft::WRL::ComPtr<ID3D12Resource> slabBuf;
                 UINT64 slabFirstElem = 0ull;
                 const UINT64 slabOwnerEpoch = umaTextureResolverEpoch_.load(std::memory_order_acquire);
+                static const srv_backing::UmaBufferSlabPool::QueryEvictFn queryEvict =
+                    [](const void* ownerPtr, TextureEvictionFn& outFn, void*& outCtx) noexcept {
+                        outFn = nullptr;
+                        outCtx = nullptr;
+                        if (!ownerPtr) {
+                            return;
+                        }
+                        const auto* resolver = static_cast<const ScarlettSrvBackingResolver*>(ownerPtr);
+                        std::lock_guard<std::mutex> lock(resolver->mutex_);
+                        outFn = resolver->textureEvictionFn_;
+                        outCtx = resolver->textureEvictionCtx_;
+                    };
                 if (effectiveNumElems > 0u && sliceBytes > 0ull &&
                     srv_backing::UmaBufferSlabPool::Instance().Acquire(
-                        this, device_.Get(), slabOwnerEpoch,
+                        this, device_.Get(), slabOwnerEpoch, queryEvict,
                         cpuWindowAddr, sliceBytes, elemBytes, effectiveFlags, slabBuf, slabFirstElem) &&
                     slabBuf) {
-                    out.resource = std::move(slabBuf);
-                    out.useDefaultDesc = false;
-                    out.desc.Format = viewFmt;
-                    out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                    out.desc.Shader4ComponentMapping = mapping;
-                    out.desc.Buffer = {slabFirstElem, effectiveNumElems, effectiveStride, effectiveFlags};
-                    srv_backing::SetDecodedBufferMeta(
-                        outBufMeta, titleAddr, resByteSize, effectiveFirstElement, effectiveNumElems,
-                        effectiveStride, effectiveFlags, 0ull, false);
-                    bufUmaUpload_.fetch_add(1u, std::memory_order_relaxed);
-                    return S_OK;
+                    return finishBufferSrv(
+                        std::move(slabBuf), slabFirstElem, effectiveNumElems, effectiveNumElems,
+                        0ull, false, bufUmaUpload_);
                 }
             }
         }
@@ -1912,52 +2137,21 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                 pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(cpuWindowAddr, static_cast<size_t>(sliceBytes)).readable) {
                 Microsoft::WRL::ComPtr<ID3D12Resource> uploadBuf;
                 if (SUCCEEDED(GetOrCreateUploadBuffer(cpuWindowAddr, sliceBytes, uploadBuf)) && uploadBuf) {
-                    out.resource = std::move(uploadBuf);
-                    out.useDefaultDesc = false;
-                    out.desc.Format = viewFmt;
-                    out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                    out.desc.Shader4ComponentMapping = mapping;
-                    out.desc.Buffer = {0ull, count, effectiveStride, effectiveFlags};
-                    srv_backing::SetDecodedBufferMeta(
-                        outBufMeta, titleAddr, resByteSize, effectiveFirstElement, count,
-                        effectiveStride, effectiveFlags, 0ull, false);
-                    bufUmaUpload_.fetch_add(1u, std::memory_order_relaxed);
-                    return S_OK;
+                    return finishBufferSrv(std::move(uploadBuf), 0ull, count, count, 0ull, false, bufUmaUpload_);
                 }
             }
         }
     }
     if ((!preferWindowedUpload || !allowUmaBufferSlab) && neededBytes <= kMaxSingleUmaBufferBytes) {
         UINT64 cpuBaseAddr = titleAddr;
-        const auto baseProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(cpuBaseAddr, 1u);
-        bool readable = baseProbe.readable;
-        if (readable && baseProbe.cpuVa != 0ull) {
-            cpuBaseAddr = baseProbe.cpuVa;
-        }
-        if (!readable) {
-            const UINT64 aliased = TranslateScarlettUmaAlias(titleAddr);
-            if (aliased != 0ull && aliased != titleAddr) {
-                const auto aliasProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(aliased, 1u);
-                if (aliasProbe.readable) {
-                    cpuBaseAddr = aliasProbe.cpuVa ? aliasProbe.cpuVa : aliased;
-                    readable = true;
-                }
-            }
-        }
+        bool readable = false;
+        srv_backing::ResolveUmaProbeAddressWithAlias(titleAddr, 1u, cpuBaseAddr, readable);
         if (readable) {
             Microsoft::WRL::ComPtr<ID3D12Resource> uploadBuf;
             if (SUCCEEDED(GetOrCreateUploadBuffer(cpuBaseAddr, neededBytes, uploadBuf)) && uploadBuf) {
-                out.resource = std::move(uploadBuf);
-                out.useDefaultDesc = false;
-                out.desc.Format = viewFmt;
-                out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                out.desc.Shader4ComponentMapping = mapping;
-                out.desc.Buffer = {effectiveFirstElement, effectiveNumElements, effectiveStride, effectiveFlags};
-                srv_backing::SetDecodedBufferMeta(
-                    outBufMeta, titleAddr, resByteSize, effectiveFirstElement, effectiveNumElements,
-                    effectiveStride, effectiveFlags, 0ull, false);
-                bufUmaUpload_.fetch_add(1u, std::memory_order_relaxed);
-                return S_OK;
+                return finishBufferSrv(
+                    std::move(uploadBuf), effectiveFirstElement, effectiveNumElements,
+                    effectiveNumElements, 0ull, false, bufUmaUpload_);
             }
         }
     } else {
@@ -1979,17 +2173,9 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                 sliceBytes <= kMaxSingleUmaBufferBytes) {
                 Microsoft::WRL::ComPtr<ID3D12Resource> uploadBuf;
                 if (SUCCEEDED(GetOrCreateUploadBuffer(cpuWindowAddr, sliceBytes, uploadBuf)) && uploadBuf) {
-                    out.resource = std::move(uploadBuf);
-                    out.useDefaultDesc = false;
-                    out.desc.Format = viewFmt;
-                    out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                    out.desc.Shader4ComponentMapping = mapping;
-                    out.desc.Buffer = {0ull, effectiveNumElems, effectiveStride, effectiveFlags};
-                    srv_backing::SetDecodedBufferMeta(
-                        outBufMeta, titleAddr, resByteSize, effectiveFirstElement, effectiveNumElems,
-                        effectiveStride, effectiveFlags, 0ull, false);
-                    bufUmaUpload_.fetch_add(1u, std::memory_order_relaxed);
-                    return S_OK;
+                    return finishBufferSrv(
+                        std::move(uploadBuf), 0ull, effectiveNumElems, effectiveNumElems,
+                        0ull, false, bufUmaUpload_);
                 }
             }
         }
@@ -2008,17 +2194,9 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
         return FAILED(fbHr) ? fbHr : E_FAIL;
     }
     const UINT maxElems = static_cast<UINT>((std::max)(1ull, kFallbackBufferBytes / elemBytes));
-    out.resource = std::move(fallback);
-    out.useDefaultDesc = false;
-    out.desc.Format = viewFmt;
-    out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-    out.desc.Shader4ComponentMapping = mapping;
-    out.desc.Buffer = {0ull, (std::min)(effectiveNumElements, maxElems), effectiveStride, effectiveFlags};
-    srv_backing::SetDecodedBufferMeta(
-        outBufMeta, titleAddr, resByteSize, effectiveFirstElement, effectiveNumElements,
-        effectiveStride, effectiveFlags, 0ull, true);
-    bufFallback_.fetch_add(1u, std::memory_order_relaxed);
-    return S_OK;
+    return finishBufferSrv(
+        std::move(fallback), 0ull, (std::min)(effectiveNumElements, maxElems),
+        effectiveNumElements, 0ull, true, bufFallback_);
 }
 
 HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(

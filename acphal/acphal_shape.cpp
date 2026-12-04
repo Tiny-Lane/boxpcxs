@@ -62,6 +62,125 @@ bool PatchScarlettHwContextWords(uint32_t* rawWords,
     }
 }
 
+template <typename VoiceBuf>
+void ResetScarlettVoiceInputs(VoiceBuf& vbuf, uint32_t bit0, uint32_t bit1, bool resetControl) noexcept
+{
+    vbuf.pendingPcm.clear();
+    vbuf.pendingOffset = 0u;
+    vbuf.lastIn0Addr = APU_INVALID_ADDRESS;
+    vbuf.lastIn0Bytes = 0u;
+    vbuf.in0ConsumedPackets = 0u;
+    vbuf.in0BitOffset = bit0;
+    vbuf.in0Exhausted = false;
+    vbuf.lastIn1Addr = APU_INVALID_ADDRESS;
+    vbuf.lastIn1Bytes = 0u;
+    vbuf.in1ConsumedPackets = 0u;
+    vbuf.in1BitOffset = bit1;
+    vbuf.in1Exhausted = false;
+    vbuf.lastIn0Header.fill(0u);
+    vbuf.lastIn1Header.fill(0u);
+    vbuf.decodedOnce = false;
+    if (resetControl) {
+        vbuf.activeInputSlot = 0u;
+        vbuf.subframeSkip = 0u;
+        vbuf.loopCount = 0u;
+    }
+}
+
+template <typename VoiceBuf>
+void CompactPendingPcm(VoiceBuf& vbuf) noexcept
+{
+    if (vbuf.pendingOffset >= vbuf.pendingPcm.size()) {
+        vbuf.pendingPcm.clear();
+        vbuf.pendingOffset = 0u;
+    } else if (vbuf.pendingOffset >= 4096u) {
+        const size_t rem = vbuf.pendingPcm.size() - vbuf.pendingOffset;
+        std::memmove(vbuf.pendingPcm.data(), vbuf.pendingPcm.data() + vbuf.pendingOffset, rem);
+        vbuf.pendingPcm.resize(rem);
+        vbuf.pendingOffset = 0u;
+    }
+}
+
+template <typename VoiceBuf>
+void AppendDecodedPcm(VoiceBuf& vbuf, const std::vector<int16_t>& pcm, uint32_t channels,
+                      bool& anyNonZero, uint64_t& decodedFramesTotal, bool tapEnabled)
+{
+    if (!anyNonZero) {
+        for (int16_t s : pcm) {
+            if (s != 0) {
+                anyNonZero = true;
+                break;
+            }
+        }
+    }
+    const size_t rawBytes = pcm.size() * sizeof(int16_t);
+    const size_t prevSize = vbuf.pendingPcm.size();
+    vbuf.pendingPcm.resize(prevSize + rawBytes);
+    std::memcpy(vbuf.pendingPcm.data() + prevSize, pcm.data(), rawBytes);
+    decodedFramesTotal += static_cast<uint64_t>(pcm.size() / channels);
+    if (tapEnabled) {
+        vbuf.tapScratch.insert(vbuf.tapScratch.end(), pcm.begin(), pcm.end());
+    }
+}
+
+bool WriteRingChunks(uint8_t* outVirt, uint32_t ringSize, uint32_t writeOff,
+                     const uint8_t* src, uint32_t toWrite) noexcept
+{
+    const uint32_t firstChunk = (std::min)(toWrite, ringSize - writeOff);
+    const uint32_t secondChunk = toWrite - firstChunk;
+    return SafeCopyBytes(outVirt + writeOff, src, firstChunk) &&
+           (secondChunk == 0u || SafeCopyBytes(outVirt, src + firstChunk, secondChunk));
+}
+
+const uint8_t* ProbeHwInputSlot(
+    const ApuHeapManager::PinnedRanges& pinned, bool useBuf, APU_ADDRESS apuIn, uint32_t inBytes,
+    uint32_t slotIdx, uint32_t opcode, uint32_t ctxCurBuf, uint32_t ctxReadBit, bool decodedOnce,
+    APU_ADDRESS& lastAddr, uint32_t& lastBytes, std::array<uint8_t, 16>& lastHdr,
+    uint32_t& consumedPackets, uint32_t& bitOffset, bool& exhausted, bool& inDone) noexcept
+{
+    if (!useBuf) return nullptr;
+    const AllocRecord* const rec = pinned.Find(apuIn, inBytes);
+    if (!rec || rec->shapeContext) {
+        inDone = true;
+        return nullptr;
+    }
+    const auto* const candidate = reinterpret_cast<const uint8_t*>(rec->virtStart + (apuIn - rec->apuStart));
+    std::array<uint8_t, 16> hdr{};
+    if (!SafeCopyBytes(hdr.data(), candidate, hdr.size())) {
+        inDone = true;
+        return nullptr;
+    }
+    if (!decodedOnce || lastAddr != apuIn || lastBytes != inBytes || lastHdr != hdr || exhausted) {
+        lastAddr = apuIn;
+        lastBytes = inBytes;
+        lastHdr = hdr;
+        consumedPackets = 0u;
+        exhausted = false;
+        if (opcode != 5u) {
+            bitOffset = (ctxCurBuf == slotIdx && ctxReadBit < inBytes * 8u) ? ctxReadBit : 0u;
+        }
+    }
+    return candidate;
+}
+
+void SyncSynthInputSlot(
+    const uint8_t* inVirt, APU_ADDRESS apuIn, uint32_t inBytes, uint32_t inPackets,
+    uint32_t readOffBits, bool decodedOnce, APU_ADDRESS& lastAddr, uint32_t& lastBytes,
+    std::array<uint8_t, 16>& lastHdr, uint32_t& consumedPackets) noexcept
+{
+    if (!inVirt) return;
+    const UINT32 startPkt = (std::min)(inPackets, (readOffBits / 8u) / 2048u);
+    std::array<uint8_t, 16> hdr{};
+    if (startPkt < inPackets && SafeCopyBytes(hdr.data(), inVirt + static_cast<size_t>(startPkt) * 2048u, hdr.size())) {
+        if (!decodedOnce || lastAddr != apuIn || lastBytes != inBytes || lastHdr != hdr) {
+            lastAddr = apuIn;
+            lastBytes = inBytes;
+            lastHdr = hdr;
+            consumedPackets = startPkt;
+        }
+    }
+}
+
 } // namespace
 
 ShapeContextManager& ShapeContextManager::Instance() noexcept
@@ -286,24 +405,7 @@ bool ShapeContextManager::HandleScarlettXmaCommand(UINT32 opcode, UINT32 voiceId
                 remaining = activeScarlettVoiceCount_.fetch_sub(1u, std::memory_order_relaxed) - 1u;
             }
             // Keep decoder and scratch vector capacities warm across stop/restart cycles.
-            vbuf.pendingPcm.clear();
-            vbuf.pendingOffset = 0u;
-            vbuf.lastIn0Addr = APU_INVALID_ADDRESS;
-            vbuf.lastIn0Bytes = 0u;
-            vbuf.in0ConsumedPackets = 0u;
-            vbuf.in0BitOffset = 0u;
-            vbuf.in0Exhausted = false;
-            vbuf.lastIn1Addr = APU_INVALID_ADDRESS;
-            vbuf.lastIn1Bytes = 0u;
-            vbuf.in1ConsumedPackets = 0u;
-            vbuf.in1BitOffset = 0u;
-            vbuf.in1Exhausted = false;
-            vbuf.activeInputSlot = 0u;
-            vbuf.subframeSkip = 0u;
-            vbuf.loopCount = 0u;
-            vbuf.lastIn0Header.fill(0u);
-            vbuf.lastIn1Header.fill(0u);
-            vbuf.decodedOnce = false;
+            ResetScarlettVoiceInputs(vbuf, 0u, 0u, /*resetControl=*/true);
         }
         AudioHostController::Instance().ReleaseTapVoice(voiceIdx);
         if (wasActive) {
@@ -443,21 +545,9 @@ bool ShapeContextManager::HandleScarlettXmaCommand(UINT32 opcode, UINT32 voiceId
         }
 
         if (opcode == 5u) {
-            vbuf.pendingPcm.clear();
-            vbuf.pendingOffset = 0u;
-            vbuf.lastIn0Addr = APU_INVALID_ADDRESS;
-            vbuf.lastIn0Bytes = 0u;
-            vbuf.in0ConsumedPackets = 0u;
-            vbuf.in0BitOffset = (ctxCurBuf == 0u) ? ctxReadBit : 0u;
-            vbuf.in0Exhausted = false;
-            vbuf.lastIn1Addr = APU_INVALID_ADDRESS;
-            vbuf.lastIn1Bytes = 0u;
-            vbuf.in1ConsumedPackets = 0u;
-            vbuf.in1BitOffset = (ctxCurBuf == 1u) ? ctxReadBit : 0u;
-            vbuf.in1Exhausted = false;
-            vbuf.lastIn0Header.fill(0u);
-            vbuf.lastIn1Header.fill(0u);
-            vbuf.decodedOnce = false;
+            ResetScarlettVoiceInputs(
+                vbuf, (ctxCurBuf == 0u) ? ctxReadBit : 0u, (ctxCurBuf == 1u) ? ctxReadBit : 0u,
+                /*resetControl=*/false);
             if (vbuf.decoder.IsInitialized() && vbuf.sampleRate == sampleRate && vbuf.channels == channels) {
                 (void)vbuf.decoder.Reset();
             } else {
@@ -473,11 +563,7 @@ bool ShapeContextManager::HandleScarlettXmaCommand(UINT32 opcode, UINT32 voiceId
                 vbuf.activeInputSlot = 1u;
             } else {
                 vbuf.activeInputSlot = in0Valid ? 0u : 1u;
-                if (vbuf.activeInputSlot == 0u) {
-                    vbuf.in0BitOffset = ctxReadBit;
-                } else {
-                    vbuf.in1BitOffset = ctxReadBit;
-                }
+                (vbuf.activeInputSlot == 0u ? vbuf.in0BitOffset : vbuf.in1BitOffset) = ctxReadBit;
             }
         } else if (!vbuf.decoder.IsInitialized() || vbuf.sampleRate != sampleRate || vbuf.channels != channels) {
             (void)vbuf.decoder.Initialize(sampleRate, channels);
@@ -490,15 +576,7 @@ bool ShapeContextManager::HandleScarlettXmaCommand(UINT32 opcode, UINT32 voiceId
             vbuf.loopCount = ctxLoopCount;
         }
 
-        if (vbuf.pendingOffset >= vbuf.pendingPcm.size()) {
-            vbuf.pendingPcm.clear();
-            vbuf.pendingOffset = 0u;
-        } else if (vbuf.pendingOffset >= 4096u) {
-            const size_t rem = vbuf.pendingPcm.size() - vbuf.pendingOffset;
-            std::memmove(vbuf.pendingPcm.data(), vbuf.pendingPcm.data() + vbuf.pendingOffset, rem);
-            vbuf.pendingPcm.resize(rem);
-            vbuf.pendingOffset = 0u;
-        }
+        CompactPendingPcm(vbuf);
 
         bool clearIn0Valid = false;
         bool clearIn1Valid = false;
@@ -547,63 +625,14 @@ bool ShapeContextManager::HandleScarlettXmaCommand(UINT32 opcode, UINT32 voiceId
                     }
                 }
 
-                const uint8_t* in0Virt = nullptr;
-                if (useBuf0) {
-                    const AllocRecord* const in0Rec = pinned.Find(apuIn0, in0Bytes);
-                    if (!in0Rec || in0Rec->shapeContext) {
-                        in0Done = true;
-                    } else {
-                        const auto* const candidate0 = reinterpret_cast<const uint8_t*>(
-                            in0Rec->virtStart + (apuIn0 - in0Rec->apuStart));
-                        std::array<uint8_t, 16> hdr0{};
-                        if (SafeCopyBytes(hdr0.data(), candidate0, hdr0.size())) {
-                            in0Virt = candidate0;
-                            if (!vbuf.decodedOnce || vbuf.lastIn0Addr != apuIn0 ||
-                                vbuf.lastIn0Bytes != in0Bytes || vbuf.lastIn0Header != hdr0 ||
-                                vbuf.in0Exhausted) {
-                                vbuf.lastIn0Addr = apuIn0;
-                                vbuf.lastIn0Bytes = in0Bytes;
-                                vbuf.lastIn0Header = hdr0;
-                                vbuf.in0ConsumedPackets = 0u;
-                                vbuf.in0Exhausted = false;
-                                if (opcode != 5u) {
-                                    vbuf.in0BitOffset = (ctxCurBuf == 0u && ctxReadBit < in0Bytes * 8u) ? ctxReadBit : 0u;
-                                }
-                            }
-                        } else {
-                            in0Done = true;
-                        }
-                    }
-                }
-
-                const uint8_t* in1Virt = nullptr;
-                if (useBuf1) {
-                    const AllocRecord* const in1Rec = pinned.Find(apuIn1, in1Bytes);
-                    if (!in1Rec || in1Rec->shapeContext) {
-                        in1Done = true;
-                    } else {
-                        const auto* const candidate1 = reinterpret_cast<const uint8_t*>(
-                            in1Rec->virtStart + (apuIn1 - in1Rec->apuStart));
-                        std::array<uint8_t, 16> hdr1{};
-                        if (SafeCopyBytes(hdr1.data(), candidate1, hdr1.size())) {
-                            in1Virt = candidate1;
-                            if (!vbuf.decodedOnce || vbuf.lastIn1Addr != apuIn1 ||
-                                vbuf.lastIn1Bytes != in1Bytes || vbuf.lastIn1Header != hdr1 ||
-                                vbuf.in1Exhausted) {
-                                vbuf.lastIn1Addr = apuIn1;
-                                vbuf.lastIn1Bytes = in1Bytes;
-                                vbuf.lastIn1Header = hdr1;
-                                vbuf.in1ConsumedPackets = 0u;
-                                vbuf.in1Exhausted = false;
-                                if (opcode != 5u) {
-                                    vbuf.in1BitOffset = (ctxCurBuf == 1u && ctxReadBit < in1Bytes * 8u) ? ctxReadBit : 0u;
-                                }
-                            }
-                        } else {
-                            in1Done = true;
-                        }
-                    }
-                }
+                const uint8_t* const in0Virt = ProbeHwInputSlot(
+                    pinned, useBuf0, apuIn0, in0Bytes, 0u, opcode, ctxCurBuf, ctxReadBit, vbuf.decodedOnce,
+                    vbuf.lastIn0Addr, vbuf.lastIn0Bytes, vbuf.lastIn0Header,
+                    vbuf.in0ConsumedPackets, vbuf.in0BitOffset, vbuf.in0Exhausted, in0Done);
+                const uint8_t* const in1Virt = ProbeHwInputSlot(
+                    pinned, useBuf1, apuIn1, in1Bytes, 1u, opcode, ctxCurBuf, ctxReadBit, vbuf.decodedOnce,
+                    vbuf.lastIn1Addr, vbuf.lastIn1Bytes, vbuf.lastIn1Header,
+                    vbuf.in1ConsumedPackets, vbuf.in1BitOffset, vbuf.in1Exhausted, in1Done);
 
                 in0Done = in0Done || vbuf.in0Exhausted || (in0Virt == nullptr);
                 in1Done = in1Done || vbuf.in1Exhausted || (in1Virt == nullptr);
@@ -668,47 +697,24 @@ bool ShapeContextManager::HandleScarlettXmaCommand(UINT32 opcode, UINT32 voiceId
                         vbuf.loopCount = cursor.loopCount;
                         stateDirty = true;
 
-                        if (curSlot == 0u) {
-                            vbuf.in0BitOffset = cursor.bitOffset;
-                            vbuf.in0ConsumedPackets = cursor.bitOffset / 16384u;
-                            if (cursor.reachedEnd || !audio::Succeeded(decSt)) {
-                                clearIn0Valid = true;
-                                vbuf.in0ConsumedPackets = 0u;
-                                vbuf.in0BitOffset = 0u;
-                                vbuf.in0Exhausted = true;
-                                in0Done = true;
-                                vbuf.activeInputSlot = 1u;
-                            }
-                        } else {
-                            vbuf.in1BitOffset = cursor.bitOffset;
-                            vbuf.in1ConsumedPackets = cursor.bitOffset / 16384u;
-                            if (cursor.reachedEnd || !audio::Succeeded(decSt)) {
-                                clearIn1Valid = true;
-                                vbuf.in1ConsumedPackets = 0u;
-                                vbuf.in1BitOffset = 0u;
-                                vbuf.in1Exhausted = true;
-                                in1Done = true;
-                                vbuf.activeInputSlot = 0u;
-                            }
+                        auto& slotBitOff = (curSlot == 0u) ? vbuf.in0BitOffset : vbuf.in1BitOffset;
+                        auto& slotConsumed = (curSlot == 0u) ? vbuf.in0ConsumedPackets : vbuf.in1ConsumedPackets;
+                        auto& slotExhausted = (curSlot == 0u) ? vbuf.in0Exhausted : vbuf.in1Exhausted;
+                        auto& slotDone = (curSlot == 0u) ? in0Done : in1Done;
+                        auto& slotClearValid = (curSlot == 0u) ? clearIn0Valid : clearIn1Valid;
+                        slotBitOff = cursor.bitOffset;
+                        slotConsumed = cursor.bitOffset / 16384u;
+                        if (cursor.reachedEnd || !audio::Succeeded(decSt)) {
+                            slotClearValid = true;
+                            slotConsumed = 0u;
+                            slotBitOff = 0u;
+                            slotExhausted = true;
+                            slotDone = true;
+                            vbuf.activeInputSlot = 1u - curSlot;
                         }
 
                         if (audio::Succeeded(decSt) && !pcm.empty()) {
-                            if (!anyNonZero) {
-                                for (int16_t s : pcm) {
-                                    if (s != 0) {
-                                        anyNonZero = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            const size_t rawBytes = pcm.size() * sizeof(int16_t);
-                            const size_t prevSize = vbuf.pendingPcm.size();
-                            vbuf.pendingPcm.resize(prevSize + rawBytes);
-                            std::memcpy(vbuf.pendingPcm.data() + prevSize, pcm.data(), rawBytes);
-                            decodedFramesTotal += static_cast<uint64_t>(pcm.size() / channels);
-                            if (tapEnabled) {
-                                vbuf.tapScratch.insert(vbuf.tapScratch.end(), pcm.begin(), pcm.end());
-                            }
+                            AppendDecodedPcm(vbuf, pcm, channels, anyNonZero, decodedFramesTotal, tapEnabled);
                         } else if (!cursor.reachedEnd) {
                             // Avoid spinning if decoder made no progress on malformed input.
                             break;
@@ -735,12 +741,8 @@ bool ShapeContextManager::HandleScarlettXmaCommand(UINT32 opcode, UINT32 voiceId
                     const uint32_t blocksToWrite = (std::min)(freeBlocks, availBlocks);
                     if (blocksToWrite > 0u) {
                         const uint32_t toWrite = blocksToWrite * 256u;
-                        const uint32_t writeOff = writeBlock * 256u;
-                        const uint32_t firstChunk = (std::min)(toWrite, ringSize - writeOff);
-                        const uint32_t secondChunk = toWrite - firstChunk;
-                        if (SafeCopyBytes(outVirt + writeOff, vbuf.pendingPcm.data() + vbuf.pendingOffset, firstChunk) &&
-                            (secondChunk == 0u ||
-                             SafeCopyBytes(outVirt, vbuf.pendingPcm.data() + vbuf.pendingOffset + firstChunk, secondChunk))) {
+                        if (WriteRingChunks(outVirt, ringSize, writeBlock * 256u,
+                                            vbuf.pendingPcm.data() + vbuf.pendingOffset, toWrite)) {
                             writeBlock = (writeBlock + blocksToWrite) % outBufBlocks;
                             vbuf.pendingOffset += toWrite;
                             outBufValid = (writeBlock != readBlock);
@@ -865,17 +867,7 @@ bool ShapeContextManager::HandleScarlettXmaCommand(UINT32 opcode, UINT32 voiceId
                     vbuf.decodeScratch.reserve(4096u);
                 }
                 if (opcode == 5u) {
-                    vbuf.pendingPcm.clear();
-                    vbuf.pendingOffset = 0u;
-                    vbuf.lastIn0Addr = APU_INVALID_ADDRESS;
-                    vbuf.lastIn0Bytes = 0u;
-                    vbuf.in0ConsumedPackets = 0u;
-                    vbuf.lastIn1Addr = APU_INVALID_ADDRESS;
-                    vbuf.lastIn1Bytes = 0u;
-                    vbuf.in1ConsumedPackets = 0u;
-                    vbuf.lastIn0Header.fill(0u);
-                    vbuf.lastIn1Header.fill(0u);
-                    vbuf.decodedOnce = false;
+                    ResetScarlettVoiceInputs(vbuf, 0u, 0u, /*resetControl=*/false);
                     if (vbuf.decoder.IsInitialized() && vbuf.sampleRate == sampleRate && vbuf.channels == channels) {
                         (void)vbuf.decoder.Reset();
                     } else {
@@ -890,15 +882,7 @@ bool ShapeContextManager::HandleScarlettXmaCommand(UINT32 opcode, UINT32 voiceId
                     vbuf.sampleRate = sampleRate;
                 }
 
-                if (vbuf.pendingOffset >= vbuf.pendingPcm.size()) {
-                    vbuf.pendingPcm.clear();
-                    vbuf.pendingOffset = 0u;
-                } else if (vbuf.pendingOffset >= 4096u) {
-                    const size_t rem = vbuf.pendingPcm.size() - vbuf.pendingOffset;
-                    std::memmove(vbuf.pendingPcm.data(), vbuf.pendingPcm.data() + vbuf.pendingOffset, rem);
-                    vbuf.pendingPcm.resize(rem);
-                    vbuf.pendingOffset = 0u;
-                }
+                CompactPendingPcm(vbuf);
 
                 const UINT32 ringSize = ctx.outputBufferBytes;
                 const UINT32 frameBytes = static_cast<UINT32>(sizeof(int16_t) * (std::max)(1u, vbuf.channels));
@@ -928,32 +912,12 @@ bool ShapeContextManager::HandleScarlettXmaCommand(UINT32 opcode, UINT32 voiceId
                 const UINT32 in0Packets = ctx.inputBuffer0Bytes / 2048u;
                 const UINT32 in1Packets = ctx.inputBuffer1Bytes / 2048u;
 
-                if (in0Virt) {
-                    const UINT32 startPkt = (std::min)(in0Packets, (ctx.inputBuffer0ReadOffsetBits / 8u) / 2048u);
-                    std::array<uint8_t, 16> hdr0{};
-                    if (startPkt < in0Packets && SafeCopyBytes(hdr0.data(), in0Virt + static_cast<size_t>(startPkt) * 2048u, hdr0.size())) {
-                        if (!vbuf.decodedOnce || vbuf.lastIn0Addr != ctx.apuInputBuffer0 ||
-                            vbuf.lastIn0Bytes != ctx.inputBuffer0Bytes || vbuf.lastIn0Header != hdr0) {
-                            vbuf.lastIn0Addr = ctx.apuInputBuffer0;
-                            vbuf.lastIn0Bytes = ctx.inputBuffer0Bytes;
-                            vbuf.lastIn0Header = hdr0;
-                            vbuf.in0ConsumedPackets = startPkt;
-                        }
-                    }
-                }
-                if (in1Virt) {
-                    const UINT32 startPkt = (std::min)(in1Packets, (ctx.inputBuffer1ReadOffsetBits / 8u) / 2048u);
-                    std::array<uint8_t, 16> hdr1{};
-                    if (startPkt < in1Packets && SafeCopyBytes(hdr1.data(), in1Virt + static_cast<size_t>(startPkt) * 2048u, hdr1.size())) {
-                        if (!vbuf.decodedOnce || vbuf.lastIn1Addr != ctx.apuInputBuffer1 ||
-                            vbuf.lastIn1Bytes != ctx.inputBuffer1Bytes || vbuf.lastIn1Header != hdr1) {
-                            vbuf.lastIn1Addr = ctx.apuInputBuffer1;
-                            vbuf.lastIn1Bytes = ctx.inputBuffer1Bytes;
-                            vbuf.lastIn1Header = hdr1;
-                            vbuf.in1ConsumedPackets = startPkt;
-                        }
-                    }
-                }
+                SyncSynthInputSlot(in0Virt, ctx.apuInputBuffer0, ctx.inputBuffer0Bytes, in0Packets,
+                                   ctx.inputBuffer0ReadOffsetBits, vbuf.decodedOnce, vbuf.lastIn0Addr,
+                                   vbuf.lastIn0Bytes, vbuf.lastIn0Header, vbuf.in0ConsumedPackets);
+                SyncSynthInputSlot(in1Virt, ctx.apuInputBuffer1, ctx.inputBuffer1Bytes, in1Packets,
+                                   ctx.inputBuffer1ReadOffsetBits, vbuf.decodedOnce, vbuf.lastIn1Addr,
+                                   vbuf.lastIn1Bytes, vbuf.lastIn1Header, vbuf.in1ConsumedPackets);
 
                 bool in0Done = (in0Virt == nullptr) || (vbuf.in0ConsumedPackets >= in0Packets);
                 bool in1Done = (in1Virt == nullptr) || (vbuf.in1ConsumedPackets >= in1Packets);
@@ -965,35 +929,19 @@ bool ShapeContextManager::HandleScarlettXmaCommand(UINT32 opcode, UINT32 voiceId
                     while ((vbuf.pendingPcm.size() - vbuf.pendingOffset) < static_cast<size_t>(freeSpace) && (!in0Done || !in1Done)) {
                         const uint32_t curSlot = (!in0Done) ? 0u : 1u;
                         const uint8_t* const srcBase = (curSlot == 0u) ? in0Virt : in1Virt;
-                        const UINT32 pktIdx = (curSlot == 0u) ? vbuf.in0ConsumedPackets : vbuf.in1ConsumedPackets;
-                        if (!srcBase || !SafeCopyBytes(pktBuf.data(), srcBase + static_cast<size_t>(pktIdx) * 2048u, 2048u)) {
-                            if (curSlot == 0u) in0Done = true; else in1Done = true;
+                        auto& slotConsumed = (curSlot == 0u) ? vbuf.in0ConsumedPackets : vbuf.in1ConsumedPackets;
+                        auto& slotDone = (curSlot == 0u) ? in0Done : in1Done;
+                        const UINT32 slotPackets = (curSlot == 0u) ? in0Packets : in1Packets;
+                        if (!srcBase || !SafeCopyBytes(pktBuf.data(), srcBase + static_cast<size_t>(slotConsumed) * 2048u, 2048u)) {
+                            slotDone = true;
                             continue;
                         }
-                        if (curSlot == 0u) {
-                            ++vbuf.in0ConsumedPackets;
-                            if (vbuf.in0ConsumedPackets >= in0Packets) in0Done = true;
-                        } else {
-                            ++vbuf.in1ConsumedPackets;
-                            if (vbuf.in1ConsumedPackets >= in1Packets) in1Done = true;
-                        }
+                        if (++slotConsumed >= slotPackets) slotDone = true;
                         audio::DecodeResult dr{};
                         const audio::AudioStatus decSt = vbuf.decoder.DecodePackets(pktBuf.data(), 1u, pcm, &dr);
                         vbuf.decodedOnce = true;
                         if (audio::Succeeded(decSt) && !pcm.empty()) {
-                            if (!synthAnyNonZero) {
-                                for (int16_t s : pcm) {
-                                    if (s != 0) {
-                                        synthAnyNonZero = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            const size_t rawBytes = pcm.size() * sizeof(int16_t);
-                            const size_t prevSize = vbuf.pendingPcm.size();
-                            vbuf.pendingPcm.resize(prevSize + rawBytes);
-                            std::memcpy(vbuf.pendingPcm.data() + prevSize, pcm.data(), rawBytes);
-                            synthDecodedFrames += static_cast<uint64_t>(pcm.size() / channels);
+                            AppendDecodedPcm(vbuf, pcm, channels, synthAnyNonZero, synthDecodedFrames, false);
                         }
                     }
                 }
@@ -1004,11 +952,8 @@ bool ShapeContextManager::HandleScarlettXmaCommand(UINT32 opcode, UINT32 voiceId
                     toWrite -= (toWrite % frameBytes);
 
                     if (toWrite > 0u) {
-                        const UINT32 firstChunk = (std::min)(toWrite, ringSize - writeOff);
-                        const UINT32 secondChunk = toWrite - firstChunk;
-                        if (SafeCopyBytes(outVirt + writeOff, vbuf.pendingPcm.data() + vbuf.pendingOffset, firstChunk) &&
-                            (secondChunk == 0u ||
-                             SafeCopyBytes(outVirt, vbuf.pendingPcm.data() + vbuf.pendingOffset + firstChunk, secondChunk))) {
+                        if (WriteRingChunks(outVirt, ringSize, writeOff,
+                                            vbuf.pendingPcm.data() + vbuf.pendingOffset, toWrite)) {
                             writeOff = (writeOff + toWrite) % ringSize;
                             vbuf.pendingOffset += toWrite;
                             const UINT32 errZero = 0u;

@@ -40,8 +40,10 @@ static const uint kMaxComputeGroups = 1u << 20;
 static const uint kResetBudget = 1u << 31;
 
 RWByteAddressBuffer g_dstArgs : register(u0);
+#if defined(INDIRECT_DIAG_BUDGET) || defined(INDIRECT_MESH_PROBE)
 // DWORD 0: converted cost (modulo 2^32); DWORD 1: individually clamped records.
 RWByteAddressBuffer g_budget : register(u1);
+#endif
 
 #ifdef INDIRECT_BATCH
 #define INDIRECT_GROUP_SIZE 256
@@ -49,6 +51,7 @@ RWByteAddressBuffer g_budget : register(u1);
 #define INDIRECT_GROUP_SIZE 64
 #endif
 
+#if defined(INDIRECT_DIAG_BUDGET) || defined(INDIRECT_MESH_PROBE)
 // Keep the existing probe layout, but never use the counters to decide
 // whether a record executes. A command list may contain arbitrary numbers
 // of independently valid title records.
@@ -76,30 +79,55 @@ void NoteGroupWork(uint lane, uint validLanes, uint cost, bool limited)
     GroupMemoryBarrierWithGroupSync();
 #endif
 }
+#endif
 
 #ifdef INDIRECT_BATCH
 ByteAddressBuffer g_jobTable : register(t0);
-ByteAddressBuffer g_in0 : register(t1);
-ByteAddressBuffer g_in1 : register(t2);
-ByteAddressBuffer g_in2 : register(t3);
-ByteAddressBuffer g_in3 : register(t4);
-ByteAddressBuffer g_in4 : register(t5);
-ByteAddressBuffer g_in5 : register(t6);
-ByteAddressBuffer g_in6 : register(t7);
-ByteAddressBuffer g_in7 : register(t8);
+ByteAddressBuffer g_in0  : register(t1);
+ByteAddressBuffer g_in1  : register(t2);
+ByteAddressBuffer g_in2  : register(t3);
+ByteAddressBuffer g_in3  : register(t4);
+ByteAddressBuffer g_in4  : register(t5);
+ByteAddressBuffer g_in5  : register(t6);
+ByteAddressBuffer g_in6  : register(t7);
+ByteAddressBuffer g_in7  : register(t8);
+ByteAddressBuffer g_in8  : register(t9);
+ByteAddressBuffer g_in9  : register(t10);
+ByteAddressBuffer g_in10 : register(t11);
+ByteAddressBuffer g_in11 : register(t12);
+ByteAddressBuffer g_in12 : register(t13);
+ByteAddressBuffer g_in13 : register(t14);
+ByteAddressBuffer g_in14 : register(t15);
+ByteAddressBuffer g_in15 : register(t16);
+ByteAddressBuffer g_in16 : register(t17);
+ByteAddressBuffer g_in17 : register(t18);
+ByteAddressBuffer g_in18 : register(t19);
+ByteAddressBuffer g_in19 : register(t20);
 
 uint LoadInput(uint slot, uint offset)
 {
     [branch]
     switch (slot) {
-    case 0u: return g_in0.Load(offset);
-    case 1u: return g_in1.Load(offset);
-    case 2u: return g_in2.Load(offset);
-    case 3u: return g_in3.Load(offset);
-    case 4u: return g_in4.Load(offset);
-    case 5u: return g_in5.Load(offset);
-    case 6u: return g_in6.Load(offset);
-    default: return g_in7.Load(offset);
+    case 0u:  return g_in0.Load(offset);
+    case 1u:  return g_in1.Load(offset);
+    case 2u:  return g_in2.Load(offset);
+    case 3u:  return g_in3.Load(offset);
+    case 4u:  return g_in4.Load(offset);
+    case 5u:  return g_in5.Load(offset);
+    case 6u:  return g_in6.Load(offset);
+    case 7u:  return g_in7.Load(offset);
+    case 8u:  return g_in8.Load(offset);
+    case 9u:  return g_in9.Load(offset);
+    case 10u: return g_in10.Load(offset);
+    case 11u: return g_in11.Load(offset);
+    case 12u: return g_in12.Load(offset);
+    case 13u: return g_in13.Load(offset);
+    case 14u: return g_in14.Load(offset);
+    case 15u: return g_in15.Load(offset);
+    case 16u: return g_in16.Load(offset);
+    case 17u: return g_in17.Load(offset);
+    case 18u: return g_in18.Load(offset);
+    default:  return g_in19.Load(offset);
     }
 }
 #else
@@ -201,7 +229,9 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
             limited = true;
         }
     }
+#if defined(INDIRECT_DIAG_BUDGET) || defined(INDIRECT_MESH_PROBE)
     NoteGroupWork(lane, validLanes, cost, limited);
+#endif
     if (!valid) return;
     if (preservePrefix) {
         for (uint p = 0u; p < job.payloadOffsetBytes; p += 4u) {
@@ -263,9 +293,11 @@ void Main(uint lane : SV_GroupIndex)
 {
     // header.x = jobCount, header.y = totalRecords, header.z = headerFlags (kResetBudget).
     uint3 header = g_jobTable.Load3(0u);
+#if defined(INDIRECT_DIAG_BUDGET) || defined(INDIRECT_MESH_PROBE)
     if (lane == 0u && (header.z & kResetBudget) != 0u) {
         g_budget.Store2(0u, uint2(0u, 0u));
     }
+#endif
     if (lane < header.x) {
         Job job = LoadJob(lane);
         uint activeCount = ActiveCount(job);
@@ -273,14 +305,23 @@ void Main(uint lane : SV_GroupIndex)
         gs_activeCount[lane] = activeCount;
         StoreCount(job, activeCount);
     }
+#if defined(INDIRECT_DIAG_BUDGET) || defined(INDIRECT_MESH_PROBE)
     // Unconditional barrier orders both the optional inline budget reset (UAV)
     // and preloaded job metadata (groupshared) across the single threadgroup.
     AllMemoryBarrierWithGroupSync();
+#else
+    GroupMemoryBarrierWithGroupSync();
+#endif
 
-    // Keep the loop uniform even on the final partial round.
+    // Keep the loop uniform when diagnostic group reduction is active.
     for (uint base = 0u; base < header.y; base += INDIRECT_GROUP_SIZE) {
         uint validLanes = min((uint)INDIRECT_GROUP_SIZE, header.y - base);
         uint record = base + lane;
+#if !defined(INDIRECT_DIAG_BUDGET) && !defined(INDIRECT_MESH_PROBE)
+        if (lane >= validLanes) {
+            break;
+        }
+#endif
         Job job = (Job)0;
         uint localRecord = 0u;
         uint activeCount = 0u;
@@ -307,6 +348,7 @@ void Main(uint lane : SV_GroupIndex)
 void Main(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     uint record = thread.x;
+#if defined(INDIRECT_DIAG_BUDGET) || defined(INDIRECT_MESH_PROBE)
     const bool resetBudget = (g_job.flags & kResetBudget) != 0u;
     if (resetBudget && record == 0u) {
         g_budget.Store2(0u, uint2(0u, 0u));
@@ -319,6 +361,11 @@ void Main(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         // multi-group dispatches issue a separate maxRecords == 0 reset pass.
         AllMemoryBarrierWithGroupSync();
     }
+#else
+    if (record >= g_job.maxRecords) {
+        return;
+    }
+#endif
     uint base = record - lane;
     uint validLanes = min((uint)INDIRECT_GROUP_SIZE, g_job.maxRecords - min(base, g_job.maxRecords));
     uint activeCount = ActiveCount(g_job);

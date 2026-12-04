@@ -4,31 +4,159 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <cwchar>
+#include <new>
+#include <vector>
 #include "../debug_trace.h"
 
 namespace pc_compat {
 
-// Opt-in bounded diagnostic. Each buffer belongs to the presenter slot and is
-// consumed only after that slot's submission fence completes. No runtime fallback.
+namespace present_capture_detail {
+
+inline bool WriteTopDownBmp24(
+    const wchar_t* path, UINT ow, UINT oh,
+    const uint8_t* bgrRows, UINT rowStride) noexcept
+{
+    if (!path || !path[0] || !bgrRows || ow == 0u || oh == 0u || rowStride == 0u) {
+        return false;
+    }
+    const uint32_t imgBytes = rowStride * oh;
+    const uint32_t fileBytes = 54u + imgBytes;
+    uint8_t hdr[54]{};
+    hdr[0] = 'B';
+    hdr[1] = 'M';
+    auto put32 = [&](size_t off, uint32_t v) noexcept { std::memcpy(hdr + off, &v, sizeof(v)); };
+    auto put16 = [&](size_t off, uint16_t v) noexcept { std::memcpy(hdr + off, &v, sizeof(v)); };
+    put32(2u, fileBytes);
+    put32(10u, 54u);
+    put32(14u, 40u);
+    put32(18u, ow);
+    put32(22u, static_cast<uint32_t>(-static_cast<int32_t>(oh)));
+    put16(26u, 1u);
+    put16(28u, 24u);
+    put32(34u, imgBytes);
+    FILE* out = nullptr;
+    if (_wfopen_s(&out, path, L"wb") != 0 || !out) {
+        return false;
+    }
+    const bool ok = (std::fwrite(hdr, 1, sizeof(hdr), out) == sizeof(hdr)) &&
+                    (std::fwrite(bgrRows, 1, imgBytes, out) == imgBytes);
+    std::fclose(out);
+    return ok;
+}
+
+inline float HalfToFloat(uint16_t h) noexcept
+{
+    const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16u;
+    const uint32_t exp = (h >> 10u) & 0x1Fu;
+    const uint32_t mant = h & 0x3FFu;
+    uint32_t bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            float v = static_cast<float>(mant) * (1.0f / 16777216.0f);
+            return sign ? -v : v;
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13u);
+    } else {
+        bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+inline float UnpackUFloat(uint32_t raw, uint32_t mantBits) noexcept
+{
+    const uint32_t exp = raw >> mantBits;
+    const uint32_t mant = raw & ((1u << mantBits) - 1u);
+    if (exp == 31u) return 0.0f;
+    if (exp == 0u) return static_cast<float>(mant) / static_cast<float>(1u << (mantBits + 14u));
+    const uint32_t bits = ((exp + 112u) << 23u) | (mant << (23u - mantBits));
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+inline uint8_t ToneMapToU8(float v) noexcept
+{
+    if (!std::isfinite(v) || v <= 0.0f) return 0u;
+    const float tm = v / (1.0f + v);
+    const float srgb = std::sqrtf(tm);
+    const int iv = static_cast<int>(srgb * 255.0f + 0.5f);
+    return static_cast<uint8_t>((std::min)((std::max)(iv, 0), 255));
+}
+
+inline const wchar_t* ReadDirEnv(const wchar_t* envName, std::array<wchar_t, 512>& buf) noexcept
+{
+    DWORD n = GetEnvironmentVariableW(envName, buf.data(), static_cast<DWORD>(buf.size()));
+    if (!n || n >= buf.size()) {
+        buf[0] = 0;
+        return nullptr;
+    }
+    while (n > 0u && (buf[n - 1u] == L'\\' || buf[n - 1u] == L'/')) {
+        buf[--n] = 0;
+    }
+    if (n > 0u) {
+        static_cast<void>(CreateDirectoryW(buf.data(), nullptr));
+        return buf.data();
+    }
+    return nullptr;
+}
+
+} // namespace present_capture_detail
+
+// Opt-in lock-screen-proof GPU backbuffer capture. Each readback buffer belongs
+// to a presenter slot and is consumed only after that slot's GPU fence retires.
+// Controlled by PC_COMPAT_D3D12_CAPTURE_PRESENT_DIR (and optional
+// PC_COMPAT_D3D12_CAPTURE_PRESENT_MAX_WIDTH, default 1280). Zero overhead when unset.
 struct ScarlettPresentCapture {
     Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     UINT64 bytes = 0;
     UINT frame = 0;
     UINT plane = 0;
     bool pending = false;
 
     static const wchar_t* Directory() noexcept {
-        static const auto path = [] {
-            std::array<wchar_t, MAX_PATH> p{};
-            const DWORD n = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_CAPTURE_PRESENT_DIR", p.data(),
-                static_cast<DWORD>(p.size()));
-            if (!n || n >= p.size()) p[0] = 0;
-            return p;
+        static const wchar_t* s_dir = []() noexcept -> const wchar_t* {
+            static std::array<wchar_t, 512> s_buf{};
+            return present_capture_detail::ReadDirEnv(L"PC_COMPAT_D3D12_CAPTURE_PRESENT_DIR", s_buf);
         }();
-        return path[0] ? path.data() : nullptr;
+        return s_dir;
+    }
+
+    static UINT MaxOutputWidth() noexcept {
+        static const UINT kWidth = []() noexcept -> UINT {
+            wchar_t val[16]{};
+            const DWORD n = GetEnvironmentVariableW(
+                L"PC_COMPAT_D3D12_CAPTURE_PRESENT_MAX_WIDTH", val, static_cast<DWORD>(std::size(val)));
+            if (n > 0u && n < std::size(val)) {
+                const unsigned long parsed = std::wcstoul(val, nullptr, 10);
+                if (parsed >= 64ul && parsed <= 3840ul) {
+                    return static_cast<UINT>(parsed);
+                }
+            }
+            return 1280u;
+        }();
+        return kWidth;
+    }
+
+    static bool IsSupportedFormat(DXGI_FORMAT fmt) noexcept {
+        return fmt == DXGI_FORMAT_R8G8B8A8_UNORM ||
+               fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+               fmt == DXGI_FORMAT_B8G8R8A8_UNORM ||
+               fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+               fmt == DXGI_FORMAT_R10G10B10A2_UNORM;
     }
 
     bool Record(ID3D12Device* device, ID3D12GraphicsCommandList& list,
@@ -37,7 +165,7 @@ struct ScarlettPresentCapture {
         if (!source || !Directory()) return false;
         const auto d = source->GetDesc();
         if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-            d.Format != DXGI_FORMAT_R8G8B8A8_UNORM || d.SampleDesc.Count != 1 ||
+            !IsSupportedFormat(d.Format) || d.SampleDesc.Count != 1 ||
             d.Width > 8192 || d.Height > 8192) return false;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
         UINT64 required = 0;
@@ -77,6 +205,7 @@ struct ScarlettPresentCapture {
         list.CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         transition(D3D12_RESOURCE_STATE_COPY_SOURCE, state);
         footprint = fp;
+        format = d.Format;
         frame = frameIndex;
         plane = planeIndex;
         pending = true;
@@ -96,49 +225,432 @@ struct ScarlettPresentCapture {
             return;
         }
         const auto* base = static_cast<const uint8_t*>(mapped) + footprint.Offset;
-        // Store a small raw RGB+alpha thumbnail; no gamma correction or HUD.
-        const UINT ow = (std::min)(w, 480u);
-        const UINT oh = (std::max)(1u, h * ow / w);
-        wchar_t path[MAX_PATH]{};
-        const int n = swprintf_s(path, L"%ls\\frame_%06u_p%u.tga", Directory(), frame, plane);
-        FILE* out = nullptr;
-        if (n > 0) _wfopen_s(&out, path, L"wb");
+        const UINT ow = (std::min)(w, MaxOutputWidth());
+        const UINT oh = (std::max)(1u, static_cast<UINT>((UINT64{h} * ow) / (std::max)(w, 1u)));
+        const UINT rowStride = (ow * 3u + 3u) & ~3u;
+        wchar_t path[560]{};
+        const int n = swprintf_s(path, L"%ls\\frame_%06u_p%u.bmp", Directory(), frame, plane);
         uint64_t black = 0, white = 0, alphaZero = 0, alphaFull = 0, zeroAlphaRgb = 0;
         uint64_t sums[4]{};
-        uint8_t hdr[18]{};
-        hdr[2] = 2; hdr[12] = uint8_t(ow); hdr[13] = uint8_t(ow >> 8);
-        hdr[14] = uint8_t(oh); hdr[15] = uint8_t(oh >> 8);
-        hdr[16] = 32; hdr[17] = 0x28;
-        if (out) std::fwrite(hdr, 1, sizeof(hdr), out);
-        std::array<uint8_t, 480 * 4> outputRow{};
+        std::vector<uint8_t> bgrBuf;
+        try {
+            bgrBuf.assign(static_cast<size_t>(rowStride) * oh, 0u);
+        } catch (...) {
+        }
+        const bool isBgra = (format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+        const bool is10Bit = (format == DXGI_FORMAT_R10G10B10A2_UNORM);
         for (UINT y = 0; y < oh; ++y) {
             const auto* row = base + ((UINT64(y) * h) / oh) * stride;
+            uint8_t* dstRow = bgrBuf.empty() ? nullptr : (bgrBuf.data() + static_cast<size_t>(y) * rowStride);
             for (UINT x = 0; x < ow; ++x) {
                 const auto* p = row + 4 * ((UINT64(x) * w) / ow);
-                for (UINT c = 0; c < 4; ++c) sums[c] += p[c];
-                black += p[0] <= 2 && p[1] <= 2 && p[2] <= 2;
-                white += p[0] >= 253 && p[1] >= 253 && p[2] >= 253;
-                alphaZero += p[3] == 0;
-                alphaFull += p[3] == 255;
-                zeroAlphaRgb += p[3] == 0 && (p[0] || p[1] || p[2]);
-                outputRow[4*x] = p[2];
-                outputRow[4*x+1] = p[1];
-                outputRow[4*x+2] = p[0];
-                outputRow[4*x+3] = p[3];
+                uint8_t r = 0u, g = 0u, b = 0u, a = 255u;
+                if (is10Bit) {
+                    uint32_t packed = 0u;
+                    std::memcpy(&packed, p, sizeof(packed));
+                    r = static_cast<uint8_t>((packed & 0x3FFu) >> 2u);
+                    g = static_cast<uint8_t>(((packed >> 10u) & 0x3FFu) >> 2u);
+                    b = static_cast<uint8_t>(((packed >> 20u) & 0x3FFu) >> 2u);
+                    a = static_cast<uint8_t>(((packed >> 30u) & 0x3u) * 85u);
+                } else if (isBgra) {
+                    b = p[0]; g = p[1]; r = p[2]; a = p[3];
+                } else {
+                    r = p[0]; g = p[1]; b = p[2]; a = p[3];
+                }
+                sums[0] += r; sums[1] += g; sums[2] += b; sums[3] += a;
+                black += r <= 2 && g <= 2 && b <= 2;
+                white += r >= 253 && g >= 253 && b >= 253;
+                alphaZero += a == 0;
+                alphaFull += a == 255;
+                zeroAlphaRgb += a == 0 && (r || g || b);
+                if (dstRow) {
+                    dstRow[3u * x + 0u] = b;
+                    dstRow[3u * x + 1u] = g;
+                    dstRow[3u * x + 2u] = r;
+                }
             }
-            if (out) std::fwrite(outputRow.data(), 4, ow, out);
         }
-        if (out) std::fclose(out);
+        const bool saved = (n > 0 && !bgrBuf.empty()) &&
+            present_capture_detail::WriteTopDownBmp24(path, ow, oh, bgrBuf.data(), rowStride);
         const D3D12_RANGE noWrite{0, 0};
         buffer->Unmap(0, &noWrite);
-        // Each sample is spaced beyond the presenter ring. Retire the large
-        // readback allocation rather than carrying it for the rest of play.
         buffer.Reset();
         bytes = 0;
         const double count = double(ow) * oh;
-        Trace("[pc_compat][present_capture] frame=%u plane=%u size=%ux%u mean=%.1f,%.1f,%.1f,%.1f black=%.3f white=%.3f alpha0=%.3f alpha255=%.3f alpha0Rgb=%.3f saved=%u",
-            frame, plane, w, h, sums[0]/count, sums[1]/count, sums[2]/count, sums[3]/count,
-            black/count, white/count, alphaZero/count, alphaFull/count, zeroAlphaRgb/count, out != nullptr);
+        Trace("[pc_compat][present_capture] frame=%u plane=%u size=%ux%u out=%ux%u mean=%.1f,%.1f,%.1f,%.1f black=%.3f white=%.3f alpha0=%.3f alpha255=%.3f alpha0Rgb=%.3f saved=%u",
+            frame, plane, w, h, ow, oh, sums[0]/count, sums[1]/count, sums[2]/count, sums[3]/count,
+            black/count, white/count, alphaZero/count, alphaFull/count, zeroAlphaRgb/count, saved ? 1u : 0u);
+    }
+};
+
+// Opt-in GBuffer RT0/RT1 + Depth diagnostic capture for proving Geometry vs Lighting
+// root causes on a specific 3D frame. Zero overhead when PC_COMPAT_D3D12_CAPTURE_GBUFFER_FRAME is unset.
+struct ScarlettGbufferCapture final {
+    static UINT Target3dFrame() noexcept {
+        static const UINT s_frame = []() noexcept -> UINT {
+            wchar_t val[16]{};
+            const DWORD n = GetEnvironmentVariableW(
+                L"PC_COMPAT_D3D12_CAPTURE_GBUFFER_FRAME", val, static_cast<DWORD>(std::size(val)));
+            if (n > 0u && n < std::size(val)) {
+                const unsigned long parsed = std::wcstoul(val, nullptr, 10);
+                if (parsed >= 1ul && parsed <= 100000ul) {
+                    return static_cast<UINT>(parsed);
+                }
+            }
+            return 0u;
+        }();
+        return s_frame;
+    }
+
+    static const wchar_t* OutputDir() noexcept {
+        static const wchar_t* s_dir = []() noexcept -> const wchar_t* {
+            static std::array<wchar_t, 512> s_buf{};
+            const wchar_t* d = present_capture_detail::ReadDirEnv(L"PC_COMPAT_D3D12_CAPTURE_GBUFFER_DIR", s_buf);
+            return d ? d : ScarlettPresentCapture::Directory();
+        }();
+        return s_dir;
+    }
+
+    static bool IsEnabled() noexcept {
+        return Target3dFrame() != 0u && OutputDir() != nullptr;
+    }
+
+    struct Target {
+        Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        DXGI_FORMAT resFmt = DXGI_FORMAT_UNKNOWN;
+        DXGI_FORMAT viewFmt = DXGI_FORMAT_UNKNOWN;
+        UINT64 bytes = 0ull;
+        const char* tag = "";
+        bool isDepth = false;
+        bool valid = false;
+    };
+
+    struct Lease final : public IUnknown {
+        std::atomic<ULONG> refs{1u};
+        std::array<Target, 3u> targets{};
+        Microsoft::WRL::ComPtr<ID3D12Fence> retirementFence;
+        std::atomic<UINT64> retirementValue{0ull};
+        UINT frame3d = 0u;
+        UINT snapIndex = 0u;
+        UINT draws = 0u;
+        UINT rtCount = 0u;
+
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override {
+            if (!out) return E_POINTER;
+            *out = nullptr;
+            if (!IsEqualIID(iid, __uuidof(IUnknown))) return E_NOINTERFACE;
+            *out = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() noexcept override {
+            return refs.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        }
+        ULONG STDMETHODCALLTYPE Release() noexcept override {
+            const ULONG rem = refs.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
+            if (rem == 0u) {
+                const UINT64 retireVal = retirementValue.load(std::memory_order_acquire);
+                if (retirementFence && retireVal != 0ull) {
+                    const UINT64 completed = retirementFence->GetCompletedValue();
+                    if (completed != UINT64_MAX && completed >= retireVal) {
+                        for (auto& t : targets) {
+                            if (t.valid && t.readback) {
+                                SaveTarget(t);
+                            }
+                        }
+                    }
+                }
+                delete this;
+            }
+            return rem;
+        }
+
+        static UINT BytesPerPixel(DXGI_FORMAT fmt) noexcept {
+            switch (fmt) {
+            case DXGI_FORMAT_R16G16B16A16_FLOAT:
+            case DXGI_FORMAT_R16G16B16A16_UNORM:
+            case DXGI_FORMAT_R16G16B16A16_SNORM:
+            case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+            case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+            case DXGI_FORMAT_R32G8X24_TYPELESS:
+                return 8u;
+            case DXGI_FORMAT_R16_UNORM:
+            case DXGI_FORMAT_D16_UNORM:
+            case DXGI_FORMAT_R16_TYPELESS:
+            case DXGI_FORMAT_R16_FLOAT:
+            case DXGI_FORMAT_R8G8_UNORM:
+            case DXGI_FORMAT_R8G8_TYPELESS:
+                return 2u;
+            default:
+                return 4u;
+            }
+        }
+
+        void SaveTarget(Target& t) noexcept {
+            const UINT w = t.fp.Footprint.Width;
+            const UINT h = t.fp.Footprint.Height;
+            const UINT stride = t.fp.Footprint.RowPitch;
+            const DXGI_FORMAT fpFmt = t.fp.Footprint.Format;
+            const UINT bpp = BytesPerPixel(fpFmt);
+            if (w == 0u || h == 0u || stride < w * bpp) return;
+            D3D12_RANGE range{0u, static_cast<SIZE_T>(t.bytes)};
+            void* mapped = nullptr;
+            if (FAILED(t.readback->Map(0u, &range, &mapped)) || !mapped) return;
+            const auto* base = static_cast<const uint8_t*>(mapped) + t.fp.Offset;
+            const UINT ow = (std::min)(w, ScarlettPresentCapture::MaxOutputWidth());
+            const UINT oh = (std::max)(1u, static_cast<UINT>((UINT64{h} * ow) / w));
+            const UINT rowStride = (ow * 3u + 3u) & ~3u;
+            std::vector<uint8_t> bgrBuf;
+            try {
+                bgrBuf.assign(static_cast<size_t>(rowStride) * oh, 0u);
+            } catch (...) {
+                const D3D12_RANGE noWrite{0u, 0u};
+                t.readback->Unmap(0u, &noWrite);
+                return;
+            }
+            wchar_t path[560]{};
+            const int n = swprintf_s(path, L"%ls\\gbuffer_f%04u_s%u_%hs.bmp",
+                OutputDir(), frame3d, snapIndex, t.tag);
+            if (t.isDepth) {
+                auto sampleDepth = [&](const uint8_t* p) noexcept -> float {
+                    if (fpFmt == DXGI_FORMAT_R16_UNORM || fpFmt == DXGI_FORMAT_D16_UNORM ||
+                        fpFmt == DXGI_FORMAT_R16_TYPELESS) {
+                        uint16_t u = 0u;
+                        std::memcpy(&u, p, sizeof(u));
+                        return static_cast<float>(u) / 65535.0f;
+                    }
+                    if (fpFmt == DXGI_FORMAT_R24_UNORM_X8_TYPELESS || fpFmt == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+                        fpFmt == DXGI_FORMAT_R24G8_TYPELESS) {
+                        uint32_t u = 0u;
+                        std::memcpy(&u, p, sizeof(u));
+                        return static_cast<float>(u & 0xFFFFFFu) / 16777215.0f;
+                    }
+                    float z = 0.0f;
+                    std::memcpy(&z, p, sizeof(z));
+                    return std::isfinite(z) ? z : 0.0f;
+                };
+                uint64_t zeroCnt = 0ull, oneCnt = 0ull;
+                for (UINT y = 0u; y < oh; y += 4u) {
+                    const auto* row = base + ((UINT64(y) * h) / oh) * stride;
+                    for (UINT x = 0u; x < ow; x += 4u) {
+                        const float z = sampleDepth(row + static_cast<size_t>((UINT64(x) * w) / ow) * bpp);
+                        if (z <= 1e-7f) ++zeroCnt;
+                        else if (z >= 1.0f - 1e-6f) ++oneCnt;
+                    }
+                }
+                const bool revZ = (zeroCnt >= oneCnt);
+                uint64_t skyCnt = 0ull, geomCnt = 0ull;
+                float minD = 1.0f, maxD = 0.0f;
+                for (UINT y = 0u; y < oh; ++y) {
+                    const auto* row = base + ((UINT64(y) * h) / oh) * stride;
+                    uint8_t* dstRow = bgrBuf.data() + static_cast<size_t>(y) * rowStride;
+                    for (UINT x = 0u; x < ow; ++x) {
+                        const float z = sampleDepth(row + static_cast<size_t>((UINT64(x) * w) / ow) * bpp);
+                        const float d = revZ ? z : (1.0f - z);
+                        uint8_t v = 0u;
+                        if (d <= 1e-7f) {
+                            ++skyCnt;
+                        } else {
+                            ++geomCnt;
+                            if (d < minD) minD = d;
+                            if (d > maxD) maxD = d;
+                            const float boosted = 32.0f + std::log2f(1.0f + d * 1024.0f) * 22.3f;
+                            const int iv = static_cast<int>(boosted + 0.5f);
+                            v = static_cast<uint8_t>((std::min)((std::max)(iv, 32), 255));
+                        }
+                        dstRow[3u * x + 0u] = v;
+                        dstRow[3u * x + 1u] = v;
+                        dstRow[3u * x + 2u] = v;
+                    }
+                }
+                const bool saved = (n > 0) &&
+                    present_capture_detail::WriteTopDownBmp24(path, ow, oh, bgrBuf.data(), rowStride);
+                const double cnt = double(ow) * oh;
+                Trace("[pc_compat][gbuffer_capture] frame=%u snap=%u tag=%s draws=%u rts=%u size=%ux%u resFmt=%u fpFmt=%u viewFmt=%u revZ=%u sky=%.3f geom=%.3f min=%.6f max=%.6f saved=%u",
+                    frame3d, snapIndex, t.tag, draws, rtCount, w, h,
+                    static_cast<UINT>(t.resFmt), static_cast<UINT>(fpFmt), static_cast<UINT>(t.viewFmt),
+                    revZ ? 1u : 0u, skyCnt / cnt, geomCnt / cnt,
+                    geomCnt ? minD : 0.0f, geomCnt ? maxD : 0.0f, saved ? 1u : 0u);
+            } else {
+                const DXGI_FORMAT ef = (t.viewFmt != DXGI_FORMAT_UNKNOWN) ? t.viewFmt : fpFmt;
+                const bool isBgra = (ef == DXGI_FORMAT_B8G8R8A8_UNORM || ef == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+                const bool is10Bit = (ef == DXGI_FORMAT_R10G10B10A2_UNORM);
+                const bool is111110 = (ef == DXGI_FORMAT_R11G11B10_FLOAT);
+                const bool isF16 = (ef == DXGI_FORMAT_R16G16B16A16_FLOAT || fpFmt == DXGI_FORMAT_R16G16B16A16_FLOAT);
+                const bool isU16 = (ef == DXGI_FORMAT_R16G16B16A16_UNORM || ef == DXGI_FORMAT_R16G16B16A16_SNORM);
+                const bool isRg8 = (ef == DXGI_FORMAT_R8G8_UNORM || bpp == 2u);
+                uint64_t nzCnt = 0ull;
+                uint64_t sums[3]{};
+                for (UINT y = 0u; y < oh; ++y) {
+                    const auto* row = base + ((UINT64(y) * h) / oh) * stride;
+                    uint8_t* dstRow = bgrBuf.data() + static_cast<size_t>(y) * rowStride;
+                    for (UINT x = 0u; x < ow; ++x) {
+                        const auto* p = row + static_cast<size_t>((UINT64(x) * w) / ow) * bpp;
+                        uint8_t r = 0u, g = 0u, b = 0u;
+                        if (isF16 && bpp == 8u) {
+                            uint16_t h4[4]{};
+                            std::memcpy(h4, p, sizeof(h4));
+                            r = present_capture_detail::ToneMapToU8(present_capture_detail::HalfToFloat(h4[0]));
+                            g = present_capture_detail::ToneMapToU8(present_capture_detail::HalfToFloat(h4[1]));
+                            b = present_capture_detail::ToneMapToU8(present_capture_detail::HalfToFloat(h4[2]));
+                        } else if (isU16 && bpp == 8u) {
+                            uint16_t u4[4]{};
+                            std::memcpy(u4, p, sizeof(u4));
+                            r = static_cast<uint8_t>(u4[0] >> 8u);
+                            g = static_cast<uint8_t>(u4[1] >> 8u);
+                            b = static_cast<uint8_t>(u4[2] >> 8u);
+                        } else if (is111110) {
+                            uint32_t pk = 0u;
+                            std::memcpy(&pk, p, sizeof(pk));
+                            r = present_capture_detail::ToneMapToU8(present_capture_detail::UnpackUFloat(pk & 0x7FFu, 6u));
+                            g = present_capture_detail::ToneMapToU8(present_capture_detail::UnpackUFloat((pk >> 11u) & 0x7FFu, 6u));
+                            b = present_capture_detail::ToneMapToU8(present_capture_detail::UnpackUFloat((pk >> 22u) & 0x3FFu, 5u));
+                        } else if (is10Bit) {
+                            uint32_t pk = 0u;
+                            std::memcpy(&pk, p, sizeof(pk));
+                            r = static_cast<uint8_t>((pk & 0x3FFu) >> 2u);
+                            g = static_cast<uint8_t>(((pk >> 10u) & 0x3FFu) >> 2u);
+                            b = static_cast<uint8_t>(((pk >> 20u) & 0x3FFu) >> 2u);
+                        } else if (isRg8) {
+                            r = p[0]; g = p[1]; b = 0u;
+                        } else if (isBgra) {
+                            b = p[0]; g = p[1]; r = p[2];
+                        } else {
+                            r = p[0]; g = p[1]; b = p[2];
+                        }
+                        if (r > 2u || g > 2u || b > 2u) ++nzCnt;
+                        sums[0] += r; sums[1] += g; sums[2] += b;
+                        dstRow[3u * x + 0u] = b;
+                        dstRow[3u * x + 1u] = g;
+                        dstRow[3u * x + 2u] = r;
+                    }
+                }
+                const bool saved = (n > 0) &&
+                    present_capture_detail::WriteTopDownBmp24(path, ow, oh, bgrBuf.data(), rowStride);
+                const double cnt = double(ow) * oh;
+                Trace("[pc_compat][gbuffer_capture] frame=%u snap=%u tag=%s draws=%u rts=%u size=%ux%u resFmt=%u fpFmt=%u viewFmt=%u nonzero=%.3f mean=%.1f,%.1f,%.1f saved=%u",
+                    frame3d, snapIndex, t.tag, draws, rtCount, w, h,
+                    static_cast<UINT>(t.resFmt), static_cast<UINT>(fpFmt), static_cast<UINT>(t.viewFmt),
+                    nzCnt / cnt, sums[0] / cnt, sums[1] / cnt, sums[2] / cnt, saved ? 1u : 0u);
+            }
+            const D3D12_RANGE noWrite{0u, 0u};
+            t.readback->Unmap(0u, &noWrite);
+            t.readback.Reset();
+            t.valid = false;
+        }
+    };
+
+    static bool RecordTargetCopy(
+        ID3D12Device* dev, ID3D12GraphicsCommandList* cmd,
+        ID3D12Resource* src, DXGI_FORMAT viewFmt, const char* tag, bool isDepth,
+        Target& out) noexcept
+    {
+        if (!dev || !cmd || !src) return false;
+        const auto d = src->GetDesc();
+        if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            d.SampleDesc.Count != 1u || d.Width < 320u || d.Height < 180u ||
+            d.Width > 8192u || d.Height > 8192u) {
+            return false;
+        }
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        UINT64 req = 0ull;
+        dev->GetCopyableFootprints(&d, 0u, 1u, 0ull, &fp, nullptr, nullptr, &req);
+        if (!req || req > 128ull * 1024ull * 1024ull) return false;
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_READBACK;
+        heap.CreationNodeMask = heap.VisibleNodeMask = 1u;
+        D3D12_RESOURCE_DESC b{};
+        b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        b.Width = req;
+        b.Height = b.DepthOrArraySize = b.MipLevels = 1u;
+        b.SampleDesc.Count = 1u;
+        b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        Microsoft::WRL::ComPtr<ID3D12Resource> rb;
+        if (FAILED(dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(rb.GetAddressOf())))) {
+            return false;
+        }
+        D3D12_RESOURCE_BARRIER toSrc{};
+        toSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toSrc.Transition = {src, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        cmd->ResourceBarrier(1u, &toSrc);
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{}, srcLoc{};
+        dstLoc.pResource = rb.Get();
+        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dstLoc.PlacedFootprint = fp;
+        srcLoc.pResource = src;
+        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        srcLoc.SubresourceIndex = 0u;
+        cmd->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+        D3D12_RESOURCE_BARRIER toCommon = toSrc;
+        toCommon.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        toCommon.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+        cmd->ResourceBarrier(1u, &toCommon);
+        out.readback = std::move(rb);
+        out.fp = fp;
+        out.resFmt = d.Format;
+        out.viewFmt = viewFmt;
+        out.bytes = req;
+        out.tag = tag;
+        out.isDepth = isDepth;
+        out.valid = true;
+        return true;
+    }
+
+    static Microsoft::WRL::ComPtr<IUnknown> TryRecordOnClose(
+        ID3D12Device* dev, ID3D12GraphicsCommandList* cmd,
+        UINT cur3dFrame, UINT draws, UINT rtCount,
+        ID3D12Resource* rt0, DXGI_FORMAT rt0Fmt,
+        ID3D12Resource* rt1, DXGI_FORMAT rt1Fmt,
+        ID3D12Resource* dsv, DXGI_FORMAT dsvFmt) noexcept
+    {
+        const UINT targetF = Target3dFrame();
+        if (targetF == 0u || !OutputDir() || cur3dFrame != targetF ||
+            draws < 20u || rtCount < 3u || !rt0 || !dsv || !dev || !cmd) {
+            return {};
+        }
+        static std::atomic<UINT> s_hitsForTargetFrame{0u};
+        const UINT hit = s_hitsForTargetFrame.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        UINT snapIdx = UINT_MAX;
+        if (hit == 1u) snapIdx = 0u;
+        else if (hit == 5u) snapIdx = 1u;
+        else if (hit == 12u) snapIdx = 2u;
+        else if (hit == 25u) snapIdx = 3u;
+        else return {};
+
+        auto* lease = new (std::nothrow) Lease();
+        if (!lease) return {};
+        lease->frame3d = cur3dFrame;
+        lease->snapIndex = snapIdx;
+        lease->draws = draws;
+        lease->rtCount = rtCount;
+        bool any = false;
+        if (RecordTargetCopy(dev, cmd, rt0, rt0Fmt, "rt0", false, lease->targets[0])) {
+            any = true;
+        }
+        if (rt1 && rt1 != rt0 && RecordTargetCopy(dev, cmd, rt1, rt1Fmt, "rt1", false, lease->targets[1])) {
+            any = true;
+        }
+        if (RecordTargetCopy(dev, cmd, dsv, dsvFmt, "depth", true, lease->targets[2])) {
+            any = true;
+        }
+        if (!any) {
+            delete lease;
+            return {};
+        }
+        Microsoft::WRL::ComPtr<IUnknown> out;
+        out.Attach(lease);
+        return out;
+    }
+
+    static void StampLeaseFence(IUnknown* leaseUnk, ID3D12Fence* fence, UINT64 value) noexcept {
+        if (!leaseUnk || !fence || value == 0ull) return;
+        auto* lease = static_cast<Lease*>(leaseUnk);
+        if (lease->retirementFence.Get() != fence) lease->retirementFence = fence;
+        lease->retirementValue.store(value, std::memory_order_release);
     }
 };
 

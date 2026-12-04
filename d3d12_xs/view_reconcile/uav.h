@@ -154,6 +154,34 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
         }
     }
 
+    const auto resolveTypedUavFormat = [&](DXGI_FORMAT rawFmt, bool fallbackPackedFormats) noexcept {
+        DXGI_FORMAT fmt = StripSrgbDxgiFormat(
+            TranslateScarlettFormatToDesktop(rawFmt, ScarlettFormatUse::UnorderedAccess));
+        if (IsTypelessResourceFormat(fmt)) {
+            const DXGI_FORMAT concrete = FallbackUavFormatInFamily(device, fmt, DefaultUavFormatForTypeless(fmt));
+            if (concrete != DXGI_FORMAT_UNKNOWN) {
+                fmt = concrete;
+            }
+        }
+        if (fallbackPackedFormats) {
+            if ((fmt == DXGI_FORMAT_B4G4R4A4_UNORM || fmt == DXGI_FORMAT_B5G5R5A1_UNORM) &&
+                !SupportsTypedUavStore(device, fmt)) {
+                fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+            } else if (fmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
+                       !SupportsTypedUavStore(device, DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
+                fmt = SupportsTypedUavStore(device, kRgb9e5PreferredStandIn)
+                    ? kRgb9e5PreferredStandIn
+                    : kRgb9e5FallbackStandIn;
+            }
+        }
+        if (fmt == DXGI_FORMAT_R16_UNORM &&
+            !SupportsTypedUavStore(device, DXGI_FORMAT_R16_UNORM) &&
+            SupportsTypedUavStore(device, DXGI_FORMAT_R16_UINT)) {
+            fmt = DXGI_FORMAT_R16_UINT;
+        }
+        return fmt;
+    };
+
     auto reconcileBufferUav = [&](const D3D12_UNORDERED_ACCESS_VIEW_DESC& src,
                                   const D3D12_RESOURCE_DESC* bufferResDesc) noexcept {
         outDesc = src;
@@ -192,19 +220,7 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
             if (isStridedTyped) {
                 // GDKX 261000 gen9/d3d12_xs.h:16318 (D3D12XBOX_BUFFER_UAV_FLAG_STRIDED_TYPED):
                 // NumElements holds byte offset; StructureByteStride is allowed with a known format.
-                DXGI_FORMAT fmt = StripSrgbDxgiFormat(
-                    TranslateScarlettFormatToDesktop(outDesc.Format, ScarlettFormatUse::UnorderedAccess));
-                if (IsTypelessResourceFormat(fmt)) {
-                    const DXGI_FORMAT concrete = FallbackUavFormatInFamily(device, fmt, DefaultUavFormatForTypeless(fmt));
-                    if (concrete != DXGI_FORMAT_UNKNOWN) {
-                        fmt = concrete;
-                    }
-                }
-                if (fmt == DXGI_FORMAT_R16_UNORM &&
-                    !SupportsTypedUavStore(device, DXGI_FORMAT_R16_UNORM) &&
-                    SupportsTypedUavStore(device, DXGI_FORMAT_R16_UINT)) {
-                    fmt = DXGI_FORMAT_R16_UINT;
-                }
+                const DXGI_FORMAT fmt = resolveTypedUavFormat(outDesc.Format, false);
                 const UINT elemBytes = GetUncompressedDxgiFormatBytes(fmt);
                 if (fmt == DXGI_FORMAT_UNKNOWN || elemBytes == 0u) {
                     outDesc.Format = fmt;
@@ -247,19 +263,7 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
                 diag.modified = (outDesc.Format != src.Format) || boundsClamped;
                 return finish(&outDesc);
             }
-            DXGI_FORMAT fmt = StripSrgbDxgiFormat(
-                TranslateScarlettFormatToDesktop(outDesc.Format, ScarlettFormatUse::UnorderedAccess));
-            if (IsTypelessResourceFormat(fmt)) {
-                const DXGI_FORMAT concrete = FallbackUavFormatInFamily(device, fmt, DefaultUavFormatForTypeless(fmt));
-                if (concrete != DXGI_FORMAT_UNKNOWN) {
-                    fmt = concrete;
-                }
-            }
-            if (fmt == DXGI_FORMAT_R16_UNORM &&
-                !SupportsTypedUavStore(device, DXGI_FORMAT_R16_UNORM) &&
-                SupportsTypedUavStore(device, DXGI_FORMAT_R16_UINT)) {
-                fmt = DXGI_FORMAT_R16_UINT;
-            }
+            const DXGI_FORMAT fmt = resolveTypedUavFormat(outDesc.Format, false);
             outDesc.Format = fmt;
             if (bufferResDesc) {
                 const UINT elemBytes = GetUncompressedDxgiFormatBytes(outDesc.Format);
@@ -284,29 +288,7 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
             return reconcileBufferUav(snapshot, nullptr);
         }
         outDesc = snapshot;
-        DXGI_FORMAT fmt = StripSrgbDxgiFormat(
-            TranslateScarlettFormatToDesktop(outDesc.Format, ScarlettFormatUse::UnorderedAccess));
-        if (IsTypelessResourceFormat(fmt)) {
-            const DXGI_FORMAT concrete = FallbackUavFormatInFamily(device, fmt, DefaultUavFormatForTypeless(fmt));
-            if (concrete != DXGI_FORMAT_UNKNOWN) {
-                fmt = concrete;
-            }
-        }
-        if (fmt == DXGI_FORMAT_B4G4R4A4_UNORM && !SupportsTypedUavStore(device, DXGI_FORMAT_B4G4R4A4_UNORM)) {
-            fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
-        } else if (fmt == DXGI_FORMAT_B5G5R5A1_UNORM && !SupportsTypedUavStore(device, DXGI_FORMAT_B5G5R5A1_UNORM)) {
-            fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
-        } else if (fmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
-                   !SupportsTypedUavStore(device, DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
-            fmt = SupportsTypedUavStore(device, kRgb9e5PreferredStandIn)
-                ? kRgb9e5PreferredStandIn
-                : kRgb9e5FallbackStandIn;
-        }
-        if (fmt == DXGI_FORMAT_R16_UNORM &&
-            !SupportsTypedUavStore(device, DXGI_FORMAT_R16_UNORM) &&
-            SupportsTypedUavStore(device, DXGI_FORMAT_R16_UINT)) {
-            fmt = DXGI_FORMAT_R16_UINT;
-        }
+        const DXGI_FORMAT fmt = resolveTypedUavFormat(outDesc.Format, true);
         outDesc.Format = fmt;
         diag.resolvedFormat = fmt;
         diag.modified = (outDesc.Format != snapshot.Format);

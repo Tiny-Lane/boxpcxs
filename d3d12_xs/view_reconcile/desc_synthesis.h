@@ -303,40 +303,29 @@ inline void SynthesizeRtvDesc(const D3D12_RESOURCE_DESC& resDesc, DXGI_FORMAT fo
     case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
         if (arraySize > 1u) {
             outDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1DARRAY;
-            outDesc.Texture1DArray.MipSlice = 0u;
-            outDesc.Texture1DArray.FirstArraySlice = 0u;
-            outDesc.Texture1DArray.ArraySize = arraySize;
+            outDesc.Texture1DArray = {0u, 0u, arraySize};
         } else {
             outDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1D;
-            outDesc.Texture1D.MipSlice = 0u;
         }
         break;
     case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
         if (resDesc.SampleDesc.Count > 1u) {
             if (arraySize > 1u) {
                 outDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
-                outDesc.Texture2DMSArray.FirstArraySlice = 0u;
-                outDesc.Texture2DMSArray.ArraySize = arraySize;
+                outDesc.Texture2DMSArray = {0u, arraySize};
             } else {
                 outDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
             }
         } else if (arraySize > 1u) {
             outDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-            outDesc.Texture2DArray.MipSlice = 0u;
-            outDesc.Texture2DArray.FirstArraySlice = 0u;
-            outDesc.Texture2DArray.ArraySize = arraySize;
-            outDesc.Texture2DArray.PlaneSlice = 0u;
+            outDesc.Texture2DArray = {0u, 0u, arraySize, 0u};
         } else {
             outDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-            outDesc.Texture2D.MipSlice = 0u;
-            outDesc.Texture2D.PlaneSlice = 0u;
         }
         break;
     case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
         outDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
-        outDesc.Texture3D.MipSlice = 0u;
-        outDesc.Texture3D.FirstWSlice = 0u;
-        outDesc.Texture3D.WSize = arraySize;
+        outDesc.Texture3D = {0u, 0u, arraySize};
         break;
     default:
         outDesc.ViewDimension = D3D12_RTV_DIMENSION_UNKNOWN;
@@ -349,37 +338,29 @@ inline void SynthesizeDsvDesc(const D3D12_RESOURCE_DESC& resDesc, DXGI_FORMAT fo
 {
     outDesc = {};
     outDesc.Format = format;
-    outDesc.Flags = D3D12_DSV_FLAG_NONE;
     const UINT arraySize = EffectiveResourceArrayOrDepth(resDesc);
     switch (resDesc.Dimension) {
     case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
         if (arraySize > 1u) {
             outDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1DARRAY;
-            outDesc.Texture1DArray.MipSlice = 0u;
-            outDesc.Texture1DArray.FirstArraySlice = 0u;
-            outDesc.Texture1DArray.ArraySize = arraySize;
+            outDesc.Texture1DArray = {0u, 0u, arraySize};
         } else {
             outDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1D;
-            outDesc.Texture1D.MipSlice = 0u;
         }
         break;
     case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
         if (resDesc.SampleDesc.Count > 1u) {
             if (arraySize > 1u) {
                 outDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
-                outDesc.Texture2DMSArray.FirstArraySlice = 0u;
-                outDesc.Texture2DMSArray.ArraySize = arraySize;
+                outDesc.Texture2DMSArray = {0u, arraySize};
             } else {
                 outDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
             }
         } else if (arraySize > 1u) {
             outDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
-            outDesc.Texture2DArray.MipSlice = 0u;
-            outDesc.Texture2DArray.FirstArraySlice = 0u;
-            outDesc.Texture2DArray.ArraySize = arraySize;
+            outDesc.Texture2DArray = {0u, 0u, arraySize};
         } else {
             outDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-            outDesc.Texture2D.MipSlice = 0u;
         }
         break;
     default:
@@ -402,48 +383,31 @@ inline void SynthesizeSrvDesc(const D3D12_RESOURCE_DESC& resDesc, DXGI_FORMAT fo
     case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
         if (arraySize > 1u) {
             outDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
-            outDesc.Texture1DArray.MostDetailedMip = 0u;
-            outDesc.Texture1DArray.MipLevels = mipLevels;
-            outDesc.Texture1DArray.FirstArraySlice = 0u;
-            outDesc.Texture1DArray.ArraySize = arraySize;
-            outDesc.Texture1DArray.ResourceMinLODClamp = 0.0f;
+            outDesc.Texture1DArray = {0u, mipLevels, 0u, arraySize, 0.0f};
         } else {
             outDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
-            outDesc.Texture1D.MostDetailedMip = 0u;
-            outDesc.Texture1D.MipLevels = mipLevels;
-            outDesc.Texture1D.ResourceMinLODClamp = 0.0f;
+            outDesc.Texture1D = {0u, mipLevels, 0.0f};
         }
         break;
     case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
         if (resDesc.SampleDesc.Count > 1u) {
             if (arraySize > 1u) {
                 outDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
-                outDesc.Texture2DMSArray.FirstArraySlice = 0u;
-                outDesc.Texture2DMSArray.ArraySize = arraySize;
+                outDesc.Texture2DMSArray = {0u, arraySize};
             } else {
                 outDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
             }
         } else if (arraySize > 1u) {
             outDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-            outDesc.Texture2DArray.MostDetailedMip = 0u;
-            outDesc.Texture2DArray.MipLevels = mipLevels;
-            outDesc.Texture2DArray.FirstArraySlice = 0u;
-            outDesc.Texture2DArray.ArraySize = arraySize;
-            outDesc.Texture2DArray.PlaneSlice = planeSlice;
-            outDesc.Texture2DArray.ResourceMinLODClamp = 0.0f;
+            outDesc.Texture2DArray = {0u, mipLevels, 0u, arraySize, planeSlice, 0.0f};
         } else {
             outDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            outDesc.Texture2D.MostDetailedMip = 0u;
-            outDesc.Texture2D.MipLevels = mipLevels;
-            outDesc.Texture2D.PlaneSlice = planeSlice;
-            outDesc.Texture2D.ResourceMinLODClamp = 0.0f;
+            outDesc.Texture2D = {0u, mipLevels, planeSlice, 0.0f};
         }
         break;
     case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
         outDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
-        outDesc.Texture3D.MostDetailedMip = 0u;
-        outDesc.Texture3D.MipLevels = mipLevels;
-        outDesc.Texture3D.ResourceMinLODClamp = 0.0f;
+        outDesc.Texture3D = {0u, mipLevels, 0.0f};
         break;
     default:
         outDesc.ViewDimension = D3D12_SRV_DIMENSION_UNKNOWN;
@@ -461,32 +425,22 @@ inline void SynthesizeUavDesc(const D3D12_RESOURCE_DESC& resDesc, DXGI_FORMAT fo
     case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
         if (arraySize > 1u) {
             outDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
-            outDesc.Texture1DArray.MipSlice = 0u;
-            outDesc.Texture1DArray.FirstArraySlice = 0u;
-            outDesc.Texture1DArray.ArraySize = arraySize;
+            outDesc.Texture1DArray = {0u, 0u, arraySize};
         } else {
             outDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
-            outDesc.Texture1D.MipSlice = 0u;
         }
         break;
     case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
         if (arraySize > 1u) {
             outDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
-            outDesc.Texture2DArray.MipSlice = 0u;
-            outDesc.Texture2DArray.FirstArraySlice = 0u;
-            outDesc.Texture2DArray.ArraySize = arraySize;
-            outDesc.Texture2DArray.PlaneSlice = 0u;
+            outDesc.Texture2DArray = {0u, 0u, arraySize, 0u};
         } else {
             outDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-            outDesc.Texture2D.MipSlice = 0u;
-            outDesc.Texture2D.PlaneSlice = 0u;
         }
         break;
     case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
         outDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
-        outDesc.Texture3D.MipSlice = 0u;
-        outDesc.Texture3D.FirstWSlice = 0u;
-        outDesc.Texture3D.WSize = arraySize;
+        outDesc.Texture3D = {0u, 0u, arraySize};
         break;
     default:
         outDesc.ViewDimension = D3D12_UAV_DIMENSION_UNKNOWN;
@@ -664,6 +618,58 @@ inline void ReconcileSrvDimensionAndBounds(const D3D12_RESOURCE_DESC& resDesc,
     }
 }
 
+template <typename DescT, auto kDim1D, auto kDim1DArray>
+inline void Reconcile1dMipView(
+    UINT nativeMips, UINT nativeArray, DescT& desc,
+    bool& outDimChanged, bool& outBoundsClamped) noexcept
+{
+    if (desc.ViewDimension == kDim1D) {
+        outBoundsClamped = ClampMipSlice(nativeMips, desc.Texture1D.MipSlice) || outBoundsClamped;
+    } else if (desc.ViewDimension == kDim1DArray) {
+        const bool m = ClampMipSlice(nativeMips, desc.Texture1DArray.MipSlice);
+        const bool a = ClampArraySliceRange(nativeArray, desc.Texture1DArray.FirstArraySlice, desc.Texture1DArray.ArraySize);
+        outBoundsClamped = m || a || outBoundsClamped;
+    } else {
+        outDimChanged = true;
+        if (nativeArray > 1u) {
+            desc.ViewDimension = kDim1DArray;
+            desc.Texture1DArray = {0u, 0u, nativeArray};
+        } else {
+            desc.ViewDimension = kDim1D;
+            desc.Texture1D = {0u};
+        }
+    }
+}
+
+template <typename DescT, auto kDim2DMS, auto kDim2DMSArray, auto kDim2DArray>
+inline void Reconcile2dMsView(
+    UINT nativeArray, DescT& desc,
+    bool& outDimChanged, bool& outBoundsClamped) noexcept
+{
+    if (desc.ViewDimension == kDim2DMS) {
+        desc.Texture2DMS.UnusedField_NothingToDefine = 0u;
+    } else if (desc.ViewDimension == kDim2DMSArray) {
+        outBoundsClamped = ClampArraySliceRange(
+            nativeArray, desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize) || outBoundsClamped;
+    } else if (desc.ViewDimension == kDim2DArray) {
+        UINT firstSlice = desc.Texture2DArray.FirstArraySlice;
+        UINT arraySize = desc.Texture2DArray.ArraySize;
+        outBoundsClamped = ClampArraySliceRange(nativeArray, firstSlice, arraySize) || outBoundsClamped;
+        desc.ViewDimension = kDim2DMSArray;
+        desc.Texture2DMSArray = {firstSlice, arraySize};
+        outDimChanged = true;
+    } else {
+        outDimChanged = true;
+        if (nativeArray > 1u) {
+            desc.ViewDimension = kDim2DMSArray;
+            desc.Texture2DMSArray = {0u, nativeArray};
+        } else {
+            desc.ViewDimension = kDim2DMS;
+            desc.Texture2DMS = {0u};
+        }
+    }
+}
+
 inline void ReconcileUavDimensionAndBounds(const D3D12_RESOURCE_DESC& resDesc,
                                            D3D12_UNORDERED_ACCESS_VIEW_DESC& desc,
                                            bool& outDimChanged,
@@ -676,25 +682,10 @@ inline void ReconcileUavDimensionAndBounds(const D3D12_RESOURCE_DESC& resDesc,
 
     switch (resDesc.Dimension) {
     case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
-        if (desc.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE1D) {
-            outBoundsClamped = ClampMipSlice(nativeMips, desc.Texture1D.MipSlice);
-        } else if (desc.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE1DARRAY) {
-            const bool m = ClampMipSlice(nativeMips, desc.Texture1DArray.MipSlice);
-            const bool a = ClampArraySliceRange(
-                nativeArray, desc.Texture1DArray.FirstArraySlice, desc.Texture1DArray.ArraySize);
-            outBoundsClamped = m || a;
-        } else {
-            outDimChanged = true;
-            if (nativeArray > 1u) {
-                desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
-                desc.Texture1DArray = {0u, 0u, nativeArray};
-            } else {
-                desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
-                desc.Texture1D = {0u};
-            }
-        }
+        Reconcile1dMipView<D3D12_UNORDERED_ACCESS_VIEW_DESC,
+            D3D12_UAV_DIMENSION_TEXTURE1D, D3D12_UAV_DIMENSION_TEXTURE1DARRAY>(
+            nativeMips, nativeArray, desc, outDimChanged, outBoundsClamped);
         break;
-
     case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
         if (desc.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D) {
             const bool m = ClampMipSlice(nativeMips, desc.Texture2D.MipSlice);
@@ -703,8 +694,7 @@ inline void ReconcileUavDimensionAndBounds(const D3D12_RESOURCE_DESC& resDesc,
             outBoundsClamped = m || p;
         } else if (desc.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY) {
             const bool m = ClampMipSlice(nativeMips, desc.Texture2DArray.MipSlice);
-            const bool a = ClampArraySliceRange(
-                nativeArray, desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize);
+            const bool a = ClampArraySliceRange(nativeArray, desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize);
             const bool p = (desc.Texture2DArray.PlaneSlice != 0u);
             desc.Texture2DArray.PlaneSlice = 0u;
             outBoundsClamped = m || a || p;
@@ -719,7 +709,6 @@ inline void ReconcileUavDimensionAndBounds(const D3D12_RESOURCE_DESC& resDesc,
             }
         }
         break;
-
     case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
         if (desc.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE3D) {
             outBoundsClamped = ClampTexture3DSliceRange(
@@ -731,7 +720,6 @@ inline void ReconcileUavDimensionAndBounds(const D3D12_RESOURCE_DESC& resDesc,
             desc.Texture3D = {0u, 0u, nativeArray};
         }
         break;
-
     default:
         break;
     }
@@ -749,86 +737,48 @@ inline void ReconcileRtvDimensionAndBounds(const D3D12_RESOURCE_DESC& resDesc,
 
     switch (resDesc.Dimension) {
     case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
-        if (desc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE1D) {
-            outBoundsClamped = ClampMipSlice(nativeMips, desc.Texture1D.MipSlice);
-        } else if (desc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE1DARRAY) {
-            const bool m = ClampMipSlice(nativeMips, desc.Texture1DArray.MipSlice);
-            const bool a = ClampArraySliceRange(
-                nativeArray, desc.Texture1DArray.FirstArraySlice, desc.Texture1DArray.ArraySize);
-            outBoundsClamped = m || a;
+        Reconcile1dMipView<D3D12_RENDER_TARGET_VIEW_DESC,
+            D3D12_RTV_DIMENSION_TEXTURE1D, D3D12_RTV_DIMENSION_TEXTURE1DARRAY>(
+            nativeMips, nativeArray, desc, outDimChanged, outBoundsClamped);
+        break;
+    case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+        if (resDesc.SampleDesc.Count > 1u) {
+            Reconcile2dMsView<D3D12_RENDER_TARGET_VIEW_DESC,
+                D3D12_RTV_DIMENSION_TEXTURE2DMS, D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY,
+                D3D12_RTV_DIMENSION_TEXTURE2DARRAY>(nativeArray, desc, outDimChanged, outBoundsClamped);
+        } else if (desc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D) {
+            const bool m = ClampMipSlice(nativeMips, desc.Texture2D.MipSlice);
+            const bool p = (desc.Texture2D.PlaneSlice != 0u);
+            desc.Texture2D.PlaneSlice = 0u;
+            outBoundsClamped = m || p;
+        } else if (desc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY) {
+            const bool m = ClampMipSlice(nativeMips, desc.Texture2DArray.MipSlice);
+            const bool a = ClampArraySliceRange(nativeArray, desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize);
+            const bool p = (desc.Texture2DArray.PlaneSlice != 0u);
+            desc.Texture2DArray.PlaneSlice = 0u;
+            outBoundsClamped = m || a || p;
+        } else if (desc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DMS) {
+            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            desc.Texture2D = {0u, 0u};
+            outDimChanged = true;
+        } else if (desc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY) {
+            UINT firstSlice = desc.Texture2DMSArray.FirstArraySlice;
+            UINT arraySize = desc.Texture2DMSArray.ArraySize;
+            outBoundsClamped = ClampArraySliceRange(nativeArray, firstSlice, arraySize);
+            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+            desc.Texture2DArray = {0u, firstSlice, arraySize, 0u};
+            outDimChanged = true;
         } else {
             outDimChanged = true;
             if (nativeArray > 1u) {
-                desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1DARRAY;
-                desc.Texture1DArray = {0u, 0u, nativeArray};
+                desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+                desc.Texture2DArray = {0u, 0u, nativeArray, 0u};
             } else {
-                desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1D;
-                desc.Texture1D = {0u};
-            }
-        }
-        break;
-
-    case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
-        if (resDesc.SampleDesc.Count > 1u) {
-            if (desc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DMS) {
-                desc.Texture2DMS.UnusedField_NothingToDefine = 0u;
-            } else if (desc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY) {
-                outBoundsClamped = ClampArraySliceRange(
-                    nativeArray, desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize);
-            } else if (desc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY) {
-                UINT firstSlice = desc.Texture2DArray.FirstArraySlice;
-                UINT arraySize = desc.Texture2DArray.ArraySize;
-                outBoundsClamped = ClampArraySliceRange(nativeArray, firstSlice, arraySize);
-                desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
-                desc.Texture2DMSArray = {firstSlice, arraySize};
-                outDimChanged = true;
-            } else {
-                outDimChanged = true;
-                if (nativeArray > 1u) {
-                    desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
-                    desc.Texture2DMSArray = {0u, nativeArray};
-                } else {
-                    desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
-                    desc.Texture2DMS = {0u};
-                }
-            }
-        } else {
-            if (desc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D) {
-                const bool m = ClampMipSlice(nativeMips, desc.Texture2D.MipSlice);
-                const bool p = (desc.Texture2D.PlaneSlice != 0u);
-                desc.Texture2D.PlaneSlice = 0u;
-                outBoundsClamped = m || p;
-            } else if (desc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY) {
-                const bool m = ClampMipSlice(nativeMips, desc.Texture2DArray.MipSlice);
-                const bool a = ClampArraySliceRange(
-                    nativeArray, desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize);
-                const bool p = (desc.Texture2DArray.PlaneSlice != 0u);
-                desc.Texture2DArray.PlaneSlice = 0u;
-                outBoundsClamped = m || a || p;
-            } else if (desc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DMS) {
                 desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
                 desc.Texture2D = {0u, 0u};
-                outDimChanged = true;
-            } else if (desc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY) {
-                UINT firstSlice = desc.Texture2DMSArray.FirstArraySlice;
-                UINT arraySize = desc.Texture2DMSArray.ArraySize;
-                outBoundsClamped = ClampArraySliceRange(nativeArray, firstSlice, arraySize);
-                desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-                desc.Texture2DArray = {0u, firstSlice, arraySize, 0u};
-                outDimChanged = true;
-            } else {
-                outDimChanged = true;
-                if (nativeArray > 1u) {
-                    desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-                    desc.Texture2DArray = {0u, 0u, nativeArray, 0u};
-                } else {
-                    desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-                    desc.Texture2D = {0u, 0u};
-                }
             }
         }
         break;
-
     case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
         if (desc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE3D) {
             outBoundsClamped = ClampTexture3DSliceRange(
@@ -840,7 +790,6 @@ inline void ReconcileRtvDimensionAndBounds(const D3D12_RESOURCE_DESC& resDesc,
             desc.Texture3D = {0u, 0u, nativeArray};
         }
         break;
-
     default:
         break;
     }
@@ -871,82 +820,43 @@ inline void ReconcileDsvDimensionAndBounds(const D3D12_RESOURCE_DESC& resDesc,
 
     switch (resDesc.Dimension) {
     case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
-        if (desc.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE1D) {
-            outBoundsClamped = ClampMipSlice(nativeMips, desc.Texture1D.MipSlice) || outBoundsClamped;
-        } else if (desc.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE1DARRAY) {
-            const bool m = ClampMipSlice(nativeMips, desc.Texture1DArray.MipSlice);
-            const bool a = ClampArraySliceRange(
-                nativeArray, desc.Texture1DArray.FirstArraySlice, desc.Texture1DArray.ArraySize);
+        Reconcile1dMipView<D3D12_DEPTH_STENCIL_VIEW_DESC,
+            D3D12_DSV_DIMENSION_TEXTURE1D, D3D12_DSV_DIMENSION_TEXTURE1DARRAY>(
+            nativeMips, nativeArray, desc, outDimChanged, outBoundsClamped);
+        break;
+    case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+        if (resDesc.SampleDesc.Count > 1u) {
+            Reconcile2dMsView<D3D12_DEPTH_STENCIL_VIEW_DESC,
+                D3D12_DSV_DIMENSION_TEXTURE2DMS, D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY,
+                D3D12_DSV_DIMENSION_TEXTURE2DARRAY>(nativeArray, desc, outDimChanged, outBoundsClamped);
+        } else if (desc.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D) {
+            outBoundsClamped = ClampMipSlice(nativeMips, desc.Texture2D.MipSlice) || outBoundsClamped;
+        } else if (desc.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY) {
+            const bool m = ClampMipSlice(nativeMips, desc.Texture2DArray.MipSlice);
+            const bool a = ClampArraySliceRange(nativeArray, desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize);
             outBoundsClamped = m || a || outBoundsClamped;
+        } else if (desc.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DMS) {
+            desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+            desc.Texture2D = {0u};
+            outDimChanged = true;
+        } else if (desc.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY) {
+            UINT firstSlice = desc.Texture2DMSArray.FirstArraySlice;
+            UINT arraySize = desc.Texture2DMSArray.ArraySize;
+            outBoundsClamped = ClampArraySliceRange(nativeArray, firstSlice, arraySize) || outBoundsClamped;
+            desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+            desc.Texture2DArray = {0u, firstSlice, arraySize};
+            outDimChanged = true;
         } else {
             outDimChanged = true;
             if (nativeArray > 1u) {
-                desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1DARRAY;
-                desc.Texture1DArray = {0u, 0u, nativeArray};
+                desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+                desc.Texture2DArray = {0u, 0u, nativeArray};
             } else {
-                desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1D;
-                desc.Texture1D = {0u};
-            }
-        }
-        break;
-
-    case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
-        if (resDesc.SampleDesc.Count > 1u) {
-            if (desc.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DMS) {
-                desc.Texture2DMS.UnusedField_NothingToDefine = 0u;
-            } else if (desc.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY) {
-                outBoundsClamped = ClampArraySliceRange(
-                    nativeArray, desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize) ||
-                    outBoundsClamped;
-            } else if (desc.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY) {
-                UINT firstSlice = desc.Texture2DArray.FirstArraySlice;
-                UINT arraySize = desc.Texture2DArray.ArraySize;
-                outBoundsClamped = ClampArraySliceRange(nativeArray, firstSlice, arraySize) || outBoundsClamped;
-                desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
-                desc.Texture2DMSArray = {firstSlice, arraySize};
-                outDimChanged = true;
-            } else {
-                outDimChanged = true;
-                if (nativeArray > 1u) {
-                    desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
-                    desc.Texture2DMSArray = {0u, nativeArray};
-                } else {
-                    desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
-                    desc.Texture2DMS = {0u};
-                }
-            }
-        } else {
-            if (desc.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D) {
-                outBoundsClamped = ClampMipSlice(nativeMips, desc.Texture2D.MipSlice) || outBoundsClamped;
-            } else if (desc.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY) {
-                const bool m = ClampMipSlice(nativeMips, desc.Texture2DArray.MipSlice);
-                const bool a = ClampArraySliceRange(
-                    nativeArray, desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize);
-                outBoundsClamped = m || a || outBoundsClamped;
-            } else if (desc.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DMS) {
                 desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
                 desc.Texture2D = {0u};
-                outDimChanged = true;
-            } else if (desc.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY) {
-                UINT firstSlice = desc.Texture2DMSArray.FirstArraySlice;
-                UINT arraySize = desc.Texture2DMSArray.ArraySize;
-                outBoundsClamped = ClampArraySliceRange(nativeArray, firstSlice, arraySize) || outBoundsClamped;
-                desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
-                desc.Texture2DArray = {0u, firstSlice, arraySize};
-                outDimChanged = true;
-            } else {
-                outDimChanged = true;
-                if (nativeArray > 1u) {
-                    desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
-                    desc.Texture2DArray = {0u, 0u, nativeArray};
-                } else {
-                    desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-                    desc.Texture2D = {0u};
-                }
             }
         }
         break;
-
     default:
         break;
     }

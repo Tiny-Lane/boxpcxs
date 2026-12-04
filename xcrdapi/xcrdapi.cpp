@@ -6,15 +6,36 @@
 #include <cstring>
 #include <cwchar>
 
-extern "C" pc_compat::XcrdapiAuditRing g_xcrdapiAuditRing = {
-    pc_compat::kXcrdapiAuditMagic,
-    pc_compat::kPageAuditVersion,
-    pc_compat::kXcrdapiAuditCapacity,
-    0u,
-    {0ull},
-    {0ull, 0ull, 0ull},
-    {}
-};
+// Compact v2 audit header (~56 B); entries[] (6.5 MiB) are lazily VirtualAlloc'd
+// ONLY when PC_COMPAT_XCRDAPI_AUDIT=1 or PC_COMPAT_XMEM_AUDIT=1 is enabled.
+extern "C" pc_compat::XcrdapiAuditRing g_xcrdapiAuditRing{};
+
+namespace {
+struct XcrdapiAuditRingHeaderInit {
+    XcrdapiAuditRingHeaderInit() noexcept {
+        const DWORD savedError = GetLastError();
+        g_xcrdapiAuditRing.magic = pc_compat::kXcrdapiAuditMagic;
+        g_xcrdapiAuditRing.version = pc_compat::kPageAuditVersion;
+        g_xcrdapiAuditRing.capacity = 0u;
+        auto readFlag = [](const wchar_t* name) noexcept -> bool {
+            wchar_t buf[4]{};
+            return GetEnvironmentVariableW(name, buf, 4u) == 1u && buf[0] == L'1';
+        };
+        if (readFlag(L"PC_COMPAT_XCRDAPI_AUDIT") || readFlag(L"PC_COMPAT_XMEM_AUDIT")) {
+            const SIZE_T bytes =
+                static_cast<SIZE_T>(pc_compat::kXcrdapiAuditCapacity) * sizeof(pc_compat::XcrdapiAuditEntry);
+            void* mem = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (mem) {
+                g_xcrdapiAuditRing.capacity = pc_compat::kXcrdapiAuditCapacity;
+                g_xcrdapiAuditRing.entriesAddress.store(
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mem)),
+                    std::memory_order_release);
+            }
+        }
+        SetLastError(savedError);
+    }
+} g_xcrdapiAuditRingHeaderInit;
+} // namespace
 
 namespace xcrdapi_internal {
 

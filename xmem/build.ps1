@@ -67,6 +67,7 @@ Invoke-BoxPcXsWithBuildTempEnv -TempDir $buildDir -Action {
         (Join-Path $PSScriptRoot 'xmem_write_watch.h'),
         (Join-Path $PSScriptRoot 'xmem_region_metadata.h'),
         (Join-Path $parentDir 'debug_trace.h'),
+        (Join-Path $parentDir 'common\iat_patch.h'),
         (Join-Path $parentDir 'common\system_profile_hooks.h'),
         (Join-Path $parentDir 'common\runtime_context.h'),
         (Join-Path $parentDir 'common\pc_compat_config.h'),

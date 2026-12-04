@@ -1,5 +1,6 @@
 #include "xgr_internal.h"
 #include <XSystem.h>
+#include "../common/iat_patch.h"
 #include "../common/runtime_context.h"
 #include "../common/system_profile_hooks.h"
 
@@ -32,27 +33,6 @@ constexpr std::uint64_t PackVersion(const XVersionLayout& v) noexcept
 // Title startup checks hostingOsVersion >= 10.0.26100.9628.
 constexpr XVersionLayout kMinScarlettOsVersion{10u, 0u, 26100u, 9999u};
 
-bool AsciiEqualsIgnoreCase(const char* a, const char* b) noexcept
-{
-    if (!a || !b) {
-        return false;
-    }
-    while (*a != '\0' && *b != '\0') {
-        char ca = *a++;
-        char cb = *b++;
-        if (ca >= 'A' && ca <= 'Z') {
-            ca = static_cast<char>(ca + ('a' - 'A'));
-        }
-        if (cb >= 'A' && cb <= 'Z') {
-            cb = static_cast<char>(cb + ('a' - 'A'));
-        }
-        if (ca != cb) {
-            return false;
-        }
-    }
-    return *a == '\0' && *b == '\0';
-}
-
 bool AsciiStartsWithIgnoreCase(const char* str, const char* prefix) noexcept
 {
     if (!str || !prefix) {
@@ -62,15 +42,7 @@ bool AsciiStartsWithIgnoreCase(const char* str, const char* prefix) noexcept
         if (*str == '\0') {
             return false;
         }
-        char ca = *str++;
-        char cb = *prefix++;
-        if (ca >= 'A' && ca <= 'Z') {
-            ca = static_cast<char>(ca + ('a' - 'A'));
-        }
-        if (cb >= 'A' && cb <= 'Z') {
-            cb = static_cast<char>(cb + ('a' - 'A'));
-        }
-        if (ca != cb) {
+        if (pc_compat::detail::AsciiLower(*str++) != pc_compat::detail::AsciiLower(*prefix++)) {
             return false;
         }
     }
@@ -148,7 +120,7 @@ XSystemAnalyticsInfoLayout* WINAPI AnalyticsInfoGet(StubObject*,
         return nullptr;
     }
     *outInfo = BuildProfileAnalyticsInfo();
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
+    if (!QuietEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 8) {
             Trace("AnalyticsInfo::Get -> family=%s form=%s os=%u.%u.%u.%u", outInfo->family,
@@ -174,15 +146,7 @@ static_assert(std::is_same_v<decltype(&::SetThreadAffinityMask), SetThreadAffini
 static_assert(std::is_same_v<decltype(&::SetThreadIdealProcessorEx), SetThreadIdealProcessorExFn>);
 static_assert(std::is_same_v<decltype(&::SetThreadIdealProcessor), SetThreadIdealProcessorFn>);
 
-struct IatSlotRecord
-{
-    void** slot;
-    void* original;
-};
-
-constexpr std::size_t kMaxHookedSlots = 64;
-IatSlotRecord g_hookedSlots[kMaxHookedSlots]{};
-std::size_t g_hookedSlotCount = 0;
+pc_compat::iat_patch::PatchTable<64> g_affinityHookedSlots{};
 std::atomic<bool> g_hooksInstalled{false};
 bool g_affinityHooksInstalled = false;
 
@@ -336,7 +300,7 @@ BOOL WINAPI HookedSetThreadGroupAffinity(HANDLE hThread, const GROUP_AFFINITY* G
         const BOOL ok = g_origSetThreadGroupAffinity(hThread, &widened, PreviousGroupAffinity);
         const LONG64 widenedCount = InterlockedIncrement64(&g_affinityTelemetry.groupWidened);
         if (RecordUniqueAffinityKey(1u, static_cast<std::uint64_t>(GroupAffinity->Mask)) &&
-            !Enabled(L"PC_COMPAT_XGR_QUIET")) {
+            !QuietEnabled()) {
             Trace("AffinityHook SetThreadGroupAffinity tid=%lu req=0x%llX(g%u) -> applied=0x%llX(g%u) ok=%d widened=%lld/%lld",
                   static_cast<unsigned long>(GetThreadId(hThread)),
                   static_cast<unsigned long long>(GroupAffinity->Mask),
@@ -371,7 +335,7 @@ DWORD_PTR WINAPI HookedSetThreadAffinityMask(HANDLE hThread, DWORD_PTR dwThreadA
         const DWORD_PTR prev = g_origSetThreadAffinityMask(hThread, applied);
         const LONG64 widenedCount = InterlockedIncrement64(&g_affinityTelemetry.maskWidened);
         if (RecordUniqueAffinityKey(2u, static_cast<std::uint64_t>(dwThreadAffinityMask)) &&
-            !Enabled(L"PC_COMPAT_XGR_QUIET")) {
+            !QuietEnabled()) {
             Trace("AffinityHook SetThreadAffinityMask tid=%lu req=0x%llX -> applied=0x%llX prev=0x%llX widened=%lld/%lld",
                   static_cast<unsigned long>(GetThreadId(hThread)),
                   static_cast<unsigned long long>(dwThreadAffinityMask),
@@ -423,7 +387,7 @@ BOOL WINAPI HookedSetThreadIdealProcessorEx(HANDLE hThread, PPROCESSOR_NUMBER lp
         }
     }
 
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET") && (calls <= 4 || calls == 16 || calls == 64)) {
+    if (!QuietEnabled() && (calls <= 4 || calls == 16 || calls == 64)) {
         Trace("AffinityHook SetThreadIdealProcessorEx tid=%lu req=(g%u,cpu%u) -> applied=(g%u,cpu%u) calls=%lld",
               static_cast<unsigned long>(GetThreadId(hThread)),
               static_cast<unsigned>(lpIdealProcessor->Group),
@@ -462,7 +426,7 @@ DWORD WINAPI HookedSetThreadIdealProcessor(HANDLE hThread, DWORD dwIdealProcesso
         }
     }
 
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET") && (calls <= 4 || calls == 16 || calls == 64)) {
+    if (!QuietEnabled() && (calls <= 4 || calls == 16 || calls == 64)) {
         Trace("AffinityHook SetThreadIdealProcessor tid=%lu req=cpu%lu -> applied=cpu%lu calls=%lld",
               static_cast<unsigned long>(GetThreadId(hThread)),
               static_cast<unsigned long>(dwIdealProcessor),
@@ -472,33 +436,10 @@ DWORD WINAPI HookedSetThreadIdealProcessor(HANDLE hThread, DWORD dwIdealProcesso
     return prev;
 }
 
-bool PatchIatSlot(void** slot, void* replacement, void** outOriginal) noexcept
-{
-    if (!slot || !replacement || g_hookedSlotCount >= kMaxHookedSlots) {
-        return false;
-    }
-    void* current = *slot;
-    if (!current || current == replacement) {
-        return false;
-    }
-    DWORD oldProtect = 0;
-    if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProtect) == 0) {
-        return false;
-    }
-    if (outOriginal && *outOriginal == nullptr) {
-        *outOriginal = current;
-    }
-    *slot = replacement;
-    DWORD ignored = 0;
-    (void)VirtualProtect(slot, sizeof(void*), oldProtect, &ignored);
-    g_hookedSlots[g_hookedSlotCount++] = IatSlotRecord{slot, current};
-    return true;
-}
-
 bool IsThreadAffinityImportDll(const char* dllName) noexcept
 {
-    return AsciiEqualsIgnoreCase(dllName, "KERNEL32.dll") ||
-           AsciiEqualsIgnoreCase(dllName, "KernelBase.dll") ||
+    return pc_compat::detail::EqualsIgnoreCaseAscii(dllName, "KERNEL32.dll") ||
+           pc_compat::detail::EqualsIgnoreCaseAscii(dllName, "KernelBase.dll") ||
            AsciiStartsWithIgnoreCase(dllName, "api-ms-win-core-processtopology-") ||
            AsciiStartsWithIgnoreCase(dllName, "api-ms-win-core-processthreads-");
 }
@@ -512,72 +453,38 @@ struct AffinityInstallCounts
 };
 
 void PatchAffinityImports(HMODULE mod,
-                    AffinityInstallCounts& affinityCounts) noexcept
+                          AffinityInstallCounts& affinityCounts) noexcept
 {
-    if (!mod) {
-        return;
-    }
-    auto* base = reinterpret_cast<std::uint8_t*>(mod);
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
-        return;
-    }
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE ||
-        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-        return;
-    }
-    const IMAGE_DATA_DIRECTORY& impDir =
-        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (impDir.VirtualAddress == 0 || impDir.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
-        return;
-    }
-
-    const auto* desc =
-        reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + impDir.VirtualAddress);
-    for (; desc->Name != 0; ++desc) {
-        const char* dllName = reinterpret_cast<const char*>(base + desc->Name);
-        if (!IsThreadAffinityImportDll(dllName)) {
-            continue;
-        }
-        if (desc->OriginalFirstThunk == 0 || desc->FirstThunk == 0) {
-            continue;
-        }
-        const auto* ilt =
-            reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + desc->OriginalFirstThunk);
-        auto* iat = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + desc->FirstThunk);
-        for (; ilt->u1.AddressOfData != 0; ++ilt, ++iat) {
-            if (IMAGE_SNAP_BY_ORDINAL64(ilt->u1.Ordinal)) {
-                continue;
-            }
-            const auto* importByName =
-                reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + ilt->u1.AddressOfData);
-            const char* fnName = reinterpret_cast<const char*>(importByName->Name);
-            void** slot = reinterpret_cast<void**>(&iat->u1.Function);
+    pc_compat::iat_patch::WalkModuleImports(
+        mod,
+        [](const char* dllName) noexcept { return IsThreadAffinityImportDll(dllName); },
+        [&](const char*, const char* fnName, void** slot) noexcept {
             if (std::strcmp(fnName, "SetThreadGroupAffinity") == 0) {
-                if (PatchIatSlot(slot, reinterpret_cast<void*>(&HookedSetThreadGroupAffinity),
-                                 reinterpret_cast<void**>(&g_origSetThreadGroupAffinity))) {
+                if (g_affinityHookedSlots.PatchSlot(
+                        slot, reinterpret_cast<void*>(&HookedSetThreadGroupAffinity),
+                        reinterpret_cast<void**>(&g_origSetThreadGroupAffinity))) {
                     ++affinityCounts.setGroup;
                 }
             } else if (std::strcmp(fnName, "SetThreadAffinityMask") == 0) {
-                if (PatchIatSlot(slot, reinterpret_cast<void*>(&HookedSetThreadAffinityMask),
-                                 reinterpret_cast<void**>(&g_origSetThreadAffinityMask))) {
+                if (g_affinityHookedSlots.PatchSlot(
+                        slot, reinterpret_cast<void*>(&HookedSetThreadAffinityMask),
+                        reinterpret_cast<void**>(&g_origSetThreadAffinityMask))) {
                     ++affinityCounts.setMask;
                 }
             } else if (std::strcmp(fnName, "SetThreadIdealProcessorEx") == 0) {
-                if (PatchIatSlot(slot,
-                                 reinterpret_cast<void*>(&HookedSetThreadIdealProcessorEx),
-                                 reinterpret_cast<void**>(&g_origSetThreadIdealProcessorEx))) {
+                if (g_affinityHookedSlots.PatchSlot(
+                        slot, reinterpret_cast<void*>(&HookedSetThreadIdealProcessorEx),
+                        reinterpret_cast<void**>(&g_origSetThreadIdealProcessorEx))) {
                     ++affinityCounts.setIdealEx;
                 }
             } else if (std::strcmp(fnName, "SetThreadIdealProcessor") == 0) {
-                if (PatchIatSlot(slot, reinterpret_cast<void*>(&HookedSetThreadIdealProcessor),
-                                 reinterpret_cast<void**>(&g_origSetThreadIdealProcessor))) {
+                if (g_affinityHookedSlots.PatchSlot(
+                        slot, reinterpret_cast<void*>(&HookedSetThreadIdealProcessor),
+                        reinterpret_cast<void**>(&g_origSetThreadIdealProcessor))) {
                     ++affinityCounts.setIdeal;
                 }
             }
-        }
-    }
+        });
 }
 
 } // namespace
@@ -640,7 +547,7 @@ void InstallSystemProfileHooks() noexcept
             widened.Group = wideGroup;
             (void)::SetThreadGroupAffinity(GetCurrentThread(), &widened, nullptr);
         }
-        if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
+        if (!QuietEnabled()) {
             Trace("AffinityHooks installed slots=%zu (SetGroup=%zu SetMask=%zu SetIdealEx=%zu SetIdeal=%zu) procMask=0x%llX cpus=%u",
                   totalAffinitySlots, affinityCounts.setGroup, affinityCounts.setMask,
                   affinityCounts.setIdealEx, affinityCounts.setIdeal,
@@ -653,7 +560,7 @@ void InstallSystemProfileHooks() noexcept
 void RemoveSystemProfileHooks() noexcept
 {
     pc_compat::system_profile::Remove();
-    if (g_affinityHooksInstalled && !Enabled(L"PC_COMPAT_XGR_QUIET")) {
+    if (g_affinityHooksInstalled && !QuietEnabled()) {
         const LONG64 gc = g_affinityTelemetry.groupCalls;
         const LONG64 gw = g_affinityTelemetry.groupWidened;
         const LONG64 mc = g_affinityTelemetry.maskCalls;
@@ -667,18 +574,7 @@ void RemoveSystemProfileHooks() noexcept
                   static_cast<long long>(iec), static_cast<long long>(ic));
         }
     }
-    while (g_hookedSlotCount > 0) {
-        const IatSlotRecord& rec = g_hookedSlots[--g_hookedSlotCount];
-        if (!rec.slot || !rec.original) {
-            continue;
-        }
-        DWORD oldProtect = 0;
-        if (VirtualProtect(rec.slot, sizeof(void*), PAGE_READWRITE, &oldProtect) != 0) {
-            *rec.slot = rec.original;
-            DWORD ignored = 0;
-            (void)VirtualProtect(rec.slot, sizeof(void*), oldProtect, &ignored);
-        }
-    }
+    g_affinityHookedSlots.RestoreAll();
     g_origSetThreadGroupAffinity = nullptr;
     g_origSetThreadAffinityMask = nullptr;
     g_origSetThreadIdealProcessorEx = nullptr;

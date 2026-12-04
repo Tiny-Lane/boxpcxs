@@ -1,4 +1,5 @@
 #include "d3d12_xs_internal.h"
+#include "gpu_pass_profiler.h"
 #include "binding/binding_internal.h"
 #include "binding/cmdlist_binding_internal.h"
 #include "binding/pre_resolved_binding.h"
@@ -7,7 +8,6 @@
 #include "../translated/compute_resource_access.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../memory/scarlett_translated_page_directory.h"
-#include "../translated/translated_ambient_pass.h"
 #include "../scarlett_sync_diagnostics.h"
 
 #include <bit>
@@ -103,9 +103,7 @@ bool TryRecordTranslatedComputeOptimized(
                 groupsY = pc_compat::scarlett_compute::DivideRoundUpU32(execIn.groupsY, dims[1]);
                 groupsZ = pc_compat::scarlett_compute::DivideRoundUpU32(execIn.groupsZ, dims[2]);
                 convertedThreadDims = true;
-                translatedCounters.threadDimensionsConverted.fetch_add(1ull, std::memory_order_relaxed);
             } else {
-                translatedCounters.threadDimensionsMissing.fetch_add(1ull, std::memory_order_relaxed);
                 return rejectDispatch("translated-missing-thread-group-dimensions");
             }
         }
@@ -139,17 +137,9 @@ bool TryRecordTranslatedComputeOptimized(
         ? prep->indexesGlobalHeap
         : pc_compat::translated_shader_cache::UsesDirectResourceHeap(plan.cs.featureMask);
     const UINT rawThreadsX = (!execIn.isIndirect && convertedThreadDims) ? execIn.groupsX : 0u;
-    const auto ambientRole =
-        (activePso->ambientRole != pc_compat::translated_shader_cache::AmbientPassRole::None)
-            ? activePso->ambientRole
-            : plan.ambientRole;
     // CPU completion observation is only telemetry. Traversal can consume a
     // prior GPU build in the same recording and can fault in mapped nodes.
     const bool bvhTraversalEnabled = self->bvhRaytracingActive;
-    const bool hasAmbientHook =
-        !execIn.isIndirect &&
-        ambientRole != pc_compat::translated_shader_cache::AmbientPassRole::None &&
-        pc_compat::ScarlettTranslatedAmbientPass::ShouldRunForBvhState(bvhTraversalEnabled);
     const bool tracksBvhBuild = !execIn.isIndirect && self->bvhRaytracingActive &&
         self->translatedPageDirectory && IsBvh4Constructor(*activePso);
     const bool needsBindlessUmaRefresh = prep
@@ -198,7 +188,6 @@ bool TryRecordTranslatedComputeOptimized(
 
     std::array<OptResolvedTableInfo, 16u> dispatchTables{};
     UINT dispatchTableCount = 0u;
-    std::array<AmbientBoundTable, 4u> ambientTables{};
     struct ScopedClearOptScratchRefs {
         OptComputeListState& st;
         ~ScopedClearOptScratchRefs() noexcept { st.ClearDispatchScratchRefs(); }
@@ -743,25 +732,6 @@ bool TryRecordTranslatedComputeOptimized(
                     !activeRoot->params[titleSlot].ranges.empty() &&
                     activeRoot->params[titleSlot].ranges.front().rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
             }
-            UINT minAmbientSlots = 0u;
-            if (hasAmbientHook) {
-                using AP = pc_compat::ScarlettTranslatedAmbientPass;
-                using AR = AP::Role;
-                if (ambientRole == AR::ScreenSpaceRadiance && titleSlot == AP::kRadianceTarget.rootParam) {
-                    minAmbientSlots = AP::kRadianceTarget.DescriptorIndex() + 1u;
-                } else if (ambientRole == AR::ScreenProbesResolve) {
-                    if (titleSlot == AP::kResolveLightTarget.rootParam) {
-                        minAmbientSlots = AP::kResolveLightTarget.DescriptorIndex() + 1u;
-                    } else if (titleSlot == AP::kResolveDepthSource.rootParam) {
-                        minAmbientSlots = AP::kResolveDepthSource.DescriptorIndex() + 1u;
-                    }
-                } else if (ambientRole == AR::VolumetricInscattering && titleSlot == AP::kAirVolumeTarget.rootParam) {
-                    minAmbientSlots = AP::kAirVolumeTarget.DescriptorIndex() + 1u;
-                }
-                if (minAmbientSlots > 0u) {
-                    tableCount = (std::max)(tableCount, minAmbientSlots);
-                }
-            }
             failedRequestedCount = tableCount;
             failedHalfSpan = halfRequiredSpan;
             auto commitResolvedTable =
@@ -769,19 +739,9 @@ bool TryRecordTranslatedComputeOptimized(
                     bool resolvedIsSampler,
                     UINT resolvedSpan,
                     bool resolvedCbvVerified,
-                    bool recordDispatchEntry,
-                    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> ambientPreTokens) noexcept -> bool {
+                    bool recordDispatchEntry) noexcept -> bool {
                 outHeapIndex = resolvedHeapIdx;
                 outIsSampler = resolvedIsSampler;
-                if (hasAmbientHook && !resolvedIsSampler && titleSlot < ambientTables.size()) {
-                    AmbientBoundTable amb{true, titleHandle, resolvedHeapIdx, resolvedSpan};
-                    if (minAmbientSlots > 0u && ambientPreTokens.size() >= minAmbientSlots) {
-                        amb.hasPrefetchedToken = true;
-                        amb.prefetchedDescIndex = minAmbientSlots - 1u;
-                        amb.prefetchedToken = ambientPreTokens[amb.prefetchedDescIndex];
-                    }
-                    ambientTables[titleSlot] = amb;
-                }
                 if (recordDispatchEntry && dispatchTableCount < dispatchTables.size()) {
                     dispatchTables[dispatchTableCount++] = OptResolvedTableInfo{
                         titleHandle, tableCount, resolvedHeapIdx, resolvedIsSampler,
@@ -798,7 +758,7 @@ bool TryRecordTranslatedComputeOptimized(
                     return commitResolvedTable(
                         dispatchTables[c].heapIndex, dispatchTables[c].isSampler,
                         dispatchTables[c].resolvedCount, dispatchTables[c].cbvVerified,
-                        false, {});
+                        false);
                 }
             }
 
@@ -821,7 +781,7 @@ bool TryRecordTranslatedComputeOptimized(
             const bool cbvVerified = cbvsAbsent || effectiveRequireCbvSnapshot;
             const bool scannedPrefix = scan.valid && !scan.hasNonTokenNonZero;
             const UINT minimumCount = (std::max)({1u, shaderSpanDescriptors, halfRequiredSpan,
-                minAmbientSlots, scannedPrefix ? scan.populatedEnd : 1u});
+                scannedPrefix ? scan.populatedEnd : 1u});
 
             D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle{};
             ID3D12DescriptorHeap* visibleHeap = nullptr;
@@ -924,13 +884,8 @@ bool TryRecordTranslatedComputeOptimized(
                     titleHandle, resolvedCount, scan.valid ? &scan : nullptr, preScannedTokens,
                     tableMayAccessBufferSrv, tableMayAccessTextureSrv);
             }
-            const auto ambientPreTokens =
-                (scan.valid && !scan.hasLazyToken)
-                    ? preScannedTokens
-                    : std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>{};
             return commitResolvedTable(
-                heapIdx, isSampler, resolvedCount, cbvVerified,
-                true, ambientPreTokens);
+                heapIdx, isSampler, resolvedCount, cbvVerified, true);
     };
 
     bool udOk = false;
@@ -1224,6 +1179,11 @@ bool TryRecordTranslatedComputeOptimized(
         }
     }
 
+    if (descriptors && self->resourceRegistry &&
+        descriptors->GetResourceAddressRegistry() == nullptr) {
+        descriptors->SetResourceAddressRegistry(self->resourceRegistry.get());
+    }
+
     D3D12_GPU_VIRTUAL_ADDRESS strideVa = 0ull;
     ID3D12Resource* chosenStride = nullptr;
     if (plan.strides.Required()) {
@@ -1256,6 +1216,31 @@ bool TryRecordTranslatedComputeOptimized(
             return rejectDispatch("translated-stride-buffer-unavailable", &counters.skippedUnbackedRootVa);
         }
         state.retainedStride = chosenStride;
+    }
+
+    D3D12_GPU_VIRTUAL_ADDRESS viewAddressVa = 0ull;
+    if (plan.strides.HasViewAddresses() ||
+        (plan.featureMask & pc_compat::translated_shader_cache::kFeatSlotViewAddresses) != 0u) {
+        if (plan.strides.slotViewAddressesParamIndex == UINT_MAX || !descriptors || !state.viewHeap) {
+            self->dynamicTableLeases.resize(leasesBefore);
+            translatedCounters.skipStride.fetch_add(1ull, std::memory_order_relaxed);
+            return rejectDispatch("translated-view-address-buffer-unavailable", &counters.skippedUnbackedRootVa);
+        }
+        ID3D12Resource* const liveViewAddr =
+            descriptors->AcquireLiveViewAddressBufferForNativeHeap(
+                state.viewHeap, self->resourceRegistry.get());
+        if (!liveViewAddr) {
+            self->dynamicTableLeases.resize(leasesBefore);
+            translatedCounters.skipStride.fetch_add(1ull, std::memory_order_relaxed);
+            return rejectDispatch("translated-view-address-buffer-unavailable", &counters.skippedUnbackedRootVa);
+        }
+        viewAddressVa = liveViewAddr->GetGPUVirtualAddress();
+        if (!viewAddressVa ||
+            !self->computeRecording.RetainExternalObject(liveViewAddr)) {
+            self->dynamicTableLeases.resize(leasesBefore);
+            translatedCounters.skipStride.fetch_add(1ull, std::memory_order_relaxed);
+            return rejectDispatch("translated-view-address-buffer-unavailable", &counters.skippedUnbackedRootVa);
+        }
     }
 
     ID3D12PipelineState* const retainPsoPtr = activePso->pipeline.Get();
@@ -1324,7 +1309,13 @@ bool TryRecordTranslatedComputeOptimized(
                     desktop, umaRestoreResources, umaRestoreCount);
             }
             counters.strictRejected.fetch_add(1ull, std::memory_order_relaxed);
-            outReport = {Outcome::StrictRejected, E_OUTOFMEMORY, "translated-resource-tracking-oom"};
+            if (!workListAllocationFailed && self->recordingStatus == DXGI_ERROR_UNSUPPORTED) {
+                self->RecordFailure("ComputeDepthShadowPreSync", 0u, nullptr, DXGI_ERROR_UNSUPPORTED);
+                outReport = {Outcome::StrictRejected, DXGI_ERROR_UNSUPPORTED,
+                             "translated-depth-shadow-sync-unsupported"};
+            } else {
+                outReport = {Outcome::StrictRejected, E_OUTOFMEMORY, "translated-resource-tracking-oom"};
+            }
             return true;
         }
     }
@@ -1367,6 +1358,9 @@ bool TryRecordTranslatedComputeOptimized(
     if (plan.strides.slotTableStridesParamIndex != UINT_MAX) {
         bindRootVaIfChanged(plan.strides.slotTableStridesParamIndex, D3D12_ROOT_PARAMETER_TYPE_SRV, strideVa);
     }
+    if (plan.strides.slotViewAddressesParamIndex != UINT_MAX) {
+        bindRootVaIfChanged(plan.strides.slotViewAddressesParamIndex, D3D12_ROOT_PARAMETER_TYPE_SRV, viewAddressVa);
+    }
     if (plan.memory.Required()) {
         if (plan.memory.slotMemoryParamIndex != UINT_MAX) {
             bindRootVaIfChanged(plan.memory.slotMemoryParamIndex, D3D12_ROOT_PARAMETER_TYPE_SRV,
@@ -1387,6 +1381,10 @@ bool TryRecordTranslatedComputeOptimized(
     }
     const size_t smallReadbackIndex = smallSlotMemoryWriteVa
         ? BeginSmallSlotMemoryReadback(self, smallSlotMemoryWriteVa) : SIZE_MAX;
+    pc_compat::gpu_pass_profiler::NoteScope(
+        self->gpuPassProfileLease.Get(), desktop,
+        pc_compat::gpu_pass_profiler::PassKind::ComputeSha,
+        pc_compat::gpu_pass_profiler::ShaPrefix64(plan.sourceSha256.data()));
     if (execIn.isIndirect) {
         desktop->ExecuteIndirect(
             execIn.cmdSig, execIn.maxCount,
@@ -1450,130 +1448,9 @@ bool TryRecordTranslatedComputeOptimized(
             }
         }
     }
-    ComPtr<ID3D12Resource> ambientWrittenResource;
-    bool recordedAmbient = false;
-    const bool bvhEnabled = bvhTraversalEnabled;
-    if (ambientRole != pc_compat::translated_shader_cache::AmbientPassRole::None) {
-        pc_compat::ScarlettTranslatedAmbientPass::NoteDispatchSeen(execIn.isIndirect);
-    }
-    if (ambientRole != pc_compat::translated_shader_cache::AmbientPassRole::None &&
-        pc_compat::ScarlettTranslatedAmbientPass::ShouldRunForBvhState(bvhEnabled)) {
-        // Automatic estimates are for explicitly disabled traversal only;
-        // never replace valid lighting simply because a CPU marker is late.
-        if (hasAmbientHook && state.viewHeap && descriptors) {
-            ID3D12Device* dev = resolveCtx.desktopDevice;
-            ComPtr<ID3D12Device> fallbackDev;
-            if (!dev && SUCCEEDED(desktop->GetDevice(IID_PPV_ARGS(fallbackDev.GetAddressOf())))) {
-                dev = fallbackDev.Get();
-            }
-            if (dev) {
-                const UINT descInc = dev->GetDescriptorHandleIncrementSize(
-                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                const UINT viewHeapSize = state.viewHeapNumDescriptors != 0u
-                    ? state.viewHeapNumDescriptors
-                    : state.viewHeap->GetDesc().NumDescriptors;
-                using AmbientPass = pc_compat::ScarlettTranslatedAmbientPass;
-                using Role = AmbientPass::Role;
-                const AmbientPass::TableSlotRef imageRef =
-                    (ambientRole == Role::ScreenSpaceRadiance) ? AmbientPass::kRadianceTarget :
-                    (ambientRole == Role::ScreenProbesResolve) ? AmbientPass::kResolveLightTarget :
-                                                                 AmbientPass::kAirVolumeTarget;
-                D3D12_RESOURCE_DESC imageDesc{};
-                DXGI_FORMAT imageFmt = DXGI_FORMAT_UNKNOWN;
-                D3D12_GPU_DESCRIPTOR_HANDLE imageHandle{};
-                ComPtr<ID3D12Resource> imageRes;
-                const bool imageValid = TryResolveAmbientTableView(
-                    descriptors, state.viewHeap, descInc, viewHeapSize,
-                    ambientTables, imageRef, /*expectUav=*/true,
-                    imageDesc, imageFmt, imageHandle, &imageRes);
-                D3D12_RESOURCE_DESC depthDesc{};
-                DXGI_FORMAT depthFmt = DXGI_FORMAT_UNKNOWN;
-                D3D12_GPU_DESCRIPTOR_HANDLE depthHandle{};
-                ComPtr<ID3D12Resource> depthRes;
-                UINT depthFirstMip = 0u;
-                bool viewsValid = imageValid;
-                if (!imageValid) {
-                    AmbientPass::NoteResolveImageFail();
-                } else if (ambientRole == Role::ScreenProbesResolve) {
-                    const bool directDepthOk = TryResolveAmbientTableView(
-                        descriptors, state.viewHeap, descInc, viewHeapSize,
-                        ambientTables, AmbientPass::kResolveDepthSource, /*expectUav=*/false,
-                        depthDesc, depthFmt, depthHandle, &depthRes, &depthFirstMip) &&
-                        depthDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-                        depthDesc.Width == imageDesc.Width &&
-                        depthDesc.Height == imageDesc.Height;
-                    if (!directDepthOk) {
-                        viewsValid = TryFindAmbientDepthFallbackView(
-                            descriptors, state.viewHeap, descInc, viewHeapSize,
-                            ambientTables, AmbientPass::kResolveDepthSource,
-                            imageDesc.Width, imageDesc.Height,
-                            depthDesc, depthFmt, depthHandle, &depthRes, &depthFirstMip);
-                        if (viewsValid) {
-                            AmbientPass::NoteResolveDepthFallbackHit();
-                        } else {
-                            AmbientPass::NoteResolveDepthFail();
-                        }
-                    }
-                }
-                if (viewsValid) {
-                    const bool is3D = (imageDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D);
-                    const bool is2D = (imageDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D);
-                    bool shapeOk = false;
-                    if (ambientRole == Role::ScreenSpaceRadiance) {
-                        shapeOk = is2D && imageFmt == DXGI_FORMAT_R11G11B10_FLOAT;
-                    } else if (ambientRole == Role::ScreenProbesResolve) {
-                        shapeOk = is2D &&
-                            (imageFmt == DXGI_FORMAT_R32_UINT || imageFmt == DXGI_FORMAT_R32_TYPELESS);
-                    } else if (ambientRole == Role::VolumetricInscattering) {
-                        shapeOk = is3D && imageFmt == DXGI_FORMAT_R11G11B10_FLOAT &&
-                            imageDesc.DepthOrArraySize > 0u && imageDesc.DepthOrArraySize <= 2048u;
-                    }
-                    const bool dimsInBounds =
-                        imageDesc.Width > 0ull && imageDesc.Width <= 16384ull &&
-                        imageDesc.Height > 0u && imageDesc.Height <= 16384u;
-                    if (!shapeOk || !dimsInBounds) {
-                        AmbientPass::NoteShapeFail();
-                    } else {
-                        if (auto ambientPass = AmbientPass::AcquireForDevice(dev)) {
-                            HRESULT depthHr = S_OK;
-                            if (depthRes && (depthDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u) {
-                                // Compute texture preparation transitions just the bound depth plane.
-                                const TextureViewAccess depthView{depthRes, depthFirstMip, depthDesc.MipLevels, 0u, 1u, 0u, false};
-                                depthHr = PrepareComputeTextureViews(*self, std::span(&depthView, 1u), {});
-                            } else if (depthRes && !self->computeRecording.RetainExternalObject(depthRes.Get())) {
-                                depthHr = E_OUTOFMEMORY;
-                            }
-                            if (FAILED(depthHr)) {
-                                self->RecordFailure("AmbientDepthTextureState", 0u, nullptr, depthHr);
-                            } else if (self->computeRecording.RetainExternalObject(imageRes.Get())) {
-                                AmbientPass::Views v{};
-                                v.imageHandle = imageHandle;
-                                v.depthHandle = depthHandle;
-                                v.width = static_cast<uint32_t>(imageDesc.Width);
-                                v.height = imageDesc.Height;
-                                v.depthSlices = is3D ? static_cast<uint32_t>(imageDesc.DepthOrArraySize) : 1u;
-                                // Run before UAV shadow copy-back so it includes the final lighting.
-                                if (ambientPass->RecordAfterDispatch(
-                                        desktop, ambientRole, v, bvhEnabled,
-                                        &RetainObjectForAmbientPassTrampoline, self)) {
-                                    recordedAmbient = true;
-                                    if (ambientRole != Role::ScreenSpaceRadiance) {
-                                        ambientWrittenResource = std::move(imageRes);
-                                    }
-                                    state.InvalidateBindFilter();
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // Ambient work synchronizes the dispatch at entry. Native texture restores
-    // and the remaining internal GPU work require the original barrier order.
     const bool deferPostDispatchUav = !self->textureStates.HasTrackedResources() &&
         syncedUavEntries.empty() && smallReadbackIndex == SIZE_MAX && umaRestoreCount == 0u;
-    if (!recordedAmbient && !deferPostDispatchUav) {
+    if (!deferPostDispatchUav) {
         self->EnqueuePostDispatchUavBarriers(uavBarrierResources, needsGlobalUavBarrier, /*defer=*/false);
     }
     if (access.mayWriteTextureUav) {
@@ -1582,7 +1459,7 @@ bool TryRecordTranslatedComputeOptimized(
         }
     }
     self->RestoreTextureStates();
-    if (!recordedAmbient && deferPostDispatchUav) {
+    if (deferPostDispatchUav) {
         self->EnqueuePostDispatchUavBarriers(uavBarrierResources, needsGlobalUavBarrier);
     }
     bool copiedBackToLiveInput = false;
@@ -1627,11 +1504,6 @@ bool TryRecordTranslatedComputeOptimized(
     if (access.mayWriteTextureUav) {
         MarkCrossFormatAliasSourcesAfterCompute(uavBarrierResources, hasUnknownTextureWrites);
     }
-    if (ambientWrittenResource) {
-        auto* const image = ambientWrittenResource.Get();
-        pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(image);
-        aliasReg.MarkSourceWritten(image);
-    }
     if (outMayMutateLiveBatchInputs) {
         const auto* scratch = self->indirectClampScratch.get();
         // Root UAVs are already in the writer set. The UMA restore list also
@@ -1643,7 +1515,6 @@ bool TryRecordTranslatedComputeOptimized(
                  access.mayWriteBufferUav ? std::span<ID3D12Resource* const>{uavBarrierResources} :
                      std::span<ID3D12Resource* const>{},
                  hasUnknownBufferWrites) ||
-             scratch->LiveBatchTracksResource(ambientWrittenResource.Get()) ||
              copiedBackToLiveInput);
     }
     if (umaRestoreCount > 0u) {
@@ -1831,8 +1702,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
     if (auto computeEntry = LookupCachedComputePipeline(self->computeRegistry.get(), titlePipeline)) {
         // Begin foreground-priority prewarm at bind, but leave blocking
         // resolution to dispatch. Staging a PSO must not consume its wait.
-        if (computeEntry->pendingTranslation &&
-            computeEntry->leftOutFamily == pc_compat::translated_shader_cache::LeftOutComputeFamily::None) {
+        if (computeEntry->pendingTranslation && !computeEntry->unavailableTranslation) {
             pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global()
                 .PromotePrewarmOnBind(titlePipeline);
         }
@@ -2271,20 +2141,26 @@ void ScarlettCommandList::DispatchCommon(
         self->activeDesktopDescriptorHeaps.data(), self->activeDesktopDescriptorHeapCount);
 
     if (computePipelineUnavailable) {
-        if (demandPsoHr == E_PENDING && activeComputePso && activeComputePso->pendingTranslation) {
+        const bool pendingOrTimedOut =
+            (demandPsoHr == E_PENDING || demandPsoHr == HRESULT_FROM_WIN32(ERROR_TIMEOUT)) &&
+            activeComputePso && activeComputePso->pendingTranslation;
+        if (pendingOrTimedOut) {
             auto& counters = pc_compat::scarlett_compute::GetTranslatedComputeDispatchCounters();
             counters.skipped.fetch_add(1ull, std::memory_order_relaxed);
             static std::atomic<uint64_t> pendingSkips{0ull};
             if (pc_compat::ShouldSampleHotTrace(pendingSkips)) {
-                pc_compat::Trace("[pc_compat][compute-pending] dispatch skipped while PSO compiles; list=%p pso=%p",
-                    self, curTitlePso);
+                pc_compat::Trace(
+                    "[pc_compat][compute-pending] demanded PSO timed out; failing closed; list=%p pso=%p hr=0x%08X",
+                    self, curTitlePso, static_cast<unsigned>(demandPsoHr));
             }
             UINT64 sha = 0;
             std::memcpy(&sha, activeComputePso->shaderHash.data(), sizeof(sha));
             sync_diag::Note(sync_diag::PendingComputeWork, sync_diag::Ptr(self->desktop.Get()),
                 self->recordingGeneration, sync_diag::Ptr(curTitlePso), sha,
                 threadGroupCountX, threadGroupCountY, threadGroupCountZ);
-            // No dispatch was emitted. Do not poison subsequent recording.
+            self->RecordFailure("DispatchX: demanded compute PSO timed out", Slot, caller,
+                                (demandPsoHr == E_PENDING) ? HRESULT_FROM_WIN32(ERROR_TIMEOUT) : demandPsoHr,
+                                threadGroupCountX, threadGroupCountY, threadGroupCountZ);
             return;
         }
         self->RecordFailure("DispatchX: demanded compute PSO unavailable", Slot, caller,

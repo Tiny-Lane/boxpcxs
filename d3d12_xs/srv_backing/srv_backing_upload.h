@@ -7,39 +7,16 @@
 #include <immintrin.h>
 #include <intrin.h>
 
+#include "../memory/scarlett_resource_pool_core.h"
+
 namespace pc_compat {
 
 namespace srv_backing {
 
 inline std::atomic<uint64_t> g_tagBufCreationEpoch{1ull};
 
-struct SharedSrwLockGuard final {
-    SRWLOCK& lock;
-    explicit SharedSrwLockGuard(SRWLOCK& l) noexcept : lock(l)
-    {
-        AcquireSRWLockShared(&lock);
-    }
-    ~SharedSrwLockGuard() noexcept
-    {
-        ReleaseSRWLockShared(&lock);
-    }
-    SharedSrwLockGuard(const SharedSrwLockGuard&) = delete;
-    SharedSrwLockGuard& operator=(const SharedSrwLockGuard&) = delete;
-};
-
-struct ExclusiveSrwLockGuard final {
-    SRWLOCK& lock;
-    explicit ExclusiveSrwLockGuard(SRWLOCK& l) noexcept : lock(l)
-    {
-        AcquireSRWLockExclusive(&lock);
-    }
-    ~ExclusiveSrwLockGuard() noexcept
-    {
-        ReleaseSRWLockExclusive(&lock);
-    }
-    ExclusiveSrwLockGuard(const ExclusiveSrwLockGuard&) = delete;
-    ExclusiveSrwLockGuard& operator=(const ExclusiveSrwLockGuard&) = delete;
-};
+using SharedSrwLockGuard = pc_compat::SrwSharedGuard;
+using ExclusiveSrwLockGuard = pc_compat::SrwExclusiveGuard;
 
 template <class Key, class KeyHash, size_t kShardCount = 64u, size_t kMaxEntriesPerShard = 2048u>
 struct ShardedTagLookupCache {
@@ -170,31 +147,38 @@ inline bool HasAvx2Runtime() noexcept
 #endif
 }
 
+inline constexpr uint64_t kUmaDigestP0 = 0x9E3779B185EBCA87ull;
+inline constexpr uint64_t kUmaDigestP1 = 0xC2B2AE3D27D4EB4Full;
+inline constexpr uint64_t kUmaDigestP2 = 0x165667B19E3779F9ull;
+inline constexpr uint64_t kUmaDigestP3 = 0x85EBCA77C2B2AE63ull;
+
+inline bool IsValidUmaByteRange(UINT64 address, UINT64 len) noexcept
+{
+    if (address == 0ull || len == 0ull) {
+        return false;
+    }
+    const UINT64 maxAddress = static_cast<UINT64>((std::numeric_limits<uintptr_t>::max)());
+    return (len - 1ull) <= (maxAddress - address);
+}
+
 inline void HashLaneStep4(
     uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3,
     uint64_t& a0, uint64_t& a1, uint64_t& a2, uint64_t& a3) noexcept
 {
-    constexpr uint64_t kP0 = 0x9E3779B185EBCA87ull;
-    constexpr uint64_t kP1 = 0xC2B2AE3D27D4EB4Full;
-    constexpr uint64_t kP2 = 0x165667B19E3779F9ull;
-    constexpr uint64_t kP3 = 0x85EBCA77C2B2AE63ull;
-    a0 = std::rotl(a0 ^ w0, 27) * kP0;
-    a1 = std::rotl(a1 ^ w1, 29) * kP1;
-    a2 = std::rotl(a2 ^ w2, 31) * kP2;
-    a3 = std::rotl(a3 ^ w3, 25) * kP3;
+    a0 = std::rotl(a0 ^ w0, 27) * kUmaDigestP0;
+    a1 = std::rotl(a1 ^ w1, 29) * kUmaDigestP1;
+    a2 = std::rotl(a2 ^ w2, 31) * kUmaDigestP2;
+    a3 = std::rotl(a3 ^ w3, 25) * kUmaDigestP3;
 }
 
 inline void InitUmaDigest128State(
     UINT64 len,
     uint64_t& a0, uint64_t& a1, uint64_t& a2, uint64_t& a3) noexcept
 {
-    constexpr uint64_t kP0 = 0x9E3779B185EBCA87ull;
-    constexpr uint64_t kP1 = 0xC2B2AE3D27D4EB4Full;
-    constexpr uint64_t kP2 = 0x165667B19E3779F9ull;
     a0 = 0xCBF29CE484222325ull ^ len;
-    a1 = 0x9E3779B97F4A7C15ull ^ (len * kP0);
-    a2 = 0xBF58476D1CE4E5B9ull ^ (len * kP1);
-    a3 = 0x94D049BB133111EBull ^ (len * kP2);
+    a1 = 0x9E3779B97F4A7C15ull ^ (len * kUmaDigestP0);
+    a2 = 0xBF58476D1CE4E5B9ull ^ (len * kUmaDigestP1);
+    a3 = 0x94D049BB133111EBull ^ (len * kUmaDigestP2);
 }
 
 inline void FinalizeUmaDigest128(
@@ -221,76 +205,53 @@ inline void ProcessUmaRange128Unchecked(
     const std::byte* src, std::byte* dst, UINT64 len,
     uint64_t& a0, uint64_t& a1, uint64_t& a2, uint64_t& a3) noexcept
 {
-    constexpr uint64_t kP0 = 0x9E3779B185EBCA87ull;
-    constexpr uint64_t kP1 = 0xC2B2AE3D27D4EB4Full;
-    constexpr uint64_t kP2 = 0x165667B19E3779F9ull;
-    constexpr uint64_t kP3 = 0x85EBCA77C2B2AE63ull;
     if constexpr (!CopyToDst) {
         (void)dst;
     }
+#if defined(_M_X64) || defined(__x86_64__)
+    const auto storeVec = [&](SIZE_T off, __m128i v) noexcept {
+        if constexpr (CopyToDst) {
+            if constexpr (DstAligned16) {
+                _mm_store_si128(reinterpret_cast<__m128i*>(dst + off), v);
+            } else {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off), v);
+            }
+        } else {
+            (void)off;
+            (void)v;
+        }
+    };
+    const auto hashVec2 = [&](__m128i va, __m128i vb) noexcept {
+        HashLaneStep4(
+            static_cast<uint64_t>(_mm_cvtsi128_si64(va)),
+            static_cast<uint64_t>(_mm_extract_epi64(va, 1)),
+            static_cast<uint64_t>(_mm_cvtsi128_si64(vb)),
+            static_cast<uint64_t>(_mm_extract_epi64(vb, 1)),
+            a0, a1, a2, a3);
+    };
+#endif
     uma_upload_detail::ForEachWcStreamBlock(
         src,
         static_cast<SIZE_T>(len),
         [&](SIZE_T offset, auto v0, auto v1, auto v2, auto v3) noexcept {
 #if defined(_M_X64) || defined(__x86_64__)
-            if constexpr (CopyToDst) {
-                if constexpr (DstAligned16) {
-                    _mm_store_si128(reinterpret_cast<__m128i*>(dst + offset), v0);
-                    _mm_store_si128(reinterpret_cast<__m128i*>(dst + offset + 16u), v1);
-                    _mm_store_si128(reinterpret_cast<__m128i*>(dst + offset + 32u), v2);
-                    _mm_store_si128(reinterpret_cast<__m128i*>(dst + offset + 48u), v3);
-                } else {
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + offset), v0);
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + offset + 16u), v1);
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + offset + 32u), v2);
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + offset + 48u), v3);
-                }
-            } else {
-                (void)offset;
-            }
-            HashLaneStep4(
-                static_cast<uint64_t>(_mm_cvtsi128_si64(v0)),
-                static_cast<uint64_t>(_mm_extract_epi64(v0, 1)),
-                static_cast<uint64_t>(_mm_cvtsi128_si64(v1)),
-                static_cast<uint64_t>(_mm_extract_epi64(v1, 1)),
-                a0, a1, a2, a3);
-            HashLaneStep4(
-                static_cast<uint64_t>(_mm_cvtsi128_si64(v2)),
-                static_cast<uint64_t>(_mm_extract_epi64(v2, 1)),
-                static_cast<uint64_t>(_mm_cvtsi128_si64(v3)),
-                static_cast<uint64_t>(_mm_extract_epi64(v3, 1)),
-                a0, a1, a2, a3);
+            storeVec(offset, v0);
+            storeVec(offset + 16u, v1);
+            storeVec(offset + 32u, v2);
+            storeVec(offset + 48u, v3);
+            hashVec2(v0, v1);
+            hashVec2(v2, v3);
 #else
-            (void)offset;
-            (void)v0;
-            (void)v1;
-            (void)v2;
-            (void)v3;
+            (void)offset; (void)v0; (void)v1; (void)v2; (void)v3;
 #endif
         },
         [&](SIZE_T offset, auto v0, auto v1) noexcept {
 #if defined(_M_X64) || defined(__x86_64__)
-            if constexpr (CopyToDst) {
-                if constexpr (DstAligned16) {
-                    _mm_store_si128(reinterpret_cast<__m128i*>(dst + offset), v0);
-                    _mm_store_si128(reinterpret_cast<__m128i*>(dst + offset + 16u), v1);
-                } else {
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + offset), v0);
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + offset + 16u), v1);
-                }
-            } else {
-                (void)offset;
-            }
-            HashLaneStep4(
-                static_cast<uint64_t>(_mm_cvtsi128_si64(v0)),
-                static_cast<uint64_t>(_mm_extract_epi64(v0, 1)),
-                static_cast<uint64_t>(_mm_cvtsi128_si64(v1)),
-                static_cast<uint64_t>(_mm_extract_epi64(v1, 1)),
-                a0, a1, a2, a3);
+            storeVec(offset, v0);
+            storeVec(offset + 16u, v1);
+            hashVec2(v0, v1);
 #else
-            (void)offset;
-            (void)v0;
-            (void)v1;
+            (void)offset; (void)v0; (void)v1;
 #endif
         },
         [&](const std::byte* tailSrc, SIZE_T offset, SIZE_T rem) noexcept {
@@ -323,8 +284,8 @@ inline void ProcessUmaRange128Unchecked(
                 if constexpr (CopyToDst) {
                     std::memcpy(tailDst + i, &w, 8u);
                 }
-                a0 = std::rotl(a0 ^ w, 27) * kP0;
-                a1 = std::rotl(a1 + w, 29) * kP1;
+                a0 = std::rotl(a0 ^ w, 27) * kUmaDigestP0;
+                a1 = std::rotl(a1 + w, 29) * kUmaDigestP1;
                 i += 8u;
             }
             if (i < rem) {
@@ -334,8 +295,8 @@ inline void ProcessUmaRange128Unchecked(
                 if constexpr (CopyToDst) {
                     std::memcpy(tailDst + i, &tail, tailBytes);
                 }
-                a2 = std::rotl(a2 ^ tail, 31) * kP2;
-                a3 = std::rotl(a3 + tail, 25) * kP3;
+                a2 = std::rotl(a2 ^ tail, 31) * kUmaDigestP2;
+                a3 = std::rotl(a3 + tail, 25) * kUmaDigestP3;
             }
         });
 }
@@ -412,11 +373,7 @@ inline __declspec(noinline) int SafeHashCbv128(
     uint32_t expectedTailLo,
     uint64_t& outLo, uint64_t& outHi) noexcept
 {
-    if (address == 0ull || len == 0u) {
-        return -1;
-    }
-    const UINT64 maxAddress = static_cast<UINT64>((std::numeric_limits<uintptr_t>::max)());
-    if (static_cast<UINT64>(len - 1u) > maxAddress - address) {
+    if (!IsValidUmaByteRange(address, static_cast<UINT64>(len))) {
         return -1;
     }
     const auto* src = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(address));
@@ -473,31 +430,23 @@ inline void CopyHashZeroCbvUnchecked(
     if (alignedLen > len) {
         UINT z = len;
 #if defined(_M_X64) || defined(__x86_64__)
+        const UINT alignMask = useAvx2 ? 31u : 15u;
+        const UINT headEnd = (std::min)(alignedLen, (z + alignMask) & ~alignMask);
+        const uint64_t zero64 = 0ull;
+        while (z + 8u <= headEnd) {
+            std::memcpy(dst + z, &zero64, 8u);
+            z += 8u;
+        }
+        while (z < headEnd) {
+            dst[z++] = std::byte{0};
+        }
         if (useAvx2) {
-            const UINT headEnd = (std::min)(alignedLen, (z + 31u) & ~31u);
-            const uint64_t zero64 = 0ull;
-            while (z + 8u <= headEnd) {
-                std::memcpy(dst + z, &zero64, 8u);
-                z += 8u;
-            }
-            while (z < headEnd) {
-                dst[z++] = std::byte{0};
-            }
             const __m256i z256 = _mm256_setzero_si256();
             while (z + 32u <= alignedLen) {
                 _mm256_store_si256(reinterpret_cast<__m256i*>(dst + z), z256);
                 z += 32u;
             }
         } else {
-            const UINT headEnd = (std::min)(alignedLen, (z + 15u) & ~15u);
-            const uint64_t zero64 = 0ull;
-            while (z + 8u <= headEnd) {
-                std::memcpy(dst + z, &zero64, 8u);
-                z += 8u;
-            }
-            while (z < headEnd) {
-                dst[z++] = std::byte{0};
-            }
             const __m128i z128 = _mm_setzero_si128();
             while (z + 16u <= alignedLen) {
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + z), z128);
@@ -525,11 +474,7 @@ inline __declspec(noinline) bool SafeCopyAndHashCbv128(
 {
     outHeadWord = 0ull;
     outTailLo = 0u;
-    if (address == 0ull || !dst || len == 0u || alignedLen < len) {
-        return false;
-    }
-    const UINT64 maxAddress = static_cast<UINT64>((std::numeric_limits<uintptr_t>::max)());
-    if (static_cast<UINT64>(len - 1u) > maxAddress - address) {
+    if (!dst || alignedLen < len || !IsValidUmaByteRange(address, static_cast<UINT64>(len))) {
         return false;
     }
     const auto* src = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(address));
@@ -579,11 +524,7 @@ inline __declspec(noinline) int SafeTryVerifyOrCopyCbv128(
 {
     const UINT len = expect.len;
     const UINT alignedLen = expect.alignedLen;
-    if (address == 0ull || !dst || len == 0u || alignedLen < len) {
-        return -1;
-    }
-    const UINT64 maxAddress = static_cast<UINT64>((std::numeric_limits<uintptr_t>::max)());
-    if (static_cast<UINT64>(len - 1u) > maxAddress - address) {
+    if (!dst || alignedLen < len || !IsValidUmaByteRange(address, static_cast<UINT64>(len))) {
         return -1;
     }
     const auto* src = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(address));
@@ -645,11 +586,7 @@ inline __declspec(noinline) bool SafeHashUmaBytes128(
 {
     outLo = 0ull;
     outHi = 0ull;
-    if (address == 0ull || copyBytes == 0ull) {
-        return false;
-    }
-    const UINT64 maxAddress = static_cast<UINT64>((std::numeric_limits<uintptr_t>::max)());
-    if (copyBytes - 1ull > maxAddress - address) {
+    if (!IsValidUmaByteRange(address, copyBytes)) {
         return false;
     }
     const auto* src = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(address));
@@ -670,19 +607,10 @@ inline __declspec(noinline) bool SafeHashUmaBytes128(
     return true;
 }
 
-inline ULONG ProbeUploadComRefCount(ID3D12Resource* res) noexcept
-{
-    if (!res) {
-        return 0u;
-    }
-    res->AddRef();
-    return res->Release();
-}
-
 inline UINT64 RoundUploadRecycleBucketBytes(UINT64 allocBytes) noexcept
 {
     constexpr UINT64 kMinBucketBytes = 64ull * 1024ull;
-    constexpr UINT64 kMaxBucketBytes = 32ull * 1024ull * 1024ull;
+    constexpr UINT64 kMaxBucketBytes = 16ull * 1024ull * 1024ull;
     if (allocBytes < kMinBucketBytes) {
         return allocBytes;
     }
@@ -700,13 +628,12 @@ inline UINT64 RoundUploadRecycleBucketBytes(UINT64 allocBytes) noexcept
         constexpr UINT64 kStep = 512ull * 1024ull;
         return ((allocBytes + kStep - 1ull) / kStep) * kStep;
     }
-    if (allocBytes <= 16ull * 1024ull * 1024ull) {
-        constexpr UINT64 kStep = 2ull * 1024ull * 1024ull;
-        return ((allocBytes + kStep - 1ull) / kStep) * kStep;
-    }
-    constexpr UINT64 kStep = 4ull * 1024ull * 1024ull;
+    constexpr UINT64 kStep = 2ull * 1024ull * 1024ull;
     return (std::min)(kMaxBucketBytes, ((allocBytes + kStep - 1ull) / kStep) * kStep);
 }
+
+void TrimUmaBufferSlabPoolForOwner(const void* ownerResolver, bool fullReset = false) noexcept;
+void FlushUmaBufferSlabPoolDetachedForOwner(const void* ownerResolver) noexcept;
 
 // Bounded, persistently-mapped, size-bucketed recycle pool for large (>= 64 KiB)
 // UMA UPLOAD buffers evicted from GetOrCreateUploadBuffer.
@@ -715,14 +642,24 @@ inline UINT64 RoundUploadRecycleBucketBytes(UINT64 allocBytes) noexcept
 class UmaUploadRecyclePool final {
 public:
     static constexpr UINT64 kMinRecycleBytes = 64ull * 1024ull;
-    static constexpr UINT64 kMaxRecycleBytes = 32ull * 1024ull * 1024ull;
-    static constexpr UINT64 kMaxPooledBytes = 64ull * 1024ull * 1024ull;
-    static constexpr size_t kMaxPooledCount = 48u;
+    static constexpr UINT64 kMaxRecycleBytes = 8ull * 1024ull * 1024ull;
+    static constexpr UINT64 kMaxPooledBytes = 8ull * 1024ull * 1024ull;
+    static constexpr size_t kMaxPooledCount = 8u;
 
     static UmaUploadRecyclePool& Instance() noexcept
     {
         static auto* s_instance = new UmaUploadRecyclePool();
         return *s_instance;
+    }
+
+    ~UmaUploadRecyclePool() noexcept
+    {
+        std::vector<DestroyItem> toDestroy;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            DrainAllLocked(toDestroy);
+        }
+        DestroyEntriesOutsideLock(toDestroy);
     }
 
     bool Acquire(const void* ownerResolver,
@@ -734,11 +671,15 @@ public:
     {
         outRes.Reset();
         outMapped = nullptr;
-        if (!ownerResolver || !device || bucketBytes < kMinRecycleBytes || bucketBytes > kMaxRecycleBytes) {
+        if (pc_compat::pool_core::IsProcessShuttingDown() ||
+            !ownerResolver || !device || bucketBytes < kMinRecycleBytes || bucketBytes > kMaxRecycleBytes) {
             return false;
         }
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> toDestroy;
+        std::vector<DestroyItem> toDestroy;
         bool hit = false;
+        std::weak_ptr<ScarlettVramBudget> budgetWeak;
+        bool accounted = false;
+        UINT64 acquiredBytes = 0ull;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             EnsureOwnerLocked(ownerResolver, device, ownerEpoch, toDestroy);
@@ -751,16 +692,22 @@ public:
                 }
                 outRes = std::move(lruIt->resource);
                 outMapped = lruIt->mapped;
-                const UINT64 bytes = lruIt->capacityBytes;
+                acquiredBytes = lruIt->capacityBytes;
+                budgetWeak = std::move(lruIt->budgetWeak);
+                accounted = lruIt->accounted;
                 lru_.erase(lruIt);
-                pooledBytes_ = (pooledBytes_ >= bytes) ? (pooledBytes_ - bytes) : 0ull;
+                pooledBytes_ = (pooledBytes_ >= acquiredBytes) ? (pooledBytes_ - acquiredBytes) : 0ull;
                 if (pooledCount_ > 0u) {
                     --pooledCount_;
                 }
                 hit = (outRes != nullptr && outMapped != nullptr);
             }
         }
-        toDestroy.clear();
+        if (accounted) {
+            pc_compat::pool_core::RecordBudgetFree(
+                pc_compat::pool_core::PoolBudgetKind::Staging, acquiredBytes, budgetWeak, accounted);
+        }
+        DestroyEntriesOutsideLock(toDestroy);
         return hit;
     }
 
@@ -771,11 +718,12 @@ public:
                         std::byte* mapped,
                         UINT64 capacityBytes) noexcept
     {
-        if (!ownerResolver || !device || !res || !mapped ||
+        if (pc_compat::pool_core::IsProcessShuttingDown() ||
+            !ownerResolver || !device || !res || !mapped ||
             capacityBytes < kMinRecycleBytes || capacityBytes > kMaxRecycleBytes) {
             return;
         }
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> toDestroy;
+        std::vector<DestroyItem> toDestroy;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             EnsureOwnerLocked(ownerResolver, device, ownerEpoch, toDestroy);
@@ -784,7 +732,7 @@ public:
             } catch (...) {
             }
         }
-        toDestroy.clear();
+        DestroyEntriesOutsideLock(toDestroy);
     }
 
     bool TryRecycleOrForget(const void* ownerResolver,
@@ -792,11 +740,11 @@ public:
                             UINT64 ownerEpoch,
                             Microsoft::WRL::ComPtr<ID3D12Resource>& inOutRes) noexcept
     {
-        if (!inOutRes) {
+        if (!inOutRes || pc_compat::pool_core::IsProcessShuttingDown()) {
             return false;
         }
         ID3D12Resource* const raw = inOutRes.Get();
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> toDestroy;
+        std::vector<DestroyItem> toDestroy;
         bool recycled = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -811,7 +759,7 @@ public:
             const MappedMeta meta = mit->second;
             if (!meta.mapped || meta.capacityBytes < kMinRecycleBytes ||
                 meta.capacityBytes > kMaxRecycleBytes || meta.capacityBytes > kMaxPooledBytes ||
-                ProbeUploadComRefCount(raw) != 1u) {
+                !pc_compat::pool_core::IsComExclusivelyOwned(raw)) {
                 mappedRegistry_.erase(mit);
                 return false;
             }
@@ -821,14 +769,25 @@ public:
                         pooledCount_ >= kMaxPooledCount)) {
                     EvictOldestLocked(toDestroy);
                 }
-                lru_.push_front(PooledEntry{std::move(inOutRes), meta.mapped, meta.capacityBytes});
+                PooledEntry entry{};
+                entry.resource = std::move(inOutRes);
+                entry.mapped = meta.mapped;
+                entry.capacityBytes = meta.capacityBytes;
+                pc_compat::pool_core::RecordBudgetAlloc(
+                    pc_compat::pool_core::PoolBudgetKind::Staging,
+                    entry.capacityBytes, entry.budgetWeak, entry.accounted);
+                lru_.push_front(std::move(entry));
                 try {
                     buckets_[meta.capacityBytes].push_back(lru_.begin());
                     pooledBytes_ += meta.capacityBytes;
                     ++pooledCount_;
                     recycled = true;
                 } catch (...) {
-                    inOutRes = std::move(lru_.front().resource);
+                    auto& front = lru_.front();
+                    pc_compat::pool_core::RecordBudgetFree(
+                        pc_compat::pool_core::PoolBudgetKind::Staging,
+                        front.capacityBytes, front.budgetWeak, front.accounted);
+                    inOutRes = std::move(front.resource);
                     lru_.pop_front();
                     mappedRegistry_.erase(raw);
                 }
@@ -836,7 +795,7 @@ public:
                 mappedRegistry_.erase(raw);
             }
         }
-        toDestroy.clear();
+        DestroyEntriesOutsideLock(toDestroy);
         return recycled;
     }
 
@@ -855,7 +814,7 @@ public:
 
     void TrimTo(const void* ownerResolver, UINT64 targetBytes) noexcept
     {
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> toDestroy;
+        std::vector<DestroyItem> toDestroy;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (ownerResolver_ != ownerResolver) {
@@ -865,7 +824,23 @@ public:
                 EvictOldestLocked(toDestroy);
             }
         }
-        toDestroy.clear();
+        DestroyEntriesOutsideLock(toDestroy);
+    }
+
+    void ReleaseForDevice(ID3D12Device* device) noexcept
+    {
+        if (!device) {
+            return;
+        }
+        std::vector<DestroyItem> toDestroy;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (ownerDevice_ != device) {
+                return;
+            }
+            DrainAllLocked(toDestroy);
+        }
+        DestroyEntriesOutsideLock(toDestroy);
     }
 
 private:
@@ -878,51 +853,88 @@ private:
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
         std::byte* mapped = nullptr;
         UINT64 capacityBytes = 0ull;
+        std::weak_ptr<ScarlettVramBudget> budgetWeak;
+        bool accounted = false;
     };
 
-    void EnsureOwnerLocked(const void* ownerResolver,
-                           ID3D12Device* device,
-                           UINT64 ownerEpoch,
-                           std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& toDestroy) noexcept
+    using DestroyItem = PooledEntry;
+
+    static void DestroySingleEntry(DestroyItem& item, bool shuttingDown) noexcept
     {
-        if (ownerResolver_ == ownerResolver && ownerDevice_ == device && ownerEpoch_ == ownerEpoch) {
+        if (!shuttingDown) {
+            if (item.resource && item.mapped) {
+                pc_compat::pool_core::SafeUnmapIfSoleOwner(item.resource.Get(), item.mapped);
+            }
+            pc_compat::pool_core::RecordBudgetFree(
+                pc_compat::pool_core::PoolBudgetKind::Staging,
+                item.capacityBytes, item.budgetWeak, item.accounted);
+        }
+        pc_compat::pool_core::SafeReleaseComOnTeardown(item.resource);
+        item.mapped = nullptr;
+    }
+
+    static void DestroyEntriesOutsideLock(std::vector<DestroyItem>& toDestroy) noexcept
+    {
+        const bool shuttingDown = pc_compat::pool_core::IsProcessShuttingDown();
+        for (auto& item : toDestroy) {
+            DestroySingleEntry(item, shuttingDown);
+        }
+        toDestroy.clear();
+    }
+
+    void QueueOrDestroyLocked(PooledEntry&& entry, std::vector<DestroyItem>& toDestroy) noexcept
+    {
+        if (!entry.resource) {
             return;
         }
+        try {
+            toDestroy.push_back(std::move(entry));
+        } catch (...) {
+            DestroySingleEntry(entry, pc_compat::pool_core::IsProcessShuttingDown());
+        }
+    }
+
+    void DrainAllLocked(std::vector<DestroyItem>& toDestroy) noexcept
+    {
         for (auto& e : lru_) {
-            if (e.resource) {
-                try {
-                    toDestroy.push_back(std::move(e.resource));
-                } catch (...) {
-                }
-            }
+            QueueOrDestroyLocked(std::move(e), toDestroy);
         }
         lru_.clear();
         buckets_.clear();
         mappedRegistry_.clear();
         pooledBytes_ = 0ull;
         pooledCount_ = 0u;
+        ownerResolver_ = nullptr;
+        ownerDevice_ = nullptr;
+        ownerEpoch_ = 0ull;
+    }
+
+    void EnsureOwnerLocked(const void* ownerResolver,
+                           ID3D12Device* device,
+                           UINT64 ownerEpoch,
+                           std::vector<DestroyItem>& toDestroy) noexcept
+    {
+        if (ownerResolver_ == ownerResolver && ownerDevice_ == device && ownerEpoch_ == ownerEpoch) {
+            return;
+        }
+        DrainAllLocked(toDestroy);
         ownerResolver_ = ownerResolver;
         ownerDevice_ = device;
         ownerEpoch_ = ownerEpoch;
     }
 
-    void EvictOldestLocked(std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& toDestroy) noexcept
+    void EvictOldestLocked(std::vector<DestroyItem>& toDestroy) noexcept
     {
         if (lru_.empty()) {
             return;
         }
-        auto victimIt = lru_.end();
-        --victimIt;
+        auto victimIt = std::prev(lru_.end());
         const UINT64 bytes = victimIt->capacityBytes;
         ID3D12Resource* const raw = victimIt->resource.Get();
-        const auto bit = buckets_.find(bytes);
-        if (bit != buckets_.end()) {
+        if (const auto bit = buckets_.find(bytes); bit != buckets_.end()) {
             auto& vec = bit->second;
-            for (auto vit = vec.begin(); vit != vec.end(); ++vit) {
-                if (*vit == victimIt) {
-                    vec.erase(vit);
-                    break;
-                }
+            if (const auto vit = std::find(vec.begin(), vec.end(), victimIt); vit != vec.end()) {
+                vec.erase(vit);
             }
             if (vec.empty()) {
                 buckets_.erase(bit);
@@ -931,12 +943,7 @@ private:
         if (raw) {
             mappedRegistry_.erase(raw);
         }
-        if (victimIt->resource) {
-            try {
-                toDestroy.push_back(std::move(victimIt->resource));
-            } catch (...) {
-            }
-        }
+        QueueOrDestroyLocked(std::move(*victimIt), toDestroy);
         lru_.erase(victimIt);
         pooledBytes_ = (pooledBytes_ >= bytes) ? (pooledBytes_ - bytes) : 0ull;
         if (pooledCount_ > 0u) {

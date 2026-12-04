@@ -111,6 +111,7 @@ public:
     static constexpr uint32_t kDefaultMaxArenaPages = 12288u; // 768 MiB, lazily allocated
     static constexpr uint64_t kDefaultOrdinaryUavWindowBytes = kPageBytes;
     static constexpr uint64_t kMaxOrdinaryUavWindowBytes = 4ull * 1024ull * 1024ull;
+    static constexpr uint64_t kMaxBuilderWrittenWindowBytes = 64ull * 1024ull * 1024ull;
 
     static_assert((uint32_t{1} << kPageShift) == kPageBytes);
     static_assert((kDirectoryBytes % kDirectoryChunkBytes) == 0ull);
@@ -173,11 +174,16 @@ public:
         // Address -> header-confirmed at recording (submission rechecks every candidate).
         std::unordered_map<uint64_t, bool> packedSourceCandidates;
         std::vector<ID3D12DescriptorHeap*> heaps;
-        // Successful, fully pinned arena windows only. Recording never uploads
-        // their contents; PrepareSubmissionUpload revalidates every pinned
-        // page before execution. Invalidated on frame, mapping replacement/
-        // removal, or XMem generation changes; unrelated additions are safe.
-        std::unordered_map<uint64_t, uint64_t> preparedArenaWindows;
+        struct PreparedWindow {
+            uint64_t endPage = 0ull;
+            bool writableOpened = false;
+            bool firstMapped = true;
+        };
+        // Successful, fully prepared windows (pinned arena pages and/or native
+        // title buffer pages). Recording never uploads arena contents;
+        // PrepareSubmissionUpload revalidates every pinned page before execution.
+        // Invalidated on frame, mapping replacement/removal, or XMem generation changes.
+        std::unordered_map<uint64_t, PreparedWindow> preparedArenaWindows;
         // Exact written title addresses already confirmed open in a native title buffer
         // under the current frame/directoryRevision/mappingGeneration epoch.
         std::unordered_set<uint64_t> preparedNativeAddresses;
@@ -307,6 +313,15 @@ public:
     ScarlettTranslatedPageDirectory& operator=(const ScarlettTranslatedPageDirectory&) = delete;
 
     HRESULT Initialize(
+        ID3D12Device* device,
+        std::shared_ptr<ScarlettResourceAddressRegistry> resourceRegistry,
+        std::shared_ptr<ScarlettAddressRangeTable> addressRanges = {},
+        ScarlettWriteWatchJournal* writeWatchJournal = nullptr,
+        const Config& config = {}) noexcept;
+
+    // Defer GPU directory and fault buffer allocations until the first active
+    // slot-memory consumer (RegisterHeapRun / PrepareBvhBuildCompletion) runs.
+    HRESULT ConfigureLazy(
         ID3D12Device* device,
         std::shared_ptr<ScarlettResourceAddressRegistry> resourceRegistry,
         std::shared_ptr<ScarlettAddressRangeTable> addressRanges = {},

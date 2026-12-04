@@ -42,22 +42,22 @@ UINT ScarlettDescriptorBridge::ResolveDynamicSlotCount(UINT translatedCap, UINT 
         return static_cast<UINT>(parsed);
     }();
     const UINT usableSlots = translatedCap - 1u;
-    // Align dynamic pool headroom with VIctory-NVIDIA / foxhound: avoid starving
-    // 1M portable heaps (e.g. NVIDIA Tier 2) at 131,072 slots and allow up to
-    // 262,144 on 500k-class split heaps and 393,216 (cap 524,288) on 1M heaps,
-    // while clamping smaller heaps to half of usableSlots so direct slots stay viable.
+    // Reserve 131,072 dynamic slots on 500k-class split heaps (1.56x observed real-3D
+    // peak while expanding directLimit from 237,855 to 368,927 so title ring tables stay
+    // direct-visible) and 393,216 (cap 524,288) on 1M heaps, while clamping smaller heaps
+    // to half of usableSlots so direct slots stay viable.
     UINT maxDynamic = usableSlots / 2u;
     if (translatedCap >= 900000u && translatedCap <= 1048576u) {
         maxDynamic = (std::min)(524288u, usableSlots - 1u);
     } else if (translatedCap >= 450000u && translatedCap <= 512000u) {
-        maxDynamic = (std::min)(262144u, usableSlots - 1u);
+        maxDynamic = (std::min)(131072u, usableSlots - 1u);
     }
     if (configured != 0u) {
         return (std::min)(configured, maxDynamic);
     }
     UINT defaultSlots = 0u;
     if (translatedCap <= 512000u) {
-        defaultSlots = (1u << 18u);
+        defaultSlots = (1u << 17u);
     } else if (translatedCap <= 1048576u) {
         defaultSlots = (1u << 18u) + (1u << 17u);
     } else {
@@ -220,12 +220,14 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
             const UINT pendingL0Words = ((metaWords - 1u) >> 6u) + 1u;
             heap->pendingRawDirtyL0Bits_ = std::make_unique<std::atomic<uint64_t>[]>(pendingL0Words);
             heap->pendingRawDirtyL0WordCount_ = pendingL0Words;
-            heap->bindlessBufDedupKeys_ =
-                std::make_unique<std::atomic<uint64_t>[]>(Heap::kBindlessBufDedupSlots);
-            heap->deferredTexPendingBits_ = std::make_unique<std::atomic<uint64_t>[]>(metaWords);
-            heap->deferredTexPendingWordCount_ = metaWords;
-            heap->deferredTexPendingL0Bits_ = std::make_unique<std::atomic<uint64_t>[]>(pendingL0Words);
-            heap->deferredTexPendingL0WordCount_ = pendingL0Words;
+            if (heap->IsShaderVisible()) {
+                heap->bindlessBufDedupKeys_ =
+                    std::make_unique<std::atomic<uint64_t>[]>(Heap::kBindlessBufDedupSlots);
+                heap->deferredTexPendingBits_ = std::make_unique<std::atomic<uint64_t>[]>(metaWords);
+                heap->deferredTexPendingWordCount_ = metaWords;
+                heap->deferredTexPendingL0Bits_ = std::make_unique<std::atomic<uint64_t>[]>(pendingL0Words);
+                heap->deferredTexPendingL0WordCount_ = pendingL0Words;
+            }
             heap->pendingRawStripes_ = std::make_unique<Heap::PendingStripe[]>(Heap::kPendingStripeCount);
         }
         if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) {
@@ -251,6 +253,7 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
         if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
             heap->IsShaderVisible() && heap->DirectVisibleCount() > 0u) {
             heap->visibleWorkEpochs_ = std::make_shared<Heap::VisibleWorkEpochs>();
+            heap->directCbvPinTable_ = std::make_shared<DirectCbvPinTable>(heap->DirectVisibleCount());
         }
         heaps_.reserve(heaps_.size() + 1u);
         auto& typedHeaps = heapsByType_[static_cast<size_t>(desc.Type)];
@@ -263,7 +266,12 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
             heap->directCbvActiveGen_.store(
                 directCbvActiveGen_.load(std::memory_order_acquire), std::memory_order_release);
         }
+        heap->bridgeUavShadowCounter_ = &totalUavShadowCount_;
         heap->owner_ = this;
+        if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+            heap->IsShaderVisible() && heap->NativeVisibleHeap() != nullptr) {
+            RegisterVisibleViewHeap(heap->NativeVisibleHeap(), this, heap.get());
+        }
         descriptor_bridge_detail::NoteHeapChanged();
     } catch (const std::bad_alloc&) {
         return E_OUTOFMEMORY;
@@ -315,7 +323,16 @@ HRESULT ScarlettDescriptorBridge::InitializeViewHeaps(Heap& heap, UINT increment
         heap.nullHeap_ = seed;
         heap.nullDescriptor_ = seed->GetCPUDescriptorHandleForHeapStart();
     }
-    const UINT maxCount = (std::max)(heap.LogicalCount(), heap.VisibleCount());
+    const bool sparseVisibleInit =
+        (heap.type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) &&
+        heap.visible_ != nullptr &&
+        heap.VisibleCount() > heap.DirectVisibleCount();
+    const UINT primaryVisFillCount = sparseVisibleInit
+        ? heap.DirectVisibleCount()
+        : ((heap.rawViewsBase_ != 0u && heap.rawViewsBase_ < heap.VisibleCount())
+               ? heap.rawViewsBase_
+               : heap.VisibleCount());
+    const UINT maxCount = (std::max)(heap.LogicalCount(), primaryVisFillCount);
     D3D12_CPU_DESCRIPTOR_HANDLE sourceStart = heap.nullDescriptor_;
     UINT sourceSpan = seedCount;
     ComPtr<ID3D12DescriptorHeap> block;
@@ -339,23 +356,50 @@ HRESULT ScarlettDescriptorBridge::InitializeViewHeaps(Heap& heap, UINT increment
         sourceStart = blockStart;
         sourceSpan = desc.NumDescriptors;
     }
-    const auto fill = [&](ID3D12DescriptorHeap* target, UINT size) {
-        if (!target) {
+    const auto fillRange = [&](ID3D12DescriptorHeap* target, UINT startIdx, UINT size,
+                               D3D12_CPU_DESCRIPTOR_HANDLE src, UINT srcSpan) {
+        if (!target || size == 0u) {
             return;
         }
         const auto start = target->GetCPUDescriptorHandleForHeapStart();
-        for (UINT index = 0; index < size;) {
-            const UINT count = (std::min)(sourceSpan, size - index);
-            device_->CopyDescriptorsSimple(count, {start.ptr + SIZE_T{index} * increment}, sourceStart, heap.type_);
-            index += count;
+        for (UINT offset = 0u; offset < size;) {
+            const UINT count = (std::min)(srcSpan, size - offset);
+            device_->CopyDescriptorsSimple(
+                count, {start.ptr + SIZE_T{startIdx + offset} * increment}, src, heap.type_);
+            offset += count;
         }
     };
-    fill(heap.staging_.Get(), heap.LogicalCount());
+    const auto initClampSlot = [&](ID3D12DescriptorHeap* target, UINT bankBase, UINT bankSize,
+                                   UINT filledCount, D3D12_CPU_DESCRIPTOR_HANDLE src) {
+        if (!target || bankSize == 0u) {
+            return;
+        }
+        const auto start = target->GetCPUDescriptorHandleForHeapStart();
+        const UINT tailSlot = bankBase + bankSize - 1u;
+        if (tailSlot >= bankBase + filledCount) {
+            device_->CopyDescriptorsSimple(
+                1u, {start.ptr + SIZE_T{tailSlot} * increment}, src, heap.type_);
+        }
+        if (heap.translatedViewHeapLimit_ != 0u && heap.translatedViewHeapLimit_ < bankSize) {
+            const UINT clampSlot = bankBase + heap.translatedViewHeapLimit_;
+            if (clampSlot != tailSlot && clampSlot >= bankBase + filledCount) {
+                device_->CopyDescriptorsSimple(
+                    1u, {start.ptr + SIZE_T{clampSlot} * increment}, src, heap.type_);
+            }
+        }
+    };
+    fillRange(heap.staging_.Get(), 0u, heap.LogicalCount(), sourceStart, sourceSpan);
     const bool needRawTwins =
         (heap.type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) &&
         (heap.rawTwinStaging_ != nullptr || heap.rawViewsBase_ != 0u);
     if (!needRawTwins) {
-        fill(heap.visible_.Get(), heap.VisibleCount());
+        if (heap.visible_) {
+            fillRange(heap.visible_.Get(), 0u, primaryVisFillCount, sourceStart, sourceSpan);
+            if (sparseVisibleInit) {
+                initClampSlot(heap.visible_.Get(), 0u, heap.VisibleCount(),
+                              primaryVisFillCount, heap.nullDescriptor_);
+            }
+        }
         return S_OK;
     }
     {
@@ -388,11 +432,15 @@ HRESULT ScarlettDescriptorBridge::InitializeViewHeaps(Heap& heap, UINT increment
     D3D12_CPU_DESCRIPTOR_HANDLE rawSourceStart = heap.nullRawDescriptor_;
     UINT rawSourceSpan = kNullSrvBlockCount;
     ComPtr<ID3D12DescriptorHeap> rawBlock;
+    const UINT rawBankSize = (heap.rawViewsBase_ != 0u && heap.VisibleCount() > heap.rawViewsBase_)
+        ? (heap.VisibleCount() - heap.rawViewsBase_)
+        : 0u;
+    const UINT rawVisFillCount = sparseVisibleInit
+        ? (std::min)(heap.DirectVisibleCount(), rawBankSize)
+        : rawBankSize;
     const UINT rawMaxCount = (std::max)(
         heap.rawTwinStaging_ ? heap.LogicalCount() : 0u,
-        (heap.rawViewsBase_ != 0u && heap.VisibleCount() > heap.rawViewsBase_)
-            ? (heap.VisibleCount() - heap.rawViewsBase_)
-            : 0u);
+        rawVisFillCount);
     if (rawMaxCount > kNullSrvBlockCount) {
         D3D12_DESCRIPTOR_HEAP_DESC rawBlockDesc{};
         rawBlockDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -416,29 +464,27 @@ HRESULT ScarlettDescriptorBridge::InitializeViewHeaps(Heap& heap, UINT increment
         rawSourceStart = blockStart;
         rawSourceSpan = rawBlockDesc.NumDescriptors;
     }
-    const auto fillRange = [&](ID3D12DescriptorHeap* target, UINT startIdx, UINT size,
-                               D3D12_CPU_DESCRIPTOR_HANDLE src, UINT srcSpan) {
-        if (!target || size == 0u) {
-            return;
-        }
-        const auto start = target->GetCPUDescriptorHandleForHeapStart();
-        for (UINT offset = 0u; offset < size;) {
-            const UINT count = (std::min)(srcSpan, size - offset);
-            device_->CopyDescriptorsSimple(
-                count, {start.ptr + SIZE_T{startIdx + offset} * increment}, src, heap.type_);
-            offset += count;
-        }
-    };
     if (heap.rawTwinStaging_) {
         fillRange(heap.rawTwinStaging_.Get(), 0u, heap.LogicalCount(), rawSourceStart, rawSourceSpan);
     }
     if (heap.visible_) {
         if (heap.rawViewsBase_ != 0u && heap.rawViewsBase_ < heap.VisibleCount()) {
-            fillRange(heap.visible_.Get(), 0u, heap.rawViewsBase_, sourceStart, sourceSpan);
-            fillRange(heap.visible_.Get(), heap.rawViewsBase_,
-                      heap.VisibleCount() - heap.rawViewsBase_, rawSourceStart, rawSourceSpan);
+            fillRange(heap.visible_.Get(), 0u, primaryVisFillCount, sourceStart, sourceSpan);
+            if (sparseVisibleInit) {
+                initClampSlot(heap.visible_.Get(), 0u, heap.rawViewsBase_,
+                              primaryVisFillCount, heap.nullDescriptor_);
+            }
+            fillRange(heap.visible_.Get(), heap.rawViewsBase_, rawVisFillCount, rawSourceStart, rawSourceSpan);
+            if (sparseVisibleInit) {
+                initClampSlot(heap.visible_.Get(), heap.rawViewsBase_, rawBankSize,
+                              rawVisFillCount, heap.nullRawDescriptor_);
+            }
         } else {
-            fill(heap.visible_.Get(), heap.VisibleCount());
+            fillRange(heap.visible_.Get(), 0u, primaryVisFillCount, sourceStart, sourceSpan);
+            if (sparseVisibleInit) {
+                initClampSlot(heap.visible_.Get(), 0u, heap.VisibleCount(),
+                              primaryVisFillCount, heap.nullDescriptor_);
+            }
         }
     }
     return S_OK;

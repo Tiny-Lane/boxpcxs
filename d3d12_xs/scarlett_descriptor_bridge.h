@@ -45,6 +45,8 @@
 
 namespace pc_compat {
 
+class ScarlettResourceAddressRegistry;
+
 inline constexpr GUID kScarlettClearRestoreCommonGuid{
     0x948ef3f1, 0x2078, 0x464d, {0xb1, 0x47, 0xa6, 0x0c, 0x11, 0x35, 0x4e, 0x33}};
 
@@ -324,17 +326,18 @@ private:
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
         D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
         std::array<uint8_t, 64> bytes{};
+        std::array<uint8_t, 32> mirrorTokenBytes{};
+        uint64_t mirrorTokenSig = 0ull;
+        uint64_t mirrorRecordEvictEpoch = 0ull;
         uint64_t key = 0;
         bool unordered = false;
         bool isBindlessUmaCandidate = false;
+        bool hasMirrorToken = false;
     };
 
     struct NativeViewStripe {
         std::recursive_mutex mutex;
         std::unordered_map<UINT, std::shared_ptr<const NativeView>> views;
-        // Each recording owns its direct CBV slot pin through the lease
-        // retained by queue submission, independently of Present.
-        std::unordered_map<UINT, std::weak_ptr<const uint8_t>> directCbvPins;
         std::atomic<uint32_t> bufferSrvCount{0u};
         std::atomic<uint32_t> cbvSnapshotCount{0u};
     };
@@ -819,10 +822,12 @@ public:
         std::vector<UINT> bucketHeads_;
         std::vector<UINT> segMax_;
         UINT segBase_ = 0u;
+        bool metadataInitialized_ = false;
         std::array<UINT, Telemetry::kSizeBuckets> liveBucketLeases_{};
         std::array<UINT, Telemetry::kSizeBuckets> liveBucketSlots_{};
         Telemetry telemetry_{};
         mutable std::atomic<UINT64> pressureDrainCalls_{0ull};
+        bool EnsureMetadataInitializedLocked() noexcept;
         void UpdateBucketMax(UINT bucket, UINT newMax) noexcept;
         void InsertFreeRun(UINT start, UINT length) noexcept;
         void RemoveFreeRun(UINT start) noexcept;
@@ -832,6 +837,89 @@ public:
                                      int32_t contentSlot,
                                      int32_t rootSlot) noexcept;
         void ReleaseDynamicSliceLocked(UINT first, UINT count) noexcept;
+    };
+
+    // Lazy-paged lock-free refcount table tracking active direct-visible CBV slot pins.
+    // Replaces per-slot shared_ptr<uint8_t> + unordered_map allocations under ViewStripe::mutex
+    // with a single atomic fetch_add/fetch_sub per pin and a lock-free atomic load on checks.
+    struct DirectCbvPinTable final {
+        static constexpr UINT kPageShift = 12u;
+        static constexpr UINT kPageSize = 1u << kPageShift;
+        static constexpr UINT kPageMask = kPageSize - 1u;
+
+        explicit DirectCbvPinTable(UINT maxSlots) noexcept
+            : slotCount(maxSlots),
+              pageCount(maxSlots > 0u ? (((maxSlots - 1u) >> kPageShift) + 1u) : 0u)
+        {
+            if (pageCount > 0u) {
+                pages.reset(new (std::nothrow) std::atomic<std::atomic<uint32_t>*>[pageCount]{});
+                if (!pages) {
+                    pageCount = 0u;
+                    slotCount = 0u;
+                }
+            }
+        }
+
+        ~DirectCbvPinTable() noexcept
+        {
+            if (pages) {
+                for (UINT p = 0u; p < pageCount; ++p) {
+                    delete[] pages[p].exchange(nullptr, std::memory_order_acq_rel);
+                }
+            }
+        }
+
+        DirectCbvPinTable(const DirectCbvPinTable&) = delete;
+        DirectCbvPinTable& operator=(const DirectCbvPinTable&) = delete;
+
+        bool Pin(UINT slot) noexcept
+        {
+            if (!pages || slot >= slotCount) {
+                return false;
+            }
+            const UINT pageIdx = slot >> kPageShift;
+            std::atomic<uint32_t>* page = pages[pageIdx].load(std::memory_order_acquire);
+            if (!page) {
+                std::lock_guard<std::mutex> lock(allocMutex);
+                page = pages[pageIdx].load(std::memory_order_relaxed);
+                if (!page) {
+                    page = new (std::nothrow) std::atomic<uint32_t>[kPageSize]{};
+                    if (!page) {
+                        return false;
+                    }
+                    pages[pageIdx].store(page, std::memory_order_release);
+                }
+            }
+            page[slot & kPageMask].fetch_add(1u, std::memory_order_acq_rel);
+            return true;
+        }
+
+        void Unpin(UINT slot) noexcept
+        {
+            if (!pages || slot >= slotCount) {
+                return;
+            }
+            const UINT pageIdx = slot >> kPageShift;
+            std::atomic<uint32_t>* page = pages[pageIdx].load(std::memory_order_acquire);
+            if (page) {
+                page[slot & kPageMask].fetch_sub(1u, std::memory_order_acq_rel);
+            }
+        }
+
+        bool IsPinned(UINT slot) const noexcept
+        {
+            if (!pages || slot >= slotCount) {
+                return false;
+            }
+            const UINT pageIdx = slot >> kPageShift;
+            const std::atomic<uint32_t>* page = pages[pageIdx].load(std::memory_order_acquire);
+            return page != nullptr && page[slot & kPageMask].load(std::memory_order_acquire) != 0u;
+        }
+
+        UINT slotCount = 0u;
+        UINT pageCount = 0u;
+        mutable std::mutex allocMutex;
+        std::unique_ptr<std::atomic<std::atomic<uint32_t>*>[]> pages;
     };
 
     // The queue already fence-retires IUnknown keep-alive objects. The lease owns
@@ -877,12 +965,22 @@ public:
         friend struct DynamicTablePool;
         ~DynamicTableLease();
 
+        struct DirectCbvItem {
+            UINT slot = 0u;
+            CbvSnapshotPtr snapshot;
+        };
+        static constexpr size_t kInlineDirectCbvCap = 4u;
+
         std::atomic<ULONG> references_{1};
         std::shared_ptr<DynamicTablePool> pool_;
+        std::shared_ptr<DirectCbvPinTable> directCbvPinTable_;
         ComPtr<ID3D12DescriptorHeap> visible_;
         ComPtr<ID3D12Resource> strides_;
+        ComPtr<ID3D12Resource> viewAddresses_;
+        std::array<DirectCbvItem, kInlineDirectCbvCap> inlineDirectCbvs_{};
+        uint8_t inlineDirectCbvCount_ = 0u;
+        std::vector<DirectCbvItem> overflowDirectCbvs_;
         std::vector<std::shared_ptr<const NativeView>> views_;
-        std::vector<std::shared_ptr<const uint8_t>> directCbvPins_;
         std::vector<CbvSnapshotPtr> cbvSnapshots_;
         std::vector<ComPtr<ID3D12Resource>> resources_;
         std::vector<UavShadowEntry> uavShadows_;
@@ -1080,7 +1178,11 @@ public:
         void InvalidateWriteMemo(UINT index) const noexcept
         {
             if (type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-                for (const auto& range : cpuRanges_) {
+                // Title WriteShaderResourceViewX targets only the exposed CPU handle
+                // (cpuRanges_[0] Xbox CPU alias or cpuRanges_[1] staging); cpuRanges_[2]
+                // is the internal shader-visible CPU handle never handed to the title.
+                for (size_t r = 0u; r < 2u; ++r) {
+                    const auto& range = cpuRanges_[r];
                     if (index < range.count) {
                         descriptor_bridge_detail::NoteSrvSlotInvalidated(static_cast<SIZE_T>(range.At(index)));
                     }
@@ -1091,19 +1193,36 @@ public:
         void SetEncodedStride(UINT index, UINT encoded) noexcept
         {
             if (index < slotEncodedStrides_.size()) {
+                uint32_t* const mapped = liveStrideMapped_.load(std::memory_order_acquire);
+                if (slotEncodedStrides_[index].load(std::memory_order_acquire) == encoded) {
+                    if (!mapped) {
+                        return;
+                    }
+                    if (index < DirectVisibleCount() && index < kLiveStrideTableDwords &&
+                        mapped[index] == encoded) {
+                        return;
+                    }
+                }
                 const uint32_t prev = slotEncodedStrides_[index].exchange(encoded, std::memory_order_seq_cst);
                 if (prev != encoded) {
                     strideGeneration_.fetch_add(1u, std::memory_order_seq_cst);
                 }
-                if (uint32_t* mapped = liveStrideMapped_.load(std::memory_order_seq_cst)) {
+                if (uint32_t* mappedAfter = liveStrideMapped_.load(std::memory_order_seq_cst)) {
                     if (index < DirectVisibleCount() && index < kLiveStrideTableDwords) {
-                        mapped[index] = encoded;
+                        mappedAfter[index] = encoded;
                     }
                 }
             }
         }
 
         ID3D12Resource* AcquireLiveStrideBuffer(ID3D12Device* device) const noexcept;
+        ID3D12Resource* AcquireLiveViewAddressBuffer(
+            ID3D12Device* device,
+            const ScarlettResourceAddressRegistry* resourceRegistry = nullptr) const noexcept;
+        bool HasLiveViewAddressBuffer() const noexcept
+        {
+            return liveViewAddressReady_.load(std::memory_order_acquire);
+        }
 
         bool IsDirty(UINT index) const noexcept
         {
@@ -1179,14 +1298,25 @@ public:
             return true;
         }
 
+        // Requires heapMutex_. Keeps both per-heap and bridge-wide UAV shadow counters in sync.
+        void SyncUavShadowCountLocked() noexcept
+        {
+            const uint32_t next = static_cast<uint32_t>(uavShadowSlots_.size());
+            const uint32_t prev = uavShadowCount_.exchange(next, std::memory_order_acq_rel);
+            if (next != prev && bridgeUavShadowCounter_ != nullptr) {
+                bridgeUavShadowCounter_->fetch_add(
+                    static_cast<int64_t>(next) - static_cast<int64_t>(prev),
+                    std::memory_order_release);
+            }
+        }
+
         // Requires heapMutex_. Preserve the metadata bit for any remaining lazy view.
         void EraseUavShadowAndRefreshMetaLocked(UINT index) noexcept
         {
             if (!EraseUavShadowLocked(index)) {
                 return;
             }
-            uavShadowCount_.store(static_cast<uint32_t>(uavShadowSlots_.size()),
-                                  std::memory_order_release);
+            SyncUavShadowCountLocked();
             if (lazyUavSlots_.find(index) == lazyUavSlots_.end() &&
                 lazySrvSlots_.find(index) == lazySrvSlots_.end()) {
                 ClearMetaBit(index);
@@ -1204,8 +1334,7 @@ public:
                 RetireUavShadowLocked(std::move(it->second.shadowResource));
                 it->second = std::move(entry);
             }
-            uavShadowCount_.store(
-                static_cast<uint32_t>(uavShadowSlots_.size()), std::memory_order_release);
+            SyncUavShadowCountLocked();
         }
 
         void EnqueueVaRebindDirtySlot(UINT slot) const noexcept
@@ -1234,17 +1363,7 @@ public:
 
         bool IsDirectCbvSlotPinned(UINT slot) const noexcept
         {
-            auto& stripe = ViewStripe(slot);
-            std::lock_guard guard(stripe.mutex);
-            const auto found = stripe.directCbvPins.find(slot);
-            if (found == stripe.directCbvPins.end()) {
-                return false;
-            }
-            if (found->second.expired()) {
-                stripe.directCbvPins.erase(found);
-                return false;
-            }
-            return true;
+            return directCbvPinTable_ != nullptr && directCbvPinTable_->IsPinned(slot);
         }
 
         bool IsDirectCbvSlotBound(UINT slot) const noexcept
@@ -1294,14 +1413,6 @@ public:
                     }
                 }
             }
-            if (viewStripes_) {
-                auto& stripe = ViewStripe(slot);
-                std::lock_guard guard(stripe.mutex);
-                const auto found = stripe.directCbvPins.find(slot);
-                if (found != stripe.directCbvPins.end() && found->second.expired()) {
-                    stripe.directCbvPins.erase(found);
-                }
-            }
         }
 
         void ClearDirectCbvSlotBoundRange(UINT startSlot, UINT count) const noexcept;
@@ -1309,6 +1420,10 @@ public:
         void ClearDirectCbvBoundGeneration(uint32_t gen) const noexcept;
 
         void StoreLastSyncedTokenSig(UINT slot, uint64_t sig, bool markCbvBound = false) const noexcept;
+
+        void StoreLastSyncedTokenSigNoClear(UINT slot, uint64_t sig) const noexcept;
+
+        void FinalizeLastSyncedTokenNonZeroRange(UINT startSlot, UINT count) const noexcept;
 
         ScarlettDescriptorBridge* owner_ = nullptr;
         uint64_t heapId_ = 0ull;
@@ -1319,6 +1434,7 @@ public:
         // Xbox GPU aliases cover the logical heap. Native handles cover the host allocation.
         std::array<Range, 2> gpuRanges_{};
         std::shared_ptr<DynamicTablePool> dynamicPool_;
+        std::shared_ptr<DirectCbvPinTable> directCbvPinTable_;
         ComPtr<ID3D12DescriptorHeap> nullHeap_;
         D3D12_CPU_DESCRIPTOR_HANDLE nullDescriptor_{};
         ComPtr<ID3D12DescriptorHeap> nullRawHeap_;
@@ -1345,6 +1461,7 @@ public:
         std::vector<ClearMetadata> clearViews_;
         std::unordered_map<UINT, UavShadowEntry> uavShadowSlots_;
         std::atomic<uint32_t> uavShadowCount_{0};
+        std::atomic<int64_t>* bridgeUavShadowCounter_ = nullptr;
         // Keep recently replaced/erased UAV shadow resources alive across in-flight frames
         // so overwriting a descriptor slot never destroys a resource mid-GPU execution.
         std::array<ComPtr<ID3D12Resource>, kMaxRetiredUavShadows> retiredUavShadows_{};
@@ -1357,6 +1474,12 @@ public:
         mutable std::mutex liveStrideMutex_;
         mutable ComPtr<ID3D12Resource> liveStrideBuffer_;
         mutable std::atomic<uint32_t*> liveStrideMapped_{nullptr};
+        static constexpr uint32_t kLiveViewAddressEntries = 1u << 21u;
+        mutable std::mutex liveViewAddressMutex_;
+        mutable std::mutex materializeDirtyMutex_;
+        mutable ComPtr<ID3D12Resource> liveViewAddressBuffer_;
+        mutable std::atomic<uint64_t*> liveViewAddressMapped_{nullptr};
+        mutable std::atomic<bool> liveViewAddressReady_{false};
         mutable std::mutex lastSyncedSigMutex_;
         mutable std::unique_ptr<std::atomic<uint64_t>[]> lastSyncedTokenSig_;
         mutable std::atomic<std::atomic<uint64_t>*> lastSyncedTokenSigPtr_{nullptr};
@@ -1621,6 +1744,34 @@ public:
                        bool requireInitialized = false) const;
 
     ID3D12Resource* AcquireLiveStrideBufferForNativeHeap(ID3D12DescriptorHeap* nativeVisibleHeap) const noexcept;
+
+    void SetResourceAddressRegistry(const ScarlettResourceAddressRegistry* registry) const noexcept
+    {
+        resourceRegistry_.store(registry, std::memory_order_release);
+    }
+
+    const ScarlettResourceAddressRegistry* GetResourceAddressRegistry() const noexcept
+    {
+        return resourceRegistry_.load(std::memory_order_acquire);
+    }
+
+    ID3D12Resource* AcquireLiveViewAddressBufferForNativeHeap(
+        ID3D12DescriptorHeap* nativeVisibleHeap,
+        const ScarlettResourceAddressRegistry* resourceRegistry = nullptr) const noexcept;
+
+    static ComPtr<ID3D12Resource> AcquireLiveViewAddressBufferByNativeHeap(
+        ID3D12DescriptorHeap* nativeVisibleHeap) noexcept;
+
+    static uint64_t ComputeResourceViewTitleVa(
+        ID3D12Resource* res,
+        bool unordered,
+        const D3D12_SHADER_RESOURCE_VIEW_DESC* srv,
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* uav,
+        const ScarlettResourceAddressRegistry* resourceRegistry = nullptr) noexcept;
+
+    static uint64_t ComputeNativeViewTitleVa(
+        const NativeView& view,
+        const ScarlettResourceAddressRegistry* resourceRegistry = nullptr) noexcept;
 
     // Reserves a persistent contiguous slice inside a shader-visible CBV_SRV_UAV
     // heap's dynamic pool (used by ScarlettTranslatedPageDirectory for SLOT_MEMORY).
@@ -2113,7 +2264,8 @@ private:
     bool Publish(const Span& span,
                  const CpuMirrorToken* mirrorTokenOverride = nullptr,
                  bool zeroMirrorAlias = false,
-                 const void* rawMirrorSource = nullptr) const;
+                 const void* rawMirrorSource = nullptr,
+                 bool rawMirrorSourceValidated = false) const;
 
     static void CopyHeapMetadata(const Span& dest, const Span& source);
 
@@ -2146,8 +2298,7 @@ private:
             std::unique_lock heapLock(span.heap->heapMutex_);
             if (!span.heap->uavShadowSlots_.empty() &&
                 span.heap->EraseUavShadowLocked(span.index)) {
-                span.heap->uavShadowCount_.store(
-                    static_cast<uint32_t>(span.heap->uavShadowSlots_.size()), std::memory_order_release);
+                span.heap->SyncUavShadowCountLocked();
             }
             if (!span.heap->lazyUavSlots_.empty() &&
                 span.heap->lazyUavSlots_.erase(span.index) != 0u) {
@@ -2489,6 +2640,7 @@ private:
         std::shared_ptr<const MirrorViewRecord> Lookup(uint32_t recordId, uint32_t expectedGen) const noexcept;
 
         bool IsRecordLive(uint32_t recordId, uint32_t expectedGen) const noexcept;
+        bool IsRecordLiveWithKind(uint32_t recordId, uint32_t expectedGen, uint8_t expectedKind) const noexcept;
         size_t SlotCapacity() const noexcept;
 
         bool ForgetResource(ID3D12Resource* resource,
@@ -2770,7 +2922,8 @@ private:
                                            D3D12_CPU_DESCRIPTOR_HANDLE dstRawVis = {},
                                            D3D12_CPU_DESCRIPTOR_HANDLE dstRawStaging = {},
                                            ComPtr<ID3D12Resource>* outExtraShadowRes = nullptr,
-                                           CbvSnapshotPtr* outCbvSnapshot = nullptr) const noexcept;
+                                           CbvSnapshotPtr* outCbvSnapshot = nullptr,
+                                           uint64_t* outTitleVa = nullptr) const noexcept;
 
     struct BridgeSharedLockGuard final {
         const ScarlettDescriptorBridge& owner;
@@ -2849,11 +3002,12 @@ private:
     // Content-deduplicated paged store for PendingRaw descriptors with Clock recycling.
     // Packing (generation, slotIdx) into the high 32 bits of PendingRaw seq keeps
     // copied PendingRaw tokens resolvable across staging overwrites without a hard OOM ceiling.
-    // Uses lock-free read-side open-addressed flat dedup tables (64 shards x 16384 entries,
-    // zero per-write heap allocation) backed by 4096-slot paged chunks.
+    // Uses open-addressed flat dedup tables (64 shards, growing geometrically from
+    // 256 up to 16384 entries per touched shard) backed by 4096-slot paged chunks.
     class PendingRawHistoryStore final {
     public:
         static constexpr size_t kShardCount = 64u;
+        static constexpr size_t kInitialShardSlots = 256u;
         static constexpr size_t kShardSlots = 16384u;
         static constexpr size_t kShardSlotMask = kShardSlots - 1u;
         static constexpr size_t kMaxProbe = 16u;
@@ -2901,17 +3055,21 @@ private:
 
         struct DedupShard {
             mutable descriptor_bridge_detail::SrwLock lock{};
-            std::atomic<DedupEntry*> table{nullptr};
+            DedupEntry* table = nullptr; // protected by lock (shared read, unique write)
+            uint32_t slotMask = 0u;      // capacity - 1 (0 when table == nullptr)
+            uint32_t entryCount = 0u;
             uint32_t evictCursor = 0u;
             uint32_t pad0_ = 0u;
             uint8_t pad_[64u - sizeof(descriptor_bridge_detail::SrwLock) -
-                         sizeof(std::atomic<DedupEntry*>) - 8u]{};
+                         sizeof(DedupEntry*) - 16u]{};
         };
         static_assert(sizeof(DedupShard) == 64u, "DedupShard must span one cache line");
 
         struct EntryStripe {
             mutable descriptor_bridge_detail::SrwLock lock{};
+            uint8_t pad_[64u - sizeof(descriptor_bridge_detail::SrwLock)]{};
         };
+        static_assert(sizeof(EntryStripe) == 64u, "EntryStripe must span one cache line");
 
         static constexpr uint32_t EncodeContentId(uint32_t slotIdx, uint32_t gen) noexcept
         {
@@ -3127,7 +3285,11 @@ private:
     std::atomic<UINT64> lazyUavTagMaxSlots_{0ull};
     std::atomic<uint64_t> nextLazyUavTagSlot_{1ull};
     mutable std::mutex lazyUavTagMutex_;
-    static inline std::atomic<uint64_t> nextNativeViewKey_{2u};
+    // Bit 63 tags globally unique monotonic SRV/UAV NativeView keys so
+    // CopyViewMetadata can prove exact shared_ptr identity lock-free without
+    // colliding with 48-bit CBV GPU virtual addresses or 0/1 sentinels.
+    static constexpr uint64_t kUniqueNativeViewKeyBit = uint64_t{1} << 63u;
+    static inline std::atomic<uint64_t> nextNativeViewKey_{kUniqueNativeViewKeyBit | 2ull};
     static inline std::atomic<uint64_t> nextHeapId_{1ull};
     mutable descriptor_bridge_detail::StripedSharedMutex mutex_;
     std::vector<Heap*> heaps_;
@@ -3155,6 +3317,7 @@ private:
     uint8_t pendingRawSeqPad2_[56]{};
     mutable std::atomic<uint64_t> shaderVisibleDeferredTexPendingCount_{0ull};
     uint8_t pendingRawSeqPad4_[56]{};
+    mutable std::atomic<int64_t> totalUavShadowCount_{0};
     uint8_t pendingRawSeqPad5_[56]{};
     mutable PendingRawHistoryStore pendingRawHistory_{};
     mutable std::atomic<uint64_t> vaTopologyEpoch_{1ull};
@@ -3222,6 +3385,15 @@ private:
     mutable std::atomic<bool> directCbvHasDrainingGen_{false};
 
     bool IsBindlessUmaBufferCandidate(ID3D12Resource* res) const noexcept;
+
+    static void RegisterVisibleViewHeap(
+        ID3D12DescriptorHeap* nativeVisibleHeap,
+        const ScarlettDescriptorBridge* bridge,
+        const Heap* heap) noexcept;
+    static void UnregisterVisibleViewHeap(ID3D12DescriptorHeap* nativeVisibleHeap) noexcept;
+    static void UnregisterVisibleViewHeapsForBridge(const ScarlettDescriptorBridge* bridge) noexcept;
+
+    mutable std::atomic<const ScarlettResourceAddressRegistry*> resourceRegistry_{nullptr};
 
     void RetireCompletedDirectCbvBoundsLocked(bool allowFlip) const noexcept;
 };

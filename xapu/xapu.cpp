@@ -222,20 +222,17 @@ struct Session {
             host = audio::ResolveProcessSharedAudioHost();
         }
         if (host) {
-            if (fastVoices) {
-                for (uint32_t i = 0u; i < kFastVoiceSlots; ++i) {
-                    auto& v = fastVoices[i];
-                    if (v.tapStream != audio::kInvalidPcmStreamHandle && host->DestroyPcmStream) {
-                        (void)host->DestroyPcmStream(v.tapStream);
-                        v.tapStream = audio::kInvalidPcmStreamHandle;
-                    }
+            auto destroyTap = [&](VoiceState& v) noexcept {
+                if (v.tapStream != audio::kInvalidPcmStreamHandle && host->DestroyPcmStream) {
+                    (void)host->DestroyPcmStream(v.tapStream);
+                    v.tapStream = audio::kInvalidPcmStreamHandle;
                 }
+            };
+            if (fastVoices) {
+                for (uint32_t i = 0u; i < kFastVoiceSlots; ++i) destroyTap(fastVoices[i]);
             }
             for (auto& kv : overflowVoices) {
-                if (kv.second && kv.second->tapStream != audio::kInvalidPcmStreamHandle && host->DestroyPcmStream) {
-                    (void)host->DestroyPcmStream(kv.second->tapStream);
-                    kv.second->tapStream = audio::kInvalidPcmStreamHandle;
-                }
+                if (kv.second) destroyTap(*kv.second);
             }
             if (host->ReportSubsystemActivity) {
                 host->ReportSubsystemActivity(audio::PcCompatAudioSubsysXApu, 0u, 0u, 0u);
@@ -611,33 +608,31 @@ pc_compat::audio_rt::AudioHotPerfTracker& XApuPerfTracker() noexcept {
     return tracker;
 }
 
-// Keep SEH in a leaf with no C++ objects requiring unwinding.
 bool copyBytes(void* destination, const void* source, size_t bytes) noexcept {
-    if (bytes == 0) return true;
-    if (!destination || !source) return false;
-    __try {
-        std::memmove(destination, source, bytes);
-        return true;
-    } __except (
-        GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
-        GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
-            ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        return false;
-    }
+    return pc_compat::audio_rt::SafeCopyBytes(destination, source, bytes);
 }
 
 bool zeroBytes(void* destination, size_t bytes) noexcept {
-    if (bytes == 0) return true;
-    if (!destination) return false;
-    __try {
-        std::memset(destination, 0, bytes);
-        return true;
-    } __except (
-        GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
-        GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
-            ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        return false;
+    return pc_compat::audio_rt::SafeZeroBytes(destination, bytes);
+}
+
+void DestroyVoiceTapStream(Session& session, VoiceState& voice) noexcept {
+    if (voice.tapStream != audio::kInvalidPcmStreamHandle) {
+        if (const auto* host = session.sharedHost.load(std::memory_order_acquire);
+            host && host->DestroyPcmStream) {
+            (void)host->DestroyPcmStream(voice.tapStream);
+        }
+        voice.tapStream = audio::kInvalidPcmStreamHandle;
     }
+}
+
+bool CloseVoiceStateLocked(Session& session, VoiceState& voice, bool destroyTap) noexcept {
+    const bool wasOpen = voice.open;
+    voice.open = false;
+    ++voice.generation;
+    voice.meta.store(PackVoiceMeta(false, 0u, voice.generation), std::memory_order_release);
+    if (destroyTap) DestroyVoiceTapStream(session, voice);
+    return wasOpen;
 }
 
 // Opus decoding is enabled by default unless PC_COMPAT_AUDIO_REAL_DSP is explicitly "0".
@@ -682,29 +677,28 @@ bool TryComputeSingleOutputSlotBit(const Session& session, const void* outputPtr
     return true;
 }
 
+void WaitOutputSlotOwner(Session& session, uint32_t bit, uint8_t owner) noexcept {
+    if (owner < kDecodeWorkers && session.workersStarted.load(std::memory_order_acquire)) {
+        auto& lane = session.lanes[owner];
+        std::unique_lock lk(lane.mutex);
+        if (session.outputSlotOwner[bit].load(std::memory_order_acquire) != owner) return;
+        if (lane.count > 0u) {
+            ++lane.drainWaiters;
+            lane.drainCv.wait(lk, [&]() {
+                return session.outputSlotOwner[bit].load(std::memory_order_acquire) != owner || lane.count == 0u;
+            });
+            --lane.drainWaiters;
+            return;
+        }
+    }
+    SwitchToThread();
+}
+
 void WaitOutputSlotFree(Session& session, uint32_t bit) noexcept {
     for (;;) {
         const uint8_t owner = session.outputSlotOwner[bit].load(std::memory_order_acquire);
-        if (owner == kOutputSlotFree) {
-            return;
-        }
-        if (owner < kDecodeWorkers && session.workersStarted.load(std::memory_order_acquire)) {
-            auto& lane = session.lanes[owner];
-            std::unique_lock lk(lane.mutex);
-            if (session.outputSlotOwner[bit].load(std::memory_order_acquire) != owner) {
-                continue;
-            }
-            if (lane.count > 0u) {
-                ++lane.drainWaiters;
-                lane.drainCv.wait(lk, [&]() {
-                    return session.outputSlotOwner[bit].load(std::memory_order_acquire) != owner ||
-                           lane.count == 0u;
-                });
-                --lane.drainWaiters;
-                continue;
-            }
-        }
-        SwitchToThread();
+        if (owner == kOutputSlotFree) return;
+        WaitOutputSlotOwner(session, bit, owner);
     }
 }
 
@@ -716,23 +710,7 @@ uint32_t ClaimOutputSlot(Session& session, uint32_t bit, uint32_t laneIdx) noexc
                 expected, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
             return bit;
         }
-        if (expected < kDecodeWorkers && session.workersStarted.load(std::memory_order_acquire)) {
-            auto& lane = session.lanes[expected];
-            std::unique_lock lk(lane.mutex);
-            if (session.outputSlotOwner[bit].load(std::memory_order_acquire) != expected) {
-                continue;
-            }
-            if (lane.count > 0u) {
-                ++lane.drainWaiters;
-                lane.drainCv.wait(lk, [&]() {
-                    return session.outputSlotOwner[bit].load(std::memory_order_acquire) != expected ||
-                           lane.count == 0u;
-                });
-                --lane.drainWaiters;
-                continue;
-            }
-        }
-        SwitchToThread();
+        WaitOutputSlotOwner(session, bit, expected);
     }
 }
 
@@ -753,31 +731,20 @@ struct OutputSlotGuard {
     }
 };
 
+constexpr uint32_t kOpusSampleRates[5] = {8000u, 12000u, 16000u, 24000u, 48000u};
+
 bool isValidOpusSampleRate(float rateFloat, uint32_t& outRate) noexcept {
-    if (!std::isfinite(rateFloat)) {
-        return false;
+    if (!std::isfinite(rateFloat)) return false;
+    for (uint32_t r : kOpusSampleRates) {
+        if (rateFloat == static_cast<float>(r)) { outRate = r; return true; }
     }
-    if (rateFloat == 8000.0f)  { outRate = 8000u;  return true; }
-    if (rateFloat == 12000.0f) { outRate = 12000u; return true; }
-    if (rateFloat == 16000.0f) { outRate = 16000u; return true; }
-    if (rateFloat == 24000.0f) { outRate = 24000u; return true; }
-    if (rateFloat == 48000.0f) { outRate = 48000u; return true; }
     return false;
 }
 
 bool isSupportedOpusFrameSamples(uint32_t frameSamples) noexcept {
     switch (frameSamples) {
-    case 120u:
-    case 160u:
-    case 240u:
-    case 320u:
-    case 480u:
-    case 640u:
-    case 720u:
-    case 960u:
-    case 1440u:
-    case 1920u:
-    case 2880u:
+    case 120u: case 160u: case 240u: case 320u: case 480u: case 640u:
+    case 720u: case 960u: case 1440u: case 1920u: case 2880u:
         return true;
     default:
         return false;
@@ -785,11 +752,9 @@ bool isSupportedOpusFrameSamples(uint32_t frameSamples) noexcept {
 }
 
 uint32_t rateMaskBit(float rateFloat) noexcept {
-    if (rateFloat == 8000.0f)  return 1u << 0u;
-    if (rateFloat == 12000.0f) return 1u << 1u;
-    if (rateFloat == 16000.0f) return 1u << 2u;
-    if (rateFloat == 24000.0f) return 1u << 3u;
-    if (rateFloat == 48000.0f) return 1u << 4u;
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        if (rateFloat == static_cast<float>(kOpusSampleRates[i])) return 1u << i;
+    }
     return 1u << 5u;
 }
 
@@ -803,12 +768,6 @@ uint32_t frameMaskBit(uint32_t frameSamples) noexcept {
     case 2880u: return 1u << 5u;
     default:    return 1u << 6u;
     }
-}
-
-bool shouldLogDecodeTelemetry(uint64_t count) noexcept {
-    return count == 1u || count == 2u || count == 4u || count == 8u ||
-           count == 64u || count == 512u || count == 4096u ||
-           (count > 4096u && (count & (count - 1u)) == 0u);
 }
 
 void recordDecodeTelemetry(Session& session, const XAPU_DECODE_COMMAND& decode, HRESULT status, bool nonZeroRms) noexcept {
@@ -834,7 +793,7 @@ void recordDecodeTelemetry(Session& session, const XAPU_DECODE_COMMAND& decode, 
     } else {
         session.packetsFailed.fetch_add(1u, std::memory_order_relaxed);
     }
-    if (shouldLogDecodeTelemetry(count) && pc_compat::audio_rt::AudioTraceEnabled()) {
+    if (pc_compat::audio_rt::ShouldLogSampled(count) && pc_compat::audio_rt::AudioTraceEnabled()) {
         pc_compat::Trace(
             "[pc_compat] AUDIO xapu.dll XApuDecodeTelemetry count=%llu ok=%llu fail=%llu notImpl=%llu "
             "nonZeroRms=%llu streamParamNonZero=%llu ratesMask=0x%X framesMask=0x%X "
@@ -1523,24 +1482,14 @@ HRESULT enqueueOpus(Session& session,
         session.DrainVoiceIfInFlight(voice, result.voiceIndex);
         const std::lock_guard vlock(voice.mutex);
 
-        if (voice.tapStream != audio::kInvalidPcmStreamHandle) {
-            if (const auto* host = session.sharedHost.load(std::memory_order_acquire);
-                host && host->DestroyPcmStream) {
-                (void)host->DestroyPcmStream(voice.tapStream);
-            }
-            voice.tapStream = audio::kInvalidPcmStreamHandle;
-        }
+        DestroyVoiceTapStream(session, voice);
         const bool wasOpen = voice.open;
         if (!wasOpen && !session.TryAcquireVoice()) { result.errorCode = XAPU_E_NO_DEVICE_RESOURCES; break; }
         voice.open = true;
         voice.channels = channels;
         voice.sampleRate = audio::kDefaultSampleRate;
         voice.pendingSkipFrames = 0u;
-        if (channels == 1u) {
-            voice.monoNeedsReset = true;
-        } else {
-            voice.stereoNeedsReset = true;
-        }
+        (channels == 1u ? voice.monoNeedsReset : voice.stereoNeedsReset) = true;
         ++voice.generation;
         voice.meta.store(PackVoiceMeta(true, channels, voice.generation), std::memory_order_release);
         result.errorCode = S_OK;
@@ -1553,33 +1502,13 @@ HRESULT enqueueOpus(Session& session,
             session.DrainVoiceIfInFlight(voice, result.voiceIndex);
             if (UnpackVoiceOpen(voice.meta.load(std::memory_order_acquire))) {
                 const std::lock_guard vlock(voice.mutex);
-                wasOpen = voice.open;
-                voice.open = false;
-                ++voice.generation;
-                voice.meta.store(PackVoiceMeta(false, 0u, voice.generation), std::memory_order_release);
-                if (voice.tapStream != audio::kInvalidPcmStreamHandle) {
-                    if (const auto* host = session.sharedHost.load(std::memory_order_acquire);
-                        host && host->DestroyPcmStream) {
-                        (void)host->DestroyPcmStream(voice.tapStream);
-                    }
-                    voice.tapStream = audio::kInvalidPcmStreamHandle;
-                }
+                wasOpen = CloseVoiceStateLocked(session, voice, true);
             }
         } else if (VoiceHandle existing = session.FindVoice(result.voiceIndex)) {
             session.DrainVoiceIfInFlight(*existing.ptr, result.voiceIndex);
             if (auto removed = session.EraseOverflowVoice(result.voiceIndex)) {
                 const std::lock_guard vlock(removed->mutex);
-                wasOpen = removed->open;
-                removed->open = false;
-                ++removed->generation;
-                removed->meta.store(PackVoiceMeta(false, 0u, removed->generation), std::memory_order_release);
-                if (removed->tapStream != audio::kInvalidPcmStreamHandle) {
-                    if (const auto* host = session.sharedHost.load(std::memory_order_acquire);
-                        host && host->DestroyPcmStream) {
-                        (void)host->DestroyPcmStream(removed->tapStream);
-                    }
-                    removed->tapStream = audio::kInvalidPcmStreamHandle;
-                }
+                wasOpen = CloseVoiceStateLocked(session, *removed, true);
             }
         }
         if (wasOpen) {
@@ -1889,16 +1818,10 @@ HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_
         if (header.voiceIndex < kFastVoiceSlots) {
             auto& voice = session.fastVoices[header.voiceIndex];
             const std::lock_guard vlock(voice.mutex);
-            wasOpen = voice.open;
-            voice.open = false;
-            ++voice.generation;
-            voice.meta.store(PackVoiceMeta(false, 0u, voice.generation), std::memory_order_release);
+            wasOpen = CloseVoiceStateLocked(session, voice, false);
         } else if (auto removed = session.EraseOverflowVoice(header.voiceIndex)) {
             const std::lock_guard vlock(removed->mutex);
-            wasOpen = removed->open;
-            removed->open = false;
-            ++removed->generation;
-            removed->meta.store(PackVoiceMeta(false, 0u, removed->generation), std::memory_order_release);
+            wasOpen = CloseVoiceStateLocked(session, *removed, false);
         }
         if (wasOpen) {
             session.ReleaseVoice();

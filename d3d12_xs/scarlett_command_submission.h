@@ -161,9 +161,7 @@ struct ScarlettSubmissionWaitProfile {
     std::atomic<UINT64> fenceWaitTicks{0};
     std::atomic<UINT64> maxFenceWaitTicks{0};
     std::atomic<UINT64> asyncCompletionBatches{0};
-    std::atomic<UINT64> asyncWritesPublished{0};
     std::atomic<UINT64> asyncWritesCancelled{0};
-    std::atomic<UINT64> asyncWritesFailed{0};
     std::atomic<UINT64> asyncCallbacksExecuted{0};
     std::atomic<UINT64> proactiveRetireWakeups{0};
     std::atomic<UINT64> coalescedExternalFenceSignals{0};

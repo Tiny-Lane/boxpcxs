@@ -7,12 +7,15 @@
 #include <cstdio>
 
 #include "../scarlett_compute_binding.h"
+#include "../scarlett_descriptor_bridge.h"
 #include "../scarlett_sha256.h"
 #include "../scarlett_sync_diagnostics.h"
 
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -28,6 +31,8 @@ using scarlett_compute::ResolvedRootGpuVa;
 constexpr UINT64 kStrideBytes = UINT64{kStrideDwords} * sizeof(UINT);
 constexpr uint8_t kHeapStridesSlot = 255;
 constexpr uint8_t kTableStridesSlot = 252;
+constexpr uint8_t kViewAddressesSlot = cache::kSlotViewAddressesRegister;
+constexpr UINT64 kViewAddressBytes = cache::kViewAddressTableBytes;
 constexpr UINT kMaxRootParams = 64;
 
 } // namespace
@@ -57,11 +62,14 @@ struct DrawBindings {
     size_t stageCount = 0;
     ID3D12Resource* rootResources[kMaxRootParams];
     D3D12_GPU_VIRTUAL_ADDRESS rootVas[kMaxRootParams];
-    UINT64 rootBytes[kMaxRootParams]{};
+    UINT64 rootBytes[kMaxRootParams];
     D3D12_GPU_DESCRIPTOR_HANDLE rootTables[kMaxRootParams];
     size_t rootCount = 0;
     std::array<UINT, 2> strideParams{UINT_MAX, UINT_MAX};
     D3D12_GPU_VIRTUAL_ADDRESS strideVa = 0;
+    UINT viewAddressParam = UINT_MAX;
+    D3D12_GPU_VIRTUAL_ADDRESS viewAddressVa = 0;
+    ID3D12Resource* viewAddressResource = nullptr;
     UINT memoryParam = UINT_MAX;
     UINT faultsParam = UINT_MAX;
     D3D12_GPU_VIRTUAL_ADDRESS pageDirectoryVa = 0;
@@ -74,6 +82,9 @@ struct DrawBindings {
             if (rootResources[i]) {
                 rootResources[i]->Release();
             }
+        }
+        if (viewAddressResource) {
+            viewAddressResource->Release();
         }
     }
     DrawBindings(const DrawBindings&) = delete;
@@ -98,6 +109,16 @@ std::array<UINT, 2> StrideParams(const Plan& plan) noexcept
         return {plan.strides.slotStridesParamIndex, plan.strides.slotTableStridesParamIndex};
     }
     return {UINT_MAX, UINT_MAX};
+}
+
+template<class Plan>
+UINT ViewAddressParam(const Plan& plan) noexcept
+{
+    if constexpr (requires { plan.strides.slotViewAddressesParamIndex; }) {
+        return plan.strides.slotViewAddressesParamIndex;
+    } else {
+        return UINT_MAX;
+    }
 }
 
 UINT HeapSize(ID3D12DescriptorHeap* heap, D3D12_DESCRIPTOR_HEAP_TYPE type) noexcept
@@ -148,8 +169,21 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
     if (outReason) {
         *outReason = nullptr;
     }
-    if (!ctx.cmdList || !ctx.desktopPso || !ctx.translatedRoot || !ctx.plan ||
-        ctx.cmdList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+    if (!ctx.cmdList || !ctx.desktopPso || !ctx.translatedRoot || !ctx.plan) {
+        return Skip(counters.skipInvalidDraw, "translated-missing-draw-context", outReason);
+    }
+    D3D12_COMMAND_LIST_TYPE cmdListType = D3D12_COMMAND_LIST_TYPE_BUNDLE;
+    if (ctx.stateCache && ctx.stateCache->desktopListTypeValid &&
+        ctx.stateCache->cmdList == ctx.cmdList) {
+        cmdListType = ctx.stateCache->cachedDesktopListType;
+    } else {
+        cmdListType = ctx.cmdList->GetType();
+        if (ctx.stateCache && ctx.stateCache->cmdList == ctx.cmdList) {
+            ctx.stateCache->cachedDesktopListType = cmdListType;
+            ctx.stateCache->desktopListTypeValid = true;
+        }
+    }
+    if (cmdListType != D3D12_COMMAND_LIST_TYPE_DIRECT) {
         return Skip(counters.skipInvalidDraw, "translated-missing-draw-context", outReason);
     }
     const auto& plan = *ctx.plan;
@@ -162,11 +196,38 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         return Skip(counters.skipInvalidDraw, "translated-missing-stage-plan", outReason);
     }
 
-    const UINT viewCount = HeapSize(ctx.viewHeap, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    const UINT samplerCount = HeapSize(ctx.samplerHeap, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    const auto cachedHeapSize = [&](ID3D12DescriptorHeap* heap,
+                                    D3D12_DESCRIPTOR_HEAP_TYPE type) noexcept -> UINT {
+        if (!heap) {
+            return 0u;
+        }
+        if (ctx.stateCache) {
+            if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+                if (ctx.stateCache->cachedViewHeap == heap && ctx.stateCache->cachedViewHeapCount != 0u) {
+                    return ctx.stateCache->cachedViewHeapCount;
+                }
+                const UINT count = HeapSize(heap, type);
+                ctx.stateCache->cachedViewHeap = heap;
+                ctx.stateCache->cachedViewHeapCount = count;
+                return count;
+            }
+            if (type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+                if (ctx.stateCache->cachedSamplerHeap == heap && ctx.stateCache->cachedSamplerHeapCount != 0u) {
+                    return ctx.stateCache->cachedSamplerHeapCount;
+                }
+                const UINT count = HeapSize(heap, type);
+                ctx.stateCache->cachedSamplerHeap = heap;
+                ctx.stateCache->cachedSamplerHeapCount = count;
+                return count;
+            }
+        }
+        return HeapSize(heap, type);
+    };
+    const UINT viewCount = cachedHeapSize(ctx.viewHeap, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const UINT samplerCount = cachedHeapSize(ctx.samplerHeap, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
     const UINT effectiveSamplerCount = ctx.samplerHeap
         ? samplerCount
-        : HeapSize(ctx.fallbackSamplerHeap, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        : cachedHeapSize(ctx.fallbackSamplerHeap, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
     const UINT effectiveRawLimit = (ctx.rawViewsBase != 0u)
         ? (plan.viewHeapLimit != 0u ? plan.viewHeapLimit : (ctx.rawViewsBase - 1u))
         : plan.viewHeapLimit;
@@ -193,7 +254,7 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         uint8_t tableSlot = 0u;
         uint32_t heapIndex = 0u;
     };
-    std::array<ResolvedRivTableOverride, kMaxRootIndexedTableSlots> rivTableOverrides{};
+    std::array<ResolvedRivTableOverride, kMaxRootIndexedTableSlots> rivTableOverrides;
     size_t rivTableOverrideCount = 0u;
 
     struct HalfViewTableGroup {
@@ -203,7 +264,11 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         std::array<uint32_t, kMaxHalfViewSlotsPerTable> relSlots{};
     };
     constexpr size_t kMaxHalfViewTableGroups = 16u;
-    std::array<HalfViewTableGroup, kMaxHalfViewTableGroups> halfViewGroups{};
+    using HalfViewGroupArray = std::array<HalfViewTableGroup, kMaxHalfViewTableGroups>;
+    // Lazy per-thread heap scratch: 8 bytes in .tls$, allocated only when a
+    // draw actually uses half-views (zero alloc/stack cost on normal draws).
+    thread_local std::unique_ptr<HalfViewGroupArray> tlHalfViewGroupsPtr;
+    HalfViewTableGroup* halfViewGroups = nullptr;
     size_t halfViewGroupCount = 0u;
     const auto findHalfViewGroup = [&](uint8_t slot) noexcept -> const HalfViewTableGroup* {
         for (size_t i = 0u; i < halfViewGroupCount; ++i) {
@@ -384,6 +449,13 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         if (!anyStageHasHalfViews) {
             return Skip(counters.skipInvalidDraw, "translated-half-views-missing-metadata", outReason);
         }
+        if (!tlHalfViewGroupsPtr) {
+            tlHalfViewGroupsPtr.reset(new (std::nothrow) HalfViewGroupArray{});
+            if (!tlHalfViewGroupsPtr) {
+                return Skip(counters.skipInvalidDraw, "translated-half-views-oom", outReason);
+            }
+        }
+        halfViewGroups = tlHalfViewGroupsPtr->data();
         const auto isRootDescriptorSlot = [&](uint8_t slot) noexcept -> bool {
             for (const auto& rd : plan.rootDescriptors) {
                 if (rd.titleSlot == slot) {
@@ -597,6 +669,10 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
             return Skip(counters.skipInvalidDraw, "translated-invalid-stride-param", outReason);
         }
     }
+    bindings.viewAddressParam = ViewAddressParam(plan);
+    if (bindings.viewAddressParam != UINT_MAX && !markParameter(bindings.viewAddressParam, 2)) {
+        return Skip(counters.skipInvalidDraw, "translated-invalid-view-address-param", outReason);
+    }
     for (size_t i = 0; i < plan.rootDescriptors.size(); ++i) {
         const auto& rd = plan.rootDescriptors[i];
         if (!markParameter(rd.desktopParamIndex, rd.boundedTable ? 1u : 2u)) {
@@ -608,6 +684,18 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
                 return Skip(counters.skipInvalidDraw, "translated-duplicate-stride-param", outReason);
             }
             param = rd.desktopParamIndex;
+            bindings.rootResources[i] = nullptr;
+            bindings.rootVas[i] = 0;
+            bindings.rootBytes[i] = 0;
+            bindings.rootTables[i] = {};
+            bindings.rootCount = i + 1;
+            continue;
+        }
+        if (rd.titleSlot == kViewAddressesSlot && rd.paramType == D3D12_ROOT_PARAMETER_TYPE_SRV) {
+            if (bindings.viewAddressParam != UINT_MAX) {
+                return Skip(counters.skipInvalidDraw, "translated-duplicate-view-address-param", outReason);
+            }
+            bindings.viewAddressParam = rd.desktopParamIndex;
             bindings.rootResources[i] = nullptr;
             bindings.rootVas[i] = 0;
             bindings.rootBytes[i] = 0;
@@ -680,9 +768,13 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
     }
     const bool needsHeapStrides = bindings.strideParams[0] != UINT_MAX;
     const bool needsTableStrides = bindings.strideParams[1] != UINT_MAX;
+    const bool needsViewAddresses = bindings.viewAddressParam != UINT_MAX;
     if (((features & cache::kFeatSlotStrides) && !needsHeapStrides) ||
         ((features & cache::kFeatSlotTableStrides) && !needsTableStrides)) {
         return Skip(counters.skipInvalidDraw, "translated-missing-stride-param", outReason);
+    }
+    if ((features & cache::kFeatSlotViewAddresses) && !needsViewAddresses) {
+        return Skip(counters.skipInvalidDraw, "translated-missing-view-address-param", outReason);
     }
     const bool needsBindlessUma = cache::HasPreciseDirectHeapClass(features)
         ? cache::NeedsBindlessHeapUmaRefresh(features)
@@ -702,24 +794,124 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
             return Skip(counters.skipUnbackedRootVa, "translated-unavailable-stride-table", outReason);
         }
     }
+    if (needsViewAddresses) {
+        ComPtr<ID3D12Resource> viewAddrBuf =
+            ScarlettDescriptorBridge::AcquireLiveViewAddressBufferByNativeHeap(ctx.viewHeap);
+        const D3D12_GPU_VIRTUAL_ADDRESS viewAddrVa =
+            viewAddrBuf ? viewAddrBuf->GetGPUVirtualAddress() : 0ull;
+        if (!viewAddrBuf || !viewAddrVa || (viewAddrVa % sizeof(UINT64)) != 0ull ||
+            viewAddrBuf->GetDesc().Width < kViewAddressBytes) {
+            return Skip(counters.skipUnbackedRootVa, "translated-unavailable-view-address-table", outReason);
+        }
+        bindings.viewAddressVa = viewAddrVa;
+        bindings.viewAddressResource = viewAddrBuf.Detach();
+    }
     return true;
 }
 
 void Bind(const TranslatedDrawContext& ctx, const DrawBindings& bindings) noexcept
 {
+    constexpr uint8_t kRootKindCbv = 1u;
+    constexpr uint8_t kRootKindSrv = 2u;
+    constexpr uint8_t kRootKindUav = 3u;
+    constexpr uint8_t kRootKindTable = 4u;
+
     auto* list = ctx.cmdList;
+    auto* cache = ctx.stateCache;
+    if (cache && cache->cmdList != list) {
+        cache->InvalidateAll();
+        cache->cmdList = list;
+    }
+
     ID3D12DescriptorHeap* const samplerHeap = ctx.samplerHeap ? ctx.samplerHeap : ctx.fallbackSamplerHeap;
     ID3D12DescriptorHeap* const heaps[]{ctx.viewHeap, samplerHeap};
-    list->SetDescriptorHeaps(static_cast<UINT>(std::size(heaps)), heaps);
-    // Per D3D12 dynamic-resource rules, changing descriptor heaps requires re-binding
-    // any root signature that uses CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED or
-    // SAMPLER_HEAP_DIRECTLY_INDEXED after SetDescriptorHeaps.
-    list->SetGraphicsRootSignature(ctx.translatedRoot);
-    list->SetPipelineState(ctx.desktopPso);
+    const bool needHeaps = !cache || !cache->heapsValid ||
+        cache->boundHeaps[0] != heaps[0] || cache->boundHeaps[1] != heaps[1];
+    if (needHeaps) {
+        list->SetDescriptorHeaps(static_cast<UINT>(std::size(heaps)), heaps);
+        if (cache) {
+            cache->boundHeaps[0] = heaps[0];
+            cache->boundHeaps[1] = heaps[1];
+            cache->heapsValid = true;
+            // Per D3D12 dynamic-resource rules, changing descriptor heaps requires re-binding
+            // any root signature that uses CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED or
+            // SAMPLER_HEAP_DIRECTLY_INDEXED after SetDescriptorHeaps.
+            cache->rootSigValid = false;
+            cache->boundRootSig = nullptr;
+            cache->InvalidateRootArguments();
+        }
+    }
+
+    const bool needRootSig = !cache || !cache->rootSigValid ||
+        cache->boundRootSig != ctx.translatedRoot;
+    if (needRootSig) {
+        list->SetGraphicsRootSignature(ctx.translatedRoot);
+        if (cache) {
+            cache->boundRootSig = ctx.translatedRoot;
+            cache->rootSigValid = true;
+            cache->InvalidateRootArguments();
+        }
+    }
+
+    const bool needPso = !cache || !cache->psoValid || cache->boundPso != ctx.desktopPso;
+    if (needPso) {
+        list->SetPipelineState(ctx.desktopPso);
+        if (cache) {
+            cache->boundPso = ctx.desktopPso;
+            cache->psoValid = true;
+        }
+    }
+
     for (size_t i = 0; i < bindings.stageCount; ++i) {
         const auto& stage = bindings.stages[i];
-        list->SetGraphicsRoot32BitConstants(stage.param, stage.count, stage.data.data(), 0);
+        bool needConsts = true;
+        if (cache && i < cache->stageConsts.size()) {
+            const auto& cachedStage = cache->stageConsts[i];
+            if (cachedStage.valid &&
+                cachedStage.param == stage.param &&
+                cachedStage.count == stage.count &&
+                (stage.count == 0u ||
+                 std::memcmp(cachedStage.data.data(), stage.data.data(),
+                             static_cast<size_t>(stage.count) * sizeof(uint32_t)) == 0)) {
+                needConsts = false;
+            }
+        }
+        if (needConsts) {
+            list->SetGraphicsRoot32BitConstants(stage.param, stage.count, stage.data.data(), 0);
+            if (cache && i < cache->stageConsts.size()) {
+                auto& cachedStage = cache->stageConsts[i];
+                cachedStage.param = stage.param;
+                cachedStage.count = stage.count;
+                if (stage.count > 0u) {
+                    std::memcpy(cachedStage.data.data(), stage.data.data(),
+                                static_cast<size_t>(stage.count) * sizeof(uint32_t));
+                }
+                cachedStage.valid = true;
+            }
+        }
     }
+    if (cache) {
+        for (size_t i = bindings.stageCount; i < cache->stageConsts.size(); ++i) {
+            cache->stageConsts[i].valid = false;
+        }
+    }
+
+    const auto needRootParam = [&](UINT param, uint8_t kind, uint64_t value) noexcept -> bool {
+        if (!cache || param >= 64u) {
+            return true;
+        }
+        const UINT64 bit = UINT64{1} << param;
+        if ((cache->rootParamValidMask & bit) != 0ull &&
+            cache->rootParamKinds[param] == kind &&
+            cache->rootParamValues[param] == value) {
+            return false;
+        }
+        cache->rootParamValidMask |= bit;
+        cache->rootParamKinds[param] = kind;
+        cache->rootParamValues[param] = value;
+        return true;
+    };
+
     const auto& descriptors = ctx.plan->rootDescriptors;
     for (size_t i = 0; i < descriptors.size(); ++i) {
         const auto& rd = descriptors[i];
@@ -727,33 +919,47 @@ void Bind(const TranslatedDrawContext& ctx, const DrawBindings& bindings) noexce
             continue;
         }
         if (rd.boundedTable) {
-            list->SetGraphicsRootDescriptorTable(rd.desktopParamIndex, bindings.rootTables[i]);
+            if (needRootParam(rd.desktopParamIndex, kRootKindTable, bindings.rootTables[i].ptr)) {
+                list->SetGraphicsRootDescriptorTable(rd.desktopParamIndex, bindings.rootTables[i]);
+            }
             continue;
         }
         const auto va = bindings.rootVas[i];
         switch (rd.paramType) {
         case D3D12_ROOT_PARAMETER_TYPE_CBV:
-            list->SetGraphicsRootConstantBufferView(rd.desktopParamIndex, va);
+            if (needRootParam(rd.desktopParamIndex, kRootKindCbv, va)) {
+                list->SetGraphicsRootConstantBufferView(rd.desktopParamIndex, va);
+            }
             break;
         case D3D12_ROOT_PARAMETER_TYPE_SRV:
-            list->SetGraphicsRootShaderResourceView(rd.desktopParamIndex, va);
+            if (needRootParam(rd.desktopParamIndex, kRootKindSrv, va)) {
+                list->SetGraphicsRootShaderResourceView(rd.desktopParamIndex, va);
+            }
             break;
         case D3D12_ROOT_PARAMETER_TYPE_UAV:
-            list->SetGraphicsRootUnorderedAccessView(rd.desktopParamIndex, va);
+            if (needRootParam(rd.desktopParamIndex, kRootKindUav, va)) {
+                list->SetGraphicsRootUnorderedAccessView(rd.desktopParamIndex, va);
+            }
             break;
         default:
             break;
         }
     }
     for (const UINT param : bindings.strideParams) {
-        if (param != UINT_MAX) {
+        if (param != UINT_MAX && needRootParam(param, kRootKindSrv, bindings.strideVa)) {
             list->SetGraphicsRootShaderResourceView(param, bindings.strideVa);
         }
     }
-    if (bindings.memoryParam != UINT_MAX) {
+    if (bindings.viewAddressParam != UINT_MAX &&
+        needRootParam(bindings.viewAddressParam, kRootKindSrv, bindings.viewAddressVa)) {
+        list->SetGraphicsRootShaderResourceView(bindings.viewAddressParam, bindings.viewAddressVa);
+    }
+    if (bindings.memoryParam != UINT_MAX &&
+        needRootParam(bindings.memoryParam, kRootKindSrv, bindings.pageDirectoryVa)) {
         list->SetGraphicsRootShaderResourceView(bindings.memoryParam, bindings.pageDirectoryVa);
     }
-    if (bindings.faultsParam != UINT_MAX) {
+    if (bindings.faultsParam != UINT_MAX &&
+        needRootParam(bindings.faultsParam, kRootKindUav, bindings.faultBufferVa)) {
         list->SetGraphicsRootUnorderedAccessView(bindings.faultsParam, bindings.faultBufferVa);
     }
 }
@@ -779,12 +985,55 @@ bool ValidIa(const TranslatedDrawContext& ctx) noexcept
 
 void BindIa(const TranslatedDrawContext& ctx) noexcept
 {
+    auto* cache = ctx.stateCache;
     const D3D_PRIMITIVE_TOPOLOGY effectiveTopology =
         ResolveDesktopTopologyForRectList(ctx.topology, ctx.rectListExpandedByGs);
-    ctx.cmdList->IASetPrimitiveTopology(effectiveTopology);
+    if (!cache || !cache->topologyValid || cache->boundTopology != effectiveTopology) {
+        ctx.cmdList->IASetPrimitiveTopology(effectiveTopology);
+        if (cache) {
+            cache->boundTopology = effectiveTopology;
+            cache->topologyValid = true;
+        }
+    }
     if (!ctx.vertexBuffers.empty()) {
-        ctx.cmdList->IASetVertexBuffers(ctx.firstVertexBufferSlot,
-            static_cast<UINT>(ctx.vertexBuffers.size()), ctx.vertexBuffers.data());
+        const UINT count = static_cast<UINT>(ctx.vertexBuffers.size());
+        bool needVb = true;
+        if (cache && cache->vbValid &&
+            cache->vbFirstSlot == ctx.firstVertexBufferSlot &&
+            cache->vbCount == count &&
+            count <= cache->boundVbs.size() &&
+            std::memcmp(cache->boundVbs.data(), ctx.vertexBuffers.data(),
+                        static_cast<size_t>(count) * sizeof(D3D12_VERTEX_BUFFER_VIEW)) == 0) {
+            needVb = false;
+        }
+        if (needVb) {
+            ctx.cmdList->IASetVertexBuffers(ctx.firstVertexBufferSlot, count, ctx.vertexBuffers.data());
+            if (cache && count <= cache->boundVbs.size()) {
+                cache->vbFirstSlot = ctx.firstVertexBufferSlot;
+                cache->vbCount = count;
+                std::memcpy(cache->boundVbs.data(), ctx.vertexBuffers.data(),
+                            static_cast<size_t>(count) * sizeof(D3D12_VERTEX_BUFFER_VIEW));
+                cache->vbValid = true;
+            } else if (cache) {
+                cache->vbValid = false;
+            }
+        }
+    }
+}
+
+void BindIndexBuffer(const TranslatedDrawContext& ctx, const D3D12_INDEX_BUFFER_VIEW& ib) noexcept
+{
+    auto* cache = ctx.stateCache;
+    if (cache && cache->ibValid &&
+        cache->boundIb.BufferLocation == ib.BufferLocation &&
+        cache->boundIb.SizeInBytes == ib.SizeInBytes &&
+        cache->boundIb.Format == ib.Format) {
+        return;
+    }
+    ctx.cmdList->IASetIndexBuffer(&ib);
+    if (cache) {
+        cache->boundIb = ib;
+        cache->ibValid = true;
     }
 }
 
@@ -808,7 +1057,7 @@ bool TryRecordTranslatedDrawIndexed(
     }
     Bind(ctx, bindings);
     BindIa(ctx);
-    ctx.cmdList->IASetIndexBuffer(&ib);
+    BindIndexBuffer(ctx, ib);
     ctx.cmdList->DrawIndexedInstanced(indexCount, instanceCount, startIndex, baseVertex, startInstance);
     counters.execDrawIndexed.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -881,11 +1130,15 @@ bool TryRecordTranslatedExecuteIndirect(
     if (!Prepare(ctx, isMesh, bindings, counters, outSkipReason)) {
         return false;
     }
+    if (ctx.stateCache) {
+        // Indirect argument clamping may have dispatched a compute PSO on ctx.cmdList.
+        ctx.stateCache->InvalidatePso();
+    }
     Bind(ctx, bindings);
     if (!isMesh) {
         BindIa(ctx);
         if (isIndexed) {
-            ctx.cmdList->IASetIndexBuffer(&ctx.indexBuffer);
+            BindIndexBuffer(ctx, ctx.indexBuffer);
         }
     }
     ctx.cmdList->ExecuteIndirect(
@@ -1257,8 +1510,8 @@ void WritePackActivePointerOnce(
 // Record the complete *native* state, including variants, before a driver
 // creation can block or crash. Store one content-addressed record per
 // state; an interrupted run never publishes a partial file.
-void RecordGraphicsWarmState(
-    const cache::TranslatedPipelineLibrary* library,
+void RecordGraphicsWarmStateToCacheDir(
+    const std::filesystem::path& baseCacheDir,
     const cache::PackCache& pack,
     const LazyGraphicsPsoSpec& spec, const cache::TranslatedGraphicsPlan& plan,
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
@@ -1266,7 +1519,7 @@ void RecordGraphicsWarmState(
     bool rect, uint64_t gsIdentity) noexcept
 try
 {
-    if (!library || library->Path().empty()) return;
+    if (baseCacheDir.empty() || !spec.primaryEntry) return;
     warm::Record record{};
     record.primary = spec.primaryEntry->sourceSha256;
     if (spec.psEntry) record.pixel = spec.psEntry->sourceSha256;
@@ -1291,8 +1544,8 @@ try
     // PSO without a replay record. Do not keep opening existing files.
     static std::mutex mutex;
     static std::unordered_set<std::wstring> recorded;
-    const auto legacyDirectory = library->Path().parent_path() / L"warm_graphics_v1";
-    const auto directory = GraphicsWarmDirectoryForPack(library->Path().parent_path(), pack);
+    const auto legacyDirectory = baseCacheDir / L"warm_graphics_v1";
+    const auto directory = GraphicsWarmDirectoryForPack(baseCacheDir, pack);
     const auto target = directory / (key + ".gpr");
     {
         const std::lock_guard lock(mutex);
@@ -1331,6 +1584,19 @@ try
 }
 catch (...) {
     // History is optional evidence, not an alternate rendering path.
+}
+
+void RecordGraphicsWarmState(
+    const cache::TranslatedPipelineLibrary* library,
+    const cache::PackCache& pack,
+    const LazyGraphicsPsoSpec& spec, const cache::TranslatedGraphicsPlan& plan,
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
+    const GraphicsDepthStencilState& depthStencil,
+    bool rect, uint64_t gsIdentity) noexcept
+{
+    if (!library || library->Path().empty()) return;
+    RecordGraphicsWarmStateToCacheDir(
+        library->Path().parent_path(), pack, spec, plan, desc, depthStencil, rect, gsIdentity);
 }
 
 std::wstring BuildGraphicsPsoCacheKey(
@@ -2688,7 +2954,8 @@ HRESULT ReadGraphicsReplay(const std::filesystem::path& path, const cache::PackC
 
 HRESULT BindGraphicsReplay(ID3D12Device* device, GraphicsReplay& target, const cache::PackCache& pack,
     std::shared_ptr<const cache::PackCache::PreparedGraphicsTemplate> tmpl,
-    const cache::TranslatedPipelineLibrary* library)
+    const cache::TranslatedPipelineLibrary* library,
+    bool allowCrossPackRebind = false)
 {
     auto& record = target.record;
     const auto& spec = target.spec;
@@ -2708,7 +2975,7 @@ HRESULT BindGraphicsReplay(ID3D12Device* device, GraphicsReplay& target, const c
         tmpl->primaryDxil.empty() || (spec.psEntry && tmpl->psDxil.empty())) {
         return E_FAIL;
     }
-    if (tmpl->basePlanTemplate->hostPipelineIdentity != record.hostIdentity) {
+    if (!allowCrossPackRebind && tmpl->basePlanTemplate->hostPipelineIdentity != record.hostIdentity) {
         return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
     }
     target.prepared = {};
@@ -2726,19 +2993,21 @@ HRESULT BindGraphicsReplay(ID3D12Device* device, GraphicsReplay& target, const c
         D3D12_SHADER_BYTECODE{target.prepared.tmpl->psDxil.data(), target.prepared.tmpl->psDxil.size()} :
         D3D12_SHADER_BYTECODE{};
     desc.GS = {};
+    uint64_t effectiveGsIdentity = record.gsIdentity;
     if (record.rect) {
         if (!AttachRectListGs(pack, spec, *target.prepared.tmpl, desc, target.prepared.rectListGs)) {
             return DXGI_ERROR_UNSUPPORTED;
         }
-        if (target.prepared.rectListGs->signatureHash != record.gsIdentity) {
+        if (!allowCrossPackRebind && target.prepared.rectListGs->signatureHash != record.gsIdentity) {
             return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
         }
+        effectiveGsIdentity = target.prepared.rectListGs->signatureHash;
         target.prepared.isRectListVariant = true;
-        target.prepared.rectListGsSignatureHash = record.gsIdentity;
+        target.prepared.rectListGsSignatureHash = effectiveGsIdentity;
     }
     target.prepared.cacheKey = BuildGraphicsPsoCacheKey(*target.prepared.tmpl->basePlanTemplate,
         desc, depthStencil, record.rect,
-        record.gsIdentity, target.prepared.rootSignature.Get(), library);
+        effectiveGsIdentity, target.prepared.rootSignature.Get(), library);
     target.prepared.descFingerprint = ComputeGraphicsDescFingerprint(
         target.prepared.isMesh, target.prepared.hasPs, desc, depthStencil);
     return S_OK;
@@ -2992,13 +3261,29 @@ try
         return E_INVALIDARG;
     input.close();
 
-    wchar_t cachePath[32768]{};
-    const DWORD cacheLen = GetEnvironmentVariableW(
-        L"PC_COMPAT_D3D12_PSO_CACHE_DIR", cachePath, static_cast<DWORD>(std::size(cachePath)));
-    if (cacheLen >= std::size(cachePath)) return E_INVALIDARG;
-    const std::filesystem::path baseCacheDir = cacheLen
-        ? std::filesystem::path(cachePath)
+    auto readEnvPath = [](const wchar_t* name, std::filesystem::path& out) -> bool {
+        out.clear();
+        const DWORD req = GetEnvironmentVariableW(name, nullptr, 0u);
+        if (req <= 1u || req > 32768u) return false;
+        std::wstring buf(req, L'\0');
+        const DWORD got = GetEnvironmentVariableW(name, buf.data(), req);
+        if (got == 0u || got >= req) return false;
+        buf.resize(got);
+        out = std::filesystem::path(std::move(buf));
+        return true;
+    };
+    std::filesystem::path envCachePath;
+    const bool hasEnvCachePath = readEnvPath(L"PC_COMPAT_D3D12_PSO_CACHE_DIR", envCachePath);
+    const std::filesystem::path baseCacheDir = hasEnvCachePath
+        ? envCachePath
         : std::filesystem::path(cache::detail::ResolveDefaultPackPath()).parent_path();
+    std::filesystem::path sourceGprDir;
+    const bool hasSourceGprDir = readEnvPath(L"PC_COMPAT_D3D12_HOST_PREWARM_GPR_SOURCE_DIR", sourceGprDir);
+    wchar_t rekeyEnv[8]{};
+    const DWORD rekeyLen = GetEnvironmentVariableW(
+        L"PC_COMPAT_D3D12_HOST_PREWARM_REKEY", rekeyEnv, static_cast<DWORD>(std::size(rekeyEnv)));
+    const bool allowCrossPackRebind = hasSourceGprDir || (rekeyLen == 1u && rekeyEnv[0] == L'1');
+
     if (!library) {
         wchar_t usePsolib[8]{};
         const DWORD useLen = GetEnvironmentVariableW(
@@ -3017,10 +3302,19 @@ try
     for (const auto& id : identities) {
         auto target = std::make_shared<GraphicsReplay>();
         std::error_code ec;
-        const auto packPath = packDirectory / (id.hex + ".gpr");
-        const auto path = std::filesystem::exists(packPath, ec)
-            ? packPath
-            : (legacyDirectory / (id.hex + ".gpr"));
+        std::filesystem::path path;
+        if (hasSourceGprDir) {
+            const auto srcPath = sourceGprDir / (id.hex + ".gpr");
+            if (std::filesystem::exists(srcPath, ec)) {
+                path = srcPath;
+            }
+        }
+        if (path.empty()) {
+            const auto packPath = packDirectory / (id.hex + ".gpr");
+            path = std::filesystem::exists(packPath, ec)
+                ? packPath
+                : (legacyDirectory / (id.hex + ".gpr"));
+        }
         const HRESULT hr = ReadGraphicsReplay(path, pack, *target);
         if (FAILED(hr)) return hr;
         targets.push_back(std::move(target));
@@ -3055,17 +3349,27 @@ try
             target,
             deviceKeep,
             library,
-            [target, templateStore, deviceKeep, &pack, library](
+            [target, templateStore, deviceKeep, &pack, library, allowCrossPackRebind](
                 cache::TranslatedPipelineLibrary* activeLib) -> HRESULT {
                 auto tmpl = templateStore->GetOrPrepareTemplate(deviceKeep.Get(), pack, target->spec);
                 return BindGraphicsReplay(
                     deviceKeep.Get(), *target, pack, std::move(tmpl),
-                    activeLib ? activeLib : library.get());
+                    activeLib ? activeLib : library.get(), allowCrossPackRebind);
             },
             [target, elapsedMs, &doneMutex, &doneCv, &remaining,
-             &firstFailure, &result, &streamOk](
+             &firstFailure, &result, &streamOk, &pack, baseCacheDir, allowCrossPackRebind](
                 HRESULT hr, ComPtr<ID3D12PipelineState> pso,
                 bool loadedFromCache, bool) {
+                if (SUCCEEDED(hr) && pso && allowCrossPackRebind &&
+                    !baseCacheDir.empty() && target->prepared.tmpl &&
+                    target->prepared.tmpl->basePlanTemplate) {
+                    RecordGraphicsWarmStateToCacheDir(
+                        baseCacheDir, pack, target->spec,
+                        *target->prepared.tmpl->basePlanTemplate,
+                        target->prepared.desc, target->prepared.depthStencil,
+                        target->prepared.isRectListVariant,
+                        target->prepared.rectListGsSignatureHash);
+                }
                 const std::lock_guard lock(doneMutex);
                 const double ms = elapsedMs->load(std::memory_order_relaxed);
                 if (SUCCEEDED(hr) && pso) {
@@ -3102,6 +3406,10 @@ try
     }
     const HRESULT stopHr = compiler->Shutdown();
     if (FAILED(stopHr) && SUCCEEDED(firstFailure)) firstFailure = stopHr;
+    if (library) {
+        const HRESULT saveHr = library->SaveIfDirty(true);
+        if (FAILED(saveHr) && SUCCEEDED(firstFailure)) firstFailure = saveHr;
+    }
     templateStore->Clear();
     targets.clear();
     compiler.reset();

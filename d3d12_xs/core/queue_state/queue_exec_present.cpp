@@ -15,6 +15,7 @@
 #include "../uma/uma_budget_trim.h"
 #include "../uma/uma_buffer_refresh.h"
 #include "../uma/uma_sync_shared.h"
+#include "../gpu_pass_profiler.h"
 
 namespace pc_compat::d3d12_internal {
 
@@ -1787,6 +1788,36 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                 }
             }
+            if (SUCCEEDED(result) && count > 1u && decayAfter.size() == count) {
+                // Pairwise implicit-decay check for read-only translated graphics lists:
+                // lists without unrestored DEFAULT writes (decayAfter == 0) that implicitly
+                // promoted SRV textures may coalesce with the next list ONLY when the next
+                // list neither writes a different RTV/DSV set nor crosses texture read-stage
+                // domains (PS vs non-PS) on non-simultaneous-access textures.
+                for (UINT i = 0u; i + 1u < count; ++i) {
+                    if (decayAfter[i] != 0u) {
+                        continue;
+                    }
+                    const auto* cur = static_cast<const ScarlettCommandList*>(lists[i]);
+                    if (cur->implicitTexReadStageMask == 0u) {
+                        continue;
+                    }
+                    const auto* next = static_cast<const ScarlettCommandList*>(lists[i + 1u]);
+                    const bool nextHasWrite = (decayAfter[i + 1u] != 0u);
+                    const bool sameOrNoTargets =
+                        (next->restoredAttachmentTargetHash == 0ull) ||
+                        (cur->restoredAttachmentTargetHash != 0ull &&
+                         cur->restoredAttachmentTargetHash != UINT64_MAX &&
+                         cur->restoredAttachmentTargetHash == next->restoredAttachmentTargetHash);
+                    const bool compatibleTexStages =
+                        (next->implicitTexReadStageMask == 0u) ||
+                        (cur->implicitTexReadStageMask == next->implicitTexReadStageMask &&
+                         cur->implicitTexReadStageMask != 3u);
+                    if (nextHasWrite || !sameOrNoTargets || !compatibleTexStages) {
+                        decayAfter[i] = 1u;
+                    }
+                }
+            }
             if (SUCCEEDED(result)) {
                 const double msPerTick = phaseProfileEnabled
                     ? (1000.0 / static_cast<double>(QueryPerfFreqCached()))
@@ -1823,24 +1854,26 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     const bool is3dSessionActive =
                         is3dNow || (last3dMs != 0ull && nowMs >= last3dMs && (nowMs - last3dMs) <= 2000ull);
 
+                    const bool isTestProc = pc_compat::runtime_context::IsTestProcess();
+                    const UINT64 slowBackoff = s_slowScanExtraBackoffMs.load(std::memory_order_relaxed);
                     UINT fallbackSlots = 0u;
                     if (s_lastFallbackPresent.load(std::memory_order_relaxed) != curPresent) {
                         const uint32_t streak = s_emptyScanStreak.load(std::memory_order_relaxed);
-                        const UINT64 slowBackoff = s_slowScanExtraBackoffMs.load(std::memory_order_relaxed);
-                        UINT64 minIntervalMs = 64ull;
+                        UINT64 minIntervalMs = 32ull;
                         UINT candidateSlots = 65536u;
-                        if (!is3dSessionActive) {
-                            minIntervalMs = (streak == 0u) ? 200ull
-                                          : ((streak == 1u) ? 400ull
-                                          : ((streak == 2u) ? 750ull : 1000ull));
-                            candidateSlots = 16384u;
-                        } else {
-                            minIntervalMs = (streak == 0u) ? 64ull
-                                          : ((streak == 1u) ? 128ull
-                                          : ((streak == 2u) ? 256ull : 512ull));
+                        if (isTestProc) {
+                            minIntervalMs = 0ull;
+                            candidateSlots = 65536u;
+                        } else if (!is3dSessionActive) {
+                            minIntervalMs = (streak == 0u) ? 100ull
+                                          : ((streak == 1u) ? 200ull : 400ull);
                             candidateSlots = (streak >= 2u) ? 16384u : 65536u;
+                        } else {
+                            minIntervalMs = (streak == 0u) ? 32ull
+                                          : ((streak == 1u) ? 64ull : 128ull);
+                            candidateSlots = (streak >= 2u) ? 32768u : 65536u;
                         }
-                        if (slowBackoff > 0ull) {
+                        if (!isTestProc && slowBackoff > 0ull) {
                             minIntervalMs += slowBackoff;
                         }
                         UINT64 prevMs = s_lastFallbackScanMs.load(std::memory_order_relaxed);
@@ -1855,46 +1888,48 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                     usedFallbackSlots = fallbackSlots;
                     bool deferredTexDue = false;
+                    // Drain queued deferred textures across BOTH world-load and 3D on a responsive
+                    // 24-32 ms cadence (costs 0 ms when empty; bounded by DrainDeferredTexPendingLocked's
+                    // built-in 2.2 ms budget so textures stream at full fidelity without starving).
                     if (fallbackSlots == 0u && execDescriptors->HasAnyShaderVisibleDeferredTexPending()) {
                         static std::atomic<ULONGLONG> s_lastDeferredTexSyncMs{0ull};
+                        const ULONGLONG defIntervalMs = isTestProc
+                            ? 16ull
+                            : ((is3dSessionActive ? 24ull : 32ull) + (std::min)(slowBackoff, UINT64{32ull}));
                         const ULONGLONG nowDefMs = ::GetTickCount64();
                         ULONGLONG prevDefMs = s_lastDeferredTexSyncMs.load(std::memory_order_relaxed);
-                        if (nowDefMs >= prevDefMs + 16ull &&
+                        if (nowDefMs >= prevDefMs + defIntervalMs &&
                             s_lastDeferredTexSyncMs.compare_exchange_strong(
                                 prevDefMs, nowDefMs,
                                 std::memory_order_acq_rel, std::memory_order_relaxed)) {
                             deferredTexDue = true;
                         }
                     }
-                    const bool needBindlessSync =
-                        (fallbackSlots > 0u) ||
-                        deferredTexDue ||
-                        (execDescriptors->GetCpuMirrorStats().writeWatchActive != 0ull);
+                    const bool wwActive = (execDescriptors->GetCpuMirrorStats().writeWatchActive != 0ull);
+                    const bool needBindlessSync = (fallbackSlots > 0u) || deferredTexDue || wwActive;
                     if (needBindlessSync) {
                         bool allowDeferredUmaTex = is3dSessionActive;
-                        if (fallbackSlots > 0u) {
-                            if (allowDeferredUmaTex) {
-                                uint32_t cooldown = s_deferredCooldownScans.load(std::memory_order_relaxed);
-                                while (cooldown > 0u) {
-                                    if (s_deferredCooldownScans.compare_exchange_weak(
-                                            cooldown, cooldown - 1u,
-                                            std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                                        allowDeferredUmaTex = false;
-                                        break;
-                                    }
+                        if (fallbackSlots > 0u && allowDeferredUmaTex && !isTestProc) {
+                            uint32_t cooldown = s_deferredCooldownScans.load(std::memory_order_relaxed);
+                            while (cooldown > 0u) {
+                                if (s_deferredCooldownScans.compare_exchange_weak(
+                                        cooldown, cooldown - 1u,
+                                        std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                                    allowDeferredUmaTex = false;
+                                    break;
                                 }
                             }
-                            if (allowDeferredUmaTex) {
-                                std::shared_ptr<pc_compat::ScarlettVramBudget> budget = self->vramBudget.lock();
+                        }
+                        if (allowDeferredUmaTex && !isTestProc) {
+                            std::shared_ptr<pc_compat::ScarlettVramBudget> budget = self->vramBudget.lock();
+                            if (!budget) {
+                                budget = LookupVramBudgetForSharedState(self->activePassShared.get());
                                 if (!budget) {
-                                    budget = LookupVramBudgetForSharedState(self->activePassShared.get());
-                                    if (!budget) {
-                                        budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance();
-                                    }
+                                    budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance();
                                 }
-                                if (budget && budget->IsSrvCacheUnderPressure()) {
-                                    allowDeferredUmaTex = false;
-                                }
+                            }
+                            if (budget && budget->IsSrvCacheUnderPressure()) {
+                                allowDeferredUmaTex = false;
                             }
                         }
                         const UINT64 mirrorStart = phaseProfileEnabled ? queryNowTicks() : ::GetTickCount64();
@@ -1927,21 +1962,23 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                         std::memory_order_relaxed, std::memory_order_relaxed);
                                 }
                             }
-                            if (mirrorElapsedMs >= 3.0) {
+                        }
+                        if (!isTestProc) {
+                            if (mirrorElapsedMs >= 5.0) {
                                 UINT64 nextBackoff = (std::min)(
-                                    UINT64{256ull},
-                                    s_slowScanExtraBackoffMs.load(std::memory_order_relaxed) + 64ull);
+                                    UINT64{64ull},
+                                    s_slowScanExtraBackoffMs.load(std::memory_order_relaxed) + 16ull);
                                 s_slowScanExtraBackoffMs.store(nextBackoff, std::memory_order_relaxed);
-                            } else if (mirrorElapsedMs < 1.5) {
+                                if (fallbackSlots > 0u && allowDeferredUmaTex) {
+                                    s_deferredCooldownScans.store(2u, std::memory_order_relaxed);
+                                }
+                            } else if (mirrorElapsedMs < 2.5) {
                                 UINT64 curBackoff = s_slowScanExtraBackoffMs.load(std::memory_order_relaxed);
                                 if (curBackoff > 0ull) {
                                     s_slowScanExtraBackoffMs.store(
-                                        curBackoff >= 32ull ? (curBackoff - 32ull) : 0ull,
+                                        curBackoff >= 16ull ? (curBackoff - 16ull) : 0ull,
                                         std::memory_order_relaxed);
                                 }
-                            }
-                            if (allowDeferredUmaTex && mirrorElapsedMs >= 3.0) {
-                                s_deferredCooldownScans.store(4u, std::memory_order_relaxed);
                             }
                         }
                     }
@@ -2436,6 +2473,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         }
                         list->translatedSubmitValue = retirementValue;
                         list->submittedRecordingGeneration = list->recordingGeneration;
+                        if (list->gpuPassProfileLease) {
+                            pc_compat::gpu_pass_profiler::NoteQueueTimestampFrequency(
+                                list->gpuPassProfileLease.Get(), self->desktop.Get());
+                        }
                         TrackRecordedSideSubmission(list, list->translatedSubmitFence.Get(), retirementValue);
                         if (list->allocator && list->translatedSubmitFence && retirementValue > 0ull) {
                             pc_compat::ScarlettCommandAllocator::TrackSubmissionFence(

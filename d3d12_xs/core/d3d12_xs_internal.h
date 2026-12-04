@@ -484,10 +484,14 @@ struct WritableCompletionRegionCacheEntry {
 inline constexpr size_t kWritableCompletionCacheSize = 256u;
 inline constexpr uint32_t kWritableCompletionCacheMaxHits = 4096u;
 
-inline WritableCompletionRegionCacheEntry* ThreadWritableCompletionCache() noexcept
+inline WritableCompletionRegionCacheEntry* ThreadWritableCompletionCache(
+    bool createIfMissing = true) noexcept
 {
-    thread_local WritableCompletionRegionCacheEntry s_cache[kWritableCompletionCacheSize]{};
-    return s_cache;
+    thread_local std::unique_ptr<WritableCompletionRegionCacheEntry[]> s_cache;
+    if (!s_cache && createIfMissing) [[unlikely]] {
+        s_cache.reset(new (std::nothrow) WritableCompletionRegionCacheEntry[kWritableCompletionCacheSize]{});
+    }
+    return s_cache.get();
 }
 
 inline size_t WritableCompletionCacheIndex(UINT64 addr) noexcept
@@ -497,7 +501,10 @@ inline size_t WritableCompletionCacheIndex(UINT64 addr) noexcept
 
 inline void InvalidateWritableCompletionCache(UINT64 resolvedAddress) noexcept
 {
-    auto* cache = ThreadWritableCompletionCache();
+    auto* cache = ThreadWritableCompletionCache(/*createIfMissing=*/false);
+    if (!cache) {
+        return;
+    }
     WritableCompletionRegionCacheEntry& entry = cache[WritableCompletionCacheIndex(resolvedAddress)];
     entry.regionBase = 0ull;
     entry.regionEnd = 0ull;
@@ -550,14 +557,16 @@ inline bool FastQueryWritableCompletionQword(
     }
 
     auto* cache = ThreadWritableCompletionCache();
-    WritableCompletionRegionCacheEntry& entry = cache[WritableCompletionCacheIndex(resolvedAddress)];
-    if (entry.hitsRemaining > 0u &&
-        resolvedAddress >= entry.regionBase &&
-        entry.regionEnd >= entry.regionBase &&
-        (entry.regionEnd - resolvedAddress) >= sizeof(UINT64)) {
-        --entry.hitsRemaining;
+    WritableCompletionRegionCacheEntry* const entry =
+        cache ? &cache[WritableCompletionCacheIndex(resolvedAddress)] : nullptr;
+    if (entry &&
+        entry->hitsRemaining > 0u &&
+        resolvedAddress >= entry->regionBase &&
+        entry->regionEnd >= entry->regionBase &&
+        (entry->regionEnd - resolvedAddress) >= sizeof(UINT64)) {
+        --entry->hitsRemaining;
         if (outRegionSize) {
-            *outRegionSize = entry.regionSize;
+            *outRegionSize = entry->regionSize;
         }
         return true;
     }
@@ -565,20 +574,20 @@ inline bool FastQueryWritableCompletionQword(
     MEMORY_BASIC_INFORMATION region{};
     if (!VirtualQuery(reinterpret_cast<const void*>(static_cast<UINT_PTR>(resolvedAddress)),
                       &region, sizeof(region))) {
-        if (resolvedAddress >= entry.regionBase && resolvedAddress < entry.regionEnd) {
+        if (entry && resolvedAddress >= entry->regionBase && resolvedAddress < entry->regionEnd) {
             InvalidateWritableCompletionCache(resolvedAddress);
         }
         return false;
     }
     if (region.State != MEM_COMMIT || (region.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
-        if (resolvedAddress >= entry.regionBase && resolvedAddress < entry.regionEnd) {
+        if (entry && resolvedAddress >= entry->regionBase && resolvedAddress < entry->regionEnd) {
             InvalidateWritableCompletionCache(resolvedAddress);
         }
         return false;
     }
     const DWORD baseProtect = region.Protect & 0xFFu;
     if (baseProtect != PAGE_READWRITE && baseProtect != PAGE_EXECUTE_READWRITE) {
-        if (resolvedAddress >= entry.regionBase && resolvedAddress < entry.regionEnd) {
+        if (entry && resolvedAddress >= entry->regionBase && resolvedAddress < entry->regionEnd) {
             InvalidateWritableCompletionCache(resolvedAddress);
         }
         return false;
@@ -590,10 +599,12 @@ inline bool FastQueryWritableCompletionQword(
     if (!ok) {
         return false;
     }
-    entry.regionBase = segBase;
-    entry.regionEnd = segEnd;
-    entry.regionSize = region.RegionSize;
-    entry.hitsRemaining = kWritableCompletionCacheMaxHits;
+    if (entry) {
+        entry->regionBase = segBase;
+        entry->regionEnd = segEnd;
+        entry->regionSize = region.RegionSize;
+        entry->hitsRemaining = kWritableCompletionCacheMaxHits;
+    }
     if (outRegionSize) {
         *outRegionSize = region.RegionSize;
     }
@@ -1181,6 +1192,7 @@ struct ScarlettCommandList {
         if (!desktop) {
             return;
         }
+        desktopGfxCache.InvalidateAll();
         computeRecording.InvalidateDesktopPipeline();
         activeDesktopGraphicsRoot = nullptr;
         desktopGraphicsRootClobbered = true;
@@ -1246,8 +1258,13 @@ struct ScarlettCommandList {
         bool mutatesRootConstants = false) noexcept;
     void FinalizeTranslatedIndirectScratch() noexcept;
 
-    void NotifyIndirectClampBarrierOrWrite(ID3D12Resource* targetResource) noexcept
+    void NotifyIndirectClampBarrierOrWrite(
+        ID3D12Resource* targetResource,
+        bool marksUnrestoredDefaultWrite = true) noexcept
     {
+        if (marksUnrestoredDefaultWrite) {
+            hasUnrestoredDefaultWrite = true;
+        }
         if (!targetResource) {
             ++indirectClampBarrierEpoch;
             if (indirectClampScratch && !indirectClampScratch->IsLiveBatchGpuImmutableInputsOnly()) {
@@ -1260,6 +1277,44 @@ struct ScarlettCommandList {
             indirectClampScratch->CloseLiveBatch();
         }
     }
+    void NoteRestoredAttachmentTargets(uint64_t targetHash) noexcept
+    {
+        if (targetHash == 0ull) {
+            return;
+        }
+        if (restoredAttachmentTargetHash == 0ull) {
+            restoredAttachmentTargetHash = targetHash;
+        } else if (restoredAttachmentTargetHash != targetHash) {
+            restoredAttachmentTargetHash = UINT64_MAX;
+        }
+    }
+    void NoteTranslatedGraphicsDecayEffects(
+        const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan,
+        bool mayWriteUav,
+        bool recordedUploads,
+        bool hadUavShadows) noexcept
+    {
+        if (mayWriteUav || recordedUploads || hadUavShadows || plan.memory.Required()) {
+            hasUnrestoredDefaultWrite = true;
+        }
+        auto stageMayReadTex = [](const pc_compat::translated_shader_cache::TranslatedStagePlan& s) noexcept -> bool {
+            if (pc_compat::translated_shader_cache::UsesDirectResourceHeapTextureRead(s.featureMask)) {
+                return true;
+            }
+            for (const auto& span : s.tableSpans) {
+                if (span.MayAccessTextureSrv()) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (plan.hasPs && stageMayReadTex(plan.ps)) {
+            implicitTexReadStageMask |= 1u;
+        }
+        if (stageMayReadTex(plan.hasMs ? plan.ms : plan.vs)) {
+            implicitTexReadStageMask |= 2u;
+        }
+    }
     // Call after any existing custom handler has declined a verified direct dispatch.
     [[nodiscard]] static bool TryDispatchTranslatedMesh(
         ScarlettCommandList* self, UINT groupsX, UINT groupsY, UINT groupsZ) noexcept;
@@ -1267,6 +1322,19 @@ struct ScarlettCommandList {
     std::unique_ptr<pc_compat::ScarlettIndirectClampPass::ListScratch> indirectClampScratch;
     std::shared_ptr<pc_compat::ScarlettTranslatedPageDirectory> translatedPageDirectory;
     bool slotMemoryUsedInList = false;
+    bool hasUnrestoredDefaultWrite = false;
+    uint8_t implicitTexReadStageMask = 0u; // bit0=PS tex SRV, bit1=VS/MS/CS non-pixel tex SRV
+    uint64_t restoredAttachmentTargetHash = 0ull;
+    ComPtr<IUnknown> gpuPassProfileLease;
+    ComPtr<IUnknown> gbufferCaptureLease;
+    ID3D12Resource* gbufferCaptureRt0 = nullptr;
+    ID3D12Resource* gbufferCaptureRt1 = nullptr;
+    ID3D12Resource* gbufferCaptureDsv = nullptr;
+    DXGI_FORMAT gbufferCaptureRt0Format = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT gbufferCaptureRt1Format = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT gbufferCaptureDsvFormat = DXGI_FORMAT_UNKNOWN;
+    UINT gbufferCaptureDraws = 0u;
+    UINT gbufferCaptureRtCount = 0u;
     ComPtr<pc_compat::ScarlettTranslatedPageDirectory::RecordingReferences> slotMemoryReferences;
     std::unordered_set<uint64_t> slotMemoryRawWritePages; // bounded CPU-visible output candidates
     bool bvhRaytracingActive = false;
@@ -1290,6 +1358,53 @@ struct ScarlettCommandList {
     UINT64 lastStagedIbVa = 0;
     UINT lastStagedIbBytes = 0;
     D3D12_INDEX_BUFFER_VIEW lastNativeIbView{};
+    ID3D12Resource* lastStagedIbResource = nullptr;
+    UINT64 lastStagedIbGen = 0ull;
+    UINT64 lastStagedIbRegistryEpoch = 0ull;
+    DXGI_FORMAT lastStagedIbFormat = DXGI_FORMAT_UNKNOWN;
+    UINT lastStagedIbClampedBytes = 0u;
+    pc_compat::translated_gfx::TranslatedGraphicsStateCache desktopGfxCache{};
+    ComPtr<ID3D12GraphicsCommandList1> cachedDesktopList1;
+    bool desktopList1Queried = false;
+    ComPtr<ID3D12GraphicsCommandList6> cachedDesktopList6;
+    bool desktopList6Queried = false;
+    mutable ComPtr<ID3D12Resource> cachedZeroStrideResource;
+    mutable ID3D12Device* cachedZeroStrideDev = nullptr;
+
+    void ResetCachedDesktopInterfaces() noexcept
+    {
+        cachedDesktopList1.Reset();
+        desktopList1Queried = false;
+        cachedDesktopList6.Reset();
+        desktopList6Queried = false;
+    }
+
+    void ClearStagedIbFastCache() noexcept
+    {
+        lastStagedIbResource = nullptr;
+        lastStagedIbGen = 0ull;
+        lastStagedIbRegistryEpoch = 0ull;
+        lastStagedIbFormat = DXGI_FORMAT_UNKNOWN;
+        lastStagedIbClampedBytes = 0u;
+    }
+
+    ID3D12GraphicsCommandList1* AcquireDesktopList1() noexcept
+    {
+        if (!desktopList1Queried && desktop) {
+            desktopList1Queried = true;
+            (void)desktop.As(&cachedDesktopList1);
+        }
+        return cachedDesktopList1.Get();
+    }
+
+    ID3D12GraphicsCommandList6* AcquireDesktopList6() noexcept
+    {
+        if (!desktopList6Queried && desktop) {
+            desktopList6Queried = true;
+            (void)desktop.As(&cachedDesktopList6);
+        }
+        return cachedDesktopList6.Get();
+    }
     D3D12_VIEWPORT lastViewport{};
     bool hasLastViewport = false;
     bool viewportStateSet = false; // Includes explicit zero-count binds.

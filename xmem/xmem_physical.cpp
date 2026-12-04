@@ -168,6 +168,9 @@ bool MapContiguousRunLocked(
                     firstPage.win32Protect,
                 });
             state.activeMappedPages.fetch_add(runPages, std::memory_order_relaxed);
+            if (firstPage.section) {
+                firstPage.section->BumpPageMapEpoch(firstPage.sectionOffset, slotSize);
+            }
             // Publish lock-free mapped-page bits AFTER MapViewOfFile3 succeeds.
             if (IsCpuReadableProtect(firstPage.win32Protect)) {
                 SetFastPoolMappedBitsLocked(region->baseAddr, targetAddr, slotSize, region->fastPoolSlot);
@@ -249,6 +252,9 @@ bool MapContiguousRunLocked(
                         firstPage.win32Protect,
                     });
                 state.activeMappedPages.fetch_add(runPages, std::memory_order_relaxed);
+                if (firstPage.section) {
+                    firstPage.section->BumpPageMapEpoch(firstPage.sectionOffset, slotSize);
+                }
                 if (bumpMappingGen) {
                     BumpMappingGeneration();
                 }
@@ -310,6 +316,9 @@ bool MapContiguousRunLocked(
             firstPage.win32Protect,
         });
     state.activeMappedPages.fetch_add(runPages, std::memory_order_relaxed);
+    if (firstPage.section) {
+        firstPage.section->BumpPageMapEpoch(firstPage.sectionOffset, slotSize);
+    }
     if (bumpMappingGen) {
         BumpMappingGeneration();
     }
@@ -897,6 +906,9 @@ BOOL WINAPI XMemFreePhysicalPages(
             const ULONG_PTR pfn = PageArray[i];
             PhysicalAllocChunk* chunk = FindPhysicalPageMutLocked(state, pfn, hint, idx);
             chunk->ClearLiveIndex(idx);
+            if (chunk->section) {
+                chunk->section->BumpPageMapEpoch(chunk->SectionOffsetForIndex(idx), chunk->pageSize);
+            }
             --chunk->liveCount;
             freedBytes += chunk->pageSize;
             if (chunk->isGpuOptimal) {
@@ -1433,6 +1445,205 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(
         }
     }
     return TRUE;
+}
+
+} // extern "C"
+
+namespace {
+
+BOOL QueryPageGuardInfoInternal(
+    UINT64 pageVa64k,
+    UINT64* outPhysicalId,
+    UINT64* outAliasPages64k,
+    UINT32 maxAliasPages,
+    UINT32* outWritableAliasCount,
+    UINT64* outSectionMapEpoch,
+    UINT64* outMappingGeneration,
+    UINT32* outFailReason) noexcept {
+    if (outPhysicalId) *outPhysicalId = 0ull;
+    if (outWritableAliasCount) *outWritableAliasCount = 0u;
+    if (outSectionMapEpoch) *outSectionMapEpoch = 0ull;
+    if (outMappingGeneration) *outMappingGeneration = 0ull;
+    if (outFailReason) *outFailReason = 0u;
+    if (outAliasPages64k && maxAliasPages > 0u) {
+        std::memset(outAliasPages64k, 0, static_cast<size_t>(maxAliasPages) * sizeof(UINT64));
+    }
+    const auto fail = [&](UINT32 reason) noexcept -> BOOL {
+        if (outFailReason) *outFailReason = reason;
+        return FALSE;
+    };
+
+    if (pageVa64k < 0x10000ull ||
+        (pageVa64k & (kPage64KiB - 1u)) != 0ull ||
+        pageVa64k > static_cast<UINT64>((std::numeric_limits<uintptr_t>::max)() - kPage64KiB)) {
+        return fail(1u);
+    }
+
+    const uintptr_t va = static_cast<uintptr_t>(pageVa64k);
+    auto& state = State();
+    SrwSharedLock mapping(state.mappingLock);
+    const auto mapIt = FindMappingContainingLocked(state, va);
+    if (mapIt == state.activeMappings.end()) {
+        return fail(2u);
+    }
+    const ActiveMappingRecord& view = mapIt->second;
+    if (!view.section || va < view.viewAddr) {
+        return fail(3u);
+    }
+    const SIZE_T offInView = static_cast<SIZE_T>(va - view.viewAddr);
+    if (view.viewSize < kPage64KiB || offInView > view.viewSize - kPage64KiB) {
+        return fail(3u);
+    }
+    if (state.deferredUnmap.HasOverlappingPending(va, va + kPage64KiB)) {
+        return fail(4u);
+    }
+
+    const SectionBlock* const section = view.section.get();
+    const UINT64 secOff = view.sectionOffset + static_cast<UINT64>(offInView);
+    if (!section->AreSectionPagesCommitted(secOff, kPage64KiB)) {
+        return fail(5u);
+    }
+
+    const UINT64 firstPfn = static_cast<UINT64>(view.pfn) + static_cast<UINT64>(offInView / kPage4KiB);
+    const UINT64 lastPfn = firstPfn + static_cast<UINT64>(kPage64KiB / kPage4KiB) - 1ull;
+    {
+        SrwSharedLock physical(state.physicalLock);
+        for (UINT64 pfn = firstPfn; pfn <= lastPfn;) {
+            const auto chunkIt = std::upper_bound(
+                state.physicalChunks.begin(), state.physicalChunks.end(), pfn,
+                [](UINT64 value, const PhysicalAllocChunk& c) noexcept {
+                    return value < static_cast<UINT64>(c.firstPfn);
+                });
+            if (chunkIt == state.physicalChunks.begin()) {
+                return fail(6u);
+            }
+            const PhysicalAllocChunk& c = *std::prev(chunkIt);
+            if (pfn >= static_cast<UINT64>(c.endPfn) || c.pfnStride == 0u || c.section.get() != section) {
+                return fail(6u);
+            }
+            const ULONG_PTR idx = static_cast<ULONG_PTR>((pfn - static_cast<UINT64>(c.firstPfn)) / c.pfnStride);
+            if (!c.IsLiveIndex(idx)) {
+                return fail(6u);
+            }
+            const UINT64 basePfn =
+                static_cast<UINT64>(c.firstPfn) + static_cast<UINT64>(idx) * static_cast<UINT64>(c.pfnStride);
+            const UINT64 expectedSecOff =
+                c.SectionOffsetForIndex(idx) + (pfn - basePfn) * static_cast<UINT64>(kPage4KiB);
+            const UINT64 actualSecOff =
+                view.sectionOffset + (pfn - static_cast<UINT64>(view.pfn)) * static_cast<UINT64>(kPage4KiB);
+            if (expectedSecOff != actualSecOff) {
+                return fail(6u);
+            }
+            const UINT64 remainInChunk = static_cast<UINT64>(c.pfnStride) - (pfn - basePfn);
+            if (lastPfn - pfn < remainInChunk) {
+                break;
+            }
+            pfn = basePfn + static_cast<UINT64>(c.pfnStride);
+        }
+    }
+
+    constexpr UINT32 kMaxCollectedAliases = 16u;
+    UINT64 otherAliases[kMaxCollectedAliases]{};
+    UINT32 otherCount = 0u;
+    UINT32 aliasCount = 0u;
+    bool sawPrimary = false;
+    bool invalidAlias = false;
+    ForEachSectionViewLocked(
+        state, section, secOff, static_cast<UINT64>(kPage64KiB),
+        [&](UINT64 viewSecStart, const SectionViewRef& vref) noexcept {
+            const UINT64 viewSecEnd = viewSecStart + static_cast<UINT64>(vref.viewSize);
+            const UINT64 ovStart = (std::max)(viewSecStart, secOff);
+            const UINT64 ovEnd = (std::min)(viewSecEnd, secOff + static_cast<UINT64>(kPage64KiB));
+            if (ovStart >= ovEnd) {
+                return;
+            }
+            const uintptr_t aliasVa = vref.viewAddr + static_cast<uintptr_t>(ovStart - viewSecStart);
+            const SIZE_T ovBytes = static_cast<SIZE_T>(ovEnd - ovStart);
+            if (ovStart != secOff || ovBytes != kPage64KiB || (aliasVa & (kPage64KiB - 1u)) != 0u ||
+                state.deferredUnmap.HasOverlappingPending(aliasVa, aliasVa + ovBytes)) {
+                invalidAlias = true;
+                return;
+            }
+            const UINT64 aliasVa64 = static_cast<UINT64>(aliasVa);
+            if (aliasVa == va) {
+                if (!sawPrimary) {
+                    sawPrimary = true;
+                    ++aliasCount;
+                }
+                return;
+            }
+            for (UINT32 i = 0u; i < otherCount; ++i) {
+                if (otherAliases[i] == aliasVa64) {
+                    return;
+                }
+            }
+            if (otherCount < kMaxCollectedAliases) {
+                otherAliases[otherCount++] = aliasVa64;
+            }
+            ++aliasCount;
+        });
+    if (invalidAlias) {
+        return fail(7u);
+    }
+    if (aliasCount == 0u || !sawPrimary) {
+        return fail(9u);
+    }
+    if (otherCount > 1u) {
+        std::sort(otherAliases, otherAliases + otherCount);
+    }
+    if (outAliasPages64k && maxAliasPages > 0u) {
+        outAliasPages64k[0] = pageVa64k;
+        const UINT32 copyOthers = (std::min)(otherCount, maxAliasPages - 1u);
+        for (UINT32 i = 0u; i < copyOthers; ++i) {
+            outAliasPages64k[1u + i] = otherAliases[i];
+        }
+    }
+
+    const UINT64 secEpoch = section->QueryPageMapEpoch(secOff);
+    const UINT64 mapGen = XMemCompatGetMappingGeneration();
+    if (outPhysicalId) *outPhysicalId = firstPfn;
+    if (outWritableAliasCount) *outWritableAliasCount = aliasCount;
+    if (outSectionMapEpoch) *outSectionMapEpoch = secEpoch;
+    if (outMappingGeneration) *outMappingGeneration = mapGen;
+    return TRUE;
+}
+
+} // namespace
+
+extern "C" {
+
+__declspec(dllexport) BOOL WINAPI XMemCompatQueryPageGuardInfoEx(
+    UINT64 pageVa64k,
+    UINT64* outPhysicalId,
+    UINT64* outAliasPages64k,
+    UINT32 maxAliasPages,
+    UINT32* outWritableAliasCount,
+    UINT64* outSectionMapEpoch,
+    UINT64* outMappingGeneration,
+    UINT32* outFailReason) {
+    return QueryPageGuardInfoInternal(
+        pageVa64k, outPhysicalId, outAliasPages64k, maxAliasPages,
+        outWritableAliasCount, outSectionMapEpoch, outMappingGeneration, outFailReason);
+}
+
+__declspec(dllexport) BOOL WINAPI XMemCompatQueryPageGuardInfo(
+    UINT64 pageVa64k,
+    UINT64* outPhysicalId,
+    UINT64* outPeerPageVa64k,
+    UINT32* outWritableAliasCount,
+    UINT64* outSectionMapEpoch,
+    UINT64* outMappingGeneration) {
+    if (outPeerPageVa64k) *outPeerPageVa64k = 0ull;
+    UINT64 aliases[2]{};
+    UINT32 aliasCount = 0u;
+    const BOOL ok = QueryPageGuardInfoInternal(
+        pageVa64k, outPhysicalId, aliases, 2u, &aliasCount,
+        outSectionMapEpoch, outMappingGeneration, nullptr);
+    if (outWritableAliasCount) *outWritableAliasCount = aliasCount;
+    if (ok && outPeerPageVa64k && aliasCount == 2u) {
+        *outPeerPageVa64k = aliases[1];
+    }
+    return ok;
 }
 
 } // extern "C"

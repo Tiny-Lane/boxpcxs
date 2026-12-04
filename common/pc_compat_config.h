@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <iterator>
 #include <string>
 #include <string_view>
 
@@ -223,6 +224,49 @@ inline std::string_view TrimAscii(std::string_view s) noexcept
         s.remove_suffix(1);
     }
     return s;
+}
+
+template <class OnEntry>
+inline void ForEachIniEntry(
+    std::string_view content,
+    bool stripInlineComments,
+    OnEntry&& onEntry) noexcept
+{
+    std::string_view currentSection{};
+    std::size_t pos = 0;
+    while (pos < content.size()) {
+        std::size_t end = content.find('\n', pos);
+        if (end == std::string_view::npos) {
+            end = content.size();
+        }
+        const std::string_view line = TrimAscii(content.substr(pos, end - pos));
+        pos = (end < content.size()) ? (end + 1) : content.size();
+
+        if (line.empty() || line.front() == '#' || line.front() == ';') {
+            continue;
+        }
+        if (line.front() == '[' && line.back() == ']') {
+            currentSection = TrimAscii(line.substr(1, line.size() - 2));
+            continue;
+        }
+        if (line.front() == '[') {
+            continue;
+        }
+        const std::size_t eq = line.find('=');
+        if (eq == std::string_view::npos) {
+            continue;
+        }
+        const std::string_view key = TrimAscii(line.substr(0, eq));
+        std::string_view val = line.substr(eq + 1);
+        if (stripInlineComments) {
+            const std::size_t commentPos = val.find_first_of("#;");
+            if (commentPos != std::string_view::npos) {
+                val = val.substr(0, commentPos);
+            }
+        }
+        val = TrimAscii(val);
+        onEntry(currentSection, key, val);
+    }
 }
 
 } // namespace detail
@@ -683,62 +727,41 @@ inline std::string SerializeConfigIni(const RuntimeConfig& cfg)
 
 inline void ParseConfigIni(std::string_view content, RuntimeConfig& cfg) noexcept
 {
-    std::size_t pos = 0;
-    while (pos < content.size()) {
-        std::size_t end = content.find('\n', pos);
-        if (end == std::string_view::npos) {
-            end = content.size();
-        }
-        std::string_view line = detail::TrimAscii(content.substr(pos, end - pos));
-        pos = (end < content.size()) ? (end + 1) : content.size();
-
-        if (line.empty() || line.front() == '#' || line.front() == ';' || line.front() == '[') {
-            continue;
-        }
-        const std::size_t eq = line.find('=');
-        if (eq == std::string_view::npos) {
-            continue;
-        }
-        const std::string_view key = detail::TrimAscii(line.substr(0, eq));
-        std::string_view val = line.substr(eq + 1);
-        const std::size_t commentPos = val.find_first_of("#;");
-        if (commentPos != std::string_view::npos) {
-            val = val.substr(0, commentPos);
-        }
-        val = detail::TrimAscii(val);
-
-        if (detail::EqualsIgnoreCaseAscii(key, "consoleProfile")) {
-            ConsoleProfile p = cfg.consoleProfile;
-            if (ParseConsoleProfile(val, p)) {
-                cfg.consoleProfile = p;
+    detail::ForEachIniEntry(
+        content, true,
+        [&](std::string_view, std::string_view key, std::string_view val) noexcept {
+            if (detail::EqualsIgnoreCaseAscii(key, "consoleProfile")) {
+                ConsoleProfile p = cfg.consoleProfile;
+                if (ParseConsoleProfile(val, p)) {
+                    cfg.consoleProfile = p;
+                }
+            } else if (detail::EqualsIgnoreCaseAscii(key, "upscalerMode")) {
+                (void)ParseUpscalerMode(val, cfg.upscalerMode);
+            } else if (detail::EqualsIgnoreCaseAscii(key, "upscalerQuality")) {
+                UpscalerQuality q = cfg.upscalerQuality;
+                if (ParseUpscalerQuality(val, q)) {
+                    cfg.upscalerQuality = q;
+                }
+            } else if (detail::EqualsIgnoreCaseAscii(key, "overlayEnabled")) {
+                (void)ParseBoolValue(val, cfg.overlayEnabled);
+            } else if (detail::EqualsIgnoreCaseAscii(key, "overlayShowPerfGraph")) {
+                (void)ParseBoolValue(val, cfg.overlayShowPerfGraph);
+            } else if (detail::EqualsIgnoreCaseAscii(key, "overlayShowCpuGpu")) {
+                (void)ParseBoolValue(val, cfg.overlayShowCpuGpu);
+            } else if (detail::EqualsIgnoreCaseAscii(key, "overlayShowDraws")) {
+                (void)ParseBoolValue(val, cfg.overlayShowDraws);
+            } else if (detail::EqualsIgnoreCaseAscii(key, "overlayShowVram")) {
+                (void)ParseBoolValue(val, cfg.overlayShowVram);
+            } else if (detail::EqualsIgnoreCaseAscii(key, "overlayShowProcessMem")) {
+                (void)ParseBoolValue(val, cfg.overlayShowProcessMem);
+            } else if (detail::EqualsIgnoreCaseAscii(key, "overlayShowUmaStats")) {
+                (void)ParseBoolValue(val, cfg.overlayShowUmaStats);
+            } else if (detail::EqualsIgnoreCaseAscii(key, "overlayShowUpscaler")) {
+                (void)ParseBoolValue(val, cfg.overlayShowUpscaler);
+            } else if (detail::EqualsIgnoreCaseAscii(key, "overlayShowConsoleProfile")) {
+                (void)ParseBoolValue(val, cfg.overlayShowConsoleProfile);
             }
-        } else if (detail::EqualsIgnoreCaseAscii(key, "upscalerMode")) {
-            (void)ParseUpscalerMode(val, cfg.upscalerMode);
-        } else if (detail::EqualsIgnoreCaseAscii(key, "upscalerQuality")) {
-            UpscalerQuality q = cfg.upscalerQuality;
-            if (ParseUpscalerQuality(val, q)) {
-                cfg.upscalerQuality = q;
-            }
-        } else if (detail::EqualsIgnoreCaseAscii(key, "overlayEnabled")) {
-            (void)ParseBoolValue(val, cfg.overlayEnabled);
-        } else if (detail::EqualsIgnoreCaseAscii(key, "overlayShowPerfGraph")) {
-            (void)ParseBoolValue(val, cfg.overlayShowPerfGraph);
-        } else if (detail::EqualsIgnoreCaseAscii(key, "overlayShowCpuGpu")) {
-            (void)ParseBoolValue(val, cfg.overlayShowCpuGpu);
-        } else if (detail::EqualsIgnoreCaseAscii(key, "overlayShowDraws")) {
-            (void)ParseBoolValue(val, cfg.overlayShowDraws);
-        } else if (detail::EqualsIgnoreCaseAscii(key, "overlayShowVram")) {
-            (void)ParseBoolValue(val, cfg.overlayShowVram);
-        } else if (detail::EqualsIgnoreCaseAscii(key, "overlayShowProcessMem")) {
-            (void)ParseBoolValue(val, cfg.overlayShowProcessMem);
-        } else if (detail::EqualsIgnoreCaseAscii(key, "overlayShowUmaStats")) {
-            (void)ParseBoolValue(val, cfg.overlayShowUmaStats);
-        } else if (detail::EqualsIgnoreCaseAscii(key, "overlayShowUpscaler")) {
-            (void)ParseBoolValue(val, cfg.overlayShowUpscaler);
-        } else if (detail::EqualsIgnoreCaseAscii(key, "overlayShowConsoleProfile")) {
-            (void)ParseBoolValue(val, cfg.overlayShowConsoleProfile);
-        }
-    }
+        });
 }
 
 inline bool SaveConfig(const RuntimeConfig& cfg, const std::wstring* customPath = nullptr)
@@ -964,4 +987,67 @@ inline ConsoleHardwareSpecs GetActiveConsoleHardwareSpecs()
 {
     return GetConsoleHardwareSpecs(GetActiveConsoleProfile());
 }
+
+// Shared Win32 environment-variable helpers so modules do not duplicate raw
+// GetEnvironmentVariableW boilerplate for common runtime switches.
+[[nodiscard]] inline bool ReadEnvBoolFlag(const wchar_t* name, bool defaultValue = false) noexcept
+{
+    if (!name || !*name) {
+        return defaultValue;
+    }
+    const DWORD savedError = GetLastError();
+    wchar_t buf[16]{};
+    const DWORD len = GetEnvironmentVariableW(name, buf, static_cast<DWORD>(std::size(buf)));
+    SetLastError(savedError);
+    if (len == 0u || len >= std::size(buf)) {
+        return defaultValue;
+    }
+    if (buf[0] == L'0' && buf[1] == L'\0') {
+        return false;
+    }
+    if (buf[0] == L'1' && buf[1] == L'\0') {
+        return true;
+    }
+    if (_wcsicmp(buf, L"false") == 0 || _wcsicmp(buf, L"off") == 0 || _wcsicmp(buf, L"no") == 0) {
+        return false;
+    }
+    if (_wcsicmp(buf, L"true") == 0 || _wcsicmp(buf, L"on") == 0 || _wcsicmp(buf, L"yes") == 0) {
+        return true;
+    }
+    return defaultValue;
+}
+
+[[nodiscard]] inline bool ReadEnvString(const wchar_t* name, std::wstring& outValue) noexcept
+{
+    outValue.clear();
+    if (!name || !*name) {
+        return false;
+    }
+    const DWORD savedError = GetLastError();
+    wchar_t buf[2048]{};
+    const DWORD len = GetEnvironmentVariableW(name, buf, static_cast<DWORD>(std::size(buf)));
+    SetLastError(savedError);
+    if (len == 0u || len >= std::size(buf)) {
+        return false;
+    }
+    try {
+        outValue.assign(buf, len);
+        return true;
+    } catch (...) {
+        outValue.clear();
+        return false;
+    }
+}
+
+[[nodiscard]] inline bool IsPhaseProfileEnvEnabled() noexcept
+{
+    return ReadEnvBoolFlag(L"PC_COMPAT_D3D12_PHASE_PROFILE", false);
+}
+
+[[nodiscard]] inline bool ResolvePsoCacheDirEnv(std::wstring& outDir) noexcept
+{
+    return ReadEnvString(L"PC_COMPAT_D3D12_PSO_CACHE_DIR", outDir) ||
+           ReadEnvString(L"PC_COMPAT_D3D12_SHADER_CACHE_DIR", outDir);
+}
+
 } // namespace pc_compat

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../common/srw_lock.h"
 #include "../scarlett_resource_format_policy.h"
 #include "../uma_upload/uma_upload_memory.h"
 
@@ -51,33 +52,18 @@ inline bool SafeSehReadAddress(UINT64 address, void* dest, SIZE_T byteCount) noe
         byteCount);
 }
 
-inline UINT32 ReadU32(const std::byte* p, size_t off) noexcept
+template <class T>
+inline T ReadPodUnaligned(const std::byte* p, size_t off) noexcept
 {
-    UINT32 v = 0;
+    T v{};
     std::memcpy(&v, p + off, sizeof(v));
     return v;
 }
 
-inline UINT16 ReadU16(const std::byte* p, size_t off) noexcept
-{
-    UINT16 v = 0;
-    std::memcpy(&v, p + off, sizeof(v));
-    return v;
-}
-
-inline UINT64 ReadU64(const std::byte* p, size_t off) noexcept
-{
-    UINT64 v = 0;
-    std::memcpy(&v, p + off, sizeof(v));
-    return v;
-}
-
-inline float ReadF32(const std::byte* p, size_t off) noexcept
-{
-    float v = 0.0f;
-    std::memcpy(&v, p + off, sizeof(v));
-    return v;
-}
+inline UINT32 ReadU32(const std::byte* p, size_t off) noexcept { return ReadPodUnaligned<UINT32>(p, off); }
+inline UINT16 ReadU16(const std::byte* p, size_t off) noexcept { return ReadPodUnaligned<UINT16>(p, off); }
+inline UINT64 ReadU64(const std::byte* p, size_t off) noexcept { return ReadPodUnaligned<UINT64>(p, off); }
+inline float ReadF32(const std::byte* p, size_t off) noexcept { return ReadPodUnaligned<float>(p, off); }
 
 inline UINT64 AlignUp256(UINT64 bytes) noexcept
 {
@@ -393,11 +379,6 @@ public:
         return twinBloomMask_.load(std::memory_order_acquire) != 0ull;
     }
 
-    UINT64 CreationEpoch() const noexcept
-    {
-        return creationEpoch_.load(std::memory_order_acquire);
-    }
-
     UINT64 WriteEpoch() const noexcept;
 
     bool MayBeTrackedTwin(const ID3D12Resource* res) const noexcept
@@ -496,7 +477,7 @@ private:
         UINT64 totalStagingBytes = 0ull;
         std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> sourceFootprints;
         std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> twinFootprints;
-        SRWLOCK stagingInitLock = SRWLOCK_INIT;
+        pc_compat::SrwLock stagingInitLock{};
         Microsoft::WRL::ComPtr<ID3D12Resource> stagingBufferDirect;
         Microsoft::WRL::ComPtr<ID3D12Resource> stagingBufferCompute;
         std::atomic<bool> stagingReadyDirect{false};
@@ -532,7 +513,7 @@ private:
     };
 
     struct alignas(64) ListSyncShard {
-        mutable SRWLOCK lock = SRWLOCK_INIT;
+        mutable pc_compat::SrwLock lock{};
         std::unordered_map<const ID3D12GraphicsCommandList*, OpenListSyncState> lists;
     };
 
@@ -552,7 +533,7 @@ private:
         RetainExtraFn retainExtraFn,
         void* retainExtraCtx) noexcept;
 
-    mutable SRWLOCK lock_ = SRWLOCK_INIT;
+    mutable pc_compat::SrwLock lock_{};
     std::unordered_map<const ID3D12Resource*, SourceTwins> sourceToTwins_;
     // The native twin owns its entry through private data. The cache owns the
     // twin only until OnSourceDestroyed. The reverse index never owns either.

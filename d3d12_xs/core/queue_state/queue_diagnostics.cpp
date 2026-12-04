@@ -1,4 +1,5 @@
 #include "queue_state_internal.h"
+#include "../dred_dump_common.h"
 
 #include <cstdarg>
 
@@ -61,56 +62,6 @@ const char* RecentOpKindName(UINT8 kind) noexcept
     }
 }
 
-const char* TrapDeviceRemovedReasonName(HRESULT hr) noexcept
-{
-    switch (hr) {
-    case S_OK: return "S_OK";
-    case DXGI_ERROR_DEVICE_HUNG: return "DXGI_ERROR_DEVICE_HUNG";
-    case DXGI_ERROR_DEVICE_REMOVED: return "DXGI_ERROR_DEVICE_REMOVED";
-    case DXGI_ERROR_DEVICE_RESET: return "DXGI_ERROR_DEVICE_RESET";
-    case DXGI_ERROR_DRIVER_INTERNAL_ERROR: return "DXGI_ERROR_DRIVER_INTERNAL_ERROR";
-    case DXGI_ERROR_INVALID_CALL: return "DXGI_ERROR_INVALID_CALL";
-    default: return "HRESULT_OTHER";
-    }
-}
-
-const char* TrapBreadcrumbOpName(D3D12_AUTO_BREADCRUMB_OP op) noexcept
-{
-    switch (static_cast<UINT>(op)) {
-    case 0u: return "SetMarker";
-    case 1u: return "BeginEvent";
-    case 2u: return "EndEvent";
-    case 3u: return "DrawInstanced";
-    case 4u: return "DrawIndexedInstanced";
-    case 5u: return "ExecuteIndirect";
-    case 6u: return "Dispatch";
-    case 7u: return "CopyBufferRegion";
-    case 8u: return "CopyTextureRegion";
-    case 9u: return "CopyResource";
-    case 10u: return "CopyTiles";
-    case 11u: return "ResolveSubresource";
-    case 12u: return "ClearRenderTargetView";
-    case 13u: return "ClearUnorderedAccessView";
-    case 14u: return "ClearDepthStencilView";
-    case 15u: return "ResourceBarrier";
-    case 16u: return "ExecuteBundle";
-    case 17u: return "Present";
-    case 18u: return "ResolveQueryData";
-    case 19u: return "BeginSubmission";
-    case 20u: return "EndSubmission";
-    case 26u: return "WriteBufferImmediate";
-    case 31u: return "BuildRaytracingAS";
-    case 32u: return "EmitRaytracingASPostbuildInfo";
-    case 33u: return "CopyRaytracingAS";
-    case 34u: return "DispatchRays";
-    case 42u: return "DispatchMesh";
-    case 45u: return "Barrier";
-    case 46u: return "BeginCommandList";
-    case 47u: return "DispatchGraph";
-    default: return "Op";
-    }
-}
-
 struct TrapTextBuffer {
     char* data = nullptr;
     size_t cap = 0u;
@@ -131,218 +82,6 @@ struct TrapTextBuffer {
         }
     }
 };
-
-__declspec(noinline) void SafeFormatTrapDebugName(
-    const char* nameA, const wchar_t* nameW, char* out, size_t outCap) noexcept
-{
-    if (!out || outCap == 0u) {
-        return;
-    }
-    out[0] = '\0';
-    __try {
-        if (nameA && nameA[0] != '\0') {
-            size_t i = 0u;
-            for (; i + 1u < outCap && nameA[i] != '\0'; ++i) {
-                const unsigned char ch = static_cast<unsigned char>(nameA[i]);
-                out[i] = (ch >= 0x20u && ch < 0x7Fu) ? static_cast<char>(ch) : '?';
-            }
-            out[i] = '\0';
-            return;
-        }
-        if (nameW && nameW[0] != L'\0') {
-            size_t i = 0u;
-            for (; i + 1u < outCap && nameW[i] != L'\0'; ++i) {
-                const wchar_t ch = nameW[i];
-                out[i] = (ch >= 0x20 && ch < 0x7F) ? static_cast<char>(ch) : '?';
-            }
-            out[i] = '\0';
-            return;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        out[0] = '\0';
-    }
-    std::snprintf(out, outCap, "<unnamed>");
-}
-
-#if defined(__ID3D12DeviceRemovedExtendedData_INTERFACE_DEFINED__)
-template <class BreadcrumbNodeT>
-__declspec(noinline) void SafeAppendTrapDredBreadcrumbs(
-    const BreadcrumbNodeT* head, TrapTextBuffer* out) noexcept
-{
-    if (!out) {
-        return;
-    }
-    if (!head) {
-        out->AppendFmt("DRED_BREADCRUMBS nodes=0\r\n");
-        return;
-    }
-    constexpr uint32_t kMaxSelected = 8u;
-    constexpr uint32_t kMaxScan = 16384u;
-    constexpr UINT32 kWindowHalf = 8u;
-    const BreadcrumbNodeT* selected[kMaxSelected]{};
-    uint32_t selectedCount = 0u;
-    uint32_t scanned = 0u;
-    __try {
-        for (const BreadcrumbNodeT* node = head; node && scanned < kMaxScan; node = node->pNext, ++scanned) {
-            const UINT32 done = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0u;
-            if (done > 0u && done < node->BreadcrumbCount && selectedCount < kMaxSelected) {
-                selected[selectedCount++] = node;
-            }
-        }
-        if (selectedCount == 0u) {
-            for (const BreadcrumbNodeT* node = head; node && selectedCount < 4u; node = node->pNext) {
-                selected[selectedCount++] = node;
-            }
-        }
-        out->AppendFmt("DRED_BREADCRUMBS scanned=%u selected=%u\r\n", scanned, selectedCount);
-        for (uint32_t idx = 0u; idx < selectedCount; ++idx) {
-            const BreadcrumbNodeT* node = selected[idx];
-            char listName[128]{};
-            char queueName[128]{};
-            SafeFormatTrapDebugName(node->pCommandListDebugNameA, node->pCommandListDebugNameW, listName, sizeof(listName));
-            SafeFormatTrapDebugName(node->pCommandQueueDebugNameA, node->pCommandQueueDebugNameW, queueName, sizeof(queueName));
-            const UINT32 cnt = node->BreadcrumbCount;
-            const bool hasLast = (node->pLastBreadcrumbValue != nullptr);
-            const UINT32 lastVal = hasLast ? *node->pLastBreadcrumbValue : 0u;
-            out->AppendFmt("  node[%u] list=\"%s\" (%p) queue=\"%s\" (%p) count=%u lastVal=%u\r\n",
-                           idx, listName, static_cast<const void*>(node->pCommandList),
-                           queueName, static_cast<const void*>(node->pCommandQueue),
-                           static_cast<unsigned>(cnt), static_cast<unsigned>(lastVal));
-            const UINT32 pivot = hasLast ? ((lastVal <= cnt) ? lastVal : cnt) : 0u;
-            const UINT32 winStart = (pivot > kWindowHalf) ? (pivot - kWindowHalf) : 0u;
-            const UINT32 winEnd = (cnt - pivot > kWindowHalf) ? (pivot + kWindowHalf) : cnt;
-            if (node->pCommandHistory && cnt > 0u) {
-                for (UINT32 i = winStart; i < winEnd; ++i) {
-                    const D3D12_AUTO_BREADCRUMB_OP op = node->pCommandHistory[i];
-                    const char* tag = !hasLast ? "OP" : ((i < pivot) ? "DONE" : ((i == pivot) ? "NEXT" : "PEND"));
-                    out->AppendFmt("    op[%u] %s %s(%u)\r\n",
-                                   static_cast<unsigned>(i), tag,
-                                   TrapBreadcrumbOpName(op), static_cast<unsigned>(op));
-                }
-            }
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        out->AppendFmt("DRED_BREADCRUMBS exception_during_walk\r\n");
-    }
-}
-
-template <class AllocNodeT>
-__declspec(noinline) void SafeAppendTrapDredAllocList(
-    const char* label, const AllocNodeT* head, TrapTextBuffer* out) noexcept
-{
-    if (!out) {
-        return;
-    }
-    uint32_t count = 0u;
-    __try {
-        for (const AllocNodeT* n = head; n && count < 16u; n = n->pNext, ++count) {
-            char objName[128]{};
-            SafeFormatTrapDebugName(n->ObjectNameA, n->ObjectNameW, objName, sizeof(objName));
-            out->AppendFmt("  %s[%u] type=%u name=\"%s\"\r\n",
-                           label, count, static_cast<unsigned>(n->AllocationType), objName);
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        out->AppendFmt("  %s exception_during_walk\r\n", label);
-    }
-    if (count == 0u) {
-        out->AppendFmt("  %s count=0\r\n", label);
-    }
-}
-
-__declspec(noinline) void SafeAppendTrapDredSummary(ID3D12Device* dev, TrapTextBuffer* out) noexcept
-{
-    if (!dev || !out) {
-        return;
-    }
-    ID3D12DeviceRemovedExtendedData* dred = nullptr;
-#if defined(__ID3D12DeviceRemovedExtendedData1_INTERFACE_DEFINED__)
-    ID3D12DeviceRemovedExtendedData1* dred1 = nullptr;
-#endif
-#if defined(__ID3D12DeviceRemovedExtendedData2_INTERFACE_DEFINED__)
-    ID3D12DeviceRemovedExtendedData2* dred2 = nullptr;
-#endif
-    __try {
-#if defined(__ID3D12DeviceRemovedExtendedData2_INTERFACE_DEFINED__)
-        if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData2),
-                                          reinterpret_cast<void**>(&dred2))) && dred2) {
-            dred1 = dred2;
-            dred = dred2;
-            out->AppendFmt("DRED_DEVICE_STATE state=%u\r\n",
-                           static_cast<unsigned>(dred2->GetDeviceState()));
-        }
-#endif
-#if defined(__ID3D12DeviceRemovedExtendedData1_INTERFACE_DEFINED__)
-        if (!dred && SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData1),
-                                                   reinterpret_cast<void**>(&dred1))) && dred1) {
-            dred = dred1;
-        }
-#endif
-        if (!dred) {
-            static_cast<void>(dev->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData),
-                                                  reinterpret_cast<void**>(&dred)));
-        }
-        if (!dred) {
-            out->AppendFmt("DRED unavailable\r\n");
-            return;
-        }
-#if defined(__ID3D12DeviceRemovedExtendedData1_INTERFACE_DEFINED__)
-        if (dred1) {
-            D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 ab1{};
-            if (SUCCEEDED(dred1->GetAutoBreadcrumbsOutput1(&ab1))) {
-                SafeAppendTrapDredBreadcrumbs(ab1.pHeadAutoBreadcrumbNode, out);
-            } else {
-                out->AppendFmt("DRED_BREADCRUMBS query_failed\r\n");
-            }
-        } else
-#endif
-        {
-            D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT ab0{};
-            if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&ab0))) {
-                SafeAppendTrapDredBreadcrumbs(ab0.pHeadAutoBreadcrumbNode, out);
-            } else {
-                out->AppendFmt("DRED_BREADCRUMBS query_failed\r\n");
-            }
-        }
-#if defined(__ID3D12DeviceRemovedExtendedData2_INTERFACE_DEFINED__)
-        if (dred2) {
-            D3D12_DRED_PAGE_FAULT_OUTPUT2 pf2{};
-            if (SUCCEEDED(dred2->GetPageFaultAllocationOutput2(&pf2))) {
-                out->AppendFmt("DRED_PAGE_FAULT va=0x%016llX flags=0x%X api=v2\r\n",
-                               static_cast<unsigned long long>(pf2.PageFaultVA),
-                               static_cast<unsigned>(pf2.PageFaultFlags));
-                SafeAppendTrapDredAllocList("existing", pf2.pHeadExistingAllocationNode, out);
-                SafeAppendTrapDredAllocList("recentFreed", pf2.pHeadRecentFreedAllocationNode, out);
-            }
-        } else
-#endif
-#if defined(__ID3D12DeviceRemovedExtendedData1_INTERFACE_DEFINED__)
-        if (dred1) {
-            D3D12_DRED_PAGE_FAULT_OUTPUT1 pf1{};
-            if (SUCCEEDED(dred1->GetPageFaultAllocationOutput1(&pf1))) {
-                out->AppendFmt("DRED_PAGE_FAULT va=0x%016llX api=v1\r\n",
-                               static_cast<unsigned long long>(pf1.PageFaultVA));
-                SafeAppendTrapDredAllocList("existing", pf1.pHeadExistingAllocationNode, out);
-                SafeAppendTrapDredAllocList("recentFreed", pf1.pHeadRecentFreedAllocationNode, out);
-            }
-        } else
-#endif
-        {
-            D3D12_DRED_PAGE_FAULT_OUTPUT pf0{};
-            if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&pf0))) {
-                out->AppendFmt("DRED_PAGE_FAULT va=0x%016llX api=v0\r\n",
-                               static_cast<unsigned long long>(pf0.PageFaultVA));
-                SafeAppendTrapDredAllocList("existing", pf0.pHeadExistingAllocationNode, out);
-                SafeAppendTrapDredAllocList("recentFreed", pf0.pHeadRecentFreedAllocationNode, out);
-            }
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        out->AppendFmt("DRED exception_during_query\r\n");
-    }
-    if (dred) {
-        dred->Release();
-    }
-}
-#endif
 
 void WriteDeviceRemovedTrapFile(const char* data, size_t len) noexcept
 {
@@ -815,7 +554,7 @@ void LogFirstExecuteDeviceRemovedTrap(
         static_cast<void*>(effectiveDev),
         static_cast<DWORD>(submitHr),
         static_cast<DWORD>(removedReason),
-        TrapDeviceRemovedReasonName(removedReason),
+        dred_dump::DeviceRemovedReasonName(removedReason),
         static_cast<unsigned long long>(frameToken),
         count,
         static_cast<unsigned long long>(framesPresented),
@@ -840,7 +579,16 @@ void LogFirstExecuteDeviceRemovedTrap(
 #if defined(__ID3D12DeviceRemovedExtendedData_INTERFACE_DEFINED__)
     {
         TrapTextBuffer dredBuf{buf, sizeof(buf), pos};
-        SafeAppendTrapDredSummary(effectiveDev, &dredBuf);
+        dred_dump::DredDumpOptions trapOpts{};
+        trapOpts.maxSelectedNodes = 8u;
+        trapOpts.maxFallbackNodes = 4u;
+        trapOpts.breadcrumbWindowHalf = 8u;
+        trapOpts.maxAllocNodes = 16u;
+        trapOpts.emitPivotSummary = false;
+        trapOpts.emitBreadcrumbContexts = false;
+        trapOpts.includeAllocObjectPtr = false;
+        trapOpts.reportTruncation = false;
+        dred_dump::SafeDumpDredData(effectiveDev, &dredBuf, trapOpts);
         pos = dredBuf.pos;
     }
 #endif

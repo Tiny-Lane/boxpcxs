@@ -37,6 +37,7 @@
 #include <vector>
 
 extern "C" pc_compat::XMemAuditRing g_xmemPageAuditRing;
+extern "C" UINT64 WINAPI XMemCompatGetMappingGeneration();
 
 namespace pc_compat::xmem {
 
@@ -448,6 +449,8 @@ struct HeapAllocRecord {
 };
 
 struct SectionBlock {
+    static constexpr size_t kMaxMapEpochStripeCount = 4096u;
+
     HANDLE handle = nullptr;
     SIZE_T totalBytes = 0;
     bool demandCommit = false;
@@ -456,12 +459,44 @@ struct SectionBlock {
     std::atomic<uint64_t> committedPageCount{0};
     std::atomic<uint8_t*> persistentView{nullptr};
     std::mutex viewInitMutex;
+    std::atomic<uint64_t> bulkMapEpoch{1ull};
+    size_t mapEpochStripeCount = 1u;
+    size_t mapEpochStripeMask = 0u;
+    std::unique_ptr<std::atomic<uint64_t>[]> stripeMapEpochs;
+    std::atomic<uint64_t> fallbackStripeEpoch{0ull};
 
     SectionBlock(HANDLE h, SIZE_T bytes, bool isDemandCommit = false) noexcept;
     ~SectionBlock() noexcept;
 
     SectionBlock(const SectionBlock&) = delete;
     SectionBlock& operator=(const SectionBlock&) = delete;
+
+    void BumpPageMapEpoch(UINT64 sectionOffset, SIZE_T byteCount) noexcept {
+        if (byteCount == 0u) {
+            return;
+        }
+        const uint64_t firstPage = sectionOffset >> 16u;
+        const uint64_t lastPage = (sectionOffset + static_cast<UINT64>(byteCount) - 1ull) >> 16u;
+        const uint64_t pageCount = (lastPage >= firstPage) ? (lastPage - firstPage + 1ull) : 1ull;
+        auto* stripes = stripeMapEpochs.get();
+        if (!stripes || pageCount >= mapEpochStripeCount) {
+            bulkMapEpoch.fetch_add(1ull, std::memory_order_release);
+            return;
+        }
+        for (uint64_t i = 0ull; i < pageCount; ++i) {
+            stripes[static_cast<size_t>((firstPage + i) & mapEpochStripeMask)]
+                .fetch_add(1ull, std::memory_order_release);
+        }
+    }
+
+    uint64_t QueryPageMapEpoch(UINT64 sectionOffset) const noexcept {
+        const auto* stripes = stripeMapEpochs.get();
+        const uint64_t stripeVal = stripes
+            ? stripes[static_cast<size_t>((sectionOffset >> 16u) & mapEpochStripeMask)]
+                  .load(std::memory_order_acquire)
+            : fallbackStripeEpoch.load(std::memory_order_acquire);
+        return bulkMapEpoch.load(std::memory_order_acquire) + stripeVal;
+    }
 
     bool AreSectionPagesCommitted(UINT64 sectionOffset, SIZE_T byteCount) const noexcept;
     void MarkSectionPagesCommitted(UINT64 sectionOffset, SIZE_T byteCount) noexcept;
@@ -593,18 +628,40 @@ struct ActiveMappingRecord {
     DWORD viewProtect = 0;
 };
 
-// Reverse index entry: one mapped view of a section, keyed by its section offset.
+// Reverse index entry: one mapped view of a section.
 struct SectionViewRef {
     uintptr_t viewAddr = 0;
     SIZE_T viewSize = 0;
 };
 
-// Per-section reverse index (section offset -> views). Several views may alias the
-// same offset (Pool A/B dual mapping), hence the multimap. maxViewSize bounds the
-// backwards search when looking for views overlapping a section byte range.
+struct SectionViewEntry {
+    UINT64 sectionStart = 0;
+    UINT64 sectionEnd = 0;
+    uintptr_t viewAddr = 0;
+    SIZE_T viewSize = 0;
+};
+
+// Per-section incremental reverse index (section offset -> views).
+// Eliminates O(N) scans and O(N) rebuilds on giant multi-GiB sections during
+// world streaming:
+// - Tier 0 (smallBuckets,  256 KiB): views <= 1 MiB  (64 KiB view = 1 bucket)
+// - Tier 1 (mediumBuckets,  16 MiB): views <= 64 MiB (2 MiB view = 1 bucket)
+// - Tier 2 (largeViews, flat vector): views > 64 MiB (e.g. whole-section Pool C)
+// Mutated exclusively under state.mappingLock unique; queried directly under
+// state.mappingLock shared with zero secondary locks and zero rebuilds.
 struct SectionViewIndex {
-    std::multimap<UINT64, SectionViewRef> byOffset;
-    SIZE_T maxViewSize = 0;
+    static constexpr unsigned kSmallBucketShift = 18u; // 256 KiB
+    static constexpr SIZE_T kSmallViewMaxBytes = 1024u * 1024u; // 1 MiB
+    static constexpr size_t kMaxSmallBuckets = 65536u; // up to 16 GiB
+
+    static constexpr unsigned kMediumBucketShift = 24u; // 16 MiB
+    static constexpr SIZE_T kMediumViewMaxBytes = 64u * 1024u * 1024u; // 64 MiB
+    static constexpr size_t kMaxMediumBuckets = 4096u; // up to 64 GiB
+
+    std::vector<std::vector<SectionViewEntry>> smallBuckets;
+    std::vector<std::vector<SectionViewEntry>> mediumBuckets;
+    std::vector<SectionViewEntry> largeViews;
+    size_t totalViews = 0;
 };
 
 struct VirtualRegionRecord {
@@ -943,7 +1000,6 @@ bool IsOutsideVirtualBoundsLockFree(const XMemState& state, uintptr_t addr) noex
 // a non-fast peer). Conservative on seqlock contention.
 bool NeedsSlowUmaQueryLockFree(
     const XMemState& state, uintptr_t addr, SIZE_T bytes, DWORD fastResult, SIZE_T fastPoolSize) noexcept;
-bool AreBothOutsideVirtualBoundsLockFree(const XMemState& state, uintptr_t addrA, uintptr_t addrB) noexcept;
 void UpdateWriteWatchBoundsLocked(XMemState& state) noexcept;
 bool IsOutsideWriteWatchContainmentBoundsLockFree(
     const XMemState& state, uintptr_t startAddr, uintptr_t endAddr) noexcept;
@@ -1039,21 +1095,58 @@ std::map<uintptr_t, ActiveMappingRecord>::const_iterator FindMappingContainingLo
 ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRecord record);
 void EraseActiveMappingLocked(
     XMemState& state, std::map<uintptr_t, ActiveMappingRecord>::iterator it) noexcept;
-// Visits every mapped view overlapping [sectionOffset, sectionOffset + bytes) of section.
+// Visits every mapped view overlapping [sectionOffset, sectionOffset + bytes) of section
+// exactly once in O(buckets touched + hits), with zero rebuilds and zero extra locks.
 template <class Fn>
 void ForEachSectionViewLocked(
     const XMemState& state, const SectionBlock* section, UINT64 sectionOffset, UINT64 bytes, Fn&& fn) {
     const auto idx = state.sectionViews.find(section);
-    if (idx == state.sectionViews.end() || bytes == 0u) {
+    if (idx == state.sectionViews.end() || bytes == 0u || idx->second.totalViews == 0u) {
         return;
     }
-    const UINT64 end = sectionOffset + bytes;
-    const UINT64 lo = sectionOffset > idx->second.maxViewSize ? sectionOffset - idx->second.maxViewSize : 0u;
-    for (auto it = idx->second.byOffset.lower_bound(lo);
-         it != idx->second.byOffset.end() && it->first < end; ++it) {
-        const UINT64 viewEnd = it->first + static_cast<UINT64>(it->second.viewSize);
-        if (viewEnd > sectionOffset) {
-            fn(it->first, it->second);
+    const UINT64 end = (bytes <= (std::numeric_limits<UINT64>::max)() - sectionOffset)
+        ? (sectionOffset + bytes)
+        : (std::numeric_limits<UINT64>::max)();
+    const UINT64 lastByte = (end > sectionOffset) ? (end - 1ull) : sectionOffset;
+    const auto& secIndex = idx->second;
+
+    const auto scanBuckets = [&](const std::vector<std::vector<SectionViewEntry>>& buckets,
+                                 unsigned shift) {
+        if (buckets.empty()) {
+            return;
+        }
+        const UINT64 firstB64 = sectionOffset >> shift;
+        if (firstB64 >= static_cast<UINT64>(buckets.size())) {
+            return;
+        }
+        const size_t firstB = static_cast<size_t>(firstB64);
+        const UINT64 lastB64 = lastByte >> shift;
+        const size_t lastB = (lastB64 < static_cast<UINT64>(buckets.size()))
+            ? static_cast<size_t>(lastB64)
+            : (buckets.size() - 1u);
+        for (size_t b = firstB; b <= lastB; ++b) {
+            const auto& vec = buckets[b];
+            if (vec.empty()) {
+                continue;
+            }
+            const UINT64 bucketStart = static_cast<UINT64>(b) << shift;
+            const bool dedupPrev = (b > firstB);
+            for (const auto& e : vec) {
+                if (dedupPrev && e.sectionStart < bucketStart) {
+                    continue;
+                }
+                if (e.sectionStart < end && e.sectionEnd > sectionOffset) {
+                    fn(e.sectionStart, SectionViewRef{e.viewAddr, e.viewSize});
+                }
+            }
+        }
+    };
+
+    scanBuckets(secIndex.smallBuckets, SectionViewIndex::kSmallBucketShift);
+    scanBuckets(secIndex.mediumBuckets, SectionViewIndex::kMediumBucketShift);
+    for (const auto& e : secIndex.largeViews) {
+        if (e.sectionStart < end && e.sectionEnd > sectionOffset) {
+            fn(e.sectionStart, SectionViewRef{e.viewAddr, e.viewSize});
         }
     }
 }

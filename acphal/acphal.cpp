@@ -8,31 +8,19 @@ namespace pc_compat::acphal_internal {
 
 uint64_t QueryTimestampQpc() noexcept
 {
-    LARGE_INTEGER counter{};
-    QueryPerformanceCounter(&counter);
-    return static_cast<uint64_t>(counter.QuadPart);
+    return static_cast<uint64_t>(pc_compat::audio_rt::QueryQpcTicks());
 }
 
 uint32_t QueryTimestampUsec() noexcept
 {
-    static const uint64_t freq = []() noexcept {
-        LARGE_INTEGER f{};
-        QueryPerformanceFrequency(&f);
-        return (f.QuadPart > 0) ? static_cast<uint64_t>(f.QuadPart) : 1ULL;
-    }();
+    const uint64_t freq = static_cast<uint64_t>(pc_compat::audio_rt::QueryQpcFreq());
     const uint64_t ticks = QueryTimestampQpc();
-    const uint64_t whole = ticks / freq;
-    const uint64_t rem = ticks % freq;
-    return static_cast<uint32_t>(whole * 1000000ULL + (rem * 1000000ULL) / freq);
+    return static_cast<uint32_t>((ticks / freq) * 1000000ULL + ((ticks % freq) * 1000000ULL) / freq);
 }
 
 bool RealDspEnabled() noexcept
 {
-    const DWORD savedLastError = GetLastError();
-    wchar_t value[4]{};
-    const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", value, ARRAYSIZE(value));
-    SetLastError(savedLastError);
-    return !(len == 1u && value[0] == L'0');
+    return !pc_compat::audio_rt::EnvVarEqualsZero(L"PC_COMPAT_AUDIO_REAL_DSP");
 }
 
 bool IsReadableBuffer(const void* source, size_t bytes) noexcept
@@ -60,22 +48,7 @@ HRESULT ShapeResult(audio::AudioStatus status) noexcept
 
 bool SafeCopyBytes(void* destination, const void* source, size_t bytes) noexcept
 {
-    if (bytes == 0u) {
-        return true;
-    }
-    if (!destination || !source) {
-        return false;
-    }
-    __try {
-        std::memcpy(destination, source, bytes);
-        return true;
-    } __except (
-        GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
-        GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ||
-        GetExceptionCode() == STATUS_GUARD_PAGE_VIOLATION
-            ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        return false;
-    }
+    return pc_compat::audio_rt::SafeCopyBytes(destination, source, bytes);
 }
 
 AudioHostController& AudioHostController::Instance() noexcept

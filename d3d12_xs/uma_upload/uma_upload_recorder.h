@@ -14,17 +14,17 @@ namespace uma_upload_detail {
 inline constexpr GUID kImmediateAsyncRingGuid = {
     0x6c1f94b2u, 0x72d8u, 0x4a51u, {0x8du, 0x40u, 0x19u, 0xe3u, 0x5bu, 0xc7u, 0x2au, 0x84u}};
 
-// Non-blocking 64-slot immediate command allocator + staging/destination keep-alive ring.
+// Non-blocking 16-slot immediate command allocator + staging/destination keep-alive ring.
 // Attached via SetPrivateDataInterface to ScarlettUmaUploader::immediateQueue_ so its
 // lifetime is tied cleanly to the queue with zero reference cycles and waits for the
 // final submitted fence value on teardown. Also lazily owns a dedicated hardware
-// D3D12_COMMAND_LIST_TYPE_COPY command queue + 64-slot ring + fence so COMMON async
+// D3D12_COMMAND_LIST_TYPE_COPY command queue + 16-slot ring + fence so COMMON async
 // immediate DMA uploads execute on the hardware GPU Copy Engine off the 3D queue via
 // implicit COMMON -> COPY_DEST -> COMMON promotion/decay.
 class ImmediateAsyncRingObject final : public IUnknown {
 public:
-    static constexpr size_t kSlotCount = 64u;
-    static constexpr UINT64 kMaxInFlightStagingBytes = 128ull * 1024ull * 1024ull;
+    static constexpr size_t kSlotCount = 16u;
+    static constexpr UINT64 kMaxInFlightStagingBytes = 32ull * 1024ull * 1024ull;
 
     struct Slot {
         Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
@@ -90,22 +90,13 @@ private:
         };
         drainFence(fence.Get(), maxSubmittedFenceValue);
         drainFence(copyFence.Get(), maxSubmittedCopyFenceValue);
-        for (auto& slot : slots) {
-            slot.list.Reset();
-            slot.allocator.Reset();
-            slot.staging.Reset();
-            slot.destination.Reset();
-            slot.fenceValue = 0ull;
-            slot.stagingWidthBytes = 0ull;
-        }
-        for (auto& slot : copySlots) {
-            slot.list.Reset();
-            slot.allocator.Reset();
-            slot.staging.Reset();
-            slot.destination.Reset();
-            slot.fenceValue = 0ull;
-            slot.stagingWidthBytes = 0ull;
-        }
+        const auto resetSlots = [](auto& arr) noexcept {
+            for (auto& slot : arr) {
+                slot = {};
+            }
+        };
+        resetSlots(slots);
+        resetSlots(copySlots);
         fence.Reset();
         copyFence.Reset();
         copyQueue.Reset();
@@ -120,6 +111,19 @@ inline HRESULT WaitForFenceCompletion(
     HANDLE waitEvent) noexcept
 {
     return WaitForFenceWithEvent(&fence, targetValue, waitEvent, INFINITE);
+}
+
+inline D3D12_RESOURCE_BARRIER MakeUmaTransitionBarrier(
+    ID3D12Resource* res, UINT subresource,
+    D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) noexcept
+{
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = res;
+    b.Transition.Subresource = subresource;
+    b.Transition.StateBefore = before;
+    b.Transition.StateAfter = after;
+    return b;
 }
 
 inline bool EnsureRingSlotRecorder(
@@ -153,78 +157,33 @@ inline bool SweepCompletedRingSlots(
     bool* outCopyDeviceRemoved = nullptr) noexcept
 {
     bool ok = true;
-    if (outDirectDeviceRemoved) {
-        *outDirectDeviceRemoved = false;
-    }
-    if (outCopyDeviceRemoved) {
-        *outCopyDeviceRemoved = false;
-    }
-    if (ring.fence) {
-        const UINT64 completed = ring.fence->GetCompletedValue();
+    if (outDirectDeviceRemoved) *outDirectDeviceRemoved = false;
+    if (outCopyDeviceRemoved) *outCopyDeviceRemoved = false;
+    const auto sweepOne = [&](ID3D12Fence* f, auto& arr, bool* outRemoved) noexcept {
+        if (!f) return;
+        const UINT64 completed = f->GetCompletedValue();
         if (completed == UINT64_MAX) {
-            if (outDirectDeviceRemoved) {
-                *outDirectDeviceRemoved = true;
-            }
+            if (outRemoved) *outRemoved = true;
             ok = false;
-        } else {
-            for (auto& s : ring.slots) {
-                if (s.fenceValue != 0ull && s.fenceValue <= completed) {
-                    s.staging.Reset();
-                    s.destination.Reset();
-                    s.fenceValue = 0ull;
-                    s.stagingWidthBytes = 0ull;
-                }
+            return;
+        }
+        for (auto& s : arr) {
+            if (s.fenceValue != 0ull && s.fenceValue <= completed) {
+                s.staging.Reset();
+                s.destination.Reset();
+                s.fenceValue = 0ull;
+                s.stagingWidthBytes = 0ull;
             }
         }
-    }
-    if (ring.copyFence) {
-        const UINT64 copyCompleted = ring.copyFence->GetCompletedValue();
-        if (copyCompleted == UINT64_MAX) {
-            if (outCopyDeviceRemoved) {
-                *outCopyDeviceRemoved = true;
-            }
-            ok = false;
-        } else {
-            for (auto& s : ring.copySlots) {
-                if (s.fenceValue != 0ull && s.fenceValue <= copyCompleted) {
-                    s.staging.Reset();
-                    s.destination.Reset();
-                    s.fenceValue = 0ull;
-                    s.stagingWidthBytes = 0ull;
-                }
-            }
-        }
-    }
+    };
+    sweepOne(ring.fence.Get(), ring.slots, outDirectDeviceRemoved);
+    sweepOne(ring.copyFence.Get(), ring.copySlots, outCopyDeviceRemoved);
     return ok;
 }
 
-inline UINT64 ComputeUniqueRetainedStagingBytesForArray(
-    const std::array<ImmediateAsyncRingObject::Slot, ImmediateAsyncRingObject::kSlotCount>& arr) noexcept
-{
-    std::array<ID3D12Resource*, ImmediateAsyncRingObject::kSlotCount> seen{};
-    size_t seenCount = 0u;
-    UINT64 total = 0ull;
-    for (const auto& s : arr) {
-        ID3D12Resource* res = s.staging.Get();
-        if (!res || s.stagingWidthBytes == 0ull) {
-            continue;
-        }
-        bool dup = false;
-        for (size_t i = 0u; i < seenCount; ++i) {
-            if (seen[i] == res) {
-                dup = true;
-                break;
-            }
-        }
-        if (!dup) {
-            seen[seenCount++] = res;
-            total += s.stagingWidthBytes;
-        }
-    }
-    return total;
-}
-
-inline UINT64 ComputeUniqueRetainedStagingBytes(const ImmediateAsyncRingObject& ring) noexcept
+inline UINT64 ComputeUniqueRetainedStagingBytes(
+    const std::array<ImmediateAsyncRingObject::Slot, ImmediateAsyncRingObject::kSlotCount>& first,
+    const std::array<ImmediateAsyncRingObject::Slot, ImmediateAsyncRingObject::kSlotCount>* second = nullptr) noexcept
 {
     std::array<ID3D12Resource*, ImmediateAsyncRingObject::kSlotCount * 2u> seen{};
     size_t seenCount = 0u;
@@ -232,24 +191,19 @@ inline UINT64 ComputeUniqueRetainedStagingBytes(const ImmediateAsyncRingObject& 
     const auto accum = [&](const auto& arr) noexcept {
         for (const auto& s : arr) {
             ID3D12Resource* res = s.staging.Get();
-            if (!res || s.stagingWidthBytes == 0ull) {
-                continue;
-            }
+            if (!res || s.stagingWidthBytes == 0ull) continue;
             bool dup = false;
             for (size_t i = 0u; i < seenCount; ++i) {
-                if (seen[i] == res) {
-                    dup = true;
-                    break;
-                }
+                if (seen[i] == res) { dup = true; break; }
             }
-            if (!dup) {
+            if (!dup && seenCount < seen.size()) {
                 seen[seenCount++] = res;
                 total += s.stagingWidthBytes;
             }
         }
     };
-    accum(ring.copySlots);
-    accum(ring.slots);
+    accum(first);
+    if (second) accum(*second);
     return total;
 }
 
@@ -363,6 +317,27 @@ struct AsyncImmediateUploaderRegistry {
         static AsyncImmediateUploaderRegistry reg;
         return reg;
     }
+
+    template <typename VisitFn>
+    void CompactAndPublishLocked(VisitFn&& visitLive) noexcept
+    {
+        size_t writeIdx = 0u;
+        for (size_t i = 0u; i < uploaders.size(); ++i) {
+            if (auto locked = uploaders[i].lock()) {
+                visitLive(std::move(locked));
+                if (writeIdx != i) uploaders[writeIdx] = std::move(uploaders[i]);
+                ++writeIdx;
+            }
+        }
+        uploaders.resize(writeIdx);
+        const uint32_t count = static_cast<uint32_t>(uploaders.size());
+        const ScarlettUmaUploader* singlePtr = nullptr;
+        if (count == 1u) {
+            if (auto locked = uploaders[0].lock()) singlePtr = locked.get();
+        }
+        fastSingleUploader.store(singlePtr, std::memory_order_release);
+        activeCount.store(count, std::memory_order_release);
+    }
 };
 
 } // namespace uma_upload_detail
@@ -372,79 +347,36 @@ namespace uma_upload {
 inline void RegisterAsyncImmediateUploader(
     const std::shared_ptr<ScarlettUmaUploader>& uploader) noexcept
 {
-    if (!uploader) {
-        return;
-    }
+    if (!uploader) return;
     auto& reg = uma_upload_detail::AsyncImmediateUploaderRegistry::Instance();
     std::lock_guard<std::mutex> lock(reg.mutex);
     bool found = false;
-    size_t writeIdx = 0u;
-    for (size_t i = 0u; i < reg.uploaders.size(); ++i) {
-        if (auto locked = reg.uploaders[i].lock()) {
-            if (locked.get() == uploader.get()) {
-                found = true;
-            }
-            if (writeIdx != i) {
-                reg.uploaders[writeIdx] = std::move(reg.uploaders[i]);
-            }
-            ++writeIdx;
-        }
-    }
-    reg.uploaders.resize(writeIdx);
+    reg.CompactAndPublishLocked([&](std::shared_ptr<ScarlettUmaUploader>&& live) noexcept {
+        if (live.get() == uploader.get()) found = true;
+    });
     if (!found) {
         try {
             reg.uploaders.push_back(uploader);
+            const uint32_t count = static_cast<uint32_t>(reg.uploaders.size());
+            reg.fastSingleUploader.store(count == 1u ? uploader.get() : nullptr, std::memory_order_release);
+            reg.activeCount.store(count, std::memory_order_release);
         } catch (...) {
         }
     }
-    const uint32_t count = static_cast<uint32_t>(reg.uploaders.size());
-    const ScarlettUmaUploader* singlePtr = nullptr;
-    if (count == 1u) {
-        if (auto locked = reg.uploaders[0].lock()) {
-            singlePtr = locked.get();
-        }
-    }
-    reg.fastSingleUploader.store(singlePtr, std::memory_order_release);
-    reg.activeCount.store(count, std::memory_order_release);
 }
 
 inline bool IsAsyncImmediateUploader(const ScarlettUmaUploader* uploader) noexcept
 {
-    if (!uploader) {
-        return false;
-    }
+    if (!uploader) return false;
     auto& reg = uma_upload_detail::AsyncImmediateUploaderRegistry::Instance();
     const uint32_t count = reg.activeCount.load(std::memory_order_acquire);
-    if (count == 0u) {
-        return false;
-    }
-    if (count == 1u) {
-        return reg.fastSingleUploader.load(std::memory_order_acquire) == uploader;
-    }
+    if (count == 0u) return false;
+    if (count == 1u) return reg.fastSingleUploader.load(std::memory_order_acquire) == uploader;
     std::lock_guard<std::mutex> lock(reg.mutex);
     bool matched = false;
-    size_t writeIdx = 0u;
-    for (size_t i = 0u; i < reg.uploaders.size(); ++i) {
-        if (auto locked = reg.uploaders[i].lock()) {
-            if (locked.get() == uploader) {
-                matched = true;
-            }
-            if (writeIdx != i) {
-                reg.uploaders[writeIdx] = std::move(reg.uploaders[i]);
-            }
-            ++writeIdx;
-        }
-    }
-    reg.uploaders.resize(writeIdx);
-    const uint32_t nextCount = static_cast<uint32_t>(reg.uploaders.size());
-    const ScarlettUmaUploader* singlePtr = nullptr;
-    if (nextCount == 1u) {
-        if (auto locked = reg.uploaders[0].lock()) {
-            singlePtr = locked.get();
-        }
-    }
-    reg.fastSingleUploader.store(singlePtr, std::memory_order_release);
-    reg.activeCount.store(nextCount, std::memory_order_release);
+    reg.CompactAndPublishLocked([&](std::shared_ptr<ScarlettUmaUploader>&& live) noexcept {
+        if (live.get() == uploader) matched = true;
+    });
     return matched;
 }
 
@@ -455,54 +387,28 @@ inline UINT64 GetGlobalAsyncCopyQueueSubmittedCount() noexcept
 
 inline void WaitPendingAsyncUploadsOnQueue(ID3D12CommandQueue* consumerQueue) noexcept
 {
-    if (!consumerQueue) {
-        return;
-    }
+    if (!consumerQueue) return;
     auto& reg = uma_upload_detail::AsyncImmediateUploaderRegistry::Instance();
-    if (reg.activeCount.load(std::memory_order_acquire) == 0u) {
-        return;
-    }
+    if (reg.activeCount.load(std::memory_order_acquire) == 0u) return;
     constexpr size_t kInlineCapacity = 4u;
     std::array<std::shared_ptr<ScarlettUmaUploader>, kInlineCapacity> inlineUploaders{};
     size_t inlineCount = 0u;
     std::vector<std::shared_ptr<ScarlettUmaUploader>> extraUploaders;
     {
         std::lock_guard<std::mutex> lock(reg.mutex);
-        size_t writeIdx = 0u;
-        for (size_t i = 0u; i < reg.uploaders.size(); ++i) {
-            if (auto locked = reg.uploaders[i].lock()) {
-                if (inlineCount < kInlineCapacity) {
-                    inlineUploaders[inlineCount++] = std::move(locked);
-                } else {
-                    try {
-                        extraUploaders.push_back(std::move(locked));
-                    } catch (...) {
-                    }
-                }
-                if (writeIdx != i) {
-                    reg.uploaders[writeIdx] = std::move(reg.uploaders[i]);
-                }
-                ++writeIdx;
+        reg.CompactAndPublishLocked([&](std::shared_ptr<ScarlettUmaUploader>&& live) noexcept {
+            if (inlineCount < kInlineCapacity) {
+                inlineUploaders[inlineCount++] = std::move(live);
+            } else {
+                try { extraUploaders.push_back(std::move(live)); } catch (...) {}
             }
-        }
-        reg.uploaders.resize(writeIdx);
-        const uint32_t nextCount = static_cast<uint32_t>(reg.uploaders.size());
-        const ScarlettUmaUploader* singlePtr = nullptr;
-        if (nextCount == 1u) {
-            if (auto locked = reg.uploaders[0].lock()) {
-                singlePtr = locked.get();
-            }
-        }
-        reg.fastSingleUploader.store(singlePtr, std::memory_order_release);
-        reg.activeCount.store(nextCount, std::memory_order_release);
+        });
     }
     for (size_t i = 0u; i < inlineCount; ++i) {
         inlineUploaders[i]->SyncPendingImmediateUploadsOnQueue(consumerQueue);
     }
     for (const auto& uploader : extraUploaders) {
-        if (uploader) {
-            uploader->SyncPendingImmediateUploadsOnQueue(consumerQueue);
-        }
+        if (uploader) uploader->SyncPendingImmediateUploadsOnQueue(consumerQueue);
     }
     TranslatedAsyncUploadHooks asyncHooks{};
     if (SnapshotTranslatedAsyncUploadHooks(asyncHooks) && asyncHooks.waitPendingOnQueue) {
@@ -804,24 +710,16 @@ inline void ScarlettUmaUploader::EmitBufferCopyCommands(
         (list.GetType() == D3D12_COMMAND_LIST_TYPE_COPY) &&
         (currentState == D3D12_RESOURCE_STATE_COMMON);
     if (currentState != D3D12_RESOURCE_STATE_COPY_DEST && !copyQueueImplicitCommon) {
-        D3D12_RESOURCE_BARRIER toCopy{};
-        toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        toCopy.Transition.pResource = &destBuffer;
-        toCopy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        toCopy.Transition.StateBefore = currentState;
-        toCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        const auto toCopy = uma_upload_detail::MakeUmaTransitionBarrier(
+            &destBuffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            currentState, D3D12_RESOURCE_STATE_COPY_DEST);
         list.ResourceBarrier(1u, &toCopy);
     }
-
     list.CopyBufferRegion(&destBuffer, destOffset, &stagingBuffer, 0ull, byteCount);
-
     if (currentState != D3D12_RESOURCE_STATE_COPY_DEST && !copyQueueImplicitCommon) {
-        D3D12_RESOURCE_BARRIER restore{};
-        restore.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        restore.Transition.pResource = &destBuffer;
-        restore.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        restore.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-        restore.Transition.StateAfter = currentState;
+        const auto restore = uma_upload_detail::MakeUmaTransitionBarrier(
+            &destBuffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COPY_DEST, currentState);
         list.ResourceBarrier(1u, &restore);
     }
 }
@@ -838,14 +736,12 @@ inline HRESULT ScarlettUmaUploader::EmitTextureCopyCommands(
     const bool copyQueueImplicitCommon =
         (list.GetType() == D3D12_COMMAND_LIST_TYPE_COPY) &&
         (currentState == D3D12_RESOURCE_STATE_COMMON);
-    if (currentState != D3D12_RESOURCE_STATE_COPY_DEST && !copyQueueImplicitCommon) {
+    const bool needBarrier = (currentState != D3D12_RESOURCE_STATE_COPY_DEST && !copyQueueImplicitCommon);
+    if (needBarrier) {
         if (allSubresources) {
-            D3D12_RESOURCE_BARRIER toCopy{};
-            toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            toCopy.Transition.pResource = &destTexture;
-            toCopy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            toCopy.Transition.StateBefore = currentState;
-            toCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            const auto toCopy = uma_upload_detail::MakeUmaTransitionBarrier(
+                &destTexture, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                currentState, D3D12_RESOURCE_STATE_COPY_DEST);
             list.ResourceBarrier(1u, &toCopy);
         } else {
             try {
@@ -854,13 +750,9 @@ inline HRESULT ScarlettUmaUploader::EmitTextureCopyCommands(
                 return E_OUTOFMEMORY;
             }
             for (UINT i = 0u; i < prepared.subresourceCount; ++i) {
-                auto& b = barriers[i];
-                b = {};
-                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                b.Transition.pResource = &destTexture;
-                b.Transition.Subresource = prepared.firstSubresource + i;
-                b.Transition.StateBefore = currentState;
-                b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                barriers[i] = uma_upload_detail::MakeUmaTransitionBarrier(
+                    &destTexture, prepared.firstSubresource + i,
+                    currentState, D3D12_RESOURCE_STATE_COPY_DEST);
             }
             list.ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
         }
@@ -880,14 +772,11 @@ inline HRESULT ScarlettUmaUploader::EmitTextureCopyCommands(
         list.CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
     }
 
-    if (currentState != D3D12_RESOURCE_STATE_COPY_DEST && !copyQueueImplicitCommon) {
+    if (needBarrier) {
         if (allSubresources) {
-            D3D12_RESOURCE_BARRIER restore{};
-            restore.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            restore.Transition.pResource = &destTexture;
-            restore.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            restore.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-            restore.Transition.StateAfter = currentState;
+            const auto restore = uma_upload_detail::MakeUmaTransitionBarrier(
+                &destTexture, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST, currentState);
             list.ResourceBarrier(1u, &restore);
         } else {
             for (auto& b : barriers) {
@@ -972,25 +861,26 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
             immediateQueue_.Get(), immediateFence_.Get());
         if (ring) {
             const UINT64 newStagingBytes = staging ? staging->GetDesc().Width : 0ull;
-            bool directRemoved = false;
-            bool copyRemoved = false;
-            if (!uma_upload_detail::SweepCompletedRingSlots(*ring.Get(), &directRemoved, &copyRemoved)) {
+            const auto sweepOrFail = [&]() noexcept -> HRESULT {
+                bool directRemoved = false;
+                bool copyRemoved = false;
+                if (uma_upload_detail::SweepCompletedRingSlots(*ring.Get(), &directRemoved, &copyRemoved)) {
+                    return S_OK;
+                }
                 immediateSubmissionError_ = DXGI_ERROR_DEVICE_REMOVED;
-                if (directRemoved) {
-                    latestAsyncSubmittedFenceValue_.store(0ull, std::memory_order_release);
-                }
-                if (copyRemoved) {
-                    ring->latestCopyFenceValue.store(0ull, std::memory_order_release);
-                }
+                if (directRemoved) latestAsyncSubmittedFenceValue_.store(0ull, std::memory_order_release);
+                if (copyRemoved) ring->latestCopyFenceValue.store(0ull, std::memory_order_release);
                 return immediateSubmissionError_;
-            }
+            };
+            hr = sweepOrFail();
+            if (FAILED(hr)) return hr;
 
             // Bound total retained staging memory across async ring slots so large bursts
             // cannot grow stagingMB unboundedly while still avoiding stalls on normal textures.
-            while (uma_upload_detail::ComputeUniqueRetainedStagingBytes(*ring.Get()) + newStagingBytes >
+            while (uma_upload_detail::ComputeUniqueRetainedStagingBytes(ring->copySlots, &ring->slots) + newStagingBytes >
                    uma_upload_detail::ImmediateAsyncRingObject::kMaxInFlightStagingBytes) {
-                const UINT64 copyBytes = uma_upload_detail::ComputeUniqueRetainedStagingBytesForArray(ring->copySlots);
-                const UINT64 directBytes = uma_upload_detail::ComputeUniqueRetainedStagingBytesForArray(ring->slots);
+                const UINT64 copyBytes = uma_upload_detail::ComputeUniqueRetainedStagingBytes(ring->copySlots);
+                const UINT64 directBytes = uma_upload_detail::ComputeUniqueRetainedStagingBytes(ring->slots);
                 const size_t oldestCopyIdx = uma_upload_detail::FindOldestBusyRingSlot(ring->copySlots);
                 const size_t oldestDirectIdx = uma_upload_detail::FindOldestBusyRingSlot(ring->slots);
                 const bool waitCopy =
@@ -1019,173 +909,98 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
                 } else {
                     break;
                 }
-                if (!uma_upload_detail::SweepCompletedRingSlots(*ring.Get(), &directRemoved, &copyRemoved)) {
-                    immediateSubmissionError_ = DXGI_ERROR_DEVICE_REMOVED;
-                    if (directRemoved) {
-                        latestAsyncSubmittedFenceValue_.store(0ull, std::memory_order_release);
-                    }
-                    if (copyRemoved) {
-                        ring->latestCopyFenceValue.store(0ull, std::memory_order_release);
-                    }
-                    return immediateSubmissionError_;
-                }
+                hr = sweepOrFail();
+                if (FAILED(hr)) return hr;
             }
+
+            constexpr size_t kSlots = uma_upload_detail::ImmediateAsyncRingObject::kSlotCount;
+            const auto submitOnRing = [&](
+                std::array<uma_upload_detail::ImmediateAsyncRingObject::Slot, kSlots>& ringSlots,
+                size_t& nextIdx,
+                ID3D12CommandQueue* q,
+                ID3D12Fence* f,
+                D3D12_COMMAND_LIST_TYPE listType,
+                UINT64& fenceCounter,
+                UINT64& maxSubmittedFence,
+                std::atomic<UINT64>& latestFence,
+                bool isCopyQueue,
+                HRESULT& outHr) noexcept -> bool {
+                size_t chosen = kSlots;
+                for (size_t probe = 0u; probe < kSlots; ++probe) {
+                    const size_t idx = (nextIdx + probe) % kSlots;
+                    if (ringSlots[idx].fenceValue == 0ull) { chosen = idx; break; }
+                }
+                if (chosen == kSlots) {
+                    chosen = uma_upload_detail::FindOldestBusyRingSlot(ringSlots);
+                    if (chosen == kSlots) chosen = nextIdx % kSlots;
+                    auto& oldestSlot = ringSlots[chosen];
+                    if (oldestSlot.fenceValue != 0ull) {
+                        outHr = uma_upload_detail::WaitForFenceCompletion(*f, oldestSlot.fenceValue, immediateEvent_);
+                        if (FAILED(outHr)) {
+                            immediateSubmissionError_ = outHr;
+                            latestFence.store(0ull, std::memory_order_release);
+                            return true;
+                        }
+                        static_cast<void>(uma_upload_detail::SweepCompletedRingSlots(*ring.Get()));
+                    }
+                }
+                auto& slot = ringSlots[chosen];
+                if (!uma_upload_detail::EnsureRingSlotRecorder(device_.Get(), listType, slot)) {
+                    return false;
+                }
+                outHr = slot.allocator->Reset();
+                if (SUCCEEDED(outHr)) outHr = slot.list->Reset(slot.allocator.Get(), nullptr);
+                if (FAILED(outHr)) return true;
+                outHr = recordFn(*slot.list.Get());
+                if (FAILED(outHr)) { static_cast<void>(slot.list->Close()); return true; }
+                outHr = slot.list->Close();
+                if (FAILED(outHr)) return true;
+                ID3D12CommandList* execLists[] = {slot.list.Get()};
+                q->ExecuteCommandLists(1u, execLists);
+                const UINT64 targetVal = ++fenceCounter;
+                outHr = q->Signal(f, targetVal);
+                slot.staging = staging;
+                slot.destination = &destination;
+                slot.stagingWidthBytes = newStagingBytes;
+                if (FAILED(outHr)) {
+                    immediatePendingStaging_ = staging;
+                    immediatePendingDestination_ = &destination;
+                    immediateSubmissionError_ = outHr;
+                    latestFence.store(0ull, std::memory_order_release);
+                    return true;
+                }
+                latestFence.store(targetVal, std::memory_order_release);
+                if (isCopyQueue) {
+                    ring->copySubmittedCount.fetch_add(1ull, std::memory_order_relaxed);
+                    uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().fetch_add(1ull, std::memory_order_relaxed);
+                    uma_upload_detail::GlobalAnyAsyncCopySubmittedFlag().store(true, std::memory_order_release);
+                }
+                slot.fenceValue = targetVal;
+                maxSubmittedFence = targetVal;
+                nextIdx = (chosen + 1u) % kSlots;
+                outHr = S_OK;
+                return true;
+            };
 
             // Fast path: route Copy-queue-compatible async immediate uploads (COMMON)
             // onto the dedicated hardware D3D12_COMMAND_LIST_TYPE_COPY engine off the 3D queue.
             if (uma_upload_detail::ThreadPreferImmediateCopyQueue() &&
                 uma_upload_detail::EnsureCopyQueueLocked(*ring.Get(), device_.Get())) {
-                size_t chosenCopyIdx = uma_upload_detail::ImmediateAsyncRingObject::kSlotCount;
-                for (size_t probe = 0u; probe < uma_upload_detail::ImmediateAsyncRingObject::kSlotCount; ++probe) {
-                    const size_t idx = (ring->nextCopySlot + probe) %
-                        uma_upload_detail::ImmediateAsyncRingObject::kSlotCount;
-                    if (ring->copySlots[idx].fenceValue == 0ull) {
-                        chosenCopyIdx = idx;
-                        break;
-                    }
-                }
-                if (chosenCopyIdx == uma_upload_detail::ImmediateAsyncRingObject::kSlotCount) {
-                    chosenCopyIdx = uma_upload_detail::FindOldestBusyRingSlot(ring->copySlots);
-                    if (chosenCopyIdx == uma_upload_detail::ImmediateAsyncRingObject::kSlotCount) {
-                        chosenCopyIdx = ring->nextCopySlot %
-                            uma_upload_detail::ImmediateAsyncRingObject::kSlotCount;
-                    }
-                    auto& oldestSlot = ring->copySlots[chosenCopyIdx];
-                    if (oldestSlot.fenceValue != 0ull) {
-                        hr = uma_upload_detail::WaitForFenceCompletion(
-                            *ring->copyFence.Get(), oldestSlot.fenceValue, immediateEvent_);
-                        if (FAILED(hr)) {
-                            immediateSubmissionError_ = hr;
-                            ring->latestCopyFenceValue.store(0ull, std::memory_order_release);
-                            return hr;
-                        }
-                        static_cast<void>(uma_upload_detail::SweepCompletedRingSlots(*ring.Get()));
-                    }
-                }
-                auto& cslot = ring->copySlots[chosenCopyIdx];
-                const bool copySlotReady = uma_upload_detail::EnsureRingSlotRecorder(
-                    device_.Get(), D3D12_COMMAND_LIST_TYPE_COPY, cslot);
-
-                if (copySlotReady) {
-                    hr = cslot.allocator->Reset();
-                    if (FAILED(hr)) {
-                        return hr;
-                    }
-                    hr = cslot.list->Reset(cslot.allocator.Get(), nullptr);
-                    if (FAILED(hr)) {
-                        return hr;
-                    }
-                    hr = recordFn(*cslot.list.Get());
-                    if (FAILED(hr)) {
-                        static_cast<void>(cslot.list->Close());
-                        return hr;
-                    }
-                    hr = cslot.list->Close();
-                    if (FAILED(hr)) {
-                        return hr;
-                    }
-                    ID3D12CommandList* copyLists[] = {cslot.list.Get()};
-                    ring->copyQueue->ExecuteCommandLists(1u, copyLists);
-
-                    const UINT64 targetCopyValue = ++ring->copyFenceValue;
-                    hr = ring->copyQueue->Signal(ring->copyFence.Get(), targetCopyValue);
-                    if (FAILED(hr)) {
-                        cslot.staging = staging;
-                        cslot.destination = &destination;
-                        cslot.stagingWidthBytes = newStagingBytes;
-                        immediatePendingStaging_ = staging;
-                        immediatePendingDestination_ = &destination;
-                        immediateSubmissionError_ = hr;
-                        ring->latestCopyFenceValue.store(0ull, std::memory_order_release);
-                        return hr;
-                    }
-                    ring->latestCopyFenceValue.store(targetCopyValue, std::memory_order_release);
-                    ring->copySubmittedCount.fetch_add(1ull, std::memory_order_relaxed);
-                    uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().fetch_add(1ull, std::memory_order_relaxed);
-                    uma_upload_detail::GlobalAnyAsyncCopySubmittedFlag().store(true, std::memory_order_release);
-                    cslot.fenceValue = targetCopyValue;
-                    cslot.staging = staging;
-                    cslot.destination = &destination;
-                    cslot.stagingWidthBytes = newStagingBytes;
-                    ring->maxSubmittedCopyFenceValue = targetCopyValue;
-                    ring->nextCopySlot =
-                        (chosenCopyIdx + 1u) % uma_upload_detail::ImmediateAsyncRingObject::kSlotCount;
-                    return S_OK;
+                HRESULT copyHr = S_OK;
+                if (submitOnRing(ring->copySlots, ring->nextCopySlot, ring->copyQueue.Get(),
+                                 ring->copyFence.Get(), D3D12_COMMAND_LIST_TYPE_COPY,
+                                 ring->copyFenceValue, ring->maxSubmittedCopyFenceValue,
+                                 ring->latestCopyFenceValue, /*isCopyQueue=*/true, copyHr)) {
+                    return copyHr;
                 }
             }
 
-            size_t chosenSlotIdx = uma_upload_detail::ImmediateAsyncRingObject::kSlotCount;
-            for (size_t probe = 0u; probe < uma_upload_detail::ImmediateAsyncRingObject::kSlotCount; ++probe) {
-                const size_t idx = (ring->nextSlot + probe) %
-                    uma_upload_detail::ImmediateAsyncRingObject::kSlotCount;
-                if (ring->slots[idx].fenceValue == 0ull) {
-                    chosenSlotIdx = idx;
-                    break;
-                }
-            }
-            if (chosenSlotIdx == uma_upload_detail::ImmediateAsyncRingObject::kSlotCount) {
-                chosenSlotIdx = uma_upload_detail::FindOldestBusyRingSlot(ring->slots);
-                if (chosenSlotIdx == uma_upload_detail::ImmediateAsyncRingObject::kSlotCount) {
-                    chosenSlotIdx = ring->nextSlot %
-                        uma_upload_detail::ImmediateAsyncRingObject::kSlotCount;
-                }
-                auto& oldestSlot = ring->slots[chosenSlotIdx];
-                if (oldestSlot.fenceValue != 0ull) {
-                    hr = uma_upload_detail::WaitForFenceCompletion(
-                        *immediateFence_.Get(), oldestSlot.fenceValue, immediateEvent_);
-                    if (FAILED(hr)) {
-                        immediateSubmissionError_ = hr;
-                        latestAsyncSubmittedFenceValue_.store(0ull, std::memory_order_release);
-                        return hr;
-                    }
-                    static_cast<void>(uma_upload_detail::SweepCompletedRingSlots(*ring.Get()));
-                }
-            }
-            auto& slot = ring->slots[chosenSlotIdx];
-            const bool slotReady = uma_upload_detail::EnsureRingSlotRecorder(
-                device_.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, slot);
-
-            if (slotReady) {
-                hr = slot.allocator->Reset();
-                if (FAILED(hr)) {
-                    return hr;
-                }
-                hr = slot.list->Reset(slot.allocator.Get(), nullptr);
-                if (FAILED(hr)) {
-                    return hr;
-                }
-                hr = recordFn(*slot.list.Get());
-                if (FAILED(hr)) {
-                    static_cast<void>(slot.list->Close());
-                    return hr;
-                }
-                hr = slot.list->Close();
-                if (FAILED(hr)) {
-                    return hr;
-                }
-                ID3D12CommandList* lists[] = {slot.list.Get()};
-                immediateQueue_->ExecuteCommandLists(1u, lists);
-
-                const UINT64 targetValue = ++immediateFenceValue_;
-                hr = immediateQueue_->Signal(immediateFence_.Get(), targetValue);
-                if (FAILED(hr)) {
-                    slot.staging = staging;
-                    slot.destination = &destination;
-                    slot.stagingWidthBytes = newStagingBytes;
-                    immediatePendingStaging_ = staging;
-                    immediatePendingDestination_ = &destination;
-                    immediateSubmissionError_ = hr;
-                    latestAsyncSubmittedFenceValue_.store(0ull, std::memory_order_release);
-                    return hr;
-                }
-                latestAsyncSubmittedFenceValue_.store(targetValue, std::memory_order_release);
-                slot.fenceValue = targetValue;
-                slot.staging = staging;
-                slot.destination = &destination;
-                slot.stagingWidthBytes = newStagingBytes;
-                ring->maxSubmittedFenceValue = targetValue;
-                ring->nextSlot = (chosenSlotIdx + 1u) % uma_upload_detail::ImmediateAsyncRingObject::kSlotCount;
-                return S_OK;
+            HRESULT directHr = S_OK;
+            if (submitOnRing(ring->slots, ring->nextSlot, immediateQueue_.Get(),
+                             immediateFence_.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT,
+                             immediateFenceValue_, ring->maxSubmittedFenceValue,
+                             latestAsyncSubmittedFenceValue_, /*isCopyQueue=*/false, directHr)) {
+                return directHr;
             }
         }
     }

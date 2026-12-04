@@ -1,5 +1,6 @@
 // Out-of-line unaligned raw buffer shadow pool, UAV/clear-view, copy/clear, and Heap helpers.
 #include "../scarlett_descriptor_bridge.h"
+#include "../memory/scarlett_resource_pool_core.h"
 
 namespace pc_compat {
 
@@ -179,6 +180,12 @@ ScarlettDescriptorBridge::Heap::~Heap()
             liveStrideMapped_.store(nullptr, std::memory_order_release);
             liveStrideBuffer_->Unmap(0u, nullptr);
         }
+    }
+    if (liveViewAddressBuffer_) {
+        liveViewAddressReady_.store(false, std::memory_order_release);
+        uint64_t* const mappedVa = liveViewAddressMapped_.exchange(nullptr, std::memory_order_acq_rel);
+        pool_core::SafeUnmapIfSoleOwner(liveViewAddressBuffer_.Get(), mappedVa);
+        pool_core::SafeReleaseComOnTeardown(liveViewAddressBuffer_);
     }
     if (pendingRawPages_) {
         for (UINT p = 0u; p < pendingRawPageCount_; ++p) {
@@ -442,6 +449,70 @@ ID3D12Resource* ScarlettDescriptorBridge::Heap::AcquireLiveStrideBuffer(ID3D12De
     return liveStrideBuffer_.Get();
 }
 
+ID3D12Resource* ScarlettDescriptorBridge::Heap::AcquireLiveViewAddressBuffer(
+    ID3D12Device* device,
+    const ScarlettResourceAddressRegistry* resourceRegistry) const noexcept
+{
+    if (type_ != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !visible_) {
+        return nullptr;
+    }
+    if (liveViewAddressReady_.load(std::memory_order_acquire)) {
+        return liveViewAddressBuffer_.Get();
+    }
+    if (!device) {
+        return nullptr;
+    }
+    const std::lock_guard<std::mutex> lock(liveViewAddressMutex_);
+    if (liveViewAddressReady_.load(std::memory_order_acquire)) {
+        return liveViewAddressBuffer_.Get();
+    }
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    heap.CreationNodeMask = 1u;
+    heap.VisibleNodeMask = 1u;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = UINT64{kLiveViewAddressEntries} * sizeof(uint64_t);
+    desc.Height = 1u;
+    desc.DepthOrArraySize = 1u;
+    desc.MipLevels = 1u;
+    desc.SampleDesc.Count = 1u;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> buf;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(buf.GetAddressOf())))) {
+        return nullptr;
+    }
+    void* mapped = nullptr;
+    const D3D12_RANGE noRead{0u, 0u};
+    if (FAILED(buf->Map(0u, &noRead, &mapped)) || !mapped) {
+        return nullptr;
+    }
+    auto* const dst = static_cast<uint64_t*>(mapped);
+    std::memset(dst, 0, static_cast<size_t>(desc.Width));
+    liveViewAddressBuffer_ = std::move(buf);
+    // Publish the mapped pointer before scanning stripes so any concurrent
+    // CommitNativeViewSlotLocked / ResetNativeViewLocked acquiring a stripe
+    // lock after our scan writes directly to dst; liveViewAddressReady_ stays
+    // false until every stripe backfill finishes.
+    liveViewAddressMapped_.store(dst, std::memory_order_release);
+    if (viewStripes_) {
+        const UINT directCount = (std::min)(DirectVisibleCount(), kLiveViewAddressEntries);
+        for (UINT s = 0u; s < kNativeViewStripeCount; ++s) {
+            auto& stripe = viewStripes_[s];
+            std::lock_guard<std::recursive_mutex> viewLock(stripe.mutex);
+            for (const auto& kv : stripe.views) {
+                if (kv.first < directCount && kv.second) {
+                    dst[kv.first] = ScarlettDescriptorBridge::ComputeNativeViewTitleVa(
+                        *kv.second, resourceRegistry);
+                }
+            }
+        }
+    }
+    liveViewAddressReady_.store(true, std::memory_order_release);
+    return liveViewAddressBuffer_.Get();
+}
+
 bool ScarlettDescriptorBridge::Heap::HasAnyMetaBitInRange(UINT index, UINT count) const noexcept
 {
     if (!metaBits_ || count == 0u || index >= initializedCount_) {
@@ -483,7 +554,7 @@ void ScarlettDescriptorBridge::Heap::ClearSlotViewMetadata(UINT index) noexcept
     }
     std::unique_lock heapLock(heapMutex_);
     if (EraseUavShadowLocked(index)) {
-        uavShadowCount_.store(static_cast<uint32_t>(uavShadowSlots_.size()), std::memory_order_release);
+        SyncUavShadowCountLocked();
     }
     if (lazyUavSlots_.erase(index) != 0u) {
         lazyUavCount_.store(static_cast<uint32_t>(lazyUavSlots_.size()), std::memory_order_release);
@@ -602,6 +673,15 @@ void ScarlettDescriptorBridge::Heap::StoreLastSyncedTokenSig(UINT slot, uint64_t
     } else {
         ClearDirectCbvSlotBound(slot);
     }
+    StoreLastSyncedTokenSigNoClear(slot, sig);
+}
+
+void ScarlettDescriptorBridge::Heap::StoreLastSyncedTokenSigNoClear(UINT slot, uint64_t sig) const noexcept
+{
+    auto* sigs = lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
+    if (!sigs || slot >= lastSyncedTokenSigCount_) {
+        return;
+    }
     auto* const nz = lastSyncedTokenNonZeroBitsPtr_.load(std::memory_order_acquire);
     const UINT w = slot >> 6u;
     const uint64_t bit = uint64_t{1} << (slot & 63u);
@@ -621,6 +701,63 @@ void ScarlettDescriptorBridge::Heap::StoreLastSyncedTokenSig(UINT slot, uint64_t
                 if (sigs[slot].load(std::memory_order_seq_cst) != 0ull) {
                     nz[w].fetch_or(bit, std::memory_order_release);
                 }
+            }
+        }
+    }
+}
+
+void ScarlettDescriptorBridge::Heap::FinalizeLastSyncedTokenNonZeroRange(UINT startSlot, UINT count) const noexcept
+{
+    if (count == 0u) {
+        return;
+    }
+    auto* const sigs = lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
+    auto* const nz = lastSyncedTokenNonZeroBitsPtr_.load(std::memory_order_acquire);
+    if (!sigs || !nz || startSlot >= lastSyncedTokenSigCount_ || lastSyncedTokenNonZeroWords_ == 0u) {
+        return;
+    }
+    const UINT clampedCount = (std::min)(count, lastSyncedTokenSigCount_ - startSlot);
+    if (clampedCount == 0u) {
+        return;
+    }
+    // Single seq_cst fence orders all preceding release stores to sigs[startSlot..end)
+    // before the non-zero bitmap checks below (preserving the Dekker invariant per slot).
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const UINT endSlot = startSlot + clampedCount;
+    const UINT firstWord = startSlot >> 6u;
+    const UINT lastWord = (std::min)((endSlot - 1u) >> 6u, lastSyncedTokenNonZeroWords_ - 1u);
+    for (UINT w = firstWord; w <= lastWord; ++w) {
+        const UINT wordBase = w << 6u;
+        const UINT sBegin = (std::max)(startSlot, wordBase);
+        const UINT sEnd = (std::min)(endSlot, wordBase + 64u);
+        uint64_t setMask = 0ull;
+        uint64_t clearMask = 0ull;
+        for (UINT s = sBegin; s < sEnd; ++s) {
+            const uint64_t bit = uint64_t{1} << (s & 63u);
+            if (sigs[s].load(std::memory_order_relaxed) != 0ull) {
+                setMask |= bit;
+            } else {
+                clearMask |= bit;
+            }
+        }
+        if (setMask != 0ull && (nz[w].load(std::memory_order_seq_cst) & setMask) != setMask) {
+            nz[w].fetch_or(setMask, std::memory_order_release);
+        }
+        if (clearMask != 0ull && (nz[w].load(std::memory_order_acquire) & clearMask) != 0ull) {
+            nz[w].fetch_and(~clearMask, std::memory_order_seq_cst);
+            uint64_t reSetMask = 0ull;
+            uint64_t cm = clearMask;
+            while (cm != 0ull) {
+                const UINT bitIdx = static_cast<UINT>(std::countr_zero(cm));
+                cm &= cm - 1ull;
+                const UINT s = wordBase + bitIdx;
+                if (s < lastSyncedTokenSigCount_ &&
+                    sigs[s].load(std::memory_order_seq_cst) != 0ull) {
+                    reSetMask |= (uint64_t{1} << bitIdx);
+                }
+            }
+            if (reSetMask != 0ull) {
+                nz[w].fetch_or(reSetMask, std::memory_order_release);
             }
         }
     }
@@ -840,7 +977,8 @@ UINT ScarlettDescriptorBridge::CollectUavShadowsForGpuRange(
     std::vector<UavShadowEntry>& outEntries) const noexcept
 {
     outEntries.clear();
-    if (tableGpu.ptr == 0ull || count == 0u) {
+    if (tableGpu.ptr == 0ull || count == 0u ||
+        totalUavShadowCount_.load(std::memory_order_acquire) <= 0) {
         return 0u;
     }
     BridgeSharedLockGuard lock(*this);
@@ -891,6 +1029,7 @@ UINT ScarlettDescriptorBridge::CollectUavShadowsForGpuRange(
 
 ScarlettDescriptorBridge::~ScarlettDescriptorBridge() noexcept
 {
+    UnregisterVisibleViewHeapsForBridge(this);
     descriptor_bridge_detail::NoteHeapChanged();
 }
 
@@ -927,8 +1066,7 @@ HRESULT ScarlettDescriptorBridge::WriteClearView(D3D12_DESCRIPTOR_HEAP_TYPE type
     std::unique_lock heapLock(slot.heap->heapMutex_);
     if (slot.heap->HasMetaBit(slot.index)) {
         if (slot.heap->EraseUavShadowLocked(slot.index)) {
-            slot.heap->uavShadowCount_.store(
-                static_cast<uint32_t>(slot.heap->uavShadowSlots_.size()), std::memory_order_release);
+            slot.heap->SyncUavShadowCountLocked();
         }
         slot.heap->ClearMetaBit(slot.index);
     }
@@ -1773,7 +1911,12 @@ void ScarlettDescriptorBridge::CopyViewMetadata(const Span& dest, const Span& so
         const UINT from = source.index + i;
         const UINT to = dest.index + i;
         const UINT64 sourceKey = source.heap->slotQuickKeys_[from].load(std::memory_order_acquire);
-        if (sourceKey || dest.heap->slotQuickKeys_[to].load(std::memory_order_acquire)) {
+        const UINT64 destKey = dest.heap->slotQuickKeys_[to].load(std::memory_order_acquire);
+        if ((sourceKey & kUniqueNativeViewKeyBit) != 0ull && sourceKey == destKey) {
+            dest.heap->SetEncodedStride(to, source.heap->GetSlotEncodedStride(from));
+            continue;
+        }
+        if (sourceKey || destKey) {
             std::shared_ptr<const NativeView> view;
             if (sourceKey) {
                 auto& stripe = source.heap->ViewStripe(from);
@@ -1788,12 +1931,20 @@ void ScarlettDescriptorBridge::CopyViewMetadata(const Span& dest, const Span& so
                 auto& stripe = dest.heap->ViewStripe(to);
                 std::lock_guard lock(stripe.mutex);
                 if (view) {
-                    try {
-                        displaced = StoreNativeViewLocked(*dest.heap, to, view);
-                        dest.heap->slotQuickKeys_[to].store(
-                            view->key ? view->key : 1u, std::memory_order_release);
-                    } catch (const std::bad_alloc&) {
-                        displaced = ResetNativeViewLocked(*dest.heap, to);
+                    const auto existing = stripe.views.find(to);
+                    if (existing != stripe.views.end() && existing->second.get() == view.get()) {
+                        const uint64_t expectedKey = view->key ? view->key : 1u;
+                        if (destKey != expectedKey) {
+                            dest.heap->slotQuickKeys_[to].store(expectedKey, std::memory_order_release);
+                        }
+                    } else {
+                        try {
+                            displaced = StoreNativeViewLocked(*dest.heap, to, view);
+                            dest.heap->slotQuickKeys_[to].store(
+                                view->key ? view->key : 1u, std::memory_order_release);
+                        } catch (const std::bad_alloc&) {
+                            displaced = ResetNativeViewLocked(*dest.heap, to);
+                        }
                     }
                 } else {
                     displaced = ResetNativeViewLocked(*dest.heap, to);
@@ -1816,9 +1967,15 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
     if (!unordered || !counter) {
         PrepareRawBufferView(resource, desc, rawConvertedDesc, unalignedShadowEntry);
     }
-    thread_local std::weak_ptr<const NativeView> recent;
+    struct RecentViewEntry {
+        uint64_t key = 0ull;
+        std::weak_ptr<const NativeView> view;
+    };
+    constexpr size_t kRecentViewSlots = 64u;
+    thread_local std::array<RecentViewEntry, kRecentViewSlots> recentViews;
     auto& heap = *span.heap;
     const UINT index = span.index;
+    auto& recentSlot = recentViews[(index ^ static_cast<UINT>(heap.heapId_ * 17u)) & (kRecentViewSlots - 1u)];
     const UINT byteCount = heap.cpuRanges_[1].increment;
     ClearPendingRawSlot(heap, index);
     const auto native = heap.CpuAt(index);
@@ -1830,6 +1987,7 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
     CpuMirrorToken mirrorToken{};
     bool hasMirrorToken = false;
     bool zeroMirrorAlias = false;
+    uint64_t mirrorEvictEpoch = 0ull;
     auto ensureMirrorToken = [&]() {
         if (!useCpuMirror || hasMirrorToken || zeroMirrorAlias) {
             return;
@@ -1847,7 +2005,9 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
                 resource, desc, encodedStride, mirrorToken,
                 unalignedShadowEntry.shadowResource ? &unalignedShadowEntry : nullptr);
         }
-        if (!hasMirrorToken) {
+        if (hasMirrorToken) {
+            mirrorEvictEpoch = cpuMirrorRecordEvictionEpoch_.load(std::memory_order_acquire);
+        } else {
             zeroMirrorAlias = true;
         }
     };
@@ -1878,8 +2038,35 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
         if (heap.mirrorXboxCpu_) {
             auto* mirror = reinterpret_cast<void*>(static_cast<SIZE_T>(heap.cpuRanges_[0].At(index)));
             if (useCpuMirror) {
-                ensureMirrorToken();
                 const UINT aliasInc = heap.cpuRanges_[0].increment;
+                if (view.hasMirrorToken && !unalignedShadowEntry.shadowResource &&
+                    aliasInc >= sizeof(CpuMirrorToken) &&
+                    cpuMirrorRecordEvictionEpoch_.load(std::memory_order_acquire) == view.mirrorRecordEvictEpoch) {
+                    CpuMirrorToken currentTok{};
+                    auto* const sigs = heap.lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
+                    const bool sigMatches = (!sigs || index >= heap.lastSyncedTokenSigCount_ ||
+                        sigs[index].load(std::memory_order_acquire) == view.mirrorTokenSig);
+                    if (sigMatches && ReadCpuMirrorSlotToken(heap, index, currentTok) &&
+                        std::memcmp(&currentTok, view.mirrorTokenBytes.data(), sizeof(CpuMirrorToken)) == 0) {
+                        if (heap.deferredTexPendingCount_.load(std::memory_order_acquire) != 0ull) {
+                            heap.ClearDeferredTexPending(index);
+                        }
+                        return true;
+                    }
+                    CpuMirrorToken cachedTok{};
+                    std::memcpy(&cachedTok, view.mirrorTokenBytes.data(), sizeof(CpuMirrorToken));
+                    if (!WriteCpuMirrorSlotToken(heap, index, cachedTok)) {
+                        return false;
+                    }
+                    if (index < heap.lastSyncedTokenSigCount_) {
+                        heap.StoreLastSyncedTokenSig(index, view.mirrorTokenSig);
+                    }
+                    if (heap.deferredTexPendingCount_.load(std::memory_order_acquire) != 0ull) {
+                        heap.ClearDeferredTexPending(index);
+                    }
+                    return true;
+                }
+                ensureMirrorToken();
                 if (hasMirrorToken && aliasInc >= sizeof(CpuMirrorToken)) {
                     if (!WriteCpuMirrorSlotToken(heap, index, mirrorToken)) {
                         return false;
@@ -1895,7 +2082,9 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
                     heap.StoreLastSyncedTokenSig(
                         index, hasMirrorToken ? ComputeCpuMirrorTokenSig(mirrorToken) : 0ull);
                 }
-                heap.ClearDeferredTexPending(index);
+                if (heap.deferredTexPendingCount_.load(std::memory_order_acquire) != 0ull) {
+                    heap.ClearDeferredTexPending(index);
+                }
             } else {
                 if (!descriptor_bridge_detail::SehCopyMemory(mirror, view.bytes.data(), byteCount)) {
                     return false;
@@ -1905,15 +2094,40 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
         return true;
     };
     const bool lazy = desc && byteCount <= 64u;
-    auto cached = lazy ? recent.lock() : nullptr;
-    if (cached && !heap.mirrorXboxCpu_ &&
-        heap.slotQuickKeys_[index].load(std::memory_order_acquire) == cached->key &&
-        !heap.IsDirty(index) && matches(*cached)) {
-        if (!publishBytes(*cached)) {
-            return E_ACCESSDENIED;
+    const uint64_t curQuickKey = lazy
+        ? heap.slotQuickKeys_[index].load(std::memory_order_acquire)
+        : 0ull;
+    auto cached = (curQuickKey != 0ull && curQuickKey == recentSlot.key)
+        ? recentSlot.view.lock()
+        : nullptr;
+    if (cached &&
+        curQuickKey == cached->key &&
+        !heap.IsDirty(index) &&
+        heap.initialized_[index].load(std::memory_order_acquire) == Heap::kSlotStateNative &&
+        matches(*cached)) {
+        if (!heap.mirrorXboxCpu_) {
+            if (!publishBytes(*cached)) {
+                return E_ACCESSDENIED;
+            }
+            descriptor_bridge_detail::CountBridgeSrvWriteDedupHit();
+            return S_OK;
         }
-        descriptor_bridge_detail::CountBridgeSrvWriteDedupHit();
-        return S_OK;
+        if (useCpuMirror && cached->hasMirrorToken && !unalignedShadowEntry.shadowResource &&
+            heap.cpuRanges_[0].increment >= sizeof(CpuMirrorToken) &&
+            cpuMirrorRecordEvictionEpoch_.load(std::memory_order_acquire) == cached->mirrorRecordEvictEpoch) {
+            auto* const sigs = heap.lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
+            const bool sigMatches = (!sigs || index >= heap.lastSyncedTokenSigCount_ ||
+                sigs[index].load(std::memory_order_acquire) == cached->mirrorTokenSig);
+            CpuMirrorToken currentTok{};
+            if (sigMatches && ReadCpuMirrorSlotToken(heap, index, currentTok) &&
+                std::memcmp(&currentTok, cached->mirrorTokenBytes.data(), sizeof(CpuMirrorToken)) == 0) {
+                if (heap.deferredTexPendingCount_.load(std::memory_order_acquire) != 0ull) {
+                    heap.ClearDeferredTexPending(index);
+                }
+                descriptor_bridge_detail::CountBridgeSrvWriteDedupHit();
+                return S_OK;
+            }
+        }
     }
     std::shared_ptr<const NativeView> displacedView;
     HRESULT writeHr = S_OK;
@@ -1926,7 +2140,8 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
             if (!publishBytes(*old->second)) {
                 return E_ACCESSDENIED;
             }
-            recent = old->second;
+            recentSlot.key = old->second->key;
+            recentSlot.view = old->second;
             descriptor_bridge_detail::CountBridgeSrvWriteDedupHit();
             return S_OK;
         }
@@ -1979,8 +2194,7 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
                    heap.uavShadowCount_.load(std::memory_order_acquire) != 0u) {
             std::unique_lock heapLock(heap.heapMutex_);
             if (!heap.uavShadowSlots_.empty() && heap.EraseUavShadowLocked(index)) {
-                heap.uavShadowCount_.store(
-                    static_cast<uint32_t>(heap.uavShadowSlots_.size()), std::memory_order_release);
+                heap.SyncUavShadowCountLocked();
             }
         }
         if (view) {
@@ -1996,10 +2210,26 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
                 } else if (desc) {
                     view->srv = normalizedDesc;
                 }
-                if (lazy && descriptor_bridge_detail::SehCopyMemory(
-                        view->bytes.data(), reinterpret_cast<const void*>(native.ptr), byteCount)) {
+                if (useCpuMirror && hasMirrorToken) {
+                    std::memcpy(view->mirrorTokenBytes.data(), &mirrorToken, sizeof(CpuMirrorToken));
+                    view->mirrorTokenSig = ComputeCpuMirrorTokenSig(mirrorToken);
+                    view->mirrorRecordEvictEpoch = mirrorEvictEpoch;
+                    view->hasMirrorToken = true;
+                }
+                bool bytesCopied = false;
+                if (lazy) {
+                    if (heap.mirrorRangeValidated_) {
+                        std::memcpy(view->bytes.data(), reinterpret_cast<const void*>(native.ptr), byteCount);
+                        bytesCopied = true;
+                    } else {
+                        bytesCopied = descriptor_bridge_detail::SehCopyMemory(
+                            view->bytes.data(), reinterpret_cast<const void*>(native.ptr), byteCount);
+                    }
+                }
+                if (bytesCopied) {
                     view->key = nextNativeViewKey_.fetch_add(1u, std::memory_order_relaxed);
-                    recent = view;
+                    recentSlot.key = view->key;
+                    recentSlot.view = view;
                 }
                 const uint64_t quickKey = view->key ? view->key : 1u;
                 try {
@@ -2107,6 +2337,10 @@ void ScarlettDescriptorBridge::MaterializeRange(Heap& heap, UINT index, UINT cou
 void ScarlettDescriptorBridge::Unregister(Heap* heap)
 {
     std::unique_lock lock(mutex_);
+    if (heap && heap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+        heap->visible_ && heap->NativeVisibleHeap() != nullptr) {
+        UnregisterVisibleViewHeap(heap->NativeVisibleHeap());
+    }
     if (heap && heap->shaderVisibleDirtyCounter_ != nullptr) {
         const uint64_t remaining =
             heap->directVisiblePendingRawDirtyCount_.exchange(0ull, std::memory_order_acq_rel);
@@ -2124,6 +2358,15 @@ void ScarlettDescriptorBridge::Unregister(Heap* heap)
             heap->shaderVisibleDeferredTexCounter_->fetch_sub(remainingDef, std::memory_order_release);
         }
         heap->shaderVisibleDeferredTexCounter_ = nullptr;
+    }
+    if (heap && heap->bridgeUavShadowCounter_ != nullptr) {
+        std::unique_lock heapLock(heap->heapMutex_);
+        const uint32_t remainingShadows = heap->uavShadowCount_.exchange(0u, std::memory_order_acq_rel);
+        if (remainingShadows != 0u) {
+            heap->bridgeUavShadowCounter_->fetch_sub(
+                static_cast<int64_t>(remainingShadows), std::memory_order_release);
+        }
+        heap->bridgeUavShadowCounter_ = nullptr;
     }
     if (heap && heap->viewStripes_) {
         for (UINT s = 0u; s < kNativeViewStripeCount; ++s) {
@@ -2357,8 +2600,7 @@ void ScarlettDescriptorBridge::ClearInitialized(const Span& span) const
                     span.heap->ClearMetaBit(slotIdx);
                 }
                 if (erasedShadow) {
-                    span.heap->uavShadowCount_.store(
-                        static_cast<uint32_t>(span.heap->uavShadowSlots_.size()), std::memory_order_release);
+                    span.heap->SyncUavShadowCountLocked();
                 }
                 if (erasedLazyUav) {
                     span.heap->lazyUavCount_.store(
@@ -2554,8 +2796,7 @@ void ScarlettDescriptorBridge::CopyHeapMetadata(const Span& dest, const Span& so
                 }
             }
             if (uavModified) {
-                dest.heap->uavShadowCount_.store(
-                    static_cast<uint32_t>(dest.heap->uavShadowSlots_.size()), std::memory_order_release);
+                dest.heap->SyncUavShadowCountLocked();
             }
             if (lazyUavModified) {
                 dest.heap->lazyUavCount_.store(
@@ -2612,7 +2853,7 @@ bool ScarlettDescriptorBridge::Copy(const Span& dest, const Span& source)
         const void* rawSrc = preserveMirrorTokens
             ? reinterpret_cast<const void*>(static_cast<SIZE_T>(source.heap->cpuRanges_[0].At(source.index)))
             : nullptr;
-        if (!Publish(dest, nullptr, false, rawSrc)) {
+        if (!Publish(dest, nullptr, false, rawSrc, preserveMirrorTokens && source.heap->mirrorRangeValidated_)) {
             return false;
         }
     }

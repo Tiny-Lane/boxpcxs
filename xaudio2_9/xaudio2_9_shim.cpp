@@ -20,6 +20,7 @@ struct SHARED_SHAPE_CONTEXTS;
 #include <cwchar>
 #include <mutex>
 #include <new>
+#include <type_traits>
 
 namespace {
 
@@ -80,26 +81,19 @@ struct SystemXAudio2 {
                 mod = loaded;
             }
             if (mod) {
-                pXAudio2Create = reinterpret_cast<PFN_XAudio2Create>(
-                    GetProcAddress(mod, "XAudio2Create"));
-                pXAudio2CreateV2_9 = reinterpret_cast<PFN_XAudio2Create>(
-                    GetProcAddress(mod, "XAudio2CreateV2_9"));
-                pXAudio2CreateWithVersionInfo = reinterpret_cast<PFN_XAudio2CreateWithVersionInfo>(
-                    GetProcAddress(mod, "XAudio2CreateWithVersionInfo"));
-                pXAudio2CreateWithSharedContexts = reinterpret_cast<PFN_XAudio2CreateWithSharedContexts>(
-                    GetProcAddress(mod, "XAudio2CreateWithSharedContexts"));
-                pCreateAudioReverb = reinterpret_cast<PFN_CreateApo>(
-                    GetProcAddress(mod, "CreateAudioReverb"));
-                pCreateAudioReverbV2_8 = reinterpret_cast<PFN_CreateApo>(
-                    GetProcAddress(mod, "CreateAudioReverbV2_8"));
-                pCreateAudioVolumeMeter = reinterpret_cast<PFN_CreateApo>(
-                    GetProcAddress(mod, "CreateAudioVolumeMeter"));
-                pCreateFX = reinterpret_cast<PFN_CreateFX>(
-                    GetProcAddress(mod, "CreateFX"));
-                pX3DAudioInitialize = reinterpret_cast<PFN_X3DAudioInitialize>(
-                    GetProcAddress(mod, "X3DAudioInitialize"));
-                pX3DAudioCalculate = reinterpret_cast<PFN_X3DAudioCalculate>(
-                    GetProcAddress(mod, "X3DAudioCalculate"));
+                auto load = [&](auto& fn, const char* name) noexcept {
+                    fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(GetProcAddress(mod, name));
+                };
+                load(pXAudio2Create, "XAudio2Create");
+                load(pXAudio2CreateV2_9, "XAudio2CreateV2_9");
+                load(pXAudio2CreateWithVersionInfo, "XAudio2CreateWithVersionInfo");
+                load(pXAudio2CreateWithSharedContexts, "XAudio2CreateWithSharedContexts");
+                load(pCreateAudioReverb, "CreateAudioReverb");
+                load(pCreateAudioReverbV2_8, "CreateAudioReverbV2_8");
+                load(pCreateAudioVolumeMeter, "CreateAudioVolumeMeter");
+                load(pCreateFX, "CreateFX");
+                load(pX3DAudioInitialize, "X3DAudioInitialize");
+                load(pX3DAudioCalculate, "X3DAudioCalculate");
             }
             SetLastError(savedErr);
         });
@@ -291,6 +285,15 @@ HRESULT WrapCreatedXAudio2(HRESULT hr, IXAudio2** ppXAudio2) noexcept {
     return hr;
 }
 
+template <typename FnPtr, typename... Args>
+HRESULT ForwardSystemXAudio2(FnPtr SystemXAudio2::* member, Args... args) noexcept {
+    auto& sys = SystemXAudio2::Instance();
+    if (!sys.EnsureLoaded() || !(sys.*member)) {
+        return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+    }
+    return (sys.*member)(args...);
+}
+
 } // namespace
 
 BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD fdwReason, LPVOID lpvReserved) {
@@ -307,11 +310,7 @@ extern "C" {
 
 HRESULT WINAPI Shim_XAudio2Create(IXAudio2** ppXAudio2, UINT32 Flags, XAUDIO2_PROCESSOR XAudio2Processor) {
     (void)pc_compat::audio_rt::AcquireAudioTimerResolution1ms();
-    auto& sys = SystemXAudio2::Instance();
-    if (!sys.EnsureLoaded() || !sys.pXAudio2Create) {
-        return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
-    }
-    const HRESULT hr = sys.pXAudio2Create(ppXAudio2, Flags, XAudio2Processor);
+    const HRESULT hr = ForwardSystemXAudio2(&SystemXAudio2::pXAudio2Create, ppXAudio2, Flags, XAudio2Processor);
     PC_COMPAT_AUDIO_TRACE("XAudio2_9.dll", "XAudio2Create ordinal=1",
                           "flags=0x%X proc=0x%X hr=0x%08lX",
                           Flags, XAudio2Processor, static_cast<unsigned long>(hr));
@@ -320,12 +319,9 @@ HRESULT WINAPI Shim_XAudio2Create(IXAudio2** ppXAudio2, UINT32 Flags, XAUDIO2_PR
 
 HRESULT WINAPI Shim_XAudio2CreateV2_9(IXAudio2** ppXAudio2, UINT32 Flags, XAUDIO2_PROCESSOR XAudio2Processor) {
     (void)pc_compat::audio_rt::AcquireAudioTimerResolution1ms();
-    auto& sys = SystemXAudio2::Instance();
-    if (!sys.EnsureLoaded() || !sys.pXAudio2CreateV2_9) {
-        return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
-    }
-    const HRESULT hr = sys.pXAudio2CreateV2_9(ppXAudio2, Flags, XAudio2Processor);
-    return WrapCreatedXAudio2(hr, ppXAudio2);
+    return WrapCreatedXAudio2(
+        ForwardSystemXAudio2(&SystemXAudio2::pXAudio2CreateV2_9, ppXAudio2, Flags, XAudio2Processor),
+        ppXAudio2);
 }
 
 HRESULT WINAPI Shim_XAudio2CreateWithVersionInfo(
@@ -334,12 +330,9 @@ HRESULT WINAPI Shim_XAudio2CreateWithVersionInfo(
     XAUDIO2_PROCESSOR XAudio2Processor,
     DWORD ntddiVersion) {
     (void)pc_compat::audio_rt::AcquireAudioTimerResolution1ms();
-    auto& sys = SystemXAudio2::Instance();
-    if (!sys.EnsureLoaded() || !sys.pXAudio2CreateWithVersionInfo) {
-        return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
-    }
-    const HRESULT hr = sys.pXAudio2CreateWithVersionInfo(ppXAudio2, Flags, XAudio2Processor, ntddiVersion);
-    return WrapCreatedXAudio2(hr, ppXAudio2);
+    return WrapCreatedXAudio2(
+        ForwardSystemXAudio2(&SystemXAudio2::pXAudio2CreateWithVersionInfo, ppXAudio2, Flags, XAudio2Processor, ntddiVersion),
+        ppXAudio2);
 }
 
 HRESULT WINAPI Shim_XAudio2CreateWithSharedContexts(
@@ -354,48 +347,29 @@ HRESULT WINAPI Shim_XAudio2CreateWithSharedContexts(
         if (ppXAudio2) *ppXAudio2 = nullptr;
         return E_NOTIMPL;
     }
-    const HRESULT hr = sys.pXAudio2CreateWithSharedContexts(ppXAudio2, Flags, XAudio2Processor, pSharedContexts);
-    return WrapCreatedXAudio2(hr, ppXAudio2);
+    return WrapCreatedXAudio2(
+        sys.pXAudio2CreateWithSharedContexts(ppXAudio2, Flags, XAudio2Processor, pSharedContexts),
+        ppXAudio2);
 }
 
 HRESULT WINAPI Shim_CreateAudioReverb(IUnknown** ppApo) {
-    auto& sys = SystemXAudio2::Instance();
-    if (!sys.EnsureLoaded() || !sys.pCreateAudioReverb) {
-        return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
-    }
-    return sys.pCreateAudioReverb(ppApo);
+    return ForwardSystemXAudio2(&SystemXAudio2::pCreateAudioReverb, ppApo);
 }
 
 HRESULT WINAPI Shim_CreateAudioReverbV2_8(IUnknown** ppApo) {
-    auto& sys = SystemXAudio2::Instance();
-    if (!sys.EnsureLoaded() || !sys.pCreateAudioReverbV2_8) {
-        return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
-    }
-    return sys.pCreateAudioReverbV2_8(ppApo);
+    return ForwardSystemXAudio2(&SystemXAudio2::pCreateAudioReverbV2_8, ppApo);
 }
 
 HRESULT WINAPI Shim_CreateAudioVolumeMeter(IUnknown** ppApo) {
-    auto& sys = SystemXAudio2::Instance();
-    if (!sys.EnsureLoaded() || !sys.pCreateAudioVolumeMeter) {
-        return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
-    }
-    return sys.pCreateAudioVolumeMeter(ppApo);
+    return ForwardSystemXAudio2(&SystemXAudio2::pCreateAudioVolumeMeter, ppApo);
 }
 
 HRESULT WINAPI Shim_CreateFX(REFCLSID clsid, IUnknown** pEffect, const void* pInitDat, UINT32 InitDataByteSize) {
-    auto& sys = SystemXAudio2::Instance();
-    if (!sys.EnsureLoaded() || !sys.pCreateFX) {
-        return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
-    }
-    return sys.pCreateFX(clsid, pEffect, pInitDat, InitDataByteSize);
+    return ForwardSystemXAudio2(&SystemXAudio2::pCreateFX, clsid, pEffect, pInitDat, InitDataByteSize);
 }
 
 HRESULT WINAPI Shim_X3DAudioInitialize(UINT32 SpeakerChannelMask, float SpeedOfSound, BYTE* Instance) {
-    auto& sys = SystemXAudio2::Instance();
-    if (!sys.EnsureLoaded() || !sys.pX3DAudioInitialize) {
-        return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
-    }
-    return sys.pX3DAudioInitialize(SpeakerChannelMask, SpeedOfSound, Instance);
+    return ForwardSystemXAudio2(&SystemXAudio2::pX3DAudioInitialize, SpeakerChannelMask, SpeedOfSound, Instance);
 }
 
 void WINAPI Shim_X3DAudioCalculate(
@@ -405,10 +379,9 @@ void WINAPI Shim_X3DAudioCalculate(
     UINT32 Flags,
     X3DAUDIO_DSP_SETTINGS* pDSPSettings) {
     auto& sys = SystemXAudio2::Instance();
-    if (!sys.EnsureLoaded() || !sys.pX3DAudioCalculate) {
-        return;
+    if (sys.EnsureLoaded() && sys.pX3DAudioCalculate) {
+        sys.pX3DAudioCalculate(Instance, pListener, pEmitter, Flags, pDSPSettings);
     }
-    sys.pX3DAudioCalculate(Instance, pListener, pEmitter, Flags, pDSPSettings);
 }
 
 } // extern "C"

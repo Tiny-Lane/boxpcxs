@@ -104,7 +104,6 @@ $dllDirectSources = @(
     '..\translated\translated_pipeline_library.cpp',
     '..\translated\translated_pso_scheduler.cpp',
     '..\translated\translated_indirect_clamp.cpp',
-    '..\translated\translated_ambient_pass.cpp',
     '..\translated\translated_depth_plane_blit.cpp',
     '..\memory\scarlett_memory_domains.cpp',
     '..\memory\scarlett_translated_page_directory.cpp',

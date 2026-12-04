@@ -356,6 +356,15 @@ void DrawReadOnlyBadge(const char* label, const ImVec4& bgCol, const ImVec4& tex
     ImGui::PopStyleColor(4);
 }
 
+void DrawConsoleProfileBadge(const char* label, bool isXss, float uiScale) noexcept
+{
+    DrawReadOnlyBadge(
+        label,
+        isXss ? ImVec4(0.36f, 0.24f, 0.08f, 0.92f) : ImVec4(0.08f, 0.27f, 0.36f, 0.92f),
+        isXss ? ImVec4(1.00f, 0.82f, 0.40f, 1.00f) : ImVec4(0.45f, 0.94f, 1.00f, 1.00f),
+        uiScale);
+}
+
 // Lock-order rule: g_wndProcHookLock is always outer relative to F1ControlPanel::mutex_.
 struct WndProcHookEntry {
     HWND hwnd = nullptr;
@@ -466,7 +475,8 @@ DXGI_FORMAT NormalizeRtvFormat(DXGI_FORMAT format) noexcept
     }
 }
 
-bool ScaleClientPointToSwapchain(HWND hwnd, float& x, float& y, UINT swapW, UINT swapH) noexcept
+bool ScaleClientPointToSwapchain(HWND hwnd, float& x, float& y, UINT swapW, UINT swapH,
+                                 bool requireInsideOrCapture = false) noexcept
 {
     if (!hwnd || swapW == 0u || swapH == 0u) {
         return false;
@@ -477,14 +487,17 @@ bool ScaleClientPointToSwapchain(HWND hwnd, float& x, float& y, UINT swapW, UINT
     }
     const int cw = rc.right - rc.left;
     const int ch = rc.bottom - rc.top;
-    if (cw <= 0 || ch <= 0) {
+    if (cw <= 0 || ch <= 0 || (static_cast<UINT>(cw) == swapW && static_cast<UINT>(ch) == swapH)) {
         return false;
     }
-    if (static_cast<UINT>(cw) == swapW && static_cast<UINT>(ch) == swapH) {
-        return false;
+    if (requireInsideOrCapture) {
+        const bool inside = (x >= 0.0f && x < static_cast<float>(cw) && y >= 0.0f && y < static_cast<float>(ch));
+        if (!inside && ::GetCapture() != hwnd) {
+            return false;
+        }
     }
-    x = x * (static_cast<float>(swapW) / static_cast<float>(cw));
-    y = y * (static_cast<float>(swapH) / static_cast<float>(ch));
+    x *= static_cast<float>(swapW) / static_cast<float>(cw);
+    y *= static_cast<float>(swapH) / static_cast<float>(ch);
     return true;
 }
 
@@ -515,14 +528,10 @@ HRESULT EnsureF1HdrShaderBlobs() noexcept
     detail::ScopedSrwExclusive exclusiveLock(cache.lock);
     HRESULT hr = S_OK;
     if (!cache.ready) {
-        const auto& compiler = translated_detail::GetSystemD3DCompiler();
         const auto& serializer = translated_detail::GetSystemD3D12Serialize();
-        const auto compileFn = compiler.compile;
         const auto serVerFn = serializer.serializeVersioned;
         const auto serV1Fn = serializer.serializeV1;
-        if (FAILED(compiler.status) || !compileFn) {
-            hr = FAILED(compiler.status) ? compiler.status : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
-        } else if (FAILED(serializer.status) || (!serVerFn && !serV1Fn)) {
+        if (FAILED(serializer.status) || (!serVerFn && !serV1Fn)) {
             hr = FAILED(serializer.status) ? serializer.status : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
         }
         static constexpr char kF1HdrVs[] = R"(
@@ -604,17 +613,21 @@ float4 main(PS_INPUT input) : SV_Target {
     return float4(pq, outCol.a);
 }
 )";
-        ComPtr<ID3DBlob> vsBlob;
-        ComPtr<ID3DBlob> psBlob;
+        std::vector<uint8_t> vsBytes;
+        std::vector<uint8_t> psBytes;
         ComPtr<ID3DBlob> rsBlob;
         constexpr UINT kFlags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_WARNINGS_ARE_ERRORS;
-        if (SUCCEEDED(hr)) {
-            hr = compileFn(kF1HdrVs, sizeof(kF1HdrVs) - 1u, nullptr, nullptr, nullptr,
-                           "main", "vs_5_0", kFlags, 0u, vsBlob.GetAddressOf(), nullptr);
+        if (SUCCEEDED(hr) &&
+            !translated_detail::CompileOrLoadCachedDxbc(
+                "f1_overlay_hdr_vs", kF1HdrVs, sizeof(kF1HdrVs) - 1u,
+                "main", "vs_5_0", kFlags, nullptr, vsBytes)) {
+            hr = E_FAIL;
         }
-        if (SUCCEEDED(hr)) {
-            hr = compileFn(kF1HdrPs, sizeof(kF1HdrPs) - 1u, nullptr, nullptr, nullptr,
-                           "main", "ps_5_0", kFlags, 0u, psBlob.GetAddressOf(), nullptr);
+        if (SUCCEEDED(hr) &&
+            !translated_detail::CompileOrLoadCachedDxbc(
+                "f1_overlay_hdr_ps", kF1HdrPs, sizeof(kF1HdrPs) - 1u,
+                "main", "ps_5_0", kFlags, nullptr, psBytes)) {
+            hr = E_FAIL;
         }
         if (SUCCEEDED(hr)) {
             D3D12_DESCRIPTOR_RANGE descRange{};
@@ -675,13 +688,11 @@ float4 main(PS_INPUT input) : SV_Target {
                 hr = serV1Fn(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, rsBlob.GetAddressOf(), nullptr);
             }
         }
-        if (SUCCEEDED(hr) && vsBlob && psBlob && rsBlob) {
+        if (SUCCEEDED(hr) && !vsBytes.empty() && !psBytes.empty() && rsBlob) {
             try {
-                const auto* vb = static_cast<const uint8_t*>(vsBlob->GetBufferPointer());
-                const auto* pb = static_cast<const uint8_t*>(psBlob->GetBufferPointer());
                 const auto* rb = static_cast<const uint8_t*>(rsBlob->GetBufferPointer());
-                cache.vs.assign(vb, vb + vsBlob->GetBufferSize());
-                cache.ps.assign(pb, pb + psBlob->GetBufferSize());
+                cache.vs = std::move(vsBytes);
+                cache.ps = std::move(psBytes);
                 cache.rs.assign(rb, rb + rsBlob->GetBufferSize());
                 cache.ready = true;
             } catch (...) {
@@ -847,34 +858,24 @@ void F1ControlPanel::QueryOutputScalingLocked(DXGI_FORMAT concreteFormat,
                                               float& outMode,
                                               float& outSdrWhiteNits) const noexcept
 {
+    outMode = 0.0f;
+    outSdrWhiteNits = 80.0f;
     if (concreteFormat == DXGI_FORMAT_R16G16B16A16_FLOAT) {
         outMode = 2.0f;
-        outSdrWhiteNits =
-            (hasExplicitColorSpace_ && outputColorSpace_ == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
-                ? 200.0f
-                : 80.0f;
-        return;
-    }
-    if (concreteFormat == DXGI_FORMAT_R10G10B10A2_UNORM) {
+        if (hasExplicitColorSpace_ && outputColorSpace_ == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
+            outSdrWhiteNits = 200.0f;
+        }
+    } else if (concreteFormat == DXGI_FORMAT_R10G10B10A2_UNORM) {
         if (hasExplicitColorSpace_ &&
             (outputColorSpace_ == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
              outputColorSpace_ == DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020)) {
             outMode = 3.0f;
             outSdrWhiteNits = 200.0f;
-            return;
         }
-        outMode = 0.0f;
-        outSdrWhiteNits = 80.0f;
-        return;
-    }
-    if (concreteFormat == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
-        concreteFormat == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+    } else if (concreteFormat == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+               concreteFormat == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
         outMode = 1.0f;
-        outSdrWhiteNits = 80.0f;
-        return;
     }
-    outMode = 0.0f;
-    outSdrWhiteNits = 80.0f;
 }
 
 F1ControlPanel::~F1ControlPanel()
@@ -1408,25 +1409,12 @@ void F1ControlPanel::PollFallbackInputLocked(UINT width, UINT height) noexcept
         // ImGui_ImplWin32_NewFrame() emits unscaled client-rect coordinates when
         // MouseTrackedArea == 0 or window client rect differs from swapchain size.
         // Scale cursor coordinates into swapchain space whenever they differ.
-        if (foreground && targetHwnd) {
-            RECT rc{};
-            if (::GetClientRect(targetHwnd, &rc)) {
-                const int cw = rc.right - rc.left;
-                const int ch = rc.bottom - rc.top;
-                if (cw > 0 && ch > 0 &&
-                    (static_cast<UINT>(cw) != width || static_cast<UINT>(ch) != height)) {
-                    POINT pt{};
-                    if (::GetCursorPos(&pt) && ::ScreenToClient(targetHwnd, &pt)) {
-                        const bool insideClient = (pt.x >= 0 && pt.x < cw && pt.y >= 0 && pt.y < ch);
-                        if (insideClient || ::GetCapture() == targetHwnd) {
-                            const float mx = static_cast<float>(pt.x) *
-                                (static_cast<float>(width) / static_cast<float>(cw));
-                            const float my = static_cast<float>(pt.y) *
-                                (static_cast<float>(height) / static_cast<float>(ch));
-                            io.AddMousePosEvent(mx, my);
-                        }
-                    }
-                }
+        POINT pt{};
+        if (foreground && targetHwnd && ::GetCursorPos(&pt) && ::ScreenToClient(targetHwnd, &pt)) {
+            float mx = static_cast<float>(pt.x);
+            float my = static_cast<float>(pt.y);
+            if (ScaleClientPointToSwapchain(targetHwnd, mx, my, width, height, true)) {
+                io.AddMousePosEvent(mx, my);
             }
         }
         if (wndProcRecent) {
@@ -1635,24 +1623,21 @@ void F1ControlPanel::ApplyPanelStyleLocked() noexcept
     st.FramePadding = ImVec2(6.0f, 3.5f);
     st.ItemSpacing = ImVec2(8.0f, 5.0f);
 
-    ImVec4* c = st.Colors;
-    c[ImGuiCol_WindowBg]        = ImVec4(0.06f, 0.07f, 0.10f, 0.90f);
-    c[ImGuiCol_Border]          = ImVec4(0.24f, 0.62f, 0.80f, 0.45f);
-    c[ImGuiCol_TitleBg]         = ImVec4(0.08f, 0.10f, 0.14f, 0.95f);
-    c[ImGuiCol_TitleBgActive]   = ImVec4(0.09f, 0.16f, 0.23f, 0.98f);
-    c[ImGuiCol_FrameBg]         = ImVec4(0.12f, 0.15f, 0.21f, 0.85f);
-    c[ImGuiCol_FrameBgHovered]  = ImVec4(0.17f, 0.24f, 0.34f, 0.95f);
-    c[ImGuiCol_FrameBgActive]   = ImVec4(0.20f, 0.31f, 0.45f, 1.00f);
-    c[ImGuiCol_CheckMark]       = ImVec4(0.29f, 0.87f, 0.98f, 1.00f);
-    c[ImGuiCol_SliderGrab]      = ImVec4(0.24f, 0.76f, 0.92f, 0.95f);
-    c[ImGuiCol_SliderGrabActive]= ImVec4(0.36f, 0.90f, 1.00f, 1.00f);
-    c[ImGuiCol_Button]          = ImVec4(0.14f, 0.23f, 0.33f, 0.90f);
-    c[ImGuiCol_ButtonHovered]   = ImVec4(0.19f, 0.35f, 0.50f, 0.98f);
-    c[ImGuiCol_ButtonActive]    = ImVec4(0.24f, 0.46f, 0.65f, 1.00f);
-    c[ImGuiCol_Header]          = ImVec4(0.14f, 0.25f, 0.36f, 0.80f);
-    c[ImGuiCol_HeaderHovered]   = ImVec4(0.19f, 0.36f, 0.52f, 0.90f);
-    c[ImGuiCol_PlotLines]       = ImVec4(0.29f, 0.87f, 0.98f, 1.00f);
-    c[ImGuiCol_Separator]       = ImVec4(0.24f, 0.42f, 0.55f, 0.45f);
+    struct StyleColorEntry { ImGuiCol id; ImVec4 col; };
+    static const StyleColorEntry kStyleColors[] = {
+        {ImGuiCol_WindowBg,         {0.06f, 0.07f, 0.10f, 0.90f}}, {ImGuiCol_Border,           {0.24f, 0.62f, 0.80f, 0.45f}},
+        {ImGuiCol_TitleBg,          {0.08f, 0.10f, 0.14f, 0.95f}}, {ImGuiCol_TitleBgActive,    {0.09f, 0.16f, 0.23f, 0.98f}},
+        {ImGuiCol_FrameBg,          {0.12f, 0.15f, 0.21f, 0.85f}}, {ImGuiCol_FrameBgHovered,   {0.17f, 0.24f, 0.34f, 0.95f}},
+        {ImGuiCol_FrameBgActive,    {0.20f, 0.31f, 0.45f, 1.00f}}, {ImGuiCol_CheckMark,        {0.29f, 0.87f, 0.98f, 1.00f}},
+        {ImGuiCol_SliderGrab,       {0.24f, 0.76f, 0.92f, 0.95f}}, {ImGuiCol_SliderGrabActive, {0.36f, 0.90f, 1.00f, 1.00f}},
+        {ImGuiCol_Button,           {0.14f, 0.23f, 0.33f, 0.90f}}, {ImGuiCol_ButtonHovered,    {0.19f, 0.35f, 0.50f, 0.98f}},
+        {ImGuiCol_ButtonActive,     {0.24f, 0.46f, 0.65f, 1.00f}}, {ImGuiCol_Header,           {0.14f, 0.25f, 0.36f, 0.80f}},
+        {ImGuiCol_HeaderHovered,    {0.19f, 0.36f, 0.52f, 0.90f}}, {ImGuiCol_PlotLines,        {0.29f, 0.87f, 0.98f, 1.00f}},
+        {ImGuiCol_Separator,        {0.24f, 0.42f, 0.55f, 0.45f}},
+    };
+    for (const auto& entry : kStyleColors) {
+        st.Colors[entry.id] = entry.col;
+    }
 }
 
 void F1ControlPanel::DrawCompactOverlayLocked(UINT width, UINT height,
@@ -1687,14 +1672,7 @@ void F1ControlPanel::DrawCompactOverlayLocked(UINT width, UINT height,
         // Console profile badge + scene tag.
         if (config_.overlayShowConsoleProfile) {
             const ConsoleHardwareSpecs specs = GetActiveConsoleHardwareSpecs();
-            const bool isXss = (specs.profile == ConsoleProfile::XSS);
-            const ImVec4 badgeBg = isXss
-                ? ImVec4(0.36f, 0.24f, 0.08f, 0.92f)
-                : ImVec4(0.08f, 0.27f, 0.36f, 0.92f);
-            const ImVec4 badgeFg = isXss
-                ? ImVec4(1.00f, 0.82f, 0.40f, 1.00f)
-                : ImVec4(0.45f, 0.94f, 1.00f, 1.00f);
-            DrawReadOnlyBadge(specs.profileName, badgeBg, badgeFg, uiScale);
+            DrawConsoleProfileBadge(specs.profileName, specs.profile == ConsoleProfile::XSS, uiScale);
             ImGui::SameLine(0.0f, 6.0f * uiScale);
             ImGui::TextColored(
                 data.is3d ? ImVec4(0.42f, 0.94f, 1.00f, 1.00f) : ImVec4(1.00f, 0.86f, 0.42f, 1.00f),
@@ -1908,19 +1886,11 @@ void F1ControlPanel::DrawControlPanelLocked(UINT width, UINT height,
         // -------------------------------------------------------------------------
         {
             const ConsoleHardwareSpecs specs = GetActiveConsoleHardwareSpecs();
-            const bool isXss = (specs.profile == ConsoleProfile::XSS);
             char profileBadge[64]{};
             std::snprintf(profileBadge, sizeof(profileBadge), "%s (%s %.0f GiB)",
-                          specs.profileName,
-                          specs.codename,
+                          specs.profileName, specs.codename,
                           static_cast<double>(specs.totalMemoryBytes) / (1024.0 * 1024.0 * 1024.0));
-            const ImVec4 profBg = isXss
-                ? ImVec4(0.35f, 0.23f, 0.07f, 0.90f)
-                : ImVec4(0.08f, 0.26f, 0.36f, 0.90f);
-            const ImVec4 profFg = isXss
-                ? ImVec4(1.00f, 0.84f, 0.42f, 1.00f)
-                : ImVec4(0.48f, 0.95f, 1.00f, 1.00f);
-            DrawReadOnlyBadge(profileBadge, profBg, profFg, uiScale);
+            DrawConsoleProfileBadge(profileBadge, specs.profile == ConsoleProfile::XSS, uiScale);
 
             ImGui::SameLine(0.0f, 6.0f * uiScale);
             char qualBadge[64]{};
@@ -2025,30 +1995,22 @@ void F1ControlPanel::DrawControlPanelLocked(UINT width, UINT height,
             ImGui::BeginDisabled(true);
         }
         if (ImGui::BeginTable("##overlay_checks", 2, ImGuiTableFlags_SizingStretchSame)) {
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            cfgDirty |= ImGui::Checkbox("FPS & Frame Graph", &config_.overlayShowPerfGraph);
-            ImGui::TableSetColumnIndex(1);
-            cfgDirty |= ImGui::Checkbox("CPU / GPU & Busy %", &config_.overlayShowCpuGpu);
-
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            cfgDirty |= ImGui::Checkbox("Draw / Disp / Mesh", &config_.overlayShowDraws);
-            ImGui::TableSetColumnIndex(1);
-            cfgDirty |= ImGui::Checkbox("DXGI VRAM & ReBAR", &config_.overlayShowVram);
-
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            cfgDirty |= ImGui::Checkbox("Process Memory", &config_.overlayShowProcessMem);
-            ImGui::TableSetColumnIndex(1);
-            cfgDirty |= ImGui::Checkbox("UMA Sync & Cache", &config_.overlayShowUmaStats);
-
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            cfgDirty |= ImGui::Checkbox("Upscaler Status", &config_.overlayShowUpscaler);
-            ImGui::TableSetColumnIndex(1);
-            cfgDirty |= ImGui::Checkbox("Console Badge", &config_.overlayShowConsoleProfile);
-
+            struct OverlayCheck { const char* label; bool* flag; };
+            const OverlayCheck checks[] = {
+                {"FPS & Frame Graph",  &config_.overlayShowPerfGraph},
+                {"CPU / GPU & Busy %", &config_.overlayShowCpuGpu},
+                {"Draw / Disp / Mesh", &config_.overlayShowDraws},
+                {"DXGI VRAM & ReBAR",  &config_.overlayShowVram},
+                {"Process Memory",     &config_.overlayShowProcessMem},
+                {"UMA Sync & Cache",   &config_.overlayShowUmaStats},
+                {"Upscaler Status",    &config_.overlayShowUpscaler},
+                {"Console Badge",      &config_.overlayShowConsoleProfile},
+            };
+            for (size_t i = 0u; i < std::size(checks); ++i) {
+                if ((i & 1u) == 0u) ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(static_cast<int>(i & 1u));
+                cfgDirty |= ImGui::Checkbox(checks[i].label, checks[i].flag);
+            }
             ImGui::EndTable();
         }
         if (overlayChecksDisabled) {

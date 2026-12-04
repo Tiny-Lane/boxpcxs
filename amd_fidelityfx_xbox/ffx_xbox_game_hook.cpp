@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -17,8 +18,11 @@
 #include <cstring>
 #include <cwchar>
 #include <mutex>
+#include <string>
+#include <string_view>
 
 #include "ffx_xbox_game_hook.h"
+#include "../common/pc_compat_config.h"
 #include "../common/runtime_context.h"
 
 namespace pc_compat::ffx_xbox {
@@ -141,65 +145,38 @@ void StoreSharpnessOverride(float v) noexcept
     g_ctrl.sharpnessBits.store(bits, std::memory_order_relaxed);
 }
 
-bool EqualsIgnoreCaseAscii(const char* a, const char* b) noexcept
-{
-    if (!a || !b) {
-        return false;
-    }
-    while (*a != '\0' && *b != '\0') {
-        const char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a + ('a' - 'A')) : *a;
-        const char cb = (*b >= 'A' && *b <= 'Z') ? static_cast<char>(*b + ('a' - 'A')) : *b;
-        if (ca != cb) {
-            return false;
-        }
-        ++a;
-        ++b;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
-bool ParseBoolString(const char* s, bool& outVal) noexcept
-{
-    if (!s || s[0] == '\0') {
-        return false;
-    }
-    if (EqualsIgnoreCaseAscii(s, "1") || EqualsIgnoreCaseAscii(s, "true") ||
-        EqualsIgnoreCaseAscii(s, "on") || EqualsIgnoreCaseAscii(s, "yes")) {
-        outVal = true;
-        return true;
-    }
-    if (EqualsIgnoreCaseAscii(s, "0") || EqualsIgnoreCaseAscii(s, "false") ||
-        EqualsIgnoreCaseAscii(s, "off") || EqualsIgnoreCaseAscii(s, "no")) {
-        outVal = false;
-        return true;
-    }
-    return false;
-}
-
 // Parses case-insensitive upscaler mode values shared with pc_compat_config.h
 // (Auto, FSR, Off, plus FFX shim Bypass/Passthrough and numeric/INI forms).
-bool ParseModeString(const char* s, FsrControlMode& outMode) noexcept
+bool ParseModeString(std::string_view text, FsrControlMode& outMode) noexcept
 {
-    if (!s || s[0] == '\0') {
+    const std::string_view t = pc_compat::detail::TrimAscii(text);
+    if (t.empty()) {
         return false;
     }
-    if (EqualsIgnoreCaseAscii(s, "auto")) {
+    pc_compat::UpscalerMode commonMode = pc_compat::UpscalerMode::Off;
+    if (pc_compat::ParseUpscalerMode(t, commonMode)) {
+        outMode = (commonMode == pc_compat::UpscalerMode::FSR)
+            ? FsrControlMode::Fsr
+            : FsrControlMode::Off;
+        return true;
+    }
+    if (pc_compat::detail::EqualsIgnoreCaseAscii(t, "auto")) {
         outMode = FsrControlMode::Auto;
         return true;
     }
-    if (EqualsIgnoreCaseAscii(s, "fsr") || EqualsIgnoreCaseAscii(s, "fsr3") ||
-        EqualsIgnoreCaseAscii(s, "fsr4") || EqualsIgnoreCaseAscii(s, "on") ||
-        EqualsIgnoreCaseAscii(s, "1")) {
+    if (pc_compat::detail::EqualsIgnoreCaseAscii(t, "fsr3") ||
+        pc_compat::detail::EqualsIgnoreCaseAscii(t, "fsr4") ||
+        pc_compat::detail::EqualsIgnoreCaseAscii(t, "on")) {
         outMode = FsrControlMode::Fsr;
         return true;
     }
-    if (EqualsIgnoreCaseAscii(s, "off") || EqualsIgnoreCaseAscii(s, "none") ||
-        EqualsIgnoreCaseAscii(s, "disabled") || EqualsIgnoreCaseAscii(s, "0") ||
-        EqualsIgnoreCaseAscii(s, "native_engine")) {
+    if (pc_compat::detail::EqualsIgnoreCaseAscii(t, "disabled") ||
+        pc_compat::detail::EqualsIgnoreCaseAscii(t, "native_engine")) {
         outMode = FsrControlMode::Off;
         return true;
     }
-    if (EqualsIgnoreCaseAscii(s, "bypass") || EqualsIgnoreCaseAscii(s, "passthrough")) {
+    if (pc_compat::detail::EqualsIgnoreCaseAscii(t, "bypass") ||
+        pc_compat::detail::EqualsIgnoreCaseAscii(t, "passthrough")) {
         outMode = FsrControlMode::Bypass;
         return true;
     }
@@ -209,61 +186,64 @@ bool ParseModeString(const char* s, FsrControlMode& outMode) noexcept
 // Parses case-insensitive quality presets emitted by pc_compat_settings.ini /
 // launch_mapped.ps1 (Native, Quality, Balanced, Performance, UltraPerformance)
 // as well as pc_compat_upscaler.ini names (native_aa, ultra_performance) and 0..4.
-bool ParseQualityString(const char* s, FsrQualityPreset& outQuality) noexcept
+bool ParseQualityString(std::string_view text, FsrQualityPreset& outQuality) noexcept
 {
-    if (!s || s[0] == '\0') {
+    const std::string_view t = pc_compat::detail::TrimAscii(text);
+    if (t.empty()) {
         return false;
     }
-    if (EqualsIgnoreCaseAscii(s, "native") || EqualsIgnoreCaseAscii(s, "native_aa") ||
-        EqualsIgnoreCaseAscii(s, "nativeaa") || EqualsIgnoreCaseAscii(s, "0")) {
+    pc_compat::UpscalerQuality commonQuality = pc_compat::UpscalerQuality::Quality;
+    if (pc_compat::ParseUpscalerQuality(t, commonQuality)) {
+        switch (commonQuality) {
+        case pc_compat::UpscalerQuality::Native:
+            outQuality = FsrQualityPreset::NativeAA;
+            return true;
+        case pc_compat::UpscalerQuality::Quality:
+            outQuality = FsrQualityPreset::Quality;
+            return true;
+        case pc_compat::UpscalerQuality::Balanced:
+            outQuality = FsrQualityPreset::Balanced;
+            return true;
+        case pc_compat::UpscalerQuality::Performance:
+            outQuality = FsrQualityPreset::Performance;
+            return true;
+        case pc_compat::UpscalerQuality::UltraPerformance:
+            outQuality = FsrQualityPreset::UltraPerformance;
+            return true;
+        default:
+            break;
+        }
+    }
+    if (pc_compat::detail::EqualsIgnoreCaseAscii(t, "native_aa") ||
+        pc_compat::detail::EqualsIgnoreCaseAscii(t, "nativeaa")) {
         outQuality = FsrQualityPreset::NativeAA;
         return true;
     }
-    if (EqualsIgnoreCaseAscii(s, "quality") || EqualsIgnoreCaseAscii(s, "1")) {
-        outQuality = FsrQualityPreset::Quality;
-        return true;
-    }
-    if (EqualsIgnoreCaseAscii(s, "balanced") || EqualsIgnoreCaseAscii(s, "2")) {
-        outQuality = FsrQualityPreset::Balanced;
-        return true;
-    }
-    if (EqualsIgnoreCaseAscii(s, "performance") || EqualsIgnoreCaseAscii(s, "perf") ||
-        EqualsIgnoreCaseAscii(s, "3")) {
+    if (pc_compat::detail::EqualsIgnoreCaseAscii(t, "perf")) {
         outQuality = FsrQualityPreset::Performance;
         return true;
     }
-    if (EqualsIgnoreCaseAscii(s, "ultra_performance") || EqualsIgnoreCaseAscii(s, "ultraperformance") ||
-        EqualsIgnoreCaseAscii(s, "ultra_perf") || EqualsIgnoreCaseAscii(s, "4")) {
+    if (pc_compat::detail::EqualsIgnoreCaseAscii(t, "ultra_perf")) {
         outQuality = FsrQualityPreset::UltraPerformance;
         return true;
     }
     return false;
 }
 
-void TrimAsciiInPlace(char*& begin, char*& end) noexcept
+void ApplyConfigKeyValue(std::string_view key, std::string_view val) noexcept
 {
-    while (begin < end && (*begin == ' ' || *begin == '\t' || *begin == '\r' || *begin == '\n')) {
-        ++begin;
-    }
-    while (end > begin && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) {
-        --end;
-    }
-    *end = '\0';
-}
-
-void ApplyConfigKeyValue(const char* key, const char* val) noexcept
-{
-    if (!key || !val) {
+    if (key.empty() || val.empty()) {
         return;
     }
-    if (EqualsIgnoreCaseAscii(key, "mode")) {
+    if (pc_compat::detail::EqualsIgnoreCaseAscii(key, "mode")) {
         FsrControlMode m = FsrControlMode::Auto;
         if (ParseModeString(val, m)) {
             g_ctrl.mode.store(static_cast<uint32_t>(m), std::memory_order_relaxed);
         }
         return;
     }
-    if (EqualsIgnoreCaseAscii(key, "quality") || EqualsIgnoreCaseAscii(key, "quality_preset")) {
+    if (pc_compat::detail::EqualsIgnoreCaseAscii(key, "quality") ||
+        pc_compat::detail::EqualsIgnoreCaseAscii(key, "quality_preset")) {
         FsrQualityPreset q = FsrQualityPreset::Quality;
         if (ParseQualityString(val, q)) {
             g_ctrl.quality.store(static_cast<uint32_t>(q), std::memory_order_relaxed);
@@ -273,37 +253,38 @@ void ApplyConfigKeyValue(const char* key, const char* val) noexcept
         }
         return;
     }
-    if (EqualsIgnoreCaseAscii(key, "sharpness")) {
-        if (EqualsIgnoreCaseAscii(val, "default") || EqualsIgnoreCaseAscii(val, "game") ||
-            EqualsIgnoreCaseAscii(val, "auto")) {
+    if (pc_compat::detail::EqualsIgnoreCaseAscii(key, "sharpness")) {
+        if (pc_compat::detail::EqualsIgnoreCaseAscii(val, "default") ||
+            pc_compat::detail::EqualsIgnoreCaseAscii(val, "game") ||
+            pc_compat::detail::EqualsIgnoreCaseAscii(val, "auto")) {
             StoreSharpnessOverride(-1.0f);
         } else {
-            char* endPtr = nullptr;
-            const float f = std::strtof(val, &endPtr);
-            if (endPtr != val) {
+            float f = 0.0f;
+            const auto res = std::from_chars(val.data(), val.data() + val.size(), f);
+            if (res.ec == std::errc{} && res.ptr != val.data()) {
                 StoreSharpnessOverride(f);
             }
         }
         return;
     }
-    if (EqualsIgnoreCaseAscii(key, "force_fallback")) {
+    if (pc_compat::detail::EqualsIgnoreCaseAscii(key, "force_fallback")) {
         bool b = false;
-        if (ParseBoolString(val, b)) {
+        if (pc_compat::ParseBoolValue(val, b)) {
             g_ctrl.forceFallback.store(b, std::memory_order_relaxed);
         }
         return;
     }
-    if (EqualsIgnoreCaseAscii(key, "hook_game")) {
+    if (pc_compat::detail::EqualsIgnoreCaseAscii(key, "hook_game")) {
         bool b = true;
-        if (ParseBoolString(val, b)) {
+        if (pc_compat::ParseBoolValue(val, b)) {
             g_ctrl.hookGame.store(b, std::memory_order_relaxed);
         }
         return;
     }
-    if (EqualsIgnoreCaseAscii(key, "rt_pool_mb")) {
-        char* endPtr = nullptr;
-        const unsigned long mb = std::strtoul(val, &endPtr, 10);
-        if (endPtr != val && mb >= 297ul && mb <= 1008ul) {
+    if (pc_compat::detail::EqualsIgnoreCaseAscii(key, "rt_pool_mb")) {
+        unsigned long mb = 0ul;
+        const auto res = std::from_chars(val.data(), val.data() + val.size(), mb, 10);
+        if (res.ec == std::errc{} && res.ptr != val.data() && mb >= 297ul && mb <= 1008ul) {
             g_ctrl.rtPoolOverrideMb.store(static_cast<uint32_t>(mb), std::memory_order_relaxed);
         }
         return;
@@ -346,89 +327,47 @@ void LoadIniFileIfPresent() noexcept
     if (g_ctrl.configPathW[0] == L'\0') {
         return;
     }
-    HANDLE h = ::CreateFileW(
+    pc_compat::detail::ScopedWinHandle h(::CreateFileW(
         g_ctrl.configPathW,
         GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr,
         OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
+        nullptr));
+    if (h.handle == INVALID_HANDLE_VALUE) {
         return;
     }
     char buf[4096]{};
     DWORD bytesRead = 0u;
-    const BOOL ok = ::ReadFile(h, buf, static_cast<DWORD>(sizeof(buf) - 1u), &bytesRead, nullptr);
-    ::CloseHandle(h);
+    const BOOL ok = ::ReadFile(h.handle, buf, static_cast<DWORD>(sizeof(buf) - 1u), &bytesRead, nullptr);
+    h.Reset();
     if (!ok || bytesRead == 0u) {
         return;
     }
-    buf[bytesRead] = '\0';
-
-    bool inFsrSection = true;
-    char* p = buf;
-    while (*p != '\0') {
-        char* lineStart = p;
-        while (*p != '\0' && *p != '\n' && *p != '\r') {
-            ++p;
-        }
-        char* lineEnd = p;
-        while (*p == '\n' || *p == '\r') {
-            ++p;
-        }
-        TrimAsciiInPlace(lineStart, lineEnd);
-        if (lineStart >= lineEnd || *lineStart == '#' || *lineStart == ';') {
-            continue;
-        }
-        if (*lineStart == '[' && lineEnd[-1] == ']') {
-            char* secStart = lineStart + 1;
-            char* secEnd = lineEnd - 1;
-            TrimAsciiInPlace(secStart, secEnd);
-            inFsrSection = EqualsIgnoreCaseAscii(secStart, "fsr") ||
-                           EqualsIgnoreCaseAscii(secStart, "upscaler");
-            continue;
-        }
-        if (!inFsrSection) {
-            continue;
-        }
-        char* eq = std::strchr(lineStart, '=');
-        if (!eq) {
-            continue;
-        }
-        char* keyStart = lineStart;
-        char* keyEnd = eq;
-        char* valStart = eq + 1;
-        char* valEnd = lineEnd;
-        TrimAsciiInPlace(keyStart, keyEnd);
-        TrimAsciiInPlace(valStart, valEnd);
-        ApplyConfigKeyValue(keyStart, valStart);
-    }
+    pc_compat::detail::ForEachIniEntry(
+        std::string_view(buf, bytesRead),
+        false,
+        [](std::string_view section, std::string_view key, std::string_view val) noexcept {
+            const bool inFsrSection = section.empty() ||
+                pc_compat::detail::EqualsIgnoreCaseAscii(section, "fsr") ||
+                pc_compat::detail::EqualsIgnoreCaseAscii(section, "upscaler");
+            if (inFsrSection) {
+                ApplyConfigKeyValue(key, val);
+            }
+        });
 }
 
-void LoadEnvVar(const wchar_t* name, const char* keyName) noexcept
+void LoadEnvVar(const wchar_t* name, std::string_view keyName) noexcept
 {
-    wchar_t wbuf[128]{};
-    const DWORD len = ::GetEnvironmentVariableW(name, wbuf, static_cast<DWORD>(ARRAYSIZE(wbuf)));
-    if (len == 0u || len >= ARRAYSIZE(wbuf)) {
+    std::wstring raw;
+    if (!pc_compat::detail::ReadEnvWide(name, raw)) {
         return;
     }
-    wbuf[len] = L'\0';
-    char abuf[128]{};
-    size_t n = 0u;
-    for (DWORD i = 0u; i < len && n + 1u < sizeof(abuf); ++i) {
-        if (wbuf[i] < 128u) {
-            abuf[n++] = static_cast<char>(wbuf[i]);
-        }
-    }
-    abuf[n] = '\0';
-    if (n > 0u) {
-        char* begin = abuf;
-        char* end = abuf + n;
-        TrimAsciiInPlace(begin, end);
-        if (begin < end) {
-            ApplyConfigKeyValue(keyName, begin);
-        }
+    const std::string ascii = pc_compat::detail::WideToAsciiLossy(raw);
+    const std::string_view trimmed = pc_compat::detail::TrimAscii(ascii);
+    if (!trimmed.empty()) {
+        ApplyConfigKeyValue(keyName, trimmed);
     }
 }
 

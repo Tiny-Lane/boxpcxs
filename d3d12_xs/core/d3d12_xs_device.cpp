@@ -503,6 +503,16 @@ D3D12_RESOURCE_ALLOCATION_INFO ComputeSingleScarlettAllocationInfo(
         result = self->desktop->GetResourceAllocationInfo(visibleMask, 1, &desktopDesc);
     }
     if (hasTiledAllocation && result.SizeInBytes != UINT64_MAX) {
+        const auto traceTiledAdjust = [&](UINT traceIndex, UINT64 newBytes, UINT64 newAlign) noexcept {
+            pc_compat::Trace("[pc_compat] Scarlett tiled allocation #%u width=%llu height=%u depth=%u mips=%u "
+                             "format=%u layout=0x%X req_align=%llu desktop=(%llu,%llu) -> (%llu,%llu)",
+                             traceIndex + 1u, static_cast<unsigned long long>(requestedDesc.Width),
+                             requestedDesc.Height, static_cast<UINT>(requestedDesc.DepthOrArraySize),
+                             static_cast<UINT>(requestedDesc.MipLevels), static_cast<UINT>(requestedDesc.Format),
+                             static_cast<UINT>(requestedDesc.Layout), static_cast<unsigned long long>(requestedDesc.Alignment),
+                             static_cast<unsigned long long>(result.SizeInBytes), static_cast<unsigned long long>(result.Alignment),
+                             static_cast<unsigned long long>(newBytes), static_cast<unsigned long long>(newAlign));
+        };
         if (requestedDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
             requestedDesc.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) {
             // Streamed 4 KiB tiled 2D textures must match Scarlett RDNA2 exact page counts
@@ -512,23 +522,9 @@ D3D12_RESOURCE_ALLOCATION_INFO ComputeSingleScarlettAllocationInfo(
                 static std::atomic<UINT> s_tiledAllocTraceCount{0u};
                 const UINT traceIndex = s_tiledAllocTraceCount.fetch_add(1u, std::memory_order_relaxed);
                 if (traceIndex < 64u) {
-                    pc_compat::Trace("[pc_compat] Scarlett tiled allocation #%u width=%llu height=%u depth=%u mips=%u "
-                                     "format=%u layout=0x%X req_align=%llu desktop=(%llu,%llu) -> (%llu,%llu)",
-                                     traceIndex + 1u,
-                                     static_cast<unsigned long long>(requestedDesc.Width),
-                                     requestedDesc.Height,
-                                     static_cast<UINT>(requestedDesc.DepthOrArraySize),
-                                     static_cast<UINT>(requestedDesc.MipLevels),
-                                     static_cast<UINT>(requestedDesc.Format),
-                                     static_cast<UINT>(requestedDesc.Layout),
-                                     static_cast<unsigned long long>(requestedDesc.Alignment),
-                                     static_cast<unsigned long long>(result.SizeInBytes),
-                                     static_cast<unsigned long long>(result.Alignment),
-                                     static_cast<unsigned long long>(tiledAllocation.SizeInBytes),
-                                     static_cast<unsigned long long>(tiledAllocation.Alignment));
+                    traceTiledAdjust(traceIndex, tiledAllocation.SizeInBytes, tiledAllocation.Alignment);
                 }
-                result.Alignment = tiledAllocation.Alignment;
-                result.SizeInBytes = tiledAllocation.SizeInBytes;
+                result = tiledAllocation;
             }
         } else {
             const UINT64 effectiveAlignment = (std::max)(result.Alignment, tiledAllocation.Alignment);
@@ -538,24 +534,11 @@ D3D12_RESOURCE_ALLOCATION_INFO ComputeSingleScarlettAllocationInfo(
             if (result.SizeInBytes < minBytes || result.Alignment < effectiveAlignment) {
                 static std::atomic<UINT> s_tiledAlloc3dTraceCount{0u};
                 const UINT traceIndex = s_tiledAlloc3dTraceCount.fetch_add(1u, std::memory_order_relaxed);
+                const UINT64 finalBytes = (std::max)(result.SizeInBytes, minBytes);
                 if (traceIndex < 64u || requestedDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
-                    pc_compat::Trace("[pc_compat] Scarlett tiled allocation #%u width=%llu height=%u depth=%u mips=%u "
-                                     "format=%u layout=0x%X req_align=%llu desktop=(%llu,%llu) -> (%llu,%llu)",
-                                     traceIndex + 1u,
-                                     static_cast<unsigned long long>(requestedDesc.Width),
-                                     requestedDesc.Height,
-                                     static_cast<UINT>(requestedDesc.DepthOrArraySize),
-                                     static_cast<UINT>(requestedDesc.MipLevels),
-                                     static_cast<UINT>(requestedDesc.Format),
-                                     static_cast<UINT>(requestedDesc.Layout),
-                                     static_cast<unsigned long long>(requestedDesc.Alignment),
-                                     static_cast<unsigned long long>(result.SizeInBytes),
-                                     static_cast<unsigned long long>(result.Alignment),
-                                     static_cast<unsigned long long>((std::max)(result.SizeInBytes, minBytes)),
-                                     static_cast<unsigned long long>(effectiveAlignment));
+                    traceTiledAdjust(traceIndex, finalBytes, effectiveAlignment);
                 }
-                result.Alignment = effectiveAlignment;
-                result.SizeInBytes = (std::max)(result.SizeInBytes, minBytes);
+                result = {finalBytes, effectiveAlignment};
             }
         }
     }
@@ -852,9 +835,6 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
         std::shared_ptr<device_detail::DeviceFastState> fastOwner =
             device_detail::GetOrCreateDeviceFastStateShared(self);
         device_detail::DeviceFastState* fast = fastOwner.get();
-        if (fast && self->desktop) {
-            fast->EnsureDetilePsoWarmupStarted(self->desktop.Get());
-        }
         std::shared_ptr<void> syntheticMirrorGuard;
         const auto applyVisiblePrefixOptions = [&]() noexcept {
             if (bridgeDesc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
@@ -1595,6 +1575,67 @@ inline void FinalizeCreatedDesktopResource(
     }
 }
 
+template <typename CreateFn>
+HRESULT CreateDesktopResourceWithClearRetry(
+    ScarlettDevice* self,
+    const char* methodName,
+    void* callerAddr,
+    const D3D12_RESOURCE_DESC* pDesc,
+    D3D12_RESOURCE_STATES initialState,
+    const D3D12_CLEAR_VALUE* pOptimizedClearValue,
+    bool heapAllowsImplicitUav,
+    bool wrapAndFinalize,
+    bool accountVram,
+    REFIID riid,
+    void** ppvResource,
+    CreateFn&& createFn) noexcept
+{
+    D3D12_RESOURCE_DESC sanitizedDesc{};
+    const D3D12_RESOURCE_DESC* effectiveDesc = pDesc;
+    D3D12_CLEAR_VALUE synthClear{};
+    const D3D12_CLEAR_VALUE* effectiveClear = pOptimizedClearValue;
+    bool synthesized = false;
+    bool addedImplicitUav = false;
+    PrepareDesktopResourceDescAndClear(
+        *self->desktop.Get(), pDesc, pOptimizedClearValue,
+        sanitizedDesc, effectiveDesc, synthClear, effectiveClear, synthesized,
+        heapAllowsImplicitUav, &addedImplicitUav);
+    const bool managedAttachment = wrapAndFinalize && IsManagedAttachmentDesc(heapAllowsImplicitUav, effectiveDesc);
+    // Managed RT/DS attachments always start in COMMON and carry the restore-common tag
+    // so ClearRenderTargetView/ClearDepthStencilView and CommandListTextureStates stay coherent.
+    const D3D12_RESOURCE_STATES sanitizedInitialState = managedAttachment
+        ? D3D12_RESOURCE_STATE_COMMON
+        : pc_compat::SanitizeScarlettInitialResourceState(initialState);
+    const auto attempt = [&](const D3D12_CLEAR_VALUE* clearVal) noexcept -> HRESULT {
+        if (ppvResource) *ppvResource = nullptr;
+        return createFn(effectiveDesc, sanitizedInitialState, clearVal);
+    };
+    HRESULT hr = createFn(effectiveDesc, sanitizedInitialState, effectiveClear);
+    bool retriedOom = false;
+    if (hr == E_OUTOFMEMORY && device_detail::TryReclaimVramOnOom(self)) [[unlikely]] {
+        retriedOom = true;
+        hr = attempt(effectiveClear);
+    }
+    if (FAILED(hr) && addedImplicitUav && effectiveDesc == &sanitizedDesc) {
+        sanitizedDesc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+            static_cast<UINT>(sanitizedDesc.Flags) &
+            ~static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+        hr = attempt(effectiveClear);
+    }
+    if (FAILED(hr) && synthesized) {
+        hr = attempt(nullptr);
+        if (hr == E_OUTOFMEMORY && !retriedOom && device_detail::TryReclaimVramOnOom(self)) [[unlikely]] {
+            retriedOom = true;
+            hr = attempt(nullptr);
+        }
+    }
+    if (wrapAndFinalize && SUCCEEDED(hr) && ppvResource && *ppvResource) {
+        FinalizeCreatedDesktopResource(self, pDesc, managedAttachment, accountVram, riid, ppvResource);
+    }
+    device_detail::MaybeLogDeviceFatalFailure(self, methodName, hr, callerAddr, retriedOom);
+    return hr;
+}
+
 HRESULT STDMETHODCALLTYPE CreateCommittedResourceWithClear(
     ScarlettDevice* self,
     const D3D12_HEAP_PROPERTIES* pHeapProperties,
@@ -1605,73 +1646,23 @@ HRESULT STDMETHODCALLTYPE CreateCommittedResourceWithClear(
     REFIID riidResource,
     void** ppvResource)
 {
-    void* const callerAddr = _ReturnAddress();
-    D3D12_RESOURCE_DESC sanitizedDesc{};
-    const D3D12_RESOURCE_DESC* effectiveDesc = pDesc;
-    D3D12_CLEAR_VALUE synthClear{};
-    const D3D12_CLEAR_VALUE* effectiveClear = pOptimizedClearValue;
-    bool synthesized = false;
+    const D3D12_HEAP_FLAGS sanitizedHeapFlags = pc_compat::SanitizeScarlettHeapFlags(HeapFlags);
     const bool heapAllowsImplicitUav =
         pHeapProperties != nullptr && HeapTypeAllowsManagedAttachment(pHeapProperties->Type);
-    bool addedImplicitUav = false;
-    PrepareDesktopResourceDescAndClear(
-        *self->desktop.Get(), pDesc, pOptimizedClearValue,
-        sanitizedDesc, effectiveDesc, synthClear, effectiveClear, synthesized,
-        heapAllowsImplicitUav, &addedImplicitUav);
-    const D3D12_HEAP_FLAGS sanitizedHeapFlags = pc_compat::SanitizeScarlettHeapFlags(HeapFlags);
-    const bool managedAttachment = IsManagedAttachmentDesc(heapAllowsImplicitUav, effectiveDesc);
-    // Managed RT/DS attachments always start in COMMON and carry the restore-common tag
-    // so ClearRenderTargetView/ClearDepthStencilView and CommandListTextureStates stay coherent.
-    const D3D12_RESOURCE_STATES sanitizedInitialState = managedAttachment
-        ? D3D12_RESOURCE_STATE_COMMON
-        : pc_compat::SanitizeScarlettInitialResourceState(InitialResourceState);
-    const auto createCommitted = [&](const D3D12_CLEAR_VALUE* clearVal) noexcept -> HRESULT {
-        if (pHeapProperties && pDesc && effectiveDesc) {
-            return pc_compat::CreateCommittedResourcePreferPackedHdrCast(
-                *self->desktop.Get(), *pHeapProperties, sanitizedHeapFlags, *effectiveDesc,
-                sanitizedInitialState, clearVal, pDesc->Format, riidResource, ppvResource);
-        }
-        return self->desktop->CreateCommittedResource(
-            pHeapProperties, sanitizedHeapFlags, effectiveDesc, sanitizedInitialState,
-            clearVal, riidResource, ppvResource);
-    };
-    HRESULT hr = createCommitted(effectiveClear);
-    bool retriedOom = false;
-    if (hr == E_OUTOFMEMORY && device_detail::TryReclaimVramOnOom(self)) [[unlikely]] {
-        retriedOom = true;
-        if (ppvResource) {
-            *ppvResource = nullptr;
-        }
-        hr = createCommitted(effectiveClear);
-    }
-    if (FAILED(hr) && addedImplicitUav && effectiveDesc == &sanitizedDesc) {
-        sanitizedDesc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
-            static_cast<UINT>(sanitizedDesc.Flags) &
-            ~static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
-        if (ppvResource) {
-            *ppvResource = nullptr;
-        }
-        hr = createCommitted(effectiveClear);
-    }
-    if (FAILED(hr) && synthesized) {
-        if (ppvResource) {
-            *ppvResource = nullptr;
-        }
-        hr = createCommitted(nullptr);
-        if (hr == E_OUTOFMEMORY && !retriedOom && device_detail::TryReclaimVramOnOom(self)) [[unlikely]] {
-            retriedOom = true;
-            if (ppvResource) {
-                *ppvResource = nullptr;
+    return CreateDesktopResourceWithClearRetry(
+        self, "CreateCommittedResource", _ReturnAddress(), pDesc, InitialResourceState,
+        pOptimizedClearValue, heapAllowsImplicitUav, /*wrapAndFinalize=*/true, /*accountVram=*/true,
+        riidResource, ppvResource,
+        [&](const D3D12_RESOURCE_DESC* effDesc, D3D12_RESOURCE_STATES state,
+            const D3D12_CLEAR_VALUE* clearVal) noexcept -> HRESULT {
+            if (pHeapProperties && pDesc && effDesc) {
+                return pc_compat::CreateCommittedResourcePreferPackedHdrCast(
+                    *self->desktop.Get(), *pHeapProperties, sanitizedHeapFlags, *effDesc,
+                    state, clearVal, pDesc->Format, riidResource, ppvResource);
             }
-            hr = createCommitted(nullptr);
-        }
-    }
-    if (SUCCEEDED(hr) && ppvResource && *ppvResource) {
-        FinalizeCreatedDesktopResource(
-            self, pDesc, managedAttachment, /*accountVram=*/true, riidResource, ppvResource);
-    }
-    device_detail::MaybeLogDeviceFatalFailure(self, "CreateCommittedResource", hr, callerAddr, retriedOom);
-    return hr;
+            return self->desktop->CreateCommittedResource(
+                pHeapProperties, sanitizedHeapFlags, effDesc, state, clearVal, riidResource, ppvResource);
+        });
 }
 
 HRESULT STDMETHODCALLTYPE CreateHeapWithOomRecovery(
@@ -1753,72 +1744,22 @@ HRESULT STDMETHODCALLTYPE CreatePlacedResourceWithClear(
     REFIID riid,
     void** ppvResource)
 {
-    void* const callerAddr = _ReturnAddress();
-    D3D12_RESOURCE_DESC sanitizedDesc{};
-    const D3D12_RESOURCE_DESC* effectiveDesc = pDesc;
-    D3D12_CLEAR_VALUE synthClear{};
-    const D3D12_CLEAR_VALUE* effectiveClear = pOptimizedClearValue;
-    bool synthesized = false;
-    bool heapAllowsImplicitUav = false;
-    if (pHeap != nullptr) {
-        const D3D12_HEAP_DESC heapDesc = pHeap->GetDesc();
-        heapAllowsImplicitUav = HeapTypeAllowsManagedAttachment(heapDesc.Properties.Type);
-    }
-    bool addedImplicitUav = false;
-    PrepareDesktopResourceDescAndClear(
-        *self->desktop.Get(), pDesc, pOptimizedClearValue,
-        sanitizedDesc, effectiveDesc, synthClear, effectiveClear, synthesized,
-        heapAllowsImplicitUav, &addedImplicitUav);
-    const bool managedAttachment = IsManagedAttachmentDesc(heapAllowsImplicitUav, effectiveDesc);
-    const D3D12_RESOURCE_STATES sanitizedInitialState = managedAttachment
-        ? D3D12_RESOURCE_STATE_COMMON
-        : pc_compat::SanitizeScarlettInitialResourceState(InitialState);
-    const auto createPlaced = [&](const D3D12_CLEAR_VALUE* clearVal) noexcept -> HRESULT {
-        if (pHeap && pDesc && effectiveDesc) {
-            return pc_compat::CreatePlacedResourcePreferPackedHdrCast(
-                *self->desktop.Get(), *pHeap, HeapOffset, *effectiveDesc,
-                sanitizedInitialState, clearVal, pDesc->Format, riid, ppvResource);
-        }
-        return self->desktop->CreatePlacedResource(
-            pHeap, HeapOffset, effectiveDesc, sanitizedInitialState, clearVal, riid, ppvResource);
-    };
-    HRESULT hr = createPlaced(effectiveClear);
-    bool retriedOom = false;
-    if (hr == E_OUTOFMEMORY && device_detail::TryReclaimVramOnOom(self)) [[unlikely]] {
-        retriedOom = true;
-        if (ppvResource) {
-            *ppvResource = nullptr;
-        }
-        hr = createPlaced(effectiveClear);
-    }
-    if (FAILED(hr) && addedImplicitUav && effectiveDesc == &sanitizedDesc) {
-        sanitizedDesc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
-            static_cast<UINT>(sanitizedDesc.Flags) &
-            ~static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
-        if (ppvResource) {
-            *ppvResource = nullptr;
-        }
-        hr = createPlaced(effectiveClear);
-    }
-    if (FAILED(hr) && synthesized) {
-        if (ppvResource) {
-            *ppvResource = nullptr;
-        }
-        hr = createPlaced(nullptr);
-        if (hr == E_OUTOFMEMORY && !retriedOom && device_detail::TryReclaimVramOnOom(self)) [[unlikely]] {
-            retriedOom = true;
-            if (ppvResource) {
-                *ppvResource = nullptr;
+    const bool heapAllowsImplicitUav =
+        pHeap != nullptr && HeapTypeAllowsManagedAttachment(pHeap->GetDesc().Properties.Type);
+    return CreateDesktopResourceWithClearRetry(
+        self, "CreatePlacedResource", _ReturnAddress(), pDesc, InitialState,
+        pOptimizedClearValue, heapAllowsImplicitUav, /*wrapAndFinalize=*/true, /*accountVram=*/false,
+        riid, ppvResource,
+        [&](const D3D12_RESOURCE_DESC* effDesc, D3D12_RESOURCE_STATES state,
+            const D3D12_CLEAR_VALUE* clearVal) noexcept -> HRESULT {
+            if (pHeap && pDesc && effDesc) {
+                return pc_compat::CreatePlacedResourcePreferPackedHdrCast(
+                    *self->desktop.Get(), *pHeap, HeapOffset, *effDesc,
+                    state, clearVal, pDesc->Format, riid, ppvResource);
             }
-            hr = createPlaced(nullptr);
-        }
-    }
-    if (SUCCEEDED(hr) && ppvResource && *ppvResource) {
-        FinalizeCreatedDesktopResource(
-            self, pDesc, managedAttachment, /*accountVram=*/false, riid, ppvResource);
-    }
-    device_detail::MaybeLogDeviceFatalFailure(self, "CreatePlacedResource", hr, callerAddr, retriedOom);
-    return hr;
+            return self->desktop->CreatePlacedResource(
+                pHeap, HeapOffset, effDesc, state, clearVal, riid, ppvResource);
+        });
 }
 
 HRESULT STDMETHODCALLTYPE CreateReservedResourceWithClear(
@@ -1829,45 +1770,61 @@ HRESULT STDMETHODCALLTYPE CreateReservedResourceWithClear(
     REFIID riid,
     void** ppvResource)
 {
-    void* const callerAddr = _ReturnAddress();
-    D3D12_RESOURCE_DESC sanitizedDesc{};
-    const D3D12_RESOURCE_DESC* effectiveDesc = pDesc;
-    D3D12_CLEAR_VALUE synthClear{};
-    const D3D12_CLEAR_VALUE* effectiveClear = pOptimizedClearValue;
-    bool synthesized = false;
-    PrepareDesktopResourceDescAndClear(
-        *self->desktop.Get(), pDesc, pOptimizedClearValue,
-        sanitizedDesc, effectiveDesc, synthClear, effectiveClear, synthesized);
-    const D3D12_RESOURCE_STATES sanitizedInitialState =
-        pc_compat::SanitizeScarlettInitialResourceState(InitialState);
-    HRESULT hr = self->desktop->CreateReservedResource(
-        effectiveDesc, sanitizedInitialState, effectiveClear, riid, ppvResource);
-    bool retriedOom = false;
-    if (hr == E_OUTOFMEMORY && device_detail::TryReclaimVramOnOom(self)) [[unlikely]] {
-        retriedOom = true;
-        if (ppvResource) {
-            *ppvResource = nullptr;
-        }
-        hr = self->desktop->CreateReservedResource(
-            effectiveDesc, sanitizedInitialState, effectiveClear, riid, ppvResource);
+    return CreateDesktopResourceWithClearRetry(
+        self, "CreateReservedResource", _ReturnAddress(), pDesc, InitialState,
+        pOptimizedClearValue, /*heapAllowsImplicitUav=*/false, /*wrapAndFinalize=*/false, /*accountVram=*/false,
+        riid, ppvResource,
+        [&](const D3D12_RESOURCE_DESC* effDesc, D3D12_RESOURCE_STATES state,
+            const D3D12_CLEAR_VALUE* clearVal) noexcept -> HRESULT {
+            return self->desktop->CreateReservedResource(effDesc, state, clearVal, riid, ppvResource);
+        });
+}
+
+// Defer background detile PSO warmup until a genuine large tiled/swizzled UMA texture
+// is placed, avoiding eager DXIL shader-compiler startup on workloads with no tiled textures.
+void MaybeWarmupDetilePsoForUmaResource(
+    ScarlettDevice* self,
+    const D3D12_RESOURCE_DESC* desc) noexcept
+{
+    if (!self || !self->desktop || !desc || desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        return;
     }
-    if (FAILED(hr) && synthesized) {
-        if (ppvResource) {
-            *ppvResource = nullptr;
-        }
-        hr = self->desktop->CreateReservedResource(
-            effectiveDesc, sanitizedInitialState, nullptr, riid, ppvResource);
-        if (hr == E_OUTOFMEMORY && !retriedOom && device_detail::TryReclaimVramOnOom(self)) [[unlikely]] {
-            retriedOom = true;
-            if (ppvResource) {
-                *ppvResource = nullptr;
-            }
-            hr = self->desktop->CreateReservedResource(
-                effectiveDesc, sanitizedInitialState, nullptr, riid, ppvResource);
-        }
+    constexpr UINT kDisallowedFlags =
+        static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) |
+        static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) |
+        static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if ((static_cast<UINT>(desc->Flags) & kDisallowedFlags) != 0u) {
+        return;
     }
-    device_detail::MaybeLogDeviceFatalFailure(self, "CreateReservedResource", hr, callerAddr, retriedOom);
-    return hr;
+    const bool tiledLayout =
+        desc->Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN ||
+        desc->Layout == D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE ||
+        static_cast<UINT>(desc->Layout) >= 0x100u;
+    if (!tiledLayout) {
+        return;
+    }
+    const rdna2::Format fmt = rdna2::describe(desc->Format);
+    if (fmt.bytes == 0u || fmt.texels == 0u) {
+        return;
+    }
+    const UINT64 texels = static_cast<UINT64>(fmt.texels);
+    const UINT64 elemBytes = static_cast<UINT64>(fmt.bytes);
+    const UINT64 ew = (desc->Width + texels - 1ull) / texels;
+    const UINT64 eh = (static_cast<UINT64>(desc->Height) + texels - 1ull) / texels;
+    const UINT64 depth = (std::max)(UINT64{1u}, static_cast<UINT64>(desc->DepthOrArraySize));
+    if (ew == 0ull || eh == 0ull) {
+        return;
+    }
+    constexpr UINT64 kMinWarmupTextureBytes = 256ull * 1024ull;
+    const UINT64 rowBytes = (ew <= UINT64_MAX / elemBytes) ? (ew * elemBytes) : UINT64_MAX;
+    const UINT64 sliceBytes = (rowBytes <= UINT64_MAX / eh) ? (rowBytes * eh) : UINT64_MAX;
+    const UINT64 estBytes = (sliceBytes <= UINT64_MAX / depth) ? (sliceBytes * depth) : UINT64_MAX;
+    if (estBytes < kMinWarmupTextureBytes) {
+        return;
+    }
+    if (device_detail::DeviceFastState* fast = device_detail::GetOrCreateDeviceFastState(self)) {
+        fast->EnsureDetilePsoWarmupStarted(self->desktop.Get());
+    }
 }
 
 // Scarlett slot 0x428 (ID3D12Device11::CreatePlacedResourceX1):
@@ -1903,9 +1860,13 @@ HRESULT STDMETHODCALLTYPE CreatePlacedResourceX1(
         reinterpret_cast<const void*>(static_cast<UINT_PTR>(resourceLocation));
     const auto* const baseDesc =
         desc1 ? reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc1) : nullptr;
-    return ScarlettDevice::CreateUmaResource(
+    const HRESULT hr = ScarlettDevice::CreateUmaResource(
         device, titleAddress, baseDesc, iid, out, "0x428", nullptr,
         optimizedClearValue);
+    if (SUCCEEDED(hr) && baseDesc) {
+        MaybeWarmupDetilePsoForUmaResource(static_cast<ScarlettDevice*>(device), baseDesc);
+    }
+    return hr;
 }
 
 // Scarlett slot 0x160 (ID3D12Device::CreatePlacedResourceX):
@@ -1922,8 +1883,12 @@ HRESULT STDMETHODCALLTYPE CreatePlacedResourceX0x160(
     static_cast<void>(initialState);
     const auto* const titleAddress =
         reinterpret_cast<const void*>(static_cast<UINT_PTR>(resourceLocation));
-    return ScarlettDevice::CreateUmaResource(
+    const HRESULT hr = ScarlettDevice::CreateUmaResource(
         device, titleAddress, desc, iid, out, "0x160", nullptr, optimizedClearValue);
+    if (SUCCEEDED(hr) && desc) {
+        MaybeWarmupDetilePsoForUmaResource(static_cast<ScarlettDevice*>(device), desc);
+    }
+    return hr;
 }
 
 // Scarlett slot 0x260 (ID3D12Device::CreateCommittedResourceX):
@@ -1965,6 +1930,17 @@ HRESULT STDMETHODCALLTYPE ScarlettCheckFeatureSupport(
     const UINT featureId = static_cast<UINT>(feature);
     HRESULT hr = E_FAIL;
 
+    const auto queryFormatFeature = [&]<typename QueryT>() noexcept -> HRESULT {
+        QueryT query{};
+        std::memcpy(&query, data, sizeof(query));
+        const DXGI_FORMAT origFmt = query.Format;
+        query.Format = TranslateScarlettFormatToDesktop(origFmt, ScarlettFormatUse::DepthStencil);
+        const HRESULT qhr = self->desktop->CheckFeatureSupport(feature, &query, sizeof(query));
+        query.Format = origFmt;
+        std::memcpy(data, &query, sizeof(query));
+        return qhr;
+    };
+
     if (feature == D3D12_FEATURE_D3D12_OPTIONS) {
         static_assert(sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS) == 60u);
         constexpr UINT kScarlettOptionsBytes = 64u;
@@ -1987,24 +1963,10 @@ HRESULT STDMETHODCALLTYPE ScarlettCheckFeatureSupport(
         }
     } else if (feature == D3D12_FEATURE_FORMAT_SUPPORT &&
                size == sizeof(D3D12_FEATURE_DATA_FORMAT_SUPPORT)) {
-        D3D12_FEATURE_DATA_FORMAT_SUPPORT query{};
-        std::memcpy(&query, data, sizeof(query));
-        const DXGI_FORMAT origFmt = query.Format;
-        query.Format = TranslateScarlettFormatToDesktop(origFmt, ScarlettFormatUse::DepthStencil);
-        hr = self->desktop->CheckFeatureSupport(
-            D3D12_FEATURE_FORMAT_SUPPORT, &query, sizeof(query));
-        query.Format = origFmt;
-        std::memcpy(data, &query, sizeof(query));
+        hr = queryFormatFeature.template operator()<D3D12_FEATURE_DATA_FORMAT_SUPPORT>();
     } else if (feature == D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS &&
                size == sizeof(D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS)) {
-        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS query{};
-        std::memcpy(&query, data, sizeof(query));
-        const DXGI_FORMAT origFmt = query.Format;
-        query.Format = TranslateScarlettFormatToDesktop(origFmt, ScarlettFormatUse::DepthStencil);
-        hr = self->desktop->CheckFeatureSupport(
-            D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &query, sizeof(query));
-        query.Format = origFmt;
-        std::memcpy(data, &query, sizeof(query));
+        hr = queryFormatFeature.template operator()<D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS>();
     } else if (feature == D3D12_FEATURE_D3D12_OPTIONS12 &&
                size == sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS12)) {
         D3D12_FEATURE_DATA_D3D12_OPTIONS12 query{};
@@ -2016,14 +1978,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCheckFeatureSupport(
         }
     } else if (feature == D3D12_FEATURE_FORMAT_INFO &&
                size == sizeof(D3D12_FEATURE_DATA_FORMAT_INFO)) {
-        D3D12_FEATURE_DATA_FORMAT_INFO query{};
-        std::memcpy(&query, data, sizeof(query));
-        const DXGI_FORMAT origFmt = query.Format;
-        query.Format = TranslateScarlettFormatToDesktop(origFmt, ScarlettFormatUse::DepthStencil);
-        hr = self->desktop->CheckFeatureSupport(
-            D3D12_FEATURE_FORMAT_INFO, &query, sizeof(query));
-        query.Format = origFmt;
-        std::memcpy(data, &query, sizeof(query));
+        hr = queryFormatFeature.template operator()<D3D12_FEATURE_DATA_FORMAT_INFO>();
     } else if (feature == D3D12_FEATURE_SHADER_MODEL &&
                size == sizeof(D3D12_FEATURE_DATA_SHADER_MODEL)) {
         D3D12_FEATURE_DATA_SHADER_MODEL query{};
@@ -2113,35 +2068,30 @@ void STDMETHODCALLTYPE ScarlettGetCopyableFootprints(
     D3D12_RESOURCE_DESC desktopDesc = *pResourceDesc;
     SanitizeScarlettResourceDescBase(desktopDesc);
     UINT64 totalBytes = 0ull;
-    self->desktop->GetCopyableFootprints(
-        &desktopDesc, FirstSubresource, NumSubresources, BaseOffset,
-        pLayouts, pNumRows, pRowSizeInBytes, &totalBytes);
+    const auto queryFootprints = [&]() noexcept {
+        self->desktop->GetCopyableFootprints(
+            &desktopDesc, FirstSubresource, NumSubresources, BaseOffset,
+            pLayouts, pNumRows, pRowSizeInBytes, &totalBytes);
+    };
+    queryFootprints();
 
     if (NumSubresources > 0u && totalBytes == UINT64_MAX) {
         if (desktopDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
             desktopDesc.Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR) {
             desktopDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            self->desktop->GetCopyableFootprints(
-                &desktopDesc, FirstSubresource, NumSubresources, BaseOffset,
-                pLayouts, pNumRows, pRowSizeInBytes, &totalBytes);
+            queryFootprints();
         }
         if (totalBytes == UINT64_MAX && desktopDesc.Alignment != 0ull) {
             desktopDesc.Alignment = 0ull;
-            self->desktop->GetCopyableFootprints(
-                &desktopDesc, FirstSubresource, NumSubresources, BaseOffset,
-                pLayouts, pNumRows, pRowSizeInBytes, &totalBytes);
+            queryFootprints();
         }
         if (totalBytes == UINT64_MAX && desktopDesc.SampleDesc.Count > 1u) {
             desktopDesc.SampleDesc = {1u, 0u};
-            self->desktop->GetCopyableFootprints(
-                &desktopDesc, FirstSubresource, NumSubresources, BaseOffset,
-                pLayouts, pNumRows, pRowSizeInBytes, &totalBytes);
+            queryFootprints();
         }
         if (totalBytes == UINT64_MAX && desktopDesc.Flags != D3D12_RESOURCE_FLAG_NONE) {
             desktopDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-            self->desktop->GetCopyableFootprints(
-                &desktopDesc, FirstSubresource, NumSubresources, BaseOffset,
-                pLayouts, pNumRows, pRowSizeInBytes, &totalBytes);
+            queryFootprints();
         }
         if (totalBytes == UINT64_MAX) {
             static std::atomic<UINT> s_footprintFailTrace{0u};

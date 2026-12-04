@@ -7,10 +7,10 @@ namespace pc_compat {
 
 constexpr uint32_t kXMemAuditMagic    = 0x584D4155u; // 'XMAU'
 constexpr uint32_t kXcrdapiAuditMagic = 0x58434155u; // 'XCAU'
-constexpr uint32_t kPageAuditVersion  = 1u;
+constexpr uint32_t kPageAuditVersion  = 2u;
 
-constexpr uint32_t kXMemAuditCapacity    = 131072u; // power of 2 (~6 MiB)
-constexpr uint32_t kXcrdapiAuditCapacity = 65536u;  // power of 2 (~6 MiB)
+constexpr uint32_t kXMemAuditCapacity    = 131072u; // power of 2 (~6 MiB when enabled)
+constexpr uint32_t kXcrdapiAuditCapacity = 65536u;  // power of 2 (~6.5 MiB when enabled)
 
 enum XMemAuditOp : uint32_t {
     kXMemOpNone                 = 0u,
@@ -50,7 +50,8 @@ struct XMemAuditRing {
     uint64_t linearSize;
     uint64_t linearFirstPfn;
     std::atomic<uint64_t> overwriteMappedPoolACount;
-    XMemAuditEntry entries[kXMemAuditCapacity];
+    // v2: lazily allocated array of `capacity` XMemAuditEntry elements (0 when audit disabled).
+    std::atomic<uint64_t> entriesAddress;
 };
 
 struct XcrdapiAuditEntry {
@@ -76,7 +77,8 @@ struct XcrdapiAuditRing {
     uint32_t reserved;
     std::atomic<uint64_t> writeSeq;
     uint64_t pad[3];
-    XcrdapiAuditEntry entries[kXcrdapiAuditCapacity];
+    // v2: lazily allocated array of `capacity` XcrdapiAuditEntry elements (0 when audit disabled).
+    std::atomic<uint64_t> entriesAddress;
 };
 
 } // namespace pc_compat

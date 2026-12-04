@@ -2788,6 +2788,261 @@ bool CheckUrgentDemandCoalescingAndTelemetryParity(
     return true;
 }
 
+bool CheckComputeUrgentDemandTimeoutAndBudgetBypass(
+    ID3D12Device* device,
+    const std::vector<uint8_t>& csBytecode)
+{
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC emptyDesc{};
+    emptyDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    ComPtr<ID3D12RootSignature> root;
+    std::shared_ptr<const std::vector<uint8_t>> blob;
+    if (FAILED(InternTranslatedRootSignature(device, emptyDesc, root, blob)) || !root) {
+        std::fprintf(stderr, "FAIL: compute urgent demand test root signature creation failed\n");
+        return false;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC csDesc{};
+    csDesc.pRootSignature = root.Get();
+    csDesc.CS = {csBytecode.data(), csBytecode.size()};
+    ComPtr<ID3D12PipelineState> realPso;
+    if (FAILED(device->CreateComputePipelineState(&csDesc, IID_PPV_ARGS(realPso.GetAddressOf()))) ||
+        !realPso) {
+        std::fprintf(stderr, "FAIL: compute urgent demand test PSO creation failed\n");
+        return false;
+    }
+
+    TempDirGuard tempDir;
+    std::array<uint8_t, 32> sha{};
+    sha[0] = 0x73u;
+    sha[1] = 0x91u;
+    sha[31] = 0xE2u;
+    const std::filesystem::path packPath = tempDir.path / L"urgent_compute_demand.pcshp";
+    if (!WriteMinimalComputePack(packPath, sha)) {
+        std::fprintf(stderr, "FAIL: could not write urgent compute demand pack fixture\n");
+        return false;
+    }
+    PackCache pack;
+    if (!pack.Open(packPath.c_str())) {
+        std::fprintf(stderr, "FAIL: could not open urgent compute demand pack fixture\n");
+        return false;
+    }
+    const PackIndexEntry* entry = pack.FindIndexEntry(Stage::Compute, sha);
+    if (!entry) {
+        std::fprintf(stderr, "FAIL: urgent compute demand entry lookup failed\n");
+        return false;
+    }
+
+    auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
+    if (FAILED(lib->Status()) || lib->IsWarmCacheServing()) {
+        std::fprintf(stderr, "FAIL: urgent compute demand cold library init invalid\n");
+        return false;
+    }
+    PreparedComputePso prepared{};
+    if (FAILED(PrepareComputePso(device, pack, *entry, lib.get(), true, prepared)) ||
+        prepared.cacheKey.empty()) {
+        std::fprintf(stderr, "FAIL: PrepareComputePso failed for urgent compute demand fixture\n");
+        return false;
+    }
+    if (FAILED(lib->StorePipelineWithFingerprint(
+            prepared.cacheKey.c_str(), realPso.Get(), prepared.descFingerprint))) {
+        std::fprintf(stderr, "FAIL: StorePipelineWithFingerprint failed for urgent compute demand fixture\n");
+        return false;
+    }
+
+    struct ScopedEnvVar {
+        const wchar_t* name;
+        bool hadPrior = false;
+        std::wstring prior;
+        ScopedEnvVar(const wchar_t* n, const wchar_t* val) : name(n)
+        {
+            wchar_t buf[64]{};
+            const DWORD len = GetEnvironmentVariableW(n, buf, static_cast<DWORD>(std::size(buf)));
+            if (len > 0u && len < std::size(buf)) {
+                hadPrior = true;
+                prior.assign(buf, len);
+            }
+            SetEnvironmentVariableW(n, val);
+        }
+        ~ScopedEnvVar()
+        {
+            SetEnvironmentVariableW(name, hadPrior ? prior.c_str() : nullptr);
+        }
+    };
+
+    // 1. Exhausted/zero per-frame compute PSO budget must NOT starve urgent demand
+    //    (syncOnMiss=true waits directly on readyCv up to the wall-clock deadline).
+    {
+        ScopedEnvVar zeroComputeBudget(L"PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS", L"0");
+        NotifyPresentFrameEnd();
+
+        auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 1u);
+        std::mutex gm;
+        std::condition_variable gcv;
+        bool gateStarted = false;
+        bool releaseGate = false;
+        PsoBuildPhaseCallbacks gatePh{};
+        gatePh.prepare = [&](TranslatedPipelineLibrary*) -> HRESULT {
+            {
+                const std::lock_guard lock(gm);
+                gateStarted = true;
+            }
+            gcv.notify_all();
+            std::unique_lock lock(gm);
+            gcv.wait_for(lock, std::chrono::seconds(5), [&] { return releaseGate; });
+            return S_OK;
+        };
+        gatePh.tryLoad = [realPso](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& outPso,
+                                   bool&) -> HRESULT {
+            outPso = realPso;
+            return S_OK;
+        };
+        if (FAILED(compiler->SubmitPhased(L"C_urgent_budget_bypass_gate", std::move(gatePh)))) {
+            std::fprintf(stderr, "FAIL: urgent budget bypass gate submit failed\n");
+            (void)compiler->Shutdown();
+            return false;
+        }
+        {
+            std::unique_lock lock(gm);
+            if (!gcv.wait_for(lock, std::chrono::seconds(5), [&] { return gateStarted; })) {
+                lock.unlock();
+                std::fprintf(stderr, "FAIL: urgent budget bypass gate did not start\n");
+                (void)compiler->Shutdown();
+                return false;
+            }
+        }
+
+        LazyComputeDescriptor desc{};
+        desc.entry = entry;
+        desc.device = device;
+        desc.pack = &pack;
+        desc.library = lib;
+        desc.compiler = compiler;
+        auto handle = std::make_shared<LazyComputePsoHandle>(desc);
+
+        std::thread releaser([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(120));
+            {
+                const std::lock_guard lock(gm);
+                releaseGate = true;
+            }
+            gcv.notify_all();
+        });
+
+        const auto t0 = std::chrono::steady_clock::now();
+        HRESULT resolveHr = E_FAIL;
+        auto mat = handle->Resolve(/*syncOnMiss=*/true, nullptr, &resolveHr);
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        releaser.join();
+        (void)compiler->Shutdown();
+
+        if (!mat || mat->pipeline.Get() != realPso.Get() || resolveHr != S_OK || elapsedMs < 80) {
+            std::fprintf(stderr,
+                "FAIL: urgent compute Resolve(syncOnMiss=true) did not bypass zero frame budget "
+                "(mat=%u hr=0x%08lX elapsedMs=%lld)\n",
+                mat ? 1u : 0u, static_cast<unsigned long>(resolveHr),
+                static_cast<long long>(elapsedMs));
+            return false;
+        }
+    }
+
+    // 2. Non-blocking Resolve(syncOnMiss=false) returns E_PENDING immediately, whereas
+    //    urgent Resolve(syncOnMiss=true) waits for the 5000ms wall-clock deadline and
+    //    returns HRESULT_FROM_WIN32(ERROR_TIMEOUT) without permanently poisoning the handle.
+    {
+        auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 1u);
+        std::mutex gm;
+        std::condition_variable gcv;
+        bool gateStarted = false;
+        bool releaseGate = false;
+        PsoBuildPhaseCallbacks gatePh{};
+        gatePh.prepare = [&](TranslatedPipelineLibrary*) -> HRESULT {
+            {
+                const std::lock_guard lock(gm);
+                gateStarted = true;
+            }
+            gcv.notify_all();
+            std::unique_lock lock(gm);
+            gcv.wait_for(lock, std::chrono::seconds(15), [&] { return releaseGate; });
+            return S_OK;
+        };
+        gatePh.tryLoad = [realPso](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& outPso,
+                                   bool&) -> HRESULT {
+            outPso = realPso;
+            return S_OK;
+        };
+        if (FAILED(compiler->SubmitPhased(L"C_urgent_timeout_gate", std::move(gatePh)))) {
+            std::fprintf(stderr, "FAIL: urgent timeout gate submit failed\n");
+            (void)compiler->Shutdown();
+            return false;
+        }
+        {
+            std::unique_lock lock(gm);
+            if (!gcv.wait_for(lock, std::chrono::seconds(5), [&] { return gateStarted; })) {
+                lock.unlock();
+                std::fprintf(stderr, "FAIL: urgent timeout gate did not start\n");
+                (void)compiler->Shutdown();
+                return false;
+            }
+        }
+
+        LazyComputeDescriptor desc{};
+        desc.entry = entry;
+        desc.device = device;
+        desc.pack = &pack;
+        desc.library = lib;
+        desc.compiler = compiler;
+        auto handle = std::make_shared<LazyComputePsoHandle>(desc);
+
+        HRESULT nonBlockHr = S_OK;
+        auto nonBlockMat = handle->Resolve(/*syncOnMiss=*/false, nullptr, &nonBlockHr);
+        if (nonBlockMat != nullptr || nonBlockHr != E_PENDING) {
+            {
+                const std::lock_guard lock(gm);
+                releaseGate = true;
+            }
+            gcv.notify_all();
+            (void)compiler->Shutdown();
+            std::fprintf(stderr,
+                "FAIL: non-blocking Resolve(syncOnMiss=false) expected E_PENDING (mat=%u hr=0x%08lX)\n",
+                nonBlockMat ? 1u : 0u, static_cast<unsigned long>(nonBlockHr));
+            return false;
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        HRESULT demandHr = S_OK;
+        auto demandMat = handle->Resolve(/*syncOnMiss=*/true, nullptr, &demandHr);
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+
+        {
+            const std::lock_guard lock(gm);
+            releaseGate = true;
+        }
+        gcv.notify_all();
+
+        HRESULT recoveryHr = E_FAIL;
+        auto recoveredMat = handle->Resolve(/*syncOnMiss=*/true, nullptr, &recoveryHr);
+        (void)compiler->Shutdown();
+
+        if (demandMat != nullptr || demandHr != HRESULT_FROM_WIN32(ERROR_TIMEOUT) || elapsedMs < 4500) {
+            std::fprintf(stderr,
+                "FAIL: stalled urgent compute Resolve(syncOnMiss=true) did not return ERROR_TIMEOUT "
+                "(mat=%u hr=0x%08lX elapsedMs=%lld)\n",
+                demandMat ? 1u : 0u, static_cast<unsigned long>(demandHr),
+                static_cast<long long>(elapsedMs));
+            return false;
+        }
+        if (!recoveredMat || recoveredMat->pipeline.Get() != realPso.Get() || recoveryHr != S_OK) {
+            std::fprintf(stderr,
+                "FAIL: compute handle did not recover after demand timeout (mat=%u hr=0x%08lX)\n",
+                recoveredMat ? 1u : 0u, static_cast<unsigned long>(recoveryHr));
+            return false;
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -2817,6 +3072,7 @@ int main()
     ok = CheckFingerprintAndKeyParity() && ok;
     ok = CheckPublishRetryAndPersistenceEdgeCases(device.Get(), csBytecode) && ok;
     ok = CheckUrgentDemandCoalescingAndTelemetryParity(device.Get(), csBytecode) && ok;
+    ok = CheckComputeUrgentDemandTimeoutAndBudgetBypass(device.Get(), csBytecode) && ok;
     if (!ok) {
         return 1;
     }

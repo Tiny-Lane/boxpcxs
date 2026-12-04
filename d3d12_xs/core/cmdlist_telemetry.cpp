@@ -7,11 +7,11 @@
 #include "../scarlett_gpu_shared_memory.h"
 #include "../memory/scarlett_texture_readback.h"
 #include "../memory/scarlett_translated_page_directory.h"
-#include "../translated/translated_ambient_pass.h"
 #include "../translated/translated_depth_plane_blit.h"
 #include "../translated/translated_graphics_bridge.h"
 #include "../translated/translated_root_signature_cache.h"
 #include "uma/uma_buffer_refresh.h"
+#include "../../common/pc_compat_config.h"
 #include "../../xmem/xmem_region_metadata.h"
 
 #include <algorithm>
@@ -75,15 +75,9 @@ std::shared_ptr<pc_compat::ScarlettDescriptorBridge> LockTelemetryDescriptorBrid
 
 std::wstring ReadTelemetryFilePathUncached() noexcept
 {
-    const DWORD lastError = GetLastError();
-    wchar_t buf[2048]{};
-    const DWORD len = GetEnvironmentVariableW(
-        L"PC_COMPAT_TELEMETRY_FILE", buf, static_cast<DWORD>(std::size(buf)));
-    SetLastError(lastError);
-    if (len == 0u || len >= std::size(buf)) {
-        return {};
-    }
-    return std::wstring(buf, len);
+    std::wstring path;
+    (void)pc_compat::ReadEnvString(L"PC_COMPAT_TELEMETRY_FILE", path);
+    return path;
 }
 
 const std::wstring& GetTelemetryFilePathCachedRef() noexcept
@@ -110,11 +104,7 @@ bool TelemetryFileEnabled() noexcept
     return s_enabled;
 }
 
-struct FrameTimingSeries {
-    static constexpr size_t kCapacity = 16384u;
-    std::array<float, kCapacity> dtSamples{};
-    size_t writeIndex = 0u;
-    size_t filledCount = 0u;
+struct FrameSeriesTotals {
     UINT64 totalFrames = 0ull;
     UINT64 totalSamples = 0ull;
     double dtSumMs = 0.0;
@@ -124,20 +114,19 @@ struct FrameTimingSeries {
     double reclaimSumMs = 0.0;
     UINT64 gbDrawsTotal = 0ull;
     UINT64 gbDrawsMax = 0ull;
+};
+
+struct FrameTimingSeries : FrameSeriesTotals {
+    static constexpr size_t kCapacity = 16384u;
+    std::array<float, kCapacity> dtSamples{};
+    size_t writeIndex = 0u;
+    size_t filledCount = 0u;
 
     void Reset() noexcept
     {
         writeIndex = 0u;
         filledCount = 0u;
-        totalFrames = 0ull;
-        totalSamples = 0ull;
-        dtSumMs = 0.0;
-        dtMinMs = 0.0;
-        dtMaxMs = 0.0;
-        presSumMs = 0.0;
-        reclaimSumMs = 0.0;
-        gbDrawsTotal = 0ull;
-        gbDrawsMax = 0ull;
+        static_cast<FrameSeriesTotals&>(*this) = {};
     }
 
     void Record(double dtMs, double presMs, double reclaimMs, UINT64 gbDraws) noexcept
@@ -171,17 +160,8 @@ struct FrameTimingSeries {
     }
 };
 
-struct FrameSeriesSnapshot {
+struct FrameSeriesSnapshot : FrameSeriesTotals {
     std::vector<float> samples;
-    UINT64 totalFrames = 0ull;
-    UINT64 totalSamples = 0ull;
-    double dtSumMs = 0.0;
-    double dtMinMs = 0.0;
-    double dtMaxMs = 0.0;
-    double presSumMs = 0.0;
-    double reclaimSumMs = 0.0;
-    UINT64 gbDrawsTotal = 0ull;
-    UINT64 gbDrawsMax = 0ull;
 };
 
 struct FrameSeriesSummary {
@@ -644,30 +624,24 @@ private:
                 ? static_cast<double>(now - startQpc_) / static_cast<double>(freq)
                 : 0.0;
 
+            const auto ull = [](auto v) noexcept { return static_cast<unsigned long long>(v); };
+            const auto loadUll = [](const auto& a) noexcept {
+                return static_cast<unsigned long long>(a.load(std::memory_order_relaxed));
+            };
+            const auto ticksMs = [&](UINT64 t) noexcept { return static_cast<double>(t) * msPerTick; };
+            const auto loadMs = [&](const auto& a) noexcept {
+                return static_cast<double>(a.load(std::memory_order_relaxed)) * msPerTick;
+            };
+            const auto bytesMb = [](const auto& a) noexcept {
+                return static_cast<double>(a.load(std::memory_order_relaxed)) / (1024.0 * 1024.0);
+            };
+
             const auto& phase = GetPhaseProfileCounters();
-            const UINT64 phaseCloses = phase.closeCount.load(std::memory_order_relaxed);
-            const double refreshMs = static_cast<double>(phase.closeRefreshTicks.load(std::memory_order_relaxed)) * msPerTick;
-            const double nativeCloseMs = static_cast<double>(phase.closeNativeTicks.load(std::memory_order_relaxed)) * msPerTick;
-            const UINT64 computeDispatches = phase.computeDispatchCount.load(std::memory_order_relaxed);
-            const double computeMs = static_cast<double>(phase.computeDispatchTicks.load(std::memory_order_relaxed)) * msPerTick;
-            const UINT64 cbvStageCount = phase.cbvStageCount.load(std::memory_order_relaxed);
-            const double cbvStageMs = static_cast<double>(phase.cbvStageTicks.load(std::memory_order_relaxed)) * msPerTick;
-            const UINT64 srvWriteCount = phase.srvWriteCount.load(std::memory_order_relaxed);
-            const double srvWriteMs = static_cast<double>(phase.srvWriteTicks.load(std::memory_order_relaxed)) * msPerTick;
-            const UINT64 copyDescCount = phase.copyDescCount.load(std::memory_order_relaxed);
-            const double copyDescMs = static_cast<double>(phase.copyDescTicks.load(std::memory_order_relaxed)) * msPerTick;
-            const UINT64 execListsCount = phase.execListsCount.load(std::memory_order_relaxed);
-            const double execListsMs = static_cast<double>(phase.execListsTicks.load(std::memory_order_relaxed)) * msPerTick;
             const auto& fenceProf = pc_compat::GetScarlettFenceWaitProfile();
-            const UINT64 fenceWaitCount = fenceProf.callCount.load(std::memory_order_relaxed);
-            const UINT64 fenceNullEventCount = fenceProf.nullEventCount.load(std::memory_order_relaxed);
-            const double fenceWaitMs = static_cast<double>(fenceProf.ticks.load(std::memory_order_relaxed)) * msPerTick;
 
             FrameSeriesSnapshot& allSnap = allSnapScratch_;
             FrameSeriesSnapshot& s3dSnap = s3dSnapScratch_;
             bool directPresent = false;
-            UINT64 latestFc = 0ull;
-            UINT64 latestS3dPres = 0ull;
             UINT64 snapConsecutive3dIntervals = 0ull;
             double snapNon3dGapTotalMs = 0.0;
             double snapNon3dGapMaxMs = 0.0;
@@ -678,15 +652,7 @@ private:
                 if (src.filledCount > 0u) {
                     std::memcpy(dst.samples.data(), src.dtSamples.data(), src.filledCount * sizeof(float));
                 }
-                dst.totalFrames = src.totalFrames;
-                dst.totalSamples = src.totalSamples;
-                dst.dtSumMs = src.dtSumMs;
-                dst.dtMinMs = src.dtMinMs;
-                dst.dtMaxMs = src.dtMaxMs;
-                dst.presSumMs = src.presSumMs;
-                dst.reclaimSumMs = src.reclaimSumMs;
-                dst.gbDrawsTotal = src.gbDrawsTotal;
-                dst.gbDrawsMax = src.gbDrawsMax;
+                static_cast<FrameSeriesTotals&>(dst) = static_cast<const FrameSeriesTotals&>(src);
             };
 
             {
@@ -699,8 +665,8 @@ private:
                 snapNon3dGapMaxMs = non3dGapMaxMs_;
                 snapNon3dGapFrames = non3dFramesBetween3dTotal_;
             }
-            latestFc = latestFrameCounter_.load(std::memory_order_relaxed);
-            latestS3dPres = latestScene3dPresented_.load(std::memory_order_relaxed);
+            const UINT64 latestFc = latestFrameCounter_.load(std::memory_order_relaxed);
+            const UINT64 latestS3dPres = latestScene3dPresented_.load(std::memory_order_relaxed);
 
             const FrameSeriesSummary allStats = SummarizeSeries(allSnap);
             const FrameSeriesSummary s3dStats = SummarizeSeries(s3dSnap);
@@ -723,33 +689,25 @@ private:
                 line, sizeof(line),
                 "[pc_compat][telemetry_meta] pid=%lu elapsed_s=%.2f reason=%s trace_enabled=%u "
                 "phase_profile_enabled=%u timing_source=%s flushes=%llu\n",
-                static_cast<unsigned long>(GetCurrentProcessId()),
-                elapsedSec,
-                isExit ? "exit" : "periodic",
-                pc_compat::TraceEnabled() ? 1u : 0u,
+                static_cast<unsigned long>(GetCurrentProcessId()), elapsedSec,
+                isExit ? "exit" : "periodic", pc_compat::TraceEnabled() ? 1u : 0u,
                 IsPhaseProfileEnabledFast() ? 1u : 0u,
-                directPresent ? "present_x" : "close_frame_counter",
-                static_cast<unsigned long long>(flushes)));
+                directPresent ? "present_x" : "close_frame_counter", ull(flushes)));
 
             appendFmt(std::snprintf(
                 line, sizeof(line),
                 "[pc_compat][phase_profile] closes=%llu refresh=%.2fms nativeClose=%.2fms "
                 "computeDispatches=%llu compute=%.2fms\n",
-                static_cast<unsigned long long>(phaseCloses),
-                refreshMs, nativeCloseMs,
-                static_cast<unsigned long long>(computeDispatches), computeMs));
+                loadUll(phase.closeCount), loadMs(phase.closeRefreshTicks), loadMs(phase.closeNativeTicks),
+                loadUll(phase.computeDispatchCount), loadMs(phase.computeDispatchTicks)));
             appendFmt(std::snprintf(
                 line, sizeof(line),
                 "[pc_compat][compute_subphase] udResolve=%.2fms tblUma=%.2fms matDirty=%.2fms "
                 "bindlessUma=%.2fms uavShadow=%.2fms nativeRec=%.2fms fallback=%.2fms slotMem=%.2fms\n",
-                static_cast<double>(phase.computeSubUdResolveTicks.load(std::memory_order_relaxed)) * msPerTick,
-                static_cast<double>(phase.computeSubTblUmaTicks.load(std::memory_order_relaxed)) * msPerTick,
-                static_cast<double>(phase.computeSubMatDirtyTicks.load(std::memory_order_relaxed)) * msPerTick,
-                static_cast<double>(phase.computeSubBindlessUmaTicks.load(std::memory_order_relaxed)) * msPerTick,
-                static_cast<double>(phase.computeSubUavShadowTicks.load(std::memory_order_relaxed)) * msPerTick,
-                static_cast<double>(phase.computeSubNativeRecTicks.load(std::memory_order_relaxed)) * msPerTick,
-                static_cast<double>(phase.computeSubFallbackTicks.load(std::memory_order_relaxed)) * msPerTick,
-                static_cast<double>(phase.computeSubSlotMemoryTicks.load(std::memory_order_relaxed)) * msPerTick));
+                loadMs(phase.computeSubUdResolveTicks), loadMs(phase.computeSubTblUmaTicks),
+                loadMs(phase.computeSubMatDirtyTicks), loadMs(phase.computeSubBindlessUmaTicks),
+                loadMs(phase.computeSubUavShadowTicks), loadMs(phase.computeSubNativeRecTicks),
+                loadMs(phase.computeSubFallbackTicks), loadMs(phase.computeSubSlotMemoryTicks)));
             if (const auto pageDir = pc_compat::ScarlettTranslatedPageDirectory::GetPrimaryInstance()) {
                 const auto sm = pageDir->SnapshotStats();
                 appendFmt(std::snprintf(
@@ -758,143 +716,66 @@ private:
                     "copies=%u active=%u titleBufs=%u arenas=%u pages=%u arenaPages=%u heaps=%u "
                     "faultsDrained=%llu faultPages=%llu dirSyncs=%llu dirChunks=%llu "
                     "arenaUploads=%llu dwordsMerged=%llu openedWr=%llu unreg=%llu bvhReady=%u pendingFaults=%u residentFaultArena=%u faultRefresh=%llu faultRetry=%llu arenaRead4k=%llu arenaSkip4k=%llu arenaReadFail=%llu retrySuppressed=%llu submitRefresh=%llu submitRefreshFail=%llu arenaMirrorReservedBytes=%llu arenaMirrorCommittedBytes=%llu arenaGpuBytes=%llu arenaRetiredGpuBytes=%llu uploadSnapshotDecommittedBytes=%llu\n",
-                    sm.initialized ? 1u : 0u,
-                    sm.runtimeWiringReady ? 1u : 0u,
-                    sm.faultBufferCpuMapped ? 1u : 0u,
-                    sm.gpuDirectorySynced ? 1u : 0u,
-                    sm.copyCount,
-                    sm.activeCopyCount,
-                    sm.titleBufferCopyCount,
-                    sm.arenaCount,
-                    sm.populatedPageCount,
-                    sm.arenaPageCount,
-                    sm.boundHeapCount,
-                    static_cast<unsigned long long>(sm.faultsDrained),
-                    static_cast<unsigned long long>(sm.faultPagesMapped),
-                    static_cast<unsigned long long>(sm.directorySyncs),
-                    static_cast<unsigned long long>(sm.directoryChunksUploaded),
-                    static_cast<unsigned long long>(sm.arenaPageUploads),
-                    static_cast<unsigned long long>(sm.arenaDwordsMerged),
-                    static_cast<unsigned long long>(sm.titleBuffersOpenedForWrite),
-                    static_cast<unsigned long long>(sm.titleBuffersUnregistered),
-                    pageDir->HasCompletedBvhBuild() ? 1u : 0u,
-                    sm.pendingFaultPages,
-                    sm.residentFaultArenaPages,
-                    static_cast<unsigned long long>(sm.faultArenaRefreshes),
-                    static_cast<unsigned long long>(sm.faultRetries),
-                    static_cast<unsigned long long>(sm.arenaRefreshPiecesRead),
-                    static_cast<unsigned long long>(sm.arenaRefreshPiecesSkipped),
-                    static_cast<unsigned long long>(sm.arenaRefreshReadFailures),
-                    static_cast<unsigned long long>(sm.arenaReadRetrySuppressed),
-                    static_cast<unsigned long long>(sm.arenaSubmitRefreshPages),
-                    static_cast<unsigned long long>(sm.arenaSubmitRefreshFailures),
-                    static_cast<unsigned long long>(sm.arenaMirrorReservedBytes),
-                    static_cast<unsigned long long>(sm.arenaMirrorCommittedBytes),
-                    static_cast<unsigned long long>(sm.arenaGpuBytes),
-                    static_cast<unsigned long long>(sm.arenaRetiredGpuBytes),
-                    static_cast<unsigned long long>(sm.uploadSnapshotDecommittedBytes)));
+                    sm.initialized ? 1u : 0u, sm.runtimeWiringReady ? 1u : 0u,
+                    sm.faultBufferCpuMapped ? 1u : 0u, sm.gpuDirectorySynced ? 1u : 0u,
+                    sm.copyCount, sm.activeCopyCount, sm.titleBufferCopyCount, sm.arenaCount,
+                    sm.populatedPageCount, sm.arenaPageCount, sm.boundHeapCount,
+                    ull(sm.faultsDrained), ull(sm.faultPagesMapped), ull(sm.directorySyncs),
+                    ull(sm.directoryChunksUploaded), ull(sm.arenaPageUploads), ull(sm.arenaDwordsMerged),
+                    ull(sm.titleBuffersOpenedForWrite), ull(sm.titleBuffersUnregistered),
+                    pageDir->HasCompletedBvhBuild() ? 1u : 0u, sm.pendingFaultPages, sm.residentFaultArenaPages,
+                    ull(sm.faultArenaRefreshes), ull(sm.faultRetries), ull(sm.arenaRefreshPiecesRead),
+                    ull(sm.arenaRefreshPiecesSkipped), ull(sm.arenaRefreshReadFailures), ull(sm.arenaReadRetrySuppressed),
+                    ull(sm.arenaSubmitRefreshPages), ull(sm.arenaSubmitRefreshFailures),
+                    ull(sm.arenaMirrorReservedBytes), ull(sm.arenaMirrorCommittedBytes),
+                    ull(sm.arenaGpuBytes), ull(sm.arenaRetiredGpuBytes), ull(sm.uploadSnapshotDecommittedBytes)));
                 appendFmt(std::snprintf(
                     line, sizeof(line),
                     "[pc_compat][arena_refresh_telemetry] initialSnapshots=%llu initialRead4k=%llu existingRead4k=%llu readCalls=%llu submitInitial=%llu submitExisting=%llu "
                     "journal(ok=%llu fail=%llu clean=%llu) submitJournal(ok=%llu fail=%llu clean=%llu) "
                     "guard(clean=%llu fastGen=%llu arm=%llu nonStream=%llu preArm=%llu fail=%llu) "
                     "recordingWindows(hit=%llu pagesAvoided=%llu lockFree=%llu) pools(rec=%llu/%llu stg=%llu/%llu) retrySuppressed=%llu submitRetrySuppressed=%llu coalescedReads=%llu invalidId=%llu retryExhaust=%llu us(lock=%llu id=%llu arm=%llu read=%llu evict=%llu sync=%llu) evictPages=%llu evictTier3=%llu evictTier4=%llu evictDrains=%llu\n",
-                    static_cast<unsigned long long>(sm.arenaInitialSnapshotPages),
-                    static_cast<unsigned long long>(sm.arenaRefreshInitialPiecesRead),
-                    static_cast<unsigned long long>(sm.arenaRefreshPiecesRead - sm.arenaRefreshInitialPiecesRead),
-                    static_cast<unsigned long long>(sm.arenaRefreshReadCalls),
-                    static_cast<unsigned long long>(sm.arenaSubmitInitialRefreshPages),
-                    static_cast<unsigned long long>(sm.arenaSubmitRefreshPages - sm.arenaSubmitInitialRefreshPages),
-                    static_cast<unsigned long long>(sm.arenaJournalQuerySuccesses),
-                    static_cast<unsigned long long>(sm.arenaJournalQueryFailures),
-                    static_cast<unsigned long long>(sm.arenaJournalCleanPages),
-                    static_cast<unsigned long long>(sm.arenaSubmitJournalQuerySuccesses),
-                    static_cast<unsigned long long>(sm.arenaSubmitJournalQueryFailures),
-                    static_cast<unsigned long long>(sm.arenaSubmitJournalCleanPages),
-                    static_cast<unsigned long long>(sm.arenaGuardCleanSkips),
-                    static_cast<unsigned long long>(sm.arenaGuardFastGenSkips),
-                    static_cast<unsigned long long>(sm.arenaGuardArms),
-                    static_cast<unsigned long long>(sm.arenaGuardNonStreamArms),
-                    static_cast<unsigned long long>(sm.arenaGuardPreArms),
-                    static_cast<unsigned long long>(sm.arenaGuardArmFailures),
-                    static_cast<unsigned long long>(sm.arenaRecordingWindowHits),
-                    static_cast<unsigned long long>(sm.arenaRecordingWindowPagesAvoided),
-                    static_cast<unsigned long long>(sm.arenaLockFreeWindowHits),
-                    static_cast<unsigned long long>(sm.uploadRecorderPoolHits),
-                    static_cast<unsigned long long>(sm.uploadRecorderPoolMisses),
-                    static_cast<unsigned long long>(sm.uploadStagingPoolHits),
-                    static_cast<unsigned long long>(sm.uploadStagingPoolMisses),
-                    static_cast<unsigned long long>(sm.arenaJournalRetrySuppressed),
-                    static_cast<unsigned long long>(sm.arenaSubmitJournalRetrySuppressed),
-                    static_cast<unsigned long long>(sm.arenaReadCallsCoalesced),
-                    static_cast<unsigned long long>(sm.arenaInvalidIdentitySkips),
-                    static_cast<unsigned long long>(sm.arenaSubmitRetryExhaustions),
-                    static_cast<unsigned long long>(sm.arenaLockWaitUs),
-                    static_cast<unsigned long long>(sm.arenaIdentityQueryUs),
-                    static_cast<unsigned long long>(sm.arenaGuardArmUs),
-                    static_cast<unsigned long long>(sm.arenaReadMergeUs),
-                    static_cast<unsigned long long>(sm.arenaEvictUs),
-                    static_cast<unsigned long long>(sm.arenaSyncRecordUs),
-                    static_cast<unsigned long long>(sm.arenaEvictPages),
-                    static_cast<unsigned long long>(sm.arenaEvictTier3),
-                    static_cast<unsigned long long>(sm.arenaEvictTier4),
-                    static_cast<unsigned long long>(sm.arenaEvictDrains)));
-            }
-            {
-                const auto amb = pc_compat::ScarlettTranslatedAmbientPass::SnapshotGlobalTelemetry();
-                appendFmt(std::snprintf(
-                    line, sizeof(line),
-                    "[pc_compat][ambient_fallback_telemetry] radiance=%llu resolve=%llu air=%llu active=%u "
-                    "matchedPso=%llu seen=%llu ind=%llu resFail=%llu imgFail=%llu depthFail=%llu "
-                    "depthFb=%llu shapeFail=%llu\n",
-                    static_cast<unsigned long long>(amb.radiance),
-                    static_cast<unsigned long long>(amb.resolve),
-                    static_cast<unsigned long long>(amb.air),
-                    amb.active ? 1u : 0u,
-                    static_cast<unsigned long long>(amb.matchedPso),
-                    static_cast<unsigned long long>(amb.dispatchesSeen),
-                    static_cast<unsigned long long>(amb.indirectSeen),
-                    static_cast<unsigned long long>(amb.resolveFail),
-                    static_cast<unsigned long long>(amb.resolveImgFail),
-                    static_cast<unsigned long long>(amb.resolveDepthFail),
-                    static_cast<unsigned long long>(amb.resolveDepthFallback),
-                    static_cast<unsigned long long>(amb.shapeFail)));
+                    ull(sm.arenaInitialSnapshotPages), ull(sm.arenaRefreshInitialPiecesRead),
+                    ull(sm.arenaRefreshPiecesRead - sm.arenaRefreshInitialPiecesRead), ull(sm.arenaRefreshReadCalls),
+                    ull(sm.arenaSubmitInitialRefreshPages), ull(sm.arenaSubmitRefreshPages - sm.arenaSubmitInitialRefreshPages),
+                    ull(sm.arenaJournalQuerySuccesses), ull(sm.arenaJournalQueryFailures), ull(sm.arenaJournalCleanPages),
+                    ull(sm.arenaSubmitJournalQuerySuccesses), ull(sm.arenaSubmitJournalQueryFailures), ull(sm.arenaSubmitJournalCleanPages),
+                    ull(sm.arenaGuardCleanSkips), ull(sm.arenaGuardFastGenSkips), ull(sm.arenaGuardArms),
+                    ull(sm.arenaGuardNonStreamArms), ull(sm.arenaGuardPreArms), ull(sm.arenaGuardArmFailures),
+                    ull(sm.arenaRecordingWindowHits), ull(sm.arenaRecordingWindowPagesAvoided), ull(sm.arenaLockFreeWindowHits),
+                    ull(sm.uploadRecorderPoolHits), ull(sm.uploadRecorderPoolMisses),
+                    ull(sm.uploadStagingPoolHits), ull(sm.uploadStagingPoolMisses),
+                    ull(sm.arenaJournalRetrySuppressed), ull(sm.arenaSubmitJournalRetrySuppressed),
+                    ull(sm.arenaReadCallsCoalesced), ull(sm.arenaInvalidIdentitySkips), ull(sm.arenaSubmitRetryExhaustions),
+                    ull(sm.arenaLockWaitUs), ull(sm.arenaIdentityQueryUs), ull(sm.arenaGuardArmUs),
+                    ull(sm.arenaReadMergeUs), ull(sm.arenaEvictUs), ull(sm.arenaSyncRecordUs),
+                    ull(sm.arenaEvictPages), ull(sm.arenaEvictTier3), ull(sm.arenaEvictTier4), ull(sm.arenaEvictDrains)));
             }
             {
                 const auto db = pc_compat::ScarlettDepthPlaneBlitPass::SnapshotGlobalTelemetry();
                 appendFmt(std::snprintf(
                     line, sizeof(line),
                     "[pc_compat][uav_depth_twin_telemetry] depthBlits=%llu singlePlane=%llu stencil=%llu fail=%llu\n",
-                    static_cast<unsigned long long>(db.depthBlits),
-                    static_cast<unsigned long long>(db.singlePlaneCopies),
-                    static_cast<unsigned long long>(db.stencilCopies),
-                    static_cast<unsigned long long>(db.blitFailures)));
+                    ull(db.depthBlits), ull(db.singlePlaneCopies), ull(db.stencilCopies), ull(db.blitFailures)));
             }
 
             appendFmt(std::snprintf(
                 line, sizeof(line),
                 "[pc_compat][phase_profile_ext] cbvStage=%llu(%.2fms) srvWrite=%llu(%.2fms) "
                 "srvDedup=%llu copyDesc=%llu(%.2fms) execLists=%llu(%.2fms) fenceWait=%llu/%llu(%.2fms)\n",
-                static_cast<unsigned long long>(cbvStageCount), cbvStageMs,
-                static_cast<unsigned long long>(srvWriteCount), srvWriteMs,
-                static_cast<unsigned long long>(GetSrvWriteDedupHits()),
-                static_cast<unsigned long long>(copyDescCount), copyDescMs,
-                static_cast<unsigned long long>(execListsCount), execListsMs,
-                static_cast<unsigned long long>(fenceWaitCount),
-                static_cast<unsigned long long>(fenceNullEventCount), fenceWaitMs));
+                loadUll(phase.cbvStageCount), loadMs(phase.cbvStageTicks),
+                loadUll(phase.srvWriteCount), loadMs(phase.srvWriteTicks),
+                ull(GetSrvWriteDedupHits()),
+                loadUll(phase.copyDescCount), loadMs(phase.copyDescTicks),
+                loadUll(phase.execListsCount), loadMs(phase.execListsTicks),
+                loadUll(fenceProf.callCount), loadUll(fenceProf.nullEventCount), loadMs(fenceProf.ticks)));
 
             const auto rawDescWork = pc_compat::descriptor_bridge_detail::GetRawDescriptorWork();
             appendFmt(std::snprintf(line, sizeof(line),
                 "[pc_compat][raw_descriptor_work] srvStaged=%llu srvStageDedup=%llu srvSameBytesMiss=%llu "
                 "srvHistoryReuse=%llu srvHistoryNew=%llu matHistoryHit=%llu matDecode=%llu matVisit=%llu\n",
-                static_cast<unsigned long long>(rawDescWork[0]),
-                static_cast<unsigned long long>(rawDescWork[1]),
-                static_cast<unsigned long long>(rawDescWork[2]),
-                static_cast<unsigned long long>(rawDescWork[3]),
-                static_cast<unsigned long long>(rawDescWork[4]),
-                static_cast<unsigned long long>(rawDescWork[5]),
-                static_cast<unsigned long long>(rawDescWork[6]),
-                static_cast<unsigned long long>(rawDescWork[7])));
+                ull(rawDescWork[0]), ull(rawDescWork[1]), ull(rawDescWork[2]), ull(rawDescWork[3]),
+                ull(rawDescWork[4]), ull(rawDescWork[5]), ull(rawDescWork[6]), ull(rawDescWork[7])));
 
             // Snapshot without reconciling mappings or draining deferred
             // unmaps. The title logical counters and section commitment are
@@ -909,15 +790,9 @@ private:
                         "[pc_compat][xmem_accounting] conventionalBytes=%llu physicalBytes=%llu virtualBytes=%llu "
                         "gpuOptimalBytes=%llu sectionCount=%llu sectionBytes=%llu sectionCommittedBytes=%llu "
                         "demandSectionBytes=%llu demandCommittedBytes=%llu\n",
-                        static_cast<unsigned long long>(a.conventionalBytes),
-                        static_cast<unsigned long long>(a.physicalBytes),
-                        static_cast<unsigned long long>(a.virtualBytes),
-                        static_cast<unsigned long long>(a.gpuOptimalBytes),
-                        static_cast<unsigned long long>(a.sectionCount),
-                        static_cast<unsigned long long>(a.sectionBytes),
-                        static_cast<unsigned long long>(a.sectionCommittedBytes),
-                        static_cast<unsigned long long>(a.demandSectionBytes),
-                        static_cast<unsigned long long>(a.demandCommittedBytes)));
+                        ull(a.conventionalBytes), ull(a.physicalBytes), ull(a.virtualBytes),
+                        ull(a.gpuOptimalBytes), ull(a.sectionCount), ull(a.sectionBytes),
+                        ull(a.sectionCommittedBytes), ull(a.demandSectionBytes), ull(a.demandCommittedBytes)));
                 }
             }
             AppendExecSubphaseAndVramTelemetryLines(out, msPerTick);
@@ -930,21 +805,13 @@ private:
                     "allocFenceSkips=%llu allocClosedOpen=%llu allocMaxRes=%u allocThresh=%u "
                     "reclaimed(lists=%llu leases=%llu) "
                     "openList(kept=%llu resetSkip=%llu closeMismatch=%llu closeExec=%llu closeDestroy=%llu)\n",
-                    static_cast<unsigned long long>(allocStats.createdCount),
-                    static_cast<unsigned long long>(allocStats.totalResets),
-                    static_cast<unsigned long long>(allocStats.rebuildCount),
-                    static_cast<unsigned long long>(allocStats.rebuildFailures),
-                    static_cast<unsigned long long>(allocStats.deferredFenceSkips),
-                    static_cast<unsigned long long>(allocStats.deferredOpenClosed),
-                    static_cast<unsigned>(allocStats.maxResetCount),
-                    static_cast<unsigned>(allocStats.threshold),
-                    static_cast<unsigned long long>(allocStats.reclaimedLists),
-                    static_cast<unsigned long long>(allocStats.reclaimedLeases),
-                    static_cast<unsigned long long>(g_openListOptTelemetry.keptOpen.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_openListOptTelemetry.resetSkips.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_openListOptTelemetry.closedByMismatch.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_openListOptTelemetry.closedByExec.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_openListOptTelemetry.closedByDestroy.load(std::memory_order_relaxed))));
+                    ull(allocStats.createdCount), ull(allocStats.totalResets), ull(allocStats.rebuildCount),
+                    ull(allocStats.rebuildFailures), ull(allocStats.deferredFenceSkips),
+                    ull(allocStats.deferredOpenClosed), static_cast<unsigned>(allocStats.maxResetCount),
+                    static_cast<unsigned>(allocStats.threshold), ull(allocStats.reclaimedLists),
+                    ull(allocStats.reclaimedLeases), loadUll(g_openListOptTelemetry.keptOpen),
+                    loadUll(g_openListOptTelemetry.resetSkips), loadUll(g_openListOptTelemetry.closedByMismatch),
+                    loadUll(g_openListOptTelemetry.closedByExec), loadUll(g_openListOptTelemetry.closedByDestroy)));
             }
             cmdlist3d::AppendUmaMaterialTelemetryFields(out);
             {
@@ -962,28 +829,18 @@ private:
                 const auto prewarm = pc_compat::translated_shader_cache::SnapshotComputePrewarmProgress();
                 appendFmt(std::snprintf(line, sizeof(line),
                     "[pc_compat][compute_prewarm] queued=%llu outstanding=%llu ready=%llu failed=%llu cancelled=%llu prefetched=%llu adopted=%llu\n",
-                    static_cast<unsigned long long>(prewarm.queued),
-                    static_cast<unsigned long long>(prewarm.outstanding),
-                    static_cast<unsigned long long>(prewarm.ready),
-                    static_cast<unsigned long long>(prewarm.failed),
-                    static_cast<unsigned long long>(prewarm.cancelled),
-                    static_cast<unsigned long long>(prewarm.prefetched),
-                    static_cast<unsigned long long>(prewarm.adopted)));
+                    ull(prewarm.queued), ull(prewarm.outstanding), ull(prewarm.ready), ull(prewarm.failed),
+                    ull(prewarm.cancelled), ull(prewarm.prefetched), ull(prewarm.adopted)));
                 const auto gfxPrewarm = pc_compat::translated_gfx::SnapshotGraphicsPrewarmProgress();
                 appendFmt(std::snprintf(line, sizeof(line),
                     "[pc_compat][graphics_prewarm] queued=%llu outstanding=%llu ready=%llu failed=%llu stale=%llu cancelled=%llu\n",
-                    static_cast<unsigned long long>(gfxPrewarm.queued),
-                    static_cast<unsigned long long>(gfxPrewarm.outstanding),
-                    static_cast<unsigned long long>(gfxPrewarm.ready),
-                    static_cast<unsigned long long>(gfxPrewarm.failed),
-                    static_cast<unsigned long long>(gfxPrewarm.stale),
-                    static_cast<unsigned long long>(gfxPrewarm.cancelled)));
+                    ull(gfxPrewarm.queued), ull(gfxPrewarm.outstanding), ull(gfxPrewarm.ready),
+                    ull(gfxPrewarm.failed), ull(gfxPrewarm.stale), ull(gfxPrewarm.cancelled)));
                 pc_compat::translated_shader_cache::PipelineLibraryTelemetry libTel{};
                 pc_compat::translated_shader_cache::PsoWorkerPoolTelemetry poolTel{};
                 if (pc_compat::translated_shader_cache::SnapshotPrimaryPsoTelemetry(libTel, poolTel)) {
                     const auto internTel =
                         pc_compat::translated_shader_cache::SnapshotTranslationCacheTelemetry();
-                    const auto ull = [](uint64_t v) noexcept { return static_cast<unsigned long long>(v); };
                     appendFmt(std::snprintf(line, sizeof(line),
                         "[pc_compat][pso_pipeline_telemetry] warm=%u serving=%u shards=%u "
                         "workers(cache=%u cold=%u screen=%u) queues(cache=%u cold=%u screen=%u) "
@@ -991,33 +848,16 @@ private:
                         "hits(load=%llu dedup=%llu store=%llu miss=%llu coalesced=%llu) dedupActive=%llu "
                         "intern(rsHit=%llu rsMiss=%llu rsEnt=%llu planHit=%llu planMiss=%llu planEnt=%llu) "
                         "stageUs(queue=%llu/%llu/%llu prep=%llu/%llu/%llu cache=%llu/%llu/%llu cold=%llu/%llu/%llu memThr=%llu/%llu/%llu)\n",
-                        libTel.warmOnDisk ? 1u : 0u,
-                        libTel.warmCacheServing ? 1u : 0u,
-                        libTel.libraryShardCount,
-                        poolTel.cacheLoadWorkers,
-                        poolTel.coldCompileWorkers,
-                        poolTel.screenWorkers,
-                        poolTel.cacheQueueDepth,
-                        poolTel.coldQueueDepth,
-                        poolTel.screenQueueDepth,
-                        poolTel.limitedHostRam ? 1u : 0u,
-                        poolTel.commitPressure ? 1u : 0u,
-                        poolTel.moderateMemoryPressure ? 1u : 0u,
-                        poolTel.slowThrottleActive ? 1u : 0u,
-                        ull(poolTel.priorityBoostCount),
-                        ull(poolTel.memoryDeferRetryCount),
-                        ull(libTel.loadedCount),
-                        ull(libTel.lazyDedupHitCount),
-                        ull(libTel.storedCount),
-                        ull(libTel.compileMissCount),
-                        ull(libTel.inFlightCoalescedCount),
-                        ull(libTel.activeDedupEntries),
-                        ull(internTel.rootSigInternHits),
-                        ull(internTel.rootSigInternMisses),
-                        ull(internTel.rootSigInternEntries),
-                        ull(internTel.computePlanHits),
-                        ull(internTel.computePlanMisses),
-                        ull(internTel.computePlanEntries),
+                        libTel.warmOnDisk ? 1u : 0u, libTel.warmCacheServing ? 1u : 0u, libTel.libraryShardCount,
+                        poolTel.cacheLoadWorkers, poolTel.coldCompileWorkers, poolTel.screenWorkers,
+                        poolTel.cacheQueueDepth, poolTel.coldQueueDepth, poolTel.screenQueueDepth,
+                        poolTel.limitedHostRam ? 1u : 0u, poolTel.commitPressure ? 1u : 0u,
+                        poolTel.moderateMemoryPressure ? 1u : 0u, poolTel.slowThrottleActive ? 1u : 0u,
+                        ull(poolTel.priorityBoostCount), ull(poolTel.memoryDeferRetryCount),
+                        ull(libTel.loadedCount), ull(libTel.lazyDedupHitCount), ull(libTel.storedCount),
+                        ull(libTel.compileMissCount), ull(libTel.inFlightCoalescedCount), ull(libTel.activeDedupEntries),
+                        ull(internTel.rootSigInternHits), ull(internTel.rootSigInternMisses), ull(internTel.rootSigInternEntries),
+                        ull(internTel.computePlanHits), ull(internTel.computePlanMisses), ull(internTel.computePlanEntries),
                         ull(libTel.queueWait.count), ull(libTel.queueWait.totalUs), ull(libTel.queueWait.maxUs),
                         ull(libTel.prepare.count), ull(libTel.prepare.totalUs), ull(libTel.prepare.maxUs),
                         ull(libTel.cacheLoad.count), ull(libTel.cacheLoad.totalUs), ull(libTel.cacheLoad.maxUs),
@@ -1037,71 +877,40 @@ private:
                     "gfxIdx=%llu gfxInst=%llu gfxMesh=%llu gfxSkip=%llu gfxNoOv=%llu "
                     "indDraw=%llu indIdx=%llu indDisp=%llu indMesh=%llu indSkip=%llu\n",
                     stats.data(),
-                    static_cast<unsigned long long>(translated.recorded.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(translated.skipped.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(translated.skipHeap.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(translated.skipUserData.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(translated.skipUdConst.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(translated.skipUdTableUnbound.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(translated.skipUdTableResolve.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(translated.skipUdTableHeapBound.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(translated.skipUdTableLimit.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(translated.skipRootDesc.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(translated.skipRootVa.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(translated.skipStride.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(translated.skipAlias.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(translated.skipSlotMemoryDirect.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(translated.skipSlotMemoryIndirect.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(gfxIdx),
-                    static_cast<unsigned long long>(gfxInst),
-                    static_cast<unsigned long long>(gfxMesh),
-                    static_cast<unsigned long long>(gfxSkip),
-                    static_cast<unsigned long long>(gfxNoOv),
-                    static_cast<unsigned long long>(indDraw),
-                    static_cast<unsigned long long>(indIdx),
-                    static_cast<unsigned long long>(indDisp),
-                    static_cast<unsigned long long>(indMesh),
-                    static_cast<unsigned long long>(indSkip)));
-                const auto& recording = GetPhaseProfileCounters();
+                    loadUll(translated.recorded), loadUll(translated.skipped), loadUll(translated.skipHeap),
+                    loadUll(translated.skipUserData), loadUll(translated.skipUdConst),
+                    loadUll(translated.skipUdTableUnbound), loadUll(translated.skipUdTableResolve),
+                    loadUll(translated.skipUdTableHeapBound), loadUll(translated.skipUdTableLimit),
+                    loadUll(translated.skipRootDesc), loadUll(translated.skipRootVa),
+                    loadUll(translated.skipStride), loadUll(translated.skipAlias),
+                    loadUll(translated.skipSlotMemoryDirect), loadUll(translated.skipSlotMemoryIndirect),
+                    ull(gfxIdx), ull(gfxInst), ull(gfxMesh), ull(gfxSkip), ull(gfxNoOv),
+                    ull(indDraw), ull(indIdx), ull(indDisp), ull(indMesh), ull(indSkip)));
                 appendFmt(std::snprintf(line, sizeof(line),
                     "[pc_compat][recording_workload] gfxAttempts=%llu csAttempts=%llu indirectAttempts=%llu "
                     "nativeGfxDirect=%llu nativeCsTotal=%llu nativeGfxIndirectChunks=%llu nativeCsIndirectChunks=%llu\n",
-                    static_cast<unsigned long long>(recording.graphicsRecordingAttempts.load()),
-                    static_cast<unsigned long long>(recording.computeRecordingAttempts.load()),
-                    static_cast<unsigned long long>(recording.indirectRecordingAttempts.load()),
-                    static_cast<unsigned long long>(gfxIdx + gfxInst + gfxMesh),
-                    static_cast<unsigned long long>(pc_compat::scarlett_compute::GetComputeDispatchCounters().nativeDispatches.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(GetNativeGraphicsIndirectChunkCount()),
-                    static_cast<unsigned long long>(recording.indirectComputeChunks.load())));
+                    loadUll(phase.graphicsRecordingAttempts), loadUll(phase.computeRecordingAttempts),
+                    loadUll(phase.indirectRecordingAttempts), ull(gfxIdx + gfxInst + gfxMesh),
+                    loadUll(pc_compat::scarlett_compute::GetComputeDispatchCounters().nativeDispatches),
+                    ull(GetNativeGraphicsIndirectChunkCount()), loadUll(phase.indirectComputeChunks)));
                 appendFmt(std::snprintf(line, sizeof(line),
                     "[pc_compat][uma_copy_sync] bufCpu=%llu bufGpu=%llu bufMirror=%llu "
                     "texCpu=%llu texGpu=%llu texSub=%llu cpuMB=%.2f slabs(gpu=%llu std=%llu) "
                     "barStagedMB=%.2f systemStagedMB=%.2f "
                     "bufRej(prx=%llu gwr=%llu dsc=%llu bnd=%llu acc=%llu stg=%llu) "
                     "texRej(prx=%llu gwr=%llu dsc=%llu bnd=%llu acc=%llu stg=%llu)\n",
-                    static_cast<unsigned long long>(g_umaCopySyncTelemetry.bufCpuSrc.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_umaCopySyncTelemetry.bufGpuSrc.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_umaCopySyncTelemetry.bufDstMirror.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_umaCopySyncTelemetry.texCpuSrc.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_umaCopySyncTelemetry.texGpuSrc.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_umaCopySyncTelemetry.texSubSrc.load(std::memory_order_relaxed)),
-                    static_cast<double>(g_umaCopySyncTelemetry.cpuBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
-                    static_cast<unsigned long long>(g_umaCopySyncTelemetry.gpuUploadSlabs.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_umaCopySyncTelemetry.stdUploadSlabs.load(std::memory_order_relaxed)),
-                    static_cast<double>(g_umaCopySyncTelemetry.barCopyBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
-                    static_cast<double>(g_umaCopySyncTelemetry.systemCopyBytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
-                    static_cast<unsigned long long>(g_umaCopySyncTelemetry.bufRejProxy.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_umaCopySyncTelemetry.bufRejGpuWr.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_umaCopySyncTelemetry.bufRejDesc.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_umaCopySyncTelemetry.bufRejCpuBnd.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_umaCopySyncTelemetry.bufRejCpuAcc.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_umaCopySyncTelemetry.bufRejStage.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_umaCopySyncTelemetry.texPlacedRejProxy.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_umaCopySyncTelemetry.texPlacedRejGpuWr.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_umaCopySyncTelemetry.texPlacedRejDesc.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_umaCopySyncTelemetry.texPlacedRejCpuBnd.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_umaCopySyncTelemetry.texPlacedRejCpuAcc.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(g_umaCopySyncTelemetry.texPlacedRejStage.load(std::memory_order_relaxed))));
+                    loadUll(g_umaCopySyncTelemetry.bufCpuSrc), loadUll(g_umaCopySyncTelemetry.bufGpuSrc),
+                    loadUll(g_umaCopySyncTelemetry.bufDstMirror), loadUll(g_umaCopySyncTelemetry.texCpuSrc),
+                    loadUll(g_umaCopySyncTelemetry.texGpuSrc), loadUll(g_umaCopySyncTelemetry.texSubSrc),
+                    bytesMb(g_umaCopySyncTelemetry.cpuBytes),
+                    loadUll(g_umaCopySyncTelemetry.gpuUploadSlabs), loadUll(g_umaCopySyncTelemetry.stdUploadSlabs),
+                    bytesMb(g_umaCopySyncTelemetry.barCopyBytes), bytesMb(g_umaCopySyncTelemetry.systemCopyBytes),
+                    loadUll(g_umaCopySyncTelemetry.bufRejProxy), loadUll(g_umaCopySyncTelemetry.bufRejGpuWr),
+                    loadUll(g_umaCopySyncTelemetry.bufRejDesc), loadUll(g_umaCopySyncTelemetry.bufRejCpuBnd),
+                    loadUll(g_umaCopySyncTelemetry.bufRejCpuAcc), loadUll(g_umaCopySyncTelemetry.bufRejStage),
+                    loadUll(g_umaCopySyncTelemetry.texPlacedRejProxy), loadUll(g_umaCopySyncTelemetry.texPlacedRejGpuWr),
+                    loadUll(g_umaCopySyncTelemetry.texPlacedRejDesc), loadUll(g_umaCopySyncTelemetry.texPlacedRejCpuBnd),
+                    loadUll(g_umaCopySyncTelemetry.texPlacedRejCpuAcc), loadUll(g_umaCopySyncTelemetry.texPlacedRejStage)));
                 {
                     char bufRefLine[768]{};
                     if (FormatUmaBufferRefreshTelemetry(bufRefLine, sizeof(bufRefLine)) && bufRefLine[0] != '\0') {
@@ -1119,32 +928,18 @@ private:
                         }
                     }
                 }
-                UINT64 gfxTableOom = 0ull;
-                UINT64 gfxTableInv = 0ull;
+                UINT64 gfxTableOom = 0ull, gfxTableInv = 0ull;
                 GetTranslatedGfxTableResolveErrorCounts(gfxTableOom, gfxTableInv);
                 appendFmt(std::snprintf(line, sizeof(line),
                     "[pc_compat][translated_gfx_skip_breakdown] rec=%llu pend=%llu c=%llu h=%llu "
                     "pNo=%llu pRtv=%llu pDsv=%llu pStr=%llu pOth=%llu top=%llu ia=%llu "
                     "str=%llu life=%llu bInv=%llu bH=%llu bT=%llu bVa=%llu tOom=%llu tInv=%llu\n",
-                    static_cast<unsigned long long>(gfxBk.recording),
-                    static_cast<unsigned long long>(gfxBk.pendingCustom),
-                    static_cast<unsigned long long>(gfxBk.constant),
-                    static_cast<unsigned long long>(gfxBk.heaps),
-                    static_cast<unsigned long long>(gfxBk.providerNoPlan),
-                    static_cast<unsigned long long>(gfxBk.providerRtv),
-                    static_cast<unsigned long long>(gfxBk.providerDsv),
-                    static_cast<unsigned long long>(gfxBk.providerStride),
-                    static_cast<unsigned long long>(gfxBk.providerOther),
-                    static_cast<unsigned long long>(gfxBk.topology),
-                    static_cast<unsigned long long>(gfxBk.iaStage),
-                    static_cast<unsigned long long>(gfxBk.strides),
-                    static_cast<unsigned long long>(gfxBk.lifetime),
-                    static_cast<unsigned long long>(gfxBk.bridgeInvalid),
-                    static_cast<unsigned long long>(gfxBk.bridgeHeap),
-                    static_cast<unsigned long long>(gfxBk.bridgeTable),
-                    static_cast<unsigned long long>(gfxBk.bridgeRootVa),
-                    static_cast<unsigned long long>(gfxTableOom),
-                    static_cast<unsigned long long>(gfxTableInv)));
+                    ull(gfxBk.recording), ull(gfxBk.pendingCustom), ull(gfxBk.constant), ull(gfxBk.heaps),
+                    ull(gfxBk.providerNoPlan), ull(gfxBk.providerRtv), ull(gfxBk.providerDsv),
+                    ull(gfxBk.providerStride), ull(gfxBk.providerOther), ull(gfxBk.topology),
+                    ull(gfxBk.iaStage), ull(gfxBk.strides), ull(gfxBk.lifetime), ull(gfxBk.bridgeInvalid),
+                    ull(gfxBk.bridgeHeap), ull(gfxBk.bridgeTable), ull(gfxBk.bridgeRootVa),
+                    ull(gfxTableOom), ull(gfxTableInv)));
                 {
                     char indSkipBuf[512]{};
                     FormatTranslatedIndirectSkipSummary(indSkipBuf, sizeof(indSkipBuf));
@@ -1169,47 +964,24 @@ private:
                         "resOom=%llu resInv=%llu resDir=%llu resDyn=%llu poolDrain=%llu "
                         "bSweep(ovf=%llu frm=%llu z=%llu inc=%llu) "
                         "srvReuse(cand=%llu hit=%llu pCand=%llu pHit=%llu)\n",
-                        static_cast<unsigned long long>(ms.tableSyncs),
-                        static_cast<unsigned long long>(ms.cbvMirrored),
-                        static_cast<unsigned long long>(ms.srvMirrored),
-                        static_cast<unsigned long long>(ms.uavMirrored),
-                        static_cast<unsigned long long>(ms.lazyMirrored),
-                        static_cast<unsigned long long>(ms.nullSlots),
-                        static_cast<unsigned long long>(ms.bindlessPages),
-                        static_cast<unsigned long long>(ms.bindlessSlots),
-                        static_cast<unsigned long long>(ms.writeWatchActive),
-                        static_cast<unsigned long long>(ms.resolveOom),
-                        static_cast<unsigned long long>(ms.resolveInv),
-                        static_cast<unsigned long long>(ms.resolveDirectInPlace),
-                        static_cast<unsigned long long>(ms.resolveDynLease),
-                        static_cast<unsigned long long>(ms.poolPressureDrains),
-                        static_cast<unsigned long long>(ms.bindlessSweepOverflow),
-                        static_cast<unsigned long long>(ms.bindlessSweepFrame),
-                        static_cast<unsigned long long>(ms.bindlessSweepZero),
-                        static_cast<unsigned long long>(ms.bindlessIncDrains),
-                        static_cast<unsigned long long>(ms.srvTableReuseCandidates),
-                        static_cast<unsigned long long>(ms.srvTableReuseHits),
-                        static_cast<unsigned long long>(ms.pendingSrvTableCandidates),
-                        static_cast<unsigned long long>(ms.pendingSrvTableReuseHits)));
+                        ull(ms.tableSyncs), ull(ms.cbvMirrored), ull(ms.srvMirrored), ull(ms.uavMirrored),
+                        ull(ms.lazyMirrored), ull(ms.nullSlots), ull(ms.bindlessPages), ull(ms.bindlessSlots),
+                        ull(ms.writeWatchActive), ull(ms.resolveOom), ull(ms.resolveInv),
+                        ull(ms.resolveDirectInPlace), ull(ms.resolveDynLease), ull(ms.poolPressureDrains),
+                        ull(ms.bindlessSweepOverflow), ull(ms.bindlessSweepFrame), ull(ms.bindlessSweepZero),
+                        ull(ms.bindlessIncDrains), ull(ms.srvTableReuseCandidates), ull(ms.srvTableReuseHits),
+                        ull(ms.pendingSrvTableCandidates), ull(ms.pendingSrvTableReuseHits)));
                     if (IsPhaseProfileEnabledFast()) {
                         appendFmt(std::snprintf(line, sizeof(line),
                             "[pc_compat][ud_resolve_prof] setup=%.2fms sync=%.2fms(dir=%.2fms[pend=%.2fms defTex=%.2fms] cbv=%.2fms mat=%.2fms) copy=%.2fms popOther=%.2fms "
                             "cnt(copyRuns=%llu stripeLocks=%llu syncCalls=%llu[dir=%llu cbv=%llu mat=%llu])\n",
-                            static_cast<double>(ms.profUdSetupTicks) * msPerTick,
-                            static_cast<double>(ms.profUdSyncTicks) * msPerTick,
-                            static_cast<double>(ms.profUdSyncDirTicks) * msPerTick,
-                            static_cast<double>(ms.profUdSyncPendTicks) * msPerTick,
-                            static_cast<double>(ms.profUdSyncDefTexTicks) * msPerTick,
-                            static_cast<double>(ms.profUdSyncCbvTicks) * msPerTick,
-                            static_cast<double>(ms.profUdSyncMatTicks) * msPerTick,
-                            static_cast<double>(ms.profUdCopyTicks) * msPerTick,
-                            static_cast<double>(ms.profUdPopOtherTicks) * msPerTick,
-                            static_cast<unsigned long long>(ms.profUdCopyRuns),
-                            static_cast<unsigned long long>(ms.profUdStripeLocks),
-                            static_cast<unsigned long long>(ms.profUdSyncCalls),
-                            static_cast<unsigned long long>(ms.profUdSyncDirCalls),
-                            static_cast<unsigned long long>(ms.profUdSyncCbvCalls),
-                            static_cast<unsigned long long>(ms.profUdSyncMatCalls)));
+                            ticksMs(ms.profUdSetupTicks), ticksMs(ms.profUdSyncTicks),
+                            ticksMs(ms.profUdSyncDirTicks), ticksMs(ms.profUdSyncPendTicks),
+                            ticksMs(ms.profUdSyncDefTexTicks), ticksMs(ms.profUdSyncCbvTicks),
+                            ticksMs(ms.profUdSyncMatTicks), ticksMs(ms.profUdCopyTicks),
+                            ticksMs(ms.profUdPopOtherTicks), ull(ms.profUdCopyRuns), ull(ms.profUdStripeLocks),
+                            ull(ms.profUdSyncCalls), ull(ms.profUdSyncDirCalls),
+                            ull(ms.profUdSyncCbvCalls), ull(ms.profUdSyncMatCalls)));
                     }
                     const auto epochs = bridge->SnapshotMirrorEpochs();
                     for (const auto& entry : bridge->SnapshotDescriptorPools()) {
@@ -1220,53 +992,36 @@ private:
                             "liveLeases=%u peakLiveLeases=%u totalAllocCount=%llu totalReleaseCount=%llu "
                             "highEndAllocCount=%llu lowEndAllocCount=%llu pressureDrainCalls=%llu "
                             "pressureDrainSucceeded=%llu pressureDrainFailed=%llu activeShareHits=%llu\n",
-                            static_cast<unsigned long long>(entry.heapId), static_cast<UINT>(entry.type),
-                            entry.baseSlot, pool.capacity, pool.usedSlots, pool.peakUsedSlots, pool.freeSlots,
-                            pool.minFreeSlots, pool.largestFreeRun, pool.freeRunCount, pool.liveLeaseCount,
-                            pool.peakLiveLeaseCount, static_cast<unsigned long long>(pool.totalAllocCount),
-                            static_cast<unsigned long long>(pool.totalReleaseCount),
-                            static_cast<unsigned long long>(pool.highEndAllocCount),
-                            static_cast<unsigned long long>(pool.lowEndAllocCount),
-                            static_cast<unsigned long long>(pool.pressureDrainCalls),
-                            static_cast<unsigned long long>(pool.pressureDrainSucceeded),
-                            static_cast<unsigned long long>(pool.pressureDrainFailed),
-                            static_cast<unsigned long long>(pool.activeShareHits)));
+                            ull(entry.heapId), static_cast<UINT>(entry.type), entry.baseSlot, pool.capacity,
+                            pool.usedSlots, pool.peakUsedSlots, pool.freeSlots, pool.minFreeSlots,
+                            pool.largestFreeRun, pool.freeRunCount, pool.liveLeaseCount, pool.peakLiveLeaseCount,
+                            ull(pool.totalAllocCount), ull(pool.totalReleaseCount), ull(pool.highEndAllocCount),
+                            ull(pool.lowEndAllocCount), ull(pool.pressureDrainCalls), ull(pool.pressureDrainSucceeded),
+                            ull(pool.pressureDrainFailed), ull(pool.activeShareHits)));
                         appendFmt(std::snprintf(line, sizeof(line),
                             "[pc_compat][descriptor_pool_diag] heapId=%llu "
                             "peakBuckets(1=%u/%u 2-16=%u/%u 17-64=%u/%u 65-128=%u/%u 129-256=%u/%u >256=%u/%u) "
                             "share(liveRec=%llu epRej=%llu prefShort=%llu cbvVaDiff=%llu evict=%llu/%llu "
                             "unshare[half=%llu nonTok=%llu cbvLim=%llu cbvFail=%llu ep=%llu]) "
                             "epochs(dir=%llu inv=%llu rec=%llu tex=%llu top=%llu)\n",
-                            static_cast<unsigned long long>(entry.heapId),
+                            ull(entry.heapId),
                             pool.peakBucketLeases[0], pool.peakBucketSlots[0],
                             pool.peakBucketLeases[1], pool.peakBucketSlots[1],
                             pool.peakBucketLeases[2], pool.peakBucketSlots[2],
                             pool.peakBucketLeases[3], pool.peakBucketSlots[3],
                             pool.peakBucketLeases[4], pool.peakBucketSlots[4],
                             pool.peakBucketLeases[5], pool.peakBucketSlots[5],
-                            static_cast<unsigned long long>(pool.shareLiveRecHits),
-                            static_cast<unsigned long long>(pool.shareEpochReject),
-                            static_cast<unsigned long long>(pool.sharePrefixShort),
-                            static_cast<unsigned long long>(pool.shareKeyDiffCbvOnly),
-                            static_cast<unsigned long long>(pool.shareSrcEvicts),
-                            static_cast<unsigned long long>(pool.shareContentEvicts),
-                            static_cast<unsigned long long>(pool.shareNotShareHalf),
-                            static_cast<unsigned long long>(pool.shareNotShareNonTok),
-                            static_cast<unsigned long long>(pool.shareNotShareCbvLim),
-                            static_cast<unsigned long long>(pool.shareNotShareCbvFail),
-                            static_cast<unsigned long long>(pool.shareNotShareEpoch),
-                            static_cast<unsigned long long>(epochs.directMirror),
-                            static_cast<unsigned long long>(epochs.vaInvalidation),
-                            static_cast<unsigned long long>(epochs.recordEvict),
-                            static_cast<unsigned long long>(epochs.deferredTexEvict),
-                            static_cast<unsigned long long>(epochs.vaTopology)));
+                            ull(pool.shareLiveRecHits), ull(pool.shareEpochReject), ull(pool.sharePrefixShort),
+                            ull(pool.shareKeyDiffCbvOnly), ull(pool.shareSrcEvicts), ull(pool.shareContentEvicts),
+                            ull(pool.shareNotShareHalf), ull(pool.shareNotShareNonTok), ull(pool.shareNotShareCbvLim),
+                            ull(pool.shareNotShareCbvFail), ull(pool.shareNotShareEpoch),
+                            ull(epochs.directMirror), ull(epochs.vaInvalidation), ull(epochs.recordEvict),
+                            ull(epochs.deferredTexEvict), ull(epochs.vaTopology)));
                     }
                     appendFmt(std::snprintf(line, sizeof(line),
                         "[pc_compat][srv_table_reuse] candidates=%llu hits=%llu pendingCandidates=%llu pendingHits=%llu\n",
-                        static_cast<unsigned long long>(ms.srvTableReuseCandidates),
-                        static_cast<unsigned long long>(ms.srvTableReuseHits),
-                        static_cast<unsigned long long>(ms.pendingSrvTableCandidates),
-                        static_cast<unsigned long long>(ms.pendingSrvTableReuseHits)));
+                        ull(ms.srvTableReuseCandidates), ull(ms.srvTableReuseHits),
+                        ull(ms.pendingSrvTableCandidates), ull(ms.pendingSrvTableReuseHits)));
                 }
                 char rtvMismatchBuf[512]{};
                 FormatTranslatedRtvMismatchSummary(rtvMismatchBuf, sizeof(rtvMismatchBuf));
@@ -1281,52 +1036,26 @@ private:
                 "[pc_compat][frame_stats_all] presents=%llu samples=%llu dt_median_ms=%.2f dt_p95_ms=%.2f "
                 "dt_p99_ms=%.2f dt_avg_ms=%.2f dt_min_ms=%.2f dt_max_ms=%.2f fps_median=%.1f fps_avg=%.1f "
                 "pres_avg_ms=%.2f reclaim_avg_ms=%.2f\n",
-                static_cast<unsigned long long>(allSnap.totalFrames),
-                static_cast<unsigned long long>(allSnap.totalSamples),
-                allStats.medianMs, allStats.p95Ms, allStats.p99Ms,
-                allStats.avgMs, allStats.minMs, allStats.maxMs,
-                allStats.fpsMedian, allStats.fpsAvg,
-                allStats.presAvgMs, allStats.reclaimAvgMs));
+                ull(allSnap.totalFrames), ull(allSnap.totalSamples),
+                allStats.medianMs, allStats.p95Ms, allStats.p99Ms, allStats.avgMs, allStats.minMs, allStats.maxMs,
+                allStats.fpsMedian, allStats.fpsAvg, allStats.presAvgMs, allStats.reclaimAvgMs));
 
             appendFmt(std::snprintf(
                 line, sizeof(line),
                 "[pc_compat][frame_stats_3d] frames=%llu samples=%llu dt_median_ms=%.2f dt_p95_ms=%.2f "
                 "dt_p99_ms=%.2f dt_avg_ms=%.2f dt_min_ms=%.2f dt_max_ms=%.2f fps_median=%.1f fps_avg=%.1f "
                 "gb_draws_total=%llu gb_draws_max=%llu pres_avg_ms=%.2f reclaim_avg_ms=%.2f\n",
-                static_cast<unsigned long long>(s3dSnap.totalFrames),
-                static_cast<unsigned long long>(s3dSnap.totalSamples),
-                s3dStats.medianMs, s3dStats.p95Ms, s3dStats.p99Ms,
-                s3dStats.avgMs, s3dStats.minMs, s3dStats.maxMs,
-                s3dStats.fpsMedian, s3dStats.fpsAvg,
-                static_cast<unsigned long long>(s3dSnap.gbDrawsTotal),
-                static_cast<unsigned long long>(s3dSnap.gbDrawsMax),
+                ull(s3dSnap.totalFrames), ull(s3dSnap.totalSamples),
+                s3dStats.medianMs, s3dStats.p95Ms, s3dStats.p99Ms, s3dStats.avgMs, s3dStats.minMs, s3dStats.maxMs,
+                s3dStats.fpsMedian, s3dStats.fpsAvg, ull(s3dSnap.gbDrawsTotal), ull(s3dSnap.gbDrawsMax),
                 s3dStats.presAvgMs, s3dStats.reclaimAvgMs));
 
             const auto& presProf = pc_compat::GetScarlettPresentTimingProfile();
             const UINT64 pres3dCount = presProf.pres3dCount.load(std::memory_order_relaxed);
-            const UINT64 pres3dWaitTicksSum = presProf.pres3dWaitTicksSum.load(std::memory_order_relaxed);
-            const UINT64 pres3dWaitTicksMax = presProf.pres3dWaitTicksMax.load(std::memory_order_relaxed);
-            const UINT64 pres3dWaitBlocked = presProf.pres3dWaitBlockedCount.load(std::memory_order_relaxed);
-            const UINT64 pres3dCallTicksSum = presProf.pres3dCallTicksSum.load(std::memory_order_relaxed);
-            const UINT64 pres3dCallTicksMax = presProf.pres3dCallTicksMax.load(std::memory_order_relaxed);
             const UINT64 presUiCount = presProf.presUiCount.load(std::memory_order_relaxed);
-            const UINT64 presUiWaitTicksSum = presProf.presUiWaitTicksSum.load(std::memory_order_relaxed);
-            const UINT64 presUiCallTicksSum = presProf.presUiCallTicksSum.load(std::memory_order_relaxed);
-
-            const double pres3dWaitAvgMs = (pres3dCount > 0ull)
-                ? (static_cast<double>(pres3dWaitTicksSum) * msPerTick / static_cast<double>(pres3dCount))
-                : 0.0;
-            const double pres3dWaitMaxMs = static_cast<double>(pres3dWaitTicksMax) * msPerTick;
-            const double pres3dCallAvgMs = (pres3dCount > 0ull)
-                ? (static_cast<double>(pres3dCallTicksSum) * msPerTick / static_cast<double>(pres3dCount))
-                : 0.0;
-            const double pres3dCallMaxMs = static_cast<double>(pres3dCallTicksMax) * msPerTick;
-            const double presUiWaitAvgMs = (presUiCount > 0ull)
-                ? (static_cast<double>(presUiWaitTicksSum) * msPerTick / static_cast<double>(presUiCount))
-                : 0.0;
-            const double presUiCallAvgMs = (presUiCount > 0ull)
-                ? (static_cast<double>(presUiCallTicksSum) * msPerTick / static_cast<double>(presUiCount))
-                : 0.0;
+            const auto avgTicksMs = [&](const auto& sumTicks, UINT64 count) noexcept {
+                return (count > 0ull) ? (loadMs(sumTicks) / static_cast<double>(count)) : 0.0;
+            };
 
             double pres3dWaitMedianMs = 0.0;
             const UINT64 waitSeq = presProf.pres3dWaitSampleWriteSeq.load(std::memory_order_relaxed);
@@ -1374,19 +1103,13 @@ private:
                 "non_3d_gap_frames=%llu gpu_frame_avg_ms=%.2f gpu_frame_max_ms=%.2f gpu_copy_avg_ms=%.2f "
                 "gpu_ts_samples=%llu gpu_readback_avg_ms=%.2f gpu_readback_samples=%llu "
                 "gpu_active_avg_ms=%.2f gpu_busy_pct=%.1f\n",
-                static_cast<unsigned long long>(pres3dCount),
-                pres3dWaitMedianMs, pres3dWaitAvgMs, pres3dWaitMaxMs,
-                static_cast<unsigned long long>(pres3dWaitBlocked),
-                pres3dCallAvgMs, pres3dCallMaxMs,
-                presUiWaitAvgMs, presUiCallAvgMs,
-                non3dGapAvgMs, snapNon3dGapMaxMs,
-                static_cast<unsigned long long>(snapNon3dGapFrames),
-                gpuUtil.frameSpanMs, gpuUtil.frameSpanMaxMs, gpuCopyAvgMs,
-                static_cast<unsigned long long>(gpuSamples3d),
-                gpuReadbackAvgMs,
-                static_cast<unsigned long long>(rbSamples),
-                gpuUtil.activeGpuMs,
-                gpuUtil.gpuBusyPct));
+                ull(pres3dCount), pres3dWaitMedianMs, avgTicksMs(presProf.pres3dWaitTicksSum, pres3dCount),
+                loadMs(presProf.pres3dWaitTicksMax), loadUll(presProf.pres3dWaitBlockedCount),
+                avgTicksMs(presProf.pres3dCallTicksSum, pres3dCount), loadMs(presProf.pres3dCallTicksMax),
+                avgTicksMs(presProf.presUiWaitTicksSum, presUiCount), avgTicksMs(presProf.presUiCallTicksSum, presUiCount),
+                non3dGapAvgMs, snapNon3dGapMaxMs, ull(snapNon3dGapFrames),
+                gpuUtil.frameSpanMs, gpuUtil.frameSpanMaxMs, gpuCopyAvgMs, ull(gpuSamples3d),
+                gpuReadbackAvgMs, ull(rbSamples), gpuUtil.activeGpuMs, gpuUtil.gpuBusyPct));
 
             AppendFrameExecutionSamples(out);
             const auto rbStats = pc_compat::SnapshotPlacedBufferReadbackStats();
@@ -1395,22 +1118,13 @@ private:
                 "[pc_compat][cmdlist_counters] closes=%llu close_fail=%llu rec_fail=%llu clear_rtv=%llu "
                 "clear_dsv=%llu barriers=%llu copy_mem=%llu frame_markers=%llu completions=%llu timestamps=%llu "
                 "rb_q=%llu rb_pub=%llu rb_drop=%llu rb_fail=%llu rb_big=%llu rb_bytes=%llu\n",
-                static_cast<unsigned long long>(SumCounter(&CounterStripe::closes)),
-                static_cast<unsigned long long>(SumCounter(&CounterStripe::closeFailures)),
-                static_cast<unsigned long long>(SumCounter(&CounterStripe::recordingFailures)),
-                static_cast<unsigned long long>(SumCounter(&CounterStripe::clearRtvs)),
-                static_cast<unsigned long long>(SumCounter(&CounterStripe::clearDsvs)),
-                static_cast<unsigned long long>(SumCounter(&CounterStripe::barriers)),
-                static_cast<unsigned long long>(SumCounter(&CounterStripe::copyMem)),
-                static_cast<unsigned long long>(SumCounter(&CounterStripe::frameMarkers)),
-                static_cast<unsigned long long>(SumCounter(&CounterStripe::completions)),
-                static_cast<unsigned long long>(SumCounter(&CounterStripe::timestamps)),
-                static_cast<unsigned long long>(rbStats.queued),
-                static_cast<unsigned long long>(rbStats.published),
-                static_cast<unsigned long long>(rbStats.droppedRemap),
-                static_cast<unsigned long long>(rbStats.failed),
-                static_cast<unsigned long long>(rbStats.rejectedTooLarge),
-                static_cast<unsigned long long>(rbStats.publishedBytes)));
+                ull(SumCounter(&CounterStripe::closes)), ull(SumCounter(&CounterStripe::closeFailures)),
+                ull(SumCounter(&CounterStripe::recordingFailures)), ull(SumCounter(&CounterStripe::clearRtvs)),
+                ull(SumCounter(&CounterStripe::clearDsvs)), ull(SumCounter(&CounterStripe::barriers)),
+                ull(SumCounter(&CounterStripe::copyMem)), ull(SumCounter(&CounterStripe::frameMarkers)),
+                ull(SumCounter(&CounterStripe::completions)), ull(SumCounter(&CounterStripe::timestamps)),
+                ull(rbStats.queued), ull(rbStats.published), ull(rbStats.droppedRemap),
+                ull(rbStats.failed), ull(rbStats.rejectedTooLarge), ull(rbStats.publishedBytes)));
 
             const UINT64 firstFailure = firstRecordingFailure_.load(std::memory_order_relaxed);
             if (firstFailure) {
@@ -1422,8 +1136,7 @@ private:
             appendFmt(std::snprintf(
                 line, sizeof(line),
                 "[pc_compat][scene3d_counters] frame_counter=%llu scene3d_presented=%llu\n",
-                static_cast<unsigned long long>(latestFc),
-                static_cast<unsigned long long>(latestS3dPres)));
+                ull(latestFc), ull(latestS3dPres)));
 
             WriteTelemetryAtomic(path, out);
             if (pack.IsLoaded() && Enabled(L"PC_COMPAT_D3D12_SHADER_AUDIT")) {

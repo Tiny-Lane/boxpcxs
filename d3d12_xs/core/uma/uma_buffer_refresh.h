@@ -136,6 +136,9 @@ struct UmaBufferRefreshStats {
     UINT64 hashHotSubArmFailPages = 0ull;
     UINT64 hashHotSubStreamPages = 0ull;
     UINT64 hashFullNonStreamPages = 0ull;
+    UINT64 hashFullNonStreamNoRoPages = 0ull;
+    UINT64 hashFullNonStreamArmFailPages = 0ull;
+    UINT64 hashFullNonStreamCooldownPages = 0ull;
     UINT64 hashFullStreamPages = 0ull;
     UINT64 hashPartialGpuPages = 0ull;
     UINT64 hashBackedOffRoPages = 0ull;

@@ -94,6 +94,25 @@ std::span<const unsigned char> UnwrapRts0Payload(std::span<const unsigned char> 
     return raw;
 }
 
+struct Rts0Header {
+    UINT version = 0u;
+    UINT numParams = 0u;
+    UINT paramsOffset = 0u;
+    UINT numStaticSamplers = 0u;
+    UINT staticSamplersOffset = 0u;
+    UINT rawFlags = 0u;
+};
+
+bool ReadRts0Header(std::span<const unsigned char> rts, Rts0Header& out) noexcept
+{
+    return compute_detail::ReadPod(rts, 0u, out.version) &&
+           compute_detail::ReadPod(rts, 4u, out.numParams) &&
+           compute_detail::ReadPod(rts, 8u, out.paramsOffset) &&
+           compute_detail::ReadPod(rts, 12u, out.numStaticSamplers) &&
+           compute_detail::ReadPod(rts, 16u, out.staticSamplersOffset) &&
+           compute_detail::ReadPod(rts, 20u, out.rawFlags);
+}
+
 bool ParseComputeRootSigProvided(
     std::span<const unsigned char> rawBlob,
     SmallBuf<ProvidedRootBinding, 128>& outProvided,
@@ -101,36 +120,26 @@ bool ParseComputeRootSigProvided(
 {
     outFlags = 0u;
     const std::span<const unsigned char> rts = UnwrapRts0Payload(rawBlob);
-    if (rts.size() < 24u) {
+    Rts0Header hdr{};
+    if (rts.size() < 24u || !ReadRts0Header(rts, hdr)) {
         return false;
     }
-    UINT version = 0u;
-    UINT numParams = 0u;
-    UINT paramsOffset = 0u;
-    UINT numStaticSamplers = 0u;
-    UINT staticSamplersOffset = 0u;
-    UINT rawFlags = 0u;
-    if (!compute_detail::ReadPod(rts, 0u, version) ||
-        !compute_detail::ReadPod(rts, 4u, numParams) ||
-        !compute_detail::ReadPod(rts, 8u, paramsOffset) ||
-        !compute_detail::ReadPod(rts, 12u, numStaticSamplers) ||
-        !compute_detail::ReadPod(rts, 16u, staticSamplersOffset) ||
-        !compute_detail::ReadPod(rts, 20u, rawFlags)) {
+    if ((hdr.version < 1u || hdr.version > 3u) || hdr.numParams > 64u || hdr.numStaticSamplers > 128u) {
         return false;
     }
-    if ((version < 1u || version > 3u) || numParams > 64u || numStaticSamplers > 128u) {
-        return false;
-    }
+    const UINT version = hdr.version;
+    const UINT numParams = hdr.numParams;
+    const UINT paramsOffset = hdr.paramsOffset;
     const UINT64 samplerStride = (version >= 3u) ? 56ull : 52ull;
     if (!compute_detail::ContainsRange(rts.size(), paramsOffset, static_cast<UINT64>(numParams) * 12ull) ||
-        !compute_detail::ContainsRange(rts.size(), staticSamplersOffset,
-                                       static_cast<UINT64>(numStaticSamplers) * samplerStride)) {
+        !compute_detail::ContainsRange(rts.size(), hdr.staticSamplersOffset,
+                                       static_cast<UINT64>(hdr.numStaticSamplers) * samplerStride)) {
         return false;
     }
-    if ((rawFlags & static_cast<UINT>(D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE)) != 0u) {
+    if ((hdr.rawFlags & static_cast<UINT>(D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE)) != 0u) {
         return false;
     }
-    outFlags = rawFlags;
+    outFlags = hdr.rawFlags;
 
     for (UINT i = 0u; i < numParams; ++i) {
         const size_t entryOff = static_cast<size_t>(paramsOffset) + static_cast<size_t>(i) * 12u;
@@ -224,8 +233,8 @@ bool ParseComputeRootSigProvided(
         }
     }
 
-    for (UINT s = 0u; s < numStaticSamplers; ++s) {
-        const size_t sOff = static_cast<size_t>(staticSamplersOffset) +
+    for (UINT s = 0u; s < hdr.numStaticSamplers; ++s) {
+        const size_t sOff = static_cast<size_t>(hdr.staticSamplersOffset) +
                             static_cast<size_t>(s) * static_cast<size_t>(samplerStride);
         UINT shaderReg = 0u;
         UINT regSpace = 0u;
@@ -454,74 +463,18 @@ bool ValidateComputeShaderMatchesSerializedRootSignature(
         }
     }
 
-    std::span<const unsigned char> psv0Chunk;
-    std::span<const unsigned char> rdefChunk;
-    auto extractBindingChunks = [&](const auto& parsed) noexcept -> bool {
-        if constexpr (requires { parsed.psv0Chunk; parsed.rdefChunk; }) {
-            psv0Chunk = parsed.psv0Chunk;
-            rdefChunk = parsed.rdefChunk;
-            return true;
-        } else {
-            (void)parsed;
-            constexpr UINT32 kFourCcRdef = 0x46454452u; // 'RDEF'
-            constexpr UINT32 kFourCcPsv0 = 0x30565350u; // 'PSV0'
-            UINT totalSize = 0u;
-            UINT chunkCount = 0u;
-            if (!ReadPod(bc, 24u, totalSize) || !ReadPod(bc, 28u, chunkCount)) {
-                return false;
-            }
-            const std::span<const unsigned char> container = bc.subspan(0u, totalSize);
-            for (UINT i = 0u; i < chunkCount; ++i) {
-                UINT chunkOff = 0u;
-                UINT fourCc = 0u;
-                UINT chunkSize = 0u;
-                if (!ReadPod(container, 32u + static_cast<size_t>(i) * 4u, chunkOff) ||
-                    !ReadPod(container, chunkOff, fourCc) ||
-                    !ReadPod(container, static_cast<size_t>(chunkOff) + 4u, chunkSize)) {
-                    return false;
-                }
-                const size_t payloadOff = static_cast<size_t>(chunkOff) + 8u;
-                if (!ContainsRange(container.size(), payloadOff, chunkSize)) {
-                    return false;
-                }
-                if (fourCc == kFourCcPsv0) {
-                    psv0Chunk = container.subspan(payloadOff, chunkSize);
-                } else if (fourCc == kFourCcRdef) {
-                    rdefChunk = container.subspan(payloadOff, chunkSize);
-                }
-            }
-            return true;
-        }
-    };
-    if (!extractBindingChunks(chunks)) {
-        return false;
-    }
+    const auto psv0Chunk = chunks.psv0Chunk;
+    const auto rdefChunk = chunks.rdefChunk;
 
     SmallBuf<RequiredShaderRange, 64> required;
-    if (!chunks.dxilChunk.empty()) {
-        if (!psv0Chunk.empty()) {
-            if (!ParsePsv0RequiredRanges(psv0Chunk, required)) {
-                return false;
-            }
-        } else if (!rdefChunk.empty()) {
-            if (!ParseRdefRequiredRanges(rdefChunk, required)) {
-                return false;
-            }
-        } else {
-            return false;
-        }
-    } else {
-        if (!rdefChunk.empty()) {
-            if (!ParseRdefRequiredRanges(rdefChunk, required)) {
-                return false;
-            }
-        } else if (!psv0Chunk.empty()) {
-            if (!ParsePsv0RequiredRanges(psv0Chunk, required)) {
-                return false;
-            }
-        } else {
-            return false;
-        }
+    const bool preferPsv0 = !chunks.dxilChunk.empty();
+    const bool parsedRequired = preferPsv0
+        ? (!psv0Chunk.empty() ? ParsePsv0RequiredRanges(psv0Chunk, required)
+                              : (!rdefChunk.empty() && ParseRdefRequiredRanges(rdefChunk, required)))
+        : (!rdefChunk.empty() ? ParseRdefRequiredRanges(rdefChunk, required)
+                              : (!psv0Chunk.empty() && ParsePsv0RequiredRanges(psv0Chunk, required)));
+    if (!parsedRequired) {
+        return false;
     }
 
     const ProvidedRootBinding* provPtr = provided.data();
@@ -588,26 +541,20 @@ HRESULT SanitizeEmbeddedRootSignature(
     }
 
     const auto rts = chunks.rts0Chunk;
-    UINT version = 0u;
-    UINT numParams = 0u;
-    UINT paramsOffset = 0u;
-    UINT numStaticSamplers = 0u;
-    UINT staticSamplersOffset = 0u;
-    UINT rawFlags = 0u;
-    if (!compute_detail::ReadPod(rts, 0u, version) ||
-        !compute_detail::ReadPod(rts, 4u, numParams) ||
-        !compute_detail::ReadPod(rts, 8u, paramsOffset) ||
-        !compute_detail::ReadPod(rts, 12u, numStaticSamplers) ||
-        !compute_detail::ReadPod(rts, 16u, staticSamplersOffset) ||
-        !compute_detail::ReadPod(rts, 20u, rawFlags)) {
+    Rts0Header hdr{};
+    if (!ReadRts0Header(rts, hdr) ||
+        (hdr.version != 1u && hdr.version != 2u) || hdr.numParams > 64u || hdr.numStaticSamplers > 64u ||
+        !compute_detail::ContainsRange(rts.size(), hdr.paramsOffset, static_cast<UINT64>(hdr.numParams) * 12u) ||
+        !compute_detail::ContainsRange(rts.size(), hdr.staticSamplersOffset,
+                                       static_cast<UINT64>(hdr.numStaticSamplers) * sizeof(D3D12_STATIC_SAMPLER_DESC))) {
         return E_INVALIDARG;
     }
-    if ((version != 1u && version != 2u) || numParams > 64u || numStaticSamplers > 64u ||
-        !compute_detail::ContainsRange(rts.size(), paramsOffset, static_cast<UINT64>(numParams) * 12u) ||
-        !compute_detail::ContainsRange(rts.size(), staticSamplersOffset,
-                                       static_cast<UINT64>(numStaticSamplers) * sizeof(D3D12_STATIC_SAMPLER_DESC))) {
-        return E_INVALIDARG;
-    }
+    const UINT version = hdr.version;
+    const UINT numParams = hdr.numParams;
+    const UINT paramsOffset = hdr.paramsOffset;
+    const UINT numStaticSamplers = hdr.numStaticSamplers;
+    const UINT staticSamplersOffset = hdr.staticSamplersOffset;
+    const UINT rawFlags = hdr.rawFlags;
 
     std::vector<D3D12_ROOT_PARAMETER1> params(numParams);
     std::vector<std::vector<D3D12_DESCRIPTOR_RANGE1>> tables(numParams);

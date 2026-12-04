@@ -4,6 +4,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include "../../common/pc_compat_config.h"
 #include "../memory/scarlett_resource_pool_core.h"
 
 #include <algorithm>
@@ -15,22 +16,18 @@
 
 namespace pc_compat::srv_backing {
 
-inline constexpr UINT64 kDefaultTexReclaimDeferMs = 10000ull;
-inline constexpr UINT64 kDefaultMaxDeadPoolBytes = 256ull * 1024ull * 1024ull;
-inline constexpr size_t kMaxDeadPoolEntries = 2048u;
+inline constexpr UINT64 kDefaultTexReclaimDeferMs = 3000ull;
+inline constexpr UINT64 kDefaultMaxDeadPoolBytes = 64ull * 1024ull * 1024ull;
+inline constexpr size_t kMaxDeadPoolEntries = 1024u;
 
 inline UINT64 QueryTexReclaimDeferMs() noexcept
 {
     static const UINT64 s_deferMs = []() noexcept -> UINT64 {
-        wchar_t buf[32]{};
-        const DWORD len = ::GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_TEX_RECLAIM_DEFER_MS",
-            buf,
-            static_cast<DWORD>(std::size(buf)));
-        if (len > 0u && len < std::size(buf)) {
+        std::wstring val;
+        if (pc_compat::ReadEnvString(L"PC_COMPAT_D3D12_TEX_RECLAIM_DEFER_MS", val) && !val.empty()) {
             wchar_t* end = nullptr;
-            const unsigned long long parsed = std::wcstoull(buf, &end, 10);
-            if (end && end != buf && *end == L'\0') {
+            const unsigned long long parsed = std::wcstoull(val.c_str(), &end, 10);
+            if (end && end != val.c_str() && *end == L'\0') {
                 return (std::min)(static_cast<UINT64>(parsed), 60000ull);
             }
         }

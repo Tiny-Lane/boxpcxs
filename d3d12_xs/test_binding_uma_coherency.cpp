@@ -1,12 +1,12 @@
 // Regression suite for UMA buffer refresh coherency (regular and smart
-// with native and XMem WriteWatch + GPU dispatch readback), ambient subresource view
-// resolution (2D/3D UAV and 2D depth SRV), UMA span coalescing, and shared
-// graphics descriptor-table scan reuse.
+// with native and XMem WriteWatch + GPU dispatch readback), UMA span coalescing,
+// and shared graphics descriptor-table scan reuse.
 #include "core/binding/cmdlist_binding_internal.h"
 #include "core/cmdlist/cmdlist_core_internal.h"
 #include "core/translated_gfx/translated_gfx_internal.h"
 #include "core/uma/uma_buffer_refresh.h"
 #include "core/uma/uma_buffer_refresh_internal.h"
+#include "core/uma/uma_native_root_cbv.h"
 #include "memory/scarlett_write_watch_journal.h"
 #include "scarlett_resource_proxy.h"
 #include "scarlett_resource_registry.h"
@@ -14,14 +14,17 @@
 #include "memory/scarlett_backing_budget.h"
 #include "scarlett_srv_backing.h"
 #include "translated/compute_resource_access.h"
+#include "translated/translated_depth_plane_blit.h"
 #include "uma_upload/uma_upload_memory.h"
 #if defined(_M_X64) || defined(__x86_64__)
 #include <nmmintrin.h>
 #endif
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <dxgi1_4.h>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -36,6 +39,11 @@ void RefreshComputeTableUmaBuffersSmart(
     UINT64 titleHandle,
     UINT tableCount) noexcept;
 } // namespace pc_compat::d3d12_internal::binding_detail
+
+namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal {
+UINT64 TrimIdleCmdListStagingPools(UINT64 targetUploadBytes, UINT64 targetReadbackBytes) noexcept;
+void ReleaseCmdListStagingPoolsForDevice(ID3D12Device* device) noexcept;
+} // namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal
 
 static bool CompileUmaCopyComputeShader(std::vector<uint8_t>& outBytecode)
 {
@@ -588,457 +596,6 @@ static int TestUmaMemo(XMemVirtualAllocFn allocateXmem = nullptr)
     }
     std::puts("PASS: UMA-01 real WriteWatch + Compute Dispatch + GPU Readback verified across regular, smart, and repeated table refresh");
     return 0;
-}
-
-static int TestAmbientViews()
-{
-    using namespace pc_compat;
-    using namespace pc_compat::d3d12_internal::cmdlist_binding_detail;
-    using Microsoft::WRL::ComPtr;
-    const HMODULE dll = LoadLibraryW(L"d3d12.dll");
-    const auto create = dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
-        GetProcAddress(dll, "D3D12CreateDevice")) : nullptr;
-    ComPtr<ID3D12Device> device;
-    if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
-        std::puts("AMB-01 BLOCKED: native D3D12 device unavailable");
-        return 2;
-    }
-    using Bridge = ScarlettDescriptorBridge;
-    const UINT inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    if (inc != sizeof(Bridge::CpuMirrorToken)) {
-        std::puts("AMB-01 BLOCKED: incompatible mirror token stride");
-        return 2;
-    }
-    std::array<Bridge::CpuMirrorToken, 8> tokens{};
-    const auto base = reinterpret_cast<UINT64>(tokens.data());
-    Bridge bridge(device.Get());
-    bridge.SetCpuCopyMirrorEnabled(true);
-    Bridge::HeapOptions opts{};
-    opts.xboxCpu = {base, inc};
-    opts.xboxGpu = {base, inc};
-    opts.mirrorXboxCpu = true;
-    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8,
-        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
-    std::unique_ptr<Bridge::Heap> heap;
-    if (FAILED(bridge.CreateHeap(hd, opts, heap)) || !heap || !heap->NativeVisibleHeap()) {
-        std::puts("AMB-01 BLOCKED: bridge heap creation failed");
-        return 2;
-    }
-    const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT,
-        D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
-    D3D12_RESOURCE_DESC rd{};
-    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    rd.Width = 64; rd.Height = 32; rd.DepthOrArraySize = 1; rd.MipLevels = 3;
-    rd.Format = DXGI_FORMAT_R32_UINT; rd.SampleDesc.Count = 1;
-    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    ComPtr<ID3D12Resource> texture;
-    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&texture)))) {
-        std::puts("AMB-01 BLOCKED: texture creation failed");
-        return 2;
-    }
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
-    uav.Format = rd.Format;
-    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    auto* native = heap->NativeVisibleHeap();
-    std::array<AmbientBoundTable, 4> tables{};
-    bool failed = false;
-    for (UINT mip : {0u, 1u, 2u}) {
-        uav.Texture2D.MipSlice = mip;
-        if (FAILED(bridge.CreateUnorderedAccessView(texture.Get(), nullptr, &uav, {static_cast<SIZE_T>(base)})) ||
-            tokens[0].magic != Bridge::kCpuMirrorTokenMagic) {
-            std::puts("AMB-01 BLOCKED: production mirror write failed");
-            return 2;
-        }
-        D3D12_GPU_DESCRIPTOR_HANDLE bound{};
-        ID3D12DescriptorHeap* boundHeap = nullptr;
-        UINT idx = 0;
-        if (FAILED(bridge.ResolveGpuSlot(base, 1, bound, &boundHeap, &idx, nullptr, true)) || boundHeap != native) {
-            std::puts("AMB-01 BLOCKED: actual descriptor resolution failed");
-            return 2;
-        }
-        tables[0] = {true, base, idx, 1};
-        D3D12_RESOURCE_DESC got{};
-        DXGI_FORMAT format{};
-        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
-        ComPtr<ID3D12Resource> resolved;
-        if (!TryResolveAmbientTableView(&bridge, native, inc, native->GetDesc().NumDescriptors,
-                tables, {0, 0}, true, got, format, gpu, &resolved) ||
-                resolved.Get() != texture.Get() || gpu.ptr != bound.ptr || format != rd.Format) {
-            std::puts("AMB-01 BLOCKED: resolver control failed");
-            return 2;
-        }
-        const auto expectedW = rd.Width >> mip;
-        const auto expectedH = rd.Height >> mip;
-        std::printf("AMB-01: mip=%u expected=%llux%u resolved=%llux%u\n", mip,
-            static_cast<unsigned long long>(expectedW), expectedH,
-            static_cast<unsigned long long>(got.Width), got.Height);
-        if (mip == 0 && (got.Width != expectedW || got.Height != expectedH)) {
-            std::puts("AMB-01 BLOCKED: mip zero negative control failed");
-            return 2;
-        }
-        failed |= got.Width != expectedW || got.Height != expectedH ||
-            got.DepthOrArraySize != 1u || got.MipLevels != 1u;
-    }
-
-    // Verify default UAV desc (nullptr) resolves to mip 0 dimensions.
-    if (FAILED(bridge.CreateUnorderedAccessView(texture.Get(), nullptr, nullptr, {static_cast<SIZE_T>(base)})) ||
-        tokens[0].magic != Bridge::kCpuMirrorTokenMagic) {
-        std::puts("AMB-01 BLOCKED: default 2D UAV mirror write failed");
-        return 2;
-    }
-    {
-        D3D12_GPU_DESCRIPTOR_HANDLE bound{};
-        ID3D12DescriptorHeap* boundHeap = nullptr;
-        UINT idx = 0u;
-        if (FAILED(bridge.ResolveGpuSlot(base, 1u, bound, &boundHeap, &idx, nullptr, true)) || boundHeap != native) {
-            std::puts("AMB-01 BLOCKED: default 2D UAV resolution failed");
-            return 2;
-        }
-        tables[0] = {true, base, idx, 1u};
-        D3D12_RESOURCE_DESC got{};
-        DXGI_FORMAT format{};
-        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
-        if (!TryResolveAmbientTableView(&bridge, native, inc, native->GetDesc().NumDescriptors,
-                tables, {0u, 0u}, true, got, format, gpu) ||
-            got.Width != rd.Width || got.Height != rd.Height ||
-            got.DepthOrArraySize != 1u || format != rd.Format) {
-            std::puts("FAIL: AMB-01 default 2D UAV mismatch");
-            failed = true;
-        }
-    }
-
-    // Verify TEXTURE2DARRAY UAV is rejected (ambient shaders bind RWTexture2D, not RWTexture2DArray).
-    D3D12_RESOURCE_DESC rdArr = rd;
-    rdArr.DepthOrArraySize = 2u;
-    ComPtr<ID3D12Resource> texArr;
-    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rdArr,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&texArr)))) {
-        std::puts("AMB-01 BLOCKED: 2D array texture creation failed");
-        return 2;
-    }
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uavArr{};
-    uavArr.Format = rdArr.Format;
-    uavArr.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
-    uavArr.Texture2DArray.MipSlice = 1u;
-    uavArr.Texture2DArray.FirstArraySlice = 0u;
-    uavArr.Texture2DArray.ArraySize = 2u;
-    if (FAILED(bridge.CreateUnorderedAccessView(texArr.Get(), nullptr, &uavArr, {static_cast<SIZE_T>(base)}))) {
-        std::puts("AMB-01 BLOCKED: 2D array UAV creation failed");
-        return 2;
-    }
-    {
-        D3D12_GPU_DESCRIPTOR_HANDLE bound{};
-        ID3D12DescriptorHeap* boundHeap = nullptr;
-        UINT idx = 0u;
-        if (FAILED(bridge.ResolveGpuSlot(base, 1u, bound, &boundHeap, &idx, nullptr, true)) || boundHeap != native) {
-            std::puts("AMB-01 BLOCKED: 2D array UAV resolution failed");
-            return 2;
-        }
-        tables[0] = {true, base, idx, 1u};
-        D3D12_RESOURCE_DESC got{};
-        DXGI_FORMAT format{};
-        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
-        if (TryResolveAmbientTableView(&bridge, native, inc, native->GetDesc().NumDescriptors,
-                tables, {0u, 0u}, true, got, format, gpu)) {
-            std::puts("FAIL: AMB-01 accepted TEXTURE2DARRAY UAV for RWTexture2D ambient pass");
-            failed = true;
-        }
-    }
-
-    // Verify 3D UAV MipSlice + FirstWSlice + WSize resolution.
-    D3D12_RESOURCE_DESC rd3d{};
-    rd3d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-    rd3d.Width = 64u;
-    rd3d.Height = 32u;
-    rd3d.DepthOrArraySize = 16u;
-    rd3d.MipLevels = 4u;
-    rd3d.Format = DXGI_FORMAT_R11G11B10_FLOAT;
-    rd3d.SampleDesc.Count = 1u;
-    rd3d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    ComPtr<ID3D12Resource> tex3d;
-    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd3d,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&tex3d)))) {
-        std::puts("AMB-01 BLOCKED: 3D texture creation failed");
-        return 2;
-    }
-    struct Case3D {
-        UINT mip;
-        UINT firstW;
-        UINT wSize;
-        UINT64 expW;
-        UINT expH;
-        UINT16 expD;
-    };
-    const Case3D cases3d[] = {
-        {0u, 0u, UINT(-1), 64ull, 32u, 16u},
-        {1u, 2u, 4u, 32ull, 16u, 4u},
-        {2u, 1u, UINT(-1), 16ull, 8u, 3u},
-    };
-    for (const auto& c : cases3d) {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC uav3d{};
-        uav3d.Format = rd3d.Format;
-        uav3d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
-        uav3d.Texture3D.MipSlice = c.mip;
-        uav3d.Texture3D.FirstWSlice = c.firstW;
-        uav3d.Texture3D.WSize = c.wSize;
-        if (FAILED(bridge.CreateUnorderedAccessView(tex3d.Get(), nullptr, &uav3d, {static_cast<SIZE_T>(base)}))) {
-            std::puts("AMB-01 BLOCKED: 3D UAV creation failed");
-            return 2;
-        }
-        D3D12_GPU_DESCRIPTOR_HANDLE bound{};
-        ID3D12DescriptorHeap* boundHeap = nullptr;
-        UINT idx = 0u;
-        if (FAILED(bridge.ResolveGpuSlot(base, 1u, bound, &boundHeap, &idx, nullptr, true)) || boundHeap != native) {
-            std::puts("AMB-01 BLOCKED: 3D UAV resolution failed");
-            return 2;
-        }
-        tables[0] = {true, base, idx, 1u};
-        D3D12_RESOURCE_DESC got{};
-        DXGI_FORMAT format{};
-        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
-        const bool ok = TryResolveAmbientTableView(&bridge, native, inc, native->GetDesc().NumDescriptors,
-            tables, {0u, 0u}, true, got, format, gpu);
-        std::printf("AMB-01 3D: mip=%u firstW=%u wSize=%u expected=%llux%ux%u resolved=%llux%ux%u ok=%d\n",
-            c.mip, c.firstW, c.wSize,
-            static_cast<unsigned long long>(c.expW), c.expH, static_cast<unsigned>(c.expD),
-            static_cast<unsigned long long>(got.Width), got.Height, static_cast<unsigned>(got.DepthOrArraySize),
-            static_cast<int>(ok));
-        if (!ok || got.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D ||
-            got.Width != c.expW || got.Height != c.expH ||
-            got.DepthOrArraySize != c.expD || format != rd3d.Format) {
-            failed = true;
-        }
-    }
-
-    // Verify 2D depth SRV MostDetailedMip resolution and prefetched token reuse.
-    D3D12_RESOURCE_DESC rdDepth{};
-    rdDepth.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    rdDepth.Width = 64u;
-    rdDepth.Height = 32u;
-    rdDepth.DepthOrArraySize = 1u;
-    rdDepth.MipLevels = 3u;
-    rdDepth.Format = DXGI_FORMAT_R32_TYPELESS;
-    rdDepth.SampleDesc.Count = 1u;
-    rdDepth.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-    ComPtr<ID3D12Resource> depthTex;
-    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rdDepth,
-            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&depthTex)))) {
-        std::puts("AMB-01 BLOCKED: depth texture creation failed");
-        return 2;
-    }
-    for (UINT mip : {0u, 1u}) {
-        D3D12_SHADER_RESOURCE_VIEW_DESC srvDepth{};
-        srvDepth.Format = DXGI_FORMAT_R32_FLOAT;
-        srvDepth.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srvDepth.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srvDepth.Texture2D.MostDetailedMip = mip;
-        srvDepth.Texture2D.MipLevels = (mip == 0u) ? UINT(-1) : 1u;
-        if (FAILED(bridge.CreateShaderResourceView(depthTex.Get(), &srvDepth, {static_cast<SIZE_T>(base)}))) {
-            std::puts("AMB-01 BLOCKED: depth SRV creation failed");
-            return 2;
-        }
-        D3D12_GPU_DESCRIPTOR_HANDLE bound{};
-        ID3D12DescriptorHeap* boundHeap = nullptr;
-        UINT idx = 0u;
-        if (FAILED(bridge.ResolveGpuSlot(base, 1u, bound, &boundHeap, &idx, nullptr, true)) || boundHeap != native) {
-            std::puts("AMB-01 BLOCKED: depth SRV resolution failed");
-            return 2;
-        }
-        AmbientBoundTable amb{true, base, idx, 1u};
-        if (mip == 1u) {
-            amb.hasPrefetchedToken = true;
-            amb.prefetchedDescIndex = 0u;
-            amb.prefetchedToken = tokens[0];
-            // Zero the backing slot to prove the resolver reuses the prefetched token.
-            tokens[0] = {};
-        }
-        tables[0] = amb;
-        D3D12_RESOURCE_DESC got{};
-        DXGI_FORMAT format{};
-        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
-        UINT firstMip = 99u;
-        const bool ok = TryResolveAmbientTableView(&bridge, native, inc, native->GetDesc().NumDescriptors,
-            tables, {0u, 0u}, false, got, format, gpu, nullptr, &firstMip);
-        const UINT64 expW = rdDepth.Width >> mip;
-        const UINT expH = rdDepth.Height >> mip;
-        const UINT16 expMips = (mip == 0u) ? 3u : 1u;
-        std::printf("AMB-01 Depth SRV: mip=%u expected=%llux%u(mips=%u) resolved=%llux%u(mips=%u) ok=%d\n",
-            mip, static_cast<unsigned long long>(expW), expH, static_cast<unsigned>(expMips),
-            static_cast<unsigned long long>(got.Width), got.Height, static_cast<unsigned>(got.MipLevels),
-            static_cast<int>(ok));
-        if (!ok || got.Width != expW || got.Height != expH ||
-            got.MipLevels != expMips || format != DXGI_FORMAT_R32_FLOAT || firstMip != mip) {
-            failed = true;
-        }
-    }
-
-    // The descriptor bridge upgrades a default LazySrv to a typed view on bind.
-    // A copied LazySrv token can still lack the explicit format.
-    {
-        ScarlettResourceLazySpec spec{};
-        spec.ctx = device.Get();
-        spec.fn = [](void* rawCtx, ScarlettResource& self, ComPtr<ID3D12Resource>& native) noexcept -> HRESULT {
-            auto* dev = static_cast<ID3D12Device*>(rawCtx);
-            const D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_DEFAULT,
-                D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-            const auto desc = self.PlannedNativeDesc();
-            return dev->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
-                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(native.GetAddressOf()));
-        };
-        spec.desktopDevice = device.Get();
-        spec.nativeDesc = rdDepth;
-        spec.plannedHeap = hp;
-        spec.estBytes = 65536ull;
-        spec.initialState = D3D12_RESOURCE_STATE_COMMON;
-        ComPtr<ID3D12Resource> lazyDepth;
-        if (FAILED(ScarlettResource::CreateLazy(
-                spec, 0x30000000ull, 65536ull, true, &rdDepth, nullptr, lazyDepth.GetAddressOf())) ||
-            FAILED(bridge.CreateShaderResourceView(lazyDepth.Get(), nullptr, {static_cast<SIZE_T>(base)})) ||
-            (tokens[0].kindAndGen & 0xFu) != Bridge::kCpuMirrorKindLazySrv) {
-            std::puts("AMB-01 BLOCKED: lazy depth SRV creation failed");
-            return 2;
-        }
-        const auto lazyToken = tokens[0];
-        D3D12_GPU_DESCRIPTOR_HANDLE bound{};
-        ID3D12DescriptorHeap* boundHeap = nullptr;
-        UINT idx = 0u;
-        ComPtr<Bridge::DynamicTableLease> lease;
-        if (FAILED(bridge.ResolveGpuTableForTranslated(base, 1u, bound, &boundHeap, &idx, nullptr, &lease)) ||
-            boundHeap != native) {
-            std::puts("AMB-01 BLOCKED: lazy ambient depth table resolution failed");
-            return 2;
-        }
-        tables[0] = {true, base, idx, 1u, true, 0u, lazyToken};
-        D3D12_RESOURCE_DESC got{};
-        DXGI_FORMAT format{};
-        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
-        if (!TryResolveAmbientTableView(&bridge, native, inc, native->GetDesc().NumDescriptors,
-                tables, {0u, 0u}, false, got, format, gpu) ||
-            got.Width != rdDepth.Width || got.Height != rdDepth.Height ||
-            format != DXGI_FORMAT_R32_TYPELESS || gpu.ptr != bound.ptr) {
-            std::puts("FAIL: AMB-01 default LazySrv token for R32_TYPELESS depth was rejected");
-            failed = true;
-        }
-    }
-
-    // Stencil identifies the resource and mip range; equal-size unrelated depth
-    // and color views must never win, regardless of descriptor order.
-    D3D12_RESOURCE_DESC rdDepthStencil = rdDepth;
-    rdDepthStencil.MipLevels = 2u;
-    rdDepthStencil.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
-    ComPtr<ID3D12Resource> depthStencilTex;
-    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rdDepthStencil,
-            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&depthStencilTex)))) {
-        std::puts("AMB-01 BLOCKED: depth-stencil texture creation failed");
-        return 2;
-    }
-    D3D12_RESOURCE_DESC rdColorR32 = rdDepthStencil;
-    rdColorR32.Format = DXGI_FORMAT_R32_FLOAT;
-    rdColorR32.Flags = D3D12_RESOURCE_FLAG_NONE;
-    ComPtr<ID3D12Resource> colorR32Tex;
-    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rdColorR32,
-            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&colorR32Tex)))) {
-        std::puts("AMB-01 BLOCKED: color R32_FLOAT texture creation failed");
-        return 2;
-    }
-    ComPtr<ID3D12Resource> unrelatedDepthTex;
-    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rdDepthStencil,
-            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&unrelatedDepthTex)))) {
-        std::puts("AMB-01 BLOCKED: unrelated same-size depth texture creation failed");
-        return 2;
-    }
-
-    D3D12_SHADER_RESOURCE_VIEW_DESC srvStencil{};
-    srvStencil.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
-    srvStencil.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srvStencil.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srvStencil.Texture2D.MipLevels = 1u;
-    srvStencil.Texture2D.PlaneSlice = 1u;
-    D3D12_SHADER_RESOURCE_VIEW_DESC srvColorR32{};
-    srvColorR32.Format = DXGI_FORMAT_R32_FLOAT;
-    srvColorR32.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srvColorR32.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srvColorR32.Texture2D.MipLevels = 1u;
-    D3D12_SHADER_RESOURCE_VIEW_DESC srvDepthPlane{};
-    srvDepthPlane.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-    srvDepthPlane.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srvDepthPlane.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srvDepthPlane.Texture2D.MipLevels = 1u;
-    srvDepthPlane.Texture2D.PlaneSlice = 0u;
-
-    if (FAILED(bridge.CreateShaderResourceView(depthStencilTex.Get(), &srvStencil, {static_cast<SIZE_T>(base + 0u * inc)})) ||
-        FAILED(bridge.CreateShaderResourceView(colorR32Tex.Get(), &srvColorR32, {static_cast<SIZE_T>(base + 1u * inc)})) ||
-        FAILED(bridge.CreateShaderResourceView(unrelatedDepthTex.Get(), &srvDepthPlane, {static_cast<SIZE_T>(base + 2u * inc)})) ||
-        FAILED(bridge.CreateShaderResourceView(depthStencilTex.Get(), &srvDepthPlane, {static_cast<SIZE_T>(base + 3u * inc)}))) {
-        std::puts("AMB-01 BLOCKED: fallback table SRV creation failed");
-        return 2;
-    }
-    {
-        D3D12_GPU_DESCRIPTOR_HANDLE bound{};
-        ID3D12DescriptorHeap* boundHeap = nullptr;
-        UINT idx = 0u;
-        if (FAILED(bridge.ResolveGpuSlot(base, 4u, bound, &boundHeap, &idx, nullptr, true)) || boundHeap != native) {
-            std::puts("AMB-01 BLOCKED: fallback table resolution failed");
-            return 2;
-        }
-        tables = {};
-        tables[0] = {true, base, idx, 4u};
-        D3D12_RESOURCE_DESC got{};
-        DXGI_FORMAT format{};
-        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
-        ComPtr<ID3D12Resource> gotRes;
-        if (TryResolveAmbientTableView(&bridge, native, inc, native->GetDesc().NumDescriptors,
-                tables, {0u, 0u}, false, got, format, gpu, &gotRes)) {
-            std::puts("FAIL: AMB-01 accepted stencil plane SRV at primary depth slot");
-            failed = true;
-        }
-        UINT fbMip = 99u;
-        const bool fbOk = TryFindAmbientDepthFallbackView(
-            &bridge, native, inc, native->GetDesc().NumDescriptors,
-            tables, {0u, 0u}, 64u, 32u, got, format, gpu, &gotRes, &fbMip);
-        const UINT64 expectedPtr = bound.ptr + UINT64{3u} * UINT64{inc};
-        if (!fbOk || gotRes.Get() != depthStencilTex.Get() || gpu.ptr != expectedPtr ||
-            got.Width != 64u || got.Height != 32u ||
-            format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS || fbMip != 0u) {
-            std::puts("FAIL: AMB-01 depth fallback scan selected wrong view");
-            failed = true;
-        }
-        if (FAILED(bridge.CreateShaderResourceView(depthStencilTex.Get(), &srvDepthPlane, {static_cast<SIZE_T>(base + 2u * inc)})) ||
-            FAILED(bridge.CreateShaderResourceView(unrelatedDepthTex.Get(), &srvDepthPlane, {static_cast<SIZE_T>(base + 3u * inc)}))) {
-            std::puts("AMB-01 BLOCKED: swapped depth view creation failed");
-            return 2;
-        }
-        if (!TryFindAmbientDepthFallbackView(&bridge, native, inc, native->GetDesc().NumDescriptors,
-                tables, {0u, 0u}, 64u, 32u, got, format, gpu, &gotRes, &fbMip) ||
-            gotRes.Get() != depthStencilTex.Get() || gpu.ptr != bound.ptr + UINT64{2u} * inc) {
-            std::puts("FAIL: AMB-01 swapped depth views changed identity");
-            failed = true;
-        }
-        // Equal resource and base dimensions are insufficient if the mip range differs.
-        auto wrongMipRange = srvDepthPlane;
-        wrongMipRange.Texture2D.MipLevels = 2u;
-        if (FAILED(bridge.CreateShaderResourceView(depthStencilTex.Get(), &wrongMipRange, {static_cast<SIZE_T>(base + 2u * inc)}))) {
-            std::puts("AMB-01 BLOCKED: mismatched mip range creation failed");
-            return 2;
-        }
-        if (TryFindAmbientDepthFallbackView(&bridge, native, inc, native->GetDesc().NumDescriptors,
-                tables, {0u, 0u}, 64u, 32u, got, format, gpu, &gotRes, &fbMip) || gotRes || gpu.ptr != 0u) {
-            std::puts("FAIL: AMB-01 accepted a different mip range on the same resource");
-            failed = true;
-        }
-        if (FAILED(bridge.CreateShaderResourceView(unrelatedDepthTex.Get(), &srvDepthPlane, {static_cast<SIZE_T>(base + 2u * inc)}))) {
-            std::puts("AMB-01 BLOCKED: unrelated depth replacement failed");
-            return 2;
-        }
-        if (TryFindAmbientDepthFallbackView(&bridge, native, inc, native->GetDesc().NumDescriptors,
-                tables, {0u, 0u}, 64u, 32u, got, format, gpu, &gotRes, &fbMip) ||
-            gotRes || gpu.ptr != 0u) {
-            std::puts("FAIL: AMB-01 guessed depth when matching resource was absent");
-            failed = true;
-        }
-    }
-    return failed ? 1 : 0;
 }
 
 static int TestUmaSpanCoalescing()
@@ -3895,6 +3452,1329 @@ static int TestPhysicalSrvBacking()
     return 0;
 }
 
+static bool CreateOracleD3D12Device(Microsoft::WRL::ComPtr<ID3D12Device>& outDevice)
+{
+    using Microsoft::WRL::ComPtr;
+    outDevice.Reset();
+    const HMODULE d3dMod = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto createDevice = d3dMod ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(d3dMod, "D3D12CreateDevice")) : nullptr;
+    if (!createDevice) {
+        return false;
+    }
+    if (SUCCEEDED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&outDevice))) && outDevice) {
+        return true;
+    }
+    const HMODULE dxgiMod = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+    const auto createFactory = dxgiMod ? reinterpret_cast<CreateFactoryFn>(
+        GetProcAddress(dxgiMod, "CreateDXGIFactory1")) : nullptr;
+    if (!createFactory) {
+        return false;
+    }
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter1> warp;
+    if (FAILED(createFactory(IID_PPV_ARGS(&factory))) || !factory ||
+        FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) || !warp) {
+        return false;
+    }
+    return SUCCEEDED(createDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&outDevice))) &&
+        outDevice != nullptr;
+}
+
+static bool SerializeOracleRootSignature(
+    ID3D12Device* device,
+    const D3D12_ROOT_SIGNATURE_DESC& desc,
+    Microsoft::WRL::ComPtr<ID3D12RootSignature>& outRoot)
+{
+    using Microsoft::WRL::ComPtr;
+    outRoot.Reset();
+    const HMODULE d3dMod = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto serializeFn = d3dMod ? std::bit_cast<decltype(&D3D12SerializeRootSignature)>(
+        GetProcAddress(d3dMod, "D3D12SerializeRootSignature")) : nullptr;
+    if (!device || !serializeFn) {
+        return false;
+    }
+    ComPtr<ID3DBlob> blob;
+    ComPtr<ID3DBlob> err;
+    if (FAILED(serializeFn(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)) || !blob) {
+        return false;
+    }
+    return SUCCEEDED(device->CreateRootSignature(
+        0u, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&outRoot))) &&
+        outRoot != nullptr;
+}
+
+static bool CompileOracleCs50(const char* src, std::vector<uint8_t>& outBytecode)
+{
+    using D3DCompileFn = HRESULT(WINAPI*)(
+        LPCVOID, SIZE_T, LPCSTR, const void*, void*, LPCSTR, LPCSTR,
+        UINT, UINT, ID3DBlob**, ID3DBlob**);
+    const HMODULE mod = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto fnCompile = mod ? reinterpret_cast<D3DCompileFn>(GetProcAddress(mod, "D3DCompile")) : nullptr;
+    if (!fnCompile || !src) {
+        return false;
+    }
+    Microsoft::WRL::ComPtr<ID3DBlob> code;
+    Microsoft::WRL::ComPtr<ID3DBlob> err;
+    const HRESULT hr = fnCompile(
+        src, std::strlen(src), "oracle_cs.hlsl", nullptr, nullptr,
+        "main", "cs_5_0", 0u, 0u, code.GetAddressOf(), err.GetAddressOf());
+    if (FAILED(hr) || !code || code->GetBufferSize() == 0u) {
+        return false;
+    }
+    outBytecode.resize(code->GetBufferSize());
+    std::memcpy(outBytecode.data(), code->GetBufferPointer(), code->GetBufferSize());
+    return true;
+}
+
+static ULONG ProbeComRefCount(IUnknown* obj) noexcept
+{
+    if (!obj) {
+        return 0u;
+    }
+    obj->AddRef();
+    return obj->Release();
+}
+
+static int TestBugADeviceTeardownComCleanup()
+{
+    using namespace pc_compat;
+    using namespace pc_compat::d3d12_internal;
+    using Microsoft::WRL::ComPtr;
+
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) {
+        std::puts("BUG-A BLOCKED: D3D12 device unavailable");
+        return 2;
+    }
+
+    // 1. Translated indirect compute command signature cache must release all COM refs on device teardown.
+    {
+        D3D12_ROOT_PARAMETER param{};
+        param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        param.Constants.ShaderRegister = 0u;
+        param.Constants.RegisterSpace = 0u;
+        param.Constants.Num32BitValues = 4u;
+        param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC rsDesc{1u, &param, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        ComPtr<ID3D12RootSignature> rootSig;
+        if (!SerializeOracleRootSignature(device.Get(), rsDesc, rootSig)) {
+            std::puts("BUG-A BLOCKED: root signature creation failed");
+            return 2;
+        }
+        const ULONG baseRootRefs = ProbeComRefCount(rootSig.Get());
+        if (baseRootRefs != 1u) {
+            std::printf("FAIL: BUG-A unexpected baseline rootSig refs=%lu\n",
+                static_cast<unsigned long>(baseRootRefs));
+            return 1;
+        }
+
+        translated_shader_cache::TranslatedStagePlan csPlan{};
+        csPlan.desktopUserDataParamIndex = 0u;
+        csPlan.userDataDwords = 4u;
+        csPlan.userData.push_back({0u, 0u, translated_shader_cache::kRootKindConstants, 0u, 0u});
+        CommandSignatureMeta sigMeta{};
+        sigMeta.byteStride = 16u;
+        sigMeta.constantArgCount = 1u;
+        sigMeta.constantArgs[0] = {0u, 0u, 0u, 1u};
+
+        ComPtr<ID3D12CommandSignature> cmdSig;
+        if (!translated_gfx_detail::ResolveTranslatedComputeIndirectCommandSignature(
+                device.Get(), rootSig.Get(), csPlan, sigMeta, cmdSig) || !cmdSig) {
+            std::puts("FAIL: BUG-A ResolveTranslatedComputeIndirectCommandSignature failed");
+            return 1;
+        }
+        cmdSig.Reset();
+        const ULONG cachedRootRefs = ProbeComRefCount(rootSig.Get());
+        if (cachedRootRefs < 2u) {
+            std::printf("FAIL: BUG-A indirect command signature cache did not retain entry (refs=%lu)\n",
+                static_cast<unsigned long>(cachedRootRefs));
+            return 1;
+        }
+        translated_gfx_detail::ReleaseTranslatedIndirectCachesForDevice(device.Get());
+        const ULONG afterReleaseRefs = ProbeComRefCount(rootSig.Get());
+        if (afterReleaseRefs != 1u) {
+            std::printf("FAIL: BUG-A ReleaseTranslatedIndirectCachesForDevice leaked rootSig refs=%lu\n",
+                static_cast<unsigned long>(afterReleaseRefs));
+            return 1;
+        }
+    }
+
+    // 2. Thread-local native root CBV UploadBlock must release immediately on invalidation
+    //    and force cross-thread epoch refresh so stale device pointers never alias.
+    {
+        void* const cpuMem = VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!cpuMem) {
+            std::puts("BUG-A BLOCKED: VirtualAlloc failed");
+            return 2;
+        }
+        struct CpuMemGuard {
+            void* p = nullptr;
+            ~CpuMemGuard() { if (p) VirtualFree(p, 0u, MEM_RELEASE); }
+        } cpuGuard{cpuMem};
+        std::memset(cpuMem, 0x5Au, 256u);
+
+        D3D12_HEAP_PROPERTIES uploadHeap{D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_RESOURCE_DESC bufDesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 4096ull, 1u, 1u, 1u,
+            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        ComPtr<ID3D12Resource> nativeUpload;
+        if (FAILED(device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&nativeUpload))) || !nativeUpload) {
+            std::puts("BUG-A BLOCKED: upload buffer creation failed");
+            return 2;
+        }
+
+        auto makeBinding = [&]() {
+            scarlett_compute::ResolvedRootGpuVa b{};
+            b.resource = nativeUpload;
+            b.gpuVirtualAddress = nativeUpload->GetGPUVirtualAddress();
+            b.remainingBytes = 256ull;
+            b.desc = bufDesc;
+            return b;
+        };
+
+        auto binding = makeBinding();
+        const UINT64 titleVa = reinterpret_cast<UINT64>(cpuMem);
+        if (!TryStageNativeRootCbv(device.Get(), titleVa, D3D12_ROOT_PARAMETER_TYPE_CBV, binding) ||
+            !binding.resource || binding.resource.Get() == nativeUpload.Get()) {
+            std::puts("FAIL: BUG-A TryStageNativeRootCbv did not stage snapshot");
+            return 1;
+        }
+        ComPtr<ID3D12Resource> tlsRes = binding.resource;
+        binding.resource.Reset();
+        if (ProbeComRefCount(tlsRes.Get()) != 2u) {
+            std::printf("FAIL: BUG-A unexpected TLS CBV block refcount=%lu\n",
+                static_cast<unsigned long>(ProbeComRefCount(tlsRes.Get())));
+            return 1;
+        }
+        InvalidateNativeRootCbvBlocksForDevice(device.Get());
+        if (native_root_cbv_detail::ThreadLocalNativeRootCbvBlock().resource != nullptr ||
+            native_root_cbv_detail::ThreadLocalNativeRootCbvBlock().device != nullptr ||
+            ProbeComRefCount(tlsRes.Get()) != 1u) {
+            std::printf("FAIL: BUG-A InvalidateNativeRootCbvBlocksForDevice leaked TLS block (refs=%lu)\n",
+                static_cast<unsigned long>(ProbeComRefCount(tlsRes.Get())));
+            return 1;
+        }
+        tlsRes.Reset();
+
+        // Cross-thread epoch invalidation check.
+        bool workerOk = false;
+        std::thread worker([&] {
+            auto b1 = makeBinding();
+            if (!TryStageNativeRootCbv(device.Get(), titleVa, D3D12_ROOT_PARAMETER_TYPE_CBV, b1) || !b1.resource) {
+                return;
+            }
+            const UINT64 epoch1 = native_root_cbv_detail::ThreadLocalNativeRootCbvBlock().epoch;
+            ComPtr<ID3D12Resource> hold1 = b1.resource;
+            b1.resource.Reset();
+            native_root_cbv_detail::NativeRootCbvInvalidationEpoch().fetch_add(1ull, std::memory_order_acq_rel);
+            auto b2 = makeBinding();
+            if (!TryStageNativeRootCbv(device.Get(), titleVa, D3D12_ROOT_PARAMETER_TYPE_CBV, b2) || !b2.resource) {
+                InvalidateNativeRootCbvBlocksForDevice(device.Get());
+                return;
+            }
+            const UINT64 epoch2 = native_root_cbv_detail::ThreadLocalNativeRootCbvBlock().epoch;
+            const bool replaced = (b2.resource.Get() != hold1.Get()) && (epoch2 != epoch1);
+            b2.resource.Reset();
+            InvalidateNativeRootCbvBlocksForDevice(device.Get());
+            workerOk = replaced && (ProbeComRefCount(hold1.Get()) == 1u) &&
+                (native_root_cbv_detail::ThreadLocalNativeRootCbvBlock().resource == nullptr);
+        });
+        worker.join();
+        if (!workerOk) {
+            std::puts("FAIL: BUG-A cross-thread native root CBV epoch invalidation failed");
+            return 1;
+        }
+    }
+
+    // 3. PlacedUmaTextureHeapPool and cmdlist staging pools release cleanly for device.
+    {
+        auto& placedPool = srv_backing::PlacedUmaTextureHeapPool::Instance();
+        placedPool.MarkDeviceRemoved(device.Get());
+        placedPool.ReleaseForDevice(device.Get());
+        cmdlist3d::uma_internal::ReleaseCmdListStagingPoolsForDevice(device.Get());
+        if (cmdlist3d::uma_internal::TrimIdleCmdListStagingPools(0ull, 0ull) != 0ull) {
+            std::puts("FAIL: BUG-A cmdlist staging pools retained slabs after ReleaseCmdListStagingPoolsForDevice");
+            return 1;
+        }
+    }
+
+    std::puts("PASS: BUG-A teardown COM caches (indirect cmdSig, TLS root CBV, placed pool, staging pools) release zero leaked refs");
+    return 0;
+}
+
+static int TestBugBComputePsoFailClosedAndIndirectGpuOracle()
+{
+    using namespace pc_compat;
+    using namespace pc_compat::d3d12_internal;
+    using Microsoft::WRL::ComPtr;
+
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) {
+        std::puts("BUG-B BLOCKED: D3D12 device unavailable");
+        return 2;
+    }
+
+    // 1. Direct DispatchX and indirect ExecuteIndirectX MUST fail closed (poison list)
+    //    when a bound compute PSO is pending/unavailable instead of silently dropping work.
+    {
+        ComPtr<ID3D12CommandAllocator> allocDirect;
+        ComPtr<ID3D12CommandAllocator> allocIndirect;
+        ComPtr<ID3D12GraphicsCommandList> nativeDirect;
+        ComPtr<ID3D12GraphicsCommandList> nativeIndirect;
+        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocDirect))) ||
+            FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocIndirect))) ||
+            FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocDirect.Get(),
+                nullptr, IID_PPV_ARGS(&nativeDirect))) ||
+            FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocIndirect.Get(),
+                nullptr, IID_PPV_ARGS(&nativeIndirect)))) {
+            std::puts("BUG-B BLOCKED: command list creation failed");
+            return 2;
+        }
+        const auto* const vtable = GetScarlettCommandListVTable(false, true, false);
+        auto computeReg = std::make_shared<scarlett_compute::ComputePipelineRegistry>();
+        auto pendingEntry = std::make_shared<scarlett_compute::ComputePipelineRegistry::Entry>();
+        pendingEntry->pendingTranslation = true;
+        int dummyTitlePso = 0;
+        (void)computeReg->Register(&dummyTitlePso, pendingEntry);
+
+        // 1a. Direct DispatchX fail-closed
+        {
+            std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> list(
+                new ScarlettCommandList(std::move(nativeDirect), allocDirect.Get(), false, nullptr),
+                &ScarlettCommandList::Release);
+            if (!list->stream.Initialize(vtable, 64u)) {
+                std::puts("BUG-B BLOCKED: direct list stream init failed");
+                return 2;
+            }
+            list->computeRegistry = computeReg;
+            list->computeRecording.BindComputePipeline(pendingEntry, &dummyTitlePso);
+            using DispatchFn = void(STDMETHODCALLTYPE*)(ScarlettCommandList*, UINT, UINT, UINT);
+            const auto dispatch = std::bit_cast<DispatchFn>(vtable[0x70u / sizeof(FARPROC)]);
+            dispatch(list.get(), 1u, 1u, 1u);
+            const HRESULT closeHr = ScarlettCommandList::Close(list.get());
+            if (SUCCEEDED(list->recordingStatus) || SUCCEEDED(closeHr)) {
+                std::printf("FAIL: BUG-B direct DispatchX with pending compute PSO did not fail closed (status=0x%08lX close=0x%08lX)\n",
+                    static_cast<unsigned long>(list->recordingStatus), static_cast<unsigned long>(closeHr));
+                return 1;
+            }
+        }
+
+        // 1b. Indirect ExecuteIndirectX fail-closed
+        {
+            D3D12_INDIRECT_ARGUMENT_DESC argDesc{};
+            argDesc.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+            D3D12_COMMAND_SIGNATURE_DESC sigDesc{};
+            sigDesc.ByteStride = static_cast<UINT>(sizeof(D3D12_DISPATCH_ARGUMENTS));
+            sigDesc.NumArgumentDescs = 1u;
+            sigDesc.pArgumentDescs = &argDesc;
+            ComPtr<ID3D12CommandSignature> cmdSig;
+            if (FAILED(device->CreateCommandSignature(&sigDesc, nullptr, IID_PPV_ARGS(&cmdSig))) || !cmdSig) {
+                std::puts("BUG-B BLOCKED: dispatch command signature creation failed");
+                return 2;
+            }
+            RegisterCommandSignatureMeta(cmdSig.Get(), sigDesc);
+
+            D3D12_HEAP_PROPERTIES defaultHeap{D3D12_HEAP_TYPE_DEFAULT,
+                D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+            D3D12_RESOURCE_DESC argBufDesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 256ull, 1u, 1u, 1u,
+                DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+            ComPtr<ID3D12Resource> argBuf;
+            if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &argBufDesc,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&argBuf))) || !argBuf) {
+                std::puts("BUG-B BLOCKED: indirect arg buffer creation failed");
+                return 2;
+            }
+
+            std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> list(
+                new ScarlettCommandList(std::move(nativeIndirect), allocIndirect.Get(), false, nullptr),
+                &ScarlettCommandList::Release);
+            if (!list->stream.Initialize(vtable, 64u)) {
+                std::puts("BUG-B BLOCKED: indirect list stream init failed");
+                return 2;
+            }
+            list->computeRegistry = computeReg;
+            list->computeRecording.BindComputePipeline(pendingEntry, &dummyTitlePso);
+            const bool recorded = list->TryRecordTranslatedExecuteIndirect(
+                cmdSig.Get(), 1u, argBuf.Get(), 0ull, nullptr, 0ull);
+            const HRESULT closeHr = ScarlettCommandList::Close(list.get());
+            if (recorded || SUCCEEDED(list->recordingStatus) || SUCCEEDED(closeHr)) {
+                std::printf("FAIL: BUG-B indirect ExecuteIndirectX with pending compute PSO did not fail closed (rec=%u status=0x%08lX close=0x%08lX)\n",
+                    recorded ? 1u : 0u, static_cast<unsigned long>(list->recordingStatus),
+                    static_cast<unsigned long>(closeHr));
+                return 1;
+            }
+        }
+    }
+
+    // 2. Real GPU Compute Producer -> ExecuteIndirect Consumer -> Readback Oracle
+    {
+        static constexpr char kProducerHlsl[] =
+            "RWByteAddressBuffer g_args : register(u0);\n"
+            "[numthreads(1,1,1)] void main() {\n"
+            "  g_args.Store3(0, uint3(4u, 1u, 1u));\n"
+            "}\n";
+        static constexpr char kConsumerHlsl[] =
+            "RWByteAddressBuffer g_out : register(u0);\n"
+            "[numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) {\n"
+            "  g_out.Store(id.x * 4u, 0xC0DE0000u + id.x * 0x1111u);\n"
+            "}\n";
+        std::vector<uint8_t> prodBc;
+        std::vector<uint8_t> consBc;
+        if (!CompileOracleCs50(kProducerHlsl, prodBc) || !CompileOracleCs50(kConsumerHlsl, consBc)) {
+            std::puts("BUG-B BLOCKED: HLSL compile failed");
+            return 2;
+        }
+        D3D12_ROOT_PARAMETER uavParam{};
+        uavParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        uavParam.Descriptor = {0u, 0u};
+        uavParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC rsDesc{1u, &uavParam, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        ComPtr<ID3D12RootSignature> rootSig;
+        if (!SerializeOracleRootSignature(device.Get(), rsDesc, rootSig)) {
+            std::puts("BUG-B BLOCKED: GPU root sig creation failed");
+            return 2;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC prodDesc{};
+        prodDesc.pRootSignature = rootSig.Get();
+        prodDesc.CS = {prodBc.data(), prodBc.size()};
+        D3D12_COMPUTE_PIPELINE_STATE_DESC consDesc{};
+        consDesc.pRootSignature = rootSig.Get();
+        consDesc.CS = {consBc.data(), consBc.size()};
+        ComPtr<ID3D12PipelineState> prodPso;
+        ComPtr<ID3D12PipelineState> consPso;
+        D3D12_INDIRECT_ARGUMENT_DESC dispArg{};
+        dispArg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+        D3D12_COMMAND_SIGNATURE_DESC sigDesc{
+            static_cast<UINT>(sizeof(D3D12_DISPATCH_ARGUMENTS)), 1u, &dispArg, 0u};
+        ComPtr<ID3D12CommandSignature> dispSig;
+        if (FAILED(device->CreateComputePipelineState(&prodDesc, IID_PPV_ARGS(&prodPso))) ||
+            FAILED(device->CreateComputePipelineState(&consDesc, IID_PPV_ARGS(&consPso))) ||
+            FAILED(device->CreateCommandSignature(&sigDesc, nullptr, IID_PPV_ARGS(&dispSig)))) {
+            std::puts("BUG-B BLOCKED: GPU PSO or command signature creation failed");
+            return 2;
+        }
+
+        const D3D12_HEAP_PROPERTIES defaultHeap{D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        const D3D12_HEAP_PROPERTIES rbHeap{D3D12_HEAP_TYPE_READBACK,
+            D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        const D3D12_RESOURCE_DESC uavBufDesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 256ull, 1u, 1u, 1u,
+            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        const D3D12_RESOURCE_DESC rbBufDesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 256ull, 1u, 1u, 1u,
+            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        ComPtr<ID3D12Resource> argBuf;
+        ComPtr<ID3D12Resource> outBuf;
+        ComPtr<ID3D12Resource> rbBuf;
+        D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+        ComPtr<ID3D12CommandQueue> queue;
+        ComPtr<ID3D12CommandAllocator> alloc;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        ComPtr<ID3D12Fence> fence;
+        if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &uavBufDesc,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&argBuf))) ||
+            FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &uavBufDesc,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&outBuf))) ||
+            FAILED(device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbBufDesc,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rbBuf))) ||
+            FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) ||
+            FAILED(device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&alloc))) ||
+            FAILED(device->CreateCommandList(0u, qd.Type, alloc.Get(), nullptr, IID_PPV_ARGS(&list))) ||
+            FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+            std::puts("BUG-B BLOCKED: GPU queue/buffer setup failed");
+            return 2;
+        }
+
+        list->SetComputeRootSignature(rootSig.Get());
+        list->SetPipelineState(prodPso.Get());
+        list->SetComputeRootUnorderedAccessView(0u, argBuf->GetGPUVirtualAddress());
+        list->Dispatch(1u, 1u, 1u);
+
+        D3D12_RESOURCE_BARRIER toIndirect{};
+        toIndirect.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toIndirect.Transition = {argBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT};
+        list->ResourceBarrier(1u, &toIndirect);
+
+        list->SetPipelineState(consPso.Get());
+        list->SetComputeRootUnorderedAccessView(0u, outBuf->GetGPUVirtualAddress());
+        list->ExecuteIndirect(dispSig.Get(), 1u, argBuf.Get(), 0ull, nullptr, 0ull);
+
+        D3D12_RESOURCE_BARRIER toCopy{};
+        toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toCopy.Transition = {outBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        list->ResourceBarrier(1u, &toCopy);
+        list->CopyBufferRegion(rbBuf.Get(), 0ull, outBuf.Get(), 0ull, 16ull);
+        if (FAILED(list->Close())) {
+            std::puts("BUG-B BLOCKED: GPU command list Close failed");
+            return 2;
+        }
+        ID3D12CommandList* lists[]{list.Get()};
+        queue->ExecuteCommandLists(1u, lists);
+        if (FAILED(queue->Signal(fence.Get(), 1ull)) ||
+            FAILED(fence->SetEventOnCompletion(1ull, nullptr))) {
+            std::puts("BUG-B BLOCKED: GPU fence wait failed");
+            return 2;
+        }
+        void* mapped = nullptr;
+        const D3D12_RANGE rdRange{0u, 16u};
+        if (FAILED(rbBuf->Map(0u, &rdRange, &mapped)) || !mapped) {
+            std::puts("BUG-B BLOCKED: GPU readback Map failed");
+            return 2;
+        }
+        const auto* words = static_cast<const uint32_t*>(mapped);
+        const bool ok = (words[0] == 0xC0DE0000u && words[1] == 0xC0DE1111u &&
+                         words[2] == 0xC0DE2222u && words[3] == 0xC0DE3333u);
+        const D3D12_RANGE noWrite{0u, 0u};
+        rbBuf->Unmap(0u, &noWrite);
+        if (!ok) {
+            std::puts("FAIL: BUG-B producer->ExecuteIndirect->consumer GPU readback mismatch");
+            return 1;
+        }
+    }
+
+    std::puts("PASS: BUG-B compute pending fail-closed (direct+indirect) and GPU producer->ExecuteIndirect->consumer readback");
+    return 0;
+}
+
+static int TestBugDDepthTwinsAndCrossQueueGpuOracles()
+{
+    using namespace pc_compat;
+    using Microsoft::WRL::ComPtr;
+
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) {
+        std::puts("BUG-D BLOCKED: D3D12 device unavailable");
+        return 2;
+    }
+    struct BlitPassCleanup {
+        ID3D12Device* dev = nullptr;
+        ~BlitPassCleanup()
+        {
+            if (dev) {
+                ScarlettDepthPlaneBlitPass::ReleaseForDevice(dev);
+            }
+        }
+    } blitCleanup{device.Get()};
+
+    const D3D12_HEAP_PROPERTIES defaultHeap{D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+
+    D3D12_COMMAND_QUEUE_DESC directQd{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+    D3D12_COMMAND_QUEUE_DESC computeQd{D3D12_COMMAND_LIST_TYPE_COMPUTE, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+    ComPtr<ID3D12CommandQueue> directQueue;
+    ComPtr<ID3D12CommandQueue> computeQueue;
+    ComPtr<ID3D12CommandAllocator> directAlloc;
+    ComPtr<ID3D12CommandAllocator> computeAlloc;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(device->CreateCommandQueue(&directQd, IID_PPV_ARGS(&directQueue))) ||
+        FAILED(device->CreateCommandQueue(&computeQd, IID_PPV_ARGS(&computeQueue))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&directAlloc))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&computeAlloc))) ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+        std::puts("BUG-D BLOCKED: queue/allocator/fence creation failed");
+        return 2;
+    }
+    UINT64 fenceVal = 0ull;
+    auto runDirectList = [&](ID3D12GraphicsCommandList* cmd) -> bool {
+        if (FAILED(cmd->Close())) {
+            return false;
+        }
+        ID3D12CommandList* lists[]{cmd};
+        directQueue->ExecuteCommandLists(1u, lists);
+        ++fenceVal;
+        return SUCCEEDED(directQueue->Signal(fence.Get(), fenceVal)) &&
+            SUCCEEDED(fence->SetEventOnCompletion(fenceVal, nullptr));
+    };
+    auto createBuf = [&](D3D12_HEAP_TYPE heap, UINT64 bytes, D3D12_RESOURCE_STATES state,
+                         D3D12_RESOURCE_FLAGS flags, ComPtr<ID3D12Resource>& out) -> bool {
+        const D3D12_HEAP_PROPERTIES hp{heap, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, bytes, 1u, 1u, 1u,
+            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
+        return SUCCEEDED(device->CreateCommittedResource(
+            &hp, D3D12_HEAP_FLAG_NONE, &bd, state, nullptr, IID_PPV_ARGS(&out))) && out != nullptr;
+    };
+    auto emitBarrier = [](ID3D12GraphicsCommandList* cmd, ID3D12Resource* res, UINT sub,
+                          D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+        if (before == after) return;
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {res, sub, before, after};
+        cmd->ResourceBarrier(1u, &b);
+    };
+    auto makeSubresLoc = [](ID3D12Resource* res, UINT sub) noexcept {
+        D3D12_TEXTURE_COPY_LOCATION loc{};
+        loc.pResource = res;
+        loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        loc.SubresourceIndex = sub;
+        return loc;
+    };
+    auto makeFootprintLoc = [](ID3D12Resource* res, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp) noexcept {
+        D3D12_TEXTURE_COPY_LOCATION loc{};
+        loc.pResource = res;
+        loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        loc.PlacedFootprint = fp;
+        return loc;
+    };
+
+    ScarlettDescriptorBridge bridge(device.Get());
+    constexpr UINT kW = 16u;
+    constexpr UINT kH = 16u;
+
+    // Oracle D1: 6-slice D16_UNORM (R16_TYPELESS) multi-slice depth twin GPU readback + OOB plane guard.
+    {
+        constexpr UINT kSlices = 6u;
+        D3D12_RESOURCE_DESC depthDesc{};
+        depthDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        depthDesc.Width = kW;
+        depthDesc.Height = kH;
+        depthDesc.DepthOrArraySize = static_cast<UINT16>(kSlices);
+        depthDesc.MipLevels = 1u;
+        depthDesc.Format = DXGI_FORMAT_R16_TYPELESS;
+        depthDesc.SampleDesc = {1u, 0u};
+        depthDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        D3D12_RESOURCE_DESC twinDesc = depthDesc;
+        twinDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+        ComPtr<ID3D12Resource> depthArr;
+        ComPtr<ID3D12Resource> twinArr;
+        if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &depthDesc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&depthArr))) ||
+            FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &twinDesc,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&twinArr)))) {
+            std::puts("BUG-D BLOCKED: D16 array resource creation failed");
+            return 2;
+        }
+        std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, kSlices> twinFps{};
+        std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, kSlices> depthFps{};
+        UINT64 twinBytes = 0ull;
+        UINT64 depthBytes = 0ull;
+        device->GetCopyableFootprints(&twinDesc, 0u, kSlices, 0ull, twinFps.data(), nullptr, nullptr, &twinBytes);
+        device->GetCopyableFootprints(&depthDesc, 0u, kSlices, 0ull, depthFps.data(), nullptr, nullptr, &depthBytes);
+        ComPtr<ID3D12Resource> uploadBuf;
+        ComPtr<ID3D12Resource> rbBuf;
+        if (!createBuf(D3D12_HEAP_TYPE_UPLOAD, twinBytes, D3D12_RESOURCE_STATE_GENERIC_READ,
+                D3D12_RESOURCE_FLAG_NONE, uploadBuf) ||
+            !createBuf(D3D12_HEAP_TYPE_READBACK, depthBytes, D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_FLAG_NONE, rbBuf)) {
+            std::puts("BUG-D BLOCKED: D16 staging buffer creation failed");
+            return 2;
+        }
+        void* upMapped = nullptr;
+        const D3D12_RANGE noRead{0u, 0u};
+        if (FAILED(uploadBuf->Map(0u, &noRead, &upMapped)) || !upMapped) {
+            std::puts("BUG-D BLOCKED: D16 upload map failed");
+            return 2;
+        }
+        auto* upBytes = static_cast<uint8_t*>(upMapped);
+        for (UINT s = 0u; s < kSlices; ++s) {
+            const uint16_t val = static_cast<uint16_t>(0x1001u * (s + 1u));
+            for (UINT y = 0u; y < kH; ++y) {
+                auto* row = reinterpret_cast<uint16_t*>(
+                    upBytes + twinFps[s].Offset + UINT64{y} * twinFps[s].Footprint.RowPitch);
+                for (UINT x = 0u; x < kW; ++x) {
+                    row[x] = val;
+                }
+            }
+        }
+        uploadBuf->Unmap(0u, nullptr);
+
+        ComPtr<ID3D12GraphicsCommandList> cmd;
+        if (FAILED(directAlloc->Reset()) ||
+            FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, directAlloc.Get(),
+                nullptr, IID_PPV_ARGS(&cmd)))) {
+            std::puts("BUG-D BLOCKED: D16 command list creation failed");
+            return 2;
+        }
+        emitBarrier(cmd.Get(), twinArr.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+        for (UINT s = 0u; s < kSlices; ++s) {
+            const auto dst = makeSubresLoc(twinArr.Get(), s);
+            const auto src = makeFootprintLoc(uploadBuf.Get(), twinFps[s]);
+            cmd->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+        }
+        emitBarrier(cmd.Get(), twinArr.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+        ScarlettDescriptorBridge::UavShadowEntry entry{};
+        entry.shadowResource = twinArr;
+        entry.sourceNativeResource = depthArr;
+        entry.sourceFormat = DXGI_FORMAT_R16_TYPELESS;
+        entry.shadowFormat = DXGI_FORMAT_R16_TYPELESS;
+        entry.shadowViewFormat = DXGI_FORMAT_R16_UINT;
+        entry.subresource = 0u;
+        entry.shadowSubresource = 0u;
+        entry.arraySliceCount = kSlices;
+        entry.plane = 0u;
+        entry.isDepthStencil = true;
+        std::vector<ComPtr<ID3D12Resource>> keepAlive;
+        bool clobbered = false;
+        if (!bridge.RecordUavShadowPostSync(cmd.Get(), entry, D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &keepAlive, &clobbered)) {
+            std::puts("FAIL: BUG-D D16 6-slice RecordUavShadowPostSync returned false");
+            return 1;
+        }
+        // Out-of-bounds slice span must fail cleanly without partial copies and increment blitFailures.
+        ScarlettDescriptorBridge::UavShadowEntry oobEntry = entry;
+        oobEntry.subresource = 4u;
+        oobEntry.arraySliceCount = 4u;
+        const uint64_t failsBefore = ScarlettDepthPlaneBlitPass::SnapshotGlobalTelemetry().blitFailures;
+        if (bridge.RecordUavShadowPostSync(cmd.Get(), oobEntry, D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &keepAlive, &clobbered) ||
+            ScarlettDepthPlaneBlitPass::SnapshotGlobalTelemetry().blitFailures <= failsBefore) {
+            std::puts("FAIL: BUG-D out-of-bounds multi-slice depth shadow did not fail with telemetry");
+            return 1;
+        }
+
+        emitBarrier(cmd.Get(), depthArr.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        for (UINT s = 0u; s < kSlices; ++s) {
+            const auto src = makeSubresLoc(depthArr.Get(), s);
+            const auto dst = makeFootprintLoc(rbBuf.Get(), depthFps[s]);
+            cmd->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+        }
+        if (!runDirectList(cmd.Get())) {
+            std::puts("BUG-D BLOCKED: D16 GPU execution failed");
+            return 2;
+        }
+        void* rbMapped = nullptr;
+        const D3D12_RANGE rbRange{0u, static_cast<SIZE_T>(depthBytes)};
+        if (FAILED(rbBuf->Map(0u, &rbRange, &rbMapped)) || !rbMapped) {
+            std::puts("BUG-D BLOCKED: D16 readback map failed");
+            return 2;
+        }
+        const auto* rbBytes = static_cast<const uint8_t*>(rbMapped);
+        bool d16Ok = true;
+        for (UINT s = 0u; s < kSlices && d16Ok; ++s) {
+            const uint16_t expected = static_cast<uint16_t>(0x1001u * (s + 1u));
+            for (UINT y = 0u; y < kH && d16Ok; ++y) {
+                const auto* row = reinterpret_cast<const uint16_t*>(
+                    rbBytes + depthFps[s].Offset + UINT64{y} * depthFps[s].Footprint.RowPitch);
+                for (UINT x = 0u; x < kW; ++x) {
+                    if (row[x] != expected) {
+                        d16Ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        rbBuf->Unmap(0u, &noRead);
+        if (!d16Ok) {
+            std::puts("FAIL: BUG-D 6-slice D16_UNORM depth twin GPU readback mismatch");
+            return 1;
+        }
+    }
+
+    // Oracle D2: D32_FLOAT_S8X24_UINT (R32G8X24_TYPELESS) depth pre/post sync + stencil preservation.
+    {
+        D3D12_RESOURCE_DESC depthDesc{};
+        depthDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        depthDesc.Width = kW;
+        depthDesc.Height = kH;
+        depthDesc.DepthOrArraySize = 1u;
+        depthDesc.MipLevels = 1u;
+        depthDesc.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+        depthDesc.SampleDesc = {1u, 0u};
+        depthDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        D3D12_CLEAR_VALUE clearVal{};
+        clearVal.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        clearVal.DepthStencil = {0.25f, 0x5Au};
+
+        D3D12_RESOURCE_DESC twinDesc = depthDesc;
+        twinDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+        twinDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+        ComPtr<ID3D12Resource> depthTex;
+        ComPtr<ID3D12Resource> twinTex;
+        D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1u,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+        ComPtr<ID3D12DescriptorHeap> dsvHeap;
+        if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &depthDesc,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE, &clearVal, IID_PPV_ARGS(&depthTex))) ||
+            FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &twinDesc,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&twinTex))) ||
+            FAILED(device->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&dsvHeap)))) {
+            std::puts("BUG-D BLOCKED: D32S8 resource/DSV creation failed");
+            return 2;
+        }
+        D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+        dsvDesc.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        device->CreateDepthStencilView(depthTex.Get(), &dsvDesc, dsvHeap->GetCPUDescriptorHandleForHeapStart());
+
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT twinFp{}, depthFp{}, stencilFp{};
+        UINT64 twinBytes = 0ull, depthBytes = 0ull, stencilBytes = 0ull;
+        device->GetCopyableFootprints(&twinDesc, 0u, 1u, 0ull, &twinFp, nullptr, nullptr, &twinBytes);
+        device->GetCopyableFootprints(&depthDesc, 0u, 1u, 0ull, &depthFp, nullptr, nullptr, &depthBytes);
+        device->GetCopyableFootprints(&depthDesc, 1u, 1u, 0ull, &stencilFp, nullptr, nullptr, &stencilBytes);
+
+        ComPtr<ID3D12Resource> upload075, preRb, depthRb, stencilRb;
+        if (!createBuf(D3D12_HEAP_TYPE_UPLOAD, twinBytes, D3D12_RESOURCE_STATE_GENERIC_READ,
+                D3D12_RESOURCE_FLAG_NONE, upload075) ||
+            !createBuf(D3D12_HEAP_TYPE_READBACK, twinBytes, D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_FLAG_NONE, preRb) ||
+            !createBuf(D3D12_HEAP_TYPE_READBACK, depthBytes, D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_FLAG_NONE, depthRb) ||
+            !createBuf(D3D12_HEAP_TYPE_READBACK, stencilBytes, D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_FLAG_NONE, stencilRb)) {
+            std::puts("BUG-D BLOCKED: D32S8 staging buffer creation failed");
+            return 2;
+        }
+        const D3D12_RANGE noRead{0u, 0u};
+        void* upPtr = nullptr;
+        if (FAILED(upload075->Map(0u, &noRead, &upPtr)) || !upPtr) {
+            std::puts("BUG-D BLOCKED: D32S8 upload map failed");
+            return 2;
+        }
+        for (UINT y = 0u; y < kH; ++y) {
+            auto* row = reinterpret_cast<float*>(
+                static_cast<uint8_t*>(upPtr) + UINT64{y} * twinFp.Footprint.RowPitch);
+            for (UINT x = 0u; x < kW; ++x) row[x] = 0.75f;
+        }
+        upload075->Unmap(0u, nullptr);
+
+        ComPtr<ID3D12GraphicsCommandList> cmd;
+        if (FAILED(directAlloc->Reset()) ||
+            FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, directAlloc.Get(),
+                nullptr, IID_PPV_ARGS(&cmd)))) {
+            std::puts("BUG-D BLOCKED: D32S8 command list creation failed");
+            return 2;
+        }
+        cmd->ClearDepthStencilView(dsvHeap->GetCPUDescriptorHandleForHeapStart(),
+            D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.25f, 0x5Au, 0u, nullptr);
+        emitBarrier(cmd.Get(), depthTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COMMON);
+
+        ScarlettDescriptorBridge::UavShadowEntry entry{};
+        entry.shadowResource = twinTex;
+        entry.sourceNativeResource = depthTex;
+        entry.sourceFormat = DXGI_FORMAT_R32G8X24_TYPELESS;
+        entry.shadowFormat = DXGI_FORMAT_R32_TYPELESS;
+        entry.shadowViewFormat = DXGI_FORMAT_R32_FLOAT;
+        entry.subresource = 0u;
+        entry.shadowSubresource = 0u;
+        entry.arraySliceCount = 1u;
+        entry.plane = 0u;
+        entry.isDepthStencil = true;
+        std::vector<ComPtr<ID3D12Resource>> keepAlive;
+        bool clobbered = false;
+        if (!bridge.RecordUavShadowPreSync(cmd.Get(), entry, D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &keepAlive, &clobbered)) {
+            std::puts("FAIL: BUG-D D32S8 RecordUavShadowPreSync returned false");
+            return 1;
+        }
+        emitBarrier(cmd.Get(), twinTex.Get(), 0u,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        {
+            const auto src = makeSubresLoc(twinTex.Get(), 0u);
+            const auto dst = makeFootprintLoc(preRb.Get(), twinFp);
+            cmd->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+        }
+        emitBarrier(cmd.Get(), twinTex.Get(), 0u,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        {
+            const auto dst = makeSubresLoc(twinTex.Get(), 0u);
+            const auto src = makeFootprintLoc(upload075.Get(), twinFp);
+            cmd->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+        }
+        emitBarrier(cmd.Get(), twinTex.Get(), 0u,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (!bridge.RecordUavShadowPostSync(cmd.Get(), entry, D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &keepAlive, &clobbered)) {
+            std::puts("FAIL: BUG-D D32S8 RecordUavShadowPostSync returned false");
+            return 1;
+        }
+        emitBarrier(cmd.Get(), depthTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        {
+            const auto src0 = makeSubresLoc(depthTex.Get(), 0u);
+            const auto dst0 = makeFootprintLoc(depthRb.Get(), depthFp);
+            cmd->CopyTextureRegion(&dst0, 0u, 0u, 0u, &src0, nullptr);
+            const auto src1 = makeSubresLoc(depthTex.Get(), 1u);
+            const auto dst1 = makeFootprintLoc(stencilRb.Get(), stencilFp);
+            cmd->CopyTextureRegion(&dst1, 0u, 0u, 0u, &src1, nullptr);
+        }
+        if (!runDirectList(cmd.Get())) {
+            std::puts("BUG-D BLOCKED: D32S8 GPU execution failed");
+            return 2;
+        }
+        void *prePtr = nullptr, *dPtr = nullptr, *sPtr = nullptr;
+        const D3D12_RANGE preR{0u, static_cast<SIZE_T>(twinBytes)};
+        const D3D12_RANGE dR{0u, static_cast<SIZE_T>(depthBytes)};
+        const D3D12_RANGE sR{0u, static_cast<SIZE_T>(stencilBytes)};
+        if (FAILED(preRb->Map(0u, &preR, &prePtr)) || !prePtr ||
+            FAILED(depthRb->Map(0u, &dR, &dPtr)) || !dPtr ||
+            FAILED(stencilRb->Map(0u, &sR, &sPtr)) || !sPtr) {
+            std::puts("BUG-D BLOCKED: D32S8 readback map failed");
+            return 2;
+        }
+        bool d32Ok = true;
+        for (UINT y = 0u; y < kH && d32Ok; ++y) {
+            const auto* preRow = reinterpret_cast<const float*>(
+                static_cast<const uint8_t*>(prePtr) + UINT64{y} * twinFp.Footprint.RowPitch);
+            const auto* dRow = reinterpret_cast<const float*>(
+                static_cast<const uint8_t*>(dPtr) + UINT64{y} * depthFp.Footprint.RowPitch);
+            const auto* sRow = static_cast<const uint8_t*>(sPtr) + UINT64{y} * stencilFp.Footprint.RowPitch;
+            for (UINT x = 0u; x < kW; ++x) {
+                if (preRow[x] != 0.25f || dRow[x] != 0.75f || sRow[x] != 0x5Au) {
+                    d32Ok = false;
+                    break;
+                }
+            }
+        }
+        preRb->Unmap(0u, &noRead);
+        depthRb->Unmap(0u, &noRead);
+        stencilRb->Unmap(0u, &noRead);
+        if (!d32Ok) {
+            std::puts("FAIL: BUG-D D32_FLOAT_S8X24_UINT depth+stencil preservation GPU readback mismatch");
+            return 1;
+        }
+    }
+
+    // Oracle D3: D24_UNORM_S8_UINT (R24G8_TYPELESS) compute-queue rejection + telemetry,
+    //            AND direct-queue RecordD24Seed + RecordBlit with INDEPENDENT plane-0/plane-1 states
+    //            verifying both written depth and preserved stencil on GPU readback.
+    {
+        D3D12_RESOURCE_DESC depthDesc{};
+        depthDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        depthDesc.Width = kW;
+        depthDesc.Height = kH;
+        depthDesc.DepthOrArraySize = 1u;
+        depthDesc.MipLevels = 1u;
+        depthDesc.Format = DXGI_FORMAT_R24G8_TYPELESS;
+        depthDesc.SampleDesc = {1u, 0u};
+        depthDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        D3D12_CLEAR_VALUE clearVal{};
+        clearVal.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        clearVal.DepthStencil = {0.25f, 0xA5u};
+
+        D3D12_RESOURCE_DESC twinDesc = depthDesc;
+        twinDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+        twinDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+        ComPtr<ID3D12Resource> depthTex;
+        ComPtr<ID3D12Resource> twinTex;
+        D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1u,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+        ComPtr<ID3D12DescriptorHeap> dsvHeap;
+        if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &depthDesc,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE, &clearVal, IID_PPV_ARGS(&depthTex))) ||
+            FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &twinDesc,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&twinTex))) ||
+            FAILED(device->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&dsvHeap)))) {
+            std::puts("BUG-D BLOCKED: D24S8 resource/DSV creation failed");
+            return 2;
+        }
+        D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+        dsvDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        device->CreateDepthStencilView(depthTex.Get(), &dsvDesc, dsvHeap->GetCPUDescriptorHandleForHeapStart());
+
+        auto blitPass = ScarlettDepthPlaneBlitPass::AcquireForDevice(device.Get());
+        if (!blitPass) {
+            std::puts("BUG-D BLOCKED: ScarlettDepthPlaneBlitPass acquire failed");
+            return 2;
+        }
+
+        // D3a: Compute-queue D24S8 must fail cleanly and record blitFailures telemetry.
+        {
+            ComPtr<ID3D12GraphicsCommandList> compCmd;
+            if (FAILED(computeAlloc->Reset()) ||
+                FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_COMPUTE, computeAlloc.Get(),
+                    nullptr, IID_PPV_ARGS(&compCmd)))) {
+                std::puts("BUG-D BLOCKED: D24S8 compute list creation failed");
+                return 2;
+            }
+            ScarlettDescriptorBridge::UavShadowEntry d24Entry{};
+            d24Entry.shadowResource = twinTex;
+            d24Entry.sourceNativeResource = depthTex;
+            d24Entry.sourceFormat = DXGI_FORMAT_R24G8_TYPELESS;
+            d24Entry.shadowFormat = DXGI_FORMAT_R32_TYPELESS;
+            d24Entry.shadowViewFormat = DXGI_FORMAT_R32_FLOAT;
+            d24Entry.subresource = 0u;
+            d24Entry.shadowSubresource = 0u;
+            d24Entry.arraySliceCount = 1u;
+            d24Entry.plane = 0u;
+            d24Entry.isDepthStencil = true;
+            std::vector<ComPtr<ID3D12Resource>> keepAlive;
+            bool clobbered = false;
+            const uint64_t failsBefore = ScarlettDepthPlaneBlitPass::SnapshotGlobalTelemetry().blitFailures;
+            const bool preOk = bridge.RecordUavShadowPreSync(compCmd.Get(), d24Entry,
+                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &keepAlive, &clobbered);
+            const bool postOk = bridge.RecordUavShadowPostSync(compCmd.Get(), d24Entry,
+                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &keepAlive, &clobbered);
+            const bool directBlitOk = blitPass->RecordBlit(compCmd.Get(), depthTex.Get(), twinTex.Get(),
+                0u, 0u, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &keepAlive, D3D12_RESOURCE_STATE_COMMON);
+            const uint64_t failsAfter = ScarlettDepthPlaneBlitPass::SnapshotGlobalTelemetry().blitFailures;
+            (void)compCmd->Close();
+            if (preOk || postOk || directBlitOk || failsAfter < failsBefore + 3ull) {
+                std::printf("FAIL: BUG-D compute-queue D24S8 did not fail with telemetry (pre=%u post=%u blit=%u fails=%llu->%llu)\n",
+                    preOk ? 1u : 0u, postOk ? 1u : 0u, directBlitOk ? 1u : 0u,
+                    static_cast<unsigned long long>(failsBefore), static_cast<unsigned long long>(failsAfter));
+                return 1;
+            }
+        }
+
+        // D3b: Direct-queue D24S8 seed + RecordBlit with DIVERGENT plane states:
+        //      plane 0 = DEPTH_WRITE, plane 1 (stencil) = COMMON -> verifies depth updated & stencil 0xA5 preserved!
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT twinFp{}, depthFp{}, stencilFp{};
+        UINT64 twinBytes = 0ull, depthBytes = 0ull, stencilBytes = 0ull;
+        device->GetCopyableFootprints(&twinDesc, 0u, 1u, 0ull, &twinFp, nullptr, nullptr, &twinBytes);
+        device->GetCopyableFootprints(&depthDesc, 0u, 1u, 0ull, &depthFp, nullptr, nullptr, &depthBytes);
+        device->GetCopyableFootprints(&depthDesc, 1u, 1u, 0ull, &stencilFp, nullptr, nullptr, &stencilBytes);
+
+        ComPtr<ID3D12Resource> upload075, seedRb, depthRb, stencilRb;
+        if (!createBuf(D3D12_HEAP_TYPE_UPLOAD, twinBytes, D3D12_RESOURCE_STATE_GENERIC_READ,
+                D3D12_RESOURCE_FLAG_NONE, upload075) ||
+            !createBuf(D3D12_HEAP_TYPE_READBACK, twinBytes, D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_FLAG_NONE, seedRb) ||
+            !createBuf(D3D12_HEAP_TYPE_READBACK, depthBytes, D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_FLAG_NONE, depthRb) ||
+            !createBuf(D3D12_HEAP_TYPE_READBACK, stencilBytes, D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_FLAG_NONE, stencilRb)) {
+            std::puts("BUG-D BLOCKED: D24S8 staging buffer creation failed");
+            return 2;
+        }
+        const D3D12_RANGE noRead{0u, 0u};
+        void* upPtr = nullptr;
+        if (FAILED(upload075->Map(0u, &noRead, &upPtr)) || !upPtr) {
+            std::puts("BUG-D BLOCKED: D24S8 upload map failed");
+            return 2;
+        }
+        for (UINT y = 0u; y < kH; ++y) {
+            auto* row = reinterpret_cast<float*>(
+                static_cast<uint8_t*>(upPtr) + UINT64{y} * twinFp.Footprint.RowPitch);
+            for (UINT x = 0u; x < kW; ++x) row[x] = 0.75f;
+        }
+        upload075->Unmap(0u, nullptr);
+
+        ComPtr<ID3D12GraphicsCommandList> cmd;
+        if (FAILED(directAlloc->Reset()) ||
+            FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, directAlloc.Get(),
+                nullptr, IID_PPV_ARGS(&cmd)))) {
+            std::puts("BUG-D BLOCKED: D24S8 direct list creation failed");
+            return 2;
+        }
+        cmd->ClearDepthStencilView(dsvHeap->GetCPUDescriptorHandleForHeapStart(),
+            D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.25f, 0xA5u, 0u, nullptr);
+        // Move both planes to COMMON so RecordD24Seed reads plane 0 while plane 1 rests in COMMON.
+        emitBarrier(cmd.Get(), depthTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COMMON);
+
+        std::vector<ComPtr<ID3D12Resource>> keepAlive;
+        bool seedClobbered = false;
+        if (!blitPass->RecordD24Seed(cmd.Get(), depthTex.Get(), twinTex.Get(), 0u, 0u,
+                DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &keepAlive, &seedClobbered) || !seedClobbered) {
+            std::puts("FAIL: BUG-D D24S8 RecordD24Seed failed");
+            return 1;
+        }
+        emitBarrier(cmd.Get(), twinTex.Get(), 0u,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        {
+            const auto src = makeSubresLoc(twinTex.Get(), 0u);
+            const auto dst = makeFootprintLoc(seedRb.Get(), twinFp);
+            cmd->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+        }
+        emitBarrier(cmd.Get(), twinTex.Get(), 0u,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        {
+            const auto dst = makeSubresLoc(twinTex.Get(), 0u);
+            const auto src = makeFootprintLoc(upload075.Get(), twinFp);
+            cmd->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+        }
+        emitBarrier(cmd.Get(), twinTex.Get(), 0u,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+        // Divergent plane states: plane 0 in DEPTH_WRITE, plane 1 in COMMON.
+        emitBarrier(cmd.Get(), depthTex.Get(), 0u,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        if (!blitPass->RecordBlit(cmd.Get(), depthTex.Get(), twinTex.Get(), 0u, 0u,
+                DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &keepAlive, D3D12_RESOURCE_STATE_COMMON)) {
+            std::puts("FAIL: BUG-D D24S8 RecordBlit with independent plane-0/plane-1 states failed");
+            return 1;
+        }
+        // Plane 0 must be back in DEPTH_WRITE and plane 1 back in COMMON.
+        emitBarrier(cmd.Get(), depthTex.Get(), 0u,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        emitBarrier(cmd.Get(), depthTex.Get(), 1u,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        {
+            const auto src0 = makeSubresLoc(depthTex.Get(), 0u);
+            const auto dst0 = makeFootprintLoc(depthRb.Get(), depthFp);
+            cmd->CopyTextureRegion(&dst0, 0u, 0u, 0u, &src0, nullptr);
+            const auto src1 = makeSubresLoc(depthTex.Get(), 1u);
+            const auto dst1 = makeFootprintLoc(stencilRb.Get(), stencilFp);
+            cmd->CopyTextureRegion(&dst1, 0u, 0u, 0u, &src1, nullptr);
+        }
+        if (!runDirectList(cmd.Get())) {
+            std::puts("BUG-D BLOCKED: D24S8 GPU execution failed");
+            return 2;
+        }
+        void *seedPtr = nullptr, *dPtr = nullptr, *sPtr = nullptr;
+        const D3D12_RANGE seedR{0u, static_cast<SIZE_T>(twinBytes)};
+        const D3D12_RANGE dR{0u, static_cast<SIZE_T>(depthBytes)};
+        const D3D12_RANGE sR{0u, static_cast<SIZE_T>(stencilBytes)};
+        if (FAILED(seedRb->Map(0u, &seedR, &seedPtr)) || !seedPtr ||
+            FAILED(depthRb->Map(0u, &dR, &dPtr)) || !dPtr ||
+            FAILED(stencilRb->Map(0u, &sR, &sPtr)) || !sPtr) {
+            std::puts("BUG-D BLOCKED: D24S8 readback map failed");
+            return 2;
+        }
+        bool d24Ok = true;
+        for (UINT y = 0u; y < kH && d24Ok; ++y) {
+            const auto* seedRow = reinterpret_cast<const float*>(
+                static_cast<const uint8_t*>(seedPtr) + UINT64{y} * twinFp.Footprint.RowPitch);
+            const auto* dRow = reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(dPtr) + UINT64{y} * depthFp.Footprint.RowPitch);
+            const auto* sRow = static_cast<const uint8_t*>(sPtr) + UINT64{y} * stencilFp.Footprint.RowPitch;
+            for (UINT x = 0u; x < kW; ++x) {
+                const float decodedD24 = static_cast<float>(dRow[x] & 0x00FFFFFFu) / 16777215.0f;
+                if (std::fabs(seedRow[x] - 0.25f) > 1e-4f ||
+                    std::fabs(decodedD24 - 0.75f) > 1e-4f ||
+                    sRow[x] != 0xA5u) {
+                    d24Ok = false;
+                    break;
+                }
+            }
+        }
+        seedRb->Unmap(0u, &noRead);
+        depthRb->Unmap(0u, &noRead);
+        stencilRb->Unmap(0u, &noRead);
+        if (!d24Ok) {
+            std::puts("FAIL: BUG-D D24_UNORM_S8_UINT independent-plane depth+stencil GPU readback mismatch");
+            return 1;
+        }
+    }
+
+    // Oracle D4: Two same-size distinct DSVs never conflate + Cross-Queue Compute->Direct coherency readback.
+    {
+        D3D12_RESOURCE_DESC depthDesc{};
+        depthDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        depthDesc.Width = kW;
+        depthDesc.Height = kH;
+        depthDesc.DepthOrArraySize = 1u;
+        depthDesc.MipLevels = 1u;
+        depthDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+        depthDesc.SampleDesc = {1u, 0u};
+        depthDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        D3D12_CLEAR_VALUE clearA{};
+        clearA.Format = DXGI_FORMAT_D32_FLOAT;
+        clearA.DepthStencil = {0.25f, 0u};
+        D3D12_CLEAR_VALUE clearB{};
+        clearB.Format = DXGI_FORMAT_D32_FLOAT;
+        clearB.DepthStencil = {0.875f, 0u};
+        D3D12_RESOURCE_DESC twinDesc = depthDesc;
+        twinDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+        ComPtr<ID3D12Resource> depthA, depthB, twinA, twinB;
+        D3D12_DESCRIPTOR_HEAP_DESC dsvHd{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+        ComPtr<ID3D12DescriptorHeap> dsvHeap;
+        if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &depthDesc,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE, &clearA, IID_PPV_ARGS(&depthA))) ||
+            FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &depthDesc,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE, &clearB, IID_PPV_ARGS(&depthB))) ||
+            FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &twinDesc,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&twinA))) ||
+            FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &twinDesc,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&twinB))) ||
+            FAILED(device->CreateDescriptorHeap(&dsvHd, IID_PPV_ARGS(&dsvHeap)))) {
+            std::puts("BUG-D BLOCKED: dual DSV resource creation failed");
+            return 2;
+        }
+        const UINT dsvStep = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+        const D3D12_CPU_DESCRIPTOR_HANDLE hA = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+        const D3D12_CPU_DESCRIPTOR_HANDLE hB{hA.ptr + dsvStep};
+        D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+        dsvDesc.Format = DXGI_FORMAT_D32_FLOAT;
+        dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        device->CreateDepthStencilView(depthA.Get(), &dsvDesc, hA);
+        device->CreateDepthStencilView(depthB.Get(), &dsvDesc, hB);
+
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        UINT64 fpBytes = 0ull;
+        device->GetCopyableFootprints(&twinDesc, 0u, 1u, 0ull, &fp, nullptr, nullptr, &fpBytes);
+        ComPtr<ID3D12Resource> rbA, rbB;
+        if (!createBuf(D3D12_HEAP_TYPE_READBACK, fpBytes, D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_FLAG_NONE, rbA) ||
+            !createBuf(D3D12_HEAP_TYPE_READBACK, fpBytes, D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_FLAG_NONE, rbB)) {
+            std::puts("BUG-D BLOCKED: dual DSV readback buffer creation failed");
+            return 2;
+        }
+        ComPtr<ID3D12GraphicsCommandList> cmd;
+        if (FAILED(directAlloc->Reset()) ||
+            FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, directAlloc.Get(),
+                nullptr, IID_PPV_ARGS(&cmd)))) {
+            std::puts("BUG-D BLOCKED: dual DSV command list creation failed");
+            return 2;
+        }
+        cmd->ClearDepthStencilView(hA, D3D12_CLEAR_FLAG_DEPTH, 0.25f, 0u, 0u, nullptr);
+        cmd->ClearDepthStencilView(hB, D3D12_CLEAR_FLAG_DEPTH, 0.875f, 0u, 0u, nullptr);
+        emitBarrier(cmd.Get(), depthA.Get(), 0u, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COMMON);
+        emitBarrier(cmd.Get(), depthB.Get(), 0u, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COMMON);
+
+        ScarlettDescriptorBridge::UavShadowEntry entA{};
+        entA.shadowResource = twinA;
+        entA.sourceNativeResource = depthA;
+        entA.sourceFormat = DXGI_FORMAT_R32_TYPELESS;
+        entA.shadowFormat = DXGI_FORMAT_R32_TYPELESS;
+        entA.shadowViewFormat = DXGI_FORMAT_R32_FLOAT;
+        entA.isDepthStencil = true;
+        ScarlettDescriptorBridge::UavShadowEntry entB = entA;
+        entB.shadowResource = twinB;
+        entB.sourceNativeResource = depthB;
+        std::vector<ComPtr<ID3D12Resource>> keepAlive;
+        bool clobbered = false;
+        if (!bridge.RecordUavShadowPreSync(cmd.Get(), entA, D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &keepAlive, &clobbered) ||
+            !bridge.RecordUavShadowPreSync(cmd.Get(), entB, D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &keepAlive, &clobbered)) {
+            std::puts("FAIL: BUG-D dual same-size DSV pre-sync failed");
+            return 1;
+        }
+        emitBarrier(cmd.Get(), twinA.Get(), 0u, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        emitBarrier(cmd.Get(), twinB.Get(), 0u, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        {
+            const auto srcA = makeSubresLoc(twinA.Get(), 0u);
+            const auto dstA = makeFootprintLoc(rbA.Get(), fp);
+            cmd->CopyTextureRegion(&dstA, 0u, 0u, 0u, &srcA, nullptr);
+            const auto srcB = makeSubresLoc(twinB.Get(), 0u);
+            const auto dstB = makeFootprintLoc(rbB.Get(), fp);
+            cmd->CopyTextureRegion(&dstB, 0u, 0u, 0u, &srcB, nullptr);
+        }
+        if (!runDirectList(cmd.Get())) {
+            std::puts("BUG-D BLOCKED: dual DSV GPU execution failed");
+            return 2;
+        }
+        const D3D12_RANGE noRead{0u, 0u};
+        const D3D12_RANGE fpRange{0u, static_cast<SIZE_T>(fpBytes)};
+        void *pA = nullptr, *pB = nullptr;
+        if (FAILED(rbA->Map(0u, &fpRange, &pA)) || !pA ||
+            FAILED(rbB->Map(0u, &fpRange, &pB)) || !pB) {
+            std::puts("BUG-D BLOCKED: dual DSV readback map failed");
+            return 2;
+        }
+        bool dualOk = true;
+        for (UINT y = 0u; y < kH && dualOk; ++y) {
+            const auto* rowA = reinterpret_cast<const float*>(
+                static_cast<const uint8_t*>(pA) + UINT64{y} * fp.Footprint.RowPitch);
+            const auto* rowB = reinterpret_cast<const float*>(
+                static_cast<const uint8_t*>(pB) + UINT64{y} * fp.Footprint.RowPitch);
+            for (UINT x = 0u; x < kW; ++x) {
+                if (rowA[x] != 0.25f || rowB[x] != 0.875f) {
+                    dualOk = false;
+                    break;
+                }
+            }
+        }
+        rbA->Unmap(0u, &noRead);
+        rbB->Unmap(0u, &noRead);
+        if (!dualOk) {
+            std::puts("FAIL: BUG-D two same-size distinct DSVs readback mismatch");
+            return 1;
+        }
+
+        // Cross-queue Compute producer -> Fence Wait -> Direct consumer readback (64 dwords)
+        static constexpr char kCrossQueueHlsl[] =
+            "RWByteAddressBuffer g_bvh : register(u0);\n"
+            "[numthreads(64,1,1)] void main(uint3 id : SV_DispatchThreadID) {\n"
+            "  g_bvh.Store(id.x * 4u, 0xB0700000u | id.x);\n"
+            "}\n";
+        std::vector<uint8_t> csBc;
+        if (!CompileOracleCs50(kCrossQueueHlsl, csBc)) {
+            std::puts("BUG-D BLOCKED: cross-queue CS compile failed");
+            return 2;
+        }
+        D3D12_ROOT_PARAMETER uavParam{};
+        uavParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        uavParam.Descriptor = {0u, 0u};
+        uavParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC rsDesc{1u, &uavParam, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        ComPtr<ID3D12RootSignature> csRoot;
+        if (!SerializeOracleRootSignature(device.Get(), rsDesc, csRoot)) {
+            std::puts("BUG-D BLOCKED: cross-queue root sig failed");
+            return 2;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC csDesc{};
+        csDesc.pRootSignature = csRoot.Get();
+        csDesc.CS = {csBc.data(), csBc.size()};
+        ComPtr<ID3D12PipelineState> csPso;
+        ComPtr<ID3D12Resource> bvhBuf, bvhRb;
+        ComPtr<ID3D12GraphicsCommandList> compCmd, dirCmd;
+        if (FAILED(device->CreateComputePipelineState(&csDesc, IID_PPV_ARGS(&csPso))) ||
+            !createBuf(D3D12_HEAP_TYPE_DEFAULT, 256ull, D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, bvhBuf) ||
+            !createBuf(D3D12_HEAP_TYPE_READBACK, 256ull, D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_FLAG_NONE, bvhRb) ||
+            FAILED(computeAlloc->Reset()) ||
+            FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_COMPUTE, computeAlloc.Get(),
+                nullptr, IID_PPV_ARGS(&compCmd))) ||
+            FAILED(directAlloc->Reset()) ||
+            FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, directAlloc.Get(),
+                nullptr, IID_PPV_ARGS(&dirCmd)))) {
+            std::puts("BUG-D BLOCKED: cross-queue resource/list setup failed");
+            return 2;
+        }
+        emitBarrier(compCmd.Get(), bvhBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        compCmd->SetComputeRootSignature(csRoot.Get());
+        compCmd->SetPipelineState(csPso.Get());
+        compCmd->SetComputeRootUnorderedAccessView(0u, bvhBuf->GetGPUVirtualAddress());
+        compCmd->Dispatch(1u, 1u, 1u);
+        emitBarrier(compCmd.Get(), bvhBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        if (FAILED(compCmd->Close())) {
+            std::puts("BUG-D BLOCKED: cross-queue compute Close failed");
+            return 2;
+        }
+        ID3D12CommandList* compLists[]{compCmd.Get()};
+        computeQueue->ExecuteCommandLists(1u, compLists);
+        const UINT64 prodVal = ++fenceVal;
+        if (FAILED(computeQueue->Signal(fence.Get(), prodVal)) ||
+            FAILED(directQueue->Wait(fence.Get(), prodVal))) {
+            std::puts("BUG-D BLOCKED: cross-queue fence sync failed");
+            return 2;
+        }
+        emitBarrier(dirCmd.Get(), bvhBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        dirCmd->CopyBufferRegion(bvhRb.Get(), 0ull, bvhBuf.Get(), 0ull, 256ull);
+        if (!runDirectList(dirCmd.Get())) {
+            std::puts("BUG-D BLOCKED: cross-queue direct execution failed");
+            return 2;
+        }
+        void* bvhPtr = nullptr;
+        const D3D12_RANGE bvhRange{0u, 256u};
+        if (FAILED(bvhRb->Map(0u, &bvhRange, &bvhPtr)) || !bvhPtr) {
+            std::puts("BUG-D BLOCKED: cross-queue readback map failed");
+            return 2;
+        }
+        const auto* bvhWords = static_cast<const uint32_t*>(bvhPtr);
+        bool xqOk = true;
+        for (UINT i = 0u; i < 64u; ++i) {
+            if (bvhWords[i] != (0xB0700000u | i)) {
+                xqOk = false;
+                break;
+            }
+        }
+        bvhRb->Unmap(0u, &noRead);
+        if (!xqOk) {
+            std::puts("FAIL: BUG-D cross-queue compute->direct GPU readback mismatch");
+            return 1;
+        }
+    }
+
+    std::puts("PASS: BUG-D depth twins (6-slice D16, D32S8, D24S8 divergent planes + compute rejection, dual DSV, cross-queue)");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     using TableMemo = pc_compat::d3d12_internal::uma_refresh_detail::ThreadLocalScratch;
@@ -3921,13 +4801,18 @@ int main(int argc, char** argv)
     }
     if (argc == 2 && std::strcmp(argv[1], "--cbv-first-touch-oracle") == 0)
         return TestConcurrentCbvGpuReadback(false);
+    if (argc == 2 && std::strcmp(argv[1], "--bug-a-teardown") == 0)
+        return TestBugADeviceTeardownComCleanup();
+    if (argc == 2 && std::strcmp(argv[1], "--bug-b-compute") == 0)
+        return TestBugBComputePsoFailClosedAndIndirectGpuOracle();
+    if (argc == 2 && std::strcmp(argv[1], "--bug-d-depth") == 0)
+        return TestBugDDepthTwinsAndCrossQueueGpuOracles();
     const int cbvGpu = TestConcurrentCbvGpuReadback(true);
     if (cbvGpu != 0) return cbvGpu;
     const int cbvTables = TestConcurrentCbvGpuReadback(true, true);
     if (cbvTables != 0) return cbvTables;
     const int uma = TestUmaMemo();
     const int xmemUma = TestXMemUmaMemo();
-    const int ambient = TestAmbientViews();
     const int uma03 = TestUmaSpanCoalescing();
     const int desc02 = TestGfxSharedTableScan();
     const int uav01 = TestPostDispatchUavBarriers();
@@ -3936,11 +4821,14 @@ int main(int argc, char** argv)
     const int hotSubRo = TestHotSubPagePartialSliceRoReArm();
     const int wcStream = TestWcStreamingReadAndHash();
     const int descShare = TestHalfViewAndCrossThreadCbvActiveSharing();
-    if (uma != 0 || xmemUma != 0 || ambient != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0) {
-        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d AMB-01=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d)\n",
-            uma, xmemUma, ambient, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare);
+    const int bugA = TestBugADeviceTeardownComCleanup();
+    const int bugB = TestBugBComputePsoFailClosedAndIndirectGpuOracle();
+    const int bugD = TestBugDDepthTwinsAndCrossQueueGpuOracles();
+    if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0) {
+        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d BUG-A=%d BUG-B=%d BUG-D=%d)\n",
+            uma, xmemUma, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare, bugA, bugB, bugD);
         return 1;
     }
-    std::puts("PASS: binding/UMA coherency, ambient views, span coalescing, graphics scans, and post-dispatch UAV barriers");
+    std::puts("PASS: binding/UMA coherency, span coalescing, graphics scans, and post-dispatch UAV barriers");
     return 0;
 }

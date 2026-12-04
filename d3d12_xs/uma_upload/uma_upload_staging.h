@@ -1,7 +1,6 @@
 #pragma once
 
 #include "uma_upload_uploader.h"
-#include "../memory/scarlett_resource_pool_core.h"
 
 #include <bit>
 
@@ -9,84 +8,15 @@ namespace pc_compat {
 
 namespace uma_upload_detail {
 
-inline constexpr GUID kRetiredStagingPoolGuid = {
-    0x9b4d7c21u, 0x3e8au, 0x4f12u, {0xa6u, 0x51u, 0x82u, 0xc9u, 0x10u, 0x74u, 0x5bu, 0x3eu}};
-
-struct RetiredStagingChunk {
-    Microsoft::WRL::ComPtr<ID3D12Resource> resource;
-    std::byte* data = nullptr;
-};
-
-// Lifetime-tied retired 4 MiB staging chunk pool attached via SetPrivateDataInterface
-// to the active recordedStagingChunk_.resource (strict DAG: activeChunk -> pool -> retired[]).
-// Automatically unmaps and frees all retired chunks when the uploader & last active copy retire.
-class RetiredStagingPoolObject final : public IUnknown {
-public:
-    static constexpr size_t kMaxRetiredChunks = 8u;
-
-    std::vector<RetiredStagingChunk> retired;
-
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) noexcept override
-    {
-        if (!ppvObject) {
-            return E_POINTER;
-        }
-        if (IsEqualIID(riid, IID_IUnknown)) {
-            *ppvObject = static_cast<IUnknown*>(this);
-            AddRef();
-            return S_OK;
-        }
-        *ppvObject = nullptr;
-        return E_NOINTERFACE;
-    }
-
-    ULONG STDMETHODCALLTYPE AddRef() noexcept override
-    {
-        return refs_.fetch_add(1u, std::memory_order_relaxed) + 1u;
-    }
-
-    ULONG STDMETHODCALLTYPE Release() noexcept override
-    {
-        const ULONG remaining = refs_.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
-        if (remaining == 0u) {
-            delete this;
-        }
-        return remaining;
-    }
-
-private:
-    ~RetiredStagingPoolObject() noexcept
-    {
-        for (auto& entry : retired) {
-            pool_core::SafeUnmapIfSoleOwner(entry.resource.Get(), entry.data);
-            pool_core::SafeReleaseComOnTeardown(entry.resource);
-            entry.data = nullptr;
-        }
-    }
-
-    std::atomic<ULONG> refs_{1u};
-};
-
-inline bool IsSoleStagingOwner(ID3D12Resource* resource) noexcept
+inline bool IsChunkUnusedExternally(ID3D12Resource* resource, bool pooled) noexcept
 {
-    return pool_core::IsComExclusivelyOwned(resource);
-}
-
-inline Microsoft::WRL::ComPtr<RetiredStagingPoolObject> DetachRetiredStagingPool(
-    ID3D12Resource* resource) noexcept
-{
-    Microsoft::WRL::ComPtr<RetiredStagingPoolObject> pool;
     if (!resource) {
-        return pool;
+        return false;
     }
-    IUnknown* rawUnk = nullptr;
-    UINT dataSize = sizeof(rawUnk);
-    if (SUCCEEDED(resource->GetPrivateData(kRetiredStagingPoolGuid, &dataSize, &rawUnk)) &&
-        dataSize == sizeof(rawUnk) && rawUnk != nullptr) {
-        pool.Attach(static_cast<RetiredStagingPoolObject*>(rawUnk));
-        resource->SetPrivateDataInterface(kRetiredStagingPoolGuid, nullptr);
-    }
-    return pool;
+    const ULONG refsAfterAdd = resource->AddRef();
+    resource->Release();
+    // Pooled chunk has 2 internal refs (recycler + active chunk); unpooled has 1.
+    return refsAfterAdd == (pooled ? 3u : 2u);
 }
 
 } // namespace uma_upload_detail
@@ -139,142 +69,70 @@ inline HRESULT ScarlettUmaUploader::AcquireStaging(
     UINT64 bytes, StagingUsage usage, StagingAllocation& allocation) noexcept
 {
     if (bytes <= kMaxPooledStagingBytes && usage == StagingUsage::RecordedTexture) {
-        Microsoft::WRL::ComPtr<ID3D12Resource> droppedChunk;
-        Microsoft::WRL::ComPtr<ID3D12Resource> extraFreshChunk;
-        std::byte* extraFreshData = nullptr;
+        auto releaseChunk = [](StagingAllocation& chunk) noexcept {
+            if (!chunk.pooled) {
+                pool_core::SafeUnmapIfSoleOwner(chunk.resource.Get(), chunk.data);
+            }
+            pool_core::SafeReleaseComOnTeardown(chunk.resource);
+            pool_core::SafeReleaseComOnTeardown(chunk.lease);
+            chunk.data = nullptr;
+            chunk.pooled = false;
+        };
         constexpr UINT64 alignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
-        bool needCreateFresh = false;
+        StagingAllocation retiredActive;
+        bool needAcquire = false;
         {
             std::lock_guard<std::mutex> lock(recordedStagingMutex_);
             UINT64 offset = (recordedStagingUsed_ + alignment - 1u) & ~(alignment - 1u);
             if (!recordedStagingChunk_.resource || bytes > kTextureStagingChunkBytes - offset) {
                 if (recordedStagingChunk_.resource && recordedStagingChunk_.data &&
-                    uma_upload_detail::IsSoleStagingOwner(recordedStagingChunk_.resource.Get())) {
-                    // Current chunk has no in-flight GPU keepAlive or concurrent CPU writers; rewind in place.
+                    uma_upload_detail::IsChunkUnusedExternally(
+                        recordedStagingChunk_.resource.Get(), recordedStagingChunk_.pooled)) {
                     recordedStagingUsed_ = 0ull;
                     offset = 0ull;
                 } else {
-                    auto pool = uma_upload_detail::DetachRetiredStagingPool(recordedStagingChunk_.resource.Get());
-                    uma_upload_detail::RetiredStagingChunk recycled{};
-                    if (pool) {
-                        for (size_t i = 0u; i < pool->retired.size(); ++i) {
-                            auto& cand = pool->retired[i];
-                            if (!cand.resource || !cand.data ||
-                                !uma_upload_detail::IsSoleStagingOwner(cand.resource.Get())) {
-                                continue;
-                            }
-                            recycled = std::move(cand);
-                            if (recordedStagingChunk_.resource && recordedStagingChunk_.data) {
-                                cand = {std::move(recordedStagingChunk_.resource), recordedStagingChunk_.data};
-                            } else {
-                                pool->retired.erase(pool->retired.begin() + static_cast<std::ptrdiff_t>(i));
-                            }
-                            break;
-                        }
-                    }
-                    if (recycled.resource) {
-                        recordedStagingChunk_ = {std::move(recycled.resource), recycled.data, 0ull, false};
-                        recordedStagingUsed_ = 0ull;
-                        offset = 0ull;
-                        if (pool) {
-                            recordedStagingChunk_.resource->SetPrivateDataInterface(
-                                uma_upload_detail::kRetiredStagingPoolGuid, pool.Get());
-                        }
-                    } else {
-                        if (pool && recordedStagingChunk_.resource) {
-                            recordedStagingChunk_.resource->SetPrivateDataInterface(
-                                uma_upload_detail::kRetiredStagingPoolGuid, pool.Get());
-                        }
-                        needCreateFresh = true;
-                    }
+                    retiredActive = std::move(recordedStagingChunk_);
+                    recordedStagingChunk_ = {};
+                    recordedStagingUsed_ = 0ull;
+                    needAcquire = true;
                 }
             }
-            if (!needCreateFresh && recordedStagingChunk_.resource &&
+            if (!needAcquire && recordedStagingChunk_.resource &&
                 bytes <= kTextureStagingChunkBytes - offset) {
-                allocation = {recordedStagingChunk_.resource, recordedStagingChunk_.data + offset, offset, false};
+                allocation = {recordedStagingChunk_.resource, nullptr,
+                              recordedStagingChunk_.data + offset, offset, false, false};
                 recordedStagingUsed_ = offset + bytes;
                 return S_OK;
             }
         }
-        if (needCreateFresh) {
-            // Allocate and map the new 4 MiB upload chunk OUTSIDE recordedStagingMutex_ so
-            // concurrent recording threads never stall on CreateCommittedResource.
-            StagingAllocation fresh;
-            const bool freshOk =
-                SUCCEEDED(CreateMappedStaging(kTextureStagingChunkBytes, fresh)) && fresh.resource;
-            {
-                std::lock_guard<std::mutex> lock(recordedStagingMutex_);
-                UINT64 offset = (recordedStagingUsed_ + alignment - 1u) & ~(alignment - 1u);
-                if (recordedStagingChunk_.resource && bytes <= kTextureStagingChunkBytes - offset) {
-                    if (freshOk) {
-                        auto pool = uma_upload_detail::DetachRetiredStagingPool(
-                            recordedStagingChunk_.resource.Get());
-                        if (!pool) {
-                            pool.Attach(new (std::nothrow) uma_upload_detail::RetiredStagingPoolObject());
-                        }
-                        if (pool &&
-                            pool->retired.size() < uma_upload_detail::RetiredStagingPoolObject::kMaxRetiredChunks) {
-                            try {
-                                pool->retired.push_back({std::move(fresh.resource), fresh.data});
-                            } catch (...) {
-                                extraFreshChunk = std::move(fresh.resource);
-                                extraFreshData = fresh.data;
-                            }
-                        } else {
-                            extraFreshChunk = std::move(fresh.resource);
-                            extraFreshData = fresh.data;
-                        }
-                        if (pool) {
-                            recordedStagingChunk_.resource->SetPrivateDataInterface(
-                                uma_upload_detail::kRetiredStagingPoolGuid, pool.Get());
-                        }
-                    }
-                    allocation = {recordedStagingChunk_.resource, recordedStagingChunk_.data + offset, offset, false};
-                    recordedStagingUsed_ = offset + bytes;
-                    return S_OK;
-                }
-                if (freshOk) {
-                    auto pool = uma_upload_detail::DetachRetiredStagingPool(recordedStagingChunk_.resource.Get());
-                    if (!pool) {
-                        pool.Attach(new (std::nothrow) uma_upload_detail::RetiredStagingPoolObject());
-                    }
-                    if (recordedStagingChunk_.resource && recordedStagingChunk_.data) {
-                        if (pool) {
-                            try {
-                                if (pool->retired.size() >= uma_upload_detail::RetiredStagingPoolObject::kMaxRetiredChunks) {
-                                    droppedChunk = std::move(pool->retired.front().resource);
-                                    if (droppedChunk && pool->retired.front().data &&
-                                        uma_upload_detail::IsSoleStagingOwner(droppedChunk.Get())) {
-                                        droppedChunk->Unmap(0u, nullptr);
-                                    }
-                                    pool->retired.erase(pool->retired.begin());
-                                }
-                                pool->retired.push_back(
-                                    {std::move(recordedStagingChunk_.resource), recordedStagingChunk_.data});
-                            } catch (...) {
-                                droppedChunk = std::move(recordedStagingChunk_.resource);
-                            }
-                        } else {
-                            droppedChunk = std::move(recordedStagingChunk_.resource);
-                        }
-                    }
-                    recordedStagingChunk_ = std::move(fresh);
-                    recordedStagingUsed_ = 0ull;
-                    offset = 0ull;
-                    if (pool) {
-                        recordedStagingChunk_.resource->SetPrivateDataInterface(
-                            uma_upload_detail::kRetiredStagingPoolGuid, pool.Get());
-                    }
-                    if (bytes <= kTextureStagingChunkBytes) {
-                        allocation = {recordedStagingChunk_.resource, recordedStagingChunk_.data, 0ull, false};
+        releaseChunk(retiredActive);
+        if (needAcquire) {
+            pool_core::PooledBufferRecycler::AcquiredBuffer acquired{};
+            const HRESULT acqHr = recordedStagingPool_.Acquire(
+                device_.Get(), kTextureStagingChunkBytes, acquired);
+            if (SUCCEEDED(acqHr) && acquired.resource && acquired.mapped) {
+                StagingAllocation fresh{
+                    std::move(acquired.resource), std::move(acquired.lease),
+                    acquired.mapped, 0ull, false, acquired.pooled};
+                StagingAllocation unused;
+                {
+                    std::lock_guard<std::mutex> lock(recordedStagingMutex_);
+                    const UINT64 offset = (recordedStagingUsed_ + alignment - 1u) & ~(alignment - 1u);
+                    if (recordedStagingChunk_.resource && bytes <= kTextureStagingChunkBytes - offset) {
+                        unused = std::move(fresh);
+                        allocation = {recordedStagingChunk_.resource, nullptr,
+                                      recordedStagingChunk_.data + offset, offset, false, false};
+                        recordedStagingUsed_ = offset + bytes;
+                    } else {
+                        unused = std::move(recordedStagingChunk_);
+                        recordedStagingChunk_ = std::move(fresh);
                         recordedStagingUsed_ = bytes;
-                        return S_OK;
+                        allocation = {recordedStagingChunk_.resource, nullptr,
+                                      recordedStagingChunk_.data, 0ull, false, false};
                     }
                 }
-            }
-            if (extraFreshChunk && extraFreshData &&
-                uma_upload_detail::IsSoleStagingOwner(extraFreshChunk.Get())) {
-                extraFreshChunk->Unmap(0u, nullptr);
+                releaseChunk(unused);
+                return S_OK;
             }
         }
     }
@@ -284,7 +142,11 @@ inline HRESULT ScarlettUmaUploader::AcquireStaging(
         if (bytes > immediateStagingCapacity_) {
             constexpr UINT64 minCapacity = 64ull * 1024ull;
             const UINT64 capacity = std::bit_ceil((std::max)(bytes, minCapacity));
-            if (SUCCEEDED(CreateMappedStaging(capacity, immediateStaging_))) {
+            StagingAllocation grown;
+            if (SUCCEEDED(CreateMappedStaging(capacity, grown))) {
+                pool_core::SafeUnmapIfSoleOwner(immediateStaging_.resource.Get(), immediateStaging_.data);
+                pool_core::SafeReleaseComOnTeardown(immediateStaging_.resource);
+                immediateStaging_ = std::move(grown);
                 immediateStagingCapacity_ = capacity;
             }
         }

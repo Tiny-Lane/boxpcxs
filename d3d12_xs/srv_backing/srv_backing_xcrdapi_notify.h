@@ -4,6 +4,8 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include "../../common/pc_compat_config.h"
+#include "../../common/pc_compat_hash.h"
 #include "../uma_upload/uma_upload_memory.h"
 #include "srv_backing_layout.h"
 
@@ -267,10 +269,7 @@ private:
 
     static size_t HashPage(uint64_t pageIndex) noexcept
     {
-        uint64_t x = pageIndex + 0x9E3779B97F4A7C15ull;
-        x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ull;
-        x = (x ^ (x >> 27u)) * 0x94D049BB133111EBull;
-        return static_cast<size_t>(x ^ (x >> 31u));
+        return static_cast<size_t>(pc_compat::hash::SplitMix64(pageIndex));
     }
 
     static void AtomicMaxRelease(std::atomic<uint64_t>& dst, uint64_t val) noexcept
@@ -368,13 +367,8 @@ private:
 
 inline bool IsMipOnDemandEnabled() noexcept
 {
-    static const bool s_enabled = []() noexcept {
-        wchar_t buf[8]{};
-        const DWORD len = ::GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_MIP_ON_DEMAND", buf, static_cast<DWORD>(std::size(buf)));
-        // Enabled by default; set PC_COMPAT_D3D12_MIP_ON_DEMAND=0 to force full mip allocation.
-        return !(len == 1u && buf[0] == L'0');
-    }();
+    static const bool s_enabled =
+        pc_compat::ReadEnvBoolFlag(L"PC_COMPAT_D3D12_MIP_ON_DEMAND", true);
     return s_enabled;
 }
 

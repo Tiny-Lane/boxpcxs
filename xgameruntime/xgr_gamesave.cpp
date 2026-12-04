@@ -17,7 +17,7 @@ std::uint64_t WINAPI GameSaveInitializeProvider(StubObject*, void* user, const c
     if (FAILED(hr)) return static_cast<std::uint64_t>(hr);
     std::filesystem::path rootDir;
     hr = CreateProviderHandle(userId, scid, rootDir, outProvider);
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
+    if (!QuietEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 8)
             Trace("GameSave::InitializeProvider scid=%s dir=%s -> 0x%08lX %p",
@@ -153,7 +153,7 @@ std::uint64_t WINAPI GameSaveGetContainerInfo(StubObject*, void* provider, const
         snapshotHr = BuildContainerSnapshot(containerDir, name, snap);
     }
     if (FAILED(snapshotHr)) {
-        if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
+        if (!QuietEnabled()) {
             static volatile LONG s_hits = 0;
             if (InterlockedIncrement(&s_hits) <= 32) {
                 Trace("GameSave::GetContainerInfo name=%s -> 0x%08lX", name,
@@ -162,7 +162,7 @@ std::uint64_t WINAPI GameSaveGetContainerInfo(StubObject*, void* provider, const
         }
         return static_cast<std::uint64_t>(snapshotHr);
     }
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
+    if (!QuietEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 32) {
             Trace("GameSave::GetContainerInfo name=%s blobs=%u size=%llu -> S_OK", name,
@@ -220,7 +220,7 @@ std::uint64_t WINAPI GameSaveEnumerateContainerInfoByName(StubObject*, void* pro
               [](const ContainerDiskSnapshot& a, const ContainerDiskSnapshot& b) {
                   return a.name < b.name;
               });
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
+    if (!QuietEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 32) {
             Trace("GameSave::EnumerateContainerInfo prefix=%s count=%zu -> S_OK",
@@ -278,7 +278,7 @@ std::uint64_t WINAPI GameSaveCreateContainer(StubObject*, void* provider, const 
     const auto handle = state.AllocateHandle();
     state.containers.emplace(handle, std::move(obj));
     *outContainer = handle;
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
+    if (!QuietEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 8) {
             Trace("GameSave::CreateContainer name=%s -> %p", name, *outContainer);

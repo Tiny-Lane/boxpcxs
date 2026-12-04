@@ -167,16 +167,106 @@ struct RawByteBuffer {
     [[nodiscard]] bool empty() const noexcept { return byteCount == 0u; }
 };
 
+// Sparse CPU shadow of the 2^21-entry (16 MiB) GPU page directory.
+// Each 64 KiB chunk (8192 entries) is allocated on first non-zero write so idle
+// or low-footprint titles avoid committing the full 16 MiB host array upfront.
+struct SparseDirectoryShadow {
+    using Entry = translated_shader_cache::PageDirectoryEntry;
+    static constexpr uint32_t kChunkBytes = ScarlettTranslatedPageDirectory::kDirectoryChunkBytes;
+    static constexpr uint32_t kChunkCount = ScarlettTranslatedPageDirectory::kDirectoryChunkCount;
+    static constexpr uint32_t kEntriesPerChunk =
+        static_cast<uint32_t>(kChunkBytes / sizeof(Entry));
+    static_assert((kChunkBytes % sizeof(Entry)) == 0u);
+    static_assert(uint64_t{kChunkCount} * uint64_t{kEntriesPerChunk} ==
+                  uint64_t{ScarlettTranslatedPageDirectory::kDirectoryPages});
+
+    explicit operator bool() const noexcept { return active_; }
+
+    void Activate() noexcept
+    {
+        Reset();
+        active_ = true;
+    }
+
+    void Reset() noexcept
+    {
+        for (auto& chunk : chunks_) {
+            chunk.reset();
+        }
+        active_ = false;
+    }
+
+    const Entry& operator[](uint64_t pageIndex) const noexcept
+    {
+        static constexpr Entry kZero{};
+        if (!active_) {
+            return kZero;
+        }
+        const uint64_t chunkIdx = pageIndex / kEntriesPerChunk;
+        if (chunkIdx >= kChunkCount) {
+            return kZero;
+        }
+        const auto& chunk = chunks_[static_cast<size_t>(chunkIdx)];
+        if (!chunk) {
+            return kZero;
+        }
+        return chunk[static_cast<size_t>(pageIndex % kEntriesPerChunk)];
+    }
+
+    bool Write(uint64_t pageIndex, const Entry& value) noexcept
+    {
+        if (!active_) {
+            return false;
+        }
+        const uint64_t chunkIdx = pageIndex / kEntriesPerChunk;
+        if (chunkIdx >= kChunkCount) {
+            return false;
+        }
+        auto& chunk = chunks_[static_cast<size_t>(chunkIdx)];
+        if (!chunk) {
+            if (value.copyIndexAndFlags == 0u && value.byteOffsetInCopy == 0u) {
+                return true;
+            }
+            chunk.reset(new (std::nothrow) Entry[kEntriesPerChunk]{});
+            if (!chunk) {
+                return false;
+            }
+        }
+        chunk[static_cast<size_t>(pageIndex % kEntriesPerChunk)] = value;
+        return true;
+    }
+
+    const uint8_t* ChunkBytes(uint32_t chunkIdx) const noexcept
+    {
+        if (!active_ || chunkIdx >= kChunkCount) {
+            return nullptr;
+        }
+        const auto& chunk = chunks_[chunkIdx];
+        return chunk ? reinterpret_cast<const uint8_t*>(chunk.get()) : nullptr;
+    }
+
+private:
+    std::array<std::unique_ptr<Entry[]>, kChunkCount> chunks_{};
+    bool active_ = false;
+};
+
 struct RoGuardArmResult {
     bool armed = false;
     bool nonStreaming = false;
+    bool isXmemMapped = false;
     bool attempted = false;
     bool backedOff = false;
+    bool faultCooldown = false;
     uint64_t primaryPage = 0ull;
     uint64_t peerPage = 0ull;
+    uint64_t aliasSetHash = 0ull;
     uint64_t epoch = 0ull;
     uint64_t allocationBase = 0ull;
+    uint64_t physicalId = 0ull;
+    uint64_t sectionMapEpoch = 0ull;
+    uint64_t mappingGen = 0ull;
     uint32_t pfnSlot = ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
+    uint32_t aliasCount = 0u;
     uint64_t armUs = 0ull;
 };
 
@@ -214,11 +304,16 @@ struct PageSampleJob {
     uint64_t failedReadStripeEpoch = 0ull;
     uint64_t retryReadAfterMs = 0ull;
     uint64_t readOnlyGuardPrimaryPage = 0ull;
+    uint64_t readOnlyGuardPeerPage = 0ull;
+    uint64_t readOnlyGuardAliasSetHash = 0ull;
     uint64_t readOnlyGuardEpoch = 0ull;
     uint64_t readOnlyGuardRetryAfterMs = 0ull;
     uint64_t readOnlyGuardAllocationBase = 0ull;
+    uint64_t readOnlyGuardPhysicalId = 0ull;
+    uint64_t readOnlyGuardSectionMapEpoch = 0ull;
     uint64_t journalNonApplicableAllocBase = 0ull;
     uint32_t readOnlyGuardPfnSlot = ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
+    uint32_t readOnlyGuardAliasCount = 0u;
     unsigned int diagnosticStage = 0u;
     int8_t identityKind = 0;
     uint8_t readOnlyGuardArmFailures = 0u;
@@ -226,6 +321,7 @@ struct PageSampleJob {
     ArenaJournalSupport journalSupport = ArenaJournalSupport::Unknown;
     bool watchJournalAdvance = false;
     bool readOnlyGuardTracked = false;
+    bool readOnlyGuardIsXmemMapped = false;
     bool neverUploaded = true;
     bool initialUploadDeferred = false;
     bool submissionInitialRefresh = false;
@@ -257,6 +353,8 @@ struct PageSampleOutcome {
     bool pfnChanged = false;
     bool roGuardInvalidated = false;
     bool roGuardFastGenSkip = false;
+    bool xmemGenAdvanced = false;
+    uint64_t newMappingGen = 0ull;
 
     bool sampledFromJournal = false;
     bool journalRetrySuppressed = false;
@@ -420,10 +518,14 @@ struct ScarlettTranslatedPageDirectory::Impl {
         uint64_t sampleCommitSeq = 0ull;
         uint64_t readOnlyGuardPrimaryPage = 0ull;
         uint64_t readOnlyGuardPeerPage = 0ull;
+        uint64_t readOnlyGuardAliasSetHash = 0ull;
         uint64_t readOnlyGuardEpoch = 0ull;
         uint64_t readOnlyGuardAllocationBase = 0ull;
+        uint64_t readOnlyGuardPhysicalId = 0ull;
+        uint64_t readOnlyGuardSectionMapEpoch = 0ull;
         uint64_t journalNonApplicableAllocBase = 0ull;
         uint32_t readOnlyGuardPfnSlot = ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
+        uint32_t readOnlyGuardAliasCount = 0u;
         int8_t identityKind = 0;
         uint8_t readOnlyGuardArmFailures = 0u;
         uint8_t journalFailCount = 0u;
@@ -436,9 +538,21 @@ struct ScarlettTranslatedPageDirectory::Impl {
         page_dir_detail::ArenaPageOwnership ownership =
             page_dir_detail::ArenaPageOwnership::PendingInitialSnapshot;
         bool readOnlyGuardTracked = false;
+        bool readOnlyGuardIsXmemMapped = false;
         bool faultMapped = false;
         bool bvhOutputPinned = false;
         std::shared_ptr<const void> lifetimeLease;
+
+        void ClearRoGuardState() noexcept
+        {
+            readOnlyGuardTracked = false;
+            readOnlyGuardIsXmemMapped = false;
+            readOnlyGuardAllocationBase = 0ull;
+            readOnlyGuardPhysicalId = 0ull;
+            readOnlyGuardSectionMapEpoch = 0ull;
+            readOnlyGuardAliasSetHash = 0ull;
+            readOnlyGuardAliasCount = 0u;
+        }
 
         [[nodiscard]] bool IsDirtyForGpuUpload() const noexcept { return dirtyIndex != SIZE_MAX; }
         [[nodiscard]] bool IsNeverUploaded() const noexcept
@@ -480,7 +594,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         std::atomic<uint32_t> slotCount{0u};
         std::atomic<uint32_t> publishedCopyCount{0u};
     };
-    static constexpr size_t kFastHeapCacheSlots = 8u;
+    static constexpr size_t kFastHeapCacheSlots = 16u;
 
     // RAII guard allowing safe release of mutex for out-of-lock memory sampling
     // and D3D12 resource creation while blocking Shutdown() until completion.
@@ -547,9 +661,10 @@ struct ScarlettTranslatedPageDirectory::Impl {
     bool ObserveBvhBuildCompletionLocked(BvhOutputCompletion& completion) noexcept;
     void ForgetBvhBuildCompletionLocked(BvhOutputCompletion& completion) noexcept;
     BvhBuildCompletionTicket GetSlotMemoryBvhBuildCompletionLocked(
-        const BvhBuildOutput& output, ID3D12DescriptorHeap* heap) noexcept;
+        const BvhBuildOutput& output, ID3D12DescriptorHeap* heap, uint64_t mappedEndPage = 0ull) noexcept;
     bool TryMapTitleBufferPageLocked(uint64_t pageIndex);
     bool OpenTitleBufferAtAddressLocked(uint64_t titleAddress);
+    void OpenTitleBuffersInWrittenSpanLocked(uint64_t firstPage, uint64_t endPage) noexcept;
     [[nodiscard]] bool IsNativeTitlePageLocked(uint64_t page) const noexcept;
     [[nodiscard]] translated_shader_cache::TranslatedPageDirectoryBinding BuildBindingForHeapLocked(
         ID3D12DescriptorHeap* visibleHeap) noexcept;
@@ -590,7 +705,12 @@ struct ScarlettTranslatedPageDirectory::Impl {
     bool ReclaimArenaPageLocked(uint64_t pageIndex) noexcept;
     void SweepArenaPages(std::unique_lock<std::mutex>& lock) noexcept;
     void TrimEmptyArenasLocked(uint64_t frame) noexcept;
-    uint32_t TryEvictColdArenaPagesLocked(uint32_t targetCount) noexcept;
+    uint32_t TryEvictColdArenaPagesLocked(uint32_t targetCount, uint64_t minAgeFrames = 0ull) noexcept;
+    [[nodiscard]] bool IsHeldRoGuardFastCleanLocked(
+        uint64_t page,
+        HeldArenaPage& held,
+        ScarlettReadOnlyPageGuard& guard,
+        uint64_t curXmemGen) const noexcept;
     void MarkArenaPageDirtyLocked(uint64_t page, HeldArenaPage& held) noexcept;
     using SampleScratchPool =
         std::vector<std::array<uint8_t, ScarlettTranslatedPageDirectory::kPageBytes>>;
@@ -639,7 +759,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
         uint64_t frameIndex,
         RecordingReferences* refs,
         uint32_t* remainingRoArmBudget = nullptr,
-        bool boundedWrittenSpan = false);
+        bool boundedWrittenSpan = false,
+        bool openedForWrite = false);
     HRESULT MapPackedSource(
         std::unique_lock<std::mutex>& lock,
         uint64_t address,
@@ -647,7 +768,10 @@ struct ScarlettTranslatedPageDirectory::Impl {
         RecordingReferences* refs,
         bool retryRefused = false,
         uint32_t* remainingRoArmBudget = nullptr);
+    [[nodiscard]] bool HasMappedFaultEntriesLocked() const noexcept;
     uint32_t DrainFaultPagesLocked(std::vector<uint64_t>& outPages, uint32_t maxPages);
+    void ServiceFaultPagesLocked(
+        std::unique_lock<std::mutex>& lock, uint64_t frameIndex, uint32_t& roArmBudget);
     [[nodiscard]] translated_shader_cache::TranslatedPageDirectoryBinding TryFastLockFreeDispatchPrepare(
         const DispatchPrepareRequest& req, RecordingReferences* refs) const noexcept;
     [[nodiscard]] translated_shader_cache::TranslatedPageDirectoryBinding PrepareForDispatchImpl(
@@ -684,6 +808,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         const std::unordered_set<uint64_t>& pages,
         ArenaReadbackBatch& batch);
     HRESULT PublishArenaReadbackImpl(const PlacedBufferReadback& record) noexcept;
+    HRESULT MaterializeLocked() noexcept;
 
     // --- Synchronization & Core State ---
     mutable std::mutex mutex;
@@ -702,7 +827,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
 
     // --- Address Mapping State ---
     Microsoft::WRL::ComPtr<ID3D12Resource> directoryGpuBuffer;
-    std::unique_ptr<translated_shader_cache::PageDirectoryEntry[]> directoryShadow;
+    page_dir_detail::SparseDirectoryShadow directoryShadow;
     D3D12_GPU_VIRTUAL_ADDRESS directoryGpuVa = 0ull;
     uint64_t accountedDirectoryL1Bytes = 0ull;
 
@@ -718,16 +843,20 @@ struct ScarlettTranslatedPageDirectory::Impl {
     std::atomic<uint64_t> recordingWindowRevisionAtomic{0ull};
     bool gpuDirectorySynced = false;
     bool initialized = false;
+    bool configuredLazy = false;
+    bool materializeFailed = false;
+    HRESULT materializeError = S_OK;
     std::atomic<bool> runtimeWiringReady{false};
     std::atomic<bool> hasDirtyGpuWorkAtomic{false};
     std::atomic<bool> submissionSyncFailed{false};
-    std::atomic<bool> gpuDirectorySyncedAtomic{false};
     std::atomic<uint32_t> populatedPageCountAtomic{0u};
     std::atomic<uint32_t> copyCountAtomic{0u};
     std::atomic<uint64_t> directoryGpuVaAtomic{0ull};
     std::atomic<uint64_t> faultGpuVaAtomic{0ull};
     std::atomic<ID3D12Resource*> directoryGpuResourceAtomic{nullptr};
     std::atomic<ID3D12Resource*> faultResourceAtomic{nullptr};
+    std::atomic<uint32_t*> mappedFaultBufferAtomic{nullptr};
+    std::atomic<uint32_t> frameFaultPagesServicedAtomic{0u};
     std::atomic<uint64_t> currentFrameAtomic{UINT64_MAX};
     std::atomic<uint32_t> pendingBvhOutputs{0u};
     std::atomic<uint32_t> completedBvhOutputs{0u};
@@ -752,6 +881,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
     size_t arenaSweepCursor = 0u;
     std::vector<uint64_t> dirtyArenaPages;
     std::unordered_set<uint64_t> refusedPages;
+    uint64_t refusedPagesMapGen = 0ull;
     std::unordered_map<ID3D12DescriptorHeap*, HeapBindingState> heaps;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> internalUploadRetain;
 
@@ -793,6 +923,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
     uint32_t activeCopyCount = 0u;
     uint32_t titleBufferCopyCount = 0u;
     uint32_t faultPagesMappedTotal = 0u;
+    uint32_t frameFaultPagesServiced = 0u;
     ScarlettFaultBacklog faultBacklog;
     uint64_t currentFrame = UINT64_MAX;
     uint64_t nextEvictionDrainMs = 0ull;

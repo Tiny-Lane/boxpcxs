@@ -20,6 +20,106 @@ std::map<uintptr_t, ActiveMappingRecord>::const_iterator FindMappingContainingLo
 
 namespace {
 
+enum class SectionViewTier : uint8_t {
+    Small = 0u,
+    Medium = 1u,
+    Large = 2u,
+};
+
+struct SectionViewPlacement {
+    SectionViewTier tier = SectionViewTier::Large;
+    UINT64 sectionEnd = 0;
+    size_t firstBucket = 0;
+    size_t lastBucket = 0;
+};
+
+SectionViewPlacement ClassifySectionView(UINT64 sectionOffset, SIZE_T viewSize) noexcept {
+    SectionViewPlacement out{};
+    const UINT64 sz = static_cast<UINT64>(viewSize);
+    out.sectionEnd = (sz <= (std::numeric_limits<UINT64>::max)() - sectionOffset)
+        ? (sectionOffset + sz)
+        : (std::numeric_limits<UINT64>::max)();
+    const UINT64 lastByte = (out.sectionEnd > sectionOffset) ? (out.sectionEnd - 1ull) : sectionOffset;
+    if (viewSize <= SectionViewIndex::kSmallViewMaxBytes) {
+        const UINT64 lastB = lastByte >> SectionViewIndex::kSmallBucketShift;
+        if (lastB < static_cast<UINT64>(SectionViewIndex::kMaxSmallBuckets)) {
+            out.tier = SectionViewTier::Small;
+            out.firstBucket = static_cast<size_t>(sectionOffset >> SectionViewIndex::kSmallBucketShift);
+            out.lastBucket = static_cast<size_t>(lastB);
+            return out;
+        }
+    }
+    if (viewSize <= SectionViewIndex::kMediumViewMaxBytes) {
+        const UINT64 lastB = lastByte >> SectionViewIndex::kMediumBucketShift;
+        if (lastB < static_cast<UINT64>(SectionViewIndex::kMaxMediumBuckets)) {
+            out.tier = SectionViewTier::Medium;
+            out.firstBucket = static_cast<size_t>(sectionOffset >> SectionViewIndex::kMediumBucketShift);
+            out.lastBucket = static_cast<size_t>(lastB);
+            return out;
+        }
+    }
+    out.tier = SectionViewTier::Large;
+    return out;
+}
+
+bool EraseOneFromVector(
+    std::vector<SectionViewEntry>& vec,
+    UINT64 sectionOffset,
+    uintptr_t viewAddr,
+    SIZE_T viewSize) noexcept {
+    for (size_t i = 0u; i < vec.size(); ++i) {
+        const auto& e = vec[i];
+        if (e.sectionStart == sectionOffset && e.viewAddr == viewAddr && e.viewSize == viewSize) {
+            vec[i] = vec.back();
+            vec.pop_back();
+            return true;
+        }
+    }
+    return false;
+}
+
+void InsertSectionViewIntoIndexLocked(
+    SectionViewIndex& idx,
+    UINT64 sectionOffset,
+    uintptr_t viewAddr,
+    SIZE_T viewSize) {
+    const SectionViewPlacement p = ClassifySectionView(sectionOffset, viewSize);
+    const SectionViewEntry entry{sectionOffset, p.sectionEnd, viewAddr, viewSize};
+    auto insertBucketed = [&](std::vector<std::vector<SectionViewEntry>>& buckets, size_t maxBuckets) {
+        if (p.lastBucket >= buckets.size()) {
+            size_t nextSize = buckets.empty() ? size_t{16u} : buckets.size();
+            while (nextSize <= p.lastBucket && nextSize < maxBuckets) {
+                nextSize = (nextSize <= (maxBuckets >> 1u)) ? (nextSize << 1u) : maxBuckets;
+            }
+            if (nextSize <= p.lastBucket) {
+                nextSize = p.lastBucket + 1u;
+            }
+            buckets.resize(nextSize);
+        }
+        size_t insertedTo = p.firstBucket;
+        try {
+            for (size_t b = p.firstBucket; b <= p.lastBucket; ++b) {
+                buckets[b].push_back(entry);
+                insertedTo = b + 1u;
+            }
+        } catch (...) {
+            for (size_t b = p.firstBucket; b < insertedTo; ++b) {
+                (void)EraseOneFromVector(buckets[b], sectionOffset, viewAddr, viewSize);
+            }
+            throw;
+        }
+    };
+
+    if (p.tier == SectionViewTier::Small) {
+        insertBucketed(idx.smallBuckets, SectionViewIndex::kMaxSmallBuckets);
+    } else if (p.tier == SectionViewTier::Medium) {
+        insertBucketed(idx.mediumBuckets, SectionViewIndex::kMaxMediumBuckets);
+    } else {
+        idx.largeViews.push_back(entry);
+    }
+    ++idx.totalViews;
+}
+
 void EraseSectionViewLocked(
     XMemState& state,
     const SectionBlock* section,
@@ -27,25 +127,35 @@ void EraseSectionViewLocked(
     uintptr_t viewAddr,
     SIZE_T viewSize) noexcept {
     const auto index = state.sectionViews.find(section);
-    if (index == state.sectionViews.end()) {
+    if (index == state.sectionViews.end() || viewSize == 0u) {
         return;
     }
-    auto [it, end] = index->second.byOffset.equal_range(sectionOffset);
-    for (; it != end; ++it) {
-        if (it->second.viewAddr == viewAddr && it->second.viewSize == viewSize) {
-            index->second.byOffset.erase(it);
-            break;
+    auto& secIdx = index->second;
+    const SectionViewPlacement p = ClassifySectionView(sectionOffset, viewSize);
+    bool erasedAny = false;
+    auto eraseBucketed = [&](std::vector<std::vector<SectionViewEntry>>& buckets) noexcept {
+        if (p.firstBucket >= buckets.size()) {
+            return;
         }
+        const size_t lastB = (std::min)(p.lastBucket, buckets.size() - 1u);
+        for (size_t b = p.firstBucket; b <= lastB; ++b) {
+            if (EraseOneFromVector(buckets[b], sectionOffset, viewAddr, viewSize)) {
+                erasedAny = true;
+            }
+        }
+    };
+    if (p.tier == SectionViewTier::Small) {
+        eraseBucketed(secIdx.smallBuckets);
+    } else if (p.tier == SectionViewTier::Medium) {
+        eraseBucketed(secIdx.mediumBuckets);
+    } else {
+        erasedAny = EraseOneFromVector(secIdx.largeViews, sectionOffset, viewAddr, viewSize);
     }
-    if (index->second.byOffset.empty()) {
+    if (erasedAny && secIdx.totalViews > 0u) {
+        --secIdx.totalViews;
+    }
+    if (secIdx.totalViews == 0u) {
         state.sectionViews.erase(index);
-        return;
-    }
-    if (viewSize >= index->second.maxViewSize) {
-        index->second.maxViewSize = 0u;
-        for (const auto& entry : index->second.byOffset) {
-            index->second.maxViewSize = (std::max)(index->second.maxViewSize, entry.second.viewSize);
-        }
     }
 }
 
@@ -59,20 +169,18 @@ ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRe
     const UINT64 oldSectionOffset = replacing ? mappingIt->second.sectionOffset : 0u;
     const SIZE_T oldViewSize = replacing ? mappingIt->second.viewSize : 0u;
 
-    auto newSectionIndex = state.sectionViews.end();
-    std::multimap<UINT64, SectionViewRef>::iterator newViewIt{};
-    bool createdSectionIndex = false;
+    const SectionBlock* const newSection = record.section.get();
+    const UINT64 newSectionOffset = record.sectionOffset;
+    const SIZE_T newViewSize = record.viewSize;
     bool insertedView = false;
-    if (record.section && record.viewSize != 0u) {
-        auto inserted = state.sectionViews.try_emplace(record.section.get());
-        newSectionIndex = inserted.first;
-        createdSectionIndex = inserted.second;
+    if (newSection && newViewSize != 0u) {
+        auto [newSectionIndex, createdSectionIndex] = state.sectionViews.try_emplace(newSection);
         try {
-            newViewIt = newSectionIndex->second.byOffset.emplace(
-                record.sectionOffset, SectionViewRef{record.viewAddr, record.viewSize});
+            InsertSectionViewIntoIndexLocked(
+                newSectionIndex->second, newSectionOffset, key, newViewSize);
             insertedView = true;
         } catch (...) {
-            if (createdSectionIndex) {
+            if (createdSectionIndex && newSectionIndex->second.totalViews == 0u) {
                 state.sectionViews.erase(newSectionIndex);
             }
             throw;
@@ -87,19 +195,12 @@ ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRe
         }
     } catch (...) {
         if (insertedView) {
-            newSectionIndex->second.byOffset.erase(newViewIt);
-        }
-        if (createdSectionIndex && newSectionIndex->second.byOffset.empty()) {
-            state.sectionViews.erase(newSectionIndex);
+            EraseSectionViewLocked(state, newSection, newSectionOffset, key, newViewSize);
         }
         throw;
     }
 
     ActiveMappingRecord& mapping = mappingIt->second;
-    if (insertedView) {
-        newSectionIndex->second.maxViewSize =
-            (std::max)(newSectionIndex->second.maxViewSize, mapping.viewSize);
-    }
     if (oldSection) {
         EraseSectionViewLocked(state, oldSection, oldSectionOffset, key, oldViewSize);
     }
@@ -212,6 +313,9 @@ bool UnmapFullViewByIterLocked(
     }
     if (mapping.demandViewRegistered) {
         UnregisterDemandCommitViewLocked(mapping.viewAddr);
+    }
+    if (mapping.section) {
+        mapping.section->BumpPageMapEpoch(mapping.sectionOffset, mapping.viewSize);
     }
     BumpMappingGeneration();
 

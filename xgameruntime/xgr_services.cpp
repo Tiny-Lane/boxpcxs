@@ -212,7 +212,7 @@ std::uint64_t WINAPI StoreCreateContext(StubObject*, void* /*user*/, void** outC
         return static_cast<std::uint64_t>(E_POINTER);
     }
     *outContext = &g_fakeStoreContext;
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
+    if (!QuietEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 8) {
             Trace("Store::CreateContext -> FakeStoreContext=%p", *outContext);
@@ -235,7 +235,7 @@ std::uint64_t WINAPI StoreAcquireLicenseForPackageAsync(StubObject*, void* /*ctx
                                                         const char* packageIdentifier,
                                                         XAsyncBlockLayout* async)
 {
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
+    if (!QuietEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 16) {
             Trace("Store::AcquireLicenseForPackageAsync pkg=%s async=%p cb=%p",
@@ -254,7 +254,7 @@ std::uint64_t WINAPI StoreAcquireLicenseResult(StubObject*, XAsyncBlockLayout* /
         return static_cast<std::uint64_t>(E_POINTER);
     }
     *outLicense = &g_fakeStoreLicense;
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
+    if (!QuietEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 16) {
             Trace("Store::AcquireLicenseResult -> FakeStoreLicense=%p", *outLicense);
@@ -266,7 +266,7 @@ std::uint64_t WINAPI StoreAcquireLicenseResult(StubObject*, XAsyncBlockLayout* /
 std::uint64_t WINAPI StoreIsLicenseValid(StubObject*, void* license)
 {
     const std::uint64_t valid = license != nullptr ? 1u : 0u;
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
+    if (!QuietEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 16) {
             Trace("Store::IsLicenseValid license=%p -> %llu", license,
@@ -279,7 +279,7 @@ std::uint64_t WINAPI StoreIsLicenseValid(StubObject*, void* license)
 std::uint64_t WINAPI StoreQueryGameLicenseAsync(StubObject*, void* /*ctx*/,
                                                 XAsyncBlockLayout* async)
 {
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
+    if (!QuietEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 8) {
             Trace("Store::QueryGameLicenseAsync async=%p cb=%p", static_cast<void*>(async),
@@ -301,7 +301,7 @@ std::uint64_t WINAPI StoreQueryGameLicenseResult(StubObject*, XAsyncBlockLayout*
     outLicense->isTrialOwnedByThisUser = false;
     outLicense->isDiscLicense = false;
     outLicense->isTrial = false;
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
+    if (!QuietEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 8) {
             Trace("Store::QueryGameLicenseResult -> isActive=1");
@@ -313,7 +313,7 @@ std::uint64_t WINAPI StoreQueryGameLicenseResult(StubObject*, XAsyncBlockLayout*
 std::uint64_t WINAPI StoreQueryAddOnLicensesAsync(StubObject*, void* /*ctx*/,
                                                   XAsyncBlockLayout* async)
 {
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
+    if (!QuietEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 8) {
             Trace("Store::QueryAddOnLicensesAsync async=%p cb=%p", static_cast<void*>(async),
@@ -373,7 +373,7 @@ std::uint64_t WINAPI StoreRegisterLicenseCallback(StubObject*, void* /*handle*/,
     if (outToken) {
         *outToken = tok;
     }
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
+    if (!QuietEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 16) {
             Trace("Store::RegisterLicenseCallback -> token=%llu",
@@ -392,7 +392,7 @@ std::uint64_t WINAPI StoreAcquireLicenseForDurablesAsync(StubObject*, void* /*ct
                                                          const char* storeId,
                                                          XAsyncBlockLayout* async)
 {
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
+    if (!QuietEnabled()) {
         static volatile LONG s_hits = 0;
         if (InterlockedIncrement(&s_hits) <= 16) {
             Trace("Store::AcquireLicenseForDurablesAsync storeId=%s async=%p cb=%p",
