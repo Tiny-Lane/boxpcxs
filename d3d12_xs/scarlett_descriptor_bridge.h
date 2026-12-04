@@ -1864,6 +1864,18 @@ public:
 
     UINT MaterializeDirtyForVisibleHeap(ID3D12DescriptorHeap* visibleHeap) const noexcept;
 
+    // Bounded synchronous materialization of pending-raw and deferred UMA texture
+    // slots on visibleHeap (or all shader-visible CBV_SRV_UAV heaps if nullptr)
+    // before a bake draw. maxCreates == 0u defaults to a bounded per-call cap
+    // (16 creates, hard-capped at 64 creates and 2.0 ms wall time).
+    UINT FlushDeferredTexturesForBake(ID3D12DescriptorHeap* visibleHeap,
+                                      UINT maxCreates = 0u) const noexcept;
+
+    // Bounded targeted range variant for a bound GPU table [gpuHandle, gpuHandle + count)
+    // (clamped to <= 64 slots, <= 16 creates, <= 2.0 ms), materializing pending-raw,
+    // deferred, and evicted texture slots synchronously.
+    UINT FlushDeferredTextureRangeForBake(UINT64 gpuHandle, UINT count) const noexcept;
+
     bool ResolvePendingRawTokenForExternal(const CpuMirrorToken& tok,
                                            CpuMirrorToken& outRealToken,
                                            PendingRawMaterializeResult* outResult = nullptr) const noexcept
@@ -3322,21 +3334,32 @@ private:
     mutable PendingRawHistoryStore pendingRawHistory_{};
     mutable std::atomic<uint64_t> vaTopologyEpoch_{1ull};
     mutable std::atomic<uint64_t> vaInvalidationEpoch_{1ull};
-    // Exact 64 KiB VA-region coverage for active concrete/deferred PendingRaw
-    // decodes in the current invalidation epoch, stored as 64-region (4 MiB)
-    // chunk bitmasks with zero hash collisions.
-    static constexpr UINT kPendingRawVaRegionShift = 16u;
-    static constexpr UINT kPendingRawVaChunkShift = 6u;
-    mutable std::map<UINT64, uint64_t> pendingRawVaRegions_{};
+    // Exact point/byte-range VA coverage for active concrete/deferred PendingRaw
+    // decodes in the current invalidation epoch (sorted non-overlapping
+    // [start, end) intervals), avoiding false 64 KiB page-neighbor thrashing
+    // without overflowing on large bindless descriptor heaps.
+    static constexpr size_t kMaxPendingRawVaSpans = 1048576u;
+    mutable std::map<UINT64, UINT64> pendingRawVaSpans_{};
     mutable uint64_t pendingRawVaEpoch_ = 1ull;
     mutable bool pendingRawVaOverflowed_ = false;
     mutable std::atomic<bool> pendingRawVaHasEntries_{false};
     void ResetPendingRawVaRegionsLocked(uint64_t newEpoch) const noexcept;
     bool HasPendingRawInVaRangeLocked(UINT64 baseVa, UINT64 sizeBytes) const noexcept;
     void BumpPendingRawInvalidationEpoch() const noexcept;
+    void TrackPendingRawVaRange(UINT64 va, UINT64 spanBytes, uint64_t epoch) const noexcept;
     void TrackPendingRawVaAddress(UINT64 va, uint64_t epoch) const noexcept;
     void TrackConcretePendingRawVa(const PendingRawWriteRequest& request, uint64_t epoch) const noexcept;
     mutable std::mutex pendingRawVaMutex_;
+
+    // Shared 1x1 neutral gray (0x80,0x80,0x80,0xFF) placeholder textures (or
+    // magenta when PC_COMPAT_D3D12_NULL_MAGENTA=1) for in-flight deferred UMA
+    // textures so non-bake draws never sample solid black (0,0,0,0).
+    ID3D12Resource* ResolveNeutralDeferredTexResource(D3D12_SRV_DIMENSION dim) const noexcept;
+    mutable std::mutex neutralTexMutex_;
+    mutable std::atomic<bool> neutralTexInit_{false};
+    mutable ComPtr<ID3D12Resource> neutralTex1D_;
+    mutable ComPtr<ID3D12Resource> neutralTex2DArray6_;
+    mutable ComPtr<ID3D12Resource> neutralTex3D_;
     mutable std::atomic<uint64_t> deferredTexEvictEpoch_{1ull};
     mutable std::atomic<uint64_t> directMirrorCacheEpoch_{1ull};
     mutable std::atomic<uint64_t> cpuMirrorRecordEvictionEpoch_{1ull};

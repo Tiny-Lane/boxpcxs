@@ -20,6 +20,7 @@ namespace {
 bool MapBcPackModeToScarlettCodec(DSTORAGE_BCPACK_MODE mode, uint8_t& outRawCodec) noexcept {
     switch (mode) {
     case DSTORAGE_BCPACK_MODE_BC1:  outRawCodec = static_cast<uint8_t>(pc_compat::BcPackCodecId::Bc1);  return true;
+    case DSTORAGE_BCPACK_MODE_BC2:  outRawCodec = static_cast<uint8_t>(pc_compat::BcPackCodecId::Bc2);  return true;
     case DSTORAGE_BCPACK_MODE_BC3:  outRawCodec = static_cast<uint8_t>(pc_compat::BcPackCodecId::Bc3);  return true;
     case DSTORAGE_BCPACK_MODE_BC4:  outRawCodec = static_cast<uint8_t>(pc_compat::BcPackCodecId::Bc4);  return true;
     case DSTORAGE_BCPACK_MODE_BC5:  outRawCodec = static_cast<uint8_t>(pc_compat::BcPackCodecId::Bc5);  return true;
@@ -174,10 +175,21 @@ bool FillBcPackPlaceholderBlocks(DSTORAGE_BCPACK_MODE mode, bool white, uint8_t*
         0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
     };
 
+    // BC2: opaque explicit 4-bit alpha (0xFF..0xFF) + BC1 color
+    static constexpr uint8_t kBc2Black[16] = {
+        0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
+    };
+    static constexpr uint8_t kBc2White[16] = {
+        0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu,
+        0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u
+    };
+
     const uint8_t* block = nullptr;
     size_t blockBytes = 0u;
     switch (mode) {
     case DSTORAGE_BCPACK_MODE_BC1:  block = white ? kBc1White : kBc1Black; blockBytes = 8u;  break;
+    case DSTORAGE_BCPACK_MODE_BC2:  block = white ? kBc2White : kBc2Black; blockBytes = 16u; break;
     case DSTORAGE_BCPACK_MODE_BC3:  block = white ? kBc3White : kBc3Black; blockBytes = 16u; break;
     case DSTORAGE_BCPACK_MODE_BC4:  block = white ? kBc4White : kBc4Black; blockBytes = 8u;  break;
     case DSTORAGE_BCPACK_MODE_BC5:  block = kBc5FlatNormal;                blockBytes = 16u; break;
@@ -485,10 +497,6 @@ HRESULT DecompressBcPackStrictInto(
     if (rawMode > static_cast<UINT64>(DSTORAGE_BCPACK_MODE_BC7)) {
         outDiag = "BcpackMode enum value out of range";
         return E_DSTORAGE_INVALID_BCPACK_MODE;
-    }
-    if (mode == DSTORAGE_BCPACK_MODE_BC2) {
-        outDiag = "BCPack BC2 hardware mode is unsupported by software decoder";
-        return E_DSTORAGE_BCPACK_UNSUPPORTED_HW_CODEC;
     }
 
     uint8_t rawCodec = 0u;

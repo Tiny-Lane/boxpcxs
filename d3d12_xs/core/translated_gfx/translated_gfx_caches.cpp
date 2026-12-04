@@ -244,6 +244,7 @@ struct BoundedRootViewListCache {
             heapGen = curHeapGen;
             for (auto& e : entries) {
                 e.resource = nullptr;
+                e.handle.ptr = 0u;
             }
         }
     }
@@ -283,15 +284,15 @@ struct BoundedRootViewListCache {
         const size_t base = HashKey(heap, resource, offset, bytes, isUav, allowUnalignedBias);
         for (size_t probe = 0u; probe < 4u; ++probe) {
             const auto& e = entries[(base + probe) & (kSlots - 1u)];
-            if (e.resource == resource &&
+            if (e.handle.ptr != 0u &&
+                e.resource == resource &&
                 e.heap == heap &&
                 e.offset == offset &&
                 e.bytes == bytes &&
                 e.isUav == isUav &&
                 e.allowUnalignedBias == allowUnalignedBias &&
                 e.leaseIndex < curList.dynamicTableLeases.size() &&
-                curList.dynamicTableLeases[e.leaseIndex].Get() == e.leasePtr &&
-                e.handle.ptr != 0u) {
+                curList.dynamicTableLeases[e.leaseIndex].Get() == e.leasePtr) {
                 outHandle = e.handle;
                 outByteBias = e.byteBias;
                 return true;
@@ -318,7 +319,7 @@ struct BoundedRootViewListCache {
         size_t dst = base;
         for (size_t probe = 0u; probe < 4u; ++probe) {
             const size_t idx = (base + probe) & (kSlots - 1u);
-            if (entries[idx].resource == nullptr ||
+            if (entries[idx].handle.ptr == 0u ||
                 (entries[idx].resource == resource &&
                  entries[idx].heap == heap &&
                  entries[idx].offset == offset &&
@@ -640,14 +641,25 @@ try
     if (outCacheHit) {
         *outCacheHit = false;
     }
-    const auto base = resource ? resource->GetGPUVirtualAddress() : 0ull;
-    if (!list.descriptors || !heap || !base || address < base || !bytes) {
-        return false;
+    const bool bindNull = (resource == nullptr);
+    UINT64 offset = 0ull;
+    UINT64 effectiveBytes = bytes;
+    bool biased = false;
+    if (!bindNull) {
+        const auto base = resource->GetGPUVirtualAddress();
+        if (!list.descriptors || !heap || !base || address < base || !bytes) {
+            return false;
+        }
+        offset = address - base;
+        biased = allowUnalignedBias && (offset & 15ull) != 0ull;
+    } else {
+        if (!list.descriptors || !heap) {
+            return false;
+        }
+        effectiveBytes = 0ull;
     }
-    const UINT64 offset = address - base;
-    const bool biased = allowUnalignedBias && (offset & 15ull) != 0ull;
     if (LookupBoundedRootViewCached(
-            list, heap, resource, offset, bytes, unordered, biased, outHandle, outByteBias)) {
+            list, heap, resource, offset, effectiveBytes, unordered, biased, outHandle, outByteBias)) {
         if (outCacheHit) {
             *outCacheHit = true;
         }
@@ -657,7 +669,7 @@ try
     UINT bias = 0u;
     ComPtr<ScarlettDescriptorBridge::DynamicTableLease> lease;
     const HRESULT hr = list.descriptors->CreateTranslatedRawRootView(
-        heap, resource, offset, bytes, unordered, handle, lease, &bias, biased);
+        heap, resource, offset, effectiveBytes, unordered, handle, lease, &bias, biased);
     if (FAILED(hr) || !lease || !handle.ptr) {
         return false;
     }
@@ -665,7 +677,7 @@ try
     const auto index = list.dynamicTableLeases.size();
     const auto* identity = lease.Get();
     list.dynamicTableLeases.push_back(std::move(lease));
-    StoreBoundedRootViewCached(list, heap, resource, offset, bytes, unordered, biased,
+    StoreBoundedRootViewCached(list, heap, resource, offset, effectiveBytes, unordered, biased,
         handle, index, identity, bias);
     outHandle = handle;
     outByteBias = bias;

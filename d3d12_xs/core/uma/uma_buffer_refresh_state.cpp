@@ -2412,6 +2412,8 @@ bool EnsureStateInitializedLocked(
         state.titleBaseAddr = titleBaseAddr;
         state.backingBytes = backingBytes;
         state.bufferWidth = desc.Width;
+        pc_compat::GpuWrittenResourceTracker::Instance().RegisterNativeTitleSpan(
+            nativeBuffer, titleBaseAddr, effectiveSpan);
         state.heapType = heap.Type;
         state.isCpuWritableHeap = IsCpuWritableHeap(heap);
         state.isReadbackHeap = (heap.Type == D3D12_HEAP_TYPE_READBACK);

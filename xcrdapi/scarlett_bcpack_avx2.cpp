@@ -107,9 +107,11 @@ __forceinline uint32_t ComputeMinRemSafe(const uint32_t rem[16], uint32_t nonZer
 __forceinline bool EmitStepAvx2(Bc1EmitterState& em, uint32_t step, __m128i vSyms) noexcept {
     const uint64_t symLo64 = static_cast<uint64_t>(_mm_cvtsi128_si64(vSyms));
     const uint32_t symHi32 = static_cast<uint32_t>(_mm_extract_epi32(vSyms, 2));
-    const uint8_t u = static_cast<uint8_t>(symLo64);
-    const uint64_t ringVal = em.ring[(step - kUnzigU32[u]) & 0xFFu];
-    const uint64_t pr = (u == 0u) ? 0ULL : ringVal;
+    const uint8_t u0  = static_cast<uint8_t>(symLo64);
+    const uint8_t u1  = static_cast<uint8_t>(symLo64 >> 8u);
+    const uint8_t epd = static_cast<uint8_t>((static_cast<uint32_t>(u1) + kUnzigU32[u0]) & 0xFFu);
+    const uint64_t ringVal = em.ring[(step - epd) & 0xFFu];
+    const uint64_t pr = (epd == 0u) ? 0ULL : ringVal;
 
     const __m128i vShuf  = _mm_setr_epi8(4, 3, 2, 7, 6, 5, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
     const __m128i vD     = _mm_shuffle_epi8(vSyms, vShuf);
@@ -122,11 +124,15 @@ __forceinline bool EmitStepAvx2(Bc1EmitterState& em, uint32_t step, __m128i vSym
     em.ring[step & 0xFFu] = packed6;
 
     const uint32_t colors32 = static_cast<uint32_t>(_pext_u64(packed6, 0x00001F3F1F1F3F1FULL));
-    const uint32_t lo16 = static_cast<uint32_t>(kBc1QlutLo16[symHi32 & 0xFFu] | kBc1QlutHi16[(symHi32 >> 8u) & 0xFFu]);
-    const uint32_t hi16 = static_cast<uint32_t>(kBc1QlutLo16[(symHi32 >> 16u) & 0xFFu] | kBc1QlutHi16[symHi32 >> 24u]);
+    const uint32_t baseIdx  = (u1 == 0u) ? 0u : em.idxRing[(step - u1) & 0xFFu];
+    const uint32_t deltaIdx =
+        static_cast<uint32_t>(kBc1LinQlutLo16[symHi32 & 0xFFu] | kBc1LinQlutHi16[(symHi32 >> 8u) & 0xFFu]) |
+        (static_cast<uint32_t>(kBc1LinQlutLo16[(symHi32 >> 16u) & 0xFFu] | kBc1LinQlutHi16[symHi32 >> 24u]) << 16u);
+    const uint32_t curIdx  = SwarAddMod4(baseIdx, deltaIdx);
+    em.idxRing[step & 0xFFu] = curIdx;
+    const uint32_t wireIdx = SwarLinearToBc1Wire(curIdx);
     const uint64_t word = static_cast<uint64_t>(colors32) |
-                          (static_cast<uint64_t>(lo16) << 32u) |
-                          (static_cast<uint64_t>(hi16) << 48u);
+                          (static_cast<uint64_t>(wireIdx) << 32u);
     std::memcpy(em.outPtr + static_cast<size_t>(step) * 8u, &word, sizeof(word));
     return true;
 }
@@ -134,19 +140,25 @@ __forceinline bool EmitStepAvx2(Bc1EmitterState& em, uint32_t step, __m128i vSym
 __forceinline bool EmitStepAvx2(Bc4EmitterState& em, uint32_t step, __m128i vSyms) noexcept {
     const uint64_t sLo = static_cast<uint64_t>(_mm_cvtsi128_si64(vSyms));
     const uint32_t sHi = static_cast<uint32_t>(_mm_extract_epi32(vSyms, 2));
-    const uint8_t u = static_cast<uint8_t>(sLo);
-    const Bc4Preset ringVal = em.ring[(step - kUnzigU32[u]) & 0xFFu];
-    const Bc4Preset pr = (u == 0u) ? Bc4Preset{128u, 128u} : ringVal;
+    const uint8_t u0  = static_cast<uint8_t>(sLo);
+    const uint8_t u1  = static_cast<uint8_t>(sLo >> 8u);
+    const uint8_t epd = static_cast<uint8_t>((static_cast<uint32_t>(u1) + kUnzigU32[u0]) & 0xFFu);
+    const Bc4Preset ringVal = em.ring[(step - epd) & 0xFFu];
+    const Bc4Preset pr = (epd == 0u) ? Bc4Preset{128u, 128u} : ringVal;
     const uint8_t a0 = static_cast<uint8_t>(pr.a0 + kUnzigU32[(sLo >> 16u) & 0xFFu]);
     const uint8_t a1 = static_cast<uint8_t>(pr.a1 + kUnzigU32[(sLo >> 24u) & 0xFFu]);
     em.ring[step & 0xFFu] = Bc4Preset{a0, a1};
-    PackBc4Block(
+    const uint64_t baseIdx  = (u1 == 0u) ? 0ULL : em.idxRing[(step - u1) & 0xFFu];
+    const uint64_t deltaIdx = PackBc4LinPairs(
+        kBc4LinQlut[(sLo >> 32u) & 63u], kBc4LinQlut[(sLo >> 40u) & 63u],
+        kBc4LinQlut[(sLo >> 48u) & 63u], kBc4LinQlut[(sLo >> 56u) & 63u],
+        kBc4LinQlut[sHi          & 63u], kBc4LinQlut[(sHi >> 8u)  & 63u],
+        kBc4LinQlut[(sHi >> 16u) & 63u], kBc4LinQlut[(sHi >> 24u) & 63u]);
+    const uint64_t curIdx = SwarAddMod8(baseIdx, deltaIdx);
+    em.idxRing[step & 0xFFu] = curIdx;
+    StoreBc4Block(
         em.outPtr + static_cast<size_t>(step) * 8u,
-        a0, a1,
-        kBc4Qlut[(sLo >> 32u) & 63u], kBc4Qlut[(sLo >> 40u) & 63u],
-        kBc4Qlut[(sLo >> 48u) & 63u], kBc4Qlut[(sLo >> 56u) & 63u],
-        kBc4Qlut[sHi          & 63u], kBc4Qlut[(sHi >> 8u)  & 63u],
-        kBc4Qlut[(sHi >> 16u) & 63u], kBc4Qlut[(sHi >> 24u) & 63u]);
+        a0, a1, SwarLinearToBc4Wire(curIdx));
     return true;
 }
 
@@ -158,10 +170,12 @@ __forceinline bool EmitStepAvx2(Bc3EmitterState& em, uint32_t step, __m128i vSym
         std::memcpy(em.evenSym + 8u, &sHi, 4u);
         return true;
     }
-    const uint32_t b = step >> 1u;
-    const uint8_t u = Interleave4(em.evenSym[0], static_cast<uint8_t>(sLo));
-    const Bc3Preset ringVal = em.ring[(b - kUnzigU32[u]) & 0xFFu];
-    const Bc3Preset pr = (u == 0u) ? Bc3Preset{128u, 128u, 0u, 0u, 0u, 0u, 0u, 0u} : ringVal;
+    const uint32_t b  = step >> 1u;
+    const uint8_t u0  = Interleave4(em.evenSym[0], static_cast<uint8_t>(sLo));
+    const uint8_t u1  = Interleave4(em.evenSym[1], static_cast<uint8_t>(sLo >> 8u));
+    const uint8_t epd = static_cast<uint8_t>((static_cast<uint32_t>(u1) + kUnzigU32[u0]) & 0xFFu);
+    const Bc3Preset ringVal = em.ring[(b - epd) & 0xFFu];
+    const Bc3Preset pr = (epd == 0u) ? Bc3Preset{128u, 128u, 0u, 0u, 0u, 0u, 0u, 0u} : ringVal;
     const uint8_t a0 = static_cast<uint8_t>(pr.a0 + kUnzigU32[em.evenSym[2]]);
     const uint8_t a1 = static_cast<uint8_t>(pr.a1 + kUnzigU32[(sLo >> 16u) & 0xFFu]);
     const uint8_t r0 = static_cast<uint8_t>((pr.r0 + kUnzigU32[em.evenSym[7]]) & 31u);
@@ -172,22 +186,30 @@ __forceinline bool EmitStepAvx2(Bc3EmitterState& em, uint32_t step, __m128i vSym
     const uint8_t b1 = static_cast<uint8_t>((pr.b1 + kUnzigU32[(sHi >> 8u) & 0xFFu]) & 31u);
     em.ring[b & 0xFFu] = Bc3Preset{a0, a1, r0, g0, b0, r1, g1, b1};
 
+    const uint64_t baseAlphaIdx  = (u1 == 0u) ? 0ULL : em.idxAlphaRing[(b - u1) & 0xFFu];
+    const uint64_t deltaAlphaIdx = PackBc4LinPairs(
+        kBc3AlphaLinQlut[em.evenSym[3] & 63u], kBc3AlphaLinQlut[(sLo >> 24u) & 63u],
+        kBc3AlphaLinQlut[em.evenSym[4] & 63u], kBc3AlphaLinQlut[(sLo >> 32u) & 63u],
+        kBc3AlphaLinQlut[em.evenSym[5] & 63u], kBc3AlphaLinQlut[(sLo >> 40u) & 63u],
+        kBc3AlphaLinQlut[em.evenSym[6] & 63u], kBc3AlphaLinQlut[(sLo >> 48u) & 63u]);
+    const uint64_t curAlphaIdx = SwarAddMod8(baseAlphaIdx, deltaAlphaIdx);
+    em.idxAlphaRing[b & 0xFFu] = curAlphaIdx;
+
+    const uint32_t baseColorIdx  = (u1 == 0u) ? 0u : em.idxColorRing[(b - u1) & 0xFFu];
+    const uint32_t deltaColorIdx =
+        static_cast<uint32_t>(kBc3ColorLinQlutLo16[em.evenSym[10]] | kBc3ColorLinQlutHi16[(sHi >> 16u) & 0xFFu]) |
+        (static_cast<uint32_t>(kBc3ColorLinQlutLo16[em.evenSym[11]] | kBc3ColorLinQlutHi16[sHi >> 24u]) << 16u);
+    const uint32_t curColorIdx  = SwarAddMod4(baseColorIdx, deltaColorIdx);
+    em.idxColorRing[b & 0xFFu]  = curColorIdx;
+    const uint32_t wireColorIdx = SwarLinearToBc1Wire(curColorIdx);
+
     uint8_t* dst = em.outPtr + static_cast<size_t>(b) * 16u;
-    PackBc4Block(
-        dst,
-        a0, a1,
-        kBc3AlphaQlut[em.evenSym[3] & 63u], kBc3AlphaQlut[(sLo >> 24u) & 63u],
-        kBc3AlphaQlut[em.evenSym[4] & 63u], kBc3AlphaQlut[(sLo >> 32u) & 63u],
-        kBc3AlphaQlut[em.evenSym[5] & 63u], kBc3AlphaQlut[(sLo >> 40u) & 63u],
-        kBc3AlphaQlut[em.evenSym[6] & 63u], kBc3AlphaQlut[(sLo >> 48u) & 63u]);
+    StoreBc4Block(dst, a0, a1, SwarLinearToBc4Wire(curAlphaIdx));
     const uint32_t c0 = (static_cast<uint32_t>(r0) << 11u) | (static_cast<uint32_t>(g0) << 5u) | static_cast<uint32_t>(b0);
     const uint32_t c1 = (static_cast<uint32_t>(r1) << 11u) | (static_cast<uint32_t>(g1) << 5u) | static_cast<uint32_t>(b1);
-    const uint32_t lo16 = static_cast<uint32_t>(kBc3ColorQlutLo16[em.evenSym[10]] | kBc3ColorQlutHi16[(sHi >> 16u) & 0xFFu]);
-    const uint32_t hi16 = static_cast<uint32_t>(kBc3ColorQlutLo16[em.evenSym[11]] | kBc3ColorQlutHi16[sHi >> 24u]);
     const uint64_t colorWord = static_cast<uint64_t>(c0) |
                                (static_cast<uint64_t>(c1) << 16u) |
-                               (static_cast<uint64_t>(lo16) << 32u) |
-                               (static_cast<uint64_t>(hi16) << 48u);
+                               (static_cast<uint64_t>(wireColorIdx) << 32u);
     std::memcpy(dst + 8u, &colorWord, sizeof(colorWord));
     return true;
 }
@@ -200,31 +222,39 @@ __forceinline bool EmitStepAvx2(Bc5EmitterState& em, uint32_t step, __m128i vSym
         std::memcpy(em.evenSym + 8u, &sHi, 4u);
         return true;
     }
-    const uint32_t b = step >> 1u;
-    const uint8_t u = Interleave4(em.evenSym[0], static_cast<uint8_t>(sLo));
-    const Bc5Preset ringVal = em.ring[(b - kUnzigU32[u]) & 0xFFu];
-    const Bc5Preset pr = (u == 0u) ? Bc5Preset{128u, 128u, 128u, 128u} : ringVal;
+    const uint32_t b  = step >> 1u;
+    const uint8_t u0  = Interleave4(em.evenSym[0], static_cast<uint8_t>(sLo));
+    const uint8_t u1  = Interleave4(em.evenSym[1], static_cast<uint8_t>(sLo >> 8u));
+    const uint8_t epd = static_cast<uint8_t>((static_cast<uint32_t>(u1) + kUnzigU32[u0]) & 0xFFu);
+    const Bc5Preset ringVal = em.ring[(b - epd) & 0xFFu];
+    const Bc5Preset pr = (epd == 0u) ? Bc5Preset{128u, 128u, 128u, 128u} : ringVal;
     const uint8_t r0 = static_cast<uint8_t>(pr.r0 + kUnzigU32[em.evenSym[2]]);
     const uint8_t r1 = static_cast<uint8_t>(pr.r1 + kUnzigU32[(sLo >> 16u) & 0xFFu]);
     const uint8_t g0 = static_cast<uint8_t>(pr.g0 + kUnzigU32[em.evenSym[3]]);
     const uint8_t g1 = static_cast<uint8_t>(pr.g1 + kUnzigU32[(sLo >> 24u) & 0xFFu]);
     em.ring[b & 0xFFu] = Bc5Preset{r0, r1, g0, g1};
 
+    const uint64_t baseIdx0  = (u1 == 0u) ? 0ULL : em.idx0Ring[(b - u1) & 0xFFu];
+    const uint64_t deltaIdx0 = PackBc4LinPairs(
+        kBc5LinQlut[em.evenSym[4] & 63u], kBc5LinQlut[(sLo >> 32u) & 63u],
+        kBc5LinQlut[em.evenSym[5] & 63u], kBc5LinQlut[(sLo >> 40u) & 63u],
+        kBc5LinQlut[em.evenSym[6] & 63u], kBc5LinQlut[(sLo >> 48u) & 63u],
+        kBc5LinQlut[em.evenSym[7] & 63u], kBc5LinQlut[(sLo >> 56u) & 63u]);
+    const uint64_t curIdx0 = SwarAddMod8(baseIdx0, deltaIdx0);
+    em.idx0Ring[b & 0xFFu] = curIdx0;
+
+    const uint64_t baseIdx1  = (u1 == 0u) ? 0ULL : em.idx1Ring[(b - u1) & 0xFFu];
+    const uint64_t deltaIdx1 = PackBc4LinPairs(
+        kBc5LinQlut[em.evenSym[8]  & 63u], kBc5LinQlut[sHi          & 63u],
+        kBc5LinQlut[em.evenSym[9]  & 63u], kBc5LinQlut[(sHi >> 8u)  & 63u],
+        kBc5LinQlut[em.evenSym[10] & 63u], kBc5LinQlut[(sHi >> 16u) & 63u],
+        kBc5LinQlut[em.evenSym[11] & 63u], kBc5LinQlut[(sHi >> 24u) & 63u]);
+    const uint64_t curIdx1 = SwarAddMod8(baseIdx1, deltaIdx1);
+    em.idx1Ring[b & 0xFFu] = curIdx1;
+
     uint8_t* dst = em.outPtr + static_cast<size_t>(b) * 16u;
-    PackBc4Block(
-        dst,
-        r0, r1,
-        kBc5Qlut[em.evenSym[4] & 63u], kBc5Qlut[(sLo >> 32u) & 63u],
-        kBc5Qlut[em.evenSym[5] & 63u], kBc5Qlut[(sLo >> 40u) & 63u],
-        kBc5Qlut[em.evenSym[6] & 63u], kBc5Qlut[(sLo >> 48u) & 63u],
-        kBc5Qlut[em.evenSym[7] & 63u], kBc5Qlut[(sLo >> 56u) & 63u]);
-    PackBc4Block(
-        dst + 8u,
-        g0, g1,
-        kBc5Qlut[em.evenSym[8]  & 63u], kBc5Qlut[sHi          & 63u],
-        kBc5Qlut[em.evenSym[9]  & 63u], kBc5Qlut[(sHi >> 8u)  & 63u],
-        kBc5Qlut[em.evenSym[10] & 63u], kBc5Qlut[(sHi >> 16u) & 63u],
-        kBc5Qlut[em.evenSym[11] & 63u], kBc5Qlut[(sHi >> 24u) & 63u]);
+    StoreBc4Block(dst,      r0, r1, SwarLinearToBc4Wire(curIdx0));
+    StoreBc4Block(dst + 8u, g0, g1, SwarLinearToBc4Wire(curIdx1));
     return true;
 }
 

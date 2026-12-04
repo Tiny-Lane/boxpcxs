@@ -4,12 +4,38 @@ namespace pc_compat::d3d12_internal {
 
 namespace {
 
+bool SupportsAnisoPointMip(ID3D12Device* device) noexcept
+{
+    if (!device) {
+        return false;
+    }
+    struct TlsAnisoPointCache {
+        LUID luid;
+        bool valid;
+        bool supported;
+    };
+    static_assert(std::is_trivially_destructible_v<TlsAnisoPointCache>);
+    static thread_local TlsAnisoPointCache tls{};
+    const LUID luid = device->GetAdapterLuid();
+    if (tls.valid && tls.luid.LowPart == luid.LowPart && tls.luid.HighPart == luid.HighPart) {
+        return tls.supported;
+    }
+    D3D12_FEATURE_DATA_D3D12_OPTIONS19 opts19{};
+    const bool supported =
+        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &opts19, sizeof(opts19))) &&
+        (opts19.AnisoFilterWithPointMipSupported != FALSE);
+    tls.luid = luid;
+    tls.valid = true;
+    tls.supported = supported;
+    return supported;
+}
+
 // Clean-room decoder for the 0x54-byte expanded Scarlett sampler record.
 // Word layout:
 //   [1]=mag, [2]=min, [3]=mip (0=none,1=point,2=linear), [5]=reduction (0=std,1=min,2=max),
 //   [6..8]=AddressU/V/W (1..5, else CLAMP), [9]=MinLOD, [10]=MaxLOD, [11]=MipLODBias,
 //   [13]=MaxAnisotropy, [16]=ComparisonFunc, [17..20]=BorderColor[0..3].
-HRESULT DecodeScarlettSamplerArgument(void*, const void* input, D3D12_SAMPLER_DESC& out) noexcept
+HRESULT DecodeScarlettSamplerArgument(void* context, const void* input, D3D12_SAMPLER_DESC& out) noexcept
 {
     out = {};
     if (!input) {
@@ -61,7 +87,10 @@ HRESULT DecodeScarlettSamplerArgument(void*, const void* input, D3D12_SAMPLER_DE
 
     D3D12_SAMPLER_DESC native{};
     if (isAniso) {
-        native.Filter = static_cast<D3D12_FILTER>((reduction << 7u) | 0x55u);
+        const bool anisoPointMip = (mipWord == 1u) &&
+            SupportsAnisoPointMip(static_cast<ID3D12Device*>(context));
+        const UINT32 anisoBase = anisoPointMip ? 0x54u : 0x55u;
+        native.Filter = static_cast<D3D12_FILTER>((reduction << 7u) | anisoBase);
     } else {
         const D3D12_FILTER_TYPE minF =
             (minWord == 1u || minWord == 3u) ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT;
@@ -114,7 +143,8 @@ void STDMETHODCALLTYPE ScarlettDevice::WriteSamplerX(ScarlettDevice* self, const
     if (!self->descriptors) {
         return;
     }
-    const HRESULT hr = self->descriptors->WriteSamplerX(sampler, destination, &DecodeScarlettSamplerArgument);
+    const HRESULT hr = self->descriptors->WriteSamplerX(
+        sampler, destination, &DecodeScarlettSamplerArgument, self->desktop.Get());
     static std::atomic<uint64_t> s_samplerTrace{0};
     if (pc_compat::ShouldSampleHotTrace(s_samplerTrace, FAILED(hr))) {
         pc_compat::Trace("[pc_compat] Scarlett sampler destination=0x%llX -> 0x%08lX",

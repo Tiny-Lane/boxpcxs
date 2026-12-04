@@ -297,6 +297,428 @@ bool StageIntraSubresourceTextureCopy(
     return true;
 }
 
+DXGI_FORMAT ResolveConcreteTextureCopyFormat(DXGI_FORMAT fmt) noexcept
+{
+    if (!pc_compat::IsTypelessDxgiFormat(fmt)) {
+        return fmt;
+    }
+    switch (fmt) {
+    case DXGI_FORMAT_R32_TYPELESS:            return DXGI_FORMAT_R32_UINT;
+    case DXGI_FORMAT_R32G32_TYPELESS:         return DXGI_FORMAT_R32G32_UINT;
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:   return DXGI_FORMAT_R32G32B32A32_UINT;
+    case DXGI_FORMAT_R16_TYPELESS:            return DXGI_FORMAT_R16_UINT;
+    case DXGI_FORMAT_R16G16_TYPELESS:         return DXGI_FORMAT_R16G16_UINT;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:   return DXGI_FORMAT_R16G16B16A16_UINT;
+    case DXGI_FORMAT_R8_TYPELESS:             return DXGI_FORMAT_R8_UINT;
+    case DXGI_FORMAT_R8G8_TYPELESS:           return DXGI_FORMAT_R8G8_UINT;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:       return DXGI_FORMAT_R8G8B8A8_UINT;
+    default:                                  return pc_compat::DefaultTypedFormatForTypeless(fmt);
+    }
+}
+
+bool GetTextureCopyBlockMetrics(DXGI_FORMAT fmt, UINT& outBlockBytes, UINT& outBlockDim) noexcept
+{
+    outBlockBytes = 0u;
+    outBlockDim = 1u;
+    if (fmt == DXGI_FORMAT_UNKNOWN || pc_compat::IsDepthStencilDxgiFormat(fmt) ||
+        fmt == DXGI_FORMAT_R24G8_TYPELESS || fmt == DXGI_FORMAT_R32G8X24_TYPELESS ||
+        fmt == DXGI_FORMAT_R24_UNORM_X8_TYPELESS || fmt == DXGI_FORMAT_X24_TYPELESS_G8_UINT ||
+        fmt == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS || fmt == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT) {
+        return false;
+    }
+    switch (fmt) {
+    case DXGI_FORMAT_BC1_TYPELESS:
+    case DXGI_FORMAT_BC1_UNORM:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC4_TYPELESS:
+    case DXGI_FORMAT_BC4_UNORM:
+    case DXGI_FORMAT_BC4_SNORM:
+        outBlockBytes = 8u;
+        outBlockDim = 4u;
+        return true;
+    case DXGI_FORMAT_BC2_TYPELESS:
+    case DXGI_FORMAT_BC2_UNORM:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_TYPELESS:
+    case DXGI_FORMAT_BC3_UNORM:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC5_TYPELESS:
+    case DXGI_FORMAT_BC5_UNORM:
+    case DXGI_FORMAT_BC5_SNORM:
+    case DXGI_FORMAT_BC6H_TYPELESS:
+    case DXGI_FORMAT_BC6H_UF16:
+    case DXGI_FORMAT_BC6H_SF16:
+    case DXGI_FORMAT_BC7_TYPELESS:
+    case DXGI_FORMAT_BC7_UNORM:
+    case DXGI_FORMAT_BC7_UNORM_SRGB:
+        outBlockBytes = 16u;
+        outBlockDim = 4u;
+        return true;
+    default:
+        outBlockBytes = pc_compat::GetUncompressedDxgiFormatBytes(fmt);
+        outBlockDim = 1u;
+        return outBlockBytes != 0u;
+    }
+}
+
+void ComputeSubresourceMipExtent(
+    const D3D12_RESOURCE_DESC& desc, UINT subresource,
+    UINT& outW, UINT& outH, UINT& outD) noexcept
+{
+    const UINT mips = desc.MipLevels > 0u ? static_cast<UINT>(desc.MipLevels) : 1u;
+    const UINT mip = subresource % mips;
+    outW = static_cast<UINT>((std::max)(UINT64{1}, desc.Width >> mip));
+    outH = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+        ? 1u
+        : (std::max)(1u, desc.Height >> mip);
+    outD = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+        ? (std::max)(1u, static_cast<UINT>(desc.DepthOrArraySize) >> mip)
+        : 1u;
+}
+
+// Buffer-mediated CopyTextureRegion for incompatible desktop formats that share
+// identical block/element storage size (e.g. BC3 <-> BC7, BC1 <-> BC4, BC7 <-> R32G32B32A32_UINT,
+// R32_UINT <-> R9G9B9E5_SHAREDEXP). Copies src subresource region -> transient DEFAULT
+// staging buffer -> dst subresource at (dstX, dstY, dstZ).
+bool RecordBufferMediatedTextureRegionCopy(
+    ScarlettCommandList* self,
+    void* side,
+    ID3D12Resource* dstNative,
+    const D3D12_RESOURCE_DESC& dstDesc,
+    UINT dstSub,
+    UINT dstX,
+    UINT dstY,
+    UINT dstZ,
+    ID3D12Resource* srcNative,
+    const D3D12_RESOURCE_DESC& srcDesc,
+    UINT srcSub,
+    const D3D12_BOX* sourceBox,
+    HRESULT& outHr) noexcept
+{
+    outHr = DXGI_ERROR_UNSUPPORTED;
+    if (!self || !self->desktop || !dstNative || !srcNative ||
+        dstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+        srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+        dstDesc.SampleDesc.Count > 1u || srcDesc.SampleDesc.Count > 1u ||
+        dstSub >= copy_detail::MaxTextureSubresources(dstDesc) ||
+        srcSub >= copy_detail::MaxTextureSubresources(srcDesc)) {
+        return false;
+    }
+    const DXGI_FORMAT dstCopyFmt = ResolveConcreteTextureCopyFormat(dstDesc.Format);
+    const DXGI_FORMAT srcCopyFmt = ResolveConcreteTextureCopyFormat(srcDesc.Format);
+    UINT dstBlockBytes = 0u, dstBlockDim = 1u;
+    UINT srcBlockBytes = 0u, srcBlockDim = 1u;
+    if (!GetTextureCopyBlockMetrics(dstCopyFmt, dstBlockBytes, dstBlockDim) ||
+        !GetTextureCopyBlockMetrics(srcCopyFmt, srcBlockBytes, srcBlockDim) ||
+        dstBlockBytes != srcBlockBytes) {
+        return false;
+    }
+
+    UINT srcMipW = 1u, srcMipH = 1u, srcMipD = 1u;
+    UINT dstMipW = 1u, dstMipH = 1u, dstMipD = 1u;
+    ComputeSubresourceMipExtent(srcDesc, srcSub, srcMipW, srcMipH, srcMipD);
+    ComputeSubresourceMipExtent(dstDesc, dstSub, dstMipW, dstMipH, dstMipD);
+
+    const auto alignUpU32 = [](UINT v, UINT a) noexcept -> UINT {
+        return ((v + a - 1u) / a) * a;
+    };
+    D3D12_BOX effBox{};
+    if (sourceBox) {
+        effBox = *sourceBox;
+        if (effBox.left >= effBox.right || effBox.top >= effBox.bottom || effBox.front >= effBox.back) {
+            return false;
+        }
+        if ((effBox.left % srcBlockDim) != 0u || (effBox.top % srcBlockDim) != 0u) {
+            return false;
+        }
+    } else {
+        effBox = D3D12_BOX{
+            0u, 0u, 0u,
+            alignUpU32(srcMipW, srcBlockDim),
+            alignUpU32(srcMipH, srcBlockDim),
+            srcMipD};
+    }
+    if ((dstX % dstBlockDim) != 0u || (dstY % dstBlockDim) != 0u) {
+        return false;
+    }
+
+    const UINT srcCopyW = effBox.right - effBox.left;
+    const UINT srcCopyH = effBox.bottom - effBox.top;
+    const UINT copyD = effBox.back - effBox.front;
+    const UINT blocksX = (srcCopyW + srcBlockDim - 1u) / srcBlockDim;
+    const UINT blocksY = (srcCopyH + srcBlockDim - 1u) / srcBlockDim;
+    const UINT dstFootprintW = blocksX * dstBlockDim;
+    const UINT dstFootprintH = blocksY * dstBlockDim;
+    const UINT srcFootprintW = blocksX * srcBlockDim;
+    const UINT srcFootprintH = blocksY * srcBlockDim;
+    if (blocksX == 0u || blocksY == 0u || copyD == 0u ||
+        dstX + dstFootprintW > alignUpU32(dstMipW, dstBlockDim) ||
+        dstY + dstFootprintH > alignUpU32(dstMipH, dstBlockDim) ||
+        dstZ + copyD > dstMipD) {
+        return false;
+    }
+
+    const UINT64 rowBytes = UINT64{blocksX} * UINT64{dstBlockBytes};
+    const UINT64 rowPitch64 = (rowBytes + 255ull) & ~255ull;
+    if (rowPitch64 == 0ull || rowPitch64 > UINT_MAX) {
+        return false;
+    }
+    const UINT64 totalRows = UINT64{blocksY} * UINT64{copyD};
+    constexpr UINT64 kMaxCrossFmtStagingBytes = 64ull * 1024ull * 1024ull;
+    if (totalRows == 0ull || rowPitch64 > kMaxCrossFmtStagingBytes / totalRows) {
+        return false;
+    }
+    const UINT64 totalBytes = rowPitch64 * totalRows;
+
+    ID3D12Device* dev = self->cachedDesktopDevice.Get();
+    ComPtr<ID3D12Device> fetchedDev;
+    if (!dev && SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(fetchedDev.GetAddressOf())))) {
+        dev = fetchedDev.Get();
+    }
+    if (!dev) {
+        return false;
+    }
+
+    D3D12_HEAP_PROPERTIES defaultHeap{};
+    defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC bufDesc{};
+    bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bufDesc.Width = totalBytes;
+    bufDesc.Height = 1u;
+    bufDesc.DepthOrArraySize = 1u;
+    bufDesc.MipLevels = 1u;
+    bufDesc.Format = DXGI_FORMAT_UNKNOWN;
+    bufDesc.SampleDesc = {1u, 0u};
+    bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> tmpBuf;
+    const HRESULT createHr = dev->CreateCommittedResource(
+        &defaultHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(tmpBuf.GetAddressOf()));
+    if (FAILED(createHr) || !tmpBuf) {
+        outHr = createHr;
+        return false;
+    }
+
+    ID3D12Resource* const retainArr[3] = {dstNative, srcNative, tmpBuf.Get()};
+    if (FAILED(RetainCopyResources(self->transferResources, retainArr))) {
+        outHr = E_OUTOFMEMORY;
+        return false;
+    }
+
+    if (side) {
+        copy_detail::FlushPendingBarriers(self, side);
+    }
+    TrackedCopyBarrierContext barrierCtx{*self};
+    if (self->textureStates.IsTracked(dstNative) || copy_detail::HasClearRestoreTag(dstNative, side)) {
+        barrierCtx.AddTransition(dstNative, dstSub, D3D12_RESOURCE_STATE_COPY_DEST, side);
+    }
+    if (self->textureStates.IsTracked(srcNative) || copy_detail::HasClearRestoreTag(srcNative, side)) {
+        barrierCtx.AddTransition(srcNative, srcSub, D3D12_RESOURCE_STATE_COPY_SOURCE, side);
+    }
+    if (barrierCtx.HasWork()) {
+        const HRESULT syncHr = TrackedCopyBarrierContext::PreSync(self->desktop.Get(), nullptr, false, &barrierCtx);
+        if (FAILED(syncHr)) {
+            outHr = syncHr;
+            return false;
+        }
+    }
+
+    D3D12_TEXTURE_COPY_LOCATION srcTexLoc{};
+    srcTexLoc.pResource = srcNative;
+    srcTexLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    srcTexLoc.SubresourceIndex = srcSub;
+
+    D3D12_TEXTURE_COPY_LOCATION tmpDstLoc{};
+    tmpDstLoc.pResource = tmpBuf.Get();
+    tmpDstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    tmpDstLoc.PlacedFootprint.Offset = 0ull;
+    tmpDstLoc.PlacedFootprint.Footprint.Format = srcCopyFmt;
+    tmpDstLoc.PlacedFootprint.Footprint.Width = srcFootprintW;
+    tmpDstLoc.PlacedFootprint.Footprint.Height = srcFootprintH;
+    tmpDstLoc.PlacedFootprint.Footprint.Depth = copyD;
+    tmpDstLoc.PlacedFootprint.Footprint.RowPitch = static_cast<UINT>(rowPitch64);
+
+    D3D12_RESOURCE_BARRIER toDst{};
+    toDst.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    toDst.Transition = {tmpBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+    self->desktop->ResourceBarrier(1u, &toDst);
+    self->desktop->CopyTextureRegion(&tmpDstLoc, 0u, 0u, 0u, &srcTexLoc, sourceBox ? &effBox : nullptr);
+
+    D3D12_RESOURCE_BARRIER toSrc{};
+    toSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    toSrc.Transition = {tmpBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    self->desktop->ResourceBarrier(1u, &toSrc);
+
+    D3D12_TEXTURE_COPY_LOCATION tmpSrcLoc = tmpDstLoc;
+    tmpSrcLoc.PlacedFootprint.Footprint.Format = dstCopyFmt;
+    tmpSrcLoc.PlacedFootprint.Footprint.Width = dstFootprintW;
+    tmpSrcLoc.PlacedFootprint.Footprint.Height = dstFootprintH;
+
+    D3D12_TEXTURE_COPY_LOCATION dstTexLoc{};
+    dstTexLoc.pResource = dstNative;
+    dstTexLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dstTexLoc.SubresourceIndex = dstSub;
+
+    self->desktop->CopyTextureRegion(&dstTexLoc, dstX, dstY, dstZ, &tmpSrcLoc, nullptr);
+
+    D3D12_RESOURCE_BARRIER toCommon{};
+    toCommon.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    toCommon.Transition = {tmpBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                           D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON};
+    self->desktop->ResourceBarrier(1u, &toCommon);
+    barrierCtx.Restore(self->desktop.Get());
+
+    outHr = S_OK;
+    return true;
+}
+
+// Mirrors a completed GPU texture write on dstNative into any sibling placed textures
+// registered at the exact same Xbox VA (including cross-BC and fewer-mip placed views)
+// so placed views stay coherent without reading stale/zeroed CPU RAM.
+void PropagateCopyToPlacedTwins(
+    ScarlettCommandList* self,
+    void* side,
+    ID3D12Resource* dstNative,
+    const D3D12_RESOURCE_DESC& dstDesc,
+    UINT dstSub,
+    UINT dstX,
+    UINT dstY,
+    UINT dstZ,
+    const D3D12_BOX* dstWrittenBox,
+    bool wholeResource) noexcept
+{
+    if (!self || !self->desktop || !self->resourceRegistry || !dstNative ||
+        dstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+        dstDesc.SampleDesc.Count > 1u) {
+        return;
+    }
+    pc_compat::ScarlettResourceAddressRegistry::SpanMetadata dstMeta{};
+    if (!self->resourceRegistry->TryPeekByNativeMetadata(dstNative, dstMeta) ||
+        dstMeta.baseAddress == 0ull) {
+        return;
+    }
+    std::vector<pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry> siblings;
+    self->resourceRegistry->ResolveExactBasePlacedTwins(
+        dstMeta.baseAddress, dstDesc.Dimension, dstNative, siblings);
+    const UINT64 aliasVa = pc_compat::TranslateScarlettUmaAlias(dstMeta.baseAddress);
+    if (aliasVa != 0ull && aliasVa != dstMeta.baseAddress) {
+        std::vector<pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry> aliasSibs;
+        self->resourceRegistry->ResolveExactBasePlacedTwins(
+            aliasVa, dstDesc.Dimension, dstNative, aliasSibs);
+        for (auto& s : aliasSibs) {
+            bool dup = false;
+            for (const auto& existing : siblings) {
+                if (existing.native.Get() == s.native.Get()) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                try {
+                    siblings.push_back(std::move(s));
+                } catch (...) {
+                    break;
+                }
+            }
+        }
+    }
+    if (siblings.empty()) {
+        return;
+    }
+
+    const UINT dstMips = dstDesc.MipLevels > 0u ? static_cast<UINT>(dstDesc.MipLevels) : 1u;
+    const UINT dstSlices = (dstDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+        ? 1u
+        : (dstDesc.DepthOrArraySize > 0u ? static_cast<UINT>(dstDesc.DepthOrArraySize) : 1u);
+
+    auto mirrorSubresource = [&](ID3D12Resource* sibNative, const D3D12_RESOURCE_DESC& sibDesc,
+                                 UINT sibSub, UINT srcSub, UINT x, UINT y, UINT z,
+                                 const D3D12_BOX* box) noexcept -> bool {
+        if (pc_compat::native_transfer::detail::AreTextureRegionCopyFormatsCompatible(
+                sibDesc.Format, dstDesc.Format)) {
+            TrackedCopyBarrierContext barrierCtx{*self};
+            if (self->textureStates.IsTracked(sibNative) || copy_detail::HasClearRestoreTag(sibNative, side)) {
+                barrierCtx.AddTransition(sibNative, sibSub, D3D12_RESOURCE_STATE_COPY_DEST, side);
+            }
+            if (self->textureStates.IsTracked(dstNative) || copy_detail::HasClearRestoreTag(dstNative, side)) {
+                barrierCtx.AddTransition(dstNative, srcSub, D3D12_RESOURCE_STATE_COPY_SOURCE, side);
+            }
+            D3D12_TEXTURE_COPY_LOCATION sibLoc{};
+            sibLoc.pResource = sibNative;
+            sibLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            sibLoc.SubresourceIndex = sibSub;
+            D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+            srcLoc.pResource = dstNative;
+            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            srcLoc.SubresourceIndex = srcSub;
+            const HRESULT copyHr = pc_compat::native_transfer::Recorder(
+                                       *self->desktop.Get(), self->transferResources,
+                                       barrierCtx.HasWork() ? &TrackedCopyBarrierContext::PreSync : nullptr,
+                                       barrierCtx.HasWork() ? &barrierCtx : nullptr,
+                                       self->cachedDesktopDevice.Get())
+                                       .CopyTextureRegion(sibLoc, x, y, z, srcLoc, box);
+            barrierCtx.Restore(self->desktop.Get());
+            return SUCCEEDED(copyHr);
+        }
+        HRESULT medHr = E_FAIL;
+        return RecordBufferMediatedTextureRegionCopy(
+            self, side, sibNative, sibDesc, sibSub, x, y, z,
+            dstNative, dstDesc, srcSub, box, medHr);
+    };
+
+    for (const auto& sib : siblings) {
+        ID3D12Resource* const sibNative = sib.native.Get();
+        if (!sibNative || sibNative == dstNative) {
+            continue;
+        }
+        const D3D12_RESOURCE_DESC sibDesc = sibNative->GetDesc();
+        if (sibDesc.Dimension != dstDesc.Dimension ||
+            sibDesc.Width != dstDesc.Width ||
+            sibDesc.Height != dstDesc.Height ||
+            sibDesc.DepthOrArraySize != dstDesc.DepthOrArraySize ||
+            sibDesc.SampleDesc.Count > 1u) {
+            continue;
+        }
+        D3D12_HEAP_PROPERTIES sibHeap{};
+        if (FAILED(sibNative->GetHeapProperties(&sibHeap, nullptr)) ||
+            sibHeap.Type == D3D12_HEAP_TYPE_UPLOAD ||
+            sibHeap.Type == D3D12_HEAP_TYPE_READBACK) {
+            continue;
+        }
+        const UINT sibMips = sibDesc.MipLevels > 0u ? static_cast<UINT>(sibDesc.MipLevels) : 1u;
+        const UINT sibSlices = (sibDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+            ? 1u
+            : (sibDesc.DepthOrArraySize > 0u ? static_cast<UINT>(sibDesc.DepthOrArraySize) : 1u);
+        bool anyCopied = false;
+        if (wholeResource) {
+            const UINT commonMips = (std::min)(dstMips, sibMips);
+            const UINT commonSlices = (std::min)(dstSlices, sibSlices);
+            for (UINT slice = 0u; slice < commonSlices; ++slice) {
+                for (UINT mip = 0u; mip < commonMips; ++mip) {
+                    const UINT srcSub = slice * dstMips + mip;
+                    const UINT sibSub = slice * sibMips + mip;
+                    if (mirrorSubresource(sibNative, sibDesc, sibSub, srcSub, 0u, 0u, 0u, nullptr)) {
+                        anyCopied = true;
+                    }
+                }
+            }
+        } else {
+            const UINT mip = dstSub % dstMips;
+            const UINT slice = dstSub / dstMips;
+            if (mip < sibMips && slice < sibSlices) {
+                const UINT sibSub = slice * sibMips + mip;
+                anyCopied = mirrorSubresource(
+                    sibNative, sibDesc, sibSub, dstSub, dstX, dstY, dstZ, dstWrittenBox);
+            }
+        }
+        if (anyCopied) {
+            pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(sibNative, 0ull, UINT64_MAX);
+        }
+    }
+}
+
 void CopyTextureRegionCommon(
     ScarlettCommandList* self,
     const D3D12_TEXTURE_COPY_LOCATION* dest,
@@ -421,7 +843,58 @@ void CopyTextureRegionCommon(
                         const DXGI_FORMAT srcFmt = (srcNativeLoc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
                             ? srcNativeLoc.PlacedFootprint.Footprint.Format
                             : srcNative->GetDesc().Format;
+                        const auto computeDstWrittenBox = [&](D3D12_BOX& outBox) noexcept -> const D3D12_BOX* {
+                            if (hasBox) {
+                                UINT srcB = 0u, srcDim = 1u, dstB = 0u, dstDim = 1u;
+                                const UINT srcW = boxSnap.right - boxSnap.left;
+                                const UINT srcH = boxSnap.bottom - boxSnap.top;
+                                const UINT copyD = boxSnap.back - boxSnap.front;
+                                UINT dstW = srcW;
+                                UINT dstH = srcH;
+                                if (GetTextureCopyBlockMetrics(ResolveConcreteTextureCopyFormat(srcFmt), srcB, srcDim) &&
+                                    GetTextureCopyBlockMetrics(ResolveConcreteTextureCopyFormat(dstFmt), dstB, dstDim) &&
+                                    srcDim != dstDim && srcB == dstB) {
+                                    dstW = ((srcW + srcDim - 1u) / srcDim) * dstDim;
+                                    dstH = ((srcH + srcDim - 1u) / srcDim) * dstDim;
+                                }
+                                outBox = D3D12_BOX{dstX, dstY, dstZ, dstX + dstW, dstY + dstH, dstZ + copyD};
+                                return &outBox;
+                            }
+                            if (srcNativeLoc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+                                const auto& fp = srcNativeLoc.PlacedFootprint.Footprint;
+                                if (fp.Width > 0u && fp.Height > 0u && fp.Depth > 0u) {
+                                    outBox = D3D12_BOX{dstX, dstY, dstZ,
+                                                       dstX + fp.Width, dstY + fp.Height, dstZ + fp.Depth};
+                                    return &outBox;
+                                }
+                            }
+                            if (dstX == 0u && dstY == 0u && dstZ == 0u) {
+                                return nullptr;
+                            }
+                            UINT mipW = 1u, mipH = 1u, mipD = 1u;
+                            ComputeSubresourceMipExtent(dstDesc, dstNativeLoc.SubresourceIndex, mipW, mipH, mipD);
+                            if (dstX < mipW && dstY < mipH && dstZ < mipD) {
+                                outBox = D3D12_BOX{dstX, dstY, dstZ, mipW, mipH, mipD};
+                                return &outBox;
+                            }
+                            return nullptr;
+                        };
                         if (!pc_compat::native_transfer::detail::AreTextureRegionCopyFormatsCompatible(dstFmt, srcFmt)) {
+                            const D3D12_RESOURCE_DESC srcDesc = srcNative->GetDesc();
+                            if (dstNativeLoc.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
+                                srcNativeLoc.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
+                                RecordBufferMediatedTextureRegionCopy(
+                                    self, side, dstNative, dstDesc, dstNativeLoc.SubresourceIndex,
+                                    dstX, dstY, dstZ, srcNative, srcDesc, srcNativeLoc.SubresourceIndex,
+                                    hasBox ? &boxSnap : nullptr, hr)) {
+                                pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNative, 0ull, UINT64_MAX);
+                                copy_detail::NoteTexSubSrc();
+                                D3D12_BOX twinBox{};
+                                PropagateCopyToPlacedTwins(
+                                    self, side, dstNative, dstDesc, dstNativeLoc.SubresourceIndex,
+                                    dstX, dstY, dstZ, computeDstWrittenBox(twinBox), /*wholeResource=*/false);
+                                return;
+                            }
                             static std::atomic<UINT64> s_fmtMismatch{0};
                             UINT64 sample = 0;
                             if (ShouldSampleTrace(s_fmtMismatch, sample)) {
@@ -470,6 +943,12 @@ void CopyTextureRegionCommon(
                                 }
                             } else {
                                 pc_compat::GpuWrittenResourceTracker::Instance().AdvanceWriteEpoch(dstNative);
+                            }
+                            if (dstNativeLoc.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
+                                D3D12_BOX twinBox{};
+                                PropagateCopyToPlacedTwins(
+                                    self, side, dstNative, dstDesc, dstNativeLoc.SubresourceIndex,
+                                    dstX, dstY, dstZ, computeDstWrittenBox(twinBox), /*wholeResource=*/false);
                             }
                         }
                     }
@@ -585,10 +1064,37 @@ void CopyResourceCommon(
             }
             if (srcNative) {
                 const D3D12_RESOURCE_DESC srcDesc = srcNative->GetDesc();
+                D3D12_HEAP_PROPERTIES srcHeap{};
+                const bool heapsOk =
+                    dstHeapOk &&
+                    SUCCEEDED(srcNative->GetHeapProperties(&srcHeap, nullptr)) &&
+                    srcHeap.Type != D3D12_HEAP_TYPE_READBACK;
                 if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
                     srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
                     !pc_compat::native_transfer::detail::AreTextureResourceCopyFormatsCompatible(
                         dstDesc.Format, srcDesc.Format)) {
+                    if (heapsOk &&
+                        dstDesc.Dimension == srcDesc.Dimension &&
+                        dstDesc.DepthOrArraySize == srcDesc.DepthOrArraySize &&
+                        dstDesc.MipLevels == srcDesc.MipLevels &&
+                        dstDesc.SampleDesc.Count == 1u && srcDesc.SampleDesc.Count == 1u) {
+                        const UINT subCount = copy_detail::MaxTextureSubresources(dstDesc);
+                        bool allOk = (subCount > 0u);
+                        for (UINT sub = 0u; sub < subCount && allOk; ++sub) {
+                            HRESULT subHr = E_FAIL;
+                            allOk = RecordBufferMediatedTextureRegionCopy(
+                                self, side, dstNative, dstDesc, sub, 0u, 0u, 0u,
+                                srcNative, srcDesc, sub, nullptr, subHr);
+                            hr = subHr;
+                        }
+                        if (allOk) {
+                            self->NotifyIndirectClampBarrierOrWrite(dstNative);
+                            pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNative, 0ull, UINT64_MAX);
+                            PropagateCopyToPlacedTwins(
+                                self, side, dstNative, dstDesc, 0u, 0u, 0u, 0u, nullptr, /*wholeResource=*/true);
+                            return;
+                        }
+                    }
                     static std::atomic<UINT64> s_fmtMismatch{0};
                     UINT64 sample = 0;
                     if (ShouldSampleTrace(s_fmtMismatch, sample)) {
@@ -598,11 +1104,6 @@ void CopyResourceCommon(
                     }
                     return;
                 }
-                D3D12_HEAP_PROPERTIES srcHeap{};
-                const bool heapsOk =
-                    dstHeapOk &&
-                    SUCCEEDED(srcNative->GetHeapProperties(&srcHeap, nullptr)) &&
-                    srcHeap.Type != D3D12_HEAP_TYPE_READBACK;
                 const bool dimsMatch =
                     dstDesc.Dimension == srcDesc.Dimension &&
                     dstDesc.Width == srcDesc.Width &&
@@ -644,6 +1145,9 @@ void CopyResourceCommon(
                         pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNative, 0ull, UINT64_MAX);
                         if (dstBufferReadbackBytes > 0ull) {
                             copy_detail::TryQueueBufferReadback(self, side, dest, dstNative, 0ull, dstBufferReadbackBytes);
+                        } else if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+                            PropagateCopyToPlacedTwins(
+                                self, side, dstNative, dstDesc, 0u, 0u, 0u, 0u, nullptr, /*wholeResource=*/true);
                         }
                     }
                 }

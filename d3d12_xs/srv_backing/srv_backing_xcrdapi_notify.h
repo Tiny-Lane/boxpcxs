@@ -569,7 +569,8 @@ inline void ProbeMipOnDemandActiveBase(
     UINT& outAllocatedBaseMip,
     UINT64& outResolvedBaseVa,
     bool& outAnyMipMapped,
-    UINT64* outHeldBytes = nullptr) noexcept
+    UINT64* outHeldBytes = nullptr,
+    UINT64 maxOwnedSpanBytes = 0ull) noexcept
 {
     outAllocatedBaseMip = 0u;
     outResolvedBaseVa = titleAddr;
@@ -612,6 +613,12 @@ inline void ProbeMipOnDemandActiveBase(
             const size_t off = sliceOff + m.offsetBytes;
             const size_t len = (std::min)(layout.SubresourceBytes(m), layout.totalSizeBytes - off);
             if (len == 0u || static_cast<UINT64>(off) > UINT64_MAX - baseVa) {
+                return false;
+            }
+            // Clamp against the next placed texture's base VA so unstreamed top mips
+            // that overlap a neighboring texture's committed pages are never treated as resident.
+            if (maxOwnedSpanBytes > 0ull &&
+                static_cast<UINT64>(off) + static_cast<UINT64>(len) > maxOwnedSpanBytes) {
                 return false;
             }
             const auto probe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(

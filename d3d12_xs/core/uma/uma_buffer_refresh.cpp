@@ -856,91 +856,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                             (hasGpuWrittenRanges && cs.gpuWrittenPages == 0u)) {
                             continue;
                         }
-                        if (cs.wwCleanSpan != 0u) {
-                            if (inStreamingPool || preferRoGuardOverWw || state->wwUnsupported ||
-                                hasGpuWrittenRanges || cs.contigCpuBase == 0ull) {
-                                continue;
-                            }
-                            auto& journal = ctx.writeWatchJournal ? *ctx.writeWatchJournal : GetWriteWatchJournal();
-                            if (cs.wwJournal != &journal) {
-                                continue;
-                            }
-                            const UINT64 curXmemGen = getXmemMapGen();
-                            const UINT64 curCsDsSeq = cs.dsSeq.load(std::memory_order_acquire);
-                            const bool dsChanged = (curCsDsSeq != curDsNonStreamSeq);
-                            const bool exactSpan = (firstPage == cs.firstPage && lastPage == cs.lastPage);
-                            if (dsChanged) {
-                                UINT64 qFirst = cs.canonFirst;
-                                UINT64 qLast = cs.canonLast;
-                                if (!exactSpan) {
-                                    ensureSpanCanon();
-                                    qFirst = spanCanonFirst;
-                                    qLast = spanCanonLast;
-                                }
-                                if (dsTracker.HasNonStreamingRangeOverlapSince(
-                                        curCsDsSeq, curDsNonStreamSeq,
-                                        cs.dsGlobalSeq.load(std::memory_order_acquire),
-                                        qFirst, qLast)) {
-                                    continue;
-                                }
-                            }
-                            const UINT64 relBytes = static_cast<UINT64>(firstPage - cs.firstPage) << pageShift;
-                            if (relBytes > UINTPTR_MAX - cs.contigCpuBase ||
-                                spanBytes > UINTPTR_MAX - (cs.contigCpuBase + relBytes)) {
-                                continue;
-                            }
-                            const UINT64 fastCpuBase = cs.contigCpuBase + relBytes;
-                            if (curXmemGen == 0ull ||
-                                cs.xmemMapGen.load(std::memory_order_acquire) != curXmemGen) {
-                                UINT64 verifiedCpuBase = 0ull;
-                                if (!ResolveContiguousCpuRange(
-                                        titleBaseAddr + spanStart, spanBytes, verifiedCpuBase) ||
-                                    verifiedCpuBase != fastCpuBase) {
-                                    continue;
-                                }
-                                if (exactSpan && curXmemGen != 0ull) {
-                                    AtomicAdvanceMax(cs.xmemMapGen, curXmemGen);
-                                }
-                            }
-                            const UINT64 querySinceEpoch = cs.wwMinEpoch.load(std::memory_order_acquire);
-                            tls.wwRanges.clear();
-                            UINT64 fastObsEpoch = 0ull;
-                            const UINT64 tWw0 = profEnabled ? UmaQpcNow() : 0ull;
-                            ++rprof.wwCalls;
-                            if (journal.QueryDirtySubPages(
-                                    reinterpret_cast<const void*>(static_cast<UINT_PTR>(fastCpuBase)),
-                                    static_cast<size_t>(spanBytes),
-                                    querySinceEpoch, tls.wwRanges, fastObsEpoch) &&
-                                tls.wwRanges.empty()) {
-                                if (profEnabled) {
-                                    rprof.AddSub(rprof.wwTicks, UmaQpcNow() - tWw0);
-                                }
-                                if (exactSpan) {
-                                    AtomicAdvanceMax(cs.wwMinEpoch, fastObsEpoch);
-                                    if (dsChanged) {
-                                        AtomicAdvanceMax(cs.dsSeq, curDsNonStreamSeq);
-                                        AtomicAdvanceMax(cs.dsGlobalSeq, curDsGlobalSeq);
-                                    }
-                                }
-                                const uint32_t fastWwMask = pc_compat::ScarlettWriteWatchJournal::ComputeStripeMask(
-                                    static_cast<uintptr_t>(fastCpuBase), static_cast<size_t>(spanBytes));
-                                if (outWwStripeMask && fastWwMask != 0u) {
-                                    *outWwStripeMask |= fastWwMask;
-                                }
-                                if (outInStreamingPool) {
-                                    *outInStreamingPool = false;
-                                }
-                                g_stats.writeWatchSkips.fetch_add(
-                                    static_cast<UINT64>(pageCount), std::memory_order_relaxed);
-                                setOutState();
-                                g_stats.sharedLockHits.fetch_add(1ull, std::memory_order_relaxed);
-                                result.status = UmaBufferRefreshStatus::UpToDate;
-                                return result;
-                            } else if (profEnabled) {
-                                rprof.AddSub(rprof.wwTicks, UmaQpcNow() - tWw0);
-                            }
-                            continue;
-                        }
                         if (cs.eventProtected == 0u &&
                             (cs.unprotectedCount == 0u ||
                              cs.unprotectedCount > BufferState::CleanSpanEntry::kMaxUnprotectedPages)) {
@@ -1552,9 +1467,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 cs.valid = 0u;
                 continue;
             }
-            if (cs.wwCleanSpan != 0u) {
-                continue;
-            }
             if (cs.eventProtected == 0u &&
                 (cs.unprotectedCount == 0u ||
                  cs.unprotectedCount > BufferState::CleanSpanEntry::kMaxUnprotectedPages)) {
@@ -1798,66 +1710,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             state->cachedContigValid = true;
         }
         return true;
-    };
-
-    const auto installWwCleanSpanEntry = [&](const pc_compat::ScarlettWriteWatchJournal& wwJ,
-                                             UINT64 spanCpuBase,
-                                             UINT64 minWwEp,
-                                             uint32_t wwMask) noexcept {
-        if (inStreamingPool || ctx.forceRescan || hasGpuWrittenRanges ||
-            spanCpuBase == 0ull || minWwEp == 0ull) {
-            return;
-        }
-        const UINT64 curXmemGen = getXmemMapGen();
-        ensureSpanCanon();
-        size_t slotIdx = BufferState::kCleanSpanSlots;
-        for (size_t i = 0u; i < BufferState::kCleanSpanSlots; ++i) {
-            const auto& existing = state->cleanSpans[i];
-            if (existing.valid == 0u ||
-                (existing.firstPage == firstPage && existing.lastPage == lastPage)) {
-                slotIdx = i;
-                break;
-            }
-        }
-        if (slotIdx == BufferState::kCleanSpanSlots) {
-            slotIdx = static_cast<size_t>(
-                state->nextCleanSpanVictim++ & (BufferState::kCleanSpanSlots - 1u));
-        }
-        auto& dst = state->cleanSpans[slotIdx];
-        dst.valid = 0u;
-        dst.firstPage = firstPage;
-        dst.lastPage = lastPage;
-        dst.canonFirst = spanCanonFirst;
-        dst.canonLast = spanCanonLast;
-        dst.altFirst = spanAltFirst;
-        dst.altLast = spanAltLast;
-        dst.dsSeq.store(curDsNonStreamSeq, std::memory_order_release);
-        dst.dsGlobalSeq.store(curDsGlobalSeq, std::memory_order_release);
-        dst.remapEpoch.store(curPoolRemapEpoch, std::memory_order_release);
-        dst.xmemMapGen.store(curXmemGen, std::memory_order_release);
-        dst.roFaultLogSeq.store(0ull, std::memory_order_release);
-        dst.roDisarmSeq.store(0ull, std::memory_order_release);
-        dst.wwMinEpoch.store(minWwEp, std::memory_order_release);
-        dst.wwJournal = &wwJ;
-        dst.contigCpuBase = spanCpuBase;
-        dst.roBlockHash = 0ull;
-        dst.wwStripeEpochSum = 0ull;
-        dst.gpuOwnershipEpoch = curGpuOwnershipEpoch;
-        dst.wwStripeMask = wwMask;
-        dst.expectedArmedBlocks = 0u;
-        dst.gpuOnlyPages = 0u;
-        dst.roCleanPages = 0u;
-        dst.gpuWrittenPages = 0u;
-        dst.unmappedPages = 0u;
-        dst.inStreamingPool = 0u;
-        dst.anyRoGuard = 0u;
-        dst.anyXmemRoGuard = 0u;
-        dst.anyGpuOnly = 0u;
-        dst.eventProtected = 0u;
-        dst.wwCleanSpan = 1u;
-        dst.roBlockRevalidatable = 0u;
-        dst.unprotectedCount = 0u;
-        dst.valid = 1u;
     };
 
     // O(1) whole-buffer uniform WriteWatch fast path (avoids per-page pre-scan, per-page epoch
@@ -2173,8 +2025,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                             state->verifiedNonStreamDsGlobalSeq.store(curDsGlobalSeq, std::memory_order_release);
                             state->verifiedNonStreamFirst = 0u;
                             state->verifiedNonStreamLast = state->pages.size() - 1u;
-                        } else if (!hasGpuWrittenRanges) {
-                            installWwCleanSpanEntry(journal, cpuSpanBase, observedWwEpoch, spanWwStripeMask);
                         }
                         g_stats.writeWatchSkips.fetch_add(
                             static_cast<UINT64>(pageCount), std::memory_order_relaxed);
@@ -4696,8 +4546,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         dst.xmemMapGen.store(spanXmemGen, std::memory_order_release);
         dst.roFaultLogSeq.store(spanHasRo ? effectiveSpanRoFaultSeq : 0ull, std::memory_order_release);
         dst.roDisarmSeq.store(curRoDisarmSeq, std::memory_order_release);
-        dst.wwMinEpoch.store(0ull, std::memory_order_release);
-        dst.wwJournal = nullptr;
         dst.contigCpuBase = (spanXmemGen != 0ull) ? spanContigCpu : 0ull;
         dst.roBlockHash = roRevalidatable ? roSigHash : 0ull;
         dst.wwStripeEpochSum = 0ull;
@@ -4713,7 +4561,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         dst.anyXmemRoGuard = spanHasXmemRo ? uint8_t{1u} : uint8_t{0u};
         dst.anyGpuOnly = (gpuOnlyCnt > 0u) ? uint8_t{1u} : uint8_t{0u};
         dst.eventProtected = (unprotCount == 0u) ? uint8_t{1u} : uint8_t{0u};
-        dst.wwCleanSpan = 0u;
         dst.roBlockRevalidatable = roRevalidatable ? uint8_t{1u} : uint8_t{0u};
         dst.unprotectedCount = unprotCount;
         dst.unprotectedPages = unprotPages;
@@ -4726,13 +4573,13 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             return;
         }
         const bool isFullBuf = (firstPage == 0u && lastPage + 1u == state->pages.size());
-        if (!isFullBuf && hasGpuWrittenRanges) {
+        if (!isFullBuf) {
             return;
         }
         UINT64 minWwEp = UINT64_MAX;
         for (size_t p = firstPage; p <= lastPage; ++p) {
             const auto& psCheck = state->pages[p];
-            if ((isFullBuf ? (psCheck.uploaded == 0u) : (psCheck.uploaded != 1u)) ||
+            if (psCheck.uploaded == 0u ||
                 psCheck.wwTracked != 1u || psCheck.wwPendingSubMask != 0u) {
                 return;
             }
@@ -4744,26 +4591,14 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             return;
         }
         auto& journal = ctx.writeWatchJournal ? *ctx.writeWatchJournal : GetWriteWatchJournal();
-        if (isFullBuf) {
-            state->wholeBufferUniformWw = true;
-            state->wholeBufferSubRangeAdvanced = false;
-            state->wholeBufferWwJournal = &journal;
-            state->wholeBufferWwEpoch.store(minWwEp, std::memory_order_release);
-            state->verifiedNonStreamDsSeq.store(curDsNonStreamSeq, std::memory_order_release);
-            state->verifiedNonStreamDsGlobalSeq.store(curDsGlobalSeq, std::memory_order_release);
-            state->verifiedNonStreamFirst = 0u;
-            state->verifiedNonStreamLast = state->pages.size() - 1u;
-        } else {
-            UINT64 wwCpuBase = (spanCpuBaseValid && cpuSpanBase != 0ull) ? cpuSpanBase : 0ull;
-            if (wwCpuBase == 0ull && !resolveSpanCpuRange(wwCpuBase)) {
-                return;
-            }
-            const uint32_t wwMask = (spanWwStripeMask != 0u)
-                ? spanWwStripeMask
-                : pc_compat::ScarlettWriteWatchJournal::ComputeStripeMask(
-                      static_cast<uintptr_t>(wwCpuBase), static_cast<size_t>(spanBytes));
-            installWwCleanSpanEntry(journal, wwCpuBase, minWwEp, wwMask);
-        }
+        state->wholeBufferUniformWw = true;
+        state->wholeBufferSubRangeAdvanced = false;
+        state->wholeBufferWwJournal = &journal;
+        state->wholeBufferWwEpoch.store(minWwEp, std::memory_order_release);
+        state->verifiedNonStreamDsSeq.store(curDsNonStreamSeq, std::memory_order_release);
+        state->verifiedNonStreamDsGlobalSeq.store(curDsGlobalSeq, std::memory_order_release);
+        state->verifiedNonStreamFirst = 0u;
+        state->verifiedNonStreamLast = state->pages.size() - 1u;
     };
     const auto maybeDemoteToWriteWatch = [&]() noexcept {
         if (inStreamingPool || state->wwUnsupported || ctx.forceRescan) {

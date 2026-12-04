@@ -13,28 +13,60 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
     if (outByteBias) {
         *outByteBias = 0u;
     }
-    if (!visibleHeap || !resource || bytes == 0u) {
+    if (!visibleHeap) {
         return E_INVALIDARG;
     }
-    const UINT64 alignBias = offset & 15ull;
-    const bool bindNullUnaligned = (alignBias != 0ull && !allowUnalignedBias);
-    const UINT64 alignedOffset = offset & ~15ull;
-    if (bytes > (std::numeric_limits<UINT64>::max)() - alignBias - 3ull) {
+    const bool explicitNullRoot = (resource == nullptr);
+    if (explicitNullRoot) {
+        if (offset != 0ull || bytes != 0ull) {
+            return E_INVALIDARG;
+        }
+    } else if (bytes == 0u) {
         return E_INVALIDARG;
     }
-    UINT64 alignedBytes = (bytes + alignBias + 3ull) & ~3ull;
-    const auto resourceDesc = resource->GetDesc();
-    if (resourceDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-        offset > resourceDesc.Width || bytes > resourceDesc.Width - offset ||
-        (unordered ? !(resourceDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-                   : (resourceDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0)) {
+    const UINT64 alignBias = explicitNullRoot ? 0ull : (offset & 15ull);
+    const bool needsUnalignedShadow = (!explicitNullRoot && alignBias != 0ull && !allowUnalignedBias);
+    bool bindNullUnaligned = explicitNullRoot;
+    const UINT64 alignedOffset = explicitNullRoot ? 0ull : (offset & ~15ull);
+    if (!explicitNullRoot && bytes > (std::numeric_limits<UINT64>::max)() - alignBias - 3ull) {
         return E_INVALIDARG;
     }
-    const UINT64 maxAvail = resourceDesc.Width - alignedOffset;
-    if (alignedBytes > maxAvail) {
-        alignedBytes = maxAvail & ~3ull;
+    UINT64 alignedBytes = explicitNullRoot ? 0ull : ((bytes + alignBias + 3ull) & ~3ull);
+    ComPtr<ID3D12Resource> shadowRes;
+    UavShadowEntry unalignedShadowEntry{};
+    UINT64 shadowSpanBytes = 0ull;
+    if (!explicitNullRoot) {
+        const auto resourceDesc = resource->GetDesc();
+        if (resourceDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+            offset > resourceDesc.Width || bytes > resourceDesc.Width - offset ||
+            (unordered ? !(resourceDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                       : (resourceDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0)) {
+            return E_INVALIDARG;
+        }
+        const UINT64 maxAvail = resourceDesc.Width - alignedOffset;
+        if (alignedBytes > maxAvail) {
+            alignedBytes = maxAvail & ~3ull;
+        }
+        if (needsUnalignedShadow) {
+            const UINT64 unalignedMaxAvail = resourceDesc.Width - offset;
+            shadowSpanBytes = (std::min)((bytes + 3ull) & ~3ull, unalignedMaxAvail & ~3ull);
+            if (shadowSpanBytes > 0ull &&
+                (shadowSpanBytes / sizeof(UINT)) <= UINT_MAX &&
+                AcquireUnalignedRawBufferShadow(resource, offset, shadowSpanBytes, unordered, shadowRes) &&
+                shadowRes) {
+                unalignedShadowEntry = BuildBufferRangeShadowEntry(
+                    shadowRes, resource, offset, shadowSpanBytes, /*readOnly=*/!unordered);
+            } else {
+                shadowRes.Reset();
+                shadowSpanBytes = 0ull;
+                bindNullUnaligned = true;
+            }
+        }
     }
-    const UINT64 dwordCount = alignedBytes / sizeof(UINT);
+    const bool useShadowRes = (shadowRes != nullptr);
+    const UINT64 dwordCount = bindNullUnaligned
+        ? 0ull
+        : (useShadowRes ? (shadowSpanBytes / sizeof(UINT)) : (alignedBytes / sizeof(UINT)));
     if (!bindNullUnaligned && (dwordCount == 0u || dwordCount > UINT_MAX)) {
         return E_INVALIDARG;
     }
@@ -58,7 +90,7 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
                 if (heap->visible_.Get() != visibleHeap) {
                     continue;
                 }
-                if (heap->dynamicPool_) {
+                if (!useShadowRes && heap->dynamicPool_) {
                     auto& pool = *heap->dynamicPool_;
                     ComPtr<DynamicTableLease> existing;
                     {
@@ -127,29 +159,31 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
                 }
             }
         } else {
+            ID3D12Resource* const viewRes = useShadowRes ? shadowRes.Get() : resource;
+            const UINT64 viewFirstElem = useShadowRes ? 0ull : (alignedOffset / sizeof(UINT));
             const UINT count = static_cast<UINT>(dwordCount);
             if (unordered) {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
                 desc.Format = DXGI_FORMAT_R32_TYPELESS;
                 desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-                desc.Buffer.FirstElement = alignedOffset / sizeof(UINT);
+                desc.Buffer.FirstElement = viewFirstElem;
                 desc.Buffer.NumElements = count;
                 desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-                device_->CreateUnorderedAccessView(resource, nullptr, &desc, dst);
+                device_->CreateUnorderedAccessView(viewRes, nullptr, &desc, dst);
                 if (dstRaw.ptr != 0u) {
-                    device_->CreateUnorderedAccessView(resource, nullptr, &desc, dstRaw);
+                    device_->CreateUnorderedAccessView(viewRes, nullptr, &desc, dstRaw);
                 }
             } else {
                 D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
                 desc.Format = DXGI_FORMAT_R32_TYPELESS;
                 desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
                 desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                desc.Buffer.FirstElement = alignedOffset / sizeof(UINT);
+                desc.Buffer.FirstElement = viewFirstElem;
                 desc.Buffer.NumElements = count;
                 desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-                device_->CreateShaderResourceView(resource, &desc, dst);
+                device_->CreateShaderResourceView(viewRes, &desc, dst);
                 if (dstRaw.ptr != 0u) {
-                    device_->CreateShaderResourceView(resource, &desc, dstRaw);
+                    device_->CreateShaderResourceView(viewRes, &desc, dstRaw);
                 }
             }
         }
@@ -177,12 +211,16 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
         if (!bindNullUnaligned) {
             try {
                 lease->resources_.emplace_back(resource);
+                if (useShadowRes) {
+                    lease->resources_.emplace_back(shadowRes);
+                    lease->uavShadows_.push_back(unalignedShadowEntry);
+                }
             } catch (const std::bad_alloc&) {
                 if (drainedPool) drainedPool->RecordPressureDrainResult(false);
                 return E_OUTOFMEMORY;
             }
         }
-        if (heap->dynamicPool_) {
+        if (!useShadowRes && heap->dynamicPool_) {
             auto& pool = *heap->dynamicPool_;
             std::lock_guard poolLock(pool.mutex);
             if (!pool.activeShare_) {
@@ -218,7 +256,7 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
         outGpu.ptr = heap->gpuRanges_[1].At(index);
         outLease = std::move(lease);
         if (outByteBias) {
-            *outByteBias = bindNullUnaligned ? 0u : static_cast<UINT>(alignBias);
+            *outByteBias = (bindNullUnaligned || useShadowRes) ? 0u : static_cast<UINT>(alignBias);
         }
         return S_OK;
             }

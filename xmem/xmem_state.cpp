@@ -1635,8 +1635,8 @@ uintptr_t XboxAddressCeiling(ULONGLONG flags) noexcept {
 
 PVOID AllocVirtualInXboxRange(const KernelMemoryApi& api, SIZE_T size, ULONG allocType,
                              ULONG protect, SIZE_T alignment, ULONGLONG flags) noexcept {
-    const uintptr_t ceiling = XboxAddressCeiling(flags);
-    if (!size || size - 1u > ceiling) {
+    const uintptr_t maxCeiling = XboxAddressCeiling(flags);
+    if (!size || size - 1u > maxCeiling) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -1645,21 +1645,53 @@ PVOID AllocVirtualInXboxRange(const KernelMemoryApi& api, SIZE_T size, ULONG all
         SetLastError(ERROR_NOT_SUPPORTED);
         return nullptr;
     }
-    MEM_ADDRESS_REQUIREMENTS req{};
-    // Keep the scarce below-4-GiB VA range available for GRAPHICS_32BIT_ADDRESS.
-    if (ceiling > 0xFFFFFFFFull && size <= ceiling - 0xFFFFFFFFull) {
-        req.LowestStartingAddress = reinterpret_cast<PVOID>(0x100000000ull);
+    const auto tryAllocWithCeiling = [&](uintptr_t ceiling) noexcept -> void* {
+        if (size - 1u > ceiling) {
+            return nullptr;
+        }
+        MEM_ADDRESS_REQUIREMENTS req{};
+        // Keep the scarce below-4-GiB VA range available for GRAPHICS_32BIT_ADDRESS.
+        if (ceiling > 0xFFFFFFFFull && size <= ceiling - 0xFFFFFFFFull) {
+            req.LowestStartingAddress = reinterpret_cast<PVOID>(0x100000000ull);
+        }
+        req.HighestEndingAddress = reinterpret_cast<PVOID>(ceiling);
+        req.Alignment = alignment > api.allocationGranularity ? alignment : 0u;
+        MEM_EXTENDED_PARAMETER param{};
+        param.Type = MemExtendedParameterAddressRequirements;
+        param.Pointer = &req;
+        void* result = api.virtualAlloc2(GetCurrentProcess(), nullptr, size, allocType, protect, &param, 1);
+        if (!result && (allocType & MEM_TOP_DOWN)) {
+            result = api.virtualAlloc2(GetCurrentProcess(), nullptr, size, allocType & ~MEM_TOP_DOWN, protect, &param, 1);
+        }
+        return result;
+    };
+    // Prefer the 128 GiB [4 GiB, 2^37) window covered by the GPU page directory (2^21 x 64 KiB
+    // pages), including for MEM_TOP_DOWN allocations that would otherwise start near 1 TiB and
+    // clamp to the zero sentinel page in raw-address shaders.
+    const uintptr_t preferredCeiling = (maxCeiling > kXboxGraphicsDirectoryMaxEnd)
+        ? kXboxGraphicsDirectoryMaxEnd
+        : maxCeiling;
+    if (void* result = tryAllocWithCeiling(preferredCeiling)) {
+        return result;
     }
-    req.HighestEndingAddress = reinterpret_cast<PVOID>(ceiling);
-    req.Alignment = alignment > api.allocationGranularity ? alignment : 0u;
-    MEM_EXTENDED_PARAMETER param{};
-    param.Type = MemExtendedParameterAddressRequirements;
-    param.Pointer = &req;
-    void* result = api.virtualAlloc2(GetCurrentProcess(), nullptr, size, allocType, protect, &param, 1);
-    if (!result && (allocType & MEM_TOP_DOWN)) {
-        result = api.virtualAlloc2(GetCurrentProcess(), nullptr, size, allocType & ~MEM_TOP_DOWN, protect, &param, 1);
+    if (preferredCeiling < maxCeiling) {
+        if (void* fallback = tryAllocWithCeiling(maxCeiling)) {
+            static std::atomic<uint32_t> s_overflowWarnings{0u};
+            const uint32_t count = s_overflowWarnings.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            if (count <= 8u || (count & (count - 1u)) == 0u) {
+                pc_compat::Trace(
+                    "[pc_compat][xmem] VA fallback above 128 GiB directory ceiling: "
+                    "addr=0x%llX size=0x%llX allocType=0x%lX flags=0x%llX count=%u",
+                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(fallback)),
+                    static_cast<unsigned long long>(size),
+                    static_cast<unsigned long>(allocType),
+                    static_cast<unsigned long long>(flags),
+                    count);
+            }
+            return fallback;
+        }
     }
-    return result;
+    return nullptr;
 }
 
 SIZE_T ResolvePhysicalPageSize(DWORD flFlags) noexcept {

@@ -60,6 +60,9 @@ inline constexpr SIZE_T kMaxCoalescedViewBytes = 64u * 1024u * 1024u;
 inline constexpr SIZE_T kDemandCommitBulkMapThresholdBytes = 128u * 1024u * 1024u;
 inline constexpr SIZE_T kDemandCommitVehChunkBytes = 2u * 1024u * 1024u;
 inline constexpr uintptr_t kXbox40BitMaxEnd = 0x000000FFFFFFFFFFull;
+// Translated flat-memory page directory covers 2^21 x 64 KiB pages = 128 GiB [0, 2^37).
+// Keep unconstrained title allocations below this ceiling so raw-address shaders never clamp to 0.
+inline constexpr uintptr_t kXboxGraphicsDirectoryMaxEnd = 0x0000001FFFFFFFFFull;
 inline constexpr UINT64 kNoMappingTrace = (std::numeric_limits<UINT64>::max)();
 
 // Official GDKX (xbox/include/xmem.h) virtual allocation & page-size flags.

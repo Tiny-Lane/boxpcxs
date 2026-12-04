@@ -881,7 +881,7 @@ void ScarlettDescriptorBridge::TrackDeferredVaSlot(UINT64 titleVa, uint64_t heap
 
 void ScarlettDescriptorBridge::ResetPendingRawVaRegionsLocked(uint64_t newEpoch) const noexcept
 {
-    pendingRawVaRegions_.clear();
+    pendingRawVaSpans_.clear();
     pendingRawVaEpoch_ = newEpoch;
     pendingRawVaOverflowed_ = false;
     pendingRawVaHasEntries_.store(false, std::memory_order_release);
@@ -896,32 +896,20 @@ bool ScarlettDescriptorBridge::HasPendingRawInVaRangeLocked(
     if (pendingRawVaOverflowed_) {
         return true;
     }
-    if (pendingRawVaRegions_.empty()) {
+    if (pendingRawVaSpans_.empty()) {
         return false;
     }
-    const UINT64 maxOffset = (sizeBytes > 0ull) ? (sizeBytes - 1ull) : 0ull;
-    const UINT64 lastVa = baseVa + (std::min)(maxOffset, UINT64_MAX - baseVa);
-    const UINT64 firstRegion = baseVa >> kPendingRawVaRegionShift;
-    const UINT64 lastRegion = lastVa >> kPendingRawVaRegionShift;
-    const UINT64 firstChunk = firstRegion >> kPendingRawVaChunkShift;
-    const UINT64 lastChunk = lastRegion >> kPendingRawVaChunkShift;
-
-    auto it = pendingRawVaRegions_.lower_bound(firstChunk);
-    while (it != pendingRawVaRegions_.end() && it->first <= lastChunk) {
-        uint64_t mask = ~0ull;
-        if (it->first == firstChunk) {
-            mask &= (~0ull << (firstRegion & 63u));
-        }
-        if (it->first == lastChunk) {
-            const UINT lastBit = static_cast<UINT>(lastRegion & 63u);
-            if (lastBit < 63u) {
-                mask &= (uint64_t{1} << (lastBit + 1u)) - 1ull;
-            }
-        }
-        if ((it->second & mask) != 0ull) {
+    const UINT64 spanLen = (sizeBytes > 0ull) ? sizeBytes : 1ull;
+    const UINT64 queryEnd = (spanLen > UINT64_MAX - baseVa) ? UINT64_MAX : (baseVa + spanLen);
+    auto it = pendingRawVaSpans_.lower_bound(baseVa);
+    if (it != pendingRawVaSpans_.end() && it->first < queryEnd) {
+        return true;
+    }
+    if (it != pendingRawVaSpans_.begin()) {
+        --it;
+        if (it->second > baseVa) {
             return true;
         }
-        ++it;
     }
     return false;
 }
@@ -935,7 +923,8 @@ void ScarlettDescriptorBridge::BumpPendingRawInvalidationEpoch() const noexcept
     vaTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
 }
 
-void ScarlettDescriptorBridge::TrackPendingRawVaAddress(UINT64 va, uint64_t epoch) const noexcept
+void ScarlettDescriptorBridge::TrackPendingRawVaRange(
+    UINT64 va, UINT64 spanBytes, uint64_t epoch) const noexcept
 {
     if (va == 0ull) {
         return;
@@ -943,6 +932,7 @@ void ScarlettDescriptorBridge::TrackPendingRawVaAddress(UINT64 va, uint64_t epoc
     if (epoch < vaInvalidationEpoch_.load(std::memory_order_acquire)) {
         return;
     }
+    const UINT64 effLen = (spanBytes > 0ull) ? spanBytes : 1ull;
     const UINT64 alias = TranslateScarlettUmaAlias(va);
     std::lock_guard lock(pendingRawVaMutex_);
     const uint64_t curEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
@@ -955,28 +945,61 @@ void ScarlettDescriptorBridge::TrackPendingRawVaAddress(UINT64 va, uint64_t epoc
     if (pendingRawVaOverflowed_) {
         return;
     }
-    const auto mark = [&](UINT64 address) noexcept {
-        const UINT64 region = address >> kPendingRawVaRegionShift;
-        const UINT64 chunk = region >> kPendingRawVaChunkShift;
-        const uint64_t bit = uint64_t{1} << (region & 63u);
+    const auto insertSpan = [&](UINT64 start, UINT64 len) noexcept {
+        UINT64 end = (len > UINT64_MAX - start) ? UINT64_MAX : (start + len);
         try {
-            pendingRawVaRegions_[chunk] |= bit;
+            auto it = pendingRawVaSpans_.lower_bound(start);
+            if (it != pendingRawVaSpans_.begin()) {
+                auto prev = std::prev(it);
+                if (prev->second >= start) {
+                    if (prev->second >= end) {
+                        return;
+                    }
+                    start = prev->first;
+                    it = pendingRawVaSpans_.erase(prev);
+                }
+            }
+            if (it != pendingRawVaSpans_.end() && it->first == start && it->second >= end) {
+                return;
+            }
+            while (it != pendingRawVaSpans_.end() && it->first <= end) {
+                if (it->second > end) {
+                    end = it->second;
+                }
+                it = pendingRawVaSpans_.erase(it);
+            }
+            if (pendingRawVaSpans_.size() >= kMaxPendingRawVaSpans) {
+                pendingRawVaOverflowed_ = true;
+                pendingRawVaSpans_.clear();
+                pendingRawVaHasEntries_.store(true, std::memory_order_release);
+                return;
+            }
+            pendingRawVaSpans_.emplace_hint(it, start, end);
             pendingRawVaHasEntries_.store(true, std::memory_order_release);
         } catch (const std::bad_alloc&) {
             pendingRawVaOverflowed_ = true;
             pendingRawVaHasEntries_.store(true, std::memory_order_release);
         }
     };
-    mark(va);
-    if (alias != va && alias != 0ull) {
-        mark(alias);
+    insertSpan(va, effLen);
+    if (alias != va && alias != 0ull && !pendingRawVaOverflowed_) {
+        insertSpan(alias, effLen);
     }
+}
+
+void ScarlettDescriptorBridge::TrackPendingRawVaAddress(UINT64 va, uint64_t epoch) const noexcept
+{
+    TrackPendingRawVaRange(va, 1ull, epoch);
 }
 
 void ScarlettDescriptorBridge::TrackConcretePendingRawVa(
     const PendingRawWriteRequest& request, uint64_t epoch) const noexcept
 {
-    // The raw SRV and UAV formats use the same title address field.
+    // The raw SRV and UAV formats use the same title address field at view+0x28.
+    // Registry resolution (ResolveAny / ResolveExactBaseGpuTarget) queries only
+    // this exact point address [va, va + 1). Tracking a buffer's full Width
+    // allows multi-hundred-MB pool descriptors to cover gigabytes of VA space
+    // and trigger false invalidation storms on unrelated allocations inside it.
     constexpr size_t kTitleVaOffset = 0x28u;
     if (request.viewLen < kTitleVaOffset + sizeof(UINT64)) return;
     UINT64 va = 0ull;
@@ -1180,14 +1203,31 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
                         continue;
                     }
                     std::shared_ptr<const NativeView> removed = ResetNativeViewLocked(heap, slot);
-                    ClearNativeViewSlot(heap, slot);
-                    heap.ClearSlotViewMetadata(slot);
-                    heap.SetEncodedStride(slot, 0u);
-                    heap.initialized_[slot].store(Heap::kSlotStateUninitialized, std::memory_order_release);
                     const bool isDirectTexSrv =
                         (slot < heap.DirectVisibleCount() && !removed->unordered &&
                          removed->srv.ViewDimension >= D3D12_SRV_DIMENSION_TEXTURE1D &&
                          removed->srv.ViewDimension <= D3D12_SRV_DIMENSION_TEXTURECUBEARRAY);
+                    const bool isDirectBufView =
+                        (slot < heap.DirectVisibleCount() &&
+                         (removed->unordered
+                              ? (removed->uav.ViewDimension == D3D12_UAV_DIMENSION_BUFFER)
+                              : (removed->srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER)));
+                    if (isDirectTexSrv) {
+                        // Install the 1x1 neutral gray placeholder instead of black NULL
+                        // while the evicted texture awaits revival or rebind.
+                        DeferredUmaTexMirrorDesc neutralMeta{};
+                        neutralMeta.viewDim = removed->srv.ViewDimension;
+                        const D3D12_SHADER_RESOURCE_VIEW_DESC neutralSrv =
+                            MakeNullDeferredTexSrvDesc(neutralMeta);
+                        ID3D12Resource* const neutralRes =
+                            ResolveNeutralDeferredTexResource(neutralSrv.ViewDimension);
+                        WriteDeferredSrvToSlotLocked(heap, slot, neutralRes, neutralSrv);
+                    } else {
+                        ClearNativeViewSlot(heap, slot);
+                    }
+                    heap.ClearSlotViewMetadata(slot);
+                    heap.SetEncodedStride(slot, 0u);
+                    heap.initialized_[slot].store(Heap::kSlotStateUninitialized, std::memory_order_release);
                     if (!enqueueRebind && isDirectTexSrv) {
                         // Mark only the token whose descriptor was evicted. A
                         // CPU copy into this slot may already refer to another view.
@@ -1211,7 +1251,21 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
                         heap.StoreLastSyncedTokenSig(slot, 0ull);
                     }
                     heap.InvalidateWriteMemo(slot);
-                    if (enqueueRebind && isDirectTexSrv) {
+                    if (enqueueRebind && isDirectBufView) {
+                        // Re-queue live direct-visible buffer SRVs/UAVs only on explicit
+                        // replacement rebinds (enqueueRebind == true). Cold LRU and detached
+                        // slab evictions (enqueueRebind == false) already cleared
+                        // lastSyncedTokenSig_ and kSlotStateUninitialized above so on-demand
+                        // draw/table access rebinds cleanly without ping-ponging with
+                        // SyncPlacedMirroredHeaps.
+                        if (heap.mirrorXboxCpu_) {
+                            heap.EnqueueVaRebindDirtySlot(slot);
+                        }
+                        if (Heap::PendingRawSlot* ps = heap.GetPendingRawSlot(slot);
+                            ps && ps->state != Heap::kPendingStateEmpty) {
+                            heap.SetPendingRawDirty(slot);
+                        }
+                    } else if (enqueueRebind && isDirectTexSrv) {
                         // A bindless shader can reach this slot without a root-table
                         // lookup. Recheck the original title descriptor before the
                         // heap is submitted again, even if its bytes are unchanged.

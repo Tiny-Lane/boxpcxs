@@ -482,11 +482,11 @@ bool RunCoreAbiAndStreamingTests(PFN_DSTORAGE_GET_FACTORY pfnGetFactory, const s
 }
 
 bool RunBcPackPlaceholderAndDecoderTests(const std::wstring& dllPath) {
-    if (!Check(pc_compat::CanDecodeBcPackCodec(0x04u) && pc_compat::CanDecodeBcPackCodec(0x0Cu) &&
-               pc_compat::CanDecodeBcPackCodec(0x10u) && pc_compat::CanDecodeBcPackCodec(0x14u) &&
-               pc_compat::CanDecodeBcPackCodec(0x18u) && pc_compat::CanDecodeBcPackCodec(0x1Cu) &&
-               !pc_compat::CanDecodeBcPackCodec(0x00u),
-               "CanDecodeBcPackCodec reports all 6 Scarlett codecs")) return false;
+    if (!Check(pc_compat::CanDecodeBcPackCodec(0x04u) && pc_compat::CanDecodeBcPackCodec(0x08u) &&
+               pc_compat::CanDecodeBcPackCodec(0x0Cu) && pc_compat::CanDecodeBcPackCodec(0x10u) &&
+               pc_compat::CanDecodeBcPackCodec(0x14u) && pc_compat::CanDecodeBcPackCodec(0x18u) &&
+               pc_compat::CanDecodeBcPackCodec(0x1Cu) && !pc_compat::CanDecodeBcPackCodec(0x00u),
+               "CanDecodeBcPackCodec reports all 7 Scarlett codecs")) return false;
 
     std::vector<uint8_t> initBuf(64u, 0xA5u);
     const std::vector<uint8_t> hdrOnly = BuildValidScarlettBc1Payload(8u);
@@ -603,7 +603,7 @@ static int ProbeBcPackSdk() {
     const auto decompress = reinterpret_cast<SdkBcPackDecompress>(GetProcAddress(sdk, "BCPackDecompress"));
     if (!compress || !decompress) { FreeLibrary(sdk); return 1; }
     bool allOk = true;
-    for (const size_t mode : {1u, 3u, 4u, 5u, 6u, 7u}) {
+    for (const size_t mode : {1u, 2u, 3u, 4u, 5u, 6u, 7u}) {
         const auto codec = static_cast<uint8_t>(mode * 4u);
         const size_t block = pc_compat::BcPackBlockBytes(codec);
         for (const size_t size : {4096u, 65536u, 1048576u}) {

@@ -2429,13 +2429,54 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::MapPackedSource(
     uint64_t bytes,
     RecordingReferences* refs,
     bool retryRefused,
-    uint32_t* remainingRoArmBudget)
+    uint32_t* remainingRoArmBudget,
+    uint64_t headerQword,
+    bool submissionForceWhole)
 {
     if (bytes == 0ull || bytes - 1ull > UINT64_MAX - address) {
         return E_INVALIDARG;
     }
     const uint64_t first = address >> kPageShift;
     const uint64_t end = ((address + (bytes - 1ull)) >> kPageShift) + 1ull;
+
+    // When a dehydrated/packed BLAS is submitted at a VA whose arena pages were
+    // previously unpacked in-place on the GPU (either same VA reused for a new
+    // BLAS or re-dehydrated after a frame gap), keep pages in their existing
+    // arena slots (preventing directory-slot churn) and force a full 64 KiB
+    // re-upload so unchanged CPU bytes cannot be skipped by RO-guard or delta diff.
+    bool forceWholeUpload = false;
+    if (submissionForceWhole && headerQword != 0ull) {
+        const auto trackedIt = trackedPackedSources.find(address);
+        const bool isNewOrReplaced =
+            (trackedIt == trackedPackedSources.end()) ||
+            (trackedIt->second.headerQword != headerQword) ||
+            (trackedIt->second.byteLength != bytes);
+        const bool gapExceeded =
+            (trackedIt != trackedPackedSources.end()) &&
+            (currentFrame != UINT64_MAX) &&
+            (trackedIt->second.lastFrame != UINT64_MAX) &&
+            (currentFrame > trackedIt->second.lastFrame + kPackedReuploadGapFrames);
+        forceWholeUpload = isNewOrReplaced || gapExceeded;
+        if (trackedIt != trackedPackedSources.end()) {
+            trackedIt->second.headerQword = headerQword;
+            trackedIt->second.byteLength = bytes;
+            trackedIt->second.lastFrame = currentFrame;
+        } else {
+            if (trackedPackedSources.size() >= 16384u && currentFrame != UINT64_MAX) {
+                for (auto pruneIt = trackedPackedSources.begin(); pruneIt != trackedPackedSources.end();) {
+                    if (pruneIt->second.lastFrame != UINT64_MAX &&
+                        currentFrame > pruneIt->second.lastFrame + 256ull) {
+                        pruneIt = trackedPackedSources.erase(pruneIt);
+                    } else {
+                        ++pruneIt;
+                    }
+                }
+            }
+            trackedPackedSources.emplace(address, TrackedPackedSource{headerQword, bytes, currentFrame});
+        }
+    }
+
+    auto& readOnlyPageGuard = ScarlettReadOnlyPageGuard::SharedInstance();
     for (uint64_t page = first; page < end; ++page) {
         if (retryRefused) {
             refusedPages.erase(page);
@@ -2447,8 +2488,148 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::MapPackedSource(
             }
             return HRESULT_FROM_WIN32(capacityBlocked ? ERROR_RETRY : ERROR_PARTIAL_COPY);
         }
+        if (forceWholeUpload) {
+            const auto heldIt = heldArenaPages.find(page);
+            if (heldIt != heldArenaPages.end() && !heldIt->second.IsNeverUploaded()) {
+                HeldArenaPage& held = heldIt->second;
+                if (held.readOnlyGuardTracked) {
+                    readOnlyPageGuard.DisarmRange(held.readOnlyGuardPrimaryPage, kPageBytes);
+                    held.ClearRoGuardState();
+                }
+                held.MarkPendingInitialSnapshot();
+                held.lastLookedFrame = UINT64_MAX;
+                held.bvhOutputPinned = false;
+                MarkArenaPageDirtyLocked(page, held);
+            }
+        }
     }
     return S_OK;
+}
+
+void ScarlettTranslatedPageDirectory::Impl::ScanUploadBufferForBlasPointers(
+    std::unique_lock<std::mutex>& lock,
+    uint64_t address,
+    uint64_t frameIndex,
+    RecordingReferences* refs,
+    uint32_t* remainingRoArmBudget)
+{
+    if (!initialized || shuttingDown || !refs) {
+        return;
+    }
+    const uint64_t minAddr = minTitlePage << kPageShift;
+    if (address < minAddr || (address >> kPageShift) >= kClampSentinelPage) {
+        return;
+    }
+    const uint64_t scanKey = address >> 12u;
+    if (refs->scannedUploadPages.find(scanKey) != refs->scannedUploadPages.end()) {
+        return;
+    }
+
+    // Determine bounded scan span: if inside a registered title buffer (e.g. a
+    // TLAS instance-descriptor upload ring), scan up to 512 KiB (8,192 64-byte
+    // D3D12_RAYTRACING_INSTANCE_DESC records). When no registry is attached
+    // (unit tests), fall back to scanning one 64 KiB page.
+    constexpr uint64_t kMaxUploadScanBytes = 512ull * 1024ull;
+    uint64_t scanBytes = 0ull;
+    if (resourceRegistry) {
+        ScarlettResourceAddressRegistry::SpanMetadata meta{};
+        if (!resourceRegistry->TryPeekAnyMetadata(
+                address, meta, D3D12_RESOURCE_DIMENSION_BUFFER) ||
+            meta.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+            address < meta.baseAddress ||
+            address - meta.baseAddress >= meta.backingBytes) {
+            try {
+                refs->scannedUploadPages.insert(scanKey);
+            } catch (...) {
+            }
+            return;
+        }
+        const uint64_t remBytes = meta.backingBytes - (address - meta.baseAddress);
+        scanBytes = (std::min)(remBytes, kMaxUploadScanBytes);
+    } else {
+        scanBytes = kPageBytes;
+    }
+    const uint64_t alignedAddr = (address + 7ull) & ~7ull;
+    if (alignedAddr < address || alignedAddr - address >= scanBytes) {
+        try {
+            refs->scannedUploadPages.insert(scanKey);
+        } catch (...) {
+        }
+        return;
+    }
+    scanBytes = (scanBytes - (alignedAddr - address)) & ~7ull;
+    if (scanBytes < sizeof(uint64_t)) {
+        try {
+            refs->scannedUploadPages.insert(scanKey);
+        } catch (...) {
+        }
+        return;
+    }
+
+    const uint64_t selfPage = address >> kPageShift;
+    constexpr size_t kMaxDiscoveredBlasPages = 256u;
+    std::vector<uint64_t> discoveredPages;
+    {
+        ScopedUnlockedOp unlocked(*this, lock);
+        if (!unlocked.Active()) {
+            return;
+        }
+        constexpr size_t kChunkBytes = 4096u;
+        std::array<uint64_t, kChunkBytes / sizeof(uint64_t)> chunkWords{};
+        std::unordered_set<uint64_t> seenPages;
+        uint64_t cursor = alignedAddr;
+        uint64_t remaining = scanBytes;
+        while (remaining >= sizeof(uint64_t) &&
+               discoveredPages.size() < kMaxDiscoveredBlasPages) {
+            const size_t step = static_cast<size_t>((std::min)(
+                remaining, static_cast<uint64_t>(kChunkBytes)));
+            if (!ReadTitleBytesUnlocked(cursor, chunkWords.data(), step)) {
+                break;
+            }
+            const size_t wordCount = step / sizeof(uint64_t);
+            for (size_t wi = 0u; wi < wordCount; ++wi) {
+                const uint64_t word = chunkWords[wi];
+                if ((word & 0xFFull) != 0ull || word < minAddr) {
+                    continue;
+                }
+                const uint64_t targetPage = word >> kPageShift;
+                if (targetPage >= kClampSentinelPage || targetPage == selfPage) {
+                    continue;
+                }
+                if (addressRanges &&
+                    !addressRanges->Contains(targetPage << kPageShift, kPageBytes)) {
+                    continue;
+                }
+                if (seenPages.insert(targetPage).second) {
+                    discoveredPages.push_back(targetPage);
+                    if (discoveredPages.size() >= kMaxDiscoveredBlasPages) {
+                        break;
+                    }
+                }
+            }
+            cursor += step;
+            remaining -= step;
+        }
+    }
+    if (!initialized || shuttingDown) {
+        return;
+    }
+    try {
+        refs->scannedUploadPages.insert(scanKey);
+    } catch (...) {
+    }
+    for (const uint64_t blasPage : discoveredPages) {
+        if (!initialized || shuttingDown) {
+            return;
+        }
+        if (IsNativeTitlePageLocked(blasPage) ||
+            heldArenaPages.find(blasPage) != heldArenaPages.end() ||
+            refusedPages.find(blasPage) != refusedPages.end()) {
+            continue;
+        }
+        (void)MapAndRefreshWindow(
+            lock, blasPage, blasPage + 1ull, frameIndex, refs, remainingRoArmBudget);
+    }
 }
 
 bool ScarlettTranslatedPageDirectory::Impl::HasMappedFaultEntriesLocked() const noexcept
@@ -2857,7 +3038,7 @@ ScarlettTranslatedPageDirectory::Impl::TryFastLockFreeDispatchPrepare(
         if (!refs) {
             return {};
         }
-        if (isBuilder && (addr & (mapped_identity::PackedBvhHeader::kAlignmentBytes - 1u)) == 0u) {
+        if (isBuilder) {
             bool written = false;
             for (size_t j = 0u; req.writtenAddresses && j < req.writtenAddressCount; ++j) {
                 if (req.writtenAddresses[j] == addr) {
@@ -2865,14 +3046,20 @@ ScarlettTranslatedPageDirectory::Impl::TryFastLockFreeDispatchPrepare(
                     break;
                 }
             }
-            if (!written && !isNativeAddressPrepared(addr)) {
-                const auto cand = refs->packedSourceCandidates.find(addr);
-                if (cand == refs->packedSourceCandidates.end()) {
-                    return {};
+            if (!written) {
+                if ((addr & (mapped_identity::PackedBvhHeader::kAlignmentBytes - 1u)) == 0u &&
+                    !isNativeAddressPrepared(addr)) {
+                    const auto cand = refs->packedSourceCandidates.find(addr);
+                    if (cand == refs->packedSourceCandidates.end()) {
+                        return {};
+                    }
+                    if (cand->second) {
+                        ++hitCount;
+                        continue;
+                    }
                 }
-                if (cand->second) {
-                    ++hitCount;
-                    continue;
+                if (refs->scannedUploadPages.find(addr >> 12u) == refs->scannedUploadPages.end()) {
+                    return {};
                 }
             }
         }
@@ -3140,14 +3327,17 @@ ScarlettTranslatedPageDirectory::Impl::PrepareForDispatchImpl(
             const uint64_t endPage = ComputeWindowEndPage(
                 addr, windowBytes, isBuilder, addressRanges.get());
             bool packed = false;
+            bool rootIsWritten = false;
+            if (isBuilder) {
+                for (size_t j = 0u; req.writtenAddresses && j < req.writtenAddressCount; ++j) {
+                    rootIsWritten |= (req.writtenAddresses[j] == addr);
+                }
+            }
             if (isBuilder &&
+                !rootIsWritten &&
                 (addr & (mapped_identity::PackedBvhHeader::kAlignmentBytes - 1u)) == 0u &&
                 refs) {
-                bool written = false;
-                for (size_t j = 0u; req.writtenAddresses && j < req.writtenAddressCount; ++j) {
-                    written |= (req.writtenAddresses[j] == addr);
-                }
-                if (!written && !IsNativeTitlePageLocked(firstPage)) {
+                if (!IsNativeTitlePageLocked(firstPage)) {
                     const auto [candidate, fresh] = refs->packedSourceCandidates.try_emplace(addr, false);
                     if (fresh) {
                         mapped_identity::PackedBvhHeader hdr{};
@@ -3163,7 +3353,8 @@ ScarlettTranslatedPageDirectory::Impl::PrepareForDispatchImpl(
                         candidate->second = hdr.valid;
                         if (hdr.valid) {
                             (void)MapPackedSource(
-                                lock, addr, hdr.byteLength, refs, false, &dispatchRoArmBudget);
+                                lock, addr, hdr.byteLength, refs, false, &dispatchRoArmBudget,
+                                hdr.rawHeader, /*submissionForceWhole=*/false);
                         }
                     }
                     packed = candidate->second;
@@ -3172,6 +3363,13 @@ ScarlettTranslatedPageDirectory::Impl::PrepareForDispatchImpl(
             if (!packed) {
                 (void)MapAndRefreshWindow(
                     lock, firstPage, endPage, req.frameIndex, refs, &dispatchRoArmBudget);
+                if (isBuilder && !rootIsWritten && refs) {
+                    ScanUploadBufferForBlasPointers(
+                        lock, addr, req.frameIndex, refs, &dispatchRoArmBudget);
+                    if (!initialized || shuttingDown) {
+                        return {};
+                    }
+                }
             }
         }
     }

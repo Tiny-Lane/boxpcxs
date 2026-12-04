@@ -7,7 +7,9 @@
 #include "translated_gfx/translated_gfx_internal.h"
 #include "../translated/compute_resource_access.h"
 #include "uma/uma_buffer_refresh.h"
+#include "../memory/scarlett_mapped_identity.h"
 #include "../memory/scarlett_translated_page_directory.h"
+#include "../uma_upload/uma_upload_memory.h"
 #include "../scarlett_sync_diagnostics.h"
 
 #include <bit>
@@ -445,32 +447,33 @@ bool TryRecordTranslatedComputeOptimized(
             pc_compat::ClassifySlotMemoryDispatch(classInput);
         const bool isBuilderDispatch =
             (dispatchKind == pc_compat::SlotMemoryDispatchKind::StructureBuilder);
-        if (isBuilderDispatch && addressSet.writtenCount == 0u && activeRoot) {
-            if (prep) {
-                const UINT paramLimit = static_cast<UINT>((std::min)(
-                    activeRoot->params.size(),
-                    static_cast<size_t>(pc_compat::scarlett_compute::ComputeCommandRecording::kMaxTitleRootParams)));
-                for (UINT slot = 0u; slot < paramLimit; ++slot) {
-                    const auto staged = self->computeRecording.GetStagedRootDescriptor(slot);
-                    if (staged.bound && staged.titleVa != 0ull &&
-                        (staged.type == D3D12_ROOT_PARAMETER_TYPE_UAV ||
-                         std::find(prep->memBuilderUavRootSlots.begin(), prep->memBuilderUavRootSlots.end(),
-                                   static_cast<uint8_t>(slot)) != prep->memBuilderUavRootSlots.end())) {
+        if (isBuilderDispatch && activeRoot) {
+            const UINT paramLimit = static_cast<UINT>((std::min)(
+                activeRoot->params.size(),
+                static_cast<size_t>(pc_compat::scarlett_compute::ComputeCommandRecording::kMaxTitleRootParams)));
+            for (UINT slot = 0u; slot < paramLimit; ++slot) {
+                const auto staged = self->computeRecording.GetStagedRootDescriptor(slot);
+                if (!staged.bound || staged.titleVa == 0ull) {
+                    continue;
+                }
+                if (addressSet.writtenCount == 0u) {
+                    const bool isUav = prep
+                        ? (staged.type == D3D12_ROOT_PARAMETER_TYPE_UAV ||
+                           std::find(prep->memBuilderUavRootSlots.begin(), prep->memBuilderUavRootSlots.end(),
+                                     static_cast<uint8_t>(slot)) != prep->memBuilderUavRootSlots.end())
+                        : isRootSlotUav(static_cast<uint8_t>(slot), staged.type);
+                    if (isUav) {
                         appendRootAddr(staged.titleVa);
                         appendWrittenAddr(staged.titleVa, 0ull);
+                        continue;
                     }
                 }
-            } else {
-                const UINT paramLimit = static_cast<UINT>((std::min)(
-                    activeRoot->params.size(),
-                    static_cast<size_t>(pc_compat::scarlett_compute::ComputeCommandRecording::kMaxTitleRootParams)));
-                for (UINT slot = 0u; slot < paramLimit; ++slot) {
-                    const auto staged = self->computeRecording.GetStagedRootDescriptor(slot);
-                    if (staged.bound && staged.titleVa != 0ull &&
-                        isRootSlotUav(static_cast<uint8_t>(slot), staged.type)) {
-                        appendRootAddr(staged.titleVa);
-                        appendWrittenAddr(staged.titleVa, 0ull);
-                    }
+                // Include read-only root SRV/CBV buffer addresses for builder dispatches so
+                // TLAS instance-descriptor upload rings get scanned for 40-bit BLAS pointers.
+                if (staged.titleVa >= 0x100000000ull &&
+                    (staged.type == D3D12_ROOT_PARAMETER_TYPE_SRV ||
+                     staged.type == D3D12_ROOT_PARAMETER_TYPE_CBV)) {
+                    appendRootAddr(staged.titleVa);
                 }
             }
         }
@@ -532,6 +535,69 @@ bool TryRecordTranslatedComputeOptimized(
             pc_compat::scarlett_compute::ResolveTranslatedComputeThreadGroupDimensions(plan) ==
                 std::array<UINT, 3>{1u, 1u, 1u}) {
             smallSlotMemoryWriteVa = addressSet.written[0];
+            if (self->slotMemoryReferences) {
+                self->slotMemoryReferences->hasBvhSizeQuery = true;
+            }
+            // Conservative pre-populate safety floor when a 1-thread postbuild
+            // compacted-size query (infoType == 1) targets a zeroed 8-byte slot;
+            // synchronous publication at ExecuteCommandLists then overwrites it
+            // with the exact GPU-computed compacted size.
+            if ((smallSlotMemoryWriteVa & 7ull) == 0ull &&
+                rootConsts.size() >= 3u &&
+                rootConsts[1] >= 1u && rootConsts[1] <= 0x1Fu &&
+                rootConsts[2] == 1u) {
+                const uint64_t srcBvhVa =
+                    uint64_t{rootConsts[0]} | (uint64_t{rootConsts[1]} << 32u);
+                constexpr uint64_t kMaxConservativeBvhBytes = 64ull * 1024ull * 1024ull;
+                uint64_t conservativeBytes = 0ull;
+                if ((srcBvhVa & 0xFFull) == 0ull && srcBvhVa >= 0x100000000ull &&
+                    (srcBvhVa >> pc_compat::ScarlettTranslatedPageDirectory::kPageShift) <
+                        pc_compat::ScarlettTranslatedPageDirectory::kClampSentinelPage) {
+                    const uint64_t srcCpu = pc_compat::mapped_identity::ResolveDirectReadableCpuVa(srcBvhVa, 8u);
+                    if (srcCpu != 0ull) {
+                        uint32_t hdrWords[2]{};
+                        if (pc_compat::uma_upload_detail::CopyUmaBytesGuarded(
+                                reinterpret_cast<const void*>(static_cast<uintptr_t>(srcCpu)),
+                                hdrWords, sizeof(hdrWords))) {
+                            const auto packedHdr = pc_compat::mapped_identity::DecodePackedBvhHeader(
+                                hdrWords[0], hdrWords[1], srcBvhVa,
+                                0x100000000ull,
+                                uint64_t{pc_compat::ScarlettTranslatedPageDirectory::kClampSentinelPage} <<
+                                    pc_compat::ScarlettTranslatedPageDirectory::kPageShift);
+                            if (packedHdr.valid) {
+                                conservativeBytes = (packedHdr.byteLength + 255ull) & ~255ull;
+                            }
+                        }
+                    }
+                    if (conservativeBytes == 0ull && self->resourceRegistry) {
+                        pc_compat::ScarlettResourceAddressRegistry::SpanMetadata bvhMeta{};
+                        if (self->resourceRegistry->TryPeekAnyMetadata(
+                                srcBvhVa, bvhMeta, D3D12_RESOURCE_DIMENSION_BUFFER) &&
+                            bvhMeta.exactBase &&
+                            bvhMeta.backingBytes >= 256ull &&
+                            bvhMeta.backingBytes <= kMaxConservativeBvhBytes) {
+                            conservativeBytes = (bvhMeta.backingBytes + 255ull) & ~255ull;
+                        }
+                    }
+                }
+                if (conservativeBytes >= 256ull && conservativeBytes <= kMaxConservativeBvhBytes) {
+                    const uint64_t dstCpu =
+                        pc_compat::mapped_identity::ResolveDirectReadableCpuVa(smallSlotMemoryWriteVa, 8u);
+                    if (dstCpu != 0ull &&
+                        pc_compat::mapped_identity::VerifyCpuRangeAccess(dstCpu, 8u, /*requireWritable=*/true)) {
+                        uint64_t existingVal = 0ull;
+                        if (pc_compat::uma_upload_detail::CopyUmaBytesGuarded(
+                                reinterpret_cast<const void*>(static_cast<uintptr_t>(dstCpu)),
+                                &existingVal, sizeof(existingVal)) &&
+                            existingVal == 0ull) {
+                            (void)pc_compat::uma_upload_detail::CopyUmaBytesGuarded(
+                                &conservativeBytes,
+                                reinterpret_cast<void*>(static_cast<uintptr_t>(dstCpu)),
+                                sizeof(conservativeBytes));
+                        }
+                    }
+                }
+            }
             // A native resource uses the existing per-dispatch readback. Raw
             // pages are snapshotted at submission boundaries instead.
             self->slotMemoryRawWritePages.insert(smallSlotMemoryWriteVa >>
@@ -1381,6 +1447,9 @@ bool TryRecordTranslatedComputeOptimized(
     }
     const size_t smallReadbackIndex = smallSlotMemoryWriteVa
         ? BeginSmallSlotMemoryReadback(self, smallSlotMemoryWriteVa) : SIZE_MAX;
+    if (access.mayWriteBufferUav && !uavBarrierResources.empty()) {
+        PrepareSelectiveComputeUavReadbacks(self, uavBarrierResources);
+    }
     pc_compat::gpu_pass_profiler::NoteScope(
         self->gpuPassProfileLease.Get(), desktop,
         pc_compat::gpu_pass_profiler::PassKind::ComputeSha,
@@ -1498,6 +1567,9 @@ bool TryRecordTranslatedComputeOptimized(
         }
     }
     FinishSmallSlotMemoryReadback(self, smallReadbackIndex);
+    if (access.mayWriteBufferUav && !uavBarrierResources.empty()) {
+        PropagateSelectiveComputeUavCrossAliases(self, uavBarrierResources);
+    }
     TraceIndirectProducer(*self, plan.sourceSha256.data(), uavBarrierResources.data(),
         access.mayWriteBufferUav ? uavBarrierResCount : 0u, nullptr, 0u,
         hasUnknownBufferWrites, execIn.isIndirect);

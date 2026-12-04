@@ -3276,5 +3276,115 @@ int main(int argc, char** argv) {
         ScarlettResourceAddressRegistry::SetNativeUnregisterHook(priorHook);
         std::puts("PASS: shared native texture survives alias unregister; native budget charged once until last COM release");
     }
+
+    // Phase 6B SW-BVH correctness:
+    //  (2a) TLAS builder upload-buffer scan pre-maps 256B-aligned 40-bit BLAS root pages.
+    //  (2b) Packed dehydrated BVH VA reuse forces full 64 KiB re-upload in the same arena slot.
+    {
+        struct SwBvhMem {
+            uint8_t* ptr = nullptr;
+            ~SwBvhMem() { if (ptr) VirtualFree(ptr, 0, MEM_RELEASE); }
+        } bvhMem;
+        constexpr uint64_t kBvhPage = ScarlettTranslatedPageDirectory::kPageBytes;
+        constexpr uint64_t kBvhSpan = 4ull * kBvhPage;
+        // Allocate within [4 GiB, 128 GiB) so pointers satisfy 40-bit title VA rules.
+        for (uintptr_t va = 0x1400000000ull; va < 0x1E00000000ull && !bvhMem.ptr; va += 0x1000000ull) {
+            bvhMem.ptr = static_cast<uint8_t*>(VirtualAlloc(
+                reinterpret_cast<void*>(va), static_cast<SIZE_T>(kBvhSpan),
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE));
+        }
+        CHECK(bvhMem.ptr != nullptr);
+        std::memset(bvhMem.ptr, 0, static_cast<size_t>(kBvhSpan));
+        const uint64_t uploadVa = reinterpret_cast<uint64_t>(bvhMem.ptr);
+        const uint64_t blasVa = uploadVa + 2ull * kBvhPage;
+        const uint64_t packedVa = uploadVa + 3ull * kBvhPage;
+        const uint64_t blasPageIdx = blasVa >> ScarlettTranslatedPageDirectory::kPageShift;
+        const uint64_t packedPageIdx = packedVa >> ScarlettTranslatedPageDirectory::kPageShift;
+
+        // Place a 64-byte instance record containing blasVa at offset 56 in upload page 0.
+        std::memcpy(bvhMem.ptr + 56u, &blasVa, sizeof(blasVa));
+        bvhMem.ptr[2u * kBvhPage] = 0x55u;
+
+        // Place a valid packed Scarlett BLAS header (version 6 + flags 0x8100, 100 nodes) at packedVa.
+        auto writePackedHeader = [&](uint32_t nodeCount) {
+            const uint32_t w0 = 0x81000006u;
+            std::memcpy(bvhMem.ptr + 3u * kBvhPage, &w0, sizeof(w0));
+            std::memcpy(bvhMem.ptr + 3u * kBvhPage + 4u, &nodeCount, sizeof(nodeCount));
+        };
+        writePackedHeader(100u);
+
+        auto bvhRanges = std::make_shared<ScarlettAddressRangeTable>();
+        HANDLE bvhRangeHandle = nullptr;
+        CHECK(SUCCEEDED(bvhRanges->Register(uploadVa, 4u, &bvhRangeHandle)));
+        ScarlettTranslatedPageDirectory::Config bvhCfg{};
+        bvhCfg.arenaBytes = 16ull * kBvhPage;
+        bvhCfg.maxArenaPages = 32u;
+        bvhCfg.useSharedWriteWatchJournal = false;
+        ScarlettTranslatedPageDirectory bvhDir;
+        ScarlettWriteWatchJournal bvhJournal;
+        CHECK(SUCCEEDED(bvhDir.Initialize(device.Get(), {}, bvhRanges, &bvhJournal, bvhCfg)));
+
+        D3D12_DESCRIPTOR_HEAP_DESC bvhHd{};
+        bvhHd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        bvhHd.NumDescriptors = 64u;
+        bvhHd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        ComPtr<ID3D12DescriptorHeap> bvhHeap;
+        CHECK(SUCCEEDED(device->CreateDescriptorHeap(&bvhHd, IID_PPV_ARGS(bvhHeap.GetAddressOf()))));
+        ScarlettTranslatedPageDirectory::HeapRunAllocation bvhRun{};
+        bvhRun.visibleHeap = bvhHeap.Get();
+        bvhRun.cpuStart = bvhHeap->GetCPUDescriptorHandleForHeapStart();
+        bvhRun.descriptorIncrement = device->GetDescriptorHandleIncrementSize(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        bvhRun.baseSlot = 0u;
+        bvhRun.slotCount = 64u;
+        CHECK(SUCCEEDED(bvhDir.RegisterHeapRun(bvhRun)));
+
+        // (2a) Builder dispatch referencing uploadVa must pre-map blasPageIdx.
+        ComPtr<ScarlettTranslatedPageDirectory::RecordingReferences> bvhRefs;
+        const uint64_t rootVas[2] = {uploadVa, packedVa};
+        ScarlettTranslatedPageDirectory::DispatchPrepareRequest bvhReq{};
+        bvhReq.cmdList = list.Get();
+        bvhReq.visibleHeap = bvhHeap.Get();
+        bvhReq.frameIndex = 1ull;
+        bvhReq.rootAddresses = rootVas;
+        bvhReq.rootAddressCount = 2u;
+        bvhReq.isBuilder = true;
+        bvhReq.dispatchKind = SlotMemoryDispatchKind::StructureBuilder;
+        bvhReq.recordingReferences = std::addressof(bvhRefs);
+        CHECK(bvhDir.PrepareForDispatch(bvhReq).ready);
+        PageDirectoryEntry blasEntry{};
+        CHECK(bvhDir.LookupPageEntry(blasPageIdx, blasEntry));
+        CHECK(translated_shader_cache::DecodePageDirectoryCopyIndex(blasEntry.copyIndexAndFlags) != 0u);
+
+        // (2b) First submission uploads packedVa; record its arena slot.
+        PageDirectoryEntry packedBefore{};
+        CHECK(bvhDir.LookupPageEntry(packedPageIdx, packedBefore));
+        CHECK(translated_shader_cache::DecodePageDirectoryCopyIndex(packedBefore.copyIndexAndFlags) != 0u);
+        const auto statsBefore1 = bvhDir.SnapshotStats();
+        ScarlettTranslatedPageDirectory::SubmissionUpload bvhUpload{};
+        ScarlettTranslatedPageDirectory::RecordingReferences* recPtr = bvhRefs.Get();
+        CHECK(bvhDir.PrepareSubmissionUpload(
+                  D3D12_COMMAND_LIST_TYPE_DIRECT, bvhUpload, nullptr, {&recPtr, 1u}, true) == S_OK);
+        const auto statsAfter1 = bvhDir.SnapshotStats();
+        CHECK(bvhUpload.list != nullptr && statsAfter1.arenaPageUploads > statsBefore1.arenaPageUploads);
+        bvhUpload = {};
+
+        // Simulate VA reuse with a new packed header at packedVa (same VA, different nodeCount):
+        // must preserve the exact same arena slot AND force a full initial-snapshot 64 KiB re-upload!
+        writePackedHeader(240u);
+        CHECK(bvhDir.PrepareSubmissionUpload(
+                  D3D12_COMMAND_LIST_TYPE_DIRECT, bvhUpload, nullptr, {&recPtr, 1u}, true) == S_OK);
+        const auto statsAfter2 = bvhDir.SnapshotStats();
+        PageDirectoryEntry packedAfter{};
+        CHECK(bvhDir.LookupPageEntry(packedPageIdx, packedAfter));
+        CHECK(packedAfter.copyIndexAndFlags == packedBefore.copyIndexAndFlags &&
+              packedAfter.byteOffsetInCopy == packedBefore.byteOffsetInCopy);
+        CHECK(bvhUpload.list != nullptr &&
+              statsAfter2.arenaPageUploads > statsAfter1.arenaPageUploads &&
+              statsAfter2.arenaSubmitInitialRefreshPages > statsAfter1.arenaSubmitInitialRefreshPages);
+        bvhUpload = {};
+        bvhDir.Shutdown();
+        std::puts("PASS: Phase 6B SW-BVH TLAS upload-memory BLAS scan and packed BVH VA reuse full re-upload");
+    }
     return 0;
 }

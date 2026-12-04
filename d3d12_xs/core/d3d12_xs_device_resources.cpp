@@ -1880,10 +1880,13 @@ bool DecodePendingRawSrvSnapshot(
         outResult.resource != nullptr &&
         outResult.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER;
     if (!outResult.useDefaultDesc && outResult.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
-        outResult.encodedStride = pc_compat::ScarlettDescriptorBridge::EncodeBufferStride(
-            outResult.srvDesc.Format,
-            outResult.srvDesc.Buffer.StructureByteStride,
-            (outResult.srvDesc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u);
+        outResult.encodedStride = (bufMeta.stride > 0u)
+            ? pc_compat::ScarlettDescriptorBridge::EncodeBufferStride(
+                  DXGI_FORMAT_UNKNOWN, bufMeta.stride, false)
+            : pc_compat::ScarlettDescriptorBridge::EncodeBufferStride(
+                  outResult.srvDesc.Format,
+                  outResult.srvDesc.Buffer.StructureByteStride,
+                  (outResult.srvDesc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u);
         if (outResult.resource != nullptr) {
             if (!pc_compat::TryConvertStructuredBufferSrvToRaw(outResult.srvDesc)) {
                 UINT64 rawStartBytes = 0ull;
@@ -3546,6 +3549,9 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommittedResourceX(
             DXGI_FORMAT typeless = pc_compat::scarlett_format_policy_detail::PromoteDepthFormatToTypeless(desc->Format);
             if (typeless == DXGI_FORMAT_UNKNOWN) {
                 typeless = pc_compat::scarlett_format_policy_detail::PromoteColorRtUavFormatToTypeless(desc->Format);
+            }
+            if (typeless == DXGI_FORMAT_UNKNOWN && pc_compat::IsBlockCompressedDxgiFormat(desc->Format)) {
+                typeless = pc_compat::GetDxgiTypelessFamily(desc->Format);
             }
             if (typeless != DXGI_FORMAT_UNKNOWN && typeless != desc->Format) {
                 castableDesc = *desc;

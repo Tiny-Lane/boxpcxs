@@ -221,7 +221,9 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
                 PublishPendingMirrorSigLocked(heap, slot, mirrorSig, true);
                 heap.ClearDeferredTexPending(slot);
             } else if (hasNullDeferredSrv) {
-                WriteDeferredSrvToSlotLocked(heap, slot, nullptr, nullDeferredSrv);
+                ID3D12Resource* const neutralRes =
+                    ResolveNeutralDeferredTexResource(nullDeferredSrv.ViewDimension);
+                WriteDeferredSrvToSlotLocked(heap, slot, neutralRes, nullDeferredSrv);
                 displacedView = ResetNativeViewLocked(heap, slot);
                 if (!allowDeferredTexCreate) {
                     if (copyVisible) {
@@ -579,6 +581,381 @@ catch (...) {
     if (outSynced) {
         *outSynced = 0u;
     }
+    return 0u;
+}
+
+UINT ScarlettDescriptorBridge::FlushDeferredTexturesForBake(
+    ID3D12DescriptorHeap* visibleHeap, UINT maxCreates) const noexcept
+try
+{
+    if (!device_ ||
+        (!HasAnyShaderVisibleDeferredTexPending() && !HasAnyShaderVisiblePendingRawDirty())) {
+        return 0u;
+    }
+    constexpr UINT kDefaultBakeMaxCreates = 16u;
+    constexpr UINT kHardCapBakeMaxCreates = 64u;
+    const UINT createBudget = (maxCreates == 0u)
+        ? kDefaultBakeMaxCreates
+        : (std::min)(maxCreates, kHardCapBakeMaxCreates);
+    static const LONGLONG kBakeFlushQpcBudgetTicks = []() noexcept {
+        LARGE_INTEGER freq{};
+        QueryPerformanceFrequency(&freq);
+        // 2.0 ms hard wall-clock ceiling per bake flush call.
+        return (freq.QuadPart > 0) ? ((freq.QuadPart * 20LL) / 10000LL) : 20000LL;
+    }();
+    LARGE_INTEGER startQpc{};
+    QueryPerformanceCounter(&startQpc);
+    bool qpcExpired = false;
+    const auto remainingQpcTicks = [&]() noexcept -> LONGLONG {
+        if (qpcExpired) {
+            return 0LL;
+        }
+        LARGE_INTEGER nowQpc{};
+        QueryPerformanceCounter(&nowQpc);
+        const LONGLONG elapsed = nowQpc.QuadPart - startQpc.QuadPart;
+        if (elapsed >= kBakeFlushQpcBudgetTicks) {
+            qpcExpired = true;
+            return 0LL;
+        }
+        return kBakeFlushQpcBudgetTicks - elapsed;
+    };
+
+    UINT totalSynced = 0u;
+    UINT totalCreated = 0u;
+    UINT workCount = 0u;
+    BridgeSharedLockGuard lock(*this);
+    const auto& viewHeaps = heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)];
+    for (Heap* heap : viewHeaps) {
+        if (totalCreated >= createBudget || qpcExpired) {
+            break;
+        }
+        if (!heap || !heap->visible_ || heap->DirectVisibleCount() == 0u) {
+            continue;
+        }
+        if (visibleHeap != nullptr && heap->visible_.Get() != visibleHeap) {
+            continue;
+        }
+        const UINT directSlots = heap->DirectVisibleCount();
+        if (heap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull &&
+            heap->pendingRawDirtyBits_ != nullptr) {
+            const UINT lastWord = (directSlots - 1u) >> 6u;
+            const auto drainPendingWord = [&](UINT w) noexcept {
+                const UINT wordBase = w << 6u;
+                uint64_t dirty = heap->pendingRawDirtyBits_[w].load(std::memory_order_acquire);
+                while (dirty != 0ull && totalCreated < createBudget && !qpcExpired) {
+                    const UINT bitIdx = static_cast<UINT>(std::countr_zero(dirty));
+                    dirty &= dirty - 1ull;
+                    const UINT slot = wordBase + bitIdx;
+                    if (slot >= directSlots) {
+                        break;
+                    }
+                    bool attemptedCreate = false;
+                    if (MaterializePendingRawSlotLocked(
+                            *heap, slot, /*commitNativeSlot=*/true, nullptr, nullptr,
+                            /*allowDeferredTexCreate=*/true, &attemptedCreate)) {
+                        ++totalSynced;
+                    }
+                    ++workCount;
+                    if (attemptedCreate) {
+                        ++totalCreated;
+                    }
+                    if ((attemptedCreate || (workCount & 7u) == 0u) && remainingQpcTicks() <= 0LL) {
+                        break;
+                    }
+                }
+            };
+            if (heap->pendingRawDirtyL0Bits_ != nullptr && heap->pendingRawDirtyL0WordCount_ > 0u) {
+                const UINT lastL0 = (std::min)(lastWord >> 6u, heap->pendingRawDirtyL0WordCount_ - 1u);
+                for (UINT l0 = 0u; l0 <= lastL0 && totalCreated < createBudget && !qpcExpired; ++l0) {
+                    uint64_t l0Bits = heap->pendingRawDirtyL0Bits_[l0].load(std::memory_order_acquire);
+                    while (l0Bits != 0ull && totalCreated < createBudget && !qpcExpired) {
+                        const UINT w = (l0 << 6u) + static_cast<UINT>(std::countr_zero(l0Bits));
+                        l0Bits &= l0Bits - 1ull;
+                        if (w <= lastWord) {
+                            drainPendingWord(w);
+                        }
+                    }
+                }
+            } else {
+                for (UINT w = 0u; w <= lastWord && totalCreated < createBudget && !qpcExpired; ++w) {
+                    drainPendingWord(w);
+                }
+            }
+        }
+        if (totalCreated < createBudget && !qpcExpired &&
+            heap->deferredTexPendingCount_.load(std::memory_order_acquire) != 0ull) {
+            const LONGLONG remTicks = remainingQpcTicks();
+            if (remTicks > 0LL) {
+                UINT defSynced = 0u;
+                (void)DrainDeferredTexPendingLocked(
+                    *heap, createBudget - totalCreated, remTicks, &defSynced);
+                totalSynced += defSynced;
+                totalCreated = (defSynced > createBudget - totalCreated)
+                    ? createBudget
+                    : (totalCreated + defSynced);
+            }
+        }
+    }
+    return totalSynced;
+}
+catch (...) {
+    return 0u;
+}
+
+UINT ScarlettDescriptorBridge::FlushDeferredTextureRangeForBake(
+    UINT64 gpuHandle, UINT count) const noexcept
+try
+{
+    if (!device_ || gpuHandle == 0ull || count == 0u) {
+        return 0u;
+    }
+    constexpr UINT kMaxBakeRangeSlots = 64u;
+    constexpr UINT kMaxBakeRangeCreates = 16u;
+    static const LONGLONG kBakeRangeQpcBudgetTicks = []() noexcept {
+        LARGE_INTEGER freq{};
+        QueryPerformanceFrequency(&freq);
+        // 2.0 ms hard wall-clock ceiling per targeted range bake flush.
+        return (freq.QuadPart > 0) ? ((freq.QuadPart * 20LL) / 10000LL) : 20000LL;
+    }();
+    LARGE_INTEGER startQpc{};
+    QueryPerformanceCounter(&startQpc);
+    bool qpcExpired = false;
+    const auto checkQpcExpired = [&]() noexcept -> bool {
+        if (qpcExpired) {
+            return true;
+        }
+        LARGE_INTEGER nowQpc{};
+        QueryPerformanceCounter(&nowQpc);
+        if (nowQpc.QuadPart - startQpc.QuadPart >= kBakeRangeQpcBudgetTicks) {
+            qpcExpired = true;
+            return true;
+        }
+        return false;
+    };
+
+    BridgeSharedLockGuard lock(*this);
+    const auto& viewHeaps = heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)];
+    Heap* targetHeap = nullptr;
+    UINT startIndex = 0u;
+    for (Heap* heap : viewHeaps) {
+        if (!heap || !heap->visible_) {
+            continue;
+        }
+        for (const Range& range : heap->gpuRanges_) {
+            UINT idx = 0u;
+            if (range.Index(gpuHandle, 1u, idx)) {
+                targetHeap = heap;
+                startIndex = idx;
+                break;
+            }
+        }
+        if (targetHeap) {
+            break;
+        }
+    }
+    if (!targetHeap || startIndex >= targetHeap->LogicalCount()) {
+        return 0u;
+    }
+    const UINT clampedCount = (std::min)(
+        (std::min)(count, kMaxBakeRangeSlots),
+        targetHeap->LogicalCount() - startIndex);
+    const UINT directSlots = targetHeap->DirectVisibleCount();
+    const UINT endSlot = startIndex + clampedCount;
+    UINT synced = 0u;
+    UINT created = 0u;
+    UINT workCount = 0u;
+
+    auto* const sigs = targetHeap->lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
+    const UINT sigCount = sigs ? targetHeap->lastSyncedTokenSigCount_ : 0u;
+    const uint64_t topologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
+    const uint64_t invalidationEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
+
+    for (UINT slot = startIndex; slot < endSlot; ++slot) {
+        if (created >= kMaxBakeRangeCreates || qpcExpired) {
+            break;
+        }
+        if (targetHeap->IsPendingRawDirty(slot)) {
+            bool attemptedCreate = false;
+            if (MaterializePendingRawSlotLocked(
+                    *targetHeap, slot, /*commitNativeSlot=*/true, nullptr, nullptr,
+                    /*allowDeferredTexCreate=*/true, &attemptedCreate)) {
+                ++synced;
+            }
+            ++workCount;
+            if (attemptedCreate) {
+                ++created;
+            }
+            if (attemptedCreate || (workCount & 7u) == 0u) {
+                (void)checkQpcExpired();
+            }
+            continue;
+        }
+        if (slot < directSlots && targetHeap->deferredTexPendingBits_ != nullptr) {
+            const UINT w = slot >> 6u;
+            const uint64_t bit = uint64_t{1} << (slot & 63u);
+            if ((targetHeap->deferredTexPendingBits_[w].load(std::memory_order_acquire) & bit) != 0ull &&
+                targetHeap->ClaimDeferredTexPendingWord(w, bit) != 0ull) {
+                Heap::PendingRawSlot* entry = targetHeap->GetPendingRawSlot(slot);
+                if (entry) {
+                    CpuMirrorToken cachedTok{};
+                    uint64_t snapSeq = 0ull;
+                    bool staleTopology = false;
+                    {
+                        std::shared_lock stripeLock(targetHeap->PendingRawStripe(slot).lock);
+                        if (entry->state == Heap::kPendingStateMaterializedOk &&
+                            entry->cachedMirrorToken.magic == kCpuMirrorTokenMagic &&
+                            UnpackKind(entry->cachedMirrorToken.kindAndGen) == kCpuMirrorKindDeferredUmaTex) {
+                            cachedTok = entry->cachedMirrorToken;
+                            snapSeq = entry->seq;
+                            staleTopology = !entry->HasCurrentMaterializedState(topologyEpoch, invalidationEpoch);
+                        }
+                    }
+                    if (snapSeq != 0ull) {
+                        if (staleTopology) {
+                            targetHeap->SetPendingRawDirty(slot);
+                            bool attemptedCreate = false;
+                            if (MaterializePendingRawSlotLocked(
+                                    *targetHeap, slot, /*commitNativeSlot=*/true, nullptr, nullptr,
+                                    /*allowDeferredTexCreate=*/true, &attemptedCreate, snapSeq)) {
+                                ++synced;
+                            }
+                            ++workCount;
+                            if (attemptedCreate) {
+                                ++created;
+                            }
+                            if (attemptedCreate || (workCount & 7u) == 0u) {
+                                (void)checkQpcExpired();
+                            }
+                            continue;
+                        }
+                        ComPtr<ID3D12Resource> matRes;
+                        D3D12_SHADER_RESOURCE_VIEW_DESC matSrv{};
+                        UINT64 deferredTitleAddr = 0ull;
+                        uint64_t deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
+                        bool matOk = PreMaterializeDeferredUmaTexToken(
+                            cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false);
+                        bool attemptedCreate = false;
+                        if (!matOk) {
+                            if (created >= kMaxBakeRangeCreates || checkQpcExpired()) {
+                                targetHeap->SetDeferredTexPending(slot);
+                                break;
+                            }
+                            matOk = PreMaterializeDeferredUmaTexToken(
+                                cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/true);
+                            attemptedCreate = true;
+                            ++created;
+                        }
+                        if (matOk &&
+                            deferredTexEvictEpoch_.load(std::memory_order_acquire) != deferredEvictEpoch) {
+                            deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
+                            matOk = PreMaterializeDeferredUmaTexToken(
+                                cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false);
+                        }
+                        if (deferredTitleAddr != 0ull) {
+                            TrackDeferredVaSlot(deferredTitleAddr, targetHeap->heapId_, slot, snapSeq);
+                        }
+                        std::shared_ptr<const NativeView> displaced;
+                        {
+                            std::lock_guard viewLock(targetHeap->ViewStripe(slot).mutex);
+                            if (std::atomic_ref<uint64_t>(entry->seq).load(std::memory_order_acquire) == snapSeq) {
+                                if (vaInvalidationEpoch_.load(std::memory_order_acquire) != invalidationEpoch ||
+                                    (matOk && deferredTexEvictEpoch_.load(std::memory_order_acquire) != deferredEvictEpoch)) {
+                                    targetHeap->SetDeferredTexPending(slot);
+                                } else {
+                                    uint64_t tokSig = 0ull;
+                                    if (ReadPendingRawSlotSignature(*targetHeap, slot, snapSeq, tokSig)) {
+                                        if (matOk && matRes) {
+                                            WriteDeferredSrvToSlotLocked(*targetHeap, slot, matRes.Get(), matSrv);
+                                            displaced = InstallResolvedSlotViewLocked(
+                                                *targetHeap, slot, matRes.Get(), nullptr, false, &matSrv);
+                                            targetHeap->SetEncodedStride(slot, 0u);
+                                            targetHeap->initialized_[slot].store(
+                                                Heap::kSlotStateNative, std::memory_order_release);
+                                            PublishPendingMirrorSigLocked(*targetHeap, slot, tokSig, true);
+                                            ++synced;
+                                        } else if (tokSig != 0ull) {
+                                            (void)targetHeap->EnsureLastSyncedTokenSigs();
+                                            targetHeap->StoreLastSyncedTokenSig(
+                                                slot, ComputeFailedTokenSig(tokSig));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        displaced.reset();
+                        ++workCount;
+                        if (attemptedCreate || (workCount & 7u) == 0u) {
+                            (void)checkQpcExpired();
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        if (slot < directSlots && targetHeap->mirrorXboxCpu_ &&
+            !targetHeap->cpuRanges_.empty() &&
+            targetHeap->cpuRanges_[0].increment >= sizeof(CpuMirrorToken)) {
+            const uint64_t prevSig = (sigs && slot < sigCount)
+                ? sigs[slot].load(std::memory_order_acquire)
+                : 0ull;
+            const bool uninit = targetHeap->initialized_[slot].load(std::memory_order_acquire) !=
+                                Heap::kSlotStateNative;
+            CpuMirrorToken tok{};
+            if (ReadCpuMirrorSlotToken(*targetHeap, slot, tok) &&
+                tok.magic == kCpuMirrorTokenMagic) {
+                const uint64_t sig = ComputeCpuMirrorTokenSig(tok);
+                if (!IsTokenSigMatched(tok, sig, prevSig)) {
+                    if (sig != 0ull && prevSig == ComputeFailedTokenSig(sig)) {
+                        continue;
+                    }
+                    const bool wasEvicted = (prevSig == ComputeEvictedTokenSig(sig));
+                    const bool isDeferredOrPending =
+                        IsPendingRawToken(tok) ||
+                        (UnpackKind(tok.kindAndGen) == kCpuMirrorKindDeferredUmaTex);
+                    if (wasEvicted || uninit || isDeferredOrPending) {
+                        if (created >= kMaxBakeRangeCreates || checkQpcExpired()) {
+                            break;
+                        }
+                        CpuMirrorToken effTok = tok;
+                        const uint64_t pendingSeq = IsPendingRawToken(tok) ? tok.view.reserved : 0ull;
+                        if (pendingSeq != 0ull) {
+                            CpuMirrorToken resolved{};
+                            if (ResolvePendingRawToken(tok, /*allowDecode=*/true, resolved, nullptr)) {
+                                effTok = resolved;
+                            } else {
+                                ++workCount;
+                                if ((workCount & 7u) == 0u) {
+                                    (void)checkQpcExpired();
+                                }
+                                continue;
+                            }
+                        }
+                        const bool mayCreateTex =
+                            wasEvicted ||
+                            (effTok.magic == kCpuMirrorTokenMagic &&
+                             UnpackKind(effTok.kindAndGen) == kCpuMirrorKindDeferredUmaTex);
+                        if (SyncDirectMirroredSlot(
+                                *targetHeap, slot, effTok, /*allowForceCbvRestage=*/false, sig,
+                                pendingSeq, /*rematerializeIfUninit=*/true,
+                                /*allowDeferredTexCreate=*/true,
+                                topologyEpoch, invalidationEpoch)) {
+                            ++synced;
+                        }
+                        ++workCount;
+                        if (mayCreateTex) {
+                            ++created;
+                        }
+                        if (mayCreateTex || (workCount & 7u) == 0u) {
+                            (void)checkQpcExpired();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return synced;
+}
+catch (...) {
     return 0u;
 }
 

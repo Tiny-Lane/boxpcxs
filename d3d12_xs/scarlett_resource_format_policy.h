@@ -22,7 +22,7 @@
 namespace pc_compat {
 
 // Exact Scarlett / Desktop DXGI_FORMAT constants (115 is standard B4G4R4A4_UNORM;
-// 116..120 are Xbox Scarlett-only formats mapped to 32-bit/texel Desktop equivalents).
+// 116..120 and 189..191 are Xbox Scarlett-only formats mapped to lossless Desktop equivalents).
 inline constexpr UINT kScarlettDxgiFormatB4G4R4A4_UNORM = 115u;
 inline constexpr UINT kScarlettDxgiFormatR10G10B10_7E3_A2_FLOAT = 116u;
 inline constexpr UINT kScarlettDxgiFormatR10G10B10_6E4_A2_FLOAT = 117u;
@@ -157,7 +157,7 @@ inline DXGI_FORMAT TranslateScarlettFormatToDesktop(DXGI_FORMAT format, Scarlett
     switch (static_cast<UINT>(format)) {
     case kScarlettDxgiFormatR10G10B10_7E3_A2_FLOAT:
     case kScarlettDxgiFormatR10G10B10_6E4_A2_FLOAT:
-        return DXGI_FORMAT_R10G10B10A2_UNORM;
+        return DXGI_FORMAT_R16G16B16A16_FLOAT;
     case kScarlettDxgiFormatD16_UNORM_S8_UINT:
         if (use == ScarlettFormatUse::DepthStencil) {
             return DXGI_FORMAT_D24_UNORM_S8_UINT;
@@ -175,7 +175,7 @@ inline DXGI_FORMAT TranslateScarlettFormatToDesktop(DXGI_FORMAT format, Scarlett
     case kScarlettDxgiFormatSamplerFeedbackMipRegionUsedOpaque:
         return DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE;
     case kScarlettDxgiFormatR10G10B10_SNORM_A2_UNORM:
-        return DXGI_FORMAT_R10G10B10A2_UNORM;
+        return DXGI_FORMAT_R16G16B16A16_FLOAT;
     case kScarlettDxgiFormatR4G4_UNORM:
         return DXGI_FORMAT_R8_UNORM;
     case kScarlettDxgiFormatR24G8_UNORM:
@@ -368,6 +368,35 @@ inline constexpr DXGI_FORMAT PromoteColorRtUavFormatToTypeless(DXGI_FORMAT forma
     }
     const DXGI_FORMAT family = GetDxgiTypelessFamily(format);
     return (family == DXGI_FORMAT_R32G32B32_TYPELESS) ? DXGI_FORMAT_UNKNOWN : family;
+}
+
+inline constexpr DXGI_FORMAT PromoteSrgbCastableTextureFormatToTypeless(DXGI_FORMAT format) noexcept
+{
+    switch (format) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        return DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return DXGI_FORMAT_B8G8R8A8_TYPELESS;
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        return DXGI_FORMAT_B8G8R8X8_TYPELESS;
+    case DXGI_FORMAT_BC1_UNORM:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+        return DXGI_FORMAT_BC1_TYPELESS;
+    case DXGI_FORMAT_BC2_UNORM:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+        return DXGI_FORMAT_BC2_TYPELESS;
+    case DXGI_FORMAT_BC3_UNORM:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+        return DXGI_FORMAT_BC3_TYPELESS;
+    case DXGI_FORMAT_BC7_UNORM:
+    case DXGI_FORMAT_BC7_UNORM_SRGB:
+        return DXGI_FORMAT_BC7_TYPELESS;
+    default:
+        return DXGI_FORMAT_UNKNOWN;
+    }
 }
 
 inline UINT ComputeEffectiveMipLevels(const D3D12_RESOURCE_DESC& desc) noexcept
@@ -633,6 +662,18 @@ inline D3D12_RESOURCE_DESC SanitizeScarlettResourceDesc(
                 native.Format = typelessColor;
                 formatPromoted = true;
             }
+        }
+    } else if (!standInPromoted &&
+               !(flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                          D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) &&
+               native.SampleDesc.Count <= 1u) {
+        // Promote Flags=0 sRGB-castable BC/RGBA textures to their _TYPELESS
+        // families so placed SRVs can preserve _SRGB vs linear casts cleanly.
+        const DXGI_FORMAT typelessSrgb = PromoteSrgbCastableTextureFormatToTypeless(native.Format);
+        if (typelessSrgb != DXGI_FORMAT_UNKNOWN) {
+            native.Format = typelessSrgb;
+            formatPromoted = true;
         }
     }
 

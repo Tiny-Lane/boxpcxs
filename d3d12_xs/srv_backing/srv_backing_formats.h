@@ -211,28 +211,70 @@ inline UINT TextureFormatBytesPerPixel(DXGI_FORMAT fmt) noexcept
     return GetUncompressedDxgiFormatBytes(fmt);
 }
 
-// Maps uncompressed GPU-target formats to their canonical DXGI typeless family
-// (or self-family for packed HDR formats R11G11B10_FLOAT / R9G9B9E5_SHAREDEXP).
-// Formats that are never genuine cross-family GPU bit-cast targets (A8_UNORM,
-// 16-bit packed UI formats, depth/stencil, BC) return DXGI_FORMAT_UNKNOWN.
+inline UINT TextureFormatBlockBytes(DXGI_FORMAT fmt) noexcept
+{
+    switch (fmt) {
+    case DXGI_FORMAT_BC1_TYPELESS:
+    case DXGI_FORMAT_BC1_UNORM:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC4_TYPELESS:
+    case DXGI_FORMAT_BC4_UNORM:
+    case DXGI_FORMAT_BC4_SNORM:
+        return 8u;
+    case DXGI_FORMAT_BC2_TYPELESS:
+    case DXGI_FORMAT_BC2_UNORM:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_TYPELESS:
+    case DXGI_FORMAT_BC3_UNORM:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC5_TYPELESS:
+    case DXGI_FORMAT_BC5_UNORM:
+    case DXGI_FORMAT_BC5_SNORM:
+    case DXGI_FORMAT_BC6H_TYPELESS:
+    case DXGI_FORMAT_BC6H_UF16:
+    case DXGI_FORMAT_BC6H_SF16:
+    case DXGI_FORMAT_BC7_TYPELESS:
+    case DXGI_FORMAT_BC7_UNORM:
+    case DXGI_FORMAT_BC7_UNORM_SRGB:
+        return 16u;
+    default:
+        return TextureFormatBytesPerPixel(fmt);
+    }
+}
+
+// Maps GPU-target and GPU-copied texture formats to their canonical DXGI typeless
+// family (or self-family for packed HDR formats R11G11B10_FLOAT / R9G9B9E5_SHAREDEXP).
+// Supports both uncompressed and block-compressed (BC1-BC7) same-block-size aliases.
 inline DXGI_FORMAT CrossFormatAliasFamily(DXGI_FORMAT fmt) noexcept
 {
     if (fmt == DXGI_FORMAT_R11G11B10_FLOAT || fmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) {
         return fmt;
     }
-    if (IsDepthOrStencilResourceFormat(fmt) || IsDepthStencilSrvViewFormat(fmt) ||
-        IsBlockCompressedDxgiFormat(fmt)) {
+    if (IsDepthOrStencilResourceFormat(fmt) || IsDepthStencilSrvViewFormat(fmt)) {
         return DXGI_FORMAT_UNKNOWN;
     }
     return GetDxgiTypelessFamily(fmt);
 }
 
-// Returns true when a live native texture and a requested SRV format have identical
-// uncompressed texel size but belong to incompatible DXGI format families (e.g.
-// R32_UINT/R32_TYPELESS UAV sampled as R9G9B9E5_SHAREDEXP SRV), requiring a
-// buffer-mediated GPU bit-copy to a typed alias twin texture.
-// Strictly requires a genuine GPU-written target (not ordinary CPU-uploaded/UI
-// textures) and genuinely distinct DXGI format families.
+inline bool IsSrgbLinearFormatPair(DXGI_FORMAT a, DXGI_FORMAT b) noexcept
+{
+    auto pairMatch = [a, b](DXGI_FORMAT x, DXGI_FORMAT y) noexcept {
+        return (a == x && b == y) || (a == y && b == x);
+    };
+    return pairMatch(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ||
+           pairMatch(DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) ||
+           pairMatch(DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) ||
+           pairMatch(DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB) ||
+           pairMatch(DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC2_UNORM_SRGB) ||
+           pairMatch(DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM_SRGB) ||
+           pairMatch(DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB);
+}
+
+// Returns true when a live native GPU-written texture and a requested SRV format
+// have identical texel or 4x4 BC block storage size but cannot be viewed directly
+// on desktop D3D12 (e.g. R32_UINT -> R9G9B9E5_SHAREDEXP, BC3 -> BC7, BC1 -> BC4,
+// or non-typeless UNORM <-> UNORM_SRGB fallback), requiring a buffer-mediated GPU
+// bit-copy to a typed alias twin texture.
 inline bool NeedsCrossFormatGpuAliasTwin(
     DXGI_FORMAT nativeFmt,
     DXGI_FORMAT desiredSrvFmt,
@@ -265,12 +307,23 @@ inline bool NeedsCrossFormatGpuAliasTwin(
     if (IsStandInFormatAlias(nativeFmt, desiredSrvFmt)) {
         return false;
     }
+    const bool srcBc = IsBlockCompressedDxgiFormat(nativeFmt);
+    const bool dstBc = IsBlockCompressedDxgiFormat(desiredSrvFmt);
+    if (srcBc != dstBc) {
+        return false;
+    }
     const DXGI_FORMAT srcFamily = CrossFormatAliasFamily(nativeFmt);
     const DXGI_FORMAT dstFamily = CrossFormatAliasFamily(desiredSrvFmt);
-    if (srcFamily == DXGI_FORMAT_UNKNOWN ||
-        dstFamily == DXGI_FORMAT_UNKNOWN ||
-        srcFamily == dstFamily) {
+    if (srcFamily == DXGI_FORMAT_UNKNOWN || dstFamily == DXGI_FORMAT_UNKNOWN) {
         return false;
+    }
+    if (srcFamily == dstFamily) {
+        // Same family on a non-typeless resource: only twin when preserving an sRGB
+        // view cast that desktop D3D12 would otherwise drop on a typed resource.
+        if (IsTypelessFormat(nativeFmt) || !IsSrgbLinearFormatPair(nativeFmt, desiredSrvFmt)) {
+            return false;
+        }
+        return ReconcileTextureSrvFormat(nativeFmt, desiredSrvFmt) != desiredSrvFmt;
     }
     const bool srcBgra = (srcFamily == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
                           srcFamily == DXGI_FORMAT_B8G8R8X8_TYPELESS);
@@ -281,9 +334,9 @@ inline bool NeedsCrossFormatGpuAliasTwin(
     if ((srcBgra && dstRgba) || (srcRgba && dstBgra) || (srcBgra && dstBgra)) {
         return false;
     }
-    const UINT srcBpp = TextureFormatBytesPerPixel(nativeFmt);
-    const UINT dstBpp = TextureFormatBytesPerPixel(desiredSrvFmt);
-    if (srcBpp == 0u || srcBpp != dstBpp) {
+    const UINT srcBlockBytes = TextureFormatBlockBytes(nativeFmt);
+    const UINT dstBlockBytes = TextureFormatBlockBytes(desiredSrvFmt);
+    if (srcBlockBytes == 0u || srcBlockBytes != dstBlockBytes) {
         return false;
     }
     return ReconcileTextureSrvFormat(nativeFmt, desiredSrvFmt) != desiredSrvFmt;

@@ -1985,7 +1985,6 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
             if (resolved.native) {
                 if (resolved.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
                     !(resolved.desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
-                    (resolved.offset % elemBytes) == 0ull &&
                     resolved.offset <= resolved.desc.Width &&
                     viewRequiredBytes <= resolved.desc.Width - resolved.offset) {
                     D3D12_HEAP_PROPERTIES heapProps{};
@@ -1993,13 +1992,48 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                         SUCCEEDED(resolved.native->GetHeapProperties(&heapProps, nullptr));
                     const bool isReadbackHeap = gotHeapProps && heapProps.Type == D3D12_HEAP_TYPE_READBACK;
                     if (!isReadbackHeap) {
-                        // Always keep views on their registered native buffer: uma_buffer_refresh
-                        // syncs CPU title writes into DEFAULT buffers and GPU UAV writes stay visible.
-                        return finishBufferSrv(
-                            std::move(resolved.native),
-                            effectiveFirstElement + (resolved.offset / elemBytes),
-                            effectiveNumElements, effectiveNumElements, resolved.offset, false,
-                            resolved.exactBase ? bufExact_ : bufInterval_);
+                        if ((resolved.offset % elemBytes) == 0ull) {
+                            // Always keep views on their registered native buffer: uma_buffer_refresh
+                            // syncs CPU title writes into DEFAULT buffers and GPU UAV writes stay visible.
+                            return finishBufferSrv(
+                                std::move(resolved.native),
+                                effectiveFirstElement + (resolved.offset / elemBytes),
+                                effectiveNumElements, effectiveNumElements, resolved.offset, false,
+                                resolved.exactBase ? bufExact_ : bufInterval_);
+                        }
+                        // Unaligned offset into a registered DEFAULT/UPLOAD buffer (e.g. +8 into a
+                        // 16-byte structured/raw table): emit a 4-byte-aligned RAW SRV on the live
+                        // native buffer so DecodePendingRawSrvSnapshot routes it through a live GPU
+                        // unaligned-raw shadow copy rather than falling back to stale UmaBufferSlabPool.
+                        const UINT64 totalOffBytes =
+                            resolved.offset + effectiveFirstElement * elemBytes;
+                        const UINT64 viewSpanBytes =
+                            static_cast<UINT64>(effectiveNumElements) * elemBytes;
+                        const bool isStructuredOrRaw =
+                            (effectiveStride > 0u) ||
+                            ((effectiveFlags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u);
+                        if (isStructuredOrRaw &&
+                            ((totalOffBytes & 3ull) == 0ull) &&
+                            ((viewSpanBytes & 3ull) == 0ull) &&
+                            viewSpanBytes > 0ull &&
+                            (viewSpanBytes / 4ull) <= static_cast<UINT64>(UINT_MAX)) {
+                            out.resource = std::move(resolved.native);
+                            out.useDefaultDesc = false;
+                            out.desc = {};
+                            out.desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                            out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                            out.desc.Shader4ComponentMapping = mapping;
+                            out.desc.Buffer.FirstElement = totalOffBytes / 4ull;
+                            out.desc.Buffer.NumElements = static_cast<UINT>(viewSpanBytes / 4ull);
+                            out.desc.Buffer.StructureByteStride = 0u;
+                            out.desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                            srv_backing::SetDecodedBufferMeta(
+                                outBufMeta, titleAddr, resByteSize, effectiveFirstElement,
+                                effectiveNumElements, effectiveStride, effectiveFlags,
+                                resolved.offset, false);
+                            (resolved.exactBase ? bufExact_ : bufInterval_).fetch_add(1u, std::memory_order_relaxed);
+                            return S_OK;
+                        }
                     }
                 }
             } else if (resolved.proxy &&
@@ -2420,7 +2454,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
                     (reqResWidth == 0ull || resolved.desc.Width == reqResWidth) &&
                     (reqResHeight == 0u || resolved.desc.Height == reqResHeight) &&
                     (reqResDepthOrArray == 0u || resolved.desc.DepthOrArraySize == reqResDepthOrArray) &&
-                    (reqResMips == 0u || resolved.desc.MipLevels == reqResMips);
+                    (reqResMips == 0u || resolved.desc.MipLevels >= reqResMips);
                 const bool canCopyPackedHdr = hdrMode == PackedHdrSrvMode::BitCopy &&
                     matchesGeometry && !isMsaaOrDepthSrv && CanCopyPackedHdrSrv(resolved.desc);
                 const bool canCopyOtherAlias = hdrMode == PackedHdrSrvMode::Default &&

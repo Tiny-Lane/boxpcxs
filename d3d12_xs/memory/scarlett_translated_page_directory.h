@@ -174,6 +174,9 @@ public:
         std::unordered_map<uint64_t, std::shared_ptr<const void>> pages;
         // Address -> header-confirmed at recording (submission rechecks every candidate).
         std::unordered_map<uint64_t, bool> packedSourceCandidates;
+        // 4 KiB-aligned upload/instance buffer keys already scanned for TLAS BLAS pointers.
+        std::unordered_set<uint64_t> scannedUploadPages;
+        bool hasBvhSizeQuery = false;
         std::vector<ID3D12DescriptorHeap*> heaps;
         struct PreparedWindow {
             uint64_t endPage = 0ull;

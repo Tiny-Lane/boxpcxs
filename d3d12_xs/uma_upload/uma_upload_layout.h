@@ -54,7 +54,7 @@ inline constexpr XG_SWIZZLE_MODE ResolveScarlettSwizzleMode(
         return XG_SWIZZLE_MODE_LINEAR;
     }
     if ((scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u) {
-        return XG_SWIZZLE_MODE_64KB_Z;
+        return XG_SWIZZLE_MODE_64KB_Z_X;
     }
     if ((scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0u) {
         return XG_SWIZZLE_MODE_64KB_R_X;

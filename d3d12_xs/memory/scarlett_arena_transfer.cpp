@@ -560,6 +560,7 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
             RecordingReferences* refs = nullptr;
             uint64_t address = 0ull;
             uint64_t size = 0ull;
+            uint64_t headerQword = 0ull;
         };
         std::vector<PackedCandidate> packedCandidates;
         for (auto* refs : recordings) {
@@ -573,7 +574,7 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
                 if (IsNativeTitlePageLocked(page)) {
                     continue;
                 }
-                packedCandidates.push_back({refs, address, 0ull});
+                packedCandidates.push_back({refs, address, 0ull, 0ull});
             }
         }
         if (!packedCandidates.empty()) {
@@ -585,6 +586,7 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
                 for (auto& cand : packedCandidates) {
                     const auto hdr = ProbePackedSourceUnlocked(cand.address);
                     cand.size = hdr.valid ? hdr.byteLength : 0ull;
+                    cand.headerQword = hdr.valid ? hdr.rawHeader : 0ull;
                 }
             }
             if (!initialized || shuttingDown) {
@@ -599,7 +601,8 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
                     continue;
                 }
                 const HRESULT mapHr = MapPackedSource(
-                    lock, cand.address, cand.size, cand.refs, true, &submissionRoArmBudget);
+                    lock, cand.address, cand.size, cand.refs, true, &submissionRoArmBudget,
+                    cand.headerQword, /*submissionForceWhole=*/true);
                 if (FAILED(mapHr)) {
                     sync_diag::Note(
                         sync_diag::ArenaFailure, page, 6, cand.size, static_cast<DWORD>(mapHr));

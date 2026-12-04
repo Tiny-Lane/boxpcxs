@@ -332,14 +332,25 @@ bool TestAllocStatsTransferAndVirtualAlloc(const XMemExports& api) {
           afterXfer.GameLimit == stats.GameLimit - kTransfer,
           "XMemTransferMemory GameLimit decrement");
 
+    constexpr uintptr_t kVaCeiling128GiB = 1ULL << 37u;
     constexpr uintptr_t kVaCeiling40Bit = 1ULL << 40u;
     void* v64 = api.XMemVirtualAlloc(
         nullptr, 256u * 1024u,
         MEM_RESERVE | MEM_COMMIT | kXboxMemGraphics | kXboxMem64kPages | kXboxMemTitleOverride,
         0x7003ull, PAGE_READWRITE | kXboxPageGpuCoherent | kXboxPageGpuReadOnly);
     CHECK(v64 != nullptr && (reinterpret_cast<uintptr_t>(v64) % kPage64KiB) == 0u &&
+          reinterpret_cast<uintptr_t>(v64) + 256u * 1024u <= kVaCeiling128GiB &&
           reinterpret_cast<uintptr_t>(v64) + 256u * 1024u <= kVaCeiling40Bit,
-          "XMemVirtualAlloc 64KiB align & 40-bit VA ceiling");
+          "XMemVirtualAlloc 64KiB align & 128 GiB page-directory VA ceiling");
+    void* vTopDown = api.XMemVirtualAlloc(
+        nullptr, 256u * 1024u,
+        MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN,
+        kXboxXMemGraphics, PAGE_READWRITE | kXboxPageGpuReadWrite);
+    CHECK(vTopDown != nullptr &&
+          reinterpret_cast<uintptr_t>(vTopDown) >= 0x100000000ull &&
+          reinterpret_cast<uintptr_t>(vTopDown) + 256u * 1024u <= kVaCeiling128GiB,
+          "MEM_TOP_DOWN graphics allocation must remain below 128 GiB directory ceiling");
+    CHECK(VirtualFree(vTopDown, 0, MEM_RELEASE), "release top-down graphics VA");
     XMemBasicInformation mbi{};
     CHECK(api.XMemVirtualQuery(GetCurrentProcess(), v64, &mbi) && mbi.State == MEM_COMMIT &&
           mbi.XMemFlags == 0x7003ull && (mbi.Protect & 0xffu) == PAGE_READWRITE &&

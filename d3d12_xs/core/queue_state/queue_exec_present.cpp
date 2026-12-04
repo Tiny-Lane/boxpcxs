@@ -8,6 +8,7 @@
 #include "../../scarlett_fence.h"
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../memory/scarlett_texture_readback.h"
+#include "../../memory/scarlett_resource_pool_core.h"
 #include "../../memory/scarlett_write_watch_journal.h"
 #include "../../memory/scarlett_translated_page_directory.h"
 #include "../../memory/scarlett_mapped_identity.h"
@@ -49,6 +50,132 @@ std::shared_ptr<pc_compat::ScarlettDescriptorBridge> LockExecDescriptorBridge() 
     }
     std::lock_guard<std::mutex> lock(g_presentDescBridgeMutex);
     return g_presentDescBridge.lock();
+}
+
+struct SelectiveUavAfterRecording {
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<pc_compat::pool_core::ResourcePoolLeaseToken> lease;
+};
+
+std::mutex g_selectiveUavPoolsMutex;
+std::unordered_map<const ScarlettCommandQueue*, std::unique_ptr<pc_compat::pool_core::CommandRecorderPool>>
+    g_selectiveUavPools;
+
+void ForgetSelectiveUavAfterQueue(const ScarlettCommandQueue* queue) noexcept
+{
+    std::unique_ptr<pc_compat::pool_core::CommandRecorderPool> doomed;
+    {
+        std::lock_guard<std::mutex> lock(g_selectiveUavPoolsMutex);
+        const auto it = g_selectiveUavPools.find(queue);
+        if (it != g_selectiveUavPools.end()) {
+            doomed = std::move(it->second);
+            g_selectiveUavPools.erase(it);
+        }
+    }
+    if (doomed) {
+        doomed->Clear();
+    }
+}
+
+bool TryRecordSelectiveUavAfterList(
+    const ScarlettCommandQueue* queue,
+    ID3D12Device* device,
+    D3D12_COMMAND_LIST_TYPE listType,
+    std::span<const pc_compat::PlacedBufferReadback> readbacks,
+    SelectiveUavAfterRecording& out) noexcept
+try
+{
+    out = {};
+    if (!queue || !device ||
+        (listType != D3D12_COMMAND_LIST_TYPE_DIRECT &&
+         listType != D3D12_COMMAND_LIST_TYPE_COMPUTE)) {
+        return false;
+    }
+    size_t deferredCount = 0u;
+    for (const auto& rb : readbacks) {
+        if (rb.deferAfterCopyToSubmit && rb.source && rb.readback && rb.rowBytes > 0u) {
+            ++deferredCount;
+        }
+    }
+    if (deferredCount == 0u) {
+        return false;
+    }
+
+    pc_compat::pool_core::CommandRecorderPool* pool = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_selectiveUavPoolsMutex);
+        auto& slot = g_selectiveUavPools[queue];
+        if (!slot) {
+            slot = std::make_unique<pc_compat::pool_core::CommandRecorderPool>(16u);
+        }
+        pool = slot.get();
+    }
+    if (!pool || FAILED(pool->Acquire(device, listType, out.allocator, out.list, out.lease)) ||
+        !out.allocator || !out.list) {
+        out = {};
+        return false;
+    }
+
+    std::vector<ID3D12Resource*> uniqueSources;
+    uniqueSources.reserve(deferredCount);
+    std::vector<D3D12_RESOURCE_BARRIER> preBarriers;
+    std::vector<D3D12_RESOURCE_BARRIER> postBarriers;
+    preBarriers.reserve(deferredCount + 1u);
+    postBarriers.reserve(deferredCount);
+
+    D3D12_RESOURCE_BARRIER uavBarrier{};
+    uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    uavBarrier.UAV.pResource = nullptr;
+    preBarriers.push_back(uavBarrier);
+
+    for (const auto& rb : readbacks) {
+        if (!rb.deferAfterCopyToSubmit || !rb.source || !rb.readback || rb.rowBytes == 0u) {
+            continue;
+        }
+        ID3D12Resource* const src = rb.source.Get();
+        if (std::find(uniqueSources.begin(), uniqueSources.end(), src) == uniqueSources.end()) {
+            uniqueSources.push_back(src);
+            D3D12_RESOURCE_BARRIER toCopy{};
+            toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            toCopy.Transition.pResource = src;
+            toCopy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            toCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+            toCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            preBarriers.push_back(toCopy);
+
+            D3D12_RESOURCE_BARRIER toCommon = toCopy;
+            toCommon.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            toCommon.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+            postBarriers.push_back(toCommon);
+        }
+    }
+
+    out.list->ResourceBarrier(static_cast<UINT>(preBarriers.size()), preBarriers.data());
+    for (const auto& rb : readbacks) {
+        if (!rb.deferAfterCopyToSubmit || !rb.source || !rb.readback || rb.rowBytes == 0u) {
+            continue;
+        }
+        out.list->CopyBufferRegion(
+            rb.readback.Get(), rb.hostFootprint.Offset,
+            rb.source.Get(), rb.destinationOffset, rb.rowBytes);
+    }
+    if (!postBarriers.empty()) {
+        out.list->ResourceBarrier(static_cast<UINT>(postBarriers.size()), postBarriers.data());
+    }
+    if (FAILED(out.list->Close())) {
+        out = {};
+        return false;
+    }
+    if (out.lease) {
+        out.lease->MarkClosed(true);
+    }
+    return true;
+}
+catch (...)
+{
+    out = {};
+    return false;
 }
 
 // Dynamic descriptor-table pool slots only return when fence-tracked keepAlive
@@ -705,6 +832,7 @@ ULONG STDMETHODCALLTYPE ScarlettCommandQueue::Release(ScarlettCommandQueue* self
         HeldQueueHub::Instance().FlushQueue(self, /*eraseAfter=*/true);
         GpuValueSyncHub::Instance().ForgetQueue(self);
         QueueWritebackTimeline::Instance().ForgetQueue(self);
+        ForgetSelectiveUavAfterQueue(self);
         // Keep the queue identity stable until native retirement is finished.
         const auto retiringQueue = self->desktop;
         delete self;
@@ -2101,18 +2229,56 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 }
                 pc_compat::ScarlettTranslatedPageDirectory::ArenaReadbackBatch rawArenaReadbacks;
                 size_t rawArenaReadbackCount = 0u;
+                bool batchHasBvhSizeQuery = false;
+                for (const auto* rec : slotRecordings) {
+                    if (rec && rec->hasBvhSizeQuery) {
+                        batchHasBvhSizeQuery = true;
+                        break;
+                    }
+                }
                 if (SUCCEEDED(result) && slotMemory && !rawWritePages.empty() && !IsDeviceRemovedObserved()) {
                     const HRESULT rawHr = slotMemory->PrepareArenaReadback(queueType, rawWritePages, rawArenaReadbacks);
                     if (FAILED(rawHr)) result = rawHr;
                     else if (rawHr == S_OK) {
                         rawArenaReadbackCount = rawArenaReadbacks.records.size();
                         for (auto& rb : rawArenaReadbacks.records) {
+                            if (batchHasBvhSizeQuery) {
+                                rb.urgentSyncPublish = true;
+                                rb.notifyUmaDirtyOnPublish = true;
+                            }
                             placedBufferReadbacks.push_back(std::move(rb));
                         }
                         rawArenaReadbacks.records.clear();
                     }
                 }
+                SelectiveUavAfterRecording selectiveUavAfter{};
+                if (SUCCEEDED(result) && !placedBufferReadbacks.empty() && !IsDeviceRemovedObserved()) {
+                    bool anyDeferredSelective = false;
+                    for (const auto& rb : placedBufferReadbacks) {
+                        if (rb.deferAfterCopyToSubmit) {
+                            anyDeferredSelective = true;
+                            break;
+                        }
+                    }
+                    if (anyDeferredSelective &&
+                        !TryRecordSelectiveUavAfterList(
+                            self, queueDesktopDevice, queueType, placedBufferReadbacks, selectiveUavAfter)) {
+                        // Drop unrecorded deferred selective readbacks cleanly instead of failing submission.
+                        std::erase_if(placedBufferReadbacks, [](const pc_compat::PlacedBufferReadback& rb) noexcept {
+                            return rb.deferAfterCopyToSubmit;
+                        });
+                    }
+                }
+                bool hasUrgentSyncReadback = false;
+                for (const auto& rb : placedBufferReadbacks) {
+                    if (rb.urgentSyncPublish) {
+                        hasUrgentSyncReadback = true;
+                        break;
+                    }
+                }
                 const bool hasRawArenaReadbacks = static_cast<bool>(rawArenaReadbacks.after.list);
+                const bool hasSelectiveUavAfter = static_cast<bool>(selectiveUavAfter.list);
+                const bool hasAnyAfterSnapshot = hasRawArenaReadbacks || hasSelectiveUavAfter;
                 const bool hasDeferredWrites = !deferredCompletionWrites.empty();
                 const bool hasDeferredWrites32 = !deferredWrites32.empty();
                 const bool hasPlacedReadbacks = !placedBufferReadbacks.empty();
@@ -2176,6 +2342,16 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                      if (publishHr == S_OK && i < writeEpochs.size() && writeEpochs[i] != 0ull) {
                                          pc_compat::GpuWrittenResourceTracker::Instance().RecordReadbackPublished(
                                              readback.source.Get(), writeEpochs[i]);
+                                     }
+                                     if (publishHr == S_OK && readback.notifyUmaDirtyOnPublish &&
+                                         readback.titleBacking != nullptr) {
+                                         const UINT64 landedSpan = readback.DestinationSpan();
+                                         if (landedSpan > 0ull) {
+                                             MarkDirectStorageDirtyRange(
+                                                 static_cast<UINT64>(reinterpret_cast<UINT_PTR>(readback.titleBacking)) +
+                                                     readback.destinationOffset,
+                                                 landedSpan);
+                                         }
                                      }
                                     static std::atomic<uint64_t> s_placedFootprintReadbackTrace{0};
                                     if (pc_compat::ShouldSampleHotTrace(s_placedFootprintReadbackTrace, FAILED(publishHr))) {
@@ -2275,12 +2451,15 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             prologues[prologueCount++] = umaBufferUpload.list.Get();
                         }
                     }
-                    const bool submitSnapshotAfterTimestamp = hasRawArenaReadbacks && anyTimestamps;
-                    const bool appendSnapshot = hasRawArenaReadbacks && !anyTimestamps;
-                    if (SUCCEEDED(result) && native.size() > UINT_MAX - prologueCount - static_cast<UINT>(appendSnapshot)) {
+                    const bool submitSnapshotAfterTimestamp = hasAnyAfterSnapshot && anyTimestamps;
+                    const bool appendSnapshot = hasAnyAfterSnapshot && !anyTimestamps;
+                    const UINT appendSnapshotCount =
+                        static_cast<UINT>(hasRawArenaReadbacks && !anyTimestamps) +
+                        static_cast<UINT>(hasSelectiveUavAfter && !anyTimestamps);
+                    if (SUCCEEDED(result) && native.size() > UINT_MAX - prologueCount - appendSnapshotCount) {
                         result = E_OUTOFMEMORY;
                     }
-                    if (SUCCEEDED(result) && (prologueCount || upload.nativeLifetime)) {
+                    if (SUCCEEDED(result) && (prologueCount || upload.nativeLifetime || appendSnapshot)) {
                         try {
                             // Native raw UAVs must survive the consumer fence,
                             // including read-only batches with no upload list.
@@ -2291,16 +2470,27 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             retain(upload.keepAlive);
                             retain(rawArenaReadbacks.before.keepAlive);
                             retain(umaBufferUpload.keepAlive);
-                            native.insert(native.begin(), prologues.begin(), prologues.begin() + prologueCount);
-                            decayAfter.insert(decayAfter.begin(), prologueCount, 0u);
-                            if (anyTimestamps) timestamps.insert(timestamps.begin(), prologueCount, nullptr);
+                            if (prologueCount > 0u) {
+                                native.insert(native.begin(), prologues.begin(), prologues.begin() + prologueCount);
+                                decayAfter.insert(decayAfter.begin(), prologueCount, 0u);
+                                if (anyTimestamps) timestamps.insert(timestamps.begin(), prologueCount, nullptr);
+                            }
                             if (appendSnapshot) {
-                                // Submit the post-snapshot after buffer decay, but
-                                // use one retirement marker for the entire batch.
+                                // Submit post-snapshots after buffer decay, using
+                                // one retirement marker for the entire batch.
                                 if (!decayAfter.empty()) decayAfter.back() = 1u;
-                                native.push_back(rawArenaReadbacks.after.list.Get());
-                                decayAfter.push_back(1u);
-                                retain(rawArenaReadbacks.after.keepAlive);
+                                if (hasRawArenaReadbacks) {
+                                    native.push_back(rawArenaReadbacks.after.list.Get());
+                                    decayAfter.push_back(1u);
+                                    retain(rawArenaReadbacks.after.keepAlive);
+                                }
+                                if (hasSelectiveUavAfter) {
+                                    native.push_back(selectiveUavAfter.list.Get());
+                                    decayAfter.push_back(1u);
+                                    tlExecScratch.PushUniqueKeepAlive(selectiveUavAfter.list.Get());
+                                    tlExecScratch.PushUniqueKeepAlive(selectiveUavAfter.allocator.Get());
+                                    tlExecScratch.PushUniqueKeepAlive(selectiveUavAfter.lease.Get());
+                                }
                             }
                         } catch (const std::bad_alloc&) {
                             result = E_OUTOFMEMORY;
@@ -2321,11 +2511,30 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             /*keepAliveAlreadyDeduplicated=*/true, subTimingsPtr,
                             completionFenceOut, &readbackOrder.nativeExecuted, prologueCount);
                         if (submitSnapshotAfterTimestamp && SUCCEEDED(result)) {
-                            ID3D12CommandList* after = rawArenaReadbacks.after.list.Get();
+                            std::array<ID3D12CommandList*, 2u> afterLists{};
+                            UINT afterListCount = 0u;
+                            std::vector<IUnknown*> afterKeepAlive;
+                            if (hasRawArenaReadbacks) {
+                                afterLists[afterListCount++] = rawArenaReadbacks.after.list.Get();
+                                afterKeepAlive.insert(
+                                    afterKeepAlive.end(),
+                                    rawArenaReadbacks.after.keepAlive.begin(),
+                                    rawArenaReadbacks.after.keepAlive.end());
+                            }
+                            if (hasSelectiveUavAfter) {
+                                afterLists[afterListCount++] = selectiveUavAfter.list.Get();
+                                afterKeepAlive.push_back(selectiveUavAfter.list.Get());
+                                if (selectiveUavAfter.allocator) {
+                                    afterKeepAlive.push_back(selectiveUavAfter.allocator.Get());
+                                }
+                                if (selectiveUavAfter.lease) {
+                                    afterKeepAlive.push_back(selectiveUavAfter.lease.Get());
+                                }
+                            }
                             UINT64 afterFence = 0;
                             bool afterExecuted = false;
-                            result = self->submission.ExecuteWithCompletion(1u, &after,
-                                std::move(completionOpts), &afterFence, rawArenaReadbacks.after.keepAlive,
+                            result = self->submission.ExecuteWithCompletion(afterListCount, afterLists.data(),
+                                std::move(completionOpts), &afterFence, afterKeepAlive,
                                 false, false, subTimingsPtr, &afterExecuted);
                             if (afterExecuted) completionFence = afterFence;
                             completionAttached = SUCCEEDED(result) && afterFence != 0ull;
@@ -2429,6 +2638,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 readbackOrder.Finish(completionAttached, result);
                 if (writebackSubmitLock.owns_lock()) {
                     writebackSubmitLock.unlock();
+                }
+                if (submitted && completionAttached && hasUrgentSyncReadback && !IsDeviceRemovedObserved()) {
+                    (void)writebackTimeline.EnsureLanded(250u);
                 }
                 const UINT64 submitEnd = phaseProfileEnabled ? queryNowTicks() : 0ull;
 

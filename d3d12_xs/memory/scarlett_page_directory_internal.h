@@ -767,7 +767,15 @@ struct ScarlettTranslatedPageDirectory::Impl {
         uint64_t bytes,
         RecordingReferences* refs,
         bool retryRefused = false,
-        uint32_t* remainingRoArmBudget = nullptr);
+        uint32_t* remainingRoArmBudget = nullptr,
+        uint64_t headerQword = 0ull,
+        bool submissionForceWhole = false);
+    void ScanUploadBufferForBlasPointers(
+        std::unique_lock<std::mutex>& lock,
+        uint64_t address,
+        uint64_t frameIndex,
+        RecordingReferences* refs,
+        uint32_t* remainingRoArmBudget);
     [[nodiscard]] bool HasMappedFaultEntriesLocked() const noexcept;
     uint32_t DrainFaultPagesLocked(std::vector<uint64_t>& outPages, uint32_t maxPages);
     void ServiceFaultPagesLocked(
@@ -906,6 +914,13 @@ struct ScarlettTranslatedPageDirectory::Impl {
     std::unordered_map<uint64_t, FreeArenaSlot> mirrorByPfn;
     std::unordered_map<uint64_t, HeldArenaPage> heldArenaPages;
     std::unordered_map<uint64_t, BvhOutputCompletion> arenaBvhCompletions;
+    struct TrackedPackedSource {
+        uint64_t headerQword = 0ull;
+        uint64_t byteLength = 0ull;
+        uint64_t lastFrame = 0ull;
+    };
+    static constexpr uint64_t kPackedReuploadGapFrames = 8ull;
+    std::unordered_map<uint64_t, TrackedPackedSource> trackedPackedSources;
     std::vector<uint64_t> arenaPageOrder;
     size_t arenaSweepCursor = 0u;
     std::vector<uint64_t> dirtyArenaPages;

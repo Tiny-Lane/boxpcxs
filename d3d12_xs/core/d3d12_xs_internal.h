@@ -842,6 +842,17 @@ void RestoreShadingRateAfterInternalBlit(ScarlettCommandList* list) noexcept;
 size_t BeginSmallSlotMemoryReadback(ScarlettCommandList* list, UINT64 titleAddress) noexcept;
 void FinishSmallSlotMemoryReadback(ScarlettCommandList* list, size_t index) noexcept;
 
+// Selective compute-UAV GPU->CPU readback (deduplicated per command list with
+// submission-time epilogue snapshot) and intra-list cross-alias propagation
+// for coherent/non-WC buffers (<= 1 MiB), small WC buffers (<= 256 KiB), and
+// cross-aliased placed copies (< 1 MiB).
+void PrepareSelectiveComputeUavReadbacks(
+    ScarlettCommandList* list,
+    std::span<ID3D12Resource* const> uavResources) noexcept;
+void PropagateSelectiveComputeUavCrossAliases(
+    ScarlettCommandList* list,
+    std::span<ID3D12Resource* const> uavResources) noexcept;
+
 namespace cmdlist3d {
 void AppendUmaMaterialTelemetryFields(std::string& out) noexcept;
 } // namespace cmdlist3d

@@ -1353,8 +1353,13 @@ void ClearUnorderedAccessViewImpl(
                 }
             }
             if (!synced && shadowEntry.isDepthStencil) {
-                if (tempBoundHeaps && prevCount > 0u) {
-                    self->desktop->SetDescriptorHeaps(prevCount, prevHeaps.data());
+                if (tempBoundHeaps) {
+                    if (prevCount > 0u) {
+                        self->desktop->SetDescriptorHeaps(prevCount, prevHeaps.data());
+                    }
+                    self->desktopGraphicsRootClobbered = true;
+                    self->desktopGfxCache.InvalidateHeapsAndRoot();
+                    self->computeRecording.InvalidateDesktopPipeline();
                 }
                 self->RecordFailure(opName, vtableSlot, callerAddr, DXGI_ERROR_UNSUPPORTED, numRects);
                 return;
@@ -1421,8 +1426,13 @@ void ClearUnorderedAccessViewImpl(
             const HRESULT hr = EnsureClearTextureState(*self, *targetRes,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             if (FAILED(hr)) {
-                if (tempBoundHeaps && prevCount > 0u) {
-                    self->desktop->SetDescriptorHeaps(prevCount, prevHeaps.data());
+                if (tempBoundHeaps) {
+                    if (prevCount > 0u) {
+                        self->desktop->SetDescriptorHeaps(prevCount, prevHeaps.data());
+                    }
+                    self->desktopGraphicsRootClobbered = true;
+                    self->desktopGfxCache.InvalidateHeapsAndRoot();
+                    self->computeRecording.InvalidateDesktopPipeline();
                 }
                 self->RecordFailure(opName, vtableSlot, callerAddr, hr);
                 return;
@@ -1456,6 +1466,7 @@ void ClearUnorderedAccessViewImpl(
             self->activeDesktopDescriptorHeapCount = 1u;
         }
         self->desktopGraphicsRootClobbered = true;
+        self->desktopGfxCache.InvalidateHeapsAndRoot();
         self->computeRecording.InvalidateDesktopPipeline();
     }
 }

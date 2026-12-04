@@ -15,7 +15,9 @@
 #include "../translated/translated_pipeline_library.h"
 #include "../translated/translated_runtime_helpers.h"
 
+#include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <memory>
 #include <new>
@@ -369,6 +371,70 @@ UINT EffectivePlanRtvCount(const cache::TranslatedGraphicsPlan& plan) noexcept
         --count;
     }
     return count;
+}
+
+// Identifies active-3D offscreen color-RT bake passes (decoration/character/
+// material/decal/atlas/cubemap/LUT bakes) while excluding loading/UI, main 3D
+// GBuffer, depth-only shadow, and standard 16:9 screen/swapchain/post passes
+// so explicit small-table bakes flush referenced deferred textures synchronously.
+bool IsOffscreenTextureBakeDraw(
+    const ScarlettCommandList& list,
+    const cache::TranslatedGraphicsPlan& plan) noexcept
+{
+    if (!list.activePassShared ||
+        (list.activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed) == 0u &&
+         list.activePassShared->translatedMeshDrawsThisFrame.load(std::memory_order_relaxed) == 0u &&
+         list.activePassShared->translated3dDrawsThisFrame.load(std::memory_order_relaxed) == 0u)) {
+        return false;
+    }
+    const UINT effectiveRtvCount = EffectivePlanRtvCount(plan);
+    const UINT boundRtvCount = (std::min)(
+        list.clearAttachments.count,
+        static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
+    const UINT bindRtvCount = (std::min)(boundRtvCount, effectiveRtvCount);
+    if (bindRtvCount == 0u) {
+        return false;
+    }
+    const bool hasDsv = (plan.dsvFormat != DXGI_FORMAT_UNKNOWN &&
+                         list.clearAttachments.depth.resource != nullptr);
+    // Main 3D scene GBuffer passes bind depth alongside >= 3 color targets.
+    if (hasDsv && bindRtvCount >= 3u) {
+        return false;
+    }
+    ID3D12Resource* rt0 = nullptr;
+    for (UINT i = 0u; i < bindRtvCount; ++i) {
+        if (plan.rtvFormats[i] != DXGI_FORMAT_UNKNOWN && list.clearAttachments.color[i].resource) {
+            rt0 = list.clearAttachments.color[i].resource.Get();
+            break;
+        }
+    }
+    if (!rt0) {
+        return false;
+    }
+    const auto& meta = QueryAttachmentMetaCached(list, rt0);
+    const auto& d = meta.desc;
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || d.SampleDesc.Count > 1u) {
+        return false;
+    }
+    const UINT64 w = d.Width;
+    const UINT h = d.Height;
+    if (w == 0ull || h == 0u || w > 4096ull || h > 4096u) {
+        return false;
+    }
+    const bool isPow2 = ((w & (w - 1ull)) == 0ull) && ((h & (h - 1u)) == 0u);
+    const bool isSquare = (w == static_cast<UINT64>(h));
+    if (isPow2 || isSquare) {
+        return true;
+    }
+    if (!hasDsv && w <= 512ull && h <= 512u) {
+        const UINT64 w9 = w * 9ull;
+        const UINT64 h16 = static_cast<UINT64>(h) * 16ull;
+        const bool is16by9 = (w9 <= h16 + 16ull) && (h16 <= w9 + 16ull);
+        if (!is16by9) {
+            return true;
+        }
+    }
+    return false;
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE ResolveBoundRtvHandle(const ScarlettCommandList& list, UINT slot) noexcept
@@ -989,6 +1055,31 @@ try
         scanCompletedNoCbv = scanned && !scan.hasCbvToken;
         scanFoundCbvToken = scan.hasCbvToken;
     }
+    bool flushedBakeTextures = false;
+    if (tableMayAccessTextureSrv &&
+        tableCount <= 64u &&
+        (!scan.valid || scan.hasDeferredUmaTexToken || scan.hasPendingRawToken) &&
+        IsOffscreenTextureBakeDraw(state.list, state.plan)) {
+        if (state.list.descriptors->FlushDeferredTextureRangeForBake(titleHandle, tableCount) > 0u) {
+            flushedBakeTextures = true;
+            if (state.list.descriptors->CpuCopyMirrorEnabled()) {
+                scan.ResetPreservingCapacity();
+                cmdlist_binding_detail::ScanOptComputeTableTokensInto(
+                    titleHandle, tableCount, false, scanPrefix, scan);
+                const bool scanned = scan.valid && !scan.hasNonTokenNonZero;
+                if (scan.valid && scan.prefixTokenCount > 0u) {
+                    preScannedTokens = std::span<const Bridge::CpuMirrorToken>(
+                        scanPrefix.data(), scan.prefixTokenCount);
+                } else {
+                    preScannedTokens = {};
+                }
+                completeTokenScan = scanned && scan.scannedCount == tableCount;
+                populatedEnd = scanned ? scan.populatedEnd : 0u;
+                scanCompletedNoCbv = scanned && !scan.hasCbvToken;
+                scanFoundCbvToken = scan.hasCbvToken;
+            }
+        }
+    }
     D3D12_GPU_DESCRIPTOR_HANDLE native{};
     D3D12_DESCRIPTOR_HEAP_TYPE type{};
     ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease> lease;
@@ -1038,6 +1129,7 @@ try
     // (potentially upgrading them to packed HDR twins or UAV shadows). Only
     // reuse the pre-resolve scan snapshot when no lazy or unknown slots existed.
     const bool postResolveScanFresh =
+        !flushedBakeTextures &&
         scan.valid && !scan.hasLazyToken && !scan.hasPendingRawToken &&
         !scan.hasDeferredUmaTexToken && !scan.hasNonTokenNonZero;
     const cmdlist_binding_detail::OptComputeTableScan* const postScan =
@@ -1456,6 +1548,13 @@ try
         }
     };
 
+    if (IsOffscreenTextureBakeDraw(state.list, state.plan)) {
+        const UINT bakeSpan = (std::max)(req.requiredSpan, halfRequiredSpan);
+        if (bakeSpan > 0u && bakeSpan <= 64u) {
+            (void)state.list.descriptors->FlushDeferredTextureRangeForBake(req.titleHandle, bakeSpan);
+        }
+    }
+
     const char* rivErr = nullptr;
     if (!gfx::PrepareRootIndexedTableScoped(
             req, resolveSpan, retainTable, prepareSourceView, rollback,
@@ -1688,7 +1787,7 @@ try
                 static_cast<unsigned long long>(sample),
                 static_cast<UINT>(type),
                 static_cast<unsigned long long>(
-                    root.gpuVirtualAddress - root.resource->GetGPUVirtualAddress()),
+                    root.resource ? (root.gpuVirtualAddress - root.resource->GetGPUVirtualAddress()) : 0ull),
                 byteBias);
         }
     }
@@ -2314,16 +2413,35 @@ void BindTranslatedOutputAndRasterState(
         cache.viewportValid = true;
     }
 
-    D3D12_RECT defaultScissor{};
+    std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> clampedScissors{};
     UINT scCount = 0u;
     const D3D12_RECT* scData = nullptr;
     if (list.scissorStateSet) {
         scCount = (std::min)(list.lastScissorCount, static_cast<UINT>(list.lastScissors.size()));
-        scData = scCount ? list.lastScissors.data() : nullptr;
+        if (scCount > 0u) {
+            const bool hasRtBounds = (rtW > 0ull && rtH > 0u);
+            const LONG maxW = hasRtBounds
+                ? static_cast<LONG>((std::min)(rtW, static_cast<UINT64>(LONG_MAX)))
+                : LONG_MAX;
+            const LONG maxH = hasRtBounds
+                ? static_cast<LONG>((std::min)(static_cast<UINT64>(rtH), static_cast<UINT64>(LONG_MAX)))
+                : LONG_MAX;
+            for (UINT i = 0u; i < scCount; ++i) {
+                const D3D12_RECT& src = list.lastScissors[i];
+                const LONG l = (std::clamp)(src.left, LONG{0}, maxW);
+                const LONG t = (std::clamp)(src.top, LONG{0}, maxH);
+                const LONG r = (std::clamp)(src.right, l, maxW);
+                const LONG b = (std::clamp)(src.bottom, t, maxH);
+                clampedScissors[i] = {l, t, r, b};
+            }
+            scData = clampedScissors.data();
+        }
     } else if (rtW > 0ull && rtH > 0u) {
-        defaultScissor = {0, 0, static_cast<LONG>(rtW), static_cast<LONG>(rtH)};
+        const LONG maxW = static_cast<LONG>((std::min)(rtW, static_cast<UINT64>(LONG_MAX)));
+        const LONG maxH = static_cast<LONG>((std::min)(static_cast<UINT64>(rtH), static_cast<UINT64>(LONG_MAX)));
+        clampedScissors[0] = {0, 0, maxW, maxH};
         scCount = 1u;
-        scData = &defaultScissor;
+        scData = clampedScissors.data();
     }
     if (!cache.scissorValid || cache.boundScissorCount != scCount ||
         (scCount > 0u && std::memcmp(cache.boundScissors.data(), scData,

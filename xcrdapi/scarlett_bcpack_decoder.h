@@ -9,10 +9,11 @@ namespace pc_compat {
 // =============================================================================
 // Xbox Series X|S (Scarlett) Hardware BCPack Software Decoder (C++20)
 //
-// Decoupled, thread-safe implementation with paths for six Scarlett BCPack
+// Decoupled, thread-safe implementation with paths for all seven Scarlett BCPack
 // formats. Native BC6H/BC7 parity is incomplete; successful decoding alone
 // is not proof of correct output.
 //   - BC1 (0x04, 8B/block,  1 step/block,  12 channels)
+//   - BC2 (0x08, 16B/block, 2 steps/block, 15 channels)
 //   - BC3 (0x0C, 16B/block, 2 steps/block, 12 channels)
 //   - BC4 (0x10, 8B/block,  1 step/block,  12 channels)
 //   - BC5 (0x14, 16B/block, 2 steps/block, 12 channels)
@@ -25,6 +26,7 @@ namespace pc_compat {
 enum class BcPackCodecId : uint8_t {
     Unknown = 0x00u,
     Bc1     = 0x04u,
+    Bc2     = 0x08u,
     Bc3     = 0x0Cu,
     Bc4     = 0x10u,
     Bc5     = 0x14u,

@@ -42,22 +42,22 @@ UINT ScarlettDescriptorBridge::ResolveDynamicSlotCount(UINT translatedCap, UINT 
         return static_cast<UINT>(parsed);
     }();
     const UINT usableSlots = translatedCap - 1u;
-    // Reserve 131,072 dynamic slots on 500k-class split heaps (1.56x observed real-3D
-    // peak while expanding directLimit from 237,855 to 368,927 so title ring tables stay
-    // direct-visible) and 393,216 (cap 524,288) on 1M heaps, while clamping smaller heaps
-    // to half of usableSlots so direct slots stay viable.
+    // Reserve 262,144 dynamic slots on 500k-class split heaps (directLimit = 237,855)
+    // so transient ring descriptor tables above directLimit always receive fence-retained
+    // dynamic leases rather than overwriting direct-visible SRV/UAV descriptors in place.
+    // Reserve 393,216 (cap 524,288) on 1M heaps, and clamp smaller heaps to half.
     UINT maxDynamic = usableSlots / 2u;
     if (translatedCap >= 900000u && translatedCap <= 1048576u) {
         maxDynamic = (std::min)(524288u, usableSlots - 1u);
     } else if (translatedCap >= 450000u && translatedCap <= 512000u) {
-        maxDynamic = (std::min)(131072u, usableSlots - 1u);
+        maxDynamic = (std::min)(262144u, usableSlots - 1u);
     }
     if (configured != 0u) {
         return (std::min)(configured, maxDynamic);
     }
     UINT defaultSlots = 0u;
     if (translatedCap <= 512000u) {
-        defaultSlots = (1u << 17u);
+        defaultSlots = (1u << 18u);
     } else if (translatedCap <= 1048576u) {
         defaultSlots = (1u << 18u) + (1u << 17u);
     } else {

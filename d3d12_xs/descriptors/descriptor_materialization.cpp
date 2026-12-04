@@ -653,7 +653,8 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
                 heap.ClearDeferredTexPending(slot);
             } else {
                 const D3D12_SHADER_RESOURCE_VIEW_DESC nullSrv = MakeNullDeferredTexSrvDesc(res.deferredUmaTex);
-                WriteDeferredSrvToSlotLocked(heap, slot, nullptr, nullSrv);
+                ID3D12Resource* const neutralRes = ResolveNeutralDeferredTexResource(nullSrv.ViewDimension);
+                WriteDeferredSrvToSlotLocked(heap, slot, neutralRes, nullSrv);
                 displacedView = ResetNativeViewLocked(heap, slot);
                 if (!allowDeferredTexCreate) {
                     // Speculative bulk sweep deferred VRAM creation: leave mirror sig at 0

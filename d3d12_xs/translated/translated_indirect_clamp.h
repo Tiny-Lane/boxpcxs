@@ -356,16 +356,15 @@ private:
     HRESULT CreateListScratch(UINT capacityBytes, ListScratch& scratch) noexcept;
     HRESULT EnsurePipeline() noexcept;
     HRESULT EnsureBatchPipeline() noexcept;
-    // Emits merged pre-dispatch barriers (targeted UAV barriers per UAV-capable
-    // input buffer instead of global nullptr drains) and handles optional
+    // Emits merged pre-dispatch barriers (a VA-safe global nullptr UAV barrier
+    // whenever any input requires UAV sync, covering aliased placed views,
+    // UmaRootBufferPool windows, and SLOT_MEMORY writers) and handles optional
     // diagnostic budget reset. Returns true when the caller must reset the
     // budget inline inside its upcoming single-group dispatch.
     bool BeginClampDispatch(
         ID3D12GraphicsCommandList* list,
         ListScratch& scratch,
-        ID3D12Resource* const* syncUavInputs,
-        UINT syncUavInputCount,
-        bool forceGlobalUavSync,
+        bool syncSourceUavBeforeRead,
         bool canInlineBudgetReset) noexcept;
     void EndClampDispatch(ID3D12GraphicsCommandList* list, ListScratch& scratch) noexcept;
     HRESULT EnsureBatchJobTableCapacity(

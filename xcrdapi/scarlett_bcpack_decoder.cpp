@@ -94,22 +94,36 @@ enum class BurstStatus : uint8_t {
 // AVX2/BMI2 emitters can update all 6 endpoints in SIMD and pack RGB565 via single PEXT.
 struct Bc1EmitterState {
     alignas(32) uint64_t ring[256];
+    uint32_t             idxRing[256];
     uint8_t*             outPtr = nullptr;
+};
+
+struct Bc2EmitterState {
+    uint64_t alphaRing[256];
+    uint64_t colorRing[256];
+    uint32_t idxRing[256];
+    uint8_t  evenSym[15]{};
+    uint8_t* outPtr = nullptr;
 };
 
 struct Bc4EmitterState {
     Bc4Preset ring[256];
+    uint64_t  idxRing[256];
     uint8_t*  outPtr = nullptr;
 };
 
 struct Bc3EmitterState {
     Bc3Preset ring[256];
+    uint64_t  idxAlphaRing[256];
+    uint32_t  idxColorRing[256];
     uint8_t   evenSym[12]{};
     uint8_t*  outPtr = nullptr;
 };
 
 struct Bc5EmitterState {
     Bc5Preset ring[256];
+    uint64_t  idx0Ring[256];
+    uint64_t  idx1Ring[256];
     uint8_t   evenSym[12]{};
     uint8_t*  outPtr = nullptr;
 };
@@ -177,6 +191,7 @@ using namespace bcpack_detail;
 #ifndef SCARLETT_BCPACK_AVX2_TU
 // Per-channel base bit widths (verified against decoder_v6.py ALL_BW).
 constexpr uint8_t kBwBc1[12]  = {8u, 8u, 5u, 6u, 5u, 5u, 6u, 5u, 8u, 8u, 8u, 8u};
+constexpr uint8_t kBwBc2[15]  = {4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 5u, 6u, 5u, 8u, 8u};
 constexpr uint8_t kBwBc3[12]  = {4u, 4u, 8u, 6u, 6u, 6u, 6u, 5u, 6u, 5u, 8u, 8u};
 constexpr uint8_t kBwBc4[12]  = {8u, 8u, 8u, 8u, 6u, 6u, 6u, 6u, 6u, 6u, 6u, 6u};
 constexpr uint8_t kBwBc5[12]  = {4u, 4u, 8u, 8u, 6u, 6u, 6u, 6u, 6u, 6u, 6u, 6u};
@@ -252,28 +267,75 @@ constexpr std::array<uint32_t, 256> MakeUnzigU32Table() noexcept {
 }
 constexpr std::array<uint32_t, 256> kUnzigU32 = MakeUnzigU32Table();
 
-constexpr std::array<uint16_t, 256> MakeBc1QlutLo16(const uint8_t qlut[256]) noexcept {
+constexpr uint32_t Bc1WireToLinear2(uint32_t w) noexcept {
+    constexpr uint32_t kInv[4] = {0u, 3u, 1u, 2u};
+    return kInv[w & 3u];
+}
+
+constexpr uint32_t Bc4WireToLinear3(uint32_t w) noexcept {
+    constexpr uint32_t kInv[8] = {0u, 7u, 1u, 2u, 3u, 4u, 5u, 6u};
+    return kInv[w & 7u];
+}
+
+constexpr std::array<uint16_t, 256> MakeBc1LinQlutLo16(const uint8_t qlut[256]) noexcept {
     std::array<uint16_t, 256> out{};
     for (uint32_t i = 0u; i < 256u; ++i) {
         const uint32_t q = qlut[i];
-        out[i] = static_cast<uint16_t>((q & 0x0Fu) | ((q & 0xF0u) << 4u));
+        const uint32_t p0 = Bc1WireToLinear2(q);
+        const uint32_t p1 = Bc1WireToLinear2(q >> 2u);
+        const uint32_t p2 = Bc1WireToLinear2(q >> 4u);
+        const uint32_t p3 = Bc1WireToLinear2(q >> 6u);
+        out[i] = static_cast<uint16_t>(p0 | (p1 << 2u) | (p2 << 8u) | (p3 << 10u));
     }
     return out;
 }
 
-constexpr std::array<uint16_t, 256> MakeBc1QlutHi16(const uint8_t qlut[256]) noexcept {
-    std::array<uint16_t, 256> out{};
+constexpr std::array<uint16_t, 256> MakeBc1LinQlutHi16(const uint8_t qlut[256]) noexcept {
+    std::array<uint16_t, 256> out = MakeBc1LinQlutLo16(qlut);
     for (uint32_t i = 0u; i < 256u; ++i) {
-        const uint32_t q = qlut[i];
-        out[i] = static_cast<uint16_t>(((q & 0x0Fu) << 4u) | ((q & 0xF0u) << 8u));
+        out[i] = static_cast<uint16_t>(out[i] << 4u);
     }
     return out;
 }
 
-constexpr std::array<uint16_t, 256> kBc1QlutLo16      = MakeBc1QlutLo16(kBc1Qlut);
-constexpr std::array<uint16_t, 256> kBc1QlutHi16      = MakeBc1QlutHi16(kBc1Qlut);
-constexpr std::array<uint16_t, 256> kBc3ColorQlutLo16 = MakeBc1QlutLo16(kBc3ColorQlut);
-constexpr std::array<uint16_t, 256> kBc3ColorQlutHi16 = MakeBc1QlutHi16(kBc3ColorQlut);
+constexpr std::array<uint8_t, 64> MakeBc4LinQlut(const uint8_t qlut[64]) noexcept {
+    std::array<uint8_t, 64> out{};
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        const uint32_t q = qlut[i];
+        out[i] = static_cast<uint8_t>(Bc4WireToLinear3(q) | (Bc4WireToLinear3(q >> 3u) << 3u));
+    }
+    return out;
+}
+
+constexpr std::array<uint16_t, 256> kBc1LinQlutLo16      = MakeBc1LinQlutLo16(kBc1Qlut);
+constexpr std::array<uint16_t, 256> kBc1LinQlutHi16      = MakeBc1LinQlutHi16(kBc1Qlut);
+constexpr std::array<uint16_t, 256> kBc3ColorLinQlutLo16 = MakeBc1LinQlutLo16(kBc3ColorQlut);
+constexpr std::array<uint16_t, 256> kBc3ColorLinQlutHi16 = MakeBc1LinQlutHi16(kBc3ColorQlut);
+constexpr std::array<uint8_t, 64>   kBc3AlphaLinQlut     = MakeBc4LinQlut(kBc3AlphaQlut);
+constexpr std::array<uint8_t, 64>   kBc4LinQlut          = MakeBc4LinQlut(kBc4Qlut);
+constexpr std::array<uint8_t, 64>   kBc5LinQlut          = MakeBc4LinQlut(kBc5Qlut);
+#ifndef SCARLETT_BCPACK_AVX2_TU
+constexpr std::array<uint16_t, 256> kBc2ColorLinQlutLo16 = MakeBc1LinQlutLo16(kBc2ColorQlut);
+constexpr std::array<uint16_t, 256> kBc2ColorLinQlutHi16 = MakeBc1LinQlutHi16(kBc2ColorQlut);
+#endif
+
+inline uint32_t SwarAddMod4(uint32_t a, uint32_t b) noexcept {
+    return ((a & 0x55555555u) + (b & 0x55555555u)) ^ ((a ^ b) & 0xAAAAAAAAu);
+}
+
+inline uint32_t SwarLinearToBc1Wire(uint32_t r) noexcept {
+    return ((r >> 1u) & 0x55555555u) | ((r ^ (r << 1u)) & 0xAAAAAAAAu);
+}
+
+inline uint64_t SwarAddMod8(uint64_t a, uint64_t b) noexcept {
+    return ((a & 0x6DB6DB6DB6DBULL) + (b & 0x6DB6DB6DB6DBULL)) ^ ((a ^ b) & 0x924924924924ULL);
+}
+
+inline uint64_t SwarLinearToBc4Wire(uint64_t r) noexcept {
+    const uint64_t nz = (r | (r >> 1u) | (r >> 2u)) & 0x249249249249ULL;
+    const uint64_t s7 = (r & (r >> 1u) & (r >> 2u)) & 0x249249249249ULL;
+    return SwarAddMod8(r, nz + s7);
+}
 
 inline void DecodeIdxDeltas(
     const uint8_t evenSym[16],
@@ -460,10 +522,7 @@ inline uint32_t CalcBlk0Renorms(uint32_t x0, const FastRansTable& tbl) noexcept 
 }
 #endif // !SCARLETT_BCPACK_AVX2_TU
 
-inline void PackBc4Block(
-    uint8_t* dst,
-    uint8_t a0,
-    uint8_t a1,
+inline uint64_t PackBc4LinPairs(
     uint8_t p0,
     uint8_t p1,
     uint8_t p2,
@@ -472,19 +531,25 @@ inline void PackBc4Block(
     uint8_t p5,
     uint8_t p6,
     uint8_t p7) noexcept {
-    const uint64_t bits =
-        static_cast<uint64_t>(p0) |
-        (static_cast<uint64_t>(p1) << 6u)  |
-        (static_cast<uint64_t>(p2) << 12u) |
-        (static_cast<uint64_t>(p3) << 18u) |
-        (static_cast<uint64_t>(p4) << 24u) |
-        (static_cast<uint64_t>(p5) << 30u) |
-        (static_cast<uint64_t>(p6) << 36u) |
-        (static_cast<uint64_t>(p7) << 42u);
+    return static_cast<uint64_t>(p0) |
+           (static_cast<uint64_t>(p1) << 6u)  |
+           (static_cast<uint64_t>(p2) << 12u) |
+           (static_cast<uint64_t>(p3) << 18u) |
+           (static_cast<uint64_t>(p4) << 24u) |
+           (static_cast<uint64_t>(p5) << 30u) |
+           (static_cast<uint64_t>(p6) << 36u) |
+           (static_cast<uint64_t>(p7) << 42u);
+}
+
+inline void StoreBc4Block(
+    uint8_t* dst,
+    uint8_t a0,
+    uint8_t a1,
+    uint64_t wireBits48) noexcept {
     const uint64_t word =
         static_cast<uint64_t>(a0) |
         (static_cast<uint64_t>(a1) << 8u) |
-        (bits << 16u);
+        (wireBits48 << 16u);
     std::memcpy(dst, &word, sizeof(word));
 }
 
@@ -510,28 +575,48 @@ constexpr std::array<uint64_t, 256> kBc1PresetPacked = []() noexcept {
 inline void InitEmitter(Bc1EmitterState& em, uint8_t* out) noexcept {
     em.outPtr = out;
     std::memcpy(em.ring, kBc1PresetPacked.data(), sizeof(em.ring));
+    std::memcpy(em.idxRing, kBc1PresetIdx, sizeof(em.idxRing));
+}
+inline void InitEmitter(Bc2EmitterState& em, uint8_t* out) noexcept {
+    em.outPtr = out;
+    std::memset(em.evenSym, 0, sizeof(em.evenSym));
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        const Bc2Preset& p = kBc2Presets[i];
+        em.alphaRing[i] = p.alpha;
+        em.colorRing[i] = static_cast<uint64_t>(p.b0) |
+                          (static_cast<uint64_t>(p.g0) << 8u)  |
+                          (static_cast<uint64_t>(p.r0) << 16u) |
+                          (static_cast<uint64_t>(p.b1) << 24u) |
+                          (static_cast<uint64_t>(p.g1) << 32u) |
+                          (static_cast<uint64_t>(p.r1) << 40u);
+        em.idxRing[i] = p.idxLin;
+    }
 }
 inline void InitEmitter(Bc4EmitterState& em, uint8_t* out) noexcept {
     em.outPtr = out;
     std::memcpy(em.ring, kBc4Presets, sizeof(em.ring));
+    std::memcpy(em.idxRing, kBc4PresetIdx, sizeof(em.idxRing));
 }
 inline void InitEmitter(Bc3EmitterState& em, uint8_t* out) noexcept {
     em.outPtr = out;
     std::memset(em.evenSym, 0, sizeof(em.evenSym));
     std::memcpy(em.ring, kBc3Presets, sizeof(em.ring));
+    std::memcpy(em.idxAlphaRing, kBc3PresetIdxAlpha, sizeof(em.idxAlphaRing));
+    std::memcpy(em.idxColorRing, kBc3PresetIdxColor, sizeof(em.idxColorRing));
 }
 inline void InitEmitter(Bc5EmitterState& em, uint8_t* out) noexcept {
     em.outPtr = out;
     std::memset(em.evenSym, 0, sizeof(em.evenSym));
     std::memcpy(em.ring, kBc5Presets, sizeof(em.ring));
+    std::memcpy(em.idx0Ring, kBc5PresetIdx0, sizeof(em.idx0Ring));
+    std::memcpy(em.idx1Ring, kBc5PresetIdx1, sizeof(em.idx1Ring));
 }
 #endif
 
 inline bool EmitStep(Bc1EmitterState& em, uint32_t step, const uint8_t sym[12]) noexcept {
-    const uint8_t u = sym[0];
-    const uint64_t pr = (u == 0u)
-        ? 0ULL
-        : em.ring[(step - kUnzigU32[u]) & 0xFFu];
+    const uint8_t u1  = sym[1];
+    const uint8_t epd = static_cast<uint8_t>((static_cast<uint32_t>(u1) + kUnzigU32[sym[0]]) & 0xFFu);
+    const uint64_t pr = (epd == 0u) ? 0ULL : em.ring[(step - epd) & 0xFFu];
     const uint8_t b0 = AddMod(static_cast<uint8_t>(pr),         sym[4], 31u);
     const uint8_t g0 = AddMod(static_cast<uint8_t>(pr >> 8u),   sym[3], 63u);
     const uint8_t r0 = AddMod(static_cast<uint8_t>(pr >> 16u),  sym[2], 31u);
@@ -546,31 +631,94 @@ inline bool EmitStep(Bc1EmitterState& em, uint32_t step, const uint8_t sym[12]) 
                             (static_cast<uint64_t>(r1) << 40u);
     const uint32_t c0 = (static_cast<uint32_t>(r0) << 11u) | (static_cast<uint32_t>(g0) << 5u) | static_cast<uint32_t>(b0);
     const uint32_t c1 = (static_cast<uint32_t>(r1) << 11u) | (static_cast<uint32_t>(g1) << 5u) | static_cast<uint32_t>(b1);
-    const uint32_t lo16 = static_cast<uint32_t>(kBc1QlutLo16[sym[8]] | kBc1QlutHi16[sym[9]]);
-    const uint32_t hi16 = static_cast<uint32_t>(kBc1QlutLo16[sym[10]] | kBc1QlutHi16[sym[11]]);
+    const uint32_t baseIdx  = (u1 == 0u) ? 0u : em.idxRing[(step - u1) & 0xFFu];
+    const uint32_t deltaIdx =
+        static_cast<uint32_t>(kBc1LinQlutLo16[sym[8]] | kBc1LinQlutHi16[sym[9]]) |
+        (static_cast<uint32_t>(kBc1LinQlutLo16[sym[10]] | kBc1LinQlutHi16[sym[11]]) << 16u);
+    const uint32_t curIdx  = SwarAddMod4(baseIdx, deltaIdx);
+    em.idxRing[step & 0xFFu] = curIdx;
+    const uint32_t wireIdx = SwarLinearToBc1Wire(curIdx);
     const uint64_t word = static_cast<uint64_t>(c0) |
                           (static_cast<uint64_t>(c1) << 16u) |
-                          (static_cast<uint64_t>(lo16) << 32u) |
-                          (static_cast<uint64_t>(hi16) << 48u);
+                          (static_cast<uint64_t>(wireIdx) << 32u);
     std::memcpy(em.outPtr + static_cast<size_t>(step) * 8u, &word, sizeof(word));
     return true;
 }
 
+#ifndef SCARLETT_BCPACK_AVX2_TU
+inline bool EmitStep(Bc2EmitterState& em, uint32_t step, const uint8_t sym[15]) noexcept {
+    if ((step & 1u) == 0u) {
+        std::memcpy(em.evenSym, sym, 15u);
+        return true;
+    }
+    const uint32_t b   = step >> 1u;
+    const uint8_t  u0  = Interleave4(em.evenSym[0], sym[0]);
+    const uint8_t  u1  = Interleave4(em.evenSym[1], sym[1]);
+    const uint8_t  epd = static_cast<uint8_t>((static_cast<uint32_t>(u1) + kUnzigU32[u0]) & 0xFFu);
+    const uint64_t baseAlpha = (epd == 0u) ? 0x8888888888888888ULL : em.alphaRing[(b - epd) & 0xFFu];
+    const uint64_t baseColor = (epd == 0u) ? 0ULL : em.colorRing[(b - epd) & 0xFFu];
+
+    uint64_t alphaWord = 0ULL;
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        const uint32_t loN = (static_cast<uint32_t>((baseAlpha >> (k * 8u)) & 0xFu) + kUnzigU32[em.evenSym[2u + k]]) & 0xFu;
+        const uint32_t hiN = (static_cast<uint32_t>((baseAlpha >> (k * 8u + 4u)) & 0xFu) + kUnzigU32[sym[2u + k]]) & 0xFu;
+        alphaWord |= static_cast<uint64_t>(loN | (hiN << 4u)) << (k * 8u);
+    }
+    em.alphaRing[b & 0xFFu] = alphaWord;
+
+    const uint8_t b0 = AddMod(static_cast<uint8_t>(baseColor),         em.evenSym[12], 31u);
+    const uint8_t g0 = AddMod(static_cast<uint8_t>(baseColor >> 8u),   em.evenSym[11], 63u);
+    const uint8_t r0 = AddMod(static_cast<uint8_t>(baseColor >> 16u),  em.evenSym[10], 31u);
+    const uint8_t b1 = AddMod(static_cast<uint8_t>(baseColor >> 24u),  sym[12],        31u);
+    const uint8_t g1 = AddMod(static_cast<uint8_t>(baseColor >> 32u),  sym[11],        63u);
+    const uint8_t r1 = AddMod(static_cast<uint8_t>(baseColor >> 40u),  sym[10],        31u);
+    em.colorRing[b & 0xFFu] = static_cast<uint64_t>(b0) |
+                              (static_cast<uint64_t>(g0) << 8u)  |
+                              (static_cast<uint64_t>(r0) << 16u) |
+                              (static_cast<uint64_t>(b1) << 24u) |
+                              (static_cast<uint64_t>(g1) << 32u) |
+                              (static_cast<uint64_t>(r1) << 40u);
+
+    const uint32_t baseIdx  = (u1 == 0u) ? 0u : em.idxRing[(b - u1) & 0xFFu];
+    const uint32_t deltaIdx =
+        static_cast<uint32_t>(kBc2ColorLinQlutLo16[em.evenSym[13]] | kBc2ColorLinQlutHi16[sym[13]]) |
+        (static_cast<uint32_t>(kBc2ColorLinQlutLo16[em.evenSym[14]] | kBc2ColorLinQlutHi16[sym[14]]) << 16u);
+    const uint32_t curIdx  = SwarAddMod4(baseIdx, deltaIdx);
+    em.idxRing[b & 0xFFu]  = curIdx;
+    const uint32_t wireIdx = SwarLinearToBc1Wire(curIdx);
+
+    const uint32_t c0 = (static_cast<uint32_t>(r0) << 11u) | (static_cast<uint32_t>(g0) << 5u) | static_cast<uint32_t>(b0);
+    const uint32_t c1 = (static_cast<uint32_t>(r1) << 11u) | (static_cast<uint32_t>(g1) << 5u) | static_cast<uint32_t>(b1);
+    const uint64_t colorWord = static_cast<uint64_t>(c0) |
+                               (static_cast<uint64_t>(c1) << 16u) |
+                               (static_cast<uint64_t>(wireIdx) << 32u);
+    uint8_t* dst = em.outPtr + static_cast<size_t>(b) * 16u;
+    std::memcpy(dst, &alphaWord, sizeof(alphaWord));
+    std::memcpy(dst + 8u, &colorWord, sizeof(colorWord));
+    return true;
+}
+#endif
+
 inline bool EmitStep(Bc4EmitterState& em, uint32_t step, const uint8_t sym[12]) noexcept {
-    const uint8_t u = sym[0];
-    const Bc4Preset pr = (u == 0u)
+    const uint8_t u1  = sym[1];
+    const uint8_t epd = static_cast<uint8_t>((static_cast<uint32_t>(u1) + kUnzigU32[sym[0]]) & 0xFFu);
+    const Bc4Preset pr = (epd == 0u)
         ? Bc4Preset{128u, 128u}
-        : em.ring[(step - static_cast<uint32_t>(Unzig(u))) & 0xFFu];
+        : em.ring[(step - epd) & 0xFFu];
     const uint8_t a0 = AddMod(pr.a0, sym[2], 255u);
     const uint8_t a1 = AddMod(pr.a1, sym[3], 255u);
     em.ring[step & 0xFFu] = Bc4Preset{a0, a1};
-    PackBc4Block(
+    const uint64_t baseIdx  = (u1 == 0u) ? 0ULL : em.idxRing[(step - u1) & 0xFFu];
+    const uint64_t deltaIdx = PackBc4LinPairs(
+        kBc4LinQlut[sym[4]  & 63u], kBc4LinQlut[sym[5]  & 63u],
+        kBc4LinQlut[sym[6]  & 63u], kBc4LinQlut[sym[7]  & 63u],
+        kBc4LinQlut[sym[8]  & 63u], kBc4LinQlut[sym[9]  & 63u],
+        kBc4LinQlut[sym[10] & 63u], kBc4LinQlut[sym[11] & 63u]);
+    const uint64_t curIdx = SwarAddMod8(baseIdx, deltaIdx);
+    em.idxRing[step & 0xFFu] = curIdx;
+    StoreBc4Block(
         em.outPtr + static_cast<size_t>(step) * 8u,
-        a0, a1,
-        kBc4Qlut[sym[4]  & 63u], kBc4Qlut[sym[5]  & 63u],
-        kBc4Qlut[sym[6]  & 63u], kBc4Qlut[sym[7]  & 63u],
-        kBc4Qlut[sym[8]  & 63u], kBc4Qlut[sym[9]  & 63u],
-        kBc4Qlut[sym[10] & 63u], kBc4Qlut[sym[11] & 63u]);
+        a0, a1, SwarLinearToBc4Wire(curIdx));
     return true;
 }
 
@@ -579,11 +727,13 @@ inline bool EmitStep(Bc3EmitterState& em, uint32_t step, const uint8_t sym[12]) 
         std::memcpy(em.evenSym, sym, 12u);
         return true;
     }
-    const uint32_t b = step >> 1u;
-    const uint8_t u = Interleave4(em.evenSym[0], sym[0]);
-    const Bc3Preset pr = (u == 0u)
+    const uint32_t b   = step >> 1u;
+    const uint8_t  u0  = Interleave4(em.evenSym[0], sym[0]);
+    const uint8_t  u1  = Interleave4(em.evenSym[1], sym[1]);
+    const uint8_t  epd = static_cast<uint8_t>((static_cast<uint32_t>(u1) + kUnzigU32[u0]) & 0xFFu);
+    const Bc3Preset pr = (epd == 0u)
         ? Bc3Preset{128u, 128u, 0u, 0u, 0u, 0u, 0u, 0u}
-        : em.ring[(b - static_cast<uint32_t>(Unzig(u))) & 0xFFu];
+        : em.ring[(b - epd) & 0xFFu];
     const uint8_t a0 = AddMod(pr.a0, em.evenSym[2], 255u);
     const uint8_t a1 = AddMod(pr.a1, sym[2],        255u);
     const uint8_t r0 = AddMod(pr.r0, em.evenSym[7], 31u);
@@ -594,22 +744,30 @@ inline bool EmitStep(Bc3EmitterState& em, uint32_t step, const uint8_t sym[12]) 
     const uint8_t b1 = AddMod(pr.b1, sym[9],        31u);
     em.ring[b & 0xFFu] = Bc3Preset{a0, a1, r0, g0, b0, r1, g1, b1};
 
+    const uint64_t baseAlphaIdx  = (u1 == 0u) ? 0ULL : em.idxAlphaRing[(b - u1) & 0xFFu];
+    const uint64_t deltaAlphaIdx = PackBc4LinPairs(
+        kBc3AlphaLinQlut[em.evenSym[3] & 63u], kBc3AlphaLinQlut[sym[3] & 63u],
+        kBc3AlphaLinQlut[em.evenSym[4] & 63u], kBc3AlphaLinQlut[sym[4] & 63u],
+        kBc3AlphaLinQlut[em.evenSym[5] & 63u], kBc3AlphaLinQlut[sym[5] & 63u],
+        kBc3AlphaLinQlut[em.evenSym[6] & 63u], kBc3AlphaLinQlut[sym[6] & 63u]);
+    const uint64_t curAlphaIdx = SwarAddMod8(baseAlphaIdx, deltaAlphaIdx);
+    em.idxAlphaRing[b & 0xFFu] = curAlphaIdx;
+
+    const uint32_t baseColorIdx  = (u1 == 0u) ? 0u : em.idxColorRing[(b - u1) & 0xFFu];
+    const uint32_t deltaColorIdx =
+        static_cast<uint32_t>(kBc3ColorLinQlutLo16[em.evenSym[10]] | kBc3ColorLinQlutHi16[sym[10]]) |
+        (static_cast<uint32_t>(kBc3ColorLinQlutLo16[em.evenSym[11]] | kBc3ColorLinQlutHi16[sym[11]]) << 16u);
+    const uint32_t curColorIdx  = SwarAddMod4(baseColorIdx, deltaColorIdx);
+    em.idxColorRing[b & 0xFFu]  = curColorIdx;
+    const uint32_t wireColorIdx = SwarLinearToBc1Wire(curColorIdx);
+
     uint8_t* dst = em.outPtr + static_cast<size_t>(b) * 16u;
-    PackBc4Block(
-        dst,
-        a0, a1,
-        kBc3AlphaQlut[em.evenSym[3] & 63u], kBc3AlphaQlut[sym[3] & 63u],
-        kBc3AlphaQlut[em.evenSym[4] & 63u], kBc3AlphaQlut[sym[4] & 63u],
-        kBc3AlphaQlut[em.evenSym[5] & 63u], kBc3AlphaQlut[sym[5] & 63u],
-        kBc3AlphaQlut[em.evenSym[6] & 63u], kBc3AlphaQlut[sym[6] & 63u]);
+    StoreBc4Block(dst, a0, a1, SwarLinearToBc4Wire(curAlphaIdx));
     const uint32_t c0 = (static_cast<uint32_t>(r0) << 11u) | (static_cast<uint32_t>(g0) << 5u) | static_cast<uint32_t>(b0);
     const uint32_t c1 = (static_cast<uint32_t>(r1) << 11u) | (static_cast<uint32_t>(g1) << 5u) | static_cast<uint32_t>(b1);
-    const uint32_t lo16 = static_cast<uint32_t>(kBc3ColorQlutLo16[em.evenSym[10]] | kBc3ColorQlutHi16[sym[10]]);
-    const uint32_t hi16 = static_cast<uint32_t>(kBc3ColorQlutLo16[em.evenSym[11]] | kBc3ColorQlutHi16[sym[11]]);
     const uint64_t colorWord = static_cast<uint64_t>(c0) |
                                (static_cast<uint64_t>(c1) << 16u) |
-                               (static_cast<uint64_t>(lo16) << 32u) |
-                               (static_cast<uint64_t>(hi16) << 48u);
+                               (static_cast<uint64_t>(wireColorIdx) << 32u);
     std::memcpy(dst + 8u, &colorWord, sizeof(colorWord));
     return true;
 }
@@ -619,32 +777,40 @@ inline bool EmitStep(Bc5EmitterState& em, uint32_t step, const uint8_t sym[12]) 
         std::memcpy(em.evenSym, sym, 12u);
         return true;
     }
-    const uint32_t b = step >> 1u;
-    const uint8_t u = Interleave4(em.evenSym[0], sym[0]);
-    const Bc5Preset pr = (u == 0u)
+    const uint32_t b   = step >> 1u;
+    const uint8_t  u0  = Interleave4(em.evenSym[0], sym[0]);
+    const uint8_t  u1  = Interleave4(em.evenSym[1], sym[1]);
+    const uint8_t  epd = static_cast<uint8_t>((static_cast<uint32_t>(u1) + kUnzigU32[u0]) & 0xFFu);
+    const Bc5Preset pr = (epd == 0u)
         ? Bc5Preset{128u, 128u, 128u, 128u}
-        : em.ring[(b - static_cast<uint32_t>(Unzig(u))) & 0xFFu];
+        : em.ring[(b - epd) & 0xFFu];
     const uint8_t r0 = AddMod(pr.r0, em.evenSym[2], 255u);
     const uint8_t r1 = AddMod(pr.r1, sym[2],        255u);
     const uint8_t g0 = AddMod(pr.g0, em.evenSym[3], 255u);
     const uint8_t g1 = AddMod(pr.g1, sym[3],        255u);
     em.ring[b & 0xFFu] = Bc5Preset{r0, r1, g0, g1};
 
+    const uint64_t baseIdx0  = (u1 == 0u) ? 0ULL : em.idx0Ring[(b - u1) & 0xFFu];
+    const uint64_t deltaIdx0 = PackBc4LinPairs(
+        kBc5LinQlut[em.evenSym[4] & 63u], kBc5LinQlut[sym[4] & 63u],
+        kBc5LinQlut[em.evenSym[5] & 63u], kBc5LinQlut[sym[5] & 63u],
+        kBc5LinQlut[em.evenSym[6] & 63u], kBc5LinQlut[sym[6] & 63u],
+        kBc5LinQlut[em.evenSym[7] & 63u], kBc5LinQlut[sym[7] & 63u]);
+    const uint64_t curIdx0 = SwarAddMod8(baseIdx0, deltaIdx0);
+    em.idx0Ring[b & 0xFFu] = curIdx0;
+
+    const uint64_t baseIdx1  = (u1 == 0u) ? 0ULL : em.idx1Ring[(b - u1) & 0xFFu];
+    const uint64_t deltaIdx1 = PackBc4LinPairs(
+        kBc5LinQlut[em.evenSym[8]  & 63u], kBc5LinQlut[sym[8]  & 63u],
+        kBc5LinQlut[em.evenSym[9]  & 63u], kBc5LinQlut[sym[9]  & 63u],
+        kBc5LinQlut[em.evenSym[10] & 63u], kBc5LinQlut[sym[10] & 63u],
+        kBc5LinQlut[em.evenSym[11] & 63u], kBc5LinQlut[sym[11] & 63u]);
+    const uint64_t curIdx1 = SwarAddMod8(baseIdx1, deltaIdx1);
+    em.idx1Ring[b & 0xFFu] = curIdx1;
+
     uint8_t* dst = em.outPtr + static_cast<size_t>(b) * 16u;
-    PackBc4Block(
-        dst,
-        r0, r1,
-        kBc5Qlut[em.evenSym[4] & 63u], kBc5Qlut[sym[4] & 63u],
-        kBc5Qlut[em.evenSym[5] & 63u], kBc5Qlut[sym[5] & 63u],
-        kBc5Qlut[em.evenSym[6] & 63u], kBc5Qlut[sym[6] & 63u],
-        kBc5Qlut[em.evenSym[7] & 63u], kBc5Qlut[sym[7] & 63u]);
-    PackBc4Block(
-        dst + 8u,
-        g0, g1,
-        kBc5Qlut[em.evenSym[8]  & 63u], kBc5Qlut[sym[8]  & 63u],
-        kBc5Qlut[em.evenSym[9]  & 63u], kBc5Qlut[sym[9]  & 63u],
-        kBc5Qlut[em.evenSym[10] & 63u], kBc5Qlut[sym[10] & 63u],
-        kBc5Qlut[em.evenSym[11] & 63u], kBc5Qlut[sym[11] & 63u]);
+    StoreBc4Block(dst,      r0, r1, SwarLinearToBc4Wire(curIdx0));
+    StoreBc4Block(dst + 8u, g0, g1, SwarLinearToBc4Wire(curIdx1));
     return true;
 }
 
@@ -657,12 +823,14 @@ constexpr uint8_t kBc7PriNb[8] = {3u, 3u, 2u, 2u, 3u, 2u, 4u, 2u};
 #ifndef SCARLETT_BCPACK_AVX2_TU
 inline void InitEmitter(Bc7EmitterState& em, uint8_t* out) noexcept {
     em.outPtr = out;
+    std::memset(em.evenSym, 0, sizeof(em.evenSym));
     for (uint32_t i = 0u; i < 256u; ++i) {
         std::memcpy(&em.epRing[i][0],  kBc7PresetEp8[i], 8u);
         std::memcpy(&em.epRing[i][8],  kBc7PresetEp8[i], 8u);
         std::memcpy(&em.epRing[i][16], kBc7PresetEp8[i], 6u);
     }
     std::memcpy(em.idxRing, kBc7PresetIdx, sizeof(em.idxRing));
+    std::memset(em.idx2Ring, 0, sizeof(em.idx2Ring));
 }
 #endif
 
@@ -1895,6 +2063,14 @@ __declspec(noinline) BurstStatus RunFastBurstScalar(
     return BurstStatus::Ok;
 }
 
+inline BurstStatus DispatchFastBurstAvx2(
+    StreamHotState& hs, ChannelRhState rhs[15], const uint8_t bw[15],
+    const uint8_t* raw, size_t& pos, uint32_t& blk, uint32_t burst, uint32_t remZeroMask,
+    uint8_t outStepSyms[16], uint32_t& outEbMask, uint32_t& outRemZeroEvent,
+    Bc2EmitterState& emitter) noexcept {
+    return RunFastBurstScalar<15u>(hs, rhs, bw, raw, pos, blk, burst, remZeroMask, outStepSyms, outEbMask, outRemZeroEvent, emitter);
+}
+
 template <uint32_t kNumChannels, typename Emitter>
 bool DecodeChannelStream(
     const uint8_t* raw,
@@ -2559,6 +2735,7 @@ const FastRansTable* LookupRansTable(int eff, uint8_t curve) noexcept {
 const char* BcPackCodecName(uint8_t rawCodec) noexcept {
     switch (static_cast<BcPackCodecId>(rawCodec)) {
     case BcPackCodecId::Bc1:  return "BC1";
+    case BcPackCodecId::Bc2:  return "BC2";
     case BcPackCodecId::Bc3:  return "BC3";
     case BcPackCodecId::Bc4:  return "BC4";
     case BcPackCodecId::Bc5:  return "BC5";
@@ -2573,6 +2750,7 @@ uint32_t BcPackBlockBytes(uint8_t rawCodec) noexcept {
     case BcPackCodecId::Bc1:
     case BcPackCodecId::Bc4:
         return 8u;
+    case BcPackCodecId::Bc2:
     case BcPackCodecId::Bc3:
     case BcPackCodecId::Bc5:
     case BcPackCodecId::Bc6H:
@@ -2663,6 +2841,12 @@ bool DecodeScarlettBcPackChunkInto(
         Bc1EmitterState emitter;
         InitEmitter(emitter, dst);
         ok = DecodeChannelStream<12u>(payload, payloadBytes, kBwBc1, tb, emitter, &diag, touchedDst);
+        break;
+    }
+    case BcPackCodecId::Bc2: {
+        Bc2EmitterState emitter;
+        InitEmitter(emitter, dst);
+        ok = DecodeChannelStream<15u>(payload, payloadBytes, kBwBc2, tb, emitter, &diag, touchedDst);
         break;
     }
     case BcPackCodecId::Bc3: {

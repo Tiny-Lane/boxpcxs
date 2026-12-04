@@ -388,6 +388,78 @@ auto ScarlettDescriptorBridge::Heap::EnsurePendingRawSlot(UINT index) const noex
     return &page[index & kPendingPageMask];
 }
 
+namespace {
+
+// Allocates a permanently CPU-mapped shader-read table buffer (stride table t255/t252
+// or view-address table t251). Prefers ReBAR D3D12_HEAP_TYPE_GPU_UPLOAD on discrete GPUs
+// to eliminate PCIe L0 read stalls on every translated shader access, with automatic
+// fallback to D3D12_HEAP_TYPE_UPLOAD.
+bool CreateMappedShaderTableBuffer(
+    ID3D12Device* device,
+    UINT64 widthBytes,
+    Microsoft::WRL::ComPtr<ID3D12Resource>& outBuf,
+    void*& outMapped) noexcept
+{
+    outBuf.Reset();
+    outMapped = nullptr;
+    if (!device || widthBytes == 0ull) {
+        return false;
+    }
+    static const bool s_allowGpuUpload = []() noexcept -> bool {
+        char buf[16]{};
+        const DWORD len = GetEnvironmentVariableA(
+            "PC_COMPAT_GPU_UPLOAD_HEAP", buf, static_cast<DWORD>(sizeof(buf)));
+        return len == 0u || buf[0] != '0';
+    }();
+    bool tryGpuUpload = false;
+    if (s_allowGpuUpload) {
+        D3D12_FEATURE_DATA_ARCHITECTURE1 arch1{};
+        D3D12_FEATURE_DATA_D3D12_OPTIONS16 opt16{};
+        const bool gotArch = SUCCEEDED(device->CheckFeatureSupport(
+            D3D12_FEATURE_ARCHITECTURE1, &arch1, sizeof(arch1)));
+        const bool gotOpt16 = SUCCEEDED(device->CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS16, &opt16, sizeof(opt16)));
+        tryGpuUpload = gotArch && gotOpt16 && !arch1.UMA && (opt16.GPUUploadHeapSupported != FALSE);
+    }
+
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = widthBytes;
+    desc.Height = 1u;
+    desc.DepthOrArraySize = 1u;
+    desc.MipLevels = 1u;
+    desc.SampleDesc.Count = 1u;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    const D3D12_RANGE noRead{0u, 0u};
+    auto tryCreate = [&](D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initState) noexcept -> bool {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = heapType;
+        heap.CreationNodeMask = 1u;
+        heap.VisibleNodeMask = 1u;
+        Microsoft::WRL::ComPtr<ID3D12Resource> candidate;
+        if (FAILED(device->CreateCommittedResource(
+                &heap, D3D12_HEAP_FLAG_NONE, &desc, initState, nullptr,
+                IID_PPV_ARGS(candidate.GetAddressOf())))) {
+            return false;
+        }
+        void* mapped = nullptr;
+        if (FAILED(candidate->Map(0u, &noRead, &mapped)) || !mapped) {
+            return false;
+        }
+        outBuf = std::move(candidate);
+        outMapped = mapped;
+        return true;
+    };
+
+    if (tryGpuUpload && tryCreate(D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RESOURCE_STATE_COMMON)) {
+        return true;
+    }
+    return tryCreate(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+}
+
+} // namespace
+
 ID3D12Resource* ScarlettDescriptorBridge::Heap::AcquireLiveStrideBuffer(ID3D12Device* device) const noexcept
 {
     if (type_ != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !visible_) {
@@ -403,30 +475,14 @@ ID3D12Resource* ScarlettDescriptorBridge::Heap::AcquireLiveStrideBuffer(ID3D12De
     if (liveStrideMapped_.load(std::memory_order_acquire) != nullptr) {
         return liveStrideBuffer_.Get();
     }
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-    heap.CreationNodeMask = 1u;
-    heap.VisibleNodeMask = 1u;
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = UINT64{kLiveStrideTableDwords} * sizeof(uint32_t);
-    desc.Height = 1u;
-    desc.DepthOrArraySize = 1u;
-    desc.MipLevels = 1u;
-    desc.SampleDesc.Count = 1u;
-    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const UINT64 widthBytes = UINT64{kLiveStrideTableDwords} * sizeof(uint32_t);
     ComPtr<ID3D12Resource> buf;
-    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(buf.GetAddressOf())))) {
-        return nullptr;
-    }
     void* mapped = nullptr;
-    const D3D12_RANGE noRead{0u, 0u};
-    if (FAILED(buf->Map(0u, &noRead, &mapped)) || !mapped) {
+    if (!CreateMappedShaderTableBuffer(device, widthBytes, buf, mapped)) {
         return nullptr;
     }
     auto* dst = static_cast<uint32_t*>(mapped);
-    std::memset(dst, 0, static_cast<size_t>(desc.Width));
+    std::memset(dst, 0, static_cast<size_t>(widthBytes));
     const size_t copyCount = (std::min)(static_cast<size_t>(DirectVisibleCount()), static_cast<size_t>(kLiveStrideTableDwords));
     const uint64_t genBefore = strideGeneration_.load(std::memory_order_seq_cst);
     for (size_t i = 0u; i < copyCount; ++i) {
@@ -466,30 +522,14 @@ ID3D12Resource* ScarlettDescriptorBridge::Heap::AcquireLiveViewAddressBuffer(
     if (liveViewAddressReady_.load(std::memory_order_acquire)) {
         return liveViewAddressBuffer_.Get();
     }
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-    heap.CreationNodeMask = 1u;
-    heap.VisibleNodeMask = 1u;
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = UINT64{kLiveViewAddressEntries} * sizeof(uint64_t);
-    desc.Height = 1u;
-    desc.DepthOrArraySize = 1u;
-    desc.MipLevels = 1u;
-    desc.SampleDesc.Count = 1u;
-    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const UINT64 widthBytes = UINT64{kLiveViewAddressEntries} * sizeof(uint64_t);
     ComPtr<ID3D12Resource> buf;
-    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(buf.GetAddressOf())))) {
-        return nullptr;
-    }
     void* mapped = nullptr;
-    const D3D12_RANGE noRead{0u, 0u};
-    if (FAILED(buf->Map(0u, &noRead, &mapped)) || !mapped) {
+    if (!CreateMappedShaderTableBuffer(device, widthBytes, buf, mapped)) {
         return nullptr;
     }
     auto* const dst = static_cast<uint64_t*>(mapped);
-    std::memset(dst, 0, static_cast<size_t>(desc.Width));
+    std::memset(dst, 0, static_cast<size_t>(widthBytes));
     liveViewAddressBuffer_ = std::move(buf);
     // Publish the mapped pointer before scanning stripes so any concurrent
     // CommitNativeViewSlotLocked / ResetNativeViewLocked acquiring a stripe
@@ -1622,6 +1662,101 @@ D3D12_SHADER_RESOURCE_VIEW_DESC ScarlettDescriptorBridge::MakeNullDeferredTexSrv
             break;
     }
     return nullDesc;
+}
+
+ID3D12Resource* ScarlettDescriptorBridge::ResolveNeutralDeferredTexResource(
+    D3D12_SRV_DIMENSION dim) const noexcept
+{
+    if (!device_) {
+        return nullptr;
+    }
+    if (!neutralTexInit_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(neutralTexMutex_);
+        if (!neutralTexInit_.load(std::memory_order_relaxed)) {
+            static const bool s_magenta = []() noexcept -> bool {
+                char buf[16]{};
+                const DWORD len = GetEnvironmentVariableA(
+                    "PC_COMPAT_D3D12_NULL_MAGENTA", buf, static_cast<DWORD>(sizeof(buf)));
+                return len > 0u && buf[0] != '0';
+            }();
+            const uint8_t pixel[4] = {
+                s_magenta ? uint8_t{0xFFu} : uint8_t{0x80u},
+                s_magenta ? uint8_t{0x00u} : uint8_t{0x80u},
+                s_magenta ? uint8_t{0xFFu} : uint8_t{0x80u},
+                uint8_t{0xFFu},
+            };
+            auto createTinyTex = [&](D3D12_RESOURCE_DIMENSION resDim, UINT16 depthOrArray) noexcept
+                -> ComPtr<ID3D12Resource> {
+                D3D12_RESOURCE_DESC desc{};
+                desc.Dimension = resDim;
+                desc.Width = 1ull;
+                desc.Height = 1u;
+                desc.DepthOrArraySize = depthOrArray;
+                desc.MipLevels = 1u;
+                desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                desc.SampleDesc = {1u, 0u};
+                desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+                const D3D12_CPU_PAGE_PROPERTY props[2] = {
+                    D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                    D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+                };
+                for (D3D12_CPU_PAGE_PROPERTY cpuProp : props) {
+                    D3D12_HEAP_PROPERTIES heap{};
+                    heap.Type = D3D12_HEAP_TYPE_CUSTOM;
+                    heap.CPUPageProperty = cpuProp;
+                    heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+                    heap.CreationNodeMask = 1u;
+                    heap.VisibleNodeMask = 1u;
+                    ComPtr<ID3D12Resource> tex;
+                    if (FAILED(device_->CreateCommittedResource(
+                            &heap, D3D12_HEAP_FLAG_NONE, &desc,
+                            D3D12_RESOURCE_STATE_COMMON, nullptr,
+                            IID_PPV_ARGS(tex.GetAddressOf()))) || !tex) {
+                        continue;
+                    }
+                    const UINT subCount = (resDim == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+                        ? 1u : static_cast<UINT>(depthOrArray);
+                    const D3D12_RANGE noRead{0u, 0u};
+                    bool allWritten = true;
+                    for (UINT sub = 0u; sub < subCount; ++sub) {
+                        if (FAILED(tex->Map(sub, &noRead, nullptr))) {
+                            allWritten = false;
+                            break;
+                        }
+                        const HRESULT wrHr = tex->WriteToSubresource(sub, nullptr, pixel, 4u, 4u);
+                        tex->Unmap(sub, nullptr);
+                        if (FAILED(wrHr)) {
+                            allWritten = false;
+                            break;
+                        }
+                    }
+                    if (allWritten) {
+                        return tex;
+                    }
+                }
+                return {};
+            };
+            neutralTex1D_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1u);
+            neutralTex2DArray6_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6u);
+            neutralTex3D_ = createTinyTex(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1u);
+            neutralTexInit_.store(true, std::memory_order_release);
+        }
+    }
+    switch (dim) {
+    case D3D12_SRV_DIMENSION_TEXTURE1D:
+    case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
+        return neutralTex1D_.Get();
+    case D3D12_SRV_DIMENSION_TEXTURE3D:
+        return neutralTex3D_.Get();
+    case D3D12_SRV_DIMENSION_TEXTURE2D:
+    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+    case D3D12_SRV_DIMENSION_TEXTURECUBE:
+    case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY:
+        return neutralTex2DArray6_.Get();
+    default:
+        return nullptr;
+    }
 }
 
 const D3D12_UNORDERED_ACCESS_VIEW_DESC* ScarlettDescriptorBridge::ClampUavDescToResource(

@@ -873,7 +873,7 @@ LONG CALLBACK ScarlettReadOnlyPageGuard::VehHandler(EXCEPTION_POINTERS* exceptio
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
-    for (int vehAttempt = 0; vehAttempt < 4; ++vehAttempt) {
+    for (int vehAttempt = 0; vehAttempt < 64; ++vehAttempt) {
         Slot* slot = self.FindSlotLockFree(table, faultPage);
         if (!slot) {
             if (g_roVehDisarmInFlight.load(std::memory_order_acquire) > 0u) {
@@ -890,26 +890,55 @@ LONG CALLBACK ScarlettReadOnlyPageGuard::VehHandler(EXCEPTION_POINTERS* exceptio
             return EXCEPTION_CONTINUE_SEARCH;
         }
 
+        const auto resolveNonArmedOrLostRace = [&]() noexcept -> int {
+            // Return: 1 = CONTINUE_EXECUTION, 0 = retry loop, -1 = CONTINUE_SEARCH.
+            WaitForInFlightDisarms();
+            DWORD retryProt = 0u;
+            if (!QuerySubPageBaseProtection(faultSubPage, retryProt)) {
+                return -1;
+            }
+            if (retryProt == PAGE_READWRITE) {
+                return 1;
+            }
+            if (retryProt == PAGE_READONLY) {
+                if (RoState(slot->meta.load(std::memory_order_acquire)) == kRoStateArmed ||
+                    g_roVehDisarmInFlight.load(std::memory_order_acquire) > 0u) {
+                    return 0;
+                }
+                // Re-query protection strictly after observing g_roVehDisarmInFlight == 0
+                // (release/acquire happens-after VirtualProtect(RW)) to close the window
+                // where a concurrent re-arm + fault finished restoring RW between our
+                // first VirtualQuery and the atomic load above.
+                if (QuerySubPageBaseProtection(faultSubPage, retryProt)) {
+                    if (retryProt == PAGE_READWRITE) {
+                        return 1;
+                    }
+                    if (retryProt == PAGE_READONLY &&
+                        (RoState(slot->meta.load(std::memory_order_acquire)) == kRoStateArmed ||
+                         g_roVehDisarmInFlight.load(std::memory_order_acquire) > 0u)) {
+                        return 0;
+                    }
+                }
+            }
+            return -1;
+        };
+
         const uint64_t initialMeta = slot->meta.load(std::memory_order_acquire);
         const uint64_t initialState = RoState(initialMeta);
         if (initialState != kRoStateArmed) {
             // Another thread may have already disarmed or rolled back this slot
             // while this hardware write fault was in transit to VehHandler.
             // Wait for any in-flight arm/disarm to finish, then continue if RW,
-            // or retry if another thread concurrently re-armed the page to RO.
+            // or retry if another thread concurrently re-armed or is disarming.
             if (initialState == kRoStateFaulted ||
                 initialState == kRoStateBackedOff ||
                 g_roVehDisarmInFlight.load(std::memory_order_acquire) > 0u) {
-                WaitForInFlightDisarms();
-                DWORD retryProt = 0u;
-                if (QuerySubPageBaseProtection(faultSubPage, retryProt)) {
-                    if (retryProt == PAGE_READWRITE) {
-                        return EXCEPTION_CONTINUE_EXECUTION;
-                    }
-                    if (retryProt == PAGE_READONLY &&
-                        RoState(slot->meta.load(std::memory_order_acquire)) == kRoStateArmed) {
-                        continue;
-                    }
+                const int action = resolveNonArmedOrLostRace();
+                if (action > 0) {
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+                if (action == 0) {
+                    continue;
                 }
             }
             return EXCEPTION_CONTINUE_SEARCH;
@@ -1056,18 +1085,14 @@ LONG CALLBACK ScarlettReadOnlyPageGuard::VehHandler(EXCEPTION_POINTERS* exceptio
 
         // Lost CAS race to another thread that was disarming this page: drop our
         // in-flight count, wait for the winner to finish VirtualProtect, then
-        // continue if RW or retry if another thread concurrently re-armed to RO.
+        // continue if RW or retry if another thread concurrently re-armed/faulted.
         g_roVehDisarmInFlight.fetch_sub(1u, std::memory_order_release);
-        WaitForInFlightDisarms();
-        DWORD postProt = 0u;
-        if (QuerySubPageBaseProtection(faultSubPage, postProt)) {
-            if (postProt == PAGE_READWRITE) {
-                return EXCEPTION_CONTINUE_EXECUTION;
-            }
-            if (postProt == PAGE_READONLY &&
-                RoState(slot->meta.load(std::memory_order_acquire)) == kRoStateArmed) {
-                continue;
-            }
+        const int action = resolveNonArmedOrLostRace();
+        if (action > 0) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        if (action == 0) {
+            continue;
         }
         return EXCEPTION_CONTINUE_SEARCH;
     }

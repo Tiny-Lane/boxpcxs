@@ -9,9 +9,45 @@ namespace {
 
 constexpr std::array<UINT64, 5u> kPostUploadRecheckDelays = {4ull, 12ull, 40ull, 120ull, 400ull};
 
-inline bool IsPoolBStreamingAddress(UINT64 titleAddr) noexcept
+// Title-agnostic streaming texture classifier: any tiled multi-mip texture large enough
+// for mip-on-demand streaming participates in partial-mip upload and post-upload rechecks
+// regardless of which virtual address pool it resides in.
+inline bool IsStreamingCandidateTexture(const ScarlettTextureLayout& layout, UINT64 totalBytes) noexcept
 {
-    return titleAddr >= 0x067FFF0000ull && titleAddr < 0x0C7FFF0000ull;
+    return layout.mipLevels > 1u &&
+           (layout.pattern2d != nullptr || layout.pattern3d != nullptr) &&
+           totalBytes >= srv_backing::kMipOnDemandMinTotalBytes;
+}
+
+// Bounds mip-on-demand probing by the start VA of the next placed texture in
+// (titleAddr, titleAddr + totalBytes) so unstreamed top mips overlapping a
+// neighbor texture's committed pages are never mistaken for resident mips.
+inline UINT64 ComputeOwnedTextureSpanBytes(
+    const ScarlettResourceAddressRegistry* registry,
+    UINT64 titleAddr,
+    UINT64 totalBytes) noexcept
+{
+    if (!registry || titleAddr == 0ull || totalBytes == 0ull) {
+        return 0ull;
+    }
+    const UINT64 endVa = (totalBytes > UINT64_MAX - titleAddr) ? UINT64_MAX : (titleAddr + totalBytes);
+    UINT64 ownedSpan = 0ull;
+    const UINT64 nextPrimary = registry->FindNextTextureBaseAddressAfter(titleAddr, endVa);
+    if (nextPrimary > titleAddr) {
+        ownedSpan = nextPrimary - titleAddr;
+    }
+    const UINT64 aliasVa = TranslateScarlettUmaAlias(titleAddr);
+    if (aliasVa != 0ull && aliasVa != titleAddr) {
+        const UINT64 aliasEnd = (totalBytes > UINT64_MAX - aliasVa) ? UINT64_MAX : (aliasVa + totalBytes);
+        const UINT64 nextAlias = registry->FindNextTextureBaseAddressAfter(aliasVa, aliasEnd);
+        if (nextAlias > aliasVa) {
+            const UINT64 aliasSpan = nextAlias - aliasVa;
+            if (ownedSpan == 0ull || aliasSpan < ownedSpan) {
+                ownedSpan = aliasSpan;
+            }
+        }
+    }
+    return ownedSpan;
 }
 
 // Builds UmaTextureMeta aligned to the allocated mip range. For mip-clamped resources
@@ -483,7 +519,7 @@ struct UmaTextureLifecycleHelper {
                     (aliasVa != 0ull && aliasVa != req.cohEntry.titleAddr) ? aliasVa : 0ull;
                 const bool stillNeedsUpgrade =
                     (req.newBaseMip > req.targetBaseMip) || (upHr != S_OK);
-                if (stillNeedsUpgrade || IsPoolBStreamingAddress(req.cohEntry.titleAddr)) {
+                if (stillNeedsUpgrade || IsStreamingCandidateTexture(req.fullLayout, req.cohEntry.totalBytes)) {
                     UmaStreamingRecheckRegistry::Instance().RegisterOrUpdate(
                         MakeStreamingRecheckEntry(
                             &self, upgradedTex.Get(), req.cohEntry.titleAddr,
@@ -613,10 +649,12 @@ struct UmaTextureLifecycleHelper {
             UINT64 newResolvedVa = cohEntry.titleAddr;
             bool newAnyMapped = false;
             UINT64 newHeldBytes = ownedSpanBytes;
+            const UINT64 ownedSpanCap = ComputeOwnedTextureSpanBytes(
+                self.registry_.get(), cohEntry.titleAddr, static_cast<UINT64>(fullLayout.totalSizeBytes));
             ProbeMipOnDemandActiveBase(
                 fullLayout, ctx.expectedDim, ctx.resWidth, ctx.resHeight, ctx.isBcCreateFmt,
                 cohEntry.titleAddr, effectiveWantedBaseMip,
-                newBaseMip, newResolvedVa, newAnyMapped, &newHeldBytes);
+                newBaseMip, newResolvedVa, newAnyMapped, &newHeldBytes, ownedSpanCap);
 
             const auto registerRecheck = [&]() noexcept {
                 UmaStreamingRecheckRegistry::Instance().RegisterOrUpdate(
@@ -762,8 +800,9 @@ struct UmaTextureLifecycleHelper {
             minProbeVa, minReadable);
 
         if (ctx.isEagerPath) {
-            const bool isPoolBHit = IsPoolBStreamingAddress(cohEntry.titleAddr);
-            if (!isPoolBHit && ctx.minResidentMip == 0u && minReadable) {
+            const bool isStreamingCandidate =
+                IsStreamingCandidateTexture(cohLayout, cohEntry.totalBytes);
+            if (!isStreamingCandidate && ctx.minResidentMip == 0u && minReadable) {
                 uint64_t curLo = 0ull;
                 uint64_t curHi = 0ull;
                 if (SafeHashUmaBytes128(
@@ -864,10 +903,12 @@ struct UmaTextureLifecycleHelper {
         UINT64 probedBaseVa = readableAddr;
         bool anyMipMapped = !isReservedStreaming;
         UINT64 heldBytes = static_cast<UINT64>(req.layout.totalSizeBytes);
+        const UINT64 ownedSpanCap = ComputeOwnedTextureSpanBytes(
+            self.registry_.get(), req.titleAddr, static_cast<UINT64>(req.layout.totalSizeBytes));
         ProbeMipOnDemandActiveBase(
             req.layout, req.expectedDim, req.resWidth, req.resHeight, isBcCreateFmt,
             req.titleAddr, req.minResidentMip,
-            allocatedBaseMip, probedBaseVa, anyMipMapped, &heldBytes);
+            allocatedBaseMip, probedBaseVa, anyMipMapped, &heldBytes, ownedSpanCap);
         if (anyMipMapped && probedBaseVa != 0ull) {
             readableAddr = probedBaseVa;
             isReservedStreaming = false;
@@ -967,10 +1008,11 @@ struct UmaTextureLifecycleHelper {
             }
         }
 
-        const bool isPoolBStreaming = IsPoolBStreamingAddress(req.titleAddr);
+        const bool isStreamingCandidate =
+            IsStreamingCandidateTexture(req.layout, static_cast<UINT64>(req.layout.totalSizeBytes));
         const bool needFullRangeCheck =
             !isReservedStreaming && allocatedBaseMip == 0u && req.minResidentMip == 0u &&
-            (isPoolBStreaming || req.customUploader != nullptr);
+            (isStreamingCandidate || req.customUploader != nullptr);
         const auto fullProbe = needFullRangeCheck
             ? pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
                   readableAddr, static_cast<size_t>(req.layout.totalSizeBytes))
@@ -980,7 +1022,7 @@ struct UmaTextureLifecycleHelper {
             readableAddr = fullProbe.cpuVa;
         }
         const bool deferMipClampedUpload = !isReservedStreaming &&
-            (allocatedBaseMip > 0u || req.minResidentMip > 0u || (isPoolBStreaming && !fullRangeCommitted));
+            (allocatedBaseMip > 0u || req.minResidentMip > 0u || (isStreamingCandidate && !fullRangeCommitted));
         const bool preferCommittedZeroInit =
             isReservedStreaming || (allocatedBaseMip == 0u && deferMipClampedUpload);
         bool needsZeroClear = false;
@@ -1104,7 +1146,7 @@ struct UmaTextureLifecycleHelper {
                 heldBytes});
         const bool needsActiveRecheck =
             (allocatedBaseMip > req.minResidentMip) || !uploadedAny || (uploadedMinMip > req.minResidentMip);
-        if (needsActiveRecheck || isPoolBStreaming) {
+        if (needsActiveRecheck || isStreamingCandidate) {
             UmaStreamingRecheckRegistry::Instance().RegisterOrUpdate(
                 MakeStreamingRecheckEntry(
                     &self, outTex.Get(), req.titleAddr,
@@ -1659,10 +1701,12 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                 UINT64 newResolvedVa = cohEntry.titleAddr;
                 bool newAnyMapped = false;
                 UINT64 newHeldBytes = heldSpanBytes;
+                const UINT64 ownedSpanCap = ComputeOwnedTextureSpanBytes(
+                    self->registry_.get(), cohEntry.titleAddr, static_cast<UINT64>(fullLayout.totalSizeBytes));
                 srv_backing::ProbeMipOnDemandActiveBase(
                     fullLayout, expectedDim, resWidth, resHeight, entry.isBcCreateFmt,
                     cohEntry.titleAddr, targetBaseMip,
-                    newBaseMip, newResolvedVa, newAnyMapped, &newHeldBytes);
+                    newBaseMip, newResolvedVa, newAnyMapped, &newHeldBytes, ownedSpanCap);
                 if (!newAnyMapped) {
                     continue;
                 }
@@ -1723,7 +1767,7 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                                 ++upgradesDone;
                                 if (cohEntry.allocatedBaseMip <= targetBaseMip) {
                                     if (!entry.postUploadWatch) {
-                                        if (IsPoolBStreamingAddress(cohEntry.titleAddr)) {
+                                        if (IsStreamingCandidateTexture(fullLayout, cohEntry.totalBytes)) {
                                             advancePostUploadWatch(entry.resource, /*armInitial=*/true);
                                         } else {
                                             srv_backing::UmaStreamingRecheckRegistry::Instance().EraseByResource(
@@ -1752,7 +1796,7 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                             targetBaseMip, fullDigest, !cohEntry.uploaded || xcrdapiDirty,
                             effectiveFrame, curXcrdapiEpoch, upFn, upCtx, &didReupload);
                         if (didReupload) {
-                            if (IsPoolBStreamingAddress(cohEntry.titleAddr) && !entry.postUploadWatch) {
+                            if (IsStreamingCandidateTexture(fullLayout, cohEntry.totalBytes) && !entry.postUploadWatch) {
                                 advancePostUploadWatch(cachedTexRef.Get(), /*armInitial=*/true);
                             } else {
                                 srv_backing::UmaStreamingRecheckRegistry::Instance().EraseByResource(
@@ -2166,7 +2210,6 @@ try
 
     ScarlettTextureLayout layout{};
     UINT minResidentMip = 0u;
-    bool isPoolBStreaming = false;
     const float clampedMinLodEarly = srv_backing::SanitizeMinLod(reqMinLodClamp);
     const UINT minLodMipEarly = static_cast<UINT>(std::floor((std::max)(0.0f, clampedMinLodEarly)));
     const UINT clampedMostDetailedMipEarly = (reqMostDetailedMip < effectiveMips) ? reqMostDetailedMip : 0u;
@@ -2180,7 +2223,6 @@ try
             traceRejectDesc("compute_layout", scarlettResFmt, 0u, 0u, E_FAIL);
             return false;
         }
-        isPoolBStreaming = IsPoolBStreamingAddress(titleAddr);
 
         if (layout.totalSizeBytes > kMaxSingleUmaTextureBytes || layout.totalSizeBytes > maxTotalTexBytes) {
             traceRejectDesc("oversized_layout", scarlettResFmt, layout.Mip0Bytes(), layout.totalSizeBytes, E_OUTOFMEMORY);

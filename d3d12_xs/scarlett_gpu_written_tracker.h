@@ -118,6 +118,81 @@ public:
         }
     }
 
+    using NativeTitleSpanResolverFn = bool (*)(
+        void* ctx,
+        const ID3D12Resource* native,
+        UINT64& outTitleBase,
+        UINT64& outSpanBytes) noexcept;
+
+    void SetNativeTitleSpanResolver(NativeTitleSpanResolverFn fn, void* ctx) noexcept
+    {
+        AcquireSRWLockExclusive(&titleResolverLock_);
+        titleSpanResolverFn_ = fn;
+        titleSpanResolverCtx_ = ctx;
+        ReleaseSRWLockExclusive(&titleResolverLock_);
+    }
+
+    // Registers or updates the title VA span for an unwrapped native resource so
+    // MarkWritten can clip PAGE_GRAPHICS_READONLY / EXECUTE_READ sub-ranges even
+    // before or outside a registry lookup.
+    void RegisterNativeTitleSpan(
+        const ID3D12Resource* native,
+        UINT64 titleBase,
+        UINT64 spanBytes) noexcept
+    {
+        if (!native || titleBase < 0x10000ull || spanBytes == 0ull) {
+            return;
+        }
+        Shard& shard = ShardFor(native);
+        AcquireSRWLockExclusive(&shard.lock);
+        try {
+            auto& entry = GetOrCreateEntryLocked(shard, native);
+            if (entry.cachedTitleBase != titleBase || entry.cachedBufferBytes != spanBytes) {
+                entry.cachedTitleBase = titleBase;
+                entry.cachedBufferBytes = spanBytes;
+                entry.gpuRoChecked = false;
+                entry.hasGpuRoSubranges = false;
+                entry.cachedGpuRoXmemGen = 0ull;
+                entry.gpuRoRanges.clear();
+            }
+        } catch (...) {
+        }
+        ReleaseSRWLockExclusive(&shard.lock);
+    }
+
+    // Returns [begin, end) with any XMem GPU-read-only sub-ranges
+    // (PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_EXECUTE | PAGE_GRAPHICS_EXECUTE_READ
+    // without WRITE bits) subtracted. Returns false if the entire input is GPU-RO.
+    [[nodiscard]] bool QueryClippedGpuWritableSubranges(
+        ID3D12Resource* native,
+        UINT64 begin,
+        UINT64 end,
+        std::vector<ByteRange>& outWritable) noexcept
+    {
+        outWritable.clear();
+        if (!native || begin >= end) {
+            return false;
+        }
+        std::vector<ByteRange> roRanges;
+        UINT64 bufBytes = 0ull;
+        const bool hasRo = EnsureAndCopyGpuRoRanges(native, roRanges, bufBytes);
+        const UINT64 effEnd = (end == UINT64_MAX && bufBytes > 0ull) ? bufBytes : end;
+        if (begin >= effEnd) {
+            return false;
+        }
+        try {
+            if (!hasRo || roRanges.empty()) {
+                outWritable.push_back(ByteRange{begin, effEnd});
+                return true;
+            }
+            SubtractIntervals(begin, effEnd, roRanges, outWritable);
+            return !outWritable.empty();
+        } catch (...) {
+            outWritable.clear();
+            return false;
+        }
+    }
+
     void MarkWritten(ID3D12Resource* native, UINT64 begin = 0ull, UINT64 end = UINT64_MAX) noexcept
     {
         if (!native || begin >= end) {
@@ -212,8 +287,244 @@ private:
         return globalWriteEpoch_.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
     }
 
+    struct XMemRegionMetaAbi {
+        UINT32 structSize;
+        UINT8 mappingCategory;
+        UINT8 memoryType;
+        UINT16 flags;
+        DWORD originalProtect;
+        DWORD originalAllocType;
+        ULONGLONG xmemFlags;
+        ULONGLONG physicalFlags;
+        UINT64 regionBase;
+        UINT64 regionSize;
+    };
+    static_assert(sizeof(XMemRegionMetaAbi) == 48u);
+
+    using PfnQueryXMemMeta = BOOL(WINAPI*)(UINT64 address, XMemRegionMetaAbi* outMetadata);
+    using PfnQueryXMemGen = UINT64(WINAPI*)();
+
+    struct XMemCompatProcs {
+        PfnQueryXMemMeta queryMeta = nullptr;
+        PfnQueryXMemGen queryGen = nullptr;
+    };
+
+    static XMemCompatProcs ResolveXMemProcs() noexcept
+    {
+        const HMODULE hXmem = ::GetModuleHandleW(L"xmem.dll");
+        if (!hXmem) {
+            return {};
+        }
+        static SRWLOCK s_lock = SRWLOCK_INIT;
+        static std::atomic<HMODULE> s_cachedModule{nullptr};
+        static XMemCompatProcs s_cachedProcs{};
+        if (s_cachedModule.load(std::memory_order_acquire) == hXmem) {
+            return s_cachedProcs;
+        }
+        AcquireSRWLockExclusive(&s_lock);
+        if (s_cachedModule.load(std::memory_order_relaxed) != hXmem) {
+            XMemCompatProcs resolved{};
+            resolved.queryMeta = reinterpret_cast<PfnQueryXMemMeta>(
+                ::GetProcAddress(hXmem, "XMemCompatQueryRegionMetadata"));
+            resolved.queryGen = reinterpret_cast<PfnQueryXMemGen>(
+                ::GetProcAddress(hXmem, "XMemCompatGetMappingGeneration"));
+            s_cachedProcs = resolved;
+            s_cachedModule.store(hXmem, std::memory_order_release);
+        }
+        const XMemCompatProcs out = s_cachedProcs;
+        ReleaseSRWLockExclusive(&s_lock);
+        return out;
+    }
+
+    static bool QueryXMemGpuReadOnlySubRanges(
+        UINT64 titleBase,
+        UINT64 spanBytes,
+        std::vector<ByteRange>& outRoRanges,
+        UINT64& outXmemGen) noexcept
+    {
+        outRoRanges.clear();
+        outXmemGen = 0ull;
+        if (titleBase < 0x10000ull || spanBytes == 0ull || spanBytes > UINT64_MAX - titleBase) {
+            return false;
+        }
+        const XMemCompatProcs procs = ResolveXMemProcs();
+        if (!procs.queryMeta) {
+            return false;
+        }
+        outXmemGen = procs.queryGen ? procs.queryGen() : 1ull;
+        if (outXmemGen == 0ull) {
+            outXmemGen = 1ull;
+        }
+        constexpr DWORD kGpuRoMask = 0x00001000u | 0x00004000u | 0x00008000u; // RO | EXEC | EXEC_READ
+        constexpr DWORD kGpuRwMask = 0x00002000u | 0x00010000u;               // RW | EXEC_RW
+        constexpr uint32_t kMaxWalkRegions = 64u;
+        const UINT64 endVa = titleBase + spanBytes;
+        UINT64 cursor = titleBase;
+        for (uint32_t step = 0u; step < kMaxWalkRegions && cursor < endVa; ++step) {
+            XMemRegionMetaAbi meta{};
+            meta.structSize = static_cast<UINT32>(sizeof(meta));
+            if (!procs.queryMeta(cursor, &meta) || meta.regionSize == 0ull ||
+                meta.regionBase > cursor ||
+                meta.regionSize > UINT64_MAX - meta.regionBase) {
+                break;
+            }
+            const UINT64 segEnd = (std::min)(endVa, meta.regionBase + meta.regionSize);
+            if (segEnd <= cursor) {
+                break;
+            }
+            const bool isGpuRo =
+                ((meta.originalProtect & kGpuRoMask) != 0u) &&
+                ((meta.originalProtect & kGpuRwMask) == 0u);
+            if (isGpuRo) {
+                const UINT64 relBegin = cursor - titleBase;
+                const UINT64 relEnd = segEnd - titleBase;
+                try {
+                    if (!outRoRanges.empty() && outRoRanges.back().end >= relBegin) {
+                        outRoRanges.back().end = (std::max)(outRoRanges.back().end, relEnd);
+                    } else {
+                        outRoRanges.push_back(ByteRange{relBegin, relEnd});
+                    }
+                } catch (...) {
+                    outRoRanges.clear();
+                    return false;
+                }
+            }
+            cursor = segEnd;
+        }
+        return true;
+    }
+
+    static void SubtractIntervals(
+        UINT64 begin,
+        UINT64 end,
+        const std::vector<ByteRange>& subtractSorted,
+        std::vector<ByteRange>& out)
+    {
+        UINT64 cur = begin;
+        for (const auto& sub : subtractSorted) {
+            if (sub.end <= cur) {
+                continue;
+            }
+            if (sub.begin >= end) {
+                break;
+            }
+            if (sub.begin > cur) {
+                out.push_back(ByteRange{cur, (std::min)(sub.begin, end)});
+            }
+            if (sub.end >= end) {
+                cur = end;
+                break;
+            }
+            cur = sub.end;
+        }
+        if (cur < end) {
+            out.push_back(ByteRange{cur, end});
+        }
+    }
+
+    // Resolves and caches XMem GPU-read-only sub-ranges completely outside shard.lock
+    // so MarkWritten never nests XMem or registry locks inside shard.lock.
+    bool EnsureAndCopyGpuRoRanges(
+        const ID3D12Resource* native,
+        std::vector<ByteRange>& outRoRanges,
+        UINT64& outBufferBytes) noexcept
+    {
+        outRoRanges.clear();
+        outBufferBytes = 0ull;
+        if (!native) {
+            return false;
+        }
+        const XMemCompatProcs procs = ResolveXMemProcs();
+        if (!procs.queryMeta) {
+            return false;
+        }
+        UINT64 curXmemGen = procs.queryGen ? procs.queryGen() : 1ull;
+        if (curXmemGen == 0ull) {
+            curXmemGen = 1ull;
+        }
+
+        Shard& shard = ShardFor(native);
+        UINT64 knownBase = 0ull;
+        UINT64 knownBytes = 0ull;
+        bool needProbe = true;
+        if (shard.count.load(std::memory_order_acquire) != 0u) {
+            AcquireSRWLockShared(&shard.lock);
+            const auto it = shard.entries.find(native);
+            if (it != shard.entries.end()) {
+                const Entry& e = it->second;
+                knownBase = e.cachedTitleBase;
+                knownBytes = e.cachedBufferBytes;
+                if (e.gpuRoChecked && e.cachedGpuRoXmemGen == curXmemGen) {
+                    needProbe = false;
+                    outBufferBytes = e.cachedBufferBytes;
+                    if (e.hasGpuRoSubranges) {
+                        try {
+                            outRoRanges = e.gpuRoRanges;
+                        } catch (...) {
+                            outRoRanges.clear();
+                        }
+                    }
+                }
+            }
+            ReleaseSRWLockShared(&shard.lock);
+        }
+        if (!needProbe) {
+            return !outRoRanges.empty();
+        }
+
+        if (knownBase < 0x10000ull || knownBytes == 0ull) {
+            NativeTitleSpanResolverFn resolverFn = nullptr;
+            void* resolverCtx = nullptr;
+            AcquireSRWLockShared(&titleResolverLock_);
+            resolverFn = titleSpanResolverFn_;
+            resolverCtx = titleSpanResolverCtx_;
+            ReleaseSRWLockShared(&titleResolverLock_);
+            if (resolverFn) {
+                UINT64 resolvedBase = 0ull;
+                UINT64 resolvedBytes = 0ull;
+                if (resolverFn(resolverCtx, native, resolvedBase, resolvedBytes) &&
+                    resolvedBase >= 0x10000ull && resolvedBytes > 0ull) {
+                    knownBase = resolvedBase;
+                    knownBytes = resolvedBytes;
+                }
+            }
+        }
+        if (knownBase < 0x10000ull || knownBytes == 0ull) {
+            return false;
+        }
+
+        std::vector<ByteRange> queriedRo;
+        UINT64 queriedGen = curXmemGen;
+        if (!QueryXMemGpuReadOnlySubRanges(knownBase, knownBytes, queriedRo, queriedGen)) {
+            return false;
+        }
+
+        AcquireSRWLockExclusive(&shard.lock);
+        try {
+            auto& entry = GetOrCreateEntryLocked(shard, native);
+            entry.cachedTitleBase = knownBase;
+            entry.cachedBufferBytes = knownBytes;
+            entry.cachedGpuRoXmemGen = queriedGen;
+            entry.gpuRoChecked = true;
+            entry.hasGpuRoSubranges = !queriedRo.empty();
+            entry.gpuRoRanges = queriedRo;
+        } catch (...) {
+        }
+        ReleaseSRWLockExclusive(&shard.lock);
+
+        outBufferBytes = knownBytes;
+        outRoRanges = std::move(queriedRo);
+        return !outRoRanges.empty();
+    }
+
     void RecordWrite(ID3D12Resource* native, UINT64 begin, UINT64 end) noexcept
     {
+        std::vector<ByteRange> gpuRoRanges;
+        UINT64 cachedBufferBytes = 0ull;
+        const bool hasGpuRo = (begin < end)
+            ? EnsureAndCopyGpuRoRanges(native, gpuRoRanges, cachedBufferBytes)
+            : false;
+
         Shard& shard = ShardFor(native);
         AcquireSRWLockExclusive(&shard.lock);
         try {
@@ -223,7 +534,18 @@ private:
                 aliasWriteEpoch_.fetch_add(1ull, std::memory_order_release);
             }
             if (!entry.wholeResource && begin < end) {
-                if (begin == 0ull && end == UINT64_MAX) {
+                if (hasGpuRo && !gpuRoRanges.empty()) {
+                    const UINT64 effEnd = (end == UINT64_MAX && cachedBufferBytes > 0ull)
+                        ? cachedBufferBytes
+                        : end;
+                    if (begin < effEnd) {
+                        std::vector<ByteRange> clipped;
+                        SubtractIntervals(begin, effEnd, gpuRoRanges, clipped);
+                        for (const auto& r : clipped) {
+                            AddRangeLocked(entry, r.begin, r.end);
+                        }
+                    }
+                } else if (begin == 0ull && end == UINT64_MAX) {
                     entry.wholeResource = true;
                     entry.ranges.clear();
                 } else {
@@ -557,6 +879,12 @@ public:
                 it->second.wholeResource = false;
                 it->second.ranges.clear();
                 it->second.readbackPublishEpoch = 0ull;
+                it->second.cachedTitleBase = 0ull;
+                it->second.cachedBufferBytes = 0ull;
+                it->second.cachedGpuRoXmemGen = 0ull;
+                it->second.gpuRoChecked = false;
+                it->second.hasGpuRoSubranges = false;
+                it->second.gpuRoRanges.clear();
             } else {
                 EraseEntryLocked(shard, it);
             }
@@ -574,11 +902,17 @@ private:
 
     struct Entry {
         std::vector<ByteRange> ranges;
+        std::vector<ByteRange> gpuRoRanges;
         uint64_t writeEpoch = 0ull;
         uint64_t readbackPublishEpoch = 0ull;
+        UINT64 cachedTitleBase = 0ull;
+        UINT64 cachedBufferBytes = 0ull;
+        UINT64 cachedGpuRoXmemGen = 0ull;
         bool wholeResource = false;
         bool aliasSource = false;
         bool forgotten = false;
+        bool gpuRoChecked = false;
+        bool hasGpuRoSubranges = false;
     };
 
 #ifdef _MSC_VER
@@ -690,6 +1024,9 @@ private:
         return true;
     }
 
+    mutable SRWLOCK titleResolverLock_ = SRWLOCK_INIT;
+    NativeTitleSpanResolverFn titleSpanResolverFn_ = nullptr;
+    void* titleSpanResolverCtx_ = nullptr;
     std::array<Shard, kShardCount> shards_{};
     std::atomic<uint64_t> totalTracked_{0u};
     std::atomic<uint64_t> globalWriteEpoch_{0ull};

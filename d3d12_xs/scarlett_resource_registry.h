@@ -217,9 +217,9 @@ public:
     // Overload supporting ResolveOptions (e.g. includeProxy=false to skip proxy AddRef).
     bool ResolveAny(UINT64 address, ResolvedEntry& out, const ResolveOptions& options) noexcept;
 
-    // Finds the newest live non-depth GPU-written RT/UAV target at an exact base
-    // address whose geometry matches a placed texture view (e.g., an R9G9B9E5
-    // texture placed over an R32_UINT UAV target at the same Xbox VA).
+    // Finds the newest live non-depth GPU-written texture target (RT/UAV or
+    // Flags=0 GPU-copied) at an exact base address whose geometry covers a
+    // placed texture view (exact width/height/array and MipLevels >= reqMips).
     bool ResolveExactBaseGpuTarget(UINT64 address,
                                    D3D12_RESOURCE_DIMENSION dim,
                                    UINT64 reqWidth,
@@ -227,6 +227,20 @@ public:
                                    UINT16 reqDepthOrArray,
                                    UINT16 reqMips,
                                    ResolvedEntry& out) noexcept;
+
+    // Collects all other live non-depth, non-MSAA native textures registered at
+    // exact baseAddress with matching dimension (excluding excludeNative) so
+    // GPU copies can propagate to sibling placed views sharing the same VA.
+    UINT ResolveExactBasePlacedTwins(UINT64 address,
+                                     D3D12_RESOURCE_DIMENSION dim,
+                                     ID3D12Resource* excludeNative,
+                                     std::vector<ResolvedEntry>& outSiblings) noexcept;
+
+    // Returns the smallest registered texture baseAddress strictly inside
+    // (startVa, endVa), or 0 if no other texture starts within that span.
+    // Used by mip-on-demand probing to avoid reading pages belonging to a
+    // neighboring texture packed inside unstreamed top mip VA space.
+    UINT64 FindNextTextureBaseAddressAfter(UINT64 startVa, UINT64 endVa) const noexcept;
 
     // Lightweight zero-AddRef/Release metadata query. Uses lock-free epoch-validated
     // thread-local POD cache on hot hits/misses and own-stripe SRWLOCK on cache miss.

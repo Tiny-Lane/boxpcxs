@@ -51,6 +51,15 @@ struct PlacedBufferReadback {
     // Optional GpuWrittenResourceTracker write epoch captured when this
     // readback was queued so older completions never claim newer GPU writes.
     UINT64 destinationWriteEpoch = 0ull;
+    // Urgent synchronous publication (e.g. BVH postbuild compacted-size query):
+    // wait for CPU landing before returning from ExecuteCommandLists.
+    bool urgentSyncPublish = false;
+    // Selective compute-UAV readback whose pre-dispatch baseline was captured
+    // in-list and whose post-execution snapshot is appended at submission.
+    bool deferAfterCopyToSubmit = false;
+    // Notify UMA buffer refresh caches when changed dwords land into title RAM
+    // so sibling placed copies / windows observe GPU-written bytes.
+    bool notifyUmaDirtyOnPublish = false;
 
     [[nodiscard]] bool CaptureMappingGeneration() noexcept;
     // Fast single-page capture for raw arena readbacks using an already-verified

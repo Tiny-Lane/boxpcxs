@@ -709,11 +709,44 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         }
         const auto& staged = ctx.rootDescriptors[rd.titleSlot];
         ResolvedRootGpuVa resolved{};
+        const auto tryBindNullBoundedRoot = [&]() noexcept -> bool {
+            if (!rd.boundedTable || !ctx.makeBoundedRootViewEx) {
+                return false;
+            }
+            for (size_t s = 0u; s < stageCount; ++s) {
+                const auto& st = externalMesh ? ctx.meshStages[s] : *plannedStages[s];
+                for (const auto& u : st.userData) {
+                    if (u.rootKind == cache::kRootKindOther &&
+                        u.otherCode == cache::kUserViewBias &&
+                        u.slot == rd.titleSlot) {
+                        bindings.stages[s].data[u.index] = 0u;
+                    }
+                }
+            }
+            bindings.rootTables[i] = {};
+            ResolvedRootGpuVa nullRoot{};
+            if (!ctx.makeBoundedRootViewEx(ctx.rootVaContext, ctx.viewHeap, rd.paramType,
+                                           nullRoot, false, bindings.rootTables[i]) ||
+                !bindings.rootTables[i].ptr) {
+                return false;
+            }
+            bindings.rootResources[i] = nullptr;
+            bindings.rootVas[i] = 0ull;
+            bindings.rootBytes[i] = 0ull;
+            bindings.rootCount = i + 1;
+            return true;
+        };
         if (!staged.bound || staged.type != rd.paramType) {
+            if (tryBindNullBoundedRoot()) {
+                continue;
+            }
             return Skip(counters.skipUnbackedRootVa, "translated-unbound-root-desc", outReason);
         }
         if (!staged.titleVa || !ctx.resolveRootVa(ctx.rootVaContext, staged.titleVa, rd.paramType, resolved) ||
             !ValidRootVa(resolved, rd.paramType)) {
+            if (!staged.titleVa && tryBindNullBoundedRoot()) {
+                continue;
+            }
             return Skip(counters.skipUnbackedRootVa, "translated-unbacked-root-va", outReason);
         }
         for (size_t j = 0; j < i; ++j) {
@@ -915,7 +948,7 @@ void Bind(const TranslatedDrawContext& ctx, const DrawBindings& bindings) noexce
     const auto& descriptors = ctx.plan->rootDescriptors;
     for (size_t i = 0; i < descriptors.size(); ++i) {
         const auto& rd = descriptors[i];
-        if (IsStrideSlot(rd.titleSlot)) {
+        if (IsStrideSlot(rd.titleSlot) || rd.titleSlot == kViewAddressesSlot) {
             continue;
         }
         if (rd.boundedTable) {
@@ -1870,7 +1903,8 @@ DXGI_FORMAT SanitizeVariantRtvFormat(
             ? fallbackConcrete : DXGI_FORMAT_B8G8R8X8_UNORM;
     case 116u: // Scarlett DXGI_FORMAT_R10G10B10_7E3_A2_FLOAT
     case 117u: // Scarlett DXGI_FORMAT_R10G10B10_6E4_A2_FLOAT
-        return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case 189u: // Scarlett DXGI_FORMAT_R10G10B10_SNORM_A2_UNORM
+        return DXGI_FORMAT_R16G16B16A16_FLOAT;
     case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
         if (supportsRt(fmt)) {
             return fmt;

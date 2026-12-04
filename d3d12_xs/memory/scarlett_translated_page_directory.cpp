@@ -1,4 +1,5 @@
 #include "scarlett_page_directory_internal.h"
+#include "../scarlett_gpu_written_tracker.h"
 #include "../scarlett_vram_budget.h"
 
 namespace pc_compat {
@@ -9,6 +10,83 @@ namespace {
 
 std::mutex g_primaryPageDirMutex;
 std::weak_ptr<ScarlettTranslatedPageDirectory> g_primaryPageDir;
+
+// Lifetime-safe weak registry table allowing GpuWrittenResourceTracker::MarkWritten
+// to resolve unwrapped native D3D12 buffers to their title VA span for XMem GPU-RO
+// clipping without holding strong references or nesting locks inside tracker shards.
+struct GpuWrittenRegistryBridge {
+    static constexpr size_t kMaxRegistries = 8u;
+    SRWLOCK lock = SRWLOCK_INIT;
+    std::array<std::weak_ptr<ScarlettResourceAddressRegistry>, kMaxRegistries> slots{};
+
+    static GpuWrittenRegistryBridge& Instance() noexcept
+    {
+        static auto* const s_bridge = new GpuWrittenRegistryBridge();
+        return *s_bridge;
+    }
+
+    static bool ResolveNativeTitleSpan(
+        void* ctx,
+        const ID3D12Resource* native,
+        UINT64& outTitleBase,
+        UINT64& outSpanBytes) noexcept
+    {
+        outTitleBase = 0ull;
+        outSpanBytes = 0ull;
+        if (!ctx || !native) {
+            return false;
+        }
+        auto& self = *static_cast<GpuWrittenRegistryBridge*>(ctx);
+        std::array<std::shared_ptr<ScarlettResourceAddressRegistry>, kMaxRegistries> pinned{};
+        size_t count = 0u;
+        AcquireSRWLockShared(&self.lock);
+        for (const auto& w : self.slots) {
+            if (auto sp = w.lock()) {
+                pinned[count++] = std::move(sp);
+            }
+        }
+        ReleaseSRWLockShared(&self.lock);
+        for (size_t i = 0u; i < count; ++i) {
+            ScarlettResourceAddressRegistry::SpanMetadata meta{};
+            if (pinned[i]->TryPeekByNativeMetadata(native, meta) &&
+                meta.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+                meta.baseAddress >= 0x10000ull &&
+                meta.backingBytes > 0ull) {
+                outTitleBase = meta.baseAddress;
+                outSpanBytes = meta.backingBytes;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Register(const std::shared_ptr<ScarlettResourceAddressRegistry>& reg) noexcept
+    {
+        if (!reg) {
+            return;
+        }
+        AcquireSRWLockExclusive(&lock);
+        size_t freeIdx = kMaxRegistries;
+        bool exists = false;
+        for (size_t i = 0u; i < kMaxRegistries; ++i) {
+            auto sp = slots[i].lock();
+            if (sp.get() == reg.get()) {
+                exists = true;
+                break;
+            }
+            if (!sp && freeIdx == kMaxRegistries) {
+                freeIdx = i;
+            }
+        }
+        if (!exists) {
+            const size_t target = (freeIdx < kMaxRegistries) ? freeIdx : (kMaxRegistries - 1u);
+            slots[target] = reg;
+        }
+        ReleaseSRWLockExclusive(&lock);
+        GpuWrittenResourceTracker::Instance().SetNativeTitleSpanResolver(
+            &GpuWrittenRegistryBridge::ResolveNativeTitleSpan, this);
+    }
+};
 
 } // namespace
 
@@ -1041,6 +1119,7 @@ HRESULT ScarlettTranslatedPageDirectory::ConfigureLazy(
     m.inFlightUnlockedOps = 0u;
     m.pendingArenaAllocations = 0u;
     m.device = device;
+    GpuWrittenRegistryBridge::Instance().Register(resourceRegistry);
     m.resourceRegistry = std::move(resourceRegistry);
     m.addressRanges = std::move(addressRanges);
     m.writeWatchJournal = writeWatchJournal
@@ -1084,6 +1163,7 @@ HRESULT ScarlettTranslatedPageDirectory::Initialize(
     m.inFlightUnlockedOps = 0u;
     m.pendingArenaAllocations = 0u;
     m.device = device;
+    GpuWrittenRegistryBridge::Instance().Register(resourceRegistry);
     m.resourceRegistry = std::move(resourceRegistry);
     m.addressRanges = std::move(addressRanges);
     m.writeWatchJournal = writeWatchJournal
@@ -1129,6 +1209,7 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     }
     m.heldArenaPages.clear();
     m.arenaBvhCompletions.clear();
+    m.trackedPackedSources.clear();
     m.arenaPageOrder.clear();
     m.arenaSweepCursor = 0u;
     m.freeArenaSlots.clear();

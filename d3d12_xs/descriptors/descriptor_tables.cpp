@@ -1,4 +1,5 @@
 #include "../scarlett_descriptor_bridge.h"
+#include "../scarlett_vram_budget.h"
 #include <optional>
 
 namespace pc_compat {
@@ -3120,8 +3121,22 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
             }();
             LARGE_INTEGER syncStartQpc{};
             bool hasStartQpc = false;
+            constexpr UINT kMaxColdEvictedRevivalsPerScan = 4u;
             UINT deferredSyncedThisFrame = 0u;
+            UINT coldRevivedThisScan = 0u;
             UINT heapSyncedThisScan = 0u;
+            bool allowColdEvictRevival = allowDeferredUmaTex;
+            if (allowColdEvictRevival) {
+                try {
+                    if (const auto vramBudget = ScarlettVramBudget::GetPrimaryInstance()) {
+                        if (vramBudget->IsL1UnderPressure() || vramBudget->IsSrvCacheUnderPressure()) {
+                            allowColdEvictRevival = false;
+                        }
+                    }
+                } catch (...) {
+                    allowColdEvictRevival = false;
+                }
+            }
             bool deferredBudgetHit = !allowDeferredUmaTex;
             bool totalBudgetHit = false;
             bool hasDeferredNextCursor = false;
@@ -3163,13 +3178,16 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                 if (coldEvicted && (deferredBudgetHit || checkTotalRollingBudget(slot))) {
                     return !totalBudgetHit;
                 }
+                const bool allowColdCreate =
+                    !coldEvicted ||
+                    (allowColdEvictRevival && coldRevivedThisScan < kMaxColdEvictedRevivalsPerScan);
                 const uint64_t resolvedTopologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
                 const uint64_t resolvedInvalidationEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
                 CpuMirrorToken effectiveTok = tok;
                 const uint64_t pendingSeq = (sig != 0ull && IsPendingRawToken(tok)) ? tok.view.reserved : 0ull;
                 if (pendingSeq != 0ull) {
                     CpuMirrorToken resolved{};
-                    if (ResolvePendingRawToken(tok, !coldEvicted, resolved, nullptr)) {
+                    if (ResolvePendingRawToken(tok, allowColdCreate, resolved, nullptr)) {
                         effectiveTok = resolved;
                     } else {
                         effectiveTok = CpuMirrorToken{};
@@ -3208,18 +3226,21 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                     checkTotalRollingBudget(slot)) {
                     return false;
                 }
-                // A texture revived by an explicit table access can also be
-                // referenced through a cold global alias. Reuse its backing
-                // if present without turning this scan into an upload request.
+                // Gate speculative revival of cold-evicted bindless texture slots on VRAM
+                // headroom and a tight per-scan cap so SmoothColdTrim never thrashes; under
+                // VRAM pressure, fall back to zero-allocation reuse of already-live textures.
                 if (SyncDirectMirroredSlot(
                         *heap, slot, effectiveTok, /*allowForceCbvRestage=*/false, sig, pendingSeq,
-                        /*rematerializeIfUninit=*/coldEvicted, /*allowDeferredTexCreate=*/!coldEvicted,
+                        /*rematerializeIfUninit=*/coldEvicted, /*allowDeferredTexCreate=*/allowColdCreate,
                         resolvedTopologyEpoch, resolvedInvalidationEpoch)) {
                     ++totalSynced;
                     ++heapSyncedThisScan;
                     cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
-                    if (isNewDeferredTex) {
+                    if (isNewDeferredTex && allowColdCreate) {
                         ++deferredSyncedThisFrame;
+                    }
+                    if (coldEvicted && allowColdCreate) {
+                        ++coldRevivedThisScan;
                     }
                 }
                 return true;

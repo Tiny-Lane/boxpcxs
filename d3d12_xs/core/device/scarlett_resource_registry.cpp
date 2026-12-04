@@ -1,4 +1,5 @@
 #include "../../scarlett_resource_registry.h"
+#include "../../scarlett_gpu_written_tracker.h"
 
 #include <windows.h>
 
@@ -1286,33 +1287,159 @@ bool ScarlettResourceAddressRegistry::ResolveExactBaseGpuTarget(
     constexpr D3D12_RESOURCE_FLAGS kGpuColorWriteFlags =
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    UINT64 prevToken = (std::numeric_limits<UINT64>::max)();
+    auto& gpuTracker = GpuWrittenResourceTracker::Instance();
+    // Rank candidates: (isTitleRtUav, exactMips, tokenAndDim) so explicit RT/UAV
+    // exact-mip matches stay highest priority while Flags=0 GPU-copied sources and
+    // larger-mip textures (e.g. 11-mip BC3 copied -> 9-mip BC7 view) are found too.
+    struct RankedCandidate {
+        const SpanItem* item = nullptr;
+        bool isRtUav = false;
+        bool exactMips = false;
+        bool BetterThan(const RankedCandidate& other) const noexcept
+        {
+            if (!other.item) return true;
+            if (isRtUav != other.isRtUav) return isRtUav;
+            if (exactMips != other.exactMips) return exactMips;
+            return item->tokenAndDim > other.item->tokenAndDim;
+        }
+    };
+    std::vector<const SpanItem*> rejected;
     for (;;) {
-        const SpanItem* best = nullptr;
+        RankedCandidate best{};
         auto consider = [&](const SpanItem& item) noexcept {
-            if (item.baseAddress != address || item.Dimension() != dim || !item.entry ||
-                item.Token() >= prevToken) {
+            if (item.baseAddress != address || item.Dimension() != dim || !item.entry) {
+                return;
+            }
+            if (!rejected.empty() &&
+                std::find(rejected.begin(), rejected.end(), &item) != rejected.end()) {
                 return;
             }
             const Entry& e = *item.entry;
-            if ((e.scarlettDesc.Flags & kGpuColorWriteFlags) == 0 ||
-                (e.scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
+            if ((e.scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
                 (e.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
                 e.desc.SampleDesc.Count > 1u ||
                 (reqWidth != 0ull && e.desc.Width != reqWidth) ||
                 (reqHeight != 0u && e.desc.Height != reqHeight) ||
                 (reqDepthOrArray != 0u && e.desc.DepthOrArraySize != reqDepthOrArray) ||
-                (reqMips != 0u && e.desc.MipLevels != reqMips)) {
+                (reqMips != 0u && e.desc.MipLevels < reqMips)) {
                 return;
             }
-            if (best == nullptr || item.tokenAndDim > best->tokenAndDim) best = &item;
+            const bool isRtUav = (e.scarlettDesc.Flags & kGpuColorWriteFlags) != 0;
+            const bool isGpuCopied = !isRtUav && e.native != nullptr &&
+                gpuTracker.IsRangeWritten(e.native, 0ull, UINT64_MAX);
+            if (!isRtUav && !isGpuCopied) {
+                return;
+            }
+            const RankedCandidate cand{
+                &item, isRtUav, (reqMips == 0u || e.desc.MipLevels == reqMips)};
+            if (cand.BetterThan(best)) {
+                best = cand;
+            }
         };
         ForEachSpanCandidate(smallBucket, largeSpans_, checkLarge, consider);
-        if (!best || !best->entry) return false;
-        ResolveOptions opts{dim, best->entry->native == nullptr, true};
-        if (TryFillResolved(*best->entry, 0ull, true, opts, out)) return true;
-        prevToken = best->Token();
+        if (!best.item || !best.item->entry) return false;
+        ResolveOptions opts{dim, best.item->entry->native == nullptr, true};
+        if (TryFillResolved(*best.item->entry, 0ull, true, opts, out)) return true;
+        try {
+            rejected.push_back(best.item);
+        } catch (...) {
+            return false;
+        }
     }
+}
+
+UINT ScarlettResourceAddressRegistry::ResolveExactBasePlacedTwins(
+    UINT64 address,
+    D3D12_RESOURCE_DIMENSION dim,
+    ID3D12Resource* excludeNative,
+    std::vector<ResolvedEntry>& outSiblings) noexcept
+{
+    outSiblings.clear();
+    if (!address || dim == D3D12_RESOURCE_DIMENSION_UNKNOWN ||
+        dim == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        return 0u;
+    }
+    const UINT32 stripeIdx = ThreadLocalCache::ThreadStripeIndex();
+    ScopedReadLock lock(sync_->stripes[stripeIdx]);
+
+    const BucketView smallBucket = bucketTable_.Find(address >> kBucketShift);
+    const bool checkLarge = !largeSpans_.empty() && address >= largeMinBase_ && address < largeMaxEnd_;
+    if (smallBucket.count == 0u && !checkLarge) {
+        return 0u;
+    }
+
+    auto consider = [&](const SpanItem& item) noexcept {
+        if (item.baseAddress != address || item.Dimension() != dim || !item.entry) {
+            return;
+        }
+        const Entry& e = *item.entry;
+        if (!e.native || e.native == excludeNative ||
+            e.desc.SampleDesc.Count > 1u ||
+            (e.scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
+            (e.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) {
+            return;
+        }
+        for (const auto& existing : outSiblings) {
+            if (existing.native.Get() == e.native) {
+                return;
+            }
+        }
+        ResolvedEntry resolved{};
+        const ResolveOptions opts{dim, /*includeProxy=*/false, /*includeNative=*/true};
+        if (TryFillResolved(e, 0ull, true, opts, resolved) && resolved.native) {
+            try {
+                outSiblings.push_back(std::move(resolved));
+            } catch (...) {
+            }
+        }
+    };
+    ForEachSpanCandidate(smallBucket, largeSpans_, checkLarge, consider);
+    return static_cast<UINT>(outSiblings.size());
+}
+
+UINT64 ScarlettResourceAddressRegistry::FindNextTextureBaseAddressAfter(
+    UINT64 startVa, UINT64 endVa) const noexcept
+{
+    if (startVa == 0ull || endVa <= startVa) {
+        return 0ull;
+    }
+    const UINT32 stripeIdx = ThreadLocalCache::ThreadStripeIndex();
+    ScopedReadLock lock(sync_->stripes[stripeIdx]);
+
+    const UINT64 firstBucket = startVa >> kBucketShift;
+    const UINT64 lastBucket = (endVa - 1ull) >> kBucketShift;
+    constexpr UINT64 kMaxScanBuckets = 256ull;
+    const UINT64 clampedLast = (lastBucket > firstBucket + kMaxScanBuckets)
+        ? (firstBucket + kMaxScanBuckets)
+        : lastBucket;
+
+    UINT64 bestNext = 0ull;
+    auto consider = [&](const SpanItem& item) noexcept {
+        const D3D12_RESOURCE_DIMENSION dim = item.Dimension();
+        if (dim == D3D12_RESOURCE_DIMENSION_UNKNOWN || dim == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            return;
+        }
+        if (item.baseAddress > startVa && item.baseAddress < endVa) {
+            if (bestNext == 0ull || item.baseAddress < bestNext) {
+                bestNext = item.baseAddress;
+            }
+        }
+    };
+    for (UINT64 b = firstBucket; b <= clampedLast; ++b) {
+        const BucketView bucket = bucketTable_.Find(b);
+        for (size_t i = 0u; i < bucket.count; ++i) {
+            consider(bucket.items[i]);
+        }
+        if (bestNext != 0ull && (bestNext >> kBucketShift) == b) {
+            break;
+        }
+    }
+    if (!largeSpans_.empty() && endVa > largeMinBase_ && startVa < largeMaxEnd_) {
+        for (const auto& item : largeSpans_) {
+            consider(item);
+        }
+    }
+    return bestNext;
 }
 
 bool ScarlettResourceAddressRegistry::TryPeekAnyMetadata(

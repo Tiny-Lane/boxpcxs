@@ -12,6 +12,7 @@
 #include "scarlett_resource_registry.h"
 #include "scarlett_gpu_written_tracker.h"
 #include "memory/scarlett_backing_budget.h"
+#include "memory/scarlett_texture_readback.h"
 #include "scarlett_srv_backing.h"
 #include "translated/compute_resource_access.h"
 #include "translated/translated_depth_plane_blit.h"
@@ -4775,6 +4776,248 @@ static int TestBugDDepthTwinsAndCrossQueueGpuOracles()
     return 0;
 }
 
+static int TestPhase6bGpuRoClipAndSelectiveUavReadback()
+{
+    using namespace pc_compat;
+    using Microsoft::WRL::ComPtr;
+
+    const HMODULE d3dDll = LoadLibraryW(L"d3d12.dll");
+    const auto createDeviceFn = d3dDll
+        ? std::bit_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(d3dDll, "D3D12CreateDevice"))
+        : nullptr;
+    ComPtr<ID3D12Device> dev;
+    if (!createDeviceFn || FAILED(createDeviceFn(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(dev.GetAddressOf())))) {
+        std::puts("SKIP: Phase 6B GPU-RO/UAV readback test (no D3D12 device)");
+        return 0;
+    }
+
+    // 1. Verify GpuWrittenResourceTracker::MarkWritten clips PAGE_GRAPHICS_EXECUTE_READ
+    //    sub-ranges inside a mixed-protection split placeholder buffer while keeping
+    //    the PAGE_GRAPHICS_READWRITE suffix marked GPU-written.
+    HMODULE xmemMod = GetModuleHandleW(L"xmem.dll");
+    bool loadedXmemHere = false;
+    if (!xmemMod) {
+        const wchar_t* const xmemPaths[] = {
+            L"xmem.dll",
+            L"..\\..\\xmem\\build\\xmem.dll",
+            L"..\\xmem\\build\\xmem.dll",
+        };
+        for (const wchar_t* p : xmemPaths) {
+            xmemMod = LoadLibraryW(p);
+            if (xmemMod) {
+                loadedXmemHere = true;
+                break;
+            }
+        }
+    }
+    if (xmemMod) {
+        using PfnXMemVirtualAlloc = PVOID(WINAPI*)(PVOID, SIZE_T, DWORD, ULONGLONG, DWORD);
+        const auto xmemVirtAlloc = reinterpret_cast<PfnXMemVirtualAlloc>(
+            GetProcAddress(xmemMod, "XMemVirtualAlloc"));
+        if (xmemVirtAlloc) {
+            constexpr SIZE_T kSegBytes = 64u * 1024u;
+            constexpr SIZE_T kTotalBytes = 2u * kSegBytes;
+            constexpr DWORD kReservePlaceholder = 0x40000u;
+            constexpr DWORD kReplacePlaceholder = 0x4000u;
+            constexpr DWORD kPreservePlaceholder = 2u;
+            constexpr DWORD kGpuExecRead = 0x00008000u;
+            constexpr DWORD kGpuReadWrite = 0x00002000u;
+
+            auto* const phBase = static_cast<uint8_t*>(xmemVirtAlloc(
+                nullptr, kTotalBytes, MEM_RESERVE | kReservePlaceholder, 3ull, PAGE_NOACCESS));
+            if (phBase && VirtualFree(phBase, kSegBytes, MEM_RELEASE | kPreservePlaceholder)) {
+                void* const segRo = xmemVirtAlloc(
+                    phBase, kSegBytes, MEM_RESERVE | kReplacePlaceholder | MEM_COMMIT,
+                    3ull, PAGE_READWRITE | kGpuExecRead);
+                void* const segRw = xmemVirtAlloc(
+                    phBase + kSegBytes, kSegBytes, MEM_RESERVE | kReplacePlaceholder | MEM_COMMIT,
+                    3ull, PAGE_READWRITE | kGpuReadWrite);
+                if (segRo == phBase && segRw == phBase + kSegBytes) {
+                    D3D12_HEAP_PROPERTIES defHp{};
+                    defHp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                    defHp.CreationNodeMask = 1u;
+                    defHp.VisibleNodeMask = 1u;
+                    D3D12_RESOURCE_DESC mixedDesc{};
+                    mixedDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                    mixedDesc.Width = kTotalBytes;
+                    mixedDesc.Height = 1u;
+                    mixedDesc.DepthOrArraySize = 1u;
+                    mixedDesc.MipLevels = 1u;
+                    mixedDesc.SampleDesc.Count = 1u;
+                    mixedDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                    mixedDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                    ComPtr<ID3D12Resource> mixedRes;
+                    if (SUCCEEDED(dev->CreateCommittedResource(
+                            &defHp, D3D12_HEAP_FLAG_NONE, &mixedDesc,
+                            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(mixedRes.GetAddressOf())))) {
+                        auto& tracker = GpuWrittenResourceTracker::Instance();
+                        tracker.ForgetResource(mixedRes.Get());
+                        tracker.RegisterNativeTitleSpan(
+                            mixedRes.Get(), reinterpret_cast<UINT64>(phBase), kTotalBytes);
+                        tracker.MarkWritten(mixedRes.Get(), 0ull, UINT64_MAX);
+                        const bool roPrefixClean = !tracker.IsRangeWritten(mixedRes.Get(), 0ull, kSegBytes);
+                        const bool rwSuffixWritten = tracker.IsRangeWritten(mixedRes.Get(), kSegBytes, kSegBytes);
+                        std::vector<GpuWrittenResourceTracker::ByteRange> writable;
+                        const bool clippedOk =
+                            tracker.QueryClippedGpuWritableSubranges(mixedRes.Get(), 0ull, kTotalBytes, writable) &&
+                            writable.size() == 1u &&
+                            writable[0].begin == kSegBytes &&
+                            writable[0].end == kTotalBytes;
+                        tracker.ForgetResource(mixedRes.Get());
+                        if (!roPrefixClean || !rwSuffixWritten || !clippedOk) {
+                            std::printf(
+                                "FAIL: Phase 6B GPU-RO clipping failed (roClean=%u rwWritten=%u clippedOk=%u)\n",
+                                roPrefixClean ? 1u : 0u, rwSuffixWritten ? 1u : 0u, clippedOk ? 1u : 0u);
+                            VirtualFree(phBase, kSegBytes, MEM_RELEASE | kPreservePlaceholder);
+                            VirtualFree(phBase + kSegBytes, kSegBytes, MEM_RELEASE | kPreservePlaceholder);
+                            VirtualFree(phBase, 0u, MEM_RELEASE);
+                            if (loadedXmemHere) FreeLibrary(xmemMod);
+                            return 1;
+                        }
+                    }
+                }
+                VirtualFree(phBase, kSegBytes, MEM_RELEASE | kPreservePlaceholder);
+                VirtualFree(phBase + kSegBytes, kSegBytes, MEM_RELEASE | kPreservePlaceholder);
+                VirtualFree(phBase, 0u, MEM_RELEASE);
+            }
+        }
+        if (loadedXmemHere) {
+            FreeLibrary(xmemMod);
+        }
+    }
+
+    // 2. GPU oracle for differential 3-way selective readback:
+    //    GPU mutates only dword 1 while CPU concurrently mutates dword 0;
+    //    PlacedBufferReadback::Publish must land GPU dword 1 without clobbering CPU dword 0.
+    constexpr UINT64 kBufBytes = 4096ull;
+    auto* const titleCpu = static_cast<uint32_t*>(
+        VirtualAlloc(nullptr, static_cast<SIZE_T>(kBufBytes), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!titleCpu) {
+        return 1;
+    }
+    for (size_t i = 0u; i < kBufBytes / sizeof(uint32_t); ++i) {
+        titleCpu[i] = 0x10000000u + static_cast<uint32_t>(i);
+    }
+    D3D12_HEAP_PROPERTIES defHp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    D3D12_HEAP_PROPERTIES upHp{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    D3D12_HEAP_PROPERTIES rbHp{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    D3D12_RESOURCE_DESC bufDesc{
+        D3D12_RESOURCE_DIMENSION_BUFFER, 0u, kBufBytes, 1u, 1u, 1u,
+        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    D3D12_RESOURCE_DESC upDesc = bufDesc;
+    upDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    D3D12_RESOURCE_DESC rbDesc = upDesc;
+    rbDesc.Width = 2ull * kBufBytes;
+
+    ComPtr<ID3D12Resource> gpuBuf, upInit, upPatch, rbStage, proxyWrap;
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> cmd;
+    ComPtr<ID3D12Fence> fence;
+    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    const bool setupOk =
+        ev != nullptr &&
+        SUCCEEDED(dev->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &bufDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(gpuBuf.GetAddressOf()))) &&
+        SUCCEEDED(dev->CreateCommittedResource(&upHp, D3D12_HEAP_FLAG_NONE, &upDesc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(upInit.GetAddressOf()))) &&
+        SUCCEEDED(dev->CreateCommittedResource(&upHp, D3D12_HEAP_FLAG_NONE, &upDesc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(upPatch.GetAddressOf()))) &&
+        SUCCEEDED(dev->CreateCommittedResource(&rbHp, D3D12_HEAP_FLAG_NONE, &rbDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(rbStage.GetAddressOf()))) &&
+        SUCCEEDED(ScarlettResource::Wrap(gpuBuf.Get(), reinterpret_cast<UINT64>(titleCpu), kBufBytes, true,
+            IID_PPV_ARGS(proxyWrap.GetAddressOf()), nullptr, &bufDesc)) &&
+        SUCCEEDED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) &&
+        SUCCEEDED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))) &&
+        SUCCEEDED(dev->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(cmd.GetAddressOf()))) &&
+        SUCCEEDED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())));
+    if (!setupOk) {
+        if (ev) CloseHandle(ev);
+        VirtualFree(titleCpu, 0u, MEM_RELEASE);
+        return 1;
+    }
+
+    void* mapInit = nullptr;
+    void* mapPatch = nullptr;
+    const D3D12_RANGE noRead{0u, 0u};
+    if (FAILED(upInit->Map(0u, &noRead, &mapInit)) || FAILED(upPatch->Map(0u, &noRead, &mapPatch))) {
+        CloseHandle(ev);
+        VirtualFree(titleCpu, 0u, MEM_RELEASE);
+        return 1;
+    }
+    std::memcpy(mapInit, titleCpu, static_cast<size_t>(kBufBytes));
+    const uint32_t gpuMutatedWord = 0xDEADBEEFu;
+    std::memcpy(mapPatch, &gpuMutatedWord, sizeof(gpuMutatedWord));
+    upInit->Unmap(0u, nullptr);
+    upPatch->Unmap(0u, nullptr);
+
+    PlacedBufferReadback rb{};
+    rb.source = gpuBuf;
+    rb.destination = gpuBuf;
+    rb.titleBuffer = proxyWrap;
+    rb.titleBacking = titleCpu;
+    rb.destinationOffset = 0ull;
+    rb.readback = rbStage;
+    rb.rowBytes = rb.titlePitch = static_cast<UINT>(kBufBytes);
+    rb.hostFootprint = {kBufBytes, {DXGI_FORMAT_UNKNOWN, static_cast<UINT>(kBufBytes), 1u, 1u, static_cast<UINT>(kBufBytes)}};
+    rb.compareBeforeOffset = 0ull;
+    rb.deferAfterCopyToSubmit = true;
+    rb.urgentSyncPublish = true;
+    rb.notifyUmaDirtyOnPublish = true;
+    if (!rb.CaptureMappingGeneration()) {
+        CloseHandle(ev);
+        VirtualFree(titleCpu, 0u, MEM_RELEASE);
+        return 1;
+    }
+
+    // Upload baseline, capture "before" snapshot, simulate GPU mutation of dword 1, capture "after".
+    auto barrier = [&](D3D12_RESOURCE_STATES beforeSt, D3D12_RESOURCE_STATES afterSt) {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = gpuBuf.Get();
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = beforeSt;
+        b.Transition.StateAfter = afterSt;
+        cmd->ResourceBarrier(1u, &b);
+    };
+    barrier(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    cmd->CopyBufferRegion(gpuBuf.Get(), 0ull, upInit.Get(), 0ull, kBufBytes);
+    barrier(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    cmd->CopyBufferRegion(rbStage.Get(), 0ull, gpuBuf.Get(), 0ull, kBufBytes);
+    barrier(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    cmd->CopyBufferRegion(gpuBuf.Get(), 4ull, upPatch.Get(), 0ull, 4ull);
+    barrier(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    cmd->CopyBufferRegion(rbStage.Get(), kBufBytes, gpuBuf.Get(), 0ull, kBufBytes);
+    barrier(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    if (FAILED(cmd->Close())) {
+        CloseHandle(ev);
+        VirtualFree(titleCpu, 0u, MEM_RELEASE);
+        return 1;
+    }
+    ID3D12CommandList* execList = cmd.Get();
+    queue->ExecuteCommandLists(1u, &execList);
+    queue->Signal(fence.Get(), 1ull);
+    fence->SetEventOnCompletion(1ull, ev);
+    WaitForSingleObject(ev, 5000u);
+    CloseHandle(ev);
+
+    // Concurrent CPU write to dword 0 must survive differential GPU->CPU publish.
+    titleCpu[0] = 0xCAFEBABEu;
+    const HRESULT pubHr = rb.Publish();
+    const bool oracleOk =
+        pubHr == S_OK &&
+        titleCpu[0] == 0xCAFEBABEu &&
+        titleCpu[1] == 0xDEADBEEFu &&
+        titleCpu[2] == 0x10000002u;
+    VirtualFree(titleCpu, 0u, MEM_RELEASE);
+    if (!oracleOk) {
+        std::printf("FAIL: Phase 6B differential selective readback mismatch (hr=0x%08lX)\n",
+            static_cast<unsigned long>(pubHr));
+        return 1;
+    }
+    std::puts("PASS: Phase 6B GPU-RO MarkWritten clipping and differential selective compute-UAV readback");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     using TableMemo = pc_compat::d3d12_internal::uma_refresh_detail::ThreadLocalScratch;
@@ -4824,9 +5067,10 @@ int main(int argc, char** argv)
     const int bugA = TestBugADeviceTeardownComCleanup();
     const int bugB = TestBugBComputePsoFailClosedAndIndirectGpuOracle();
     const int bugD = TestBugDDepthTwinsAndCrossQueueGpuOracles();
-    if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0) {
-        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d BUG-A=%d BUG-B=%d BUG-D=%d)\n",
-            uma, xmemUma, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare, bugA, bugB, bugD);
+    const int phase6b = TestPhase6bGpuRoClipAndSelectiveUavReadback();
+    if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0 || phase6b != 0) {
+        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d BUG-A=%d BUG-B=%d BUG-D=%d PHASE6B=%d)\n",
+            uma, xmemUma, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare, bugA, bugB, bugD, phase6b);
         return 1;
     }
     std::puts("PASS: binding/UMA coherency, span coalescing, graphics scans, and post-dispatch UAV barriers");

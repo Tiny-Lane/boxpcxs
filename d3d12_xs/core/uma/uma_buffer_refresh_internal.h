@@ -424,8 +424,6 @@ struct BufferState {
         std::atomic<UINT64> xmemMapGen{0ull};
         std::atomic<UINT64> roFaultLogSeq{0ull};
         std::atomic<UINT64> roDisarmSeq{0ull};
-        std::atomic<UINT64> wwMinEpoch{0ull};
-        const pc_compat::ScarlettWriteWatchJournal* wwJournal = nullptr;
         UINT64 contigCpuBase = 0ull;
         UINT64 roBlockHash = 0ull;
         UINT64 wwStripeEpochSum = 0ull;
@@ -442,7 +440,6 @@ struct BufferState {
         uint8_t anyXmemRoGuard = 0u;
         uint8_t anyGpuOnly = 0u;
         uint8_t eventProtected = 0u;
-        uint8_t wwCleanSpan = 0u;
         uint8_t roBlockRevalidatable = 0u;
         uint8_t unprotectedCount = 0u;
         std::array<uint32_t, kMaxUnprotectedPages> unprotectedPages{};
