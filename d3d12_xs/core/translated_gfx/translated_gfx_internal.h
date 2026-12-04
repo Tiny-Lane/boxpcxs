@@ -50,6 +50,9 @@ struct TranslatedIndirectCounters {
     std::atomic<UINT64> computeBatchClosedForWrite{0ull};
     std::atomic<UINT64> singleClamps{0ull};
     std::atomic<UINT64> singleFastClamps{0ull};
+    std::atomic<UINT64> clampUavGlobal{0ull};
+    std::atomic<UINT64> clampUavTargeted{0ull};
+    std::atomic<UINT64> clampUavElided{0ull};
     std::atomic<UINT64> skipped{0ull};
 };
 

@@ -3,6 +3,7 @@
 
 #include "cmdlist_core_internal.h"
 #include "../gpu_pass_profiler.h"
+#include "../uma/uma_buffer_refresh.h"
 #include "../../scarlett_gpu_written_tracker.h"
 
 #include <algorithm>
@@ -12,6 +13,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -2518,6 +2521,58 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
 
 namespace cmdlist_core_detail {
 
+bool TryStageUploadQueryResolveReadback(
+    ScarlettCommandList* self,
+    CommandListCoreSideState* side,
+    ID3D12Resource* rawDest,
+    ID3D12Resource* dstNative,
+    UINT64 dstOffset,
+    UINT64 copyBytes,
+    ComPtr<ID3D12Resource>& outStagingRb,
+    UINT64& outStagingOffset) noexcept;
+
+namespace {
+
+struct QueryPredicationTelemetryCounters {
+    std::atomic<UINT64> beginOcclusion{0ull};
+    std::atomic<UINT64> beginOther{0ull};
+    std::atomic<UINT64> endOcclusion{0ull};
+    std::atomic<UINT64> endTimestamp{0ull};
+    std::atomic<UINT64> endOther{0ull};
+    std::atomic<UINT64> resolveDirect{0ull};
+    std::atomic<UINT64> resolveUploadStaged{0ull};
+    std::atomic<UINT64> resolveUploadNoCpu{0ull};
+    std::atomic<UINT64> resolveSkippedInvalid{0ull};
+    std::atomic<UINT64> predicationSet{0ull};
+    std::atomic<UINT64> predicationEqualZero{0ull};
+    std::atomic<UINT64> predicationNotEqualZero{0ull};
+    std::atomic<UINT64> predicationClear{0ull};
+    std::atomic<UINT64> predicationUmaRefreshed{0ull};
+    std::atomic<UINT64> predicationSkippedHeap{0ull};
+    std::atomic<UINT64> predicationSkippedInvalid{0ull};
+    std::atomic<UINT64> predicationDisabledEnv{0ull};
+};
+
+QueryPredicationTelemetryCounters g_queryPredCounters{};
+
+bool IsHardwarePredicationEnabled() noexcept
+{
+    static const bool s_enabled = []() noexcept -> bool {
+        wchar_t val[8]{};
+        const DWORD len = GetEnvironmentVariableW(
+            L"PC_COMPAT_D3D12_PREDICATION", val, static_cast<DWORD>(std::size(val)));
+        return !(len == 1u && val[0] == L'0');
+    }();
+    return s_enabled;
+}
+
+bool IsOcclusionQueryType(D3D12_QUERY_TYPE type) noexcept
+{
+    return type == D3D12_QUERY_TYPE_OCCLUSION || type == D3D12_QUERY_TYPE_BINARY_OCCLUSION;
+}
+
+} // namespace
+
 void STDMETHODCALLTYPE VTableBeginQueryX(
     ScarlettCommandList* self, void* pQueryHeap, UINT rawType, UINT index)
 {
@@ -2538,6 +2593,11 @@ void STDMETHODCALLTYPE VTableBeginQueryX(
             auto* side = GetOrCreateSideState(self);
             if (side) ++side->openNativeQueries;
             RetainQueryHeapDedup(side, nativeHeap.Get());
+            if (IsOcclusionQueryType(type)) {
+                g_queryPredCounters.beginOcclusion.fetch_add(1ull, std::memory_order_relaxed);
+            } else {
+                g_queryPredCounters.beginOther.fetch_add(1ull, std::memory_order_relaxed);
+            }
         }
         return;
     }
@@ -2563,6 +2623,13 @@ void STDMETHODCALLTYPE VTableEndQueryX(
             auto* side = GetOrCreateSideState(self);
             if (side && type != D3D12_QUERY_TYPE_TIMESTAMP && side->openNativeQueries) --side->openNativeQueries;
             RetainQueryHeapDedup(side, nativeHeap.Get());
+            if (IsOcclusionQueryType(type)) {
+                g_queryPredCounters.endOcclusion.fetch_add(1ull, std::memory_order_relaxed);
+            } else if (type == D3D12_QUERY_TYPE_TIMESTAMP || type == kQueryTypeCopyQueueTimestamp) {
+                g_queryPredCounters.endTimestamp.fetch_add(1ull, std::memory_order_relaxed);
+            } else {
+                g_queryPredCounters.endOther.fetch_add(1ull, std::memory_order_relaxed);
+            }
         }
         return;
     }
@@ -2594,43 +2661,87 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
 
     ComPtr<ID3D12QueryHeap> nativeHeap;
     const bool hasNativeHeap = TryAcquireNativeQueryHeap(self, pQueryHeap, nativeHeap);
-    if (hasNativeHeap && dstNative && strideBytes > 0ull &&
-        IsQueryTypeAllowedOnList(type, listType, /*isBegin=*/false) &&
-        (alignedDestinationBufferOffset % 8ull) == 0ull &&
-        numQueries <= (UINT64_MAX / strideBytes)) {
-        const UINT64 totalBytes = static_cast<UINT64>(numQueries) * strideBytes;
-        const D3D12_RESOURCE_DESC dstDesc = dstNative->GetDesc();
-        D3D12_HEAP_PROPERTIES dstHeap{};
-        if (dstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-            alignedDestinationBufferOffset <= dstDesc.Width &&
-            totalBytes <= dstDesc.Width - alignedDestinationBufferOffset &&
-            SUCCEEDED(dstNative->GetHeapProperties(&dstHeap, nullptr)) &&
-            dstHeap.Type != D3D12_HEAP_TYPE_UPLOAD &&
-            dstHeap.Type != D3D12_HEAP_TYPE_GPU_UPLOAD) {
-            CommonCopyBarrierContext barrierCtx{};
-            barrierCtx.AddTransition(dstNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                     D3D12_RESOURCE_STATE_COPY_DEST, side);
-            if (barrierCtx.count > 0u) {
-                CommonCopyBarrierContext::PreSync(self->desktop.Get(), dstNative, false, &barrierCtx);
-            }
-            self->desktop->ResolveQueryData(
-                nativeHeap.Get(), type, startIndex, numQueries,
-                dstNative, alignedDestinationBufferOffset);
-            barrierCtx.Restore(self->desktop.Get());
-            self->NotifyIndirectClampBarrierOrWrite(dstNative);
-            RetainQueryHeapDedup(side, nativeHeap.Get());
-            RetainTransferResourceDedup(self->transferResources, dstNative);
-            const UINT64 markEnd = (totalBytes > UINT64_MAX - alignedDestinationBufferOffset)
-                ? UINT64_MAX : (alignedDestinationBufferOffset + totalBytes);
-            pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
-                dstNative, alignedDestinationBufferOffset, markEnd);
-            if (dstProxy && dstProxy->ActiveCpuAddress()) {
-                TryQueueBufferCpuReadback(
-                    self, side, rawDstRes, dstNative,
-                    alignedDestinationBufferOffset, totalBytes, /*forceSmallDefault=*/true);
-            }
-            return;
+    if (!hasNativeHeap || !dstNative || strideBytes == 0ull ||
+        !IsQueryTypeAllowedOnList(type, listType, /*isBegin=*/false) ||
+        (alignedDestinationBufferOffset % 8ull) != 0ull ||
+        numQueries > (UINT64_MAX / strideBytes)) {
+        g_queryPredCounters.resolveSkippedInvalid.fetch_add(1ull, std::memory_order_relaxed);
+        return;
+    }
+
+    const UINT64 totalBytes = static_cast<UINT64>(numQueries) * strideBytes;
+    const D3D12_RESOURCE_DESC dstDesc = dstNative->GetDesc();
+    D3D12_HEAP_PROPERTIES dstHeap{};
+    if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+        alignedDestinationBufferOffset > dstDesc.Width ||
+        totalBytes > dstDesc.Width - alignedDestinationBufferOffset ||
+        FAILED(dstNative->GetHeapProperties(&dstHeap, nullptr))) {
+        g_queryPredCounters.resolveSkippedInvalid.fetch_add(1ull, std::memory_order_relaxed);
+        return;
+    }
+
+    FlushPendingBarriersIfAny(self);
+
+    const bool isUploadHeap =
+        (dstHeap.Type == D3D12_HEAP_TYPE_UPLOAD ||
+         dstHeap.Type == D3D12_HEAP_TYPE_GPU_UPLOAD);
+    if (!isUploadHeap) {
+        CommonCopyBarrierContext barrierCtx{};
+        barrierCtx.AddTransition(dstNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                 D3D12_RESOURCE_STATE_COPY_DEST, side,
+                                 self->computeRecording.UmaPoolStateBeforeCopy(dstNative));
+        if (barrierCtx.count > 0u) {
+            CommonCopyBarrierContext::PreSync(self->desktop.Get(), dstNative, false, &barrierCtx);
         }
+        self->desktop->ResolveQueryData(
+            nativeHeap.Get(), type, startIndex, numQueries,
+            dstNative, alignedDestinationBufferOffset);
+        barrierCtx.Restore(self->desktop.Get());
+        self->NotifyIndirectClampBarrierOrWrite(dstNative);
+        RetainQueryHeapDedup(side, nativeHeap.Get());
+        RetainTransferResourceDedup(self->transferResources, dstNative);
+        const UINT64 markEnd = (totalBytes > UINT64_MAX - alignedDestinationBufferOffset)
+            ? UINT64_MAX : (alignedDestinationBufferOffset + totalBytes);
+        pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
+            dstNative, alignedDestinationBufferOffset, markEnd);
+        if (dstProxy && dstProxy->ActiveCpuAddress()) {
+            // CopyBufferRegion inside TryQueueBufferCpuReadback is predicated by D3D12;
+            // temporarily suspend active predication so query readbacks are never culled.
+            const bool suspendPred = (listType != D3D12_COMMAND_LIST_TYPE_COPY &&
+                                      side && side->predicationBuffer != nullptr);
+            if (suspendPred) {
+                self->desktop->SetPredication(nullptr, 0ull, D3D12_PREDICATION_OP_EQUAL_ZERO);
+            }
+            TryQueueBufferCpuReadback(
+                self, side, rawDstRes, dstNative,
+                alignedDestinationBufferOffset, totalBytes, /*forceSmallDefault=*/true);
+            if (suspendPred) {
+                self->desktop->SetPredication(
+                    side->predicationBuffer, side->predicationOffset, side->predicationOp);
+            }
+        }
+        g_queryPredCounters.resolveDirect.fetch_add(1ull, std::memory_order_relaxed);
+        return;
+    }
+
+    // Desktop D3D12 forbids ResolveQueryData directly into UPLOAD / GPU_UPLOAD heaps.
+    // Stage through a READBACK slice (permanently COPY_DEST) and publish into title UMA RAM
+    // on queue completion so CPU query reads never observe stale zeros.
+    ComPtr<ID3D12Resource> stagingRb;
+    UINT64 stagingOffset = 0ull;
+    if (TryStageUploadQueryResolveReadback(
+            self, side, rawDstRes, dstNative,
+            alignedDestinationBufferOffset, totalBytes, stagingRb, stagingOffset) &&
+        stagingRb) {
+        self->desktop->ResolveQueryData(
+            nativeHeap.Get(), type, startIndex, numQueries,
+            stagingRb.Get(), stagingOffset);
+        RetainQueryHeapDedup(side, nativeHeap.Get());
+        RetainTransferResourceDedup(self->transferResources, stagingRb.Get());
+        RetainTransferResourceDedup(self->transferResources, dstNative);
+        g_queryPredCounters.resolveUploadStaged.fetch_add(1ull, std::memory_order_relaxed);
+    } else {
+        g_queryPredCounters.resolveUploadNoCpu.fetch_add(1ull, std::memory_order_relaxed);
     }
 }
 
@@ -2651,30 +2762,145 @@ void STDMETHODCALLTYPE VTableSetPredicationX(
     if (listType == D3D12_COMMAND_LIST_TYPE_COPY || !self->desktop) {
         return;
     }
+    FlushPendingBarriersIfAny(self);
+
+    auto clearDesktopPredication = [&]() noexcept {
+        if (auto* s = FindSideState(self)) {
+            s->predicationBuffer = nullptr;
+        }
+        self->desktop->SetPredication(nullptr, 0ull, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    };
+
     if (!pBuffer) {
-        if (auto* side = FindSideState(self)) side->predicationBuffer = nullptr;
-        self->desktop->SetPredication(nullptr, 0ull, operation);
+        clearDesktopPredication();
+        g_queryPredCounters.predicationClear.fetch_add(1ull, std::memory_order_relaxed);
         return;
     }
+    if (!IsHardwarePredicationEnabled()) {
+        clearDesktopPredication();
+        g_queryPredCounters.predicationDisabledEnv.fetch_add(1ull, std::memory_order_relaxed);
+        return;
+    }
+
     ID3D12Resource* const nativeBuf = pc_compat::ScarlettResource::Unwrap(pBuffer);
-    if (nativeBuf && (alignedBufferOffset % 8ull) == 0ull &&
-        (operation == D3D12_PREDICATION_OP_EQUAL_ZERO || operation == D3D12_PREDICATION_OP_NOT_EQUAL_ZERO)) {
-        const D3D12_RESOURCE_DESC desc = nativeBuf->GetDesc();
-        CommandListCoreSideState* const side = GetOrCreateSideState(self);
-        if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-            alignedBufferOffset <= desc.Width &&
-            sizeof(UINT64) <= desc.Width - alignedBufferOffset &&
-            CanTransitionCommonCopyResource(nativeBuf, side)) {
-            RetainTransferResourceDedup(self->transferResources, nativeBuf);
-            self->desktop->SetPredication(nativeBuf, alignedBufferOffset, operation);
-            if (side) {
-                side->predicationBuffer = nativeBuf;
-                side->predicationOffset = alignedBufferOffset;
-                side->predicationOp = operation;
+    if (!nativeBuf || (alignedBufferOffset % 8ull) != 0ull ||
+        (operation != D3D12_PREDICATION_OP_EQUAL_ZERO &&
+         operation != D3D12_PREDICATION_OP_NOT_EQUAL_ZERO)) {
+        clearDesktopPredication();
+        g_queryPredCounters.predicationSkippedInvalid.fetch_add(1ull, std::memory_order_relaxed);
+        return;
+    }
+
+    const D3D12_RESOURCE_DESC desc = nativeBuf->GetDesc();
+    D3D12_HEAP_PROPERTIES predHeap{};
+    CommandListCoreSideState* const side = GetOrCreateSideState(self);
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+        alignedBufferOffset > desc.Width ||
+        sizeof(UINT64) > desc.Width - alignedBufferOffset ||
+        FAILED(nativeBuf->GetHeapProperties(&predHeap, nullptr))) {
+        clearDesktopPredication();
+        g_queryPredCounters.predicationSkippedInvalid.fetch_add(1ull, std::memory_order_relaxed);
+        return;
+    }
+
+    // Never bind UPLOAD / GPU_UPLOAD / READBACK heaps to hardware SetPredication:
+    // ResolveQueryData cannot target UPLOAD/GPU_UPLOAD directly on desktop D3D12,
+    // so binding them would read stale zero predicates and false-cull real draws.
+    if (predHeap.Type == D3D12_HEAP_TYPE_UPLOAD ||
+        predHeap.Type == D3D12_HEAP_TYPE_GPU_UPLOAD ||
+        predHeap.Type == D3D12_HEAP_TYPE_READBACK ||
+        !CanTransitionCommonCopyResource(nativeBuf, side)) {
+        clearDesktopPredication();
+        g_queryPredCounters.predicationSkippedHeap.fetch_add(1ull, std::memory_order_relaxed);
+        return;
+    }
+
+    // Sync any CPU-written UMA predicate dword into DEFAULT/CUSTOM host buffer
+    // (GpuWrittenResourceTracker preserves GPU-written query results automatically).
+    if (auto* const predProxy = pc_compat::ScarlettResource::TryFromResource(pBuffer);
+        predProxy && predProxy->ActiveCpuAddress()) {
+        if (side && side->predicationBuffer != nullptr) {
+            clearDesktopPredication();
+        }
+        ID3D12Device* dev = self->cachedDesktopDevice.Get();
+        ComPtr<ID3D12Device> fetchedDev;
+        if (!dev && SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(fetchedDev.GetAddressOf())))) {
+            dev = fetchedDev.Get();
+        }
+        if (dev) {
+            const UINT64 cpuBase = static_cast<UINT64>(
+                reinterpret_cast<UINT_PTR>(predProxy->ActiveCpuAddress()));
+            if (alignedBufferOffset <= UINT64_MAX - cpuBase) {
+                UmaBufferRefreshContext refreshCtx{};
+                refreshCtx.device = dev;
+                refreshCtx.cmdList = self->desktop.Get();
+                refreshCtx.transferResources = &self->transferResources;
+                refreshCtx.resourceRegistry = self->resourceRegistry.get();
+                refreshCtx.listKey = self;
+                refreshCtx.listIdentity = self->bindingIdentity;
+                refreshCtx.listGeneration =
+                    self->recordingGeneration ^ (self->cpuCopyMutationEpoch * 0x9E3779B97F4A7C15ull);
+                refreshCtx.frameKey = self->activePassShared
+                    ? (self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
+                    : 0ull;
+                refreshCtx.computeRecording = &self->computeRecording;
+                refreshCtx.deferGpuCopyToPrologue = false;
+                refreshCtx.deferSyncToSubmit = false;
+                const auto res = RefreshRegisteredUmaBufferAtVa(
+                    refreshCtx, nativeBuf, cpuBase + alignedBufferOffset, sizeof(UINT64));
+                if (res.DidSync()) {
+                    g_queryPredCounters.predicationUmaRefreshed.fetch_add(1ull, std::memory_order_relaxed);
+                }
             }
-            return;
         }
     }
+
+    RetainTransferResourceDedup(self->transferResources, nativeBuf);
+    self->desktop->SetPredication(nativeBuf, alignedBufferOffset, operation);
+    if (side) {
+        side->predicationBuffer = nativeBuf;
+        side->predicationOffset = alignedBufferOffset;
+        side->predicationOp = operation;
+    }
+    g_queryPredCounters.predicationSet.fetch_add(1ull, std::memory_order_relaxed);
+    if (operation == D3D12_PREDICATION_OP_EQUAL_ZERO) {
+        g_queryPredCounters.predicationEqualZero.fetch_add(1ull, std::memory_order_relaxed);
+    } else {
+        g_queryPredCounters.predicationNotEqualZero.fetch_add(1ull, std::memory_order_relaxed);
+    }
+}
+
+bool FormatQueryPredicationTelemetryImpl(char* outBuf, size_t outBufBytes) noexcept
+{
+    if (!outBuf || outBufBytes == 0u) {
+        return false;
+    }
+    const auto load = [](const std::atomic<UINT64>& a) noexcept -> unsigned long long {
+        return static_cast<unsigned long long>(a.load(std::memory_order_relaxed));
+    };
+    const int n = std::snprintf(
+        outBuf, outBufBytes,
+        "[pc_compat][query_predication] begin(occ=%llu other=%llu) end(occ=%llu ts=%llu other=%llu) "
+        "resolve(direct=%llu uploadStaged=%llu uploadNoCpu=%llu skipInv=%llu) "
+        "pred(set=%llu eq0=%llu ne0=%llu clr=%llu umaRef=%llu skipHeap=%llu skipInv=%llu disEnv=%llu)",
+        load(g_queryPredCounters.beginOcclusion),
+        load(g_queryPredCounters.beginOther),
+        load(g_queryPredCounters.endOcclusion),
+        load(g_queryPredCounters.endTimestamp),
+        load(g_queryPredCounters.endOther),
+        load(g_queryPredCounters.resolveDirect),
+        load(g_queryPredCounters.resolveUploadStaged),
+        load(g_queryPredCounters.resolveUploadNoCpu),
+        load(g_queryPredCounters.resolveSkippedInvalid),
+        load(g_queryPredCounters.predicationSet),
+        load(g_queryPredCounters.predicationEqualZero),
+        load(g_queryPredCounters.predicationNotEqualZero),
+        load(g_queryPredCounters.predicationClear),
+        load(g_queryPredCounters.predicationUmaRefreshed),
+        load(g_queryPredCounters.predicationSkippedHeap),
+        load(g_queryPredCounters.predicationSkippedInvalid),
+        load(g_queryPredCounters.predicationDisabledEnv));
+    return n > 0;
 }
 
 void STDMETHODCALLTYPE VTableClearUnorderedAccessViewUintX(
@@ -2789,6 +3015,11 @@ void GetClearUavTelemetrySnapshot(
     outFloat = g_clearUavFloatExecuted.load(std::memory_order_relaxed);
     outFloatRaw = g_clearUavFloatAsRawUint.load(std::memory_order_relaxed);
     outSkipped = g_clearUavSkipped.load(std::memory_order_relaxed);
+}
+
+bool FormatQueryPredicationTelemetry(char* outBuf, size_t outBufBytes) noexcept
+{
+    return cmdlist_core_detail::FormatQueryPredicationTelemetryImpl(outBuf, outBufBytes);
 }
 
 } // namespace pc_compat::d3d12_internal

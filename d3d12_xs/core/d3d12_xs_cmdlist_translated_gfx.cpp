@@ -1,6 +1,7 @@
 #include "d3d12_xs_internal.h"
 #include "gpu_pass_profiler.h"
 #include "../scarlett_present_capture.h"
+#include "translated_gfx/gbuffer_pipeline_diag.h"
 #include "translated_gfx/translated_gfx_internal.h"
 #include "binding/binding_internal.h"
 #include "binding/pre_resolved_binding.h"
@@ -3092,18 +3093,31 @@ void InvalidateIndirectBatchAfterGraphics(
     const cache::TranslatedGraphicsPlan& plan,
     const TranslatedResolvers& resolvers) noexcept
 {
-    const auto* scratch = list.indirectClampScratch.get();
-    if (!scratch || !scratch->HasOpenLiveBatch() || scratch->IsLiveBatchGpuImmutableInputsOnly()) {
-        return;
-    }
     if (gfx::HasUnknownGraphicsBufferUavWrites(plan, resolvers.incompleteTableAccess)) {
         list.NotifyIndirectClampBarrierOrWrite(nullptr);
+        return;
+    }
+    auto* const scratch = list.indirectClampScratch.get();
+    if (scratch && scratch->RecordingGeneration() == list.recordingGeneration) {
+        if (resolvers.umaUavCount > 16u) {
+            scratch->NoteGlobalUavBarrierEmitted(list.indirectClampBarrierEpoch);
+        } else {
+            for (UINT i = 0u; i < resolvers.umaUavCount; ++i) {
+                if (auto* resource = resolvers.umaUavResources[i]) {
+                    scratch->NoteResourceUavBarrierEmitted(resource);
+                }
+            }
+        }
+    }
+    if (!scratch || !scratch->HasOpenLiveBatch() || scratch->IsLiveBatchGpuImmutableInputsOnly()) {
         return;
     }
     if (gfx::MayWriteGraphicsBufferUav(plan)) {
         for (UINT i = 0u; i < resolvers.umaUavCount; ++i) {
             if (auto* resource = resolvers.umaUavResources[i]) {
                 list.NotifyIndirectClampBarrierOrWrite(resource, /*marksUnrestoredDefaultWrite=*/false);
+                // EmitMergedPostDrawBarriers already synchronized resolvers.umaUavResources on desktop.
+                scratch->NoteResourceUavBarrierEmitted(resource);
             }
         }
         for (UINT i = 0u; i < resolvers.aliasTwinWrittenSourceCount; ++i) {
@@ -3416,6 +3430,37 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         mesh ? pc_compat::gpu_pass_profiler::PassKind::GfxMeshSha
              : pc_compat::gpu_pass_profiler::PassKind::GfxDrawSha,
         pc_compat::gpu_pass_profiler::ShaPrefix64(plan.primarySha256.data()));
+    gbuffer_pipeline_diag::ScopedDrawGuard gbufDiagGuard{};
+    if (gbuffer_pipeline_diag::IsEnabled()) [[unlikely]] {
+        const UINT cur3dFrame = activePassShared
+            ? static_cast<UINT>(activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed) + 1u)
+            : 0u;
+        UINT64 diagW = desktopGfxCache.omValid ? desktopGfxCache.omRtW : 0ull;
+        UINT diagH = desktopGfxCache.omValid ? desktopGfxCache.omRtH : 0u;
+        if ((diagW == 0ull || diagH == 0u) && clearAttachments.depth.resource) {
+            const auto ddesc = clearAttachments.depth.resource->GetDesc();
+            diagW = ddesc.Width;
+            diagH = ddesc.Height;
+        }
+        ComPtr<ID3D12Device> diagDevHold;
+        ID3D12Device* diagDev = ResolveDesktopDevice(*this, diagDevHold);
+        const auto opKind = (effectiveOp == TranslatedGraphicsOperation::DispatchMesh)
+            ? gbuffer_pipeline_diag::DrawOpKind::DispatchMesh
+            : (effectiveOp == TranslatedGraphicsOperation::DrawIndexed
+                   ? gbuffer_pipeline_diag::DrawOpKind::DrawIndexed
+                   : gbuffer_pipeline_diag::DrawOpKind::DrawInstanced);
+        gbufDiagGuard = gbuffer_pipeline_diag::BeginDrawIfTargetFrame(
+            this, recordingGeneration, diagDev, desktop.Get(), cur3dFrame,
+            diagW, diagH, clearAttachments.depth.resource != nullptr,
+            clearAttachments.count,
+            clearAttachments.count > 0u ? clearAttachments.color[0].format : DXGI_FORMAT_UNKNOWN,
+            clearAttachments.depth.format,
+            binding->psoRenderFlags,
+            plan.primarySha256.data(),
+            plan.hasPs ? plan.psSha256.data() : nullptr,
+            opKind, effectiveDrawX, command.y, effectiveDrawZ, 1u,
+            /*isIndirect=*/false, /*hasCount=*/false);
+    }
     bool recorded = false;
     switch (effectiveOp) {
     case TranslatedGraphicsOperation::DrawIndexed:
@@ -3431,6 +3476,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
             list6.Get(), ctx, command.x, command.y, command.z, g_translatedGfxCounters, &reason);
         break;
     }
+    gbufDiagGuard.End();
     if (recorded) {
         UINT64 psLo = 0ull;
         if (plan.hasPs) {

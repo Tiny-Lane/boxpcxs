@@ -3,6 +3,7 @@
 
 #include "../../scarlett_resource_registry.h"
 #include "../../memory/scarlett_resource_pool_core.h"
+#include "../../memory/scarlett_texture_readback.h"
 #include "../../srv_backing/srv_backing_xcrdapi_notify.h"
 #include "../../uma_upload/uma_upload_memory.h"
 
@@ -547,6 +548,38 @@ UINT64 HashAndProbePage(const std::byte* data, size_t bytes, bool& outHasNonZero
     h ^= (h >> 33u);
     outHasNonZero = (orAccum != 0ull);
     return h;
+}
+
+__declspec(noinline) bool HashAndProbeCpuUmaRangeGuarded(
+    UINT64 cpuVa, size_t bytes, UINT64& outHash, bool& outHasNonZero) noexcept
+{
+    outHash = 0ull;
+    outHasNonZero = false;
+    if (cpuVa < 0x10000ull || bytes == 0u) {
+        return false;
+    }
+    __try {
+        outHash = HashAndProbePage(
+            reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(cpuVa)),
+            bytes,
+            outHasNonZero);
+        return true;
+    } __except (pc_compat::uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
+        outHash = 0ull;
+        outHasNonZero = false;
+        return false;
+    }
+}
+
+bool CopyCpuUmaRangeGuarded(UINT64 cpuVa, std::byte* dst, size_t bytes) noexcept
+{
+    if (cpuVa < 0x10000ull || !dst || bytes == 0u) {
+        return false;
+    }
+    return pc_compat::uma_upload_detail::CopyUmaBytesGuarded(
+        reinterpret_cast<const void*>(static_cast<uintptr_t>(cpuVa)),
+        dst,
+        static_cast<SIZE_T>(bytes));
 }
 
 std::shared_ptr<BufferSyncRecord> FindBufferRecord(ID3D12Resource* nativeBuffer) noexcept
@@ -1250,6 +1283,7 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept
     const bool exists = (shard.entries.find(nativeBuffer) != shard.entries.end());
     ReleaseSRWLockShared(&shard.lock);
     if (!exists) {
+        ForgetUmaBufferPrologueBuffer(nativeBuffer);
         return;
     }
 
@@ -1285,9 +1319,7 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept
         }
     }
 
-    if (HasPendingUmaBufferPrologueUploads()) {
-        ForgetUmaBufferPrologueBuffer(nativeBuffer);
-    }
+    ForgetUmaBufferPrologueBuffer(nativeBuffer);
 }
 
 void ForgetUmaListRefs(const void* listKey) noexcept
@@ -1696,6 +1728,8 @@ bool FormatUmaBufferRefreshProfTelemetry(char* outBuf, size_t outBufBytes, doubl
         return false;
     }
     const UmaBufferRefreshStats s = SnapshotUmaBufferRefreshStats();
+    const UINT64 loopWwTicks = g_stats.profRangeLoopWwTicks.load(std::memory_order_relaxed);
+    const UINT64 wwSyscalls = g_stats.profWwSyscalls.load(std::memory_order_relaxed);
     const UINT64 roArmTicks = g_stats.profRoArmTicks.load(std::memory_order_relaxed);
     const UINT64 roArmFails = g_stats.profRoArmFails.load(std::memory_order_relaxed);
     const UINT64 roRevalTicks = g_stats.profRoRevalTicks.load(std::memory_order_relaxed);
@@ -1703,22 +1737,29 @@ bool FormatUmaBufferRefreshProfTelemetry(char* outBuf, size_t outBufBytes, doubl
     const UINT64 rbNotifyTicks = g_stats.profRbNotifyTicks.load(std::memory_order_relaxed);
     const UINT64 rbNotifyLockTicks = g_stats.profRbNotifyLockTicks.load(std::memory_order_relaxed);
     const UINT64 rbWrites32Ticks = g_stats.profRbWrites32Ticks.load(std::memory_order_relaxed);
+    const auto rbSub = pc_compat::SnapshotPlacedBufferReadbackProfTicks();
     const int n = std::snprintf(
         outBuf, outBufBytes,
-        "tblScan=%.2fms ww=%.2fms loop=%.2fms hash=%.2fms up=%.2fms cnt(wwCall=%llu roArm=%llu sh=%llu) "
-        "ro(arm=%.2fms fail=%llu reval=%.2fms) rb(pub=%.2fms not=%.2fms nlk=%.2fms w32=%.2fms)",
+        "tblScan=%.2fms ww=%.2fms loop=%.2fms(ww=%.2fms) hash=%.2fms up=%.2fms cnt(wwCall=%llu wwSys=%llu roArm=%llu sh=%llu) "
+        "ro(arm=%.2fms fail=%llu reval=%.2fms) rb(pub=%.2fms[m=%.2f d=%.2f v=%.2f w=%.2f] not=%.2fms nlk=%.2fms w32=%.2fms)",
         static_cast<double>(s.profTblScanTicks) * msPerTick,
         static_cast<double>(s.profRangeWwTicks) * msPerTick,
         static_cast<double>(s.profRangeLoopTicks) * msPerTick,
+        static_cast<double>(loopWwTicks) * msPerTick,
         static_cast<double>(s.profRangeHashTicks) * msPerTick,
         static_cast<double>(s.profRangeUploadTicks) * msPerTick,
         static_cast<unsigned long long>(s.profWwCalls),
+        static_cast<unsigned long long>(wwSyscalls),
         static_cast<unsigned long long>(s.profRoArmCalls),
         static_cast<unsigned long long>(s.sharedLockHits),
         static_cast<double>(roArmTicks) * msPerTick,
         static_cast<unsigned long long>(roArmFails),
         static_cast<double>(roRevalTicks) * msPerTick,
         static_cast<double>(rbPubTicks) * msPerTick,
+        static_cast<double>(rbSub.mapTicks) * msPerTick,
+        static_cast<double>(rbSub.diffTicks) * msPerTick,
+        static_cast<double>(rbSub.verifyTicks) * msPerTick,
+        static_cast<double>(rbSub.writeTicks) * msPerTick,
         static_cast<double>(rbNotifyTicks) * msPerTick,
         static_cast<double>(rbNotifyLockTicks) * msPerTick,
         static_cast<double>(rbWrites32Ticks) * msPerTick);
@@ -1744,14 +1785,24 @@ public:
         return pendingCount_.load(std::memory_order_acquire) != 0u;
     }
 
+    bool HasPendingOrPreparing() const noexcept
+    {
+        return pendingCount_.load(std::memory_order_acquire) != 0u ||
+               activePrepares_.load(std::memory_order_acquire) != 0u;
+    }
+
     bool Enqueue(
         ID3D12Device* device,
+        const std::shared_ptr<uma_refresh_detail::BufferSyncRecord>& record,
         ID3D12Resource* dstBuffer,
         ID3D12Resource* srcStaging,
         UINT64 stagingOffset,
         std::span<const uma_refresh_detail::DirtySlice> slices) noexcept
     {
         if (!device || !dstBuffer || !srcStaging || slices.empty()) {
+            return false;
+        }
+        if (record && !record->alive.load(std::memory_order_acquire)) {
             return false;
         }
         try {
@@ -1763,6 +1814,7 @@ public:
                 }
                 PendingCopy copy{};
                 copy.device = device;
+                copy.record = record;
                 copy.dst = dstBuffer;
                 copy.src = srcStaging;
                 copy.dstOffset = s.dstOffset;
@@ -1779,11 +1831,17 @@ public:
 
     void ForgetBuffer(ID3D12Resource* dstBuffer) noexcept
     {
-        if (!dstBuffer || pendingCount_.load(std::memory_order_acquire) == 0u) {
+        if (!dstBuffer || !HasPendingOrPreparing()) {
             return;
         }
         std::vector<PendingCopy> dropped;
         {
+            // Serialize against any in-flight PrepareUpload so CopyBufferRegion cannot race
+            // with resource/parent-heap destruction after pending_ has already been drained.
+            std::lock_guard<std::mutex> prepLock(prepareMutex_);
+            if (pendingCount_.load(std::memory_order_acquire) == 0u) {
+                return;
+            }
             std::lock_guard<std::mutex> lock(mutex_);
             size_t writeIdx = 0u;
             for (size_t i = 0u; i < pending_.size(); ++i) {
@@ -1823,7 +1881,23 @@ public:
             return E_INVALIDARG;
         }
 
+        // Declare drained BEFORE activeGuard/prepLock so COM Release runs after unlocking.
         std::vector<PendingCopy> drained;
+
+        // Publish active prepare BEFORE draining pending_ so concurrent ForgetBuffer
+        // calls block on prepareMutex_ instead of returning early while CopyBufferRegion runs.
+        activePrepares_.fetch_add(1u, std::memory_order_acq_rel);
+        struct ActivePrepareGuard {
+            std::atomic<uint32_t>* counter = nullptr;
+            ~ActivePrepareGuard() noexcept {
+                if (counter) {
+                    counter->fetch_sub(1u, std::memory_order_acq_rel);
+                }
+            }
+        } activeGuard{&activePrepares_};
+
+        std::lock_guard<std::mutex> prepLock(prepareMutex_);
+
         try {
             std::lock_guard<std::mutex> lock(mutex_);
             if (pending_.empty()) {
@@ -1899,12 +1973,30 @@ public:
             if (recorderLease) {
                 retainUnique(recorderLease.Get());
             }
+            UINT recordedCopies = 0u;
             for (const auto& c : drained) {
                 if (!c.dst || !c.src || c.bytes == 0ull) {
                     continue;
                 }
+                std::shared_lock<std::shared_mutex> recLock;
+                if (c.record) {
+                    recLock = std::shared_lock<std::shared_mutex>(c.record->syncMutex);
+                    if (!c.record->alive.load(std::memory_order_acquire) ||
+                        c.record->nativeBuffer != c.dst.Get()) {
+                        continue;
+                    }
+                }
+                const D3D12_RESOURCE_DESC dstDesc = c.dst->GetDesc();
+                const D3D12_RESOURCE_DESC srcDesc = c.src->GetDesc();
+                if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                    srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                    c.dstOffset > dstDesc.Width || c.bytes > dstDesc.Width - c.dstOffset ||
+                    c.srcOffset > srcDesc.Width || c.bytes > srcDesc.Width - c.srcOffset) {
+                    continue;
+                }
                 outUpload.list->CopyBufferRegion(
                     c.dst.Get(), c.dstOffset, c.src.Get(), c.srcOffset, c.bytes);
+                ++recordedCopies;
                 if (std::find(uniqueDsts.begin(), uniqueDsts.end(), c.dst.Get()) == uniqueDsts.end()) {
                     uniqueDsts.push_back(c.dst.Get());
                 }
@@ -1935,8 +2027,12 @@ public:
             if (recorderLease) {
                 recorderLease->MarkClosed(true);
             }
+            if (recordedCopies == 0u) {
+                outUpload = {};
+                return S_FALSE;
+            }
             outUpload.keepAlive = std::move(keepRaw);
-            outUpload.copyCount = static_cast<UINT>(drained.size());
+            outUpload.copyCount = recordedCopies;
             return S_OK;
         } catch (...) {
             outUpload = {};
@@ -2064,6 +2160,7 @@ public:
         std::vector<PendingCopy> droppedCopies;
         bool remainingEmpty = false;
         {
+            std::lock_guard<std::mutex> prepLock(prepareMutex_);
             std::lock_guard<std::mutex> lock(mutex_);
             size_t writeIdx = 0u;
             for (size_t i = 0u; i < pending_.size(); ++i) {
@@ -2104,6 +2201,7 @@ public:
 private:
     struct PendingCopy {
         ID3D12Device* device = nullptr;
+        std::shared_ptr<uma_refresh_detail::BufferSyncRecord> record;
         ComPtr<ID3D12Resource> dst;
         ComPtr<ID3D12Resource> src;
         UINT64 dstOffset = 0ull;
@@ -2118,6 +2216,8 @@ private:
         UINT64 value = 0ull;
     };
 
+    std::mutex prepareMutex_;
+    std::atomic<uint32_t> activePrepares_{0u};
     std::mutex mutex_;
     std::vector<PendingCopy> pending_;
     std::atomic<uint32_t> pendingCount_{0u};
@@ -2140,13 +2240,14 @@ namespace uma_refresh_detail {
 
 bool EnqueueUmaBufferPrologueCopies(
     ID3D12Device* device,
+    const std::shared_ptr<BufferSyncRecord>& record,
     ID3D12Resource* dstBuffer,
     ID3D12Resource* srcStaging,
     UINT64 stagingOffset,
     std::span<const DirtySlice> slices) noexcept
 {
     return PendingUmaBufferUploadHub::Instance().Enqueue(
-        device, dstBuffer, srcStaging, stagingOffset, slices);
+        device, record, dstBuffer, srcStaging, stagingOffset, slices);
 }
 
 } // namespace uma_refresh_detail

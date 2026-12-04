@@ -631,11 +631,11 @@ DXGI_FORMAT ResolveRgb9E5PsoFormat(
         return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
     }
     // Match the resource and RTV translation for RGB9E5 render targets:
-    // prefer R16G16B16A16_FLOAT for full 10-bit mantissa and 2^-24 low-light HDR precision.
-    if (!device || SupportsPsoRenderTargetFormat(device, DXGI_FORMAT_R16G16B16A16_FLOAT)) {
-        return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    // prefer unsigned R11G11B10_FLOAT so negative channel exports clamp to 0 in hardware.
+    if (!device || SupportsPsoRenderTargetFormat(device, DXGI_FORMAT_R11G11B10_FLOAT)) {
+        return DXGI_FORMAT_R11G11B10_FLOAT;
     }
-    return DXGI_FORMAT_R11G11B10_FLOAT;
+    return DXGI_FORMAT_R16G16B16A16_FLOAT;
 }
 
 void TranslateScarlettGraphicsPsoFormats(
@@ -1529,10 +1529,10 @@ bool TranslateScarlettPipelineStateStream(
                 for (UINT i = 0u; i < rts.NumRenderTargets; ++i) {
                     rts.RTFormats[i] = pc_compat::TranslateScarlettFormatToDesktop(
                         rts.RTFormats[i], pc_compat::ScarlettFormatUse::RenderTarget);
-                    out.graphicsDesc.RTVFormats[i] = rts.RTFormats[i];
                     if (rts.RTFormats[i] == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) {
                         rts.RTFormats[i] = ResolveRgb9E5PsoFormat(self->desktop.Get());
                     }
+                    out.graphicsDesc.RTVFormats[i] = rts.RTFormats[i];
                 }
                 if (!appendDesktop(desktopTag, &rts, sizeof(rts), payloadAlign)) return false;
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT) {

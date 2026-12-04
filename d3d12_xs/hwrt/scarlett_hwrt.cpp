@@ -104,6 +104,10 @@ void SanitizeVbMain(uint3 tid : SV_DispatchThreadID)
     if (vIdx >= g_count) {
         return;
     }
+    if (g_mode == 0u) {
+        g_dst.Store(vIdx * 4u, g_src.Load(g_srcBias + vIdx * 4u));
+        return;
+    }
     uint byteAt = g_srcBias + vIdx * g_limit;
     uint3 pos = uint3(
         g_src.Load(byteAt),
@@ -164,7 +168,7 @@ void RemapInstancesMain(uint3 tid : SV_DispatchThreadID)
     if ((cLo | cHi) != 0u) {
         uint slot = HashConsoleVa(cLo, cHi) & g_tableMask;
         [loop]
-        for (uint step = 0u; step < 64u; ++step) {
+        for (uint step = 0u; step < 128u; ++step) {
             uint at = (slot + step) & g_tableMask;
             uint4 entry = g_table.Load4(at * 16u);
             if ((entry.x | entry.y) == 0u) {
@@ -973,6 +977,12 @@ public:
         snap.bindHits = tlasResolveHits_.load(std::memory_order_relaxed);
         snap.bindDummyFallback = tlasResolveMisses_.load(std::memory_order_relaxed);
         snap.bindFails = tlasResolveFails_.load(std::memory_order_relaxed);
+        snap.blasGeomsBuilt = blasGeomsBuiltCount_.load(std::memory_order_relaxed);
+        snap.blasGeomsSkipped = blasGeomsSkippedCount_.load(std::memory_order_relaxed);
+        snap.blasEmptySkipped = blasEmptySkipCount_.load(std::memory_order_relaxed);
+        snap.blasFixupRollbacks = blasFixupRollbackCount_.load(std::memory_order_relaxed);
+        snap.tlasRemapTableDrops = tlasRemapTableDropCount_.load(std::memory_order_relaxed);
+        snap.deferredBlasPending = deferredBlasPendingCount_.load(std::memory_order_relaxed);
         return snap;
     }
 
@@ -1224,6 +1234,8 @@ public:
                 if (it != deferredBlasMap_.end()) {
                     promoted = std::move(it->second.req);
                     deferredBlasMap_.erase(it);
+                    deferredBlasPendingCount_.store(
+                        static_cast<uint64_t>(deferredBlasMap_.size()), std::memory_order_relaxed);
                     foundWaiting = true;
                 }
             }
@@ -1404,6 +1416,8 @@ public:
                     ++it;
                 }
             }
+            deferredBlasPendingCount_.store(
+                static_cast<uint64_t>(deferredBlasMap_.size()), std::memory_order_relaxed);
         }
     }
     catch (...) {
@@ -1491,8 +1505,8 @@ private:
             return true;
         };
         if (!compileShader("hwrt_clamp_ib", kSanitizeHlsl, sizeof(kSanitizeHlsl) - 1u, "ClampIbMain", clampIbBytes) ||
-            !compileShader("hwrt_sanitize_vb", kSanitizeHlsl, sizeof(kSanitizeHlsl) - 1u, "SanitizeVbMain", sanitizeVbBytes) ||
-            !compileShader("hwrt_remap_instances", kRemapInstancesHlsl, sizeof(kRemapInstancesHlsl) - 1u, "RemapInstancesMain", remapBytes)) {
+            !compileShader("hwrt_sanitize_vb_v2", kSanitizeHlsl, sizeof(kSanitizeHlsl) - 1u, "SanitizeVbMain", sanitizeVbBytes) ||
+            !compileShader("hwrt_remap_instances_v2", kRemapInstancesHlsl, sizeof(kRemapInstancesHlsl) - 1u, "RemapInstancesMain", remapBytes)) {
             return false;
         }
 
@@ -1674,6 +1688,7 @@ private:
             std::lock_guard<std::mutex> lock(budgetMutex_);
             deferredBlasOrder_.clear();
             deferredBlasMap_.clear();
+            deferredBlasPendingCount_.store(0ull, std::memory_order_relaxed);
         }
         uavLeasePool_.Clear();
         uploadLeasePool_.Clear();
@@ -1918,6 +1933,8 @@ private:
                 }
             }
             deferredBlasOrder_.swap(remaining);
+            deferredBlasPendingCount_.store(
+                static_cast<uint64_t>(deferredBlasMap_.size()), std::memory_order_relaxed);
         }
         if (!admitted.empty()) {
             ExecuteBlasBatch(device, dev5, scList, list4, admitted, boundInternalCs, /*forceAll=*/true);
@@ -1977,6 +1994,8 @@ private:
                         deferredBlasOrder_.push_back(key);
                         deferredBlasMap_.emplace(key, DeferredBlasEntry{std::move(req), isRefit, estBytes});
                     }
+                    deferredBlasPendingCount_.store(
+                        static_cast<uint64_t>(deferredBlasMap_.size()), std::memory_order_relaxed);
                 }
             }
             if (fits) active.push_back(std::move(req));
@@ -2054,11 +2073,21 @@ private:
             return true;
         };
 
+        uint64_t geomsSkippedHere = 0ull;
         for (const auto& g : req.geometries) {
+            const size_t fixupMark = fixups.size();
+            auto skipGeometry = [&]() noexcept {
+                if (fixups.size() > fixupMark) {
+                    fixups.resize(fixupMark);
+                    blasFixupRollbackCount_.fetch_add(1ull, std::memory_order_relaxed);
+                }
+                ++geomsSkippedHere;
+            };
             if (g.isTriangles) {
                 const DXGI_FORMAT vfmt = MapConsoleVertexFormat(g.vertexFormat);
                 const uint64_t vAlign = DxrVertexAlignment(vfmt);
                 if (vAlign == 0ull || g.vertexCount == 0u || g.vertexBuffer < 0x10000ull) {
+                    skipGeometry();
                     continue;
                 }
                 D3D12_RAYTRACING_GEOMETRY_DESC d{};
@@ -2072,6 +2101,7 @@ private:
                 if (g.vertexFormat == kConsoleQuant24VertexFormat) {
                     uint64_t stageOff = 0ull;
                     if (!DecodeQuant24VertexBufferCpu(g.vertexBuffer, g.vertexCount, g.vertexStride, cpuStage, stageOff)) {
+                        skipGeometry();
                         continue;
                     }
                     d.Triangles.VertexBuffer.StrideInBytes = 12ull;
@@ -2080,6 +2110,7 @@ private:
                     const uint64_t elemBytes = DxrVertexElementBytes(vfmt);
                     const uint64_t rawStride = (std::max)(g.vertexStride & 0x7FFFull, elemBytes);
                     const uint64_t vbBytes = static_cast<uint64_t>(g.vertexCount - 1u) * rawStride + elemBytes;
+                    bool vbResolved = false;
                     ResolvedHostBuffer hostVb{};
                     if (ResolveConsoleBuffer(device, scList, g.vertexBuffer, vbBytes, hostVb)) {
                         if (IsFloat32VertexFormat(g.vertexFormat) &&
@@ -2088,28 +2119,45 @@ private:
                             (rawStride & 3ull) == 0ull &&
                             g.vertexCount <= kMaxSanitizeDispatchElements) {
                             D3D12_GPU_VIRTUAL_ADDRESS sanVa = 0ull;
-                            if (!dispatchSanitize(
+                            if (dispatchSanitize(
                                     sanitizeVbPso_.Get(), hostVb.gpuVa, g.vertexCount,
                                     static_cast<uint32_t>(rawStride),
                                     Float32VertexComponents(g.vertexFormat),
                                     static_cast<uint64_t>(g.vertexCount) * 12ull, sanVa)) {
-                                continue;
+                                d.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+                                d.Triangles.VertexBuffer.StartAddress = sanVa;
+                                d.Triangles.VertexBuffer.StrideInBytes = 12ull;
+                                vbResolved = true;
                             }
-                            d.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
-                            d.Triangles.VertexBuffer.StartAddress = sanVa;
-                            d.Triangles.VertexBuffer.StrideInBytes = 12ull;
                         } else if ((hostVb.gpuVa % vAlign) == 0ull) {
                             d.Triangles.VertexBuffer.StartAddress = hostVb.gpuVa;
                             d.Triangles.VertexBuffer.StrideInBytes = rawStride;
-                        } else {
+                            vbResolved = true;
+                        } else if (!IsFloat32VertexFormat(g.vertexFormat) &&
+                                   (hostVb.gpuVa & 3ull) == 0ull &&
+                                   (vbBytes & 3ull) == 0ull &&
+                                   (vbBytes / 4ull) <= kMaxSanitizeDispatchElements) {
+                            D3D12_GPU_VIRTUAL_ADDRESS alignedVbVa = 0ull;
+                            if (dispatchSanitize(
+                                    sanitizeVbPso_.Get(), hostVb.gpuVa,
+                                    static_cast<uint32_t>(vbBytes / 4ull), 4u, 0u,
+                                    vbBytes, alignedVbVa)) {
+                                d.Triangles.VertexBuffer.StartAddress = alignedVbVa;
+                                d.Triangles.VertexBuffer.StrideInBytes = rawStride;
+                                vbResolved = true;
+                            }
+                        }
+                    }
+                    if (!vbResolved) {
+                        // Raw UMA CPU staging fallback (16-byte aligned; sanitizes float32 positions).
+                        if (vbBytes > 64ull * 1024ull * 1024ull) {
+                            skipGeometry();
                             continue;
                         }
-                    } else {
-                        // Raw UMA CPU staging fallback (with position sanitization for float32).
-                        if (vbBytes > 64ull * 1024ull * 1024ull) continue;
                         std::vector<uint8_t> tmp(static_cast<size_t>(vbBytes));
                         if (!pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(
                                 g.vertexBuffer, tmp.data(), tmp.size())) {
+                            skipGeometry();
                             continue;
                         }
                         uint64_t stageOff = 0ull;
@@ -2138,12 +2186,16 @@ private:
                 // 2. Index Buffer (meshlet CPU decode, GPU IB clamp CS, or CPU clamped staging).
                 if (g.indexCount > 0u) {
                     const uint32_t triCount = g.indexCount / 3u;
-                    if (triCount == 0u || g.indexBuffer < 0x10000ull) continue;
+                    if (triCount == 0u || g.indexBuffer < 0x10000ull) {
+                        skipGeometry();
+                        continue;
+                    }
                     if (g.indexFormat == kConsoleMeshletIndexFormat) {
                         uint64_t stageOff = 0ull;
                         uint32_t decodedCount = 0u;
                         if (!DecodeMeshletIndexBufferCpu(
                                 g.indexBuffer, g.indexCount, g.vertexCount, cpuStage, stageOff, decodedCount)) {
+                            skipGeometry();
                             continue;
                         }
                         d.Triangles.IndexFormat = DXGI_FORMAT_R16_UINT;
@@ -2151,27 +2203,36 @@ private:
                         fixups.push_back(StageFixup{geomIdx, StageFixup::Field::Index, stageOff});
                     } else {
                         const DXGI_FORMAT pcIfmt = MapConsoleIndexFormat(g.indexFormat);
-                        if (pcIfmt != DXGI_FORMAT_R16_UINT && pcIfmt != DXGI_FORMAT_R32_UINT) continue;
+                        if (pcIfmt != DXGI_FORMAT_R16_UINT && pcIfmt != DXGI_FORMAT_R32_UINT) {
+                            skipGeometry();
+                            continue;
+                        }
                         const bool is32 = (pcIfmt == DXGI_FORMAT_R32_UINT);
                         const uint64_t ibBytes = static_cast<uint64_t>(triCount) * 3ull * (is32 ? 4ull : 2ull);
+                        bool ibResolved = false;
                         ResolvedHostBuffer hostIb{};
                         if (ResolveConsoleBuffer(device, scList, g.indexBuffer, ibBytes, hostIb) &&
                             (hostIb.gpuVa & (is32 ? 3ull : 1ull)) == 0ull &&
                             triCount <= kMaxSanitizeDispatchElements) {
                             D3D12_GPU_VIRTUAL_ADDRESS clampedIbVa = 0ull;
-                            if (!dispatchSanitize(
+                            if (dispatchSanitize(
                                     clampIbPso_.Get(), hostIb.gpuVa, triCount, g.vertexCount,
                                     is32 ? 1u : 0u, static_cast<uint64_t>(triCount) * 12ull, clampedIbVa)) {
+                                d.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+                                d.Triangles.IndexCount = triCount * 3u;
+                                d.Triangles.IndexBuffer = clampedIbVa;
+                                ibResolved = true;
+                            }
+                        }
+                        if (!ibResolved) {
+                            if (ibBytes > 64ull * 1024ull * 1024ull) {
+                                skipGeometry();
                                 continue;
                             }
-                            d.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
-                            d.Triangles.IndexCount = triCount * 3u;
-                            d.Triangles.IndexBuffer = clampedIbVa;
-                        } else {
-                            if (ibBytes > 64ull * 1024ull * 1024ull) continue;
                             std::vector<uint8_t> tmp(static_cast<size_t>(ibBytes));
                             if (!pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(
                                     g.indexBuffer, tmp.data(), tmp.size())) {
+                                skipGeometry();
                                 continue;
                             }
                             uint64_t stageOff = 0ull;
@@ -2205,11 +2266,23 @@ private:
 
                 // 3. Optional Transform3x4 (48 bytes, 16-byte aligned).
                 if (g.transform3x4 >= 0x10000ull) {
+                    bool xfResolved = false;
                     ResolvedHostBuffer hostXf{};
-                    if (ResolveConsoleBuffer(device, scList, g.transform3x4, 48ull, hostXf) &&
-                        (hostXf.gpuVa & 15ull) == 0ull) {
-                        d.Triangles.Transform3x4 = hostXf.gpuVa;
-                    } else {
+                    if (ResolveConsoleBuffer(device, scList, g.transform3x4, 48ull, hostXf)) {
+                        if ((hostXf.gpuVa & 15ull) == 0ull) {
+                            d.Triangles.Transform3x4 = hostXf.gpuVa;
+                            xfResolved = true;
+                        } else if ((hostXf.gpuVa & 3ull) == 0ull) {
+                            D3D12_GPU_VIRTUAL_ADDRESS alignedXfVa = 0ull;
+                            if (dispatchSanitize(
+                                    sanitizeVbPso_.Get(), hostXf.gpuVa, 12u, 4u, 0u,
+                                    48ull, alignedXfVa)) {
+                                d.Triangles.Transform3x4 = alignedXfVa;
+                                xfResolved = true;
+                            }
+                        }
+                    }
+                    if (!xfResolved) {
                         uint8_t xf[48]{};
                         if (pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(g.transform3x4, xf, sizeof(xf))) {
                             uint64_t stageOff = 0ull;
@@ -2221,34 +2294,61 @@ private:
                 }
                 hostGeoms.push_back(d);
             } else {
-                if (g.aabbCount == 0ull || g.aabbStride < 24ull || g.aabbStart < 0x10000ull) continue;
+                if (g.aabbCount == 0ull || g.aabbStride < 24ull || g.aabbStart < 0x10000ull) {
+                    skipGeometry();
+                    continue;
+                }
                 const uint64_t aabbBytes = (g.aabbCount - 1ull) * g.aabbStride + 24ull;
                 D3D12_RAYTRACING_GEOMETRY_DESC d{};
                 d.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS;
                 d.Flags = static_cast<D3D12_RAYTRACING_GEOMETRY_FLAGS>(g.flags & 0x3u);
                 d.AABBs.AABBCount = g.aabbCount;
                 d.AABBs.AABBs.StrideInBytes = g.aabbStride;
+                bool aabbResolved = false;
                 ResolvedHostBuffer hostAabb{};
-                if (ResolveConsoleBuffer(device, scList, g.aabbStart, aabbBytes, hostAabb) &&
-                    (hostAabb.gpuVa & 7ull) == 0ull) {
-                    d.AABBs.AABBs.StartAddress = hostAabb.gpuVa;
-                } else if (aabbBytes <= 16ull * 1024ull * 1024ull) {
-                    std::vector<uint8_t> tmp(static_cast<size_t>(aabbBytes));
-                    if (!pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(g.aabbStart, tmp.data(), tmp.size())) {
+                if (ResolveConsoleBuffer(device, scList, g.aabbStart, aabbBytes, hostAabb)) {
+                    if ((hostAabb.gpuVa & 7ull) == 0ull) {
+                        d.AABBs.AABBs.StartAddress = hostAabb.gpuVa;
+                        aabbResolved = true;
+                    } else if ((hostAabb.gpuVa & 3ull) == 0ull &&
+                               (aabbBytes & 3ull) == 0ull &&
+                               (aabbBytes / 4ull) <= kMaxSanitizeDispatchElements) {
+                        D3D12_GPU_VIRTUAL_ADDRESS alignedAabbVa = 0ull;
+                        if (dispatchSanitize(
+                                sanitizeVbPso_.Get(), hostAabb.gpuVa,
+                                static_cast<uint32_t>(aabbBytes / 4ull), 4u, 0u,
+                                aabbBytes, alignedAabbVa)) {
+                            d.AABBs.AABBs.StartAddress = alignedAabbVa;
+                            aabbResolved = true;
+                        }
+                    }
+                }
+                if (!aabbResolved) {
+                    if (aabbBytes <= 16ull * 1024ull * 1024ull) {
+                        std::vector<uint8_t> tmp(static_cast<size_t>(aabbBytes));
+                        if (!pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(g.aabbStart, tmp.data(), tmp.size())) {
+                            skipGeometry();
+                            continue;
+                        }
+                        uint64_t stageOff = 0ull;
+                        AppendAligned16(cpuStage, stageOff);
+                        cpuStage.insert(cpuStage.end(), tmp.begin(), tmp.end());
+                        fixups.push_back(StageFixup{hostGeoms.size(), StageFixup::Field::Aabb, stageOff});
+                    } else {
+                        skipGeometry();
                         continue;
                     }
-                    uint64_t stageOff = 0ull;
-                    AppendAligned16(cpuStage, stageOff);
-                    cpuStage.insert(cpuStage.end(), tmp.begin(), tmp.end());
-                    fixups.push_back(StageFixup{hostGeoms.size(), StageFixup::Field::Aabb, stageOff});
-                } else {
-                    continue;
                 }
                 hostGeoms.push_back(d);
             }
         }
 
+        if (geomsSkippedHere != 0ull) {
+            blasGeomsSkippedCount_.fetch_add(geomsSkippedHere, std::memory_order_relaxed);
+        }
+
         if (hostGeoms.empty()) {
+            blasEmptySkipCount_.fetch_add(1ull, std::memory_order_relaxed);
             // Transition any sanitized buffers back to COMMON before returning.
             for (ID3D12Resource* res : sanitizedUavToRead) {
                 const D3D12_RESOURCE_BARRIER b = translated_detail::MakeTransitionBarrier(
@@ -2402,6 +2502,7 @@ private:
             std::unique_lock<std::shared_mutex> lock(asMutex_);
             StoreAsLocked(req.destVa, std::move(destEntry));
         }
+        blasGeomsBuiltCount_.fetch_add(static_cast<uint64_t>(hostGeoms.size()), std::memory_order_relaxed);
         if (doRefit) {
             blasRefitCount_.fetch_add(1ull, std::memory_order_relaxed);
         } else if (req.isRehydrate) {
@@ -2463,24 +2564,33 @@ private:
             }
 
             if (srcInstVa != 0ull) {
-                // Build power-of-2 linear-probing remap table (load factor <= 0.5).
+                // Build power-of-2 linear-probing remap table (load factor <= 0.25, 128-step probe).
                 uint32_t tableCap = 64u;
-                const size_t minSlots = (std::max)(static_cast<size_t>(64u), liveBlases.size() * 2u + 16u);
-                while (static_cast<size_t>(tableCap) < minSlots && tableCap < (1u << 20u)) {
+                const size_t minSlots = (std::max)(static_cast<size_t>(64u), liveBlases.size() * 4u + 32u);
+                while (static_cast<size_t>(tableCap) < minSlots && tableCap < (1u << 21u)) {
                     tableCap <<= 1u;
                 }
                 const uint32_t tableMask = tableCap - 1u;
                 std::vector<uint64_t> tableData(static_cast<size_t>(tableCap) * 2u, 0ull);
+                uint64_t tableDrops = 0ull;
                 for (const auto& [cVa, hVa] : liveBlases) {
-                    uint32_t slot = HashConsoleVaCpu(cVa) & tableMask;
-                    for (uint32_t step = 0u; step < 64u; ++step) {
+                    const uint32_t slot = HashConsoleVaCpu(cVa) & tableMask;
+                    bool inserted = false;
+                    for (uint32_t step = 0u; step < 128u; ++step) {
                         const uint32_t at = (slot + step) & tableMask;
                         if (tableData[static_cast<size_t>(at) * 2u] == 0ull) {
                             tableData[static_cast<size_t>(at) * 2u + 0u] = cVa;
                             tableData[static_cast<size_t>(at) * 2u + 1u] = hVa;
+                            inserted = true;
                             break;
                         }
                     }
+                    if (!inserted) {
+                        ++tableDrops;
+                    }
+                }
+                if (tableDrops != 0ull) {
+                    tlasRemapTableDropCount_.fetch_add(tableDrops, std::memory_order_relaxed);
                 }
                 ComPtr<ID3D12Resource> tableBuf = UploadCpuStage(
                     device, scList, tableData.data(), tableData.size() * sizeof(uint64_t));
@@ -2647,6 +2757,12 @@ private:
     std::atomic<uint64_t> tlasResolveHits_{0ull};
     std::atomic<uint64_t> tlasResolveMisses_{0ull};
     std::atomic<uint64_t> tlasResolveFails_{0ull};
+    std::atomic<uint64_t> blasGeomsBuiltCount_{0ull};
+    std::atomic<uint64_t> blasGeomsSkippedCount_{0ull};
+    std::atomic<uint64_t> blasEmptySkipCount_{0ull};
+    std::atomic<uint64_t> blasFixupRollbackCount_{0ull};
+    std::atomic<uint64_t> tlasRemapTableDropCount_{0ull};
+    std::atomic<uint64_t> deferredBlasPendingCount_{0ull};
 };
 
 // ---------------------------------------------------------------------------

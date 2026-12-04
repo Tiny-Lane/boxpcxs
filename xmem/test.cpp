@@ -1659,6 +1659,139 @@ static bool TestPhase10aBatchedCompatExports(HMODULE xmem, const XMemExports& ap
     return true;
 }
 
+bool TestPhase11aBatchedIdentityAndPageGuardV2(HMODULE xmem, const XMemExports& api) {
+    struct PageIdentityEntry {
+        UINT64 cpuVa;
+        UINT64 physicalPfn;
+    };
+    struct PageGuardBatchEntryV2 {
+        UINT64 physicalId;
+        UINT64 sectionMapEpoch;
+        UINT64 peerPageVa64k;
+        UINT32 writableAliasCount;
+        UINT32 failReason;
+    };
+    using QueryIdentityRangeFn = BOOL(WINAPI*)(
+        UINT64, SIZE_T, PageIdentityEntry*, UINT32, UINT32*, UINT64*);
+    using QueryPgBatchV2Fn = BOOL(WINAPI*)(
+        UINT64, UINT32, PageGuardBatchEntryV2*, UINT32*, UINT64*);
+    using QueryPgExFn = BOOL(WINAPI*)(
+        UINT64, UINT64*, UINT64*, UINT32, UINT32*, UINT64*, UINT64*, UINT32*);
+    using GetGenFn = UINT64(WINAPI*)();
+
+    QueryIdentityRangeFn queryIdRange = nullptr;
+    QueryPgBatchV2Fn queryPgBatchV2 = nullptr;
+    QueryPgExFn queryPgEx = nullptr;
+    GetGenFn getGen = nullptr;
+    CHECK(ResolveSymbol(xmem, "XMemCompatQueryMappedIdentityRange", queryIdRange) &&
+          ResolveSymbol(xmem, "XMemCompatQueryPageGuardInfoBatchV2", queryPgBatchV2) &&
+          ResolveSymbol(xmem, "XMemCompatQueryPageGuardInfoEx", queryPgEx) &&
+          ResolveSymbol(xmem, "XMemCompatGetMappingGeneration", getGen),
+          "missing Phase 11A XMemCompat* exports");
+
+    // 1) Null / invalid argument checks.
+    PageIdentityEntry idBuf[8]{};
+    UINT32 pageCount = 0u;
+    UINT64 mapGen = 0ull;
+    CHECK(queryIdRange(0ull, kPage64KiB, idBuf, 8u, &pageCount, &mapGen) == FALSE && pageCount == 0u,
+          "XMemCompatQueryMappedIdentityRange must reject zero VA");
+    CHECK(queryIdRange(0x10000ull, 0u, idBuf, 8u, &pageCount, &mapGen) == FALSE,
+          "XMemCompatQueryMappedIdentityRange must reject zero size");
+    CHECK(queryIdRange(0x10000ull, 4u * kPage64KiB, idBuf, 2u, &pageCount, &mapGen) == FALSE,
+          "XMemCompatQueryMappedIdentityRange must reject undersized maxPages");
+
+    // 2) Lock-free non-pool MEM_PRIVATE multi-page query.
+    auto* privBuf = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, 3u * kPage64KiB, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    CHECK(privBuf != nullptr, "Phase 11A private alloc failed");
+    const UINT64 privStart = reinterpret_cast<UINT64>(privBuf) + 0x1234u;
+    const SIZE_T privLen = 2u * kPage64KiB;
+    CHECK(queryIdRange(privStart, privLen, idBuf, 8u, &pageCount, &mapGen) == TRUE &&
+          pageCount == 3u &&
+          idBuf[0].cpuVa == privStart && idBuf[0].physicalPfn == 0ull &&
+          idBuf[1].cpuVa == reinterpret_cast<UINT64>(privBuf) + kPage64KiB && idBuf[1].physicalPfn == 0ull &&
+          idBuf[2].cpuVa == reinterpret_cast<UINT64>(privBuf) + 2u * kPage64KiB && idBuf[2].physicalPfn == 0ull,
+          "XMemCompatQueryMappedIdentityRange lock-free MEM_PRIVATE mismatch");
+    VirtualFree(privBuf, 0, MEM_RELEASE);
+
+    // 3) Single-lock batched physical pool range query + hole rejection.
+    constexpr ULONG_PTR kPages = 4u;
+    ULONG_PTR pfns[kPages]{};
+    ULONG_PTR got = kPages;
+    CHECK(api.XMemAllocatePhysicalPages(kXboxMem64kPages | PAGE_READWRITE, &got, pfns) && got == kPages,
+          "Phase 11A PFN alloc failed");
+    auto* base = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, kPages * kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
+    CHECK(base != nullptr && api.XMemMapPhysicalPages(base, kPages, pfns) == base,
+          "Phase 11A map failed");
+    const UINT64 va0 = reinterpret_cast<UINT64>(base);
+    const UINT64 curGen = getGen();
+    CHECK(queryIdRange(va0 + 4096ull, 3u * kPage64KiB, idBuf, 8u, &pageCount, &mapGen) == TRUE &&
+          pageCount == 4u && mapGen == curGen &&
+          idBuf[0].cpuVa == va0 + 4096ull && idBuf[0].physicalPfn == static_cast<UINT64>(pfns[0]) + 1ull &&
+          idBuf[1].cpuVa == va0 + kPage64KiB && idBuf[1].physicalPfn == static_cast<UINT64>(pfns[1]) &&
+          idBuf[2].cpuVa == va0 + 2u * kPage64KiB && idBuf[2].physicalPfn == static_cast<UINT64>(pfns[2]) &&
+          idBuf[3].cpuVa == va0 + 3u * kPage64KiB && idBuf[3].physicalPfn == static_cast<UINT64>(pfns[3]),
+          "XMemCompatQueryMappedIdentityRange physical pool mismatch");
+
+    // 4) XMemCompatQueryPageGuardInfoBatchV2 returns exact peerPageVa64k for 2-alias pages.
+    auto* alias2 = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
+    auto* alias3 = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
+    CHECK(alias2 != nullptr && alias3 != nullptr &&
+          api.XMemMapPhysicalPages(alias2, 1u, pfns + 1u) == alias2 &&
+          api.XMemMapPhysicalPages(alias3, 1u, pfns + 2u) == alias3,
+          "Phase 11A alias map failed");
+    // Map a third alias onto pfns[2] using another 64 KiB placeholder to test aliasCount == 3.
+    auto* alias3b = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
+    CHECK(alias3b != nullptr && api.XMemMapPhysicalPages(alias3b, 1u, pfns + 2u) == alias3b,
+          "Phase 11A 3rd alias map failed");
+
+    PageGuardBatchEntryV2 v2Entries[kPages]{};
+    UINT32 v2Count = 0u;
+    UINT64 v2Gen = 0ull;
+    CHECK(queryPgBatchV2(va0, static_cast<UINT32>(kPages), v2Entries, &v2Count, &v2Gen) == TRUE &&
+          v2Count == kPages && v2Gen != 0ull,
+          "XMemCompatQueryPageGuardInfoBatchV2 query failed");
+    CHECK(v2Entries[0].writableAliasCount == 1u && v2Entries[0].peerPageVa64k == 0ull &&
+          v2Entries[1].writableAliasCount == 2u &&
+          v2Entries[1].peerPageVa64k == reinterpret_cast<UINT64>(alias2) &&
+          v2Entries[2].writableAliasCount == 3u && v2Entries[2].peerPageVa64k == 0ull &&
+          v2Entries[3].writableAliasCount == 1u && v2Entries[3].peerPageVa64k == 0ull,
+          "XMemCompatQueryPageGuardInfoBatchV2 1/2/3-alias peerPageVa64k mismatch");
+
+    // Verify physicalId and sectionMapEpoch match QueryPageGuardInfoEx on 2-alias page.
+    UINT64 exPhys = 0ull, exSecEp = 0ull, exGen = 0ull;
+    UINT64 exAliases[4]{};
+    UINT32 exCount = 0u, exFail = 0u;
+    CHECK(queryPgEx(va0 + kPage64KiB, &exPhys, exAliases, 4u, &exCount, &exSecEp, &exGen, &exFail) == TRUE &&
+          exCount == 2u && v2Entries[1].physicalId == exPhys &&
+          v2Entries[1].sectionMapEpoch == exSecEp,
+          "XMemCompatQueryPageGuardInfoBatchV2 2-alias metadata mismatch vs Ex");
+
+    // Unmap page 2 and verify QueryMappedIdentityRange rejects the hole cleanly.
+    CHECK(api.XMemMapPhysicalPages(base + 2u * kPage64KiB, 1u, nullptr) == base + 2u * kPage64KiB,
+          "Phase 11A hole unmap failed");
+    CHECK(queryIdRange(va0, kPages * kPage64KiB, idBuf, 8u, &pageCount, &mapGen) == FALSE,
+          "XMemCompatQueryMappedIdentityRange must reject unmapped hole");
+
+    CHECK(api.XMemMapPhysicalPages(alias3b, 1u, nullptr) == alias3b &&
+          api.XMemMapPhysicalPages(alias3, 1u, nullptr) == alias3 &&
+          api.XMemMapPhysicalPages(alias2, 1u, nullptr) == alias2 &&
+          api.XMemMapPhysicalPages(base, kPages, nullptr) == base &&
+          VirtualFree(alias3b, 0, MEM_RELEASE) &&
+          VirtualFree(alias3, 0, MEM_RELEASE) &&
+          VirtualFree(alias2, 0, MEM_RELEASE) &&
+          VirtualFree(base, 0, MEM_RELEASE) &&
+          api.XMemFreePhysicalPages(kPages, pfns),
+          "Phase 11A cleanup failed");
+
+    std::puts("PASS: Phase 11A XMemCompatQueryMappedIdentityRange and XMemCompatQueryPageGuardInfoBatchV2");
+    return true;
+}
+
 int main() {
     if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)) {
         std::fprintf(stderr, "FAIL: SetDefaultDllDirectories err=%lu\n", GetLastError());
@@ -1683,7 +1816,8 @@ int main() {
         TestWriteWatch(xmem, api) &&
         TestGdkxAttributesAndRegionMetadata(xmem, api) &&
         TestPhysicalSectionAccounting(xmem, api) &&
-        TestPhase10aBatchedCompatExports(xmem, api);
+        TestPhase10aBatchedCompatExports(xmem, api) &&
+        TestPhase11aBatchedIdentityAndPageGuardV2(xmem, api);
     FreeLibrary(xmem);
     if (ok) {
         std::puts("ALL XMEM TESTS PASSED");

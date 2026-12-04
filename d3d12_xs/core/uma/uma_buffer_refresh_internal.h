@@ -65,9 +65,11 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> profTblScanTicks{0ull};
     std::atomic<UINT64> profRangeWwTicks{0ull};
     std::atomic<UINT64> profRangeLoopTicks{0ull};
+    std::atomic<UINT64> profRangeLoopWwTicks{0ull};
     std::atomic<UINT64> profRangeHashTicks{0ull};
     std::atomic<UINT64> profRangeUploadTicks{0ull};
     std::atomic<UINT64> profWwCalls{0ull};
+    std::atomic<UINT64> profWwSyscalls{0ull};
     std::atomic<UINT64> profRoArmCalls{0ull};
     std::atomic<UINT64> profRoArmFails{0ull};
     std::atomic<UINT64> profRoArmTicks{0ull};
@@ -349,6 +351,9 @@ UINT64 QueryXMemMappingGenerationFast() noexcept;
 bool ReadTitleUmaRange(UINT64 titleVa, std::byte* dst, size_t bytes) noexcept;
 bool ResolveContiguousCpuRange(UINT64 titleStart, UINT64 bytes, UINT64& outCpuStart) noexcept;
 UINT64 HashAndProbePage(const std::byte* data, size_t bytes, bool& outHasNonZero) noexcept;
+bool HashAndProbeCpuUmaRangeGuarded(
+    UINT64 cpuVa, size_t bytes, UINT64& outHash, bool& outHasNonZero) noexcept;
+bool CopyCpuUmaRangeGuarded(UINT64 cpuVa, std::byte* dst, size_t bytes) noexcept;
 
 std::shared_ptr<BufferSyncRecord> AcquireBufferRecord(ID3D12Resource* nativeBuffer) noexcept;
 std::shared_ptr<BufferSyncRecord> FindBufferRecord(ID3D12Resource* nativeBuffer) noexcept;
@@ -394,6 +399,7 @@ bool RetainTransferResourceUnique(
 
 bool EnqueueUmaBufferPrologueCopies(
     ID3D12Device* device,
+    const std::shared_ptr<BufferSyncRecord>& record,
     ID3D12Resource* dstBuffer,
     ID3D12Resource* srcStaging,
     UINT64 stagingOffset,

@@ -682,4 +682,45 @@ void FinalizeEmptyDeferredRegionsLocked(XMemState& state) noexcept {
     }
 }
 
+void FinalizeEmptyDeferredRegionsUnlocking(XMemState& state, SrwUniqueLock& mapGuard) noexcept {
+    if (!state.deferredUnmap.HasPendingOrReap()) {
+        return;
+    }
+    ReapCompletedDeferredUnmapsLocked(state);
+    struct EmptyRegionSpan {
+        uintptr_t start = 0u;
+        uintptr_t end = 0u;
+    };
+    constexpr size_t kMaxSpans = 16u;
+    EmptyRegionSpan spans[kMaxSpans]{};
+    size_t spanCount = 0u;
+    for (const auto& [base, region] : state.placeholderRegions) {
+        (void)base;
+        if (region.usesPlaceholders && region.mappedSegmentCount == 0u &&
+            region.pendingUnmapSegmentCount > 0u && spanCount < kMaxSpans) {
+            spans[spanCount++] = EmptyRegionSpan{region.baseAddr, region.baseAddr + region.totalSize};
+        }
+    }
+    if (spanCount > 0u) {
+        mapGuard.unlock();
+        for (size_t i = 0u; i < spanCount; ++i) {
+            state.deferredUnmap.DrainRange(spans[i].start, spans[i].end);
+        }
+        mapGuard.lock();
+        ReapCompletedDeferredUnmapsLocked(state);
+    }
+    for (auto& [base, region] : state.placeholderRegions) {
+        (void)base;
+        if (region.usesPlaceholders && region.mappedSegmentCount == 0u) {
+            if (region.pendingUnmapSegmentCount > 0u) {
+                DrainDeferredUnmapsRangeLocked(
+                    state, region.baseAddr, region.baseAddr + region.totalSize);
+            }
+            if (region.pendingUnmapSegmentCount == 0u && region.segments.size() > 1u) {
+                CoalesceAdjacentFreeSegmentsLocked(region, region.segments.begin());
+            }
+        }
+    }
+}
+
 } // namespace pc_compat::xmem

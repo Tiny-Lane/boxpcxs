@@ -801,7 +801,7 @@ struct UmaTexTableCleanEntry {
         bool isGpuWritten = false;
     };
 
-    static constexpr size_t kMaxTrackedTextures = 32u;
+    static constexpr size_t kMaxTrackedTextures = 128u;
 
     bool valid = false;
     bool hasUnresolvedSlot = false;
@@ -843,10 +843,10 @@ struct UmaTexListSeenEntry {
     bool trackInTable = false;
 };
 
-// Per-thread POD negative cache of resolved non-texture SRV tokens (pending raw buffer SRVs,
-// RTAS, MSAA textures) so SyncTranslatedTableUmaTextures never re-runs InspectCpuMirrorSrv /
-// ResolvePendingRawToken on buffer SRVs inside mixed/overflow tables (zero COM refs).
-struct UmaNonTexTokenEntry {
+// Unified per-thread POD cache of resolved SRV tokens (both non-texture SRVs and texture
+// raw resource identities, zero COM refs). Avoids repeated InspectCpuMirrorSrv shard locks
+// and COM AddRef/Release on tokens already verified in seenTex or known non-texture.
+struct UmaResolvedTokenEntry {
     const pc_compat::ScarlettDescriptorBridge* descriptors = nullptr;
     uint32_t kindAndGen = 0u;
     uint32_t recordId = 0u;
@@ -855,26 +855,28 @@ struct UmaNonTexTokenEntry {
     uint64_t reserved = 0ull;
     MirrorEpochs mirrorEpochs{};
     UINT64 texMutationEpoch = 0ull;
+    ID3D12Resource* rawRes = nullptr; // opaque key only (never dereferenced on hit)
+    bool isNonTex = false;
     bool valid = false;
 };
 
 struct UmaTexCoherencyTlsCache {
-    static constexpr size_t kTableSets = 256u;
+    static constexpr size_t kTableSets = 128u;
     static constexpr size_t kTableWays = 2u;
-    static constexpr size_t kSeenTexSets = 256u;
+    static constexpr size_t kSeenTexSets = 512u;
     static constexpr size_t kSeenTexWays = 2u;
-    static constexpr size_t kNonTexTokSets = 512u;
-    static constexpr size_t kNonTexTokWays = 2u;
+    static constexpr size_t kResolvedTokSets = 1024u;
+    static constexpr size_t kResolvedTokWays = 2u;
     static_assert((kTableSets & (kTableSets - 1u)) == 0u);
     static_assert((kSeenTexSets & (kSeenTexSets - 1u)) == 0u);
-    static_assert((kNonTexTokSets & (kNonTexTokSets - 1u)) == 0u);
+    static_assert((kResolvedTokSets & (kResolvedTokSets - 1u)) == 0u);
 
     std::array<std::array<UmaTexTableCleanEntry, kTableWays>, kTableSets> tables{};
     std::array<uint8_t, kTableSets> nextTableWay{};
     std::array<std::array<UmaTexListSeenEntry, kSeenTexWays>, kSeenTexSets> seenTex{};
     std::array<uint8_t, kSeenTexSets> nextSeenWay{};
-    std::array<std::array<UmaNonTexTokenEntry, kNonTexTokWays>, kNonTexTokSets> nonTexTokens{};
-    std::array<uint8_t, kNonTexTokSets> nextNonTexWay{};
+    std::array<std::array<UmaResolvedTokenEntry, kResolvedTokWays>, kResolvedTokSets> resolvedTokens{};
+    std::array<uint8_t, kResolvedTokSets> nextResolvedTokWay{};
 
     static size_t TableSetIndex(
         const pc_compat::ScarlettDescriptorBridge* descriptors,
@@ -893,10 +895,10 @@ struct UmaTexCoherencyTlsCache {
     static size_t SeenTexSetIndex(const ID3D12Resource* rawRes) noexcept
     {
         const uint64_t h = reinterpret_cast<uintptr_t>(rawRes) * 14029467366897019727ull;
-        return static_cast<size_t>(h >> 56u) & (kSeenTexSets - 1u);
+        return static_cast<size_t>(h >> 55u) & (kSeenTexSets - 1u);
     }
 
-    static size_t NonTexTokenSetIndex(
+    static size_t ResolvedTokenSetIndex(
         const pc_compat::ScarlettDescriptorBridge* descriptors,
         const CpuToken& token) noexcept
     {
@@ -906,17 +908,19 @@ struct UmaTexCoherencyTlsCache {
         h ^= token.view.reserved * 0xBF58476D1CE4E5B9ull;
         h ^= (h >> 33u);
         h *= 0xff51afd7ed558ccdull;
-        return static_cast<size_t>(h >> 55u) & (kNonTexTokSets - 1u);
+        return static_cast<size_t>(h >> 54u) & (kResolvedTokSets - 1u);
     }
 
-    bool LookupNonTexToken(
+    bool LookupResolvedToken(
         const pc_compat::ScarlettDescriptorBridge* descriptors,
         const CpuToken& token,
         const MirrorEpochs& mirrorEpochs,
-        UINT64 texMutationEpoch) const noexcept
+        UINT64 texMutationEpoch,
+        bool& outIsNonTex,
+        ID3D12Resource*& outRawRes) const noexcept
     {
-        const auto& ways = nonTexTokens[NonTexTokenSetIndex(descriptors, token)];
-        for (size_t w = 0u; w < kNonTexTokWays; ++w) {
+        const auto& ways = resolvedTokens[ResolvedTokenSetIndex(descriptors, token)];
+        for (size_t w = 0u; w < kResolvedTokWays; ++w) {
             const auto& e = ways[w];
             if (e.valid &&
                 e.descriptors == descriptors &&
@@ -927,21 +931,25 @@ struct UmaTexCoherencyTlsCache {
                 e.reserved == token.view.reserved &&
                 e.texMutationEpoch == texMutationEpoch &&
                 MirrorEpochsRelevantEqual(e.mirrorEpochs, mirrorEpochs)) {
+                outIsNonTex = e.isNonTex;
+                outRawRes = e.rawRes;
                 return true;
             }
         }
         return false;
     }
 
-    void MarkNonTexToken(
+    void MarkResolvedToken(
         const pc_compat::ScarlettDescriptorBridge* descriptors,
         const CpuToken& token,
         const MirrorEpochs& mirrorEpochs,
-        UINT64 texMutationEpoch) noexcept
+        UINT64 texMutationEpoch,
+        bool isNonTex,
+        ID3D12Resource* rawRes) noexcept
     {
-        const size_t setIdx = NonTexTokenSetIndex(descriptors, token);
-        auto& ways = nonTexTokens[setIdx];
-        const UmaNonTexTokenEntry entry{
+        const size_t setIdx = ResolvedTokenSetIndex(descriptors, token);
+        auto& ways = resolvedTokens[setIdx];
+        const UmaResolvedTokenEntry entry{
             descriptors,
             token.kindAndGen,
             token.view.recordId,
@@ -950,8 +958,10 @@ struct UmaTexCoherencyTlsCache {
             token.view.reserved,
             mirrorEpochs,
             texMutationEpoch,
+            rawRes,
+            isNonTex,
             true};
-        for (size_t w = 0u; w < kNonTexTokWays; ++w) {
+        for (size_t w = 0u; w < kResolvedTokWays; ++w) {
             if (ways[w].valid &&
                 ways[w].descriptors == descriptors &&
                 ways[w].recordId == token.view.recordId &&
@@ -961,7 +971,7 @@ struct UmaTexCoherencyTlsCache {
                 return;
             }
         }
-        const size_t victim = static_cast<size_t>(nextNonTexWay[setIdx]++ & 1u);
+        const size_t victim = static_cast<size_t>(nextResolvedTokWay[setIdx]++ & 1u);
         ways[victim] = entry;
     }
 
@@ -1180,7 +1190,7 @@ void SyncTranslatedTableUmaTextures(
         return curXmemMapGen;
     };
 
-    std::array<ID3D12Resource*, 64u> seenRes{};
+    std::array<ID3D12Resource*, 128u> seenRes{};
     UINT seenResCount = 0u;
     auto markResSeen = [&](ID3D12Resource* resPtr) noexcept -> bool {
         for (UINT s = 0u; s < seenResCount; ++s) {
@@ -1202,13 +1212,13 @@ void SyncTranslatedTableUmaTextures(
         uint64_t reserved = 0ull;
         bool used = false;
     };
-    std::array<SeenTokenSlot, 64u> seenTokens{};
+    std::array<SeenTokenSlot, 128u> seenTokens{};
     auto markTokenSeen = [&](const Bridge::CpuMirrorToken& token) noexcept -> bool {
         const uint64_t h =
             (static_cast<uint64_t>(token.view.recordId) * 0x9E3779B97F4A7C15ull) ^
             (token.view.contentHash * 0xBF58476D1CE4E5B9ull) ^
             token.view.reserved;
-        auto& slot = seenTokens[static_cast<size_t>(h >> 58u) & 63u];
+        auto& slot = seenTokens[static_cast<size_t>(h >> 57u) & 127u];
         if (slot.used &&
             slot.kindAndGen == token.kindAndGen &&
             slot.recordId == token.view.recordId &&
@@ -1270,10 +1280,32 @@ void SyncTranslatedTableUmaTextures(
             g_tableUmaProf.tokDedupSkip.fetch_add(1ull, std::memory_order_relaxed);
             return;
         }
-        if (tlsCache.LookupNonTexToken(
-                list.descriptors.get(), token, mirrorEpochs, curTexMutationEpoch)) {
-            g_tableUmaProf.nonTexCacheHit.fetch_add(1ull, std::memory_order_relaxed);
-            return;
+        bool cachedIsNonTex = false;
+        ID3D12Resource* cachedRawRes = nullptr;
+        if (tlsCache.LookupResolvedToken(
+                list.descriptors.get(), token, mirrorEpochs, curTexMutationEpoch,
+                cachedIsNonTex, cachedRawRes)) {
+            if (cachedIsNonTex) {
+                g_tableUmaProf.nonTexCacheHit.fetch_add(1ull, std::memory_order_relaxed);
+                return;
+            }
+            if (cachedRawRes) {
+                // Fast lock-free path: never dereferences cachedRawRes; uses it solely as an
+                // opaque key guarded by recordEvict/deferredTexEvict/texMutation/shardWrite epochs.
+                const uint64_t shardEpoch = gpuWritten.ShardWriteEpoch(cachedRawRes);
+                bool seenGpuWritten = false;
+                bool seenTrackInTable = false;
+                if (tlsCache.LookupSeenTex(
+                        list, cachedRawRes, curXcrdapiEpoch, mirrorEpochs, shardEpoch,
+                        curFrame, allowCrossListSameFrame, curXmemMapGen, curTexMutationEpoch,
+                        seenGpuWritten, seenTrackInTable)) {
+                    if (!markResSeen(cachedRawRes) && seenTrackInTable) {
+                        recordCleanTableTex(cachedRawRes, shardEpoch, seenGpuWritten);
+                    }
+                    g_tableUmaProf.seenHit.fetch_add(1ull, std::memory_order_relaxed);
+                    return;
+                }
+            }
         }
 
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
@@ -1288,12 +1320,16 @@ void SyncTranslatedTableUmaTextures(
             srvDesc.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE ||
             srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMS ||
             srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY) {
-            tlsCache.MarkNonTexToken(
-                list.descriptors.get(), token, mirrorEpochs, curTexMutationEpoch);
+            tlsCache.MarkResolvedToken(
+                list.descriptors.get(), token, mirrorEpochs, curTexMutationEpoch,
+                /*isNonTex=*/true, nullptr);
             return;
         }
 
         ID3D12Resource* const rawRes = res.Get();
+        tlsCache.MarkResolvedToken(
+            list.descriptors.get(), token, mirrorEpochs, curTexMutationEpoch,
+            /*isNonTex=*/false, rawRes);
         if (markResSeen(rawRes)) {
             return;
         }
@@ -1947,6 +1983,7 @@ void FormatTranslatedIndirectSkipSummary(char* outBuf, size_t outBufBytes) noexc
         "cPso=%llu gPso=%llu gNoOv=%llu gPol=%llu gPend=%llu gHeap=%llu gSt=%llu clamp=%llu "
         "exec=%llu(cs=%llu d=%llu i=%llu m=%llu tOom=%llu) "
         "clampBatch(open=%llu add=%llu sng=%llu sng1=%llu csOpen=%llu csAdd=%llu) "
+        "clampUav(glob=%llu tgt=%llu elid=%llu) "
         "csBatchBlock(closed=%llu epoch=%llu layout=%llu other=%llu writes=%llu)",
         static_cast<unsigned long long>(total),
         static_cast<unsigned long long>(s.closedOrNull.load(std::memory_order_relaxed)),
@@ -1977,6 +2014,9 @@ void FormatTranslatedIndirectSkipSummary(char* outBuf, size_t outBufBytes) noexc
         static_cast<unsigned long long>(g_translatedIndirectCounters.singleFastClamps.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchOpens.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchAppends.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_translatedIndirectCounters.clampUavGlobal.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_translatedIndirectCounters.clampUavTargeted.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_translatedIndirectCounters.clampUavElided.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchClosed.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchEpochChanged.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchLayoutChanged.load(std::memory_order_relaxed)),

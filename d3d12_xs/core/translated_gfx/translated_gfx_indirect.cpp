@@ -1,4 +1,5 @@
 #include "translated_gfx_internal.h"
+#include "gbuffer_pipeline_diag.h"
 #include "../gpu_pass_profiler.h"
 #include "../binding/compute_pso_demand.h"
 #include "../binding/translated_ia.h"
@@ -823,6 +824,22 @@ bool ClampIndirectChunk(
         !RetainIndirectClampJobTable(list, *list.indirectClampScratch, jobTableRes)) {
         return false;
     }
+
+    // Elide redundant global MakeUavBarrier(nullptr) pipeline drains when no unbarriered UAV
+    // write has occurred since the last UAV barrier covering this batch's inputs.
+    bool needGlobalUavSync = false;
+    bool needAnyUavSync = !ctx.allInputsGpuImmutableUpload;
+    if (needAnyUavSync) {
+        needAnyUavSync = list.indirectClampScratch->NeedsSourceUavSync(
+            list.indirectClampBarrierEpoch,
+            list.externalNativeUnwrapActive,
+            ctx.resolvedArg.resource.Get(),
+            ctx.hasCount ? ctx.resolvedCount.resource.Get() : nullptr,
+            needGlobalUavSync);
+    }
+    clampOpts.syncSourceUavBeforeRead = needAnyUavSync;
+    clampOpts.targetedSourceUavBarrier = needAnyUavSync && !needGlobalUavSync;
+
     IndirectConversion::BatchJob firstJob{};
     firstJob.source = ctx.resolvedArg.resource.Get();
     firstJob.count = ctx.hasCount ? ctx.resolvedCount.resource.Get() : nullptr;
@@ -839,6 +856,30 @@ bool ClampIndirectChunk(
     list.computeRecording.InvalidateDesktopPipeline();
     list.desktopGfxCache.InvalidatePso();
     if (FAILED(openHr)) return false;
+
+    if (!ctx.allInputsGpuImmutableUpload) {
+        if (!needAnyUavSync) {
+            g_translatedIndirectCounters.clampUavElided.fetch_add(1ull, std::memory_order_relaxed);
+        } else if (needGlobalUavSync) {
+            list.indirectClampScratch->NoteGlobalUavBarrierEmitted(list.indirectClampBarrierEpoch);
+            g_translatedIndirectCounters.clampUavGlobal.fetch_add(1ull, std::memory_order_relaxed);
+        } else {
+            const bool srcTargeted = clampOpts.knownSource.valid && clampOpts.knownSource.allowUav;
+            const bool cntTargeted = !ctx.hasCount ||
+                ctx.resolvedCount.resource.Get() == ctx.resolvedArg.resource.Get() ||
+                (clampOpts.knownCount.valid && clampOpts.knownCount.allowUav);
+            if (srcTargeted && cntTargeted) {
+                list.indirectClampScratch->NoteResourceUavBarrierEmitted(ctx.resolvedArg.resource.Get());
+                if (ctx.hasCount) {
+                    list.indirectClampScratch->NoteResourceUavBarrierEmitted(ctx.resolvedCount.resource.Get());
+                }
+                g_translatedIndirectCounters.clampUavTargeted.fetch_add(1ull, std::memory_order_relaxed);
+            } else {
+                list.indirectClampScratch->NoteGlobalUavBarrierEmitted(list.indirectClampBarrierEpoch);
+                g_translatedIndirectCounters.clampUavGlobal.fetch_add(1ull, std::memory_order_relaxed);
+            }
+        }
+    }
 
     if (!allowBatchOpen) {
         list.indirectClampScratch->CloseLiveBatch();
@@ -1043,6 +1084,15 @@ void ReleaseTranslatedIndirectCachesForDevice(ID3D12Device* device) noexcept
 void ScarlettCommandList::FinalizeTranslatedIndirectScratch() noexcept
 {
     if (desktop && !closed) RestoreTextureStates();
+    if (gbuffer_pipeline_diag::IsEnabled()) [[unlikely]] {
+        if (auto diagLease = gbuffer_pipeline_diag::ActiveLeaseMap::Instance().Take(
+                this, recordingGeneration)) {
+            if (desktop && !closed && SUCCEEDED(recordingStatus)) {
+                diagLease->Resolve(desktop.Get());
+                static_cast<void>(computeRecording.RetainExternalObject(diagLease.Get()));
+            }
+        }
+    }
     if (desktop) {
         pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().OnCommandListClosing(
             desktop.Get(), recordingGeneration);
@@ -1251,7 +1301,11 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 if (mayMutateLiveBatchInputs && indirectClampScratch->HasOpenLiveBatch() &&
                     !indirectClampScratch->IsLiveBatchGpuImmutableInputsOnly()) {
                     g_translatedIndirectCounters.computeBatchClosedForWrite.fetch_add(1ull, std::memory_order_relaxed);
-                    NotifyIndirectClampBarrierOrWrite(nullptr);
+                    // TryRecordTranslatedIndirectCompute already emitted/enqueued post-dispatch UAV
+                    // barriers (flushed before the next clamp); close the live batch without bumping
+                    // indirectClampBarrierEpoch into a duplicate global MakeUavBarrier(nullptr).
+                    hasUnrestoredDefaultWrite = true;
+                    indirectClampScratch->CloseLiveBatch();
                 }
                 return true;
             },
@@ -1383,12 +1437,51 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 isMesh ? pc_compat::gpu_pass_profiler::PassKind::GfxMeshSha
                        : pc_compat::gpu_pass_profiler::PassKind::GfxDrawSha,
                 pc_compat::gpu_pass_profiler::ShaPrefix64(plan.primarySha256.data()));
+            gbuffer_pipeline_diag::ScopedDrawGuard gbufDiagGuard{};
+            if (gbuffer_pipeline_diag::IsEnabled()) [[unlikely]] {
+                const UINT cur3dFrame = activePassShared
+                    ? static_cast<UINT>(activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed) + 1u)
+                    : 0u;
+                UINT64 diagW = desktopGfxCache.omValid ? desktopGfxCache.omRtW : 0ull;
+                UINT diagH = desktopGfxCache.omValid ? desktopGfxCache.omRtH : 0u;
+                if ((diagW == 0ull || diagH == 0u) && clearAttachments.depth.resource) {
+                    const auto ddesc = clearAttachments.depth.resource->GetDesc();
+                    diagW = ddesc.Width;
+                    diagH = ddesc.Height;
+                }
+                ComPtr<ID3D12Device> diagDevHold;
+                ID3D12Device* diagDev = ResolveDesktopDevice(*this, diagDevHold);
+                const auto opKind = isMesh
+                    ? gbuffer_pipeline_diag::DrawOpKind::IndirectMesh
+                    : (isIndexed
+                           ? gbuffer_pipeline_diag::DrawOpKind::IndirectIndexed
+                           : gbuffer_pipeline_diag::DrawOpKind::IndirectDraw);
+                gbufDiagGuard = gbuffer_pipeline_diag::BeginDrawIfTargetFrame(
+                    this, recordingGeneration, diagDev, desktop.Get(), cur3dFrame,
+                    diagW, diagH, clearAttachments.depth.resource != nullptr,
+                    clearAttachments.count,
+                    clearAttachments.count > 0u ? clearAttachments.color[0].format : DXGI_FORMAT_UNKNOWN,
+                    clearAttachments.depth.format,
+                    binding->psoRenderFlags,
+                    plan.primarySha256.data(),
+                    plan.hasPs ? plan.psSha256.data() : nullptr,
+                    opKind, 0u, 0u, 0u, chunkCount,
+                    /*isIndirect=*/true, hasCount,
+                    indirectClampScratch->Arguments(),
+                    clampedOffset + preparedSig.payloadOffset,
+                    pc_compat::ScarlettIndirectClampPass::PayloadSizeBytes(kind),
+                    hasCount ? indirectClampScratch->Arguments() : nullptr,
+                    hasCount ? (clampedOffset + chunkArgBytes) : 0ull);
+            }
             const bool recorded = gfx::TryRecordTranslatedExecuteIndirect(
                 ctx, preparedSig.nativeCmdSig.Get(), chunkCount,
                 indirectClampScratch->Arguments(), clampedOffset,
                 hasCount ? indirectClampScratch->Arguments() : nullptr,
                 hasCount ? clampedOffset + chunkArgBytes : 0ull,
-                isMesh, isIndexed, g_translatedIndirectGfxCounters, &reason);
+                isMesh, isIndexed, g_translatedIndirectGfxCounters, &reason,
+                /*clampDispatchedPso=*/!appendedClamp,
+                /*signatureMutatesState=*/false);
+            gbufDiagGuard.End();
             (void)FinishUavShadowPostSyncForDraw(desktop.Get(), descriptors.get(), recorded, resolvers);
             EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers, postBarriers.data(), barrierCount);
             if (!recorded) {

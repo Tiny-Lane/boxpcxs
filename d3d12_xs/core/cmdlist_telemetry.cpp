@@ -1,6 +1,7 @@
 #include "d3d12_xs_internal.h"
 #include "cmdlist_telemetry.h"
 #include "queue_state/queue_execution_metrics.h"
+#include "translated_gfx/gbuffer_pipeline_diag.h"
 #include "translated_gfx/translated_gfx_internal.h"
 #include "../scarlett_command_allocator.h"
 #include "../scarlett_fence.h"
@@ -37,6 +38,7 @@ void GetTranslatedGfxTableResolveErrorCounts(UINT64& outOom, UINT64& outInv) noe
 UINT64 GetSrvWriteDedupHits() noexcept;
 bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double msPerTick) noexcept;
 bool FormatTableUmaProfile(char* outBuf, size_t outBufBytes, double msPerTick) noexcept;
+bool FormatQueryPredicationTelemetry(char* outBuf, size_t outBufBytes) noexcept;
 
 namespace cmdlist3d {
 bool FormatUmaMemoryDomainTelemetry(char* outBuf, size_t outBufBytes) noexcept;
@@ -774,11 +776,22 @@ private:
                     line, sizeof(line),
                     "[pc_compat][hwrt_telemetry] active=%u initOk=%u initFails=%llu "
                     "blasBuilds=%llu blasRefits=%llu tlasBuilds=%llu rehydrates=%llu copies=%llu "
-                    "bindHits=%llu bindDummyFallback=%llu bindFails=%llu\n",
+                    "bindHits=%llu bindDummyFallback=%llu bindFails=%llu "
+                    "blasGeoms=%llu blasSkip=%llu blasEmpty=%llu fixupRollbacks=%llu "
+                    "remapDrops=%llu deferredBlas=%llu\n",
                     hwrt.active ? 1u : 0u, hwrt.initOk ? 1u : 0u, ull(hwrt.initFails),
                     ull(hwrt.blasBuilds), ull(hwrt.blasRefits), ull(hwrt.tlasBuilds),
                     ull(hwrt.rehydrates), ull(hwrt.copies),
-                    ull(hwrt.bindHits), ull(hwrt.bindDummyFallback), ull(hwrt.bindFails)));
+                    ull(hwrt.bindHits), ull(hwrt.bindDummyFallback), ull(hwrt.bindFails),
+                    ull(hwrt.blasGeomsBuilt), ull(hwrt.blasGeomsSkipped), ull(hwrt.blasEmptySkipped),
+                    ull(hwrt.blasFixupRollbacks), ull(hwrt.tlasRemapTableDrops),
+                    ull(hwrt.deferredBlasPending)));
+            }
+            {
+                char queryPredLine[512]{};
+                if (FormatQueryPredicationTelemetry(queryPredLine, sizeof(queryPredLine))) {
+                    appendFmt(std::snprintf(line, sizeof(line), "%s\n", queryPredLine));
+                }
             }
 
             appendFmt(std::snprintf(
@@ -1202,6 +1215,9 @@ private:
                     }
                     WriteTelemetryAtomic(path + L".mesh_pairs.tsv", manifest);
                 }
+            }
+            if (gbuffer_pipeline_diag::IsEnabled()) {
+                gbuffer_pipeline_diag::FlushReport(isExit);
             }
             lastFlushQpc_.store(now, std::memory_order_relaxed);
         } catch (...) {

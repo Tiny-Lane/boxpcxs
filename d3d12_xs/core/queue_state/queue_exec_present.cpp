@@ -285,6 +285,23 @@ public:
             if (!fn) {
                 return FALSE;
             }
+            if (reset) {
+                PVOID probeOne = nullptr;
+                ULONG_PTR probeCount = 1u;
+                const BOOL probeOk = fn(
+                    reinterpret_cast<const void*>(info.queryBase), regionSize, &probeOne, &probeCount, FALSE);
+                if (!probeOk) {
+                    inst.Invalidate(baseAddr, regionSize);
+                    return FALSE;
+                }
+                if (probeCount == 0u) {
+                    *inOutCount = 0u;
+                    if (outGranularity != nullptr) {
+                        *outGranularity = 4096u;
+                    }
+                    return TRUE;
+                }
+            }
             const BOOL ok = fn(
                 reinterpret_cast<const void*>(info.queryBase), regionSize, outAddrs, inOutCount, reset);
             if (ok && outGranularity != nullptr) {
@@ -298,6 +315,29 @@ public:
             return ok;
         }
         if (info.mode == Mode::Win32) {
+            if (reset) {
+                PVOID probeOne = nullptr;
+                ULONG_PTR probeCount = 1u;
+                DWORD probeGran = 4096u;
+                const UINT probeRc = ::GetWriteWatch(
+                    0u,
+                    reinterpret_cast<PVOID>(info.queryBase),
+                    regionSize,
+                    &probeOne,
+                    &probeCount,
+                    &probeGran);
+                if (probeRc != 0u) {
+                    inst.Invalidate(baseAddr, regionSize);
+                    return FALSE;
+                }
+                if (probeCount == 0u) {
+                    *inOutCount = 0u;
+                    if (outGranularity != nullptr) {
+                        *outGranularity = (probeGran != 0u) ? probeGran : 4096u;
+                    }
+                    return TRUE;
+                }
+            }
             DWORD gran = 4096u;
             const UINT rc = ::GetWriteWatch(
                 reset ? WRITE_WATCH_FLAG_RESET : 0u,
@@ -325,12 +365,49 @@ public:
                 const Segment& seg = info.segments[s];
                 ULONG_PTR segCount = capacity - totalPages;
                 if (seg.useXmem) {
-                    if (!fn || !fn(reinterpret_cast<const void*>(seg.base), seg.size,
-                                   outAddrs + totalPages, &segCount, reset)) {
+                    if (!fn) {
+                        inst.Invalidate(baseAddr, regionSize);
+                        return FALSE;
+                    }
+                    if (reset) {
+                        PVOID probeOne = nullptr;
+                        ULONG_PTR probeCount = 1u;
+                        if (!fn(reinterpret_cast<const void*>(seg.base), seg.size,
+                                &probeOne, &probeCount, FALSE)) {
+                            inst.Invalidate(baseAddr, regionSize);
+                            return FALSE;
+                        }
+                        if (probeCount == 0u) {
+                            continue;
+                        }
+                    }
+                    if (!fn(reinterpret_cast<const void*>(seg.base), seg.size,
+                            outAddrs + totalPages, &segCount, reset)) {
                         inst.Invalidate(baseAddr, regionSize);
                         return FALSE;
                     }
                 } else {
+                    if (reset) {
+                        PVOID probeOne = nullptr;
+                        ULONG_PTR probeCount = 1u;
+                        DWORD probeGran = 4096u;
+                        if (::GetWriteWatch(
+                                0u,
+                                reinterpret_cast<PVOID>(seg.base),
+                                seg.size,
+                                &probeOne,
+                                &probeCount,
+                                &probeGran) != 0u) {
+                            inst.Invalidate(baseAddr, regionSize);
+                            return FALSE;
+                        }
+                        if (probeGran != 0u) {
+                            effectiveGran = probeGran;
+                        }
+                        if (probeCount == 0u) {
+                            continue;
+                        }
+                    }
                     DWORD segGran = 4096u;
                     if (::GetWriteWatch(
                             reset ? WRITE_WATCH_FLAG_RESET : 0u,
@@ -2109,20 +2186,36 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     usedFallbackSlots = fallbackSlots;
                     bool deferredTexDue = false;
                     // Drain queued deferred textures across BOTH world-load and 3D on a bounded
-                    // cadence (0 ms when empty; bounded by DrainDeferredTexPendingLocked's 2.2 ms budget).
+                    // cadence, capped per present frame during 3D so slow multi-submit frames do
+                    // not spend 100+ ms/frame repeatedly calling DrainDeferredTexPendingLocked.
                     if (fallbackSlots == 0u && execDescriptors->HasAnyShaderVisibleDeferredTexPending()) {
                         static std::atomic<ULONGLONG> s_lastDeferredTexSyncMs{0ull};
-                        const ULONGLONG defIntervalMs = isTestProc
-                            ? 16ull
-                            : ((is3dSessionActive ? 24ull : 48ull) +
-                               (std::min)(slowBackoff, is3dSessionActive ? UINT64{32ull} : UINT64{48ull}));
-                        const ULONGLONG nowDefMs = ::GetTickCount64();
-                        ULONGLONG prevDefMs = s_lastDeferredTexSyncMs.load(std::memory_order_relaxed);
-                        if (nowDefMs >= prevDefMs + defIntervalMs &&
-                            s_lastDeferredTexSyncMs.compare_exchange_strong(
-                                prevDefMs, nowDefMs,
+                        static std::atomic<UINT64> s_deferredDrainPresent{UINT64_MAX};
+                        static std::atomic<uint32_t> s_deferredDrainsThisPresent{0u};
+                        UINT64 trackedPresent = s_deferredDrainPresent.load(std::memory_order_relaxed);
+                        if (trackedPresent != curPresent &&
+                            s_deferredDrainPresent.compare_exchange_strong(
+                                trackedPresent, curPresent,
                                 std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                            deferredTexDue = true;
+                            s_deferredDrainsThisPresent.store(0u, std::memory_order_relaxed);
+                        }
+                        const uint32_t maxDrainsThisPresent = isTestProc
+                            ? UINT32_MAX
+                            : (is3dSessionActive ? 3u : 8u);
+                        const uint32_t drainsSoFar = s_deferredDrainsThisPresent.load(std::memory_order_relaxed);
+                        if (drainsSoFar < maxDrainsThisPresent) {
+                            const ULONGLONG defIntervalMs = isTestProc
+                                ? 16ull
+                                : (64ull + (std::min)(slowBackoff, UINT64{64ull}));
+                            const ULONGLONG nowDefMs = ::GetTickCount64();
+                            ULONGLONG prevDefMs = s_lastDeferredTexSyncMs.load(std::memory_order_relaxed);
+                            if (nowDefMs >= prevDefMs + defIntervalMs &&
+                                s_lastDeferredTexSyncMs.compare_exchange_strong(
+                                    prevDefMs, nowDefMs,
+                                    std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                                s_deferredDrainsThisPresent.fetch_add(1u, std::memory_order_relaxed);
+                                deferredTexDue = true;
+                            }
                         }
                     }
                     const bool wwActive = (execDescriptors->GetCpuMirrorStats().writeWatchActive != 0ull);
@@ -2133,7 +2226,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         // cursor actually advance under their QPC budgets instead of spinning with
                         // allowDeferredUmaTex == false and re-queuing/re-decoding the same slots.
                         bool allowDeferredUmaTex = !isTestProc || is3dSessionActive || deferredTexDue;
-                        if (fallbackSlots > 0u && allowDeferredUmaTex && !isTestProc) {
+                        // Never starve deferred texture drains during active 3D via scan-time
+                        // cooldown; VRAM pressure below is the sole 3D backpressure gate.
+                        if (fallbackSlots > 0u && allowDeferredUmaTex && !isTestProc && !is3dSessionActive) {
                             uint32_t cooldown = s_deferredCooldownScans.load(std::memory_order_relaxed);
                             while (cooldown > 0u) {
                                 if (s_deferredCooldownScans.compare_exchange_weak(
@@ -2198,7 +2293,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                         maxBackoffMs,
                                         s_slowScanExtraBackoffMs.load(std::memory_order_relaxed) + 16ull);
                                     s_slowScanExtraBackoffMs.store(nextBackoff, std::memory_order_relaxed);
-                                    if (fallbackSlots > 0u && allowDeferredUmaTex && mirrorElapsedMs >= 8.0) {
+                                    if (!is3dSessionActive && fallbackSlots > 0u &&
+                                        allowDeferredUmaTex && mirrorElapsedMs >= 8.0) {
                                         s_deferredCooldownScans.store(1u, std::memory_order_relaxed);
                                     }
                                 } else if (mirrorElapsedMs < 2.5) {
@@ -2467,39 +2563,93 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                 UINT64 batchPubTicks = 0ull;
                                 UINT64 batchNotifyTicks = 0ull;
                                 UINT64 batchWrites32Ticks = 0ull;
-                                // Reuse one Map() per shared SmallReadbackStagingPool slab across
-                                // all placed-buffer readbacks in this completion batch.
+                                // Reuse one tight-range Map() per shared SmallReadbackStagingPool slab
+                                // that is referenced by >= 2 readbacks in this completion batch.
+                                // Holds raw non-owning pointers only (preserving IsComExclusivelyOwned
+                                // recycling in SmallReadbackStagingPool).
                                 struct BatchSlabMapper {
                                     enum : size_t { kMaxOpenSlabs = 8u };
                                     struct OpenSlab {
                                         ID3D12Resource* res = nullptr;
                                         const std::byte* base = nullptr;
+                                        SIZE_T minOff = SIZE_MAX;
+                                        SIZE_T maxEnd = 0u;
+                                        uint32_t useCount = 0u;
+                                        bool mapped = false;
                                     };
                                     OpenSlab openSlabs[kMaxOpenSlabs]{};
                                     size_t openCount = 0u;
                                     ~BatchSlabMapper() noexcept {
                                         const D3D12_RANGE noWrites{0u, 0u};
                                         for (size_t k = 0u; k < openCount; ++k) {
-                                            if (openSlabs[k].res) {
+                                            if (openSlabs[k].mapped && openSlabs[k].res) {
                                                 openSlabs[k].res->Unmap(0u, &noWrites);
+                                            }
+                                        }
+                                    }
+                                    void Prepare(const std::vector<pc_compat::PlacedBufferReadback>& rbs) noexcept {
+                                        if (rbs.size() < 2u) {
+                                            return;
+                                        }
+                                        for (const auto& rb : rbs) {
+                                            if (rb.rawArenaLease || !rb.readback) {
+                                                continue;
+                                            }
+                                            const UINT64 hostSpan = rb.HostSpan();
+                                            const UINT64 mapOffset = rb.hostFootprint.Offset;
+                                            const bool diff = (rb.compareBeforeOffset != UINT64_MAX);
+                                            const UINT64 lo64 = diff ? rb.compareBeforeOffset : mapOffset;
+                                            if (hostSpan == 0ull || mapOffset > SIZE_MAX ||
+                                                hostSpan > SIZE_MAX - mapOffset || lo64 > mapOffset) {
+                                                continue;
+                                            }
+                                            const SIZE_T lo = static_cast<SIZE_T>(lo64);
+                                            const SIZE_T hi = static_cast<SIZE_T>(mapOffset + hostSpan);
+                                            ID3D12Resource* const res = rb.readback.Get();
+                                            OpenSlab* found = nullptr;
+                                            for (size_t k = 0u; k < openCount; ++k) {
+                                                if (openSlabs[k].res == res) {
+                                                    found = &openSlabs[k];
+                                                    break;
+                                                }
+                                            }
+                                            if (!found) {
+                                                if (openCount >= kMaxOpenSlabs) {
+                                                    continue;
+                                                }
+                                                found = &openSlabs[openCount++];
+                                                found->res = res;
+                                                found->minOff = lo;
+                                                found->maxEnd = hi;
+                                                found->useCount = 1u;
+                                            } else {
+                                                if (lo < found->minOff) found->minOff = lo;
+                                                if (hi > found->maxEnd) found->maxEnd = hi;
+                                                ++found->useCount;
                                             }
                                         }
                                     }
                                     const std::byte* GetOrMap(ID3D12Resource* res) noexcept {
                                         if (!res) return nullptr;
                                         for (size_t k = 0u; k < openCount; ++k) {
-                                            if (openSlabs[k].res == res) return openSlabs[k].base;
+                                            auto& s = openSlabs[k];
+                                            if (s.res != res) continue;
+                                            if (s.useCount < 2u || s.maxEnd <= s.minOff) return nullptr;
+                                            if (s.mapped) return s.base;
+                                            void* ptr = nullptr;
+                                            const D3D12_RANGE tightRange{s.minOff, s.maxEnd};
+                                            if (FAILED(res->Map(0u, &tightRange, &ptr)) || !ptr) {
+                                                s.useCount = 0u;
+                                                return nullptr;
+                                            }
+                                            s.base = static_cast<const std::byte*>(ptr);
+                                            s.mapped = true;
+                                            return s.base;
                                         }
-                                        if (openCount >= kMaxOpenSlabs) return nullptr;
-                                        void* ptr = nullptr;
-                                        if (FAILED(res->Map(0u, nullptr, &ptr)) || !ptr) {
-                                            return nullptr;
-                                        }
-                                        const auto* bytes = static_cast<const std::byte*>(ptr);
-                                        openSlabs[openCount++] = OpenSlab{res, bytes};
-                                        return bytes;
+                                        return nullptr;
                                     }
                                 } slabMapper;
+                                slabMapper.Prepare(readbacks);
                                 // Coalesce consecutive UMA dirty notifications targeting the same
                                 // destination buffer within one completion batch to avoid repeated
                                 // exclusive rec->syncMutex acquisitions and radix/RO scans.

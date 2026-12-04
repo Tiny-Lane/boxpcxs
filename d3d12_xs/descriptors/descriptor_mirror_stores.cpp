@@ -724,15 +724,36 @@ uint32_t ScarlettDescriptorBridge::PendingRawHistoryStore::InternContent(bool is
     size_t emptyProbe = kMaxProbe;
     if (const uint32_t hit = probeTable(tbl, tableMask, bucket, &emptyProbe); hit != 0u) return hit;
 
-    // Allocate a fresh slot while below kMaxSlots; once full, reclaim a cold slot via Clock eviction.
+    // Allocate a fresh slot while below kMaxSlots (using per-thread 32-slot batching
+    // to eliminate cache-line bouncing on nextFreshSlot_); once full, reclaim via Clock.
     uint32_t slotIdx = 0u;
     bool allocatedFresh = false;
-    uint32_t curFresh = nextFreshSlot_.load(std::memory_order_relaxed);
-    while (curFresh < static_cast<uint32_t>(kMaxSlots)) {
-        if (nextFreshSlot_.compare_exchange_weak(curFresh, curFresh + 1u, std::memory_order_relaxed)) {
-            slotIdx = curFresh;
+    {
+        struct TlFreshBatch {
+            uint64_t ownerId = 0ull;
+            uint32_t next = 0u;
+            uint32_t end = 0u;
+        };
+        static constexpr uint32_t kFreshBatchSize = 32u;
+        static thread_local TlFreshBatch tlBatch{};
+        if (tlBatch.ownerId == instanceId_ && tlBatch.next < tlBatch.end) {
+            slotIdx = tlBatch.next++;
             allocatedFresh = true;
-            break;
+        } else {
+            uint32_t curFresh = nextFreshSlot_.load(std::memory_order_relaxed);
+            while (curFresh < static_cast<uint32_t>(kMaxSlots)) {
+                const uint32_t rem = static_cast<uint32_t>(kMaxSlots) - curFresh;
+                const uint32_t take = (rem < kFreshBatchSize) ? rem : kFreshBatchSize;
+                if (nextFreshSlot_.compare_exchange_weak(
+                        curFresh, curFresh + take, std::memory_order_relaxed)) {
+                    slotIdx = curFresh;
+                    tlBatch.ownerId = instanceId_;
+                    tlBatch.next = curFresh + 1u;
+                    tlBatch.end = curFresh + take;
+                    allocatedFresh = true;
+                    break;
+                }
+            }
         }
     }
     if (!allocatedFresh) {
@@ -759,9 +780,7 @@ uint32_t ScarlettDescriptorBridge::PendingRawHistoryStore::InternContent(bool is
     if (!chunk) return 0u;
     if (allocatedFresh) static_cast<void>(EnsureClockBits());
     uint32_t newId = 0u;
-    {
-        std::unique_lock elock(entryStripes_[idx & (kEntryStripes - 1u)].lock);
-        Heap::PendingRawSlot& dst = chunk[idx & kChunkMask];
+    auto writeSlotPayload = [&](Heap::PendingRawSlot& dst) noexcept {
         const uint32_t prevGen = DecodeGen(static_cast<uint32_t>(dst.seq >> 32u));
         const uint32_t nextGen = (prevGen == 0u || prevGen >= kGenMask) ? 1u : (prevGen + 1u);
         newId = EncodeContentId(slotIdx, nextGen);
@@ -777,6 +796,14 @@ uint32_t ScarlettDescriptorBridge::PendingRawHistoryStore::InternContent(bool is
         dst.seq = uint64_t{newId} << 32u;
         dst.cachedMirrorToken = CpuMirrorToken{};
         if (prevGen != 0u) recycledCount_.fetch_add(1ull, std::memory_order_release);
+    };
+    if (allocatedFresh) {
+        // Fresh slots are unreachable by any other thread until target.tag publishes
+        // newId with memory_order_release below, so no entryStripe lock is needed.
+        writeSlotPayload(chunk[idx & kChunkMask]);
+    } else {
+        std::unique_lock elock(entryStripes_[idx & (kEntryStripes - 1u)].lock);
+        writeSlotPayload(chunk[idx & kChunkMask]);
     }
     if (auto* bits = clockBits_.load(std::memory_order_acquire)) {
         const size_t w = idx >> 6u;
@@ -1595,6 +1622,45 @@ UINT ScarlettDescriptorBridge::MaterializePendingRawRangeLocked(Heap& heap, UINT
     UINT deferredCreates = 0u;
     LARGE_INTEGER budgetStartQpc{};
     bool hasBudgetStart = false;
+    std::array<UINT, 64u> contendedSlots{};
+    size_t contendedCount = 0u;
+    const bool useParallelSteal = (clamped > 64u);
+    const auto handleSlot = [&](UINT slot, bool tryClaimOnly) noexcept {
+        if (!heap.IsPendingRawDirty(slot)) return;
+        bool attemptedTexCreate = false;
+        bool visited = false;
+        bool wasContended = false;
+        (void)MaterializePendingRawSlotLocked(
+            heap, slot, true, nullptr, nullptr, curAllowDeferredCreate, &attemptedTexCreate, 0ull, &visited,
+            tryClaimOnly, tryClaimOnly ? &wasContended : nullptr);
+        if (wasContended) {
+            if (contendedCount < contendedSlots.size()) {
+                contendedSlots[contendedCount++] = slot;
+            } else {
+                // Overflow fallback: wait directly on this slot so none are dropped.
+                (void)MaterializePendingRawSlotLocked(
+                    heap, slot, true, nullptr, nullptr, curAllowDeferredCreate, &attemptedTexCreate, 0ull, &visited);
+            }
+        }
+        if (visited) ++materializedCount;
+        if (attemptedTexCreate && curAllowDeferredCreate) {
+            ++deferredCreates;
+            if (deferredCreates >= maxDeferredCreates) {
+                curAllowDeferredCreate = false;
+            } else if (qpcBudgetTicks > 0LL) {
+                if (!hasBudgetStart) {
+                    QueryPerformanceCounter(&budgetStartQpc);
+                    hasBudgetStart = true;
+                } else if ((deferredCreates & 3u) == 0u) {
+                    LARGE_INTEGER nowQpc{};
+                    QueryPerformanceCounter(&nowQpc);
+                    if (nowQpc.QuadPart - budgetStartQpc.QuadPart >= qpcBudgetTicks) {
+                        curAllowDeferredCreate = false;
+                    }
+                }
+            }
+        }
+    };
     const auto processWord = [&](UINT w) noexcept {
         const UINT wordBase = w << 6u;
         const UINT loBit = (w == firstWord) ? (index & 63u) : 0u;
@@ -1605,36 +1671,19 @@ UINT ScarlettDescriptorBridge::MaterializePendingRawRangeLocked(Heap& heap, UINT
         while (pending != 0ull) {
             const UINT slot = wordBase + static_cast<UINT>(std::countr_zero(pending));
             pending &= pending - 1ull;
-            if (!heap.IsPendingRawDirty(slot)) continue;
-            bool attemptedTexCreate = false;
-            bool visited = false;
-            (void)MaterializePendingRawSlotLocked(
-                heap, slot, true, nullptr, nullptr, curAllowDeferredCreate, &attemptedTexCreate, 0ull, &visited);
-            if (visited) ++materializedCount;
-            if (attemptedTexCreate && curAllowDeferredCreate) {
-                ++deferredCreates;
-                if (deferredCreates >= maxDeferredCreates) {
-                    curAllowDeferredCreate = false;
-                } else if (qpcBudgetTicks > 0LL) {
-                    if (!hasBudgetStart) {
-                        QueryPerformanceCounter(&budgetStartQpc);
-                        hasBudgetStart = true;
-                    } else if ((deferredCreates & 3u) == 0u) {
-                        LARGE_INTEGER nowQpc{};
-                        QueryPerformanceCounter(&nowQpc);
-                        if (nowQpc.QuadPart - budgetStartQpc.QuadPart >= qpcBudgetTicks) {
-                            curAllowDeferredCreate = false;
-                        }
-                    }
-                }
-            }
+            handleSlot(slot, useParallelSteal);
         }
     };
     if (heap.pendingRawDirtyL0Bits_ != nullptr && heap.pendingRawDirtyL0WordCount_ > 0u &&
         (lastWord - firstWord) >= 16u) {
         const UINT firstL0 = firstWord >> 6u;
         const UINT lastL0 = (std::min)(lastWord >> 6u, heap.pendingRawDirtyL0WordCount_ - 1u);
-        for (UINT l0 = firstL0; l0 <= lastL0; ++l0) {
+        const UINT l0Span = (lastL0 - firstL0) + 1u;
+        const UINT l0Offset = (useParallelSteal && l0Span > 1u)
+            ? static_cast<UINT>(descriptor_bridge_detail::BridgeThreadStripeSeed() % l0Span)
+            : 0u;
+        for (UINT step = 0u; step < l0Span; ++step) {
+            const UINT l0 = firstL0 + ((step + l0Offset) % l0Span);
             uint64_t l0Bits = heap.pendingRawDirtyL0Bits_[l0].load(std::memory_order_acquire);
             while (l0Bits != 0ull) {
                 const UINT w = (l0 << 6u) + static_cast<UINT>(std::countr_zero(l0Bits));
@@ -1644,6 +1693,11 @@ UINT ScarlettDescriptorBridge::MaterializePendingRawRangeLocked(Heap& heap, UINT
         }
     } else {
         for (UINT w = firstWord; w <= lastWord; ++w) processWord(w);
+    }
+    // Pass 2: drain any slots that were actively claimed by another worker during Pass 1
+    // so every pre-existing dirty slot is guaranteed published before returning.
+    for (size_t i = 0u; i < contendedCount; ++i) {
+        handleSlot(contendedSlots[i], false);
     }
     if (materializedCount != 0u) {
         descriptor_bridge_detail::CountRawDescriptorWork(
@@ -1978,12 +2032,9 @@ try
     uint64_t startEpoch = epochs->directVisiblePendingRawEpoch_.load(std::memory_order_acquire);
     UINT total = 0u;
     if (boundHeap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull) {
-        std::lock_guard<std::mutex> matLock(boundHeap->materializeDirtyMutex_);
         startEpoch = epochs->directVisiblePendingRawEpoch_.load(std::memory_order_acquire);
-        if (boundHeap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull) {
-            total += MaterializePendingRawRangeLocked(
-                *boundHeap, 0u, boundHeap->DirectVisibleCount(), false, 0LL, 0u);
-        }
+        total += MaterializePendingRawRangeLocked(
+            *boundHeap, 0u, boundHeap->DirectVisibleCount(), false, 0LL, 0u);
     }
     if (boundHeap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) == 0ull &&
         epochs->directVisiblePendingRawEpoch_.load(std::memory_order_acquire) == startEpoch &&

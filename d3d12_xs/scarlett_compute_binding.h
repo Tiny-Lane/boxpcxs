@@ -173,13 +173,13 @@ public:
     static constexpr UINT64 kCoherencyPageBytes = 4096ull;
     static constexpr UINT kCoherencyPageShift = 12u;
     static constexpr UINT64 kMaxCbvBytes = 65536ull;
-    static constexpr UINT64 kSrvRefreshWindowBytes = 256ull * 1024ull;
+    static constexpr UINT64 kSrvRefreshWindowBytes = 4ull * 1024ull * 1024ull;
     static constexpr UINT64 kMaxBoundsExpandBytes = 64ull * 1024ull * 1024ull;
     static constexpr UINT64 kMaxPersistentStagingBytes = 4ull * 1024ull * 1024ull;
     static constexpr UINT64 kCbvRingSegmentBytes = 8ull * 1024ull * 1024ull;
     static constexpr size_t kMinRetiredHoldCount = 64u;
     static constexpr size_t kMaxRetiredHoldCount = 256u;
-    static constexpr UINT kMaxCoalesceSubRegions = 8u;
+    static constexpr UINT kMaxCoalesceSubRegions = 32u;
 
     struct Stats {
         UINT64 activeBuffers = 0ull;
@@ -241,6 +241,11 @@ private:
     };
     static constexpr size_t kCbvCacheSize = 64u;
 
+    UINT64 ComputeSrvTileExtraTailBytes() const noexcept;
+    UINT64 ComputeSrvMinLookaheadBytes() const noexcept;
+    UINT64 ComputeMaxSpeculativeSrvMergeBytes() const noexcept;
+    bool NeedsSpeculativeSrvExpand(
+        const PoolEntryData& entry, UINT64 remainingBytes, UINT64 srvMinLookahead) const noexcept;
     static void LowerGpuWrittenOffset(PoolEntryData& entry, UINT64 newOffset) noexcept;
     static UINT64 ComputeCommittedBytesFromOffset(
         const PoolEntryData& entry, UINT64 offset, UINT64 maxEndOffset) noexcept;
@@ -259,10 +264,11 @@ private:
         ResolvedRootGpuVa& out, bool publishAlias) noexcept;
     bool TryLookupByCpuVaShared(
         ID3D12Device* device, UINT64 cpuVa, bool needWritable, UINT64 minRequiredBytes,
-        UINT64 currentEpoch, std::shared_ptr<PoolEntryData>& outEntry) noexcept;
+        UINT64 currentEpoch, std::shared_ptr<PoolEntryData>& outEntry, UINT64 srvMinLookahead = 0ull) noexcept;
     bool TryFastLookupSharedEntry(
         ID3D12Device* device, UINT64 titleVa, bool needWritable, UINT64 minRequiredBytes,
-        UINT64 alignMask, UINT64 currentEpoch, std::shared_ptr<PoolEntryData>& outEntry, UINT64& outCpuVa) noexcept;
+        UINT64 alignMask, UINT64 currentEpoch, std::shared_ptr<PoolEntryData>& outEntry, UINT64& outCpuVa,
+        UINT64 srvMinLookahead = 0ull) noexcept;
     void RecordAliasAndTls(
         const void* registryKey, UINT64 registryEpoch, ID3D12Device* device, UINT64 titleVa, UINT64 cpuVa,
         const std::shared_ptr<PoolEntryData>& sp, UINT64 currentEpoch, bool publishAlias = true) noexcept;

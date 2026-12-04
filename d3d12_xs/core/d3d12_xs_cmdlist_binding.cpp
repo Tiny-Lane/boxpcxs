@@ -2409,7 +2409,15 @@ void ScarlettCommandList::DispatchCommon(
         self->desktopGraphicsRootClobbered = true;
         self->activeDesktopGraphicsRoot = nullptr;
         if (mayMutateLiveBatchInputs) {
-            self->NotifyIndirectClampBarrierOrWrite(nullptr);
+            const auto& activePsoCheck = self->computeRecording.ActivePso();
+            if (activePsoCheck && activePsoCheck->translatedPlan && self->indirectClampScratch) {
+                // TryRecordTranslatedComputeOptimized already enqueued/emitted post-dispatch UAV
+                // barriers covering its writes (flushed before the next clamp).
+                self->hasUnrestoredDefaultWrite = true;
+                self->indirectClampScratch->CloseLiveBatch();
+            } else {
+                self->NotifyIndirectClampBarrierOrWrite(nullptr);
+            }
         }
         const UINT effectiveX = report.convertedThreadDimensions ? report.effectiveGroupsX : threadGroupCountX;
         const UINT effectiveY = report.convertedThreadDimensions ? report.effectiveGroupsY : threadGroupCountY;

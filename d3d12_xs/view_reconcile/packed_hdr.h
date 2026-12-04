@@ -4,12 +4,12 @@
 
 namespace pc_compat::view_reconcile_detail {
 
-// Prefer R16G16B16A16_FLOAT over R11G11B10_FLOAT for R9G9B9E5_SHAREDEXP stand-ins:
-// RGB9E5 carries 9-bit mantissa across all 3 channels (including blue) and a 5-bit shared
-// exponent reaching 2^-24, whereas R11G11B10_FLOAT truncates blue to 5-bit mantissa and
-// flushes low-light values below 2^-14 to zero (causing dusk/sky/GI banding & black crush).
-inline constexpr DXGI_FORMAT kRgb9e5PreferredStandIn = DXGI_FORMAT_R16G16B16A16_FLOAT;
-inline constexpr DXGI_FORMAT kRgb9e5FallbackStandIn = DXGI_FORMAT_R11G11B10_FLOAT;
+// Prefer unsigned R11G11B10_FLOAT over signed R16G16B16A16_FLOAT for R9G9B9E5_SHAREDEXP
+// stand-ins: R9G9B9E5 is unsigned (clamps negative channel exports to 0 in hardware),
+// whereas R16G16B16A16_FLOAT preserves negative channels (causing sticky magenta/purple
+// casts when downstream passes sample or blend HDR lighting/reflection buffers).
+inline constexpr DXGI_FORMAT kRgb9e5PreferredStandIn = DXGI_FORMAT_R11G11B10_FLOAT;
+inline constexpr DXGI_FORMAT kRgb9e5FallbackStandIn = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
 [[nodiscard]] inline constexpr bool IsRgb9e5StandInResourceFormat(
     DXGI_FORMAT nativeFormat) noexcept

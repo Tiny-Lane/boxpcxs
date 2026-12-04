@@ -1750,7 +1750,43 @@ static int TestDeferredUmaPrologueCrossListAndQueue()
             outWords[0], outWords[1]);
         return 1;
     }
-    std::puts("PASS: UMA-PROLOGUE-01 deferred submit-time prologue verified across out-of-order lists and COMPUTE->DIRECT queues");
+
+    // Case 3: A buffer forgotten + released while a prologue copy is pending must be
+    // pruned cleanly so PrepareUmaBufferPrologueUpload never records CopyBufferRegion
+    // against a destroyed placed/committed buffer.
+    {
+        ComPtr<ID3D12Resource> ephemeralBuf;
+        if (FAILED(device->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(ephemeralBuf.GetAddressOf())))) {
+            return 1;
+        }
+        pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(ephemeralBuf.Get());
+        if (FAILED(allocA->Reset()) || FAILED(listA->Reset(allocA.Get(), nullptr))) {
+            return 1;
+        }
+        ctxA.listGeneration = 3ull;
+        const auto rEph = RefreshUmaBufferRange(
+            ctxA, ephemeralBuf.Get(), reinterpret_cast<UINT64>(cpuMem), kBufBytes, 0ull, kBufBytes);
+        if (rEph.status != UmaBufferRefreshStatus::SyncedDefaultHeap || !HasPendingUmaBufferPrologueUploads()) {
+            std::puts("FAIL: UMA-PROLOGUE-01 ephemeral buffer did not stage prologue copy");
+            return 1;
+        }
+        ForgetUmaRefreshedBuffer(ephemeralBuf.Get());
+        ephemeralBuf.Reset();
+        if (FAILED(listA->Close())) {
+            return 1;
+        }
+        UmaBufferPrologueUpload prologue3;
+        const HRESULT hr3 = PrepareUmaBufferPrologueUpload(
+            device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, prologue3);
+        if (hr3 != S_FALSE || prologue3.list != nullptr) {
+            std::printf("FAIL: UMA-PROLOGUE-01 forgotten buffer still produced prologue (hr=0x%08lX)\n",
+                static_cast<unsigned long>(hr3));
+            return 1;
+        }
+    }
+
+    std::puts("PASS: UMA-PROLOGUE-01 deferred submit-time prologue verified across out-of-order lists, COMPUTE->DIRECT queues, and ForgetBuffer pruning");
     return 0;
 }
 
@@ -5807,6 +5843,409 @@ static int TestPhase10aReadFailureRetryAndAdaptiveRoBackoff()
     return 0;
 }
 
+static int TestPhase11aRootBufferScatterViewsAndRefresh()
+{
+    using namespace pc_compat::scarlett_compute;
+    using Microsoft::WRL::ComPtr;
+
+    const HMODULE d3d12Dll = LoadLibraryW(L"d3d12.dll");
+    const auto createDevice = d3d12Dll
+        ? std::bit_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(d3d12Dll, "D3D12CreateDevice"))
+        : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!createDevice ||
+        FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))) ||
+        !device) {
+        std::puts("PHASE11A-ROOT-SRV SKIPPED: native D3D12 device unavailable");
+        return 0;
+    }
+
+    // Resolve VirtualAlloc2 + MapViewOfFile3 from kernelbase.dll to construct real
+    // contiguous 64 KiB scatter-mapped views (each with its own distinct AllocationBase!).
+    using VirtualAlloc2Fn = PVOID(WINAPI*)(
+        HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+    using MapViewOfFile3Fn = PVOID(WINAPI*)(
+        HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+    const HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+    const auto fnVirtualAlloc2 = kb
+        ? reinterpret_cast<VirtualAlloc2Fn>(GetProcAddress(kb, "VirtualAlloc2"))
+        : nullptr;
+    const auto fnMapViewOfFile3 = kb
+        ? reinterpret_cast<MapViewOfFile3Fn>(GetProcAddress(kb, "MapViewOfFile3"))
+        : nullptr;
+    if (!fnVirtualAlloc2 || !fnMapViewOfFile3) {
+        std::puts("PHASE11A-ROOT-SRV SKIPPED: VirtualAlloc2/MapViewOfFile3 unavailable");
+        return 0;
+    }
+
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    HANDLE fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    struct EventGuard {
+        HANDLE h = nullptr;
+        ~EventGuard() { if (h) CloseHandle(h); }
+    } eventGuard{fenceEvent};
+    if (!fenceEvent ||
+        FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) ||
+        FAILED(device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(alloc.GetAddressOf()))) ||
+        FAILED(device->CreateCommandList(0u, qd.Type, alloc.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))) ||
+        FAILED(list->Close()) ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())))) {
+        return 1;
+    }
+
+    D3D12_HEAP_PROPERTIES rbHeap{
+        D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    D3D12_RESOURCE_DESC rbDesc{
+        D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 64ull, 1u, 1u, 1u,
+        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> rbBuf;
+    if (FAILED(device->CreateCommittedResource(
+            &rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(rbBuf.GetAddressOf())))) {
+        return 1;
+    }
+
+    UINT64 fenceVal = 0ull;
+    const auto readGpuWordAtOffset = [&](ID3D12Resource* srcRes, UINT64 srcOffset, uint32_t& outWord) -> bool {
+        outWord = 0u;
+        if (FAILED(alloc->Reset()) || FAILED(list->Reset(alloc.Get(), nullptr))) {
+            return false;
+        }
+        list->CopyBufferRegion(rbBuf.Get(), 0ull, srcRes, srcOffset, sizeof(uint32_t));
+        if (FAILED(list->Close())) {
+            return false;
+        }
+        ID3D12CommandList* lists[] = {list.Get()};
+        queue->ExecuteCommandLists(1u, lists);
+        ++fenceVal;
+        if (FAILED(queue->Signal(fence.Get(), fenceVal)) ||
+            FAILED(fence->SetEventOnCompletion(fenceVal, fenceEvent)) ||
+            WaitForSingleObject(fenceEvent, 10000u) != WAIT_OBJECT_0) {
+            return false;
+        }
+        void* mapped = nullptr;
+        const D3D12_RANGE rr{0u, sizeof(uint32_t)};
+        const D3D12_RANGE nw{0u, 0u};
+        if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) {
+            return false;
+        }
+        std::memcpy(&outWord, mapped, sizeof(uint32_t));
+        rbBuf->Unmap(0u, &nw);
+        return true;
+    };
+
+    // Part 1: 100 contiguous 64 KiB scatter-mapped views (6.25 MiB > 4 MiB tile boundary),
+    // each with its own AllocationBase, plus a PAGE_READONLY protection split on view 1.
+    constexpr SIZE_T kViewBytes = 65536u;
+    constexpr SIZE_T kViewCount = 100u; // 6.25 MiB
+    constexpr SIZE_T kTotalBytes = kViewCount * kViewBytes;
+    HANDLE section = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+        static_cast<DWORD>(kTotalBytes >> 32u), static_cast<DWORD>(kTotalBytes), nullptr);
+    if (!section) {
+        return 1;
+    }
+    struct SectionGuard {
+        HANDLE h = nullptr;
+        ~SectionGuard() { if (h) CloseHandle(h); }
+    } sectionGuard{section};
+
+    // Reserve a 4 MiB-aligned placeholder so view 64 lands cleanly on a 4 MiB boundary.
+    MEM_ADDRESS_REQUIREMENTS addrReq{};
+    addrReq.Alignment = 4ull * 1024ull * 1024ull;
+    MEM_EXTENDED_PARAMETER extParam{};
+    extParam.Type = MemExtendedParameterAddressRequirements;
+    extParam.Pointer = &addrReq;
+    auto* const basePtr = static_cast<uint8_t*>(fnVirtualAlloc2(
+        GetCurrentProcess(), nullptr, kTotalBytes,
+        MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, &extParam, 1u));
+    if (!basePtr) {
+        return 1;
+    }
+    struct ScatterGuard {
+        uint8_t* base = nullptr;
+        SIZE_T mappedViews = 0u;
+        SIZE_T totalViews = 0u;
+        ~ScatterGuard() {
+            if (!base) return;
+            for (SIZE_T i = 0u; i < mappedViews; ++i) {
+                UnmapViewOfFile(base + i * kViewBytes);
+            }
+            for (SIZE_T i = mappedViews; i < totalViews; ++i) {
+                VirtualFree(base + i * kViewBytes, 0u, MEM_RELEASE);
+            }
+        }
+    } scatterGuard{basePtr, 0u, kViewCount};
+
+    for (SIZE_T i = 0u; i + 1u < kViewCount; ++i) {
+        if (!VirtualFree(basePtr + i * kViewBytes, kViewBytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+            return 1;
+        }
+    }
+    for (SIZE_T i = 0u; i < kViewCount; ++i) {
+        void* view = fnMapViewOfFile3(
+            section, GetCurrentProcess(), basePtr + i * kViewBytes,
+            static_cast<ULONG64>(i * kViewBytes), kViewBytes,
+            MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0u);
+        if (view != basePtr + i * kViewBytes) {
+            return 1;
+        }
+        scatterGuard.mappedViews = i + 1u;
+    }
+
+    // Confirm view 0 and view 1 genuinely have distinct AllocationBases!
+    MEMORY_BASIC_INFORMATION mbi0{}, mbi1{};
+    if (VirtualQuery(basePtr, &mbi0, sizeof(mbi0)) != sizeof(mbi0) ||
+        VirtualQuery(basePtr + kViewBytes, &mbi1, sizeof(mbi1)) != sizeof(mbi1) ||
+        mbi0.AllocationBase == mbi1.AllocationBase) {
+        std::puts("FAIL: PHASE11A-ROOT-SRV scatter views did not produce distinct AllocationBases");
+        return 1;
+    }
+
+    auto writeWord = [&](SIZE_T off, uint32_t v) {
+        std::memcpy(basePtr + off, &v, sizeof(v));
+    };
+    constexpr SIZE_T kOff0 = 0u;
+    constexpr SIZE_T kOff64k = kViewBytes;
+    constexpr SIZE_T kOff1_5M = 24u * kViewBytes;   // 1.5 MiB (> old 256 KiB refresh window)
+    constexpr SIZE_T kOff2M = 32u * kViewBytes;     // 2.0 MiB
+    constexpr SIZE_T kOff4M = 64u * kViewBytes;     // 4.0 MiB (crosses 4 MiB tile boundary!)
+    constexpr SIZE_T kOff5M = 80u * kViewBytes;     // 5.0 MiB
+    writeWord(kOff0, 0x11110001u);
+    writeWord(kOff64k, 0x22220002u);
+    writeWord(kOff1_5M, 0x33330003u);
+    writeWord(kOff2M, 0x44440004u);
+    writeWord(kOff4M, 0x55550005u);
+    writeWord(kOff5M, 0x66660006u);
+
+    // Flip view 1 (+64 KiB) to PAGE_READONLY to verify RO-guard protection splits never truncate SRVs.
+    DWORD oldProt = 0u;
+    if (!VirtualProtect(basePtr + kOff64k, kViewBytes, PAGE_READONLY, &oldProt)) {
+        return 1;
+    }
+
+    UmaRootBufferPool pool(UmaRootBufferPool::kDefaultTileBytes, 64ull * 1024ull * 1024ull);
+    const UINT64 baseVa = reinterpret_cast<UINT64>(basePtr);
+    ResolvedRootGpuVa out{};
+    bool createdNew = false;
+    if (!pool.ResolveWithBounds(
+            nullptr, 0ull, device.Get(), baseVa,
+            D3D12_ROOT_PARAMETER_TYPE_SRV, 4ull, out, &createdNew) ||
+        !createdNew || !out.resource || out.remainingBytes < 6ull * 1024ull * 1024ull) {
+        std::printf("FAIL: PHASE11A-ROOT-SRV unsized root SRV truncated on scatter views (rem=%llu)\n",
+            static_cast<unsigned long long>(out.remainingBytes));
+        return 1;
+    }
+    const UINT64 entryOffset = out.gpuVirtualAddress - out.resource->GetGPUVirtualAddress();
+    const struct { SIZE_T off; uint32_t expected; } kChecks[] = {
+        {kOff0, 0x11110001u},
+        {kOff64k, 0x22220002u},
+        {kOff1_5M, 0x33330003u},
+        {kOff2M, 0x44440004u},
+        {kOff4M, 0x55550005u},
+        {kOff5M, 0x66660006u},
+    };
+    for (const auto& c : kChecks) {
+        uint32_t got = 0u;
+        if (!readGpuWordAtOffset(out.resource.Get(), entryOffset + c.off, got) || got != c.expected) {
+            std::printf("FAIL: PHASE11A-ROOT-SRV GPU data mismatch at +0x%zX (got=0x%08X want=0x%08X)\n",
+                c.off, got, c.expected);
+            return 1;
+        }
+    }
+
+    // Verify RefreshCpuUpdatedSrvRange catches CPU mutations beyond old 256 KiB window (+1.5 MiB!).
+    writeWord(kOff1_5M, 0xABCD1500u);
+    ResolvedRootGpuVa outRefresh{};
+    if (!pool.ResolveWithBounds(
+            nullptr, 0ull, device.Get(), baseVa,
+            D3D12_ROOT_PARAMETER_TYPE_SRV, 4ull, outRefresh) ||
+        !outRefresh.resource) {
+        std::puts("FAIL: PHASE11A-ROOT-SRV refresh lookup failed");
+        return 1;
+    }
+    uint32_t gotRefreshed = 0u;
+    const UINT64 refOff = outRefresh.gpuVirtualAddress - outRefresh.resource->GetGPUVirtualAddress();
+    if (!readGpuWordAtOffset(outRefresh.resource.Get(), refOff + kOff1_5M, gotRefreshed) ||
+        gotRefreshed != 0xABCD1500u) {
+        std::printf("FAIL: PHASE11A-ROOT-SRV +1.5 MiB CPU write stale after refresh (got=0x%08X)\n", gotRefreshed);
+        return 1;
+    }
+
+    // Verify an unsized root SRV starting near the 4 MiB tile boundary (+3.5 MiB) reaches >= 2.5 MiB across it!
+    constexpr SIZE_T kOff3_5M = 56u * kViewBytes;
+    ResolvedRootGpuVa outCrossTile{};
+    if (!pool.ResolveWithBounds(
+            nullptr, 0ull, device.Get(), baseVa + kOff3_5M,
+            D3D12_ROOT_PARAMETER_TYPE_SRV, 4ull, outCrossTile) ||
+        !outCrossTile.resource || outCrossTile.remainingBytes < 2560ull * 1024ull) {
+        std::printf("FAIL: PHASE11A-ROOT-SRV cross-4MiB lookup truncated (rem=%llu)\n",
+            static_cast<unsigned long long>(outCrossTile.remainingBytes));
+        return 1;
+    }
+    uint32_t got5m = 0u;
+    const UINT64 crossOff = outCrossTile.gpuVirtualAddress - outCrossTile.resource->GetGPUVirtualAddress();
+    if (!readGpuWordAtOffset(outCrossTile.resource.Get(), crossOff + (kOff5M - kOff3_5M), got5m) ||
+        got5m != 0x66660006u) {
+        std::printf("FAIL: PHASE11A-ROOT-SRV cross-4MiB GPU word mismatch (got=0x%08X)\n", got5m);
+        return 1;
+    }
+
+    // Part 2: MEM_PRIVATE pool entry arms RO-guard after clean hits and still detects +1.5 MiB CPU write.
+    constexpr SIZE_T kPrivBytes = 2u * 1024u * 1024u;
+    auto* const privMem = static_cast<uint8_t*>(VirtualAlloc(
+        nullptr, kPrivBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!privMem) {
+        return 1;
+    }
+    struct PrivGuard {
+        uint8_t* p = nullptr;
+        ~PrivGuard() {
+            if (p) {
+                pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(
+                    reinterpret_cast<UINT64>(p), kPrivBytes);
+                VirtualFree(p, 0u, MEM_RELEASE);
+            }
+        }
+    } privGuard{privMem};
+    const uint32_t initPriv = 0x77770001u;
+    std::memcpy(privMem + kOff1_5M, &initPriv, sizeof(initPriv));
+    const UINT64 privVa = reinterpret_cast<UINT64>(privMem);
+    ResolvedRootGpuVa privOut{};
+    for (int iter = 0; iter < 4; ++iter) {
+        if (!pool.ResolveWithBounds(
+                nullptr, 0ull, device.Get(), privVa,
+                D3D12_ROOT_PARAMETER_TYPE_SRV, 4ull, privOut) ||
+            !privOut.resource) {
+            return 1;
+        }
+    }
+    const uint32_t updatedPriv = 0x77779999u;
+    std::memcpy(privMem + kOff1_5M, &updatedPriv, sizeof(updatedPriv));
+    if (!pool.ResolveWithBounds(
+            nullptr, 0ull, device.Get(), privVa,
+            D3D12_ROOT_PARAMETER_TYPE_SRV, 4ull, privOut) ||
+        !privOut.resource) {
+        return 1;
+    }
+    uint32_t gotPriv = 0u;
+    const UINT64 privEntryOff = privOut.gpuVirtualAddress - privOut.resource->GetGPUVirtualAddress();
+    if (!readGpuWordAtOffset(privOut.resource.Get(), privEntryOff + kOff1_5M, gotPriv) ||
+        gotPriv != updatedPriv) {
+        std::printf("FAIL: PHASE11A-ROOT-SRV MEM_PRIVATE RO-guarded +1.5 MiB update missed (got=0x%08X)\n", gotPriv);
+        return 1;
+    }
+
+    // Part 3: Root SRV + Root UAV coexistence inside the same scatter-mapped pool must
+    // split the pure-SRV entry cleanly so UAV receives a disjoint ID3D12Resource (zero
+    // translated-root-view-alias) while preserving UAV->SRV GPU-to-GPU coherency.
+    pool.Clear();
+    constexpr SIZE_T kOffView4 = 4u * kViewBytes;
+    constexpr SIZE_T kOffView8 = 8u * kViewBytes;
+    writeWord(kOffView4, 0x44440004u);
+    writeWord(kOffView8, 0x88880008u);
+    ResolvedRootGpuVa srvBeforeSplit{};
+    if (!pool.ResolveWithBounds(
+            nullptr, 0ull, device.Get(), baseVa,
+            D3D12_ROOT_PARAMETER_TYPE_SRV, 4ull, srvBeforeSplit) ||
+        !srvBeforeSplit.resource || srvBeforeSplit.remainingBytes < kOffView8) {
+        std::puts("FAIL: PHASE11A-ROOT-SRV Part 3 initial SRV resolve failed");
+        return 1;
+    }
+    ResolvedRootGpuVa uavMid{};
+    if (!pool.ResolveWithBounds(
+            nullptr, 0ull, device.Get(), baseVa + kOffView4,
+            D3D12_ROOT_PARAMETER_TYPE_UAV, 4ull, uavMid) ||
+        !uavMid.resource ||
+        uavMid.resource.Get() == srvBeforeSplit.resource.Get() ||
+        uavMid.remainingBytes != kViewBytes) {
+        std::printf("FAIL: PHASE11A-ROOT-SRV Part 3 UAV split failed (sameRes=%d rem=%llu)\n",
+            uavMid.resource.Get() == srvBeforeSplit.resource.Get() ? 1 : 0,
+            static_cast<unsigned long long>(uavMid.remainingBytes));
+        return 1;
+    }
+    ResolvedRootGpuVa srvPrefixAfterSplit{};
+    if (!pool.ResolveWithBounds(
+            nullptr, 0ull, device.Get(), baseVa,
+            D3D12_ROOT_PARAMETER_TYPE_SRV, 4ull, srvPrefixAfterSplit) ||
+        !srvPrefixAfterSplit.resource ||
+        srvPrefixAfterSplit.resource.Get() == uavMid.resource.Get() ||
+        srvPrefixAfterSplit.remainingBytes != kOffView4) {
+        std::printf("FAIL: PHASE11A-ROOT-SRV Part 3 prefix SRV aliased or expanded past UAV (sameRes=%d rem=%llu)\n",
+            srvPrefixAfterSplit.resource.Get() == uavMid.resource.Get() ? 1 : 0,
+            static_cast<unsigned long long>(srvPrefixAfterSplit.remainingBytes));
+        return 1;
+    }
+    ResolvedRootGpuVa srvAtUav{};
+    if (!pool.ResolveWithBounds(
+            nullptr, 0ull, device.Get(), baseVa + kOffView4,
+            D3D12_ROOT_PARAMETER_TYPE_SRV, 4ull, srvAtUav) ||
+        srvAtUav.resource.Get() != uavMid.resource.Get()) {
+        std::puts("FAIL: PHASE11A-ROOT-SRV Part 3 SRV at UAV address broke GPU-to-GPU coherency");
+        return 1;
+    }
+    ResolvedRootGpuVa srvAfterUav{};
+    if (!pool.ResolveWithBounds(
+            nullptr, 0ull, device.Get(), baseVa + kOffView8,
+            D3D12_ROOT_PARAMETER_TYPE_SRV, 4ull, srvAfterUav) ||
+        !srvAfterUav.resource ||
+        srvAfterUav.resource.Get() == uavMid.resource.Get()) {
+        std::puts("FAIL: PHASE11A-ROOT-SRV Part 3 SRV after UAV aliased UAV resource");
+        return 1;
+    }
+
+    // Part 4: Partially committed SEC_RESERVE mapped section clamps cleanly to committed prefix.
+    constexpr SIZE_T kReserveSectionBytes = 512u * 1024u;
+    constexpr SIZE_T kCommitPrefixBytes = 256u * 1024u;
+    HANDLE resSec = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE,
+        0u, static_cast<DWORD>(kReserveSectionBytes), nullptr);
+    if (!resSec) {
+        return 1;
+    }
+    struct ResSecGuard {
+        HANDLE h = nullptr;
+        void* view = nullptr;
+        ~ResSecGuard() {
+            if (view) UnmapViewOfFile(view);
+            if (h) CloseHandle(h);
+        }
+    } resSecGuard{resSec, nullptr};
+    resSecGuard.view = MapViewOfFile(resSec, FILE_MAP_ALL_ACCESS, 0u, 0u, kReserveSectionBytes);
+    if (!resSecGuard.view ||
+        !VirtualAlloc(resSecGuard.view, kCommitPrefixBytes, MEM_COMMIT, PAGE_READWRITE)) {
+        return 1;
+    }
+    const uint32_t secWord = 0x5EC0CAFEu;
+    std::memcpy(resSecGuard.view, &secWord, sizeof(secWord));
+    ResolvedRootGpuVa secOut{};
+    if (!pool.ResolveWithBounds(
+            nullptr, 0ull, device.Get(), reinterpret_cast<UINT64>(resSecGuard.view),
+            D3D12_ROOT_PARAMETER_TYPE_SRV, 4ull, secOut) ||
+        !secOut.resource || secOut.remainingBytes != kCommitPrefixBytes) {
+        std::printf("FAIL: PHASE11A-ROOT-SRV Part 4 SEC_RESERVE clamp failed (rem=%llu)\n",
+            static_cast<unsigned long long>(secOut.remainingBytes));
+        return 1;
+    }
+    uint32_t gotSec = 0u;
+    const UINT64 secOff = secOut.gpuVirtualAddress - secOut.resource->GetGPUVirtualAddress();
+    if (!readGpuWordAtOffset(secOut.resource.Get(), secOff, gotSec) || gotSec != secWord) {
+        std::printf("FAIL: PHASE11A-ROOT-SRV Part 4 SEC_RESERVE GPU readback mismatch (got=0x%08X)\n", gotSec);
+        return 1;
+    }
+
+    pool.Clear();
+    std::puts("PASS: PHASE11A-ROOT-SRV scatter-mapped 64KiB views (>6 MiB across 4MiB boundary), RO split, >256KiB refresh, SRV/UAV split, and SEC_RESERVE clamp verified");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     using TableCache = pc_compat::d3d12_internal::uma_refresh_detail::ThreadLocalScratch;
@@ -5862,9 +6301,10 @@ int main(int argc, char** argv)
     const int phase7aDs = TestPhase7aDirectStorageWakeupAndGpuWrittenReclaim();
     const int phase9aGpu = TestPhase9aGpuWrittenPreservationAndReadbackSelfEpoch();
     const int phase10aRo = TestPhase10aReadFailureRetryAndAdaptiveRoBackoff();
-    if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0 || phase6b != 0 || phase7aRing != 0 || phase7aDs != 0 || phase9aGpu != 0 || phase10aRo != 0) {
-        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d BUG-A=%d BUG-B=%d BUG-D=%d PHASE6B=%d PHASE7A-RING=%d PHASE7A-DS=%d PHASE9A-GPU=%d PHASE10A-RO=%d)\n",
-            uma, xmemUma, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare, bugA, bugB, bugD, phase6b, phase7aRing, phase7aDs, phase9aGpu, phase10aRo);
+    const int phase11aRoot = TestPhase11aRootBufferScatterViewsAndRefresh();
+    if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0 || phase6b != 0 || phase7aRing != 0 || phase7aDs != 0 || phase9aGpu != 0 || phase10aRo != 0 || phase11aRoot != 0) {
+        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d BUG-A=%d BUG-B=%d BUG-D=%d PHASE6B=%d PHASE7A-RING=%d PHASE7A-DS=%d PHASE9A-GPU=%d PHASE10A-RO=%d PHASE11A-ROOT=%d)\n",
+            uma, xmemUma, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare, bugA, bugB, bugD, phase6b, phase7aRing, phase7aDs, phase9aGpu, phase10aRo, phase11aRoot);
         return 1;
     }
     std::puts("PASS: binding/UMA coherency, span coalescing, graphics scans, and post-dispatch UAV barriers");

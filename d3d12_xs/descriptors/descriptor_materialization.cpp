@@ -248,13 +248,18 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
     bool allowDeferredTexCreate,
     bool* outAttemptedDeferredCreate,
     uint64_t expectedSourceSeq,
-    bool* outVisited) const noexcept
+    bool* outVisited,
+    bool tryClaimOnly,
+    bool* outWasContended) const noexcept
 {
     if (outVisited) {
         *outVisited = false;
     }
     if (outAttemptedDeferredCreate) {
         *outAttemptedDeferredCreate = false;
+    }
+    if (outWasContended) {
+        *outWasContended = false;
     }
     if (outRealToken) {
         *outRealToken = {};
@@ -294,6 +299,12 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
         std::atomic_ref<uint8_t> claim(entry->nativeCommitClaim);
         uint8_t idle = NativeCommitClaim::Unlocked();
         if (!claim.compare_exchange_strong(idle, NativeCommitClaim::Locked(), std::memory_order_acquire)) {
+            if (tryClaimOnly) {
+                if (outWasContended) {
+                    *outWasContended = true;
+                }
+                return false;
+            }
             while (claim.exchange(NativeCommitClaim::Contended(), std::memory_order_acquire) !=
                    NativeCommitClaim::Unlocked()) {
                 claim.wait(NativeCommitClaim::Contended(), std::memory_order_relaxed);
@@ -2118,6 +2129,8 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
     const bool isDeferredUmaTex = (effectiveValid && effKind == kCpuMirrorKindDeferredUmaTex);
     ComPtr<ID3D12Resource> preMatDeferredRes;
     D3D12_SHADER_RESOURCE_VIEW_DESC preMatDeferredSrv{};
+    DeferredUmaTexMirrorDesc deferredDescCopy{};
+    bool hasDeferredDesc = false;
     UINT64 deferredTitleAddr = 0ull;
     bool preMatDeferredOk = false;
     uint64_t deferredEvictEpoch = 0ull;
@@ -2134,9 +2147,12 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
         }
         if (const CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire)) {
             if (const auto rec = store->Lookup(effectiveTok.view.recordId, effGen);
-                rec && rec->kind == kCpuMirrorKindDeferredUmaTex && rec->deferredUmaTex &&
-                rec->deferredUmaTex->titleAddr != 0ull) {
-                TrackPendingRawVaAddress(rec->deferredUmaTex->titleAddr, invalidationEpoch);
+                rec && rec->kind == kCpuMirrorKindDeferredUmaTex && rec->deferredUmaTex) {
+                deferredDescCopy = *rec->deferredUmaTex;
+                hasDeferredDesc = true;
+                if (deferredDescCopy.titleAddr != 0ull) {
+                    TrackPendingRawVaAddress(deferredDescCopy.titleAddr, invalidationEpoch);
+                }
             }
         }
         deferredEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
@@ -2151,6 +2167,29 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                 &deferredTitleAddr, /*allowCreate=*/false);
         }
         if (!preMatDeferredOk && !allowDeferredTexCreate) {
+            // Never leave an unmaterialized bindless deferred texture slot as raw NULL
+            // (0,0,0,0), which YCbCr/YCoCg shaders decode to bright green (0,190,0).
+            // Install the 1x1 neutral gray (0x80,0x80,0x80,0xFF) placeholder while keeping
+            // lastSyncedTokenSig_ == 0 and kSlotStateUninitialized so the next allowed pass
+            // upgrades the slot to the real texture.
+            if (copyVisible && hasDeferredDesc &&
+                heap.initialized_[slot].load(std::memory_order_acquire) == Heap::kSlotStateUninitialized &&
+                (!sigs || slot >= heap.lastSyncedTokenSigCount_ ||
+                 sigs[slot].load(std::memory_order_acquire) == 0ull)) {
+                std::lock_guard viewLock(heap.ViewStripe(slot).mutex);
+                CpuMirrorToken curTok{};
+                if (heap.initialized_[slot].load(std::memory_order_acquire) == Heap::kSlotStateUninitialized &&
+                    (!sigs || slot >= heap.lastSyncedTokenSigCount_ ||
+                     sigs[slot].load(std::memory_order_acquire) == 0ull) &&
+                    ReadCpuMirrorSlotToken(heap, slot, curTok) &&
+                    (curTok.magic == kCpuMirrorTokenMagic ? ComputeCpuMirrorTokenSig(curTok) : 0ull) == sig) {
+                    const D3D12_SHADER_RESOURCE_VIEW_DESC neutralSrv =
+                        MakeNullDeferredTexSrvDesc(deferredDescCopy);
+                    ID3D12Resource* const neutralRes =
+                        ResolveNeutralDeferredTexResource(neutralSrv.ViewDimension, neutralSrv.Format);
+                    WriteDeferredSrvToSlotLocked(heap, slot, neutralRes, neutralSrv);
+                }
+            }
             return false;
         }
         if (deferredTitleAddr != 0ull) {
@@ -2342,17 +2381,25 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                         usesInvalidation, &effectiveTok);
                 }
             } else {
-                if (heap.nullDescriptor_.ptr != 0u) {
-                    device_->CopyDescriptorsSimple(1u, dstStaging, heap.nullDescriptor_, heap.type_);
-                    if (copyVisible) {
-                        device_->CopyDescriptorsSimple(1u, dstVis, heap.nullDescriptor_, heap.type_);
+                if (isDeferredUmaTex && hasDeferredDesc) {
+                    const D3D12_SHADER_RESOURCE_VIEW_DESC neutralSrv =
+                        MakeNullDeferredTexSrvDesc(deferredDescCopy);
+                    ID3D12Resource* const neutralRes =
+                        ResolveNeutralDeferredTexResource(neutralSrv.ViewDimension, neutralSrv.Format);
+                    WriteDeferredSrvToSlotLocked(heap, slot, neutralRes, neutralSrv);
+                } else {
+                    if (heap.nullDescriptor_.ptr != 0u) {
+                        device_->CopyDescriptorsSimple(1u, dstStaging, heap.nullDescriptor_, heap.type_);
+                        if (copyVisible) {
+                            device_->CopyDescriptorsSimple(1u, dstVis, heap.nullDescriptor_, heap.type_);
+                        }
                     }
-                }
-                if (heap.HasRawTwinStaging()) {
-                    CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(slot));
-                }
-                if (copyVisible && heap.HasRawTwinSlot(slot)) {
-                    CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(slot));
+                    if (heap.HasRawTwinStaging()) {
+                        CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(slot));
+                    }
+                    if (copyVisible && heap.HasRawTwinSlot(slot)) {
+                        CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(slot));
+                    }
                 }
                 UpdateSlotShadowLocked(heap, slot, {});
                 displacedView = ResetNativeViewLocked(heap, slot);

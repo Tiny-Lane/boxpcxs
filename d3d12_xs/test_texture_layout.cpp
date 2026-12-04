@@ -1347,6 +1347,78 @@ static void CheckUnalignedRawShadowGpuParity() {
                 CHECK(stressWords[0u + k] == (0x51500000u | (1u + k)));
                 CHECK(stressWords[16u + k] == (0x51500000u | (799u + k)));
             }
+
+            // Pass 3(d): verify O(1) PurgeOverflowResource selective purge + power-of-2
+            // UnalignedRawBufferShadowPool idle-bucket recycling across buffer destruction.
+            constexpr UINT kOvTmpSlot = 702000u;
+            writeOvOutUav(kOvTmpSlot + 1u, 0u, 16u);
+            writeOvOutUav(kOvTmpSlot + 2u, 16u, 16u);
+            {
+                ComPtr<ID3D12Resource> tmpBufA;
+                makeBuf(D3D12_HEAP_TYPE_DEFAULT, kSrcBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COMMON, tmpBufA);
+                D3D12_SHADER_RESOURCE_VIEW_DESC tmpSrvA = rawSrv0;
+                tmpSrvA.Buffer.FirstElement = 9u;
+                tmpSrvA.Buffer.NumElements = 16u;
+                createSrv(rawDev, tmpBufA.Get(), &tmpSrvA, ovCpuAt(kOvTmpSlot));
+                writeUploadPattern(0x77110000u);
+                CHECK(SUCCEEDED(alloc->Reset()));
+                CHECK(SUCCEEDED(clReset(rawList, alloc.Get(), nullptr)));
+                clCopyBuf(rawList, tmpBufA.Get(), 0ull, uploadBuf.Get(), 0ull, kSrcBytes);
+                clSetHeaps(rawList, 1u, &ovHeapArg);
+                clSetRoot(rawList, rootSig.Get());
+                clSetPso(rawList, psoRaw.Get());
+                clSetTable(rawList, 0u, ovGpuAt(kOvTmpSlot));
+                clSetTable(rawList, 1u, ovGpuAt(kOvTmpSlot + 1u));
+                clDispatch(rawList, 1u, 1u, 1u);
+                clBarrier(rawList, 1u, &uavBarrier);
+                clCopyBuf(rawList, rbBuf.Get(), 0ull, outBuf.Get(), 0ull, kOutBytes);
+                CHECK(SUCCEEDED(clClose(rawList)));
+                execLists(queueUnk.Get(), 1u, execArr);
+                CHECK(SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), 6ull)));
+                CHECK(SUCCEEDED(pc_compat::WaitForFenceProgress(fence.Get(), 6ull, 5000u)));
+                std::vector<uint32_t> tmpWordsA;
+                readbackWords(tmpWordsA);
+                for (uint32_t k = 0u; k < 16u; ++k) {
+                    CHECK(tmpWordsA[0u + k] == (0x77110000u | (9u + k)));
+                }
+            } // Destroying tmpBufA triggers ForgetMirroredResource -> O(1) PurgeOverflowResource + shadow recycle.
+
+            {
+                ComPtr<ID3D12Resource> tmpBufB;
+                makeBuf(D3D12_HEAP_TYPE_DEFAULT, kSrcBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COMMON, tmpBufB);
+                D3D12_SHADER_RESOURCE_VIEW_DESC tmpSrvB = rawSrv0;
+                tmpSrvB.Buffer.FirstElement = 11u;
+                tmpSrvB.Buffer.NumElements = 16u;
+                createSrv(rawDev, tmpBufB.Get(), &tmpSrvB, ovCpuAt(kOvTmpSlot));
+                writeUploadPattern(0x88220000u);
+                CHECK(SUCCEEDED(alloc->Reset()));
+                CHECK(SUCCEEDED(clReset(rawList, alloc.Get(), nullptr)));
+                clCopyBuf(rawList, tmpBufB.Get(), 0ull, uploadBuf.Get(), 0ull, kSrcBytes);
+                clSetHeaps(rawList, 1u, &ovHeapArg);
+                clSetRoot(rawList, rootSig.Get());
+                clSetPso(rawList, psoRaw.Get());
+                clSetTable(rawList, 0u, ovGpuAt(kOvTmpSlot));
+                clSetTable(rawList, 1u, ovGpuAt(kOvTmpSlot + 1u));
+                clDispatch(rawList, 1u, 1u, 1u);
+                // Re-dispatch unrelated cached overflow slot (srcBuf) to verify selective purge.
+                clSetTable(rawList, 0u, ovGpuAt(kOvSlotRawA));
+                clSetTable(rawList, 1u, ovGpuAt(kOvTmpSlot + 2u));
+                clDispatch(rawList, 1u, 1u, 1u);
+                clBarrier(rawList, 1u, &uavBarrier);
+                clCopyBuf(rawList, rbBuf.Get(), 0ull, outBuf.Get(), 0ull, kOutBytes);
+                CHECK(SUCCEEDED(clClose(rawList)));
+                execLists(queueUnk.Get(), 1u, execArr);
+                CHECK(SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), 7ull)));
+                CHECK(SUCCEEDED(pc_compat::WaitForFenceProgress(fence.Get(), 7ull, 5000u)));
+                std::vector<uint32_t> tmpWordsB;
+                readbackWords(tmpWordsB);
+                for (uint32_t k = 0u; k < 16u; ++k) {
+                    CHECK(tmpWordsB[0u + k] == (0x88220000u | (11u + k)));
+                    CHECK(tmpWordsB[16u + k] == (0x51500000u | (7u + k)));
+                }
+            }
         }
 
         clRelease(rawList);

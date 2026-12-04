@@ -165,6 +165,8 @@ ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRe
     const uintptr_t key = record.viewAddr;
     auto mappingIt = state.activeMappings.find(key);
     const bool replacing = mappingIt != state.activeMappings.end();
+    const bool oldWasExternal = replacing && (mappingIt->second.ownerRegionBase == 0u);
+    const bool newIsExternal = (record.ownerRegionBase == 0u);
     const SectionBlock* const oldSection = replacing ? mappingIt->second.section.get() : nullptr;
     const UINT64 oldSectionOffset = replacing ? mappingIt->second.sectionOffset : 0u;
     const SIZE_T oldViewSize = replacing ? mappingIt->second.viewSize : 0u;
@@ -187,6 +189,11 @@ ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRe
         }
     }
 
+    const bool addedExternal = newIsExternal && !oldWasExternal;
+    if (addedExternal) {
+        NoteExternalActiveMappingDeltaLocked(state, +1);
+    }
+
     try {
         if (replacing) {
             mappingIt->second = std::move(record);
@@ -194,10 +201,17 @@ ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRe
             mappingIt = state.activeMappings.emplace(key, std::move(record)).first;
         }
     } catch (...) {
+        if (addedExternal) {
+            NoteExternalActiveMappingDeltaLocked(state, -1);
+        }
         if (insertedView) {
             EraseSectionViewLocked(state, newSection, newSectionOffset, key, newViewSize);
         }
         throw;
+    }
+
+    if (oldWasExternal && !newIsExternal) {
+        NoteExternalActiveMappingDeltaLocked(state, -1);
     }
 
     ActiveMappingRecord& mapping = mappingIt->second;
@@ -210,11 +224,15 @@ ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRe
 void EraseActiveMappingLocked(
     XMemState& state, std::map<uintptr_t, ActiveMappingRecord>::iterator it) noexcept {
     const ActiveMappingRecord& mapping = it->second;
+    const bool wasExternal = (mapping.ownerRegionBase == 0u);
     if (mapping.section) {
         EraseSectionViewLocked(
             state, mapping.section.get(), mapping.sectionOffset, mapping.viewAddr, mapping.viewSize);
     }
     state.activeMappings.erase(it);
+    if (wasExternal) {
+        NoteExternalActiveMappingDeltaLocked(state, -1);
+    }
 }
 
 PlaceholderRegion* FindEnclosingPlaceholderRegionLocked(

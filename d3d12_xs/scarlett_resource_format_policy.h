@@ -536,8 +536,8 @@ inline D3D12_RESOURCE_DESC SanitizeScarlettResourceDesc(
 
     // Promote unsupported RT/UAV formats to Desktop-supported stand-ins:
     // - B4G4R4A4_UNORM (115) and B5G5R5A1_UNORM (86) -> R8G8B8A8_UNORM (28)
-    // - R9G9B9E5_SHAREDEXP (67) -> R16G16B16A16_FLOAT (10) (preserves 10-bit mantissa
-    //   and 2^-24 low-light HDR precision; falls back to R11G11B10_FLOAT if unsupported).
+    // - R9G9B9E5_SHAREDEXP (67) -> R11G11B10_FLOAT (26) (preserves unsigned non-negative
+    //   channel clamping semantics of RGB9E5; falls back to R16G16B16A16_FLOAT if unsupported).
     bool standInPromoted = false;
     if ((native.Format == DXGI_FORMAT_B4G4R4A4_UNORM ||
          native.Format == DXGI_FORMAT_B5G5R5A1_UNORM) &&
@@ -562,13 +562,13 @@ inline D3D12_RESOURCE_DESC SanitizeScarlettResourceDesc(
         const bool hasRt = ok && ((r9Support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0);
         const bool hasUav = ok && SupportsTypedUavStore(r9Support);
         if ((wantRt && !hasRt) || (wantUav && !hasUav)) {
-            D3D12_FEATURE_DATA_FORMAT_SUPPORT f16Support{};
-            const bool f16Ok = QueryFormatSupport(device, DXGI_FORMAT_R16G16B16A16_FLOAT, f16Support);
-            const bool f16HasRt = f16Ok && ((f16Support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0);
-            const bool f16HasUav = f16Ok && SupportsTypedUavStore(f16Support);
-            native.Format = ((!wantRt || f16HasRt) && (!wantUav || f16HasUav))
-                ? DXGI_FORMAT_R16G16B16A16_FLOAT
-                : DXGI_FORMAT_R11G11B10_FLOAT;
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT r11Support{};
+            const bool r11Ok = QueryFormatSupport(device, DXGI_FORMAT_R11G11B10_FLOAT, r11Support);
+            const bool r11HasRt = r11Ok && ((r11Support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0);
+            const bool r11HasUav = r11Ok && SupportsTypedUavStore(r11Support);
+            native.Format = ((!wantRt || r11HasRt) && (!wantUav || r11HasUav))
+                ? DXGI_FORMAT_R11G11B10_FLOAT
+                : DXGI_FORMAT_R16G16B16A16_FLOAT;
             formatPromoted = true;
             standInPromoted = true;
         }

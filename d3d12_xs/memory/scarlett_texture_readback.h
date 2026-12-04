@@ -105,9 +105,17 @@ struct PlacedBufferReadbackStats {
     UINT64 rejectedTooLarge = 0ull;
 };
 
+struct PlacedBufferReadbackProfTicks {
+    UINT64 mapTicks = 0ull;
+    UINT64 diffTicks = 0ull;
+    UINT64 verifyTicks = 0ull;
+    UINT64 writeTicks = 0ull;
+};
+
 void NotePlacedBufferReadbackQueued() noexcept;
 void NotePlacedBufferReadbackRejectedTooLarge() noexcept;
 PlacedBufferReadbackStats SnapshotPlacedBufferReadbackStats() noexcept;
+PlacedBufferReadbackProfTicks SnapshotPlacedBufferReadbackProfTicks() noexcept;
 
 // S_FALSE selects the existing native copy path. A successful prepare records
 // no commands. The title must keep address-backed allocations live through

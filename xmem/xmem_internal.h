@@ -739,6 +739,7 @@ struct XMemState {
     std::atomic<ULONG_PTR> nextPfn{0x10000u};
 
     std::atomic<UINT64> activeMappedPages{0};
+    std::atomic<uint64_t> externalActiveMappingCount{0ull};
     std::atomic<UINT64> liveHeapAllocCount{0};
     std::atomic<UINT64> physicalLivePageCount{0};
     std::atomic<UINT64> conventionalCurrentBytes{0};
@@ -984,6 +985,10 @@ int8_t RegisterFastPlaceholderPoolLocked(
 void UnregisterFastPlaceholderPoolLocked(uintptr_t baseAddr) noexcept;
 void NoteNonFastPlaceholderPoolAddedLocked() noexcept;
 void NoteNonFastPlaceholderPoolRemovedLocked() noexcept;
+void NoteExternalActiveMappingDeltaLocked(XMemState& state, int delta) noexcept;
+bool IsRangeDisjointFromAllMappedAndPlaceholdersLockFree(
+    const XMemState& state, uintptr_t start, uintptr_t end) noexcept;
+void FinalizeEmptyDeferredRegionsUnlocking(XMemState& state, SrwUniqueLock& mapGuard) noexcept;
 void SetFastPoolMappedBitsLocked(
     uintptr_t ownerRegionBase,
     uintptr_t viewAddr,

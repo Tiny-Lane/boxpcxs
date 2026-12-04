@@ -456,7 +456,9 @@ struct TranslatedGraphicsSkipBreakdown {
     ID3D12Resource* argumentBuffer, UINT64 argumentBufferOffset,
     ID3D12Resource* countBuffer, UINT64 countBufferOffset,
     bool isMesh, bool isIndexed, TranslatedDrawCounters& counters,
-    const char** outSkipReason = nullptr) noexcept;
+    const char** outSkipReason = nullptr,
+    bool clampDispatchedPso = true,
+    bool signatureMutatesState = true) noexcept;
 
 // Lightweight fixed-state + pack-entry snapshot stored when a Scarlett graphics/mesh
 // PSO is registered. Zero DXIL reads, zero root signature creation, and zero native

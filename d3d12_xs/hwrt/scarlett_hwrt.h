@@ -117,6 +117,12 @@ struct HwRtTelemetrySnapshot {
     uint64_t bindHits = 0ull;
     uint64_t bindDummyFallback = 0ull;
     uint64_t bindFails = 0ull;
+    uint64_t blasGeomsBuilt = 0ull;
+    uint64_t blasGeomsSkipped = 0ull;
+    uint64_t blasEmptySkipped = 0ull;
+    uint64_t blasFixupRollbacks = 0ull;
+    uint64_t tlasRemapTableDrops = 0ull;
+    uint64_t deferredBlasPending = 0ull;
 };
 
 // Runtime feature gates & device capability queries.

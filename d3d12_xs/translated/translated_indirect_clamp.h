@@ -85,6 +85,7 @@ public:
         UINT64 countOffsetBytes = 0ull;
         bool writeCountToScratch = false;
         bool syncSourceUavBeforeRead = false;
+        bool targetedSourceUavBarrier = false;
         UINT countRecordBase = 0u;
         UINT dispatchFlags = 0u;
         std::array<UINT, 3> threadGroupSize{1u, 1u, 1u};
@@ -236,6 +237,66 @@ public:
         bool TakePendingMergedExec(PendingMergedExec& outFlushed) noexcept;
         bool HasPendingMergedExec() const noexcept { return pendingMergedExec_.count > 0u; }
 
+        // Per-list UAV-sync tracking to avoid redundant global MakeUavBarrier(nullptr)
+        // pipeline drains between consecutive read-only indirect mesh/graphics clamp batches.
+        void NoteGlobalUavBarrierEmitted(UINT64 barrierEpoch) noexcept
+        {
+            hasGlobalUavSync_ = true;
+            syncedBarrierEpoch_ = barrierEpoch;
+            dirtyUavSyncOverflow_ = false;
+            dirtyUavSyncCount_ = 0u;
+        }
+        void NoteResourceUavBarrierEmitted(const ID3D12Resource* resource) noexcept
+        {
+            if (!resource) {
+                dirtyUavSyncOverflow_ = false;
+                dirtyUavSyncCount_ = 0u;
+                return;
+            }
+            for (UINT i = 0u; i < dirtyUavSyncCount_; ++i) {
+                if (dirtyUavSyncResources_[i] == resource) {
+                    dirtyUavSyncResources_[i] = dirtyUavSyncResources_[--dirtyUavSyncCount_];
+                    return;
+                }
+            }
+        }
+        void NotePotentialResourceUavWrite(const ID3D12Resource* resource) noexcept
+        {
+            if (!resource) {
+                dirtyUavSyncOverflow_ = true;
+                return;
+            }
+            for (UINT i = 0u; i < dirtyUavSyncCount_; ++i) {
+                if (dirtyUavSyncResources_[i] == resource) return;
+            }
+            if (dirtyUavSyncCount_ < dirtyUavSyncResources_.size()) {
+                dirtyUavSyncResources_[dirtyUavSyncCount_++] = resource;
+            } else {
+                dirtyUavSyncOverflow_ = true;
+            }
+        }
+        bool NeedsSourceUavSync(
+            UINT64 barrierEpoch,
+            bool externalNativeUnwrapActive,
+            const ID3D12Resource* src,
+            const ID3D12Resource* cnt,
+            bool& outNeedsGlobal) const noexcept
+        {
+            outNeedsGlobal = false;
+            if (!hasGlobalUavSync_ || syncedBarrierEpoch_ != barrierEpoch ||
+                dirtyUavSyncOverflow_ || externalNativeUnwrapActive) {
+                outNeedsGlobal = true;
+                return true;
+            }
+            for (UINT i = 0u; i < dirtyUavSyncCount_; ++i) {
+                if ((src && dirtyUavSyncResources_[i] == src) ||
+                    (cnt && dirtyUavSyncResources_[i] == cnt)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
     private:
         friend class ScarlettIndirectClampPass;
         struct LiveBatchInputKey {
@@ -352,6 +413,11 @@ public:
         UINT64 retainedGeneration_ = 0ull;
         D3D12_RESOURCE_STATES argumentState_ = D3D12_RESOURCE_STATE_COMMON;
         PendingMergedExec pendingMergedExec_{};
+        bool hasGlobalUavSync_ = false;
+        bool dirtyUavSyncOverflow_ = false;
+        UINT64 syncedBarrierEpoch_ = 0ull;
+        std::array<const ID3D12Resource*, 16u> dirtyUavSyncResources_{};
+        UINT dirtyUavSyncCount_ = 0u;
         std::unique_ptr<LiveBatchState> liveBatch_;
     };
 
@@ -414,11 +480,17 @@ private:
 
     HRESULT CreateListScratch(UINT capacityBytes, ListScratch& scratch) noexcept;
     HRESULT EnsureBatchPipeline() noexcept;
-    // Emits VA-safe global nullptr UAV barrier whenever syncSourceUavBeforeRead is true.
+    // Emits either a targeted UAV barrier on known dirty UAV inputs or a VA-safe global
+    // nullptr UAV barrier whenever syncSourceUavBeforeRead is true.
     bool BeginClampDispatch(
         ID3D12GraphicsCommandList* list,
         ListScratch& scratch,
-        bool syncSourceUavBeforeRead) noexcept;
+        bool syncSourceUavBeforeRead,
+        bool targetedSourceUavBarrier = false,
+        ID3D12Resource* targetedSrc = nullptr,
+        bool targetedSrcAllowUav = false,
+        ID3D12Resource* targetedCount = nullptr,
+        bool targetedCountAllowUav = false) noexcept;
     void EndClampDispatch(ID3D12GraphicsCommandList* list, ListScratch& scratch) noexcept;
     HRESULT EnsureBatchJobTableCapacity(ListScratch& scratch, UINT byteCount) noexcept;
     HRESULT AllocateBatchJobTableSlice(

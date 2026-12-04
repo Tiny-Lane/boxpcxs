@@ -2,6 +2,7 @@
 
 #include "../../memory/scarlett_mapped_identity.h"
 #include "../../scarlett_compute_binding.h"
+#include "../../uma_upload/uma_upload_memory.h"
 
 #include <algorithm>
 #include <array>
@@ -350,15 +351,21 @@ bool RevalidateRoBlocksBatch(
             ++b;
             continue;
         }
+        const bool batchableAlias =
+            (blk.aliasCount == 1u && blk.peerPage == 0ull) ||
+            (blk.aliasCount == 2u && blk.peerPage >= 0x10000ull);
         if (blk.physicalId != 0ull && curXmemGen != 0ull &&
             blk.observedGlobalMapGen < curXmemGen &&
-            blk.aliasCount == 1u && blk.peerPage == 0ull && blk.aliasSetHash != 0ull) {
+            batchableAlias && blk.aliasSetHash != 0ull) {
             size_t runLen = 0u;
             const UINT64 runStartPage = blk.primaryPage;
             while (b + runLen < limit && runLen < kBatchMax) {
                 const auto& nb = roBlocks[b + runLen];
+                const bool nbBatchable =
+                    (nb.aliasCount == 1u && nb.peerPage == 0ull) ||
+                    (nb.aliasCount == 2u && nb.peerPage >= 0x10000ull);
                 if (nb.armed != 1u || nb.physicalId == 0ull ||
-                    nb.aliasCount != 1u || nb.peerPage != 0ull || nb.aliasSetHash == 0ull ||
+                    !nbBatchable || nb.aliasSetHash == 0ull ||
                     nb.roEpoch == 0ull || nb.observedGlobalMapGen >= curXmemGen ||
                     nb.primaryPage != runStartPage + (static_cast<UINT64>(runLen) << kLargePageShift)) {
                     break;
@@ -366,7 +373,7 @@ bool RevalidateRoBlocksBatch(
                 checkBatch[runLen] = RoGuard::ContiguousXmemCheckBlock{
                     nb.primaryPage, nb.pfnSlot, nb.roEpoch,
                     nb.physicalId, nb.sectionMapEpoch, nb.aliasSetHash,
-                    nb.observedGlobalMapGen};
+                    nb.observedGlobalMapGen, nb.peerPage, static_cast<uint32_t>(nb.aliasCount)};
                 ++runLen;
             }
             if (runLen >= 2u) {
@@ -647,6 +654,10 @@ UmaBufferRefreshResult SyncBufferRangeNow(
 
     if (!ctx.forceRescan) {
         std::shared_lock<std::shared_mutex> sharedLock(rec->syncMutex);
+        if (!rec->alive.load(std::memory_order_acquire) || rec->nativeBuffer != nativeBuffer) {
+            result.status = UmaBufferRefreshStatus::SkippedInvalid;
+            return result;
+        }
         if (rec->initialized.load(std::memory_order_acquire) &&
             rec->titleBaseAddr == titleBaseAddr &&
             rec->backingBytes == backingBytes) {
@@ -822,6 +833,10 @@ UmaBufferRefreshResult SyncBufferRangeNow(
     }
 
     std::unique_lock<std::shared_mutex> exclLock(rec->syncMutex);
+    if (!rec->alive.load(std::memory_order_acquire) || rec->nativeBuffer != nativeBuffer) {
+        result.status = UmaBufferRefreshStatus::SkippedInvalid;
+        return result;
+    }
 
     const bool hasValidCmdListForDefault =
         ctx.deferGpuCopyToPrologue ||
@@ -1159,10 +1174,11 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     static_cast<uintptr_t>(spanEnd),
                     static_cast<uintptr_t>(rec->xmemVadBase)};
                 const UINT64 wwStart = profEnabled ? UmaQpcNow() : 0ull;
+                uint64_t singleWwSyscalls = 0ull;
                 bool singleDrainOk = true;
                 effectiveDrainEpoch = GetWriteWatchJournal().DrainXmemRangesToRadix(
                     std::span<const pc_compat::ScarlettWriteWatchJournal::XmemPageRange>(&singleSpan, 1u),
-                    nullptr, nullptr, &singleDrainOk);
+                    &singleWwSyscalls, nullptr, &singleDrainOk);
                 if (!singleDrainOk) {
                     // Backing MEM_PRIVATE WriteWatch region was freed/remapped: reclassify next pass.
                     rec->domain = SyncDomain::Unclassified;
@@ -1175,6 +1191,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     fallbackWwTicks = UmaQpcNow() - wwStart;
                     g_stats.profRangeWwTicks.fetch_add(fallbackWwTicks, std::memory_order_relaxed);
                     g_stats.profWwCalls.fetch_add(1ull, std::memory_order_relaxed);
+                    g_stats.profWwSyscalls.fetch_add(singleWwSyscalls, std::memory_order_relaxed);
                 }
             }
         }
@@ -1456,21 +1473,28 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         roLoopFirstBlk = firstBlk;
         roLoopLastBlk = lastBlk;
 
-        // Pre-query radix max once across the entire referenced span for contiguous
-        // non-streaming buffers so clean blocks skip per-block radix tree traversals.
+        // Pre-query radix max once across the entire referenced span for non-streaming
+        // buffers so clean blocks skip per-block radix tree traversals (even for partially
+        // committed pools where rec->cpuBaseAddr == 0ull).
         bool haveSpanRadixMax = false;
+        bool haveSpanTitleRadixMax = false;
         UINT64 spanRadixMax = 0ull;
-        if (!isStreaming && rec->cpuBaseAddr >= 0x10000ull && firstBlk <= lastBlk) {
+        if (!isStreaming && firstBlk <= lastBlk) {
             const UINT64 spanStartPage = rec->roBasePage + (static_cast<UINT64>(firstBlk) << kLargePageShift);
             const UINT64 spanEndPage = rec->roBasePage + (static_cast<UINT64>(lastBlk + 1u) << kLargePageShift);
-            const UINT64 spanBufBegin = (spanStartPage > rec->titleBaseAddr)
-                ? (spanStartPage - rec->titleBaseAddr) : 0ull;
-            const UINT64 spanBufEnd = (spanEndPage > rec->titleBaseAddr)
-                ? (std::min)(rec->effectiveSpan, spanEndPage - rec->titleBaseAddr) : 0ull;
-            if (spanBufEnd > spanBufBegin) {
-                spanRadixMax = QueryRangeRadixMax(
-                    radix, rec->titleBaseAddr, rec->cpuBaseAddr, spanBufBegin, spanBufEnd - spanBufBegin);
-                haveSpanRadixMax = true;
+            if (rec->cpuBaseAddr >= 0x10000ull) {
+                const UINT64 spanBufBegin = (spanStartPage > rec->titleBaseAddr)
+                    ? (spanStartPage - rec->titleBaseAddr) : 0ull;
+                const UINT64 spanBufEnd = (spanEndPage > rec->titleBaseAddr)
+                    ? (std::min)(rec->effectiveSpan, spanEndPage - rec->titleBaseAddr) : 0ull;
+                if (spanBufEnd > spanBufBegin) {
+                    spanRadixMax = QueryRangeRadixMax(
+                        radix, rec->titleBaseAddr, rec->cpuBaseAddr, spanBufBegin, spanBufEnd - spanBufBegin);
+                    haveSpanRadixMax = true;
+                }
+            } else if (spanEndPage > spanStartPage && spanStartPage >= 0x10000ull) {
+                spanRadixMax = radix.RangeMaxEpoch(spanStartPage, spanEndPage - spanStartPage);
+                haveSpanTitleRadixMax = true;
             }
         }
 
@@ -1484,8 +1508,8 @@ UmaBufferRefreshResult SyncBufferRangeNow(
 
         // Adaptive RO-guard stability policy on the submit-deferred production path:
         // - Any block that previously faulted or was disarmed by readback must survive
-        //   exponentially increasing clean passes (2, 4, 8, 16) before re-arming,
-        //   eliminating VirtualProtect + VEH fault ping-pong on hot ring/dynamic buffers.
+        //   exponentially increasing clean passes (2, 4, 8) before re-arming, balancing
+        //   VirtualProtect avoidance on hot buffers against over-hashing cold-after-fault blocks.
         // - Small (<= 256 KiB) virgin CPU buffers require 1 clean pass.
         // - Large (> 256 KiB) virgin static & GPU-written buffers arm immediately in 8 MiB runs.
         const bool isGpuWholeProtected = (gpuWhole && respectGpuWritten && !ctx.forceRescan);
@@ -1495,7 +1519,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                 return 0u;
             }
             if (blk.faultBackoff > 0u) {
-                const uint32_t shift = (std::min<uint32_t>)(static_cast<uint32_t>(blk.faultBackoff - 1u), 4u);
+                const uint32_t shift = (std::min<uint32_t>)(static_cast<uint32_t>(blk.faultBackoff - 1u), 2u);
                 return static_cast<uint8_t>(2u << shift);
             }
             if (rec->roBlocks.size() <= 4u && !isGpuWholeProtected) {
@@ -1506,9 +1530,17 @@ UmaBufferRefreshResult SyncBufferRangeNow(
 
         for (size_t b = firstBlk; b <= lastBlk; ++b) {
             const UINT64 titlePage = rec->roBasePage + (static_cast<UINT64>(b) << kLargePageShift);
+            auto& roBlk = rec->roBlocks[b];
             UINT64 canonPage = titlePage;
             UINT64 cpuAliasPage = 0ull;
-            ResolveBlockAliasPages(*rec, isStreaming, titlePage, canonPage, cpuAliasPage);
+            if (!isStreaming && roBlk.armed == 1u && roBlk.primaryPage >= 0x10000ull) {
+                // Already-armed non-streaming block: reuse stored armed primary/peer pages
+                // directly instead of calling TranslateScarlettUmaAlias (XMem query) per block.
+                canonPage = titlePage;
+                cpuAliasPage = roBlk.primaryPage;
+            } else {
+                ResolveBlockAliasPages(*rec, isStreaming, titlePage, canonPage, cpuAliasPage);
+            }
 
             const UINT64 blkBufBegin = (titlePage > rec->titleBaseAddr)
                 ? (titlePage - rec->titleBaseAddr)
@@ -1524,10 +1556,23 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             }
 
             const UINT64 blkSynced = GetBlockSyncedEpoch(*rec, b);
-            const UINT64 blkRadixMax = (haveSpanRadixMax && blkSynced > 0ull && spanRadixMax <= blkSynced)
+            const bool spanDirectClean =
+                (blkSynced > 0ull && spanRadixMax <= blkSynced) &&
+                (haveSpanRadixMax ||
+                 (haveSpanTitleRadixMax && !isStreaming && canonPage == titlePage &&
+                  (cpuAliasPage == 0ull || cpuAliasPage == titlePage) &&
+                  (roBlk.armed != 1u || roBlk.peerPage == 0ull)));
+            UINT64 blkRadixMax = spanDirectClean
                 ? spanRadixMax
                 : QueryBlockRadixMax(radix, titlePage, canonPage, cpuAliasPage);
-            auto& roBlk = rec->roBlocks[b];
+            if (!spanDirectClean && !isStreaming && roBlk.armed == 1u &&
+                roBlk.peerPage >= 0x10000ull && roBlk.peerPage != titlePage &&
+                roBlk.peerPage != canonPage && roBlk.peerPage != cpuAliasPage) {
+                const UINT64 peerEp = radix.RangeMaxEpoch(roBlk.peerPage, kTitlePageBytes);
+                if (peerEp > blkRadixMax) {
+                    blkRadixMax = peerEp;
+                }
+            }
 
             // GpuOnly 0-cost skip (woken up ONLY by DirectStorage MarkDirectStorageDirtyRange).
             if (isStreaming) {
@@ -1575,10 +1620,13 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             bool roFaultedThisBlock = false;
             RoBlockState candidateRo{};
             if (roBlk.armed == 1u && !ctx.forceRescan) {
-                if (roBlk.physicalId != 0ull && curXmemGen != 0ull &&
-                    roBlk.observedGlobalMapGen < curXmemGen &&
-                    roBlk.aliasCount == 1u && roBlk.peerPage == 0ull &&
-                    roBlk.aliasSetHash != 0ull) {
+                const bool needsXmemReval =
+                    (roBlk.physicalId != 0ull && curXmemGen != 0ull &&
+                     roBlk.observedGlobalMapGen < curXmemGen);
+                const bool batchableAlias =
+                    (roBlk.aliasCount == 1u && roBlk.peerPage == 0ull) ||
+                    (roBlk.aliasCount == 2u && roBlk.peerPage >= 0x10000ull);
+                if (needsXmemReval && batchableAlias && roBlk.aliasSetHash != 0ull) {
                     const UINT64 revalStart = profEnabled ? UmaQpcNow() : 0ull;
                     static_cast<void>(RevalidateRoBlocksBatch(
                         rec->roBlocks, b, (std::min)(lastBlk + 1u, b + kRoBatchMax),
@@ -1587,7 +1635,14 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                         g_stats.profRoRevalTicks.fetch_add(UmaQpcNow() - revalStart, std::memory_order_relaxed);
                     }
                 }
+                const bool stillNeedsReval =
+                    (roBlk.physicalId != 0ull && curXmemGen != 0ull &&
+                     roBlk.observedGlobalMapGen < curXmemGen);
+                const UINT64 singleRevalStart = (profEnabled && stillNeedsReval) ? UmaQpcNow() : 0ull;
                 const bool roClean = IsRoBlockStillClean(roBlk, roGuard, curXmemGen);
+                if (profEnabled && stillNeedsReval) {
+                    g_stats.profRoRevalTicks.fetch_add(UmaQpcNow() - singleRevalStart, std::memory_order_relaxed);
+                }
                 const bool radixClean = (blkSynced > 0ull && blkRadixMax <= blkSynced);
                 if (roClean && radixClean) {
                     g_stats.roGuardCleanSkips.fetch_add(1ull, std::memory_order_relaxed);
@@ -1824,7 +1879,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             // Sample post-arm radix watermark BEFORE reading bytes so any subsequent
             // DirectStorage write receives a strictly newer epoch.
             const UINT64 postArmRadixEpoch = (std::max)(
-                (haveSpanRadixMax && !armedBeforeRead && blkSynced > 0ull && spanRadixMax <= blkSynced)
+                (spanDirectClean && !armedBeforeRead)
                     ? spanRadixMax
                     : QueryBlockRadixMax(radix, titlePage, canonPage, cpuAliasPage),
                 1ull);
@@ -1874,6 +1929,20 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                 roFaultedThisBlock &&
                 (roBlk.primaryPage >= 0x10000ull) &&
                 roGuard.QueryPageState(roBlk.primaryPage).faultCooldownActive;
+            // Single 64 KiB block probe instead of up to 16 per-4 KiB XMem/VirtualQuery
+            // probes, paired with zero-copy direct streaming CRC32C on already-hashed
+            // pages (copying into tls.pageReadBuf ONLY when a page's hash actually changed).
+            const UINT64 scanSpanStartOff = static_cast<UINT64>(pFirst) << kSmallPageShift;
+            const UINT64 scanSpanEndOff = (std::min)(
+                rec->effectiveSpan, static_cast<UINT64>(pLast + 1u) << kSmallPageShift);
+            pc_compat::uma_upload::UmaRangeProbeResult blockProbe{};
+            if (scanSpanEndOff > scanSpanStartOff &&
+                (scanSpanEndOff - scanSpanStartOff) <= kTitlePageBytes &&
+                scanSpanStartOff <= UINT64_MAX - rec->titleBaseAddr) {
+                blockProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
+                    rec->titleBaseAddr + scanSpanStartOff,
+                    static_cast<size_t>(scanSpanEndOff - scanSpanStartOff));
+            }
             for (size_t p = pFirst; p <= pLast; ++p) {
                 ++totalPagesInspected;
                 const UINT64 pageOff = static_cast<UINT64>(p) << kSmallPageShift;
@@ -1891,23 +1960,82 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     ++gpuSkippedPages;
                     continue;
                 }
-                if (!ReadTitleUmaRange(
-                        rec->titleBaseAddr + pageOff, tls.pageReadBuf.data(), static_cast<size_t>(pageLen))) {
-                    blockReadFailed = true;
-                    anyRoReadFailed = true;
-                    continue;
+                const bool hadHash = rec->HasSubPageHash(p);
+                bool hasNonZero = false;
+                UINT64 h = 0ull;
+                bool readAndHashed = false;
+                if (blockProbe.readable && blockProbe.cpuVa >= 0x10000ull) {
+                    const UINT64 pageCpuVa = blockProbe.cpuVa + (pageOff - scanSpanStartOff);
+                    if (hadHash && !ctx.forceRescan) {
+                        if (HashAndProbeCpuUmaRangeGuarded(
+                                pageCpuVa, static_cast<size_t>(pageLen), h, hasNonZero)) {
+                            if (rec->subPageHashes[p] == h) {
+                                ++blockPagesHashed;
+                                if (isStreaming) {
+                                    g_stats.hashFullStreamPages.fetch_add(1ull, std::memory_order_relaxed);
+                                } else {
+                                    g_stats.hashHotSubPages.fetch_add(1ull, std::memory_order_relaxed);
+                                    g_stats.hashFullNonStreamPages.fetch_add(1ull, std::memory_order_relaxed);
+                                }
+                                g_stats.hashSkips.fetch_add(1ull, std::memory_order_relaxed);
+                                continue;
+                            }
+                            // Hash changed: snapshot exact bytes into tls.pageReadBuf and hash
+                            // the staged snapshot so pendingSubHashes always matches uploaded bytes.
+                            if (CopyCpuUmaRangeGuarded(
+                                    pageCpuVa, tls.pageReadBuf.data(), static_cast<size_t>(pageLen))) {
+                                h = HashAndProbePage(
+                                    tls.pageReadBuf.data(), static_cast<size_t>(pageLen), hasNonZero);
+                                readAndHashed = true;
+                            } else {
+                                pc_compat::uma_upload_detail::InvalidateUmaIntervalCacheSlot(
+                                    rec->titleBaseAddr + pageOff);
+                                if (pageCpuVa != rec->titleBaseAddr + pageOff) {
+                                    pc_compat::uma_upload_detail::InvalidateUmaIntervalCacheSlot(pageCpuVa);
+                                }
+                                blockProbe.readable = false;
+                            }
+                        } else {
+                            pc_compat::uma_upload_detail::InvalidateUmaIntervalCacheSlot(
+                                rec->titleBaseAddr + pageOff);
+                            if (pageCpuVa != rec->titleBaseAddr + pageOff) {
+                                pc_compat::uma_upload_detail::InvalidateUmaIntervalCacheSlot(pageCpuVa);
+                            }
+                            blockProbe.readable = false;
+                        }
+                    } else {
+                        if (CopyCpuUmaRangeGuarded(
+                                pageCpuVa, tls.pageReadBuf.data(), static_cast<size_t>(pageLen))) {
+                            h = HashAndProbePage(
+                                tls.pageReadBuf.data(), static_cast<size_t>(pageLen), hasNonZero);
+                            readAndHashed = true;
+                        } else {
+                            pc_compat::uma_upload_detail::InvalidateUmaIntervalCacheSlot(
+                                rec->titleBaseAddr + pageOff);
+                            if (pageCpuVa != rec->titleBaseAddr + pageOff) {
+                                pc_compat::uma_upload_detail::InvalidateUmaIntervalCacheSlot(pageCpuVa);
+                            }
+                            blockProbe.readable = false;
+                        }
+                    }
+                }
+                if (!readAndHashed) {
+                    if (!ReadTitleUmaRange(
+                            rec->titleBaseAddr + pageOff, tls.pageReadBuf.data(), static_cast<size_t>(pageLen))) {
+                        blockReadFailed = true;
+                        anyRoReadFailed = true;
+                        continue;
+                    }
+                    h = HashAndProbePage(
+                        tls.pageReadBuf.data(), static_cast<size_t>(pageLen), hasNonZero);
                 }
                 ++blockPagesHashed;
-                bool hasNonZero = false;
-                const UINT64 h = HashAndProbePage(
-                    tls.pageReadBuf.data(), static_cast<size_t>(pageLen), hasNonZero);
                 if (isStreaming) {
                     g_stats.hashFullStreamPages.fetch_add(1ull, std::memory_order_relaxed);
                 } else {
                     g_stats.hashHotSubPages.fetch_add(1ull, std::memory_order_relaxed);
                     g_stats.hashFullNonStreamPages.fetch_add(1ull, std::memory_order_relaxed);
                 }
-                const bool hadHash = rec->HasSubPageHash(p);
                 if (hadHash && rec->subPageHashes[p] == h && !ctx.forceRescan) {
                     g_stats.hashSkips.fetch_add(1ull, std::memory_order_relaxed);
                     continue;
@@ -1995,6 +2123,9 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         const UINT64 rawLoopTicks = UmaQpcNow() - loopStartTicks;
         const UINT64 netLoopTicks = (rawLoopTicks >= fallbackWwTicks) ? (rawLoopTicks - fallbackWwTicks) : 0ull;
         g_stats.profRangeLoopTicks.fetch_add(netLoopTicks, std::memory_order_relaxed);
+        if (!ranRoDomain) {
+            g_stats.profRangeLoopWwTicks.fetch_add(netLoopTicks, std::memory_order_relaxed);
+        }
     }
 
     const auto commitState = [&]() noexcept {
@@ -2091,7 +2222,11 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                         const UINT64 titlePage = rec->roBasePage + (static_cast<UINT64>(b) << kLargePageShift);
                         UINT64 canonPage = titlePage;
                         UINT64 aliasPage = 0ull;
-                        ResolveBlockAliasPages(*rec, isStreamDom, titlePage, canonPage, aliasPage);
+                        if (!isStreamDom && blk.armed == 1u && blk.primaryPage >= 0x10000ull) {
+                            aliasPage = blk.primaryPage;
+                        } else {
+                            ResolveBlockAliasPages(*rec, isStreamDom, titlePage, canonPage, aliasPage);
+                        }
                         if (canonPage >= 0x10000ull && canonPage != titlePage) {
                             if (canonPage < minCanon) minCanon = canonPage;
                             if (canonPage > maxCanon) maxCanon = canonPage;
@@ -2263,7 +2398,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
 
     if (ctx.deferGpuCopyToPrologue) {
         if (!EnqueueUmaBufferPrologueCopies(
-                device, nativeBuffer, stagingRes.Get(), stagingOffset, tls.dirtySlices)) {
+                device, rec, nativeBuffer, stagingRes.Get(), stagingOffset, tls.dirtySlices)) {
             g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
             result.status = UmaBufferRefreshStatus::Error;
             return result;
@@ -2489,7 +2624,9 @@ void SyncDeferredUmaBuffersForLists(
             continue;
         }
         std::shared_lock<std::shared_mutex> sl(rec->syncMutex);
-        if (rec->domain != SyncDomain::XmemWriteWatch ||
+        if (!rec->alive.load(std::memory_order_acquire) ||
+            rec->nativeBuffer != ref.nativeBuffer ||
+            rec->domain != SyncDomain::XmemWriteWatch ||
             rec->cpuBaseAddr < 0x10000ull ||
             rec->effectiveSpan == 0ull) {
             continue;
@@ -2536,14 +2673,16 @@ void SyncDeferredUmaBuffersForLists(
         } catch (...) {
             tlXmemSpanOk.clear();
         }
+        uint64_t batchWwSyscalls = 0ull;
         drainEpoch = GetWriteWatchJournal().DrainXmemRangesToRadix(
-            tlXmemRanges, nullptr, nullptr, nullptr, tlXmemSpanOk);
+            tlXmemRanges, &batchWwSyscalls, nullptr, nullptr, tlXmemSpanOk);
         if (drainEpoch == 0ull) {
             drainEpoch = pc_compat::UmaPageEpochRadix::SharedInstance().CurrentEpoch();
         }
         if (profEnabled) {
             g_stats.profRangeWwTicks.fetch_add(UmaQpcNow() - wwStart, std::memory_order_relaxed);
             g_stats.profWwCalls.fetch_add(1ull, std::memory_order_relaxed);
+            g_stats.profWwSyscalls.fetch_add(batchWwSyscalls, std::memory_order_relaxed);
         }
     }
 

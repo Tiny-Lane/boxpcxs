@@ -909,15 +909,90 @@ void UnregisterFastPlaceholderPoolLocked(uintptr_t baseAddr) noexcept {
 }
 
 void NoteNonFastPlaceholderPoolAddedLocked() noexcept {
+    const uint64_t topo0 = g_fastPoolTopologyGen.load(std::memory_order_relaxed);
+    g_fastPoolTopologyGen.store(topo0 + 1ull, std::memory_order_release);
     g_nonFastPlaceholderPoolCount.fetch_add(1u, std::memory_order_release);
+    g_fastPoolTopologyGen.store(topo0 + 2ull, std::memory_order_release);
 }
 
 void NoteNonFastPlaceholderPoolRemovedLocked() noexcept {
+    const uint64_t topo0 = g_fastPoolTopologyGen.load(std::memory_order_relaxed);
+    g_fastPoolTopologyGen.store(topo0 + 1ull, std::memory_order_release);
     size_t cur = g_nonFastPlaceholderPoolCount.load(std::memory_order_relaxed);
     while (cur > 0u &&
            !g_nonFastPlaceholderPoolCount.compare_exchange_weak(
                cur, cur - 1u, std::memory_order_release, std::memory_order_relaxed)) {
     }
+    g_fastPoolTopologyGen.store(topo0 + 2ull, std::memory_order_release);
+}
+
+void NoteExternalActiveMappingDeltaLocked(XMemState& state, int delta) noexcept {
+    if (delta == 0) {
+        return;
+    }
+    const uint64_t topo0 = g_fastPoolTopologyGen.load(std::memory_order_relaxed);
+    g_fastPoolTopologyGen.store(topo0 + 1ull, std::memory_order_release);
+    if (delta > 0) {
+        state.externalActiveMappingCount.fetch_add(static_cast<uint64_t>(delta), std::memory_order_release);
+    } else {
+        const uint64_t sub = static_cast<uint64_t>(-delta);
+        uint64_t cur = state.externalActiveMappingCount.load(std::memory_order_relaxed);
+        while (cur > 0ull) {
+            const uint64_t next = (cur >= sub) ? (cur - sub) : 0ull;
+            if (state.externalActiveMappingCount.compare_exchange_weak(
+                    cur, next, std::memory_order_release, std::memory_order_relaxed)) {
+                break;
+            }
+        }
+    }
+    g_fastPoolTopologyGen.store(topo0 + 2ull, std::memory_order_release);
+}
+
+bool IsRangeDisjointFromAllMappedAndPlaceholdersLockFree(
+    const XMemState& state, uintptr_t start, uintptr_t end) noexcept {
+    if (start == 0u || end <= start) {
+        return false;
+    }
+    for (unsigned attempt = 0u; attempt < 4u; ++attempt) {
+        const uint64_t topo1 = g_fastPoolTopologyGen.load(std::memory_order_acquire);
+        if ((topo1 & 1ull) != 0ull) {
+            _mm_pause();
+            continue;
+        }
+        if (g_nonFastPlaceholderPoolCount.load(std::memory_order_acquire) != 0u ||
+            state.externalActiveMappingCount.load(std::memory_order_acquire) != 0ull) {
+            return false;
+        }
+        const uint32_t activeMask = g_fastPoolActiveMask.load(std::memory_order_acquire);
+        bool overlaps = false;
+        if (activeMask != 0u) {
+            const uintptr_t minB = g_fastPoolMinBase.load(std::memory_order_relaxed);
+            const uintptr_t maxE = g_fastPoolMaxEnd.load(std::memory_order_relaxed);
+            if (start < maxE && end > minB) {
+                uint32_t m = activeMask;
+                while (m != 0u) {
+                    const unsigned idx = static_cast<unsigned>(std::countr_zero(m));
+                    m &= (m - 1u);
+                    const uintptr_t sBase = g_fastPools[idx].base.load(std::memory_order_relaxed);
+                    const SIZE_T sSize = g_fastPools[idx].size.load(std::memory_order_relaxed);
+                    if (sBase != 0u && sSize != 0u &&
+                        start < sBase + sSize && end > sBase) {
+                        overlaps = true;
+                        break;
+                    }
+                }
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_fastPoolTopologyGen.load(std::memory_order_acquire) != topo1) {
+            continue;
+        }
+        if (overlaps) {
+            return false;
+        }
+        return state.deferredUnmap.IsOutsidePendingBoundsLockFree(start, end);
+    }
+    return false;
 }
 
 void SetFastPoolMappedBitsLocked(
@@ -2027,6 +2102,7 @@ void XMemState::Shutdown() {
     activeMappings.clear();
     sectionViews.clear();
     activeMappedPages.store(0u, std::memory_order_relaxed);
+    externalActiveMappingCount.store(0ull, std::memory_order_release);
     poolAPfnToVa.clear();
     physicalChunks.clear();
     physicalLivePageCount.store(0u, std::memory_order_relaxed);

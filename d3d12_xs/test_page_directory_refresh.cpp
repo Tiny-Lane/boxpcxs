@@ -2006,6 +2006,10 @@ int main(int argc, char** argv) {
                 const auto roInit = fresh.SnapshotStats();
                 CHECK(roInit.arenaGuardPreArms >= 1u);
                 CHECK(roInit.arenaGuardNonStreamArms >= 1u);
+                // PublishArenaReadback disarms with applyCooldown=true to prevent
+                // Disarm(RW)<->Arm(RO) ping-pong; wait for cooldown before verifying re-arm.
+                CHECK(ScarlettReadOnlyPageGuard::SharedInstance().QueryPageState(rawVa).faultCooldownActive);
+                Sleep(static_cast<DWORD>(ScarlettReadOnlyPageGuard::kReArmCooldownMs + 30ull));
                 CHECK(SUCCEEDED(fresh.PrepareSubmissionUpload(qd.Type, upload, &rawReferences)));
                 if (upload.list) CHECK(submitWaitRo(upload.list.Get(), 1));
                 const auto beforeFast = fresh.SnapshotStats();
@@ -3486,6 +3490,114 @@ int main(int argc, char** argv) {
               translated_shader_cache::DecodePageDirectoryCopyIndex(dropEntry.copyIndexAndFlags) == 0u);
         lazyDir.Shutdown();
         std::puts("PASS: Phase 10.5A ConfigureLazy buffers startup RegisterTitleBuffer calls and backfills on MaterializeLocked");
+    }
+
+    // Phase 11A: Single-pass SSE4.1/SSE2 differential PlacedBufferReadback::Publish()
+    // across unaligned DWORD offsets, >64B clean runs, multi-run updates, and zero-change fast path.
+    {
+        constexpr UINT kSpanBytes = 4096u;
+        constexpr UINT kSpanWords = kSpanBytes / 4u;
+        Allocation sseTitle;
+        sseTitle.ptr = static_cast<uint8_t*>(VirtualAlloc(
+            nullptr, 65536u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        CHECK(sseTitle.ptr != nullptr);
+        const uint64_t sseTitleVa = reinterpret_cast<uint64_t>(sseTitle.ptr);
+
+        D3D12_HEAP_PROPERTIES sseDefHeap{
+            D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_HEAP_PROPERTIES sseRbHeap{
+            D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_RESOURCE_DESC sseDefDesc{
+            D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 65536u, 1u, 1u, 1u,
+            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        D3D12_RESOURCE_DESC sseRbDesc{
+            D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 2u * kSpanBytes, 1u, 1u, 1u,
+            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            D3D12_RESOURCE_FLAG_NONE};
+        ComPtr<ID3D12Resource> sseNative;
+        ComPtr<ID3D12Resource> sseReadback;
+        CHECK(SUCCEEDED(device->CreateCommittedResource(
+            &sseDefHeap, D3D12_HEAP_FLAG_NONE, &sseDefDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(sseNative.GetAddressOf()))));
+        CHECK(SUCCEEDED(device->CreateCommittedResource(
+            &sseRbHeap, D3D12_HEAP_FLAG_NONE, &sseRbDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(sseReadback.GetAddressOf()))));
+
+        auto sseRegistry = ScarlettResourceAddressRegistry::Create();
+        CHECK(sseRegistry != nullptr);
+        ComPtr<ID3D12Resource> sseProxy;
+        CHECK(SUCCEEDED(ScarlettResource::Wrap(
+            sseNative.Get(), sseTitleVa, 65536u, true,
+            IID_PPV_ARGS(sseProxy.GetAddressOf()), sseRegistry)));
+
+        // Populate pre/post readback snapshots in CPU memory (valid readback buffer contents):
+        // mutate specific unaligned DWORD indices separated by >64B clean runs.
+        std::vector<uint32_t> beforeWords(kSpanWords);
+        std::vector<uint32_t> afterWords(kSpanWords);
+        for (UINT i = 0u; i < kSpanWords; ++i) {
+            beforeWords[i] = 0x10000000u + i;
+            afterWords[i] = beforeWords[i];
+        }
+        const UINT dirtyIndices[] = {1u, 3u, 5u, 17u, 18u, 19u, 63u, 255u, 513u, kSpanWords - 1u};
+        for (UINT idx : dirtyIndices) {
+            afterWords[idx] = 0xCAFE0000u | idx;
+        }
+        // Put distinct CPU-modified sentinel words in clean slots that MUST survive differential Publish.
+        std::vector<uint32_t> hostWords = beforeWords;
+        hostWords[0u] = 0xBEEF0000u;
+        hostWords[2u] = 0xBEEF0002u;
+        hostWords[16u] = 0xBEEF0010u;
+        hostWords[20u] = 0xBEEF0014u;
+        hostWords[128u] = 0xBEEF0080u;
+        hostWords[kSpanWords - 2u] = 0xBEEF03FEu;
+        std::memcpy(sseTitle.ptr, hostWords.data(), kSpanBytes);
+
+        // Pass preMappedReadbackBase directly (just like BatchSlabMapper in production!).
+        std::vector<uint32_t> combinedSlab(2u * kSpanWords);
+        std::memcpy(combinedSlab.data(), beforeWords.data(), kSpanBytes);
+        std::memcpy(combinedSlab.data() + kSpanWords, afterWords.data(), kSpanBytes);
+
+        PlacedBufferReadback sseRb{};
+        sseRb.source = sseRb.destination = sseNative;
+        sseRb.titleBuffer = sseProxy;
+        sseRb.titleBacking = sseTitle.ptr;
+        sseRb.destinationOffset = 0ull;
+        sseRb.titlePitch = sseRb.rowBytes = kSpanBytes;
+        sseRb.hostFootprint = {kSpanBytes, {DXGI_FORMAT_UNKNOWN, kSpanBytes, 1u, 1u, kSpanBytes}};
+        sseRb.readback = sseReadback;
+        sseRb.compareBeforeOffset = 0ull;
+        CHECK(sseRb.CaptureMappingGeneration());
+
+        const auto statsBefore = SnapshotPlacedBufferReadbackStats();
+        CHECK(sseRb.Publish(nullptr, nullptr, nullptr,
+                            reinterpret_cast<const std::byte*>(combinedSlab.data())) == S_OK);
+        const auto statsAfter = SnapshotPlacedBufferReadbackStats();
+        CHECK(statsAfter.publishedBytes == statsBefore.publishedBytes + sizeof(dirtyIndices));
+
+        std::vector<uint32_t> actualWords(kSpanWords);
+        std::memcpy(actualWords.data(), sseTitle.ptr, kSpanBytes);
+        for (UINT idx : dirtyIndices) {
+            CHECK(actualWords[idx] == (0xCAFE0000u | idx));
+        }
+        CHECK(actualWords[0u] == 0xBEEF0000u &&
+              actualWords[2u] == 0xBEEF0002u &&
+              actualWords[16u] == 0xBEEF0010u &&
+              actualWords[20u] == 0xBEEF0014u &&
+              actualWords[128u] == 0xBEEF0080u &&
+              actualWords[kSpanWords - 2u] == 0xBEEF03FEu);
+
+        // Zero-change fast path: identical pre/post publishes 0 bytes cleanly.
+        std::memcpy(combinedSlab.data() + kSpanWords, beforeWords.data(), kSpanBytes);
+        const auto zeroBefore = SnapshotPlacedBufferReadbackStats();
+        CHECK(sseRb.Publish(nullptr, nullptr, nullptr,
+                            reinterpret_cast<const std::byte*>(combinedSlab.data())) == S_OK);
+        const auto zeroAfter = SnapshotPlacedBufferReadbackStats();
+        CHECK(zeroAfter.publishedBytes == zeroBefore.publishedBytes &&
+              zeroAfter.published == zeroBefore.published + 1ull);
+        std::puts("PASS: Phase 11A single-pass SSE differential PlacedBufferReadback::Publish and zero-change fast path");
     }
     return 0;
 }

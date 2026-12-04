@@ -168,6 +168,12 @@ private:
     bool BindXmem();
     bool SampleStripe(uintptr_t start, uintptr_t end, bool useXmem,
                       WriteWatchPages& scratch, bool* outHadDirty = nullptr);
+    enum class CleanProbeStatus : uint8_t {
+        Failed = 0u,
+        AllClean = 1u,
+        HasDirty = 2u,
+    };
+    CleanProbeStatus ProbeXmemRangeCleanReadOnly(uintptr_t start, uintptr_t end) noexcept;
     bool SampleMultiStripeXmem(uintptr_t start, uintptr_t end,
                                uint64_t& ioSyscalls, bool* outHadDirty = nullptr);
     void AppendDirtyRanges(uintptr_t start, uintptr_t end, uintptr_t requestedStart,
@@ -369,12 +375,15 @@ public:
         uint64_t sectionMapEpoch = 0ull;
         uint64_t aliasSetHash = 0ull;
         uint64_t observedGlobalMapGen = 0ull;
+        uint64_t peerPage = 0ull;
+        uint32_t aliasCount = 1u;
     };
 
-    // Batched revalidation of up to kMaxBatchArmPages contiguous single-alias
+    // Batched revalidation of up to kMaxBatchArmPages contiguous 1- or 2-alias
     // XMem RO-guarded pages across an XMem mapping generation bump in ONE XMem
-    // lock acquisition. Writes outStillClean[k] = 1 and outNewObservedGen[k]
-    // for every verified clean page. Returns the number of entries checked.
+    // lock acquisition, publishing verified proofs for lock-free sibling reuse.
+    // Writes outStillClean[k] = 1 and outNewObservedGen[k] for every verified
+    // clean page. Returns the number of entries checked.
     [[nodiscard]] size_t VerifyContiguousXmemSingleAliasRunClean(
         std::span<const ContiguousXmemCheckBlock> blocks,
         uint64_t curXmemGen,

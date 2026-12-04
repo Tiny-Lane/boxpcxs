@@ -23,6 +23,7 @@ EXPORTS
     XMemCompatGetMappingGeneration
     XMemCompatOpenStaticGraphicsView
     XMemCompatQueryMappedIdentity
+    XMemCompatQueryMappedIdentityRange
     XMemCompatWriteMappedChecked
     XMemCompatWriteMappedCheckedRuns
     XMemCompatCommitMappedRange

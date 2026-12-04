@@ -347,7 +347,12 @@ ScarlettIndirectClampPass::ListScratch::ListScratch(ListScratch&& other) noexcep
       recordingGeneration_(other.recordingGeneration_),
       retainedGeneration_(other.retainedGeneration_),
       argumentState_(other.argumentState_),
-      pendingMergedExec_(other.pendingMergedExec_)
+      pendingMergedExec_(other.pendingMergedExec_),
+      hasGlobalUavSync_(other.hasGlobalUavSync_),
+      dirtyUavSyncOverflow_(other.dirtyUavSyncOverflow_),
+      syncedBarrierEpoch_(other.syncedBarrierEpoch_),
+      dirtyUavSyncResources_(other.dirtyUavSyncResources_),
+      dirtyUavSyncCount_(other.dirtyUavSyncCount_)
 {
     other.batchJobTableMapped_ = nullptr;
     other.argumentsGpuVa_ = 0ull;
@@ -361,6 +366,10 @@ ScarlettIndirectClampPass::ListScratch::ListScratch(ListScratch&& other) noexcep
     other.retainedGeneration_ = 0ull;
     other.argumentState_ = D3D12_RESOURCE_STATE_COMMON;
     other.pendingMergedExec_ = {};
+    other.hasGlobalUavSync_ = false;
+    other.dirtyUavSyncOverflow_ = false;
+    other.syncedBarrierEpoch_ = 0ull;
+    other.dirtyUavSyncCount_ = 0u;
     other.liveBatch_.reset();
 }
 
@@ -389,6 +398,11 @@ ScarlettIndirectClampPass::ListScratch::operator=(ListScratch&& other) noexcept
     retainedGeneration_ = other.retainedGeneration_;
     argumentState_ = other.argumentState_;
     pendingMergedExec_ = other.pendingMergedExec_;
+    hasGlobalUavSync_ = other.hasGlobalUavSync_;
+    dirtyUavSyncOverflow_ = other.dirtyUavSyncOverflow_;
+    syncedBarrierEpoch_ = other.syncedBarrierEpoch_;
+    dirtyUavSyncResources_ = other.dirtyUavSyncResources_;
+    dirtyUavSyncCount_ = other.dirtyUavSyncCount_;
     liveBatch_.reset();
 
     other.batchJobTableMapped_ = nullptr;
@@ -403,6 +417,10 @@ ScarlettIndirectClampPass::ListScratch::operator=(ListScratch&& other) noexcept
     other.retainedGeneration_ = 0ull;
     other.argumentState_ = D3D12_RESOURCE_STATE_COMMON;
     other.pendingMergedExec_ = {};
+    other.hasGlobalUavSync_ = false;
+    other.dirtyUavSyncOverflow_ = false;
+    other.syncedBarrierEpoch_ = 0ull;
+    other.dirtyUavSyncCount_ = 0u;
     other.liveBatch_.reset();
     return *this;
 }
@@ -477,6 +495,10 @@ void ScarlettIndirectClampPass::ListScratch::ResetRecordingCursors(
     batchJobTableCursorBytes_ = 0u;
     retainedBatchJobTable_ = nullptr;
     pendingMergedExec_ = {};
+    hasGlobalUavSync_ = false;
+    dirtyUavSyncOverflow_ = false;
+    syncedBarrierEpoch_ = 0ull;
+    dirtyUavSyncCount_ = 0u;
     recordingGeneration_ = recordingGeneration;
 }
 
@@ -542,6 +564,7 @@ bool ScarlettIndirectClampPass::ListScratch::LiveBatchTracksResource(
 bool ScarlettIndirectClampPass::ListScratch::InvalidateLiveBatchResource(
     const ID3D12Resource* resource) noexcept
 {
+    NotePotentialResourceUavWrite(resource);
     return InvalidateLiveBatchRange(resource, 0ull, UINT64_MAX);
 }
 
@@ -1293,15 +1316,35 @@ HRESULT ScarlettIndirectClampPass::BeginList(
 bool ScarlettIndirectClampPass::BeginClampDispatch(
     ID3D12GraphicsCommandList* list,
     ListScratch& scratch,
-    bool syncSourceUavBeforeRead) noexcept
+    bool syncSourceUavBeforeRead,
+    bool targetedSourceUavBarrier,
+    ID3D12Resource* targetedSrc,
+    bool targetedSrcAllowUav,
+    ID3D12Resource* targetedCount,
+    bool targetedCountAllowUav) noexcept
 {
-    // Always emit a VA-safe global nullptr UAV barrier whenever any input may
-    // have been produced by an earlier UAV pass (covering aliased placed views,
-    // UmaRootBufferPool windows, and SLOT_MEMORY writers).
-    D3D12_RESOURCE_BARRIER preBarriers[3]{};
+    D3D12_RESOURCE_BARRIER preBarriers[4]{};
     UINT preBarrierCount = 0u;
+    bool emittedGlobalUav = false;
     if (syncSourceUavBeforeRead) {
-        preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(nullptr);
+        if (targetedSourceUavBarrier) {
+            const bool canTargetSrc = !targetedSrc || targetedSrcAllowUav;
+            const bool canTargetCnt = !targetedCount || targetedCount == targetedSrc || targetedCountAllowUav;
+            if (canTargetSrc && canTargetCnt && (targetedSrc || targetedCount)) {
+                if (targetedSrc) {
+                    preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(targetedSrc);
+                }
+                if (targetedCount && targetedCount != targetedSrc) {
+                    preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(targetedCount);
+                }
+            } else {
+                preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(nullptr);
+                emittedGlobalUav = true;
+            }
+        } else {
+            preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(nullptr);
+            emittedGlobalUav = true;
+        }
     }
     if (scratch.argumentState_ != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
         preBarriers[preBarrierCount++] = translated_detail::MakeTransitionBarrier(
@@ -1314,7 +1357,7 @@ bool ScarlettIndirectClampPass::BeginClampDispatch(
             preBarriers[preBarrierCount++] = translated_detail::MakeTransitionBarrier(
                 scratch.budget_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             scratch.budgetInUav_ = true;
-        } else if (!syncSourceUavBeforeRead) {
+        } else if (!emittedGlobalUav) {
             preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(scratch.budget_.Get());
         }
     }
@@ -1500,7 +1543,18 @@ HRESULT ScarlettIndirectClampPass::OpenLiveBatch(
         firstJob.options, info.srcRelOffset, info.dstRelOffset, info.countRelOffset,
         srcSlot, countSlot, 0u);
 
-    const bool inlineResetBudget = BeginClampDispatch(list, scratch, syncSourceUavBeforeRead);
+    const bool targetedUav =
+        syncSourceUavBeforeRead &&
+        firstJob.options.targetedSourceUavBarrier &&
+        extraInputCount == 0u;
+    const bool srcAllowUav =
+        firstJob.options.knownSource.valid && firstJob.options.knownSource.allowUav;
+    const bool cntAllowUav =
+        info.hasCount && firstJob.options.knownCount.valid && firstJob.options.knownCount.allowUav;
+    const bool inlineResetBudget = BeginClampDispatch(
+        list, scratch, syncSourceUavBeforeRead, targetedUav,
+        firstJob.source, srcAllowUav,
+        info.hasCount ? firstJob.count : nullptr, cntAllowUav);
     const UINT headerFlags = inlineResetBudget ? kInternalFlagResetBudget : 0u;
 
     auto* const jobsCpu = static_cast<uint8_t*>(jobTableCpu) + kLiveBatchHeaderBytes;

@@ -957,6 +957,63 @@ int main()
                           cleanPostRadix >= multiPostRadix);
                     CHECK(VirtualFree(multiBuf, 0, MEM_RELEASE));
 
+                    // Phase 11A: Same-VAD bounding read-only clean probe across >= 2 disjoint
+                    // (> 2 MiB kMaxSameVadGapBytes) spans proves all clean in 1 syscall AND
+                    // never falsely resets dirty pages in unqueried gaps.
+                    constexpr SIZE_T kVadTotalBytes = 6u * 1024u * 1024u;
+                    auto* const vadBoundBuf = static_cast<unsigned char*>(
+                        xmemVirtAlloc(nullptr, kVadTotalBytes, MEM_RESERVE | MEM_COMMIT | kXbox64kPages,
+                                      kXboxGraphics40Bit, PAGE_READWRITE));
+                    CHECK(vadBoundBuf != nullptr);
+                    const uintptr_t vadBoundVa = reinterpret_cast<uintptr_t>(vadBoundBuf);
+                    MEMORY_BASIC_INFORMATION vadBoundMbi{};
+                    CHECK(VirtualQuery(vadBoundBuf, &vadBoundMbi, sizeof(vadBoundMbi)) == sizeof(vadBoundMbi));
+                    const uintptr_t vadBoundBase = reinterpret_cast<uintptr_t>(vadBoundMbi.AllocationBase);
+                    CHECK(ResetWriteWatch(vadBoundBuf, kVadTotalBytes) == 0u);
+                    constexpr SIZE_T kSpanSz = 64u * 1024u;
+                    constexpr SIZE_T kStrideSz = 2560u * 1024u; // 2.4375 MiB gap (> 2 MiB merge threshold)
+                    const std::array<pc_compat::ScarlettWriteWatchJournal::XmemPageRange, 3u> vadSpans{{
+                        {vadBoundVa + 0u * kStrideSz, vadBoundVa + 0u * kStrideSz + kSpanSz, vadBoundBase},
+                        {vadBoundVa + 1u * kStrideSz, vadBoundVa + 1u * kStrideSz + kSpanSz, vadBoundBase},
+                        {vadBoundVa + 2u * kStrideSz, vadBoundVa + 2u * kStrideSz + kSpanSz, vadBoundBase},
+                    }};
+                    // All clean: bounding probe handles all 3 disjoint spans in 1 read-only syscall.
+                    uint64_t vadQueried = 0ull, vadDirty = 0ull;
+                    bool vadOk = false;
+                    (void)sharedJournal.DrainXmemRangesToRadix(vadSpans, &vadQueried, &vadDirty, &vadOk);
+                    CHECK(vadOk && vadQueried == 1ull && vadDirty == 0ull);
+
+                    // Write inside the unqueried >2 MiB gap (+1 MiB): Probe(span0..2) sees
+                    // HasDirty (1), sampleRange(span0) is clean (2), and Probe(span1..2) proves
+                    // both remaining spans clean in 1 syscall (3) without resetting the gap!
+                    constexpr SIZE_T kGapOff = 1024u * 1024u;
+                    vadBoundBuf[kGapOff + 16u] = 0x5Au;
+                    vadQueried = 0ull;
+                    vadDirty = 0ull;
+                    vadOk = false;
+                    (void)sharedJournal.DrainXmemRangesToRadix(vadSpans, &vadQueried, &vadDirty, &vadOk);
+                    CHECK(vadOk && vadQueried == 3ull && vadDirty == 0ull);
+                    void* gapPage = nullptr;
+                    ULONG_PTR gapCount = 1u;
+                    DWORD gapGran = 4096u;
+                    CHECK(GetWriteWatch(0u, vadBoundBuf + kGapOff, kSpanSz, &gapPage, &gapCount, &gapGran) == 0u &&
+                          gapCount == 1u && gapPage == vadBoundBuf + kGapOff);
+                    CHECK(ResetWriteWatch(vadBoundBuf + kGapOff, kSpanSz) == 0u);
+
+                    // Write inside queried span 1 (+2.5 MiB + 4 KiB): must be detected and stamped!
+                    vadBoundBuf[kStrideSz + 4096u] = 0xA5u;
+                    const uint64_t radixBeforeSpanDirty =
+                        pc_compat::UmaPageEpochRadix::SharedInstance().CurrentEpoch();
+                    vadQueried = 0ull;
+                    vadDirty = 0ull;
+                    vadOk = false;
+                    (void)sharedJournal.DrainXmemRangesToRadix(vadSpans, &vadQueried, &vadDirty, &vadOk);
+                    CHECK(vadOk && vadDirty >= 1ull &&
+                          pc_compat::UmaPageEpochRadix::SharedInstance().RangeMaxEpoch(
+                              static_cast<uint64_t>(vadBoundVa + kStrideSz + 4096u), 4096ull) > radixBeforeSpanDirty);
+                    CHECK(VirtualFree(vadBoundBuf, 0, MEM_RELEASE));
+                    std::puts("PASS: Phase 11A DrainXmemRangesToRadix same-VAD bounding clean probe preserves unqueried gaps");
+
                     // Phase 10.5A: Uncommitted MEM_RESERVE pages report outSkipUnarmablePages in one shot.
                     if (pc_compat::ScarlettReadOnlyPageGuard::IsEnabled()) {
                         constexpr SIZE_T kResPages = 4u;

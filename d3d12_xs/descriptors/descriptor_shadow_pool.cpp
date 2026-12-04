@@ -136,11 +136,15 @@ ScarlettDescriptorBridge::EnsureOverflowDescriptorCache() const noexcept
 template <typename PredFn>
 bool ScarlettDescriptorBridge::SweepOverflowCacheEntries(
     OverflowDescriptorCache* ov,
-    PredFn&& predicate) noexcept
+    PredFn&& predicate,
+    const uint64_t* stripeMask2,
+    bool bumpSweepSeq) noexcept
 {
     if (!ov) return false;
     ov->activeSweeps.fetch_add(1u, std::memory_order_seq_cst);
-    ov->sweepSeq.fetch_add(1ull, std::memory_order_seq_cst);
+    if (bumpSweepSeq) {
+        ov->sweepSeq.fetch_add(1ull, std::memory_order_seq_cst);
+    }
     struct SweepGuard {
         OverflowDescriptorCache* cache;
         ~SweepGuard() noexcept { cache->activeSweeps.fetch_sub(1u, std::memory_order_release); }
@@ -150,9 +154,9 @@ bool ScarlettDescriptorBridge::SweepOverflowCacheEntries(
     constexpr size_t kBatchCap = 64u;
     bool purgedAny = false;
     std::array<ComPtr<ID3D12Resource>, kBatchCap> retired{};
-    for (uint32_t s = 0u; s < Cache::kStripeCount; ++s) {
+    const auto sweepStripe = [&](uint32_t s) noexcept {
         auto& stripe = ov->stripes[s];
-        if (stripe.activeCount.load(std::memory_order_acquire) == 0u) continue;
+        if (stripe.activeCount.load(std::memory_order_acquire) == 0u) return;
         uint32_t slot = s * kSlotsPerStripe;
         const uint32_t endSlot = slot + kSlotsPerStripe;
         while (slot < endSlot) {
@@ -165,6 +169,7 @@ bool ScarlettDescriptorBridge::SweepOverflowCacheEntries(
                     if (!predicate(e)) continue;
                     if (retiredCount + 7u > kBatchCap) break;
                     ov->preTags[slot].store(0ull, std::memory_order_release);
+                    ov->RemoveEntryFromResIndex(e, s);
                     auto stash = [&](ComPtr<ID3D12Resource>& r) noexcept {
                         if (r) retired[retiredCount++] = std::move(r);
                     };
@@ -185,6 +190,21 @@ bool ScarlettDescriptorBridge::SweepOverflowCacheEntries(
                 retired[i].Reset();
             }
         }
+    };
+    if (stripeMask2 != nullptr) {
+        for (uint32_t w = 0u; w < 2u; ++w) {
+            uint64_t bits = stripeMask2[w];
+            while (bits != 0ull) {
+                const uint32_t bit = static_cast<uint32_t>(std::countr_zero(bits));
+                bits &= bits - 1ull;
+                const uint32_t s = (w << 6u) + bit;
+                if (s < Cache::kStripeCount) sweepStripe(s);
+            }
+        }
+    } else {
+        for (uint32_t s = 0u; s < Cache::kStripeCount; ++s) {
+            sweepStripe(s);
+        }
     }
     return purgedAny;
 }
@@ -195,6 +215,18 @@ bool ScarlettDescriptorBridge::PurgeOverflowResource(
     if (!resource) return false;
     auto* const ov = overflowDescriptorCachePtr_.load(std::memory_order_acquire);
     if (!ov) return false;
+    // Linearize with concurrent 2-step cache fills (which insert into resIndex
+    // BEFORE re-checking sweepSeq with seq_cst). On miss (99.9% of calls), return
+    // immediately with zero stripe locks instead of acquiring all 128 exclusive locks.
+    ov->sweepSeq.fetch_add(1ull, std::memory_order_seq_cst);
+    uint64_t stripeMask[2]{0ull, 0ull};
+    ov->QueryResStripeMask(resource, stripeMask);
+    if (unwrappedAlt && unwrappedAlt != resource) {
+        ov->QueryResStripeMask(unwrappedAlt, stripeMask);
+    }
+    if (stripeMask[0] == 0ull && stripeMask[1] == 0ull) {
+        return false;
+    }
     const auto matchesPtr = [&](const ID3D12Resource* p) noexcept -> bool {
         return p != nullptr && (p == resource || (unwrappedAlt != nullptr && p == unwrappedAlt));
     };
@@ -206,7 +238,7 @@ bool ScarlettDescriptorBridge::PurgeOverflowResource(
                matchesPtr(e.shadowEntry.sourceNativeResource.Get()) ||
                matchesPtr(e.rawTwinShadowEntry.shadowResource.Get()) ||
                matchesPtr(e.rawTwinShadowEntry.sourceNativeResource.Get());
-    });
+    }, stripeMask, /*bumpSweepSeq=*/false);
 }
 
 void ScarlettDescriptorBridge::InvalidateOverflowPendingContentIds(
@@ -237,6 +269,7 @@ void ScarlettDescriptorBridge::ClearOverflowDescriptorCache() const noexcept
     static_cast<void>(SweepOverflowCacheEntries(ov, [](const OverflowDescriptorCache::Entry&) noexcept {
         return true;
     }));
+    ov->ClearResIndex();
 }
 
 // --- Heap lifecycle and non-trivial metadata helpers ---
@@ -733,12 +766,17 @@ void ScarlettDescriptorBridge::ForgetMirroredResource(
     if (!(removedShadow || removedMirror || removedNative)) return;
     // In CPU-copy mirror mode every PendingRaw cache lookup validates the cached
     // MirrorViewRecord generation via IsCpuMirrorTokenLive / IsRecordLiveWithKind,
-    // and ForgetResource already bumped per-slot generations for only the evicted
-    // resource's records. Do not wipe all unrelated PendingRawHistoryStore entries
-    // on routine buffer-slab or texture evictions.
-    const bool needPendingRaw = removedShadow ||
-        (!cpuCopyMirrorEnabled_.load(std::memory_order_acquire) &&
-         (removedNative || removedPendingRawMirror));
+    // ForgetResource already bumped per-slot generations for all records referencing
+    // this resource (including uavShadow.sourceNativeResource), and PurgeOverflowResource
+    // purged all cached overflow entries referencing it. Do not wipe all unrelated
+    // PendingRawHistoryStore / DeferredUmaTex epochs on routine buffer/shadow evictions.
+    const bool mirrorEnabled = cpuCopyMirrorEnabled_.load(std::memory_order_acquire);
+    if (removedShadow && !removedMirror) {
+        if (batched) batch.dirtyRecordEvict = true;
+        else cpuMirrorRecordEvictionEpoch_.fetch_add(1ull, std::memory_order_release);
+    }
+    const bool needPendingRaw = !mirrorEnabled &&
+        (removedShadow || removedNative || removedPendingRawMirror);
     if (batched) {
         batch.dirtyDirectMirror = true;
         if (needPendingRaw) batch.dirtyPendingRaw = true;
@@ -840,6 +878,8 @@ UINT ScarlettDescriptorBridge::CollectUavShadowsForGpuRange(
 ScarlettDescriptorBridge::ScarlettDescriptorBridge(ID3D12Device* device)
     : device_(device)
 {
+    pendingRawVaPointMemo_.reset(
+        new (std::nothrow) std::atomic<uint64_t>[kPendingRawVaPointMemoSlots]{});
     try {
         shadowTwinLifeGuard_ = std::make_shared<int>(0);
     } catch (...) {

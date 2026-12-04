@@ -860,12 +860,124 @@ PVOID WINAPI XMemCompatOpenStaticGraphicsView(UINT64 address, SIZE_T bytes) {
     }
 }
 
+struct XMemCompatPageIdentityEntry {
+    UINT64 cpuVa;
+    UINT64 physicalPfn;
+};
+
 // Internal bridge; caller splits ranges at 64 KiB boundaries.
 int WINAPI XMemCompatQueryMappedIdentity(UINT64 titleVa, UINT64 cpuVa, SIZE_T bytes, UINT64* identity) {
     if (!identity) return -1;
+    *identity = 0ull;
     auto& state = State();
+    if (titleVa != 0ull && titleVa == cpuVa && bytes != 0u &&
+        bytes <= static_cast<SIZE_T>(UINTPTR_MAX - cpuVa) &&
+        IsRangeDisjointFromAllMappedAndPlaceholdersLockFree(
+            state, static_cast<uintptr_t>(cpuVa), static_cast<uintptr_t>(cpuVa + bytes))) {
+        return 0;
+    }
     SrwSharedLock mapping(state.mappingLock);
     return QueryMappedIdentityLocked(state, titleVa, cpuVa, bytes, *identity, /*physicalLockHeld=*/false);
+}
+
+// Single-lock batched 64 KiB page identity capture covering [startTitleVa, startTitleVa + totalBytes).
+// - Ordinary non-pool MEM_PRIVATE buffers resolve completely lock-free (0 mappingLock, 0 physicalLock).
+// - Physical pool buffers resolve all pages under ONE mappingLock + at most ONE lazy physicalLock
+//   and return the exact mapping generation sampled atomically under mappingLock.
+BOOL WINAPI XMemCompatQueryMappedIdentityRange(
+    UINT64 startTitleVa,
+    SIZE_T totalBytes,
+    XMemCompatPageIdentityEntry* outPages,
+    UINT32 maxPages,
+    UINT32* outPageCount,
+    UINT64* outMappingGen) {
+    if (outPageCount) *outPageCount = 0u;
+    if (outMappingGen) *outMappingGen = 0ull;
+    if (!outPages || !outPageCount || maxPages == 0u ||
+        startTitleVa < 0x10000ull || totalBytes == 0u ||
+        totalBytes > static_cast<SIZE_T>(UINTPTR_MAX - startTitleVa)) {
+        return FALSE;
+    }
+    const UINT64 endTitleVa = startTitleVa + static_cast<UINT64>(totalBytes);
+    const UINT64 pageCount64 = (((endTitleVa - 1ull) >> 16u) - (startTitleVa >> 16u)) + 1ull;
+    if (pageCount64 == 0ull || pageCount64 > static_cast<UINT64>(maxPages)) {
+        return FALSE;
+    }
+    const UINT32 pageCount = static_cast<UINT32>(pageCount64);
+
+    auto& state = State();
+    if (IsRangeDisjointFromAllMappedAndPlaceholdersLockFree(
+            state, static_cast<uintptr_t>(startTitleVa), static_cast<uintptr_t>(endTitleVa))) {
+        const UINT64 snapGen = XMemCompatGetMappingGeneration();
+        UINT64 cur = startTitleVa;
+        SIZE_T rem = totalBytes;
+        for (UINT32 i = 0u; i < pageCount; ++i) {
+            const SIZE_T chunk = static_cast<SIZE_T>((std::min<UINT64>)(rem, 0x10000ull - (cur & 0xFFFFull)));
+            outPages[i].cpuVa = cur;
+            outPages[i].physicalPfn = 0ull;
+            cur += chunk;
+            rem -= chunk;
+        }
+        *outPageCount = pageCount;
+        if (outMappingGen) *outMappingGen = snapGen;
+        return TRUE;
+    }
+
+    SrwSharedLock mapping(state.mappingLock);
+    const UINT64 snapGen = XMemCompatGetMappingGeneration();
+    struct LazyPhysLock {
+        pc_compat::SrwLock* lock = nullptr;
+        bool held = false;
+        void EnsureHeld() noexcept {
+            if (!held && lock) {
+                lock->lock_shared();
+                held = true;
+            }
+        }
+        ~LazyPhysLock() {
+            if (held && lock) {
+                lock->unlock_shared();
+            }
+        }
+    } physLock{&state.physicalLock, false};
+
+    const bool hasSlowPools = HasNonFastPlaceholderPools();
+    UINT64 cur = startTitleVa;
+    SIZE_T rem = totalBytes;
+    for (UINT32 i = 0u; i < pageCount; ++i) {
+        const SIZE_T chunk = static_cast<SIZE_T>((std::min<UINT64>)(rem, 0x10000ull - (cur & 0xFFFFull)));
+        UINT64 resolved = cur;
+        SIZE_T fastPoolSize = 0u;
+        DWORD umaState = QueryFastUmaRangeLockFree(cur, chunk, &resolved, nullptr, &fastPoolSize);
+        if (umaState != MEM_COMMIT && hasSlowPools &&
+            NeedsSlowUmaQueryLockFree(state, static_cast<uintptr_t>(cur), chunk, umaState, fastPoolSize)) {
+            umaState = QueryUmaRangeSlowLocked(state, cur, chunk, &resolved);
+        }
+        if (umaState == MEM_RESERVE) {
+            return FALSE;
+        }
+        if (umaState != MEM_COMMIT) {
+            resolved = cur;
+        } else if (!resolved) {
+            return FALSE;
+        }
+        if (!physLock.held &&
+            FindMappingContainingLocked(state, static_cast<uintptr_t>(resolved)) != state.activeMappings.end()) {
+            physLock.EnsureHeld();
+        }
+        UINT64 pfn = 0ull;
+        if (QueryMappedIdentityLocked(state, cur, resolved, chunk, pfn, physLock.held) < 0) {
+            return FALSE;
+        }
+        outPages[i].cpuVa = resolved;
+        outPages[i].physicalPfn = pfn;
+        cur += chunk;
+        rem -= chunk;
+    }
+
+    *outPageCount = pageCount;
+    if (outMappingGen) *outMappingGen = snapGen;
+    return TRUE;
 }
 
 BOOL WINAPI XMemCompatWriteMappedChecked(UINT64 titleVa, UINT64 cpuVa, UINT64 identity,
@@ -1273,6 +1385,26 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappingsV2(
     const ScopedAuditCallerRvas auditCaller;
     FailureLastError lastError;
     auto& state = State();
+    // Pre-drain overlapping pending deferred unmaps OUTSIDE mappingLock so concurrent
+    // UMA/readback/descriptor queries never stall behind background UnmapViewOfFile2.
+    if (state.deferredUnmap.HasPendingCount()) {
+        for (const CopiedVmRange& r : ranges) {
+            if (r.dstGpuVa == 0u || r.totalPages == 0ull) {
+                continue;
+            }
+            if (r.totalPages > static_cast<UINT64>((std::numeric_limits<SIZE_T>::max)() / pageBytes)) {
+                continue;
+            }
+            const SIZE_T spanBytes = static_cast<SIZE_T>(r.totalPages * pageBytes);
+            if (r.dstGpuVa > UINTPTR_MAX - spanBytes) {
+                continue;
+            }
+            const uintptr_t spanEnd = r.dstGpuVa + spanBytes;
+            if (!state.deferredUnmap.IsOutsidePendingBoundsLockFree(r.dstGpuVa, spanEnd)) {
+                state.deferredUnmap.DrainRange(r.dstGpuVa, spanEnd);
+            }
+        }
+    }
     SrwUniqueLock guard(state.mappingLock);
 
     const uintptr_t srcBase = static_cast<uintptr_t>(SrcPoolBaseVa);
@@ -1711,8 +1843,8 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappingsV2(
         return FALSE;
     }
 
-    FinalizeEmptyDeferredRegionsLocked(state);
     batchGenGuard.Finish();
+    FinalizeEmptyDeferredRegionsUnlocking(state, guard);
 
     if (OutMappedPages) {
         *OutMappedPages = inputMapPages;

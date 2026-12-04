@@ -1170,7 +1170,9 @@ bool TryRecordTranslatedExecuteIndirect(
     ID3D12Resource* argumentBuffer, UINT64 argumentBufferOffset,
     ID3D12Resource* countBuffer, UINT64 countBufferOffset,
     bool isMesh, bool isIndexed, TranslatedDrawCounters& counters,
-    const char** outSkipReason) noexcept
+    const char** outSkipReason,
+    bool clampDispatchedPso,
+    bool signatureMutatesState) noexcept
 {
     if (!cmdSig || !maxCommandCount || !argumentBuffer) {
         return Skip(counters.skipInvalidDraw, "translated-invalid-execute-indirect", outSkipReason);
@@ -1193,8 +1195,8 @@ bool TryRecordTranslatedExecuteIndirect(
     if (!Prepare(ctx, isMesh, bindings, counters, outSkipReason)) {
         return false;
     }
-    if (ctx.stateCache) {
-        // Indirect argument clamping may have dispatched a compute PSO on ctx.cmdList.
+    if (ctx.stateCache && clampDispatchedPso) {
+        // Indirect argument clamping dispatched a compute PSO on ctx.cmdList.
         ctx.stateCache->InvalidatePso();
     }
     Bind(ctx, bindings);
@@ -1206,8 +1208,8 @@ bool TryRecordTranslatedExecuteIndirect(
     }
     ctx.cmdList->ExecuteIndirect(
         cmdSig, maxCommandCount, argumentBuffer, argumentBufferOffset, countBuffer, countBufferOffset);
-    if (ctx.stateCache) {
-        // Indirect signatures may mutate root constants or IA views on the GPU.
+    if (ctx.stateCache && signatureMutatesState) {
+        // Indirect signatures with root/IA args may mutate root constants or IA views on the GPU.
         ctx.stateCache->InvalidateRootArguments();
         ctx.stateCache->vbValid = false;
         ctx.stateCache->ibValid = false;

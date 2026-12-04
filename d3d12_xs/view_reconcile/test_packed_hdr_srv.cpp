@@ -145,7 +145,7 @@ void CheckStandIn(ID3D12Device& device)
     CHECK(view_reconcile_detail::ClassifyPackedHdrSrv(kFloat, kFloat, kRgb9e5) ==
           view_reconcile_detail::PackedHdrSrvMode::Unsupported);
 
-    // Verify both preferred RGBA16F and fallback unsigned R11G11B10F stand-ins.
+    // Verify both preferred unsigned R11G11B10F and fallback RGBA16F stand-ins.
     CheckStandInResource(device, kR11G11B10, kR11G11B10);
     CheckStandInResource(device, kFloat, kFloat);
     CheckStandInResource(device, kFloatTypeless, kFloat);
@@ -154,7 +154,7 @@ void CheckStandIn(ID3D12Device& device)
     const DXGI_FORMAT expectedNullRtv =
         view_reconcile_detail::SupportsRenderTarget(device, kRgb9e5)
             ? kRgb9e5
-            : (view_reconcile_detail::SupportsRenderTarget(device, kFloat) ? kFloat : kR11G11B10);
+            : (view_reconcile_detail::SupportsRenderTarget(device, kR11G11B10) ? kR11G11B10 : kFloat);
     D3D12_RENDER_TARGET_VIEW_DESC nullRtv{};
     nullRtv.Format = kRgb9e5;
     nullRtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
@@ -167,7 +167,7 @@ void CheckStandIn(ID3D12Device& device)
     const DXGI_FORMAT expectedNullUav =
         view_reconcile_detail::SupportsTypedUavStore(device, kRgb9e5)
             ? kRgb9e5
-            : (view_reconcile_detail::SupportsTypedUavStore(device, kFloat) ? kFloat : kR11G11B10);
+            : (view_reconcile_detail::SupportsTypedUavStore(device, kR11G11B10) ? kR11G11B10 : kFloat);
     D3D12_UNORDERED_ACCESS_VIEW_DESC nullUav{};
     nullUav.Format = kRgb9e5;
     nullUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
@@ -177,9 +177,9 @@ void CheckStandIn(ID3D12Device& device)
     CHECK(!diag.unsupportedOnDevice && desktopUav.Format == expectedNullUav);
 
     const DXGI_FORMAT expectedShadowUav =
-        view_reconcile_detail::SupportsTypedUavStore(device, kFloat) ? kFloat : kR11G11B10;
+        view_reconcile_detail::SupportsTypedUavStore(device, kR11G11B10) ? kR11G11B10 : kFloat;
     CHECK(MapShadowUavViewFormat(&device, kRgb9e5) == expectedShadowUav);
-    CHECK(MapShadowUavViewFormat(nullptr, kRgb9e5) == kFloat);
+    CHECK(MapShadowUavViewFormat(nullptr, kRgb9e5) == kR11G11B10);
     CHECK(MapShadowUavResourceFormat(device, kRgb9e5) == expectedShadowUav);
 }
 
