@@ -558,6 +558,9 @@ inline bool HasNonZeroBytesInMipRange(
 //   outResolvedBaseVa   : resolved CPU VA corresponding to titleAddr (alias-resolved if needed)
 //   outAnyMipMapped     : true if at least one mip in [outAllocatedBaseMip, mips) is committed
 //   outHeldBytes        : optional byte span owned by [outAllocatedBaseMip .. mips - 1]
+using ForeignTextureRangeOverlapFn =
+    bool (*)(const void* ctx, UINT64 rangeStart, UINT64 rangeEnd) noexcept;
+
 inline void ProbeMipOnDemandActiveBase(
     const ScarlettTextureLayout& layout,
     D3D12_RESOURCE_DIMENSION dim,
@@ -570,7 +573,8 @@ inline void ProbeMipOnDemandActiveBase(
     UINT64& outResolvedBaseVa,
     bool& outAnyMipMapped,
     UINT64* outHeldBytes = nullptr,
-    UINT64 maxOwnedSpanBytes = 0ull) noexcept
+    ForeignTextureRangeOverlapFn isForeignRangeFn = nullptr,
+    const void* isForeignRangeCtx = nullptr) noexcept
 {
     outAllocatedBaseMip = 0u;
     outResolvedBaseVa = titleAddr;
@@ -615,14 +619,20 @@ inline void ProbeMipOnDemandActiveBase(
             if (len == 0u || static_cast<UINT64>(off) > UINT64_MAX - baseVa) {
                 return false;
             }
-            // Clamp against the next placed texture's base VA so unstreamed top mips
-            // that overlap a neighboring texture's committed pages are never treated as resident.
-            if (maxOwnedSpanBytes > 0ull &&
-                static_cast<UINT64>(off) + static_cast<UINT64>(len) > maxOwnedSpanBytes) {
+            // Reject only non-tail top mips whose exact byte span overlaps a foreign
+            // placed texture; never reject higher-offset resident mip-tails because a
+            // neighbor texture sits inside an unstreamed top-mip VA hole.
+            const UINT64 mipStartVa = baseVa + static_cast<UINT64>(off);
+            const UINT64 mipEndVa = (static_cast<UINT64>(len) > UINT64_MAX - mipStartVa)
+                ? UINT64_MAX
+                : (mipStartVa + static_cast<UINT64>(len));
+            if (isForeignRangeFn != nullptr &&
+                level < layout.firstTailMip &&
+                isForeignRangeFn(isForeignRangeCtx, mipStartVa, mipEndVa)) {
                 return false;
             }
             const auto probe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
-                baseVa + static_cast<UINT64>(off), len);
+                mipStartVa, len);
             if (!probe.readable) {
                 return false;
             }

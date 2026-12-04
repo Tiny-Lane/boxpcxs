@@ -105,6 +105,9 @@ using MakeBoundedGraphicsRootViewExFn = bool (*)(
     D3D12_GPU_DESCRIPTOR_HANDLE& out) noexcept;
 using ResolveGraphicsTableViewVaFn = bool (*)(
     void* context, uint8_t tableSlot, uint32_t dwordOffset, uint64_t& outTitleVa) noexcept;
+using ResolveGraphicsTlasFn = bool (*)(
+    void* context, uint8_t tableSlot, uint32_t tableDword,
+    D3D12_GPU_VIRTUAL_ADDRESS& outHostGpuVa) noexcept;
 using RefreshBindlessHeapBuffersFn = void (*)(
     void* context, ID3D12DescriptorHeap* viewHeap) noexcept;
 
@@ -129,6 +132,8 @@ struct TranslatedDrawContext {
     void* rootVaContext = nullptr;
     ResolveGraphicsTableViewVaFn resolveTableViewTitleVa = nullptr;
     void* tableViewVaContext = nullptr;
+    ResolveGraphicsTlasFn resolveTlas = nullptr;
+    void* tlasContext = nullptr;
     RefreshBindlessHeapBuffersFn refreshBindlessHeapBuffers = nullptr;
     void* bindlessHeapContext = nullptr;
 

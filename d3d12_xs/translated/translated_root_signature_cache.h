@@ -87,6 +87,7 @@ struct TranslationCacheTelemetry {
 // Cached per-device capability queries (cleared on ReleaseDeviceTranslationCaches).
 [[nodiscard]] bool DeviceSupportsSm66Cached(ID3D12Device* device) noexcept;
 [[nodiscard]] bool DeviceSupportsAnisoPointMipCached(ID3D12Device* device) noexcept;
+[[nodiscard]] bool DeviceSupportsRaytracingTier11Cached(ID3D12Device* device) noexcept;
 
 // Deterministic per-device static sampler priming registry.
 // Mirrors VIctory-NVIDIA's primed_places scheme: a static-sampler PSO may only

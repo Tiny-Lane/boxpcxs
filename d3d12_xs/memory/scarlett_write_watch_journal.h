@@ -9,6 +9,7 @@
 #include <map>
 #include <mutex>
 #include <shared_mutex>
+#include <span>
 #include <vector>
 
 namespace pc_compat {
@@ -61,6 +62,34 @@ public:
     // Zero-syscall check whether xmem.dll actively tracks [address, address + sizeBytes)
     // with MEM_WRITE_WATCH. Returns false when xmem is absent or range is untracked.
     [[nodiscard]] bool HasXmemWriteWatch(const void* address, size_t sizeBytes) noexcept;
+
+    struct XmemPageRange {
+        uintptr_t start = 0u;
+        uintptr_t end = 0u;
+        uintptr_t vadBase = 0u; // Optional AllocationBase for same-VAD gap coalescing.
+    };
+
+    // Single-owner submission-grouped drain across ALL live tracked xmem MEM_WRITE_WATCH
+    // regions. Atomically drains Windows dirty bits via XMemCompatDrainAllWriteWatch,
+    // stamps UmaPageEpochRadix::SharedInstance(), and mirrors dirty pages into this
+    // journal's stripe history so all consumers (UMA buffers, flat-memory arenas, textures)
+    // share one process-wide reset owner with zero lost dirty notifications.
+    // Returns the post-drain UmaPageEpochRadix epoch (or 0 if xmem bulk drain unavailable).
+    uint64_t DrainAllXmemToRadix(
+        uint64_t* outRegionsQueried = nullptr,
+        uint64_t* outDirtyPages = nullptr) noexcept;
+
+    // Range-scoped submission-grouped drain across ONLY the supplied XMem
+    // MEM_WRITE_WATCH CPU VA ranges (coalesced per overlapping span or compact
+    // same-VAD gap <= 256 KiB and routed through per-stripe single-flight
+    // SampleStripe so clean ranges take the zero-reset probe path and dirty pages
+    // publish atomically to BOTH UmaPageEpochRadix and journal stripe history).
+    // Returns the post-drain UmaPageEpochRadix epoch (or 0 if xmem unavailable).
+    uint64_t DrainXmemRangesToRadix(
+        std::span<const XmemPageRange> ranges,
+        uint64_t* outRangesQueried = nullptr,
+        uint64_t* outDirtyStripes = nullptr,
+        bool* outAllSucceeded = nullptr) noexcept;
 
     [[nodiscard]] size_t EstimatedMemoryBytes() const noexcept;
 
@@ -135,7 +164,7 @@ private:
 
     bool BindXmem();
     bool SampleStripe(uintptr_t start, uintptr_t end, bool useXmem,
-                      WriteWatchPages& scratch);
+                      WriteWatchPages& scratch, bool* outHadDirty = nullptr);
     void AppendDirtyRanges(uintptr_t start, uintptr_t end, uintptr_t requestedStart,
                            uintptr_t requestedEnd, uint64_t lastEpoch,
                            std::vector<DirtyRange>& ranges);
@@ -146,6 +175,8 @@ private:
     HMODULE xmem_ = nullptr;
     PfnXMemCompatHasWriteWatch has_ = nullptr;
     PfnXMemCompatQueryWriteWatch query_ = nullptr;
+    PfnXMemCompatDrainAllWriteWatch drainAll_ = nullptr;
+    std::mutex bulkDrainMutex_;
     std::atomic<uint64_t> askingSeq_{0};
     std::array<Stripe, kStripeCount> stripes_{};
 };
@@ -343,7 +374,9 @@ public:
 
     // Disarms any armed PAGE_READONLY pages overlapping [titleOrCpuVa, titleOrCpuVa + sizeBytes)
     // (including Pool A / Pool B peer aliases) and restores PAGE_READWRITE.
-    void DisarmRange(uint64_t titleOrCpuVa, uint64_t sizeBytes) noexcept;
+    // When applyCooldown is true (e.g. GPU readback publication targets), applies
+    // fault-style re-arm cooldown to prevent Disarm(RW)<->Arm(RO) VirtualProtect ping-pong.
+    void DisarmRange(uint64_t titleOrCpuVa, uint64_t sizeBytes, bool applyCooldown = false) noexcept;
     // Lost external write ranges: invalidate all existing guard proofs and
     // publish a wildcard in the existing fault ring, not a parallel cache.
     void DisarmAll() noexcept;
@@ -488,9 +521,10 @@ private:
 
     void RecordFaultLogPage(uint64_t page64k) noexcept;
     void RecordFaultLogEntry(uint64_t primaryPage64k, uint64_t peerPage64k) noexcept;
-    void DisarmSinglePageLocked(Slot* table, uint64_t pageAddr, bool bumpEpoch) noexcept;
+    void DisarmSinglePageLocked(
+        Slot* table, uint64_t pageAddr, bool bumpEpoch, bool applyCooldown = false) noexcept;
     void DisarmAndForceRestoreLocked(Slot* table, uint64_t pageAddr, bool bumpEpoch, bool forceRestoreRw) noexcept;
-    void DisarmRingUnlocked(Slot* table, uint64_t startPage) noexcept;
+    void DisarmRingUnlocked(Slot* table, uint64_t startPage, bool applyCooldown = false) noexcept;
     void PublishXmemVerifiedProof(
         uint64_t primaryPage,
         uint32_t expectedPfnSlot,

@@ -924,7 +924,61 @@ bool TestWriteWatch(HMODULE xmem, const XMemExports& api) {
           "XMemCompatQueryMappedIdentity kind=0 check failed");
     api.XMemFree(physAlloc, phys64kAttrs);
 
-    std::puts("PASS: XMemCompat*WriteWatch (dirty 4KiB detection, reset, non-watched FALSE fallback) verified");
+    PfnXMemCompatDrainAllWriteWatch drainAllWw = nullptr;
+    CHECK(ResolveSymbol(xmem, "XMemCompatDrainAllWriteWatch", drainAllWw),
+          "missing XMemCompatDrainAllWriteWatch export");
+    CHECK(drainAllWw(nullptr, nullptr, nullptr, nullptr) == FALSE,
+          "XMemCompatDrainAllWriteWatch must reject null callback");
+
+    auto* drainA = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, 8u * kPage4KiB, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, 1ull, PAGE_READWRITE));
+    auto* drainB = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, 8u * kPage4KiB, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, 1ull, PAGE_READWRITE));
+    CHECK(drainA != nullptr && drainB != nullptr &&
+          resetWw(drainA, 8u * kPage4KiB) == TRUE &&
+          resetWw(drainB, 8u * kPage4KiB) == TRUE,
+          "DrainAllWriteWatch test allocation setup failed");
+    drainA[1u * kPage4KiB] = 0xAAu;
+    drainA[6u * kPage4KiB] = 0xBBu;
+    drainB[4u * kPage4KiB] = 0xCCu;
+    struct DrainCollector {
+        std::vector<uintptr_t> pages;
+        static void WINAPI OnBatch(void* ctx, void* const* pagesIn, ULONG_PTR count) {
+            auto* c = static_cast<DrainCollector*>(ctx);
+            for (ULONG_PTR i = 0u; i < count; ++i) {
+                c->pages.push_back(reinterpret_cast<uintptr_t>(pagesIn[i]));
+            }
+        }
+    } collector;
+    UINT64 regQueried = 0ull;
+    UINT64 dirtyDrained = 0ull;
+    CHECK(drainAllWw(&DrainCollector::OnBatch, &collector, &regQueried, &dirtyDrained) == TRUE &&
+          regQueried >= 2ull && dirtyDrained >= 3ull,
+          "XMemCompatDrainAllWriteWatch failed to drain multi-region dirty pages");
+    const auto hasPage = [&](const void* p) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        for (uintptr_t v : collector.pages) {
+            if (v == addr) {
+                return true;
+            }
+        }
+        return false;
+    };
+    CHECK(hasPage(drainA + 1u * kPage4KiB) &&
+          hasPage(drainA + 6u * kPage4KiB) &&
+          hasPage(drainB + 4u * kPage4KiB),
+          "XMemCompatDrainAllWriteWatch missed expected dirty 4KiB pages");
+    collector.pages.clear();
+    dirtyDrained = 99ull;
+    CHECK(drainAllWw(&DrainCollector::OnBatch, &collector, &regQueried, &dirtyDrained) == TRUE &&
+          !hasPage(drainA + 1u * kPage4KiB) &&
+          !hasPage(drainA + 6u * kPage4KiB) &&
+          !hasPage(drainB + 4u * kPage4KiB),
+          "XMemCompatDrainAllWriteWatch did not reset drained dirty pages");
+    VirtualFree(drainA, 0, MEM_RELEASE);
+    VirtualFree(drainB, 0, MEM_RELEASE);
+
+    std::puts("PASS: XMemCompat*WriteWatch (dirty 4KiB detection, bulk DrainAll, reset, non-watched FALSE fallback) verified");
     return true;
 }
 

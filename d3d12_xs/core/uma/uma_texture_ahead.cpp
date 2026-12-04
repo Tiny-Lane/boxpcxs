@@ -8,6 +8,7 @@
 #include "../../memory/scarlett_resource_pool_core.h"
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../srv_backing/srv_backing_xcrdapi_notify.h"
+#include "../../srv_backing/uma_reserved_tile_pool.h"
 #include "../../uma_upload/uma_upload_detile.h"
 #include "../../uma_upload/uma_payload_digest.h"
 #include "../../uma_upload/uma_upload_layout.h"
@@ -1372,6 +1373,12 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
             slot.recording = false;
             ringCv_.notify_all();
             return E_UNEXPECTED;
+        }
+        for (size_t j = 0u; j < jobs.size(); ++j) {
+            if (jobHrs[j] == S_OK && jobs[j].destTexture) {
+                static_cast<void>(pc_compat::srv_backing::UmaReservedTilePool::Instance()
+                    .QueueGpuWaitForResource(jobs[j].destTexture, queue_.Get()));
+            }
         }
         ID3D12CommandList* lists[] = {slot.list.Get()};
         queue_->ExecuteCommandLists(1u, lists);

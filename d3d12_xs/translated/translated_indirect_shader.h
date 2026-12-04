@@ -2,9 +2,11 @@
 
 namespace pc_compat {
 
-// Both entry points use the same Xbox-to-D3D12 record conversion. The batch
-// job table is populated before submission. Work counters are diagnostic only;
-// previously converted records never affect later record admission.
+// Unified batched Xbox-to-D3D12 indirect record conversion shader.
+// Reads a persistently mapped job table (16-byte header + up to 256 x 64-byte
+// job descriptors) and converts up to kMaxBatchInputBuffers input buffers into
+// device-local scratch in a single 256-lane compute dispatch.
+// Work counters (g_budget) are diagnostic only and never gate record admission.
 inline constexpr char kIndirectConversionHlsl[] = R"hlsl(
 struct Job
 {
@@ -39,49 +41,8 @@ static const uint kMaxVertexInstances = 1u << 26;
 static const uint kMaxComputeGroups = 1u << 20;
 static const uint kResetBudget = 1u << 31;
 
-RWByteAddressBuffer g_dstArgs : register(u0);
-#if defined(INDIRECT_DIAG_BUDGET) || defined(INDIRECT_MESH_PROBE)
-// DWORD 0: converted cost (modulo 2^32); DWORD 1: individually clamped records.
-RWByteAddressBuffer g_budget : register(u1);
-#endif
-
-#ifdef INDIRECT_BATCH
 #define INDIRECT_GROUP_SIZE 256
-#else
-#define INDIRECT_GROUP_SIZE 64
-#endif
 
-#if defined(INDIRECT_DIAG_BUDGET) || defined(INDIRECT_MESH_PROBE)
-// Keep the existing probe layout, but never use the counters to decide
-// whether a record executes. A command list may contain arbitrary numbers
-// of independently valid title records.
-static const uint kLimitedBit = 1u << 31;
-groupshared uint gs_cost[INDIRECT_GROUP_SIZE];
-
-void NoteGroupWork(uint lane, uint validLanes, uint cost, bool limited)
-{
-    gs_cost[lane] = cost | (limited ? kLimitedBit : 0u);
-    GroupMemoryBarrierWithGroupSync();
-    if (lane == 0u) {
-        uint total = 0u;
-        uint limitedCount = 0u;
-        for (uint i = 0u; i < validLanes; ++i) {
-            uint packed = gs_cost[i];
-            total += packed & ~kLimitedBit;
-            limitedCount += (packed & kLimitedBit) != 0u ? 1u : 0u;
-        }
-        uint ignored;
-        if (total != 0u) g_budget.InterlockedAdd(0u, total, ignored);
-        if (limitedCount != 0u) g_budget.InterlockedAdd(4u, limitedCount, ignored);
-    }
-#ifdef INDIRECT_BATCH
-    // The next uniform round reuses the shared cost array.
-    GroupMemoryBarrierWithGroupSync();
-#endif
-}
-#endif
-
-#ifdef INDIRECT_BATCH
 ByteAddressBuffer g_jobTable : register(t0);
 ByteAddressBuffer g_in0  : register(t1);
 ByteAddressBuffer g_in1  : register(t2);
@@ -103,6 +64,33 @@ ByteAddressBuffer g_in16 : register(t17);
 ByteAddressBuffer g_in17 : register(t18);
 ByteAddressBuffer g_in18 : register(t19);
 ByteAddressBuffer g_in19 : register(t20);
+
+RWByteAddressBuffer g_dstArgs : register(u0);
+#if defined(INDIRECT_DIAG_BUDGET) || defined(INDIRECT_MESH_PROBE)
+// DWORD 0: converted cost (modulo 2^32); DWORD 1: individually clamped records.
+RWByteAddressBuffer g_budget : register(u1);
+static const uint kLimitedBit = 1u << 31;
+groupshared uint gs_cost[INDIRECT_GROUP_SIZE];
+
+void NoteGroupWork(uint lane, uint validLanes, uint cost, bool limited)
+{
+    gs_cost[lane] = cost | (limited ? kLimitedBit : 0u);
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u) {
+        uint total = 0u;
+        uint limitedCount = 0u;
+        for (uint i = 0u; i < validLanes; ++i) {
+            uint packed = gs_cost[i];
+            total += packed & ~kLimitedBit;
+            limitedCount += (packed & kLimitedBit) != 0u ? 1u : 0u;
+        }
+        uint ignored;
+        if (total != 0u) g_budget.InterlockedAdd(0u, total, ignored);
+        if (limitedCount != 0u) g_budget.InterlockedAdd(4u, limitedCount, ignored);
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+#endif
 
 uint LoadInput(uint slot, uint offset)
 {
@@ -130,16 +118,6 @@ uint LoadInput(uint slot, uint offset)
     default:  return g_in19.Load(offset);
     }
 }
-#else
-cbuffer ClampParams : register(b0) { Job g_job; };
-ByteAddressBuffer g_srcArgs : register(t0);
-ByteAddressBuffer g_countBuf : register(t1);
-
-uint LoadInput(uint slot, uint offset)
-{
-    return slot == 0u ? g_srcArgs.Load(offset) : g_countBuf.Load(offset);
-}
-#endif
 
 uint ActiveCount(Job job)
 {
@@ -175,7 +153,6 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
     if (active) {
         first.x = LoadInput(job.srcSlot, src);
 #ifdef INDIRECT_MESH_PROBE
-        // One uncounted, one-record Mesh job per recording supplies the sample.
         if ((job.flags & (1u << 30)) != 0u) g_budget.Store(8u, first.x);
 #endif
         if (draw) {
@@ -203,8 +180,6 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
                 first.xyz = uint3(DivideUp(first.x, job.groupSizeX), DivideUp(first.y, job.groupSizeY),
                                   DivideUp(first.z, job.groupSizeZ));
             }
-            // Keep wide-X grids through 2^20. An X outside that range falls
-            // back to the standard axis limit before the total-work check.
             const uint maxX = first.x <= kMaxGroupsAxisX ? kMaxGroupsAxisX : kStandardMaxGroupsAxis;
             const uint3 clamped = min(first.xyz, uint3(maxX, kStandardMaxGroupsAxis, kStandardMaxGroupsAxis));
             limited = any(clamped != first.xyz);
@@ -213,15 +188,12 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
                 first.xyz = uint3(0u, 0u, 0u);
             } else if (first.x > kMaxComputeGroups / first.y ||
                        first.x * first.y > kMaxComputeGroups / first.z) {
-                // Check the product with division before charging the work.
                 first.xyz = uint3(0u, 0u, 0u);
                 limited = true;
             } else {
                 cost = first.x * first.y * first.z * 64u;
             }
         } else if (first.x <= kMaxMeshGroups) {
-            // Both console mesh layouts provide just X. Y/Z in a plain
-            // record can be stale producer data.
             first.yz = uint2(1u, 1u);
             cost = first.x * 128u;
         } else {
@@ -273,7 +245,6 @@ void StoreCount(Job job, uint activeCount)
     }
 }
 
-#ifdef INDIRECT_BATCH
 Job LoadJob(uint jobIndex)
 {
     uint base = 16u + jobIndex * 64u;
@@ -306,14 +277,11 @@ void Main(uint lane : SV_GroupIndex)
         StoreCount(job, activeCount);
     }
 #if defined(INDIRECT_DIAG_BUDGET) || defined(INDIRECT_MESH_PROBE)
-    // Unconditional barrier orders both the optional inline budget reset (UAV)
-    // and preloaded job metadata (groupshared) across the single threadgroup.
     AllMemoryBarrierWithGroupSync();
 #else
     GroupMemoryBarrierWithGroupSync();
 #endif
 
-    // Keep the loop uniform when diagnostic group reduction is active.
     for (uint base = 0u; base < header.y; base += INDIRECT_GROUP_SIZE) {
         uint validLanes = min((uint)INDIRECT_GROUP_SIZE, header.y - base);
         uint record = base + lane;
@@ -343,38 +311,6 @@ void Main(uint lane : SV_GroupIndex)
         ConvertRecord(job, localRecord, activeCount, lane, validLanes);
     }
 }
-#else
-[numthreads(INDIRECT_GROUP_SIZE, 1, 1)]
-void Main(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex)
-{
-    uint record = thread.x;
-#if defined(INDIRECT_DIAG_BUDGET) || defined(INDIRECT_MESH_PROBE)
-    const bool resetBudget = (g_job.flags & kResetBudget) != 0u;
-    if (resetBudget && record == 0u) {
-        g_budget.Store2(0u, uint2(0u, 0u));
-    }
-    if (g_job.maxRecords == 0u) {
-        return;
-    }
-    if (resetBudget) {
-        // Single-group dispatches (maxRecords <= 64) reset the budget inline;
-        // multi-group dispatches issue a separate maxRecords == 0 reset pass.
-        AllMemoryBarrierWithGroupSync();
-    }
-#else
-    if (record >= g_job.maxRecords) {
-        return;
-    }
-#endif
-    uint base = record - lane;
-    uint validLanes = min((uint)INDIRECT_GROUP_SIZE, g_job.maxRecords - min(base, g_job.maxRecords));
-    uint activeCount = ActiveCount(g_job);
-    if (record == 0u) {
-        StoreCount(g_job, activeCount);
-    }
-    ConvertRecord(g_job, record, activeCount, lane, validLanes);
-}
-#endif
 )hlsl";
 
 } // namespace pc_compat

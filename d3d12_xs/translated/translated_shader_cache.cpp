@@ -433,6 +433,9 @@ void DxilWriteScanner::ClassifySymbol(std::string_view name, bool external) noex
         atomic_ = true;
     } else if (op == "createHandleFromHeap") {
         directHeap_ = true;
+    } else if (op == "allocateRayQuery" || op.starts_with("rayQuery_")) {
+        // DXR 1.1 inline RayQuery intrinsics read acceleration structures and
+        // never write a UAV; keep them out of the unknown-write bucket.
     } else {
         // DXIL opcode classes whose semantics cannot write a UAV. Output stores
         // target shader signatures. Other classes stay opaque, independently
@@ -730,7 +733,8 @@ bool ParsePcshRecordHeaderLayout(
     const uint32_t stageVal = detail::ReadU32(p + 8u);
     if ((out.version != kFormatVersion &&
          out.version != kTableSpanRecordVersion &&
-         out.version != kHalfViewsRecordVersion) ||
+         out.version != kHalfViewsRecordVersion &&
+         out.version != kHwRtRecordVersion) ||
         stageVal != static_cast<uint32_t>(expectedStage)) {
         return false;
     }
@@ -764,12 +768,18 @@ bool ParsePcshRecordHeaderLayout(
     }
     out.trailerOffset = out.dxilOffset + static_cast<size_t>(out.dxilSize);
     out.trailerBytes = raw.size() - out.trailerOffset;
-    if (out.version == kHalfViewsRecordVersion) {
+    if (out.version == kHwRtRecordVersion) {
+        if ((out.featureMask & kFeatHwRtRayQuery) == 0u ||
+            out.trailerBytes < 16u || (out.trailerBytes % 8u) != 0u) {
+            return false;
+        }
+    } else if (out.version == kHalfViewsRecordVersion) {
         if ((out.featureMask & kFeatHalfViews) == 0u ||
+            (out.featureMask & kFeatHwRtRayQuery) != 0u ||
             out.trailerBytes < 8u || (out.trailerBytes % 8u) != 0u) {
             return false;
         }
-    } else if ((out.featureMask & kFeatHalfViews) != 0u ||
+    } else if ((out.featureMask & (kFeatHalfViews | kFeatHwRtRayQuery)) != 0u ||
                (out.version == kFormatVersion && out.trailerBytes != 0u) ||
                out.trailerBytes % 8u != 0u || out.trailerBytes / 8u > 256u) {
         return false;
@@ -871,7 +881,94 @@ try
 
     out.dxil.assign(p + layout.dxilOffset, p + layout.trailerOffset);
     const bool allowResourceKindClass = (layout.targetFlags & kResourceKindClassTargetFlag) != 0u;
-    if (layout.version == kHalfViewsRecordVersion) {
+    if (layout.version == kHwRtRecordVersion) {
+        const std::span<const uint8_t> trailer = raw.subspan(layout.trailerOffset);
+        if (trailer.size() < 16u || (trailer.size() % 8u) != 0u) {
+            out = {};
+            return false;
+        }
+        const uint8_t* const tp = trailer.data();
+        const uint32_t spanCount = detail::ReadU32(tp);
+        const uint32_t halfViewCount = detail::ReadU32(tp + 4u);
+        const uint32_t tlasCount = detail::ReadU32(tp + 8u);
+        const uint32_t reserved0 = detail::ReadU32(tp + 12u);
+        const bool expectHalfViews = (layout.featureMask & kFeatHalfViews) != 0u;
+        const bool expectHwRt = (layout.featureMask & kFeatHwRtRayQuery) != 0u;
+        if (reserved0 != 0u ||
+            spanCount > 256u || halfViewCount > 512u || tlasCount == 0u || tlasCount > 12u ||
+            (halfViewCount > 0u) != expectHalfViews ||
+            (tlasCount > 0u) != expectHwRt) {
+            out = {};
+            return false;
+        }
+        const size_t expectedTrailerBytes =
+            16u + (static_cast<size_t>(spanCount) + static_cast<size_t>(halfViewCount) +
+                   static_cast<size_t>(tlasCount)) * 8u;
+        if (trailer.size() != expectedTrailerBytes) {
+            out = {};
+            return false;
+        }
+        size_t toff = 16u;
+        out.tableSpans.reserve(spanCount);
+        for (uint32_t i = 0u; i < spanCount; ++i, toff += 8u) {
+            const uint8_t slot = tp[toff];
+            const uint8_t hasCbv = tp[toff + 1u];
+            const uint8_t accessFlags = tp[toff + 2u];
+            const UINT count = detail::ReadU32(tp + toff + 4u);
+            const bool allowZeroDynamic =
+                allowResourceKindClass && (accessFlags & pc_compat::kPcshTableAccessDynamicSpan) != 0u;
+            if (hasCbv > 1u || tp[toff + 3u] != 0u ||
+                (accessFlags != 0u && !allowResourceKindClass) ||
+                (accessFlags & ~pc_compat::kPcshKnownTableAccessFlags) != 0u ||
+                (count == 0u && !allowZeroDynamic) ||
+                (!out.tableSpans.empty() && out.tableSpans.back().slot >= slot)) {
+                out = {};
+                return false;
+            }
+            out.tableSpans.push_back({slot, hasCbv != 0u, count, accessFlags});
+        }
+        out.halfViews.reserve(halfViewCount);
+        for (uint32_t i = 0u; i < halfViewCount; ++i, toff += 8u) {
+            const uint8_t rootSlot = tp[toff];
+            if (tp[toff + 1u] != 0u || tp[toff + 2u] != 0u || tp[toff + 3u] != 0u) {
+                out = {};
+                return false;
+            }
+            const pc_compat::HalfViewPlace place{rootSlot, detail::ReadU32(tp + toff + 4u)};
+            if (!out.halfViews.empty() && !(out.halfViews.back() < place)) {
+                out = {};
+                return false;
+            }
+            out.halfViews.push_back(place);
+        }
+        out.tlasBindings.reserve(tlasCount);
+        for (uint32_t i = 0u; i < tlasCount; ++i, toff += 8u) {
+            const uint8_t tlasSlot = tp[toff];
+            const uint8_t tableSlot = tp[toff + 1u];
+            if (!IsHwRtTlasRootSlot(tlasSlot) || tp[toff + 2u] != 0u || tp[toff + 3u] != 0u ||
+                (!out.tlasBindings.empty() && out.tlasBindings.back().tlasSlot >= tlasSlot)) {
+                out = {};
+                return false;
+            }
+            const uint32_t tableDword = detail::ReadU32(tp + toff + 4u);
+            if (std::find(out.rootSrvs.begin(), out.rootSrvs.end(), tlasSlot) == out.rootSrvs.end()) {
+                out = {};
+                return false;
+            }
+            out.tlasBindings.push_back(HwRtTlasBinding{tlasSlot, tableSlot, tableDword});
+        }
+        for (uint8_t srvSlot : out.rootSrvs) {
+            if (IsHwRtTlasRootSlot(srvSlot)) {
+                const bool found = std::any_of(
+                    out.tlasBindings.begin(), out.tlasBindings.end(),
+                    [srvSlot](const HwRtTlasBinding& tb) noexcept { return tb.tlasSlot == srvSlot; });
+                if (!found) {
+                    out = {};
+                    return false;
+                }
+            }
+        }
+    } else if (layout.version == kHalfViewsRecordVersion) {
         std::vector<pc_compat::HalfViewPcshTableSpan> parsedSpans;
         if (!pc_compat::ParsePcshV3Trailer(
                 raw.subspan(layout.trailerOffset), parsedSpans, out.halfViews,
@@ -897,6 +994,14 @@ try
                 return false;
             }
             out.tableSpans.push_back({p[off], p[off + 1u] != 0u, count, accessFlags});
+        }
+    }
+    if (layout.version != kHwRtRecordVersion) {
+        for (uint8_t srvSlot : out.rootSrvs) {
+            if (IsHwRtTlasRootSlot(srvSlot)) {
+                out = {};
+                return false;
+            }
         }
     }
     if (!ValidateDxilContainerStage(out.dxil, expectedStage)) {
@@ -1358,6 +1463,7 @@ try
         out.rawViewsBase != header_.rawViewsBase ||
         (out.featureMask & ~kKnownPcshFeatures) != 0u ||
         ((out.featureMask & kFeatHalfViews) != 0u && !header_.HasHalfViews()) ||
+        ((out.featureMask & kFeatHwRtRayQuery) != 0u && !header_.HasHwRtRayQuery()) ||
         ((out.featureMask & kFeatBvhEmptyBranch) != 0u && (header_.targetFlags & 8u) == 0u) ||
         ((out.featureMask & kPreciseDirectHeapFeatureBits) != 0u && !header_.HasPreciseDirectHeap()) ||
         ((out.featureMask & kPreciseDirectHeapSubBits) != 0u &&
@@ -1399,6 +1505,7 @@ try
         layout.rawViewsBase != header_.rawViewsBase ||
         layout.featureMask != entry.featureMask ||
         (layout.featureMask & ~kKnownPcshFeatures) != 0u ||
+        ((layout.featureMask & kFeatHwRtRayQuery) != 0u && !header_.HasHwRtRayQuery()) ||
         ((layout.featureMask & kPreciseDirectHeapFeatureBits) != 0u && !header_.HasPreciseDirectHeap()) ||
         ((layout.featureMask & kPreciseDirectHeapSubBits) != 0u &&
          (layout.featureMask & kFeatPreciseDirectHeapClass) == 0u) ||
@@ -1455,6 +1562,7 @@ try
             layout.featureMask != entry.featureMask ||
             (layout.featureMask & ~kKnownPcshFeatures) != 0u ||
             ((layout.featureMask & kFeatHalfViews) != 0u && !header_.HasHalfViews()) ||
+            ((layout.featureMask & kFeatHwRtRayQuery) != 0u && !header_.HasHwRtRayQuery()) ||
             ((layout.featureMask & kFeatBvhEmptyBranch) != 0u && (header_.targetFlags & 8u) == 0u) ||
             ((layout.featureMask & kPreciseDirectHeapFeatureBits) != 0u && !header_.HasPreciseDirectHeap()) ||
             ((layout.featureMask & kPreciseDirectHeapSubBits) != 0u &&

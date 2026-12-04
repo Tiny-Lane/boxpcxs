@@ -44,9 +44,12 @@ struct UmaBufferRefreshContext {
     pc_compat::ScarlettResourceAddressRegistry* resourceRegistry = nullptr;
     // Optional shared write-watch journal; falls back to module-internal journal when null.
     pc_compat::ScarlettWriteWatchJournal* writeWatchJournal = nullptr;
-    // Per-command-list memoization key (e.g. &list) and generation (mix recordingGeneration
-    // with cpuCopyMutationEpoch so intra-list CPU mirror mutations invalidate the memo).
+    // Per-command-list memoization key (e.g. &list), unique list instance identity
+    // (e.g. list.bindingIdentity to prevent ABA reuse on destroyed lists), and generation
+    // (mix recordingGeneration with cpuCopyMutationEpoch so intra-list CPU mirror mutations
+    // invalidate the memo).
     const void* listKey = nullptr;
+    UINT64 listIdentity = 0ull;
     UINT64 listGeneration = 0ull;
     // Monotonic frame index (1-based; 0 = unknown) used by per-buffer refresh tracking.
     UINT64 frameKey = 0ull;
@@ -67,6 +70,16 @@ struct UmaBufferRefreshContext {
     // prologue upload hub instead of recorded inline onto cmdList, ensuring visibility
     // across out-of-order multi-command-list and cross-queue submissions.
     bool deferGpuCopyToPrologue = false;
+    // When true (submission-grouped Phase 7A mode), recording only tracks the referenced
+    // (nativeBuffer, offset, end) span for listKey with O(1) dedup; all WriteWatch draining,
+    // radix epoch checks, and staging execute once per ExecuteCommandLists submission batch
+    // inside PrepareUmaBufferPrologueUploadForLists.
+    bool deferSyncToSubmit = false;
+};
+
+struct UmaSubmittedListKey {
+    const void* listKey = nullptr;
+    UINT64 listIdentity = 0ull;
 };
 
 struct UmaBufferPrologueUpload {
@@ -297,6 +310,22 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept;
     ID3D12Device* desktopDevice,
     D3D12_COMMAND_LIST_TYPE queueType,
     UmaBufferPrologueUpload& outUpload) noexcept;
+// Submission-grouped Phase 8A pre-lock sync: performs range-scoped coalesced XMem
+// WriteWatch draining ONLY for XmemWriteWatch buffers referenced by submittedLists,
+// syncs deferred buffer references into PendingUmaBufferUploadHub (retaining each
+// list's references so command-list replay stays coherent), and runs completely
+// outside queue submission/writeback locks.
+void SyncDeferredUmaBuffersForLists(
+    ID3D12Device* desktopDevice,
+    std::span<const UmaSubmittedListKey> submittedLists) noexcept;
+// Convenience entry point combining SyncDeferredUmaBuffersForLists +
+// PrepareUmaBufferPrologueUpload (used by unit tests and single-call callers).
+[[nodiscard]] HRESULT PrepareUmaBufferPrologueUploadForLists(
+    ID3D12Device* desktopDevice,
+    D3D12_COMMAND_LIST_TYPE queueType,
+    std::span<const UmaSubmittedListKey> submittedLists,
+    UmaBufferPrologueUpload& outUpload) noexcept;
+void ForgetUmaListRefs(const void* listKey) noexcept;
 void NoteUmaBufferPrologueSubmitted(
     ID3D12Device* desktopDevice,
     ID3D12CommandQueue* submitQueue,

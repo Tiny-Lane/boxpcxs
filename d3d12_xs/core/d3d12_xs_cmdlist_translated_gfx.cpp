@@ -11,6 +11,7 @@
 #include "uma/uma_native_root_cbv.h"
 #include "../scarlett_gpu_written_tracker.h"
 #include "../scarlett_sync_diagnostics.h"
+#include "../hwrt/scarlett_hwrt.h"
 #include "../translated/graphics_resource_access.h"
 #include "../translated/translated_pipeline_library.h"
 #include "../translated/translated_runtime_helpers.h"
@@ -136,6 +137,11 @@ UINT ComputeExactTableDescriptorSpan(
     return maxBoundedEnd;
 }
 
+void BindTranslatedOutputAndRasterStateImpl(
+    ScarlettCommandList& list,
+    const cache::TranslatedGraphicsPlan& plan,
+    bool countForGbufferCapture) noexcept;
+
 bool RecordUavShadowPreSyncEntries(
     TranslatedResolvers& state,
     const pc_compat::ScarlettDescriptorBridge::UavShadowEntry* shadows,
@@ -146,6 +152,17 @@ try
         return true;
     }
     ID3D12GraphicsCommandList* const desktop = state.list.desktop.Get();
+    struct ClobberRestoreGuard {
+        TranslatedResolvers& resolvers;
+        bool anyClobbered = false;
+        explicit ClobberRestoreGuard(TranslatedResolvers& r) noexcept : resolvers(r) {}
+        ~ClobberRestoreGuard() noexcept
+        {
+            if (anyClobbered) {
+                resolvers.list.RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
+            }
+        }
+    } restoreGuard(state);
     // The indirect path resets the live count between chunks.
     state.uavShadowSynced.resize(state.uavShadowSyncCount);
     state.uavShadowSynced.reserve(state.uavShadowSynced.size() + shadowCount);
@@ -201,7 +218,9 @@ try
         const bool synced = isBufShadow || state.list.descriptors->RecordUavShadowPreSync(
             desktop, entry, srcState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             &state.list.transferResources, &clobbered);
-        if (clobbered) state.list.RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
+        if (clobbered) {
+            restoreGuard.anyClobbered = true;
+        }
         if (!synced && entry.isDepthStencil) {
             state.lastTableResolveHr = DXGI_ERROR_UNSUPPORTED;
             return false;
@@ -210,6 +229,23 @@ try
             state.list.NotifyIndirectClampBarrierOrWrite(shadowRes);
             state.uavShadowSynced.push_back({entry, srcState, bufferUseState, bufferCopyBytes});
             ++state.uavShadowSyncCount;
+        }
+    }
+    if (restoreGuard.anyClobbered) {
+        restoreGuard.anyClobbered = false;
+        state.list.RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
+        if (FAILED(state.list.recordingStatus)) {
+            state.lastTableResolveHr = state.list.recordingStatus;
+            return false;
+        }
+        // RestoreDesktopGraphicsAndHeapsAfterInternalBlit binds raw title
+        // attachments and unclamped scissors and omits stencil ref, blend
+        // factor, and depth bounds. Re-apply the draw's translated output and
+        // raster state so mid-draw depth-twin pre-syncs never clobber it.
+        BindTranslatedOutputAndRasterStateImpl(state.list, state.plan, false);
+        if (FAILED(state.list.recordingStatus)) {
+            state.lastTableResolveHr = state.list.recordingStatus;
+            return false;
         }
     }
     return true;
@@ -1819,6 +1855,94 @@ bool ResolveGraphicsTableViewTitleVa(
         &list, table.titleHandle, dwordOffset, outTitleVa);
 }
 
+bool ResolveGraphicsTableTlasTitleVa(
+    const ScarlettCommandList& list, UINT64 titleHandle, uint32_t tableDword, uint64_t& outTitleVa) noexcept
+{
+    outTitleVa = 0ull;
+    if (titleHandle < 0x10000ull || (tableDword & 7u) != 0u) {
+        return false;
+    }
+    if (binding_detail::ResolveTableViewTitleVaFromHandle(&list, titleHandle, tableDword, outTitleVa) &&
+        outTitleVa != 0ull) {
+        return true;
+    }
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    const Bridge* const descriptors = list.descriptors.get();
+    if (!descriptors) {
+        return false;
+    }
+    const UINT64 descIdx = static_cast<UINT64>(tableDword / 8u);
+    Bridge::CpuMirrorToken tok{};
+    if (!binding_detail::CopyTitleTableBytes(
+            &tok,
+            reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(titleHandle)) +
+                static_cast<SIZE_T>(descIdx) * sizeof(Bridge::CpuMirrorToken),
+            sizeof(tok)) ||
+        tok.magic != Bridge::kCpuMirrorTokenMagic) {
+        return false;
+    }
+    Bridge::CpuMirrorToken effectiveTok = tok;
+    if (Bridge::IsPendingRawToken(tok)) {
+        Bridge::PendingRawMaterializeResult matRes{};
+        if (descriptors->ResolvePendingRawTokenForExternal(tok, effectiveTok, &matRes) && matRes.ok) {
+            if (!matRes.isUav && !matRes.useDefaultDesc &&
+                matRes.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE &&
+                matRes.srvDesc.RaytracingAccelerationStructure.Location != 0ull) {
+                outTitleVa = matRes.srvDesc.RaytracingAccelerationStructure.Location;
+                return true;
+            }
+            if (matRes.isNull) {
+                return false;
+            }
+        }
+    }
+    const uint8_t kind = static_cast<uint8_t>(effectiveTok.kindAndGen & 0xFu);
+    if (kind == Bridge::kCpuMirrorKindUav || kind == Bridge::kCpuMirrorKindLazyUav ||
+        kind == Bridge::kCpuMirrorKindCbv) {
+        return false;
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    ComPtr<ID3D12Resource> resource;
+    descriptors->InspectCpuMirrorSrv(effectiveTok, srvDesc, resource);
+    if (srvDesc.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE &&
+        srvDesc.RaytracingAccelerationStructure.Location != 0ull) {
+        outTitleVa = srvDesc.RaytracingAccelerationStructure.Location;
+        return true;
+    }
+    return false;
+}
+
+bool ResolveGraphicsTlas(
+    void* context, uint8_t tableSlot, uint32_t tableDword,
+    D3D12_GPU_VIRTUAL_ADDRESS& outHostGpuVa) noexcept
+{
+    outHostGpuVa = 0ull;
+    auto& list = *static_cast<ScarlettCommandList*>(context);
+    uint64_t consoleTlasVa = 0ull;
+    if (tableSlot < list.translatedGraphicsTables.size()) {
+        const auto& table = list.translatedGraphicsTables[tableSlot];
+        if (table.bound) {
+            (void)ResolveGraphicsTableTlasTitleVa(list, table.titleHandle, tableDword, consoleTlasVa);
+        }
+    }
+    ComPtr<ID3D12Device> devHold;
+    ID3D12Device* const dev = ResolveDesktopDevice(list, devHold);
+    if (!dev) {
+        return false;
+    }
+    ComPtr<ID3D12Resource> hostTlasRes;
+    if (!pc_compat::hwrt::ResolveTlasForShaderBind(dev, consoleTlasVa, outHostGpuVa, hostTlasRes) ||
+        outHostGpuVa == 0ull || !hostTlasRes) {
+        outHostGpuVa = 0ull;
+        return false;
+    }
+    if (!RetainResource(list, hostTlasRes.Get())) {
+        outHostGpuVa = 0ull;
+        return false;
+    }
+    return true;
+}
+
 bool StageTranslatedIndexBuffer(
     ScarlettCommandList& list,
     D3D12_INDEX_BUFFER_VIEW& outIbView,
@@ -2116,8 +2240,12 @@ void AppendNativeIndexBufferReadBarrier(
     }
 }
 
-void BindTranslatedOutputAndRasterState(
-    ScarlettCommandList& list, const cache::TranslatedGraphicsPlan& plan) noexcept
+namespace {
+
+void BindTranslatedOutputAndRasterStateImpl(
+    ScarlettCommandList& list,
+    const cache::TranslatedGraphicsPlan& plan,
+    bool countForGbufferCapture) noexcept
 {
     auto& cache = list.desktopGfxCache;
     if (cache.cmdList != list.desktop.Get() || cache.recordingGeneration != list.recordingGeneration) {
@@ -2368,7 +2496,8 @@ void BindTranslatedOutputAndRasterState(
         }
     }
 
-    if (pc_compat::ScarlettGbufferCapture::IsEnabled() &&
+    if (countForGbufferCapture &&
+        pc_compat::ScarlettGbufferCapture::IsEnabled() &&
         rtW >= 640ull && rtH >= 360u &&
         list.clearAttachments.count >= 3u &&
         list.clearAttachments.color[0].resource &&
@@ -2487,7 +2616,14 @@ void BindTranslatedOutputAndRasterState(
             }
         }
     }
+}
 
+} // namespace
+
+void BindTranslatedOutputAndRasterState(
+    ScarlettCommandList& list, const cache::TranslatedGraphicsPlan& plan) noexcept
+{
+    BindTranslatedOutputAndRasterStateImpl(list, plan, true);
 }
 
 // Merges post-draw UMA UAV barriers and RT/DS restore barriers into a single ResourceBarrier call.
@@ -2723,6 +2859,8 @@ PreparedDrawContextStatus PrepareTranslatedDrawContextAndRetain(
     outCtx.rootVaContext = &resolvers;
     outCtx.resolveTableViewTitleVa = &ResolveGraphicsTableViewTitleVa;
     outCtx.tableViewVaContext = &list;
+    outCtx.resolveTlas = &ResolveGraphicsTlas;
+    outCtx.tlasContext = &list;
     outCtx.refreshBindlessHeapBuffers = &RefreshGraphicsBindlessHeapBuffers;
     outCtx.bindlessHeapContext = &resolvers;
     outCtx.viewHeap = boundViewHeap;

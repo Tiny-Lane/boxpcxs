@@ -71,6 +71,7 @@ enum class Stage : uint32_t {
 inline constexpr uint32_t kFormatVersion = 1u;
 inline constexpr uint32_t kTableSpanRecordVersion = 2u;
 inline constexpr uint32_t kHalfViewsRecordVersion = pc_compat::kHalfViewsRecordVersion;
+inline constexpr uint32_t kHwRtRecordVersion = 4u;
 inline constexpr uint32_t kPackHeaderBytes = 48u;
 inline constexpr uint32_t kPackIndexEntryBytes = 68u;
 inline constexpr uint32_t kRecordHeaderBytes = 108u;
@@ -80,11 +81,18 @@ inline constexpr uint32_t kUserDataSpace = 0u;
 inline constexpr uint32_t kSamplerSpace = 0u;
 inline constexpr uint32_t kRootDescriptorSpace = 1u;
 inline constexpr uint8_t kMinSyntheticRootSlot = 251u;
+inline constexpr uint8_t kFirstHwRtTlasRegister = 230u;
+inline constexpr uint8_t kLastHwRtTlasRegister = 241u;
 inline constexpr uint8_t kSlotStridesRegister = 255u;
 inline constexpr uint8_t kSlotTableStridesRegister = 252u;
 inline constexpr uint8_t kSlotViewAddressesRegister = 251u;
 inline constexpr uint8_t kSlotMemoryRegister = 254u;
 inline constexpr uint8_t kSlotFaultsRegister = 253u;
+
+[[nodiscard]] inline constexpr bool IsHwRtTlasRootSlot(uint8_t slot) noexcept
+{
+    return slot >= kFirstHwRtTlasRegister && slot <= kLastHwRtTlasRegister;
+}
 inline constexpr uint32_t kStrideTableDwords = 1u << 21u;
 inline constexpr uint32_t kViewAddressTableEntries = 1u << 21u;
 inline constexpr uint32_t kViewAddressEntryBytes = 8u;
@@ -131,6 +139,7 @@ inline constexpr uint32_t kFeatDirectResourceHeapTextureRead = 1u << 16u;
 inline constexpr uint32_t kFeatDirectResourceHeapBufferUav   = 1u << 17u;
 inline constexpr uint32_t kFeatDirectResourceHeapTextureUav  = 1u << 18u;
 inline constexpr uint32_t kFeatSlotViewAddresses             = 1u << 19u;
+inline constexpr uint32_t kFeatHwRtRayQuery                  = 1u << 20u;
 inline constexpr uint32_t kResourceKindDirectHeapBits =
     kFeatDirectResourceHeapBufferRead | kFeatDirectResourceHeapTextureRead |
     kFeatDirectResourceHeapBufferUav | kFeatDirectResourceHeapTextureUav;
@@ -141,10 +150,12 @@ inline constexpr uint32_t kPreciseDirectHeapFeatureBits =
     kFeatPreciseDirectHeapClass | kPreciseDirectHeapSubBits;
 inline constexpr uint32_t kPreciseDirectHeapTargetFlag = 1u << 4u;
 inline constexpr uint32_t kResourceKindClassTargetFlag = 1u << 5u;
+inline constexpr uint32_t kHwRtRayQueryTargetFlag = 1u << 6u;
 inline constexpr uint32_t kKnownPcshFeatures = kFeatSlotStrides | kFeatSlotTableStrides |
     kFeatSlotMemory | kFeatSpecialUserData | kFeatRootIndexedViews | kFeatDirectHeap |
     kFeatStaticSamplers | kFeatRootDescriptors | kFeatWaveOps | kFeatHalfViews |
-    kFeatBvhEmptyBranch | kPreciseDirectHeapFeatureBits | kFeatSlotViewAddresses;
+    kFeatBvhEmptyBranch | kPreciseDirectHeapFeatureBits | kFeatSlotViewAddresses |
+    kFeatHwRtRayQuery;
 
 // Features requiring auxiliary host buffers not yet wired in the standard fast path.
 inline constexpr uint32_t kDefaultRejectFeatureMask =
@@ -190,6 +201,26 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
             L"PC_COMPAT_D3D12_ROOT_INDEXED_VIEWS", value, static_cast<DWORD>(std::size(value)));
         return len == 1u && value[0] == L'1';
     }();
+    return enabled;
+}
+
+[[nodiscard]] inline bool HwRtRayQueryLiftEnabledByEnv() noexcept
+{
+    const auto readEnv = []() noexcept -> bool {
+        wchar_t liftVal[8]{};
+        const DWORD liftLen = GetEnvironmentVariableW(
+            L"PC_COMPAT_D3D12_HW_RT_LIFT", liftVal, static_cast<DWORD>(std::size(liftVal)));
+        if (liftLen == 1u && liftVal[0] == L'0') return false;
+        if (liftLen == 1u && liftVal[0] == L'1') return true;
+        wchar_t hwVal[8]{};
+        const DWORD hwLen = GetEnvironmentVariableW(
+            L"PC_COMPAT_D3D12_HW_RT", hwVal, static_cast<DWORD>(std::size(hwVal)));
+        return !(hwLen == 1u && hwVal[0] == L'0');
+    };
+    if (pc_compat::runtime_context::IsTestProcess()) {
+        return readEnv();
+    }
+    static const bool enabled = readEnv();
     return enabled;
 }
 
@@ -403,8 +434,8 @@ struct PackHeader {
     [[nodiscard]] uint32_t MaxWave() const noexcept { return (targetFlags >> 8u) & 0xFFu; }
     [[nodiscard]] bool HasKnownTarget() const noexcept
     {
-        // PCSHPK01 v1: RDNA, validation, half views, BVH branch, precise direct heap, resource-kind class, max wave.
-        constexpr uint32_t knownFlags = 0xFF3Fu;
+        // PCSHPK01 v1: RDNA, validation, half views, BVH branch, precise direct heap, resource-kind class, HW-RT RayQuery, max wave.
+        constexpr uint32_t knownFlags = 0xFF7Fu;
         return (targetFlags & ~knownFlags) == 0u &&
             (MaxWave() == 32u || MaxWave() == 64u);
     }
@@ -421,6 +452,10 @@ struct PackHeader {
     [[nodiscard]] bool HasResourceKindClass() const noexcept
     {
         return (targetFlags & kResourceKindClassTargetFlag) != 0u;
+    }
+    [[nodiscard]] bool HasHwRtRayQuery() const noexcept
+    {
+        return (targetFlags & kHwRtRayQueryTargetFlag) != 0u;
     }
 };
 
@@ -511,6 +546,12 @@ struct TranslatedTableSpan {
     }
 };
 
+struct HwRtTlasBinding {
+    uint8_t tlasSlot = 0u;   // Synthetic root SRV register in [230..241], space 1
+    uint8_t tableSlot = 0u;  // Console root descriptor table parameter index
+    uint32_t tableDword = 0u; // Dword offset within the table holding the TLAS descriptor
+};
+
 struct TranslatedShaderRecord {
     Stage stage = Stage::Compute;
     uint32_t targetFlags = 0u;
@@ -529,6 +570,7 @@ struct TranslatedShaderRecord {
     std::vector<uint8_t> dxil;
     std::vector<TranslatedTableSpan> tableSpans;
     std::vector<pc_compat::HalfViewPlace> halfViews;
+    std::vector<HwRtTlasBinding> tlasBindings;
 };
 
 struct DesktopRootDescriptorBind {
@@ -548,8 +590,24 @@ struct TranslatedStagePlan {
     std::vector<TranslatedTableSpan> tableSpans;
     std::vector<RootIndexedViewSpec> rootIndexedViews;
     std::vector<pc_compat::HalfViewPlace> halfViews;
+    std::vector<HwRtTlasBinding> tlasBindings;
 
     ComputePsv0Counts psv0{};
+
+    [[nodiscard]] bool HasHwRtTlasBindings() const noexcept
+    {
+        return !tlasBindings.empty();
+    }
+
+    [[nodiscard]] const HwRtTlasBinding* FindTlasBinding(uint8_t tlasSlot) const noexcept
+    {
+        for (const auto& b : tlasBindings) {
+            if (b.tlasSlot == tlasSlot) {
+                return &b;
+            }
+        }
+        return nullptr;
+    }
 
     [[nodiscard]] TranslatedTableSpan TableSpan(uint8_t slot) const noexcept
     {
@@ -609,7 +667,8 @@ inline TranslatedStagePlan MakeTranslatedStagePlan(TranslatedShaderRecord& recor
 {
     TranslatedStagePlan plan{record.stage, param, record.userDataDwords, record.featureMask,
             std::move(record.userData), std::move(record.tableSpans),
-            std::move(record.rootIndexedViews), std::move(record.halfViews)};
+            std::move(record.rootIndexedViews), std::move(record.halfViews),
+            std::move(record.tlasBindings)};
     ParseShaderPsv0Counts(record.dxil, plan.psv0);
     return plan;
 }
@@ -1450,6 +1509,20 @@ try
         return DXGI_ERROR_UNSUPPORTED;
     }
 
+    const bool anyStageHasHwRt = std::any_of(stages.begin(), stages.end(),
+        [](const StageSynthesisInput& stage) noexcept {
+            return ((stage.record->featureMask & kFeatHwRtRayQuery) != 0u) ||
+                   !stage.record->tlasBindings.empty();
+        });
+    const bool anyHwRtTlasView = std::any_of(views.begin(), views.end(),
+        [](const RootViewKey& v) noexcept {
+            return v.kind == 1u && IsHwRtTlasRootSlot(v.slot);
+        });
+    if ((anyStageHasHwRt || anyHwRtTlasView) &&
+        (!HwRtRayQueryLiftEnabledByEnv() || !DeviceSupportsRaytracingTier11Cached(device))) {
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+
     // Graphics keeps its existing bounded layout. Compute opts in per title
     // slot when the shader requests the byte bias for an aligned raw view.
     const bool graphicsPipeline = std::any_of(stages.begin(), stages.end(),
@@ -1465,7 +1538,8 @@ try
             v.kind == 1u ? D3D12_ROOT_PARAMETER_TYPE_SRV
                          : (v.kind == 2u ? D3D12_ROOT_PARAMETER_TYPE_UAV : D3D12_ROOT_PARAMETER_TYPE_CBV);
         D3D12_ROOT_PARAMETER1 rp{};
-        const bool bounded = v.slot < kMinSyntheticRootSlot &&
+        const bool isHwRtTlas = (v.kind == 1u && IsHwRtTlasRootSlot(v.slot));
+        const bool bounded = v.slot < kMinSyntheticRootSlot && !isHwRtTlas &&
             (ptype == D3D12_ROOT_PARAMETER_TYPE_SRV || ptype == D3D12_ROOT_PARAMETER_TYPE_UAV) &&
             (graphicsPipeline || computeViewBiasSlots[v.slot]);
         if (bounded) {
@@ -1928,5 +2002,11 @@ private:
     mutable std::atomic<uint64_t> distinctRejectedRootIndexedViews_{0ull};
     mutable std::atomic<uint64_t> distinctPackMisses_{0ull};
 };
+
+// Process-wide cold PSO compile activity queries used by queue sync waits so
+// legitimate multi-second cold shader compiles do not trigger premature idle
+// timeouts while still preserving strict deadlock detection when idle.
+[[nodiscard]] uint32_t ActiveColdPsoCompileCount() noexcept;
+[[nodiscard]] uint64_t ColdPsoCompileActivityEpoch() noexcept;
 
 } // namespace pc_compat::translated_shader_cache

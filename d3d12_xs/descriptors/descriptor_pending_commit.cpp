@@ -222,7 +222,7 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
                 heap.ClearDeferredTexPending(slot);
             } else if (hasNullDeferredSrv) {
                 ID3D12Resource* const neutralRes =
-                    ResolveNeutralDeferredTexResource(nullDeferredSrv.ViewDimension);
+                    ResolveNeutralDeferredTexResource(nullDeferredSrv.ViewDimension, nullDeferredSrv.Format);
                 WriteDeferredSrvToSlotLocked(heap, slot, neutralRes, nullDeferredSrv);
                 displacedView = ResetNativeViewLocked(heap, slot);
                 if (!allowDeferredTexCreate) {

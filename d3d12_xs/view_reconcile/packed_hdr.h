@@ -4,8 +4,12 @@
 
 namespace pc_compat::view_reconcile_detail {
 
-inline constexpr DXGI_FORMAT kRgb9e5PreferredStandIn = DXGI_FORMAT_R11G11B10_FLOAT;
-inline constexpr DXGI_FORMAT kRgb9e5FallbackStandIn = DXGI_FORMAT_R16G16B16A16_FLOAT;
+// Prefer R16G16B16A16_FLOAT over R11G11B10_FLOAT for R9G9B9E5_SHAREDEXP stand-ins:
+// RGB9E5 carries 9-bit mantissa across all 3 channels (including blue) and a 5-bit shared
+// exponent reaching 2^-24, whereas R11G11B10_FLOAT truncates blue to 5-bit mantissa and
+// flushes low-light values below 2^-14 to zero (causing dusk/sky/GI banding & black crush).
+inline constexpr DXGI_FORMAT kRgb9e5PreferredStandIn = DXGI_FORMAT_R16G16B16A16_FLOAT;
+inline constexpr DXGI_FORMAT kRgb9e5FallbackStandIn = DXGI_FORMAT_R11G11B10_FLOAT;
 
 [[nodiscard]] inline constexpr bool IsRgb9e5StandInResourceFormat(
     DXGI_FORMAT nativeFormat) noexcept
@@ -18,9 +22,9 @@ inline constexpr DXGI_FORMAT kRgb9e5FallbackStandIn = DXGI_FORMAT_R16G16B16A16_F
 [[nodiscard]] inline constexpr DXGI_FORMAT ResolveRgb9e5StandInResourceFormat(
     DXGI_FORMAT nativeFormat) noexcept
 {
-    return nativeFormat == kRgb9e5PreferredStandIn
-        ? kRgb9e5PreferredStandIn
-        : kRgb9e5FallbackStandIn;
+    return nativeFormat == DXGI_FORMAT_R11G11B10_FLOAT
+        ? DXGI_FORMAT_R11G11B10_FLOAT
+        : DXGI_FORMAT_R16G16B16A16_FLOAT;
 }
 
 enum class PackedHdrSrvMode {

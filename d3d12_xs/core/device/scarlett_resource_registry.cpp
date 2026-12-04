@@ -1270,7 +1270,7 @@ bool ScarlettResourceAddressRegistry::ResolveExactBaseGpuTarget(
     UINT reqHeight,
     UINT16 reqDepthOrArray,
     UINT16 reqMips,
-    ResolvedEntry& out) noexcept
+    ResolvedEntry& out) const noexcept
 {
     out = {};
     if (!address || dim == D3D12_RESOURCE_DIMENSION_UNKNOWN ||
@@ -1397,49 +1397,55 @@ UINT ScarlettResourceAddressRegistry::ResolveExactBasePlacedTwins(
     return static_cast<UINT>(outSiblings.size());
 }
 
-UINT64 ScarlettResourceAddressRegistry::FindNextTextureBaseAddressAfter(
-    UINT64 startVa, UINT64 endVa) const noexcept
+bool ScarlettResourceAddressRegistry::HasForeignTextureInRange(
+    UINT64 ownerBaseVa,
+    UINT64 ownerAliasVa,
+    UINT64 rangeStart,
+    UINT64 rangeEnd) const noexcept
 {
-    if (startVa == 0ull || endVa <= startVa) {
-        return 0ull;
+    if (rangeStart == 0ull || rangeEnd <= rangeStart) {
+        return false;
     }
     const UINT32 stripeIdx = ThreadLocalCache::ThreadStripeIndex();
     ScopedReadLock lock(sync_->stripes[stripeIdx]);
 
-    const UINT64 firstBucket = startVa >> kBucketShift;
-    const UINT64 lastBucket = (endVa - 1ull) >> kBucketShift;
+    const UINT64 firstBucket = rangeStart >> kBucketShift;
+    const UINT64 lastBucket = (rangeEnd - 1ull) >> kBucketShift;
     constexpr UINT64 kMaxScanBuckets = 256ull;
     const UINT64 clampedLast = (lastBucket > firstBucket + kMaxScanBuckets)
         ? (firstBucket + kMaxScanBuckets)
         : lastBucket;
 
-    UINT64 bestNext = 0ull;
-    auto consider = [&](const SpanItem& item) noexcept {
+    auto isForeignOverlap = [&](const SpanItem& item) noexcept -> bool {
         const D3D12_RESOURCE_DIMENSION dim = item.Dimension();
         if (dim == D3D12_RESOURCE_DIMENSION_UNKNOWN || dim == D3D12_RESOURCE_DIMENSION_BUFFER) {
-            return;
+            return false;
         }
-        if (item.baseAddress > startVa && item.baseAddress < endVa) {
-            if (bestNext == 0ull || item.baseAddress < bestNext) {
-                bestNext = item.baseAddress;
-            }
+        if (item.baseAddress == ownerBaseVa ||
+            (ownerAliasVa != 0ull && item.baseAddress == ownerAliasVa)) {
+            return false;
         }
+        const UINT64 itemEnd = (item.backingBytes > UINT64_MAX - item.baseAddress)
+            ? UINT64_MAX
+            : (item.baseAddress + item.backingBytes);
+        return item.baseAddress < rangeEnd && itemEnd > rangeStart;
     };
     for (UINT64 b = firstBucket; b <= clampedLast; ++b) {
         const BucketView bucket = bucketTable_.Find(b);
         for (size_t i = 0u; i < bucket.count; ++i) {
-            consider(bucket.items[i]);
-        }
-        if (bestNext != 0ull && (bestNext >> kBucketShift) == b) {
-            break;
+            if (isForeignOverlap(bucket.items[i])) {
+                return true;
+            }
         }
     }
-    if (!largeSpans_.empty() && endVa > largeMinBase_ && startVa < largeMaxEnd_) {
+    if (!largeSpans_.empty() && rangeEnd > largeMinBase_ && rangeStart < largeMaxEnd_) {
         for (const auto& item : largeSpans_) {
-            consider(item);
+            if (isForeignOverlap(item)) {
+                return true;
+            }
         }
     }
-    return bestNext;
+    return false;
 }
 
 bool ScarlettResourceAddressRegistry::TryPeekAnyMetadata(

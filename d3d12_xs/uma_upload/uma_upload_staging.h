@@ -177,9 +177,11 @@ inline HRESULT ScarlettUmaUploader::PrepareBufferStaging(
     UINT64 destOffset,
     bool skipIfAllZero,
     StagingUsage usage,
-    Microsoft::WRL::ComPtr<ID3D12Resource>& outStaging) noexcept
+    Microsoft::WRL::ComPtr<ID3D12Resource>& outStaging,
+    UINT64& outStagingOffset) noexcept
 {
     outStaging.Reset();
+    outStagingOffset = 0ull;
     if (byteCount == 0ull) {
         return S_FALSE;
     }
@@ -204,14 +206,19 @@ inline HRESULT ScarlettUmaUploader::PrepareBufferStaging(
     }
 
     const SIZE_T copySize = static_cast<SIZE_T>(byteCount);
-    if (!IsUmaRangeReadable(cpuSrc, copySize)) {
+    const uint64_t srcVa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cpuSrc));
+    const uma_upload::UmaRangeProbeResult probe =
+        uma_upload::QueryUmaRangeStateZeroExcept(srcVa, copySize);
+    if (!probe.readable || probe.cpuVa != srcVa) {
         RecordUnreadable();
         return HRESULT_FROM_WIN32(ERROR_NOACCESS);
     }
 
     if (skipIfAllZero) {
         bool hasNonZero = false;
-        if (!HasNonZeroUmaBytes(cpuSrc, copySize, hasNonZero)) {
+        if (!uma_upload_detail::ScanUmaBytesGuarded(
+                static_cast<const std::byte*>(cpuSrc), copySize, hasNonZero)) {
+            uma_upload_detail::InvalidateUmaIntervalCacheSlot(srcVa);
             RecordUnreadable();
             return HRESULT_FROM_WIN32(ERROR_NOACCESS);
         }
@@ -223,12 +230,12 @@ inline HRESULT ScarlettUmaUploader::PrepareBufferStaging(
 
     StagingAllocation staging;
     const HRESULT stagingHr = AcquireStaging(byteCount, usage, staging);
-    if (FAILED(stagingHr)) {
+    if (FAILED(stagingHr) || !staging.resource || !staging.data) {
         RecordFailure();
-        return stagingHr;
+        return FAILED(stagingHr) ? stagingHr : E_OUTOFMEMORY;
     }
 
-    const bool copied = SafeReadUmaBytes(cpuSrc, staging.data, copySize);
+    const bool copied = uma_upload::CopyProbedUmaBytes(srcVa, probe, staging.data, copySize);
     staging.FinishWrite(copied ? copySize : 0u);
     if (!copied) {
         RecordUnreadable();
@@ -236,6 +243,7 @@ inline HRESULT ScarlettUmaUploader::PrepareBufferStaging(
     }
 
     outStaging = std::move(staging.resource);
+    outStagingOffset = staging.offset;
     return S_OK;
 }
 

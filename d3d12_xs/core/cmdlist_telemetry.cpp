@@ -5,6 +5,7 @@
 #include "../scarlett_command_allocator.h"
 #include "../scarlett_fence.h"
 #include "../scarlett_gpu_shared_memory.h"
+#include "../hwrt/scarlett_hwrt.h"
 #include "../memory/scarlett_texture_readback.h"
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../translated/translated_depth_plane_blit.h"
@@ -703,11 +704,12 @@ private:
             appendFmt(std::snprintf(
                 line, sizeof(line),
                 "[pc_compat][compute_subphase] udResolve=%.2fms tblUma=%.2fms matDirty=%.2fms "
-                "bindlessUma=%.2fms uavShadow=%.2fms nativeRec=%.2fms fallback=%.2fms slotMem=%.2fms\n",
+                "bindlessUma=%.2fms uavShadow=%.2fms uavRb=%.2fms nativeRec=%.2fms fallback=%.2fms slotMem=%.2fms\n",
                 loadMs(phase.computeSubUdResolveTicks), loadMs(phase.computeSubTblUmaTicks),
                 loadMs(phase.computeSubMatDirtyTicks), loadMs(phase.computeSubBindlessUmaTicks),
-                loadMs(phase.computeSubUavShadowTicks), loadMs(phase.computeSubNativeRecTicks),
-                loadMs(phase.computeSubFallbackTicks), loadMs(phase.computeSubSlotMemoryTicks)));
+                loadMs(phase.computeSubUavShadowTicks), loadMs(phase.computeSubUavReadbackTicks),
+                loadMs(phase.computeSubNativeRecTicks), loadMs(phase.computeSubFallbackTicks),
+                loadMs(phase.computeSubSlotMemoryTicks)));
             if (const auto pageDir = pc_compat::ScarlettTranslatedPageDirectory::GetPrimaryInstance()) {
                 const auto sm = pageDir->SnapshotStats();
                 appendFmt(std::snprintf(
@@ -757,6 +759,18 @@ private:
                     line, sizeof(line),
                     "[pc_compat][uav_depth_twin_telemetry] depthBlits=%llu singlePlane=%llu stencil=%llu fail=%llu\n",
                     ull(db.depthBlits), ull(db.singlePlaneCopies), ull(db.stencilCopies), ull(db.blitFailures)));
+            }
+            {
+                const auto hwrt = pc_compat::hwrt::SnapshotHwRtTelemetry();
+                appendFmt(std::snprintf(
+                    line, sizeof(line),
+                    "[pc_compat][hwrt_telemetry] active=%u initOk=%u initFails=%llu "
+                    "blasBuilds=%llu blasRefits=%llu tlasBuilds=%llu rehydrates=%llu copies=%llu "
+                    "bindHits=%llu bindDummyFallback=%llu bindFails=%llu\n",
+                    hwrt.active ? 1u : 0u, hwrt.initOk ? 1u : 0u, ull(hwrt.initFails),
+                    ull(hwrt.blasBuilds), ull(hwrt.blasRefits), ull(hwrt.tlasBuilds),
+                    ull(hwrt.rehydrates), ull(hwrt.copies),
+                    ull(hwrt.bindHits), ull(hwrt.bindDummyFallback), ull(hwrt.bindFails)));
             }
 
             appendFmt(std::snprintf(

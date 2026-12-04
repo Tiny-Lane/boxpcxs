@@ -27,6 +27,7 @@ EXPORTS
     XMemCompatQueryWriteWatch
     XMemCompatResetWriteWatch
     XMemCompatHasWriteWatch
+    XMemCompatDrainAllWriteWatch
     XMemCompatQueryRegionMetadata
     XMemCompatQueryMemoryAccounting
     XMemCompatHasSystemProfileHooks

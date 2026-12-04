@@ -1162,7 +1162,11 @@ int main()
         ok = Check(name, bytes, expected) && ok;
     };
     mutate("unsupported target wave", 16u, 48u << 8u, Expected::RejectPack);
-    mutate("unknown target flag", 16u, (32u << 8u) | 0x40u, Expected::RejectPack);
+    mutate("unknown target flag", 16u, (32u << 8u) | 0x80u, Expected::RejectPack);
+    auto hwRtTargetFlag = baseline;
+    Put(hwRtTargetFlag, 16u, (32u << 8u) | kHwRtRayQueryTargetFlag);
+    Put(hwRtTargetFlag, kPayload + 12u, (32u << 8u) | kHwRtRayQueryTargetFlag);
+    ok = Check("hw-rt rayquery target flag accepted", hwRtTargetFlag, Expected::Load) && ok;
     mutate("duplicate index key", kHeader + kIndex, 1u, Expected::RejectPack);
     mutate("unsorted index key", kHeader + kIndex, 0u, Expected::RejectPack);
     mutate("overlapping index and payload", 40u, static_cast<uint32_t>(kPayload - 1u),

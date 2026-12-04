@@ -226,7 +226,7 @@ public:
                                    UINT reqHeight,
                                    UINT16 reqDepthOrArray,
                                    UINT16 reqMips,
-                                   ResolvedEntry& out) noexcept;
+                                   ResolvedEntry& out) const noexcept;
 
     // Collects all other live non-depth, non-MSAA native textures registered at
     // exact baseAddress with matching dimension (excluding excludeNative) so
@@ -236,11 +236,14 @@ public:
                                      ID3D12Resource* excludeNative,
                                      std::vector<ResolvedEntry>& outSiblings) noexcept;
 
-    // Returns the smallest registered texture baseAddress strictly inside
-    // (startVa, endVa), or 0 if no other texture starts within that span.
-    // Used by mip-on-demand probing to avoid reading pages belonging to a
-    // neighboring texture packed inside unstreamed top mip VA space.
-    UINT64 FindNextTextureBaseAddressAfter(UINT64 startVa, UINT64 endVa) const noexcept;
+    // Returns true if any registered texture with a different base VA (neither
+    // ownerBaseVa nor ownerAliasVa) intersects [rangeStart, rangeEnd). Used by
+    // mip-on-demand probing on top mips without rejecting higher-offset mip tails.
+    bool HasForeignTextureInRange(
+        UINT64 ownerBaseVa,
+        UINT64 ownerAliasVa,
+        UINT64 rangeStart,
+        UINT64 rangeEnd) const noexcept;
 
     // Lightweight zero-AddRef/Release metadata query. Uses lock-free epoch-validated
     // thread-local POD cache on hot hits/misses and own-stripe SRWLOCK on cache miss.

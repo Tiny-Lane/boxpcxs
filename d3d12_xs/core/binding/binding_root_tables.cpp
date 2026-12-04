@@ -67,6 +67,7 @@ UmaBufferRefreshContext MakeBindingUmaRefreshContext(
     context.transferResources = &list.transferResources;
     context.resourceRegistry = list.resourceRegistry.get();
     context.listKey = &list;
+    context.listIdentity = list.bindingIdentity;
     context.computeRecording = &list.computeRecording;
     context.listGeneration =
         (list.recordingGeneration * 0x9E3779B185EBCA87ull) ^ list.cpuCopyMutationEpoch;
@@ -75,6 +76,7 @@ UmaBufferRefreshContext MakeBindingUmaRefreshContext(
     context.outRecordedGpuCopy = recordedGpuCopy;
     context.onGpuBufferCopy = &InvalidateIndirectBatchForUmaCopy;
     context.deferGpuCopyToPrologue = true;
+    context.deferSyncToSubmit = true;
     return context;
 }
 
@@ -189,10 +191,12 @@ void FillComputeRootRefreshContext(
         // can still record a GPU copy into an indirect input.
         out.transferResources = &g_activeComputeRefreshList.list->transferResources;
         out.listKey = g_activeComputeRefreshList.list;
+        out.listIdentity = g_activeComputeRefreshList.list->bindingIdentity;
         out.computeRecording = &g_activeComputeRefreshList.list->computeRecording;
         out.listGeneration = g_activeComputeRefreshList.listGeneration;
         out.onGpuBufferCopy = &InvalidateIndirectBatchForUmaCopy;
         out.deferGpuCopyToPrologue = true;
+        out.deferSyncToSubmit = true;
     } else if (ctx->desktopList != nullptr) {
         out.listKey = ctx->desktopList;
         out.listGeneration = ctx->registryEpoch;

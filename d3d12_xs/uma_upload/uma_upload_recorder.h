@@ -2,6 +2,7 @@
 
 #include "uma_upload_staging.h"
 #include "../scarlett_fence_wait.h"
+#include "../srv_backing/uma_reserved_tile_pool.h"
 
 #include <array>
 #include <utility>
@@ -14,17 +15,17 @@ namespace uma_upload_detail {
 inline constexpr GUID kImmediateAsyncRingGuid = {
     0x6c1f94b2u, 0x72d8u, 0x4a51u, {0x8du, 0x40u, 0x19u, 0xe3u, 0x5bu, 0xc7u, 0x2au, 0x84u}};
 
-// Non-blocking 16-slot immediate command allocator + staging/destination keep-alive ring.
+// Non-blocking 64-slot immediate command allocator + staging/destination keep-alive ring.
 // Attached via SetPrivateDataInterface to ScarlettUmaUploader::immediateQueue_ so its
 // lifetime is tied cleanly to the queue with zero reference cycles and waits for the
 // final submitted fence value on teardown. Also lazily owns a dedicated hardware
-// D3D12_COMMAND_LIST_TYPE_COPY command queue + 16-slot ring + fence so COMMON async
+// D3D12_COMMAND_LIST_TYPE_COPY command queue + 64-slot ring + fence so COMMON async
 // immediate DMA uploads execute on the hardware GPU Copy Engine off the 3D queue via
 // implicit COMMON -> COPY_DEST -> COMMON promotion/decay.
 class ImmediateAsyncRingObject final : public pool_core::RefCountedIUnknownBase<ImmediateAsyncRingObject> {
 public:
-    static constexpr size_t kSlotCount = 16u;
-    static constexpr UINT64 kMaxInFlightStagingBytes = 32ull * 1024ull * 1024ull;
+    static constexpr size_t kSlotCount = 64u;
+    static constexpr UINT64 kMaxInFlightStagingBytes = 128ull * 1024ull * 1024ull;
 
     struct Slot {
         Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
@@ -139,27 +140,33 @@ inline bool SweepCompletedRingSlots(
 
 inline UINT64 ComputeUniqueRetainedStagingBytes(
     const std::array<ImmediateAsyncRingObject::Slot, ImmediateAsyncRingObject::kSlotCount>& first,
-    const std::array<ImmediateAsyncRingObject::Slot, ImmediateAsyncRingObject::kSlotCount>* second = nullptr) noexcept
+    const std::array<ImmediateAsyncRingObject::Slot, ImmediateAsyncRingObject::kSlotCount>* second = nullptr,
+    ID3D12Resource* candidateStaging = nullptr,
+    UINT64 candidateBytes = 0ull,
+    UINT64* outExistingBytes = nullptr) noexcept
 {
-    std::array<ID3D12Resource*, ImmediateAsyncRingObject::kSlotCount * 2u> seen{};
+    std::array<ID3D12Resource*, ImmediateAsyncRingObject::kSlotCount * 2u + 1u> seen{};
     size_t seenCount = 0u;
     UINT64 total = 0ull;
+    const auto addUnique = [&](ID3D12Resource* res, UINT64 bytes) noexcept {
+        if (!res || bytes == 0ull) return;
+        for (size_t i = 0u; i < seenCount; ++i) {
+            if (seen[i] == res) return;
+        }
+        if (seenCount < seen.size()) {
+            seen[seenCount++] = res;
+            total += bytes;
+        }
+    };
     const auto accum = [&](const auto& arr) noexcept {
         for (const auto& s : arr) {
-            ID3D12Resource* res = s.staging.Get();
-            if (!res || s.stagingWidthBytes == 0ull) continue;
-            bool dup = false;
-            for (size_t i = 0u; i < seenCount; ++i) {
-                if (seen[i] == res) { dup = true; break; }
-            }
-            if (!dup && seenCount < seen.size()) {
-                seen[seenCount++] = res;
-                total += s.stagingWidthBytes;
-            }
+            addUnique(s.staging.Get(), s.stagingWidthBytes);
         }
     };
     accum(first);
     if (second) accum(*second);
+    if (outExistingBytes) *outExistingBytes = total;
+    addUnique(candidateStaging, candidateBytes);
     return total;
 }
 
@@ -323,6 +330,7 @@ inline UINT64 GetGlobalAsyncCopyQueueSubmittedCount() noexcept
 inline void WaitPendingAsyncUploadsOnQueue(ID3D12CommandQueue* consumerQueue) noexcept
 {
     if (!consumerQueue) return;
+    static_cast<void>(srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitLatest(consumerQueue));
     auto& reg = uma_upload_detail::AsyncImmediateUploaderRegistry::Instance();
     if (reg.activeCount.load(std::memory_order_acquire) == 0u) return;
     constexpr size_t kInlineCapacity = 4u;
@@ -434,10 +442,12 @@ inline HRESULT ScarlettUmaUploader::UploadBufferNow(
 {
     if (!device_) { RecordFailure(); return E_UNEXPECTED; }
     const bool asyncMode = uma_upload::IsAsyncImmediateUploader(this);
-    const StagingUsage stagingUsage = asyncMode ? StagingUsage::Dedicated : StagingUsage::Immediate;
+    const StagingUsage stagingUsage = asyncMode ? StagingUsage::RecordedTexture : StagingUsage::Immediate;
     Microsoft::WRL::ComPtr<ID3D12Resource> staging;
+    UINT64 stagingOffset = 0ull;
     const auto prepare = [&]() noexcept {
-        return PrepareBufferStaging(destBuffer, cpuSrc, byteCount, destOffset, skipIfAllZero, stagingUsage, staging);
+        return PrepareBufferStaging(destBuffer, cpuSrc, byteCount, destOffset, skipIfAllZero,
+                                    stagingUsage, staging, stagingOffset);
     };
     if (asyncMode) {
         const HRESULT prepHr = prepare();
@@ -452,7 +462,7 @@ inline HRESULT ScarlettUmaUploader::UploadBufferNow(
     const uma_upload_detail::ScopedPreferImmediateCopyQueue copyHint(
         asyncMode && (currentState == D3D12_RESOURCE_STATE_COMMON));
     const HRESULT execHr = ExecuteImmediateLocked(destBuffer, staging, [&](ID3D12GraphicsCommandList& list) noexcept {
-        EmitBufferCopyCommands(list, destBuffer, *staging.Get(), byteCount, destOffset, currentState);
+        EmitBufferCopyCommands(list, destBuffer, *staging.Get(), stagingOffset, byteCount, destOffset, currentState);
         return S_OK;
     });
     if (FAILED(execHr)) { RecordFailure(); return execHr; }
@@ -464,7 +474,8 @@ inline HRESULT ScarlettUmaUploader::UploadBufferNow(
 inline HRESULT ScarlettUmaUploader::UploadTextureNow(
     ID3D12Resource& destTexture, const D3D12_RESOURCE_DESC& scarlettDesc,
     const void* cpuSrc, D3D12_RESOURCE_STATES currentState,
-    bool skipIfAllZero, const ScarlettTextureLayout* precomputedLayout) noexcept
+    bool skipIfAllZero, const ScarlettTextureLayout* precomputedLayout,
+    UINT firstSubresource, UINT subresourceCount) noexcept
 {
     if (!device_) { RecordFailure(); return E_UNEXPECTED; }
     const bool asyncMode = uma_upload::IsAsyncImmediateUploader(this);
@@ -474,8 +485,9 @@ inline HRESULT ScarlettUmaUploader::UploadTextureNow(
     const ScarlettTextureLayout* layoutPtr = precomputedLayout;
     if (!layoutPtr && ComputeScarlettTextureLayout(scarlettDesc, computedLayout) == S_OK) layoutPtr = &computedLayout;
 
+    const bool fullSubresourceUpload = (firstSubresource == 0u && subresourceCount == UINT_MAX);
     // Translated-path async GPU Compute detile / async Copy Queue fast path for COMMON textures.
-    if (asyncMode && currentState == D3D12_RESOURCE_STATE_COMMON && layoutPtr != nullptr) {
+    if (fullSubresourceUpload && asyncMode && currentState == D3D12_RESOURCE_STATE_COMMON && layoutPtr != nullptr) {
         uma_upload::TranslatedAsyncUploadHooks asyncHooks{};
         if (uma_upload::SnapshotTranslatedAsyncUploadHooks(asyncHooks) && asyncHooks.trySubmitAsyncTexture) {
             UINT64 asyncUploadedBytes = 0ull;
@@ -498,7 +510,7 @@ inline HRESULT ScarlettUmaUploader::UploadTextureNow(
 
     PreparedTextureUpload prepared;
     const auto prepareTexture = [&]() noexcept {
-        return PrepareTextureStaging(destTexture, scarlettDesc, cpuSrc, 0u, UINT_MAX,
+        return PrepareTextureStaging(destTexture, scarlettDesc, cpuSrc, firstSubresource, subresourceCount,
                                      skipIfAllZero, stagingUsage, prepared, false, layoutPtr);
     };
     if (asyncMode) {
@@ -537,7 +549,7 @@ inline HRESULT ScarlettUmaUploader::UploadTextureCallback(
 
 inline void ScarlettUmaUploader::EmitBufferCopyCommands(
     ID3D12GraphicsCommandList& list, ID3D12Resource& destBuffer, ID3D12Resource& stagingBuffer,
-    UINT64 byteCount, UINT64 destOffset, D3D12_RESOURCE_STATES currentState) noexcept
+    UINT64 stagingOffset, UINT64 byteCount, UINT64 destOffset, D3D12_RESOURCE_STATES currentState) noexcept
 {
     const bool needBarrier = (currentState != D3D12_RESOURCE_STATE_COPY_DEST) &&
         !(list.GetType() == D3D12_COMMAND_LIST_TYPE_COPY && currentState == D3D12_RESOURCE_STATE_COMMON);
@@ -546,7 +558,7 @@ inline void ScarlettUmaUploader::EmitBufferCopyCommands(
             &destBuffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, currentState, D3D12_RESOURCE_STATE_COPY_DEST);
         list.ResourceBarrier(1u, &toCopy);
     }
-    list.CopyBufferRegion(&destBuffer, destOffset, &stagingBuffer, 0ull, byteCount);
+    list.CopyBufferRegion(&destBuffer, destOffset, &stagingBuffer, stagingOffset, byteCount);
     if (needBarrier) {
         const auto restore = uma_upload_detail::MakeUmaTransitionBarrier(
             &destBuffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, currentState);
@@ -664,9 +676,17 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
             if (FAILED(hr)) return hr;
 
             // Bound total retained staging memory across async ring slots so large bursts
-            // cannot grow stagingMB unboundedly while still avoiding stalls on normal textures.
-            while (uma_upload_detail::ComputeUniqueRetainedStagingBytes(ring->copySlots, &ring->slots) + newStagingBytes >
-                   uma_upload_detail::ImmediateAsyncRingObject::kMaxInFlightStagingBytes) {
+            // cannot grow stagingMB unboundedly while still avoiding stalls on normal uploads.
+            // Deduplicate candidate staging against already-retained shared chunks so sub-allocated
+            // slices from the same pooled chunk do not double-count.
+            for (;;) {
+                UINT64 existingBytes = 0ull;
+                const UINT64 projectedBytes = uma_upload_detail::ComputeUniqueRetainedStagingBytes(
+                    ring->copySlots, &ring->slots, staging.Get(), newStagingBytes, &existingBytes);
+                if (existingBytes == 0ull ||
+                    projectedBytes <= uma_upload_detail::ImmediateAsyncRingObject::kMaxInFlightStagingBytes) {
+                    break;
+                }
                 const UINT64 copyBytes = uma_upload_detail::ComputeUniqueRetainedStagingBytes(ring->copySlots);
                 const UINT64 directBytes = uma_upload_detail::ComputeUniqueRetainedStagingBytes(ring->slots);
                 const size_t oldestCopyIdx = uma_upload_detail::FindOldestBusyRingSlot(ring->copySlots);
@@ -743,6 +763,7 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
                 if (FAILED(outHr)) { static_cast<void>(slot.list->Close()); return true; }
                 outHr = slot.list->Close();
                 if (FAILED(outHr)) return true;
+                static_cast<void>(srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitForResource(&destination, q));
                 ID3D12CommandList* execLists[] = {slot.list.Get()};
                 q->ExecuteCommandLists(1u, execLists);
                 const UINT64 targetVal = ++fenceCounter;
@@ -813,6 +834,8 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
         return hr;
     }
 
+    static_cast<void>(srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitForResource(
+        &destination, immediateQueue_.Get()));
     ID3D12CommandList* lists[] = {immediateList_.Get()};
     immediateQueue_->ExecuteCommandLists(1u, lists);
 

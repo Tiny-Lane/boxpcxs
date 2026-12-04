@@ -209,7 +209,9 @@ public:
                              const void* cpuSrc,
                              D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON,
                              bool skipIfAllZero = true,
-                             const ScarlettTextureLayout* precomputedLayout = nullptr) noexcept;
+                             const ScarlettTextureLayout* precomputedLayout = nullptr,
+                             UINT firstSubresource = 0u,
+                             UINT subresourceCount = UINT_MAX) noexcept;
 
     // Static callback adapter compatible with ScarlettSrvBackingResolver.
     static HRESULT UploadTextureCallback(void* context,
@@ -235,8 +237,8 @@ public:
     }
 
 private:
-    static constexpr UINT64 kTextureStagingChunkBytes = 1ull * 1024ull * 1024ull;
-    static constexpr UINT64 kMaxPooledStagingBytes = 1ull * 1024ull * 1024ull;
+    static constexpr UINT64 kTextureStagingChunkBytes = 2ull * 1024ull * 1024ull;
+    static constexpr UINT64 kMaxPooledStagingBytes = 2ull * 1024ull * 1024ull;
 
     enum class StagingUsage { Dedicated, RecordedTexture, Immediate };
 
@@ -264,8 +266,8 @@ private:
         cfg.initialState = D3D12_RESOURCE_STATE_GENERIC_READ;
         cfg.resourceFlags = D3D12_RESOURCE_FLAG_NONE;
         cfg.persistentMap = true;
-        cfg.policy.maxEntries = 4u;
-        cfg.policy.maxTotalBytes = 4ull * kTextureStagingChunkBytes;
+        cfg.policy.maxEntries = 16u;
+        cfg.policy.maxTotalBytes = 16ull * kTextureStagingChunkBytes;
         cfg.policy.maxEntryBytes = kTextureStagingChunkBytes;
         cfg.policy.bucketAlignBytes = 64ull * 1024ull;
         cfg.policy.maxReuseMultiplier = 1u;
@@ -320,7 +322,8 @@ private:
                                  UINT64 destOffset,
                                  bool skipIfAllZero,
                                  StagingUsage usage,
-                                 Microsoft::WRL::ComPtr<ID3D12Resource>& outStaging) noexcept;
+                                 Microsoft::WRL::ComPtr<ID3D12Resource>& outStaging,
+                                 UINT64& outStagingOffset) noexcept;
 
     HRESULT PrepareTextureStaging(ID3D12Resource& destTexture,
                                   const D3D12_RESOURCE_DESC& scarlettDesc,
@@ -336,6 +339,7 @@ private:
     static void EmitBufferCopyCommands(ID3D12GraphicsCommandList& list,
                                        ID3D12Resource& destBuffer,
                                        ID3D12Resource& stagingBuffer,
+                                       UINT64 stagingOffset,
                                        UINT64 byteCount,
                                        UINT64 destOffset,
                                        D3D12_RESOURCE_STATES currentState) noexcept;

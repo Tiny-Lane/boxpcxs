@@ -51,6 +51,22 @@ BOOL WINAPI XMemCompatHasWriteWatch(
     const void* address,
     SIZE_T sizeBytes);
 
+// Callback invoked by XMemCompatDrainAllWriteWatch with batches of dirty 4 KiB
+// page base pointers drained atomically via GetWriteWatch(WRITE_WATCH_FLAG_RESET).
+typedef void(WINAPI* PfnXMemWriteWatchDirtyBatch)(
+    void* context,
+    void* const* dirtyPages,
+    ULONG_PTR pageCount);
+
+// Submission-grouped drain across ALL live tracked MEM_WRITE_WATCH regions in
+// one sweep outside writeWatchLock, invoking callback for every dirty batch.
+// Eliminates multi-threaded kernel AddressCreationLock contention across draws.
+BOOL WINAPI XMemCompatDrainAllWriteWatch(
+    PfnXMemWriteWatchDirtyBatch callback,
+    void* context,
+    UINT64* outRegionsQueried,
+    UINT64* outDirtyPagesDrained);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif
@@ -69,3 +85,9 @@ typedef BOOL(WINAPI* PfnXMemCompatResetWriteWatch)(
 typedef BOOL(WINAPI* PfnXMemCompatHasWriteWatch)(
     const void* address,
     SIZE_T sizeBytes);
+
+typedef BOOL(WINAPI* PfnXMemCompatDrainAllWriteWatch)(
+    PfnXMemWriteWatchDirtyBatch callback,
+    void* context,
+    UINT64* outRegionsQueried,
+    UINT64* outDirtyPagesDrained);

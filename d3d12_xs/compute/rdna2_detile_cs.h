@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../memory/scarlett_resource_pool_core.h"
 #include "../uma_upload/uma_upload_layout.h"
 
 #include <d3d12.h>
@@ -9,7 +10,6 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -22,15 +22,6 @@ namespace pc_compat {
 // GPU RDNA2 detiler: verified additive S/D and measured GF(2) X/T modes,
 // including 2D arrays/cubemaps, thin/thick 3D textures, mip-tails,
 // 1/2/4/8/16-byte elements, and B4G4R4A4->RGBA8 expansion.
-//
-// Pipeline:
-//   1. CPU performs a single linear guarded copy of raw swizzled UMA bytes into a
-//      pooled mapped UPLOAD buffer (zero CPU bit-interleaving scatter loop).
-//   2. Compute Shader (cs_5_0, Root Constants + Root SRV + Root UAV, zero descriptor
-//      heap changes) detiles in parallel into a pooled DEFAULT UAV buffer aligned to
-//      D3D12 256-byte row pitch / 512-byte placement footprints.
-//   3. CopyTextureRegion copies VRAM-to-VRAM into the target ID3D12Resource texture.
-//
 // Dynamically loads System32 d3dcompiler_47.dll and d3d12.dll (zero static link
 // dependency on d3dcompiler.lib or d3d12.lib).
 class Rdna2DetileCs final {
@@ -69,8 +60,6 @@ public:
         UINT64 bakedInputBytes = 0;
     };
 
-    // Immutable staging snapshot of swizzled title UMA bytes baked at enqueue time
-    // so async GPU detile never reads live mutable title memory.
     struct BakedUploadInput {
         Microsoft::WRL::ComPtr<ID3D12Resource> uploadResource;
         D3D12_GPU_VIRTUAL_ADDRESS gpuBase = 0ull;
@@ -108,15 +97,11 @@ public:
         const BakedUploadInput* bakedInput = nullptr;
     };
 
-    // Checks PC_COMPAT_D3D12_GPU_DETILE (default enabled; set to "0" to force CPU detile).
     static bool IsEnvEnabled() noexcept;
-
-    // Checks PC_COMPAT_D3D12_GPU_DETILE_MIN_BYTES (default kDefaultMinGpuDetileBytes = 2 KiB).
     static UINT64 DefaultMinGpuDetileBytes() noexcept;
-
     static std::shared_ptr<Rdna2DetileCs> Create(ID3D12Device* device) noexcept;
 
-    Rdna2DetileCs() noexcept = default;
+    Rdna2DetileCs() noexcept;
     ~Rdna2DetileCs() noexcept;
 
     Rdna2DetileCs(const Rdna2DetileCs&) = delete;
@@ -147,7 +132,6 @@ public:
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& retainedResources,
         HRESULT* outResults = nullptr) noexcept;
 
-    // Snapshot swizzled CPU bytes before async submission.
     HRESULT BakeUploadInputBatch(
         D3D12_COMMAND_LIST_TYPE targetListType,
         const DetileUploadRequest* requests,
@@ -155,66 +139,17 @@ public:
         std::vector<BakedUploadInput>& outBaked,
         HRESULT* outResults = nullptr) noexcept;
 
-    // Reclaim idle exclusively-owned UPLOAD/UAV chunks (and active chunks when dropActiveIfIdle).
-    // Returns freed UPLOAD staging bytes; optional outFreedUavBytes receives freed DEFAULT UAV bytes.
     UINT64 TrimIdleChunks(bool dropActiveIfIdle = false, UINT64* outFreedUavBytes = nullptr) noexcept;
-
     Stats SnapshotStats() const noexcept;
 
 private:
     friend class Rdna2DetilePsoWarmup;
-
     struct SharedDevicePsoEntry;
 
-    static constexpr UINT64 kInitialUploadChunkBytes = 1ull * 1024ull * 1024ull;
-    static constexpr UINT64 kMaxUploadChunkBytes = 8ull * 1024ull * 1024ull;
-    static constexpr UINT64 kMaxPooledUploadBytes = kMaxUploadChunkBytes;
-    static constexpr size_t kMaxRetiredUploadChunks = 2u;
-    static constexpr UINT64 kInitialUavChunkBytes = 1ull * 1024ull * 1024ull;
-    static constexpr UINT64 kMaxUavChunkBytes = 8ull * 1024ull * 1024ull;
-    static constexpr UINT64 kMaxPooledUavSliceBytes = kMaxUavChunkBytes;
-    static constexpr size_t kMaxRetiredUavChunks = 2u;
-    static constexpr size_t kMaxPooledUavBuffers = 4u;
-    static constexpr UINT64 kMaxPooledUavTotalBytes = 32ull * 1024ull * 1024ull;
+    static constexpr UINT64 kMaxPooledBatchBytes = 8ull * 1024ull * 1024ull;
 
-    struct MappedUploadChunk {
-        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
-        std::byte* data = nullptr;
-        D3D12_GPU_VIRTUAL_ADDRESS gpuBase = 0ull;
-        UINT64 capacityBytes = 0ull;
-
-        MappedUploadChunk() noexcept = default;
-        ~MappedUploadChunk() noexcept;
-        MappedUploadChunk(const MappedUploadChunk&) = delete;
-        MappedUploadChunk& operator=(const MappedUploadChunk&) = delete;
-    };
-
-    struct UploadSlice {
-        std::shared_ptr<MappedUploadChunk> chunk;
-        std::byte* data = nullptr;
-        UINT64 offset = 0ull;
-        D3D12_GPU_VIRTUAL_ADDRESS gpuBase = 0ull;
-        bool dedicated = false;
-    };
-
-    struct UavSlice {
-        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
-        UINT64 offset = 0ull;
-        D3D12_GPU_VIRTUAL_ADDRESS gpuBase = 0ull;
-        UINT64 capacityBytes = 0ull;
-    };
-
-    struct PooledUavEntry {
-        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
-        UINT64 sizeBytes = 0ull;
-    };
-
-    HRESULT CreateMappedUploadChunk(UINT64 bytes, std::shared_ptr<MappedUploadChunk>& outChunk) noexcept;
-    HRESULT CreateDefaultUavBuffer(UINT64 bytes, Microsoft::WRL::ComPtr<ID3D12Resource>& outBuf) noexcept;
-    HRESULT AcquireUploadSlice(UINT64 bytes, UploadSlice& outSlice) noexcept;
-    HRESULT AcquireUavSlice(UINT64 bytes, UavSlice& outSlice) noexcept;
-    HRESULT AcquireUavOutputBuffer(UINT64 bytes, Microsoft::WRL::ComPtr<ID3D12Resource>& outBuf) noexcept;
-    HRESULT EnsureReadyForRecording() noexcept;
+    HRESULT AcquireUploadBuffer(UINT64 bytes, pool_core::PooledBufferRecycler::AcquiredBuffer& out) noexcept;
+    HRESULT AcquireUavBuffer(UINT64 bytes, pool_core::PooledBufferRecycler::AcquiredBuffer& out) noexcept;
     ID3D12PipelineState* ResolveDispatchPipelineState(bool needsExtended) noexcept;
 
     std::mutex initMutex_;
@@ -226,19 +161,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipelineState_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> extendedPipelineState_;
 
-    std::mutex uploadPoolMutex_;
-    std::shared_ptr<MappedUploadChunk> uploadChunk_;
-    UINT64 uploadChunkUsed_ = 0ull;
-    UINT64 nextUploadChunkBytes_ = kInitialUploadChunkBytes;
-    std::vector<std::shared_ptr<MappedUploadChunk>> retiredUploadChunks_;
-
-    std::mutex uavPoolMutex_;
-    UavSlice uavChunk_{};
-    UINT64 uavChunkUsed_ = 0ull;
-    UINT64 nextUavChunkBytes_ = kInitialUavChunkBytes;
-    std::vector<UavSlice> retiredUavChunks_;
-    std::vector<PooledUavEntry> uavPool_;
-    UINT64 uavPoolTotalBytes_ = 0ull;
+    pool_core::PooledBufferRecycler uploadRecycler_;
+    pool_core::PooledBufferRecycler uavRecycler_;
 
     std::atomic<UINT64> uploads_{0u};
     std::atomic<UINT64> dispatches_{0u};
@@ -258,10 +182,6 @@ private:
     std::atomic<UINT64> bakedInputBytes_{0u};
 };
 
-// Lightweight RAII async pre-warmer for Rdna2DetileCs shader bytecode and PSO.
-// Start early (e.g. immediately after ID3D12Device creation) so the first
-// Rdna2DetileCs::Create(device) or RecordTextureDetileUploadBatch() reuses the
-// pre-compiled PSO without stalling the first 3D frame.
 class Rdna2DetilePsoWarmup final {
 public:
     Rdna2DetilePsoWarmup() noexcept = default;
@@ -286,22 +206,6 @@ private:
     std::shared_ptr<Rdna2DetileCs::SharedDevicePsoEntry> entry_;
 };
 
-// Self-contained asynchronous GPU texture detile uploader owning a dedicated
-// D3D12_COMMAND_LIST_TYPE_COMPUTE (with optional DIRECT fallback) command queue,
-// command allocator/list ring, isolated upload/UAV staging pools (via its own
-// Rdna2DetileCs reusing the device's warmed-up PSO), and an ID3D12Fence.
-//
-// Contract:
-//   - SubmitBatch() records and submits a batch of RDNA2 texture detile uploads
-//     on the async queue and returns S_OK with the signaled fence value when at
-//     least one job succeeded (or a failure HRESULT with *outFenceValue = 0 if
-//     all jobs were rejected, in which case completionCallback is NOT invoked).
-//   - Staging buffers, intermediate UAV buffers, and destination textures are
-//     kept alive until their fence completes and PollCompleted()/WaitForFence()
-//     reclaims the ring slot.
-//   - Completion callbacks run in ascending fence order outside internal locks.
-//   - Shutdown() (also called by ~Rdna2AsyncTextureUploader) drains all in-flight
-//     GPU work, delivers remaining callbacks, and releases all COM/Win32 objects.
 class Rdna2AsyncTextureUploader final {
 public:
     static constexpr size_t kDefaultRingSize = 8u;
@@ -364,8 +268,7 @@ public:
     };
 
     static std::shared_ptr<Rdna2AsyncTextureUploader> Create(
-        ID3D12Device* device,
-        const Options& options = {}) noexcept;
+        ID3D12Device* device, const Options& options = {}) noexcept;
 
     Rdna2AsyncTextureUploader() noexcept = default;
     ~Rdna2AsyncTextureUploader() noexcept;
@@ -390,10 +293,7 @@ public:
     size_t PollCompleted() noexcept;
     UINT64 TrimIdleStaging(bool dropActiveIfIdle = true) noexcept;
     HRESULT WaitForFence(UINT64 fenceValue, DWORD timeoutMs = INFINITE) noexcept;
-    // Zero-CPU-stall GPU-side fence wait on a consumer Direct or Compute queue.
-    HRESULT QueueGpuWait(
-        ID3D12CommandQueue* consumerQueue,
-        UINT64 targetFenceValue = 0ull) noexcept;
+    HRESULT QueueGpuWait(ID3D12CommandQueue* consumerQueue, UINT64 targetFenceValue = 0ull) noexcept;
     void SetUnpacedLoadingMode(bool unpaced) noexcept;
     void Shutdown() noexcept;
 
@@ -410,47 +310,20 @@ private:
         Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retainedResources;
         std::vector<CompletedCallbackItem> completedCallbacks;
-        size_t logicalBatchCount = 0u;
         UINT64 fenceValue = 0ull;
         bool inFlight = false;
     };
 
-    struct PendingSubmit {
-        std::span<const TextureUploadJob> jobs;
-        CompletionCallback completionCallback;
-        UINT64 estimatedBytes = 0ull;
-        HRESULT result = E_FAIL;
-        UINT64 fenceValue = 0ull;
-        std::vector<HRESULT> jobResults;
-        bool claimed = false;
-        bool done = false;
-        bool hasBakedInputs = false;
-        std::vector<Rdna2DetileCs::BakedUploadInput> bakedInputs;
-        std::vector<HRESULT> bakeResults;
-        std::vector<Rdna2DetileCs::DetileRejectReason> bakeRejectReasons;
-    };
-
     void CollectCompletedLocked(
-        UINT64 completedFence,
-        bool deviceRemoved,
+        UINT64 completedFence, bool deviceRemoved,
         std::vector<CompletedCallbackItem>& outCallbacks) noexcept;
     static void DispatchCompletedCallbacks(std::vector<CompletedCallbackItem>& callbacks) noexcept;
-    void ExecuteCoalescedWave(
-        std::vector<PendingSubmit*>& waveSubmits,
-        std::vector<CompletedCallbackItem>& outCompletedCallbacks) noexcept;
 
     mutable std::mutex mutex_;
+    std::mutex submitMutex_;
     std::atomic<bool> ready_{false};
     std::atomic<bool> shutdownRequested_{false};
     D3D12_COMMAND_LIST_TYPE queueType_ = D3D12_COMMAND_LIST_TYPE_COMPUTE;
-    UINT32 coalesceWindowUs_ = 0u;
-    size_t maxCoalescedJobs_ = kDefaultMaxCoalescedJobs;
-    UINT64 maxCoalescedBytes_ = kDefaultMaxCoalescedBytes;
-
-    mutable std::mutex burstMutex_;
-    std::condition_variable burstCv_;
-    bool leaderActive_ = false;
-    std::deque<PendingSubmit*> pendingSubmits_;
 
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
@@ -469,9 +342,6 @@ private:
     std::atomic<UINT64> lastSubmittedFence_{0u};
     std::atomic<UINT64> lastCompletedFence_{0u};
     std::atomic<UINT64> executeCalls_{0u};
-    std::atomic<UINT64> coalescedBatches_{0u};
-    std::atomic<UINT64> bakedJobs_{0u};
-    std::atomic<UINT64> bakedBytes_{0u};
     std::atomic<UINT64> lastSubmitTickMs_{0u};
     std::atomic<bool> unpacedLoadingMode_{false};
 };

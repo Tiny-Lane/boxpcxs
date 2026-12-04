@@ -6,6 +6,7 @@
 
 #include "srv_backing_xcrdapi_notify.h"
 #include "srv_backing_resident_mips.h"
+#include "uma_reserved_tile_pool.h"
 
 namespace pc_compat {
 

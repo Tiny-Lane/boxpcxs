@@ -1,7 +1,84 @@
 #include "../scarlett_descriptor_bridge.h"
+#include "../scarlett_resource_registry.h"
+#include "../uma_upload/uma_upload_memory.h"
 #include "../view_reconcile/packed_hdr_backing.h"
 
 namespace pc_compat {
+
+bool ScarlettDescriptorBridge::ResolvePlacedGpuAliasTargetForSrv(
+    ScarlettResource* sr,
+    const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+    ComPtr<ScarlettResource>& outProxy,
+    ComPtr<ID3D12Resource>& outNative) const noexcept
+{
+    outProxy.Reset();
+    outNative.Reset();
+    if (!sr) return false;
+    const UINT64 titleAddr = sr->TitleAddress();
+    if (titleAddr == 0ull) return false;
+    const D3D12_RESOURCE_DESC& sDesc = sr->ScarlettDesc();
+    constexpr D3D12_RESOURCE_FLAGS kRtDsUavFlags =
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (sDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+        sDesc.Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN ||
+        sDesc.SampleDesc.Count > 1u || (sDesc.Flags & kRtDsUavFlags) != 0) {
+        return false;
+    }
+    auto* const reg = resourceRegistry_.load(std::memory_order_acquire);
+    if (!reg) return false;
+    ID3D12Resource* const selfNative = sr->NativeResourceIfMaterialized();
+    if (selfNative && GpuWrittenResourceTracker::Instance().IsRangeWritten(selfNative, 0ull, UINT64_MAX)) {
+        return false;
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC rawDesc{};
+    const bool hasDesc = desc && view_reconcile_detail::ReadDescSafe(desc, rawDesc);
+    if (desc && !hasDesc) return false;
+    if (hasDesc && (rawDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMS ||
+                    rawDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY)) {
+        return false;
+    }
+    const DXGI_FORMAT desiredFmt = srv_backing::TranslateScarlettSrvFormat(
+        (hasDesc && rawDesc.Format != DXGI_FORMAT_UNKNOWN) ? rawDesc.Format : sDesc.Format);
+    if (IsDepthStencilDxgiFormat(desiredFmt) || srv_backing::IsPlanarDepthStencilSrvFormat(desiredFmt)) {
+        return false;
+    }
+    ScarlettResourceAddressRegistry::ResolvedEntry target{};
+    bool found = reg->ResolveExactBaseGpuTarget(
+        titleAddr, sDesc.Dimension, sDesc.Width, sDesc.Height,
+        sDesc.DepthOrArraySize, sDesc.MipLevels, target);
+    if (!found) {
+        const UINT64 aliasedAddr = TranslateScarlettUmaAlias(titleAddr);
+        if (aliasedAddr != 0ull && aliasedAddr != titleAddr) {
+            found = reg->ResolveExactBaseGpuTarget(
+                aliasedAddr, sDesc.Dimension, sDesc.Width, sDesc.Height,
+                sDesc.DepthOrArraySize, sDesc.MipLevels, target);
+        }
+    }
+    if (!found || target.proxy.Get() == sr ||
+        (selfNative && target.native.Get() == selfNative) ||
+        target.desc.SampleDesc.Count > 1u || IsDepthStencilDxgiFormat(target.desc.Format)) {
+        return false;
+    }
+    const DXGI_FORMAT gpuTitleFmt = srv_backing::TranslateScarlettSrvFormat(target.scarlettDesc.Format);
+    const bool castable = (target.native && IsResourcePackedHdrCastable(target.native.Get())) ||
+        (!target.native && target.proxy &&
+         ScarlettResource::IsResourceOrProxyPackedHdrCastable(target.proxy.Get()));
+    const auto hdrMode = view_reconcile_detail::ClassifyPackedHdrSrv(
+        target.desc.Format, gpuTitleFmt, desiredFmt,
+        castable && view_reconcile_detail::CanCopyPackedHdrSrv(target.desc));
+    const bool compatible =
+        hdrMode == view_reconcile_detail::PackedHdrSrvMode::DirectCast ||
+        hdrMode == view_reconcile_detail::PackedHdrSrvMode::ColorStandIn ||
+        hdrMode == view_reconcile_detail::PackedHdrSrvMode::BitCopy ||
+        (hdrMode == view_reconcile_detail::PackedHdrSrvMode::Default &&
+         srv_backing::ReconcileTextureSrvFormat(target.desc.Format, desiredFmt) == desiredFmt);
+    if (!compatible) return false;
+    outProxy = target.proxy ? ScarlettResource::AcquireFromResource(target.proxy.Get()) : nullptr;
+    outNative = std::move(target.native);
+    return true;
+}
 
 HRESULT ScarlettDescriptorBridge::CreateShaderResourceView(ID3D12Resource* resource,
     const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
@@ -12,7 +89,19 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceView(ID3D12Resource* resou
         return Write<&ID3D12Device::CreateShaderResourceView>(
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, resource, desc);
     }
-    ScarlettResource* const sr = resource ? ScarlettResource::TryFromResource(resource) : nullptr;
+    ScarlettResource* sr = resource ? ScarlettResource::TryFromResource(resource) : nullptr;
+    ComPtr<ScarlettResource> gpuAliasProxy;
+    ComPtr<ID3D12Resource> gpuAliasNative;
+    if (sr && ResolvePlacedGpuAliasTargetForSrv(sr, desc, gpuAliasProxy, gpuAliasNative)) {
+        if (!gpuAliasNative && gpuAliasProxy) {
+            return RecordLazyShaderResourceView(gpuAliasProxy.Get(), desc, dest);
+        }
+        if (gpuAliasNative) {
+            sr = gpuAliasProxy.Get();
+            resource = gpuAliasProxy ? static_cast<ID3D12Resource*>(gpuAliasProxy.Get())
+                                     : gpuAliasNative.Get();
+        }
+    }
     if (sr && !sr->IsMaterialized()) {
         const D3D12_RESOURCE_DESC& plannedDesc = sr->PlannedNativeDesc();
         const D3D12_RESOURCE_DESC& scarlettDesc = sr->ScarlettDesc();
@@ -109,7 +198,7 @@ HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessView(ID3D12Resource* reso
     D3D12_UNORDERED_ACCESS_VIEW_DESC rawSnapshot{};
     const bool hasRawSnapshot = rawDesc && view_reconcile_detail::ReadDescSafe(rawDesc, rawSnapshot);
     if ((rawDesc && !hasRawSnapshot) ||
-        !PrepareUavShadow(resDesc, hasRawSnapshot ? &rawSnapshot : nullptr, desc, counter, shadow, storage,
+        !PrepareUavShadow(resource, resDesc, hasRawSnapshot ? &rawSnapshot : nullptr, desc, counter, shadow, storage,
                          shadowDesc, stride, false, reinterpretedHalf)) {
         Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
         return DXGI_ERROR_UNSUPPORTED;

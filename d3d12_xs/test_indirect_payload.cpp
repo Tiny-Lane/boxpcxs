@@ -270,13 +270,9 @@ int main()
     copyCommon(guard.Arguments(), 512u, 48u);
     copyCommon(grown.Arguments(), 560u, 32u);
     copyCommon(grown.Budget(), 592u, 8u);
-    // A new recording resets the budget even if the scratch is reused.
-    CHECK(SUCCEEDED(pass.BeginList(grown, 3u)));
-    guarded.dstArgsOffsetBytes = 0u;
-    CHECK(SUCCEEDED(pass.Record(list.Get(), grown, guardUpload.Get(), nullptr, guarded)));
-    pass.FinalizeListToCommon(list.Get(), grown);
-    copyCommon(grown.Arguments(), 608u, 16u);
-    copyCommon(grown.Budget(), 624u, 8u);
+    // The generation-3 reuse of `grown` runs in a second submission after the
+    // first list completes so BeginList resetting grown's upload job table cursor
+    // never overwrites unsubmitted generation-2 job descriptors on the same list.
 
     // Wide compute X dispatches (1440p/4K tiled lighting), per-axis clamping,
     // zero-axis zeroing, and trailing-dword preservation for strides > 12 bytes.
@@ -330,9 +326,12 @@ int main()
 
     const bool probeMesh = ScarlettIndirectClampPass::MeshProbeEnabled();
     std::array<ComPtr<ID3D12Resource>, 2u> meshProbes;
+    std::array<ScarlettIndirectClampPass::ListScratch, 2u> meshScratches;
     for (const bool batched : {false, true}) {
         const UINT64 generation = batched ? 8u : 7u;
-        CHECK(SUCCEEDED(pass.BeginList(wideScratch, generation)));
+        auto& meshScratch = meshScratches[batched ? 1u : 0u];
+        CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, meshScratch)));
+        CHECK(SUCCEEDED(pass.BeginList(meshScratch, generation)));
         ScarlettIndirectClampPass::BatchJob mesh{};
         mesh.source = meshUpload.Get();
         mesh.options.kind = IndirectArgumentKind::DispatchMesh;
@@ -340,9 +339,9 @@ int main()
         mesh.options.payloadOffsetBytes = 4u;
         mesh.options.maxRecords = 2u;
         if (batched) {
-            CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), wideScratch, 5u, generation, thread, nullptr, 0u, mesh)));
+            CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), meshScratch, 5u, generation, thread, nullptr, 0u, mesh)));
         } else {
-            CHECK(SUCCEEDED(pass.Record(list.Get(), wideScratch, mesh.source, nullptr, mesh.options)));
+            CHECK(SUCCEEDED(pass.Record(list.Get(), meshScratch, mesh.source, nullptr, mesh.options)));
         }
         mesh.options.srcArgsOffsetBytes = 2u * meshStride;
         mesh.options.dstArgsOffsetBytes = 2u * meshStride;
@@ -354,30 +353,30 @@ int main()
             mesh.options.flags |= ScarlettIndirectClampPass::kFlagMeshProbe;
         }
         if (batched) {
-            CHECK(pass.AppendLiveBatchJob(wideScratch, 5u, generation, thread, truncated) == E_INVALIDARG);
-            CHECK(SUCCEEDED(pass.AppendLiveBatchJob(wideScratch, 5u, generation, thread, mesh)));
+            CHECK(pass.AppendLiveBatchJob(meshScratch, 5u, generation, thread, truncated) == E_INVALIDARG);
+            CHECK(SUCCEEDED(pass.AppendLiveBatchJob(meshScratch, 5u, generation, thread, mesh)));
         } else {
-            CHECK(pass.Record(list.Get(), wideScratch, mesh.source, nullptr, truncated.options) == E_INVALIDARG);
-            CHECK(SUCCEEDED(pass.Record(list.Get(), wideScratch, mesh.source, nullptr, mesh.options)));
+            CHECK(pass.Record(list.Get(), meshScratch, mesh.source, nullptr, truncated.options) == E_INVALIDARG);
+            CHECK(SUCCEEDED(pass.Record(list.Get(), meshScratch, mesh.source, nullptr, mesh.options)));
         }
         auto& meshProbe = meshProbes[batched ? 1u : 0u];
         if (probeMesh) {
-            CHECK(wideScratch.HasMeshProbe());
+            CHECK(meshScratch.HasMeshProbe());
             mesh.options.flags &= ~ScarlettIndirectClampPass::kFlagMeshProbe;
             mesh.options.srcArgsOffsetBytes += meshStride;
             mesh.options.dstArgsOffsetBytes += meshStride;
             if (batched) {
-                CHECK(SUCCEEDED(pass.AppendLiveBatchJob(wideScratch, 5u, generation, thread, mesh)));
+                CHECK(SUCCEEDED(pass.AppendLiveBatchJob(meshScratch, 5u, generation, thread, mesh)));
             } else {
-                CHECK(SUCCEEDED(pass.Record(list.Get(), wideScratch, mesh.source, nullptr, mesh.options)));
+                CHECK(SUCCEEDED(pass.Record(list.Get(), meshScratch, mesh.source, nullptr, mesh.options)));
             }
             meshProbe = pass.CreateBudgetProbe();
             CHECK(meshProbe);
         }
-        pass.FinalizeListToCommon(list.Get(), wideScratch, meshProbe.Get());
+        pass.FinalizeListToCommon(list.Get(), meshScratch, meshProbe.Get());
         const UINT readAt = batched ? meshBatchAt : meshSingleAt;
-        copyCommon(wideScratch.Arguments(), readAt, sizeof(meshInput));
-        copyCommon(wideScratch.Budget(), readAt + sizeof(meshInput), 8u);
+        copyCommon(meshScratch.Arguments(), readAt, sizeof(meshInput));
+        copyCommon(meshScratch.Budget(), readAt + sizeof(meshInput), 8u);
     }
 
     // A counted draw crosses both the 64-lane standalone group and the
@@ -962,6 +961,26 @@ int main()
     CHECK(wait == WAIT_OBJECT_0 && fence->GetCompletedValue() == 1u);
     CHECK(SUCCEEDED(device->GetDeviceRemovedReason()));
 
+    // A new recording resets the budget even if the scratch is reused after GPU completion.
+    CHECK(SUCCEEDED(allocator->Reset()));
+    CHECK(SUCCEEDED(list->Reset(allocator.Get(), nullptr)));
+    CHECK(SUCCEEDED(pass.BeginList(grown, 3u)));
+    guarded.dstArgsOffsetBytes = 0u;
+    CHECK(SUCCEEDED(pass.Record(list.Get(), grown, guardUpload.Get(), nullptr, guarded)));
+    pass.FinalizeListToCommon(list.Get(), grown);
+    copyCommon(grown.Arguments(), 608u, 16u);
+    copyCommon(grown.Budget(), 624u, 8u);
+    CHECK(SUCCEEDED(list->Close()));
+    queue->ExecuteCommandLists(1, lists);
+    CHECK(SUCCEEDED(queue->Signal(fence.Get(), 2u)));
+    const HANDLE event2 = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    CHECK(event2);
+    CHECK(SUCCEEDED(fence->SetEventOnCompletion(2u, event2)));
+    const DWORD wait2 = WaitForSingleObject(event2, 30000u);
+    CloseHandle(event2);
+    CHECK(wait2 == WAIT_OBJECT_0 && fence->GetCompletedValue() == 2u);
+    CHECK(SUCCEEDED(device->GetDeviceRemovedReason()));
+
     const D3D12_RANGE readRange{0, rbCursor};
     CHECK(SUCCEEDED(readback->Map(0, &readRange, &cpu)));
     const auto* words = static_cast<const UINT*>(cpu);
@@ -1152,6 +1171,116 @@ int main()
     }
 
     readback->Unmap(0, &noRead);
+
+    // Regression 6: Byte-range WriteLog, duplicate-job dedup, walking Window(<=64),
+    // and consecutive 1-record ExecuteIndirect merge state invariants.
+    {
+        ComPtr<ID3D12CommandAllocator> uAlloc;
+        ComPtr<ID3D12GraphicsCommandList> uList;
+        CHECK(SUCCEEDED(device->CreateCommandAllocator(
+            D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(uAlloc.GetAddressOf()))));
+        CHECK(SUCCEEDED(device->CreateCommandList(
+            0u, D3D12_COMMAND_LIST_TYPE_DIRECT, uAlloc.Get(), nullptr, IID_PPV_ARGS(uList.GetAddressOf()))));
+        ComPtr<ID3D12Resource> ringBuf;
+        CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 4096u, ringBuf.GetAddressOf())));
+
+        ScarlettIndirectClampPass::ListScratch uScratch;
+        CHECK(SUCCEEDED(pass.AcquireListScratch(8192u, uScratch)));
+        CHECK(SUCCEEDED(pass.BeginList(uScratch, 77u)));
+
+        ScarlettIndirectClampPass::BatchJob rJob{};
+        rJob.source = ringBuf.Get();
+        rJob.options.kind = IndirectArgumentKind::DrawInstanced;
+        rJob.options.strideBytes = 16u;
+        rJob.options.maxRecords = 1u;
+        rJob.options.srcArgsOffsetBytes = 1024u;
+        rJob.options.dstArgsOffsetBytes = 0u;
+        rJob.options.syncSourceUavBeforeRead = true;
+        CHECK(SUCCEEDED(pass.OpenLiveBatch(uList.Get(), uScratch, 700u, 77u, thread, nullptr, 0u, rJob)));
+
+        // Duplicate-job dedup returns the existing scratch offset without allocating.
+        UINT64 dupDst = UINT64_MAX;
+        CHECK(uScratch.TryFindDuplicateLiveBatchJob(700u, 77u, thread, rJob, dupDst));
+        CHECK(dupDst == 0ull);
+
+        // Disjoint write [0, 256) keeps the open batch alive for reads at [1024, ...).
+        CHECK(!uScratch.InvalidateLiveBatchRange(ringBuf.Get(), 0ull, 256ull));
+        CHECK(uScratch.HasOpenLiveBatch());
+        CHECK(uScratch.TryFindDuplicateLiveBatchJob(700u, 77u, thread, rJob, dupDst) && dupDst == 0ull);
+
+        // Appending a job that reads inside the written [0, 256) range must report EpochChanged!
+        auto staleReadJob = rJob;
+        staleReadJob.options.srcArgsOffsetBytes = 64u;
+        staleReadJob.options.dstArgsOffsetBytes = 16u;
+        CHECK(uScratch.CheckLiveBatchAppend(700u, 77u, thread, staleReadJob) == AppendStatus::EpochChanged);
+        CHECK(pass.AppendLiveBatchJob(uScratch, 700u, 77u, thread, staleReadJob) == E_INVALIDARG);
+
+        // Appending a job reading disjoint bytes [1040, 1056) succeeds and triggers walking window.
+        uScratch.NoteSingleRecordClamped(ringBuf.Get(), 1024u, rJob.options);
+        auto walkJob = rJob;
+        walkJob.options.srcArgsOffsetBytes = 1040u;
+        walkJob.options.dstArgsOffsetBytes = 16u;
+        CHECK(uScratch.ShouldOpenWalkingWindow(ringBuf.Get(), 1040u, walkJob.options));
+        walkJob.options.maxRecords = ScarlettIndirectClampPass::kMaxWalkingWindowRecords;
+        CHECK(uScratch.CheckLiveBatchAppend(700u, 77u, thread, walkJob) == AppendStatus::Ready);
+        CHECK(SUCCEEDED(pass.AppendLiveBatchJob(uScratch, 700u, 77u, thread, walkJob)));
+        uScratch.RegisterWalkingWindow(
+            ringBuf.Get(), rJob.options, 1040u, 16u, ScarlettIndirectClampPass::kMaxWalkingWindowRecords);
+
+        // Verify walking window O(1) hits across all 64 slots and miss past end.
+        for (UINT k = 0u; k < ScarlettIndirectClampPass::kMaxWalkingWindowRecords; ++k) {
+            UINT64 winDst = UINT64_MAX;
+            CHECK(uScratch.TryLookupWalkingWindow(
+                700u, 77u, thread, ringBuf.Get(), 1040u + UINT64{k} * 16u, rJob.options, winDst));
+            CHECK(winDst == 16u + UINT64{k} * 16u);
+        }
+        UINT64 oobDst = 0ull;
+        CHECK(!uScratch.TryLookupWalkingWindow(
+            700u, 77u, thread, ringBuf.Get(),
+            1040u + UINT64{ScarlettIndirectClampPass::kMaxWalkingWindowRecords} * 16u,
+            rJob.options, oobDst));
+
+        // Overlapping write invalidates the walking window and evicts the overlapped slot.
+        CHECK(uScratch.InvalidateLiveBatchRange(ringBuf.Get(), 1100ull, 1120ull));
+        CHECK(!uScratch.TryLookupWalkingWindow(
+            700u, 77u, thread, ringBuf.Get(), 1040u, rJob.options, oobDst));
+        CHECK(!uScratch.HasOpenLiveBatch());
+
+        // Consecutive 1-record ExecuteIndirect merge state: contiguous merge up to 64,
+        // auto-flush on cap, non-contiguous gap, or stateEpoch change.
+        auto* fakeSig = reinterpret_cast<ID3D12CommandSignature*>(static_cast<uintptr_t>(0x1000u));
+        auto* fakeSig2 = reinterpret_cast<ID3D12CommandSignature*>(static_cast<uintptr_t>(0x2000u));
+        ScarlettIndirectClampPass::PendingMergedExec flushed{};
+        bool didFlush = false;
+        for (UINT k = 0u; k < ScarlettIndirectClampPass::kMaxMergedExecRecords; ++k) {
+            CHECK(uScratch.TryAccumulateMergedExec(
+                fakeSig, uScratch.Arguments(), UINT64{k} * 16u, 16u, 1u, flushed, didFlush));
+            CHECK(!didFlush);
+        }
+        // 65th contiguous draw flushes the 64-record run and starts a new 1-record run.
+        CHECK(uScratch.TryAccumulateMergedExec(
+            fakeSig, uScratch.Arguments(),
+            UINT64{ScarlettIndirectClampPass::kMaxMergedExecRecords} * 16u, 16u, 1u, flushed, didFlush));
+        CHECK(didFlush && flushed.count == ScarlettIndirectClampPass::kMaxMergedExecRecords &&
+              flushed.firstDstOffset == 0ull && flushed.cmdSig == fakeSig);
+        // State epoch change flushes immediately.
+        CHECK(uScratch.TryAccumulateMergedExec(
+            fakeSig, uScratch.Arguments(),
+            UINT64{ScarlettIndirectClampPass::kMaxMergedExecRecords + 1u} * 16u, 16u, 2u, flushed, didFlush));
+        CHECK(didFlush && flushed.count == 1u && flushed.stateEpoch == 1u);
+        // Signature change flushes immediately.
+        CHECK(uScratch.TryAccumulateMergedExec(
+            fakeSig2, uScratch.Arguments(), 2048u, 16u, 2u, flushed, didFlush));
+        CHECK(didFlush && flushed.count == 1u && flushed.cmdSig == fakeSig);
+        CHECK(uScratch.TakePendingMergedExec(flushed) && flushed.count == 1u &&
+              flushed.cmdSig == fakeSig2 && flushed.firstDstOffset == 2048u);
+        CHECK(!uScratch.HasPendingMergedExec());
+
+        pass.FinalizeListToCommon(uList.Get(), uScratch);
+        CHECK(SUCCEEDED(uList->Close()));
+    }
+
     std::puts("PASS: console mesh record layouts, single/batch parity and wide-X fallback");
     std::puts("PASS: all valid GPU indirect records preserved beyond former quota, standalone and batch; exact counted tail");
     std::puts("PASS: independent record conversion and diagnostic counters across scratch growth and reset");
@@ -1159,5 +1288,6 @@ int main()
     std::puts("PASS: GPU-written indirect payloads, large group counts, counted chunks and DispatchX flags");
     std::puts("PASS: multi-record heterogeneous batching, tail reclamation, hazard split, counted tail and wide-X live-batch parity");
     std::puts("PASS: kFlagPreservePrefix CONSTANT+DISPATCH/DispatchX single and live-batch parity");
+    std::puts("PASS: byte-range WriteLog, duplicate-job dedup, walking Window(<=64), and merged ExecuteIndirect invariants");
     return 0;
 }

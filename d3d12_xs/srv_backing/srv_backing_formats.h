@@ -355,9 +355,131 @@ inline UINT TypedBufferElementBytes(DXGI_FORMAT fmt) noexcept
     return TextureFormatBytesPerPixel(fmt);
 }
 
+inline bool IsIntegerUmaSrvFormat(DXGI_FORMAT fmt) noexcept
+{
+    switch (fmt) {
+    case DXGI_FORMAT_R32G32B32A32_UINT:
+    case DXGI_FORMAT_R32G32B32A32_SINT:
+    case DXGI_FORMAT_R32G32B32_UINT:
+    case DXGI_FORMAT_R32G32B32_SINT:
+    case DXGI_FORMAT_R16G16B16A16_UINT:
+    case DXGI_FORMAT_R16G16B16A16_SINT:
+    case DXGI_FORMAT_R32G32_UINT:
+    case DXGI_FORMAT_R32G32_SINT:
+    case DXGI_FORMAT_R10G10B10A2_UINT:
+    case DXGI_FORMAT_R8G8B8A8_UINT:
+    case DXGI_FORMAT_R8G8B8A8_SINT:
+    case DXGI_FORMAT_R16G16_UINT:
+    case DXGI_FORMAT_R16G16_SINT:
+    case DXGI_FORMAT_R32_UINT:
+    case DXGI_FORMAT_R32_SINT:
+    case DXGI_FORMAT_R8G8_UINT:
+    case DXGI_FORMAT_R8G8_SINT:
+    case DXGI_FORMAT_R16_UINT:
+    case DXGI_FORMAT_R16_SINT:
+    case DXGI_FORMAT_R8_UINT:
+    case DXGI_FORMAT_R8_SINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+inline bool IsImmediateUmaDeferralBypassFormat(DXGI_FORMAT createFmt, DXGI_FORMAT scarlettFmt) noexcept
+{
+    // Phase 6 parity: only tiny UI glyph atlases (A8_UNORM) bypass lazyWorldTextures_
+    // deferral at descriptor-write time. All other world/data textures defer cleanly
+    // with 0 VRAM / 0 detile work until their first real draw/dispatch access.
+    return createFmt == DXGI_FORMAT_A8_UNORM || scarlettFmt == DXGI_FORMAT_A8_UNORM;
+}
+
 inline bool IsPinnedUmaTextureFormat(DXGI_FORMAT createFmt, DXGI_FORMAT scarlettFmt) noexcept
 {
-    return createFmt == DXGI_FORMAT_A8_UNORM || scarlettFmt == DXGI_FORMAT_A8_UNORM;
+    // Unconditionally eviction-pinned formats: glyph atlases and integer tables/masks
+    // that can never be safely substituted with neutral gray or mip-demoted.
+    return IsImmediateUmaDeferralBypassFormat(createFmt, scarlettFmt) ||
+           IsIntegerUmaSrvFormat(createFmt) || IsIntegerUmaSrvFormat(scarlettFmt);
+}
+
+inline bool IsDataOrMaskUmaFormat(DXGI_FORMAT fmt) noexcept
+{
+    switch (fmt) {
+    // Terrain heightmaps, cutout/control masks, LUTs, and single/two-channel or
+    // float data formats: eviction-pinned only when small (<= 256 KiB total),
+    // while multi-MB world maps stream via 64 KiB Reserved tiles (zero gray).
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_R8_TYPELESS:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_SNORM:
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_R8G8_UNORM:
+    case DXGI_FORMAT_R8G8_SNORM:
+    case DXGI_FORMAT_R8G8_TYPELESS:
+    case DXGI_FORMAT_R16G16_UNORM:
+    case DXGI_FORMAT_R16G16_SNORM:
+    case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R16G16_TYPELESS:
+    case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32_TYPELESS:
+    case DXGI_FORMAT_BC4_UNORM:
+    case DXGI_FORMAT_BC4_SNORM:
+    case DXGI_FORMAT_BC4_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_SNORM:
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
+        return true;
+    default:
+        return false;
+    }
+}
+
+inline bool IsSmallCriticalUmaTexture(
+    UINT64 width, UINT height, UINT16 depthOrArray,
+    UINT elemBytes, UINT texels, bool isBc) noexcept
+{
+    if (elemBytes == 0u || texels == 0u) {
+        return false;
+    }
+    const UINT64 ew = (width + texels - 1u) / texels;
+    const UINT64 eh = (static_cast<UINT64>(height) + texels - 1u) / texels;
+    const UINT64 slices = (std::max)(UINT64{1ull}, static_cast<UINT64>(depthOrArray));
+    if (ew > UINT64_MAX / (std::max)(UINT64{1ull}, eh)) {
+        return false;
+    }
+    const UINT64 elems = ew * eh;
+    if (elems > UINT64_MAX / slices) {
+        return false;
+    }
+    const UINT64 totalElems = elems * slices;
+    if (totalElems > UINT64_MAX / elemBytes) {
+        return false;
+    }
+    const UINT64 mip0Bytes = totalElems * elemBytes;
+    return mip0Bytes <= (isBc ? (64ull * 1024ull) : (256ull * 1024ull));
+}
+
+inline constexpr UINT64 kMaxPinnedDataOrSmallUmaBytes = 256ull * 1024ull;
+
+inline bool ShouldPinUmaTextureFromEviction(
+    DXGI_FORMAT createFmt, DXGI_FORMAT scarlettFmt, UINT64 totalLayoutBytes,
+    UINT64 width, UINT height, UINT16 depthOrArray,
+    UINT elemBytes, UINT texels, bool isBc) noexcept
+{
+    if (IsPinnedUmaTextureFormat(createFmt, scarlettFmt)) {
+        return true;
+    }
+    if (totalLayoutBytes == 0ull || totalLayoutBytes > kMaxPinnedDataOrSmallUmaBytes) {
+        return false;
+    }
+    return IsDataOrMaskUmaFormat(createFmt) || IsDataOrMaskUmaFormat(scarlettFmt) ||
+           IsSmallCriticalUmaTexture(width, height, depthOrArray, elemBytes, texels, isBc);
 }
 
 inline D3D12_RESOURCE_DIMENSION ExpectedResourceDim(D3D12_SRV_DIMENSION viewDim) noexcept

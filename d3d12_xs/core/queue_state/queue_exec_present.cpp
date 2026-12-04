@@ -1,8 +1,10 @@
 #include "queue_state_internal.h"
 #include "../../../common/scarlett_page_mapping_abi.h"
+#include "gpu_keep_awake.h"
 #include "queue_async_sync.h"
 #include "queue_execution_metrics.h"
 #include "queue_recorded_sync.h"
+#include "../../hwrt/scarlett_hwrt.h"
 #include "../../scarlett_sync_diagnostics.h"
 #include "../../scarlett_command_allocator.h"
 #include "../../scarlett_fence.h"
@@ -737,6 +739,7 @@ void ProcessFlushGpuPageTableInvalidations(FlushGpuPageTableScratch& scratch)
     for (const auto& range : unmapTitleRanges) {
         if (range.first < range.second) {
             roGuard.DisarmRange(range.first, range.second - range.first);
+            pc_compat::hwrt::NotifyHwRtRangeUnmapped(range.first, range.second - range.first);
             static_cast<void>(pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(
                 range.first, range.second));
         }
@@ -1048,8 +1051,10 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::Wait(ScarlettCommandQueue* self,
     return DispatchTitleFenceOp(self, fence, value, false);
 }
 
-HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* self, UINT count,
-                                                         const pc_compat::ScarlettPresentPlane* planes, const void*)
+namespace {
+
+HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
+                          const pc_compat::ScarlettPresentPlane* planes)
 {
     if (!self) return E_POINTER;
     LARGE_INTEGER apiStart{};
@@ -1194,6 +1199,11 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
             if (auto descBridge = LockExecDescriptorBridge()) {
                 descBridge->RetireCompletedDirectCbvBounds(/*allowFlip=*/true);
             }
+            const uint64_t presentedFrameIdx = self->activePassShared
+                ? (self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
+                : 0ull;
+            NotifyGpuKeepAwakePresent(presentedFrameIdx);
+            pc_compat::hwrt::NotifyHwRtFramePresented(presentedFrameIdx);
         }
         if (timePresent) {
             QueryPerformanceCounter(&presentEnd);
@@ -1346,6 +1356,86 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
     return hr;
 }
 
+} // namespace
+
+HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* self, UINT count,
+                                                         const pc_compat::ScarlettPresentPlane* planes, const void*)
+{
+    if (!self) return E_POINTER;
+    if (Enabled(L"PC_COMPAT_D3D12_ASYNC_PRESENT") &&
+        count <= 2u &&
+        !OrderedAsyncSubmitLane::IsOnWorkerThread() &&
+        !IsDeviceRemovedObserved()) {
+        if (auto* asyncLane = OrderedAsyncSubmitLane::Instance()) {
+            bool canCapture = true;
+            for (UINT i = 0u; i < count; ++i) {
+                if (!planes || planes[i].extendedDescCount != 0u) {
+                    canCapture = false;
+                    break;
+                }
+            }
+            if (canCapture) {
+                struct AsyncPresentCapture {
+                    struct PlaneStorage {
+                        std::vector<ComPtr<ID3D12Resource>> retainedResources;
+                        std::vector<ID3D12Resource*> rawResources;
+                        std::vector<D3D12_RECT> sourceRects;
+                        pc_compat::ScarlettViewRect destRect{};
+                    };
+                    std::vector<PlaneStorage> storage;
+                    std::vector<pc_compat::ScarlettPresentPlane> planes;
+                };
+                try {
+                    auto cap = std::make_shared<AsyncPresentCapture>();
+                    cap->storage.resize(count);
+                    cap->planes.resize(count);
+                    for (UINT i = 0u; i < count; ++i) {
+                        const auto& src = planes[i];
+                        auto& st = cap->storage[i];
+                        auto& dst = cap->planes[i];
+                        dst = src;
+                        dst.extendedDescCount = 0u;
+                        dst.extendedDescs = nullptr;
+                        if (src.resourceCount > 0u && src.resources) {
+                            st.retainedResources.reserve(src.resourceCount);
+                            st.rawResources.reserve(src.resourceCount);
+                            for (UINT r = 0u; r < src.resourceCount; ++r) {
+                                st.retainedResources.emplace_back(src.resources[r]);
+                                st.rawResources.push_back(src.resources[r]);
+                            }
+                            dst.resources = st.rawResources.data();
+                        } else {
+                            dst.resources = nullptr;
+                        }
+                        if (src.resourceCount > 0u && src.sourceRects) {
+                            st.sourceRects.assign(src.sourceRects, src.sourceRects + src.resourceCount);
+                            dst.sourceRects = st.sourceRects.data();
+                        } else {
+                            dst.sourceRects = nullptr;
+                        }
+                        if (src.destinationRect) {
+                            st.destRect = *src.destinationRect;
+                            dst.destinationRect = &st.destRect;
+                        } else {
+                            dst.destinationRect = nullptr;
+                        }
+                    }
+                    if (asyncLane->TryEnqueuePresent(self, [self, cap]() noexcept -> HRESULT {
+                            return PresentXImmediate(
+                                self,
+                                static_cast<UINT>(cap->planes.size()),
+                                cap->planes.empty() ? nullptr : cap->planes.data());
+                        })) {
+                        return S_OK;
+                    }
+                } catch (...) {
+                }
+            }
+        }
+    }
+    return PresentXImmediate(self, count, planes);
+}
+
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::SuspendX(ScarlettCommandQueue* self, UINT flags)
 {
     const HRESULT asyncHr = FlushTitleQueueAsyncLane(self);
@@ -1473,6 +1563,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::CopyPageMappingsBatchX(
 catch (const std::bad_alloc&) {
     // The mappings are already applied. Drop cached UMA contents if the batch could not be built.
     InvalidateUmaBufferPoolRanges(nullptr, 1u);
+    pc_compat::hwrt::NotifyHwRtRangeUnmapped(0ull, (std::numeric_limits<UINT64>::max)());
     InvalidateRecordedValueProducers(0ull, UINT64_MAX);
     static_cast<void>(pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(
         0ull, (std::numeric_limits<UINT64>::max)()));
@@ -2286,6 +2377,39 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 const UINT deferredWriteCount = static_cast<UINT>(deferredCompletionWrites.size());
                 const UINT64 firstDeferredAddr = hasDeferredWrites ? deferredCompletionWrites.front().address : 0ull;
                 const UINT64 firstDeferredVal = hasDeferredWrites ? deferredCompletionWrites.front().value : 0ull;
+                UINT64 umaSyncTicks = 0ull;
+                if (SUCCEEDED(result) && queueDesktopDevice && !guardedLists.empty() && !IsDeviceRemovedObserved()) {
+                    const UINT64 umaSyncStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
+                    std::array<UmaSubmittedListKey, 32u> stackUmaLists{};
+                    std::vector<UmaSubmittedListKey> heapUmaLists;
+                    std::span<const UmaSubmittedListKey> submittedUmaLists;
+                    if (guardedLists.size() <= stackUmaLists.size()) {
+                        for (size_t li = 0u; li < guardedLists.size(); ++li) {
+                            stackUmaLists[li] = UmaSubmittedListKey{
+                                guardedLists[li], guardedLists[li]->bindingIdentity};
+                        }
+                        submittedUmaLists = std::span<const UmaSubmittedListKey>(
+                            stackUmaLists.data(), guardedLists.size());
+                    } else {
+                        try {
+                            heapUmaLists.reserve(guardedLists.size());
+                            for (const auto* list : guardedLists) {
+                                heapUmaLists.push_back(
+                                    UmaSubmittedListKey{list, list->bindingIdentity});
+                            }
+                            submittedUmaLists = heapUmaLists;
+                        } catch (...) {
+                            result = E_OUTOFMEMORY;
+                        }
+                    }
+                    if (SUCCEEDED(result)) {
+                        SyncDeferredUmaBuffersForLists(queueDesktopDevice, submittedUmaLists);
+                    }
+                    if (phaseProfileEnabled) {
+                        const UINT64 umaSyncEnd = queryNowTicks();
+                        umaSyncTicks = (umaSyncEnd >= umaSyncStart) ? (umaSyncEnd - umaSyncStart) : 0ull;
+                    }
+                }
                 auto& writebackTimeline = QueueWritebackTimeline::Instance();
                 std::unique_lock<std::mutex> writebackSubmitLock;
                 QueueWritebackTimeline::Point writebackPoint{};
@@ -2383,14 +2507,17 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         writebackPoint.value);
                 RecordQueueSubmission(self, queueType, count, lists, frameToken, flags);
                 const UINT64 submitStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
-                const UINT64 preSubmitTicks =
+                const UINT64 rawPreSubmitTicks =
                     (phaseProfileEnabled && submitStart >= execStart) ? (submitStart - execStart) : 0ull;
+                const UINT64 preSubmitTicks =
+                    (rawPreSubmitTicks >= umaSyncTicks) ? (rawPreSubmitTicks - umaSyncTicks) : 0ull;
                 UINT64 completionFence = 0;
                 UINT64* const completionFenceOut = &completionFence;
                 HRESULT preExecRemoved = S_OK;
                 bool completionAttached = false;
                 UINT64 crossQueueWaitTicks = 0ull;
                 UINT64 slotUploadTicks = 0ull;
+                UINT64 umaRecordTicks = 0ull;
                 if (IsDeviceRemovedObserved(&preExecRemoved)) {
                     result = preExecRemoved;
                 } else if (SUCCEEDED(result)) {
@@ -2442,9 +2569,14 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     if (SUCCEEDED(result) && hasRawArenaReadbacks) {
                         prologues[prologueCount++] = rawArenaReadbacks.before.list.Get();
                     }
-                    if (SUCCEEDED(result) && HasPendingUmaBufferPrologueUploads()) {
+                    if (SUCCEEDED(result)) {
+                        const UINT64 umaRecStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
                         const HRESULT umaHr = PrepareUmaBufferPrologueUpload(
                             queueDesktopDevice, queueType, umaBufferUpload);
+                        if (phaseProfileEnabled) {
+                            const UINT64 umaRecEnd = queryNowTicks();
+                            umaRecordTicks = (umaRecEnd >= umaRecStart) ? (umaRecEnd - umaRecStart) : 0ull;
+                        }
                         if (FAILED(umaHr)) {
                             result = umaHr;
                         } else if (umaHr == S_OK && umaBufferUpload.list) {
@@ -2558,6 +2690,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                     if (readbackOrder.nativeExecuted) {
                         HeldQueueHub::Instance().NoteProgress();
+                        const uint64_t keepAwakeFrame = self->activePassShared
+                            ? (self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
+                            : 0ull;
+                        NotifyGpuKeepAwakeSubmit(queueDesktopDevice, keepAwakeFrame);
                     }
                     const HRESULT orderHr = crossQueueGuard.Finish(
                         readbackOrder.nativeExecuted, currentQueueFence, completionFence);
@@ -2786,7 +2922,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         subTimings.timestampPublishTicks +
                         subTimings.deferredCompletionTicks +
                         crossQueueWaitTicks +
-                        slotUploadTicks;
+                        slotUploadTicks +
+                        umaRecordTicks;
                     const UINT64 submitResidualTicks =
                         (submitWallTicks > recordedSubTicks) ? (submitWallTicks - recordedSubTicks) : 0ull;
                     // Unknown submission costs (including cross-queue coordination)
@@ -2794,6 +2931,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     const UINT64 rawPostTicks = (postEnd >= descriptorEnd) ? (postEnd - descriptorEnd) : 0ull;
                     const UINT64 postCleanupTicks =
                         (rawPostTicks >= trapTicks) ? (rawPostTicks - trapTicks) : 0ull;
+                    phase.execUmaPrologueTicks.fetch_add(
+                        umaSyncTicks + umaRecordTicks, std::memory_order_relaxed);
                     phase.execPrepTicks.fetch_add(
                         preSubmitTicks + subTimings.prepTicks, std::memory_order_relaxed);
                     phase.execLockWaitTicks.fetch_add(
@@ -3312,7 +3451,7 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
         appendFmt(std::snprintf(line, sizeof(line),
             "[pc_compat][phase_profile_exec_detail] nativeCalls=%llu handoff=%.2fms inlineRetire=%.2fms "
             "submitFenceWait=%.2fms submitResidual=%.2fms crossQueue=%.2fms slotUpload=%.2fms "
-            "postTrack=%.2fms postValue=%.2fms "
+            "umaPrologue=%.2fms postTrack=%.2fms postValue=%.2fms "
             "postDescriptor=%.2fms postCleanup=%.2fms\n",
             static_cast<unsigned long long>(phase.execNativeCalls.load(std::memory_order_relaxed)),
             static_cast<double>(phase.execRetireHandoffTicks.load(std::memory_order_relaxed)) * msPerTick,
@@ -3321,6 +3460,7 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
             static_cast<double>(phase.execSubmitResidualTicks.load(std::memory_order_relaxed)) * msPerTick,
             static_cast<double>(phase.execCrossQueueWaitTicks.load(std::memory_order_relaxed)) * msPerTick,
             static_cast<double>(phase.execSlotMemoryUploadTicks.load(std::memory_order_relaxed)) * msPerTick,
+            static_cast<double>(phase.execUmaPrologueTicks.load(std::memory_order_relaxed)) * msPerTick,
             static_cast<double>(phase.execPostTrackingTicks.load(std::memory_order_relaxed)) * msPerTick,
             static_cast<double>(phase.execPostValueTicks.load(std::memory_order_relaxed)) * msPerTick,
             static_cast<double>(phase.execPostDescriptorTicks.load(std::memory_order_relaxed)) * msPerTick,
@@ -3554,8 +3694,10 @@ void ActivePassSharedState::InvalidateUmaTextureRange(UINT64 startVa, UINT64 end
     if (!isFullFallback) {
         pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(startVa, endVa - startVa);
         InvalidateUmaBufferPoolRanges(&titleRange, 1u);
+        pc_compat::hwrt::NotifyHwRtRangeUnmapped(startVa, endVa - startVa);
     } else {
         InvalidateUmaBufferPoolRanges(nullptr, 1u);
+        pc_compat::hwrt::NotifyHwRtRangeUnmapped(0ull, (std::numeric_limits<UINT64>::max)());
     }
     InvalidateRecordedValueProducers(startVa, endVa);
     static_cast<void>(pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(startVa, endVa));

@@ -8,6 +8,7 @@
 #include "descriptors/descriptor_seh.h"
 #include "descriptors/dirty_slot_tracker.h"
 #include "descriptors/synthetic_descriptor.h"
+#include "memory/resource_alias_manager.h"
 #include "core/uma/uma_budget_trim.h"
 #include "scarlett_render_binding.h"
 #include "scarlett_resource_proxy.h"
@@ -319,6 +320,17 @@ public:
     using CbvSnapshotPtr = std::shared_ptr<const CbvSnapshot>;
 
 private:
+    struct CachedTitleVaSlot {
+        mutable std::atomic<uint64_t> value{0ull};
+        CachedTitleVaSlot() noexcept = default;
+        CachedTitleVaSlot(const CachedTitleVaSlot&) noexcept : value(0ull) {}
+        CachedTitleVaSlot& operator=(const CachedTitleVaSlot&) noexcept
+        {
+            value.store(0ull, std::memory_order_relaxed);
+            return *this;
+        }
+    };
+
     struct NativeView {
         CbvSnapshotPtr cbvSnapshot;
         ComPtr<ID3D12Resource> resource;
@@ -330,6 +342,7 @@ private:
         uint64_t mirrorTokenSig = 0ull;
         uint64_t mirrorRecordEvictEpoch = 0ull;
         uint64_t key = 0;
+        CachedTitleVaSlot cachedTitleVa{};
         bool unordered = false;
         bool isBindlessUmaCandidate = false;
         bool hasMirrorToken = false;
@@ -1552,7 +1565,7 @@ public:
     };
     using DecodeSampler = HRESULT (*)(void*, const void*, D3D12_SAMPLER_DESC&);
 
-    explicit ScarlettDescriptorBridge(ID3D12Device* device) : device_(device) {}
+    explicit ScarlettDescriptorBridge(ID3D12Device* device);
 
     void SetCpuCopyMirrorEnabled(bool enabled) noexcept
     {
@@ -1673,6 +1686,22 @@ public:
         ID3D12Resource* resource,
         bool allowComDeref = true,
         bool enqueueRebind = true) noexcept;
+
+    // Coalesces descriptor cache epoch bumps across bulk eviction/purge loops
+    // (e.g. TrimUmaTexturesTo) to at most +1 per batch instead of +1 per texture.
+    class ScopedEvictionEpochBatch final {
+    public:
+        ScopedEvictionEpochBatch() noexcept { ++CurrentThreadEvictionEpochBatch().depth; }
+        ~ScopedEvictionEpochBatch() noexcept
+        {
+            auto& b = CurrentThreadEvictionEpochBatch();
+            if (b.depth > 0u && --b.depth == 0u) {
+                b.Flush();
+            }
+        }
+        ScopedEvictionEpochBatch(const ScopedEvictionEpochBatch&) = delete;
+        ScopedEvictionEpochBatch& operator=(const ScopedEvictionEpochBatch&) = delete;
+    };
 
     bool RecordUavShadowPreSync(
         ID3D12GraphicsCommandList* list,
@@ -2144,6 +2173,12 @@ private:
 
     HRESULT CreateVisibleHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc, const HeapOptions& options, Heap& heap);
 
+    bool ResolvePlacedGpuAliasTargetForSrv(
+        ScarlettResource* sr,
+        const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+        ComPtr<ScarlettResource>& outProxy,
+        ComPtr<ID3D12Resource>& outNative) const noexcept;
+
     void Unregister(Heap* heap);
 
     Span FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE type, SIZE_T handle, UINT count) const;
@@ -2225,6 +2260,45 @@ private:
 
     ComPtr<ID3D12Resource> CreateStencilCopyStagingBuffer(UINT64 minBytes) const noexcept;
 
+    struct ThreadEvictionEpochBatch {
+        using FlushFn = void (*)(ScarlettDescriptorBridge* bridge,
+                                 bool bumpRecordEvict,
+                                 bool bumpDirectMirror,
+                                 bool bumpPendingRaw) noexcept;
+        uint32_t depth = 0u;
+        ScarlettDescriptorBridge* bridge = nullptr;
+        FlushFn flushFn = nullptr;
+        bool deferredTexEvictBumped = false;
+        bool dirtyRecordEvict = false;
+        bool dirtyDirectMirror = false;
+        bool dirtyPendingRaw = false;
+
+        void Flush() noexcept
+        {
+            if (bridge && flushFn && (dirtyRecordEvict || dirtyDirectMirror || dirtyPendingRaw)) {
+                flushFn(bridge, dirtyRecordEvict, dirtyDirectMirror, dirtyPendingRaw);
+            }
+            bridge = nullptr;
+            flushFn = nullptr;
+            deferredTexEvictBumped = false;
+            dirtyRecordEvict = false;
+            dirtyDirectMirror = false;
+            dirtyPendingRaw = false;
+        }
+    };
+
+    static ThreadEvictionEpochBatch& CurrentThreadEvictionEpochBatch() noexcept
+    {
+        static thread_local ThreadEvictionEpochBatch s_batch{};
+        return s_batch;
+    }
+
+    static void FlushBatchedEvictionEpochs(
+        ScarlettDescriptorBridge* self,
+        bool bumpRecordEvict,
+        bool bumpDirectMirror,
+        bool bumpPendingRaw) noexcept;
+
     bool RecordUavShadowSyncImpl(
         ID3D12GraphicsCommandList* list,
         const UavShadowEntry& entry,
@@ -2259,7 +2333,8 @@ private:
     static bool NeedsUavShadow(const D3D12_RESOURCE_DESC& resource,
         const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
         const ScarlettViewReconcileResult& diagnostics) noexcept;
-    bool PrepareUavShadow(const D3D12_RESOURCE_DESC& resource,
+    bool PrepareUavShadow(ID3D12Resource* sourceNative,
+        const D3D12_RESOURCE_DESC& resource,
         const D3D12_UNORDERED_ACCESS_VIEW_DESC* original,
         const D3D12_UNORDERED_ACCESS_VIEW_DESC* reconciled, ID3D12Resource*& counter,
         ComPtr<ID3D12Resource>& shadow, D3D12_UNORDERED_ACCESS_VIEW_DESC& storage,
@@ -2440,12 +2515,24 @@ private:
         bool useDefaultDesc = false;
         // Lock-free once-computed reconciliation cache for kCpuMirrorKindLazySrv.
         // Never stores a strong ComPtr so VRAM lifetime remains strictly governed by lazyHandle.
+        // resolvedLazySrvTopologyEpoch holds vaTopologyEpoch_ when no placed GPU alias existed,
+        // or UINT64_MAX when the resource is permanently ineligible for placed GPU alias redirect.
         mutable std::atomic<uint8_t> resolvedLazySrvState{0u};
+        mutable std::atomic<uint64_t> resolvedLazySrvTopologyEpoch{0ull};
         mutable ID3D12Resource* resolvedLazySrvExpectedNative = nullptr;
         mutable D3D12_SHADER_RESOURCE_VIEW_DESC resolvedLazySrvDesc{};
         mutable bool resolvedLazySrvUseDefault = false;
         mutable bool resolvedLazySrvNeedsUnalignedShadow = false;
         mutable uint32_t resolvedLazySrvEncodedStride = 0u;
+        // Lock-free once-computed reconciliation cache for non-shadow kCpuMirrorKindLazyUav.
+        mutable std::atomic<uint8_t> resolvedLazyUavState{0u};
+        mutable ID3D12Resource* resolvedLazyUavExpectedNative = nullptr;
+        mutable ID3D12Resource* resolvedLazyUavExpectedCounter = nullptr;
+        mutable D3D12_UNORDERED_ACCESS_VIEW_DESC resolvedLazyUavDesc{};
+        mutable bool resolvedLazyUavUseDefault = false;
+        mutable uint32_t resolvedLazyUavEncodedStride = 0u;
+        // Lock-free once-computed view title VA cache (0 = uncached, UINT64_MAX = verified 0).
+        mutable std::atomic<uint64_t> cachedTitleVa{0ull};
         // Set when any PendingRaw decode produces or deduplicates onto this record.
         mutable std::atomic<bool> referencedByPendingRaw{false};
     };
@@ -2826,6 +2913,14 @@ private:
 
     std::shared_ptr<const NativeView> ResetNativeViewLocked(Heap& heap, UINT index) const noexcept;
 
+    // In-place updates ResourceMinLODClamp on all live texture SRV slots referencing
+    // resource (without purging slots, installing placeholders, or bumping invalidation
+    // epochs). Used by D3D12 Reserved Resources on mip upgrades and VRAM demotions.
+    UINT RefreshResourceMinLodClamp(
+        ID3D12Resource* resource,
+        UINT prevMappedBaseMip,
+        UINT newMappedBaseMip) const noexcept;
+
     bool PurgeNativeViewResource(
         ID3D12Resource* resource,
         bool allowComDeref = true,
@@ -3115,65 +3210,7 @@ private:
         std::array<EntryStripe, kEntryStripes> entryStripes_{};
     };
 
-    class UnalignedRawBufferShadowPool final {
-    public:
-        static constexpr UINT64 kMaxSingleBytes = 16ull * 1024ull * 1024ull;
-        static constexpr UINT64 kMaxTotalBytes = 128ull * 1024ull * 1024ull;
-        static constexpr size_t kMaxEntries = 512u;
-
-        bool GetOrCreate(ID3D12Device* device,
-                         ID3D12Resource* srcRes,
-                         UINT64 startBytes,
-                         UINT64 spanBytes,
-                         bool allowUav,
-                         ComPtr<ID3D12Resource>& outShadow, bool poolOwned) noexcept;
-
-        bool ForgetResource(ID3D12Resource* srcRes, bool allowComDeref = true) noexcept;
-        UINT64 TrimTo(UINT64 targetBytes) noexcept;
-        UINT64 LiveBytes() const noexcept { return liveBytes_.load(std::memory_order_acquire); }
-
-    private:
-        struct Key {
-            ID3D12Resource* srcRes = nullptr;
-            UINT64 startBytes = 0ull;
-            UINT64 alignedBytes = 0ull;
-            bool operator==(const Key& o) const noexcept
-            {
-                return srcRes == o.srcRes && startBytes == o.startBytes &&
-                       alignedBytes == o.alignedBytes;
-            }
-        };
-
-        struct KeyHash {
-            size_t operator()(const Key& k) const noexcept
-            {
-                uint64_t h = SplitMix64(reinterpret_cast<uintptr_t>(k.srcRes));
-                h = SplitMix64(h ^ k.startBytes);
-                h = SplitMix64(h ^ k.alignedBytes);
-                return static_cast<size_t>(h);
-            }
-        };
-
-        struct Entry {
-            ComPtr<ID3D12Resource> shadow;
-            uint64_t lastUse = 0ull;
-            bool poolOwned = false;
-        };
-
-        using Entries = std::unordered_map<Key, Entry, KeyHash>;
-        void EvictLocked(UINT64 targetBytes, size_t targetEntries,
-                         std::array<ComPtr<ID3D12Resource>, kMaxEntries>& retired,
-                         size_t& retiredCount) noexcept;
-
-        mutable std::mutex mutex_;
-        Entries entries_;
-        // A raw twin published without external lifetime metadata remains
-        // owned by this bridge even after its source key is invalidated.
-        std::array<ComPtr<ID3D12Resource>, kMaxEntries> detached_{};
-        size_t detachedCount_ = 0u;
-        std::atomic<UINT64> liveBytes_{0ull};
-        uint64_t clock_ = 0ull;
-    };
+    using UnalignedRawBufferShadowPool = memory::UnalignedRawShadowCache;
 
     bool GetOrCreateUnalignedRawBufferShadow(ID3D12Resource* srcRes,
                                              UINT64 startBytes,
@@ -3353,8 +3390,11 @@ private:
 
     // Shared 1x1 neutral gray (0x80,0x80,0x80,0xFF) placeholder textures (or
     // magenta when PC_COMPAT_D3D12_NULL_MAGENTA=1) for in-flight deferred UMA
-    // textures so non-bake draws never sample solid black (0,0,0,0).
-    ID3D12Resource* ResolveNeutralDeferredTexResource(D3D12_SRV_DIMENSION dim) const noexcept;
+    // textures so non-bake draws never sample solid black (0,0,0,0). Returns
+    // nullptr for integer SRV formats so NULL descriptors preserve return type.
+    ID3D12Resource* ResolveNeutralDeferredTexResource(
+        D3D12_SRV_DIMENSION dim,
+        DXGI_FORMAT srvFmt = DXGI_FORMAT_R8G8B8A8_UNORM) const noexcept;
     mutable std::mutex neutralTexMutex_;
     mutable std::atomic<bool> neutralTexInit_{false};
     mutable ComPtr<ID3D12Resource> neutralTex1D_;
@@ -3366,6 +3406,7 @@ private:
     mutable SamplerMirrorStore samplerMirrorStore_{};
     mutable std::mutex samplerSyncMutex_;
     mutable UnalignedRawBufferShadowPool unalignedRawShadows_{};
+    std::shared_ptr<void> shadowTwinLifeGuard_{};
     mutable CpuMirrorStatCounters cpuMirrorStats_{};
     mutable std::array<NativeViewResIndexShard, kNativeViewResIndexShards> nativeViewResIndex_{};
     mutable std::atomic<uint64_t> nativeViewResIndexTotal_{0ull};

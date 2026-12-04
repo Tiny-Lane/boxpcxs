@@ -2,6 +2,7 @@
 #include "../scarlett_command_allocator.h"
 #include "../scarlett_fence.h"
 #include "../scarlett_resource_bridge.h"
+#include "../hwrt/scarlett_hwrt.h"
 #include "../memory/scarlett_backing_budget.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../../xg_xs/xg_xs_abi.h"
@@ -1097,8 +1098,16 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
          IsTranslatedBvhRaytracingEnabled())) {
         if (device_detail::DeviceFastState* fastState = device_detail::GetOrCreateDeviceFastState(self)) {
             view->translatedPageDirectory = fastState->EnsureTranslatedPageDirectory(self);
+            // When native DXR 1.1 HW-RT is active, XboxBvhBuilder builds host
+            // BLAS/TLAS instead of Xbox SW BVH4 trees in title memory; keep
+            // bvhRaytracingActive false so unlifted SW-BVH shaders see
+            // kUserBvhEmpty = 1 and miss-guard cleanly.
+            const bool hwRtReplacesSwBvh =
+                self->desktop && pc_compat::hwrt::IsHwRtActiveForDevice(self->desktop.Get());
             view->bvhRaytracingActive =
-                IsTranslatedBvhRaytracingEnabled() && (view->translatedPageDirectory != nullptr);
+                IsTranslatedBvhRaytracingEnabled() &&
+                !hwRtReplacesSwBvh &&
+                (view->translatedPageDirectory != nullptr);
         }
     }
     if (view->desktop) {

@@ -373,9 +373,17 @@ ScarlettXMemRegionMetadata QueryScarlettXMemRegionMetadata(UINT64 address, UINT6
     ScarlettXMemRegionMetadata rejected{};
     rejected.mappingCategory = ScarlettPhysicalMappingCategory::ReservedOrUnmapped;
     if (!address || !bytes || bytes > UINT64_MAX - address) return rejected;
-    const auto module = GetModuleHandleW(L"xmem.dll");
-    const auto query = module ? reinterpret_cast<PfnXMemCompatQueryRegionMetadata>(
-        GetProcAddress(module, "XMemCompatQueryRegionMetadata")) : nullptr;
+    static std::atomic<PfnXMemCompatQueryRegionMetadata> s_cachedQuery{nullptr};
+    PfnXMemCompatQueryRegionMetadata query = s_cachedQuery.load(std::memory_order_acquire);
+    if (!query) {
+        if (const auto module = GetModuleHandleW(L"xmem.dll")) {
+            query = reinterpret_cast<PfnXMemCompatQueryRegionMetadata>(
+                GetProcAddress(module, "XMemCompatQueryRegionMetadata"));
+            if (query) {
+                s_cachedQuery.store(query, std::memory_order_release);
+            }
+        }
+    }
     if (!query) return {};
     const auto api = mapped_identity::Resolve();
     if (!api.mappingGen) return rejected;
@@ -410,8 +418,12 @@ ScarlettXMemRegionMetadata QueryScarlettXMemRegionMetadata(UINT64 address, UINT6
          bytes > first.regionSize - (address - first.regionBase))) return rejected;
     for (UINT64 cursor = address; cursor < end;) {
         XMEM_COMPAT_REGION_METADATA current{};
-        if (!query(cursor, &current) ||
-            current.mappingCategory != first.mappingCategory ||
+        if (cursor == address) {
+            current = first;
+        } else if (!query(cursor, &current)) {
+            return rejected;
+        }
+        if (current.mappingCategory != first.mappingCategory ||
             current.memoryType != first.memoryType ||
             current.originalProtect != first.originalProtect ||
             current.originalAllocType != first.originalAllocType ||

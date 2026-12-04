@@ -38,6 +38,24 @@ thread_local ActiveCompileOutcome* g_activeCompileOutcome = nullptr;
 
 namespace {
 
+std::atomic<uint32_t> g_activeColdPsoCompiles{0u};
+std::atomic<uint64_t> g_coldPsoCompileActivityEpoch{0ull};
+
+struct ScopedActiveColdPsoCompile final {
+    ScopedActiveColdPsoCompile() noexcept
+    {
+        g_activeColdPsoCompiles.fetch_add(1u, std::memory_order_acq_rel);
+        g_coldPsoCompileActivityEpoch.fetch_add(1ull, std::memory_order_release);
+    }
+    ~ScopedActiveColdPsoCompile() noexcept
+    {
+        g_coldPsoCompileActivityEpoch.fetch_add(1ull, std::memory_order_release);
+        g_activeColdPsoCompiles.fetch_sub(1u, std::memory_order_acq_rel);
+    }
+    ScopedActiveColdPsoCompile(const ScopedActiveColdPsoCompile&) = delete;
+    ScopedActiveColdPsoCompile& operator=(const ScopedActiveColdPsoCompile&) = delete;
+};
+
 using pc_compat::runtime_context::IsTestProcess;
 
 constexpr uint32_t kDefaultFramePsoWaitBudgetMs = 2000u;
@@ -696,12 +714,15 @@ try
 
     const auto compileStart = Clock::now();
     HRESULT hr = E_FAIL;
-    try {
-        hr = phases.compileAndStore(library, pso);
-    } catch (const std::bad_alloc&) {
-        hr = E_OUTOFMEMORY;
-    } catch (...) {
-        hr = E_FAIL;
+    {
+        const pso_internal::ScopedActiveColdPsoCompile activeGuard;
+        try {
+            hr = phases.compileAndStore(library, pso);
+        } catch (const std::bad_alloc&) {
+            hr = E_OUTOFMEMORY;
+        } catch (...) {
+            hr = E_FAIL;
+        }
     }
     const uint64_t compileUs = pso_internal::ElapsedUs(compileStart);
     if (SUCCEEDED(hr) && !pso) {
@@ -1395,12 +1416,15 @@ struct AsyncPsoCompiler::Impl {
             pso_internal::ActiveCompileOutcome* prev = nullptr;
             ~OutcomeResetGuard() { pso_internal::g_activeCompileOutcome = prev; }
         } outcomeGuard{prevOutcome};
-        try {
-            hr = compile(pso);
-        } catch (const std::bad_alloc&) {
-            hr = E_OUTOFMEMORY;
-        } catch (...) {
-            hr = E_FAIL;
+        {
+            const pso_internal::ScopedActiveColdPsoCompile activeGuard;
+            try {
+                hr = compile(pso);
+            } catch (const std::bad_alloc&) {
+                hr = E_OUTOFMEMORY;
+            } catch (...) {
+                hr = E_FAIL;
+            }
         }
         if (SUCCEEDED(hr) && !pso) {
             hr = E_FAIL;
@@ -3652,6 +3676,16 @@ void LazyComputePsoRegistry::Clear() noexcept
         const std::lock_guard lock(shard.mutex);
         shard.handles.clear();
     }
+}
+
+uint32_t ActiveColdPsoCompileCount() noexcept
+{
+    return pso_internal::g_activeColdPsoCompiles.load(std::memory_order_acquire);
+}
+
+uint64_t ColdPsoCompileActivityEpoch() noexcept
+{
+    return pso_internal::g_coldPsoCompileActivityEpoch.load(std::memory_order_acquire);
 }
 
 } // namespace pc_compat::translated_shader_cache

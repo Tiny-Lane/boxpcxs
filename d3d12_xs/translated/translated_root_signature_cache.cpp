@@ -64,6 +64,8 @@ struct DeviceFeatureEntry {
     bool sm66 = false;
     bool anisoPointMipKnown = false;
     bool anisoPointMip = false;
+    bool raytracingTier11Known = false;
+    bool raytracingTier11 = false;
 };
 
 struct DeviceFeatureCache {
@@ -371,7 +373,7 @@ bool DeviceSupportsSm66Cached(ID3D12Device* device) noexcept
         const std::unique_lock lock(cache.mutex);
         auto& entry = cache.byDevice[device];
         if (!EqualLuid(entry.adapterLuid, luid)) {
-            entry = DeviceFeatureEntry{luid, false, false, false, false};
+            entry = DeviceFeatureEntry{luid, false, false, false, false, false, false};
         }
         entry.sm66Known = true;
         entry.sm66 = supported;
@@ -402,10 +404,41 @@ bool DeviceSupportsAnisoPointMipCached(ID3D12Device* device) noexcept
         const std::unique_lock lock(cache.mutex);
         auto& entry = cache.byDevice[device];
         if (!EqualLuid(entry.adapterLuid, luid)) {
-            entry = DeviceFeatureEntry{luid, false, false, false, false};
+            entry = DeviceFeatureEntry{luid, false, false, false, false, false, false};
         }
         entry.anisoPointMipKnown = true;
         entry.anisoPointMip = supported;
+    }
+    return supported;
+}
+
+bool DeviceSupportsRaytracingTier11Cached(ID3D12Device* device) noexcept
+{
+    if (!device) {
+        return false;
+    }
+    const LUID luid = device->GetAdapterLuid();
+    auto& cache = GlobalDeviceFeatureCache();
+    {
+        const std::shared_lock lock(cache.mutex);
+        const auto it = cache.byDevice.find(device);
+        if (it != cache.byDevice.end() && EqualLuid(it->second.adapterLuid, luid) &&
+            it->second.raytracingTier11Known) {
+            return it->second.raytracingTier11;
+        }
+    }
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 opts5{};
+    const bool supported =
+        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &opts5, sizeof(opts5))) &&
+        opts5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1;
+    {
+        const std::unique_lock lock(cache.mutex);
+        auto& entry = cache.byDevice[device];
+        if (!EqualLuid(entry.adapterLuid, luid)) {
+            entry = DeviceFeatureEntry{luid, false, false, false, false, false, false};
+        }
+        entry.raytracingTier11Known = true;
+        entry.raytracingTier11 = supported;
     }
     return supported;
 }

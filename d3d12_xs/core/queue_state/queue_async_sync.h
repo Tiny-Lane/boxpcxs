@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -53,6 +54,27 @@ HRESULT EnqueueRequiredFenceWaits(
     const std::vector<RequiredCrossQueueFenceWait>& waits);
 
 void InvalidateRecordedValueProducers(UINT64 begin, UINT64 end) noexcept;
+
+// Tracks synchronous native PSO compilations (e.g. title threads inside
+// nvgpucomp64.dll via device_pso_creation.cpp) so HeldQueueHub::WaitForRetained
+// and OrderedAsyncSubmitLane do not mistake heavy shader compilation for a hang.
+inline std::atomic<uint32_t> g_activeNativePsoCompiles{0u};
+inline std::atomic<uint64_t> g_nativePsoCompileActivityEpoch{0ull};
+
+struct ScopedNativePsoCompileActivity final {
+    ScopedNativePsoCompileActivity() noexcept
+    {
+        g_activeNativePsoCompiles.fetch_add(1u, std::memory_order_acq_rel);
+        g_nativePsoCompileActivityEpoch.fetch_add(1ull, std::memory_order_release);
+    }
+    ~ScopedNativePsoCompileActivity() noexcept
+    {
+        g_nativePsoCompileActivityEpoch.fetch_add(1ull, std::memory_order_release);
+        g_activeNativePsoCompiles.fetch_sub(1u, std::memory_order_acq_rel);
+    }
+    ScopedNativePsoCompileActivity(const ScopedNativePsoCompileActivity&) = delete;
+    ScopedNativePsoCompileActivity& operator=(const ScopedNativePsoCompileActivity&) = delete;
+};
 
 // Immediate and synchronous queue dispatch entry points implemented in
 // queue_exec_present.cpp and invoked by HeldQueueHub and OrderedAsyncSubmitLane.
@@ -181,6 +203,8 @@ private:
 struct OrderedAsyncOp : queue_state_detail::QueueSubmissionPacket {
     uint64_t seq = 0ull;
     ScarlettCommandQueue* queue = nullptr;
+    bool isPresent = false;
+    std::function<HRESULT()> presentTask;
 
     OrderedAsyncOp() = default;
     OrderedAsyncOp(OrderedAsyncOp&& other) noexcept;
@@ -195,6 +219,7 @@ private:
 
 class OrderedAsyncSubmitLane final {
 public:
+    static constexpr uint32_t kMaxInFlightPresents = 2u;
     enum class DrainReason : uint8_t { Present, PageTable, Fallback };
 
     static OrderedAsyncSubmitLane* Instance() noexcept;
@@ -216,6 +241,12 @@ public:
         ScarlettCommandQueue* self,
         ID3D12Fence* fence,
         UINT64 value) noexcept;
+
+    // Enqueues an ordered Present task behind prior Exec/Signal/Wait packets
+    // (gated by PC_COMPAT_D3D12_ASYNC_PRESENT=1, bounded to <=2 in-flight presents).
+    bool TryEnqueuePresent(
+        ScarlettCommandQueue* self,
+        std::function<HRESULT()> presentTask) noexcept;
 
     HRESULT DrainAll(DrainReason reason, DWORD timeoutMs = INFINITE) noexcept;
     HRESULT FlushQueue(const ScarlettCommandQueue* queue, bool eraseAfter, DWORD timeoutMs = INFINITE) noexcept;
@@ -259,7 +290,10 @@ private:
     bool workerStarted_ = false;
     bool workerInitAttempted_ = false;
     bool workerFailed_ = false;
+    uint32_t pendingPresents_ = 0u;
     std::atomic<uint64_t> pendingOrInFlight_{0ull};
+    std::atomic<uint64_t> coalescedExecOps_{0ull};
+    std::atomic<uint64_t> enqueuedPresent_{0ull};
     std::atomic<uint64_t> enqueuedExec_{0ull};
     std::atomic<uint64_t> enqueuedSignal_{0ull};
     std::atomic<uint64_t> enqueuedWait_{0ull};

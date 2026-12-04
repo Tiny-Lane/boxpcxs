@@ -1,11 +1,14 @@
 // Standalone CPU regression for journal history across stripes and consumers.
 // Agent 09: register with the shared build/test script at integration.
+#include "memory/scarlett_page_epochs.h"
 #include "memory/scarlett_write_watch_journal.h"
 
 #include <atomic>
 #include <barrier>
 #include <cstdio>
+#include <memory>
 #include <thread>
+#include <vector>
 
 using pc_compat::ScarlettWriteWatchJournal;
 
@@ -465,6 +468,30 @@ int main()
                 proofAba.physicalId, proofAba.sectionMapEpoch, proofAba.peerPage, obsGenAba));
             guard.DisarmRange(addrUnrel, guardPage);
 
+            // (f2) Phase 8.5A: DisarmRange(..., applyCooldown=true) applies real fault-style
+            //      re-arm cooldown (suppressing Disarm(RW)<->Arm(RO) ping-pong on readback targets),
+            //      whereas default applyCooldown=false permits immediate re-arm.
+            {
+                const auto stAfterDefaultDisarm = guard.QueryPageState(addrUnrel);
+                CHECK(!stAfterDefaultDisarm.armed && !stAfterDefaultDisarm.faultCooldownActive);
+                Guard::XmemMappedPageGuardProof proofCd{};
+                uint64_t epCd = 0ull;
+                CHECK(guard.TryArmXmemMappedPage(addrUnrel, proofCd, epCd));
+                CHECK(guard.QueryPageState(addrUnrel).armed);
+
+                guard.DisarmRange(addrUnrel, guardPage, /*applyCooldown=*/true);
+                const auto stAfterCooldownDisarm = guard.QueryPageState(addrUnrel);
+                CHECK(!stAfterCooldownDisarm.armed && stAfterCooldownDisarm.faultCooldownActive);
+
+                Guard::XmemMappedPageGuardProof proofCdRetry{};
+                uint64_t epCdRetry = 0ull;
+                Guard::XmemArmStatus retryStatus = Guard::XmemArmStatus::Armed;
+                CHECK(!guard.TryArmXmemMappedPage(addrUnrel, proofCdRetry, epCdRetry, &retryStatus));
+                CHECK(retryStatus == Guard::XmemArmStatus::CooldownOrBackedOff);
+
+                vaUnrelated[8] = 0xABu;
+            }
+
             // (g) Multi-threaded concurrent writer + 3-alias XMem arm/disarm race stress:
             //     Verifies zero orphaned PAGE_READONLY pages and zero unhandled 0xC0000005
             //     when writers hammer all 3 aliases simultaneously during mid-arm faults,
@@ -579,10 +606,344 @@ int main()
             CHECK(VirtualFree(vaUnrelated, 0, MEM_RELEASE));
             CHECK(freePhys(3u, pfns));
             std::puts("PASS: certified XMem MEM_MAPPED RO-guard 1/2/3-alias ring, stale-peer disarm, >8-alias fail-closed, unrelated-remap, and A-B-A epoch");
+
+            // Phase 7A: DrainAllXmemToRadix single-owner multi-consumer sharing test.
+            using PfnXMemVirtAlloc = PVOID (WINAPI*)(PVOID, SIZE_T, DWORD, ULONGLONG, DWORD);
+            const auto xmemVirtAlloc = std::bit_cast<PfnXMemVirtAlloc>(
+                GetProcAddress(xmem, "XMemVirtualAlloc"));
+            if (xmemVirtAlloc) {
+                constexpr SIZE_T kShareBytes = 128u * 1024u;
+                constexpr DWORD kXbox64kPages = 0x20000000u;
+                constexpr ULONGLONG kXboxGraphics40Bit = 0x3ull;
+                auto* const bufA = static_cast<unsigned char*>(
+                    xmemVirtAlloc(nullptr, kShareBytes, MEM_RESERVE | MEM_COMMIT | kXbox64kPages,
+                                  kXboxGraphics40Bit, PAGE_READWRITE));
+                auto* const bufB = static_cast<unsigned char*>(
+                    xmemVirtAlloc(nullptr, kShareBytes, MEM_RESERVE | MEM_COMMIT | kXbox64kPages,
+                                  kXboxGraphics40Bit, PAGE_READWRITE));
+                CHECK(bufA != nullptr && bufB != nullptr);
+                bufA[0] = 0x11u;
+                bufB[0] = 0x22u;
+                auto& sharedJournal = ScarlettWriteWatchJournal::SharedInstance();
+                auto& sharedRadix = pc_compat::UmaPageEpochRadix::SharedInstance();
+                const uint64_t baseRadixEp = sharedJournal.DrainAllXmemToRadix();
+                CHECK(baseRadixEp != 0ull);
+                const uint64_t baseJournalEp = sharedJournal.CurrentEpoch();
+
+                // Mutate page 0 of bufA and page 3 of bufB.
+                bufA[0] = 0x33u;
+                bufB[3u * subPage] = 0x44u;
+
+                uint64_t drainedRegions = 0ull;
+                uint64_t drainedPages = 0ull;
+                const uint64_t postRadixEp = sharedJournal.DrainAllXmemToRadix(&drainedRegions, &drainedPages);
+                CHECK(postRadixEp > baseRadixEp);
+                CHECK(drainedRegions >= 2ull && drainedPages >= 2ull);
+
+                // Consumer 1 (UMA buffers): observes exact dirty 4 KiB pages in UmaPageEpochRadix.
+                const uint64_t shareVaA = reinterpret_cast<uint64_t>(bufA);
+                const uint64_t shareVaB = reinterpret_cast<uint64_t>(bufB);
+                CHECK(sharedRadix.RangeMaxEpoch(shareVaA, subPage) > baseRadixEp);
+                CHECK(sharedRadix.RangeMaxEpoch(shareVaA + subPage, kShareBytes - subPage) <= baseRadixEp);
+                CHECK(sharedRadix.RangeMaxEpoch(shareVaB + 3u * subPage, subPage) > baseRadixEp);
+                CHECK(sharedRadix.RangeMaxEpoch(shareVaB, 3u * subPage) <= baseRadixEp);
+
+                // Consumer 2 (flat-memory arena / texture journal): STILL observes every dirty page
+                // after DrainAllXmemToRadix already reset OS WriteWatch bits!
+                std::vector<Range> dirtyA;
+                std::vector<Range> dirtyB;
+                uint64_t obsA = 0ull;
+                uint64_t obsB = 0ull;
+                CHECK(sharedJournal.QueryDirtySubPages(bufA, kShareBytes, baseJournalEp, dirtyA, obsA));
+                CHECK(sharedJournal.QueryDirtySubPages(bufB, kShareBytes, baseJournalEp, dirtyB, obsB));
+                bool foundA0 = false;
+                for (const auto& r : dirtyA) {
+                    if (r.offsetBytes == 0u && r.sizeBytes >= subPage) foundA0 = true;
+                }
+                bool foundB3 = false;
+                for (const auto& r : dirtyB) {
+                    if (r.offsetBytes <= 3u * subPage && r.offsetBytes + r.sizeBytes >= 4u * subPage) foundB3 = true;
+                }
+                CHECK(foundA0 && foundB3);
+
+                // Subsequent bulk drain with no new writes resets cleanly to 0 dirty pages.
+                uint64_t cleanPages = 999ull;
+                const uint64_t cleanEp = sharedJournal.DrainAllXmemToRadix(nullptr, &cleanPages);
+                CHECK(cleanEp >= postRadixEp && cleanPages == 0ull);
+
+                // Phase 8A: Range-scoped DrainXmemRangesToRadix drains ONLY requested spans,
+                // coalesces overlapping spans, leaves unrelated regions untouched, and mirrors
+                // dirty pages into both UmaPageEpochRadix and journal stripe history.
+                const uint64_t rangeBaseRadixEp = sharedRadix.CurrentEpoch();
+                const uint64_t rangeBaseJournalEp = sharedJournal.CurrentEpoch();
+                bufA[subPage] = 0x55u;
+                bufB[2u * subPage] = 0x66u;
+
+                const pc_compat::ScarlettWriteWatchJournal::XmemPageRange rangeA[2] = {
+                    {static_cast<uintptr_t>(shareVaA), static_cast<uintptr_t>(shareVaA + 2u * subPage)},
+                    {static_cast<uintptr_t>(shareVaA + subPage), static_cast<uintptr_t>(shareVaA + kShareBytes)},
+                };
+                uint64_t rangesQueriedA = 0ull;
+                uint64_t dirtyStripesA = 0ull;
+                const uint64_t postRangeAEp = sharedJournal.DrainXmemRangesToRadix(
+                    rangeA, &rangesQueriedA, &dirtyStripesA);
+                CHECK(postRangeAEp > rangeBaseRadixEp);
+                CHECK(rangesQueriedA == 1ull && dirtyStripesA == 1ull);
+                CHECK(sharedRadix.RangeMaxEpoch(shareVaA + subPage, subPage) > rangeBaseRadixEp);
+                CHECK(sharedRadix.RangeMaxEpoch(shareVaA, subPage) <= rangeBaseRadixEp);
+                // bufB was outside rangeA and must not have been scanned/stamped yet.
+                CHECK(sharedRadix.RangeMaxEpoch(shareVaB + 2u * subPage, subPage) <= rangeBaseRadixEp);
+
+                std::vector<Range> dirtyRangeA;
+                uint64_t obsRangeA = 0ull;
+                CHECK(sharedJournal.QueryDirtySubPages(bufA, kShareBytes, rangeBaseJournalEp, dirtyRangeA, obsRangeA));
+                bool foundA1 = false;
+                for (const auto& r : dirtyRangeA) {
+                    if (r.offsetBytes <= subPage && r.offsetBytes + r.sizeBytes >= 2u * subPage) foundA1 = true;
+                }
+                CHECK(foundA1);
+
+                // Clean re-drain of rangeA performs zero dirty resets.
+                uint64_t rangesQueriedClean = 0ull;
+                uint64_t dirtyStripesClean = 99ull;
+                static_cast<void>(sharedJournal.DrainXmemRangesToRadix(
+                    rangeA, &rangesQueriedClean, &dirtyStripesClean));
+                CHECK(rangesQueriedClean == 1ull && dirtyStripesClean == 0ull);
+
+                // Now drain rangeB and confirm bufB page 2 is captured.
+                const pc_compat::ScarlettWriteWatchJournal::XmemPageRange rangeB[1] = {
+                    {static_cast<uintptr_t>(shareVaB), static_cast<uintptr_t>(shareVaB + kShareBytes)},
+                };
+                uint64_t rangesQueriedB = 0ull;
+                uint64_t dirtyStripesB = 0ull;
+                const uint64_t postRangeBEp = sharedJournal.DrainXmemRangesToRadix(
+                    rangeB, &rangesQueriedB, &dirtyStripesB);
+                CHECK(postRangeBEp > postRangeAEp);
+                CHECK(rangesQueriedB == 1ull && dirtyStripesB == 1ull);
+                CHECK(sharedRadix.RangeMaxEpoch(shareVaB + 2u * subPage, subPage) > rangeBaseRadixEp);
+
+                // Empty range list performs 0 queries.
+                uint64_t rangesQueriedEmpty = 99ull;
+                uint64_t dirtyStripesEmpty = 99ull;
+                bool emptyAllOk = false;
+                static_cast<void>(sharedJournal.DrainXmemRangesToRadix(
+                    {}, &rangesQueriedEmpty, &dirtyStripesEmpty, &emptyAllOk));
+                CHECK(rangesQueriedEmpty == 0ull && dirtyStripesEmpty == 0ull && emptyAllOk);
+
+                // Phase 8.5A: Same-VAD compact gap (<= 256 KiB) coalescing merges disjoint
+                // buffers inside one XMemVirtualAlloc allocation into a single GetWriteWatch
+                // query, while distinct VAD allocations never merge.
+                {
+                    constexpr SIZE_T kCoalesceVadBytes = 512u * 1024u;
+                    constexpr uintptr_t kStripeSize2M = 2u * 1024u * 1024u;
+                    auto* const vadBuf = static_cast<unsigned char*>(
+                        xmemVirtAlloc(nullptr, kCoalesceVadBytes, MEM_RESERVE | MEM_COMMIT | kXbox64kPages,
+                                      kXboxGraphics40Bit, PAGE_READWRITE));
+                    CHECK(vadBuf != nullptr);
+                    const uintptr_t vadAllocVa = reinterpret_cast<uintptr_t>(vadBuf);
+                    // Pick a 256 KiB half guaranteed not to straddle a 2 MiB journal stripe boundary.
+                    const SIZE_T halfOff =
+                        ((vadAllocVa / kStripeSize2M) == ((vadAllocVa + 256u * 1024u - 1u) / kStripeSize2M))
+                            ? 0u
+                            : (256u * 1024u);
+                    unsigned char* const halfBuf = vadBuf + halfOff;
+                    const uintptr_t halfVa = vadAllocVa + halfOff;
+                    halfBuf[0] = 0x01u;
+                    halfBuf[192u * 1024u] = 0x02u;
+
+                    MEMORY_BASIC_INFORMATION vadMbi{};
+                    CHECK(VirtualQuery(halfBuf, &vadMbi, sizeof(vadMbi)) == sizeof(vadMbi));
+                    const uintptr_t vadBase = reinterpret_cast<uintptr_t>(vadMbi.AllocationBase);
+                    CHECK(vadBase != 0u);
+
+                    // Prime-drain the 256 KiB window so it starts clean.
+                    const pc_compat::ScarlettWriteWatchJournal::XmemPageRange primeVad[1] = {
+                        {halfVa, halfVa + 256u * 1024u, vadBase},
+                    };
+                    bool primeOk = false;
+                    const uint64_t preVadEp = sharedJournal.DrainXmemRangesToRadix(
+                        primeVad, nullptr, nullptr, &primeOk);
+                    CHECK(primeOk && preVadEp != 0ull);
+
+                    // Dirty two disjoint 4 KiB slices separated by 188 KiB (<= 256 KiB).
+                    halfBuf[0] = 0x77u;
+                    halfBuf[192u * 1024u] = 0x88u;
+                    const pc_compat::ScarlettWriteWatchJournal::XmemPageRange sameVadSpans[2] = {
+                        {halfVa, halfVa + subPage, vadBase},
+                        {halfVa + 192u * 1024u, halfVa + 192u * 1024u + subPage, vadBase},
+                    };
+                    uint64_t sameVadQueried = 0ull;
+                    uint64_t sameVadDirty = 0ull;
+                    bool sameVadAllOk = false;
+                    const uint64_t postVadEp = sharedJournal.DrainXmemRangesToRadix(
+                        sameVadSpans, &sameVadQueried, &sameVadDirty, &sameVadAllOk);
+                    CHECK(sameVadAllOk && postVadEp > preVadEp);
+                    CHECK(sameVadQueried == 1ull && sameVadDirty == 1ull);
+                    CHECK(sharedRadix.RangeMaxEpoch(static_cast<uint64_t>(halfVa), subPage) > preVadEp);
+                    CHECK(sharedRadix.RangeMaxEpoch(
+                        static_cast<uint64_t>(halfVa + 192u * 1024u), subPage) > preVadEp);
+                    CHECK(sharedRadix.RangeMaxEpoch(
+                        static_cast<uint64_t>(halfVa + subPage), 192u * 1024u - subPage) <= preVadEp);
+
+                    // Distinct VAD allocations (bufA vs bufB) must NOT coalesce even when nearby.
+                    MEMORY_BASIC_INFORMATION mbiA{};
+                    MEMORY_BASIC_INFORMATION mbiB{};
+                    CHECK(VirtualQuery(bufA, &mbiA, sizeof(mbiA)) == sizeof(mbiA));
+                    CHECK(VirtualQuery(bufB, &mbiB, sizeof(mbiB)) == sizeof(mbiB));
+                    const uintptr_t vadBaseA = reinterpret_cast<uintptr_t>(mbiA.AllocationBase);
+                    const uintptr_t vadBaseB = reinterpret_cast<uintptr_t>(mbiB.AllocationBase);
+                    CHECK(vadBaseA != 0u && vadBaseB != 0u && vadBaseA != vadBaseB);
+                    const pc_compat::ScarlettWriteWatchJournal::XmemPageRange diffVadSpans[2] = {
+                        {static_cast<uintptr_t>(shareVaA), static_cast<uintptr_t>(shareVaA + subPage), vadBaseA},
+                        {static_cast<uintptr_t>(shareVaB), static_cast<uintptr_t>(shareVaB + subPage), vadBaseB},
+                    };
+                    uint64_t diffVadQueried = 0ull;
+                    bool diffVadAllOk = false;
+                    static_cast<void>(sharedJournal.DrainXmemRangesToRadix(
+                        diffVadSpans, &diffVadQueried, nullptr, &diffVadAllOk));
+                    CHECK(diffVadAllOk && diffVadQueried == 2ull);
+
+                    CHECK(VirtualFree(vadBuf, 0, MEM_RELEASE));
+                }
+
+                CHECK(VirtualFree(bufA, 0, MEM_RELEASE));
+                CHECK(VirtualFree(bufB, 0, MEM_RELEASE));
+                std::puts("PASS: Phase 7A/8A/8.5A DrainAllXmemToRadix, DrainXmemRangesToRadix & same-VAD coalescing");
+            }
         }
         if (loadedHere) {
             FreeLibrary(xmem);
         }
+    }
+
+    // Phase 7A: Lock-free 3-level UmaPageEpochRadix unit + 8-thread concurrent stress test.
+    {
+        auto radixPtr = std::make_unique<pc_compat::UmaPageEpochRadix>();
+        auto& radix = *radixPtr;
+        const uint64_t ep0 = radix.CurrentEpoch();
+        CHECK(ep0 >= 1ull);
+
+        // Verify 40-bit XMem VA, >40-bit host VA, and >47-bit overflow fail-closed.
+        constexpr uint64_t kLowVa = 0x100000000ull;       // 4 GiB (inside 128 GiB cap)
+        constexpr uint64_t kHighVa = 0x7FF612340000ull;   // >40-bit host VA
+        constexpr uint64_t kOverVa = 0x800000000000ull;   // >= 128 TiB (overflow domain)
+        CHECK(radix.RangeMaxEpoch(kLowVa, 65536ull) == 0ull);
+        CHECK(radix.RangeMaxEpoch(kHighVa, 65536ull) == 0ull);
+
+        const uint64_t ep1 = radix.AdvanceEpoch();
+        radix.StampPage(kLowVa + 4096ull, ep1);
+        radix.StampPage(kHighVa + 8192ull, ep1);
+        CHECK(radix.RangeMaxEpoch(kLowVa, 4096ull) == 0ull);
+        CHECK(radix.RangeMaxEpoch(kLowVa + 4096ull, 4096ull) == ep1);
+        CHECK(radix.RangeMaxEpoch(kLowVa, 65536ull) == ep1);
+        CHECK(radix.RangeMaxEpoch(kHighVa + 8192ull, 4096ull) == ep1);
+
+        std::vector<uint64_t> dirtyVisited;
+        radix.ForEachDirtyPageSince(kLowVa, 65536ull, ep0, [&](uint64_t pageVa, uint64_t) noexcept {
+            dirtyVisited.push_back(pageVa);
+        });
+        CHECK(dirtyVisited.size() == 1u && dirtyVisited[0] == kLowVa + 4096ull);
+
+        // Wait-free VEH StampRangeNoAlloc: pre-allocated leaf stamps directly without global bump;
+        // unallocated leaf fails closed via globalEpoch_.
+        constexpr uint64_t kPreAllocVa = 0x200000000ull;
+        constexpr uint64_t kUnallocVa = 0x300000000ull;
+        CHECK(radix.EnsureRangeAllocated(kPreAllocVa, 65536ull));
+        const uint64_t globalBefore = radix.GlobalEpoch();
+        const uint64_t ep2 = radix.AdvanceEpoch();
+        radix.StampRangeNoAlloc(kPreAllocVa, 65536ull, ep2);
+        CHECK(radix.GlobalEpoch() == globalBefore);
+        CHECK(radix.RangeMaxEpoch(kPreAllocVa, 65536ull) == ep2);
+        const uint64_t ep3 = radix.AdvanceEpoch();
+        radix.StampRangeNoAlloc(kUnallocVa, 4096ull, ep3);
+        CHECK(radix.GlobalEpoch() >= ep3);
+        CHECK(radix.RangeMaxEpoch(kUnallocVa, 4096ull) >= ep3);
+
+        // Phase 8A: StampRangeExistingLeavesOnly allocates zero memory for untracked
+        // DirectStorage/asset ranges and never bumps globalEpoch_, while stamping
+        // already-pre-allocated buffer leaves accurately.
+        {
+            auto existRadixPtr = std::make_unique<pc_compat::UmaPageEpochRadix>();
+            auto& existRadix = *existRadixPtr;
+            constexpr uint64_t kTrackedVa = 0x500000000ull;
+            constexpr uint64_t kUntrackedVa = 0x900000000ull; // different L0/L1 subtree
+            CHECK(existRadix.EnsureRangeAllocated(kTrackedVa, 65536ull));
+            const size_t bytesBefore = existRadix.EstimatedMemoryBytes();
+            const uint64_t gBefore = existRadix.GlobalEpoch();
+
+            const uint64_t epUntracked = existRadix.AdvanceEpoch();
+            existRadix.StampRangeExistingLeavesOnly(kUntrackedVa, 64ull * 1024ull * 1024ull, epUntracked);
+            CHECK(existRadix.EstimatedMemoryBytes() == bytesBefore);
+            CHECK(existRadix.GlobalEpoch() == gBefore);
+            CHECK(existRadix.RangeMaxEpoch(kTrackedVa, 65536ull) == 0ull);
+
+            const uint64_t epTracked = existRadix.AdvanceEpoch();
+            existRadix.StampRangeExistingLeavesOnly(kTrackedVa - 4096ull, 128ull * 1024ull, epTracked);
+            CHECK(existRadix.EstimatedMemoryBytes() == bytesBefore);
+            CHECK(existRadix.GlobalEpoch() == gBefore);
+            CHECK(existRadix.RangeMaxEpoch(kTrackedVa, 65536ull) == epTracked);
+            std::puts("PASS: Phase 8A UmaPageEpochRadix::StampRangeExistingLeavesOnly zero-alloc");
+        }
+
+        // >47-bit overflow stamps fail closed on overflow queries without crashing.
+        const uint64_t ep4 = radix.AdvanceEpoch();
+        radix.StampPage(kOverVa, ep4);
+        CHECK(radix.RangeMaxEpoch(kOverVa, 4096ull) >= ep4);
+
+        // 8-thread concurrent writer/reader stress test.
+        auto stressRadixPtr = std::make_unique<pc_compat::UmaPageEpochRadix>();
+        auto& stressRadix = *stressRadixPtr;
+        constexpr uint64_t kStressBase = 0x400000000ull;
+        constexpr uint64_t kPagesPerWriter = 128ull;
+        std::atomic<bool> stopRadix{false};
+        std::atomic<bool> radixError{false};
+        std::barrier radixStart(8);
+        std::thread rWriters[4];
+        std::thread rReaders[4];
+        for (size_t w = 0u; w < 4u; ++w) {
+            rWriters[w] = std::thread([&, w]() {
+                radixStart.arrive_and_wait();
+                const uint64_t myBase = kStressBase + (static_cast<uint64_t>(w) << 20u);
+                uint32_t iter = 0u;
+                while (!stopRadix.load(std::memory_order_relaxed)) {
+                    const uint64_t ep = stressRadix.AdvanceEpoch();
+                    const uint64_t pageOff = (static_cast<uint64_t>(iter) % kPagesPerWriter) << 12u;
+                    stressRadix.StampPage(myBase + pageOff, ep);
+                    if ((iter & 7u) == 0u) {
+                        stressRadix.StampRange(myBase, 65536ull, ep);
+                    }
+                    ++iter;
+                }
+            });
+        }
+        for (size_t r = 0u; r < 4u; ++r) {
+            rReaders[r] = std::thread([&, r]() {
+                radixStart.arrive_and_wait();
+                const uint64_t targetBase = kStressBase + (static_cast<uint64_t>(r) << 20u);
+                uint64_t prevMax = 0ull;
+                while (!stopRadix.load(std::memory_order_relaxed)) {
+                    const uint64_t curMax = stressRadix.RangeMaxEpoch(targetBase, kPagesPerWriter << 12u);
+                    if (curMax < prevMax) {
+                        radixError.store(true, std::memory_order_relaxed);
+                    }
+                    prevMax = curMax;
+                    uint64_t visitedCount = 0ull;
+                    stressRadix.ForEachDirtyPageSince(
+                        targetBase, 65536ull, 0ull,
+                        [&](uint64_t, uint64_t) noexcept { ++visitedCount; });
+                    if (visitedCount > 16ull) {
+                        radixError.store(true, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        Sleep(200);
+        stopRadix.store(true, std::memory_order_release);
+        for (auto& th : rWriters) th.join();
+        for (auto& th : rReaders) th.join();
+        CHECK(!radixError.load(std::memory_order_acquire));
+        CHECK(stressRadix.EstimatedMemoryBytes() > 0u);
+        std::puts("PASS: Phase 7A UmaPageEpochRadix 47-bit VA, wait-free VEH StampRangeNoAlloc, and 8-thread stress");
     }
     return 0;
 }

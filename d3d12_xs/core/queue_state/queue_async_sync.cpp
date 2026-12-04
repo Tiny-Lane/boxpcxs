@@ -1,7 +1,9 @@
 #include "queue_async_sync.h"
+#include "../../scarlett_command_submission.h"
 #include "../../scarlett_sync_diagnostics.h"
 #include "../../scarlett_command_allocator.h"
 #include "../../scarlett_fence.h"
+#include "../../scarlett_translated_shader_cache.h"
 #include "../../memory/scarlett_resource_pool_core.h"
 
 #include <algorithm>
@@ -844,6 +846,24 @@ HRESULT HeldQueueHub::WaitForRetained(
     auto idleDeadline = (std::min)(startTime + idleWindow, hardDeadline);
     const uint64_t initialProgress = progressEpoch_.load(std::memory_order_acquire);
     uint64_t lastProgress = initialProgress;
+    uint64_t lastPsoEpoch =
+        pc_compat::translated_shader_cache::ColdPsoCompileActivityEpoch() +
+        g_nativePsoCompileActivityEpoch.load(std::memory_order_acquire);
+    const auto snapshotWorkActivity = []() noexcept -> uint64_t {
+        const auto& phase = GetPhaseProfileCounters();
+        const auto& subProf = pc_compat::GetScarlettSubmissionWaitProfile();
+        const auto rbStats = pc_compat::SnapshotPlacedBufferReadbackStats();
+        return phase.closeCount.load() +
+               phase.execListsCount.load(std::memory_order_relaxed) +
+               phase.computeDispatchCount.load() +
+               subProf.workerRetiredBatches.load(std::memory_order_relaxed) +
+               subProf.asyncCallbacksExecuted.load(std::memory_order_relaxed) +
+               subProf.workerCompletionTicks.load(std::memory_order_relaxed) +
+               rbStats.published +
+               rbStats.droppedRemap +
+               rbStats.failed;
+    };
+    uint64_t lastWorkActivity = snapshotWorkActivity();
     const auto references = [list, allocator](const QueueSubmissionPacket& packet) noexcept {
         return list ? packet.References(list) : allocator ? packet.References(allocator) : true;
     };
@@ -868,8 +888,20 @@ HRESULT HeldQueueHub::WaitForRetained(
         if (!pending) return S_OK;
         const auto now = std::chrono::steady_clock::now();
         const uint64_t curProgress = progressEpoch_.load(std::memory_order_acquire);
-        if (curProgress != lastProgress) {
+        const uint64_t activeDrains = activeDrainingCount_.load(std::memory_order_acquire);
+        const uint32_t activePsoCompiles =
+            pc_compat::translated_shader_cache::ActiveColdPsoCompileCount() +
+            g_activeNativePsoCompiles.load(std::memory_order_acquire);
+        const uint64_t curPsoEpoch =
+            pc_compat::translated_shader_cache::ColdPsoCompileActivityEpoch() +
+            g_nativePsoCompileActivityEpoch.load(std::memory_order_acquire);
+        const uint64_t curWorkActivity = snapshotWorkActivity();
+        if (curProgress != lastProgress || activeDrains > 0ull ||
+            activePsoCompiles > 0u || curPsoEpoch != lastPsoEpoch ||
+            curWorkActivity != lastWorkActivity) {
             lastProgress = curProgress;
+            lastPsoEpoch = curPsoEpoch;
+            lastWorkActivity = curWorkActivity;
             idleDeadline = (std::min)(now + idleWindow, hardDeadline);
         }
         const auto waitDeadline = (std::min)(idleDeadline, hardDeadline);
@@ -908,7 +940,8 @@ HRESULT HeldQueueHub::WaitForRetained(
                 totalHeldOps_.load(std::memory_order_relaxed));
             return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
         }
-        cv_.wait_until(lock, waitDeadline);
+        const auto wakeSlice = (std::min)(waitDeadline, now + std::chrono::milliseconds(500));
+        cv_.wait_until(lock, wakeSlice);
     }
 }
 
@@ -1374,6 +1407,7 @@ OrderedAsyncOp& OrderedAsyncOp::operator=(OrderedAsyncOp&& other) noexcept
 
 OrderedAsyncOp::~OrderedAsyncOp() noexcept
 {
+    presentTask = nullptr;
     ReleaseReferences();
     if (queue) {
         ScarlettCommandQueue::Release(queue);
@@ -1386,6 +1420,8 @@ void OrderedAsyncOp::Swap(OrderedAsyncOp& other) noexcept
     QueueSubmissionPacket::Swap(other);
     swap(seq, other.seq);
     swap(queue, other.queue);
+    swap(isPresent, other.isPresent);
+    presentTask.swap(other.presentTask);
 }
 
 OrderedAsyncSubmitLane* OrderedAsyncSubmitLane::Instance() noexcept
@@ -1661,6 +1697,82 @@ bool OrderedAsyncSubmitLane::TryEnqueueFenceOpIfQueueActive(
     return false;
 }
 
+bool OrderedAsyncSubmitLane::TryEnqueuePresent(
+    ScarlettCommandQueue* self,
+    std::function<HRESULT()> presentTask) noexcept
+{
+    const auto presentAsyncEnabled = []() noexcept -> bool {
+        const auto readEnv = []() noexcept -> bool {
+            wchar_t value[2]{};
+            return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_ASYNC_PRESENT", value, 2u) == 1u &&
+                   value[0] == L'1';
+        };
+        if (ShouldBypassEnvVarCache()) {
+            return readEnv();
+        }
+        static const bool s_cached = readEnv();
+        return s_cached;
+    };
+    if (!self || !presentTask || !OrderedAsyncSubmitEnabled() || !presentAsyncEnabled() ||
+        IsOnWorkerThread() || IsProcessShuttingDownForQueueWorkers() || IsDeviceRemovedObserved()) {
+        return false;
+    }
+
+    OrderedAsyncOp op{};
+    op.isPresent = true;
+    op.presentTask = std::move(presentTask);
+    ScarlettCommandQueue::AddRef(self);
+    op.queue = self;
+
+    bool enqueued = false;
+    bool logWorkerStarted = false;
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (suspendedQueues_.find(self) != suspendedQueues_.end() ||
+            !EnsureWorkerStartedLocked(logWorkerStarted)) {
+            lock.unlock();
+            return false;
+        }
+        while (pendingPresents_ >= kMaxInFlightPresents &&
+               !IsDeviceRemovedObserved() &&
+               !IsProcessShuttingDownForQueueWorkers() &&
+               !workerFailed_) {
+            spaceCv_.wait_for(lock, std::chrono::milliseconds(100));
+        }
+        if (IsDeviceRemovedObserved() ||
+            IsProcessShuttingDownForQueueWorkers() ||
+            workerFailed_ ||
+            suspendedQueues_.find(self) != suspendedQueues_.end()) {
+            lock.unlock();
+            return false;
+        }
+        try {
+            const uint64_t assignedSeq = nextSeq_;
+            ops_.push_back(std::move(op));
+            ops_.back().seq = assignedSeq;
+            ++nextSeq_;
+            ++pendingPresents_;
+            const uint64_t curDepth =
+                pendingOrInFlight_.fetch_add(1ull, std::memory_order_release) + 1ull;
+            RecordMaxDepth(curDepth);
+            enqueued = true;
+        } catch (...) {
+            enqueued = false;
+        }
+    }
+    if (logWorkerStarted) {
+        pc_compat::Trace("[pc_compat] Scarlett ordered async submit worker started (maxDepth=%u)",
+                         OrderedAsyncSubmitMaxDepth());
+    }
+    if (!enqueued) {
+        return false;
+    }
+    GetHeldQueueWakeState().SignalWake();
+    workerCv_.notify_one();
+    enqueuedPresent_.fetch_add(1ull, std::memory_order_relaxed);
+    return true;
+}
+
 HRESULT OrderedAsyncSubmitLane::DrainAll(DrainReason reason, DWORD timeoutMs) noexcept
 {
     if (IsOnWorkerThread() || !HasPendingOrInFlight()) {
@@ -1852,6 +1964,29 @@ HRESULT OrderedAsyncSubmitLane::WaitForSeqLocked(
     if (completedSeq_ >= targetSeq) return S_OK;
     const uint64_t waitStart = phaseProfile ? QueryTicks() : 0ull;
     const UINT64 start = GetTickCount64();
+    UINT64 idleStart = start;
+    uint64_t lastCompletedSeq = completedSeq_;
+    uint64_t lastPsoEpoch =
+        pc_compat::translated_shader_cache::ColdPsoCompileActivityEpoch() +
+        g_nativePsoCompileActivityEpoch.load(std::memory_order_acquire);
+    const auto snapshotRetireWorkActivity = []() noexcept -> uint64_t {
+        const auto& phase = GetPhaseProfileCounters();
+        const auto& subProf = pc_compat::GetScarlettSubmissionWaitProfile();
+        const auto rbStats = pc_compat::SnapshotPlacedBufferReadbackStats();
+        return phase.closeCount.load() +
+               phase.execListsCount.load(std::memory_order_relaxed) +
+               phase.computeDispatchCount.load() +
+               subProf.workerRetiredBatches.load(std::memory_order_relaxed) +
+               subProf.asyncCallbacksExecuted.load(std::memory_order_relaxed) +
+               subProf.workerCompletionTicks.load(std::memory_order_relaxed) +
+               rbStats.published +
+               rbStats.droppedRemap +
+               rbStats.failed;
+    };
+    uint64_t lastWorkActivity = snapshotRetireWorkActivity();
+    const UINT64 hardCapMs = (timeoutMs == INFINITE)
+        ? 0ull
+        : (std::max)(static_cast<UINT64>(timeoutMs), HeldQueueHub::kRetainedHardTimeoutMs);
     HRESULT result = S_OK;
     while (completedSeq_ < targetSeq) {
         if (workerFailed_ || IsProcessShuttingDownForQueueWorkers()) {
@@ -1860,10 +1995,28 @@ HRESULT OrderedAsyncSubmitLane::WaitForSeqLocked(
         }
         DWORD slice = 250u;
         if (timeoutMs != INFINITE) {
-            const UINT64 elapsed = GetTickCount64() - start;
-            if (elapsed >= timeoutMs) {
+            const UINT64 now = GetTickCount64();
+            const uint32_t activePsoCompiles =
+                pc_compat::translated_shader_cache::ActiveColdPsoCompileCount() +
+                g_activeNativePsoCompiles.load(std::memory_order_acquire);
+            const uint64_t curPsoEpoch =
+                pc_compat::translated_shader_cache::ColdPsoCompileActivityEpoch() +
+                g_nativePsoCompileActivityEpoch.load(std::memory_order_acquire);
+            const uint64_t curWorkActivity = snapshotRetireWorkActivity();
+            if (completedSeq_ != lastCompletedSeq ||
+                activePsoCompiles > 0u ||
+                curPsoEpoch != lastPsoEpoch ||
+                curWorkActivity != lastWorkActivity) {
+                lastCompletedSeq = completedSeq_;
+                lastPsoEpoch = curPsoEpoch;
+                lastWorkActivity = curWorkActivity;
+                idleStart = now;
+            }
+            const UINT64 totalElapsed = now - start;
+            const UINT64 idleElapsed = now - idleStart;
+            if (idleElapsed >= timeoutMs || totalElapsed >= hardCapMs) {
                 RecordSyncTimeout(
-                    "AsyncLaneWaitSeq", elapsed, sync_diag::Ptr(inFlightQueue_),
+                    "AsyncLaneWaitSeq", totalElapsed, sync_diag::Ptr(inFlightQueue_),
                     sync_diag::Ptr(inFlightPacket_),
                     targetSeq, completedSeq_, inFlightSeq_,
                     static_cast<UINT64>(ops_.size()),
@@ -1871,7 +2024,10 @@ HRESULT OrderedAsyncSubmitLane::WaitForSeqLocked(
                 result = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
                 break;
             }
-            slice = (std::min)(slice, static_cast<DWORD>(timeoutMs - elapsed));
+            const UINT64 remIdle = static_cast<UINT64>(timeoutMs) - idleElapsed;
+            const UINT64 remHard = hardCapMs - totalElapsed;
+            const UINT64 rem = (std::min)(remIdle, remHard);
+            slice = (std::min)(slice, static_cast<DWORD>(rem));
         }
         doneCv_.wait_for(lock, std::chrono::milliseconds(slice));
     }
@@ -1902,7 +2058,9 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
             return;
         }
         OrderedAsyncOp op{};
+        std::vector<OrderedAsyncOp> coalescedShells;
         std::deque<OrderedAsyncOp> dropped;
+        uint64_t coalescedCount = 1ull;
         bool hasOp = false;
         bool shouldPollHeld = false;
         bool shouldDiscardHeld = false;
@@ -1938,6 +2096,7 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                     const uint64_t lastDroppedSeq = ops_.back().seq;
                     const uint64_t dropCount = static_cast<uint64_t>(ops_.size());
                     dropped.swap(ops_);
+                    pendingPresents_ = 0u;
                     completedSeq_ = lastDroppedSeq;
                     pendingOrInFlight_.fetch_sub(dropCount, std::memory_order_acq_rel);
                     spaceCv_.notify_all();
@@ -1946,10 +2105,90 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                 } else {
                     op = std::move(ops_.front());
                     ops_.pop_front();
+
+                    // Coalesce consecutive same-queue Exec packets with compatible
+                    // flags/frameToken, distinct lists, and zero GPU value waits so
+                    // back-to-back submissions share a single native dispatch batch.
+                    constexpr size_t kMaxCoalescedLists = 64u;
+                    const auto hasAnyValueWait = [](const std::vector<void*>& rawLists) noexcept -> bool {
+                        for (void* raw : rawLists) {
+                            const auto* list = static_cast<const ScarlettCommandList*>(raw);
+                            if (list && !RecordedCmdListValueWaits(list).empty()) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+                    if (!op.isPresent && op.kind == OrderedAsyncOp::Kind::Exec &&
+                        !op.lists.empty() && op.lists.size() < kMaxCoalescedLists &&
+                        !hasAnyValueWait(op.lists)) {
+                        while (!ops_.empty()) {
+                            const auto& next = ops_.front();
+                            if (next.isPresent ||
+                                next.kind != OrderedAsyncOp::Kind::Exec ||
+                                next.queue != op.queue ||
+                                next.flags != op.flags ||
+                                next.lists.empty() ||
+                                op.lists.size() + next.lists.size() > kMaxCoalescedLists) {
+                                break;
+                            }
+                            if (op.frameToken != 0ull && next.frameToken != 0ull &&
+                                next.frameToken != op.frameToken) {
+                                break;
+                            }
+                            if (hasAnyValueWait(next.lists)) {
+                                break;
+                            }
+                            bool duplicateList = false;
+                            for (void* cand : next.lists) {
+                                if (std::find(op.lists.begin(), op.lists.end(), cand) != op.lists.end()) {
+                                    duplicateList = true;
+                                    break;
+                                }
+                            }
+                            if (duplicateList) {
+                                break;
+                            }
+                            try {
+                                op.lists.reserve(op.lists.size() + next.lists.size());
+                                op.allocators.reserve(op.allocators.size() + next.allocators.size());
+                                op.recordingOwners.reserve(
+                                    op.recordingOwners.size() + next.recordingOwners.size());
+                                coalescedShells.reserve(coalescedShells.size() + 1u);
+                            } catch (...) {
+                                break;
+                            }
+                            OrderedAsyncOp merged = std::move(ops_.front());
+                            ops_.pop_front();
+                            op.lists.insert(op.lists.end(), merged.lists.begin(), merged.lists.end());
+                            merged.lists.clear();
+                            op.allocators.insert(
+                                op.allocators.end(), merged.allocators.begin(), merged.allocators.end());
+                            merged.allocators.clear();
+                            for (auto& owner : merged.recordingOwners) {
+                                op.recordingOwners.push_back(std::move(owner));
+                            }
+                            merged.recordingOwners.clear();
+                            if (op.frameToken == 0ull) {
+                                op.frameToken = merged.frameToken;
+                            }
+                            op.seq = merged.seq;
+                            coalescedShells.push_back(std::move(merged));
+                            ++coalescedCount;
+                        }
+                        if (coalescedCount > 1ull) {
+                            coalescedExecOps_.fetch_add(coalescedCount - 1ull, std::memory_order_relaxed);
+                        }
+                    }
+
                     inFlightSeq_ = op.seq;
                     inFlightQueue_ = op.queue;
                     inFlightPacket_ = &op;
-                    spaceCv_.notify_one();
+                    if (coalescedCount > 1ull) {
+                        spaceCv_.notify_all();
+                    } else {
+                        spaceCv_.notify_one();
+                    }
                     hasOp = true;
                 }
             }
@@ -2098,30 +2337,40 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
         const bool phaseProfile = Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
         const uint64_t busyStart = phaseProfile ? QueryTicks() : 0ull;
         const uint64_t finishedSeq = op.seq;
+        const bool wasPresent = op.isPresent;
         if (op.queue) {
-            switch (op.kind) {
-            case OrderedAsyncOp::Kind::Exec:
-                if (!op.lists.empty()) {
-                    ExecuteCommandListsSynchronousDispatch(
-                        op.queue,
-                        static_cast<UINT>(op.lists.size()),
-                        op.lists.data(),
-                        op.frameToken,
-                        op.flags);
+            if (op.isPresent) {
+                if (op.presentTask) {
+                    const HRESULT presentHr = op.presentTask();
+                    if (FAILED(presentHr)) {
+                        RecordQueueDependencyFailure(op.queue, presentHr);
+                    }
                 }
-                break;
-            case OrderedAsyncOp::Kind::Signal:
-                if (op.fence) {
-                    RecordQueueDependencyFailure(op.queue, SignalSynchronousDispatch(
-                        op.queue, op.fence.Get(), op.fenceValue));
+            } else {
+                switch (op.kind) {
+                case OrderedAsyncOp::Kind::Exec:
+                    if (!op.lists.empty()) {
+                        ExecuteCommandListsSynchronousDispatch(
+                            op.queue,
+                            static_cast<UINT>(op.lists.size()),
+                            op.lists.data(),
+                            op.frameToken,
+                            op.flags);
+                    }
+                    break;
+                case OrderedAsyncOp::Kind::Signal:
+                    if (op.fence) {
+                        RecordQueueDependencyFailure(op.queue, SignalSynchronousDispatch(
+                            op.queue, op.fence.Get(), op.fenceValue));
+                    }
+                    break;
+                case OrderedAsyncOp::Kind::Wait:
+                    if (op.fence) {
+                        RecordQueueDependencyFailure(op.queue, WaitSynchronousDispatch(
+                            op.queue, op.fence.Get(), op.fenceValue));
+                    }
+                    break;
                 }
-                break;
-            case OrderedAsyncOp::Kind::Wait:
-                if (op.fence) {
-                    RecordQueueDependencyFailure(op.queue, WaitSynchronousDispatch(
-                        op.queue, op.fence.Get(), op.fenceValue));
-                }
-                break;
             }
         }
         if (phaseProfile) {
@@ -2138,12 +2387,17 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
             inFlightPacket_ = nullptr;
         }
         op = OrderedAsyncOp{};
+        coalescedShells.clear();
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (wasPresent && pendingPresents_ > 0u) {
+                --pendingPresents_;
+                spaceCv_.notify_all();
+            }
             completedSeq_ = finishedSeq;
             inFlightSeq_ = 0ull;
             inFlightQueue_ = nullptr;
-            pendingOrInFlight_.fetch_sub(1ull, std::memory_order_acq_rel);
+            pendingOrInFlight_.fetch_sub(coalescedCount, std::memory_order_acq_rel);
             doneCv_.notify_all();
         }
     }

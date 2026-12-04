@@ -9,6 +9,7 @@
 #include "uma/uma_buffer_refresh.h"
 #include "../memory/scarlett_mapped_identity.h"
 #include "../memory/scarlett_translated_page_directory.h"
+#include "../hwrt/scarlett_hwrt.h"
 #include "../uma_upload/uma_upload_memory.h"
 #include "../scarlett_sync_diagnostics.h"
 
@@ -21,6 +22,66 @@ using namespace binding_detail;
 using namespace cmdlist_binding_detail;
 
 namespace {
+
+bool ResolveComputeTableTlasTitleVa(
+    const ScarlettCommandList* self,
+    UINT64 titleHandle,
+    uint32_t tableDword,
+    uint64_t& outTitleVa) noexcept
+{
+    outTitleVa = 0ull;
+    if (!self || titleHandle < 0x10000ull || (tableDword & 7u) != 0u) {
+        return false;
+    }
+    if (ResolveTableViewTitleVaFromHandle(self, titleHandle, tableDword, outTitleVa) &&
+        outTitleVa != 0ull) {
+        return true;
+    }
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    const Bridge* const descriptors = self->descriptors.get();
+    if (!descriptors) {
+        return false;
+    }
+    const UINT64 descIdx = static_cast<UINT64>(tableDword / 8u);
+    Bridge::CpuMirrorToken tok{};
+    if (!CopyTitleTableBytes(
+            &tok,
+            reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(titleHandle)) +
+                static_cast<SIZE_T>(descIdx) * sizeof(Bridge::CpuMirrorToken),
+            sizeof(tok)) ||
+        tok.magic != Bridge::kCpuMirrorTokenMagic) {
+        return false;
+    }
+    Bridge::CpuMirrorToken effectiveTok = tok;
+    if (Bridge::IsPendingRawToken(tok)) {
+        Bridge::PendingRawMaterializeResult matRes{};
+        if (descriptors->ResolvePendingRawTokenForExternal(tok, effectiveTok, &matRes) && matRes.ok) {
+            if (!matRes.isUav && !matRes.useDefaultDesc &&
+                matRes.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE &&
+                matRes.srvDesc.RaytracingAccelerationStructure.Location != 0ull) {
+                outTitleVa = matRes.srvDesc.RaytracingAccelerationStructure.Location;
+                return true;
+            }
+            if (matRes.isNull) {
+                return false;
+            }
+        }
+    }
+    const uint8_t kind = static_cast<uint8_t>(effectiveTok.kindAndGen & 0xFu);
+    if (kind == Bridge::kCpuMirrorKindUav || kind == Bridge::kCpuMirrorKindLazyUav ||
+        kind == Bridge::kCpuMirrorKindCbv) {
+        return false;
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    ComPtr<ID3D12Resource> resource;
+    descriptors->InspectCpuMirrorSrv(effectiveTok, srvDesc, resource);
+    if (srvDesc.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE &&
+        srvDesc.RaytracingAccelerationStructure.Location != 0ull) {
+        outTitleVa = srvDesc.RaytracingAccelerationStructure.Location;
+        return true;
+    }
+    return false;
+}
 
 bool TryRecordTranslatedComputeOptimized(
     ScarlettCommandList* self,
@@ -286,7 +347,17 @@ bool TryRecordTranslatedComputeOptimized(
         if (!tableRefreshCtx.resourceRegistry || !descriptors) {
             return;
         }
-        if (mayAccessTexSrv) {
+        const bool runTexSync = mayAccessTexSrv &&
+            (!scan || !scan->valid || scan->scannedCount < resolvedCount ||
+             scan->hasNonTokenNonZero || scan->hasSrvOrLazySrvToken || scan->hasDeferredUmaTexToken);
+        const UINT refreshCount = mayAccessBufSrv
+            ? ComputeTableUmaBufferRefreshCount(scan, resolvedCount)
+            : 0u;
+        if (!runTexSync && refreshCount == 0u) {
+            return;
+        }
+        ScopedPhaseTimer subTblUma(GetPhaseProfileCounters().computeSubTblUmaTicks);
+        if (runTexSync) {
             // Sync CPU-updated UMA textures bound in this compute table (O(1) cached per
             // command list and skipped immediately when scan proves no SRV tokens exist).
             bool recordedTexUpload = false;
@@ -297,16 +368,11 @@ bool TryRecordTranslatedComputeOptimized(
                 state.InvalidateBindFilter();
             }
         }
-        if (!mayAccessBufSrv) {
-            return;
-        }
-        const UINT refreshCount = ComputeTableUmaBufferRefreshCount(scan, resolvedCount);
         if (refreshCount == 0u) {
             return;
         }
         PreScannedTableUmaHint umaHint{};
         const bool hasHint = BuildOptTableUmaHint(scan, refreshCount, preScanned, umaHint);
-        ScopedPhaseTimer subTblUma(GetPhaseProfileCounters().computeSubTblUmaTicks);
         (void)RefreshTranslatedTableUmaBuffers(
             tableRefreshCtx, descriptors, titleHandle, refreshCount, preScanned,
             hasHint ? &umaHint : nullptr);
@@ -1149,6 +1215,43 @@ bool TryRecordTranslatedComputeOptimized(
     bool hasUmaPoolRoots = false;
     for (size_t i = 0u; i < plan.rootDescriptors.size(); ++i) {
         const auto& rd = plan.rootDescriptors[i];
+        if (pc_compat::translated_shader_cache::IsHwRtTlasRootSlot(rd.titleSlot) &&
+            rd.paramType == D3D12_ROOT_PARAMETER_TYPE_SRV) {
+            const auto* tb = plan.cs.FindTlasBinding(rd.titleSlot);
+            if (!tb) {
+                self->dynamicTableLeases.resize(leasesBefore);
+                translatedCounters.skipRootDesc.fetch_add(1ull, std::memory_order_relaxed);
+                return rejectDispatch("translated-missing-tlas-binding", &counters.skippedMissingRootOrMismatch,
+                                      rd.titleSlot, rd.paramType, 0ull);
+            }
+            uint64_t consoleTlasVa = 0ull;
+            const auto tlasTable = self->computeRecording.GetStagedTable(tb->tableSlot);
+            if (tlasTable.bound) {
+                (void)ResolveComputeTableTlasTitleVa(self, tlasTable.titleHandle, tb->tableDword, consoleTlasVa);
+            }
+            ID3D12Device* dev = resolveCtx.desktopDevice;
+            ComPtr<ID3D12Device> fallbackDev;
+            if (!dev && SUCCEEDED(desktop->GetDevice(IID_PPV_ARGS(fallbackDev.GetAddressOf())))) {
+                dev = fallbackDev.Get();
+            }
+            D3D12_GPU_VIRTUAL_ADDRESS hostTlasVa = 0ull;
+            ComPtr<ID3D12Resource> hostTlasRes;
+            if (!dev || !pc_compat::hwrt::ResolveTlasForShaderBind(
+                    dev, consoleTlasVa, hostTlasVa, hostTlasRes) ||
+                hostTlasVa == 0ull || !hostTlasRes) {
+                self->dynamicTableLeases.resize(leasesBefore);
+                translatedCounters.skipRootVa.fetch_add(1ull, std::memory_order_relaxed);
+                return rejectDispatch("translated-tlas-unavailable", &counters.skippedUnbackedRootVa,
+                                      rd.titleSlot, rd.paramType, consoleTlasVa);
+            }
+            pc_compat::scarlett_compute::ResolvedRootGpuVa tlasResolved{};
+            tlasResolved.resource = std::move(hostTlasRes);
+            tlasResolved.gpuVirtualAddress = hostTlasVa;
+            tlasResolved.remainingBytes = 0ull;
+            tlasResolved.isUmaPoolBacked = false;
+            resolvedVas[i] = std::move(tlasResolved);
+            continue;
+        }
         if (rd.titleSlot >= pc_compat::scarlett_compute::ComputeCommandRecording::kMaxTitleRootParams) {
             self->dynamicTableLeases.resize(leasesBefore);
             translatedCounters.skipRootDesc.fetch_add(1ull, std::memory_order_relaxed);
@@ -1408,6 +1511,16 @@ bool TryRecordTranslatedComputeOptimized(
     if (state.bindFilterEpoch != nativeBindEpoch) {
         state.InvalidateBindFilter();
     }
+    size_t smallReadbackIndex = SIZE_MAX;
+    if (smallSlotMemoryWriteVa != 0ull || (access.mayWriteBufferUav && !uavBarrierResources.empty())) {
+        ScopedPhaseTimer subUavRb(GetPhaseProfileCounters().computeSubUavReadbackTicks);
+        if (smallSlotMemoryWriteVa != 0ull) {
+            smallReadbackIndex = BeginSmallSlotMemoryReadback(self, smallSlotMemoryWriteVa);
+        }
+        if (access.mayWriteBufferUav && !uavBarrierResources.empty()) {
+            PrepareSelectiveComputeUavReadbacks(self, uavBarrierResources);
+        }
+    }
     ScopedPhaseTimer subNativeRec(GetPhaseProfileCounters().computeSubNativeRecTicks);
     ID3D12RootSignature* const targetRoot = activePso->translatedRoot.Get();
     ID3D12PipelineState* const targetPso = activePso->pipeline.Get();
@@ -1444,11 +1557,6 @@ bool TryRecordTranslatedComputeOptimized(
         } else {
             bindRootVaIfChanged(rd.desktopParamIndex, rd.paramType, resolvedVas[i].gpuVirtualAddress);
         }
-    }
-    const size_t smallReadbackIndex = smallSlotMemoryWriteVa
-        ? BeginSmallSlotMemoryReadback(self, smallSlotMemoryWriteVa) : SIZE_MAX;
-    if (access.mayWriteBufferUav && !uavBarrierResources.empty()) {
-        PrepareSelectiveComputeUavReadbacks(self, uavBarrierResources);
     }
     pc_compat::gpu_pass_profiler::NoteScope(
         self->gpuPassProfileLease.Get(), desktop,
@@ -1566,9 +1674,14 @@ bool TryRecordTranslatedComputeOptimized(
             state.InvalidateBindFilter();
         }
     }
-    FinishSmallSlotMemoryReadback(self, smallReadbackIndex);
-    if (access.mayWriteBufferUav && !uavBarrierResources.empty()) {
-        PropagateSelectiveComputeUavCrossAliases(self, uavBarrierResources);
+    if (smallReadbackIndex != SIZE_MAX || (access.mayWriteBufferUav && !uavBarrierResources.empty())) {
+        ScopedPhaseTimer subUavRbPost(GetPhaseProfileCounters().computeSubUavReadbackTicks);
+        if (smallReadbackIndex != SIZE_MAX) {
+            FinishSmallSlotMemoryReadback(self, smallReadbackIndex);
+        }
+        if (access.mayWriteBufferUav && !uavBarrierResources.empty()) {
+            PropagateSelectiveComputeUavCrossAliases(self, uavBarrierResources);
+        }
     }
     TraceIndirectProducer(*self, plan.sourceSha256.data(), uavBarrierResources.data(),
         access.mayWriteBufferUav ? uavBarrierResCount : 0u, nullptr, 0u,

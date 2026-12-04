@@ -284,6 +284,7 @@ struct PhaseProfileCounters {
     StripedAtomicU64<16u> computeSubBindlessUmaTicks{};
     StripedAtomicU64<16u> computeSubUavShadowTicks{};
     StripedAtomicU64<16u> computeSubNativeRecTicks{};
+    StripedAtomicU64<16u> computeSubUavReadbackTicks{};
     StripedAtomicU64<16u> computeSubFallbackTicks{};
     StripedAtomicU64<16u> computeSubSlotMemoryTicks{};
     StripedAtomicU64<16u> cbvStageCount{};
@@ -308,6 +309,7 @@ struct PhaseProfileCounters {
     CacheLineAtomicU64 execSubmitResidualTicks{};
     CacheLineAtomicU64 execCrossQueueWaitTicks{};
     CacheLineAtomicU64 execSlotMemoryUploadTicks{};
+    CacheLineAtomicU64 execUmaPrologueTicks{};
     CacheLineAtomicU64 execPostTrackingTicks{};
     CacheLineAtomicU64 execPostValueTicks{};
     CacheLineAtomicU64 execPostDescriptorTicks{};

@@ -703,6 +703,36 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
             bindings.rootCount = i + 1;
             continue;
         }
+        if (cache::IsHwRtTlasRootSlot(rd.titleSlot) && rd.paramType == D3D12_ROOT_PARAMETER_TYPE_SRV) {
+            const cache::HwRtTlasBinding* tb = nullptr;
+            for (size_t s = 0u; s < stageCount; ++s) {
+                const auto& st = externalMesh ? ctx.meshStages[s] : *plannedStages[s];
+                if (const auto* candidate = st.FindTlasBinding(rd.titleSlot)) {
+                    if (tb && (tb->tableSlot != candidate->tableSlot ||
+                               tb->tableDword != candidate->tableDword)) {
+                        return Skip(counters.skipInvalidDraw, "translated-tlas-stage-conflict", outReason);
+                    }
+                    tb = candidate;
+                }
+            }
+            if (!tb) {
+                return Skip(counters.skipInvalidDraw, "translated-missing-tlas-binding", outReason);
+            }
+            if (!ctx.resolveTlas) {
+                return Skip(counters.skipUnbackedRootVa, "translated-tlas-resolver-missing", outReason);
+            }
+            D3D12_GPU_VIRTUAL_ADDRESS hostTlasVa = 0ull;
+            if (!ctx.resolveTlas(ctx.tlasContext, tb->tableSlot, tb->tableDword, hostTlasVa) ||
+                hostTlasVa == 0ull) {
+                return Skip(counters.skipUnbackedRootVa, "translated-tlas-unavailable", outReason);
+            }
+            bindings.rootResources[i] = nullptr;
+            bindings.rootVas[i] = hostTlasVa;
+            bindings.rootBytes[i] = 0ull;
+            bindings.rootTables[i] = {};
+            bindings.rootCount = i + 1;
+            continue;
+        }
         if (rd.titleSlot >= cache::kMinSyntheticRootSlot ||
             rd.titleSlot >= ctx.rootDescriptors.size() || !ctx.resolveRootVa) {
             return Skip(counters.skipUnbackedRootVa, "translated-unbound-root-desc", outReason);
@@ -1909,9 +1939,9 @@ DXGI_FORMAT SanitizeVariantRtvFormat(
         if (supportsRt(fmt)) {
             return fmt;
         }
-        return (!device || supportsRt(DXGI_FORMAT_R11G11B10_FLOAT))
-            ? DXGI_FORMAT_R11G11B10_FLOAT
-            : DXGI_FORMAT_R16G16B16A16_FLOAT;
+        return (!device || supportsRt(DXGI_FORMAT_R16G16B16A16_FLOAT))
+            ? DXGI_FORMAT_R16G16B16A16_FLOAT
+            : DXGI_FORMAT_R11G11B10_FLOAT;
     case DXGI_FORMAT_B4G4R4A4_UNORM:
     case DXGI_FORMAT_B5G5R5A1_UNORM:
         return (!device || supportsRt(fmt)) ? fmt : DXGI_FORMAT_R8G8B8A8_UNORM;

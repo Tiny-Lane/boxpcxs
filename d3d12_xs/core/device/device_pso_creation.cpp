@@ -1,4 +1,5 @@
 #include "device_internal.h"
+#include "../queue_state/queue_async_sync.h"
 #include "../../../common/pc_compat_config.h"
 #include "../../../common/pc_compat_hash.h"
 #include "../../material/scarlett_stream_parser.h"
@@ -585,6 +586,7 @@ HRESULT TryCreateTranslatedComputeFallback(
     HRESULT hr = device_detail::CreateWithOomRetry(
         self, oomTag, callerAddr,
         [&]() {
+            queue_sync_detail::ScopedNativePsoCompileActivity psoActivity;
             nativePso.Reset();
             outTr = {};
             return pc_compat::CreateTranslatedComputePipelineState(
@@ -629,11 +631,11 @@ DXGI_FORMAT ResolveRgb9E5PsoFormat(
         return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
     }
     // Match the resource and RTV translation for RGB9E5 render targets:
-    // prefer unsigned R11G11B10_FLOAT so negative outputs clamp to 0 like Xbox RGB9E5.
-    if (!device || SupportsPsoRenderTargetFormat(device, DXGI_FORMAT_R11G11B10_FLOAT)) {
-        return DXGI_FORMAT_R11G11B10_FLOAT;
+    // prefer R16G16B16A16_FLOAT for full 10-bit mantissa and 2^-24 low-light HDR precision.
+    if (!device || SupportsPsoRenderTargetFormat(device, DXGI_FORMAT_R16G16B16A16_FLOAT)) {
+        return DXGI_FORMAT_R16G16B16A16_FLOAT;
     }
-    return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    return DXGI_FORMAT_R11G11B10_FLOAT;
 }
 
 void TranslateScarlettGraphicsPsoFormats(
@@ -1657,6 +1659,7 @@ HRESULT CreateGenericTranslatedGraphicsStream(
             HRESULT hr = device_detail::CreateWithOomRetry(
                 self, "CreateGraphicsStreamX(translated_stream)", callerAddr,
                 [&]() {
+                    queue_sync_detail::ScopedNativePsoCompileActivity psoActivity;
                     nativePso.Reset();
                     if (!wrapGraphics && out) {
                         *out = nullptr;
@@ -1817,6 +1820,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineState(
     HRESULT hr = device_detail::CreateWithOomRetry(
         self, "CreateComputePipelineState", _ReturnAddress(),
         [&]() {
+            queue_sync_detail::ScopedNativePsoCompileActivity psoActivity;
             nativePso.Reset();
             return self->desktop->CreateComputePipelineState(
                 effectiveDesc, IID_PPV_ARGS(nativePso.GetAddressOf()));
@@ -2126,6 +2130,7 @@ HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineStateWithOomRecovery(
     return CreateWithOomRetry(
         self, "CreateGraphicsPipelineState", _ReturnAddress(),
         [&]() {
+            queue_sync_detail::ScopedNativePsoCompileActivity psoActivity;
             if (ppPipelineState) {
                 *ppPipelineState = nullptr;
             }

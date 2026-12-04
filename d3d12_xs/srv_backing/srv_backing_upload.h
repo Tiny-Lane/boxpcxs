@@ -654,97 +654,67 @@ public:
 
     ~UmaUploadRecyclePool() noexcept
     {
-        std::vector<DestroyItem> toDestroy;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            DrainAllLocked(toDestroy);
-        }
-        DestroyEntriesOutsideLock(toDestroy);
+        std::vector<PooledEntry> toDestroy;
+        { std::lock_guard<std::mutex> lock(mutex_); DrainAllLocked(toDestroy); }
+        DestroyOutsideLock(toDestroy);
     }
 
-    bool Acquire(const void* ownerResolver,
-                 ID3D12Device* device,
-                 UINT64 ownerEpoch,
-                 UINT64 bucketBytes,
-                 Microsoft::WRL::ComPtr<ID3D12Resource>& outRes,
+    bool Acquire(const void* ownerResolver, ID3D12Device* device, UINT64 ownerEpoch,
+                 UINT64 bucketBytes, Microsoft::WRL::ComPtr<ID3D12Resource>& outRes,
                  std::byte*& outMapped) noexcept
     {
         outRes.Reset();
         outMapped = nullptr;
-        if (pc_compat::pool_core::IsProcessShuttingDown() ||
-            !ownerResolver || !device || bucketBytes < kMinRecycleBytes || bucketBytes > kMaxRecycleBytes) {
+        if (pool_core::IsProcessShuttingDown() || !ownerResolver || !device ||
+            bucketBytes < kMinRecycleBytes || bucketBytes > kMaxRecycleBytes) {
             return false;
         }
-        std::vector<DestroyItem> toDestroy;
-        bool hit = false;
-        std::weak_ptr<ScarlettVramBudget> budgetWeak;
-        bool accounted = false;
-        UINT64 acquiredBytes = 0ull;
+        std::vector<PooledEntry> toDestroy;
+        PooledEntry hit{};
         {
             std::lock_guard<std::mutex> lock(mutex_);
             EnsureOwnerLocked(ownerResolver, device, ownerEpoch, toDestroy);
-            const auto bit = buckets_.find(bucketBytes);
-            if (bit != buckets_.end() && !bit->second.empty()) {
-                const auto lruIt = bit->second.back();
-                bit->second.pop_back();
-                if (bit->second.empty()) {
-                    buckets_.erase(bit);
+            for (size_t i = pool_.size(); i > 0u; --i) {
+                if (pool_[i - 1u].capacityBytes == bucketBytes) {
+                    hit = std::move(pool_[i - 1u]);
+                    pool_.erase(pool_.begin() + static_cast<ptrdiff_t>(i - 1u));
+                    pooledBytes_ = (pooledBytes_ >= hit.capacityBytes) ? (pooledBytes_ - hit.capacityBytes) : 0ull;
+                    break;
                 }
-                outRes = std::move(lruIt->resource);
-                outMapped = lruIt->mapped;
-                acquiredBytes = lruIt->capacityBytes;
-                budgetWeak = std::move(lruIt->budgetWeak);
-                accounted = lruIt->accounted;
-                lru_.erase(lruIt);
-                pooledBytes_ = (pooledBytes_ >= acquiredBytes) ? (pooledBytes_ - acquiredBytes) : 0ull;
-                if (pooledCount_ > 0u) {
-                    --pooledCount_;
-                }
-                hit = (outRes != nullptr && outMapped != nullptr);
             }
         }
-        if (accounted) {
-            pc_compat::pool_core::RecordBudgetFree(
-                pc_compat::pool_core::PoolBudgetKind::Staging, acquiredBytes, budgetWeak, accounted);
+        if (hit.accounted) {
+            pool_core::RecordBudgetFree(pool_core::PoolBudgetKind::Staging, hit.capacityBytes, hit.budgetWeak, hit.accounted);
         }
-        DestroyEntriesOutsideLock(toDestroy);
-        return hit;
+        DestroyOutsideLock(toDestroy);
+        if (!hit.resource || !hit.mapped) return false;
+        outRes = std::move(hit.resource);
+        outMapped = hit.mapped;
+        return true;
     }
 
-    void RegisterMapped(const void* ownerResolver,
-                        ID3D12Device* device,
-                        UINT64 ownerEpoch,
-                        ID3D12Resource* res,
-                        std::byte* mapped,
-                        UINT64 capacityBytes) noexcept
+    void RegisterMapped(const void* ownerResolver, ID3D12Device* device, UINT64 ownerEpoch,
+                        ID3D12Resource* res, std::byte* mapped, UINT64 capacityBytes) noexcept
     {
-        if (pc_compat::pool_core::IsProcessShuttingDown() ||
-            !ownerResolver || !device || !res || !mapped ||
+        if (pool_core::IsProcessShuttingDown() || !ownerResolver || !device || !res || !mapped ||
             capacityBytes < kMinRecycleBytes || capacityBytes > kMaxRecycleBytes) {
             return;
         }
-        std::vector<DestroyItem> toDestroy;
+        std::vector<PooledEntry> toDestroy;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             EnsureOwnerLocked(ownerResolver, device, ownerEpoch, toDestroy);
-            try {
-                mappedRegistry_[res] = MappedMeta{mapped, capacityBytes};
-            } catch (...) {
-            }
+            try { mappedRegistry_[res] = MappedMeta{mapped, capacityBytes}; } catch (...) {}
         }
-        DestroyEntriesOutsideLock(toDestroy);
+        DestroyOutsideLock(toDestroy);
     }
 
-    bool TryRecycleOrForget(const void* ownerResolver,
-                            ID3D12Device* device,
-                            UINT64 ownerEpoch,
+    bool TryRecycleOrForget(const void* ownerResolver, ID3D12Device* device, UINT64 ownerEpoch,
                             Microsoft::WRL::ComPtr<ID3D12Resource>& inOutRes) noexcept
     {
-        if (!inOutRes || pc_compat::pool_core::IsProcessShuttingDown()) {
-            return false;
-        }
+        if (!inOutRes || pool_core::IsProcessShuttingDown()) return false;
         ID3D12Resource* const raw = inOutRes.Get();
-        std::vector<DestroyItem> toDestroy;
+        std::vector<PooledEntry> toDestroy;
         bool recycled = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -753,102 +723,65 @@ public:
                 return false;
             }
             const auto mit = mappedRegistry_.find(raw);
-            if (mit == mappedRegistry_.end()) {
-                return false;
-            }
+            if (mit == mappedRegistry_.end()) return false;
             const MappedMeta meta = mit->second;
             if (!meta.mapped || meta.capacityBytes < kMinRecycleBytes ||
                 meta.capacityBytes > kMaxRecycleBytes || meta.capacityBytes > kMaxPooledBytes ||
-                !pc_compat::pool_core::IsComExclusivelyOwned(raw)) {
+                !pool_core::IsComExclusivelyOwned(raw)) {
                 mappedRegistry_.erase(mit);
                 return false;
             }
+            while (!pool_.empty() && (pooledBytes_ + meta.capacityBytes > kMaxPooledBytes || pool_.size() >= kMaxPooledCount)) {
+                EvictOldestLocked(toDestroy);
+            }
+            PooledEntry entry{std::move(inOutRes), meta.mapped, meta.capacityBytes, {}, false};
+            pool_core::RecordBudgetAlloc(pool_core::PoolBudgetKind::Staging, entry.capacityBytes, entry.budgetWeak, entry.accounted);
             try {
-                while (!lru_.empty() &&
-                       (pooledBytes_ + meta.capacityBytes > kMaxPooledBytes ||
-                        pooledCount_ >= kMaxPooledCount)) {
-                    EvictOldestLocked(toDestroy);
-                }
-                PooledEntry entry{};
-                entry.resource = std::move(inOutRes);
-                entry.mapped = meta.mapped;
-                entry.capacityBytes = meta.capacityBytes;
-                pc_compat::pool_core::RecordBudgetAlloc(
-                    pc_compat::pool_core::PoolBudgetKind::Staging,
-                    entry.capacityBytes, entry.budgetWeak, entry.accounted);
-                lru_.push_front(std::move(entry));
-                try {
-                    buckets_[meta.capacityBytes].push_back(lru_.begin());
-                    pooledBytes_ += meta.capacityBytes;
-                    ++pooledCount_;
-                    recycled = true;
-                } catch (...) {
-                    auto& front = lru_.front();
-                    pc_compat::pool_core::RecordBudgetFree(
-                        pc_compat::pool_core::PoolBudgetKind::Staging,
-                        front.capacityBytes, front.budgetWeak, front.accounted);
-                    inOutRes = std::move(front.resource);
-                    lru_.pop_front();
-                    mappedRegistry_.erase(raw);
-                }
+                pool_.push_back(std::move(entry));
+                pooledBytes_ += meta.capacityBytes;
+                recycled = true;
             } catch (...) {
+                pool_core::RecordBudgetFree(pool_core::PoolBudgetKind::Staging, entry.capacityBytes, entry.budgetWeak, entry.accounted);
+                inOutRes = std::move(entry.resource);
                 mappedRegistry_.erase(raw);
             }
         }
-        DestroyEntriesOutsideLock(toDestroy);
+        DestroyOutsideLock(toDestroy);
         return recycled;
     }
 
     void ForgetDropped(const std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& dropped) noexcept
     {
-        if (dropped.empty()) {
-            return;
-        }
+        if (dropped.empty()) return;
         std::lock_guard<std::mutex> lock(mutex_);
-        for (const auto& r : dropped) {
-            if (r) {
-                mappedRegistry_.erase(r.Get());
-            }
-        }
+        for (const auto& r : dropped) if (r) mappedRegistry_.erase(r.Get());
     }
 
     void TrimTo(const void* ownerResolver, UINT64 targetBytes) noexcept
     {
-        std::vector<DestroyItem> toDestroy;
+        std::vector<PooledEntry> toDestroy;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (ownerResolver_ != ownerResolver) {
-                return;
-            }
-            while (!lru_.empty() && pooledBytes_ > targetBytes) {
-                EvictOldestLocked(toDestroy);
-            }
+            if (ownerResolver_ != ownerResolver) return;
+            while (!pool_.empty() && pooledBytes_ > targetBytes) EvictOldestLocked(toDestroy);
         }
-        DestroyEntriesOutsideLock(toDestroy);
+        DestroyOutsideLock(toDestroy);
     }
 
     void ReleaseForDevice(ID3D12Device* device) noexcept
     {
-        if (!device) {
-            return;
-        }
-        std::vector<DestroyItem> toDestroy;
+        if (!device) return;
+        std::vector<PooledEntry> toDestroy;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (ownerDevice_ != device) {
-                return;
-            }
+            if (ownerDevice_ != device) return;
             DrainAllLocked(toDestroy);
         }
-        DestroyEntriesOutsideLock(toDestroy);
+        DestroyOutsideLock(toDestroy);
     }
 
 private:
-    struct MappedMeta {
-        std::byte* mapped = nullptr;
-        UINT64 capacityBytes = 0ull;
-    };
-
+    struct MappedMeta { std::byte* mapped = nullptr; UINT64 capacityBytes = 0ull; };
     struct PooledEntry {
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
         std::byte* mapped = nullptr;
@@ -857,109 +790,67 @@ private:
         bool accounted = false;
     };
 
-    using DestroyItem = PooledEntry;
-
-    static void DestroySingleEntry(DestroyItem& item, bool shuttingDown) noexcept
+    static void DestroyEntry(PooledEntry& item, bool shuttingDown) noexcept
     {
         if (!shuttingDown) {
-            if (item.resource && item.mapped) {
-                pc_compat::pool_core::SafeUnmapIfSoleOwner(item.resource.Get(), item.mapped);
-            }
-            pc_compat::pool_core::RecordBudgetFree(
-                pc_compat::pool_core::PoolBudgetKind::Staging,
-                item.capacityBytes, item.budgetWeak, item.accounted);
+            if (item.resource && item.mapped) pool_core::SafeUnmapIfSoleOwner(item.resource.Get(), item.mapped);
+            pool_core::RecordBudgetFree(pool_core::PoolBudgetKind::Staging, item.capacityBytes, item.budgetWeak, item.accounted);
         }
-        pc_compat::pool_core::SafeReleaseComOnTeardown(item.resource);
+        pool_core::SafeReleaseComOnTeardown(item.resource);
         item.mapped = nullptr;
     }
 
-    static void DestroyEntriesOutsideLock(std::vector<DestroyItem>& toDestroy) noexcept
+    static void DestroyOutsideLock(std::vector<PooledEntry>& items) noexcept
     {
-        const bool shuttingDown = pc_compat::pool_core::IsProcessShuttingDown();
-        for (auto& item : toDestroy) {
-            DestroySingleEntry(item, shuttingDown);
-        }
-        toDestroy.clear();
+        const bool sd = pool_core::IsProcessShuttingDown();
+        for (auto& e : items) DestroyEntry(e, sd);
+        items.clear();
     }
 
-    void QueueOrDestroyLocked(PooledEntry&& entry, std::vector<DestroyItem>& toDestroy) noexcept
+    void QueueDestroyLocked(PooledEntry&& entry, std::vector<PooledEntry>& toDestroy) noexcept
     {
-        if (!entry.resource) {
-            return;
-        }
-        try {
-            toDestroy.push_back(std::move(entry));
-        } catch (...) {
-            DestroySingleEntry(entry, pc_compat::pool_core::IsProcessShuttingDown());
-        }
+        if (!entry.resource) return;
+        try { toDestroy.push_back(std::move(entry)); } catch (...) { DestroyEntry(entry, pool_core::IsProcessShuttingDown()); }
     }
 
-    void DrainAllLocked(std::vector<DestroyItem>& toDestroy) noexcept
+    void DrainAllLocked(std::vector<PooledEntry>& toDestroy) noexcept
     {
-        for (auto& e : lru_) {
-            QueueOrDestroyLocked(std::move(e), toDestroy);
-        }
-        lru_.clear();
-        buckets_.clear();
+        for (auto& e : pool_) QueueDestroyLocked(std::move(e), toDestroy);
+        pool_.clear();
         mappedRegistry_.clear();
         pooledBytes_ = 0ull;
-        pooledCount_ = 0u;
         ownerResolver_ = nullptr;
         ownerDevice_ = nullptr;
         ownerEpoch_ = 0ull;
     }
 
-    void EnsureOwnerLocked(const void* ownerResolver,
-                           ID3D12Device* device,
-                           UINT64 ownerEpoch,
-                           std::vector<DestroyItem>& toDestroy) noexcept
+    void EnsureOwnerLocked(const void* ownerResolver, ID3D12Device* device, UINT64 ownerEpoch,
+                           std::vector<PooledEntry>& toDestroy) noexcept
     {
-        if (ownerResolver_ == ownerResolver && ownerDevice_ == device && ownerEpoch_ == ownerEpoch) {
-            return;
-        }
+        if (ownerResolver_ == ownerResolver && ownerDevice_ == device && ownerEpoch_ == ownerEpoch) return;
         DrainAllLocked(toDestroy);
         ownerResolver_ = ownerResolver;
         ownerDevice_ = device;
         ownerEpoch_ = ownerEpoch;
     }
 
-    void EvictOldestLocked(std::vector<DestroyItem>& toDestroy) noexcept
+    void EvictOldestLocked(std::vector<PooledEntry>& toDestroy) noexcept
     {
-        if (lru_.empty()) {
-            return;
-        }
-        auto victimIt = std::prev(lru_.end());
-        const UINT64 bytes = victimIt->capacityBytes;
-        ID3D12Resource* const raw = victimIt->resource.Get();
-        if (const auto bit = buckets_.find(bytes); bit != buckets_.end()) {
-            auto& vec = bit->second;
-            if (const auto vit = std::find(vec.begin(), vec.end(), victimIt); vit != vec.end()) {
-                vec.erase(vit);
-            }
-            if (vec.empty()) {
-                buckets_.erase(bit);
-            }
-        }
-        if (raw) {
-            mappedRegistry_.erase(raw);
-        }
-        QueueOrDestroyLocked(std::move(*victimIt), toDestroy);
-        lru_.erase(victimIt);
-        pooledBytes_ = (pooledBytes_ >= bytes) ? (pooledBytes_ - bytes) : 0ull;
-        if (pooledCount_ > 0u) {
-            --pooledCount_;
-        }
+        if (pool_.empty()) return;
+        PooledEntry victim = std::move(pool_.front());
+        pool_.erase(pool_.begin());
+        if (victim.resource) mappedRegistry_.erase(victim.resource.Get());
+        pooledBytes_ = (pooledBytes_ >= victim.capacityBytes) ? (pooledBytes_ - victim.capacityBytes) : 0ull;
+        QueueDestroyLocked(std::move(victim), toDestroy);
     }
 
     std::mutex mutex_;
     const void* ownerResolver_ = nullptr;
     ID3D12Device* ownerDevice_ = nullptr;
     UINT64 ownerEpoch_ = 0ull;
-    std::list<PooledEntry> lru_;
-    std::unordered_map<UINT64, std::vector<std::list<PooledEntry>::iterator>> buckets_;
+    std::vector<PooledEntry> pool_;
     std::unordered_map<ID3D12Resource*, MappedMeta> mappedRegistry_;
     UINT64 pooledBytes_ = 0ull;
-    size_t pooledCount_ = 0u;
 };
 
 inline void CopyUmaBytesWithPageFallback(

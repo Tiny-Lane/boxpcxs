@@ -13,12 +13,9 @@ size_t UmaTextureLookupKeyHash::operator()(const UmaTextureLookupKey& k) const n
 {
     UINT64 h = k.address ^ (static_cast<UINT64>(reinterpret_cast<uintptr_t>(k.owner)) * 0x9E3779B185EBCA87ull);
     const UINT64 d0 = (static_cast<UINT64>(k.width) << 32u) | static_cast<UINT64>(k.height);
-    const UINT64 d1 = (static_cast<UINT64>(k.dimension) << 32u) |
-                      (static_cast<UINT64>(k.depthOrArray) << 16u) |
-                      static_cast<UINT64>(k.mipLevels);
+    const UINT64 d1 = (static_cast<UINT64>(k.dimension) << 32u) | (static_cast<UINT64>(k.depthOrArray) << 16u) | k.mipLevels;
     const UINT64 d2 = (static_cast<UINT64>(k.createFormat) << 32u) |
-                      static_cast<UINT64>(k.scarlettFormat) ^
-                      (static_cast<UINT64>(k.layout) * 0xC2B2AE3D27D4EB4Full);
+                      static_cast<UINT64>(k.scarlettFormat) ^ (static_cast<UINT64>(k.layout) * 0xC2B2AE3D27D4EB4Full);
     h = std::rotl(h ^ d0, 27) * 0xBF58476D1CE4E5B9ull;
     h = std::rotl(h ^ d1, 31) * 0x94D049BB133111EBull;
     h = pc_compat::hash::SplitMix64(h ^ d2);
@@ -31,41 +28,29 @@ UmaTextureShardedReadCache& UmaTextureShardedReadCache::Instance() noexcept
     return *s_instance;
 }
 
-bool UmaTextureShardedReadCache::Lookup(
-    const UmaTextureLookupKey& key,
-    Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept
+bool UmaTextureShardedReadCache::Lookup(const UmaTextureLookupKey& key, Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept
 {
     ID3D12Resource* res = nullptr;
-    if (!table_.Lookup(key, res) || !res) {
-        return false;
-    }
+    if (!table_.Lookup(key, res) || !res) return false;
     out = res;
     return true;
 }
 
 void UmaTextureShardedReadCache::Insert(const UmaTextureLookupKey& key, ID3D12Resource* resource) noexcept
 {
-    if (resource) {
-        table_.Insert(key, resource);
-    }
+    if (resource) table_.Insert(key, resource);
 }
 
-void UmaTextureShardedReadCache::EraseIfMatch(
-    const UmaTextureLookupKey& key,
-    ID3D12Resource* expectedResource) noexcept
+void UmaTextureShardedReadCache::EraseIfMatch(const UmaTextureLookupKey& key, ID3D12Resource* expectedResource) noexcept
 {
     if (expectedResource) {
-        table_.EraseIf(key, [expectedResource](ID3D12Resource* cur) noexcept {
-            return cur == expectedResource;
-        });
+        table_.EraseIf(key, [expectedResource](ID3D12Resource* cur) noexcept { return cur == expectedResource; });
     }
 }
 
 size_t UmaTextureShardedReadCache::EraseByAddress(const void* owner, UINT64 addr) noexcept
 {
-    if (addr == 0ull) {
-        return 0u;
-    }
+    if (addr == 0ull) return 0u;
     return table_.EraseWhere([owner, addr](const UmaTextureLookupKey& k) noexcept {
         return k.address == addr && (owner == nullptr || k.owner == owner);
     });
@@ -80,53 +65,35 @@ UmaTextureMetaByNativeCache& UmaTextureMetaByNativeCache::Instance() noexcept
 size_t UmaTextureMetaByNativeCache::KeyHash::operator()(const Key& k) const noexcept
 {
     const UINT64 h = pc_compat::hash::SplitMix64(
-        static_cast<UINT64>(reinterpret_cast<uintptr_t>(k.native)) ^
-        (k.ownerEpoch * 0x9E3779B185EBCA87ull));
+        static_cast<UINT64>(reinterpret_cast<uintptr_t>(k.native)) ^ (k.ownerEpoch * 0x9E3779B185EBCA87ull));
     return static_cast<size_t>(h ? h : 1ull);
 }
 
-bool UmaTextureMetaByNativeCache::Lookup(
-    UINT64 ownerEpoch,
-    const ID3D12Resource* native,
-    ScarlettSrvBackingResolver::UmaTextureMeta& out) noexcept
+bool UmaTextureMetaByNativeCache::Lookup(UINT64 ownerEpoch, const ID3D12Resource* native,
+                                         ScarlettSrvBackingResolver::UmaTextureMeta& out) noexcept
 {
-    if (ownerEpoch == 0ull || !native) {
-        return false;
-    }
-    return table_.Lookup(Key{ownerEpoch, native}, out);
+    return (ownerEpoch != 0ull && native) && table_.Lookup(Key{ownerEpoch, native}, out);
 }
 
-void UmaTextureMetaByNativeCache::Insert(
-    UINT64 ownerEpoch,
-    const ID3D12Resource* native,
-    const ScarlettSrvBackingResolver::UmaTextureMeta& meta) noexcept
+void UmaTextureMetaByNativeCache::Insert(UINT64 ownerEpoch, const ID3D12Resource* native,
+                                         const ScarlettSrvBackingResolver::UmaTextureMeta& meta) noexcept
 {
-    if (ownerEpoch != 0ull && native) {
-        table_.Insert(Key{ownerEpoch, native}, meta);
-    }
+    if (ownerEpoch != 0ull && native) table_.Insert(Key{ownerEpoch, native}, meta);
 }
 
 void UmaTextureMetaByNativeCache::EraseIfMatch(UINT64 ownerEpoch, const ID3D12Resource* native) noexcept
 {
     if (ownerEpoch != 0ull && native) {
-        table_.EraseIf(Key{ownerEpoch, native},
-                       [](const ScarlettSrvBackingResolver::UmaTextureMeta&) noexcept { return true; });
+        table_.EraseIf(Key{ownerEpoch, native}, [](const ScarlettSrvBackingResolver::UmaTextureMeta&) noexcept { return true; });
     }
 }
 
-bool ShouldUseFullUmaTextureDigest(
-    UINT64 totalBytes, DXGI_FORMAT scarlettFmt, bool isPinned, bool alreadyUploaded) noexcept
+bool ShouldUseFullUmaTextureDigest(UINT64 totalBytes, DXGI_FORMAT scarlettFmt, bool isPinned, bool alreadyUploaded) noexcept
 {
     static_cast<void>(alreadyUploaded);
-    if (totalBytes <= 256ull * 1024ull) {
-        return true;
-    }
-    if (totalBytes <= 4ull * 1024ull * 1024ull &&
-        (scarlettFmt == DXGI_FORMAT_R8_UNORM ||
-         (isPinned && scarlettFmt == DXGI_FORMAT_A8_UNORM))) {
-        return true;
-    }
-    return false;
+    if (totalBytes <= 256ull * 1024ull) return true;
+    return totalBytes <= 4ull * 1024ull * 1024ull &&
+           (scarlettFmt == DXGI_FORMAT_R8_UNORM || (isPinned && scarlettFmt == DXGI_FORMAT_A8_UNORM));
 }
 
 UmaTextureCoherencyCache& UmaTextureCoherencyCache::Instance() noexcept
@@ -151,19 +118,12 @@ void UmaTextureCoherencyCache::Upsert(ID3D12Resource* res, const UmaTextureCoher
     if (!res) return;
     auto& shard = shards_[ShardIndex(res)];
     ExclusiveSrwLockGuard guard(shard.lock);
-    try {
-        shard.entries[res] = entry;
-    } catch (...) {
-        shard.entries.erase(res);
-    }
+    try { shard.entries[res] = entry; } catch (...) { shard.entries.erase(res); }
 }
 
 void UmaTextureCoherencyCache::UpdateIfPresent(
-    ID3D12Resource* res,
-    bool hasDigest, uint64_t digestLo, uint64_t digestHi,
-    UINT minUploadedMip, bool uploaded,
-    UINT64 lastCheckedFrame,
-    uint64_t xcrdapiWriteEpoch) noexcept
+    ID3D12Resource* res, bool hasDigest, uint64_t digestLo, uint64_t digestHi,
+    UINT minUploadedMip, bool uploaded, UINT64 lastCheckedFrame, uint64_t xcrdapiWriteEpoch) noexcept
 {
     if (!res) return;
     auto& shard = shards_[ShardIndex(res)];
@@ -171,17 +131,13 @@ void UmaTextureCoherencyCache::UpdateIfPresent(
     const auto it = shard.entries.find(res);
     if (it == shard.entries.end()) return;
     auto& e = it->second;
-    e.hasDigest = hasDigest;
-    e.digestLo = digestLo;
-    e.digestHi = digestHi;
-    e.minUploadedMip = minUploadedMip;
-    e.uploaded = uploaded;
+    e.hasDigest = hasDigest; e.digestLo = digestLo; e.digestHi = digestHi;
+    e.minUploadedMip = minUploadedMip; e.uploaded = uploaded;
     if (lastCheckedFrame != 0ull) e.lastCheckedFrame = lastCheckedFrame;
     if (xcrdapiWriteEpoch != UINT64_MAX) e.xcrdapiWriteEpoch = xcrdapiWriteEpoch;
 }
 
-void UmaTextureCoherencyCache::NoteCheckedFrame(
-    ID3D12Resource* res, UINT64 frame, uint64_t xcrdapiWriteEpoch) noexcept
+void UmaTextureCoherencyCache::NoteCheckedFrame(ID3D12Resource* res, UINT64 frame, uint64_t xcrdapiWriteEpoch) noexcept
 {
     if (!res || (frame == 0ull && xcrdapiWriteEpoch == UINT64_MAX)) return;
     auto& shard = shards_[ShardIndex(res)];
@@ -197,8 +153,7 @@ void UmaTextureCoherencyCache::LowerWantedBaseMip(ID3D12Resource* res, UINT want
     if (!res) return;
     auto& shard = shards_[ShardIndex(res)];
     ExclusiveSrwLockGuard guard(shard.lock);
-    if (const auto it = shard.entries.find(res);
-        it != shard.entries.end() && wantedBaseMip < it->second.wantedBaseMip) {
+    if (const auto it = shard.entries.find(res); it != shard.entries.end() && wantedBaseMip < it->second.wantedBaseMip) {
         it->second.wantedBaseMip = wantedBaseMip;
     }
 }
@@ -217,10 +172,7 @@ size_t UmaTextureCoherencyCache::ShardIndex(ID3D12Resource* res) noexcept
     return static_cast<size_t>((p >> 6u) ^ (p >> 14u)) & (kShardCount - 1u);
 }
 
-UINT64 QueryXMemMappingGenerationSrv() noexcept
-{
-    return pc_compat::mapped_identity::MappingGeneration();
-}
+UINT64 QueryXMemMappingGenerationSrv() noexcept { return pc_compat::mapped_identity::MappingGeneration(); }
 
 UmaStreamingRecheckRegistry& UmaStreamingRecheckRegistry::Instance() noexcept
 {
@@ -234,20 +186,12 @@ void UmaStreamingRecheckRegistry::RegisterOrUpdate(const StreamingRecheckEntry& 
     ExclusiveSrwLockGuard guard(lock_);
     if (const auto it = indexByRes_.find(entry.resource); it != indexByRes_.end()) {
         StreamingRecheckEntry& dst = entries_[it->second];
-        dst.owner = entry.owner;
-        dst.titleAddr = entry.titleAddr;
-        dst.aliasAddr = entry.aliasAddr;
-        dst.totalBytes = entry.totalBytes;
-        dst.lookupKey = entry.lookupKey;
+        dst.owner = entry.owner; dst.titleAddr = entry.titleAddr; dst.aliasAddr = entry.aliasAddr;
+        dst.totalBytes = entry.totalBytes; dst.lookupKey = entry.lookupKey;
         dst.minResidentMip = (std::min)(dst.minResidentMip, entry.minResidentMip);
-        dst.allocatedBaseMip = entry.allocatedBaseMip;
-        dst.isBcCreateFmt = entry.isBcCreateFmt;
+        dst.allocatedBaseMip = entry.allocatedBaseMip; dst.isBcCreateFmt = entry.isBcCreateFmt;
         dst.heldBytes = (std::max)(dst.heldBytes, entry.heldBytes);
-        if (!entry.postUploadWatch) {
-            dst.postUploadWatch = false;
-            dst.recheckLooks = 0u;
-            dst.nextRecheckFrame = 0ull;
-        }
+        if (!entry.postUploadWatch) { dst.postUploadWatch = false; dst.recheckLooks = 0u; dst.nextRecheckFrame = 0ull; }
         return;
     }
     if (entries_.size() >= kMaxTrackedEntries) {
@@ -279,10 +223,8 @@ void UmaStreamingRecheckRegistry::UpdateProbedState(
     if (!resource) return;
     ExclusiveSrwLockGuard guard(lock_);
     if (const auto it = indexByRes_.find(resource); it != indexByRes_.end()) {
-        StreamingRecheckEntry& e = entries_[it->second];
-        e.lastProbedXcrdapiEpoch = xcrdapiEpoch;
-        e.lastProbedXmemGen = xmemGen;
-        e.lastProbedTickMs = tickMs;
+        auto& e = entries_[it->second];
+        e.lastProbedXcrdapiEpoch = xcrdapiEpoch; e.lastProbedXmemGen = xmemGen; e.lastProbedTickMs = tickMs;
     }
 }
 
@@ -293,45 +235,33 @@ void UmaStreamingRecheckRegistry::AdvancePostUploadWatch(
     if (!resource) return;
     ExclusiveSrwLockGuard guard(lock_);
     if (const auto it = indexByRes_.find(resource); it != indexByRes_.end()) {
-        StreamingRecheckEntry& e = entries_[it->second];
-        e.postUploadWatch = true;
-        e.recheckLooks = nextLooks;
-        e.nextRecheckFrame = nextFrame;
-        e.lastProbedXcrdapiEpoch = xcrdapiEpoch;
-        e.lastProbedXmemGen = xmemGen;
-        e.lastProbedTickMs = tickMs;
+        auto& e = entries_[it->second];
+        e.postUploadWatch = true; e.recheckLooks = nextLooks; e.nextRecheckFrame = nextFrame;
+        e.lastProbedXcrdapiEpoch = xcrdapiEpoch; e.lastProbedXmemGen = xmemGen; e.lastProbedTickMs = tickMs;
     }
 }
 
-void UmaStreamingRecheckRegistry::EnqueuePendingRebindVa(
-    void* owner, UINT64 titleVa, UINT64 aliasVa) noexcept
+void UmaStreamingRecheckRegistry::EnqueuePendingRebindVa(void* owner, UINT64 titleVa, UINT64 aliasVa) noexcept
 {
     if (!owner || titleVa == 0ull) return;
     ExclusiveSrwLockGuard guard(lock_);
     constexpr size_t kMaxPendingRebinds = 4096u;
     try {
-        if (pendingRebindVas_.size() < kMaxPendingRebinds) {
-            pendingRebindVas_.push_back(PendingRebindVa{owner, titleVa});
-        }
-        if (aliasVa != 0ull && aliasVa != titleVa && pendingRebindVas_.size() < kMaxPendingRebinds) {
+        if (pendingRebindVas_.size() < kMaxPendingRebinds) pendingRebindVas_.push_back(PendingRebindVa{owner, titleVa});
+        if (aliasVa && aliasVa != titleVa && pendingRebindVas_.size() < kMaxPendingRebinds) {
             pendingRebindVas_.push_back(PendingRebindVa{owner, aliasVa});
         }
-    } catch (...) {
-    }
+    } catch (...) {}
 }
 
-void UmaStreamingRecheckRegistry::DrainPendingRebindVas(
-    void* owner, std::vector<UINT64>& outRebindVas) noexcept
+void UmaStreamingRecheckRegistry::DrainPendingRebindVas(void* owner, std::vector<UINT64>& outRebindVas) noexcept
 {
     if (!owner) return;
     ExclusiveSrwLockGuard guard(lock_);
     size_t writeIdx = 0u;
     for (size_t i = 0u; i < pendingRebindVas_.size(); ++i) {
         if (pendingRebindVas_[i].owner == owner) {
-            try {
-                outRebindVas.push_back(pendingRebindVas_[i].va);
-            } catch (...) {
-            }
+            try { outRebindVas.push_back(pendingRebindVas_[i].va); } catch (...) {}
         } else {
             if (writeIdx != i) pendingRebindVas_[writeIdx] = pendingRebindVas_[i];
             ++writeIdx;
@@ -378,20 +308,14 @@ void UmaStreamingRecheckRegistry::EraseByOwner(void* owner) noexcept
     std::erase_if(pendingRebindVas_, [owner](const PendingRebindVa& p) noexcept { return p.owner == owner; });
 }
 
-void UmaStreamingRecheckRegistry::CollectBatch(
-    void* owner, size_t maxCount, std::vector<StreamingRecheckEntry>& out) noexcept
+void UmaStreamingRecheckRegistry::CollectBatch(void* owner, size_t maxCount, std::vector<StreamingRecheckEntry>& out) noexcept
 {
     out.clear();
     if (!owner || maxCount == 0u) return;
     ExclusiveSrwLockGuard guard(lock_);
     if (entries_.empty()) return;
-    const size_t total = entries_.size();
-    const size_t limit = (std::min)(maxCount, total);
-    try {
-        out.reserve(limit);
-    } catch (...) {
-        return;
-    }
+    const size_t total = entries_.size(), limit = (std::min)(maxCount, total);
+    try { out.reserve(limit); } catch (...) { return; }
     size_t idx = cursor_ % total;
     for (size_t scanned = 0u; scanned < total && out.size() < limit; ++scanned) {
         if (entries_[idx].owner == owner) out.push_back(entries_[idx]);
@@ -400,11 +324,8 @@ void UmaStreamingRecheckRegistry::CollectBatch(
     cursor_ = idx;
 }
 
-UmaTextureSidecarHook::UmaTextureSidecarHook(
-    const UmaTextureLookupKey& key, UINT64 ownerEpoch, ID3D12Resource* res) noexcept
-    : key_(key), ownerEpoch_(ownerEpoch), resourcePtr_(res)
-{
-}
+UmaTextureSidecarHook::UmaTextureSidecarHook(const UmaTextureLookupKey& key, UINT64 ownerEpoch, ID3D12Resource* res) noexcept
+    : key_(key), ownerEpoch_(ownerEpoch), resourcePtr_(res) {}
 
 UmaTextureSidecarHook::~UmaTextureSidecarHook() noexcept
 {
@@ -421,23 +342,17 @@ UmaTextureInFlightTable& UmaTextureInFlightTable::Instance() noexcept
 }
 
 bool UmaTextureInFlightTable::AcquireOrWait(
-    const UmaTextureLookupKey& key,
-    HRESULT& outWaitHr,
-    Microsoft::WRL::ComPtr<ID3D12Resource>& outWaitRes,
-    std::shared_ptr<Entry>& outEntry) noexcept
+    const UmaTextureLookupKey& key, HRESULT& outWaitHr,
+    Microsoft::WRL::ComPtr<ID3D12Resource>& outWaitRes, std::shared_ptr<Entry>& outEntry) noexcept
 {
-    outWaitHr = E_FAIL;
-    outWaitRes.Reset();
-    outEntry.reset();
+    outWaitHr = E_FAIL; outWaitRes.Reset(); outEntry.reset();
     const size_t shardIdx = UmaTextureLookupKeyHash{}(key) & (kShardCount - 1u);
     auto& shard = shards_[shardIdx];
     ExclusiveSrwLockGuard guard(shard.lock);
     for (const auto& existing : shard.entries) {
         if (existing && existing->key == key) {
             std::shared_ptr<Entry> waitEntry = existing;
-            while (!waitEntry->done) {
-                SleepConditionVariableSRW(&shard.cv, &shard.lock, INFINITE, 0u);
-            }
+            while (!waitEntry->done) SleepConditionVariableSRW(&shard.cv, &shard.lock, INFINITE, 0u);
             outWaitHr = waitEntry->hr;
             outWaitRes = waitEntry->result;
             return false;
@@ -445,31 +360,21 @@ bool UmaTextureInFlightTable::AcquireOrWait(
     }
     try {
         auto created = std::make_shared<Entry>();
-        created->key = key;
-        created->shardIdx = shardIdx;
+        created->key = key; created->shardIdx = shardIdx;
         shard.entries.push_back(created);
         outEntry = std::move(created);
-    } catch (...) {
-        // On OOM allocating coordinator entry, fall through as uncoordinated creator.
-        outEntry.reset();
-    }
+    } catch (...) { outEntry.reset(); }
     return true;
 }
 
-void UmaTextureInFlightTable::Complete(
-    const std::shared_ptr<Entry>& entry,
-    HRESULT hr,
-    const Microsoft::WRL::ComPtr<ID3D12Resource>& res) noexcept
+void UmaTextureInFlightTable::Complete(const std::shared_ptr<Entry>& entry, HRESULT hr,
+                                       const Microsoft::WRL::ComPtr<ID3D12Resource>& res) noexcept
 {
-    if (!entry) {
-        return;
-    }
+    if (!entry) return;
     auto& shard = shards_[entry->shardIdx];
     {
         ExclusiveSrwLockGuard guard(shard.lock);
-        entry->hr = hr;
-        entry->result = res;
-        entry->done = true;
+        entry->hr = hr; entry->result = res; entry->done = true;
         for (size_t i = 0u; i < shard.entries.size(); ++i) {
             if (shard.entries[i].get() == entry.get()) {
                 shard.entries[i] = std::move(shard.entries.back());
@@ -496,62 +401,46 @@ bool IsDepthStencilOrPlanarOrVideoFormat(DXGI_FORMAT fmt) noexcept
     case DXGI_FORMAT_IA44: case DXGI_FORMAT_P8: case DXGI_FORMAT_A8P8:
     case DXGI_FORMAT_P208: case DXGI_FORMAT_V208: case DXGI_FORMAT_V408:
         return true;
-    default:
-        return false;
+    default: return false;
     }
 }
 
 bool IsValidUmaTextureNativeDesc(const D3D12_RESOURCE_DESC& desc) noexcept
 {
-    if (desc.Format == DXGI_FORMAT_UNKNOWN ||
-        IsDepthStencilOrPlanarOrVideoFormat(desc.Format) ||
+    if (desc.Format == DXGI_FORMAT_UNKNOWN || IsDepthStencilOrPlanarOrVideoFormat(desc.Format) ||
         desc.SampleDesc.Count != 1u || desc.SampleDesc.Quality != 0u ||
-        desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN ||
-        desc.Flags != D3D12_RESOURCE_FLAG_NONE ||
+        desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN || desc.Flags != D3D12_RESOURCE_FLAG_NONE ||
         (desc.Alignment != 0ull && desc.Alignment != kPlacedUmaPoolAlignment)) {
         return false;
     }
     UINT maxExtent = 0u;
     switch (desc.Dimension) {
     case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
-        if (desc.Width == 0ull || desc.Width > D3D12_REQ_TEXTURE1D_U_DIMENSION ||
-            desc.Height != 1u || desc.DepthOrArraySize == 0u ||
-            desc.DepthOrArraySize > D3D12_REQ_TEXTURE1D_ARRAY_AXIS_DIMENSION ||
-            IsBlockCompressedFormat(desc.Format)) {
-            return false;
-        }
+        if (!desc.Width || desc.Width > D3D12_REQ_TEXTURE1D_U_DIMENSION || desc.Height != 1u ||
+            !desc.DepthOrArraySize || desc.DepthOrArraySize > D3D12_REQ_TEXTURE1D_ARRAY_AXIS_DIMENSION ||
+            IsBlockCompressedFormat(desc.Format)) return false;
         maxExtent = static_cast<UINT>(desc.Width);
         break;
     case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
-        if (desc.Width == 0ull || desc.Width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-            desc.Height == 0u || desc.Height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-            desc.DepthOrArraySize == 0u ||
-            desc.DepthOrArraySize > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION) {
-            return false;
-        }
+        if (!desc.Width || desc.Width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            !desc.Height || desc.Height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            !desc.DepthOrArraySize || desc.DepthOrArraySize > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION) return false;
         maxExtent = (std::max)(static_cast<UINT>(desc.Width), desc.Height);
         break;
     case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
-        if (desc.Width == 0ull || desc.Width > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
-            desc.Height == 0u || desc.Height > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
-            desc.DepthOrArraySize == 0u ||
-            desc.DepthOrArraySize > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION) {
-            return false;
-        }
+        if (!desc.Width || desc.Width > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
+            !desc.Height || desc.Height > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
+            !desc.DepthOrArraySize || desc.DepthOrArraySize > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION) return false;
         maxExtent = (std::max)({static_cast<UINT>(desc.Width), desc.Height, static_cast<UINT>(desc.DepthOrArraySize)});
         break;
-    default:
-        return false;
+    default: return false;
     }
-    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
-        IsBlockCompressedFormat(desc.Format) &&
-        (desc.Width < 4ull || desc.Height < 4u || (desc.Width & 3ull) != 0ull || (desc.Height & 3u) != 0u)) {
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D && IsBlockCompressedFormat(desc.Format) &&
+        (desc.Width < 4ull || desc.Height < 4u || (desc.Width & 3ull) || (desc.Height & 3u))) {
         return false;
     }
     if (desc.MipLevels != 0u) {
-        const UINT maxMips = (std::min)(
-            static_cast<UINT>(std::bit_width(maxExtent)),
-            static_cast<UINT>(D3D12_REQ_MIP_LEVELS));
+        const UINT maxMips = (std::min)(static_cast<UINT>(std::bit_width(maxExtent)), static_cast<UINT>(D3D12_REQ_MIP_LEVELS));
         if (static_cast<UINT>(desc.MipLevels) > maxMips) return false;
     }
     return true;
@@ -559,42 +448,28 @@ bool IsValidUmaTextureNativeDesc(const D3D12_RESOURCE_DESC& desc) noexcept
 
 bool PlacedPoolHeap::CanPossiblyFit(UINT64 alignedSize) const noexcept
 {
-    return alignedSize > 0ull &&
-           maxContiguousFreeBytes.load(std::memory_order_acquire) >= alignedSize;
+    return alignedSize > 0ull && maxContiguousFreeBytes.load(std::memory_order_acquire) >= alignedSize;
 }
 
 void PlacedPoolHeap::UpdateMaxFreeBytesLocked() noexcept
 {
     UINT64 maxFree = (bumpOffset <= capacity) ? (capacity - bumpOffset) : 0ull;
-    for (const auto& span : freeSpans) {
-        if (span.size > maxFree) {
-            maxFree = span.size;
-        }
-    }
+    for (const auto& span : freeSpans) maxFree = (std::max)(maxFree, span.size);
     maxContiguousFreeBytes.store(maxFree, std::memory_order_release);
 }
 
 bool PlacedPoolHeap::Allocate(UINT64 alignedSize, UINT64& outOffset, bool& outIsRecycled) noexcept
 {
-    outOffset = 0ull;
-    outIsRecycled = true;
-    if (alignedSize == 0ull || alignedSize > capacity || !CanPossiblyFit(alignedSize)) {
-        return false;
-    }
+    outOffset = 0ull; outIsRecycled = true;
+    if (!alignedSize || alignedSize > capacity || !CanPossiblyFit(alignedSize)) return false;
     ExclusiveSrwLockGuard guard(lock);
     return AllocateLocked(alignedSize, outOffset, outIsRecycled);
 }
 
 bool PlacedPoolHeap::TryAllocate(UINT64 alignedSize, UINT64& outOffset, bool& outIsRecycled) noexcept
 {
-    outOffset = 0ull;
-    outIsRecycled = true;
-    if (alignedSize == 0ull || alignedSize > capacity || !CanPossiblyFit(alignedSize)) {
-        return false;
-    }
-    if (!TryAcquireSRWLockExclusive(&lock)) {
-        return false;
-    }
+    outOffset = 0ull; outIsRecycled = true;
+    if (!alignedSize || alignedSize > capacity || !CanPossiblyFit(alignedSize) || !TryAcquireSRWLockExclusive(&lock)) return false;
     const bool ok = AllocateLocked(alignedSize, outOffset, outIsRecycled);
     ReleaseSRWLockExclusive(&lock);
     return ok;
@@ -602,27 +477,20 @@ bool PlacedPoolHeap::TryAllocate(UINT64 alignedSize, UINT64& outOffset, bool& ou
 
 bool PlacedPoolHeap::AllocateLocked(UINT64 alignedSize, UINT64& outOffset, bool& outIsRecycled) noexcept
 {
-    // Best-fit search in coalesced free spans first.
     size_t bestIdx = freeSpans.size();
     UINT64 bestSize = UINT64_MAX;
     for (size_t i = 0u; i < freeSpans.size(); ++i) {
         if (freeSpans[i].size >= alignedSize && freeSpans[i].size < bestSize) {
             bestSize = freeSpans[i].size;
             bestIdx = i;
-            if (bestSize == alignedSize) {
-                break;
-            }
+            if (bestSize == alignedSize) break;
         }
     }
     if (bestIdx < freeSpans.size()) {
         outOffset = freeSpans[bestIdx].offset;
         outIsRecycled = true;
-        if (freeSpans[bestIdx].size == alignedSize) {
-            freeSpans.erase(freeSpans.begin() + static_cast<std::ptrdiff_t>(bestIdx));
-        } else {
-            freeSpans[bestIdx].offset += alignedSize;
-            freeSpans[bestIdx].size -= alignedSize;
-        }
+        if (freeSpans[bestIdx].size == alignedSize) freeSpans.erase(freeSpans.begin() + static_cast<std::ptrdiff_t>(bestIdx));
+        else { freeSpans[bestIdx].offset += alignedSize; freeSpans[bestIdx].size -= alignedSize; }
         UpdateMaxFreeBytesLocked();
         return true;
     }
@@ -630,9 +498,7 @@ bool PlacedPoolHeap::AllocateLocked(UINT64 alignedSize, UINT64& outOffset, bool&
         outOffset = bumpOffset;
         outIsRecycled = (outOffset < highWaterOffset);
         bumpOffset += alignedSize;
-        if (bumpOffset > highWaterOffset) {
-            highWaterOffset = bumpOffset;
-        }
+        if (bumpOffset > highWaterOffset) highWaterOffset = bumpOffset;
         UpdateMaxFreeBytesLocked();
         return true;
     }
@@ -642,56 +508,34 @@ bool PlacedPoolHeap::AllocateLocked(UINT64 alignedSize, UINT64& outOffset, bool&
 
 void PlacedPoolHeap::Free(UINT64 offset, UINT64 alignedSize) noexcept
 {
-    if (alignedSize == 0ull || offset >= capacity || alignedSize > capacity - offset) {
-        return;
-    }
+    if (!alignedSize || offset >= capacity || alignedSize > capacity - offset) return;
     ExclusiveSrwLockGuard guard(lock);
     try {
-        auto it = std::lower_bound(
-            freeSpans.begin(), freeSpans.end(), offset,
+        auto it = std::lower_bound(freeSpans.begin(), freeSpans.end(), offset,
             [](const FreeSpan& span, UINT64 val) noexcept { return span.offset < val; });
         it = freeSpans.insert(it, FreeSpan{offset, alignedSize});
         if (it != freeSpans.begin()) {
             auto prev = it - 1;
-            if (prev->offset + prev->size == it->offset) {
-                prev->size += it->size;
-                it = freeSpans.erase(it);
-                --it;
-            }
+            if (prev->offset + prev->size == it->offset) { prev->size += it->size; it = freeSpans.erase(it); --it; }
         }
         auto next = it + 1;
-        if (next != freeSpans.end() && it->offset + it->size == next->offset) {
-            it->size += next->size;
-            freeSpans.erase(next);
-        }
-        while (!freeSpans.empty() &&
-               freeSpans.back().offset + freeSpans.back().size == bumpOffset) {
+        if (next != freeSpans.end() && it->offset + it->size == next->offset) { it->size += next->size; freeSpans.erase(next); }
+        while (!freeSpans.empty() && freeSpans.back().offset + freeSpans.back().size == bumpOffset) {
             bumpOffset = freeSpans.back().offset;
             freeSpans.pop_back();
         }
-    } catch (...) {
-        // If free-list growth OOMs, leave span unused until the whole heap retires.
-    }
+    } catch (...) {}
     UpdateMaxFreeBytesLocked();
 }
 
-PlacedPoolHeap::~PlacedPoolHeap() noexcept
-{
-    pc_compat::pool_core::SafeReleaseComOnTeardown(heap);
-}
+PlacedPoolHeap::~PlacedPoolHeap() noexcept { pool_core::SafeReleaseComOnTeardown(heap); }
 
-PlacedHeapLeaseObject::PlacedHeapLeaseObject(
-    std::shared_ptr<PlacedPoolHeap> poolHeap, UINT64 offset, UINT64 size) noexcept
-    : poolHeap_(std::move(poolHeap)), offset_(offset), size_(size)
-{
-}
+PlacedHeapLeaseObject::PlacedHeapLeaseObject(std::shared_ptr<PlacedPoolHeap> poolHeap, UINT64 offset, UINT64 size) noexcept
+    : poolHeap_(std::move(poolHeap)), offset_(offset), size_(size) {}
 
 PlacedHeapLeaseObject::~PlacedHeapLeaseObject() noexcept
 {
-    if (poolHeap_) {
-        poolHeap_->Free(offset_, size_);
-        poolHeap_.reset();
-    }
+    if (poolHeap_) { poolHeap_->Free(offset_, size_); poolHeap_.reset(); }
 }
 
 PlacedUmaTextureHeapPool& PlacedUmaTextureHeapPool::Instance() noexcept
@@ -702,63 +546,41 @@ PlacedUmaTextureHeapPool& PlacedUmaTextureHeapPool::Instance() noexcept
 
 bool PlacedUmaTextureHeapPool::IsDeviceRemoved(ID3D12Device* device) noexcept
 {
-    if (!device) {
-        return false;
-    }
-    if (lastRemovedDevice_.load(std::memory_order_acquire) != device) {
-        return false;
-    }
-    if (FAILED(device->GetDeviceRemovedReason())) {
-        return true;
-    }
-    // Address reused by a fresh live device (e.g. unit tests): clear stale latch.
+    if (!device || lastRemovedDevice_.load(std::memory_order_acquire) != device) return false;
+    if (FAILED(device->GetDeviceRemovedReason())) return true;
     ID3D12Device* expected = device;
-    lastRemovedDevice_.compare_exchange_strong(
-        expected, nullptr, std::memory_order_acq_rel, std::memory_order_relaxed);
+    lastRemovedDevice_.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel, std::memory_order_relaxed);
     return false;
 }
 
 void PlacedUmaTextureHeapPool::MarkDeviceRemoved(ID3D12Device* device) noexcept
 {
-    if (device) {
-        lastRemovedDevice_.store(device, std::memory_order_release);
-    }
+    if (device) lastRemovedDevice_.store(device, std::memory_order_release);
 }
 
 bool PlacedUmaTextureHeapPool::IsL1CommittedOomCooldownActive(ID3D12Device* device) noexcept
 {
     const auto entry = FindDeviceEntry(device);
-    if (!entry) {
-        return false;
-    }
-    const UINT64 untilMs = entry->l1CommittedOomCooldownUntilMs.load(std::memory_order_acquire);
+    const UINT64 untilMs = entry ? entry->l1CommittedOomCooldownUntilMs.load(std::memory_order_acquire) : 0ull;
     return untilMs != 0ull && ::GetTickCount64() < untilMs;
 }
 
 void PlacedUmaTextureHeapPool::NoteL1CommittedOom(ID3D12Device* device) noexcept
 {
-    const auto entry = GetOrCreateDeviceEntry(device);
-    if (!entry) {
-        return;
+    if (const auto entry = GetOrCreateDeviceEntry(device)) {
+        const UINT64 nowMs = ::GetTickCount64();
+        entry->l1CommittedOomCooldownUntilMs.store(nowMs + kL1CommittedOomCooldownMs, std::memory_order_release);
+        entry->heapCreateOomCooldownUntilMs.store(nowMs + kPlacedHeapOomCooldownMs, std::memory_order_release);
     }
-    const UINT64 nowMs = ::GetTickCount64();
-    entry->l1CommittedOomCooldownUntilMs.store(
-        nowMs + kL1CommittedOomCooldownMs, std::memory_order_release);
-    entry->heapCreateOomCooldownUntilMs.store(
-        nowMs + kPlacedHeapOomCooldownMs, std::memory_order_release);
 }
 
 void PlacedUmaTextureHeapPool::ClearOomCooldownsOnFreedBytes(ID3D12Device* device, UINT64 freedBytes) noexcept
 {
-    if (freedBytes < kOomCooldownResetFreedBytes) {
-        return;
+    if (freedBytes < kOomCooldownResetFreedBytes) return;
+    if (const auto entry = FindDeviceEntry(device)) {
+        entry->l1CommittedOomCooldownUntilMs.store(0ull, std::memory_order_release);
+        entry->heapCreateOomCooldownUntilMs.store(0ull, std::memory_order_release);
     }
-    const auto entry = FindDeviceEntry(device);
-    if (!entry) {
-        return;
-    }
-    entry->l1CommittedOomCooldownUntilMs.store(0ull, std::memory_order_release);
-    entry->heapCreateOomCooldownUntilMs.store(0ull, std::memory_order_release);
 }
 
 bool PlacedUmaTextureHeapPool::TryAcquirePanicTrimSlot(ID3D12Device* device) noexcept
@@ -773,133 +595,77 @@ bool PlacedUmaTextureHeapPool::TryAcquireColdTrimSlot(ID3D12Device* device) noex
     return entry && TryAcquireTrimSlot(entry->lastColdTrimMs, kUmaColdTrimCooldownMs);
 }
 
-bool PlacedUmaTextureHeapPool::TryAcquireTrimSlot(
-    std::atomic<UINT64>& lastTrimMs, UINT64 cooldownMs) noexcept
+bool PlacedUmaTextureHeapPool::TryAcquireTrimSlot(std::atomic<UINT64>& lastTrimMs, UINT64 cooldownMs) noexcept
 {
     const UINT64 nowMs = (std::max)(1ull, ::GetTickCount64());
     UINT64 prevMs = lastTrimMs.load(std::memory_order_relaxed);
     while (nowMs >= prevMs && (prevMs == 0ull || nowMs - prevMs >= cooldownMs)) {
-        if (lastTrimMs.compare_exchange_weak(
-                prevMs, nowMs, std::memory_order_relaxed, std::memory_order_relaxed)) {
-            return true;
-        }
+        if (lastTrimMs.compare_exchange_weak(prevMs, nowMs, std::memory_order_relaxed, std::memory_order_relaxed)) return true;
     }
     return false;
 }
 
 bool PlacedUmaTextureHeapPool::IsEligibleForPlacedHeap(
-    ID3D12Device* device,
-    const D3D12_RESOURCE_DESC& nativeDesc,
-    UINT64& outAlignedSize,
+    ID3D12Device* device, const D3D12_RESOURCE_DESC& nativeDesc, UINT64& outAlignedSize,
     const D3D12_RESOURCE_ALLOCATION_INFO* precomputedAllocInfo) noexcept
 {
     outAlignedSize = 0ull;
-    if (!device ||
-        nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-        !IsValidUmaTextureNativeDesc(nativeDesc)) {
+    if (!device || nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !IsValidUmaTextureNativeDesc(nativeDesc)) return false;
+    const auto info = precomputedAllocInfo ? *precomputedAllocInfo : device->GetResourceAllocationInfo(0u, 1u, &nativeDesc);
+    if (!info.SizeInBytes || info.SizeInBytes == UINT64_MAX || info.SizeInBytes > kMaxPlacedUmaTextureBytes ||
+        !info.Alignment || info.Alignment > kPlacedUmaPoolAlignment ||
+        (info.Alignment & (info.Alignment - 1ull)) || (kPlacedUmaPoolAlignment % info.Alignment)) {
         return false;
     }
-    const D3D12_RESOURCE_ALLOCATION_INFO allocInfo = precomputedAllocInfo
-        ? *precomputedAllocInfo
-        : device->GetResourceAllocationInfo(0u, 1u, &nativeDesc);
-    if (allocInfo.SizeInBytes == 0ull ||
-        allocInfo.SizeInBytes == UINT64_MAX ||
-        allocInfo.SizeInBytes > kMaxPlacedUmaTextureBytes ||
-        allocInfo.Alignment == 0ull ||
-        allocInfo.Alignment > kPlacedUmaPoolAlignment ||
-        (allocInfo.Alignment & (allocInfo.Alignment - 1ull)) != 0ull ||
-        (kPlacedUmaPoolAlignment % allocInfo.Alignment) != 0ull) {
-        return false;
-    }
-    const UINT64 alignedSize =
-        (allocInfo.SizeInBytes + kPlacedUmaPoolAlignment - 1ull) & ~(kPlacedUmaPoolAlignment - 1ull);
-    if (alignedSize < allocInfo.SizeInBytes ||
-        alignedSize == 0ull ||
-        alignedSize > kMaxPlacedUmaTextureBytes ||
-        alignedSize > kPlacedUmaPoolHeapBytes) {
-        return false;
-    }
-    outAlignedSize = alignedSize;
+    const UINT64 aligned = (info.SizeInBytes + kPlacedUmaPoolAlignment - 1ull) & ~(kPlacedUmaPoolAlignment - 1ull);
+    if (aligned < info.SizeInBytes || !aligned || aligned > kMaxPlacedUmaTextureBytes || aligned > kPlacedUmaPoolHeapBytes) return false;
+    outAlignedSize = aligned;
     return true;
 }
 
 HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
-    ID3D12Device* device,
-    const D3D12_RESOURCE_DESC& nativeDesc,
-    Microsoft::WRL::ComPtr<ID3D12Resource>& outCreated,
-    const D3D12_RESOURCE_ALLOCATION_INFO* precomputedAllocInfo,
-    bool* outNeedsZeroClear) noexcept
+    ID3D12Device* device, const D3D12_RESOURCE_DESC& nativeDesc, Microsoft::WRL::ComPtr<ID3D12Resource>& outCreated,
+    const D3D12_RESOURCE_ALLOCATION_INFO* precomputedAllocInfo, bool* outNeedsZeroClear) noexcept
 {
     outCreated.Reset();
-    if (outNeedsZeroClear) {
-        *outNeedsZeroClear = false;
-    }
-    if (IsDeviceRemoved(device)) {
-        return DXGI_ERROR_DEVICE_REMOVED;
-    }
+    if (outNeedsZeroClear) *outNeedsZeroClear = false;
+    if (IsDeviceRemoved(device)) return DXGI_ERROR_DEVICE_REMOVED;
     UINT64 alignedSize = 0ull;
-    if (!IsEligibleForPlacedHeap(device, nativeDesc, alignedSize, precomputedAllocInfo)) {
-        return S_FALSE;
-    }
-
+    if (!IsEligibleForPlacedHeap(device, nativeDesc, alignedSize, precomputedAllocInfo)) return S_FALSE;
     std::shared_ptr<DevicePoolEntry> deviceEntry = FindDeviceEntry(device);
-    if (deviceEntry && deviceEntry->IsFormatRejected(nativeDesc.Format)) {
-        return S_FALSE;
-    }
+    if (deviceEntry && deviceEntry->IsFormatRejected(nativeDesc.Format)) return S_FALSE;
+    const size_t poolIndex = (nativeDesc.Format == DXGI_FORMAT_A8_UNORM) ? 1u : 0u;
 
-    // A8 atlases can be pinned outside the world texture LRU. Separate their
-    // heaps so the last surviving atlas cannot pin evicted world texture space.
-    const size_t poolIndex = nativeDesc.Format == DXGI_FORMAT_A8_UNORM ? 1u : 0u;
-
-    // Snapshot live pool heaps for this device without holding the global mutex
-    // across per-heap allocation or D3D12 CreateHeap / CreatePlacedResource calls.
-    // Skip full/fragmented heaps lock-free via maxContiguousFreeBytes before cloning.
-    constexpr size_t kInlineCandidateCap = 64u;
-    std::array<std::shared_ptr<PlacedPoolHeap>, kInlineCandidateCap> inlineCandidates;
+    constexpr size_t kInlineCap = 64u;
+    std::array<std::shared_ptr<PlacedPoolHeap>, kInlineCap> inlineCands;
     size_t inlineCount = 0u;
-    std::vector<std::shared_ptr<PlacedPoolHeap>> overflowCandidates;
+    std::vector<std::shared_ptr<PlacedPoolHeap>> overflowCands;
     bool needsPrune = false;
     if (deviceEntry) {
         SharedSrwLockGuard lock(lock_);
-        const auto& weakList = deviceEntry->pools[poolIndex];
-        for (size_t i = 0u; i < weakList.size(); ++i) {
-            if (auto locked = weakList[i].lock()) {
-                if (locked->device == device && locked->heap) {
-                    if (!locked->CanPossiblyFit(alignedSize)) {
-                        continue;
-                    }
-                    if (inlineCount < kInlineCandidateCap) {
-                        inlineCandidates[inlineCount++] = std::move(locked);
-                    } else {
-                        try {
-                            overflowCandidates.push_back(std::move(locked));
-                        } catch (...) {
-                        }
-                    }
-                } else {
-                    needsPrune = true;
-                }
+        for (const auto& w : deviceEntry->pools[poolIndex]) {
+            if (auto locked = w.lock(); locked && locked->device == device && locked->heap) {
+                if (!locked->CanPossiblyFit(alignedSize)) continue;
+                if (inlineCount < kInlineCap) inlineCands[inlineCount++] = std::move(locked);
+                else { try { overflowCands.push_back(std::move(locked)); } catch (...) {} }
             } else {
                 needsPrune = true;
             }
         }
     }
-    const auto ensureDeviceEntry = [&]() noexcept -> DevicePoolEntry* {
+    const auto ensureDev = [&]() noexcept -> DevicePoolEntry* {
         if (!deviceEntry) deviceEntry = GetOrCreateDeviceEntry(device);
         return deviceEntry.get();
     };
-    const auto compactWeakList = [](HeapList& weakList, ID3D12Device* expectDev) noexcept -> bool {
-        const size_t before = weakList.size();
-        std::erase_if(weakList, [expectDev](const std::weak_ptr<PlacedPoolHeap>& w) noexcept {
-            const auto locked = w.lock();
-            return !locked || (expectDev && (locked->device != expectDev || !locked->heap));
-        });
-        return weakList.size() != before;
-    };
-
     if (needsPrune && deviceEntry) {
         ExclusiveSrwLockGuard lock(lock_);
-        if (compactWeakList(deviceEntry->pools[poolIndex], device)) {
+        auto& wl = deviceEntry->pools[poolIndex];
+        const size_t before = wl.size();
+        std::erase_if(wl, [device](const std::weak_ptr<PlacedPoolHeap>& w) noexcept {
+            const auto l = w.lock();
+            return !l || l->device != device || !l->heap;
+        });
+        if (wl.size() != before) {
             deviceEntry->heapCreateOomCooldownUntilMs.store(0ull, std::memory_order_release);
             deviceEntry->l1CommittedOomCooldownUntilMs.store(0ull, std::memory_order_release);
         }
@@ -907,19 +673,16 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
 
     std::shared_ptr<PlacedPoolHeap> chosenHeap;
     UINT64 chosenOffset = 0ull;
-    bool isRecycledSlot = true;
+    bool isRecycled = true;
     if (inlineCount > 0u) {
-        static std::atomic<size_t> s_nextHeapStart{0u};
-        static thread_local const size_t tlHeapStart =
-            s_nextHeapStart.fetch_add(1u, std::memory_order_relaxed);
-        const size_t start = tlHeapStart % inlineCount;
-        // Pass 1: non-blocking try_lock probe spread across heaps to avoid convoying on heap 0.
-        // Pass 2: blocking fallback.
+        static std::atomic<size_t> s_nextStart{0u};
+        static thread_local const size_t tlStart = s_nextStart.fetch_add(1u, std::memory_order_relaxed);
+        const size_t start = tlStart % inlineCount;
         for (int pass = (inlineCount > 1u ? 0 : 1); pass < 2 && !chosenHeap; ++pass) {
             for (size_t k = 0u; k < inlineCount; ++k) {
-                auto& cand = inlineCandidates[(start + k) % inlineCount];
-                if (cand && (pass == 0 ? cand->TryAllocate(alignedSize, chosenOffset, isRecycledSlot)
-                                       : cand->Allocate(alignedSize, chosenOffset, isRecycledSlot))) {
+                auto& cand = inlineCands[(start + k) % inlineCount];
+                if (cand && (pass == 0 ? cand->TryAllocate(alignedSize, chosenOffset, isRecycled)
+                                       : cand->Allocate(alignedSize, chosenOffset, isRecycled))) {
                     chosenHeap = std::move(cand);
                     break;
                 }
@@ -927,108 +690,70 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
         }
     }
     if (!chosenHeap) {
-        for (auto& cand : overflowCandidates) {
-            if (cand && cand->Allocate(alignedSize, chosenOffset, isRecycledSlot)) {
-                chosenHeap = std::move(cand);
-                break;
-            }
+        for (auto& cand : overflowCands) {
+            if (cand && cand->Allocate(alignedSize, chosenOffset, isRecycled)) { chosenHeap = std::move(cand); break; }
         }
     }
-    for (size_t i = 0u; i < inlineCount; ++i) inlineCandidates[i].reset();
-    overflowCandidates.clear();
+    for (size_t i = 0u; i < inlineCount; ++i) inlineCands[i].reset();
+    overflowCands.clear();
 
     if (!chosenHeap) {
         const UINT64 nowMs = ::GetTickCount64();
         if (deviceEntry) {
-            const UINT64 heapCooldownUntil =
-                deviceEntry->heapCreateOomCooldownUntilMs.load(std::memory_order_acquire);
-            if (heapCooldownUntil != 0ull && nowMs < heapCooldownUntil) return S_FALSE;
+            const UINT64 until = deviceEntry->heapCreateOomCooldownUntilMs.load(std::memory_order_acquire);
+            if (until != 0ull && nowMs < until) return S_FALSE;
         }
-
-        const D3D12_HEAP_DESC heapDesc{
-            kPlacedUmaPoolHeapBytes,
+        const D3D12_HEAP_DESC hd{kPlacedUmaPoolHeapBytes,
             {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u},
-            kPlacedUmaPoolAlignment,
-            D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES};
-
+            kPlacedUmaPoolAlignment, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES};
         Microsoft::WRL::ComPtr<ID3D12Heap> newHeap;
-        const HRESULT heapHr = device->CreateHeap(&heapDesc, IID_PPV_ARGS(newHeap.GetAddressOf()));
+        const HRESULT heapHr = device->CreateHeap(&hd, IID_PPV_ARGS(newHeap.GetAddressOf()));
         if (FAILED(heapHr) || !newHeap) {
-            if (IsDeviceRemovedHr(heapHr)) {
-                MarkDeviceRemoved(device);
-            } else if (heapHr == E_OUTOFMEMORY) {
-                if (auto* entry = ensureDeviceEntry()) {
-                    entry->heapCreateOomCooldownUntilMs.store(nowMs + kPlacedHeapOomCooldownMs, std::memory_order_release);
-                }
+            if (IsDeviceRemovedHr(heapHr)) MarkDeviceRemoved(device);
+            else if (heapHr == E_OUTOFMEMORY) {
+                if (auto* e = ensureDev()) e->heapCreateOomCooldownUntilMs.store(nowMs + kPlacedHeapOomCooldownMs, std::memory_order_release);
             }
             return FAILED(heapHr) ? heapHr : E_FAIL;
         }
-
-        try {
-            chosenHeap = std::make_shared<PlacedPoolHeap>();
-        } catch (...) {
-            return E_OUTOFMEMORY;
-        }
+        try { chosenHeap = std::make_shared<PlacedPoolHeap>(); } catch (...) { return E_OUTOFMEMORY; }
         chosenHeap->device = device;
         chosenHeap->heap = std::move(newHeap);
         chosenHeap->capacity = kPlacedUmaPoolHeapBytes;
         chosenHeap->maxContiguousFreeBytes.store(kPlacedUmaPoolHeapBytes, std::memory_order_relaxed);
-        if (!chosenHeap->Allocate(alignedSize, chosenOffset, isRecycledSlot)) return E_OUTOFMEMORY;
-
-        if (auto* entry = ensureDeviceEntry()) {
+        if (!chosenHeap->Allocate(alignedSize, chosenOffset, isRecycled)) return E_OUTOFMEMORY;
+        if (auto* e = ensureDev()) {
             ExclusiveSrwLockGuard lock(lock_);
-            try {
-                entry->pools[poolIndex].push_back(chosenHeap);
-            } catch (...) {
-            }
+            try { e->pools[poolIndex].push_back(chosenHeap); } catch (...) {}
         }
     }
 
-    if (chosenOffset > chosenHeap->capacity ||
-        alignedSize > chosenHeap->capacity - chosenOffset ||
-        (chosenOffset & (kPlacedUmaPoolAlignment - 1ull)) != 0ull) {
+    if (chosenOffset > chosenHeap->capacity || alignedSize > chosenHeap->capacity - chosenOffset ||
+        (chosenOffset & (kPlacedUmaPoolAlignment - 1ull))) {
         chosenHeap->Free(chosenOffset, alignedSize);
         return S_FALSE;
     }
-
     D3D12_RESOURCE_DESC placedDesc = nativeDesc;
     placedDesc.Alignment = 0ull;
-
     Microsoft::WRL::ComPtr<ID3D12Resource> created;
     const HRESULT resHr = device->CreatePlacedResource(
-        chosenHeap->heap.Get(), chosenOffset, &placedDesc,
-        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(created.GetAddressOf()));
+        chosenHeap->heap.Get(), chosenOffset, &placedDesc, D3D12_RESOURCE_STATE_COMMON,
+        nullptr, IID_PPV_ARGS(created.GetAddressOf()));
     if (FAILED(resHr) || !created) {
         chosenHeap->Free(chosenOffset, alignedSize);
-        if (IsDeviceRemovedHr(resHr)) {
-            MarkDeviceRemoved(device);
-        } else if (resHr == E_INVALIDARG) {
-            if (auto* entry = ensureDeviceEntry()) entry->MarkFormatRejected(nativeDesc.Format);
-        } else if (resHr == E_OUTOFMEMORY) {
-            if (auto* entry = ensureDeviceEntry()) {
-                entry->heapCreateOomCooldownUntilMs.store(
-                    ::GetTickCount64() + kPlacedHeapOomCooldownMs, std::memory_order_release);
-            }
+        if (IsDeviceRemovedHr(resHr)) MarkDeviceRemoved(device);
+        else if (resHr == E_INVALIDARG) { if (auto* e = ensureDev()) e->MarkFormatRejected(nativeDesc.Format); }
+        else if (resHr == E_OUTOFMEMORY) {
+            if (auto* e = ensureDev()) e->heapCreateOomCooldownUntilMs.store(::GetTickCount64() + kPlacedHeapOomCooldownMs, std::memory_order_release);
         }
         return FAILED(resHr) ? resHr : E_FAIL;
     }
-
     Microsoft::WRL::ComPtr<PlacedHeapLeaseObject> lease;
     lease.Attach(new (std::nothrow) PlacedHeapLeaseObject(chosenHeap, chosenOffset, alignedSize));
-    if (!lease) {
-        created.Reset();
-        chosenHeap->Free(chosenOffset, alignedSize);
-        return E_OUTOFMEMORY;
-    }
-
+    if (!lease) { created.Reset(); chosenHeap->Free(chosenOffset, alignedSize); return E_OUTOFMEMORY; }
     const HRESULT privHr = created->SetPrivateDataInterface(kPlacedUmaHeapLeaseGuid, lease.Get());
-    if (FAILED(privHr)) {
-        created.Reset();
-        return privHr;
-    }
-
+    if (FAILED(privHr)) { created.Reset(); return privHr; }
     outCreated = std::move(created);
-    if (outNeedsZeroClear) *outNeedsZeroClear = isRecycledSlot;
+    if (outNeedsZeroClear) *outNeedsZeroClear = isRecycled;
     return S_OK;
 }
 
@@ -1038,43 +763,37 @@ void PlacedUmaTextureHeapPool::PruneExpired(ID3D12Device* device) noexcept
     ExclusiveSrwLockGuard lock(lock_);
     auto it = devices_.find(device);
     if (it == devices_.end() || !it->second) return;
-    bool prunedAny = false;
-    for (auto& weakList : it->second->pools) {
-        const size_t before = weakList.size();
-        std::erase_if(weakList, [](const std::weak_ptr<PlacedPoolHeap>& w) noexcept { return w.expired(); });
-        prunedAny = prunedAny || (weakList.size() != before);
+    bool pruned = false;
+    for (auto& wl : it->second->pools) {
+        const size_t before = wl.size();
+        std::erase_if(wl, [](const std::weak_ptr<PlacedPoolHeap>& w) noexcept { return w.expired(); });
+        pruned |= (wl.size() != before);
     }
-    if (prunedAny) {
+    if (pruned) {
         it->second->heapCreateOomCooldownUntilMs.store(0ull, std::memory_order_release);
         it->second->l1CommittedOomCooldownUntilMs.store(0ull, std::memory_order_release);
     }
     const UINT64 nowMs = ::GetTickCount64();
-    const bool cooldownActive =
-        it->second->heapCreateOomCooldownUntilMs.load(std::memory_order_relaxed) > nowMs ||
-        it->second->l1CommittedOomCooldownUntilMs.load(std::memory_order_relaxed) > nowMs;
-    if (it->second->pools[0].empty() && it->second->pools[1].empty() && !cooldownActive) {
-        devices_.erase(it);
-    }
+    const bool cool = it->second->heapCreateOomCooldownUntilMs.load(std::memory_order_relaxed) > nowMs ||
+                      it->second->l1CommittedOomCooldownUntilMs.load(std::memory_order_relaxed) > nowMs;
+    if (it->second->pools[0].empty() && it->second->pools[1].empty() && !cool) devices_.erase(it);
 }
 
 void PlacedUmaTextureHeapPool::ReleaseForDevice(ID3D12Device* device) noexcept
 {
-    if (!device) {
-        return;
-    }
+    if (!device) return;
     ID3D12Device* expected = device;
-    lastRemovedDevice_.compare_exchange_strong(
-        expected, nullptr, std::memory_order_acq_rel, std::memory_order_relaxed);
+    lastRemovedDevice_.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel, std::memory_order_relaxed);
     std::shared_ptr<DevicePoolEntry> removed;
     {
         ExclusiveSrwLockGuard lock(lock_);
-        const auto it = devices_.find(device);
-        if (it != devices_.end()) {
+        if (const auto it = devices_.find(device); it != devices_.end()) {
             removed = std::move(it->second);
             devices_.erase(it);
         }
     }
     removed.reset();
+    UmaReservedTilePool::Instance().ReleaseForDevice(device);
 }
 
 UINT64 PlacedUmaTextureHeapPool::LiveHeapCapacityBytes() noexcept
@@ -1082,72 +801,45 @@ UINT64 PlacedUmaTextureHeapPool::LiveHeapCapacityBytes() noexcept
     SharedSrwLockGuard lock(lock_);
     UINT64 bytes = 0ull;
     for (const auto& entry : devices_) {
-        if (!entry.second) {
-            continue;
-        }
+        if (!entry.second) continue;
         for (const auto& pool : entry.second->pools) {
-            for (const auto& weakHeap : pool) {
-                if (const auto heap = weakHeap.lock()) {
-                    bytes += heap->capacity;
-                }
-            }
+            for (const auto& w : pool) if (const auto h = w.lock()) bytes += h->capacity;
         }
     }
-    return bytes;
+    return bytes + UmaReservedTilePool::Instance().LiveHeapCapacityBytes();
 }
 
 bool PlacedUmaTextureHeapPool::DevicePoolEntry::IsFormatRejected(DXGI_FORMAT fmt) const noexcept
 {
     const UINT v = static_cast<UINT>(fmt);
-    if (v >= 256u) {
-        return false;
-    }
-    const UINT64 mask = 1ull << (v & 63u);
-    return (rejectedPlacedFormats[v >> 6u].load(std::memory_order_acquire) & mask) != 0ull;
+    return v < 256u && (rejectedPlacedFormats[v >> 6u].load(std::memory_order_acquire) & (1ull << (v & 63u))) != 0ull;
 }
 
 void PlacedUmaTextureHeapPool::DevicePoolEntry::MarkFormatRejected(DXGI_FORMAT fmt) noexcept
 {
     const UINT v = static_cast<UINT>(fmt);
-    if (v >= 256u) {
-        return;
-    }
-    const UINT64 mask = 1ull << (v & 63u);
-    rejectedPlacedFormats[v >> 6u].fetch_or(mask, std::memory_order_release);
+    if (v < 256u) rejectedPlacedFormats[v >> 6u].fetch_or(1ull << (v & 63u), std::memory_order_release);
 }
 
-std::shared_ptr<PlacedUmaTextureHeapPool::DevicePoolEntry> PlacedUmaTextureHeapPool::FindDeviceEntry(
-    ID3D12Device* device) noexcept
+std::shared_ptr<PlacedUmaTextureHeapPool::DevicePoolEntry> PlacedUmaTextureHeapPool::FindDeviceEntry(ID3D12Device* device) noexcept
 {
-    if (!device) {
-        return nullptr;
-    }
+    if (!device) return nullptr;
     SharedSrwLockGuard lock(lock_);
     const auto it = devices_.find(device);
     return (it != devices_.end()) ? it->second : nullptr;
 }
 
-std::shared_ptr<PlacedUmaTextureHeapPool::DevicePoolEntry> PlacedUmaTextureHeapPool::GetOrCreateDeviceEntry(
-    ID3D12Device* device) noexcept
+std::shared_ptr<PlacedUmaTextureHeapPool::DevicePoolEntry> PlacedUmaTextureHeapPool::GetOrCreateDeviceEntry(ID3D12Device* device) noexcept
 {
-    if (!device) {
-        return nullptr;
-    }
-    if (auto existing = FindDeviceEntry(device)) {
-        return existing;
-    }
+    if (!device) return nullptr;
+    if (auto existing = FindDeviceEntry(device)) return existing;
     ExclusiveSrwLockGuard lock(lock_);
-    const auto it = devices_.find(device);
-    if (it != devices_.end() && it->second) {
-        return it->second;
-    }
+    if (const auto it = devices_.find(device); it != devices_.end() && it->second) return it->second;
     try {
         auto created = std::make_shared<DevicePoolEntry>();
         devices_[device] = created;
         return created;
-    } catch (...) {
-        return nullptr;
-    }
+    } catch (...) { return nullptr; }
 }
 
 UmaTextureRecencyTracker& UmaTextureRecencyTracker::Instance() noexcept
@@ -1158,62 +850,36 @@ UmaTextureRecencyTracker& UmaTextureRecencyTracker::Instance() noexcept
 
 void UmaTextureRecencyTracker::UpdateCurrentFrame(UINT64 frame) noexcept
 {
-    if (frame == 0ull) {
-        return;
-    }
+    if (!frame) return;
     UINT64 cur = currentFrame_.load(std::memory_order_relaxed);
-    while (frame > cur) {
-        if (currentFrame_.compare_exchange_weak(
-                cur, frame, std::memory_order_release, std::memory_order_relaxed)) {
-            return;
-        }
-    }
+    while (frame > cur && !currentFrame_.compare_exchange_weak(cur, frame, std::memory_order_release, std::memory_order_relaxed)) {}
 }
 
 void UmaTextureRecencyTracker::NoteTouched(const ID3D12Resource* res, UINT64 frame) noexcept
 {
     if (!res) return;
-    const UINT64 curFrame = CurrentFrame();
-    const UINT64 effectiveFrame = (frame != 0ull) ? frame : ((curFrame != 0ull) ? curFrame : 1ull);
-    const UINT64 h = HashPtr(res);
-    const size_t baseIdx = static_cast<size_t>(h & (kSets - 1u)) * kWays;
-    const UINT64 tag = h >> 24u;
-    const UINT64 frame24 = effectiveFrame & 0xFFFFFFull;
-    const UINT64 packed = (tag << 24u) | frame24;
-    const UINT64 v0 = entries_[baseIdx].load(std::memory_order_relaxed);
-    const UINT64 v1 = entries_[baseIdx + 1u].load(std::memory_order_relaxed);
+    const UINT64 cur = CurrentFrame();
+    const UINT64 eff = frame ? frame : (cur ? cur : 1ull);
+    const UINT64 h = HashPtr(res), tag = h >> 24u, f24 = eff & 0xFFFFFFull, packed = (tag << 24u) | f24;
+    const size_t base = static_cast<size_t>(h & (kSets - 1u)) * kWays;
+    const UINT64 v0 = entries_[base].load(std::memory_order_relaxed);
+    const UINT64 v1 = entries_[base + 1u].load(std::memory_order_relaxed);
     if (v0 == packed || v1 == packed) return;
     size_t target = 0u;
-    if ((v0 >> 24u) == tag) {
-        target = 0u;
-    } else if ((v1 >> 24u) == tag) {
-        target = 1u;
-    } else if (v0 == 0ull) {
-        target = 0u;
-    } else if (v1 == 0ull) {
-        target = 1u;
-    } else {
-        const UINT64 age0 = (frame24 - (v0 & 0xFFFFFFull)) & 0xFFFFFFull;
-        const UINT64 age1 = (frame24 - (v1 & 0xFFFFFFull)) & 0xFFFFFFull;
-        target = (age0 >= age1) ? 0u : 1u;
-    }
-    entries_[baseIdx + target].store(packed, std::memory_order_relaxed);
+    if ((v0 >> 24u) == tag || v0 == 0ull) target = 0u;
+    else if ((v1 >> 24u) == tag || v1 == 0ull) target = 1u;
+    else target = (((f24 - (v0 & 0xFFFFFFull)) & 0xFFFFFFull) >= ((f24 - (v1 & 0xFFFFFFull)) & 0xFFFFFFull)) ? 0u : 1u;
+    entries_[base + target].store(packed, std::memory_order_relaxed);
 }
 
-bool UmaTextureRecencyTracker::IsRecentlyTouched(
-    const ID3D12Resource* res, UINT64 curFrame, UINT64 windowFrames) const noexcept
+bool UmaTextureRecencyTracker::IsRecentlyTouched(const ID3D12Resource* res, UINT64 curFrame, UINT64 windowFrames) const noexcept
 {
-    if (!res || curFrame == 0ull) return false;
-    const UINT64 h = HashPtr(res);
-    const size_t baseIdx = static_cast<size_t>(h & (kSets - 1u)) * kWays;
-    const UINT64 tag = h >> 24u;
-    const UINT64 curFrame24 = curFrame & 0xFFFFFFull;
+    if (!res || !curFrame) return false;
+    const UINT64 h = HashPtr(res), tag = h >> 24u, f24 = curFrame & 0xFFFFFFull;
+    const size_t base = static_cast<size_t>(h & (kSets - 1u)) * kWays;
     for (size_t w = 0u; w < kWays; ++w) {
-        const UINT64 val = entries_[baseIdx + w].load(std::memory_order_relaxed);
-        if (val != 0ull && (val >> 24u) == tag &&
-            ((curFrame24 - (val & 0xFFFFFFull)) & 0xFFFFFFull) <= windowFrames) {
-            return true;
-        }
+        const UINT64 val = entries_[base + w].load(std::memory_order_relaxed);
+        if (val && (val >> 24u) == tag && ((f24 - (val & 0xFFFFFFull)) & 0xFFFFFFull) <= windowFrames) return true;
     }
     return false;
 }
@@ -1225,46 +891,26 @@ UINT64 UmaTextureRecencyTracker::HashPtr(const ID3D12Resource* res) noexcept
 
 DXGI_FORMAT TypelessFamilyForFormat(DXGI_FORMAT fmt) noexcept
 {
-    if (IsDepthOrStencilResourceFormat(fmt) || IsDepthStencilSrvViewFormat(fmt)) {
-        return DXGI_FORMAT_UNKNOWN;
-    }
-    return GetDxgiTypelessFamily(fmt);
+    return (IsDepthOrStencilResourceFormat(fmt) || IsDepthStencilSrvViewFormat(fmt))
+        ? DXGI_FORMAT_UNKNOWN : GetDxgiTypelessFamily(fmt);
 }
 
-bool TryNormalizeSmallBcDimensions(
-    D3D12_RESOURCE_DIMENSION dim,
-    DXGI_FORMAT createFmt,
-    UINT64& ioWidth,
-    UINT& ioHeight,
-    UINT effectiveMips,
-    UINT maxDimExtent) noexcept
+bool TryNormalizeSmallBcDimensions(D3D12_RESOURCE_DIMENSION dim, DXGI_FORMAT createFmt,
+                                   UINT64& ioWidth, UINT& ioHeight, UINT effectiveMips, UINT maxDimExtent) noexcept
 {
-    if (!IsBlockCompressedFormat(createFmt)) {
-        return true;
-    }
-    if (dim == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
-        return false;
-    }
-    if (ioWidth >= 4ull && ioHeight >= 4u && (ioWidth & 3ull) == 0ull && (ioHeight & 3u) == 0u) {
-        return true;
-    }
-    const UINT64 alignedW = (ioWidth + 3ull) & ~3ull;
-    const UINT alignedH = (ioHeight + 3u) & ~3u;
-    if (alignedW == 0ull || alignedW > maxDimExtent || alignedH == 0u || alignedH > maxDimExtent) {
-        return false;
-    }
+    if (!IsBlockCompressedFormat(createFmt)) return true;
+    if (dim == D3D12_RESOURCE_DIMENSION_TEXTURE1D) return false;
+    if (ioWidth >= 4ull && ioHeight >= 4u && !(ioWidth & 3ull) && !(ioHeight & 3u)) return true;
+    const UINT64 aw = (ioWidth + 3ull) & ~3ull;
+    const UINT ah = (ioHeight + 3u) & ~3u;
+    if (!aw || aw > maxDimExtent || !ah || ah > maxDimExtent) return false;
     for (UINT m = 0u; m < effectiveMips; ++m) {
-        const UINT64 origMipW = (std::max)(1ull, ioWidth >> m);
-        const UINT origMipH = (std::max)(1u, ioHeight >> m);
-        const UINT64 alnMipW = (std::max)(1ull, alignedW >> m);
-        const UINT alnMipH = (std::max)(1u, alignedH >> m);
-        if (((origMipW + 3ull) >> 2u) != ((alnMipW + 3ull) >> 2u) ||
-            ((origMipH + 3u) >> 2u) != ((alnMipH + 3u) >> 2u)) {
+        if (((((std::max)(1ull, ioWidth >> m)) + 3ull) >> 2u) != ((((std::max)(1ull, aw >> m)) + 3ull) >> 2u) ||
+            ((((std::max)(1u, ioHeight >> m)) + 3u) >> 2u) != ((((std::max)(1u, ah >> m)) + 3u) >> 2u)) {
             return false;
         }
     }
-    ioWidth = alignedW;
-    ioHeight = alignedH;
+    ioWidth = aw; ioHeight = ah;
     return true;
 }
 
@@ -1277,32 +923,28 @@ CpuUmaPurgeRegistry& CpuUmaPurgeRegistry::Instance() noexcept
 size_t CpuUmaPurgeRegistry::PurgeAtVa(UINT64 titleAddr) noexcept
 {
     if (titleAddr == 0ull) return 0u;
-    const UINT64 aliasedAddr = TranslateScarlettUmaAlias(titleAddr);
-    const UINT64 secondaryAddr = (aliasedAddr != 0ull && aliasedAddr != titleAddr) ? aliasedAddr : 0ull;
+    const UINT64 aliased = TranslateScarlettUmaAlias(titleAddr);
+    const UINT64 secondary = (aliased && aliased != titleAddr) ? aliased : 0ull;
     std::vector<CpuUmaPurgePostWork> postWork;
     size_t totalPurged = 0u;
     registry_.ForEachLocked([&](const auto& entry) noexcept {
         CpuUmaPurgePostWork work{};
-        const size_t purged = entry.fn(entry.owner, titleAddr, secondaryAddr, work);
+        const size_t purged = entry.fn(entry.owner, titleAddr, secondary, work);
         if (purged > 0u) {
             totalPurged += purged;
-            try {
-                postWork.push_back(std::move(work));
-            } catch (...) {
-            }
+            try { postWork.push_back(std::move(work)); } catch (...) {}
         }
     });
     for (auto& work : postWork) {
-        if (work.evictionFn) {
-            for (const auto& res : work.evictedKeepAlive) {
-                if (res) work.evictionFn(work.evictionCtx, res.Get());
-            }
+        if (work.evictionFn && !work.evictedKeepAlive.empty()) {
+            ScarlettDescriptorBridge::ScopedEvictionEpochBatch epochBatch;
+            for (const auto& res : work.evictedKeepAlive) if (res) work.evictionFn(work.evictionCtx, res.Get());
         }
+        for (const auto& res : work.evictedKeepAlive) if (res) UmaReservedTilePool::Instance().ReleaseTexture(res.Get(), work.budget);
+        for (const auto& res : work.droppedRetired) if (res) UmaReservedTilePool::Instance().ReleaseTexture(res.Get(), work.budget);
         work.evictedKeepAlive.clear();
         work.droppedRetired.clear();
-        if (work.droppedTexBytes > 0ull && work.pruneDevice) {
-            PlacedUmaTextureHeapPool::Instance().PruneExpired(work.pruneDevice);
-        }
+        if (work.droppedTexBytes > 0ull && work.pruneDevice) PlacedUmaTextureHeapPool::Instance().PruneExpired(work.pruneDevice);
         if (work.budget) {
             if (work.droppedTexBytes > 0ull) work.budget->RecordSrvTextureFree(work.droppedTexBytes);
             if (work.droppedBufBytes > 0ull) work.budget->RecordStagingFree(work.droppedBufBytes);
@@ -1311,10 +953,7 @@ size_t CpuUmaPurgeRegistry::PurgeAtVa(UINT64 titleAddr) noexcept
     return totalPurged;
 }
 
-size_t PurgeCpuUmaTextureAtVa(UINT64 titleAddr) noexcept
-{
-    return CpuUmaPurgeRegistry::Instance().PurgeAtVa(titleAddr);
-}
+size_t PurgeCpuUmaTextureAtVa(UINT64 titleAddr) noexcept { return CpuUmaPurgeRegistry::Instance().PurgeAtVa(titleAddr); }
 
 StreamingRecheckResolverRegistry& StreamingRecheckResolverRegistry::Instance() noexcept
 {
@@ -1323,12 +962,8 @@ StreamingRecheckResolverRegistry& StreamingRecheckResolverRegistry::Instance() n
 }
 
 void StreamingRecheckResolverRegistry::RunForOwner(
-    void* owner,
-    UINT64 curFrameIndex,
-    UINT64 curXmemGen,
-    UINT64 nowMs,
-    std::vector<UINT64>& outRebindTitleVas,
-    StreamingRecheckTelemetry& outTelemetry) noexcept
+    void* owner, UINT64 curFrameIndex, UINT64 curXmemGen, UINT64 nowMs,
+    std::vector<UINT64>& outRebindTitleVas, StreamingRecheckTelemetry& outTelemetry) noexcept
 {
     if (!owner) return;
     FlushUmaBufferSlabPoolDetachedForOwner(owner);
@@ -1338,281 +973,158 @@ void StreamingRecheckResolverRegistry::RunForOwner(
 }
 
 HRESULT PrepareDeferredUmaTextureRequest(
-    const void* owner,
-    const DeferredUmaTextureDesc& desc,
-    UINT maxTexDim,
-    UINT max3dDim,
-    UINT maxDepthOrArray,
-    bool clampToMaxMips,
-    bool normalizeSmallBc,
-    PreparedDeferredUmaRequest& out) noexcept
+    const void* owner, const DeferredUmaTextureDesc& desc, UINT maxTexDim, UINT max3dDim,
+    UINT maxDepthOrArray, bool clampToMaxMips, bool normalizeSmallBc, PreparedDeferredUmaRequest& out) noexcept
 {
     out = {};
     const D3D12_RESOURCE_DIMENSION expectedDim =
-        (desc.expectedDim != D3D12_RESOURCE_DIMENSION_UNKNOWN)
-            ? desc.expectedDim
-            : desc.scarlettDesc.Dimension;
-    UINT64 resWidth = desc.scarlettDesc.Width ? desc.scarlettDesc.Width : static_cast<UINT64>(desc.width);
-    UINT resHeight = desc.scarlettDesc.Height ? desc.scarlettDesc.Height : desc.height;
-    const UINT16 resDepthOrArray =
-        desc.scarlettDesc.DepthOrArraySize ? desc.scarlettDesc.DepthOrArraySize : desc.depthOrArray;
-    const UINT16 rawEffectiveMips = desc.scarlettDesc.MipLevels ? desc.scarlettDesc.MipLevels : desc.mipLevels;
-    const UINT maxDimExtent = (expectedDim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? max3dDim : maxTexDim;
-    if (desc.titleAddr == 0u ||
-        desc.createFmt == DXGI_FORMAT_UNKNOWN ||
-        (expectedDim != D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
-         expectedDim != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+        (desc.expectedDim != D3D12_RESOURCE_DIMENSION_UNKNOWN) ? desc.expectedDim : desc.scarlettDesc.Dimension;
+    UINT64 resW = desc.scarlettDesc.Width ? desc.scarlettDesc.Width : static_cast<UINT64>(desc.width);
+    UINT resH = desc.scarlettDesc.Height ? desc.scarlettDesc.Height : desc.height;
+    const UINT16 resD = desc.scarlettDesc.DepthOrArraySize ? desc.scarlettDesc.DepthOrArraySize : desc.depthOrArray;
+    const UINT16 rawMips = desc.scarlettDesc.MipLevels ? desc.scarlettDesc.MipLevels : desc.mipLevels;
+    const UINT maxExt = (expectedDim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? max3dDim : maxTexDim;
+    if (!desc.titleAddr || desc.createFmt == DXGI_FORMAT_UNKNOWN ||
+        (expectedDim != D3D12_RESOURCE_DIMENSION_TEXTURE1D && expectedDim != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
          expectedDim != D3D12_RESOURCE_DIMENSION_TEXTURE3D) ||
-        resWidth == 0ull || resWidth > maxDimExtent ||
-        resHeight == 0u || resHeight > maxDimExtent ||
-        resDepthOrArray == 0u || resDepthOrArray > maxDepthOrArray ||
-        rawEffectiveMips == 0u || rawEffectiveMips > XG_MAX_MIPS) {
+        !resW || resW > maxExt || !resH || resH > maxExt || !resD || resD > maxDepthOrArray ||
+        !rawMips || rawMips > XG_MAX_MIPS || (expectedDim == D3D12_RESOURCE_DIMENSION_TEXTURE1D && resH != 1u)) {
         return E_INVALIDARG;
     }
-    if (expectedDim == D3D12_RESOURCE_DIMENSION_TEXTURE1D && resHeight != 1u) {
-        return E_INVALIDARG;
-    }
-    UINT16 effectiveMips = rawEffectiveMips;
+    UINT16 effMips = rawMips;
     if (clampToMaxMips) {
-        const UINT maxExtent = (std::max)({
-            static_cast<UINT>(resWidth),
-            resHeight,
-            (expectedDim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? static_cast<UINT>(resDepthOrArray) : 1u});
-        const UINT maxMips = (std::min)(
-            static_cast<UINT>(std::bit_width(maxExtent)),
-            static_cast<UINT>(XG_MAX_MIPS));
-        effectiveMips = static_cast<UINT16>(
-            (std::min)(static_cast<UINT>(rawEffectiveMips), maxMips));
-        if (effectiveMips == 0u) {
-            return E_INVALIDARG;
-        }
+        const UINT ext = (std::max)({static_cast<UINT>(resW), resH,
+            (expectedDim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? static_cast<UINT>(resD) : 1u});
+        effMips = static_cast<UINT16>((std::min)({static_cast<UINT>(rawMips),
+            static_cast<UINT>(std::bit_width(ext)), static_cast<UINT>(XG_MAX_MIPS)}));
+        if (!effMips) return E_INVALIDARG;
     }
-    if (normalizeSmallBc) {
-        if (!TryNormalizeSmallBcDimensions(
-                expectedDim, desc.createFmt, resWidth, resHeight, effectiveMips, maxDimExtent)) {
-            return E_INVALIDARG;
-        }
-    } else {
-        TryNormalizeSmallBcDimensions(
-            expectedDim, desc.createFmt, resWidth, resHeight, effectiveMips, maxDimExtent);
+    if (!TryNormalizeSmallBcDimensions(expectedDim, desc.createFmt, resW, resH, effMips, maxExt) && normalizeSmallBc) {
+        return E_INVALIDARG;
     }
-
-    D3D12_RESOURCE_DESC resolvedScarlettDesc = desc.scarlettDesc;
-    resolvedScarlettDesc.Alignment = StripDeferredSubsetViewAlignment(resolvedScarlettDesc.Alignment);
-    resolvedScarlettDesc.Dimension = expectedDim;
-    resolvedScarlettDesc.Width = resWidth;
-    resolvedScarlettDesc.Height = resHeight;
-    resolvedScarlettDesc.DepthOrArraySize = resDepthOrArray;
-    resolvedScarlettDesc.MipLevels = effectiveMips;
-    if (resolvedScarlettDesc.Format == DXGI_FORMAT_UNKNOWN) {
-        resolvedScarlettDesc.Format = desc.createFmt;
-    }
-    if (resolvedScarlettDesc.SampleDesc.Count == 0u) {
-        resolvedScarlettDesc.SampleDesc = {1u, 0u};
-    }
-    if (resolvedScarlettDesc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN) {
-        const rdna2::Format fmtInfo = rdna2::describe(resolvedScarlettDesc.Format);
+    D3D12_RESOURCE_DESC resolved = desc.scarlettDesc;
+    resolved.Alignment = StripDeferredSubsetViewAlignment(resolved.Alignment);
+    resolved.Dimension = expectedDim; resolved.Width = resW; resolved.Height = resH;
+    resolved.DepthOrArraySize = resD; resolved.MipLevels = effMips;
+    if (resolved.Format == DXGI_FORMAT_UNKNOWN) resolved.Format = desc.createFmt;
+    if (resolved.SampleDesc.Count == 0u) resolved.SampleDesc = {1u, 0u};
+    if (resolved.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN) {
+        const rdna2::Format fmtInfo = rdna2::describe(resolved.Format);
         if (fmtInfo.bytes && fmtInfo.texels) {
-            const XG_SWIZZLE_MODE resolvedMode = ResolveScarlettSwizzleMode(resolvedScarlettDesc, fmtInfo);
-            resolvedScarlettDesc.Layout = (resolvedMode == XG_SWIZZLE_MODE_LINEAR)
+            const XG_SWIZZLE_MODE mode = ResolveScarlettSwizzleMode(resolved, fmtInfo);
+            resolved.Layout = (mode == XG_SWIZZLE_MODE_LINEAR)
                 ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR
-                : static_cast<D3D12_TEXTURE_LAYOUT>(
-                      kExplicitSwizzleFlag + static_cast<UINT>(resolvedMode));
+                : static_cast<D3D12_TEXTURE_LAYOUT>(kExplicitSwizzleFlag + static_cast<UINT>(mode));
         }
     }
-    out.expectedDim = expectedDim;
-    out.resWidth = resWidth;
-    out.resHeight = resHeight;
-    out.resDepthOrArray = resDepthOrArray;
-    out.effectiveMips = effectiveMips;
-    out.resolvedScarlettDesc = resolvedScarlettDesc;
-    out.lookupKey = UmaTextureLookupKey{
-        owner,
-        desc.titleAddr,
-        static_cast<UINT>(expectedDim),
-        static_cast<UINT>(resWidth),
-        resHeight,
-        resDepthOrArray,
-        effectiveMips,
-        static_cast<UINT>(desc.createFmt),
-        static_cast<UINT>(resolvedScarlettDesc.Format),
-        static_cast<UINT>(resolvedScarlettDesc.Layout)};
+    out = PreparedDeferredUmaRequest{expectedDim, resW, resH, resD, effMips, resolved,
+        UmaTextureLookupKey{owner, desc.titleAddr, static_cast<UINT>(expectedDim), static_cast<UINT>(resW),
+                            resH, resD, effMips, static_cast<UINT>(desc.createFmt),
+                            static_cast<UINT>(resolved.Format), static_cast<UINT>(resolved.Layout)}};
     return S_OK;
 }
 
-void ResolveUmaProbeAddressWithAlias(
-    UINT64 titleAddr, size_t probeBytes, UINT64& outProbeVa, bool& outReadable) noexcept
+void ResolveUmaProbeAddressWithAlias(UINT64 titleAddr, size_t probeBytes, UINT64& outProbeVa, bool& outReadable) noexcept
 {
-    const auto fullProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(titleAddr, probeBytes);
-    outProbeVa = fullProbe.cpuVa ? fullProbe.cpuVa : titleAddr;
-    outReadable = fullProbe.readable;
+    const auto p = uma_upload::QueryUmaRangeStateZeroExcept(titleAddr, probeBytes);
+    outProbeVa = p.cpuVa ? p.cpuVa : titleAddr;
+    outReadable = p.readable;
     if (!outReadable) {
-        const UINT64 aliased = TranslateScarlettUmaAlias(titleAddr);
-        if (aliased != 0ull && aliased != titleAddr) {
-            const auto aliasProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(aliased, probeBytes);
-            if (aliasProbe.readable) {
-                outProbeVa = aliasProbe.cpuVa ? aliasProbe.cpuVa : aliased;
-                outReadable = true;
-            }
+        if (const UINT64 aliased = TranslateScarlettUmaAlias(titleAddr); aliased && aliased != titleAddr) {
+            const auto ap = uma_upload::QueryUmaRangeStateZeroExcept(aliased, probeBytes);
+            if (ap.readable) { outProbeVa = ap.cpuVa ? ap.cpuVa : aliased; outReadable = true; }
         }
     }
 }
 
-bool ProbeInitialUmaResidencyWithAlias(
-    UINT64 titleAddr,
-    size_t minResidentBytes,
-    UINT64& outReadableAddr,
-    bool& outIsReservedStreaming) noexcept
+bool ProbeInitialUmaResidencyWithAlias(UINT64 titleAddr, size_t minResidentBytes,
+                                       UINT64& outReadableAddr, bool& outIsReservedStreaming) noexcept
 {
-    const auto minProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(titleAddr, minResidentBytes);
-    outReadableAddr = minProbe.cpuVa ? minProbe.cpuVa : titleAddr;
+    const auto p = uma_upload::QueryUmaRangeStateZeroExcept(titleAddr, minResidentBytes);
+    outReadableAddr = p.cpuVa ? p.cpuVa : titleAddr;
     outIsReservedStreaming = false;
-    if (minProbe.readable) {
-        return true;
-    }
-    if (minProbe.state == MEM_RESERVE) {
-        outIsReservedStreaming = true;
-        return true;
-    }
-    const UINT64 aliasedAddr = TranslateScarlettUmaAlias(titleAddr);
-    if (aliasedAddr != titleAddr) {
-        const auto aliasProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(aliasedAddr, minResidentBytes);
-        if (aliasProbe.readable) {
-            outReadableAddr = aliasProbe.cpuVa ? aliasProbe.cpuVa : aliasedAddr;
-            return true;
-        }
-        if (aliasProbe.state == MEM_RESERVE) {
-            outReadableAddr = aliasedAddr;
-            outIsReservedStreaming = true;
-            return true;
-        }
+    if (p.readable) return true;
+    if (p.state == MEM_RESERVE) { outIsReservedStreaming = true; return true; }
+    if (const UINT64 aliased = TranslateScarlettUmaAlias(titleAddr); aliased != titleAddr) {
+        const auto ap = uma_upload::QueryUmaRangeStateZeroExcept(aliased, minResidentBytes);
+        if (ap.readable) { outReadableAddr = ap.cpuVa ? ap.cpuVa : aliased; return true; }
+        if (ap.state == MEM_RESERVE) { outReadableAddr = aliased; outIsReservedStreaming = true; return true; }
     }
     return false;
 }
 
 void RefreshFullRangeUmaTextureCoherency(
-    ID3D12Device& device,
-    ID3D12Resource& tex,
-    const UmaTextureCoherencyEntry& cohEntry,
-    UINT64 probeVa,
-    UINT minResidentMip,
-    bool fullDigest,
-    bool forceReuploadOnDirty,
-    UINT64 curCohFrame,
-    uint64_t curXcrdapiEpoch,
+    ID3D12Device& device, ID3D12Resource& tex, const UmaTextureCoherencyEntry& cohEntry,
+    UINT64 probeVa, UINT minResidentMip, bool fullDigest, bool forceReuploadOnDirty,
+    UINT64 curCohFrame, uint64_t curXcrdapiEpoch,
     HRESULT (*reuploadFn)(void*, ID3D12Device&, ID3D12Resource&, const D3D12_RESOURCE_DESC&, const void*) noexcept,
-    void* reuploadCtx,
-    bool* outReuploaded) noexcept
+    void* reuploadCtx, bool* outReuploaded) noexcept
 {
-    if (outReuploaded) {
-        *outReuploaded = false;
-    }
-    uint64_t curLo = 0ull;
-    uint64_t curHi = 0ull;
-    if (!SafeHashUmaBytes128(probeVa, cohEntry.totalBytes, fullDigest, curLo, curHi)) {
-        return;
-    }
-    const bool needsReupload =
-        forceReuploadOnDirty ||
-        (cohEntry.minUploadedMip > 0u) ||
-        (cohEntry.minUploadedMip > minResidentMip) ||
-        !cohEntry.hasDigest ||
-        (curLo != cohEntry.digestLo) ||
-        (curHi != cohEntry.digestHi);
+    if (outReuploaded) *outReuploaded = false;
+    uint64_t curLo = 0ull, curHi = 0ull;
+    if (!SafeHashUmaBytes128(probeVa, cohEntry.totalBytes, fullDigest, curLo, curHi)) return;
+    const bool needsReupload = forceReuploadOnDirty || cohEntry.minUploadedMip > 0u ||
+        cohEntry.minUploadedMip > minResidentMip || !cohEntry.hasDigest ||
+        curLo != cohEntry.digestLo || curHi != cohEntry.digestHi;
     if (needsReupload) {
-        HRESULT reuploadHr = E_FAIL;
+        HRESULT hr = E_FAIL;
         if (reuploadFn) {
-            reuploadHr = reuploadFn(
-                reuploadCtx, device, tex, cohEntry.resolvedScarlettDesc,
-                reinterpret_cast<const void*>(static_cast<UINT_PTR>(probeVa)));
-            if (cohEntry.uploaded && reuploadHr == S_FALSE) {
-                if (reuploadFn == &ScarlettUmaUploader::UploadTextureCallback && reuploadCtx != nullptr) {
-                    reuploadHr = static_cast<ScarlettUmaUploader*>(reuploadCtx)->UploadTextureNow(
-                        tex, cohEntry.resolvedScarlettDesc,
-                        reinterpret_cast<const void*>(static_cast<UINT_PTR>(probeVa)),
-                        D3D12_RESOURCE_STATE_COMMON, false);
-                } else {
-                    reuploadHr = E_NOTIMPL;
-                }
+            hr = reuploadFn(reuploadCtx, device, tex, cohEntry.resolvedScarlettDesc,
+                            reinterpret_cast<const void*>(static_cast<UINT_PTR>(probeVa)));
+            if (cohEntry.uploaded && hr == S_FALSE) {
+                hr = (reuploadFn == &ScarlettUmaUploader::UploadTextureCallback && reuploadCtx)
+                    ? static_cast<ScarlettUmaUploader*>(reuploadCtx)->UploadTextureNow(
+                          tex, cohEntry.resolvedScarlettDesc, reinterpret_cast<const void*>(static_cast<UINT_PTR>(probeVa)),
+                          D3D12_RESOURCE_STATE_COMMON, false)
+                    : E_NOTIMPL;
             }
         }
-        if (SUCCEEDED(reuploadHr)) {
-            if (outReuploaded) {
-                *outReuploaded = (reuploadHr == S_OK);
-            }
+        if (SUCCEEDED(hr)) {
+            if (outReuploaded) *outReuploaded = (hr == S_OK);
             UmaTextureCoherencyCache::Instance().UpdateIfPresent(
-                &tex, true, curLo, curHi,
-                (reuploadHr == S_OK) ? 0u : minResidentMip,
-                (reuploadHr == S_OK || cohEntry.uploaded),
-                curCohFrame, curXcrdapiEpoch);
+                &tex, true, curLo, curHi, (hr == S_OK) ? 0u : minResidentMip,
+                (hr == S_OK || cohEntry.uploaded), curCohFrame, curXcrdapiEpoch);
         }
-    } else if ((curCohFrame != 0ull && curCohFrame != cohEntry.lastCheckedFrame) ||
+    } else if ((curCohFrame && curCohFrame != cohEntry.lastCheckedFrame) ||
                (curXcrdapiEpoch != UINT64_MAX && curXcrdapiEpoch != cohEntry.xcrdapiWriteEpoch)) {
         UmaTextureCoherencyCache::Instance().NoteCheckedFrame(&tex, curCohFrame, curXcrdapiEpoch);
     }
 }
 
 void UploadPartialResidentUmaMipsCoherency(
-    ID3D12Resource& tex,
-    const UmaTextureCoherencyEntry& cohEntry,
-    const ScarlettTextureLayout& cohLayout,
-    UINT64 minProbeVa,
-    UINT minResidentMip,
-    UINT newMinUploadedMip,
-    bool fullDigest,
-    bool allowZeroWhenPreviouslyUploaded,
-    bool requireDigestChangeCheck,
-    UINT64 curCohFrame,
-    uint64_t curXcrdapiEpoch,
+    ID3D12Resource& tex, const UmaTextureCoherencyEntry& cohEntry, const ScarlettTextureLayout& cohLayout,
+    UINT64 minProbeVa, UINT minResidentMip, UINT newMinUploadedMip, bool fullDigest,
+    bool allowZeroWhenPreviouslyUploaded, bool requireDigestChangeCheck,
+    UINT64 curCohFrame, uint64_t curXcrdapiEpoch,
     HRESULT (*reuploadFn)(void*, ID3D12Device&, ID3D12Resource&, const D3D12_RESOURCE_DESC&, const void*) noexcept,
-    void* reuploadCtx,
-    bool* outReuploaded) noexcept
+    void* reuploadCtx, bool* outReuploaded) noexcept
 {
-    if (outReuploaded) {
-        *outReuploaded = false;
-    }
-    if (reuploadFn != &ScarlettUmaUploader::UploadTextureCallback || reuploadCtx == nullptr) {
-        return;
-    }
+    if (outReuploaded) *outReuploaded = false;
+    if (reuploadFn != &ScarlettUmaUploader::UploadTextureCallback || !reuploadCtx) return;
     std::vector<std::byte> residentBuf;
     bool anyNonZero = false;
-    if (!ReadResidentMipsIntoBuffer(cohLayout, minProbeVa, minResidentMip, residentBuf, anyNonZero)) {
+    if (!ReadResidentMipsIntoBuffer(cohLayout, minProbeVa, minResidentMip, residentBuf, anyNonZero) ||
+        (!anyNonZero && !(allowZeroWhenPreviouslyUploaded && cohEntry.uploaded))) {
         return;
     }
-    if (!anyNonZero && !(allowZeroWhenPreviouslyUploaded && cohEntry.uploaded)) {
-        return;
-    }
-    uint64_t curLo = 0ull;
-    uint64_t curHi = 0ull;
+    uint64_t curLo = 0ull, curHi = 0ull;
     const bool hashed = SafeHashUmaBytes128(
-        reinterpret_cast<UINT64>(residentBuf.data()),
-        static_cast<UINT64>(residentBuf.size()), fullDigest, curLo, curHi);
-    if (requireDigestChangeCheck) {
-        if (!hashed ||
-            (cohEntry.hasDigest && curLo == cohEntry.digestLo && curHi == cohEntry.digestHi &&
-             cohEntry.minUploadedMip <= minResidentMip)) {
-            return;
-        }
+        reinterpret_cast<UINT64>(residentBuf.data()), static_cast<UINT64>(residentBuf.size()), fullDigest, curLo, curHi);
+    if (requireDigestChangeCheck &&
+        (!hashed || (cohEntry.hasDigest && curLo == cohEntry.digestLo && curHi == cohEntry.digestHi && cohEntry.minUploadedMip <= minResidentMip))) {
+        return;
     }
-    const HRESULT partHr = static_cast<ScarlettUmaUploader*>(reuploadCtx)->UploadTextureNow(
-        tex, cohEntry.resolvedScarlettDesc, residentBuf.data(),
-        D3D12_RESOURCE_STATE_COMMON, !cohEntry.uploaded);
-    if (SUCCEEDED(partHr)) {
-        if (outReuploaded) {
-            *outReuploaded = (partHr == S_OK);
-        }
+    const HRESULT hr = static_cast<ScarlettUmaUploader*>(reuploadCtx)->UploadTextureNow(
+        tex, cohEntry.resolvedScarlettDesc, residentBuf.data(), D3D12_RESOURCE_STATE_COMMON, !cohEntry.uploaded);
+    if (SUCCEEDED(hr)) {
+        if (outReuploaded) *outReuploaded = (hr == S_OK);
         UmaTextureCoherencyCache::Instance().UpdateIfPresent(
-            &tex, hashed, curLo, curHi, newMinUploadedMip,
-            (partHr == S_OK || cohEntry.uploaded),
-            curCohFrame, curXcrdapiEpoch);
+            &tex, hashed, curLo, curHi, newMinUploadedMip, (hr == S_OK || cohEntry.uploaded), curCohFrame, curXcrdapiEpoch);
     }
 }
 
 } // namespace srv_backing
 
-size_t PurgeCpuUmaTextureAtVa(UINT64 titleAddr) noexcept
-{
-    return srv_backing::PurgeCpuUmaTextureAtVa(titleAddr);
-}
+size_t PurgeCpuUmaTextureAtVa(UINT64 titleAddr) noexcept { return srv_backing::PurgeCpuUmaTextureAtVa(titleAddr); }
 
 } // namespace pc_compat

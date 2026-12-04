@@ -1,9 +1,9 @@
 #include "rdna2_detile_cs.h"
 #include "compute_wave32_dxil.h"
 
-#include "../scarlett_vram_budget.h"
 #include "../scarlett_fence_wait.h"
-#include "../memory/scarlett_resource_pool_core.h"
+#include "../scarlett_vram_budget.h"
+#include "../srv_backing/uma_reserved_tile_pool.h"
 #include "../translated/translated_runtime_helpers.h"
 #include "../uma_upload/uma_subresource_transfer.h"
 #include "../uma_upload/uma_texture_transfer_plan.h"
@@ -13,12 +13,9 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
-#include <chrono>
 #include <cstring>
 #include <cwchar>
 #include <new>
-#include <string>
 #include <utility>
 #include <vector>
 
@@ -28,17 +25,41 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
-constexpr UINT64 AlignUpU64(UINT64 value, UINT64 alignment) noexcept
+constexpr UINT64 AlignUpU64(UINT64 v, UINT64 align) noexcept
 {
-    return (value + alignment - 1ull) & ~(alignment - 1ull);
+    return (v + align - 1ull) & ~(align - 1ull);
 }
 
-void TrackDetileObjectVram(ID3D12Object* obj, UINT64 bytes, bool isStaging) noexcept
+pool_core::PooledBufferRecycler::Config MakeUploadRecyclerConfig() noexcept
 {
-    pc_compat::pool_core::AttachVramBudgetTag(
-        obj, bytes,
-        isStaging ? pc_compat::pool_core::PoolBudgetKind::Staging
-                  : pc_compat::pool_core::PoolBudgetKind::Internal);
+    pool_core::PooledBufferRecycler::Config cfg{};
+    cfg.heapType = D3D12_HEAP_TYPE_UPLOAD;
+    cfg.initialState = D3D12_RESOURCE_STATE_GENERIC_READ;
+    cfg.resourceFlags = D3D12_RESOURCE_FLAG_NONE;
+    cfg.persistentMap = true;
+    cfg.policy.maxEntries = 16u;
+    cfg.policy.maxTotalBytes = 32ull * 1024ull * 1024ull;
+    cfg.policy.maxEntryBytes = 8ull * 1024ull * 1024ull;
+    cfg.policy.bucketAlignBytes = 64ull * 1024ull;
+    cfg.policy.maxReuseMultiplier = 4u;
+    cfg.policy.budgetKind = pool_core::PoolBudgetKind::Staging;
+    return cfg;
+}
+
+pool_core::PooledBufferRecycler::Config MakeUavRecyclerConfig() noexcept
+{
+    pool_core::PooledBufferRecycler::Config cfg{};
+    cfg.heapType = D3D12_HEAP_TYPE_DEFAULT;
+    cfg.initialState = D3D12_RESOURCE_STATE_COMMON;
+    cfg.resourceFlags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    cfg.persistentMap = false;
+    cfg.policy.maxEntries = 16u;
+    cfg.policy.maxTotalBytes = 32ull * 1024ull * 1024ull;
+    cfg.policy.maxEntryBytes = 8ull * 1024ull * 1024ull;
+    cfg.policy.bucketAlignBytes = 64ull * 1024ull;
+    cfg.policy.maxReuseMultiplier = 4u;
+    cfg.policy.budgetKind = pool_core::PoolBudgetKind::Internal;
+    return cfg;
 }
 
 // Clean-room cs_5_0 compute shader for RDNA2 1D/2D/Array/Cube/3D swizzle detiling.
@@ -71,7 +92,7 @@ cbuffer DetileParams : register(b0)
     uint g_slabStrideBytes;
     uint g_xorArraySlice;
     uint2 g_xorPadding;
-    uint4 g_xorMasks[4]; // two 16-bit contributions per dword, X/Y/Z at words 0/6/12
+    uint4 g_xorMasks[4];
 };
 
 ByteAddressBuffer g_src : register(t0);
@@ -89,8 +110,6 @@ uint EncodeBitsBranchless(uint coord, uint packedBits)
     return encoded;
 }
 
-// Constant register components, not a dynamically indexed cbuffer vector.
-// FXC otherwise introduces a potentially uninitialized temporary in cs_5_0.
 uint XorPair(uint coord, uint masks)
 {
     return ((0u - (coord & 1u)) & (masks & 0xFFFFu)) ^
@@ -174,37 +193,26 @@ void main(uint3 dtid : SV_DispatchThreadID)
 {
     uint y = dtid.y;
     uint z = dtid.z;
-    if (y >= g_heightElems || z >= g_depthSlices)
-    {
-        return;
-    }
+    if (y >= g_heightElems || z >= g_depthSlices) return;
 
     uint elemBytes = g_elemBytesAndFlags & 0xFFu;
     uint is3d = (g_elemBytesAndFlags & 0x100u);
     uint expandB4G4R4A4 = (g_elemBytesAndFlags & 0x200u);
     uint isThin3d = (g_elemBytesAndFlags & 0x400u);
     uint dstRowBase = z * g_dstSlicePitch + y * g_dstRowPitch;
-    uint yzBaseElems = 0u;
-    uint yzBits = 0u;
-    uint tileElems = 0u;
-    uint xc = 0u;
-    uint slabBaseBytes = 0u;
+    uint yzBaseElems = 0u, yzBits = 0u, tileElems = 0u, xc = 0u, slabBaseBytes = 0u;
     bool addrValid = ComputeYzBaseElems(y, z, is3d, isThin3d, yzBaseElems, yzBits, tileElems, xc, slabBaseBytes);
 
     if (expandB4G4R4A4 != 0u)
     {
         uint x = dtid.x;
-        if (x >= g_widthElems)
-        {
-            return;
-        }
+        if (x >= g_widthElems) return;
         uint dstOff = dstRowBase + x * 4u;
         if (dstOff <= g_dstLimitBytes && (g_dstLimitBytes - dstOff) >= 4u)
         {
             uint srcOff = addrValid ? ComputeSrcByteOffsetFromYz(x, yzBaseElems, yzBits, tileElems, xc, 2u, slabBaseBytes) : 0xFFFFFFFFu;
             uint packed = (srcOff <= g_srcLimitBytes && (g_srcLimitBytes - srcOff) >= 2u)
-                ? ((g_src.Load(srcOff & ~3u) >> ((srcOff & 2u) * 8u)) & 0xFFFFu)
-                : 0u;
+                ? ((g_src.Load(srcOff & ~3u) >> ((srcOff & 2u) * 8u)) & 0xFFFFu) : 0u;
             uint b4 = (packed >> 0u) & 0xFu;
             uint g4 = (packed >> 4u) & 0xFu;
             uint r4 = (packed >> 8u) & 0xFu;
@@ -219,51 +227,39 @@ void main(uint3 dtid : SV_DispatchThreadID)
     else if (elemBytes == 16u)
     {
         uint x = dtid.x;
-        if (x >= g_widthElems)
-        {
-            return;
-        }
+        if (x >= g_widthElems) return;
         uint dstOff = dstRowBase + x * 16u;
         if (dstOff <= g_dstLimitBytes && (g_dstLimitBytes - dstOff) >= 16u)
         {
             uint srcOff = addrValid ? ComputeSrcByteOffsetFromYz(x, yzBaseElems, yzBits, tileElems, xc, 16u, slabBaseBytes) : 0xFFFFFFFFu;
             uint4 val = (srcOff <= g_srcLimitBytes && (g_srcLimitBytes - srcOff) >= 16u)
-                ? g_src.Load4(srcOff)
-                : uint4(0u, 0u, 0u, 0u);
+                ? g_src.Load4(srcOff) : uint4(0u, 0u, 0u, 0u);
             g_dst.Store4(dstOff, val);
         }
     }
     else if (elemBytes == 8u)
     {
         uint x = dtid.x;
-        if (x >= g_widthElems)
-        {
-            return;
-        }
+        if (x >= g_widthElems) return;
         uint dstOff = dstRowBase + x * 8u;
         if (dstOff <= g_dstLimitBytes && (g_dstLimitBytes - dstOff) >= 8u)
         {
             uint srcOff = addrValid ? ComputeSrcByteOffsetFromYz(x, yzBaseElems, yzBits, tileElems, xc, 8u, slabBaseBytes) : 0xFFFFFFFFu;
             uint2 val = (srcOff <= g_srcLimitBytes && (g_srcLimitBytes - srcOff) >= 8u)
-                ? g_src.Load2(srcOff)
-                : uint2(0u, 0u);
+                ? g_src.Load2(srcOff) : uint2(0u, 0u);
             g_dst.Store2(dstOff, val);
         }
     }
     else if (elemBytes == 4u)
     {
         uint x = dtid.x;
-        if (x >= g_widthElems)
-        {
-            return;
-        }
+        if (x >= g_widthElems) return;
         uint dstOff = dstRowBase + x * 4u;
         if (dstOff <= g_dstLimitBytes && (g_dstLimitBytes - dstOff) >= 4u)
         {
             uint srcOff = addrValid ? ComputeSrcByteOffsetFromYz(x, yzBaseElems, yzBits, tileElems, xc, 4u, slabBaseBytes) : 0xFFFFFFFFu;
             uint val = (srcOff <= g_srcLimitBytes && (g_srcLimitBytes - srcOff) >= 4u)
-                ? g_src.Load(srcOff)
-                : 0u;
+                ? g_src.Load(srcOff) : 0u;
             g_dst.Store(dstOff, val);
         }
     }
@@ -271,10 +267,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     {
         uint wordX = dtid.x;
         uint x0 = wordX * 2u;
-        if (x0 >= g_widthElems)
-        {
-            return;
-        }
+        if (x0 >= g_widthElems) return;
         uint dstOff = dstRowBase + wordX * 4u;
         if (dstOff <= g_dstLimitBytes && (g_dstLimitBytes - dstOff) >= 4u)
         {
@@ -301,10 +294,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     {
         uint wordX = dtid.x;
         uint x0 = wordX * 4u;
-        if (x0 >= g_widthElems)
-        {
-            return;
-        }
+        if (x0 >= g_widthElems) return;
         uint dstOff = dstRowBase + wordX * 4u;
         if (dstOff <= g_dstLimitBytes && (g_dstLimitBytes - dstOff) >= 4u)
         {
@@ -320,11 +310,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     if (sk < g_srcLimitBytes)
                     {
                         uint aligned = sk & ~3u;
-                        if (aligned != cachedAligned)
-                        {
-                            cachedAligned = aligned;
-                            cachedWord = g_src.Load(aligned);
-                        }
+                        if (aligned != cachedAligned) { cachedAligned = aligned; cachedWord = g_src.Load(aligned); }
                         uint bk = (cachedWord >> ((sk & 3u) * 8u)) & 0xFFu;
                         packed |= (bk << (k * 8u));
                     }
@@ -336,80 +322,31 @@ void main(uint3 dtid : SV_DispatchThreadID)
 }
 )hlsl";
 
-struct CompiledDetileBytecode {
-    HRESULT status = E_FAIL;
-    std::vector<uint8_t> bytecode;
-};
-
-const CompiledDetileBytecode& GetCompiledDetileBytecode() noexcept
-{
-    static const CompiledDetileBytecode kCached = []() noexcept -> CompiledDetileBytecode {
-        CompiledDetileBytecode out{};
-        constexpr UINT kCompileFlags =
-            D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_WARNINGS_ARE_ERRORS;
-        if (translated_detail::CompileOrLoadCachedDxbc(
-                "rdna2_detile_cs50",
-                kRdna2DetileHlsl,
-                sizeof(kRdna2DetileHlsl) - 1u,
-                "main",
-                "cs_5_0",
-                kCompileFlags,
-                nullptr,
-                out.bytecode)) {
-            out.status = S_OK;
-        } else {
-            out.status = E_FAIL;
-        }
-        return out;
-    }();
-    return kCached;
-}
-
 constexpr UINT32 kDetileFlag3D = 0x100u;
 constexpr UINT32 kDetileFlagExpandB4G4R4A4 = 0x200u;
 constexpr UINT32 kDetileFlagThin3D = 0x400u;
 constexpr UINT32 kDetileFlagXor = 0x800u;
 
 struct DetileRootConstants {
-    UINT32 widthElems = 0u;
-    UINT32 heightElems = 0u;
-    UINT32 dstRowPitch = 0u;
-    UINT32 tilesX = 0u;
-    UINT32 tilesY = 0u;
-    UINT32 inMipTail = 0u;
-    UINT32 srcLimitBytes = 0u;
-    UINT32 dstLimitBytes = 0u;
-    UINT32 depthSlices = 1u;
-    UINT32 dstSlicePitch = 0u;
+    UINT32 widthElems = 0u, heightElems = 0u, dstRowPitch = 0u;
+    UINT32 tilesX = 0u, tilesY = 0u, inMipTail = 0u;
+    UINT32 srcLimitBytes = 0u, dstLimitBytes = 0u;
+    UINT32 depthSlices = 1u, dstSlicePitch = 0u;
     UINT32 elemBytesAndFlags = 0u;
-    UINT32 xCount = 0u;
-    UINT32 yCount = 0u;
-    UINT32 zCount = 0u;
-    UINT32 xBitsPacked = 0u;
-    UINT32 yBitsPacked = 0u;
-    UINT32 zBitsPacked = 0u;
-    UINT32 tailX = 0u;
-    UINT32 tailY = 0u;
-    UINT32 tailBaseBytes = 0u;
-    UINT32 slabStrideBytes = 0u;
-    UINT32 xorArraySlice = 0u;
+    UINT32 xCount = 0u, yCount = 0u, zCount = 0u;
+    UINT32 xBitsPacked = 0u, yBitsPacked = 0u, zBitsPacked = 0u;
+    UINT32 tailX = 0u, tailY = 0u, tailBaseBytes = 0u;
+    UINT32 slabStrideBytes = 0u, xorArraySlice = 0u;
     UINT32 xorPadding[2]{};
     UINT32 xorMasks[16]{};
 };
 static_assert(sizeof(DetileRootConstants) == 40u * sizeof(UINT32));
 static_assert(offsetof(DetileRootConstants, xorMasks) == 24u * sizeof(UINT32));
 
-void SetXorConstants(DetileRootConstants& rc, const rdna2::XorEquation* eq) noexcept
-{
-    if (!eq) return;
-    rdna2::packXorMasksForGpu(*eq, rc.xorMasks);
-}
 constexpr UINT kPerMipDetileRootConstantCount = 10u;
 constexpr UINT kTailDetileRootConstantOffset = 17u;
 constexpr UINT kTailDetileRootConstantCount = 5u;
 
-// Single and batched recording must use identical physical addressing and
-// dispatch geometry, including the full array index for XOR.
 void SetMipConstants(DetileRootConstants& rc, const ScarlettTextureLayout& layout,
     UINT level, UINT slice, size_t rawBytes, size_t segmentBytes, UINT rowPitch) noexcept
 {
@@ -433,70 +370,67 @@ void SetMipConstants(DetileRootConstants& rc, const ScarlettTextureLayout& layou
     rc.tailY = mip.inMipTail ? mip.tailY : 0u;
     rc.tailBaseBytes = (!thick && mip.inMipTail) ? static_cast<UINT32>(mip.offsetBytes) : 0u;
     rc.slabStrideBytes = layout.volume ? static_cast<UINT32>(segmentBytes) : 0u;
-    rc.xorArraySlice = layout.xorEquation && !layout.volume ? slice : 0u;
+    rc.xorArraySlice = (layout.xorEquation && !layout.volume) ? slice : 0u;
 }
 
 void DispatchDetileMip(ID3D12GraphicsCommandList& list, const DetileRootConstants& rc) noexcept
 {
     UINT threadsX = rc.widthElems;
     if (!(rc.elemBytesAndFlags & kDetileFlagExpandB4G4R4A4)) {
-        const UINT elemBytes = rc.elemBytesAndFlags & 0xffu;
+        const UINT elemBytes = rc.elemBytesAndFlags & 0xFFu;
         if (elemBytes == 2u) threadsX = (threadsX + 1u) >> 1u;
         else if (elemBytes == 1u) threadsX = (threadsX + 3u) >> 2u;
     }
     list.Dispatch((threadsX + 7u) >> 3u, (rc.heightElems + 3u) >> 2u, rc.depthSlices);
 }
 
-struct SerializedDetileRootSignature {
+struct CachedBlob {
     HRESULT status = E_FAIL;
-    std::vector<uint8_t> blob;
+    std::vector<uint8_t> bytes;
 };
 
-const SerializedDetileRootSignature& GetSerializedDetileRootSignature() noexcept
+const CachedBlob& GetCompiledDetileBytecode() noexcept
 {
-    static const SerializedDetileRootSignature kCached = []() noexcept -> SerializedDetileRootSignature {
-        SerializedDetileRootSignature out{};
+    static const CachedBlob kCached = []() noexcept -> CachedBlob {
+        CachedBlob out{};
+        constexpr UINT kFlags =
+            D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_WARNINGS_ARE_ERRORS;
+        out.status = translated_detail::CompileOrLoadCachedDxbc(
+            "rdna2_detile_cs50", kRdna2DetileHlsl, sizeof(kRdna2DetileHlsl) - 1u,
+            "main", "cs_5_0", kFlags, nullptr, out.bytes) ? S_OK : E_FAIL;
+        return out;
+    }();
+    return kCached;
+}
+
+const CachedBlob& GetSerializedDetileRootSignature() noexcept
+{
+    static const CachedBlob kCached = []() noexcept -> CachedBlob {
+        CachedBlob out{};
         const auto& serializer = translated_detail::GetSystemD3D12Serialize();
         if (FAILED(serializer.status) || !serializer.serializeV1) {
             out.status = FAILED(serializer.status) ? serializer.status : E_FAIL;
             return out;
         }
-
         D3D12_ROOT_PARAMETER params[3]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[0].Constants.ShaderRegister = 0u;
-        params[0].Constants.RegisterSpace = 0u;
-        params[0].Constants.Num32BitValues = static_cast<UINT>(sizeof(DetileRootConstants) / sizeof(UINT32));
+        params[0].Constants = {0u, 0u, static_cast<UINT>(sizeof(DetileRootConstants) / sizeof(UINT32))};
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-        params[1].Descriptor.ShaderRegister = 0u;
-        params[1].Descriptor.RegisterSpace = 0u;
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
         params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-        params[2].Descriptor.ShaderRegister = 0u;
-        params[2].Descriptor.RegisterSpace = 0u;
         params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
-        D3D12_ROOT_SIGNATURE_DESC rsDesc{};
-        rsDesc.NumParameters = ARRAYSIZE(params);
-        rsDesc.pParameters = params;
-        rsDesc.NumStaticSamplers = 0u;
-        rsDesc.pStaticSamplers = nullptr;
-        rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
-
-        ComPtr<ID3DBlob> rsBlob;
-        ComPtr<ID3DBlob> rsError;
+        const D3D12_ROOT_SIGNATURE_DESC rsDesc{ARRAYSIZE(params), params, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        ComPtr<ID3DBlob> rsBlob, rsErr;
         const HRESULT hr = serializer.serializeV1(
-            &rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, rsBlob.GetAddressOf(), rsError.GetAddressOf());
+            &rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, rsBlob.GetAddressOf(), rsErr.GetAddressOf());
         if (FAILED(hr) || !rsBlob || rsBlob->GetBufferSize() == 0u) {
             out.status = FAILED(hr) ? hr : E_FAIL;
             return out;
         }
         try {
-            const auto* bytes = static_cast<const uint8_t*>(rsBlob->GetBufferPointer());
-            out.blob.assign(bytes, bytes + rsBlob->GetBufferSize());
+            const auto* p = static_cast<const uint8_t*>(rsBlob->GetBufferPointer());
+            out.bytes.assign(p, p + rsBlob->GetBufferSize());
             out.status = S_OK;
         } catch (...) {
             out.status = E_OUTOFMEMORY;
@@ -506,296 +440,9 @@ const SerializedDetileRootSignature& GetSerializedDetileRootSignature() noexcept
     return kCached;
 }
 
-bool PackPatternAxis(const UINT (&bits)[8], UINT count, UINT32& outPacked) noexcept
-{
-    if (count > 8u) {
-        return false;
-    }
-    UINT32 packed = 0u;
-    for (UINT i = 0u; i < count; ++i) {
-        if (bits[i] >= 16u) {
-            return false;
-        }
-        packed |= (bits[i] & 0xFu) << (i * 4u);
-    }
-    outPacked = packed;
-    return true;
-}
-
-bool PackPattern2D(const rdna2::Pattern& pat, UINT32& outXPacked, UINT32& outYPacked) noexcept
-{
-    UINT32 x = 0u, y = 0u;
-    if (!PackPatternAxis(pat.xBits, pat.xCount, x) || !PackPatternAxis(pat.yBits, pat.yCount, y)) return false;
-    outXPacked = x;
-    outYPacked = y;
-    return true;
-}
-
-bool PackPattern3D(const rdna2::Pattern3D& pat, UINT32& outX, UINT32& outY, UINT32& outZ) noexcept
-{
-    UINT32 x = 0u, y = 0u, z = 0u;
-    if (!PackPatternAxis(pat.xBits, pat.xCount, x) || !PackPatternAxis(pat.yBits, pat.yCount, y) ||
-        !PackPatternAxis(pat.zBits, pat.zCount, z)) return false;
-    outX = x;
-    outY = y;
-    outZ = z;
-    return true;
-}
-
-HRESULT CreateDetileBuffer(
-    ID3D12Device* device, D3D12_HEAP_TYPE heapType, UINT64 bytes,
-    D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES initialState,
-    ComPtr<ID3D12Resource>& outBuf) noexcept
-{
-    outBuf.Reset();
-    if (!device || bytes == 0ull || bytes > Rdna2DetileCs::kMaxSingleDetileBytes) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    const D3D12_HEAP_PROPERTIES heap{
-        heapType, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-    const D3D12_RESOURCE_DESC desc{
-        D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, bytes, 1u, 1u, 1u,
-        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
-    const HRESULT hr = device->CreateCommittedResource(
-        &heap, D3D12_HEAP_FLAG_NONE, &desc, initialState, nullptr,
-        IID_PPV_ARGS(outBuf.GetAddressOf()));
-    return (SUCCEEDED(hr) && outBuf) ? S_OK : (FAILED(hr) ? hr : E_FAIL);
-}
-
-HRESULT CreateDetileComputePso(
-    ID3D12Device* device, ID3D12RootSignature* rs,
-    const void* bytecode, size_t bytecodeLen,
-    ComPtr<ID3D12PipelineState>& outPso) noexcept
-{
-    outPso.Reset();
-    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
-    psoDesc.pRootSignature = rs;
-    psoDesc.CS = {bytecode, bytecodeLen};
-    const HRESULT hr = device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(outPso.GetAddressOf()));
-    return (SUCCEEDED(hr) && outPso) ? S_OK : (FAILED(hr) ? hr : E_FAIL);
-}
-
-template <typename VecT, typename ShouldDropFn, typename OnDropFn>
-void CompactIdleEntriesLocked(VecT& vec, ShouldDropFn&& shouldDrop, OnDropFn&& onDrop) noexcept
-{
-    size_t writePos = 0u;
-    for (size_t i = 0u; i < vec.size(); ++i) {
-        if (shouldDrop(vec[i])) {
-            onDrop(vec[i]);
-            continue;
-        }
-        if (writePos != i) vec[writePos] = std::move(vec[i]);
-        ++writePos;
-    }
-    vec.resize(writePos);
-}
-
-bool IsComputeCompatibleState(D3D12_RESOURCE_STATES state) noexcept
-{
-    constexpr D3D12_RESOURCE_STATES kPixelOnlyMask =
-        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-        D3D12_RESOURCE_STATE_RENDER_TARGET |
-        D3D12_RESOURCE_STATE_DEPTH_WRITE |
-        D3D12_RESOURCE_STATE_DEPTH_READ |
-        D3D12_RESOURCE_STATE_STREAM_OUT |
-        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
-        D3D12_RESOURCE_STATE_INDEX_BUFFER |
-        D3D12_RESOURCE_STATE_RESOLVE_DEST |
-        D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
-    return (state & kPixelOnlyMask) == 0;
-}
-
-struct SubresourceDetileSpan {
-    UINT subresource = 0u;
-    UINT level = 0u;
-    UINT slice = 0u;
-    size_t umaOffsetBytes = 0u;
-    size_t umaReadBytes = 0u;
-    UINT64 uploadSliceOffset = 0ull;
-    ScarlettSubresourceStorage storage{};
-    bool duplicateUpload = false;
-};
-
-// Preflight before allocating staging, but resolve every segment again at
-// copy time: a previously readable peer alias may have been remapped.
-bool ValidateSubresourceDetileSpan(
-    UINT_PTR srcBaseAddr,
-    bool skipRangeValidation,
-    const SubresourceDetileSpan& span) noexcept
-{
-    if (span.umaOffsetBytes > UINTPTR_MAX - srcBaseAddr) return false;
-    if (span.storage.PackedBytes() != span.umaReadBytes) return false;
-    return uma_upload_detail::VisitStorageSegments(span.storage, srcBaseAddr + span.umaOffsetBytes,
-        [&](uintptr_t va, size_t, size_t bytes) noexcept {
-            return skipRangeValidation || uma_upload::FastIsUmaRangeReadableZeroExcept(va, bytes);
-        });
-}
-
-bool CopySubresourceDetileSpan(
-    UINT_PTR srcBaseAddr,
-    bool skipRangeValidation,
-    const SubresourceDetileSpan& span,
-    std::byte* dstPtr) noexcept
-{
-    if (span.umaOffsetBytes > UINTPTR_MAX - srcBaseAddr) return false;
-    if (span.storage.PackedBytes() != span.umaReadBytes ||
-        !uma_upload_detail::CopyPackedSubresource(span.storage,
-            reinterpret_cast<const std::byte*>(srcBaseAddr + span.umaOffsetBytes),
-            dstPtr, skipRangeValidation)) return false;
-    // ByteAddressBuffer::Load requires a final DWORD even for 1B/2B elements.
-    const size_t tailRem = span.umaReadBytes & 3u;
-    if (tailRem) std::memset(dstPtr + span.umaReadBytes, 0, 4u - tailRem);
-    return true;
-}
-
-bool ValidateBakedDetileSpan(const Rdna2DetileCs::BakedUploadInput& baked,
-    UINT first, UINT count, UINT index, SubresourceDetileSpan& span) noexcept
-{
-    if (baked.firstSubresource != first || baked.subresourceCount != count ||
-        baked.subresourceRawBytes[index] != span.umaReadBytes) return false;
-    const UINT64 offset = baked.subresourceOffsets[index];
-    const UINT64 bytes = (UINT64(span.umaReadBytes) + 3ull) & ~3ull;
-    // Root SRV addresses must be DWORD aligned, including the final load.
-    if ((offset & 3ull) || offset > baked.totalPackedBytes ||
-        bytes > baked.totalPackedBytes - offset || offset > UINT64_MAX - baked.gpuBase ||
-        ((baked.gpuBase + offset) & 3ull)) return false;
-    span.uploadSliceOffset = offset;
-    return true;
-}
-
-struct PooledBufferRun {
-    UINT64 totalBytes = 0ull;
-    size_t itemCount = 0u;
-};
-
-void AppendToPooledBufferRun(
-    UINT64 itemBytes,
-    UINT64 maxRunBytes,
-    UINT64 alignment,
-    std::vector<PooledBufferRun>& runs,
-    size_t& outRunIndex,
-    UINT64& outBatchOffset) noexcept
-{
-    outRunIndex = SIZE_MAX;
-    outBatchOffset = 0ull;
-    if (itemBytes == 0ull || itemBytes > maxRunBytes) {
-        return;
-    }
-    if (!runs.empty()) {
-        const UINT64 off = AlignUpU64(runs.back().totalBytes, alignment);
-        if (off <= maxRunBytes - itemBytes) {
-            outRunIndex = runs.size() - 1u;
-            outBatchOffset = off;
-            runs.back().totalBytes = off + itemBytes;
-            ++runs.back().itemCount;
-            return;
-        }
-    }
-    try {
-        outRunIndex = runs.size();
-        outBatchOffset = 0ull;
-        runs.push_back(PooledBufferRun{itemBytes, 1u});
-    } catch (...) {
-        outRunIndex = SIZE_MAX;
-        outBatchOffset = 0ull;
-    }
-}
-
-// Builds 256-byte-aligned packed upload spans for a contiguous subresource range,
-// validating either the baked input or live UMA readability. Shared by
-// RecordTextureDetileUploadBatch and BakeUploadInputBatch.
-bool BuildDetileUploadSpans(
-    const ScarlettTextureLayout& layout,
-    UINT nativeMips,
-    UINT firstSubresource,
-    UINT count,
-    const void* cpuSrc,
-    bool skipRangeValidation,
-    const Rdna2DetileCs::BakedUploadInput* bakedInput,
-    SubresourceDetileSpan* outSpans,
-    UINT64& outTotalUploadPackedBytes,
-    UINT64& outTotalRawSrcBytes,
-    Rdna2DetileCs::DetileRejectReason& outRejectReason,
-    HRESULT& outHr) noexcept
-{
-    outTotalUploadPackedBytes = 0ull;
-    outTotalRawSrcBytes = 0ull;
-    outRejectReason = Rdna2DetileCs::DetileRejectReason::Supported;
-    outHr = S_OK;
-    const UINT_PTR srcBaseAddr = reinterpret_cast<UINT_PTR>(cpuSrc);
-    const bool is3d = layout.volume;
-    for (UINT i = 0u; i < count; ++i) {
-        const UINT sub = firstSubresource + i;
-        const UINT level = sub % nativeMips;
-        const UINT slice = is3d ? 0u : (sub / nativeMips);
-        const auto& mip = layout.mips[level];
-        const size_t umaOffset = mip.offsetBytes + static_cast<size_t>(slice) * layout.arrayStrideBytes;
-        const auto storage = layout.SubresourceStorage(mip);
-        const size_t umaBytes = storage.PackedBytes();
-        if (!umaBytes || !storage.SpanBytes()) {
-            outRejectReason = Rdna2DetileCs::DetileRejectReason::FormatOrDesc;
-            outHr = DXGI_ERROR_UNSUPPORTED;
-            return false;
-        }
-        const UINT64 uploadSliceOffset = AlignUpU64(outTotalUploadPackedBytes, 256ull);
-        const UINT64 uploadSliceAlignedBytes = AlignUpU64(static_cast<UINT64>(umaBytes), 256ull);
-        // Shared XOR/3D mip-tail subresources cover the exact same physical tail tile;
-        // reuse the first span's upload offset instead of duplicating the 64 KiB upload.
-        bool reusedExistingUpload = false;
-        UINT64 reusedUploadOffset = 0ull;
-        if (bakedInput == nullptr) {
-            for (UINT prev = 0u; prev < i; ++prev) {
-                const auto& existing = outSpans[prev];
-                if (existing.umaOffsetBytes == umaOffset &&
-                    existing.umaReadBytes == umaBytes &&
-                    existing.storage.count == storage.count &&
-                    existing.storage.segmentBytes == storage.segmentBytes &&
-                    existing.storage.strideBytes == storage.strideBytes) {
-                    reusedExistingUpload = true;
-                    reusedUploadOffset = existing.uploadSliceOffset;
-                    break;
-                }
-            }
-        }
-        if (!reusedExistingUpload) {
-        if (uploadSliceAlignedBytes > Rdna2DetileCs::kMaxSingleDetileBytes ||
-            uploadSliceOffset > Rdna2DetileCs::kMaxSingleDetileBytes - uploadSliceAlignedBytes) {
-            outRejectReason = Rdna2DetileCs::DetileRejectReason::ExceedsMaxBytes;
-            outHr = DXGI_ERROR_UNSUPPORTED;
-            return false;
-        }
-        }
-        SubresourceDetileSpan span{
-            sub, level, slice, umaOffset, umaBytes,
-            reusedExistingUpload ? reusedUploadOffset : uploadSliceOffset,
-            storage, reusedExistingUpload};
-        if (bakedInput != nullptr) {
-            if (!ValidateBakedDetileSpan(*bakedInput, firstSubresource, count, i, span)) {
-                outRejectReason = Rdna2DetileCs::DetileRejectReason::UnreadableOrError;
-                outHr = E_INVALIDARG;
-                return false;
-            }
-        } else if (!reusedExistingUpload) {
-            if (!ValidateSubresourceDetileSpan(srcBaseAddr, skipRangeValidation, span)) {
-                outRejectReason = Rdna2DetileCs::DetileRejectReason::UnreadableOrError;
-                outHr = HRESULT_FROM_WIN32(ERROR_NOACCESS);
-                return false;
-            }
-        }
-        outSpans[i] = span;
-        if (!reusedExistingUpload) {
-        outTotalUploadPackedBytes = uploadSliceOffset + uploadSliceAlignedBytes;
-        outTotalRawSrcBytes += umaBytes;
-        }
-    }
-    return true;
-}
-
 bool QueryDetileDeviceWave32Sm66(ID3D12Device* device) noexcept
 {
-    if (!device) {
-        return false;
-    }
+    if (!device) return false;
     ComPtr<ID3D12InfoQueue> infoQueue;
     bool filterPushed = false;
     D3D12_MESSAGE_ID suppressId = static_cast<D3D12_MESSAGE_ID>(989);
@@ -807,39 +454,191 @@ bool QueryDetileDeviceWave32Sm66(ID3D12Device* device) noexcept
     }
     D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
     D3D12_FEATURE_DATA_D3D12_OPTIONS1 opts1{};
-    const bool supported =
+    const bool ok =
         SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
         static_cast<UINT>(sm.HighestShaderModel) >= static_cast<UINT>(D3D_SHADER_MODEL_6_6) &&
         SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &opts1, sizeof(opts1))) &&
-        opts1.WaveOps != FALSE &&
-        opts1.WaveLaneCountMin <= 32u &&
-        opts1.WaveLaneCountMax >= 32u;
-    if (filterPushed && infoQueue) {
-        infoQueue->PopStorageFilter();
-    }
-    return supported;
+        opts1.WaveOps != FALSE && opts1.WaveLaneCountMin <= 32u && opts1.WaveLaneCountMax >= 32u;
+    if (filterPushed && infoQueue) infoQueue->PopStorageFilter();
+    return ok;
 }
 
-Rdna2DetileCs::DetileRejectReason ValidateDetileAndPackPatternByListType(
-    D3D12_COMMAND_LIST_TYPE listType,
-    ID3D12Resource& destTexture,
-    const D3D12_RESOURCE_DESC& scarlettDesc,
-    const ScarlettTextureLayout& layout,
-    UINT firstSubresource,
-    UINT subresourceCount,
-    UINT64 minBytesThreshold,
-    const D3D12_RESOURCE_DESC* precomputedNativeDesc,
-    UINT64* outTotalSwizzledBytes,
-    UINT32* outXPacked,
-    UINT32* outYPacked,
-    UINT32* outZPacked) noexcept
+HRESULT CreateDetileComputePso(ID3D12Device* dev, ID3D12RootSignature* rs,
+    const void* code, size_t len, ComPtr<ID3D12PipelineState>& outPso) noexcept
+{
+    outPso.Reset();
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = rs;
+    desc.CS = {code, len};
+    const HRESULT hr = dev->CreateComputePipelineState(&desc, IID_PPV_ARGS(outPso.GetAddressOf()));
+    return (SUCCEEDED(hr) && outPso) ? S_OK : (FAILED(hr) ? hr : E_FAIL);
+}
+
+bool PackPatternAxis(const UINT (&bits)[8], UINT count, UINT32& outPacked) noexcept
+{
+    if (count > 8u) return false;
+    UINT32 packed = 0u;
+    for (UINT i = 0u; i < count; ++i) {
+        if (bits[i] >= 16u) return false;
+        packed |= (bits[i] & 0xFu) << (i * 4u);
+    }
+    outPacked = packed;
+    return true;
+}
+
+bool IsComputeCompatibleState(D3D12_RESOURCE_STATES state) noexcept
+{
+    constexpr D3D12_RESOURCE_STATES kPixelOnly =
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_RENDER_TARGET |
+        D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ |
+        D3D12_RESOURCE_STATE_STREAM_OUT | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
+        D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_RESOLVE_DEST |
+        D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+    return (state & kPixelOnly) == 0;
+}
+
+D3D12_RESOURCE_BARRIER MakeTransitionBarrier(ID3D12Resource* res, UINT sub,
+    D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) noexcept
+{
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition = {res, sub, before, after};
+    return b;
+}
+
+void JoinOrDetachThread(std::thread& t) noexcept
+{
+    if (!t.joinable()) return;
+    try { t.join(); } catch (...) { if (t.joinable()) { try { t.detach(); } catch (...) {} } }
+}
+
+struct SubresourceDetileSpan {
+    UINT subresource = 0u, level = 0u, slice = 0u;
+    size_t umaOffsetBytes = 0u, umaReadBytes = 0u;
+    UINT64 uploadSliceOffset = 0ull;
+    ScarlettSubresourceStorage storage{};
+    bool duplicateUpload = false;
+};
+
+bool BuildDetileUploadSpans(
+    const ScarlettTextureLayout& layout, UINT nativeMips, UINT firstSub, UINT count,
+    const void* cpuSrc, bool skipRangeValidation,
+    const Rdna2DetileCs::BakedUploadInput* baked,
+    SubresourceDetileSpan* outSpans, UINT64& outPackedBytes, UINT64& outRawBytes,
+    Rdna2DetileCs::DetileRejectReason& outReject, HRESULT& outHr) noexcept
+{
+    outPackedBytes = 0ull;
+    outRawBytes = 0ull;
+    outReject = Rdna2DetileCs::DetileRejectReason::Supported;
+    outHr = S_OK;
+    const UINT_PTR srcBase = reinterpret_cast<UINT_PTR>(cpuSrc);
+    for (UINT i = 0u; i < count; ++i) {
+        const UINT sub = firstSub + i;
+        const UINT level = sub % nativeMips;
+        const UINT slice = layout.volume ? 0u : (sub / nativeMips);
+        const auto& mip = layout.mips[level];
+        const size_t umaOff = mip.offsetBytes + static_cast<size_t>(slice) * layout.arrayStrideBytes;
+        const auto storage = layout.SubresourceStorage(mip);
+        const size_t umaBytes = storage.PackedBytes();
+        if (!umaBytes || !storage.SpanBytes()) {
+            outReject = Rdna2DetileCs::DetileRejectReason::FormatOrDesc;
+            outHr = DXGI_ERROR_UNSUPPORTED;
+            return false;
+        }
+        bool reused = false;
+        UINT64 sliceOff = AlignUpU64(outPackedBytes, 256ull);
+        const UINT64 sliceAligned = AlignUpU64(static_cast<UINT64>(umaBytes), 256ull);
+        if (!baked) {
+            for (UINT prev = 0u; prev < i; ++prev) {
+                const auto& e = outSpans[prev];
+                if (e.umaOffsetBytes == umaOff && e.umaReadBytes == umaBytes &&
+                    e.storage.count == storage.count &&
+                    e.storage.segmentBytes == storage.segmentBytes &&
+                    e.storage.strideBytes == storage.strideBytes) {
+                    reused = true;
+                    sliceOff = e.uploadSliceOffset;
+                    break;
+                }
+            }
+        }
+        if (!reused && (sliceAligned > Rdna2DetileCs::kMaxSingleDetileBytes ||
+                        sliceOff > Rdna2DetileCs::kMaxSingleDetileBytes - sliceAligned)) {
+            outReject = Rdna2DetileCs::DetileRejectReason::ExceedsMaxBytes;
+            outHr = DXGI_ERROR_UNSUPPORTED;
+            return false;
+        }
+        SubresourceDetileSpan span{sub, level, slice, umaOff, umaBytes, sliceOff, storage, reused};
+        if (baked) {
+            const UINT64 bOff = baked->subresourceOffsets[i];
+            const UINT64 bBytes = (static_cast<UINT64>(umaBytes) + 3ull) & ~3ull;
+            if (baked->firstSubresource != firstSub || baked->subresourceCount != count ||
+                baked->subresourceRawBytes[i] != umaBytes || (bOff & 3ull) ||
+                bOff > baked->totalPackedBytes || bBytes > baked->totalPackedBytes - bOff ||
+                bOff > UINT64_MAX - baked->gpuBase || ((baked->gpuBase + bOff) & 3ull)) {
+                outReject = Rdna2DetileCs::DetileRejectReason::UnreadableOrError;
+                outHr = E_INVALIDARG;
+                return false;
+            }
+            span.uploadSliceOffset = bOff;
+        } else if (!reused) {
+            if (umaOff > UINTPTR_MAX - srcBase ||
+                !uma_upload_detail::VisitStorageSegments(storage, srcBase + umaOff,
+                    [&](uintptr_t va, size_t, size_t bytes) noexcept {
+                        return skipRangeValidation || uma_upload::FastIsUmaRangeReadableZeroExcept(va, bytes);
+                    })) {
+                outReject = Rdna2DetileCs::DetileRejectReason::UnreadableOrError;
+                outHr = HRESULT_FROM_WIN32(ERROR_NOACCESS);
+                return false;
+            }
+        }
+        outSpans[i] = span;
+        if (!reused) {
+            outPackedBytes = sliceOff + sliceAligned;
+            outRawBytes += umaBytes;
+        }
+    }
+    return true;
+}
+
+bool CopyDetileSpansToUpload(const void* cpuSrc, bool skipRangeValidation,
+    const SubresourceDetileSpan* spans, UINT count, std::byte* dstBase) noexcept
+{
+    const UINT_PTR srcBase = reinterpret_cast<UINT_PTR>(cpuSrc);
+    for (UINT i = 0u; i < count; ++i) {
+        if (spans[i].duplicateUpload) continue;
+        if (spans[i].umaOffsetBytes > UINTPTR_MAX - srcBase ||
+            !uma_upload_detail::CopyPackedSubresource(spans[i].storage,
+                reinterpret_cast<const std::byte*>(srcBase + spans[i].umaOffsetBytes),
+                dstBase + spans[i].uploadSliceOffset, skipRangeValidation)) {
+            return false;
+        }
+        // ByteAddressBuffer::Load requires a full final DWORD even for 1B/2B elements.
+        const size_t tailRem = spans[i].umaReadBytes & 3u;
+        if (tailRem) std::memset(dstBase + spans[i].uploadSliceOffset + spans[i].umaReadBytes, 0, 4u - tailRem);
+    }
+    return true;
+}
+
+void UnmapIfDedicatedUpload(pool_core::PooledBufferRecycler::AcquiredBuffer& buf, UINT64 writtenBytes) noexcept
+{
+    if (!buf.pooled && buf.resource && buf.mapped) {
+        const D3D12_RANGE written{0u, static_cast<SIZE_T>(writtenBytes)};
+        buf.resource->Unmap(0u, &written);
+        buf.mapped = nullptr;
+    }
+}
+
+Rdna2DetileCs::DetileRejectReason ValidateDetileRequest(
+    D3D12_COMMAND_LIST_TYPE listType, ID3D12Resource& destTexture,
+    const D3D12_RESOURCE_DESC& scarlettDesc, const ScarlettTextureLayout& layout,
+    UINT firstSub, UINT subCount, UINT64 minBytesThreshold,
+    const D3D12_RESOURCE_DESC& nativeDesc,
+    UINT32* outX, UINT32* outY, UINT32* outZ) noexcept
 {
     using R = Rdna2DetileCs::DetileRejectReason;
-    if (outTotalSwizzledBytes) *outTotalSwizzledBytes = 0ull;
-    if (outXPacked) *outXPacked = 0u;
-    if (outYPacked) *outYPacked = 0u;
-    if (outZPacked) *outZPacked = 0u;
-
+    if (outX) *outX = 0u;
+    if (outY) *outY = 0u;
+    if (outZ) *outZ = 0u;
     if (listType != D3D12_COMMAND_LIST_TYPE_DIRECT && listType != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
         return R::ListType;
     }
@@ -851,42 +650,38 @@ Rdna2DetileCs::DetileRejectReason ValidateDetileAndPackPatternByListType(
         return R::FormatOrDesc;
     }
     const bool isThick3d = (layout.volume && layout.pattern3d != nullptr);
-    UINT32 xPacked = 0u, yPacked = 0u, zPacked = 0u;
-    const bool patternOk = isThick3d
-        ? PackPattern3D(*layout.pattern3d, xPacked, yPacked, zPacked)
-        : (layout.pattern2d && PackPattern2D(*layout.pattern2d, xPacked, yPacked));
-    if (!patternOk) return R::FormatOrDesc;
+    UINT32 xP = 0u, yP = 0u, zP = 0u;
+    const bool patOk = isThick3d
+        ? (PackPatternAxis(layout.pattern3d->xBits, layout.pattern3d->xCount, xP) &&
+           PackPatternAxis(layout.pattern3d->yBits, layout.pattern3d->yCount, yP) &&
+           PackPatternAxis(layout.pattern3d->zBits, layout.pattern3d->zCount, zP))
+        : (layout.pattern2d &&
+           PackPatternAxis(layout.pattern2d->xBits, layout.pattern2d->xCount, xP) &&
+           PackPatternAxis(layout.pattern2d->yBits, layout.pattern2d->yCount, yP));
+    if (!patOk) return R::FormatOrDesc;
 
-    const D3D12_RESOURCE_DESC nativeDesc =
-        precomputedNativeDesc ? *precomputedNativeDesc : destTexture.GetDesc();
-    uma_upload_detail::TextureTransferValidation descValidation{};
+    uma_upload_detail::TextureTransferValidation descVal{};
     if (FAILED(uma_upload_detail::ValidateTextureTransferDescs(
-            destTexture, nativeDesc, scarlettDesc,
-            /*allowRenderTargetOrUav=*/true, /*requireStrictDeviceHeap=*/true, descValidation))) {
+            destTexture, nativeDesc, scarlettDesc, true, true, descVal))) {
         return R::FormatOrDesc;
     }
-
-    UINT nativeMips = 0u, nativeSlices = 0u, totalNativeSubresources = 0u, count = 0u;
+    UINT nativeMips = 0u, nativeSlices = 0u, totalSubs = 0u, count = 0u;
     if (FAILED(uma_upload_detail::NormalizeTextureSubresourceRange(
-            layout, nativeDesc, firstSubresource, subresourceCount,
-            nativeMips, nativeSlices, totalNativeSubresources, count))) {
+            layout, nativeDesc, firstSub, subCount, nativeMips, nativeSlices, totalSubs, count))) {
         return R::SubresourceRange;
     }
-
     const UINT tileW = isThick3d ? layout.pattern3d->width() : layout.pattern2d->width();
     const UINT tileH = isThick3d ? layout.pattern3d->height() : layout.pattern2d->height();
-    UINT64 totalSwizzledBytes = 0ull;
+    UINT64 totalSwizzled = 0ull;
     for (UINT i = 0u; i < count; ++i) {
-        const UINT sub = firstSubresource + i;
+        const UINT sub = firstSub + i;
         const UINT level = sub % nativeMips;
         const UINT slice = layout.volume ? 0u : (sub / nativeMips);
         if (level >= layout.mipLevels || level >= std::size(layout.mips) || slice >= layout.slices) {
             return R::SubresourceRange;
         }
         const auto& mip = layout.mips[level];
-        if (mip.slice2DSizeBytes == 0u || mip.widthElements == 0u || mip.heightElements == 0u) {
-            return R::SubresourceRange;
-        }
+        if (!mip.slice2DSizeBytes || !mip.widthElements || !mip.heightElements) return R::SubresourceRange;
         if (mip.inMipTail) {
             if (mip.widthElements > tileW || mip.heightElements > tileH ||
                 mip.tailX > tileW - mip.widthElements || mip.tailY > tileH - mip.heightElements) {
@@ -895,268 +690,61 @@ Rdna2DetileCs::DetileRejectReason ValidateDetileAndPackPatternByListType(
         } else if (mip.pitchElements < tileW || (mip.pitchElements % tileW) != 0u) {
             return R::FormatOrDesc;
         }
-
-        UINT64 subSwizzledBytes = 0ull;
+        UINT64 subBytes = 0ull;
         if (isThick3d) {
             const UINT tileD = layout.pattern3d->depth();
-            if (mip.realDepth == 0u || mip.paddedDepth < mip.realDepth ||
+            if (!mip.realDepth || mip.paddedDepth < mip.realDepth ||
                 mip.paddedDepth < tileD || (mip.paddedDepth % tileD) != 0u) {
                 return R::FormatOrDesc;
             }
-            const UINT64 slabCount = static_cast<UINT64>((mip.realDepth + tileD - 1u) / tileD);
+            const UINT64 slabs = static_cast<UINT64>((mip.realDepth + tileD - 1u) / tileD);
             if (mip.inMipTail) {
-                if (layout.baseAlignmentBytes == 0u) return R::FormatOrDesc;
-                subSwizzledBytes = static_cast<UINT64>(layout.baseAlignmentBytes) * slabCount;
+                if (!layout.baseAlignmentBytes) return R::FormatOrDesc;
+                subBytes = static_cast<UINT64>(layout.baseAlignmentBytes) * slabs;
             } else {
-                if (mip.paddedHeightElements < tileH || (mip.paddedHeightElements % tileH) != 0u) {
-                    return R::FormatOrDesc;
-                }
-                subSwizzledBytes = static_cast<UINT64>(mip.slice2DSizeBytes) * tileD * slabCount;
+                if (mip.paddedHeightElements < tileH || (mip.paddedHeightElements % tileH) != 0u) return R::FormatOrDesc;
+                subBytes = static_cast<UINT64>(mip.slice2DSizeBytes) * tileD * slabs;
             }
         } else {
-            const UINT64 sliceCount = layout.volume ? static_cast<UINT64>(mip.realDepth) : 1ull;
-            if (sliceCount == 0ull) return R::FormatOrDesc;
-            subSwizzledBytes = static_cast<UINT64>(mip.slice2DSizeBytes) * sliceCount;
+            const UINT64 slices3d = layout.volume ? static_cast<UINT64>(mip.realDepth) : 1ull;
+            if (!slices3d) return R::FormatOrDesc;
+            subBytes = static_cast<UINT64>(mip.slice2DSizeBytes) * slices3d;
         }
-        if (subSwizzledBytes == 0ull ||
-            subSwizzledBytes > Rdna2DetileCs::kMaxSingleDetileBytes ||
-            subSwizzledBytes > UINT32_MAX ||
-            totalSwizzledBytes > Rdna2DetileCs::kMaxSingleDetileBytes - subSwizzledBytes) {
+        if (!subBytes || subBytes > Rdna2DetileCs::kMaxSingleDetileBytes || subBytes > UINT32_MAX ||
+            totalSwizzled > Rdna2DetileCs::kMaxSingleDetileBytes - subBytes) {
             return R::ExceedsMaxBytes;
         }
-        totalSwizzledBytes += subSwizzledBytes;
+        totalSwizzled += subBytes;
     }
-    if (outTotalSwizzledBytes) *outTotalSwizzledBytes = totalSwizzledBytes;
-    if (outXPacked) *outXPacked = xPacked;
-    if (outYPacked) *outYPacked = yPacked;
-    if (outZPacked) *outZPacked = zPacked;
-    return (totalSwizzledBytes >= minBytesThreshold) ? R::Supported : R::BelowThreshold;
+    if (outX) *outX = xP;
+    if (outY) *outY = yP;
+    if (outZ) *outZ = zP;
+    return (totalSwizzled >= minBytesThreshold) ? R::Supported : R::BelowThreshold;
 }
 
-void FailDetileRequests(
-    const Rdna2DetileCs::DetileUploadRequest* requests,
-    size_t count,
-    Rdna2DetileCs::DetileRejectReason reason,
-    HRESULT hr,
-    HRESULT* outResults) noexcept
+void FailDetileRequests(const Rdna2DetileCs::DetileUploadRequest* reqs, size_t n,
+    Rdna2DetileCs::DetileRejectReason reason, HRESULT hr, HRESULT* outResults) noexcept
 {
-    for (size_t i = 0u; i < count; ++i) {
-        if (requests[i].outRejectReason) *requests[i].outRejectReason = reason;
+    for (size_t i = 0u; i < n; ++i) {
+        if (reqs[i].outRejectReason) *reqs[i].outRejectReason = reason;
         if (outResults) outResults[i] = hr;
     }
 }
 
-D3D12_RESOURCE_BARRIER MakeTransitionBarrier(
-    ID3D12Resource* res, UINT subresource,
-    D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) noexcept
+void ReportDetileItemFailure(const Rdna2DetileCs::DetileUploadRequest* reqs, size_t idx,
+    Rdna2DetileCs::DetileRejectReason reason, HRESULT hr, HRESULT* outResults,
+    size_t reqCount = 0u, HRESULT* singleHr = nullptr) noexcept
 {
-    D3D12_RESOURCE_BARRIER b{};
-    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b.Transition.pResource = res;
-    b.Transition.Subresource = subresource;
-    b.Transition.StateBefore = before;
-    b.Transition.StateAfter = after;
-    return b;
-}
-
-void JoinOrDetachThread(std::thread& t) noexcept
-{
-    if (!t.joinable()) return;
-    try {
-        t.join();
-    } catch (...) {
-        if (t.joinable()) {
-            try { t.detach(); } catch (...) {}
-        }
-    }
-}
-
-bool CopyDetileSpansToUpload(
-    const void* cpuSrc, bool skipRangeValidation,
-    const SubresourceDetileSpan* spans, UINT count,
-    std::byte* dstBase) noexcept
-{
-    const UINT_PTR srcBaseAddr = reinterpret_cast<UINT_PTR>(cpuSrc);
-    for (UINT i = 0u; i < count; ++i) {
-        if (spans[i].duplicateUpload) continue;
-        if (!CopySubresourceDetileSpan(
-                srcBaseAddr, skipRangeValidation, spans[i], dstBase + spans[i].uploadSliceOffset)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Rdna2DetileCs::DetileUploadRequest MakeDetileRequest(
-    const Rdna2AsyncTextureUploader::TextureUploadJob& j,
-    const Rdna2DetileCs::BakedUploadInput* baked,
-    Rdna2DetileCs::DetileRejectReason* outReject) noexcept
-{
-    Rdna2DetileCs::DetileUploadRequest r{};
-    r.destTexture = j.destTexture;
-    r.scarlettDesc = j.scarlettDesc;
-    r.cpuSrc = baked ? nullptr : j.cpuSrc;
-    r.bakedInput = baked;
-    r.currentState = j.currentState;
-    r.firstSubresource = j.firstSubresource;
-    r.subresourceCount = j.subresourceCount;
-    r.skipRangeValidation = j.skipRangeValidation;
-    r.precomputedLayout = j.precomputedLayout;
-    r.minBytesThreshold = j.minBytesThreshold;
-    r.precomputedNativeDesc = j.precomputedNativeDesc;
-    r.outRejectReason = outReject;
-    return r;
-}
-
-template <typename ChunkT, typename IsValidFn, typename IsIdleFn, typename CapFn,
-          typename CreateFn, typename ResetFn, typename DropFn>
-void EnsureBumpChunkCapacityLocked(
-    ChunkT& activeChunk,
-    UINT64& activeUsed,
-    std::vector<ChunkT>& retired,
-    size_t maxRetired,
-    UINT64& nextChunkBytes,
-    UINT64 maxChunkBytes,
-    UINT64 alignedBytes,
-    UINT64 alignGranularity,
-    std::atomic<UINT64>& misses,
-    IsValidFn&& isValid,
-    IsIdleFn&& isIdle,
-    CapFn&& capacityOf,
-    CreateFn&& createFresh,
-    ResetFn&& resetEmpty,
-    DropFn&& dropEvicted) noexcept
-{
-    const UINT64 alignedOffset = AlignUpU64(activeUsed, alignGranularity);
-    const UINT64 curCap = isValid(activeChunk) ? capacityOf(activeChunk) : 0ull;
-    if (curCap != 0ull && alignedOffset <= curCap && alignedBytes <= (curCap - alignedOffset)) {
-        return;
-    }
-    for (size_t i = 0u; i < retired.size(); ++i) {
-        auto& cand = retired[i];
-        if (!isValid(cand) || capacityOf(cand) < alignedBytes || !isIdle(cand)) {
-            continue;
-        }
-        ChunkT recycled = std::move(cand);
-        if (isValid(activeChunk)) {
-            cand = std::move(activeChunk);
-        } else {
-            retired.erase(retired.begin() + static_cast<std::ptrdiff_t>(i));
-        }
-        activeChunk = std::move(recycled);
-        activeUsed = 0ull;
-        return;
-    }
-    if (isValid(activeChunk)) {
-        try {
-            if (retired.size() >= maxRetired) {
-                size_t evictIdx = 0u;
-                for (size_t i = 0u; i < retired.size(); ++i) {
-                    if (!isValid(retired[i]) || isIdle(retired[i])) {
-                        evictIdx = i;
-                        break;
-                    }
-                }
-                dropEvicted(std::move(retired[evictIdx]));
-                retired.erase(retired.begin() + static_cast<std::ptrdiff_t>(evictIdx));
-            }
-            retired.push_back(std::move(activeChunk));
-        } catch (...) {
-            dropEvicted(std::move(activeChunk));
-        }
-    }
-    resetEmpty(activeChunk);
-    activeUsed = 0ull;
-    const UINT64 targetBytes = (std::min)(
-        AlignUpU64((std::max)(alignedBytes, nextChunkBytes), 64ull * 1024ull),
-        maxChunkBytes);
-    ChunkT fresh{};
-    if (createFresh(targetBytes, fresh) && isValid(fresh)) {
-        activeChunk = std::move(fresh);
-        activeUsed = 0ull;
-        if (nextChunkBytes < maxChunkBytes) {
-            const UINT64 grown = (std::max)(nextChunkBytes, targetBytes);
-            nextChunkBytes = (grown <= (maxChunkBytes / 2ull)) ? (grown * 2ull) : maxChunkBytes;
-        }
-        misses.fetch_add(1u, std::memory_order_relaxed);
-    }
-}
-
-void ReportDetileItemFailure(
-    const Rdna2DetileCs::DetileUploadRequest* requests,
-    size_t reqIndex,
-    Rdna2DetileCs::DetileRejectReason reason,
-    HRESULT hr,
-    HRESULT* outResults,
-    size_t requestCount = 0u,
-    HRESULT* singleItemHr = nullptr) noexcept
-{
-    if (requests[reqIndex].outRejectReason) {
-        *requests[reqIndex].outRejectReason = reason;
-    }
-    if (outResults) {
-        outResults[reqIndex] = hr;
-    }
-    if (singleItemHr && requestCount == 1u) {
-        *singleItemHr = hr;
-    }
-}
-
-template <class UploadSliceT>
-void UnmapDedicatedUploadSlice(UploadSliceT& slice, UINT64 writtenBytes) noexcept
-{
-    if (slice.dedicated && slice.chunk && slice.chunk->resource && slice.chunk->data) {
-        const D3D12_RANGE writtenRange{0u, static_cast<SIZE_T>(writtenBytes)};
-        slice.chunk->resource->Unmap(0u, &writtenRange);
-        slice.chunk->data = nullptr;
-        slice.data = nullptr;
-    }
-}
-
-template <class SliceT, class AcquireFn, class IsReadyFn>
-void AcquirePooledRunSlices(
-    const std::vector<PooledBufferRun>& runs,
-    std::vector<SliceT>& outSlices,
-    AcquireFn&& acquire,
-    IsReadyFn&& isReady,
-    std::vector<size_t>* outValidCounts = nullptr) noexcept
-{
-    if (runs.empty()) {
-        return;
-    }
-    try {
-        outSlices.resize(runs.size());
-        if (outValidCounts) {
-            outValidCounts->assign(runs.size(), 0u);
-        }
-        for (size_t ri = 0u; ri < runs.size(); ++ri) {
-            if (runs[ri].itemCount > 1u && runs[ri].totalBytes > 0ull) {
-                SliceT slice{};
-                if (SUCCEEDED(acquire(runs[ri].totalBytes, slice)) && isReady(slice)) {
-                    outSlices[ri] = std::move(slice);
-                }
-            }
-        }
-    } catch (...) {
-        outSlices.clear();
-        if (outValidCounts) {
-            outValidCounts->clear();
-        }
-    }
-}
-
-template <class UploadSliceT>
-void UnmapDedicatedUploadRuns(
-    std::vector<UploadSliceT>& runSlices,
-    const std::vector<PooledBufferRun>& runs,
-    const std::vector<size_t>& validCounts) noexcept
-{
-    for (size_t ri = 0u; ri < runSlices.size(); ++ri) {
-        UnmapDedicatedUploadSlice(runSlices[ri], (validCounts[ri] > 0u) ? runs[ri].totalBytes : 0ull);
-    }
+    if (reqs[idx].outRejectReason) *reqs[idx].outRejectReason = reason;
+    if (outResults) outResults[idx] = hr;
+    if (singleHr && reqCount == 1u) *singleHr = hr;
 }
 
 } // namespace
+
+// ---------------------------------------------------------------------------
+// Rdna2DetileCs::SharedDevicePsoEntry
+// ---------------------------------------------------------------------------
 
 struct Rdna2DetileCs::SharedDevicePsoEntry {
     std::mutex mutex;
@@ -1170,39 +758,19 @@ struct Rdna2DetileCs::SharedDevicePsoEntry {
     ComPtr<ID3D12PipelineState> pipelineState;
     ComPtr<ID3D12PipelineState> extendedPipelineState;
 
-    static std::mutex& RegistryMutex() noexcept
-    {
-        static std::mutex m;
-        return m;
-    }
-
-    static std::vector<std::pair<ID3D12Device*, std::weak_ptr<SharedDevicePsoEntry>>>& Registry() noexcept
-    {
-        static std::vector<std::pair<ID3D12Device*, std::weak_ptr<SharedDevicePsoEntry>>> r;
-        return r;
-    }
-
-    static std::shared_ptr<SharedDevicePsoEntry> AcquireOrCreate(
-        ID3D12Device* dev,
-        bool& outIsBuilder) noexcept
+    static std::shared_ptr<SharedDevicePsoEntry> AcquireOrCreate(ID3D12Device* dev, bool& outIsBuilder) noexcept
     {
         outIsBuilder = false;
-        if (!dev) {
-            return nullptr;
-        }
-        std::lock_guard<std::mutex> regLock(RegistryMutex());
-        auto& reg = Registry();
-        reg.erase(
-            std::remove_if(
-                reg.begin(),
-                reg.end(),
-                [](const auto& kv) noexcept { return kv.second.expired(); }),
-            reg.end());
-
-        for (auto& kv : reg) {
+        if (!dev) return nullptr;
+        static std::mutex s_regMutex;
+        static std::vector<std::pair<ID3D12Device*, std::weak_ptr<SharedDevicePsoEntry>>> s_reg;
+        std::lock_guard<std::mutex> lock(s_regMutex);
+        s_reg.erase(std::remove_if(s_reg.begin(), s_reg.end(),
+            [](const auto& kv) noexcept { return kv.second.expired(); }), s_reg.end());
+        for (auto& kv : s_reg) {
             if (kv.first == dev) {
                 if (auto existing = kv.second.lock()) {
-                    std::lock_guard<std::mutex> entryLock(existing->mutex);
+                    std::lock_guard<std::mutex> elock(existing->mutex);
                     if (existing->completed && FAILED(existing->status) && !existing->building) {
                         existing->completed = false;
                         existing->building = true;
@@ -1213,12 +781,11 @@ struct Rdna2DetileCs::SharedDevicePsoEntry {
                 }
             }
         }
-
         try {
             auto created = std::make_shared<SharedDevicePsoEntry>();
             created->device = dev;
             created->building = true;
-            reg.emplace_back(dev, std::weak_ptr<SharedDevicePsoEntry>(created));
+            s_reg.emplace_back(dev, created);
             outIsBuilder = true;
             return created;
         } catch (...) {
@@ -1226,76 +793,49 @@ struct Rdna2DetileCs::SharedDevicePsoEntry {
         }
     }
 
-    bool IsCompleted() noexcept
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        return completed;
-    }
-
+    bool IsCompleted() noexcept { std::lock_guard<std::mutex> l(mutex); return completed; }
     HRESULT Wait() noexcept
     {
-        std::unique_lock<std::mutex> lock(mutex);
-        cv.wait(lock, [this]() noexcept { return completed; });
+        std::unique_lock<std::mutex> l(mutex);
+        cv.wait(l, [this]() noexcept { return completed; });
         return status;
     }
-
     void FailBuild(HRESULT hr) noexcept
     {
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            status = FAILED(hr) ? hr : E_FAIL;
-            building = false;
-            completed = true;
-        }
+        { std::lock_guard<std::mutex> l(mutex); status = FAILED(hr) ? hr : E_FAIL; building = false; completed = true; }
         cv.notify_all();
     }
 
     HRESULT Build() noexcept
     {
         HRESULT hr = S_OK;
-        ComPtr<ID3D12RootSignature> rootSig;
+        ComPtr<ID3D12RootSignature> rs;
         ComPtr<ID3D12PipelineState> pso;
         bool builtWave32 = false;
-
-        const SerializedDetileRootSignature& rsBlob = GetSerializedDetileRootSignature();
-        if (FAILED(rsBlob.status) || rsBlob.blob.empty()) {
+        const CachedBlob& rsBlob = GetSerializedDetileRootSignature();
+        if (FAILED(rsBlob.status) || rsBlob.bytes.empty()) {
             hr = FAILED(rsBlob.status) ? rsBlob.status : E_FAIL;
+        } else {
+            hr = device->CreateRootSignature(0u, rsBlob.bytes.data(), rsBlob.bytes.size(), IID_PPV_ARGS(rs.GetAddressOf()));
+            if (SUCCEEDED(hr) && !rs) hr = E_FAIL;
         }
-
-        if (SUCCEEDED(hr)) {
-            hr = device->CreateRootSignature(
-                0u, rsBlob.blob.data(), rsBlob.blob.size(),
-                IID_PPV_ARGS(rootSig.GetAddressOf()));
-            if (SUCCEEDED(hr) && !rootSig) {
-                hr = E_FAIL;
-            }
-        }
-
         if (SUCCEEDED(hr) && QueryDetileDeviceWave32Sm66(device.Get())) {
-            if (SUCCEEDED(CreateDetileComputePso(
-                    device.Get(), rootSig.Get(), compute_wave32::kRdna2DetileWave32Dxil,
-                    sizeof(compute_wave32::kRdna2DetileWave32Dxil), pso))) {
+            if (SUCCEEDED(CreateDetileComputePso(device.Get(), rs.Get(),
+                    compute_wave32::kRdna2DetileWave32Dxil, sizeof(compute_wave32::kRdna2DetileWave32Dxil), pso))) {
                 builtWave32 = true;
             } else {
                 pso.Reset();
             }
         }
-
         if (SUCCEEDED(hr) && !pso) {
-            const auto& bytecode = GetCompiledDetileBytecode();
-            hr = (FAILED(bytecode.status) || bytecode.bytecode.empty())
-                ? (FAILED(bytecode.status) ? bytecode.status : E_FAIL)
-                : CreateDetileComputePso(
-                      device.Get(), rootSig.Get(), bytecode.bytecode.data(), bytecode.bytecode.size(), pso);
+            const auto& bc = GetCompiledDetileBytecode();
+            hr = (FAILED(bc.status) || bc.bytes.empty())
+                ? (FAILED(bc.status) ? bc.status : E_FAIL)
+                : CreateDetileComputePso(device.Get(), rs.Get(), bc.bytes.data(), bc.bytes.size(), pso);
         }
-
         {
-            std::lock_guard<std::mutex> lock(mutex);
-            if (SUCCEEDED(hr)) {
-                rootSignature = std::move(rootSig);
-                pipelineState = std::move(pso);
-                usedWave32 = builtWave32;
-            }
+            std::lock_guard<std::mutex> l(mutex);
+            if (SUCCEEDED(hr)) { rootSignature = std::move(rs); pipelineState = std::move(pso); usedWave32 = builtWave32; }
             status = hr;
             building = false;
             completed = true;
@@ -1309,50 +849,35 @@ struct Rdna2DetileCs::SharedDevicePsoEntry {
         ComPtr<ID3D12Device> dev;
         ComPtr<ID3D12RootSignature> rs;
         {
-            std::lock_guard<std::mutex> lock(mutex);
-            if (extendedPipelineState) {
-                return extendedPipelineState.Get();
-            }
-            if (!usedWave32 && pipelineState) {
-                extendedPipelineState = pipelineState;
-                return extendedPipelineState.Get();
-            }
+            std::lock_guard<std::mutex> l(mutex);
+            if (extendedPipelineState) return extendedPipelineState.Get();
+            if (!usedWave32 && pipelineState) { extendedPipelineState = pipelineState; return extendedPipelineState.Get(); }
             dev = device;
             rs = rootSignature;
         }
-        if (!dev || !rs) {
-            return nullptr;
-        }
-        const auto& bytecode = GetCompiledDetileBytecode();
-        if (FAILED(bytecode.status) || bytecode.bytecode.empty()) {
-            return nullptr;
-        }
+        if (!dev || !rs) return nullptr;
+        const auto& bc = GetCompiledDetileBytecode();
+        if (FAILED(bc.status) || bc.bytes.empty()) return nullptr;
         ComPtr<ID3D12PipelineState> built;
-        if (FAILED(CreateDetileComputePso(
-                dev.Get(), rs.Get(), bytecode.bytecode.data(), bytecode.bytecode.size(), built))) {
-            OutputDebugStringA("RDNA2 extended detile pipeline creation failed.\n");
+        if (FAILED(CreateDetileComputePso(dev.Get(), rs.Get(), bc.bytes.data(), bc.bytes.size(), built))) {
             return nullptr;
         }
-        std::lock_guard<std::mutex> lock(mutex);
-        if (!extendedPipelineState) {
-            extendedPipelineState = std::move(built);
-        }
+        std::lock_guard<std::mutex> l(mutex);
+        if (!extendedPipelineState) extendedPipelineState = std::move(built);
         return extendedPipelineState.Get();
     }
 };
+
+// ---------------------------------------------------------------------------
+// Rdna2DetileCs
+// ---------------------------------------------------------------------------
 
 bool Rdna2DetileCs::IsEnvEnabled() noexcept
 {
     static const bool kEnabled = []() noexcept -> bool {
         wchar_t buf[8]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_GPU_DETILE",
-            buf,
-            static_cast<DWORD>(ARRAYSIZE(buf)));
-        if (len == 1u && buf[0] == L'0') {
-            return false;
-        }
-        return true;
+        const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_GPU_DETILE", buf, ARRAYSIZE(buf));
+        return !(len == 1u && buf[0] == L'0');
     }();
     return kEnabled;
 }
@@ -1361,16 +886,11 @@ UINT64 Rdna2DetileCs::DefaultMinGpuDetileBytes() noexcept
 {
     static const UINT64 kThreshold = []() noexcept -> UINT64 {
         wchar_t buf[32]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_GPU_DETILE_MIN_BYTES",
-            buf,
-            static_cast<DWORD>(ARRAYSIZE(buf)));
+        const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_GPU_DETILE_MIN_BYTES", buf, ARRAYSIZE(buf));
         if (len > 0u && len < ARRAYSIZE(buf)) {
             wchar_t* end = nullptr;
             const unsigned long long parsed = std::wcstoull(buf, &end, 10);
-            if (end != buf && *end == L'\0') {
-                return (std::min)(static_cast<UINT64>(parsed), kMaxSingleDetileBytes);
-            }
+            if (end != buf && *end == L'\0') return (std::min)(static_cast<UINT64>(parsed), kMaxSingleDetileBytes);
         }
         return kDefaultMinGpuDetileBytes;
     }();
@@ -1379,61 +899,26 @@ UINT64 Rdna2DetileCs::DefaultMinGpuDetileBytes() noexcept
 
 std::shared_ptr<Rdna2DetileCs> Rdna2DetileCs::Create(ID3D12Device* device) noexcept
 {
-    if (!device) {
-        return nullptr;
-    }
+    if (!device) return nullptr;
     try {
         auto inst = std::make_shared<Rdna2DetileCs>();
-        if (FAILED(inst->Initialize(device))) {
-            return nullptr;
-        }
-        return inst;
+        return SUCCEEDED(inst->Initialize(device)) ? inst : nullptr;
     } catch (...) {
         return nullptr;
     }
 }
 
-Rdna2DetileCs::MappedUploadChunk::~MappedUploadChunk() noexcept
+Rdna2DetileCs::Rdna2DetileCs() noexcept
+    : uploadRecycler_(MakeUploadRecyclerConfig()),
+      uavRecycler_(MakeUavRecyclerConfig())
 {
-    if (resource && data) {
-        if (!pool_core::IsProcessShuttingDown()) {
-            resource->Unmap(0u, nullptr);
-        }
-        data = nullptr;
-    }
-    pool_core::SafeReleaseComOnTeardown(resource);
 }
 
 Rdna2DetileCs::~Rdna2DetileCs() noexcept
 {
     ready_.store(false, std::memory_order_release);
-    std::vector<std::shared_ptr<MappedUploadChunk>> droppedUploads;
-    std::shared_ptr<MappedUploadChunk> droppedActiveUpload;
-    {
-        std::lock_guard<std::mutex> lock(uploadPoolMutex_);
-        droppedUploads.swap(retiredUploadChunks_);
-        droppedActiveUpload = std::move(uploadChunk_);
-        uploadChunkUsed_ = 0ull;
-    }
-    droppedUploads.clear();
-    droppedActiveUpload.reset();
-
-    std::vector<UavSlice> droppedUavRetired;
-    ComPtr<ID3D12Resource> droppedActiveUav;
-    std::vector<PooledUavEntry> droppedUavPool;
-    {
-        std::lock_guard<std::mutex> lock(uavPoolMutex_);
-        droppedUavRetired.swap(retiredUavChunks_);
-        droppedActiveUav = std::move(uavChunk_.resource);
-        uavChunk_ = {};
-        uavChunkUsed_ = 0ull;
-        droppedUavPool.swap(uavPool_);
-        uavPoolTotalBytes_ = 0ull;
-    }
-    droppedUavRetired.clear();
-    droppedActiveUav.Reset();
-    droppedUavPool.clear();
-
+    uploadRecycler_.Clear();
+    uavRecycler_.Clear();
     extendedPipelineState_.Reset();
     pipelineState_.Reset();
     rootSignature_.Reset();
@@ -1443,393 +928,114 @@ Rdna2DetileCs::~Rdna2DetileCs() noexcept
 
 HRESULT Rdna2DetileCs::Initialize(ID3D12Device* device) noexcept
 {
-    if (!device) {
-        return E_INVALIDARG;
-    }
-    if (ready_.load(std::memory_order_acquire)) {
-        return (device_.Get() == device) ? S_OK : E_UNEXPECTED;
-    }
-
-    std::lock_guard<std::mutex> initLock(initMutex_);
-    if (ready_.load(std::memory_order_relaxed)) {
-        return (device_.Get() == device) ? S_OK : E_UNEXPECTED;
-    }
-
+    if (!device) return E_INVALIDARG;
+    if (ready_.load(std::memory_order_acquire)) return (device_.Get() == device) ? S_OK : E_UNEXPECTED;
+    std::lock_guard<std::mutex> lock(initMutex_);
+    if (ready_.load(std::memory_order_relaxed)) return (device_.Get() == device) ? S_OK : E_UNEXPECTED;
     bool isBuilder = false;
     auto entry = SharedDevicePsoEntry::AcquireOrCreate(device, isBuilder);
-    HRESULT hr = E_OUTOFMEMORY;
-    if (entry) {
-        hr = isBuilder ? entry->Build() : entry->Wait();
-    }
-
+    const HRESULT hr = entry ? (isBuilder ? entry->Build() : entry->Wait()) : E_OUTOFMEMORY;
     if (SUCCEEDED(hr) && entry) {
         device_ = entry->device;
         rootSignature_ = entry->rootSignature;
         pipelineState_ = entry->pipelineState;
         usingWave32_.store(entry->usedWave32, std::memory_order_release);
         sharedPsoEntry_ = std::move(entry);
-        if (isBuilder) {
-            psoCompilations_.fetch_add(1u, std::memory_order_relaxed);
-        } else {
-            psoCacheHits_.fetch_add(1u, std::memory_order_relaxed);
-        }
+        (isBuilder ? psoCompilations_ : psoCacheHits_).fetch_add(1u, std::memory_order_relaxed);
         ready_.store(true, std::memory_order_release);
     }
     return hr;
 }
 
-bool Rdna2DetileCs::IsReady() const noexcept
-{
-    return ready_.load(std::memory_order_acquire);
-}
-
-HRESULT Rdna2DetileCs::EnsureReadyForRecording() noexcept
-{
-    return ready_.load(std::memory_order_acquire) ? S_OK : E_UNEXPECTED;
-}
+bool Rdna2DetileCs::IsReady() const noexcept { return ready_.load(std::memory_order_acquire); }
 
 ID3D12PipelineState* Rdna2DetileCs::ResolveDispatchPipelineState(bool needsExtended) noexcept
 {
-    if (!needsExtended || !usingWave32_.load(std::memory_order_acquire)) {
-        return pipelineState_.Get();
-    }
+    if (!needsExtended || !usingWave32_.load(std::memory_order_acquire)) return pipelineState_.Get();
     std::lock_guard<std::mutex> lock(initMutex_);
-    if (extendedPipelineState_) {
-        return extendedPipelineState_.Get();
-    }
-    if (!sharedPsoEntry_) {
-        return nullptr;
-    }
-    ID3D12PipelineState* pso = sharedPsoEntry_->EnsureExtendedPipelineState();
-    if (pso) {
-        extendedPipelineState_ = pso;
+    if (!extendedPipelineState_ && sharedPsoEntry_) {
+        extendedPipelineState_ = sharedPsoEntry_->EnsureExtendedPipelineState();
     }
     return extendedPipelineState_.Get();
 }
 
-HRESULT Rdna2DetileCs::CreateMappedUploadChunk(UINT64 bytes, std::shared_ptr<MappedUploadChunk>& outChunk) noexcept
+HRESULT Rdna2DetileCs::AcquireUploadBuffer(
+    UINT64 bytes, pool_core::PooledBufferRecycler::AcquiredBuffer& out) noexcept
 {
-    outChunk.reset();
-    ComPtr<ID3D12Resource> res;
-    HRESULT hr = CreateDetileBuffer(
-        device_.Get(), D3D12_HEAP_TYPE_UPLOAD, bytes,
-        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, res);
-    if (FAILED(hr)) return hr;
-    void* mapped = nullptr;
-    constexpr D3D12_RANGE noRead{0u, 0u};
-    hr = res->Map(0u, &noRead, &mapped);
-    if (FAILED(hr) || !mapped) return FAILED(hr) ? hr : E_FAIL;
-    try {
-        auto chunk = std::make_shared<MappedUploadChunk>();
-        chunk->gpuBase = res->GetGPUVirtualAddress();
-        chunk->resource = std::move(res);
-        chunk->data = static_cast<std::byte*>(mapped);
-        chunk->capacityBytes = bytes;
-        TrackDetileObjectVram(chunk->resource.Get(), AlignUpU64(bytes, 64ull * 1024ull), /*isStaging=*/true);
-        outChunk = std::move(chunk);
-    } catch (...) {
-        res->Unmap(0u, nullptr);
-        return E_OUTOFMEMORY;
-    }
-    return S_OK;
-}
-
-HRESULT Rdna2DetileCs::AcquireUploadSlice(UINT64 bytes, UploadSlice& outSlice) noexcept
-{
-    outSlice = {};
-    const UINT64 alignedBytes = AlignUpU64(bytes, 256ull);
-    if (alignedBytes == 0ull || alignedBytes > kMaxSingleDetileBytes) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    if (alignedBytes <= kMaxPooledUploadBytes) {
-        std::shared_ptr<MappedUploadChunk> droppedChunk;
-        {
-            std::lock_guard<std::mutex> lock(uploadPoolMutex_);
-            EnsureBumpChunkCapacityLocked(
-                uploadChunk_, uploadChunkUsed_, retiredUploadChunks_, kMaxRetiredUploadChunks,
-                nextUploadChunkBytes_, kMaxUploadChunkBytes, alignedBytes, 256ull, uploadPoolMisses_,
-                [](const std::shared_ptr<MappedUploadChunk>& c) noexcept {
-                    return c && c->resource && c->data;
-                },
-                [](const std::shared_ptr<MappedUploadChunk>& c) noexcept {
-                    return c.use_count() == 1 && pool_core::IsComExclusivelyOwned(c->resource.Get());
-                },
-                [](const std::shared_ptr<MappedUploadChunk>& c) noexcept { return c->capacityBytes; },
-                [this](UINT64 sz, std::shared_ptr<MappedUploadChunk>& out) noexcept {
-                    return SUCCEEDED(CreateMappedUploadChunk(sz, out));
-                },
-                [](std::shared_ptr<MappedUploadChunk>& c) noexcept { c.reset(); },
-                [&](std::shared_ptr<MappedUploadChunk>&& ev) noexcept { droppedChunk = std::move(ev); });
-            const UINT64 offset = AlignUpU64(uploadChunkUsed_, 256ull);
-            if (uploadChunk_ && uploadChunk_->resource && uploadChunk_->data &&
-                offset <= uploadChunk_->capacityBytes &&
-                alignedBytes <= (uploadChunk_->capacityBytes - offset)) {
-                outSlice.chunk = uploadChunk_;
-                outSlice.data = uploadChunk_->data + offset;
-                outSlice.offset = offset;
-                outSlice.gpuBase = uploadChunk_->gpuBase + offset;
-                outSlice.dedicated = false;
-                uploadChunkUsed_ = offset + alignedBytes;
-                uploadPoolHits_.fetch_add(1u, std::memory_order_relaxed);
-                return S_OK;
-            }
+    const UINT64 aligned = AlignUpU64(bytes, 256ull);
+    if (!aligned || aligned > kMaxSingleDetileBytes) return DXGI_ERROR_UNSUPPORTED;
+    const HRESULT hr = uploadRecycler_.Acquire(device_.Get(), aligned, out);
+    if (SUCCEEDED(hr) && out.resource) {
+        (out.reused ? uploadPoolHits_ : uploadPoolMisses_).fetch_add(1u, std::memory_order_relaxed);
+        if (!out.pooled) {
+            pool_core::AttachVramBudgetTag(
+                out.resource.Get(), AlignUpU64(out.capacityBytes, 64ull * 1024ull),
+                pool_core::PoolBudgetKind::Staging);
         }
-    }
-
-    std::shared_ptr<MappedUploadChunk> dedicatedChunk;
-    const HRESULT hr = CreateMappedUploadChunk(alignedBytes, dedicatedChunk);
-    if (SUCCEEDED(hr) && dedicatedChunk) {
-        outSlice.data = dedicatedChunk->data;
-        outSlice.offset = 0ull;
-        outSlice.gpuBase = dedicatedChunk->gpuBase;
-        outSlice.chunk = std::move(dedicatedChunk);
-        outSlice.dedicated = true;
-        uploadPoolMisses_.fetch_add(1u, std::memory_order_relaxed);
     }
     return hr;
 }
 
-HRESULT Rdna2DetileCs::CreateDefaultUavBuffer(UINT64 bytes, ComPtr<ID3D12Resource>& outBuf) noexcept
+HRESULT Rdna2DetileCs::AcquireUavBuffer(
+    UINT64 bytes, pool_core::PooledBufferRecycler::AcquiredBuffer& out) noexcept
 {
-    // D3D12 DEFAULT buffers start in COMMON (passing UNORDERED_ACCESS triggers Warning #1328);
-    // the first Dispatch implicitly promotes COMMON -> UNORDERED_ACCESS on DIRECT/COMPUTE lists.
-    const HRESULT hr = CreateDetileBuffer(
-        device_.Get(), D3D12_HEAP_TYPE_DEFAULT, bytes,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, outBuf);
-    if (SUCCEEDED(hr) && outBuf) {
-        TrackDetileObjectVram(outBuf.Get(), AlignUpU64(bytes, 64ull * 1024ull), /*isStaging=*/false);
+    const UINT64 aligned = AlignUpU64(bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+    if (!aligned || aligned > kMaxSingleDetileBytes) return DXGI_ERROR_UNSUPPORTED;
+    const HRESULT hr = uavRecycler_.Acquire(device_.Get(), aligned, out);
+    if (SUCCEEDED(hr) && out.resource) {
+        (out.reused ? uavPoolHits_ : uavPoolMisses_).fetch_add(1u, std::memory_order_relaxed);
+        if (!out.pooled) {
+            pool_core::AttachVramBudgetTag(
+                out.resource.Get(), AlignUpU64(out.capacityBytes, 64ull * 1024ull),
+                pool_core::PoolBudgetKind::Internal);
+        }
     }
     return hr;
-}
-
-HRESULT Rdna2DetileCs::AcquireUavSlice(UINT64 bytes, UavSlice& outSlice) noexcept
-{
-    outSlice = {};
-    const UINT64 alignedBytes = AlignUpU64(bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-    if (alignedBytes == 0ull || alignedBytes > kMaxSingleDetileBytes) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    if (alignedBytes <= kMaxPooledUavSliceBytes) {
-        ComPtr<ID3D12Resource> droppedUav;
-        {
-            std::lock_guard<std::mutex> lock(uavPoolMutex_);
-            EnsureBumpChunkCapacityLocked(
-                uavChunk_, uavChunkUsed_, retiredUavChunks_, kMaxRetiredUavChunks,
-                nextUavChunkBytes_, kMaxUavChunkBytes, alignedBytes,
-                D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, uavPoolMisses_,
-                [](const UavSlice& c) noexcept { return c.resource != nullptr; },
-                [](const UavSlice& c) noexcept { return pool_core::IsComExclusivelyOwned(c.resource.Get()); },
-                [](const UavSlice& c) noexcept { return c.capacityBytes; },
-                [this](UINT64 sz, UavSlice& out) noexcept {
-                    ComPtr<ID3D12Resource> freshBuf;
-                    if (FAILED(CreateDefaultUavBuffer(sz, freshBuf)) || !freshBuf) return false;
-                    out.gpuBase = freshBuf->GetGPUVirtualAddress();
-                    out.resource = std::move(freshBuf);
-                    out.offset = 0ull;
-                    out.capacityBytes = sz;
-                    return true;
-                },
-                [](UavSlice& c) noexcept { c = {}; },
-                [&](UavSlice&& ev) noexcept { droppedUav = std::move(ev.resource); });
-            const UINT64 offset = AlignUpU64(uavChunkUsed_, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-            if (uavChunk_.resource &&
-                offset <= uavChunk_.capacityBytes &&
-                alignedBytes <= (uavChunk_.capacityBytes - offset)) {
-                outSlice.resource = uavChunk_.resource;
-                outSlice.offset = offset;
-                outSlice.gpuBase = uavChunk_.gpuBase + offset;
-                outSlice.capacityBytes = uavChunk_.capacityBytes;
-                uavChunkUsed_ = offset + alignedBytes;
-                uavPoolHits_.fetch_add(1u, std::memory_order_relaxed);
-                return S_OK;
-            }
-        }
-    }
-
-    ComPtr<ID3D12Resource> dedicated;
-    const HRESULT hr = AcquireUavOutputBuffer(alignedBytes, dedicated);
-    if (SUCCEEDED(hr) && dedicated) {
-        outSlice.gpuBase = dedicated->GetGPUVirtualAddress();
-        outSlice.resource = std::move(dedicated);
-        outSlice.offset = 0ull;
-    }
-    return hr;
-}
-
-HRESULT Rdna2DetileCs::AcquireUavOutputBuffer(UINT64 bytes, ComPtr<ID3D12Resource>& outBuf) noexcept
-{
-    outBuf.Reset();
-    if (!device_ || bytes == 0ull || bytes > kMaxSingleDetileBytes) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    constexpr UINT64 kOversizedUavGranularity = 1024ull * 1024ull;
-    const UINT64 alignedGranular = AlignUpU64((std::max)(bytes, kOversizedUavGranularity), kOversizedUavGranularity);
-    const UINT64 bucketBytes = (alignedGranular <= kMaxSingleDetileBytes)
-        ? alignedGranular
-        : AlignUpU64(bytes, 256ull);
-    const UINT64 maxReuseBytes = (bucketBytes <= kMaxSingleDetileBytes - 4ull * kOversizedUavGranularity)
-        ? (bucketBytes + 4ull * kOversizedUavGranularity)
-        : kMaxSingleDetileBytes;
-
-    {
-        std::lock_guard<std::mutex> lock(uavPoolMutex_);
-        size_t bestIdx = SIZE_MAX;
-        UINT64 bestSize = UINT64_MAX;
-        for (size_t i = 0u; i < uavPool_.size(); ++i) {
-            auto& entry = uavPool_[i];
-            if (!entry.resource || entry.sizeBytes < bytes || entry.sizeBytes > maxReuseBytes) {
-                continue;
-            }
-            // Refcount == 1 (only uavPool_ holds it) guarantees every prior command list and
-            // GPU submission batch that retained this buffer has completed and released it,
-            // so the buffer has decayed back to D3D12_RESOURCE_STATE_COMMON and will implicitly
-            // promote to D3D12_RESOURCE_STATE_UNORDERED_ACCESS on the next Dispatch (while
-            // same-CL/same-batch reuses inherit UNORDERED_ACCESS from the post-copy barrier).
-            if (pool_core::IsComExclusivelyOwned(entry.resource.Get()) && entry.sizeBytes < bestSize) {
-                bestIdx = i;
-                bestSize = entry.sizeBytes;
-            }
-        }
-        if (bestIdx != SIZE_MAX) {
-            outBuf = uavPool_[bestIdx].resource;
-            uavPoolHits_.fetch_add(1u, std::memory_order_relaxed);
-            return S_OK;
-        }
-    }
-
-    const UINT64 allocBytes = (bucketBytes <= kMaxSingleDetileBytes) ? bucketBytes : AlignUpU64(bytes, 256ull);
-    ComPtr<ID3D12Resource> created;
-    const HRESULT hr = CreateDefaultUavBuffer(allocBytes, created);
-    if (FAILED(hr) || !created) {
-        return FAILED(hr) ? hr : E_FAIL;
-    }
-    uavPoolMisses_.fetch_add(1u, std::memory_order_relaxed);
-
-    if (allocBytes <= (kMaxPooledUavTotalBytes / 2ull)) {
-        std::vector<ComPtr<ID3D12Resource>> droppedUavs;
-        {
-            std::lock_guard<std::mutex> lock(uavPoolMutex_);
-            while (!uavPool_.empty() &&
-                   (uavPool_.size() >= kMaxPooledUavBuffers ||
-                    uavPoolTotalBytes_ + allocBytes > kMaxPooledUavTotalBytes)) {
-                size_t evictIdx = 0u;
-                for (size_t i = 0u; i < uavPool_.size(); ++i) {
-                    auto& cand = uavPool_[i];
-                    if (!cand.resource) {
-                        evictIdx = i;
-                        break;
-                    }
-                    if (pool_core::IsComExclusivelyOwned(cand.resource.Get())) {
-                        evictIdx = i;
-                        break;
-                    }
-                }
-                uavPoolTotalBytes_ = (uavPoolTotalBytes_ >= uavPool_[evictIdx].sizeBytes)
-                    ? (uavPoolTotalBytes_ - uavPool_[evictIdx].sizeBytes)
-                    : 0ull;
-                try {
-                    droppedUavs.push_back(std::move(uavPool_[evictIdx].resource));
-                } catch (...) {
-                }
-                uavPool_.erase(uavPool_.begin() + static_cast<std::ptrdiff_t>(evictIdx));
-            }
-            try {
-                uavPool_.push_back(PooledUavEntry{created, allocBytes});
-                uavPoolTotalBytes_ += allocBytes;
-            } catch (...) {
-            }
-        }
-    }
-    outBuf = std::move(created);
-    return S_OK;
 }
 
 HRESULT Rdna2DetileCs::RecordTextureDetileUpload(
-    ID3D12GraphicsCommandList& list,
-    ID3D12Resource& destTexture,
-    const D3D12_RESOURCE_DESC& scarlettDesc,
-    const void* cpuSrc,
-    D3D12_RESOURCE_STATES currentState,
-    std::vector<ComPtr<ID3D12Resource>>& retainedResources,
-    UINT firstSubresource,
-    UINT subresourceCount,
-    bool skipRangeValidation,
-    const ScarlettTextureLayout* precomputedLayout,
-    UINT64 minBytesThreshold,
-    const D3D12_RESOURCE_DESC* precomputedNativeDesc,
-    DetileRejectReason* outRejectReason) noexcept
+    ID3D12GraphicsCommandList& list, ID3D12Resource& destTexture,
+    const D3D12_RESOURCE_DESC& scarlettDesc, const void* cpuSrc,
+    D3D12_RESOURCE_STATES currentState, std::vector<ComPtr<ID3D12Resource>>& retainedResources,
+    UINT firstSubresource, UINT subresourceCount, bool skipRangeValidation,
+    const ScarlettTextureLayout* precomputedLayout, UINT64 minBytesThreshold,
+    const D3D12_RESOURCE_DESC* precomputedNativeDesc, DetileRejectReason* outRejectReason) noexcept
 {
-    DetileUploadRequest req{};
-    req.destTexture = &destTexture;
-    req.scarlettDesc = &scarlettDesc;
-    req.cpuSrc = cpuSrc;
-    req.currentState = currentState;
-    req.firstSubresource = firstSubresource;
-    req.subresourceCount = subresourceCount;
-    req.skipRangeValidation = skipRangeValidation;
-    req.precomputedLayout = precomputedLayout;
-    req.minBytesThreshold = minBytesThreshold;
-    req.precomputedNativeDesc = precomputedNativeDesc;
-    req.outRejectReason = outRejectReason;
+    DetileUploadRequest req{
+        &destTexture, &scarlettDesc, cpuSrc, currentState, firstSubresource, subresourceCount,
+        skipRangeValidation, precomputedLayout, minBytesThreshold, precomputedNativeDesc,
+        outRejectReason, nullptr};
     return RecordTextureDetileUploadBatch(list, &req, 1u, retainedResources, nullptr);
 }
 
 HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
-    ID3D12GraphicsCommandList& list,
-    const DetileUploadRequest* requests,
-    size_t requestCount,
-    std::vector<ComPtr<ID3D12Resource>>& retainedResources,
-    HRESULT* outResults) noexcept
+    ID3D12GraphicsCommandList& list, const DetileUploadRequest* requests, size_t requestCount,
+    std::vector<ComPtr<ID3D12Resource>>& retainedResources, HRESULT* outResults) noexcept
 {
-    if (requestCount == 0u) {
-        return S_OK;
-    }
-    if (!requests) {
-        return E_POINTER;
-    }
-    if (FAILED(EnsureReadyForRecording())) {
-        FailDetileRequests(requests, requestCount, DetileRejectReason::NotReady, E_UNEXPECTED, outResults);
-        return E_UNEXPECTED;
-    }
+    if (requestCount == 0u) return S_OK;
+    if (!requests) return E_POINTER;
+    if (!IsReady()) { FailDetileRequests(requests, requestCount, DetileRejectReason::NotReady, E_UNEXPECTED, outResults); return E_UNEXPECTED; }
     const D3D12_COMMAND_LIST_TYPE listType = list.GetType();
-    if (listType != D3D12_COMMAND_LIST_TYPE_DIRECT &&
-        listType != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+    if (listType != D3D12_COMMAND_LIST_TYPE_DIRECT && listType != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
         FailDetileRequests(requests, requestCount, DetileRejectReason::ListType, DXGI_ERROR_UNSUPPORTED, outResults);
         return DXGI_ERROR_UNSUPPORTED;
     }
 
     struct PreparedItem {
-        size_t reqIndex = 0u;
+        size_t reqIndex = 0u, spanStart = 0u;
         ID3D12Resource* destTexture = nullptr;
         D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON;
-        UINT firstSubresource = 0u;
-        UINT count = 0u;
-        bool allSubresources = false;
-        bool is3d = false;
-        bool isThick3d = false;
-        bool isThin3d = false;
-        bool needsExtendedShader = false;
-        bool expandB4G4R4A4 = false;
+        UINT firstSub = 0u, count = 0u;
+        bool allSubs = false, is3d = false, isThick3d = false, isThin3d = false;
+        bool needsExtended = false, expandB4 = false, skipVal = false, useBaked = false, valid = true;
         const ScarlettTextureLayout* layout = nullptr;
-        UINT32 xBitsPacked = 0u;
-        UINT32 yBitsPacked = 0u;
-        UINT32 zBitsPacked = 0u;
-        size_t spanStart = 0u;
-        UINT64 uploadPackedBytes = 0ull;
-        UINT64 uploadBatchOffset = 0ull;
-        size_t uploadRunIndex = SIZE_MAX;
-        UINT64 requiredDstBufferBytes = 0ull;
-        UINT64 uavBatchOffset = 0ull;
-        size_t uavRunIndex = SIZE_MAX;
         const void* cpuSrc = nullptr;
-        bool skipRangeValidation = false;
-        bool useBakedInput = false;
-        const BakedUploadInput* bakedInput = nullptr;
-        bool valid = true;
-        UploadSlice uploadSlice{};
-        UavSlice uavSlice{};
-        UINT64 totalRawSrcBytes = 0ull;
-        UINT64 totalStagingBytes = 0ull;
+        const BakedUploadInput* baked = nullptr;
+        UINT32 xBits = 0u, yBits = 0u, zBits = 0u;
+        UINT64 uploadPackedBytes = 0ull, uploadBatchOff = UINT64_MAX, dstBytes = 0ull, uavBatchOff = UINT64_MAX;
+        UINT64 totalRawBytes = 0ull, totalStagingBytes = 0ull, uavOff = 0ull;
+        D3D12_GPU_VIRTUAL_ADDRESS uploadGpuBase = 0ull, uavGpuBase = 0ull;
+        ComPtr<ID3D12Resource> ownUploadRes, uavRes;
     };
 
     std::vector<PreparedItem> prepared;
@@ -1846,12 +1052,11 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
         return E_OUTOFMEMORY;
     }
 
-    constexpr UINT kInlineSubresources = 16u;
-    std::array<UINT, kInlineSubresources> inlineNumRows{};
-    std::array<UINT64, kInlineSubresources> inlineRowSizes{};
+    std::array<UINT, 16u> inlineNumRows{};
+    std::array<UINT64, 16u> inlineRowSizes{};
     std::vector<UINT> scratchNumRows;
     std::vector<UINT64> scratchRowSizes;
-    std::vector<PooledBufferRun> uploadRuns;
+    UINT64 combinedUploadBytes = 0ull;
     HRESULT singleItemHr = DXGI_ERROR_UNSUPPORTED;
 
     for (size_t r = 0u; r < requestCount; ++r) {
@@ -1859,425 +1064,292 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
         const auto failItem = [&](DetileRejectReason reason, HRESULT hr) noexcept {
             ReportDetileItemFailure(requests, r, reason, hr, outResults, requestCount, &singleItemHr);
         };
-        if (req.outRejectReason) {
-            *req.outRejectReason = DetileRejectReason::Supported;
-        }
-        const bool hasBakedInput = (req.bakedInput != nullptr && req.bakedInput->IsValid());
-        if (!req.destTexture || !req.scarlettDesc || (!hasBakedInput && !req.cpuSrc)) {
-            failItem(
-                DetileRejectReason::UnreadableOrError,
-                (!req.destTexture || !req.scarlettDesc) ? E_INVALIDARG : E_POINTER);
+        if (req.outRejectReason) *req.outRejectReason = DetileRejectReason::Supported;
+        const bool hasBaked = (req.bakedInput != nullptr && req.bakedInput->IsValid());
+        if (!req.destTexture || !req.scarlettDesc || (!hasBaked && !req.cpuSrc)) {
+            failItem(DetileRejectReason::UnreadableOrError, (!req.destTexture || !req.scarlettDesc) ? E_INVALIDARG : E_POINTER);
             continue;
         }
         if (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE && !IsComputeCompatibleState(req.currentState)) {
             failItem(DetileRejectReason::ListType, DXGI_ERROR_UNSUPPORTED);
             continue;
         }
-
-        PreparedItem item{};
-        item.reqIndex = r;
-        item.destTexture = req.destTexture;
-        item.currentState = req.currentState;
-        item.firstSubresource = req.firstSubresource;
-        item.cpuSrc = req.cpuSrc;
-        item.skipRangeValidation = req.skipRangeValidation;
-        item.useBakedInput = hasBakedInput;
-        item.bakedInput = hasBakedInput ? req.bakedInput : nullptr;
-        std::unique_ptr<ScarlettTextureLayout> computedOwnedLayout;
-        if (req.precomputedLayout) {
-            item.layout = req.precomputedLayout;
-        } else {
-            try {
-                computedOwnedLayout = std::make_unique<ScarlettTextureLayout>();
-            } catch (...) {
+        std::unique_ptr<ScarlettTextureLayout> ownedLay;
+        const ScarlettTextureLayout* layPtr = req.precomputedLayout;
+        if (!layPtr) {
+            try { ownedLay = std::make_unique<ScarlettTextureLayout>(); } catch (...) {
                 failItem(DetileRejectReason::UnreadableOrError, E_OUTOFMEMORY);
                 continue;
             }
-            const HRESULT layoutHr = ComputeScarlettTextureLayout(*req.scarlettDesc, *computedOwnedLayout);
-            if (FAILED(layoutHr)) {
-                failItem(DetileRejectReason::FormatOrDesc, layoutHr);
+            if (const HRESULT lhr = ComputeScarlettTextureLayout(*req.scarlettDesc, *ownedLay); FAILED(lhr)) {
+                failItem(DetileRejectReason::FormatOrDesc, lhr);
                 continue;
             }
-            item.layout = computedOwnedLayout.get();
+            layPtr = ownedLay.get();
         }
-        const ScarlettTextureLayout& layout = *item.layout;
-        const D3D12_RESOURCE_DESC nativeDesc =
-            req.precomputedNativeDesc ? *req.precomputedNativeDesc : req.destTexture->GetDesc();
-        const DetileRejectReason canReason = ValidateDetileAndPackPatternByListType(
-            listType, *req.destTexture, *req.scarlettDesc, layout,
-            req.firstSubresource, req.subresourceCount, req.minBytesThreshold, &nativeDesc,
-            nullptr, &item.xBitsPacked, &item.yBitsPacked, &item.zBitsPacked);
-        if (canReason != DetileRejectReason::Supported) {
-            failItem(canReason, DXGI_ERROR_UNSUPPORTED);
-            continue;
-        }
+        const ScarlettTextureLayout& layout = *layPtr;
+        const D3D12_RESOURCE_DESC nativeDesc = req.precomputedNativeDesc ? *req.precomputedNativeDesc : req.destTexture->GetDesc();
+        PreparedItem item{};
+        item.reqIndex = r; item.destTexture = req.destTexture; item.currentState = req.currentState;
+        item.firstSub = req.firstSubresource; item.layout = layPtr; item.cpuSrc = req.cpuSrc;
+        item.skipVal = req.skipRangeValidation; item.useBaked = hasBaked; item.baked = hasBaked ? req.bakedInput : nullptr;
+        const DetileRejectReason canReason = ValidateDetileRequest(
+            listType, *req.destTexture, *req.scarlettDesc, layout, req.firstSubresource, req.subresourceCount,
+            req.minBytesThreshold, nativeDesc, &item.xBits, &item.yBits, &item.zBits);
+        if (canReason != DetileRejectReason::Supported) { failItem(canReason, DXGI_ERROR_UNSUPPORTED); continue; }
         item.is3d = layout.volume;
         item.isThick3d = (layout.volume && layout.pattern3d != nullptr);
         item.isThin3d = (layout.volume && layout.pattern2d != nullptr);
-        item.needsExtendedShader = item.isThin3d || layout.xorEquation != nullptr;
-        item.expandB4G4R4A4 =
-            uma_upload_detail::IsB4G4R4A4Expansion(req.scarlettDesc->Format, nativeDesc.Format);
+        item.needsExtended = item.isThin3d || (layout.xorEquation != nullptr);
+        item.expandB4 = uma_upload_detail::IsB4G4R4A4Expansion(req.scarlettDesc->Format, nativeDesc.Format);
         const UINT nativeMips = nativeDesc.MipLevels;
-        const UINT nativeSlices = item.is3d ? 1u : static_cast<UINT>(nativeDesc.DepthOrArraySize);
-        const UINT totalNativeSubresources = nativeMips * nativeSlices;
-        const UINT count = (req.subresourceCount == UINT_MAX)
-            ? (totalNativeSubresources - req.firstSubresource)
-            : req.subresourceCount;
-        item.count = count;
-        item.allSubresources = (req.firstSubresource == 0u && count == totalNativeSubresources);
+        const UINT totalSubs = nativeMips * (item.is3d ? 1u : static_cast<UINT>(nativeDesc.DepthOrArraySize));
+        item.count = (req.subresourceCount == UINT_MAX) ? (totalSubs - req.firstSubresource) : req.subresourceCount;
+        item.allSubs = (req.firstSubresource == 0u && item.count == totalSubs);
 
-        // Coalesce disjoint subresource ranges on the same texture into the single batch;
-        // only defer to serial fallback if subresources overlap or states conflict.
-        bool duplicateConflict = false;
-        const UINT reqSubEnd = item.firstSubresource + item.count;
-        for (auto& existing : prepared) {
-            if (existing.destTexture != req.destTexture) {
-                continue;
+        bool dupConflict = false;
+        const UINT reqEnd = item.firstSub + item.count;
+        for (auto& ex : prepared) {
+            if (ex.destTexture != req.destTexture) continue;
+            if (((item.firstSub < ex.firstSub + ex.count) && (ex.firstSub < reqEnd)) || ex.currentState != req.currentState) {
+                dupConflict = true; break;
             }
-            const UINT exEnd = existing.firstSubresource + existing.count;
-            const bool overlaps = (item.firstSubresource < exEnd) && (existing.firstSubresource < reqSubEnd);
-            if (overlaps || existing.currentState != req.currentState) {
-                duplicateConflict = true;
-                break;
-            }
-            existing.allSubresources = false;
-            item.allSubresources = false;
+            ex.allSubs = item.allSubs = false;
         }
-        if (duplicateConflict) {
-            try {
-                deferredDuplicates.push_back(r);
-            } catch (...) {
-                failItem(DetileRejectReason::UnreadableOrError, E_OUTOFMEMORY);
-            }
+        if (dupConflict) {
+            try { deferredDuplicates.push_back(r); } catch (...) { failItem(DetileRejectReason::UnreadableOrError, E_OUTOFMEMORY); }
             continue;
         }
-
         const size_t spanStart = batchFootprints.size();
         item.spanStart = spanStart;
         UINT* numRows = inlineNumRows.data();
-        UINT64* rowSizesInBytes = inlineRowSizes.data();
+        UINT64* rowSizes = inlineRowSizes.data();
         try {
-            batchFootprints.resize(spanStart + count);
-            batchSpans.resize(spanStart + count);
-            if (count > kInlineSubresources) {
-                scratchNumRows.resize(count);
-                scratchRowSizes.resize(count);
-                numRows = scratchNumRows.data();
-                rowSizesInBytes = scratchRowSizes.data();
+            batchFootprints.resize(spanStart + item.count);
+            batchSpans.resize(spanStart + item.count);
+            if (item.count > inlineNumRows.size()) {
+                scratchNumRows.resize(item.count); scratchRowSizes.resize(item.count);
+                numRows = scratchNumRows.data(); rowSizes = scratchRowSizes.data();
             }
         } catch (...) {
-            batchFootprints.resize(spanStart);
-            batchSpans.resize(spanStart);
+            batchFootprints.resize(spanStart); batchSpans.resize(spanStart);
             failItem(DetileRejectReason::UnreadableOrError, E_OUTOFMEMORY);
             continue;
         }
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT* itemFootprints = batchFootprints.data() + spanStart;
-        SubresourceDetileSpan* itemSpans = batchSpans.data() + spanStart;
-        UINT64 totalStagingBytes = 0ull;
-        device_->GetCopyableFootprints(
-            &nativeDesc, req.firstSubresource, count, 0ull,
-            itemFootprints, numRows, rowSizesInBytes, &totalStagingBytes);
-        if (totalStagingBytes == 0ull || totalStagingBytes == UINT64_MAX ||
-            totalStagingBytes > kMaxSingleDetileBytes) {
-            batchFootprints.resize(spanStart);
-            batchSpans.resize(spanStart);
+        auto* fps = batchFootprints.data() + spanStart;
+        auto* spans = batchSpans.data() + spanStart;
+        UINT64 totalStaging = 0ull;
+        device_->GetCopyableFootprints(&nativeDesc, item.firstSub, item.count, 0ull, fps, numRows, rowSizes, &totalStaging);
+        if (!totalStaging || totalStaging == UINT64_MAX || totalStaging > kMaxSingleDetileBytes) {
+            batchFootprints.resize(spanStart); batchSpans.resize(spanStart);
             failItem(DetileRejectReason::ExceedsMaxBytes, DXGI_ERROR_UNSUPPORTED);
             continue;
         }
-
-        UINT64 requiredDstBufferBytes = totalStagingBytes;
-        const UINT dstElemBytes = item.expandB4G4R4A4 ? 4u : layout.format.bytes;
+        UINT64 reqDstBytes = totalStaging;
+        const UINT dstElemBytes = item.expandB4 ? 4u : layout.format.bytes;
         bool spanOk = true;
-        for (UINT i = 0u; i < count; ++i) {
-            const UINT sub = req.firstSubresource + i;
-            const UINT level = sub % nativeMips;
-            const auto& mip = layout.mips[level];
-            if (mip.inMipTail) {
-                item.needsExtendedShader = true;
-            }
-            const UINT expectedDepth = item.is3d ? mip.realDepth : 1u;
-            const UINT64 expectedRowBytes =
-                static_cast<UINT64>(mip.widthElements) * static_cast<UINT64>(dstElemBytes);
-            if (numRows[i] != mip.heightElements ||
-                rowSizesInBytes[i] != expectedRowBytes ||
-                itemFootprints[i].Footprint.Depth != expectedDepth ||
-                itemFootprints[i].Footprint.RowPitch < expectedRowBytes ||
-                (itemFootprints[i].Footprint.RowPitch & 3u) != 0u) {
+        for (UINT i = 0u; i < item.count; ++i) {
+            const auto& mip = layout.mips[(item.firstSub + i) % nativeMips];
+            if (mip.inMipTail) item.needsExtended = true;
+            const UINT expDepth = item.is3d ? mip.realDepth : 1u;
+            const UINT64 expRow = static_cast<UINT64>(mip.widthElements) * dstElemBytes;
+            if (numRows[i] != mip.heightElements || rowSizes[i] != expRow ||
+                fps[i].Footprint.Depth != expDepth || fps[i].Footprint.RowPitch < expRow || (fps[i].Footprint.RowPitch & 3u)) {
                 failItem(DetileRejectReason::FormatOrDesc, DXGI_ERROR_UNSUPPORTED);
-                spanOk = false;
-                break;
+                spanOk = false; break;
             }
-            const UINT64 dstSlicePitch =
-                static_cast<UINT64>(numRows[i]) * static_cast<UINT64>(itemFootprints[i].Footprint.RowPitch);
-            const UINT64 dstSubBytes = static_cast<UINT64>(expectedDepth) * dstSlicePitch;
-            if (dstSlicePitch > UINT32_MAX || dstSubBytes > UINT32_MAX) {
+            const UINT64 sliceP = static_cast<UINT64>(numRows[i]) * fps[i].Footprint.RowPitch;
+            const UINT64 subB = static_cast<UINT64>(expDepth) * sliceP;
+            if (sliceP > UINT32_MAX || subB > UINT32_MAX) {
                 failItem(DetileRejectReason::ExceedsMaxBytes, DXGI_ERROR_UNSUPPORTED);
-                spanOk = false;
-                break;
+                spanOk = false; break;
             }
-            const UINT64 subDstEnd = itemFootprints[i].Offset + dstSubBytes;
-            if (subDstEnd > requiredDstBufferBytes) {
-                requiredDstBufferBytes = subDstEnd;
-            }
+            reqDstBytes = (std::max)(reqDstBytes, fps[i].Offset + subB);
         }
-        UINT64 totalUploadPackedBytes = 0ull;
-        UINT64 totalRawSrcBytes = 0ull;
         if (spanOk) {
-            DetileRejectReason spanReason = DetileRejectReason::Supported;
+            DetileRejectReason spanRej = DetileRejectReason::Supported;
             HRESULT spanHr = S_OK;
-            if (!BuildDetileUploadSpans(
-                    layout, nativeMips, req.firstSubresource, count,
-                    req.cpuSrc, req.skipRangeValidation,
-                    item.useBakedInput ? item.bakedInput : nullptr,
-                    itemSpans, totalUploadPackedBytes, totalRawSrcBytes,
-                    spanReason, spanHr)) {
-                failItem(spanReason, spanHr);
-                spanOk = false;
+            if (!BuildDetileUploadSpans(layout, nativeMips, item.firstSub, item.count, req.cpuSrc,
+                    req.skipRangeValidation, item.baked, spans, item.uploadPackedBytes, item.totalRawBytes, spanRej, spanHr)) {
+                failItem(spanRej, spanHr); spanOk = false;
             }
         }
-        if (!spanOk) {
-            batchFootprints.resize(spanStart);
-            batchSpans.resize(spanStart);
+        reqDstBytes = AlignUpU64(reqDstBytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+        if (!spanOk || reqDstBytes > kMaxSingleDetileBytes) {
+            if (spanOk) failItem(DetileRejectReason::ExceedsMaxBytes, DXGI_ERROR_UNSUPPORTED);
+            batchFootprints.resize(spanStart); batchSpans.resize(spanStart);
             continue;
         }
-        requiredDstBufferBytes = AlignUpU64(requiredDstBufferBytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-        if (requiredDstBufferBytes > kMaxSingleDetileBytes) {
-            batchFootprints.resize(spanStart);
-            batchSpans.resize(spanStart);
-            failItem(DetileRejectReason::ExceedsMaxBytes, DXGI_ERROR_UNSUPPORTED);
-            continue;
-        }
-
-        item.uploadPackedBytes = totalUploadPackedBytes;
-        item.requiredDstBufferBytes = requiredDstBufferBytes;
-        item.totalRawSrcBytes = totalRawSrcBytes;
-        item.totalStagingBytes = totalStagingBytes;
-        if (!item.useBakedInput) {
-            AppendToPooledBufferRun(
-                totalUploadPackedBytes, kMaxPooledUploadBytes, 256ull,
-                uploadRuns, item.uploadRunIndex, item.uploadBatchOffset);
+        item.dstBytes = reqDstBytes; item.totalStagingBytes = totalStaging;
+        if (!item.useBaked && item.uploadPackedBytes > 0ull) {
+            const UINT64 off = AlignUpU64(combinedUploadBytes, 256ull);
+            if (off <= kMaxPooledBatchBytes && item.uploadPackedBytes <= kMaxPooledBatchBytes - off) {
+                item.uploadBatchOff = off; combinedUploadBytes = off + item.uploadPackedBytes;
+            }
         }
         try {
-            if (computedOwnedLayout) {
-                ownedLayouts.push_back(std::move(computedOwnedLayout));
-            }
+            if (ownedLay) ownedLayouts.push_back(std::move(ownedLay));
             prepared.push_back(std::move(item));
         } catch (...) {
-            batchFootprints.resize(spanStart);
-            batchSpans.resize(spanStart);
+            batchFootprints.resize(spanStart); batchSpans.resize(spanStart);
             failItem(DetileRejectReason::UnreadableOrError, E_OUTOFMEMORY);
-            continue;
         }
     }
 
-    // Stage 2: Acquire upload staging slice(s) (1 combined pool lock for typical batches <= 16 MiB),
-    // copy swizzled UMA spans, then acquire UAV slice(s) (1 combined pool lock for <= 16 MiB).
-    std::vector<UploadSlice> runUploadSlices;
-    std::vector<size_t> runUploadValidCounts;
-    AcquirePooledRunSlices(
-        uploadRuns, runUploadSlices,
-        [&](UINT64 bytes, UploadSlice& s) noexcept { return AcquireUploadSlice(bytes, s); },
-        [](const UploadSlice& s) noexcept { return s.chunk && s.data; },
-        &runUploadValidCounts);
-
+    pool_core::PooledBufferRecycler::AcquiredBuffer sharedUpload{};
+    if (combinedUploadBytes > 0ull && FAILED(AcquireUploadBuffer(combinedUploadBytes, sharedUpload))) sharedUpload = {};
+    UINT64 combinedUavBytes = 0ull;
     size_t validCount = 0u;
-    std::vector<PooledBufferRun> uavRuns;
     for (auto& item : prepared) {
-        const auto failPrepared = [&](DetileRejectReason reason, HRESULT hr) noexcept {
+        const auto failPrep = [&](DetileRejectReason reason, HRESULT hr) noexcept {
             item.valid = false;
             ReportDetileItemFailure(requests, item.reqIndex, reason, hr, outResults, requestCount, &singleItemHr);
         };
-        if (item.useBakedInput) {
-            item.uploadSlice.gpuBase = item.bakedInput->gpuBase;
-            item.uploadSlice.dedicated = false;
+        if (item.useBaked) {
+            item.uploadGpuBase = item.baked->gpuBase;
         } else {
-            const bool usesRun =
-                item.uploadRunIndex < runUploadSlices.size() &&
-                runUploadSlices[item.uploadRunIndex].chunk &&
-                runUploadSlices[item.uploadRunIndex].data;
-            if (usesRun) {
-                const auto& runSlice = runUploadSlices[item.uploadRunIndex];
-                item.uploadSlice.data = runSlice.data + item.uploadBatchOffset;
-                item.uploadSlice.offset = runSlice.offset + item.uploadBatchOffset;
-                item.uploadSlice.gpuBase = runSlice.gpuBase + item.uploadBatchOffset;
-                item.uploadSlice.dedicated = false;
+            const bool useShared = (item.uploadBatchOff != UINT64_MAX && sharedUpload.resource && sharedUpload.mapped);
+            pool_core::PooledBufferRecycler::AcquiredBuffer ownBuf{};
+            std::byte* dstPtr = nullptr;
+            if (useShared) {
+                dstPtr = sharedUpload.mapped + item.uploadBatchOff;
+                item.uploadGpuBase = sharedUpload.resource->GetGPUVirtualAddress() + item.uploadBatchOff;
             } else {
-                const HRESULT hr = AcquireUploadSlice(item.uploadPackedBytes, item.uploadSlice);
-                if (FAILED(hr) || !item.uploadSlice.chunk || !item.uploadSlice.data) {
-                    failPrepared(DetileRejectReason::UnreadableOrError, FAILED(hr) ? hr : E_FAIL);
-                    continue;
+                const HRESULT hr = AcquireUploadBuffer(item.uploadPackedBytes, ownBuf);
+                if (FAILED(hr) || !ownBuf.resource || !ownBuf.mapped) {
+                    failPrep(DetileRejectReason::UnreadableOrError, FAILED(hr) ? hr : E_FAIL); continue;
                 }
+                dstPtr = ownBuf.mapped;
+                item.uploadGpuBase = ownBuf.resource->GetGPUVirtualAddress();
             }
-            const bool copyOk = CopyDetileSpansToUpload(
-                item.cpuSrc, item.skipRangeValidation,
-                batchSpans.data() + item.spanStart, item.count, item.uploadSlice.data);
-            if (!usesRun) UnmapDedicatedUploadSlice(item.uploadSlice, copyOk ? item.uploadPackedBytes : 0ull);
-            if (!copyOk) {
-                failPrepared(DetileRejectReason::UnreadableOrError, HRESULT_FROM_WIN32(ERROR_NOACCESS));
-                continue;
-            }
-            if (usesRun) ++runUploadValidCounts[item.uploadRunIndex];
+            const bool copyOk = CopyDetileSpansToUpload(item.cpuSrc, item.skipVal, batchSpans.data() + item.spanStart, item.count, dstPtr);
+            if (!useShared) UnmapIfDedicatedUpload(ownBuf, copyOk ? item.uploadPackedBytes : 0ull);
+            if (!copyOk) { failPrep(DetileRejectReason::UnreadableOrError, HRESULT_FROM_WIN32(ERROR_NOACCESS)); continue; }
+            if (!useShared) item.ownUploadRes = std::move(ownBuf.resource);
         }
         ++validCount;
-        AppendToPooledBufferRun(
-            item.requiredDstBufferBytes, kMaxPooledUavSliceBytes,
-            D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, uavRuns, item.uavRunIndex, item.uavBatchOffset);
+        const UINT64 uOff = AlignUpU64(combinedUavBytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+        if (uOff <= kMaxPooledBatchBytes && item.dstBytes <= kMaxPooledBatchBytes - uOff) {
+            item.uavBatchOff = uOff; combinedUavBytes = uOff + item.dstBytes;
+        }
     }
-    UnmapDedicatedUploadRuns(runUploadSlices, uploadRuns, runUploadValidCounts);
+    UnmapIfDedicatedUpload(sharedUpload, validCount > 0u ? combinedUploadBytes : 0ull);
 
-    std::vector<UavSlice> runUavSlices;
-    if (validCount > 0u) {
-        AcquirePooledRunSlices(
-            uavRuns, runUavSlices,
-            [&](UINT64 bytes, UavSlice& s) noexcept { return AcquireUavSlice(bytes, s); },
-            [](const UavSlice& s) noexcept { return s.resource != nullptr; });
-    }
+    pool_core::PooledBufferRecycler::AcquiredBuffer sharedUav{};
+    if (validCount > 0u && combinedUavBytes > 0ull && FAILED(AcquireUavBuffer(combinedUavBytes, sharedUav))) sharedUav = {};
     size_t readyCount = 0u;
     for (auto& item : prepared) {
         if (!item.valid) continue;
-        if (item.uavRunIndex < runUavSlices.size() && runUavSlices[item.uavRunIndex].resource) {
-            const auto& runSlice = runUavSlices[item.uavRunIndex];
-            item.uavSlice.resource = runSlice.resource;
-            item.uavSlice.offset = runSlice.offset + item.uavBatchOffset;
-            item.uavSlice.gpuBase = runSlice.gpuBase + item.uavBatchOffset;
+        if (item.uavBatchOff != UINT64_MAX && sharedUav.resource) {
+            item.uavRes = sharedUav.resource; item.uavOff = item.uavBatchOff;
+            item.uavGpuBase = sharedUav.resource->GetGPUVirtualAddress() + item.uavBatchOff;
         } else {
-            const HRESULT hr = AcquireUavSlice(item.requiredDstBufferBytes, item.uavSlice);
-            if (FAILED(hr) || !item.uavSlice.resource) {
+            pool_core::PooledBufferRecycler::AcquiredBuffer ownUav{};
+            const HRESULT hr = AcquireUavBuffer(item.dstBytes, ownUav);
+            if (FAILED(hr) || !ownUav.resource) {
                 item.valid = false;
-                ReportDetileItemFailure(
-                    requests, item.reqIndex, DetileRejectReason::UnreadableOrError,
+                ReportDetileItemFailure(requests, item.reqIndex, DetileRejectReason::UnreadableOrError,
                     FAILED(hr) ? hr : E_FAIL, outResults, requestCount, &singleItemHr);
                 continue;
             }
+            item.uavGpuBase = ownUav.resource->GetGPUVirtualAddress();
+            item.uavRes = std::move(ownUav.resource); item.uavOff = 0ull;
         }
         ++readyCount;
     }
 
     UINT64 succeededCount = 0ull;
     if (readyCount > 0u) {
-        bool batchNeedsExtendedShader = false;
-        size_t maxBarrierCount = 0u;
-        for (const auto& item : prepared) {
-            if (!item.valid) continue;
-            batchNeedsExtendedShader = batchNeedsExtendedShader || item.needsExtendedShader;
-            maxBarrierCount += 1u;
-            if (item.currentState != D3D12_RESOURCE_STATE_COPY_DEST) {
-                maxBarrierCount += item.allSubresources ? 1u : static_cast<size_t>(item.count);
-            }
+        bool needExt = false;
+        size_t maxBarriers = 0u;
+        for (const auto& it : prepared) {
+            if (!it.valid) continue;
+            needExt |= it.needsExtended;
+            maxBarriers += 1u + (it.currentState != D3D12_RESOURCE_STATE_COPY_DEST ? (it.allSubs ? 1u : it.count) : 0u);
         }
         const auto failAllValid = [&](DetileRejectReason reason, HRESULT hr) noexcept {
-            for (const auto& item : prepared) {
-                if (!item.valid) continue;
-                if (requests[item.reqIndex].outRejectReason) *requests[item.reqIndex].outRejectReason = reason;
-                if (outResults) outResults[item.reqIndex] = hr;
+            for (const auto& it : prepared) {
+                if (!it.valid) continue;
+                if (requests[it.reqIndex].outRejectReason) *requests[it.reqIndex].outRejectReason = reason;
+                if (outResults) outResults[it.reqIndex] = hr;
             }
             return hr;
         };
-        ID3D12PipelineState* batchDispatchPso = ResolveDispatchPipelineState(batchNeedsExtendedShader);
-        if (!batchDispatchPso) return failAllValid(DetileRejectReason::NotReady, E_FAIL);
+        ID3D12PipelineState* pso = ResolveDispatchPipelineState(needExt);
+        if (!pso) return failAllValid(DetileRejectReason::NotReady, E_FAIL);
         std::vector<D3D12_RESOURCE_BARRIER> barriers;
-        try {
-            retainedResources.reserve(
-                retainedResources.size() + runUploadSlices.size() + runUavSlices.size() + readyCount * 2u);
-            barriers.reserve(maxBarrierCount);
-        } catch (...) {
-            return failAllValid(DetileRejectReason::UnreadableOrError, E_OUTOFMEMORY);
-        }
+        try { retainedResources.reserve(retainedResources.size() + readyCount * 2u + 2u); barriers.reserve(maxBarriers); }
+        catch (...) { return failAllValid(DetileRejectReason::UnreadableOrError, E_OUTOFMEMORY); }
 
-        // 1. Set Compute RS + PSO once and dispatch all subresources of all batched textures.
         list.SetComputeRootSignature(rootSignature_.Get());
-        list.SetPipelineState(batchDispatchPso);
+        list.SetPipelineState(pso);
 
-        struct PatternKey {
-            UINT32 flags = 0u, xCount = 0u, yCount = 0u, zCount = 0u;
-            UINT32 xBits = 0u, yBits = 0u, zBits = 0u;
+        struct PatKey {
+            UINT32 flags = 0u, xc = 0u, yc = 0u, zc = 0u, xb = 0u, yb = 0u, zb = 0u;
             const rdna2::XorEquation* xorEq = nullptr;
-            bool operator==(const PatternKey&) const noexcept = default;
+            bool operator==(const PatKey&) const noexcept = default;
         };
-        UINT64 batchDispatches = 0ull, batchRawBytes = 0ull, batchStagingBytes = 0ull;
-        bool hasPrevPattern = false, hasPrevMipWords = false;
-        PatternKey prevPattern{};
-        UINT32 prevMipWords[kPerMipDetileRootConstantCount]{};
-        UINT32 prevTailWords[kTailDetileRootConstantCount]{};
+        UINT64 batchDispatches = 0ull, batchRaw = 0ull, batchStaging = 0ull;
+        bool hasPrevPat = false, hasPrevMip = false;
+        PatKey prevPat{};
+        UINT32 prevMipW[kPerMipDetileRootConstantCount]{}, prevTailW[kTailDetileRootConstantCount]{};
+
         for (const auto& item : prepared) {
             if (!item.valid) continue;
             const ScarlettTextureLayout& layout = *item.layout;
-            const PatternKey patKey{
-                layout.format.bytes |
-                    (item.isThick3d ? kDetileFlag3D : 0u) |
-                    (item.isThin3d ? kDetileFlagThin3D : 0u) |
-                    (layout.xorEquation ? kDetileFlagXor : 0u) |
-                    (item.expandB4G4R4A4 ? kDetileFlagExpandB4G4R4A4 : 0u),
+            const PatKey pk{
+                layout.format.bytes | (item.isThick3d ? kDetileFlag3D : 0u) | (item.isThin3d ? kDetileFlagThin3D : 0u) |
+                    (layout.xorEquation ? kDetileFlagXor : 0u) | (item.expandB4 ? kDetileFlagExpandB4G4R4A4 : 0u),
                 item.isThick3d ? layout.pattern3d->xCount : layout.pattern2d->xCount,
                 item.isThick3d ? layout.pattern3d->yCount : layout.pattern2d->yCount,
-                item.isThick3d ? layout.pattern3d->zCount : 0u,
-                item.xBitsPacked, item.yBitsPacked, item.zBitsPacked, layout.xorEquation};
-            const bool patternSameAsPrev = hasPrevPattern && (prevPattern == patKey);
+                item.isThick3d ? layout.pattern3d->zCount : 0u, item.xBits, item.yBits, item.zBits, layout.xorEquation};
+            const bool samePat = hasPrevPat && (prevPat == pk);
             DetileRootConstants rc{};
-            rc.elemBytesAndFlags = patKey.flags;
-            rc.xCount = patKey.xCount;
-            rc.yCount = patKey.yCount;
-            rc.zCount = patKey.zCount;
-            rc.xBitsPacked = patKey.xBits;
-            rc.yBitsPacked = patKey.yBits;
-            rc.zBitsPacked = patKey.zBits;
-            SetXorConstants(rc, layout.xorEquation);
-            const D3D12_PLACED_SUBRESOURCE_FOOTPRINT* itemFootprints = batchFootprints.data() + item.spanStart;
-            const SubresourceDetileSpan* itemSpans = batchSpans.data() + item.spanStart;
-
+            rc.elemBytesAndFlags = pk.flags; rc.xCount = pk.xc; rc.yCount = pk.yc; rc.zCount = pk.zc;
+            rc.xBitsPacked = pk.xb; rc.yBitsPacked = pk.yb; rc.zBitsPacked = pk.zb;
+            if (layout.xorEquation) rdna2::packXorMasksForGpu(*layout.xorEquation, rc.xorMasks);
+            const auto* fps = batchFootprints.data() + item.spanStart;
+            const auto* spans = batchSpans.data() + item.spanStart;
             for (UINT i = 0u; i < item.count; ++i) {
-                const auto& span = itemSpans[i];
-                SetMipConstants(rc, layout, span.level, span.slice, span.umaReadBytes,
-                    span.storage.segmentBytes, itemFootprints[i].Footprint.RowPitch);
-                if (i == 0u && !patternSameAsPrev) {
-                    list.SetComputeRoot32BitConstants(
-                        0u, static_cast<UINT>(sizeof(rc) / sizeof(UINT32)), &rc, 0u);
-                    std::memcpy(prevMipWords, &rc, sizeof(prevMipWords));
-                    std::memcpy(prevTailWords, &rc.tailX, sizeof(prevTailWords));
+                SetMipConstants(rc, layout, spans[i].level, spans[i].slice, spans[i].umaReadBytes, spans[i].storage.segmentBytes, fps[i].Footprint.RowPitch);
+                if (i == 0u && !samePat) {
+                    list.SetComputeRoot32BitConstants(0u, static_cast<UINT>(sizeof(rc) / sizeof(UINT32)), &rc, 0u);
+                    std::memcpy(prevMipW, &rc, sizeof(prevMipW));
+                    std::memcpy(prevTailW, &rc.tailX, sizeof(prevTailW));
                 } else {
-                    if (!hasPrevMipWords || std::memcmp(prevMipWords, &rc, sizeof(prevMipWords)) != 0) {
+                    if (!hasPrevMip || std::memcmp(prevMipW, &rc, sizeof(prevMipW)) != 0) {
                         list.SetComputeRoot32BitConstants(0u, kPerMipDetileRootConstantCount, &rc, 0u);
-                        std::memcpy(prevMipWords, &rc, sizeof(prevMipWords));
+                        std::memcpy(prevMipW, &rc, sizeof(prevMipW));
                     }
-                    if (!hasPrevMipWords || std::memcmp(prevTailWords, &rc.tailX, sizeof(prevTailWords)) != 0) {
-                        list.SetComputeRoot32BitConstants(
-                            0u, kTailDetileRootConstantCount, &rc.tailX, kTailDetileRootConstantOffset);
-                        std::memcpy(prevTailWords, &rc.tailX, sizeof(prevTailWords));
+                    if (!hasPrevMip || std::memcmp(prevTailW, &rc.tailX, sizeof(prevTailW)) != 0) {
+                        list.SetComputeRoot32BitConstants(0u, kTailDetileRootConstantCount, &rc.tailX, kTailDetileRootConstantOffset);
+                        std::memcpy(prevTailW, &rc.tailX, sizeof(prevTailW));
                     }
                 }
-                hasPrevMipWords = true;
-                list.SetComputeRootShaderResourceView(1u, item.uploadSlice.gpuBase + span.uploadSliceOffset);
-                list.SetComputeRootUnorderedAccessView(2u, item.uavSlice.gpuBase + itemFootprints[i].Offset);
+                hasPrevMip = true;
+                list.SetComputeRootShaderResourceView(1u, item.uploadGpuBase + spans[i].uploadSliceOffset);
+                list.SetComputeRootUnorderedAccessView(2u, item.uavGpuBase + fps[i].Offset);
                 DispatchDetileMip(list, rc);
             }
-            hasPrevPattern = true;
-            prevPattern = patKey;
-            batchDispatches += item.count;
-            batchRawBytes += item.totalRawSrcBytes;
-            batchStagingBytes += item.totalStagingBytes;
+            hasPrevPat = true; prevPat = pk;
+            batchDispatches += item.count; batchRaw += item.totalRawBytes; batchStaging += item.totalStagingBytes;
         }
 
-        // 2. Single batched pre-copy barrier: deduplicated UAV buffers + all destination textures.
         for (const auto& item : prepared) {
             if (!item.valid) continue;
-            if (ID3D12Resource* uavRes = item.uavSlice.resource.Get()) {
-                const bool uavSeen = std::any_of(barriers.begin(), barriers.end(),
-                    [uavRes](const D3D12_RESOURCE_BARRIER& b) noexcept { return b.Transition.pResource == uavRes; });
-                if (!uavSeen) {
-                    barriers.push_back(MakeTransitionBarrier(
-                        uavRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            if (ID3D12Resource* uav = item.uavRes.Get()) {
+                if (std::none_of(barriers.begin(), barriers.end(), [uav](const auto& b) noexcept { return b.Transition.pResource == uav; })) {
+                    barriers.push_back(MakeTransitionBarrier(uav, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
                 }
             }
             if (item.currentState != D3D12_RESOURCE_STATE_COPY_DEST) {
-                if (item.allSubresources) {
-                    barriers.push_back(MakeTransitionBarrier(
-                        item.destTexture, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                if (item.allSubs) {
+                    barriers.push_back(MakeTransitionBarrier(item.destTexture, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                         item.currentState, D3D12_RESOURCE_STATE_COPY_DEST));
                 } else {
                     for (UINT i = 0u; i < item.count; ++i) {
-                        barriers.push_back(MakeTransitionBarrier(
-                            item.destTexture, item.firstSubresource + i,
+                        barriers.push_back(MakeTransitionBarrier(item.destTexture, item.firstSub + i,
                             item.currentState, D3D12_RESOURCE_STATE_COPY_DEST));
                     }
                 }
@@ -2285,61 +1357,45 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
         }
         list.ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
 
-        // 3. CopyTextureRegion loop for every batched texture/subresource.
         for (const auto& item : prepared) {
             if (!item.valid) continue;
-            const D3D12_PLACED_SUBRESOURCE_FOOTPRINT* itemFootprints = batchFootprints.data() + item.spanStart;
+            const auto* fps = batchFootprints.data() + item.spanStart;
             for (UINT i = 0u; i < item.count; ++i) {
-                D3D12_TEXTURE_COPY_LOCATION dstLoc{};
-                dstLoc.pResource = item.destTexture;
-                dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                dstLoc.SubresourceIndex = item.firstSubresource + i;
-                D3D12_TEXTURE_COPY_LOCATION srcLoc{};
-                srcLoc.pResource = item.uavSlice.resource.Get();
-                srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-                srcLoc.PlacedFootprint = itemFootprints[i];
-                srcLoc.PlacedFootprint.Offset += item.uavSlice.offset;
-                list.CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+                D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+                dst.pResource = item.destTexture; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dst.SubresourceIndex = item.firstSub + i;
+                src.pResource = item.uavRes.Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                src.PlacedFootprint = fps[i]; src.PlacedFootprint.Offset += item.uavOff;
+                list.CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
             }
         }
-
-        // 4. Single batched post-copy barrier reversing all transitions in place.
         for (auto& b : barriers) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         list.ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
 
         const auto retainDedup = [&](ComPtr<ID3D12Resource>&& res) noexcept {
             if (!res) return;
             const size_t n = retainedResources.size();
-            for (size_t k = (n > 16u) ? (n - 16u) : 0u; k < n; ++k) {
-                if (retainedResources[k].Get() == res.Get()) return;
-            }
+            for (size_t k = (n > 16u) ? (n - 16u) : 0u; k < n; ++k) if (retainedResources[k].Get() == res.Get()) return;
             try { retainedResources.push_back(std::move(res)); } catch (...) {}
         };
-        for (size_t ri = 0u; ri < runUploadSlices.size(); ++ri) {
-            if (runUploadValidCounts[ri] > 0u && runUploadSlices[ri].chunk && runUploadSlices[ri].chunk->resource) {
-                retainDedup(ComPtr<ID3D12Resource>(runUploadSlices[ri].chunk->resource));
-            }
-        }
-        for (auto& uavRun : runUavSlices) retainDedup(std::move(uavRun.resource));
+        if (sharedUpload.resource) retainDedup(std::move(sharedUpload.resource));
+        if (sharedUav.resource) retainDedup(std::move(sharedUav.resource));
         for (auto& item : prepared) {
             if (!item.valid) continue;
-            const bool itemUsedRunUpload =
-                item.uploadRunIndex < runUploadSlices.size() && runUploadSlices[item.uploadRunIndex].chunk;
-            if (item.useBakedInput && item.bakedInput && item.bakedInput->uploadResource) {
-                retainDedup(ComPtr<ID3D12Resource>(item.bakedInput->uploadResource));
+            if (item.useBaked && item.baked && item.baked->uploadResource) {
+                retainDedup(ComPtr<ID3D12Resource>(item.baked->uploadResource));
                 bakedInputsUsed_.fetch_add(1u, std::memory_order_relaxed);
-                bakedInputBytes_.fetch_add(item.totalRawSrcBytes, std::memory_order_relaxed);
-            } else if (!itemUsedRunUpload && item.uploadSlice.chunk && item.uploadSlice.chunk->resource) {
-                retainDedup(ComPtr<ID3D12Resource>(item.uploadSlice.chunk->resource));
+                bakedInputBytes_.fetch_add(item.totalRawBytes, std::memory_order_relaxed);
+            } else if (item.ownUploadRes) {
+                retainDedup(std::move(item.ownUploadRes));
             }
-            retainDedup(std::move(item.uavSlice.resource));
+            retainDedup(std::move(item.uavRes));
             if (outResults) outResults[item.reqIndex] = S_OK;
             ++succeededCount;
         }
         uploads_.fetch_add(static_cast<UINT64>(readyCount), std::memory_order_relaxed);
         dispatches_.fetch_add(batchDispatches, std::memory_order_relaxed);
-        srcBytesCopied_.fetch_add(batchRawBytes, std::memory_order_relaxed);
-        dstBytesDetiled_.fetch_add(batchStagingBytes, std::memory_order_relaxed);
+        srcBytesCopied_.fetch_add(batchRaw, std::memory_order_relaxed);
+        dstBytesDetiled_.fetch_add(batchStaging, std::memory_order_relaxed);
         barrierCalls_.fetch_add(2u, std::memory_order_relaxed);
         barrierTransitions_.fetch_add(static_cast<UINT64>(barriers.size()) * 2ull, std::memory_order_relaxed);
         if (requestCount > 1u) batchCalls_.fetch_add(1u, std::memory_order_relaxed);
@@ -2348,320 +1404,178 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
 
     for (const size_t dupIdx : deferredDuplicates) {
         HRESULT dupHr = E_FAIL;
-        const HRESULT dupCallHr =
-            RecordTextureDetileUploadBatch(list, &requests[dupIdx], 1u, retainedResources, &dupHr);
-        if (FAILED(dupCallHr) && SUCCEEDED(dupHr)) dupHr = dupCallHr;
+        const HRESULT callHr = RecordTextureDetileUploadBatch(list, &requests[dupIdx], 1u, retainedResources, &dupHr);
+        if (FAILED(callHr) && SUCCEEDED(dupHr)) dupHr = callHr;
         if (outResults) outResults[dupIdx] = dupHr;
         if (SUCCEEDED(dupHr)) ++succeededCount;
     }
-
     return (succeededCount > 0ull) ? S_OK : ((requestCount == 1u) ? singleItemHr : DXGI_ERROR_UNSUPPORTED);
 }
 
 HRESULT Rdna2DetileCs::BakeUploadInputBatch(
-    D3D12_COMMAND_LIST_TYPE targetListType,
-    const DetileUploadRequest* requests,
-    size_t requestCount,
-    std::vector<BakedUploadInput>& outBaked,
-    HRESULT* outResults) noexcept
+    D3D12_COMMAND_LIST_TYPE targetListType, const DetileUploadRequest* requests,
+    size_t requestCount, std::vector<BakedUploadInput>& outBaked, HRESULT* outResults) noexcept
 {
     outBaked.clear();
     if (requestCount == 0u) return S_OK;
     if (!requests) return E_POINTER;
-    try {
-        outBaked.resize(requestCount);
-    } catch (...) {
-        return E_OUTOFMEMORY;
-    }
-    if (FAILED(EnsureReadyForRecording())) {
-        FailDetileRequests(requests, requestCount, DetileRejectReason::NotReady, E_UNEXPECTED, outResults);
-        return E_UNEXPECTED;
-    }
+    try { outBaked.resize(requestCount); } catch (...) { return E_OUTOFMEMORY; }
+    if (!IsReady()) { FailDetileRequests(requests, requestCount, DetileRejectReason::NotReady, E_UNEXPECTED, outResults); return E_UNEXPECTED; }
     if (targetListType != D3D12_COMMAND_LIST_TYPE_DIRECT && targetListType != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
         FailDetileRequests(requests, requestCount, DetileRejectReason::ListType, DXGI_ERROR_UNSUPPORTED, outResults);
         return DXGI_ERROR_UNSUPPORTED;
     }
-
     struct BakeItem {
-        size_t reqIndex = 0u, spanStart = 0u, uploadRunIndex = SIZE_MAX;
-        UINT firstSubresource = 0u, count = 0u;
-        UINT64 uploadPackedBytes = 0ull, totalRawSrcBytes = 0ull, uploadBatchOffset = 0ull;
+        size_t reqIndex = 0u, spanStart = 0u;
+        UINT firstSub = 0u, count = 0u;
+        UINT64 packedBytes = 0ull, rawBytes = 0ull, batchOff = UINT64_MAX;
         const void* cpuSrc = nullptr;
-        bool skipRangeValidation = false;
+        bool skipVal = false;
     };
     std::vector<BakeItem> items;
     std::vector<SubresourceDetileSpan> allSpans;
-    std::vector<PooledBufferRun> uploadRuns;
-    try {
-        items.reserve(requestCount);
-        allSpans.reserve(requestCount * 4u);
-    } catch (...) {
-        return E_OUTOFMEMORY;
-    }
-
+    try { items.reserve(requestCount); allSpans.reserve(requestCount * 4u); } catch (...) { return E_OUTOFMEMORY; }
+    UINT64 combinedBytes = 0ull;
     for (size_t r = 0u; r < requestCount; ++r) {
         const auto& req = requests[r];
-        const auto failReq = [&](DetileRejectReason reason, HRESULT hr) noexcept {
-            ReportDetileItemFailure(requests, r, reason, hr, outResults);
-        };
+        const auto failReq = [&](DetileRejectReason reason, HRESULT hr) noexcept { ReportDetileItemFailure(requests, r, reason, hr, outResults); };
         if (req.outRejectReason) *req.outRejectReason = DetileRejectReason::Supported;
         if (req.bakedInput && req.bakedInput->IsValid()) {
-            try {
-                outBaked[r] = *req.bakedInput;
-                if (outResults) outResults[r] = S_OK;
-            } catch (...) {
-                failReq(DetileRejectReason::UnreadableOrError, E_OUTOFMEMORY);
-            }
+            try { outBaked[r] = *req.bakedInput; if (outResults) outResults[r] = S_OK; } catch (...) { failReq(DetileRejectReason::UnreadableOrError, E_OUTOFMEMORY); }
             continue;
         }
-        if (!req.destTexture || !req.scarlettDesc || !req.cpuSrc) {
-            failReq(DetileRejectReason::UnreadableOrError, E_POINTER);
-            continue;
-        }
+        if (!req.destTexture || !req.scarlettDesc || !req.cpuSrc) { failReq(DetileRejectReason::UnreadableOrError, E_POINTER); continue; }
         if (targetListType == D3D12_COMMAND_LIST_TYPE_COMPUTE && !IsComputeCompatibleState(req.currentState)) {
-            failReq(DetileRejectReason::ListType, DXGI_ERROR_UNSUPPORTED);
-            continue;
+            failReq(DetileRejectReason::ListType, DXGI_ERROR_UNSUPPORTED); continue;
         }
-        ScarlettTextureLayout computedLayout{};
-        const ScarlettTextureLayout* layoutPtr = req.precomputedLayout;
-        if (!layoutPtr) {
-            const HRESULT layHr = ComputeScarlettTextureLayout(*req.scarlettDesc, computedLayout);
-            if (FAILED(layHr)) {
-                failReq(DetileRejectReason::FormatOrDesc, layHr);
-                continue;
-            }
-            layoutPtr = &computedLayout;
+        ScarlettTextureLayout localLay{};
+        const ScarlettTextureLayout* layPtr = req.precomputedLayout;
+        if (!layPtr) {
+            if (const HRESULT lhr = ComputeScarlettTextureLayout(*req.scarlettDesc, localLay); FAILED(lhr)) { failReq(DetileRejectReason::FormatOrDesc, lhr); continue; }
+            layPtr = &localLay;
         }
-        const ScarlettTextureLayout& layout = *layoutPtr;
-        const D3D12_RESOURCE_DESC nativeDesc =
-            req.precomputedNativeDesc ? *req.precomputedNativeDesc : req.destTexture->GetDesc();
-        const DetileRejectReason canReason = ValidateDetileAndPackPatternByListType(
-            targetListType, *req.destTexture, *req.scarlettDesc, layout,
-            req.firstSubresource, req.subresourceCount, req.minBytesThreshold, &nativeDesc,
-            nullptr, nullptr, nullptr, nullptr);
-        if (canReason != DetileRejectReason::Supported) {
-            failReq(canReason, DXGI_ERROR_UNSUPPORTED);
-            continue;
-        }
+        const D3D12_RESOURCE_DESC nativeDesc = req.precomputedNativeDesc ? *req.precomputedNativeDesc : req.destTexture->GetDesc();
+        const DetileRejectReason canReason = ValidateDetileRequest(
+            targetListType, *req.destTexture, *req.scarlettDesc, *layPtr, req.firstSubresource, req.subresourceCount,
+            req.minBytesThreshold, nativeDesc, nullptr, nullptr, nullptr);
+        if (canReason != DetileRejectReason::Supported) { failReq(canReason, DXGI_ERROR_UNSUPPORTED); continue; }
         const UINT nativeMips = nativeDesc.MipLevels;
-        const UINT totalNativeSubresources =
-            nativeMips * (layout.volume ? 1u : static_cast<UINT>(nativeDesc.DepthOrArraySize));
-        const UINT count = (req.subresourceCount == UINT_MAX)
-            ? (totalNativeSubresources - req.firstSubresource)
-            : req.subresourceCount;
+        const UINT totalSubs = nativeMips * (layPtr->volume ? 1u : static_cast<UINT>(nativeDesc.DepthOrArraySize));
+        const UINT count = (req.subresourceCount == UINT_MAX) ? (totalSubs - req.firstSubresource) : req.subresourceCount;
         const size_t spanStart = allSpans.size();
-        try {
-            allSpans.resize(spanStart + count);
-        } catch (...) {
-            failReq(DetileRejectReason::UnreadableOrError, E_OUTOFMEMORY);
-            continue;
-        }
-        UINT64 totalUploadPackedBytes = 0ull, totalRawSrcBytes = 0ull;
-        DetileRejectReason spanReason = DetileRejectReason::Supported;
+        try { allSpans.resize(spanStart + count); } catch (...) { failReq(DetileRejectReason::UnreadableOrError, E_OUTOFMEMORY); continue; }
+        UINT64 packedB = 0ull, rawB = 0ull;
+        DetileRejectReason spanRej = DetileRejectReason::Supported;
         HRESULT spanHr = S_OK;
-        if (!BuildDetileUploadSpans(
-                layout, nativeMips, req.firstSubresource, count,
-                req.cpuSrc, req.skipRangeValidation, /*bakedInput=*/nullptr,
-                allSpans.data() + spanStart, totalUploadPackedBytes, totalRawSrcBytes,
-                spanReason, spanHr)) {
-            failReq(spanReason, spanHr);
-            allSpans.resize(spanStart);
-            continue;
+        if (!BuildDetileUploadSpans(*layPtr, nativeMips, req.firstSubresource, count, req.cpuSrc,
+                req.skipRangeValidation, nullptr, allSpans.data() + spanStart, packedB, rawB, spanRej, spanHr)) {
+            failReq(spanRej, spanHr); allSpans.resize(spanStart); continue;
         }
-        BakeItem item{r, spanStart, SIZE_MAX, req.firstSubresource, count,
-                      totalUploadPackedBytes, totalRawSrcBytes, 0ull, req.cpuSrc, req.skipRangeValidation};
-        AppendToPooledBufferRun(
-            totalUploadPackedBytes, kMaxPooledUploadBytes, 256ull,
-            uploadRuns, item.uploadRunIndex, item.uploadBatchOffset);
-        try {
-            items.push_back(item);
-        } catch (...) {
-            allSpans.resize(spanStart);
-            failReq(DetileRejectReason::UnreadableOrError, E_OUTOFMEMORY);
+        UINT64 bOff = UINT64_MAX;
+        const UINT64 alignedOff = AlignUpU64(combinedBytes, 256ull);
+        if (packedB > 0ull && alignedOff <= kMaxPooledBatchBytes && packedB <= kMaxPooledBatchBytes - alignedOff) {
+            bOff = alignedOff; combinedBytes = alignedOff + packedB;
         }
+        try { items.push_back(BakeItem{r, spanStart, req.firstSubresource, count, packedB, rawB, bOff, req.cpuSrc, req.skipRangeValidation}); }
+        catch (...) { allSpans.resize(spanStart); failReq(DetileRejectReason::UnreadableOrError, E_OUTOFMEMORY); }
     }
 
-    std::vector<UploadSlice> runUploadSlices;
-    std::vector<size_t> runValidCounts;
-    AcquirePooledRunSlices(
-        uploadRuns, runUploadSlices,
-        [&](UINT64 bytes, UploadSlice& s) noexcept { return AcquireUploadSlice(bytes, s); },
-        [](const UploadSlice& s) noexcept { return s.chunk && s.data; },
-        &runValidCounts);
-
-    size_t bakedOkCount = 0u;
-    for (size_t r = 0u; r < requestCount; ++r) {
-        if (outBaked[r].IsValid()) ++bakedOkCount;
-    }
+    pool_core::PooledBufferRecycler::AcquiredBuffer sharedBuf{};
+    if (combinedBytes > 0ull && FAILED(AcquireUploadBuffer(combinedBytes, sharedBuf))) sharedBuf = {};
+    size_t bakedOk = 0u;
+    for (const auto& b : outBaked) if (b.IsValid()) ++bakedOk;
     for (const auto& item : items) {
-        const auto failItem = [&](DetileRejectReason reason, HRESULT hr) noexcept {
-            ReportDetileItemFailure(requests, item.reqIndex, reason, hr, outResults);
-        };
-        UploadSlice slice{};
-        const bool usesRun =
-            item.uploadRunIndex < runUploadSlices.size() &&
-            runUploadSlices[item.uploadRunIndex].chunk &&
-            runUploadSlices[item.uploadRunIndex].data;
-        if (usesRun) {
-            const auto& runSl = runUploadSlices[item.uploadRunIndex];
-            slice.chunk = runSl.chunk;
-            slice.data = runSl.data + item.uploadBatchOffset;
-            slice.offset = runSl.offset + item.uploadBatchOffset;
-            slice.gpuBase = runSl.gpuBase + item.uploadBatchOffset;
+        const auto failItem = [&](DetileRejectReason reason, HRESULT hr) noexcept { ReportDetileItemFailure(requests, item.reqIndex, reason, hr, outResults); };
+        const bool useShared = (item.batchOff != UINT64_MAX && sharedBuf.resource && sharedBuf.mapped);
+        pool_core::PooledBufferRecycler::AcquiredBuffer ownBuf{};
+        std::byte* dstPtr = nullptr;
+        ComPtr<ID3D12Resource> res;
+        D3D12_GPU_VIRTUAL_ADDRESS gpuBase = 0ull;
+        if (useShared) {
+            dstPtr = sharedBuf.mapped + item.batchOff; res = sharedBuf.resource;
+            gpuBase = sharedBuf.resource->GetGPUVirtualAddress() + item.batchOff;
         } else {
-            const HRESULT hr = AcquireUploadSlice(item.uploadPackedBytes, slice);
-            if (FAILED(hr) || !slice.chunk || !slice.data) {
-                failItem(DetileRejectReason::UnreadableOrError, FAILED(hr) ? hr : E_FAIL);
-                continue;
-            }
+            const HRESULT hr = AcquireUploadBuffer(item.packedBytes, ownBuf);
+            if (FAILED(hr) || !ownBuf.resource || !ownBuf.mapped) { failItem(DetileRejectReason::UnreadableOrError, FAILED(hr) ? hr : E_FAIL); continue; }
+            dstPtr = ownBuf.mapped; res = ownBuf.resource; gpuBase = ownBuf.resource->GetGPUVirtualAddress();
         }
-        const SubresourceDetileSpan* itemSpans = allSpans.data() + item.spanStart;
-        const bool copyOk = CopyDetileSpansToUpload(
-            item.cpuSrc, item.skipRangeValidation, itemSpans, item.count, slice.data);
-        if (!usesRun) UnmapDedicatedUploadSlice(slice, copyOk ? item.uploadPackedBytes : 0ull);
-        if (!copyOk) {
-            failItem(DetileRejectReason::UnreadableOrError, HRESULT_FROM_WIN32(ERROR_NOACCESS));
-            continue;
-        }
+        const auto* spans = allSpans.data() + item.spanStart;
+        const bool ok = CopyDetileSpansToUpload(item.cpuSrc, item.skipVal, spans, item.count, dstPtr);
+        if (!useShared) UnmapIfDedicatedUpload(ownBuf, ok ? item.packedBytes : 0ull);
+        if (!ok) { failItem(DetileRejectReason::UnreadableOrError, HRESULT_FROM_WIN32(ERROR_NOACCESS)); continue; }
         BakedUploadInput baked{};
-        baked.uploadResource = slice.chunk->resource;
-        baked.gpuBase = slice.gpuBase;
-        baked.totalPackedBytes = item.uploadPackedBytes;
-        baked.totalRawSrcBytes = item.totalRawSrcBytes;
-        baked.firstSubresource = item.firstSubresource;
-        baked.subresourceCount = item.count;
-        baked.chunkKeepAlive = slice.chunk;
+        baked.uploadResource = std::move(res); baked.gpuBase = gpuBase;
+        baked.totalPackedBytes = item.packedBytes; baked.totalRawSrcBytes = item.rawBytes;
+        baked.firstSubresource = item.firstSub; baked.subresourceCount = item.count;
         try {
-            baked.subresourceOffsets.resize(item.count);
-            baked.subresourceRawBytes.resize(item.count);
+            baked.subresourceOffsets.resize(item.count); baked.subresourceRawBytes.resize(item.count);
             for (UINT i = 0u; i < item.count; ++i) {
-                baked.subresourceOffsets[i] = itemSpans[i].uploadSliceOffset;
-                baked.subresourceRawBytes[i] = itemSpans[i].umaReadBytes;
+                baked.subresourceOffsets[i] = spans[i].uploadSliceOffset;
+                baked.subresourceRawBytes[i] = spans[i].umaReadBytes;
             }
-        } catch (...) {
-            failItem(DetileRejectReason::UnreadableOrError, E_OUTOFMEMORY);
-            continue;
-        }
+        } catch (...) { failItem(DetileRejectReason::UnreadableOrError, E_OUTOFMEMORY); continue; }
         outBaked[item.reqIndex] = std::move(baked);
         if (outResults) outResults[item.reqIndex] = S_OK;
-        if (usesRun) ++runValidCounts[item.uploadRunIndex];
-        ++bakedOkCount;
+        ++bakedOk;
     }
-
-    UnmapDedicatedUploadRuns(runUploadSlices, uploadRuns, runValidCounts);
-    return (bakedOkCount > 0u) ? S_OK : DXGI_ERROR_UNSUPPORTED;
+    UnmapIfDedicatedUpload(sharedBuf, bakedOk > 0u ? combinedBytes : 0ull);
+    return (bakedOk > 0u) ? S_OK : DXGI_ERROR_UNSUPPORTED;
 }
 
 UINT64 Rdna2DetileCs::TrimIdleChunks(bool dropActiveIfIdle, UINT64* outFreedUavBytes) noexcept
 {
-    UINT64 freedUploadBytes = 0ull;
-    UINT64 freedUavBytes = 0ull;
-    {
-        std::vector<std::shared_ptr<MappedUploadChunk>> droppedUploads;
-        std::shared_ptr<MappedUploadChunk> droppedActive;
-        std::lock_guard<std::mutex> lock(uploadPoolMutex_);
-        const auto isUploadIdle = [](const std::shared_ptr<MappedUploadChunk>& c) noexcept {
-            return !c || !c->resource || (c.use_count() == 1 && pool_core::IsComExclusivelyOwned(c->resource.Get()));
-        };
-        CompactIdleEntriesLocked(retiredUploadChunks_, isUploadIdle, [&](std::shared_ptr<MappedUploadChunk>& c) noexcept {
-            if (c && c->resource) freedUploadBytes += AlignUpU64(c->capacityBytes, 64ull * 1024ull);
-            try { droppedUploads.push_back(std::move(c)); } catch (...) {}
-        });
-        if (dropActiveIfIdle && uploadChunk_ && isUploadIdle(uploadChunk_)) {
-            if (uploadChunk_->resource) freedUploadBytes += AlignUpU64(uploadChunk_->capacityBytes, 64ull * 1024ull);
-            droppedActive = std::move(uploadChunk_);
-            uploadChunkUsed_ = 0ull;
-            nextUploadChunkBytes_ = kInitialUploadChunkBytes;
-        }
-    }
-    {
-        std::vector<ComPtr<ID3D12Resource>> droppedUavs;
-        std::lock_guard<std::mutex> lock(uavPoolMutex_);
-        const auto isResIdle = [](ID3D12Resource* r) noexcept {
-            return !r || pool_core::IsComExclusivelyOwned(r);
-        };
-        const auto pushDropped = [&](ComPtr<ID3D12Resource>& r, UINT64 sz) noexcept {
-            if (r) freedUavBytes += AlignUpU64(sz, 64ull * 1024ull);
-            try { droppedUavs.push_back(std::move(r)); } catch (...) {}
-        };
-        CompactIdleEntriesLocked(
-            retiredUavChunks_,
-            [&](const UavSlice& c) noexcept { return isResIdle(c.resource.Get()); },
-            [&](UavSlice& c) noexcept { pushDropped(c.resource, c.capacityBytes); });
-        CompactIdleEntriesLocked(
-            uavPool_,
-            [&](const PooledUavEntry& e) noexcept { return isResIdle(e.resource.Get()); },
-            [&](PooledUavEntry& e) noexcept {
-                uavPoolTotalBytes_ = (uavPoolTotalBytes_ >= e.sizeBytes) ? (uavPoolTotalBytes_ - e.sizeBytes) : 0ull;
-                pushDropped(e.resource, e.sizeBytes);
-            });
-        if (dropActiveIfIdle && uavChunk_.resource && isResIdle(uavChunk_.resource.Get())) {
-            pushDropped(uavChunk_.resource, uavChunk_.capacityBytes);
-            uavChunk_ = {};
-            uavChunkUsed_ = 0ull;
-            nextUavChunkBytes_ = kInitialUavChunkBytes;
-        }
-    }
-    if (outFreedUavBytes) *outFreedUavBytes = freedUavBytes;
-    return freedUploadBytes;
+    const UINT64 target = dropActiveIfIdle ? 0ull : (2ull * 1024ull * 1024ull);
+    const UINT64 freedUpload = uploadRecycler_.TrimToBytes(target);
+    const UINT64 freedUav = uavRecycler_.TrimToBytes(target);
+    if (outFreedUavBytes) *outFreedUavBytes = freedUav;
+    return freedUpload;
 }
 
 Rdna2DetileCs::Stats Rdna2DetileCs::SnapshotStats() const noexcept
 {
-    Stats s{};
-    s.uploads = uploads_.load(std::memory_order_relaxed);
-    s.dispatches = dispatches_.load(std::memory_order_relaxed);
-    s.srcBytesCopied = srcBytesCopied_.load(std::memory_order_relaxed);
-    s.dstBytesDetiled = dstBytesDetiled_.load(std::memory_order_relaxed);
-    s.uavPoolHits = uavPoolHits_.load(std::memory_order_relaxed);
-    s.uavPoolMisses = uavPoolMisses_.load(std::memory_order_relaxed);
-    s.uploadPoolHits = uploadPoolHits_.load(std::memory_order_relaxed);
-    s.uploadPoolMisses = uploadPoolMisses_.load(std::memory_order_relaxed);
-    s.barrierCalls = barrierCalls_.load(std::memory_order_relaxed);
-    s.barrierTransitions = barrierTransitions_.load(std::memory_order_relaxed);
-    s.batchCalls = batchCalls_.load(std::memory_order_relaxed);
-    s.psoSetCalls = psoSetCalls_.load(std::memory_order_relaxed);
-    s.psoCacheHits = psoCacheHits_.load(std::memory_order_relaxed);
-    s.psoCompilations = psoCompilations_.load(std::memory_order_relaxed);
-    s.bakedInputsUsed = bakedInputsUsed_.load(std::memory_order_relaxed);
-    s.bakedInputBytes = bakedInputBytes_.load(std::memory_order_relaxed);
-    return s;
+    return Stats{
+        uploads_.load(std::memory_order_relaxed),
+        dispatches_.load(std::memory_order_relaxed),
+        srcBytesCopied_.load(std::memory_order_relaxed),
+        dstBytesDetiled_.load(std::memory_order_relaxed),
+        uavPoolHits_.load(std::memory_order_relaxed),
+        uavPoolMisses_.load(std::memory_order_relaxed),
+        uploadPoolHits_.load(std::memory_order_relaxed),
+        uploadPoolMisses_.load(std::memory_order_relaxed),
+        barrierCalls_.load(std::memory_order_relaxed),
+        barrierTransitions_.load(std::memory_order_relaxed),
+        batchCalls_.load(std::memory_order_relaxed),
+        psoSetCalls_.load(std::memory_order_relaxed),
+        psoCacheHits_.load(std::memory_order_relaxed),
+        psoCompilations_.load(std::memory_order_relaxed),
+        bakedInputsUsed_.load(std::memory_order_relaxed),
+        bakedInputBytes_.load(std::memory_order_relaxed),
+    };
 }
 
 // ---------------------------------------------------------------------------
 // Rdna2DetilePsoWarmup
 // ---------------------------------------------------------------------------
 
-Rdna2DetilePsoWarmup::~Rdna2DetilePsoWarmup() noexcept
-{
-    Shutdown();
-}
+Rdna2DetilePsoWarmup::~Rdna2DetilePsoWarmup() noexcept { Shutdown(); }
 
 HRESULT Rdna2DetilePsoWarmup::Start(ID3D12Device* device) noexcept
 {
     if (!device) return E_INVALIDARG;
-    std::lock_guard<std::mutex> threadLock(threadMutex_);
+    std::lock_guard<std::mutex> tLock(threadMutex_);
     {
-        std::lock_guard<std::mutex> stateLock(stateMutex_);
-        if (started_.load(std::memory_order_relaxed)) {
-            return (targetDevice_ == device) ? S_OK : E_UNEXPECTED;
-        }
+        std::lock_guard<std::mutex> sLock(stateMutex_);
+        if (started_.load(std::memory_order_relaxed)) return (targetDevice_ == device) ? S_OK : E_UNEXPECTED;
         targetDevice_ = device;
         done_ = false;
         status_ = E_PENDING;
         started_.store(true, std::memory_order_release);
     }
     const auto finishNow = [&](HRESULT hr, std::shared_ptr<Rdna2DetileCs::SharedDevicePsoEntry> built) noexcept {
-        {
-            std::lock_guard<std::mutex> stateLock(stateMutex_);
-            if (SUCCEEDED(hr)) entry_ = std::move(built);
-            status_ = hr;
-            done_ = true;
-        }
+        { std::lock_guard<std::mutex> sLock(stateMutex_); if (SUCCEEDED(hr)) entry_ = std::move(built); status_ = hr; done_ = true; }
         stateCv_.notify_all();
         return hr;
     };
-
     bool isBuilder = false;
     auto entry = Rdna2DetileCs::SharedDevicePsoEntry::AcquireOrCreate(device, isBuilder);
     if (!entry) return finishNow(E_OUTOFMEMORY, nullptr);
@@ -2669,16 +1583,10 @@ HRESULT Rdna2DetilePsoWarmup::Start(ID3D12Device* device) noexcept
         const HRESULT hr = entry->Wait();
         return finishNow(hr, std::move(entry));
     }
-
     try {
         worker_ = std::thread([this, entry, isBuilder]() noexcept {
             const HRESULT hr = isBuilder ? entry->Build() : entry->Wait();
-            {
-                std::lock_guard<std::mutex> stateLock(stateMutex_);
-                if (SUCCEEDED(hr)) entry_ = entry;
-                status_ = hr;
-                done_ = true;
-            }
+            { std::lock_guard<std::mutex> sLock(stateMutex_); if (SUCCEEDED(hr)) entry_ = entry; status_ = hr; done_ = true; }
             stateCv_.notify_all();
         });
     } catch (...) {
@@ -2692,14 +1600,14 @@ HRESULT Rdna2DetilePsoWarmup::Wait() noexcept
 {
     HRESULT status = E_UNEXPECTED;
     {
-        std::unique_lock<std::mutex> stateLock(stateMutex_);
+        std::unique_lock<std::mutex> sLock(stateMutex_);
         if (!started_.load(std::memory_order_acquire)) return E_UNEXPECTED;
-        stateCv_.wait(stateLock, [this]() noexcept { return done_; });
+        stateCv_.wait(sLock, [this]() noexcept { return done_; });
         status = status_;
     }
     std::thread toJoin;
     {
-        std::lock_guard<std::mutex> threadLock(threadMutex_);
+        std::lock_guard<std::mutex> tLock(threadMutex_);
         if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) toJoin = std::move(worker_);
     }
     JoinOrDetachThread(toJoin);
@@ -2710,40 +1618,20 @@ void Rdna2DetilePsoWarmup::Shutdown() noexcept
 {
     std::thread toJoin;
     {
-        std::lock_guard<std::mutex> threadLock(threadMutex_);
-        if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) {
-            toJoin = std::move(worker_);
-        } else if (worker_.joinable()) {
-            try { worker_.detach(); } catch (...) {}
-        }
+        std::lock_guard<std::mutex> tLock(threadMutex_);
+        if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) toJoin = std::move(worker_);
+        else if (worker_.joinable()) { try { worker_.detach(); } catch (...) {} }
     }
     JoinOrDetachThread(toJoin);
-    std::shared_ptr<Rdna2DetileCs::SharedDevicePsoEntry> droppedEntry;
+    std::shared_ptr<Rdna2DetileCs::SharedDevicePsoEntry> dropped;
     {
-        std::lock_guard<std::mutex> stateLock(stateMutex_);
-        droppedEntry = std::move(entry_);
+        std::lock_guard<std::mutex> sLock(stateMutex_);
+        dropped = std::move(entry_);
         started_.store(false, std::memory_order_release);
         done_ = false;
         status_ = E_PENDING;
         targetDevice_ = nullptr;
     }
-}
-
-UINT64 EstimateTextureJobBytes(const Rdna2AsyncTextureUploader::TextureUploadJob& job) noexcept
-{
-    if (job.precomputedLayout && job.precomputedLayout->totalSizeBytes > 0u) {
-        return static_cast<UINT64>(job.precomputedLayout->totalSizeBytes);
-    }
-    if (job.scarlettDesc) {
-        const rdna2::Format fmt = rdna2::describe(job.scarlettDesc->Format);
-        if (fmt.bytes > 0u && fmt.texels > 0u) {
-            const UINT64 ew = (job.scarlettDesc->Width + fmt.texels - 1u) / fmt.texels;
-            const UINT64 eh = (static_cast<UINT64>(job.scarlettDesc->Height) + fmt.texels - 1u) / fmt.texels;
-            const UINT64 depth = (std::max)(UINT64{1u}, static_cast<UINT64>(job.scarlettDesc->DepthOrArraySize));
-            return ew * eh * depth * fmt.bytes;
-        }
-    }
-    return 4096ull;
 }
 
 // ---------------------------------------------------------------------------
@@ -2776,7 +1664,6 @@ HRESULT Rdna2AsyncTextureUploader::Initialize(ID3D12Device* device, const Option
     if (chosenType != D3D12_COMMAND_LIST_TYPE_COMPUTE && chosenType != D3D12_COMMAND_LIST_TYPE_DIRECT) {
         chosenType = D3D12_COMMAND_LIST_TYPE_COMPUTE;
     }
-
     ComPtr<ID3D12CommandQueue> queue;
     D3D12_COMMAND_QUEUE_DESC qdesc{chosenType, options.queuePriority, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
     HRESULT hr = device->CreateCommandQueue(&qdesc, IID_PPV_ARGS(queue.GetAddressOf()));
@@ -2791,7 +1678,6 @@ HRESULT Rdna2AsyncTextureUploader::Initialize(ID3D12Device* device, const Option
     hr = device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()));
     if (FAILED(hr) || !fence) return FAILED(hr) ? hr : E_FAIL;
 
-    // Dedicated Rdna2DetileCs owns upload/UAV pools for this async queue while reusing the device PSO.
     auto detiler = Rdna2DetileCs::Create(device);
     if (!detiler || !detiler->IsReady()) return E_FAIL;
 
@@ -2799,11 +1685,12 @@ HRESULT Rdna2AsyncTextureUploader::Initialize(ID3D12Device* device, const Option
     std::vector<RingSlot> ring;
     try { ring.resize(ringCount); } catch (...) { return E_OUTOFMEMORY; }
     for (auto& slot : ring) {
-        hr = device->CreateCommandAllocator(chosenType, IID_PPV_ARGS(slot.allocator.GetAddressOf()));
-        if (FAILED(hr) || !slot.allocator) return FAILED(hr) ? hr : E_FAIL;
-        hr = device->CreateCommandList(
-            0u, chosenType, slot.allocator.Get(), nullptr, IID_PPV_ARGS(slot.list.GetAddressOf()));
-        if (FAILED(hr) || !slot.list) return FAILED(hr) ? hr : E_FAIL;
+        if (FAILED(hr = device->CreateCommandAllocator(chosenType, IID_PPV_ARGS(slot.allocator.GetAddressOf()))) || !slot.allocator) {
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+        if (FAILED(hr = device->CreateCommandList(0u, chosenType, slot.allocator.Get(), nullptr, IID_PPV_ARGS(slot.list.GetAddressOf()))) || !slot.list) {
+            return FAILED(hr) ? hr : E_FAIL;
+        }
         if (FAILED(hr = slot.list->Close())) return hr;
     }
 
@@ -2813,21 +1700,12 @@ HRESULT Rdna2AsyncTextureUploader::Initialize(ID3D12Device* device, const Option
     detiler_ = std::move(detiler);
     ring_ = std::move(ring);
     queueType_ = chosenType;
-    coalesceWindowUs_ = (options.coalesceWindowUs > 0u) ? (std::min)(options.coalesceWindowUs, 5000u) : 0u;
-    maxCoalescedJobs_ = (std::max)(size_t{1u}, options.maxCoalescedJobs);
-    maxCoalescedBytes_ = (std::max)(UINT64{64ull * 1024ull}, options.maxCoalescedBytes);
     nextSlotCursor_ = 0u;
     nextFenceValue_ = 1ull;
-    {
-        std::lock_guard<std::mutex> burstLock(burstMutex_);
-        leaderActive_ = false;
-        pendingSubmits_.clear();
-    }
     lastSubmittedFence_.store(0ull, std::memory_order_release);
     lastCompletedFence_.store(0ull, std::memory_order_release);
     lastSubmitTickMs_.store(0ull, std::memory_order_release);
     executeCalls_.store(0ull, std::memory_order_release);
-    coalescedBatches_.store(0ull, std::memory_order_release);
     ready_.store(true, std::memory_order_release);
     return S_OK;
 }
@@ -2852,10 +1730,7 @@ ID3D12Fence* Rdna2AsyncTextureUploader::GetFence() const noexcept
 UINT64 Rdna2AsyncTextureUploader::GetCompletedFenceValue() const noexcept
 {
     ComPtr<ID3D12Fence> fence;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        fence = fence_;
-    }
+    { std::lock_guard<std::mutex> lock(mutex_); fence = fence_; }
     const UINT64 val = fence ? fence->GetCompletedValue() : UINT64_MAX;
     return (val != UINT64_MAX) ? val : lastCompletedFence_.load(std::memory_order_acquire);
 }
@@ -2868,44 +1743,35 @@ UINT64 Rdna2AsyncTextureUploader::GetLastSubmittedFenceValue() const noexcept
 void Rdna2AsyncTextureUploader::CollectCompletedLocked(
     UINT64 completedFence, bool deviceRemoved, std::vector<CompletedCallbackItem>& outCallbacks) noexcept
 {
-    std::vector<size_t> completedIndices;
+    std::vector<size_t> done;
     for (size_t i = 0u; i < ring_.size(); ++i) {
         if (ring_[i].inFlight && (deviceRemoved || ring_[i].fenceValue <= completedFence)) {
-            try { completedIndices.push_back(i); } catch (...) { break; }
+            try { done.push_back(i); } catch (...) { break; }
         }
     }
-    std::sort(completedIndices.begin(), completedIndices.end(),
+    std::sort(done.begin(), done.end(),
         [this](size_t a, size_t b) noexcept { return ring_[a].fenceValue < ring_[b].fenceValue; });
-
     UINT64 maxCompleted = lastCompletedFence_.load(std::memory_order_relaxed);
-    for (size_t idx : completedIndices) {
+    for (size_t idx : done) {
         auto& slot = ring_[idx];
         if (!deviceRemoved && slot.fenceValue > maxCompleted) maxCompleted = slot.fenceValue;
-        for (auto& cbItem : slot.completedCallbacks) {
-            if (deviceRemoved) cbItem.completion.batchResult = DXGI_ERROR_DEVICE_REMOVED;
-            if (cbItem.callback) {
-                try { outCallbacks.push_back(std::move(cbItem)); } catch (...) {}
-            }
+        for (auto& cb : slot.completedCallbacks) {
+            if (deviceRemoved) cb.completion.batchResult = DXGI_ERROR_DEVICE_REMOVED;
+            if (cb.callback) { try { outCallbacks.push_back(std::move(cb)); } catch (...) {} }
         }
-        const size_t logicalCount = (slot.logicalBatchCount > 0u) ? slot.logicalBatchCount : 1u;
         slot.completedCallbacks.clear();
-        slot.logicalBatchCount = 0u;
         slot.retainedResources.clear();
         slot.fenceValue = 0ull;
         slot.inFlight = false;
-        batchesCompleted_.fetch_add(static_cast<UINT64>(logicalCount), std::memory_order_relaxed);
+        batchesCompleted_.fetch_add(1u, std::memory_order_relaxed);
     }
-    if (!deviceRemoved) {
-        lastCompletedFence_.store((std::max)(maxCompleted, completedFence), std::memory_order_release);
-    }
+    if (!deviceRemoved) lastCompletedFence_.store((std::max)(maxCompleted, completedFence), std::memory_order_release);
 }
 
 void Rdna2AsyncTextureUploader::DispatchCompletedCallbacks(std::vector<CompletedCallbackItem>& callbacks) noexcept
 {
     for (auto& item : callbacks) {
-        if (item.callback) {
-            try { item.callback(item.completion); } catch (...) {}
-        }
+        if (item.callback) { try { item.callback(item.completion); } catch (...) {} }
     }
     callbacks.clear();
 }
@@ -2918,11 +1784,11 @@ size_t Rdna2AsyncTextureUploader::PollCompleted() noexcept
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!fence_ || ring_.empty()) return 0u;
-        const UINT64 rawCompleted = fence_->GetCompletedValue();
-        const bool deviceRemoved = (rawCompleted == UINT64_MAX);
-        const UINT64 beforeBatches = batchesCompleted_.load(std::memory_order_relaxed);
-        CollectCompletedLocked(deviceRemoved ? 0ull : rawCompleted, deviceRemoved, callbacks);
-        completedCount = static_cast<size_t>(batchesCompleted_.load(std::memory_order_relaxed) - beforeBatches);
+        const UINT64 raw = fence_->GetCompletedValue();
+        const bool removed = (raw == UINT64_MAX);
+        const UINT64 before = batchesCompleted_.load(std::memory_order_relaxed);
+        CollectCompletedLocked(removed ? 0ull : raw, removed, callbacks);
+        completedCount = static_cast<size_t>(batchesCompleted_.load(std::memory_order_relaxed) - before);
         const bool anyInFlight = std::any_of(ring_.begin(), ring_.end(),
             [](const RingSlot& s) noexcept { return s.inFlight; });
         if (!anyInFlight && detiler_) idleDetiler = detiler_;
@@ -2931,76 +1797,54 @@ size_t Rdna2AsyncTextureUploader::PollCompleted() noexcept
     if (idleDetiler) {
         const UINT64 lastSubmit = lastSubmitTickMs_.load(std::memory_order_acquire);
         const bool longIdle = (lastSubmit != 0ull) && ((GetTickCount64() - lastSubmit) >= 2000ull);
-        if (completedCount > 0u || longIdle) {
-            static_cast<void>(idleDetiler->TrimIdleChunks(/*dropActiveIfIdle=*/longIdle));
-        }
+        if (completedCount > 0u || longIdle) static_cast<void>(idleDetiler->TrimIdleChunks(longIdle));
     }
     return completedCount;
 }
 
 UINT64 Rdna2AsyncTextureUploader::TrimIdleStaging(bool dropActiveIfIdle) noexcept
 {
-    std::shared_ptr<Rdna2DetileCs> localDetiler;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        localDetiler = detiler_;
-    }
-    return localDetiler ? localDetiler->TrimIdleChunks(dropActiveIfIdle) : 0ull;
+    std::shared_ptr<Rdna2DetileCs> local;
+    { std::lock_guard<std::mutex> lock(mutex_); local = detiler_; }
+    return local ? local->TrimIdleChunks(dropActiveIfIdle) : 0ull;
 }
 
 HRESULT Rdna2AsyncTextureUploader::WaitForFence(UINT64 fenceValue, DWORD timeoutMs) noexcept
 {
-    if (fenceValue == 0ull) {
-        PollCompleted();
-        return S_OK;
-    }
+    if (fenceValue == 0ull) { PollCompleted(); return S_OK; }
     ComPtr<ID3D12Fence> fence;
     ComPtr<ID3D12Device> device;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        fence = fence_;
-        device = device_;
-    }
+    { std::lock_guard<std::mutex> lock(mutex_); fence = fence_; device = device_; }
     if (!fence) return E_UNEXPECTED;
     const HRESULT hr = WaitForFenceProgress(fence.Get(), fenceValue, timeoutMs, device.Get());
     PollCompleted();
     return hr;
 }
 
-HRESULT Rdna2AsyncTextureUploader::QueueGpuWait(
-    ID3D12CommandQueue* consumerQueue, UINT64 targetFenceValue) noexcept
+HRESULT Rdna2AsyncTextureUploader::QueueGpuWait(ID3D12CommandQueue* consumerQueue, UINT64 targetFenceValue) noexcept
 {
     if (!consumerQueue) return E_POINTER;
     if (!IsReady()) return S_FALSE;
-    const UINT64 waitVal = (targetFenceValue != 0ull)
-        ? targetFenceValue
-        : lastSubmittedFence_.load(std::memory_order_acquire);
-    if (waitVal == 0ull) return S_OK;
+    const UINT64 waitVal = targetFenceValue ? targetFenceValue : lastSubmittedFence_.load(std::memory_order_acquire);
+    if (!waitVal) return S_OK;
     ComPtr<ID3D12Device> dev;
     ComPtr<ID3D12CommandQueue> ownQueue;
     ComPtr<ID3D12Fence> fence;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!ready_.load(std::memory_order_relaxed) || !fence_ || !queue_) return S_FALSE;
-        dev = device_;
-        ownQueue = queue_;
-        fence = fence_;
+        dev = device_; ownQueue = queue_; fence = fence_;
     }
     if (consumerQueue == ownQueue.Get()) return S_OK;
     const UINT64 completed = fence->GetCompletedValue();
     if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
     if (completed >= waitVal) return S_OK;
     if (dev) {
-        ComPtr<ID3D12Device> consumerDev;
-        if (FAILED(consumerQueue->GetDevice(IID_PPV_ARGS(consumerDev.GetAddressOf()))) || !consumerDev) {
-            return E_INVALIDARG;
-        }
-        if (consumerDev.Get() != dev.Get()) {
-            ComPtr<IUnknown> consumerUnk, ownUnk;
-            if (FAILED(consumerDev.As(&consumerUnk)) || FAILED(dev.As(&ownUnk)) ||
-                consumerUnk.Get() != ownUnk.Get()) {
-                return E_INVALIDARG;
-            }
+        ComPtr<ID3D12Device> cDev;
+        if (FAILED(consumerQueue->GetDevice(IID_PPV_ARGS(cDev.GetAddressOf()))) || !cDev) return E_INVALIDARG;
+        if (cDev.Get() != dev.Get()) {
+            ComPtr<IUnknown> cUnk, oUnk;
+            if (FAILED(cDev.As(&cUnk)) || FAILED(dev.As(&oUnk)) || cUnk.Get() != oUnk.Get()) return E_INVALIDARG;
         }
     }
     return consumerQueue->Wait(fence.Get(), waitVal);
@@ -3011,262 +1855,9 @@ void Rdna2AsyncTextureUploader::SetUnpacedLoadingMode(bool unpaced) noexcept
     unpacedLoadingMode_.store(unpaced, std::memory_order_release);
 }
 
-void Rdna2AsyncTextureUploader::ExecuteCoalescedWave(
-    std::vector<PendingSubmit*>& waveSubmits,
-    std::vector<CompletedCallbackItem>& outCompletedCallbacks) noexcept
-{
-    const auto failAllSubmits = [&](HRESULT hr) noexcept {
-        for (auto* ps : waveSubmits) {
-            if (!ps) continue;
-            ps->result = hr;
-            ps->fenceValue = 0ull;
-            try { ps->jobResults.assign(ps->jobs.size(), hr); } catch (...) {}
-        }
-    };
-
-    struct WaveSlice { size_t offset = 0u, count = 0u; PendingSubmit* submit = nullptr; };
-    size_t totalJobs = 0u;
-    std::vector<WaveSlice> slices;
-    try {
-        slices.reserve(waveSubmits.size());
-        for (auto* ps : waveSubmits) {
-            if (!ps || ps->jobs.empty()) continue;
-            slices.push_back(WaveSlice{totalJobs, ps->jobs.size(), ps});
-            totalJobs += ps->jobs.size();
-        }
-    } catch (...) {
-        failAllSubmits(E_OUTOFMEMORY);
-        return;
-    }
-    if (totalJobs == 0u) return;
-
-    std::vector<Rdna2DetileCs::DetileUploadRequest> reqs;
-    std::vector<size_t> activeToGlobalIdx;
-    std::vector<HRESULT> activeResults, jobResults;
-    std::vector<Rdna2DetileCs::DetileRejectReason> rejectReasons;
-    std::vector<uint64_t> userTags;
-    try {
-        reqs.reserve(totalJobs);
-        activeToGlobalIdx.reserve(totalJobs);
-        jobResults.assign(totalJobs, E_FAIL);
-        rejectReasons.assign(totalJobs, Rdna2DetileCs::DetileRejectReason::NotReady);
-        userTags.resize(totalJobs);
-    } catch (...) {
-        failAllSubmits(E_OUTOFMEMORY);
-        return;
-    }
-
-    const auto assignSliceResults = [&](const WaveSlice& sl, HRESULT res, UINT64 fVal) noexcept {
-        sl.submit->result = res;
-        sl.submit->fenceValue = fVal;
-        try {
-            sl.submit->jobResults.assign(
-                jobResults.begin() + static_cast<std::ptrdiff_t>(sl.offset),
-                jobResults.begin() + static_cast<std::ptrdiff_t>(sl.offset + sl.count));
-        } catch (...) {}
-    };
-
-    for (const auto& sl : slices) {
-        for (size_t i = 0u; i < sl.count; ++i) {
-            const size_t dstIdx = sl.offset + i;
-            const auto& j = sl.submit->jobs[i];
-            userTags[dstIdx] = j.userTag;
-            const bool hasPreBaked = sl.submit->hasBakedInputs &&
-                i < sl.submit->bakedInputs.size() && i < sl.submit->bakeResults.size() &&
-                i < sl.submit->bakeRejectReasons.size();
-            if (hasPreBaked && FAILED(sl.submit->bakeResults[i])) {
-                jobResults[dstIdx] = sl.submit->bakeResults[i];
-                rejectReasons[dstIdx] = sl.submit->bakeRejectReasons[i];
-                continue;
-            }
-            const Rdna2DetileCs::BakedUploadInput* baked =
-                (hasPreBaked && sl.submit->bakedInputs[i].IsValid())
-                    ? &sl.submit->bakedInputs[i]
-                    : ((j.bakedInput && j.bakedInput->IsValid()) ? j.bakedInput : nullptr);
-            reqs.push_back(MakeDetileRequest(j, baked, &rejectReasons[dstIdx]));
-            activeToGlobalIdx.push_back(dstIdx);
-        }
-    }
-
-    if (reqs.empty()) {
-        jobsSubmitted_.fetch_add(static_cast<UINT64>(totalJobs), std::memory_order_relaxed);
-        jobsRejected_.fetch_add(static_cast<UINT64>(totalJobs), std::memory_order_relaxed);
-        for (const auto& sl : slices) {
-            HRESULT firstErr = DXGI_ERROR_UNSUPPORTED;
-            for (size_t i = 0u; i < sl.count; ++i) {
-                if (FAILED(jobResults[sl.offset + i])) { firstErr = jobResults[sl.offset + i]; break; }
-            }
-            assignSliceResults(sl, firstErr, 0ull);
-        }
-        return;
-    }
-
-    try { activeResults.assign(reqs.size(), E_FAIL); } catch (...) { failAllSubmits(E_OUTOFMEMORY); return; }
-
-    HRESULT waveHr = E_FAIL;
-    constexpr DWORD kAcquireBudgetMs = 250u;
-    const UINT64 acquireStarted = GetTickCount64();
-
-    for (;;) {
-        UINT64 waitTargetFence = 0ull;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (!ready_.load(std::memory_order_acquire) || !queue_ || !fence_ || !detiler_ || ring_.empty()) {
-                waveHr = E_UNEXPECTED;
-                break;
-            }
-            const UINT64 rawCompleted = fence_->GetCompletedValue();
-            const bool deviceRemoved = (rawCompleted == UINT64_MAX);
-            CollectCompletedLocked(deviceRemoved ? 0ull : rawCompleted, deviceRemoved, outCompletedCallbacks);
-            if (deviceRemoved) { waveHr = DXGI_ERROR_DEVICE_REMOVED; break; }
-
-            size_t slotIdx = SIZE_MAX;
-            for (size_t offset = 0u; offset < ring_.size(); ++offset) {
-                const size_t cand = (nextSlotCursor_ + offset) % ring_.size();
-                if (!ring_[cand].inFlight) { slotIdx = cand; break; }
-            }
-
-            if (slotIdx == SIZE_MAX) {
-                UINT64 oldestFence = UINT64_MAX;
-                for (const auto& s : ring_) {
-                    if (s.inFlight && s.fenceValue < oldestFence) oldestFence = s.fenceValue;
-                }
-                waitTargetFence = (oldestFence == UINT64_MAX) ? 0ull : oldestFence;
-                ringStalls_.fetch_add(1u, std::memory_order_relaxed);
-            } else {
-                auto& slot = ring_[slotIdx];
-                slot.retainedResources.clear();
-                slot.completedCallbacks.clear();
-                slot.logicalBatchCount = 0u;
-                HRESULT hr = slot.allocator->Reset();
-                if (FAILED(hr) || FAILED(hr = slot.list->Reset(slot.allocator.Get(), nullptr))) {
-                    waveHr = hr;
-                    break;
-                }
-                const HRESULT recordHr = detiler_->RecordTextureDetileUploadBatch(
-                    *slot.list.Get(), reqs.data(), reqs.size(), slot.retainedResources, activeResults.data());
-                for (size_t ai = 0u; ai < activeToGlobalIdx.size(); ++ai) {
-                    jobResults[activeToGlobalIdx[ai]] = activeResults[ai];
-                }
-                size_t succeededJobs = 0u;
-                for (HRESULT jhr : jobResults) { if (SUCCEEDED(jhr)) ++succeededJobs; }
-                jobsSubmitted_.fetch_add(static_cast<UINT64>(totalJobs), std::memory_order_relaxed);
-
-                if (FAILED(recordHr) || succeededJobs == 0u) {
-                    (void)slot.list->Close();
-                    slot.retainedResources.clear();
-                    jobsRejected_.fetch_add(static_cast<UINT64>(totalJobs), std::memory_order_relaxed);
-                    waveHr = FAILED(recordHr) ? recordHr : DXGI_ERROR_UNSUPPORTED;
-                    break;
-                }
-
-                // Keep every succeeded destination texture alive until this batch's fence completes.
-                try {
-                    slot.retainedResources.reserve(slot.retainedResources.size() + succeededJobs);
-                    for (size_t i = 0u; i < reqs.size(); ++i) {
-                        if (!SUCCEEDED(activeResults[i]) || !reqs[i].destTexture) continue;
-                        ID3D12Resource* texPtr = reqs[i].destTexture;
-                        const bool alreadyRetained = std::any_of(
-                            slot.retainedResources.begin(), slot.retainedResources.end(),
-                            [texPtr](const ComPtr<ID3D12Resource>& r) noexcept { return r.Get() == texPtr; });
-                        if (!alreadyRetained) slot.retainedResources.emplace_back(texPtr);
-                    }
-                } catch (...) {
-                    (void)slot.list->Close();
-                    slot.retainedResources.clear();
-                    waveHr = E_OUTOFMEMORY;
-                    break;
-                }
-
-                if (FAILED(hr = slot.list->Close())) {
-                    slot.retainedResources.clear();
-                    waveHr = hr;
-                    break;
-                }
-                ID3D12CommandList* execLists[] = {slot.list.Get()};
-                queue_->ExecuteCommandLists(1u, execLists);
-                const UINT64 fenceVal = nextFenceValue_++;
-                if (FAILED(hr = queue_->Signal(fence_.Get(), fenceVal))) {
-                    slot.retainedResources.clear();
-                    waveHr = hr;
-                    break;
-                }
-
-                size_t logicalSucceededBatches = 0u;
-                for (const auto& sl : slices) {
-                    size_t sliceSucceeded = 0u;
-                    HRESULT firstSliceErr = DXGI_ERROR_UNSUPPORTED;
-                    for (size_t i = 0u; i < sl.count; ++i) {
-                        const HRESULT jhr = jobResults[sl.offset + i];
-                        if (SUCCEEDED(jhr)) ++sliceSucceeded;
-                        else if (firstSliceErr == DXGI_ERROR_UNSUPPORTED) firstSliceErr = jhr;
-                    }
-                    assignSliceResults(sl, sliceSucceeded > 0u ? S_OK : firstSliceErr,
-                                       sliceSucceeded > 0u ? fenceVal : 0ull);
-                    if (sliceSucceeded > 0u) {
-                        ++logicalSucceededBatches;
-                        if (auto cb = std::move(sl.submit->completionCallback)) {
-                            try {
-                                const auto sOff = static_cast<std::ptrdiff_t>(sl.offset);
-                                const auto sEnd = static_cast<std::ptrdiff_t>(sl.offset + sl.count);
-                                BatchCompletion comp{};
-                                comp.fenceValue = fenceVal;
-                                comp.batchResult = S_OK;
-                                comp.jobResults.assign(jobResults.begin() + sOff, jobResults.begin() + sEnd);
-                                comp.rejectReasons.assign(rejectReasons.begin() + sOff, rejectReasons.begin() + sEnd);
-                                comp.userTags.assign(userTags.begin() + sOff, userTags.begin() + sEnd);
-                                comp.succeededJobs = sliceSucceeded;
-                                slot.completedCallbacks.push_back(CompletedCallbackItem{std::move(cb), std::move(comp)});
-                            } catch (...) {}
-                        }
-                    }
-                }
-
-                slot.logicalBatchCount = (logicalSucceededBatches > 0u) ? logicalSucceededBatches : 1u;
-                slot.fenceValue = fenceVal;
-                slot.inFlight = true;
-                nextSlotCursor_ = (slotIdx + 1u) % ring_.size();
-                executeCalls_.fetch_add(1u, std::memory_order_relaxed);
-                batchesSubmitted_.fetch_add(static_cast<UINT64>(slot.logicalBatchCount), std::memory_order_relaxed);
-                if (slot.logicalBatchCount > 1u) {
-                    coalescedBatches_.fetch_add(static_cast<UINT64>(slot.logicalBatchCount - 1u), std::memory_order_relaxed);
-                }
-                jobsSucceeded_.fetch_add(static_cast<UINT64>(succeededJobs), std::memory_order_relaxed);
-                jobsRejected_.fetch_add(static_cast<UINT64>(totalJobs - succeededJobs), std::memory_order_relaxed);
-                lastSubmittedFence_.store(fenceVal, std::memory_order_release);
-                lastSubmitTickMs_.store(GetTickCount64(), std::memory_order_release);
-                waveHr = S_OK;
-                break;
-            }
-        }
-
-        DispatchCompletedCallbacks(outCompletedCallbacks);
-        if (waitTargetFence == 0ull) { waveHr = E_UNEXPECTED; break; }
-        const UINT64 elapsed = GetTickCount64() - acquireStarted;
-        if (shutdownRequested_.load(std::memory_order_acquire) || elapsed >= kAcquireBudgetMs) {
-            waveHr = E_PENDING;
-            break;
-        }
-        const HRESULT waitHr = WaitForFence(waitTargetFence, static_cast<DWORD>(kAcquireBudgetMs - elapsed));
-        if (FAILED(waitHr)) {
-            waveHr = (waitHr == HRESULT_FROM_WIN32(ERROR_TIMEOUT)) ? E_PENDING : waitHr;
-            break;
-        }
-    }
-
-    if (FAILED(waveHr)) {
-        if (waveHr == E_PENDING) {
-            for (const size_t idx : activeToGlobalIdx) jobResults[idx] = E_PENDING;
-        }
-        for (const auto& sl : slices) assignSliceResults(sl, waveHr, 0ull);
-    }
-}
-
 HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
-    std::span<const TextureUploadJob> jobs,
-    CompletionCallback completionCallback,
-    UINT64* outFenceValue,
-    std::vector<HRESULT>* outJobResults) noexcept
+    std::span<const TextureUploadJob> jobs, CompletionCallback completionCallback,
+    UINT64* outFenceValue, std::vector<HRESULT>* outJobResults) noexcept
 {
     if (outFenceValue) *outFenceValue = 0ull;
     if (outJobResults) outJobResults->clear();
@@ -3277,156 +1868,173 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
         if (completionCallback) {
             BatchCompletion empty{};
             empty.fenceValue = latest;
-            empty.batchResult = S_OK;
             try { completionCallback(empty); } catch (...) {}
         }
         return S_OK;
     }
 
-    PendingSubmit node{};
-    node.jobs = jobs;
-    node.completionCallback = std::move(completionCallback);
-    for (const auto& j : jobs) {
-        const UINT64 jb = EstimateTextureJobBytes(j);
-        node.estimatedBytes = (jb <= UINT64_MAX - node.estimatedBytes) ? (node.estimatedBytes + jb) : UINT64_MAX;
+    std::vector<Rdna2DetileCs::DetileUploadRequest> reqs;
+    std::vector<HRESULT> jobResults;
+    std::vector<Rdna2DetileCs::DetileRejectReason> rejectReasons;
+    std::vector<uint64_t> userTags;
+    try {
+        reqs.resize(jobs.size());
+        jobResults.assign(jobs.size(), E_FAIL);
+        rejectReasons.assign(jobs.size(), Rdna2DetileCs::DetileRejectReason::NotReady);
+        userTags.resize(jobs.size());
+    } catch (...) {
+        return E_OUTOFMEMORY;
+    }
+    for (size_t i = 0u; i < jobs.size(); ++i) {
+        const auto& j = jobs[i];
+        userTags[i] = j.userTag;
+        const bool hasBaked = (j.bakedInput && j.bakedInput->IsValid());
+        reqs[i] = Rdna2DetileCs::DetileUploadRequest{
+            j.destTexture, j.scarlettDesc, hasBaked ? nullptr : j.cpuSrc, j.currentState,
+            j.firstSubresource, j.subresourceCount, j.skipRangeValidation, j.precomputedLayout,
+            j.minBytesThreshold, j.precomputedNativeDesc, &rejectReasons[i],
+            hasBaked ? j.bakedInput : nullptr};
     }
 
-    // Snapshot volatile title CPU bytes into immutable UPLOAD staging immediately at enqueue time.
-    {
-        std::shared_ptr<Rdna2DetileCs> localDetiler;
-        D3D12_COMMAND_LIST_TYPE localQueueType = D3D12_COMMAND_LIST_TYPE_COMPUTE;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (ready_.load(std::memory_order_relaxed)) {
-                localDetiler = detiler_;
-                localQueueType = queueType_;
-            }
-        }
-        if (localDetiler && localDetiler->IsReady()) {
-            try {
-                std::vector<Rdna2DetileCs::DetileUploadRequest> bakeReqs(jobs.size());
-                node.bakeResults.assign(jobs.size(), E_FAIL);
-                node.bakeRejectReasons.assign(jobs.size(), Rdna2DetileCs::DetileRejectReason::NotReady);
-                for (size_t i = 0u; i < jobs.size(); ++i) {
-                    bakeReqs[i] = MakeDetileRequest(jobs[i], jobs[i].bakedInput, &node.bakeRejectReasons[i]);
-                    bakeReqs[i].cpuSrc = jobs[i].cpuSrc;
-                }
-                (void)localDetiler->BakeUploadInputBatch(
-                    localQueueType, bakeReqs.data(), bakeReqs.size(), node.bakedInputs, node.bakeResults.data());
-                node.hasBakedInputs = (node.bakedInputs.size() == jobs.size());
-                UINT64 bakedCount = 0ull, bakedByteSum = 0ull;
-                for (size_t i = 0u; i < node.bakedInputs.size(); ++i) {
-                    if (SUCCEEDED(node.bakeResults[i]) && node.bakedInputs[i].IsValid()) {
-                        ++bakedCount;
-                        bakedByteSum += node.bakedInputs[i].totalRawSrcBytes;
-                    }
-                }
-                if (bakedCount > 0ull) {
-                    bakedJobs_.fetch_add(bakedCount, std::memory_order_relaxed);
-                    bakedBytes_.fetch_add(bakedByteSum, std::memory_order_relaxed);
-                }
-            } catch (...) {
-                node.hasBakedInputs = false;
-                node.bakedInputs.clear();
-                node.bakeResults.clear();
-                node.bakeRejectReasons.clear();
-            }
-        }
-    }
-
+    constexpr DWORD kAcquireBudgetMs = 250u;
+    const UINT64 acquireStarted = GetTickCount64();
     std::vector<CompletedCallbackItem> completedToDispatch;
+    HRESULT result = E_FAIL;
+    UINT64 signaledFence = 0ull;
+
     {
-        std::unique_lock<std::mutex> burstLock(burstMutex_);
-        if (!IsReady()) return E_UNEXPECTED;
-        try { pendingSubmits_.push_back(&node); } catch (...) { return E_OUTOFMEMORY; }
-        if (leaderActive_) burstCv_.notify_all();
-
-        while (!node.done) {
-            if (!leaderActive_) {
-                leaderActive_ = true;
-                const bool unpaced = unpacedLoadingMode_.load(std::memory_order_acquire);
-                const size_t effMaxJobs = unpaced ? (std::min)(maxCoalescedJobs_ * 4u, size_t{256u}) : maxCoalescedJobs_;
-                const UINT64 effMaxBytes = unpaced
-                    ? (std::min)(maxCoalescedBytes_ * 4ull, 64ull * 1024ull * 1024ull)
-                    : maxCoalescedBytes_;
-
-                if (!unpaced && coalesceWindowUs_ > 0u && !shutdownRequested_.load(std::memory_order_acquire)) {
-                    const auto queueFull = [&]() noexcept {
-                        size_t jCount = 0u;
-                        UINT64 bCount = 0ull;
-                        for (const auto* ps : pendingSubmits_) {
-                            jCount += ps->jobs.size();
-                            bCount = (ps->estimatedBytes <= UINT64_MAX - bCount) ? (bCount + ps->estimatedBytes) : UINT64_MAX;
-                        }
-                        return jCount >= effMaxJobs || bCount >= effMaxBytes;
-                    };
-                    if (!queueFull()) {
-                        const auto deadline =
-                            std::chrono::steady_clock::now() + std::chrono::microseconds(coalesceWindowUs_);
-                        burstCv_.wait_until(burstLock, deadline, [&]() noexcept {
-                            return shutdownRequested_.load(std::memory_order_acquire) || queueFull();
-                        });
-                    }
+        std::lock_guard<std::mutex> submitLock(submitMutex_);
+        for (;;) {
+            UINT64 waitTarget = 0ull;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!IsReady() || !queue_ || !fence_ || !detiler_ || ring_.empty()) {
+                    result = E_UNEXPECTED;
+                    break;
                 }
+                const UINT64 raw = fence_->GetCompletedValue();
+                const bool removed = (raw == UINT64_MAX);
+                CollectCompletedLocked(removed ? 0ull : raw, removed, completedToDispatch);
+                if (removed) { result = DXGI_ERROR_DEVICE_REMOVED; break; }
 
-                std::vector<PendingSubmit*> waveSubmits;
-                size_t waveJobs = 0u;
-                UINT64 waveBytes = 0ull;
-                while (!pendingSubmits_.empty()) {
-                    PendingSubmit* cand = pendingSubmits_.front();
-                    if (waveJobs > 0u &&
-                        (waveJobs + cand->jobs.size() > effMaxJobs ||
-                         (cand->estimatedBytes > 0ull && waveBytes + cand->estimatedBytes > effMaxBytes))) {
+                size_t slotIdx = SIZE_MAX;
+                for (size_t off = 0u; off < ring_.size(); ++off) {
+                    const size_t cand = (nextSlotCursor_ + off) % ring_.size();
+                    if (!ring_[cand].inFlight) { slotIdx = cand; break; }
+                }
+                if (slotIdx == SIZE_MAX) {
+                    UINT64 oldest = UINT64_MAX;
+                    for (const auto& s : ring_) {
+                        if (s.inFlight && s.fenceValue < oldest) oldest = s.fenceValue;
+                    }
+                    waitTarget = (oldest == UINT64_MAX) ? 0ull : oldest;
+                    ringStalls_.fetch_add(1u, std::memory_order_relaxed);
+                } else {
+                    auto& slot = ring_[slotIdx];
+                    slot.retainedResources.clear();
+                    slot.completedCallbacks.clear();
+                    HRESULT hr = slot.allocator->Reset();
+                    if (FAILED(hr) || FAILED(hr = slot.list->Reset(slot.allocator.Get(), nullptr))) {
+                        result = hr;
+                        break;
+                    }
+                    const HRESULT recHr = detiler_->RecordTextureDetileUploadBatch(
+                        *slot.list.Get(), reqs.data(), reqs.size(), slot.retainedResources, jobResults.data());
+                    size_t okCount = 0u;
+                    for (HRESULT jhr : jobResults) { if (SUCCEEDED(jhr)) ++okCount; }
+                    jobsSubmitted_.fetch_add(static_cast<UINT64>(jobs.size()), std::memory_order_relaxed);
+                    if (FAILED(recHr) || okCount == 0u) {
+                        (void)slot.list->Close();
+                        slot.retainedResources.clear();
+                        jobsRejected_.fetch_add(static_cast<UINT64>(jobs.size()), std::memory_order_relaxed);
+                        result = FAILED(recHr) ? recHr : DXGI_ERROR_UNSUPPORTED;
                         break;
                     }
                     try {
-                        waveSubmits.push_back(cand);
-                    } catch (...) {
-                        if (waveSubmits.empty()) {
-                            cand->result = E_OUTOFMEMORY;
-                            cand->done = true;
-                            pendingSubmits_.pop_front();
+                        slot.retainedResources.reserve(slot.retainedResources.size() + okCount);
+                        for (size_t i = 0u; i < reqs.size(); ++i) {
+                            if (!SUCCEEDED(jobResults[i]) || !reqs[i].destTexture) continue;
+                            ID3D12Resource* tex = reqs[i].destTexture;
+                            const bool seen = std::any_of(slot.retainedResources.begin(), slot.retainedResources.end(),
+                                [tex](const ComPtr<ID3D12Resource>& r) noexcept { return r.Get() == tex; });
+                            if (!seen) slot.retainedResources.emplace_back(tex);
                         }
+                    } catch (...) {
+                        (void)slot.list->Close();
+                        slot.retainedResources.clear();
+                        result = E_OUTOFMEMORY;
                         break;
                     }
-                    cand->claimed = true;
-                    pendingSubmits_.pop_front();
-                    waveJobs += cand->jobs.size();
-                    waveBytes = (cand->estimatedBytes <= UINT64_MAX - waveBytes) ? (waveBytes + cand->estimatedBytes) : UINT64_MAX;
+                    if (FAILED(hr = slot.list->Close())) {
+                        slot.retainedResources.clear();
+                        result = hr;
+                        break;
+                    }
+                    for (size_t i = 0u; i < reqs.size(); ++i) {
+                        if (SUCCEEDED(jobResults[i]) && reqs[i].destTexture) {
+                            static_cast<void>(srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitForResource(
+                                reqs[i].destTexture, queue_.Get()));
+                        }
+                    }
+                    ID3D12CommandList* lists[] = {slot.list.Get()};
+                    queue_->ExecuteCommandLists(1u, lists);
+                    const UINT64 fenceVal = nextFenceValue_++;
+                    if (FAILED(hr = queue_->Signal(fence_.Get(), fenceVal))) {
+                        slot.retainedResources.clear();
+                        result = hr;
+                        break;
+                    }
+                    if (completionCallback) {
+                        try {
+                            BatchCompletion comp{fenceVal, S_OK, jobResults, std::move(rejectReasons),
+                                                 std::move(userTags), okCount};
+                            slot.completedCallbacks.push_back(CompletedCallbackItem{std::move(completionCallback), std::move(comp)});
+                        } catch (...) {}
+                    }
+                    slot.fenceValue = fenceVal;
+                    slot.inFlight = true;
+                    nextSlotCursor_ = (slotIdx + 1u) % ring_.size();
+                    executeCalls_.fetch_add(1u, std::memory_order_relaxed);
+                    batchesSubmitted_.fetch_add(1u, std::memory_order_relaxed);
+                    jobsSucceeded_.fetch_add(static_cast<UINT64>(okCount), std::memory_order_relaxed);
+                    jobsRejected_.fetch_add(static_cast<UINT64>(jobs.size() - okCount), std::memory_order_relaxed);
+                    lastSubmittedFence_.store(fenceVal, std::memory_order_release);
+                    lastSubmitTickMs_.store(GetTickCount64(), std::memory_order_release);
+                    signaledFence = fenceVal;
+                    result = S_OK;
+                    break;
                 }
-
-                burstLock.unlock();
-                if (!waveSubmits.empty()) ExecuteCoalescedWave(waveSubmits, completedToDispatch);
-                burstLock.lock();
-                for (auto* ps : waveSubmits) ps->done = true;
-                leaderActive_ = false;
-                burstCv_.notify_all();
-            } else {
-                burstCv_.wait(burstLock, [&]() noexcept {
-                    return node.done || (!leaderActive_ && !node.claimed);
-                });
+            }
+            DispatchCompletedCallbacks(completedToDispatch);
+            if (!waitTarget) { result = E_UNEXPECTED; break; }
+            const UINT64 elapsed = GetTickCount64() - acquireStarted;
+            if (shutdownRequested_.load(std::memory_order_acquire) || elapsed >= kAcquireBudgetMs) {
+                result = E_PENDING;
+                break;
+            }
+            const HRESULT wHr = WaitForFence(waitTarget, static_cast<DWORD>(kAcquireBudgetMs - elapsed));
+            if (FAILED(wHr)) {
+                result = (wHr == HRESULT_FROM_WIN32(ERROR_TIMEOUT)) ? E_PENDING : wHr;
+                break;
             }
         }
     }
 
     DispatchCompletedCallbacks(completedToDispatch);
-    if (outJobResults && !node.jobResults.empty()) {
-        try { *outJobResults = std::move(node.jobResults); } catch (...) {}
+    if (result == E_PENDING) std::fill(jobResults.begin(), jobResults.end(), E_PENDING);
+    if (outJobResults) {
+        try { *outJobResults = std::move(jobResults); } catch (...) {}
     }
-    if (SUCCEEDED(node.result) && outFenceValue) *outFenceValue = node.fenceValue;
-    return node.result;
+    if (SUCCEEDED(result) && outFenceValue) *outFenceValue = signaledFence;
+    return result;
 }
 
 void Rdna2AsyncTextureUploader::Shutdown() noexcept
 {
     shutdownRequested_.store(true, std::memory_order_release);
-    {
-        std::unique_lock<std::mutex> burstLock(burstMutex_);
-        burstCv_.notify_all();
-        burstCv_.wait(burstLock, [&]() noexcept { return !leaderActive_ && pendingSubmits_.empty(); });
-    }
-    const UINT64 pendingFence = lastSubmittedFence_.load(std::memory_order_acquire);
-    if (pendingFence > 0ull) (void)WaitForFence(pendingFence, INFINITE);
+    { std::lock_guard<std::mutex> submitLock(submitMutex_); }
+    const UINT64 pending = lastSubmittedFence_.load(std::memory_order_acquire);
+    if (pending > 0ull) (void)WaitForFence(pending, INFINITE);
     else (void)PollCompleted();
 
     std::vector<RingSlot> droppedRing;
@@ -3446,7 +2054,6 @@ void Rdna2AsyncTextureUploader::Shutdown() noexcept
     }
     for (auto& slot : droppedRing) {
         slot.completedCallbacks.clear();
-        slot.logicalBatchCount = 0u;
         slot.retainedResources.clear();
         slot.list.Reset();
         slot.allocator.Reset();
@@ -3465,14 +2072,8 @@ Rdna2AsyncTextureUploader::Stats Rdna2AsyncTextureUploader::SnapshotStats() cons
     s.lastSubmittedFence = lastSubmittedFence_.load(std::memory_order_acquire);
     s.lastCompletedFence = lastCompletedFence_.load(std::memory_order_acquire);
     s.executeCalls = executeCalls_.load(std::memory_order_relaxed);
-    s.coalescedBatches = coalescedBatches_.load(std::memory_order_relaxed);
-    s.bakedJobs = bakedJobs_.load(std::memory_order_relaxed);
-    s.bakedBytes = bakedBytes_.load(std::memory_order_relaxed);
     s.unpacedLoadingMode = unpacedLoadingMode_.load(std::memory_order_acquire);
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        s.activeQueueType = queueType_;
-    }
+    { std::lock_guard<std::mutex> lock(mutex_); s.activeQueueType = queueType_; }
     return s;
 }
 

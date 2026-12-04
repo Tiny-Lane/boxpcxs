@@ -439,8 +439,8 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
     case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
         return DXGI_FORMAT_R8G8B8A8_UNORM;
     case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
-        return (device && view_reconcile_detail::SupportsTypedUavStore(
-                              *device, view_reconcile_detail::kRgb9e5PreferredStandIn))
+        return (!device || view_reconcile_detail::SupportsTypedUavStore(
+                               *device, view_reconcile_detail::kRgb9e5PreferredStandIn))
             ? view_reconcile_detail::kRgb9e5PreferredStandIn
             : view_reconcile_detail::kRgb9e5FallbackStandIn;
     default:

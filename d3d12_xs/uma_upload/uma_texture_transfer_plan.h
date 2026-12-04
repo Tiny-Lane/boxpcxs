@@ -27,6 +27,11 @@ namespace pc_compat::uma_upload_detail {
 {
     D3D12_HEAP_PROPERTIES heap{};
     if (FAILED(destTexture.GetHeapProperties(&heap, nullptr))) {
+        // Reserved (tiled) resources have no single backing heap and always accept
+        // GPU copy/detile uploads into their mapped 64 KiB tiles.
+        if (destTexture.GetDesc().Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE) {
+            return true;
+        }
         return !requireStrictDeviceHeap;
     }
     if (heap.Type == D3D12_HEAP_TYPE_UPLOAD ||

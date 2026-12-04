@@ -417,6 +417,7 @@ inline XMemUmaApi ResolveXMemUmaApi() noexcept
 struct UmaIntervalCacheEntry {
     uintptr_t regionBase = 0u;
     uintptr_t regionEnd = 0u;
+    uint64_t mappingGen = 0ull;
     DWORD state = 0u;
     uint32_t hitsRemaining = 0u;
     bool readable = false;
@@ -424,6 +425,7 @@ struct UmaIntervalCacheEntry {
 
 inline constexpr size_t kUmaIntervalCacheSize = 512u;
 inline constexpr uint32_t kUmaIntervalCacheMaxHits = 65536u;
+inline constexpr uint32_t kUmaIntervalCacheMultiRegionMaxHits = 4096u;
 
 inline UmaIntervalCacheEntry* ThreadUmaIntervalCache(bool createIfMissing = true) noexcept
 {
@@ -448,6 +450,7 @@ inline void InvalidateUmaIntervalCacheSlot(uint64_t va) noexcept
     UmaIntervalCacheEntry& entry = cache[UmaIntervalCacheIndex(static_cast<uintptr_t>(va))];
     entry.regionBase = 0u;
     entry.regionEnd = 0u;
+    entry.mappingGen = 0ull;
     entry.state = 0u;
     entry.readable = false;
     entry.hitsRemaining = 0u;
@@ -469,10 +472,12 @@ struct UmaRangeProbeResult {
 // Zero-exception, two-tier UMA range validator:
 //   Tier 2 (checked first on hot path): Thread-local 512-slot direct-mapped
 //           VirtualQuery interval cache for non-placeholder VAs (only caches
-//           readable MEM_COMMIT regions where Tier 1 returned 0, so placeholder
-//           pools never enter Tier 2 and VirtualProtect(NOACCESS -> READONLY)
-//           transitions take effect immediately; concurrent unmaps/protects
-//           are caught by SEH and invalidate the slot).
+//           readable MEM_COMMIT runs where Tier 1 returned 0, validated against
+//           xmem's lock-free mapping generation so placeholder pools never enter
+//           Tier 2 and unmaps/remaps invalidate immediately; concurrent raw
+//           VirtualProtect(NOACCESS) races are caught by SEH and invalidate the slot).
+//           Caches both single-region and contiguous multi-region readable spans
+//           (e.g. PAGE_READONLY/PAGE_READWRITE VAD runs split by write-watch RO guards).
 //   Tier 1: Lock-free O(1) xmem.dll placeholder bitmap via XMemCompatQueryUmaRange
 //           (handles both MEM_COMMIT with Pool A/B alias resolution and MEM_RESERVE
 //           with zero locks, zero syscalls, and zero SEH faults, plus a lock-free
@@ -489,6 +494,9 @@ inline UmaRangeProbeResult QueryUmaRangeStateZeroExcept(uint64_t va, size_t byte
 
     const uintptr_t begin = static_cast<uintptr_t>(va);
     const uintptr_t end = begin + static_cast<uintptr_t>(bytes);
+    const auto mappedApi = mapped_identity::Resolve();
+    const uint64_t curMapGen = mappedApi.mappingGen
+        ? static_cast<uint64_t>(mappedApi.mappingGen()) : 0ull;
 
     auto* cache = uma_upload_detail::ThreadUmaIntervalCache();
     uma_upload_detail::UmaIntervalCacheEntry* const entry =
@@ -497,17 +505,17 @@ inline UmaRangeProbeResult QueryUmaRangeStateZeroExcept(uint64_t va, size_t byte
         entry->hitsRemaining > 0u &&
         entry->readable &&
         entry->state == MEM_COMMIT &&
+        entry->mappingGen == curMapGen &&
         begin >= entry->regionBase &&
         end <= entry->regionEnd) {
         --entry->hitsRemaining;
         return UmaRangeProbeResult{MEM_COMMIT, true, va};
     }
 
-    const auto xmemApi = uma_upload_detail::ResolveXMemUmaApi();
-    if (xmemApi.queryUmaRange) {
+    if (mappedApi.queryUmaRange) {
         UINT64 resolvedCpuVa = va;
         const DWORD xmemState =
-            xmemApi.queryUmaRange(va, static_cast<SIZE_T>(bytes), &resolvedCpuVa);
+            mappedApi.queryUmaRange(va, static_cast<SIZE_T>(bytes), &resolvedCpuVa);
         if (xmemState == MEM_COMMIT) {
             return UmaRangeProbeResult{
                 MEM_COMMIT,
@@ -522,8 +530,8 @@ inline UmaRangeProbeResult QueryUmaRangeStateZeroExcept(uint64_t va, size_t byte
 
     DWORD firstState = 0u;
     bool allReadable = true;
-    uintptr_t singleRegionBase = 0u;
-    uintptr_t singleRegionEnd = 0u;
+    uintptr_t firstRegionBase = 0u;
+    uintptr_t lastRegionEnd = 0u;
     size_t regionCount = 0u;
 
     for (uintptr_t cursor = begin; cursor < end;) {
@@ -535,20 +543,25 @@ inline UmaRangeProbeResult QueryUmaRangeStateZeroExcept(uint64_t va, size_t byte
             break;
         }
         if (regionCount == 0u) {
-            singleRegionBase = region.begin;
-            singleRegionEnd = region.end;
+            firstRegionBase = region.begin;
         }
+        lastRegionEnd = region.end;
         ++regionCount;
         cursor = region.end;
     }
 
     if (allReadable) {
-        if (entry && regionCount == 1u) {
-            entry->regionBase = singleRegionBase;
-            entry->regionEnd = singleRegionEnd;
+        const uint64_t genAfter = mappedApi.mappingGen
+            ? static_cast<uint64_t>(mappedApi.mappingGen()) : 0ull;
+        if (entry && regionCount >= 1u && genAfter == curMapGen) {
+            entry->regionBase = firstRegionBase;
+            entry->regionEnd = lastRegionEnd;
+            entry->mappingGen = curMapGen;
             entry->state = MEM_COMMIT;
             entry->readable = true;
-            entry->hitsRemaining = uma_upload_detail::kUmaIntervalCacheMaxHits;
+            entry->hitsRemaining = (regionCount == 1u)
+                ? uma_upload_detail::kUmaIntervalCacheMaxHits
+                : uma_upload_detail::kUmaIntervalCacheMultiRegionMaxHits;
         }
         return UmaRangeProbeResult{MEM_COMMIT, true, va};
     }
