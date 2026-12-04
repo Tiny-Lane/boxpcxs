@@ -638,6 +638,57 @@ DXGI_FORMAT ResolveRgb9E5PsoFormat(
     return DXGI_FORMAT_R16G16B16A16_FLOAT;
 }
 
+DXGI_FORMAT TranslateScarlettPsoRtvFormat(
+    ID3D12Device* desktop,
+    DXGI_FORMAT rawFmt) noexcept
+{
+    DXGI_FORMAT fmt = TranslateScarlettFormatToDesktop(
+        rawFmt, ScarlettFormatUse::RenderTarget);
+    if (fmt == DXGI_FORMAT_R32G8X24_TYPELESS || fmt == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS ||
+        fmt == DXGI_FORMAT_R24G8_TYPELESS || fmt == DXGI_FORMAT_R24_UNORM_X8_TYPELESS) {
+        fmt = DXGI_FORMAT_R32_FLOAT;
+    } else if (pc_compat::IsStencilSrvViewFormat(fmt)) {
+        fmt = DXGI_FORMAT_R8_UINT;
+    } else if (!pc_compat::IsBlockCompressedDxgiFormat(fmt)) {
+        if (const DXGI_FORMAT typed = pc_compat::DefaultTypedFormatForTypeless(fmt);
+            typed != DXGI_FORMAT_UNKNOWN) {
+            fmt = typed;
+        }
+    }
+    if ((fmt == DXGI_FORMAT_B4G4R4A4_UNORM || fmt == DXGI_FORMAT_B5G5R5A1_UNORM) &&
+        desktop && !SupportsPsoRenderTargetFormat(desktop, fmt)) {
+        fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+    } else if (fmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) {
+        fmt = ResolveRgb9E5PsoFormat(desktop);
+    }
+    return fmt;
+}
+
+DXGI_FORMAT TranslateScarlettPsoDsvFormat(
+    DXGI_FORMAT rawFmt) noexcept
+{
+    if (rawFmt == DXGI_FORMAT_UNKNOWN) {
+        return DXGI_FORMAT_UNKNOWN;
+    }
+    if (static_cast<UINT>(rawFmt) == pc_compat::kScarlettDxgiFormatR16_UNORM_X8_TYPELESS) {
+        return DXGI_FORMAT_D24_UNORM_S8_UINT;
+    }
+    DXGI_FORMAT dsvFmt = TranslateScarlettFormatToDesktop(
+        rawFmt, ScarlettFormatUse::DepthStencil);
+    const DXGI_FORMAT familyOrSelf = pc_compat::IsDepthStencilSrvViewFormat(dsvFmt)
+        ? pc_compat::GetDxgiTypelessFamily(dsvFmt)
+        : dsvFmt;
+    if (const DXGI_FORMAT mapped = pc_compat::DefaultDsvFormatForTypeless(familyOrSelf);
+        mapped != DXGI_FORMAT_UNKNOWN) {
+        dsvFmt = mapped;
+    } else if (dsvFmt == DXGI_FORMAT_R32_FLOAT) {
+        dsvFmt = DXGI_FORMAT_D32_FLOAT;
+    } else if (dsvFmt == DXGI_FORMAT_R16_UNORM) {
+        dsvFmt = DXGI_FORMAT_D16_UNORM;
+    }
+    return dsvFmt;
+}
+
 void TranslateScarlettGraphicsPsoFormats(
     ScarlettDevice* self,
     D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept
@@ -647,50 +698,12 @@ void TranslateScarlettGraphicsPsoFormats(
     desc.NumRenderTargets = clampedRts;
     ID3D12Device* desktop = self ? self->desktop.Get() : nullptr;
     for (UINT i = 0u; i < clampedRts; ++i) {
-        DXGI_FORMAT fmt = TranslateScarlettFormatToDesktop(
-            desc.RTVFormats[i], ScarlettFormatUse::RenderTarget);
-        if (fmt == DXGI_FORMAT_R32G8X24_TYPELESS || fmt == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS ||
-            fmt == DXGI_FORMAT_R24G8_TYPELESS || fmt == DXGI_FORMAT_R24_UNORM_X8_TYPELESS) {
-            fmt = DXGI_FORMAT_R32_FLOAT;
-        } else if (pc_compat::IsStencilSrvViewFormat(fmt)) {
-            fmt = DXGI_FORMAT_R8_UINT;
-        } else if (!pc_compat::IsBlockCompressedDxgiFormat(fmt)) {
-            if (const DXGI_FORMAT typed = pc_compat::DefaultTypedFormatForTypeless(fmt);
-                typed != DXGI_FORMAT_UNKNOWN) {
-                fmt = typed;
-            }
-        }
-        if ((fmt == DXGI_FORMAT_B4G4R4A4_UNORM || fmt == DXGI_FORMAT_B5G5R5A1_UNORM) &&
-            desktop && !SupportsPsoRenderTargetFormat(desktop, fmt)) {
-            fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
-        } else if (fmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) {
-            fmt = ResolveRgb9E5PsoFormat(desktop);
-        }
-        desc.RTVFormats[i] = fmt;
+        desc.RTVFormats[i] = TranslateScarlettPsoRtvFormat(desktop, desc.RTVFormats[i]);
     }
     for (UINT i = clampedRts; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
         desc.RTVFormats[i] = DXGI_FORMAT_UNKNOWN;
     }
-    if (desc.DSVFormat != DXGI_FORMAT_UNKNOWN) {
-        if (static_cast<UINT>(desc.DSVFormat) == pc_compat::kScarlettDxgiFormatR16_UNORM_X8_TYPELESS) {
-            desc.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
-        } else {
-            DXGI_FORMAT dsvFmt = TranslateScarlettFormatToDesktop(
-                desc.DSVFormat, ScarlettFormatUse::DepthStencil);
-            const DXGI_FORMAT familyOrSelf = pc_compat::IsDepthStencilSrvViewFormat(dsvFmt)
-                ? pc_compat::GetDxgiTypelessFamily(dsvFmt)
-                : dsvFmt;
-            if (const DXGI_FORMAT mapped = pc_compat::DefaultDsvFormatForTypeless(familyOrSelf);
-                mapped != DXGI_FORMAT_UNKNOWN) {
-                dsvFmt = mapped;
-            } else if (dsvFmt == DXGI_FORMAT_R32_FLOAT) {
-                dsvFmt = DXGI_FORMAT_D32_FLOAT;
-            } else if (dsvFmt == DXGI_FORMAT_R16_UNORM) {
-                dsvFmt = DXGI_FORMAT_D16_UNORM;
-            }
-            desc.DSVFormat = dsvFmt;
-        }
-    }
+    desc.DSVFormat = TranslateScarlettPsoDsvFormat(desc.DSVFormat);
 }
 
 void ClampScarlettGraphicsPsoSampleDesc(
@@ -1527,18 +1540,18 @@ bool TranslateScarlettPipelineStateStream(
                 if (rts.NumRenderTargets > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) return false;
                 out.graphicsDesc.NumRenderTargets = rts.NumRenderTargets;
                 for (UINT i = 0u; i < rts.NumRenderTargets; ++i) {
-                    rts.RTFormats[i] = pc_compat::TranslateScarlettFormatToDesktop(
-                        rts.RTFormats[i], pc_compat::ScarlettFormatUse::RenderTarget);
-                    if (rts.RTFormats[i] == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) {
-                        rts.RTFormats[i] = ResolveRgb9E5PsoFormat(self->desktop.Get());
-                    }
+                    rts.RTFormats[i] = TranslateScarlettPsoRtvFormat(self->desktop.Get(), rts.RTFormats[i]);
                     out.graphicsDesc.RTVFormats[i] = rts.RTFormats[i];
+                }
+                for (UINT i = rts.NumRenderTargets; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+                    rts.RTFormats[i] = DXGI_FORMAT_UNKNOWN;
+                    out.graphicsDesc.RTVFormats[i] = DXGI_FORMAT_UNKNOWN;
                 }
                 if (!appendDesktop(desktopTag, &rts, sizeof(rts), payloadAlign)) return false;
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT) {
                 DXGI_FORMAT dsv = DXGI_FORMAT_UNKNOWN;
                 std::memcpy(&dsv, payloadPtr, sizeof(dsv));
-                dsv = pc_compat::TranslateScarlettFormatToDesktop(dsv, pc_compat::ScarlettFormatUse::DepthStencil);
+                dsv = TranslateScarlettPsoDsvFormat(dsv);
                 out.graphicsDesc.DSVFormat = dsv;
                 if (!appendDesktop(desktopTag, &dsv, sizeof(dsv), payloadAlign)) return false;
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS) {
@@ -2119,11 +2132,19 @@ HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineStateWithOomRecovery(
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC* effectiveDesc = pDesc;
     if (pDesc) {
         const D3D12_PIPELINE_STATE_FLAGS desktopFlags = TranslateScarlettPipelineStateFlags(pDesc->Flags);
-        if (desktopFlags != pDesc->Flags ||
-            pc_compat::translated_shader_cache::detail::NeedsIntegerRtBlendSanitize(*pDesc)) {
-            sanitizedDesc = *pDesc;
-            sanitizedDesc.Flags = desktopFlags;
-            pc_compat::translated_shader_cache::detail::SanitizeIntegerRtBlend(sanitizedDesc);
+        sanitizedDesc = *pDesc;
+        sanitizedDesc.Flags = desktopFlags;
+        TranslateScarlettGraphicsPsoFormats(self, sanitizedDesc);
+        const bool formatsChanged =
+            sanitizedDesc.NumRenderTargets != pDesc->NumRenderTargets ||
+            sanitizedDesc.DSVFormat != pDesc->DSVFormat ||
+            std::memcmp(sanitizedDesc.RTVFormats, pDesc->RTVFormats, sizeof(pDesc->RTVFormats)) != 0;
+        const bool blendChanged =
+            pc_compat::translated_shader_cache::detail::NeedsIntegerRtBlendSanitize(sanitizedDesc);
+        if (desktopFlags != pDesc->Flags || formatsChanged || blendChanged) {
+            if (blendChanged) {
+                pc_compat::translated_shader_cache::detail::SanitizeIntegerRtBlend(sanitizedDesc);
+            }
             effectiveDesc = &sanitizedDesc;
         }
     }

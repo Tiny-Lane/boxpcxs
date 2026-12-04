@@ -293,6 +293,49 @@ UINT ScarlettDescriptorBridge::SyncDirectMirroredSamplerRange(Heap& heap, UINT s
     const UINT sigCount = sigs ? heap.lastSyncedTokenSigCount_ : 0u;
     const uint8_t* const basePtr = reinterpret_cast<const uint8_t*>(static_cast<SIZE_T>(baseAddr));
     const bool validated = heap.mirrorRangeValidated_;
+    const bool fullValidatedScan = validated && startSlot == 0u && endSlot == directSlots;
+    uint64_t scanH0 = 0ull;
+    uint64_t scanH1 = 0ull;
+    if (fullValidatedScan) {
+        const SIZE_T totalBytes = SIZE_T{directSlots} * SIZE_T{slotStride};
+        const SIZE_T fullWords = totalBytes / sizeof(uint64_t);
+        uint64_t a0 = 0x243F6A8885A308D3ull ^ uint64_t{directSlots};
+        uint64_t a1 = 0x13198A2E03707344ull ^ uint64_t{slotStride};
+        uint64_t a2 = 0xA4093822299F31D0ull;
+        uint64_t a3 = 0x082EFA98EC4E6C89ull;
+        SIZE_T w = 0u;
+        for (; w + 4u <= fullWords; w += 4u) {
+            uint64_t w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
+            std::memcpy(&w0, basePtr + (w + 0u) * 8u, 8u);
+            std::memcpy(&w1, basePtr + (w + 1u) * 8u, 8u);
+            std::memcpy(&w2, basePtr + (w + 2u) * 8u, 8u);
+            std::memcpy(&w3, basePtr + (w + 3u) * 8u, 8u);
+            a0 = std::rotl(a0 ^ w0, 17) * 0x9E3779B185EBCA87ull;
+            a1 = std::rotl(a1 + w1, 23) * 0xC2B2AE3D27D4EB4Full;
+            a2 = std::rotl(a2 ^ w2, 31) * 0x165667B19E3779F9ull;
+            a3 = std::rotl(a3 + w3, 25) * 0x85EBCA77C2B2AE63ull;
+        }
+        for (; w < fullWords; ++w) {
+            uint64_t v = 0ull;
+            std::memcpy(&v, basePtr + w * 8u, 8u);
+            a0 = std::rotl(a0 ^ v, 19) * 0x9E3779B185EBCA87ull;
+        }
+        const SIZE_T remBytes = totalBytes - fullWords * sizeof(uint64_t);
+        if (remBytes != 0u) {
+            uint64_t tail = 0ull;
+            std::memcpy(&tail, basePtr + fullWords * sizeof(uint64_t), remBytes);
+            a1 = std::rotl(a1 ^ tail, 29) * 0xC2B2AE3D27D4EB4Full;
+        }
+        scanH0 = SplitMix64(a0 ^ a2);
+        scanH1 = SplitMix64(a1 ^ a3);
+        if (scanH0 == 0ull) scanH0 = 1ull;
+        if (scanH1 == 0ull) scanH1 = 1ull;
+        if (heap.samplerMirrorHash0_.load(std::memory_order_acquire) == scanH0 &&
+            heap.samplerMirrorHash1_.load(std::memory_order_acquire) == scanH1 &&
+            heap.samplerMirrorHashSlots_.load(std::memory_order_acquire) == directSlots) {
+            return 0u;
+        }
+    }
     const auto writeSlot = [&](UINT slot, const D3D12_SAMPLER_DESC& desc, uint8_t initState, uint64_t sig) noexcept {
         const D3D12_CPU_DESCRIPTOR_HANDLE dstStaging = heap.CpuAt(slot);
         const D3D12_CPU_DESCRIPTOR_HANDLE dstVis{static_cast<SIZE_T>(heap.cpuRanges_[2].At(slot))};
@@ -302,10 +345,14 @@ UINT ScarlettDescriptorBridge::SyncDirectMirroredSamplerRange(Heap& heap, UINT s
         heap.StoreLastSyncedTokenSig(slot, sig);
     };
     UINT synced = 0u;
+    bool allClean = true;
     for (UINT slot = startSlot; slot < endSlot; ++slot) {
         SamplerMirrorToken tok{};
         const uint8_t* const srcPtr = basePtr + SIZE_T{slot} * slotStride;
-        if (!ReadMirroredSamplerToken(srcPtr, validated, tok)) break;
+        if (!ReadMirroredSamplerToken(srcPtr, validated, tok)) {
+            allClean = false;
+            break;
+        }
         const uint64_t prevSig = (sigs && slot < sigCount) ? sigs[slot].load(std::memory_order_acquire) : 0ull;
         if (tok.magic != kSamplerMirrorTokenMagic) {
             if (prevSig != 0ull) {
@@ -315,6 +362,7 @@ UINT ScarlettDescriptorBridge::SyncDirectMirroredSamplerRange(Heap& heap, UINT s
                     SamplerMirrorToken curTok{};
                     if (ReadMirroredSamplerToken(srcPtr, validated, curTok) &&
                         curTok.magic == kSamplerMirrorTokenMagic) {
+                        allClean = false;
                         continue;
                     }
                     writeSlot(slot, DefaultSampler(), Heap::kSlotStateUninitialized, 0ull);
@@ -326,17 +374,31 @@ UINT ScarlettDescriptorBridge::SyncDirectMirroredSamplerRange(Heap& heap, UINT s
         const uint64_t sig = ComputeSamplerMirrorTokenSig(tok);
         if (sig == prevSig) continue;
         D3D12_SAMPLER_DESC samplerDesc{};
-        if (!samplerMirrorStore_.Lookup(tok, samplerDesc)) continue;
+        if (!samplerMirrorStore_.Lookup(tok, samplerDesc)) {
+            allClean = false;
+            continue;
+        }
         std::lock_guard<std::mutex> syncLock(samplerSyncMutex_);
         if (sigs && slot < sigCount && sigs[slot].load(std::memory_order_acquire) == sig) continue;
         // Re-verify alias under samplerSyncMutex_ so ClearInitialized cannot be resurrected.
         SamplerMirrorToken curTok{};
         if (!ReadMirroredSamplerToken(srcPtr, validated, curTok) ||
             curTok.magic != kSamplerMirrorTokenMagic || ComputeSamplerMirrorTokenSig(curTok) != sig) {
+            allClean = false;
             continue;
         }
         writeSlot(slot, samplerDesc, Heap::kSlotStateNative, sig);
         ++synced;
+    }
+    if (fullValidatedScan) {
+        if (synced == 0u && allClean) {
+            std::lock_guard<std::mutex> syncLock(samplerSyncMutex_);
+            heap.samplerMirrorHash1_.store(scanH1, std::memory_order_release);
+            heap.samplerMirrorHashSlots_.store(directSlots, std::memory_order_release);
+            heap.samplerMirrorHash0_.store(scanH0, std::memory_order_release);
+        } else if (synced > 0u) {
+            heap.samplerMirrorHash0_.store(0ull, std::memory_order_release);
+        }
     }
     return synced;
 }
@@ -382,19 +444,238 @@ uint64_t ScarlettDescriptorBridge::ComputeCbvStateSig(const CpuMirrorToken& tok,
     return stateSig;
 }
 
+void ScarlettDescriptorBridge::CpuMirrorRecordStore::SmallSlotSet::RehashLarge(size_t newCap)
+{
+    std::vector<uint32_t> next(newCap, kEmptySlot);
+    const size_t mask = newCap - 1u;
+    uint32_t live = 0u;
+    for (const uint32_t v : largeTable) {
+        if (v == kEmptySlot || v == kTombstoneSlot) continue;
+        size_t idx = static_cast<size_t>(HashSlot(v)) & mask;
+        while (next[idx] != kEmptySlot) {
+            idx = (idx + 1u) & mask;
+        }
+        next[idx] = v;
+        ++live;
+    }
+    largeTable.swap(next);
+    largeLive = live;
+    largeTombstones = 0u;
+    scanHint = 0u;
+}
+
 void ScarlettDescriptorBridge::CpuMirrorRecordStore::SmallSlotSet::Insert(uint32_t slot)
 {
-    (void)SmallSetInsert(*this, slot);
+    if (slot >= kTombstoneSlot) return;
+    if (largeTable.empty()) {
+        for (uint32_t i = 0u; i < smallCount; ++i) {
+            if (inlineItems[i] == slot) return;
+        }
+        if (smallCount < kSmallCap) {
+            inlineItems[smallCount++] = slot;
+            return;
+        }
+        constexpr size_t kInitCap = 32u;
+        std::vector<uint32_t> tbl(kInitCap, kEmptySlot);
+        const size_t mask = kInitCap - 1u;
+        auto putFresh = [&](uint32_t v) noexcept {
+            size_t idx = static_cast<size_t>(HashSlot(v)) & mask;
+            while (tbl[idx] != kEmptySlot) {
+                idx = (idx + 1u) & mask;
+            }
+            tbl[idx] = v;
+        };
+        for (uint32_t i = 0u; i < smallCount; ++i) putFresh(inlineItems[i]);
+        putFresh(slot);
+        largeTable.swap(tbl);
+        largeLive = smallCount + 1u;
+        largeTombstones = 0u;
+        smallCount = 0u;
+        scanHint = 0u;
+        return;
+    }
+    if ((static_cast<size_t>(largeLive) + static_cast<size_t>(largeTombstones) + 1u) * 10u >=
+        largeTable.size() * 7u) {
+        const size_t nextCap = (static_cast<size_t>(largeLive) * 2u >= largeTable.size())
+            ? (largeTable.size() * 2u)
+            : largeTable.size();
+        RehashLarge(nextCap);
+    }
+    const size_t cap = largeTable.size();
+    const size_t mask = cap - 1u;
+    size_t idx = static_cast<size_t>(HashSlot(slot)) & mask;
+    size_t firstTomb = cap;
+    for (size_t step = 0u; step < cap; ++step) {
+        const uint32_t cur = largeTable[idx];
+        if (cur == slot) return;
+        if (cur == kEmptySlot) {
+            const size_t target = (firstTomb < cap) ? firstTomb : idx;
+            if (firstTomb < cap) --largeTombstones;
+            largeTable[target] = slot;
+            ++largeLive;
+            if (target < scanHint) scanHint = static_cast<uint32_t>(target);
+            return;
+        }
+        if (cur == kTombstoneSlot && firstTomb == cap) {
+            firstTomb = idx;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    if (firstTomb < cap) {
+        --largeTombstones;
+        largeTable[firstTomb] = slot;
+        ++largeLive;
+        if (firstTomb < scanHint) scanHint = static_cast<uint32_t>(firstTomb);
+    }
 }
 
 void ScarlettDescriptorBridge::CpuMirrorRecordStore::SmallSlotSet::Erase(uint32_t slot) noexcept
 {
-    (void)SmallSetErase(*this, slot);
+    if (slot >= kTombstoneSlot) return;
+    if (largeTable.empty()) {
+        for (uint32_t i = 0u; i < smallCount; ++i) {
+            if (inlineItems[i] == slot) {
+                inlineItems[i] = inlineItems[--smallCount];
+                return;
+            }
+        }
+        return;
+    }
+    const size_t cap = largeTable.size();
+    const size_t mask = cap - 1u;
+    size_t idx = static_cast<size_t>(HashSlot(slot)) & mask;
+    for (size_t step = 0u; step < cap; ++step) {
+        const uint32_t cur = largeTable[idx];
+        if (cur == kEmptySlot) return;
+        if (cur == slot) {
+            largeTable[idx] = kTombstoneSlot;
+            --largeLive;
+            ++largeTombstones;
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
 }
 
 size_t ScarlettDescriptorBridge::CpuMirrorRecordStore::SmallSlotSet::CopyBatch(uint32_t* out, size_t maxOut, bool& outMore) const noexcept
 {
-    return SmallSetCopyBatch(*this, out, maxOut, outMore);
+    if (maxOut == 0u) {
+        if (!Empty()) outMore = true;
+        return 0u;
+    }
+    if (largeTable.empty()) {
+        const size_t count = (std::min)(static_cast<size_t>(smallCount), maxOut);
+        for (size_t i = 0u; i < count; ++i) out[i] = inlineItems[i];
+        if (smallCount > count) outMore = true;
+        return count;
+    }
+    const size_t cap = largeTable.size();
+    size_t i = scanHint;
+    while (i < cap && (largeTable[i] == kEmptySlot || largeTable[i] == kTombstoneSlot)) {
+        ++i;
+    }
+    scanHint = static_cast<uint32_t>(i);
+    size_t count = 0u;
+    for (; i < cap; ++i) {
+        const uint32_t v = largeTable[i];
+        if (v == kEmptySlot || v == kTombstoneSlot) continue;
+        if (count < maxOut) {
+            out[count++] = v;
+        } else {
+            outMore = true;
+            break;
+        }
+    }
+    return count;
+}
+
+uint32_t ScarlettDescriptorBridge::CpuMirrorRecordStore::FindDedupLocked(
+    const Shard& shard, const MirrorViewKey& key, uint64_t hash) noexcept
+{
+    const size_t cap = shard.dedupTable.size();
+    if (cap == 0u) return kNoFreeSlot;
+    const size_t mask = cap - 1u;
+    size_t idx = static_cast<size_t>(hash >> 6u) & mask;
+    for (size_t step = 0u; step < cap; ++step) {
+        const DedupBucket& b = shard.dedupTable[idx];
+        if (b.localSlot == kNoFreeSlot) return kNoFreeSlot;
+        if (b.localSlot != kDedupTombstone && b.hash == hash &&
+            b.localSlot < shard.slots.size() &&
+            shard.slots[b.localSlot].record &&
+            shard.slots[b.localSlot].key == key) {
+            return b.localSlot;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    return kNoFreeSlot;
+}
+
+void ScarlettDescriptorBridge::CpuMirrorRecordStore::RehashDedupLocked(Shard& shard, size_t newCap)
+{
+    std::vector<DedupBucket> next(newCap);
+    const size_t mask = newCap - 1u;
+    uint32_t live = 0u;
+    for (const DedupBucket& b : shard.dedupTable) {
+        if (b.localSlot == kNoFreeSlot || b.localSlot == kDedupTombstone) continue;
+        size_t idx = static_cast<size_t>(b.hash >> 6u) & mask;
+        while (next[idx].localSlot != kNoFreeSlot) {
+            idx = (idx + 1u) & mask;
+        }
+        next[idx] = b;
+        ++live;
+    }
+    shard.dedupTable.swap(next);
+    shard.dedupLive = live;
+    shard.dedupTombstones = 0u;
+}
+
+void ScarlettDescriptorBridge::CpuMirrorRecordStore::InsertDedupLocked(
+    Shard& shard, uint64_t hash, uint32_t localSlot)
+{
+    if (shard.dedupTable.empty()) {
+        RehashDedupLocked(shard, 64u);
+    } else if ((static_cast<size_t>(shard.dedupLive) + static_cast<size_t>(shard.dedupTombstones) + 1u) * 4u >=
+               shard.dedupTable.size() * 3u) {
+        const size_t nextCap = (static_cast<size_t>(shard.dedupLive) * 2u >= shard.dedupTable.size())
+            ? (shard.dedupTable.size() * 2u)
+            : shard.dedupTable.size();
+        RehashDedupLocked(shard, nextCap);
+    }
+    const size_t cap = shard.dedupTable.size();
+    const size_t mask = cap - 1u;
+    size_t idx = static_cast<size_t>(hash >> 6u) & mask;
+    for (size_t step = 0u; step < cap; ++step) {
+        DedupBucket& b = shard.dedupTable[idx];
+        if (b.localSlot == kNoFreeSlot || b.localSlot == kDedupTombstone) {
+            if (b.localSlot == kDedupTombstone) --shard.dedupTombstones;
+            b.hash = hash;
+            b.localSlot = localSlot;
+            ++shard.dedupLive;
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+void ScarlettDescriptorBridge::CpuMirrorRecordStore::EraseDedupLocked(
+    Shard& shard, uint32_t targetSlot, uint64_t hash) noexcept
+{
+    const size_t cap = shard.dedupTable.size();
+    if (cap == 0u) return;
+    const size_t mask = cap - 1u;
+    size_t idx = static_cast<size_t>(hash >> 6u) & mask;
+    for (size_t step = 0u; step < cap; ++step) {
+        DedupBucket& b = shard.dedupTable[idx];
+        if (b.localSlot == kNoFreeSlot) return;
+        if (b.localSlot == targetSlot) {
+            b.localSlot = kDedupTombstone;
+            b.hash = 0ull;
+            --shard.dedupLive;
+            ++shard.dedupTombstones;
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
 }
 
 void ScarlettDescriptorBridge::CpuMirrorRecordStore::AddRecordToIndicesLocked(Shard& shard, const MirrorViewRecord& rec, uint32_t localSlot)
@@ -461,10 +742,10 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
         }
     };
     const auto findLive = [&]() noexcept {
-        const auto it = shard.dedupMap.find(key);
-        if (it == shard.dedupMap.end()) return false;
-        const uint32_t localSlot = it->second;
-        if (localSlot >= shard.slots.size() || !shard.slots[localSlot].record) return false;
+        const uint32_t localSlot = FindDedupLocked(shard, key, hash);
+        if (localSlot == kNoFreeSlot || localSlot >= shard.slots.size() || !shard.slots[localSlot].record) {
+            return false;
+        }
         const auto& existing = shard.slots[localSlot].record;
         applyPendingMeta(*existing);
         out.recordId = EncodeRecordId(shardIdx, localSlot);
@@ -477,12 +758,35 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
         std::shared_lock lock(shard.lock);
         if (findLive()) return out;
     }
-    std::shared_ptr<const MirrorViewRecord> evicted;
+    // Allocate and populate the new record outside shard.lock to eliminate heap
+    // allocation contention inside the per-shard unique critical section.
     std::shared_ptr<MirrorViewRecord> rec;
+    try {
+        rec = std::make_shared<MirrorViewRecord>();
+        rec->resource = resource;
+        rec->counter = counter;
+        rec->lazyHandle = lazyHandle;
+        rec->counterLazyHandle = counterLazyHandle;
+        if (srvDesc) rec->srv = *srvDesc;
+        if (uavDesc) rec->uav = *uavDesc;
+        if (uavShadow && uavShadow->shadowResource) rec->uavShadow = *uavShadow;
+        if (deferredUmaTex) rec->deferredUmaTex = std::make_shared<DeferredUmaTexMirrorDesc>(*deferredUmaTex);
+        rec->contentHash = hash;
+        rec->encodedStride = encodedStride;
+        rec->kind = key.kind;
+        rec->useDefaultDesc = key.useDefaultDesc;
+        applyPendingMeta(*rec);
+    } catch (const std::bad_alloc&) {
+        return {};
+    }
+    std::shared_ptr<const MirrorViewRecord> evicted;
     {
         std::unique_lock lock(shard.lock);
-        if (findLive()) return out;
-        shard.dedupMap.erase(key);
+        if (findLive()) {
+            lock.unlock();
+            rec.reset();
+            return out;
+        }
         uint32_t localSlot = kNoFreeSlot;
         try {
             if (shard.freeHead != kNoFreeSlot) {
@@ -492,7 +796,7 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
             } else if (shard.slots.size() < kShardCapacity) {
                 if (shard.slots.size() == shard.slots.capacity()) {
                     shard.slots.reserve((std::min)(size_t{kShardCapacity},
-                        (std::max)(size_t{16u}, shard.slots.size() * 2u)));
+                        (std::max)(size_t{64u}, shard.slots.size() * 2u)));
                 }
                 shard.slots.emplace_back();
                 localSlot = static_cast<uint32_t>(shard.slots.size() - 1u);
@@ -501,8 +805,9 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
                 shard.evictCursor = (shard.evictCursor + 1u) % kShardCapacity;
                 auto& victim = shard.slots[localSlot];
                 if (victim.record) {
+                    const uint64_t victimHash = victim.record->contentHash;
                     RemoveRecordFromIndicesLocked(shard, *victim.record, localSlot);
-                    shard.dedupMap.erase(victim.key);
+                    EraseDedupLocked(shard, localSlot, victimHash);
                     evicted = std::move(victim.record);
                     evictionEpoch.fetch_add(1ull, std::memory_order_release);
                     victim.key = {};
@@ -512,27 +817,13 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
             auto& slot = shard.slots[localSlot];
             uint32_t gen = (slot.generation + 1u) & 0x0FFFFFFFu;
             if (gen == 0u) gen = 1u;
-            rec = std::make_shared<MirrorViewRecord>();
-            rec->resource = resource;
-            rec->counter = counter;
-            rec->lazyHandle = lazyHandle;
-            rec->counterLazyHandle = counterLazyHandle;
-            if (srvDesc) rec->srv = *srvDesc;
-            if (uavDesc) rec->uav = *uavDesc;
-            if (uavShadow && uavShadow->shadowResource) rec->uavShadow = *uavShadow;
-            if (deferredUmaTex) rec->deferredUmaTex = std::make_shared<DeferredUmaTexMirrorDesc>(*deferredUmaTex);
-            rec->contentHash = hash;
             rec->generation = gen;
-            rec->encodedStride = encodedStride;
-            rec->kind = key.kind;
-            rec->useDefaultDesc = key.useDefaultDesc;
-            applyPendingMeta(*rec);
             try {
                 AddRecordToIndicesLocked(shard, *rec, localSlot);
-                shard.dedupMap.emplace(key, localSlot);
+                InsertDedupLocked(shard, hash, localSlot);
             } catch (const std::bad_alloc&) {
                 RemoveRecordFromIndicesLocked(shard, *rec, localSlot);
-                shard.dedupMap.erase(key);
+                EraseDedupLocked(shard, localSlot, hash);
                 throw;
             }
             slot.generation = gen;
@@ -655,8 +946,9 @@ bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ForgetResource(
                     auto& entry = shard.slots[slot];
                     const auto& rec = entry.record;
                     if (rec->referencedByPendingRaw.load(std::memory_order_acquire)) removedPendingRaw = true;
+                    const uint64_t recHash = rec->contentHash;
                     RemoveRecordFromIndicesLocked(shard, *rec, slot);
-                    shard.dedupMap.erase(entry.key);
+                    EraseDedupLocked(shard, slot, recHash);
                     dropped[droppedCount++] = std::move(entry.record);
                     entry.key = {};
                     uint32_t gen = (entry.generation + 1u) & 0x0FFFFFFFu;
@@ -898,11 +1190,13 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::Lookup(uint64_t seq, Heap
     return true;
 }
 
-bool ScarlettDescriptorBridge::PendingRawHistoryStore::TryLookupMaterializedState(uint64_t seq, uint64_t topologyEpoch,
-                        uint64_t invalidationEpoch, uint8_t& outState, CpuMirrorToken& outToken) const noexcept
+bool ScarlettDescriptorBridge::PendingRawHistoryStore::TryLookupMaterializedState(
+    uint64_t seq, const ScarlettDescriptorBridge& bridge,
+    uint8_t& outState, CpuMirrorToken& outToken, PendingRawEpochStamp* outStamp) const noexcept
 {
     outState = Heap::kPendingStatePending;
     outToken = {};
+    if (outStamp) *outStamp = {};
     const uint32_t contentId = static_cast<uint32_t>(seq >> 32u);
     const size_t idx = DecodeSlotIdx(contentId);
     const auto* chunk = ResolvePendingChunk(chunks_, contentId, DecodeGen(contentId), idx, kChunkShift);
@@ -910,44 +1204,54 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::TryLookupMaterializedStat
     std::shared_lock elock(entryStripes_[idx & (kEntryStripes - 1u)].lock);
     const Heap::PendingRawSlot& src = chunk[idx & kChunkMask];
     if (static_cast<uint32_t>(src.seq >> 32u) != contentId ||
-        !src.HasCurrentMaterializedState(topologyEpoch, invalidationEpoch)) {
+        !bridge.IsPendingRawSlotEpochCurrent(src)) {
         return false;
     }
     if (src.state == Heap::kPendingStateMaterializedOk && src.cachedMirrorToken.magic == kCpuMirrorTokenMagic) {
         outState = Heap::kPendingStateMaterializedOk;
         outToken = src.cachedMirrorToken;
+        if (outStamp) *outStamp = src.MakeEpochStamp();
         TouchClockBit(idx);
         return true;
     }
     if (src.state == Heap::kPendingStateMaterializedNull) {
         outState = Heap::kPendingStateMaterializedNull;
+        if (outStamp) *outStamp = src.MakeEpochStamp();
         TouchClockBit(idx);
         return true;
     }
     return false;
 }
 
-bool ScarlettDescriptorBridge::PendingRawHistoryStore::UpdateMaterialized(uint64_t seq, bool ok, const CpuMirrorToken& realToken,
-                        const std::atomic<uint64_t>& topologyEpoch,
-                        uint64_t expectedTopology, uint64_t materializedEpoch) noexcept
+bool ScarlettDescriptorBridge::PendingRawHistoryStore::UpdateMaterialized(
+    uint64_t seq, bool ok, const CpuMirrorToken& realToken,
+    const ScarlettDescriptorBridge& bridge, const PendingRawEpochStamp& stamp) noexcept
 {
     const uint32_t contentId = static_cast<uint32_t>(seq >> 32u);
     if (contentId == 0u || DecodeGen(contentId) == 0u) {
-        return topologyEpoch.load(std::memory_order_acquire) == expectedTopology;
+        return bridge.IsPendingRawGuardCurrent(stamp.guardShard, stamp.epoch);
     }
     const size_t idx = DecodeSlotIdx(contentId);
     auto* chunk = ResolvePendingChunk(chunks_, contentId, DecodeGen(contentId), idx, kChunkShift);
     if (!chunk) return false;
     std::unique_lock elock(entryStripes_[idx & (kEntryStripes - 1u)].lock);
     // ResetToPending uses this same stripe; a stale decode must not resurrect an invalidated entry.
-    if (topologyEpoch.load(std::memory_order_acquire) != expectedTopology) return false;
+    if (!bridge.IsPendingRawGuardCurrent(stamp.guardShard, stamp.epoch)) return false;
     Heap::PendingRawSlot& dst = chunk[idx & kChunkMask];
     if (static_cast<uint32_t>(dst.seq >> 32u) != contentId) return true;
     dst.cachedMirrorToken = realToken;
-    dst.SetMaterializedEpoch(materializedEpoch);
+    dst.SetMaterializedEpoch(stamp.epoch, stamp.epochMode, stamp.vaShard, stamp.nullRetryBucket);
     dst.state = ok ? Heap::kPendingStateMaterializedOk : Heap::kPendingStateMaterializedNull;
     TouchClockBit(idx);
     return true;
+}
+
+uint8_t* ScarlettDescriptorBridge::PendingRawHistoryStore::AcquireDecodeClaimPtr(uint64_t seq) noexcept
+{
+    const uint32_t contentId = static_cast<uint32_t>(seq >> 32u);
+    const size_t idx = DecodeSlotIdx(contentId);
+    auto* chunk = ResolvePendingChunk(chunks_, contentId, DecodeGen(contentId), idx, kChunkShift);
+    return chunk ? &chunk[idx & kChunkMask].nativeCommitClaim : nullptr;
 }
 
 bool ScarlettDescriptorBridge::PendingRawHistoryStore::ResetToPending(uint64_t seq) noexcept
@@ -1078,6 +1382,8 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
     const bool isDirectSlot = (index < heap.DirectVisibleCount());
     const bool oldIsDirectCbv = isDirectSlot && oldView && oldView->cbvSnapshot;
     const bool newIsDirectCbv = isDirectSlot && newView && newView->cbvSnapshot;
+    const bool oldIsDirectTitleCbv = oldIsDirectCbv && oldView->cbvTitleAddr != 0ull && oldView->cbvTitleSize != 0u;
+    const bool newIsDirectTitleCbv = newIsDirectCbv && newView->cbvTitleAddr != 0ull && newView->cbvTitleSize != 0u;
     const bool oldIsDirectBufSrv = isDirectSlot && oldView && oldView->isBindlessUmaCandidate;
     const bool newIsDirectBufSrv = isDirectSlot && newView && newView->isBindlessUmaCandidate;
     const ID3D12Resource* const oldRes = oldView ? oldView->resource.Get() : nullptr;
@@ -1099,6 +1405,10 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
                 UnindexNativeViewLocked(&heap, index, *newView);
                 stripe.views.erase(entry);
                 if (oldIsDirectCbv) stripe.cbvSnapshotCount.fetch_sub(1u, std::memory_order_release);
+                if (oldIsDirectTitleCbv) {
+                    stripe.titleCbvCount.fetch_sub(1u, std::memory_order_release);
+                    heap.directTitleCbvCount_.fetch_sub(1u, std::memory_order_release);
+                }
                 if (oldIsDirectBufSrv) stripe.bufferSrvCount.fetch_sub(1u, std::memory_order_release);
                 heap.slotQuickKeys_[index].store(0u, std::memory_order_release);
                 heap.SetDirty(index, false);
@@ -1120,6 +1430,15 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
     if (oldIsDirectCbv != newIsDirectCbv) {
         if (newIsDirectCbv) stripe.cbvSnapshotCount.fetch_add(1u, std::memory_order_release);
         else stripe.cbvSnapshotCount.fetch_sub(1u, std::memory_order_release);
+    }
+    if (oldIsDirectTitleCbv != newIsDirectTitleCbv) {
+        if (newIsDirectTitleCbv) {
+            stripe.titleCbvCount.fetch_add(1u, std::memory_order_release);
+            heap.directTitleCbvCount_.fetch_add(1u, std::memory_order_release);
+        } else {
+            stripe.titleCbvCount.fetch_sub(1u, std::memory_order_release);
+            heap.directTitleCbvCount_.fetch_sub(1u, std::memory_order_release);
+        }
     }
     if (oldIsDirectBufSrv != newIsDirectBufSrv) {
         if (newIsDirectBufSrv) stripe.bufferSrvCount.fetch_add(1u, std::memory_order_release);
@@ -1184,7 +1503,13 @@ auto ScarlettDescriptorBridge::ResetNativeViewLocked(Heap& heap, UINT index) con
         removed = std::move(viewIt->second);
         stripe.views.erase(viewIt);
         if (removed) {
-            if (isDirect && removed->cbvSnapshot) stripe.cbvSnapshotCount.fetch_sub(1u, std::memory_order_release);
+            if (isDirect && removed->cbvSnapshot) {
+                stripe.cbvSnapshotCount.fetch_sub(1u, std::memory_order_release);
+                if (removed->cbvTitleAddr != 0ull && removed->cbvTitleSize != 0u) {
+                    stripe.titleCbvCount.fetch_sub(1u, std::memory_order_release);
+                    heap.directTitleCbvCount_.fetch_sub(1u, std::memory_order_release);
+                }
+            }
             if (isDirect && removed->isBindlessUmaCandidate) stripe.bufferSrvCount.fetch_sub(1u, std::memory_order_release);
             UnindexNativeViewLocked(&heap, index, *removed);
         }
@@ -1633,22 +1958,36 @@ bool ScarlettDescriptorBridge::InternTokenFromPendingResult(const PendingRawMate
 }
 
 void ScarlettDescriptorBridge::FinishPendingRawNativeSlotLocked(Heap& heap, UINT slot, uint64_t expectedSeq,
-                                      uint64_t expectedGuardEpoch, bool usesInvalidation,
-                                      const CpuMirrorToken* materializedToken) const noexcept
+                                      uint64_t expectedGuardEpoch, uint16_t guardVaShard,
+                                      const CpuMirrorToken* materializedToken,
+                                      const PendingRawEpochStamp* stamp) const noexcept
 {
-    const auto& guardEpoch = usesInvalidation ? vaInvalidationEpoch_ : vaTopologyEpoch_;
     std::unique_lock pendingLock(heap.PendingRawStripe(slot).lock);
     auto* entry = heap.GetPendingRawSlot(slot);
     if (entry && entry->seq == expectedSeq &&
-        guardEpoch.load(std::memory_order_acquire) == expectedGuardEpoch) {
+        IsPendingRawGuardCurrent(guardVaShard, expectedGuardEpoch)) {
         if (materializedToken && materializedToken->magic == kCpuMirrorTokenMagic) {
             entry->cachedMirrorToken = *materializedToken;
-            entry->SetMaterializedEpoch(expectedGuardEpoch);
+            if (stamp && stamp->epoch != 0ull) {
+                entry->SetMaterializedEpoch(
+                    stamp->epoch, stamp->epochMode, stamp->vaShard, stamp->nullRetryBucket);
+            } else {
+                const uint8_t mode = (guardVaShard < kPendingRawVaShardCount)
+                    ? kPendingRawEpochModeShardOk
+                    : (guardVaShard == kPendingRawVaShardZeroVa
+                           ? kPendingRawEpochModeZeroVa
+                           : (guardVaShard == kPendingRawVaShardGlobal
+                                  ? kPendingRawEpochModeGlobalInv
+                                  : kPendingRawEpochModeTopology));
+                const uint8_t sh = (guardVaShard < kPendingRawVaShardCount)
+                    ? static_cast<uint8_t>(guardVaShard) : 0u;
+                entry->SetMaterializedEpoch(expectedGuardEpoch, mode, sh, 0u);
+            }
             entry->state = Heap::kPendingStateMaterializedOk;
         }
         heap.ClearPendingRawDirty(slot);
         // If the active VA guard epoch advanced between validation and retirement, keep queued.
-        if (guardEpoch.load(std::memory_order_acquire) != expectedGuardEpoch) heap.SetPendingRawDirty(slot);
+        if (!IsPendingRawGuardCurrent(guardVaShard, expectedGuardEpoch)) heap.SetPendingRawDirty(slot);
     }
 }
 
@@ -1911,38 +2250,91 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
                 return static_cast<unsigned long long>(c.load(std::memory_order_relaxed));
             };
             const bool nInit = neutralTexInit_.load(std::memory_order_acquire);
-            char buf[512]{};
+            const unsigned long long minOvfRaw = cnt(cpuMirrorStats_.xrayMinOverflowSlot);
+            const unsigned long long minOvfOut = (minOvfRaw == UINT64_MAX) ? 0ull : minOvfRaw;
+            const auto gpuTrkDiag = GpuWrittenResourceTracker::Instance().SnapshotDiag();
+            char buf[1280]{};
             const int n = std::snprintf(buf, sizeof(buf),
-                "[pc_compat][ud_xray] pop(hitLk=%.2fms hitPost=%.2fms fill=%.2fms disp=%.2fms) "
-                "mat(srv=%.2fms uav=%.2fms lazy=%.2fms rawTwin=%.2fms) "
-                "pend(hist=%.2fms dec=%.2fms intern=%.2fms track=%.2fms) "
+                "[pc_compat][ud_xray] pop(hitLk=%.2fms hitPost=%.2fms[mark=%.2fms shd=%.2fms] fill=%.2fms disp=%.2fms) "
+                "mat(srv=%.2fms uav=%.2fms lazy=%.2fms[srv=%.2fms/%llu alias=%.2fms/%llu ens=%.2fms/%llu uav=%.2fms/%llu uMark=%.2fms] rawTwin=%.2fms) "
+                "pend(hist=%.2fms dec=%.2fms[cnt=%llu null=%llu flock=%llu] intern=%.2fms track=%.2fms vaInv=%llu/%llu) "
                 "ov(hits=%llu misses=%llu purge=%llu/%llu aborts=%llu) "
-                "neutral(init=%u 1d=%u 2d=%u 3d=%u) mirrorScan(pages=%llu skip=%llu)\n",
+                "gpuTrk(roP=%llu negP=%llu excl=%llu maxR=%llu) "
+                "neutral(init=%u 1d=%u 2d=%u 3d=%u) mirrorScan(pages=%llu skip=%llu loose=%llu dirCbv=%llu) "
+                "slots(maxDir=%llu minOvf=%llu maxOvf=%llu dirCnt=%llu ovfCnt=%llu)\n",
                 ms(cpuMirrorStats_.xrayPopHitLockTicks), ms(cpuMirrorStats_.xrayPopHitPostTicks),
+                ms(cpuMirrorStats_.xrayPopHitPostMarkTicks), ms(cpuMirrorStats_.xrayPopHitPostShdTicks),
                 ms(cpuMirrorStats_.xrayPopFillTicks), ms(cpuMirrorStats_.xrayPopDispTicks),
                 ms(cpuMirrorStats_.xrayMatSrvTicks), ms(cpuMirrorStats_.xrayMatUavTicks),
-                ms(cpuMirrorStats_.xrayMatLazyTicks), ms(cpuMirrorStats_.xrayMatRawTwinTicks),
+                ms(cpuMirrorStats_.xrayMatLazyTicks),
+                ms(cpuMirrorStats_.xrayMatLazySrvTicks), cnt(cpuMirrorStats_.xrayMatLazySrvCnt),
+                ms(cpuMirrorStats_.xrayMatLazyAliasTicks), cnt(cpuMirrorStats_.xrayMatLazyRedirCnt),
+                ms(cpuMirrorStats_.xrayMatLazyEnsureTicks), cnt(cpuMirrorStats_.xrayMatLazyEnsureCnt),
+                ms(cpuMirrorStats_.xrayMatLazyUavTicks), cnt(cpuMirrorStats_.xrayMatLazyUavCnt),
+                ms(cpuMirrorStats_.xrayMatLazyUavMarkTicks),
+                ms(cpuMirrorStats_.xrayMatRawTwinTicks),
                 ms(cpuMirrorStats_.xrayPendHistTicks), ms(cpuMirrorStats_.xrayPendDecTicks),
+                cnt(cpuMirrorStats_.xrayPendDecCnt), cnt(cpuMirrorStats_.xrayPendDecNullCnt),
+                cnt(cpuMirrorStats_.xrayPendFlockHits),
                 ms(cpuMirrorStats_.xrayPendInternTicks), ms(cpuMirrorStats_.xrayPendTrackTicks),
+                cnt(cpuMirrorStats_.xrayVaInvGlobalCnt), cnt(cpuMirrorStats_.xrayVaInvShardCnt),
                 cnt(cpuMirrorStats_.xrayOvHits), cnt(cpuMirrorStats_.xrayOvMisses),
                 cnt(cpuMirrorStats_.xrayOvPurgeCalls), cnt(cpuMirrorStats_.xrayOvPurgeHits),
                 cnt(cpuMirrorStats_.xrayOvPurgeAborts),
+                static_cast<unsigned long long>(gpuTrkDiag.roProbes),
+                static_cast<unsigned long long>(gpuTrkDiag.negProbes),
+                static_cast<unsigned long long>(gpuTrkDiag.exclWrites),
+                static_cast<unsigned long long>(gpuTrkDiag.maxRangesLen),
                 nInit ? 1u : 0u, (nInit && neutralTex1D_) ? 1u : 0u,
                 (nInit && neutralTex2D_ && neutralTex2DArray6_) ? 1u : 0u, (nInit && neutralTex3D_) ? 1u : 0u,
-                cnt(cpuMirrorStats_.xrayMirrorPagesScanned), cnt(cpuMirrorStats_.xrayMirrorPagesHashSkipped));
+                cnt(cpuMirrorStats_.xrayMirrorPagesScanned), cnt(cpuMirrorStats_.xrayMirrorPagesHashSkipped),
+                cnt(cpuMirrorStats_.xrayLooseMirrorWrites), cnt(cpuMirrorStats_.xrayDirectCbvRefreshes),
+                cnt(cpuMirrorStats_.xrayMaxDirectSlot), minOvfOut, cnt(cpuMirrorStats_.xrayMaxOverflowSlot),
+                cnt(cpuMirrorStats_.xrayDirectStageCount), cnt(cpuMirrorStats_.xrayOverflowStageCount));
             if (n > 0) {
                 std::memcpy(path + len, kSuffix, sizeof(kSuffix));
                 HANDLE file = ::CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                             nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
                 if (file != INVALID_HANDLE_VALUE) {
+                    const DWORD writeLen = static_cast<DWORD>(
+                        (std::min)(static_cast<size_t>(n), sizeof(buf) - 1u));
                     DWORD written = 0u;
-                    ::WriteFile(file, buf, static_cast<DWORD>(n), &written, nullptr);
+                    ::WriteFile(file, buf, writeLen, &written, nullptr);
                     ::CloseHandle(file);
                 }
             }
         }
     }
     return out;
+}
+
+uint64_t ScarlettDescriptorBridge::BindlessDirectBufferEpoch(
+    ID3D12DescriptorHeap* visibleHeap) const noexcept
+{
+    if (!visibleHeap) return 0ull;
+    const uint64_t heapGen = descriptor_bridge_detail::HeapGeneration();
+    struct CachedEpochPtr {
+        const ScarlettDescriptorBridge* bridge = nullptr;
+        ID3D12DescriptorHeap* heap = nullptr;
+        uint64_t heapGen = 0ull;
+        std::shared_ptr<const Heap::VisibleWorkEpochs> epochs;
+    };
+    static thread_local std::array<CachedEpochPtr, 4u> cache{};
+    auto& slot = cache[(reinterpret_cast<uintptr_t>(visibleHeap) >> 4u) & 3u];
+    if (slot.bridge == this && slot.heap == visibleHeap && slot.heapGen == heapGen &&
+        slot.epochs != nullptr && descriptor_bridge_detail::HeapGeneration() == heapGen) {
+        return slot.epochs->bindlessDirectBufferEpoch_.load(std::memory_order_acquire);
+    }
+    BridgeSharedLockGuard lock(*this);
+    const Heap* matchedHeap = FindVisibleViewHeap(
+        heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)], visibleHeap);
+    if (!matchedHeap || !matchedHeap->visibleWorkEpochs_) return 0ull;
+    const auto epochs = matchedHeap->visibleWorkEpochs_;
+    const uint64_t val = epochs->bindlessDirectBufferEpoch_.load(std::memory_order_acquire);
+    if (descriptor_bridge_detail::HeapGeneration() == heapGen) {
+        slot = {this, visibleHeap, heapGen, epochs};
+    }
+    return val;
 }
 
 UINT ScarlettDescriptorBridge::CollectDirectBufferSrvViewsForFrame(
@@ -2103,8 +2495,13 @@ try
     }
     if (dirtySlots.empty()) return 0u;
     cpuMirrorStats_.bindlessIncDrains.fetch_add(1ull, std::memory_order_relaxed);
+    const bool hasAnyShadow = matchedHeap->uavShadowCount_.load(std::memory_order_acquire) != 0u;
+    bool anyDirtyMetaShadow = false;
     for (UINT slot : dirtySlots) {
         if (slot >= directSlots) continue;
+        if (hasAnyShadow && matchedHeap->HasMetaBit(slot)) {
+            anyDirtyMetaShadow = true;
+        }
         auto& stripe = matchedHeap->ViewStripe(slot);
         if (stripe.bufferSrvCount.load(std::memory_order_acquire) == 0u) continue;
         std::lock_guard<std::recursive_mutex> stripeLock(stripe.mutex);
@@ -2113,6 +2510,26 @@ try
             it->second->isBindlessUmaCandidate && IsDirectBufferSrvView(*it->second) &&
             !GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(it->second->resource.Get())) {
             appendUnique(slot, it->second->resource, it->second->srv);
+        }
+    }
+    if (anyDirtyMetaShadow) {
+        std::shared_lock heapLock(matchedHeap->heapMutex_);
+        const auto collectShadowSlot = [&](const std::unordered_map<UINT, UavShadowEntry>& shadowMap, UINT slot) {
+            const auto found = shadowMap.find(slot);
+            if (found == shadowMap.end()) return;
+            const UavShadowEntry& sh = found->second;
+            if (!sh.readOnly || !sh.sourceNativeResource || sh.copyByteSize == 0ull ||
+                GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(sh.sourceNativeResource.Get())) {
+                return;
+            }
+            appendUnique(slot, sh.sourceNativeResource, BuildRawSrvDescFromUavShadow(sh));
+        };
+        for (UINT slot : dirtySlots) {
+            if (slot >= directSlots || !matchedHeap->HasMetaBit(slot)) continue;
+            collectShadowSlot(matchedHeap->uavShadowSlots_, slot);
+            if (!matchedHeap->rawTwinShadowSlots_.empty()) {
+                collectShadowSlot(matchedHeap->rawTwinShadowSlots_, slot);
+            }
         }
     }
     rememberClean();

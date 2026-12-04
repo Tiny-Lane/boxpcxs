@@ -196,6 +196,35 @@ inline bool IsStandInFormatAlias(DXGI_FORMAT nativeFmt, DXGI_FORMAT desiredSrvFm
     return false;
 }
 
+// Returns true when a raw bit-copy between two differently-formatted native textures
+// would corrupt texels because either side is a host stand-in format (e.g. R11G11B10_FLOAT
+// or RGBA16F backing R9G9B9E5_SHAREDEXP, or RGBA8 backing B4G4R4A4/B5G5R5A1), or because
+// the pair mixes incompatible packed HDR encodings (R11G11B10_FLOAT <-> R9G9B9E5_SHAREDEXP).
+inline bool IsIncompatibleStandInBitCopy(
+    DXGI_FORMAT dstNativeFmt,
+    DXGI_FORMAT dstScarlettFmt,
+    DXGI_FORMAT srcNativeFmt,
+    DXGI_FORMAT srcScarlettFmt) noexcept
+{
+    if (dstNativeFmt == DXGI_FORMAT_UNKNOWN || srcNativeFmt == DXGI_FORMAT_UNKNOWN ||
+        dstNativeFmt == srcNativeFmt) {
+        return false;
+    }
+    if (IsStandInFormatAlias(dstNativeFmt, srcNativeFmt) ||
+        IsStandInFormatAlias(srcNativeFmt, dstNativeFmt)) {
+        return true;
+    }
+    if (dstScarlettFmt != DXGI_FORMAT_UNKNOWN &&
+        IsStandInFormatAlias(dstNativeFmt, dstScarlettFmt)) {
+        return true;
+    }
+    if (srcScarlettFmt != DXGI_FORMAT_UNKNOWN &&
+        IsStandInFormatAlias(srcNativeFmt, srcScarlettFmt)) {
+        return true;
+    }
+    return false;
+}
+
 inline bool IsDepthOrStencilResourceFormat(DXGI_FORMAT fmt) noexcept
 {
     return IsDepthStencilDxgiFormat(fmt) ||
@@ -303,8 +332,10 @@ inline bool NeedsCrossFormatGpuAliasTwin(
     if (scarlettFmt != DXGI_FORMAT_UNKNOWN && IsStandInFormatAlias(nativeFmt, scarlettFmt)) {
         return false;
     }
-    // Never bit-copy R11G11B10_FLOAT into R9G9B9E5_SHAREDEXP or RGBA8 into 16-bit BGRA stand-ins.
-    if (IsStandInFormatAlias(nativeFmt, desiredSrvFmt)) {
+    // Never bit-copy between R11G11B10_FLOAT and R9G9B9E5_SHAREDEXP or between
+    // RGBA8 and 16-bit BGRA stand-in formats in either direction.
+    if (IsStandInFormatAlias(nativeFmt, desiredSrvFmt) ||
+        IsStandInFormatAlias(desiredSrvFmt, nativeFmt)) {
         return false;
     }
     const bool srcBc = IsBlockCompressedDxgiFormat(nativeFmt);

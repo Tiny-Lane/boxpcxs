@@ -12,9 +12,11 @@ inline bool ReadResidentMipsIntoBuffer(
     UINT64 titleAddr,
     UINT minMip,
     std::vector<std::byte>& outBuf,
-    bool& outAnyNonZero) noexcept
+    bool& outAnyNonZero,
+    UINT* outFirstNonZeroMip = nullptr) noexcept
 {
     outAnyNonZero = false;
+    if (outFirstNonZeroMip) *outFirstNonZeroMip = UINT_MAX;
     outBuf.clear();
     if (titleAddr == 0ull || layout.totalSizeBytes == 0u || minMip >= layout.mipLevels) {
         return false;
@@ -46,6 +48,7 @@ inline bool ReadResidentMipsIntoBuffer(
             } catch (...) {
                 outBuf.clear();
                 outAnyNonZero = false;
+                if (outFirstNonZeroMip) *outFirstNonZeroMip = UINT_MAX;
                 return false;
             }
             size_t probeIndex = 0u;
@@ -64,19 +67,30 @@ inline bool ReadResidentMipsIntoBuffer(
                 allocated = true;
             }
             probeIndex = 0u;
+            const bool needScan = !outAnyNonZero || (outFirstNonZeroMip != nullptr && mip < *outFirstNonZeroMip);
+            bool segNonZero = false;
             const bool copied = uma_upload_detail::VisitStorageSegments(storage, base,
                 [&](uintptr_t va, size_t, size_t bytes) noexcept {
                     auto* dst = outBuf.data() + dstOff + (va - base);
                     if (!uma_upload::CopyProbedUmaBytes(va, probes[probeIndex++], dst, bytes))
                         return false;
-                    return outAnyNonZero ||
-                        uma_upload_detail::ScanUmaBytesGuarded(dst, bytes, outAnyNonZero);
+                    if (needScan && !segNonZero) {
+                        return uma_upload_detail::ScanUmaBytesGuarded(dst, bytes, segNonZero);
+                    }
+                    return true;
                 });
             if (!copied) {
                 // A remap raced the probe; discard the partial snapshot.
                 outBuf.clear();
                 outAnyNonZero = false;
+                if (outFirstNonZeroMip) *outFirstNonZeroMip = UINT_MAX;
                 return false;
+            }
+            if (segNonZero) {
+                outAnyNonZero = true;
+                if (outFirstNonZeroMip && mip < *outFirstNonZeroMip) {
+                    *outFirstNonZeroMip = mip;
+                }
             }
             anyCopied = true;
         }

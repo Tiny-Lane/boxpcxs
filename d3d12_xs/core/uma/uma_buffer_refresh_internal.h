@@ -13,6 +13,7 @@
 #include "../../scarlett_descriptor_bridge.h"
 #include "../../scarlett_gpu_written_tracker.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -78,6 +79,11 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> profRbNotifyTicks{0ull};
     std::atomic<UINT64> profRbNotifyLockTicks{0ull};
     std::atomic<UINT64> profRbWrites32Ticks{0ull};
+    std::atomic<UINT64> profSyncCollectTicks{0ull};
+    std::atomic<UINT64> profSyncLoop1Ticks{0ull};
+    std::atomic<UINT64> profSyncLoop2Ticks{0ull};
+    std::atomic<UINT64> profHashWbPages{0ull};
+    std::atomic<UINT64> profHashWcPages{0ull};
 };
 
 [[nodiscard]] inline bool IsUmaPhaseProfileEnabled() noexcept
@@ -146,7 +152,7 @@ struct BufferSyncRecord {
     UINT64 effectiveSpan = 0ull;
     UINT64 cpuBaseAddr = 0ull;
     UINT64 xmemVadBase = 0ull; // Cached AllocationBase for same-VAD WriteWatch coalescing.
-    UINT64 cachedXmemGen = 0ull;
+    std::atomic<UINT64> cachedXmemGen{0ull};
     UINT64 cachedStreamRemapEpoch = 0ull;
     XmemSectionRangeEpochToken xmemSectionEpoch{};
     bool hasXmemSectionEpoch = false;
@@ -165,15 +171,173 @@ struct BufferSyncRecord {
     // allowing MarkDirectStorageDirtyRange to stamp existing leaves with zero allocations.
     bool radixLeavesPreAllocated = false;
     SyncDomain domain = SyncDomain::Unclassified;
+    // Lock-free mirror of `domain` for recording-time merge policy & Loop 1 WW filtering.
+    std::atomic<uint8_t> domainSnapshot{0u};
+    // Quiescent radix watermark up to which whole-buffer clean state was already proved
+    // (skipping radix tree walks under shared_lock when radix.CurrentEpoch() hasn't moved).
+    std::atomic<UINT64> fastCleanRadixEpoch{0ull};
+
+    void SetDomain(SyncDomain nextDomain) noexcept
+    {
+        domain = nextDomain;
+        domainSnapshot.store(static_cast<uint8_t>(nextDomain), std::memory_order_release);
+    }
 
     // Radix epoch tracking:
     // - For effectiveSpan <= kWholeBufferSyncCapBytes (4 MiB): whole buffer syncs atomically
     //   and syncedEpoch is its single authoritative epoch.
     // - For effectiveSpan > kWholeBufferSyncCapBytes: blockSyncedEpoch tracks one uint64_t per
-    //   64 KiB block (partial-range safe!), and syncedEpoch caches min(blockSyncedEpoch) for
-    //   O(1) clean checks when all blocks are synced.
+    //   64 KiB block (partial-range safe!), with O(1) whole-buffer & 4 MiB chunk min summaries:
+    //   * Effective epoch of landed block b: max(blockSyncedEpoch[b], landedBlocksFloorEpoch)
+    //   * blockMinEpoch4m[c] = min(raw blockSyncedEpoch in 4 MiB chunk c)
+    //   * wholeMinBlockEpoch = exact effective min across all blocks (0 if empty or any 0)
+    static constexpr size_t kBlockChunkShift = 6u; // 64 blocks (4 MiB) per summary chunk
+    static constexpr size_t kBlockChunkSize = size_t{1u} << kBlockChunkShift;
     UINT64 syncedEpoch = 0ull;
+    UINT64 landedBlocksFloorEpoch = 0ull;
+    UINT64 wholeMinBlockEpoch = 0ull;
     std::vector<UINT64> blockSyncedEpoch;
+    std::vector<UINT64> blockMinEpoch4m;
+    // True unless VirtualQuery at classification proved non-WC Write-Back RAM.
+    bool cpuPagesWriteCombined = true;
+
+    [[nodiscard]] UINT64 EffectiveBlockEpoch(size_t b) const noexcept
+    {
+        if (b >= blockSyncedEpoch.size()) {
+            return 0ull;
+        }
+        const UINT64 raw = blockSyncedEpoch[b];
+        return (raw == 0ull) ? 0ull : (std::max)(raw, landedBlocksFloorEpoch);
+    }
+
+    void ClearBlockEpochs() noexcept
+    {
+        blockSyncedEpoch.clear();
+        blockMinEpoch4m.clear();
+        landedBlocksFloorEpoch = 0ull;
+        wholeMinBlockEpoch = 0ull;
+    }
+
+    void ResetBlockEpochsToZero() noexcept
+    {
+        std::fill(blockSyncedEpoch.begin(), blockSyncedEpoch.end(), 0ull);
+        std::fill(blockMinEpoch4m.begin(), blockMinEpoch4m.end(), 0ull);
+        landedBlocksFloorEpoch = 0ull;
+        wholeMinBlockEpoch = 0ull;
+    }
+
+    void AssignBlockEpochs(size_t count, UINT64 val)
+    {
+        blockSyncedEpoch.assign(count, val);
+        const size_t chunks = (count + kBlockChunkSize - 1u) >> kBlockChunkShift;
+        blockMinEpoch4m.assign(chunks, val);
+        landedBlocksFloorEpoch = 0ull;
+        wholeMinBlockEpoch = (count > 0u) ? val : 0ull;
+    }
+
+    void ResizeBlockEpochs(size_t count, UINT64 fillVal)
+    {
+        const size_t prevSize = blockSyncedEpoch.size();
+        if (count <= prevSize) {
+            return;
+        }
+        blockSyncedEpoch.resize(count, fillVal);
+        const size_t chunks = (count + kBlockChunkSize - 1u) >> kBlockChunkShift;
+        blockMinEpoch4m.resize(chunks, 0ull);
+        const size_t firstDirtyChunk = (prevSize > 0u) ? ((prevSize - 1u) >> kBlockChunkShift) : 0u;
+        RecomputeBlockMinChunks(firstDirtyChunk, chunks - 1u);
+    }
+
+    void RecomputeBlockMinChunks(size_t firstChunk, size_t lastChunk) noexcept
+    {
+        if (blockSyncedEpoch.empty()) {
+            blockMinEpoch4m.clear();
+            wholeMinBlockEpoch = 0ull;
+            return;
+        }
+        if (blockMinEpoch4m.empty()) {
+            wholeMinBlockEpoch = 0ull;
+            return;
+        }
+        if (lastChunk >= blockMinEpoch4m.size()) {
+            lastChunk = blockMinEpoch4m.size() - 1u;
+        }
+        for (size_t c = firstChunk; c <= lastChunk; ++c) {
+            const size_t b0 = c << kBlockChunkShift;
+            const size_t b1 = (std::min)(blockSyncedEpoch.size(), b0 + kBlockChunkSize);
+            UINT64 mn = UINT64_MAX;
+            for (size_t b = b0; b < b1; ++b) {
+                if (blockSyncedEpoch[b] < mn) {
+                    mn = blockSyncedEpoch[b];
+                }
+            }
+            blockMinEpoch4m[c] = (mn == UINT64_MAX) ? 0ull : mn;
+        }
+        UINT64 wholeRawMin = UINT64_MAX;
+        for (UINT64 cm : blockMinEpoch4m) {
+            if (cm < wholeRawMin) {
+                wholeRawMin = cm;
+            }
+        }
+        wholeMinBlockEpoch = (wholeRawMin == 0ull || wholeRawMin == UINT64_MAX)
+            ? 0ull
+            : (std::max)(wholeRawMin, landedBlocksFloorEpoch);
+    }
+
+    void RaiseLandedBlocksFloor(UINT64 floorEpoch) noexcept
+    {
+        if (floorEpoch <= landedBlocksFloorEpoch) {
+            return;
+        }
+        landedBlocksFloorEpoch = floorEpoch;
+        if (wholeMinBlockEpoch > 0ull && wholeMinBlockEpoch < floorEpoch) {
+            wholeMinBlockEpoch = floorEpoch;
+        }
+    }
+
+    [[nodiscard]] UINT64 QueryMinBlockEpoch(size_t firstBlk, size_t lastBlk) const noexcept
+    {
+        if (blockSyncedEpoch.empty() || firstBlk > lastBlk) {
+            return 0ull;
+        }
+        if (lastBlk >= blockSyncedEpoch.size()) {
+            lastBlk = blockSyncedEpoch.size() - 1u;
+        }
+        if (firstBlk == 0u && lastBlk + 1u == blockSyncedEpoch.size()) {
+            return wholeMinBlockEpoch;
+        }
+        const size_t cFirst = firstBlk >> kBlockChunkShift;
+        const size_t cLast = lastBlk >> kBlockChunkShift;
+        UINT64 rawMin = UINT64_MAX;
+        if (cFirst == cLast || blockMinEpoch4m.size() <= cLast) {
+            for (size_t b = firstBlk; b <= lastBlk; ++b) {
+                if (blockSyncedEpoch[b] < rawMin) {
+                    rawMin = blockSyncedEpoch[b];
+                }
+            }
+        } else {
+            const size_t headEnd = (cFirst + 1u) << kBlockChunkShift;
+            for (size_t b = firstBlk; b < headEnd; ++b) {
+                if (blockSyncedEpoch[b] < rawMin) {
+                    rawMin = blockSyncedEpoch[b];
+                }
+            }
+            for (size_t c = cFirst + 1u; c < cLast; ++c) {
+                if (blockMinEpoch4m[c] < rawMin) {
+                    rawMin = blockMinEpoch4m[c];
+                }
+            }
+            const size_t tailBegin = cLast << kBlockChunkShift;
+            for (size_t b = tailBegin; b <= lastBlk; ++b) {
+                if (blockSyncedEpoch[b] < rawMin) {
+                    rawMin = blockSyncedEpoch[b];
+                }
+            }
+        }
+        return (rawMin == 0ull || rawMin == UINT64_MAX)
+            ? 0ull
+            : (std::max)(rawMin, landedBlocksFloorEpoch);
+    }
 
     // 1 bit per 4 KiB page indicating the page has been uploaded non-zero at least once.
     // Prevents skipping a subsequent CPU write that zeroes out previously non-zero GPU data,
@@ -191,9 +355,10 @@ struct BufferSyncRecord {
     std::vector<uint8_t> subPageHashValidBits;
     // O(1) shared-lock clean summary for StreamingPool / SectionOrNoWw buffers whose blocks
     // are all RO-armed (armed == 1) or GpuOnly (armed == 2). Invalidated on any fault overlap,
-    // radix epoch advance, or domain remap.
+    // radix epoch advance, or domain remap. Fault sequences advance monotonically under shared_lock
+    // via HasFaultOverlapRangesSince(..., &obsSeq) to avoid re-scanning old faults or ring overflow.
     bool roSummaryAllCleanArmed = false;
-    UINT64 roSummaryFaultSeq = 0ull;
+    std::atomic<UINT64> roSummaryFaultSeq{0ull};
     UINT64 roSummarySyncedEpoch = 0ull;
     UINT64 roSummaryFirstPage = 0ull;
     UINT64 roSummaryLastPage = 0ull;
@@ -208,7 +373,7 @@ struct BufferSyncRecord {
     bool roSubSummaryValid = false;
     size_t roSubFirstBlk = 0u;
     size_t roSubLastBlk = 0u;
-    UINT64 roSubFaultSeq = 0ull;
+    std::atomic<UINT64> roSubFaultSeq{0ull};
     UINT64 roSubSyncedEpoch = 0ull;
     UINT64 roSubFirstPage = 0ull;
     UINT64 roSubLastPage = 0ull;
@@ -218,6 +383,29 @@ struct BufferSyncRecord {
     UINT64 roSubCanonLastPage = 0ull;
     UINT64 roSubAliasFirstPage = 0ull;
     UINT64 roSubAliasLastPage = 0ull;
+    // O(1) armed-subset summary for mixed hot/cold SectionOrNoWw buffers where most
+    // blocks are cleanly RO-armed and a minority (roUnarmedBlocks, sorted) remain hot.
+    bool roArmedSubsetValid = false;
+    std::atomic<UINT64> roArmedSubsetFaultSeq{0ull};
+    UINT64 roArmedSubsetMinEpoch = 0ull;
+    UINT64 roArmedSubsetFirstPage = 0ull;
+    UINT64 roArmedSubsetLastPage = 0ull;
+    UINT64 roArmedSubsetPeerFirstPage = 0ull;
+    UINT64 roArmedSubsetPeerLastPage = 0ull;
+    UINT64 roArmedSubsetCanonFirstPage = 0ull;
+    UINT64 roArmedSubsetCanonLastPage = 0ull;
+    UINT64 roArmedSubsetAliasFirstPage = 0ull;
+    UINT64 roArmedSubsetAliasLastPage = 0ull;
+    std::vector<uint32_t> roUnarmedBlocks;
+
+    void ClearRoSummariesLocked() noexcept
+    {
+        roSummaryAllCleanArmed = false;
+        roSubSummaryValid = false;
+        roArmedSubsetValid = false;
+        roUnarmedBlocks.clear();
+        fastCleanRadixEpoch.store(0ull, std::memory_order_relaxed);
+    }
 
     [[nodiscard]] bool IsPageUploaded(size_t page4kIdx) const noexcept
     {
@@ -311,20 +499,26 @@ struct ThreadLocalScratch {
     };
 
     static constexpr size_t kSimpleTableCacheSets = 256u;
-    static constexpr size_t kSimpleTableCacheWays = 2u;
+    static constexpr size_t kSimpleTableCacheWays = 4u;
     static constexpr size_t kSimpleTableCacheEntries = kSimpleTableCacheSets * kSimpleTableCacheWays;
     static_assert((kSimpleTableCacheSets & (kSimpleTableCacheSets - 1u)) == 0u);
     struct SimpleTableCacheEntry {
         UINT64 resetEpoch = 0ull;
-        UINT64 titleHandle = 0ull;
         UINT scanLimit = 0u;
         UINT srvTokenCount = 0u;
         UINT64 tokenDigestLo = 0ull;
         UINT64 tokenDigestHi = 0ull;
         UINT64 bridgeGeneration = 0ull;
         UINT64 registryMutationEpoch = 0ull;
+        UINT64 pendingHistoryEpoch = 0ull;
+        const void* lastRecordedListKey = nullptr;
+        UINT64 lastRecordedListIdentity = 0ull;
+        UINT64 lastRecordedListGen = 0ull;
+        UINT64 lastRecordedForgetEpoch = 0ull;
+        ID3D12Device* lastRecordedDevice = nullptr;
         std::vector<CoalescedBufferSpan> spans;
         std::vector<std::weak_ptr<const void>> lifetimes;
+        bool hasPendingRaw = false;
         bool valid = false;
     };
 
@@ -354,6 +548,7 @@ struct ThreadLocalScratch {
     std::vector<DirtySlice> dirtySlices;
     std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> gpuWrittenRanges;
     std::vector<pc_compat::ScarlettWriteWatchJournal::DirtyRange> nativeWwDirty;
+    std::vector<std::pair<size_t, UINT64>> wwDirtyPages;
     std::vector<DeferredBufferRef> submitBatchRefs;
 
     uint32_t NextFastResMapGen() noexcept;
@@ -364,6 +559,7 @@ struct ThreadLocalScratch {
 extern RefreshStatsAtomics g_stats;
 extern std::atomic<UINT64> g_resetEpoch;
 extern std::atomic<UINT64> g_streamingPoolRemapEpoch;
+extern std::atomic<UINT64> g_listForgetEpoch;
 
 void EnsureDirectStorageNotifyConnected() noexcept;
 pc_compat::ScarlettWriteWatchJournal& GetWriteWatchJournal() noexcept;
@@ -373,9 +569,17 @@ bool QueryXMemSectionRangeEpochFast(
 bool IsXMemSectionRangeUnchangedFast(const XmemSectionRangeEpochToken& token) noexcept;
 bool ReadTitleUmaRange(UINT64 titleVa, std::byte* dst, size_t bytes) noexcept;
 bool ResolveContiguousCpuRange(UINT64 titleStart, UINT64 bytes, UINT64& outCpuStart) noexcept;
+bool HasNonZeroBytes(const std::byte* data, size_t bytes) noexcept;
 UINT64 HashAndProbePage(const std::byte* data, size_t bytes, bool& outHasNonZero) noexcept;
+UINT64 HashAndProbePageFastWb(const std::byte* data, size_t bytes, bool& outHasNonZero) noexcept;
 bool HashAndProbeCpuUmaRangeGuarded(
-    UINT64 cpuVa, size_t bytes, UINT64& outHash, bool& outHasNonZero) noexcept;
+    UINT64 cpuVa, size_t bytes, UINT64& outHash, bool& outHasNonZero, bool fastWb = false) noexcept;
+bool HashAndProbeBlockPagesGuarded(
+    UINT64 baseCpuVa,
+    size_t pageCount,
+    UINT64 lastPageBytes,
+    bool fastWb,
+    UINT64* outHashes) noexcept;
 bool CopyCpuUmaRangeGuarded(UINT64 cpuVa, std::byte* dst, size_t bytes) noexcept;
 
 std::shared_ptr<BufferSyncRecord> AcquireBufferRecord(ID3D12Resource* nativeBuffer) noexcept;
@@ -443,6 +647,20 @@ size_t CoalesceBufferSpansInPlace(
     std::vector<ThreadLocalScratch::CoalescedBufferSpan>& spans,
     bool needsSpanSort) noexcept;
 
+struct BatchSyncContext {
+    UINT64 curXmemGen = 0ull;
+    UINT64 curStreamRemapEpoch = 0ull;
+    UINT64 quiescentRadixEpoch = 0ull;
+    bool haveQuiescentRadixEpoch = false;
+    bool phaseProfileEnabled = false;
+};
+
+struct BatchStatDelta {
+    UINT64 writeWatchSkips = 0ull;
+    UINT64 roGuardCleanSkips = 0ull;
+    UINT64 sharedLockHits = 0ull;
+};
+
 // Core buffer sync engine shared by immediate RefreshUmaBufferRange and
 // submission-grouped PrepareUmaBufferPrologueUploadForLists.
 // When preDrainedRadixEpoch != 0, XMem WW was already bulk-drained once for the batch.
@@ -455,6 +673,8 @@ UmaBufferRefreshResult SyncBufferRangeNow(
     UINT64 offsetBytes,
     UINT64 rangeBytes,
     UINT64 preDrainedRadixEpoch,
-    uint32_t* ioRoArmBudget = nullptr) noexcept;
+    uint32_t* ioRoArmBudget = nullptr,
+    const BatchSyncContext* batchSync = nullptr,
+    BatchStatDelta* ioStats = nullptr) noexcept;
 
 } // namespace pc_compat::d3d12_internal::uma_refresh_detail

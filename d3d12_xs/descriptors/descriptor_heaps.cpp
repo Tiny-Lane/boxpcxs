@@ -42,10 +42,11 @@ UINT ScarlettDescriptorBridge::ResolveDynamicSlotCount(UINT translatedCap, UINT 
         return static_cast<UINT>(parsed);
     }();
     const UINT usableSlots = translatedCap - 1u;
-    // Reserve 262,144 dynamic slots on 500k-class split heaps (directLimit = 237,855)
-    // so transient ring descriptor tables above directLimit always receive fence-retained
-    // dynamic leases rather than overwriting direct-visible SRV/UAV descriptors in place.
-    // Reserve 393,216 (cap 524,288) on 1M heaps, and clamp smaller heaps to half.
+    // Reserve 131,072 dynamic slots by default on 500k-class split heaps (1.75x observed
+    // real-3D peak of ~75k, expanding DirectVisibleCount from 237,855 to 368,927 for
+    // direct-bindless shaders and t255 slot strides while ResolveGpuTableForTranslatedOnce
+    // still isolates mirrored root tables in fence-retained dynamic leases; allow env
+    // override up to 262,144). Reserve 393,216 (cap 524,288) on 1M heaps.
     UINT maxDynamic = usableSlots / 2u;
     if (translatedCap >= 900000u && translatedCap <= 1048576u) {
         maxDynamic = (std::min)(524288u, usableSlots - 1u);
@@ -57,7 +58,7 @@ UINT ScarlettDescriptorBridge::ResolveDynamicSlotCount(UINT translatedCap, UINT 
     }
     UINT defaultSlots = 0u;
     if (translatedCap <= 512000u) {
-        defaultSlots = (1u << 18u);
+        defaultSlots = (1u << 17u);
     } else if (translatedCap <= 1048576u) {
         defaultSlots = (1u << 18u) + (1u << 17u);
     } else {
@@ -267,6 +268,8 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
                 directCbvActiveGen_.load(std::memory_order_acquire), std::memory_order_release);
         }
         heap->bridgeUavShadowCounter_ = &totalUavShadowCount_;
+        heap->bridgeRawTwinShadowCounter_ = &totalRawTwinShadowCount_;
+        heap->bridgeRawTwinShadowEpoch_ = &rawTwinShadowEpoch_;
         heap->owner_ = this;
         if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
             heap->IsShaderVisible() && heap->NativeVisibleHeap() != nullptr) {

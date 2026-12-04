@@ -105,6 +105,7 @@ private:
     UINT64 capturedMappingGen_ = 0ull;
     ReadbackSectionRangeEpoch capturedSectionEpoch_{};
     bool hasCapturedSectionEpoch_ = false;
+    bool capturedAllPrivateMem_ = false;
 };
 
 struct PlacedBufferReadbackStats {

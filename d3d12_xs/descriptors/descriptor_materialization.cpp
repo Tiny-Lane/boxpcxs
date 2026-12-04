@@ -119,7 +119,36 @@ HRESULT ScarlettDescriptorBridge::StagePendingRawWrite(SIZE_T destination,
     BridgeSharedLockGuard lock(*this);
     const Span span = FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, destination, 1u);
     if (!span.heap) {
-        return E_INVALIDARG;
+        // Xbox Scarlett WriteShaderResourceViewX / WriteUnorderedAccessViewX accept any
+        // writable CPU address (stack/struct/staging buffer outside registered heaps);
+        // the title later raw-memcpy's those 32 bytes into a shader-visible heap.
+        if (!IsLooseWritableMirrorDestLocked(destination)) {
+            return E_INVALIDARG;
+        }
+        const uint64_t contentHash = HashPendingRawBytes(isUav, resBytes, resLen, viewBytes, viewLen);
+        const uint32_t contentId = pendingRawHistory_.InternContent(
+            isUav, resBytes, resLen, viewBytes, viewLen, contentHash);
+        if (contentId == 0u) {
+            return E_OUTOFMEMORY;
+        }
+        const uint32_t localSeq = AllocatePendingRawLocalSeq();
+        const uint64_t seq = (uint64_t{contentId} << 32u) | uint64_t{localSeq};
+        const CpuMirrorToken pendingTok = BuildPendingRawMirrorToken(0ull, 0u, seq, isUav, contentHash);
+        if (!descriptor_bridge_detail::SehCopyMemory(
+                reinterpret_cast<void*>(destination), &pendingTok, sizeof(pendingTok))) {
+            return E_INVALIDARG;
+        }
+        if (!isUav) {
+            descriptor_bridge_detail::CountRawDescriptorWork(
+                descriptor_bridge_detail::RawDescriptorWork::SrvStaged);
+        }
+        if (PhaseProfileRuntimeEnabled()) {
+            cpuMirrorStats_.xrayLooseMirrorWrites.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        if (outSeq) {
+            *outSeq = seq;
+        }
+        return S_OK;
     }
     Heap& heap = *span.heap;
     if (!heap.pendingRawPages_ || !heap.pendingRawDirtyBits_ || !heap.pendingRawStripes_) {
@@ -132,8 +161,6 @@ HRESULT ScarlettDescriptorBridge::StagePendingRawWrite(SIZE_T destination,
         return E_ACCESSDENIED;
     }
     if (Heap::PendingRawSlot* existing = heap.GetPendingRawSlot(span.index)) {
-        const uint64_t topologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
-        const uint64_t invalidationEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
         std::shared_lock stripeLock(heap.PendingRawStripe(span.index).lock);
         const uint8_t uavFlag = isUav ? 1u : 0u;
         if (existing->state != Heap::kPendingStateEmpty &&
@@ -142,20 +169,19 @@ HRESULT ScarlettDescriptorBridge::StagePendingRawWrite(SIZE_T destination,
             existing->viewLen == viewLen &&
             std::memcmp(existing->resBytes, resBytes, resLen) == 0 &&
             std::memcmp(existing->viewBytes, viewBytes, viewLen) == 0) {
-            const bool usesInvalidation = Heap::PendingRawSlot::MaterializedUsesInvalidation(
-                existing->state, existing->cachedMirrorToken);
+            const PendingRawEpochStamp existingStamp = existing->MakeEpochStamp();
             bool stateReusable = false;
             if (existing->state == Heap::kPendingStatePending) {
                 stateReusable = heap.IsPendingRawDirty(span.index);
             } else if (existing->state == Heap::kPendingStateMaterializedOk) {
                 const bool slotStillNative =
                     heap.initialized_[span.index].load(std::memory_order_acquire) == Heap::kSlotStateNative;
-                stateReusable = existing->HasCurrentMaterializedState(topologyEpoch, invalidationEpoch) &&
+                stateReusable = IsPendingRawSlotEpochCurrent(*existing) &&
                                 slotStillNative &&
                                 (!cpuCopyMirrorEnabled_.load(std::memory_order_acquire) ||
                                  IsCpuMirrorTokenLive(existing->cachedMirrorToken));
             } else if (existing->state == Heap::kPendingStateMaterializedNull) {
-                stateReusable = existing->WasMaterializedAt(topologyEpoch);
+                stateReusable = IsPendingRawSlotEpochCurrent(*existing);
             }
             if (stateReusable && mirrorToken) {
                 uint64_t mirrorSig = 0ull;
@@ -166,9 +192,8 @@ HRESULT ScarlettDescriptorBridge::StagePendingRawWrite(SIZE_T destination,
                     ? descriptor_bridge_detail::RawDescriptorWork::SrvStageDedup
                     : descriptor_bridge_detail::RawDescriptorWork::SrvSameBytesMiss);
             }
-            if (stateReusable && (usesInvalidation
-                    ? vaInvalidationEpoch_.load(std::memory_order_acquire) == invalidationEpoch
-                    : vaTopologyEpoch_.load(std::memory_order_acquire) == topologyEpoch)) {
+            if (stateReusable && (existing->state == Heap::kPendingStatePending ||
+                    IsPendingRawGuardCurrent(existingStamp.guardShard, existingStamp.epoch))) {
                 const uint64_t existingSeq = existing->seq;
                 stripeLock.unlock();
                 if (outSeq) {
@@ -231,6 +256,9 @@ HRESULT ScarlettDescriptorBridge::StagePendingRawWrite(SIZE_T destination,
         heap.SetPendingRawDirty(span.index);
         stripeLock.unlock();
         heap.ClearSlotViewMetadata(span.index);
+    }
+    if (heap.IsShaderVisible()) {
+        cpuMirrorStats_.RecordStagedSlot(span.index, heap.DirectVisibleCount());
     }
     if (!isUav) {
         descriptor_bridge_detail::CountRawDescriptorWork(
@@ -341,11 +369,10 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
         }
     }
 
-    const uint64_t topologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
-    const uint64_t invalidationEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
     uint64_t snapSeq = 0ull;
     uint8_t state = Heap::kPendingStatePending;
     CpuMirrorToken cachedTok{};
+    PendingRawEpochStamp localStamp{};
     PendingRawWriteRequest req{};
     bool hasSnapReq = false;
     {
@@ -358,9 +385,10 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
             return false;
         }
         snapSeq = entry->seq;
-        if (entry->HasCurrentMaterializedState(topologyEpoch, invalidationEpoch)) {
+        if (IsPendingRawSlotEpochCurrent(*entry)) {
             state = entry->state;
             cachedTok = entry->cachedMirrorToken;
+            localStamp = entry->MakeEpochStamp();
         } else {
             // Fuse raw payload copy into the initial shared lock on pending misses
             // to eliminate a second stripe shared_lock before decode.
@@ -379,27 +407,18 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
         *outVisited = true;
     }
     const bool mirror = cpuCopyMirrorEnabled_.load(std::memory_order_acquire);
-    const auto reuseReady = [&](const CpuMirrorToken& token, CachedCommitStatus& outStatus) noexcept {
+    const auto reuseReady = [&](const CpuMirrorToken& token, const PendingRawEpochStamp& stamp,
+                                CachedCommitStatus& outStatus) noexcept {
         outStatus = CachedCommitStatus::Committed;
-        const bool usesInvalidation = Heap::PendingRawSlot::MaterializedUsesInvalidation(
-            Heap::kPendingStateMaterializedOk, token);
-        const auto stillCurrent = [&]() noexcept {
-            return usesInvalidation
-                ? vaInvalidationEpoch_.load(std::memory_order_acquire) == invalidationEpoch
-                : vaTopologyEpoch_.load(std::memory_order_acquire) == topologyEpoch;
-        };
-        // Concrete and deferred-UMA tokens use the VA-region-filtered invalidation
-        // epoch so unrelated resource creation never aborts native publication.
-        const uint64_t commitGuardEpoch = usesInvalidation ? invalidationEpoch : topologyEpoch;
-        if (!stillCurrent()) {
+        if (!IsPendingRawGuardCurrent(stamp.guardShard, stamp.epoch)) {
             outStatus = CachedCommitStatus::EpochChanged;
             return false;
         }
         if (commitNativeSlot) {
             CachedCommitStatus commitStatus = CachedCommitStatus::Committed;
             const bool ok = CommitCachedMirrorTokenToNativeSlot(
-                heap, slotIndex, snapSeq, token, commitGuardEpoch,
-                allowDeferredTexCreate, outAttemptedDeferredCreate, usesInvalidation, &commitStatus);
+                heap, slotIndex, snapSeq, token, stamp.epoch,
+                allowDeferredTexCreate, outAttemptedDeferredCreate, stamp.guardShard, &commitStatus);
             outStatus = commitStatus;
             if (!ok) {
                 return false;
@@ -408,7 +427,7 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
                 return true;
             }
         }
-        if (!stillCurrent()) {
+        if (!IsPendingRawGuardCurrent(stamp.guardShard, stamp.epoch)) {
             outStatus = CachedCommitStatus::EpochChanged;
             return false;
         }
@@ -424,7 +443,8 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
     };
     if (state == Heap::kPendingStateMaterializedNull) {
         if (commitNativeSlot) {
-            CommitPendingResultToNativeSlot(heap, slotIndex, snapSeq, {}, {}, topologyEpoch);
+            CommitPendingResultToNativeSlot(
+                heap, slotIndex, snapSeq, {}, {}, localStamp.epoch, true, nullptr, localStamp.guardShard);
         }
         return false;
     }
@@ -434,7 +454,7 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
         bool skipHistoryProbe = false;
         if (localReady) {
             CachedCommitStatus localStatus = CachedCommitStatus::Committed;
-            if (reuseReady(cachedTok, localStatus)) {
+            if (reuseReady(cachedTok, localStamp, localStatus)) {
                 return localStatus != CachedCommitStatus::AlreadyRetiredOrReplaced;
             }
             if (localStatus == CachedCommitStatus::AlreadyRetiredOrReplaced ||
@@ -448,12 +468,13 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
         }
         CpuMirrorToken histTok{};
         uint8_t histState = Heap::kPendingStatePending;
+        PendingRawEpochStamp histStamp{};
         if (!skipHistoryProbe &&
-            pendingRawHistory_.TryLookupMaterializedState(
-                snapSeq, topologyEpoch, invalidationEpoch, histState, histTok)) {
+            pendingRawHistory_.TryLookupMaterializedState(snapSeq, *this, histState, histTok, &histStamp)) {
             if (histState == Heap::kPendingStateMaterializedNull) {
                 if (commitNativeSlot) {
-                    CommitPendingResultToNativeSlot(heap, slotIndex, snapSeq, {}, {}, topologyEpoch);
+                    CommitPendingResultToNativeSlot(
+                        heap, slotIndex, snapSeq, {}, {}, histStamp.epoch, true, nullptr, histStamp.guardShard);
                 }
                 return false;
             }
@@ -466,22 +487,19 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
                         (commitNativeSlot && !heap.IsPendingRawDirty(slotIndex))) {
                         return false;
                     }
-                    const bool usesInvalidation = Heap::PendingRawSlot::MaterializedUsesInvalidation(
-                        histState, histTok);
-                    histEpochCurrent = usesInvalidation
-                        ? vaInvalidationEpoch_.load(std::memory_order_acquire) == invalidationEpoch
-                        : vaTopologyEpoch_.load(std::memory_order_acquire) == topologyEpoch;
+                    histEpochCurrent = IsPendingRawGuardCurrent(histStamp.guardShard, histStamp.epoch);
                     if (histEpochCurrent) {
                         // Publish the cached state before the commit can
                         // enqueue a follow-up deferred-texture drain.
                         entry->cachedMirrorToken = histTok;
-                        entry->SetMaterializedEpoch(usesInvalidation ? invalidationEpoch : topologyEpoch);
+                        entry->SetMaterializedEpoch(
+                            histStamp.epoch, histStamp.epochMode, histStamp.vaShard, histStamp.nullRetryBucket);
                         entry->state = Heap::kPendingStateMaterializedOk;
                     }
                 }
                 if (histEpochCurrent) {
                     CachedCommitStatus histStatus = CachedCommitStatus::Committed;
-                    if (reuseReady(histTok, histStatus)) {
+                    if (reuseReady(histTok, histStamp, histStatus)) {
                         if (histStatus == CachedCommitStatus::AlreadyRetiredOrReplaced) {
                             return false;
                         }
@@ -512,10 +530,12 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
         req.destination = static_cast<SIZE_T>(
             heap.mirrorXboxCpu_ ? heap.cpuRanges_[0].At(slotIndex) : heap.cpuRanges_[1].At(slotIndex));
     }
-    // Re-snapshot epochs right before registering the VA region and invoking decode so
+    // Re-snapshot per-VA-shard epoch right before registering the VA point and invoking decode so
     // unrelated resource creations during the earlier cache probe cannot abort this decode.
+    const UINT64 reqVa = ExtractPendingRawTitleVa(req.viewBytes, req.viewLen);
+    const uint16_t reqVaShardTag = PendingRawVaShardTagForVa(reqVa);
     const uint64_t decodeTopologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
-    const uint64_t decodeInvalidationEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
+    const uint64_t decodeVaEpoch = ReadPendingRawVaEpoch(reqVaShardTag);
     PendingRawMaterializeFn fn = nullptr;
     void* ctx = nullptr;
     {
@@ -533,13 +553,19 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
     const bool xrayOn = PhaseProfileRuntimeEnabled();
     LARGE_INTEGER tXr0{}, tXr1{}, tXr2{}, tXr3{}, tXr4{};
     if (xrayOn) ::QueryPerformanceCounter(&tXr0);
-    // Register the raw descriptor's VA region BEFORE invoking the decode callback so
-    // any racing registry mutation at this VA bumps vaInvalidationEpoch_.
-    const UINT64 trackedReqVa = TrackConcretePendingRawVa(req, decodeInvalidationEpoch);
+    // Register the raw descriptor's VA point BEFORE invoking the decode callback so
+    // any racing registry mutation at this VA (or its physical alias) bumps this shard's epoch.
+    const UINT64 trackedReqVa = TrackConcretePendingRawVa(req, reqVaShardTag, decodeVaEpoch);
     if (xrayOn) ::QueryPerformanceCounter(&tXr1);
     // The callback decodes a snapshot. All writes happen in the guarded commit below.
     (void)fn(ctx, req, false, matRes);
-    if (xrayOn) ::QueryPerformanceCounter(&tXr2);
+    if (xrayOn) {
+        ::QueryPerformanceCounter(&tXr2);
+        cpuMirrorStats_.xrayPendDecCnt.fetch_add(1ull, std::memory_order_relaxed);
+        if (!matRes.ok) {
+            cpuMirrorStats_.xrayPendDecNullCnt.fetch_add(1ull, std::memory_order_relaxed);
+        }
+    }
     CpuMirrorToken realTok{};
     if (matRes.ok && mirror) {
         (void)InternTokenFromPendingResult(matRes, realTok);
@@ -567,32 +593,25 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
         cpuMirrorStats_.xrayPendInternTicks.fetch_add(
             static_cast<UINT64>(tXr3.QuadPart - tXr2.QuadPart), std::memory_order_relaxed);
     }
-    const bool usesInvalidation = Heap::PendingRawSlot::MaterializedUsesInvalidation(
-        matRes.ok ? Heap::kPendingStateMaterializedOk : Heap::kPendingStateMaterializedNull, realTok);
-    const uint64_t materializedEpoch = usesInvalidation ? decodeInvalidationEpoch : decodeTopologyEpoch;
-    if (usesInvalidation && matRes.isDeferredUmaTex &&
+    const PendingRawEpochStamp stamp = BuildPendingRawEpochStamp(
+        trackedReqVa, matRes.ok, realTok, decodeVaEpoch, decodeTopologyEpoch);
+    if (matRes.ok && matRes.isDeferredUmaTex &&
         matRes.deferredUmaTex.titleAddr != 0ull &&
         matRes.deferredUmaTex.titleAddr != trackedReqVa) {
-        TrackPendingRawVaAddress(matRes.deferredUmaTex.titleAddr, decodeInvalidationEpoch);
+        TrackPendingRawVaAddress(matRes.deferredUmaTex.titleAddr, stamp.guardShard, stamp.epoch);
     }
-    const auto& guardEpochAtomic = usesInvalidation ? vaInvalidationEpoch_ : vaTopologyEpoch_;
-    const uint64_t expectedGuardEpoch = usesInvalidation ? decodeInvalidationEpoch : decodeTopologyEpoch;
-    const bool historyPublished = (!usesInvalidation ||
-        vaInvalidationEpoch_.load(std::memory_order_acquire) == decodeInvalidationEpoch) &&
-        pendingRawHistory_.UpdateMaterialized(
-            snapSeq, matRes.ok, realTok, guardEpochAtomic, expectedGuardEpoch, materializedEpoch);
+    const bool historyPublished = IsPendingRawGuardCurrent(stamp.guardShard, stamp.epoch) &&
+        pendingRawHistory_.UpdateMaterialized(snapSeq, matRes.ok, realTok, *this, stamp);
     bool seqMatched = false;
     {
         std::unique_lock stripeLock(heap.PendingRawStripe(slotIndex).lock);
-        if (!historyPublished ||
-            (!usesInvalidation && vaTopologyEpoch_.load(std::memory_order_acquire) != decodeTopologyEpoch) ||
-            (usesInvalidation && vaInvalidationEpoch_.load(std::memory_order_acquire) != decodeInvalidationEpoch)) {
+        if (!historyPublished || !IsPendingRawGuardCurrent(stamp.guardShard, stamp.epoch)) {
             return false;
         }
         if (entry->seq == snapSeq) {
             seqMatched = true;
             entry->cachedMirrorToken = realTok;
-            entry->SetMaterializedEpoch(materializedEpoch);
+            entry->SetMaterializedEpoch(stamp.epoch, stamp.epochMode, stamp.vaShard, stamp.nullRetryBucket);
             entry->state = matRes.ok ? Heap::kPendingStateMaterializedOk
                                      : Heap::kPendingStateMaterializedNull;
             // Decoded history is not native publication. The commit path retires
@@ -601,11 +620,10 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
     }
     if (seqMatched && commitNativeSlot) {
         CommitPendingResultToNativeSlot(
-            heap, slotIndex, snapSeq, matRes, realTok, expectedGuardEpoch,
-            allowDeferredTexCreate, outAttemptedDeferredCreate, usesInvalidation);
+            heap, slotIndex, snapSeq, matRes, realTok, stamp.epoch,
+            allowDeferredTexCreate, outAttemptedDeferredCreate, stamp.guardShard);
     }
-    if ((!usesInvalidation && vaTopologyEpoch_.load(std::memory_order_acquire) != decodeTopologyEpoch) ||
-        (usesInvalidation && vaInvalidationEpoch_.load(std::memory_order_acquire) != decodeInvalidationEpoch)) {
+    if (!IsPendingRawGuardCurrent(stamp.guardShard, stamp.epoch)) {
         return false;
     }
     if (outRealToken) {
@@ -624,7 +642,7 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
     uint64_t expectedGuardEpoch,
     bool allowDeferredTexCreate,
     bool* outAttemptedDeferredCreate,
-    bool usesInvalidation) const noexcept
+    uint16_t guardVaShard) const noexcept
 {
     if (outAttemptedDeferredCreate) {
         *outAttemptedDeferredCreate = false;
@@ -657,14 +675,13 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
     }
     std::shared_ptr<const NativeView> displacedView;
     {
-        const auto& guardEpoch = usesInvalidation ? vaInvalidationEpoch_ : vaTopologyEpoch_;
         std::lock_guard viewLock(heap.ViewStripe(slot).mutex);
         if (Heap::PendingRawSlot* cur = heap.GetPendingRawSlot(slot)) {
             if (std::atomic_ref<uint64_t>(cur->seq).load(std::memory_order_acquire) != expectedSeq) {
                 return;
             }
         }
-        if (guardEpoch.load(std::memory_order_acquire) != expectedGuardEpoch) {
+        if (!IsPendingRawGuardCurrent(guardVaShard, expectedGuardEpoch)) {
             return;
         }
         if (hasDeferredMat &&
@@ -680,7 +697,7 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
             if (replaced) {
                 // Mirror sync owns the title's replacement. An unreadable
                 // token remains retryable.
-                FinishPendingRawNativeSlotLocked(heap, slot, expectedSeq, expectedGuardEpoch, usesInvalidation);
+                FinishPendingRawNativeSlotLocked(heap, slot, expectedSeq, expectedGuardEpoch, guardVaShard);
             }
             return;
         }
@@ -743,7 +760,7 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
             heap.SetEncodedStride(slot, 0u);
             heap.initialized_[slot].store(
                 (!hasDeferredMat && !allowDeferredTexCreate)
-                    ? Heap::kSlotStateUninitialized : Heap::kSlotStateNative,
+                    ? Heap::kSlotStateDeferredPlaceholder : Heap::kSlotStateNative,
                 std::memory_order_release);
         } else if (res.isUav) {
             ID3D12Resource* const natRes = nativeUav;
@@ -804,7 +821,7 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
             PublishPendingMirrorSigLocked(heap, slot, mirrorSig, natRes != nullptr || res.isNull);
             heap.ClearDeferredTexPending(slot);
         }
-        FinishPendingRawNativeSlotLocked(heap, slot, expectedSeq, expectedGuardEpoch, usesInvalidation);
+        FinishPendingRawNativeSlotLocked(heap, slot, expectedSeq, expectedGuardEpoch, guardVaShard);
     }
     displacedView.reset();
 }
@@ -813,21 +830,22 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
     bool allowMaterialize,
     CpuMirrorToken& outRealToken,
     PendingRawMaterializeResult* outResult,
-    std::shared_ptr<const MirrorViewRecord>* outRecord) const noexcept
+    std::shared_ptr<const MirrorViewRecord>* outRecord,
+    PendingRawEpochStamp* outStamp) const noexcept
 {
     outRealToken = {};
     if (outRecord) {
         outRecord->reset();
     }
+    if (outStamp) {
+        *outStamp = {};
+    }
     if (!IsPendingRawToken(tok) || tok.view.reserved == 0ull) {
         return false;
     }
     const uint64_t seq = tok.view.reserved;
-    uint64_t topologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
-    uint64_t invalidationEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
-    const auto reuseReady = [&](const CpuMirrorToken& ready) noexcept {
-        const bool usesInvalidation = Heap::PendingRawSlot::MaterializedUsesInvalidation(
-            Heap::kPendingStateMaterializedOk, ready);
+    const uint32_t contentId = static_cast<uint32_t>(seq >> 32u);
+    const auto reuseReady = [&](const CpuMirrorToken& ready, const PendingRawEpochStamp& stamp) noexcept {
         if (!outResult && !outRecord) {
             if (ready.magic != kCpuMirrorTokenMagic || IsPendingRawToken(ready)) {
                 return false;
@@ -837,21 +855,18 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
                     ready.view.recordId, UnpackGen(ready.kindAndGen), UnpackKind(ready.kindAndGen))) {
                 return false;
             }
-            const bool stillCurrent = usesInvalidation
-                ? vaInvalidationEpoch_.load(std::memory_order_acquire) == invalidationEpoch
-                : vaTopologyEpoch_.load(std::memory_order_acquire) == topologyEpoch;
-            if (!stillCurrent) {
+            if (!IsPendingRawGuardCurrent(stamp.guardShard, stamp.epoch)) {
                 return false;
             }
             outRealToken = ready;
+            if (outStamp) {
+                *outStamp = stamp;
+            }
             return true;
         }
         auto record = LookupCpuMirrorViewRecord(ready);
-        const bool stillCurrent = usesInvalidation
-            ? vaInvalidationEpoch_.load(std::memory_order_acquire) == invalidationEpoch
-            : vaTopologyEpoch_.load(std::memory_order_acquire) == topologyEpoch;
-        if (!record || !stillCurrent || (outResult &&
-                (record->kind != kCpuMirrorKindDeferredUmaTex || !record->deferredUmaTex))) {
+        if (!record || !IsPendingRawGuardCurrent(stamp.guardShard, stamp.epoch) ||
+            (outResult && (record->kind != kCpuMirrorKindDeferredUmaTex || !record->deferredUmaTex))) {
             return false;
         }
         if (outResult) {
@@ -864,6 +879,9 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
             *outRecord = std::move(record);
         }
         outRealToken = ready;
+        if (outStamp) {
+            *outStamp = stamp;
+        }
         return true;
     };
 
@@ -874,16 +892,20 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
     if (xrayOn) ::QueryPerformanceCounter(&tHist0);
     CpuMirrorToken historyToken{};
     uint8_t historyState = Heap::kPendingStatePending;
-    if (pendingRawHistory_.TryLookupMaterializedState(seq, topologyEpoch, invalidationEpoch, historyState, historyToken)) {
+    PendingRawEpochStamp histStamp{};
+    if (pendingRawHistory_.TryLookupMaterializedState(seq, *this, historyState, historyToken, &histStamp)) {
         if (xrayOn) {
             ::QueryPerformanceCounter(&tHist1);
             cpuMirrorStats_.xrayPendHistTicks.fetch_add(
                 static_cast<UINT64>(tHist1.QuadPart - tHist0.QuadPart), std::memory_order_relaxed);
         }
         if (historyState == Heap::kPendingStateMaterializedNull) {
+            if (outStamp) {
+                *outStamp = histStamp;
+            }
             return false;
         }
-        if (reuseReady(historyToken)) {
+        if (reuseReady(historyToken, histStamp)) {
             descriptor_bridge_detail::CountRawDescriptorWork(
                 descriptor_bridge_detail::RawDescriptorWork::MatHistoryHit);
             return true;
@@ -894,7 +916,10 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
             static_cast<UINT64>(tHist1.QuadPart - tHist0.QuadPart), std::memory_order_relaxed);
     }
 
-    {
+    // Legacy fallback ONLY when seq has no contentId (non-history token).
+    // All mirrored tokens carry contentId != 0 and decode single-flight directly
+    // from PendingRawHistoryStore without acquiring BridgeSharedLockGuard or double-decoding.
+    if (contentId == 0u) {
         BridgeSharedLockGuard lock(*this);
         const UINT srcSlot = tok.view.recordId & ~kPendingRawRecordFlag;
         if (Heap* srcHeap = FindHeapByLowIdLocked(tok.view.encodedStride)) {
@@ -902,20 +927,25 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
                     srcSlot < srcHeap->LogicalCount() ? srcHeap->GetPendingRawSlot(srcSlot) : nullptr) {
                 uint8_t state = Heap::kPendingStateEmpty;
                 CpuMirrorToken cached{};
+                PendingRawEpochStamp slotStamp{};
                 {
                     std::shared_lock stripeLock(srcHeap->PendingRawStripe(srcSlot).lock);
                     if (entry->seq == seq) {
                         state = Heap::kPendingStatePending;
-                        if (entry->HasCurrentMaterializedState(topologyEpoch, invalidationEpoch)) {
+                        if (IsPendingRawSlotEpochCurrent(*entry)) {
                             state = entry->state;
                             cached = entry->cachedMirrorToken;
+                            slotStamp = entry->MakeEpochStamp();
                         }
                     }
                 }
-                if (state == Heap::kPendingStateMaterializedOk && reuseReady(cached)) {
+                if (state == Heap::kPendingStateMaterializedOk && reuseReady(cached, slotStamp)) {
                     return true;
                 }
                 if (state == Heap::kPendingStateMaterializedNull) {
+                    if (outStamp) {
+                        *outStamp = slotStamp;
+                    }
                     return false;
                 }
                 if (state != Heap::kPendingStateEmpty && allowMaterialize &&
@@ -924,13 +954,93 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
                     if (outRecord) {
                         *outRecord = LookupCpuMirrorViewRecord(outRealToken);
                     }
-                    const bool usesInvalidation = Heap::PendingRawSlot::MaterializedUsesInvalidation(
-                        Heap::kPendingStateMaterializedOk, outRealToken);
-                    const bool stillCurrent = usesInvalidation
-                        ? vaInvalidationEpoch_.load(std::memory_order_acquire) == invalidationEpoch
-                        : vaTopologyEpoch_.load(std::memory_order_acquire) == topologyEpoch;
-                    return stillCurrent && (outResult != nullptr || outRealToken.magic == kCpuMirrorTokenMagic);
+                    return outResult != nullptr || outRealToken.magic == kCpuMirrorTokenMagic;
                 }
+            }
+        }
+        return false;
+    }
+
+    if (!allowMaterialize) {
+        return false;
+    }
+
+    // Per-slot single-flight claim on PendingRawHistoryStore::nativeCommitClaim (otherwise unused
+    // on history entries) so 12 concurrent recording workers never thundering-herd decode the same
+    // contentId on a cache miss. Strict leaf-outermost claim: no bridge/stripe locks are held.
+    struct HistoryDecodeClaim {
+        enum : uint8_t {
+            Unlocked = 0u,
+            Locked = 1u,
+            Contended = 2u,
+        };
+
+        uint8_t* state = nullptr;
+        bool waited = false;
+
+        void Acquire(uint8_t* ptr) noexcept
+        {
+            if (!ptr) {
+                return;
+            }
+            std::atomic_ref<uint8_t> claim(*ptr);
+            uint8_t expected = Unlocked;
+            if (claim.compare_exchange_strong(
+                    expected, Locked, std::memory_order_acquire, std::memory_order_relaxed)) {
+                state = ptr;
+                return;
+            }
+            waited = true;
+            for (UINT spin = 0u; spin < 32u; ++spin) {
+                if (claim.load(std::memory_order_relaxed) == Unlocked) {
+                    expected = Unlocked;
+                    if (claim.compare_exchange_weak(
+                            expected, Locked, std::memory_order_acquire, std::memory_order_relaxed)) {
+                        state = ptr;
+                        return;
+                    }
+                }
+                ::YieldProcessor();
+            }
+            for (;;) {
+                if (claim.exchange(Contended, std::memory_order_acquire) == Unlocked) {
+                    state = ptr;
+                    return;
+                }
+                claim.wait(Contended, std::memory_order_relaxed);
+            }
+        }
+
+        ~HistoryDecodeClaim() noexcept
+        {
+            if (state) {
+                std::atomic_ref<uint8_t> claim(*state);
+                if (claim.exchange(Unlocked, std::memory_order_release) == Contended) {
+                    claim.notify_all();
+                }
+            }
+        }
+    } decodeClaim;
+    decodeClaim.Acquire(pendingRawHistory_.AcquireDecodeClaimPtr(seq));
+
+    if (decodeClaim.waited) {
+        CpuMirrorToken postTok{};
+        uint8_t postState = Heap::kPendingStatePending;
+        PendingRawEpochStamp postStamp{};
+        if (pendingRawHistory_.TryLookupMaterializedState(seq, *this, postState, postTok, &postStamp)) {
+            if (xrayOn) {
+                cpuMirrorStats_.xrayPendFlockHits.fetch_add(1ull, std::memory_order_relaxed);
+            }
+            if (postState == Heap::kPendingStateMaterializedNull) {
+                if (outStamp) {
+                    *outStamp = postStamp;
+                }
+                return false;
+            }
+            if (reuseReady(postTok, postStamp)) {
+                descriptor_bridge_detail::CountRawDescriptorWork(
+                    descriptor_bridge_detail::RawDescriptorWork::MatHistoryHit);
+                return true;
             }
         }
     }
@@ -939,22 +1049,19 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
     if (!pendingRawHistory_.Lookup(seq, hist)) {
         return false;
     }
-    topologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
-    invalidationEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
-    const uint64_t histTopologyEpoch = topologyEpoch;
-    const uint64_t histInvalidationEpoch = invalidationEpoch;
-    if (hist.HasCurrentMaterializedState(histTopologyEpoch, histInvalidationEpoch)) {
-        if (hist.state == Heap::kPendingStateMaterializedOk && reuseReady(hist.cachedMirrorToken)) {
+    if (IsPendingRawSlotEpochCurrent(hist)) {
+        const PendingRawEpochStamp curStamp = hist.MakeEpochStamp();
+        if (hist.state == Heap::kPendingStateMaterializedOk && reuseReady(hist.cachedMirrorToken, curStamp)) {
             descriptor_bridge_detail::CountRawDescriptorWork(
                 descriptor_bridge_detail::RawDescriptorWork::MatHistoryHit);
             return true;
         }
         if (hist.state == Heap::kPendingStateMaterializedNull) {
+            if (outStamp) {
+                *outStamp = curStamp;
+            }
             return false;
         }
-    }
-    if (!allowMaterialize) {
-        return false;
     }
     PendingRawMaterializeFn fn = nullptr;
     void* ctx = nullptr;
@@ -973,15 +1080,25 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
     req.viewLen = hist.viewLen;
     req.isUav = (hist.isUav != 0u);
     req.destination = 0u;
+    const UINT64 reqVa = ExtractPendingRawTitleVa(req.viewBytes, req.viewLen);
+    const uint16_t reqVaShardTag = PendingRawVaShardTagForVa(reqVa);
+    const uint64_t histTopologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
+    const uint64_t histVaEpoch = ReadPendingRawVaEpoch(reqVaShardTag);
     PendingRawMaterializeResult matRes{};
     descriptor_bridge_detail::CountRawDescriptorWork(
         descriptor_bridge_detail::RawDescriptorWork::MatDecode);
     LARGE_INTEGER tXr0{}, tXr1{}, tXr2{}, tXr3{}, tXr4{};
     if (xrayOn) ::QueryPerformanceCounter(&tXr0);
-    const UINT64 trackedReqVa = TrackConcretePendingRawVa(req, histInvalidationEpoch);
+    const UINT64 trackedReqVa = TrackConcretePendingRawVa(req, reqVaShardTag, histVaEpoch);
     if (xrayOn) ::QueryPerformanceCounter(&tXr1);
     (void)fn(ctx, req, false, matRes);
-    if (xrayOn) ::QueryPerformanceCounter(&tXr2);
+    if (xrayOn) {
+        ::QueryPerformanceCounter(&tXr2);
+        cpuMirrorStats_.xrayPendDecCnt.fetch_add(1ull, std::memory_order_relaxed);
+        if (!matRes.ok) {
+            cpuMirrorStats_.xrayPendDecNullCnt.fetch_add(1ull, std::memory_order_relaxed);
+        }
+    }
     CpuMirrorToken realTok{};
     if (matRes.ok && cpuCopyMirrorEnabled_.load(std::memory_order_acquire)) {
         (void)InternTokenFromPendingResult(matRes, realTok);
@@ -1003,21 +1120,22 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
         cpuMirrorStats_.xrayPendInternTicks.fetch_add(
             static_cast<UINT64>(tXr3.QuadPart - tXr2.QuadPart), std::memory_order_relaxed);
     }
-    const bool usesInvalidation = Heap::PendingRawSlot::MaterializedUsesInvalidation(
-        matRes.ok ? Heap::kPendingStateMaterializedOk : Heap::kPendingStateMaterializedNull, realTok);
-    const uint64_t materializedEpoch = usesInvalidation ? histInvalidationEpoch : histTopologyEpoch;
-    if (usesInvalidation && matRes.isDeferredUmaTex &&
+    const PendingRawEpochStamp stamp = BuildPendingRawEpochStamp(
+        trackedReqVa, matRes.ok, realTok, histVaEpoch, histTopologyEpoch);
+    if (matRes.ok && matRes.isDeferredUmaTex &&
         matRes.deferredUmaTex.titleAddr != 0ull &&
         matRes.deferredUmaTex.titleAddr != trackedReqVa) {
-        TrackPendingRawVaAddress(matRes.deferredUmaTex.titleAddr, histInvalidationEpoch);
+        TrackPendingRawVaAddress(matRes.deferredUmaTex.titleAddr, stamp.guardShard, stamp.epoch);
     }
-    const auto& guardEpochAtomic = usesInvalidation ? vaInvalidationEpoch_ : vaTopologyEpoch_;
-    const uint64_t expectedGuardEpoch = usesInvalidation ? histInvalidationEpoch : histTopologyEpoch;
-    if ((usesInvalidation && vaInvalidationEpoch_.load(std::memory_order_acquire) != histInvalidationEpoch) ||
-        !pendingRawHistory_.UpdateMaterialized(
-            seq, matRes.ok, realTok, guardEpochAtomic, expectedGuardEpoch, materializedEpoch) ||
-        (!usesInvalidation && vaTopologyEpoch_.load(std::memory_order_acquire) != histTopologyEpoch) ||
-        (usesInvalidation && vaInvalidationEpoch_.load(std::memory_order_acquire) != histInvalidationEpoch)) {
+    if (!IsPendingRawGuardCurrent(stamp.guardShard, stamp.epoch) ||
+        !pendingRawHistory_.UpdateMaterialized(seq, matRes.ok, realTok, *this, stamp) ||
+        !IsPendingRawGuardCurrent(stamp.guardShard, stamp.epoch)) {
+        return false;
+    }
+    if (outStamp) {
+        *outStamp = stamp;
+    }
+    if (!matRes.ok) {
         return false;
     }
     outRealToken = realTok;
@@ -1028,7 +1146,7 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
         *outResult = std::move(matRes);
         return outResult->ok;
     }
-    return matRes.ok && (outRealToken.magic == kCpuMirrorTokenMagic);
+    return outRealToken.magic == kCpuMirrorTokenMagic;
 }
 
 void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, UINT index, UINT count) const noexcept
@@ -1471,13 +1589,16 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         return (len > 0u && buf[0] != '0');
     }();
     CpuMirrorToken effectiveTok = tok;
+    std::shared_ptr<const MirrorViewRecord> preloadedRec;
     if (IsPendingRawToken(tok)) {
         LARGE_INTEGER tPend0{};
         if (s_matProf) {
             ::QueryPerformanceCounter(&tPend0);
         }
         CpuMirrorToken resolved{};
-        const bool resolvedOk = ResolvePendingRawToken(tok, true, resolved, nullptr);
+        PendingRawEpochStamp pendingStamp{};
+        const bool resolvedOk = ResolvePendingRawToken(
+            tok, true, resolved, nullptr, &preloadedRec, &pendingStamp);
         if (s_matProf) {
             LARGE_INTEGER tPend1{};
             ::QueryPerformanceCounter(&tPend1);
@@ -1485,6 +1606,13 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             if (dt != 0ull) {
                 cpuMirrorStats_.profUdSyncPendTicks.fetch_add(dt, std::memory_order_relaxed);
             }
+        }
+        if (outOverflowMeta && pendingStamp.epoch != 0ull) {
+            outOverflowMeta->hasPendingVaEpoch = true;
+            outOverflowMeta->pendingVaShard = pendingStamp.guardShard;
+            outOverflowMeta->pendingVaEpoch = pendingStamp.epoch;
+            outOverflowMeta->pendingVaEpochMode = pendingStamp.epochMode;
+            outOverflowMeta->pendingNullRetryBucket = pendingStamp.nullRetryBucket;
         }
         if (!resolvedOk) {
             return false;
@@ -1525,11 +1653,14 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         cpuMirrorStats_.cbvMirrored.fetch_add(1ull, std::memory_order_relaxed);
         return true;
     }
-    CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
-    if (!store) {
-        return false;
+    std::shared_ptr<const MirrorViewRecord> rec = std::move(preloadedRec);
+    if (!rec) {
+        CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
+        if (!store) {
+            return false;
+        }
+        rec = store->Lookup(effectiveTok.view.recordId, gen);
     }
-    const std::shared_ptr<const MirrorViewRecord> rec = store->Lookup(effectiveTok.view.recordId, gen);
     if (!rec || rec->kind != kind) {
         return false;
     }
@@ -1666,21 +1797,30 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
     }
     if (kind == kCpuMirrorKindLazySrv) {
         struct LazyTickGuard {
-            std::atomic<UINT64>* dst = nullptr;
+            std::atomic<UINT64>* dstTotal = nullptr;
+            std::atomic<UINT64>* dstKind = nullptr;
             LARGE_INTEGER t0{};
-            explicit LazyTickGuard(std::atomic<UINT64>* d) noexcept : dst(d)
+            LazyTickGuard(std::atomic<UINT64>* total, std::atomic<UINT64>* kindDst) noexcept
+                : dstTotal(total), dstKind(kindDst)
             {
-                if (dst) ::QueryPerformanceCounter(&t0);
+                if (dstTotal) ::QueryPerformanceCounter(&t0);
             }
             ~LazyTickGuard() noexcept
             {
-                if (dst) {
+                if (dstTotal) {
                     LARGE_INTEGER t1{};
                     ::QueryPerformanceCounter(&t1);
-                    dst->fetch_add(static_cast<UINT64>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
+                    const UINT64 dt = static_cast<UINT64>(t1.QuadPart - t0.QuadPart);
+                    dstTotal->fetch_add(dt, std::memory_order_relaxed);
+                    if (dstKind) dstKind->fetch_add(dt, std::memory_order_relaxed);
                 }
             }
-        } lazyTickGuard(s_matProf ? &cpuMirrorStats_.xrayMatLazyTicks : nullptr);
+        } lazyTickGuard(
+            s_matProf ? &cpuMirrorStats_.xrayMatLazyTicks : nullptr,
+            s_matProf ? &cpuMirrorStats_.xrayMatLazySrvTicks : nullptr);
+        if (s_matProf) {
+            cpuMirrorStats_.xrayMatLazySrvCnt.fetch_add(1ull, std::memory_order_relaxed);
+        }
         if (!rec->lazyHandle) {
             return false;
         }
@@ -1775,23 +1915,111 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         ID3D12Resource* nativeRes = nullptr;
         bool redirectedAlias = false;
         bool hasCoLocatedTexture = false;
-        if (aliasCandidate &&
-            ResolvePlacedGpuAliasTargetForSrv(
-                sr.Get(), rec->useDefaultDesc ? nullptr : &rec->srv,
-                gpuAliasProxy, gpuAliasNative, &hasCoLocatedTexture)) {
-            nativeRes = gpuAliasNative.Get();
-            if (!nativeRes && gpuAliasProxy) {
-                nativeRes = gpuAliasProxy->EnsureNative();
+        DXGI_FORMAT aliasTargetFmt = DXGI_FORMAT_UNKNOWN;
+        const D3D12_SHADER_RESOURCE_VIEW_DESC* lazySrvInputDesc =
+            rec->useDefaultDesc ? nullptr : &rec->srv;
+        D3D12_SHADER_RESOURCE_VIEW_DESC aliasSrvScratch{};
+        if (aliasCandidate) {
+            LARGE_INTEGER tAlias0{};
+            if (s_matProf) ::QueryPerformanceCounter(&tAlias0);
+            const bool aliasMatched = ResolvePlacedGpuAliasTargetForSrv(
+                sr.Get(), lazySrvInputDesc,
+                gpuAliasProxy, gpuAliasNative, &hasCoLocatedTexture, &aliasTargetFmt);
+            if (s_matProf) {
+                LARGE_INTEGER tAlias1{};
+                ::QueryPerformanceCounter(&tAlias1);
+                cpuMirrorStats_.xrayMatLazyAliasTicks.fetch_add(
+                    static_cast<UINT64>(tAlias1.QuadPart - tAlias0.QuadPart), std::memory_order_relaxed);
             }
-            if (nativeRes) {
-                reconcileRes = gpuAliasProxy
-                    ? static_cast<ID3D12Resource*>(gpuAliasProxy.Get())
-                    : nativeRes;
-                redirectedAlias = true;
+            if (aliasMatched) {
+                nativeRes = gpuAliasNative.Get();
+                if (!nativeRes && gpuAliasProxy) {
+                    LARGE_INTEGER tEns0{};
+                    if (s_matProf) ::QueryPerformanceCounter(&tEns0);
+                    nativeRes = gpuAliasProxy->EnsureNative();
+                    if (s_matProf) {
+                        LARGE_INTEGER tEns1{};
+                        ::QueryPerformanceCounter(&tEns1);
+                        cpuMirrorStats_.xrayMatLazyEnsureTicks.fetch_add(
+                            static_cast<UINT64>(tEns1.QuadPart - tEns0.QuadPart), std::memory_order_relaxed);
+                        cpuMirrorStats_.xrayMatLazyEnsureCnt.fetch_add(1ull, std::memory_order_relaxed);
+                    }
+                }
+                if (nativeRes) {
+                    if (s_matProf) {
+                        cpuMirrorStats_.xrayMatLazyRedirCnt.fetch_add(1ull, std::memory_order_relaxed);
+                    }
+                    // Fast path for repeated redirected placed-alias binds onto the same target:
+                    // skip ReconcileDesktopSrvDesc and ComputeResourceViewTitleVa.
+                    if (aliasTargetFmt != DXGI_FORMAT_UNKNOWN &&
+                        rec->resolvedRedirectSrvState.load(std::memory_order_acquire) == 2u &&
+                        rec->resolvedRedirectExpectedNative == nativeRes &&
+                        rec->resolvedRedirectTargetFormat == aliasTargetFmt) {
+                        const D3D12_SHADER_RESOURCE_VIEW_DESC* cachedDesc =
+                            rec->resolvedRedirectSrvUseDefault ? nullptr : &rec->resolvedRedirectSrvDesc;
+                        D3D12_SHADER_RESOURCE_VIEW_DESC halfTwinSrv{};
+                        HalfViewReinterpretInfo halfInfo{};
+                        bool reinterpretedHalf = false;
+                        if (halfViewOverride && cachedDesc != nullptr) {
+                            halfTwinSrv = *cachedDesc;
+                            reinterpretedHalf = TryReinterpretBufferSrvForHalfView(halfTwinSrv, &halfInfo);
+                            if (reinterpretedHalf) {
+                                cachedDesc = &halfTwinSrv;
+                            }
+                        }
+                        if (!reinterpretedHalf && dstStaging.ptr != 0u) {
+                            device_->CreateShaderResourceView(nativeRes, cachedDesc, dstStaging);
+                            device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        } else {
+                            device_->CreateShaderResourceView(nativeRes, cachedDesc, dstVis);
+                        }
+                        if (writeRawTwin) {
+                            WriteRawTwinSrvToHandles(
+                                *rawTwinHeap, nativeRes, cachedDesc,
+                                reinterpretedHalf ? D3D12_CPU_DESCRIPTOR_HANDLE{} : dstRawStaging,
+                                dstRawVis, outExtraShadowRes, rawTwinEntryTarget());
+                        }
+                        if (outSrvDesc && cachedDesc) {
+                            *outSrvDesc = *cachedDesc;
+                        }
+                        if (outTitleVa) {
+                            *outTitleVa = 0ull;
+                        }
+                        outRetainedRes = nativeRes;
+                        outEncodedStride =
+                            reinterpretedHalf ? halfInfo.encodedStride : rec->resolvedRedirectEncodedStride;
+                        if (outOverflowMeta) {
+                            outOverflowMeta->resolvedKind = kCpuMirrorKindLazySrv;
+                            outOverflowMeta->isLazyAliasCandidate = true;
+                            outOverflowMeta->suppressOverflowCache = true;
+                        }
+                        cpuMirrorStats_.lazyMirrored.fetch_add(1ull, std::memory_order_relaxed);
+                        return true;
+                    }
+                    lazySrvInputDesc = PreservePlacedAliasSrvDesc(
+                        srDesc, lazySrvInputDesc, aliasSrvScratch);
+                    reconcileRes = gpuAliasProxy
+                        ? static_cast<ID3D12Resource*>(gpuAliasProxy.Get())
+                        : nativeRes;
+                    redirectedAlias = true;
+                }
             }
         }
         if (!nativeRes) {
-            nativeRes = materializedSelf ? materializedSelf : sr->EnsureNative();
+            if (materializedSelf) {
+                nativeRes = materializedSelf;
+            } else {
+                LARGE_INTEGER tEns0{};
+                if (s_matProf) ::QueryPerformanceCounter(&tEns0);
+                nativeRes = sr->EnsureNative();
+                if (s_matProf) {
+                    LARGE_INTEGER tEns1{};
+                    ::QueryPerformanceCounter(&tEns1);
+                    cpuMirrorStats_.xrayMatLazyEnsureTicks.fetch_add(
+                        static_cast<UINT64>(tEns1.QuadPart - tEns0.QuadPart), std::memory_order_relaxed);
+                    cpuMirrorStats_.xrayMatLazyEnsureCnt.fetch_add(1ull, std::memory_order_relaxed);
+                }
+            }
         }
         if (!nativeRes) {
             return false;
@@ -1814,16 +2042,20 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         D3D12_SHADER_RESOURCE_VIEW_DESC reconciled{};
         ScarlettViewReconcileResult srvDiag{};
         const D3D12_SHADER_RESOURCE_VIEW_DESC* effDesc = ReconcileDesktopSrvDesc(
-            *device_.Get(), reconcileRes, rec->useDefaultDesc ? nullptr : &rec->srv,
+            *device_.Get(), reconcileRes, lazySrvInputDesc,
             reconciled, DXGI_FORMAT_UNKNOWN, &srvDiag, /*allowCrossFormatSrvBacking=*/true);
         if (srvDiag.descReadFailed || srvDiag.unsupportedOnDevice) {
             return false;
         }
         const uint64_t lazyTitleVa = outTitleVa
             ? (redirectedAlias
-                   ? ComputeResourceViewTitleVa(
-                         nativeRes, false, effDesc, nullptr,
-                         resourceRegistry_.load(std::memory_order_acquire))
+                   ? ((!effDesc ||
+                       effDesc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER ||
+                       effDesc->ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE)
+                          ? ComputeResourceViewTitleVa(
+                                nativeRes, false, effDesc, nullptr,
+                                resourceRegistry_.load(std::memory_order_acquire))
+                          : 0ull)
                    : resolveCachedRecordTitleVa(nativeRes, false, effDesc, nullptr))
             : 0ull;
         UINT encodedStride = ViewStride(effDesc);
@@ -1870,6 +2102,23 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                 rec->resolvedLazySrvTopologyEpoch.store(nextCachedAliasEpoch, std::memory_order_release);
                 rec->resolvedLazySrvState.store(2u, std::memory_order_release);
             }
+        } else if (redirectedAlias && boundRes == nativeRes &&
+                   aliasTargetFmt != DXGI_FORMAT_UNKNOWN &&
+                   (!srvDiag.requiresCrossFormatSrvBacking || usedDirectCast) &&
+                   !usedUnalignedShadow && !reinterpretedHalf &&
+                   rec->resolvedRedirectSrvState.load(std::memory_order_relaxed) == 0u) {
+            uint8_t expected = 0u;
+            if (rec->resolvedRedirectSrvState.compare_exchange_strong(
+                    expected, 1u, std::memory_order_acq_rel)) {
+                rec->resolvedRedirectExpectedNative = nativeRes;
+                rec->resolvedRedirectTargetFormat = aliasTargetFmt;
+                rec->resolvedRedirectSrvUseDefault = (effDesc == nullptr);
+                if (effDesc != nullptr) {
+                    rec->resolvedRedirectSrvDesc = *effDesc;
+                }
+                rec->resolvedRedirectEncodedStride = encodedStride;
+                rec->resolvedRedirectSrvState.store(2u, std::memory_order_release);
+            }
         }
         if (!reinterpretedHalf && dstStaging.ptr != 0u) {
             device_->CreateShaderResourceView(boundRes, effDesc, dstStaging);
@@ -1901,21 +2150,30 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
     }
     if (kind == kCpuMirrorKindLazyUav) {
         struct LazyUavTickGuard {
-            std::atomic<UINT64>* dst = nullptr;
+            std::atomic<UINT64>* dstTotal = nullptr;
+            std::atomic<UINT64>* dstKind = nullptr;
             LARGE_INTEGER t0{};
-            explicit LazyUavTickGuard(std::atomic<UINT64>* d) noexcept : dst(d)
+            LazyUavTickGuard(std::atomic<UINT64>* total, std::atomic<UINT64>* kindDst) noexcept
+                : dstTotal(total), dstKind(kindDst)
             {
-                if (dst) ::QueryPerformanceCounter(&t0);
+                if (dstTotal) ::QueryPerformanceCounter(&t0);
             }
             ~LazyUavTickGuard() noexcept
             {
-                if (dst) {
+                if (dstTotal) {
                     LARGE_INTEGER t1{};
                     ::QueryPerformanceCounter(&t1);
-                    dst->fetch_add(static_cast<UINT64>(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
+                    const UINT64 dt = static_cast<UINT64>(t1.QuadPart - t0.QuadPart);
+                    dstTotal->fetch_add(dt, std::memory_order_relaxed);
+                    if (dstKind) dstKind->fetch_add(dt, std::memory_order_relaxed);
                 }
             }
-        } lazyUavTickGuard(s_matProf ? &cpuMirrorStats_.xrayMatLazyTicks : nullptr);
+        } lazyUavTickGuard(
+            s_matProf ? &cpuMirrorStats_.xrayMatLazyTicks : nullptr,
+            s_matProf ? &cpuMirrorStats_.xrayMatLazyUavTicks : nullptr);
+        if (s_matProf) {
+            cpuMirrorStats_.xrayMatLazyUavCnt.fetch_add(1ull, std::memory_order_relaxed);
+        }
         if (!rec->lazyHandle) {
             return false;
         }
@@ -1925,7 +2183,16 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         }
         ID3D12Resource* nativeRes = sr->NativeResourceIfMaterialized();
         if (!nativeRes) {
+            LARGE_INTEGER tEns0{};
+            if (s_matProf) ::QueryPerformanceCounter(&tEns0);
             nativeRes = sr->EnsureNative();
+            if (s_matProf) {
+                LARGE_INTEGER tEns1{};
+                ::QueryPerformanceCounter(&tEns1);
+                cpuMirrorStats_.xrayMatLazyEnsureTicks.fetch_add(
+                    static_cast<UINT64>(tEns1.QuadPart - tEns0.QuadPart), std::memory_order_relaxed);
+                cpuMirrorStats_.xrayMatLazyEnsureCnt.fetch_add(1ull, std::memory_order_relaxed);
+            }
         }
         if (!nativeRes) {
             return false;
@@ -1979,7 +2246,16 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                     reinterpretedHalf ? D3D12_CPU_DESCRIPTOR_HANDLE{} : dstRawStaging,
                     dstRawVis, outExtraShadowRes, rawTwinEntryTarget());
             }
-            GpuWrittenResourceTracker::Instance().MarkUavWritten(cachedNative, cachedDesc);
+            if (s_matProf) {
+                LARGE_INTEGER tMk0{}, tMk1{};
+                ::QueryPerformanceCounter(&tMk0);
+                GpuWrittenResourceTracker::Instance().MarkUavWritten(cachedNative, cachedDesc);
+                ::QueryPerformanceCounter(&tMk1);
+                cpuMirrorStats_.xrayMatLazyUavMarkTicks.fetch_add(
+                    static_cast<UINT64>(tMk1.QuadPart - tMk0.QuadPart), std::memory_order_relaxed);
+            } else {
+                GpuWrittenResourceTracker::Instance().MarkUavWritten(cachedNative, cachedDesc);
+            }
             if (outTitleVa) {
                 *outTitleVa = resolveCachedRecordTitleVa(
                     cachedNative, true, nullptr,
@@ -2066,7 +2342,16 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                     reinterpretedHalf ? D3D12_CPU_DESCRIPTOR_HANDLE{} : dstRawStaging,
                     dstRawVis, outExtraShadowRes, rawTwinEntryTarget());
             }
-            GpuWrittenResourceTracker::Instance().MarkUavWritten(boundRes, finalDesc);
+            if (s_matProf) {
+                LARGE_INTEGER tMk0{}, tMk1{};
+                ::QueryPerformanceCounter(&tMk0);
+                GpuWrittenResourceTracker::Instance().MarkUavWritten(boundRes, finalDesc);
+                ::QueryPerformanceCounter(&tMk1);
+                cpuMirrorStats_.xrayMatLazyUavMarkTicks.fetch_add(
+                    static_cast<UINT64>(tMk1.QuadPart - tMk0.QuadPart), std::memory_order_relaxed);
+            } else {
+                GpuWrittenResourceTracker::Instance().MarkUavWritten(boundRes, finalDesc);
+            }
             if (outTitleVa) {
                 *outTitleVa = lazyUavTitleVa;
             }
@@ -2131,10 +2416,16 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         if (s_matProf) {
             ::QueryPerformanceCounter(&tDef0);
         }
-        if (rec->deferredUmaTex->titleAddr != 0ull) {
-            TrackPendingRawVaAddress(
-                rec->deferredUmaTex->titleAddr,
-                vaInvalidationEpoch_.load(std::memory_order_acquire));
+        const UINT64 defTitleAddr = rec->deferredUmaTex->titleAddr;
+        uint16_t defVaShard = PendingRawVaShardTagForVa(defTitleAddr);
+        uint64_t defVaEpoch = ReadPendingRawVaEpoch(defVaShard);
+        if (defTitleAddr != 0ull) {
+            if (outOverflowMeta && outOverflowMeta->hasPendingVaEpoch) {
+                TrackPendingRawVaAddress(
+                    defTitleAddr, outOverflowMeta->pendingVaShard, outOverflowMeta->pendingVaEpoch);
+            } else {
+                TrackPendingRawVaAddress(defTitleAddr, defVaShard, defVaEpoch);
+            }
         }
         DeferredUmaTexMaterializeFn fn = nullptr;
         void* ctx = nullptr;
@@ -2174,13 +2465,20 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             *outSrvDesc = srvDesc;
         }
         if (outTitleVa) {
-            *outTitleVa = rec->deferredUmaTex->titleAddr;
+            *outTitleVa = defTitleAddr;
         }
         outRetainedRes = std::move(res);
         outEncodedStride = 0u;
         if (outOverflowMeta) {
             outOverflowMeta->resolvedKind = kCpuMirrorKindDeferredUmaTex;
             outOverflowMeta->isDeferredUmaTex = true;
+            if (!outOverflowMeta->hasPendingVaEpoch) {
+                outOverflowMeta->hasPendingVaEpoch = true;
+                outOverflowMeta->pendingVaShard = defVaShard;
+                outOverflowMeta->pendingVaEpoch = defVaEpoch;
+                outOverflowMeta->pendingVaEpochMode = (defVaShard < kPendingRawVaShardCount)
+                    ? kPendingRawEpochModeShardOk : kPendingRawEpochModeZeroVa;
+            }
         }
         cpuMirrorStats_.lazyMirrored.fetch_add(1ull, std::memory_order_relaxed);
         return true;
@@ -2194,8 +2492,8 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
     uint64_t pendingSeq,
     bool rematerializeIfUninit,
     bool allowDeferredTexCreate,
-                                uint64_t resolvedTopologyEpoch,
-                                uint64_t resolvedInvalidationEpoch) const noexcept
+    uint64_t resolvedGuardEpoch,
+    uint16_t resolvedGuardShard) const noexcept
 {
     if (slot >= heap.LogicalCount() || heap.type_ != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
         return false;
@@ -2219,10 +2517,20 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
     } else if (sig == 0ull) {
         return false;
     }
-    const uint64_t topologyEpoch = resolvedTopologyEpoch != 0ull ? resolvedTopologyEpoch :
-        vaTopologyEpoch_.load(std::memory_order_acquire);
-    const uint64_t invalidationEpoch = resolvedInvalidationEpoch != 0ull ? resolvedInvalidationEpoch :
-        vaInvalidationEpoch_.load(std::memory_order_acquire);
+    PendingRawEpochStamp syncStamp{};
+    if (resolvedGuardEpoch != 0ull) {
+        syncStamp.epoch = resolvedGuardEpoch;
+        syncStamp.guardShard = resolvedGuardShard;
+        syncStamp.vaShard = (resolvedGuardShard < kPendingRawVaShardCount)
+            ? static_cast<uint8_t>(resolvedGuardShard) : 0u;
+        syncStamp.epochMode = (resolvedGuardShard < kPendingRawVaShardCount)
+            ? kPendingRawEpochModeShardOk
+            : (resolvedGuardShard == kPendingRawVaShardZeroVa
+                   ? kPendingRawEpochModeZeroVa
+                   : (resolvedGuardShard == kPendingRawVaShardGlobal
+                          ? kPendingRawEpochModeGlobalInv
+                          : kPendingRawEpochModeTopology));
+    }
     CpuMirrorToken effectiveTok = tok;
     const uint64_t effectivePendingSeq =
         (pendingSeq != 0ull) ? pendingSeq : (IsPendingRawToken(tok) ? tok.view.reserved : 0ull);
@@ -2238,7 +2546,8 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
             ::QueryPerformanceCounter(&t0);
         }
         CpuMirrorToken resolved{};
-        const bool resolvedOk = ResolvePendingRawToken(tok, allowDeferredTexCreate, resolved, nullptr);
+        const bool resolvedOk = ResolvePendingRawToken(
+            tok, allowDeferredTexCreate, resolved, nullptr, nullptr, &syncStamp);
         if (s_syncProf) {
             LARGE_INTEGER t1{};
             ::QueryPerformanceCounter(&t1);
@@ -2289,7 +2598,15 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                 deferredDescCopy = *rec->deferredUmaTex;
                 hasDeferredDesc = true;
                 if (deferredDescCopy.titleAddr != 0ull) {
-                    TrackPendingRawVaAddress(deferredDescCopy.titleAddr, invalidationEpoch);
+                    if (syncStamp.epoch == 0ull) {
+                        syncStamp.guardShard = PendingRawVaShardTagForVa(deferredDescCopy.titleAddr);
+                        syncStamp.epoch = ReadPendingRawVaEpoch(syncStamp.guardShard);
+                        syncStamp.vaShard = (syncStamp.guardShard < kPendingRawVaShardCount)
+                            ? static_cast<uint8_t>(syncStamp.guardShard) : 0u;
+                        syncStamp.epochMode = (syncStamp.guardShard < kPendingRawVaShardCount)
+                            ? kPendingRawEpochModeShardOk : kPendingRawEpochModeZeroVa;
+                    }
+                    TrackPendingRawVaAddress(deferredDescCopy.titleAddr, syncStamp.guardShard, syncStamp.epoch);
                 }
             }
         }
@@ -2307,26 +2624,45 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
         if (!preMatDeferredOk && !allowDeferredTexCreate) {
             // Never leave an unmaterialized bindless deferred texture slot as raw NULL
             // (0,0,0,0), which YCbCr/YCoCg shaders decode to bright green (0,190,0).
-            // Install the 1x1 neutral gray (0x80,0x80,0x80,0xFF) placeholder while keeping
-            // lastSyncedTokenSig_ == 0 and kSlotStateUninitialized so the next allowed pass
-            // upgrades the slot to the real texture.
+            // Install the 1x1 neutral gray (0x80,0x80,0x80,0xFF) placeholder for both
+            // kSlotStateUninitialized and kSlotStatePendingRaw (staged via CreateSRV
+            // when the pending-raw drain hit budget), marking the slot
+            // kSlotStateDeferredPlaceholder so repeated over-budget scans do not spam
+            // CreateShaderResourceView while still letting the next allowed pass upgrade it.
+            const uint8_t curState = heap.initialized_[slot].load(std::memory_order_acquire);
             if (copyVisible && hasDeferredDesc &&
-                heap.initialized_[slot].load(std::memory_order_acquire) == Heap::kSlotStateUninitialized &&
-                (!sigs || slot >= heap.lastSyncedTokenSigCount_ ||
-                 sigs[slot].load(std::memory_order_acquire) == 0ull)) {
-                std::lock_guard viewLock(heap.ViewStripe(slot).mutex);
-                CpuMirrorToken curTok{};
-                if (heap.initialized_[slot].load(std::memory_order_acquire) == Heap::kSlotStateUninitialized &&
-                    (!sigs || slot >= heap.lastSyncedTokenSigCount_ ||
-                     sigs[slot].load(std::memory_order_acquire) == 0ull) &&
-                    ReadCpuMirrorSlotToken(heap, slot, curTok) &&
-                    (curTok.magic == kCpuMirrorTokenMagic ? ComputeCpuMirrorTokenSig(curTok) : 0ull) == sig) {
-                    const D3D12_SHADER_RESOURCE_VIEW_DESC neutralSrv =
-                        MakeNullDeferredTexSrvDesc(deferredDescCopy);
-                    ID3D12Resource* const neutralRes =
-                        ResolveNeutralDeferredTexResource(neutralSrv.ViewDimension, neutralSrv.Format);
-                    WriteDeferredSrvToSlotLocked(heap, slot, neutralRes, neutralSrv);
+                (curState == Heap::kSlotStateUninitialized ||
+                 curState == Heap::kSlotStatePendingRaw)) {
+                std::shared_ptr<const NativeView> displacedPlaceholderView;
+                {
+                    std::lock_guard viewLock(heap.ViewStripe(slot).mutex);
+                    const uint8_t lockedState = heap.initialized_[slot].load(std::memory_order_acquire);
+                    CpuMirrorToken curTok{};
+                    if ((lockedState == Heap::kSlotStateUninitialized ||
+                         lockedState == Heap::kSlotStatePendingRaw) &&
+                        ReadCpuMirrorSlotToken(heap, slot, curTok) &&
+                        (curTok.magic == kCpuMirrorTokenMagic ? ComputeCpuMirrorTokenSig(curTok) : 0ull) == sig) {
+                        const D3D12_SHADER_RESOURCE_VIEW_DESC neutralSrv =
+                            MakeNullDeferredTexSrvDesc(deferredDescCopy);
+                        ID3D12Resource* const neutralRes =
+                            ResolveNeutralDeferredTexResource(neutralSrv.ViewDimension, neutralSrv.Format);
+                        WriteDeferredSrvToSlotLocked(heap, slot, neutralRes, neutralSrv);
+                        UpdateSlotShadowLocked(heap, slot, {});
+                        displacedPlaceholderView = ResetNativeViewLocked(heap, slot);
+                        heap.SetEncodedStride(slot, 0u);
+                        heap.initialized_[slot].store(
+                            Heap::kSlotStateDeferredPlaceholder, std::memory_order_release);
+                        const uint64_t lockedSig = (sigs && slot < heap.lastSyncedTokenSigCount_)
+                            ? sigs[slot].load(std::memory_order_acquire)
+                            : 0ull;
+                        const bool keepEvictedSig =
+                            (sig != 0ull && lockedSig == ComputeEvictedTokenSig(sig));
+                        if (!keepEvictedSig) {
+                            heap.StoreLastSyncedTokenSig(slot, 0ull);
+                        }
+                    }
                 }
+                displacedPlaceholderView.reset();
             }
             return false;
         }
@@ -2377,6 +2713,11 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
             }
         }
     }
+    if (syncStamp.epoch == 0ull) {
+        syncStamp.guardShard = effectiveValid ? kPendingRawVaShardGlobal : kPendingRawVaShardTopology;
+        syncStamp.epoch = ReadPendingRawVaEpoch(syncStamp.guardShard);
+        syncStamp.epochMode = effectiveValid ? kPendingRawEpochModeGlobalInv : kPendingRawEpochModeTopology;
+    }
     std::shared_ptr<const NativeView> displacedView;
     bool synced = true;
     {
@@ -2387,11 +2728,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                 ? ComputeCpuMirrorTokenSig(currentToken) : 0ull) != sig) {
             return false;
         }
-        // Concrete and deferred-UMA views track their VA regions via vaInvalidationEpoch_;
-        // only unresolved/null pending views stay guarded by global vaTopologyEpoch_.
-        const bool syncEpochChanged = effectiveValid
-            ? (vaInvalidationEpoch_.load(std::memory_order_acquire) != invalidationEpoch)
-            : (vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch);
+        const bool syncEpochChanged = !IsPendingRawGuardCurrent(syncStamp.guardShard, syncStamp.epoch);
         const bool deferredEvictedDuringPreMat =
             isDeferredUmaTex && preMatDeferredOk &&
             deferredTexEvictEpoch_.load(std::memory_order_acquire) != deferredEvictEpoch;
@@ -2486,8 +2823,19 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                 UpdateSlotShadowLocked(heap, slot, std::move(shadowEntry), std::move(rawTwinShadowEntry));
                 const bool unordered = effKind == kCpuMirrorKindUav || effKind == kCpuMirrorKindLazyUav;
                 const auto* srv = isDeferredUmaTex ? &preMatDeferredSrv : &materializedSrvDesc;
+                UINT64 cbvTrackAddr = 0ull;
+                UINT cbvTrackSize = 0u;
+                uint64_t cbvTrackHash = 0ull;
+                if (cbvSnapshot && effKind == kCpuMirrorKindCbv) {
+                    const bool tb = effectiveTok.cbv.titleAddr != 0ull && effectiveTok.cbv.titleSize != 0u;
+                    cbvTrackAddr = tb ? effectiveTok.cbv.titleAddr : effectiveTok.cbv.gpuVa;
+                    cbvTrackSize = tb ? effectiveTok.cbv.titleSize : effectiveTok.cbv.alignedSize;
+                    cbvTrackHash = HashCbvTitleBytes(cbvTrackAddr, cbvTrackSize);
+                }
                 displacedView = InstallResolvedSlotViewLocked(
-                    heap, slot, retainedRes.Get(), retainedCounter.Get(), unordered, unordered ? nullptr : srv, nullptr, cbvSnapshot);
+                    heap, slot, retainedRes.Get(), retainedCounter.Get(), unordered,
+                    unordered ? nullptr : srv, nullptr, cbvSnapshot,
+                    cbvTrackAddr, cbvTrackSize, cbvTrackHash);
                 if (cbvSnapshot) {
                     const auto& views = heap.ViewStripe(slot).views;
                     const auto it = views.find(slot);
@@ -2510,13 +2858,9 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                     currentToken.view.recordId == (kPendingRawRecordFlag | slot) &&
                     currentToken.view.encodedStride == static_cast<uint32_t>(heap.heapId_) &&
                     currentToken.view.reserved == effectivePendingSeq) {
-                    const bool usesInvalidation = Heap::PendingRawSlot::MaterializedUsesInvalidation(
-                        Heap::kPendingStateMaterializedOk, effectiveTok);
-                    const uint64_t expectedGuardEpoch =
-                        usesInvalidation ? invalidationEpoch : topologyEpoch;
                     FinishPendingRawNativeSlotLocked(
-                        heap, slot, effectivePendingSeq, expectedGuardEpoch,
-                        usesInvalidation, &effectiveTok);
+                        heap, slot, effectivePendingSeq, syncStamp.epoch,
+                        syncStamp.guardShard, &effectiveTok, &syncStamp);
                 }
             } else {
                 if (isDeferredUmaTex && hasDeferredDesc) {
@@ -2551,6 +2895,9 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                 cpuMirrorStats_.nullSlots.fetch_add(1ull, std::memory_order_relaxed);
             }
         }
+    }
+    if (displacedView && displacedView->cbvSnapshot) {
+        heap.RetireCbvSnapshot(displacedView->cbvSnapshot);
     }
     displacedView.reset();
     return synced;

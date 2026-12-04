@@ -2,6 +2,7 @@
 
 #include "../binding/cmdlist_binding_internal.h"
 #include "../uma/uma_buffer_refresh.h"
+#include "gbuffer_pipeline_diag.h"
 
 #include <array>
 #include <atomic>
@@ -311,6 +312,11 @@ bool FinishUavShadowPostSyncForDraw(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     bool recorded,
     TranslatedResolvers& resolvers) noexcept;
+void RecordBindlessPsDiagIfTargetFrame(
+    ScarlettCommandList& list,
+    const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan,
+    ID3D12DescriptorHeap* boundViewHeap,
+    gbuffer_pipeline_diag::DrawOpKind opKind) noexcept;
 enum class PreparedDrawContextStatus : uint8_t {
     Ok,
     StrideInvalid,

@@ -112,12 +112,11 @@ void BuildTextureSrvDesc(const D3D12_RESOURCE_DESC& nativeDesc, DXGI_FORMAT fmt,
 {
     outDesc = {};
     outDesc.Format = fmt;
-    // R9G9B9E5 has no alpha channel on console (reads 1.0); force W=1 when backed by RGBA16F.
-    if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT &&
-        originalDesiredFmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
-        ((mapping >> 9u) & 0x7u) == D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3) {
-        mapping = (mapping & ~(0x7u << 9u)) |
-            (static_cast<UINT>(D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1) << 9u);
+    // R9G9B9E5 has no alpha channel on console (implicit 1.0 in any swizzle lane reading
+    // component 3); remap all 4 lanes for any RGB9E5 stand-in backing (R11G11B10F/RGBA16F).
+    if (originalDesiredFmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
+        pc_compat::view_reconcile_detail::IsRgb9e5StandInResourceFormat(fmt)) {
+        mapping = pc_compat::view_reconcile_detail::MapRgb9e5StandInComponents(mapping);
     }
     outDesc.Shader4ComponentMapping = mapping;
 

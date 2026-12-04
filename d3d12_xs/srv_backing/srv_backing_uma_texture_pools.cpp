@@ -1,4 +1,5 @@
 #include "../scarlett_srv_backing.h"
+#include "../scarlett_gpu_written_tracker.h"
 #include "../../common/pc_compat_hash.h"
 #include "../memory/scarlett_mapped_identity.h"
 #include "../memory/scarlett_resource_pool_core.h"
@@ -972,6 +973,308 @@ void StreamingRecheckResolverRegistry::RunForOwner(
     if (const RecheckFn fn = registry_.Find(owner)) {
         fn(owner, curFrameIndex, curXmemGen, nowMs, outRebindTitleVas, outTelemetry);
     }
+    PlacedUmaTextureRecheckRegistry::Instance().RunForOwner(
+        owner, curFrameIndex, curXmemGen, nowMs, outTelemetry);
+}
+
+HRESULT UploadPlacedTextureMipRangeNow(
+    ScarlettUmaUploader& uploader,
+    ID3D12Resource& dstTex,
+    const D3D12_RESOURCE_DESC& scarlettDesc,
+    const ScarlettTextureLayout& layout,
+    UINT64 srcBaseVa,
+    UINT startMip,
+    UINT endMipExclusive,
+    bool skipIfAllZero) noexcept
+{
+    const UINT mipLevels = layout.mipLevels;
+    const UINT slices = layout.volume ? 1u : layout.slices;
+    if (srcBaseVa == 0ull || mipLevels == 0u || slices == 0u ||
+        startMip >= endMipExclusive || endMipExclusive > mipLevels) {
+        return E_INVALIDARG;
+    }
+    const void* srcPtr = reinterpret_cast<const void*>(static_cast<UINT_PTR>(srcBaseVa));
+    if (startMip == 0u && endMipExclusive == mipLevels) {
+        return uploader.UploadTextureNow(
+            dstTex, scarlettDesc, srcPtr, D3D12_RESOURCE_STATE_COMMON,
+            skipIfAllZero, &layout, 0u, UINT_MAX);
+    }
+    const UINT mipCount = endMipExclusive - startMip;
+    bool anyUploaded = false;
+    for (UINT s = 0u; s < slices; ++s) {
+        const HRESULT hr = uploader.UploadTextureNow(
+            dstTex, scarlettDesc, srcPtr, D3D12_RESOURCE_STATE_COMMON,
+            skipIfAllZero, &layout, s * mipLevels + startMip, mipCount);
+        if (FAILED(hr)) return hr;
+        if (hr == S_OK) anyUploaded = true;
+    }
+    return anyUploaded ? S_OK : S_FALSE;
+}
+
+PlacedUmaTextureRecheckRegistry& PlacedUmaTextureRecheckRegistry::Instance() noexcept
+{
+    static auto* s_instance = new PlacedUmaTextureRecheckRegistry();
+    return *s_instance;
+}
+
+void PlacedUmaTextureRecheckRegistry::RegisterOrUpdate(const PlacedUmaTextureRecheckEntry& entry) noexcept
+{
+    if (!entry.owner || !entry.resource || entry.titleAddr == 0ull || entry.totalBytes == 0ull) return;
+    ExclusiveSrwLockGuard guard(lock_);
+    if (const auto it = indexByRes_.find(entry.resource); it != indexByRes_.end()) {
+        entries_[it->second] = entry;
+        return;
+    }
+    if (entries_.size() >= kMaxTrackedEntries) {
+        const size_t replaceIdx = cursor_ % entries_.size();
+        cursor_ = (replaceIdx + 1u) % entries_.size();
+        indexByRes_.erase(entries_[replaceIdx].resource);
+        entries_[replaceIdx] = entry;
+        try {
+            indexByRes_[entry.resource] = replaceIdx;
+        } catch (...) {
+            entries_[replaceIdx] = entries_.back();
+            if (replaceIdx < entries_.size() - 1u) indexByRes_[entries_[replaceIdx].resource] = replaceIdx;
+            entries_.pop_back();
+            count_.store(entries_.size(), std::memory_order_release);
+        }
+        return;
+    }
+    try {
+        const size_t idx = entries_.size();
+        entries_.push_back(entry);
+        indexByRes_.emplace(entry.resource, idx);
+        count_.store(entries_.size(), std::memory_order_release);
+    } catch (...) {
+        if (entries_.size() > indexByRes_.size()) entries_.pop_back();
+        count_.store(entries_.size(), std::memory_order_release);
+    }
+}
+
+void PlacedUmaTextureRecheckRegistry::UpdateState(
+    ID3D12Resource* resource, UINT uploadedMinMip, bool uploaded,
+    UINT8 postUploadLooks, UINT64 nextWatchFrame,
+    uint64_t xcrdapiEpoch, UINT64 xmemGen, UINT64 tickMs) noexcept
+{
+    if (!resource) return;
+    ExclusiveSrwLockGuard guard(lock_);
+    if (const auto it = indexByRes_.find(resource); it != indexByRes_.end()) {
+        auto& e = entries_[it->second];
+        e.uploadedMinMip = uploadedMinMip;
+        e.uploaded = uploaded;
+        e.postUploadLooks = postUploadLooks;
+        e.nextWatchFrame = nextWatchFrame;
+        e.lastProbedXcrdapiEpoch = xcrdapiEpoch;
+        e.lastProbedXmemGen = xmemGen;
+        e.lastProbedTickMs = tickMs;
+    }
+}
+
+void PlacedUmaTextureRecheckRegistry::EraseByResource(ID3D12Resource* resource) noexcept
+{
+    if (!resource || count_.load(std::memory_order_acquire) == 0u) return;
+    ExclusiveSrwLockGuard guard(lock_);
+    const auto it = indexByRes_.find(resource);
+    if (it == indexByRes_.end()) return;
+    const size_t idx = it->second;
+    indexByRes_.erase(it);
+    const size_t lastIdx = entries_.size() - 1u;
+    if (idx != lastIdx) {
+        entries_[idx] = std::move(entries_[lastIdx]);
+        indexByRes_[entries_[idx].resource] = idx;
+    }
+    entries_.pop_back();
+    cursor_ = entries_.empty() ? 0u : (cursor_ % entries_.size());
+    count_.store(entries_.size(), std::memory_order_release);
+}
+
+void PlacedUmaTextureRecheckRegistry::EraseByOwner(void* owner) noexcept
+{
+    if (!owner || count_.load(std::memory_order_acquire) == 0u) return;
+    ExclusiveSrwLockGuard guard(lock_);
+    for (size_t i = 0u; i < entries_.size();) {
+        if (entries_[i].owner == owner) {
+            indexByRes_.erase(entries_[i].resource);
+            const size_t lastIdx = entries_.size() - 1u;
+            if (i != lastIdx) {
+                entries_[i] = std::move(entries_[lastIdx]);
+                indexByRes_[entries_[i].resource] = i;
+            }
+            entries_.pop_back();
+            continue;
+        }
+        ++i;
+    }
+    cursor_ = entries_.empty() ? 0u : (cursor_ % entries_.size());
+    count_.store(entries_.size(), std::memory_order_release);
+}
+
+void PlacedUmaTextureRecheckRegistry::RunForOwner(
+    void* owner, UINT64 curFrameIndex, UINT64 curXmemGen, UINT64 nowMs,
+    StreamingRecheckTelemetry& outTelemetry) noexcept
+{
+    if (!owner || count_.load(std::memory_order_acquire) == 0u) return;
+    std::vector<PlacedUmaTextureRecheckEntry> batch;
+    {
+        ExclusiveSrwLockGuard guard(lock_);
+        const size_t n = entries_.size();
+        if (n == 0u) return;
+        const size_t cap = (std::min)(size_t{256u}, n);
+        try { batch.reserve(cap); } catch (...) {}
+        size_t scanned = 0u;
+        while (scanned < n && batch.size() < cap) {
+            const size_t idx = (cursor_ + scanned) % n;
+            ++scanned;
+            if (entries_[idx].owner == owner) {
+                try { batch.push_back(entries_[idx]); } catch (...) { break; }
+            }
+        }
+        cursor_ = (cursor_ + scanned) % n;
+    }
+    if (batch.empty()) return;
+
+    auto& xcrdapiTracker = XcrdapiDirtyRangeTracker::Instance();
+    xcrdapiTracker.DrainThrottled();
+    const uint64_t curXcrdapiEpoch = xcrdapiTracker.CurrentEpoch();
+    const UINT64 effectiveXmemGen = (curXmemGen != 0ull) ? curXmemGen : QueryXMemMappingGenerationSrv();
+    const UINT64 effectiveFrame = (curFrameIndex != 0ull)
+        ? curFrameIndex : UmaTextureRecencyTracker::Instance().CurrentFrame();
+    const UINT64 startMs = (nowMs != 0ull) ? nowMs : ::GetTickCount64();
+    static constexpr std::array<UINT64, 5u> kPostUploadDelays = {4ull, 12ull, 40ull, 120ull, 400ull};
+    size_t uploadsDone = 0u;
+    std::vector<ScarlettResourceAddressRegistry::ResolvedEntry> twins;
+
+    for (const auto& entry : batch) {
+        const UINT64 curMs = ::GetTickCount64();
+        if (uploadsDone >= 48u || (curMs >= startMs && (curMs - startMs) >= 4ull)) break;
+
+        auto registry = entry.registryWeak.lock();
+        auto uploader = entry.uploaderWeak.lock();
+        if (!registry || !uploader) {
+            EraseByResource(entry.resource);
+            continue;
+        }
+        // Never overwrite pixels written by the GPU (e.g. CopyTextureRegion/CopyResource).
+        if (GpuWrittenResourceTracker::Instance().IsRangeWritten(entry.resource, 0ull, UINT64_MAX)) {
+            EraseByResource(entry.resource);
+            continue;
+        }
+
+        const bool xcrdapiDirty =
+            xcrdapiTracker.WasRangeWrittenSince(entry.titleAddr, entry.totalBytes, entry.lastProbedXcrdapiEpoch) ||
+            (entry.aliasAddr != 0ull && entry.aliasAddr != entry.titleAddr &&
+             xcrdapiTracker.WasRangeWrittenSince(entry.aliasAddr, entry.totalBytes, entry.lastProbedXcrdapiEpoch));
+        if (entry.uploaded && entry.uploadedMinMip == 0u) {
+            if (effectiveFrame != 0ull && entry.nextWatchFrame != 0ull && effectiveFrame < entry.nextWatchFrame) {
+                continue;
+            }
+            if (!xcrdapiDirty) {
+                const UINT8 nextLooks = static_cast<UINT8>(entry.postUploadLooks + 1u);
+                if (nextLooks >= kPostUploadDelays.size()) {
+                    EraseByResource(entry.resource);
+                } else {
+                    const UINT64 nextFrame = (effectiveFrame != 0ull)
+                        ? (effectiveFrame + kPostUploadDelays[nextLooks]) : 0ull;
+                    UpdateState(entry.resource, 0u, true, nextLooks, nextFrame,
+                                curXcrdapiEpoch, effectiveXmemGen, curMs);
+                }
+                continue;
+            }
+        } else {
+            const bool xmemChanged = (effectiveXmemGen != 0ull && effectiveXmemGen != entry.lastProbedXmemGen);
+            const bool fallbackElapsed = (entry.lastProbedTickMs == 0ull || curMs >= entry.lastProbedTickMs + 50ull);
+            if (!xcrdapiDirty && !xmemChanged && !fallbackElapsed) continue;
+        }
+
+        ++outTelemetry.checks;
+
+        // Resolve a live owning ComPtr<ID3D12Resource> atomically through the address registry
+        // (guaranteed refcount >= 1 before ~ScarlettResource unregisters; zero COM resurrection).
+        Microsoft::WRL::ComPtr<ID3D12Resource> liveRes;
+        const auto findLiveAt = [&](UINT64 addr) noexcept {
+            if (addr == 0ull || liveRes) return;
+            registry->ResolveExactBasePlacedTwins(addr, entry.scarlettDesc.Dimension, nullptr, twins);
+            for (const auto& t : twins) {
+                if (t.native.Get() == entry.resource) {
+                    liveRes = t.native;
+                    return;
+                }
+            }
+        };
+        findLiveAt(entry.titleAddr);
+        if (!liveRes && entry.aliasAddr != 0ull && entry.aliasAddr != entry.titleAddr) {
+            findLiveAt(entry.aliasAddr);
+        }
+        if (!liveRes) {
+            EraseByResource(entry.resource);
+            continue;
+        }
+
+        ScarlettTextureLayout layout{};
+        if (ComputeScarlettTextureLayout(entry.scarlettDesc, layout) != S_OK || layout.mipLevels == 0u) {
+            EraseByResource(entry.resource);
+            continue;
+        }
+
+        const bool isBcFmt = IsBlockCompressedFormat(entry.scarlettDesc.Format);
+        UINT newMinMip = entry.uploadedMinMip;
+        bool didUpload = false;
+
+        if (layout.mipLevels > 1u) {
+            UINT probedBase = 0u;
+            UINT64 resolvedVa = entry.titleAddr;
+            bool anyMapped = false;
+            ProbeMipOnDemandActiveBase(
+                layout, entry.scarlettDesc.Dimension, entry.scarlettDesc.Width, entry.scarlettDesc.Height,
+                isBcFmt, entry.titleAddr, 0u, probedBase, resolvedVa, anyMapped);
+            if (anyMapped) {
+                UINT nonZeroBase = probedBase;
+                if (FindFirstNonZeroCommittedBaseMip(
+                        layout, entry.scarlettDesc.Dimension, entry.scarlettDesc.Width, entry.scarlettDesc.Height,
+                        isBcFmt, resolvedVa, probedBase, nonZeroBase, nullptr, /*alignBaseMipForClamp=*/false)) {
+                    if (nonZeroBase < entry.uploadedMinMip || xcrdapiDirty) {
+                        const UINT uploadEndMip =
+                            (!xcrdapiDirty && entry.uploadedMinMip < layout.mipLevels)
+                                ? entry.uploadedMinMip : layout.mipLevels;
+                        if (nonZeroBase < uploadEndMip) {
+                            const HRESULT upHr = UploadPlacedTextureMipRangeNow(
+                                *uploader.get(), *liveRes.Get(), entry.scarlettDesc, layout,
+                                resolvedVa, nonZeroBase, uploadEndMip, /*skipIfAllZero=*/true);
+                            if (upHr == S_OK) {
+                                newMinMip = (std::min)(newMinMip, nonZeroBase);
+                                didUpload = true;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            UINT64 probeVa = entry.titleAddr;
+            bool readable = false;
+            ResolveUmaProbeAddressWithAlias(entry.titleAddr, layout.totalSizeBytes, probeVa, readable);
+            if (readable) {
+                const HRESULT upHr = uploader->UploadTextureNow(
+                    *liveRes.Get(), entry.scarlettDesc,
+                    reinterpret_cast<const void*>(static_cast<UINT_PTR>(probeVa)),
+                    D3D12_RESOURCE_STATE_COMMON, /*skipIfAllZero=*/true, &layout);
+                if (upHr == S_OK) {
+                    newMinMip = 0u;
+                    didUpload = true;
+                }
+            }
+        }
+
+        if (didUpload) {
+            ++outTelemetry.upgrades;
+            ++uploadsDone;
+        }
+        const bool nowFullUploaded = (entry.uploaded && entry.uploadedMinMip == 0u) || (didUpload && newMinMip == 0u);
+        const UINT8 nextLooks = nowFullUploaded ? 0u : entry.postUploadLooks;
+        const UINT64 nextFrame = (nowFullUploaded && effectiveFrame != 0ull)
+            ? (effectiveFrame + kPostUploadDelays[0]) : 0ull;
+        UpdateState(entry.resource, newMinMip, nowFullUploaded, nextLooks, nextFrame,
+                    curXcrdapiEpoch, effectiveXmemGen, curMs);
+    }
 }
 
 HRESULT PrepareDeferredUmaTextureRequest(
@@ -1028,12 +1331,12 @@ HRESULT PrepareDeferredUmaTextureRequest(
 
 void ResolveUmaProbeAddressWithAlias(UINT64 titleAddr, size_t probeBytes, UINT64& outProbeVa, bool& outReadable) noexcept
 {
-    const auto p = uma_upload::QueryUmaRangeStateZeroExcept(titleAddr, probeBytes);
+    const auto p = QueryUmaRangeStateFastCached(titleAddr, probeBytes);
     outProbeVa = p.cpuVa ? p.cpuVa : titleAddr;
     outReadable = p.readable;
     if (!outReadable) {
-        if (const UINT64 aliased = TranslateScarlettUmaAlias(titleAddr); aliased && aliased != titleAddr) {
-            const auto ap = uma_upload::QueryUmaRangeStateZeroExcept(aliased, probeBytes);
+        if (const UINT64 aliased = TranslateScarlettUmaAliasCached(titleAddr); aliased && aliased != titleAddr) {
+            const auto ap = QueryUmaRangeStateFastCached(aliased, probeBytes);
             if (ap.readable) { outProbeVa = ap.cpuVa ? ap.cpuVa : aliased; outReadable = true; }
         }
     }
@@ -1042,13 +1345,13 @@ void ResolveUmaProbeAddressWithAlias(UINT64 titleAddr, size_t probeBytes, UINT64
 bool ProbeInitialUmaResidencyWithAlias(UINT64 titleAddr, size_t minResidentBytes,
                                        UINT64& outReadableAddr, bool& outIsReservedStreaming) noexcept
 {
-    const auto p = uma_upload::QueryUmaRangeStateZeroExcept(titleAddr, minResidentBytes);
+    const auto p = QueryUmaRangeStateFastCached(titleAddr, minResidentBytes);
     outReadableAddr = p.cpuVa ? p.cpuVa : titleAddr;
     outIsReservedStreaming = false;
     if (p.readable) return true;
     if (p.state == MEM_RESERVE) { outIsReservedStreaming = true; return true; }
-    if (const UINT64 aliased = TranslateScarlettUmaAlias(titleAddr); aliased != titleAddr) {
-        const auto ap = uma_upload::QueryUmaRangeStateZeroExcept(aliased, minResidentBytes);
+    if (const UINT64 aliased = TranslateScarlettUmaAliasCached(titleAddr); aliased && aliased != titleAddr) {
+        const auto ap = QueryUmaRangeStateFastCached(aliased, minResidentBytes);
         if (ap.readable) { outReadableAddr = ap.cpuVa ? ap.cpuVa : aliased; return true; }
         if (ap.state == MEM_RESERVE) { outReadableAddr = aliased; outIsReservedStreaming = true; return true; }
     }
@@ -1102,10 +1405,11 @@ void UploadPartialResidentUmaMipsCoherency(
     void* reuploadCtx, bool* outReuploaded) noexcept
 {
     if (outReuploaded) *outReuploaded = false;
-    if (reuploadFn != &ScarlettUmaUploader::UploadTextureCallback || !reuploadCtx) return;
+    if (reuploadFn != &ScarlettUmaUploader::UploadTextureCallback || !reuploadCtx || cohLayout.mipLevels == 0u) return;
     std::vector<std::byte> residentBuf;
     bool anyNonZero = false;
-    if (!ReadResidentMipsIntoBuffer(cohLayout, minProbeVa, minResidentMip, residentBuf, anyNonZero) ||
+    UINT firstNonZeroMip = UINT_MAX;
+    if (!ReadResidentMipsIntoBuffer(cohLayout, minProbeVa, minResidentMip, residentBuf, anyNonZero, &firstNonZeroMip) ||
         (!anyNonZero && !(allowZeroWhenPreviouslyUploaded && cohEntry.uploaded))) {
         return;
     }
@@ -1116,12 +1420,19 @@ void UploadPartialResidentUmaMipsCoherency(
         (!hashed || (cohEntry.hasDigest && curLo == cohEntry.digestLo && curHi == cohEntry.digestHi && cohEntry.minUploadedMip <= minResidentMip))) {
         return;
     }
-    const HRESULT hr = static_cast<ScarlettUmaUploader*>(reuploadCtx)->UploadTextureNow(
-        tex, cohEntry.resolvedScarlettDesc, residentBuf.data(), D3D12_RESOURCE_STATE_COMMON, !cohEntry.uploaded);
+    // Upload ONLY resident non-zero mips [uploadStartMip .. mipLevels) so zero-padded
+    // uncommitted top mips in residentBuf never overwrite neutral-gray-seeded top mips.
+    const UINT uploadStartMip = (anyNonZero && firstNonZeroMip < cohLayout.mipLevels)
+        ? (std::max)(minResidentMip, firstNonZeroMip)
+        : (std::min)(minResidentMip, static_cast<UINT>(cohLayout.mipLevels - 1u));
+    const HRESULT hr = UploadPlacedTextureMipRangeNow(
+        *static_cast<ScarlettUmaUploader*>(reuploadCtx), tex, cohEntry.resolvedScarlettDesc, cohLayout,
+        reinterpret_cast<UINT64>(residentBuf.data()), uploadStartMip, cohLayout.mipLevels, !cohEntry.uploaded);
     if (SUCCEEDED(hr)) {
         if (outReuploaded) *outReuploaded = (hr == S_OK);
+        const UINT recordedMinMip = (std::max)(newMinUploadedMip, uploadStartMip);
         UmaTextureCoherencyCache::Instance().UpdateIfPresent(
-            &tex, hashed, curLo, curHi, newMinUploadedMip, (hr == S_OK || cohEntry.uploaded), curCohFrame, curXcrdapiEpoch);
+            &tex, hashed, curLo, curHi, recordedMinMip, (hr == S_OK || cohEntry.uploaded), curCohFrame, curXcrdapiEpoch);
     }
 }
 

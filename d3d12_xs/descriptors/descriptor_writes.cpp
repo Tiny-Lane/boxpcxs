@@ -83,11 +83,13 @@ bool ScarlettDescriptorBridge::ResolvePlacedGpuAliasTargetForSrv(
     const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
     ComPtr<ScarlettResource>& outProxy,
     ComPtr<ID3D12Resource>& outNative,
-    bool* outHasCoLocatedTexture) const noexcept
+    bool* outHasCoLocatedTexture,
+    DXGI_FORMAT* outTargetFormat) const noexcept
 {
     outProxy.Reset();
     outNative.Reset();
     if (outHasCoLocatedTexture) *outHasCoLocatedTexture = false;
+    if (outTargetFormat) *outTargetFormat = DXGI_FORMAT_UNKNOWN;
     if (!sr) return false;
     const UINT64 titleAddr = sr->TitleAddress();
     if (titleAddr == 0ull) return false;
@@ -157,9 +159,36 @@ bool ScarlettDescriptorBridge::ResolvePlacedGpuAliasTargetForSrv(
         (hdrMode == view_reconcile_detail::PackedHdrSrvMode::Default &&
          srv_backing::ReconcileTextureSrvFormat(target.desc.Format, desiredFmt) == desiredFmt);
     if (!compatible) return false;
+    if (outTargetFormat) *outTargetFormat = target.desc.Format;
     outProxy = target.proxy ? ScarlettResource::AcquireFromResource(target.proxy.Get()) : nullptr;
     outNative = std::move(target.native);
     return true;
+}
+
+const D3D12_SHADER_RESOURCE_VIEW_DESC* ScarlettDescriptorBridge::PreservePlacedAliasSrvDesc(
+    const D3D12_RESOURCE_DESC& origScarlettDesc,
+    const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+    D3D12_SHADER_RESOURCE_VIEW_DESC& scratchOut) noexcept
+{
+    // When a read-only placed alias SRV (e.g. R9G9B9E5_SHAREDEXP) is redirected onto
+    // a co-located GPU-writable target (e.g. R32_UINT UAV), a null desc or Format=UNKNOWN
+    // would inherit the target's format instead of the original alias's format.
+    const DXGI_FORMAT origFmt = TranslateScarlettFormatToDesktop(
+        origScarlettDesc.Format, ScarlettFormatUse::ShaderResource);
+    if (origFmt == DXGI_FORMAT_UNKNOWN) {
+        return desc;
+    }
+    if (!desc) {
+        view_reconcile_detail::SynthesizeSrvDesc(origScarlettDesc, origFmt, scratchOut);
+        return &scratchOut;
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC copied{};
+    if (!view_reconcile_detail::ReadDescSafe(desc, copied) || copied.Format != DXGI_FORMAT_UNKNOWN) {
+        return desc;
+    }
+    scratchOut = copied;
+    scratchOut.Format = origFmt;
+    return &scratchOut;
 }
 
 HRESULT ScarlettDescriptorBridge::CreateShaderResourceView(ID3D12Resource* resource,
@@ -174,7 +203,9 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceView(ID3D12Resource* resou
     ScarlettResource* sr = resource ? ScarlettResource::TryFromResource(resource) : nullptr;
     ComPtr<ScarlettResource> gpuAliasProxy;
     ComPtr<ID3D12Resource> gpuAliasNative;
+    D3D12_SHADER_RESOURCE_VIEW_DESC aliasSrvScratch{};
     if (sr && ResolvePlacedGpuAliasTargetForSrv(sr, desc, gpuAliasProxy, gpuAliasNative)) {
+        desc = PreservePlacedAliasSrvDesc(sr->ScarlettDesc(), desc, aliasSrvScratch);
         if (!gpuAliasNative && gpuAliasProxy) {
             return RecordLazyShaderResourceView(gpuAliasProxy.Get(), desc, dest);
         }
@@ -339,7 +370,22 @@ HRESULT ScarlettDescriptorBridge::RecordLazyShaderResourceView(ScarlettResource*
     BridgeSharedLockGuard lock(*this);
     const Span span = FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
     if (!span.heap) {
-        return E_INVALIDARG;
+        if (!IsLooseWritableMirrorDestLocked(dest.ptr)) {
+            return E_INVALIDARG;
+        }
+        CpuMirrorToken mirrorTok{};
+        if (!InternLazySrvMirrorToken(
+                lazySlot.resourceHandle, hasRawDesc ? &rawCopy : nullptr, ViewStride(effDesc), mirrorTok)) {
+            return E_OUTOFMEMORY;
+        }
+        if (!descriptor_bridge_detail::SehCopyMemory(
+                reinterpret_cast<void*>(dest.ptr), &mirrorTok, sizeof(mirrorTok))) {
+            return E_INVALIDARG;
+        }
+        if (PhaseProfileRuntimeEnabled()) {
+            cpuMirrorStats_.xrayLooseMirrorWrites.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        return S_OK;
     }
     if (!CanMirror(span)) {
         return E_ACCESSDENIED;
@@ -437,7 +483,23 @@ HRESULT ScarlettDescriptorBridge::RecordLazyUnorderedAccessView(ScarlettResource
     BridgeSharedLockGuard lock(*this);
     const Span span = FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
     if (!span.heap) {
-        return E_INVALIDARG;
+        if (!IsLooseWritableMirrorDestLocked(dest.ptr)) {
+            return E_INVALIDARG;
+        }
+        CpuMirrorToken mirrorTok{};
+        if (!InternLazyUavMirrorToken(
+                lazySlot.resourceHandle, lazySlot.counterHandle, lazySlot.eagerCounter.Get(),
+                hasRawDesc ? &rawCopy : nullptr, ViewStride(effDesc), mirrorTok)) {
+            return E_OUTOFMEMORY;
+        }
+        if (!descriptor_bridge_detail::SehCopyMemory(
+                reinterpret_cast<void*>(dest.ptr), &mirrorTok, sizeof(mirrorTok))) {
+            return E_INVALIDARG;
+        }
+        if (PhaseProfileRuntimeEnabled()) {
+            cpuMirrorStats_.xrayLooseMirrorWrites.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        return S_OK;
     }
     if (!CanMirror(span)) {
         return E_ACCESSDENIED;
@@ -512,7 +574,25 @@ HRESULT ScarlettDescriptorBridge::WriteConstantBufferViewImpl(const D3D12_CONSTA
     BridgeSharedLockGuard lock(*this);
     const Span span = FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
     if (!span.heap) {
-        return E_INVALIDARG;
+        if (!IsLooseWritableMirrorDestLocked(dest.ptr)) {
+            return E_INVALIDARG;
+        }
+        bool writeOk = false;
+        if (desc != nullptr && desc->BufferLocation != 0ull) {
+            const CpuMirrorToken cbvTok = BuildCbvMirrorToken(*desc, cbvTitleAddr, cbvTitleSize);
+            writeOk = descriptor_bridge_detail::SehCopyMemory(
+                reinterpret_cast<void*>(dest.ptr), &cbvTok, sizeof(cbvTok));
+        } else {
+            writeOk = descriptor_bridge_detail::SehZeroMemory(
+                reinterpret_cast<void*>(dest.ptr), sizeof(CpuMirrorToken));
+        }
+        if (!writeOk) {
+            return E_INVALIDARG;
+        }
+        if (PhaseProfileRuntimeEnabled()) {
+            cpuMirrorStats_.xrayLooseMirrorWrites.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        return S_OK;
     }
     if (!CanMirror(span)) {
         return E_ACCESSDENIED;
@@ -571,6 +651,11 @@ HRESULT ScarlettDescriptorBridge::WriteConstantBufferViewImpl(const D3D12_CONSTA
                 view->cbvSnapshot = std::move(snapshot);
                 const uint64_t key = view->cbvSnapshot->desc.BufferLocation;
                 view->key = key;
+                view->cbvTitleAddr = cbvTitleAddr;
+                view->cbvTitleSize = cbvTitleSize;
+                if (cbvTitleAddr != 0ull && cbvTitleSize != 0u) {
+                    view->cbvContentHash = HashCbvTitleBytes(cbvTitleAddr, cbvTitleSize);
+                }
                 (void)StoreNativeViewLocked(*span.heap, span.index, std::move(view));
                 span.heap->slotQuickKeys_[span.index].store(key, std::memory_order_release);
             } catch (const std::bad_alloc&) {
@@ -683,6 +768,9 @@ bool ScarlettDescriptorBridge::Publish(const Span& span,
                 return false;
             }
         }
+    }
+    if (heap.type_ == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+        heap.samplerMirrorHash0_.store(0ull, std::memory_order_release);
     }
     if (span.index < heap.DirectVisibleCount()) {
         const UINT count = (std::min)(span.count, heap.DirectVisibleCount() - span.index);

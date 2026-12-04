@@ -19,7 +19,8 @@
 #include <new>
 #include <shared_mutex>
 #if defined(_M_X64) || defined(__x86_64__)
-#include <nmmintrin.h>
+#include <immintrin.h>
+#include <intrin.h>
 #endif
 #include <unordered_map>
 #include <utility>
@@ -182,6 +183,18 @@ struct ListDeferredBucket {
         const size_t mask = kIndexSlots - 1u;
         const size_t start = static_cast<size_t>(h) & mask;
         size_t emptySlot = kIndexSlots;
+        // Only gap-merge disjoint spans for WriteWatch domains (where whole-buffer
+        // radix check is O(1)) or <= 64 KiB buffers. SectionOrNoWw / StreamingPool
+        // buffers (> 64 KiB) hash unarmed blocks, so gap-merging disjoint sub-ranges
+        // would falsely scan hundreds of unreferenced gap pages.
+        const uint8_t domSnap = record
+            ? record->domainSnapshot.load(std::memory_order_acquire)
+            : 0u;
+        const bool allowGapMerge =
+            (backingBytes <= uma_refresh_detail::kTitlePageBytes) ||
+            (backingBytes <= uma_refresh_detail::kWholeBufferSyncCapBytes &&
+             (domSnap == static_cast<uint8_t>(uma_refresh_detail::SyncDomain::XmemWriteWatch) ||
+              domSnap == static_cast<uint8_t>(uma_refresh_detail::SyncDomain::NativeWriteWatch)));
         for (size_t probe = 0u; probe < 8u; ++probe) {
             auto& slot = index[(start + probe) & mask];
             if (slot.gen != indexGen) {
@@ -196,22 +209,19 @@ struct ListDeferredBucket {
                     existing.titleBaseAddr == titleBaseAddr &&
                     existing.backingBytes == backingBytes &&
                     existing.record.lock().get() == record.get()) {
-                    // Merge into a single bounding interval per buffer per list
-                    // for buffers <= 4 MiB or overlapping/adjacent spans.
-                    if (backingBytes <= uma_refresh_detail::kWholeBufferSyncCapBytes ||
-                        (begin <= existing.end && end >= existing.begin)) {
+                    if (allowGapMerge || (begin <= existing.end && end >= existing.begin)) {
                         existing.begin = (std::min)(existing.begin, begin);
                         existing.end = (std::max)(existing.end, end);
                         return;
                     }
-                    // Disjoint slice on a >4 MiB ring buffer: fall through to append
-                    // so we don't falsely span megabytes of untouched ring memory.
+                    // Disjoint slice on a >4 MiB ring or >64 KiB RO-hashed buffer:
+                    // fall through to append without spanning untouched gap pages.
                     break;
                 }
             }
         }
-        // Check tail for disjoint large-ring merges before appending.
-        if (backingBytes > uma_refresh_detail::kWholeBufferSyncCapBytes) {
+        // Check tail for overlapping/adjacent merges when disjoint gap-merging is off.
+        if (!allowGapMerge) {
             const size_t scanBack = (refs.size() > 16u) ? (refs.size() - 16u) : 0u;
             for (size_t i = refs.size(); i > scanBack; --i) {
                 auto& existing = refs[i - 1u];
@@ -321,7 +331,10 @@ public:
                 found.reset();
             }
             ReleaseSRWLockExclusive(&lock_);
-            evicted.clear();
+            if (!evicted.empty()) {
+                uma_refresh_detail::g_listForgetEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+                evicted.clear();
+            }
         }
         if (found) {
             const size_t slot = s_tlsCache.nextVictim++ & 1u;
@@ -423,6 +436,7 @@ namespace uma_refresh_detail {
 RefreshStatsAtomics g_stats{};
 std::atomic<UINT64> g_resetEpoch{1ull};
 std::atomic<UINT64> g_streamingPoolRemapEpoch{1ull};
+std::atomic<UINT64> g_listForgetEpoch{1ull};
 
 void EnsureDirectStorageNotifyConnected() noexcept
 {
@@ -531,6 +545,138 @@ bool ResolveContiguousCpuRange(UINT64 titleStart, UINT64 bytes, UINT64& outCpuSt
             titleStart, static_cast<size_t>(bytes), &outCpuStart);
 }
 
+// Fast SSE2 short-circuiting non-zero probe for normal cached Write-Back memory
+// (e.g. tls.pageReadBuf). Returns true on the first non-zero 64-byte line (~3 ns).
+bool HasNonZeroBytes(const std::byte* data, size_t bytes) noexcept
+{
+    if (!data || bytes == 0u) {
+        return false;
+    }
+    size_t offset = 0u;
+#if defined(_M_X64) || defined(__x86_64__)
+    const __m128i zero = _mm_setzero_si128();
+    while (bytes - offset >= 64u) {
+        const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + offset));
+        const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + offset + 16u));
+        const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + offset + 32u));
+        const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + offset + 48u));
+        const __m128i combined = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(combined, zero)) != 0xFFFF) {
+            return true;
+        }
+        offset += 64u;
+    }
+    while (bytes - offset >= 16u) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + offset));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(v, zero)) != 0xFFFF) {
+            return true;
+        }
+        offset += 16u;
+    }
+#endif
+    while (bytes - offset >= sizeof(UINT64)) {
+        UINT64 w = 0ull;
+        std::memcpy(&w, data + offset, sizeof(w));
+        if (w != 0ull) {
+            return true;
+        }
+        offset += sizeof(UINT64);
+    }
+    for (; offset < bytes; ++offset) {
+        if (data[offset] != std::byte{0}) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#if defined(_M_X64) || defined(__x86_64__)
+namespace {
+
+[[nodiscard]] bool HasUmaAvx2Runtime() noexcept
+{
+    static std::atomic<int> s_hasAvx2{-1};
+    const int cached = s_hasAvx2.load(std::memory_order_relaxed);
+    if (cached >= 0) {
+        return cached != 0;
+    }
+    bool detected = false;
+    int cpuInfo[4]{};
+    __cpuid(cpuInfo, 0);
+    if (cpuInfo[0] >= 7) {
+        __cpuid(cpuInfo, 1);
+        const bool hasOsxsave = (cpuInfo[2] & (1 << 27)) != 0;
+        const bool hasAvx = (cpuInfo[2] & (1 << 28)) != 0;
+        if (hasOsxsave && hasAvx) {
+            const unsigned long long xcr0 = _xgetbv(0u);
+            if ((xcr0 & 0x6ull) == 0x6ull) {
+                __cpuidex(cpuInfo, 7, 0);
+                detected = (cpuInfo[1] & (1 << 5)) != 0;
+            }
+        }
+    }
+    s_hasAvx2.store(detected ? 1 : 0, std::memory_order_relaxed);
+    return detected;
+}
+
+__declspec(noinline) void ZeroUpperAvx2NoInline() noexcept
+{
+    _mm256_zeroupper();
+}
+
+// 256-bit VMOVNTDQA streaming loop for 32B-aligned Write-Combined pages (>= 64B).
+// Bit-exact with the 4-lane SSE4.2 CRC32C schedule of HashAndProbePage / FastWb.
+__declspec(noinline) size_t HashAndProbeWcAvx2Loop(
+    const std::byte* data,
+    size_t bytes,
+    UINT64& h0,
+    UINT64& h1,
+    UINT64& h2,
+    UINT64& h3,
+    UINT64& orAccum) noexcept
+{
+    __m256i vOr256 = _mm256_setzero_si256();
+    size_t offset = 0u;
+    for (; bytes - offset >= 64u; offset += 64u) {
+        const __m256i y0 = _mm256_stream_load_si256(reinterpret_cast<const __m256i*>(data + offset));
+        const __m256i y1 = _mm256_stream_load_si256(reinterpret_cast<const __m256i*>(data + offset + 32u));
+        vOr256 = _mm256_or_si256(vOr256, _mm256_or_si256(y0, y1));
+        const __m128i v0 = _mm256_castsi256_si128(y0);
+        const __m128i v1 = _mm256_extracti128_si256(y0, 1);
+        const __m128i v2 = _mm256_castsi256_si128(y1);
+        const __m128i v3 = _mm256_extracti128_si256(y1, 1);
+        h0 = _mm_crc32_u64(h0, static_cast<UINT64>(_mm_cvtsi128_si64(v0)));
+        h1 = _mm_crc32_u64(h1, static_cast<UINT64>(_mm_extract_epi64(v0, 1)));
+        h2 = _mm_crc32_u64(h2, static_cast<UINT64>(_mm_cvtsi128_si64(v1)));
+        h3 = _mm_crc32_u64(h3, static_cast<UINT64>(_mm_extract_epi64(v1, 1)));
+        h0 = _mm_crc32_u64(h0, static_cast<UINT64>(_mm_cvtsi128_si64(v2)));
+        h1 = _mm_crc32_u64(h1, static_cast<UINT64>(_mm_extract_epi64(v2, 1)));
+        h2 = _mm_crc32_u64(h2, static_cast<UINT64>(_mm_cvtsi128_si64(v3)));
+        h3 = _mm_crc32_u64(h3, static_cast<UINT64>(_mm_extract_epi64(v3, 1)));
+    }
+    if (bytes - offset >= 32u) {
+        const __m256i y0 = _mm256_stream_load_si256(reinterpret_cast<const __m256i*>(data + offset));
+        vOr256 = _mm256_or_si256(vOr256, y0);
+        const __m128i v0 = _mm256_castsi256_si128(y0);
+        const __m128i v1 = _mm256_extracti128_si256(y0, 1);
+        h0 = _mm_crc32_u64(h0, static_cast<UINT64>(_mm_cvtsi128_si64(v0)));
+        h1 = _mm_crc32_u64(h1, static_cast<UINT64>(_mm_extract_epi64(v0, 1)));
+        h2 = _mm_crc32_u64(h2, static_cast<UINT64>(_mm_cvtsi128_si64(v1)));
+        h3 = _mm_crc32_u64(h3, static_cast<UINT64>(_mm_extract_epi64(v1, 1)));
+        offset += 32u;
+    }
+    const __m128i orLo = _mm256_castsi256_si128(vOr256);
+    const __m128i orHi = _mm256_extracti128_si256(vOr256, 1);
+    const __m128i orFold = _mm_or_si128(orLo, orHi);
+    orAccum |= static_cast<UINT64>(_mm_cvtsi128_si64(orFold)) |
+               static_cast<UINT64>(_mm_extract_epi64(orFold, 1));
+    _mm256_zeroupper();
+    return offset;
+}
+
+} // namespace
+#endif
+
 // Single-pass 64-bit hash and non-zero probe over a page buffer (WC streaming friendly).
 UINT64 HashAndProbePage(const std::byte* data, size_t bytes, bool& outHasNonZero) noexcept
 {
@@ -541,35 +687,122 @@ UINT64 HashAndProbePage(const std::byte* data, size_t bytes, bool& outHasNonZero
     UINT64 orAccum = 0ull;
     size_t offset = 0u;
 #if defined(_M_X64) || defined(__x86_64__)
-    __m128i vOr = _mm_setzero_si128();
-    pc_compat::uma_upload_detail::ForEachWcStreamBlock(
-        data,
-        bytes,
-        [&](SIZE_T /*blockOff*/, __m128i v0, __m128i v1, __m128i v2, __m128i v3) noexcept {
-            vOr = _mm_or_si128(vOr, _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3)));
-            h0 = _mm_crc32_u64(h0, static_cast<UINT64>(_mm_cvtsi128_si64(v0)));
-            h1 = _mm_crc32_u64(h1, static_cast<UINT64>(_mm_extract_epi64(v0, 1)));
-            h2 = _mm_crc32_u64(h2, static_cast<UINT64>(_mm_cvtsi128_si64(v1)));
-            h3 = _mm_crc32_u64(h3, static_cast<UINT64>(_mm_extract_epi64(v1, 1)));
-            h0 = _mm_crc32_u64(h0, static_cast<UINT64>(_mm_cvtsi128_si64(v2)));
-            h1 = _mm_crc32_u64(h1, static_cast<UINT64>(_mm_extract_epi64(v2, 1)));
-            h2 = _mm_crc32_u64(h2, static_cast<UINT64>(_mm_cvtsi128_si64(v3)));
-            h3 = _mm_crc32_u64(h3, static_cast<UINT64>(_mm_extract_epi64(v3, 1)));
-            offset += 64u;
-        },
-        [&](SIZE_T /*blockOff*/, __m128i v0, __m128i v1) noexcept {
-            vOr = _mm_or_si128(vOr, _mm_or_si128(v0, v1));
-            h0 = _mm_crc32_u64(h0, static_cast<UINT64>(_mm_cvtsi128_si64(v0)));
-            h1 = _mm_crc32_u64(h1, static_cast<UINT64>(_mm_extract_epi64(v0, 1)));
-            h2 = _mm_crc32_u64(h2, static_cast<UINT64>(_mm_cvtsi128_si64(v1)));
-            h3 = _mm_crc32_u64(h3, static_cast<UINT64>(_mm_extract_epi64(v1, 1)));
-            offset += 32u;
-        },
-        [&](const std::byte* /*tailPtr*/, SIZE_T tailOff, SIZE_T /*tailBytes*/) noexcept {
-            offset = tailOff;
-        });
-    orAccum |= static_cast<UINT64>(_mm_cvtsi128_si64(vOr)) |
-               static_cast<UINT64>(_mm_extract_epi64(vOr, 1));
+    if (bytes >= 64u && ((reinterpret_cast<uintptr_t>(data) & 31u) == 0u) && HasUmaAvx2Runtime()) {
+        offset = HashAndProbeWcAvx2Loop(data, bytes, h0, h1, h2, h3, orAccum);
+    } else {
+        __m128i vOr = _mm_setzero_si128();
+        pc_compat::uma_upload_detail::ForEachWcStreamBlock(
+            data,
+            bytes,
+            [&](SIZE_T /*blockOff*/, __m128i v0, __m128i v1, __m128i v2, __m128i v3) noexcept {
+                vOr = _mm_or_si128(vOr, _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3)));
+                h0 = _mm_crc32_u64(h0, static_cast<UINT64>(_mm_cvtsi128_si64(v0)));
+                h1 = _mm_crc32_u64(h1, static_cast<UINT64>(_mm_extract_epi64(v0, 1)));
+                h2 = _mm_crc32_u64(h2, static_cast<UINT64>(_mm_cvtsi128_si64(v1)));
+                h3 = _mm_crc32_u64(h3, static_cast<UINT64>(_mm_extract_epi64(v1, 1)));
+                h0 = _mm_crc32_u64(h0, static_cast<UINT64>(_mm_cvtsi128_si64(v2)));
+                h1 = _mm_crc32_u64(h1, static_cast<UINT64>(_mm_extract_epi64(v2, 1)));
+                h2 = _mm_crc32_u64(h2, static_cast<UINT64>(_mm_cvtsi128_si64(v3)));
+                h3 = _mm_crc32_u64(h3, static_cast<UINT64>(_mm_extract_epi64(v3, 1)));
+                offset += 64u;
+            },
+            [&](SIZE_T /*blockOff*/, __m128i v0, __m128i v1) noexcept {
+                vOr = _mm_or_si128(vOr, _mm_or_si128(v0, v1));
+                h0 = _mm_crc32_u64(h0, static_cast<UINT64>(_mm_cvtsi128_si64(v0)));
+                h1 = _mm_crc32_u64(h1, static_cast<UINT64>(_mm_extract_epi64(v0, 1)));
+                h2 = _mm_crc32_u64(h2, static_cast<UINT64>(_mm_cvtsi128_si64(v1)));
+                h3 = _mm_crc32_u64(h3, static_cast<UINT64>(_mm_extract_epi64(v1, 1)));
+                offset += 32u;
+            },
+            [&](const std::byte* /*tailPtr*/, SIZE_T tailOff, SIZE_T /*tailBytes*/) noexcept {
+                offset = tailOff;
+            });
+        orAccum |= static_cast<UINT64>(_mm_cvtsi128_si64(vOr)) |
+                   static_cast<UINT64>(_mm_extract_epi64(vOr, 1));
+    }
+    for (; bytes - offset >= 32u; offset += 32u) {
+        UINT64 w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
+        std::memcpy(&w0, data + offset, sizeof(w0));
+        std::memcpy(&w1, data + offset + 8u, sizeof(w1));
+        std::memcpy(&w2, data + offset + 16u, sizeof(w2));
+        std::memcpy(&w3, data + offset + 24u, sizeof(w3));
+        orAccum |= (w0 | w1 | w2 | w3);
+        h0 = _mm_crc32_u64(h0, w0);
+        h1 = _mm_crc32_u64(h1, w1);
+        h2 = _mm_crc32_u64(h2, w2);
+        h3 = _mm_crc32_u64(h3, w3);
+    }
+#else
+    for (; bytes - offset >= 32u; offset += 32u) {
+        UINT64 w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
+        std::memcpy(&w0, data + offset, sizeof(w0));
+        std::memcpy(&w1, data + offset + 8u, sizeof(w1));
+        std::memcpy(&w2, data + offset + 16u, sizeof(w2));
+        std::memcpy(&w3, data + offset + 24u, sizeof(w3));
+        orAccum |= (w0 | w1 | w2 | w3);
+        h0 = (h0 ^ w0) * 0x100000001B3ull;
+        h1 = (h1 ^ w1) * 0x100000001B3ull;
+        h2 = (h2 ^ w2) * 0x100000001B3ull;
+        h3 = (h3 ^ w3) * 0x100000001B3ull;
+    }
+#endif
+    UINT64 h = h0 ^
+               ((h1 << 13u) | (h1 >> 51u)) ^
+               ((h2 << 29u) | (h2 >> 35u)) ^
+               ((h3 << 47u) | (h3 >> 17u));
+    for (; bytes - offset >= sizeof(UINT64); offset += sizeof(UINT64)) {
+        UINT64 word = 0ull;
+        std::memcpy(&word, data + offset, sizeof(word));
+        orAccum |= word;
+        h ^= word;
+        h *= 0x100000001B3ull;
+        h ^= (h >> 32u);
+    }
+    for (; offset < bytes; ++offset) {
+        const UINT64 b = static_cast<UINT64>(std::to_integer<uint8_t>(data[offset]));
+        orAccum |= b;
+        h ^= b;
+        h *= 0x100000001B3ull;
+    }
+    h ^= (h >> 33u);
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= (h >> 33u);
+    outHasNonZero = (orAccum != 0ull);
+    return h;
+}
+
+// Bit-exact Write-Back counterpart of HashAndProbePage using direct 64-bit loads +
+// 4-lane hardware CRC32C (no MOVNTDQA / PEXTRQ port bottleneck on normal cached RAM).
+UINT64 HashAndProbePageFastWb(const std::byte* data, size_t bytes, bool& outHasNonZero) noexcept
+{
+    UINT64 h0 = 0xCBF29CE484222325ull ^ static_cast<UINT64>(bytes);
+    UINT64 h1 = 0x9E3779B97F4A7C15ull ^ static_cast<UINT64>(bytes);
+    UINT64 h2 = 0x517CC1B727220A95ull ^ static_cast<UINT64>(bytes);
+    UINT64 h3 = 0x94D049BB133111EBull ^ static_cast<UINT64>(bytes);
+    UINT64 orAccum = 0ull;
+    size_t offset = 0u;
+#if defined(_M_X64) || defined(__x86_64__)
+    for (; bytes - offset >= 64u; offset += 64u) {
+        UINT64 w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
+        UINT64 w4 = 0ull, w5 = 0ull, w6 = 0ull, w7 = 0ull;
+        std::memcpy(&w0, data + offset, sizeof(w0));
+        std::memcpy(&w1, data + offset + 8u, sizeof(w1));
+        std::memcpy(&w2, data + offset + 16u, sizeof(w2));
+        std::memcpy(&w3, data + offset + 24u, sizeof(w3));
+        std::memcpy(&w4, data + offset + 32u, sizeof(w4));
+        std::memcpy(&w5, data + offset + 40u, sizeof(w5));
+        std::memcpy(&w6, data + offset + 48u, sizeof(w6));
+        std::memcpy(&w7, data + offset + 56u, sizeof(w7));
+        orAccum |= (w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7);
+        h0 = _mm_crc32_u64(h0, w0);
+        h1 = _mm_crc32_u64(h1, w1);
+        h2 = _mm_crc32_u64(h2, w2);
+        h3 = _mm_crc32_u64(h3, w3);
+        h0 = _mm_crc32_u64(h0, w4);
+        h1 = _mm_crc32_u64(h1, w5);
+        h2 = _mm_crc32_u64(h2, w6);
+        h3 = _mm_crc32_u64(h3, w7);
+    }
     for (; bytes - offset >= 32u; offset += 32u) {
         UINT64 w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
         std::memcpy(&w0, data + offset, sizeof(w0));
@@ -622,7 +855,7 @@ UINT64 HashAndProbePage(const std::byte* data, size_t bytes, bool& outHasNonZero
 }
 
 __declspec(noinline) bool HashAndProbeCpuUmaRangeGuarded(
-    UINT64 cpuVa, size_t bytes, UINT64& outHash, bool& outHasNonZero) noexcept
+    UINT64 cpuVa, size_t bytes, UINT64& outHash, bool& outHasNonZero, bool fastWb) noexcept
 {
     outHash = 0ull;
     outHasNonZero = false;
@@ -630,14 +863,57 @@ __declspec(noinline) bool HashAndProbeCpuUmaRangeGuarded(
         return false;
     }
     __try {
-        outHash = HashAndProbePage(
-            reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(cpuVa)),
-            bytes,
-            outHasNonZero);
+        const auto* const ptr = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(cpuVa));
+        outHash = fastWb
+            ? HashAndProbePageFastWb(ptr, bytes, outHasNonZero)
+            : HashAndProbePage(ptr, bytes, outHasNonZero);
         return true;
     } __except (pc_compat::uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
+#if defined(_M_X64) || defined(__x86_64__)
+        if (!fastWb && HasUmaAvx2Runtime()) {
+            ZeroUpperAvx2NoInline();
+        }
+#endif
         outHash = 0ull;
         outHasNonZero = false;
+        return false;
+    }
+}
+
+__declspec(noinline) bool HashAndProbeBlockPagesGuarded(
+    UINT64 baseCpuVa,
+    size_t pageCount,
+    UINT64 lastPageBytes,
+    bool fastWb,
+    UINT64* outHashes) noexcept
+{
+    if (baseCpuVa < 0x10000ull || pageCount == 0u || pageCount > 16u || !outHashes || lastPageBytes == 0u) {
+        return false;
+    }
+    const UINT64 spanBytes = static_cast<UINT64>(pageCount - 1u) * kSubPageBytes + lastPageBytes;
+    if (spanBytes > UINTPTR_MAX - baseCpuVa) {
+        return false;
+    }
+    __try {
+        const auto* basePtr = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(baseCpuVa));
+        for (size_t i = 0u; i < pageCount; ++i) {
+            const size_t len = (i + 1u == pageCount)
+                ? static_cast<size_t>(lastPageBytes)
+                : static_cast<size_t>(kSubPageBytes);
+            const std::byte* p = basePtr + i * static_cast<size_t>(kSubPageBytes);
+            bool nz = false;
+            outHashes[i] = fastWb
+                ? HashAndProbePageFastWb(p, len, nz)
+                : HashAndProbePage(p, len, nz);
+            static_cast<void>(nz);
+        }
+        return true;
+    } __except (pc_compat::uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
+#if defined(_M_X64) || defined(__x86_64__)
+        if (!fastWb && HasUmaAvx2Runtime()) {
+            ZeroUpperAvx2NoInline();
+        }
+#endif
         return false;
     }
 }
@@ -722,7 +998,7 @@ bool InitializeBufferRecordLocked(
         rec.backingBytes == backingBytes;
     if (identityMatches) {
         if (isInPlaceHint && rec.domain != SyncDomain::InPlaceOrReadback) {
-            rec.domain = SyncDomain::InPlaceOrReadback;
+            rec.SetDomain(SyncDomain::InPlaceOrReadback);
             rec.bindlessSkipKind.store(1u, std::memory_order_release);
             rec.landed = true;
         }
@@ -737,12 +1013,14 @@ bool InitializeBufferRecordLocked(
             rec.nativeBuffer = nativeBuffer;
             rec.titleBaseAddr = titleBaseAddr;
             rec.backingBytes = backingBytes;
-            rec.domain = SyncDomain::InPlaceOrReadback;
+            rec.SetDomain(SyncDomain::InPlaceOrReadback);
             rec.bindlessSkipKind.store(1u, std::memory_order_release);
             rec.landed = true;
             rec.lazyRegistered = false;
             rec.syncedEpoch = 0ull;
-            rec.blockSyncedEpoch.clear();
+            rec.ClearBlockEpochs();
+            rec.ClearRoSummariesLocked();
+            rec.cpuPagesWriteCombined = true;
             rec.pageUploadedBits.clear();
             rec.roBlocks.clear();
             rec.subPageHashes.clear();
@@ -773,7 +1051,7 @@ bool InitializeBufferRecordLocked(
         rec.effectiveSpan = effectiveSpan;
         rec.cpuBaseAddr = 0ull;
         rec.xmemVadBase = 0ull;
-        rec.cachedXmemGen = 0ull;
+        rec.cachedXmemGen.store(0ull, std::memory_order_relaxed);
         rec.cachedStreamRemapEpoch = 0ull;
         rec.heapType = heap.Type;
         rec.isCpuWritableHeap = IsCpuWritableHeap(heap);
@@ -781,7 +1059,8 @@ bool InitializeBufferRecordLocked(
         rec.cachedNoGpuWriteEpoch.store(UINT64_MAX, std::memory_order_relaxed);
         rec.radixLeavesPreAllocated = false;
         rec.syncedEpoch = 0ull;
-        rec.blockSyncedEpoch.clear();
+        rec.ClearBlockEpochs();
+        rec.cpuPagesWriteCombined = true;
         rec.pageUploadedBits.clear();
         rec.nativeWwJournal = nullptr;
         rec.nativeWwEpoch = 0ull;
@@ -789,8 +1068,8 @@ bool InitializeBufferRecordLocked(
         rec.roBlocks.clear();
         rec.subPageHashes.clear();
         rec.subPageHashValidBits.clear();
-        rec.roSummaryAllCleanArmed = false;
-        rec.roSummaryFaultSeq = 0ull;
+        rec.ClearRoSummariesLocked();
+        rec.roSummaryFaultSeq.store(0ull, std::memory_order_relaxed);
         rec.roSummarySyncedEpoch = 0ull;
         rec.roSummaryFirstPage = 0ull;
         rec.roSummaryLastPage = 0ull;
@@ -800,35 +1079,44 @@ bool InitializeBufferRecordLocked(
         rec.roSummaryCanonLastPage = 0ull;
         rec.roSummaryAliasFirstPage = 0ull;
         rec.roSummaryAliasLastPage = 0ull;
-        rec.roSubSummaryValid = false;
         rec.roSubFirstBlk = 0u;
         rec.roSubLastBlk = 0u;
-        rec.roSubFaultSeq = 0ull;
+        rec.roSubFaultSeq.store(0ull, std::memory_order_relaxed);
         rec.roSubSyncedEpoch = 0ull;
         rec.roSubFirstPage = 0ull;
         rec.roSubLastPage = 0ull;
         rec.roSubPeerFirstPage = 0ull;
-        rec.xmemSectionEpoch = {};
-    rec.hasXmemSectionEpoch = false;
-    rec.roSubPeerLastPage = 0ull;
+        rec.roSubPeerLastPage = 0ull;
         rec.roSubCanonFirstPage = 0ull;
         rec.roSubCanonLastPage = 0ull;
         rec.roSubAliasFirstPage = 0ull;
         rec.roSubAliasLastPage = 0ull;
+        rec.roArmedSubsetFaultSeq.store(0ull, std::memory_order_relaxed);
+        rec.roArmedSubsetMinEpoch = 0ull;
+        rec.roArmedSubsetFirstPage = 0ull;
+        rec.roArmedSubsetLastPage = 0ull;
+        rec.roArmedSubsetPeerFirstPage = 0ull;
+        rec.roArmedSubsetPeerLastPage = 0ull;
+        rec.roArmedSubsetCanonFirstPage = 0ull;
+        rec.roArmedSubsetCanonLastPage = 0ull;
+        rec.roArmedSubsetAliasFirstPage = 0ull;
+        rec.roArmedSubsetAliasLastPage = 0ull;
+        rec.xmemSectionEpoch = {};
+        rec.hasXmemSectionEpoch = false;
 
         // Register native title span so Phase 6B GPU-RO MarkWritten clipping stays authoritative.
         pc_compat::GpuWrittenResourceTracker::Instance().RegisterNativeTitleSpan(
             nativeBuffer, titleBaseAddr, effectiveSpan);
 
         if (heap.Type == D3D12_HEAP_TYPE_READBACK) {
-            rec.domain = SyncDomain::InPlaceOrReadback;
+            rec.SetDomain(SyncDomain::InPlaceOrReadback);
             rec.bindlessSkipKind.store(1u, std::memory_order_release);
             rec.landed = true;
             rec.initialized.store(true, std::memory_order_release);
             return true;
         }
 
-        rec.domain = SyncDomain::Unclassified;
+        rec.SetDomain(SyncDomain::Unclassified);
         rec.bindlessSkipKind.store(0u, std::memory_order_release);
         rec.initialized.store(true, std::memory_order_release);
     }
@@ -863,9 +1151,9 @@ bool InitializeBufferRecordLocked(
         if (rec.effectiveSpan > kWholeBufferSyncCapBytes) {
             const UINT64 numBlocks64k =
                 (rec.effectiveSpan + kTitlePageBytes - 1ull) >> kLargePageShift;
-            rec.blockSyncedEpoch.assign(static_cast<size_t>(numBlocks64k), 0ull);
+            rec.AssignBlockEpochs(static_cast<size_t>(numBlocks64k), 0ull);
         } else {
-            rec.blockSyncedEpoch.clear();
+            rec.ClearBlockEpochs();
         }
     } catch (...) {
         return false;
@@ -917,11 +1205,17 @@ void CollectDeferredBufferRefsForLists(
 void ForgetDeferredRefsForList(const void* listKey) noexcept
 {
     ListDeferredRefRegistry::Instance().ForgetList(listKey);
+    if (listKey) {
+        g_listForgetEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+    }
 }
 
 void ForgetDeferredRefsForDevice(ID3D12Device* device) noexcept
 {
     ListDeferredRefRegistry::Instance().ForgetDevice(device);
+    if (device) {
+        g_listForgetEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+    }
 }
 
 class LiveStagingBlockRegistry final {
@@ -1372,6 +1666,7 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept
     ReleaseSRWLockExclusive(&shard.lock);
 
     if (removed) {
+        g_listForgetEpoch.fetch_add(1ull, std::memory_order_acq_rel);
         std::unique_lock<std::shared_mutex> stateLock(removed->syncMutex);
         if (!removed->roBlocks.empty() && removed->roBasePage >= 0x10000ull) {
             auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
@@ -1549,7 +1844,7 @@ void NoteGpuReadbackLandedIntoTitleRange(
                 try {
                     blockWasClean.assign(lastBlk - firstBlk + 1u, 0u);
                     for (size_t b = firstBlk; b <= lastBlk; ++b) {
-                        const UINT64 blkEp = rec->blockSyncedEpoch[b];
+                        const UINT64 blkEp = rec->EffectiveBlockEpoch(b);
                         if (blkEp == 0ull) {
                             continue;
                         }
@@ -1600,8 +1895,7 @@ void NoteGpuReadbackLandedIntoTitleRange(
     // Also clear roBlocks[b].armed on disarmed blocks so the next submit does not
     // misclassify our own MarkDirectStorageDirtyRange disarm as a CPU VEH fault.
     if (trackSelf && postEpoch > 0ull) {
-        rec->roSummaryAllCleanArmed = false;
-        rec->roSubSummaryValid = false;
+        rec->ClearRoSummariesLocked();
         if (wholeWasClean && rec->syncedEpoch < postEpoch) {
             rec->syncedEpoch = postEpoch;
         }
@@ -1630,12 +1924,19 @@ void NoteGpuReadbackLandedIntoTitleRange(
             }
         }
         if (!blockWasClean.empty()) {
+            bool anyAdvanced = false;
             for (size_t b = firstBlk; b <= lastBlk; ++b) {
                 if (blockWasClean[b - firstBlk] != 0u &&
                     b < rec->blockSyncedEpoch.size() &&
-                    rec->blockSyncedEpoch[b] < postEpoch) {
+                    rec->EffectiveBlockEpoch(b) < postEpoch) {
                     rec->blockSyncedEpoch[b] = postEpoch;
+                    anyAdvanced = true;
                 }
+            }
+            if (anyAdvanced) {
+                rec->RecomputeBlockMinChunks(
+                    firstBlk >> BufferSyncRecord::kBlockChunkShift,
+                    lastBlk >> BufferSyncRecord::kBlockChunkShift);
             }
         }
     }
@@ -1818,11 +2119,17 @@ bool FormatUmaBufferRefreshProfTelemetry(char* outBuf, size_t outBufBytes, doubl
     const UINT64 rbNotifyTicks = g_stats.profRbNotifyTicks.load(std::memory_order_relaxed);
     const UINT64 rbNotifyLockTicks = g_stats.profRbNotifyLockTicks.load(std::memory_order_relaxed);
     const UINT64 rbWrites32Ticks = g_stats.profRbWrites32Ticks.load(std::memory_order_relaxed);
+    const UINT64 syncColTicks = g_stats.profSyncCollectTicks.load(std::memory_order_relaxed);
+    const UINT64 syncL1Ticks = g_stats.profSyncLoop1Ticks.load(std::memory_order_relaxed);
+    const UINT64 syncL2Ticks = g_stats.profSyncLoop2Ticks.load(std::memory_order_relaxed);
+    const UINT64 hashWbPages = g_stats.profHashWbPages.load(std::memory_order_relaxed);
+    const UINT64 hashWcPages = g_stats.profHashWcPages.load(std::memory_order_relaxed);
     const auto rbSub = pc_compat::SnapshotPlacedBufferReadbackProfTicks();
     const int n = std::snprintf(
         outBuf, outBufBytes,
         "tblScan=%.2fms ww=%.2fms loop=%.2fms(ww=%.2fms) hash=%.2fms up=%.2fms cnt(wwCall=%llu wwSys=%llu roArm=%llu sh=%llu) "
-        "ro(arm=%.2fms fail=%llu reval=%.2fms) rb(pub=%.2fms[m=%.2f d=%.2f v=%.2f(da=%.2f id=%.2f vq=%.2f) w=%.2f] not=%.2fms nlk=%.2fms w32=%.2fms)",
+        "ro(arm=%.2fms fail=%llu reval=%.2fms) rb(pub=%.2fms[m=%.2f d=%.2f v=%.2f(da=%.2f id=%.2f vq=%.2f) w=%.2f] not=%.2fms nlk=%.2fms w32=%.2fms) "
+        "sync(col=%.2fms l1=%.2fms l2=%.2fms) hPages(wb=%llu wc=%llu)",
         static_cast<double>(s.profTblScanTicks) * msPerTick,
         static_cast<double>(s.profRangeWwTicks) * msPerTick,
         static_cast<double>(s.profRangeLoopTicks) * msPerTick,
@@ -1846,7 +2153,12 @@ bool FormatUmaBufferRefreshProfTelemetry(char* outBuf, size_t outBufBytes, doubl
         static_cast<double>(rbSub.writeTicks) * msPerTick,
         static_cast<double>(rbNotifyTicks) * msPerTick,
         static_cast<double>(rbNotifyLockTicks) * msPerTick,
-        static_cast<double>(rbWrites32Ticks) * msPerTick);
+        static_cast<double>(rbWrites32Ticks) * msPerTick,
+        static_cast<double>(syncColTicks) * msPerTick,
+        static_cast<double>(syncL1Ticks) * msPerTick,
+        static_cast<double>(syncL2Ticks) * msPerTick,
+        static_cast<unsigned long long>(hashWbPages),
+        static_cast<unsigned long long>(hashWcPages));
     if (n < 0 || static_cast<size_t>(n) >= outBufBytes) {
         outBuf[0] = 0;
         return false;

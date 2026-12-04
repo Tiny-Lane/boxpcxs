@@ -3673,6 +3673,69 @@ int main(int argc, char** argv) {
               profTicks.verifyIdentityTicks <= profTicks.verifyTicks + 1000000ull &&
               profTicks.verifyVqTicks <= profTicks.verifyTicks + 1000000ull);
         std::puts("PASS: Phase 12A differential PlacedBufferReadback::Publish verifies only touched pages (skips untouched gap pages)");
+
+        // Phase 13A: Zero-VirtualQuery ProbeWritablePages4kGuarded on MEM_PRIVATE targets:
+        // (1) Capturing while RO-guard armed (PAGE_READONLY) disarms and publishes cleanly.
+        // (2) Non-RO-guard PAGE_READONLY on 2nd 4 KiB subpage rejects full writeback cleanly.
+        if (ScarlettReadOnlyPageGuard::IsEnabled()) {
+            Allocation roPool;
+            constexpr SIZE_T kRoPoolPages = 16u;
+            roPool.ptr = static_cast<uint8_t*>(
+                VirtualAlloc(nullptr, kRoPoolPages * 65536u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            CHECK(roPool.ptr != nullptr);
+            auto& roGuard13a = ScarlettReadOnlyPageGuard::SharedInstance();
+            uint8_t* roPtr = roPool.ptr;
+            for (SIZE_T pg = 0u; pg < kRoPoolPages; ++pg) {
+                uint8_t* const cand = roPool.ptr + pg * 65536u;
+                const auto st = roGuard13a.QueryPageState(reinterpret_cast<uint64_t>(cand));
+                if (st.faultCount == 0u && !st.armed && !st.backedOff && !st.faultCooldownActive) {
+                    roPtr = cand;
+                    break;
+                }
+            }
+            const uint64_t roTitleVa = reinterpret_cast<uint64_t>(roPtr);
+            uint64_t armedEp = 0ull;
+            CHECK(roGuard13a.TryArmPage(roTitleVa, 0ull, ScarlettReadOnlyPageGuard::kUnknownPfnSlot, armedEp));
+            auto roRegistry = ScarlettResourceAddressRegistry::Create();
+            CHECK(roRegistry != nullptr);
+            ComPtr<ID3D12Resource> roProxy;
+            CHECK(SUCCEEDED(ScarlettResource::Wrap(
+                gapNative.Get(), roTitleVa, 65536u, true,
+                IID_PPV_ARGS(roProxy.GetAddressOf()), roRegistry)));
+            PlacedBufferReadback roRb = gapRb;
+            roRb.titleBuffer = roProxy;
+            roRb.titleBacking = roPtr;
+            roRb.destinationOffset = 0ull;
+            roRb.titlePitch = roRb.rowBytes = 12u;
+            roRb.hostFootprint = {12u, {DXGI_FORMAT_UNKNOWN, 12u, 1u, 1u, 12u}};
+            uint32_t roSlab[6] = {0u, 0u, 0u, 0x13A00001u, 0u, 0x13A00002u};
+            CHECK(roRb.CaptureMappingGeneration());
+            CHECK(roRb.Publish(nullptr, nullptr, nullptr,
+                               reinterpret_cast<const std::byte*>(roSlab)) == S_OK);
+            uint32_t roGot[3]{};
+            std::memcpy(roGot, roPtr, sizeof(roGot));
+            CHECK(roGot[0] == 0x13A00001u && roGot[1] == 0u && roGot[2] == 0x13A00002u);
+            roGuard13a.DisarmRange(roTitleVa, 65536u);
+        }
+        gapRb.destinationOffset = 4096ull - 4ull;
+        gapRb.titlePitch = gapRb.rowBytes = 12u;
+        gapRb.hostFootprint = {12u, {DXGI_FORMAT_UNKNOWN, 12u, 1u, 1u, 12u}};
+        uint32_t subBefore[3] = {0x10u, 0x20u, 0x30u};
+        uint32_t subSlab[6] = {0x10u, 0x20u, 0x30u, 0x99u, 0x20u, 0x88u};
+        std::memcpy(gapTitle.ptr + 4092u, subBefore, sizeof(subBefore));
+        CHECK(gapRb.CaptureMappingGeneration());
+        CHECK(VirtualProtect(gapTitle.ptr + 4096u, 4096u, PAGE_READONLY, &oldProt));
+        CHECK(gapRb.Publish(nullptr, nullptr, nullptr,
+                            reinterpret_cast<const std::byte*>(subSlab)) == S_FALSE);
+        uint32_t subAfter[3]{};
+        std::memcpy(subAfter, gapTitle.ptr + 4092u, sizeof(subAfter));
+        CHECK(subAfter[0] == 0x10u && subAfter[1] == 0x20u && subAfter[2] == 0x30u);
+        CHECK(VirtualProtect(gapTitle.ptr + 4096u, 4096u, oldProt, &oldProt));
+        CHECK(gapRb.Publish(nullptr, nullptr, nullptr,
+                            reinterpret_cast<const std::byte*>(subSlab)) == S_OK);
+        std::memcpy(subAfter, gapTitle.ptr + 4092u, sizeof(subAfter));
+        CHECK(subAfter[0] == 0x99u && subAfter[1] == 0x20u && subAfter[2] == 0x88u);
+        std::puts("PASS: Phase 13A zero-VirtualQuery MEM_PRIVATE ProbeWritablePages4kGuarded verified");
     }
     return 0;
 }

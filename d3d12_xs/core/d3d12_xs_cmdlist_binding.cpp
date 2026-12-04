@@ -5,6 +5,7 @@
 #include "binding/cmdlist_binding_internal.h"
 #include "binding/pre_resolved_binding.h"
 #include "binding/compute_pso_demand.h"
+#include "cmdlist/cmdlist_core_internal.h"
 #include "translated_gfx/translated_gfx_internal.h"
 #include "../translated/compute_resource_access.h"
 #include "uma/uma_buffer_refresh.h"
@@ -12,6 +13,7 @@
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../hwrt/scarlett_hwrt.h"
 #include "../uma_upload/uma_upload_memory.h"
+#include "../scarlett_gpu_written_tracker.h"
 #include "../scarlett_sync_diagnostics.h"
 
 #include <bit>
@@ -84,6 +86,442 @@ bool ResolveComputeTableTlasTitleVa(
         return true;
     }
     return false;
+}
+
+void RecordCsUavDiagIfTargetFrame(
+    ScarlettCommandList* self,
+    ID3D12GraphicsCommandList* desktop,
+    const pc_compat::translated_shader_cache::TranslatedComputePlan& plan,
+    const pc_compat::scarlett_compute::ComputeResourceAccess& access,
+    const OptTranslatedComputeExec& execIn,
+    UINT groupsX,
+    UINT groupsY,
+    UINT groupsZ,
+    bool indexesGlobalHeap,
+    bool hasUnknownBufferWrites,
+    bool isComputeQueueList,
+    std::span<ID3D12Resource* const> uavBarrierResources,
+    std::span<const TextureViewAccess> textureViews,
+    std::span<const pc_compat::scarlett_compute::ResolvedRootGpuVa> resolvedVas,
+    std::span<const OptResolvedTableInfo> dispatchTables) noexcept
+try
+{
+    if (!gbuffer_pipeline_diag::IsEnabled()) [[likely]] {
+        return;
+    }
+    if (!self || !desktop || (!access.mayWriteBufferUav && !access.mayWriteTextureUav)) {
+        return;
+    }
+    const UINT cur3dFrame = self->activePassShared
+        ? static_cast<UINT>(self->activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed) + 1u)
+        : 0u;
+    if (cur3dFrame != gbuffer_pipeline_diag::Target3dFrame()) {
+        return;
+    }
+    if (desktop->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
+        return;
+    }
+    ComPtr<ID3D12Device> devHold;
+    ID3D12Device* dev = self->cachedDesktopDevice.Get();
+    if (!dev) {
+        if (FAILED(desktop->GetDevice(IID_PPV_ARGS(devHold.GetAddressOf()))) || !devHold) {
+            return;
+        }
+        dev = devHold.Get();
+    }
+    auto* const lease = gbuffer_pipeline_diag::ActiveLeaseMap::Instance().GetOrCreate(
+        self, self->recordingGeneration, dev, cur3dFrame, /*allowPipelineStats=*/!isComputeQueueList);
+    if (!lease) {
+        return;
+    }
+    cmdlist_core_detail::FlushPendingBarriersIfAny(self);
+
+    uint64_t csSha64 = 0ull;
+    std::memcpy(&csSha64, plan.sourceSha256.data(), sizeof(csSha64));
+    const bool isIndirect = execIn.isIndirect;
+
+    auto peekTitleVa = [&](ID3D12Resource* res) noexcept -> uint64_t {
+        if (!res || !self->resourceRegistry) {
+            return 0ull;
+        }
+        pc_compat::ScarlettResourceAddressRegistry::SpanMetadata sm{};
+        return self->resourceRegistry->TryPeekByNativeMetadata(res, sm) ? sm.baseAddress : 0ull;
+    };
+
+    UINT capturedBufs = 0u;
+    if (access.mayWriteBufferUav) {
+        for (ID3D12Resource* res : uavBarrierResources) {
+            if (!res || capturedBufs >= 4u) {
+                continue;
+            }
+            const auto d = res->GetDesc();
+            if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+                continue;
+            }
+            D3D12_HEAP_PROPERTIES hp{};
+            const bool hasHp = SUCCEEDED(res->GetHeapProperties(&hp, nullptr));
+            if (hasHp && hp.Type == D3D12_HEAP_TYPE_READBACK) {
+                continue;
+            }
+            const bool isUpload = hasHp &&
+                (hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE_GPU_UPLOAD);
+            if (!self->computeRecording.RetainExternalObject(res)) {
+                continue;
+            }
+            gbuffer_pipeline_diag::CsUavMeta m{};
+            m.csSha64 = csSha64;
+            m.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res));
+            m.widthBytes = d.Width;
+            m.height = 1u;
+            m.groupsX = groupsX;
+            m.groupsY = groupsY;
+            m.groupsZ = groupsZ;
+            m.isIndirect = isIndirect;
+            m.isTexture = false;
+            m.usesDirectHeap = indexesGlobalHeap;
+            m.hasUnknownBufWrites = hasUnknownBufferWrites;
+            m.titleBaseVa = peekTitleVa(res);
+            const auto curState = isUpload
+                ? D3D12_RESOURCE_STATE_GENERIC_READ
+                : self->computeRecording.UmaPoolStateBeforeCopy(res);
+            (void)lease->RecordCsUavSnapshot(
+                desktop, m, res, curState, isUpload,
+                !isUpload && ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0));
+            ++capturedBufs;
+        }
+        if (capturedBufs == 0u && indexesGlobalHeap) {
+            gbuffer_pipeline_diag::CsUavMeta m{};
+            m.csSha64 = csSha64;
+            m.groupsX = groupsX;
+            m.groupsY = groupsY;
+            m.groupsZ = groupsZ;
+            m.isIndirect = isIndirect;
+            m.isTexture = false;
+            m.usesDirectHeap = true;
+            m.hasUnknownBufWrites = hasUnknownBufferWrites;
+            (void)lease->RecordCsUavSnapshot(desktop, m, nullptr, D3D12_RESOURCE_STATE_COMMON, false, false);
+        }
+    }
+
+    bool anyR32TexUav = false;
+    if (access.mayWriteTextureUav) {
+        UINT capturedTex = 0u;
+        for (const auto& tv : textureViews) {
+            if (!tv.write || !tv.resource || capturedTex >= 4u) {
+                continue;
+            }
+            ID3D12Resource* const res = tv.resource.Get();
+            const auto d = res->GetDesc();
+            if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                continue;
+            }
+            if (d.Format == DXGI_FORMAT_R32_TYPELESS ||
+                d.Format == DXGI_FORMAT_R32_FLOAT ||
+                d.Format == DXGI_FORMAT_R16_FLOAT) {
+                anyR32TexUav = true;
+            }
+            if (!self->computeRecording.RetainExternalObject(res)) {
+                continue;
+            }
+            gbuffer_pipeline_diag::CsUavMeta m{};
+            m.csSha64 = csSha64;
+            m.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res));
+            m.widthBytes = d.Width;
+            m.height = d.Height;
+            m.groupsX = groupsX;
+            m.groupsY = groupsY;
+            m.groupsZ = groupsZ;
+            m.format = static_cast<uint16_t>(d.Format);
+            m.mipLevels = d.MipLevels;
+            m.mipSlice = static_cast<uint8_t>((std::min)(tv.firstMip, 255u));
+            m.isIndirect = isIndirect;
+            m.isTexture = true;
+            m.usesDirectHeap = indexesGlobalHeap;
+            m.hasUnknownBufWrites = hasUnknownBufferWrites;
+            m.titleBaseVa = peekTitleVa(res);
+            (void)lease->RecordCsUavSnapshot(
+                desktop, m, res, D3D12_RESOURCE_STATE_COMMON, false, false);
+            ++capturedTex;
+        }
+    }
+
+    const bool wantCsInputs =
+        (isIndirect && access.mayWriteBufferUav) ||
+        anyR32TexUav ||
+        (access.mayWriteBufferUav && !uavBarrierResources.empty() && indexesGlobalHeap);
+    if (!wantCsInputs || lease->HasCsInputSha(csSha64)) {
+        return;
+    }
+
+    if (isIndirect && execIn.argBuffer) {
+        ID3D12Resource* const argRes = execIn.argBuffer;
+        const auto d = argRes->GetDesc();
+        D3D12_HEAP_PROPERTIES hp{};
+        const bool hasHp = SUCCEEDED(argRes->GetHeapProperties(&hp, nullptr));
+        const bool isReadback = hasHp && (hp.Type == D3D12_HEAP_TYPE_READBACK);
+        const bool isUpload = hasHp &&
+            (hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE_GPU_UPLOAD);
+        if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !isReadback &&
+            execIn.argOffset < d.Width &&
+            self->computeRecording.RetainExternalObject(argRes)) {
+            gbuffer_pipeline_diag::CsInputMeta im{};
+            im.csSha64 = csSha64;
+            im.kind = gbuffer_pipeline_diag::CsInputKind::IndArg;
+            im.slotIndex = execIn.maxCount;
+            im.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(argRes));
+            im.titleVa = peekTitleVa(argRes);
+            const auto argState = isUpload
+                ? D3D12_RESOURCE_STATE_GENERIC_READ
+                : D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+            (void)lease->RecordCsInputBufSnapshot(
+                desktop, im, argRes, execIn.argOffset, argState, isUpload, false);
+        }
+    }
+
+    UINT capturedRootBufs = 0u;
+    const size_t rootCount = (std::min)(plan.rootDescriptors.size(), resolvedVas.size());
+    for (size_t i = 0u; i < rootCount && capturedRootBufs < 4u; ++i) {
+        const auto& rd = plan.rootDescriptors[i];
+        if (rd.paramType != D3D12_ROOT_PARAMETER_TYPE_CBV &&
+            rd.paramType != D3D12_ROOT_PARAMETER_TYPE_SRV) {
+            continue;
+        }
+        if (pc_compat::translated_shader_cache::IsHwRtTlasRootSlot(rd.titleSlot)) {
+            continue;
+        }
+        ID3D12Resource* const res = resolvedVas[i].resource.Get();
+        if (!res) {
+            continue;
+        }
+        const auto d = res->GetDesc();
+        if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            continue;
+        }
+        D3D12_HEAP_PROPERTIES hp{};
+        const bool hasHp = SUCCEEDED(res->GetHeapProperties(&hp, nullptr));
+        if (hasHp && hp.Type == D3D12_HEAP_TYPE_READBACK) {
+            continue;
+        }
+        const bool isUpload = hasHp &&
+            (hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE_GPU_UPLOAD);
+        const UINT64 baseVa = res->GetGPUVirtualAddress();
+        if (baseVa == 0ull || resolvedVas[i].gpuVirtualAddress < baseVa) {
+            continue;
+        }
+        const UINT64 byteOffset = resolvedVas[i].gpuVirtualAddress - baseVa;
+        if (byteOffset >= d.Width || !self->computeRecording.RetainExternalObject(res)) {
+            continue;
+        }
+        gbuffer_pipeline_diag::CsInputMeta im{};
+        im.csSha64 = csSha64;
+        im.kind = (rd.paramType == D3D12_ROOT_PARAMETER_TYPE_CBV)
+            ? gbuffer_pipeline_diag::CsInputKind::RootCbv
+            : gbuffer_pipeline_diag::CsInputKind::RootSrv;
+        im.slotIndex = rd.titleSlot;
+        im.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res));
+        if (rd.titleSlot < pc_compat::scarlett_compute::ComputeCommandRecording::kMaxTitleRootParams) {
+            im.titleVa = self->computeRecording.GetStagedRootDescriptor(rd.titleSlot).titleVa;
+        }
+        if (im.titleVa == 0ull) {
+            im.titleVa = peekTitleVa(res);
+        }
+        const auto curState = isUpload
+            ? D3D12_RESOURCE_STATE_GENERIC_READ
+            : self->computeRecording.UmaPoolStateBeforeCopy(res);
+        if (lease->RecordCsInputBufSnapshot(
+                desktop, im, res, byteOffset, curState, isUpload,
+                !isUpload && ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0))) {
+            ++capturedRootBufs;
+        }
+    }
+
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    const Bridge* const descriptors = self->descriptors.get();
+    UINT capturedTableCbvs = 0u;
+    UINT capturedTableBufSrvs = 0u;
+    UINT capturedTableTexSrvs = 0u;
+    std::array<ID3D12Resource*, 8u> seenTexInputs{};
+    UINT seenTexCount = 0u;
+    auto markSeenTex = [&](ID3D12Resource* r) noexcept -> bool {
+        for (UINT k = 0u; k < seenTexCount; ++k) {
+            if (seenTexInputs[k] == r) {
+                return false;
+            }
+        }
+        if (seenTexCount < seenTexInputs.size()) {
+            seenTexInputs[seenTexCount++] = r;
+        }
+        return true;
+    };
+
+    UINT scannedTables = 0u;
+    for (size_t ti = 0u; ti < dispatchTables.size() && scannedTables < 4u; ++ti) {
+        const auto& dt = dispatchTables[ti];
+        if (dt.isSampler || dt.titleHandle < 0x10000ull || dt.resolvedCount == 0u) {
+            continue;
+        }
+        ++scannedTables;
+        const UINT tableTag = static_cast<UINT>(ti) << 16u;
+        const UINT scanSlots = (std::min)(dt.resolvedCount, 32u);
+        std::array<Bridge::CpuMirrorToken, 32u> toks{};
+        if (!CopyTitleTableBytes(
+                toks.data(),
+                reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(dt.titleHandle)),
+                static_cast<SIZE_T>(scanSlots) * sizeof(Bridge::CpuMirrorToken))) {
+            continue;
+        }
+        for (UINT s = 0u; s < scanSlots; ++s) {
+            if (capturedTableCbvs >= 4u && capturedTableBufSrvs >= 4u && capturedTableTexSrvs >= 4u) {
+                break;
+            }
+            const auto& tok = toks[s];
+            if (tok.magic != Bridge::kCpuMirrorTokenMagic) {
+                continue;
+            }
+            if (Bridge::IsValidCbvMirrorToken(tok)) {
+                if (capturedTableCbvs < 4u && tok.cbv.titleAddr >= 0x10000ull && tok.cbv.titleSize > 0u) {
+                    uint8_t cbvBytes[64]{};
+                    const UINT wantBytes = (std::min)(tok.cbv.titleSize, 64u);
+                    if (pc_compat::uma_upload_detail::CopyUmaBytesGuarded(
+                            reinterpret_cast<const void*>(static_cast<uintptr_t>(tok.cbv.titleAddr)),
+                            cbvBytes, wantBytes)) {
+                        gbuffer_pipeline_diag::CsInputMeta im{};
+                        im.csSha64 = csSha64;
+                        im.kind = gbuffer_pipeline_diag::CsInputKind::TableCbv;
+                        im.slotIndex = tableTag | s;
+                        im.titleVa = tok.cbv.titleAddr;
+                        im.widthBytes = tok.cbv.titleSize;
+                        im.height = 1u;
+                        if (lease->RecordCsInputCpuSnapshot(im, cbvBytes, wantBytes)) {
+                            ++capturedTableCbvs;
+                        }
+                    }
+                }
+                continue;
+            }
+            if (!descriptors) {
+                continue;
+            }
+            Bridge::CpuMirrorToken effectiveTok = tok;
+            if (Bridge::IsPendingRawToken(tok)) {
+                Bridge::PendingRawMaterializeResult matRes{};
+                if (descriptors->ResolvePendingRawTokenForExternal(tok, effectiveTok, &matRes) &&
+                    matRes.ok && matRes.isNull) {
+                    continue;
+                }
+            }
+            const uint8_t kind = static_cast<uint8_t>(effectiveTok.kindAndGen & 0xFu);
+            if (kind != Bridge::kCpuMirrorKindSrv && kind != Bridge::kCpuMirrorKindLazySrv) {
+                continue;
+            }
+            D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+            ComPtr<ID3D12Resource> srvRes;
+            descriptors->InspectCpuMirrorSrv(effectiveTok, srvDesc, srvRes);
+            if (!srvRes) {
+                continue;
+            }
+            if (srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && capturedTableBufSrvs < 4u) {
+                const auto d = srvRes->GetDesc();
+                if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+                    continue;
+                }
+                D3D12_HEAP_PROPERTIES hp{};
+                const bool hasHp = SUCCEEDED(srvRes->GetHeapProperties(&hp, nullptr));
+                if (hasHp && hp.Type == D3D12_HEAP_TYPE_READBACK) {
+                    continue;
+                }
+                const bool isUpload = hasHp &&
+                    (hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE_GPU_UPLOAD);
+                UINT64 byteOffset = 0ull;
+                if ((srvDesc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0) {
+                    byteOffset = srvDesc.Buffer.FirstElement * 4ull;
+                } else if (srvDesc.Buffer.StructureByteStride > 0u) {
+                    byteOffset = srvDesc.Buffer.FirstElement * static_cast<UINT64>(srvDesc.Buffer.StructureByteStride);
+                } else if (srvDesc.Buffer.FirstElement != 0ull) {
+                    continue;
+                }
+                if (byteOffset >= d.Width || !self->computeRecording.RetainExternalObject(srvRes.Get())) {
+                    continue;
+                }
+                gbuffer_pipeline_diag::CsInputMeta im{};
+                im.csSha64 = csSha64;
+                im.kind = gbuffer_pipeline_diag::CsInputKind::TableBufSrv;
+                im.slotIndex = tableTag | s;
+                im.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(srvRes.Get()));
+                im.titleVa = peekTitleVa(srvRes.Get());
+                im.srvFormat = static_cast<uint16_t>(srvDesc.Format);
+                const auto curState = isUpload
+                    ? D3D12_RESOURCE_STATE_GENERIC_READ
+                    : self->computeRecording.UmaPoolStateBeforeCopy(srvRes.Get());
+                if (lease->RecordCsInputBufSnapshot(
+                        desktop, im, srvRes.Get(), byteOffset, curState, isUpload,
+                        !isUpload && ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0))) {
+                    ++capturedTableBufSrvs;
+                }
+            } else if (srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D && capturedTableTexSrvs < 4u) {
+                const auto d = srvRes->GetDesc();
+                if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+                    d.SampleDesc.Count != 1u ||
+                    (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
+                    d.MipLevels == 0u ||
+                    !markSeenTex(srvRes.Get()) ||
+                    !self->computeRecording.RetainExternalObject(srvRes.Get())) {
+                    continue;
+                }
+                gbuffer_pipeline_diag::CsInputMeta im{};
+                im.csSha64 = csSha64;
+                im.kind = gbuffer_pipeline_diag::CsInputKind::TableTexSrv;
+                im.slotIndex = tableTag | s;
+                im.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(srvRes.Get()));
+                im.titleVa = peekTitleVa(srvRes.Get());
+                const UINT detMip = (std::min)(srvDesc.Texture2D.MostDetailedMip, UINT{d.MipLevels} - 1u);
+                im.mipSlice = static_cast<uint8_t>((std::min)(detMip, 255u));
+                if (lease->RecordCsInputTexSnapshot(
+                        desktop, im, srvRes.Get(), srvDesc.Format, D3D12_RESOURCE_STATE_COMMON)) {
+                    ++capturedTableTexSrvs;
+                }
+            }
+        }
+    }
+
+    for (const auto& tv : textureViews) {
+        if (capturedTableTexSrvs >= 4u) {
+            break;
+        }
+        if (tv.write || !tv.resource) {
+            continue;
+        }
+        ID3D12Resource* const res = tv.resource.Get();
+        const auto d = res->GetDesc();
+        if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            d.SampleDesc.Count != 1u ||
+            (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
+            d.MipLevels == 0u) {
+            continue;
+        }
+        if (d.Format != DXGI_FORMAT_R32_TYPELESS &&
+            d.Format != DXGI_FORMAT_R32_FLOAT &&
+            d.Format != DXGI_FORMAT_R16_FLOAT) {
+            continue;
+        }
+        if (!markSeenTex(res) || !self->computeRecording.RetainExternalObject(res)) {
+            continue;
+        }
+        gbuffer_pipeline_diag::CsInputMeta im{};
+        im.csSha64 = csSha64;
+        im.kind = gbuffer_pipeline_diag::CsInputKind::TableTexSrv;
+        const UINT mip = (std::min)(tv.firstMip, UINT{d.MipLevels} - 1u);
+        im.slotIndex = 0xFFFF0000u | mip;
+        im.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res));
+        im.titleVa = peekTitleVa(res);
+        im.mipSlice = static_cast<uint8_t>((std::min)(mip, 255u));
+        if (lease->RecordCsInputTexSnapshot(
+                desktop, im, res, d.Format, D3D12_RESOURCE_STATE_COMMON)) {
+            ++capturedTableTexSrvs;
+        }
+    }
+}
+catch (...) {
 }
 
 bool TryRecordTranslatedComputeOptimized(
@@ -1036,6 +1474,52 @@ bool TryRecordTranslatedComputeOptimized(
                 if (!scan.valid && tableMayAccessUav) anyUnscannedViewTable = true;
                 recordViewAccess(titleHandle, resolvedCount, scan, preScannedTokens,
                     tableMayAccessTextureSrv, tableMayAccessUav);
+                if (tableMayAccessUav && scan.valid && !scan.uavTokens.empty()) {
+                    auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
+                    const uint64_t curReclaim = tracker.CpuReclaimEpoch();
+                    if (curReclaim != 0ull) {
+                        struct ReclaimSeenEntry {
+                            UINT64 handle = 0ull;
+                            UINT count = 0u;
+                            uint64_t reclaimEpoch = 0ull;
+                        };
+                        static thread_local std::array<ReclaimSeenEntry, 32u> s_reclaimSeen{};
+                        static thread_local uint32_t s_reclaimVictim = 0u;
+                        bool alreadyMarked = false;
+                        for (const auto& e : s_reclaimSeen) {
+                            if (e.handle == titleHandle && e.count == resolvedCount &&
+                                e.reclaimEpoch == curReclaim) {
+                                alreadyMarked = true;
+                                break;
+                            }
+                        }
+                        if (!alreadyMarked) {
+                            for (const auto& uavTok : scan.uavTokens) {
+                                ComPtr<ID3D12Resource> uavRes;
+                                bool isNull = false;
+                                D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+                                if (pc_compat::scarlett_compute::ResolveComputeUavTokenResource(
+                                        descriptors, uavTok, uavRes, isNull, &uavDesc) &&
+                                    !isNull && uavRes &&
+                                    uavDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+                                    tracker.MarkUavWritten(uavRes.Get(), &uavDesc);
+                                }
+                            }
+                            bool updated = false;
+                            for (auto& e : s_reclaimSeen) {
+                                if (e.handle == titleHandle && e.count == resolvedCount) {
+                                    e.reclaimEpoch = curReclaim;
+                                    updated = true;
+                                    break;
+                                }
+                            }
+                            if (!updated) {
+                                s_reclaimSeen[s_reclaimVictim++ & 31u] =
+                                    ReclaimSeenEntry{titleHandle, resolvedCount, curReclaim};
+                            }
+                        }
+                    }
+                }
                 if (isDirectVis && (tableMayAccessUav || tableMayAccessTextureSrv)) {
                     addDirectUavShadowTable(titleHandle, resolvedCount);
                 }
@@ -1666,6 +2150,17 @@ bool TryRecordTranslatedComputeOptimized(
             if (texture.write) pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(texture.resource.Get());
         }
     }
+    if (access.mayWriteBufferUav) {
+        auto& gpuTracker = pc_compat::GpuWrittenResourceTracker::Instance();
+        for (ID3D12Resource* const bufUav : uavBarrierResources) {
+            if (bufUav) {
+                gpuTracker.AdvanceWriteEpoch(bufUav);
+            }
+        }
+        if (hasUnknownBufferWrites) {
+            gpuTracker.InvalidateUnknownWrites();
+        }
+    }
     self->RestoreTextureStates();
     if (deferPostDispatchUav) {
         self->EnqueuePostDispatchUavBarriers(uavBarrierResources, needsGlobalUavBarrier);
@@ -1739,6 +2234,16 @@ bool TryRecordTranslatedComputeOptimized(
     if (umaRestoreCount > 0u) {
         self->computeRecording.RestoreTranslatedUmaPoolBarriers(
             desktop, umaRestoreResources, umaRestoreCount);
+    }
+    if (gbuffer_pipeline_diag::IsEnabled()) [[unlikely]] {
+        RecordCsUavDiagIfTargetFrame(
+            self, desktop, plan, access, execIn, groupsX, groupsY, groupsZ,
+            indexesGlobalHeap, hasUnknownBufferWrites,
+            isComputeQueueList, uavBarrierResources, textureViews,
+            std::span<const pc_compat::scarlett_compute::ResolvedRootGpuVa>(
+                resolvedVas.data(), plan.rootDescriptors.size()),
+            std::span<const OptResolvedTableInfo>(
+                dispatchTables.data(), dispatchTableCount));
     }
 
     state.bindFilterEpoch = nativeBindEpoch;

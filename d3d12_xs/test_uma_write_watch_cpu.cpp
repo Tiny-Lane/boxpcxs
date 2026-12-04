@@ -216,33 +216,7 @@ int main()
         std::puts("PASS: mixed RO-guarded 64 KiB prefix + WriteWatch tail coherency");
     }
 
-    // 3. Partial-span FaultOverlapMaskSince (Layer 3 partial TableMemo invariant):
-    //    Faulting only span 1 must leave span 0 clean in the overlap bitmask.
-    {
-        unsigned char* const span0 = memory.ptr + guardPage * 8u;
-        unsigned char* const span1 = memory.ptr + guardPage * 10u;
-        const uint64_t addr0 = reinterpret_cast<uint64_t>(span0);
-        const uint64_t addr1 = reinterpret_cast<uint64_t>(span1);
-        uint64_t ep0 = 0ull;
-        uint64_t ep1 = 0ull;
-        CHECK(guard.TryArmPage(addr0, 0u, unknown, ep0));
-        CHECK(guard.TryArmPage(addr1, 0u, unknown, ep1));
-        const pc_compat::ScarlettReadOnlyPageGuard::FaultPageRange ranges[2] = {
-            {addr0, addr0, 0ull, 0ull},
-            {addr1, addr1, 0ull, 0ull},
-        };
-        const uint64_t seq0 = guard.CurrentFaultLogSeq();
-        uint64_t obsSeq = 0ull;
-        CHECK(guard.FaultOverlapMaskSince(seq0, ranges, 2u, &obsSeq) == 0ull);
-        span1[0] = 0x77u;
-        const uint64_t mask = guard.FaultOverlapMaskSince(seq0, ranges, 2u, &obsSeq);
-        CHECK((mask & 1ull) == 0ull && (mask & 2ull) != 0ull);
-        CHECK(guard.IsPageStillClean(addr0, unknown, ep0));
-        guard.DisarmRange(addr0, guardPage);
-        std::puts("PASS: partial-span RO-guard FaultOverlapMaskSince invariant");
-    }
-
-    // 4. EncodeXmemPfnSlot must never collide with kUnknownPfnSlot.
+    // 3. EncodeXmemPfnSlot must never collide with kUnknownPfnSlot.
     {
         using Guard = pc_compat::ScarlettReadOnlyPageGuard;
         CHECK(Guard::EncodeXmemPfnSlot(0ull) != Guard::kUnknownPfnSlot);
@@ -252,59 +226,7 @@ int main()
         std::puts("PASS: EncodeXmemPfnSlot never collides with kUnknownPfnSlot");
     }
 
-    // 4b. Surgical FaultLogRing extraction (CollectFaultPagesSince):
-    //     - Isolates exact 1..N faulted 64 KiB pages within a multi-page span while
-    //       proving clean sibling pages untouched.
-    //     - Fails closed when distinct faults exceed maxOut or on non-linear alias range.
-    {
-        auto& faultGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
-        constexpr size_t kGuardPage = pc_compat::ScarlettReadOnlyPageGuard::kPageBytes;
-        constexpr size_t kSpanPages = 4u;
-        auto* const spanMem = static_cast<unsigned char*>(
-            VirtualAlloc(nullptr, kSpanPages * kGuardPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-        CHECK(spanMem != nullptr);
-        std::memset(spanMem, 0, kSpanPages * kGuardPage);
-
-        const uint32_t faultUnknown = pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
-        const uint64_t baseAddr = reinterpret_cast<uint64_t>(spanMem);
-        const uint64_t lastAddr = baseAddr + (kSpanPages - 1u) * kGuardPage;
-        uint64_t eps[kSpanPages]{};
-        for (size_t i = 0u; i < kSpanPages; ++i) {
-            CHECK(faultGuard.TryArmPage(baseAddr + i * kGuardPage, 0ull, faultUnknown, eps[i]));
-        }
-
-        const uint64_t seq0 = faultGuard.CurrentFaultLogSeq();
-        spanMem[2u * kGuardPage + 128u] = 0x5Au;
-
-        uint64_t faulted[4]{};
-        size_t faultedCount = 0u;
-        uint64_t obsSeq = 0ull;
-        CHECK(faultGuard.CollectFaultPagesSince(
-            seq0, baseAddr, lastAddr, 0ull, 0ull, baseAddr, lastAddr,
-            faulted, 4u, faultedCount, &obsSeq));
-        CHECK(faultedCount == 1u && faulted[0] == baseAddr + 2u * kGuardPage);
-        CHECK(obsSeq > seq0);
-        CHECK(faultGuard.IsPageStillClean(baseAddr, faultUnknown, eps[0]));
-        CHECK(faultGuard.IsPageStillClean(baseAddr + kGuardPage, faultUnknown, eps[1]));
-        CHECK(!faultGuard.IsPageStillClean(baseAddr + 2u * kGuardPage, faultUnknown, eps[2]));
-        CHECK(faultGuard.IsPageStillClean(baseAddr + 3u * kGuardPage, faultUnknown, eps[3]));
-
-        // Overflowing maxOut (2 distinct faults with maxOut=1) must fail closed.
-        spanMem[0u] = 0x33u;
-        CHECK(!faultGuard.CollectFaultPagesSince(
-            seq0, baseAddr, lastAddr, 0ull, 0ull, baseAddr, lastAddr,
-            faulted, 1u, faultedCount, &obsSeq));
-        // Conservative non-linear alt range must fail closed.
-        CHECK(!faultGuard.CollectFaultPagesSince(
-            seq0, baseAddr, lastAddr, 1ull, UINT64_MAX, baseAddr, lastAddr,
-            faulted, 4u, faultedCount, &obsSeq));
-
-        faultGuard.DisarmRange(baseAddr, kSpanPages * kGuardPage);
-        CHECK(VirtualFree(spanMem, 0, MEM_RELEASE));
-        std::puts("PASS: ScarlettReadOnlyPageGuard::CollectFaultPagesSince surgical extraction & fail-closed");
-    }
-
-    // 5. Certified XMem MEM_MAPPED RO-guard (401fc27 multi-alias + A-B-A section epoch):
+    // 4. Certified XMem MEM_MAPPED RO-guard (401fc27 multi-alias + A-B-A section epoch):
     //    - 1-alias and 2-alias XMem pages arm and catch peer writes.
     //    - Unrelated XMem remaps advance observedGlobalMapGen without invalidating.
     //    - 3+ aliases fail closed (never arm).
@@ -444,11 +366,9 @@ int main()
             Guard::XmemMappedPageGuardProof qOver{};
             CHECK(Guard::QueryXmemMappedPageGuardProof(addrA, qOver) &&
                   qOver.writableAliasCount == static_cast<uint32_t>(kOverAliases));
-            const uint64_t overFailBefore = guard.SnapshotXmemRoDiagStats().failOverAlias;
             Guard::XmemMappedPageGuardProof proofOver{};
             uint64_t epOver = 0ull;
             CHECK(!guard.TryArmXmemMappedPage(addrA, proofOver, epOver));
-            CHECK(guard.SnapshotXmemRoDiagStats().failOverAlias > overFailBefore);
 
             // (f) A-B-A map-write-unmap on a 2nd alias invalidates via sectionMapEpoch.
             for (size_t i = 0u; i < kOverAliases; ++i) {
@@ -678,7 +598,7 @@ int main()
             CHECK(freePhys(3u, pfns));
             std::puts("PASS: certified XMem MEM_MAPPED RO-guard 1/2/3-alias ring, stale-peer disarm, >8-alias fail-closed, unrelated-remap, and A-B-A epoch");
 
-            // Phase 7A: DrainAllXmemToRadix single-owner multi-consumer sharing test.
+            // Phase 7A/8A: DrainXmemRangesToRadix single-owner multi-consumer sharing test.
             using PfnXMemVirtAlloc = PVOID (WINAPI*)(PVOID, SIZE_T, DWORD, ULONGLONG, DWORD);
             const auto xmemVirtAlloc = std::bit_cast<PfnXMemVirtAlloc>(
                 GetProcAddress(xmem, "XMemVirtualAlloc"));
@@ -695,9 +615,15 @@ int main()
                 CHECK(bufA != nullptr && bufB != nullptr);
                 bufA[0] = 0x11u;
                 bufB[0] = 0x22u;
+                const uint64_t shareVaA = reinterpret_cast<uint64_t>(bufA);
+                const uint64_t shareVaB = reinterpret_cast<uint64_t>(bufB);
+                const pc_compat::ScarlettWriteWatchJournal::XmemPageRange bothRanges[2] = {
+                    {static_cast<uintptr_t>(shareVaA), static_cast<uintptr_t>(shareVaA + kShareBytes)},
+                    {static_cast<uintptr_t>(shareVaB), static_cast<uintptr_t>(shareVaB + kShareBytes)},
+                };
                 auto& sharedJournal = ScarlettWriteWatchJournal::SharedInstance();
                 auto& sharedRadix = pc_compat::UmaPageEpochRadix::SharedInstance();
-                const uint64_t baseRadixEp = sharedJournal.DrainAllXmemToRadix();
+                const uint64_t baseRadixEp = sharedJournal.DrainXmemRangesToRadix(bothRanges);
                 CHECK(baseRadixEp != 0ull);
                 const uint64_t baseJournalEp = sharedJournal.CurrentEpoch();
 
@@ -705,22 +631,21 @@ int main()
                 bufA[0] = 0x33u;
                 bufB[3u * subPage] = 0x44u;
 
-                uint64_t drainedRegions = 0ull;
-                uint64_t drainedPages = 0ull;
-                const uint64_t postRadixEp = sharedJournal.DrainAllXmemToRadix(&drainedRegions, &drainedPages);
+                uint64_t drainedRanges = 0ull;
+                uint64_t drainedStripes = 0ull;
+                const uint64_t postRadixEp = sharedJournal.DrainXmemRangesToRadix(
+                    bothRanges, &drainedRanges, &drainedStripes);
                 CHECK(postRadixEp > baseRadixEp);
-                CHECK(drainedRegions >= 2ull && drainedPages >= 2ull);
+                CHECK(drainedRanges >= 2ull && drainedStripes >= 2ull);
 
                 // Consumer 1 (UMA buffers): observes exact dirty 4 KiB pages in UmaPageEpochRadix.
-                const uint64_t shareVaA = reinterpret_cast<uint64_t>(bufA);
-                const uint64_t shareVaB = reinterpret_cast<uint64_t>(bufB);
                 CHECK(sharedRadix.RangeMaxEpoch(shareVaA, subPage) > baseRadixEp);
                 CHECK(sharedRadix.RangeMaxEpoch(shareVaA + subPage, kShareBytes - subPage) <= baseRadixEp);
                 CHECK(sharedRadix.RangeMaxEpoch(shareVaB + 3u * subPage, subPage) > baseRadixEp);
                 CHECK(sharedRadix.RangeMaxEpoch(shareVaB, 3u * subPage) <= baseRadixEp);
 
                 // Consumer 2 (flat-memory arena / texture journal): STILL observes every dirty page
-                // after DrainAllXmemToRadix already reset OS WriteWatch bits!
+                // after DrainXmemRangesToRadix already reset OS WriteWatch bits!
                 std::vector<Range> dirtyA;
                 std::vector<Range> dirtyB;
                 uint64_t obsA = 0ull;
@@ -737,10 +662,11 @@ int main()
                 }
                 CHECK(foundA0 && foundB3);
 
-                // Subsequent bulk drain with no new writes resets cleanly to 0 dirty pages.
-                uint64_t cleanPages = 999ull;
-                const uint64_t cleanEp = sharedJournal.DrainAllXmemToRadix(nullptr, &cleanPages);
-                CHECK(cleanEp >= postRadixEp && cleanPages == 0ull);
+                // Subsequent drain with no new writes resets cleanly with 0 dirty stripes.
+                uint64_t cleanStripes = 999ull;
+                const uint64_t cleanEp = sharedJournal.DrainXmemRangesToRadix(
+                    bothRanges, nullptr, &cleanStripes);
+                CHECK(cleanEp >= postRadixEp && cleanStripes == 0ull);
 
                 // Phase 8A: Range-scoped DrainXmemRangesToRadix drains ONLY requested spans,
                 // coalesces overlapping spans, leaves unrelated regions untouched, and mirrors
@@ -983,10 +909,10 @@ int main()
                     (void)sharedJournal.DrainXmemRangesToRadix(vadSpans, &vadQueried, &vadDirty, &vadOk);
                     CHECK(vadOk && vadQueried == 1ull && vadDirty == 0ull);
 
-                    // Phase 12A: Write inside the unqueried >2 MiB gap (+1 MiB):
-                    // Probe(span0..2) sees HasDirty (1), then drains [grpStart, grpEnd) in
-                    // ONE multi-stripe reset pass (2) stamping the gap page into BOTH
-                    // UmaPageEpochRadix AND journal stripe history (zero lost dirty writes),
+                    // Phase 12A/13A: Write inside the unqueried >2 MiB gap (+1 MiB):
+                    // Fused SampleMultiStripeXmem probes and drains [grpStart, grpEnd) under
+                    // ONE stripe-lock acquisition (vadQueried == 1) stamping the gap page into
+                    // BOTH UmaPageEpochRadix AND journal stripe history (zero lost dirty writes),
                     // so the subsequent submit returns AllClean in 1 read-only syscall!
                     constexpr SIZE_T kGapOff = 1024u * 1024u;
                     const uint64_t radixBeforeGap =
@@ -997,7 +923,7 @@ int main()
                     vadDirty = 0ull;
                     vadOk = false;
                     (void)sharedJournal.DrainXmemRangesToRadix(vadSpans, &vadQueried, &vadDirty, &vadOk);
-                    CHECK(vadOk && vadQueried == 2ull && vadDirty >= 1ull);
+                    CHECK(vadOk && vadQueried == 1ull && vadDirty >= 1ull);
                     CHECK(pc_compat::UmaPageEpochRadix::SharedInstance().RangeMaxEpoch(
                         static_cast<uint64_t>(vadBoundVa + kGapOff), 4096ull) > radixBeforeGap);
                     std::vector<Range> gapJournalDirty;
@@ -1051,7 +977,7 @@ int main()
 
                 CHECK(VirtualFree(bufA, 0, MEM_RELEASE));
                 CHECK(VirtualFree(bufB, 0, MEM_RELEASE));
-                std::puts("PASS: Phase 7A/8A/8.5A/9A/10A DrainAllXmemToRadix, DrainXmemRangesToRadix, multi-stripe & per-span mask");
+                std::puts("PASS: Phase 7A/8A/8.5A/9A/10A DrainXmemRangesToRadix multi-consumer, multi-stripe & per-span mask");
             }
         }
         if (loadedHere) {

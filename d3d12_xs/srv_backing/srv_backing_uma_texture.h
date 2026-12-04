@@ -486,6 +486,74 @@ private:
     size_t cursor_ = 0u;
 };
 
+// Uploads mips [startMip .. endMipExclusive) across all slices of a placed texture.
+HRESULT UploadPlacedTextureMipRangeNow(
+    ScarlettUmaUploader& uploader,
+    ID3D12Resource& dstTex,
+    const D3D12_RESOURCE_DESC& scarlettDesc,
+    const ScarlettTextureLayout& layout,
+    UINT64 srcBaseVa,
+    UINT startMip,
+    UINT endMipExclusive,
+    bool skipIfAllZero = true) noexcept;
+
+struct PlacedUmaTextureRecheckEntry {
+    void* owner = nullptr;
+    ID3D12Resource* resource = nullptr;
+    UINT64 titleAddr = 0ull;
+    UINT64 aliasAddr = 0ull;
+    UINT64 totalBytes = 0ull;
+    D3D12_RESOURCE_DESC scarlettDesc{};
+    std::weak_ptr<ScarlettResourceAddressRegistry> registryWeak;
+    std::weak_ptr<ScarlettUmaUploader> uploaderWeak;
+    uint64_t lastProbedXcrdapiEpoch = 0ull;
+    UINT64 lastProbedXmemGen = 0ull;
+    UINT64 lastProbedTickMs = 0ull;
+    UINT uploadedMinMip = UINT_MAX;
+    bool uploaded = false;
+    UINT8 postUploadLooks = 0u;
+    UINT64 nextWatchFrame = 0ull;
+};
+
+struct StreamingRecheckTelemetry;
+
+// Tracks non-RT/DS/UAV placed UMA textures (including direct-bindless textures that
+// never pass through bound root descriptor tables) so async XCRDAPI/XMem arrivals
+// seamlessly upgrade neutral-gray or partial-mip textures in place on Present.
+class PlacedUmaTextureRecheckRegistry final {
+public:
+    static constexpr size_t kMaxTrackedEntries = 4096u;
+
+    static PlacedUmaTextureRecheckRegistry& Instance() noexcept;
+
+    void RegisterOrUpdate(const PlacedUmaTextureRecheckEntry& entry) noexcept;
+    void UpdateState(
+        ID3D12Resource* resource,
+        UINT uploadedMinMip,
+        bool uploaded,
+        UINT8 postUploadLooks,
+        UINT64 nextWatchFrame,
+        uint64_t xcrdapiEpoch,
+        UINT64 xmemGen,
+        UINT64 tickMs) noexcept;
+    void EraseByResource(ID3D12Resource* resource) noexcept;
+    void EraseByOwner(void* owner) noexcept;
+    void RunForOwner(
+        void* owner,
+        UINT64 curFrameIndex,
+        UINT64 curXmemGen,
+        UINT64 nowMs,
+        StreamingRecheckTelemetry& outTelemetry) noexcept;
+
+private:
+    PlacedUmaTextureRecheckRegistry() noexcept = default;
+    SRWLOCK lock_ = SRWLOCK_INIT;
+    std::atomic<size_t> count_{0u};
+    std::vector<PlacedUmaTextureRecheckEntry> entries_;
+    std::unordered_map<ID3D12Resource*, size_t> indexByRes_;
+    size_t cursor_ = 0u;
+};
+
 } // namespace srv_backing
 } // namespace pc_compat
 

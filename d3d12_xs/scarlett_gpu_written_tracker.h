@@ -38,6 +38,13 @@ public:
         bool rangeWritten = false;
     };
 
+    struct DiagSnapshot {
+        uint64_t roProbes = 0ull;
+        uint64_t negProbes = 0ull;
+        uint64_t exclWrites = 0ull;
+        uint64_t maxRangesLen = 0ull;
+    };
+
     static GpuWrittenResourceTracker& Instance() noexcept
     {
         // Native private-data retirement callbacks can run during device
@@ -230,7 +237,7 @@ public:
         const auto it = shard.entries.find(native);
         if (it != shard.entries.end()) {
             it->second.aliasSource = false;
-            if (it->second.writeEpoch == 0ull || it->second.forgotten) {
+            if (it->second.writeEpoch.load(std::memory_order_acquire) == 0ull || it->second.forgotten) {
                 EraseEntryLocked(shard, it);
             }
         }
@@ -281,6 +288,21 @@ public:
         return (std::max)(QueryWriteEpoch(native), unknownWriteEpoch_.load(std::memory_order_acquire));
     }
 
+    [[nodiscard]] DiagSnapshot SnapshotDiag() const noexcept
+    {
+        DiagSnapshot out{};
+        for (const Shard& shard : shards_) {
+            out.roProbes += shard.diagRoProbes.load(std::memory_order_relaxed);
+            out.negProbes += shard.diagNegProbes.load(std::memory_order_relaxed);
+            out.exclWrites += shard.diagExclWrites.load(std::memory_order_relaxed);
+            const uint64_t m = shard.diagMaxRangesLen.load(std::memory_order_relaxed);
+            if (m > out.maxRangesLen) {
+                out.maxRangesLen = m;
+            }
+        }
+        return out;
+    }
+
 private:
     uint64_t NextWriteEpoch() noexcept
     {
@@ -311,18 +333,20 @@ private:
 
     static XMemCompatProcs ResolveXMemProcs() noexcept
     {
-        const HMODULE hXmem = ::GetModuleHandleW(L"xmem.dll");
-        if (!hXmem) {
-            return {};
-        }
         static SRWLOCK s_lock = SRWLOCK_INIT;
         static std::atomic<HMODULE> s_cachedModule{nullptr};
         static XMemCompatProcs s_cachedProcs{};
-        if (s_cachedModule.load(std::memory_order_acquire) == hXmem) {
+        if (s_cachedModule.load(std::memory_order_acquire) != nullptr) {
             return s_cachedProcs;
         }
+        // Pin xmem.dll once loaded so cached function pointers can never dangle
+        // even if a unit test unloads its own LoadLibrary handle.
+        HMODULE hXmem = nullptr;
+        if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"xmem.dll", &hXmem) || !hXmem) {
+            return {};
+        }
         AcquireSRWLockExclusive(&s_lock);
-        if (s_cachedModule.load(std::memory_order_relaxed) != hXmem) {
+        if (s_cachedModule.load(std::memory_order_relaxed) == nullptr) {
             XMemCompatProcs resolved{};
             resolved.queryMeta = reinterpret_cast<PfnQueryXMemMeta>(
                 ::GetProcAddress(hXmem, "XMemCompatQueryRegionMetadata"));
@@ -454,7 +478,9 @@ private:
                 const Entry& e = it->second;
                 knownBase = e.cachedTitleBase;
                 knownBytes = e.cachedBufferBytes;
-                if (e.gpuRoChecked && e.cachedGpuRoXmemGen == curXmemGen) {
+                if (e.gpuRoChecked &&
+                    (knownBase < 0x10000ull || knownBytes == 0ull ||
+                     !e.hasGpuRoSubranges || e.cachedGpuRoXmemGen == curXmemGen)) {
                     needProbe = false;
                     outBufferBytes = e.cachedBufferBytes;
                     if (e.hasGpuRoSubranges) {
@@ -490,6 +516,20 @@ private:
             }
         }
         if (knownBase < 0x10000ull || knownBytes == 0ull) {
+            // Negative-cache non-XMem resources (e.g. textures, RTs, DSVs) at curXmemGen
+            // if an entry already exists, avoiding repeated resolver + registry locks.
+            if (shard.count.load(std::memory_order_acquire) != 0u) {
+                AcquireSRWLockExclusive(&shard.lock);
+                const auto it = shard.entries.find(native);
+                if (it != shard.entries.end() &&
+                    (it->second.cachedTitleBase < 0x10000ull || it->second.cachedBufferBytes == 0ull)) {
+                    it->second.gpuRoChecked = true;
+                    it->second.cachedGpuRoXmemGen = curXmemGen;
+                    it->second.hasGpuRoSubranges = false;
+                    it->second.gpuRoRanges.clear();
+                }
+                ReleaseSRWLockExclusive(&shard.lock);
+            }
             return false;
         }
 
@@ -519,44 +559,139 @@ private:
 
     void RecordWrite(ID3D12Resource* native, UINT64 begin, UINT64 end) noexcept
     {
-        std::vector<ByteRange> gpuRoRanges;
-        UINT64 cachedBufferBytes = 0ull;
-        const bool hasGpuRo = (begin < end)
-            ? EnsureAndCopyGpuRoRanges(native, gpuRoRanges, cachedBufferBytes)
-            : false;
-
         Shard& shard = ShardFor(native);
-        AcquireSRWLockExclusive(&shard.lock);
-        try {
-            auto& entry = GetOrCreateEntryLocked(shard, native);
-            entry.writeEpoch = NextWriteEpoch();
-            if (entry.aliasSource) {
-                aliasWriteEpoch_.fetch_add(1ull, std::memory_order_release);
-            }
-            if (!entry.wholeResource && begin < end) {
-                if (hasGpuRo && !gpuRoRanges.empty()) {
-                    const UINT64 effEnd = (end == UINT64_MAX && cachedBufferBytes > 0ull)
-                        ? cachedBufferBytes
-                        : end;
-                    if (begin < effEnd) {
-                        std::vector<ByteRange> clipped;
-                        SubtractIntervals(begin, effEnd, gpuRoRanges, clipped);
-                        for (const auto& r : clipped) {
-                            AddRangeLocked(entry, r.begin, r.end);
-                        }
-                    }
-                } else if (begin == 0ull && end == UINT64_MAX) {
-                    entry.wholeResource = true;
-                    entry.ranges.clear();
-                } else {
-                    AddRangeLocked(entry, begin, end);
+        UINT64 knownBase = 0ull;
+        UINT64 knownBytes = 0ull;
+        bool needProbe = (begin < end);
+
+        // Shared-lock fast path (zero XMem queries, zero VirtualQuery, zero exclusive lock):
+        // 1) If [begin, end) is empty, wholeResource is set, or [begin, end) is already
+        //    covered by e.ranges, adding any clipped subset is a guaranteed no-op regardless
+        //    of XMem mapping generation or GPU-RO sub-ranges.
+        // 2) Once e.gpuRoChecked is cached for this resource registration (reset by
+        //    RegisterNativeTitleSpan/ForgetResource/RetireNativeResource), an already-covered
+        //    clipped range likewise needs no XMem re-probe or exclusive lock.
+        if (shard.count.load(std::memory_order_acquire) != 0u) {
+            AcquireSRWLockShared(&shard.lock);
+            const auto it = shard.entries.find(native);
+            if (it != shard.entries.end()) {
+                Entry& e = it->second;
+                const bool alreadyCovered = (begin >= end) || e.wholeResource ||
+                    IsRangeContainedLocked(e, begin, end) ||
+                    (e.gpuRoChecked && IsClippedRangeAlreadyCoveredLocked(e, begin, end));
+                if (alreadyCovered) {
+                    AdvanceEntryWriteEpochLocked(e);
+                    ReleaseSRWLockShared(&shard.lock);
+                    return;
+                }
+                knownBase = e.cachedTitleBase;
+                knownBytes = e.cachedBufferBytes;
+                if (e.gpuRoChecked) {
+                    needProbe = false;
                 }
             }
-            shard.writeEpoch.fetch_add(1ull, std::memory_order_release);
-        } catch (...) {
-            InvalidateUnknownWrites();
+            ReleaseSRWLockShared(&shard.lock);
         }
-        ReleaseSRWLockExclusive(&shard.lock);
+
+        const XMemCompatProcs procs = (begin < end) ? ResolveXMemProcs() : XMemCompatProcs{};
+        if (!procs.queryMeta) {
+            needProbe = false;
+        }
+        UINT64 curXmemGen = 0ull;
+        if (needProbe) {
+            curXmemGen = procs.queryGen ? procs.queryGen() : 1ull;
+            if (curXmemGen == 0ull) {
+                curXmemGen = 1ull;
+            }
+        }
+
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            std::vector<ByteRange> queriedRo;
+            UINT64 queriedGen = curXmemGen;
+            bool probedSpan = false;
+            bool probedNegative = false;
+            if (needProbe && begin < end && procs.queryMeta != nullptr) {
+                if (knownBase < 0x10000ull || knownBytes == 0ull) {
+                    NativeTitleSpanResolverFn resolverFn = nullptr;
+                    void* resolverCtx = nullptr;
+                    AcquireSRWLockShared(&titleResolverLock_);
+                    resolverFn = titleSpanResolverFn_;
+                    resolverCtx = titleSpanResolverCtx_;
+                    ReleaseSRWLockShared(&titleResolverLock_);
+                    if (resolverFn) {
+                        UINT64 resolvedBase = 0ull;
+                        UINT64 resolvedBytes = 0ull;
+                        if (resolverFn(resolverCtx, native, resolvedBase, resolvedBytes) &&
+                            resolvedBase >= 0x10000ull && resolvedBytes > 0ull) {
+                            knownBase = resolvedBase;
+                            knownBytes = resolvedBytes;
+                        }
+                    }
+                }
+                if (knownBase >= 0x10000ull && knownBytes > 0ull) {
+                    shard.diagRoProbes.fetch_add(1ull, std::memory_order_relaxed);
+                    probedSpan = QueryXMemGpuReadOnlySubRanges(
+                        knownBase, knownBytes, queriedRo, queriedGen);
+                } else {
+                    shard.diagNegProbes.fetch_add(1ull, std::memory_order_relaxed);
+                    probedNegative = true;
+                }
+            }
+
+            bool retryWithProbe = false;
+            AcquireSRWLockExclusive(&shard.lock);
+            shard.diagExclWrites.fetch_add(1ull, std::memory_order_relaxed);
+            try {
+                const bool existedBefore = shard.entries.find(native) != shard.entries.end();
+                auto& entry = GetOrCreateEntryLocked(shard, native);
+                if (probedSpan) {
+                    entry.cachedTitleBase = knownBase;
+                    entry.cachedBufferBytes = knownBytes;
+                    entry.cachedGpuRoXmemGen = queriedGen;
+                    entry.gpuRoChecked = true;
+                    entry.hasGpuRoSubranges = !queriedRo.empty();
+                    entry.gpuRoRanges = std::move(queriedRo);
+                } else if (probedNegative &&
+                           (entry.cachedTitleBase < 0x10000ull || entry.cachedBufferBytes == 0ull)) {
+                    entry.gpuRoChecked = true;
+                    entry.cachedGpuRoXmemGen = curXmemGen;
+                    entry.hasGpuRoSubranges = false;
+                    entry.gpuRoRanges.clear();
+                } else if (!needProbe && attempt == 0 && begin < end && procs.queryMeta != nullptr &&
+                           !entry.wholeResource && !entry.gpuRoChecked) {
+                    // Rare race: ForgetResource or RegisterNativeTitleSpan invalidated
+                    // gpuRoChecked between our shared-lock check and this exclusive lock.
+                    knownBase = entry.cachedTitleBase;
+                    knownBytes = entry.cachedBufferBytes;
+                    curXmemGen = procs.queryGen ? procs.queryGen() : 1ull;
+                    if (curXmemGen == 0ull) {
+                        curXmemGen = 1ull;
+                    }
+                    needProbe = true;
+                    retryWithProbe = true;
+                }
+                if (!retryWithProbe) {
+                    AdvanceEntryWriteEpochLocked(entry);
+                    const bool rangesChanged = AddClippedRangesLocked(entry, begin, end);
+                    if (rangesChanged) {
+                        const uint64_t rLen = static_cast<uint64_t>(entry.ranges.size());
+                        uint64_t curMax = shard.diagMaxRangesLen.load(std::memory_order_relaxed);
+                        while (rLen > curMax && !shard.diagMaxRangesLen.compare_exchange_weak(
+                                   curMax, rLen, std::memory_order_relaxed)) {}
+                    }
+                    if (!existedBefore || rangesChanged) {
+                        shard.writeEpoch.fetch_add(1ull, std::memory_order_release);
+                    }
+                }
+            } catch (...) {
+                InvalidateUnknownWrites();
+                retryWithProbe = false;
+            }
+            ReleaseSRWLockExclusive(&shard.lock);
+            if (!retryWithProbe) {
+                return;
+            }
+        }
     }
 
 public:
@@ -639,8 +774,9 @@ public:
         const auto it = shard.entries.find(native);
         if (it != shard.entries.end()) {
             auto& entry = it->second;
+            const uint64_t curWriteEpoch = entry.writeEpoch.load(std::memory_order_acquire);
             entry.readbackPublishEpoch = (std::max)(
-                entry.readbackPublishEpoch, (std::min)(snapshotEpoch, entry.writeEpoch));
+                entry.readbackPublishEpoch, (std::min)(snapshotEpoch, curWriteEpoch));
         }
         ReleaseSRWLockExclusive(&shard.lock);
     }
@@ -658,7 +794,7 @@ public:
         AcquireSRWLockShared(&shard.lock);
         const auto it = shard.entries.find(native);
         if (it != shard.entries.end()) {
-            epoch = it->second.writeEpoch;
+            epoch = it->second.writeEpoch.load(std::memory_order_acquire);
         }
         ReleaseSRWLockShared(&shard.lock);
         return epoch;
@@ -682,7 +818,7 @@ public:
         const auto it = shard.entries.find(native);
         if (it != shard.entries.end()) {
             const Entry& e = it->second;
-            out.writeEpoch = e.writeEpoch;
+            out.writeEpoch = e.writeEpoch.load(std::memory_order_acquire);
             out.readbackPublishEpoch = e.readbackPublishEpoch;
             if (e.wholeResource) {
                 out.ownership = ResourceOwnership::GpuWhole;
@@ -903,7 +1039,7 @@ private:
     struct Entry {
         std::vector<ByteRange> ranges;
         std::vector<ByteRange> gpuRoRanges;
-        uint64_t writeEpoch = 0ull;
+        std::atomic<uint64_t> writeEpoch{0ull};
         uint64_t readbackPublishEpoch = 0ull;
         UINT64 cachedTitleBase = 0ull;
         UINT64 cachedBufferBytes = 0ull;
@@ -924,6 +1060,10 @@ private:
         mutable SRWLOCK lock = SRWLOCK_INIT;
         std::atomic<uint32_t> count{0u};
         std::atomic<uint64_t> writeEpoch{0ull};
+        std::atomic<uint64_t> diagRoProbes{0ull};
+        std::atomic<uint64_t> diagNegProbes{0ull};
+        std::atomic<uint64_t> diagExclWrites{0ull};
+        std::atomic<uint64_t> diagMaxRangesLen{0ull};
         EntryMap entries;
     };
 #ifdef _MSC_VER
@@ -971,6 +1111,19 @@ private:
         // Sorted, disjoint, non-adjacent intervals. A gap is CPU-owned;
         // merging across it would suppress legitimate CPU uploads forever.
         auto& ranges = entry.ranges;
+        if (!ranges.empty()) {
+            auto& back = ranges.back();
+            if (begin > back.end) {
+                ranges.push_back(ByteRange{begin, end});
+                return;
+            }
+            if (begin >= back.begin) {
+                if (end > back.end) {
+                    back.end = end;
+                }
+                return;
+            }
+        }
         const auto first = std::lower_bound(ranges.begin(), ranges.end(), begin,
             [](const ByteRange& r, UINT64 value) noexcept { return r.end < value; });
         if (first == ranges.end() || first->begin > end) {
@@ -986,6 +1139,135 @@ private:
         }
         *first = ByteRange{begin, end};
         ranges.erase(first + 1, last);
+    }
+
+    // Returns true iff [begin, end) is completely covered by a single merged
+    // interval in entry.ranges (or entry.wholeResource).
+    static bool IsRangeContainedLocked(const Entry& entry, UINT64 begin, UINT64 end) noexcept
+    {
+        if (begin >= end || entry.wholeResource) {
+            return true;
+        }
+        const size_t n = entry.ranges.size();
+        if (n == 0u) {
+            return false;
+        }
+        if (n == 1u) {
+            const auto& r = entry.ranges[0];
+            return r.begin <= begin && r.end >= end;
+        }
+        const auto it = std::upper_bound(entry.ranges.begin(), entry.ranges.end(), begin,
+            [](UINT64 value, const ByteRange& r) noexcept { return value < r.end; });
+        return it != entry.ranges.end() && it->begin <= begin && it->end >= end;
+    }
+
+    // Zero-allocation check: returns true iff every writable sub-interval of
+    // [begin, effEnd) \ entry.gpuRoRanges is already contained in entry.ranges.
+    static bool IsClippedRangeAlreadyCoveredLocked(
+        const Entry& entry,
+        UINT64 begin,
+        UINT64 end) noexcept
+    {
+        if (begin >= end || entry.wholeResource) {
+            return true;
+        }
+        if (!entry.hasGpuRoSubranges || entry.gpuRoRanges.empty()) {
+            return IsRangeContainedLocked(entry, begin, end);
+        }
+        const UINT64 effEnd = (end == UINT64_MAX && entry.cachedBufferBytes > 0ull)
+            ? entry.cachedBufferBytes
+            : end;
+        if (begin >= effEnd) {
+            return true;
+        }
+        UINT64 cur = begin;
+        for (const auto& sub : entry.gpuRoRanges) {
+            if (sub.end <= cur) {
+                continue;
+            }
+            if (sub.begin >= effEnd) {
+                break;
+            }
+            if (sub.begin > cur) {
+                const UINT64 segEnd = (std::min)(sub.begin, effEnd);
+                if (!IsRangeContainedLocked(entry, cur, segEnd)) {
+                    return false;
+                }
+            }
+            if (sub.end >= effEnd) {
+                return true;
+            }
+            cur = sub.end;
+        }
+        if (cur < effEnd) {
+            return IsRangeContainedLocked(entry, cur, effEnd);
+        }
+        return true;
+    }
+
+    // Zero-temporary-vector addition of [begin, effEnd) \ entry.gpuRoRanges into entry.ranges.
+    static bool AddClippedRangesLocked(Entry& entry, UINT64 begin, UINT64 end)
+    {
+        if (entry.wholeResource || begin >= end) {
+            return false;
+        }
+        if (!entry.hasGpuRoSubranges || entry.gpuRoRanges.empty()) {
+            if (begin == 0ull && end == UINT64_MAX) {
+                entry.wholeResource = true;
+                entry.ranges.clear();
+                return true;
+            }
+            if (IsRangeContainedLocked(entry, begin, end)) {
+                return false;
+            }
+            AddRangeLocked(entry, begin, end);
+            return true;
+        }
+        const UINT64 effEnd = (end == UINT64_MAX && entry.cachedBufferBytes > 0ull)
+            ? entry.cachedBufferBytes
+            : end;
+        if (begin >= effEnd) {
+            return false;
+        }
+        bool changed = false;
+        UINT64 cur = begin;
+        for (const auto& sub : entry.gpuRoRanges) {
+            if (sub.end <= cur) {
+                continue;
+            }
+            if (sub.begin >= effEnd) {
+                break;
+            }
+            if (sub.begin > cur) {
+                const UINT64 segEnd = (std::min)(sub.begin, effEnd);
+                if (!IsRangeContainedLocked(entry, cur, segEnd)) {
+                    AddRangeLocked(entry, cur, segEnd);
+                    changed = true;
+                }
+            }
+            if (sub.end >= effEnd) {
+                cur = effEnd;
+                break;
+            }
+            cur = sub.end;
+        }
+        if (cur < effEnd && !IsRangeContainedLocked(entry, cur, effEnd)) {
+            AddRangeLocked(entry, cur, effEnd);
+            changed = true;
+        }
+        return changed;
+    }
+
+    // Monotonically advances entry.writeEpoch (safe under either shared or exclusive shard lock).
+    void AdvanceEntryWriteEpochLocked(Entry& entry) noexcept
+    {
+        const uint64_t newEpoch = NextWriteEpoch();
+        uint64_t prev = entry.writeEpoch.load(std::memory_order_relaxed);
+        while (prev < newEpoch && !entry.writeEpoch.compare_exchange_weak(
+                   prev, newEpoch, std::memory_order_release, std::memory_order_relaxed)) {}
+        if (entry.aliasSource) {
+            aliasWriteEpoch_.fetch_add(1ull, std::memory_order_release);
+        }
     }
 
     static bool SubtractRangeLocked(Entry& entry, UINT64 begin, UINT64 end) noexcept
@@ -1029,7 +1311,9 @@ private:
     void* titleSpanResolverCtx_ = nullptr;
     std::array<Shard, kShardCount> shards_{};
     std::atomic<uint64_t> totalTracked_{0u};
+    uint8_t globalWriteEpochPad0_[56]{};
     std::atomic<uint64_t> globalWriteEpoch_{0ull};
+    uint8_t globalWriteEpochPad1_[56]{};
     std::atomic<uint64_t> unknownWriteEpoch_{0ull};
     std::atomic<uint64_t> aliasWriteEpoch_{0ull};
     std::atomic<uint64_t> cpuReclaimEpoch_{0ull};

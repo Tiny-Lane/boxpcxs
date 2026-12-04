@@ -339,8 +339,44 @@ HRESULT ScarlettSrvBackingResolver::StageConstantBufferView(
 bool ScarlettSrvBackingResolver::QueryFormatSupport1(DXGI_FORMAT fmt, UINT& outSupport1) const noexcept
 {
     outSupport1 = 0u;
+    ID3D12Device* const dev = device_.Get();
+    if (!dev) return false;
+    const UINT idx = static_cast<UINT>(fmt);
+    if (idx < 256u) {
+        struct TlFormatSupportCache {
+            const ID3D12Device* dev = nullptr;
+            UINT64 resolverEpoch = 0ull;
+            uint8_t state[256u]{};
+            UINT support1[256u]{};
+        };
+        static thread_local TlFormatSupportCache s_tlCache{};
+        const UINT64 curEpoch = umaTextureResolverEpoch_.load(std::memory_order_relaxed);
+        if (s_tlCache.dev != dev || s_tlCache.resolverEpoch != curEpoch) {
+            s_tlCache.dev = dev;
+            s_tlCache.resolverEpoch = curEpoch;
+            std::memset(s_tlCache.state, 0, sizeof(s_tlCache.state));
+        }
+        const uint8_t st = s_tlCache.state[idx];
+        if (st != 0u) {
+            if (st == 1u) {
+                outSupport1 = s_tlCache.support1[idx];
+                return true;
+            }
+            return false;
+        }
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{};
+        if (!scarlett_format_policy_detail::QueryFormatSupport(*dev, fmt, support)) {
+            s_tlCache.state[idx] = 2u;
+            return false;
+        }
+        const UINT s1 = static_cast<UINT>(support.Support1);
+        s_tlCache.support1[idx] = s1;
+        s_tlCache.state[idx] = 1u;
+        outSupport1 = s1;
+        return true;
+    }
     D3D12_FEATURE_DATA_FORMAT_SUPPORT support{};
-    if (!device_ || !scarlett_format_policy_detail::QueryFormatSupport(*device_.Get(), fmt, support)) return false;
+    if (!scarlett_format_policy_detail::QueryFormatSupport(*dev, fmt, support)) return false;
     outSupport1 = static_cast<UINT>(support.Support1);
     return true;
 }
@@ -475,18 +511,106 @@ UINT64 ScarlettSrvBackingResolver::TrimUmaBuffersTo(UINT64 targetBytes) noexcept
     return evictedBytes;
 }
 
+namespace {
+
+struct UploadBufBoundarySampleSlot {
+    std::atomic<uintptr_t> key{0u};
+    std::atomic<uint64_t> headWord{0ull};
+    std::atomic<uint64_t> midWord{0ull};
+    std::atomic<uint64_t> tailWord{0ull};
+    std::atomic<UINT64> copyBytes{0ull};
+};
+
+// Lightweight lock-free boundary sample sidecar for GetOrCreateUploadBuffer so mutated
+// multi-MB upload buffers fail fast in ~15 ns instead of hashing megabytes before copying.
+std::array<UploadBufBoundarySampleSlot, 512u> g_uploadBufBoundarySamples{};
+
+inline size_t UploadBufBoundarySlotIdx(const ID3D12Resource* res) noexcept
+{
+    const UINT64 h = pc_compat::hash::SplitMix64(static_cast<UINT64>(reinterpret_cast<uintptr_t>(res)));
+    return static_cast<size_t>(h) & (g_uploadBufBoundarySamples.size() - 1u);
+}
+
+__declspec(noinline) bool ReadUploadBufBoundaryWordsSeh(
+    UINT64 addr, UINT64 copyBytes, uint64_t& outHead, uint64_t& outMid, uint64_t& outTail) noexcept
+{
+    outHead = outMid = outTail = 0ull;
+    if (addr == 0ull || copyBytes < 24ull || copyBytes - 1ull > UINT64_MAX - addr) {
+        return false;
+    }
+    const auto* src = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(addr));
+    __try {
+        std::memcpy(&outHead, src, 8u);
+        std::memcpy(&outMid, src + ((copyBytes / 2ull) & ~7ull), 8u);
+        std::memcpy(&outTail, src + (copyBytes - 8ull), 8u);
+        return true;
+    } __except (uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
+        return false;
+    }
+}
+
+inline void StoreUploadBufBoundaryWords(
+    const ID3D12Resource* res, UINT64 copyBytes, uint64_t head, uint64_t mid, uint64_t tail) noexcept
+{
+    if (!res || copyBytes < 24ull) return;
+    auto& slot = g_uploadBufBoundarySamples[UploadBufBoundarySlotIdx(res)];
+    // Invalidate tag first so concurrent readers never observe torn samples.
+    slot.key.store(0u, std::memory_order_release);
+    slot.headWord.store(head, std::memory_order_relaxed);
+    slot.midWord.store(mid, std::memory_order_relaxed);
+    slot.tailWord.store(tail, std::memory_order_relaxed);
+    slot.copyBytes.store(copyBytes, std::memory_order_relaxed);
+    slot.key.store(reinterpret_cast<uintptr_t>(res), std::memory_order_release);
+}
+
+inline bool CheckUploadBufBoundaryUnchanged(
+    const ID3D12Resource* res, UINT64 addr, UINT64 copyBytes) noexcept
+{
+    if (!res || copyBytes <= 4096ull) return true;
+    const auto& slot = g_uploadBufBoundarySamples[UploadBufBoundarySlotIdx(res)];
+    const uintptr_t expected = reinterpret_cast<uintptr_t>(res);
+    if (slot.key.load(std::memory_order_acquire) != expected ||
+        slot.copyBytes.load(std::memory_order_relaxed) != copyBytes) {
+        return true; // No sample recorded; let full hash decide.
+    }
+    const uint64_t sHead = slot.headWord.load(std::memory_order_relaxed);
+    const uint64_t sMid = slot.midWord.load(std::memory_order_relaxed);
+    const uint64_t sTail = slot.tailWord.load(std::memory_order_relaxed);
+    if (slot.key.load(std::memory_order_acquire) != expected) {
+        return true;
+    }
+    uint64_t curHead = 0ull, curMid = 0ull, curTail = 0ull;
+    if (!ReadUploadBufBoundaryWordsSeh(addr, copyBytes, curHead, curMid, curTail)) {
+        return true;
+    }
+    return curHead == sHead && curMid == sMid && curTail == sTail;
+}
+
+} // namespace
+
 HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
     UINT64 titleAddr, UINT64 copyBytes,
     Microsoft::WRL::ComPtr<ID3D12Resource>& out, bool allowPhysical) noexcept
 {
     out.Reset();
+    auto& xray = srv_backing::GetPendDecXrayCounters();
+    const bool xrayOn = xray.enabled.load(std::memory_order_relaxed);
+    const INT64 t0 = xrayOn ? srv_backing::QueryPendDecQpcNow() : 0LL;
+    const auto recordXray = [&](bool hit) noexcept {
+        if (xrayOn) {
+            const INT64 dt = srv_backing::QueryPendDecQpcNow() - t0;
+            xray.bufUpCnt.fetch_add(1ull, std::memory_order_relaxed);
+            if (hit) xray.bufUpHitCnt.fetch_add(1ull, std::memory_order_relaxed);
+            if (dt > 0LL) xray.bufUpTicks.fetch_add(static_cast<UINT64>(dt), std::memory_order_relaxed);
+        }
+    };
     const UINT64 allocBytes = srv_backing::AlignUp256(copyBytes);
     if (!allocBytes || allocBytes > kMaxSingleUmaBufferBytes || allocBytes > kMaxTotalUmaBufferBytes) return E_OUTOFMEMORY;
     const UINT64 backingBytes = srv_backing::RoundUploadRecycleBucketBytes(allocBytes);
     const UINT64 accountedBytes = (std::max)(backingBytes, 64ull * 1024ull);
     const bool usePersistentPool = (backingBytes >= srv_backing::UmaUploadRecyclePool::kMinRecycleBytes);
     const auto physical = allowPhysical
-        ? mapped_identity::QueryDirectPhysicalSpan(titleAddr, static_cast<SIZE_T>(copyBytes))
+        ? srv_backing::QueryDirectPhysicalSpanCached(titleAddr, static_cast<SIZE_T>(copyBytes))
         : mapped_identity::DirectPhysicalSpan{};
     const UmaBufferKey key = physical.Valid()
         ? UmaBufferKey{physical.firstPfn, copyBytes, physical.byteOffset, true}
@@ -494,7 +618,9 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
     const auto shard = (key.address ^ (key.address >> 12u) ^ (key.bytes >> 8u) ^ key.physicalByteOffset) % umaBufferCreationLocks_.size();
     std::unique_lock creationLock(umaBufferCreationLocks_[shard]);
     const auto mappingCurrent = [&]() noexcept {
-        return !key.physical || physical.SameObservation(
+        if (!key.physical) return true;
+        if (mapped_identity::MappingGeneration() == physical.mappingGeneration) return true;
+        return physical.SameObservation(
             mapped_identity::QueryDirectPhysicalSpan(titleAddr, static_cast<SIZE_T>(copyBytes)));
     };
     const auto retryUnshared = [&]() noexcept {
@@ -524,12 +650,16 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
 
     const bool fullDigest = key.physical || (copyBytes <= 256ull * 1024ull);
     uint64_t digestLo = 0ull, digestHi = 0ull;
-    const bool hasDigest = srv_backing::SafeHashUmaBytes128(titleAddr, copyBytes, fullDigest, digestLo, digestHi);
-    if (key.physical && (!hasDigest || !mappingCurrent())) return retryUnshared();
-    if (buffer && hasDigest && cachedHasDigest && cachedCopyBytes == copyBytes &&
-        cachedDigestLo == digestLo && cachedDigestHi == digestHi) {
-        out = std::move(buffer);
-        return S_OK;
+    bool hasDigest = false;
+    if (buffer && cachedHasDigest && cachedCopyBytes == copyBytes &&
+        CheckUploadBufBoundaryUnchanged(buffer.Get(), titleAddr, copyBytes)) {
+        hasDigest = srv_backing::SafeHashUmaBytes128(titleAddr, copyBytes, fullDigest, digestLo, digestHi);
+        if (key.physical && (!hasDigest || !mappingCurrent())) return retryUnshared();
+        if (hasDigest && cachedDigestLo == digestLo && cachedDigestHi == digestHi) {
+            out = std::move(buffer);
+            recordXray(true);
+            return S_OK;
+        }
     }
 
     auto& recyclePool = srv_backing::UmaUploadRecyclePool::Instance();
@@ -555,6 +685,8 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
     }
 
     bool copiedOk = false;
+    uint64_t newHead = 0ull, newMid = 0ull, newTail = 0ull;
+    bool hasNewBoundary = false;
     {
         std::byte* dstBytes = createdMapped;
         bool mappedLocally = false;
@@ -570,9 +702,18 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
             bool copied = true;
             if (key.physical) {
                 copied = srv_backing::SafeHashUmaBytes128(titleAddr, copyBytes, true, digestLo, digestHi, dstBytes);
+                hasDigest = copied;
                 if (copied && allocBytes > copyBytes) std::memset(dstBytes + copyBytes, 0, static_cast<size_t>(allocBytes - copyBytes));
             } else {
-                srv_backing::CopyUmaBytesWithPageFallback(titleAddr, dstBytes, copyBytes, allocBytes);
+                hasDigest = srv_backing::SafeHashUmaBytes128(titleAddr, copyBytes, fullDigest, digestLo, digestHi, dstBytes);
+                if (hasDigest) {
+                    if (allocBytes > copyBytes) std::memset(dstBytes + copyBytes, 0, static_cast<size_t>(allocBytes - copyBytes));
+                } else {
+                    srv_backing::CopyUmaBytesWithPageFallback(titleAddr, dstBytes, copyBytes, allocBytes);
+                }
+            }
+            if (hasDigest && copyBytes > 4096ull) {
+                hasNewBoundary = ReadUploadBufBoundaryWordsSeh(titleAddr, copyBytes, newHead, newMid, newTail);
             }
             if (mappedLocally) {
                 const D3D12_RANGE written{0, static_cast<SIZE_T>(allocBytes)};
@@ -664,6 +805,9 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
             buffer = std::move(created);
         }
     }
+    if (hasNewBoundary && buffer) {
+        StoreUploadBufBoundaryWords(buffer.Get(), copyBytes, newHead, newMid, newTail);
+    }
     if (unusedCreated) {
         (void)recyclePool.TryRecycleOrForget(this, device_.Get(), ownerEpoch, unusedCreated);
         unusedCreated.Reset();
@@ -681,6 +825,7 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
         if (droppedBufBytes) budget->RecordStagingFree(droppedBufBytes);
     }
     out = std::move(buffer);
+    recordXray(false);
     return S_OK;
 }
 
@@ -854,45 +999,123 @@ constexpr std::array<uint8_t, 16u> MakeBc7NeutralGrayBlock() noexcept
     return out;
 }
 
+std::atomic<bool> g_neutralGrayAnySubmitted{false};
+
+const IUnknown* ResolveComIdentityPtr(IUnknown* obj) noexcept
+{
+    if (!obj) return nullptr;
+    Microsoft::WRL::ComPtr<IUnknown> unk;
+    if (SUCCEEDED(obj->QueryInterface(IID_PPV_ARGS(unk.GetAddressOf()))) && unk) {
+        return unk.Get();
+    }
+    return obj;
+}
+
 struct NeutralGrayUploadCtx {
     static constexpr UINT64 kStagingBytes = 256ull * 1024ull;
+    static constexpr size_t kRingSlots = 32u;
+
+    struct RingSlot {
+        Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList;
+        Microsoft::WRL::ComPtr<ID3D12Resource> destKeepAlive;
+        UINT64 fenceVal = 0ull;
+    };
+
+    struct PatternStaging {
+        std::array<std::byte, 16u> pattern{};
+        UINT patternBytes = 0u;
+        Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+    };
 
     std::mutex mutex;
     ID3D12Device* device = nullptr;
+    const IUnknown* deviceIdentity = nullptr;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
     D3D12_COMMAND_LIST_TYPE queueType = D3D12_COMMAND_LIST_TYPE_COPY;
-    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
-    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList;
+    std::array<RingSlot, kRingSlots> ringSlots{};
+    size_t nextRingSlot = 0u;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     HANDLE eventHandle = nullptr;
     UINT64 fenceVal = 0ull;
-    Microsoft::WRL::ComPtr<ID3D12Resource> stagingBuf;
-    std::byte* stagingMapped = nullptr;
-    std::array<std::byte, 16u> cachedPattern{};
-    UINT cachedPatternBytes = 0u;
-    size_t cachedFilledBytes = 0u;
+    std::vector<PatternStaging> patternStagings;
+
+    // Leaf lock guarding fence/queue publication for lock-free/shared QueueGpuWaitLatest.
+    // Never acquires ctx->mutex; held only to snapshot/clear fence pointers.
+    mutable SRWLOCK publishLock = SRWLOCK_INIT;
+    const IUnknown* publishedDeviceIdentity = nullptr;
+    ID3D12Device* publishedDeviceRaw = nullptr;
+    ID3D12CommandQueue* publishedQueueRaw = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12Fence> publishedFence;
+    std::atomic<UINT64> latestSignaledFence{0ull};
 
     ~NeutralGrayUploadCtx() noexcept { ResetLocked(); }
 
+    void WaitFenceLocked(UINT64 targetVal, DWORD timeoutMs) noexcept
+    {
+        if (!fence || targetVal == 0ull) return;
+        const UINT64 completed = fence->GetCompletedValue();
+        if (completed == UINT64_MAX || completed >= targetVal) return;
+        if (eventHandle && SUCCEEDED(fence->SetEventOnCompletion(targetVal, eventHandle))) {
+            ::WaitForSingleObject(eventHandle, timeoutMs);
+        }
+    }
+
+    void SweepCompletedSlotsLocked() noexcept
+    {
+        if (!fence) return;
+        const UINT64 completed = fence->GetCompletedValue();
+        if (completed == UINT64_MAX) return;
+        for (auto& s : ringSlots) {
+            if (s.fenceVal != 0ull && s.fenceVal <= completed) {
+                s.destKeepAlive.Reset();
+                s.fenceVal = 0ull;
+            }
+        }
+    }
+
+    void ClearPublishedLocked() noexcept
+    {
+        latestSignaledFence.store(0ull, std::memory_order_release);
+        Microsoft::WRL::ComPtr<ID3D12Fence> oldPublished;
+        {
+            ExclusiveSrwLockGuard g(publishLock);
+            publishedDeviceIdentity = nullptr;
+            publishedDeviceRaw = nullptr;
+            publishedQueueRaw = nullptr;
+            oldPublished = std::move(publishedFence);
+        }
+        if (pool_core::IsProcessShuttingDown()) {
+            (void)oldPublished.Detach();
+        }
+    }
+
     void ResetLocked() noexcept
     {
-        if (stagingBuf && stagingMapped && !pool_core::IsProcessShuttingDown()) {
-            const D3D12_RANGE written{0u, 0u};
-            stagingBuf->Unmap(0u, &written);
+        const bool shuttingDown = pool_core::IsProcessShuttingDown();
+        if (!shuttingDown && fence && fenceVal > 0ull) {
+            WaitFenceLocked(fenceVal, 5000u);
         }
-        stagingMapped = nullptr;
-        cachedPatternBytes = 0u;
-        cachedFilledBytes = 0u;
-        if (!pool_core::IsProcessShuttingDown()) {
-            stagingBuf.Reset();
-            cmdList.Reset();
-            alloc.Reset();
+        ClearPublishedLocked();
+        if (!shuttingDown) {
+            patternStagings.clear();
+            for (auto& s : ringSlots) {
+                s.destKeepAlive.Reset();
+                s.cmdList.Reset();
+                s.alloc.Reset();
+                s.fenceVal = 0ull;
+            }
             fence.Reset();
             queue.Reset();
         } else {
-            (void)stagingBuf.Detach();
-            (void)cmdList.Detach();
-            (void)alloc.Detach();
+            for (auto& p : patternStagings) (void)p.buffer.Detach();
+            patternStagings.clear();
+            for (auto& s : ringSlots) {
+                (void)s.destKeepAlive.Detach();
+                (void)s.cmdList.Detach();
+                (void)s.alloc.Detach();
+                s.fenceVal = 0ull;
+            }
             (void)fence.Detach();
             (void)queue.Detach();
         }
@@ -901,13 +1124,15 @@ struct NeutralGrayUploadCtx {
             eventHandle = nullptr;
         }
         device = nullptr;
+        deviceIdentity = nullptr;
+        nextRingSlot = 0u;
         fenceVal = 0ull;
     }
 
     bool EnsureInitializedLocked(ID3D12Device* dev) noexcept
     {
         if (!dev) return false;
-        if (device == dev && queue && alloc && cmdList && fence && eventHandle && stagingBuf && stagingMapped) {
+        if (device == dev && queue && fence && eventHandle) {
             return true;
         }
         ResetLocked();
@@ -925,11 +1150,7 @@ struct NeutralGrayUploadCtx {
             }
             queueType = D3D12_COMMAND_LIST_TYPE_DIRECT;
         }
-        if (FAILED(dev->CreateCommandAllocator(queueType, IID_PPV_ARGS(alloc.ReleaseAndGetAddressOf()))) || !alloc ||
-            FAILED(dev->CreateCommandList(0u, queueType, alloc.Get(), nullptr,
-                                          IID_PPV_ARGS(cmdList.ReleaseAndGetAddressOf()))) || !cmdList ||
-            FAILED(cmdList->Close()) ||
-            FAILED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.ReleaseAndGetAddressOf()))) || !fence) {
+        if (FAILED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.ReleaseAndGetAddressOf()))) || !fence) {
             ResetLocked();
             return false;
         }
@@ -938,84 +1159,105 @@ struct NeutralGrayUploadCtx {
             ResetLocked();
             return false;
         }
+        device = dev;
+        deviceIdentity = ResolveComIdentityPtr(dev);
+        fenceVal = 0ull;
+        nextRingSlot = 0u;
+        {
+            ExclusiveSrwLockGuard g(publishLock);
+            publishedDeviceIdentity = deviceIdentity;
+            publishedDeviceRaw = dev;
+            publishedQueueRaw = queue.Get();
+            publishedFence = fence;
+        }
+        return true;
+    }
+
+    bool EnsureRingSlotLocked(RingSlot& slot) noexcept
+    {
+        if (slot.alloc && slot.cmdList) return true;
+        if (!device) return false;
+        Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+        if (FAILED(device->CreateCommandAllocator(queueType, IID_PPV_ARGS(alloc.GetAddressOf()))) || !alloc ||
+            FAILED(device->CreateCommandList(0u, queueType, alloc.Get(), nullptr,
+                                             IID_PPV_ARGS(list.GetAddressOf()))) || !list ||
+            FAILED(list->Close())) {
+            return false;
+        }
+        slot.alloc = std::move(alloc);
+        slot.cmdList = std::move(list);
+        return true;
+    }
+
+    ID3D12Resource* GetOrCreatePatternStagingLocked(const std::byte pattern[16], UINT patternBytes) noexcept
+    {
+        for (const auto& entry : patternStagings) {
+            if (entry.patternBytes == patternBytes &&
+                std::memcmp(entry.pattern.data(), pattern, patternBytes) == 0 &&
+                entry.buffer) {
+                return entry.buffer.Get();
+            }
+        }
+        if (!device || patternBytes == 0u || patternBytes > 16u) return nullptr;
         const D3D12_HEAP_PROPERTIES upHeap{
             D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
         const D3D12_RESOURCE_DESC upDesc{
             D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kStagingBytes, 1u, 1u, 1u,
             DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
-        if (FAILED(dev->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
-                                                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                IID_PPV_ARGS(stagingBuf.ReleaseAndGetAddressOf()))) || !stagingBuf) {
-            ResetLocked();
-            return false;
+        Microsoft::WRL::ComPtr<ID3D12Resource> buf;
+        if (FAILED(device->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
+                                                   D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                   IID_PPV_ARGS(buf.GetAddressOf()))) || !buf) {
+            return nullptr;
         }
         const D3D12_RANGE noRead{0u, 0u};
-        void* ptr = nullptr;
-        if (FAILED(stagingBuf->Map(0u, &noRead, &ptr)) || !ptr) {
-            ResetLocked();
-            return false;
+        void* rawPtr = nullptr;
+        if (FAILED(buf->Map(0u, &noRead, &rawPtr)) || !rawPtr) {
+            return nullptr;
         }
-        stagingMapped = static_cast<std::byte*>(ptr);
-        device = dev;
-        fenceVal = 0ull;
-        return true;
-    }
-
-    void EnsurePatternFilledLocked(const std::byte pattern[16], UINT patternBytes, size_t needBytes) noexcept
-    {
-        const size_t clampedNeed = (std::min)(needBytes, static_cast<size_t>(kStagingBytes));
-        if (cachedPatternBytes == patternBytes &&
-            std::memcmp(cachedPattern.data(), pattern, patternBytes) == 0 &&
-            cachedFilledBytes >= clampedNeed) {
-            return;
-        }
-        size_t startOff = 0u;
-        if (cachedPatternBytes == patternBytes &&
-            std::memcmp(cachedPattern.data(), pattern, patternBytes) == 0) {
-            startOff = cachedFilledBytes;
-        } else {
-            std::memcpy(cachedPattern.data(), pattern, patternBytes);
-            cachedPatternBytes = patternBytes;
-            cachedFilledBytes = 0u;
-        }
-        // Round up to a multiple of patternBytes (power of 2 in {1,2,4,8,16}, divides 256).
-        const size_t alignedTarget = (std::min)(
-            static_cast<size_t>(kStagingBytes),
-            (clampedNeed + static_cast<size_t>(patternBytes) - 1u) & ~(static_cast<size_t>(patternBytes) - 1u));
+        auto* dst = static_cast<std::byte*>(rawPtr);
         if (patternBytes == 1u) {
-            std::memset(stagingMapped + startOff, static_cast<int>(std::to_integer<uint8_t>(pattern[0])),
-                        alignedTarget - startOff);
+            std::memset(dst, static_cast<int>(std::to_integer<uint8_t>(pattern[0])),
+                        static_cast<size_t>(kStagingBytes));
         } else {
-            // Seed a 256-byte tile once, then blast 256-byte chunks into write-combined UPLOAD memory.
             std::byte tile256[256u];
             for (size_t off = 0u; off < sizeof(tile256); off += patternBytes) {
                 std::memcpy(tile256 + off, pattern, patternBytes);
             }
-            size_t pos = startOff;
-            while (pos < alignedTarget) {
-                const size_t rem = alignedTarget - pos;
-                const size_t tileOff = pos & 255u;
-                const size_t chunk = (std::min)(rem, sizeof(tile256) - tileOff);
-                std::memcpy(stagingMapped + pos, tile256 + tileOff, chunk);
-                pos += chunk;
+            for (size_t pos = 0u; pos < static_cast<size_t>(kStagingBytes); pos += sizeof(tile256)) {
+                std::memcpy(dst + pos, tile256, sizeof(tile256));
             }
         }
-        cachedFilledBytes = alignedTarget;
+        const D3D12_RANGE written{0u, static_cast<SIZE_T>(kStagingBytes)};
+        buf->Unmap(0u, &written);
+        PatternStaging created{};
+        std::memcpy(created.pattern.data(), pattern, patternBytes);
+        created.patternBytes = patternBytes;
+        created.buffer = std::move(buf);
+        try {
+            patternStagings.push_back(std::move(created));
+            return patternStagings.back().buffer.Get();
+        } catch (...) {
+            return nullptr;
+        }
     }
 
     HRESULT UploadLocked(
         ID3D12Device* dev, ID3D12Resource* tex, const D3D12_RESOURCE_DESC& desc,
         DXGI_FORMAT concreteCopyFmt, UINT firstMip, UINT mipCount, bool waitReservedTilePool,
-        const std::byte blockBytes[16], UINT blockByteSize, UINT blockDim) noexcept
+        const std::byte blockBytes[16], UINT blockByteSize, UINT blockDim,
+        bool waitSynchronously) noexcept
     {
         if (!EnsureInitializedLocked(dev)) return S_FALSE;
         const UINT totalMips = desc.MipLevels ? static_cast<UINT>(desc.MipLevels) : 1u;
-        const UINT endMip = (std::min)(firstMip + mipCount, totalMips);
+        if (firstMip >= totalMips) return S_FALSE;
+        const UINT endMip = (mipCount >= totalMips - firstMip) ? totalMips : (firstMip + mipCount);
         const UINT slices = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
             ? 1u : (std::max)(1u, static_cast<UINT>(desc.DepthOrArraySize));
 
-        // Precompute maximum staging span needed across the requested mip range.
-        size_t maxNeededBytes = 0u;
+        // Validate pitch bounds before touching ring slots or allocating staging.
+        bool anySubresource = false;
         for (UINT mip = firstMip; mip < endMip; ++mip) {
             const UINT64 mipW = (std::max)(UINT64{1u}, desc.Width >> mip);
             const UINT mipH = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
@@ -1029,16 +1271,45 @@ struct NeutralGrayUploadCtx {
             const UINT64 rowBytes = UINT64{blocksX} * UINT64{blockByteSize};
             const UINT64 rowPitch = (rowBytes + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1ull) &
                 ~static_cast<UINT64>(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
-            if (rowPitch == 0ull || rowPitch > kStagingBytes) return S_FALSE;
-            const UINT64 subBytes = rowPitch * UINT64{blocksY};
-            const size_t clamped = static_cast<size_t>((std::min)(subBytes, kStagingBytes));
-            if (clamped > maxNeededBytes) maxNeededBytes = clamped;
+            if (rowPitch == 0ull || rowPitch > kStagingBytes || blocksY == 0u) return S_FALSE;
+            anySubresource = true;
         }
-        if (maxNeededBytes == 0u) return S_FALSE;
-        EnsurePatternFilledLocked(blockBytes, blockByteSize, maxNeededBytes);
+        if (!anySubresource) return S_FALSE;
 
-        HRESULT hr = alloc->Reset();
-        if (SUCCEEDED(hr)) hr = cmdList->Reset(alloc.Get(), nullptr);
+        ID3D12Resource* const patternBuf = GetOrCreatePatternStagingLocked(blockBytes, blockByteSize);
+        if (!patternBuf) return S_FALSE;
+
+        SweepCompletedSlotsLocked();
+        size_t chosen = kRingSlots;
+        for (size_t probe = 0u; probe < kRingSlots; ++probe) {
+            const size_t idx = (nextRingSlot + probe) % kRingSlots;
+            if (ringSlots[idx].fenceVal == 0ull) {
+                chosen = idx;
+                break;
+            }
+        }
+        if (chosen == kRingSlots) {
+            // All 32 async slots in flight: wait only on the oldest slot.
+            UINT64 oldestFence = UINT64_MAX;
+            for (size_t i = 0u; i < kRingSlots; ++i) {
+                if (ringSlots[i].fenceVal != 0ull && ringSlots[i].fenceVal < oldestFence) {
+                    oldestFence = ringSlots[i].fenceVal;
+                    chosen = i;
+                }
+            }
+            if (chosen == kRingSlots) chosen = nextRingSlot % kRingSlots;
+            WaitFenceLocked(ringSlots[chosen].fenceVal, INFINITE);
+            SweepCompletedSlotsLocked();
+            if (ringSlots[chosen].fenceVal != 0ull) {
+                return DXGI_ERROR_DEVICE_REMOVED;
+            }
+        }
+
+        RingSlot& slot = ringSlots[chosen];
+        if (!EnsureRingSlotLocked(slot)) return S_FALSE;
+
+        HRESULT hr = slot.alloc->Reset();
+        if (SUCCEEDED(hr)) hr = slot.cmdList->Reset(slot.alloc.Get(), nullptr);
         if (FAILED(hr)) return hr;
 
         if (queueType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
@@ -1048,7 +1319,7 @@ struct NeutralGrayUploadCtx {
             pre.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
             pre.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
             pre.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-            cmdList->ResourceBarrier(1u, &pre);
+            slot.cmdList->ResourceBarrier(1u, &pre);
         }
 
         for (UINT mip = firstMip; mip < endMip; ++mip) {
@@ -1079,7 +1350,7 @@ struct NeutralGrayUploadCtx {
                         const UINT stripH = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
                             ? 1u : (stripBlockRows * blockDim);
                         D3D12_TEXTURE_COPY_LOCATION srcLoc{};
-                        srcLoc.pResource = stagingBuf.Get();
+                        srcLoc.pResource = patternBuf;
                         srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
                         srcLoc.PlacedFootprint.Offset = 0ull;
                         srcLoc.PlacedFootprint.Footprint.Format = concreteCopyFmt;
@@ -1091,12 +1362,12 @@ struct NeutralGrayUploadCtx {
                         const bool fullSubresource =
                             (by == 0u && stripBlockRows == blocksY && mipD == 1u);
                         if (fullSubresource) {
-                            cmdList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+                            slot.cmdList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
                         } else {
                             const D3D12_BOX srcBox{0u, 0u, 0u, alignedW, stripH, 1u};
                             const UINT dstY = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
                                 ? 0u : (by * blockDim);
-                            cmdList->CopyTextureRegion(&dstLoc, 0u, dstY, z, &srcLoc, &srcBox);
+                            slot.cmdList->CopyTextureRegion(&dstLoc, 0u, dstY, z, &srcLoc, &srcBox);
                         }
                     }
                 }
@@ -1110,26 +1381,65 @@ struct NeutralGrayUploadCtx {
             post.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
             post.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
             post.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-            cmdList->ResourceBarrier(1u, &post);
+            slot.cmdList->ResourceBarrier(1u, &post);
         }
 
-        hr = cmdList->Close();
+        hr = slot.cmdList->Close();
         if (FAILED(hr)) return hr;
 
         if (waitReservedTilePool) {
             (void)UmaReservedTilePool::Instance().QueueGpuWaitForResource(tex, queue.Get());
         }
-        ID3D12CommandList* lists[] = {cmdList.Get()};
+        ID3D12CommandList* lists[] = {slot.cmdList.Get()};
         queue->ExecuteCommandLists(1u, lists);
         const UINT64 targetVal = ++fenceVal;
         hr = queue->Signal(fence.Get(), targetVal);
-        if (FAILED(hr)) return hr;
-        if (fence->GetCompletedValue() < targetVal) {
-            hr = fence->SetEventOnCompletion(targetVal, eventHandle);
-            if (FAILED(hr)) return hr;
-            ::WaitForSingleObject(eventHandle, INFINITE);
+        if (FAILED(hr)) {
+            slot.destKeepAlive = tex;
+            return hr;
+        }
+        slot.destKeepAlive = tex;
+        slot.fenceVal = targetVal;
+        nextRingSlot = (chosen + 1u) % kRingSlots;
+        latestSignaledFence.store(targetVal, std::memory_order_release);
+        g_neutralGrayAnySubmitted.store(true, std::memory_order_release);
+        if (waitSynchronously) {
+            WaitFenceLocked(targetVal, INFINITE);
+            SweepCompletedSlotsLocked();
         }
         return S_OK;
+    }
+
+    void QueueGpuWaitIfPending(
+        ID3D12CommandQueue* consumerQueue,
+        ID3D12Device* consumerDevRaw,
+        const IUnknown* consumerDevIdentity) const noexcept
+    {
+        const UINT64 target = latestSignaledFence.load(std::memory_order_acquire);
+        if (target == 0ull || !consumerQueue) return;
+        Microsoft::WRL::ComPtr<ID3D12Fence> f;
+        {
+            SharedSrwLockGuard g(publishLock);
+            if (!publishedFence || publishedQueueRaw == consumerQueue) return;
+            const bool devMatch = (publishedDeviceRaw == consumerDevRaw) ||
+                (consumerDevIdentity != nullptr && publishedDeviceIdentity == consumerDevIdentity);
+            if (!devMatch) return;
+            f = publishedFence;
+        }
+        const UINT64 completed = f->GetCompletedValue();
+        if (completed == UINT64_MAX || completed >= target) return;
+        (void)consumerQueue->Wait(f.Get(), target);
+    }
+
+    void WaitForIdleIfDevice(ID3D12Device* targetDevRaw, const IUnknown* targetDevIdentity) noexcept
+    {
+        if (latestSignaledFence.load(std::memory_order_acquire) == 0ull) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        const bool devMatch = (device == targetDevRaw) ||
+            (targetDevIdentity != nullptr && deviceIdentity == targetDevIdentity);
+        if (!devMatch || !fence || fenceVal == 0ull) return;
+        WaitFenceLocked(fenceVal, 5000u);
+        SweepCompletedSlotsLocked();
     }
 };
 
@@ -1144,7 +1454,16 @@ public:
     std::shared_ptr<NeutralGrayUploadCtx> Acquire(const void* owner) noexcept
     {
         if (!owner || pool_core::IsProcessShuttingDown()) return nullptr;
-        std::lock_guard<std::mutex> lock(mutex_);
+        if (!waitHookRegistered_.load(std::memory_order_acquire)) {
+            UmaReservedTilePool::Instance().RegisterAuxiliaryQueueWait(&QueueNeutralGrayGpuWaitLatest);
+            waitHookRegistered_.store(true, std::memory_order_release);
+        }
+        {
+            SharedSrwLockGuard lock(lock_);
+            auto it = byOwner_.find(owner);
+            if (it != byOwner_.end()) return it->second;
+        }
+        ExclusiveSrwLockGuard lock(lock_);
         auto it = byOwner_.find(owner);
         if (it != byOwner_.end()) return it->second;
         auto created = std::make_shared<NeutralGrayUploadCtx>();
@@ -1161,7 +1480,7 @@ public:
         if (!owner) return;
         std::shared_ptr<NeutralGrayUploadCtx> doomed;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            ExclusiveSrwLockGuard lock(lock_);
             auto it = byOwner_.find(owner);
             if (it != byOwner_.end()) {
                 doomed = std::move(it->second);
@@ -1174,10 +1493,57 @@ public:
         }
     }
 
+    void QueueGpuWaitLatest(ID3D12CommandQueue* consumerQueue) const noexcept
+    {
+        if (!consumerQueue || !g_neutralGrayAnySubmitted.load(std::memory_order_relaxed)) return;
+        Microsoft::WRL::ComPtr<ID3D12Device> consumerDev;
+        if (FAILED(consumerQueue->GetDevice(IID_PPV_ARGS(consumerDev.GetAddressOf()))) || !consumerDev) return;
+        const IUnknown* const devId = ResolveComIdentityPtr(consumerDev.Get());
+        std::array<std::shared_ptr<NeutralGrayUploadCtx>, 8u> inlineSnap{};
+        size_t inlineCount = 0u;
+        std::vector<std::shared_ptr<NeutralGrayUploadCtx>> extraSnap;
+        {
+            SharedSrwLockGuard lock(lock_);
+            for (const auto& kv : byOwner_) {
+                if (!kv.second || kv.second->latestSignaledFence.load(std::memory_order_acquire) == 0ull) continue;
+                if (inlineCount < inlineSnap.size()) {
+                    inlineSnap[inlineCount++] = kv.second;
+                } else {
+                    try { extraSnap.push_back(kv.second); } catch (...) {}
+                }
+            }
+        }
+        for (size_t i = 0u; i < inlineCount; ++i) {
+            inlineSnap[i]->QueueGpuWaitIfPending(consumerQueue, consumerDev.Get(), devId);
+        }
+        for (const auto& ctx : extraSnap) {
+            if (ctx) ctx->QueueGpuWaitIfPending(consumerQueue, consumerDev.Get(), devId);
+        }
+    }
+
+    void WaitForIdle(ID3D12Device* device) noexcept
+    {
+        if (!device || !g_neutralGrayAnySubmitted.load(std::memory_order_relaxed)) return;
+        const IUnknown* const devId = ResolveComIdentityPtr(device);
+        std::vector<std::shared_ptr<NeutralGrayUploadCtx>> snap;
+        {
+            SharedSrwLockGuard lock(lock_);
+            for (const auto& kv : byOwner_) {
+                if (kv.second) {
+                    try { snap.push_back(kv.second); } catch (...) {}
+                }
+            }
+        }
+        for (const auto& ctx : snap) {
+            if (ctx) ctx->WaitForIdleIfDevice(device, devId);
+        }
+    }
+
 private:
     NeutralGrayUploaderPool() noexcept = default;
-    std::mutex mutex_;
+    mutable SRWLOCK lock_ = SRWLOCK_INIT;
     std::unordered_map<const void*, std::shared_ptr<NeutralGrayUploadCtx>> byOwner_;
+    std::atomic<bool> waitHookRegistered_{false};
 };
 
 } // namespace
@@ -1312,6 +1678,15 @@ DXGI_FORMAT ResolveNeutralGrayCopyFormat(DXGI_FORMAT resourceFmt, DXGI_FORMAT se
     if (resourceFmt == DXGI_FORMAT_R8G8B8A8_TYPELESS) {
         return DXGI_FORMAT_R8G8B8A8_UNORM;
     }
+    // BC4_TYPELESS / BC5_TYPELESS only contain UNORM/SNORM (zero integer/float
+    // members) and back streaming YCbCr/luma/chroma/normal atlases; default to
+    // UNORM when no typed view hint is known yet (e.g. placed resource creation).
+    if (resourceFmt == DXGI_FORMAT_BC4_TYPELESS) {
+        return DXGI_FORMAT_BC4_UNORM;
+    }
+    if (resourceFmt == DXGI_FORMAT_BC5_TYPELESS) {
+        return DXGI_FORMAT_BC5_UNORM;
+    }
     return DXGI_FORMAT_UNKNOWN;
 }
 
@@ -1341,16 +1716,26 @@ HRESULT UploadNeutralGrayTextureMips(
         if (!ctx) return S_FALSE;
         std::lock_guard<std::mutex> lock(ctx->mutex);
         return ctx->UploadLocked(device, tex, desc, concreteCopyFmt, firstMip, mipCount, waitReservedTilePool,
-                                 blockBytes, blockByteSize, blockDim);
+                                 blockBytes, blockByteSize, blockDim, /*waitSynchronously=*/false);
     }
     NeutralGrayUploadCtx oneShot;
     return oneShot.UploadLocked(device, tex, desc, concreteCopyFmt, firstMip, mipCount, waitReservedTilePool,
-                                blockBytes, blockByteSize, blockDim);
+                                blockBytes, blockByteSize, blockDim, /*waitSynchronously=*/true);
 }
 
 void ReleaseNeutralGrayUploaderForOwner(const void* ownerResolver) noexcept
 {
     NeutralGrayUploaderPool::Instance().Release(ownerResolver);
+}
+
+void QueueNeutralGrayGpuWaitLatest(ID3D12CommandQueue* consumerQueue) noexcept
+{
+    NeutralGrayUploaderPool::Instance().QueueGpuWaitLatest(consumerQueue);
+}
+
+void WaitForNeutralGrayIdle(ID3D12Device* device) noexcept
+{
+    NeutralGrayUploaderPool::Instance().WaitForIdle(device);
 }
 
 } // namespace srv_backing

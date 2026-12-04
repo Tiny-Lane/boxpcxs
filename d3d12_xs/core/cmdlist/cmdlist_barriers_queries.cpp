@@ -1225,15 +1225,64 @@ void ClearUnorderedAccessViewImpl(
         }
     }
 
+    bool inspectedRawBufferUav = false;
+    DXGI_FORMAT inspectedBufferUavFormat = DXGI_FORMAT_UNKNOWN;
+    if (!isShadow && targetIsBuffer && self->descriptors->CpuCopyMirrorEnabled()) {
+        using Bridge = pc_compat::ScarlettDescriptorBridge;
+        Bridge::CpuMirrorToken tok{};
+        bool hasTok = false;
+        const UINT64 candidateAddrs[2]{
+            gpuHandle.ptr,
+            static_cast<UINT64>(cpuHandle.ptr)
+        };
+        for (const UINT64 addr : candidateAddrs) {
+            if (addr < 0x10000ull) {
+                continue;
+            }
+            Bridge::CpuMirrorToken probe{};
+            if (FastSehCopyCurrentProcessMemory(
+                    &probe, reinterpret_cast<const void*>(static_cast<UINT_PTR>(addr)), sizeof(probe)) &&
+                probe.magic == Bridge::kCpuMirrorTokenMagic) {
+                tok = probe;
+                hasTok = true;
+                break;
+            }
+        }
+        if (hasTok) {
+            Bridge::CpuMirrorToken effectiveTok = tok;
+            if (Bridge::IsPendingRawToken(tok)) {
+                Bridge::CpuMirrorToken resolvedTok{};
+                if (self->descriptors->ResolvePendingRawTokenForExternal(tok, resolvedTok)) {
+                    effectiveTok = resolvedTok;
+                }
+            }
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+            ComPtr<ID3D12Resource> inspectedRes;
+            self->descriptors->InspectCpuMirrorUav(effectiveTok, uavDesc, inspectedRes);
+            if (uavDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+                if ((uavDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0 ||
+                    uavDesc.Format == DXGI_FORMAT_R32_TYPELESS) {
+                    inspectedRawBufferUav = true;
+                } else if (uavDesc.Buffer.StructureByteStride == 0u &&
+                           uavDesc.Format != DXGI_FORMAT_UNKNOWN) {
+                    inspectedBufferUavFormat = uavDesc.Format;
+                }
+            }
+        }
+    }
+
     const bool isRawBufferUav =
-        isShadow && targetIsBuffer &&
-        (shadowEntry.shadowFormat == DXGI_FORMAT_R32_TYPELESS || shadowEntry.shadowFormat == DXGI_FORMAT_UNKNOWN);
+        inspectedRawBufferUav ||
+        (isShadow && targetIsBuffer &&
+         (shadowEntry.shadowFormat == DXGI_FORMAT_R32_TYPELESS || shadowEntry.shadowFormat == DXGI_FORMAT_UNKNOWN));
 
     DXGI_FORMAT effectiveFormat = DXGI_FORMAT_UNKNOWN;
     if (isShadow && shadowEntry.shadowFormat != DXGI_FORMAT_UNKNOWN) {
         effectiveFormat = shadowEntry.shadowFormat;
     } else if (isRawBufferUav) {
         effectiveFormat = DXGI_FORMAT_R32_TYPELESS;
+    } else if (inspectedBufferUavFormat != DXGI_FORMAT_UNKNOWN) {
+        effectiveFormat = inspectedBufferUavFormat;
     } else {
         effectiveFormat = targetDesc.Format;
     }

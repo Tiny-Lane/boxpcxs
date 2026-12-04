@@ -338,11 +338,14 @@ UINT RefreshTranslatedTableUmaBuffers(
         srvIndicesPopulated = true;
     }
 
-    // Step 2: Check lean 64-entry per-thread SimpleTableCache (keyed by tokens + bridge + registry epoch).
+    // Step 2: Check per-thread 1024-entry (256x4) SimpleTableCache keyed by tokens +
+    // bridge topology/records epochs + registry epoch (decoupled from unrelated
+    // texture PendingRaw history wraps and DirectMirrorCache epoch bumps).
     struct BridgeEpochTracker {
         const Bridge* bridge = nullptr;
         const ScarlettResourceAddressRegistry* registry = nullptr;
-        Bridge::MirrorMetadataVersion mirror{};
+        UINT64 topologyVersion = 0ull;
+        UINT64 recordsVersion = 0ull;
         std::weak_ptr<const ScarlettResourceAddressRegistry> registryLifetime;
         UINT64 bridgeGen = 0ull;
     };
@@ -352,18 +355,23 @@ UINT RefreshTranslatedTableUmaBuffers(
     const bool versionQuiescent = ((curRegistryEpoch & 1ull) == 0ull);
     if (s_bridgeTracker.bridge != descriptors ||
         s_bridgeTracker.registry != ctx.resourceRegistry ||
-        s_bridgeTracker.mirror != curMirrorVer ||
+        s_bridgeTracker.topologyVersion != curMirrorVer.topology ||
+        s_bridgeTracker.recordsVersion != curMirrorVer.records ||
         s_bridgeTracker.registryLifetime.expired()) {
         s_bridgeTracker.bridge = descriptors;
         s_bridgeTracker.registry = ctx.resourceRegistry;
-        s_bridgeTracker.mirror = curMirrorVer;
+        s_bridgeTracker.topologyVersion = curMirrorVer.topology;
+        s_bridgeTracker.recordsVersion = curMirrorVer.records;
         s_bridgeTracker.registryLifetime = ctx.resourceRegistry->weak_from_this();
         ++s_bridgeTracker.bridgeGen;
     }
     const UINT64 curBridgeGen = s_bridgeTracker.bridgeGen;
     const UINT64 curResetEpoch = g_resetEpoch.load(std::memory_order_acquire);
+    const UINT64 curForgetEpoch = g_listForgetEpoch.load(std::memory_order_acquire);
 
-    uint64_t cacheHash = tokenDigestLo ^ tokenDigestHi ^ (titleHandle >> 4u) ^ static_cast<uint64_t>(scanLimit);
+    uint64_t cacheHash = tokenDigestLo ^ tokenDigestHi ^
+                         (static_cast<uint64_t>(srvTokenCount) << 32u) ^
+                         static_cast<uint64_t>(scanLimit);
     cacheHash ^= cacheHash >> 33u;
     cacheHash *= 0xFF51AFD7ED558CCDull;
     cacheHash ^= cacheHash >> 33u;
@@ -377,22 +385,46 @@ UINT RefreshTranslatedTableUmaBuffers(
             const auto& cand = tls.tableCache[cacheSetBase + way];
             if (cand.valid &&
                 cand.resetEpoch == curResetEpoch &&
-                cand.titleHandle == titleHandle &&
                 cand.scanLimit == scanLimit &&
                 cand.srvTokenCount == srvTokenCount &&
                 cand.tokenDigestLo == tokenDigestLo &&
                 cand.tokenDigestHi == tokenDigestHi &&
                 cand.bridgeGeneration == curBridgeGen &&
-                cand.registryMutationEpoch == curRegistryEpoch) {
+                cand.registryMutationEpoch == curRegistryEpoch &&
+                (!cand.hasPendingRaw || cand.pendingHistoryEpoch == curMirrorVer.history)) {
                 hitWay = way;
                 break;
             }
         }
         if (hitWay < ThreadLocalScratch::kSimpleTableCacheWays) {
-            if (hitWay != 0u) {
-                std::swap(tls.tableCache[cacheSetBase], tls.tableCache[cacheSetBase + hitWay]);
+            for (size_t w = hitWay; w > 0u; --w) {
+                std::swap(tls.tableCache[cacheSetBase + w - 1u], tls.tableCache[cacheSetBase + w]);
             }
             auto& cacheEntry = tls.tableCache[cacheSetBase];
+            const auto isMirrorStillClean = [&](const Bridge::MirrorMetadataVersion& v) noexcept -> bool {
+                return v.topology == curMirrorVer.topology &&
+                       v.records == curMirrorVer.records &&
+                       (!cacheEntry.hasPendingRaw || v.history == curMirrorVer.history);
+            };
+            // Same-list deferred repeat skip: if every span in this exact table was
+            // already recorded into (listKey, listIdentity, listGeneration) with no
+            // intervening Forget/Reset/Registry/Mirror change, return 0 in O(1).
+            if (ctx.deferSyncToSubmit && ctx.listKey != nullptr &&
+                cacheEntry.lastRecordedListKey == ctx.listKey &&
+                cacheEntry.lastRecordedListIdentity == ctx.listIdentity &&
+                cacheEntry.lastRecordedListGen == ctx.listGeneration &&
+                cacheEntry.lastRecordedForgetEpoch == curForgetEpoch &&
+                cacheEntry.lastRecordedDevice == ctx.device &&
+                isMirrorStillClean(descriptors->ReadMirrorMetadataVersion()) &&
+                ctx.resourceRegistry->BufferMutationEpoch() == curRegistryEpoch &&
+                g_listForgetEpoch.load(std::memory_order_acquire) == curForgetEpoch &&
+                g_resetEpoch.load(std::memory_order_acquire) == curResetEpoch) {
+                g_stats.tableMemoHits.fetch_add(1ull, std::memory_order_relaxed);
+                if (profEnabled) {
+                    g_stats.profTblScanTicks.fetch_add(UmaQpcNow() - profTblStart, std::memory_order_relaxed);
+                }
+                return 0u;
+            }
             struct PinnedClearGuard {
                 std::vector<std::shared_ptr<const void>>& v;
                 ~PinnedClearGuard() noexcept { v.clear(); }
@@ -417,19 +449,29 @@ UINT RefreshTranslatedTableUmaBuffers(
                 }
             }
             if (lifetimesValid &&
-                descriptors->ReadMirrorMetadataVersion() == curMirrorVer &&
+                isMirrorStillClean(descriptors->ReadMirrorMetadataVersion()) &&
                 ctx.resourceRegistry->BufferMutationEpoch() == curRegistryEpoch) {
                 g_stats.tableMemoHits.fetch_add(1ull, std::memory_order_relaxed);
                 if (profEnabled) {
                     g_stats.profTblScanTicks.fetch_add(UmaQpcNow() - profTblStart, std::memory_order_relaxed);
                 }
                 UINT syncedCount = 0u;
+                bool allRecordedOk = true;
                 for (const auto& sp : cacheEntry.spans) {
                     const auto r = RefreshUmaBufferRange(
                         ctx, sp.res, sp.baseAddress, sp.backingBytes, sp.begin, sp.end - sp.begin);
                     if (r.DidSync()) {
                         ++syncedCount;
+                    } else if (r.status == UmaBufferRefreshStatus::Error) {
+                        allRecordedOk = false;
                     }
+                }
+                if (ctx.deferSyncToSubmit && ctx.listKey != nullptr && allRecordedOk) {
+                    cacheEntry.lastRecordedListKey = ctx.listKey;
+                    cacheEntry.lastRecordedListIdentity = ctx.listIdentity;
+                    cacheEntry.lastRecordedListGen = ctx.listGeneration;
+                    cacheEntry.lastRecordedForgetEpoch = curForgetEpoch;
+                    cacheEntry.lastRecordedDevice = ctx.device;
                 }
                 return syncedCount;
             }
@@ -502,6 +544,7 @@ UINT RefreshTranslatedTableUmaBuffers(
     }
     bool needsSpanSort = false;
     bool cacheable = versionQuiescent && fullCopyOk && !ctx.forceRescan;
+    bool sawPendingRaw = false;
     UINT64 localBufSrvs = 0ull;
     UINT64 localDedup = 0ull;
 
@@ -509,9 +552,12 @@ UINT RefreshTranslatedTableUmaBuffers(
         for (UINT si = 0u; si < srvTokenCount; ++si) {
             const uint16_t tokIdx = tls.tableSrvIndices[si];
             const auto& token = tokens[tokIdx];
+            const bool isPending = Bridge::IsPendingRawToken(token);
+            if (isPending) {
+                sawPendingRaw = true;
+            }
             size_t bucket = 0u;
             if (useDedup) {
-                const bool isPending = Bridge::IsPendingRawToken(token);
                 const uint32_t pendingCid = isPending ? static_cast<uint32_t>(token.view.reserved >> 32u) : 0u;
                 const UINT64 hashKey = (pendingCid != 0u)
                     ? ((static_cast<UINT64>(Bridge::kPendingRawRecordFlag) << 32u) | static_cast<UINT64>(pendingCid))
@@ -624,33 +670,48 @@ UINT RefreshTranslatedTableUmaBuffers(
         g_stats.tableRefreshSpans.fetch_add(static_cast<UINT64>(mergedSpanCount), std::memory_order_relaxed);
     }
 
+    ThreadLocalScratch::SimpleTableCacheEntry* insertedCacheEntry = nullptr;
+    const auto postScanVer = descriptors->ReadMirrorMetadataVersion();
+    const bool postScanMirrorClean =
+        postScanVer.topology == curMirrorVer.topology &&
+        postScanVer.records == curMirrorVer.records &&
+        (!sawPendingRaw || postScanVer.history == curMirrorVer.history);
     if (cacheable &&
-        descriptors->ReadMirrorMetadataVersion() == curMirrorVer &&
+        postScanMirrorClean &&
         ctx.resourceRegistry->BufferMutationEpoch() == curRegistryEpoch) {
-        uint64_t finalHash = tokenDigestLo ^ tokenDigestHi ^ (titleHandle >> 4u) ^ static_cast<uint64_t>(scanLimit);
+        uint64_t finalHash = tokenDigestLo ^ tokenDigestHi ^
+                             (static_cast<uint64_t>(srvTokenCount) << 32u) ^
+                             static_cast<uint64_t>(scanLimit);
         finalHash ^= finalHash >> 33u;
         finalHash *= 0xFF51AFD7ED558CCDull;
         finalHash ^= finalHash >> 33u;
         const size_t dstSetBase =
             (static_cast<size_t>(finalHash) & (ThreadLocalScratch::kSimpleTableCacheSets - 1u)) *
             ThreadLocalScratch::kSimpleTableCacheWays;
-        // LRU insert into way 0 (shifting previous MRU way 0 into way 1).
-        if (tls.tableCache[dstSetBase].valid) {
-            std::swap(tls.tableCache[dstSetBase], tls.tableCache[dstSetBase + 1u]);
+        // 4-way LRU insert into way 0 (shifting ways [0..k-2] right by 1).
+        for (size_t w = ThreadLocalScratch::kSimpleTableCacheWays - 1u; w > 0u; --w) {
+            std::swap(tls.tableCache[dstSetBase + w - 1u], tls.tableCache[dstSetBase + w]);
         }
         auto& dstEntry = tls.tableCache[dstSetBase];
         try {
             dstEntry.spans = tls.tableSpans;
             dstEntry.lifetimes = planLifetimes;
             dstEntry.resetEpoch = curResetEpoch;
-            dstEntry.titleHandle = titleHandle;
             dstEntry.scanLimit = scanLimit;
             dstEntry.srvTokenCount = srvTokenCount;
             dstEntry.tokenDigestLo = tokenDigestLo;
             dstEntry.tokenDigestHi = tokenDigestHi;
             dstEntry.bridgeGeneration = curBridgeGen;
             dstEntry.registryMutationEpoch = curRegistryEpoch;
+            dstEntry.pendingHistoryEpoch = curMirrorVer.history;
+            dstEntry.hasPendingRaw = sawPendingRaw;
+            dstEntry.lastRecordedListKey = nullptr;
+            dstEntry.lastRecordedListIdentity = 0ull;
+            dstEntry.lastRecordedListGen = 0ull;
+            dstEntry.lastRecordedForgetEpoch = 0ull;
+            dstEntry.lastRecordedDevice = nullptr;
             dstEntry.valid = true;
+            insertedCacheEntry = &dstEntry;
         } catch (...) {
             dstEntry.valid = false;
         }
@@ -661,6 +722,7 @@ UINT RefreshTranslatedTableUmaBuffers(
     }
 
     UINT syncedCount = 0u;
+    bool allRecordedOk = true;
     for (size_t idx = 0u; idx < mergedSpanCount; ++idx) {
         const auto& merged = tls.tableSpans[idx];
         const auto r = RefreshUmaBufferRange(
@@ -668,7 +730,17 @@ UINT RefreshTranslatedTableUmaBuffers(
             merged.begin, merged.end - merged.begin);
         if (r.DidSync()) {
             ++syncedCount;
+        } else if (r.status == UmaBufferRefreshStatus::Error) {
+            allRecordedOk = false;
         }
+    }
+    if (insertedCacheEntry != nullptr && ctx.deferSyncToSubmit && !ctx.forceRescan &&
+        ctx.listKey != nullptr && allRecordedOk) {
+        insertedCacheEntry->lastRecordedListKey = ctx.listKey;
+        insertedCacheEntry->lastRecordedListIdentity = ctx.listIdentity;
+        insertedCacheEntry->lastRecordedListGen = ctx.listGeneration;
+        insertedCacheEntry->lastRecordedForgetEpoch = curForgetEpoch;
+        insertedCacheEntry->lastRecordedDevice = ctx.device;
     }
     return syncedCount;
 }

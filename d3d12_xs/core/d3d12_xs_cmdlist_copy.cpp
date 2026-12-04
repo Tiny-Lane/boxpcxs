@@ -1,6 +1,7 @@
 #include "cmdlist/cmdlist_core_internal.h"
 #include "../scarlett_native_transfers.h"
 #include "../scarlett_gpu_written_tracker.h"
+#include "../srv_backing/srv_backing_formats.h"
 
 #include <atomic>
 #include <cstdint>
@@ -406,6 +407,23 @@ bool RecordBufferMediatedTextureRegionCopy(
     }
     const DXGI_FORMAT dstCopyFmt = ResolveConcreteTextureCopyFormat(dstDesc.Format);
     const DXGI_FORMAT srcCopyFmt = ResolveConcreteTextureCopyFormat(srcDesc.Format);
+    DXGI_FORMAT dstScarlettFmt = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT srcScarlettFmt = DXGI_FORMAT_UNKNOWN;
+    if (self->resourceRegistry) {
+        pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
+        if (self->resourceRegistry->TryPeekByNativeMetadata(dstNative, meta)) {
+            dstScarlettFmt = meta.scarlettDesc.Format;
+        }
+        if (self->resourceRegistry->TryPeekByNativeMetadata(srcNative, meta)) {
+            srcScarlettFmt = meta.scarlettDesc.Format;
+        }
+    }
+    if (pc_compat::srv_backing::IsIncompatibleStandInBitCopy(
+            dstCopyFmt, dstScarlettFmt, srcCopyFmt, srcScarlettFmt) ||
+        pc_compat::srv_backing::IsIncompatibleStandInBitCopy(
+            dstDesc.Format, dstScarlettFmt, srcDesc.Format, srcScarlettFmt)) {
+        return false;
+    }
     UINT dstBlockBytes = 0u, dstBlockDim = 1u;
     UINT srcBlockBytes = 0u, srcBlockDim = 1u;
     if (!GetTextureCopyBlockMetrics(dstCopyFmt, dstBlockBytes, dstBlockDim) ||

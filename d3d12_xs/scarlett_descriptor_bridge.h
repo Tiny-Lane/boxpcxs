@@ -342,6 +342,9 @@ private:
         uint64_t mirrorTokenSig = 0ull;
         uint64_t mirrorRecordEvictEpoch = 0ull;
         uint64_t key = 0;
+        UINT64 cbvTitleAddr = 0ull;
+        UINT cbvTitleSize = 0u;
+        uint64_t cbvContentHash = 0ull;
         CachedTitleVaSlot cachedTitleVa{};
         bool unordered = false;
         bool isBindlessUmaCandidate = false;
@@ -353,6 +356,7 @@ private:
         std::unordered_map<UINT, std::shared_ptr<const NativeView>> views;
         std::atomic<uint32_t> bufferSrvCount{0u};
         std::atomic<uint32_t> cbvSnapshotCount{0u};
+        std::atomic<uint32_t> titleCbvCount{0u};
     };
 
     static constexpr UINT kNativeViewStripeCount = 512u;
@@ -1021,7 +1025,7 @@ public:
             CbvSnapshotPtr snapshot;
         };
         static constexpr size_t kInlineDirectCbvCap = 4u;
-        static constexpr size_t kInlineResourceCap = 4u;
+        static constexpr size_t kInlineResourceCap = 12u;
 
         bool HasInlineOrRecentResource(const ID3D12Resource* res) const noexcept
         {
@@ -1037,14 +1041,20 @@ public:
             return false;
         }
 
-        void PushResource(ComPtr<ID3D12Resource> res)
+        void PushResourceUnchecked(ComPtr<ID3D12Resource> res)
         {
-            if (!res || HasInlineOrRecentResource(res.Get())) return;
+            if (!res) return;
             if (inlineResourceCount_ < kInlineResourceCap) {
                 inlineResources_[inlineResourceCount_++] = std::move(res);
             } else {
                 resources_.push_back(std::move(res));
             }
+        }
+
+        void PushResource(ComPtr<ID3D12Resource> res)
+        {
+            if (!res || HasInlineOrRecentResource(res.Get())) return;
+            PushResourceUnchecked(std::move(res));
         }
 
         void PushResource(ID3D12Resource* res)
@@ -1083,6 +1093,31 @@ public:
         bool hasUnresolvedSlot_ = false;
     };
 
+private:
+    static constexpr size_t kPendingRawVaShardCount = 256u;
+    static constexpr size_t kMaxPendingRawVaSpansPerShard = 16384u;
+    static constexpr size_t kPendingRawVaPointMemoSlots = 16384u;
+    static constexpr UINT64 kPendingRawVaPageShift = 20u; // 1 MiB page shards (256 MiB stride)
+    static constexpr UINT64 kPendingRawVaPageBytes = UINT64{1} << kPendingRawVaPageShift;
+    static constexpr uint16_t kPendingRawVaShardGlobal = 0xFFFFu;
+    static constexpr uint16_t kPendingRawVaShardZeroVa = 0xFFFEu;
+    static constexpr uint16_t kPendingRawVaShardTopology = 0xFFFDu;
+
+    static constexpr uint8_t kPendingRawEpochModeTopology = 0u;
+    static constexpr uint8_t kPendingRawEpochModeShardOk = 1u;
+    static constexpr uint8_t kPendingRawEpochModeShardNull = 2u;
+    static constexpr uint8_t kPendingRawEpochModeZeroVa = 3u;
+    static constexpr uint8_t kPendingRawEpochModeGlobalInv = 4u;
+
+    struct PendingRawEpochStamp {
+        uint64_t epoch = 0ull;
+        uint16_t guardShard = kPendingRawVaShardTopology;
+        uint8_t epochMode = kPendingRawEpochModeTopology;
+        uint8_t vaShard = 0u;
+        uint8_t nullRetryBucket = 0u;
+    };
+
+public:
     class Heap {
     public:
         ~Heap();
@@ -1140,6 +1175,7 @@ public:
         static constexpr uint8_t kSlotStateNative = 1u;
         static constexpr uint8_t kSlotStateLazyPlaceholder = 2u;
         static constexpr uint8_t kSlotStatePendingRaw = 3u;
+        static constexpr uint8_t kSlotStateDeferredPlaceholder = 4u;
         static constexpr UINT kPendingPageShift = 12u;
         static constexpr UINT kPendingPageSize = 1u << kPendingPageShift;
         static constexpr UINT kPendingPageMask = kPendingPageSize - 1u;
@@ -1158,45 +1194,54 @@ public:
             uint8_t isUav = 0u;
             uint8_t state = kPendingStateEmpty;
             uint8_t nativeCommitClaim = 0u;
+            uint8_t vaShard = 0u;
+            uint8_t vaEpochMode = kPendingRawEpochModeTopology;
+            uint8_t nullRetryBucket = 0u;
             // VA rebinding already clears reserved when invalidating a slot.
             uint32_t reserved = 0u;
             uint32_t materializedEpochHigh = 0u;
             uint64_t seq = 0ull;
             CpuMirrorToken cachedMirrorToken{};
 
-            bool WasMaterializedAt(uint64_t epoch) const noexcept
+            uint64_t MaterializedEpoch() const noexcept
             {
-                return reserved == static_cast<uint32_t>(epoch) &&
-                    materializedEpochHigh == static_cast<uint32_t>(epoch >> 32u);
+                return (uint64_t{materializedEpochHigh} << 32u) | uint64_t{reserved};
             }
 
-            // Concrete and deferred-UMA-texture successful decodes both register their
-            // VA regions in pendingRawVaRegions_ (and deferredVaSlotIndex_) so they use
-            // the VA-region-filtered invalidation epoch instead of global topology churn.
-            // NULL decodes stay on topology because a future registration can supply backing.
-            static bool MaterializedUsesInvalidation(uint8_t state, const CpuMirrorToken& token) noexcept
+            uint16_t GuardShardTag() const noexcept
             {
-                return state == kPendingStateMaterializedOk &&
-                    token.magic == kCpuMirrorTokenMagic;
+                switch (vaEpochMode) {
+                case kPendingRawEpochModeShardOk:
+                case kPendingRawEpochModeShardNull:
+                    return static_cast<uint16_t>(vaShard);
+                case kPendingRawEpochModeZeroVa:
+                    return kPendingRawVaShardZeroVa;
+                case kPendingRawEpochModeGlobalInv:
+                    return kPendingRawVaShardGlobal;
+                default:
+                    return kPendingRawVaShardTopology;
+                }
             }
 
-            bool WasMaterializedAtInvalidation(uint64_t epoch) const noexcept
+            PendingRawEpochStamp MakeEpochStamp() const noexcept
             {
-                return MaterializedUsesInvalidation(state, cachedMirrorToken) && WasMaterializedAt(epoch);
+                return PendingRawEpochStamp{
+                    MaterializedEpoch(), GuardShardTag(), vaEpochMode, vaShard, nullRetryBucket};
             }
 
-            bool HasCurrentMaterializedState(uint64_t topology, uint64_t invalidation) const noexcept
-            {
-                return MaterializedUsesInvalidation(state, cachedMirrorToken)
-                    ? WasMaterializedAtInvalidation(invalidation) : WasMaterializedAt(topology);
-            }
-
-            void SetMaterializedEpoch(uint64_t epoch) noexcept
+            void SetMaterializedEpoch(uint64_t epoch,
+                                      uint8_t mode = kPendingRawEpochModeTopology,
+                                      uint8_t shard = 0u,
+                                      uint8_t retryBucket = 0u) noexcept
             {
                 reserved = static_cast<uint32_t>(epoch);
                 materializedEpochHigh = static_cast<uint32_t>(epoch >> 32u);
+                vaEpochMode = mode;
+                vaShard = shard;
+                nullRetryBucket = retryBucket;
             }
         };
+        static_assert(sizeof(PendingRawSlot) == 176u, "PendingRawSlot size must remain 176 bytes");
 
         struct PendingStripe {
             mutable descriptor_bridge_detail::SrwLock lock{};
@@ -1383,6 +1428,9 @@ public:
             }
             RetireUavShadowLocked(std::move(it->second.shadowResource));
             rawTwinShadowSlots_.erase(it);
+            if (bridgeRawTwinShadowEpoch_ != nullptr) {
+                bridgeRawTwinShadowEpoch_->fetch_add(1ull, std::memory_order_release);
+            }
             return true;
         }
 
@@ -1409,11 +1457,17 @@ public:
                    (!rawTwinShadowSlots_.empty() && rawTwinShadowSlots_.find(index) != rawTwinShadowSlots_.end());
         }
 
-        // Requires heapMutex_. Keeps both per-heap and bridge-wide UAV shadow counters in sync.
+        // Requires heapMutex_. Keeps both per-heap and bridge-wide UAV and raw-twin shadow counters in sync.
         void SyncUavShadowCountLocked() noexcept
         {
-            const uint32_t next = static_cast<uint32_t>(
-                uavShadowSlots_.size() + rawTwinShadowSlots_.size());
+            const uint32_t nextRaw = static_cast<uint32_t>(rawTwinShadowSlots_.size());
+            const uint32_t prevRaw = rawTwinShadowCount_.exchange(nextRaw, std::memory_order_acq_rel);
+            if (nextRaw != prevRaw && bridgeRawTwinShadowCounter_ != nullptr) {
+                bridgeRawTwinShadowCounter_->fetch_add(
+                    static_cast<int64_t>(nextRaw) - static_cast<int64_t>(prevRaw),
+                    std::memory_order_release);
+            }
+            const uint32_t next = static_cast<uint32_t>(uavShadowSlots_.size()) + nextRaw;
             const uint32_t prev = uavShadowCount_.exchange(next, std::memory_order_acq_rel);
             if (next != prev && bridgeUavShadowCounter_ != nullptr) {
                 bridgeUavShadowCounter_->fetch_add(
@@ -1455,6 +1509,9 @@ public:
             if (!inserted) {
                 RetireUavShadowLocked(std::move(it->second.shadowResource));
                 it->second = std::move(entry);
+            }
+            if (bridgeRawTwinShadowEpoch_ != nullptr) {
+                bridgeRawTwinShadowEpoch_->fetch_add(1ull, std::memory_order_release);
             }
             SyncUavShadowCountLocked();
         }
@@ -1584,11 +1641,32 @@ public:
         std::unordered_map<UINT, UavShadowEntry> uavShadowSlots_;
         std::unordered_map<UINT, UavShadowEntry> rawTwinShadowSlots_;
         std::atomic<uint32_t> uavShadowCount_{0};
+        std::atomic<uint32_t> rawTwinShadowCount_{0};
         std::atomic<int64_t>* bridgeUavShadowCounter_ = nullptr;
+        std::atomic<int64_t>* bridgeRawTwinShadowCounter_ = nullptr;
+        std::atomic<uint64_t>* bridgeRawTwinShadowEpoch_ = nullptr;
         // Keep recently replaced/erased UAV shadow resources alive across in-flight frames
         // so overwriting a descriptor slot never destroys a resource mid-GPU execution.
         std::array<ComPtr<ID3D12Resource>, kMaxRetiredUavShadows> retiredUavShadows_{};
         uint32_t retiredUavShadowCursor_ = 0u;
+        static constexpr size_t kMaxRetiredCbvSnapshots = 256u;
+        mutable std::mutex retiredCbvMutex_;
+        mutable std::array<CbvSnapshotPtr, kMaxRetiredCbvSnapshots> retiredCbvSnapshots_{};
+        mutable uint32_t retiredCbvSnapshotCursor_ = 0u;
+        mutable std::atomic<uint32_t> directTitleCbvCount_{0u};
+        void RetireCbvSnapshot(CbvSnapshotPtr oldSnapshot) const noexcept
+        {
+            if (!oldSnapshot) return;
+            CbvSnapshotPtr evicted;
+            {
+                std::lock_guard<std::mutex> lock(retiredCbvMutex_);
+                const uint32_t idx = retiredCbvSnapshotCursor_ % static_cast<uint32_t>(kMaxRetiredCbvSnapshots);
+                ++retiredCbvSnapshotCursor_;
+                evicted = std::move(retiredCbvSnapshots_[idx]);
+                retiredCbvSnapshots_[idx] = std::move(oldSnapshot);
+            }
+            evicted.reset();
+        }
         std::unordered_map<UINT, LazyUavSlot> lazyUavSlots_;
         std::atomic<uint32_t> lazyUavCount_{0};
         std::unordered_map<UINT, LazySrvSlot> lazySrvSlots_;
@@ -1616,10 +1694,15 @@ public:
         mutable UINT directCbvBoundWords_ = 0u;
         mutable std::atomic<UINT> bindlessSyncCursor_{0u};
         mutable std::atomic<uint64_t> lastFailedRetryEpoch_{0ull};
+        mutable std::atomic<uint64_t> lastStreamFailedRetryEpoch_{0ull};
+        mutable std::atomic<LONGLONG> lastStreamFailedRetryQpc_{0LL};
         mutable std::atomic<LONGLONG> lastBindlessRollingScanQpc_{0LL};
         mutable std::unique_ptr<std::atomic<uint64_t>[]> rollingPageHashes_;
         mutable std::atomic<std::atomic<uint64_t>*> rollingPageHashesPtr_{nullptr};
         mutable UINT rollingPageHashCount_ = 0u;
+        mutable std::atomic<uint64_t> samplerMirrorHash0_{0ull};
+        mutable std::atomic<uint64_t> samplerMirrorHash1_{0ull};
+        mutable std::atomic<UINT> samplerMirrorHashSlots_{0u};
         mutable std::atomic<uint32_t> clearViewCount_{0u};
         mutable std::mutex pendingRawPageAllocMutex_;
         mutable std::unique_ptr<std::atomic<PendingRawSlot*>[]> pendingRawPages_;
@@ -1856,6 +1939,22 @@ public:
         UINT count,
         std::vector<UavShadowEntry>& outEntries) const noexcept;
 
+    bool HasDirectRawTwinShadows() const noexcept
+    {
+        return totalRawTwinShadowCount_.load(std::memory_order_acquire) > 0;
+    }
+
+    uint64_t RawTwinShadowEpoch() const noexcept
+    {
+        return rawTwinShadowEpoch_.load(std::memory_order_acquire);
+    }
+
+    UINT CollectDirectBindlessUavShadows(
+        ID3D12DescriptorHeap* visibleHeap,
+        std::vector<UavShadowEntry>& outEntries,
+        bool buffersOnly = false,
+        bool rawTwinOnly = false) const noexcept;
+
     UINT NotifyTitleVaResourceCreated(
         UINT64 titleVa,
         UINT64 titleSizeBytes = 0ull,
@@ -1863,7 +1962,7 @@ public:
 
     // Leaf-only VA mutation notification invoked by ScarlettResourceAddressRegistry
     // under its write lock on Register/RegisterLazy/AttachNative/Unregister/Clear.
-    // Acquires only pendingRawVaShards_ / pendingRawVaWideLock_ (strict leaf locks)
+    // Acquires only pendingRawVaShards_ (strict leaf locks)
     // so registry-only VA changes and unregistrations linearize with PendingRaw decodes.
     void NotifyRegistryVaMutated(
         UINT64 titleVa, UINT64 titleSizeBytes = 0ull, bool isClear = false) const noexcept;
@@ -1971,6 +2070,10 @@ public:
         ID3D12Resource* resource, UINT64 offset, UINT64 bytes, bool unordered,
         D3D12_GPU_DESCRIPTOR_HANDLE& outGpu, ComPtr<DynamicTableLease>& outLease,
         UINT* outByteBias = nullptr, bool allowUnalignedBias = true) const noexcept;
+
+    // Lock-free O(1) epoch bumped whenever a direct-visible buffer SRV or read-only
+    // buffer shadow is newly registered/updated on visibleHeap.
+    uint64_t BindlessDirectBufferEpoch(ID3D12DescriptorHeap* visibleHeap) const noexcept;
 
     // Collects materialized direct-visible BUFFER SRV views in visibleHeap for bindless
     // UMA buffer refresh (shaders carrying kFeatSlotStrides / dynamic heap buffer indexing).
@@ -2298,7 +2401,13 @@ private:
         const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
         ComPtr<ScarlettResource>& outProxy,
         ComPtr<ID3D12Resource>& outNative,
-        bool* outHasCoLocatedTexture = nullptr) const noexcept;
+        bool* outHasCoLocatedTexture = nullptr,
+        DXGI_FORMAT* outTargetFormat = nullptr) const noexcept;
+
+    static const D3D12_SHADER_RESOURCE_VIEW_DESC* PreservePlacedAliasSrvDesc(
+        const D3D12_RESOURCE_DESC& origScarlettDesc,
+        const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+        D3D12_SHADER_RESOURCE_VIEW_DESC& scratchOut) noexcept;
 
     void Unregister(Heap* heap);
 
@@ -2487,13 +2596,124 @@ private:
                                ID3D12Resource* counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
                                UINT encodedStrideOverride = 0u);
 
+    bool IsLooseWritableMirrorDestLocked(SIZE_T destination) const noexcept
+    {
+        if (destination < 0x10000u || !cpuCopyMirrorEnabled_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        const UINT64 addr = static_cast<UINT64>(destination);
+        for (const Heap* heap : heaps_) {
+            if (!heap) continue;
+            for (const Range& r : heap->cpuRanges_) {
+                if (!r.Valid()) continue;
+                const UINT64 spanBytes = UINT64{r.count} * r.increment;
+                if (addr >= r.base && (addr - r.base) < spanBytes) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    static uint64_t HashCbvTitleBytes(UINT64 titleAddr, UINT titleSize) noexcept;
+    UINT RefreshDirectTitleCbvsLocked(Heap& heap) const noexcept;
+
     template<auto Method, class... Args>
     HRESULT Write(D3D12_DESCRIPTOR_HEAP_TYPE type, D3D12_CPU_DESCRIPTOR_HANDLE dest, Args... args)
     {
         BridgeSharedLockGuard lock(*this);
         const Span span = FindCpu(type, dest.ptr, 1);
         if (!span.heap) {
-            return E_INVALIDARG;
+            if (!IsLooseWritableMirrorDestLocked(dest.ptr)) {
+                return E_INVALIDARG;
+            }
+            if constexpr (std::is_same_v<decltype(Method), decltype(&ID3D12Device::CreateShaderResourceView)> &&
+                          sizeof...(Args) == 2u) {
+                auto writeLooseSrv = [&](ID3D12Resource* resource,
+                                         const D3D12_SHADER_RESOURCE_VIEW_DESC* desc) noexcept -> HRESULT {
+                    const UINT encodedStride = ViewStride(desc);
+                    D3D12_SHADER_RESOURCE_VIEW_DESC rawConvertedDesc{};
+                    UavShadowEntry unalignedShadow{};
+                    PrepareRawBufferView(resource, desc, rawConvertedDesc, unalignedShadow);
+                    if (!resource && !desc) {
+                        if (!descriptor_bridge_detail::SehZeroMemory(
+                                reinterpret_cast<void*>(dest.ptr), sizeof(CpuMirrorToken))) {
+                            return E_INVALIDARG;
+                        }
+                    } else {
+                        CpuMirrorToken mirrorTok{};
+                        const UavShadowEntry* shadowPtr =
+                            unalignedShadow.shadowResource ? &unalignedShadow : nullptr;
+                        if (!InternSrvMirrorToken(resource, desc, encodedStride, mirrorTok, shadowPtr)) {
+                            return E_OUTOFMEMORY;
+                        }
+                        if (!descriptor_bridge_detail::SehCopyMemory(
+                                reinterpret_cast<void*>(dest.ptr), &mirrorTok, sizeof(mirrorTok))) {
+                            return E_INVALIDARG;
+                        }
+                    }
+                    if (PhaseProfileRuntimeEnabled()) {
+                        cpuMirrorStats_.xrayLooseMirrorWrites.fetch_add(1ull, std::memory_order_relaxed);
+                    }
+                    return S_OK;
+                };
+                return writeLooseSrv(args...);
+            } else if constexpr (std::is_same_v<decltype(Method), decltype(&ID3D12Device::CreateUnorderedAccessView)> &&
+                                 sizeof...(Args) == 3u) {
+                auto writeLooseUav = [&](ID3D12Resource* resource, ID3D12Resource* counter,
+                                         const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc) noexcept -> HRESULT {
+                    const UINT encodedStride = ViewStride(desc);
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC rawConvertedDesc{};
+                    UavShadowEntry unalignedShadow{};
+                    if (!counter) {
+                        PrepareRawBufferView(resource, desc, rawConvertedDesc, unalignedShadow);
+                    }
+                    if (!resource && !desc) {
+                        if (!descriptor_bridge_detail::SehZeroMemory(
+                                reinterpret_cast<void*>(dest.ptr), sizeof(CpuMirrorToken))) {
+                            return E_INVALIDARG;
+                        }
+                    } else {
+                        CpuMirrorToken mirrorTok{};
+                        const UavShadowEntry* shadowPtr =
+                            unalignedShadow.shadowResource ? &unalignedShadow : nullptr;
+                        if (!InternUavMirrorToken(resource, counter, desc, encodedStride, mirrorTok, shadowPtr)) {
+                            return E_OUTOFMEMORY;
+                        }
+                        if (!descriptor_bridge_detail::SehCopyMemory(
+                                reinterpret_cast<void*>(dest.ptr), &mirrorTok, sizeof(mirrorTok))) {
+                            return E_INVALIDARG;
+                        }
+                    }
+                    if (PhaseProfileRuntimeEnabled()) {
+                        cpuMirrorStats_.xrayLooseMirrorWrites.fetch_add(1ull, std::memory_order_relaxed);
+                    }
+                    return S_OK;
+                };
+                return writeLooseUav(args...);
+            } else if constexpr (std::is_same_v<decltype(Method), decltype(&ID3D12Device::CreateSampler)> &&
+                                 sizeof...(Args) == 1u) {
+                auto writeLooseSampler = [&](const D3D12_SAMPLER_DESC* samplerDesc) noexcept -> HRESULT {
+                    if (!samplerDesc) {
+                        return E_INVALIDARG;
+                    }
+                    SamplerMirrorToken tok{};
+                    if (!samplerMirrorStore_.Intern(*samplerDesc, tok)) {
+                        return E_OUTOFMEMORY;
+                    }
+                    if (!descriptor_bridge_detail::SehCopyMemory(
+                            reinterpret_cast<void*>(dest.ptr), &tok, sizeof(tok))) {
+                        return E_INVALIDARG;
+                    }
+                    if (PhaseProfileRuntimeEnabled()) {
+                        cpuMirrorStats_.xrayLooseMirrorWrites.fetch_add(1ull, std::memory_order_relaxed);
+                    }
+                    return S_OK;
+                };
+                return writeLooseSampler(args...);
+            } else {
+                return E_INVALIDARG;
+            }
         }
         if (!CanMirror(span)) {
             return E_ACCESSDENIED;
@@ -2568,6 +2788,7 @@ private:
                         device_->CopyDescriptorsSimple(1u, {destVis}, nativeSlot, span.heap->type_);
                         span.heap->StoreLastSyncedTokenSig(span.index, ComputeSamplerMirrorTokenSig(tok));
                     }
+                    span.heap->samplerMirrorHash0_.store(0ull, std::memory_order_release);
                     span.heap->initialized_[span.index].store(Heap::kSlotStateNative, std::memory_order_release);
                     return S_OK;
                 }
@@ -2620,16 +2841,34 @@ private:
         // Zero-overhead-when-off X-ray breakdown (only sampled when PC_COMPAT_D3D12_PHASE_PROFILE=1).
         std::atomic<UINT64> xrayPopHitLockTicks{0ull};
         std::atomic<UINT64> xrayPopHitPostTicks{0ull};
+        std::atomic<UINT64> xrayPopHitPostMarkTicks{0ull};
+        std::atomic<UINT64> xrayPopHitPostShdTicks{0ull};
         std::atomic<UINT64> xrayPopFillTicks{0ull};
         std::atomic<UINT64> xrayPopDispTicks{0ull};
         std::atomic<UINT64> xrayMatSrvTicks{0ull};
         std::atomic<UINT64> xrayMatUavTicks{0ull};
         std::atomic<UINT64> xrayMatLazyTicks{0ull};
+        std::atomic<UINT64> xrayMatLazySrvTicks{0ull};
+        std::atomic<UINT64> xrayMatLazyAliasTicks{0ull};
+        std::atomic<UINT64> xrayMatLazyEnsureTicks{0ull};
+        std::atomic<UINT64> xrayMatLazyEnsureCnt{0ull};
+        std::atomic<UINT64> xrayMatLazyUavTicks{0ull};
+        std::atomic<UINT64> xrayMatLazyUavMarkTicks{0ull};
+        std::atomic<UINT64> xrayMatLazySrvCnt{0ull};
+        std::atomic<UINT64> xrayMatLazyRedirCnt{0ull};
+        std::atomic<UINT64> xrayMatLazyUavCnt{0ull};
         std::atomic<UINT64> xrayMatRawTwinTicks{0ull};
         std::atomic<UINT64> xrayPendHistTicks{0ull};
         std::atomic<UINT64> xrayPendDecTicks{0ull};
+        std::atomic<UINT64> xrayPendDecCnt{0ull};
+        std::atomic<UINT64> xrayPendDecNullCnt{0ull};
+        std::atomic<UINT64> xrayPendFlockHits{0ull};
         std::atomic<UINT64> xrayPendInternTicks{0ull};
         std::atomic<UINT64> xrayPendTrackTicks{0ull};
+        std::atomic<UINT64> xrayVaInvGlobalCnt{0ull};
+        std::atomic<UINT64> xrayVaInvShardCnt{0ull};
+        std::atomic<UINT64> xrayLooseMirrorWrites{0ull};
+        std::atomic<UINT64> xrayDirectCbvRefreshes{0ull};
         std::atomic<UINT64> xrayOvHits{0ull};
         std::atomic<UINT64> xrayOvMisses{0ull};
         std::atomic<UINT64> xrayOvPurgeCalls{0ull};
@@ -2637,6 +2876,30 @@ private:
         std::atomic<UINT64> xrayOvPurgeAborts{0ull};
         std::atomic<UINT64> xrayMirrorPagesScanned{0ull};
         std::atomic<UINT64> xrayMirrorPagesHashSkipped{0ull};
+        std::atomic<UINT64> xrayMaxDirectSlot{0ull};
+        std::atomic<UINT64> xrayMinOverflowSlot{UINT64_MAX};
+        std::atomic<UINT64> xrayMaxOverflowSlot{0ull};
+        std::atomic<UINT64> xrayDirectStageCount{0ull};
+        std::atomic<UINT64> xrayOverflowStageCount{0ull};
+
+        void RecordStagedSlot(UINT slot, UINT directLimit) noexcept
+        {
+            const UINT64 idx = static_cast<UINT64>(slot);
+            if (slot < directLimit) {
+                xrayDirectStageCount.fetch_add(1ull, std::memory_order_relaxed);
+                UINT64 cur = xrayMaxDirectSlot.load(std::memory_order_relaxed);
+                while (idx > cur && !xrayMaxDirectSlot.compare_exchange_weak(
+                           cur, idx, std::memory_order_relaxed)) {}
+            } else {
+                xrayOverflowStageCount.fetch_add(1ull, std::memory_order_relaxed);
+                UINT64 curMin = xrayMinOverflowSlot.load(std::memory_order_relaxed);
+                while (idx < curMin && !xrayMinOverflowSlot.compare_exchange_weak(
+                           curMin, idx, std::memory_order_relaxed)) {}
+                UINT64 curMax = xrayMaxOverflowSlot.load(std::memory_order_relaxed);
+                while (idx > curMax && !xrayMaxOverflowSlot.compare_exchange_weak(
+                           curMax, idx, std::memory_order_relaxed)) {}
+            }
+        }
     };
 
     static bool PhaseProfileRuntimeEnabled() noexcept
@@ -2675,6 +2938,14 @@ private:
         mutable bool resolvedLazySrvUseDefault = false;
         mutable bool resolvedLazySrvNeedsUnalignedShadow = false;
         mutable uint32_t resolvedLazySrvEncodedStride = 0u;
+        // Lock-free once-computed reconciliation cache for redirected placed GPU alias LazySrv
+        // (keyed by target native pointer + target format; never holds ComPtr).
+        mutable std::atomic<uint8_t> resolvedRedirectSrvState{0u};
+        mutable ID3D12Resource* resolvedRedirectExpectedNative = nullptr;
+        mutable DXGI_FORMAT resolvedRedirectTargetFormat = DXGI_FORMAT_UNKNOWN;
+        mutable D3D12_SHADER_RESOURCE_VIEW_DESC resolvedRedirectSrvDesc{};
+        mutable bool resolvedRedirectSrvUseDefault = false;
+        mutable uint32_t resolvedRedirectEncodedStride = 0u;
         // Lock-free once-computed reconciliation cache for non-shadow kCpuMirrorKindLazyUav.
         mutable std::atomic<uint8_t> resolvedLazyUavState{0u};
         mutable ID3D12Resource* resolvedLazyUavExpectedNative = nullptr;
@@ -2905,14 +3176,19 @@ private:
 
     private:
         struct SmallSlotSet {
-            static constexpr uint32_t kSmallCap = 4u;
+            static constexpr uint32_t kSmallCap = 8u;
+            static constexpr uint32_t kEmptySlot = UINT32_MAX;
+            static constexpr uint32_t kTombstoneSlot = UINT32_MAX - 1u;
             std::array<uint32_t, kSmallCap> inlineItems{};
             uint32_t smallCount = 0u;
-            std::unique_ptr<std::unordered_set<uint32_t>> large;
+            std::vector<uint32_t> largeTable;
+            uint32_t largeLive = 0u;
+            uint32_t largeTombstones = 0u;
+            mutable uint32_t scanHint = 0u;
 
             bool Empty() const noexcept
             {
-                return large ? large->empty() : (smallCount == 0u);
+                return largeTable.empty() ? (smallCount == 0u) : (largeLive == 0u);
             }
 
             void Insert(uint32_t slot);
@@ -2920,6 +3196,17 @@ private:
             void Erase(uint32_t slot) noexcept;
 
             size_t CopyBatch(uint32_t* out, size_t maxOut, bool& outMore) const noexcept;
+
+        private:
+            static uint32_t HashSlot(uint32_t slot) noexcept
+            {
+                uint32_t x = slot + 0x9E3779B9u;
+                x = (x ^ (x >> 16u)) * 0x85EBCA6Bu;
+                x = (x ^ (x >> 13u)) * 0xC2B2AE35u;
+                return x ^ (x >> 16u);
+            }
+
+            void RehashLarge(size_t newCap);
         };
 
         static uint32_t EncodeRecordId(uint32_t shardIdx, uint32_t localSlot) noexcept
@@ -2957,6 +3244,12 @@ private:
         }
 
         static constexpr uint32_t kNoFreeSlot = UINT32_MAX;
+        static constexpr uint32_t kDedupTombstone = UINT32_MAX - 1u;
+
+        struct DedupBucket {
+            uint64_t hash = 0ull;
+            uint32_t localSlot = kNoFreeSlot;
+        };
 
         struct Slot {
             std::shared_ptr<const MirrorViewRecord> record;
@@ -2971,7 +3264,9 @@ private:
             // IDs are indices, not addresses. Allocate only as records are
             // issued, and keep generation history for recycled IDs.
             std::vector<Slot> slots;
-            std::unordered_map<MirrorViewKey, uint32_t, MirrorViewKeyHash> dedupMap;
+            std::vector<DedupBucket> dedupTable;
+            uint32_t dedupLive = 0u;
+            uint32_t dedupTombstones = 0u;
             std::unordered_map<const ID3D12Resource*, SmallSlotSet> resourceIndex;
             std::unordered_map<const ScarlettResourceLazyHandle*, SmallSlotSet> lazyIndex;
             uint32_t freeHead = kNoFreeSlot;
@@ -2982,6 +3277,11 @@ private:
                 freeHead = index;
             }
         };
+
+        static uint32_t FindDedupLocked(const Shard& shard, const MirrorViewKey& key, uint64_t hash) noexcept;
+        static void RehashDedupLocked(Shard& shard, size_t newCap);
+        static void InsertDedupLocked(Shard& shard, uint64_t hash, uint32_t localSlot);
+        static void EraseDedupLocked(Shard& shard, uint32_t targetSlot, uint64_t hash) noexcept;
 
         static void AddRecordToIndicesLocked(Shard& shard, const MirrorViewRecord& rec, uint32_t localSlot);
 
@@ -3184,6 +3484,11 @@ private:
         bool isLazyAliasCandidate = false;
         bool suppressOverflowCache = false;
         bool hasUavWrittenRange = false;
+        bool hasPendingVaEpoch = false;
+        uint16_t pendingVaShard = kPendingRawVaShardGlobal;
+        uint8_t pendingVaEpochMode = kPendingRawEpochModeTopology;
+        uint8_t pendingNullRetryBucket = 0u;
+        uint64_t pendingVaEpoch = 0ull;
         uint64_t uavMarkBegin = 0ull;
         uint64_t uavMarkEnd = 0ull;
     };
@@ -3275,8 +3580,8 @@ private:
                                 uint64_t pendingSeq = 0ull,
                                 bool rematerializeIfUninit = false,
                                 bool allowDeferredTexCreate = true,
-                                uint64_t resolvedTopologyEpoch = 0ull,
-                                uint64_t resolvedInvalidationEpoch = 0ull) const noexcept;
+                                uint64_t resolvedGuardEpoch = 0ull,
+                                uint16_t resolvedGuardShard = kPendingRawVaShardGlobal) const noexcept;
 
     ID3D12Resource* GetOrCreateLazyUavTagBuffer(UINT64& outMaxSlots) noexcept;
 
@@ -3315,12 +3620,15 @@ private:
 
         bool Lookup(uint64_t seq, Heap::PendingRawSlot& outSlot) const noexcept;
 
-        bool TryLookupMaterializedState(uint64_t seq, uint64_t topologyEpoch, uint64_t invalidationEpoch,
-                                        uint8_t& outState, CpuMirrorToken& outToken) const noexcept;
+        bool TryLookupMaterializedState(uint64_t seq, const ScarlettDescriptorBridge& bridge,
+                                        uint8_t& outState, CpuMirrorToken& outToken,
+                                        PendingRawEpochStamp* outStamp = nullptr) const noexcept;
 
         bool UpdateMaterialized(uint64_t seq, bool ok, const CpuMirrorToken& realToken,
-                                const std::atomic<uint64_t>& topologyEpoch,
-                                uint64_t expectedTopology, uint64_t materializedEpoch) noexcept;
+                                const ScarlettDescriptorBridge& bridge,
+                                const PendingRawEpochStamp& stamp) noexcept;
+
+        uint8_t* AcquireDecodeClaimPtr(uint64_t seq) noexcept;
 
         bool ResetToPending(uint64_t seq) noexcept;
 
@@ -3898,7 +4206,7 @@ private:
             uint32_t encodedStride = 0u;
             uint8_t flags = 0u;
             uint8_t resolvedKind = 0u;
-            uint16_t pad = 0u;
+            uint16_t invVaShard = kPendingRawVaShardGlobal;
             ComPtr<ID3D12Resource> retainedRes;
             ComPtr<ID3D12Resource> retainedCounter;
             ComPtr<ID3D12Resource> extraRawShadowRes;
@@ -4178,8 +4486,9 @@ private:
     // identify the native publication before retiring its dirty bit.
     void FinishPendingRawNativeSlotLocked(Heap& heap, UINT slot, uint64_t expectedSeq,
                                           uint64_t expectedGuardEpoch,
-                                          bool usesInvalidation = false,
-                                          const CpuMirrorToken* materializedToken = nullptr) const noexcept;
+                                          uint16_t guardVaShard = kPendingRawVaShardTopology,
+                                          const CpuMirrorToken* materializedToken = nullptr,
+                                          const PendingRawEpochStamp* stamp = nullptr) const noexcept;
 
     // The view stripe protects all native publication and write-memo invalidation.
     static void UpdateSlotShadowLocked(Heap& heap, UINT slot, UavShadowEntry shadow,
@@ -4193,7 +4502,10 @@ private:
         Heap& heap, UINT slot, ID3D12Resource* resource, ID3D12Resource* counter,
         bool unordered, const D3D12_SHADER_RESOURCE_VIEW_DESC* srv = nullptr,
         const D3D12_UNORDERED_ACCESS_VIEW_DESC* uav = nullptr,
-        CbvSnapshotPtr cbvSnapshot = {}) const noexcept;
+        CbvSnapshotPtr cbvSnapshot = {},
+        UINT64 cbvTitleAddr = 0ull,
+        UINT cbvTitleSize = 0u,
+        uint64_t cbvContentHash = 0ull) const noexcept;
 
     void CommitPendingResultToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
                                          const PendingRawMaterializeResult& res,
@@ -4201,7 +4513,7 @@ private:
                                          uint64_t expectedGuardEpoch,
                                          bool allowDeferredTexCreate = true,
                                          bool* outAttemptedDeferredCreate = nullptr,
-                                         bool usesInvalidation = false) const noexcept;
+                                         uint16_t guardVaShard = kPendingRawVaShardTopology) const noexcept;
 
     static bool ReadCpuMirrorSlotToken(const Heap& heap, UINT slot, CpuMirrorToken& token) noexcept;
     static bool WriteCpuMirrorSlotToken(const Heap& heap, UINT slot, const CpuMirrorToken& token) noexcept;
@@ -4223,7 +4535,7 @@ private:
                                              uint64_t expectedGuardEpoch,
                                              bool allowDeferredTexCreate = true,
                                              bool* outAttemptedDeferredCreate = nullptr,
-                                             bool usesInvalidation = false,
+                                             uint16_t guardVaShard = kPendingRawVaShardTopology,
                                              CachedCommitStatus* outStatus = nullptr) const noexcept;
 
 
@@ -4251,7 +4563,8 @@ private:
                                 bool allowMaterialize,
                                 CpuMirrorToken& outRealToken,
                                 PendingRawMaterializeResult* outResult,
-                                std::shared_ptr<const MirrorViewRecord>* outRecord = nullptr) const noexcept;
+                                std::shared_ptr<const MirrorViewRecord>* outRecord = nullptr,
+                                PendingRawEpochStamp* outStamp = nullptr) const noexcept;
     std::shared_ptr<const MirrorViewRecord> LookupCpuMirrorViewRecord(const CpuMirrorToken& tok) const noexcept;
 
     std::mutex nullHeapMutex_;
@@ -4299,36 +4612,139 @@ private:
     uint8_t pendingRawSeqPad4_[56]{};
     mutable std::atomic<int64_t> totalUavShadowCount_{0};
     uint8_t pendingRawSeqPad5_[56]{};
+    mutable std::atomic<int64_t> totalRawTwinShadowCount_{0};
+    mutable std::atomic<uint64_t> rawTwinShadowEpoch_{1ull};
     mutable PendingRawHistoryStore pendingRawHistory_{};
     mutable std::atomic<uint64_t> vaTopologyEpoch_{1ull};
     mutable std::atomic<uint64_t> vaInvalidationEpoch_{1ull};
-    // 64-shard 64-KiB-page-partitioned exact VA coverage for active concrete/deferred
-    // PendingRaw decodes in the current invalidation epoch (sorted non-overlapping
-    // [start, end) intervals per shard) plus a lock-free 16,384-slot point-VA memo.
-    // Eliminates global exclusive lock convoys across parallel recording threads and
-    // stop-the-world map clears on epoch bumps. Strict leaf lock hierarchy.
-    static constexpr size_t kPendingRawVaShardCount = 64u;
-    static constexpr size_t kMaxPendingRawVaSpansPerShard = 16384u;
-    static constexpr size_t kPendingRawVaPointMemoSlots = 16384u;
-    static constexpr UINT64 kPendingRawVaPageShift = 16u;
-    static constexpr UINT64 kPendingRawVaPageBytes = UINT64{1} << kPendingRawVaPageShift;
+    mutable std::atomic<uint64_t> vaGlobalClearEpoch_{1ull};
+    // 256-shard 1-MiB-page-partitioned VA invalidation epochs and exact VA coverage
+    // for active PendingRaw decodes (sorted non-overlapping [start, end) intervals
+    // per shard + 256-bit physical-alias forwarding mask + 16,384-slot point-VA memo).
+    // A registry VA mutation bumps ONLY overlapping shard(s) and their alias-linked
+    // raw shards, leaving all unrelated PendingRaw caches intact. Strict leaf locks.
     struct PendingRawVaShard {
         mutable descriptor_bridge_detail::SrwLock lock{};
+        std::atomic<uint64_t> invEpoch{1ull};
+        std::atomic<uint64_t> activeEpoch{0ull};
         std::map<UINT64, UINT64> spans{};
-        uint64_t epoch = 1ull;
+        std::array<uint64_t, 4u> aliasTargetShards{};
+        uint64_t spansEpoch = 1ull;
         bool overflowed = false;
     };
     mutable std::array<PendingRawVaShard, kPendingRawVaShardCount> pendingRawVaShards_{};
-    mutable descriptor_bridge_detail::SrwLock pendingRawVaWideLock_{};
-    mutable std::vector<std::pair<UINT64, UINT64>> pendingRawVaWideSpans_{};
-    mutable uint64_t pendingRawVaWideEpoch_ = 1ull;
-    mutable std::atomic<uint64_t> pendingRawVaWideActiveEpoch_{0ull};
-    mutable std::atomic<uint64_t> pendingRawVaActiveEpoch_{0ull};
     mutable std::unique_ptr<std::atomic<uint64_t>[]> pendingRawVaPointMemo_;
+
+    static UINT64 ExtractPendingRawTitleVa(const void* viewBytes, uint8_t viewLen) noexcept
+    {
+        constexpr size_t kTitleVaOffset = 0x28u;
+        if (!viewBytes || viewLen < kTitleVaOffset + sizeof(UINT64)) {
+            return 0ull;
+        }
+        UINT64 va = 0ull;
+        std::memcpy(&va, static_cast<const uint8_t*>(viewBytes) + kTitleVaOffset, sizeof(va));
+        return va;
+    }
+
+    static constexpr size_t PendingRawVaShardIndex(UINT64 va) noexcept
+    {
+        return static_cast<size_t>(va >> kPendingRawVaPageShift) & (kPendingRawVaShardCount - 1u);
+    }
+
+    static uint16_t PendingRawVaShardTagForVa(UINT64 va) noexcept
+    {
+        return (va != 0ull)
+            ? static_cast<uint16_t>(PendingRawVaShardIndex(va))
+            : kPendingRawVaShardZeroVa;
+    }
+
+    static uint64_t CurrentNullRetryBucket64() noexcept
+    {
+        return static_cast<uint64_t>(::GetTickCount64() >> 8u);
+    }
+
+    static uint8_t CurrentNullRetryBucket8() noexcept
+    {
+        return static_cast<uint8_t>(CurrentNullRetryBucket64() & 0xFFull);
+    }
+
+    uint64_t ReadPendingRawVaEpoch(uint16_t shardTag) const noexcept
+    {
+        if (shardTag < kPendingRawVaShardCount) {
+            const uint64_t g = vaGlobalClearEpoch_.load(std::memory_order_acquire);
+            const uint64_t s = pendingRawVaShards_[shardTag].invEpoch.load(std::memory_order_acquire);
+            return (g << 32u) | (s & 0xFFFFFFFFull);
+        }
+        if (shardTag == kPendingRawVaShardZeroVa) {
+            return vaGlobalClearEpoch_.load(std::memory_order_acquire) << 32u;
+        }
+        if (shardTag == kPendingRawVaShardTopology) {
+            return vaTopologyEpoch_.load(std::memory_order_acquire);
+        }
+        return vaInvalidationEpoch_.load(std::memory_order_acquire);
+    }
+
+    bool IsPendingRawGuardCurrent(uint16_t guardShard, uint64_t expectedEpoch) const noexcept
+    {
+        return expectedEpoch != 0ull && ReadPendingRawVaEpoch(guardShard) == expectedEpoch;
+    }
+
+    bool IsPendingRawSlotEpochCurrent(const Heap::PendingRawSlot& slot) const noexcept
+    {
+        const uint64_t ep = slot.MaterializedEpoch();
+        if (ep == 0ull) {
+            return false;
+        }
+        switch (slot.vaEpochMode) {
+        case kPendingRawEpochModeShardOk:
+            return ReadPendingRawVaEpoch(static_cast<uint16_t>(slot.vaShard)) == ep;
+        case kPendingRawEpochModeShardNull:
+            return ReadPendingRawVaEpoch(static_cast<uint16_t>(slot.vaShard)) == ep &&
+                   CurrentNullRetryBucket8() == slot.nullRetryBucket;
+        case kPendingRawEpochModeZeroVa:
+            return ReadPendingRawVaEpoch(kPendingRawVaShardZeroVa) == ep;
+        case kPendingRawEpochModeGlobalInv:
+            return vaInvalidationEpoch_.load(std::memory_order_acquire) == ep;
+        default:
+            return vaTopologyEpoch_.load(std::memory_order_acquire) == ep;
+        }
+    }
+
+    PendingRawEpochStamp BuildPendingRawEpochStamp(
+        UINT64 titleVa, bool decodeOk, const CpuMirrorToken& token,
+        uint64_t decodeVaEpoch, uint64_t decodeTopologyEpoch) const noexcept
+    {
+        PendingRawEpochStamp stamp{};
+        const bool okWithToken = decodeOk &&
+            (!cpuCopyMirrorEnabled_.load(std::memory_order_acquire) ||
+             token.magic == kCpuMirrorTokenMagic);
+        if (titleVa == 0ull) {
+            stamp.guardShard = kPendingRawVaShardZeroVa;
+            stamp.epoch = decodeVaEpoch;
+            stamp.epochMode = kPendingRawEpochModeZeroVa;
+            return stamp;
+        }
+        const uint8_t shardIdx = static_cast<uint8_t>(PendingRawVaShardIndex(titleVa));
+        stamp.guardShard = static_cast<uint16_t>(shardIdx);
+        stamp.vaShard = shardIdx;
+        stamp.epoch = decodeVaEpoch;
+        if (okWithToken) {
+            stamp.epochMode = kPendingRawEpochModeShardOk;
+        } else if (!decodeOk) {
+            stamp.epochMode = kPendingRawEpochModeShardNull;
+            stamp.nullRetryBucket = CurrentNullRetryBucket8();
+        } else {
+            stamp.guardShard = kPendingRawVaShardTopology;
+            stamp.epoch = decodeTopologyEpoch;
+            stamp.epochMode = kPendingRawEpochModeTopology;
+        }
+        return stamp;
+    }
+
     void BumpPendingRawInvalidationEpoch() const noexcept;
-    void TrackPendingRawVaRange(UINT64 va, UINT64 spanBytes, uint64_t epoch) const noexcept;
-    void TrackPendingRawVaAddress(UINT64 va, uint64_t epoch) const noexcept;
-    UINT64 TrackConcretePendingRawVa(const PendingRawWriteRequest& request, uint64_t epoch) const noexcept;
+    void TrackPendingRawVaAddress(UINT64 va, uint16_t ownerShard, uint64_t expectedOwnerEpoch) const noexcept;
+    UINT64 TrackConcretePendingRawVa(const PendingRawWriteRequest& request,
+                                     uint16_t ownerShard, uint64_t expectedOwnerEpoch) const noexcept;
 
     // Shared 1x1 neutral gray (0x80,0x80,0x80,0xFF) placeholder textures (or
     // magenta when PC_COMPAT_D3D12_NULL_MAGENTA=1) for in-flight deferred UMA

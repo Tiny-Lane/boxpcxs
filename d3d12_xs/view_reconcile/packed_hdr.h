@@ -85,6 +85,23 @@ enum class PackedHdrSrvMode {
     return (srcWord && dstRgb9e5) || (srcRgb9e5 && dstWord);
 }
 
+// Returns true when raw bit-copying between two formats would corrupt packed-HDR
+// data (R9G9B9E5_SHAREDEXP or raw 32-bit R32_* word textures holding packed
+// RGB9E5 bits vs float stand-ins such as R11G11B10_FLOAT, where RGB9E5's shared
+// exponent [31:27] lands on B10's exponent and turns warm light bright magenta).
+[[nodiscard]] inline constexpr bool IsForbiddenPackedHdrBitCopyPair(
+    DXGI_FORMAT a, DXGI_FORMAT b) noexcept
+{
+    const auto isPackedWordOrE5 = [](DXGI_FORMAT fmt) noexcept {
+        return fmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP ||
+               fmt == DXGI_FORMAT_R32_UINT ||
+               fmt == DXGI_FORMAT_R32_SINT ||
+               fmt == DXGI_FORMAT_R32_TYPELESS;
+    };
+    return (isPackedWordOrE5(a) && IsRgb9e5StandInResourceFormat(b)) ||
+           (isPackedWordOrE5(b) && IsRgb9e5StandInResourceFormat(a));
+}
+
 [[nodiscard]] inline constexpr UINT MapRgb9e5StandInComponents(UINT mapping) noexcept
 {
     mapping = SanitizeShader4ComponentMapping(mapping);

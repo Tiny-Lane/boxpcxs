@@ -823,24 +823,34 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
 
 bool TestWriteWatch(HMODULE xmem, const XMemExports& api) {
     PfnXMemCompatQueryWriteWatch queryWw = nullptr;
-    PfnXMemCompatResetWriteWatch resetWw = nullptr;
     PfnXMemCompatHasWriteWatch hasWw = nullptr;
     CHECK(ResolveSymbol(xmem, "XMemCompatQueryWriteWatch", queryWw) &&
-          ResolveSymbol(xmem, "XMemCompatResetWriteWatch", resetWw) &&
           ResolveSymbol(xmem, "XMemCompatHasWriteWatch", hasWw),
           "missing XMemCompat*WriteWatch exports");
 
     void* dirty[16]{};
+    const auto drainAndReset = [&](const void* addr, SIZE_T sz) -> bool {
+        for (size_t iter = 0u; iter < 64u; ++iter) {
+            ULONG_PTR n = std::size(dirty);
+            if (queryWw(addr, sz, dirty, &n, TRUE) == FALSE) {
+                return false;
+            }
+            if (n < std::size(dirty)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     ULONG_PTR cnt = 16u;
     CHECK(hasWw(nullptr, kPage4KiB) == FALSE &&
-          queryWw(nullptr, kPage4KiB, dirty, &cnt, FALSE) == FALSE && cnt == 0u &&
-          resetWw(nullptr, kPage4KiB) == FALSE,
+          queryWw(nullptr, kPage4KiB, dirty, &cnt, FALSE) == FALSE && cnt == 0u,
           "WriteWatch null argument safety");
 
     auto* buf = static_cast<uint8_t*>(api.XMemVirtualAlloc(
         nullptr, 16u * kPage4KiB, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, 1ull, PAGE_READWRITE));
     CHECK(buf != nullptr && hasWw(buf, 16u * kPage4KiB) == TRUE, "MEM_WRITE_WATCH registration failed");
-    CHECK(resetWw(buf, 16u * kPage4KiB) == TRUE, "ResetWriteWatch failed");
+    CHECK(drainAndReset(buf, 16u * kPage4KiB), "initial WriteWatch reset failed");
     cnt = 16u;
     CHECK(queryWw(buf, 16u * kPage4KiB, dirty, &cnt, FALSE) == TRUE && cnt == 0u,
           "expected 0 dirty pages after reset");
@@ -864,7 +874,7 @@ bool TestWriteWatch(HMODULE xmem, const XMemExports& api) {
     // MEM_REPLACE_PLACEHOLDER private pages, and physical 64 KiB XMemAlloc.
     auto* wcBuf = static_cast<uint8_t*>(api.XMemVirtualAlloc(
         nullptr, 4u * kPage4KiB, MEM_RESERVE | MEM_COMMIT, 1ull, PAGE_READWRITE | PAGE_WRITECOMBINE));
-    CHECK(wcBuf != nullptr && hasWw(wcBuf, 4u * kPage4KiB) == TRUE && resetWw(wcBuf, 4u * kPage4KiB) == TRUE,
+    CHECK(wcBuf != nullptr && hasWw(wcBuf, 4u * kPage4KiB) == TRUE && drainAndReset(wcBuf, 4u * kPage4KiB),
           "WC XMemVirtualAlloc auto write-watch failed");
     wcBuf[kPage4KiB] = 0x5Au;
     cnt = 16u;
@@ -877,7 +887,7 @@ bool TestWriteWatch(HMODULE xmem, const XMemExports& api) {
     auto* mappable64k = static_cast<uint8_t*>(api.XMemVirtualAlloc(
         nullptr, kPage64KiB, MEM_RESERVE | MEM_COMMIT | kXboxMem64kPages,
         1ull | kXboxXMemMappable, PAGE_READWRITE));
-    CHECK(mappable64k != nullptr && hasWw(mappable64k, kPage64KiB) == TRUE && resetWw(mappable64k, kPage64KiB) == TRUE,
+    CHECK(mappable64k != nullptr && hasWw(mappable64k, kPage64KiB) == TRUE && drainAndReset(mappable64k, kPage64KiB),
           "64KiB committed XMEM_MAPPABLE auto write-watch failed");
     mappable64k[3u * kPage4KiB] = 0x33u;
     cnt = 16u;
@@ -891,7 +901,7 @@ bool TestWriteWatch(HMODULE xmem, const XMemExports& api) {
     CHECK(phBase != nullptr, "placeholder reserve for write-watch test failed");
     auto* replaced = static_cast<uint8_t*>(api.XMemVirtualAlloc(
         phBase, kPage64KiB, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_COMMIT, 1ull, PAGE_READWRITE));
-    CHECK(replaced == phBase && hasWw(replaced, kPage64KiB) == TRUE && resetWw(replaced, kPage64KiB) == TRUE,
+    CHECK(replaced == phBase && hasWw(replaced, kPage64KiB) == TRUE && drainAndReset(replaced, kPage64KiB),
           "MEM_REPLACE_PLACEHOLDER auto write-watch failed");
     replaced[5u * kPage4KiB] = 0x77u;
     cnt = 16u;
@@ -909,7 +919,7 @@ bool TestWriteWatch(HMODULE xmem, const XMemExports& api) {
     const ULONGLONG phys64kAttrs = MakeXAllocAttributes(
         1u, 6u, kXAllocMemTypeGraphicsWriteCombine, kXAllocPageSize64Kb, kXAllocAlignmentAny, false);
     auto* physAlloc = static_cast<uint8_t*>(api.XMemAlloc(kPage64KiB, phys64kAttrs));
-    CHECK(physAlloc != nullptr && hasWw(physAlloc, kPage64KiB) == TRUE && resetWw(physAlloc, kPage64KiB) == TRUE,
+    CHECK(physAlloc != nullptr && hasWw(physAlloc, kPage64KiB) == TRUE && drainAndReset(physAlloc, kPage64KiB),
           "physical 64KiB XMemAlloc auto write-watch failed");
     physAlloc[kPage4KiB] = 0x99u;
     cnt = 16u;
@@ -924,61 +934,7 @@ bool TestWriteWatch(HMODULE xmem, const XMemExports& api) {
           "XMemCompatQueryMappedIdentity kind=0 check failed");
     api.XMemFree(physAlloc, phys64kAttrs);
 
-    PfnXMemCompatDrainAllWriteWatch drainAllWw = nullptr;
-    CHECK(ResolveSymbol(xmem, "XMemCompatDrainAllWriteWatch", drainAllWw),
-          "missing XMemCompatDrainAllWriteWatch export");
-    CHECK(drainAllWw(nullptr, nullptr, nullptr, nullptr) == FALSE,
-          "XMemCompatDrainAllWriteWatch must reject null callback");
-
-    auto* drainA = static_cast<uint8_t*>(api.XMemVirtualAlloc(
-        nullptr, 8u * kPage4KiB, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, 1ull, PAGE_READWRITE));
-    auto* drainB = static_cast<uint8_t*>(api.XMemVirtualAlloc(
-        nullptr, 8u * kPage4KiB, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, 1ull, PAGE_READWRITE));
-    CHECK(drainA != nullptr && drainB != nullptr &&
-          resetWw(drainA, 8u * kPage4KiB) == TRUE &&
-          resetWw(drainB, 8u * kPage4KiB) == TRUE,
-          "DrainAllWriteWatch test allocation setup failed");
-    drainA[1u * kPage4KiB] = 0xAAu;
-    drainA[6u * kPage4KiB] = 0xBBu;
-    drainB[4u * kPage4KiB] = 0xCCu;
-    struct DrainCollector {
-        std::vector<uintptr_t> pages;
-        static void WINAPI OnBatch(void* ctx, void* const* pagesIn, ULONG_PTR count) {
-            auto* c = static_cast<DrainCollector*>(ctx);
-            for (ULONG_PTR i = 0u; i < count; ++i) {
-                c->pages.push_back(reinterpret_cast<uintptr_t>(pagesIn[i]));
-            }
-        }
-    } collector;
-    UINT64 regQueried = 0ull;
-    UINT64 dirtyDrained = 0ull;
-    CHECK(drainAllWw(&DrainCollector::OnBatch, &collector, &regQueried, &dirtyDrained) == TRUE &&
-          regQueried >= 2ull && dirtyDrained >= 3ull,
-          "XMemCompatDrainAllWriteWatch failed to drain multi-region dirty pages");
-    const auto hasPage = [&](const void* p) {
-        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
-        for (uintptr_t v : collector.pages) {
-            if (v == addr) {
-                return true;
-            }
-        }
-        return false;
-    };
-    CHECK(hasPage(drainA + 1u * kPage4KiB) &&
-          hasPage(drainA + 6u * kPage4KiB) &&
-          hasPage(drainB + 4u * kPage4KiB),
-          "XMemCompatDrainAllWriteWatch missed expected dirty 4KiB pages");
-    collector.pages.clear();
-    dirtyDrained = 99ull;
-    CHECK(drainAllWw(&DrainCollector::OnBatch, &collector, &regQueried, &dirtyDrained) == TRUE &&
-          !hasPage(drainA + 1u * kPage4KiB) &&
-          !hasPage(drainA + 6u * kPage4KiB) &&
-          !hasPage(drainB + 4u * kPage4KiB),
-          "XMemCompatDrainAllWriteWatch did not reset drained dirty pages");
-    VirtualFree(drainA, 0, MEM_RELEASE);
-    VirtualFree(drainB, 0, MEM_RELEASE);
-
-    std::puts("PASS: XMemCompat*WriteWatch (dirty 4KiB detection, bulk DrainAll, reset, non-watched FALSE fallback) verified");
+    std::puts("PASS: XMemCompat*WriteWatch (dirty 4KiB detection, reset-on-query, non-watched FALSE fallback) verified");
     return true;
 }
 
@@ -1897,6 +1853,67 @@ bool TestPhase12aLockFreeSectionChunkEpochs(HMODULE xmem, const XMemExports& api
     return true;
 }
 
+bool TestPhase13aExternalMappingBoundsLockFree(HMODULE xmem, const XMemExports& api) {
+    struct PageIdentityEntry {
+        UINT64 cpuVa;
+        UINT64 physicalPfn;
+    };
+    using QueryIdentityRangeFn = BOOL(WINAPI*)(
+        UINT64 startTitleVa, SIZE_T totalBytes,
+        PageIdentityEntry* outPages, UINT32 maxPages,
+        UINT32* outPageCount, UINT64* outMappingGen);
+
+    QueryIdentityRangeFn queryIdRange = nullptr;
+    CHECK(ResolveSymbol(xmem, "XMemCompatQueryMappedIdentityRange", queryIdRange),
+          "Phase 13A XMemCompatQueryMappedIdentityRange missing");
+
+    ULONG_PTR pfn = 0u;
+    ULONG_PTR count = 1u;
+    CHECK(api.XMemAllocatePhysicalPages(kXboxMem64kPages | PAGE_READWRITE, &count, &pfn) && count == 1u,
+          "Phase 13A physical alloc failed");
+
+    // Reserve and release a 64 KiB VA outside any XMem placeholder pool to create an
+    // external active mapping (ownerRegionBase == 0).
+    void* probeVa = VirtualAlloc(nullptr, kPage64KiB, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(probeVa != nullptr && VirtualFree(probeVa, 0, MEM_RELEASE),
+          "Phase 13A probe VA selection failed");
+    void* extMapped = api.XMemMapPhysicalPages(probeVa, 1u, &pfn);
+    CHECK(extMapped == probeVa, "Phase 13A external physical map failed");
+
+    void* privMem = VirtualAlloc(nullptr, 2u * kPage64KiB, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(privMem != nullptr, "Phase 13A MEM_PRIVATE alloc failed");
+
+    // 1. Overlapping the external active mapping MUST resolve its physical PFN accurately.
+    PageIdentityEntry idBuf[4]{};
+    UINT32 pageCount = 0u;
+    UINT64 mapGen = 0ull;
+    const UINT64 extVa = reinterpret_cast<UINT64>(extMapped);
+    CHECK(queryIdRange(extVa, kPage64KiB, idBuf, 4u, &pageCount, &mapGen) == TRUE &&
+          pageCount == 1u && idBuf[0].cpuVa == extVa && idBuf[0].physicalPfn == pfn,
+          "Phase 13A external mapping identity mismatch");
+
+    // 2. Disjoint MEM_PRIVATE range resolves lock-free with physicalPfn == 0 while external map is active.
+    const UINT64 privVa = reinterpret_cast<UINT64>(privMem);
+    CHECK(queryIdRange(privVa, 2u * kPage64KiB, idBuf, 4u, &pageCount, &mapGen) == TRUE &&
+          pageCount == 2u &&
+          idBuf[0].cpuVa == privVa && idBuf[0].physicalPfn == 0ull &&
+          idBuf[1].cpuVa == privVa + kPage64KiB && idBuf[1].physicalPfn == 0ull,
+          "Phase 13A disjoint MEM_PRIVATE identity mismatch with active external mapping");
+
+    // 3. Unmap external mapping (tightening external bounds) and re-verify disjoint MEM_PRIVATE.
+    CHECK(api.XMemMapPhysicalPages(extMapped, 1u, nullptr) == extMapped,
+          "Phase 13A external unmap failed");
+    CHECK(queryIdRange(privVa, 2u * kPage64KiB, idBuf, 4u, &pageCount, &mapGen) == TRUE &&
+          pageCount == 2u && idBuf[0].cpuVa == privVa && idBuf[0].physicalPfn == 0ull,
+          "Phase 13A MEM_PRIVATE identity mismatch after external unmap");
+
+    CHECK(VirtualFree(privMem, 0, MEM_RELEASE) && api.XMemFreePhysicalPages(1u, &pfn),
+          "Phase 13A cleanup failed");
+
+    std::puts("PASS: Phase 13A lock-free external active mapping bounds verified");
+    return true;
+}
+
 int main() {
     if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)) {
         std::fprintf(stderr, "FAIL: SetDefaultDllDirectories err=%lu\n", GetLastError());
@@ -1923,7 +1940,8 @@ int main() {
         TestPhysicalSectionAccounting(xmem, api) &&
         TestPhase10aBatchedCompatExports(xmem, api) &&
         TestPhase11aBatchedIdentityAndPageGuardV2(xmem, api) &&
-        TestPhase12aLockFreeSectionChunkEpochs(xmem, api);
+        TestPhase12aLockFreeSectionChunkEpochs(xmem, api) &&
+        TestPhase13aExternalMappingBoundsLockFree(xmem, api);
     FreeLibrary(xmem);
     if (ok) {
         std::puts("ALL XMEM TESTS PASSED");

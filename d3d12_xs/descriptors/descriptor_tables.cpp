@@ -1,7 +1,12 @@
 #include "../scarlett_descriptor_bridge.h"
 #include "../scarlett_resource_registry.h"
 #include "../scarlett_vram_budget.h"
+#include "../memory/scarlett_mapped_identity.h"
+#include "../srv_backing/srv_backing_xcrdapi_notify.h"
 #include <optional>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 namespace pc_compat {
 namespace {
@@ -56,6 +61,7 @@ struct UdPopProfCounters {
     UINT64 copyTicks = 0ull, copyRuns = 0ull, stripeLocks = 0ull;
     UINT64 syncCalls = 0ull, syncDirCalls = 0ull, syncCbvCalls = 0ull, syncMatCalls = 0ull;
     UINT64 xrayHitLockTicks = 0ull, xrayHitPostTicks = 0ull;
+    UINT64 xrayHitPostMarkTicks = 0ull, xrayHitPostShdTicks = 0ull;
     UINT64 xrayFillTicks = 0ull, xrayDispTicks = 0ull;
     UINT64 xrayOvHits = 0ull, xrayOvMisses = 0ull, xrayOvPurgeAborts = 0ull;
     template <typename StatsT>
@@ -81,6 +87,8 @@ struct UdPopProfCounters {
         add(stats.profUdSyncMatCalls, syncMatCalls);
         add(stats.xrayPopHitLockTicks, xrayHitLockTicks);
         add(stats.xrayPopHitPostTicks, xrayHitPostTicks);
+        add(stats.xrayPopHitPostMarkTicks, xrayHitPostMarkTicks);
+        add(stats.xrayPopHitPostShdTicks, xrayHitPostShdTicks);
         add(stats.xrayPopFillTicks, xrayFillTicks);
         add(stats.xrayPopDispTicks, xrayDispTicks);
         add(stats.xrayOvHits, xrayOvHits);
@@ -710,8 +718,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
 
     const auto pushUavShadow = [](DynamicTableLease& targetLease, UavShadowEntry entry,
                                   bool pushShadowRes, UINT relSlotPlusOne) {
-        if (pushShadowRes && entry.shadowResource) targetLease.PushResource(entry.shadowResource);
-        if (entry.sourceNativeResource) targetLease.PushResource(entry.sourceNativeResource);
+        if (pushShadowRes && entry.shadowResource) targetLease.PushResource(entry.shadowResource.Get());
+        if (entry.sourceNativeResource) targetLease.PushResource(entry.sourceNativeResource.Get());
         targetLease.uavShadows_.push_back(std::move(entry));
         if (relSlotPlusOne != 0u) {
             targetLease.maxUavShadowRelSlot_ = (std::max)(targetLease.maxUavShadowRelSlot_, relSlotPlusOne);
@@ -798,6 +806,26 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                            const PreRestagedCbvSlot* preRestagedCbvs = nullptr,
                                            UINT preRestagedCbvCount = 0u) noexcept -> HRESULT {
         const UINT dynBase = lease->BaseIndex();
+        struct MarkedUavRange {
+            ID3D12Resource* res = nullptr;
+            UINT64 begin = 0ull;
+            UINT64 end = 0ull;
+        };
+        std::array<MarkedUavRange, 16u> markedUavRanges{};
+        uint8_t markedUavRangeCount = 0u;
+        const auto markUavRangeDedup = [&](ID3D12Resource* res, UINT64 begin, UINT64 end) noexcept {
+            for (uint8_t k = 0u; k < markedUavRangeCount; ++k) {
+                if (markedUavRanges[k].res == res &&
+                    markedUavRanges[k].begin <= begin &&
+                    markedUavRanges[k].end >= end) {
+                    return;
+                }
+            }
+            GpuWrittenResourceTracker::Instance().MarkWritten(res, begin, end);
+            if (markedUavRangeCount < markedUavRanges.size()) {
+                markedUavRanges[markedUavRangeCount++] = MarkedUavRange{res, begin, end};
+            }
+        };
         const UINT64 popStart = udProfEnabled ? static_cast<UINT64>(QpcNow()) : 0ull;
         UdPopProfCounters popProf{};
         struct UdPopProfGuard {
@@ -820,7 +848,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             mappedVa ? resourceRegistry_.load(std::memory_order_acquire) : nullptr;
         const ScarlettResourceAddressRegistry* const ovLazyReg =
             vaReg ? vaReg : resourceRegistry_.load(std::memory_order_acquire);
-        OverflowDescriptorCache* ovCache = nullptr;
+        OverflowDescriptorCache* ovCache = EnsureOverflowDescriptorCache();
         ID3D12Resource* strideRes = nullptr;
         std::atomic<uint64_t>* const directSigs = matchedHeap->EnsureLastSyncedTokenSigs();
         const UINT directSigCount = directSigs ? matchedHeap->lastSyncedTokenSigCount_ : 0u;
@@ -906,11 +934,11 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         const bool tokenCanRematerialize = isPendingRaw ||
                             tokenKind == kCpuMirrorKindLazySrv || tokenKind == kCpuMirrorKindLazyUav ||
                             tokenKind == kCpuMirrorKindDeferredUmaTex;
-                        // Direct-visible slots (< directLimit) use Heap::staging_ + ViewStripe.
-                        // Overflow ring slots (>= directLimit, non-CBV, non-half-view) use the
-                        // content-keyed, 2-way, 64-stripe OverflowDescriptorCache without touching
-                        // ViewStripe mutexes, NativeView allocations, or NativeViewResIndexShards.
-                        const bool useStagingCache = !isHalfSlot &&
+                        // Prefer the content-keyed, 2-way, 64-stripe OverflowDescriptorCache for
+                        // all non-CBV, non-half-view mirrored tokens so dynamic leases never mutate
+                        // direct-visible slots in place or contend on ViewStripe mutexes even when
+                        // DirectVisibleCount spans into the title's ring region.
+                        const bool useStagingCache = !isHalfSlot && ovCache == nullptr &&
                             (matchedHeap->viewStripes_ && directSigs != nullptr &&
                              srcSlot < directLimit && srcSlot < directSigCount &&
                              tokenKind != kCpuMirrorKindCbv);
@@ -1002,8 +1030,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             }
                         }
                         flushCopyRun();
-                        const bool useOverflowCache = !isHalfSlot && srcSlot >= directLimit &&
-                            tokenKind != kCpuMirrorKindCbv;
+                        const bool useOverflowCache = !isHalfSlot && tokenKind != kCpuMirrorKindCbv;
                         bool ovKeyValid = false;
                         uint64_t ovKey0 = 0ull, ovKey1 = 0ull, ovPreTag = 0ull;
                         uint32_t ovSetIdx = 0u, ovStripeIdx = 0u, ovBaseSlot = 0u;
@@ -1067,8 +1094,17 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                             continue;
                                         }
                                         if ((e.flags & OverflowDescriptorCache::kFlagFailed) != 0u) {
-                                            if (vaTopologyEpoch_.load(std::memory_order_acquire) == e.topEpoch &&
-                                                vaInvalidationEpoch_.load(std::memory_order_acquire) == e.invEpoch) {
+                                            bool failedCurrent = false;
+                                            if (e.invVaShard < kPendingRawVaShardCount) {
+                                                failedCurrent = (ReadPendingRawVaEpoch(e.invVaShard) == e.invEpoch &&
+                                                                 CurrentNullRetryBucket64() == e.topEpoch);
+                                            } else if (e.invVaShard == kPendingRawVaShardZeroVa) {
+                                                failedCurrent = (ReadPendingRawVaEpoch(kPendingRawVaShardZeroVa) == e.invEpoch);
+                                            } else {
+                                                failedCurrent = (vaTopologyEpoch_.load(std::memory_order_acquire) == e.topEpoch &&
+                                                                 vaInvalidationEpoch_.load(std::memory_order_acquire) == e.invEpoch);
+                                            }
+                                            if (failedCurrent) {
                                                 ovHit = true;
                                                 ovHitFailed = true;
                                                 break;
@@ -1083,7 +1119,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         }
                                         if ((e.flags & (OverflowDescriptorCache::kFlagIsPendingRaw |
                                                         OverflowDescriptorCache::kFlagIsDeferredUmaTex)) != 0u &&
-                                            vaInvalidationEpoch_.load(std::memory_order_acquire) != e.invEpoch) {
+                                            ReadPendingRawVaEpoch(e.invVaShard) != e.invEpoch) {
                                             continue;
                                         }
                                         if ((e.flags & OverflowDescriptorCache::kFlagIsDeferredUmaTex) != 0u &&
@@ -1154,22 +1190,31 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         continue;
                                     }
                                     if ((hitFlags & OverflowDescriptorCache::kFlagHasUavWrittenRange) != 0u && hitResRaw) {
-                                        GpuWrittenResourceTracker::Instance().MarkWritten(
-                                            hitResRaw, hitUavBegin, hitUavEnd);
+                                        const UINT64 tMk0 = udProfEnabled ? static_cast<UINT64>(QpcNow()) : 0ull;
+                                        markUavRangeDedup(hitResRaw, hitUavBegin, hitUavEnd);
+                                        if (udProfEnabled) {
+                                            popProf.xrayHitPostMarkTicks += (static_cast<UINT64>(QpcNow()) - tMk0);
+                                        }
                                     }
-                                    if (hitRes) lease->PushResource(std::move(hitRes));
+                                    if (hitRes) lease->PushResourceUnchecked(std::move(hitRes));
                                     else if (!hitResRaw && tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
-                                    if (hitCounter) lease->PushResource(std::move(hitCounter));
-                                    if (hitExtraRaw) lease->PushResource(std::move(hitExtraRaw));
-                                    if (hitShadow.shadowResource) {
-                                        const bool needPush = hitShadow.shadowResource.Get() != hitResRaw &&
-                                            hitShadow.shadowResource.Get() != hitExtraRawPtr;
-                                        pushUavShadow(*lease.Get(), std::move(hitShadow), needPush, relIdx + 1u);
-                                    }
-                                    if (hitRawShadow.shadowResource) {
-                                        const bool needPush = hitRawShadow.shadowResource.Get() != hitResRaw &&
-                                            hitRawShadow.shadowResource.Get() != hitExtraRawPtr;
-                                        pushUavShadow(*lease.Get(), std::move(hitRawShadow), needPush, relIdx + 1u);
+                                    if (hitCounter) lease->PushResourceUnchecked(std::move(hitCounter));
+                                    if (hitExtraRaw) lease->PushResourceUnchecked(std::move(hitExtraRaw));
+                                    if (hitShadow.shadowResource || hitRawShadow.shadowResource) {
+                                        const UINT64 tShd0 = udProfEnabled ? static_cast<UINT64>(QpcNow()) : 0ull;
+                                        if (hitShadow.shadowResource) {
+                                            const bool needPush = hitShadow.shadowResource.Get() != hitResRaw &&
+                                                hitShadow.shadowResource.Get() != hitExtraRawPtr;
+                                            pushUavShadow(*lease.Get(), std::move(hitShadow), needPush, relIdx + 1u);
+                                        }
+                                        if (hitRawShadow.shadowResource) {
+                                            const bool needPush = hitRawShadow.shadowResource.Get() != hitResRaw &&
+                                                hitRawShadow.shadowResource.Get() != hitExtraRawPtr;
+                                            pushUavShadow(*lease.Get(), std::move(hitRawShadow), needPush, relIdx + 1u);
+                                        }
+                                        if (udProfEnabled) {
+                                            popProf.xrayHitPostShdTicks += (static_cast<UINT64>(QpcNow()) - tShd0);
+                                        }
                                     }
                                     chunkStrides[i] = hitStride;
                                     if (hitStride != 0u) chunkHasNonZeroStride = true;
@@ -1252,9 +1297,13 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             }
                             if (matOk) {
                                 if (scratchBit != UINT32_MAX && !ovMatMeta.suppressOverflowCache && sweepWasIdle) {
+                                    const uint16_t fillVaShard = ovMatMeta.hasPendingVaEpoch
+                                        ? ovMatMeta.pendingVaShard : kPendingRawVaShardGlobal;
+                                    const uint64_t fillInvEpoch = ovMatMeta.hasPendingVaEpoch
+                                        ? ovMatMeta.pendingVaEpoch : snapInvEpoch;
                                     bool epochsStillValid = true;
                                     if ((isPendingRaw || ovMatMeta.isDeferredUmaTex) &&
-                                        vaInvalidationEpoch_.load(std::memory_order_acquire) != snapInvEpoch) {
+                                        ReadPendingRawVaEpoch(fillVaShard) != fillInvEpoch) {
                                         epochsStillValid = false;
                                     }
                                     if (epochsStillValid && ovMatMeta.isDeferredUmaTex &&
@@ -1347,7 +1396,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                                     dstE = OverflowDescriptorCache::Entry{};
                                                     dstE.key0 = ovKey0;
                                                     dstE.key1 = ovKey1;
-                                                    dstE.invEpoch = snapInvEpoch;
+                                                    dstE.invEpoch = fillInvEpoch;
+                                                    dstE.invVaShard = fillVaShard;
                                                     dstE.texEvictEpoch = snapTexEvictEpoch;
                                                     dstE.topEpoch = snapTopEpoch;
                                                     dstE.lazyAliasEpoch = snapLazyAliasEpoch;
@@ -1419,9 +1469,20 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                        curTokens[i].view.encodedStride != 0u) {
                                 return recordResolveFailure("lease_buffer_srv_materialize_failed", E_FAIL);
                             } else {
-                                if (scratchBit != UINT32_MAX && isPendingRaw && sweepWasIdle &&
-                                    vaTopologyEpoch_.load(std::memory_order_acquire) == snapTopEpoch &&
-                                    vaInvalidationEpoch_.load(std::memory_order_acquire) == snapInvEpoch) {
+                                const bool hasFailedShardEpoch = ovMatMeta.hasPendingVaEpoch &&
+                                    (ovMatMeta.pendingVaShard < kPendingRawVaShardCount ||
+                                     ovMatMeta.pendingVaShard == kPendingRawVaShardZeroVa);
+                                const uint16_t failVaShard = hasFailedShardEpoch
+                                    ? ovMatMeta.pendingVaShard : kPendingRawVaShardGlobal;
+                                const uint64_t failInvEpoch = hasFailedShardEpoch
+                                    ? ovMatMeta.pendingVaEpoch : snapInvEpoch;
+                                const uint64_t failTopEpoch = (failVaShard < kPendingRawVaShardCount)
+                                    ? CurrentNullRetryBucket64() : snapTopEpoch;
+                                const bool failEpochsValid = hasFailedShardEpoch
+                                    ? (ReadPendingRawVaEpoch(failVaShard) == failInvEpoch)
+                                    : (vaTopologyEpoch_.load(std::memory_order_acquire) == snapTopEpoch &&
+                                       vaInvalidationEpoch_.load(std::memory_order_acquire) == snapInvEpoch);
+                                if (scratchBit != UINT32_MAX && isPendingRaw && sweepWasIdle && failEpochsValid) {
                                     OverflowDescriptorCache::Entry displaced{};
                                     {
                                         auto& stripe = ovCache->stripes[ovStripeIdx];
@@ -1460,8 +1521,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                             dstE = OverflowDescriptorCache::Entry{};
                                             dstE.key0 = ovKey0;
                                             dstE.key1 = ovKey1;
-                                            dstE.invEpoch = snapInvEpoch;
-                                            dstE.topEpoch = snapTopEpoch;
+                                            dstE.invEpoch = failInvEpoch;
+                                            dstE.invVaShard = failVaShard;
+                                            dstE.topEpoch = failTopEpoch;
                                             dstE.flags = static_cast<uint8_t>(
                                                 OverflowDescriptorCache::kFlagValid |
                                                 OverflowDescriptorCache::kFlagFailed |
@@ -1757,7 +1819,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             existing.Attach(cand);
                             needRecordLiveCheck = (epState == 2);
                             break;
-                        } else if (!sawKeyDiffCbvOnly && cand->activeSlotKeys_.size() >= clampedCount) {
+                        } else if (udProfEnabled && !sawKeyDiffCbvOnly &&
+                                   cand->activeSlotKeys_.size() >= clampedCount) {
                             bool onlyCbvVaDiff = true, anyCbvDiff = false;
                             for (UINT k = 0u; k < clampedCount; ++k) {
                                 const auto& a = cand->activeSlotKeys_[k];
@@ -2258,10 +2321,16 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             }
             const bool hasCbvToken = (cbvTokenCount != 0u);
             const bool overflowsDirect = (index >= directLimit || clampedCount > directLimit - index);
+            // Isolate mirrored small root tables in fence-retained dynamic leases whenever a
+            // dynamic pool is available so expanding DirectVisibleCount never allows per-frame
+            // transient descriptor ring writes to overwrite in-flight GPU slots in place.
+            const bool forceDynamicLease =
+                matchedHeap->dynamicPool_ != nullptr && outLease != nullptr &&
+                clampedCount <= matchedHeap->dynamicPool_->capacity;
             const bool needCbvCheck = hasCbvToken && !(requireFullSpan && !requireCbvSnapshot);
             const bool skipStripeCbvScan = allNonCbvSlotsClean && (!hasCbvToken || needCbvCheck);
             if (!needCbvCheck) {
-                if (overflowsDirect) {
+                if (overflowsDirect || forceDynamicLease) {
                     return resolveSmallMirroredLease(tokenBuf, nullptr, 0u,
                         hasCbvToken ? "small_cbv_overflow_oom" : "small_overflow_oom");
                 }
@@ -2284,7 +2353,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 }
             }
             UINT smallPreCbvCount = 0u;
-            const bool needsDynamicLease = overflowsDirect ||
+            const bool needsDynamicLease = overflowsDirect || forceDynamicLease ||
                 !tryPrepareDirectCbvs(tokenBuf, clampedCount, 0u, preCbvBuf, preCbvCap, smallPreCbvCount);
             if (needsDynamicLease) {
                 return resolveSmallMirroredLease(tokenBuf, preCbvBuf, smallPreCbvCount,
@@ -2453,6 +2522,100 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     return publishLease(lease);
 }
 
+UINT ScarlettDescriptorBridge::RefreshDirectTitleCbvsLocked(Heap& heap) const noexcept
+try
+{
+    if (!device_ || !heap.viewStripes_ ||
+        heap.directTitleCbvCount_.load(std::memory_order_acquire) == 0u) {
+        return 0u;
+    }
+    const UINT directSlots = heap.DirectVisibleCount();
+    if (directSlots == 0u) return 0u;
+    struct DirectCbvCandidate {
+        UINT slot = 0u;
+        UINT64 titleAddr = 0ull;
+        UINT titleSize = 0u;
+        uint64_t prevHash = 0ull;
+        std::shared_ptr<const NativeView> prevView;
+    };
+    std::vector<DirectCbvCandidate> candidates;
+    for (UINT s = 0u; s < kNativeViewStripeCount; ++s) {
+        auto& stripe = heap.viewStripes_[s];
+        if (stripe.titleCbvCount.load(std::memory_order_acquire) == 0u) continue;
+        std::lock_guard<std::recursive_mutex> stripeLock(stripe.mutex);
+        for (const auto& kv : stripe.views) {
+            if (kv.first >= directSlots || !kv.second) continue;
+            const NativeView& v = *kv.second;
+            if (v.cbvSnapshot && v.cbvTitleAddr != 0ull && v.cbvTitleSize != 0u) {
+                candidates.push_back(DirectCbvCandidate{
+                    kv.first, v.cbvTitleAddr, v.cbvTitleSize, v.cbvContentHash, kv.second});
+            }
+        }
+    }
+    UINT refreshed = 0u;
+    for (auto& c : candidates) {
+        const uint64_t curHash = HashCbvTitleBytes(c.titleAddr, c.titleSize);
+        if (curHash == 0ull || curHash == c.prevHash) {
+            c.prevView.reset();
+            continue;
+        }
+        D3D12_CONSTANT_BUFFER_VIEW_DESC newDesc{};
+        CbvSnapshotPtr newSnapshot;
+        if (FAILED(RestageCbv(c.titleAddr, c.titleSize, newDesc, newSnapshot)) || !newSnapshot) {
+            c.prevView.reset();
+            continue;
+        }
+        std::shared_ptr<const NativeView> displacedView;
+        {
+            auto& stripe = heap.ViewStripe(c.slot);
+            std::lock_guard<std::recursive_mutex> viewLock(stripe.mutex);
+            const auto it = stripe.views.find(c.slot);
+            if (it != stripe.views.end() && it->second.get() == c.prevView.get()) {
+                const D3D12_CPU_DESCRIPTOR_HANDLE dstStaging = heap.CpuAt(c.slot);
+                const D3D12_CPU_DESCRIPTOR_HANDLE dstVis{
+                    static_cast<SIZE_T>(heap.cpuRanges_[2].At(c.slot))};
+                if (dstStaging.ptr != 0u) {
+                    device_->CreateConstantBufferView(&newDesc, dstStaging);
+                    device_->CopyDescriptorsSimple(
+                        1u, dstVis, dstStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                } else {
+                    device_->CreateConstantBufferView(&newDesc, dstVis);
+                }
+                if (heap.HasRawTwinStaging() || heap.HasRawTwinSlot(c.slot)) {
+                    WriteRawTwinCbvToHandles(
+                        heap, &newDesc, heap.RawTwinStagingCpuAt(c.slot),
+                        heap.HasRawTwinSlot(c.slot)
+                            ? heap.RawTwinVisibleCpuAt(c.slot)
+                            : D3D12_CPU_DESCRIPTOR_HANDLE{});
+                }
+                displacedView = InstallResolvedSlotViewLocked(
+                    heap, c.slot, nullptr, nullptr, false, nullptr, nullptr,
+                    newSnapshot, c.titleAddr, c.titleSize, curHash);
+                CpuMirrorToken curTok{};
+                if (ReadCpuMirrorSlotToken(heap, c.slot, curTok) &&
+                    curTok.magic == kCpuMirrorTokenMagic &&
+                    UnpackKind(curTok.kindAndGen) == kCpuMirrorKindCbv) {
+                    heap.StoreLastSyncedTokenSig(c.slot, ComputeCbvStateSig(curTok, newDesc));
+                }
+                ++refreshed;
+            }
+        }
+        c.prevView.reset();
+        if (displacedView && displacedView->cbvSnapshot) {
+            heap.RetireCbvSnapshot(displacedView->cbvSnapshot);
+        }
+        displacedView.reset();
+    }
+    if (refreshed != 0u && PhaseProfileRuntimeEnabled()) {
+        cpuMirrorStats_.xrayDirectCbvRefreshes.fetch_add(refreshed, std::memory_order_relaxed);
+    }
+    return refreshed;
+}
+catch (...)
+{
+    return 0u;
+}
+
 UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn, HasWriteWatchFn hasFn,
     UINT maxFallbackPrefixSlots, bool allowDeferredUmaTex) const noexcept
 {
@@ -2463,6 +2626,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
     const auto& viewHeaps = heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)];
     for (Heap* heap : viewHeaps) {
         if (!heap || !heap->visible_ || !heap->mirrorXboxCpu_) continue;
+        totalSynced += RefreshDirectTitleCbvsLocked(*heap);
         const UINT directSlots = heap->DirectVisibleCount();
         const UINT slotStride = heap->cpuRanges_[0].increment;
         const UINT64 baseAddr = heap->cpuRanges_[0].base;
@@ -2547,16 +2711,16 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
             };
             if (heap->pendingRawDirtyL0Bits_ != nullptr && heap->pendingRawDirtyL0WordCount_ > 0u) {
                 const UINT lastL0 = (std::min)(lastWord >> 6u, heap->pendingRawDirtyL0WordCount_ - 1u);
-                for (UINT l0 = 0u; l0 <= lastL0 && !drainBudgetHit; ++l0) {
+                for (UINT l0 = 0u; l0 <= lastL0; ++l0) {
                     uint64_t l0Bits = heap->pendingRawDirtyL0Bits_[l0].load(std::memory_order_acquire);
-                    while (l0Bits != 0ull && !drainBudgetHit) {
+                    while (l0Bits != 0ull) {
                         const UINT w = (l0 << 6u) + static_cast<UINT>(std::countr_zero(l0Bits));
                         l0Bits &= l0Bits - 1ull;
                         if (w <= lastWord) drainWord(w);
                     }
                 }
             } else {
-                for (UINT w = 0u; w <= lastWord && !drainBudgetHit; ++w) drainWord(w);
+                for (UINT w = 0u; w <= lastWord; ++w) drainWord(w);
             }
             if (drained != 0u) {
                 descriptor_bridge_detail::CountRawDescriptorWork(
@@ -2570,8 +2734,27 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
             (void)DrainDeferredTexPendingLocked(*heap, 256u, kBindlessDeferredDrainTicks, &defSynced);
             totalSynced += defSynced;
         }
+        // Retry transient ComputeFailedTokenSig slots immediately on registry topology
+        // advances, and at most once per 250 ms on XMem/XCRDAPI streaming advances so
+        // bindless textures committed after descriptor creation revive promptly without
+        // forcing 4ms rolling-scan retry storms during heavy streaming.
         const uint64_t curTopoEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
-        const bool retryFailedSlots = (heap->lastFailedRetryEpoch_.load(std::memory_order_acquire) != curTopoEpoch);
+        const uint64_t curXmemGen = mapped_identity::MappingGeneration();
+        const uint64_t curXcrdEpoch = srv_backing::XcrdapiDirtyRangeTracker::Instance().CurrentEpoch();
+        uint64_t curStreamRetryEpoch = SplitMix64(
+            curXmemGen ^ SplitMix64(curXcrdEpoch + 0xBF58476D1CE4E5B9ull));
+        if (curStreamRetryEpoch == 0ull) curStreamRetryEpoch = 1ull;
+        static const LONGLONG kStreamFailedRetryIntervalTicks = QpcTicksForTenthMs(2500LL); // 250.0 ms
+        const bool topoRetryDue =
+            (heap->lastFailedRetryEpoch_.load(std::memory_order_acquire) != curTopoEpoch);
+        bool streamRetryDue = false;
+        if (heap->lastStreamFailedRetryEpoch_.load(std::memory_order_acquire) != curStreamRetryEpoch) {
+            const LONGLONG prevStreamQpc = heap->lastStreamFailedRetryQpc_.load(std::memory_order_relaxed);
+            const LONGLONG nowQpc = QpcNow();
+            streamRetryDue = (prevStreamQpc == 0LL ||
+                              (nowQpc - prevStreamQpc) >= kStreamFailedRetryIntervalTicks);
+        }
+        const bool retryFailedSlots = topoRetryDue || streamRetryDue;
         const bool useWatch = hasFn != nullptr && queryFn != nullptr &&
             hasFn(reinterpret_cast<LPCVOID>(static_cast<SIZE_T>(baseAddr)), directBytes) != FALSE;
         if (useWatch) {
@@ -2729,22 +2912,23 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                     } else {
                         heap->bindlessSyncCursor_.store(0u, std::memory_order_relaxed);
                         heap->lastBindlessRollingScanQpc_.store(0LL, std::memory_order_relaxed);
-                        if (!skippedDeferredRetry) heap->lastFailedRetryEpoch_.store(curTopoEpoch, std::memory_order_release);
+                        if (!skippedDeferredRetry) {
+                            heap->lastFailedRetryEpoch_.store(curTopoEpoch, std::memory_order_release);
+                            if (streamRetryDue) {
+                                heap->lastStreamFailedRetryEpoch_.store(curStreamRetryEpoch, std::memory_order_release);
+                                heap->lastStreamFailedRetryQpc_.store(QpcNow(), std::memory_order_relaxed);
+                            }
+                        }
                     }
                 }
             }
         } else {
             if (maxFallbackPrefixSlots == 0u || directSlots == 0u) continue;
             const UINT scanSlots = directSlots;
-            static const LONGLONG kBindlessRollingMinIntervalTicks = QpcTicksForTenthMs(40LL); // 4.0 ms
-            static const LONGLONG kBindlessQpcBudgetTicks = QpcTicksForTenthMs(10LL);           // 1.0 ms
-            static const LONGLONG kBindlessTotalQpcBudgetTicks = QpcTicksForTenthMs(20LL);      // 2.0 ms
-            const LONGLONG totalStartQpc = QpcNow();
-            if (scanSlots > 4096u) {
-                const LONGLONG prevScanQpc = heap->lastBindlessRollingScanQpc_.load(std::memory_order_relaxed);
-                if (prevScanQpc != 0LL && (totalStartQpc - prevScanQpc) < kBindlessRollingMinIntervalTicks) continue;
-                heap->lastBindlessRollingScanQpc_.store(totalStartQpc, std::memory_order_relaxed);
-            }
+            // Always scan 100% of direct-visible slots on every submission so raw-memcpy'd
+            // culling/mesh/buffer/UAV/CBV descriptors are mirrored before GPU execution.
+            // Only deferred UMA texture creation stays time- and count-budgeted.
+            static const LONGLONG kBindlessQpcBudgetTicks = QpcTicksForTenthMs(10LL); // 1.0 ms for deferred tex creates
             std::atomic<uint64_t>* const sigs = heap->EnsureLastSyncedTokenSigs();
             const UINT sigCount = sigs ? heap->lastSyncedTokenSigCount_ : 0u;
             std::atomic<uint64_t>* const nzBits = heap->lastSyncedTokenNonZeroBitsPtr_.load(std::memory_order_acquire);
@@ -2753,10 +2937,9 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
             const bool validated = heap->mirrorRangeValidated_;
             LONGLONG syncStartQpc = 0LL;
             bool hasStartQpc = false;
-            constexpr UINT kMaxBindlessDeferredPerFrame = 128u, kMinTotalSyncedBeforeBudgetCheck = 16u;
+            constexpr UINT kMaxBindlessDeferredPerFrame = 128u;
             constexpr UINT kMaxColdEvictedRevivalsPerScan = 4u;
-            UINT deferredSyncedThisFrame = 0u, coldRevivedThisScan = 0u, heapSyncedThisScan = 0u;
-            UINT deferredProbesAfterBudget = 0u;
+            UINT deferredSyncedThisFrame = 0u, coldRevivedThisScan = 0u;
             bool allowColdEvictRevival = allowDeferredUmaTex;
             if (allowColdEvictRevival) {
                 try {
@@ -2767,9 +2950,11 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                     }
                 } catch (...) { allowColdEvictRevival = false; }
             }
-            bool deferredBudgetHit = !allowDeferredUmaTex, totalBudgetHit = false, hasDeferredNextCursor = false;
+            bool deferredBudgetHit = !allowDeferredUmaTex, hasDeferredNextCursor = false;
             UINT nextCursor = 0u;
-            const UINT startCursor = heap->bindlessSyncCursor_.load(std::memory_order_relaxed) % scanSlots;
+            const UINT startCursor = allowDeferredUmaTex
+                ? (heap->bindlessSyncCursor_.load(std::memory_order_relaxed) % scanSlots)
+                : 0u;
             const bool rollingPageHashEligible = validated && slotStride == sizeof(CpuMirrorToken);
             const UINT rollingPageCount = rollingPageHashEligible ? ((scanSlots + 127u) >> 7u) : 0u;
             std::atomic<uint64_t>* rollingHashes = nullptr;
@@ -2792,22 +2977,51 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                     rollingHashes = nullptr;
                 }
             }
-            // Only epochs that can invalidate an already-clean slot without changing
-            // title RAM bytes belong in the rolling page salt (resource creations
-            // and directMirrorCache churn never invalidate already-matched slots).
+            // Only global clear epochs that invalidate slots without clearing individual
+            // lastSyncedTokenSig_ / rollingPageHashes_ belong in the rolling salt
+            // (PurgeNativeViewResource and NotifyTitleVaResourceCreated already update
+            // affected slot sigs / rolling pages and enqueue vaRebindDirtySlots_).
             const uint64_t rollingEpochSalt = SplitMix64(
-                cpuMirrorRecordEvictionEpoch_.load(std::memory_order_acquire) ^
-                (deferredTexEvictEpoch_.load(std::memory_order_acquire) << 17u) ^
-                (vaInvalidationEpoch_.load(std::memory_order_acquire) << 33u));
+                vaGlobalClearEpoch_.load(std::memory_order_acquire) ^ 0xA0761D6478BD642Full);
             const bool mirrorProfOn = PhaseProfileRuntimeEnabled();
             UINT64 mirrorPagesScannedLocal = 0ull, mirrorPagesSkippedLocal = 0ull;
             bool curPageClean = true;
+            bool curPageHasFailed = false;
+            bool curPageHasDeferredPend = false;
             const auto hashRollingPage128 = [&](UINT pageIdx, uint64_t& outH0, uint64_t& outH1) noexcept {
                 const uint8_t* p = basePtr + SIZE_T{pageIdx} * 4096u;
-                uint64_t a0 = rollingEpochSalt ^ 0x9E3779B97F4A7C15ull;
-                uint64_t a1 = (rollingEpochSalt * 0xBF58476D1CE4E5B9ull) ^ 0x94D049BB133111EBull;
-                uint64_t a2 = 0xD6E8FEB86659FD93ull ^ uint64_t{pageIdx};
-                uint64_t a3 = 0xA0761D6478BD642Full;
+                const uint64_t s0 = rollingEpochSalt ^ 0x9E3779B97F4A7C15ull;
+                const uint64_t s1 = (rollingEpochSalt * 0xBF58476D1CE4E5B9ull) ^ 0x94D049BB133111EBull;
+                const uint64_t s2 = 0xD6E8FEB86659FD93ull ^ uint64_t{pageIdx};
+                const uint64_t s3 = 0xA0761D6478BD642Full ^ (uint64_t{pageIdx} << 32u);
+#if defined(_M_X64) || defined(__x86_64__)
+                __m128i v0 = _mm_set_epi64x(static_cast<long long>(s1), static_cast<long long>(s0));
+                __m128i v1 = _mm_set_epi64x(static_cast<long long>(s3), static_cast<long long>(s2));
+                __m128i v2 = _mm_set_epi64x(static_cast<long long>(s0 ^ 0x243F6A8885A308D3ull),
+                                            static_cast<long long>(s1 ^ 0x13198A2E03707344ull));
+                __m128i v3 = _mm_set_epi64x(static_cast<long long>(s2 ^ 0xA4093822299F31D0ull),
+                                            static_cast<long long>(s3 ^ 0x082EFA98EC4E6C89ull));
+                for (size_t off = 0u; off < 4096u; off += 64u) {
+                    const __m128i d0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + off + 0u));
+                    const __m128i d1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + off + 16u));
+                    const __m128i d2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + off + 32u));
+                    const __m128i d3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + off + 48u));
+                    v0 = _mm_add_epi64(_mm_xor_si128(v0, d0), _mm_srli_epi64(v0, 29));
+                    v1 = _mm_add_epi64(_mm_xor_si128(v1, d1), _mm_slli_epi64(v1, 17));
+                    v2 = _mm_add_epi64(_mm_xor_si128(v2, d2), _mm_srli_epi64(v2, 31));
+                    v3 = _mm_add_epi64(_mm_xor_si128(v3, d3), _mm_slli_epi64(v3, 23));
+                    v0 = _mm_xor_si128(v0, _mm_shuffle_epi32(d2, _MM_SHUFFLE(1, 0, 3, 2)));
+                    v1 = _mm_xor_si128(v1, _mm_shuffle_epi32(d3, _MM_SHUFFLE(2, 3, 0, 1)));
+                }
+                uint64_t lanes[8]{};
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(lanes + 0u), v0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(lanes + 2u), v1);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(lanes + 4u), v2);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(lanes + 6u), v3);
+                outH0 = SplitMix64(lanes[0] ^ SplitMix64(lanes[2] ^ lanes[4] ^ lanes[6]));
+                outH1 = SplitMix64(lanes[1] ^ SplitMix64(lanes[3] ^ lanes[5] ^ lanes[7]));
+#else
+                uint64_t a0 = s0, a1 = s1, a2 = s2, a3 = s3;
                 for (size_t off = 0u; off < 4096u; off += 32u) {
                     uint64_t w0 = 0ull, w1 = 0ull, w2 = 0ull, w3 = 0ull;
                     std::memcpy(&w0, p + off + 0u, 8u);
@@ -2821,17 +3035,12 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                 }
                 outH0 = SplitMix64(a0 ^ a2);
                 outH1 = SplitMix64(a1 ^ a3);
+#endif
                 if (outH0 == 0ull) outH0 = 1ull;
-                if (outH1 == 0ull) outH1 = 1ull;
-            };
-            const auto checkTotalRollingBudget = [&](UINT curSlot) noexcept -> bool {
-                if ((QpcNow() - totalStartQpc) >= kBindlessTotalQpcBudgetTicks) {
-                    if (!hasDeferredNextCursor) { nextCursor = curSlot; hasDeferredNextCursor = true; }
-                    totalBudgetHit = true;
-                    curPageClean = false;
-                    return true;
-                }
-                return false;
+                // Reserve low 2 bits of outH1 for page status tags:
+                // bit 0 = has failed slot(s), bit 1 = has deferred-tex pending/evicted slot(s).
+                outH1 &= ~3ull;
+                if (outH1 == 0ull) outH1 = 4ull;
             };
             const auto processCandidateSlot = [&](UINT slot, const CpuMirrorToken* preReadTok) noexcept -> bool {
                 const uint64_t prevSig = (slot < sigCount) ? sigs[slot].load(std::memory_order_relaxed) : 0ull;
@@ -2843,21 +3052,30 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                     return true;
                 }
                 if (sig != 0ull && prevSig == ComputeFailedTokenSig(sig)) {
-                    curPageClean = false;
-                    if (!retryFailedSlots) return true;
+                    if (!retryFailedSlots) {
+                        curPageHasFailed = true;
+                        return true;
+                    }
                 }
                 const bool coldEvicted = sig != 0ull && prevSig == ComputeEvictedTokenSig(sig);
-                if (coldEvicted) curPageClean = false;
-                if (coldEvicted && (deferredBudgetHit || checkTotalRollingBudget(slot))) return !totalBudgetHit;
+                if (coldEvicted && (deferredBudgetHit || !allowColdEvictRevival ||
+                                    coldRevivedThisScan >= kMaxColdEvictedRevivalsPerScan)) {
+                    curPageHasDeferredPend = true;
+                    if (!hasDeferredNextCursor) {
+                        nextCursor = slot;
+                        hasDeferredNextCursor = true;
+                    }
+                    return true;
+                }
                 const bool allowColdCreate = !coldEvicted ||
                     (allowColdEvictRevival && coldRevivedThisScan < kMaxColdEvictedRevivalsPerScan);
-                const uint64_t resolvedTopologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
-                const uint64_t resolvedInvalidationEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
+                PendingRawEpochStamp resolvedStamp{};
                 CpuMirrorToken effectiveTok = tok;
                 const uint64_t pendingSeq = (sig != 0ull && IsPendingRawToken(tok)) ? tok.view.reserved : 0ull;
                 if (pendingSeq != 0ull) {
                     CpuMirrorToken resolved{};
-                    effectiveTok = ResolvePendingRawToken(tok, allowColdCreate, resolved, nullptr)
+                    effectiveTok = ResolvePendingRawToken(
+                        tok, allowColdCreate, resolved, nullptr, nullptr, &resolvedStamp)
                         ? resolved : CpuMirrorToken{};
                 }
                 const bool isNewDeferredTex = sig != 0ull && effectiveTok.magic == kCpuMirrorTokenMagic &&
@@ -2871,21 +3089,17 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                         }
                     }
                     if (deferredBudgetHit) {
-                        curPageClean = false;
-                        if ((++deferredProbesAfterBudget & 31u) == 0u && checkTotalRollingBudget(slot)) {
-                            return false;
-                        }
                         // Still bind immediately if the texture is already cached in VRAM,
                         // and install the 1x1 neutral gray placeholder (never raw NULL 0,0,0,0)
                         // when uncached so YCbCr/YCoCg shaders never sample neon green (0,190,0).
                         if (SyncDirectMirroredSlot(*heap, slot, effectiveTok, false, sig, pendingSeq,
                                                    coldEvicted, /*allowDeferredTexCreate=*/false,
-                                                   resolvedTopologyEpoch, resolvedInvalidationEpoch)) {
+                                                   resolvedStamp.epoch, resolvedStamp.guardShard)) {
                             ++totalSynced;
-                            ++heapSyncedThisScan;
                             cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
                             return true;
                         }
+                        curPageHasDeferredPend = true;
                         if (!coldEvicted && pendingSeq != 0ull &&
                             tok.view.recordId == (kPendingRawRecordFlag | slot) &&
                             tok.view.encodedStride == static_cast<uint32_t>(heap->heapId_)) {
@@ -2898,35 +3112,32 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                         return true;
                     }
                 }
-                if (heapSyncedThisScan >= kMinTotalSyncedBeforeBudgetCheck &&
-                    (heapSyncedThisScan & 15u) == 0u && checkTotalRollingBudget(slot)) {
-                    return false;
-                }
                 if (SyncDirectMirroredSlot(*heap, slot, effectiveTok, false, sig, pendingSeq,
                                            coldEvicted, allowColdCreate,
-                                           resolvedTopologyEpoch, resolvedInvalidationEpoch)) {
+                                           resolvedStamp.epoch, resolvedStamp.guardShard)) {
                     ++totalSynced;
-                    ++heapSyncedThisScan;
                     cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
                     if (isNewDeferredTex && allowColdCreate) ++deferredSyncedThisFrame;
                     if (coldEvicted && allowColdCreate) ++coldRevivedThisScan;
                 } else {
-                    curPageClean = false;
+                    const uint64_t afterSig = (slot < sigCount)
+                        ? sigs[slot].load(std::memory_order_acquire) : 0ull;
+                    if (sig != 0ull && afterSig == ComputeFailedTokenSig(sig)) {
+                        curPageHasFailed = true;
+                    } else if (coldEvicted || isNewDeferredTex) {
+                        curPageHasDeferredPend = true;
+                    } else {
+                        curPageClean = false;
+                    }
                 }
                 return true;
             };
             const auto scanRange = [&](UINT rangeBegin, UINT rangeEnd) noexcept -> bool {
                 if (rangeBegin >= rangeEnd) return true;
-                UINT slotsSinceBudgetCheck = 0u;
                 if (!validated && slotStride == sizeof(CpuMirrorToken)) {
                     std::array<CpuMirrorToken, 128u> chunk{};
                     for (UINT pos = rangeBegin; pos < rangeEnd; pos += 128u) {
-                        if (slotsSinceBudgetCheck >= 4096u) {
-                            slotsSinceBudgetCheck = 0u;
-                            if (checkTotalRollingBudget(pos)) return false;
-                        }
                         const UINT chunkLen = (std::min)(128u, rangeEnd - pos);
-                        slotsSinceBudgetCheck += chunkLen;
                         if (!descriptor_bridge_detail::SehCopyMemory(
                                 chunk.data(), basePtr + SIZE_T{pos} * slotStride,
                                 SIZE_T{chunkLen} * sizeof(CpuMirrorToken))) return false;
@@ -2947,10 +3158,6 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                 }
                 UINT slot = rangeBegin;
                 while (slot < rangeEnd) {
-                    if (slotsSinceBudgetCheck >= 4096u) {
-                        slotsSinceBudgetCheck = 0u;
-                        if (checkTotalRollingBudget(slot)) return false;
-                    }
                     const bool alignedFullPage = rollingHashes != nullptr &&
                         ((slot & 127u) == 0u) && (slot + 128u <= rangeEnd);
                     uint64_t pageH0 = 0ull, pageH1 = 0ull;
@@ -2961,26 +3168,27 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                         hashRollingPage128(activePageIdx, pageH0, pageH1);
                         const uint64_t prev0 = rollingHashes[size_t{activePageIdx} * 2u + 0u].load(std::memory_order_acquire);
                         const uint64_t prev1 = rollingHashes[size_t{activePageIdx} * 2u + 1u].load(std::memory_order_acquire);
-                        if (prev0 == pageH0 && prev1 == pageH1) {
-                            ++mirrorPagesSkippedLocal;
-                            slotsSinceBudgetCheck += 128u;
-                            slot += 128u;
-                            continue;
+                        if (prev0 == pageH0 && (prev1 & ~3ull) == pageH1) {
+                            const uint64_t tag = prev1 & 3ull;
+                            const bool needRetryFail = retryFailedSlots && ((tag & 1ull) != 0ull);
+                            const bool needDefTex = allowDeferredUmaTex && !deferredBudgetHit && ((tag & 2ull) != 0ull);
+                            if (!needRetryFail && !needDefTex) {
+                                ++mirrorPagesSkippedLocal;
+                                slot += 128u;
+                                continue;
+                            }
                         }
                         curPageClean = true;
+                        curPageHasFailed = false;
+                        curPageHasDeferredPend = false;
                     }
                     const UINT nextAlignedPage = (slot + 128u) & ~127u;
                     const UINT pageLimit = alignedFullPage
                         ? (slot + 128u)
                         : (rollingHashes ? (std::min)(rangeEnd, nextAlignedPage) : rangeEnd);
                     while (slot < pageLimit) {
-                        if (!alignedFullPage && slotsSinceBudgetCheck >= 4096u) {
-                            slotsSinceBudgetCheck = 0u;
-                            if (checkTotalRollingBudget(slot)) return false;
-                        }
                         const UINT wordIdx = slot >> 6u;
                         const UINT blockEnd = (std::min)(pageLimit, (wordIdx + 1u) << 6u);
-                        slotsSinceBudgetCheck += (blockEnd - slot);
                         const uint64_t nzWord = (nzBits && wordIdx < nzWords)
                             ? nzBits[wordIdx].load(std::memory_order_acquire) : ~uint64_t{0};
                         if (validated && nzWord == 0ull && slotStride == sizeof(CpuMirrorToken)) {
@@ -3052,9 +3260,11 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                         }
                     }
                     if (activePageIdx != UINT_MAX) {
-                        if (curPageClean && !totalBudgetHit) {
+                        if (curPageClean) {
+                            const uint64_t tag =
+                                (curPageHasFailed ? 1ull : 0ull) | (curPageHasDeferredPend ? 2ull : 0ull);
                             rollingHashes[size_t{activePageIdx} * 2u + 0u].store(pageH0, std::memory_order_release);
-                            rollingHashes[size_t{activePageIdx} * 2u + 1u].store(pageH1, std::memory_order_release);
+                            rollingHashes[size_t{activePageIdx} * 2u + 1u].store(pageH1 | tag, std::memory_order_release);
                         } else {
                             rollingHashes[size_t{activePageIdx} * 2u + 0u].store(0ull, std::memory_order_release);
                             rollingHashes[size_t{activePageIdx} * 2u + 1u].store(0ull, std::memory_order_release);
@@ -3063,9 +3273,8 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                 }
                 return true;
             };
-            if (scanRange(startCursor, scanSlots) && !totalBudgetHit && startCursor > 0u) {
-                (void)scanRange(0u, startCursor);
-            }
+            const bool firstHalfOk = scanRange(startCursor, scanSlots);
+            const bool secondHalfOk = firstHalfOk && (startCursor == 0u || scanRange(0u, startCursor));
             if (mirrorProfOn) {
                 if (mirrorPagesScannedLocal) {
                     cpuMirrorStats_.xrayMirrorPagesScanned.fetch_add(mirrorPagesScannedLocal, std::memory_order_relaxed);
@@ -3074,11 +3283,16 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                     cpuMirrorStats_.xrayMirrorPagesHashSkipped.fetch_add(mirrorPagesSkippedLocal, std::memory_order_relaxed);
                 }
             }
-            if (!totalBudgetHit && !hasDeferredNextCursor) {
+            if (secondHalfOk) {
                 heap->lastFailedRetryEpoch_.store(curTopoEpoch, std::memory_order_release);
-                heap->bindlessSyncCursor_.store(0u, std::memory_order_relaxed);
-            } else {
-                heap->bindlessSyncCursor_.store(nextCursor % scanSlots, std::memory_order_relaxed);
+                if (streamRetryDue) {
+                    heap->lastStreamFailedRetryEpoch_.store(curStreamRetryEpoch, std::memory_order_release);
+                    heap->lastStreamFailedRetryQpc_.store(QpcNow(), std::memory_order_relaxed);
+                }
+            }
+            if (allowDeferredUmaTex) {
+                heap->bindlessSyncCursor_.store(
+                    hasDeferredNextCursor ? (nextCursor % scanSlots) : 0u, std::memory_order_relaxed);
             }
         }
     }
@@ -3086,9 +3300,47 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
     for (Heap* heap : samplerHeaps) {
         if (!heap || !heap->visible_ || !heap->mirrorXboxCpu_) continue;
         const UINT directSlots = heap->DirectVisibleCount();
-        if (directSlots == 0u || heap->cpuRanges_[0].increment < sizeof(SamplerMirrorToken) ||
-            heap->cpuRanges_[0].base == 0ull) continue;
-        const UINT syncedSamplers = SyncDirectMirroredSamplerRange(*heap, 0u, directSlots);
+        const UINT slotStride = heap->cpuRanges_[0].increment;
+        const UINT64 baseAddr = heap->cpuRanges_[0].base;
+        if (directSlots == 0u || slotStride < sizeof(SamplerMirrorToken) || baseAddr == 0ull) continue;
+        const UINT64 directBytes64 = UINT64{directSlots} * slotStride;
+        UINT syncedSamplers = 0u;
+        if (hasFn != nullptr && queryFn != nullptr &&
+            directBytes64 <= (std::numeric_limits<SIZE_T>::max)() &&
+            hasFn(reinterpret_cast<LPCVOID>(static_cast<SIZE_T>(baseAddr)),
+                  static_cast<SIZE_T>(directBytes64)) != FALSE) {
+            const SIZE_T directBytes = static_cast<SIZE_T>(directBytes64);
+            std::array<PVOID, 256u> pages{};
+            const uintptr_t heapBase = static_cast<uintptr_t>(baseAddr);
+            const uintptr_t heapEnd = heapBase + directBytes;
+            const UINT maxBatches = static_cast<UINT>(((directBytes + 4095u) / 4096u) / 256u) + 4u;
+            for (UINT batch = 0u; batch < maxBatches; ++batch) {
+                ULONG_PTR pageCount = pages.size();
+                DWORD granularity = 4096u;
+                if (!queryFn(reinterpret_cast<PVOID>(static_cast<SIZE_T>(baseAddr)),
+                             directBytes, pages.data(), &pageCount, &granularity, TRUE) || pageCount == 0u) {
+                    break;
+                }
+                if (granularity == 0u) granularity = 4096u;
+                for (ULONG_PTR p = 0u; p < pageCount; ++p) {
+                    const uintptr_t pageStart = reinterpret_cast<uintptr_t>(pages[p]);
+                    const uintptr_t pageEnd = pageStart + granularity;
+                    if (pageEnd <= heapBase || pageStart >= heapEnd) continue;
+                    const uintptr_t clampedStart = (std::max)(pageStart, heapBase);
+                    const uintptr_t clampedEnd = (std::min)(pageEnd, heapEnd);
+                    const UINT firstSlot = static_cast<UINT>((clampedStart - heapBase) / slotStride);
+                    const UINT lastSlotExcl = (std::min)(
+                        directSlots, static_cast<UINT>(((clampedEnd - heapBase) + slotStride - 1u) / slotStride));
+                    if (lastSlotExcl > firstSlot) {
+                        syncedSamplers += SyncDirectMirroredSamplerRange(
+                            *heap, firstSlot, lastSlotExcl - firstSlot);
+                    }
+                }
+                if (pageCount < pages.size()) break;
+            }
+        } else {
+            syncedSamplers = SyncDirectMirroredSamplerRange(*heap, 0u, directSlots);
+        }
         if (syncedSamplers > 0u) {
             totalSynced += syncedSamplers;
             cpuMirrorStats_.bindlessSlots.fetch_add(syncedSamplers, std::memory_order_relaxed);

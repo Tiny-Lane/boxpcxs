@@ -521,8 +521,17 @@ inline bool HasNonZeroBytesInMipRange(
     }
     for (UINT m = startMip; m < endMip; ++m) {
         const auto& mip = layout.mips[m];
-        if (layout.SubresourceBytes(mip) == 0u) {
+        const size_t subBytes = layout.SubresourceBytes(mip);
+        if (subBytes == 0u) {
             continue;
+        }
+        if (m > startMip && mip.inMipTail) {
+            const auto& prevMip = layout.mips[m - 1u];
+            if (prevMip.inMipTail &&
+                mip.offsetBytes == prevMip.offsetBytes &&
+                subBytes == layout.SubresourceBytes(prevMip)) {
+                continue;
+            }
         }
         for (UINT slice = 0u; slice < layout.slices; ++slice) {
             const size_t sliceOff = static_cast<size_t>(slice) * layout.arrayStrideBytes;
@@ -530,11 +539,11 @@ inline bool HasNonZeroBytesInMipRange(
                 continue;
             }
             const size_t off = sliceOff + mip.offsetBytes;
-            const size_t len = (std::min)(layout.SubresourceBytes(mip), layout.totalSizeBytes - off);
+            const size_t len = (std::min)(subBytes, layout.totalSizeBytes - off);
             if (len == 0u || static_cast<UINT64>(off) > UINT64_MAX - baseVa) {
                 continue;
             }
-            const auto probe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
+            const auto probe = QueryUmaRangeStateFastCached(
                 baseVa + static_cast<UINT64>(off), len);
             if (!probe.readable) {
                 continue;
@@ -595,7 +604,7 @@ inline void ProbeMipOnDemandActiveBase(
         layout.mipLevels > 1u &&
         (viewedHeldBase > 0u || layout.totalSizeBytes >= kMipOnDemandMinTotalBytes);
 
-    const UINT64 aliasedAddr = TranslateScarlettUmaAlias(titleAddr);
+    const UINT64 aliasedAddr = TranslateScarlettUmaAliasCached(titleAddr);
     const bool hasDistinctAlias = (aliasedAddr != 0ull && aliasedAddr != titleAddr);
     // Never probe unviewed top mips [0 .. viewedHeldBase - 1] on tiled streaming textures:
     // Streaming titles may alias unstreamed top mip VAs with neighboring resident textures.
@@ -631,7 +640,7 @@ inline void ProbeMipOnDemandActiveBase(
                 isForeignRangeFn(isForeignRangeCtx, mipStartVa, mipEndVa)) {
                 return false;
             }
-            const auto probe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
+            const auto probe = QueryUmaRangeStateFastCached(
                 mipStartVa, len);
             if (!probe.readable) {
                 return false;
@@ -707,6 +716,68 @@ inline void ProbeMipOnDemandActiveBase(
     if (outHeldBytes) {
         *outHeldBytes = ComputeHeldBytesForBaseMip(layout, stubBase);
     }
+}
+
+// Advances probedBaseMip past committed-but-all-zero top mips so unpopulated
+// streaming top mips are never uploaded as (0,0,0,0) when a coarser mip/tail
+// is already populated (or when the entire committed texture awaits async I/O).
+// Returns true if any mip in [probedBaseMip, layout.mipLevels) contains non-zero
+// committed bytes, outputting the finest valid base mip in outFirstNonZeroBaseMip.
+// Returns false if every committed mip in [probedBaseMip, layout.mipLevels) is zero.
+inline bool FindFirstNonZeroCommittedBaseMip(
+    const ScarlettTextureLayout& layout,
+    D3D12_RESOURCE_DIMENSION dim,
+    UINT64 fullWidth,
+    UINT fullHeight,
+    bool isBcFormat,
+    UINT64 resolvedBaseVa,
+    UINT probedBaseMip,
+    UINT& outFirstNonZeroBaseMip,
+    UINT64* outHeldBytes = nullptr,
+    bool alignBaseMipForClamp = true) noexcept
+{
+    outFirstNonZeroBaseMip = probedBaseMip;
+    if (outHeldBytes) {
+        *outHeldBytes = ComputeHeldBytesForBaseMip(layout, probedBaseMip);
+    }
+    if (resolvedBaseVa == 0ull || layout.mipLevels == 0u ||
+        layout.totalSizeBytes == 0u || probedBaseMip >= layout.mipLevels) {
+        return false;
+    }
+    const UINT nonTailEnd = (layout.firstTailMip < layout.mipLevels)
+        ? layout.firstTailMip
+        : layout.mipLevels;
+    UINT foundMip = layout.mipLevels;
+    for (UINT m = probedBaseMip; m < nonTailEnd; ++m) {
+        if (HasNonZeroBytesInMipRange(layout, resolvedBaseVa, m, m + 1u)) {
+            foundMip = m;
+            break;
+        }
+    }
+    if (foundMip == layout.mipLevels && nonTailEnd < layout.mipLevels) {
+        const UINT tailStart = (probedBaseMip > nonTailEnd) ? probedBaseMip : nonTailEnd;
+        if (HasNonZeroBytesInMipRange(layout, resolvedBaseVa, tailStart, layout.mipLevels)) {
+            foundMip = nonTailEnd;
+        }
+    }
+    if (foundMip >= layout.mipLevels) {
+        return false;
+    }
+    UINT validBase = foundMip;
+    if (layout.firstTailMip < layout.mipLevels && validBase > layout.firstTailMip) {
+        validBase = layout.firstTailMip;
+    }
+    if (alignBaseMipForClamp) {
+        while (validBase > probedBaseMip &&
+               !IsValidBaseMipForFormat(dim, fullWidth, fullHeight, validBase, isBcFormat)) {
+            --validBase;
+        }
+    }
+    outFirstNonZeroBaseMip = validBase;
+    if (outHeldBytes) {
+        *outHeldBytes = ComputeHeldBytesForBaseMip(layout, validBase);
+    }
+    return true;
 }
 
 } // namespace pc_compat::srv_backing

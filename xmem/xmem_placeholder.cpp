@@ -190,8 +190,8 @@ ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRe
     }
 
     const bool addedExternal = newIsExternal && !oldWasExternal;
-    if (addedExternal) {
-        NoteExternalActiveMappingDeltaLocked(state, +1);
+    if (newIsExternal) {
+        NoteExternalActiveMappingInsertedLocked(state, key, newViewSize, addedExternal);
     }
 
     try {
@@ -201,8 +201,8 @@ ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRe
             mappingIt = state.activeMappings.emplace(key, std::move(record)).first;
         }
     } catch (...) {
-        if (addedExternal) {
-            NoteExternalActiveMappingDeltaLocked(state, -1);
+        if (newIsExternal) {
+            RecomputeExternalActiveMappingBoundsLocked(state);
         }
         if (insertedView) {
             EraseSectionViewLocked(state, newSection, newSectionOffset, key, newViewSize);
@@ -210,8 +210,9 @@ ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRe
         throw;
     }
 
-    if (oldWasExternal && !newIsExternal) {
-        NoteExternalActiveMappingDeltaLocked(state, -1);
+    if ((oldWasExternal && !newIsExternal) ||
+        (oldWasExternal && newIsExternal && newViewSize < oldViewSize)) {
+        RecomputeExternalActiveMappingBoundsLocked(state);
     }
 
     ActiveMappingRecord& mapping = mappingIt->second;
@@ -231,7 +232,7 @@ void EraseActiveMappingLocked(
     }
     state.activeMappings.erase(it);
     if (wasExternal) {
-        NoteExternalActiveMappingDeltaLocked(state, -1);
+        RecomputeExternalActiveMappingBoundsLocked(state);
     }
 }
 

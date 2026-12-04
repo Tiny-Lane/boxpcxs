@@ -115,10 +115,15 @@ inline const D3D12_RENDER_TARGET_VIEW_DESC* ReconcileDesktopRtvDesc(
         : DXGI_FORMAT_UNKNOWN;
 
     DXGI_FORMAT resolvedFmt = DXGI_FORMAT_UNKNOWN;
+    bool packedHdrRtvMismatch = false;
     if (IsRgb9e5StandInResourceFormat(resFmt) &&
         origTranslated == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
         (reqFmt == DXGI_FORMAT_UNKNOWN || reqFmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
         resolvedFmt = ResolveRgb9e5StandInResourceFormat(resFmt);
+    } else if (IsRgb9e5StandInResourceFormat(resFmt) &&
+               (reqFmt == DXGI_FORMAT_R32_UINT || reqFmt == DXGI_FORMAT_R32_SINT)) {
+        resolvedFmt = reqFmt;
+        packedHdrRtvMismatch = true;
     } else if (IsTypelessResourceFormat(resFmt)) {
         if (reqFmt != DXGI_FORMAT_UNKNOWN &&
             !IsTypelessDxgiFormat(reqFmt) &&
@@ -158,6 +163,7 @@ inline const D3D12_RENDER_TARGET_VIEW_DESC* ReconcileDesktopRtvDesc(
 
     diag.resolvedFormat = resolvedFmt;
     diag.unsupportedOnDevice =
+        packedHdrRtvMismatch ||
         ((resDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0) ||
         (resolvedFmt != DXGI_FORMAT_UNKNOWN && !SupportsRenderTarget(device, resolvedFmt));
 

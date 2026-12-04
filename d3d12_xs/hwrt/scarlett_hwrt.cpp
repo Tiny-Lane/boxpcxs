@@ -200,6 +200,15 @@ void RemapInstancesMain(uint3 tid : SV_DispatchThreadID)
 }
 )hlsl";
 
+uint64_t TryAliasConsoleVa(uint64_t va) noexcept
+{
+    if (va < 0x10000ull) {
+        return 0ull;
+    }
+    const uint64_t alias = pc_compat::TranslateScarlettUmaAlias(va);
+    return (alias >= 0x10000ull && alias != va) ? alias : 0ull;
+}
+
 uint32_t HashConsoleVaCpu(uint64_t va) noexcept
 {
     const uint32_t lo = static_cast<uint32_t>(va);
@@ -1224,6 +1233,7 @@ public:
         if (FAILED(list4->GetDevice(IID_PPV_ARGS(dev.GetAddressOf()))) || !dev) return;
         AttachDevice(dev.Get());
 
+        const uint64_t srcAliasVa = TryAliasConsoleVa(srcVa);
         // If srcVa is currently waiting in the deferred BLAS backlog, build it immediately!
         {
             OwnedBuildRequest promoted{};
@@ -1231,6 +1241,9 @@ public:
             {
                 std::lock_guard<std::mutex> lock(budgetMutex_);
                 auto it = deferredBlasMap_.find(srcVa);
+                if (it == deferredBlasMap_.end() && srcAliasVa != 0ull) {
+                    it = deferredBlasMap_.find(srcAliasVa);
+                }
                 if (it != deferredBlasMap_.end()) {
                     promoted = std::move(it->second.req);
                     deferredBlasMap_.erase(it);
@@ -1262,7 +1275,10 @@ public:
         std::shared_ptr<HostAsEntry> srcEntry;
         {
             std::shared_lock<std::shared_mutex> lock(asMutex_);
-            const auto it = asMap_.find(srcVa);
+            auto it = asMap_.find(srcVa);
+            if (it == asMap_.end() && srcAliasVa != 0ull) {
+                it = asMap_.find(srcAliasVa);
+            }
             if (it != asMap_.end()) srcEntry = it->second;
         }
         if (!srcEntry || !srcEntry->resource || srcEntry->gpuVa == 0ull) {
@@ -1327,9 +1343,13 @@ public:
         }
         AttachDevice(device);
 
+        const uint64_t aliasTlasVa = TryAliasConsoleVa(consoleTlasVa);
         if (consoleTlasVa != 0ull) {
             std::shared_lock<std::shared_mutex> lock(asMutex_);
-            const auto it = asMap_.find(consoleTlasVa);
+            auto it = asMap_.find(consoleTlasVa);
+            if (it == asMap_.end() && aliasTlasVa != 0ull) {
+                it = asMap_.find(aliasTlasVa);
+            }
             if (it != asMap_.end() && it->second && it->second->isTlas &&
                 it->second->resource && it->second->gpuVa != 0ull) {
                 outGpuVa = it->second->gpuVa;
@@ -1344,7 +1364,23 @@ public:
         if (device_.Get() == device && EnsureDummyTlasLocked() && dummyTlas_) {
             outGpuVa = dummyTlasGpuVa_;
             outKeepAlive = dummyTlas_;
-            tlasResolveMisses_.fetch_add(1ull, std::memory_order_relaxed);
+            const uint64_t missN = tlasResolveMisses_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+            if (missN <= 8ull && pc_compat::TraceEnabled()) {
+                uint64_t liveTlasCount = 0ull;
+                {
+                    std::shared_lock<std::shared_mutex> asLock(asMutex_);
+                    for (const auto& [k, e] : asMap_) {
+                        (void)k;
+                        if (e && e->isTlas) ++liveTlasCount;
+                    }
+                }
+                pc_compat::Trace(
+                    "[pc_compat][hwrt] ResolveTlas dummy fallback #%llu consoleVa=0x%llX aliasVa=0x%llX liveTlas=%llu",
+                    static_cast<unsigned long long>(missN),
+                    static_cast<unsigned long long>(consoleTlasVa),
+                    static_cast<unsigned long long>(aliasTlasVa),
+                    static_cast<unsigned long long>(liveTlasCount));
+            }
             return true;
         }
         tlasResolveFails_.fetch_add(1ull, std::memory_order_relaxed);
@@ -1738,8 +1774,13 @@ private:
         opts.includeProxy = true;
         opts.includeNative = true;
         ScarlettResourceAddressRegistry::ResolvedEntry entry{};
+        uint64_t effectiveConsoleVa = consoleVa;
         if (!scList->resourceRegistry->ResolveAny(consoleVa, entry, opts)) {
-            return false;
+            const uint64_t aliasVa = TryAliasConsoleVa(consoleVa);
+            if (aliasVa == 0ull || !scList->resourceRegistry->ResolveAny(aliasVa, entry, opts)) {
+                return false;
+            }
+            effectiveConsoleVa = aliasVa;
         }
         if (!entry.native && entry.proxy && entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
             if (ID3D12Resource* mat = pc_compat::ScarlettResource::Unwrap(entry.proxy.Get())) {
@@ -1771,7 +1812,7 @@ private:
         refreshCtx.deferGpuCopyToPrologue = false;
         refreshCtx.deferSyncToSubmit = false;
         static_cast<void>(pc_compat::d3d12_internal::RefreshRegisteredUmaBufferAtVa(
-            refreshCtx, entry.native.Get(), consoleVa, requiredBytes));
+            refreshCtx, entry.native.Get(), effectiveConsoleVa, requiredBytes));
 
         RetainOnCmdList(scList, entry.native.Get());
         out.resource = std::move(entry.native);
@@ -2400,8 +2441,12 @@ private:
                 D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE)) != 0u;
         std::shared_ptr<HostAsEntry> srcEntry;
         if (wantUpdate && req.sourceVa != 0ull) {
+            const uint64_t srcAliasVa = TryAliasConsoleVa(req.sourceVa);
             std::shared_lock<std::shared_mutex> lock(asMutex_);
-            const auto it = asMap_.find(req.sourceVa);
+            auto it = asMap_.find(req.sourceVa);
+            if (it == asMap_.end() && srcAliasVa != 0ull) {
+                it = asMap_.find(srcAliasVa);
+            }
             if (it != asMap_.end() && it->second && !it->second->isTlas &&
                 it->second->allowUpdate && it->second->resource &&
                 it->second->geomCount == static_cast<uint32_t>(hostGeoms.size())) {
@@ -2564,28 +2609,48 @@ private:
             }
 
             if (srcInstVa != 0ull) {
+                // Include dual-mapped Scarlett UMA alias keys after primary keys so instance
+                // descriptors referencing Pool A or Pool B VAs resolve to the same host BLAS.
+                std::vector<std::pair<uint64_t, D3D12_GPU_VIRTUAL_ADDRESS>> aliasBlases;
+                aliasBlases.reserve(liveBlases.size());
+                for (const auto& [cVa, hVa] : liveBlases) {
+                    if (const uint64_t aliasVa = TryAliasConsoleVa(cVa); aliasVa != 0ull) {
+                        aliasBlases.emplace_back(aliasVa, hVa);
+                    }
+                }
+                const size_t totalKeys = liveBlases.size() + aliasBlases.size();
                 // Build power-of-2 linear-probing remap table (load factor <= 0.25, 128-step probe).
                 uint32_t tableCap = 64u;
-                const size_t minSlots = (std::max)(static_cast<size_t>(64u), liveBlases.size() * 4u + 32u);
+                const size_t minSlots = (std::max)(static_cast<size_t>(64u), totalKeys * 4u + 32u);
                 while (static_cast<size_t>(tableCap) < minSlots && tableCap < (1u << 21u)) {
                     tableCap <<= 1u;
                 }
                 const uint32_t tableMask = tableCap - 1u;
                 std::vector<uint64_t> tableData(static_cast<size_t>(tableCap) * 2u, 0ull);
                 uint64_t tableDrops = 0ull;
-                for (const auto& [cVa, hVa] : liveBlases) {
+                auto insertKey = [&](uint64_t cVa, D3D12_GPU_VIRTUAL_ADDRESS hVa, bool allowOverwrite) noexcept {
                     const uint32_t slot = HashConsoleVaCpu(cVa) & tableMask;
-                    bool inserted = false;
                     for (uint32_t step = 0u; step < 128u; ++step) {
                         const uint32_t at = (slot + step) & tableMask;
-                        if (tableData[static_cast<size_t>(at) * 2u] == 0ull) {
+                        const uint64_t existingKey = tableData[static_cast<size_t>(at) * 2u];
+                        if (existingKey == 0ull || (allowOverwrite && existingKey == cVa)) {
                             tableData[static_cast<size_t>(at) * 2u + 0u] = cVa;
                             tableData[static_cast<size_t>(at) * 2u + 1u] = hVa;
-                            inserted = true;
-                            break;
+                            return true;
+                        }
+                        if (existingKey == cVa) {
+                            return true;
                         }
                     }
-                    if (!inserted) {
+                    return false;
+                };
+                for (const auto& [cVa, hVa] : liveBlases) {
+                    if (!insertKey(cVa, hVa, /*allowOverwrite=*/true)) {
+                        ++tableDrops;
+                    }
+                }
+                for (const auto& [aliasVa, hVa] : aliasBlases) {
+                    if (!insertKey(aliasVa, hVa, /*allowOverwrite=*/false)) {
                         ++tableDrops;
                     }
                 }

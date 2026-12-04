@@ -13,6 +13,7 @@
 #include <limits>
 #if defined(_M_X64) || defined(__x86_64__)
 #include <emmintrin.h>
+#include <intrin.h>
 #include <smmintrin.h>
 #endif
 
@@ -236,42 +237,92 @@ struct CachedCpuAccessRegion {
     UINT64 base = 0ull;
     UINT64 end = 0ull;
     bool writable = false;
+    bool privateNoGuard = false;
 };
 
 bool VerifyCpuRangeAccessCached(
     UINT64 cpuStart,
     UINT64 bytes,
     bool requireWritable,
-    CachedCpuAccessRegion& cache) noexcept
+    CachedCpuAccessRegion& cache,
+    bool* outAllPrivateNoGuard = nullptr) noexcept
 {
     if (cpuStart < 0x10000ull || bytes == 0ull || bytes > UINTPTR_MAX - cpuStart) {
+        if (outAllPrivateNoGuard) {
+            *outAllPrivateNoGuard = false;
+        }
         return false;
     }
     const UINT64 end = cpuStart + bytes;
     if (cpuStart >= cache.base && end <= cache.end && (!requireWritable || cache.writable)) {
+        if (outAllPrivateNoGuard && !cache.privateNoGuard) {
+            *outAllPrivateNoGuard = false;
+        }
         return true;
     }
     for (UINT64 cur = cpuStart; cur < end; ) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (!::VirtualQuery(reinterpret_cast<const void*>(static_cast<UINT_PTR>(cur)), &mbi, sizeof(mbi)) ||
             mbi.State != MEM_COMMIT) {
+            if (outAllPrivateNoGuard) {
+                *outAllPrivateNoGuard = false;
+            }
             return false;
         }
         const bool isWritable = mapped_identity::IsProtectionWritable(mbi.Protect);
         if (requireWritable ? !isWritable : !mapped_identity::IsProtectionReadable(mbi.Protect)) {
+            if (outAllPrivateNoGuard) {
+                *outAllPrivateNoGuard = false;
+            }
             return false;
         }
         const UINT64 base = reinterpret_cast<UINT_PTR>(mbi.BaseAddress);
         if (mbi.RegionSize > UINTPTR_MAX - base || base + mbi.RegionSize <= cur) {
+            if (outAllPrivateNoGuard) {
+                *outAllPrivateNoGuard = false;
+            }
             return false;
         }
         const UINT64 regionEnd = base + mbi.RegionSize;
+        const bool isPrivateNoGuard =
+            (mbi.Type == MEM_PRIVATE) && ((mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE)) == 0u);
         cache.base = base;
         cache.end = regionEnd;
         cache.writable = isWritable;
+        cache.privateNoGuard = isPrivateNoGuard;
+        if (outAllPrivateNoGuard && !isPrivateNoGuard) {
+            *outAllPrivateNoGuard = false;
+        }
         cur = (std::min)(end, regionEnd);
     }
     return true;
+}
+
+// Zero-syscall hardware PTE writability probe for MEM_PRIVATE readback targets.
+// Executes an atomic no-op RMW (_InterlockedOr8(..., 0)) on each distinct 4 KiB page
+// inside SEH before any payload byte is written:
+// - Zero bit modifications and race-free with concurrent CPU writers on x86-64.
+// - Traps immediately on PAGE_READONLY, PAGE_NOACCESS, MEM_RESERVE, or MEM_FREE.
+// - Eliminates kernel EPROCESS::AddressCreationLock stalls from ::VirtualQuery.
+__declspec(noinline) bool ProbeWritablePages4kGuarded(UINT64 cpuStart, UINT64 bytes) noexcept
+{
+    if (cpuStart < 0x10000ull || bytes == 0ull || bytes > UINTPTR_MAX - cpuStart) {
+        return false;
+    }
+    const UINT64 firstPage = cpuStart & ~0xFFFull;
+    const UINT64 lastPage = (cpuStart + bytes - 1ull) & ~0xFFFull;
+    __try {
+        for (UINT64 page = firstPage; ; page += 0x1000ull) {
+            static_cast<void>(_InterlockedOr8(
+                reinterpret_cast<volatile char*>(static_cast<UINT_PTR>(page)), 0));
+            if (page >= lastPage) {
+                break;
+            }
+        }
+        return true;
+    } __except (uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
+        return false;
+    }
 }
 
 UINT64 ResolveCpuVaWithoutVirtualQuery(
@@ -409,6 +460,7 @@ bool VerifyReadbackSubSpanStillMappedWritable(
     UINT64 subSpanBytes,
     std::span<const ReadbackPageSnapshot> expectedCpuPages,
     UINT64 capturedMappingGen,
+    bool capturedAllPrivateMem = false,
     bool requireWritable = true,
     bool profEnabled = false,
     UINT64* outIdTicks = nullptr,
@@ -428,13 +480,15 @@ bool VerifyReadbackSubSpanStillMappedWritable(
         }
         // XMem physical pages (physicalPfn != 0) are atomically identity-verified and
         // SEH-guarded inside XMemCompatWriteMappedChecked[Runs] (and RO-guard was just
-        // disarmed above). Skipping redundant ::VirtualQuery eliminates kernel
-        // AddressCreationLock stalls while keeping full VirtualQuery checks for MEM_PRIVATE.
+        // disarmed above). MEM_PRIVATE targets use a zero-syscall hardware PTE write probe
+        // (_InterlockedOr8(..., 0) per 4 KiB page) to eliminate ::VirtualQuery stalls.
         if (physicalPfn != 0ull && api.write != nullptr) {
             return true;
         }
         const UINT64 vqStart = (profEnabled && outVqTicks) ? ReadbackQpcNow() : 0ull;
-        const bool ok = VerifyCpuRangeAccessCached(expectedVa, chunk, /*requireWritable=*/true, accessCache);
+        const bool ok = (physicalPfn == 0ull && capturedAllPrivateMem)
+            ? ProbeWritablePages4kGuarded(expectedVa, chunk)
+            : VerifyCpuRangeAccessCached(expectedVa, chunk, /*requireWritable=*/true, accessCache);
         if (profEnabled && outVqTicks) {
             *outVqTicks += (ReadbackQpcNow() - vqStart);
         }
@@ -507,7 +561,7 @@ bool VerifyReadbackSubSpanStillMappedWritable(
         const auto& saved = expectedCpuPages[static_cast<size_t>(pageIndex64)];
         const UINT64 pageStart = (std::max)(fullDestRawStart, cur & ~0xFFFFull);
         const UINT64 expectedVa = saved.cpuVa + (cur - pageStart);
-        if (!xmemGenUnchanged || saved.physicalPfn == 0ull) {
+        if (!xmemGenUnchanged) {
             const UINT64 idStart = (profEnabled && outIdTicks) ? ReadbackQpcNow() : 0ull;
             const UINT64 targetVa = ResolveCpuVaWithoutVirtualQuery(api, cur, chunk);
             UINT64 pfn = 0ull;
@@ -677,6 +731,7 @@ try
     capturedMappingGen_ = 0ull;
     capturedSectionEpoch_ = {};
     hasCapturedSectionEpoch_ = false;
+    capturedAllPrivateMem_ = false;
     const auto api = mapped_identity::Resolve();
     const auto backing = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(titleBacking));
     const UINT64 span = DestinationSpan();
@@ -705,6 +760,7 @@ try
                 batchEntries, kMaxBatchCapturePages, &gotPages, &batchGen) &&
             gotPages == static_cast<UINT32>(expectedPages)) {
             bool allReadable = true;
+            bool allPrivateNoGuard = true;
             UINT64 cur = startVa;
             UINT64 remaining = span;
             for (UINT32 i = 0u; i < gotPages; ++i) {
@@ -714,15 +770,22 @@ try
                     allReadable = false;
                     break;
                 }
-                bool readable = VerifyCpuRangeAccessCached(resolved, chunk, /*requireWritable=*/false, accessCache);
+                bool segPrivate = true;
+                bool readable = VerifyCpuRangeAccessCached(
+                    resolved, chunk, /*requireWritable=*/false, accessCache, &segPrivate);
                 if (!readable && extraApi.commitMappedRange &&
                     extraApi.commitMappedRange(resolved, static_cast<SIZE_T>(chunk)) != FALSE) {
                     accessCache = {};
-                    readable = VerifyCpuRangeAccessCached(resolved, chunk, /*requireWritable=*/false, accessCache);
+                    segPrivate = true;
+                    readable = VerifyCpuRangeAccessCached(
+                        resolved, chunk, /*requireWritable=*/false, accessCache, &segPrivate);
                 }
                 if (!readable) {
                     allReadable = false;
                     break;
+                }
+                if (!segPrivate || batchEntries[i].physicalPfn != 0ull) {
+                    allPrivateNoGuard = false;
                 }
                 cur += chunk;
                 remaining -= chunk;
@@ -744,6 +807,7 @@ try
                 }
                 resolvedCpuPages_ = std::move(pages);
                 capturedMappingGen_ = batchGen;
+                capturedAllPrivateMem_ = allPrivateNoGuard;
                 if (allDirectPhysical && extraApi.querySectionEpoch) {
                     ReadbackSectionRangeEpoch secEp{};
                     if (extraApi.querySectionEpoch(startVa, static_cast<SIZE_T>(span), &secEp) != FALSE &&
@@ -761,6 +825,7 @@ try
     const UINT64 mappingGeneration = api.mappingGen ? static_cast<UINT64>(api.mappingGen()) : 0ull;
     auto pages = std::make_shared<std::vector<ReadbackPageSnapshot>>();
     pages->reserve(expectedPages);
+    bool allPrivateNoGuard = true;
     UINT64 cur = startVa;
     UINT64 remaining = span;
     while (remaining) {
@@ -769,17 +834,24 @@ try
         if (!resolved) {
             return false;
         }
-        bool readable = VerifyCpuRangeAccessCached(resolved, chunk, /*requireWritable=*/false, accessCache);
+        bool segPrivate = true;
+        bool readable = VerifyCpuRangeAccessCached(
+            resolved, chunk, /*requireWritable=*/false, accessCache, &segPrivate);
         if (!readable && extraApi.commitMappedRange &&
             extraApi.commitMappedRange(resolved, static_cast<SIZE_T>(chunk)) != FALSE) {
             // A freshly bulk-mapped (>= 128 MiB) SEC_RESERVE physical pool view may
             // be uncommitted before first CPU touch; commit only this readback span.
             accessCache = {};
-            readable = VerifyCpuRangeAccessCached(resolved, chunk, /*requireWritable=*/false, accessCache);
+            segPrivate = true;
+            readable = VerifyCpuRangeAccessCached(
+                resolved, chunk, /*requireWritable=*/false, accessCache, &segPrivate);
         }
         UINT64 pfn = 0;
         if (!readable || !CapturePhysicalIdentityWithApi(api, cur, resolved, chunk, pfn)) {
             return false;
+        }
+        if (!segPrivate || pfn != 0ull) {
+            allPrivateNoGuard = false;
         }
         pages->push_back({resolved, pfn});
         cur += chunk;
@@ -804,6 +876,7 @@ try
     }
     resolvedCpuPages_ = std::move(pages);
     capturedMappingGen_ = postGen;
+    capturedAllPrivateMem_ = allPrivateNoGuard;
     if (expectedPages > 1u && extraApi.querySectionEpoch && span <= (std::numeric_limits<SIZE_T>::max)()) {
         bool allDirectPhysical = true;
         UINT64 checkRaw = startVa;
@@ -841,6 +914,7 @@ try
     capturedMappingGen_ = 0ull;
     capturedSectionEpoch_ = {};
     hasCapturedSectionEpoch_ = false;
+    capturedAllPrivateMem_ = false;
     const auto backing = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(titleBacking));
     if (!rawArenaBackingBytes || rawArenaBackingBytes != 0x10000ull ||
         destinationOffset != 0ull || backing != pageStart ||
@@ -1311,7 +1385,8 @@ HRESULT PlacedBufferReadback::Publish(
                 }
                 if (!VerifyReadbackSubSpanStillMappedWritable(
                         api, extraApi, destRawStart, runStart, runEnd - runStart,
-                        *resolvedCpuPages_, capturedMappingGen_, /*requireWritable=*/true,
+                        *resolvedCpuPages_, capturedMappingGen_, capturedAllPrivateMem_,
+                        /*requireWritable=*/true,
                         profEnabled, &localIdTicks, &localVqTicks)) {
                     preVerifiedOk = false;
                     break;
@@ -1339,7 +1414,8 @@ HRESULT PlacedBufferReadback::Publish(
         } else {
             preVerifiedOk = VerifyReadbackSubSpanStillMappedWritable(
                 api, extraApi, destRawStart, verifyStart, verifySpan,
-                *resolvedCpuPages_, capturedMappingGen_, /*requireWritable=*/true,
+                *resolvedCpuPages_, capturedMappingGen_, capturedAllPrivateMem_,
+                /*requireWritable=*/true,
                 profEnabled, &localIdTicks, &localVqTicks);
         }
     }

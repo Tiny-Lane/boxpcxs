@@ -17,7 +17,7 @@
 //   MEM_WRITE_WATCH. Physical placeholder pools (Pool A/B/C), MapViewOfFile3 views,
 //   CRT heap allocations, and untracked addresses return FALSE with zero OS syscalls,
 //   allowing callers to fall back seamlessly to content hashing.
-// - All three functions are thread-safe under concurrent alloc/free/query.
+// - Both functions are thread-safe under concurrent alloc/free/query.
 // - Address ranges are rounded outward to 4 KiB page boundaries within the enclosing
 //   watched allocation. Ranges crossing an allocation boundary return FALSE.
 
@@ -39,33 +39,11 @@ BOOL WINAPI XMemCompatQueryWriteWatch(
     ULONG_PTR* inOutPageCount,
     BOOL resetDirty);
 
-// Clear dirty-page tracking bits for all 4 KiB pages overlapping [address, address + sizeBytes).
-// Returns TRUE on success, or FALSE if the range is not write-watch-backed.
-BOOL WINAPI XMemCompatResetWriteWatch(
-    void* address,
-    SIZE_T sizeBytes);
-
 // Fast lock-free bounds + shared-SRWLOCK check whether [address, address + sizeBytes)
 // lies completely inside an active MEM_WRITE_WATCH allocation. Zero syscalls.
 BOOL WINAPI XMemCompatHasWriteWatch(
     const void* address,
     SIZE_T sizeBytes);
-
-// Callback invoked by XMemCompatDrainAllWriteWatch with batches of dirty 4 KiB
-// page base pointers drained atomically via GetWriteWatch(WRITE_WATCH_FLAG_RESET).
-typedef void(WINAPI* PfnXMemWriteWatchDirtyBatch)(
-    void* context,
-    void* const* dirtyPages,
-    ULONG_PTR pageCount);
-
-// Submission-grouped drain across ALL live tracked MEM_WRITE_WATCH regions in
-// one sweep outside writeWatchLock, invoking callback for every dirty batch.
-// Eliminates multi-threaded kernel AddressCreationLock contention across draws.
-BOOL WINAPI XMemCompatDrainAllWriteWatch(
-    PfnXMemWriteWatchDirtyBatch callback,
-    void* context,
-    UINT64* outRegionsQueried,
-    UINT64* outDirtyPagesDrained);
 
 #ifdef __cplusplus
 } // extern "C"
@@ -78,16 +56,6 @@ typedef BOOL(WINAPI* PfnXMemCompatQueryWriteWatch)(
     ULONG_PTR* inOutPageCount,
     BOOL resetDirty);
 
-typedef BOOL(WINAPI* PfnXMemCompatResetWriteWatch)(
-    void* address,
-    SIZE_T sizeBytes);
-
 typedef BOOL(WINAPI* PfnXMemCompatHasWriteWatch)(
     const void* address,
     SIZE_T sizeBytes);
-
-typedef BOOL(WINAPI* PfnXMemCompatDrainAllWriteWatch)(
-    PfnXMemWriteWatchDirtyBatch callback,
-    void* context,
-    UINT64* outRegionsQueried,
-    UINT64* outDirtyPagesDrained);

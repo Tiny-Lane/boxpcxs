@@ -69,16 +69,6 @@ public:
         uintptr_t vadBase = 0u; // Optional AllocationBase for same-VAD gap coalescing.
     };
 
-    // Single-owner submission-grouped drain across ALL live tracked xmem MEM_WRITE_WATCH
-    // regions. Atomically drains Windows dirty bits via XMemCompatDrainAllWriteWatch,
-    // stamps UmaPageEpochRadix::SharedInstance(), and mirrors dirty pages into this
-    // journal's stripe history so all consumers (UMA buffers, flat-memory arenas, textures)
-    // share one process-wide reset owner with zero lost dirty notifications.
-    // Returns the post-drain UmaPageEpochRadix epoch (or 0 if xmem bulk drain unavailable).
-    uint64_t DrainAllXmemToRadix(
-        uint64_t* outRegionsQueried = nullptr,
-        uint64_t* outDirtyPages = nullptr) noexcept;
-
     // Range-scoped submission-grouped drain across ONLY the supplied XMem
     // MEM_WRITE_WATCH CPU VA ranges (coalesced per overlapping span or compact
     // same-VAD gap <= 2 MiB and routed through read-only clean-probe single/multi-stripe
@@ -168,15 +158,8 @@ private:
     bool BindXmem();
     bool SampleStripe(uintptr_t start, uintptr_t end, bool useXmem,
                       WriteWatchPages& scratch, bool* outHadDirty = nullptr);
-    enum class CleanProbeStatus : uint8_t {
-        Failed = 0u,
-        AllClean = 1u,
-        HasDirty = 2u,
-    };
-    CleanProbeStatus ProbeXmemRangeCleanReadOnly(uintptr_t start, uintptr_t end) noexcept;
     bool SampleMultiStripeXmem(uintptr_t start, uintptr_t end,
-                               uint64_t& ioSyscalls, bool* outHadDirty = nullptr,
-                               bool skipInitialReadOnlyProbe = false);
+                               uint64_t& ioSyscalls, bool* outHadDirty = nullptr);
     void AppendDirtyRanges(uintptr_t start, uintptr_t end, uintptr_t requestedStart,
                            uintptr_t requestedEnd, uint64_t lastEpoch,
                            std::vector<DirtyRange>& ranges);
@@ -187,8 +170,6 @@ private:
     HMODULE xmem_ = nullptr;
     PfnXMemCompatHasWriteWatch has_ = nullptr;
     PfnXMemCompatQueryWriteWatch query_ = nullptr;
-    PfnXMemCompatDrainAllWriteWatch drainAll_ = nullptr;
-    std::mutex bulkDrainMutex_;
     std::atomic<uint64_t> askingSeq_{0};
     std::array<Stripe, kStripeCount> stripes_{};
 };
@@ -219,14 +200,7 @@ public:
     static constexpr uint32_t kMaxFaultsBeforeBackoff = 4u;
     static constexpr uint64_t kFaultWindowMs = 4000ull;
     static constexpr uint64_t kReArmCooldownMs = 100ull;
-    static constexpr uint64_t kBackedOffReArmCooldownMs = 5000ull;
-
-    struct FaultPageRange {
-        uint64_t firstPage64k = 0ull;
-        uint64_t lastPage64k = 0ull;
-        uint64_t altFirstPage64k = 0ull;
-        uint64_t altLastPage64k = 0ull;
-    };
+    static constexpr uint64_t kBackedOffReArmCooldownMs = 15000ull;
 
     struct PageGuardState {
         bool armed = false;
@@ -252,27 +226,6 @@ public:
         uint32_t writableAliasCount = 0u;
     };
 
-    struct XmemRoDiagStats {
-        uint64_t okAlias1 = 0ull;
-        uint64_t okAlias2 = 0ull;
-        uint64_t okAlias3Plus = 0ull;
-        uint64_t failNoApi = 0ull;
-        uint64_t failNoMap = 0ull;
-        uint64_t failViewSz = 0ull;
-        uint64_t failDefer = 0ull;
-        uint64_t failUncomm = 0ull;
-        uint64_t failChunk = 0ull;
-        uint64_t failInvAlias = 0ull;
-        uint64_t failOverAlias = 0ull;
-        uint64_t failMaxArmed = 0ull;
-        uint64_t failSlotFull = 0ull;
-        uint64_t failCooldown = 0ull;
-        uint64_t failNotRw = 0ull;
-        uint64_t failVprot = 0ull;
-        uint64_t failFaultedMid = 0ull;
-        uint64_t failPostGen = 0ull;
-    };
-
     [[nodiscard]] static constexpr uint32_t EncodeXmemPfnSlot(uint64_t physicalId) noexcept {
         const uint32_t slot = static_cast<uint32_t>((physicalId ^ (physicalId >> 21u)) & kUnknownPfnSlot);
         return (slot == kUnknownPfnSlot) ? (kUnknownPfnSlot - 1u) : slot;
@@ -283,9 +236,6 @@ public:
 
     static bool IsEnabled() noexcept;
     static ScarlettReadOnlyPageGuard& SharedInstance() noexcept;
-
-    [[nodiscard]] XmemRoDiagStats SnapshotXmemRoDiagStats() const noexcept;
-    void ResetXmemRoDiagStats() noexcept;
 
     // Queries xmem.dll for an authoritative physical PFN + exact mapped alias set
     // + striped section map epoch for a 64 KiB MEM_MAPPED page.
@@ -453,29 +403,6 @@ public:
         uint64_t altFirstPage64k,
         uint64_t altLastPage64k,
         uint64_t* outObservedSeq = nullptr) const noexcept;
-    // Single-pass multi-range overlap query returning a bitmask over [0, min(rangeCount, 64)).
-    // Sets all valid range bits on ring overflow or in-flight writer slot.
-    [[nodiscard]] uint64_t FaultOverlapMaskSince(
-        uint64_t sinceSeq,
-        const FaultPageRange* ranges,
-        size_t rangeCount,
-        uint64_t* outObservedSeq = nullptr) const noexcept;
-    // Collect distinct 64 KiB faulted primary pages logged since sinceSeq overlapping
-    // [firstPage64k, lastPage64k], [altFirstPage64k, altLastPage64k], or
-    // [primaryFirst64k, primaryLast64k]. Returns false (fail-closed) on ring wrap,
-    // wildcard sentinel, non-linear alias range, or > maxOut distinct pages.
-    [[nodiscard]] bool CollectFaultPagesSince(
-        uint64_t sinceSeq,
-        uint64_t firstPage64k,
-        uint64_t lastPage64k,
-        uint64_t altFirstPage64k,
-        uint64_t altLastPage64k,
-        uint64_t primaryFirst64k,
-        uint64_t primaryLast64k,
-        uint64_t* outPrimaryPages64k,
-        size_t maxOut,
-        size_t& outCount,
-        uint64_t* outObservedSeq = nullptr) const noexcept;
 
 private:
     ScarlettReadOnlyPageGuard() noexcept = default;
@@ -558,26 +485,6 @@ private:
         VprotFail = 6u,
         FaultedMid = 7u,
     };
-    struct XmemRoDiagAtomics {
-        std::atomic<uint64_t> okAlias1{0ull};
-        std::atomic<uint64_t> okAlias2{0ull};
-        std::atomic<uint64_t> okAlias3Plus{0ull};
-        std::atomic<uint64_t> failNoApi{0ull};
-        std::atomic<uint64_t> failNoMap{0ull};
-        std::atomic<uint64_t> failViewSz{0ull};
-        std::atomic<uint64_t> failDefer{0ull};
-        std::atomic<uint64_t> failUncomm{0ull};
-        std::atomic<uint64_t> failChunk{0ull};
-        std::atomic<uint64_t> failInvAlias{0ull};
-        std::atomic<uint64_t> failOverAlias{0ull};
-        std::atomic<uint64_t> failMaxArmed{0ull};
-        std::atomic<uint64_t> failSlotFull{0ull};
-        std::atomic<uint64_t> failCooldown{0ull};
-        std::atomic<uint64_t> failNotRw{0ull};
-        std::atomic<uint64_t> failVprot{0ull};
-        std::atomic<uint64_t> failFaultedMid{0ull};
-        std::atomic<uint64_t> failPostGen{0ull};
-    };
 
     void RecordFaultLogPage(uint64_t page64k) noexcept;
     void RecordFaultLogEntry(uint64_t primaryPage64k, uint64_t peerPage64k) noexcept;
@@ -615,7 +522,6 @@ private:
     std::atomic<uint64_t> nextEpoch_{1ull};
     std::atomic<uint64_t> faultCount_{0ull};
     std::atomic<uint64_t> armedCount_{0ull};
-    XmemRoDiagAtomics xmemDiag_{};
     AlignedCursor faultLogWriteCursor_{};
     std::array<FaultLogSlot, kFaultLogSize> faultLog_{};
     mutable std::array<SRWLOCK, kArmLockStripes> armLocks_{};

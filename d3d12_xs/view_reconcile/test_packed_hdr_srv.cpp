@@ -2,11 +2,14 @@
 #include "srv.h"
 #include "packed_hdr_backing.h"
 #include "uav.h"
+#include "../memory/resource_alias_manager.h"
 
+#include <algorithm>
 #include <bit>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -115,6 +118,11 @@ void CheckStandInResource(
         D3D12_RENDER_TARGET_VIEW_DESC desktopRtv{};
         CHECK(ReconcileDesktopRtvDesc(device, source.Get(), &rtv, desktopRtv, kRgb9e5, &diag));
         CHECK(!diag.unsupportedOnDevice && desktopRtv.Format == expectedFormat);
+
+        // Reject R32_UINT RTV on an RGB9E5 stand-in rather than rewriting to float.
+        rtv.Format = kUint;
+        CHECK(ReconcileDesktopRtvDesc(device, source.Get(), &rtv, desktopRtv, kRgb9e5, &diag));
+        CHECK(diag.unsupportedOnDevice && desktopRtv.Format == kUint);
     }
 
     if (canUav) {
@@ -125,6 +133,19 @@ void CheckStandInResource(
         D3D12_UNORDERED_ACCESS_VIEW_DESC desktopUav{};
         CHECK(ReconcileDesktopUavDesc(device, source.Get(), &uav, desktopUav, kRgb9e5, &diag));
         CHECK(!diag.unsupportedOnDevice && desktopUav.Format == expectedFormat);
+
+        // Reject R32_UINT packed-word UAV on an RGB9E5 stand-in BOTH when originalScarlettFormat
+        // is RGB9E5 AND when it is UNKNOWN (PrepareUavShadow re-reconciliation path).
+        uav.Format = kUint;
+        CHECK(ReconcileDesktopUavDesc(device, source.Get(), &uav, desktopUav, kRgb9e5, &diag));
+        CHECK(diag.unsupportedOnDevice && desktopUav.Format == kUint);
+        CHECK(ReconcileDesktopUavDesc(device, source.Get(), &uav, desktopUav, DXGI_FORMAT_UNKNOWN, &diag));
+        CHECK(diag.unsupportedOnDevice && desktopUav.Format == kUint);
+
+        // Reject RGB9E5 UAV on a genuine non-RGB9E5 float texture.
+        uav.Format = kRgb9e5;
+        CHECK(ReconcileDesktopUavDesc(device, source.Get(), &uav, desktopUav, expectedFormat, &diag));
+        CHECK(diag.unsupportedOnDevice && desktopUav.Format == kRgb9e5);
     }
 }
 
@@ -181,6 +202,39 @@ void CheckStandIn(ID3D12Device& device)
     CHECK(MapShadowUavViewFormat(&device, kRgb9e5) == expectedShadowUav);
     CHECK(MapShadowUavViewFormat(nullptr, kRgb9e5) == kR11G11B10);
     CHECK(MapShadowUavResourceFormat(device, kRgb9e5) == expectedShadowUav);
+
+    // Same-family cross-format UAV shadow uses typeless twin; cross-family R11G11B10+R32_UINT must NOT bridge.
+    CHECK(MapShadowUavResourceFormat(device, DXGI_FORMAT_R32_FLOAT, kUint) == DXGI_FORMAT_R32_TYPELESS);
+    CHECK(MapShadowUavResourceFormat(device, kR11G11B10, kUint) == kR11G11B10);
+
+    // Reject RGB9E5 UAV on R32_UINT / R32_TYPELESS resources.
+    const auto r32Tex = MakeTexture(device, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC badE5Uav{};
+    badE5Uav.Format = kRgb9e5;
+    badE5Uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+    badE5Uav.Texture2DArray.ArraySize = 2u;
+    CHECK(ReconcileDesktopUavDesc(device, r32Tex.Get(), &badE5Uav, desktopUav, kUint, &diag));
+    CHECK(diag.unsupportedOnDevice && desktopUav.Format == kRgb9e5);
+
+    // Verify forbidden raw bit-copy matrix blocking R9G9B9E5/R32_* <-> float stand-ins.
+    CHECK(view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(kUint, kR11G11B10));
+    CHECK(view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(kR11G11B10, kUint));
+    CHECK(view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(DXGI_FORMAT_R32_TYPELESS, kR11G11B10));
+    CHECK(view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(kRgb9e5, kR11G11B10));
+    CHECK(view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(kUint, kFloat));
+    CHECK(view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(kRgb9e5, kFloat));
+    CHECK(view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(kUint, kFloatTypeless));
+    CHECK(!view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(kUint, kRgb9e5));
+    CHECK(!view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(kRgb9e5, kUint));
+    CHECK(!view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(kR11G11B10, kR11G11B10));
+    CHECK(!view_reconcile_detail::IsForbiddenPackedHdrBitCopyPair(kFloat, kFloat));
+
+    // Verify MapRgb9e5StandInComponents forces alpha=1 on every lane reading memory component 3.
+    CHECK(view_reconcile_detail::MapRgb9e5StandInComponents(D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) ==
+          D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 1, 2, 5));
+    CHECK(view_reconcile_detail::MapRgb9e5StandInComponents(
+              D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(3, 3, 2, 3)) ==
+          D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(5, 5, 2, 5));
 }
 
 bool HasDebugErrors(ID3D12InfoQueue* iq, const char* context)
@@ -258,8 +312,12 @@ void CheckRelaxedFormatCasting(ID3D12Device& device, ID3D12InfoQueue* iq)
 
     ComPtr<ID3D12DescriptorHeap> descHeap;
     const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{
-        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 32u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
     CHECK(SUCCEEDED(device.CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(descHeap.GetAddressOf()))));
+    ComPtr<ID3D12DescriptorHeap> gpuHeap;
+    const D3D12_DESCRIPTOR_HEAP_DESC gpuHeapDesc{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    CHECK(SUCCEEDED(device.CreateDescriptorHeap(&gpuHeapDesc, IID_PPV_ARGS(gpuHeap.GetAddressOf()))));
     const UINT inc = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     auto cpuAt = [&](UINT idx) noexcept {
         D3D12_CPU_DESCRIPTOR_HANDLE h = descHeap->GetCPUDescriptorHandleForHeapStart();
@@ -394,6 +452,167 @@ void CheckRelaxedFormatCasting(ID3D12Device& device, ID3D12InfoQueue* iq)
     CHECK(placedDiag.usesDirectCrossFormatCast && !placedDiag.requiresCrossFormatSrvBacking);
     device.CreateShaderResourceView(placedRes.Get(), &placedOut, cpuAt(2u));
     keptResources.push_back(std::move(placedRes));
+
+    // Verify single-stage SRV initial states map cleanly to D3D12_BARRIER_LAYOUT_SHADER_RESOURCE
+    // and retain Relaxed Format Casting for R32_UINT / R9G9B9E5_SHAREDEXP allocations.
+    {
+        D3D12_BARRIER_LAYOUT mappedLayout = D3D12_BARRIER_LAYOUT_COMMON;
+        CHECK(TryMapLegacyStateToBarrierLayout(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, mappedLayout) &&
+              mappedLayout == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
+        CHECK(TryMapLegacyStateToBarrierLayout(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mappedLayout) &&
+              mappedLayout == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
+        CHECK(TryMapLegacyStateToBarrierLayout(
+                  D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                  mappedLayout) &&
+              mappedLayout == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
+
+        const D3D12_RESOURCE_STATES srvInitStates[] = {
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        };
+        for (const D3D12_RESOURCE_STATES initState : srvInitStates) {
+            const D3D12_RESOURCE_DESC srvDesc{
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0ull, 16ull, 16u, 1u, 1u, kRgb9e5,
+                {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+            ComPtr<ID3D12Resource> srvRes;
+            bool usedSrvRelaxed = false;
+            CHECK(SUCCEEDED(CreateCommittedResourcePreferPackedHdrCast(
+                device, defaultHeap, D3D12_HEAP_FLAG_NONE, srvDesc, initState,
+                nullptr, kRgb9e5, IID_PPV_ARGS(srvRes.GetAddressOf()), &usedSrvRelaxed)));
+            CHECK(usedSrvRelaxed && IsResourcePackedHdrCastable(srvRes.Get()));
+            D3D12_SHADER_RESOURCE_VIEW_DESC u32View{};
+            u32View.Format = kUint;
+            u32View.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            u32View.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            u32View.Texture2D = {0u, 1u, 0u, 0.0f};
+            D3D12_SHADER_RESOURCE_VIEW_DESC u32Out{};
+            ScarlettViewReconcileResult u32Diag{};
+            CHECK(ReconcileDesktopSrvDesc(device, srvRes.Get(), &u32View, u32Out, kRgb9e5, &u32Diag, false));
+            CHECK(u32Diag.usesDirectCrossFormatCast && !u32Diag.unsupportedOnDevice);
+            device.CreateShaderResourceView(srvRes.Get(), &u32Out, cpuAt(3u));
+            keptResources.push_back(std::move(srvRes));
+        }
+        CHECK(!HasDebugErrors(iq, "CheckRelaxedFormatCasting.SingleStageSrv"));
+    }
+
+    // Verify multi-mip (4-level probe atlas), 6-layer 2DArray (sky-light cache), and 3D volume
+    // (cloud/sky volume) R32_TYPELESS UAV <-> R9G9B9E5_SHAREDEXP SRV DirectCast + GPU UAV writes.
+    {
+        auto gpuCpuAt = [&](UINT idx) noexcept {
+            D3D12_CPU_DESCRIPTOR_HANDLE h = gpuHeap->GetCPUDescriptorHandleForHeapStart();
+            h.ptr += static_cast<SIZE_T>(idx) * inc;
+            return h;
+        };
+        auto gpuAt = [&](UINT idx) noexcept {
+            D3D12_GPU_DESCRIPTOR_HANDLE h = gpuHeap->GetGPUDescriptorHandleForHeapStart();
+            h.ptr += static_cast<UINT64>(idx) * inc;
+            return h;
+        };
+
+        struct VolumeCase {
+            D3D12_RESOURCE_DIMENSION dim;
+            UINT64 width;
+            UINT height;
+            UINT16 depthOrArray;
+            UINT16 mips;
+        };
+        const VolumeCase volumeCases[] = {
+            {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 32ull, 32u, 1u, 4u}, // 4-level screen probe atlas
+            {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 16ull, 16u, 6u, 4u}, // 6-layer sky-light cache
+            {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 16ull, 16u, 8u, 4u}, // 3D cloud/sky volume
+        };
+        ID3D12DescriptorHeap* heaps[] = {gpuHeap.Get()};
+        cmdList->SetDescriptorHeaps(1u, heaps);
+        // Packed R9G9B9E5 warm sunlight word (must survive as raw uint bits without R11G11B10 corruption).
+        const UINT clearWord[4] = {0x8B35E700u, 0u, 0u, 0u};
+        UINT slotIdx = 0u;
+        for (const auto& vc : volumeCases) {
+            const D3D12_RESOURCE_DESC volDesc{
+                vc.dim, 0ull, vc.width, vc.height, vc.depthOrArray, vc.mips, DXGI_FORMAT_R32_TYPELESS,
+                {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+            ComPtr<ID3D12Resource> volRes;
+            bool usedVolRelaxed = false;
+            CHECK(SUCCEEDED(CreateCommittedResourcePreferPackedHdrCast(
+                device, defaultHeap, D3D12_HEAP_FLAG_NONE, volDesc, D3D12_RESOURCE_STATE_COMMON,
+                nullptr, kUint, IID_PPV_ARGS(volRes.GetAddressOf()), &usedVolRelaxed)));
+            CHECK(usedVolRelaxed && IsResourcePackedHdrCastable(volRes.Get()));
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC e5Srv{};
+            e5Srv.Format = kRgb9e5;
+            e5Srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            if (vc.dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+                e5Srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                e5Srv.Texture3D = {0u, vc.mips, 0.0f};
+            } else if (vc.depthOrArray > 1u) {
+                e5Srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                e5Srv.Texture2DArray = {0u, vc.mips, 0u, vc.depthOrArray, 0u, 0.0f};
+            } else {
+                e5Srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                e5Srv.Texture2D = {0u, vc.mips, 0u, 0.0f};
+            }
+            D3D12_SHADER_RESOURCE_VIEW_DESC e5Out{};
+            ScarlettViewReconcileResult e5Diag{};
+            CHECK(ReconcileDesktopSrvDesc(device, volRes.Get(), &e5Srv, e5Out, kUint, &e5Diag, false));
+            CHECK(e5Diag.usesDirectCrossFormatCast && !e5Diag.requiresCrossFormatSrvBacking && !e5Diag.unsupportedOnDevice);
+            device.CreateShaderResourceView(volRes.Get(), &e5Out, cpuAt(4u + slotIdx));
+
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = {volRes.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            cmdList->ResourceBarrier(1u, &b);
+
+            for (UINT mip = 0u; mip < vc.mips; ++mip) {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+                uav.Format = kUint;
+                if (vc.dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+                    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+                    uav.Texture3D = {mip, 0u, (std::max)(1u, static_cast<UINT>(vc.depthOrArray) >> mip)};
+                } else if (vc.depthOrArray > 1u) {
+                    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+                    uav.Texture2DArray = {mip, 0u, vc.depthOrArray, 0u};
+                } else {
+                    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                    uav.Texture2D = {mip, 0u};
+                }
+                const UINT uSlot = slotIdx * 4u + mip;
+                device.CreateUnorderedAccessView(volRes.Get(), nullptr, &uav, cpuAt(8u + uSlot));
+                device.CreateUnorderedAccessView(volRes.Get(), nullptr, &uav, gpuCpuAt(uSlot));
+                cmdList->ClearUnorderedAccessViewUint(gpuAt(uSlot), cpuAt(8u + uSlot), volRes.Get(), clearWord, 0u, nullptr);
+            }
+
+            b.Transition = {volRes.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+            cmdList->ResourceBarrier(1u, &b);
+            b.Transition = {volRes.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COMMON};
+            cmdList->ResourceBarrier(1u, &b);
+            keptResources.push_back(std::move(volRes));
+            ++slotIdx;
+        }
+        CHECK(!HasDebugErrors(iq, "CheckRelaxedFormatCasting.MultiMipArray3D"));
+
+        // Verify ResourceAliasManager::GetOrCreateShadowUavTwin preserves Relaxed Format Casting
+        // for 6-layer / 4-mip and 3D R32_TYPELESS shadow UAV twins.
+        auto lifeGuard = std::make_shared<int>(1);
+        const auto dummySrc = MakeTexture(device, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+        const D3D12_RESOURCE_DESC twin6Desc{
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0ull, 16ull, 16u, 6u, 4u, DXGI_FORMAT_R32_TYPELESS,
+            {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        auto twin6 = memory::ResourceAliasManager::Instance().GetOrCreateShadowUavTwin(
+            &device, lifeGuard, nullptr, dummySrc.Get(), twin6Desc);
+        CHECK(twin6 && IsResourcePackedHdrCastable(twin6.Get()));
+        const D3D12_RESOURCE_DESC twin3dDesc{
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D, 0ull, 16ull, 16u, 8u, 4u, DXGI_FORMAT_R32_TYPELESS,
+            {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        auto twin3d = memory::ResourceAliasManager::Instance().GetOrCreateShadowUavTwin(
+            &device, lifeGuard, nullptr, dummySrc.Get(), twin3dDesc);
+        CHECK(twin3d && IsResourcePackedHdrCastable(twin3d.Get()));
+        memory::ResourceAliasManager::Instance().ReleaseForDevice(&device);
+        CHECK(!HasDebugErrors(iq, "CheckRelaxedFormatCasting.ShadowUavTwin"));
+    }
 
     CHECK(SUCCEEDED(cmdList->Close()));
     CHECK(!HasDebugErrors(iq, "CheckRelaxedFormatCasting.Close"));
@@ -538,6 +757,39 @@ void CheckExpandedTypelessAndClear(ID3D12Device& device)
     CHECK(SanitizeScarlettClearValue(depthNative, &dsClear, outClear) != nullptr);
     dsClear.Format = DXGI_FORMAT_R32_FLOAT;
     CHECK(SanitizeScarlettClearValue(depthNative, &dsClear, outClear) == nullptr);
+
+    // Stand-in promoted RT formats (R9G9B9E5 -> R11G11B10_FLOAT / RGBA16F, B4G4R4A4 -> RGBA8)
+    // must preserve title clear values with the desktop stand-in format.
+    {
+        D3D12_RESOURCE_DESC e5Rt{
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0ull, 32ull, 32u, 1u, 1u, kR11G11B10,
+            {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+        D3D12_CLEAR_VALUE e5Clear{};
+        e5Clear.Format = kRgb9e5;
+        e5Clear.Color[0] = 2.0f;
+        e5Clear.Color[1] = 1.5f;
+        e5Clear.Color[2] = 1.0f;
+        e5Clear.Color[3] = 1.0f;
+        const D3D12_CLEAR_VALUE* acceptedR11 = SanitizeScarlettClearValue(e5Rt, &e5Clear, outClear);
+        CHECK(acceptedR11 != nullptr && acceptedR11->Format == kR11G11B10 &&
+              acceptedR11->Color[0] == 2.0f && acceptedR11->Color[1] == 1.5f && acceptedR11->Color[2] == 1.0f);
+
+        e5Rt.Format = kFloat;
+        const D3D12_CLEAR_VALUE* acceptedF16 = SanitizeScarlettClearValue(e5Rt, &e5Clear, outClear);
+        CHECK(acceptedF16 != nullptr && acceptedF16->Format == kFloat && acceptedF16->Color[0] == 2.0f);
+
+        e5Rt.Format = kFloatTypeless;
+        const D3D12_CLEAR_VALUE* acceptedF16Typeless = SanitizeScarlettClearValue(e5Rt, &e5Clear, outClear);
+        CHECK(acceptedF16Typeless != nullptr && acceptedF16Typeless->Format == kFloat);
+
+        D3D12_RESOURCE_DESC rgba8Rt = e5Rt;
+        rgba8Rt.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        D3D12_CLEAR_VALUE b4Clear{};
+        b4Clear.Format = DXGI_FORMAT_B4G4R4A4_UNORM;
+        b4Clear.Color[0] = 0.5f;
+        const D3D12_CLEAR_VALUE* acceptedB4 = SanitizeScarlettClearValue(rgba8Rt, &b4Clear, outClear);
+        CHECK(acceptedB4 != nullptr && acceptedB4->Format == DXGI_FORMAT_R8G8B8A8_UNORM && acceptedB4->Color[0] == 0.5f);
+    }
 }
 
 void CheckProxyBackingAndLazyMap(ID3D12Device& device)

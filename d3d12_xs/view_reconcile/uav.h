@@ -313,11 +313,30 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
         ? StripSrgbDxgiFormat(TranslateScarlettFormatToDesktop(snapshot.Format, ScarlettFormatUse::UnorderedAccess))
         : DXGI_FORMAT_UNKNOWN;
 
+    const auto isPackedHdrWordFormat = [](DXGI_FORMAT fmt) noexcept {
+        return fmt == DXGI_FORMAT_R32_UINT ||
+               fmt == DXGI_FORMAT_R32_SINT ||
+               fmt == DXGI_FORMAT_R32_FLOAT;
+    };
+
     DXGI_FORMAT resolvedFmt = DXGI_FORMAT_UNKNOWN;
+    bool packedHdrUavMismatch = false;
     if (IsRgb9e5StandInResourceFormat(resFmt) &&
         origLinear == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
         (reqLinear == DXGI_FORMAT_UNKNOWN || reqLinear == DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
         resolvedFmt = ResolveRgb9e5StandInResourceFormat(resFmt);
+    } else if ((IsRgb9e5StandInResourceFormat(resFmt) &&
+                (isPackedHdrWordFormat(reqLinear) ||
+                 reqLinear == DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) ||
+               (resFmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP && isPackedHdrWordFormat(reqLinear)) ||
+               ((resFmt == DXGI_FORMAT_R32_UINT || resFmt == DXGI_FORMAT_R32_TYPELESS) &&
+                reqLinear == DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
+        // Never silently rewrite an R32_UINT packed-word UAV onto an R11G11B10_FLOAT
+        // or RGBA16F stand-in (or vice versa): raw packed RGB9E5 integer writes into a
+        // float UAV corrupt light/sky channels into bright magenta. Keep the requested
+        // format and report unsupported so callers do not create a bit-mismatched view.
+        resolvedFmt = reqLinear;
+        packedHdrUavMismatch = true;
     } else if (IsTypelessResourceFormat(resFmt)) {
         DXGI_FORMAT candidate = DXGI_FORMAT_UNKNOWN;
         if (reqLinear != DXGI_FORMAT_UNKNOWN &&
@@ -366,6 +385,7 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
 
     diag.resolvedFormat = resolvedFmt;
     diag.unsupportedOnDevice =
+        packedHdrUavMismatch ||
         ((resDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0) ||
         IsSrgbDxgiFormat(resFmt) ||
         IsSrgbDxgiFormat(resolvedFmt) ||
@@ -509,6 +529,15 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
             return family;
         }
         return DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+    const DXGI_FORMAT family = GetDxgiTypelessFamily(format);
+    if (family != DXGI_FORMAT_UNKNOWN &&
+        requestedViewFormat != DXGI_FORMAT_UNKNOWN &&
+        requestedViewFormat != format &&
+        GetDxgiTypelessFamily(requestedViewFormat) == family &&
+        view_reconcile_detail::FallbackUavFormatInFamily(
+            device, family, requestedViewFormat) != DXGI_FORMAT_UNKNOWN) {
+        return family;
     }
     return format;
 }

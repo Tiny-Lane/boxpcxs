@@ -722,12 +722,27 @@ inline const D3D12_CLEAR_VALUE* SanitizeScarlettClearValue(
     if (hasDs != IsDepthStencilDxgiFormat(translated)) {
         return nullptr;
     }
-    if (!scarlett_resource_detail::IsCastCompatibleClearFormat(nativeDesc.Format, translated, hasDs)) {
+    DXGI_FORMAT effectiveClearFormat = translated;
+    if (!hasDs) {
+        if (effectiveClearFormat == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) {
+            if (nativeDesc.Format == DXGI_FORMAT_R11G11B10_FLOAT ||
+                nativeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                effectiveClearFormat = nativeDesc.Format;
+            } else if (nativeDesc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS) {
+                effectiveClearFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            }
+        } else if ((effectiveClearFormat == DXGI_FORMAT_B4G4R4A4_UNORM ||
+                    effectiveClearFormat == DXGI_FORMAT_B5G5R5A1_UNORM) &&
+                   nativeDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM) {
+            effectiveClearFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+        }
+    }
+    if (!scarlett_resource_detail::IsCastCompatibleClearFormat(nativeDesc.Format, effectiveClearFormat, hasDs)) {
         return nullptr;
     }
 
     outClear = snapshot;
-    outClear.Format = translated;
+    outClear.Format = effectiveClearFormat;
     return &outClear;
 }
 
@@ -911,6 +926,10 @@ inline constexpr bool TryMapLegacyStateToBarrierLayout(
         return true;
     case D3D12_RESOURCE_STATE_GENERIC_READ:
         outLayout = D3D12_BARRIER_LAYOUT_GENERIC_READ;
+        return true;
+    case D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE:
+    case D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE:
+        outLayout = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
         return true;
     default:
         if (initialState == (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |

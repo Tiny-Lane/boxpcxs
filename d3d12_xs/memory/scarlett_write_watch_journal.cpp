@@ -93,11 +93,7 @@ bool ScarlettWriteWatchJournal::BindXmem() {
             GetProcAddress(xmem_, "XMemCompatHasWriteWatch"));
         query_ = std::bit_cast<PfnXMemCompatQueryWriteWatch>(
             GetProcAddress(xmem_, "XMemCompatQueryWriteWatch"));
-        drainAll_ = std::bit_cast<PfnXMemCompatDrainAllWriteWatch>(
-            GetProcAddress(xmem_, "XMemCompatDrainAllWriteWatch"));
-        const auto reset = std::bit_cast<PfnXMemCompatResetWriteWatch>(
-            GetProcAddress(xmem_, "XMemCompatResetWriteWatch"));
-        haveXmem_.store(has_ && query_ && reset, std::memory_order_release);
+        haveXmem_.store(has_ && query_, std::memory_order_release);
     });
     return haveXmem_.load(std::memory_order_acquire);
 }
@@ -281,66 +277,8 @@ bool ScarlettWriteWatchJournal::SampleStripe(uintptr_t start, uintptr_t end, boo
     }
 }
 
-ScarlettWriteWatchJournal::CleanProbeStatus ScarlettWriteWatchJournal::ProbeXmemRangeCleanReadOnly(
-    uintptr_t start, uintptr_t end) noexcept {
-    if (!query_ || end <= start) {
-        return CleanProbeStatus::Failed;
-    }
-    const size_t spanBytes = end - start;
-    const uint32_t stripeMask = ComputeStripeMask(start, spanBytes);
-    uint8_t acquiredStripes[kStripeCount]{};
-    size_t acquiredCount = 0u;
-    {
-        uint32_t m = stripeMask;
-        while (m != 0u) {
-            const unsigned sIdx = static_cast<unsigned>(std::countr_zero(m));
-            m &= (m - 1u);
-            auto& stripe = stripes_[sIdx];
-            AcquireSRWLockExclusive(&stripe.ask);
-            ++stripe.waiters;
-            while (stripe.probeInFlight) {
-                SleepConditionVariableSRW(&stripe.probeCv, &stripe.ask, INFINITE, 0);
-            }
-            --stripe.waiters;
-            stripe.probeInFlight = true;
-            ReleaseSRWLockExclusive(&stripe.ask);
-            acquiredStripes[acquiredCount++] = static_cast<uint8_t>(sIdx);
-        }
-    }
-    auto releaseMultiInFlight = [&]() noexcept {
-        for (size_t i = acquiredCount; i != 0u; --i) {
-            auto& stripe = stripes_[acquiredStripes[i - 1u]];
-            AcquireSRWLockExclusive(&stripe.ask);
-            stripe.probeInFlight = false;
-            const bool hasWaiters = (stripe.waiters != 0u);
-            ReleaseSRWLockExclusive(&stripe.ask);
-            if (hasWaiters) {
-                WakeAllConditionVariable(&stripe.probeCv);
-            }
-        }
-    };
-    struct MultiGuard {
-        decltype(releaseMultiInFlight)& fn;
-        ~MultiGuard() noexcept { fn(); }
-    } guard{releaseMultiInFlight};
-
-    void* probeOne = nullptr;
-    ULONG_PTR probeCount = 1u;
-    const BOOL probeOk = query_(
-        reinterpret_cast<const void*>(start),
-        spanBytes,
-        &probeOne,
-        &probeCount,
-        FALSE);
-    if (!probeOk) {
-        return CleanProbeStatus::Failed;
-    }
-    return (probeCount == 0u) ? CleanProbeStatus::AllClean : CleanProbeStatus::HasDirty;
-}
-
 bool ScarlettWriteWatchJournal::SampleMultiStripeXmem(
-    uintptr_t start, uintptr_t end, uint64_t& ioSyscalls, bool* outHadDirty,
-    bool skipInitialReadOnlyProbe) {
+    uintptr_t start, uintptr_t end, uint64_t& ioSyscalls, bool* outHadDirty) {
     if (outHadDirty) {
         *outHadDirty = false;
     }
@@ -348,26 +286,8 @@ bool ScarlettWriteWatchJournal::SampleMultiStripeXmem(
         return false;
     }
     constexpr size_t kChunkPages = 4096u;
-    constexpr size_t kMaxChunkBytes = kStripeBytes * kStripeCount; // 64 MiB per dirty drain chunk
-    constexpr size_t kMaxWholeCleanProbeBytes = kStripeBytes * kStripeCount; // 64 MiB whole-span read-only probe
+    constexpr size_t kMaxChunkBytes = 512u * 1024u * 1024u; // 512 MiB per fused probe/drain chunk
     constexpr uint32_t kMaxDrainsPerChunk = 16u;
-
-    // Fast path for clean >8 MiB spans: ONE read-only GetWriteWatch(0, count=1) syscall
-    // proves up to 64 MiB clean without stripe lock round-trips.
-    const size_t totalSpanBytes = end - start;
-    if (!skipInitialReadOnlyProbe &&
-        totalSpanBytes > (8u * 1024u * 1024u) && totalSpanBytes <= kMaxWholeCleanProbeBytes) {
-        const CleanProbeStatus wholeStatus = ProbeXmemRangeCleanReadOnly(start, end);
-        if (wholeStatus == CleanProbeStatus::AllClean) {
-            ++ioSyscalls;
-            return true;
-        }
-        if (wholeStatus == CleanProbeStatus::Failed) {
-            return false;
-        }
-        ++ioSyscalls;
-        skipInitialReadOnlyProbe = true;
-    }
 
     static thread_local std::vector<void*> tlLargeDirtyBuf;
     static thread_local std::vector<void*> tlCollectedDirty;
@@ -389,7 +309,7 @@ bool ScarlettWriteWatchJournal::SampleMultiStripeXmem(
         const uintptr_t chunkEnd = chunkStart + chunkBytes;
 
         // Acquire probeInFlight on every stripe touched by [chunkStart, chunkEnd) in
-        // strictly ascending index order [0..31] to prevent deadlocks with concurrent callers.
+        // strictly ascending index order [0..31] ONCE for both read-only probe and dirty drain.
         const uint32_t stripeMask = ComputeStripeMask(chunkStart, chunkBytes);
         uint8_t acquiredStripes[kStripeCount]{};
         size_t acquiredCount = 0u;
@@ -427,11 +347,9 @@ bool ScarlettWriteWatchJournal::SampleMultiStripeXmem(
             ~MultiGuard() noexcept { fn(); }
         } guard{releaseMultiInFlight};
 
-        // Read-only shared-lock clean probe FIRST (flags=0, outCount=1) unless a whole-span
-        // probe covering this exact chunk already confirmed dirty pages exist.
-        const bool skipChunkProbe =
-            skipInitialReadOnlyProbe && (chunkStart == start) && (chunkEnd == end);
-        if (!skipChunkProbe) {
+        // Fused read-only clean probe (flags=0, outCount=1): proves up to 512 MiB clean
+        // in 1 syscall, and if dirty immediately drains under the same stripe locks.
+        {
             void* probeOne = nullptr;
             ULONG_PTR probeCount = 1u;
             const BOOL probeOk = query_(
@@ -588,109 +506,6 @@ bool ScarlettWriteWatchJournal::HasXmemWriteWatch(
         return false;
     }
     return BindXmem() && has_(address, sizeBytes) != FALSE;
-}
-
-uint64_t ScarlettWriteWatchJournal::DrainAllXmemToRadix(
-    uint64_t* outRegionsQueried,
-    uint64_t* outDirtyPages) noexcept {
-    if (outRegionsQueried) {
-        *outRegionsQueried = 0ull;
-    }
-    if (outDirtyPages) {
-        *outDirtyPages = 0ull;
-    }
-    if (!BindXmem() || !drainAll_) {
-        return 0ull;
-    }
-    auto& pageRadix = UmaPageEpochRadix::SharedInstance();
-    std::lock_guard<std::mutex> drainLock(bulkDrainMutex_);
-
-    struct DrainContext {
-        std::vector<void*>* collected = nullptr;
-        bool overflowed = false;
-        static void WINAPI OnBatch(void* ctx, void* const* pages, ULONG_PTR count) noexcept {
-            auto* self = static_cast<DrainContext*>(ctx);
-            if (!self || !self->collected || !pages || count == 0u) {
-                return;
-            }
-            try {
-                self->collected->insert(self->collected->end(), pages, pages + count);
-            } catch (...) {
-                self->overflowed = true;
-            }
-        }
-    };
-
-    thread_local std::vector<void*> tlCollected;
-    tlCollected.clear();
-    DrainContext drainCtx{&tlCollected, false};
-
-    UINT64 regionsQueried = 0ull;
-    UINT64 dirtyDrained = 0ull;
-    if (drainAll_(&DrainContext::OnBatch, &drainCtx, &regionsQueried, &dirtyDrained) == FALSE) {
-        return 0ull;
-    }
-    if (outRegionsQueried) {
-        *outRegionsQueried = regionsQueried;
-    }
-    if (outDirtyPages) {
-        *outDirtyPages = dirtyDrained;
-    }
-
-    if (drainCtx.overflowed) {
-        UmaPageEpochRadix::ScopedStamp failStamp(pageRadix);
-        const uint64_t radixEpoch = failStamp.Epoch();
-        pageRadix.StampGlobal(radixEpoch);
-        return radixEpoch;
-    }
-
-    if (!tlCollected.empty()) {
-        uint64_t radixEpoch = 0ull;
-        {
-            UmaPageEpochRadix::ScopedStamp radixStamp(pageRadix);
-            radixEpoch = radixStamp.Epoch();
-            pageRadix.StampPagesBatch(tlCollected.data(), tlCollected.size(), radixEpoch);
-        }
-
-        // Mirror drained dirty pages into stripe history so any journal consumer
-        // (flat-memory arenas, textures, gfx caches) querying after this bulk reset
-        // still observes every dirty 4 KiB page under the shared askingSeq_ timeline.
-        const uint64_t journalEpoch = askingSeq_.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
-        std::array<std::vector<uintptr_t>, kStripeCount> byStripe{};
-        try {
-            for (void* p : tlCollected) {
-                const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
-                if (addr < 0x10000u) {
-                    continue;
-                }
-                const size_t stripeIdx = (addr / kStripeBytes) % kStripeCount;
-                byStripe[stripeIdx].push_back(addr);
-            }
-            for (size_t s = 0u; s < kStripeCount; ++s) {
-                if (byStripe[s].empty()) {
-                    continue;
-                }
-                auto& stripe = stripes_[s];
-                std::unique_lock history(stripe.history);
-                for (const uintptr_t page : byStripe[s]) {
-                    const uintptr_t logicalPage = AlignDown(page, kPageBytes);
-                    auto& subEpochs = stripe.pages[logicalPage];
-                    subEpochs[(page - logicalPage) / kSubPageBytes] = journalEpoch;
-                }
-                uint64_t curStripeEpoch = stripe.dirtyEpoch.load(std::memory_order_relaxed);
-                while (curStripeEpoch < journalEpoch &&
-                       !stripe.dirtyEpoch.compare_exchange_weak(
-                           curStripeEpoch, journalEpoch,
-                           std::memory_order_release, std::memory_order_relaxed)) {
-                }
-            }
-        } catch (...) {
-            // Fail closed on OOM: bump global radix epoch so no dirty page can be missed.
-            pageRadix.StampGlobal(radixEpoch);
-        }
-        return radixEpoch;
-    }
-    return pageRadix.CurrentEpoch();
 }
 
 uint64_t ScarlettWriteWatchJournal::DrainXmemRangesToRadix(
@@ -853,7 +668,7 @@ uint64_t ScarlettWriteWatchJournal::DrainXmemRangesToRadix(
             }
         };
 
-        constexpr size_t kMaxVadGroupProbeBytes = kStripeBytes * kStripeCount; // 64 MiB read-only VAD probe
+        constexpr size_t kMaxVadGroupProbeBytes = 512u * 1024u * 1024u; // 512 MiB fused VAD probe/drain
         const auto drainSingleMerged = [&](const MergedSpan& m) {
             if (sampleRange(m.start, m.end)) {
                 if (!outSpanSucceeded.empty()) {
@@ -901,9 +716,13 @@ uint64_t ScarlettWriteWatchJournal::DrainXmemRangesToRadix(
                     ++grpEndIdx;
                 }
                 if (grpEndIdx - mi >= 2u && grpEnd > grpStart) {
-                    const CleanProbeStatus vadStatus = ProbeXmemRangeCleanReadOnly(grpStart, grpEnd);
-                    if (vadStatus == CleanProbeStatus::AllClean) {
-                        ++rangesQueried;
+                    uint64_t groupSyscalls = 0ull;
+                    bool groupHadDirty = false;
+                    if (SampleMultiStripeXmem(grpStart, grpEnd, groupSyscalls, &groupHadDirty)) {
+                        rangesQueried += groupSyscalls;
+                        if (groupHadDirty) {
+                            ++dirtyStripes;
+                        }
                         if (!outSpanSucceeded.empty()) {
                             for (size_t gi = mi; gi < grpEndIdx; ++gi) {
                                 for (size_t j = tlMerged[gi].rawBegin; j < tlMerged[gi].rawEnd; ++j) {
@@ -914,35 +733,13 @@ uint64_t ScarlettWriteWatchJournal::DrainXmemRangesToRadix(
                         mi = grpEndIdx;
                         continue;
                     }
-                    if (vadStatus == CleanProbeStatus::HasDirty) {
-                        ++rangesQueried;
-                        uint64_t groupSyscalls = 0ull;
-                        bool groupHadDirty = false;
-                        if (SampleMultiStripeXmem(
-                                grpStart, grpEnd, groupSyscalls, &groupHadDirty,
-                                /*skipInitialReadOnlyProbe=*/true)) {
-                            rangesQueried += groupSyscalls;
-                            if (groupHadDirty) {
-                                ++dirtyStripes;
-                            }
-                            if (!outSpanSucceeded.empty()) {
-                                for (size_t gi = mi; gi < grpEndIdx; ++gi) {
-                                    for (size_t j = tlMerged[gi].rawBegin; j < tlMerged[gi].rawEnd; ++j) {
-                                        markSpanOk(j);
-                                    }
-                                }
-                            }
-                            mi = grpEndIdx;
-                            continue;
-                        }
-                        // Unmapped hole or failure inside [grpStart, grpEnd): drain each
-                        // merged span in this group directly without O(N^2) re-probing.
-                        for (size_t gi = mi; gi < grpEndIdx; ++gi) {
-                            drainSingleMerged(tlMerged[gi]);
-                        }
-                        mi = grpEndIdx;
-                        continue;
+                    // Unmapped hole or failure inside [grpStart, grpEnd): drain each
+                    // merged span in this group directly without O(N^2) re-probing.
+                    for (size_t gi = mi; gi < grpEndIdx; ++gi) {
+                        drainSingleMerged(tlMerged[gi]);
                     }
+                    mi = grpEndIdx;
+                    continue;
                 }
             }
 
@@ -1897,6 +1694,7 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
     const uint64_t curState = RoState(curMeta);
     const uint32_t curPfn = RoPfn(curMeta);
     uint32_t carryFaults = 0u;
+    uint64_t backedOffProbeTick = 0ull;
     if (curState != kRoStateEmpty && curPfn == maskedPfn) {
         if (curState == kRoStateArmed) {
             const uint64_t existingPeer = primarySlot->peerPageAddr.load(std::memory_order_acquire);
@@ -2016,9 +1814,11 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
                 releaseLocks();
                 return false;
             }
-            // Cooldown elapsed: clear burst counter so pages that went cold recover
-            // RO-guard cleanly; genuinely hot pages re-enter backoff within the window.
-            carryFaults = 0u;
+            // Probe re-arm after backoff: arm with (kMaxFaultsBeforeBackoff - 1) and fresh
+            // window timestamp so still-hot pages re-enter backoff on the 1st fault, while
+            // pages that went cold stay armed and reset automatically after kFaultWindowMs.
+            carryFaults = kMaxFaultsBeforeBackoff - 1u;
+            backedOffProbeTick = (RawTickValue(nowTick) != 0ull) ? RawTickValue(nowTick) : 1ull;
         }
         if (curState == kRoStateFaulted) {
             const uint64_t lastTick = primarySlot->lastFaultTick.load(std::memory_order_relaxed);
@@ -2093,6 +1893,9 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
 
     // Publish Armed slot metadata BEFORE calling VirtualProtect so any immediate
     // concurrent write fault on another core is caught by VehHandler.
+    if (backedOffProbeTick != 0ull) {
+        primarySlot->lastFaultTick.store(backedOffProbeTick, std::memory_order_relaxed);
+    }
     primarySlot->peerPageAddr.store(activePeer, std::memory_order_relaxed);
     primarySlot->xmemProofEpoch.store(0ull, std::memory_order_relaxed);
     primarySlot->xmemProofDigest.store(0ull, std::memory_order_relaxed);
@@ -2336,51 +2139,6 @@ uint64_t ScarlettReadOnlyPageGuard::ComputeAliasSetHash(
     return (h != 0ull) ? h : 1ull;
 }
 
-ScarlettReadOnlyPageGuard::XmemRoDiagStats
-ScarlettReadOnlyPageGuard::SnapshotXmemRoDiagStats() const noexcept {
-    XmemRoDiagStats s{};
-    s.okAlias1 = xmemDiag_.okAlias1.load(std::memory_order_relaxed);
-    s.okAlias2 = xmemDiag_.okAlias2.load(std::memory_order_relaxed);
-    s.okAlias3Plus = xmemDiag_.okAlias3Plus.load(std::memory_order_relaxed);
-    s.failNoApi = xmemDiag_.failNoApi.load(std::memory_order_relaxed);
-    s.failNoMap = xmemDiag_.failNoMap.load(std::memory_order_relaxed);
-    s.failViewSz = xmemDiag_.failViewSz.load(std::memory_order_relaxed);
-    s.failDefer = xmemDiag_.failDefer.load(std::memory_order_relaxed);
-    s.failUncomm = xmemDiag_.failUncomm.load(std::memory_order_relaxed);
-    s.failChunk = xmemDiag_.failChunk.load(std::memory_order_relaxed);
-    s.failInvAlias = xmemDiag_.failInvAlias.load(std::memory_order_relaxed);
-    s.failOverAlias = xmemDiag_.failOverAlias.load(std::memory_order_relaxed);
-    s.failMaxArmed = xmemDiag_.failMaxArmed.load(std::memory_order_relaxed);
-    s.failSlotFull = xmemDiag_.failSlotFull.load(std::memory_order_relaxed);
-    s.failCooldown = xmemDiag_.failCooldown.load(std::memory_order_relaxed);
-    s.failNotRw = xmemDiag_.failNotRw.load(std::memory_order_relaxed);
-    s.failVprot = xmemDiag_.failVprot.load(std::memory_order_relaxed);
-    s.failFaultedMid = xmemDiag_.failFaultedMid.load(std::memory_order_relaxed);
-    s.failPostGen = xmemDiag_.failPostGen.load(std::memory_order_relaxed);
-    return s;
-}
-
-void ScarlettReadOnlyPageGuard::ResetXmemRoDiagStats() noexcept {
-    xmemDiag_.okAlias1.store(0ull, std::memory_order_relaxed);
-    xmemDiag_.okAlias2.store(0ull, std::memory_order_relaxed);
-    xmemDiag_.okAlias3Plus.store(0ull, std::memory_order_relaxed);
-    xmemDiag_.failNoApi.store(0ull, std::memory_order_relaxed);
-    xmemDiag_.failNoMap.store(0ull, std::memory_order_relaxed);
-    xmemDiag_.failViewSz.store(0ull, std::memory_order_relaxed);
-    xmemDiag_.failDefer.store(0ull, std::memory_order_relaxed);
-    xmemDiag_.failUncomm.store(0ull, std::memory_order_relaxed);
-    xmemDiag_.failChunk.store(0ull, std::memory_order_relaxed);
-    xmemDiag_.failInvAlias.store(0ull, std::memory_order_relaxed);
-    xmemDiag_.failOverAlias.store(0ull, std::memory_order_relaxed);
-    xmemDiag_.failMaxArmed.store(0ull, std::memory_order_relaxed);
-    xmemDiag_.failSlotFull.store(0ull, std::memory_order_relaxed);
-    xmemDiag_.failCooldown.store(0ull, std::memory_order_relaxed);
-    xmemDiag_.failNotRw.store(0ull, std::memory_order_relaxed);
-    xmemDiag_.failVprot.store(0ull, std::memory_order_relaxed);
-    xmemDiag_.failFaultedMid.store(0ull, std::memory_order_relaxed);
-    xmemDiag_.failPostGen.store(0ull, std::memory_order_relaxed);
-}
-
 bool ScarlettReadOnlyPageGuard::TryArmPagesRing(
     const uint64_t* pages,
     size_t pageCount,
@@ -2581,6 +2339,7 @@ bool ScarlettReadOnlyPageGuard::TryArmPagesRing(
 
         // Check fault/backoff cooldown across all aliases before touching protections.
         uint32_t carryFaults = 0u;
+        bool ringBackedOffProbe = false;
         for (size_t i = 0u; i < pageCount; ++i) {
             const uint64_t st = RoState(curMetas[i]);
             if (st == kRoStateEmpty || RoPfn(curMetas[i]) != maskedPfn) {
@@ -2593,6 +2352,10 @@ bool ScarlettReadOnlyPageGuard::TryArmPagesRing(
                     releaseLocks();
                     return fail(RingArmFail::Cooldown);
                 }
+                if ((kMaxFaultsBeforeBackoff - 1u) > carryFaults) {
+                    carryFaults = kMaxFaultsBeforeBackoff - 1u;
+                }
+                ringBackedOffProbe = true;
             } else if (st == kRoStateFaulted) {
                 const uint64_t lastTick = claimedSlots[i]->lastFaultTick.load(std::memory_order_relaxed);
                 if (IsRealFaultTick(lastTick) && armNowTick >= lastTick &&
@@ -2686,8 +2449,14 @@ bool ScarlettReadOnlyPageGuard::TryArmPagesRing(
         }
 
         // Publish circular ring metadata on ALL aliases BEFORE any VirtualProtect.
+        const uint64_t probeTick = ringBackedOffProbe
+            ? ((RawTickValue(armNowTick) != 0ull) ? RawTickValue(armNowTick) : 1ull)
+            : 0ull;
         for (size_t i = 0u; i < pageCount; ++i) {
             const uint64_t nextPeer = (pageCount == 1u) ? 0ull : pages[(i + 1u) % pageCount];
+            if (ringBackedOffProbe) {
+                claimedSlots[i]->lastFaultTick.store(probeTick, std::memory_order_relaxed);
+            }
             claimedSlots[i]->peerPageAddr.store(nextPeer, std::memory_order_relaxed);
             claimedSlots[i]->xmemProofEpoch.store(0ull, std::memory_order_relaxed);
             claimedSlots[i]->xmemProofDigest.store(0ull, std::memory_order_relaxed);
@@ -2847,54 +2616,23 @@ bool ScarlettReadOnlyPageGuard::TryArmXmemMappedPage(
         return false;
     }
     XmemMappedPageGuardProof proof{};
-    uint32_t queryFailReason = 0u;
-    if (!QueryXmemMappedPageGuardProof(candidatePage64k, proof, &queryFailReason)) {
-        switch (queryFailReason) {
-        case 100u:
-            xmemDiag_.failNoApi.fetch_add(1ull, std::memory_order_relaxed);
-            break;
-        case 2u:
-            xmemDiag_.failNoMap.fetch_add(1ull, std::memory_order_relaxed);
-            break;
-        case 1u:
-        case 3u:
-            xmemDiag_.failViewSz.fetch_add(1ull, std::memory_order_relaxed);
-            break;
-        case 4u:
-            xmemDiag_.failDefer.fetch_add(1ull, std::memory_order_relaxed);
-            break;
-        case 5u:
-            xmemDiag_.failUncomm.fetch_add(1ull, std::memory_order_relaxed);
-            break;
-        case 6u:
-            xmemDiag_.failChunk.fetch_add(1ull, std::memory_order_relaxed);
-            break;
-        case 7u:
-        case 9u:
-        default:
-            xmemDiag_.failInvAlias.fetch_add(1ull, std::memory_order_relaxed);
-            break;
-        }
+    if (!QueryXmemMappedPageGuardProof(candidatePage64k, proof)) {
         setStatus(XmemArmStatus::NotXmemMapped);
         return false;
     }
     if (proof.writableAliasCount == 0u || proof.pfnSlot == kUnknownPfnSlot) {
-        xmemDiag_.failInvAlias.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
     if (proof.writableAliasCount > kMaxXmemAliases || proof.aliasSetHash == 0ull) {
-        xmemDiag_.failOverAlias.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
     const auto api = ResolveXmemPageGuardBridge();
     if (!api.queryPageGuardInfoEx && proof.writableAliasCount > 2u) {
-        xmemDiag_.failOverAlias.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
     for (uint32_t i = 0u; i < proof.writableAliasCount; ++i) {
         if (proof.aliasPages[i] < 0x10000ull ||
             (proof.aliasPages[i] & (kPageBytes - 1u)) != 0ull) {
-            xmemDiag_.failInvAlias.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
     }
@@ -2902,29 +2640,8 @@ bool ScarlettReadOnlyPageGuard::TryArmXmemMappedPage(
     uint64_t armedEpoch = 0ull;
     RingArmFail armFail = RingArmFail::None;
     if (!TryArmPagesRing(proof.aliasPages, proof.writableAliasCount, proof.pfnSlot, armedEpoch, &armFail)) {
-        switch (armFail) {
-        case RingArmFail::MaxArmed:
-            xmemDiag_.failMaxArmed.fetch_add(1ull, std::memory_order_relaxed);
-            break;
-        case RingArmFail::SlotFull:
-            xmemDiag_.failSlotFull.fetch_add(1ull, std::memory_order_relaxed);
-            break;
-        case RingArmFail::Cooldown:
-            xmemDiag_.failCooldown.fetch_add(1ull, std::memory_order_relaxed);
+        if (armFail == RingArmFail::Cooldown) {
             setStatus(XmemArmStatus::CooldownOrBackedOff);
-            break;
-        case RingArmFail::NotRw:
-            xmemDiag_.failNotRw.fetch_add(1ull, std::memory_order_relaxed);
-            break;
-        case RingArmFail::VprotFail:
-            xmemDiag_.failVprot.fetch_add(1ull, std::memory_order_relaxed);
-            break;
-        case RingArmFail::FaultedMid:
-            xmemDiag_.failFaultedMid.fetch_add(1ull, std::memory_order_relaxed);
-            break;
-        default:
-            xmemDiag_.failInvAlias.fetch_add(1ull, std::memory_order_relaxed);
-            break;
         }
         return false;
     }
@@ -2938,7 +2655,6 @@ bool ScarlettReadOnlyPageGuard::TryArmXmemMappedPage(
     for (uint32_t i = 0u; i < proof.writableAliasCount; ++i) {
         if (!IsPageStillClean(proof.aliasPages[i], proof.pfnSlot, armedEpoch)) {
             disarmAllAliases();
-            xmemDiag_.failFaultedMid.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
     }
@@ -2947,7 +2663,6 @@ bool ScarlettReadOnlyPageGuard::TryArmXmemMappedPage(
     const uint64_t postGen = api.mappingGen ? static_cast<uint64_t>(api.mappingGen()) : 0ull;
     if (postGen == 0ull) {
         disarmAllAliases();
-        xmemDiag_.failPostGen.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
     if (postGen != proof.observedGlobalMapGen) {
@@ -2958,7 +2673,6 @@ bool ScarlettReadOnlyPageGuard::TryArmXmemMappedPage(
             postProof.writableAliasCount != proof.writableAliasCount ||
             postProof.aliasSetHash != proof.aliasSetHash) {
             disarmAllAliases();
-            xmemDiag_.failPostGen.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
         proof.observedGlobalMapGen = postProof.observedGlobalMapGen;
@@ -2966,7 +2680,6 @@ bool ScarlettReadOnlyPageGuard::TryArmXmemMappedPage(
     for (uint32_t i = 0u; i < proof.writableAliasCount; ++i) {
         if (!IsPageStillClean(proof.aliasPages[i], proof.pfnSlot, armedEpoch)) {
             disarmAllAliases();
-            xmemDiag_.failFaultedMid.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
     }
@@ -2976,13 +2689,6 @@ bool ScarlettReadOnlyPageGuard::TryArmXmemMappedPage(
     PublishXmemVerifiedProof(
         proof.primaryPage, proof.pfnSlot, armedEpoch, proofDigest, proof.observedGlobalMapGen);
 
-    if (proof.writableAliasCount == 1u) {
-        xmemDiag_.okAlias1.fetch_add(1ull, std::memory_order_relaxed);
-    } else if (proof.writableAliasCount == 2u) {
-        xmemDiag_.okAlias2.fetch_add(1ull, std::memory_order_relaxed);
-    } else {
-        xmemDiag_.okAlias3Plus.fetch_add(1ull, std::memory_order_relaxed);
-    }
     outProof = proof;
     outArmedEpoch = armedEpoch;
     setStatus(XmemArmStatus::Armed);
@@ -3076,6 +2782,7 @@ size_t ScarlettReadOnlyPageGuard::TryArmContiguousSingleAliasCore(
     const uint64_t armNowTick = GetTickCount64();
     Slot* claimedSlots[kMaxBatchArmPages]{};
     uint32_t carryFaults[kMaxBatchArmPages]{};
+    uint8_t backedOffProbe[kMaxBatchArmPages]{};
     uint32_t maskedPfns[kMaxBatchArmPages]{};
     uint64_t expectedMetas[kMaxBatchArmPages]{};
     size_t claimedCount = 0u;
@@ -3126,6 +2833,7 @@ size_t ScarlettReadOnlyPageGuard::TryArmContiguousSingleAliasCore(
         }
         const uint32_t maskedPfn = pfnSlots[k] & static_cast<uint32_t>(kRoPfnMask);
         uint32_t pageCarry = 0u;
+        uint8_t pageBackedOffProbe = 0u;
         if (found) {
             const uint64_t curMeta = slot->meta.load(std::memory_order_acquire);
             const uint64_t curState = RoState(curMeta);
@@ -3141,7 +2849,8 @@ size_t ScarlettReadOnlyPageGuard::TryArmContiguousSingleAliasCore(
                         (armNowTick - lastTick) < kBackedOffReArmCooldownMs) {
                         break;
                     }
-                    pageCarry = 0u;
+                    pageCarry = kMaxFaultsBeforeBackoff - 1u;
+                    pageBackedOffProbe = 1u;
                 } else if (curState == kRoStateFaulted) {
                     if (IsRealFaultTick(lastTick) && armNowTick >= lastTick &&
                         (armNowTick - lastTick) < kReArmCooldownMs) {
@@ -3156,6 +2865,7 @@ size_t ScarlettReadOnlyPageGuard::TryArmContiguousSingleAliasCore(
         }
         claimedSlots[claimedCount] = slot;
         carryFaults[claimedCount] = pageCarry;
+        backedOffProbe[claimedCount] = pageBackedOffProbe;
         maskedPfns[claimedCount] = maskedPfn;
         ++claimedCount;
     }
@@ -3175,6 +2885,7 @@ size_t ScarlettReadOnlyPageGuard::TryArmContiguousSingleAliasCore(
 
     // Publish Armed metadata on ALL slots in the run BEFORE calling VirtualProtect
     // so any immediate concurrent write fault on any page in the run is caught by VEH.
+    const uint64_t batchProbeTick = (RawTickValue(armNowTick) != 0ull) ? RawTickValue(armNowTick) : 1ull;
     for (size_t k = 0u; k < claimedCount; ++k) {
         const uint64_t pageAddr = startPage64k + static_cast<uint64_t>(k) * kPageBytes;
         Slot* slot = claimedSlots[k];
@@ -3182,6 +2893,8 @@ size_t ScarlettReadOnlyPageGuard::TryArmContiguousSingleAliasCore(
             slot->meta.store(kRoStateEmpty, std::memory_order_release);
             slot->lastFaultTick.store(0ull, std::memory_order_relaxed);
             slot->lastVehFaultEpoch.store(0ull, std::memory_order_relaxed);
+        } else if (backedOffProbe[k] != 0u) {
+            slot->lastFaultTick.store(batchProbeTick, std::memory_order_relaxed);
         }
         slot->peerPageAddr.store(0ull, std::memory_order_relaxed);
         slot->xmemProofEpoch.store(0ull, std::memory_order_relaxed);
@@ -3408,7 +3121,6 @@ size_t ScarlettReadOnlyPageGuard::TryArmContiguousXmemSingleAliasRun(
     const uint64_t postGen = api.mappingGen ? static_cast<uint64_t>(api.mappingGen()) : 0ull;
     if (postGen == 0ull) {
         DisarmRange(startPage64k, static_cast<uint64_t>(armedCount) * kPageBytes);
-        xmemDiag_.failPostGen.fetch_add(static_cast<uint64_t>(armedCount), std::memory_order_relaxed);
         return 0u;
     }
 
@@ -3428,13 +3140,11 @@ size_t ScarlettReadOnlyPageGuard::TryArmContiguousXmemSingleAliasRun(
             postEntries, &postBatchCount, &postBatchGen) &&
         postBatchGen != 0ull;
 
-    uint64_t verifiedPages = 0ull;
     for (size_t k = 0u; k < armedCount; ++k) {
         auto& proof = outProofs[k];
         const uint64_t page = startPage64k + static_cast<uint64_t>(k) * kPageBytes;
         if (stillArmed[k] == 0u || !IsPageStillClean(page, proof.pfnSlot, armedEpoch)) {
             proof.primaryPage = 0ull;
-            xmemDiag_.failFaultedMid.fetch_add(1ull, std::memory_order_relaxed);
             continue;
         }
         if (postGen != proof.observedGlobalMapGen) {
@@ -3461,24 +3171,18 @@ size_t ScarlettReadOnlyPageGuard::TryArmContiguousXmemSingleAliasRun(
             if (!postMatched) {
                 DisarmRange(page, kPageBytes);
                 proof.primaryPage = 0ull;
-                xmemDiag_.failPostGen.fetch_add(1ull, std::memory_order_relaxed);
                 continue;
             }
         }
         if (!IsPageStillClean(page, proof.pfnSlot, armedEpoch)) {
             DisarmRange(page, kPageBytes);
             proof.primaryPage = 0ull;
-            xmemDiag_.failFaultedMid.fetch_add(1ull, std::memory_order_relaxed);
             continue;
         }
         const uint64_t proofDigest = MixXmemProofDigest(
             proof.physicalId, proof.sectionMapEpoch, proof.writableAliasCount, proof.aliasSetHash);
         PublishXmemVerifiedProof(
             proof.primaryPage, proof.pfnSlot, armedEpoch, proofDigest, proof.observedGlobalMapGen);
-        ++verifiedPages;
-    }
-    if (verifiedPages != 0ull) {
-        xmemDiag_.okAlias1.fetch_add(verifiedPages, std::memory_order_relaxed);
     }
     outArmedEpoch = armedEpoch;
     return armedCount;
@@ -4211,164 +3915,6 @@ bool ScarlettReadOnlyPageGuard::HasFaultOverlapRangesSince(
         *outObservedSeq = cur;
     }
     return false;
-}
-
-uint64_t ScarlettReadOnlyPageGuard::FaultOverlapMaskSince(
-    uint64_t sinceSeq,
-    const FaultPageRange* ranges,
-    size_t rangeCount,
-    uint64_t* outObservedSeq) const noexcept {
-    if (outObservedSeq) {
-        *outObservedSeq = sinceSeq;
-    }
-    const size_t clampedCount = (rangeCount <= 64u) ? rangeCount : 64u;
-    if (!ranges || clampedCount == 0u) {
-        const uint64_t curEmpty = faultLogWriteCursor_.value.load(std::memory_order_acquire);
-        if (outObservedSeq) {
-            *outObservedSeq = (curEmpty >= sinceSeq) ? curEmpty : sinceSeq;
-        }
-        return 0ull;
-    }
-    const uint64_t allMask = (clampedCount == 64u)
-        ? ~uint64_t{0ull}
-        : ((uint64_t{1ull} << clampedCount) - 1ull);
-    const uint64_t cur = faultLogWriteCursor_.value.load(std::memory_order_acquire);
-    if (cur <= sinceSeq) {
-        if (outObservedSeq) {
-            *outObservedSeq = sinceSeq;
-        }
-        return 0ull;
-    }
-    if ((cur - sinceSeq) > (kFaultLogSize - kFaultLogSafetyMargin)) {
-        return allMask;
-    }
-    uint64_t overlapMask = 0ull;
-    for (uint64_t t = sinceSeq + 1ull; t <= cur; ++t) {
-        const uint64_t packed =
-            faultLog_[static_cast<size_t>(t & (kFaultLogSize - 1u))].packed.load(
-                std::memory_order_acquire);
-        const uint64_t expectedTag = EncodeFaultLogTag(t);
-        const uint64_t slotTag = packed >> kFaultLogPageBits;
-        const uint64_t pageIdx = packed & kFaultLogPageMask;
-        if (slotTag != expectedTag || pageIdx == 0ull) {
-            return allMask;
-        }
-        const uint64_t p0 = pageIdx << 16u;
-        for (size_t i = 0u; i < clampedCount; ++i) {
-            const uint64_t bit = uint64_t{1ull} << i;
-            if ((overlapMask & bit) != 0ull) {
-                continue;
-            }
-            const FaultPageRange& r = ranges[i];
-            if (r.firstPage64k > r.lastPage64k ||
-                (p0 >= r.firstPage64k && p0 <= r.lastPage64k) ||
-                (r.altFirstPage64k != 0ull && r.altFirstPage64k <= r.altLastPage64k &&
-                 p0 >= r.altFirstPage64k && p0 <= r.altLastPage64k)) {
-                overlapMask |= bit;
-            }
-        }
-    }
-    const uint64_t afterCur = faultLogWriteCursor_.value.load(std::memory_order_acquire);
-    if ((afterCur - sinceSeq) > (kFaultLogSize - kFaultLogSafetyMargin)) {
-        return allMask;
-    }
-    if (outObservedSeq) {
-        *outObservedSeq = cur;
-    }
-    return overlapMask;
-}
-
-bool ScarlettReadOnlyPageGuard::CollectFaultPagesSince(
-    uint64_t sinceSeq,
-    uint64_t firstPage64k,
-    uint64_t lastPage64k,
-    uint64_t altFirstPage64k,
-    uint64_t altLastPage64k,
-    uint64_t primaryFirst64k,
-    uint64_t primaryLast64k,
-    uint64_t* outPrimaryPages64k,
-    size_t maxOut,
-    size_t& outCount,
-    uint64_t* outObservedSeq) const noexcept {
-    outCount = 0u;
-    if (outObservedSeq) {
-        *outObservedSeq = sinceSeq;
-    }
-    if (!outPrimaryPages64k || maxOut == 0u ||
-        firstPage64k > lastPage64k || primaryFirst64k > primaryLast64k) {
-        return false;
-    }
-    const bool hasAlt = (altFirstPage64k != 0ull && altFirstPage64k <= altLastPage64k);
-    if (hasAlt && altFirstPage64k == 1ull && altLastPage64k == (std::numeric_limits<uint64_t>::max)()) {
-        return false;
-    }
-    const uint64_t cur = faultLogWriteCursor_.value.load(std::memory_order_acquire);
-    if (cur <= sinceSeq) {
-        if (outObservedSeq) {
-            *outObservedSeq = sinceSeq;
-        }
-        return true;
-    }
-    if ((cur - sinceSeq) > (kFaultLogSize - kFaultLogSafetyMargin)) {
-        return false;
-    }
-    const uint64_t primarySpan = primaryLast64k - primaryFirst64k;
-    const bool canonLinear = (lastPage64k - firstPage64k) == primarySpan;
-    const bool altLinear = hasAlt && ((altLastPage64k - altFirstPage64k) == primarySpan);
-    for (uint64_t t = sinceSeq + 1ull; t <= cur; ++t) {
-        const uint64_t packed =
-            faultLog_[static_cast<size_t>(t & (kFaultLogSize - 1u))].packed.load(
-                std::memory_order_acquire);
-        const uint64_t expectedTag = EncodeFaultLogTag(t);
-        const uint64_t slotTag = packed >> kFaultLogPageBits;
-        const uint64_t pageIdx = packed & kFaultLogPageMask;
-        if (slotTag != expectedTag || pageIdx == 0ull) {
-            outCount = 0u;
-            return false;
-        }
-        const uint64_t p0 = pageIdx << 16u;
-        uint64_t mappedPrimary = 0ull;
-        if (p0 >= primaryFirst64k && p0 <= primaryLast64k) {
-            mappedPrimary = p0;
-        } else if (p0 >= firstPage64k && p0 <= lastPage64k) {
-            if (!canonLinear) {
-                outCount = 0u;
-                return false;
-            }
-            mappedPrimary = primaryFirst64k + (p0 - firstPage64k);
-        } else if (hasAlt && p0 >= altFirstPage64k && p0 <= altLastPage64k) {
-            if (!altLinear) {
-                outCount = 0u;
-                return false;
-            }
-            mappedPrimary = primaryFirst64k + (p0 - altFirstPage64k);
-        } else {
-            continue;
-        }
-        bool dup = false;
-        for (size_t i = 0u; i < outCount; ++i) {
-            if (outPrimaryPages64k[i] == mappedPrimary) {
-                dup = true;
-                break;
-            }
-        }
-        if (!dup) {
-            if (outCount >= maxOut) {
-                outCount = 0u;
-                return false;
-            }
-            outPrimaryPages64k[outCount++] = mappedPrimary;
-        }
-    }
-    const uint64_t afterCur = faultLogWriteCursor_.value.load(std::memory_order_acquire);
-    if ((afterCur - sinceSeq) > (kFaultLogSize - kFaultLogSafetyMargin)) {
-        outCount = 0u;
-        return false;
-    }
-    if (outObservedSeq) {
-        *outObservedSeq = cur;
-    }
-    return true;
 }
 
 } // namespace pc_compat

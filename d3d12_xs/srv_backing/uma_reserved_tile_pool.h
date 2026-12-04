@@ -288,12 +288,24 @@ public:
         return TryGetMappedBaseMip(res, dummy);
     }
 
+    using AuxiliaryQueueWaitFn = void (*)(ID3D12CommandQueue* consumerQueue) noexcept;
+
+    void RegisterAuxiliaryQueueWait(AuxiliaryQueueWaitFn fn) noexcept
+    {
+        auxQueueWaitFn_.store(fn, std::memory_order_release);
+    }
+
     // Non-blocking GPU-side wait ensuring consumerQueue sees completed COPY-queue
-    // UpdateTileMappings for res before executing CopyTextureRegion or draws.
+    // UpdateTileMappings (and any pending async neutral-gray uploads) before
+    // executing CopyTextureRegion or draws.
     HRESULT QueueGpuWaitForResource(
         const ID3D12Resource* res, ID3D12CommandQueue* consumerQueue) const noexcept
     {
-        if (!res || !consumerQueue || reservedCreated_.load(std::memory_order_relaxed) == 0ull) return S_OK;
+        if (!consumerQueue) return S_OK;
+        if (const auto aux = auxQueueWaitFn_.load(std::memory_order_acquire)) {
+            aux(consumerQueue);
+        }
+        if (!res || reservedCreated_.load(std::memory_order_relaxed) == 0ull) return S_OK;
         auto tracked = LookupTracked(res);
         if (!tracked) return S_OK;
         const UINT64 target = tracked->pendingMapFence.load(std::memory_order_acquire);
@@ -304,10 +316,15 @@ public:
     }
 
     // Non-blocking GPU-side wait ensuring consumerQueue observes all submitted
-    // COPY-queue tile mappings on its device (for title graphics/compute queues).
+    // COPY-queue tile mappings and async neutral-gray uploads on its device
+    // (for title graphics/compute queues).
     HRESULT QueueGpuWaitLatest(ID3D12CommandQueue* consumerQueue) const noexcept
     {
-        if (!consumerQueue || reservedCreated_.load(std::memory_order_relaxed) == 0ull) return S_OK;
+        if (!consumerQueue) return S_OK;
+        if (const auto aux = auxQueueWaitFn_.load(std::memory_order_acquire)) {
+            aux(consumerQueue);
+        }
+        if (reservedCreated_.load(std::memory_order_relaxed) == 0ull) return S_OK;
         Microsoft::WRL::ComPtr<ID3D12Device> consumerDev;
         if (FAILED(consumerQueue->GetDevice(IID_PPV_ARGS(consumerDev.GetAddressOf()))) || !consumerDev) return S_OK;
         auto dev = FindDeviceStateByIdentity(consumerDev.Get());
@@ -1233,6 +1250,7 @@ private:
     std::atomic<UINT64> reservedCreated_{0ull}, mipUpgrades_{0ull}, topMipDemotions_{0ull};
     std::atomic<UINT64> demotedBytesQueued_{0ull}, unmappedBytesFreed_{0ull};
     std::atomic<UINT64> liveHeapBytes_{0ull}, liveMappedBytes_{0ull};
+    std::atomic<AuxiliaryQueueWaitFn> auxQueueWaitFn_{nullptr};
 };
 
 } // namespace pc_compat::srv_backing

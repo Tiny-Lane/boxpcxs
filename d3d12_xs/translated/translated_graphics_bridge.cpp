@@ -1947,9 +1947,9 @@ DXGI_FORMAT SanitizeVariantRtvFormat(
         if (supportsRt(fmt)) {
             return fmt;
         }
-        return (!device || supportsRt(DXGI_FORMAT_R16G16B16A16_FLOAT))
-            ? DXGI_FORMAT_R16G16B16A16_FLOAT
-            : DXGI_FORMAT_R11G11B10_FLOAT;
+        return (!device || supportsRt(DXGI_FORMAT_R11G11B10_FLOAT))
+            ? DXGI_FORMAT_R11G11B10_FLOAT
+            : DXGI_FORMAT_R16G16B16A16_FLOAT;
     case DXGI_FORMAT_B4G4R4A4_UNORM:
     case DXGI_FORMAT_B5G5R5A1_UNORM:
         return (!device || supportsRt(fmt)) ? fmt : DXGI_FORMAT_R8G8B8A8_UNORM;

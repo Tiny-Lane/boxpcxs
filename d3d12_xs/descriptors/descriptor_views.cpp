@@ -939,64 +939,61 @@ bool ShardOverlapsPendingRawRangeLocked(
     return false;
 }
 
-void MarkPendingRawActiveEpoch(std::atomic<uint64_t>& activeEpoch, uint64_t curEpoch) noexcept
-{
-    uint64_t prev = activeEpoch.load(std::memory_order_relaxed);
-    while (prev < curEpoch) {
-        if (activeEpoch.compare_exchange_weak(
-                prev, curEpoch, std::memory_order_release, std::memory_order_relaxed)) {
-            return;
-        }
-    }
-}
-
 } // namespace
 
 void ScarlettDescriptorBridge::BumpPendingRawInvalidationEpoch() const noexcept
 {
+    vaGlobalClearEpoch_.fetch_add(1ull, std::memory_order_acq_rel);
     vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_acq_rel);
     vaTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
+    if (PhaseProfileRuntimeEnabled()) {
+        cpuMirrorStats_.xrayVaInvGlobalCnt.fetch_add(1ull, std::memory_order_relaxed);
+    }
 }
 
-void ScarlettDescriptorBridge::TrackPendingRawVaRange(
-    UINT64 va, UINT64 spanBytes, uint64_t epoch) const noexcept
+void ScarlettDescriptorBridge::TrackPendingRawVaAddress(
+    UINT64 va, uint16_t ownerShard, uint64_t expectedOwnerEpoch) const noexcept
 {
-    if (va == 0ull) {
+    if (va == 0ull || expectedOwnerEpoch == 0ull) {
         return;
     }
-    if (epoch < vaInvalidationEpoch_.load(std::memory_order_acquire)) {
+    if (!IsPendingRawGuardCurrent(ownerShard, expectedOwnerEpoch)) {
         return;
     }
-    const UINT64 effLen = (spanBytes > 0ull) ? spanBytes : 1ull;
-    const bool memoEligible = (effLen == 1ull) && ((va >> 48u) == 0ull) &&
-        (epoch > 0ull) && (epoch < 0x10000ull) && (pendingRawVaPointMemo_ != nullptr);
-    const uint64_t memoPacked = memoEligible ? ((epoch << 48u) | va) : 0ull;
+    const size_t vaShardIdx = PendingRawVaShardIndex(va);
+    const bool selfOwned = (ownerShard == static_cast<uint16_t>(vaShardIdx));
+    const uint64_t gEpoch = expectedOwnerEpoch >> 32u;
+    const uint64_t sEpoch = expectedOwnerEpoch & 0xFFFFFFFFull;
+    const bool memoEligible = selfOwned && ((va >> 48u) == 0ull) &&
+        (gEpoch > 0ull) && (gEpoch < 16ull) &&
+        (sEpoch > 0ull) && (sEpoch < 4096ull) &&
+        (pendingRawVaPointMemo_ != nullptr);
+    const uint64_t memoPacked = memoEligible ? ((gEpoch << 60u) | (sEpoch << 48u) | va) : 0ull;
     const size_t memoIdx = memoEligible
         ? (static_cast<size_t>(SplitMix64(va)) & (kPendingRawVaPointMemoSlots - 1u))
         : 0u;
     if (memoEligible &&
         pendingRawVaPointMemo_[memoIdx].load(std::memory_order_acquire) == memoPacked &&
-        vaInvalidationEpoch_.load(std::memory_order_acquire) == epoch) {
+        ReadPendingRawVaEpoch(ownerShard) == expectedOwnerEpoch) {
         return;
     }
 
-    // Shared-lock fast path on a single 64-KiB page shard before calling
-    // TranslateScarlettUmaAlias(va) (xmem.dll). For point tracks (effLen == 1,
-    // the sole production caller), va and its physical alias are inserted together
-    // in the same epoch, so seeing [va, va + 1) covered guarantees the alias is too.
-    if (effLen == 1ull) {
-        const size_t vaShardIdx =
-            static_cast<size_t>(va >> kPendingRawVaPageShift) & (kPendingRawVaShardCount - 1u);
+    // Shared-lock fast path on a single 1-MiB shard before calling
+    // TranslateScarlettUmaAlias(va) (xmem.dll). Because alias is inserted into its
+    // shard (with ownerShard set in aliasTargetShards) BEFORE va is inserted into
+    // vaShard, seeing [va, va + 1) covered in vaShard guarantees the alias is live too.
+    const UINT64 vaEnd = (va == UINT64_MAX) ? UINT64_MAX : (va + 1ull);
+    if (selfOwned && vaEnd > va) {
         const PendingRawVaShard& vaShard = pendingRawVaShards_[vaShardIdx];
         std::shared_lock readLock(vaShard.lock);
-        const uint64_t curEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
-        if (epoch < curEpoch) {
+        const uint64_t curEpoch = ReadPendingRawVaEpoch(ownerShard);
+        if (curEpoch != expectedOwnerEpoch) {
             return;
         }
-        if (vaShard.epoch == curEpoch &&
-            (vaShard.overflowed || ShardCoversPendingRawRangeLocked(vaShard.spans, va, va + 1ull))) {
+        if (vaShard.spansEpoch == curEpoch &&
+            (vaShard.overflowed || ShardCoversPendingRawRangeLocked(vaShard.spans, va, vaEnd))) {
             readLock.unlock();
-            if (memoEligible && curEpoch == epoch) {
+            if (memoEligible && ReadPendingRawVaEpoch(ownerShard) == expectedOwnerEpoch) {
                 pendingRawVaPointMemo_[memoIdx].store(memoPacked, std::memory_order_release);
             }
             return;
@@ -1005,138 +1002,104 @@ void ScarlettDescriptorBridge::TrackPendingRawVaRange(
 
     const UINT64 alias = TranslateScarlettUmaAlias(va);
 
-    const auto insertRangeIntoShards = [&](UINT64 start, UINT64 len) noexcept -> bool {
-        const UINT64 end = (len > UINT64_MAX - start) ? UINT64_MAX : (start + len);
-        if (end <= start) {
+    const auto insertPointIntoShard = [&](UINT64 pt) noexcept -> bool {
+        const UINT64 end = (pt == UINT64_MAX) ? UINT64_MAX : (pt + 1ull);
+        if (end <= pt) {
             return true;
         }
-        const UINT64 firstPage = start >> kPendingRawVaPageShift;
-        const UINT64 lastPage = (end - 1ull) >> kPendingRawVaPageShift;
-        if (lastPage - firstPage >= kPendingRawVaShardCount) {
-            std::unique_lock wideLock(pendingRawVaWideLock_);
-            const uint64_t curEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
-            if (epoch < curEpoch) {
-                return false;
+        const size_t sIdx = PendingRawVaShardIndex(pt);
+        PendingRawVaShard& shard = pendingRawVaShards_[sIdx];
+        std::unique_lock sLock(shard.lock);
+        if (!IsPendingRawGuardCurrent(ownerShard, expectedOwnerEpoch)) {
+            return false;
+        }
+        const uint64_t curShEpoch = ReadPendingRawVaEpoch(static_cast<uint16_t>(sIdx));
+        if (shard.spansEpoch != curShEpoch) {
+            shard.spans.clear();
+            shard.aliasTargetShards.fill(0ull);
+            shard.spansEpoch = curShEpoch;
+            shard.overflowed = false;
+        }
+        if (ownerShard < kPendingRawVaShardCount && static_cast<size_t>(ownerShard) != sIdx) {
+            shard.aliasTargetShards[ownerShard >> 6u] |= (uint64_t{1} << (ownerShard & 63u));
+        }
+        const auto markActive = [&]() noexcept {
+            if (shard.activeEpoch.load(std::memory_order_relaxed) != curShEpoch) {
+                shard.activeEpoch.store(curShEpoch, std::memory_order_release);
             }
-            if (pendingRawVaWideEpoch_ != curEpoch) {
-                pendingRawVaWideSpans_.clear();
-                pendingRawVaWideEpoch_ = curEpoch;
-            }
-            try {
-                pendingRawVaWideSpans_.emplace_back(start, end);
-                MarkPendingRawActiveEpoch(pendingRawVaWideActiveEpoch_, curEpoch);
-                MarkPendingRawActiveEpoch(pendingRawVaActiveEpoch_, curEpoch);
-            } catch (const std::bad_alloc&) {
-                for (auto& shard : pendingRawVaShards_) {
-                    std::unique_lock sLock(shard.lock);
-                    if (shard.epoch != curEpoch) {
-                        shard.spans.clear();
-                        shard.epoch = curEpoch;
-                    }
-                    shard.overflowed = true;
-                    shard.spans.clear();
-                }
-                MarkPendingRawActiveEpoch(pendingRawVaActiveEpoch_, curEpoch);
-            }
+        };
+        if (shard.overflowed) {
+            markActive();
             return true;
         }
-
-        for (UINT64 page = firstPage; page <= lastPage; ++page) {
-            const UINT64 pageStart = page << kPendingRawVaPageShift;
-            const UINT64 pageEnd = (page == (UINT64_MAX >> kPendingRawVaPageShift))
-                ? UINT64_MAX : (pageStart + kPendingRawVaPageBytes);
-            UINT64 segStart = (std::max)(start, pageStart);
-            UINT64 segEnd = (std::min)(end, pageEnd);
-            if (segEnd <= segStart) {
-                continue;
-            }
-            PendingRawVaShard& shard = pendingRawVaShards_[
-                static_cast<size_t>(page) & (kPendingRawVaShardCount - 1u)];
-            std::unique_lock sLock(shard.lock);
-            const uint64_t curEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
-            if (epoch < curEpoch) {
-                return false;
-            }
-            if (shard.epoch != curEpoch) {
-                shard.spans.clear();
-                shard.epoch = curEpoch;
-                shard.overflowed = false;
-            }
-            if (shard.overflowed) {
-                MarkPendingRawActiveEpoch(pendingRawVaActiveEpoch_, curEpoch);
-                continue;
-            }
-            try {
-                auto it = shard.spans.lower_bound(segStart);
-                if (it != shard.spans.begin()) {
-                    auto prev = std::prev(it);
-                    if (prev->second >= segStart) {
-                        if (prev->second >= segEnd) {
-                            MarkPendingRawActiveEpoch(pendingRawVaActiveEpoch_, curEpoch);
-                            continue;
-                        }
-                        segStart = prev->first;
-                        it = shard.spans.erase(prev);
+        UINT64 segStart = pt;
+        UINT64 segEnd = end;
+        try {
+            auto it = shard.spans.lower_bound(segStart);
+            if (it != shard.spans.begin()) {
+                auto prev = std::prev(it);
+                if (prev->second >= segStart) {
+                    if (prev->second >= segEnd) {
+                        markActive();
+                        return true;
                     }
+                    segStart = prev->first;
+                    it = shard.spans.erase(prev);
                 }
-                if (it != shard.spans.end() && it->first == segStart && it->second >= segEnd) {
-                    MarkPendingRawActiveEpoch(pendingRawVaActiveEpoch_, curEpoch);
-                    continue;
+            }
+            if (it != shard.spans.end() && it->first == segStart && it->second >= segEnd) {
+                markActive();
+                return true;
+            }
+            while (it != shard.spans.end() && it->first <= segEnd) {
+                if (it->second > segEnd) {
+                    segEnd = it->second;
                 }
-                while (it != shard.spans.end() && it->first <= segEnd) {
-                    if (it->second > segEnd) {
-                        segEnd = it->second;
-                    }
-                    it = shard.spans.erase(it);
-                }
-                if (shard.spans.size() >= kMaxPendingRawVaSpansPerShard) {
-                    shard.overflowed = true;
-                    shard.spans.clear();
-                    MarkPendingRawActiveEpoch(pendingRawVaActiveEpoch_, curEpoch);
-                    continue;
-                }
-                shard.spans.emplace_hint(it, segStart, segEnd);
-                MarkPendingRawActiveEpoch(pendingRawVaActiveEpoch_, curEpoch);
-            } catch (const std::bad_alloc&) {
+                it = shard.spans.erase(it);
+            }
+            if (shard.spans.size() >= kMaxPendingRawVaSpansPerShard) {
                 shard.overflowed = true;
                 shard.spans.clear();
-                MarkPendingRawActiveEpoch(pendingRawVaActiveEpoch_, curEpoch);
+                markActive();
+                return true;
             }
+            shard.spans.emplace_hint(it, segStart, segEnd);
+            markActive();
+        } catch (const std::bad_alloc&) {
+            shard.overflowed = true;
+            shard.spans.clear();
+            markActive();
         }
         return true;
     };
 
-    if (!insertRangeIntoShards(va, effLen)) {
-        return;
-    }
+    // Publish physical alias first so no reader sees va in vaShard (or the point memo)
+    // before the alias shard is armed with ownerShard in aliasTargetShards.
     if (alias != va && alias != 0ull) {
-        if (!insertRangeIntoShards(alias, effLen)) {
+        if (!insertPointIntoShard(alias)) {
             return;
         }
     }
-    if (memoEligible && vaInvalidationEpoch_.load(std::memory_order_acquire) == epoch) {
+    if (!insertPointIntoShard(va)) {
+        return;
+    }
+    if (memoEligible && ReadPendingRawVaEpoch(ownerShard) == expectedOwnerEpoch) {
         pendingRawVaPointMemo_[memoIdx].store(memoPacked, std::memory_order_release);
     }
 }
 
-void ScarlettDescriptorBridge::TrackPendingRawVaAddress(UINT64 va, uint64_t epoch) const noexcept
-{
-    TrackPendingRawVaRange(va, 1ull, epoch);
-}
-
 UINT64 ScarlettDescriptorBridge::TrackConcretePendingRawVa(
-    const PendingRawWriteRequest& request, uint64_t epoch) const noexcept
+    const PendingRawWriteRequest& request, uint16_t ownerShard, uint64_t expectedOwnerEpoch) const noexcept
 {
     // The raw SRV and UAV formats use the same title address field at view+0x28.
     // Registry resolution (ResolveAny / ResolveExactBaseGpuTarget) queries only
     // this exact point address [va, va + 1). Tracking a buffer's full Width
     // allows multi-hundred-MB pool descriptors to cover gigabytes of VA space
     // and trigger false invalidation storms on unrelated allocations inside it.
-    constexpr size_t kTitleVaOffset = 0x28u;
-    if (request.viewLen < kTitleVaOffset + sizeof(UINT64)) return 0ull;
-    UINT64 va = 0ull;
-    std::memcpy(&va, request.viewBytes + kTitleVaOffset, sizeof(va));
-    TrackPendingRawVaAddress(va, epoch);
+    const UINT64 va = ExtractPendingRawTitleVa(request.viewBytes, request.viewLen);
+    if (va != 0ull) {
+        TrackPendingRawVaAddress(va, ownerShard, expectedOwnerEpoch);
+    }
     return va;
 }
 
@@ -1144,69 +1107,97 @@ void ScarlettDescriptorBridge::NotifyRegistryVaMutated(
     UINT64 titleVa, UINT64 titleSizeBytes, bool isClear) const noexcept
 {
     if (isClear) {
+        vaGlobalClearEpoch_.fetch_add(1ull, std::memory_order_acq_rel);
         vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_acq_rel);
         vaTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
         directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
+        if (PhaseProfileRuntimeEnabled()) {
+            cpuMirrorStats_.xrayVaInvGlobalCnt.fetch_add(1ull, std::memory_order_relaxed);
+        }
         return;
     }
     const UINT64 aliasVa = (titleVa != 0ull) ? TranslateScarlettUmaAlias(titleVa) : 0ull;
-    const uint64_t curEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
     bool invalidatedConcrete = false;
-    if (titleVa != 0ull &&
-        pendingRawVaActiveEpoch_.load(std::memory_order_acquire) == curEpoch) {
-        const auto probeRange = [&](UINT64 baseVa, UINT64 sizeBytes) noexcept -> bool {
+    uint64_t shardsBumped = 0ull;
+    if (titleVa != 0ull) {
+        const auto invalidateRange = [&](UINT64 baseVa, UINT64 sizeBytes) noexcept {
             if (baseVa == 0ull) {
-                return false;
+                return;
             }
             const UINT64 spanLen = (sizeBytes > 0ull) ? sizeBytes : 1ull;
             const UINT64 queryEnd =
                 (spanLen > UINT64_MAX - baseVa) ? UINT64_MAX : (baseVa + spanLen);
-            if (pendingRawVaWideActiveEpoch_.load(std::memory_order_acquire) == curEpoch) {
-                std::shared_lock wideLock(pendingRawVaWideLock_);
-                if (pendingRawVaWideEpoch_ == curEpoch) {
-                    for (const auto& [s, e] : pendingRawVaWideSpans_) {
-                        if (s < queryEnd && e > baseVa) {
-                            return true;
+            const UINT64 firstPage = baseVa >> kPendingRawVaPageShift;
+            const UINT64 lastPage = (queryEnd - 1ull) >> kPendingRawVaPageShift;
+            const uint64_t pageCount = (lastPage - firstPage) + 1ull;
+            const size_t shardCount = (pageCount >= kPendingRawVaShardCount)
+                ? kPendingRawVaShardCount
+                : static_cast<size_t>(pageCount);
+            const size_t startShard = (pageCount >= kPendingRawVaShardCount)
+                ? 0u
+                : (static_cast<size_t>(firstPage) & (kPendingRawVaShardCount - 1u));
+            for (size_t step = 0u; step < shardCount; ++step) {
+                const size_t sIdx = (startShard + step) & (kPendingRawVaShardCount - 1u);
+                PendingRawVaShard& shard = pendingRawVaShards_[sIdx];
+                const uint64_t curShEpoch = ReadPendingRawVaEpoch(static_cast<uint16_t>(sIdx));
+                if (shard.activeEpoch.load(std::memory_order_acquire) != curShEpoch) {
+                    continue;
+                }
+                bool overlapped = false;
+                {
+                    std::shared_lock readLock(shard.lock);
+                    if (shard.spansEpoch == curShEpoch &&
+                        ShardOverlapsPendingRawRangeLocked(
+                            shard.spans, shard.overflowed, baseVa, queryEnd)) {
+                        overlapped = true;
+                    }
+                }
+                if (!overlapped) {
+                    continue;
+                }
+                std::unique_lock writeLock(shard.lock);
+                const uint64_t lockedShEpoch = ReadPendingRawVaEpoch(static_cast<uint16_t>(sIdx));
+                if (shard.spansEpoch != lockedShEpoch ||
+                    !ShardOverlapsPendingRawRangeLocked(
+                        shard.spans, shard.overflowed, baseVa, queryEnd)) {
+                    continue;
+                }
+                // Bump all alias-linked raw shards atomically before clearing this shard's
+                // spans so no aliased descriptor can outlive its alias tracking entry.
+                for (size_t w = 0u; w < shard.aliasTargetShards.size(); ++w) {
+                    uint64_t bits = shard.aliasTargetShards[w];
+                    while (bits != 0ull) {
+                        const uint32_t bit = static_cast<uint32_t>(std::countr_zero(bits));
+                        bits &= bits - 1ull;
+                        const size_t targetShard = (w << 6u) + bit;
+                        if (targetShard < kPendingRawVaShardCount && targetShard != sIdx) {
+                            pendingRawVaShards_[targetShard].invEpoch.fetch_add(
+                                1ull, std::memory_order_acq_rel);
+                            ++shardsBumped;
                         }
                     }
                 }
+                shard.invEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+                ++shardsBumped;
+                shard.spans.clear();
+                shard.aliasTargetShards.fill(0ull);
+                shard.overflowed = false;
+                shard.spansEpoch = ReadPendingRawVaEpoch(static_cast<uint16_t>(sIdx));
+                invalidatedConcrete = true;
             }
-            const UINT64 firstPage = baseVa >> kPendingRawVaPageShift;
-            const UINT64 lastPage = (queryEnd - 1ull) >> kPendingRawVaPageShift;
-            if (lastPage - firstPage >= kPendingRawVaShardCount) {
-                for (const PendingRawVaShard& shard : pendingRawVaShards_) {
-                    std::shared_lock sLock(shard.lock);
-                    if (shard.epoch == curEpoch &&
-                        ShardOverlapsPendingRawRangeLocked(
-                            shard.spans, shard.overflowed, baseVa, queryEnd)) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-            for (UINT64 page = firstPage; page <= lastPage; ++page) {
-                const PendingRawVaShard& shard = pendingRawVaShards_[
-                    static_cast<size_t>(page) & (kPendingRawVaShardCount - 1u)];
-                std::shared_lock sLock(shard.lock);
-                if (shard.epoch == curEpoch &&
-                    ShardOverlapsPendingRawRangeLocked(
-                        shard.spans, shard.overflowed, baseVa, queryEnd)) {
-                    return true;
-                }
-            }
-            return false;
         };
-        if (probeRange(titleVa, titleSizeBytes) ||
-            (aliasVa != titleVa && probeRange(aliasVa, titleSizeBytes))) {
-            uint64_t expected = curEpoch;
-            static_cast<void>(vaInvalidationEpoch_.compare_exchange_strong(
-                expected, curEpoch + 1ull, std::memory_order_acq_rel, std::memory_order_acquire));
-            invalidatedConcrete = true;
+        invalidateRange(titleVa, titleSizeBytes);
+        if (aliasVa != titleVa && aliasVa != 0ull) {
+            invalidateRange(aliasVa, titleSizeBytes);
         }
     }
     vaTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
     if (invalidatedConcrete) {
+        vaInvalidationEpoch_.fetch_add(1ull, std::memory_order_acq_rel);
         directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
+        if (PhaseProfileRuntimeEnabled()) {
+            cpuMirrorStats_.xrayVaInvShardCnt.fetch_add(shardsBumped, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -1578,10 +1569,15 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
                     }
                     heap.ClearSlotViewMetadata(slot);
                     heap.SetEncodedStride(slot, 0u);
-                    heap.initialized_[slot].store(Heap::kSlotStateUninitialized, std::memory_order_release);
-                    if (!enqueueRebind && isDirectTexSrv) {
-                        // Mark only the token whose descriptor was evicted. A
-                        // CPU copy into this slot may already refer to another view.
+                    heap.initialized_[slot].store(
+                        isDirectTexSrv ? Heap::kSlotStateDeferredPlaceholder : Heap::kSlotStateUninitialized,
+                        std::memory_order_release);
+                    if (!enqueueRebind && (isDirectTexSrv || isDirectBufView)) {
+                        // Mark only the token whose descriptor was cold-evicted (LRU texture
+                        // or detached dynamic buffer slab). A CPU copy into this slot may
+                        // already refer to another view; if unchanged, ComputeEvictedTokenSig
+                        // prevents SyncPlacedMirroredHeaps from ping-ponging cold slots while
+                        // still allowing immediate on-demand root-table or new-memcpy rebinds.
                         uint64_t evictedSig = 0ull;
                         CpuMirrorToken token{};
                         if (auto* sigs = heap.lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
@@ -1660,6 +1656,61 @@ HRESULT ScarlettDescriptorBridge::RestageCbv(UINT64 srcAddr, UINT srcSize,
             outSnapshot->desc.SizeInBytes == outDesc.SizeInBytes ? S_OK : E_FAIL;
     }
     return StageUnalignedCbvToScratch(srcAddr, srcSize, outDesc, outSnapshot) ? S_OK : E_FAIL;
+}
+
+uint64_t ScarlettDescriptorBridge::HashCbvTitleBytes(UINT64 titleAddr, UINT titleSize) noexcept
+{
+    if (titleAddr == 0ull || titleSize == 0u) {
+        return 0ull;
+    }
+    constexpr UINT kMaxCbvBytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u;
+    const UINT copySize = (std::min)(titleSize, kMaxCbvBytes);
+    if (titleAddr > UINT64_MAX - copySize) {
+        return 0ull;
+    }
+    constexpr UINT kChunkBytes = 4096u;
+    uint8_t chunk[kChunkBytes];
+    UINT64 srcBase = titleAddr;
+    uint64_t h0 = 0x9E3779B97F4A7C15ull ^ uint64_t{copySize};
+    uint64_t h1 = 0xBF58476D1CE4E5B9ull ^ titleAddr;
+    for (UINT off = 0u; off < copySize; off += kChunkBytes) {
+        const UINT n = (std::min)(kChunkBytes, copySize - off);
+        if (!descriptor_bridge_detail::SehCopyMemory(
+                chunk, reinterpret_cast<const void*>(static_cast<uintptr_t>(srcBase + off)), n)) {
+            if (off == 0u) {
+                const UINT64 alias = TranslateScarlettUmaAlias(titleAddr);
+                if (alias != 0ull && alias != titleAddr && alias <= UINT64_MAX - copySize &&
+                    descriptor_bridge_detail::SehCopyMemory(
+                        chunk, reinterpret_cast<const void*>(static_cast<uintptr_t>(alias)), n)) {
+                    srcBase = alias;
+                } else {
+                    return 0ull;
+                }
+            } else {
+                return 0ull;
+            }
+        }
+        UINT p = 0u;
+        for (; p + 16u <= n; p += 16u) {
+            uint64_t w0 = 0ull, w1 = 0ull;
+            std::memcpy(&w0, chunk + p, 8u);
+            std::memcpy(&w1, chunk + p + 8u, 8u);
+            h0 = std::rotl(h0 ^ w0, 27) * 0x9E3779B185EBCA87ull;
+            h1 = std::rotl(h1 + w1, 29) * 0xC2B2AE3D27D4EB4Full;
+        }
+        if (p < n) {
+            uint64_t tail0 = 0ull, tail1 = 0ull;
+            const UINT rem = n - p;
+            std::memcpy(&tail0, chunk + p, (std::min)(rem, 8u));
+            if (rem > 8u) {
+                std::memcpy(&tail1, chunk + p + 8u, rem - 8u);
+            }
+            h0 = std::rotl(h0 ^ tail0, 27) * 0x9E3779B185EBCA87ull;
+            h1 = std::rotl(h1 + tail1, 29) * 0xC2B2AE3D27D4EB4Full;
+        }
+    }
+    const uint64_t out = SplitMix64(h0 ^ SplitMix64(h1));
+    return (out == 0ull) ? 1ull : out;
 }
 
 bool ScarlettDescriptorBridge::StageUnalignedCbvToScratch(UINT64 srcAddr,

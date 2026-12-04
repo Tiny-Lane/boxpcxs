@@ -908,6 +908,55 @@ UINT ScarlettDescriptorBridge::CollectUavShadowsForGpuRange(
     return 0u;
 }
 
+UINT ScarlettDescriptorBridge::CollectDirectBindlessUavShadows(
+    ID3D12DescriptorHeap* visibleHeap,
+    std::vector<UavShadowEntry>& outEntries,
+    bool buffersOnly,
+    bool rawTwinOnly) const noexcept
+{
+    outEntries.clear();
+    if (!visibleHeap) return 0u;
+    if (rawTwinOnly) {
+        if (totalRawTwinShadowCount_.load(std::memory_order_acquire) <= 0) return 0u;
+    } else if (totalUavShadowCount_.load(std::memory_order_acquire) <= 0) {
+        return 0u;
+    }
+    BridgeSharedLockGuard lock(*this);
+    for (const Heap* heap : heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)]) {
+        if (!heap || heap->visible_.Get() != visibleHeap) continue;
+        if (rawTwinOnly) {
+            if (heap->rawTwinShadowCount_.load(std::memory_order_acquire) == 0u) return 0u;
+        } else if (heap->uavShadowCount_.load(std::memory_order_acquire) == 0u) {
+            return 0u;
+        }
+        const UINT directLimit = heap->DirectVisibleCount();
+        std::shared_lock heapLock(heap->heapMutex_);
+        const auto collectMap = [&](const std::unordered_map<UINT, UavShadowEntry>& shadowMap) {
+            for (const auto& kv : shadowMap) {
+                if (kv.first >= directLimit || !kv.second.shadowResource) continue;
+                if (rawTwinOnly && !kv.second.readOnly) continue;
+                if (buffersOnly) {
+                    const bool isBuf = (kv.second.copyByteSize > 0ull) ||
+                        (kv.second.sourceFormat == DXGI_FORMAT_UNKNOWN &&
+                         kv.second.shadowFormat == DXGI_FORMAT_UNKNOWN);
+                    if (!isBuf) continue;
+                }
+                outEntries.push_back(kv.second);
+            }
+        };
+        try {
+            if (!rawTwinOnly) {
+                collectMap(heap->uavShadowSlots_);
+            }
+            if (!heap->rawTwinShadowSlots_.empty()) {
+                collectMap(heap->rawTwinShadowSlots_);
+            }
+        } catch (const std::bad_alloc&) {}
+        return static_cast<UINT>(outEntries.size());
+    }
+    return 0u;
+}
+
 ScarlettDescriptorBridge::ScarlettDescriptorBridge(ID3D12Device* device)
     : device_(device)
 {
@@ -2091,12 +2140,26 @@ void ScarlettDescriptorBridge::Unregister(Heap* heap)
         }
         heap->shaderVisibleDeferredTexCounter_ = nullptr;
     }
-    if (heap && heap->bridgeUavShadowCounter_ != nullptr) {
+    if (heap && (heap->bridgeUavShadowCounter_ != nullptr ||
+                 heap->bridgeRawTwinShadowCounter_ != nullptr ||
+                 heap->bridgeRawTwinShadowEpoch_ != nullptr)) {
         std::unique_lock heapLock(heap->heapMutex_);
-        if (const uint32_t rem = heap->uavShadowCount_.exchange(0u, std::memory_order_acq_rel)) {
-            heap->bridgeUavShadowCounter_->fetch_sub(static_cast<int64_t>(rem), std::memory_order_release);
+        if (heap->bridgeRawTwinShadowCounter_ != nullptr) {
+            if (const uint32_t remRaw = heap->rawTwinShadowCount_.exchange(0u, std::memory_order_acq_rel)) {
+                heap->bridgeRawTwinShadowCounter_->fetch_sub(static_cast<int64_t>(remRaw), std::memory_order_release);
+                if (heap->bridgeRawTwinShadowEpoch_ != nullptr) {
+                    heap->bridgeRawTwinShadowEpoch_->fetch_add(1ull, std::memory_order_release);
+                }
+            }
+            heap->bridgeRawTwinShadowCounter_ = nullptr;
         }
-        heap->bridgeUavShadowCounter_ = nullptr;
+        heap->bridgeRawTwinShadowEpoch_ = nullptr;
+        if (heap->bridgeUavShadowCounter_ != nullptr) {
+            if (const uint32_t rem = heap->uavShadowCount_.exchange(0u, std::memory_order_acq_rel)) {
+                heap->bridgeUavShadowCounter_->fetch_sub(static_cast<int64_t>(rem), std::memory_order_release);
+            }
+            heap->bridgeUavShadowCounter_ = nullptr;
+        }
     }
     if (heap && heap->viewStripes_) {
         for (UINT s = 0u; s < kNativeViewStripeCount; ++s) {
@@ -2221,7 +2284,10 @@ void ScarlettDescriptorBridge::ClearInitialized(const Span& span) const
         span.heap->cpuRanges_[0].increment > 0u;
     {
         std::unique_lock<std::mutex> samplerLock;
-        if (isSampler) samplerLock = std::unique_lock<std::mutex>(samplerSyncMutex_);
+        if (isSampler) {
+            samplerLock = std::unique_lock<std::mutex>(samplerSyncMutex_);
+            span.heap->samplerMirrorHash0_.store(0ull, std::memory_order_release);
+        }
         if (zeroMirror) {
             const UINT64 bytes64 = UINT64{span.heap->cpuRanges_[0].increment} * span.count;
             if (bytes64 <= (std::numeric_limits<SIZE_T>::max)()) {
@@ -2480,7 +2546,23 @@ HRESULT ScarlettDescriptorBridge::WriteUavWithShadow(D3D12_CPU_DESCRIPTOR_HANDLE
 {
     BridgeSharedLockGuard lock(*this);
     const Span span = FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
-    if (!span.heap) return E_INVALIDARG;
+    if (!span.heap) {
+        if (!IsLooseWritableMirrorDestLocked(dest.ptr)) return E_INVALIDARG;
+        const UINT encodedStride = (encodedStrideOverride != 0u) ? encodedStrideOverride : ViewStride(desc);
+        CpuMirrorToken mirrorTok{};
+        if (!InternUavMirrorToken(
+                shadowEntry.shadowResource.Get(), counter, desc, encodedStride, mirrorTok, &shadowEntry)) {
+            return E_OUTOFMEMORY;
+        }
+        if (!descriptor_bridge_detail::SehCopyMemory(
+                reinterpret_cast<void*>(dest.ptr), &mirrorTok, sizeof(mirrorTok))) {
+            return E_INVALIDARG;
+        }
+        if (PhaseProfileRuntimeEnabled()) {
+            cpuMirrorStats_.xrayLooseMirrorWrites.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        return S_OK;
+    }
     if (!CanMirror(span)) return E_ACCESSDENIED;
     const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = span.heap->CpuAt(span.index);
     std::lock_guard viewLock(span.heap->ViewStripe(span.index).mutex);

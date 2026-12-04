@@ -314,11 +314,16 @@ public:
         if (!allocBytes || allocBytes > kMaxShadowTwinBytes) return nullptr;
         const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
                                          D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-        const D3D12_RESOURCE_STATES st = (shadowDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        const bool isBuf = (shadowDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+        const D3D12_RESOURCE_STATES st = isBuf
             ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         Microsoft::WRL::ComPtr<ID3D12Resource> created;
-        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &shadowDesc,
-                st, nullptr, IID_PPV_ARGS(created.GetAddressOf()))) || !created) {
+        const HRESULT createHr = isBuf
+            ? device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &shadowDesc,
+                st, nullptr, IID_PPV_ARGS(created.GetAddressOf()))
+            : pc_compat::CreateCommittedResourcePreferPackedHdrCast(*device, heap, D3D12_HEAP_FLAG_NONE, shadowDesc,
+                st, nullptr, shadowDesc.Format, IID_PPV_ARGS(created.GetAddressOf()));
+        if (FAILED(createHr) || !created) {
             return nullptr;
         }
         static_cast<void>(created->SetName(L"Scarlett UAV colour twin"));

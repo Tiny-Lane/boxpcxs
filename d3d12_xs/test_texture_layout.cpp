@@ -10,6 +10,7 @@
 #include <d3d12sdklayers.h>
 #include <d3dcompiler.h>
 #include "compute/rdna2_detile_cs.h"
+#include <array>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -1571,7 +1572,38 @@ static void CheckNeutralGrayGpuParity() {
     void* const reservePlacedPtr = ::VirtualAlloc(nullptr, 256u * 1024u, MEM_RESERVE, PAGE_NOACCESS);
     void* const reserveStreamPtr = ::VirtualAlloc(nullptr, 256u * 1024u, MEM_RESERVE, PAGE_NOACCESS);
     void* const commitPtr = ::VirtualAlloc(nullptr, 131072u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    CHECK(reservePlacedPtr != nullptr && reserveStreamPtr != nullptr && commitPtr != nullptr);
+    void* const commitZeroStreamPtr = ::VirtualAlloc(nullptr, 4096u * 1024u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(reservePlacedPtr != nullptr && reserveStreamPtr != nullptr &&
+          commitPtr != nullptr && commitZeroStreamPtr != nullptr);
+
+    D3D12_RESOURCE_DESC partialBc1Desc{};
+    partialBc1Desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    partialBc1Desc.Width = 512u;
+    partialBc1Desc.Height = 512u;
+    partialBc1Desc.DepthOrArraySize = 1u;
+    partialBc1Desc.MipLevels = 10u;
+    partialBc1Desc.Format = DXGI_FORMAT_BC1_UNORM;
+    partialBc1Desc.SampleDesc = {1u, 0u};
+    partialBc1Desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    pc_compat::ScarlettTextureLayout partialBc1Layout{};
+    CHECK(pc_compat::ComputeScarlettTextureLayout(partialBc1Desc, partialBc1Layout) == S_OK);
+    CHECK(partialBc1Layout.firstTailMip > 0u && partialBc1Layout.firstTailMip < partialBc1Layout.mipLevels);
+    CHECK(partialBc1Layout.MinResidentBytes() > 0u && partialBc1Layout.MinResidentBytes() < partialBc1Layout.totalSizeBytes);
+    for (UINT m = 0u; m < partialBc1Layout.firstTailMip; ++m) {
+        CHECK(partialBc1Layout.mips[m].offsetBytes >= partialBc1Layout.MinResidentBytes());
+    }
+    const size_t partialAllocBytes = (partialBc1Layout.totalSizeBytes + 65535u) & ~size_t{65535u};
+    void* const partialCommitPtr = ::VirtualAlloc(nullptr, partialAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(partialCommitPtr != nullptr);
+    {
+        // Populate ONLY the packed mip tail [0 .. MinResidentBytes) with solid-red BC1 blocks
+        // (RGB565 0xF800 > 0xF000, index 0 -> opaque red (255, 0, 0, 255)); leave top mips 0.
+        static constexpr uint8_t kBc1Red[8u] = {0x00u, 0xF8u, 0x00u, 0xF0u, 0x00u, 0x00u, 0x00u, 0x00u};
+        auto* dst = static_cast<uint8_t*>(partialCommitPtr);
+        for (size_t off = 0u; off + 8u <= partialBc1Layout.MinResidentBytes(); off += 8u) {
+            std::memcpy(dst + off, kBc1Red, 8u);
+        }
+    }
     UINT64 unmappedFreeVa = 0ull;
     for (UINT64 probe = 0x0000500000000000ull; probe < 0x0000600000000000ull; probe += 0x1000000ull) {
         MEMORY_BASIC_INFORMATION mbi{};
@@ -1592,6 +1624,9 @@ static void CheckNeutralGrayGpuParity() {
         }
         std::memset(p + 65536u, 0, 65536u);
     }
+
+    void* npPtr = nullptr;
+    void* npPlacedPtr = nullptr;
 
     {
         ComPtr<ID3D12CommandAllocator> alloc;
@@ -1777,20 +1812,21 @@ static void CheckNeutralGrayGpuParity() {
             rbBuf->Unmap(0u, &noWrite);
         };
 
-        auto writeRawTex2dSrv = [&](UINT slot, DXGI_FORMAT fmt, UINT width, UINT height,
-                                    UINT16 mips, UINT64 titleAddr) {
+        auto writeRawTex2dSrv = [&](UINT slot, DXGI_FORMAT resFmt, UINT width, UINT height,
+                                    UINT16 mips, UINT64 titleAddr,
+                                    DXGI_FORMAT viewFmt = DXGI_FORMAT_UNKNOWN) {
             D3D12_RESOURCE_DESC rdesc{};
             rdesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
             rdesc.Width = width;
             rdesc.Height = height;
             rdesc.DepthOrArraySize = 1u;
             rdesc.MipLevels = mips;
-            rdesc.Format = fmt;
+            rdesc.Format = resFmt;
             rdesc.SampleDesc = {1u, 0u};
             rdesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
             alignas(8) uint8_t rawView[64u]{};
             D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-            srv.Format = fmt;
+            srv.Format = (viewFmt != DXGI_FORMAT_UNKNOWN) ? viewFmt : resFmt;
             srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             srv.Texture2D = {0u, mips, 0u, 0.0f};
@@ -1936,6 +1972,287 @@ static void CheckNeutralGrayGpuParity() {
             CHECK(vals[0] == 0u && vals[1] == 0u && vals[2] == 0u && vals[3] == 0u);
         }
 
+        // 5) Committed (MEM_COMMIT) all-zero streaming/BC textures (Reserved multi-mip BC7,
+        //    typeless BC5_TYPELESS/BC5_UNORM view hint, and non-Reserved 1-mip BC7) seed neutral gray.
+        {
+            uint32_t vals[7]{};
+            const UINT64 zBase = reinterpret_cast<UINT64>(commitZeroStreamPtr);
+
+            const UINT commitZeroBc7MipsSlot = nextSlot++;
+            writeRawTex2dSrv(commitZeroBc7MipsSlot, DXGI_FORMAT_BC7_UNORM, 256u, 256u, 9u, zBase);
+            runSample(commitZeroBc7MipsSlot, vals);
+            assertNeutralGrayRgb("mem_commit_zero_BC7_reserved", vals);
+
+            const UINT commitZeroBc5TypelessSlot = nextSlot++;
+            writeRawTex2dSrv(commitZeroBc5TypelessSlot, DXGI_FORMAT_BC5_TYPELESS, 256u, 256u, 9u,
+                             zBase + 262144ull, DXGI_FORMAT_BC5_UNORM);
+            runSample(commitZeroBc5TypelessSlot, vals);
+            if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
+                std::fprintf(stderr, "CheckNeutralGrayGpuParity[mem_commit_zero_BC5_TYPELESS]: rg=(%u,%u)\n",
+                             vals[0], vals[1]);
+            }
+            CHECK(vals[0] >= 126u && vals[0] <= 130u);
+            CHECK(vals[1] >= 126u && vals[1] <= 130u);
+
+            const UINT commitZeroBc7SingleSlot = nextSlot++;
+            writeRawTex2dSrv(commitZeroBc7SingleSlot, DXGI_FORMAT_BC7_UNORM, 256u, 256u, 1u,
+                             zBase + 524288ull);
+            runSample(commitZeroBc7SingleSlot, vals);
+            assertNeutralGrayRgb("mem_commit_zero_BC7_1mip", vals);
+
+            const UINT commitZeroRg8SmallSlot = nextSlot++;
+            writeRawTex2dSrv(commitZeroRg8SmallSlot, DXGI_FORMAT_R8G8_UNORM, 32u, 32u, 1u,
+                             zBase + 655360ull);
+            runSample(commitZeroRg8SmallSlot, vals);
+            if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
+                std::fprintf(stderr, "CheckNeutralGrayGpuParity[mem_commit_zero_RG8_small]: rg=(%u,%u)\n",
+                             vals[0], vals[1]);
+            }
+            CHECK(vals[0] >= 126u && vals[0] <= 130u);
+            CHECK(vals[1] >= 126u && vals[1] <= 130u);
+
+            const UINT commitZeroBc1SmallSlot = nextSlot++;
+            writeRawTex2dSrv(commitZeroBc1SmallSlot, DXGI_FORMAT_BC1_UNORM, 32u, 32u, 1u,
+                             zBase + 720896ull);
+            runSample(commitZeroBc1SmallSlot, vals);
+            assertNeutralGrayRgb("mem_commit_zero_BC1_small_1mip", vals);
+        }
+
+        // 6) Committed partial-zero multi-mip BC1 streaming texture (all-zero top mips,
+        //    solid-red mip tail) clamps MinLOD to the resident tail instead of exposing (0,0,0).
+        {
+            uint32_t vals[7]{};
+            const UINT partialSlot = nextSlot++;
+            writeRawTex2dSrv(partialSlot, DXGI_FORMAT_BC1_UNORM, 512u, 512u, 10u,
+                             reinterpret_cast<UINT64>(partialCommitPtr));
+            runSample(partialSlot, vals);
+            if (!(vals[0] >= 245u && vals[1] <= 10u && vals[2] <= 10u && vals[3] == 255u)) {
+                std::fprintf(stderr, "CheckNeutralGrayGpuParity[partial_zero_top_mips_BC1]: rgba=(%u,%u,%u,%u)\n",
+                             vals[0], vals[1], vals[2], vals[3]);
+            }
+            CHECK(vals[0] >= 245u && vals[1] <= 10u && vals[2] <= 10u && vals[3] == 255u);
+        }
+
+        // 7) Placed non-RT/DS BC7 texture over committed all-zero RAM (UploadInitialUmaCpuContents)
+        //    seeds neutral mid-gray instead of leaving (0,0,0,0) before async XCRDAPI writes arrive.
+        {
+            D3D12_RESOURCE_DESC placedBc7Desc{};
+            placedBc7Desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            placedBc7Desc.Width = 256ull;
+            placedBc7Desc.Height = 256u;
+            placedBc7Desc.DepthOrArraySize = 1u;
+            placedBc7Desc.MipLevels = 9u;
+            placedBc7Desc.Format = DXGI_FORMAT_BC7_UNORM;
+            placedBc7Desc.SampleDesc = {1u, 0u};
+            placedBc7Desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            placedBc7Desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            ComPtr<ID3D12Resource> placedBc7;
+            CHECK(SUCCEEDED(createPlacedX(
+                rawDev, reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(commitZeroStreamPtr) + 786432ull,
+                &placedBc7Desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                IID_PPV_ARGS(placedBc7.GetAddressOf()))) && placedBc7);
+            D3D12_SHADER_RESOURCE_VIEW_DESC placedBc7Srv{};
+            placedBc7Srv.Format = DXGI_FORMAT_BC7_UNORM;
+            placedBc7Srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            placedBc7Srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            placedBc7Srv.Texture2D = {0u, 9u, 0u, 0.0f};
+            const UINT placedBc7Slot = nextSlot++;
+            createSrv(rawDev, placedBc7.Get(), &placedBc7Srv, visCpuAt(placedBc7Slot));
+            uint32_t vals[7]{};
+            runSample(placedBc7Slot, vals);
+            assertNeutralGrayRgb("placed_commit_zero_BC7", vals);
+
+            // Placed BC5_TYPELESS and BC4_TYPELESS (typeless desc, no typed view hint at creation):
+            // ResolveNeutralGrayCopyFormat must default to BC5_UNORM / BC4_UNORM so placed YCbCr
+            // chroma and octahedral atlases seed neutral gray instead of reading (0,0) -> neon green.
+            D3D12_RESOURCE_DESC placedBc5Desc = placedBc7Desc;
+            placedBc5Desc.Format = DXGI_FORMAT_BC5_TYPELESS;
+            ComPtr<ID3D12Resource> placedBc5;
+            CHECK(SUCCEEDED(createPlacedX(
+                rawDev, reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(commitZeroStreamPtr) + 1024ull * 1024ull,
+                &placedBc5Desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                IID_PPV_ARGS(placedBc5.GetAddressOf()))) && placedBc5);
+            D3D12_SHADER_RESOURCE_VIEW_DESC placedBc5Srv = placedBc7Srv;
+            placedBc5Srv.Format = DXGI_FORMAT_BC5_UNORM;
+            const UINT placedBc5Slot = nextSlot++;
+            createSrv(rawDev, placedBc5.Get(), &placedBc5Srv, visCpuAt(placedBc5Slot));
+            runSample(placedBc5Slot, vals);
+            if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
+                std::fprintf(stderr, "CheckNeutralGrayGpuParity[placed_commit_zero_BC5_TYPELESS]: rg=(%u,%u)\n",
+                             vals[0], vals[1]);
+            }
+            CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
+
+            D3D12_RESOURCE_DESC placedBc4Desc = placedBc7Desc;
+            placedBc4Desc.Format = DXGI_FORMAT_BC4_TYPELESS;
+            ComPtr<ID3D12Resource> placedBc4;
+            CHECK(SUCCEEDED(createPlacedX(
+                rawDev, reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(commitZeroStreamPtr) + 1280ull * 1024ull,
+                &placedBc4Desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                IID_PPV_ARGS(placedBc4.GetAddressOf()))) && placedBc4);
+            D3D12_SHADER_RESOURCE_VIEW_DESC placedBc4Srv = placedBc7Srv;
+            placedBc4Srv.Format = DXGI_FORMAT_BC4_UNORM;
+            const UINT placedBc4Slot = nextSlot++;
+            createSrv(rawDev, placedBc4.Get(), &placedBc4Srv, visCpuAt(placedBc4Slot));
+            runSample(placedBc4Slot, vals);
+            if (!(vals[0] >= 126u && vals[0] <= 130u)) {
+                std::fprintf(stderr, "CheckNeutralGrayGpuParity[placed_commit_zero_BC4_TYPELESS]: r=%u\n",
+                             vals[0]);
+            }
+            CHECK(vals[0] >= 126u && vals[0] <= 130u);
+        }
+
+        // 8) Multi-pattern async neutral-gray burst: queue 8 distinct-format placed textures
+        //    back-to-back without any intermediate CPU flush, then verify cross-queue GPU ordering
+        //    delivers exact neutral gray for every format (zero staging overwrite or race).
+        {
+            struct AsyncBurstCase {
+                DXGI_FORMAT resFmt;
+                DXGI_FORMAT srvFmt;
+                UINT channels;
+                const char* label;
+            };
+            const AsyncBurstCase cases[] = {
+                {DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM, 4u, "async_burst_BC7_0"},
+                {DXGI_FORMAT_BC5_TYPELESS, DXGI_FORMAT_BC5_UNORM, 2u, "async_burst_BC5_TYPELESS"},
+                {DXGI_FORMAT_BC4_TYPELESS, DXGI_FORMAT_BC4_UNORM, 1u, "async_burst_BC4_TYPELESS"},
+                {DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM, 4u, "async_burst_BC1"},
+                {DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8_UNORM, 2u, "async_burst_RG8"},
+                {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, 4u, "async_burst_RGBA8"},
+                {DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM, 4u, "async_burst_BC3"},
+                {DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM, 4u, "async_burst_BC7_TYPELESS"},
+            };
+            constexpr size_t kBurstCount = sizeof(cases) / sizeof(cases[0]);
+            ComPtr<ID3D12Resource> burstRes[kBurstCount];
+            UINT burstSlots[kBurstCount]{};
+            for (size_t i = 0u; i < kBurstCount; ++i) {
+                D3D12_RESOURCE_DESC bd{};
+                bd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                bd.Width = 64ull;
+                bd.Height = 64u;
+                bd.DepthOrArraySize = 1u;
+                bd.MipLevels = 7u;
+                bd.Format = cases[i].resFmt;
+                bd.SampleDesc = {1u, 0u};
+                bd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                bd.Flags = D3D12_RESOURCE_FLAG_NONE;
+                const UINT64 va = reinterpret_cast<UINT64>(commitZeroStreamPtr) +
+                    (1536ull + static_cast<UINT64>(i) * 256ull) * 1024ull;
+                CHECK(SUCCEEDED(createPlacedX(
+                    rawDev, va, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                    IID_PPV_ARGS(burstRes[i].GetAddressOf()))) && burstRes[i]);
+                D3D12_SHADER_RESOURCE_VIEW_DESC bsrv{};
+                bsrv.Format = cases[i].srvFmt;
+                bsrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                bsrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                bsrv.Texture2D = {0u, 7u, 0u, 0.0f};
+                burstSlots[i] = nextSlot++;
+                createSrv(rawDev, burstRes[i].Get(), &bsrv, visCpuAt(burstSlots[i]));
+            }
+            for (size_t i = 0u; i < kBurstCount; ++i) {
+                uint32_t vals[7]{};
+                runSample(burstSlots[i], vals);
+                if (cases[i].channels == 4u) {
+                    assertNeutralGrayRgb(cases[i].label, vals);
+                } else if (cases[i].channels == 2u) {
+                    CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
+                } else {
+                    CHECK(vals[0] >= 126u && vals[0] <= 130u);
+                }
+            }
+        }
+
+        // 9) Non-pow2 300x300 9-mip BC7 streaming texture with all-zero mip 0 and solid-red
+        //    mips [1..8] (mip 1 is 150x150, non-multiple-of-4 BC): verifies neither Reserved
+        //    Resource streaming nor placed non-Reserved creation exposes zero mip 0 as neon green.
+        {
+            D3D12_RESOURCE_DESC npDesc{};
+            npDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            npDesc.Width = 300ull;
+            npDesc.Height = 300u;
+            npDesc.DepthOrArraySize = 1u;
+            npDesc.MipLevels = 9u;
+            npDesc.Format = DXGI_FORMAT_BC7_UNORM;
+            npDesc.SampleDesc = {1u, 0u};
+            npDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            npDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            pc_compat::ScarlettTextureLayout npLayout{};
+            CHECK(pc_compat::ComputeScarlettTextureLayout(npDesc, npLayout) == S_OK);
+            CHECK(!npLayout.mips[0].inMipTail && npLayout.mips[0].offsetBytes > 0u &&
+                  npLayout.mips[0].offsetBytes >= npLayout.MinResidentBytes());
+            const size_t npAllocBytes = (npLayout.totalSizeBytes + 65535u) & ~size_t{65535u};
+            npPtr = ::VirtualAlloc(nullptr, npAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            CHECK(npPtr != nullptr);
+
+            // BC7 Mode 6 solid red: R0=R1=127, G0=G1=0, B0=B1=0, A0=A1=127, P0=P1=1 -> (255, 1, 1, 255).
+            std::array<uint8_t, 16u> bc7Red{};
+            UINT bitPos = 0u;
+            const auto writeBits = [&](uint32_t value, UINT count) noexcept {
+                for (UINT b = 0u; b < count; ++b, ++bitPos) {
+                    if ((value >> b) & 1u) {
+                        bc7Red[bitPos >> 3u] = static_cast<uint8_t>(bc7Red[bitPos >> 3u] | (1u << (bitPos & 7u)));
+                    }
+                }
+            };
+            writeBits(0x40u, 7u);
+            writeBits(127u, 7u); writeBits(127u, 7u);
+            writeBits(0u, 7u);   writeBits(0u, 7u);
+            writeBits(0u, 7u);   writeBits(0u, 7u);
+            writeBits(127u, 7u); writeBits(127u, 7u);
+            writeBits(1u, 1u);   writeBits(1u, 1u);
+
+            auto* dst = static_cast<uint8_t*>(npPtr);
+            for (size_t off = 0u; off + 16u <= npLayout.mips[0].offsetBytes; off += 16u) {
+                std::memcpy(dst + off, bc7Red.data(), 16u);
+            }
+
+            // (a) Raw UMA streaming path (Reserved on Tier 2+, partialZeroHeadSplit fallback otherwise):
+            //     must sample either solid red mip 1 or neutral gray mip 0, NEVER (0,0,0) green.
+            const UINT npRawSlot = nextSlot++;
+            writeRawTex2dSrv(npRawSlot, DXGI_FORMAT_BC7_UNORM, 300u, 300u, 9u,
+                             reinterpret_cast<UINT64>(npPtr));
+            uint32_t vals[7]{};
+            runSample(npRawSlot, vals);
+            const bool isRed = (vals[0] >= 245u && vals[1] <= 10u && vals[2] <= 10u && vals[3] == 255u);
+            const bool isGray = (vals[0] >= 120u && vals[0] <= 136u &&
+                                 vals[1] >= 120u && vals[1] <= 136u &&
+                                 vals[2] >= 120u && vals[2] <= 136u);
+            if (!isRed && !isGray) {
+                std::fprintf(stderr, "CheckNeutralGrayGpuParity[nonpow2_300_BC7_raw]: rgba=(%u,%u,%u,%u)\n",
+                             vals[0], vals[1], vals[2], vals[3]);
+            }
+            CHECK(isRed || isGray);
+
+            // (b) Placed resource path at a distinct VA: mip 0 must be seeded neutral gray while
+            //     mips [1..8] carry solid red (never zero-overwritten).
+            npPlacedPtr = ::VirtualAlloc(nullptr, npAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            CHECK(npPlacedPtr != nullptr);
+            std::memcpy(npPlacedPtr, npPtr, npLayout.mips[0].offsetBytes);
+            ComPtr<ID3D12Resource> npPlaced;
+            CHECK(SUCCEEDED(createPlacedX(
+                rawDev, reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(npPlacedPtr),
+                &npDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                IID_PPV_ARGS(npPlaced.GetAddressOf()))) && npPlaced);
+            D3D12_SHADER_RESOURCE_VIEW_DESC npSrv{};
+            npSrv.Format = DXGI_FORMAT_BC7_UNORM;
+            npSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            npSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            npSrv.Texture2D = {0u, 9u, 0u, 0.0f};
+            const UINT npPlacedSlot = nextSlot++;
+            createSrv(rawDev, npPlaced.Get(), &npSrv, visCpuAt(npPlacedSlot));
+            runSample(npPlacedSlot, vals);
+            assertNeutralGrayRgb("nonpow2_300_BC7_placed_mip0", vals);
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC npSrvMip1 = npSrv;
+            npSrvMip1.Texture2D = {1u, 8u, 0u, 0.0f};
+            const UINT npPlacedMip1Slot = nextSlot++;
+            createSrv(rawDev, npPlaced.Get(), &npSrvMip1, visCpuAt(npPlacedMip1Slot));
+            runSample(npPlacedMip1Slot, vals);
+            CHECK(vals[0] >= 245u && vals[1] <= 10u && vals[2] <= 10u && vals[3] == 255u);
+
+            npPlaced.Reset();
+        }
+
         clRelease(rawList);
     }
 
@@ -1943,7 +2260,79 @@ static void CheckNeutralGrayGpuParity() {
     CHECK(::VirtualFree(reservePlacedPtr, 0u, MEM_RELEASE) != FALSE);
     CHECK(::VirtualFree(reserveStreamPtr, 0u, MEM_RELEASE) != FALSE);
     CHECK(::VirtualFree(commitPtr, 0u, MEM_RELEASE) != FALSE);
-    std::puts("PASS: real-GPU neutral mid-gray placeholders, deferred textures, and MEM_RESERVE streaming tails eliminate YCbCr green");
+    CHECK(::VirtualFree(commitZeroStreamPtr, 0u, MEM_RELEASE) != FALSE);
+    CHECK(::VirtualFree(partialCommitPtr, 0u, MEM_RELEASE) != FALSE);
+    CHECK(::VirtualFree(npPlacedPtr, 0u, MEM_RELEASE) != FALSE);
+    CHECK(::VirtualFree(npPtr, 0u, MEM_RELEASE) != FALSE);
+    std::puts("PASS: real-GPU neutral mid-gray placeholders, deferred textures, committed-zero/partial-zero BC streaming, and MEM_RESERVE tails eliminate YCbCr green");
+}
+
+static void CheckPhase14DecodeAndResidencyHelpers() {
+    using namespace pc_compat;
+
+    // 1) Multi-64 KiB QueryUmaRangeStateFastCached + QueryDirectPhysicalSpanCached safety.
+    constexpr size_t kCommitSpan = 256u * 1024u;
+    void* const commitMem = ::VirtualAlloc(nullptr, kCommitSpan, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void* const reserveMem = ::VirtualAlloc(nullptr, 128u * 1024u, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(commitMem != nullptr && reserveMem != nullptr);
+    const UINT64 commitVa = reinterpret_cast<UINT64>(commitMem);
+    const UINT64 reserveVa = reinterpret_cast<UINT64>(reserveMem);
+
+    const auto probe192k = srv_backing::QueryUmaRangeStateFastCached(commitVa, 192u * 1024u);
+    CHECK(probe192k.readable && probe192k.state == MEM_COMMIT && probe192k.cpuVa == commitVa);
+    const auto probeStraddle = srv_backing::QueryUmaRangeStateFastCached(commitVa + 4096ull, 131072u);
+    CHECK(probeStraddle.readable && probeStraddle.state == MEM_COMMIT &&
+          probeStraddle.cpuVa == commitVa + 4096ull);
+    const auto probeRes = srv_backing::QueryUmaRangeStateFastCached(reserveVa, 128u * 1024u);
+    CHECK(!probeRes.readable);
+    const auto physSpan = srv_backing::QueryDirectPhysicalSpanCached(commitVa, 4096u);
+    CHECK(!physSpan.Valid());
+
+    CHECK(::VirtualFree(commitMem, 0u, MEM_RELEASE) != FALSE);
+    CHECK(::VirtualFree(reserveMem, 0u, MEM_RELEASE) != FALSE);
+
+    // 2) ReadResidentMipsIntoBuffer reports exact firstNonZeroMip so zero-padded top mips
+    //    never overwrite neutral-gray-seeded top mips during partial streaming uploads.
+    //    512x512 10-mip BC7 has mip 0 (256 KiB) and mip 1 (64 KiB) outside the mip tail
+    //    and firstTailMip == 2 (128x128 = 16 KiB packed tail).
+    D3D12_RESOURCE_DESC bc7Desc{};
+    bc7Desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    bc7Desc.Width = 512ull;
+    bc7Desc.Height = 512u;
+    bc7Desc.DepthOrArraySize = 1u;
+    bc7Desc.MipLevels = 10u;
+    bc7Desc.Format = DXGI_FORMAT_BC7_UNORM;
+    bc7Desc.SampleDesc = {1u, 0u};
+    bc7Desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    ScarlettTextureLayout bc7Lay{};
+    CHECK(ComputeScarlettTextureLayout(bc7Desc, bc7Lay) == S_OK);
+    CHECK(bc7Lay.firstTailMip > 1u && bc7Lay.firstTailMip < bc7Lay.mipLevels);
+
+    const size_t allocBytes = (bc7Lay.totalSizeBytes + 65535u) & ~size_t{65535u};
+    void* const texMem = ::VirtualAlloc(nullptr, allocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(texMem != nullptr);
+    auto* bytes = static_cast<uint8_t*>(texMem);
+
+    // Populate ONLY packed mip tail [0 .. MinResidentBytes): firstNonZeroMip must equal firstTailMip.
+    std::memset(bytes, 0x5Au, bc7Lay.MinResidentBytes());
+    std::vector<std::byte> residentBuf;
+    bool anyNonZero = false;
+    UINT firstNonZeroMip = UINT_MAX;
+    CHECK(srv_backing::ReadResidentMipsIntoBuffer(
+        bc7Lay, reinterpret_cast<UINT64>(texMem), 0u, residentBuf, anyNonZero, &firstNonZeroMip));
+    CHECK(anyNonZero && firstNonZeroMip == bc7Lay.firstTailMip);
+
+    // Also populate mip 1 (leaving mip 0 all-zero): firstNonZeroMip must drop to 1.
+    const auto& m1 = bc7Lay.mips[1];
+    CHECK(!m1.inMipTail && m1.offsetBytes + bc7Lay.SubresourceBytes(m1) <= bc7Lay.totalSizeBytes);
+    std::memset(bytes + m1.offsetBytes, 0xA5u, bc7Lay.SubresourceBytes(m1));
+    firstNonZeroMip = UINT_MAX;
+    CHECK(srv_backing::ReadResidentMipsIntoBuffer(
+        bc7Lay, reinterpret_cast<UINT64>(texMem), 0u, residentBuf, anyNonZero, &firstNonZeroMip));
+    CHECK(anyNonZero && firstNonZeroMip == 1u);
+
+    CHECK(::VirtualFree(texMem, 0u, MEM_RELEASE) != FALSE);
+    std::puts("PASS: multi-64KiB cached UMA range probes and ReadResidentMipsIntoBuffer exact firstNonZeroMip");
 }
 
 int main(int argc, char** argv) {
@@ -1951,6 +2340,7 @@ int main(int argc, char** argv) {
     CheckMultiRegionUmaIntervalCache();
     CheckStreamingDigest();
     CheckSparseResidentVolume();
+    CheckPhase14DecodeAndResidencyHelpers();
     using namespace pc_compat;
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -2340,6 +2730,134 @@ int main(int argc, char** argv) {
                 baseVa, 0u, probedBase, resolvedVa, anyMapped, nullptr, foreignFn, &blockAllTop);
             CHECK(anyMapped && (!IsMipOnDemandEnabled() || probedBase == streamLay.firstTailMip));
 
+            // FindFirstNonZeroCommittedBaseMip skips committed-but-all-zero top mips cleanly.
+            {
+                std::vector<std::byte> zeroStream(streamLay.totalSizeBytes, std::byte{0});
+                const UINT64 zVa = reinterpret_cast<UINT64>(zeroStream.data());
+                UINT nzBase = 99u;
+                UINT64 nzHeld = 0ull;
+                CHECK(!FindFirstNonZeroCommittedBaseMip(
+                    streamLay, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1024u, 1024u, true,
+                    zVa, 0u, nzBase, &nzHeld));
+
+                // Populate only the packed mip tail -> clamps to firstTailMip.
+                zeroStream[0] = std::byte{0x7Fu};
+                CHECK(FindFirstNonZeroCommittedBaseMip(
+                    streamLay, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1024u, 1024u, true,
+                    zVa, 0u, nzBase, &nzHeld));
+                CHECK(nzBase == streamLay.firstTailMip && nzHeld >= streamLay.MinResidentBytes());
+
+                // Populate mip 2 while mips 0..1 stay zero -> advances cleanly to mip 2.
+                zeroStream[streamLay.mips[2].offsetBytes] = std::byte{0x55u};
+                CHECK(FindFirstNonZeroCommittedBaseMip(
+                    streamLay, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1024u, 1024u, true,
+                    zVa, 0u, nzBase, &nzHeld));
+                CHECK(nzBase == 2u);
+
+                // Populate mip 0 -> full resolution mip 0.
+                zeroStream[streamLay.mips[0].offsetBytes] = std::byte{0xAAu};
+                CHECK(FindFirstNonZeroCommittedBaseMip(
+                    streamLay, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1024u, 1024u, true,
+                    zVa, 0u, nzBase, &nzHeld));
+                CHECK(nzBase == 0u && nzHeld == streamLay.totalSizeBytes);
+
+                // Non-pow2 BC texture (300x300, mip 1 = 150x150 not %4):
+                // alignBaseMipForClamp=true walks back to mip 0 for mip-clamped resources,
+                // while alignBaseMipForClamp=false preserves exact mip 1 for Placed/Reserved
+                // resources so mip 0 is seeded neutral gray rather than left all-zero.
+                D3D12_RESOURCE_DESC np2Desc{};
+                np2Desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                np2Desc.Width = 300ull;
+                np2Desc.Height = 300u;
+                np2Desc.DepthOrArraySize = 1u;
+                np2Desc.MipLevels = 9u;
+                np2Desc.Format = DXGI_FORMAT_BC7_UNORM;
+                np2Desc.SampleDesc = {1u, 0u};
+                np2Desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                ScarlettTextureLayout np2Lay{};
+                CHECK(ComputeScarlettTextureLayout(np2Desc, np2Lay) == S_OK && np2Lay.firstTailMip > 1u);
+                std::vector<std::byte> np2Mem(np2Lay.totalSizeBytes, std::byte{0});
+                np2Mem[np2Lay.mips[1].offsetBytes] = std::byte{0x5Au};
+                const UINT64 np2Va = reinterpret_cast<UINT64>(np2Mem.data());
+                UINT alignedBase = 99u;
+                UINT exactBase = 99u;
+                CHECK(FindFirstNonZeroCommittedBaseMip(
+                    np2Lay, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 300u, 300u, true,
+                    np2Va, 0u, alignedBase, nullptr, /*alignBaseMipForClamp=*/true));
+                CHECK(FindFirstNonZeroCommittedBaseMip(
+                    np2Lay, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 300u, 300u, true,
+                    np2Va, 0u, exactBase, nullptr, /*alignBaseMipForClamp=*/false));
+                CHECK(alignedBase == 0u && exactBase == 1u);
+            }
+
+            // Stand-in bit-copy guard, bidirectional alias twin guard, and 4-lane RGB9E5 stand-in swizzle.
+            {
+                CHECK(IsIncompatibleStandInBitCopy(
+                    DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_UNKNOWN,
+                    DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_UNKNOWN));
+                CHECK(IsIncompatibleStandInBitCopy(
+                    DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_UNKNOWN,
+                    DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_UNKNOWN));
+                CHECK(IsIncompatibleStandInBitCopy(
+                    DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT));
+                CHECK(IsIncompatibleStandInBitCopy(
+                    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT,
+                    DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP));
+                CHECK(IsIncompatibleStandInBitCopy(
+                    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B4G4R4A4_UNORM,
+                    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT));
+                CHECK(!IsIncompatibleStandInBitCopy(
+                    DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT));
+                CHECK(!IsIncompatibleStandInBitCopy(
+                    DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT,
+                    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT));
+                CHECK(!IsIncompatibleStandInBitCopy(
+                    DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                    DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP));
+                CHECK(!IsIncompatibleStandInBitCopy(
+                    DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM,
+                    DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32G32B32A32_UINT));
+
+                CHECK(!NeedsCrossFormatGpuAliasTwin(
+                    DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                    DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 1u, true));
+                CHECK(!NeedsCrossFormatGpuAliasTwin(
+                    DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_R11G11B10_FLOAT,
+                    DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 1u, true));
+                CHECK(NeedsCrossFormatGpuAliasTwin(
+                    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                    DXGI_FORMAT_R32_UINT, 1u, true));
+
+                const UINT swizzleWithAlphaInRAndA = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
+                    D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3,
+                    D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
+                    D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1,
+                    D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3);
+                const UINT expectedSwizzle = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
+                    D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1,
+                    D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
+                    D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1,
+                    D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1);
+                for (DXGI_FORMAT standInFmt : {DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT}) {
+                    D3D12_RESOURCE_DESC hdrRes{};
+                    hdrRes.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                    hdrRes.Width = 64u;
+                    hdrRes.Height = 64u;
+                    hdrRes.DepthOrArraySize = 1u;
+                    hdrRes.MipLevels = 1u;
+                    hdrRes.Format = standInFmt;
+                    hdrRes.SampleDesc = {1u, 0u};
+                    D3D12_SHADER_RESOURCE_VIEW_DESC outSrv{};
+                    BuildTextureSrvDesc(
+                        hdrRes, standInFmt, D3D12_SRV_DIMENSION_TEXTURE2D, swizzleWithAlphaInRAndA,
+                        0u, 1u, 0u, 1u, nullptr, outSrv, DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
+                    CHECK(outSrv.Format == standInFmt);
+                    CHECK(outSrv.Shader4ComponentMapping == expectedSwizzle);
+                }
+            }
+
             // Real D3D12 Tier 2+ Reserved Resource 64 KiB tiled streaming lifecycle.
             D3D12_FEATURE_DATA_D3D12_OPTIONS d3dOpts{};
             const bool hasTier2 = SUCCEEDED(dev->CheckFeatureSupport(
@@ -2382,6 +2900,24 @@ int main(int argc, char** argv) {
                     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
                     D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
                 CHECK(SUCCEEDED(dev->CreateCommandQueue(&cqd, IID_PPV_ARGS(consumerQueue.GetAddressOf()))));
+
+                // Auxiliary queue-wait hook must fire on QueueGpuWaitLatest and
+                // QueueGpuWaitForResource even before any Reserved texture is created.
+                {
+                    static ID3D12CommandQueue* s_lastAuxQueue = nullptr;
+                    static UINT s_auxWaitCalls = 0u;
+                    s_lastAuxQueue = nullptr;
+                    s_auxWaitCalls = 0u;
+                    tilePool.RegisterAuxiliaryQueueWait([](ID3D12CommandQueue* q) noexcept {
+                        s_lastAuxQueue = q;
+                        ++s_auxWaitCalls;
+                    });
+                    CHECK(SUCCEEDED(tilePool.QueueGpuWaitLatest(consumerQueue.Get())));
+                    CHECK(s_auxWaitCalls == 1u && s_lastAuxQueue == consumerQueue.Get());
+                    CHECK(SUCCEEDED(tilePool.QueueGpuWaitForResource(nullptr, consumerQueue.Get())));
+                    CHECK(s_auxWaitCalls == 2u && s_lastAuxQueue == consumerQueue.Get());
+                    tilePool.RegisterAuxiliaryQueueWait(nullptr);
+                }
 
                 Microsoft::WRL::ComPtr<ID3D12Resource> reservedTex;
                 UINT mappedBase = 0u, tailBase = 0u;
