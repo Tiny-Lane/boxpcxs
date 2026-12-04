@@ -1220,6 +1220,135 @@ static void CheckUnalignedRawShadowGpuParity() {
             CHECK(pass2[16u + k] == (0xBEEF0000u | (7u + k)));
         }
 
+        // Pass 3: overflow ring heap (1,000,000 logical descriptors -> dynamicPool_ splits
+        // directLimit to 606,783, so slots >= 700,000 are guaranteed overflow slots >= directLimit)
+        // exercising:
+        // (a) OverflowDescriptorCache miss + cross-slot ring-buffer content-keyed hit,
+        // (b) live GPU source mutation coherence on cached overflow shadow entries, and
+        // (c) >512 simultaneous unaligned raw buffer shadows (600 distinct unaligned offsets)
+        //     in the 16-shard 4,096-entry UnalignedRawBufferShadowPool.
+        {
+            const D3D12_DESCRIPTOR_HEAP_DESC ovHeapDesc{
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_2,
+                D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+            ComPtr<IUnknown> ovHeapUnk;
+            CHECK(SUCCEEDED(createDescHeap(rawDev, &ovHeapDesc, __uuidof(ID3D12DescriptorHeap),
+                                           reinterpret_cast<void**>(ovHeapUnk.GetAddressOf()))) && ovHeapUnk);
+            const FARPROC* ovHeapVt = *reinterpret_cast<const FARPROC* const*>(ovHeapUnk.Get());
+            const SIZE_T ovCpuStart = std::bit_cast<HeapCpuStartFn>(ovHeapVt[9])(ovHeapUnk.Get());
+            const UINT64 ovGpuStart = std::bit_cast<HeapGpuStartFn>(ovHeapVt[10])(ovHeapUnk.Get());
+            CHECK(ovCpuStart != 0u && ovGpuStart != 0ull);
+            const auto ovCpuAt = [&](UINT s) noexcept {
+                return D3D12_CPU_DESCRIPTOR_HANDLE{ovCpuStart + SIZE_T{s} * inc};
+            };
+            const auto ovGpuAt = [&](UINT s) noexcept {
+                return ovGpuStart + UINT64{s} * inc;
+            };
+            auto writeOvOutUav = [&](UINT slot, UINT firstElem, UINT numElems) {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+                uav.Format = DXGI_FORMAT_R32_UINT;
+                uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                uav.Buffer.FirstElement = firstElem;
+                uav.Buffer.NumElements = numElems;
+                createUav(rawDev, outBuf.Get(), nullptr, &uav, ovCpuAt(slot));
+            };
+
+            // Copy identical unaligned raw SRV (offset 28) and 12B typed SRV (offset 12)
+            // into two disjoint overflow slots to verify cross-slot content-keyed reuse.
+            constexpr UINT kOvSlotRawA = 700000u;
+            constexpr UINT kOvSlotRawB = 700100u;
+            constexpr UINT kOvSlotTypA = 700002u;
+            constexpr UINT kOvSlotTypB = 700102u;
+            copyDescSimple(rawDev, 1u, ovCpuAt(kOvSlotRawA), cpuAt(0u), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            copyDescSimple(rawDev, 1u, ovCpuAt(kOvSlotRawB), cpuAt(0u), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            copyDescSimple(rawDev, 1u, ovCpuAt(kOvSlotTypA), cpuAt(1u), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            copyDescSimple(rawDev, 1u, ovCpuAt(kOvSlotTypB), cpuAt(1u), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            writeOvOutUav(kOvSlotRawA + 1u, 0u, 16u);
+            writeOvOutUav(kOvSlotRawB + 1u, 16u, 16u);
+            writeOvOutUav(kOvSlotTypA + 1u, 32u, 12u);
+            writeOvOutUav(kOvSlotTypB + 1u, 44u, 12u);
+
+            // Populate 600 distinct unaligned raw buffer SRVs (> old 512-entry cap) in overflow slots.
+            constexpr UINT kOvStressBase = 701000u;
+            constexpr UINT kOvStressCount = 600u;
+            for (UINT s = 0u; s < kOvStressCount; ++s) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC stressSrv = rawSrv0;
+                stressSrv.Buffer.FirstElement = 1u + (s % 3u) + 4u * (s / 3u);
+                stressSrv.Buffer.NumElements = 16u;
+                createSrv(rawDev, srcBuf.Get(), &stressSrv, ovCpuAt(kOvStressBase + s));
+            }
+            writeOvOutUav(kOvStressBase + kOvStressCount, 0u, 16u);
+            writeOvOutUav(kOvStressBase + kOvStressCount + 1u, 16u, 16u);
+
+            auto* ovHeapArg = reinterpret_cast<ID3D12DescriptorHeap*>(ovHeapUnk.Get());
+            auto runOverflowPass = [&](uint32_t tag, UINT64 fenceVal) {
+                writeUploadPattern(tag);
+                CHECK(SUCCEEDED(alloc->Reset()));
+                CHECK(SUCCEEDED(clReset(rawList, alloc.Get(), nullptr)));
+                clCopyBuf(rawList, srcBuf.Get(), 0ull, uploadBuf.Get(), 0ull, kSrcBytes);
+                clSetHeaps(rawList, 1u, &ovHeapArg);
+                clSetRoot(rawList, rootSig.Get());
+                clSetPso(rawList, psoRaw.Get());
+                clSetTable(rawList, 0u, ovGpuAt(kOvSlotRawA));
+                clSetTable(rawList, 1u, ovGpuAt(kOvSlotRawA + 1u));
+                clDispatch(rawList, 1u, 1u, 1u);
+                clSetTable(rawList, 0u, ovGpuAt(kOvSlotRawB));
+                clSetTable(rawList, 1u, ovGpuAt(kOvSlotRawB + 1u));
+                clDispatch(rawList, 1u, 1u, 1u);
+                clSetPso(rawList, psoTyped3.Get());
+                clSetTable(rawList, 0u, ovGpuAt(kOvSlotTypA));
+                clSetTable(rawList, 1u, ovGpuAt(kOvSlotTypA + 1u));
+                clDispatch(rawList, 1u, 1u, 1u);
+                clSetTable(rawList, 0u, ovGpuAt(kOvSlotTypB));
+                clSetTable(rawList, 1u, ovGpuAt(kOvSlotTypB + 1u));
+                clDispatch(rawList, 1u, 1u, 1u);
+                clBarrier(rawList, 1u, &uavBarrier);
+                clCopyBuf(rawList, rbBuf.Get(), 0ull, outBuf.Get(), 0ull, kOutBytes);
+                CHECK(SUCCEEDED(clClose(rawList)));
+                execLists(queueUnk.Get(), 1u, execArr);
+                CHECK(SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), fenceVal)));
+                CHECK(SUCCEEDED(pc_compat::WaitForFenceProgress(fence.Get(), fenceVal, 5000u)));
+                std::vector<uint32_t> words;
+                readbackWords(words);
+                for (uint32_t k = 0u; k < 16u; ++k) {
+                    CHECK(words[0u + k] == (tag | (7u + k)));
+                    CHECK(words[16u + k] == (tag | (7u + k)));
+                }
+                for (uint32_t k = 0u; k < 12u; ++k) {
+                    CHECK(words[32u + k] == (tag | (3u + k)));
+                    CHECK(words[44u + k] == (tag | (3u + k)));
+                }
+            };
+            runOverflowPass(0xCAFE0000u, 3ull);
+            runOverflowPass(0x51500000u, 4ull);
+
+            // Verify first (FirstElement=1) and last (FirstElement=799) of the 600 unaligned shadows.
+            CHECK(SUCCEEDED(alloc->Reset()));
+            CHECK(SUCCEEDED(clReset(rawList, alloc.Get(), nullptr)));
+            clSetHeaps(rawList, 1u, &ovHeapArg);
+            clSetRoot(rawList, rootSig.Get());
+            clSetPso(rawList, psoRaw.Get());
+            clSetTable(rawList, 0u, ovGpuAt(kOvStressBase));
+            clSetTable(rawList, 1u, ovGpuAt(kOvStressBase + kOvStressCount));
+            clDispatch(rawList, 1u, 1u, 1u);
+            clSetTable(rawList, 0u, ovGpuAt(kOvStressBase + kOvStressCount - 1u));
+            clSetTable(rawList, 1u, ovGpuAt(kOvStressBase + kOvStressCount + 1u));
+            clDispatch(rawList, 1u, 1u, 1u);
+            clBarrier(rawList, 1u, &uavBarrier);
+            clCopyBuf(rawList, rbBuf.Get(), 0ull, outBuf.Get(), 0ull, kOutBytes);
+            CHECK(SUCCEEDED(clClose(rawList)));
+            execLists(queueUnk.Get(), 1u, execArr);
+            CHECK(SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), 5ull)));
+            CHECK(SUCCEEDED(pc_compat::WaitForFenceProgress(fence.Get(), 5ull, 5000u)));
+            std::vector<uint32_t> stressWords;
+            readbackWords(stressWords);
+            for (uint32_t k = 0u; k < 16u; ++k) {
+                CHECK(stressWords[0u + k] == (0x51500000u | (1u + k)));
+                CHECK(stressWords[16u + k] == (0x51500000u | (799u + k)));
+            }
+        }
+
         clRelease(rawList);
     }
 

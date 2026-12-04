@@ -369,6 +369,10 @@ void InvalidateUmaBufferPoolRanges(
     size_t count) noexcept;
 
 // Telemetry and diagnostics.
+void NoteReadbackCompletionProfileTicks(
+    UINT64 publishTicks,
+    UINT64 notifyTicks,
+    UINT64 writes32Ticks) noexcept;
 [[nodiscard]] UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept;
 [[nodiscard]] bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept;
 [[nodiscard]] bool FormatUmaBufferRefreshProfTelemetry(char* outBuf, size_t outBufBytes, double msPerTick) noexcept;

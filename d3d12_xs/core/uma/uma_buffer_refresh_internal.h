@@ -69,6 +69,13 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> profRangeUploadTicks{0ull};
     std::atomic<UINT64> profWwCalls{0ull};
     std::atomic<UINT64> profRoArmCalls{0ull};
+    std::atomic<UINT64> profRoArmFails{0ull};
+    std::atomic<UINT64> profRoArmTicks{0ull};
+    std::atomic<UINT64> profRoRevalTicks{0ull};
+    std::atomic<UINT64> profRbPublishTicks{0ull};
+    std::atomic<UINT64> profRbNotifyTicks{0ull};
+    std::atomic<UINT64> profRbNotifyLockTicks{0ull};
+    std::atomic<UINT64> profRbWrites32Ticks{0ull};
 };
 
 [[nodiscard]] inline bool IsUmaPhaseProfileEnabled() noexcept

@@ -372,6 +372,25 @@ TranslatedRtvMismatchRing& GetTranslatedRtvMismatchRing() noexcept
     return *s_ring;
 }
 
+struct TableUmaProfCounters {
+    std::atomic<UINT64> computeTexTicks{0ull};
+    std::atomic<UINT64> computeBufTicks{0ull};
+    std::atomic<UINT64> texCalls{0ull};
+    std::atomic<UINT64> tblHit{0ull};
+    std::atomic<UINT64> seenHit{0ull};
+    std::atomic<UINT64> bufStrideSkip{0ull};
+    std::atomic<UINT64> tokDedupSkip{0ull};
+    std::atomic<UINT64> nonTexCacheHit{0ull};
+    std::atomic<UINT64> inspectCalls{0ull};
+    std::atomic<UINT64> cohFastHit{0ull};
+    std::atomic<UINT64> texAllZero{0ull};
+    std::atomic<UINT64> texUnread{0ull};
+    std::atomic<UINT64> texHash{0ull};
+    std::atomic<UINT64> texUpload{0ull};
+};
+
+TableUmaProfCounters g_tableUmaProf{};
+
 } // namespace
 
 namespace translated_gfx_detail {
@@ -785,6 +804,7 @@ struct UmaTexTableCleanEntry {
     static constexpr size_t kMaxTrackedTextures = 32u;
 
     bool valid = false;
+    bool hasUnresolvedSlot = false;
     const ScarlettCommandList* list = nullptr;
     UINT64 bindingIdentity = 0ull;
     UINT64 recordingGeneration = 0ull;
@@ -797,7 +817,7 @@ struct UmaTexTableCleanEntry {
     uint64_t xcrdapiEpoch = 0ull;
     UINT64 cpuCopyMutationEpoch = 0ull;
     UINT64 xmemMapGen = 0ull;
-    UINT64 regMutationEpoch = 0ull;
+    UINT64 texMutationEpoch = 0ull;
     UINT64 lastRecencyFrame = 0ull;
 
     UINT uniqueTexCount = 0u;
@@ -805,7 +825,7 @@ struct UmaTexTableCleanEntry {
 };
 
 // Per-list / same-frame POD cache of already-verified textures (zero COM refs, ABA-safe
-// via bindingIdentity + recordingGeneration or curFrame + evict/reg/xmem epochs).
+// via bindingIdentity + recordingGeneration or curFrame + evict/tex/xmem epochs).
 struct UmaTexListSeenEntry {
     const ScarlettCommandList* list = nullptr;
     UINT64 bindingIdentity = 0ull;
@@ -816,11 +836,26 @@ struct UmaTexListSeenEntry {
     uint64_t deferredTexEvictEpoch = 0ull;
     uint64_t gpuWrittenShardEpoch = 0ull;
     UINT64 xmemMapGen = 0ull;
-    UINT64 regMutationEpoch = 0ull;
+    UINT64 texMutationEpoch = 0ull;
     UINT64 lastRecencyFrame = 0ull;
     const ID3D12Resource* rawRes = nullptr;
     bool isGpuWritten = false;
     bool trackInTable = false;
+};
+
+// Per-thread POD negative cache of resolved non-texture SRV tokens (pending raw buffer SRVs,
+// RTAS, MSAA textures) so SyncTranslatedTableUmaTextures never re-runs InspectCpuMirrorSrv /
+// ResolvePendingRawToken on buffer SRVs inside mixed/overflow tables (zero COM refs).
+struct UmaNonTexTokenEntry {
+    const pc_compat::ScarlettDescriptorBridge* descriptors = nullptr;
+    uint32_t kindAndGen = 0u;
+    uint32_t recordId = 0u;
+    uint32_t encodedStride = 0u;
+    uint64_t contentHash = 0ull;
+    uint64_t reserved = 0ull;
+    MirrorEpochs mirrorEpochs{};
+    UINT64 texMutationEpoch = 0ull;
+    bool valid = false;
 };
 
 struct UmaTexCoherencyTlsCache {
@@ -828,13 +863,18 @@ struct UmaTexCoherencyTlsCache {
     static constexpr size_t kTableWays = 2u;
     static constexpr size_t kSeenTexSets = 256u;
     static constexpr size_t kSeenTexWays = 2u;
+    static constexpr size_t kNonTexTokSets = 512u;
+    static constexpr size_t kNonTexTokWays = 2u;
     static_assert((kTableSets & (kTableSets - 1u)) == 0u);
     static_assert((kSeenTexSets & (kSeenTexSets - 1u)) == 0u);
+    static_assert((kNonTexTokSets & (kNonTexTokSets - 1u)) == 0u);
 
     std::array<std::array<UmaTexTableCleanEntry, kTableWays>, kTableSets> tables{};
     std::array<uint8_t, kTableSets> nextTableWay{};
     std::array<std::array<UmaTexListSeenEntry, kSeenTexWays>, kSeenTexSets> seenTex{};
     std::array<uint8_t, kSeenTexSets> nextSeenWay{};
+    std::array<std::array<UmaNonTexTokenEntry, kNonTexTokWays>, kNonTexTokSets> nonTexTokens{};
+    std::array<uint8_t, kNonTexTokSets> nextNonTexWay{};
 
     static size_t TableSetIndex(
         const pc_compat::ScarlettDescriptorBridge* descriptors,
@@ -856,6 +896,75 @@ struct UmaTexCoherencyTlsCache {
         return static_cast<size_t>(h >> 56u) & (kSeenTexSets - 1u);
     }
 
+    static size_t NonTexTokenSetIndex(
+        const pc_compat::ScarlettDescriptorBridge* descriptors,
+        const CpuToken& token) noexcept
+    {
+        uint64_t h = reinterpret_cast<uintptr_t>(descriptors);
+        h ^= (static_cast<uint64_t>(token.view.recordId) << 32u) | token.view.encodedStride;
+        h ^= token.view.contentHash * 0x9E3779B97F4A7C15ull;
+        h ^= token.view.reserved * 0xBF58476D1CE4E5B9ull;
+        h ^= (h >> 33u);
+        h *= 0xff51afd7ed558ccdull;
+        return static_cast<size_t>(h >> 55u) & (kNonTexTokSets - 1u);
+    }
+
+    bool LookupNonTexToken(
+        const pc_compat::ScarlettDescriptorBridge* descriptors,
+        const CpuToken& token,
+        const MirrorEpochs& mirrorEpochs,
+        UINT64 texMutationEpoch) const noexcept
+    {
+        const auto& ways = nonTexTokens[NonTexTokenSetIndex(descriptors, token)];
+        for (size_t w = 0u; w < kNonTexTokWays; ++w) {
+            const auto& e = ways[w];
+            if (e.valid &&
+                e.descriptors == descriptors &&
+                e.kindAndGen == token.kindAndGen &&
+                e.recordId == token.view.recordId &&
+                e.encodedStride == token.view.encodedStride &&
+                e.contentHash == token.view.contentHash &&
+                e.reserved == token.view.reserved &&
+                e.texMutationEpoch == texMutationEpoch &&
+                MirrorEpochsRelevantEqual(e.mirrorEpochs, mirrorEpochs)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void MarkNonTexToken(
+        const pc_compat::ScarlettDescriptorBridge* descriptors,
+        const CpuToken& token,
+        const MirrorEpochs& mirrorEpochs,
+        UINT64 texMutationEpoch) noexcept
+    {
+        const size_t setIdx = NonTexTokenSetIndex(descriptors, token);
+        auto& ways = nonTexTokens[setIdx];
+        const UmaNonTexTokenEntry entry{
+            descriptors,
+            token.kindAndGen,
+            token.view.recordId,
+            token.view.encodedStride,
+            token.view.contentHash,
+            token.view.reserved,
+            mirrorEpochs,
+            texMutationEpoch,
+            true};
+        for (size_t w = 0u; w < kNonTexTokWays; ++w) {
+            if (ways[w].valid &&
+                ways[w].descriptors == descriptors &&
+                ways[w].recordId == token.view.recordId &&
+                ways[w].contentHash == token.view.contentHash &&
+                ways[w].reserved == token.view.reserved) {
+                ways[w] = entry;
+                return;
+            }
+        }
+        const size_t victim = static_cast<size_t>(nextNonTexWay[setIdx]++ & 1u);
+        ways[victim] = entry;
+    }
+
     bool LookupSeenTex(
         const ScarlettCommandList& list,
         const ID3D12Resource* rawRes,
@@ -865,7 +974,7 @@ struct UmaTexCoherencyTlsCache {
         UINT64 curFrame,
         bool allowCrossListSameFrame,
         UINT64 curXmemMapGen,
-        UINT64 curRegMutationEpoch,
+        UINT64 curTexMutationEpoch,
         bool& outIsGpuWritten,
         bool& outTrackInTable) const noexcept
     {
@@ -889,7 +998,7 @@ struct UmaTexCoherencyTlsCache {
                 e.lastRecencyFrame == curFrame &&
                 e.cpuCopyMutationEpoch == 0ull &&
                 e.xmemMapGen == curXmemMapGen &&
-                e.regMutationEpoch == curRegMutationEpoch;
+                e.texMutationEpoch == curTexMutationEpoch;
             if (!sameList && !sameFrameCrossList) {
                 continue;
             }
@@ -908,7 +1017,7 @@ struct UmaTexCoherencyTlsCache {
         uint64_t gpuWrittenShardEpoch,
         UINT64 curFrame,
         UINT64 curXmemMapGen,
-        UINT64 curRegMutationEpoch,
+        UINT64 curTexMutationEpoch,
         bool isGpuWritten,
         bool trackInTable) noexcept
     {
@@ -924,7 +1033,7 @@ struct UmaTexCoherencyTlsCache {
             mirrorEpochs.deferredTexEvict,
             gpuWrittenShardEpoch,
             curXmemMapGen,
-            curRegMutationEpoch,
+            curTexMutationEpoch,
             curFrame,
             rawRes,
             isGpuWritten,
@@ -983,6 +1092,7 @@ void SyncTranslatedTableUmaTextures(
     if (!tlsCachePtr) {
         return;
     }
+    g_tableUmaProf.texCalls.fetch_add(1ull, std::memory_order_relaxed);
     auto& tlsCache = *tlsCachePtr;
     auto& gpuWritten = pc_compat::GpuWrittenResourceTracker::Instance();
     auto& recency = pc_compat::srv_backing::UmaTextureRecencyTracker::Instance();
@@ -993,8 +1103,8 @@ void SyncTranslatedTableUmaTextures(
     // mutate CPU textures across command lists without PresentX always re-verify on new lists.
     const bool allowCrossListSameFrame =
         (curFrame > 1ull) && (list.cpuCopyMutationEpoch == 0ull);
-    const UINT64 curRegMutationEpoch =
-        list.resourceRegistry ? list.resourceRegistry->MutationEpoch() : 0ull;
+    const UINT64 curTexMutationEpoch =
+        list.resourceRegistry ? list.resourceRegistry->TextureMutationEpoch() : 0ull;
     const UINT64 curXmemMapGen =
         pc_compat::srv_backing::QueryXMemMappingGenerationSrv();
 
@@ -1022,12 +1132,12 @@ void SyncTranslatedTableUmaTextures(
                 tbl.bindingIdentity == list.bindingIdentity &&
                 tbl.recordingGeneration == list.recordingGeneration &&
                 tbl.cpuCopyMutationEpoch == list.cpuCopyMutationEpoch;
+            const bool pureNonUmaTable = (tbl.uniqueTexCount == 0u && !tbl.hasUnresolvedSlot);
             const bool sameFrameCrossList =
                 allowCrossListSameFrame &&
-                tbl.lastRecencyFrame == curFrame &&
                 tbl.cpuCopyMutationEpoch == 0ull &&
-                tbl.xmemMapGen == curXmemMapGen &&
-                tbl.regMutationEpoch == curRegMutationEpoch;
+                tbl.texMutationEpoch == curTexMutationEpoch &&
+                (pureNonUmaTable || (tbl.lastRecencyFrame == curFrame && tbl.xmemMapGen == curXmemMapGen));
             if (!sameList && !sameFrameCrossList) {
                 continue;
             }
@@ -1051,6 +1161,7 @@ void SyncTranslatedTableUmaTextures(
                     }
                     tbl.lastRecencyFrame = curFrame;
                 }
+                g_tableUmaProf.tblHit.fetch_add(1ull, std::memory_order_relaxed);
                 return;
             }
             tbl.valid = false;
@@ -1083,7 +1194,37 @@ void SyncTranslatedTableUmaTextures(
         return false;
     };
 
+    struct SeenTokenSlot {
+        uint32_t kindAndGen = 0u;
+        uint32_t recordId = 0u;
+        uint32_t encodedStride = 0u;
+        uint64_t contentHash = 0ull;
+        uint64_t reserved = 0ull;
+        bool used = false;
+    };
+    std::array<SeenTokenSlot, 64u> seenTokens{};
+    auto markTokenSeen = [&](const Bridge::CpuMirrorToken& token) noexcept -> bool {
+        const uint64_t h =
+            (static_cast<uint64_t>(token.view.recordId) * 0x9E3779B97F4A7C15ull) ^
+            (token.view.contentHash * 0xBF58476D1CE4E5B9ull) ^
+            token.view.reserved;
+        auto& slot = seenTokens[static_cast<size_t>(h >> 58u) & 63u];
+        if (slot.used &&
+            slot.kindAndGen == token.kindAndGen &&
+            slot.recordId == token.view.recordId &&
+            slot.encodedStride == token.view.encodedStride &&
+            slot.contentHash == token.view.contentHash &&
+            slot.reserved == token.view.reserved) {
+            return true;
+        }
+        slot = SeenTokenSlot{
+            token.kindAndGen, token.view.recordId, token.view.encodedStride,
+            token.view.contentHash, token.view.reserved, true};
+        return false;
+    };
+
     bool tableEligibleForCleanCache = hasCompletePreScan && canUpload;
+    bool tableHasUnresolvedSlot = false;
     std::array<UmaTexTableCleanEntry::TrackedTex, UmaTexTableCleanEntry::kMaxTrackedTextures> tableUniqueTex{};
     UINT tableUniqueTexCount = 0u;
     auto recordCleanTableTex = [&](ID3D12Resource* rawRes,
@@ -1116,15 +1257,39 @@ void SyncTranslatedTableUmaTextures(
             kind == Bridge::kCpuMirrorKindLazyUav) {
             return;
         }
+        // Non-pending SRV/LazySrv tokens with non-zero encodedStride are guaranteed
+        // D3D12_SRV_DIMENSION_BUFFER (ViewStride returns 0 for every texture view).
+        const bool isPending = Bridge::IsPendingRawToken(token);
+        if (!isPending &&
+            (kind == Bridge::kCpuMirrorKindSrv || kind == Bridge::kCpuMirrorKindLazySrv) &&
+            token.view.encodedStride != 0u) {
+            g_tableUmaProf.bufStrideSkip.fetch_add(1ull, std::memory_order_relaxed);
+            return;
+        }
+        if (markTokenSeen(token)) {
+            g_tableUmaProf.tokDedupSkip.fetch_add(1ull, std::memory_order_relaxed);
+            return;
+        }
+        if (tlsCache.LookupNonTexToken(
+                list.descriptors.get(), token, mirrorEpochs, curTexMutationEpoch)) {
+            g_tableUmaProf.nonTexCacheHit.fetch_add(1ull, std::memory_order_relaxed);
+            return;
+        }
 
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
         ComPtr<ID3D12Resource> res;
+        g_tableUmaProf.inspectCalls.fetch_add(1ull, std::memory_order_relaxed);
         list.descriptors->InspectCpuMirrorSrv(token, srvDesc, res);
-        if (!res ||
-            srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER ||
+        if (!res) {
+            tableHasUnresolvedSlot = true;
+            return;
+        }
+        if (srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER ||
             srvDesc.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE ||
             srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMS ||
             srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY) {
+            tlsCache.MarkNonTexToken(
+                list.descriptors.get(), token, mirrorEpochs, curTexMutationEpoch);
             return;
         }
 
@@ -1138,11 +1303,12 @@ void SyncTranslatedTableUmaTextures(
         bool seenTrackInTable = false;
         if (tlsCache.LookupSeenTex(
                 list, rawRes, curXcrdapiEpoch, mirrorEpochs, shardEpoch,
-                curFrame, allowCrossListSameFrame, curXmemMapGen, curRegMutationEpoch,
+                curFrame, allowCrossListSameFrame, curXmemMapGen, curTexMutationEpoch,
                 seenGpuWritten, seenTrackInTable)) {
             if (seenTrackInTable) {
                 recordCleanTableTex(rawRes, shardEpoch, seenGpuWritten);
             }
+            g_tableUmaProf.seenHit.fetch_add(1ull, std::memory_order_relaxed);
             return;
         }
 
@@ -1161,7 +1327,7 @@ void SyncTranslatedTableUmaTextures(
         if (!isBasicUploadableTexture) {
             tlsCache.MarkSeenTex(
                 list, rawRes, curXcrdapiEpoch, mirrorEpochs, shardEpoch,
-                curFrame, curXmemMapGen, curRegMutationEpoch, true, false);
+                curFrame, curXmemMapGen, curTexMutationEpoch, true, false);
             return;
         }
 
@@ -1204,7 +1370,7 @@ void SyncTranslatedTableUmaTextures(
             }
             tlsCache.MarkSeenTex(
                 list, rawRes, curXcrdapiEpoch, mirrorEpochs, shardEpoch,
-                curFrame, curXmemMapGen, curRegMutationEpoch, true, trackGpuWritten);
+                curFrame, curXmemMapGen, curTexMutationEpoch, true, trackGpuWritten);
             return;
         }
 
@@ -1216,7 +1382,7 @@ void SyncTranslatedTableUmaTextures(
             if (canUpload) {
                 tlsCache.MarkSeenTex(
                     list, rawRes, curXcrdapiEpoch, mirrorEpochs, shardEpoch,
-                    curFrame, curXmemMapGen, curRegMutationEpoch, false, false);
+                    curFrame, curXmemMapGen, curTexMutationEpoch, false, false);
             }
             return;
         }
@@ -1239,7 +1405,7 @@ void SyncTranslatedTableUmaTextures(
                 recordCleanTableTex(rawRes, shardEpoch, false);
                 tlsCache.MarkSeenTex(
                     list, rawRes, curXcrdapiEpoch, mirrorEpochs, shardEpoch,
-                    curFrame, curXmemMapGen, curRegMutationEpoch, false, true);
+                    curFrame, curXmemMapGen, curTexMutationEpoch, false, true);
             } else {
                 tableEligibleForCleanCache = false;
             }
@@ -1255,22 +1421,26 @@ void SyncTranslatedTableUmaTextures(
                 return;
             }
         }
-        // Same-frame and BC cross-frame coherency fast paths apply to BOTH synthetic srv_backing
-        // textures and title-registered UMA textures (eliminating ~250x/frame full CPU hashing
-        // across command lists when xcrdapiWriteEpoch and xmemMapGen are unchanged).
-        if (sameMeta && cohEntry.uploaded && cohEntry.minUploadedMip == 0u) {
+        // Same-frame skip covers both uploaded and verified all-zero textures (avoiding repeated
+        // full-memory hashing/zero-scans across command lists when xcrdapiWriteEpoch and xmemMapGen
+        // are unchanged); BC cross-frame skip strictly requires uploaded == true so an all-zero BC
+        // texture still re-checks on the next frame if CPU later writes pixels.
+        const bool uploadedFull = sameMeta && cohEntry.uploaded && cohEntry.minUploadedMip == 0u;
+        const bool verifiedAllZeroFull = sameMeta && !cohEntry.uploaded && cohEntry.hasDigest &&
+            cohEntry.digestBytes > 0ull && cohEntry.digestBytes == cohEntry.totalBytes;
+        if (uploadedFull || verifiedAllZeroFull) {
             const bool allowRegistryFastSkip = !fromResourceRegistry || allowCrossListSameFrame;
             if (allowRegistryFastSkip &&
                 recencyFrame != 0ull &&
                 cohEntry.lastCheckedFrame == recencyFrame &&
                 cohEntry.xcrdapiWriteEpoch == curXcrdapiEpoch &&
                 (!fromResourceRegistry || cohEntry.lastCheckedXmemGen == getXmemMapGen())) {
+                g_tableUmaProf.cohFastHit.fetch_add(1ull, std::memory_order_relaxed);
                 noteClean(true);
                 return;
             }
-            const bool allowBcCrossFrame = fromResourceRegistry
-                ? allowCrossListSameFrame
-                : !cohEntry.isPinned;
+            const bool allowBcCrossFrame = uploadedFull &&
+                (fromResourceRegistry ? allowCrossListSameFrame : !cohEntry.isPinned);
             if (allowBcCrossFrame &&
                 IsBlockCompressedUmaFormat(scarlettDesc.Format) &&
                 cohEntry.xcrdapiWriteEpoch == curXcrdapiEpoch &&
@@ -1278,6 +1448,7 @@ void SyncTranslatedTableUmaTextures(
                 if (recencyFrame != 0ull) {
                     coherencyCache.NoteCheckedFrame(rawRes, recencyFrame, curXcrdapiEpoch, getXmemMapGen());
                 }
+                g_tableUmaProf.cohFastHit.fetch_add(1ull, std::memory_order_relaxed);
                 noteClean(true);
                 return;
             }
@@ -1308,7 +1479,10 @@ void SyncTranslatedTableUmaTextures(
             checkBytes = mip0End;
             uploadSubresources = 1u;
         } else {
-            tableEligibleForCleanCache = false;
+            // Unmapped/unreadable placeholder texture: mark seen for this list / (curFrame, xmemMapGen)
+            // so we stop re-probing on every dispatch while still re-checking on any xmem remap or next frame.
+            g_tableUmaProf.texUnread.fetch_add(1ull, std::memory_order_relaxed);
+            noteClean(true);
             return;
         }
 
@@ -1317,6 +1491,7 @@ void SyncTranslatedTableUmaTextures(
             checkBytes, scarlettDesc.Format, effectivePinned, found ? cohEntry.uploaded : false);
         uint64_t curLo = 0ull;
         uint64_t curHi = 0ull;
+        g_tableUmaProf.texHash.fetch_add(1ull, std::memory_order_relaxed);
         if (!pc_compat::srv_backing::SafeHashUmaBytes128(cpuVa, checkBytes, fullDigest, curLo, curHi)) {
             tableEligibleForCleanCache = false;
             return;
@@ -1326,8 +1501,10 @@ void SyncTranslatedTableUmaTextures(
         // digestBytes zero until explicitly updated; treat totalBytes as the fallback length.
         const UINT64 effectiveDigestBytes =
             (cohEntry.digestBytes != 0ull) ? cohEntry.digestBytes : cohEntry.totalBytes;
-        const bool bytesMatch = sameMeta && cohEntry.uploaded &&
-            cohEntry.minUploadedMip == 0u && effectiveDigestBytes == checkBytes;
+        const bool bytesMatch = sameMeta &&
+            ((cohEntry.uploaded && cohEntry.minUploadedMip == 0u) ||
+             (!cohEntry.uploaded && cohEntry.hasDigest)) &&
+            effectiveDigestBytes == checkBytes;
         if (bytesMatch && cohEntry.hasDigest && cohEntry.digestLo == curLo && cohEntry.digestHi == curHi) {
             if (recencyFrame != 0ull) {
                 coherencyCache.NoteCheckedFrame(rawRes, recencyFrame, curXcrdapiEpoch, getXmemMapGen());
@@ -1362,6 +1539,7 @@ void SyncTranslatedTableUmaTextures(
         const bool trackedOnList = list.textureStates.IsTracked(rawRes);
         HRESULT uploadHr = E_FAIL;
         bool usedInlineRecord = false;
+        g_tableUmaProf.texUpload.fetch_add(1ull, std::memory_order_relaxed);
         if (!trackedOnList && uploadSubresources == totalSubresources) {
             uploadHr = list.umaUploader->UploadTextureNow(
                 *rawRes, scarlettDesc, reinterpret_cast<const void*>(static_cast<UINT_PTR>(cpuVa)),
@@ -1406,6 +1584,13 @@ void SyncTranslatedTableUmaTextures(
                         static_cast<unsigned long long>(titleBaseAddr));
                 }
             }
+        } else if (uploadHr == S_FALSE && skipIfAllZero && uploadSubresources == totalSubresources) {
+            // Verified all-zero CPU backing: record the exact all-zero digest (uploaded=false)
+            // and mark clean for this command list / frame so we don't re-hash, re-scan, or
+            // poison UmaTexTableCleanEntry on every subsequent dispatch.
+            g_tableUmaProf.texAllZero.fetch_add(1ull, std::memory_order_relaxed);
+            recordDigest(false);
+            noteClean(true);
         } else {
             noteClean(false);
         }
@@ -1433,6 +1618,7 @@ void SyncTranslatedTableUmaTextures(
             }
             auto& slot = ways[targetWay];
             slot.valid = true;
+            slot.hasUnresolvedSlot = tableHasUnresolvedSlot;
             slot.list = &list;
             slot.bindingIdentity = list.bindingIdentity;
             slot.recordingGeneration = list.recordingGeneration;
@@ -1444,7 +1630,7 @@ void SyncTranslatedTableUmaTextures(
             slot.xcrdapiEpoch = curXcrdapiEpoch;
             slot.cpuCopyMutationEpoch = list.cpuCopyMutationEpoch;
             slot.xmemMapGen = curXmemMapGen;
-            slot.regMutationEpoch = curRegMutationEpoch;
+            slot.texMutationEpoch = curTexMutationEpoch;
             slot.lastRecencyFrame = curFrame;
             slot.uniqueTexCount = tableUniqueTexCount;
             for (UINT t = 0u; t < tableUniqueTexCount; ++t) {
@@ -1960,6 +2146,49 @@ void FormatTranslatedRtvMismatchSummary(char* outBuf, size_t outBufSize) noexcep
         used = (used + step < mismatchCap) ? (used + step) : (mismatchCap - 1u);
     }
     appendDiagLine(used);
+}
+
+void AddComputeTblUmaSubTicks(UINT64 texTicks, UINT64 bufTicks) noexcept
+{
+    if (texTicks != 0ull) {
+        g_tableUmaProf.computeTexTicks.fetch_add(texTicks, std::memory_order_relaxed);
+    }
+    if (bufTicks != 0ull) {
+        g_tableUmaProf.computeBufTicks.fetch_add(bufTicks, std::memory_order_relaxed);
+    }
+}
+
+bool FormatTableUmaProfile(char* outBuf, size_t outBufBytes, double msPerTick) noexcept
+{
+    if (!outBuf || outBufBytes == 0u) {
+        return false;
+    }
+    const auto loadMs = [&](const std::atomic<UINT64>& ticks) noexcept -> double {
+        return static_cast<double>(ticks.load(std::memory_order_relaxed)) * msPerTick;
+    };
+    const auto loadUll = [](const std::atomic<UINT64>& v) noexcept -> unsigned long long {
+        return static_cast<unsigned long long>(v.load(std::memory_order_relaxed));
+    };
+    const int n = std::snprintf(
+        outBuf, outBufBytes,
+        "[pc_compat][tbl_uma_prof] tex=%.2fms buf=%.2fms calls=%llu tblHit=%llu seenHit=%llu "
+        "bufTokSkip=%llu tokDedup=%llu nonTexHit=%llu inspect=%llu cohHit=%llu "
+        "allZero=%llu unread=%llu hash=%llu up=%llu\n",
+        loadMs(g_tableUmaProf.computeTexTicks),
+        loadMs(g_tableUmaProf.computeBufTicks),
+        loadUll(g_tableUmaProf.texCalls),
+        loadUll(g_tableUmaProf.tblHit),
+        loadUll(g_tableUmaProf.seenHit),
+        loadUll(g_tableUmaProf.bufStrideSkip),
+        loadUll(g_tableUmaProf.tokDedupSkip),
+        loadUll(g_tableUmaProf.nonTexCacheHit),
+        loadUll(g_tableUmaProf.inspectCalls),
+        loadUll(g_tableUmaProf.cohFastHit),
+        loadUll(g_tableUmaProf.texAllZero),
+        loadUll(g_tableUmaProf.texUnread),
+        loadUll(g_tableUmaProf.texHash),
+        loadUll(g_tableUmaProf.texUpload));
+    return n > 0;
 }
 
 } // namespace pc_compat::d3d12_internal

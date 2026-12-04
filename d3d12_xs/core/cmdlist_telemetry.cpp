@@ -36,6 +36,7 @@ void FormatTranslatedIndirectSkipSummary(char* outBuf, size_t outBufBytes) noexc
 void GetTranslatedGfxTableResolveErrorCounts(UINT64& outOom, UINT64& outInv) noexcept;
 UINT64 GetSrvWriteDedupHits() noexcept;
 bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double msPerTick) noexcept;
+bool FormatTableUmaProfile(char* outBuf, size_t outBufBytes, double msPerTick) noexcept;
 
 namespace cmdlist3d {
 bool FormatUmaMemoryDomainTelemetry(char* outBuf, size_t outBufBytes) noexcept;
@@ -712,6 +713,9 @@ private:
                 loadMs(phase.computeSubNativeRecTicks), loadMs(phase.computeSubFallbackTicks),
                 loadMs(phase.computeSubSlotMemoryTicks)));
             if (FormatSelectiveUavReadbackProfile(line, sizeof(line), msPerTick)) {
+                appendFmt(static_cast<int>(std::strlen(line)));
+            }
+            if (FormatTableUmaProfile(line, sizeof(line), msPerTick)) {
                 appendFmt(static_cast<int>(std::strlen(line)));
             }
             if (const auto pageDir = pc_compat::ScarlettTranslatedPageDirectory::GetPrimaryInstance()) {

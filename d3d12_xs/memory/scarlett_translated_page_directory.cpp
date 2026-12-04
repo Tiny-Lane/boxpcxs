@@ -11,6 +11,30 @@ namespace {
 std::mutex g_primaryPageDirMutex;
 std::weak_ptr<ScarlettTranslatedPageDirectory> g_primaryPageDir;
 
+struct PendingTitleBufferRegistration {
+    Microsoft::WRL::ComPtr<ID3D12Resource> nativeBuffer;
+    uint64_t titleBaseAddress = 0ull;
+    uint64_t backingBytes = 0ull;
+    uint64_t nativeOffset = 0ull;
+    bool writable = false;
+};
+
+// Leaf lock strictly ordered inside Impl::mutex; buffers startup RegisterTitleBuffer
+// calls issued while the page directory is lazily configured before MaterializeLocked().
+std::mutex g_pendingTitleBufsMutex;
+std::unordered_map<const void*, std::vector<PendingTitleBufferRegistration>> g_pendingTitleBufs;
+
+std::vector<PendingTitleBufferRegistration> TakePendingTitleBuffers(const void* implKey) noexcept
+{
+    std::vector<PendingTitleBufferRegistration> out;
+    std::lock_guard<std::mutex> lock(g_pendingTitleBufsMutex);
+    if (const auto it = g_pendingTitleBufs.find(implKey); it != g_pendingTitleBufs.end()) {
+        out = std::move(it->second);
+        g_pendingTitleBufs.erase(it);
+    }
+    return out;
+}
+
 // Lifetime-safe weak registry table allowing GpuWrittenResourceTracker::MarkWritten
 // to resolve unwrapped native D3D12 buffers to their title VA span for XMem GPU-RO
 // clipping without holding strong references or nesting locks inside tracker shards.
@@ -1074,6 +1098,35 @@ try
     ClearFastHeapCacheLocked();
     configuredLazy = false;
     initialized = true;
+    // Replay startup UAV buffers registered while lazily configured before materialization.
+    auto pendingRegs = TakePendingTitleBuffers(this);
+    for (const auto& reg : pendingRegs) {
+        if (!reg.nativeBuffer) {
+            continue;
+        }
+        const D3D12_RESOURCE_DESC regDesc = reg.nativeBuffer->GetDesc();
+        if (regDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+            (regDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0u ||
+            reg.nativeOffset > regDesc.Width) {
+            continue;
+        }
+        const uint64_t effBytes = (std::min)(reg.backingBytes, regDesc.Width - reg.nativeOffset);
+        if (effBytes < kPageBytes || (regDesc.Width / sizeof(uint32_t)) > UINT32_MAX) {
+            continue;
+        }
+        uint32_t copyIndex = 0u;
+        size_t bindingIndex = 0u;
+        bool isFresh = false;
+        if (!RegisterTitleBufferCopyLocked(
+                reg.nativeBuffer.Get(), reg.titleBaseAddress, effBytes, regDesc.Width,
+                reg.nativeOffset, copyIndex, bindingIndex, isFresh)) {
+            continue;
+        }
+        if (reg.writable) {
+            OpenTitleBindingForWritesLocked(copyIndex, bindingIndex);
+        }
+        static_cast<void>(PopulateTitleBufferPagesLocked(copyIndex, bindingIndex));
+    }
     return S_OK;
 }
 catch (const std::bad_alloc&) {
@@ -1182,6 +1235,7 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
         return;
     }
     Impl& m = *impl_;
+    std::vector<PendingTitleBufferRegistration> droppedPending;
     std::unique_lock<std::mutex> lock(m.mutex);
     m.runtimeWiringReady.store(false, std::memory_order_release);
     m.shuttingDown = true;
@@ -1191,6 +1245,7 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.configuredLazy = false;
     m.materializeFailed = false;
     m.materializeError = S_OK;
+    droppedPending = TakePendingTitleBuffers(&m);
 
     m.heaps.clear();
     m.ClearFastHeapCacheLocked();
@@ -1505,7 +1560,7 @@ try
     }
     Impl& m = *impl_;
     std::lock_guard<std::mutex> lock(m.mutex);
-    if (!m.initialized || !nativeBuffer || titleBaseAddress == 0ull || backingBytes < kPageBytes) {
+    if (!nativeBuffer || titleBaseAddress == 0ull || backingBytes < kPageBytes) {
         return false;
     }
     const D3D12_RESOURCE_DESC desc = nativeBuffer->GetDesc();
@@ -1516,6 +1571,34 @@ try
     if (nativeOffset > desc.Width) return false;
     const uint64_t effectiveBytes = (std::min)(backingBytes, desc.Width - nativeOffset);
     if (effectiveBytes < kPageBytes || (desc.Width / sizeof(uint32_t)) > UINT32_MAX) return false;
+    if (!m.initialized) {
+        if (!m.configuredLazy || m.shuttingDown || m.materializeFailed) {
+            return false;
+        }
+        constexpr uint64_t maxTitleEnd = uint64_t{kClampSentinelPage} << kPageShift;
+        if ((titleBaseAddress & 3u) != 0u || (nativeOffset & 3u) != 0u ||
+            titleBaseAddress >= maxTitleEnd || effectiveBytes > maxTitleEnd - titleBaseAddress) {
+            return false;
+        }
+        std::lock_guard<std::mutex> pLock(g_pendingTitleBufsMutex);
+        auto& list = g_pendingTitleBufs[&m];
+        for (auto& existing : list) {
+            if (existing.nativeBuffer.Get() == nativeBuffer &&
+                existing.titleBaseAddress == titleBaseAddress &&
+                existing.backingBytes == backingBytes &&
+                existing.nativeOffset == nativeOffset) {
+                existing.writable = existing.writable || writable;
+                return true;
+            }
+        }
+        const size_t maxPending = static_cast<size_t>(m.config.maxCopies) * 4u;
+        if (list.size() >= maxPending) {
+            return false;
+        }
+        list.push_back(PendingTitleBufferRegistration{
+            nativeBuffer, titleBaseAddress, backingBytes, nativeOffset, writable});
+        return true;
+    }
     uint32_t copyIndex = 0u;
     size_t bindingIndex = 0u;
     bool isFresh = false;
@@ -1606,8 +1689,37 @@ void ScarlettTranslatedPageDirectory::Impl::ReapNativeDescriptorRetirementsLocke
 bool ScarlettTranslatedPageDirectory::UnregisterTitleBuffer(ID3D12Resource* nativeBuffer) noexcept
 {
     if (!impl_ || !nativeBuffer) return false;
+    std::vector<PendingTitleBufferRegistration> removedPending;
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    return impl_->initialized && impl_->InvalidateTitleBufferCopyLocked(nativeBuffer);
+    if (!impl_->initialized) {
+        std::lock_guard<std::mutex> pLock(g_pendingTitleBufsMutex);
+        if (const auto it = g_pendingTitleBufs.find(impl_.get()); it != g_pendingTitleBufs.end()) {
+            auto& list = it->second;
+            bool removedAny = false;
+            size_t writeIdx = 0u;
+            for (size_t i = 0u; i < list.size(); ++i) {
+                if (list[i].nativeBuffer.Get() == nativeBuffer) {
+                    removedAny = true;
+                    try {
+                        removedPending.push_back(std::move(list[i]));
+                    } catch (...) {
+                    }
+                } else {
+                    if (writeIdx != i) {
+                        list[writeIdx] = std::move(list[i]);
+                    }
+                    ++writeIdx;
+                }
+            }
+            list.resize(writeIdx);
+            if (list.empty()) {
+                g_pendingTitleBufs.erase(it);
+            }
+            return removedAny;
+        }
+        return false;
+    }
+    return impl_->InvalidateTitleBufferCopyLocked(nativeBuffer);
 }
 
 bool ScarlettTranslatedPageDirectory::UnregisterTitleBufferBinding(
@@ -1615,8 +1727,37 @@ bool ScarlettTranslatedPageDirectory::UnregisterTitleBufferBinding(
 {
     if (!impl_ || !nativeBuffer || !titleBaseAddress) return false;
     auto& m = *impl_;
+    std::vector<PendingTitleBufferRegistration> removedPending;
     std::lock_guard<std::mutex> lock(m.mutex);
-    if (!m.initialized) return false;
+    if (!m.initialized) {
+        std::lock_guard<std::mutex> pLock(g_pendingTitleBufsMutex);
+        if (const auto it = g_pendingTitleBufs.find(&m); it != g_pendingTitleBufs.end()) {
+            auto& list = it->second;
+            bool removedAny = false;
+            size_t writeIdx = 0u;
+            for (size_t i = 0u; i < list.size(); ++i) {
+                if (list[i].nativeBuffer.Get() == nativeBuffer &&
+                    list[i].titleBaseAddress == titleBaseAddress) {
+                    removedAny = true;
+                    try {
+                        removedPending.push_back(std::move(list[i]));
+                    } catch (...) {
+                    }
+                } else {
+                    if (writeIdx != i) {
+                        list[writeIdx] = std::move(list[i]);
+                    }
+                    ++writeIdx;
+                }
+            }
+            list.resize(writeIdx);
+            if (list.empty()) {
+                g_pendingTitleBufs.erase(it);
+            }
+            return removedAny;
+        }
+        return false;
+    }
     const auto it = m.copyIndexByNative.find(nativeBuffer);
     if (it == m.copyIndexByNative.end()) return false;
     const uint32_t copyIndex = it->second;

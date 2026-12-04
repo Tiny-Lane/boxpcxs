@@ -1311,8 +1311,10 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
     ComPtr<ID3D12Resource>* outExtraShadowRes,
     CbvSnapshotPtr* outCbvSnapshot,
     uint64_t* outTitleVa,
-    UavShadowEntry* outRawTwinShadowEntry) const noexcept
+    UavShadowEntry* outRawTwinShadowEntry,
+    OverflowMatMeta* outOverflowMeta) const noexcept
 {
+    if (outOverflowMeta) *outOverflowMeta = {};
     if (outCbvSnapshot) outCbvSnapshot->reset();
     if (outTitleVa) *outTitleVa = 0ull;
     outRetainedRes.Reset();
@@ -1321,6 +1323,37 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
     if (outExtraShadowRes) {
         outExtraShadowRes->Reset();
     }
+    const auto computeUavWrittenRange = [](const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+                                           uint64_t& outBegin, uint64_t& outEnd) noexcept -> bool {
+        if (!desc || desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER) {
+            outBegin = 0ull;
+            outEnd = UINT64_MAX;
+            return true;
+        }
+        UINT64 elemBytes = 0ull;
+        if ((desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0) {
+            elemBytes = 4ull;
+        } else if (desc->Buffer.StructureByteStride > 0u) {
+            elemBytes = static_cast<UINT64>(desc->Buffer.StructureByteStride);
+        } else {
+            elemBytes = static_cast<UINT64>(srv_backing::TypedBufferElementBytes(desc->Format));
+        }
+        if (elemBytes == 0ull || desc->Buffer.NumElements == 0u ||
+            desc->Buffer.FirstElement > UINT64_MAX / elemBytes) {
+            return false;
+        }
+        const UINT64 begin = desc->Buffer.FirstElement * elemBytes;
+        const UINT64 numElements = static_cast<UINT64>(desc->Buffer.NumElements);
+        const UINT64 span = (numElements > UINT64_MAX / elemBytes)
+            ? UINT64_MAX : (numElements * elemBytes);
+        constexpr UINT64 kMaxBoundedBufferUavSpanBytes = 64ull * 1024ull * 1024ull;
+        if (span >= kMaxBoundedBufferUavSpanBytes) {
+            return false;
+        }
+        outBegin = begin;
+        outEnd = (span > UINT64_MAX - begin) ? UINT64_MAX : (begin + span);
+        return true;
+    };
     const bool writeRawTwin = (rawTwinHeap != nullptr) && (dstRawVis.ptr != 0u || dstRawStaging.ptr != 0u);
     if (outShadowEntry) {
         *outShadowEntry = {};
@@ -1463,6 +1496,9 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         }
         outRetainedRes = rec->resource;
         outEncodedStride = reinterpretedHalf ? halfInfo.encodedStride : rec->encodedStride;
+        if (outOverflowMeta) {
+            outOverflowMeta->resolvedKind = kCpuMirrorKindSrv;
+        }
         cpuMirrorStats_.srvMirrored.fetch_add(1ull, std::memory_order_relaxed);
         return true;
     }
@@ -1501,6 +1537,13 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         outRetainedRes = rec->resource;
         outRetainedCounter = rec->counter;
         outEncodedStride = reinterpretedHalf ? halfInfo.encodedStride : rec->encodedStride;
+        if (outOverflowMeta) {
+            outOverflowMeta->resolvedKind = kCpuMirrorKindUav;
+            if (rec->resource) {
+                outOverflowMeta->hasUavWrittenRange = computeUavWrittenRange(
+                    uavDesc, outOverflowMeta->uavMarkBegin, outOverflowMeta->uavMarkEnd);
+            }
+        }
         cpuMirrorStats_.uavMirrored.fetch_add(1ull, std::memory_order_relaxed);
         return true;
     }
@@ -1573,6 +1616,10 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             if ((cachedAliasEpoch == UINT64_MAX ||
                  (curAliasEpochQuiescent && cachedAliasEpoch != 0ull && cachedAliasEpoch == curAliasEpoch)) &&
                 tryEmitCachedLazySrv(materializedSelf)) {
+                if (outOverflowMeta) {
+                    outOverflowMeta->resolvedKind = kCpuMirrorKindLazySrv;
+                    outOverflowMeta->isLazyAliasCandidate = (cachedAliasEpoch != UINT64_MAX);
+                }
                 return true;
             }
         }
@@ -1623,6 +1670,11 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             rec->resolvedLazySrvState.load(std::memory_order_acquire) == 2u) {
             rec->resolvedLazySrvTopologyEpoch.store(nextCachedAliasEpoch, std::memory_order_release);
             if (tryEmitCachedLazySrv(nativeRes)) {
+                if (outOverflowMeta) {
+                    outOverflowMeta->resolvedKind = kCpuMirrorKindLazySrv;
+                    outOverflowMeta->isLazyAliasCandidate = aliasCandidate;
+                    outOverflowMeta->suppressOverflowCache = hasCoLocatedTexture;
+                }
                 return true;
             }
         }
@@ -1706,6 +1758,11 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         }
         outRetainedRes = boundRes;
         outEncodedStride = encodedStride;
+        if (outOverflowMeta) {
+            outOverflowMeta->resolvedKind = kCpuMirrorKindLazySrv;
+            outOverflowMeta->isLazyAliasCandidate = aliasCandidate;
+            outOverflowMeta->suppressOverflowCache = redirectedAlias || hasCoLocatedTexture;
+        }
         cpuMirrorStats_.lazyMirrored.fetch_add(1ull, std::memory_order_relaxed);
         return true;
     }
@@ -1783,6 +1840,11 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             outRetainedCounter = cachedCounter;
             outEncodedStride =
                 reinterpretedHalf ? halfInfo.encodedStride : rec->resolvedLazyUavEncodedStride;
+            if (outOverflowMeta) {
+                outOverflowMeta->resolvedKind = kCpuMirrorKindLazyUav;
+                outOverflowMeta->hasUavWrittenRange = computeUavWrittenRange(
+                    cachedDesc, outOverflowMeta->uavMarkBegin, outOverflowMeta->uavMarkEnd);
+            }
             cpuMirrorStats_.lazyMirrored.fetch_add(1ull, std::memory_order_relaxed);
             return true;
         };
@@ -1862,6 +1924,13 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             outRetainedRes = boundRes;
             outRetainedCounter = counterNative;
             outEncodedStride = encodedStride;
+            if (outOverflowMeta) {
+                outOverflowMeta->resolvedKind = kCpuMirrorKindLazyUav;
+                if (boundRes) {
+                    outOverflowMeta->hasUavWrittenRange = computeUavWrittenRange(
+                        finalDesc, outOverflowMeta->uavMarkBegin, outOverflowMeta->uavMarkEnd);
+                }
+            }
             cpuMirrorStats_.lazyMirrored.fetch_add(1ull, std::memory_order_relaxed);
             return true;
         }
@@ -1899,6 +1968,9 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         outRetainedRes = std::move(shadowResource);
         outRetainedCounter = effectiveCounter;
         outEncodedStride = encodedStride;
+        if (outOverflowMeta) {
+            outOverflowMeta->resolvedKind = kCpuMirrorKindLazyUav;
+        }
         cpuMirrorStats_.lazyMirrored.fetch_add(1ull, std::memory_order_relaxed);
         return true;
     }
@@ -1957,6 +2029,10 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         }
         outRetainedRes = std::move(res);
         outEncodedStride = 0u;
+        if (outOverflowMeta) {
+            outOverflowMeta->resolvedKind = kCpuMirrorKindDeferredUmaTex;
+            outOverflowMeta->isDeferredUmaTex = true;
+        }
         cpuMirrorStats_.lazyMirrored.fetch_add(1ull, std::memory_order_relaxed);
         return true;
     }

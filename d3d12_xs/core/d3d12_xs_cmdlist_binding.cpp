@@ -1,4 +1,5 @@
 #include "d3d12_xs_internal.h"
+#include "cmdlist_telemetry.h"
 #include "gpu_pass_profiler.h"
 #include "binding/binding_internal.h"
 #include "binding/cmdlist_binding_internal.h"
@@ -17,6 +18,8 @@
 #include <shared_mutex>
 
 namespace pc_compat::d3d12_internal {
+
+void AddComputeTblUmaSubTicks(UINT64 texTicks, UINT64 bufTicks) noexcept;
 
 using namespace binding_detail;
 using namespace cmdlist_binding_detail;
@@ -357,6 +360,12 @@ bool TryRecordTranslatedComputeOptimized(
             return;
         }
         ScopedPhaseTimer subTblUma(GetPhaseProfileCounters().computeSubTblUmaTicks);
+        const bool profTblUma = cmdlist_telemetry::IsPhaseProfileEnabledFast();
+        LARGE_INTEGER t0{};
+        LARGE_INTEGER t1{};
+        if (profTblUma) {
+            QueryPerformanceCounter(&t0);
+        }
         if (runTexSync) {
             // Sync CPU-updated UMA textures bound in this compute table (O(1) cached per
             // command list and skipped immediately when scan proves no SRV tokens exist).
@@ -369,7 +378,17 @@ bool TryRecordTranslatedComputeOptimized(
                 state.InvalidateBindFilter();
             }
         }
+        UINT64 texTicks = 0ull;
+        if (profTblUma) {
+            QueryPerformanceCounter(&t1);
+            if (runTexSync && t1.QuadPart > t0.QuadPart) {
+                texTicks = static_cast<UINT64>(t1.QuadPart - t0.QuadPart);
+            }
+        }
         if (refreshCount == 0u) {
+            if (profTblUma && texTicks != 0ull) {
+                AddComputeTblUmaSubTicks(texTicks, 0ull);
+            }
             return;
         }
         PreScannedTableUmaHint umaHint{};
@@ -377,6 +396,13 @@ bool TryRecordTranslatedComputeOptimized(
         (void)RefreshTranslatedTableUmaBuffers(
             tableRefreshCtx, descriptors, titleHandle, refreshCount, preScanned,
             hasHint ? &umaHint : nullptr);
+        if (profTblUma) {
+            LARGE_INTEGER t2{};
+            QueryPerformanceCounter(&t2);
+            const UINT64 bufTicks =
+                (t2.QuadPart > t1.QuadPart) ? static_cast<UINT64>(t2.QuadPart - t1.QuadPart) : 0ull;
+            AddComputeTblUmaSubTicks(texTicks, bufTicks);
+        }
     };
     const bool hasDispatchThreadsXUd = prep
         ? prep->hasDispatchThreadsXUd

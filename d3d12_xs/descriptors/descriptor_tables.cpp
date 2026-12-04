@@ -1,4 +1,5 @@
 #include "../scarlett_descriptor_bridge.h"
+#include "../scarlett_resource_registry.h"
 #include "../scarlett_vram_budget.h"
 #include <optional>
 
@@ -807,6 +808,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         uint64_t* const mappedVa = matchedHeap->liveViewAddressMapped_.load(std::memory_order_acquire);
         const ScarlettResourceAddressRegistry* const vaReg =
             mappedVa ? resourceRegistry_.load(std::memory_order_acquire) : nullptr;
+        const ScarlettResourceAddressRegistry* const ovLazyReg =
+            vaReg ? vaReg : resourceRegistry_.load(std::memory_order_acquire);
+        OverflowDescriptorCache* ovCache = nullptr;
         ID3D12Resource* strideRes = nullptr;
         std::atomic<uint64_t>* const directSigs = matchedHeap->EnsureLastSyncedTokenSigs();
         const UINT directSigCount = directSigs ? matchedHeap->lastSyncedTokenSigCount_ : 0u;
@@ -888,14 +892,14 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     if (stagingLockCount != 0u && curTokens[i].magic != kCpuMirrorTokenMagic) flushCopyRun();
                     if (curTokens[i].magic == kCpuMirrorTokenMagic) {
                         const uint8_t tokenKind = UnpackKind(curTokens[i].kindAndGen);
-                        const bool tokenCanRematerialize = IsPendingRawToken(curTokens[i]) ||
+                        const bool isPendingRaw = IsPendingRawToken(curTokens[i]);
+                        const bool tokenCanRematerialize = isPendingRaw ||
                             tokenKind == kCpuMirrorKindLazySrv || tokenKind == kCpuMirrorKindLazyUav ||
                             tokenKind == kCpuMirrorKindDeferredUmaTex;
-                        // Only direct-visible slots (< directLimit) use the staging/ViewStripe
-                        // cache. Overflow ring slots (>= directLimit) are transient per-draw/frame
-                        // descriptors and materialize directly into dstVis/dstRawVis without
-                        // ViewStripe mutexes, NativeView heap allocations, NativeViewResIndexShard
-                        // contention, deferredVaIndex locks, or staging->visible copy round-trips.
+                        // Direct-visible slots (< directLimit) use Heap::staging_ + ViewStripe.
+                        // Overflow ring slots (>= directLimit, non-CBV, non-half-view) use the
+                        // content-keyed, 2-way, 64-stripe OverflowDescriptorCache without touching
+                        // ViewStripe mutexes, NativeView allocations, or NativeViewResIndexShards.
                         const bool useStagingCache = !isHalfSlot &&
                             (matchedHeap->viewStripes_ && directSigs != nullptr &&
                              srcSlot < directLimit && srcSlot < directSigCount &&
@@ -906,7 +910,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 return directSigs[srcSlot].load(std::memory_order_acquire) == sig &&
                                     matchedHeap->initialized_[srcSlot].load(std::memory_order_acquire) ==
                                         Heap::kSlotStateNative &&
-                                    (!IsPendingRawToken(curTokens[i]) || !matchedHeap->IsPendingRawDirty(srcSlot));
+                                    (!isPendingRaw || !matchedHeap->IsPendingRawDirty(srcSlot));
                             };
                             const bool wasAlreadySynced = stagingMatches();
                             bool syncRan = false;
@@ -976,7 +980,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             if (syncRan &&
                                 directSigs[srcSlot].load(std::memory_order_acquire) == ComputeFailedTokenSig(sig)) {
                                 stripeLock.unlock();
-                                if (!IsPendingRawToken(curTokens[i]) && tokenKind == kCpuMirrorKindSrv &&
+                                if (!isPendingRaw && tokenKind == kCpuMirrorKindSrv &&
                                     curTokens[i].view.encodedStride != 0u) {
                                     return recordResolveFailure("lease_buffer_srv_materialize_failed", E_FAIL);
                                 }
@@ -988,6 +992,161 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             }
                         }
                         flushCopyRun();
+                        const bool useOverflowCache = !isHalfSlot && srcSlot >= directLimit &&
+                            tokenKind != kCpuMirrorKindCbv;
+                        bool ovKeyValid = false;
+                        uint64_t ovKey0 = 0ull, ovKey1 = 0ull, ovPreTag = 0ull;
+                        uint32_t ovSetIdx = 0u, ovStripeIdx = 0u, ovBaseSlot = 0u;
+                        const bool needRawTwin = matchedHeap->HasRawTwinSlot(dynBase + relIdx);
+                        const D3D12_CPU_DESCRIPTOR_HANDLE dstRawVis = needRawTwin
+                            ? matchedHeap->RawTwinVisibleCpuAt(dynBase + relIdx) : D3D12_CPU_DESCRIPTOR_HANDLE{};
+                        if (useOverflowCache) {
+                            if (isPendingRaw) {
+                                const uint32_t cid = static_cast<uint32_t>(curTokens[i].view.reserved >> 32u);
+                                if (cid != 0u) {
+                                    ovKey0 = (uint64_t{1} << 63u) |
+                                        (uint64_t{tokenKind == kCpuMirrorKindLazyUav ? 1u : 0u} << 62u) |
+                                        uint64_t{cid};
+                                    ovKey1 = curTokens[i].view.contentHash;
+                                    ovKeyValid = true;
+                                }
+                            } else if (UnpackGen(curTokens[i].kindAndGen) != 0u) {
+                                ovKey0 = (uint64_t{curTokens[i].view.recordId} << 32u) |
+                                    uint64_t{curTokens[i].kindAndGen};
+                                ovKey1 = curTokens[i].view.contentHash;
+                                ovKeyValid = true;
+                            }
+                            if (ovKeyValid) {
+                                ovPreTag = SplitMix64(ovKey0 ^ SplitMix64(ovKey1));
+                                if (ovPreTag == 0ull) ovPreTag = 1ull;
+                                ovSetIdx = static_cast<uint32_t>(ovPreTag) &
+                                    (OverflowDescriptorCache::kSetCount - 1u);
+                                ovStripeIdx = OverflowDescriptorCache::StripeForSet(ovSetIdx);
+                                ovBaseSlot = ovSetIdx * OverflowDescriptorCache::kWays;
+                                if (!ovCache) ovCache = EnsureOverflowDescriptorCache();
+                            }
+                        }
+                        if (ovKeyValid && ovCache != nullptr) {
+                            const bool tag0 = (ovCache->preTags[ovBaseSlot].load(std::memory_order_acquire) == ovPreTag);
+                            const bool tag1 = (ovCache->preTags[ovBaseSlot + 1u].load(std::memory_order_acquire) == ovPreTag);
+                            if (tag0 || tag1) {
+                                bool ovHit = false;
+                                bool ovHitFailed = false;
+                                uint8_t hitFlags = 0u, hitResolvedKind = 0u;
+                                uint32_t hitStride = 0u;
+                                uint64_t hitTitleVa = 0ull, hitUavBegin = 0ull, hitUavEnd = 0ull;
+                                ComPtr<ID3D12Resource> hitRes, hitCounter, hitExtraRaw;
+                                UavShadowEntry hitShadow{}, hitRawShadow{};
+                                {
+                                    std::shared_lock<descriptor_bridge_detail::SrwLock> ovReadLock(
+                                        ovCache->stripes[ovStripeIdx].lock);
+                                    for (uint32_t w = 0u; w < OverflowDescriptorCache::kWays; ++w) {
+                                        if (!(w == 0u ? tag0 : tag1)) continue;
+                                        const uint32_t slotIdx = ovBaseSlot + w;
+                                        const auto& e = ovCache->entries[slotIdx];
+                                        if ((e.flags & OverflowDescriptorCache::kFlagValid) == 0u ||
+                                            e.key0 != ovKey0 || e.key1 != ovKey1) {
+                                            continue;
+                                        }
+                                        if ((e.flags & OverflowDescriptorCache::kFlagFailed) != 0u) {
+                                            if (vaTopologyEpoch_.load(std::memory_order_acquire) == e.topEpoch &&
+                                                vaInvalidationEpoch_.load(std::memory_order_acquire) == e.invEpoch) {
+                                                ovHit = true;
+                                                ovHitFailed = true;
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        if (needRawTwin && (e.flags & OverflowDescriptorCache::kFlagHasRawTwin) == 0u) {
+                                            continue;
+                                        }
+                                        if (mappedVa && (e.flags & OverflowDescriptorCache::kFlagHasTitleVa) == 0u) {
+                                            continue;
+                                        }
+                                        if ((e.flags & (OverflowDescriptorCache::kFlagIsPendingRaw |
+                                                        OverflowDescriptorCache::kFlagIsDeferredUmaTex)) != 0u &&
+                                            vaInvalidationEpoch_.load(std::memory_order_acquire) != e.invEpoch) {
+                                            continue;
+                                        }
+                                        if ((e.flags & OverflowDescriptorCache::kFlagIsDeferredUmaTex) != 0u &&
+                                            deferredTexEvictEpoch_.load(std::memory_order_acquire) != e.texEvictEpoch) {
+                                            continue;
+                                        }
+                                        if ((e.flags & OverflowDescriptorCache::kFlagIsLazyAliasCand) != 0u) {
+                                            const uint64_t curAlias = ovLazyReg
+                                                ? ovLazyReg->TextureMutationEpoch()
+                                                : vaTopologyEpoch_.load(std::memory_order_acquire);
+                                            if (curAlias != e.lazyAliasEpoch ||
+                                                (ovLazyReg && (curAlias & 1ull) != 0ull)) {
+                                                continue;
+                                            }
+                                        }
+                                        const UINT64 tCopy0 = udProfEnabled ? static_cast<UINT64>(QpcNow()) : 0ull;
+                                        ++popProf.copyRuns;
+                                        device_->CopyDescriptorsSimple(
+                                            1u, dstVis, ovCache->SlotCpuAt(slotIdx),
+                                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                                        if (needRawTwin) {
+                                            device_->CopyDescriptorsSimple(
+                                                1u, dstRawVis, ovCache->SlotRawCpuAt(slotIdx),
+                                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                                        }
+                                        if (udProfEnabled) {
+                                            popProf.copyTicks += (static_cast<UINT64>(QpcNow()) - tCopy0);
+                                        }
+                                        hitFlags = e.flags;
+                                        hitResolvedKind = e.resolvedKind;
+                                        hitStride = e.encodedStride;
+                                        hitTitleVa = e.titleVa;
+                                        hitUavBegin = e.uavMarkBegin;
+                                        hitUavEnd = e.uavMarkEnd;
+                                        hitRes = e.retainedRes;
+                                        hitCounter = e.retainedCounter;
+                                        hitExtraRaw = e.extraRawShadowRes;
+                                        hitShadow = e.shadowEntry;
+                                        hitRawShadow = e.rawTwinShadowEntry;
+                                        ovHit = true;
+                                        break;
+                                    }
+                                }
+                                if (ovHit) {
+                                    if (ovHitFailed) {
+                                        if (tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
+                                        chunkViewAddrs[i] = 0ull;
+                                        writeNullDynamicSlot(relIdx, dstVis);
+                                        cpuMirrorStats_.nullSlots.fetch_add(1ull, std::memory_order_relaxed);
+                                        continue;
+                                    }
+                                    if ((hitFlags & OverflowDescriptorCache::kFlagHasUavWrittenRange) != 0u && hitRes) {
+                                        GpuWrittenResourceTracker::Instance().MarkWritten(
+                                            hitRes.Get(), hitUavBegin, hitUavEnd);
+                                    }
+                                    ID3D12Resource* const retainedPtr = hitRes.Get();
+                                    ID3D12Resource* const extraRawPtr = hitExtraRaw.Get();
+                                    if (hitRes) lease->resources_.push_back(std::move(hitRes));
+                                    else if (tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
+                                    if (hitCounter) lease->resources_.push_back(std::move(hitCounter));
+                                    if (hitExtraRaw) lease->resources_.push_back(std::move(hitExtraRaw));
+                                    if (hitShadow.shadowResource) {
+                                        const bool needPush = hitShadow.shadowResource.Get() != retainedPtr &&
+                                            hitShadow.shadowResource.Get() != extraRawPtr;
+                                        pushUavShadow(*lease.Get(), std::move(hitShadow), needPush, relIdx + 1u);
+                                    }
+                                    if (hitRawShadow.shadowResource) {
+                                        const bool needPush = hitRawShadow.shadowResource.Get() != retainedPtr &&
+                                            hitRawShadow.shadowResource.Get() != extraRawPtr;
+                                        pushUavShadow(*lease.Get(), std::move(hitRawShadow), needPush, relIdx + 1u);
+                                    }
+                                    chunkStrides[i] = hitStride;
+                                    if (hitStride != 0u) chunkHasNonZeroStride = true;
+                                    if (mappedVa) chunkViewAddrs[i] = hitTitleVa;
+                                    if (hitResolvedKind == kCpuMirrorKindSrv) ++chunkSrvHits;
+                                    else if (hitResolvedKind == kCpuMirrorKindUav) ++chunkUavHits;
+                                    else ++chunkLazyHits;
+                                    continue;
+                                }
+                            }
+                        }
                         const PreRestagedCbvSlot* preCbv = tokenKind == kCpuMirrorKindCbv
                             ? findPreRestagedCbv(preRestagedCbvs, preRestagedCbvCount, relIdx) : nullptr;
                         if (preCbv != nullptr && preCbv->baseSig == sig) {
@@ -997,9 +1156,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             ++popProf.syncCbvCalls;
                             lease->cbvSnapshots_.push_back(preCbv->snapshot);
                             device_->CreateConstantBufferView(&preCbv->desc, dstVis);
-                            if (matchedHeap->HasRawTwinSlot(dynBase + relIdx)) {
-                                WriteRawTwinCbvToHandles(*matchedHeap, &preCbv->desc, {},
-                                    matchedHeap->RawTwinVisibleCpuAt(dynBase + relIdx));
+                            if (needRawTwin) {
+                                WriteRawTwinCbvToHandles(*matchedHeap, &preCbv->desc, {}, dstRawVis);
                             }
                             if (udProfEnabled) {
                                 const UINT64 dt = static_cast<UINT64>(QpcNow()) - t0;
@@ -1008,6 +1166,28 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             }
                             cpuMirrorStats_.cbvMirrored.fetch_add(1ull, std::memory_order_relaxed);
                         } else {
+                            const bool canFillOvCache = ovKeyValid && ovCache != nullptr &&
+                                (!needRawTwin || ovCache->EnsureRawTwinHeaps(device_.Get()));
+                            const uint32_t scratchBit = canFillOvCache ? ovCache->AcquireScratchSlot() : UINT32_MAX;
+                            struct ScratchSlotGuard {
+                                OverflowDescriptorCache* cache;
+                                uint32_t bit;
+                                ~ScratchSlotGuard() noexcept {
+                                    if (cache && bit != UINT32_MAX) cache->ReleaseScratchSlot(bit);
+                                }
+                            } scratchGuard{ovCache, scratchBit};
+                            uint64_t snapSweepSeq = 0ull;
+                            bool sweepWasIdle = false;
+                            uint64_t snapInvEpoch = 0ull, snapTopEpoch = 0ull;
+                            uint64_t snapTexEvictEpoch = 0ull, snapLazyAliasEpoch = 0ull;
+                            if (scratchBit != UINT32_MAX) {
+                                snapSweepSeq = ovCache->sweepSeq.load(std::memory_order_seq_cst);
+                                sweepWasIdle = (ovCache->activeSweeps.load(std::memory_order_seq_cst) == 0u);
+                                snapInvEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
+                                snapTopEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
+                                snapTexEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
+                                snapLazyAliasEpoch = ovLazyReg ? ovLazyReg->TextureMutationEpoch() : snapTopEpoch;
+                            }
                             const UINT64 t0 = udProfEnabled ? static_cast<UINT64>(QpcNow()) : 0ull;
                             ++popProf.syncCalls;
                             ++(tokenKind == kCpuMirrorKindCbv ? popProf.syncCbvCalls : popProf.syncMatCalls);
@@ -1016,22 +1196,119 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             uint32_t encodedStride = 0u;
                             UavShadowEntry shadowEntry{};
                             UavShadowEntry rawTwinShadowEntry{};
-                            const Heap* rawTwinHeap =
-                                matchedHeap->HasRawTwinSlot(dynBase + relIdx) ? matchedHeap : nullptr;
-                            const D3D12_CPU_DESCRIPTOR_HANDLE dstRawVis = rawTwinHeap
-                                ? matchedHeap->RawTwinVisibleCpuAt(dynBase + relIdx) : D3D12_CPU_DESCRIPTOR_HANDLE{};
+                            OverflowMatMeta ovMatMeta{};
+                            const Heap* rawTwinHeap = needRawTwin ? matchedHeap : nullptr;
+                            const D3D12_CPU_DESCRIPTOR_HANDLE dstStagingScr = (scratchBit != UINT32_MAX)
+                                ? ovCache->ScratchCpuAt(scratchBit) : D3D12_CPU_DESCRIPTOR_HANDLE{};
+                            const D3D12_CPU_DESCRIPTOR_HANDLE dstRawStagingScr = (needRawTwin && scratchBit != UINT32_MAX)
+                                ? ovCache->ScratchRawCpuAt(scratchBit) : D3D12_CPU_DESCRIPTOR_HANDLE{};
                             const bool matOk = MaterializeCpuMirrorTokenIntoSlot(
-                                curTokens[i], dstVis, D3D12_CPU_DESCRIPTOR_HANDLE{},
+                                curTokens[i], dstVis, dstStagingScr,
                                 retainedRes, retainedCounter, encodedStride, &shadowEntry,
-                                nullptr, isHalfSlot, rawTwinHeap, dstRawVis, D3D12_CPU_DESCRIPTOR_HANDLE{},
+                                nullptr, isHalfSlot, rawTwinHeap, dstRawVis, dstRawStagingScr,
                                 &extraRawShadowRes, &cbvSnapshot, mappedVa ? &chunkViewAddrs[i] : nullptr,
-                                &rawTwinShadowEntry);
+                                &rawTwinShadowEntry, (scratchBit != UINT32_MAX) ? &ovMatMeta : nullptr);
                             if (udProfEnabled) {
                                 const UINT64 dt = static_cast<UINT64>(QpcNow()) - t0;
                                 popProf.syncTicks += dt;
                                 (tokenKind == kCpuMirrorKindCbv ? popProf.syncCbvTicks : popProf.syncMatTicks) += dt;
                             }
                             if (matOk) {
+                                if (scratchBit != UINT32_MAX && !ovMatMeta.suppressOverflowCache && sweepWasIdle) {
+                                    bool epochsStillValid = true;
+                                    if ((isPendingRaw || ovMatMeta.isDeferredUmaTex) &&
+                                        vaInvalidationEpoch_.load(std::memory_order_acquire) != snapInvEpoch) {
+                                        epochsStillValid = false;
+                                    }
+                                    if (epochsStillValid && ovMatMeta.isDeferredUmaTex &&
+                                        deferredTexEvictEpoch_.load(std::memory_order_acquire) != snapTexEvictEpoch) {
+                                        epochsStillValid = false;
+                                    }
+                                    if (epochsStillValid && ovMatMeta.isLazyAliasCandidate) {
+                                        const uint64_t curAlias = ovLazyReg
+                                            ? ovLazyReg->TextureMutationEpoch()
+                                            : vaTopologyEpoch_.load(std::memory_order_acquire);
+                                        if (curAlias != snapLazyAliasEpoch ||
+                                            (ovLazyReg && (curAlias & 1ull) != 0ull)) {
+                                            epochsStillValid = false;
+                                        }
+                                    }
+                                    if (epochsStillValid) {
+                                        OverflowDescriptorCache::Entry displaced{};
+                                        {
+                                            auto& stripe = ovCache->stripes[ovStripeIdx];
+                                            std::unique_lock<descriptor_bridge_detail::SrwLock> ovWriteLock(stripe.lock);
+                                            if (ovCache->activeSweeps.load(std::memory_order_acquire) == 0u &&
+                                                ovCache->sweepSeq.load(std::memory_order_acquire) == snapSweepSeq) {
+                                                uint32_t victimWay = OverflowDescriptorCache::kWays;
+                                                uint32_t emptyWay = OverflowDescriptorCache::kWays;
+                                                for (uint32_t w = 0u; w < OverflowDescriptorCache::kWays; ++w) {
+                                                    const auto& curE = ovCache->entries[ovBaseSlot + w];
+                                                    if ((curE.flags & OverflowDescriptorCache::kFlagValid) == 0u) {
+                                                        if (emptyWay == OverflowDescriptorCache::kWays) emptyWay = w;
+                                                    } else if (curE.key0 == ovKey0 && curE.key1 == ovKey1) {
+                                                        victimWay = w;
+                                                        break;
+                                                    }
+                                                }
+                                                if (victimWay == OverflowDescriptorCache::kWays) {
+                                                    if (emptyWay < OverflowDescriptorCache::kWays) {
+                                                        victimWay = emptyWay;
+                                                    } else {
+                                                        const uint8_t nextToggle = static_cast<uint8_t>(
+                                                            ovCache->setVictimToggle[ovSetIdx] ^ 1u);
+                                                        ovCache->setVictimToggle[ovSetIdx] = nextToggle;
+                                                        victimWay = static_cast<uint32_t>(nextToggle);
+                                                    }
+                                                }
+                                                const uint32_t dstOvSlot = ovBaseSlot + victimWay;
+                                                device_->CopyDescriptorsSimple(
+                                                    1u, ovCache->SlotCpuAt(dstOvSlot), dstStagingScr,
+                                                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                                                if (needRawTwin) {
+                                                    device_->CopyDescriptorsSimple(
+                                                        1u, ovCache->SlotRawCpuAt(dstOvSlot), dstRawStagingScr,
+                                                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                                                }
+                                                auto& dstE = ovCache->entries[dstOvSlot];
+                                                const bool wasValid =
+                                                    (dstE.flags & OverflowDescriptorCache::kFlagValid) != 0u;
+                                                displaced = std::move(dstE);
+                                                dstE = OverflowDescriptorCache::Entry{};
+                                                dstE.key0 = ovKey0;
+                                                dstE.key1 = ovKey1;
+                                                dstE.invEpoch = snapInvEpoch;
+                                                dstE.texEvictEpoch = snapTexEvictEpoch;
+                                                dstE.topEpoch = snapTopEpoch;
+                                                dstE.lazyAliasEpoch = snapLazyAliasEpoch;
+                                                dstE.titleVa = mappedVa ? chunkViewAddrs[i] : 0ull;
+                                                dstE.uavMarkBegin = ovMatMeta.uavMarkBegin;
+                                                dstE.uavMarkEnd = ovMatMeta.uavMarkEnd;
+                                                dstE.encodedStride = encodedStride;
+                                                uint32_t fl = OverflowDescriptorCache::kFlagValid;
+                                                if (isPendingRaw) fl |= OverflowDescriptorCache::kFlagIsPendingRaw;
+                                                if (ovMatMeta.isDeferredUmaTex) fl |= OverflowDescriptorCache::kFlagIsDeferredUmaTex;
+                                                if (ovMatMeta.isLazyAliasCandidate) fl |= OverflowDescriptorCache::kFlagIsLazyAliasCand;
+                                                if (needRawTwin) fl |= OverflowDescriptorCache::kFlagHasRawTwin;
+                                                if (ovMatMeta.hasUavWrittenRange) fl |= OverflowDescriptorCache::kFlagHasUavWrittenRange;
+                                                if (mappedVa) fl |= OverflowDescriptorCache::kFlagHasTitleVa;
+                                                dstE.flags = static_cast<uint8_t>(fl);
+                                                dstE.resolvedKind = ovMatMeta.resolvedKind ? ovMatMeta.resolvedKind : tokenKind;
+                                                dstE.retainedRes = retainedRes;
+                                                dstE.retainedCounter = retainedCounter;
+                                                dstE.extraRawShadowRes = extraRawShadowRes;
+                                                dstE.shadowEntry = shadowEntry;
+                                                dstE.rawTwinShadowEntry = rawTwinShadowEntry;
+                                                if (!wasValid) {
+                                                    stripe.activeCount.store(
+                                                        stripe.activeCount.load(std::memory_order_relaxed) + 1u,
+                                                        std::memory_order_release);
+                                                }
+                                                ovCache->preTags[dstOvSlot].store(ovPreTag, std::memory_order_release);
+                                            }
+                                        }
+                                    }
+                                }
                                 ID3D12Resource* const retainedPtr = retainedRes.Get();
                                 ID3D12Resource* const extraRawPtr = extraRawShadowRes.Get();
                                 if (cbvSnapshot) lease->cbvSnapshots_.push_back(std::move(cbvSnapshot));
@@ -1053,10 +1330,63 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 if (encodedStride != 0u) chunkHasNonZeroStride = true;
                             } else if (tokenKind == kCpuMirrorKindCbv) {
                                 return recordResolveFailure("lease_cbv_materialize_failed", E_FAIL);
-                            } else if (!IsPendingRawToken(curTokens[i]) && tokenKind == kCpuMirrorKindSrv &&
+                            } else if (!isPendingRaw && tokenKind == kCpuMirrorKindSrv &&
                                        curTokens[i].view.encodedStride != 0u) {
                                 return recordResolveFailure("lease_buffer_srv_materialize_failed", E_FAIL);
                             } else {
+                                if (scratchBit != UINT32_MAX && isPendingRaw && sweepWasIdle &&
+                                    vaTopologyEpoch_.load(std::memory_order_acquire) == snapTopEpoch &&
+                                    vaInvalidationEpoch_.load(std::memory_order_acquire) == snapInvEpoch) {
+                                    OverflowDescriptorCache::Entry displaced{};
+                                    {
+                                        auto& stripe = ovCache->stripes[ovStripeIdx];
+                                        std::unique_lock<descriptor_bridge_detail::SrwLock> ovWriteLock(stripe.lock);
+                                        if (ovCache->activeSweeps.load(std::memory_order_acquire) == 0u &&
+                                            ovCache->sweepSeq.load(std::memory_order_acquire) == snapSweepSeq) {
+                                            uint32_t victimWay = OverflowDescriptorCache::kWays;
+                                            uint32_t emptyWay = OverflowDescriptorCache::kWays;
+                                            for (uint32_t w = 0u; w < OverflowDescriptorCache::kWays; ++w) {
+                                                const auto& curE = ovCache->entries[ovBaseSlot + w];
+                                                if ((curE.flags & OverflowDescriptorCache::kFlagValid) == 0u) {
+                                                    if (emptyWay == OverflowDescriptorCache::kWays) emptyWay = w;
+                                                } else if (curE.key0 == ovKey0 && curE.key1 == ovKey1) {
+                                                    victimWay = w;
+                                                    break;
+                                                }
+                                            }
+                                            if (victimWay == OverflowDescriptorCache::kWays) {
+                                                if (emptyWay < OverflowDescriptorCache::kWays) {
+                                                    victimWay = emptyWay;
+                                                } else {
+                                                    const uint8_t nextToggle = static_cast<uint8_t>(
+                                                        ovCache->setVictimToggle[ovSetIdx] ^ 1u);
+                                                    ovCache->setVictimToggle[ovSetIdx] = nextToggle;
+                                                    victimWay = static_cast<uint32_t>(nextToggle);
+                                                }
+                                            }
+                                            const uint32_t dstOvSlot = ovBaseSlot + victimWay;
+                                            auto& dstE = ovCache->entries[dstOvSlot];
+                                            const bool wasValid =
+                                                (dstE.flags & OverflowDescriptorCache::kFlagValid) != 0u;
+                                            displaced = std::move(dstE);
+                                            dstE = OverflowDescriptorCache::Entry{};
+                                            dstE.key0 = ovKey0;
+                                            dstE.key1 = ovKey1;
+                                            dstE.invEpoch = snapInvEpoch;
+                                            dstE.topEpoch = snapTopEpoch;
+                                            dstE.flags = static_cast<uint8_t>(
+                                                OverflowDescriptorCache::kFlagValid |
+                                                OverflowDescriptorCache::kFlagFailed |
+                                                OverflowDescriptorCache::kFlagIsPendingRaw);
+                                            if (!wasValid) {
+                                                stripe.activeCount.store(
+                                                    stripe.activeCount.load(std::memory_order_relaxed) + 1u,
+                                                    std::memory_order_release);
+                                            }
+                                            ovCache->preTags[dstOvSlot].store(ovPreTag, std::memory_order_release);
+                                        }
+                                    }
+                                }
                                 if (tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
                                 chunkViewAddrs[i] = 0ull;
                                 writeNullDynamicSlot(relIdx, dstVis);

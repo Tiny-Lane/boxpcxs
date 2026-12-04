@@ -946,7 +946,38 @@ int main()
                         }
                     }
                     CHECK(sawStart && sawTail);
+
+                    // Phase 10.5A: Subsequent clean 6 MiB probe completes in 1 read-only syscall (0 dirty).
+                    uint64_t cleanQueried = 0ull;
+                    uint64_t cleanDirty = 0ull;
+                    bool cleanOk = false;
+                    const uint64_t cleanPostRadix = sharedJournal.DrainXmemRangesToRadix(
+                        multiSpan, &cleanQueried, &cleanDirty, &cleanOk);
+                    CHECK(cleanOk && cleanQueried == 1ull && cleanDirty == 0ull &&
+                          cleanPostRadix >= multiPostRadix);
                     CHECK(VirtualFree(multiBuf, 0, MEM_RELEASE));
+
+                    // Phase 10.5A: Uncommitted MEM_RESERVE pages report outSkipUnarmablePages in one shot.
+                    if (pc_compat::ScarlettReadOnlyPageGuard::IsEnabled()) {
+                        constexpr SIZE_T kResPages = 4u;
+                        auto* const resBuf = VirtualAlloc(
+                            nullptr, kResPages * 65536u, MEM_RESERVE, PAGE_NOACCESS);
+                        CHECK(resBuf != nullptr);
+                        std::array<pc_compat::ScarlettReadOnlyPageGuard::XmemMappedPageGuardProof, kResPages> resProofs{};
+                        uint64_t resEpoch = 0ull;
+                        bool resSawPriv = false;
+                        size_t resSkipUnarmable = 0u;
+                        const size_t resArmed =
+                            pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().TryArmContiguousXmemSingleAliasRun(
+                                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(resBuf)),
+                                kResPages,
+                                resProofs,
+                                resEpoch,
+                                &resSawPriv,
+                                &resSkipUnarmable);
+                        CHECK(resArmed == 0u && !resSawPriv && resSkipUnarmable == kResPages);
+                        CHECK(VirtualFree(resBuf, 0, MEM_RELEASE));
+                    }
                 }
 
                 CHECK(VirtualFree(bufA, 0, MEM_RELEASE));

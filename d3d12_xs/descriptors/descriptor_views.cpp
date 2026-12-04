@@ -879,11 +879,19 @@ void ScarlettDescriptorBridge::TrackDeferredVaSlot(UINT64 titleVa, uint64_t heap
     if (pendingSeq != 0ull) {
         tokenSig = 0ull;
     }
+    const DeferredVaSlotRef ref{heapId, slot, pendingSeq, tokenSig};
+    {
+        std::shared_lock readLock(deferredVaIndexMutex_);
+        const auto it = deferredVaSlotIndex_.find(titleVa);
+        if (it != deferredVaSlotIndex_.end() && it->second.find(ref) != it->second.end()) {
+            return;
+        }
+    }
     try {
         std::unique_lock lock(deferredVaIndexMutex_);
         // Multiple bindless heaps can reference the same texture. Deduplicate without
         // dropping live references or scanning every existing slot for this address.
-        deferredVaSlotIndex_[titleVa].insert(DeferredVaSlotRef{heapId, slot, pendingSeq, tokenSig});
+        deferredVaSlotIndex_[titleVa].insert(ref);
         deferredVaSlotCount_.store(
             static_cast<uint64_t>(deferredVaSlotIndex_.size()), std::memory_order_release);
     } catch (const std::bad_alloc&) {
@@ -1210,6 +1218,20 @@ try
         }
     }
     if (invalidated > 0u) {
+        if (overflowDescriptorCachePtr_.load(std::memory_order_acquire) != nullptr) {
+            std::unordered_set<uint32_t> resetContentIds;
+            try {
+                for (const auto& [va, slots] : refs) {
+                    (void)va;
+                    for (const DeferredVaSlotRef& ref : slots) {
+                        const uint32_t cid = static_cast<uint32_t>(ref.pendingSeq >> 32u);
+                        if (cid != 0u) resetContentIds.insert(cid);
+                    }
+                }
+            } catch (const std::bad_alloc&) {
+            }
+            InvalidateOverflowPendingContentIds(resetContentIds, titleVa, titleSizeBytes);
+        }
         directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
     }
     return invalidated;
@@ -1225,9 +1247,13 @@ UINT ScarlettDescriptorBridge::RefreshResourceMinLodClamp(
     UINT prevMappedBaseMip,
     UINT newMappedBaseMip) const noexcept
 {
-    if (!device_ || !resource ||
-        prevMappedBaseMip == newMappedBaseMip ||
-        nativeViewResIndexTotal_.load(std::memory_order_acquire) == 0ull) {
+    if (!device_ || !resource || prevMappedBaseMip == newMappedBaseMip) {
+        return 0u;
+    }
+    // Evict cached overflow descriptors referencing this reserved texture so subsequent
+    // overflow binds recreate SRVs with the updated ResourceMinLODClamp.
+    static_cast<void>(PurgeOverflowResource(resource, nullptr));
+    if (nativeViewResIndexTotal_.load(std::memory_order_acquire) == 0ull) {
         return 0u;
     }
     std::vector<NativeViewResIndexEntry> entries;
@@ -1326,12 +1352,15 @@ bool ScarlettDescriptorBridge::PurgeNativeViewResource(
     bool allowComDeref,
     bool enqueueRebind) const noexcept
 {
-    if (!resource || nativeViewResIndexTotal_.load(std::memory_order_acquire) == 0ull) {
+    if (!resource) {
         return false;
     }
-    bool purgedAny = false;
     ID3D12Resource* const unwrapped =
         allowComDeref ? ScarlettResource::UnwrapIfMaterialized(resource) : nullptr;
+    bool purgedAny = PurgeOverflowResource(resource, unwrapped);
+    if (nativeViewResIndexTotal_.load(std::memory_order_acquire) == 0ull) {
+        return purgedAny;
+    }
     std::array<const ID3D12Resource*, 2u> targets{};
     size_t targetCount = 0u;
     targets[targetCount++] = resource;

@@ -191,6 +191,7 @@ struct FastXMemReadbackProbe {
     pc_compat::ScarlettXMemSemantics sem{};
     bool hasMetadata = false;
     bool coversFullRange = false;
+    bool fullRangeGpuWritable = false;
     bool confirmedCommittedWritable = false;
 };
 
@@ -252,9 +253,16 @@ FastXMemReadbackProbe ProbeFastXMemRegionForReadback(UINT64 address, UINT64 byte
         category == pc_compat::ScarlettPhysicalMappingCategory::StaticGraphicsSection ||
         category == pc_compat::ScarlettPhysicalMappingCategory::DynamicPhysicalPool ||
         category == pc_compat::ScarlettPhysicalMappingCategory::AliasedPhysicalSection;
+    constexpr DWORD kGpuRoOrExecMask = 0x00001000u | 0x00004000u | 0x00008000u;
+    constexpr DWORD kGpuRwMask = 0x00002000u | 0x00010000u;
+    const bool explicitGpuRoOrExec =
+        ((first.originalProtect & kGpuRoOrExecMask) != 0u) &&
+        ((first.originalProtect & kGpuRwMask) == 0u);
     const bool gpuWritable =
+        !explicitGpuRoOrExec &&
         !(out.sem.gpuReadOnlyKnown && !out.sem.gpuWriteAllowedKnown) &&
         !out.sem.gpuNoAccessKnown;
+    out.fullRangeGpuWritable = coversFullRange && gpuWritable;
     // Managed placeholder pools store the placeholder's PAGE_NOACCESS in originalProtect
     // even when a live committed directMap is mapped PAGE_READWRITE; only reject explicit
     // CPU read-only protections on physical direct maps.
@@ -490,7 +498,7 @@ public:
     static constexpr UINT64 kMaxSlabBytes = 4ull * 1024ull * 1024ull;
     static constexpr UINT64 kSlabGranularityBytes = 64ull * 1024ull;
     static constexpr UINT64 kSliceAlignBytes = 256ull;
-    static constexpr size_t kMaxIdleSlabsToKeep = 6u;
+    static constexpr size_t kMaxIdleSlabsToKeep = 12u;
     static constexpr size_t kMaxTotalSlabs = 48u;
 
     static SmallReadbackStagingPool& Instance() noexcept
@@ -502,6 +510,11 @@ public:
     UINT64 OneShotFallbackCount() const noexcept
     {
         return oneShotFallbacks_.load(std::memory_order_relaxed);
+    }
+
+    UINT64 SlabCreateCount() const noexcept
+    {
+        return slabCreates_.load(std::memory_order_relaxed);
     }
 
     bool AcquireSlice(
@@ -630,6 +643,7 @@ public:
             if (!created || !created->buffer) {
                 return false;
             }
+            slabCreates_.fetch_add(1ull, std::memory_order_relaxed);
             outBuf = created->buffer;
             outOffset = 0ull;
             created->cursor = sizeBytes;
@@ -794,6 +808,7 @@ private:
     UINT64 useSeq_ = 0ull;
     UINT64 nextSlabBytes_ = kInitialSlabBytes;
     std::atomic<UINT64> oneShotFallbacks_{0ull};
+    std::atomic<UINT64> slabCreates_{0ull};
     size_t activeHint_ = 0u;
 };
 
@@ -2508,14 +2523,42 @@ bool IsNativeResourceInPlaceTagged(ID3D12Resource* native) noexcept
 struct SelectiveUavProfCounters {
     std::atomic<UINT64> prepTicks{0ull};
     std::atomic<UINT64> aliasTicks{0ull};
+    std::atomic<UINT64> metaTicks{0ull};
+    std::atomic<UINT64> accessTicks{0ull};
+    std::atomic<UINT64> captureTicks{0ull};
+    std::atomic<UINT64> stageTicks{0ull};
+    std::atomic<UINT64> recordTicks{0ull};
     std::atomic<UINT64> queued{0ull};
     std::atomic<UINT64> tplHit{0ull};
     std::atomic<UINT64> fastConfirm{0ull};
     std::atomic<UINT64> gpuOptSkip{0ull};
+    std::atomic<UINT64> accFail{0ull};
+    std::atomic<UINT64> capFail{0ull};
+    std::atomic<UINT64> budgetSkip{0ull};
     std::atomic<UINT64> aliasCopies{0ull};
 };
 
 SelectiveUavProfCounters g_selectiveUavProf{};
+
+inline UINT64 QueryUavProfQpc() noexcept
+{
+    LARGE_INTEGER li{};
+    QueryPerformanceCounter(&li);
+    return static_cast<UINT64>(li.QuadPart);
+}
+
+bool IsXMemRangeUnmappedPlaceholder(UINT64 titleVa, UINT64 bytes) noexcept
+{
+    if (titleVa < 0x10000ull || bytes == 0ull || bytes > UINTPTR_MAX - titleVa) {
+        return false;
+    }
+    const auto api = pc_compat::mapped_identity::Resolve();
+    if (!api.queryUmaRange) {
+        return false;
+    }
+    UINT64 cpuVa = 0ull;
+    return api.queryUmaRange(titleVa, static_cast<SIZE_T>(bytes), &cpuVa) == MEM_RESERVE;
+}
 
 // Per-thread page-level alias translation cache (zero COM refs).
 // Avoids acquiring xmem state.mappingLock when bufMutEpoch bumps while xmemMapGen is stable.
@@ -2560,64 +2603,175 @@ struct TranslateAliasPageCache {
     }
 };
 
-// ComPtr-free PlacedBufferReadback capture-template cache (zero COM refs on TLS).
-// Reuses verified (sliceBegin, sliceEnd) + resolvedCpuPages_ + capturedMappingGen_ across
-// readbacks of the same committed XMem buffer while mappingGeneration is unchanged, avoiding
-// RegisterNativeTitleSpan + QueryClippedGpuWritableSubranges + per-64KiB VirtualQuery/xmem loops.
-struct ReadbackCaptureTemplateCache {
-    static constexpr size_t kSets = 256u;
+// Unified 64-shard cross-thread eligibility + readback capture-template cache (zero COM refs).
+// Replaces separate per-thread metadata and template caches so parallel recording threads share
+// a single XMem probe and CaptureMappingGeneration per buffer per mapping generation, eliminating
+// redundant xmem mappingLock / VirtualQuery stalls across worker threads.
+class SharedSelectiveUavReadbackCache final {
+public:
+    static constexpr size_t kShards = 64u;
+    static constexpr size_t kSetsPerShard = 16u;
     static constexpr size_t kWays = 2u;
-    struct Entry {
-        UINT64 token = 0ull;
-        const void* titleBacking = nullptr;
-        UINT64 width = 0ull;
+
+    static constexpr uint8_t kStatusNone = 0u;
+    static constexpr uint8_t kRejectPermanent = 1u;
+    static constexpr uint8_t kRejectNeedsAlias = 2u;
+    static constexpr uint8_t kRejectUnmappedForMapGen = 3u;
+    static constexpr uint8_t kRejectCaptureFailForMapGen = 4u;
+    static constexpr uint8_t kEligibleGeneral = 5u;
+    static constexpr uint8_t kEligibleXmemFullWritable = 6u;
+    static constexpr uint8_t kEligibleXmemConfirmed = 7u;
+
+    struct LookupResult {
+        uint8_t status = kStatusNone;
+        bool hasTemplate = false;
+        const void* templateBacking = nullptr;
+        UINT64 templateWidth = 0ull;
         UINT64 sliceBegin = 0ull;
         UINT64 sliceEnd = 0ull;
-        UINT64 xmemMapGen = 0ull;
         pc_compat::PlacedBufferReadback templateRb{};
     };
-    std::array<std::array<Entry, kWays>, kSets> sets{};
-    std::array<uint8_t, kSets> nextWay{};
 
-    static size_t SetIndex(UINT64 token, UINT64 width) noexcept
+    static SharedSelectiveUavReadbackCache& Instance() noexcept
     {
-        const uint64_t h =
-            (token * 11400714819323198485ull) ^
-            (width * 14029467366897019727ull);
-        return static_cast<size_t>(h >> 56u) & (kSets - 1u);
+        static auto* s_instance = new SharedSelectiveUavReadbackCache();
+        return *s_instance;
     }
 
-    bool TryCopyTemplate(
+    LookupResult Lookup(
+        const ID3D12Resource* native,
         UINT64 token,
-        const void* titleBacking,
-        UINT64 width,
-        UINT64 curXmemMapGen,
-        UINT64& outSliceBegin,
-        UINT64& outSliceEnd,
-        pc_compat::PlacedBufferReadback& outRb) const noexcept
+        UINT64 baseAddress,
+        UINT64 backingBytes,
+        UINT64 expectedWidth,
+        UINT64 bufMutEpoch,
+        UINT64 curXmemMapGen) noexcept
     {
-        if (token == 0ull || !titleBacking || width == 0ull || curXmemMapGen == 0ull) {
-            return false;
+        LookupResult out{};
+        if (!native || token == 0ull) {
+            return out;
         }
-        const auto& ways = sets[SetIndex(token, width)];
+        const uint64_t h = HashKey(native, token);
+        auto& shard = shards_[static_cast<size_t>(h >> 58u) & (kShards - 1u)];
+        const size_t setIdx = static_cast<size_t>(h >> 54u) & (kSetsPerShard - 1u);
+
+        SrwSharedGuard lock(shard.lock);
+        const auto& ways = shard.sets[setIdx];
         for (size_t w = 0u; w < kWays; ++w) {
-            const auto& e = ways[w];
-            if (e.token == token &&
-                e.titleBacking == titleBacking &&
-                e.width == width &&
-                e.xmemMapGen == curXmemMapGen &&
+            const Entry& e = ways[w];
+            if (e.native != native || e.token != token ||
+                e.baseAddress != baseAddress || e.backingBytes != backingBytes ||
+                e.status == kStatusNone) {
+                continue;
+            }
+            bool statusValid = false;
+            switch (e.status) {
+            case kRejectPermanent:
+                statusValid = true;
+                break;
+            case kRejectNeedsAlias:
+                statusValid = (e.bufMutEpoch == bufMutEpoch && e.metaXmemMapGen == curXmemMapGen);
+                break;
+            case kRejectUnmappedForMapGen:
+            case kRejectCaptureFailForMapGen:
+            case kEligibleXmemFullWritable:
+            case kEligibleXmemConfirmed:
+                statusValid = (curXmemMapGen != 0ull && e.metaXmemMapGen == curXmemMapGen);
+                break;
+            case kEligibleGeneral:
+                statusValid = (curXmemMapGen == 0ull || e.metaXmemMapGen == curXmemMapGen);
+                break;
+            default:
+                statusValid = false;
+                break;
+            }
+            if (!statusValid) {
+                return out;
+            }
+            out.status = e.status;
+            if (e.hasTemplate &&
+                curXmemMapGen != 0ull &&
+                e.templateXmemMapGen == curXmemMapGen &&
+                e.templateWidth == expectedWidth &&
                 e.sliceEnd > e.sliceBegin) {
-                outSliceBegin = e.sliceBegin;
-                outSliceEnd = e.sliceEnd;
-                outRb = e.templateRb;
-                return true;
+                out.hasTemplate = true;
+                out.templateBacking = e.templateBacking;
+                out.templateWidth = e.templateWidth;
+                out.sliceBegin = e.sliceBegin;
+                out.sliceEnd = e.sliceEnd;
+                out.templateRb = e.templateRb;
+            }
+            return out;
+        }
+        return out;
+    }
+
+    void StoreStatus(
+        const ID3D12Resource* native,
+        UINT64 token,
+        UINT64 baseAddress,
+        UINT64 backingBytes,
+        UINT64 bufMutEpoch,
+        UINT64 metaXmemMapGen,
+        uint8_t status) noexcept
+    {
+        if (!native || token == 0ull || status == kStatusNone) {
+            return;
+        }
+        const uint64_t h = HashKey(native, token);
+        auto& shard = shards_[static_cast<size_t>(h >> 58u) & (kShards - 1u)];
+        const size_t setIdx = static_cast<size_t>(h >> 54u) & (kSetsPerShard - 1u);
+
+        SrwExclusiveGuard lock(shard.lock);
+        auto& ways = shard.sets[setIdx];
+        for (size_t w = 0u; w < kWays; ++w) {
+            if (ways[w].native == native && ways[w].token == token) {
+                auto& dst = ways[w];
+                const bool keepTemplate =
+                    dst.hasTemplate &&
+                    dst.baseAddress == baseAddress &&
+                    dst.backingBytes == backingBytes &&
+                    dst.templateXmemMapGen == metaXmemMapGen &&
+                    metaXmemMapGen != 0ull &&
+                    (status == kEligibleGeneral ||
+                     status == kEligibleXmemFullWritable ||
+                     status == kEligibleXmemConfirmed);
+                dst.baseAddress = baseAddress;
+                dst.backingBytes = backingBytes;
+                dst.bufMutEpoch = bufMutEpoch;
+                dst.metaXmemMapGen = metaXmemMapGen;
+                dst.status = status;
+                if (!keepTemplate) {
+                    dst.hasTemplate = false;
+                    dst.templateBacking = nullptr;
+                    dst.templateWidth = 0ull;
+                    dst.sliceBegin = 0ull;
+                    dst.sliceEnd = 0ull;
+                    dst.templateXmemMapGen = 0ull;
+                    dst.templateRb = {};
+                }
+                return;
             }
         }
-        return false;
+        const size_t victim = static_cast<size_t>(shard.nextWay[setIdx]++ & 1u);
+        Entry entry{};
+        entry.native = native;
+        entry.token = token;
+        entry.baseAddress = baseAddress;
+        entry.backingBytes = backingBytes;
+        entry.bufMutEpoch = bufMutEpoch;
+        entry.metaXmemMapGen = metaXmemMapGen;
+        entry.status = status;
+        ways[victim] = std::move(entry);
     }
 
     void StoreTemplate(
+        const ID3D12Resource* native,
         UINT64 token,
+        UINT64 baseAddress,
+        UINT64 backingBytes,
+        UINT64 bufMutEpoch,
+        uint8_t status,
         const void* titleBacking,
         UINT64 width,
         UINT64 sliceBegin,
@@ -2625,11 +2779,11 @@ struct ReadbackCaptureTemplateCache {
         UINT64 xmemMapGen,
         const pc_compat::PlacedBufferReadback& capturedRb) noexcept
     {
-        if (token == 0ull || !titleBacking || width == 0ull ||
+        if (!native || token == 0ull || !titleBacking || width == 0ull ||
             sliceEnd <= sliceBegin || xmemMapGen == 0ull) {
             return;
         }
-        // Strip every COM ref and external lease before storing in TLS.
+        // Strip every COM ref and external lease before storing in the shared cache.
         pc_compat::PlacedBufferReadback cleanCopy = capturedRb;
         cleanCopy.source.Reset();
         cleanCopy.destination.Reset();
@@ -2638,23 +2792,77 @@ struct ReadbackCaptureTemplateCache {
         cleanCopy.titleBuffer.Reset();
         cleanCopy.rawArenaLease.reset();
 
-        const size_t setIdx = SetIndex(token, width);
-        auto& ways = sets[setIdx];
+        const uint64_t h = HashKey(native, token);
+        auto& shard = shards_[static_cast<size_t>(h >> 58u) & (kShards - 1u)];
+        const size_t setIdx = static_cast<size_t>(h >> 54u) & (kSetsPerShard - 1u);
+
+        SrwExclusiveGuard lock(shard.lock);
+        auto& ways = shard.sets[setIdx];
+        size_t targetWay = SIZE_MAX;
         for (size_t w = 0u; w < kWays; ++w) {
-            if (ways[w].token == token &&
-                ways[w].titleBacking == titleBacking &&
-                ways[w].width == width) {
-                ways[w].sliceBegin = sliceBegin;
-                ways[w].sliceEnd = sliceEnd;
-                ways[w].xmemMapGen = xmemMapGen;
-                ways[w].templateRb = std::move(cleanCopy);
-                return;
+            if (ways[w].native == native && ways[w].token == token) {
+                targetWay = w;
+                break;
             }
         }
-        const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & 1u);
-        ways[victim] = Entry{
-            token, titleBacking, width, sliceBegin, sliceEnd, xmemMapGen, std::move(cleanCopy)};
+        if (targetWay == SIZE_MAX) {
+            targetWay = static_cast<size_t>(shard.nextWay[setIdx]++ & 1u);
+        }
+        auto& dst = ways[targetWay];
+        dst.native = native;
+        dst.token = token;
+        dst.baseAddress = baseAddress;
+        dst.backingBytes = backingBytes;
+        dst.bufMutEpoch = bufMutEpoch;
+        dst.metaXmemMapGen = xmemMapGen;
+        dst.status = status;
+        dst.hasTemplate = true;
+        dst.templateBacking = titleBacking;
+        dst.templateWidth = width;
+        dst.sliceBegin = sliceBegin;
+        dst.sliceEnd = sliceEnd;
+        dst.templateXmemMapGen = xmemMapGen;
+        dst.templateRb = std::move(cleanCopy);
     }
+
+private:
+    struct Entry {
+        const ID3D12Resource* native = nullptr;
+        UINT64 token = 0ull;
+        UINT64 baseAddress = 0ull;
+        UINT64 backingBytes = 0ull;
+        UINT64 bufMutEpoch = 0ull;
+        UINT64 metaXmemMapGen = 0ull;
+        uint8_t status = kStatusNone;
+        bool hasTemplate = false;
+        const void* templateBacking = nullptr;
+        UINT64 templateWidth = 0ull;
+        UINT64 sliceBegin = 0ull;
+        UINT64 sliceEnd = 0ull;
+        UINT64 templateXmemMapGen = 0ull;
+        pc_compat::PlacedBufferReadback templateRb{};
+    };
+
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324) // Intentional cache-line padding per shard
+#endif
+    struct alignas(64) Shard {
+        SRWLOCK lock = SRWLOCK_INIT;
+        std::array<std::array<Entry, kWays>, kSetsPerShard> sets{};
+        std::array<uint8_t, kSetsPerShard> nextWay{};
+    };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+    static uint64_t HashKey(const ID3D12Resource* native, UINT64 token) noexcept
+    {
+        return (reinterpret_cast<uintptr_t>(native) * 11400714819323198485ull) ^
+               (token * 14029467366897019727ull);
+    }
+
+    std::array<Shard, kShards> shards_{};
 };
 
 bool TryFindOverlappingBufferAlias(
@@ -2720,8 +2928,9 @@ bool HasOverlappingBufferAliasPeek(
 }
 
 // Per-list POD seen filter (zero COM refs, 512x2 = 1024 entries) for PrepareSelectiveComputeUavReadbacks.
-// Already-queued and permanently-rejected entries are independent of bufMutEpoch so unrelated
-// buffer creations do not flush the filter.
+// Already-queued and permanently-rejected entries ignore bufMutEpoch/xmemMapGen; alias-dependent
+// and accessibility/capture failures re-check their respective epochs while preventing per-dispatch
+// retry loops on the same command list.
 struct SelectiveUavListSeenCache {
     static constexpr size_t kSets = 512u;
     static constexpr size_t kWays = 2u;
@@ -2732,7 +2941,9 @@ struct SelectiveUavListSeenCache {
         UINT64 prefixCount = 0ull;
         UINT64 bufMutEpoch = 0ull;
         UINT64 sideDestroyEpoch = 0ull;
+        UINT64 xmemMapGen = 0ull;
         bool checkBufMutEpoch = false;
+        bool checkXmemMapGen = false;
     };
     std::array<std::array<Entry, kWays>, kSets> sets{};
     std::array<uint8_t, kSets> nextWay{};
@@ -2748,7 +2959,7 @@ struct SelectiveUavListSeenCache {
     bool Contains(
         const ScarlettCommandList* list, const ID3D12Resource* native,
         UINT64 recordingGen, UINT64 prefixCount,
-        UINT64 bufMutEpoch, UINT64 sideDestroyEpoch) const noexcept
+        UINT64 bufMutEpoch, UINT64 sideDestroyEpoch, UINT64 curXmemMapGen) const noexcept
     {
         const auto& ways = sets[SetIndex(list, native)];
         for (size_t w = 0u; w < kWays; ++w) {
@@ -2756,7 +2967,8 @@ struct SelectiveUavListSeenCache {
             if (e.list == list && e.native == native &&
                 e.recordingGen == recordingGen && e.prefixCount == prefixCount &&
                 e.sideDestroyEpoch == sideDestroyEpoch &&
-                (!e.checkBufMutEpoch || e.bufMutEpoch == bufMutEpoch)) {
+                (!e.checkBufMutEpoch || e.bufMutEpoch == bufMutEpoch) &&
+                (!e.checkXmemMapGen || e.xmemMapGen == curXmemMapGen)) {
                 return true;
             }
         }
@@ -2766,8 +2978,8 @@ struct SelectiveUavListSeenCache {
     void Insert(
         const ScarlettCommandList* list, const ID3D12Resource* native,
         UINT64 recordingGen, UINT64 prefixCount,
-        UINT64 bufMutEpoch, UINT64 sideDestroyEpoch,
-        bool checkBufMutEpoch = false) noexcept
+        UINT64 bufMutEpoch, UINT64 sideDestroyEpoch, UINT64 curXmemMapGen,
+        bool checkBufMutEpoch = false, bool checkXmemMapGen = false) noexcept
     {
         const size_t setIdx = SetIndex(list, native);
         auto& ways = sets[setIdx];
@@ -2776,99 +2988,16 @@ struct SelectiveUavListSeenCache {
                 ways[w].recordingGen == recordingGen && ways[w].prefixCount == prefixCount &&
                 ways[w].sideDestroyEpoch == sideDestroyEpoch) {
                 ways[w].bufMutEpoch = bufMutEpoch;
+                ways[w].xmemMapGen = curXmemMapGen;
                 ways[w].checkBufMutEpoch = checkBufMutEpoch;
+                ways[w].checkXmemMapGen = checkXmemMapGen;
                 return;
             }
         }
         const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & 1u);
         ways[victim] = Entry{
-            list, native, recordingGen, prefixCount, bufMutEpoch, sideDestroyEpoch, checkBufMutEpoch};
-    }
-};
-
-// Cross-list POD eligibility cache (zero COM refs, 512x2 = 1024 entries, ABA-proof via token).
-struct SelectiveUavBufferMetaCache {
-    static constexpr size_t kSets = 512u;
-    static constexpr size_t kWays = 2u;
-    static constexpr uint8_t kRejectPermanent = 1u;
-    static constexpr uint8_t kRejectNeedsAlias = 2u;
-    static constexpr uint8_t kEligibleSmallOrCoherent = 3u;
-    static constexpr uint8_t kEligibleSmallOrCoherentWritable = 4u;
-    static constexpr uint8_t kEligibleSmallOrCoherentXmem = 5u;
-
-    struct Entry {
-        const ID3D12Resource* native = nullptr;
-        UINT64 token = 0ull;
-        UINT64 baseAddress = 0ull;
-        UINT64 backingBytes = 0ull;
-        UINT64 bufMutEpoch = 0ull;
-        UINT64 xmemMapGen = 0ull;
-        uint8_t status = 0u;
-    };
-    std::array<std::array<Entry, kWays>, kSets> sets{};
-    std::array<uint8_t, kSets> nextWay{};
-
-    static size_t SetIndex(const ID3D12Resource* native, UINT64 token) noexcept
-    {
-        const uint64_t h =
-            (reinterpret_cast<uintptr_t>(native) * 11400714819323198485ull) ^
-            (token * 14029467366897019727ull);
-        return static_cast<size_t>(h >> 55u) & (kSets - 1u);
-    }
-
-    uint8_t Lookup(
-        const ID3D12Resource* native, UINT64 token, UINT64 baseAddress,
-        UINT64 backingBytes, UINT64 bufMutEpoch, UINT64 curXmemMapGen) const noexcept
-    {
-        const auto& ways = sets[SetIndex(native, token)];
-        for (size_t w = 0u; w < kWays; ++w) {
-            const Entry& e = ways[w];
-            if (e.native != native || e.token != token ||
-                e.baseAddress != baseAddress || e.backingBytes != backingBytes ||
-                e.status == 0u) {
-                continue;
-            }
-            if (e.status == kRejectPermanent) {
-                return e.status;
-            }
-            if (e.status == kRejectNeedsAlias) {
-                if (e.bufMutEpoch == bufMutEpoch && e.xmemMapGen == curXmemMapGen) {
-                    return e.status;
-                }
-                return 0u;
-            }
-            if (e.status == kEligibleSmallOrCoherentWritable ||
-                e.status == kEligibleSmallOrCoherentXmem) {
-                // Single-region XMem classification holds as long as xmemMapGen is unchanged.
-                if (curXmemMapGen != 0ull && e.xmemMapGen == curXmemMapGen) {
-                    return e.status;
-                }
-                return 0u;
-            }
-            if (curXmemMapGen == 0ull || e.xmemMapGen == curXmemMapGen) {
-                return e.status;
-            }
-            return 0u;
-        }
-        return 0u;
-    }
-
-    void Insert(
-        const ID3D12Resource* native, UINT64 token, UINT64 baseAddress,
-        UINT64 backingBytes, UINT64 bufMutEpoch, UINT64 xmemMapGen, uint8_t status) noexcept
-    {
-        const size_t setIdx = SetIndex(native, token);
-        auto& ways = sets[setIdx];
-        for (size_t w = 0u; w < kWays; ++w) {
-            if (ways[w].native == native && ways[w].token == token) {
-                ways[w] = Entry{
-                    native, token, baseAddress, backingBytes, bufMutEpoch, xmemMapGen, status};
-                return;
-            }
-        }
-        const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & 1u);
-        ways[victim] = Entry{
-            native, token, baseAddress, backingBytes, bufMutEpoch, xmemMapGen, status};
+            list, native, recordingGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
+            curXmemMapGen, checkBufMutEpoch, checkXmemMapGen};
     }
 };
 
@@ -3006,9 +3135,7 @@ struct BufferAliasMetaCache {
 
 struct SelectiveUavTlsCaches {
     TranslateAliasPageCache aliasPageCache{};
-    ReadbackCaptureTemplateCache captureTemplateCache{};
     SelectiveUavListSeenCache listSeenCache{};
-    SelectiveUavBufferMetaCache bufferMetaCache{};
     CrossAliasListSkipCache crossAliasSkipCache{};
     BufferAliasMetaCache bufferAliasMetaCache{};
     std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> writableRanges;
@@ -3101,8 +3228,9 @@ try
     const UINT64 curXmemMapGen = pc_compat::mapped_identity::MappingGeneration();
 
     auto& tlSeenCache = tls->listSeenCache;
-    auto& tlMetaCache = tls->bufferMetaCache;
     auto& tlWritableRanges = tls->writableRanges;
+    auto& sharedCache = SharedSelectiveUavReadbackCache::Instance();
+    using SharedCache = SharedSelectiveUavReadbackCache;
 
     ID3D12Device* device = list->cachedDesktopDevice.Get();
     ComPtr<ID3D12Device> holdDevice;
@@ -3115,7 +3243,8 @@ try
             existingSelectiveBytes >= kMaxSelectiveBytesPerList) {
             break;
         }
-        if (tlSeenCache.Contains(list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch)) {
+        if (tlSeenCache.Contains(
+                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen)) {
             continue;
         }
         if (side) {
@@ -3129,113 +3258,112 @@ try
             }
             if (alreadyTracked) {
                 tlSeenCache.Insert(
-                    list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
-                    /*checkBufMutEpoch=*/false);
+                    list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                    /*checkBufMutEpoch=*/false, /*checkXmemMapGen=*/false);
                 continue;
             }
         }
 
-        // Fast zero-AddRef filter before resolving COM refs or querying heap properties.
+        const UINT64 metaStartQpc = profEnabled ? QueryUavProfQpc() : 0ull;
+        auto finishMetaTimer = [&]() noexcept {
+            if (profEnabled) {
+                const UINT64 now = QueryUavProfQpc();
+                if (now > metaStartQpc) {
+                    g_selectiveUavProf.metaTicks.fetch_add(now - metaStartQpc, std::memory_order_relaxed);
+                }
+            }
+        };
+
+        // Fast zero-AddRef filter before resolving COM refs or querying heap/XMem properties.
         pc_compat::ScarlettResourceAddressRegistry::SpanMetadata spanMeta{};
         if (!list->resourceRegistry->TryPeekByNativeMetadata(rawNative, spanMeta) ||
+            !spanMeta.hasProxy ||
             spanMeta.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+            spanMeta.scarlettDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
             spanMeta.baseAddress < 0x10000ull ||
             spanMeta.backingBytes == 0ull ||
             spanMeta.backingBytes > kMaxCoherentReadbackBytes ||
             (spanMeta.backingBytes & 3ull) != 0ull) {
+            finishMetaTimer();
             tlSeenCache.Insert(
-                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
-                /*checkBufMutEpoch=*/false);
+                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                /*checkBufMutEpoch=*/false, /*checkXmemMapGen=*/false);
+            continue;
+        }
+        const UINT64 peekWidth = spanMeta.scarlettDesc.Width;
+        if (peekWidth == 0ull || peekWidth > kMaxCoherentReadbackBytes || (peekWidth & 3ull) != 0ull ||
+            peekWidth > spanMeta.backingBytes || peekWidth > spanMeta.desc.Width) {
+            finishMetaTimer();
+            tlSeenCache.Insert(
+                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                /*checkBufMutEpoch=*/false, /*checkXmemMapGen=*/false);
             continue;
         }
 
-        const uint8_t cachedMeta = tlMetaCache.Lookup(
+        SharedCache::LookupResult cached = sharedCache.Lookup(
             rawNative, spanMeta.token, spanMeta.baseAddress, spanMeta.backingBytes,
-            bufMutEpoch, curXmemMapGen);
-        if (cachedMeta == SelectiveUavBufferMetaCache::kRejectPermanent) {
+            peekWidth, bufMutEpoch, curXmemMapGen);
+        if (cached.status == SharedCache::kRejectPermanent) {
+            finishMetaTimer();
             tlSeenCache.Insert(
-                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
-                /*checkBufMutEpoch=*/false);
+                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                /*checkBufMutEpoch=*/false, /*checkXmemMapGen=*/false);
             continue;
         }
-        if (cachedMeta == SelectiveUavBufferMetaCache::kRejectNeedsAlias) {
+        if (cached.status == SharedCache::kRejectNeedsAlias) {
+            finishMetaTimer();
             tlSeenCache.Insert(
-                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
-                /*checkBufMutEpoch=*/true);
+                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                /*checkBufMutEpoch=*/true, /*checkXmemMapGen=*/true);
             continue;
         }
-
-        pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
-        if (!list->resourceRegistry->ResolveByNative(rawNative, resolved) ||
-            !resolved.native || !resolved.proxy ||
-            resolved.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        if (cached.status == SharedCache::kRejectUnmappedForMapGen ||
+            cached.status == SharedCache::kRejectCaptureFailForMapGen) {
+            finishMetaTimer();
             tlSeenCache.Insert(
-                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
-                /*checkBufMutEpoch=*/false);
-            continue;
-        }
-        auto* const proxy = pc_compat::ScarlettResource::TryFromResource(resolved.proxy.Get());
-        if (!proxy || !proxy->ActiveCpuAddress() ||
-            proxy->ScarlettDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-            proxy->TitleAddress() != resolved.baseAddress) {
-            tlSeenCache.Insert(
-                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
-                /*checkBufMutEpoch=*/false);
-            continue;
-        }
-        const UINT64 width = proxy->ScarlettDesc().Width;
-        if (width == 0ull || width > kMaxCoherentReadbackBytes || (width & 3ull) != 0ull ||
-            width > proxy->ActiveCpuBytes() || width > resolved.backingBytes ||
-            width > resolved.desc.Width) {
-            tlSeenCache.Insert(
-                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
-                /*checkBufMutEpoch=*/false);
+                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                /*checkBufMutEpoch=*/false, /*checkXmemMapGen=*/true);
             continue;
         }
 
-        bool xmemConfirmedWritable =
-            (cachedMeta == SelectiveUavBufferMetaCache::kEligibleSmallOrCoherentWritable);
-        bool fromXmemMetadata =
-            xmemConfirmedWritable ||
-            (cachedMeta == SelectiveUavBufferMetaCache::kEligibleSmallOrCoherentXmem);
-        if (cachedMeta != SelectiveUavBufferMetaCache::kEligibleSmallOrCoherent &&
-            cachedMeta != SelectiveUavBufferMetaCache::kEligibleSmallOrCoherentWritable &&
-            cachedMeta != SelectiveUavBufferMetaCache::kEligibleSmallOrCoherentXmem) {
-            if (IsNativeResourceInPlaceTagged(resolved.native.Get())) {
-                tlMetaCache.Insert(
+        uint8_t metaStatus = cached.status;
+        bool eligibleOnlyViaAlias = false;
+        if (metaStatus == SharedCache::kStatusNone) {
+            if (IsNativeResourceInPlaceTagged(rawNative)) {
+                sharedCache.StoreStatus(
                     rawNative, spanMeta.token, spanMeta.baseAddress, spanMeta.backingBytes,
-                    bufMutEpoch, curXmemMapGen, SelectiveUavBufferMetaCache::kRejectPermanent);
+                    bufMutEpoch, curXmemMapGen, SharedCache::kRejectPermanent);
+                finishMetaTimer();
                 tlSeenCache.Insert(
-                    list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
-                    /*checkBufMutEpoch=*/false);
+                    list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                    /*checkBufMutEpoch=*/false, /*checkXmemMapGen=*/false);
                 continue;
             }
             D3D12_HEAP_PROPERTIES heap{};
-            if (FAILED(resolved.native->GetHeapProperties(&heap, nullptr)) ||
+            if (FAILED(rawNative->GetHeapProperties(&heap, nullptr)) ||
                 (heap.Type != D3D12_HEAP_TYPE_DEFAULT && heap.Type != D3D12_HEAP_TYPE_CUSTOM)) {
-                tlMetaCache.Insert(
+                sharedCache.StoreStatus(
                     rawNative, spanMeta.token, spanMeta.baseAddress, spanMeta.backingBytes,
-                    bufMutEpoch, curXmemMapGen, SelectiveUavBufferMetaCache::kRejectPermanent);
+                    bufMutEpoch, curXmemMapGen, SharedCache::kRejectPermanent);
+                finishMetaTimer();
                 tlSeenCache.Insert(
-                    list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
-                    /*checkBufMutEpoch=*/false);
+                    list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                    /*checkBufMutEpoch=*/false, /*checkXmemMapGen=*/false);
                 continue;
             }
 
-            const auto xmemProbe = ProbeFastXMemRegionForReadback(resolved.baseAddress, width);
-            if (xmemProbe.coversFullRange &&
-                xmemProbe.sem.gpuReadOnlyKnown && !xmemProbe.sem.gpuWriteAllowedKnown) {
-                tlMetaCache.Insert(
+            const auto xmemProbe = ProbeFastXMemRegionForReadback(spanMeta.baseAddress, peekWidth);
+            if (xmemProbe.coversFullRange && !xmemProbe.fullRangeGpuWritable) {
+                sharedCache.StoreStatus(
                     rawNative, spanMeta.token, spanMeta.baseAddress, spanMeta.backingBytes,
-                    bufMutEpoch, curXmemMapGen, SelectiveUavBufferMetaCache::kRejectPermanent);
+                    bufMutEpoch, curXmemMapGen, SharedCache::kRejectPermanent);
+                finishMetaTimer();
                 tlSeenCache.Insert(
-                    list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
-                    /*checkBufMutEpoch=*/false);
+                    list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                    /*checkBufMutEpoch=*/false, /*checkXmemMapGen=*/false);
                 continue;
             }
-            fromXmemMetadata = xmemProbe.hasMetadata;
-            xmemConfirmedWritable = xmemProbe.confirmedCommittedWritable;
-            const bool isSmallWc = width <= kMaxSmallWcReadbackBytes;
+            const bool isSmallWc = peekWidth <= kMaxSmallWcReadbackBytes;
             // GPU-optimal physical pools (XMEM_GRAPHICS) are mapped PAGE_READWRITE on host
             // without PAGE_WRITECOMBINE; unless explicitly marked GPU-coherent/uncached or
             // aliased with another buffer, cap >64 KiB GPU-optimal compute scratch off readback.
@@ -3246,63 +3374,121 @@ try
             const bool isCoherent =
                 !xmemProbe.sem.cpuWriteCombine &&
                 !isGpuOptimalNonCoherent &&
-                (width <= kMaxCoherentReadbackBytes);
+                (peekWidth <= kMaxCoherentReadbackBytes);
             if (isSmallWc || isCoherent) {
                 const UINT64 postProbeMapGen = pc_compat::mapped_identity::MappingGeneration();
                 const UINT64 storeMapGen = (postProbeMapGen == curXmemMapGen) ? curXmemMapGen : 0ull;
-                const uint8_t metaStatus = xmemConfirmedWritable
-                    ? SelectiveUavBufferMetaCache::kEligibleSmallOrCoherentWritable
-                    : (fromXmemMetadata
-                           ? SelectiveUavBufferMetaCache::kEligibleSmallOrCoherentXmem
-                           : SelectiveUavBufferMetaCache::kEligibleSmallOrCoherent);
-                tlMetaCache.Insert(
-                    rawNative, spanMeta.token, spanMeta.baseAddress, spanMeta.backingBytes,
-                    bufMutEpoch, storeMapGen, metaStatus);
+                metaStatus = xmemProbe.confirmedCommittedWritable
+                    ? SharedCache::kEligibleXmemConfirmed
+                    : (xmemProbe.hasMetadata && xmemProbe.fullRangeGpuWritable
+                           ? SharedCache::kEligibleXmemFullWritable
+                           : SharedCache::kEligibleGeneral);
+                if (storeMapGen != 0ull || metaStatus == SharedCache::kEligibleGeneral) {
+                    sharedCache.StoreStatus(
+                        rawNative, spanMeta.token, spanMeta.baseAddress, spanMeta.backingBytes,
+                        bufMutEpoch, storeMapGen, metaStatus);
+                }
             } else {
-                const bool isAliased = (width < kMaxAliasedReadbackBytes) &&
+                const bool isAliased = (peekWidth < kMaxAliasedReadbackBytes) &&
                     HasOverlappingBufferAliasPeek(
-                        *list->resourceRegistry, resolved.baseAddress, spanMeta.nativeIdentity,
+                        *list->resourceRegistry, spanMeta.baseAddress, spanMeta.nativeIdentity,
                         curXmemMapGen, tls->aliasPageCache);
                 if (!isAliased) {
                     if (isGpuOptimalNonCoherent) {
                         g_selectiveUavProf.gpuOptSkip.fetch_add(1ull, std::memory_order_relaxed);
                     }
-                    tlMetaCache.Insert(
+                    sharedCache.StoreStatus(
                         rawNative, spanMeta.token, spanMeta.baseAddress, spanMeta.backingBytes,
-                        bufMutEpoch, curXmemMapGen, SelectiveUavBufferMetaCache::kRejectNeedsAlias);
+                        bufMutEpoch, curXmemMapGen, SharedCache::kRejectNeedsAlias);
+                    finishMetaTimer();
                     tlSeenCache.Insert(
-                        list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
-                        /*checkBufMutEpoch=*/true);
+                        list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                        /*checkBufMutEpoch=*/true, /*checkXmemMapGen=*/true);
                     continue;
                 }
+                eligibleOnlyViaAlias = true;
+                metaStatus = xmemProbe.confirmedCommittedWritable
+                    ? SharedCache::kEligibleXmemConfirmed
+                    : (xmemProbe.hasMetadata && xmemProbe.fullRangeGpuWritable
+                           ? SharedCache::kEligibleXmemFullWritable
+                           : SharedCache::kEligibleGeneral);
             }
         }
 
-        // Reuse verified (sliceBegin, sliceEnd) + captured page-mapping template for XMem-backed
-        // buffers while curXmemMapGen is unchanged, skipping RegisterNativeTitleSpan,
-        // QueryClippedGpuWritableSubranges, IsScarlettUmaRangeAccessible, and CaptureMappingGeneration.
-        void* const cpuBacking = proxy->ActiveCpuAddress();
+        // Only acquire COM refs from ScarlettResourceAddressRegistry after passing all
+        // metadata/heap/GPU-optimal/alias eligibility filters.
+        pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
+        if (!list->resourceRegistry->ResolveByNative(rawNative, resolved) ||
+            !resolved.native || !resolved.proxy ||
+            resolved.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            finishMetaTimer();
+            tlSeenCache.Insert(
+                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                /*checkBufMutEpoch=*/false, /*checkXmemMapGen=*/false);
+            continue;
+        }
+        auto* const proxy = pc_compat::ScarlettResource::TryFromResource(resolved.proxy.Get());
+        if (!proxy || !proxy->ActiveCpuAddress() ||
+            proxy->ScarlettDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+            proxy->TitleAddress() != resolved.baseAddress) {
+            finishMetaTimer();
+            tlSeenCache.Insert(
+                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                /*checkBufMutEpoch=*/false, /*checkXmemMapGen=*/false);
+            continue;
+        }
+        const UINT64 width = proxy->ScarlettDesc().Width;
+        if (width == 0ull || width > kMaxCoherentReadbackBytes || (width & 3ull) != 0ull ||
+            width > proxy->ActiveCpuBytes() || width > resolved.backingBytes ||
+            width > resolved.desc.Width) {
+            finishMetaTimer();
+            tlSeenCache.Insert(
+                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                /*checkBufMutEpoch=*/false, /*checkXmemMapGen=*/false);
+            continue;
+        }
+        finishMetaTimer();
+
+        const bool xmemConfirmedWritable = (metaStatus == SharedCache::kEligibleXmemConfirmed);
+        const bool xmemFullRangeWritable =
+            xmemConfirmedWritable || (metaStatus == SharedCache::kEligibleXmemFullWritable);
         const bool allowTemplateCache =
-            curXmemMapGen != 0ull && (xmemConfirmedWritable || fromXmemMetadata);
+            curXmemMapGen != 0ull && xmemFullRangeWritable && !eligibleOnlyViaAlias;
+
+        void* const cpuBacking = proxy->ActiveCpuAddress();
         UINT64 sliceBegin = 0ull;
         UINT64 sliceEnd = width & ~3ull;
         pc_compat::PlacedBufferReadback rb{};
         const bool reusedCapture = allowTemplateCache &&
-            tls->captureTemplateCache.TryCopyTemplate(
-                spanMeta.token, cpuBacking, width, curXmemMapGen, sliceBegin, sliceEnd, rb);
+            cached.hasTemplate &&
+            cached.templateBacking == cpuBacking &&
+            cached.templateWidth == width &&
+            cached.sliceEnd > cached.sliceBegin;
         if (reusedCapture) {
+            sliceBegin = cached.sliceBegin;
+            sliceEnd = cached.sliceEnd;
+            rb = std::move(cached.templateRb);
             g_selectiveUavProf.tplHit.fetch_add(1ull, std::memory_order_relaxed);
         } else if (xmemConfirmedWritable) {
             g_selectiveUavProf.fastConfirm.fetch_add(1ull, std::memory_order_relaxed);
-        } else {
+        } else if (!xmemFullRangeWritable) {
+            const UINT64 accStartQpc = profEnabled ? QueryUavProfQpc() : 0ull;
             pc_compat::GpuWrittenResourceTracker::Instance().RegisterNativeTitleSpan(
                 resolved.native.Get(), resolved.baseAddress, width);
-            if (!pc_compat::GpuWrittenResourceTracker::Instance().QueryClippedGpuWritableSubranges(
-                    resolved.native.Get(), 0ull, width, tlWritableRanges) ||
-                tlWritableRanges.empty()) {
+            const bool hasWritable =
+                pc_compat::GpuWrittenResourceTracker::Instance().QueryClippedGpuWritableSubranges(
+                    resolved.native.Get(), 0ull, width, tlWritableRanges) &&
+                !tlWritableRanges.empty();
+            if (profEnabled) {
+                const UINT64 now = QueryUavProfQpc();
+                if (now > accStartQpc) {
+                    g_selectiveUavProf.accessTicks.fetch_add(now - accStartQpc, std::memory_order_relaxed);
+                }
+            }
+            if (!hasWritable) {
                 tlSeenCache.Insert(
-                    list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
-                    /*checkBufMutEpoch=*/false);
+                    list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                    /*checkBufMutEpoch=*/false, /*checkXmemMapGen=*/true);
                 continue;
             }
             sliceBegin = tlWritableRanges.front().begin & ~3ull;
@@ -3310,22 +3496,87 @@ try
         }
         if (sliceEnd <= sliceBegin) {
             tlSeenCache.Insert(
-                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
-                /*checkBufMutEpoch=*/false);
+                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                /*checkBufMutEpoch=*/false, /*checkXmemMapGen=*/false);
             continue;
         }
         const UINT64 sliceBytes = sliceEnd - sliceBegin;
         if (sliceBytes > kMaxCoherentReadbackBytes ||
             sliceBytes > kMaxSelectiveBytesPerList - existingSelectiveBytes) {
+            g_selectiveUavProf.budgetSkip.fetch_add(1ull, std::memory_order_relaxed);
+            tlSeenCache.Insert(
+                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                /*checkBufMutEpoch=*/false, /*checkXmemMapGen=*/false);
             continue;
         }
 
         if (!reusedCapture && !xmemConfirmedWritable) {
+            const UINT64 accStartQpc = profEnabled ? QueryUavProfQpc() : 0ull;
             const auto backing = reinterpret_cast<UINT_PTR>(cpuBacking);
-            if (!IsScarlettUmaRangeAccessible(backing, sliceBegin, sliceBytes, /*needWrite=*/true)) {
+            const bool accessible =
+                IsScarlettUmaRangeAccessible(backing, sliceBegin, sliceBytes, /*needWrite=*/true);
+            if (profEnabled) {
+                const UINT64 now = QueryUavProfQpc();
+                if (now > accStartQpc) {
+                    g_selectiveUavProf.accessTicks.fetch_add(now - accStartQpc, std::memory_order_relaxed);
+                }
+            }
+            if (!accessible) {
+                g_selectiveUavProf.accFail.fetch_add(1ull, std::memory_order_relaxed);
+                if (curXmemMapGen != 0ull &&
+                    IsXMemRangeUnmappedPlaceholder(resolved.baseAddress + sliceBegin, sliceBytes) &&
+                    pc_compat::mapped_identity::MappingGeneration() == curXmemMapGen) {
+                    sharedCache.StoreStatus(
+                        rawNative, spanMeta.token, spanMeta.baseAddress, spanMeta.backingBytes,
+                        bufMutEpoch, curXmemMapGen, SharedCache::kRejectUnmappedForMapGen);
+                }
+                tlSeenCache.Insert(
+                    list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                    /*checkBufMutEpoch=*/false, /*checkXmemMapGen=*/true);
                 continue;
             }
         }
+
+        // Capture mapping generation BEFORE acquiring a readback staging slice so failed
+        // captures never waste staging slab cursor space or acquire SmallReadbackStagingPool::mutex_.
+        rb.titleBacking = cpuBacking;
+        rb.destinationOffset = sliceBegin;
+        rb.rowBytes = rb.titlePitch = static_cast<UINT>(sliceBytes);
+        rb.hostFootprint = {
+            0ull,
+            {DXGI_FORMAT_UNKNOWN, static_cast<UINT>(sliceBytes), 1u, 1u, static_cast<UINT>(sliceBytes)}
+        };
+        if (!reusedCapture) {
+            const UINT64 capStartQpc = profEnabled ? QueryUavProfQpc() : 0ull;
+            const bool captured = rb.CaptureMappingGeneration();
+            if (profEnabled) {
+                const UINT64 now = QueryUavProfQpc();
+                if (now > capStartQpc) {
+                    g_selectiveUavProf.captureTicks.fetch_add(now - capStartQpc, std::memory_order_relaxed);
+                }
+            }
+            if (!captured) {
+                g_selectiveUavProf.capFail.fetch_add(1ull, std::memory_order_relaxed);
+                if (curXmemMapGen != 0ull &&
+                    pc_compat::mapped_identity::MappingGeneration() == curXmemMapGen) {
+                    sharedCache.StoreStatus(
+                        rawNative, spanMeta.token, spanMeta.baseAddress, spanMeta.backingBytes,
+                        bufMutEpoch, curXmemMapGen, SharedCache::kRejectCaptureFailForMapGen);
+                }
+                tlSeenCache.Insert(
+                    list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                    /*checkBufMutEpoch=*/false, /*checkXmemMapGen=*/true);
+                continue;
+            }
+            if (allowTemplateCache &&
+                pc_compat::mapped_identity::MappingGeneration() == curXmemMapGen) {
+                sharedCache.StoreTemplate(
+                    rawNative, spanMeta.token, spanMeta.baseAddress, spanMeta.backingBytes,
+                    bufMutEpoch, metaStatus, cpuBacking, width, sliceBegin, sliceEnd,
+                    curXmemMapGen, rb);
+            }
+        }
+
         if (!side) {
             side = GetOrCreateSideState(list);
             if (!side) {
@@ -3340,36 +3591,35 @@ try
         }
         ComPtr<ID3D12Resource> staging;
         UINT64 slabOffset = 0ull;
-        if (!SmallReadbackStagingPool::Instance().AcquireSlice(device, 2ull * sliceBytes, staging, slabOffset) || !staging) {
+        const UINT64 stgStartQpc = profEnabled ? QueryUavProfQpc() : 0ull;
+        const bool acquiredStaging =
+            SmallReadbackStagingPool::Instance().AcquireSlice(
+                device, 2ull * sliceBytes, staging, slabOffset) &&
+            staging != nullptr;
+        if (profEnabled) {
+            const UINT64 now = QueryUavProfQpc();
+            if (now > stgStartQpc) {
+                g_selectiveUavProf.stageTicks.fetch_add(now - stgStartQpc, std::memory_order_relaxed);
+            }
+        }
+        if (!acquiredStaging) {
+            tlSeenCache.Insert(
+                list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                /*checkBufMutEpoch=*/false, /*checkXmemMapGen=*/false);
             continue;
         }
 
+        const UINT64 recStartQpc = profEnabled ? QueryUavProfQpc() : 0ull;
         rb.source = resolved.native;
         rb.destination = resolved.native;
         rb.titleBuffer = resolved.proxy;
-        rb.titleBacking = cpuBacking;
-        rb.destinationOffset = sliceBegin;
         rb.readback = std::move(staging);
-        rb.rowBytes = rb.titlePitch = static_cast<UINT>(sliceBytes);
-        rb.hostFootprint = {
-            slabOffset + sliceBytes,
-            {DXGI_FORMAT_UNKNOWN, static_cast<UINT>(sliceBytes), 1u, 1u, static_cast<UINT>(sliceBytes)}
-        };
+        rb.hostFootprint.Offset = slabOffset + sliceBytes;
         rb.compareBeforeOffset = slabOffset;
         rb.destinationWriteEpoch =
             pc_compat::GpuWrittenResourceTracker::Instance().QueryWriteEpoch(resolved.native.Get());
         rb.deferAfterCopyToSubmit = true;
         rb.notifyUmaDirtyOnPublish = true;
-        if (!reusedCapture) {
-            if (!rb.CaptureMappingGeneration()) {
-                continue;
-            }
-            if (allowTemplateCache &&
-                pc_compat::mapped_identity::MappingGeneration() == curXmemMapGen) {
-                tls->captureTemplateCache.StoreTemplate(
-                    spanMeta.token, cpuBacking, width, sliceBegin, sliceEnd, curXmemMapGen, rb);
-            }
-        }
 
         side->placedBufferReadbacks.push_back(std::move(rb));
         const auto& record = side->placedBufferReadbacks.back();
@@ -3382,11 +3632,17 @@ try
         list->desktop->CopyBufferRegion(
             record.readback.Get(), record.compareBeforeOffset, record.source.Get(), record.destinationOffset, sliceBytes);
         barriers.Restore(list->desktop.Get());
+        if (profEnabled) {
+            const UINT64 now = QueryUavProfQpc();
+            if (now > recStartQpc) {
+                g_selectiveUavProf.recordTicks.fetch_add(now - recStartQpc, std::memory_order_relaxed);
+            }
+        }
         pc_compat::NotePlacedBufferReadbackQueued();
         g_selectiveUavProf.queued.fetch_add(1ull, std::memory_order_relaxed);
         tlSeenCache.Insert(
-            list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch,
-            /*checkBufMutEpoch=*/false);
+            list, rawNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+            /*checkBufMutEpoch=*/false, /*checkXmemMapGen=*/false);
         ++existingSelectiveCount;
         existingSelectiveBytes += sliceBytes;
     }
@@ -3606,19 +3862,29 @@ bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double 
     if (!outBuf || outBufBytes == 0u) {
         return false;
     }
-    const double prepMs =
-        static_cast<double>(g_selectiveUavProf.prepTicks.load(std::memory_order_relaxed)) * msPerTick;
-    const double aliasMs =
-        static_cast<double>(g_selectiveUavProf.aliasTicks.load(std::memory_order_relaxed)) * msPerTick;
+    const auto loadMs = [&](const std::atomic<UINT64>& ticks) noexcept -> double {
+        return static_cast<double>(ticks.load(std::memory_order_relaxed)) * msPerTick;
+    };
     const int n = std::snprintf(
         outBuf, outBufBytes,
-        "[pc_compat][uav_rb_prof] prep=%.2fms alias=%.2fms queued=%llu tplHit=%llu "
-        "fastConfirm=%llu gpuOptSkip=%llu aliasCopies=%llu oneShot=%llu\n",
-        prepMs, aliasMs,
+        "[pc_compat][uav_rb_prof] prep=%.2fms(meta=%.2f acc=%.2f cap=%.2f stg=%.2f rec=%.2f) "
+        "alias=%.2fms queued=%llu tplHit=%llu fastConfirm=%llu gpuOptSkip=%llu "
+        "accFail=%llu capFail=%llu bdgSkip=%llu slabNew=%llu aliasCopies=%llu oneShot=%llu\n",
+        loadMs(g_selectiveUavProf.prepTicks),
+        loadMs(g_selectiveUavProf.metaTicks),
+        loadMs(g_selectiveUavProf.accessTicks),
+        loadMs(g_selectiveUavProf.captureTicks),
+        loadMs(g_selectiveUavProf.stageTicks),
+        loadMs(g_selectiveUavProf.recordTicks),
+        loadMs(g_selectiveUavProf.aliasTicks),
         static_cast<unsigned long long>(g_selectiveUavProf.queued.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_selectiveUavProf.tplHit.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_selectiveUavProf.fastConfirm.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_selectiveUavProf.gpuOptSkip.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_selectiveUavProf.accFail.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_selectiveUavProf.capFail.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_selectiveUavProf.budgetSkip.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(SmallReadbackStagingPool::Instance().SlabCreateCount()),
         static_cast<unsigned long long>(g_selectiveUavProf.aliasCopies.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(SmallReadbackStagingPool::Instance().OneShotFallbackCount()));
     return n > 0;

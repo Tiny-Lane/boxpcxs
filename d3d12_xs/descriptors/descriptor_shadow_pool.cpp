@@ -87,6 +87,158 @@ UINT64 ScarlettDescriptorBridge::TrimUnalignedRawBufferShadows(UINT64 targetByte
     return unalignedRawShadows_.TrimTo(targetBytes);
 }
 
+ScarlettDescriptorBridge::OverflowDescriptorCache*
+ScarlettDescriptorBridge::EnsureOverflowDescriptorCache() const noexcept
+{
+    if (auto* existing = overflowDescriptorCachePtr_.load(std::memory_order_acquire)) {
+        return existing;
+    }
+    if (!device_) return nullptr;
+    std::lock_guard<std::mutex> lock(overflowDescriptorCacheMutex_);
+    if (auto* existing = overflowDescriptorCachePtr_.load(std::memory_order_acquire)) {
+        return existing;
+    }
+    std::unique_ptr<OverflowDescriptorCache> created(new (std::nothrow) OverflowDescriptorCache());
+    if (!created) return nullptr;
+    const UINT inc = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (inc == 0u) return nullptr;
+    const D3D12_DESCRIPTOR_HEAP_DESC mainDesc{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, OverflowDescriptorCache::kSlotCount,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+    const D3D12_DESCRIPTOR_HEAP_DESC scratchDesc{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, OverflowDescriptorCache::kScratchCount,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+    if (FAILED(device_->CreateDescriptorHeap(&mainDesc, IID_PPV_ARGS(created->stagingHeap.GetAddressOf()))) ||
+        !created->stagingHeap ||
+        FAILED(device_->CreateDescriptorHeap(&scratchDesc, IID_PPV_ARGS(created->scratchHeap.GetAddressOf()))) ||
+        !created->scratchHeap) {
+        return nullptr;
+    }
+    created->stagingStart = created->stagingHeap->GetCPUDescriptorHandleForHeapStart().ptr;
+    created->scratchStart = created->scratchHeap->GetCPUDescriptorHandleForHeapStart().ptr;
+    if (created->stagingStart == 0ull || created->scratchStart == 0ull) return nullptr;
+    created->descIncrement = inc;
+    created->preTags.reset(
+        new (std::nothrow) std::atomic<uint64_t>[OverflowDescriptorCache::kSlotCount]{});
+    created->setVictimToggle.reset(
+        new (std::nothrow) uint8_t[OverflowDescriptorCache::kSetCount]{});
+    created->entries.reset(
+        new (std::nothrow) OverflowDescriptorCache::Entry[OverflowDescriptorCache::kSlotCount]{});
+    if (!created->preTags || !created->setVictimToggle || !created->entries) {
+        return nullptr;
+    }
+    OverflowDescriptorCache* const raw = created.get();
+    overflowDescriptorCache_ = std::move(created);
+    overflowDescriptorCachePtr_.store(raw, std::memory_order_release);
+    return raw;
+}
+
+template <typename PredFn>
+bool ScarlettDescriptorBridge::SweepOverflowCacheEntries(
+    OverflowDescriptorCache* ov,
+    PredFn&& predicate) noexcept
+{
+    if (!ov) return false;
+    ov->activeSweeps.fetch_add(1u, std::memory_order_seq_cst);
+    ov->sweepSeq.fetch_add(1ull, std::memory_order_seq_cst);
+    struct SweepGuard {
+        OverflowDescriptorCache* cache;
+        ~SweepGuard() noexcept { cache->activeSweeps.fetch_sub(1u, std::memory_order_release); }
+    } sweepGuard{ov};
+    using Cache = OverflowDescriptorCache;
+    constexpr uint32_t kSlotsPerStripe = Cache::kSetsPerStripe * Cache::kWays;
+    constexpr size_t kBatchCap = 64u;
+    bool purgedAny = false;
+    std::array<ComPtr<ID3D12Resource>, kBatchCap> retired{};
+    for (uint32_t s = 0u; s < Cache::kStripeCount; ++s) {
+        auto& stripe = ov->stripes[s];
+        if (stripe.activeCount.load(std::memory_order_acquire) == 0u) continue;
+        uint32_t slot = s * kSlotsPerStripe;
+        const uint32_t endSlot = slot + kSlotsPerStripe;
+        while (slot < endSlot) {
+            size_t retiredCount = 0u;
+            {
+                std::unique_lock<descriptor_bridge_detail::SrwLock> writeLock(stripe.lock);
+                for (; slot < endSlot; ++slot) {
+                    auto& e = ov->entries[slot];
+                    if ((e.flags & Cache::kFlagValid) == 0u) continue;
+                    if (!predicate(e)) continue;
+                    if (retiredCount + 7u > kBatchCap) break;
+                    ov->preTags[slot].store(0ull, std::memory_order_release);
+                    auto stash = [&](ComPtr<ID3D12Resource>& r) noexcept {
+                        if (r) retired[retiredCount++] = std::move(r);
+                    };
+                    stash(e.retainedRes);
+                    stash(e.retainedCounter);
+                    stash(e.extraRawShadowRes);
+                    stash(e.shadowEntry.shadowResource);
+                    stash(e.shadowEntry.sourceNativeResource);
+                    stash(e.rawTwinShadowEntry.shadowResource);
+                    stash(e.rawTwinShadowEntry.sourceNativeResource);
+                    e = Cache::Entry{};
+                    const uint32_t prev = stripe.activeCount.load(std::memory_order_relaxed);
+                    if (prev > 0u) stripe.activeCount.store(prev - 1u, std::memory_order_release);
+                    purgedAny = true;
+                }
+            }
+            for (size_t i = 0u; i < retiredCount; ++i) {
+                retired[i].Reset();
+            }
+        }
+    }
+    return purgedAny;
+}
+
+bool ScarlettDescriptorBridge::PurgeOverflowResource(
+    ID3D12Resource* resource, ID3D12Resource* unwrappedAlt) const noexcept
+{
+    if (!resource) return false;
+    auto* const ov = overflowDescriptorCachePtr_.load(std::memory_order_acquire);
+    if (!ov) return false;
+    const auto matchesPtr = [&](const ID3D12Resource* p) noexcept -> bool {
+        return p != nullptr && (p == resource || (unwrappedAlt != nullptr && p == unwrappedAlt));
+    };
+    return SweepOverflowCacheEntries(ov, [&](const OverflowDescriptorCache::Entry& e) noexcept {
+        return matchesPtr(e.retainedRes.Get()) ||
+               matchesPtr(e.retainedCounter.Get()) ||
+               matchesPtr(e.extraRawShadowRes.Get()) ||
+               matchesPtr(e.shadowEntry.shadowResource.Get()) ||
+               matchesPtr(e.shadowEntry.sourceNativeResource.Get()) ||
+               matchesPtr(e.rawTwinShadowEntry.shadowResource.Get()) ||
+               matchesPtr(e.rawTwinShadowEntry.sourceNativeResource.Get());
+    });
+}
+
+void ScarlettDescriptorBridge::InvalidateOverflowPendingContentIds(
+    const std::unordered_set<uint32_t>& contentIds,
+    UINT64 titleVa, UINT64 titleSizeBytes) const noexcept
+{
+    auto* const ov = overflowDescriptorCachePtr_.load(std::memory_order_acquire);
+    if (!ov || (contentIds.empty() && titleVa == 0ull)) return;
+    static_cast<void>(SweepOverflowCacheEntries(ov, [&](const OverflowDescriptorCache::Entry& e) noexcept {
+        if ((e.flags & OverflowDescriptorCache::kFlagIsPendingRaw) != 0u && !contentIds.empty()) {
+            const uint32_t cid = static_cast<uint32_t>(e.key0 & 0xFFFFFFFFull);
+            if (contentIds.find(cid) != contentIds.end()) return true;
+        }
+        if (titleVa != 0ull && e.titleVa != 0ull) {
+            if (titleSizeBytes == 0ull ? (e.titleVa == titleVa)
+                                       : (e.titleVa >= titleVa && e.titleVa - titleVa < titleSizeBytes)) {
+                return true;
+            }
+        }
+        return false;
+    }));
+}
+
+void ScarlettDescriptorBridge::ClearOverflowDescriptorCache() const noexcept
+{
+    auto* const ov = overflowDescriptorCachePtr_.load(std::memory_order_acquire);
+    if (!ov) return;
+    static_cast<void>(SweepOverflowCacheEntries(ov, [](const OverflowDescriptorCache::Entry&) noexcept {
+        return true;
+    }));
+}
+
 // --- Heap lifecycle and non-trivial metadata helpers ---
 
 ScarlettDescriptorBridge::Heap::~Heap()

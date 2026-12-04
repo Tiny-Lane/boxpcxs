@@ -81,9 +81,9 @@ public:
 
     // Range-scoped submission-grouped drain across ONLY the supplied XMem
     // MEM_WRITE_WATCH CPU VA ranges (coalesced per overlapping span or compact
-    // same-VAD gap <= 256 KiB and routed through single-syscall single/multi-stripe
-    // drains so dirty pages publish atomically to BOTH UmaPageEpochRadix and
-    // journal stripe history).
+    // same-VAD gap <= 2 MiB and routed through read-only clean-probe single/multi-stripe
+    // drains so clean spans avoid WRITE_WATCH_FLAG_RESET kernel lock contention and
+    // dirty pages publish atomically to BOTH UmaPageEpochRadix and journal stripe history).
     // When outSpanSucceeded is non-empty (size >= ranges.size()), sets entry i to 1
     // iff ranges[i] drained cleanly so one freed buffer never invalidates siblings.
     // Returns the post-drain UmaPageEpochRadix epoch (or 0 if xmem unavailable).
@@ -312,7 +312,8 @@ public:
         size_t maxPages,
         std::span<XmemMappedPageGuardProof> outProofs,
         uint64_t& outArmedEpoch,
-        bool* outSawPrivateMemory = nullptr) noexcept;
+        bool* outSawPrivateMemory = nullptr,
+        size_t* outSkipUnarmablePages = nullptr) noexcept;
 
     // Batched contiguous MEM_PRIVATE arming: arms up to min(maxPages, kMaxBatchArmPages)
     // contiguous 64 KiB private PAGE_READWRITE pages in ONE VirtualProtect syscall.

@@ -2456,8 +2456,17 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             [readbacks = std::move(readbacksToPublish),
                              writeEpochs = std::move(arenaWriteEpochs),
                              writes32 = std::move(writes32ToPublish),
-                             arenaDirectory = std::move(slotMemoryOwner)](HRESULT status) noexcept -> HRESULT {
+                             arenaDirectory = std::move(slotMemoryOwner),
+                             profEnabled = phaseProfileEnabled](HRESULT status) noexcept -> HRESULT {
                                 if (FAILED(status)) return status;
+                                const auto qpcNow = []() noexcept -> UINT64 {
+                                    LARGE_INTEGER li{};
+                                    ::QueryPerformanceCounter(&li);
+                                    return static_cast<UINT64>(li.QuadPart);
+                                };
+                                UINT64 batchPubTicks = 0ull;
+                                UINT64 batchNotifyTicks = 0ull;
+                                UINT64 batchWrites32Ticks = 0ull;
                                 // Reuse one Map() per shared SmallReadbackStagingPool slab across
                                 // all placed-buffer readbacks in this completion batch.
                                 struct BatchSlabMapper {
@@ -2499,17 +2508,22 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                 UINT64 pendingNotifyEnd = 0ull;
                                 const auto flushUmaNotify = [&]() noexcept {
                                     if (pendingNotifyEnd > pendingNotifyBegin && pendingNotifyBegin >= 0x10000ull) {
+                                        const UINT64 ntStart = profEnabled ? qpcNow() : 0ull;
                                         NoteGpuReadbackLandedIntoTitleRange(
                                             pendingNotifyDest, pendingNotifyBegin, pendingNotifyEnd - pendingNotifyBegin);
+                                        if (profEnabled) {
+                                            batchNotifyTicks += qpcNow() - ntStart;
+                                        }
                                     }
                                     pendingNotifyDest = nullptr;
                                     pendingNotifyBegin = 0ull;
                                     pendingNotifyEnd = 0ull;
                                 };
                                 const bool useBatchSlabMap = (readbacks.size() >= 2u);
-                                 for (size_t i = 0; i < readbacks.size(); ++i) {
-                                     const auto& readback = readbacks[i];
+                                for (size_t i = 0; i < readbacks.size(); ++i) {
+                                    const auto& readback = readbacks[i];
                                     pc_compat::PlacedBufferPublishInfo pubInfo{};
+                                    const UINT64 pubStart = profEnabled ? qpcNow() : 0ull;
                                     const std::byte* preMapped =
                                         (useBatchSlabMap && !readback.rawArenaLease && readback.readback)
                                             ? slabMapper.GetOrMap(readback.readback.Get())
@@ -2517,29 +2531,32 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                     const HRESULT publishHr = readback.rawArenaLease
                                         ? (arenaDirectory ? arenaDirectory->PublishArenaReadback(readback) : E_UNEXPECTED)
                                         : readback.Publish(nullptr, nullptr, &pubInfo, preMapped);
-                                     if (publishHr == S_OK && i < writeEpochs.size() && writeEpochs[i] != 0ull) {
-                                         pc_compat::GpuWrittenResourceTracker::Instance().RecordReadbackPublished(
-                                             readback.source.Get(), writeEpochs[i]);
-                                     }
-                                     if (publishHr == S_OK && readback.notifyUmaDirtyOnPublish &&
-                                         pubInfo.copiedBytes > 0ull &&
-                                         pubInfo.maxChangedRawEnd > pubInfo.minChangedRawVa) {
-                                         ID3D12Resource* const dst = readback.destination.Get();
-                                         const bool canMerge =
-                                             (pendingNotifyEnd > pendingNotifyBegin) &&
-                                             (pendingNotifyDest == dst) &&
-                                             (pubInfo.minChangedRawVa <= pendingNotifyEnd + 65536ull) &&
-                                             (pubInfo.maxChangedRawEnd + 65536ull >= pendingNotifyBegin);
-                                         if (canMerge) {
-                                             pendingNotifyBegin = (std::min)(pendingNotifyBegin, pubInfo.minChangedRawVa);
-                                             pendingNotifyEnd = (std::max)(pendingNotifyEnd, pubInfo.maxChangedRawEnd);
-                                         } else {
-                                             flushUmaNotify();
-                                             pendingNotifyDest = dst;
-                                             pendingNotifyBegin = pubInfo.minChangedRawVa;
-                                             pendingNotifyEnd = pubInfo.maxChangedRawEnd;
-                                         }
-                                     }
+                                    if (profEnabled) {
+                                        batchPubTicks += qpcNow() - pubStart;
+                                    }
+                                    if (publishHr == S_OK && i < writeEpochs.size() && writeEpochs[i] != 0ull) {
+                                        pc_compat::GpuWrittenResourceTracker::Instance().RecordReadbackPublished(
+                                            readback.source.Get(), writeEpochs[i]);
+                                    }
+                                    if (publishHr == S_OK && readback.notifyUmaDirtyOnPublish &&
+                                        pubInfo.copiedBytes > 0ull &&
+                                        pubInfo.maxChangedRawEnd > pubInfo.minChangedRawVa) {
+                                        ID3D12Resource* const dst = readback.destination.Get();
+                                        const bool canMerge =
+                                            (pendingNotifyEnd > pendingNotifyBegin) &&
+                                            (pendingNotifyDest == dst) &&
+                                            (pubInfo.minChangedRawVa <= pendingNotifyEnd + 65536ull) &&
+                                            (pubInfo.maxChangedRawEnd + 65536ull >= pendingNotifyBegin);
+                                        if (canMerge) {
+                                            pendingNotifyBegin = (std::min)(pendingNotifyBegin, pubInfo.minChangedRawVa);
+                                            pendingNotifyEnd = (std::max)(pendingNotifyEnd, pubInfo.maxChangedRawEnd);
+                                        } else {
+                                            flushUmaNotify();
+                                            pendingNotifyDest = dst;
+                                            pendingNotifyBegin = pubInfo.minChangedRawVa;
+                                            pendingNotifyEnd = pubInfo.maxChangedRawEnd;
+                                        }
+                                    }
                                     static std::atomic<uint64_t> s_placedFootprintReadbackTrace{0};
                                     if (pc_compat::ShouldSampleHotTrace(s_placedFootprintReadbackTrace, FAILED(publishHr))) {
                                         pc_compat::Trace(
@@ -2553,12 +2570,24 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                     if (FAILED(publishHr) && SUCCEEDED(status)) status = publishHr;
                                 }
                                 flushUmaNotify();
-                                if (FAILED(status)) return status;
+                                if (FAILED(status)) {
+                                    if (profEnabled) {
+                                        NoteReadbackCompletionProfileTicks(batchPubTicks, batchNotifyTicks, 0ull);
+                                    }
+                                    return status;
+                                }
+                                const UINT64 w32Start = (profEnabled && !writes32.empty()) ? qpcNow() : 0ull;
                                 for (const auto& w32 : writes32) {
                                     if (!TryPublishDeferredCompletionDword(
                                         w32.resolvedAddress, static_cast<UINT32>(w32.value))) {
                                         status = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
                                     }
+                                }
+                                if (profEnabled) {
+                                    if (!writes32.empty()) {
+                                        batchWrites32Ticks = qpcNow() - w32Start;
+                                    }
+                                    NoteReadbackCompletionProfileTicks(batchPubTicks, batchNotifyTicks, batchWrites32Ticks);
                                 }
                                 MemoryBarrier();
                                 return status;

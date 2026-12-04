@@ -3416,5 +3416,76 @@ int main(int argc, char** argv) {
         bvhDir.Shutdown();
         std::puts("PASS: Phase 6B SW-BVH TLAS upload-memory BLAS scan and packed BVH VA reuse full re-upload");
     }
+
+    // Phase 10.5A: Startup RegisterTitleBuffer backfill on lazily-configured page directory.
+    {
+        constexpr uint64_t kLazyPage = ScarlettTranslatedPageDirectory::kPageBytes;
+        D3D12_HEAP_PROPERTIES lazyDefHeap{
+            D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_RESOURCE_DESC lazyBufDesc{
+            D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, kLazyPage, 1u, 1u, 1u,
+            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        ComPtr<ID3D12Resource> bufKeep;
+        ComPtr<ID3D12Resource> bufDrop;
+        CHECK(SUCCEEDED(device->CreateCommittedResource(
+            &lazyDefHeap, D3D12_HEAP_FLAG_NONE, &lazyBufDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(bufKeep.GetAddressOf()))));
+        CHECK(SUCCEEDED(device->CreateCommittedResource(
+            &lazyDefHeap, D3D12_HEAP_FLAG_NONE, &lazyBufDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(bufDrop.GetAddressOf()))));
+
+        ScarlettTranslatedPageDirectory::Config lazyCfg{};
+        lazyCfg.arenaBytes = 16ull * kLazyPage;
+        lazyCfg.maxArenaPages = 32u;
+        lazyCfg.useSharedWriteWatchJournal = false;
+        ScarlettTranslatedPageDirectory lazyDir;
+        ScarlettWriteWatchJournal lazyJournal;
+        auto lazyRanges = std::make_shared<ScarlettAddressRangeTable>();
+
+        // Unconfigured directory must still reject RegisterTitleBuffer.
+        constexpr uint64_t kKeepVa = 0x1C00000000ull;
+        constexpr uint64_t kDropVa = 0x1C00020000ull;
+        CHECK(!lazyDir.RegisterTitleBuffer(bufKeep.Get(), kKeepVa, kLazyPage, true));
+
+        // Lazily configured directory buffers startup UAV registrations and honors pre-materialize unregisters.
+        CHECK(SUCCEEDED(lazyDir.ConfigureLazy(device.Get(), {}, lazyRanges, &lazyJournal, lazyCfg)));
+        CHECK(!lazyDir.IsInitialized());
+        CHECK(lazyDir.RegisterTitleBuffer(bufKeep.Get(), kKeepVa, kLazyPage, false));
+        CHECK(lazyDir.RegisterTitleBuffer(bufKeep.Get(), kKeepVa, kLazyPage, true)); // upgrades writable
+        CHECK(lazyDir.RegisterTitleBuffer(bufDrop.Get(), kDropVa, kLazyPage, true));
+        CHECK(lazyDir.UnregisterTitleBuffer(bufDrop.Get()));
+        CHECK(!lazyDir.IsInitialized());
+
+        // Trigger MaterializeLocked() via RegisterHeapRun and verify exact backfill of surviving buffer only.
+        D3D12_DESCRIPTOR_HEAP_DESC lazyHd{};
+        lazyHd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        lazyHd.NumDescriptors = 64u;
+        lazyHd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        ComPtr<ID3D12DescriptorHeap> lazyHeap;
+        CHECK(SUCCEEDED(device->CreateDescriptorHeap(&lazyHd, IID_PPV_ARGS(lazyHeap.GetAddressOf()))));
+        ScarlettTranslatedPageDirectory::HeapRunAllocation lazyRun{};
+        lazyRun.visibleHeap = lazyHeap.Get();
+        lazyRun.cpuStart = lazyHeap->GetCPUDescriptorHandleForHeapStart();
+        lazyRun.descriptorIncrement = device->GetDescriptorHandleIncrementSize(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        lazyRun.baseSlot = 0u;
+        lazyRun.slotCount = 64u;
+        CHECK(SUCCEEDED(lazyDir.RegisterHeapRun(lazyRun)));
+        CHECK(lazyDir.IsInitialized());
+
+        const auto lazyStats = lazyDir.SnapshotStats();
+        CHECK(lazyStats.titleBufferCopyCount == 1u);
+        PageDirectoryEntry keepEntry{};
+        CHECK(lazyDir.LookupPageEntry(kKeepVa >> ScarlettTranslatedPageDirectory::kPageShift, keepEntry));
+        CHECK(translated_shader_cache::DecodePageDirectoryCopyIndex(keepEntry.copyIndexAndFlags) != 0u);
+        CHECK(lazyDir.IsWritableTitleBufferRange(kKeepVa, 4096u, bufKeep.Get(), 0u));
+        PageDirectoryEntry dropEntry{};
+        CHECK(!lazyDir.LookupPageEntry(kDropVa >> ScarlettTranslatedPageDirectory::kPageShift, dropEntry) ||
+              translated_shader_cache::DecodePageDirectoryCopyIndex(dropEntry.copyIndexAndFlags) == 0u);
+        lazyDir.Shutdown();
+        std::puts("PASS: Phase 10.5A ConfigureLazy buffers startup RegisterTitleBuffer calls and backfills on MaterializeLocked");
+    }
     return 0;
 }

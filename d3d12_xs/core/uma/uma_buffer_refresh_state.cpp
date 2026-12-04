@@ -1335,29 +1335,42 @@ void MarkDirectStorageDirtyRange(UINT64 titleOrCpuVa, UINT64 sizeBytes) noexcept
         roGuard.DisarmAll();
         radix.StampGlobal(epoch);
     } else {
-        for (UINT64 page = firstPage; ; ) {
-            roGuard.DisarmRange(page, kTitlePageBytes);
-            const UINT64 canonicalKey = pc_compat::CanonicalizeStreamingPageAddress(page);
-            if (canonicalKey != page && canonicalKey >= 0x10000ull) {
-                radix.StampRangeExistingLeavesOnly(canonicalKey, kTitlePageBytes, epoch);
-            }
-            uint64_t poolAPage = 0ull;
-            uint64_t poolBPage = 0ull;
-            static_cast<void>(pc_compat::ResolveStreamingPoolPeerPages(page, poolAPage, poolBPage));
-            const UINT64 cpuAlias = pc_compat::TranslateScarlettUmaAlias(page);
-            if (cpuAlias >= 0x10000ull) {
-                const UINT64 cpuAliasPage = cpuAlias & ~(kTitlePageBytes - 1ull);
-                if (cpuAliasPage != page && cpuAliasPage != canonicalKey) {
-                    radix.StampRangeExistingLeavesOnly(cpuAliasPage, kTitlePageBytes, epoch);
+        const UINT64 spanBytes = spanPages64k << kLargePageShift;
+        roGuard.DisarmRange(firstPage, spanBytes);
+        const bool maybeStreaming = pc_compat::IsAddressInStreamingPagePool(firstPage, spanBytes);
+        UINT64 directCpu = firstPage;
+        const bool directContig =
+            !maybeStreaming &&
+            spanBytes <= SIZE_MAX &&
+            pc_compat::mapped_identity::QueryUmaRange(firstPage, static_cast<SIZE_T>(spanBytes), &directCpu) == MEM_COMMIT &&
+            directCpu == firstPage;
+        if (!directContig) {
+            for (UINT64 page = firstPage; ; ) {
+                UINT64 canonicalKey = page;
+                uint64_t poolAPage = 0ull;
+                uint64_t poolBPage = 0ull;
+                if (maybeStreaming) {
+                    canonicalKey = pc_compat::CanonicalizeStreamingPageAddress(page);
+                    if (canonicalKey != page && canonicalKey >= 0x10000ull) {
+                        radix.StampRangeExistingLeavesOnly(canonicalKey, kTitlePageBytes, epoch);
+                    }
+                    static_cast<void>(pc_compat::ResolveStreamingPoolPeerPages(page, poolAPage, poolBPage));
                 }
-                if (cpuAliasPage != page && cpuAliasPage != poolAPage && cpuAliasPage != poolBPage) {
-                    roGuard.DisarmRange(cpuAliasPage, kTitlePageBytes);
+                const UINT64 cpuAlias = pc_compat::TranslateScarlettUmaAlias(page);
+                if (cpuAlias >= 0x10000ull) {
+                    const UINT64 cpuAliasPage = cpuAlias & ~(kTitlePageBytes - 1ull);
+                    if (cpuAliasPage != page && cpuAliasPage != canonicalKey) {
+                        radix.StampRangeExistingLeavesOnly(cpuAliasPage, kTitlePageBytes, epoch);
+                    }
+                    if (cpuAliasPage != page && cpuAliasPage != poolAPage && cpuAliasPage != poolBPage) {
+                        roGuard.DisarmRange(cpuAliasPage, kTitlePageBytes);
+                    }
                 }
+                if (page >= lastPage || page > UINT64_MAX - kTitlePageBytes) {
+                    break;
+                }
+                page += kTitlePageBytes;
             }
-            if (page >= lastPage || page > UINT64_MAX - kTitlePageBytes) {
-                break;
-            }
-            page += kTitlePageBytes;
         }
     }
     g_stats.directStorageDirtyMarks.fetch_add(1ull, std::memory_order_relaxed);
@@ -1378,7 +1391,12 @@ void NoteGpuReadbackLandedIntoTitleRange(
     }
 
     auto& radix = pc_compat::UmaPageEpochRadix::SharedInstance();
+    const bool profEnabled = IsUmaPhaseProfileEnabled();
+    const UINT64 lockStart = profEnabled ? UmaQpcNow() : 0ull;
     std::unique_lock<std::shared_mutex> lock(rec->syncMutex);
+    if (profEnabled) {
+        g_stats.profRbNotifyLockTicks.fetch_add(UmaQpcNow() - lockStart, std::memory_order_relaxed);
+    }
     const bool trackSelf =
         rec->initialized.load(std::memory_order_acquire) &&
         rec->landed &&
@@ -1441,8 +1459,28 @@ void NoteGpuReadbackLandedIntoTitleRange(
     }
 
     // Notify all overlapping sibling placed copies / windows via radix + RO disarm.
-    MarkDirectStorageDirtyRange(changedStartVa, changedBytes);
-    const UINT64 postEpoch = radix.CurrentEpoch();
+    // Fast-path direct-mapped non-streaming buffers without per-page XMem alias lookups.
+    UINT64 postEpoch = 0ull;
+    const bool directSelfRange =
+        trackSelf &&
+        rec->domain != SyncDomain::StreamingPool &&
+        rec->cpuBaseAddr == rec->titleBaseAddr &&
+        changedStartVa >= rec->titleBaseAddr &&
+        (changedStartVa - rec->titleBaseAddr) < rec->effectiveSpan &&
+        changedBytes <= rec->effectiveSpan - (changedStartVa - rec->titleBaseAddr);
+    if (directSelfRange) {
+        const UINT64 chEnd = changedStartVa + changedBytes;
+        const UINT64 firstPage = changedStartVa & ~(kTitlePageBytes - 1ull);
+        const UINT64 lastPage = (chEnd - 1ull) & ~(kTitlePageBytes - 1ull);
+        const UINT64 spanBytes = (lastPage - firstPage) + kTitlePageBytes;
+        postEpoch = radix.AdvanceEpoch();
+        radix.StampRangeExistingLeavesOnly(changedStartVa, changedBytes, postEpoch);
+        pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(firstPage, spanBytes);
+        g_stats.directStorageDirtyMarks.fetch_add(1ull, std::memory_order_relaxed);
+    } else {
+        MarkDirectStorageDirtyRange(changedStartVa, changedBytes);
+        postEpoch = radix.CurrentEpoch();
+    }
 
     // Advance sourceNative's own synced epoch ONLY for ranges that were already clean
     // right before our own readback stamp so sourceNative never re-uploads its own
@@ -1471,7 +1509,7 @@ void NoteGpuReadbackLandedIntoTitleRange(
                 for (size_t b = roFirst; b <= roLast; ++b) {
                     if (rec->roBlocks[b].armed == 1u) {
                         rec->roBlocks[b].armed = 0u;
-                        if (rec->roBlocks[b].faultBackoff < 4u) {
+                        if (rec->roBlocks[b].faultBackoff < 2u) {
                             ++rec->roBlocks[b].faultBackoff;
                         }
                     }
@@ -1544,6 +1582,22 @@ void InvalidateUmaBufferPoolRanges(
             }
             page += kTitlePageBytes;
         }
+    }
+}
+
+void NoteReadbackCompletionProfileTicks(
+    UINT64 publishTicks,
+    UINT64 notifyTicks,
+    UINT64 writes32Ticks) noexcept
+{
+    if (publishTicks != 0ull) {
+        g_stats.profRbPublishTicks.fetch_add(publishTicks, std::memory_order_relaxed);
+    }
+    if (notifyTicks != 0ull) {
+        g_stats.profRbNotifyTicks.fetch_add(notifyTicks, std::memory_order_relaxed);
+    }
+    if (writes32Ticks != 0ull) {
+        g_stats.profRbWrites32Ticks.fetch_add(writes32Ticks, std::memory_order_relaxed);
     }
 }
 
@@ -1642,9 +1696,17 @@ bool FormatUmaBufferRefreshProfTelemetry(char* outBuf, size_t outBufBytes, doubl
         return false;
     }
     const UmaBufferRefreshStats s = SnapshotUmaBufferRefreshStats();
+    const UINT64 roArmTicks = g_stats.profRoArmTicks.load(std::memory_order_relaxed);
+    const UINT64 roArmFails = g_stats.profRoArmFails.load(std::memory_order_relaxed);
+    const UINT64 roRevalTicks = g_stats.profRoRevalTicks.load(std::memory_order_relaxed);
+    const UINT64 rbPubTicks = g_stats.profRbPublishTicks.load(std::memory_order_relaxed);
+    const UINT64 rbNotifyTicks = g_stats.profRbNotifyTicks.load(std::memory_order_relaxed);
+    const UINT64 rbNotifyLockTicks = g_stats.profRbNotifyLockTicks.load(std::memory_order_relaxed);
+    const UINT64 rbWrites32Ticks = g_stats.profRbWrites32Ticks.load(std::memory_order_relaxed);
     const int n = std::snprintf(
         outBuf, outBufBytes,
-        "tblScan=%.2fms ww=%.2fms loop=%.2fms hash=%.2fms up=%.2fms cnt(wwCall=%llu roArm=%llu sh=%llu)",
+        "tblScan=%.2fms ww=%.2fms loop=%.2fms hash=%.2fms up=%.2fms cnt(wwCall=%llu roArm=%llu sh=%llu) "
+        "ro(arm=%.2fms fail=%llu reval=%.2fms) rb(pub=%.2fms not=%.2fms nlk=%.2fms w32=%.2fms)",
         static_cast<double>(s.profTblScanTicks) * msPerTick,
         static_cast<double>(s.profRangeWwTicks) * msPerTick,
         static_cast<double>(s.profRangeLoopTicks) * msPerTick,
@@ -1652,7 +1714,14 @@ bool FormatUmaBufferRefreshProfTelemetry(char* outBuf, size_t outBufBytes, doubl
         static_cast<double>(s.profRangeUploadTicks) * msPerTick,
         static_cast<unsigned long long>(s.profWwCalls),
         static_cast<unsigned long long>(s.profRoArmCalls),
-        static_cast<unsigned long long>(s.sharedLockHits));
+        static_cast<unsigned long long>(s.sharedLockHits),
+        static_cast<double>(roArmTicks) * msPerTick,
+        static_cast<unsigned long long>(roArmFails),
+        static_cast<double>(roRevalTicks) * msPerTick,
+        static_cast<double>(rbPubTicks) * msPerTick,
+        static_cast<double>(rbNotifyTicks) * msPerTick,
+        static_cast<double>(rbNotifyLockTicks) * msPerTick,
+        static_cast<double>(rbWrites32Ticks) * msPerTick);
     if (n < 0 || static_cast<size_t>(n) >= outBufBytes) {
         outBuf[0] = 0;
         return false;
