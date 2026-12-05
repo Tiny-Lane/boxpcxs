@@ -53,9 +53,23 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetIndexBufferX(ScarlettCommandList*
                                 view.BufferLocation, view.SizeInBytes, &umaCpuVa);
                             bool resolved = readableUma;
                             if (!resolved && self->resourceRegistry) {
-                                ComPtr<ID3D12Resource> regBuf;
-                                resolved = SUCCEEDED(self->resourceRegistry->ResolveBuffer(
-                                    view.BufferLocation, view.SizeInBytes, regBuf));
+                                pc_compat::ScarlettResourceAddressRegistry::SpanMetadata buffer{};
+                                if (self->resourceRegistry->TryPeekAnyMetadata(
+                                        view.BufferLocation, buffer, D3D12_RESOURCE_DIMENSION_BUFFER) &&
+                                    buffer.hasNative && buffer.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+                                    buffer.nativeBaseOffset == 0ull) {
+                                    // GPU-only views may start inside a registered buffer. The draw
+                                    // path still resolves the native resource and retains it there.
+                                    const UINT64 width = (std::min)(buffer.backingBytes, buffer.desc.Width);
+                                    resolved = buffer.offset < width && view.SizeInBytes <= width - buffer.offset;
+                                }
+                                if (!resolved && buffer.exactBase && buffer.nativeBaseOffset == 0ull) {
+                                    // Preserve the exact-base case when a shorter registration
+                                    // hides an older full view. Draw staging clamps the newer view.
+                                    ComPtr<ID3D12Resource> exactBuffer;
+                                    resolved = SUCCEEDED(self->resourceRegistry->ResolveBuffer(
+                                        view.BufferLocation, view.SizeInBytes, exactBuffer));
+                                }
                             }
                             if (!resolved) {
                                 hr = E_NOINTERFACE;

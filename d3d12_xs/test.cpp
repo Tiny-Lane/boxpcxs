@@ -435,6 +435,152 @@ bool AcquireSystemWarpAdapter(ComPtr<IDXGIAdapter1>& outWarp)
     return ok;
 }
 
+bool TestScarlettGpuOnlyIndexBufferView(void* device, const FARPROC* deviceVtable, IUnknown* queue)
+{
+    using CreatePlaced = HRESULT (STDMETHODCALLTYPE*)(void*, D3D12_GPU_VIRTUAL_ADDRESS,
+        const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+    using CreateList = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandListDesc*,
+        ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
+    using SetIndexBuffer = void (STDMETHODCALLTYPE*)(void*, const D3D12_INDEX_BUFFER_VIEW*);
+    using Close = HRESULT (STDMETHODCALLTYPE*)(void*);
+    using Copy = void (STDMETHODCALLTYPE*)(void*, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64, UINT64);
+    using Execute = void (STDMETHODCALLTYPE*)(void*, UINT, void* const*, UINT64, UINT);
+    using Signal = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64);
+
+    constexpr UINT bufferBytes = 64u * 1024u;
+    constexpr UINT indexOffset = 4096u;
+    constexpr std::array<UINT16, 3> indices{2u, 0u, 1u};
+    const auto check = [](const char* operation, HRESULT actual, HRESULT expected = S_OK) {
+        if (actual == expected) return true;
+        std::fprintf(stderr, "FAIL: GPU-only index %s returned 0x%08lX, expected 0x%08lX\n",
+            operation, static_cast<DWORD>(actual), static_cast<DWORD>(expected));
+        return false;
+    };
+    void* const reserved = VirtualAlloc(nullptr, bufferBytes, MEM_RESERVE, PAGE_NOACCESS);
+    if (!reserved) return false;
+    const bool passed = [&]() {
+        const auto titleVa = reinterpret_cast<UINT_PTR>(reserved);
+        const D3D12_RESOURCE_DESC bufferDesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, bufferBytes,
+            1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            D3D12_RESOURCE_FLAG_NONE};
+        ComPtr<ID3D12Resource> indexBuffer, nativeIndex;
+        const auto createPlaced = std::bit_cast<CreatePlaced>(deviceVtable[0x160 / sizeof(FARPROC)]);
+        if (FAILED(createPlaced(device, titleVa, &bufferDesc, D3D12_RESOURCE_STATE_COMMON,
+                nullptr, IID_PPV_ARGS(indexBuffer.GetAddressOf()))) ||
+            !pc_compat::UnwrapScarlettNativeResource(indexBuffer.Get(), nativeIndex) ||
+            indexBuffer->GetGPUVirtualAddress() != titleVa) return false;
+
+        // A reserved address makes this exercise the registered GPU fallback on
+        // every adapter, even if its native GPU and CPU address ranges coincide.
+        MEMORY_BASIC_INFORMATION memory{};
+        if (VirtualQuery(reserved, &memory, sizeof(memory)) != sizeof(memory) ||
+            memory.State != MEM_RESERVE) return false;
+
+        ComPtr<ID3D12Device> desktop;
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12Fence> fence;
+        if (FAILED(nativeIndex->GetDevice(IID_PPV_ARGS(desktop.GetAddressOf()))) ||
+            FAILED(desktop->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                IID_PPV_ARGS(allocator.GetAddressOf()))) ||
+            FAILED(desktop->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())))) return false;
+        const auto makeBuffer = [&](D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state,
+                                    ComPtr<ID3D12Resource>& output) {
+            D3D12_HEAP_PROPERTIES props{};
+            props.Type = type;
+            props.CreationNodeMask = 1u;
+            props.VisibleNodeMask = 1u;
+            auto desc = bufferDesc;
+            desc.Width = sizeof(indices);
+            return desktop->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+                state, nullptr, IID_PPV_ARGS(output.GetAddressOf()));
+        };
+        ComPtr<ID3D12Resource> upload, readback;
+        if (FAILED(makeBuffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, upload)) ||
+            FAILED(makeBuffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, readback))) return false;
+        const D3D12_RANGE noRead{0, 0};
+        void* mapped = nullptr;
+        if (FAILED(upload->Map(0, &noRead, &mapped))) return false;
+        std::memcpy(mapped, indices.data(), sizeof(indices));
+        const D3D12_INDEX_BUFFER_VIEW uploadView{reinterpret_cast<UINT_PTR>(mapped),
+            static_cast<UINT>(sizeof(indices)), DXGI_FORMAT_R16_UINT};
+        const D3D12_INDEX_BUFFER_VIEW gpuView{titleVa + indexOffset,
+            static_cast<UINT>(sizeof(indices)), DXGI_FORMAT_R16_UINT};
+
+        const auto createList = std::bit_cast<CreateList>(deviceVtable[0x248 / sizeof(FARPROC)]);
+        const auto* queueVtable = *reinterpret_cast<const FARPROC* const*>(queue);
+        const auto execute = std::bit_cast<Execute>(queueVtable[0x118 / sizeof(FARPROC)]);
+        const auto signal = std::bit_cast<Signal>(queueVtable[0x80 / sizeof(FARPROC)]);
+        // This list view exposes the translated IA vtable. The private startup
+        // view supports transfers but rejects graphics recording slots.
+        const ScarlettCommandListDesc listDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 6u, 1u, 0u};
+        const auto makeList = [&](ComPtr<IUnknown>& list) {
+            return createList(device, &listDesc, allocator.Get(), nullptr, __uuidof(ID3D12GraphicsCommandList),
+                reinterpret_cast<void**>(list.GetAddressOf()));
+        };
+        const auto submitCopy = [&](bool initialize, UINT64 fenceValue) {
+            ComPtr<IUnknown> list;
+            if (!check("create GPU copy list", makeList(list)) || !list) return false;
+            const auto* listVtable = *reinterpret_cast<const FARPROC* const*>(list.Get());
+            const auto setIndex = std::bit_cast<SetIndexBuffer>(listVtable[0x178 / sizeof(FARPROC)]);
+            const auto close = std::bit_cast<Close>(listVtable[0x48 / sizeof(FARPROC)]);
+            const auto copy = std::bit_cast<Copy>(listVtable[0x78 / sizeof(FARPROC)]);
+            if (initialize) {
+                copy(list.Get(), indexBuffer.Get(), indexOffset, upload.Get(), 0u, sizeof(indices));
+            } else {
+                setIndex(list.Get(), &uploadView);
+                setIndex(list.Get(), nullptr);
+                setIndex(list.Get(), &gpuView);
+                copy(list.Get(), readback.Get(), 0u, indexBuffer.Get(), indexOffset, sizeof(indices));
+            }
+            if (!check(initialize ? "close upload list" : "close index view and readback list",
+                    close(list.Get()))) return false;
+            void* lists[]{list.Get()};
+            execute(queue, 1u, lists, 0u, 0u);
+            const HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!done) return false;
+            const bool completed = SUCCEEDED(signal(queue, fence.Get(), fenceValue)) &&
+                SUCCEEDED(fence->SetEventOnCompletion(fenceValue, done)) &&
+                WaitForSingleObject(done, 5000u) == WAIT_OBJECT_0 && fence->GetCompletedValue() == fenceValue;
+            CloseHandle(done);
+            return completed;
+        };
+        const bool copied = submitCopy(true, 1u) && submitCopy(false, 2u);
+        upload->Unmap(0, nullptr);
+        const D3D12_RANGE read{0, sizeof(indices)};
+        if (!copied || FAILED(readback->Map(0, &read, &mapped))) return false;
+        const bool bytesMatch = std::memcmp(mapped, indices.data(), sizeof(indices)) == 0;
+        readback->Unmap(0, &noRead);
+        if (!bytesMatch) return false;
+
+        const auto checkView = [&](const char* name, D3D12_GPU_VIRTUAL_ADDRESS va, HRESULT expected) {
+            ComPtr<IUnknown> list;
+            if (!check("create range validation list", makeList(list)) || !list) return false;
+            const auto* listVtable = *reinterpret_cast<const FARPROC* const*>(list.Get());
+            const auto setIndex = std::bit_cast<SetIndexBuffer>(listVtable[0x178 / sizeof(FARPROC)]);
+            const auto close = std::bit_cast<Close>(listVtable[0x48 / sizeof(FARPROC)]);
+            const D3D12_INDEX_BUFFER_VIEW view{va, gpuView.SizeInBytes, gpuView.Format};
+            setIndex(list.Get(), &view);
+            return check(name, close(list.Get()), expected);
+        };
+        if (!checkView("reject zero VA", 0ull, E_INVALIDARG) ||
+            !checkView("reject view past end", titleVa + bufferBytes - sizeof(UINT16), E_NOINTERFACE)) return false;
+
+        // A newer, short exact registration must not hide the previous full-view
+        // match at the setter. The draw resolver still clamps the newer view.
+        auto shortDesc = bufferDesc;
+        shortDesc.Width = sizeof(UINT16);
+        ComPtr<ID3D12Resource> shortBuffer, nativeShort;
+        return SUCCEEDED(createPlaced(device, titleVa, &shortDesc, D3D12_RESOURCE_STATE_COMMON,
+                   nullptr, IID_PPV_ARGS(shortBuffer.GetAddressOf()))) &&
+            pc_compat::UnwrapScarlettNativeResource(shortBuffer.Get(), nativeShort) &&
+            checkView("accept older full registration", titleVa, S_OK);
+    }();
+    VirtualFree(reserved, 0, MEM_RELEASE);
+    std::puts(passed ? "PASS: GPU-only index subrange setter, upload view, and range rejection"
+                     : "FAIL: GPU-only index subrange setter or GPU readback");
+    return passed;
+}
+
 // Queue a real GPU copy behind a gate, reset the logical wrapper onto an
 // independent allocator, and require the next submission to return before
 // the gate opens. Exact readback verifies that neither generation was lost.
@@ -1121,6 +1267,7 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
         !TestScarlettInterleavedValueSegments(device, desktop, vtable, directQueue.Get(), computeQueue.Get(),
             D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE)) return false;
     if (!TestScarlettUnwrappedAndPrivateDataValueSplit(device, desktop, vtable, directQueue.Get(), computeQueue.Get())) return false;
+    if (!TestScarlettGpuOnlyIndexBufferView(device, vtable, directQueue.Get())) return false;
 
     ComPtr<ID3D12CommandAllocator> allocator;
     if (FAILED(desktop->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
