@@ -1570,14 +1570,16 @@ public:
             SyncUavShadowCountLocked();
         }
 
-        void EnqueueVaRebindDirtySlot(UINT slot) const noexcept
+        bool EnqueueVaRebindDirtySlot(UINT slot) const noexcept
         {
             try {
                 std::unique_lock lock(vaRebindDirtyMutex_);
                 vaRebindDirtySlots_.push_back(slot);
                 vaRebindDirtyCount_.store(
                     static_cast<uint32_t>(vaRebindDirtySlots_.size()), std::memory_order_release);
+                return true;
             } catch (const std::bad_alloc&) {
+                return false;
             }
         }
 
@@ -1794,6 +1796,8 @@ public:
         mutable std::unique_ptr<std::atomic<uint64_t>[]> rollingPageHashes_;
         mutable std::atomic<std::atomic<uint64_t>*> rollingPageHashesPtr_{nullptr};
         mutable UINT rollingPageHashCount_ = 0u;
+        mutable std::mutex mirrorWatchMutex_;
+        mutable std::atomic<bool> mirrorWatchNeedsRescan_{false};
         mutable std::mutex mirrorRoMutex_;
         mutable uint64_t mirrorRoBasePage_ = 0ull;
         mutable uint64_t mirrorRoCheckedGlobalClearEpoch_ = 0ull;
@@ -3254,7 +3258,8 @@ private:
         std::unordered_map<Key, uint32_t, KeyHash> map_;
     };
 
-    UINT SyncDirectMirroredSamplerRange(Heap& heap, UINT startSlot, UINT count) const noexcept;
+    UINT SyncDirectMirroredSamplerRange(
+        Heap& heap, UINT startSlot, UINT count, bool* outComplete = nullptr) const noexcept;
 
     static D3D12_SHADER_RESOURCE_VIEW_DESC NormalizeSrvDesc(const D3D12_SHADER_RESOURCE_VIEW_DESC& src) noexcept;
 

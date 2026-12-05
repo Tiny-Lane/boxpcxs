@@ -278,8 +278,10 @@ uint32_t ScarlettDescriptorBridge::SamplerMirrorStore::HashKey32(const Key& key)
     return v != 0u ? v : 1u;
 }
 
-UINT ScarlettDescriptorBridge::SyncDirectMirroredSamplerRange(Heap& heap, UINT startSlot, UINT count) const noexcept
+UINT ScarlettDescriptorBridge::SyncDirectMirroredSamplerRange(
+    Heap& heap, UINT startSlot, UINT count, bool* outComplete) const noexcept
 {
+    if (outComplete) *outComplete = false;
     if (count == 0u || heap.type_ != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ||
         !heap.visible_ || !heap.mirrorXboxCpu_) {
         return 0u;
@@ -292,7 +294,9 @@ UINT ScarlettDescriptorBridge::SyncDirectMirroredSamplerRange(Heap& heap, UINT s
     std::atomic<uint64_t>* const sigs = heap.EnsureLastSyncedTokenSigs();
     const UINT sigCount = sigs ? heap.lastSyncedTokenSigCount_ : 0u;
     const uint8_t* const basePtr = reinterpret_cast<const uint8_t*>(static_cast<SIZE_T>(baseAddr));
-    const bool validated = heap.mirrorRangeValidated_;
+    // A watched read needs to report an inaccessible token so the caller
+    // can recover after the kernel has already consumed its dirty bit.
+    const bool validated = heap.mirrorRangeValidated_ && !outComplete;
     const bool fullValidatedScan = validated && startSlot == 0u && endSlot == directSlots;
     uint64_t scanH0 = 0ull;
     uint64_t scanH1 = 0ull;
@@ -360,7 +364,7 @@ UINT ScarlettDescriptorBridge::SyncDirectMirroredSamplerRange(Heap& heap, UINT s
                 if (!sigs || slot >= sigCount || sigs[slot].load(std::memory_order_acquire) != 0ull) {
                     // Re-verify alias under samplerSyncMutex_ in case CreateSampler just wrote a token.
                     SamplerMirrorToken curTok{};
-                    if (ReadMirroredSamplerToken(srcPtr, validated, curTok) &&
+                    if (!ReadMirroredSamplerToken(srcPtr, validated, curTok) ||
                         curTok.magic == kSamplerMirrorTokenMagic) {
                         allClean = false;
                         continue;
@@ -400,6 +404,7 @@ UINT ScarlettDescriptorBridge::SyncDirectMirroredSamplerRange(Heap& heap, UINT s
             heap.samplerMirrorHash0_.store(0ull, std::memory_order_release);
         }
     }
+    if (outComplete) *outComplete = allClean;
     return synced;
 }
 

@@ -7997,6 +7997,176 @@ static int TestPhase16MirrorCbvIndexAndRoGuard()
     return 0;
 }
 
+static int TestMirroredHeapWriteWatchRecovery()
+{
+    using Microsoft::WRL::ComPtr;
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    struct WatchFixture {
+        enum class Step { Normal, FailAfterReset, ProtectAfterReset, PauseAfterReset };
+        std::atomic<Step> step{Step::Normal};
+        std::atomic<bool> notifyHas{false};
+        DWORD originalProtection = 0u;
+        HANDLE resetDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE resume = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE secondEntered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE secondDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+
+        static WatchFixture*& Active() { static WatchFixture* fixture = nullptr; return fixture; }
+        ~WatchFixture() {
+            Active() = nullptr;
+            for (HANDLE event : {resetDone, resume, secondEntered, secondDone}) {
+                if (event) CloseHandle(event);
+            }
+        }
+        static BOOL WINAPI Has(LPCVOID base, SIZE_T size) {
+            auto& f = *Active();
+            if (f.notifyHas.exchange(false)) SetEvent(f.secondEntered);
+            ULONG_PTR count = 1u;
+            PVOID page = nullptr;
+            DWORD granularity = 0u;
+            return GetWriteWatch(0u, const_cast<PVOID>(base), (std::min)(size, SIZE_T{4096u}),
+                                 &page, &count, &granularity) == 0u;
+        }
+        static BOOL WINAPI Query(PVOID base, SIZE_T bytes, PVOID* pages, ULONG_PTR* count,
+                                 LPDWORD granularity, BOOL reset) {
+            auto& f = *Active();
+            if (GetWriteWatch(reset ? WRITE_WATCH_FLAG_RESET : 0u, base, bytes,
+                              pages, count, granularity) != 0u) return FALSE;
+            if (!reset || *count == 0u) return TRUE;
+            switch (f.step.exchange(Step::Normal)) {
+            case Step::FailAfterReset:
+                return FALSE;
+            case Step::ProtectAfterReset:
+                return VirtualProtect(base, 4096u, PAGE_NOACCESS, &f.originalProtection);
+            case Step::PauseAfterReset:
+                SetEvent(f.resetDone);
+                return WaitForSingleObject(f.resume, 5000u) == WAIT_OBJECT_0;
+            case Step::Normal:
+                return TRUE;
+            }
+            return FALSE;
+        }
+    };
+
+    const HMODULE d3d = LoadLibraryW(L"d3d12.dll");
+    const auto create = d3d ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(d3d, "D3D12CreateDevice")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf())))) {
+        std::puts("SKIP: mirrored heap WriteWatch requires a D3D12 device");
+        return 0;
+    }
+    const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                  D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, 65536u, 1u, 1u, 1u,
+        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> buffer;
+    if (FAILED(device->CreateCommittedResource(
+            &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, IID_PPV_ARGS(buffer.GetAddressOf())))) return 1;
+
+    const auto run = [&](D3D12_DESCRIPTOR_HEAP_TYPE type) {
+        const bool sampler = type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+        const auto fail = [&](const char* check) {
+            std::printf("FAIL: WriteWatch %s heap %s\n", sampler ? "sampler" : "view", check);
+            return false;
+        };
+        const UINT stride = device->GetDescriptorHandleIncrementSize(type);
+        const size_t tokenBytes = sampler ? sizeof(Bridge::SamplerMirrorToken) : sizeof(Bridge::CpuMirrorToken);
+        if (stride < tokenBytes || 4096u % stride != 0u || stride > 1024u) return fail("descriptor increment");
+        auto freeMemory = [](void* p) noexcept { if (p) VirtualFree(p, 0u, MEM_RELEASE); };
+        std::unique_ptr<void, decltype(freeMemory)> visibleMemory(
+            VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE), freeMemory);
+        if (!visibleMemory) return fail("watched allocation");
+        auto* const visibleBytes = static_cast<uint8_t*>(visibleMemory.get());
+        const auto visibleBase = reinterpret_cast<uintptr_t>(visibleBytes);
+        alignas(64) std::array<uint8_t, 1024u> stagingToken{};
+        const auto stagingBase = reinterpret_cast<uintptr_t>(stagingToken.data());
+        Bridge bridge(device.Get());
+        bridge.SetCpuCopyMirrorEnabled(true);
+        Bridge::HeapOptions visibleOpts{}, stagingOpts{};
+        visibleOpts.xboxCpu = visibleOpts.xboxGpu = {visibleBase, stride};
+        stagingOpts.xboxCpu = {stagingBase, stride};
+        visibleOpts.mirrorXboxCpu = stagingOpts.mirrorXboxCpu = true;
+        const D3D12_DESCRIPTOR_HEAP_DESC visibleDesc{
+            type, 4096u / stride, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+        const D3D12_DESCRIPTOR_HEAP_DESC stagingDesc{type, 1u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+        std::unique_ptr<Bridge::Heap> visibleHeap, stagingHeap;
+        if (FAILED(bridge.CreateHeap(visibleDesc, visibleOpts, visibleHeap)) ||
+            FAILED(bridge.CreateHeap(stagingDesc, stagingOpts, stagingHeap))) return fail("creation");
+        if (sampler) {
+            D3D12_SAMPLER_DESC desc{};
+            desc.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+            desc.AddressU = desc.AddressV = desc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            desc.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            desc.MaxLOD = D3D12_FLOAT32_MAX;
+            if (FAILED(bridge.CreateSampler(&desc, {stagingBase}))) return fail("staging token");
+        } else {
+            D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+            desc.Format = DXGI_FORMAT_R32_TYPELESS;
+            desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            desc.Buffer.NumElements = 16u;
+            desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+            if (FAILED(bridge.CreateShaderResourceView(buffer.Get(), &desc, {stagingBase}))) return fail("staging token");
+        }
+        WatchFixture f;
+        if (!f.resetDone || !f.resume || !f.secondEntered || !f.secondDone) return fail("test events");
+        WatchFixture::Active() = &f;
+        const auto sync = [&] { return bridge.SyncPlacedMirroredHeaps(&WatchFixture::Query, &WatchFixture::Has); };
+        const auto rawCopy = [&](UINT slot) {
+            std::memcpy(visibleBytes + SIZE_T{slot} * stride, stagingToken.data(), tokenBytes);
+        };
+        const auto published = [&](UINT slot) {
+            D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+            return SUCCEEDED(visibleHeap->ResolveGpu(visibleBase + SIZE_T{slot} * stride, 1u, gpu, true));
+        };
+        rawCopy(0u);
+        f.step = WatchFixture::Step::FailAfterReset;
+        if (sync() != 1u || f.step != WatchFixture::Step::Normal || !published(0u))
+            return fail("did not publish in the same call after reset failure");
+
+        // A real reset consumes the dirty bit, then the page becomes
+        // temporarily unreadable. Restoring access does not write any bytes.
+        rawCopy(1u);
+        f.step = WatchFixture::Step::ProtectAfterReset;
+        const UINT whileProtected = sync();
+        DWORD ignored = 0u;
+        if (f.originalProtection == 0u ||
+            !VirtualProtect(visibleBytes, 4096u, f.originalProtection, &ignored) ||
+            whileProtected != 0u || sync() != 1u || !published(1u))
+            return fail("did not publish after restoring access without rewriting the token");
+        if (sampler) return sync() == 0u || fail("clean recheck changed a slot");
+
+        rawCopy(2u);
+        f.step = WatchFixture::Step::PauseAfterReset;
+        UINT firstSync = 0u;
+        std::jthread first([&] { firstSync = sync(); });
+        if (WaitForSingleObject(f.resetDone, 5000u) != WAIT_OBJECT_0) {
+            SetEvent(f.resume);
+            return fail("did not pause after the first reset");
+        }
+        f.notifyHas = true;
+        std::jthread second([&] { (void)sync(); SetEvent(f.secondDone); });
+        const DWORD entered = WaitForSingleObject(f.secondEntered, 5000u);
+        const DWORD beforeRelease = WaitForSingleObject(f.secondDone, 200u);
+        SetEvent(f.resume);
+        first.join();
+        second.join();
+        if (entered != WAIT_OBJECT_0 || beforeRelease != WAIT_TIMEOUT ||
+            firstSync != 1u || !published(2u) || sync() != 0u)
+            return fail("did not serialize overlapping submissions");
+        return true;
+    };
+    if (!run(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) ||
+        !run(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)) {
+        std::puts("FAIL: mirrored heap WriteWatch recovery or reset/publication order");
+        return 1;
+    }
+    std::puts("PASS: mirrored heap WriteWatch recovery and serialized dirty publication");
+    return 0;
+}
+
 static int TestPhase17DeferredPendingRoArmAndCbvHash()
 {
     using namespace pc_compat;
@@ -10276,6 +10446,8 @@ int main(int argc, char** argv)
     const int xmemUma = TestXMemUmaMemo();
     const int uma03 = TestUmaSpanCoalescing();
     const int desc02 = TestGfxSharedTableScan();
+    if (argc == 2 && std::strcmp(argv[1], "--mirror-write-watch") == 0)
+        return TestMirroredHeapWriteWatchRecovery();
     const int uav01 = TestPostDispatchUavBarriers();
     const int lazyVis = TestLazyDirectVisibleMaterialization();
     const int prologue = TestDeferredUmaPrologueCrossListAndQueue();
@@ -10311,3 +10483,4 @@ int main(int argc, char** argv)
     std::puts("PASS: binding/UMA coherency, span coalescing, graphics scans, and post-dispatch UAV barriers");
     return 0;
 }
+    if (const int mirrorWatch = TestMirroredHeapWriteWatchRecovery(); mirrorWatch != 0) return mirrorWatch;

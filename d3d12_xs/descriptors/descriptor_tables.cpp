@@ -6,6 +6,8 @@
 #include "../srv_backing/srv_backing_layout.h"
 #include "../srv_backing/srv_backing_xcrdapi_notify.h"
 #include <algorithm>
+#include <array>
+#include <new>
 #include <optional>
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
@@ -16,6 +18,50 @@
 
 namespace pc_compat {
 namespace {
+
+template <typename Visit>
+bool VisitResetDescriptorPages(
+    ScarlettDescriptorBridge::QueryWriteWatchFn queryFn, uintptr_t heapBase,
+    SIZE_T directBytes, UINT stride, UINT slots, Visit&& visit) noexcept
+{
+    constexpr SIZE_T kPageBytes = 4096u;
+    if (directBytes == 0u || directBytes > UINTPTR_MAX - heapBase) return false;
+    const uintptr_t heapEnd = heapBase + directBytes;
+    const uintptr_t firstPage = heapBase & ~(uintptr_t{kPageBytes} - 1u);
+    // A single reset with capacity for every page cannot drop a truncated
+    // result or confuse continuous writes with the tail of an old batch.
+    const ULONG_PTR capacity = (heapEnd - 1u - firstPage) / kPageBytes + 1u;
+    std::array<PVOID, 1024u> inlinePages{};
+    std::unique_ptr<PVOID[]> large;
+    PVOID* pages = inlinePages.data();
+    if (capacity > inlinePages.size()) {
+        try {
+            large = std::make_unique<PVOID[]>(capacity);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        pages = large.get();
+    }
+    ULONG_PTR count = capacity;
+    DWORD granularity = 0u;
+    if (!queryFn(reinterpret_cast<PVOID>(heapBase), directBytes,
+                 pages, &count, &granularity, TRUE) ||
+        count > capacity) {
+        return false;
+    }
+    if (count == 0u) return true;
+    if (granularity != kPageBytes) return false;
+    for (ULONG_PTR i = 0u; i < count; ++i) {
+        const auto page = reinterpret_cast<uintptr_t>(pages[i]);
+        if (page < firstPage || page >= heapEnd || (page & (kPageBytes - 1u)) != 0u) return false;
+        const SIZE_T from = (std::max)(page, heapBase) - heapBase;
+        const SIZE_T to = page + (std::min)(heapEnd - page, kPageBytes) - heapBase;
+        const UINT begin = static_cast<UINT>(from / stride);
+        const UINT end = (std::min)(slots, static_cast<UINT>((to - 1u) / stride + 1u));
+        if (!visit(begin, end)) return false;
+    }
+    return true;
+}
 
 inline LONGLONG QpcNow() noexcept
 {
@@ -3315,14 +3361,16 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
         };
         const auto requeueDeferredIfSkipped =
             [&](UINT slot, const CpuMirrorToken& tok, uint64_t sig, bool usedAllowDeferredTex) noexcept {
-            if (usedAllowDeferredTex || sig == 0ull || isDeferredTexPending(slot)) return;
+            if (isDeferredTexPending(slot)) return true;
+            if (usedAllowDeferredTex || sig == 0ull) return false;
             auto* const curSigs = heap->lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
             const uint64_t afterSig = (curSigs && slot < heap->lastSyncedTokenSigCount_)
                 ? curSigs[slot].load(std::memory_order_acquire) : 0ull;
             if (!IsTokenSigMatched(tok, sig, afterSig) && afterSig != ComputeFailedTokenSig(sig) &&
                 afterSig != ComputeEvictedTokenSig(sig)) {
-                heap->EnqueueVaRebindDirtySlot(slot);
+                return heap->EnqueueVaRebindDirtySlot(slot);
             }
+            return true;
         };
         if (heap->vaRebindDirtyCount_.load(std::memory_order_acquire) != 0u) {
             const LONGLONG rebindProfT0 = mirrorProfOn ? QpcNow() : 0LL;
@@ -3494,78 +3542,83 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
         const bool retryFailedSlots = topoRetryDue || streamRetryDue;
         const bool useWatch = hasFn != nullptr && queryFn != nullptr &&
             hasFn(reinterpret_cast<LPCVOID>(static_cast<SIZE_T>(baseAddr)), directBytes) != FALSE;
-        if (useWatch) {
-            ++activeWatchHeaps;
+        if (useWatch || heap->mirrorWatchNeedsRescan_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> watchLock(heap->mirrorWatchMutex_);
+            if (useWatch) ++activeWatchHeaps;
             static const LONGLONG kBindlessWatchTexBudgetTicks = QpcTicksForTenthMs(20LL);    // 2.0 ms
             static const LONGLONG kBindlessFailedRetryBudgetTicks = QpcTicksForTenthMs(5LL);  // 0.5 ms
             static const LONGLONG kBindlessFailedRetryThrottleTicks = QpcTicksForTenthMs(80LL); // 8.0 ms
             std::atomic<uint64_t>* const sigs = heap->EnsureLastSyncedTokenSigs();
             const UINT sigCount = sigs ? heap->lastSyncedTokenSigCount_ : 0u;
-            std::array<PVOID, 1024u> pages{};
             std::array<CpuMirrorToken, 256u> watchChunk{};
             const LONGLONG watchStartQpc = QpcNow();
             bool watchTexBudgetHit = !allowDeferredUmaTex;
             UINT watchSyncCalls = 0u;
-            const UINT maxBatches = static_cast<UINT>(((directBytes + 4095u) / 4096u) / 1024u) + 4u;
-            for (UINT batch = 0u; batch < maxBatches; ++batch) {
-                ULONG_PTR pageCount = pages.size();
-                DWORD granularity = 4096u;
-                if (!queryFn(reinterpret_cast<PVOID>(static_cast<SIZE_T>(baseAddr)),
-                             directBytes, pages.data(), &pageCount, &granularity, TRUE) || pageCount == 0u) {
-                    break;
-                }
-                if (granularity == 0u) granularity = 4096u;
-                cpuMirrorStats_.bindlessPages.fetch_add(static_cast<UINT64>(pageCount), std::memory_order_relaxed);
-                const uintptr_t heapBase = static_cast<uintptr_t>(baseAddr);
-                const uintptr_t heapEnd = heapBase + directBytes;
-                for (ULONG_PTR p = 0u; p < pageCount; ++p) {
-                    const uintptr_t pageStart = reinterpret_cast<uintptr_t>(pages[p]);
-                    const uintptr_t pageEnd = pageStart + granularity;
-                    if (pageEnd <= heapBase || pageStart >= heapEnd) continue;
-                    const uintptr_t clampedStart = (std::max)(pageStart, heapBase);
-                    const uintptr_t clampedEnd = (std::min)(pageEnd, heapEnd);
-                    const UINT firstSlot = static_cast<UINT>((clampedStart - heapBase) / slotStride);
-                    const UINT lastSlotExcl = (std::min)(
-                        directSlots, static_cast<UINT>(((clampedEnd - heapBase) + slotStride - 1u) / slotStride));
-                    bool pageReadFailed = false;
-                    for (UINT chunkStart = firstSlot; chunkStart < lastSlotExcl && !pageReadFailed;
-                         chunkStart += static_cast<UINT>(watchChunk.size())) {
-                        const UINT chunkLen = (std::min)(
-                            static_cast<UINT>(watchChunk.size()), lastSlotExcl - chunkStart);
-                        const bool chunkReadOk = ReadCpuMirrorTokenRange(
-                            *heap, chunkStart, chunkLen, watchChunk.data());
-                        for (UINT ci = 0u; ci < chunkLen; ++ci) {
-                            const UINT slot = chunkStart + ci;
-                            CpuMirrorToken tok{};
-                            if (chunkReadOk) tok = watchChunk[ci];
-                            else if (!ReadCpuMirrorSlotToken(*heap, slot, tok)) { pageReadFailed = true; break; }
-                            const uint64_t sig = (tok.magic == kCpuMirrorTokenMagic) ? ComputeCpuMirrorTokenSig(tok) : 0ull;
-                            const uint64_t prevSig = (sigs && slot < sigCount)
-                                ? sigs[slot].load(std::memory_order_acquire) : 0ull;
-                            if (IsTokenSigMatched(tok, sig, prevSig) ||
-                                (sig != 0ull && (prevSig == ComputeEvictedTokenSig(sig) ||
-                                                 prevSig == ComputeFailedTokenSig(sig))) ||
-                                (sig != 0ull && prevSig == 0ull && IsPendingRawToken(tok) &&
-                                 isDeferredTexPending(slot))) {
-                                continue;
+            const auto syncWatchSlots = [&](UINT firstSlot, UINT endSlot) noexcept {
+                bool complete = true;
+                for (UINT chunkStart = firstSlot; chunkStart < endSlot;
+                     chunkStart += static_cast<UINT>(watchChunk.size())) {
+                    const UINT chunkLen = (std::min)(
+                        static_cast<UINT>(watchChunk.size()), endSlot - chunkStart);
+                    const auto* source = reinterpret_cast<const uint8_t*>(
+                        static_cast<uintptr_t>(heap->cpuRanges_[0].At(chunkStart)));
+                    // [base, end) was validated at heap creation, which does
+                    // not pin title-supplied memory against later remaps.
+                    const bool chunkRead = slotStride == sizeof(CpuMirrorToken) &&
+                        descriptor_bridge_detail::SehCopyMemory(
+                            watchChunk.data(), source, SIZE_T{chunkLen} * sizeof(CpuMirrorToken));
+                    for (UINT ci = 0u; ci < chunkLen; ++ci) {
+                        const UINT slot = chunkStart + ci;
+                        CpuMirrorToken tok{};
+                        if (chunkRead) {
+                            tok = watchChunk[ci];
+                        } else if (!descriptor_bridge_detail::SehCopyMemory(
+                                       &tok, source + SIZE_T{ci} * slotStride, sizeof(tok))) {
+                            complete = false;
+                            continue;
+                        }
+                        const uint64_t sig = (tok.magic == kCpuMirrorTokenMagic) ? ComputeCpuMirrorTokenSig(tok) : 0ull;
+                        const auto tokenHandled = [&](uint64_t published) noexcept {
+                            return IsTokenSigMatched(tok, sig, published) ||
+                                (sig != 0ull && (published == ComputeEvictedTokenSig(sig) ||
+                                                 published == ComputeFailedTokenSig(sig))) ||
+                                (sig != 0ull && published == 0ull && IsPendingRawToken(tok) &&
+                                 isDeferredTexPending(slot));
+                        };
+                        const bool hasSig = sigs && slot < sigCount;
+                        if (tokenHandled(hasSig ? sigs[slot].load(std::memory_order_acquire) : 0ull)) continue;
+                        const bool allowTexCreate = allowDeferredUmaTex && !watchTexBudgetHit;
+                        if (SyncDirectMirroredSlot(*heap, slot, tok, false, sig, 0ull, false, allowTexCreate)) {
+                            ++totalSynced;
+                            cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
+                        } else {
+                            const bool queued = requeueDeferredIfSkipped(slot, tok, sig, allowTexCreate);
+                            if (!queued && !tokenHandled(
+                                    hasSig ? sigs[slot].load(std::memory_order_acquire) : 0ull)) {
+                                complete = false;
                             }
-                            const bool allowTexCreate = allowDeferredUmaTex && !watchTexBudgetHit;
-                            if (SyncDirectMirroredSlot(*heap, slot, tok, false, sig, 0ull, false, allowTexCreate)) {
-                                ++totalSynced;
-                                cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
-                            } else {
-                                requeueDeferredIfSkipped(slot, tok, sig, allowTexCreate);
-                            }
-                            if (!watchTexBudgetHit && (++watchSyncCalls & 15u) == 0u &&
-                                (QpcNow() - watchStartQpc) >= kBindlessWatchTexBudgetTicks) {
-                                watchTexBudgetHit = true;
-                            }
+                        }
+                        if (!watchTexBudgetHit && (++watchSyncCalls & 15u) == 0u &&
+                            (QpcNow() - watchStartQpc) >= kBindlessWatchTexBudgetTicks) {
+                            watchTexBudgetHit = true;
                         }
                     }
                 }
-                if (pageCount < pages.size()) break;
+                return complete;
+            };
+            bool complete = useWatch && !heap->mirrorWatchNeedsRescan_.load(std::memory_order_relaxed) &&
+                VisitResetDescriptorPages(queryFn, static_cast<uintptr_t>(baseAddr), directBytes, slotStride, directSlots,
+                    [&](UINT begin, UINT end) {
+                        cpuMirrorStats_.bindlessPages.fetch_add(1ull, std::memory_order_relaxed);
+                        return syncWatchSlots(begin, end);
+                    });
+            if (!complete && maxFallbackPrefixSlots != 0u) {
+                // Dirty bits may already have been reset. Re-read the complete
+                // heap rather than retrying the query for those same bits.
+                complete = syncWatchSlots(0u, directSlots);
             }
-            if (retryFailedSlots) {
+            heap->mirrorWatchNeedsRescan_.store(!complete, std::memory_order_release);
+            if (complete && retryFailedSlots) {
                 const LONGLONG retryStartQpc = QpcNow();
                 bool throttledRetry = false;
                 if (directSlots > 16384u) {
@@ -5150,39 +5203,23 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
         if (directSlots == 0u || slotStride < sizeof(SamplerMirrorToken) || baseAddr == 0ull) continue;
         const UINT64 directBytes64 = UINT64{directSlots} * slotStride;
         UINT syncedSamplers = 0u;
-        if (hasFn != nullptr && queryFn != nullptr &&
+        const bool useWatch = hasFn != nullptr && queryFn != nullptr &&
             directBytes64 <= (std::numeric_limits<SIZE_T>::max)() &&
             hasFn(reinterpret_cast<LPCVOID>(static_cast<SIZE_T>(baseAddr)),
-                  static_cast<SIZE_T>(directBytes64)) != FALSE) {
-            const SIZE_T directBytes = static_cast<SIZE_T>(directBytes64);
-            std::array<PVOID, 256u> pages{};
-            const uintptr_t heapBase = static_cast<uintptr_t>(baseAddr);
-            const uintptr_t heapEnd = heapBase + directBytes;
-            const UINT maxBatches = static_cast<UINT>(((directBytes + 4095u) / 4096u) / 256u) + 4u;
-            for (UINT batch = 0u; batch < maxBatches; ++batch) {
-                ULONG_PTR pageCount = pages.size();
-                DWORD granularity = 4096u;
-                if (!queryFn(reinterpret_cast<PVOID>(static_cast<SIZE_T>(baseAddr)),
-                             directBytes, pages.data(), &pageCount, &granularity, TRUE) || pageCount == 0u) {
-                    break;
-                }
-                if (granularity == 0u) granularity = 4096u;
-                for (ULONG_PTR p = 0u; p < pageCount; ++p) {
-                    const uintptr_t pageStart = reinterpret_cast<uintptr_t>(pages[p]);
-                    const uintptr_t pageEnd = pageStart + granularity;
-                    if (pageEnd <= heapBase || pageStart >= heapEnd) continue;
-                    const uintptr_t clampedStart = (std::max)(pageStart, heapBase);
-                    const uintptr_t clampedEnd = (std::min)(pageEnd, heapEnd);
-                    const UINT firstSlot = static_cast<UINT>((clampedStart - heapBase) / slotStride);
-                    const UINT lastSlotExcl = (std::min)(
-                        directSlots, static_cast<UINT>(((clampedEnd - heapBase) + slotStride - 1u) / slotStride));
-                    if (lastSlotExcl > firstSlot) {
-                        syncedSamplers += SyncDirectMirroredSamplerRange(
-                            *heap, firstSlot, lastSlotExcl - firstSlot);
-                    }
-                }
-                if (pageCount < pages.size()) break;
+                  static_cast<SIZE_T>(directBytes64)) != FALSE;
+        if (useWatch || heap->mirrorWatchNeedsRescan_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> watchLock(heap->mirrorWatchMutex_);
+            bool complete = useWatch && !heap->mirrorWatchNeedsRescan_.load(std::memory_order_relaxed) &&
+                VisitResetDescriptorPages(queryFn, static_cast<uintptr_t>(baseAddr),
+                    static_cast<SIZE_T>(directBytes64), slotStride, directSlots, [&](UINT begin, UINT end) {
+                        bool pageComplete = false;
+                        syncedSamplers += SyncDirectMirroredSamplerRange(*heap, begin, end - begin, &pageComplete);
+                        return pageComplete;
+                    });
+            if (!complete) {
+                syncedSamplers += SyncDirectMirroredSamplerRange(*heap, 0u, directSlots, &complete);
             }
+            heap->mirrorWatchNeedsRescan_.store(!complete, std::memory_order_release);
         } else {
             // If this sampler heap is 64 KiB aligned & >= 64 KiB, use RO-guard so cold
             // sampler pages skip even the full-heap hash in O(1) after 2 quiet submits.
