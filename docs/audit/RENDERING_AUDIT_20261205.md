@@ -181,6 +181,11 @@
 - 子进程在约 88 秒以 `0x80000003` 退出。统计记录到 17 个 3D 帧，未采到目标第 24 帧。记录关失败 13 次，首个和其它 8 次 `ComputeUavCrossAlias` 返回 `E_FAIL`，随后 4 次返回 `DXGI_ERROR_UNSUPPORTED`。原生 Close 返回成功，兼容层录制状态失败。崩溃记录中 `WaitForRetained` 已等待 5 秒并返回超时，设备移除原因仍为 `S_OK`。 [录制与关闭失败](../../../vicebox/cache/wall-floor-1206-004154/acceptance-1206-021634/telemetry.txt.close_fail.txt) · [退出栈](../../../vicebox/cache/wall-floor-1206-004154/acceptance-1206-021634/telemetry.txt.crash.txt)
 - 当前日志能定位到 Compute UAV Alias 复制规划，尚未区分 `E_FAIL` 来自物理别名查询还是期间的注册／映射代次变化。`DXGI_ERROR_UNSUPPORTED` 可来自重叠写入、影子回写或未枚举的目标写入者。现有失败记录不含具体 writer、资源区间和 shader identity。玻璃、墙面和地板的画面验收仍未进行。 [复制规划](../../d3d12_xs/core/cmdlist/cmdlist_side_state.cpp#L4050) · [录制入口](../../d3d12_xs/core/d3d12_xs_cmdlist_binding.cpp#L1737)
 
+### 12-06 Compute UAV Alias 快照重试
+
+- 把注册表／XMem 映射变化与永久采集失败分开。录制器最多尝试四次，代次变化时丢弃整份规划，再采集同一代次上的交集。无法证明的写入重叠仍拒绝。关闭失败日志增加 Compute Shader ID、拒绝原因、写入资源和冲突资源的偏移范围。 [别名规划](../../d3d12_xs/core/cmdlist/cmdlist_side_state.cpp) · [失败取证](../../d3d12_xs/core/d3d12_xs_cmdlist_core.cpp)
+- XMem 与 D3D12 全套回归通过。双 UAV 的真实 GPU 回归验证不相交写入在三个 backing 中保留，以及冲突时报告两个 writer 并返回空计划。精确 Root VA 回归通过。 [构建与回归](../../../vicebox/cache/wall-floor-1206-004154/alias-snapshot-build-test.log) · [单次 Dispatch 双 UAV](../../../vicebox/cache/wall-floor-1206-004154/alias-retry-1206-023020/gpu-alias-multi-writer.log) · [Root 精确查询](../../../vicebox/cache/wall-floor-1206-004154/alias-retry-1206-023020/root-exact-lookup.log)
+
 ## 旧报告整理
 
 - 12-03 全模块源码审计保留原件。它含有 GameSave、GameUI、CPU ISA、ABI、Page Pool 等独有发现，收入 [历史审计 ZIP · `archive/BOXPCXS_FULL_CODE_AUDIT_20261203.md`](HISTORICAL_AUDITS_20261203-05.zip)。它记录的是当时的分支和基线。

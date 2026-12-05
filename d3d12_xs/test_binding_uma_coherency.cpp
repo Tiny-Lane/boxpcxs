@@ -9897,9 +9897,11 @@ static int TestPhase26MultiWriterAliases()
     list->resourceRegistry = registry;
     const ComputeBufferAliasWriter ambiguous[]{{parent.Get()}, {sibling.Get()}};
     std::vector<ComputeBufferAliasCopy> copies;
-    if (PrepareComputeUavCrossAliasCopies(list.get(), ambiguous, copies) != DXGI_ERROR_UNSUPPORTED ||
-        !copies.empty()) {
-        std::puts("FAIL: PHASE26-MULTI ambiguous overlap retained a copy plan");
+    ComputeBufferAliasFailure failure{};
+    if (PrepareComputeUavCrossAliasCopies(list.get(), ambiguous, copies, &failure) != DXGI_ERROR_UNSUPPORTED ||
+        !copies.empty() || !failure.reason || std::strcmp(failure.reason, "destination-writer") != 0 ||
+        failure.writer.resource != parent.Get() || failure.peer.resource != sibling.Get()) {
+        std::puts("FAIL: PHASE26-MULTI ambiguous overlap did not report both writers with an empty plan");
         return 1;
     }
 
@@ -9908,7 +9910,8 @@ static int TestPhase26MultiWriterAliases()
     const ComputeBufferAliasWriter disjoint[]{
         {parent.Get(), kChildOffset, kChildOffset + sizeof(UINT32)},
         {sibling.Get(), sizeof(UINT32), 2u * sizeof(UINT32)}};
-    if (FAILED(PrepareComputeUavCrossAliasCopies(list.get(), disjoint, copies)) || copies.empty()) {
+    if (FAILED(PrepareComputeUavCrossAliasCopies(list.get(), disjoint, copies, &failure)) ||
+        copies.empty() || failure.reason) {
         std::puts("FAIL: PHASE26-MULTI disjoint views were not admitted for propagation");
         return 1;
     }

@@ -2673,6 +2673,7 @@ struct SelectiveUavProfCounters {
     std::atomic<UINT64> capFail{0ull};
     std::atomic<UINT64> budgetSkip{0ull};
     std::atomic<UINT64> aliasCopies{0ull};
+    std::atomic<UINT64> aliasPlanRetries{0ull};
 };
 
 SelectiveUavProfCounters g_selectiveUavProf{};
@@ -2703,12 +2704,16 @@ struct BufferAliasScratch {
     std::vector<XMemCompatPhysicalAliasSpan> spans;
     UINT32 count = 0u;
 
-    bool Capture(UINT64 titleBase, UINT64 bytes, UINT64 mappingGeneration)
+    HRESULT Capture(UINT64 titleBase, UINT64 bytes, UINT64 expectedMappingGeneration) noexcept
     try
     {
         count = 0u;
-        if (mappingGeneration == 0ull) {
-            return GetModuleHandleW(L"xmem.dll") == nullptr;
+        if (expectedMappingGeneration == 0ull) {
+            if (!GetModuleHandleW(L"xmem.dll")) {
+                return S_OK;
+            }
+            return pc_compat::mapped_identity::MappingGeneration() != 0ull
+                ? HRESULT_FROM_WIN32(ERROR_RETRY) : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
         }
         using QueryFn = decltype(&XMemCompatQueryPhysicalAliases);
         static std::atomic<QueryFn> cachedQuery{nullptr};
@@ -2716,46 +2721,48 @@ struct BufferAliasScratch {
         if (!query) {
             const auto module = GetModuleHandleW(L"xmem.dll");
             if (!module) {
-                return false;
+                return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
             }
             query = reinterpret_cast<QueryFn>(
                 GetProcAddress(module, "XMemCompatQueryPhysicalAliases"));
             if (!query) {
-                return false;
+                return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
             }
             cachedQuery.store(query, std::memory_order_release);
         }
 
         UINT64 observedGeneration = 0ull;
+        UINT32 observedCount = 0u;
         const auto capture = [&]() {
             return query(titleBase, static_cast<SIZE_T>(bytes), spans.data(),
-                         static_cast<UINT32>(spans.size()), &count, &observedGeneration) != FALSE;
+                         static_cast<UINT32>(spans.size()), &observedCount, &observedGeneration) != FALSE;
         };
         bool captured = capture();
-        if (!captured && observedGeneration == mappingGeneration && count > spans.size()) {
-            spans.resize(count);
+        if (!captured && observedGeneration == expectedMappingGeneration && observedCount > spans.size()) {
+            spans.resize(observedCount);
             captured = capture();
         }
-        if (!captured || observedGeneration != mappingGeneration || count > spans.size()) {
-            count = 0u;
-            return false;
+        if (observedGeneration != 0ull && observedGeneration != expectedMappingGeneration) {
+            return HRESULT_FROM_WIN32(ERROR_RETRY);
+        }
+        if (!captured || observedGeneration == 0ull || observedCount > spans.size()) {
+            return E_FAIL;
         }
 
-        const auto end = spans.begin() + count;
+        const auto end = spans.begin() + observedCount;
         for (auto span = spans.begin(); span != end; ++span) {
             if (span->sourceOffset >= bytes || span->bytes == 0ull ||
                 span->bytes > bytes - span->sourceOffset || span->aliasVa < 0x10000ull ||
                 span->bytes > UINT64_MAX - span->aliasVa) {
-                count = 0u;
-                return false;
+                return E_UNEXPECTED;
             }
         }
 
-        return true;
+        count = observedCount;
+        return S_OK;
     }
     catch (...) {
-        count = 0u;
-        return false;
+        return E_OUTOFMEMORY;
     }
 
     std::span<const XMemCompatPhysicalAliasSpan> ObservedSpans() const noexcept
@@ -3073,23 +3080,35 @@ struct BufferAliasTarget {
 };
 
 // Return only byte intersections backed by the same title VA or proven XMem
-// physical ranges. A false return supplies no usable result or negative cache.
-bool CollectBufferAliasTargets(
+// physical ranges. ERROR_RETRY discards an observation made across registry or
+// XMem mutations. A failed observation never supplies a negative cache entry.
+HRESULT CollectBufferAliasTargets(
     pc_compat::ScarlettResourceAddressRegistry& registry,
     UINT64 titleBase,
     UINT64 effectiveBytes,
     ID3D12Resource* selfNative,
-    UINT64 curXmemMapGen,
+    UINT64 expectedRegistryEpoch,
+    UINT64 expectedXmemMapGen,
     BufferAliasScratch& aliasScratch,
     std::vector<BufferAliasTarget>& targets) noexcept
 try
 {
     targets.clear();
-    const UINT64 registryEpoch = registry.BufferMutationEpoch();
     if (titleBase < 0x10000ull || effectiveBytes == 0ull ||
-        effectiveBytes > UINT64_MAX - titleBase || !selfNative ||
-        !aliasScratch.Capture(titleBase, effectiveBytes, curXmemMapGen)) {
-        return false;
+        effectiveBytes > UINT64_MAX - titleBase || !selfNative) {
+        return E_INVALIDARG;
+    }
+    const auto snapshotMatches = [&]() noexcept {
+        return (expectedRegistryEpoch & 1ull) == 0ull &&
+               registry.BufferMutationEpoch() == expectedRegistryEpoch &&
+               pc_compat::mapped_identity::MappingGeneration() == expectedXmemMapGen;
+    };
+    if (!snapshotMatches()) {
+        return HRESULT_FROM_WIN32(ERROR_RETRY);
+    }
+    const HRESULT captureHr = aliasScratch.Capture(titleBase, effectiveBytes, expectedXmemMapGen);
+    if (FAILED(captureHr)) {
+        return captureHr;
     }
 
     std::vector<pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry> aliases;
@@ -3153,16 +3172,15 @@ try
         ++mergedCount;
     }
     targets.resize(mergedCount);
-    if (registry.BufferMutationEpoch() != registryEpoch ||
-        pc_compat::mapped_identity::MappingGeneration() != curXmemMapGen) {
+    if (!snapshotMatches()) {
         targets.clear();
-        return false;
+        return HRESULT_FROM_WIN32(ERROR_RETRY);
     }
-    return true;
+    return S_OK;
 }
 catch (...) {
     targets.clear();
-    return false;
+    return E_OUTOFMEMORY;
 }
 
 std::optional<bool> HasOverlappingBufferAliasPeek(
@@ -3180,7 +3198,7 @@ std::optional<bool> HasOverlappingBufferAliasPeek(
     if (registry.HasOverlappingBufferAlias(titleBase, width, selfNative)) {
         return true;
     }
-    if (!aliasScratch.Capture(titleBase, width, curXmemMapGen)) {
+    if (FAILED(aliasScratch.Capture(titleBase, width, curXmemMapGen))) {
         return std::nullopt;
     }
     const auto spans = aliasScratch.ObservedSpans();
@@ -4045,60 +4063,42 @@ struct AliasPropagationTimer {
     }
 };
 
-} // namespace
-
-HRESULT PrepareComputeUavCrossAliasCopies(
-    ScarlettCommandList* list, std::span<const ComputeBufferAliasWriter> writers,
-    std::vector<ComputeBufferAliasCopy>& copies) noexcept
-try
+HRESULT BuildComputeUavAliasPlan(
+    ScarlettCommandList* list, CommandListCoreSideState* side, SelectiveUavTlsCaches& tls,
+    UINT64 bufMutEpoch, UINT64 curXmemMapGen, std::span<const ComputeBufferAliasWriter> writers,
+    std::vector<ComputeBufferAliasCopy>& copies, ComputeBufferAliasFailure& failure)
 {
-    copies.clear();
-    if (!list || list->closed || !list->desktop || !list->resourceRegistry || writers.empty()) {
-        return S_OK;
-    }
-    const AliasPropagationTimer timer;
-    CommandListCoreSideState* const side = FindSideState(list);
-    if ((side && side->hasListType ? side->listType : list->desktop->GetType()) ==
-            D3D12_COMMAND_LIST_TYPE_BUNDLE) {
-        return S_OK;
-    }
-
-    auto* const tls = GetSelectiveUavTlsCaches();
-    if (!tls) return E_OUTOFMEMORY;
     auto& registry = *list->resourceRegistry;
     const UINT64 recGen = list->recordingGeneration;
     const UINT64 prefixCount = static_cast<UINT64>(list->recordingPrefixes.size());
-    const UINT64 bufMutEpoch = registry.BufferMutationEpoch();
     const UINT64 sideDestroyEpoch = g_sideStateDestroyEpoch.load(std::memory_order_acquire);
-    const UINT64 curXmemMapGen = pc_compat::mapped_identity::MappingGeneration();
 
-    const auto fail = [&](HRESULT hr) noexcept {
-        copies.clear();
-        return hr;
-    };
     for (size_t i = 0; i < writers.size(); ++i) {
         const auto& current = writers[i];
         auto* const source = current.resource;
-        if (source && std::any_of(writers.first(i).begin(), writers.first(i).end(),
+        const auto previousWriters = writers.first(i);
+        const auto shadowConflict = std::find_if(previousWriters.begin(), previousWriters.end(),
                 [&](const ComputeBufferAliasWriter& other) {
-                    return other.resource == source && other.shadow != current.shadow &&
+                    return source && other.resource == source && other.shadow != current.shadow &&
                         other.begin < current.end && current.begin < other.end;
-                })) {
+                });
+        if (shadowConflict != previousWriters.end()) {
             // Separate UAV shadow copy-backs can conflict even when they land on
             // the same native resource and the registry reports no alias peers.
-            return fail(DXGI_ERROR_UNSUPPORTED);
+            failure = {"shadow-overlap", current, *shadowConflict};
+            return DXGI_ERROR_UNSUPPORTED;
         }
         const auto matchesSource = [source](const ComputeBufferAliasWriter& writer) noexcept {
             return writer.resource == source;
         };
-        if (!source || std::any_of(writers.first(i).begin(), writers.first(i).end(), matchesSource) ||
-            tls->crossAliasSkipCache.Contains(
+        if (!source || std::any_of(previousWriters.begin(), previousWriters.end(), matchesSource) ||
+            tls.crossAliasSkipCache.Contains(
                 list, source, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen)) {
             continue;
         }
         pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
         const auto noAliasForList = [&](bool checkEpochs) noexcept {
-            tls->crossAliasSkipCache.Insert(
+            tls.crossAliasSkipCache.Insert(
                 list, source, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen, checkEpochs);
         };
         if (!registry.TryPeekByNativeMetadata(source, meta) ||
@@ -4111,7 +4111,7 @@ try
         if (sourceWidth == 0ull) continue;
 
         std::vector<BufferAliasTarget> targets;
-        if (const auto* cached = tls->bufferAliasMetaCache.Lookup(
+        if (const auto* cached = tls.bufferAliasMetaCache.Lookup(
                 source, meta.token, bufMutEpoch, curXmemMapGen)) {
             if (cached->status == BufferAliasMetaCache::kNoAlias) {
                 noAliasForList(true);
@@ -4126,9 +4126,11 @@ try
             }
         }
         if (targets.empty()) {
-            if (!CollectBufferAliasTargets(
-                    registry, meta.baseAddress, sourceWidth, source, curXmemMapGen, tls->aliasScratch, targets)) {
-                return fail(E_FAIL);
+            const HRESULT collectHr = CollectBufferAliasTargets(registry, meta.baseAddress, sourceWidth,
+                source, bufMutEpoch, curXmemMapGen, tls.aliasScratch, targets);
+            if (FAILED(collectHr)) {
+                failure = {"collect-targets", current};
+                return collectHr;
             }
             BufferAliasMetaCache::Entry cached{};
             cached.srcNative = source;
@@ -4137,7 +4139,7 @@ try
             cached.xmemMapGen = curXmemMapGen;
             if (targets.empty()) {
                 cached.status = BufferAliasMetaCache::kNoAlias;
-                tls->bufferAliasMetaCache.Insert(cached);
+                tls.bufferAliasMetaCache.Insert(cached);
                 noAliasForList(true);
                 continue;
             }
@@ -4151,7 +4153,7 @@ try
                 cached.srcOff = target.srcOff;
                 cached.dstOff = target.dstOff;
                 cached.ovBytes = target.ovBytes;
-                tls->bufferAliasMetaCache.Insert(cached);
+                tls.bufferAliasMetaCache.Insert(cached);
             }
         }
 
@@ -4182,10 +4184,13 @@ try
                 // Distinct writable GPU images have no shared memory ordering.
                 // A view is only a bound on possible writes, so any intersection
                 // makes last-writer selection after the dispatch unknowable.
-                if (std::any_of(writers.begin(), writers.end(), [&](const ComputeBufferAliasWriter& other) {
+                const auto competingWriter = std::find_if(writers.begin(), writers.end(),
+                    [&](const ComputeBufferAliasWriter& other) {
                         return other.resource == destination && other.begin < dstEnd && dstBegin < other.end;
-                    })) {
-                    return fail(DXGI_ERROR_UNSUPPORTED);
+                    });
+                if (competingWriter != writers.end()) {
+                    failure = {"destination-writer", {source, begin, end, writer.shadow}, *competingWriter};
+                    return DXGI_ERROR_UNSUPPORTED;
                 }
                 if (!CanTransitionCommonCopyResource(destination, side)) continue;
 
@@ -4197,7 +4202,9 @@ try
                     const UINT64 shared = (std::max)(copy.dstOffset, dstBegin);
                     if (copy.source != source ||
                         copy.srcOffset + (shared - copy.dstOffset) != begin + (shared - dstBegin)) {
-                        return fail(DXGI_ERROR_UNSUPPORTED);
+                        failure = {"copy-overlap", {source, begin, end, writer.shadow},
+                                   {copy.source, copy.srcOffset, copy.srcOffset + copy.bytes}};
+                        return DXGI_ERROR_UNSUPPORTED;
                     }
                     duplicate |= copy.dstOffset <= dstBegin && dstEnd <= copyEnd;
                 }
@@ -4207,20 +4214,83 @@ try
             }
         }
     }
-    if (registry.BufferMutationEpoch() != bufMutEpoch ||
-        pc_compat::mapped_identity::MappingGeneration() != curXmemMapGen) {
-        return fail(E_FAIL);
+    return S_OK;
+}
+
+} // namespace
+
+HRESULT PrepareComputeUavCrossAliasCopies(
+    ScarlettCommandList* list, std::span<const ComputeBufferAliasWriter> writers,
+    std::vector<ComputeBufferAliasCopy>& copies, ComputeBufferAliasFailure* failure) noexcept
+try
+{
+    copies.clear();
+    if (failure) *failure = {};
+    if (!list || list->closed || !list->desktop || !list->resourceRegistry || writers.empty()) {
+        return S_OK;
     }
+    const AliasPropagationTimer timer;
+    CommandListCoreSideState* const side = FindSideState(list);
+    if ((side && side->hasListType ? side->listType : list->desktop->GetType()) ==
+            D3D12_COMMAND_LIST_TYPE_BUNDLE) {
+        return S_OK;
+    }
+
+    auto* const tls = GetSelectiveUavTlsCaches();
+    if (!tls) {
+        if (failure) *failure = {"allocate-scratch"};
+        return E_OUTOFMEMORY;
+    }
+    auto& registry = *list->resourceRegistry;
+    constexpr HRESULT kSnapshotChanged = HRESULT_FROM_WIN32(ERROR_RETRY);
+    constexpr unsigned kMaxAttempts = 4u;
+    HRESULT hr = S_OK;
+    ComputeBufferAliasFailure detail{};
+    // Title streaming can change the global registry or XMem generation while
+    // recording. Discard the whole plan, including conflicts, before retrying.
+    for (unsigned attempt = 0u; attempt < kMaxAttempts; ++attempt) {
+        const UINT64 bufferEpoch = registry.BufferMutationEpoch();
+        const UINT64 mappingGeneration = pc_compat::mapped_identity::MappingGeneration();
+        if ((bufferEpoch & 1ull) != 0ull) {
+            detail = {"registry-writing"};
+            hr = kSnapshotChanged;
+        } else {
+            hr = BuildComputeUavAliasPlan(list, side, *tls, bufferEpoch, mappingGeneration, writers, copies, detail);
+        }
+        if (SUCCEEDED(hr) || hr == DXGI_ERROR_UNSUPPORTED) {
+            const bool registryChanged = registry.BufferMutationEpoch() != bufferEpoch;
+            const bool mappingChanged = pc_compat::mapped_identity::MappingGeneration() != mappingGeneration;
+            if (registryChanged || mappingChanged) {
+                detail = {registryChanged ? "registry-changed" : "mapping-changed"};
+                hr = kSnapshotChanged;
+            }
+        }
+        if (hr != kSnapshotChanged) break;
+        copies.clear();
+        if (attempt + 1u < kMaxAttempts) {
+            g_selectiveUavProf.aliasPlanRetries.fetch_add(1ull, std::memory_order_relaxed);
+            SwitchToThread();
+        }
+    }
+    if (FAILED(hr)) {
+        copies.clear();
+        if (failure) *failure = detail;
+        return hr;
+    }
+
     for (const auto& copy : copies) {
         if (!list->computeRecording.RetainExternalObject(copy.source) ||
             !list->computeRecording.RetainExternalObject(copy.destination.Get())) {
-            return fail(E_OUTOFMEMORY);
+            if (failure) *failure = {"retain-backing"};
+            copies.clear();
+            return E_OUTOFMEMORY;
         }
     }
     return S_OK;
 }
 catch (...) {
     copies.clear();
+    if (failure) *failure = {"allocate-plan"};
     return E_OUTOFMEMORY;
 }
 
@@ -4275,7 +4345,7 @@ bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double 
         outBuf, outBufBytes,
         "[pc_compat][uav_rb_prof] prep=%.2fms(meta=%.2f acc=%.2f cap=%.2f stg=%.2f rec=%.2f) "
         "alias=%.2fms queued=%llu tplHit=%llu fastConfirm=%llu gpuOptSkip=%llu "
-        "accFail=%llu capFail=%llu bdgSkip=%llu slabNew=%llu aliasCopies=%llu oneShot=%llu\n",
+        "accFail=%llu capFail=%llu bdgSkip=%llu slabNew=%llu aliasCopies=%llu aliasPlanRetries=%llu oneShot=%llu\n",
         loadMs(g_selectiveUavProf.prepTicks),
         loadMs(g_selectiveUavProf.metaTicks),
         loadMs(g_selectiveUavProf.accessTicks),
@@ -4292,6 +4362,7 @@ bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double 
         static_cast<unsigned long long>(g_selectiveUavProf.budgetSkip.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(SmallReadbackStagingPool::Instance().SlabCreateCount()),
         static_cast<unsigned long long>(g_selectiveUavProf.aliasCopies.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_selectiveUavProf.aliasPlanRetries.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(SmallReadbackStagingPool::Instance().OneShotFallbackCount()));
     return n > 0;
 }

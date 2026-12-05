@@ -879,9 +879,18 @@ struct ComputeBufferAliasCopy {
     UINT64 dstOffset = 0ull;
     UINT64 bytes = 0ull;
 };
+struct ComputeBufferAliasFailure {
+    const char* reason = nullptr;
+    ComputeBufferAliasWriter writer{};
+    ComputeBufferAliasWriter peer{};
+};
 HRESULT PrepareComputeUavCrossAliasCopies(
     ScarlettCommandList* list, std::span<const ComputeBufferAliasWriter> writers,
-    std::vector<ComputeBufferAliasCopy>& copies) noexcept;
+    std::vector<ComputeBufferAliasCopy>& copies, ComputeBufferAliasFailure* failure = nullptr) noexcept;
+void LogComputeBufferAliasFailure(
+    const ScarlettCommandList& list, HRESULT hr, const ComputeBufferAliasFailure& failure,
+    const std::array<unsigned char, 16>& shaderHash, size_t writerCount,
+    bool opaque, bool unscanned, bool unresolved) noexcept;
 void PropagateSelectiveComputeUavCrossAliases(
     ScarlettCommandList* list, std::span<const ComputeBufferAliasCopy> copies) noexcept;
 

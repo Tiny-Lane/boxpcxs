@@ -1734,18 +1734,29 @@ bool TryRecordTranslatedComputeOptimized(
     const bool hasUnknownBufferWrites = access.HasUnknownBufferWrites(
         anyUnscannedViewTable, hasUnresolvedTableUav);
     auto& aliasCopies = state.scratchAliasCopies;
+    ComputeBufferAliasFailure aliasFailure{"allocate-writers"};
     HRESULT aliasHr = workListAllocationFailed ? E_OUTOFMEMORY :
-        PrepareComputeUavCrossAliasCopies(self, aliasWriters, aliasCopies);
-    if (SUCCEEDED(aliasHr) && hasUnknownBufferWrites && std::any_of(
-            aliasCopies.begin(), aliasCopies.end(), [](const ComputeBufferAliasCopy& copy) {
+        PrepareComputeUavCrossAliasCopies(self, aliasWriters, aliasCopies, &aliasFailure);
+    if (SUCCEEDED(aliasHr) && hasUnknownBufferWrites) {
+        const auto unknownWriter = std::find_if(aliasCopies.begin(), aliasCopies.end(),
+            [](const ComputeBufferAliasCopy& copy) {
                 return (copy.destination->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0u;
-            })) {
-        aliasHr = DXGI_ERROR_UNSUPPORTED;
+            });
+        if (unknownWriter != aliasCopies.end()) {
+            const auto& copy = *unknownWriter;
+            aliasFailure = {"untracked-writer", {copy.source, copy.srcOffset, copy.srcOffset + copy.bytes},
+                            {copy.destination.Get(), copy.dstOffset, copy.dstOffset + copy.bytes}};
+            aliasHr = DXGI_ERROR_UNSUPPORTED;
+        }
     }
     if (FAILED(aliasHr)) {
         self->dynamicTableLeases.resize(leasesBefore);
         if (umaRestoreCount > 0u) {
             self->computeRecording.RestoreTranslatedUmaPoolBarriers(desktop, umaRestoreResources, umaRestoreCount);
+        }
+        if (SUCCEEDED(self->recordingStatus)) {
+            LogComputeBufferAliasFailure(*self, aliasHr, aliasFailure, activePso->shaderHash,
+                aliasWriters.size(), access.opaqueBufferUavAccess, anyUnscannedViewTable, hasUnresolvedTableUav);
         }
         self->RecordFailure("ComputeUavCrossAlias", 0u, nullptr, aliasHr);
         counters.strictRejected.fetch_add(1ull, std::memory_order_relaxed);

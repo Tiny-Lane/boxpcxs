@@ -564,6 +564,45 @@ void ScarlettCommandList::TraceIdentity(const char* event) const noexcept
     }
 }
 
+void LogComputeBufferAliasFailure(
+    const ScarlettCommandList& list, HRESULT hr, const ComputeBufferAliasFailure& failure,
+    const std::array<unsigned char, 16>& shaderHash, size_t writerCount,
+    bool opaque, bool unscanned, bool unresolved) noexcept
+{
+    static std::atomic<UINT> logCount{0u};
+    if (logCount.fetch_add(1u, std::memory_order_relaxed) >= 32u) return;
+
+    constexpr char kHex[] = "0123456789abcdef";
+    char hash[33]{};
+    for (size_t i = 0u; i < shaderHash.size(); ++i) {
+        hash[2u * i] = kHex[shaderHash[i] >> 4u];
+        hash[2u * i + 1u] = kHex[shaderHash[i] & 0xfu];
+    }
+
+    const auto lookup = [&](ID3D12Resource* resource) noexcept {
+        pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
+        if (resource && list.resourceRegistry) {
+            (void)list.resourceRegistry->TryPeekByNativeMetadata(resource, meta);
+        }
+        return meta;
+    };
+    const auto writer = lookup(failure.writer.resource);
+    const auto peer = lookup(failure.peer.resource);
+    char msg[864]{};
+    const int n = std::snprintf(msg, sizeof(msg),
+        "[pc_compat][compute_uav_alias_failure] list=%p native=%p recGen=%llu cs=%s "
+        "hr=0x%08lX reason=%s writers=%zu opaque=%u unscanned=%u unresolved=%u "
+        "writer(native=%p title=0x%llX token=%llu range=[0x%llX,0x%llX) shadow=%p) "
+        "peer(native=%p title=0x%llX token=%llu range=[0x%llX,0x%llX) shadow=%p)\r\n",
+        &list, list.desktop.Get(), list.recordingGeneration, hash, static_cast<DWORD>(hr),
+        failure.reason ? failure.reason : "unknown", writerCount,
+        static_cast<unsigned>(opaque), static_cast<unsigned>(unscanned), static_cast<unsigned>(unresolved),
+        failure.writer.resource, writer.baseAddress, writer.token, failure.writer.begin, failure.writer.end,
+        failure.writer.shadow, failure.peer.resource, peer.baseAddress, peer.token,
+        failure.peer.begin, failure.peer.end, failure.peer.shadow);
+    AppendCloseFailLogLine(msg, (std::min)(n, static_cast<int>(sizeof(msg) - 1u)));
+}
+
 void ScarlettCommandList::RecordFailure(const char* opName, UINT slot, void* caller, HRESULT hr,
                                         UINT64 arg0, UINT64 arg1, UINT64 arg2) noexcept
 {
