@@ -368,14 +368,16 @@ bool TryRecordTranslatedComputeOptimized(
     aliasWriters.clear();
     bool hasUnresolvedTableUav = false;
     bool anyUnscannedViewTable = false;
-    struct TilingAliasScanEvidence {
+    const bool traceAliasScanGap = access.mayWriteBufferUav && sync_diag::ActiveRing();
+    struct AliasScanEvidence {
         AliasTableScanGap gap;
         UINT64 titleHandle = 0ull;
+        UINT titleSlot = 0u;
         UINT heapIndex = 0u;
         UINT requested = 0u;
         UINT resolved = 0u;
         bool hasLease = false;
-    } tilingAliasScan;
+    } aliasScanEvidence;
     bool workListAllocationFailed = false;
     auto& uavShadowLeases = state.scratchUavShadowLeases;
     uavShadowLeases.clear();
@@ -1113,20 +1115,16 @@ bool TryRecordTranslatedComputeOptimized(
                 udFailSubcase = UdFailSubcase::TableLimit;
                 return false;
             }
-            // CS_Tiling_Generate_Opaque has fixed buffer and texture writers in
-            // root table 1. Capture the existing scan only with sync diagnostics.
-            constexpr std::array<unsigned char, 16> kTilingShaderHash{
-                0x32, 0x57, 0x55, 0x89, 0x30, 0xe1, 0x0f, 0xc8,
-                0xd2, 0x42, 0xbd, 0x35, 0x18, 0x6f, 0xf5, 0x69};
             AliasTableScanGap* scanGap = nullptr;
-            if (titleSlot == 1u && !isSampler && tableMayAccessUav && activePso->hasHash &&
-                activePso->shaderHash == kTilingShaderHash && sync_diag::ActiveRing()) {
-                scanGap = &tilingAliasScan.gap;
-                tilingAliasScan.titleHandle = titleHandle;
-                tilingAliasScan.heapIndex = heapIdx;
-                tilingAliasScan.requested = tableCount;
-                tilingAliasScan.resolved = resolvedCount;
-                tilingAliasScan.hasLease = lease != nullptr;
+            // Keep the first gap observed by the production writer scan.
+            if (traceAliasScanGap && !isSampler && tableMayAccessUav && !aliasScanEvidence.gap.reason) {
+                scanGap = &aliasScanEvidence.gap;
+                aliasScanEvidence.titleHandle = titleHandle;
+                aliasScanEvidence.titleSlot = titleSlot;
+                aliasScanEvidence.heapIndex = heapIdx;
+                aliasScanEvidence.requested = tableCount;
+                aliasScanEvidence.resolved = resolvedCount;
+                aliasScanEvidence.hasLease = lease != nullptr;
             }
             if (!isSampler && tableMayAccessUav &&
                 ((!reqFullSpan && shaderSpanDescriptors == 0u) ||
@@ -1787,14 +1785,15 @@ bool TryRecordTranslatedComputeOptimized(
         }
         if (SUCCEEDED(self->recordingStatus)) {
             char coverage[320]{};
-            if (const auto& gap = tilingAliasScan.gap; gap.reason && anyUnscannedViewTable) {
+            if (const auto& gap = aliasScanEvidence.gap; gap.reason && anyUnscannedViewTable) {
                 char slot[16] = "unknown";
                 if (gap.slot != UINT_MAX) std::snprintf(slot, sizeof(slot), "%u", gap.slot);
                 std::snprintf(coverage, sizeof(coverage),
-                    " table_scan_gap(reason=%s root=1 slot=%s title=0x%llX heapIndex=%u "
+                    " table_scan_gap(reason=%s root=%u slot=%s title=0x%llX heapIndex=%u "
                     "requested=%u resolved=%u lease=%u kindGen=0x%08X dim=%u format=%u resource=0x%llX)",
-                    gap.reason, slot, tilingAliasScan.titleHandle, tilingAliasScan.heapIndex,
-                    tilingAliasScan.requested, tilingAliasScan.resolved, static_cast<unsigned>(tilingAliasScan.hasLease),
+                    gap.reason, aliasScanEvidence.titleSlot, slot, aliasScanEvidence.titleHandle,
+                    aliasScanEvidence.heapIndex, aliasScanEvidence.requested, aliasScanEvidence.resolved,
+                    static_cast<unsigned>(aliasScanEvidence.hasLease),
                     gap.tokenKindAndGen, static_cast<UINT>(gap.dimension), static_cast<UINT>(gap.format), gap.resource);
             }
             LogComputeBufferAliasFailure(*self, aliasHr, aliasFailure, activePso->shaderHash,
