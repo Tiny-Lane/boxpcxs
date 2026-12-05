@@ -2987,11 +2987,26 @@ bool TestScarlettDebugLayer(const LoadedExports& api, bool testStandardLists)
             srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             srv.Texture2D.MipLevels = 1u;
-            devCreateSrv(rawScarlettDev, texD.Get(), &srv, {cpuStart});
             uint32_t magic = 0u;
             const bool unifiedReadable = (cpuStart != 0u) && (gpuStart == static_cast<UINT64>(cpuStart));
+            bool watched = false;
             if (unifiedReadable) {
-                std::memcpy(&magic, reinterpret_cast<const void*>(static_cast<UINT_PTR>(gpuStart)), sizeof(magic));
+                auto* const mirror = reinterpret_cast<void*>(cpuStart);
+                const bool resetReady = ResetWriteWatch(mirror, sizeof(magic)) == 0u;
+                devCreateSrv(rawScarlettDev, texD.Get(), &srv, {cpuStart});
+                std::memcpy(&magic, mirror, sizeof(magic));
+                const auto checkDirtyPage = [&](ULONG_PTR expectedCount) {
+                    void* page = nullptr;
+                    ULONG_PTR count = 1u;
+                    DWORD granularity = 0u;
+                    const UINT status = GetWriteWatch(WRITE_WATCH_FLAG_RESET, mirror, sizeof(magic),
+                        &page, &count, &granularity);
+                    return status == 0u && count == expectedCount && (count == 0u || page == mirror);
+                };
+                watched = resetReady && checkDirtyPage(1u) && checkDirtyPage(0u);
+                const uint32_t clearedToken = 0u;
+                std::memcpy(mirror, &clearedToken, sizeof(clearedToken));
+                watched = watched && checkDirtyPage(1u);
             }
             hRelease(rawHeap);
             if (!unifiedReadable || magic != 0x53434D54u) {
@@ -3002,6 +3017,11 @@ bool TestScarlettDebugLayer(const LoadedExports& api, bool testStandardLists)
                              static_cast<unsigned long long>(gpuStart), magic);
                 break;
             }
+            if (!watched) {
+                std::puts("FAIL: shader-visible descriptor mirror did not track API and raw writes");
+                break;
+            }
+            std::puts("PASS: shader-visible descriptor mirror tracks API and raw writes");
         }
         passed = true;
     } while (false);

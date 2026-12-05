@@ -532,7 +532,7 @@ void DeviceFastState::EnsureDetilePsoWarmupStarted(ID3D12Device* desktop) noexce
     }
 }
 
-void* DeviceFastState::AllocateCpuStagingMirror(size_t bytes) noexcept
+void* DeviceFastState::AllocateCpuStagingMirror(size_t bytes, bool trackCpuWrites) noexcept
 {
     if (bytes == 0u || bytes > kMaxSingleCpuMirrorBytes) {
         return nullptr;
@@ -544,7 +544,11 @@ void* DeviceFastState::AllocateCpuStagingMirror(size_t bytes) noexcept
             return nullptr;
         }
     }
-    void* mem = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    // Title code can write shader-visible mirror tokens directly. Reserve
+    // those pages with WriteWatch so queue submission can consume the edits.
+    DWORD allocationType = MEM_COMMIT | MEM_RESERVE;
+    if (trackCpuWrites) allocationType |= MEM_WRITE_WATCH;
+    void* mem = VirtualAlloc(nullptr, bytes, allocationType, PAGE_READWRITE);
     if (!mem) {
         return nullptr;
     }

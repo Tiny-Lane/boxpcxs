@@ -90,7 +90,7 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
 
     void EnsureDetilePsoWarmupStarted(ID3D12Device* desktop) noexcept;
 
-    void* AllocateCpuStagingMirror(size_t bytes) noexcept;
+    void* AllocateCpuStagingMirror(size_t bytes, bool trackCpuWrites) noexcept;
     void ReleaseCpuStagingMirror(void* ptr, size_t bytes) noexcept;
 
     void Shutdown() noexcept;

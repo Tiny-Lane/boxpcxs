@@ -14,7 +14,7 @@
 
 | 编号 | 当前状态 |
 | --- | --- |
-| ARCH-03 · P1 | `baee39c` 修复 WriteWatch 重置与发布竞态。真实 Win32/D3D12 回归覆盖查询失败、页面恢复和并发提交。`c519232` 实机未进入 WriteWatch 镜像消费，25,455 次提交累计镜像 13.03 秒。主堆的分配来源仍待核验。 |
+| ARCH-03 · P1 | `baee39c` 修复 WriteWatch 重置与发布竞态。标准 shader-visible 描述符堆的合成镜像现启用 Win32 WriteWatch，实际设备入口回归覆盖 API 写入、重置和原始内存写入，旧 DLL 可复现漏跟踪。`c519232` 实机的 25,455 次提交累计镜像 13.03 秒，游戏主堆的分配来源及优化后的耗时仍待核验。 [镜像分配和发布](../../ARCHITECTURE.md#descriptors-compute-and-graphics) |
 | ARCH-07 · P1 | ViceBox `620394e` 为有界 Compute 表证明 raw UAV 的 DWORD 访问范围。BoxPCXS `8dbf660` 在该证明排除末尾部分 DWORD 时，让对齐的 raw twin 与主 UAV 共享原生 backing。GPU 回归验证 typed 尾半字及 raw 原子和写入。Eager SRV 和 UAV 记录现在按原始步长去重，发布回读覆盖结构化与 RAW 视图的两种写入顺序。非 16 字节对齐起点及尾部可能被消费的视图仍走 shadow。 [发布回归](../RENDERING_AUDIT_20261205.md#12-06-映射批次与描述符步长) |
 | ARCH-08 · P2 | 录制线程仍可等待首次 PSO 需求。已有严格预热验证，在线调度成本待匹配场景实测。 |
 | ARCH-10 · P2 | Wave 转译能力仍需按 adapter 和对应 pack 验证，包括当前 195 条已知 GS 缺口和 71 条由配对覆盖的 Mesh 超限。 |

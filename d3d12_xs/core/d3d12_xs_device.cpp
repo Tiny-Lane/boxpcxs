@@ -873,7 +873,8 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
             const UINT64 mirrorBytes64 = UINT64{desc->NumDescriptors} * UINT64{cachedIncrement};
             if (mirrorBytes64 <= device_detail::DeviceFastState::kMaxSingleCpuMirrorBytes) {
                 const size_t syntheticCpuMirrorBytes = static_cast<size_t>(mirrorBytes64);
-                void* syntheticCpuMirror = fast->AllocateCpuStagingMirror(syntheticCpuMirrorBytes);
+                const bool shaderVisible = bridgeDesc.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+                void* syntheticCpuMirror = fast->AllocateCpuStagingMirror(syntheticCpuMirrorBytes, shaderVisible);
                 if (syntheticCpuMirror) {
                     std::weak_ptr<device_detail::DeviceFastState> weakFast = fastOwner;
                     try {
@@ -885,7 +886,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
                                 }
                             });
                         options.xboxCpu = {reinterpret_cast<SIZE_T>(syntheticCpuMirror), cachedIncrement};
-                        if (bridgeDesc.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
+                        if (shaderVisible) {
                             // Mirror standard shader-visible heaps into a CPU-readable token alias
                             // matching Xbox unified descriptor heap handles so lazy view
                             // materialization, UMA coherency, and texture transitions stay active.
