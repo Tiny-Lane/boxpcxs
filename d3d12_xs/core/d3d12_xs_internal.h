@@ -890,7 +890,7 @@ HRESULT PrepareComputeUavCrossAliasCopies(
 void LogComputeBufferAliasFailure(
     const ScarlettCommandList& list, HRESULT hr, const ComputeBufferAliasFailure& failure,
     const std::array<unsigned char, 16>& shaderHash, size_t writerCount,
-    bool opaque, bool unscanned, bool unresolved) noexcept;
+    bool opaque, bool unscanned, bool unresolved, const char* coverageDetails = "") noexcept;
 void PropagateSelectiveComputeUavCrossAliases(
     ScarlettCommandList* list, std::span<const ComputeBufferAliasCopy> copies) noexcept;
 

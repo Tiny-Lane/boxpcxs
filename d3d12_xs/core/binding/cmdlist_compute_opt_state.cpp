@@ -301,7 +301,8 @@ void ScanTableAliasAccessInto(
     bool scanUavs,
     bool collectTextures,
     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
-    AliasTableAccess& access)
+    AliasTableAccess& access,
+    AliasTableScanGap* gap)
 {
     access.boundTwins.clear();
     access.writers.clear();
@@ -311,6 +312,7 @@ void ScanTableAliasAccessInto(
     access.cacheable = false;
     if (!descriptors || !descriptors->CpuCopyMirrorEnabled() ||
         titleHandle < 0x10000ull || tableCount == 0u) {
+        if (gap) gap->Note("mirror-scan-unavailable");
         return;
     }
     using Bridge = pc_compat::ScarlettDescriptorBridge;
@@ -318,11 +320,12 @@ void ScanTableAliasAccessInto(
     const bool inspectTwins = aliases.HasActiveTwins();
     access.complete = true;
     access.cacheable = true;
-    const auto inspect = [&](const Bridge::CpuMirrorToken& token) {
+    const auto inspect = [&](const Bridge::CpuMirrorToken& token, UINT relativeSlot = UINT_MAX) {
         const auto kind = token.kindAndGen & 0xFu;
         const auto coverage = pc_compat::scarlett_compute::ClassifyTableAliasToken(token);
         access.complete &= coverage.complete;
         access.cacheable &= coverage.cacheable;
+        if (!coverage.complete && gap) gap->Note("unknown-token-kind", relativeSlot, token.kindAndGen);
         if (kind == Bridge::kCpuMirrorKindSrv || kind == Bridge::kCpuMirrorKindLazySrv ||
             kind == Bridge::kCpuMirrorKindDeferredUmaTex) {
             if (inspectTwins || collectTextures) {
@@ -358,6 +361,10 @@ void ScanTableAliasAccessInto(
             if (!pc_compat::scarlett_compute::ResolveComputeUavTokenResource(
                     descriptors, token, resource, isNull, &view, &mayHaveCounter)) {
                 access.complete = false;
+                if (gap) {
+                    gap->Note(Bridge::IsPendingRawToken(token) ? "pending-uav-unresolved" : "uav-resource-unresolved",
+                        relativeSlot, token.kindAndGen, &view);
+                }
             } else if (!isNull) {
                 AppendUniqueResource(access.writers, resource.Get());
                 if (view.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
@@ -378,6 +385,7 @@ void ScanTableAliasAccessInto(
                 // write set incomplete when a separate counter could be written.
                 if (mayHaveCounter) {
                     access.complete = false;
+                    if (gap) gap->Note("uav-counter-untracked", relativeSlot, token.kindAndGen, &view, resource.Get());
                 }
                 if (collectTextures) {
                     switch (view.ViewDimension) {
@@ -413,36 +421,54 @@ void ScanTableAliasAccessInto(
         (tableCount == scan->scannedCount ||
          (!scan->hasNonTokenNonZero && scan->populatedEnd <= tableCount &&
           tableCount < scan->scannedCount));
-    auto visitTokenSlot = [&](const Bridge::CpuMirrorToken& token, bool trackUnknown) {
-        if (token.magic == Bridge::kCpuMirrorTokenMagic) {
-            inspect(token);
-        } else if (trackUnknown) {
-            uint64_t words[4];
-            std::memcpy(words, &token, sizeof(words));
-            if ((words[0] | words[1] | words[2] | words[3]) != 0ull) {
-                access.complete = false;
+    const auto hasTokenBytes = [](const Bridge::CpuMirrorToken& token) noexcept {
+        uint64_t words[4];
+        std::memcpy(words, &token, sizeof(words));
+        return (words[0] | words[1] | words[2] | words[3]) != 0ull;
+    };
+    const UINT preCount = (std::min)(tableCount, static_cast<UINT>(preScannedTokens.size()));
+    if (gap && scanCoversTable && scan->hasNonTokenNonZero) {
+        // The prefix comes from the same scan that classified the table. Do
+        // not read the guest table again to diagnose a streaming-time gap.
+        for (UINT slot = 0u; slot < preCount; ++slot) {
+            const auto& token = preScannedTokens[slot];
+            if (!hasTokenBytes(token) || pc_compat::scarlett_compute::ClassifyTableAliasToken(token).complete) {
+                continue;
             }
+            gap->Note(token.magic == Bridge::kCpuMirrorTokenMagic ? "unknown-token-kind" : "non-token-slot",
+                slot, token.kindAndGen);
+            break;
+        }
+        gap->Note("unrecognized-table-token");
+    }
+    auto visitTokenSlot = [&](const Bridge::CpuMirrorToken& token, UINT relativeSlot, bool trackUnknown) {
+        if (token.magic == Bridge::kCpuMirrorTokenMagic) {
+            inspect(token, relativeSlot);
+        } else if (trackUnknown && hasTokenBytes(token)) {
+            access.complete = false;
+            if (gap) gap->Note("non-token-slot", relativeSlot, token.kindAndGen);
         }
     };
     auto scanSlotsRange = [&](UINT limit, bool trackUnknown) {
-        const UINT preCount = (std::min)(limit, static_cast<UINT>(preScannedTokens.size()));
-        for (UINT i = 0u; i < preCount; ++i) {
-            visitTokenSlot(preScannedTokens[i], trackUnknown);
+        const UINT prefixCount = (std::min)(limit, preCount);
+        for (UINT i = 0u; i < prefixCount; ++i) {
+            visitTokenSlot(preScannedTokens[i], i, trackUnknown);
         }
         // Sparse valid tables may contain arbitrarily long runs of empty slots.
         constexpr UINT kChunkTokens = 64u;
         Bridge::CpuMirrorToken chunk[kChunkTokens];
-        for (UINT offset = preCount; offset < limit;) {
+        for (UINT offset = prefixCount; offset < limit;) {
             const UINT count = (std::min)(kChunkTokens, limit - offset);
             const UINT64 address = titleHandle + UINT64{offset} * sizeof(Bridge::CpuMirrorToken);
             if (address < titleHandle || !CopyTitleTableBytes(
                     chunk, reinterpret_cast<const void*>(static_cast<UINT_PTR>(address)),
                     static_cast<SIZE_T>(count) * sizeof(Bridge::CpuMirrorToken))) {
                 access.complete = false;
+                if (gap) gap->Note("table-bytes-unreadable");
                 break;
             }
             for (UINT i = 0u; i < count; ++i) {
-                visitTokenSlot(chunk[i], trackUnknown);
+                visitTokenSlot(chunk[i], offset + i, trackUnknown);
             }
             offset += count;
         }
@@ -454,7 +480,22 @@ void ScanTableAliasAccessInto(
         for (const auto& token : scan->srvTokens) {
             inspect(token);
         }
-        if (scanUavs) {
+        if (scanUavs && gap && !gap->reason) {
+            UINT nextSlot = 0u;
+            for (const auto& token : scan->uavTokens) {
+                UINT relativeSlot = UINT_MAX;
+                // The compact UAV list preserves slot order. Advance past
+                // each match so duplicate descriptors retain distinct slots.
+                while (!gap->reason && nextSlot < preCount) {
+                    const UINT slot = nextSlot++;
+                    if (std::memcmp(&preScannedTokens[slot], &token, sizeof(token)) == 0) {
+                        relativeSlot = slot;
+                        break;
+                    }
+                }
+                inspect(token, relativeSlot);
+            }
+        } else if (scanUavs) {
             for (const auto& token : scan->uavTokens) {
                 inspect(token);
             }

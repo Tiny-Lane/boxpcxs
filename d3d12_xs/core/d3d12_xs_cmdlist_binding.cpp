@@ -20,6 +20,7 @@
 #include "../scarlett_sync_diagnostics.h"
 
 #include <bit>
+#include <cstdio>
 #include <shared_mutex>
 
 namespace pc_compat::d3d12_internal {
@@ -367,6 +368,14 @@ bool TryRecordTranslatedComputeOptimized(
     aliasWriters.clear();
     bool hasUnresolvedTableUav = false;
     bool anyUnscannedViewTable = false;
+    struct TilingAliasScanEvidence {
+        AliasTableScanGap gap;
+        UINT64 titleHandle = 0ull;
+        UINT heapIndex = 0u;
+        UINT requested = 0u;
+        UINT resolved = 0u;
+        bool hasLease = false;
+    } tilingAliasScan;
     bool workListAllocationFailed = false;
     auto& uavShadowLeases = state.scratchUavShadowLeases;
     uavShadowLeases.clear();
@@ -422,8 +431,9 @@ bool TryRecordTranslatedComputeOptimized(
     const auto recordViewAccess = [&](UINT64 handle, UINT count, const DescriptorTableScan& scan,
                                       std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preTokens,
                                       bool snapshotBounds,
-                                      bool wantTextures = true,
-                                      bool wantWriters = true) noexcept {
+                                      bool wantTextures,
+                                      bool wantWriters,
+                                      AliasTableScanGap* gap) noexcept {
         if (!wantTextures && !wantWriters) {
             return;
         }
@@ -433,7 +443,7 @@ bool TryRecordTranslatedComputeOptimized(
             // TextureViewAccess entries for state transitions and GPU-written tracking.
             ScanTableAliasAccessInto(
                 descriptors, handle, count, &scan, wantWriters,
-                wantTextures || wantWriters, preTokens, aliasOut);
+                wantTextures || wantWriters, preTokens, aliasOut, gap);
             if (wantWriters) {
                 anyUnscannedViewTable |= !aliasOut.complete;
             }
@@ -1103,11 +1113,27 @@ bool TryRecordTranslatedComputeOptimized(
                 udFailSubcase = UdFailSubcase::TableLimit;
                 return false;
             }
+            // CS_Tiling_Generate_Opaque has fixed buffer and texture writers in
+            // root table 1. Capture the existing scan only with sync diagnostics.
+            constexpr std::array<unsigned char, 16> kTilingShaderHash{
+                0x32, 0x57, 0x55, 0x89, 0x30, 0xe1, 0x0f, 0xc8,
+                0xd2, 0x42, 0xbd, 0x35, 0x18, 0x6f, 0xf5, 0x69};
+            AliasTableScanGap* scanGap = nullptr;
+            if (titleSlot == 1u && !isSampler && tableMayAccessUav && activePso->hasHash &&
+                activePso->shaderHash == kTilingShaderHash && sync_diag::ActiveRing()) {
+                scanGap = &tilingAliasScan.gap;
+                tilingAliasScan.titleHandle = titleHandle;
+                tilingAliasScan.heapIndex = heapIdx;
+                tilingAliasScan.requested = tableCount;
+                tilingAliasScan.resolved = resolvedCount;
+                tilingAliasScan.hasLease = lease != nullptr;
+            }
             if (!isSampler && tableMayAccessUav &&
                 ((!reqFullSpan && shaderSpanDescriptors == 0u) ||
                  (resolvedCount < tableCount &&
                   (!scan.valid || scan.hasNonTokenNonZero || resolvedCount < scan.populatedEnd)))) {
                 anyUnscannedViewTable = true;
+                if (scanGap) scanGap->Note("table-span-unproven");
             }
             if (slotHasHalfViews) {
                 D3D12_CPU_DESCRIPTOR_HANDLE staging{};
@@ -1143,18 +1169,23 @@ bool TryRecordTranslatedComputeOptimized(
                 // Materialization can replace lazy/packed descriptors. A pre-resolve
                 // token snapshot must not drive barriers or resource ownership after
                 // the bridge has changed the slot's backing.
-                if (scan.valid && scan.NeedsPostResolveScan()) {
+                const bool rescanned = scan.valid && scan.NeedsPostResolveScan();
+                if (rescanned) {
                     ScanDescriptorTableTokensInto(titleHandle, resolvedCount, true, scanPrefix, scan);
                     preScannedTokens = scan.valid
                         ? std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>(
                             scanPrefix.data(), scan.prefixTokenCount)
                         : std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>{};
                 }
-                if (!scan.valid && tableMayAccessUav) anyUnscannedViewTable = true;
+                if (!scan.valid && tableMayAccessUav) {
+                    anyUnscannedViewTable = true;
+                    // A failed bulk read has no known failing relative slot.
+                    if (scanGap) scanGap->Note(rescanned ? "post-resolve-scan-invalid" : "pre-resolve-scan-invalid");
+                }
                 TraceHiZTable(*self, *descriptors, plan.sourceSha256.data(), titleSlot,
                     heapIdx, storedLeasePtr != nullptr, preScannedTokens);
                 recordViewAccess(titleHandle, resolvedCount, scan, preScannedTokens, !isDirectVis,
-                    tableMayAccessTextureSrv, tableMayAccessUav);
+                    tableMayAccessTextureSrv, tableMayAccessUav, scanGap);
                 if (tableMayAccessUav && scan.valid && !scan.uavTokens.empty()) {
                     auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
                     const uint64_t curReclaim = tracker.CpuReclaimEpoch();
@@ -1755,8 +1786,20 @@ bool TryRecordTranslatedComputeOptimized(
             self->computeRecording.RestoreTranslatedUmaPoolBarriers(desktop, umaRestoreResources, umaRestoreCount);
         }
         if (SUCCEEDED(self->recordingStatus)) {
+            char coverage[320]{};
+            if (const auto& gap = tilingAliasScan.gap; gap.reason && anyUnscannedViewTable) {
+                char slot[16] = "unknown";
+                if (gap.slot != UINT_MAX) std::snprintf(slot, sizeof(slot), "%u", gap.slot);
+                std::snprintf(coverage, sizeof(coverage),
+                    " table_scan_gap(reason=%s root=1 slot=%s title=0x%llX heapIndex=%u "
+                    "requested=%u resolved=%u lease=%u kindGen=0x%08X dim=%u format=%u resource=0x%llX)",
+                    gap.reason, slot, tilingAliasScan.titleHandle, tilingAliasScan.heapIndex,
+                    tilingAliasScan.requested, tilingAliasScan.resolved, static_cast<unsigned>(tilingAliasScan.hasLease),
+                    gap.tokenKindAndGen, static_cast<UINT>(gap.dimension), static_cast<UINT>(gap.format), gap.resource);
+            }
             LogComputeBufferAliasFailure(*self, aliasHr, aliasFailure, activePso->shaderHash,
-                aliasWriters.size(), access.opaqueBufferUavAccess, anyUnscannedViewTable, hasUnresolvedTableUav);
+                aliasWriters.size(), access.opaqueBufferUavAccess, anyUnscannedViewTable, hasUnresolvedTableUav,
+                coverage);
         }
         self->RecordFailure("ComputeUavCrossAlias", 0u, nullptr, aliasHr);
         counters.strictRejected.fetch_add(1ull, std::memory_order_relaxed);

@@ -97,6 +97,30 @@ struct AliasTableAccess {
     bool cacheable = false;
 };
 
+struct AliasTableScanGap {
+    const char* reason = nullptr;
+    UINT slot = UINT_MAX;
+    UINT tokenKindAndGen = 0u;
+    D3D12_UAV_DIMENSION dimension = D3D12_UAV_DIMENSION_UNKNOWN;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    UINT64 resource = 0ull;
+
+    void Note(const char* why, UINT relativeSlot = UINT_MAX, UINT kindAndGen = 0u,
+              const D3D12_UNORDERED_ACCESS_VIEW_DESC* view = nullptr,
+              const ID3D12Resource* native = nullptr) noexcept
+    {
+        if (reason) return;
+        reason = why;
+        slot = relativeSlot;
+        tokenKindAndGen = kindAndGen;
+        if (view) {
+            dimension = view->ViewDimension;
+            format = view->Format;
+        }
+        resource = reinterpret_cast<UINT64>(native);
+    }
+};
+
 struct OptComputeListState {
     using Lease = pc_compat::ScarlettDescriptorBridge::DynamicTableLease;
     struct DirectUavShadowTable {
@@ -186,7 +210,8 @@ void ScanTableAliasAccessInto(
     bool scanUavs,
     bool collectTextures,
     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
-    AliasTableAccess& outAccess);
+    AliasTableAccess& outAccess,
+    AliasTableScanGap* gap = nullptr);
 
 AliasTableAccess ScanTableAliasAccess(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
