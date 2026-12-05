@@ -9770,9 +9770,12 @@ static int TestPhase26RootRefreshAndOverlappingBufferAliases(bool rootLookupOnly
         } query{baseVa, parentBuf.Get()};
         const auto visit = [](const Registry::BufferAliasReadView& view, void* context) noexcept -> HRESULT {
             auto& q = *static_cast<AliasQuery*>(context);
-            Registry::SpanMetadata meta{};
-            if (!view.TryPeekByNativeMetadata(q.source, meta) || meta.baseAddress != q.base) return E_FAIL;
-            return view.CollectOverlappingBufferAliases(q.base, meta.backingBytes, q.source, q.entries);
+            std::vector<Registry::SpanMetadata> bindings;
+            const HRESULT hr = view.CollectBufferMetadataByNative(q.source, bindings);
+            if (FAILED(hr)) return hr;
+            if (bindings.size() != 1u || bindings.front().baseAddress != q.base) return E_FAIL;
+            return view.CollectOverlappingBufferAliases(
+                q.base, bindings.front().backingBytes, q.source, q.entries);
         };
         const HRESULT viewHr = reg->WithBufferAliasReadView(visit, &query);
         const auto hasChildAt = [&](UINT64 va) {

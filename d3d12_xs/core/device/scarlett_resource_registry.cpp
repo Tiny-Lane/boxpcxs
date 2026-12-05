@@ -1660,18 +1660,6 @@ HRESULT ScarlettResourceAddressRegistry::WithBufferAliasReadView(
     return visit(view, context);
 }
 
-bool ScarlettResourceAddressRegistry::BufferAliasReadView::TryPeekByNativeMetadata(
-    const ID3D12Resource* native, SpanMetadata& out) const noexcept
-{
-    const Entry* latest = native ? registry_.nativeTable_.Find(native) : nullptr;
-    if (!latest) {
-        out = {};
-        return false;
-    }
-    registry_.FillNativeSpanMetadataLocked(*latest, out);
-    return true;
-}
-
 HRESULT ScarlettResourceAddressRegistry::CollectBufferMetadataByNative(
     const ID3D12Resource* native, std::vector<SpanMetadata>& out) const noexcept
 {

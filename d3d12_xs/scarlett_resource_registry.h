@@ -274,7 +274,6 @@ public:
         BufferAliasReadView(const BufferAliasReadView&) = delete;
         BufferAliasReadView& operator=(const BufferAliasReadView&) = delete;
 
-        bool TryPeekByNativeMetadata(const ID3D12Resource* native, SpanMetadata& out) const noexcept;
         HRESULT CollectBufferMetadataByNative(
             const ID3D12Resource* native, std::vector<SpanMetadata>& out) const noexcept;
         HRESULT CollectOverlappingBufferAliases(
