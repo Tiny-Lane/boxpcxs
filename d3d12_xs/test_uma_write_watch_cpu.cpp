@@ -1153,9 +1153,9 @@ int main()
             CHECK(!stVeh.armed && stVeh.lastVehFaultEpoch > ep1Arm);
             roGuard12a.DisarmRange(pg0, 2u * 65536ull);
             CHECK(VirtualFree(roMem, 0, MEM_RELEASE));
-            // Phase 19: verify tightened backed-off cooldown and raised burst tolerance.
-            CHECK(pc_compat::ScarlettReadOnlyPageGuard::kBackedOffReArmCooldownMs == 2000ull);
-            CHECK(pc_compat::ScarlettReadOnlyPageGuard::kMaxFaultsBeforeBackoff == 6u);
+            // Phase 20: verify restored 15s backed-off cooldown and 4-fault hot-page cap.
+            CHECK(pc_compat::ScarlettReadOnlyPageGuard::kBackedOffReArmCooldownMs == 15000ull);
+            CHECK(pc_compat::ScarlettReadOnlyPageGuard::kMaxFaultsBeforeBackoff == 4u);
         }
         std::puts("PASS: Phase 7A/12A UmaPageEpochRadix 47-bit VA, quiescent epochs, RO lastVehFaultEpoch & 2nd-disarm backoff");
     }

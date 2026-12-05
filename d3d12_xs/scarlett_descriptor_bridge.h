@@ -1194,6 +1194,10 @@ public:
             std::lock_guard<std::mutex> lock(mirrorRoMutex_);
             return mirrorRoArmedCount_;
         }
+        size_t MirrorRoUnarmedCount() const noexcept {
+            std::lock_guard<std::mutex> lock(mirrorRoMutex_);
+            return mirrorRoUnarmedIndices_.size();
+        }
         uint64_t CbvRoArmedCount() const noexcept {
             std::lock_guard<std::mutex> lock(cbvRoMutex_);
             return cbvRoArmedCount_;
@@ -1791,6 +1795,10 @@ public:
         mutable std::atomic<uint64_t> mirrorRoSigClearEpoch_{0ull};
         mutable uint64_t mirrorRoObservedSigClearEpoch_ = 0ull;
         mutable std::vector<MirrorRoBlockState> mirrorRoBlocks_;
+        mutable std::vector<UINT> mirrorRoUnarmedIndices_;
+        mutable uint64_t mirrorRoArmedFailCount_ = 0ull;
+        mutable uint64_t mirrorRoArmedDefCount_ = 0ull;
+        mutable bool mirrorRoSummaryValid_ = false;
         mutable std::unique_ptr<std::atomic<uint64_t>[]> mirrorRoForceDirtyBits_;
         mutable std::atomic<std::atomic<uint64_t>*> mirrorRoForceDirtyBitsPtr_{nullptr};
         mutable UINT mirrorRoForceDirtyWords_ = 0u;

@@ -8327,6 +8327,176 @@ static int TestPhase19TokenInspectCacheAndRoBackoff()
     return 0;
 }
 
+static int TestPhase20MirrorRoUnarmedFastSkipAndMutation()
+{
+    using Microsoft::WRL::ComPtr;
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+
+    if (!pc_compat::ScarlettReadOnlyPageGuard::IsEnabled()) {
+        std::puts("PHASE20 SKIPPED: ScarlettReadOnlyPageGuard disabled");
+        return 0;
+    }
+
+    const HMODULE d3d12Dll = LoadLibraryW(L"d3d12.dll");
+    const auto createDevice = d3d12Dll
+        ? std::bit_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(d3d12Dll, "D3D12CreateDevice"))
+        : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!createDevice ||
+        FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))) ||
+        !device) {
+        std::puts("PHASE20 SKIPPED: native D3D12 device unavailable");
+        return 0;
+    }
+
+    auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
+    struct PrivAlloc20 {
+        uint8_t* ptr = nullptr;
+        ~PrivAlloc20() { if (ptr) VirtualFree(ptr, 0u, MEM_RELEASE); }
+    };
+    constexpr UINT kPages = 8u;
+    constexpr SIZE_T kBytes = SIZE_T{kPages} * 65536u;
+    PrivAlloc20 visMem;
+    for (uintptr_t va = 0x2400000000ull; va < 0x2420000000ull; va += 0x100000ull) {
+        bool clean = true;
+        for (UINT p = 0u; p < kPages; ++p) {
+            if (roGuard.QueryPageState(static_cast<uint64_t>(va + SIZE_T{p} * 65536u)).backedOff) {
+                clean = false;
+                break;
+            }
+        }
+        if (!clean) continue;
+        visMem.ptr = static_cast<uint8_t*>(VirtualAlloc(
+            reinterpret_cast<void*>(va), kBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (visMem.ptr) break;
+    }
+    if (!visMem.ptr) {
+        visMem.ptr = static_cast<uint8_t*>(VirtualAlloc(nullptr, kBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    }
+    if (!visMem.ptr) {
+        std::puts("FAIL: PHASE20 VirtualAlloc failed");
+        return 1;
+    }
+
+    const UINT inc = static_cast<UINT>(sizeof(Bridge::CpuMirrorToken));
+    const UINT visSlots = static_cast<UINT>(kBytes / sizeof(Bridge::CpuMirrorToken));
+    const UINT64 visBase = reinterpret_cast<UINT64>(visMem.ptr);
+    std::vector<Bridge::CpuMirrorToken> cpuToks(4u);
+    const UINT64 cpuBase = reinterpret_cast<UINT64>(cpuToks.data());
+
+    Bridge bridge(device.Get());
+    bridge.SetCpuCopyMirrorEnabled(true);
+    Bridge::HeapOptions cpuOpts{}, visOpts{};
+    cpuOpts.xboxCpu = {cpuBase, inc};
+    cpuOpts.mirrorXboxCpu = true;
+    visOpts.xboxCpu = {visBase, inc};
+    visOpts.xboxGpu = {visBase, inc};
+    visOpts.mirrorXboxCpu = true;
+    D3D12_DESCRIPTOR_HEAP_DESC cpuHd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+    D3D12_DESCRIPTOR_HEAP_DESC visHd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, visSlots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> cpuHeap, visHeap;
+    if (FAILED(bridge.CreateHeap(cpuHd, cpuOpts, cpuHeap)) ||
+        FAILED(bridge.CreateHeap(visHd, visOpts, visHeap)) || !visHeap) {
+        std::puts("FAIL: PHASE20 CreateHeap failed");
+        return 1;
+    }
+
+    D3D12_HEAP_PROPERTIES defHp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 4096ull, 1u, 1u, 1u,
+        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> buf0, buf1;
+    if (FAILED(device->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(buf0.GetAddressOf()))) ||
+        FAILED(device->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(buf1.GetAddressOf())))) {
+        std::puts("FAIL: PHASE20 buffer creation failed");
+        return 1;
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    srvDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+    srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srvDesc.Buffer.NumElements = 1024u;
+    srvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    if (FAILED(bridge.CreateShaderResourceView(buf0.Get(), &srvDesc, {static_cast<SIZE_T>(cpuBase + 0ull * inc)})) ||
+        FAILED(bridge.CreateShaderResourceView(buf1.Get(), &srvDesc, {static_cast<SIZE_T>(cpuBase + 1ull * inc)}))) {
+        std::puts("FAIL: PHASE20 CreateShaderResourceView failed");
+        return 1;
+    }
+
+    // 8 x 64 KiB = 16,384 title slots -> DirectVisibleCount() == 8,192 (4 full 64 KiB RO blocks).
+    const UINT expectedBlocks = static_cast<UINT>(
+        (static_cast<SIZE_T>(visHeap->DirectVisibleCount()) * sizeof(Bridge::CpuMirrorToken)) / 65536u);
+    if (expectedBlocks < 4u) {
+        std::printf("FAIL: PHASE20 unexpected DirectVisibleCount=%u (blocks=%u)\n",
+            visHeap->DirectVisibleCount(), expectedBlocks);
+        return 1;
+    }
+
+    // 1. Initial sync + 2 quiet submits arm all direct-visible mirror blocks -> unarmed list becomes empty.
+    (void)bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, visSlots, false);
+    for (int s = 0; s < 2; ++s) {
+        if (bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, visSlots, false) != 0u) {
+            std::printf("FAIL: PHASE20 expected 0 synced on quiet pass %d\n", s);
+            return 1;
+        }
+    }
+    if (visHeap->MirrorRoArmedCount() != expectedBlocks || visHeap->MirrorRoUnarmedCount() != 0u) {
+        std::printf("FAIL: PHASE20 expected %u armed / 0 unarmed, got %llu / %zu\n",
+            expectedBlocks, static_cast<unsigned long long>(visHeap->MirrorRoArmedCount()),
+            visHeap->MirrorRoUnarmedCount());
+        return 1;
+    }
+
+    // 2. Clean submit on 0-iteration O(unarmed) fast path returns 0 and keeps all blocks armed.
+    if (bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, visSlots, false) != 0u ||
+        visHeap->MirrorRoArmedCount() != expectedBlocks || visHeap->MirrorRoUnarmedCount() != 0u) {
+        std::puts("FAIL: PHASE20 0-iteration O(unarmed) fast path failed");
+        return 1;
+    }
+
+    // 3. Raw CPU memcpy into armed block 0 triggers VEH disarm on block 0.
+    std::memcpy(visMem.ptr + 0u * sizeof(Bridge::CpuMirrorToken), &cpuToks[0], sizeof(Bridge::CpuMirrorToken));
+    const UINT s3 = bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, visSlots, false);
+    if (s3 < 1u || visHeap->MirrorRoArmedCount() != (expectedBlocks - 1u) || visHeap->MirrorRoUnarmedCount() != 1u) {
+        std::printf("FAIL: PHASE20 block 0 VEH mutation failed (synced=%u armed=%llu unarmed=%zu)\n",
+            s3, static_cast<unsigned long long>(visHeap->MirrorRoArmedCount()),
+            visHeap->MirrorRoUnarmedCount());
+        return 1;
+    }
+
+    // 4. Raw CPU memcpy into already-unarmed block 0 (slot 1) MUST be caught by the O(unarmed)
+    //    fast path while remaining direct-visible blocks stay PAGE_READONLY armed!
+    std::memcpy(visMem.ptr + 1u * sizeof(Bridge::CpuMirrorToken), &cpuToks[1], sizeof(Bridge::CpuMirrorToken));
+    const UINT s4 = bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, visSlots, false);
+    if (s4 < 1u || visHeap->MirrorRoArmedCount() != (expectedBlocks - 1u) || visHeap->MirrorRoUnarmedCount() != 1u) {
+        std::printf("FAIL: PHASE20 O(unarmed) fast path missed unarmed block 0 write (synced=%u armed=%llu unarmed=%zu)\n",
+            s4, static_cast<unsigned long long>(visHeap->MirrorRoArmedCount()),
+            visHeap->MirrorRoUnarmedCount());
+        return 1;
+    }
+
+    // 5. Raw CPU memcpy into armed block 2 (slot 2 * 2048 = 4096) breaks out of O(unarmed) fast path
+    //    via VEH fault, syncs slot 4096, and updates summary to (expectedBlocks - 2) armed / 2 unarmed!
+    std::memcpy(visMem.ptr + (2u * 2048u) * sizeof(Bridge::CpuMirrorToken), &cpuToks[0], sizeof(Bridge::CpuMirrorToken));
+    const UINT s5 = bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, visSlots, false);
+    if (s5 < 1u || visHeap->MirrorRoArmedCount() != (expectedBlocks - 2u) || visHeap->MirrorRoUnarmedCount() != 2u) {
+        std::printf("FAIL: PHASE20 armed block 2 VEH breakout failed (synced=%u armed=%llu unarmed=%zu)\n",
+            s5, static_cast<unsigned long long>(visHeap->MirrorRoArmedCount()),
+            visHeap->MirrorRoUnarmedCount());
+        return 1;
+    }
+
+    visHeap.reset();
+    for (UINT p = 0u; p < kPages; ++p) {
+        if (roGuard.QueryPageState(visBase + uint64_t{p} * 65536ull).armed) {
+            std::printf("FAIL: PHASE20 Heap::~Heap() left block %u armed\n", p);
+            return 1;
+        }
+    }
+
+    std::puts("PASS: PHASE20 O(unarmed) mirror RO fast-skip, CRC32C rolling hash, and VEH breakout verified");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     using TableCache = pc_compat::d3d12_internal::uma_refresh_detail::ThreadLocalScratch;
@@ -8390,9 +8560,10 @@ int main(int argc, char** argv)
     const int phase17 = TestPhase17DeferredPendingRoArmAndCbvHash();
     const int phase18 = TestPhase18DirectCbvRoGuardColdSkipAndMutation();
     const int phase19 = TestPhase19TokenInspectCacheAndRoBackoff();
-    if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0 || phase6b != 0 || phase7aRing != 0 || phase7aDs != 0 || phase9aGpu != 0 || phase10aRo != 0 || phase11aRoot != 0 || phase12a != 0 || phase13a != 0 || phase14 != 0 || phase16 != 0 || phase17 != 0 || phase18 != 0 || phase19 != 0) {
-        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d BUG-A=%d BUG-B=%d BUG-D=%d PHASE6B=%d PHASE7A-RING=%d PHASE7A-DS=%d PHASE9A-GPU=%d PHASE10A-RO=%d PHASE11A-ROOT=%d PHASE12A=%d PHASE13A=%d PHASE14=%d PHASE16=%d PHASE17=%d PHASE18=%d PHASE19=%d)\n",
-            uma, xmemUma, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare, bugA, bugB, bugD, phase6b, phase7aRing, phase7aDs, phase9aGpu, phase10aRo, phase11aRoot, phase12a, phase13a, phase14, phase16, phase17, phase18, phase19);
+    const int phase20 = TestPhase20MirrorRoUnarmedFastSkipAndMutation();
+    if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0 || phase6b != 0 || phase7aRing != 0 || phase7aDs != 0 || phase9aGpu != 0 || phase10aRo != 0 || phase11aRoot != 0 || phase12a != 0 || phase13a != 0 || phase14 != 0 || phase16 != 0 || phase17 != 0 || phase18 != 0 || phase19 != 0 || phase20 != 0) {
+        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d BUG-A=%d BUG-B=%d BUG-D=%d PHASE6B=%d PHASE7A-RING=%d PHASE7A-DS=%d PHASE9A-GPU=%d PHASE10A-RO=%d PHASE11A-ROOT=%d PHASE12A=%d PHASE13A=%d PHASE14=%d PHASE16=%d PHASE17=%d PHASE18=%d PHASE19=%d PHASE20=%d)\n",
+            uma, xmemUma, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare, bugA, bugB, bugD, phase6b, phase7aRing, phase7aDs, phase9aGpu, phase10aRo, phase11aRoot, phase12a, phase13a, phase14, phase16, phase17, phase18, phase19, phase20);
         return 1;
     }
     std::puts("PASS: binding/UMA coherency, span coalescing, graphics scans, and post-dispatch UAV barriers");

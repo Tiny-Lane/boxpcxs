@@ -1793,6 +1793,7 @@ static void CheckNeutralGrayGpuParity() {
     void* smallPtr = nullptr;
     void* bc5TailZeroPtr = nullptr;
     void* bc5UpgradeZeroTailPtr = nullptr;
+    void* bc5PartialTailMipPtr = nullptr;
 
     {
         ComPtr<ID3D12CommandAllocator> alloc;
@@ -2602,6 +2603,64 @@ static void CheckNeutralGrayGpuParity() {
             CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
         }
 
+        // 13) Phase 20: 256x256 9-mip BC5_UNORM where mip 0 AND mip 8 (1x1 inside the shared
+        //     64 KiB packed XOR mip tail) are populated with RG=255 while mip 4 (also inside
+        //     that same 64 KiB packed tail) is all-zero: verifies per-mip packed-tail scanning
+        //     keeps mip 4 at neutral mid-gray RG (128,128) instead of overwriting with (0,0).
+        {
+            D3D12_RESOURCE_DESC ptDesc{};
+            ptDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            ptDesc.Width = 256ull;
+            ptDesc.Height = 256u;
+            ptDesc.DepthOrArraySize = 1u;
+            ptDesc.MipLevels = 9u;
+            ptDesc.Format = DXGI_FORMAT_BC5_UNORM;
+            ptDesc.SampleDesc = {1u, 0u};
+            ptDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            ptDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            pc_compat::ScarlettTextureLayout ptLayout{};
+            CHECK(pc_compat::ComputeScarlettTextureLayout(ptDesc, ptLayout) == S_OK);
+            CHECK(ptLayout.firstTailMip <= 4u && ptLayout.mipLevels == 9u);
+            const size_t ptAllocBytes = (ptLayout.totalSizeBytes + 65535u) & ~size_t{65535u};
+            bc5PartialTailMipPtr = ::VirtualAlloc(nullptr, ptAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            CHECK(bc5PartialTailMipPtr != nullptr);
+
+            static constexpr uint8_t kBc5MaxPt[16u] = {
+                0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+                0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+            auto* ptBase = static_cast<std::byte*>(bc5PartialTailMipPtr);
+            for (size_t off = ptLayout.mips[0].offsetBytes; off + 16u <= ptLayout.totalSizeBytes; off += 16u) {
+                std::memcpy(ptBase + off, kBc5MaxPt, 16u);
+            }
+            // Also populate ONLY mip 8 (1x1 = 1 BC5 block) inside the shared 64 KiB packed tail tile.
+            std::byte mip8Linear[16u]{};
+            std::memcpy(mip8Linear, kBc5MaxPt, 16u);
+            CHECK(pc_compat::uma_upload_detail::TransferSubresource<true>(
+                ptLayout, 8u, ptBase + ptLayout.mips[8].offsetBytes,
+                ptLayout.SubresourceBytes(ptLayout.mips[8]),
+                mip8Linear, sizeof(mip8Linear), 16u, 1u, 1u, 16u, false, 0u,
+                pc_compat::uma_upload_detail::SubresourceSource::Physical));
+
+            const UINT ptMip0Slot = nextSlot++;
+            const UINT ptMip4Slot = nextSlot++;
+            writeRawTex2dSrv(ptMip0Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
+                             reinterpret_cast<UINT64>(bc5PartialTailMipPtr), DXGI_FORMAT_UNKNOWN, 0u);
+            writeRawTex2dSrv(ptMip4Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
+                             reinterpret_cast<UINT64>(bc5PartialTailMipPtr), DXGI_FORMAT_UNKNOWN, 4u);
+            uint32_t vals[7]{};
+            runSample(ptMip0Slot, vals);
+            if (!(vals[0] >= 250u && vals[1] >= 250u)) {
+                std::fprintf(stderr, "CheckNeutralGrayGpuParity[bc5_partial_tail_mip0]: rg=(%u,%u)\n", vals[0], vals[1]);
+            }
+            CHECK(vals[0] >= 250u && vals[1] >= 250u);
+
+            runSample(ptMip4Slot, vals);
+            if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
+                std::fprintf(stderr, "CheckNeutralGrayGpuParity[bc5_partial_tail_mip4]: rg=(%u,%u)\n", vals[0], vals[1]);
+            }
+            CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
+        }
+
         clRelease(rawList);
     }
 
@@ -2616,6 +2675,7 @@ static void CheckNeutralGrayGpuParity() {
     CHECK(::VirtualFree(smallPtr, 0u, MEM_RELEASE) != FALSE);
     CHECK(::VirtualFree(bc5TailZeroPtr, 0u, MEM_RELEASE) != FALSE);
     CHECK(::VirtualFree(bc5UpgradeZeroTailPtr, 0u, MEM_RELEASE) != FALSE);
+    CHECK(::VirtualFree(bc5PartialTailMipPtr, 0u, MEM_RELEASE) != FALSE);
     std::puts("PASS: real-GPU neutral mid-gray placeholders, deferred textures, committed-zero/partial-zero BC streaming, and MEM_RESERVE tails eliminate YCbCr green");
 }
 
@@ -2663,6 +2723,20 @@ static void CheckPhase14DecodeAndResidencyHelpers() {
         const size_t s2TailOff = 2u * arrLay.arrayStrideBytes + arrLay.mips[arrLay.firstTailMip].offsetBytes;
         const size_t tailLen = arrLay.MinResidentBytes() ? arrLay.MinResidentBytes() : arrLay.SubresourceBytes(arrLay.mips[arrLay.firstTailMip]);
         std::memset(static_cast<uint8_t*>(arrMem) + s2TailOff, 0, tailLen);
+        CHECK(srv_backing::HasAnyZeroOrUnreadableMipOrSlice(arrLay, arrVa, 0u, arrLay.mipLevels));
+        // Phase 20: populate ONLY the coarsest mip (1x1) inside slice 2's shared packed tail;
+        // finer mips inside that same 64 KiB packed tail are still all-zero -> must STILL return true!
+        const UINT coarsestMip = arrLay.mipLevels - 1u;
+        std::byte oneBlock[16u]{};
+        std::memset(oneBlock, 0xAA, sizeof(oneBlock));
+        CHECK(uma_upload_detail::TransferSubresource<true>(
+            arrLay, coarsestMip,
+            static_cast<std::byte*>(arrMem) + 2u * arrLay.arrayStrideBytes + arrLay.mips[coarsestMip].offsetBytes,
+            arrLay.SubresourceBytes(arrLay.mips[coarsestMip]),
+            oneBlock, sizeof(oneBlock), 16u, 1u, 1u, 16u, false, 2u,
+            uma_upload_detail::SubresourceSource::Physical));
+        CHECK(srv_backing::ScanPackedTailMipHasNonZeroBytesSeh(arrLay, 2u, coarsestMip, arrVa));
+        CHECK(!srv_backing::ScanPackedTailMipHasNonZeroBytesSeh(arrLay, 2u, arrLay.firstTailMip, arrVa));
         CHECK(srv_backing::HasAnyZeroOrUnreadableMipOrSlice(arrLay, arrVa, 0u, arrLay.mipLevels));
         CHECK(::VirtualFree(arrMem, 0u, MEM_RELEASE) != FALSE);
     }

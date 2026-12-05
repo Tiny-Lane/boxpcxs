@@ -930,7 +930,9 @@ try
         }
     }
     using Shadow = pc_compat::ScarlettDescriptorBridge::UavShadowEntry;
-    constexpr size_t kCleanShadowSlots = 32u;
+    constexpr size_t kCleanShadowSlots = 512u;
+    constexpr size_t kCleanShadowMask = kCleanShadowSlots - 1u;
+    constexpr size_t kCleanProbeLen = 4u;
     struct ShadowScratch {
         std::vector<Shadow> candidates;
         std::vector<Shadow> directScratch;
@@ -939,12 +941,28 @@ try
             UINT64 recGen = 0ull;
             const ID3D12Resource* shadowRes = nullptr;
             const ID3D12Resource* srcRes = nullptr;
-            UINT64 srcOffset = 0ull;
-            UINT64 bytes = 0ull;
+            UINT64 rawSrcOffset = 0ull;
+            UINT64 rawCopySize = 0ull;
             uint64_t srcWriteEpoch = 0ull;
+            bool isBuffer = false;
+            bool umaRefreshed = false;
         };
         std::array<CleanReadOnlyEntry, kCleanShadowSlots> cleanRo{};
-        uint8_t nextCleanVictim = 0u;
+    };
+    const auto hashCleanRoKey = [](
+        const ScarlettCommandList* list, UINT64 recGen,
+        const ID3D12Resource* shadowRes, const ID3D12Resource* srcRes,
+        UINT64 rawSrcOffset, UINT64 rawCopySize) noexcept -> size_t {
+        uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(shadowRes));
+        h ^= static_cast<uint64_t>(reinterpret_cast<uintptr_t>(srcRes)) * 0x9E3779B97F4A7C15ull;
+        h ^= rawSrcOffset * 0xBF58476D1CE4E5B9ull;
+        h ^= rawCopySize * 0x94D049BB133111EBull;
+        h ^= static_cast<uint64_t>(reinterpret_cast<uintptr_t>(list)) >> 4u;
+        h ^= recGen;
+        h ^= h >> 30u;
+        h *= 0xBF58476D1CE4E5B9ull;
+        h ^= h >> 27u;
+        return static_cast<size_t>(h) & kCleanShadowMask;
     };
     static thread_local std::unique_ptr<ShadowScratch> s_tlsShadow;
     if (!s_tlsShadow) {
@@ -978,6 +996,7 @@ try
     // Reserve the copy-back list before recording any pre-copies.
     synced.reserve(candidates.size());
     bool failedDepthSync = false;
+    auto& gpuTracker = pc_compat::GpuWrittenResourceTracker::Instance();
     auto preSyncEntry = [&](const pc_compat::ScarlettDescriptorBridge::UavShadowEntry& entry) noexcept {
         ID3D12Resource* const shadowRes = entry.shadowResource.Get();
         ID3D12Resource* const srcRes = entry.sourceNativeResource.Get();
@@ -989,62 +1008,83 @@ try
                 return;
             }
         }
-        const auto shadowDesc = shadowRes->GetDesc();
-        bool isCleanReadOnlyBufShadow = false;
-        UINT64 roCopyOffset = 0ull;
-        UINT64 roCopyBytes = 0ull;
+        const UINT64 rawSrcOffset = entry.srcByteOffset;
+        const UINT64 rawCopySize = entry.copyByteSize;
         uint64_t curSrcWriteEpoch = 0ull;
-        if (shadowDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-            const auto plan = binding_common::PlanBufferShadowCopy(entry, shadowDesc);
-            const bool umaSynced = RefreshBufferShadowSource(
-                tableRefreshCtx, entry, plan.bytes, false, false);
-            if (entry.readOnly && plan.bytes > 0ull) {
-                roCopyOffset = entry.srcByteOffset;
-                roCopyBytes = plan.bytes;
-                curSrcWriteEpoch =
-                    pc_compat::GpuWrittenResourceTracker::Instance().QueryAliasWriteEpoch(srcRes);
-                if (!umaSynced) {
-                    for (const auto& ce : tlsShadow.cleanRo) {
-                        if (ce.list == self &&
-                            ce.recGen == self->recordingGeneration &&
-                            ce.shadowRes == shadowRes &&
-                            ce.srcRes == srcRes &&
-                            ce.srcOffset == roCopyOffset &&
-                            ce.bytes == roCopyBytes &&
-                            ce.srcWriteEpoch == curSrcWriteEpoch) {
-                            isCleanReadOnlyBufShadow = true;
-                            break;
-                        }
+        bool alreadyUmaRefreshed = false;
+        size_t cleanBase = 0u;
+        if (entry.readOnly) {
+            cleanBase = hashCleanRoKey(
+                self, self->recordingGeneration, shadowRes, srcRes, rawSrcOffset, rawCopySize);
+            for (size_t probe = 0u; probe < kCleanProbeLen; ++probe) {
+                const auto& ce = tlsShadow.cleanRo[(cleanBase + probe) & kCleanShadowMask];
+                if (ce.list == self &&
+                    ce.recGen == self->recordingGeneration &&
+                    ce.shadowRes == shadowRes &&
+                    ce.srcRes == srcRes &&
+                    ce.rawSrcOffset == rawSrcOffset &&
+                    ce.rawCopySize == rawCopySize &&
+                    ce.isBuffer) {
+                    alreadyUmaRefreshed = ce.umaRefreshed;
+                    curSrcWriteEpoch = gpuTracker.QueryAliasWriteEpoch(srcRes);
+                    if (ce.srcWriteEpoch == curSrcWriteEpoch && alreadyUmaRefreshed) {
+                        return;
                     }
+                    break;
                 }
             }
         }
-        if (isCleanReadOnlyBufShadow) {
-            return;
+        const auto shadowDesc = shadowRes->GetDesc();
+        bool isReadOnlyBufShadow = false;
+        if (shadowDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            const auto plan = binding_common::PlanBufferShadowCopy(entry, shadowDesc);
+            if (entry.readOnly && plan.bytes > 0ull) {
+                isReadOnlyBufShadow = true;
+                if (!alreadyUmaRefreshed) {
+                    (void)RefreshBufferShadowSource(
+                        tableRefreshCtx, entry, plan.bytes, false, false);
+                    alreadyUmaRefreshed = true;
+                    curSrcWriteEpoch = gpuTracker.QueryAliasWriteEpoch(srcRes);
+                }
+            } else {
+                (void)RefreshBufferShadowSource(
+                    tableRefreshCtx, entry, plan.bytes, false, false);
+            }
         }
         bool clobbered = false;
         if (pc_compat::scarlett_compute::RecordComputeShadowCopy(
                 *descriptors, desktop, entry, self->computeRecording.UmaPoolStateBeforeCopy(srcRes),
                 true, self->transferResources, &clobbered)) {
-            self->NotifyIndirectClampBarrierOrWrite(shadowRes);
+            if (!entry.readOnly) {
+                self->NotifyIndirectClampBarrierOrWrite(shadowRes);
+            }
             synced.push_back(entry);
-            if (entry.readOnly && roCopyBytes > 0ull) {
+            if (isReadOnlyBufShadow) {
+                size_t reclaimIdx = cleanBase;
+                bool foundReclaim = false;
                 bool updated = false;
-                for (auto& ce : tlsShadow.cleanRo) {
+                for (size_t probe = 0u; probe < kCleanProbeLen; ++probe) {
+                    const size_t idx = (cleanBase + probe) & kCleanShadowMask;
+                    auto& ce = tlsShadow.cleanRo[idx];
                     if (ce.list == self && ce.recGen == self->recordingGeneration &&
                         ce.shadowRes == shadowRes && ce.srcRes == srcRes &&
-                        ce.srcOffset == roCopyOffset && ce.bytes == roCopyBytes) {
+                        ce.rawSrcOffset == rawSrcOffset && ce.rawCopySize == rawCopySize) {
                         ce.srcWriteEpoch = curSrcWriteEpoch;
+                        ce.isBuffer = true;
+                        ce.umaRefreshed = true;
                         updated = true;
                         break;
                     }
+                    if (!foundReclaim &&
+                        (ce.shadowRes == nullptr || ce.list != self || ce.recGen != self->recordingGeneration)) {
+                        reclaimIdx = idx;
+                        foundReclaim = true;
+                    }
                 }
                 if (!updated) {
-                    const size_t slot = static_cast<size_t>(
-                        tlsShadow.nextCleanVictim++ & (kCleanShadowSlots - 1u));
-                    tlsShadow.cleanRo[slot] = ShadowScratch::CleanReadOnlyEntry{
+                    tlsShadow.cleanRo[reclaimIdx] = ShadowScratch::CleanReadOnlyEntry{
                         self, self->recordingGeneration, shadowRes, srcRes,
-                        roCopyOffset, roCopyBytes, curSrcWriteEpoch};
+                        rawSrcOffset, rawCopySize, curSrcWriteEpoch, true, true};
                 }
             }
         } else if (entry.isDepthStencil) {

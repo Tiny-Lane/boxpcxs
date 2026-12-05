@@ -8,6 +8,7 @@
 #include "../../common/pc_compat_hash.h"
 #include "../uma_upload/uma_upload_memory.h"
 #include "srv_backing_layout.h"
+#include "../uma_upload/uma_upload_detile.h"
 
 #include <algorithm>
 #include <array>
@@ -780,6 +781,95 @@ inline bool FindFirstNonZeroCommittedBaseMip(
     return true;
 }
 
+// Pure-SEH leaf helper (zero C++ unwind objects) for detiling a single subresource
+// into a caller-provided scratch buffer without crashing on concurrent unmap/NOACCESS.
+inline __declspec(noinline) bool DetileSubresourceToScratchSeh(
+    const ScarlettTextureLayout& layout,
+    UINT mipIdx,
+    const std::byte* srcPtr,
+    size_t availBytes,
+    std::byte* dstScratch,
+    size_t linearBytes,
+    UINT rowBytes,
+    UINT heightElements,
+    UINT elemBytes,
+    UINT slice) noexcept
+{
+    __try {
+        return pc_compat::uma_upload_detail::TransferSubresource<false>(
+            layout, mipIdx, srcPtr, availBytes,
+            dstScratch, linearBytes,
+            rowBytes, heightElements, 1u,
+            elemBytes, /*expandB4G4R4A4=*/false, slice,
+            pc_compat::uma_upload_detail::SubresourceSource::Physical);
+    } __except (pc_compat::uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
+        return false;
+    }
+}
+
+// Detiles a single 2D packed-tail mip into a thread-local scratch buffer under SEH
+// and returns true iff that specific mip contains at least one non-zero byte.
+// Distinguishes all-zero coarse mips (e.g. mip 4) sharing a 64 KiB packed XOR tail tile
+// with another populated mip (e.g. mip 8) so UploadNonZeroSubresourcesOnly never overwrites
+// neutral-gray-seeded distant mips with (0,0,0,0).
+inline bool ScanPackedTailMipHasNonZeroBytesSeh(
+    const ScarlettTextureLayout& layout,
+    UINT slice,
+    UINT mipIdx,
+    UINT64 baseVa) noexcept
+{
+    if (baseVa == 0ull || layout.volume || mipIdx >= layout.mipLevels || slice >= layout.slices ||
+        layout.format.bytes == 0u) {
+        return false;
+    }
+    const auto& mip = layout.mips[mipIdx];
+    const size_t elemBytes = static_cast<size_t>(layout.format.bytes);
+    if (mip.widthElements == 0u || mip.heightElements == 0u ||
+        mip.widthElements > (SIZE_MAX / elemBytes)) {
+        return false;
+    }
+    const size_t rowBytes = static_cast<size_t>(mip.widthElements) * elemBytes;
+    if (mip.heightElements > (SIZE_MAX / rowBytes)) {
+        return false;
+    }
+    const size_t linearBytes = rowBytes * static_cast<size_t>(mip.heightElements);
+    constexpr size_t kMaxPackedTailScratchBytes = 256u * 1024u;
+    if (linearBytes == 0u || linearBytes > kMaxPackedTailScratchBytes) {
+        return true;
+    }
+    const size_t sliceOff = static_cast<size_t>(slice) * layout.arrayStrideBytes;
+    const size_t srcOff = sliceOff + mip.offsetBytes;
+    const size_t subBytes = layout.SubresourceBytes(mip);
+    if (subBytes == 0u || srcOff >= layout.totalSizeBytes ||
+        static_cast<UINT64>(srcOff) > UINT64_MAX - baseVa) {
+        return false;
+    }
+    const size_t availBytes = (std::min)(subBytes, layout.totalSizeBytes - srcOff);
+    const auto probe = QueryUmaRangeStateFastCached(baseVa + static_cast<UINT64>(srcOff), availBytes);
+    if (!probe.readable) {
+        return false;
+    }
+    const UINT64 readVa = (probe.cpuVa != 0ull) ? probe.cpuVa : (baseVa + static_cast<UINT64>(srcOff));
+    static thread_local std::vector<std::byte> s_tailScratch;
+    if (s_tailScratch.size() < linearBytes) {
+        try {
+            s_tailScratch.resize(linearBytes);
+        } catch (...) {
+            return true;
+        }
+    }
+    const auto* srcPtr = reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(readVa));
+    if (!DetileSubresourceToScratchSeh(
+            layout, mipIdx, srcPtr, availBytes,
+            s_tailScratch.data(), linearBytes,
+            static_cast<UINT>(rowBytes), mip.heightElements,
+            static_cast<UINT>(elemBytes), slice)) {
+        return false;
+    }
+    return pc_compat::uma_upload_detail::StreamFindFirstNonZeroUmaUnchecked(
+        s_tailScratch.data(), linearBytes) < linearBytes;
+}
+
 // Returns true if ANY slice or coarser mip/tail in [startMip, endMipExclusive) is
 // unreadable or contains all-zero bytes (early-exiting on the first non-zero byte
 // of each populated subresource). Used before UploadTextureNow(..., skipZero=true)
@@ -801,6 +891,8 @@ inline bool HasAnyZeroOrUnreadableMipOrSlice(
     }
     const UINT slices = layout.volume ? 1u : (std::max)(1u, layout.slices);
     const UINT nonTailEnd = (layout.firstTailMip < endMip) ? layout.firstTailMip : endMip;
+    const bool packedShared2DTail =
+        !layout.volume && (layout.pattern2d != nullptr || layout.xorEquation != nullptr);
     for (UINT slice = 0u; slice < slices; ++slice) {
         const size_t sliceOff = static_cast<size_t>(slice) * layout.arrayStrideBytes;
         for (UINT m = startMip; m < nonTailEnd; ++m) {
@@ -825,9 +917,9 @@ inline bool HasAnyZeroOrUnreadableMipOrSlice(
             }
         }
         if (nonTailEnd < endMip) {
-            // Check the packed mip tail for this slice once (firstTailMip owns the packed tail offset).
-            const UINT tailMipIdx = (startMip > nonTailEnd) ? startMip : nonTailEnd;
-            const auto& tailMip = layout.mips[tailMipIdx];
+            // First check whole packed tail tile once (fast reject when entire tail is unreadable/zero).
+            const UINT tailStart = (startMip > nonTailEnd) ? startMip : nonTailEnd;
+            const auto& tailMip = layout.mips[tailStart];
             const size_t tailOff = sliceOff + tailMip.offsetBytes;
             const size_t tailBytes = (layout.MinResidentBytes() > 0u)
                 ? layout.MinResidentBytes()
@@ -844,6 +936,35 @@ inline bool HasAnyZeroOrUnreadableMipOrSlice(
             const UINT64 readVa = (probe.cpuVa != 0ull) ? probe.cpuVa : (baseVa + static_cast<UINT64>(tailOff));
             if (!ScanUmaSpanHasNonZeroBytesSeh(readVa, len)) {
                 return true;
+            }
+            // Tail tile has some non-zero bytes: verify EACH individual mip in [tailStart .. endMip)
+            // so an all-zero mip sharing the 64 KiB packed tail tile with a populated coarser mip
+            // (e.g. mip 4 zero while mip 8 non-zero) still triggers per-subresource neutral-gray protection.
+            if (packedShared2DTail && (endMip - tailStart) > 1u) {
+                for (UINT m = tailStart; m < endMip; ++m) {
+                    if (!ScanPackedTailMipHasNonZeroBytesSeh(layout, slice, m, baseVa)) {
+                        return true;
+                    }
+                }
+            } else if (!packedShared2DTail) {
+                for (UINT m = tailStart; m < endMip; ++m) {
+                    const auto& tm = layout.mips[m];
+                    const size_t tmBytes = layout.SubresourceBytes(tm);
+                    const size_t tmOff = sliceOff + tm.offsetBytes;
+                    if (tmBytes == 0u || tmOff >= layout.totalSizeBytes ||
+                        static_cast<UINT64>(tmOff) > UINT64_MAX - baseVa) {
+                        return true;
+                    }
+                    const size_t tmLen = (std::min)(tmBytes, layout.totalSizeBytes - tmOff);
+                    const auto tmProbe = QueryUmaRangeStateFastCached(baseVa + static_cast<UINT64>(tmOff), tmLen);
+                    if (!tmProbe.readable) {
+                        return true;
+                    }
+                    const UINT64 tmReadVa = (tmProbe.cpuVa != 0ull) ? tmProbe.cpuVa : (baseVa + static_cast<UINT64>(tmOff));
+                    if (!ScanUmaSpanHasNonZeroBytesSeh(tmReadVa, tmLen)) {
+                        return true;
+                    }
+                }
             }
         }
     }

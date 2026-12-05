@@ -347,9 +347,28 @@ bool ScarlettWriteWatchJournal::SampleMultiStripeXmem(
             ~MultiGuard() noexcept { fn(); }
         } guard{releaseMultiInFlight};
 
-        // Single-pass reset drain: GetWriteWatch(WRITE_WATCH_FLAG_RESET) is a zero-write
-        // no-op when count == 0 (proving up to 512 MiB clean in 1 syscall) and drains
-        // dirty pages immediately in 1 syscall instead of 2 (probe + reset).
+        // Fused read-only clean probe (flags=0, outCount=1): keeps clean chunks on
+        // Windows's shared read-only VAD path (avoiding exclusive WRITE_WATCH_FLAG_RESET
+        // working-set lock contention), and drains dirty chunks under the same stripe locks.
+        {
+            void* probeOne = nullptr;
+            ULONG_PTR probeCount = 1u;
+            const BOOL probeOk = query_(
+                reinterpret_cast<const void*>(chunkStart),
+                chunkBytes,
+                &probeOne,
+                &probeCount,
+                FALSE);
+            if (!probeOk) {
+                return false;
+            }
+            if (probeCount == 0u) {
+                ++ioSyscalls;
+                chunkStart = chunkEnd;
+                continue;
+            }
+        }
+
         tlCollectedDirty.clear();
         bool overflowed = false;
         bool countedChunk = false;
@@ -521,7 +540,7 @@ uint64_t ScarlettWriteWatchJournal::DrainXmemRangesToRadix(
     }
 
     try {
-        constexpr size_t kMaxSameVadGapBytes = kStripeBytes * 4u; // 8 MiB same-VAD gap coalescing
+        constexpr size_t kMaxSameVadGapBytes = kStripeBytes * 2u; // 4 MiB same-VAD gap coalescing
         struct NormalizedRange {
             uintptr_t start = 0u;
             uintptr_t end = 0u;

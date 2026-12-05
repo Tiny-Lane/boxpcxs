@@ -3755,7 +3755,7 @@ void SyncDeferredUmaBuffersForLists(
                 : UINT64_MAX;
             UINT64 bucketedVadKey = 0ull;
             if (rec->xmemVadBase != 0ull && spanStart >= rec->xmemVadBase) {
-                constexpr UINT64 kVadBucketShift = 26u; // 64 MiB locality bucket
+                constexpr UINT64 kVadBucketShift = 25u; // 32 MiB locality bucket
                 const UINT64 bucketIdx = (spanStart - rec->xmemVadBase) >> kVadBucketShift;
                 bucketedVadKey = rec->xmemVadBase ^ (bucketIdx * 0x9E3779B185EBCA87ull);
                 if (bucketedVadKey == 0ull) {
@@ -3814,8 +3814,9 @@ void SyncDeferredUmaBuffersForLists(
     batchCtx.device = desktopDevice;
     batchCtx.deferGpuCopyToPrologue = true;
     // Budget counts VirtualProtect SYSCALLS (each batched contiguous syscall arms up to
-    // 128 64-KiB pages = 8 MiB -> up to 256 MiB/submit with <= 32 syscalls!).
-    constexpr uint32_t kMaxRoArmSyscallsPerSubmit = 64u;
+    // 128 64-KiB pages = 8 MiB -> up to 128 MiB/submit with <= 16 syscalls, preventing
+    // Windows VAD/MM-lock contention with concurrent GetWriteWatch/VirtualQuery calls).
+    constexpr uint32_t kMaxRoArmSyscallsPerSubmit = 16u;
     uint32_t submitRoArmBudget = kMaxRoArmSyscallsPerSubmit;
     for (size_t i = 0u; i < batch.size(); ++i) {
         const auto& ref = batch[i];

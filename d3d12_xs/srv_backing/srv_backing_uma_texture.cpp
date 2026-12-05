@@ -1129,9 +1129,13 @@ struct UmaTextureLifecycleHelper {
             Microsoft::WRL::ComPtr<ID3D12Resource> reservedTex;
             UINT mappedBaseMip = 0u, tailBaseMip = 0u;
             UINT64 reservedMappedBytes = 0ull;
+            const DXGI_FORMAT reservedNeutralFmt = shouldSeedNeutralGrayIfEmpty
+                ? ResolveNeutralGrayCopyFormat(nativeDesc.Format, neutralGraySemFmt)
+                : DXGI_FORMAT_UNKNOWN;
             if (SUCCEEDED(UmaReservedTilePool::Instance().CreateReservedTexture(
                     self.device_.Get(), nativeDesc, desiredInitBase,
-                    reservedTex, mappedBaseMip, tailBaseMip, reservedMappedBytes)) && reservedTex) {
+                    reservedTex, mappedBaseMip, tailBaseMip, reservedMappedBytes,
+                    reservedNeutralFmt)) && reservedTex) {
                 (void)tailBaseMip;
                 const UINT64 effectiveMaxTexBytes = self.maxTotalUmaTextureBytes_.load(std::memory_order_relaxed);
                 if (self.liveUmaTextureBytes_.load(std::memory_order_relaxed) + reservedMappedBytes > effectiveMaxTexBytes &&

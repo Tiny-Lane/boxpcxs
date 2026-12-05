@@ -1029,10 +1029,19 @@ HRESULT UploadNonZeroSubresourcesOnly(
         return E_INVALIDARG;
     }
     const void* srcPtr = reinterpret_cast<const void*>(static_cast<UINT_PTR>(srcBaseVa));
+    const bool packedShared2DTail =
+        !layout.volume && (layout.pattern2d != nullptr || layout.xorEquation != nullptr);
     bool anyUploaded = false;
     UINT minMip = UINT_MAX;
     for (UINT s = 0u; s < slices; ++s) {
         for (UINT m = startMip; m < endMipExclusive; ++m) {
+            // For packed 2D XOR/tiled tails sharing one 64 KiB tile, UploadTextureNow(skipIfAllZero=true)
+            // scans the whole 64 KiB tile and would upload an all-zero mip (e.g. mip 4) whenever
+            // another mip in the same tile (e.g. mip 8) is non-zero. Verify this specific mip first.
+            if (packedShared2DTail && m >= layout.firstTailMip &&
+                !ScanPackedTailMipHasNonZeroBytesSeh(layout, s, m, srcBaseVa)) {
+                continue;
+            }
             const UINT sub = s * mipLevels + m;
             const HRESULT hr = uploader.UploadTextureNow(
                 dstTex, scarlettDesc, srcPtr, D3D12_RESOURCE_STATE_COMMON,

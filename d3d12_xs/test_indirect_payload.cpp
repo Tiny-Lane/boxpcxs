@@ -58,6 +58,23 @@ static int TestPhase16DirectBindlessShadowSyncContracts(ID3D12Device* device, ID
         CHECK(dynEp1 != dynEp0);
         CHECK(dynEp2 != dynEp1);
 
+        // Phase 20: selective per-source dirty tracking on ListWriteState deduplicates
+        // repeated writes to the same source and falls back to full scan on overflow.
+        detail::direct_bindless_shadow_detail::ListWriteState st{};
+        auto* const fakeSrcA = reinterpret_cast<const ID3D12Resource*>(static_cast<uintptr_t>(0x10000u));
+        auto* const fakeSrcB = reinterpret_cast<const ID3D12Resource*>(static_cast<uintptr_t>(0x20000u));
+        detail::direct_bindless_shadow_detail::RecordDirtyKnownSource(st, fakeSrcA);
+        detail::direct_bindless_shadow_detail::RecordDirtyKnownSource(st, fakeSrcA);
+        CHECK(st.dirtyKnownCount == 1u && !st.dirtyKnownOverflow);
+        CHECK(detail::direct_bindless_shadow_detail::IsDirtyKnownSource(st, fakeSrcA));
+        CHECK(!detail::direct_bindless_shadow_detail::IsDirtyKnownSource(st, fakeSrcB));
+        for (size_t i = 0u; i < detail::direct_bindless_shadow_detail::kDirtyKnownSrcCap; ++i) {
+            auto* const r = reinterpret_cast<const ID3D12Resource*>(static_cast<uintptr_t>(0x30000u + i * 0x100u));
+            detail::direct_bindless_shadow_detail::RecordDirtyKnownSource(st, r);
+        }
+        CHECK(st.dirtyKnownOverflow);
+        CHECK(detail::direct_bindless_shadow_detail::IsDirtyKnownSource(st, fakeSrcB));
+
         const auto& epochs = detail::GetDirectBindlessShadowSyncEpochs();
         const uint64_t k0 = epochs.knownBufWriteEpoch.load(std::memory_order_acquire);
         const uint64_t d0 = epochs.directBufUavWriteEpoch.load(std::memory_order_acquire);

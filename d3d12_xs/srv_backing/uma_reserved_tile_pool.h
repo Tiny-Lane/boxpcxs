@@ -12,7 +12,9 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -141,7 +143,8 @@ public:
     HRESULT CreateReservedTexture(
         ID3D12Device* device, const D3D12_RESOURCE_DESC& fullNativeDesc, UINT initialBaseMip,
         Microsoft::WRL::ComPtr<ID3D12Resource>& outRes,
-        UINT& outMappedBaseMip, UINT& outTailBaseMip, UINT64& outMappedBytes) noexcept
+        UINT& outMappedBaseMip, UINT& outTailBaseMip, UINT64& outMappedBytes,
+        DXGI_FORMAT neutralCopyFmt = DXGI_FORMAT_UNKNOWN) noexcept
     {
         outRes.Reset();
         outMappedBaseMip = outTailBaseMip = 0u;
@@ -215,6 +218,11 @@ public:
             } else {
                 ReclaimCompletedTileFreesLocked(*dev, false, reclaimedAccountedBytes, reclaimedKeepAlive);
                 if (reclaimedAccountedBytes > 0ull) reclaimedBudget = dev->lastBudgetWeak.lock();
+                UINT neutralTileIdx = UINT_MAX;
+                if (neutralCopyFmt != DXGI_FORMAT_UNKNOWN) {
+                    (void)EnsureNeutralTileLocked(*dev, neutralCopyFmt, shape, neutralTileIdx);
+                }
+                tracked->neutralTileIdx = neutralTileIdx;
                 bool fail = false;
                 for (UINT s = 0u; s < slices && !fail; ++s) {
                     fail = !AllocateAndMapSubresourceLocked(*dev, res.Get(), s * mipLevels + tailBaseMip,
@@ -228,6 +236,12 @@ public:
                                                                 tracked->stdMipAllocs[size_t{m} * slices + s]);
                         if (!fail) totalMapped += UINT64{need} * kTileBytes;
                     }
+                }
+                if (!fail && effBase > 0u && neutralTileIdx != UINT_MAX && dev->neutralTileHeap) {
+                    // Map unmapped top mips [0 .. effBase) to the shared 1-tile neutral-gray
+                    // tile via REUSE_SINGLE_TILE (0 extra VRAM per texture) so Load(), Gather(),
+                    // and sub-mip-range SRVs never read (0,0,0,0) -> neon green before streaming.
+                    MapNeutralTileRangeLocked(*dev, res.Get(), *tracked, 0u, effBase, neutralTileIdx);
                 }
                 UINT64 mapFence = 0ull;
                 if (fail || FAILED(SignalTileQueueLocked(*dev, mapFence))) {
@@ -740,6 +754,8 @@ public:
                 pool_core::SafeReleaseComOnTeardown(h.heap);
             }
             dev->heaps.clear();
+            dev->neutralTiles.clear();
+            pool_core::SafeReleaseComOnTeardown(dev->neutralTileHeap);
             pool_core::SafeReleaseComOnTeardown(dev->tileFence);
             pool_core::SafeReleaseComOnTeardown(dev->tileQueue);
             if (dev->tileEvent) { CloseHandle(dev->tileEvent); dev->tileEvent = nullptr; }
@@ -771,12 +787,20 @@ private:
     struct TrackedTexture {
         ID3D12Device* device = nullptr;
         UINT mipLevels = 0u, slices = 0u, tailBaseMip = 0u, mappedBaseMip = 0u;
+        UINT neutralTileIdx = UINT_MAX;
         std::atomic<UINT> mappedBaseMipAtomic{0u};
         std::atomic<UINT64> pendingMapFence{0ull};
         bool pendingDemote = false;
         UINT64 mappedBytes = 0ull, tailBytes = 0ull;
         std::vector<UINT> mipTilesPerSlice;
         std::vector<SubresourceTileAlloc> stdMipAllocs, tailAllocs;
+    };
+    static constexpr UINT kMaxNeutralTileSlots = 16u;
+    struct NeutralTileEntry {
+        DXGI_FORMAT normFmt = DXGI_FORMAT_UNKNOWN;
+        UINT tileIdx = 0u;
+        UINT tileW = 0u;
+        UINT tileH = 0u;
     };
     struct PendingUnmapItem {
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
@@ -803,6 +827,8 @@ private:
         std::atomic<UINT64> completedFenceCache{0ull};
         uint32_t nextHeapId = 1u;
         std::vector<TileHeapSlab> heaps;
+        Microsoft::WRL::ComPtr<ID3D12Heap> neutralTileHeap;
+        std::vector<NeutralTileEntry> neutralTiles;
         std::unordered_map<const ID3D12Resource*, std::shared_ptr<TrackedTexture>> textures;
         std::vector<PendingUnmapItem> pendingUnmaps;
         std::vector<PendingTileFree> pendingTileFrees;
@@ -1125,6 +1151,307 @@ private:
         dev.tileQueue->UpdateTileMappings(res, 1u, &coord, &region, nullptr, 1u, &flag, nullptr, &tiles, D3D12_TILE_MAPPING_FLAG_NONE);
     }
 
+    static DXGI_FORMAT NormalizeNeutralTileFormat(DXGI_FORMAT fmt) noexcept
+    {
+        switch (fmt) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8X8_UNORM;
+        case DXGI_FORMAT_BC1_UNORM_SRGB:      return DXGI_FORMAT_BC1_UNORM;
+        case DXGI_FORMAT_BC2_UNORM_SRGB:      return DXGI_FORMAT_BC2_UNORM;
+        case DXGI_FORMAT_BC3_UNORM_SRGB:      return DXGI_FORMAT_BC3_UNORM;
+        case DXGI_FORMAT_BC7_UNORM_SRGB:      return DXGI_FORMAT_BC7_UNORM;
+        default: return fmt;
+        }
+    }
+
+    static bool FillNeutralTileBlockBytes(
+        DXGI_FORMAT normFmt, std::byte outBlock[16], UINT& outBlockBytes, UINT& outBlockDim) noexcept
+    {
+        outBlockBytes = 0u;
+        outBlockDim = 1u;
+        std::memset(outBlock, 0, 16u);
+        static constexpr uint8_t kBc1Gray[8u] = {0x10u, 0x84u, 0xEFu, 0x7Bu, 0xAAu, 0xAAu, 0xAAu, 0xAAu};
+        static constexpr uint8_t kBc4Gray[8u] = {0x80u, 0x80u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+        static constexpr auto kBc7Gray = []() constexpr noexcept {
+            std::array<uint8_t, 16u> out{};
+            UINT bitPos = 0u;
+            const auto writeBits = [&](uint32_t value, UINT count) noexcept {
+                for (UINT i = 0u; i < count; ++i, ++bitPos) {
+                    if ((value >> i) & 1u) {
+                        out[bitPos >> 3u] = static_cast<uint8_t>(out[bitPos >> 3u] | (1u << (bitPos & 7u)));
+                    }
+                }
+            };
+            writeBits(0x40u, 7u);
+            writeBits(64u, 7u); writeBits(64u, 7u);
+            writeBits(64u, 7u); writeBits(64u, 7u);
+            writeBits(64u, 7u); writeBits(64u, 7u);
+            writeBits(127u, 7u); writeBits(127u, 7u);
+            writeBits(1u, 1u); writeBits(1u, 1u);
+            return out;
+        }();
+        switch (normFmt) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_UNORM: {
+            static constexpr uint8_t kRgba8[4u] = {0x80u, 0x80u, 0x80u, 0xFFu};
+            std::memcpy(outBlock, kRgba8, 4u);
+            outBlockBytes = 4u;
+            return true;
+        }
+        case DXGI_FORMAT_R8G8_UNORM: {
+            static constexpr uint8_t kRg8[2u] = {0x80u, 0x80u};
+            std::memcpy(outBlock, kRg8, 2u);
+            outBlockBytes = 2u;
+            return true;
+        }
+        case DXGI_FORMAT_R8_UNORM:
+            outBlock[0] = std::byte{0x80u};
+            outBlockBytes = 1u;
+            return true;
+        case DXGI_FORMAT_R10G10B10A2_UNORM: {
+            const uint32_t packed = (3u << 30u) | (512u << 20u) | (512u << 10u) | 512u;
+            std::memcpy(outBlock, &packed, 4u);
+            outBlockBytes = 4u;
+            return true;
+        }
+        case DXGI_FORMAT_R16G16B16A16_UNORM: {
+            static constexpr uint16_t kRgba16[4u] = {0x8000u, 0x8000u, 0x8000u, 0xFFFFu};
+            std::memcpy(outBlock, kRgba16, 8u);
+            outBlockBytes = 8u;
+            return true;
+        }
+        case DXGI_FORMAT_R16G16_UNORM: {
+            static constexpr uint16_t kRg16[2u] = {0x8000u, 0x8000u};
+            std::memcpy(outBlock, kRg16, 4u);
+            outBlockBytes = 4u;
+            return true;
+        }
+        case DXGI_FORMAT_R16_UNORM: {
+            const uint16_t r16 = 0x8000u;
+            std::memcpy(outBlock, &r16, 2u);
+            outBlockBytes = 2u;
+            return true;
+        }
+        case DXGI_FORMAT_BC1_UNORM:
+            std::memcpy(outBlock, kBc1Gray, 8u);
+            outBlockBytes = 8u;
+            outBlockDim = 4u;
+            return true;
+        case DXGI_FORMAT_BC2_UNORM:
+            std::memset(outBlock, 0xFF, 8u);
+            std::memcpy(outBlock + 8u, kBc1Gray, 8u);
+            outBlockBytes = 16u;
+            outBlockDim = 4u;
+            return true;
+        case DXGI_FORMAT_BC3_UNORM: {
+            static constexpr uint8_t kBc3Alpha[8u] = {0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+            std::memcpy(outBlock, kBc3Alpha, 8u);
+            std::memcpy(outBlock + 8u, kBc1Gray, 8u);
+            outBlockBytes = 16u;
+            outBlockDim = 4u;
+            return true;
+        }
+        case DXGI_FORMAT_BC4_UNORM:
+            std::memcpy(outBlock, kBc4Gray, 8u);
+            outBlockBytes = 8u;
+            outBlockDim = 4u;
+            return true;
+        case DXGI_FORMAT_BC5_UNORM:
+            std::memcpy(outBlock, kBc4Gray, 8u);
+            std::memcpy(outBlock + 8u, kBc4Gray, 8u);
+            outBlockBytes = 16u;
+            outBlockDim = 4u;
+            return true;
+        case DXGI_FORMAT_BC7_UNORM:
+            std::memcpy(outBlock, kBc7Gray.data(), 16u);
+            outBlockBytes = 16u;
+            outBlockDim = 4u;
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    static bool EnsureNeutralTileLocked(
+        DeviceState& dev, DXGI_FORMAT concreteFmt, const D3D12_TILE_SHAPE& shape, UINT& outTileIdx) noexcept
+    {
+        outTileIdx = UINT_MAX;
+        if (!dev.device || !dev.tileQueue ||
+            shape.WidthInTexels == 0u || shape.HeightInTexels == 0u || shape.DepthInTexels != 1u) {
+            return false;
+        }
+        const DXGI_FORMAT normFmt = NormalizeNeutralTileFormat(concreteFmt);
+        for (const auto& e : dev.neutralTiles) {
+            if (e.normFmt == normFmt && e.tileW == shape.WidthInTexels && e.tileH == shape.HeightInTexels) {
+                outTileIdx = e.tileIdx;
+                return true;
+            }
+        }
+        if (dev.neutralTiles.size() >= kMaxNeutralTileSlots) {
+            return false;
+        }
+        std::byte block[16u]{};
+        UINT blockBytes = 0u, blockDim = 1u;
+        if (!FillNeutralTileBlockBytes(normFmt, block, blockBytes, blockDim)) {
+            return false;
+        }
+        if (!dev.neutralTileHeap) {
+            const D3D12_HEAP_DESC hd{
+                kTileBytes * UINT64{kMaxNeutralTileSlots},
+                {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u},
+                kTileBytes,
+                D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES};
+            if (FAILED(dev.device->CreateHeap(&hd, IID_PPV_ARGS(dev.neutralTileHeap.GetAddressOf()))) ||
+                !dev.neutralTileHeap) {
+                return false;
+            }
+        }
+        D3D12_RESOURCE_DESC hDesc{};
+        hDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        hDesc.Alignment = 0ull;
+        hDesc.Width = shape.WidthInTexels;
+        hDesc.Height = shape.HeightInTexels;
+        hDesc.DepthOrArraySize = 1u;
+        hDesc.MipLevels = 1u;
+        hDesc.Format = normFmt;
+        hDesc.SampleDesc = {1u, 0u};
+        hDesc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+        hDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        Microsoft::WRL::ComPtr<ID3D12Resource> helperTex;
+        if (FAILED(dev.device->CreateReservedResource(
+                &hDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(helperTex.GetAddressOf()))) ||
+            !helperTex) {
+            return false;
+        }
+        UINT hTotalTiles = 0u, hSubCount = 1u;
+        D3D12_PACKED_MIP_INFO hPacked{};
+        D3D12_TILE_SHAPE hShape{};
+        D3D12_SUBRESOURCE_TILING hSub{};
+        dev.device->GetResourceTiling(helperTex.Get(), &hTotalTiles, &hPacked, &hShape, &hSubCount, 0u, &hSub);
+        if (hTotalTiles != 1u) {
+            return false;
+        }
+        const UINT slot = static_cast<UINT>(dev.neutralTiles.size());
+        const D3D12_TILED_RESOURCE_COORDINATE hCoord{0u, 0u, 0u, 0u};
+        const D3D12_TILE_REGION_SIZE hRegion{1u, FALSE, 0u, 0u, 0u};
+        const D3D12_TILE_RANGE_FLAGS mapFlag = D3D12_TILE_RANGE_FLAG_NONE;
+        const UINT oneTile = 1u;
+        dev.tileQueue->UpdateTileMappings(
+            helperTex.Get(), 1u, &hCoord, &hRegion, dev.neutralTileHeap.Get(),
+            1u, &mapFlag, &slot, &oneTile, D3D12_TILE_MAPPING_FLAG_NONE);
+
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        UINT numRows = 0u;
+        UINT64 totalUpBytes = 0ull;
+        dev.device->GetCopyableFootprints(&hDesc, 0u, 1u, 0ull, &fp, &numRows, nullptr, &totalUpBytes);
+        if (totalUpBytes == 0ull || totalUpBytes == UINT64_MAX || numRows == 0u) {
+            const D3D12_TILE_RANGE_FLAGS nullFlag = D3D12_TILE_RANGE_FLAG_NULL;
+            dev.tileQueue->UpdateTileMappings(
+                helperTex.Get(), 1u, &hCoord, &hRegion, nullptr, 1u, &nullFlag, nullptr, &oneTile,
+                D3D12_TILE_MAPPING_FLAG_NONE);
+            (void)SignalAndWaitTileQueueLocked(dev);
+            return false;
+        }
+        const D3D12_HEAP_PROPERTIES upHeap{
+            D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        const D3D12_RESOURCE_DESC upDesc{
+            D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, totalUpBytes, 1u, 1u, 1u,
+            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        Microsoft::WRL::ComPtr<ID3D12Resource> upBuf;
+        void* mapped = nullptr;
+        const D3D12_RANGE noRead{0u, 0u};
+        if (FAILED(dev.device->CreateCommittedResource(
+                &upHeap, D3D12_HEAP_FLAG_NONE, &upDesc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                IID_PPV_ARGS(upBuf.GetAddressOf()))) || !upBuf ||
+            FAILED(upBuf->Map(0u, &noRead, &mapped)) || !mapped) {
+            const D3D12_TILE_RANGE_FLAGS nullFlag = D3D12_TILE_RANGE_FLAG_NULL;
+            dev.tileQueue->UpdateTileMappings(
+                helperTex.Get(), 1u, &hCoord, &hRegion, nullptr, 1u, &nullFlag, nullptr, &oneTile,
+                D3D12_TILE_MAPPING_FLAG_NONE);
+            (void)SignalAndWaitTileQueueLocked(dev);
+            return false;
+        }
+        auto* dst = static_cast<std::byte*>(mapped);
+        const UINT blocksPerRow = (shape.WidthInTexels + blockDim - 1u) / blockDim;
+        for (UINT r = 0u; r < numRows; ++r) {
+            std::byte* rowPtr = dst + fp.Offset + UINT64{r} * fp.Footprint.RowPitch;
+            for (UINT c = 0u; c < blocksPerRow; ++c) {
+                std::memcpy(rowPtr + UINT64{c} * blockBytes, block, blockBytes);
+            }
+        }
+        const D3D12_RANGE written{0u, static_cast<SIZE_T>(totalUpBytes)};
+        upBuf->Unmap(0u, &written);
+
+        const D3D12_COMMAND_LIST_TYPE listType = dev.tileQueue->GetDesc().Type;
+        Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+        bool copiedOk = false;
+        if (SUCCEEDED(dev.device->CreateCommandAllocator(listType, IID_PPV_ARGS(alloc.GetAddressOf()))) && alloc &&
+            SUCCEEDED(dev.device->CreateCommandList(0u, listType, alloc.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))) && list) {
+            D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+            srcLoc.pResource = upBuf.Get();
+            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            srcLoc.PlacedFootprint = fp;
+            D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+            dstLoc.pResource = helperTex.Get();
+            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dstLoc.SubresourceIndex = 0u;
+            list->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+            if (SUCCEEDED(list->Close())) {
+                ID3D12CommandList* cls[] = {list.Get()};
+                dev.tileQueue->ExecuteCommandLists(1u, cls);
+                copiedOk = true;
+            }
+        }
+        const D3D12_TILE_RANGE_FLAGS nullFlag = D3D12_TILE_RANGE_FLAG_NULL;
+        dev.tileQueue->UpdateTileMappings(
+            helperTex.Get(), 1u, &hCoord, &hRegion, nullptr, 1u, &nullFlag, nullptr, &oneTile,
+            D3D12_TILE_MAPPING_FLAG_NONE);
+        const bool waitedOk = SUCCEEDED(SignalAndWaitTileQueueLocked(dev));
+        if (!copiedOk || !waitedOk) {
+            return false;
+        }
+        try {
+            dev.neutralTiles.push_back(NeutralTileEntry{normFmt, slot, shape.WidthInTexels, shape.HeightInTexels});
+        } catch (...) {
+            return false;
+        }
+        outTileIdx = slot;
+        return true;
+    }
+
+    static void MapNeutralTileRangeLocked(
+        DeviceState& dev, ID3D12Resource* res, const TrackedTexture& t,
+        UINT fromMip, UINT toMip, UINT neutralTileIdx) noexcept
+    {
+        if (!dev.tileQueue || !dev.neutralTileHeap || !res ||
+            fromMip >= toMip || neutralTileIdx >= kMaxNeutralTileSlots) return;
+        std::vector<D3D12_TILED_RESOURCE_COORDINATE> coords;
+        std::vector<D3D12_TILE_REGION_SIZE> regions;
+        UINT total = 0u;
+        for (UINT m = fromMip; m < toMip && m < t.tailBaseMip; ++m) {
+            const UINT tiles = t.mipTilesPerSlice[m];
+            if (tiles == 0u) continue;
+            for (UINT s = 0u; s < t.slices; ++s) {
+                try {
+                    coords.push_back(D3D12_TILED_RESOURCE_COORDINATE{0u, 0u, 0u, s * t.mipLevels + m});
+                    regions.push_back(D3D12_TILE_REGION_SIZE{tiles, FALSE, 0u, 0u, 0u});
+                    total += tiles;
+                } catch (...) {
+                    return;
+                }
+            }
+        }
+        if (coords.empty() || total == 0u) return;
+        const D3D12_TILE_RANGE_FLAGS flag = D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE;
+        dev.tileQueue->UpdateTileMappings(
+            res, static_cast<UINT>(coords.size()), coords.data(), regions.data(),
+            dev.neutralTileHeap.Get(), 1u, &flag, &neutralTileIdx, &total,
+            D3D12_TILE_MAPPING_FLAG_NONE);
+    }
+
     static void UnmapMipRangeLocked(
         DeviceState& dev, ID3D12Resource* res, const TrackedTexture& t, UINT fromMip, UINT toMip) noexcept
     {
@@ -1166,7 +1493,13 @@ private:
         outFree = {};
         outFree.accountOnComplete = true;
         if (item.resource && item.tracked && EnsureTileQueueLocked(dev)) {
-            UnmapMipRangeLocked(dev, item.resource.Get(), *item.tracked, item.fromMip, item.toMip);
+            if (item.tracked->neutralTileIdx != UINT_MAX && dev.neutralTileHeap) {
+                MapNeutralTileRangeLocked(
+                    dev, item.resource.Get(), *item.tracked, item.fromMip, item.toMip,
+                    item.tracked->neutralTileIdx);
+            } else {
+                UnmapMipRangeLocked(dev, item.resource.Get(), *item.tracked, item.fromMip, item.toMip);
+            }
             issuedAny = true;
         }
         if (item.tracked) {

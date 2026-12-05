@@ -387,6 +387,7 @@ void UploadInitialUmaCpuContents(
     const DXGI_FORMAT semFmt = pc_compat::srv_backing::TranslateScarlettSrvFormat(scarlettDesc.Format);
 
     bool uploadedAny = false;
+    bool hasRemainingZeroSubresources = false;
     UINT uploadedMinMip = UINT_MAX;
     if (layout.mipLevels > 1u) {
         UINT probedBase = 0u;
@@ -405,26 +406,47 @@ void UploadInitialUmaCpuContents(
             }
         }
         if (firstNonZero < layout.mipLevels) {
-            const UINT preSeedCount = (shouldSeedNeutralGray && desktopDevice)
-                ? (std::min)(firstNonZero, totalMips) : 0u;
-            if (preSeedCount > 0u) {
-                // Seed zero top mips before real upload so ScarlettUmaUploader GPU-waits for
-                // neutral gray before writing populated mips [firstNonZero .. mipLevels).
+            const bool hasSparseZero = (shouldSeedNeutralGray && desktopDevice) &&
+                pc_compat::srv_backing::HasAnyZeroOrUnreadableMipOrSlice(
+                    layout, resolvedVa, firstNonZero, layout.mipLevels);
+            if (hasSparseZero) {
+                // Pre-seed neutral mid-gray across all mips/slices so zero coarser mips
+                // or array slices are never overwritten with (0,0,0,0) (neon-green YCbCr).
                 (void)pc_compat::srv_backing::UploadNeutralGrayTextureMips(
                     srvBackingOwner, desktopDevice, &res, actualDesc,
-                    0u, preSeedCount, /*waitReservedTilePool=*/false, semFmt);
-            }
-            const HRESULT upHr = pc_compat::srv_backing::UploadPlacedTextureMipRangeNow(
-                *uploader.get(), res, scarlettDesc, layout, resolvedVa,
-                firstNonZero, layout.mipLevels, /*skipIfAllZero=*/true);
-            if (upHr == S_OK) {
-                uploadedAny = true;
-                uploadedMinMip = firstNonZero;
-            }
-            if (!uploadedAny && shouldSeedNeutralGray && desktopDevice && preSeedCount < totalMips) {
-                (void)pc_compat::srv_backing::UploadNeutralGrayTextureMips(
-                    srvBackingOwner, desktopDevice, &res, actualDesc,
-                    preSeedCount, totalMips - preSeedCount, /*waitReservedTilePool=*/false, semFmt);
+                    0u, totalMips, /*waitReservedTilePool=*/false, semFmt);
+                UINT minUp = UINT_MAX;
+                bool anyUp = false;
+                const HRESULT upHr = pc_compat::srv_backing::UploadNonZeroSubresourcesOnly(
+                    *uploader.get(), res, scarlettDesc, layout, resolvedVa,
+                    firstNonZero, layout.mipLevels, minUp, anyUp);
+                if (SUCCEEDED(upHr) && anyUp) {
+                    uploadedAny = true;
+                    uploadedMinMip = minUp;
+                }
+                hasRemainingZeroSubresources = true;
+            } else {
+                const UINT preSeedCount = (shouldSeedNeutralGray && desktopDevice)
+                    ? (std::min)(firstNonZero, totalMips) : 0u;
+                if (preSeedCount > 0u) {
+                    // Seed zero top mips before real upload so ScarlettUmaUploader GPU-waits for
+                    // neutral gray before writing populated mips [firstNonZero .. mipLevels).
+                    (void)pc_compat::srv_backing::UploadNeutralGrayTextureMips(
+                        srvBackingOwner, desktopDevice, &res, actualDesc,
+                        0u, preSeedCount, /*waitReservedTilePool=*/false, semFmt);
+                }
+                const HRESULT upHr = pc_compat::srv_backing::UploadPlacedTextureMipRangeNow(
+                    *uploader.get(), res, scarlettDesc, layout, resolvedVa,
+                    firstNonZero, layout.mipLevels, /*skipIfAllZero=*/true);
+                if (upHr == S_OK) {
+                    uploadedAny = true;
+                    uploadedMinMip = firstNonZero;
+                }
+                if (!uploadedAny && shouldSeedNeutralGray && desktopDevice && preSeedCount < totalMips) {
+                    (void)pc_compat::srv_backing::UploadNeutralGrayTextureMips(
+                        srvBackingOwner, desktopDevice, &res, actualDesc,
+                        preSeedCount, totalMips - preSeedCount, /*waitReservedTilePool=*/false, semFmt);
+                }
             }
         } else if (shouldSeedNeutralGray && desktopDevice && totalMips > 0u) {
             (void)pc_compat::srv_backing::UploadNeutralGrayTextureMips(
@@ -433,26 +455,45 @@ void UploadInitialUmaCpuContents(
         }
     } else {
         HRESULT upHr = S_FALSE;
+        bool seededNeutralAlready = false;
         if (scarlettTexTotalBytes <= backingBytes) {
             UINT64 probeVa = titleVa;
             bool readable = false;
             pc_compat::srv_backing::ResolveUmaProbeAddressWithAlias(titleVa, layout.totalSizeBytes, probeVa, readable);
             if (readable) {
-                upHr = uploader->UploadTextureNow(
-                    res, scarlettDesc, reinterpret_cast<const void*>(static_cast<UINT_PTR>(probeVa)),
-                    D3D12_RESOURCE_STATE_COMMON, /*skipIfAllZero=*/true, &layout);
+                const bool hasSparseSlice =
+                    (shouldSeedNeutralGray && desktopDevice && !layout.volume && layout.slices > 1u) &&
+                    pc_compat::srv_backing::HasAnyZeroOrUnreadableMipOrSlice(layout, probeVa, 0u, 1u);
+                if (hasSparseSlice) {
+                    (void)pc_compat::srv_backing::UploadNeutralGrayTextureMips(
+                        srvBackingOwner, desktopDevice, &res, actualDesc,
+                        0u, totalMips, /*waitReservedTilePool=*/false, semFmt);
+                    seededNeutralAlready = true;
+                    UINT minUp = UINT_MAX;
+                    bool anyUp = false;
+                    upHr = pc_compat::srv_backing::UploadNonZeroSubresourcesOnly(
+                        *uploader.get(), res, scarlettDesc, layout, probeVa,
+                        0u, 1u, minUp, anyUp);
+                    uploadedAny = SUCCEEDED(upHr) && anyUp;
+                    uploadedMinMip = uploadedAny ? minUp : UINT_MAX;
+                    hasRemainingZeroSubresources = true;
+                } else {
+                    upHr = uploader->UploadTextureNow(
+                        res, scarlettDesc, reinterpret_cast<const void*>(static_cast<UINT_PTR>(probeVa)),
+                        D3D12_RESOURCE_STATE_COMMON, /*skipIfAllZero=*/true, &layout);
+                    uploadedAny = (upHr == S_OK);
+                    uploadedMinMip = uploadedAny ? 0u : UINT_MAX;
+                }
             }
         }
-        uploadedAny = (upHr == S_OK);
-        uploadedMinMip = uploadedAny ? 0u : UINT_MAX;
-        if (!uploadedAny && shouldSeedNeutralGray && desktopDevice) {
+        if (!uploadedAny && !seededNeutralAlready && shouldSeedNeutralGray && desktopDevice) {
             (void)pc_compat::srv_backing::UploadNeutralGrayTextureMips(
                 srvBackingOwner, desktopDevice, &res, actualDesc,
                 0u, totalMips, /*waitReservedTilePool=*/false, semFmt);
         }
     }
 
-    const bool fullUploaded = uploadedAny && uploadedMinMip == 0u;
+    const bool fullUploaded = uploadedAny && uploadedMinMip == 0u && !hasRemainingZeroSubresources;
     if (srvBackingOwner && resourceRegistry &&
         (!fullUploaded || isBcFmt ||
          static_cast<UINT64>(layout.totalSizeBytes) >= pc_compat::srv_backing::kMipOnDemandMinTotalBytes ||
@@ -815,6 +856,72 @@ bool TryPeekRegisteredWithAlias(
 {
     outLookupAddr = titleAddr;
     if (outAliasedAddr) *outAliasedAddr = 0ull;
+
+    // Lock-free per-thread POD cache for buffer peeks keyed on (reg, bufMutEpoch, titleAddr).
+    // Caches misses and already-materialized native buffer hits (never lazy !hasNative proxies
+    // whose native status can change without bumping BufferMutationEpoch).
+    if (dim == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        constexpr size_t kBufPeekSlots = 4096u;
+        constexpr size_t kBufPeekMask = kBufPeekSlots - 1u;
+        struct BufPeekSlot {
+            const pc_compat::ScarlettResourceAddressRegistry* reg = nullptr;
+            uint64_t bufMutEpoch = 0ull;
+            UINT64 titleAddr = 0ull;
+            UINT64 lookupAddr = 0ull;
+            UINT64 aliasedAddr = 0ull;
+            pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
+            bool hit = false;
+        };
+        static thread_local std::unique_ptr<std::array<BufPeekSlot, kBufPeekSlots>> s_tlsBufPeek;
+        const uint64_t curBufEpoch = reg.BufferMutationEpoch();
+        uint64_t h = titleAddr ^ (titleAddr >> 17u);
+        h *= 0xBF58476D1CE4E5B9ull;
+        h ^= h >> 31u;
+        const size_t idx = static_cast<size_t>(h) & kBufPeekMask;
+        if (s_tlsBufPeek) {
+            const auto& slot = (*s_tlsBufPeek)[idx];
+            if (slot.reg == &reg && slot.bufMutEpoch == curBufEpoch && slot.titleAddr == titleAddr) {
+                outLookupAddr = slot.lookupAddr;
+                if (outAliasedAddr) *outAliasedAddr = slot.aliasedAddr;
+                if (slot.hit) {
+                    outMeta = slot.meta;
+                }
+                return slot.hit;
+            }
+        }
+
+        bool hit = reg.TryPeekAnyMetadata(titleAddr, outMeta, dim);
+        UINT64 aliased = 0ull;
+        if (!hit) {
+            aliased = pc_compat::srv_backing::TranslateScarlettUmaAliasCached(titleAddr);
+            if (outAliasedAddr) *outAliasedAddr = aliased;
+            if (aliased != 0ull && aliased != titleAddr && reg.TryPeekAnyMetadata(aliased, outMeta, dim)) {
+                outLookupAddr = aliased;
+                hit = true;
+            }
+        }
+        const bool canCache = !hit ||
+            (outMeta.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && outMeta.hasNative);
+        if (canCache) {
+            if (!s_tlsBufPeek) {
+                s_tlsBufPeek.reset(new (std::nothrow) std::array<BufPeekSlot, kBufPeekSlots>{});
+            }
+            if (s_tlsBufPeek) {
+                auto& dst = (*s_tlsBufPeek)[idx];
+                dst.reg = &reg;
+                dst.bufMutEpoch = curBufEpoch;
+                dst.titleAddr = titleAddr;
+                dst.lookupAddr = outLookupAddr;
+                dst.aliasedAddr = aliased;
+                dst.hit = hit;
+                if (hit) {
+                    dst.meta = outMeta;
+                }
+            }
+        }
+        return hit;
+    }
+
     if (reg.TryPeekAnyMetadata(titleAddr, outMeta, dim)) return true;
     const UINT64 aliased = pc_compat::srv_backing::TranslateScarlettUmaAliasCached(titleAddr);
     if (outAliasedAddr) *outAliasedAddr = aliased;

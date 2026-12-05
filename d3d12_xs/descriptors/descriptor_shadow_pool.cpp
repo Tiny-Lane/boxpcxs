@@ -318,6 +318,10 @@ void ScarlettDescriptorBridge::Heap::DisarmMirrorRoGuardLocked() const noexcept
         }
     }
     mirrorRoBlocks_.clear();
+    mirrorRoUnarmedIndices_.clear();
+    mirrorRoArmedFailCount_ = 0ull;
+    mirrorRoArmedDefCount_ = 0ull;
+    mirrorRoSummaryValid_ = false;
     mirrorRoBasePage_ = 0ull;
     mirrorRoArmedCount_ = 0ull;
     mirrorRoFirstArmedPage_ = 0ull;

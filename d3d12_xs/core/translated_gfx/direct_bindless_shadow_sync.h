@@ -59,6 +59,7 @@ inline constexpr size_t kCleanSlots = 2048u;
 inline constexpr size_t kCleanMask = kCleanSlots - 1u;
 inline constexpr size_t kProbeLen = 8u;
 inline constexpr size_t kListWriteSlots = 8u;
+inline constexpr size_t kDirtyKnownSrcCap = 8u;
 inline constexpr size_t kMetaCacheSlots = 512u;
 inline constexpr size_t kMetaCacheMask = kMetaCacheSlots - 1u;
 
@@ -89,6 +90,9 @@ struct ListWriteState {
     UINT64 recGen = 0ull;
     uint64_t localKnownEp = 1ull;
     uint64_t localDirUavEp = 1ull;
+    std::array<const ID3D12Resource*, kDirtyKnownSrcCap> dirtyKnownSrcs{};
+    uint8_t dirtyKnownCount = 0u;
+    bool dirtyKnownOverflow = false;
 };
 
 struct CachedReadOnlyShadow {
@@ -206,8 +210,39 @@ inline ListWriteState& GetOrCreateListWriteState(
     const size_t idx = (emptyIdx < kListWriteSlots)
         ? emptyIdx
         : (tls.nextListWriteVictim++ & (kListWriteSlots - 1u));
-    tls.listWrites[idx] = ListWriteState{listKey, recGen, 1ull, 1ull};
+    tls.listWrites[idx] = ListWriteState{listKey, recGen, 1ull, 1ull, {}, 0u, false};
     return tls.listWrites[idx];
+}
+
+inline void RecordDirtyKnownSource(ListWriteState& st, const ID3D12Resource* srcRes) noexcept
+{
+    if (!srcRes || st.dirtyKnownOverflow) {
+        return;
+    }
+    for (uint8_t i = 0u; i < st.dirtyKnownCount; ++i) {
+        if (st.dirtyKnownSrcs[i] == srcRes) {
+            return;
+        }
+    }
+    if (st.dirtyKnownCount < kDirtyKnownSrcCap) {
+        st.dirtyKnownSrcs[st.dirtyKnownCount++] = srcRes;
+    } else {
+        st.dirtyKnownOverflow = true;
+    }
+}
+
+[[nodiscard]] inline bool IsDirtyKnownSource(
+    const ListWriteState& st, const ID3D12Resource* srcRes) noexcept
+{
+    if (st.dirtyKnownOverflow) {
+        return true;
+    }
+    for (uint8_t i = 0u; i < st.dirtyKnownCount; ++i) {
+        if (st.dirtyKnownSrcs[i] == srcRes) {
+            return true;
+        }
+    }
+    return false;
 }
 
 [[nodiscard]] inline bool SnapshotTracksSource(
@@ -456,6 +491,13 @@ inline void NoteListDirectBindlessKnownBufWrites(
     }
     auto& st = direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listKey, recGen);
     ++st.localKnownEp;
+    for (size_t i = 0u; i < count; ++i) {
+        if (writtenResources[i] &&
+            (!snapshotMatchesList ||
+             direct_bindless_shadow_detail::SnapshotTracksSource(tls.snapshot, writtenResources[i]))) {
+            direct_bindless_shadow_detail::RecordDirtyKnownSource(st, writtenResources[i]);
+        }
+    }
 }
 
 // Per-command-list direct-bindless buffer UAV write notification: scopes
@@ -513,7 +555,7 @@ try
     const uint64_t directMirrorEp = descriptors->DirectMirrorCacheEpoch();
 
     auto& tls = direct_bindless_shadow_detail::GetTls();
-    const auto& listState = direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listKey, recGen);
+    auto& listState = direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listKey, recGen);
     const uint64_t localKnownEp = listState.localKnownEp;
     const uint64_t localDirUavEp = listState.localDirUavEp;
 
@@ -622,15 +664,36 @@ try
             effEp, refreshedNow);
     };
 
+    const bool onlyLocalKnownChanged =
+        snapshotCurrent &&
+        tls.stamp.listKey == listKey &&
+        tls.stamp.recGen == recGen &&
+        tls.stamp.viewHeap == viewHeap &&
+        tls.stamp.knownBufWriteEpoch == knownEp &&
+        tls.stamp.directBufUavWriteEpoch == dirUavEp &&
+        tls.stamp.localDirUavEp == localDirUavEp &&
+        tls.stamp.rawTwinShadowEpoch == rawTwinEp &&
+        tls.stamp.heapMaterializedEpoch == matEp &&
+        tls.stamp.directMirrorCacheEpoch == directMirrorEp &&
+        !listState.dirtyKnownOverflow;
+
     if (onlyDirUavChanged) {
         for (const size_t idx : tls.snapshot.uavWritableIndices) {
             processShadow(shadows[idx]);
+        }
+    } else if (onlyLocalKnownChanged) {
+        for (const auto& sh : shadows) {
+            if (direct_bindless_shadow_detail::IsDirtyKnownSource(listState, sh.srcRes)) {
+                processShadow(sh);
+            }
         }
     } else {
         for (const auto& sh : shadows) {
             processShadow(sh);
         }
     }
+    listState.dirtyKnownCount = 0u;
+    listState.dirtyKnownOverflow = false;
 
     if (!tls.pendingCopies.empty()) {
         binding_common::RecordBatchedReadOnlyBufferShadowCopies(
