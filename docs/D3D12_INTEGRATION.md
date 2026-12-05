@@ -36,6 +36,8 @@ The dated histories preserve the SDK evidence, exact regression results, and ear
 
 The descriptor mirror determines whether a structured UAV has a separate counter from the resource supplied to `CreateUnorderedAccessView`. A zero counter offset is valid for a present counter. The Compute table scan treats writer coverage as incomplete when an actual counter could be written and tracks the primary buffer's range independently. [Microsoft D3D12 UAV counters](https://learn.microsoft.com/en-us/windows/win32/direct3d12/uav-counters) · [Descriptor scan regression](../d3d12_xs/test_binding_uma_coherency.cpp)
 
+PCSH bit 21 records that a Compute shader performs no store or atomic through its SlotMemory page directory. The runtime still classifies writes through ordinary table, root and direct heap UAVs. It also preserves ordering for page-directory access and fault feedback. Older packages with bit 2 alone retain conservative write coverage. [Runtime Compute access classification](../d3d12_xs/translated/compute_resource_access.h) · [Transcoder PCSH schema](../../vicebox/tools/shader_cache_transcoder/README.md)
+
 ## Command-list recording modules
 
 Command-list, device, queue, descriptor, and UMA subsystems are split into

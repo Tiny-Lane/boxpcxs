@@ -74,9 +74,12 @@ struct ComputeResourceAccess {
     using namespace translated_resource_access;
     using namespace translated_shader_cache;
     const bool rootUav = HasRootUav(plan);
-    const auto stage = ClassifyStageUavAccess(plan.cs, psv, plan.featureMask,
-        plan.memory.Required(), rootUav);
     const uint32_t features = plan.featureMask | plan.cs.featureMask;
+    const bool slotMemory = plan.memory.Required() || (features & kFeatSlotMemory) != 0u;
+    constexpr uint32_t kSlotMemoryReadProof = kFeatSlotMemory | kFeatSlotMemoryReadOnly;
+    const bool slotMemoryReadOnly = (plan.cs.featureMask & kSlotMemoryReadProof) == kSlotMemoryReadProof;
+    const auto stage = ClassifyStageUavAccess(plan.cs, psv, plan.featureMask,
+        slotMemory, rootUav, slotMemoryReadOnly);
     const bool stageHasPrecise = HasPreciseDirectHeapClass(plan.cs.featureMask);
     const bool planHasPrecise =
         !stageHasPrecise && plan.cs.featureMask == 0u && HasPreciseDirectHeapClass(plan.featureMask);
@@ -85,19 +88,16 @@ struct ComputeResourceAccess {
     const bool directHeapUav = preciseDirectHeap
         ? UsesDirectResourceHeapUav(directFeatures)
         : (psv.hasDirectHeapOp || (features & kFeatDirectHeap) != 0u);
-    const bool forcedOpaque =
-        plan.memory.Required() || (features & kFeatSlotMemory) != 0u ||
-        !psv.parsed || psv.dxilOpsInvalid;
+    const bool missingReflection = !psv.parsed || psv.dxilOpsInvalid;
     const bool rootIndexedUav = (psv.uavCount != 0u || preciseDirectHeap) &&
         (plan.cs.HasRootIndexedViews() || (features & kFeatRootIndexedViews) != 0u);
     const bool mayAccessUav = stage.writes.Any() || psv.uavCount != 0u || rootUav || directHeapUav;
-    // Pure read-only compute shaders never require global UAV ordering barriers even
-    // when lowered through SM6.6 descriptor-heap indexing, unless SLOT_MEMORY/unparsed
-    // forces fail-closed ordering.
-    const bool opaqueOrdering = forcedOpaque ||
+    // SlotMemory reads still use GPU-writable views and can write internal
+    // fault feedback. Keep ordering conservative even with a title read proof.
+    const bool opaqueOrdering = slotMemory || missingReflection ||
         (mayAccessUav && (directHeapUav || rootIndexedUav || stage.opaque));
-    const bool opaqueBufWrite = (stage.opaqueBuffer || forcedOpaque) && stage.writes.buffer;
-    const bool opaqueTexWrite = (stage.opaqueTexture || forcedOpaque) && stage.writes.texture;
+    const bool opaqueBufWrite = stage.opaqueBuffer && stage.writes.buffer;
+    const bool opaqueTexWrite = stage.opaqueTexture && stage.writes.texture;
     return {stage.writes.Any(), opaqueBufWrite || opaqueTexWrite,
         stage.writes.buffer, opaqueBufWrite,
         stage.writes.texture, opaqueTexWrite,

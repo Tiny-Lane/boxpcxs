@@ -788,6 +788,20 @@ static bool TestPreciseDirectHeapClassification(const std::vector<uint8_t>& base
          !tableUavAccess.NeedsGlobalBarrier(false, false, false) &&
          tableUavAccess.NeedsGlobalBarrier(false, true, false) && ok;
 
+    // SlotMemory page reads with an ordinary table UAV still require ordering,
+    // while only the table descriptors can contribute title writes.
+    auto readPagesPlan = tableUavPlan;
+    readPagesPlan.cs.featureMask |= kFeatSlotMemory | kFeatSlotMemoryReadOnly;
+    const auto readPages = ClassifyComputeResourceAccess(readPagesPlan, tableUavPsv);
+    ok = readPages.mayWriteBufferUav && !readPages.HasUnknownBufferWrites(false, false) &&
+         readPages.HasUnknownBufferWrites(true, false) && readPages.opaqueUavOrdering &&
+         readPages.NeedsGlobalBarrier(false, false, false) && ok;
+    readPagesPlan.cs.featureMask &= ~kFeatSlotMemoryReadOnly;
+    ok = ClassifyComputeResourceAccess(readPagesPlan, tableUavPsv).HasUnknownBufferWrites(false, false) && ok;
+    readPagesPlan.cs.featureMask |= kFeatSlotMemoryReadOnly | kFeatDirectResourceHeapUav |
+        kFeatDirectResourceHeapBufferUav;
+    ok = ClassifyComputeResourceAccess(readPagesPlan, tableUavPsv).HasUnknownBufferWrites(false, false) && ok;
+
     // Same shader WITHOUT a bound table or PSV UAV or root UAV must fail closed (opaque).
     tableUavPlan.cs.userData.clear();
     const auto unreflectedAccess = ClassifyComputeResourceAccess(tableUavPlan, tableUavPsv);

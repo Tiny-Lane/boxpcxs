@@ -32,11 +32,12 @@ template<class Plan>
     const ComputePsv0Counts& psv,
     uint32_t planFeatures,
     bool slotMemory,
-    bool rootUav) noexcept
+    bool rootUav,
+    bool slotMemoryReadOnly = false) noexcept
 {
     using namespace translated_shader_cache;
     const auto features = stage.featureMask | planFeatures;
-    if (slotMemory || (features & kFeatSlotMemory) != 0u ||
+    if (((slotMemory || (features & kFeatSlotMemory) != 0u) && !slotMemoryReadOnly) ||
         !psv.parsed || psv.dxilOpsInvalid) {
         return {{true, true}, true, true, true};
     }

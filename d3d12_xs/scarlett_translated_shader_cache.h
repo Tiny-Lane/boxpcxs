@@ -141,6 +141,8 @@ inline constexpr uint32_t kFeatDirectResourceHeapBufferUav   = 1u << 17u;
 inline constexpr uint32_t kFeatDirectResourceHeapTextureUav  = 1u << 18u;
 inline constexpr uint32_t kFeatSlotViewAddresses             = 1u << 19u;
 inline constexpr uint32_t kFeatHwRtRayQuery                  = 1u << 20u;
+// Compute lowering proved that SlotMemory is only used to read title pages.
+inline constexpr uint32_t kFeatSlotMemoryReadOnly            = 1u << 21u;
 inline constexpr uint32_t kResourceKindDirectHeapBits =
     kFeatDirectResourceHeapBufferRead | kFeatDirectResourceHeapTextureRead |
     kFeatDirectResourceHeapBufferUav | kFeatDirectResourceHeapTextureUav;
@@ -156,7 +158,7 @@ inline constexpr uint32_t kKnownPcshFeatures = kFeatSlotStrides | kFeatSlotTable
     kFeatSlotMemory | kFeatSpecialUserData | kFeatRootIndexedViews | kFeatDirectHeap |
     kFeatStaticSamplers | kFeatRootDescriptors | kFeatWaveOps | kFeatHalfViews |
     kFeatBvhEmptyBranch | kPreciseDirectHeapFeatureBits | kFeatSlotViewAddresses |
-    kFeatHwRtRayQuery;
+    kFeatHwRtRayQuery | kFeatSlotMemoryReadOnly;
 
 // Features requiring auxiliary host buffers not yet wired in the standard fast path.
 inline constexpr uint32_t kDefaultRejectFeatureMask =
