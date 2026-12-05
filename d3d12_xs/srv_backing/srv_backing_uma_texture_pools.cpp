@@ -1373,11 +1373,50 @@ void RefreshFullRangeUmaTextureCoherency(
         curLo != cohEntry.digestLo || curHi != cohEntry.digestHi;
     if (needsReupload) {
         HRESULT hr = E_FAIL;
-        if (reuploadFn) {
+        UINT uploadedMinMip = 0u;
+        const bool isProdUploader = (reuploadFn == &ScarlettUmaUploader::UploadTextureCallback && reuploadCtx != nullptr);
+        // Protect neutral-gray-seeded zero top mips on multi-mip textures whose top mips
+        // have not been populated yet: upload ONLY [firstNonZeroMip .. mipLevels) and keep
+        // minUploadedMip = firstNonZeroMip until mip 0 actually receives non-zero bytes.
+        if (isProdUploader && cohEntry.minUploadedMip > 0u && cohEntry.resolvedScarlettDesc.MipLevels > 1u) {
+            ScarlettTextureLayout fullLayout{};
+            if (ComputeScarlettTextureLayout(cohEntry.resolvedScarlettDesc, fullLayout) == S_OK &&
+                fullLayout.mipLevels > 1u) {
+                UINT firstNonZero = 0u;
+                const bool hasAnyNonZero = FindFirstNonZeroCommittedBaseMip(
+                    fullLayout, cohEntry.resolvedScarlettDesc.Dimension,
+                    cohEntry.resolvedScarlettDesc.Width, cohEntry.resolvedScarlettDesc.Height,
+                    IsBlockCompressedFormat(cohEntry.resolvedScarlettDesc.Format),
+                    probeVa, 0u, firstNonZero, nullptr, /*alignBaseMipForClamp=*/false);
+                if (!hasAnyNonZero) {
+                    if ((curCohFrame && curCohFrame != cohEntry.lastCheckedFrame) ||
+                        (curXcrdapiEpoch != UINT64_MAX && curXcrdapiEpoch != cohEntry.xcrdapiWriteEpoch)) {
+                        UmaTextureCoherencyCache::Instance().NoteCheckedFrame(&tex, curCohFrame, curXcrdapiEpoch);
+                    }
+                    return;
+                }
+                if (firstNonZero > 0u) {
+                    if (firstNonZero < cohEntry.minUploadedMip || forceReuploadOnDirty || !cohEntry.hasDigest ||
+                        curLo != cohEntry.digestLo || curHi != cohEntry.digestHi) {
+                        hr = UploadPlacedTextureMipRangeNow(
+                            *static_cast<ScarlettUmaUploader*>(reuploadCtx), tex, cohEntry.resolvedScarlettDesc,
+                            fullLayout, probeVa, firstNonZero, fullLayout.mipLevels, !cohEntry.uploaded);
+                        uploadedMinMip = firstNonZero;
+                    } else {
+                        if ((curCohFrame && curCohFrame != cohEntry.lastCheckedFrame) ||
+                            (curXcrdapiEpoch != UINT64_MAX && curXcrdapiEpoch != cohEntry.xcrdapiWriteEpoch)) {
+                            UmaTextureCoherencyCache::Instance().NoteCheckedFrame(&tex, curCohFrame, curXcrdapiEpoch);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        if (hr == E_FAIL && reuploadFn) {
             hr = reuploadFn(reuploadCtx, device, tex, cohEntry.resolvedScarlettDesc,
                             reinterpret_cast<const void*>(static_cast<UINT_PTR>(probeVa)));
             if (cohEntry.uploaded && hr == S_FALSE) {
-                hr = (reuploadFn == &ScarlettUmaUploader::UploadTextureCallback && reuploadCtx)
+                hr = isProdUploader
                     ? static_cast<ScarlettUmaUploader*>(reuploadCtx)->UploadTextureNow(
                           tex, cohEntry.resolvedScarlettDesc, reinterpret_cast<const void*>(static_cast<UINT_PTR>(probeVa)),
                           D3D12_RESOURCE_STATE_COMMON, false)
@@ -1386,8 +1425,9 @@ void RefreshFullRangeUmaTextureCoherency(
         }
         if (SUCCEEDED(hr)) {
             if (outReuploaded) *outReuploaded = (hr == S_OK);
+            const UINT recordedMinMip = (hr == S_OK) ? uploadedMinMip : (std::max)(minResidentMip, uploadedMinMip);
             UmaTextureCoherencyCache::Instance().UpdateIfPresent(
-                &tex, true, curLo, curHi, (hr == S_OK) ? 0u : minResidentMip,
+                &tex, true, curLo, curHi, recordedMinMip,
                 (hr == S_OK || cohEntry.uploaded), curCohFrame, curXcrdapiEpoch);
         }
     } else if ((curCohFrame && curCohFrame != cohEntry.lastCheckedFrame) ||

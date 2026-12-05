@@ -1,5 +1,9 @@
 #include "../scarlett_descriptor_bridge.h"
 #include "../uma_upload/uma_upload_memory.h"
+#include "../srv_backing/srv_backing_layout.h"
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 namespace pc_compat {
 
@@ -1658,9 +1662,77 @@ HRESULT ScarlettDescriptorBridge::RestageCbv(UINT64 srcAddr, UINT srcSize,
     return StageUnalignedCbvToScratch(srcAddr, srcSize, outDesc, outSnapshot) ? S_OK : E_FAIL;
 }
 
-uint64_t ScarlettDescriptorBridge::HashCbvTitleBytes(UINT64 titleAddr, UINT titleSize) noexcept
+namespace {
+
+static bool SehHashCbvSpan(const uint8_t* ptr, UINT n, uint64_t& h0, uint64_t& h1) noexcept
 {
-    if (titleAddr == 0ull || titleSize == 0u) {
+    __try {
+        UINT p = 0u;
+#if defined(_M_X64) || defined(__x86_64__)
+        if (n >= 64u) {
+            __m128i v0 = _mm_set_epi64x(static_cast<long long>(h1), static_cast<long long>(h0));
+            __m128i v1 = _mm_set_epi64x(
+                static_cast<long long>(h0 ^ 0xD6E8FEB86659FD93ull),
+                static_cast<long long>(h1 ^ 0xA0761D6478BD642Full));
+            __m128i v2 = _mm_set_epi64x(
+                static_cast<long long>(h0 ^ 0x243F6A8885A308D3ull),
+                static_cast<long long>(h1 ^ 0x13198A2E03707344ull));
+            __m128i v3 = _mm_set_epi64x(
+                static_cast<long long>(h1 ^ 0xA4093822299F31D0ull),
+                static_cast<long long>(h0 ^ 0x082EFA98EC4E6C89ull));
+            for (; p + 64u <= n; p += 64u) {
+                const __m128i d0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + p + 0u));
+                const __m128i d1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + p + 16u));
+                const __m128i d2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + p + 32u));
+                const __m128i d3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + p + 48u));
+                v0 = _mm_add_epi64(_mm_xor_si128(v0, d0), _mm_srli_epi64(v0, 29));
+                v1 = _mm_add_epi64(_mm_xor_si128(v1, d1), _mm_slli_epi64(v1, 17));
+                v2 = _mm_add_epi64(_mm_xor_si128(v2, d2), _mm_srli_epi64(v2, 31));
+                v3 = _mm_add_epi64(_mm_xor_si128(v3, d3), _mm_slli_epi64(v3, 23));
+                v0 = _mm_xor_si128(v0, _mm_shuffle_epi32(d2, _MM_SHUFFLE(1, 0, 3, 2)));
+                v1 = _mm_xor_si128(v1, _mm_shuffle_epi32(d3, _MM_SHUFFLE(2, 3, 0, 1)));
+            }
+            uint64_t lanes[8]{};
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(lanes + 0u), v0);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(lanes + 2u), v1);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(lanes + 4u), v2);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(lanes + 6u), v3);
+            h0 = std::rotl(h0 ^ lanes[0] ^ lanes[2] ^ lanes[4] ^ lanes[6], 27) * 0x9E3779B185EBCA87ull;
+            h1 = std::rotl(h1 + (lanes[1] ^ lanes[3] ^ lanes[5] ^ lanes[7]), 29) * 0xC2B2AE3D27D4EB4Full;
+        }
+#endif
+        for (; p + 16u <= n; p += 16u) {
+            uint64_t w0 = 0ull, w1 = 0ull;
+            std::memcpy(&w0, ptr + p, 8u);
+            std::memcpy(&w1, ptr + p + 8u, 8u);
+            h0 = std::rotl(h0 ^ w0, 27) * 0x9E3779B185EBCA87ull;
+            h1 = std::rotl(h1 + w1, 29) * 0xC2B2AE3D27D4EB4Full;
+        }
+        if (p < n) {
+            uint64_t tail0 = 0ull, tail1 = 0ull;
+            const UINT rem = n - p;
+            std::memcpy(&tail0, ptr + p, (std::min)(rem, 8u));
+            if (rem > 8u) {
+                std::memcpy(&tail1, ptr + p + 8u, rem - 8u);
+            }
+            h0 = std::rotl(h0 ^ tail0, 27) * 0x9E3779B185EBCA87ull;
+            h1 = std::rotl(h1 + tail1, 29) * 0xC2B2AE3D27D4EB4Full;
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+} // namespace
+
+uint64_t ScarlettDescriptorBridge::HashCbvTitleBytes(
+    UINT64 titleAddr, UINT titleSize, bool* outUsedAlias) noexcept
+{
+    if (outUsedAlias) {
+        *outUsedAlias = false;
+    }
+    if (titleAddr < 0x10000ull || titleSize == 0u) {
         return 0ull;
     }
     constexpr UINT kMaxCbvBytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u;
@@ -1668,45 +1740,123 @@ uint64_t ScarlettDescriptorBridge::HashCbvTitleBytes(UINT64 titleAddr, UINT titl
     if (titleAddr > UINT64_MAX - copySize) {
         return 0ull;
     }
-    constexpr UINT kChunkBytes = 4096u;
-    uint8_t chunk[kChunkBytes];
-    UINT64 srcBase = titleAddr;
-    uint64_t h0 = 0x9E3779B97F4A7C15ull ^ uint64_t{copySize};
-    uint64_t h1 = 0xBF58476D1CE4E5B9ull ^ titleAddr;
-    for (UINT off = 0u; off < copySize; off += kChunkBytes) {
-        const UINT n = (std::min)(kChunkBytes, copySize - off);
-        if (!descriptor_bridge_detail::SehCopyMemory(
-                chunk, reinterpret_cast<const void*>(static_cast<uintptr_t>(srcBase + off)), n)) {
-            if (off == 0u) {
-                const UINT64 alias = TranslateScarlettUmaAlias(titleAddr);
-                if (alias != 0ull && alias != titleAddr && alias <= UINT64_MAX - copySize &&
-                    descriptor_bridge_detail::SehCopyMemory(
-                        chunk, reinterpret_cast<const void*>(static_cast<uintptr_t>(alias)), n)) {
-                    srcBase = alias;
-                } else {
+    const uint64_t initH0 = 0x9E3779B97F4A7C15ull ^ uint64_t{copySize};
+    const uint64_t initH1 = 0xBF58476D1CE4E5B9ull ^ titleAddr;
+    uint64_t h0 = initH0;
+    uint64_t h1 = initH1;
+    const UINT64 lastAddr = titleAddr + UINT64{copySize} - 1ull;
+
+    // Pre-translate GPU-alias and reject uncommitted XMem pages via TLS cache
+    // BEFORE reading so GPU-alias or freed CBVs never trigger kernel SEH faults.
+    srv_backing::uma_page_cache_detail::PageQueryResult firstRes{};
+    if (srv_backing::uma_page_cache_detail::QueryUmaPageCached(titleAddr, /*allow4kLookup=*/true, firstRes)) {
+        if (firstRes.state == MEM_RESERVE) {
+            return 0ull;
+        }
+        const bool singleCachedPage = firstRes.coversFull64k
+            ? ((titleAddr >> 16u) == (lastAddr >> 16u))
+            : ((titleAddr >> 12u) == (lastAddr >> 12u));
+        if (singleCachedPage) {
+            const UINT64 cpuAddr = (firstRes.state == MEM_COMMIT)
+                ? static_cast<UINT64>(static_cast<INT64>(titleAddr) + firstRes.cpuDelta)
+                : titleAddr;
+            if (cpuAddr < 0x10000ull || cpuAddr > UINT64_MAX - copySize) {
+                return 0ull;
+            }
+            if (outUsedAlias && cpuAddr != titleAddr) {
+                *outUsedAlias = true;
+            }
+            if (!SehHashCbvSpan(
+                    reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(cpuAddr)), copySize, h0, h1)) {
+                return 0ull;
+            }
+        } else {
+            // Multi-page CBV: verify all pages are committed and check if cpuDelta is uniform.
+            bool uniformDelta = true;
+            const DWORD baseState = firstRes.state;
+            const INT64 baseDelta = (baseState == MEM_COMMIT) ? firstRes.cpuDelta : 0ll;
+            UINT64 cur = titleAddr;
+            while (cur <= lastAddr) {
+                srv_backing::uma_page_cache_detail::PageQueryResult pgRes{};
+                if (!srv_backing::uma_page_cache_detail::QueryUmaPageCached(cur, /*allow4kLookup=*/true, pgRes)) {
+                    uniformDelta = false;
+                    break;
+                }
+                if (pgRes.state == MEM_RESERVE) {
                     return 0ull;
+                }
+                const INT64 d = (pgRes.state == MEM_COMMIT) ? pgRes.cpuDelta : 0ll;
+                if (pgRes.state != baseState || d != baseDelta) {
+                    uniformDelta = false;
+                }
+                const UINT64 stepMask = pgRes.coversFull64k ? 0xFFFFull : 0xFFFull;
+                const UINT64 nextPage = (cur | stepMask) + 1ull;
+                if (nextPage <= cur) break;
+                cur = nextPage;
+            }
+            if (uniformDelta) {
+                const UINT64 cpuAddr = (baseState == MEM_COMMIT)
+                    ? static_cast<UINT64>(static_cast<INT64>(titleAddr) + baseDelta)
+                    : titleAddr;
+                if (cpuAddr < 0x10000ull || cpuAddr > UINT64_MAX - copySize) {
+                    return 0ull;
+                }
+                if (outUsedAlias && cpuAddr != titleAddr) {
+                    *outUsedAlias = true;
+                }
+                if (!SehHashCbvSpan(
+                        reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(cpuAddr)), copySize, h0, h1)) {
+                    return 0ull;
+                }
+            } else {
+                UINT off = 0u;
+                while (off < copySize) {
+                    const UINT64 curAddr = titleAddr + UINT64{off};
+                    srv_backing::uma_page_cache_detail::PageQueryResult pgRes{};
+                    UINT64 cpuChunk = curAddr;
+                    UINT chunkLen = copySize - off;
+                    if (srv_backing::uma_page_cache_detail::QueryUmaPageCached(curAddr, /*allow4kLookup=*/true, pgRes)) {
+                        if (pgRes.state == MEM_RESERVE) {
+                            return 0ull;
+                        }
+                        const UINT64 stepMask = pgRes.coversFull64k ? 0xFFFFull : 0xFFFull;
+                        const UINT64 remInPage = ((curAddr | stepMask) - curAddr) + 1ull;
+                        if (remInPage < UINT64{chunkLen}) {
+                            chunkLen = static_cast<UINT>(remInPage);
+                        }
+                        if (pgRes.state == MEM_COMMIT) {
+                            cpuChunk = static_cast<UINT64>(static_cast<INT64>(curAddr) + pgRes.cpuDelta);
+                        }
+                    }
+                    if (cpuChunk < 0x10000ull || cpuChunk > UINT64_MAX - chunkLen) {
+                        return 0ull;
+                    }
+                    if (outUsedAlias && cpuChunk != curAddr) {
+                        *outUsedAlias = true;
+                    }
+                    if (!SehHashCbvSpan(
+                            reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(cpuChunk)), chunkLen, h0, h1)) {
+                        return 0ull;
+                    }
+                    off += chunkLen;
+                }
+            }
+        }
+    } else {
+        if (!SehHashCbvSpan(
+                reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(titleAddr)), copySize, h0, h1)) {
+            const UINT64 alias = TranslateScarlettUmaAlias(titleAddr);
+            h0 = initH0;
+            h1 = initH1;
+            if (alias >= 0x10000ull && alias != titleAddr && alias <= UINT64_MAX - copySize &&
+                SehHashCbvSpan(
+                    reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(alias)), copySize, h0, h1)) {
+                if (outUsedAlias) {
+                    *outUsedAlias = true;
                 }
             } else {
                 return 0ull;
             }
-        }
-        UINT p = 0u;
-        for (; p + 16u <= n; p += 16u) {
-            uint64_t w0 = 0ull, w1 = 0ull;
-            std::memcpy(&w0, chunk + p, 8u);
-            std::memcpy(&w1, chunk + p + 8u, 8u);
-            h0 = std::rotl(h0 ^ w0, 27) * 0x9E3779B185EBCA87ull;
-            h1 = std::rotl(h1 + w1, 29) * 0xC2B2AE3D27D4EB4Full;
-        }
-        if (p < n) {
-            uint64_t tail0 = 0ull, tail1 = 0ull;
-            const UINT rem = n - p;
-            std::memcpy(&tail0, chunk + p, (std::min)(rem, 8u));
-            if (rem > 8u) {
-                std::memcpy(&tail1, chunk + p + 8u, rem - 8u);
-            }
-            h0 = std::rotl(h0 ^ tail0, 27) * 0x9E3779B185EBCA87ull;
-            h1 = std::rotl(h1 + tail1, 29) * 0xC2B2AE3D27D4EB4Full;
         }
     }
     const uint64_t out = SplitMix64(h0 ^ SplitMix64(h1));

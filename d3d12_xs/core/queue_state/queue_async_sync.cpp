@@ -2543,6 +2543,19 @@ HRESULT QueueWritebackTimeline::ReadbackOrderGuard::Prepare(
         Point waitPoint;
         for (const auto& item : pending) {
             if (item.device.Get() != next.device.Get()) continue;
+            // Same-queue overlapping readbacks execute and publish strictly in
+            // FIFO order on that queue's single submission/retirement timeline;
+            // only cross-queue overlaps or arena-upload consumers need a CPU wait.
+            if (!consumesArenaUploads &&
+                next.point.fence != nullptr &&
+                item.point.fence.Get() == next.point.fence.Get()) {
+                if (FAILED(item.error)) {
+                    const HRESULT error = item.error;
+                    lock.unlock();
+                    return error;
+                }
+                continue;
+            }
             bool overlaps = consumesArenaUploads;
             size_t a = 0, b = 0;
             while (!overlaps && a < item.ranges.size() && b < next.ranges.size()) {

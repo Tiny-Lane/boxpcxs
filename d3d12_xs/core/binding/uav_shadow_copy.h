@@ -2,6 +2,8 @@
 
 #include "../../scarlett_descriptor_bridge.h"
 
+#include <vector>
+
 namespace pc_compat::binding_common {
 
 struct BindingCacheVersion {
@@ -100,6 +102,101 @@ inline void RecordBufferShadowCopy(
     barriers[0] = transition(shadow, shadowCopyState, shadowAfter);
     if (transitionSource) barriers[1] = transition(source, sourceCopyState, sourceState);
     desktop->ResourceBarrier(count, barriers);
+}
+
+struct PendingReadOnlyBufferShadowCopy {
+    ID3D12Resource* shadow = nullptr;
+    ID3D12Resource* source = nullptr;
+    UINT64 srcOffset = 0ull;
+    UINT64 bytes = 0ull;
+    D3D12_RESOURCE_STATES sourceState = D3D12_RESOURCE_STATE_COMMON;
+};
+
+// Records a batch of read-only buffer shadow copies (source -> shadow) with:
+// - At most one global UAV barrier before copies when any source may have
+//   pending UAV writes (flushing deferred compute/graphics UAV visibility).
+// - Deduplicated source and shadow transitions packed into one pre-copy and
+//   one post-copy ResourceBarrier call, avoiding duplicate transition hazards
+//   when multiple shadows alias slices of the same source arena.
+inline void RecordBatchedReadOnlyBufferShadowCopies(
+    ID3D12GraphicsCommandList* desktop,
+    const PendingReadOnlyBufferShadowCopy* copies,
+    size_t count,
+    bool needUavBarrier,
+    std::vector<D3D12_RESOURCE_BARRIER>& preBarriers,
+    std::vector<D3D12_RESOURCE_BARRIER>& postBarriers) noexcept
+{
+    if (!desktop || !copies || count == 0u) {
+        return;
+    }
+    preBarriers.clear();
+    postBarriers.clear();
+
+    const auto hasTransitionFor = [](const std::vector<D3D12_RESOURCE_BARRIER>& barriers,
+                                     ID3D12Resource* res) noexcept -> bool {
+        for (const auto& b : barriers) {
+            if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
+                b.Transition.pResource == res) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto makeTransition = [](ID3D12Resource* res, D3D12_RESOURCE_STATES before,
+                                   D3D12_RESOURCE_STATES after) noexcept {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+        return b;
+    };
+
+    try {
+        preBarriers.reserve(count * 2u + (needUavBarrier ? 1u : 0u));
+        postBarriers.reserve(count * 2u);
+        if (needUavBarrier) {
+            D3D12_RESOURCE_BARRIER uav{};
+            uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            uav.UAV.pResource = nullptr;
+            preBarriers.push_back(uav);
+        }
+        for (size_t i = 0u; i < count; ++i) {
+            const auto& c = copies[i];
+            if (!c.shadow || !c.source || c.shadow == c.source || c.bytes == 0ull) {
+                continue;
+            }
+            if (!hasTransitionFor(preBarriers, c.shadow)) {
+                preBarriers.push_back(makeTransition(
+                    c.shadow, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
+                postBarriers.push_back(makeTransition(
+                    c.shadow, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON));
+            }
+            if ((c.sourceState & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0 &&
+                !hasTransitionFor(preBarriers, c.source)) {
+                preBarriers.push_back(makeTransition(
+                    c.source, c.sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE));
+                postBarriers.push_back(makeTransition(
+                    c.source, D3D12_RESOURCE_STATE_COPY_SOURCE, c.sourceState));
+            }
+        }
+    } catch (...) {
+        preBarriers.clear();
+        postBarriers.clear();
+        return;
+    }
+
+    if (!preBarriers.empty()) {
+        desktop->ResourceBarrier(static_cast<UINT>(preBarriers.size()), preBarriers.data());
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        const auto& c = copies[i];
+        if (!c.shadow || !c.source || c.shadow == c.source || c.bytes == 0ull) {
+            continue;
+        }
+        desktop->CopyBufferRegion(c.shadow, 0ull, c.source, c.srcOffset, c.bytes);
+    }
+    if (!postBarriers.empty()) {
+        desktop->ResourceBarrier(static_cast<UINT>(postBarriers.size()), postBarriers.data());
+    }
 }
 
 } // namespace pc_compat::binding_common

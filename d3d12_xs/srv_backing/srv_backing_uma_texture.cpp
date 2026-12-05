@@ -917,25 +917,35 @@ struct UmaTextureLifecycleHelper {
         }
         const bool isProdUploader =
             (req.customUploader == &ScarlettUmaUploader::UploadTextureCallback && req.customCtx != nullptr);
+        const bool isYCbCrChromaFmt =
+            req.createFmt == DXGI_FORMAT_R8G8_TYPELESS ||
+            req.createFmt == DXGI_FORMAT_R8G8_UNORM ||
+            req.createFmt == DXGI_FORMAT_R16G16_TYPELESS ||
+            req.createFmt == DXGI_FORMAT_R16G16_UNORM;
         const bool canClampByContent =
             IsMipOnDemandEnabled() && isStreamingCandidate &&
             (!req.clampOnlyForProductionUploader || isProdUploader);
+        const bool shouldProbeZeroHeadMips =
+            anyMipMapped && req.layout.mipLevels > 1u &&
+            (canClampByContent || (isProdUploader && (isBcCreateFmt || isYCbCrChromaFmt)));
         UINT exactNonZeroMip = allocatedBaseMip;
         bool allCommittedMipsZero = false;
-        if (anyMipMapped && canClampByContent) {
+        if (shouldProbeZeroHeadMips) {
             UINT nonZeroBase = allocatedBaseMip;
             if (FindFirstNonZeroCommittedBaseMip(
                     req.layout, req.expectedDim, req.resWidth, req.resHeight, isBcCreateFmt,
                     readableAddr, allocatedBaseMip, nonZeroBase, nullptr, /*alignBaseMipForClamp=*/false)) {
                 exactNonZeroMip = nonZeroBase;
-                UINT clampedBase = nonZeroBase;
-                while (clampedBase > allocatedBaseMip &&
-                       !IsValidBaseMipForFormat(req.expectedDim, req.resWidth, req.resHeight, clampedBase, isBcCreateFmt)) {
-                    --clampedBase;
-                }
-                if (clampedBase > allocatedBaseMip) {
-                    allocatedBaseMip = clampedBase;
-                    heldBytes = ComputeHeldBytesForBaseMip(req.layout, clampedBase);
+                if (canClampByContent) {
+                    UINT clampedBase = nonZeroBase;
+                    while (clampedBase > allocatedBaseMip &&
+                           !IsValidBaseMipForFormat(req.expectedDim, req.resWidth, req.resHeight, clampedBase, isBcCreateFmt)) {
+                        --clampedBase;
+                    }
+                    if (clampedBase > allocatedBaseMip) {
+                        allocatedBaseMip = clampedBase;
+                        heldBytes = ComputeHeldBytesForBaseMip(req.layout, clampedBase);
+                    }
                 }
             } else {
                 allCommittedMipsZero = true;
@@ -985,9 +995,6 @@ struct UmaTextureLifecycleHelper {
         const D3D12_RESOURCE_DESC nativeDesc = MakeUmaNativeTextureDesc(
             req.expectedDim, req.resWidth, req.resHeight, req.resDepthOrArray, req.effectiveMips, req.createFmt);
 
-        const bool isYCbCrChromaFmt =
-            req.createFmt == DXGI_FORMAT_R8G8_TYPELESS ||
-            req.createFmt == DXGI_FORMAT_R8G8_UNORM;
         const bool shouldSeedNeutralGrayIfEmpty =
             isReservedStreaming ||
             isStreamingCandidate ||
@@ -1004,6 +1011,7 @@ struct UmaTextureLifecycleHelper {
         const DXGI_FORMAT neutralGraySemFmt =
             ResolveNeutralGraySemanticHint(req.viewFmt, req.resolvedScarlettDesc.Format);
         if (tryReservedPath) {
+            EnsureReservedTileAsyncSubmitHook();
             const UINT desiredInitBase = (isReservedStreaming || allCommittedMipsZero) ? UINT_MAX : exactNonZeroMip;
             Microsoft::WRL::ComPtr<ID3D12Resource> reservedTex;
             UINT mappedBaseMip = 0u, tailBaseMip = 0u;
@@ -1818,10 +1826,16 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                             fullDigest, !cohEntry.uploaded || xcrdapiDirty, effectiveFrame, curXcrdapiEpoch,
                             upFn, upCtx, &didReupload);
                         if (didReupload) {
-                            if (IsStreamingCandidateTexture(fullLayout, cohEntry.totalBytes) && !entry.postUploadWatch) {
-                                advancePostUploadWatch(cachedTexRef.Get(), true);
-                            } else {
-                                srv_backing::UmaStreamingRecheckRegistry::Instance().EraseByResource(cachedTexRef.Get());
+                            srv_backing::UmaTextureCoherencyEntry postCoh{};
+                            const bool fullyPopulated =
+                                !srv_backing::UmaTextureCoherencyCache::Instance().Lookup(cachedTexRef.Get(), postCoh) ||
+                                (postCoh.uploaded && postCoh.minUploadedMip <= targetBaseMip);
+                            if (fullyPopulated) {
+                                if (IsStreamingCandidateTexture(fullLayout, cohEntry.totalBytes) && !entry.postUploadWatch) {
+                                    advancePostUploadWatch(cachedTexRef.Get(), true);
+                                } else {
+                                    srv_backing::UmaStreamingRecheckRegistry::Instance().EraseByResource(cachedTexRef.Get());
+                                }
                             }
                             ++outTelemetry.upgrades;
                             ++upgradesDone;
@@ -1898,7 +1912,13 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
         const UINT64 liveBytes = LiveUmaTextureBytes();
         const bool overCap = dynamicCap >= kMaxSingleUmaTextureBytes && liveBytes > dynamicCap;
         constexpr UINT64 kNonLocalSpillTrigger = 768ull << 20u, kSoftTarget = 1024ull << 20u, kSpillStep = 64ull << 20u;
-        const bool nonLocalSpillTrim = !snap.isUma && snap.dxgiNonLocalUsageBytes >= kNonLocalSpillTrigger && liveBytes > kSoftTarget;
+        const bool localVramNearBudget =
+            snap.dxgiLocalBudgetBytes > 0ull &&
+            snap.dxgiLocalUsageBytes >= (snap.dxgiLocalBudgetBytes - (snap.dxgiLocalBudgetBytes / 10ull));
+        const UINT64 nonLocalSpillThreshold = snap.liveStagingL0Bytes + kNonLocalSpillTrigger;
+        const bool nonLocalSpillTrim =
+            !snap.isUma && localVramNearBudget &&
+            snap.dxgiNonLocalUsageBytes >= nonLocalSpillThreshold && liveBytes > kSoftTarget;
         if (plan.shouldTrimColdSrv || overCap || nonLocalSpillTrim) {
             const UINT64 spillTarget = (std::max)(kSoftTarget, liveBytes > kSpillStep ? (liveBytes - kSpillStep) : 0ull);
             UINT64 target = plan.shouldTrimColdSrv ? plan.targetSrvTexBytes

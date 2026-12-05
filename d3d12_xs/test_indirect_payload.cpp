@@ -1,7 +1,10 @@
 #include "translated/translated_indirect_clamp.h"
 #include "translated/compute_resource_access.h"
 #include "translated/graphics_resource_access.h"
+#include "core/binding/root_buffer_range.h"
+#include "core/translated_gfx/direct_bindless_shadow_sync.h"
 #include "core/translated_gfx/gbuffer_pipeline_diag.h"
+#include "scarlett_gpu_written_tracker.h"
 
 #include <array>
 #include <bit>
@@ -33,6 +36,232 @@ static HRESULT MakeBuffer(ID3D12Device* device, D3D12_HEAP_TYPE type,
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     return device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
                                             state, nullptr, IID_PPV_ARGS(out));
+}
+
+static int TestPhase16DirectBindlessShadowSyncContracts(ID3D12Device* device, ID3D12CommandQueue* directQueue)
+{
+    namespace detail = pc_compat::d3d12_internal::translated_gfx_detail;
+
+    // 1. Source epoch policy: non-UAV static buffers ignore direct-bindless UAV
+    //    epochs while ALLOW_UNORDERED_ACCESS buffers invalidate on both known
+    //    per-resource writes and direct-bindless buffer UAV writes.
+    {
+        const uint64_t staticEp0 = detail::ComputeDirectBindlessShadowSourceEpoch(false, 7ull, 1ull);
+        const uint64_t staticEp1 = detail::ComputeDirectBindlessShadowSourceEpoch(false, 7ull, 99ull);
+        const uint64_t staticEp2 = detail::ComputeDirectBindlessShadowSourceEpoch(false, 8ull, 99ull);
+        CHECK(staticEp0 == staticEp1);
+        CHECK(staticEp2 != staticEp1);
+
+        const uint64_t dynEp0 = detail::ComputeDirectBindlessShadowSourceEpoch(true, 7ull, 1ull);
+        const uint64_t dynEp1 = detail::ComputeDirectBindlessShadowSourceEpoch(true, 7ull, 2ull);
+        const uint64_t dynEp2 = detail::ComputeDirectBindlessShadowSourceEpoch(true, 8ull, 2ull);
+        CHECK(dynEp1 != dynEp0);
+        CHECK(dynEp2 != dynEp1);
+
+        const auto& epochs = detail::GetDirectBindlessShadowSyncEpochs();
+        const uint64_t k0 = epochs.knownBufWriteEpoch.load(std::memory_order_acquire);
+        const uint64_t d0 = epochs.directBufUavWriteEpoch.load(std::memory_order_acquire);
+        const uint64_t m0 = epochs.heapMaterializedEpoch.load(std::memory_order_acquire);
+        detail::NoteDirectBindlessKnownBufWrite();
+        detail::NoteDirectBindlessBufUavWrite();
+        detail::NoteDirectBindlessShadowHeapMaterialized();
+        CHECK(epochs.knownBufWriteEpoch.load(std::memory_order_acquire) == k0 + 1ull);
+        CHECK(epochs.directBufUavWriteEpoch.load(std::memory_order_acquire) == d0 + 1ull);
+        CHECK(epochs.heapMaterializedEpoch.load(std::memory_order_acquire) == m0 + 1ull);
+    }
+
+    // 2. Real GPU batched unaligned shadow copy (+16B and +80B slices sharing the
+    //    same DEFAULT ALLOW_UNORDERED_ACCESS source arena) using
+    //    RecordBatchedReadOnlyBufferShadowCopies with a global UAV barrier and
+    //    deduplicated source transition.
+    {
+        ComPtr<ID3D12Resource> uploadSrc;
+        ComPtr<ID3D12Resource> gpuSkinArena;
+        ComPtr<ID3D12Resource> shadowBufA;
+        ComPtr<ID3D12Resource> shadowBufB;
+        ComPtr<ID3D12Resource> readbackBuf;
+        CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_STATE_GENERIC_READ, 256ull, &uploadSrc)));
+        {
+            D3D12_HEAP_PROPERTIES defHeap{};
+            defHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+            defHeap.CreationNodeMask = 1u;
+            defHeap.VisibleNodeMask = 1u;
+            D3D12_RESOURCE_DESC desc{};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            desc.Width = 256ull;
+            desc.Height = 1u;
+            desc.DepthOrArraySize = 1u;
+            desc.MipLevels = 1u;
+            desc.SampleDesc.Count = 1u;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            CHECK(SUCCEEDED(device->CreateCommittedResource(
+                &defHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&gpuSkinArena))));
+            desc.Width = 48ull;
+            desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            CHECK(SUCCEEDED(device->CreateCommittedResource(
+                &defHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&shadowBufA))));
+            CHECK(SUCCEEDED(device->CreateCommittedResource(
+                &defHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&shadowBufB))));
+        }
+        CHECK(SUCCEEDED(MakeBuffer(device, D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_STATE_COPY_DEST, 96ull, &readbackBuf)));
+
+        void* mapped = nullptr;
+        CHECK(SUCCEEDED(uploadSrc->Map(0u, nullptr, &mapped)) && mapped != nullptr);
+        std::memset(mapped, 0, 256u);
+        const std::array<UINT32, 12> expectedVertsA = {
+            0x3F800000u, 0x40000000u, 0x40400000u,
+            0x40800000u, 0x40A00000u, 0x40C00000u,
+            0x40E00000u, 0x41000000u, 0x41100000u,
+            0x41200000u, 0x41300000u, 0x41400000u,
+        };
+        const std::array<UINT32, 12> expectedVertsB = {
+            0x41500000u, 0x41600000u, 0x41700000u,
+            0x41800000u, 0x41880000u, 0x41900000u,
+            0x41980000u, 0x41A00000u, 0x41A80000u,
+            0x41B00000u, 0x41B80000u, 0x41C00000u,
+        };
+        std::memcpy(static_cast<uint8_t*>(mapped) + 16u, expectedVertsA.data(), sizeof(expectedVertsA));
+        std::memcpy(static_cast<uint8_t*>(mapped) + 80u, expectedVertsB.data(), sizeof(expectedVertsB));
+        uploadSrc->Unmap(0u, nullptr);
+
+        ComPtr<ID3D12CommandAllocator> alloc;
+        ComPtr<ID3D12GraphicsCommandList> cmdList;
+        ComPtr<ID3D12Fence> fence;
+        CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))));
+        CHECK(SUCCEEDED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&cmdList))));
+        CHECK(SUCCEEDED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+
+        // Seed GPU-written DEFAULT UAV arena at unaligned offsets +16B and +80B.
+        D3D12_RESOURCE_BARRIER seedPre{};
+        seedPre.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        seedPre.Transition = {gpuSkinArena.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+        cmdList->ResourceBarrier(1u, &seedPre);
+        cmdList->CopyBufferRegion(gpuSkinArena.Get(), 0ull, uploadSrc.Get(), 0ull, 256ull);
+        D3D12_RESOURCE_BARRIER seedPost = seedPre;
+        seedPost.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        seedPost.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+        cmdList->ResourceBarrier(1u, &seedPost);
+
+        // Sync both unaligned shadows in one batched call sharing gpuSkinArena.
+        const std::array<pc_compat::binding_common::PendingReadOnlyBufferShadowCopy, 2> copies = {{
+            {shadowBufA.Get(), gpuSkinArena.Get(), 16ull, 48ull, D3D12_RESOURCE_STATE_COMMON},
+            {shadowBufB.Get(), gpuSkinArena.Get(), 80ull, 48ull, D3D12_RESOURCE_STATE_COMMON},
+        }};
+        std::vector<D3D12_RESOURCE_BARRIER> preBarriers;
+        std::vector<D3D12_RESOURCE_BARRIER> postBarriers;
+        pc_compat::binding_common::RecordBatchedReadOnlyBufferShadowCopies(
+            cmdList.Get(), copies.data(), copies.size(), /*needUavBarrier=*/true,
+            preBarriers, postBarriers);
+        // 1 UAV(nullptr) + 2 shadows + 1 deduplicated shared source = 4 pre, 3 post.
+        CHECK(preBarriers.size() == 4u);
+        CHECK(preBarriers[0].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV);
+        CHECK(preBarriers[0].UAV.pResource == nullptr);
+        CHECK(postBarriers.size() == 3u);
+
+        // Read back both synced shadows to verify exact payloads.
+        D3D12_RESOURCE_BARRIER rbPre[2]{};
+        rbPre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        rbPre[0].Transition = {shadowBufA.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        rbPre[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        rbPre[1].Transition = {shadowBufB.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        cmdList->ResourceBarrier(2u, rbPre);
+        cmdList->CopyBufferRegion(readbackBuf.Get(), 0ull, shadowBufA.Get(), 0ull, 48ull);
+        cmdList->CopyBufferRegion(readbackBuf.Get(), 48ull, shadowBufB.Get(), 0ull, 48ull);
+        D3D12_RESOURCE_BARRIER rbPost[2] = {rbPre[0], rbPre[1]};
+        rbPost[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        rbPost[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+        rbPost[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        rbPost[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+        cmdList->ResourceBarrier(2u, rbPost);
+
+        CHECK(SUCCEEDED(cmdList->Close()));
+        ID3D12CommandList* lists[] = {cmdList.Get()};
+        directQueue->ExecuteCommandLists(1u, lists);
+        CHECK(SUCCEEDED(directQueue->Signal(fence.Get(), 1ull)));
+        HANDLE ev = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        CHECK(ev != nullptr);
+        if (fence->GetCompletedValue() < 1ull) {
+            CHECK(SUCCEEDED(fence->SetEventOnCompletion(1ull, ev)));
+            CHECK(::WaitForSingleObject(ev, 10000u) == WAIT_OBJECT_0);
+        }
+        ::CloseHandle(ev);
+
+        void* rbMapped = nullptr;
+        D3D12_RANGE readRange{0u, 96u};
+        CHECK(SUCCEEDED(readbackBuf->Map(0u, &readRange, &rbMapped)) && rbMapped != nullptr);
+        std::array<UINT32, 12> actualVertsA{};
+        std::array<UINT32, 12> actualVertsB{};
+        std::memcpy(actualVertsA.data(), rbMapped, sizeof(actualVertsA));
+        std::memcpy(actualVertsB.data(), static_cast<const uint8_t*>(rbMapped) + 48u, sizeof(actualVertsB));
+        D3D12_RANGE emptyWrite{0u, 0u};
+        readbackBuf->Unmap(0u, &emptyWrite);
+        CHECK(actualVertsA == expectedVertsA);
+        CHECK(actualVertsB == expectedVertsB);
+    }
+    return 0;
+}
+
+static int TestPhase15RootVaAndTrackerContracts()
+{
+    // 1. Targeted buffer-UAV AdvanceWriteEpoch must not bump QueryAliasWriteEpoch
+    //    on an unrelated read-only shadow source buffer (preserving compute cleanRo
+    //    cache hits and indirect clamp batching), while still advancing the written
+    //    buffer's own write epoch.
+    {
+        auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
+        auto* const bufUav = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x15A00000u));
+        auto* const roSrc = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x15B00000u));
+        tracker.ForgetResource(bufUav);
+        tracker.ForgetResource(roSrc);
+
+        const UINT64 roEpoch0 = tracker.QueryAliasWriteEpoch(roSrc);
+        const UINT64 uavEpoch0 = tracker.QueryWriteEpoch(bufUav);
+        tracker.AdvanceWriteEpoch(bufUav);
+        const UINT64 roEpoch1 = tracker.QueryAliasWriteEpoch(roSrc);
+        const UINT64 uavEpoch1 = tracker.QueryWriteEpoch(bufUav);
+        CHECK(uavEpoch1 > uavEpoch0);
+        CHECK(tracker.QueryAliasWriteEpoch(bufUav) >= uavEpoch1);
+        CHECK(roEpoch1 == roEpoch0);
+
+        tracker.ForgetResource(bufUav);
+        tracker.ForgetResource(roSrc);
+    }
+
+    // 2. Short-tail (<256B) CBV range contract matching DefaultResolveGraphicsRootVa:
+    //    256B-aligned short tails pass staging lookup (minCbvBytes=1) and fail direct
+    //    native binding (minCbvBytes=256), while unaligned offsets are always rejected.
+    {
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = 512ull;
+        desc.Height = 1u;
+        desc.DepthOrArraySize = 1u;
+        desc.MipLevels = 1u;
+        desc.SampleDesc.Count = 1u;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+        CHECK(pc_compat::binding_common::RootBufferRemaining(desc, 256ull, 320ull) == 64ull);
+        CHECK(pc_compat::binding_common::CanBindRootBuffer(
+            D3D12_ROOT_PARAMETER_TYPE_CBV, desc, 256ull, 320ull, 1ull));
+        CHECK(!pc_compat::binding_common::CanBindRootBuffer(
+            D3D12_ROOT_PARAMETER_TYPE_CBV, desc, 256ull, 320ull,
+            D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT));
+        CHECK(!pc_compat::binding_common::CanBindRootBuffer(
+            D3D12_ROOT_PARAMETER_TYPE_CBV, desc, 128ull, 512ull, 1ull));
+        CHECK(pc_compat::binding_common::CanBindRootBuffer(
+            D3D12_ROOT_PARAMETER_TYPE_CBV, desc, 256ull, 512ull,
+            D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT));
+    }
+    return 0;
 }
 
 static int TestPhase13GbufferPipelineDiagExtras(ID3D12Device* device, ID3D12CommandQueue* directQueue)
@@ -1687,6 +1916,12 @@ int main()
     if (TestPhase13GbufferPipelineDiagExtras(device.Get(), queue.Get()) != 0) {
         return 1;
     }
+    if (TestPhase15RootVaAndTrackerContracts() != 0) {
+        return 1;
+    }
+    if (TestPhase16DirectBindlessShadowSyncContracts(device.Get(), queue.Get()) != 0) {
+        return 1;
+    }
 
     std::puts("PASS: console mesh record layouts, single/batch parity and wide-X fallback");
     std::puts("PASS: all valid GPU indirect records preserved beyond former quota, standalone and batch; exact counted tail");
@@ -1697,5 +1932,7 @@ int main()
     std::puts("PASS: kFlagPreservePrefix CONSTANT+DISPATCH/DispatchX single and live-batch parity");
     std::puts("PASS: byte-range WriteLog, duplicate-job dedup, walking Window(<=64), and merged ExecuteIndirect invariants");
     std::puts("PASS: Phase 13 Frame-13 indirect/CS-UAV/bindless-PS GPU readbacks, cross-ref, zero-texel detection and sentinel guard");
+    std::puts("PASS: Phase 15 targeted buffer-UAV epoch isolation and short-tail root CBV range contracts");
+    std::puts("PASS: Phase 16 direct-bindless buffer shadow epoch isolation and unaligned +16B GPU copy parity");
     return 0;
 }

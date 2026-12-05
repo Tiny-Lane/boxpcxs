@@ -1403,6 +1403,9 @@ struct NeutralGrayUploadCtx {
         nextRingSlot = (chosen + 1u) % kRingSlots;
         latestSignaledFence.store(targetVal, std::memory_order_release);
         g_neutralGrayAnySubmitted.store(true, std::memory_order_release);
+        // Advance the shared async copy epoch so ExecuteCommandLists never skips
+        // WaitPendingAsyncUploadsOnQueue when only neutral-gray copies were submitted.
+        uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().fetch_add(1ull, std::memory_order_release);
         if (waitSynchronously) {
             WaitFenceLocked(targetVal, INFINITE);
             SweepCompletedSlotsLocked();
@@ -1456,6 +1459,7 @@ public:
         if (!owner || pool_core::IsProcessShuttingDown()) return nullptr;
         if (!waitHookRegistered_.load(std::memory_order_acquire)) {
             UmaReservedTilePool::Instance().RegisterAuxiliaryQueueWait(&QueueNeutralGrayGpuWaitLatest);
+            EnsureReservedTileAsyncSubmitHook();
             waitHookRegistered_.store(true, std::memory_order_release);
         }
         {
@@ -1731,6 +1735,17 @@ void ReleaseNeutralGrayUploaderForOwner(const void* ownerResolver) noexcept
 void QueueNeutralGrayGpuWaitLatest(ID3D12CommandQueue* consumerQueue) noexcept
 {
     NeutralGrayUploaderPool::Instance().QueueGpuWaitLatest(consumerQueue);
+}
+
+void EnsureReservedTileAsyncSubmitHook() noexcept
+{
+    static std::atomic<bool> s_registered{false};
+    if (!s_registered.load(std::memory_order_acquire)) {
+        UmaReservedTilePool::Instance().RegisterAsyncSubmitNotify([]() noexcept {
+            uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().fetch_add(1ull, std::memory_order_release);
+        });
+        s_registered.store(true, std::memory_order_release);
+    }
 }
 
 void WaitForNeutralGrayIdle(ID3D12Device* device) noexcept

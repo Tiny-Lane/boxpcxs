@@ -971,8 +971,11 @@ bool TryDecodeUnalignedGpuStructuredBufferSrv(
             if (!(planned.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
                 resolved.offset <= planned.Width &&
                 viewRequiredBytes <= planned.Width - resolved.offset) {
+                ID3D12Resource* const existingNat = sr->NativeResourceIfMaterialized();
                 bool gpuWrittenOrUnreadable =
-                    ((origDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0);
+                    ((origDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) ||
+                    (existingNat != nullptr &&
+                     pc_compat::GpuWrittenResourceTracker::Instance().QueryWriteEpoch(existingNat) != 0ull);
                 if (!gpuWrittenOrUnreadable) {
                     const auto probe = pc_compat::srv_backing::QueryUmaRangeStateFastCached(titleAddr, 1u);
                     bool cpuReadable = probe.readable;
@@ -982,7 +985,7 @@ bool TryDecodeUnalignedGpuStructuredBufferSrv(
                     gpuWrittenOrUnreadable = !cpuReadable;
                 }
                 if (gpuWrittenOrUnreadable) {
-                    if (ID3D12Resource* nat = sr->EnsureNative()) {
+                    if (ID3D12Resource* nat = existingNat ? existingNat : sr->EnsureNative()) {
                         resolved.native = nat;
                         resolved.desc = nat->GetDesc();
                         resolved.scarlettDesc = origDesc;

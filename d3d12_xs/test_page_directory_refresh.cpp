@@ -3737,5 +3737,228 @@ int main(int argc, char** argv) {
         CHECK(subAfter[0] == 0x99u && subAfter[1] == 0x20u && subAfter[2] == 0x88u);
         std::puts("PASS: Phase 13A zero-VirtualQuery MEM_PRIVATE ProbeWritablePages4kGuarded verified");
     }
+
+    // Phase 15: Hybrid RO-guard placed mirror heap cold-page tracking contract
+    // (MEM_PRIVATE + XMem MEM_MAPPED): batched arming, O(1) clean skip,
+    // raw memcpy VEH recovery, hot-page cooldown (zero fault storm),
+    // cold armed read (StoreLastSyncedTokenSig(slot,0) rescan), XMem PFN remap
+    // invalidation, and clean teardown DisarmRange before unmap/free.
+    if (ScarlettReadOnlyPageGuard::IsEnabled()) {
+        auto& roGuard15 = ScarlettReadOnlyPageGuard::SharedInstance();
+        constexpr size_t kMirrorPages = 4u;
+        constexpr size_t kMirrorBytes = kMirrorPages * 65536u;
+        const uint8_t tokA[32]{
+            0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u,
+            0x99u, 0xAAu, 0xBBu, 0xCCu, 0xDDu, 0xEEu, 0xFFu, 0x10u,
+            0x21u, 0x32u, 0x43u, 0x54u, 0x65u, 0x76u, 0x87u, 0x98u,
+            0xA9u, 0xBAu, 0xCBu, 0xDCu, 0xEDu, 0xFEu, 0x0Fu, 0x1Eu};
+        const uint8_t tokB[32]{
+            0xFEu, 0xEDu, 0xFAu, 0xCEu, 0xCAu, 0xFEu, 0xBAu, 0xBEu,
+            0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x07u, 0x08u,
+            0x10u, 0x20u, 0x30u, 0x40u, 0x50u, 0x60u, 0x70u, 0x80u,
+            0x90u, 0xA0u, 0xB0u, 0xC0u, 0xD0u, 0xE0u, 0xF0u, 0xFFu};
+
+        // Part 1: MEM_PRIVATE 4 x 64 KiB contiguous placed mirror heap.
+        {
+            Allocation privMirror;
+            for (uintptr_t va = 0x1d00000000ull; va < 0x1d3f000000ull && !privMirror.ptr; va += 0x1000000ull) {
+                bool virgin = true;
+                for (size_t i = 0u; i < kMirrorPages; ++i) {
+                    const auto st = roGuard15.QueryPageState(static_cast<uint64_t>(va) + i * 65536ull);
+                    if (st.armed || st.backedOff || st.faultCooldownActive || st.faultCount != 0u) {
+                        virgin = false;
+                        break;
+                    }
+                }
+                if (!virgin) continue;
+                privMirror.ptr = static_cast<uint8_t*>(VirtualAlloc(
+                    reinterpret_cast<void*>(va), kMirrorBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            }
+            if (!privMirror.ptr) {
+                privMirror.ptr = static_cast<uint8_t*>(
+                    VirtualAlloc(nullptr, kMirrorBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            }
+            CHECK(privMirror.ptr != nullptr);
+            const uint64_t baseVa = reinterpret_cast<uint64_t>(privMirror.ptr);
+            CHECK((baseVa & 0xFFFFull) == 0ull);
+            std::memcpy(privMirror.ptr, tokA, sizeof(tokA));
+            std::memcpy(privMirror.ptr + 2u * 65536u, tokA, sizeof(tokA));
+
+            uint64_t allocBase = 0ull;
+            uint64_t armedEp = 0ull;
+            const size_t batched = roGuard15.TryArmContiguousPrivateRun(
+                baseVa, kMirrorPages, allocBase, armedEp);
+            CHECK(batched == kMirrorPages && allocBase == baseVa && armedEp != 0ull);
+            for (size_t i = 0u; i < kMirrorPages; ++i) {
+                const uint64_t pg = baseVa + i * 65536ull;
+                MEMORY_BASIC_INFORMATION mbi{};
+                CHECK(VirtualQuery(reinterpret_cast<const void*>(pg), &mbi, sizeof(mbi)) != 0u);
+                CHECK((mbi.Protect & 0xFFu) == PAGE_READONLY);
+                CHECK(roGuard15.QueryPageState(pg).armed);
+                CHECK(roGuard15.IsPrivatePageStillClean(pg, allocBase, armedEp));
+            }
+
+            // O(1) clean check reports no fault overlap.
+            const uint64_t lastSeq = roGuard15.CurrentFaultLogSeq();
+            uint64_t obsSeq = 0ull;
+            CHECK(!roGuard15.HasFaultOverlapRangesSince(
+                lastSeq, baseVa, baseVa + (kMirrorPages - 1u) * 65536ull, 0ull, 0ull, &obsSeq));
+
+            // Reading armed cold block 2 (StoreLastSyncedTokenSig(slot,0) rescan) succeeds without fault.
+            uint8_t readCold[32]{};
+            std::memcpy(readCold, privMirror.ptr + 2u * 65536u, sizeof(readCold));
+            CHECK(std::memcmp(readCold, tokA, sizeof(tokA)) == 0);
+            CHECK(roGuard15.IsPrivatePageStillClean(baseVa + 2u * 65536ull, allocBase, armedEp));
+
+            // Raw title memcpy into slot 0 (block 0) triggers VEH cleanly; blocks 1..3 remain RO.
+            std::memcpy(privMirror.ptr, tokB, sizeof(tokB));
+            CHECK(roGuard15.HasFaultOverlapRangesSince(
+                lastSeq, baseVa, baseVa + (kMirrorPages - 1u) * 65536ull, 0ull, 0ull, &obsSeq));
+            CHECK(roGuard15.CurrentFaultLogSeq() > lastSeq);
+            CHECK(!roGuard15.IsPrivatePageStillClean(baseVa, allocBase, armedEp));
+            MEMORY_BASIC_INFORMATION mbi0{};
+            CHECK(VirtualQuery(privMirror.ptr, &mbi0, sizeof(mbi0)) != 0u &&
+                  (mbi0.Protect & 0xFFu) == PAGE_READWRITE);
+            CHECK(std::memcmp(privMirror.ptr, tokB, sizeof(tokB)) == 0);
+            for (size_t i = 1u; i < kMirrorPages; ++i) {
+                const uint64_t pg = baseVa + i * 65536ull;
+                CHECK(roGuard15.IsPrivatePageStillClean(pg, allocBase, armedEp));
+            }
+
+            // Hot-page cooldown: repeated writes to block 0 incur 0 additional VEH faults.
+            const uint32_t faultsAfterFirst = roGuard15.QueryPageState(baseVa).faultCount;
+            for (int rep = 0; rep < 4; ++rep) {
+                std::memcpy(privMirror.ptr, (rep & 1) ? tokB : tokA, sizeof(tokA));
+            }
+            CHECK(roGuard15.QueryPageState(baseVa).faultCount == faultsAfterFirst);
+
+            // Teardown disarm (Heap::~Heap() contract): all 4 pages restored to RW before free.
+            roGuard15.DisarmRange(baseVa, kMirrorBytes);
+            for (size_t i = 0u; i < kMirrorPages; ++i) {
+                const uint64_t pg = baseVa + i * 65536ull;
+                MEMORY_BASIC_INFORMATION mbi{};
+                CHECK(VirtualQuery(reinterpret_cast<const void*>(pg), &mbi, sizeof(mbi)) != 0u);
+                CHECK((mbi.Protect & 0xFFu) == PAGE_READWRITE);
+                CHECK(!roGuard15.QueryPageState(pg).armed);
+            }
+            std::puts("PASS: Phase 15 MEM_PRIVATE placed mirror RO-guard arm, VEH write, cooldown, and teardown disarm");
+        }
+
+        // Part 2: XMem MEM_MAPPED 4 x 64 KiB contiguous placed mirror heap.
+        if (const HMODULE xmem15 = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll")) {
+            using VaFn = PVOID(WINAPI*)(PVOID, SIZE_T, DWORD, ULONGLONG, DWORD);
+            using AllocFn = BOOL(WINAPI*)(ULONGLONG, PULONG_PTR, PULONG_PTR);
+            using MapFn = PVOID(WINAPI*)(PVOID, ULONG_PTR, PULONG_PTR);
+            using FreeFn = BOOL(WINAPI*)(ULONG_PTR, PULONG_PTR);
+            const auto reserve = std::bit_cast<VaFn>(GetProcAddress(xmem15, "XMemVirtualAlloc"));
+            const auto alloc = std::bit_cast<AllocFn>(GetProcAddress(xmem15, "XMemAllocatePhysicalPages"));
+            const auto map = std::bit_cast<MapFn>(GetProcAddress(xmem15, "XMemMapPhysicalPages"));
+            const auto freePages = std::bit_cast<FreeFn>(GetProcAddress(xmem15, "XMemFreePhysicalPages"));
+            if (reserve && alloc && map && freePages) {
+                constexpr DWORD mem64k = 0x20400000u;
+                ULONG_PTR pfns[kMirrorPages + 1u]{};
+                ULONG_PTR pfnCount = kMirrorPages + 1u;
+                CHECK(alloc(0x180ull, &pfnCount, pfns) && pfnCount == kMirrorPages + 1u);
+                uint8_t* xmemMirror = nullptr;
+                for (uintptr_t va = 0x1d40000000ull; va < 0x1e40000000ull && !xmemMirror; va += 0x1000000ull) {
+                    xmemMirror = static_cast<uint8_t*>(reserve(
+                        reinterpret_cast<void*>(va), kMirrorBytes,
+                        MEM_RESERVE | mem64k, 0x21ull, PAGE_READWRITE));
+                }
+                CHECK(xmemMirror != nullptr);
+                CHECK(map(xmemMirror, kMirrorPages, pfns) == xmemMirror);
+                const uint64_t baseVa = reinterpret_cast<uint64_t>(xmemMirror);
+                std::memset(xmemMirror, 0, kMirrorBytes);
+                std::memcpy(xmemMirror, tokA, sizeof(tokA));
+                std::memcpy(xmemMirror + 2u * 65536u, tokA, sizeof(tokA));
+
+                std::array<ScarlettReadOnlyPageGuard::XmemMappedPageGuardProof, kMirrorPages> proofs{};
+                uint64_t armedEp = 0ull;
+                const size_t batched = roGuard15.TryArmContiguousXmemSingleAliasRun(
+                    baseVa, kMirrorPages, proofs, armedEp);
+                CHECK(batched == kMirrorPages && armedEp != 0ull);
+                for (size_t i = 0u; i < kMirrorPages; ++i) {
+                    CHECK(proofs[i].primaryPage == baseVa + i * 65536ull);
+                    MEMORY_BASIC_INFORMATION mbi{};
+                    CHECK(VirtualQuery(xmemMirror + i * 65536u, &mbi, sizeof(mbi)) != 0u);
+                    CHECK((mbi.Protect & 0xFFu) == PAGE_READONLY);
+                    CHECK(roGuard15.QueryPageState(proofs[i].primaryPage).armed);
+                }
+
+                // O(1) clean check + batched XMem verification.
+                const uint64_t lastSeq = roGuard15.CurrentFaultLogSeq();
+                uint64_t obsSeq = 0ull;
+                CHECK(!roGuard15.HasFaultOverlapRangesSince(
+                    lastSeq, baseVa, baseVa + (kMirrorPages - 1u) * 65536ull, 0ull, 0ull, &obsSeq));
+                std::array<ScarlettReadOnlyPageGuard::ContiguousXmemCheckBlock, kMirrorPages> chk{};
+                std::array<uint8_t, kMirrorPages> stillClean{};
+                std::array<uint64_t, kMirrorPages> newGen{};
+                for (size_t i = 0u; i < kMirrorPages; ++i) {
+                    chk[i].primaryPage = proofs[i].primaryPage;
+                    chk[i].pfnSlot = proofs[i].pfnSlot;
+                    chk[i].roEpoch = armedEp;
+                    chk[i].physicalId = proofs[i].physicalId;
+                    chk[i].sectionMapEpoch = proofs[i].sectionMapEpoch;
+                    chk[i].aliasSetHash = proofs[i].aliasSetHash;
+                    chk[i].observedGlobalMapGen = proofs[i].observedGlobalMapGen;
+                    chk[i].peerPage = proofs[i].peerPage;
+                    chk[i].aliasCount = proofs[i].writableAliasCount;
+                }
+                const uint64_t curGen = mapped_identity::MappingGeneration();
+                CHECK(roGuard15.VerifyContiguousXmemSingleAliasRunClean(
+                    chk, curGen, stillClean, newGen) == kMirrorPages);
+                for (size_t i = 0u; i < kMirrorPages; ++i) {
+                    CHECK(stillClean[i] != 0u);
+                }
+
+                // Raw memcpy into block 0 triggers VEH cleanly; blocks 1..3 remain RO.
+                std::memcpy(xmemMirror, tokB, sizeof(tokB));
+                CHECK(roGuard15.HasFaultOverlapRangesSince(
+                    lastSeq, baseVa, baseVa + (kMirrorPages - 1u) * 65536ull, 0ull, 0ull, &obsSeq));
+                CHECK(roGuard15.CurrentFaultLogSeq() > lastSeq);
+                CHECK(!roGuard15.IsPageStillClean(proofs[0].primaryPage, proofs[0].pfnSlot, armedEp));
+                CHECK(std::memcmp(xmemMirror, tokB, sizeof(tokB)) == 0);
+                for (size_t i = 1u; i < kMirrorPages; ++i) {
+                    CHECK(roGuard15.IsPageStillClean(proofs[i].primaryPage, proofs[i].pfnSlot, armedEp));
+                }
+
+                // Hot-page cooldown prevents fault storm on repeated writes to block 0.
+                const uint32_t faultsAfterFirst = roGuard15.QueryPageState(baseVa).faultCount;
+                for (int rep = 0; rep < 4; ++rep) {
+                    std::memcpy(xmemMirror, (rep & 1) ? tokB : tokA, sizeof(tokA));
+                }
+                CHECK(roGuard15.QueryPageState(baseVa).faultCount == faultsAfterFirst);
+
+                // Remapping block 2 to a new PFN invalidates block 2 (and any sibling in the
+                // same split OS view whose sectionMapEpoch advanced when Windows replaced the
+                // contiguous 4-page view, resetting its protection to RW).
+                CHECK(map(xmemMirror + 2u * 65536u, 1u, nullptr) &&
+                      map(xmemMirror + 2u * 65536u, 1u, pfns + kMirrorPages));
+                const uint64_t remapGen = mapped_identity::MappingGeneration();
+                CHECK(remapGen > curGen);
+                std::array<uint8_t, kMirrorPages> postRemapClean{};
+                std::array<uint64_t, kMirrorPages> postRemapGen{};
+                CHECK(roGuard15.VerifyContiguousXmemSingleAliasRunClean(
+                    chk, remapGen, postRemapClean, postRemapGen) == kMirrorPages);
+                CHECK(postRemapClean[0] == 0u && postRemapClean[2] == 0u);
+
+                // Clean teardown disarm restores all pages to RW before unmap/free.
+                roGuard15.DisarmRange(baseVa, kMirrorBytes);
+                for (size_t i = 0u; i < kMirrorPages; ++i) {
+                    MEMORY_BASIC_INFORMATION mbi{};
+                    CHECK(VirtualQuery(xmemMirror + i * 65536u, &mbi, sizeof(mbi)) != 0u);
+                    CHECK((mbi.Protect & 0xFFu) == PAGE_READWRITE);
+                    CHECK(!roGuard15.QueryPageState(baseVa + i * 65536ull).armed);
+                }
+                CHECK(map(xmemMirror, kMirrorPages, nullptr) &&
+                      VirtualFree(xmemMirror, 0, MEM_RELEASE) &&
+                      freePages(kMirrorPages + 1u, pfns));
+                std::puts("PASS: Phase 15 XMem MEM_MAPPED placed mirror RO-guard arm, VEH write, cooldown, remap check, and teardown disarm");
+            }
+            FreeLibrary(xmem15);
+        } else {
+            std::puts("SKIP: Phase 15 XMem MEM_MAPPED mirror RO-guard test (xmem.dll unavailable)");
+        }
+    }
     return 0;
 }

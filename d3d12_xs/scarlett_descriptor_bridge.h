@@ -354,6 +354,7 @@ private:
     struct NativeViewStripe {
         std::recursive_mutex mutex;
         std::unordered_map<UINT, std::shared_ptr<const NativeView>> views;
+        std::vector<UINT> titleCbvSlots;
         std::atomic<uint32_t> bufferSrvCount{0u};
         std::atomic<uint32_t> cbvSnapshotCount{0u};
         std::atomic<uint32_t> titleCbvCount{0u};
@@ -589,6 +590,11 @@ public:
     using QueryWriteWatchFn = BOOL (WINAPI*)(PVOID baseAddr, SIZE_T regionSize, PVOID* outAddrs,
                                              ULONG_PTR* inOutCount, LPDWORD outGranularity, BOOL reset);
     using HasWriteWatchFn = BOOL (WINAPI*)(LPCVOID addr, SIZE_T size);
+
+    static uint64_t HashCbvTitleBytesForTesting(
+        UINT64 titleAddr, UINT titleSize, bool* outUsedAlias = nullptr) noexcept {
+        return HashCbvTitleBytes(titleAddr, titleSize, outUsedAlias);
+    }
 
     struct CpuMirrorStats {
         UINT64 tableSyncs = 0;
@@ -1168,6 +1174,33 @@ public:
         HRESULT ResolveGpu(UINT64 handle, UINT count, D3D12_GPU_DESCRIPTOR_HANDLE& out,
                            bool requireInitialized = false) const;
 
+        UINT DirectTitleCbvCount() const noexcept {
+            return directTitleCbvCount_.load(std::memory_order_acquire);
+        }
+        size_t StripeTitleCbvCount(UINT slot) const noexcept {
+            if (!viewStripes_) return 0u;
+            auto& stripe = ViewStripe(slot);
+            std::lock_guard<std::recursive_mutex> lock(stripe.mutex);
+            return stripe.titleCbvSlots.size();
+        }
+        UINT StripeFirstTitleCbvSlot(UINT slot) const noexcept {
+            if (!viewStripes_) return UINT_MAX;
+            auto& stripe = ViewStripe(slot);
+            std::lock_guard<std::recursive_mutex> lock(stripe.mutex);
+            return stripe.titleCbvSlots.empty() ? UINT_MAX : stripe.titleCbvSlots[0];
+        }
+        bool MirrorRangeValidated() const noexcept { return mirrorRangeValidated_; }
+        uint64_t MirrorRoArmedCount() const noexcept {
+            std::lock_guard<std::mutex> lock(mirrorRoMutex_);
+            return mirrorRoArmedCount_;
+        }
+        void ClearLastSyncedTokenSig(UINT slot, bool invalidateMirrorRo = true) const noexcept {
+            StoreLastSyncedTokenSig(slot, 0ull, false, invalidateMirrorRo);
+        }
+        void MarkDeferredTexPendingForTest(UINT slot) const noexcept {
+            SetDeferredTexPending(slot);
+        }
+
     private:
         friend class ScarlettDescriptorBridge;
 
@@ -1598,11 +1631,38 @@ public:
 
         void ClearDirectCbvBoundGeneration(uint32_t gen) const noexcept;
 
-        void StoreLastSyncedTokenSig(UINT slot, uint64_t sig, bool markCbvBound = false) const noexcept;
+        void StoreLastSyncedTokenSig(UINT slot, uint64_t sig, bool markCbvBound = false,
+                                     bool invalidateMirrorRo = true) const noexcept;
 
-        void StoreLastSyncedTokenSigNoClear(UINT slot, uint64_t sig) const noexcept;
+        void StoreLastSyncedTokenSigNoClear(UINT slot, uint64_t sig,
+                                            bool invalidateMirrorRo = true) const noexcept;
 
         void FinalizeLastSyncedTokenNonZeroRange(UINT startSlot, UINT count) const noexcept;
+
+        // Per-64KiB-block RO-guard tracking for placed shader-visible mirror heaps
+        // lacking Win32 MEM_WRITE_WATCH (e.g. XMem MEM_MAPPED views): cold clean blocks
+        // arm PAGE_READONLY and skip hashing in O(1), while VEH faults restore RW and
+        // apply exponential cooldown to hot descriptor pages.
+        struct MirrorRoBlockState {
+            uint64_t primaryPage = 0ull;
+            uint64_t peerPage = 0ull;
+            uint64_t aliasSetHash = 0ull;
+            uint64_t physicalId = 0ull;
+            uint64_t sectionMapEpoch = 0ull;
+            uint64_t observedGlobalMapGen = 0ull;
+            uint64_t roEpoch = 0ull;
+            uint64_t privateAllocBase = 0ull;
+            uint32_t pfnSlot = 0xFFFFFFFFu;
+            uint8_t aliasCount = 0u;
+            uint8_t armed = 0u; // 0 = unarmed, 1 = XMem-mapped RO, 2 = Private RO
+            uint8_t quietStreak = 0u;
+            uint8_t faultBackoff = 0u;
+            uint8_t unarmable = 0u;
+            uint8_t hasFailedSubPage = 0u;
+            uint8_t hasDeferredSubPage = 0u;
+        };
+
+        void DisarmMirrorRoGuardLocked() const noexcept;
 
         ScarlettDescriptorBridge* owner_ = nullptr;
         uint64_t heapId_ = 0ull;
@@ -1700,6 +1760,22 @@ public:
         mutable std::unique_ptr<std::atomic<uint64_t>[]> rollingPageHashes_;
         mutable std::atomic<std::atomic<uint64_t>*> rollingPageHashesPtr_{nullptr};
         mutable UINT rollingPageHashCount_ = 0u;
+        mutable std::mutex mirrorRoMutex_;
+        mutable uint64_t mirrorRoBasePage_ = 0ull;
+        mutable uint64_t mirrorRoCheckedGlobalClearEpoch_ = 0ull;
+        mutable uint64_t mirrorRoVerifiedXmemGen_ = 0ull;
+        mutable uint64_t mirrorRoLastFaultSeq_ = 0ull;
+        mutable uint64_t mirrorRoFirstArmedPage_ = 0ull;
+        mutable uint64_t mirrorRoLastArmedPage_ = 0ull;
+        mutable uint64_t mirrorRoPeerFirstPage_ = 0ull;
+        mutable uint64_t mirrorRoPeerLastPage_ = 0ull;
+        mutable uint64_t mirrorRoArmedCount_ = 0ull;
+        mutable std::atomic<uint64_t> mirrorRoSigClearEpoch_{0ull};
+        mutable uint64_t mirrorRoObservedSigClearEpoch_ = 0ull;
+        mutable std::vector<MirrorRoBlockState> mirrorRoBlocks_;
+        mutable std::unique_ptr<std::atomic<uint64_t>[]> mirrorRoForceDirtyBits_;
+        mutable std::atomic<std::atomic<uint64_t>*> mirrorRoForceDirtyBitsPtr_{nullptr};
+        mutable UINT mirrorRoForceDirtyWords_ = 0u;
         mutable std::atomic<uint64_t> samplerMirrorHash0_{0ull};
         mutable std::atomic<uint64_t> samplerMirrorHash1_{0ull};
         mutable std::atomic<UINT> samplerMirrorHashSlots_{0u};
@@ -2615,7 +2691,7 @@ private:
         return true;
     }
 
-    static uint64_t HashCbvTitleBytes(UINT64 titleAddr, UINT titleSize) noexcept;
+    static uint64_t HashCbvTitleBytes(UINT64 titleAddr, UINT titleSize, bool* outUsedAlias = nullptr) noexcept;
     UINT RefreshDirectTitleCbvsLocked(Heap& heap) const noexcept;
 
     template<auto Method, class... Args>
@@ -2876,6 +2952,17 @@ private:
         std::atomic<UINT64> xrayOvPurgeAborts{0ull};
         std::atomic<UINT64> xrayMirrorPagesScanned{0ull};
         std::atomic<UINT64> xrayMirrorPagesHashSkipped{0ull};
+        std::atomic<UINT64> xrayMirrorCbvTicks{0ull};
+        std::atomic<UINT64> xrayMirrorCbvCandidates{0ull};
+        std::atomic<UINT64> xrayMirrorCbvRefreshed{0ull};
+        std::atomic<UINT64> xrayMirrorCbvAliasHits{0ull};
+        std::atomic<UINT64> xrayMirrorRebindTicks{0ull};
+        std::atomic<UINT64> xrayMirrorPendTicks{0ull};
+        std::atomic<UINT64> xrayMirrorDefDrainTicks{0ull};
+        std::atomic<UINT64> xrayMirrorScanTicks{0ull};
+        std::atomic<UINT64> xrayMirrorSampTicks{0ull};
+        std::atomic<UINT64> xrayMirrorRoBlocksSkipped{0ull};
+        std::atomic<UINT64> xrayMirrorRoBlocksVisited{0ull};
         std::atomic<UINT64> xrayMaxDirectSlot{0ull};
         std::atomic<UINT64> xrayMinOverflowSlot{UINT64_MAX};
         std::atomic<UINT64> xrayMaxOverflowSlot{0ull};

@@ -7335,6 +7335,457 @@ static int TestPhase14UmaTableCacheRoSubsetAndAvx2()
     return 0;
 }
 
+static int TestPhase16MirrorCbvIndexAndRoGuard()
+{
+    using namespace pc_compat;
+    using Microsoft::WRL::ComPtr;
+    using Bridge = ScarlettDescriptorBridge;
+
+    const HMODULE dll = LoadLibraryW(L"d3d12.dll");
+    const auto create = dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(dll, "D3D12CreateDevice")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
+        std::puts("PHASE16 SKIP: native D3D12 device unavailable");
+        return 0;
+    }
+    const UINT inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (inc != sizeof(Bridge::CpuMirrorToken)) {
+        std::puts("PHASE16 SKIP: incompatible descriptor increment");
+        return 0;
+    }
+
+    // 8 x 64 KiB = 16,384 title slots -> DirectVisibleCount() == 8,192 (4 full 64 KiB RO blocks).
+    constexpr size_t kMirrorPages = 8u;
+    constexpr size_t kMirrorBytes = kMirrorPages * 65536u;
+    constexpr UINT kVisSlots = static_cast<UINT>(kMirrorBytes / sizeof(Bridge::CpuMirrorToken)); // 16384
+    auto& roGuard = ScarlettReadOnlyPageGuard::SharedInstance();
+    struct PrivMirrorAlloc {
+        uint8_t* ptr = nullptr;
+        ~PrivMirrorAlloc() { if (ptr) VirtualFree(ptr, 0, MEM_RELEASE); }
+    } visMem;
+    for (uintptr_t va = 0x1e60000000ull; va < 0x1ef0000000ull && !visMem.ptr; va += 0x1000000ull) {
+        bool virgin = true;
+        for (size_t i = 0u; i < kMirrorPages; ++i) {
+            const auto st = roGuard.QueryPageState(static_cast<uint64_t>(va) + i * 65536ull);
+            if (st.armed || st.backedOff || st.faultCooldownActive || st.faultCount != 0u) {
+                virgin = false;
+                break;
+            }
+        }
+        if (!virgin) continue;
+        visMem.ptr = static_cast<uint8_t*>(VirtualAlloc(
+            reinterpret_cast<void*>(va), kMirrorBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    }
+    if (!visMem.ptr) {
+        visMem.ptr = static_cast<uint8_t*>(
+            VirtualAlloc(nullptr, kMirrorBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    }
+    if (!visMem.ptr) {
+        std::puts("FAIL: PHASE16 VirtualAlloc failed");
+        return 1;
+    }
+    const UINT64 visBase = reinterpret_cast<UINT64>(visMem.ptr);
+
+    std::array<Bridge::CpuMirrorToken, 8u> cpuTokens{};
+    const UINT64 cpuBase = reinterpret_cast<UINT64>(cpuTokens.data());
+
+    auto srvBacking = ScarlettSrvBackingResolver::Create(device.Get(), nullptr);
+    if (!srvBacking) {
+        std::puts("FAIL: PHASE16 ScarlettSrvBackingResolver::Create failed");
+        return 1;
+    }
+    Bridge bridge(device.Get());
+    bridge.SetCpuCopyMirrorEnabled(true);
+    bridge.SetCbvRestageCallback(
+        [](void* ctx, UINT64 addr, UINT bytes, D3D12_CONSTANT_BUFFER_VIEW_DESC& out, Bridge::CbvSnapshotPtr& owner) noexcept {
+            return static_cast<ScarlettSrvBackingResolver*>(ctx)->StageConstantBufferView(addr, bytes, out, owner);
+        },
+        srvBacking.get());
+
+    Bridge::HeapOptions visOpts{};
+    visOpts.xboxCpu = {visBase, inc};
+    visOpts.xboxGpu = {visBase, inc};
+    visOpts.mirrorXboxCpu = true;
+    D3D12_DESCRIPTOR_HEAP_DESC visHd{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kVisSlots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> visHeap;
+    if (FAILED(bridge.CreateHeap(visHd, visOpts, visHeap)) || !visHeap) {
+        std::puts("FAIL: PHASE16 visible mirror heap creation failed");
+        return 1;
+    }
+    Bridge::HeapOptions cpuOpts{};
+    cpuOpts.xboxCpu = {cpuBase, inc};
+    cpuOpts.mirrorXboxCpu = true;
+    D3D12_DESCRIPTOR_HEAP_DESC cpuHd{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, static_cast<UINT>(cpuTokens.size()),
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+    std::unique_ptr<Bridge::Heap> cpuHeap;
+    if (FAILED(bridge.CreateHeap(cpuHd, cpuOpts, cpuHeap)) || !cpuHeap) {
+        std::puts("FAIL: PHASE16 cpu staging heap creation failed");
+        return 1;
+    }
+
+    ComPtr<ID3D12Resource> dummyBuf;
+    {
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_RESOURCE_DESC bd{};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = 4096u;
+        bd.Height = 1u;
+        bd.DepthOrArraySize = 1u;
+        bd.MipLevels = 1u;
+        bd.SampleDesc.Count = 1u;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(device->CreateCommittedResource(
+                &hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&dummyBuf)))) {
+            std::puts("FAIL: PHASE16 dummy buffer creation failed");
+            return 1;
+        }
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    srvDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+    srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srvDesc.Buffer.FirstElement = 0u;
+    srvDesc.Buffer.NumElements = 64u;
+    srvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+
+    // 1. Populate all 512 stripes with non-CBV SRVs plus 3 direct title CBVs
+    //    (slots 0 & 512 in stripe 0, slot 1025 in stripe 1) + 1 SRV in block 2 (slot 4096).
+    for (UINT i = 0u; i < 512u; ++i) {
+        const UINT s = 10u + i;
+        if (s == 512u) continue;
+        if (FAILED(bridge.CreateShaderResourceView(
+                dummyBuf.Get(), &srvDesc, {static_cast<SIZE_T>(visBase + UINT64{s} * inc)}))) {
+            std::puts("FAIL: PHASE16 SRV population failed");
+            return 1;
+        }
+    }
+    if (FAILED(bridge.CreateShaderResourceView(
+            dummyBuf.Get(), &srvDesc, {static_cast<SIZE_T>(visBase + UINT64{4096u} * inc)}))) {
+        std::puts("FAIL: PHASE16 block-2 SRV creation failed");
+        return 1;
+    }
+
+    alignas(256) std::array<uint32_t, 64u> cbvData[3]{};
+    cbvData[0][0] = 0x16000001u;
+    cbvData[1][0] = 0x16000002u;
+    cbvData[2][0] = 0x16000003u;
+    const UINT cbvSlots[3]{0u, 512u, 1025u};
+    for (int i = 0; i < 3; ++i) {
+        D3D12_CONSTANT_BUFFER_VIEW_DESC staged{};
+        Bridge::CbvSnapshotPtr snap;
+        const UINT64 titleAddr = reinterpret_cast<UINT64>(cbvData[i].data());
+        if (FAILED(srvBacking->StageConstantBufferView(titleAddr, 256u, staged, snap)) || !snap ||
+            FAILED(bridge.CreateConstantBufferView(
+                &staged, {static_cast<SIZE_T>(visBase + UINT64{cbvSlots[i]} * inc)},
+                titleAddr, 256u, snap))) {
+            std::puts("FAIL: PHASE16 title CBV creation failed");
+            return 1;
+        }
+    }
+    if (visHeap->DirectTitleCbvCount() != 3u ||
+        visHeap->StripeTitleCbvCount(0u) != 2u ||
+        visHeap->StripeTitleCbvCount(1025u) != 1u) {
+        std::printf("FAIL: PHASE16 titleCbvSlots count mismatch total=%u s0=%zu s1=%zu\n",
+            visHeap->DirectTitleCbvCount(),
+            visHeap->StripeTitleCbvCount(0u),
+            visHeap->StripeTitleCbvCount(1025u));
+        return 1;
+    }
+
+    // Initial clean sync establishes rolling hashes; then mutate cbvData[0] and cbvData[2].
+    (void)bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kVisSlots, true);
+    if (bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kVisSlots, true) != 0u) {
+        std::puts("FAIL: PHASE16 expected 0 synced on clean CBV submit");
+        return 1;
+    }
+    cbvData[0][0] = 0x16000101u;
+    cbvData[2][0] = 0x16000303u;
+    const UINT refreshedTwo = bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kVisSlots, true);
+    if (refreshedTwo != 2u) {
+        std::printf("FAIL: PHASE16 expected 2 refreshed title CBVs, got %u\n", refreshedTwo);
+        return 1;
+    }
+    if (bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kVisSlots, true) != 0u) {
+        std::puts("FAIL: PHASE16 expected 0 refreshed on unchanged CBVs");
+        return 1;
+    }
+
+    // Replace slot 512 (stripe 0) with SRV, and erase slot 1025 (stripe 1) via NULL CBV.
+    if (FAILED(bridge.CreateShaderResourceView(
+            dummyBuf.Get(), &srvDesc, {static_cast<SIZE_T>(visBase + UINT64{512u} * inc)})) ||
+        FAILED(bridge.CreateConstantBufferView(
+            nullptr, {static_cast<SIZE_T>(visBase + UINT64{1025u} * inc)}))) {
+        std::puts("FAIL: PHASE16 CBV replace/erase failed");
+        return 1;
+    }
+    if (visHeap->DirectTitleCbvCount() != 1u ||
+        visHeap->StripeTitleCbvCount(0u) != 1u ||
+        visHeap->StripeFirstTitleCbvSlot(0u) != 0u ||
+        visHeap->StripeTitleCbvCount(1025u) != 0u) {
+        std::printf("FAIL: PHASE16 titleCbvSlots after replace/erase total=%u s0=%zu s1=%zu\n",
+            visHeap->DirectTitleCbvCount(),
+            visHeap->StripeTitleCbvCount(0u),
+            visHeap->StripeTitleCbvCount(1025u));
+        return 1;
+    }
+    // Sync the replace/erase descriptor changes first, then mutate all 3 CBV buffers:
+    // ONLY surviving slot 0 must refresh!
+    (void)bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kVisSlots, true);
+    cbvData[0][0] = 0x16000201u;
+    cbvData[1][0] = 0x16000202u;
+    cbvData[2][0] = 0x16000203u;
+    const UINT refreshedOne = bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kVisSlots, true);
+    if (refreshedOne != 1u) {
+        std::printf("FAIL: PHASE16 expected 1 refreshed surviving title CBV, got %u\n", refreshedOne);
+        return 1;
+    }
+
+    // 2. End-to-end SyncPlacedMirroredHeaps hybrid RO-guard arm, raw memcpy VEH write,
+    //    StoreLastSyncedTokenSig(slot, 0) cold invalidation, and Heap::~Heap() disarm.
+    if (ScarlettReadOnlyPageGuard::IsEnabled() && visHeap->MirrorRangeValidated()) {
+        for (int s = 0; s < 3; ++s) {
+            (void)bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kVisSlots, true);
+        }
+        // Block 0 was faulted during Part 1's CBV replace/erase (entering 300ms fault cooldown),
+        // while cold direct-visible blocks 1..3 (slots 2048..8191) must all be armed PAGE_READONLY.
+        if (visHeap->MirrorRoArmedCount() < 3u) {
+            std::printf("FAIL: PHASE16 expected >= 3 armed mirror RO blocks (blocks 1..3), got %llu\n",
+                static_cast<unsigned long long>(visHeap->MirrorRoArmedCount()));
+            return 1;
+        }
+        for (size_t i = 1u; i < 4u; ++i) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(visMem.ptr + i * 65536u, &mbi, sizeof(mbi)) == 0u ||
+                (mbi.Protect & 0xFFu) != PAGE_READONLY) {
+                std::printf("FAIL: PHASE16 mirror page %zu not PAGE_READONLY\n", i);
+                return 1;
+            }
+        }
+        // Raw memcpy of a CPU-staged SRV token into armed block 3 (slot 6144) triggers VEH cleanly.
+        if (FAILED(bridge.CreateShaderResourceView(
+                dummyBuf.Get(), &srvDesc, {static_cast<SIZE_T>(cpuBase)}))) {
+            std::puts("FAIL: PHASE16 CPU staging SRV creation failed");
+            return 1;
+        }
+        std::memcpy(visMem.ptr + SIZE_T{6144u} * sizeof(Bridge::CpuMirrorToken),
+                    &cpuTokens[0], sizeof(Bridge::CpuMirrorToken));
+        const UINT syncedRaw = bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kVisSlots, true);
+        if (syncedRaw < 1u) {
+            std::printf("FAIL: PHASE16 raw memcpy into armed block 3 missed by SyncPlacedMirroredHeaps (%u)\n", syncedRaw);
+            return 1;
+        }
+        // Force-dirty invalidation on cold armed block 2 (slot 4096) without VEH fault.
+        visHeap->ClearLastSyncedTokenSig(4096u);
+        const UINT syncedForceDirty = bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kVisSlots, true);
+        if (syncedForceDirty < 1u) {
+            std::printf("FAIL: PHASE16 StoreLastSyncedTokenSig(4096,0) on armed block 2 missed (%u)\n", syncedForceDirty);
+            return 1;
+        }
+        // Heap::~Heap() must disarm all 4 guarded pages back to PAGE_READWRITE before VirtualFree.
+        visHeap.reset();
+        for (size_t i = 0u; i < kMirrorPages; ++i) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(visMem.ptr + i * 65536u, &mbi, sizeof(mbi)) == 0u ||
+                (mbi.Protect & 0xFFu) != PAGE_READWRITE ||
+                roGuard.QueryPageState(visBase + i * 65536ull).armed) {
+                std::printf("FAIL: PHASE16 Heap::~Heap() left mirror page %zu armed/RO\n", i);
+                return 1;
+            }
+        }
+    }
+
+    std::puts("PASS: PHASE16 O(CBVs) RefreshDirectTitleCbvsLocked tracking and end-to-end SyncPlacedMirroredHeaps RO-guard verified");
+    return 0;
+}
+
+static int TestPhase17DeferredPendingRoArmAndCbvHash()
+{
+    using namespace pc_compat;
+    using Microsoft::WRL::ComPtr;
+    using Bridge = ScarlettDescriptorBridge;
+
+    // Part A: Zero-SEH SSE2 HashCbvTitleBytes correctness across scalar, SSE2,
+    // multi-page boundaries, single-byte mutations, and unreadable addresses.
+    {
+        struct CbvBufAlloc {
+            uint8_t* ptr = nullptr;
+            ~CbvBufAlloc() { if (ptr) VirtualFree(ptr, 0, MEM_RELEASE); }
+        } cbvMem;
+        cbvMem.ptr = static_cast<uint8_t*>(
+            VirtualAlloc(nullptr, 16384u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (!cbvMem.ptr) {
+            std::puts("FAIL: PHASE17 CBV VirtualAlloc failed");
+            return 1;
+        }
+        for (size_t i = 0u; i < 16384u; ++i) {
+            cbvMem.ptr[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+        }
+        const UINT64 baseVa = reinterpret_cast<UINT64>(cbvMem.ptr);
+        const UINT sizes[]{16u, 48u, 64u, 256u, 4096u, 8208u};
+        for (UINT sz : sizes) {
+            bool usedAlias = true;
+            const uint64_t h0 = Bridge::HashCbvTitleBytesForTesting(baseVa, sz, &usedAlias);
+            const uint64_t hRepeat = Bridge::HashCbvTitleBytesForTesting(baseVa, sz, &usedAlias);
+            if (h0 == 0ull || h0 != hRepeat) {
+                std::printf("FAIL: PHASE17 HashCbvTitleBytes unstable for sz=%u\n", sz);
+                return 1;
+            }
+            const UINT offsets[]{0u, sz / 2u, sz - 1u};
+            for (UINT off : offsets) {
+                cbvMem.ptr[off] ^= 0x5Au;
+                const uint64_t hMut = Bridge::HashCbvTitleBytesForTesting(baseVa, sz);
+                cbvMem.ptr[off] ^= 0x5Au;
+                const uint64_t hRestored = Bridge::HashCbvTitleBytesForTesting(baseVa, sz);
+                if (hMut == 0ull || hMut == h0 || hRestored != h0) {
+                    std::printf("FAIL: PHASE17 HashCbvTitleBytes mutation check failed sz=%u off=%u\n", sz, off);
+                    return 1;
+                }
+            }
+        }
+        if (Bridge::HashCbvTitleBytesForTesting(0ull, 256u) != 0ull ||
+            Bridge::HashCbvTitleBytesForTesting(0x100ull, 256u) != 0ull ||
+            Bridge::HashCbvTitleBytesForTesting(baseVa, 0u) != 0ull) {
+            std::puts("FAIL: PHASE17 HashCbvTitleBytes did not reject invalid inputs");
+            return 1;
+        }
+        DWORD oldProt = 0u;
+        if (VirtualProtect(cbvMem.ptr, 4096u, PAGE_NOACCESS, &oldProt)) {
+            const uint64_t noAccessHash = Bridge::HashCbvTitleBytesForTesting(baseVa, 256u);
+            VirtualProtect(cbvMem.ptr, 4096u, oldProt, &oldProt);
+            if (noAccessHash != 0ull) {
+                std::puts("FAIL: PHASE17 HashCbvTitleBytes did not return 0 on PAGE_NOACCESS");
+                return 1;
+            }
+        }
+    }
+
+    // Part B: PendingRawToken slot with prevSig==0 and isDeferredTexPending(slot)==true
+    // must stay curPageClean=true, avoid repeated ResolvePendingRawToken calls,
+    // allow its 64 KiB mirror block to arm PAGE_READONLY, and stay armed across
+    // quiet ClearLastSyncedTokenSig(slot, /*invalidateMirrorRo=*/false).
+    const HMODULE dll = LoadLibraryW(L"d3d12.dll");
+    const auto create = dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(dll, "D3D12CreateDevice")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
+        std::puts("PHASE17 SKIP: native D3D12 device unavailable for Part B");
+        return 0;
+    }
+    const UINT inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (inc != sizeof(Bridge::CpuMirrorToken)) {
+        std::puts("PHASE17 SKIP: incompatible descriptor increment for Part B");
+        return 0;
+    }
+
+    constexpr size_t kMirrorPages = 8u;
+    constexpr size_t kMirrorBytes = kMirrorPages * 65536u;
+    constexpr UINT kVisSlots = static_cast<UINT>(kMirrorBytes / sizeof(Bridge::CpuMirrorToken)); // 16384 -> 8192 direct (4 RO blocks)
+    auto& roGuard = ScarlettReadOnlyPageGuard::SharedInstance();
+    struct PrivMirrorAlloc17 {
+        uint8_t* ptr = nullptr;
+        ~PrivMirrorAlloc17() { if (ptr) VirtualFree(ptr, 0, MEM_RELEASE); }
+    } visMem;
+    for (uintptr_t va = 0x1f00000000ull; va < 0x1f80000000ull && !visMem.ptr; va += 0x1000000ull) {
+        bool virgin = true;
+        for (size_t i = 0u; i < kMirrorPages; ++i) {
+            const auto st = roGuard.QueryPageState(static_cast<uint64_t>(va) + i * 65536ull);
+            if (st.armed || st.backedOff || st.faultCooldownActive || st.faultCount != 0u) {
+                virgin = false;
+                break;
+            }
+        }
+        if (!virgin) continue;
+        visMem.ptr = static_cast<uint8_t*>(VirtualAlloc(
+            reinterpret_cast<void*>(va), kMirrorBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    }
+    if (!visMem.ptr) {
+        visMem.ptr = static_cast<uint8_t*>(
+            VirtualAlloc(nullptr, kMirrorBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    }
+    if (!visMem.ptr) {
+        std::puts("FAIL: PHASE17 VirtualAlloc failed");
+        return 1;
+    }
+    const UINT64 visBase = reinterpret_cast<UINT64>(visMem.ptr);
+
+    Bridge bridge(device.Get());
+    bridge.SetCpuCopyMirrorEnabled(true);
+    Bridge::HeapOptions visOpts{};
+    visOpts.xboxCpu = {visBase, inc};
+    visOpts.xboxGpu = {visBase, inc};
+    visOpts.mirrorXboxCpu = true;
+    D3D12_DESCRIPTOR_HEAP_DESC visHd{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kVisSlots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> visHeap;
+    if (FAILED(bridge.CreateHeap(visHd, visOpts, visHeap)) || !visHeap) {
+        std::puts("FAIL: PHASE17 visible mirror heap creation failed");
+        return 1;
+    }
+
+    // Write a PendingRawToken into block 2 (slot 4096), clear sig quietly, and mark deferred pending.
+    Bridge::CpuMirrorToken pendTok{};
+    pendTok.magic = Bridge::kCpuMirrorTokenMagic;
+    pendTok.kindAndGen = static_cast<uint32_t>(Bridge::kCpuMirrorKindLazySrv) | (1u << 4u);
+    pendTok.view.recordId = Bridge::kPendingRawRecordFlag | 4096u;
+    pendTok.view.encodedStride = 1u;
+    pendTok.view.contentHash = 0x1717171717171717ull;
+    pendTok.view.reserved = 12345ull;
+    if (!Bridge::IsPendingRawToken(pendTok)) {
+        std::puts("FAIL: PHASE17 crafted token is not IsPendingRawToken");
+        return 1;
+    }
+    std::memcpy(visMem.ptr + SIZE_T{4096u} * sizeof(Bridge::CpuMirrorToken),
+                &pendTok, sizeof(Bridge::CpuMirrorToken));
+    visHeap->ClearLastSyncedTokenSig(4096u, /*invalidateMirrorRo=*/false);
+    visHeap->MarkDeferredTexPendingForTest(4096u);
+
+    if (ScarlettReadOnlyPageGuard::IsEnabled() && visHeap->MirrorRangeValidated()) {
+        for (int s = 0; s < 4; ++s) {
+            const UINT synced = bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kVisSlots, /*allowDeferredUmaTex=*/false);
+            if (synced != 0u) {
+                std::printf("FAIL: PHASE17 deferred-pending slot unexpectedly synced=%u on pass %d\n", synced, s);
+                return 1;
+            }
+        }
+        MEMORY_BASIC_INFORMATION mbi2{};
+        if (visHeap->MirrorRoArmedCount() < 4u ||
+            VirtualQuery(visMem.ptr + 2u * 65536u, &mbi2, sizeof(mbi2)) == 0u ||
+            (mbi2.Protect & 0xFFu) != PAGE_READONLY) {
+            std::printf("FAIL: PHASE17 block 2 with deferred-pending slot failed to arm PAGE_READONLY (armed=%llu prot=0x%lX)\n",
+                static_cast<unsigned long long>(visHeap->MirrorRoArmedCount()),
+                static_cast<unsigned long>(mbi2.Protect));
+            return 1;
+        }
+        // Quiet ClearLastSyncedTokenSig(4096, false) must NOT trigger force-dirty rescan or disarm block 2.
+        visHeap->ClearLastSyncedTokenSig(4096u, /*invalidateMirrorRo=*/false);
+        const UINT syncedQuiet = bridge.SyncPlacedMirroredHeaps(nullptr, nullptr, kVisSlots, /*allowDeferredUmaTex=*/false);
+        MEMORY_BASIC_INFORMATION mbi2After{};
+        if (syncedQuiet != 0u ||
+            VirtualQuery(visMem.ptr + 2u * 65536u, &mbi2After, sizeof(mbi2After)) == 0u ||
+            (mbi2After.Protect & 0xFFu) != PAGE_READONLY) {
+            std::puts("FAIL: PHASE17 quiet ClearLastSyncedTokenSig disturbed armed block 2");
+            return 1;
+        }
+        visHeap.reset();
+        for (size_t i = 0u; i < 4u; ++i) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(visMem.ptr + i * 65536u, &mbi, sizeof(mbi)) == 0u ||
+                (mbi.Protect & 0xFFu) != PAGE_READWRITE ||
+                roGuard.QueryPageState(visBase + i * 65536ull).armed) {
+                std::printf("FAIL: PHASE17 Heap::~Heap() left block %zu armed\n", i);
+                return 1;
+            }
+        }
+    }
+
+    std::puts("PASS: PHASE17 zero-SEH SSE2 HashCbvTitleBytes and deferred-pending RO-guard arming verified");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     using TableCache = pc_compat::d3d12_internal::uma_refresh_detail::ThreadLocalScratch;
@@ -7394,9 +7845,11 @@ int main(int argc, char** argv)
     const int phase12a = TestPhase12aSiblingDisarmNoClobberAndLargeRingQuiescent();
     const int phase13a = TestPhase13aFastWbHashLargeWwRingAndTableCache();
     const int phase14 = TestPhase14UmaTableCacheRoSubsetAndAvx2();
-    if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0 || phase6b != 0 || phase7aRing != 0 || phase7aDs != 0 || phase9aGpu != 0 || phase10aRo != 0 || phase11aRoot != 0 || phase12a != 0 || phase13a != 0 || phase14 != 0) {
-        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d BUG-A=%d BUG-B=%d BUG-D=%d PHASE6B=%d PHASE7A-RING=%d PHASE7A-DS=%d PHASE9A-GPU=%d PHASE10A-RO=%d PHASE11A-ROOT=%d PHASE12A=%d PHASE13A=%d PHASE14=%d)\n",
-            uma, xmemUma, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare, bugA, bugB, bugD, phase6b, phase7aRing, phase7aDs, phase9aGpu, phase10aRo, phase11aRoot, phase12a, phase13a, phase14);
+    const int phase16 = TestPhase16MirrorCbvIndexAndRoGuard();
+    const int phase17 = TestPhase17DeferredPendingRoArmAndCbvHash();
+    if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0 || phase6b != 0 || phase7aRing != 0 || phase7aDs != 0 || phase9aGpu != 0 || phase10aRo != 0 || phase11aRoot != 0 || phase12a != 0 || phase13a != 0 || phase14 != 0 || phase16 != 0 || phase17 != 0) {
+        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d BUG-A=%d BUG-B=%d BUG-D=%d PHASE6B=%d PHASE7A-RING=%d PHASE7A-DS=%d PHASE9A-GPU=%d PHASE10A-RO=%d PHASE11A-ROOT=%d PHASE12A=%d PHASE13A=%d PHASE14=%d PHASE16=%d PHASE17=%d)\n",
+            uma, xmemUma, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare, bugA, bugB, bugD, phase6b, phase7aRing, phase7aDs, phase9aGpu, phase10aRo, phase11aRoot, phase12a, phase13a, phase14, phase16, phase17);
         return 1;
     }
     std::puts("PASS: binding/UMA coherency, span coalescing, graphics scans, and post-dispatch UAV barriers");

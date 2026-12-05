@@ -289,10 +289,16 @@ public:
     }
 
     using AuxiliaryQueueWaitFn = void (*)(ID3D12CommandQueue* consumerQueue) noexcept;
+    using AsyncSubmitNotifyFn = void (*)() noexcept;
 
     void RegisterAuxiliaryQueueWait(AuxiliaryQueueWaitFn fn) noexcept
     {
         auxQueueWaitFn_.store(fn, std::memory_order_release);
+    }
+
+    void RegisterAsyncSubmitNotify(AsyncSubmitNotifyFn fn) noexcept
+    {
+        asyncSubmitNotifyFn_.store(fn, std::memory_order_release);
     }
 
     // Non-blocking GPU-side wait ensuring consumerQueue sees completed COPY-queue
@@ -934,6 +940,9 @@ private:
         const HRESULT hr = dev.tileQueue->Signal(dev.tileFence.Get(), target);
         if (FAILED(hr)) return hr;
         dev.latestSignaledFence.store(target, std::memory_order_release);
+        if (const auto notify = Instance().asyncSubmitNotifyFn_.load(std::memory_order_acquire)) {
+            notify();
+        }
         outFenceVal = target;
         return S_OK;
     }
@@ -1251,6 +1260,7 @@ private:
     std::atomic<UINT64> demotedBytesQueued_{0ull}, unmappedBytesFreed_{0ull};
     std::atomic<UINT64> liveHeapBytes_{0ull}, liveMappedBytes_{0ull};
     std::atomic<AuxiliaryQueueWaitFn> auxQueueWaitFn_{nullptr};
+    std::atomic<AsyncSubmitNotifyFn> asyncSubmitNotifyFn_{nullptr};
 };
 
 } // namespace pc_compat::srv_backing

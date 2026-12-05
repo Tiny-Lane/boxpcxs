@@ -760,7 +760,11 @@ bool ClampIndirectChunk(
         return false;
     }
 
-    if (list.resourceRegistry && ctx.resolvedArg.titleBaseVa != 0ull &&
+    const bool skipGpuWrittenUavRefresh = ctx.resolvedArg.allowUav &&
+        (pc_compat::GpuWrittenResourceTracker::Instance().QueryWriteEpoch(
+            ctx.resolvedArg.resource.Get()) != 0ull);
+    if (!skipGpuWrittenUavRefresh &&
+        list.resourceRegistry && ctx.resolvedArg.titleBaseVa != 0ull &&
         chunkSrcOffset <= UINT64_MAX - ctx.resolvedArg.titleBaseVa &&
         (chunkSrcOffset > ctx.resolvedArg.byteOffset || clampArgBytes > 65536ull)) {
         ComPtr<ID3D12Device> devHold;

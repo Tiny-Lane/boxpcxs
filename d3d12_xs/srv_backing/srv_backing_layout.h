@@ -91,6 +91,7 @@ void ReleaseNeutralGrayUploaderForOwner(const void* ownerResolver) noexcept;
 void ReleaseTagBufferCacheForOwner(const void* ownerResolver) noexcept;
 void QueueNeutralGrayGpuWaitLatest(ID3D12CommandQueue* consumerQueue) noexcept;
 void WaitForNeutralGrayIdle(ID3D12Device* device) noexcept;
+void EnsureReservedTileAsyncSubmitHook() noexcept;
 
 // Thread-local xmemMappingGen-validated page residency + alias cache for
 // XMem placeholder pools (bypasses repeated cross-DLL XMemCompatQueryUmaRange /
@@ -306,6 +307,9 @@ struct PendDecXrayCounters {
     std::atomic<UINT64> bufRegCnt{0ull}, bufRegTicks{0ull};
     std::atomic<UINT64> bufSlabCnt{0ull}, bufSlabTicks{0ull};
     std::atomic<UINT64> bufSlabExHitCnt{0ull}, bufSlabCovHitCnt{0ull}, bufSlabMissCnt{0ull};
+    std::atomic<UINT64> bufSlabMissNoEntry{0ull}, bufSlabMissDeadSlab{0ull};
+    std::atomic<UINT64> bufSlabMissSampleDiff{0ull}, bufSlabMissDigestDiff{0ull};
+    std::atomic<UINT64> bufSlabStaticSlabsUsed{0ull}, bufSlabDynDetached{0ull};
     std::atomic<UINT64> bufSlabAllocTicks{0ull}, bufSlabCopyTicks{0ull};
     std::atomic<UINT64> bufUpCnt{0ull}, bufUpTicks{0ull}, bufUpHitCnt{0ull};
     std::atomic<UINT64> bufTagCnt{0ull}, bufTagTicks{0ull};
@@ -367,11 +371,12 @@ inline void FlushPendDecXrayFileIfDue(bool force = false) noexcept
     const auto cnt = [&](const std::atomic<UINT64>& a) noexcept -> unsigned long long {
         return static_cast<unsigned long long>(a.load(std::memory_order_relaxed));
     };
-    char buf[1024]{};
+    char buf[1280]{};
     const int n = std::snprintf(
         buf, sizeof(buf),
         "[pc_compat][pend_dec_xray] srv(tot=%.2fms/%llu unal=%.2fms/%llu "
-        "bufReg=%.2fms/%llu bufSlab=%.2fms/%llu[ex=%llu cov=%llu miss=%llu alloc=%.2fms copy=%.2fms] "
+        "bufReg=%.2fms/%llu bufSlab=%.2fms/%llu[ex=%llu cov=%llu miss=%llu"
+        "(noEnt=%llu dead=%llu samp=%llu dig=%llu) statSlabs=%llu dynDet=%llu alloc=%.2fms copy=%.2fms] "
         "bufUp=%.2fms/%llu[hit=%llu] bufTag=%.2fms/%llu "
         "texReg=%.2fms/%llu texDef=%.2fms/%llu texImm=%.2fms/%llu texPh=%.2fms/%llu "
         "ensNat=%.2fms/%llu recon=%.2fms/%llu) "
@@ -381,6 +386,9 @@ inline void FlushPendDecXrayFileIfDue(bool force = false) noexcept
         ms(c.bufRegTicks), cnt(c.bufRegCnt),
         ms(c.bufSlabTicks), cnt(c.bufSlabCnt),
         cnt(c.bufSlabExHitCnt), cnt(c.bufSlabCovHitCnt), cnt(c.bufSlabMissCnt),
+        cnt(c.bufSlabMissNoEntry), cnt(c.bufSlabMissDeadSlab),
+        cnt(c.bufSlabMissSampleDiff), cnt(c.bufSlabMissDigestDiff),
+        cnt(c.bufSlabStaticSlabsUsed), cnt(c.bufSlabDynDetached),
         ms(c.bufSlabAllocTicks), ms(c.bufSlabCopyTicks),
         ms(c.bufUpTicks), cnt(c.bufUpCnt), cnt(c.bufUpHitCnt),
         ms(c.bufTagTicks), cnt(c.bufTagCnt),

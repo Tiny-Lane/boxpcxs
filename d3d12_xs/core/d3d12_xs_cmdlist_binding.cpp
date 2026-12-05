@@ -6,6 +6,7 @@
 #include "binding/pre_resolved_binding.h"
 #include "binding/compute_pso_demand.h"
 #include "cmdlist/cmdlist_core_internal.h"
+#include "translated_gfx/direct_bindless_shadow_sync.h"
 #include "translated_gfx/translated_gfx_internal.h"
 #include "../translated/compute_resource_access.h"
 #include "uma/uma_buffer_refresh.h"
@@ -1847,7 +1848,9 @@ bool TryRecordTranslatedComputeOptimized(
         // dispatches already materialize their exact bound table ranges above.
         if (indexesGlobalHeap && descriptors->HasAnyShaderVisiblePendingRawDirty()) {
             ScopedPhaseTimer subMatDirty(GetPhaseProfileCounters().computeSubMatDirtyTicks);
-            (void)descriptors->MaterializeDirtyForVisibleHeap(state.viewHeap);
+            if (descriptors->MaterializeDirtyForVisibleHeap(state.viewHeap) != 0u) {
+                translated_gfx_detail::NoteDirectBindlessShadowHeapMaterialized();
+            }
         }
         if (needsBindlessUmaRefresh) {
             ScopedPhaseTimer subBindless(GetPhaseProfileCounters().computeSubBindlessUmaTicks);
@@ -1997,6 +2000,22 @@ bool TryRecordTranslatedComputeOptimized(
                 outReport = {Outcome::StrictRejected, E_OUTOFMEMORY, "translated-resource-tracking-oom"};
             }
             return true;
+        }
+        if (pc_compat::translated_shader_cache::UsesDirectResourceHeapBufferRead(plan.cs.featureMask) &&
+            descriptors && state.viewHeap) {
+            (void)translated_gfx_detail::SyncDirectBindlessReadOnlyBufferShadows(
+                self, self->recordingGeneration, desktop, descriptors, state.viewHeap,
+                [&](const pc_compat::ScarlettDescriptorBridge::UavShadowEntry& shadow, UINT64 copyBytes) noexcept {
+                    (void)RefreshBufferShadowSource(
+                        tableRefreshCtx, shadow, copyBytes, self->slotMemoryUsedInList,
+                        /*protectUntrackedWrites=*/true);
+                },
+                [&](ID3D12Resource* srcRes) noexcept {
+                    return self->computeRecording.UmaPoolStateBeforeCopy(srcRes);
+                },
+                [&](ID3D12Resource* res) noexcept {
+                    return self->computeRecording.RetainExternalObject(res);
+                });
         }
     }
     const UINT uavBarrierResCount = static_cast<UINT>(uavBarrierResources.size());
@@ -2157,9 +2176,16 @@ bool TryRecordTranslatedComputeOptimized(
                 gpuTracker.AdvanceWriteEpoch(bufUav);
             }
         }
-        if (hasUnknownBufferWrites) {
-            gpuTracker.InvalidateUnknownWrites();
+        if (!uavBarrierResources.empty()) {
+            translated_gfx_detail::NoteDirectBindlessKnownBufWrite();
         }
+        if (hasUnknownBufferWrites) {
+            translated_gfx_detail::NoteDirectBindlessBufUavWrite();
+        }
+        // Do not call InvalidateUnknownWrites() for direct-bindless buffer UAVs:
+        // unknownWriteEpoch_ invalidates unrelated read-only shadow copies in
+        // CollectAndSyncOptUavShadows (cleanRo) and texture alias twins, causing
+        // redundant GPU CopyBufferRegion traffic on every indirect compute batch.
     }
     self->RestoreTextureStates();
     if (deferPostDispatchUav) {

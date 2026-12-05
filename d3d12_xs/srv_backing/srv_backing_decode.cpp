@@ -544,7 +544,7 @@ inline __declspec(noinline) int VerifySpanChunksAndHashSubSeh(
 
 // Two-tier persistently-mapped UPLOAD / ReBAR GPU_UPLOAD slab pool for TranslatedOnlyMode UMA buffer SRVs.
 // Avoids per-buffer CreateCommittedResource + umaBuffers_ thrashing during world streaming:
-// - Static tier: lazily allocated 8 MiB slabs (up to 8 = 64 MiB), never overwritten in-place;
+// - Static tier: lazily allocated 8 MiB slabs (up to 128 = 1024 MiB), never overwritten in-place;
 //   when full, seamlessly spills into the dynamic rotating ring instead of falling back to WDDM allocs.
 // - Dynamic ring tier: up to 16 x 8 MiB lazy slabs (128 MiB) for mutating per-frame buffers; slabs are
 //   only recycled in-place when activeWriters == 0 and COM refcount == 1. Slabs held by descriptor
@@ -565,7 +565,7 @@ public:
     static constexpr UINT64 kSlabBytes = 8ull * 1024ull * 1024ull;
     static constexpr UINT64 kMaxSlabBufferBytes = 4ull * 1024ull * 1024ull;
     static constexpr UINT64 kMaxPooledGpuUploadSlabBudgetBytes = 128ull * 1024ull * 1024ull;
-    static constexpr size_t kMaxStaticSlabs = 32u;
+    static constexpr size_t kMaxStaticSlabs = 128u;
     static constexpr size_t kDynamicSlabCount = 16u;
     static constexpr size_t kMaxRecycledDynamicSlabs = 16u;
     static constexpr uint32_t kDetachedPresentGraceCycles = 2u;
@@ -575,9 +575,9 @@ public:
     static constexpr size_t kMaxGraceDetachedSlabs = 4u;
     static constexpr size_t kEmergencyDetachedCap = 24u;
     static constexpr size_t kIndexShardCount = 64u;
-    static constexpr size_t kIndexSetsPerShard = 128u;
+    static constexpr size_t kIndexSetsPerShard = 512u;
     static constexpr size_t kIndexWays = 4u;
-    static constexpr size_t kRegionShardCount = 64u;
+    static constexpr size_t kRegionShardCount = 256u;
     static constexpr size_t kMaxRegionSpans = 8u;
     static constexpr size_t kMaxRegionDirtyIntervals = 8u;
     static constexpr UINT64 kMaxCoalescedSpanBytes = 65536ull;
@@ -637,6 +637,13 @@ public:
         const size_t shardIdx = keyHash & (kIndexShardCount - 1u);
         const size_t setIdx = (keyHash >> 6u) & (kIndexSetsPerShard - 1u);
         IndexShard& shard = indexShards_[shardIdx];
+        enum class SlabMissReason : uint8_t {
+            NoEntry = 0u,
+            DeadSlab = 1u,
+            SampleDiff = 2u,
+            DigestDiff = 3u,
+        };
+        SlabMissReason missReason = SlabMissReason::NoEntry;
         bool seenBeforeWithDifferentContent = false;
         bool haveCachedEntry = false;
         IndexEntry cachedEntry{};
@@ -659,6 +666,7 @@ public:
                 IsSlabGenLive(cachedEntry.isDynamic, cachedEntry.slabIdx, cachedEntry.slabGen);
             if (!entryLiveAndAligned && cachedEntry.contentMutated) {
                 seenBeforeWithDifferentContent = true;
+                missReason = SlabMissReason::DeadSlab;
             } else {
                 int sampleStatus = 1;
                 if (cachedEntry.samples.valid) {
@@ -666,6 +674,7 @@ public:
                 }
                 if (sampleStatus == 0) {
                     seenBeforeWithDifferentContent = true;
+                    missReason = SlabMissReason::SampleDiff;
                 } else if (sampleStatus > 0 && entryLiveAndAligned) {
                     uint64_t dLo = 0ull;
                     uint64_t dHi = 0ull;
@@ -684,10 +693,14 @@ public:
                                 }
                                 return true;
                             }
+                            missReason = SlabMissReason::DeadSlab;
                         } else {
                             seenBeforeWithDifferentContent = true;
+                            missReason = SlabMissReason::DigestDiff;
                         }
                     }
+                } else if (!entryLiveAndAligned) {
+                    missReason = SlabMissReason::DeadSlab;
                 }
             }
         }
@@ -824,6 +837,20 @@ public:
             const INT64 dt = QueryPendDecQpcNow() - tSlabStart;
             xray.bufSlabCnt.fetch_add(1ull, std::memory_order_relaxed);
             xray.bufSlabMissCnt.fetch_add(1ull, std::memory_order_relaxed);
+            switch (missReason) {
+            case SlabMissReason::NoEntry:
+                xray.bufSlabMissNoEntry.fetch_add(1ull, std::memory_order_relaxed);
+                break;
+            case SlabMissReason::DeadSlab:
+                xray.bufSlabMissDeadSlab.fetch_add(1ull, std::memory_order_relaxed);
+                break;
+            case SlabMissReason::SampleDiff:
+                xray.bufSlabMissSampleDiff.fetch_add(1ull, std::memory_order_relaxed);
+                break;
+            case SlabMissReason::DigestDiff:
+                xray.bufSlabMissDigestDiff.fetch_add(1ull, std::memory_order_relaxed);
+                break;
+            }
             if (dt > 0LL) xray.bufSlabTicks.fetch_add(static_cast<UINT64>(dt), std::memory_order_relaxed);
         }
         return true;
@@ -896,6 +923,10 @@ private:
                 detachedSlabs_.push_back(DetachedSlab{
                     std::move(s.resource), s.mapped, 0u, 0u, GetTickCount64(), 0ull, false});
                 detachedCount_.store(detachedSlabs_.size(), std::memory_order_release);
+                auto& xray = GetPendDecXrayCounters();
+                if (xray.enabled.load(std::memory_order_relaxed)) {
+                    xray.bufSlabDynDetached.fetch_add(1ull, std::memory_order_relaxed);
+                }
             } catch (...) {
                 PushDroppedOrRelease(std::move(s.resource), s.mapped, outFallbackDropped);
             }
@@ -1656,6 +1687,14 @@ private:
                         continue;
                     }
                     installOrRecycleCreated(staticSlabs_[targetIdx], created, mapped);
+                    auto& xray = GetPendDecXrayCounters();
+                    if (xray.enabled.load(std::memory_order_relaxed)) {
+                        const UINT64 used = static_cast<UINT64>(targetIdx + 1u);
+                        UINT64 curMax = xray.bufSlabStaticSlabsUsed.load(std::memory_order_relaxed);
+                        while (used > curMax &&
+                               !xray.bufSlabStaticSlabsUsed.compare_exchange_weak(
+                                   curMax, used, std::memory_order_relaxed)) {}
+                    }
                 }
                 if (activeStaticSlab_ >= kMaxStaticSlabs) {
                     break;
@@ -2422,6 +2461,10 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
             resolveOpts.includeProxy = !peekMeta.hasNative;
             resolveOpts.includeNative = true;
             resolvedHit = registry_->ResolveAny(lookupBufAddr, resolved, resolveOpts);
+            if (resolvedHit && !resolved.native && !resolved.proxy && !resolveOpts.includeProxy) {
+                resolveOpts.includeProxy = true;
+                resolvedHit = registry_->ResolveAny(lookupBufAddr, resolved, resolveOpts);
+            }
             if (!resolvedHit && lookupBufAddr == titleAddr) {
                 const UINT64 aliasedAddr = cachedBaseAliasAddr ? cachedBaseAliasAddr : srv_backing::TranslateScarlettUmaAliasCached(titleAddr);
                 if (aliasedAddr != 0ull && aliasedAddr != titleAddr) {
@@ -2495,19 +2538,33 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
             } else if (resolved.proxy &&
                        resolved.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
                 if (auto sr = ScarlettResource::AcquireFromResource(resolved.proxy.Get())) {
-                    // Materialize GPU/UAV-flagged or
-                    // non-CPU-readable lazy buffers directly; CPU-readable UMA buffers fall
-                    // through to GetOrCreateUploadBuffer (with view slicing and live coherency).
+                    // Materialize GPU/UAV-flagged, GPU-written, or non-CPU-readable lazy
+                    // buffers directly (both element-aligned and 4-byte-aligned unaligned
+                    // views, matching the native branch above); purely CPU-written lazy UMA
+                    // buffers fall through to UmaBufferSlabPool / GetOrCreateUploadBuffer.
                     const D3D12_RESOURCE_DESC planned = sr->PlannedNativeDesc();
                     const D3D12_RESOURCE_DESC origDesc = sr->ScarlettDesc();
-                    const bool layoutEligible =
+                    const bool boundsEligible =
                         !(planned.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
-                        (resolved.offset % elemBytes) == 0ull &&
                         resolved.offset <= planned.Width &&
                         viewRequiredBytes <= planned.Width - resolved.offset;
-                    if (layoutEligible) {
+                    const bool offsetAligned = ((resolved.offset % elemBytes) == 0ull);
+                    const UINT64 totalOffBytes =
+                        resolved.offset + effectiveFirstElement * elemBytes;
+                    const UINT64 viewSpanBytes =
+                        static_cast<UINT64>(effectiveNumElements) * elemBytes;
+                    const bool canUnalignedRawShadow =
+                        !offsetAligned &&
+                        ((totalOffBytes & 3ull) == 0ull) &&
+                        ((viewSpanBytes & 3ull) == 0ull) &&
+                        viewSpanBytes > 0ull &&
+                        (viewSpanBytes / 4ull) <= static_cast<UINT64>(UINT_MAX);
+                    if (boundsEligible && (offsetAligned || canUnalignedRawShadow)) {
+                        ID3D12Resource* existingNat = sr->NativeResourceIfMaterialized();
                         bool gpuWrittenOrUnreadable =
-                            ((origDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0);
+                            ((origDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) ||
+                            (existingNat != nullptr &&
+                             GpuWrittenResourceTracker::Instance().QueryWriteEpoch(existingNat) != 0ull);
                         if (!gpuWrittenOrUnreadable) {
                             UINT64 unusedVa = 0ull;
                             bool cpuReadable = false;
@@ -2515,21 +2572,48 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                             gpuWrittenOrUnreadable = !cpuReadable;
                         }
                         if (gpuWrittenOrUnreadable) {
-                            if (ID3D12Resource* nat = sr->EnsureNative()) {
+                            if (ID3D12Resource* nat = existingNat ? existingNat : sr->EnsureNative()) {
                                 const D3D12_RESOURCE_DESC natDesc = nat->GetDesc();
                                 if (natDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
                                     !(natDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
                                     resolved.offset <= natDesc.Width &&
                                     viewRequiredBytes <= natDesc.Width - resolved.offset) {
-                                    if (prePeekHint.outDecodedFromRegistry) {
-                                        *prePeekHint.outDecodedFromRegistry = true;
+                                    if (offsetAligned) {
+                                        if (prePeekHint.outDecodedFromRegistry) {
+                                            *prePeekHint.outDecodedFromRegistry = true;
+                                        }
+                                        recordBufRegXray();
+                                        return finishBufferSrv(
+                                            nat,
+                                            effectiveFirstElement + (resolved.offset / elemBytes),
+                                            effectiveNumElements, effectiveNumElements, resolved.offset, false,
+                                            resolved.exactBase ? bufExact_ : bufInterval_);
                                     }
-                                    recordBufRegXray();
-                                    return finishBufferSrv(
-                                        nat,
-                                        effectiveFirstElement + (resolved.offset / elemBytes),
-                                        effectiveNumElements, effectiveNumElements, resolved.offset, false,
-                                        resolved.exactBase ? bufExact_ : bufInterval_);
+                                    if (canUnalignedRawShadow) {
+                                        if (prePeekHint.outDecodedFromRegistry) {
+                                            *prePeekHint.outDecodedFromRegistry = true;
+                                        }
+                                        if (prePeekHint.outResourceIsNativeUnwrapped) {
+                                            *prePeekHint.outResourceIsNativeUnwrapped = true;
+                                        }
+                                        out.resource = nat;
+                                        out.useDefaultDesc = false;
+                                        out.desc = {};
+                                        out.desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                                        out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                                        out.desc.Shader4ComponentMapping = mapping;
+                                        out.desc.Buffer.FirstElement = totalOffBytes / 4ull;
+                                        out.desc.Buffer.NumElements = static_cast<UINT>(viewSpanBytes / 4ull);
+                                        out.desc.Buffer.StructureByteStride = 0u;
+                                        out.desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                                        srv_backing::SetDecodedBufferMeta(
+                                            outBufMeta, titleAddr, resByteSize, effectiveFirstElement,
+                                            effectiveNumElements, effectiveStride, effectiveFlags,
+                                            resolved.offset, false);
+                                        (resolved.exactBase ? bufExact_ : bufInterval_).fetch_add(1u, std::memory_order_relaxed);
+                                        recordBufRegXray();
+                                        return S_OK;
+                                    }
                                 }
                             }
                         }

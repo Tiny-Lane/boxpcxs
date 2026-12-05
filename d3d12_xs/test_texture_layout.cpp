@@ -936,6 +936,10 @@ static void CheckUnalignedRawShadowGpuParity() {
     using CreateCommittedFn = HRESULT(STDMETHODCALLTYPE*)(
         void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
         D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+    using CreatePlacedXFn = HRESULT(STDMETHODCALLTYPE*)(
+        void*, D3D12_GPU_VIRTUAL_ADDRESS, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES,
+        const D3D12_CLEAR_VALUE*, REFIID, void**);
+    using WriteSrvXFn = void(STDMETHODCALLTYPE*)(void*, const void*, const void*, SIZE_T);
     using HeapCpuStartFn = SIZE_T(STDMETHODCALLTYPE*)(void*);
     using HeapGpuStartFn = UINT64(STDMETHODCALLTYPE*)(void*);
     using ExecListsFn = void(STDMETHODCALLTYPE*)(void*, UINT, ID3D12CommandList* const*);
@@ -963,7 +967,12 @@ static void CheckUnalignedRawShadowGpuParity() {
     const auto createUav = std::bit_cast<CreateUavFn>(devVt[0x98 / sizeof(FARPROC)]);
     const auto copyDescSimple = std::bit_cast<CopyDescSimpleFn>(devVt[0xC0 / sizeof(FARPROC)]);
     const auto createCommitted = std::bit_cast<CreateCommittedFn>(devVt[0xD8 / sizeof(FARPROC)]);
+    const auto createPlacedX = std::bit_cast<CreatePlacedXFn>(devVt[0x160 / sizeof(FARPROC)]);
+    const auto writeSrvX = std::bit_cast<WriteSrvXFn>(devVt[0x230 / sizeof(FARPROC)]);
     const auto createListX = std::bit_cast<CreateListXFn>(devVt[0x248 / sizeof(FARPROC)]);
+
+    void* const lazyUavMem = ::VirtualAlloc(nullptr, 65536u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(lazyUavMem != nullptr);
 
     {
         ComPtr<ID3D12CommandAllocator> alloc;
@@ -1422,10 +1431,93 @@ static void CheckUnalignedRawShadowGpuParity() {
             }
         }
 
+        // Pass 4 (Phase 16): raw WriteShaderResourceViewX at an unaligned 12B-typed offset (+20B,
+        // 20 % 12 != 0) inside an unmaterialized lazy ALLOW_UNORDERED_ACCESS CreatePlacedResourceX
+        // buffer whose CPU RAM stays all zeros. DecodeBufferSrv must materialize the lazy proxy
+        // and emit a 4B-aligned RAW shadow view on the live GPU-written buffer rather than falling
+        // through to CPU-zero UmaBufferSlabPool.
+        {
+            D3D12_RESOURCE_DESC lazyDesc{};
+            lazyDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            lazyDesc.Width = kSrcBytes;
+            lazyDesc.Height = 1u;
+            lazyDesc.DepthOrArraySize = 1u;
+            lazyDesc.MipLevels = 1u;
+            lazyDesc.Format = DXGI_FORMAT_UNKNOWN;
+            lazyDesc.SampleDesc = {1u, 0u};
+            lazyDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            lazyDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            ComPtr<ID3D12Resource> lazyUavBuf;
+            CHECK(SUCCEEDED(createPlacedX(
+                rawDev, reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(lazyUavMem),
+                &lazyDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                IID_PPV_ARGS(lazyUavBuf.GetAddressOf()))) && lazyUavBuf);
+
+            D3D12_RESOURCE_DESC rawBufDesc{};
+            rawBufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rawBufDesc.Width = 1024ull;
+            rawBufDesc.Height = 1u;
+            rawBufDesc.DepthOrArraySize = 1u;
+            rawBufDesc.MipLevels = 1u;
+            rawBufDesc.Format = DXGI_FORMAT_UNKNOWN;
+            rawBufDesc.SampleDesc = {1u, 0u};
+            rawBufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            alignas(8) uint8_t rawView[64u]{};
+            D3D12_SHADER_RESOURCE_VIEW_DESC rawTyped{};
+            rawTyped.Format = DXGI_FORMAT_R32G32B32_UINT;
+            rawTyped.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            rawTyped.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            rawTyped.Buffer = {0ull, 6u, 0u, D3D12_BUFFER_SRV_FLAG_NONE};
+            const UINT64 unalignedAddr = reinterpret_cast<UINT64>(lazyUavMem) + 20ull;
+            std::memcpy(rawView, &rawTyped, sizeof(rawTyped));
+            std::memcpy(rawView + 0x28u, &unalignedAddr, sizeof(unalignedAddr));
+            writeSrvX(rawDev, &rawBufDesc, rawView, visCpuAt(8u).ptr);
+
+            // Dispatch 1 runs BEFORE CopyBufferRegion while lazyUavBuf is still an unmaterialized
+            // lazy proxy, forcing DecodeBufferSrv through the resolved.proxy + canUnalignedRawShadow
+            // path. Dispatch 2 then GPU-copies 0xFACE0000|k into lazyUavBuf (CPU RAM stays all 0)
+            // and re-dispatches the exact same descriptor slot to prove it bound the live GPU buffer.
+            CHECK(SUCCEEDED(alloc->Reset()));
+            CHECK(SUCCEEDED(clReset(rawList, alloc.Get(), nullptr)));
+            clSetHeaps(rawList, 1u, &visHeapArg);
+            clSetRoot(rawList, rootSig.Get());
+            clSetPso(rawList, psoTyped3.Get());
+            clSetTable(rawList, 0u, visGpuAt(8u));
+            clSetTable(rawList, 1u, visGpuAt(1u));
+            clDispatch(rawList, 1u, 1u, 1u);
+            CHECK(SUCCEEDED(clClose(rawList)));
+            execLists(queueUnk.Get(), 1u, execArr);
+            CHECK(SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), 8ull)));
+            CHECK(SUCCEEDED(pc_compat::WaitForFenceProgress(fence.Get(), 8ull, 5000u)));
+
+            writeUploadPattern(0xFACE0000u);
+            CHECK(SUCCEEDED(alloc->Reset()));
+            CHECK(SUCCEEDED(clReset(rawList, alloc.Get(), nullptr)));
+            clCopyBuf(rawList, lazyUavBuf.Get(), 0ull, uploadBuf.Get(), 0ull, kSrcBytes);
+            clSetHeaps(rawList, 1u, &visHeapArg);
+            clSetRoot(rawList, rootSig.Get());
+            clSetPso(rawList, psoTyped3.Get());
+            clSetTable(rawList, 0u, visGpuAt(8u));
+            clSetTable(rawList, 1u, visGpuAt(1u));
+            clDispatch(rawList, 1u, 1u, 1u);
+            clBarrier(rawList, 1u, &uavBarrier);
+            clCopyBuf(rawList, rbBuf.Get(), 0ull, outBuf.Get(), 0ull, kOutBytes);
+            CHECK(SUCCEEDED(clClose(rawList)));
+            execLists(queueUnk.Get(), 1u, execArr);
+            CHECK(SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), 9ull)));
+            CHECK(SUCCEEDED(pc_compat::WaitForFenceProgress(fence.Get(), 9ull, 5000u)));
+            std::vector<uint32_t> pass4;
+            readbackWords(pass4);
+            for (uint32_t k = 0u; k < 12u; ++k) {
+                CHECK(pass4[k] == (0xFACE0000u | (5u + k)));
+            }
+        }
+
         clRelease(rawList);
     }
 
     CHECK(devRelease(rawDev) == 0u);
+    CHECK(::VirtualFree(lazyUavMem, 0u, MEM_RELEASE) != FALSE);
     std::puts("PASS: real-GPU unaligned raw/raw-twin & 12B typed buffer SRV shadows read exact live source bytes");
 }
 
@@ -1627,6 +1719,7 @@ static void CheckNeutralGrayGpuParity() {
 
     void* npPtr = nullptr;
     void* npPlacedPtr = nullptr;
+    void* smallPtr = nullptr;
 
     {
         ComPtr<ID3D12CommandAllocator> alloc;
@@ -2016,6 +2109,17 @@ static void CheckNeutralGrayGpuParity() {
                              zBase + 720896ull);
             runSample(commitZeroBc1SmallSlot, vals);
             assertNeutralGrayRgb("mem_commit_zero_BC1_small_1mip", vals);
+
+            const UINT commitZeroRg16SmallSlot = nextSlot++;
+            writeRawTex2dSrv(commitZeroRg16SmallSlot, DXGI_FORMAT_R16G16_UNORM, 32u, 32u, 1u,
+                             zBase + 753664ull);
+            runSample(commitZeroRg16SmallSlot, vals);
+            if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
+                std::fprintf(stderr, "CheckNeutralGrayGpuParity[mem_commit_zero_RG16_small]: rg=(%u,%u)\n",
+                             vals[0], vals[1]);
+            }
+            CHECK(vals[0] >= 126u && vals[0] <= 130u);
+            CHECK(vals[1] >= 126u && vals[1] <= 130u);
         }
 
         // 6) Committed partial-zero multi-mip BC1 streaming texture (all-zero top mips,
@@ -2253,6 +2357,60 @@ static void CheckNeutralGrayGpuParity() {
             npPlaced.Reset();
         }
 
+        // 10) Small (< 128 KiB) multi-mip 128x128 8-mip BC7 texture with all-zero mip 0 and
+        //     solid-red mips [1..7]: verifies partialZeroHeadSplit seeds neutral gray into mip 0
+        //     instead of uploading (0,0,0) neon green, and a second sample preserves neutral gray.
+        {
+            D3D12_RESOURCE_DESC smallDesc{};
+            smallDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            smallDesc.Width = 128ull;
+            smallDesc.Height = 128u;
+            smallDesc.DepthOrArraySize = 1u;
+            smallDesc.MipLevels = 8u;
+            smallDesc.Format = DXGI_FORMAT_BC7_UNORM;
+            smallDesc.SampleDesc = {1u, 0u};
+            smallDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            smallDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            pc_compat::ScarlettTextureLayout smallLayout{};
+            CHECK(pc_compat::ComputeScarlettTextureLayout(smallDesc, smallLayout) == S_OK);
+            CHECK(smallLayout.totalSizeBytes < 128u * 1024u &&
+                  !smallLayout.mips[0].inMipTail && smallLayout.mips[0].offsetBytes > 0u);
+            const size_t smallAllocBytes = (smallLayout.totalSizeBytes + 65535u) & ~size_t{65535u};
+            smallPtr = ::VirtualAlloc(nullptr, smallAllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            CHECK(smallPtr != nullptr);
+
+            // Populate ONLY mips [1..7] [0 .. mips[0].offsetBytes) with BC7 Mode 6 solid red;
+            // leave mip 0 all-zero to mimic streamed small foliage/chroma atlases.
+            std::array<uint8_t, 16u> bc7Red{};
+            UINT bitPos = 0u;
+            const auto writeBits = [&](uint32_t value, UINT count) noexcept {
+                for (UINT b = 0u; b < count; ++b, ++bitPos) {
+                    if ((value >> b) & 1u) {
+                        bc7Red[bitPos >> 3u] = static_cast<uint8_t>(bc7Red[bitPos >> 3u] | (1u << (bitPos & 7u)));
+                    }
+                }
+            };
+            writeBits(0x40u, 7u);
+            writeBits(127u, 7u); writeBits(127u, 7u);
+            writeBits(0u, 7u);   writeBits(0u, 7u);
+            writeBits(0u, 7u);   writeBits(0u, 7u);
+            writeBits(127u, 7u); writeBits(127u, 7u);
+            writeBits(1u, 1u);   writeBits(1u, 1u);
+            auto* dst = static_cast<uint8_t*>(smallPtr);
+            for (size_t off = 0u; off + 16u <= smallLayout.mips[0].offsetBytes; off += 16u) {
+                std::memcpy(dst + off, bc7Red.data(), 16u);
+            }
+
+            const UINT smallSlot = nextSlot++;
+            writeRawTex2dSrv(smallSlot, DXGI_FORMAT_BC7_UNORM, 128u, 128u, 8u,
+                             reinterpret_cast<UINT64>(smallPtr));
+            uint32_t vals[7]{};
+            runSample(smallSlot, vals);
+            assertNeutralGrayRgb("small_multimip_zero_head_BC7_first", vals);
+            runSample(smallSlot, vals);
+            assertNeutralGrayRgb("small_multimip_zero_head_BC7_recheck", vals);
+        }
+
         clRelease(rawList);
     }
 
@@ -2264,6 +2422,7 @@ static void CheckNeutralGrayGpuParity() {
     CHECK(::VirtualFree(partialCommitPtr, 0u, MEM_RELEASE) != FALSE);
     CHECK(::VirtualFree(npPlacedPtr, 0u, MEM_RELEASE) != FALSE);
     CHECK(::VirtualFree(npPtr, 0u, MEM_RELEASE) != FALSE);
+    CHECK(::VirtualFree(smallPtr, 0u, MEM_RELEASE) != FALSE);
     std::puts("PASS: real-GPU neutral mid-gray placeholders, deferred textures, committed-zero/partial-zero BC streaming, and MEM_RESERVE tails eliminate YCbCr green");
 }
 
@@ -2919,11 +3078,21 @@ int main(int argc, char** argv) {
                     tilePool.RegisterAuxiliaryQueueWait(nullptr);
                 }
 
+                // Async-submit hook must fire on every tile-queue signal so consumer queue
+                // uploadEpoch caches never skip WaitPendingAsyncUploadsOnQueue.
+                static std::atomic<UINT> s_tileAsyncSubmits{0u};
+                s_tileAsyncSubmits.store(0u, std::memory_order_relaxed);
+                tilePool.RegisterAsyncSubmitNotify([]() noexcept {
+                    s_tileAsyncSubmits.fetch_add(1u, std::memory_order_relaxed);
+                });
+
                 Microsoft::WRL::ComPtr<ID3D12Resource> reservedTex;
                 UINT mappedBase = 0u, tailBase = 0u;
                 UINT64 mappedBytes = 0ull;
                 CHECK(SUCCEEDED(tilePool.CreateReservedTexture(
                     dev.Get(), nativeTexDesc, 4u, reservedTex, mappedBase, tailBase, mappedBytes)));
+                const UINT submitsAfterCreate = s_tileAsyncSubmits.load(std::memory_order_relaxed);
+                CHECK(submitsAfterCreate >= 1u);
                 CHECK(reservedTex != nullptr && tailBase > 0u && tailBase < nativeTexDesc.MipLevels);
                 CHECK(mappedBase == 4u && mappedBytes >= UmaReservedTilePool::kTileBytes);
                 CHECK(tilePool.IsReservedTexture(reservedTex.Get()));
@@ -2944,6 +3113,7 @@ int main(int argc, char** argv) {
                     CHECK(tilePool.MapMipsForUpgrade(
                         reservedTex.Get(), 0u, oldBase, addedBytes, needsUpload) == S_OK);
                     CHECK(oldBase == physMappedBase && addedBytes > 0ull && needsUpload);
+                    CHECK(s_tileAsyncSubmits.load(std::memory_order_relaxed) > submitsAfterCreate);
                     CHECK(SUCCEEDED(tilePool.QueueGpuWaitForResource(reservedTex.Get(), consumerQueue.Get())));
                     CHECK(tilePool.TryGetMappedBaseMip(reservedTex.Get(), queriedBase) && queriedBase == mappedBase);
                     tilePool.CommitUpgradedLod(reservedTex.Get(), mappedBase, 0u);
@@ -2980,6 +3150,7 @@ int main(int argc, char** argv) {
                     CHECK(tilePool.TryGetMappedBaseMip(reservedTex.Get(), queriedBase) && queriedBase == tailBase);
                 }
 
+                tilePool.RegisterAsyncSubmitNotify(nullptr);
                 CHECK(tilePool.ReleaseTexture(reservedTex.Get()) >= UmaReservedTilePool::kTileBytes);
                 CHECK(!tilePool.IsReservedTexture(reservedTex.Get()));
                 CHECK(SUCCEEDED(tilePool.WaitForTileQueueIdle(dev.Get())));

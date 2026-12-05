@@ -1,4 +1,5 @@
 #include "cmdlist/cmdlist_core_internal.h"
+#include "translated_gfx/direct_bindless_shadow_sync.h"
 #include "../scarlett_native_transfers.h"
 #include "../scarlett_gpu_written_tracker.h"
 #include "../srv_backing/srv_backing_formats.h"
@@ -1230,6 +1231,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyBufferRegionX(
                 const UINT64 markEnd = (bytes > UINT64_MAX - destOffset) ? UINT64_MAX : (destOffset + bytes);
                 pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNative, destOffset, markEnd);
             }
+            translated_gfx_detail::NoteDirectBindlessKnownBufWrite();
         }
         return;
     }
@@ -1303,6 +1305,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyBufferRegionX(
                         copy_detail::RetainTransferResource(self->transferResources, tmpBuf.Get());
                         const UINT64 markEnd = (bytes > UINT64_MAX - destOffset) ? UINT64_MAX : (destOffset + bytes);
                         pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNat, destOffset, markEnd);
+                        translated_gfx_detail::NoteDirectBindlessKnownBufWrite();
                         copy_detail::TryQueueBufferReadback(self, side, dest, dstNat, destOffset, bytes);
                         copy_detail::NoteBufGpuSrc();
                         self->NotifyIndirectClampBarrierOrWrite(dstNat);
@@ -1348,6 +1351,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyBufferRegionX(
         if (useCommonCopyBarriers && dstNativeForMark && bytes > 0ull) {
             const UINT64 markEnd = (bytes > UINT64_MAX - destOffset) ? UINT64_MAX : (destOffset + bytes);
             pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNativeForMark, destOffset, markEnd);
+            translated_gfx_detail::NoteDirectBindlessKnownBufWrite();
             copy_detail::TryQueueBufferReadback(self, side, dest, dstNativeForMark, destOffset, bytes);
             copy_detail::NoteBufGpuSrc();
         }

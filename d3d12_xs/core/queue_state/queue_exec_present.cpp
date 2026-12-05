@@ -2194,30 +2194,41 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
 
                         const UINT64 slowBackoff = s_slowScanExtraBackoffMs.load(std::memory_order_relaxed);
                         if (s_lastDeferredPresent.load(std::memory_order_relaxed) != curPresent) {
-                            const uint32_t streak = s_emptyScanStreak.load(std::memory_order_relaxed);
-                            UINT64 minIntervalMs = !is3dSessionActive
-                                ? ((streak == 0u) ? 200ull
-                                    : ((streak == 1u) ? 400ull
-                                    : ((streak == 2u) ? 750ull : 1000ull)))
-                                : ((streak == 0u) ? 48ull
-                                    : ((streak == 1u) ? 96ull : 192ull));
-                            if (slowBackoff > 0ull) {
-                                minIntervalMs += slowBackoff;
-                            }
-                            UINT64 prevMs = s_lastDeferredScanMs.load(std::memory_order_relaxed);
-                            if (prevMs == 0ull || (nowMs >= prevMs && (nowMs - prevMs) >= minIntervalMs)) {
-                                if (s_lastDeferredScanMs.compare_exchange_strong(
-                                        prevMs, nowMs,
+                            if (is3dSessionActive) {
+                                // During active 3D, allow deferred UMA texture upgrades on every
+                                // new PresentX frame (VRAM pressure below remains the backpressure
+                                // gate) so streamed road/building albedo textures upgrade promptly.
+                                UINT64 prevPresent = s_lastDeferredPresent.load(std::memory_order_relaxed);
+                                if (prevPresent != curPresent &&
+                                    s_lastDeferredPresent.compare_exchange_strong(
+                                        prevPresent, curPresent,
                                         std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                                    s_lastDeferredPresent.store(curPresent, std::memory_order_relaxed);
+                                    s_lastDeferredScanMs.store(nowMs, std::memory_order_relaxed);
                                     presentTexCadenceDue = true;
+                                }
+                            } else {
+                                const uint32_t streak = s_emptyScanStreak.load(std::memory_order_relaxed);
+                                UINT64 minIntervalMs = (streak == 0u) ? 200ull
+                                    : ((streak == 1u) ? 400ull
+                                    : ((streak == 2u) ? 750ull : 1000ull));
+                                if (slowBackoff > 0ull) {
+                                    minIntervalMs += slowBackoff;
+                                }
+                                UINT64 prevMs = s_lastDeferredScanMs.load(std::memory_order_relaxed);
+                                if (prevMs == 0ull || (nowMs >= prevMs && (nowMs - prevMs) >= minIntervalMs)) {
+                                    if (s_lastDeferredScanMs.compare_exchange_strong(
+                                            prevMs, nowMs,
+                                            std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                                        s_lastDeferredPresent.store(curPresent, std::memory_order_relaxed);
+                                        presentTexCadenceDue = true;
+                                    }
                                 }
                             }
                         }
                         bool deferredTexDue = false;
                         // Drain queued deferred textures across BOTH world-load and 3D on a bounded
-                        // cadence, capped per present frame during 3D so slow multi-submit frames do
-                        // not spend 100+ ms/frame repeatedly calling DrainDeferredTexPendingLocked.
+                        // cadence, capped per present frame during 3D so slow multi-submit frames
+                        // upgrade textures promptly without starving submits.
                         if (!presentTexCadenceDue && execDescriptors->HasAnyShaderVisibleDeferredTexPending()) {
                             static std::atomic<ULONGLONG> s_lastDeferredTexSyncMs{0ull};
                             static std::atomic<UINT64> s_deferredDrainPresent{UINT64_MAX};
@@ -2229,11 +2240,12 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                     std::memory_order_acq_rel, std::memory_order_relaxed)) {
                                 s_deferredDrainsThisPresent.store(0u, std::memory_order_relaxed);
                             }
-                            const uint32_t maxDrainsThisPresent = is3dSessionActive ? 3u : 8u;
+                            const uint32_t maxDrainsThisPresent = is3dSessionActive ? 4u : 8u;
                             const uint32_t drainsSoFar = s_deferredDrainsThisPresent.load(std::memory_order_relaxed);
                             if (drainsSoFar < maxDrainsThisPresent) {
-                                const ULONGLONG defIntervalMs =
-                                    64ull + (std::min)(slowBackoff, UINT64{64ull});
+                                const ULONGLONG defIntervalMs = is3dSessionActive
+                                    ? 32ull
+                                    : (64ull + (std::min)(slowBackoff, UINT64{64ull}));
                                 ULONGLONG prevDefMs = s_lastDeferredTexSyncMs.load(std::memory_order_relaxed);
                                 if (nowMs >= prevDefMs + defIntervalMs &&
                                     s_lastDeferredTexSyncMs.compare_exchange_strong(
@@ -2460,6 +2472,58 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 }
                 SelectiveUavAfterRecording selectiveUavAfter{};
                 if (SUCCEEDED(result) && !placedBufferReadbacks.empty() && !IsDeviceRemovedObserved()) {
+                    // Deduplicate identical deferred selective UAV after-copies recorded by multiple
+                    // command lists inside the same ExecuteCommandLists batch: TryRecordSelectiveUavAfterList
+                    // runs once AFTER all lists in the batch, so duplicate entries targeting the exact
+                    // same (source, destination, offset, size, titleAddress) copy identical final GPU
+                    // bytes and inflate ReadbackOrderGuard::Prepare ranges. Preserve the earliest
+                    // compareBeforeOffset (from before the first dispatch) and merge flags.
+                    if (placedBufferReadbacks.size() > 1u) {
+                        size_t writeIdx = 0u;
+                        for (size_t ri = 0u; ri < placedBufferReadbacks.size(); ++ri) {
+                            auto& cur = placedBufferReadbacks[ri];
+                            bool merged = false;
+                            if (cur.deferAfterCopyToSubmit && !cur.rawArenaLease &&
+                                cur.source && cur.readback && cur.rowBytes > 0u &&
+                                cur.hostFootprint.Footprint.Height <= 1u &&
+                                cur.hostFootprint.Footprint.Depth <= 1u) {
+                                for (size_t prev = 0u; prev < writeIdx; ++prev) {
+                                    auto& dst = placedBufferReadbacks[prev];
+                                    if (dst.deferAfterCopyToSubmit && !dst.rawArenaLease &&
+                                        dst.source.Get() == cur.source.Get() &&
+                                        dst.destination.Get() == cur.destination.Get() &&
+                                        dst.destinationOffset == cur.destinationOffset &&
+                                        dst.sourceBox.left == cur.sourceBox.left &&
+                                        dst.sourceBox.right == cur.sourceBox.right &&
+                                        dst.rowBytes == cur.rowBytes &&
+                                        dst.titleBacking == cur.titleBacking &&
+                                        dst.titleBuffer.Get() == cur.titleBuffer.Get() &&
+                                        dst.titlePitch == cur.titlePitch &&
+                                        dst.hostFootprint.Footprint.Height <= 1u &&
+                                        dst.hostFootprint.Footprint.Depth <= 1u) {
+                                        if (dst.compareBeforeOffset == UINT64_MAX &&
+                                            cur.compareBeforeOffset != UINT64_MAX) {
+                                            dst.compareBeforeOffset = cur.compareBeforeOffset;
+                                            dst.readback = cur.readback;
+                                            dst.hostFootprint = cur.hostFootprint;
+                                        }
+                                        dst.urgentSyncPublish = dst.urgentSyncPublish || cur.urgentSyncPublish;
+                                        dst.notifyUmaDirtyOnPublish =
+                                            dst.notifyUmaDirtyOnPublish || cur.notifyUmaDirtyOnPublish;
+                                        merged = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!merged) {
+                                if (writeIdx != ri) {
+                                    placedBufferReadbacks[writeIdx] = std::move(cur);
+                                }
+                                ++writeIdx;
+                            }
+                        }
+                        placedBufferReadbacks.resize(writeIdx);
+                    }
                     bool anyDeferredSelective = false;
                     for (const auto& rb : placedBufferReadbacks) {
                         if (rb.deferAfterCopyToSubmit) {

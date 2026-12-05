@@ -749,7 +749,7 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
                     // their world textures materialized by DrainDeferredTexPendingLocked.
                     if (copyVisible) {
                         (void)heap.EnsureLastSyncedTokenSigs();
-                        heap.StoreLastSyncedTokenSig(slot, 0ull);
+                        heap.StoreLastSyncedTokenSig(slot, 0ull, false, /*invalidateMirrorRo=*/false);
                         heap.SetDeferredTexPending(slot);
                     }
                 } else {
@@ -2449,6 +2449,40 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             }
         }
         if (!matOk) {
+            // Root-table / overflow-cache deferred texture materialization failed transiently
+            // (e.g. uncommitted pages or VRAM pressure): bind the neutral mid-gray placeholder
+            // instead of returning false -> nullDescriptor_ (0,0,0,0 -> bright YCbCr green),
+            // while suppressing OverflowDescriptorCache caching so future draws upgrade it.
+            const D3D12_SHADER_RESOURCE_VIEW_DESC neutralSrv =
+                MakeNullDeferredTexSrvDesc(*rec->deferredUmaTex);
+            ID3D12Resource* const neutralRes =
+                ResolveNeutralDeferredTexResource(neutralSrv.ViewDimension, neutralSrv.Format);
+            if (neutralRes) {
+                if (dstStaging.ptr != 0u) {
+                    device_->CreateShaderResourceView(neutralRes, &neutralSrv, dstStaging);
+                    device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                } else {
+                    device_->CreateShaderResourceView(neutralRes, &neutralSrv, dstVis);
+                }
+                if (writeRawTwin) {
+                    CopyNullRawTwinToHandle(*rawTwinHeap, dstRawStaging);
+                    CopyNullRawTwinToHandle(*rawTwinHeap, dstRawVis);
+                }
+                if (outSrvDesc) {
+                    *outSrvDesc = neutralSrv;
+                }
+                if (outTitleVa) {
+                    *outTitleVa = defTitleAddr;
+                }
+                outRetainedRes = neutralRes;
+                outEncodedStride = 0u;
+                if (outOverflowMeta) {
+                    outOverflowMeta->resolvedKind = kCpuMirrorKindDeferredUmaTex;
+                    outOverflowMeta->isDeferredUmaTex = true;
+                    outOverflowMeta->suppressOverflowCache = true;
+                }
+                return true;
+            }
             return false;
         }
         if (dstStaging.ptr != 0u) {
@@ -2623,42 +2657,41 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
         }
         if (!preMatDeferredOk && !allowDeferredTexCreate) {
             // Never leave an unmaterialized bindless deferred texture slot as raw NULL
-            // (0,0,0,0), which YCbCr/YCoCg shaders decode to bright green (0,190,0).
-            // Install the 1x1 neutral gray (0x80,0x80,0x80,0xFF) placeholder for both
-            // kSlotStateUninitialized and kSlotStatePendingRaw (staged via CreateSRV
-            // when the pending-raw drain hit budget), marking the slot
-            // kSlotStateDeferredPlaceholder so repeated over-budget scans do not spam
-            // CreateShaderResourceView while still letting the next allowed pass upgrade it.
-            const uint8_t curState = heap.initialized_[slot].load(std::memory_order_acquire);
-            if (copyVisible && hasDeferredDesc &&
-                (curState == Heap::kSlotStateUninitialized ||
-                 curState == Heap::kSlotStatePendingRaw)) {
+            // (0,0,0,0) or a stale reused descriptor, and ALWAYS enqueue the slot into
+            // deferredTexPendingBits_ (unless cold-evicted) so DrainDeferredTexPendingLocked
+            // upgrades it to real streamed pixels on the next allowed Present frame.
+            if (copyVisible && hasDeferredDesc) {
                 std::shared_ptr<const NativeView> displacedPlaceholderView;
                 {
                     std::lock_guard viewLock(heap.ViewStripe(slot).mutex);
                     const uint8_t lockedState = heap.initialized_[slot].load(std::memory_order_acquire);
                     CpuMirrorToken curTok{};
-                    if ((lockedState == Heap::kSlotStateUninitialized ||
-                         lockedState == Heap::kSlotStatePendingRaw) &&
-                        ReadCpuMirrorSlotToken(heap, slot, curTok) &&
+                    if (ReadCpuMirrorSlotToken(heap, slot, curTok) &&
                         (curTok.magic == kCpuMirrorTokenMagic ? ComputeCpuMirrorTokenSig(curTok) : 0ull) == sig) {
-                        const D3D12_SHADER_RESOURCE_VIEW_DESC neutralSrv =
-                            MakeNullDeferredTexSrvDesc(deferredDescCopy);
-                        ID3D12Resource* const neutralRes =
-                            ResolveNeutralDeferredTexResource(neutralSrv.ViewDimension, neutralSrv.Format);
-                        WriteDeferredSrvToSlotLocked(heap, slot, neutralRes, neutralSrv);
-                        UpdateSlotShadowLocked(heap, slot, {});
-                        displacedPlaceholderView = ResetNativeViewLocked(heap, slot);
-                        heap.SetEncodedStride(slot, 0u);
-                        heap.initialized_[slot].store(
-                            Heap::kSlotStateDeferredPlaceholder, std::memory_order_release);
                         const uint64_t lockedSig = (sigs && slot < heap.lastSyncedTokenSigCount_)
                             ? sigs[slot].load(std::memory_order_acquire)
                             : 0ull;
                         const bool keepEvictedSig =
                             (sig != 0ull && lockedSig == ComputeEvictedTokenSig(sig));
-                        if (!keepEvictedSig) {
-                            heap.StoreLastSyncedTokenSig(slot, 0ull);
+                        const bool alreadyMatchedNative =
+                            (lockedState == Heap::kSlotStateNative && IsTokenSigMatched(tok, sig, lockedSig));
+                        if (!alreadyMatchedNative) {
+                            if (lockedState != Heap::kSlotStateDeferredPlaceholder) {
+                                const D3D12_SHADER_RESOURCE_VIEW_DESC neutralSrv =
+                                    MakeNullDeferredTexSrvDesc(deferredDescCopy);
+                                ID3D12Resource* const neutralRes =
+                                    ResolveNeutralDeferredTexResource(neutralSrv.ViewDimension, neutralSrv.Format);
+                                WriteDeferredSrvToSlotLocked(heap, slot, neutralRes, neutralSrv);
+                                UpdateSlotShadowLocked(heap, slot, {});
+                                displacedPlaceholderView = ResetNativeViewLocked(heap, slot);
+                                heap.SetEncodedStride(slot, 0u);
+                                heap.initialized_[slot].store(
+                                    Heap::kSlotStateDeferredPlaceholder, std::memory_order_release);
+                            }
+                            if (!keepEvictedSig) {
+                                heap.StoreLastSyncedTokenSig(slot, 0ull, false, /*invalidateMirrorRo=*/false);
+                                heap.SetDeferredTexPending(slot);
+                            }
                         }
                     }
                 }

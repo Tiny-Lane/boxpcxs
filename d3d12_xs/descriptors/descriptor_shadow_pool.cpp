@@ -2,6 +2,7 @@
 #include "../scarlett_descriptor_bridge.h"
 #include "../srv_backing/uma_reserved_tile_pool.h"
 #include "../memory/scarlett_resource_pool_core.h"
+#include "../memory/scarlett_write_watch_journal.h"
 
 namespace pc_compat {
 namespace {
@@ -298,9 +299,44 @@ void ScarlettDescriptorBridge::ClearOverflowDescriptorCache() const noexcept
 
 // --- Heap lifecycle and non-trivial metadata helpers ---
 
+void ScarlettDescriptorBridge::Heap::DisarmMirrorRoGuardLocked() const noexcept
+{
+    if (!mirrorRoBlocks_.empty() && !pool_core::IsProcessShuttingDown()) {
+        auto& roGuard = ScarlettReadOnlyPageGuard::SharedInstance();
+        constexpr uint64_t kRoPageBytes = 65536ull;
+        for (auto& blk : mirrorRoBlocks_) {
+            if (blk.armed == 0u) {
+                continue;
+            }
+            if (blk.primaryPage >= 0x10000ull) {
+                roGuard.DisarmRange(blk.primaryPage, kRoPageBytes);
+            }
+            if (blk.peerPage >= 0x10000ull && blk.peerPage != blk.primaryPage) {
+                roGuard.DisarmRange(blk.peerPage, kRoPageBytes);
+            }
+            blk.armed = 0u;
+        }
+    }
+    mirrorRoBlocks_.clear();
+    mirrorRoBasePage_ = 0ull;
+    mirrorRoArmedCount_ = 0ull;
+    mirrorRoFirstArmedPage_ = 0ull;
+    mirrorRoLastArmedPage_ = 0ull;
+    mirrorRoPeerFirstPage_ = 0ull;
+    mirrorRoPeerLastPage_ = 0ull;
+    mirrorRoVerifiedXmemGen_ = 0ull;
+    mirrorRoForceDirtyBitsPtr_.store(nullptr, std::memory_order_release);
+    mirrorRoForceDirtyBits_.reset();
+    mirrorRoForceDirtyWords_ = 0u;
+}
+
 ScarlettDescriptorBridge::Heap::~Heap()
 {
     if (owner_) owner_->Unregister(this);
+    {
+        std::lock_guard<std::mutex> roLock(mirrorRoMutex_);
+        DisarmMirrorRoGuardLocked();
+    }
     if (liveStrideBuffer_ && liveStrideMapped_.load(std::memory_order_acquire) != nullptr) {
         std::unique_lock<std::mutex> strideLock;
         if (dynamicPool_) {
@@ -626,16 +662,18 @@ void ScarlettDescriptorBridge::Heap::ClearDirectCbvBoundGeneration(uint32_t gen)
     directCbvGenHasBits_[g].store(0u, std::memory_order_release);
 }
 
-void ScarlettDescriptorBridge::Heap::StoreLastSyncedTokenSig(UINT slot, uint64_t sig, bool markCbvBound) const noexcept
+void ScarlettDescriptorBridge::Heap::StoreLastSyncedTokenSig(UINT slot, uint64_t sig,
+    bool markCbvBound, bool invalidateMirrorRo) const noexcept
 {
     auto* sigs = lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
     if (!sigs || slot >= lastSyncedTokenSigCount_) return;
     if (markCbvBound) MarkDirectCbvSlotBound(slot);
     else ClearDirectCbvSlotBound(slot);
-    StoreLastSyncedTokenSigNoClear(slot, sig);
+    StoreLastSyncedTokenSigNoClear(slot, sig, invalidateMirrorRo);
 }
 
-void ScarlettDescriptorBridge::Heap::StoreLastSyncedTokenSigNoClear(UINT slot, uint64_t sig) const noexcept
+void ScarlettDescriptorBridge::Heap::StoreLastSyncedTokenSigNoClear(UINT slot, uint64_t sig,
+    bool invalidateMirrorRo) const noexcept
 {
     auto* sigs = lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
     if (!sigs || slot >= lastSyncedTokenSigCount_) return;
@@ -643,12 +681,25 @@ void ScarlettDescriptorBridge::Heap::StoreLastSyncedTokenSigNoClear(UINT slot, u
     const UINT w = slot >> 6u;
     const uint64_t bit = uint64_t{1} << (slot & 63u);
     sigs[slot].store(sig, std::memory_order_seq_cst);
-    if (sig == 0ull) {
+    if (sig == 0ull && invalidateMirrorRo) {
         if (auto* const rh = rollingPageHashesPtr_.load(std::memory_order_acquire)) {
             const UINT pageIdx = slot >> 7u;
             if (pageIdx < rollingPageHashCount_) {
                 rh[size_t{pageIdx} * 2u + 0u].store(0ull, std::memory_order_release);
                 rh[size_t{pageIdx} * 2u + 1u].store(0ull, std::memory_order_release);
+            }
+        }
+        if (!cpuRanges_.empty()) {
+            if (auto* const roDirty = mirrorRoForceDirtyBitsPtr_.load(std::memory_order_acquire)) {
+                const uint64_t slotAddr = cpuRanges_[0].At(slot);
+                if (slotAddr >= mirrorRoBasePage_) {
+                    const UINT blkIdx = static_cast<UINT>((slotAddr - mirrorRoBasePage_) >> 16u);
+                    const UINT blkWord = blkIdx >> 6u;
+                    if (blkWord < mirrorRoForceDirtyWords_) {
+                        roDirty[blkWord].fetch_or(uint64_t{1} << (blkIdx & 63u), std::memory_order_release);
+                        mirrorRoSigClearEpoch_.fetch_add(1ull, std::memory_order_release);
+                    }
+                }
             }
         }
     }

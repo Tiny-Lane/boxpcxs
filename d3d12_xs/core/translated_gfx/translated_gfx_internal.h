@@ -377,7 +377,7 @@ const char* PrepareTranslatedGraphicsHeaps(
     ScarlettCommandList& list, ID3D12DescriptorHeap*& viewHeap,
     ID3D12DescriptorHeap*& samplerHeap, ID3D12DescriptorHeap*& fallbackSamplerHeap) noexcept;
 bool PrepareTranslatedGraphicsState(
-    const ScarlettCommandList& list,
+    ScarlettCommandList& list,
     const TranslatedGraphicsCommand& command,
     const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& selectedPlan,
     ID3D12DescriptorHeap* boundViewHeap,

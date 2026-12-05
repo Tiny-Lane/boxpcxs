@@ -1406,6 +1406,13 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
                 stripe.views.erase(entry);
                 if (oldIsDirectCbv) stripe.cbvSnapshotCount.fetch_sub(1u, std::memory_order_release);
                 if (oldIsDirectTitleCbv) {
+                    for (size_t ti = 0u; ti < stripe.titleCbvSlots.size(); ++ti) {
+                        if (stripe.titleCbvSlots[ti] == index) {
+                            stripe.titleCbvSlots[ti] = stripe.titleCbvSlots.back();
+                            stripe.titleCbvSlots.pop_back();
+                            break;
+                        }
+                    }
                     stripe.titleCbvCount.fetch_sub(1u, std::memory_order_release);
                     heap.directTitleCbvCount_.fetch_sub(1u, std::memory_order_release);
                 }
@@ -1433,9 +1440,21 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
     }
     if (oldIsDirectTitleCbv != newIsDirectTitleCbv) {
         if (newIsDirectTitleCbv) {
+            try {
+                stripe.titleCbvSlots.push_back(index);
+            } catch (const std::bad_alloc&) {
+                // RefreshDirectTitleCbvsLocked checks size()==titleCbvCount and falls back on OOM.
+            }
             stripe.titleCbvCount.fetch_add(1u, std::memory_order_release);
             heap.directTitleCbvCount_.fetch_add(1u, std::memory_order_release);
         } else {
+            for (size_t ti = 0u; ti < stripe.titleCbvSlots.size(); ++ti) {
+                if (stripe.titleCbvSlots[ti] == index) {
+                    stripe.titleCbvSlots[ti] = stripe.titleCbvSlots.back();
+                    stripe.titleCbvSlots.pop_back();
+                    break;
+                }
+            }
             stripe.titleCbvCount.fetch_sub(1u, std::memory_order_release);
             heap.directTitleCbvCount_.fetch_sub(1u, std::memory_order_release);
         }
@@ -1506,6 +1525,13 @@ auto ScarlettDescriptorBridge::ResetNativeViewLocked(Heap& heap, UINT index) con
             if (isDirect && removed->cbvSnapshot) {
                 stripe.cbvSnapshotCount.fetch_sub(1u, std::memory_order_release);
                 if (removed->cbvTitleAddr != 0ull && removed->cbvTitleSize != 0u) {
+                    for (size_t ti = 0u; ti < stripe.titleCbvSlots.size(); ++ti) {
+                        if (stripe.titleCbvSlots[ti] == index) {
+                            stripe.titleCbvSlots[ti] = stripe.titleCbvSlots.back();
+                            stripe.titleCbvSlots.pop_back();
+                            break;
+                        }
+                    }
                     stripe.titleCbvCount.fetch_sub(1u, std::memory_order_release);
                     heap.directTitleCbvCount_.fetch_sub(1u, std::memory_order_release);
                 }
@@ -2253,7 +2279,7 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
             const unsigned long long minOvfRaw = cnt(cpuMirrorStats_.xrayMinOverflowSlot);
             const unsigned long long minOvfOut = (minOvfRaw == UINT64_MAX) ? 0ull : minOvfRaw;
             const auto gpuTrkDiag = GpuWrittenResourceTracker::Instance().SnapshotDiag();
-            char buf[1280]{};
+            char buf[1600]{};
             const int n = std::snprintf(buf, sizeof(buf),
                 "[pc_compat][ud_xray] pop(hitLk=%.2fms hitPost=%.2fms[mark=%.2fms shd=%.2fms] fill=%.2fms disp=%.2fms) "
                 "mat(srv=%.2fms uav=%.2fms lazy=%.2fms[srv=%.2fms/%llu alias=%.2fms/%llu ens=%.2fms/%llu uav=%.2fms/%llu uMark=%.2fms] rawTwin=%.2fms) "
@@ -2261,6 +2287,7 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
                 "ov(hits=%llu misses=%llu purge=%llu/%llu aborts=%llu) "
                 "gpuTrk(roP=%llu negP=%llu excl=%llu maxR=%llu) "
                 "neutral(init=%u 1d=%u 2d=%u 3d=%u) mirrorScan(pages=%llu skip=%llu loose=%llu dirCbv=%llu) "
+                "mirrorBreak(cbv=%.2fms[%llu/%llu/%llu] rebind=%.2fms pend=%.2fms defDrain=%.2fms scan=%.2fms samp=%.2fms roArm=%llu/%llu) "
                 "slots(maxDir=%llu minOvf=%llu maxOvf=%llu dirCnt=%llu ovfCnt=%llu)\n",
                 ms(cpuMirrorStats_.xrayPopHitLockTicks), ms(cpuMirrorStats_.xrayPopHitPostTicks),
                 ms(cpuMirrorStats_.xrayPopHitPostMarkTicks), ms(cpuMirrorStats_.xrayPopHitPostShdTicks),
@@ -2289,6 +2316,14 @@ ScarlettDescriptorBridge::CpuMirrorStats ScarlettDescriptorBridge::GetCpuMirrorS
                 (nInit && neutralTex2D_ && neutralTex2DArray6_) ? 1u : 0u, (nInit && neutralTex3D_) ? 1u : 0u,
                 cnt(cpuMirrorStats_.xrayMirrorPagesScanned), cnt(cpuMirrorStats_.xrayMirrorPagesHashSkipped),
                 cnt(cpuMirrorStats_.xrayLooseMirrorWrites), cnt(cpuMirrorStats_.xrayDirectCbvRefreshes),
+                ms(cpuMirrorStats_.xrayMirrorCbvTicks),
+                cnt(cpuMirrorStats_.xrayMirrorCbvCandidates),
+                cnt(cpuMirrorStats_.xrayMirrorCbvRefreshed),
+                cnt(cpuMirrorStats_.xrayMirrorCbvAliasHits),
+                ms(cpuMirrorStats_.xrayMirrorRebindTicks),
+                ms(cpuMirrorStats_.xrayMirrorPendTicks), ms(cpuMirrorStats_.xrayMirrorDefDrainTicks),
+                ms(cpuMirrorStats_.xrayMirrorScanTicks), ms(cpuMirrorStats_.xrayMirrorSampTicks),
+                cnt(cpuMirrorStats_.xrayMirrorRoBlocksSkipped), cnt(cpuMirrorStats_.xrayMirrorRoBlocksVisited),
                 cnt(cpuMirrorStats_.xrayMaxDirectSlot), minOvfOut, cnt(cpuMirrorStats_.xrayMaxOverflowSlot),
                 cnt(cpuMirrorStats_.xrayDirectStageCount), cnt(cpuMirrorStats_.xrayOverflowStageCount));
             if (n > 0) {

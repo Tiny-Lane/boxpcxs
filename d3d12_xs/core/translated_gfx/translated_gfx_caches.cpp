@@ -2059,6 +2059,7 @@ void FormatTranslatedIndirectSkipSummary(char* outBuf, size_t outBufBytes) noexc
         "total=%llu null=%llu sig=%llu rarg=%llu kind=%llu sz=%llu nsig=%llu arg=%llu cnt=%llu "
         "cPso=%llu gPso=%llu gNoOv=%llu gPol=%llu gPend=%llu gHeap=%llu gSt=%llu clamp=%llu "
         "exec=%llu(cs=%llu d=%llu i=%llu m=%llu tOom=%llu) "
+        "gInd(inv=%llu h=%llu t=%llu va=%llu) "
         "clampBatch(open=%llu add=%llu sng=%llu sng1=%llu csOpen=%llu csAdd=%llu) "
         "clampUav(glob=%llu tgt=%llu elid=%llu) "
         "csBatchBlock(closed=%llu epoch=%llu layout=%llu other=%llu writes=%llu)",
@@ -2085,6 +2086,10 @@ void FormatTranslatedIndirectSkipSummary(char* outBuf, size_t outBufBytes) noexc
         static_cast<unsigned long long>(s.execFailGfxIndexed.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(s.execFailGfxMesh.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(s.execFailGfxTableOom.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_translatedIndirectGfxCounters.skipInvalidDraw.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_translatedIndirectGfxCounters.skipHeapNotBound.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_translatedIndirectGfxCounters.skipUnboundTable.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_translatedIndirectGfxCounters.skipUnbackedRootVa.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_translatedIndirectCounters.batchOpens.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_translatedIndirectCounters.batchAppends.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_translatedIndirectCounters.singleClamps.load(std::memory_order_relaxed)),
