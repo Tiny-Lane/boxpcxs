@@ -83,7 +83,8 @@ Title-specific adapter repositories integrate without modifying this repository:
 - [Architecture](docs/ARCHITECTURE.md) -- runtime modules, GPU execution, Shader Pack and PSO workflow, and companion tools
 - [STATUS_MATRIX.md](STATUS_MATRIX.md) -- module-by-module export, build, and test matrix
 - [docs/D3D12_INTEGRATION.md](docs/D3D12_INTEGRATION.md) -- D3D12 build and launch integration
-- [D3D12 ABI](docs/audit/D3D12_ABI_AUDIT_261000.md) and [platform ABI](docs/audit/PLATFORM_ABI_AUDIT_20261203.md) -- SDK controls and regression evidence
+- [ABI verification](docs/D3D12_INTEGRATION.md#abi-verification) -- independent SDK and runtime controls
+- [Historical audit archive](docs/audit/HISTORICAL_AUDITS_20261203-05.zip) -- past ABI, performance and integration evidence with per-report SHA-256 checksums
 - [Rendering audit](docs/audit/RENDERING_AUDIT_20261205.md) -- graphics findings, historical evidence, and capture points for unresolved title issues
 
 ## Companion Repositories

@@ -26,6 +26,14 @@ static DLL imports:
 `d3d12_xs_binding_uma_coherency_test.exe`, and
 `d3d12_xs_test.exe`.
 
+## ABI verification
+
+- Run `d3d12_xs/test_sdk_abi.ps1` for the independent GDKX 261000 and shim compile-time checks. They exercise the selected COM slots, machine signatures and typed structures used by Device, command lists, Queue, Resource, Fence and descriptor heaps. Run the separate memory SDK check for mapping and Page Pool declarations. [D3D12 SDK check](../d3d12_xs/test_sdk_abi.ps1) · [Memory SDK check](../tools/test_memory_gdkx_abi.ps1)
+- Pair the SDK checks with real-GPU queue and resource tests. The title-facing Fence completion address is a CPU-readable cell. GDKX checks the public `GetGpuAddressX` signature at the same slot. The native queue, title publication and public GPU address each require their own coverage. [Fence implementation](../d3d12_xs/scarlett_fence.h) · [Queue test](../d3d12_xs/test_queue_sync.cpp)
+- The XGameRuntime build runs the platform SDK ABI tests, the typed GameUI dispatch fixture, GameSave persistence and storage-fault checks, and the smoke test. [XGameRuntime build](../xgameruntime/build.ps1) · [Module status](../STATUS_MATRIX.md)
+
+The dated histories preserve the SDK evidence, exact regression results, and earlier integration baselines. Extract the ZIP under `docs/audit/` to restore the original report paths. `SHA256SUMS.txt` lists the SHA-256 of each report. [Historical audit archive](audit/HISTORICAL_AUDITS_20261203-05.zip)
+
 ## Command-list recording modules
 
 Command-list, device, queue, descriptor, and UMA subsystems are split into

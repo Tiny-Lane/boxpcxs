@@ -1,6 +1,6 @@
 # Module Status Matrix
 
-The 2026-12-03 Batch 3 integration baseline passed the aggregate build at `b88459e` and added the passing root and descriptor-table CBV wrap cases to the default suite. [Historical validation](docs/audit/archive/BATCH3_VALIDATION_20261203.md) · [Current title acceptance](docs/audit/RENDERING_AUDIT_20261205.md)
+The 2026-12-03 Batch 3 integration baseline passed the aggregate build at `b88459e` and added the passing root and descriptor-table CBV wrap cases to the default suite. The archived report is `archive/BATCH3_VALIDATION_20261203.md`. [Historical audit archive](docs/audit/HISTORICAL_AUDITS_20261203-05.zip) · [Current title acceptance](docs/audit/RENDERING_AUDIT_20261205.md)
 
 | Module | Artifact(s) | Scope | Build & Test Status |
 | --- | --- | --- | --- |

@@ -33,7 +33,7 @@ XMem owns guest VA mappings, backing sections, physical page identity and write-
 
 UMA refresh uses registration tokens, mapped identity, dirty-page evidence and GPU-written ownership before refreshing a range. Deferred buffer references are resolved when a list is submitted. CPU changes that require upload are staged and recorded in an ordered prologue ahead of the consuming GPU work. Raw translated VA accesses can use the translated page directory and arena transfer path. GPU-to-title publication validates the backing identity again when the readback lands. [UMA refresh](../d3d12_xs/core/uma/uma_buffer_refresh.cpp) · [Prologue recorder](../d3d12_xs/core/uma/uma_buffer_refresh_state.cpp) · [Arena transfers](../d3d12_xs/memory/scarlett_arena_transfer.cpp)
 
-XMem enumerates physical alias intersections as byte ranges with a mapping generation. The D3D12 recorder clips the ranges against both native backings and validates the registrations before scheduling copies. Multiple writers can propagate when their possible write ranges are disjoint. An unresolved overlap across independent backings fails before recording the GPU workload. A unified backing for arbitrary overlapping writes and reads remains open. [Physical backing evidence](audit/UNIFIED_XMEM_BACKING_REFACTOR_20261203.md) · [Alias validation](audit/RENDERING_AUDIT_20261205.md#12-06-gpu-alias-与-root-资源身份专项)
+XMem enumerates physical alias intersections as byte ranges with a mapping generation. The D3D12 recorder clips the ranges against both native backings and validates the registrations before scheduling copies. Multiple writers can propagate when their possible write ranges are disjoint. An unresolved overlap across independent backings fails before recording the GPU workload. A unified backing for arbitrary overlapping writes and reads remains open. [Current Alias validation](audit/RENDERING_AUDIT_20261205.md#12-06-gpu-alias-与-root-资源身份专项) · [Archived physical backing evidence · `UNIFIED_XMEM_BACKING_REFACTOR_20261203.md`](audit/HISTORICAL_AUDITS_20261203-05.zip)
 
 ## Descriptors, Compute and Graphics
 
@@ -59,5 +59,5 @@ Present translates the title's planes and reports actual frame timing. Optional 
 ## Validation references
 
 - [Module coverage](../STATUS_MATRIX.md) and [D3D12 integration](D3D12_INTEGRATION.md) locate active tests and entry points.
-- [D3D12 ABI evidence](audit/D3D12_ABI_AUDIT_261000.md) and [platform ABI evidence](audit/PLATFORM_ABI_AUDIT_20261203.md) retain isolated SDK and native controls.
+- The live [ABI verification guide](D3D12_INTEGRATION.md#abi-verification) lists the current test entry points. The packaged ABI reports retain the dated SDK and native results. [Historical audit archive](audit/HISTORICAL_AUDITS_20261203-05.zip)
 - [Rendering audit](audit/RENDERING_AUDIT_20261205.md) records game scene and per-pass acceptance. For performance comparisons, match the scene, package, configuration and actual Draw, Dispatch and Indirect counts. Record CPU, frame and GPU timings and separate Private Commit, Working Set and DXGI local and non-local residency.
