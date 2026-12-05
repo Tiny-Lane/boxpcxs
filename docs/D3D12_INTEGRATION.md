@@ -49,12 +49,9 @@ focused translation units:
   `core/device/device_pso_creation.cpp`, and `core/device/scarlett_resource_registry.cpp`
   own device lifecycle, fast root/shader caches, PSO creation, and address registry.
 
-Both compute CBV tracking and index staging use the full-range, guarded UMA
-content hash in `core/binding/uma_content_hash.cpp`. These are independent
-translation units, not implementation headers. The command-list ABI and
-recording-owned resource retention remain unchanged. `core/binding/vertex_upload.cpp`
-shares the mapped upload allocator between normal vertex staging and expanded
-console quad geometry. `core/binding/translated_ia.cpp` owns quad conversion;
+`core/binding/vertex_upload.cpp` shares the mapped upload allocator between
+normal vertex staging and expanded console quad geometry.
+`core/binding/translated_ia.cpp` owns quad conversion;
 vertex-ID indices grow inside the recording's upload pool and reset with it,
 without a device-private resource cache or raw pointer TLS lookup.
 `core/cmdlist_telemetry.cpp` owns frame aggregation and telemetry output;
@@ -412,6 +409,15 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
   after capture (or `--self-test` for the reader regression). Associations
   are recording-order hints, not proof of GPU write or submission order;
   the reader reports only necessary merge conditions, not actual merges.
+  With sync diagnostics enabled, `PC_COMPAT_D3D12_CAPTURE_GBUFFER_FRAME`
+  and `PC_COMPAT_D3D12_CAPTURE_GBUFFER_DIR` preserve the target frame in
+  `capture_fNNNN.sync.bin`. The archive holds up to one ring of preceding
+  events and one ring of subsequent events. The capture sidecar records
+  the submitted frame token for `inspect_indirect_trace.py --frame-token`.
+  `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE=1` adds at most one eligible
+  single-record Mesh sample per recording of the target frame. The existing
+  retirement readback supplies the original X and converted XYZ. Command
+  conversion still enforces input and per-record limits with diagnostics off.
   These protections can suppress legitimate oversized work; they do not
   correct a bad producer or certify rendered output. Oversized console
   grids and DispatchMeshX amplification payloads still require a

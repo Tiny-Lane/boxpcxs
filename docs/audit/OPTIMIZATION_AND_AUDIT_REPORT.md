@@ -1,7 +1,9 @@
 # BoxPCXS Optimization and Audit Report
 
-Run directory names identify historical measurements. The local ViceBox and
-Voxel Demo run artifacts were cleared on December 5, 2026.
+Run directory names identify historical measurements. Local copies of some
+ViceBox and Voxel Demo artifacts were cleared on December 5, 2026.
+Current title findings, repair status and live evidence are recorded in the
+[rendering audit](RENDERING_AUDIT_20261205.md).
 
 ## Stage 1: Descriptor Pool Pressure
 
@@ -135,9 +137,8 @@ The final Mesh capture reports 157 live `Address1` InPlace heaps totaling 9.8 Mi
 - Match scene, Shader Pack, adapter, run configuration, and actual Draw, Dispatch and Indirect counts for performance A/B. Publish CPU time per dispatch, actual frame intervals, bytes read/uploaded, Arena slot use, and the separate process and DXGI memory measures.
 - Run the existing page-directory and binding/UMA tests with remap, GPU-write publication and multi-queue cases. Run three serial UMA Heavy Stress rounds with zero integer errors, unchanged workload counts and Cold/Warm image parity. Verify the affected game workload before accepting any production change or deleting replaced logic.
 
-## Remaining Stages
+### Earlier regression controls
 
-1. Compare culling UAV output at its producer with the exact Mesh input range and trace the Mesh shader's geometry output for nonzero dispatches. Keep the dynamic `CS_TraceShadowRays` descriptor-address translation issue separate until a visual A/B establishes its effect.
-2. Identify the faulting instruction and wait object behind the observed exits. Track the `0xC0000005` access violation and the `0x800705B4` timeout breakpoint independently.
-3. Advance the Stage 3 CPU, Arena and Commit work in parallel, coordinating changes at the existing submission and placement interfaces.
-4. Audit remaining tracker and cache overlap, remove obsolete profiling code, then run the final regression and live-game suite.
+- The 2026-12-03 ledger recorded representative fixes for UMA dirty checks (`645203c`), ambient view subresource bounds (`eecc5fb`), table and bindless range coalescing (`0fa9eaa`), shared descriptor scans (`1046084`), arena page pinning (`86ff7ff`), UMA texture and dynamic buffer sampling (`d6f5b37`), command-list allocator reuse (`1457ecb`), lazy bindless placeholders (`003c4c7`) and contiguous `CONSTANT + DISPATCH` indirect payloads (`a552fad`).
+- The submit-time UMA prologue change at `333a6dc` passed `UMA-PROLOGUE-01` and exact GPU checks in the voxel demo's UMA Heavy Stress matrix. The later refresh series `6d9977a` through `3fb7f55` covered dirty-page and WC read controls in `UMA-HOTSUB-RO-01` and `UMA-WC-STREAM-01`. D3D12 test suite and exact GPU readback results apply to those build snapshots. [Current integration paths](../D3D12_INTEGRATION.md#resource-synchronization-and-indirect-dispatch) · [Demo A/B evidence](DEMO_NATIVE_COMPAT_OVERHEAD_20261204.md)
+- A historical 150-second mapped title workload reported compute CPU at 1,350 to 679 µs/dispatch, table UMA at 716 to 315, materialization at 204 to 48 and user-data resolution at 162 to 75. The retired ledger did not give the matched per-run work counts needed to reproduce a controlled live A/B. Treat the numbers as dated measurements.

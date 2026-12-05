@@ -338,7 +338,7 @@ Runtime git=39131c55ef02 dirty=True；Target=16586af78df1 clean。不能把这�
 
 ## 9. Agent 6 独立集成验收（2026-12-03）
 
-以下状态仅针对集成分支 audit/integration，HEAD 7923222，基准 main fdf53f1；不覆盖上述历史基线或主工作区当前状态。独立 Worktree：C:\Users\QwQ\.devspace\worktrees\boxpcxs-b733c2d5。五个 Agent 分支全部合并，主工作区未提交修改保留。详细可追溯报告：该 Worktree 的 docs/INTEGRATION_AUDIT_20261203.md。
+以下状态针对独立集成分支 `audit/integration`，HEAD `7923222`，基准 `fdf53f1`。五个分支的合并和验证记录保存在现行 ABI 文档。 [D3D12 集成证据](../D3D12_ABI_AUDIT_261000.md#2026-12-03-isolated-integration-evidence) · [平台集成证据](../PLATFORM_ABI_AUDIT_20261203.md#2026-12-03-isolated-integration-evidence)
 
 - S-01/S-02：XMem 元数据进入生产资源域判定，InPlace 导入与回退进入生产遥测；实机内存归因待测。
 - S-03/S-04：6475b2d 修正 timeout 快照并发访问和 PrivateData 替换失败原子性；D3D12 完整回归通过，专项故障注入待补。

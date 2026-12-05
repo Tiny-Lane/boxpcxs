@@ -2,7 +2,7 @@
 
 Branch: audit/platform-abi. Base: a2076a9adbbc81b2328491f8dd8470c5a8ca0a7a.
 Scope: GameInput, XGameRuntime, FidelityFX, host and CPU ISA compatibility.
-The historical review used Microsoft GDKX 261000 Xbox headers and libraries, local native runtime exports, bundled FidelityFX PC SDK headers and original Xbox DLL export tables. [Original audit](audit/archive/BOXPCXS_FULL_CODE_AUDIT_20261203.md)
+The historical review used Microsoft GDKX 261000 Xbox headers and libraries, local native runtime exports, bundled FidelityFX PC SDK headers and original Xbox DLL export tables. [Original audit](archive/BOXPCXS_FULL_CODE_AUDIT_20261203.md)
 
 ## Completed fixes and evidence
 
@@ -52,3 +52,9 @@ git diff --check
 ```
 
 Final individual module test runs passed. Initial test failures were corrected: the GameInput consumer now explicitly loads the worktree DLL; XGR unknown interface regression supplies an actual API IID pointer; FidelityFX fallback regression explicitly selects the fallback rather than assuming WARP always selects it. These results do not establish full platform ABI closure.
+
+## 2026-12-03 isolated integration evidence
+
+- The subsequent `cc36466` integration retained typed local GameUI, GameUiClass, Package and GameAccessibility mocks and restored their explicit fallback and forwarding switches. UI work uses XAsync begin and complete. Network callback registration uses the SDK-correct `0x80` slot and verifies token lifetime on unregister. XGR build, independent SDK ABI, GameSave persistence and smoke tests passed on the integrated tree. [Later GameSave and GameUI ABI](archive/BATCH3_VALIDATION_20261203.md#gamesave-and-gameui-abi)
+- `343525d` made the aggregate build run the XCRDAPI regression executable explicitly. XMem and XG suites and the XCRDAPI core and BCPack tests passed. The audio suite and independent SDK probes, the GameInput SDK consumer, the FidelityFX RTX 4070 Laptop GPU and WARP controls, the 2,000-iteration FidelityFX regression and the host loader and TLS tests also passed.
+- The CPU ISA test exited with `0xC0000005` on its first integration run and passed on a direct rerun. The integration branch had no CPU ISA change from its base, so this is recorded as an unresolved intermittent result for that baseline. [Integration provenance](D3D12_ABI_AUDIT_261000.md#2026-12-03-isolated-integration-evidence)

@@ -23,6 +23,7 @@ The compatibility modules expose [common/title_hooks_abi.h](common/title_hooks_a
 | `xaudio2_9/` | `XAudio2_9.dll` | System32 forwarding shim enforcing 48 kHz mastering voice default and 1 ms timer period |
 | `amd_fidelityfx_xbox/` | `amd_fidelityfx_loader_xbox.dll`, `amd_fidelityfx_upscaler_xbox.dll` | Xbox `ffx_api` translator backed by official PC AMD FidelityFX FSR 3.1.4 DX12 |
 | `d3d12_xs/` | `d3d12_xs.dll` | Scarlett command, memory, descriptor and PCSH pipeline translation |
+| `xbox_bvh_builder/` | `XboxBvhBuilder.dll` | Xbox BVH builder ABI forwarding to the D3D12 shim's HWRT service |
 | `tools/` | PowerShell & Python helpers | Build toolchain setup, Ninja MSVC dependency wrapper, shared module build helpers, and trace analysis (see `tools/` below) |
 | `third_party/` | Vendored deps | `libdeflate`, `fast_inflate`, `fidelityfx` (v1.1.4 MIT), `imgui`, `opus` |
 
@@ -45,7 +46,7 @@ Requires PowerShell 7 (`pwsh`), Visual Studio x64 C++20 toolchain, and Ninja.
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -Deploy -Jobs 6
 
 # Build specific modules without running tests
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -Modules xmem,xcrdapi -Deploy -SkipTests
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -Modules xmem,xcrdapi -Deploy -SkipTests -Jobs 6
 
 # Clean rebuild
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -Clean -Deploy -Jobs 6
@@ -58,10 +59,10 @@ the host and FidelityFX test fixtures.
 
 ## Hosted Runtime (`boxpcxs-host.exe`)
 
-`boxpcxs-host.exe` hosts native x64 DLL/EXE titles with isolated process-vs-title identity and runs title-free Compute and Graphics PSO prewarm workers against the deployed `d3d12_xs.dll`. Standalone native launches remain supported during migration. See [ARCHITECTURE.md](ARCHITECTURE.md#hosted-runtime-boundary) for lifecycle invariants, TLS/identity rules, and driver-cache isolation constraints.
+`boxpcxs-host.exe` hosts native x64 DLL/EXE titles with separate process and title identities. Its Compute and Graphics PSO prewarm modes use the deployed `d3d12_xs.dll`. [Hosted runtime boundary](docs/ARCHITECTURE.md#hosted-runtime-boundary) · [Shader Pack and PSO workflow](docs/ARCHITECTURE.md#shader-pack-and-pso-workflow)
 
 ```powershell
-pwsh -NoProfile -File .\build_all.ps1 -Modules host,d3d12_xs -Deploy
+pwsh -NoProfile -File .\build_all.ps1 -Modules host,d3d12_xs -Deploy -Jobs 6
 .\bin\boxpcxs-host.exe play-module .\host\build\host_test_module.dll
 .\bin\boxpcxs-host.exe inspect .\host\build\host_test_title.exe
 .\bin\boxpcxs-host.exe play-exe .\host\build\host_test_title.exe
@@ -79,15 +80,15 @@ Title-specific adapter repositories integrate without modifying this repository:
 
 ## Further Documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) -- module boundaries, dependency order, and engineering invariants
+- [Architecture](docs/ARCHITECTURE.md) -- runtime modules, GPU execution, Shader Pack and PSO workflow, and companion tools
 - [STATUS_MATRIX.md](STATUS_MATRIX.md) -- module-by-module export, build, and test matrix
 - [docs/D3D12_INTEGRATION.md](docs/D3D12_INTEGRATION.md) -- D3D12 build and launch integration
-- [docs/DEVELOPMENT_AUDIT.md](docs/DEVELOPMENT_AUDIT.md) -- source-backed findings, regression reproductions, and repair progress
+- [D3D12 ABI](docs/audit/D3D12_ABI_AUDIT_261000.md) and [platform ABI](docs/audit/PLATFORM_ABI_AUDIT_20261203.md) -- SDK controls and regression evidence
 - [Rendering audit](docs/audit/RENDERING_AUDIT_20261205.md) -- graphics findings, historical evidence, and capture points for unresolved title issues
 
 ## Companion Repositories
 
-`boxpcxs` stays strictly free of title-specific code and test harnesses. Companion open-source repositories:
+Title-specific launch adapters, scenarios and validation workloads live in the companion projects.
 
 - [Tiny-Lane/boxpcxs-runner](https://github.com/Tiny-Lane/boxpcxs-runner) -- target-agnostic runner, GDKX mapped-package launcher, diagnostic collector, offline PSO precompiler, and automated test framework
 - [Tiny-Lane/xbox-voxel-demo](https://github.com/Tiny-Lane/xbox-voxel-demo) -- pure Windows/Xbox Scarlett deterministic 3D voxel workload and stress benchmark

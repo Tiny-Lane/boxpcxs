@@ -1,0 +1,63 @@
+# BoxPCXS architecture
+
+BoxPCXS provides the Windows x64 host and native compatibility modules for Xbox Series X|S titles. The deployed runtime consists of `boxpcxs-host.exe`, the compatibility DLLs, and their native dependencies. The host's warm-only modes use the deployed D3D12 shim and its normal pipeline builders.
+
+## Runtime and external tools
+
+| Component | Responsibility |
+| --- | --- |
+| `host/`, `common/`, `cpu_isa_compat/` | Title loading and identity, shared ABI and layout contracts, and Scarlett CPU instruction compatibility. |
+| `xmem/`, `xcrdapi/`, `xg_xs/` | Virtual and physical memory mappings, Xbox DirectStorage and decompression, and RDNA2 texture layout. |
+| `d3d12_xs/`, `xbox_bvh_builder/` | Scarlett D3D12 ABI and recording translated to desktop D3D12. The BVH shim forwards supported Xbox BVH operations to the versioned runtime HWRT service. |
+| `xgameruntime/`, `gameinput/` | GDK runtime services, local saves, and input. |
+| `audio_backend/`, `acphal/`, `chad/`, `xapu/`, `xaudio2_9/` | Shared mixer and decoders, Scarlett audio interfaces, and XAudio2 forwarding. |
+| `amd_fidelityfx_xbox/` | Xbox FidelityFX API translation backed by the desktop FidelityFX runtime. |
+| BoxPCXS Runner | Manifest-driven launch, mapped package staging, offline PSO jobs, and telemetry and capture collection. |
+| ViceBox | Target-specific hooks and launcher settings, scenario and save setup, and the offline Rust shader transcoder. |
+
+The top-level build script builds the host and foundation libraries before the dependent DLLs and stages their outputs in `bin/`. The runner and title adapter are independently built companion projects. The runtime accepts the shader pack as data and loads the title hook DLL through the versioned `BoxPcXsGetTitleHooksV1` API. The Rust transcoder runs as a separate tool. [Build order](../build_all.ps1) · [Title hook ABI](../common/title_hooks_abi.h) · [Runner architecture](https://github.com/Tiny-Lane/boxpcxs-runner/blob/main/docs/ARCHITECTURE.md) · [ViceBox](https://github.com/Tiny-Lane/vicebox)
+
+The D3D12 build uses C++20 and MSVC warning checks. The shim loads native graphics and compiler libraries dynamically. The build audits its static imports against the Windows core and UI allowlist. [D3D12 build](../d3d12_xs/build.ps1)
+
+## Hosted runtime boundary
+
+The Windows loader supplies imports, relocations, unwind metadata and static TLS. `play-module` uses the explicit `BoxPcXsTitleMainV1` contract. `play-exe` binds a disposable derivative of a relocatable unsigned native x64 executable, and the monitored `prepare-exe` and `run-prepared-exe` flow gives the runner ownership of the derivative. Title context is published through `BoxPcXsGetTitleModuleV1` and `BoxPcXsGetTitlePathV1`. Standalone titles use the OS main image, and warm-only host processes have no title image. [Host loader](../host/exe_loader.cpp) · [PE checks](../host/pe_image.cpp) · [Title context](../common/runtime_context.h)
+
+The loader recognizes the title's fixed-slot static TLS access and adjusts it to the Windows-assigned slot. The title thread uses the PE stack reservation, receives deferred process attach before CRT entry, and gets subsequent thread lifecycle events through the host TLS forwarding path. Title-local identity queries resolve to the source image. Title hooks load at the first eligible XMem entry outside the loader lock. [TLS binding](../host/static_tls.cpp) · [Title identity](../host/title_identity.cpp) · [XMem hook host](../xmem/xmem_compat.cpp)
+
+The loader fixtures exercise unsupported PE rejection, image and source preservation, TLS and callback ordering, unwind handling and exit propagation. [PE fixture](../host/test_pe.cpp) · [Host context fixture](../host/test_context.cpp) · [Title fixture](../host/test_exe.cpp)
+
+## XMem physical mappings and UMA
+
+XMem owns guest VA mappings, backing sections, physical page identity and write-watch state. XCRDAPI decompresses and delivers storage writes. Section-range indexing finds the active aliases to notify, and XG and D3D12 share a layout core for interpreting the resulting tiled bytes. The D3D12 placement policy selects eligible InPlace imports and manages mirrored or arena-backed resources where copies are required. [XMem metadata](../xmem/xmem_region_metadata.h) · [Layout core](../common/rdna2_layout_core.h) · [Placement policy](../d3d12_xs/memory/scarlett_memory_domains.cpp)
+
+UMA refresh uses registration tokens, mapped identity, dirty-page evidence and GPU-written ownership before refreshing a range. Deferred buffer references are resolved when a list is submitted. CPU changes that require upload are staged and recorded in an ordered prologue ahead of the consuming GPU work. Raw translated VA accesses can use the translated page directory and arena transfer path. GPU-to-title publication validates the backing identity again when the readback lands. [UMA refresh](../d3d12_xs/core/uma/uma_buffer_refresh.cpp) · [Prologue recorder](../d3d12_xs/core/uma/uma_buffer_refresh_state.cpp) · [Arena transfers](../d3d12_xs/memory/scarlett_arena_transfer.cpp)
+
+Current alias work covers distinct native resources that overlap guest mappings and alternately act as GPU writers or consumers. Exact overlap, ownership epochs, remaps and replay or retirement lifetime remain validation boundaries. The PFN and alias regression results and the title's open rendering issues have separate evidence. [Physical backing evidence](audit/UNIFIED_XMEM_BACKING_REFACTOR_20261203.md) · [Current rendering audit](audit/RENDERING_AUDIT_20261205.md)
+
+## Descriptors, Compute and Graphics
+
+The descriptor bridge tracks guest heap entries and materializes desktop shader-visible descriptors. It handles direct-bindless mirror updates, bounded tables, lazy backings and aligned shadow views. Compute and Graphics share table scanning and UMA resource preparation. Reuse depends on slot and registry identity, the scanned span, and relevant mutation state. Resources and descriptor leases survive until the final recorded or submitted reference retires. [Descriptor bridge](../d3d12_xs/scarlett_descriptor_bridge.h) · [Table scanner](../d3d12_xs/core/binding/descriptor_table_scan.cpp) · [Mirror commit](../d3d12_xs/descriptors/descriptor_pending_commit.cpp)
+
+Compute binds the translated root, user data and the resource views required by the program. Graphics resolves the shader overlay, output and attachment state, and the native draw or Mesh path. ExecuteIndirect resolves argument and count buffers, prepares the referenced ranges, converts Scarlett records where needed, and issues the corresponding native operation. Packed HDR and depth/stencil view reconciliation are resource and subresource operations. [Compute recording](../d3d12_xs/core/d3d12_xs_cmdlist_binding.cpp) · [Graphics recording](../d3d12_xs/core/d3d12_xs_cmdlist_translated_gfx.cpp) · [Indirect recording](../d3d12_xs/core/translated_gfx/translated_gfx_indirect.cpp) · [D3D12 integration](D3D12_INTEGRATION.md)
+
+## Queue, completion and Present
+
+Closed guest recordings and sealed prefixes own their native references through replay. The queue can hold a producer-dependent packet until it is runnable. A native fence orders GPU work across queues. A separate publication point covers CPU-visible readback, deferred title writes and the completion marker. A title Signal depends on the required publication succeeding. Prologue and snapshot placement preserves resource states and the execution boundaries relied on for implicit decay. [Queue submission](../d3d12_xs/core/queue_state/queue_exec_present.cpp) · [Queue ordering](../d3d12_xs/core/queue_state/queue_async_sync.cpp) · [CPU retirement](../d3d12_xs/core/queue_state/scarlett_command_submission.cpp)
+
+Present translates the title's planes and reports actual frame timing. Optional synchronization rings and frame captures can tie a title token to a native recording, fence value, shader and attachment. Phase totals measure accumulated work. Use 3D frame intervals and GPU active time for wall-clock and workload comparisons. [Present implementation](../d3d12_xs/core/queue_state/scarlett_present_impl.cpp) · [Synchronization diagnostics](../d3d12_xs/scarlett_sync_diagnostics.h) · [Capture](../d3d12_xs/scarlett_present_capture.h)
+
+## Shader Pack and PSO workflow
+
+1. The offline transcoder emits a validated `PCSHPK01` pack (`.pcshp`) for the target shaders and hardware profile. The D3D12 runtime uses its translated DXIL and access metadata to construct desktop pipeline plans and roots.
+2. Runtime demand and offline prewarm share Prepare, TryLoad, CompileAndStore and Publish. A compute target is a shader identity. A graphics target is a content-addressed `.gpr` replay of native fixed state and shader identities. Graphics records are written as the runtime prepares the native state, ahead of driver compilation.
+3. Use `boxpcxs-host.exe warm` and `warm-gfx` with the deployed runtime and matching pack, adapter and driver. Each manifest accepts up to 40 unique lowercase SHA-256 identities. The host primes static samplers and can persist the native `.psolib`. Check the individual targets in the adjacent `.result` file, then run an independent pass to confirm cache reuse. Compare native driver cache behavior under the same host executable.
+4. The runner stages the same validated pack, runtime and cache for the title. Record the effective profile, runtime and pack fingerprints, existing cache coverage and new PSO demand in the run evidence. New scenes can request states outside the captured graphics set.
+
+[PCSH contract](../d3d12_xs/scarlett_translated_shader_cache.h) · [PSO scheduler](../d3d12_xs/translated/translated_pso_scheduler.cpp) · [Graphics replay format](../d3d12_xs/translated/graphics_warm_record.h) · [Host prewarm APIs](../d3d12_xs/core/d3d12_xs_exports.cpp) · [Batch manifest](../common/compute_warm_manifest.h) · [Observed cache and title validation](audit/RENDERING_AUDIT_20261205.md#12-06-白天墙面和地板专项复核)
+
+## Validation references
+
+- [Module coverage](../STATUS_MATRIX.md) and [D3D12 integration](D3D12_INTEGRATION.md) locate active tests and entry points.
+- [D3D12 ABI evidence](audit/D3D12_ABI_AUDIT_261000.md) and [platform ABI evidence](audit/PLATFORM_ABI_AUDIT_20261203.md) retain isolated SDK and native controls.
+- [Rendering audit](audit/RENDERING_AUDIT_20261205.md) records game scene and per-pass acceptance. For performance comparisons, match the scene, package, configuration and actual Draw, Dispatch and Indirect counts. Record CPU, frame and GPU timings and separate Private Commit, Working Set and DXGI local and non-local residency.
