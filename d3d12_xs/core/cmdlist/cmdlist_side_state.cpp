@@ -2702,6 +2702,25 @@ bool IsXMemRangeUnmappedPlaceholder(UINT64 titleVa, UINT64 bytes) noexcept
     return api.queryUmaRange(titleVa, static_cast<SIZE_T>(bytes), &cpuVa) == MEM_RESERVE;
 }
 
+// A published generation can remain unchanged while a batch replaces its
+// mappings. Treat it as a cache key only when XMem also certifies stability.
+std::optional<UINT64> TryGetStableAliasMappingGeneration() noexcept
+{
+    using QueryFn = decltype(&XMemCompatTryGetStableMappingGeneration);
+    static std::atomic<QueryFn> cachedQuery{nullptr};
+    auto query = cachedQuery.load(std::memory_order_acquire);
+    if (!query) {
+        const HMODULE module = GetModuleHandleW(L"xmem.dll");
+        if (!module) return 0ull;
+        query = reinterpret_cast<QueryFn>(GetProcAddress(module, "XMemCompatTryGetStableMappingGeneration"));
+        if (!query) return std::nullopt;
+        cachedQuery.store(query, std::memory_order_release);
+    }
+    UINT64 generation = 0ull;
+    if (!query(&generation) || generation == 0ull) return std::nullopt;
+    return generation;
+}
+
 // Only the caller's generation-keyed cache persists the result. Reuse the
 // enumeration storage without retaining any registry resources across lists.
 struct BufferAliasScratch {
@@ -3208,7 +3227,7 @@ HRESULT CollectBufferAliasTargets(
     const auto snapshotMatches = [&]() noexcept {
         return (expectedRegistryEpoch & 1ull) == 0ull &&
                registry.BufferMutationEpoch() == expectedRegistryEpoch &&
-               pc_compat::mapped_identity::MappingGeneration() == expectedXmemMapGen;
+               TryGetStableAliasMappingGeneration() == expectedXmemMapGen;
     };
     if (!snapshotMatches()) return HRESULT_FROM_WIN32(ERROR_RETRY);
     const HRESULT captureHr = aliasScratch.Capture(
@@ -3239,7 +3258,8 @@ std::optional<bool> HasOverlappingBufferAliasPeek(
     if (registry.HasOverlappingBufferAlias(titleBase, width, selfNative)) {
         return true;
     }
-    if (FAILED(aliasScratch.Capture(titleBase, width, curXmemMapGen))) {
+    if (TryGetStableAliasMappingGeneration() != curXmemMapGen ||
+        FAILED(aliasScratch.Capture(titleBase, width, curXmemMapGen))) {
         return std::nullopt;
     }
     const auto spans = aliasScratch.ObservedSpans();
@@ -3247,7 +3267,7 @@ std::optional<bool> HasOverlappingBufferAliasPeek(
         return registry.HasOverlappingBufferAlias(span.aliasVa, span.bytes, selfNative);
     });
     if (registry.BufferMutationEpoch() != registryEpoch ||
-        pc_compat::mapped_identity::MappingGeneration() != curXmemMapGen) {
+        TryGetStableAliasMappingGeneration() != curXmemMapGen) {
         return std::nullopt;
     }
     return found;
@@ -4516,16 +4536,16 @@ try
     // including conflicts, if either generation changes during its construction.
     for (unsigned attempt = 0u; attempt < kOptimisticAttempts; ++attempt) {
         const UINT64 bufferEpoch = registry.BufferMutationEpoch();
-        const UINT64 mappingGeneration = pc_compat::mapped_identity::MappingGeneration();
-        if ((bufferEpoch & 1ull) != 0ull) {
-            detail = {"registry-writing"};
+        const auto mappingGeneration = TryGetStableAliasMappingGeneration();
+        if ((bufferEpoch & 1ull) != 0ull || !mappingGeneration) {
+            detail = {mappingGeneration ? "registry-writing" : "mapping-unstable"};
             hr = kSnapshotChanged;
         } else {
-            hr = BuildComputeUavAliasPlan(list, side, *tls, bufferEpoch, mappingGeneration, writers, copies, detail);
+            hr = BuildComputeUavAliasPlan(list, side, *tls, bufferEpoch, *mappingGeneration, writers, copies, detail);
         }
         if (SUCCEEDED(hr) || hr == DXGI_ERROR_UNSUPPORTED) {
             const bool registryChanged = registry.BufferMutationEpoch() != bufferEpoch;
-            const bool mappingChanged = pc_compat::mapped_identity::MappingGeneration() != mappingGeneration;
+            const bool mappingChanged = TryGetStableAliasMappingGeneration() != mappingGeneration;
             if (registryChanged || mappingChanged) {
                 detail = {registryChanged ? "registry-changed" : "mapping-changed"};
                 hr = kSnapshotChanged;

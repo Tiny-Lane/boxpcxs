@@ -415,7 +415,7 @@ uint64_t ScarlettDescriptorBridge::HashMirrorViewKey(const MirrorViewKey& key) n
     uint64_t h = 0xCBF29CE484222325ull;
     auto mix = [&](uint64_t v) noexcept { h = (h ^ v) * 0x100000001B3ull; };
     mix(static_cast<uint64_t>(key.kind) | (key.useDefaultDesc ? 0x100ull : 0ull) |
-        (static_cast<uint64_t>(key.descLen) << 16u));
+        (static_cast<uint64_t>(key.descLen) << 16u) | (uint64_t{key.eagerEncodedStride} << 32u));
     mix(static_cast<uint64_t>(key.primaryPtr));
     mix(static_cast<uint64_t>(key.counterPtr));
     const uint32_t fullWords = key.descLen / 8u;
@@ -1603,6 +1603,9 @@ bool ScarlettDescriptorBridge::InternSrvMirrorToken(ID3D12Resource* resource,
     CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
     if (!store) return false;
     MirrorViewKey key{kCpuMirrorKindSrv, desc == nullptr, reinterpret_cast<uintptr_t>(resource), 0u};
+    // A structured view can normalize to the same desktop RAW descriptor as
+    // an explicit RAW view. Their shader-visible strides still differ.
+    key.eagerEncodedStride = encodedStride;
     D3D12_SHADER_RESOURCE_VIEW_DESC norm{};
     PopulateMirrorViewKeyDesc(key, desc, norm, [](const auto& d) noexcept { return NormalizeSrvDesc(d); });
     const auto res = store->Intern(
@@ -1624,6 +1627,7 @@ bool ScarlettDescriptorBridge::InternUavMirrorToken(ID3D12Resource* resource, ID
     CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
     if (!store) return false;
     MirrorViewKey key{kCpuMirrorKindUav, desc == nullptr, reinterpret_cast<uintptr_t>(resource), reinterpret_cast<uintptr_t>(counter)};
+    key.eagerEncodedStride = encodedStride;
     D3D12_UNORDERED_ACCESS_VIEW_DESC norm{};
     PopulateMirrorViewKeyDesc(key, desc, norm, [](const auto& d) noexcept { return NormalizeUavDesc(d); });
     const auto res = store->Intern(

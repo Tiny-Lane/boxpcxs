@@ -252,6 +252,11 @@
 - 录制失败仍为 `edc97459` 的 `untracked-writer`。本轮 12 MiB 源在 `[0x660000, 0xA60000)`，对应 4 MiB 目标的 `[0, 0x400000)`。同步环事件 `73344` 拒绝录制代次 4，`75706–75707` 拒绝 `FE60/FE68=0xC22`。值停在 `0xC21`，`WaitForRetained` 等待 5.46 秒后退出，设备状态为 `S_OK`。 [录制失败](../../../vicebox/cache/wall-floor-1206-004154/audit-uma-title-va-20261206-060046/telemetry.txt.close_fail.txt) · [同步环解码](../../../vicebox/cache/wall-floor-1206-004154/audit-uma-title-va-20261206-060046/dynamic-alias-timeout.json) · [退出记录](../../../vicebox/cache/wall-floor-1206-004154/audit-uma-title-va-20261206-060046/telemetry.txt.crash.txt)
 - 反向资源索引覆盖主视图和 counter，shadow 回写使用独立记录。动态槽上界还可能落入表租约区域。异步、保留和直接提交在同一入口同步可见堆，录制后发布的槽位可能改变实际写入候选。使用候选范围证明时，需要覆盖实际提交的槽位和 shadow 回写范围，并保留该版本至对应 fence。 [资源索引](../../d3d12_xs/descriptors/descriptor_mirror_stores.cpp) · [提交镜像](../../d3d12_xs/core/queue_state/queue_exec_present.cpp) · [SM 6.6 描述符易变性](https://microsoft.github.io/DirectX-Specs/d3d/HLSL_SM_6_6_DynamicResources.html#descriptor-and-data-volatility)
 
+### 12-06 映射批次与描述符步长
+
+- XMem 合并重映射的批次内会保留旧的公开映射代次。Compute Alias 规划现在检查代次是否稳定，遇到活跃批次时使用持锁快照。回归先缓存无物理别名的缓冲区，再由真实重映射批次在同一标题区间引入重复 PFN，验证规划能报告两个不同的原生偏移。XMem 全套测试和 D3D12 绑定回归通过。 [XMem 回归](../../xmem/test.cpp) · [D3D12 绑定回归](../../d3d12_xs/test_binding_uma_coherency.cpp)
+- 结构化缓冲和显式 RAW 缓冲可能归一化为同一个桌面 RAW 视图。描述符记录现在区分两者的 Shader 步长。动态租约的 stride 缓冲经 GPU 回读，SRV、UAV 的两种写入顺序均得到独立的步长 1 和 4。该回归验证描述符发布，几何和材质还需同镜头实测。 [描述符记录](../../d3d12_xs/descriptors/descriptor_mirror_stores.cpp) · [SRV 缓冲区字段](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_buffer_srv) · [UAV 缓冲区字段](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_buffer_uav)
+
 ## 旧报告整理
 
 - 12-06 第 6、8–11 轮历史复核和逐文件 SHA-256 清单收入 [复核归档](HISTORICAL_REVIEW_SNAPSHOTS_20261206.zip)。正在处理的条目见 [问题台账](problem/README.md)。

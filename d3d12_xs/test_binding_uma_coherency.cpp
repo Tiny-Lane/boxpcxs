@@ -19,6 +19,7 @@
 #include "translated/translated_depth_plane_blit.h"
 #include "translated/translated_runtime_helpers.h"
 #include "uma_upload/uma_upload_memory.h"
+#include "../common/scarlett_page_mapping_abi.h"
 #if defined(_M_X64) || defined(__x86_64__)
 #include <nmmintrin.h>
 #endif
@@ -3758,15 +3759,40 @@ static int TestPhysicalSrvBacking()
     readback->Unmap(0, &noWrite);
     if (map(a, pages, nullptr) != a || map(b, pages, nullptr) != b) return 2;
 
-    // Put the same physical page at two offsets of one title registration.
-    // This must be diagnosed even when there is no second registered object.
+    // Warm the no-alias cache, then make the same PFN appear at two offsets
+    // while a real GPU page-mapping batch still exposes its old public generation.
+    using namespace pc_compat::page_mapping;
+    const auto update = std::bit_cast<UpdateGpuPageMappingsFn>(
+        GetProcAddress(xmem, "XMemCompatUpdateGpuPageMappingsV2"));
     constexpr UINT64 pageBytes = 65536ull;
     constexpr UINT64 nativeOffset = 3ull * pageBytes;
     auto* const secondPage = a + pageBytes / sizeof(*a);
-    if (map(a, 1u, pfns) != a || map(secondPage, 1u, pfns) != secondPage ||
+    if (!update || map(a, 1u, pfns) != a || map(secondPage, 1u, pfns + 1u) != secondPage ||
         FAILED(list->Reset(allocator.Get(), nullptr))) return 2;
     {
         using namespace pc_compat::d3d12_internal;
+        struct RemapTestSync {
+            HANDLE warmed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            HANDLE remapped = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            HANDLE planned = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            bool callbackRan = false;
+
+            ~RemapTestSync() {
+                if (warmed) CloseHandle(warmed);
+                if (remapped) CloseHandle(remapped);
+                if (planned) CloseHandle(planned);
+            }
+            static void Report(void* raw, uint64_t, uint64_t, bool isMap) noexcept {
+                auto& state = *static_cast<RemapTestSync*>(raw);
+                if (!isMap) return;
+                state.callbackRan = true;
+                SetEvent(state.remapped);
+                // Give the cached path a chance to complete during the batch.
+                // The coherent planner resumes after this callback drops the mapping lock.
+                WaitForSingleObject(state.planned, 500u);
+            }
+        } sync;
+        if (!sync.warmed || !sync.remapped || !sync.planned) return 2;
         auto registry = pc_compat::ScarlettResourceAddressRegistry::Create();
         auto projection = registry->RegisterProjectedBuffer(
             reinterpret_cast<UINT64>(a), 2ull * pageBytes, oldA.resource.Get(), nativeOffset);
@@ -3775,16 +3801,34 @@ static int TestPhysicalSrvBacking()
             new ScarlettCommandList(std::move(nativeList), allocator.Get(), false, nullptr),
             &ScarlettCommandList::Release);
         recorder->resourceRegistry = registry;
-        const ComputeBufferAliasWriter writer{
-            oldA.resource.Get(), nativeOffset + sizeof(UINT32), nativeOffset + 2u * sizeof(UINT32)};
-        ComputeBufferAliasFailure failure{};
-        std::vector<ComputeBufferAliasCopy> copies;
-        exact = exact && projection.Valid() &&
-            PrepareComputeUavCrossAliasCopies(recorder.get(), std::span(&writer, 1u), copies, &failure) ==
-                DXGI_ERROR_UNSUPPORTED && copies.empty() && failure.reason &&
-            std::strcmp(failure.reason, "same-native-offset-conflict") == 0 &&
-            failure.peer.resource == oldA.resource.Get() &&
-            failure.peer.begin == writer.begin + pageBytes && failure.peer.end == writer.end + pageBytes;
+        bool conflict = false;
+        std::jthread planner([&] {
+            const ComputeBufferAliasWriter whole{oldA.resource.Get(), nativeOffset, nativeOffset + 2ull * pageBytes};
+            std::vector<ComputeBufferAliasCopy> copies;
+            const bool warmed = projection.Valid() &&
+                PrepareComputeUavCrossAliasCopies(recorder.get(), std::span(&whole, 1u), copies) == S_OK && copies.empty();
+            SetEvent(sync.warmed);
+            if (!warmed || WaitForSingleObject(sync.remapped, 5000u) != WAIT_OBJECT_0) return;
+
+            const ComputeBufferAliasWriter writer{
+                oldA.resource.Get(), nativeOffset + sizeof(UINT32), nativeOffset + 2u * sizeof(UINT32)};
+            ComputeBufferAliasFailure failure{};
+            conflict = PrepareComputeUavCrossAliasCopies(recorder.get(), std::span(&writer, 1u), copies, &failure) ==
+                    DXGI_ERROR_UNSUPPORTED && copies.empty() && failure.reason &&
+                std::strcmp(failure.reason, "same-native-offset-conflict") == 0 &&
+                failure.peer.resource == oldA.resource.Get() &&
+                failure.peer.begin == writer.begin + pageBytes && failure.peer.end == writer.end + pageBytes;
+            SetEvent(sync.planned);
+        });
+        const ScarlettVmMappingOp op{kIncrementing, 0u, 1u};
+        const ScarlettVmRange remapRange{reinterpret_cast<UINT64>(secondPage), 1u, 0u, &op};
+        UINT64 mappedPages = 0ull;
+        const bool remapped = WaitForSingleObject(sync.warmed, 5000u) == WAIT_OBJECT_0 &&
+            update(1u, &remapRange, reinterpret_cast<UINT64>(a), 1u, 0u,
+                &mappedPages, nullptr, &RemapTestSync::Report, &sync);
+        SetEvent(sync.remapped);
+        planner.join();
+        exact = exact && remapped && mappedPages == 1u && sync.callbackRan && conflict;
     }
     if (map(a, pages, nullptr) != a ||
         !VirtualFree(a, 0, MEM_RELEASE) || !VirtualFree(b, 0, MEM_RELEASE) ||
@@ -3794,7 +3838,7 @@ static int TestPhysicalSrvBacking()
         return 1;
     }
     std::puts("PASS: 2 x 4 MiB physical SRVs share 4 MiB GPU backing; mutation and A-B-A remap, 12 MiB exact GPU readback");
-    std::puts("PASS: repeated PFN in one projected buffer reports the exact conflicting native offsets");
+    std::puts("PASS: cached alias plan observes a repeated PFN during a GPU mapping batch and reports its native offsets");
     return 0;
 }
 
@@ -10503,6 +10547,135 @@ static int TestPhase26MultiWriterAliases()
     return 0;
 }
 
+static int TestMirroredEagerStridePublication()
+{
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    using Microsoft::WRL::ComPtr;
+
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12Resource> buffer;
+    if (!CreateOracleD3D12Device(device) ||
+        FAILED(pc_compat::translated_detail::CreateDefaultBuffer(device.Get(), 64u, true, buffer))) {
+        std::puts("EAGER-STRIDE BLOCKED: D3D12 buffer setup");
+        return 2;
+    }
+
+    const UINT increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    constexpr UINT kLogicalSlots = 128u;
+    constexpr UINT kTitleSlot = 80u;
+    std::array<Bridge::CpuMirrorToken, kLogicalSlots> tokens{};
+    const UINT64 titleBase = reinterpret_cast<UINT64>(tokens.data());
+    Bridge bridge(device.Get());
+    bridge.SetCpuCopyMirrorEnabled(true);
+    bridge.SetTranslatedHeapLayout(63u, 0u);
+    Bridge::HeapOptions options{};
+    options.xboxCpu = {titleBase, increment};
+    options.xboxGpu = {titleBase, increment};
+    options.mirrorXboxCpu = true;
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kLogicalSlots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> heap;
+    if (increment != sizeof(Bridge::CpuMirrorToken) ||
+        FAILED(bridge.CreateHeap(heapDesc, options, heap)) || !heap || kTitleSlot < heap->DirectVisibleCount()) {
+        std::puts("EAGER-STRIDE BLOCKED: mirrored overflow heap setup");
+        return 2;
+    }
+
+    // Each pair has identical desktop RAW descriptors on the same buffer.
+    // Use a separate aligned range to exercise both publication orders for SRV and UAV.
+    std::array<ComPtr<Bridge::DynamicTableLease>, 8u> leases;
+    std::array<uint32_t, 8u> expected{};
+    for (UINT i = 0u; i < leases.size(); ++i) {
+        const UINT pair = i / 2u;
+        const bool raw = (i & 1u) == (pair & 1u);
+        const DXGI_FORMAT format = raw ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_UNKNOWN;
+        const UINT stride = raw ? 0u : 4u;
+        const UINT64 titleHandle = titleBase + UINT64{kTitleSlot + i} * increment;
+        const D3D12_CPU_DESCRIPTOR_HANDLE cpu{static_cast<SIZE_T>(titleHandle)};
+        HRESULT hr = E_FAIL;
+        if (pair < 2u) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Format = format;
+            srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Buffer = {UINT64{pair} * 4u, 4u, stride, raw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE};
+            hr = bridge.CreateShaderResourceView(buffer.Get(), &srv, cpu);
+        } else {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+            uav.Format = format;
+            uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            uav.Buffer = {UINT64{pair} * 4u, 4u, stride, 0ull,
+                raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE};
+            hr = bridge.CreateUnorderedAccessView(buffer.Get(), nullptr, &uav, cpu);
+        }
+        expected[i] = raw ? 1u : 4u;
+        const auto& token = tokens[kTitleSlot + i];
+        if (FAILED(hr) || token.magic != Bridge::kCpuMirrorTokenMagic || token.view.encodedStride != expected[i]) {
+            std::printf("FAIL: EAGER-STRIDE title descriptor publication at fixture slot %u\n", i);
+            return 1;
+        }
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+        UINT count = 0u;
+        if (FAILED(bridge.ResolveGpuTableForTranslated(
+                titleHandle, 1u, gpu, nullptr, nullptr, nullptr, &leases[i], true, false, {}, &count)) ||
+            !leases[i] || count != 1u) {
+            std::printf("FAIL: EAGER-STRIDE mirrored lease creation at fixture slot %u\n", i);
+            return 1;
+        }
+    }
+
+    ID3D12Resource* const strides = bridge.AcquireLiveStrideBufferForNativeHeap(heap->NativeVisibleHeap());
+    D3D12_HEAP_PROPERTIES props{};
+    props.Type = D3D12_HEAP_TYPE_READBACK;
+    props.CreationNodeMask = props.VisibleNodeMask = 1u;
+    auto desc = buffer->GetDesc();
+    desc.Width = sizeof(expected);
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    const D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    ComPtr<ID3D12Resource> readback;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    if (!strides ||
+        FAILED(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+            nullptr, IID_PPV_ARGS(&readback))) ||
+        FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+            IID_PPV_ARGS(&list))) || FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+        std::puts("EAGER-STRIDE BLOCKED: GPU readback setup");
+        return 2;
+    }
+    for (size_t i = 0u; i < leases.size(); ++i) {
+        list->CopyBufferRegion(readback.Get(), i * sizeof(uint32_t), strides,
+            UINT64{leases[i]->BaseIndex()} * sizeof(uint32_t), sizeof(uint32_t));
+    }
+    if (FAILED(list->Close())) return 2;
+    HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!done) return 2;
+    ID3D12CommandList* const submitted[]{list.Get()};
+    queue->ExecuteCommandLists(1u, submitted);
+    const bool completed = SUCCEEDED(queue->Signal(fence.Get(), 1ull)) &&
+        SUCCEEDED(fence->SetEventOnCompletion(1ull, done)) && WaitForSingleObject(done, 5000u) == WAIT_OBJECT_0;
+    CloseHandle(done);
+    if (!completed || FAILED(device->GetDeviceRemovedReason())) return 1;
+    void* mapped = nullptr;
+    const D3D12_RANGE read{0u, sizeof(expected)}, noWrite{};
+    if (FAILED(readback->Map(0u, &read, &mapped)) || !mapped) return 2;
+    decltype(expected) actual{};
+    std::memcpy(actual.data(), mapped, sizeof(actual));
+    readback->Unmap(0u, &noWrite);
+    for (size_t i = 0u; i < expected.size(); ++i) {
+        if (actual[i] != expected[i]) {
+            std::printf("FAIL: EAGER-STRIDE GPU lease slot %zu: got %u expected %u\n", i, actual[i], expected[i]);
+            return 1;
+        }
+    }
+    std::puts("PASS: eager SRV/UAV leases publish independent RAW and structured strides");
+    return 0;
+}
+
 static int TestMirroredRawUavTailAliasing()
 {
     using Bridge = pc_compat::ScarlettDescriptorBridge;
@@ -10916,6 +11089,8 @@ int main(int argc, char** argv)
         return TestPhase26MultiWriterAliases();
     if (argc == 2 && std::strcmp(argv[1], "--raw-uav-tail-alias") == 0)
         return TestMirroredRawUavTailAliasing();
+    if (argc == 2 && std::strcmp(argv[1], "--eager-stride-publication") == 0)
+        return TestMirroredEagerStridePublication();
     if (argc == 2 && std::strcmp(argv[1], "--quad-sample-mask") == 0) return TestUniformQuadSampleMask();
     if (argc == 2 && std::strcmp(argv[1], "--mirror-write-watch") == 0)
         return TestMirroredHeapWriteWatchRecovery();
@@ -10990,6 +11165,7 @@ int main(int argc, char** argv)
     }
     if (multiAlias != 0) return multiAlias;
     if (const int rawUavTail = TestMirroredRawUavTailAliasing(); rawUavTail != 0) return rawUavTail;
+    if (const int eagerStride = TestMirroredEagerStridePublication(); eagerStride != 0) return eagerStride;
     std::puts("PASS: binding/UMA coherency, span coalescing, graphics scans, and post-dispatch UAV barriers");
     return 0;
 }

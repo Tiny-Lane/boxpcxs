@@ -355,12 +355,36 @@ GpuPageMapBatchScratch& GetThreadLocalGpuBatchScratch() noexcept {
 }
 
 // Collapse multiple internal BumpMappingGeneration() calls inside a single
-// XMemCompatUpdateGpuPageMappings batch (which holds state.lock exclusively)
+// XMemCompatUpdateGpuPageMappings batch (which holds mappingLock exclusively)
 // into at most 1 external XMemCompatGetMappingGeneration() increment, while
 // keeping XMemCompatGetMappingGeneration() lock-free and strictly monotonic.
 std::atomic<uint64_t> g_compatBatchSeq{0ull};       // even = idle, odd = batch active
 std::atomic<uint64_t> g_compatBatchFrozenGen{0ull}; // stable published gen during batch
 std::atomic<uint64_t> g_compatGenSuppressed{0ull};  // cumulative internal bumps absorbed
+
+bool TryObserveMappingGeneration(bool allowFrozen, UINT64& generation) noexcept {
+    const uint64_t sequence = g_compatBatchSeq.load(std::memory_order_acquire);
+    const bool inBatch = (sequence & 1ull) != 0ull;
+    if (inBatch && !allowFrozen) {
+        return false;
+    }
+
+    uint64_t observed = 0ull;
+    if (inBatch) {
+        observed = g_compatBatchFrozenGen.load(std::memory_order_acquire);
+    } else {
+        const uint64_t raw = g_xmemMappingGen.load(std::memory_order_acquire);
+        const uint64_t suppressed = g_compatGenSuppressed.load(std::memory_order_acquire);
+        observed = (raw >= suppressed) ? (raw - suppressed) : 0ull;
+    }
+    // Raw and suppressed are only a coherent pair within the same batch phase.
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (g_compatBatchSeq.load(std::memory_order_acquire) != sequence) {
+        return false;
+    }
+    generation = observed;
+    return true;
+}
 
 struct ScopedBatchMappingGenCoalescer {
     uint64_t rawBefore = 0ull;
@@ -1652,25 +1676,17 @@ DWORD WINAPI XMemCompatQueryUmaRange(UINT64 titleVa, SIZE_T bytes, UINT64* outCp
 }
 
 UINT64 WINAPI XMemCompatGetMappingGeneration() {
-    for (;;) {
-        const uint64_t seq1 = g_compatBatchSeq.load(std::memory_order_acquire);
-        if ((seq1 & 1ull) != 0ull) {
-            const uint64_t frozen = g_compatBatchFrozenGen.load(std::memory_order_acquire);
-            std::atomic_thread_fence(std::memory_order_acquire);
-            const uint64_t seq2 = g_compatBatchSeq.load(std::memory_order_acquire);
-            if (seq1 == seq2) {
-                return frozen;
-            }
-            continue;
-        }
-        const uint64_t raw = g_xmemMappingGen.load(std::memory_order_acquire);
-        const uint64_t sup = g_compatGenSuppressed.load(std::memory_order_acquire);
-        std::atomic_thread_fence(std::memory_order_acquire);
-        const uint64_t seq2 = g_compatBatchSeq.load(std::memory_order_acquire);
-        if (seq1 == seq2) {
-            return (raw >= sup) ? (raw - sup) : 0ull;
-        }
+    UINT64 generation = 0ull;
+    while (!TryObserveMappingGeneration(/*allowFrozen=*/true, generation)) {}
+    return generation;
+}
+
+BOOL WINAPI XMemCompatTryGetStableMappingGeneration(UINT64* outGeneration) {
+    if (!outGeneration) {
+        return FALSE;
     }
+    *outGeneration = 0ull;
+    return TryObserveMappingGeneration(/*allowFrozen=*/false, *outGeneration) ? TRUE : FALSE;
 }
 
 // Private inter-DLL ABI: output counts always describe 64 KiB backing pages.

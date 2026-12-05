@@ -3160,6 +3160,7 @@ private:
         uint64_t counterPtr = 0ull;
         std::array<uint8_t, 96u> descBytes{};
         uint32_t descLen = 0u;
+        uint32_t eagerEncodedStride = 0u;
 
         bool operator==(const MirrorViewKey& other) const noexcept
         {
@@ -3167,6 +3168,7 @@ private:
                    useDefaultDesc == other.useDefaultDesc &&
                    primaryPtr == other.primaryPtr &&
                    counterPtr == other.counterPtr &&
+                   eagerEncodedStride == other.eagerEncodedStride &&
                    descLen == other.descLen &&
                    (descLen == 0u || std::memcmp(descBytes.data(), other.descBytes.data(), descLen) == 0);
         }

@@ -493,6 +493,7 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
     UpdateGpuMapFn updateGpuMap = nullptr;
     QueryUmaRangeFn queryUma = nullptr;
     GetMapGenFn getGen = nullptr;
+    decltype(&XMemCompatTryGetStableMappingGeneration) tryGetStableGen = nullptr;
     CHECK(ResolveSymbol(xmem, "XMemCompatQueryPhysicalPageSpan", qSpan) &&
           ResolveSymbol(xmem, "XMemCompatWritePhysicalPages", wPages) &&
           ResolveSymbol(xmem, "XMemCompatReadPhysicalPages", rPages) &&
@@ -500,6 +501,7 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
           ResolveSymbol(xmem, "XMemCompatUpdateGpuPageMappingsV2", updateGpuMap) &&
           ResolveSymbol(xmem, "XMemCompatQueryUmaRange", queryUma) &&
           ResolveSymbol(xmem, "XMemCompatGetMappingGeneration", getGen) &&
+          ResolveSymbol(xmem, "XMemCompatTryGetStableMappingGeneration", tryGetStableGen) &&
           ResolveSymbol(xmem, "XMemCompatQueryMappedIdentity", queryIdentity) &&
           ResolveSymbol(xmem, "XMemCompatWriteMappedChecked", writeChecked),
           "missing XMemCompat* bridge exports");
@@ -549,14 +551,32 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
     const ScarlettVmRange mapRange = {reinterpret_cast<uintptr_t>(poolB), 1u, 0u, mapOps};
     UINT64 mapped = 0u, unmapped = 0u;
     struct ChangedRanges {
-        struct Range { UINT64 begin, end; bool map; };
+        struct Range {
+            UINT64 begin, end;
+            bool map;
+            UINT64 publicGeneration = 0ull;
+            UINT64 stableGeneration = UINT64_MAX;
+            BOOL stable = FALSE;
+        };
+        GetMapGenFn getGen;
+        decltype(&XMemCompatTryGetStableMappingGeneration) tryGetStableGen;
         Range ranges[8]{};
         size_t count = 0;
         static void Report(void* ctx, uint64_t begin, uint64_t end, bool map) noexcept {
             auto& self = *static_cast<ChangedRanges*>(ctx);
-            if (self.count < 8u) self.ranges[self.count++] = {begin, end, map};
+            if (self.count < 8u) {
+                auto& report = self.ranges[self.count++];
+                report = {begin, end, map};
+                // The XMem batch still owns mappingLock during this callback.
+                report.publicGeneration = self.getGen();
+                report.stable = self.tryGetStableGen(&report.stableGeneration);
+            }
         }
-    } changed;
+    } changed{getGen, tryGetStableGen};
+    const UINT64 beforeMapGen = getGen();
+    UINT64 stableGen = 0ull;
+    CHECK(tryGetStableGen(&stableGen) && stableGen == beforeMapGen,
+          "Stable generation must match the public generation outside a batch");
     CHECK(updateGpuMap(1u, &mapRange, reinterpret_cast<uintptr_t>(poolA),
                        static_cast<UINT32>(kPages), 0u, &mapped, &unmapped, &ChangedRanges::Report, &changed) &&
           mapped == 4u && unmapped == 0u &&
@@ -566,6 +586,11 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
           changed.ranges[0].begin == reinterpret_cast<UINT64>(poolB) &&
           changed.ranges[0].end == reinterpret_cast<UINT64>(poolB) + 4u * kPage64KiB,
           "Publication must report the coalesced backing span");
+    CHECK(changed.ranges[0].publicGeneration == beforeMapGen &&
+          !changed.ranges[0].stable && changed.ranges[0].stableGeneration == 0ull,
+          "A published map must not validate cache hits with the active batch's frozen generation");
+    CHECK(tryGetStableGen(&stableGen) && stableGen == getGen() && stableGen == beforeMapGen + 1ull,
+          "The coalesced MAP batch must publish exactly one new generation");
 
     // Reverse section index: one PFN mapped at Pool A page 1 and Pool B page 1
     // must report both CPU aliases (DirectStorage write notification fan-out).
@@ -609,11 +634,28 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
     const ScarlettVmMappingOp repeatOps[] = {{kSkip, 0u, 1u}, {kConstant, 3u, 2u}};
     const ScarlettVmRange repeatRange = {reinterpret_cast<UINT64>(poolB), 2u, 0u, repeatOps};
     poolA[3u * kPage64KiB] = 0x6Bu;
+    changed.count = 0u;
+    const UINT64 beforeRemapGen = getGen();
     CHECK(updateGpuMap(1u, &repeatRange, reinterpret_cast<UINT64>(poolA),
-                       static_cast<UINT32>(kPages), kNoHazard, &mapped, &unmapped, nullptr, nullptr) &&
+                       static_cast<UINT32>(kPages), kNoHazard, &mapped, &unmapped,
+                       &ChangedRanges::Report, &changed) &&
           mapped == 2u && unmapped == 0u &&
           poolB[kPage64KiB] == 0x6Bu && poolB[2u * kPage64KiB] == 0x6Bu,
           "Constant page index or skip failed");
+    CHECK(changed.count == 2u, "The repeated PFN must be mapped in two runs");
+    for (size_t i = 0u; i < changed.count; ++i) {
+        const auto& report = changed.ranges[i];
+        CHECK(report.map && report.publicGeneration == beforeRemapGen &&
+              !report.stable && report.stableGeneration == 0ull,
+              "Every real remap callback must see the same frozen public generation and reject a stable sample");
+    }
+    const UINT64 afterRemapGen = getGen();
+    CHECK(tryGetStableGen(&stableGen) && stableGen == afterRemapGen && afterRemapGen == beforeRemapGen + 1ull,
+          "Multiple remap runs must publish one public generation for the batch");
+    CHECK(updateGpuMap(1u, &repeatRange, reinterpret_cast<UINT64>(poolA),
+                       static_cast<UINT32>(kPages), kNoHazard, &mapped, &unmapped, nullptr, nullptr) &&
+          tryGetStableGen(&stableGen) && stableGen == afterRemapGen && getGen() == afterRemapGen,
+          "An identical remap must leave the public and stable generation unchanged");
     // Different virtual pointers can alias a physical page; force fresh loads.
     static_cast<volatile uint8_t*>(poolB)[2u * kPage64KiB] = 0x7Cu;
     CHECK(static_cast<volatile uint8_t*>(poolB)[kPage64KiB] == 0x7Cu &&
