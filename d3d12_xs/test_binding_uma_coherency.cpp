@@ -9870,11 +9870,21 @@ static int TestPhase26MultiWriterAliases()
     constexpr UINT64 kChildBytes = 64ull * 1024ull;
     constexpr UINT32 kFirstValue = 0x26A12345u;
     constexpr UINT32 kSecondValue = 0x26B45678u;
-    constexpr UINT32 expected[]{kFirstValue, kSecondValue, kFirstValue, kSecondValue, kFirstValue, kSecondValue};
+    constexpr UINT32 kThirdValue = 0x26C789ABu;
+    constexpr UINT32 kFourthValue = 0x26DABCEDu;
+    constexpr UINT32 expected[]{
+        kFirstValue, kSecondValue, kThirdValue, kFourthValue,
+        kFirstValue, kSecondValue, kThirdValue, kFourthValue,
+        kFirstValue, kSecondValue, kThirdValue, kFourthValue};
     constexpr char shader[] =
         "RWBuffer<uint> first : register(u0);\n"
         "RWBuffer<uint> second : register(u1);\n"
-        "[numthreads(1,1,1)] void main() { first[0] = 0x26A12345u; second[0] = 0x26B45678u; }\n";
+        "RWBuffer<uint> third : register(u2);\n"
+        "RWBuffer<uint> fourth : register(u3);\n"
+        "[numthreads(1,1,1)] void main() {\n"
+        "    first[0] = 0x26A12345u; second[0] = 0x26B45678u;\n"
+        "    third[0] = 0x26C789ABu; fourth[0] = 0x26DABCEDu;\n"
+        "}\n";
 
     ComPtr<ID3D12Device> device;
     if (!CreateOracleD3D12Device(device)) {
@@ -9899,7 +9909,7 @@ static int TestPhase26MultiWriterAliases()
         return 1;
     }
 
-    D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2u, 0u, 0u, 0u};
+    D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 4u, 0u, 0u, 0u};
     D3D12_ROOT_PARAMETER param{};
     param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     param.DescriptorTable = {1u, &range};
@@ -9914,7 +9924,7 @@ static int TestPhase26MultiWriterAliases()
     D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
     psoDesc.pRootSignature = root.Get();
     psoDesc.CS = {bytecode.data(), bytecode.size()};
-    D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2u,
+    D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4u,
                                         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
     D3D12_HEAP_PROPERTIES readbackHeap{};
     readbackHeap.Type = D3D12_HEAP_TYPE_READBACK;
@@ -9957,14 +9967,24 @@ static int TestPhase26MultiWriterAliases()
         return 1;
     }
 
-    // Both UAVs view exactly one DWORD of the same title range, but their native buffers differ.
-    // The shader writes adjacent DWORDs in one dispatch, so copying either entire backing loses the other write.
+    // The parent writes two adjacent DWORDs and one after a gap. The sibling
+    // writes into the gap in the same Dispatch, so a spanning copy loses data.
     const ComputeBufferAliasWriter disjoint[]{
         {parent.Get(), kChildOffset, kChildOffset + sizeof(UINT32)},
-        {sibling.Get(), sizeof(UINT32), 2u * sizeof(UINT32)}};
+        {parent.Get(), kChildOffset + sizeof(UINT32), kChildOffset + 2u * sizeof(UINT32)},
+        {sibling.Get(), 2u * sizeof(UINT32), 3u * sizeof(UINT32)},
+        {parent.Get(), kChildOffset + 3u * sizeof(UINT32), kChildOffset + 4u * sizeof(UINT32)}};
     if (FAILED(PrepareComputeUavCrossAliasCopies(list.get(), disjoint, copies, &failure)) ||
         copies.empty() || failure.reason) {
         std::puts("FAIL: PHASE26-MULTI disjoint views were not admitted for propagation");
+        return 1;
+    }
+    const auto childPrefix = std::find_if(copies.begin(), copies.end(), [&](const auto& copy) {
+        return copy.source == parent.Get() && copy.destination.Get() == child.Get() && copy.dstOffset == 0ull;
+    });
+    if (childPrefix == copies.end() || childPrefix->srcOffset != kChildOffset ||
+        childPrefix->bytes != 2u * sizeof(UINT32)) {
+        std::puts("FAIL: PHASE26-MULTI adjacent copies must merge without spanning the other writer");
         return 1;
     }
     auto handle = heap->GetCPUDescriptorHandleForHeapStart();
@@ -9977,8 +9997,11 @@ static int TestPhase26MultiWriterAliases()
         view.Buffer.FirstElement = writer.begin / sizeof(UINT32);
         device->CreateUnorderedAccessView(writer.resource, nullptr, &view, handle);
         handle.ptr += descriptorStep;
+    }
+    ID3D12Resource* const gpuWriters[]{parent.Get(), sibling.Get()};
+    for (auto* writer : gpuWriters) {
         const auto barrier = MakeTransitionBarrier(
-            writer.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            writer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         native->ResourceBarrier(1u, &barrier);
     }
     ID3D12DescriptorHeap* const heaps[]{heap.Get()};
@@ -9986,15 +10009,15 @@ static int TestPhase26MultiWriterAliases()
     native->SetComputeRootSignature(root.Get());
     native->SetComputeRootDescriptorTable(0u, heap->GetGPUDescriptorHandleForHeapStart());
     native->Dispatch(1u, 1u, 1u);
-    for (const auto& writer : disjoint) {
+    for (auto* writer : gpuWriters) {
         const auto barrier = MakeTransitionBarrier(
-            writer.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+            writer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
         native->ResourceBarrier(1u, &barrier);
     }
     PropagateSelectiveComputeUavCrossAliases(list.get(), copies);
 
     ID3D12Resource* const readers[]{parent.Get(), sibling.Get(), child.Get()};
-    constexpr UINT64 kReadBytes = 2u * sizeof(UINT32);
+    constexpr UINT64 kReadBytes = 4u * sizeof(UINT32);
     for (size_t i = 0u; i < std::size(readers); ++i) {
         auto barrier = MakeTransitionBarrier(readers[i], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
         native->ResourceBarrier(1u, &barrier);
@@ -10018,10 +10041,10 @@ static int TestPhase26MultiWriterAliases()
     const D3D12_RANGE noWrite{};
     readback->Unmap(0u, &noWrite);
     if (!same) {
-        std::puts("FAIL: PHASE26-MULTI both UAV values must survive in all three backings");
+        std::puts("FAIL: PHASE26-MULTI both GPU writers must survive in all three backings");
         return 1;
     }
-    std::puts("PASS: PHASE26-MULTI one dispatch preserved both UAV writes in all three backings");
+    std::puts("PASS: PHASE26-MULTI adjacent copy batching preserves both GPU writers in all three backings");
     return 0;
 }
 

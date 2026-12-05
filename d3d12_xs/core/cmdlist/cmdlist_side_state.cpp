@@ -2659,7 +2659,8 @@ bool IsNativeResourceInPlaceTagged(ID3D12Resource* native) noexcept
 
 struct SelectiveUavProfCounters {
     std::atomic<UINT64> prepTicks{0ull};
-    std::atomic<UINT64> aliasTicks{0ull};
+    std::atomic<UINT64> aliasPlanTicks{0ull};
+    std::atomic<UINT64> aliasCopyTicks{0ull};
     std::atomic<UINT64> metaTicks{0ull};
     std::atomic<UINT64> accessTicks{0ull};
     std::atomic<UINT64> captureTicks{0ull};
@@ -2673,6 +2674,8 @@ struct SelectiveUavProfCounters {
     std::atomic<UINT64> capFail{0ull};
     std::atomic<UINT64> budgetSkip{0ull};
     std::atomic<UINT64> aliasCopies{0ull};
+    std::atomic<UINT64> aliasCopyBytes{0ull};
+    std::atomic<UINT64> aliasCopyGroups{0ull};
     std::atomic<UINT64> aliasPlanRetries{0ull};
     std::atomic<UINT64> aliasPlanSnapshots{0ull};
 };
@@ -4053,10 +4056,11 @@ catch (...) {}
 namespace {
 
 struct AliasPropagationTimer {
+    std::atomic<UINT64>& ticks;
     bool enabled = IsPhaseProfileEnabledFast();
     LARGE_INTEGER start{};
 
-    AliasPropagationTimer() noexcept {
+    explicit AliasPropagationTimer(std::atomic<UINT64>& target) noexcept : ticks(target) {
         if (enabled) QueryPerformanceCounter(&start);
     }
 
@@ -4065,7 +4069,7 @@ struct AliasPropagationTimer {
         LARGE_INTEGER end{};
         QueryPerformanceCounter(&end);
         if (end.QuadPart > start.QuadPart) {
-            g_selectiveUavProf.aliasTicks.fetch_add(
+            ticks.fetch_add(
                 static_cast<UINT64>(end.QuadPart - start.QuadPart), std::memory_order_relaxed);
         }
     }
@@ -4306,6 +4310,20 @@ HRESULT BuildComputeUavAliasPlan(
                     duplicate |= copy.dstOffset <= dstBegin && dstEnd <= copyEnd;
                 }
                 if (!duplicate) {
+                    if (!copies.empty()) {
+                        auto& previous = copies.back();
+                        const UINT64 previousEnd = previous.dstOffset + previous.bytes;
+                        // Adjacent copies from the same source preserve their
+                        // meaning when their source-to-destination offsets agree.
+                        if (previous.source == source && previous.destination.Get() == destination &&
+                            previous.dstOffset - previous.srcOffset == dstBegin - begin &&
+                            dstBegin <= previousEnd && previous.dstOffset <= dstEnd) {
+                            previous.srcOffset = (std::min)(previous.srcOffset, begin);
+                            previous.dstOffset = (std::min)(previous.dstOffset, dstBegin);
+                            previous.bytes = (std::max)(previousEnd, dstEnd) - previous.dstOffset;
+                            continue;
+                        }
+                    }
                     copies.push_back({source, target.resolved.native, begin, dstBegin, end - begin});
                 }
             }
@@ -4353,7 +4371,7 @@ try
     if (!list || list->closed || !list->desktop || !list->resourceRegistry || writers.empty()) {
         return S_OK;
     }
-    const AliasPropagationTimer timer;
+    const AliasPropagationTimer timer(g_selectiveUavProf.aliasPlanTicks);
     CommandListCoreSideState* const side = FindSideState(list);
     if ((side && side->hasListType ? side->listType : list->desktop->GetType()) ==
             D3D12_COMMAND_LIST_TYPE_BUNDLE) {
@@ -4429,14 +4447,16 @@ void PropagateSelectiveComputeUavCrossAliases(
     ScarlettCommandList* list, std::span<const ComputeBufferAliasCopy> copies) noexcept
 {
     if (copies.empty()) return;
-    const AliasPropagationTimer timer;
+    const AliasPropagationTimer timer(g_selectiveUavProf.aliasCopyTicks);
     CommandListCoreSideState* const side = FindSideState(list);
     if (side) FlushPendingBarriersLocked(list, *side);
 
     ID3D12Resource* previousSource = nullptr;
-    for (const auto& copy : copies) {
-        auto* const source = copy.source;
-        auto* const destination = copy.destination.Get();
+    UINT64 copiedBytes = 0ull;
+    UINT64 copyGroups = 0ull;
+    for (size_t first = 0u; first < copies.size();) {
+        auto* const source = copies[first].source;
+        auto* const destination = copies[first].destination.Get();
         if (source != previousSource &&
             (source->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0u) {
             D3D12_RESOURCE_BARRIER uav{};
@@ -4453,15 +4473,29 @@ void PropagateSelectiveComputeUavCrossAliases(
             destination, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, side,
             list->computeRecording.UmaPoolStateBeforeCopy(destination));
         CommonCopyBarrierContext::PreSync(list->desktop.Get(), source, true, &barriers);
-        list->desktop->CopyBufferRegion(destination, copy.dstOffset, source, copy.srcOffset, copy.bytes);
+        // Keep both states across consecutive ranges of the same ordered pair.
+        // No copy is moved across a read or write to another backing.
+        size_t next = first;
+        do {
+            const auto& copy = copies[next++];
+            list->desktop->CopyBufferRegion(destination, copy.dstOffset, source, copy.srcOffset, copy.bytes);
+            copiedBytes += copy.bytes;
+        } while (next < copies.size() && copies[next].source == source && copies[next].destination.Get() == destination);
         barriers.Restore(list->desktop.Get());
-        // The recorded copy writes these destination bytes; the shader's view
-        // bound alone is not evidence of which source bytes it changed.
-        pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
-            destination, copy.dstOffset, copy.dstOffset + copy.bytes);
+        // Publish exactly the bytes covered by the recorded copies.
+        for (const auto& copy : copies.subspan(first, next - first)) {
+            pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
+                destination, copy.dstOffset, copy.dstOffset + copy.bytes);
+        }
+        // The command list invalidates the affected resource's live indirect
+        // inputs once, after recording every copy in this transition group.
         list->NotifyIndirectClampBarrierOrWrite(destination);
-        g_selectiveUavProf.aliasCopies.fetch_add(1ull, std::memory_order_relaxed);
+        ++copyGroups;
+        first = next;
     }
+    g_selectiveUavProf.aliasCopies.fetch_add(copies.size(), std::memory_order_relaxed);
+    g_selectiveUavProf.aliasCopyBytes.fetch_add(copiedBytes, std::memory_order_relaxed);
+    g_selectiveUavProf.aliasCopyGroups.fetch_add(copyGroups, std::memory_order_relaxed);
 }
 
 bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double msPerTick) noexcept
@@ -4472,19 +4506,22 @@ bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double 
     const auto loadMs = [&](const std::atomic<UINT64>& ticks) noexcept -> double {
         return static_cast<double>(ticks.load(std::memory_order_relaxed)) * msPerTick;
     };
+    const double aliasPlanMs = loadMs(g_selectiveUavProf.aliasPlanTicks);
+    const double aliasCopyMs = loadMs(g_selectiveUavProf.aliasCopyTicks);
     const int n = std::snprintf(
         outBuf, outBufBytes,
         "[pc_compat][uav_rb_prof] prep=%.2fms(meta=%.2f acc=%.2f cap=%.2f stg=%.2f rec=%.2f) "
         "alias=%.2fms queued=%llu tplHit=%llu fastConfirm=%llu gpuOptSkip=%llu "
         "accFail=%llu capFail=%llu bdgSkip=%llu slabNew=%llu aliasCopies=%llu "
-        "aliasPlanRetries=%llu aliasPlanSnapshots=%llu oneShot=%llu\n",
+        "aliasPlanRetries=%llu aliasPlanSnapshots=%llu aliasPlanMs=%.2f aliasRecordMs=%.2f "
+        "aliasCopyBytes=%llu aliasCopyGroups=%llu oneShot=%llu\n",
         loadMs(g_selectiveUavProf.prepTicks),
         loadMs(g_selectiveUavProf.metaTicks),
         loadMs(g_selectiveUavProf.accessTicks),
         loadMs(g_selectiveUavProf.captureTicks),
         loadMs(g_selectiveUavProf.stageTicks),
         loadMs(g_selectiveUavProf.recordTicks),
-        loadMs(g_selectiveUavProf.aliasTicks),
+        aliasPlanMs + aliasCopyMs,
         static_cast<unsigned long long>(g_selectiveUavProf.queued.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_selectiveUavProf.tplHit.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_selectiveUavProf.fastConfirm.load(std::memory_order_relaxed)),
@@ -4496,6 +4533,9 @@ bool FormatSelectiveUavReadbackProfile(char* outBuf, size_t outBufBytes, double 
         static_cast<unsigned long long>(g_selectiveUavProf.aliasCopies.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_selectiveUavProf.aliasPlanRetries.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_selectiveUavProf.aliasPlanSnapshots.load(std::memory_order_relaxed)),
+        aliasPlanMs, aliasCopyMs,
+        static_cast<unsigned long long>(g_selectiveUavProf.aliasCopyBytes.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_selectiveUavProf.aliasCopyGroups.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(SmallReadbackStagingPool::Instance().OneShotFallbackCount()));
     return n > 0;
 }
