@@ -74,6 +74,8 @@ public:
         bool exactBase = false;
         bool hasNative = false;
         bool hasProxy = false;
+        // Populated by lookups whose key is a native resource.
+        bool hasOtherNativeBindings = false;
     };
 
     // Fine-grained control for ResolveAny() to skip unnecessary COM AddRef/Release.
@@ -260,7 +262,8 @@ public:
         UINT64 rangeBytes,
         const ID3D12Resource* excludeNative) const noexcept;
 
-    // Appends one entry per overlapping registration. Allocation failure leaves
+    // Appends one entry per overlapping registration. A null exclusion includes
+    // every native resource. Allocation failure leaves
     // the caller's original entries intact. S_OK includes an empty result.
     HRESULT CollectOverlappingBufferAliases(
         UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
@@ -272,6 +275,8 @@ public:
         BufferAliasReadView& operator=(const BufferAliasReadView&) = delete;
 
         bool TryPeekByNativeMetadata(const ID3D12Resource* native, SpanMetadata& out) const noexcept;
+        HRESULT CollectBufferMetadataByNative(
+            const ID3D12Resource* native, std::vector<SpanMetadata>& out) const noexcept;
         HRESULT CollectOverlappingBufferAliases(
             UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
             std::vector<ResolvedEntry>& outAliases) const noexcept;
@@ -297,6 +302,10 @@ public:
 
     // Lightweight zero-AddRef/Release metadata lookup by unwrapped native resource pointer.
     bool TryPeekByNativeMetadata(const ID3D12Resource* native, SpanMetadata& out) const noexcept;
+
+    // Replaces out with the buffer registrations of one native resource.
+    HRESULT CollectBufferMetadataByNative(
+        const ID3D12Resource* native, std::vector<SpanMetadata>& out) const noexcept;
 
     // Checks an exact registration even when a newer alias of this native resource also exists.
     [[nodiscard]] bool IsNativeBindingCurrent(const ID3D12Resource* native, UINT64 token) const noexcept;
@@ -527,6 +536,7 @@ private:
         UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
         std::vector<ResolvedEntry>& outAliases) const noexcept;
     static void FillSpanMetadata(const Entry& entry, UINT64 offset, bool exactBase, SpanMetadata& out) noexcept;
+    void FillNativeSpanMetadataLocked(const Entry& entry, SpanMetadata& out) const noexcept;
     static bool TryFillResolved(const Entry& entry, UINT64 offset, bool exactBase,
                                 const ResolveOptions& options, ResolvedEntry& out) noexcept;
     void ScanTiersLocked(UINT64 address,

@@ -3091,17 +3091,16 @@ HRESULT ResolveBufferAliasTargets(
     const pc_compat::ScarlettResourceAddressRegistry& registry, const BufferAliasReadView* view,
     UINT64 titleBase,
     UINT64 effectiveBytes,
-    ID3D12Resource* selfNative,
+    const ID3D12Resource* excludeNative,
     std::span<const XMemCompatPhysicalAliasSpan> spans,
     std::vector<BufferAliasTarget>& targets) noexcept
 try
 {
-    targets.clear();
     std::vector<pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry> aliases;
     const auto collect = [&](UINT64 srcOff, UINT64 aliasVa, UINT64 bytes) -> HRESULT {
         aliases.clear();
-        const HRESULT hr = view ? view->CollectOverlappingBufferAliases(aliasVa, bytes, selfNative, aliases)
-            : registry.CollectOverlappingBufferAliases(aliasVa, bytes, selfNative, aliases);
+        const HRESULT hr = view ? view->CollectOverlappingBufferAliases(aliasVa, bytes, excludeNative, aliases)
+            : registry.CollectOverlappingBufferAliases(aliasVa, bytes, excludeNative, aliases);
         if (FAILED(hr)) return hr;
         for (auto& entry : aliases) {
             if (!entry.native) {
@@ -3134,7 +3133,14 @@ try
         hr = collect(span.sourceOffset, span.aliasVa, span.bytes);
         if (FAILED(hr)) return hr;
     }
+    return S_OK;
+}
+catch (...) {
+    return E_OUTOFMEMORY;
+}
 
+void MergeEquivalentBufferAliasTargets(std::vector<BufferAliasTarget>& targets) noexcept
+{
     const auto relation = [](const BufferAliasTarget& t) {
         return std::pair{reinterpret_cast<uintptr_t>(t.resolved.native.Get()), t.dstOff - t.srcOff};
     };
@@ -3158,22 +3164,17 @@ try
         ++mergedCount;
     }
     targets.resize(mergedCount);
-    return S_OK;
-}
-catch (...) {
-    targets.clear();
-    return E_OUTOFMEMORY;
 }
 
 // ERROR_RETRY discards an observation made across registry or XMem changes.
 HRESULT CollectBufferAliasTargets(
     const pc_compat::ScarlettResourceAddressRegistry& registry,
-    UINT64 titleBase, UINT64 effectiveBytes, ID3D12Resource* selfNative,
+    UINT64 titleBase, UINT64 effectiveBytes, const ID3D12Resource* excludeNative,
     UINT64 expectedRegistryEpoch, UINT64 expectedXmemMapGen, BufferAliasScratch& aliasScratch,
     std::vector<BufferAliasTarget>& targets) noexcept
 {
     if (titleBase < 0x10000ull || effectiveBytes == 0ull ||
-        effectiveBytes > UINT64_MAX - titleBase || !selfNative) {
+        effectiveBytes > UINT64_MAX - titleBase) {
         return E_INVALIDARG;
     }
     const auto snapshotMatches = [&]() noexcept {
@@ -3186,7 +3187,7 @@ HRESULT CollectBufferAliasTargets(
     if (FAILED(captureHr)) return captureHr;
 
     const HRESULT resolveHr = ResolveBufferAliasTargets(registry, nullptr, titleBase, effectiveBytes,
-        selfNative, aliasScratch.ObservedSpans(), targets);
+        excludeNative, aliasScratch.ObservedSpans(), targets);
     if (SUCCEEDED(resolveHr) && !snapshotMatches()) {
         targets.clear();
         return HRESULT_FROM_WIN32(ERROR_RETRY);
@@ -4085,28 +4086,40 @@ UINT64 BufferAliasSourceWidth(const pc_compat::ScarlettResourceAddressRegistry::
 }
 
 struct ComputeAliasSnapshot {
+    struct WriterBindings {
+        size_t begin = 0u;
+        size_t size = 0u;
+    };
     const BufferAliasReadView& registry;
-    std::vector<UINT32> writerQueries;
+    std::vector<WriterBindings> writerBindings;
+    std::vector<ScarlettResourceAddressRegistry::SpanMetadata> bindings;
     std::vector<XMemCompatPhysicalAliasSlice> slices;
     std::vector<XMemCompatPhysicalAliasSpan> spans;
 
     HRESULT Capture(std::span<const ComputeBufferAliasWriter> writers)
     {
         if (writers.size() > UINT32_MAX) return E_OUTOFMEMORY;
-        writerQueries.resize(writers.size(), UINT32_MAX);
+        writerBindings.resize(writers.size());
         std::vector<XMemCompatPhysicalAliasQuery> queries;
+        std::vector<ScarlettResourceAddressRegistry::SpanMetadata> sourceBindings;
         for (size_t i = 0u; i < writers.size(); ++i) {
             const auto* source = writers[i].resource;
             const auto previous = writers.first(i);
             if (!source || std::any_of(previous.begin(), previous.end(),
                     [source](const auto& prior) { return prior.resource == source; })) continue;
-            pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
-            if (!registry.TryPeekByNativeMetadata(source, meta)) continue;
-            const UINT64 bytes = BufferAliasSourceWidth(meta);
-            if (bytes == 0ull) continue;
-            if (bytes > UINT64_MAX - meta.baseAddress) return E_INVALIDARG;
-            writerQueries[i] = static_cast<UINT32>(queries.size());
-            queries.push_back({meta.baseAddress, static_cast<SIZE_T>(bytes)});
+            const HRESULT hr = registry.CollectBufferMetadataByNative(source, sourceBindings);
+            if (FAILED(hr)) return hr;
+            auto& range = writerBindings[i];
+            range.begin = bindings.size();
+            for (const auto& meta : sourceBindings) {
+                const UINT64 bytes = BufferAliasSourceWidth(meta);
+                if (bytes == 0ull) continue;
+                if (bytes > UINT64_MAX - meta.baseAddress) return E_INVALIDARG;
+                if (queries.size() == UINT32_MAX) return E_OUTOFMEMORY;
+                bindings.push_back(meta);
+                queries.push_back({meta.baseAddress, static_cast<SIZE_T>(bytes)});
+                ++range.size;
+            }
         }
         slices.resize(queries.size());
         if (queries.empty()) return S_OK;
@@ -4146,10 +4159,16 @@ struct ComputeAliasSnapshot {
         return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
     }
 
-    std::span<const XMemCompatPhysicalAliasSpan> SpansForWriter(size_t index) const noexcept
+    std::span<const ScarlettResourceAddressRegistry::SpanMetadata> BindingsForWriter(size_t index) const noexcept
     {
-        const UINT32 query = writerQueries[index];
-        if (query == UINT32_MAX) return {};
+        const auto range = writerBindings[index];
+        return std::span{bindings}.subspan(range.begin, range.size);
+    }
+
+    std::span<const XMemCompatPhysicalAliasSpan> SpansForBinding(
+        size_t writerIndex, size_t bindingIndex) const noexcept
+    {
+        const size_t query = writerBindings[writerIndex].begin + bindingIndex;
         const auto slice = slices[query];
         return std::span{spans}.subspan(slice.firstSpan, slice.spanCount);
     }
@@ -4196,17 +4215,36 @@ HRESULT BuildComputeUavAliasPlan(
                     list, source, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen, checkEpochs);
             }
         };
-        const bool hasMeta = snapshot ? snapshot->registry.TryPeekByNativeMetadata(source, meta)
-                                      : registry.TryPeekByNativeMetadata(source, meta);
-        const UINT64 sourceWidth = hasMeta ? BufferAliasSourceWidth(meta) : 0ull;
-        if (sourceWidth == 0ull) {
+        std::vector<ScarlettResourceAddressRegistry::SpanMetadata> multipleBindings;
+        std::span<const ScarlettResourceAddressRegistry::SpanMetadata> sourceBindings;
+        if (snapshot) {
+            sourceBindings = snapshot->BindingsForWriter(i);
+        } else if (registry.TryPeekByNativeMetadata(source, meta)) {
+            if (meta.hasOtherNativeBindings) {
+                const HRESULT hr = registry.CollectBufferMetadataByNative(source, multipleBindings);
+                if (FAILED(hr)) {
+                    failure = {"collect-source-bindings", current};
+                    return hr;
+                }
+                std::erase_if(multipleBindings, [](const auto& binding) {
+                    return BufferAliasSourceWidth(binding) == 0ull;
+                });
+                sourceBindings = std::span{multipleBindings};
+            } else if (BufferAliasSourceWidth(meta)) {
+                sourceBindings = std::span{&meta, 1u};
+            }
+        }
+        if (sourceBindings.empty()) {
             noAliasForList(true);
             continue;
         }
 
         std::vector<BufferAliasTarget> targets;
-        const auto* cacheHit = snapshot ? nullptr : tls.bufferAliasMetaCache.Lookup(
-            source, meta.token, bufMutEpoch, curXmemMapGen);
+        // A newest-token cache entry only represents the complete source when
+        // it is the resource's sole registration.
+        const bool cacheable = !snapshot && !meta.hasOtherNativeBindings;
+        const auto* cacheHit = cacheable ? tls.bufferAliasMetaCache.Lookup(
+            source, meta.token, bufMutEpoch, curXmemMapGen) : nullptr;
         if (cacheHit) {
             if (cacheHit->status == BufferAliasMetaCache::kNoAlias) {
                 noAliasForList(true);
@@ -4222,17 +4260,25 @@ HRESULT BuildComputeUavAliasPlan(
         }
         const bool resolvedFromCache = !targets.empty();
         if (!resolvedFromCache) {
-            const HRESULT collectHr = snapshot
-                ? ResolveBufferAliasTargets(registry, &snapshot->registry, meta.baseAddress, sourceWidth,
-                    source, snapshot->SpansForWriter(i), targets)
-                : CollectBufferAliasTargets(registry, meta.baseAddress, sourceWidth,
-                    source, bufMutEpoch, curXmemMapGen, tls.aliasScratch, targets);
-            if (FAILED(collectHr)) {
-                failure = {"collect-targets", current};
-                return collectHr;
+            // When several live VAs project this native resource, inspect their
+            // intersections too. Equal GPU offsets need no propagation.
+            const auto* const excluded = sourceBindings.size() > 1u ? nullptr : source;
+            for (size_t j = 0u; j < sourceBindings.size(); ++j) {
+                const auto& binding = sourceBindings[j];
+                const UINT64 spanBytes = BufferAliasSourceWidth(binding);
+                const HRESULT collectHr = snapshot
+                    ? ResolveBufferAliasTargets(registry, &snapshot->registry, binding.baseAddress, spanBytes,
+                        excluded, snapshot->SpansForBinding(i, j), targets)
+                    : CollectBufferAliasTargets(registry, binding.baseAddress, spanBytes,
+                        excluded, bufMutEpoch, curXmemMapGen, tls.aliasScratch, targets);
+                if (FAILED(collectHr)) {
+                    failure = {"collect-targets", current};
+                    return collectHr;
+                }
             }
+            MergeEquivalentBufferAliasTargets(targets);
         }
-        if (!snapshot && !resolvedFromCache) {
+        if (cacheable && !resolvedFromCache) {
             BufferAliasMetaCache::Entry cached{};
             cached.srcNative = source;
             cached.srcToken = meta.token;
@@ -4258,6 +4304,10 @@ HRESULT BuildComputeUavAliasPlan(
             }
         }
 
+        if (targets.empty()) {
+            noAliasForList(true);
+            continue;
+        }
         const auto sourceHeapClass = QueryHeapTransitionClassCached(source, side);
         if (sourceHeapClass == HeapTransitionClass::Readback || sourceHeapClass == HeapTransitionClass::Unknown) {
             noAliasForList(false);
@@ -4265,8 +4315,10 @@ HRESULT BuildComputeUavAliasPlan(
         }
         for (const auto& target : targets) {
             auto* const destination = target.resolved.native.Get();
-            if (!destination || source == destination || !target.ovBytes) continue;
+            if (!destination || !target.ovBytes ||
+                (source == destination && target.srcOff == target.dstOff)) continue;
             const auto& dstDesc = target.resolved.desc;
+            const UINT64 sourceWidth = sourceBindings.front().desc.Width;
             if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
                 (dstDesc.Flags & D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE) != 0u ||
                 target.srcOff >= sourceWidth || target.dstOff >= dstDesc.Width) {
@@ -4281,6 +4333,13 @@ HRESULT BuildComputeUavAliasPlan(
                 if (begin >= end) continue;
                 const UINT64 dstBegin = target.dstOff + (begin - target.srcOff);
                 const UINT64 dstEnd = dstBegin + (end - begin);
+                if (source == destination) {
+                    // The same native bytes cannot implement two distinct
+                    // offsets of the same guest bytes within the dispatch.
+                    failure = {"same-native-offset-conflict", {source, begin, end, writer.shadow},
+                               {destination, dstBegin, dstEnd}};
+                    return DXGI_ERROR_UNSUPPORTED;
+                }
 
                 // Distinct writable GPU images have no shared memory ordering.
                 // A view is only a bound on possible writes, so any intersection

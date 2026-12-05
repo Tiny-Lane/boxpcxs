@@ -10068,16 +10068,41 @@ static int TestPhase26MultiWriterAliases()
         std::puts("FAIL: PHASE26-MULTI create alias buffers");
         return 1;
     }
-    std::vector<uint8_t> titleBacking(kChildOffset + kChildBytes);
-    const UINT64 titleVa = reinterpret_cast<UINT64>(titleBacking.data());
+    constexpr SIZE_T kTitleBytes = kChildOffset + kChildBytes;
+    struct TitleBacking {
+        void* ptr;
+        ~TitleBacking() { if (ptr) VirtualFree(ptr, 0u, MEM_RELEASE); }
+    } titleBacking{VirtualAlloc(nullptr, kTitleBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)};
+    if (!titleBacking.ptr) return 1;
+    const UINT64 titleVa = reinterpret_cast<UINT64>(titleBacking.ptr);
     auto registry = pc_compat::ScarlettResourceAddressRegistry::Create();
-    auto parentReg = registry->Register(titleVa, titleBacking.size(), parent.Get());
+    ComPtr<ID3D12Resource> parentProxy;
+    const auto parentDesc = parent->GetDesc();
+    if (FAILED(pc_compat::ScarlettResource::Wrap(parent.Get(), titleVa, kTitleBytes, true,
+            IID_PPV_ARGS(&parentProxy), registry, &parentDesc))) return 1;
     auto siblingReg = registry->Register(titleVa + kChildOffset, kChildBytes, sibling.Get());
     auto childReg = registry->Register(titleVa + kChildOffset, kChildBytes, child.Get());
-    if (!parentReg.Valid() || !siblingReg.Valid() || !childReg.Valid()) {
+    if (!siblingReg.Valid() || !childReg.Valid()) {
         std::puts("FAIL: PHASE26-MULTI register title alias ranges");
         return 1;
     }
+
+    // The production Map fallback publishes a newer private CPU address for
+    // the same native buffer. The older title VA must still propagate writes.
+    DWORD oldProtect = 0u;
+    if (!VirtualProtect(titleBacking.ptr, kChildOffset, PAGE_READONLY, &oldProtect)) return 1;
+    void* shadow = nullptr;
+    const HRESULT mapHr = parentProxy->Map(0u, nullptr, &shadow);
+    DWORD ignoredProtect = 0u;
+    if (!VirtualProtect(titleBacking.ptr, kChildOffset, oldProtect, &ignoredProtect)) return 1;
+    pc_compat::ScarlettResourceAddressRegistry::SpanMetadata latest{};
+    if (FAILED(mapHr) || !shadow || shadow == titleBacking.ptr ||
+        !registry->TryPeekByNativeMetadata(parent.Get(), latest) ||
+        latest.baseAddress != reinterpret_cast<UINT64>(shadow) || !latest.hasOtherNativeBindings) {
+        std::puts("FAIL: PHASE26-MULTI Map must publish a second binding for the same native buffer");
+        return 1;
+    }
+    parentProxy->Unmap(0u, nullptr);
 
     D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 4u, 0u, 0u, 0u};
     D3D12_ROOT_PARAMETER param{};
@@ -10130,6 +10155,18 @@ static int TestPhase26MultiWriterAliases()
     const ComputeBufferAliasWriter ambiguous[]{{parent.Get()}, {sibling.Get()}};
     std::vector<ComputeBufferAliasCopy> copies;
     ComputeBufferAliasFailure failure{};
+    {
+        auto conflictingBinding = registry->Register(titleVa + kChildOffset, kChildBytes, parent.Get());
+        const ComputeBufferAliasWriter writer{parent.Get(), kChildOffset, kChildOffset + sizeof(UINT32)};
+        if (!conflictingBinding.Valid() ||
+            PrepareComputeUavCrossAliasCopies(list.get(), std::span(&writer, 1u), copies, &failure) !=
+                DXGI_ERROR_UNSUPPORTED || !copies.empty() || !failure.reason ||
+            std::strcmp(failure.reason, "same-native-offset-conflict") != 0 ||
+            failure.peer.resource != parent.Get() || failure.peer.begin != 0ull) {
+            std::puts("FAIL: PHASE26-MULTI same native at mismatched offsets must reject the write");
+            return 1;
+        }
+    }
     if (PrepareComputeUavCrossAliasCopies(list.get(), ambiguous, copies, &failure) != DXGI_ERROR_UNSUPPORTED ||
         !copies.empty() || !failure.reason || std::strcmp(failure.reason, "destination-writer") != 0 ||
         failure.writer.resource != parent.Get() || failure.peer.resource != sibling.Get()) {
@@ -10214,7 +10251,7 @@ static int TestPhase26MultiWriterAliases()
         std::puts("FAIL: PHASE26-MULTI both GPU writers must survive in all three backings");
         return 1;
     }
-    std::puts("PASS: PHASE26-MULTI adjacent copy batching preserves both GPU writers in all three backings");
+    std::puts("PASS: PHASE26-MULTI both GPU writers survive with a newer Map binding on the parent");
     return 0;
 }
 
@@ -10409,6 +10446,8 @@ int main(int argc, char** argv)
     if (argc == 2 && std::strcmp(argv[1], "--gpu-alias-multi-writer") == 0)
         return TestPhase26MultiWriterAliases();
     if (argc == 2 && std::strcmp(argv[1], "--quad-sample-mask") == 0) return TestUniformQuadSampleMask();
+    if (argc == 2 && std::strcmp(argv[1], "--mirror-write-watch") == 0)
+        return TestMirroredHeapWriteWatchRecovery();
     if (const int quadMask = TestUniformQuadSampleMask(); quadMask != 0) return quadMask;
     if (const int rootRetire = TestRootPoolConcurrentRetirement(); rootRetire != 0) return rootRetire;
     if (argc == 2 && std::strcmp(argv[1], "--backing-retirement") == 0) {
@@ -10446,8 +10485,6 @@ int main(int argc, char** argv)
     const int xmemUma = TestXMemUmaMemo();
     const int uma03 = TestUmaSpanCoalescing();
     const int desc02 = TestGfxSharedTableScan();
-    if (argc == 2 && std::strcmp(argv[1], "--mirror-write-watch") == 0)
-        return TestMirroredHeapWriteWatchRecovery();
     const int uav01 = TestPostDispatchUavBarriers();
     const int lazyVis = TestLazyDirectVisibleMaterialization();
     const int prologue = TestDeferredUmaPrologueCrossListAndQueue();
@@ -10467,6 +10504,7 @@ int main(int argc, char** argv)
     const int phase13a = TestPhase13aFastWbHashLargeWwRingAndTableCache();
     const int phase14 = TestPhase14UmaTableCacheRoSubsetAndAvx2();
     const int phase16 = TestPhase16MirrorCbvIndexAndRoGuard();
+    if (const int mirrorWatch = TestMirroredHeapWriteWatchRecovery(); mirrorWatch != 0) return mirrorWatch;
     const int phase17 = TestPhase17DeferredPendingRoArmAndCbvHash();
     const int phase18 = TestPhase18DirectCbvRoGuardColdSkipAndMutation();
     const int phase19 = TestPhase19TokenInspectCacheAndRoBackoff();
@@ -10483,4 +10521,3 @@ int main(int argc, char** argv)
     std::puts("PASS: binding/UMA coherency, span coalescing, graphics scans, and post-dispatch UAV barriers");
     return 0;
 }
-    if (const int mirrorWatch = TestMirroredHeapWriteWatchRecovery(); mirrorWatch != 0) return mirrorWatch;

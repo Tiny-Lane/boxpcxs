@@ -1668,8 +1668,37 @@ bool ScarlettResourceAddressRegistry::BufferAliasReadView::TryPeekByNativeMetada
         out = {};
         return false;
     }
-    FillSpanMetadata(*latest, 0ull, true, out);
+    registry_.FillNativeSpanMetadataLocked(*latest, out);
     return true;
+}
+
+HRESULT ScarlettResourceAddressRegistry::CollectBufferMetadataByNative(
+    const ID3D12Resource* native, std::vector<SpanMetadata>& out) const noexcept
+{
+    ScopedReadLock lock(sync_->stripes[ThreadLocalCache::ThreadStripeIndex()]);
+    return BufferAliasReadView(*this).CollectBufferMetadataByNative(native, out);
+}
+
+HRESULT ScarlettResourceAddressRegistry::BufferAliasReadView::CollectBufferMetadataByNative(
+    const ID3D12Resource* native, std::vector<SpanMetadata>& out) const noexcept
+try
+{
+    const auto it = registry_.entriesByNative_.find(const_cast<ID3D12Resource*>(native));
+    if (it == registry_.entriesByNative_.end()) {
+        out.clear();
+        return S_OK;
+    }
+    const auto& entries = it->second.entries;
+    out.reserve(entries.size());
+    out.clear();
+    for (const auto* entry : entries) {
+        if (entry->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) continue;
+        FillSpanMetadata(*entry, 0ull, true, out.emplace_back());
+    }
+    return S_OK;
+}
+catch (...) {
+    return E_OUTOFMEMORY;
 }
 
 HRESULT ScarlettResourceAddressRegistry::BufferAliasReadView::CollectOverlappingBufferAliases(
@@ -1684,7 +1713,7 @@ HRESULT ScarlettResourceAddressRegistry::CollectOverlappingBufferAliasesLocked(
     UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
     std::vector<ResolvedEntry>& outAliases) const noexcept
 {
-    if (rangeStart < 0x10000ull || rangeBytes == 0ull || !excludeNative) {
+    if (rangeStart < 0x10000ull || rangeBytes == 0ull) {
         return E_INVALIDARG;
     }
     const UINT64 rangeEnd = (rangeBytes > UINT64_MAX - rangeStart)
@@ -1838,13 +1867,23 @@ bool ScarlettResourceAddressRegistry::TryPeekByNativeMetadata(
         }
         return false;
     }
-    FillSpanMetadata(*latest, 0ull, true, out);
+    FillNativeSpanMetadataLocked(*latest, out);
     if (tl) {
         ThreadLocalCache::StoreTlNativeMeta(tl->nativeMetaTags[setIdx], tl->nativeMetaPayloads[setIdx],
                                             registryId_, curEpoch, native, &out);
         ThreadLocalCache::StoreTlNativeInSet(tl->nativeSets[setIdx], registryId_, curEpoch, native, latest);
     }
     return true;
+}
+
+void ScarlettResourceAddressRegistry::FillNativeSpanMetadataLocked(
+    const Entry& entry, SpanMetadata& out) const noexcept
+{
+    FillSpanMetadata(entry, 0ull, true, out);
+    if (entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        const auto it = entriesByNative_.find(entry.native);
+        out.hasOtherNativeBindings = it != entriesByNative_.end() && it->second.entries.size() > 1u;
+    }
 }
 
 bool ScarlettResourceAddressRegistry::IsNativeBindingCurrent(
