@@ -175,6 +175,12 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
 
 ## Resource synchronization and indirect dispatch
 
+- `SetIndexBufferX` accepts GPU-only interior addresses when the registered
+  buffer covers the complete index view. It keeps the same-base candidate
+  search for overlapping registrations and leaves native resolution and
+  retention to the draw path. [Index binding](../d3d12_xs/core/d3d12_xs_cmdlist_ia.cpp) ·
+  [D3D12 index buffer view](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_index_buffer_view)
+
 - The resource registry reports the full native buffer descriptor, the title
   interval, and the interval's byte offset in the native buffer. The Alias
   planner accepts native writer offsets and queries XMem in guest address

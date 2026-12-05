@@ -2,7 +2,7 @@
 
 2026-12-05。初版源码审计的 BoxPCXS 基线为 `21fab55`，ViceBox 基线为 `03d3f6c`。检查包含两边工作区正在进行的改动。larp 是 `project/参考/larp` 的本地源码副本，目录没有 Git 元数据。范围从游戏的渲染命令、资源和 shader 输入，到 GPU 写入、CPU 回读和最终输出。后续修复与本次限核启动验证见下方。
 
-白天第 24 帧中，人物周围大面积墙面和地板在深度与 GBuffer 内已留空，只剩部分窗片、柜台和道具。该镜头隔着玻璃，泛白属于这层玻璃的画面表现。夜景第三组另有地面空洞和碎三角，部分近处墙面有深度但最终色很暗。白天的主要提交耗时落在描述符镜像与 UMA prologue，前一轮原生录制崩溃在最新 210 秒复测中未复现。 [白天候选同帧取证](#12-06-源码候选实测) · [夜景同帧证据](#同帧采集候选) · [白天检查点与原生录制异常](#白天检查点与原生录制异常)
+白天第 24 帧中，人物周围大面积墙面和地板在深度与 GBuffer 内已留空，只剩部分窗片、柜台和道具。公开监室录像提供了完整墙面、地板和窗边暖光的参照。夜景第三组另有地面空洞和碎三角，部分近处墙面有深度但最终色很暗。最近的同档复测仍在动态 UAV 录制失败后退出，未取得第 24 帧。 [白天同帧证据](#12-06-源码候选实测) · [公开录像对照](#12-06-公开监室录像对照) · [最近一次退出](#12-06-uma-原始标题-va-刷新)
 
 台账中的「源码确认」表示可以从当前分支条件、输入或返回值推出该行为。它只证明代码行为，和故障帧的关联单独列出。「待验证」表示存在实现差异、历史现象或在途变更，需采集实际数据确认。「已处理」表示当前源码已有对应机制，历史问题仍保留回归入口。
 
@@ -256,6 +256,12 @@
 
 - XMem 合并重映射的批次内会保留旧的公开映射代次。Compute Alias 规划现在检查代次是否稳定，遇到活跃批次时使用持锁快照。回归先缓存无物理别名的缓冲区，再由真实重映射批次在同一标题区间引入重复 PFN，验证规划能报告两个不同的原生偏移。XMem 全套测试和 D3D12 绑定回归通过。 [XMem 回归](../../xmem/test.cpp) · [D3D12 绑定回归](../../d3d12_xs/test_binding_uma_coherency.cpp)
 - 结构化缓冲和显式 RAW 缓冲可能归一化为同一个桌面 RAW 视图。描述符记录现在区分两者的 Shader 步长。动态租约的 stride 缓冲经 GPU 回读，SRV、UAV 的两种写入顺序均得到独立的步长 1 和 4。该回归验证描述符发布，几何和材质还需同镜头实测。 [描述符记录](../../d3d12_xs/descriptors/descriptor_mirror_stores.cpp) · [SRV 缓冲区字段](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_buffer_srv) · [UAV 缓冲区字段](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_buffer_uav)
+- `3002305` 修复 `SetIndexBufferX` 只接受 GPU-only 缓冲区起始地址的问题。通过生产 ABI 设置 DEFAULT 缓冲区的内部索引视图，核对该范围的 GPU 回读。上传视图、解绑、零地址、越尾和同址短登记的测试均通过。 [索引绑定](../../d3d12_xs/core/d3d12_xs_cmdlist_ia.cpp) · [ABI 回归](../../d3d12_xs/test.cpp) · [复验日志](../../cache/alias-epoch-validation-20261206-062146/d3d12-gpu-only-index-retest.log)
+
+### 12-06 公开监室录像对照
+
+- 公开录像 00:01 至 00:06 有透窗暖色散射。00:12 能看到床架后方连续墙面、蓝色门框、地板及其上的窗光。00:20 的不同视角再次显示同一区域的墙和地面。录制来源的设备与画质以发布者标注为准。 [公开录像 00:12](https://www.bilibili.com/video/BV1Kxy7zsE3c/?t=12) · [窗边](../../cache/alias-epoch-validation-20261206-062146/output/playwright/bilibili-preview-001.png) · [监室墙面与地板](../../cache/alias-epoch-validation-20261206-062146/output/playwright/bilibili-preview-012.png) · [门与地面](../../cache/alias-epoch-validation-20261206-062146/output/playwright/bilibili-preview-020.png)
+- 对照旧版第 24 帧，人物和一部分玻璃、窗片已进入最终色，但在墙与地板对应区域，深度和 GBuffer 都缺表面写入。公开录像确认了同一监室的表面和窗光表现。两段录像的机位和时刻需要进一步匹配才能核对玻璃透射及数值光照。另一个标题提到监狱帧率的 Larp 短片，实际画面为不同室内过场。 [旧版最终色](../../../vicebox/cache/render-fix-20261205-235416/daylight/capture/scene_f0024_p9336_color2.bmp) · [旧版深度](../../../vicebox/cache/render-fix-20261205-235416/daylight/capture/gbuffer_f0024_p9336_s3_depth.bmp) · [Larp 短片](https://www.bilibili.com/video/BV1KJkYzoEGG/)
 
 ## 旧报告整理
 
