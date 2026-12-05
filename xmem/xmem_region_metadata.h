@@ -64,6 +64,28 @@ BOOL WINAPI XMemCompatQueryRegionMetadata(
     UINT64 address,
     XMEM_COMPAT_REGION_METADATA* outMetadata);
 
+/* One live physical alias interval. sourceOffset is relative to startTitleVa.
+ * Each byte in the interval has the same physical identity at both addresses. */
+typedef struct XMemCompatPhysicalAliasSpan {
+    UINT64 sourceOffset;
+    UINT64 aliasVa;
+    UINT64 bytes;
+} XMemCompatPhysicalAliasSpan;
+
+/* Returns other virtual addresses for the tracked physical bytes in the source
+ * range, including existing XMem pool aliases. An ordinary or unmapped range
+ * may return an empty result. Capacity can be queried with a null array and zero
+ * maxSpans. When capacity is insufficient, FALSE reports the required size and
+ * observed generation without modifying outSpans. Other failures report zero
+ * requiredCount and generation. Revalidate the generation before using results. */
+BOOL WINAPI XMemCompatQueryPhysicalAliases(
+    UINT64 startTitleVa,
+    SIZE_T totalBytes,
+    XMemCompatPhysicalAliasSpan* outSpans,
+    UINT32 maxSpans,
+    UINT32* requiredCount,
+    UINT64* outMappingGen);
+
 /* Non-blocking accounting snapshot. Logical title allocation sizes and
  * live XMem-owned section commitment are different, overlapping views.
  * Section bytes are counted once per SectionBlock, not per mapped alias.

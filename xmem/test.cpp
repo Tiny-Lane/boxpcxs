@@ -10,6 +10,7 @@
 #include "xmem_region_metadata.h"
 #include "../common/scarlett_page_mapping_abi.h"
 
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -1712,11 +1713,76 @@ bool TestPhase11aBatchedIdentityAndPageGuardV2(HMODULE xmem, const XMemExports& 
           v2Entries[1].sectionMapEpoch == exSecEp,
           "XMemCompatQueryPageGuardInfoBatchV2 2-alias metadata mismatch vs Ex");
 
+    // Start inside one mapped page and end inside the following page. Both
+    // ends must be clipped, and the second page has two independent aliases.
+    decltype(&XMemCompatQueryPhysicalAliases) queryPhysicalAliases = nullptr;
+    CHECK(ResolveSymbol(xmem, "XMemCompatQueryPhysicalAliases", queryPhysicalAliases),
+          "XMemCompatQueryPhysicalAliases missing");
+    constexpr SIZE_T kEdgeBytes = 4096u;
+    constexpr SIZE_T kAliasedBytes = 2u * (kPage64KiB - kEdgeBytes);
+    const UINT64 startVa = va0 + kPage64KiB + kEdgeBytes;
+    UINT64 aliasGen = 0ull;
+    UINT32 required = 0u;
+    XMemCompatPhysicalAliasSpan shortResult{7ull, 11ull, 13ull};
+    CHECK(!queryPhysicalAliases(startVa, kAliasedBytes, &shortResult, 1u, &required, &aliasGen) &&
+          required >= 2u && aliasGen == getGen() && shortResult.aliasVa == 11ull,
+          "Physical aliases must report insufficient capacity without truncating the result");
+    std::vector<XMemCompatPhysicalAliasSpan> physicalAliases(required);
+    const auto captureAliases = [&] {
+        return queryPhysicalAliases(startVa, kAliasedBytes, physicalAliases.data(),
+                                    static_cast<UINT32>(physicalAliases.size()), &required, &aliasGen) &&
+               required <= physicalAliases.size() && aliasGen == getGen() &&
+               std::all_of(physicalAliases.begin(), physicalAliases.begin() + required, [](const auto& span) {
+                   return span.sourceOffset < kAliasedBytes && span.bytes != 0ull &&
+                          span.bytes <= kAliasedBytes - span.sourceOffset;
+               });
+    };
+    const auto hasAlias = [&](UINT64 srcOffset, UINT64 aliasVa) {
+        return std::any_of(physicalAliases.begin(), physicalAliases.begin() + required, [&](const auto& span) {
+            if (span.sourceOffset > srcOffset) return false;
+            const UINT64 delta = srcOffset - span.sourceOffset;
+            return delta < span.bytes && span.aliasVa + delta == aliasVa &&
+                   kPage64KiB - kEdgeBytes <= span.bytes - delta;
+        });
+    };
+    const auto touchesAliasPage = [&](UINT64 aliasVa) {
+        return std::any_of(physicalAliases.begin(), physicalAliases.begin() + required, [&](const auto& span) {
+            return span.aliasVa < aliasVa + kPage64KiB && span.aliasVa + span.bytes > aliasVa;
+        });
+    };
+    const auto tailAliasVa = reinterpret_cast<UINT64>(alias3b);
+    constexpr UINT64 kTailOffset = kPage64KiB - kEdgeBytes;
+    CHECK(captureAliases() &&
+          hasAlias(0ull, reinterpret_cast<UINT64>(alias2) + kEdgeBytes) &&
+          hasAlias(kTailOffset, reinterpret_cast<UINT64>(alias3)) &&
+          hasAlias(kTailOffset, tailAliasVa),
+          "Physical aliases must cover the exact intersections of the two pages");
+
+    const UINT64 originalAliasGen = aliasGen;
+    CHECK(api.XMemMapPhysicalPages(alias3b, 1u, nullptr) == alias3b &&
+          api.XMemMapPhysicalPages(alias3b, 1u, pfns) == alias3b,
+          "Physical alias remap to different PFN failed");
+    CHECK(captureAliases() && aliasGen > originalAliasGen &&
+          hasAlias(0ull, reinterpret_cast<UINT64>(alias2) + kEdgeBytes) &&
+          hasAlias(kTailOffset, reinterpret_cast<UINT64>(alias3)) &&
+          !touchesAliasPage(tailAliasVa),
+          "Remapping a tail alias must remove only its stale physical intersection");
+    const UINT64 remappedAliasGen = aliasGen;
+    CHECK(api.XMemMapPhysicalPages(alias3b, 1u, nullptr) == alias3b &&
+          api.XMemMapPhysicalPages(alias3b, 1u, pfns + 2u) == alias3b &&
+          captureAliases() && aliasGen > remappedAliasGen && hasAlias(kTailOffset, tailAliasVa),
+          "Physical aliases must reappear with a new generation after restoring their mapping");
+
     // Unmap page 2 and verify QueryMappedIdentityRange rejects the hole cleanly.
     CHECK(api.XMemMapPhysicalPages(base + 2u * kPage64KiB, 1u, nullptr) == base + 2u * kPage64KiB,
           "Phase 11A hole unmap failed");
     CHECK(queryIdRange(va0, kPages * kPage64KiB, idBuf, 8u, &pageCount, &mapGen) == FALSE,
           "XMemCompatQueryMappedIdentityRange must reject unmapped hole");
+    CHECK(captureAliases() &&
+          hasAlias(0ull, reinterpret_cast<UINT64>(alias2) + kEdgeBytes) &&
+          !touchesAliasPage(reinterpret_cast<UINT64>(alias3)) &&
+          !touchesAliasPage(tailAliasVa),
+          "Physical alias enumeration must preserve valid intersections before an unmapped hole");
 
     CHECK(api.XMemMapPhysicalPages(alias3b, 1u, nullptr) == alias3b &&
           api.XMemMapPhysicalPages(alias3, 1u, nullptr) == alias3 &&
@@ -1729,7 +1795,7 @@ bool TestPhase11aBatchedIdentityAndPageGuardV2(HMODULE xmem, const XMemExports& 
           api.XMemFreePhysicalPages(kPages, pfns),
           "Phase 11A cleanup failed");
 
-    std::puts("PASS: Phase 11A XMemCompatQueryMappedIdentityRange and XMemCompatQueryPageGuardInfoBatchV2");
+    std::puts("PASS: Phase 11A batched identity, page guard metadata, and exact physical aliases with remap");
     return true;
 }
 
