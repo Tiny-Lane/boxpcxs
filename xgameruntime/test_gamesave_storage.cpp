@@ -162,6 +162,33 @@ int wmain(int argc, wchar_t** argv)
     CloseGameSaveProviderHandle(handle);
     CloseGameSaveProviderHandle(h2);
     CloseGameSaveProviderHandle(h3);
+
+    // A nested playtest root can open a provider while its immutable
+    // generation and blob paths exceed MAX_PATH.
+    const auto playtest = base / L"isolated-playtest";
+    CHECK(playtest.native().size() < 194u);
+    const auto nested = playtest / std::wstring(194u - playtest.native().size(), L'x');
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_GAMESAVE_DIR", nested.c_str()));
+    CHECK(CreateProviderHandle(100, "test", root, &handle) == S_OK);
+    auto save = Update(root / L"Player", false);
+    CHECK(fs::create_directory(save.containerDir));
+    save.containerName = "Player";
+    save.opOrder.emplace_back("Save Game Header");
+    save.pendingOps.emplace("Save Game Header", GameSavePendingBlobOp{false, {4, 8, 15, 16}});
+    const HRESULT nestedCommit = Commit(save);
+    if (FAILED(nestedCommit)) std::fprintf(stderr, "Nested GameSave commit: 0x%08lX\n", static_cast<DWORD>(nestedCommit));
+    CHECK(nestedCommit == S_OK);
+    CloseGameSaveProviderHandle(handle);
+    CHECK(CreateProviderHandle(100, "test", root, &handle) == S_OK);
+    std::vector<GameSaveBlobPayload> written;
+    const char* names[] = {"Save Game Header"};
+    CHECK(ReadBlobsFromContainerDir(root / L"Player", names, 1u, written) == S_OK);
+    CHECK(written.size() == 1u && written[0].data == (std::vector<std::uint8_t>{4, 8, 15, 16}));
+    fs::path generation;
+    CHECK(ResolveCommittedContainer(root / L"Player", generation) == S_OK);
+    CHECK((generation / EncodeFsName(names[0])).native().size() >= MAX_PATH + 4u);
+    CloseGameSaveProviderHandle(handle);
+    fs::remove_all(root);
     fs::remove_all(base);
     std::puts("ALL GameSave storage fault and interruption tests PASSED.");
     return 0;

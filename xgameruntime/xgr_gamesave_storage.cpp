@@ -1,4 +1,5 @@
 #include "xgr_gamesave_internal.h"
+#include "../common/win32_file_path.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -887,12 +888,14 @@ HRESULT CreateProviderHandle(std::uint64_t userId, const char* scid, std::filesy
     // collision with the original unscoped save directory.
     std::string configuration = scid ? scid : "";
     for (auto& ch : configuration) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
-    const auto base = ResolveGameSaveRootDir();
+    std::error_code ec;
+    // Staged files and the generation manifest share the provider's extended path.
+    const auto base = pc_compat::ExtendedWin32FilePath(ResolveGameSaveRootDir(), ec);
+    if (ec) return FsError(ec);
     outRoot = base / L"__gs_namespaces" / std::to_wstring(userId) /
         EncodeFsName(configuration);
     auto& state = GetGameSaveState();
     std::lock_guard<std::mutex> lock(state.mutex);
-    std::error_code ec;
     std::filesystem::create_directories(outRoot, ec);
     if (ec) return FsError(ec);
     GameSaveDiskLock diskLock(outRoot);
