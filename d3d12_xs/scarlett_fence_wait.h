@@ -9,6 +9,21 @@
 
 namespace pc_compat {
 
+// S_FALSE means two valid COM identities differ. A failed identity query
+// leaves the dependency unresolved and must be propagated to the submitter.
+inline HRESULT CheckFenceDeviceIdentity(IUnknown* consumer, IUnknown* producer) noexcept
+{
+    if (!consumer || !producer) return E_POINTER;
+    if (consumer == producer) return S_OK;
+    Microsoft::WRL::ComPtr<IUnknown> consumerIdentity, producerIdentity;
+    HRESULT hr = consumer->QueryInterface(IID_PPV_ARGS(consumerIdentity.GetAddressOf()));
+    if (FAILED(hr)) return hr;
+    hr = producer->QueryInterface(IID_PPV_ARGS(producerIdentity.GetAddressOf()));
+    if (FAILED(hr)) return hr;
+    if (!consumerIdentity || !producerIdentity) return E_UNEXPECTED;
+    return consumerIdentity.Get() == producerIdentity.Get() ? S_OK : S_FALSE;
+}
+
 // S_FALSE is a pending point, not successful completion. The removal
 // sentinel is never a usable fence value.
 inline HRESULT CheckFenceProgress(ID3D12Fence* fence, UINT64 value,

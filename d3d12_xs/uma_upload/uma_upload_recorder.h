@@ -397,13 +397,8 @@ inline HRESULT ScarlettUmaUploader::SyncPendingImmediateUploadsOnQueue(
         const HRESULT hr = consumerQueue->GetDevice(IID_PPV_ARGS(consumerDevice.GetAddressOf()));
         if (FAILED(hr)) return hr;
         if (!consumerDevice) return E_UNEXPECTED;
-        if (consumerDevice.Get() != device_.Get()) {
-            Microsoft::WRL::ComPtr<IUnknown> consumerUnk, uploaderUnk;
-            if (FAILED(consumerDevice.As(&consumerUnk)) || FAILED(device_.As(&uploaderUnk)) ||
-                consumerUnk.Get() != uploaderUnk.Get()) {
-                return S_OK;
-            }
-        }
+        const HRESULT match = CheckFenceDeviceIdentity(consumerDevice.Get(), device_.Get());
+        if (match != S_OK) return match;
     }
     if (fenceRemoved) return DXGI_ERROR_DEVICE_REMOVED;
     if (directPending) {

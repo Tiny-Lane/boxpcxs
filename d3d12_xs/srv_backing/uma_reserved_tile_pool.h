@@ -6,6 +6,7 @@
 
 #include "../../common/pc_compat_config.h"
 #include "../memory/scarlett_resource_pool_core.h"
+#include "../scarlett_fence_wait.h"
 #include "../scarlett_vram_budget.h"
 
 #include <algorithm>
@@ -351,7 +352,9 @@ public:
         const HRESULT hr = consumerQueue->GetDevice(IID_PPV_ARGS(consumerDev.GetAddressOf()));
         if (FAILED(hr)) return hr;
         if (!consumerDev) return E_UNEXPECTED;
-        auto dev = FindDeviceStateByIdentity(consumerDev.Get());
+        std::shared_ptr<DeviceState> dev;
+        const HRESULT match = FindDeviceStateByIdentity(consumerDev.Get(), dev);
+        if (FAILED(match)) return match;
         if (!dev) return S_OK;
         const UINT64 target = dev->latestSignaledFence.load(std::memory_order_acquire);
         if (target == 0ull) return S_OK;
@@ -857,16 +860,6 @@ private:
                    cur, completed, std::memory_order_release, std::memory_order_relaxed)) {}
     }
 
-    static bool IsSameDeviceIdentity(ID3D12Device* a, ID3D12Device* b) noexcept
-    {
-        if (!a || !b) return false;
-        if (a == b) return true;
-        Microsoft::WRL::ComPtr<IUnknown> ua, ub;
-        return SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(ua.GetAddressOf()))) &&
-               SUCCEEDED(b->QueryInterface(IID_PPV_ARGS(ub.GetAddressOf()))) &&
-               ua.Get() == ub.Get();
-    }
-
     std::shared_ptr<TrackedTexture> LookupTracked(const ID3D12Resource* res) const noexcept
     {
         if (!res || reservedCreated_.load(std::memory_order_relaxed) == 0ull) return nullptr;
@@ -886,20 +879,31 @@ private:
         return found;
     }
 
-    std::shared_ptr<DeviceState> FindDeviceStateByIdentity(ID3D12Device* device) const noexcept
+    HRESULT FindDeviceStateByIdentity(ID3D12Device* device, std::shared_ptr<DeviceState>& out) const noexcept
     {
-        if (auto direct = FindDeviceState(device)) return direct;
+        out = FindDeviceState(device);
+        if (out) return S_OK;
         std::vector<std::shared_ptr<DeviceState>> snap;
         AcquireSRWLockShared(&devicesLock_);
         try {
             snap.reserve(devices_.size());
             for (const auto& kv : devices_) if (kv.second) snap.push_back(kv.second);
-        } catch (...) {}
+        } catch (...) {
+            ReleaseSRWLockShared(&devicesLock_);
+            return E_OUTOFMEMORY;
+        }
         ReleaseSRWLockShared(&devicesLock_);
         for (const auto& st : snap) {
-            if (st && IsSameDeviceIdentity(st->device, device)) return st;
+            const auto target = st->latestSignaledFence.load(std::memory_order_acquire);
+            if (target <= st->completedFenceCache.load(std::memory_order_acquire)) continue;
+            const HRESULT match = CheckFenceDeviceIdentity(device, st->device);
+            if (match == S_OK) {
+                out = st;
+                return S_OK;
+            }
+            if (FAILED(match)) return match;
         }
-        return nullptr;
+        return S_FALSE;
     }
 
     std::shared_ptr<DeviceState> GetOrCreateDeviceState(ID3D12Device* device) noexcept
@@ -940,7 +944,8 @@ private:
         const HRESULT hr = consumerQueue->GetDevice(IID_PPV_ARGS(consumerDev.GetAddressOf()));
         if (FAILED(hr)) return hr;
         if (!consumerDev) return E_UNEXPECTED;
-        if (!IsSameDeviceIdentity(consumerDev.Get(), dev.device)) return S_OK;
+        const HRESULT match = CheckFenceDeviceIdentity(consumerDev.Get(), dev.device);
+        if (match != S_OK) return match;
         if (done == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
         return consumerQueue->Wait(tileFence.Get(), target);
     }

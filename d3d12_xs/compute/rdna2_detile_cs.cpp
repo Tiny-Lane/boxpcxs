@@ -1845,12 +1845,9 @@ HRESULT Rdna2AsyncTextureUploader::QueueGpuWait(ID3D12CommandQueue* consumerQueu
         const HRESULT hr = consumerQueue->GetDevice(IID_PPV_ARGS(cDev.GetAddressOf()));
         if (FAILED(hr)) return hr;
         if (!cDev) return E_UNEXPECTED;
-        if (cDev.Get() != dev.Get()) {
-            ComPtr<IUnknown> cUnk, oUnk;
-            if (FAILED(cDev.As(&cUnk)) || FAILED(dev.As(&oUnk)) || cUnk.Get() != oUnk.Get()) {
-                return targetFenceValue == 0ull ? S_FALSE : E_INVALIDARG;
-            }
-        }
+        const HRESULT match = CheckFenceDeviceIdentity(cDev.Get(), dev.Get());
+        if (FAILED(match)) return match;
+        if (match == S_FALSE) return targetFenceValue == 0ull ? S_FALSE : E_INVALIDARG;
     }
     if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
     return consumerQueue->Wait(fence.Get(), waitVal);
@@ -1935,6 +1932,7 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
                         if (s.inFlight && s.fenceValue < oldest) oldest = s.fenceValue;
                     }
                     waitTarget = (oldest == UINT64_MAX) ? 0ull : oldest;
+                    if (!waitTarget) { result = E_UNEXPECTED; break; }
                     ringStalls_.fetch_add(1u, std::memory_order_relaxed);
                 } else {
                     auto& slot = ring_[slotIdx];
@@ -2020,7 +2018,6 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
                 }
             }
             DispatchCompletedCallbacks(completedToDispatch);
-            if (!waitTarget) { result = E_UNEXPECTED; break; }
             const UINT64 elapsed = GetTickCount64() - acquireStarted;
             if (shutdownRequested_.load(std::memory_order_acquire) || elapsed >= kAcquireBudgetMs) {
                 result = E_PENDING;

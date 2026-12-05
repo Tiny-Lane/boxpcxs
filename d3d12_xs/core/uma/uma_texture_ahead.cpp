@@ -153,23 +153,6 @@ inline void SubtractAtomicU64Saturating(std::atomic<UINT64>& target, UINT64 delt
     }
 }
 
-bool IsSameD3D12Device(ID3D12Device* a, ID3D12Device* b) noexcept
-{
-    if (!a || !b) {
-        return false;
-    }
-    if (a == b) {
-        return true;
-    }
-    Microsoft::WRL::ComPtr<IUnknown> ua;
-    Microsoft::WRL::ComPtr<IUnknown> ub;
-    if (FAILED(a->QueryInterface(IID_PPV_ARGS(ua.GetAddressOf()))) ||
-        FAILED(b->QueryInterface(IID_PPV_ARGS(ub.GetAddressOf())))) {
-        return false;
-    }
-    return ua.Get() == ub.Get();
-}
-
 using pc_compat::uma_upload_detail::ComputeStorageDigestGuarded;
 
 enum class SubresourceQueueKind : uint8_t {
@@ -1195,9 +1178,9 @@ HRESULT UmaTextureAheadUploader::QueueGpuWait(
         const HRESULT hr = consumerQueue->GetDevice(IID_PPV_ARGS(consumerDev.GetAddressOf()));
         if (FAILED(hr)) return hr;
         if (!consumerDev) return E_UNEXPECTED;
-        if (!IsSameD3D12Device(device.Get(), consumerDev.Get())) {
-            return targetFenceValue == 0ull ? S_FALSE : E_INVALIDARG;
-        }
+        const HRESULT match = CheckFenceDeviceIdentity(consumerDev.Get(), device.Get());
+        if (FAILED(match)) return match;
+        if (match == S_FALSE) return targetFenceValue == 0ull ? S_FALSE : E_INVALIDARG;
     }
     if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
     return consumerQueue->Wait(fence.Get(), waitVal);
@@ -2609,6 +2592,8 @@ HRESULT TranslatedWaitPendingOnQueue(ID3D12CommandQueue* consumerQueue) noexcept
     if (!consumerQueue) {
         return S_OK;
     }
+    // A title submission can hold its publication lock here. Completion
+    // callbacks run through PollTranslatedAsyncUploads outside this wait.
     HRESULT waitHr = S_OK;
     const HRESULT scanHr = ForEachActiveUploaderSlot(
         [&](pc_compat::Rdna2AsyncTextureUploader* det, UmaTextureAheadUploader* copy) noexcept {
@@ -2616,12 +2601,10 @@ HRESULT TranslatedWaitPendingOnQueue(ID3D12CommandQueue* consumerQueue) noexcept
             if (det) {
                 waitHr = det->QueueGpuWait(consumerQueue);
                 if (FAILED(waitHr)) return;
-                static_cast<void>(det->PollCompleted());
             }
             if (copy) {
                 waitHr = copy->QueueGpuWait(consumerQueue);
                 if (FAILED(waitHr)) return;
-                static_cast<void>(copy->PollCompleted());
             }
         });
     if (FAILED(scanHr)) return scanHr;

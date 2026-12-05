@@ -1046,7 +1046,6 @@ struct NeutralGrayUploadCtx {
     // Leaf lock guarding fence/queue publication for lock-free/shared QueueGpuWaitLatest.
     // Never acquires ctx->mutex; held only to snapshot/clear fence pointers.
     mutable SRWLOCK publishLock = SRWLOCK_INIT;
-    const IUnknown* publishedDeviceIdentity = nullptr;
     ID3D12Device* publishedDeviceRaw = nullptr;
     ID3D12CommandQueue* publishedQueueRaw = nullptr;
     Microsoft::WRL::ComPtr<ID3D12Fence> publishedFence;
@@ -1083,7 +1082,6 @@ struct NeutralGrayUploadCtx {
         Microsoft::WRL::ComPtr<ID3D12Fence> oldPublished;
         {
             ExclusiveSrwLockGuard g(publishLock);
-            publishedDeviceIdentity = nullptr;
             publishedDeviceRaw = nullptr;
             publishedQueueRaw = nullptr;
             oldPublished = std::move(publishedFence);
@@ -1168,7 +1166,6 @@ struct NeutralGrayUploadCtx {
         nextRingSlot = 0u;
         {
             ExclusiveSrwLockGuard g(publishLock);
-            publishedDeviceIdentity = deviceIdentity;
             publishedDeviceRaw = dev;
             publishedQueueRaw = queue.Get();
             publishedFence = fence;
@@ -1419,23 +1416,23 @@ struct NeutralGrayUploadCtx {
 
     HRESULT QueueGpuWaitIfPending(
         ID3D12CommandQueue* consumerQueue,
-        ID3D12Device* consumerDevRaw,
-        const IUnknown* consumerDevIdentity) const noexcept
+        ID3D12Device* consumerDevRaw) const noexcept
     {
         const UINT64 target = latestSignaledFence.load(std::memory_order_acquire);
         if (target == 0ull || !consumerQueue) return S_OK;
+        Microsoft::WRL::ComPtr<ID3D12Device> producerDevice;
         Microsoft::WRL::ComPtr<ID3D12Fence> f;
         {
             SharedSrwLockGuard g(publishLock);
             if (!publishedFence || publishedQueueRaw == consumerQueue) return S_OK;
-            const bool devMatch = (publishedDeviceRaw == consumerDevRaw) ||
-                (consumerDevIdentity != nullptr && publishedDeviceIdentity == consumerDevIdentity);
-            if (!devMatch) return S_OK;
+            producerDevice = publishedDeviceRaw;
             f = publishedFence;
         }
         const UINT64 completed = f->GetCompletedValue();
+        if (completed != UINT64_MAX && completed >= target) return S_OK;
+        const HRESULT match = CheckFenceDeviceIdentity(consumerDevRaw, producerDevice.Get());
+        if (match != S_OK) return match;
         if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
-        if (completed >= target) return S_OK;
         return consumerQueue->Wait(f.Get(), target);
     }
 
@@ -1509,7 +1506,6 @@ public:
         const HRESULT deviceHr = consumerQueue->GetDevice(IID_PPV_ARGS(consumerDev.GetAddressOf()));
         if (FAILED(deviceHr)) return deviceHr;
         if (!consumerDev) return E_UNEXPECTED;
-        const IUnknown* const devId = ResolveComIdentityPtr(consumerDev.Get());
         std::array<std::shared_ptr<NeutralGrayUploadCtx>, 8u> inlineSnap{};
         size_t inlineCount = 0u;
         std::vector<std::shared_ptr<NeutralGrayUploadCtx>> extraSnap;
@@ -1525,11 +1521,11 @@ public:
             }
         }
         for (size_t i = 0u; i < inlineCount; ++i) {
-            const HRESULT hr = inlineSnap[i]->QueueGpuWaitIfPending(consumerQueue, consumerDev.Get(), devId);
+            const HRESULT hr = inlineSnap[i]->QueueGpuWaitIfPending(consumerQueue, consumerDev.Get());
             if (FAILED(hr)) return hr;
         }
         for (const auto& ctx : extraSnap) {
-            const HRESULT hr = ctx->QueueGpuWaitIfPending(consumerQueue, consumerDev.Get(), devId);
+            const HRESULT hr = ctx->QueueGpuWaitIfPending(consumerQueue, consumerDev.Get());
             if (FAILED(hr)) return hr;
         }
         return S_OK;

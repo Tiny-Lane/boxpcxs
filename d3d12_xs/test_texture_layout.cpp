@@ -405,6 +405,19 @@ static void CheckGpuXor(bool sdkOracle = false) {
         ++callbacks;
     };
     const auto jobs = std::span<const Rdna2AsyncTextureUploader::TextureUploadJob>(&job, 1);
+    auto& tilePool = srv_backing::UmaReservedTilePool::Instance();
+    const UINT64 executesBeforeReject = async->SnapshotStats().executeCalls;
+    const auto previousWait = tilePool.RegisterAuxiliaryQueueWait(
+        [](ID3D12CommandQueue*) noexcept { return DXGI_ERROR_INVALID_CALL; });
+    UINT64 dependencyFence = 99;
+    bool dependencyWaitFailed = false;
+    const HRESULT dependencyHr = async->SubmitBatch(
+        jobs, callback, &dependencyFence, nullptr, &dependencyWaitFailed);
+    tilePool.RegisterAuxiliaryQueueWait(previousWait);
+    CHECK(dependencyHr == DXGI_ERROR_INVALID_CALL && dependencyWaitFailed);
+    CHECK(dependencyFence == 0 && callbacks == 0);
+    CHECK(async->SnapshotStats().executeCalls == executesBeforeReject);
+
     UINT64 firstFence = 0, secondFence = 0, rejectedFence = 99;
     CHECK(async->SubmitBatch(jobs, callback, &firstFence) == S_OK);
     CHECK(async->SubmitBatch(jobs, callback, &secondFence) == S_OK);
@@ -3666,6 +3679,7 @@ int main(int argc, char** argv) {
             CHECK(SUCCEEDED(dev->CreateCommandQueue(&vqd, IID_PPV_ARGS(verifyQ.GetAddressOf()))));
             // A rejected dependency must leave the original bytes intact after a later valid upload.
             auto& pool = srv_backing::UmaReservedTilePool::Instance();
+            const UINT64 uploadsBeforeReject = uploader->SnapshotStats().buffersUploaded;
             std::vector<uint8_t> rejectedBytes(static_cast<size_t>(kBufBytes), 0xa5u);
             const auto previousWait = pool.RegisterAuxiliaryQueueWait(
                 [](ID3D12CommandQueue*) noexcept { return DXGI_ERROR_INVALID_CALL; });
@@ -3676,7 +3690,7 @@ int main(int argc, char** argv) {
             pool.RegisterAuxiliaryQueueWait(previousWait);
             CHECK(rejectedUpload == DXGI_ERROR_INVALID_CALL);
             CHECK(rejectedWait == DXGI_ERROR_INVALID_CALL);
-            CHECK(uploader->SnapshotStats().buffersUploaded == 3u);
+            CHECK(uploader->SnapshotStats().buffersUploaded == uploadsBeforeReject);
             CHECK(uploader->UploadBufferNow(
                 *dstBufs[1].Get(), srcData[1].data(), kBufBytes, 0ull, D3D12_RESOURCE_STATE_COMMON,
                 /*skipIfAllZero=*/true) == S_OK);
