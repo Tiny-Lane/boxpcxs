@@ -1,6 +1,6 @@
 # Module Status Matrix
 
-Batch 3 integration (2026-12-03, audit/b3-integration): see [Agent 09 verification and release blockers](docs/audit/batch3/agent-09.md). Follow-up at b88459e: all 14 modules passed build_all.ps1 without deployment; CBV wrap GPU oracles pass for root and descriptor-table bindings and run in the default suite. See the follow-up in Agent 09 for remaining title and performance gates.
+The 2026-12-03 Batch 3 integration baseline passed the aggregate build at `b88459e` and added the passing root and descriptor-table CBV wrap cases to the default suite. [Historical validation](docs/audit/archive/BATCH3_VALIDATION_20261203.md) · [Current title acceptance](docs/audit/RENDERING_AUDIT_20261205.md)
 
 | Module | Artifact(s) | Scope | Build & Test Status |
 | --- | --- | --- | --- |
