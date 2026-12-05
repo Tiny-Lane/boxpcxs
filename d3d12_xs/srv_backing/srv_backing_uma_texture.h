@@ -497,6 +497,19 @@ HRESULT UploadPlacedTextureMipRangeNow(
     UINT endMipExclusive,
     bool skipIfAllZero = true) noexcept;
 
+// Uploads ONLY non-zero readable subresources in [startMip .. endMipExclusive) one subresource
+// at a time so pre-seeded neutral mid-gray on all-zero array slices and mip tails is preserved.
+HRESULT UploadNonZeroSubresourcesOnly(
+    ScarlettUmaUploader& uploader,
+    ID3D12Resource& dstTex,
+    const D3D12_RESOURCE_DESC& scarlettDesc,
+    const ScarlettTextureLayout& layout,
+    UINT64 srcBaseVa,
+    UINT startMip,
+    UINT endMipExclusive,
+    UINT& outMinUploadedMip,
+    bool& outUploadedAny) noexcept;
+
 struct PlacedUmaTextureRecheckEntry {
     void* owner = nullptr;
     ID3D12Resource* resource = nullptr;

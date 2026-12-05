@@ -229,7 +229,9 @@ try
             return false;
         }
         if (synced) {
-            state.list.NotifyIndirectClampBarrierOrWrite(shadowRes);
+            if (!entry.readOnly) {
+                state.list.NotifyIndirectClampBarrierOrWrite(shadowRes);
+            }
             state.uavShadowSynced.push_back({entry, srcState, bufferUseState, bufferCopyBytes});
             ++state.uavShadowSyncCount;
         }
@@ -3423,6 +3425,7 @@ bool PrepareTranslatedGraphicsState(
         list.descriptors && list.desktop && boundViewHeap) {
         ComPtr<ID3D12Device> shadowRefreshDevHold;
         auto shadowRefreshCtx = MakeTranslatedBufRefreshCtx(list, shadowRefreshDevHold, nullptr);
+        bool emittedGlobalUavBarrier = false;
         (void)SyncDirectBindlessReadOnlyBufferShadows(
             &list, list.recordingGeneration, list.desktop.Get(),
             list.descriptors.get(), boundViewHeap,
@@ -3435,7 +3438,12 @@ bool PrepareTranslatedGraphicsState(
             },
             [&](ID3D12Resource* res) noexcept {
                 return RetainResource(list, res);
-            });
+            },
+            &emittedGlobalUavBarrier);
+        if (emittedGlobalUavBarrier && list.indirectClampScratch) {
+            list.indirectClampScratch->NoteGlobalUavBarrierEmittedForGeneration(
+                list.recordingGeneration, list.indirectClampBarrierEpoch);
+        }
     }
     if (needsStrides) {
         ID3D12Resource* liveStride = nullptr;
@@ -3552,11 +3560,17 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
                 gpuTracker.AdvanceWriteEpoch(resolvers.aliasTwinWrittenSources[i]);
             }
         }
-        if (resolvers.umaUavCount > 0u || resolvers.aliasTwinWrittenSourceCount > 0u) {
-            NoteDirectBindlessKnownBufWrite();
+        if (resolvers.umaUavCount > 0u) {
+            NoteListDirectBindlessKnownBufWrites(
+                &list, list.recordingGeneration, resolvers.umaUavResources.data(), resolvers.umaUavCount);
+        }
+        if (resolvers.aliasTwinWrittenSourceCount > 0u) {
+            NoteListDirectBindlessKnownBufWrites(
+                &list, list.recordingGeneration, resolvers.aliasTwinWrittenSources.data(),
+                resolvers.aliasTwinWrittenSourceCount);
         }
         if (gfx::HasUnknownGraphicsBufferUavWrites(plan, resolvers.incompleteTableAccess)) {
-            NoteDirectBindlessBufUavWrite();
+            NoteListDirectBindlessBufUavWrite(&list, list.recordingGeneration);
         }
         // Do not call InvalidateUnknownWrites() for direct-bindless graphics
         // buffer UAVs: unknownWriteEpoch_ invalidates unrelated compute cleanRo

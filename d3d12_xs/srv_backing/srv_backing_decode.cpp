@@ -394,7 +394,8 @@ inline __declspec(noinline) bool CopyAndHashUmaToSlabSeh(
     UINT64 subRelOffset, UINT64 subCopyBytes, bool subFullHash,
     uint64_t& outSubLo, uint64_t& outSubHi,
     UmaBoundarySamples& outSubSamples,
-    uint64_t* outChunkHashes, uint16_t maxChunkHashes, uint16_t& outChunkCount) noexcept
+    uint64_t* outChunkHashes, uint16_t maxChunkHashes, uint16_t& outChunkCount,
+    UINT64 chunkBytes = 4096ull) noexcept
 {
     outSubLo = 0ull;
     outSubHi = 0ull;
@@ -402,7 +403,8 @@ inline __declspec(noinline) bool CopyAndHashUmaToSlabSeh(
     outChunkCount = 0u;
     if (srcAddr == 0ull || !dstBytes || totalCopyBytes == 0ull ||
         subCopyBytes == 0ull || subRelOffset > totalCopyBytes ||
-        subCopyBytes > totalCopyBytes - subRelOffset) {
+        subCopyBytes > totalCopyBytes - subRelOffset ||
+        chunkBytes == 0ull || (chunkBytes & (chunkBytes - 1ull)) != 0ull) {
         return false;
     }
     const UINT64 maxAddress = static_cast<UINT64>((std::numeric_limits<uintptr_t>::max)());
@@ -410,33 +412,32 @@ inline __declspec(noinline) bool CopyAndHashUmaToSlabSeh(
         return false;
     }
     const auto* src = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(srcAddr));
-    constexpr UINT64 kChunkBytes = 4096ull;
 
     const bool exactSpan = (subRelOffset == 0ull && subCopyBytes == totalCopyBytes);
-    const UINT64 totalChunks = (totalCopyBytes + kChunkBytes - 1ull) / kChunkBytes;
+    const UINT64 totalChunks = (totalCopyBytes + chunkBytes - 1ull) / chunkBytes;
     const bool wantChunks = (outChunkHashes != nullptr && maxChunkHashes > 0u &&
                              totalChunks <= static_cast<UINT64>(maxChunkHashes));
     // Sub-range chunk-aligned full digest is bit-for-bit identical to SafeHashUmaBytes128
-    // when either exactSpan holds or the sub-range starts 16-byte/4 KiB aligned and ends on
-    // a 4 KiB boundary (or the end of totalCopyBytes), fusing copy + chunk hash + sub digest
+    // when either exactSpan holds or the sub-range starts 16-byte/chunk-aligned and ends on
+    // a chunk boundary (or the end of totalCopyBytes), fusing copy + chunk hash + sub digest
     // into a single pass over WC UMA memory.
     const bool fusedChunkDualHash =
         wantChunks && subFullHash &&
         (exactSpan ||
-         (((subRelOffset & (kChunkBytes - 1ull)) == 0ull) &&
+         (((subRelOffset & (chunkBytes - 1ull)) == 0ull) &&
           (((srcAddr + subRelOffset) & 15ull) == 0ull) &&
-          (((subCopyBytes & (kChunkBytes - 1ull)) == 0ull) ||
+          (((subCopyBytes & (chunkBytes - 1ull)) == 0ull) ||
            (subRelOffset + subCopyBytes == totalCopyBytes))));
-    const UINT64 subFirstChunk = subRelOffset / kChunkBytes;
-    const UINT64 subLastChunk = (subRelOffset + subCopyBytes - 1ull) / kChunkBytes;
+    const UINT64 subFirstChunk = subRelOffset / chunkBytes;
+    const UINT64 subLastChunk = (subRelOffset + subCopyBytes - 1ull) / chunkBytes;
     uint64_t a0 = 0ull, a1 = 0ull, a2 = 0ull, a3 = 0ull;
     InitUmaDigest128State(subCopyBytes, a0, a1, a2, a3);
 
     __try {
         if (fusedChunkDualHash) {
             for (UINT64 c = 0ull; c < totalChunks; ++c) {
-                const UINT64 cOff = c * kChunkBytes;
-                const UINT64 cLen = (std::min)(kChunkBytes, totalCopyBytes - cOff);
+                const UINT64 cOff = c * chunkBytes;
+                const UINT64 cLen = (std::min)(chunkBytes, totalCopyBytes - cOff);
                 if (c >= subFirstChunk && c <= subLastChunk) {
                     outChunkHashes[c] = CopyAndDualHashChunk4KUnchecked(
                         src + cOff, dstBytes + cOff, cLen, a0, a1, a2, a3);
@@ -447,10 +448,10 @@ inline __declspec(noinline) bool CopyAndHashUmaToSlabSeh(
             }
             outChunkCount = static_cast<uint16_t>(totalChunks);
         } else if (wantChunks) {
-            // Fuse slab copy + 4 KiB chunk hashing into one pass, then hash only subCopyBytes.
+            // Fuse slab copy + chunk hashing into one pass, then hash only subCopyBytes.
             for (UINT64 c = 0ull; c < totalChunks; ++c) {
-                const UINT64 cOff = c * kChunkBytes;
-                const UINT64 cLen = (std::min)(kChunkBytes, totalCopyBytes - cOff);
+                const UINT64 cOff = c * chunkBytes;
+                const UINT64 cLen = (std::min)(chunkBytes, totalCopyBytes - cOff);
                 outChunkHashes[c] = CopyAndHashChunk4KUnchecked(
                     src + cOff, dstBytes + cOff, cLen);
             }
@@ -477,7 +478,7 @@ inline __declspec(noinline) bool CopyAndHashUmaToSlabSeh(
     return true;
 }
 
-// Verifies covered 4 KiB chunks against a live span's recorded chunk hashes
+// Verifies covered chunks against a live span's recorded chunk hashes
 // and computes the sub-range's 128-bit digest + boundary samples in one SEH guard.
 // Returns 1 on match, 0 on content mismatch, -1 on SEH fault.
 inline __declspec(noinline) int VerifySpanChunksAndHashSubSeh(
@@ -485,23 +486,24 @@ inline __declspec(noinline) int VerifySpanChunksAndHashSubSeh(
     const uint64_t* expectedChunkHashes, uint16_t chunkCount,
     UINT64 subRelOffset, UINT64 subCopyBytes, bool subFullHash,
     uint64_t& outSubLo, uint64_t& outSubHi,
-    UmaBoundarySamples& outSubSamples) noexcept
+    UmaBoundarySamples& outSubSamples,
+    UINT64 chunkBytes = 4096ull) noexcept
 {
     outSubLo = 0ull;
     outSubHi = 0ull;
     outSubSamples = {};
     if (spanBaseAddr == 0ull || !expectedChunkHashes || chunkCount == 0u ||
         subCopyBytes == 0ull || subRelOffset > spanSizeBytes ||
-        subCopyBytes > spanSizeBytes - subRelOffset) {
+        subCopyBytes > spanSizeBytes - subRelOffset ||
+        chunkBytes == 0ull || (chunkBytes & (chunkBytes - 1ull)) != 0ull) {
         return -1;
     }
     const UINT64 maxAddress = static_cast<UINT64>((std::numeric_limits<uintptr_t>::max)());
     if (spanSizeBytes - 1ull > maxAddress - spanBaseAddr) {
         return -1;
     }
-    constexpr UINT64 kChunkBytes = 4096ull;
-    const UINT64 firstChunk = subRelOffset / kChunkBytes;
-    const UINT64 lastChunk = (subRelOffset + subCopyBytes - 1ull) / kChunkBytes;
+    const UINT64 firstChunk = subRelOffset / chunkBytes;
+    const UINT64 lastChunk = (subRelOffset + subCopyBytes - 1ull) / chunkBytes;
     if (lastChunk >= chunkCount) {
         return -1;
     }
@@ -514,8 +516,8 @@ inline __declspec(noinline) int VerifySpanChunksAndHashSubSeh(
     __try {
         if (fusedExactFullHash) {
             for (UINT64 c = firstChunk; c <= lastChunk; ++c) {
-                const UINT64 cOff = c * kChunkBytes;
-                const UINT64 cLen = (std::min)(kChunkBytes, spanSizeBytes - cOff);
+                const UINT64 cOff = c * chunkBytes;
+                const UINT64 cLen = (std::min)(chunkBytes, spanSizeBytes - cOff);
                 if (DualHashChunk4KUnchecked<false>(
                         basePtr + cOff, nullptr, cLen, a0, a1, a2, a3) != expectedChunkHashes[c]) {
                     return 0;
@@ -523,8 +525,8 @@ inline __declspec(noinline) int VerifySpanChunksAndHashSubSeh(
             }
         } else {
             for (UINT64 c = firstChunk; c <= lastChunk; ++c) {
-                const UINT64 cOff = c * kChunkBytes;
-                const UINT64 cLen = (std::min)(kChunkBytes, spanSizeBytes - cOff);
+                const UINT64 cOff = c * chunkBytes;
+                const UINT64 cLen = (std::min)(chunkBytes, spanSizeBytes - cOff);
                 if (HashChunk4KUnchecked(basePtr + cOff, cLen) != expectedChunkHashes[c]) {
                     return 0;
                 }
@@ -577,16 +579,21 @@ public:
     static constexpr size_t kIndexShardCount = 64u;
     static constexpr size_t kIndexSetsPerShard = 512u;
     static constexpr size_t kIndexWays = 4u;
-    static constexpr size_t kRegionShardCount = 256u;
-    static constexpr size_t kMaxRegionSpans = 8u;
+    static constexpr size_t kRegionShardCount = 512u;
+    static constexpr size_t kMaxRegionSpans = 16u;
     static constexpr size_t kMaxRegionDirtyIntervals = 8u;
     static constexpr UINT64 kMaxCoalescedSpanBytes = 65536ull;
     static constexpr UINT64 kDirtyMergeGapBytes = 4096ull;
     static constexpr uint16_t kMaxTrackedChunks = 16u; // 16 x 4 KiB = 64 KiB
+    static constexpr size_t kLargeSpanShardCount = 64u;
+    static constexpr size_t kMaxLargeSpansPerShard = 8u;
+    static constexpr UINT64 kLargeChunkBytes = 65536ull;
+    static constexpr uint16_t kMaxLargeChunks = 64u; // 64 x 64 KiB = 4 MiB
     static_assert((kIndexShardCount & (kIndexShardCount - 1u)) == 0u);
     static_assert((kIndexSetsPerShard & (kIndexSetsPerShard - 1u)) == 0u);
     static_assert((kIndexWays & (kIndexWays - 1u)) == 0u);
     static_assert((kRegionShardCount & (kRegionShardCount - 1u)) == 0u);
+    static_assert((kLargeSpanShardCount & (kLargeSpanShardCount - 1u)) == 0u);
 
     static UmaBufferSlabPool& Instance() noexcept
     {
@@ -748,10 +755,54 @@ public:
             }
         }
 
-        // 3) For non-shareable transient data, merge overlapping/adjacent dirty intervals in the
-        //    same 64 KiB region so sibling sub-views reuse a single coalesced dynamic upload.
+        // 2b) Multi-page (<= 4 MiB) static covering-span reuse (catches views > 64 KiB,
+        //     cross-64KiB-boundary views, and sub-slices inside large static geometry buffers).
+        if (!seenBeforeWithDifferentContent) {
+            LargeStaticSpan largeCover{};
+            if (FindLiveLargeStaticSpan(cpuAddr, copyBytes, alignBytes, largeCover)) {
+                const UINT64 relOff = cpuAddr - largeCover.baseAddr;
+                uint64_t subLo = 0ull;
+                uint64_t subHi = 0ull;
+                UmaBoundarySamples subSamples{};
+                const int chunkMatch = VerifySpanChunksAndHashSubSeh(
+                    largeCover.baseAddr, largeCover.sizeBytes,
+                    largeCover.chunkHashes.data(), largeCover.chunkCount,
+                    relOff, copyBytes, fullDigest,
+                    subLo, subHi, subSamples, kLargeChunkBytes);
+                if (chunkMatch == 1) {
+                    Microsoft::WRL::ComPtr<ID3D12Resource> hitRes;
+                    if (TryGrabLiveSlab(false, largeCover.slabIdx, largeCover.slabGen, hitRes)) {
+                        const UINT64 subSlabOffset = largeCover.slabOffset + relOff;
+                        InsertIndexEntry(shard, setIdx, key, IndexEntry{
+                            subSlabOffset, subLo, subHi, largeCover.slabGen, largeCover.slabIdx,
+                            false, true, false, subSamples});
+                        outResource = std::move(hitRes);
+                        outFirstElement = subSlabOffset / static_cast<UINT64>(elemBytes);
+                        if (xrayOn) {
+                            const INT64 dt = QueryPendDecQpcNow() - tSlabStart;
+                            xray.bufSlabCnt.fetch_add(1ull, std::memory_order_relaxed);
+                            xray.bufSlabLargeCovHitCnt.fetch_add(1ull, std::memory_order_relaxed);
+                            if (dt > 0LL) xray.bufSlabTicks.fetch_add(static_cast<UINT64>(dt), std::memory_order_relaxed);
+                        }
+                        return true;
+                    }
+                } else if (chunkMatch == 0) {
+                    seenBeforeWithDifferentContent = true;
+                }
+            }
+        }
+
+        // 3) Coalescing:
+        //    (a) For transient mutating data, merge overlapping/adjacent dirty intervals in the
+        //        same 64 KiB region so sibling sub-views share one coalesced dynamic upload.
+        //    (b) For static data in a 64 KiB region that already has a live static span (2nd+
+        //        sibling sub-view) or spans >= 16 KiB, promote to the full 64 KiB committed page
+        //        at 4 KiB+ alignment so subsequent power-of-2 sibling views hit covering reuse
+        //        with zero extra slab allocation or memcpy.
         UINT64 uploadAddr = cpuAddr;
         UINT64 uploadBytes = copyBytes;
+        UINT64 allocAlignBytes = alignBytes;
+        bool promotedCoarseStaticPage = false;
         if (seenBeforeWithDifferentContent && fitsSingleRegion) {
             UINT64 mergedStart = cpuAddr;
             UINT64 mergedEnd = cpuAddr + copyBytes;
@@ -770,6 +821,24 @@ public:
                     }
                 }
             }
+        } else if (!seenBeforeWithDifferentContent && fitsSingleRegion &&
+                   copyBytes < kMaxCoalescedSpanBytes &&
+                   (alignBytes & (alignBytes - 1ull)) == 0ull &&
+                   alignBytes <= kMaxCoalescedSpanBytes &&
+                   (cpuAddr & (alignBytes - 1ull)) == 0ull &&
+                   (copyBytes >= 16384ull || HasLiveStaticSpanInRegion(regionKey))) {
+            const UINT64 page64k = cpuAddr & ~0xFFFFull;
+            const auto pageProbe = QueryUmaRangeStateFastCached(
+                page64k, static_cast<size_t>(kMaxCoalescedSpanBytes));
+            if (pageProbe.readable) {
+                const UINT64 resolvedPage = pageProbe.cpuVa ? pageProbe.cpuVa : page64k;
+                if (resolvedPage == page64k) {
+                    uploadAddr = page64k;
+                    uploadBytes = kMaxCoalescedSpanBytes;
+                    allocAlignBytes = (std::max)(alignBytes, UINT64{4096ull});
+                    promotedCoarseStaticPage = true;
+                }
+            }
         }
 
         Microsoft::WRL::ComPtr<ID3D12Resource> slabRes;
@@ -780,7 +849,7 @@ public:
         bool useDynamicTier = seenBeforeWithDifferentContent;
         SlabWriterGuard writerGuard;
         const INT64 tAlloc0 = xrayOn ? QueryPendDecQpcNow() : 0LL;
-        if (!AllocateSlice(device, uploadBytes, alignBytes, useDynamicTier,
+        if (!AllocateSlice(device, uploadBytes, allocAlignBytes, useDynamicTier,
                            slabRes, slabMapped, allocOffset, allocSlabIdx, allocSlabGen, writerGuard)) {
             if (xrayOn) {
                 const INT64 now = QueryPendDecQpcNow();
@@ -799,15 +868,19 @@ public:
         uint64_t dHi = 0ull;
         UmaBoundarySamples samples{};
         std::array<uint64_t, kMaxTrackedChunks> chunkHashes{};
+        std::array<uint64_t, kMaxLargeChunks> largeChunkHashes{};
         uint16_t chunkCount = 0u;
-        const bool trackChunks = fitsSingleRegion && (uploadBytes <= kMaxCoalescedSpanBytes);
+        const bool trackSmallChunks = fitsSingleRegion && (uploadBytes <= kMaxCoalescedSpanBytes);
+        const bool trackLargeChunks = !trackSmallChunks && !useDynamicTier &&
+                                      (uploadBytes <= kMaxSlabBufferBytes);
         const bool hasDigest = CopyAndHashUmaToSlabSeh(
             uploadAddr, slabMapped + allocOffset, uploadBytes,
             subRelOffset, copyBytes, fullDigest,
             dLo, dHi, samples,
-            trackChunks ? chunkHashes.data() : nullptr,
-            trackChunks ? kMaxTrackedChunks : 0u,
-            chunkCount);
+            trackSmallChunks ? chunkHashes.data() : (trackLargeChunks ? largeChunkHashes.data() : nullptr),
+            trackSmallChunks ? kMaxTrackedChunks : (trackLargeChunks ? kMaxLargeChunks : 0u),
+            chunkCount,
+            trackLargeChunks ? kLargeChunkBytes : 4096ull);
         if (!hasDigest) {
             CopyUmaToSlab(uploadAddr, slabMapped + allocOffset, uploadBytes);
         }
@@ -817,6 +890,9 @@ public:
             if (tCopy1 > tCopy0) {
                 xray.bufSlabCopyTicks.fetch_add(static_cast<UINT64>(tCopy1 - tCopy0), std::memory_order_relaxed);
             }
+            if (promotedCoarseStaticPage) {
+                xray.bufSlabCoalescePromotes.fetch_add(1ull, std::memory_order_relaxed);
+            }
         }
 
         const UINT64 subSlabOffset = allocOffset + subRelOffset;
@@ -824,10 +900,14 @@ public:
             InsertIndexEntry(shard, setIdx, key, IndexEntry{
                 subSlabOffset, dLo, dHi, allocSlabGen, allocSlabIdx, useDynamicTier, true,
                 seenBeforeWithDifferentContent, samples});
-            if (trackChunks && chunkCount > 0u) {
+            if (trackSmallChunks && chunkCount > 0u) {
                 RecordUploadedSpan(
                     regionKey, uploadAddr, uploadBytes, allocOffset,
                     allocSlabGen, allocSlabIdx, useDynamicTier, chunkHashes, chunkCount);
+            } else if (trackLargeChunks && chunkCount > 0u) {
+                RecordLargeStaticSpan(
+                    uploadAddr, uploadBytes, allocOffset,
+                    allocSlabGen, allocSlabIdx, largeChunkHashes, chunkCount);
             }
         }
 
@@ -1076,6 +1156,22 @@ private:
         uint32_t dirtyCount = 0u;
     };
 
+    struct LargeStaticSpan {
+        UINT64 baseAddr = 0ull;
+        UINT64 sizeBytes = 0ull;
+        UINT64 slabOffset = 0ull;
+        uint64_t slabGen = 0ull;
+        uint32_t slabIdx = 0u;
+        uint16_t chunkCount = 0u;
+        std::array<uint64_t, kMaxLargeChunks> chunkHashes{};
+    };
+
+    struct LargeSpanShard {
+        SRWLOCK lock = SRWLOCK_INIT;
+        std::array<LargeStaticSpan, kMaxLargeSpansPerShard> spans{};
+        uint32_t nextSlot = 0u;
+    };
+
     static size_t HashIndexKey(const IndexKey& k) noexcept
     {
         return IndexKeyHash{}(k);
@@ -1146,13 +1242,92 @@ private:
             const UINT64 lastChunk = (relOff + copyBytes - 1ull) / kChunkBytes;
             const UINT64 checkEnd = (std::min)((lastChunk + 1ull) * kChunkBytes, sp.sizeBytes);
             const UINT64 checkBytes = checkEnd - (firstChunk * kChunkBytes);
-            if (checkBytes > (std::max)(copyBytes * 2ull, kChunkBytes)) {
+            if (checkBytes > (std::max)(copyBytes * 2ull, kChunkBytes * 2ull)) {
                 continue;
             }
             outSpan = sp;
             return true;
         }
         return false;
+    }
+
+    bool HasLiveStaticSpanInRegion(UINT64 regionKey) const noexcept
+    {
+        const RegionCoalesceShard& rShard = regionShards_[regionKey & (kRegionShardCount - 1u)];
+        SharedSrwLockGuard readGuard(const_cast<SRWLOCK&>(rShard.lock));
+        for (const UploadedSpan& sp : rShard.spans) {
+            if (sp.chunkCount != 0u && !sp.isDynamic && sp.regionKey == regionKey &&
+                IsSlabGenLive(false, sp.slabIdx, sp.slabGen)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool FindLiveLargeStaticSpan(UINT64 cpuAddr, UINT64 copyBytes, UINT64 alignBytes,
+                                 LargeStaticSpan& outSpan) const noexcept
+    {
+        const UINT64 curBucket = cpuAddr >> 20u;
+        for (UINT64 delta = 0ull; delta <= 1ull; ++delta) {
+            if (delta > curBucket) {
+                break;
+            }
+            const UINT64 bucket = curBucket - delta;
+            const LargeSpanShard& lShard = largeSpanShards_[bucket & (kLargeSpanShardCount - 1u)];
+            SharedSrwLockGuard readGuard(const_cast<SRWLOCK&>(lShard.lock));
+            for (size_t step = 0u; step < kMaxLargeSpansPerShard; ++step) {
+                const size_t slotIdx =
+                    (static_cast<size_t>(lShard.nextSlot) + kMaxLargeSpansPerShard - 1u - step) %
+                    kMaxLargeSpansPerShard;
+                const LargeStaticSpan& sp = lShard.spans[slotIdx];
+                if (sp.chunkCount == 0u || sp.sizeBytes < copyBytes) {
+                    continue;
+                }
+                if (cpuAddr < sp.baseAddr || (cpuAddr - sp.baseAddr) > (sp.sizeBytes - copyBytes)) {
+                    continue;
+                }
+                const UINT64 relOff = cpuAddr - sp.baseAddr;
+                if (((sp.slabOffset + relOff) % alignBytes) != 0ull) {
+                    continue;
+                }
+                if (!IsSlabGenLive(false, sp.slabIdx, sp.slabGen)) {
+                    continue;
+                }
+                const UINT64 firstChunk = relOff / kLargeChunkBytes;
+                const UINT64 lastChunk = (relOff + copyBytes - 1ull) / kLargeChunkBytes;
+                const UINT64 checkEnd = (std::min)((lastChunk + 1ull) * kLargeChunkBytes, sp.sizeBytes);
+                const UINT64 checkBytes = checkEnd - (firstChunk * kLargeChunkBytes);
+                if (checkBytes > (std::max)(copyBytes * 4ull, kLargeChunkBytes)) {
+                    continue;
+                }
+                outSpan = sp;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void RecordLargeStaticSpan(UINT64 baseAddr, UINT64 sizeBytes, UINT64 slabOffset,
+                               uint64_t slabGen, uint32_t slabIdx,
+                               const std::array<uint64_t, kMaxLargeChunks>& chunkHashes,
+                               uint16_t chunkCount) noexcept
+    {
+        const UINT64 bucket = baseAddr >> 20u;
+        LargeSpanShard& lShard = largeSpanShards_[bucket & (kLargeSpanShardCount - 1u)];
+        ExclusiveSrwLockGuard writeGuard(lShard.lock);
+        size_t targetSlot = static_cast<size_t>(lShard.nextSlot % kMaxLargeSpansPerShard);
+        for (size_t i = 0u; i < kMaxLargeSpansPerShard; ++i) {
+            const LargeStaticSpan& existing = lShard.spans[i];
+            if (existing.chunkCount == 0u ||
+                (existing.baseAddr == baseAddr && existing.sizeBytes == sizeBytes) ||
+                !IsSlabGenLive(false, existing.slabIdx, existing.slabGen)) {
+                targetSlot = i;
+                break;
+            }
+        }
+        lShard.spans[targetSlot] = LargeStaticSpan{
+            baseAddr, sizeBytes, slabOffset, slabGen, slabIdx, chunkCount, chunkHashes};
+        lShard.nextSlot = static_cast<uint32_t>((targetSlot + 1u) % kMaxLargeSpansPerShard);
     }
 
     void RecordUploadedSpan(UINT64 regionKey, UINT64 baseAddr, UINT64 sizeBytes,
@@ -1325,6 +1500,11 @@ private:
             rShard.nextSpanSlot = 0u;
             rShard.dirty = {};
             rShard.dirtyCount = 0u;
+        }
+        for (auto& lShard : largeSpanShards_) {
+            ExclusiveSrwLockGuard writeGuard(lShard.lock);
+            lShard.spans = {};
+            lShard.nextSlot = 0u;
         }
         for (auto& s : staticSlabs_) DetachSlabLocked(s, dropped);
         for (auto& s : dynamicSlabs_) DetachSlabLocked(s, dropped);
@@ -1818,6 +1998,7 @@ private:
     size_t activeDynamicSlab_ = 0u;
     std::array<IndexShard, kIndexShardCount> indexShards_{};
     std::array<RegionCoalesceShard, kRegionShardCount> regionShards_{};
+    std::array<LargeSpanShard, kLargeSpanShardCount> largeSpanShards_{};
 };
 
 void TrimUmaBufferSlabPoolForOwner(const void* ownerResolver, bool fullReset) noexcept
@@ -2002,7 +2183,15 @@ HRESULT ScarlettSrvBackingResolver::Decode(
     const UINT rawMapping = srv_backing::ReadU32(viewPtr, 0x08);
     const UINT mapping = srv_backing::SanitizeComponentMapping(rawMapping);
     const UINT64 titleAddr = srv_backing::ReadU64(viewPtr, 0x28);
+    auto& rawDecXray = srv_backing::GetPendDecXrayCounters();
+    const bool rawDecXrayOn = rawDecXray.enabled.load(std::memory_order_relaxed);
+    const INT64 tRawDec0 = rawDecXrayOn ? srv_backing::QueryPendDecQpcNow() : 0LL;
     const auto finishDecode = [&](HRESULT hr) noexcept -> HRESULT {
+        if (rawDecXrayOn) {
+            const INT64 dt = srv_backing::QueryPendDecQpcNow() - tRawDec0;
+            rawDecXray.decodeRawSrvCnt.fetch_add(1ull, std::memory_order_relaxed);
+            if (dt > 0LL) rawDecXray.decodeRawSrvTicks.fetch_add(static_cast<UINT64>(dt), std::memory_order_relaxed);
+        }
         if (FAILED(hr)) {
             RecordFailure();
         }
@@ -2433,7 +2622,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
     };
     const auto& prePeekHint = srv_backing::ThreadLocalBufferPrePeekHint();
     const bool hasMatchingPrePeek = prePeekHint.active && prePeekHint.titleAddr == titleAddr;
-    const UINT64 cachedBaseAliasAddr = hasMatchingPrePeek ? prePeekHint.aliasedAddr : 0ull;
+    UINT64 cachedBaseAliasAddr = hasMatchingPrePeek ? prePeekHint.aliasedAddr : 0ull;
     if (registry_ && !(hasMatchingPrePeek && !prePeekHint.peekHit)) {
         ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
         ScarlettResourceAddressRegistry::SpanMetadata peekMeta{};
@@ -2447,6 +2636,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
             peekHit = registry_->TryPeekAnyMetadata(titleAddr, peekMeta, D3D12_RESOURCE_DIMENSION_BUFFER);
             if (!peekHit) {
                 const UINT64 aliasedAddr = srv_backing::TranslateScarlettUmaAliasCached(titleAddr);
+                cachedBaseAliasAddr = aliasedAddr;
                 if (aliasedAddr != 0ull && aliasedAddr != titleAddr &&
                     registry_->TryPeekAnyMetadata(aliasedAddr, peekMeta, D3D12_RESOURCE_DIMENSION_BUFFER)) {
                     lookupBufAddr = aliasedAddr;
@@ -2675,9 +2865,16 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
             UINT64 sliceBytes = 0ull;
             UINT64 cpuWindowAddr = 0ull;
             const UINT64 preWindowAlias = (viewStartBytes == 0ull) ? cachedBaseAliasAddr : 0ull;
-            if (srv_backing::ProbeWindowedUmaBufferSpan(
-                    rawWindowAddr, elemBytes, 0ull,
-                    effectiveNumElems, sliceBytes, cpuWindowAddr, preWindowAlias)) {
+            const INT64 tProbe0 = xrayOn ? srv_backing::QueryPendDecQpcNow() : 0LL;
+            const bool spanProbedOk = srv_backing::ProbeWindowedUmaBufferSpan(
+                rawWindowAddr, elemBytes, 0ull,
+                effectiveNumElems, sliceBytes, cpuWindowAddr, preWindowAlias);
+            if (xrayOn) {
+                const INT64 dt = srv_backing::QueryPendDecQpcNow() - tProbe0;
+                xray.bufProbeCnt.fetch_add(1ull, std::memory_order_relaxed);
+                if (dt > 0LL) xray.bufProbeTicks.fetch_add(static_cast<UINT64>(dt), std::memory_order_relaxed);
+            }
+            if (spanProbedOk) {
                 Microsoft::WRL::ComPtr<ID3D12Resource> slabBuf;
                 UINT64 slabFirstElem = 0ull;
                 const UINT64 slabOwnerEpoch = umaTextureResolverEpoch_.load(std::memory_order_acquire);

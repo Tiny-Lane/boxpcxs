@@ -1011,6 +1011,50 @@ HRESULT UploadPlacedTextureMipRangeNow(
     return anyUploaded ? S_OK : S_FALSE;
 }
 
+HRESULT UploadNonZeroSubresourcesOnly(
+    ScarlettUmaUploader& uploader,
+    ID3D12Resource& dstTex,
+    const D3D12_RESOURCE_DESC& scarlettDesc,
+    const ScarlettTextureLayout& layout,
+    UINT64 srcBaseVa,
+    UINT startMip,
+    UINT endMipExclusive,
+    UINT& outMinUploadedMip,
+    bool& outUploadedAny) noexcept
+{
+    const UINT mipLevels = layout.mipLevels;
+    const UINT slices = layout.volume ? 1u : layout.slices;
+    if (srcBaseVa == 0ull || mipLevels == 0u || slices == 0u ||
+        startMip >= endMipExclusive || endMipExclusive > mipLevels) {
+        return E_INVALIDARG;
+    }
+    const void* srcPtr = reinterpret_cast<const void*>(static_cast<UINT_PTR>(srcBaseVa));
+    bool anyUploaded = false;
+    UINT minMip = UINT_MAX;
+    for (UINT s = 0u; s < slices; ++s) {
+        for (UINT m = startMip; m < endMipExclusive; ++m) {
+            const UINT sub = s * mipLevels + m;
+            const HRESULT hr = uploader.UploadTextureNow(
+                dstTex, scarlettDesc, srcPtr, D3D12_RESOURCE_STATE_COMMON,
+                /*skipIfAllZero=*/true, &layout, sub, 1u);
+            if (hr == S_OK) {
+                anyUploaded = true;
+                if (m < minMip) minMip = m;
+            } else if (hr == S_FALSE || hr == HRESULT_FROM_WIN32(ERROR_NOACCESS)) {
+                continue;
+            } else if (FAILED(hr)) {
+                return hr;
+            }
+        }
+    }
+    if (anyUploaded) {
+        outUploadedAny = true;
+        if (minMip < outMinUploadedMip) outMinUploadedMip = minMip;
+        return S_OK;
+    }
+    return S_FALSE;
+}
+
 PlacedUmaTextureRecheckRegistry& PlacedUmaTextureRecheckRegistry::Instance() noexcept
 {
     static auto* s_instance = new PlacedUmaTextureRecheckRegistry();
@@ -1375,6 +1419,35 @@ void RefreshFullRangeUmaTextureCoherency(
         HRESULT hr = E_FAIL;
         UINT uploadedMinMip = 0u;
         const bool isProdUploader = (reuploadFn == &ScarlettUmaUploader::UploadTextureCallback && reuploadCtx != nullptr);
+        // Protect neutral-gray-seeded zero array slices and zero mip tails on partially-populated
+        // textures until every slice & mip becomes non-zero.
+        if (isProdUploader && !cohEntry.uploaded &&
+            (cohEntry.resolvedScarlettDesc.MipLevels > 1u || cohEntry.resolvedScarlettDesc.DepthOrArraySize > 1u)) {
+            ScarlettTextureLayout sparseLayout{};
+            if (ComputeScarlettTextureLayout(cohEntry.resolvedScarlettDesc, sparseLayout) == S_OK &&
+                HasAnyZeroOrUnreadableMipOrSlice(sparseLayout, probeVa, 0u, sparseLayout.mipLevels)) {
+                if (cohEntry.hasDigest && curLo == cohEntry.digestLo && curHi == cohEntry.digestHi &&
+                    !forceReuploadOnDirty) {
+                    if ((curCohFrame && curCohFrame != cohEntry.lastCheckedFrame) ||
+                        (curXcrdapiEpoch != UINT64_MAX && curXcrdapiEpoch != cohEntry.xcrdapiWriteEpoch)) {
+                        UmaTextureCoherencyCache::Instance().NoteCheckedFrame(&tex, curCohFrame, curXcrdapiEpoch);
+                    }
+                    return;
+                }
+                UINT sparseMinMip = cohEntry.minUploadedMip;
+                bool sparseUploadedAny = false;
+                const HRESULT sparseHr = UploadNonZeroSubresourcesOnly(
+                    *static_cast<ScarlettUmaUploader*>(reuploadCtx), tex, cohEntry.resolvedScarlettDesc,
+                    sparseLayout, probeVa, 0u, sparseLayout.mipLevels, sparseMinMip, sparseUploadedAny);
+                if (SUCCEEDED(sparseHr)) {
+                    if (outReuploaded) *outReuploaded = sparseUploadedAny;
+                    UmaTextureCoherencyCache::Instance().UpdateIfPresent(
+                        &tex, true, curLo, curHi, sparseMinMip,
+                        /*uploaded=*/false, curCohFrame, curXcrdapiEpoch);
+                }
+                return;
+            }
+        }
         // Protect neutral-gray-seeded zero top mips on multi-mip textures whose top mips
         // have not been populated yet: upload ONLY [firstNonZeroMip .. mipLevels) and keep
         // minUploadedMip = firstNonZeroMip until mip 0 actually receives non-zero bytes.

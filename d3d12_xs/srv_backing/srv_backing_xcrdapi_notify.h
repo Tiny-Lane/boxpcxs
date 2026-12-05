@@ -780,4 +780,74 @@ inline bool FindFirstNonZeroCommittedBaseMip(
     return true;
 }
 
+// Returns true if ANY slice or coarser mip/tail in [startMip, endMipExclusive) is
+// unreadable or contains all-zero bytes (early-exiting on the first non-zero byte
+// of each populated subresource). Used before UploadTextureNow(..., skipZero=true)
+// so partially-populated Texture2DArray/Cube slices and zero mip-tails are pre-seeded
+// with neutral mid-gray instead of staying (0,0,0,0) in GPU VRAM.
+inline bool HasAnyZeroOrUnreadableMipOrSlice(
+    const ScarlettTextureLayout& layout,
+    UINT64 baseVa,
+    UINT startMip,
+    UINT endMipExclusive) noexcept
+{
+    if (baseVa == 0ull || layout.mipLevels == 0u || layout.totalSizeBytes == 0u ||
+        startMip >= layout.mipLevels) {
+        return false;
+    }
+    const UINT endMip = (std::min)(endMipExclusive, layout.mipLevels);
+    if (startMip >= endMip) {
+        return false;
+    }
+    const UINT slices = layout.volume ? 1u : (std::max)(1u, layout.slices);
+    const UINT nonTailEnd = (layout.firstTailMip < endMip) ? layout.firstTailMip : endMip;
+    for (UINT slice = 0u; slice < slices; ++slice) {
+        const size_t sliceOff = static_cast<size_t>(slice) * layout.arrayStrideBytes;
+        for (UINT m = startMip; m < nonTailEnd; ++m) {
+            const auto& mip = layout.mips[m];
+            const size_t subBytes = layout.SubresourceBytes(mip);
+            if (subBytes == 0u || mip.offsetBytes > layout.totalSizeBytes ||
+                sliceOff > layout.totalSizeBytes - mip.offsetBytes) {
+                return true;
+            }
+            const size_t off = sliceOff + mip.offsetBytes;
+            const size_t len = (std::min)(subBytes, layout.totalSizeBytes - off);
+            if (len == 0u || static_cast<UINT64>(off) > UINT64_MAX - baseVa) {
+                return true;
+            }
+            const auto probe = QueryUmaRangeStateFastCached(baseVa + static_cast<UINT64>(off), len);
+            if (!probe.readable) {
+                return true;
+            }
+            const UINT64 readVa = (probe.cpuVa != 0ull) ? probe.cpuVa : (baseVa + static_cast<UINT64>(off));
+            if (!ScanUmaSpanHasNonZeroBytesSeh(readVa, len)) {
+                return true;
+            }
+        }
+        if (nonTailEnd < endMip) {
+            // Check the packed mip tail for this slice once (firstTailMip owns the packed tail offset).
+            const UINT tailMipIdx = (startMip > nonTailEnd) ? startMip : nonTailEnd;
+            const auto& tailMip = layout.mips[tailMipIdx];
+            const size_t tailOff = sliceOff + tailMip.offsetBytes;
+            const size_t tailBytes = (layout.MinResidentBytes() > 0u)
+                ? layout.MinResidentBytes()
+                : layout.SubresourceBytes(tailMip);
+            if (tailBytes == 0u || tailOff >= layout.totalSizeBytes ||
+                static_cast<UINT64>(tailOff) > UINT64_MAX - baseVa) {
+                return true;
+            }
+            const size_t len = (std::min)(tailBytes, layout.totalSizeBytes - tailOff);
+            const auto probe = QueryUmaRangeStateFastCached(baseVa + static_cast<UINT64>(tailOff), len);
+            if (!probe.readable) {
+                return true;
+            }
+            const UINT64 readVa = (probe.cpuVa != 0ull) ? probe.cpuVa : (baseVa + static_cast<UINT64>(tailOff));
+            if (!ScanUmaSpanHasNonZeroBytesSeh(readVa, len)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace pc_compat::srv_backing

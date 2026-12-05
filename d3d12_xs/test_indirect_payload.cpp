@@ -68,6 +68,56 @@ static int TestPhase16DirectBindlessShadowSyncContracts(ID3D12Device* device, ID
         CHECK(epochs.knownBufWriteEpoch.load(std::memory_order_acquire) == k0 + 1ull);
         CHECK(epochs.directBufUavWriteEpoch.load(std::memory_order_acquire) == d0 + 1ull);
         CHECK(epochs.heapMaterializedEpoch.load(std::memory_order_acquire) == m0 + 1ull);
+
+        // Phase 18 per-list epoch isolation and once-per-list UMA prologue refresh state.
+        auto& tls = detail::direct_bindless_shadow_detail::GetTls();
+        const void* const listA = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x18A00001u));
+        const void* const listB = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x18B00002u));
+        auto* const trackedSrc = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x18C00003u));
+        auto* const untrackedSrc = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x18D00004u));
+        auto* const fakeShadow = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x18E00005u));
+        const auto savedListKey = tls.snapshot.listKey;
+        const auto savedRecGen = tls.snapshot.recGen;
+        const auto savedViewHeap = tls.snapshot.viewHeap;
+        const auto savedUniqueSrc = tls.snapshot.uniqueSrcResources;
+        tls.snapshot.listKey = listA;
+        tls.snapshot.recGen = 1ull;
+        tls.snapshot.viewHeap = reinterpret_cast<const ID3D12DescriptorHeap*>(static_cast<uintptr_t>(0x18F00006u));
+        tls.snapshot.uniqueSrcResources = {trackedSrc};
+
+        const uint64_t aKnown0 = detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listA, 1ull).localKnownEp;
+        const uint64_t aUav0 = detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listA, 1ull).localDirUavEp;
+        const uint64_t bKnown0 = detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listB, 1ull).localKnownEp;
+        const uint64_t bUav0 = detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listB, 1ull).localDirUavEp;
+
+        // Writing an untracked resource does not advance listA's localKnownEp.
+        detail::NoteListDirectBindlessKnownBufWrites(listA, 1ull, &untrackedSrc, 1u);
+        CHECK(detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listA, 1ull).localKnownEp == aKnown0);
+        // Writing a tracked shadow source advances listA only (listB unaffected).
+        detail::NoteListDirectBindlessKnownBufWrites(listA, 1ull, &trackedSrc, 1u);
+        CHECK(detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listA, 1ull).localKnownEp == aKnown0 + 1ull);
+        CHECK(detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listB, 1ull).localKnownEp == bKnown0);
+        // Direct UAV write advances listA's localDirUavEp only (listB unaffected).
+        detail::NoteListDirectBindlessBufUavWrite(listA, 1ull);
+        CHECK(detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listA, 1ull).localDirUavEp == aUav0 + 1ull);
+        CHECK(detail::direct_bindless_shadow_detail::GetOrCreateListWriteState(tls, listB, 1ull).localDirUavEp == bUav0);
+
+        // Once-per-list UMA prologue refresh sticky bit survives epoch change.
+        detail::direct_bindless_shadow_detail::RecordCleanDirectShadow(
+            tls, listA, 1ull, fakeShadow, trackedSrc, 16ull, 48ull, 100ull, /*umaRefreshed=*/true);
+        bool alreadyUma = false;
+        CHECK(detail::direct_bindless_shadow_detail::QueryCleanDirectShadow(
+            tls, listA, 1ull, fakeShadow, trackedSrc, 16ull, 48ull, 100ull, alreadyUma));
+        CHECK(alreadyUma);
+        alreadyUma = false;
+        CHECK(!detail::direct_bindless_shadow_detail::QueryCleanDirectShadow(
+            tls, listA, 1ull, fakeShadow, trackedSrc, 16ull, 48ull, 101ull, alreadyUma));
+        CHECK(alreadyUma);
+
+        tls.snapshot.listKey = savedListKey;
+        tls.snapshot.recGen = savedRecGen;
+        tls.snapshot.viewHeap = savedViewHeap;
+        tls.snapshot.uniqueSrcResources = savedUniqueSrc;
     }
 
     // 2. Real GPU batched unaligned shadow copy (+16B and +80B slices sharing the

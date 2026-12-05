@@ -1194,6 +1194,10 @@ public:
             std::lock_guard<std::mutex> lock(mirrorRoMutex_);
             return mirrorRoArmedCount_;
         }
+        uint64_t CbvRoArmedCount() const noexcept {
+            std::lock_guard<std::mutex> lock(cbvRoMutex_);
+            return cbvRoArmedCount_;
+        }
         void ClearLastSyncedTokenSig(UINT slot, bool invalidateMirrorRo = true) const noexcept {
             StoreLastSyncedTokenSig(slot, 0ull, false, invalidateMirrorRo);
         }
@@ -1664,6 +1668,19 @@ public:
 
         void DisarmMirrorRoGuardLocked() const noexcept;
 
+        struct DirectCbvCacheEntry {
+            UINT slot = 0u;
+            UINT64 titleAddr = 0ull;
+            UINT titleSize = 0u;
+            uint64_t prevHash = 0ull;
+            uint64_t cpuPage0 = 0ull;
+            uint64_t cpuPage1 = 0ull;
+            uint8_t singlePage = 0u;
+            uint8_t multiPage = 0u;
+        };
+
+        void DisarmCbvRoGuardLocked() const noexcept;
+
         ScarlettDescriptorBridge* owner_ = nullptr;
         uint64_t heapId_ = 0ull;
         D3D12_DESCRIPTOR_HEAP_TYPE type_{};
@@ -1714,6 +1731,7 @@ public:
         mutable std::array<CbvSnapshotPtr, kMaxRetiredCbvSnapshots> retiredCbvSnapshots_{};
         mutable uint32_t retiredCbvSnapshotCursor_ = 0u;
         mutable std::atomic<uint32_t> directTitleCbvCount_{0u};
+        mutable std::atomic<uint64_t> directTitleCbvTopologyEpoch_{1ull};
         void RetireCbvSnapshot(CbvSnapshotPtr oldSnapshot) const noexcept
         {
             if (!oldSnapshot) return;
@@ -1776,6 +1794,22 @@ public:
         mutable std::unique_ptr<std::atomic<uint64_t>[]> mirrorRoForceDirtyBits_;
         mutable std::atomic<std::atomic<uint64_t>*> mirrorRoForceDirtyBitsPtr_{nullptr};
         mutable UINT mirrorRoForceDirtyWords_ = 0u;
+        mutable std::mutex cbvRoMutex_;
+        mutable std::vector<DirectCbvCacheEntry> cbvSlotCache_;
+        mutable std::vector<UINT> cbvUnarmedSlotIndices_;
+        mutable uint64_t cbvSlotCacheTopologyEpoch_ = 0ull;
+        mutable std::unordered_map<uint64_t, MirrorRoBlockState> cbvRoPages_;
+        mutable uint64_t cbvRoLastFaultSeq_ = 0ull;
+        mutable uint64_t cbvRoVerifiedXmemGen_ = 0ull;
+        mutable uint64_t cbvRoFirstArmedPage_ = 0ull;
+        mutable uint64_t cbvRoLastArmedPage_ = 0ull;
+        mutable uint64_t cbvRoPeerFirstPage_ = 0ull;
+        mutable uint64_t cbvRoPeerLastPage_ = 0ull;
+        mutable uint64_t cbvRoArmedCount_ = 0ull;
+        mutable std::atomic<uint32_t> cbvRoActiveFlag_{0u};
+        mutable std::atomic<uint64_t> lastEmptyDefDrainEpoch_{0ull};
+        mutable std::atomic<uint64_t> lastEmptyDefDrainCount_{0ull};
+        mutable std::atomic<LONGLONG> lastEmptyDefDrainQpc_{0LL};
         mutable std::atomic<uint64_t> samplerMirrorHash0_{0ull};
         mutable std::atomic<uint64_t> samplerMirrorHash1_{0ull};
         mutable std::atomic<UINT> samplerMirrorHashSlots_{0u};
@@ -2956,6 +2990,7 @@ private:
         std::atomic<UINT64> xrayMirrorCbvCandidates{0ull};
         std::atomic<UINT64> xrayMirrorCbvRefreshed{0ull};
         std::atomic<UINT64> xrayMirrorCbvAliasHits{0ull};
+        std::atomic<UINT64> xrayMirrorCbvRoSkips{0ull};
         std::atomic<UINT64> xrayMirrorRebindTicks{0ull};
         std::atomic<UINT64> xrayMirrorPendTicks{0ull};
         std::atomic<UINT64> xrayMirrorDefDrainTicks{0ull};

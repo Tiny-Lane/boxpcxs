@@ -2003,6 +2003,7 @@ bool TryRecordTranslatedComputeOptimized(
         }
         if (pc_compat::translated_shader_cache::UsesDirectResourceHeapBufferRead(plan.cs.featureMask) &&
             descriptors && state.viewHeap) {
+            bool emittedGlobalUavBarrier = false;
             (void)translated_gfx_detail::SyncDirectBindlessReadOnlyBufferShadows(
                 self, self->recordingGeneration, desktop, descriptors, state.viewHeap,
                 [&](const pc_compat::ScarlettDescriptorBridge::UavShadowEntry& shadow, UINT64 copyBytes) noexcept {
@@ -2015,7 +2016,12 @@ bool TryRecordTranslatedComputeOptimized(
                 },
                 [&](ID3D12Resource* res) noexcept {
                     return self->computeRecording.RetainExternalObject(res);
-                });
+                },
+                &emittedGlobalUavBarrier);
+            if (emittedGlobalUavBarrier && self->indirectClampScratch) {
+                self->indirectClampScratch->NoteGlobalUavBarrierEmittedForGeneration(
+                    self->recordingGeneration, self->indirectClampBarrierEpoch);
+            }
         }
     }
     const UINT uavBarrierResCount = static_cast<UINT>(uavBarrierResources.size());
@@ -2177,10 +2183,11 @@ bool TryRecordTranslatedComputeOptimized(
             }
         }
         if (!uavBarrierResources.empty()) {
-            translated_gfx_detail::NoteDirectBindlessKnownBufWrite();
+            translated_gfx_detail::NoteListDirectBindlessKnownBufWrites(
+                self, self->recordingGeneration, uavBarrierResources.data(), uavBarrierResources.size());
         }
         if (hasUnknownBufferWrites) {
-            translated_gfx_detail::NoteDirectBindlessBufUavWrite();
+            translated_gfx_detail::NoteListDirectBindlessBufUavWrite(self, self->recordingGeneration);
         }
         // Do not call InvalidateUnknownWrites() for direct-bindless buffer UAVs:
         // unknownWriteEpoch_ invalidates unrelated read-only shadow copies in

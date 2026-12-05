@@ -972,7 +972,14 @@ static void CheckUnalignedRawShadowGpuParity() {
     const auto createListX = std::bit_cast<CreateListXFn>(devVt[0x248 / sizeof(FARPROC)]);
 
     void* const lazyUavMem = ::VirtualAlloc(nullptr, 65536u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    CHECK(lazyUavMem != nullptr);
+    void* const staticCoalesceMem = ::VirtualAlloc(nullptr, 256u * 1024u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(lazyUavMem != nullptr && staticCoalesceMem != nullptr);
+    {
+        auto* words = static_cast<uint32_t*>(staticCoalesceMem);
+        for (uint32_t i = 0u; i < (256u * 1024u) / sizeof(uint32_t); ++i) {
+            words[i] = 0xC0A10000u | i;
+        }
+    }
 
     {
         ComPtr<ID3D12CommandAllocator> alloc;
@@ -1513,11 +1520,75 @@ static void CheckUnalignedRawShadowGpuParity() {
             }
         }
 
+        // Pass 5 (Phase 18): UmaBufferSlabPool coarse 64 KiB static page promotion + multi-page
+        // (128 KiB) LargeStaticSpan covering-span reuse across sibling & cross-64KiB-boundary views.
+        {
+            auto writeRawBufSlice = [&](UINT slot, UINT64 byteOffset, UINT64 spanBytes) {
+                D3D12_RESOURCE_DESC rbd{};
+                rbd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                rbd.Width = spanBytes;
+                rbd.Height = 1u;
+                rbd.DepthOrArraySize = 1u;
+                rbd.MipLevels = 1u;
+                rbd.Format = DXGI_FORMAT_UNKNOWN;
+                rbd.SampleDesc = {1u, 0u};
+                rbd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                alignas(8) uint8_t rawView[64u]{};
+                D3D12_SHADER_RESOURCE_VIEW_DESC rsrv{};
+                rsrv.Format = DXGI_FORMAT_R32_TYPELESS;
+                rsrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                rsrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                rsrv.Buffer = {0ull, static_cast<UINT>(spanBytes / 4ull), 0u, D3D12_BUFFER_SRV_FLAG_RAW};
+                const UINT64 va = reinterpret_cast<UINT64>(staticCoalesceMem) + byteOffset;
+                std::memcpy(rawView, &rsrv, sizeof(rsrv));
+                std::memcpy(rawView + 0x28u, &va, sizeof(va));
+                writeSrvX(rawDev, &rbd, rawView, visCpuAt(slot).ptr);
+            };
+            // Slots 9, 10, 11 share page 0 (slot 10 promotes page 0 to 64 KiB, slot 11 hits cover).
+            // Slot 12 uploads a 128 KiB multi-page span [64K..192K), slot 13 straddles the 128K boundary.
+            writeRawBufSlice(9u, 0ull, 1024ull);
+            writeRawBufSlice(10u, 4096ull, 1024ull);
+            writeRawBufSlice(11u, 16384ull, 1024ull);
+            writeRawBufSlice(12u, 65536ull, 131072ull);
+            writeRawBufSlice(13u, 65536ull + 61440ull, 8192ull);
+
+            struct SliceExpect { UINT slot; uint32_t firstDwordIdx; UINT64 fenceTarget; };
+            const SliceExpect checks[] = {
+                {9u, 0u, 10ull},
+                {10u, 1024u, 11ull},
+                {11u, 4096u, 12ull},
+                {12u, 16384u, 13ull},
+                {13u, 16384u + 15360u, 14ull},
+            };
+            for (const auto& c : checks) {
+                CHECK(SUCCEEDED(alloc->Reset()));
+                CHECK(SUCCEEDED(clReset(rawList, alloc.Get(), nullptr)));
+                clSetHeaps(rawList, 1u, &visHeapArg);
+                clSetRoot(rawList, rootSig.Get());
+                clSetPso(rawList, psoRaw.Get());
+                clSetTable(rawList, 0u, visGpuAt(c.slot));
+                clSetTable(rawList, 1u, visGpuAt(1u));
+                clDispatch(rawList, 1u, 1u, 1u);
+                clBarrier(rawList, 1u, &uavBarrier);
+                clCopyBuf(rawList, rbBuf.Get(), 0ull, outBuf.Get(), 0ull, kOutBytes);
+                CHECK(SUCCEEDED(clClose(rawList)));
+                execLists(queueUnk.Get(), 1u, execArr);
+                CHECK(SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), c.fenceTarget)));
+                CHECK(SUCCEEDED(pc_compat::WaitForFenceProgress(fence.Get(), c.fenceTarget, 5000u)));
+                std::vector<uint32_t> words;
+                readbackWords(words);
+                for (uint32_t k = 0u; k < 16u; ++k) {
+                    CHECK(words[k] == (0xC0A10000u | (c.firstDwordIdx + k)));
+                }
+            }
+        }
+
         clRelease(rawList);
     }
 
     CHECK(devRelease(rawDev) == 0u);
     CHECK(::VirtualFree(lazyUavMem, 0u, MEM_RELEASE) != FALSE);
+    CHECK(::VirtualFree(staticCoalesceMem, 0u, MEM_RELEASE) != FALSE);
     std::puts("PASS: real-GPU unaligned raw/raw-twin & 12B typed buffer SRV shadows read exact live source bytes");
 }
 
@@ -1720,6 +1791,7 @@ static void CheckNeutralGrayGpuParity() {
     void* npPtr = nullptr;
     void* npPlacedPtr = nullptr;
     void* smallPtr = nullptr;
+    void* bc5TailZeroPtr = nullptr;
 
     {
         ComPtr<ID3D12CommandAllocator> alloc;
@@ -1907,7 +1979,8 @@ static void CheckNeutralGrayGpuParity() {
 
         auto writeRawTex2dSrv = [&](UINT slot, DXGI_FORMAT resFmt, UINT width, UINT height,
                                     UINT16 mips, UINT64 titleAddr,
-                                    DXGI_FORMAT viewFmt = DXGI_FORMAT_UNKNOWN) {
+                                    DXGI_FORMAT viewFmt = DXGI_FORMAT_UNKNOWN,
+                                    UINT mostDetailedMip = 0u) {
             D3D12_RESOURCE_DESC rdesc{};
             rdesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
             rdesc.Width = width;
@@ -1922,7 +1995,7 @@ static void CheckNeutralGrayGpuParity() {
             srv.Format = (viewFmt != DXGI_FORMAT_UNKNOWN) ? viewFmt : resFmt;
             srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            srv.Texture2D = {0u, mips, 0u, 0.0f};
+            srv.Texture2D = {mostDetailedMip, static_cast<UINT>(mips) - mostDetailedMip, 0u, 0.0f};
             std::memcpy(rawView, &srv, sizeof(srv));
             std::memcpy(rawView + 0x28u, &titleAddr, sizeof(titleAddr));
             writeSrvX(rawDev, &rdesc, rawView, visCpuAt(slot).ptr);
@@ -2411,6 +2484,57 @@ static void CheckNeutralGrayGpuParity() {
             assertNeutralGrayRgb("small_multimip_zero_head_BC7_recheck", vals);
         }
 
+        // 11) Phase 18: 256x256 9-mip BC5_UNORM texture with populated mip 0 (RG=255) and
+        //     all-zero coarser mips/tail [1..8]: verifies HasAnyZeroOrUnreadableMipOrSlice
+        //     pre-seeds neutral gray before UploadTextureNow(skipZero=true) so mip 0 reads real
+        //     pixels while distant mip 4 reads neutral mid-gray RG (128,128), NEVER (0,0) green.
+        {
+            D3D12_RESOURCE_DESC bc5Desc{};
+            bc5Desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            bc5Desc.Width = 256ull;
+            bc5Desc.Height = 256u;
+            bc5Desc.DepthOrArraySize = 1u;
+            bc5Desc.MipLevels = 9u;
+            bc5Desc.Format = DXGI_FORMAT_BC5_UNORM;
+            bc5Desc.SampleDesc = {1u, 0u};
+            bc5Desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            bc5Desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            pc_compat::ScarlettTextureLayout bc5Layout{};
+            CHECK(pc_compat::ComputeScarlettTextureLayout(bc5Desc, bc5Layout) == S_OK);
+            CHECK(!bc5Layout.mips[0].inMipTail && bc5Layout.mips[0].offsetBytes > 0u);
+            const size_t bc5AllocBytes = (bc5Layout.totalSizeBytes + 65535u) & ~size_t{65535u};
+            bc5TailZeroPtr = ::VirtualAlloc(nullptr, bc5AllocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            CHECK(bc5TailZeroPtr != nullptr);
+
+            // Populate ONLY mip 0 [mips[0].offsetBytes .. totalSizeBytes) with solid-max BC5 blocks.
+            static constexpr uint8_t kBc5Max[16u] = {
+                0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+                0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+            auto* dst = static_cast<uint8_t*>(bc5TailZeroPtr);
+            for (size_t off = bc5Layout.mips[0].offsetBytes; off + 16u <= bc5Layout.totalSizeBytes; off += 16u) {
+                std::memcpy(dst + off, kBc5Max, 16u);
+            }
+
+            const UINT bc5Mip0Slot = nextSlot++;
+            const UINT bc5Mip4Slot = nextSlot++;
+            writeRawTex2dSrv(bc5Mip0Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
+                             reinterpret_cast<UINT64>(bc5TailZeroPtr), DXGI_FORMAT_UNKNOWN, 0u);
+            writeRawTex2dSrv(bc5Mip4Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
+                             reinterpret_cast<UINT64>(bc5TailZeroPtr), DXGI_FORMAT_UNKNOWN, 4u);
+            uint32_t vals[7]{};
+            runSample(bc5Mip0Slot, vals);
+            if (!(vals[0] >= 250u && vals[1] >= 250u)) {
+                std::fprintf(stderr, "CheckNeutralGrayGpuParity[bc5_zero_tail_mip0]: rg=(%u,%u)\n", vals[0], vals[1]);
+            }
+            CHECK(vals[0] >= 250u && vals[1] >= 250u);
+
+            runSample(bc5Mip4Slot, vals);
+            if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
+                std::fprintf(stderr, "CheckNeutralGrayGpuParity[bc5_zero_tail_mip4]: rg=(%u,%u)\n", vals[0], vals[1]);
+            }
+            CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
+        }
+
         clRelease(rawList);
     }
 
@@ -2423,6 +2547,7 @@ static void CheckNeutralGrayGpuParity() {
     CHECK(::VirtualFree(npPlacedPtr, 0u, MEM_RELEASE) != FALSE);
     CHECK(::VirtualFree(npPtr, 0u, MEM_RELEASE) != FALSE);
     CHECK(::VirtualFree(smallPtr, 0u, MEM_RELEASE) != FALSE);
+    CHECK(::VirtualFree(bc5TailZeroPtr, 0u, MEM_RELEASE) != FALSE);
     std::puts("PASS: real-GPU neutral mid-gray placeholders, deferred textures, committed-zero/partial-zero BC streaming, and MEM_RESERVE tails eliminate YCbCr green");
 }
 
@@ -2443,6 +2568,36 @@ static void CheckPhase14DecodeAndResidencyHelpers() {
     CHECK(probeStraddle.readable && probeStraddle.state == MEM_COMMIT &&
           probeStraddle.cpuVa == commitVa + 4096ull);
     const auto probeRes = srv_backing::QueryUmaRangeStateFastCached(reserveVa, 128u * 1024u);
+    // Verify Phase 18 HasAnyZeroOrUnreadableMipOrSlice detects zero array slices and zero mip tails.
+    {
+        D3D12_RESOURCE_DESC arrDesc{};
+        arrDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        arrDesc.Width = 128ull;
+        arrDesc.Height = 128u;
+        arrDesc.DepthOrArraySize = 4u;
+        arrDesc.MipLevels = 8u;
+        arrDesc.Format = DXGI_FORMAT_BC7_UNORM;
+        arrDesc.SampleDesc = {1u, 0u};
+        arrDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        ScarlettTextureLayout arrLay{};
+        CHECK(ComputeScarlettTextureLayout(arrDesc, arrLay) == S_OK && arrLay.slices == 4u);
+        const size_t arrBytes = (arrLay.totalSizeBytes + 65535u) & ~size_t{65535u};
+        void* const arrMem = ::VirtualAlloc(nullptr, arrBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(arrMem != nullptr);
+        const UINT64 arrVa = reinterpret_cast<UINT64>(arrMem);
+        // Only slice 0 populated -> slice 1..3 zero -> must return true.
+        std::memset(arrMem, 0x55, arrLay.arrayStrideBytes);
+        CHECK(srv_backing::HasAnyZeroOrUnreadableMipOrSlice(arrLay, arrVa, 0u, arrLay.mipLevels));
+        // All 4 slices populated -> must return false.
+        std::memset(arrMem, 0x55, arrLay.totalSizeBytes);
+        CHECK(!srv_backing::HasAnyZeroOrUnreadableMipOrSlice(arrLay, arrVa, 0u, arrLay.mipLevels));
+        // Zero ONLY slice 2's packed mip tail -> must return true.
+        const size_t s2TailOff = 2u * arrLay.arrayStrideBytes + arrLay.mips[arrLay.firstTailMip].offsetBytes;
+        const size_t tailLen = arrLay.MinResidentBytes() ? arrLay.MinResidentBytes() : arrLay.SubresourceBytes(arrLay.mips[arrLay.firstTailMip]);
+        std::memset(static_cast<uint8_t*>(arrMem) + s2TailOff, 0, tailLen);
+        CHECK(srv_backing::HasAnyZeroOrUnreadableMipOrSlice(arrLay, arrVa, 0u, arrLay.mipLevels));
+        CHECK(::VirtualFree(arrMem, 0u, MEM_RELEASE) != FALSE);
+    }
     CHECK(!probeRes.readable);
     const auto physSpan = srv_backing::QueryDirectPhysicalSpanCached(commitVa, 4096u);
     CHECK(!physSpan.Valid());

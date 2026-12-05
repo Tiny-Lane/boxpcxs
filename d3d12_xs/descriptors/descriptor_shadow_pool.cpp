@@ -330,12 +330,46 @@ void ScarlettDescriptorBridge::Heap::DisarmMirrorRoGuardLocked() const noexcept
     mirrorRoForceDirtyWords_ = 0u;
 }
 
+void ScarlettDescriptorBridge::Heap::DisarmCbvRoGuardLocked() const noexcept
+{
+    constexpr uint64_t kRoPageBytes = 65536ull;
+    if (!cbvRoPages_.empty() && cbvRoArmedCount_ > 0ull && !pool_core::IsProcessShuttingDown()) {
+        auto& roGuard = ScarlettReadOnlyPageGuard::SharedInstance();
+        for (auto& kv : cbvRoPages_) {
+            auto& blk = kv.second;
+            if (blk.armed == 0u) continue;
+            if (blk.primaryPage >= 0x10000ull) {
+                roGuard.DisarmRange(blk.primaryPage, kRoPageBytes);
+            }
+            if (blk.peerPage >= 0x10000ull && blk.peerPage != blk.primaryPage) {
+                roGuard.DisarmRange(blk.peerPage, kRoPageBytes);
+            }
+            blk.armed = 0u;
+        }
+    }
+    cbvRoPages_.clear();
+    cbvSlotCache_.clear();
+    cbvUnarmedSlotIndices_.clear();
+    cbvSlotCacheTopologyEpoch_ = 0ull;
+    cbvRoArmedCount_ = 0ull;
+    cbvRoFirstArmedPage_ = 0ull;
+    cbvRoLastArmedPage_ = 0ull;
+    cbvRoPeerFirstPage_ = 0ull;
+    cbvRoPeerLastPage_ = 0ull;
+    cbvRoVerifiedXmemGen_ = 0ull;
+    cbvRoActiveFlag_.store(0u, std::memory_order_release);
+}
+
 ScarlettDescriptorBridge::Heap::~Heap()
 {
     if (owner_) owner_->Unregister(this);
     {
         std::lock_guard<std::mutex> roLock(mirrorRoMutex_);
         DisarmMirrorRoGuardLocked();
+    }
+    {
+        std::lock_guard<std::mutex> cbvLock(cbvRoMutex_);
+        DisarmCbvRoGuardLocked();
     }
     if (liveStrideBuffer_ && liveStrideMapped_.load(std::memory_order_acquire) != nullptr) {
         std::unique_lock<std::mutex> strideLock;

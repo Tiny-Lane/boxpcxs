@@ -129,8 +129,8 @@ inline bool QueryUmaPageCached(
         INT64 cpuDelta = 0ll;
         DWORD state = 0u;
     };
-    static constexpr size_t kSlots64k = 512u;
-    static constexpr size_t kSlots4k = 256u;
+    static constexpr size_t kSlots64k = 4096u;
+    static constexpr size_t kSlots4k = 1024u;
     static thread_local std::array<Entry, kSlots64k> s_cache64k{};
     static thread_local std::array<Entry, kSlots4k> s_cache4k{};
 
@@ -282,7 +282,7 @@ inline mapped_identity::DirectPhysicalSpan QueryDirectPhysicalSpanCached(
         uint64_t mappingGen = 0ull;
         mapped_identity::DirectPhysicalSpan span{};
     };
-    static constexpr size_t kSlots = 64u;
+    static constexpr size_t kSlots = 256u;
     static thread_local std::array<Slot, kSlots> s_cache{};
     const UINT64 h = (titleVa ^ (static_cast<UINT64>(bytes) * 0x9E3779B185EBCA87ull));
     Slot& s = s_cache[static_cast<size_t>((h >> 4u) ^ (h >> 16u)) & (kSlots - 1u)];
@@ -303,13 +303,15 @@ struct PendDecXrayCounters {
     std::atomic<bool> enabled{false};
     std::atomic<UINT64> lastFlushTickMs{0ull};
     std::atomic<UINT64> srvTotalCnt{0ull}, srvTotalTicks{0ull};
+    std::atomic<UINT64> decodeRawSrvCnt{0ull}, decodeRawSrvTicks{0ull};
     std::atomic<UINT64> unalignCnt{0ull}, unalignTicks{0ull};
     std::atomic<UINT64> bufRegCnt{0ull}, bufRegTicks{0ull};
+    std::atomic<UINT64> bufProbeCnt{0ull}, bufProbeTicks{0ull};
     std::atomic<UINT64> bufSlabCnt{0ull}, bufSlabTicks{0ull};
-    std::atomic<UINT64> bufSlabExHitCnt{0ull}, bufSlabCovHitCnt{0ull}, bufSlabMissCnt{0ull};
+    std::atomic<UINT64> bufSlabExHitCnt{0ull}, bufSlabCovHitCnt{0ull}, bufSlabLargeCovHitCnt{0ull}, bufSlabMissCnt{0ull};
     std::atomic<UINT64> bufSlabMissNoEntry{0ull}, bufSlabMissDeadSlab{0ull};
     std::atomic<UINT64> bufSlabMissSampleDiff{0ull}, bufSlabMissDigestDiff{0ull};
-    std::atomic<UINT64> bufSlabStaticSlabsUsed{0ull}, bufSlabDynDetached{0ull};
+    std::atomic<UINT64> bufSlabStaticSlabsUsed{0ull}, bufSlabDynDetached{0ull}, bufSlabCoalescePromotes{0ull};
     std::atomic<UINT64> bufSlabAllocTicks{0ull}, bufSlabCopyTicks{0ull};
     std::atomic<UINT64> bufUpCnt{0ull}, bufUpTicks{0ull}, bufUpHitCnt{0ull};
     std::atomic<UINT64> bufTagCnt{0ull}, bufTagTicks{0ull};
@@ -371,24 +373,26 @@ inline void FlushPendDecXrayFileIfDue(bool force = false) noexcept
     const auto cnt = [&](const std::atomic<UINT64>& a) noexcept -> unsigned long long {
         return static_cast<unsigned long long>(a.load(std::memory_order_relaxed));
     };
-    char buf[1280]{};
+    char buf[1536]{};
     const int n = std::snprintf(
         buf, sizeof(buf),
-        "[pc_compat][pend_dec_xray] srv(tot=%.2fms/%llu unal=%.2fms/%llu "
-        "bufReg=%.2fms/%llu bufSlab=%.2fms/%llu[ex=%llu cov=%llu miss=%llu"
-        "(noEnt=%llu dead=%llu samp=%llu dig=%llu) statSlabs=%llu dynDet=%llu alloc=%.2fms copy=%.2fms] "
+        "[pc_compat][pend_dec_xray] srv(tot=%.2fms/%llu rawDec=%.2fms/%llu unal=%.2fms/%llu "
+        "bufReg=%.2fms/%llu bufPrb=%.2fms/%llu bufSlab=%.2fms/%llu[ex=%llu cov=%llu lcov=%llu miss=%llu"
+        "(noEnt=%llu dead=%llu samp=%llu dig=%llu) statSlabs=%llu dynDet=%llu prom=%llu alloc=%.2fms copy=%.2fms] "
         "bufUp=%.2fms/%llu[hit=%llu] bufTag=%.2fms/%llu "
         "texReg=%.2fms/%llu texDef=%.2fms/%llu texImm=%.2fms/%llu texPh=%.2fms/%llu "
         "ensNat=%.2fms/%llu recon=%.2fms/%llu) "
         "uav(tot=%.2fms/%llu fastBuf=%llu mat=%.2fms/%llu shd=%.2fms/%llu recon=%.2fms/%llu)\n",
         ms(c.srvTotalTicks), cnt(c.srvTotalCnt),
+        ms(c.decodeRawSrvTicks), cnt(c.decodeRawSrvCnt),
         ms(c.unalignTicks), cnt(c.unalignCnt),
         ms(c.bufRegTicks), cnt(c.bufRegCnt),
+        ms(c.bufProbeTicks), cnt(c.bufProbeCnt),
         ms(c.bufSlabTicks), cnt(c.bufSlabCnt),
-        cnt(c.bufSlabExHitCnt), cnt(c.bufSlabCovHitCnt), cnt(c.bufSlabMissCnt),
+        cnt(c.bufSlabExHitCnt), cnt(c.bufSlabCovHitCnt), cnt(c.bufSlabLargeCovHitCnt), cnt(c.bufSlabMissCnt),
         cnt(c.bufSlabMissNoEntry), cnt(c.bufSlabMissDeadSlab),
         cnt(c.bufSlabMissSampleDiff), cnt(c.bufSlabMissDigestDiff),
-        cnt(c.bufSlabStaticSlabsUsed), cnt(c.bufSlabDynDetached),
+        cnt(c.bufSlabStaticSlabsUsed), cnt(c.bufSlabDynDetached), cnt(c.bufSlabCoalescePromotes),
         ms(c.bufSlabAllocTicks), ms(c.bufSlabCopyTicks),
         ms(c.bufUpTicks), cnt(c.bufUpCnt), cnt(c.bufUpHitCnt),
         ms(c.bufTagTicks), cnt(c.bufTagCnt),

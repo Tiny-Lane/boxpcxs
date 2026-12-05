@@ -1035,16 +1035,16 @@ bool TryDecodeUnalignedGpuStructuredBufferSrv(
         outResult.encodedStride = encStride;
         return true;
     };
-    const auto acquireShadow = [&](UINT64 span, ComPtr<ID3D12Resource>& outSh,
+    const auto acquireShadow = [&](UINT64 allocSpan, UINT64 copySpan, ComPtr<ID3D12Resource>& outSh,
                                    pc_compat::ScarlettDescriptorBridge::UavShadowEntry& outUavSh) noexcept -> bool {
         outSh.Reset(); outUavSh = {};
         if (!isReadback && self->descriptors &&
-            self->descriptors->AcquireUnalignedRawBufferShadow(resolved.native.Get(), totalStartBytes, span, false, outSh)) {
+            self->descriptors->AcquireUnalignedRawBufferShadow(resolved.native.Get(), totalStartBytes, allocSpan, false, outSh)) {
             outUavSh = pc_compat::ScarlettDescriptorBridge::BuildBufferRangeShadowEntry(
-                outSh, resolved.native.Get(), totalStartBytes, span, true);
+                outSh, resolved.native.Get(), totalStartBytes, copySpan, true);
             return true;
         }
-        return !isGpuWrittenLazy() && titleStartAddr != 0ull && StageUnalignedRawCpuUploadShadow(self, titleStartAddr, span, outSh);
+        return !isGpuWrittenLazy() && titleStartAddr != 0ull && StageUnalignedRawCpuUploadShadow(self, titleStartAddr, copySpan, outSh);
     };
 
     if (isTyped) {
@@ -1052,7 +1052,7 @@ bool TryDecodeUnalignedGpuStructuredBufferSrv(
             !SupportsTypedBufferSrvFormat(*self->desktop.Get(), viewFmt)) return false;
         ComPtr<ID3D12Resource> shRes;
         pc_compat::ScarlettDescriptorBridge::UavShadowEntry shEntry{};
-        if (!acquireShadow(viewSpanBytes, shRes, shEntry)) return false;
+        if (!acquireShadow(viewSpanBytes, viewSpanBytes, shRes, shEntry)) return false;
         D3D12_SHADER_RESOURCE_VIEW_DESC d{viewFmt, D3D12_SRV_DIMENSION_BUFFER, sanitizedMapping, {}};
         d.Buffer = {0ull, numElements, 0u, D3D12_BUFFER_SRV_FLAG_NONE};
         return finishSrv(std::move(shRes), d, pc_compat::ScarlettDescriptorBridge::EncodeBufferStride(viewFmt, 0u, false), std::move(shEntry));
@@ -1069,24 +1069,30 @@ bool TryDecodeUnalignedGpuStructuredBufferSrv(
         }
         ComPtr<ID3D12Resource> shRes;
         pc_compat::ScarlettDescriptorBridge::UavShadowEntry shEntry{};
-        if (!acquireShadow(elemCount * typedElemBytes, shRes, shEntry)) return false;
+        const UINT64 typedSpanBytes = elemCount * typedElemBytes;
+        if (!acquireShadow(typedSpanBytes, typedSpanBytes, shRes, shEntry)) return false;
         d.Buffer = {0ull, static_cast<UINT>(elemCount), 0u, D3D12_BUFFER_SRV_FLAG_NONE};
         return finishSrv(std::move(shRes), d, enc, std::move(shEntry));
     }
 
-    const UINT64 rawSpanBytes = isStridedTyped ? (std::min)(viewSpanBytes & ~3ull, UINT64{UINT_MAX} * 4ull) : viewSpanBytes;
-    if (!rawSpanBytes || (rawSpanBytes & 3ull) || (rawSpanBytes / 4ull) > UINT_MAX) return false;
+    const UINT64 maxRawBytes = UINT64{UINT_MAX} * 4ull;
+    const UINT64 copySpanBytes = (std::min)(viewSpanBytes, maxRawBytes);
+    const UINT64 paddedRawSpanBytes = (copySpanBytes <= maxRawBytes - 3ull)
+        ? ((copySpanBytes + 3ull) & ~3ull)
+        : (copySpanBytes & ~3ull);
+    if (!copySpanBytes || !paddedRawSpanBytes || (paddedRawSpanBytes / 4ull) > UINT_MAX) return false;
+    const bool needsPaddedShadow = (copySpanBytes & 3ull) != 0ull;
     const UINT encodedStride = isRaw
         ? pc_compat::ScarlettDescriptorBridge::EncodeBufferStride(DXGI_FORMAT_R32_TYPELESS, 0u, true)
         : pc_compat::ScarlettDescriptorBridge::EncodeBufferStride(isStridedTyped ? viewFmt : DXGI_FORMAT_UNKNOWN, strideBytes, false);
-    if ((totalStartBytes & 15ull) != 0ull || isReadback) {
+    if ((totalStartBytes & 15ull) != 0ull || needsPaddedShadow || isReadback) {
         ComPtr<ID3D12Resource> shRes;
         pc_compat::ScarlettDescriptorBridge::UavShadowEntry shEntry{};
-        if (!acquireShadow(rawSpanBytes, shRes, shEntry)) return false;
-        return finishSrv(std::move(shRes), pc_compat::MakeOffsetZeroRawSrvDesc(rawSpanBytes, sanitizedMapping), encodedStride, std::move(shEntry));
+        if (!acquireShadow(paddedRawSpanBytes, copySpanBytes, shRes, shEntry)) return false;
+        return finishSrv(std::move(shRes), pc_compat::MakeOffsetZeroRawSrvDesc(paddedRawSpanBytes, sanitizedMapping), encodedStride, std::move(shEntry));
     }
     D3D12_SHADER_RESOURCE_VIEW_DESC rawDesc{DXGI_FORMAT_R32_TYPELESS, D3D12_SRV_DIMENSION_BUFFER, sanitizedMapping, {}};
-    rawDesc.Buffer = {totalStartBytes / 4ull, static_cast<UINT>(rawSpanBytes / 4ull), 0u, D3D12_BUFFER_SRV_FLAG_RAW};
+    rawDesc.Buffer = {totalStartBytes / 4ull, static_cast<UINT>(paddedRawSpanBytes / 4ull), 0u, D3D12_BUFFER_SRV_FLAG_RAW};
     return finishSrv(std::move(resolved.native), rawDesc, encodedStride);
 }
 
