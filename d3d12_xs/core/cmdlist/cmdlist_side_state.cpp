@@ -3083,14 +3083,39 @@ struct BufferAliasTarget {
     UINT64 ovBytes = 0ull;
 };
 
+struct AliasWriteWindow {
+    UINT64 begin = UINT64_MAX;
+    UINT64 end = 0ull;
+
+    bool Empty() const noexcept { return begin >= end; }
+    bool Covers(UINT64 width) const noexcept { return begin == 0ull && end >= width; }
+    AliasWriteWindow ClipTo(UINT64 width) const noexcept {
+        return {(std::min)(begin, width), (std::min)(end, width)};
+    }
+};
+
+AliasWriteWindow GetAliasWriteWindow(
+    std::span<const ComputeBufferAliasWriter> writers, const ID3D12Resource* source) noexcept
+{
+    // The enclosing range limits lookups. Each writer's original bounds
+    // still control the copies and conflict checks after lookup.
+    AliasWriteWindow window{};
+    for (const auto& writer : writers) {
+        if (writer.resource != source || writer.begin >= writer.end) continue;
+        if (writer.end == UINT64_MAX) return {0ull, UINT64_MAX};
+        window.begin = (std::min)(window.begin, writer.begin);
+        window.end = (std::max)(window.end, writer.end);
+    }
+    return window;
+}
+
 using BufferAliasReadView = pc_compat::ScarlettResourceAddressRegistry::BufferAliasReadView;
 
 // Combine only proven physical intersections with the registrations that cover
 // each VA. A scoped registry reader supplies the same operation on the slow path.
 HRESULT ResolveBufferAliasTargets(
     const pc_compat::ScarlettResourceAddressRegistry& registry, const BufferAliasReadView* view,
-    UINT64 titleBase,
-    UINT64 effectiveBytes,
+    UINT64 titleBase, AliasWriteWindow window,
     const ID3D12Resource* excludeNative,
     std::span<const XMemCompatPhysicalAliasSpan> spans,
     std::vector<BufferAliasTarget>& targets) noexcept
@@ -3127,10 +3152,11 @@ try
         }
         return S_OK;
     };
-    HRESULT hr = collect(0ull, titleBase, effectiveBytes);
+    HRESULT hr = collect(window.begin, titleBase + window.begin, window.end - window.begin);
     if (FAILED(hr)) return hr;
     for (const auto& span : spans) {
-        hr = collect(span.sourceOffset, span.aliasVa, span.bytes);
+        // XMem offsets are relative to the query start.
+        hr = collect(window.begin + span.sourceOffset, span.aliasVa, span.bytes);
         if (FAILED(hr)) return hr;
     }
     return S_OK;
@@ -3169,12 +3195,11 @@ void MergeEquivalentBufferAliasTargets(std::vector<BufferAliasTarget>& targets) 
 // ERROR_RETRY discards an observation made across registry or XMem changes.
 HRESULT CollectBufferAliasTargets(
     const pc_compat::ScarlettResourceAddressRegistry& registry,
-    UINT64 titleBase, UINT64 effectiveBytes, const ID3D12Resource* excludeNative,
+    UINT64 titleBase, AliasWriteWindow window, const ID3D12Resource* excludeNative,
     UINT64 expectedRegistryEpoch, UINT64 expectedXmemMapGen, BufferAliasScratch& aliasScratch,
     std::vector<BufferAliasTarget>& targets) noexcept
 {
-    if (titleBase < 0x10000ull || effectiveBytes == 0ull ||
-        effectiveBytes > UINT64_MAX - titleBase) {
+    if (titleBase < 0x10000ull || window.Empty() || window.end > UINT64_MAX - titleBase) {
         return E_INVALIDARG;
     }
     const auto snapshotMatches = [&]() noexcept {
@@ -3183,10 +3208,11 @@ HRESULT CollectBufferAliasTargets(
                pc_compat::mapped_identity::MappingGeneration() == expectedXmemMapGen;
     };
     if (!snapshotMatches()) return HRESULT_FROM_WIN32(ERROR_RETRY);
-    const HRESULT captureHr = aliasScratch.Capture(titleBase, effectiveBytes, expectedXmemMapGen);
+    const HRESULT captureHr = aliasScratch.Capture(
+        titleBase + window.begin, window.end - window.begin, expectedXmemMapGen);
     if (FAILED(captureHr)) return captureHr;
 
-    const HRESULT resolveHr = ResolveBufferAliasTargets(registry, nullptr, titleBase, effectiveBytes,
+    const HRESULT resolveHr = ResolveBufferAliasTargets(registry, nullptr, titleBase, window,
         excludeNative, aliasScratch.ObservedSpans(), targets);
     if (SUCCEEDED(resolveHr) && !snapshotMatches()) {
         targets.clear();
@@ -4089,6 +4115,8 @@ struct ComputeAliasSnapshot {
     struct WriterBindings {
         size_t begin = 0u;
         size_t size = 0u;
+        AliasWriteWindow window{};
+        bool hasOtherBindings = false;
     };
     const BufferAliasReadView& registry;
     std::vector<WriterBindings> writerBindings;
@@ -4111,13 +4139,18 @@ struct ComputeAliasSnapshot {
             if (FAILED(hr)) return hr;
             auto& range = writerBindings[i];
             range.begin = bindings.size();
+            range.window = GetAliasWriteWindow(writers.subspan(i), source);
+            // A binding clipped out of the source window can still be a peer.
+            range.hasOtherBindings = sourceBindings.size() > 1u;
             for (const auto& meta : sourceBindings) {
                 const UINT64 bytes = BufferAliasSourceWidth(meta);
-                if (bytes == 0ull) continue;
-                if (bytes > UINT64_MAX - meta.baseAddress) return E_INVALIDARG;
+                const auto queryWindow = range.window.ClipTo(bytes);
+                if (queryWindow.Empty()) continue;
+                if (queryWindow.end > UINT64_MAX - meta.baseAddress) return E_INVALIDARG;
                 if (queries.size() == UINT32_MAX) return E_OUTOFMEMORY;
                 bindings.push_back(meta);
-                queries.push_back({meta.baseAddress, static_cast<SIZE_T>(bytes)});
+                queries.push_back({meta.baseAddress + queryWindow.begin,
+                    static_cast<SIZE_T>(queryWindow.end - queryWindow.begin)});
                 ++range.size;
             }
         }
@@ -4208,6 +4241,9 @@ HRESULT BuildComputeUavAliasPlan(
                 list, source, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen))) {
             continue;
         }
+        const auto window = snapshot ? snapshot->writerBindings[i].window
+                                     : GetAliasWriteWindow(writers.subspan(i), source);
+        if (window.Empty()) continue;
         pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
         const auto noAliasForList = [&](bool checkEpochs) noexcept {
             if (!snapshot) {
@@ -4243,6 +4279,8 @@ HRESULT BuildComputeUavAliasPlan(
         // A newest-token cache entry only represents the complete source when
         // it is the resource's sole registration.
         const bool cacheable = !snapshot && !meta.hasOtherNativeBindings;
+        const bool coversAllBindings = std::all_of(sourceBindings.begin(), sourceBindings.end(),
+            [&](const auto& binding) { return window.Covers(BufferAliasSourceWidth(binding)); });
         const auto* cacheHit = cacheable ? tls.bufferAliasMetaCache.Lookup(
             source, meta.token, bufMutEpoch, curXmemMapGen) : nullptr;
         if (cacheHit) {
@@ -4262,14 +4300,17 @@ HRESULT BuildComputeUavAliasPlan(
         if (!resolvedFromCache) {
             // When several live VAs project this native resource, inspect their
             // intersections too. Equal GPU offsets need no propagation.
-            const auto* const excluded = sourceBindings.size() > 1u ? nullptr : source;
+            const bool hasOtherBindings = snapshot ? snapshot->writerBindings[i].hasOtherBindings
+                                                   : meta.hasOtherNativeBindings;
+            const auto* const excluded = hasOtherBindings ? nullptr : source;
             for (size_t j = 0u; j < sourceBindings.size(); ++j) {
                 const auto& binding = sourceBindings[j];
-                const UINT64 spanBytes = BufferAliasSourceWidth(binding);
+                const auto queryWindow = window.ClipTo(BufferAliasSourceWidth(binding));
+                if (queryWindow.Empty()) continue;
                 const HRESULT collectHr = snapshot
-                    ? ResolveBufferAliasTargets(registry, &snapshot->registry, binding.baseAddress, spanBytes,
+                    ? ResolveBufferAliasTargets(registry, &snapshot->registry, binding.baseAddress, queryWindow,
                         excluded, snapshot->SpansForBinding(i, j), targets)
-                    : CollectBufferAliasTargets(registry, binding.baseAddress, spanBytes,
+                    : CollectBufferAliasTargets(registry, binding.baseAddress, queryWindow,
                         excluded, bufMutEpoch, curXmemMapGen, tls.aliasScratch, targets);
                 if (FAILED(collectHr)) {
                     failure = {"collect-targets", current};
@@ -4278,7 +4319,9 @@ HRESULT BuildComputeUavAliasPlan(
             }
             MergeEquivalentBufferAliasTargets(targets);
         }
-        if (cacheable && !resolvedFromCache) {
+        // Both caches describe all registrations of a resource. A narrow
+        // observation must not suppress a later write outside its window.
+        if (cacheable && coversAllBindings && !resolvedFromCache) {
             BufferAliasMetaCache::Entry cached{};
             cached.srcNative = source;
             cached.srcToken = meta.token;
@@ -4305,7 +4348,7 @@ HRESULT BuildComputeUavAliasPlan(
         }
 
         if (targets.empty()) {
-            noAliasForList(true);
+            if (coversAllBindings) noAliasForList(true);
             continue;
         }
         const auto sourceHeapClass = QueryHeapTransitionClassCached(source, side);

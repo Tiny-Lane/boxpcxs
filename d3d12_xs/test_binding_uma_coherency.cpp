@@ -10006,6 +10006,11 @@ static int TestPhase26RootRefreshAndOverlappingBufferAliases(bool rootLookupOnly
         compatList->resourceRegistry = reg;
         const ComputeBufferAliasWriter writerRange{writer, writerOffset, writerOffset + kChildBytes};
         std::vector<ComputeBufferAliasCopy> copies;
+        if (writer == parentBuf.Get()) {
+            const ComputeBufferAliasWriter isolated{writer, 0ull, sizeof(UINT32)};
+            if (FAILED(PrepareComputeUavCrossAliasCopies(compatList.get(), std::span(&isolated, 1u), copies)) ||
+                !copies.empty()) return false;
+        }
         if (FAILED(PrepareComputeUavCrossAliasCopies(compatList.get(), std::span(&writerRange, 1u), copies))) {
             return false;
         }
@@ -10207,6 +10212,14 @@ static int TestPhase26MultiWriterAliases()
             std::puts("FAIL: PHASE26-MULTI same native at mismatched offsets must reject the write");
             return 1;
         }
+    }
+    // The parent's first DWORD has no peers. Later writes in this same
+    // recording hit the aliased child range, with all generations unchanged.
+    const ComputeBufferAliasWriter isolated{parent.Get(), 0ull, sizeof(UINT32)};
+    if (FAILED(PrepareComputeUavCrossAliasCopies(list.get(), std::span(&isolated, 1u), copies, &failure)) ||
+        !copies.empty() || failure.reason) {
+        std::puts("FAIL: PHASE26-MULTI writes outside the child span must have no alias copies");
+        return 1;
     }
     if (PrepareComputeUavCrossAliasCopies(list.get(), ambiguous, copies, &failure) != DXGI_ERROR_UNSUPPORTED ||
         !copies.empty() || !failure.reason || std::strcmp(failure.reason, "destination-writer") != 0 ||
