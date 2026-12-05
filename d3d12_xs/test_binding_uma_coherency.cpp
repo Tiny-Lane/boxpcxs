@@ -3756,11 +3756,45 @@ static int TestPhysicalSrvBacking()
     }
     const D3D12_RANGE noWrite{0, 0};
     readback->Unmap(0, &noWrite);
-    if (map(a, pages, nullptr) != a || map(b, pages, nullptr) != b ||
+    if (map(a, pages, nullptr) != a || map(b, pages, nullptr) != b) return 2;
+
+    // Put the same physical page at two offsets of one title registration.
+    // This must be diagnosed even when there is no second registered object.
+    constexpr UINT64 pageBytes = 65536ull;
+    constexpr UINT64 nativeOffset = 3ull * pageBytes;
+    auto* const secondPage = a + pageBytes / sizeof(*a);
+    if (map(a, 1u, pfns) != a || map(secondPage, 1u, pfns) != secondPage ||
+        FAILED(list->Reset(allocator.Get(), nullptr))) return 2;
+    {
+        using namespace pc_compat::d3d12_internal;
+        auto registry = pc_compat::ScarlettResourceAddressRegistry::Create();
+        auto projection = registry->RegisterProjectedBuffer(
+            reinterpret_cast<UINT64>(a), 2ull * pageBytes, oldA.resource.Get(), nativeOffset);
+        auto nativeList = list;
+        std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> recorder(
+            new ScarlettCommandList(std::move(nativeList), allocator.Get(), false, nullptr),
+            &ScarlettCommandList::Release);
+        recorder->resourceRegistry = registry;
+        const ComputeBufferAliasWriter writer{
+            oldA.resource.Get(), nativeOffset + sizeof(UINT32), nativeOffset + 2u * sizeof(UINT32)};
+        ComputeBufferAliasFailure failure{};
+        std::vector<ComputeBufferAliasCopy> copies;
+        exact = exact && projection.Valid() &&
+            PrepareComputeUavCrossAliasCopies(recorder.get(), std::span(&writer, 1u), copies, &failure) ==
+                DXGI_ERROR_UNSUPPORTED && copies.empty() && failure.reason &&
+            std::strcmp(failure.reason, "same-native-offset-conflict") == 0 &&
+            failure.peer.resource == oldA.resource.Get() &&
+            failure.peer.begin == writer.begin + pageBytes && failure.peer.end == writer.end + pageBytes;
+    }
+    if (map(a, pages, nullptr) != a ||
         !VirtualFree(a, 0, MEM_RELEASE) || !VirtualFree(b, 0, MEM_RELEASE) ||
         !freePages(2 * pages, pfns)) return 2;
-    if (!exact) return 1;
+    if (!exact) {
+        std::puts("FAIL: physical SRV readback or same-resource PFN overlap");
+        return 1;
+    }
     std::puts("PASS: 2 x 4 MiB physical SRVs share 4 MiB GPU backing; mutation and A-B-A remap, 12 MiB exact GPU readback");
+    std::puts("PASS: repeated PFN in one projected buffer reports the exact conflicting native offsets");
     return 0;
 }
 
@@ -10209,6 +10243,8 @@ static int TestPhase26MultiWriterAliases()
 
     constexpr UINT64 kChildOffset = 64ull * 1024ull;
     constexpr UINT64 kChildBytes = 64ull * 1024ull;
+    constexpr UINT64 kSiblingNativeOffset = kChildOffset;
+    constexpr UINT64 kChildNativeOffset = 2ull * kChildOffset;
     constexpr UINT32 kFirstValue = 0x26A12345u;
     constexpr UINT32 kSecondValue = 0x26B45678u;
     constexpr UINT32 kThirdValue = 0x26C789ABu;
@@ -10234,8 +10270,8 @@ static int TestPhase26MultiWriterAliases()
     }
     ComPtr<ID3D12Resource> parent, sibling, child;
     if (FAILED(CreateDefaultBuffer(device.Get(), kChildOffset + kChildBytes, true, parent)) ||
-        FAILED(CreateDefaultBuffer(device.Get(), kChildBytes, true, sibling)) ||
-        FAILED(CreateDefaultBuffer(device.Get(), kChildBytes, false, child))) {
+        FAILED(CreateDefaultBuffer(device.Get(), kSiblingNativeOffset + kChildBytes, true, sibling)) ||
+        FAILED(CreateDefaultBuffer(device.Get(), kChildNativeOffset + kChildBytes, false, child))) {
         std::puts("FAIL: PHASE26-MULTI create alias buffers");
         return 1;
     }
@@ -10251,9 +10287,13 @@ static int TestPhase26MultiWriterAliases()
     const auto parentDesc = parent->GetDesc();
     if (FAILED(pc_compat::ScarlettResource::Wrap(parent.Get(), titleVa, kTitleBytes, true,
             IID_PPV_ARGS(&parentProxy), registry, &parentDesc))) return 1;
-    auto siblingReg = registry->Register(titleVa + kChildOffset, kChildBytes, sibling.Get());
-    auto childReg = registry->Register(titleVa + kChildOffset, kChildBytes, child.Get());
-    if (!siblingReg.Valid() || !childReg.Valid()) {
+    const UINT64 childTitleVa = titleVa + kChildOffset;
+    // One projection names the parent's existing bytes. The other backings
+    // store those same guest bytes at independent native offsets.
+    auto parentSliceReg = registry->RegisterProjectedBuffer(childTitleVa, kChildBytes, parent.Get(), kChildOffset);
+    auto siblingReg = registry->RegisterProjectedBuffer(childTitleVa, kChildBytes, sibling.Get(), kSiblingNativeOffset);
+    auto childReg = registry->RegisterProjectedBuffer(childTitleVa, kChildBytes, child.Get(), kChildNativeOffset);
+    if (!parentSliceReg.Valid() || !siblingReg.Valid() || !childReg.Valid()) {
         std::puts("FAIL: PHASE26-MULTI register title alias ranges");
         return 1;
     }
@@ -10340,8 +10380,9 @@ static int TestPhase26MultiWriterAliases()
     }
     // The parent's first DWORD has no peers. Later writes in this same
     // recording hit the aliased child range, with all generations unchanged.
-    const ComputeBufferAliasWriter isolated{parent.Get(), 0ull, sizeof(UINT32)};
-    if (FAILED(PrepareComputeUavCrossAliasCopies(list.get(), std::span(&isolated, 1u), copies, &failure)) ||
+    const ComputeBufferAliasWriter isolated[]{{parent.Get(), 0ull, sizeof(UINT32)},
+                                               {sibling.Get(), 0ull, sizeof(UINT32)}};
+    if (FAILED(PrepareComputeUavCrossAliasCopies(list.get(), isolated, copies, &failure)) ||
         !copies.empty() || failure.reason) {
         std::puts("FAIL: PHASE26-MULTI writes outside the child span must have no alias copies");
         return 1;
@@ -10358,7 +10399,7 @@ static int TestPhase26MultiWriterAliases()
     const ComputeBufferAliasWriter disjoint[]{
         {parent.Get(), kChildOffset, kChildOffset + sizeof(UINT32)},
         {parent.Get(), kChildOffset + sizeof(UINT32), kChildOffset + 2u * sizeof(UINT32)},
-        {sibling.Get(), 2u * sizeof(UINT32), 3u * sizeof(UINT32)},
+        {sibling.Get(), kSiblingNativeOffset + 2u * sizeof(UINT32), kSiblingNativeOffset + 3u * sizeof(UINT32)},
         {parent.Get(), kChildOffset + 3u * sizeof(UINT32), kChildOffset + 4u * sizeof(UINT32)}};
     if (FAILED(PrepareComputeUavCrossAliasCopies(list.get(), disjoint, copies, &failure)) ||
         copies.empty() || failure.reason) {
@@ -10366,7 +10407,8 @@ static int TestPhase26MultiWriterAliases()
         return 1;
     }
     const auto childPrefix = std::find_if(copies.begin(), copies.end(), [&](const auto& copy) {
-        return copy.source == parent.Get() && copy.destination.Get() == child.Get() && copy.dstOffset == 0ull;
+        return copy.source == parent.Get() && copy.destination.Get() == child.Get() &&
+            copy.dstOffset == kChildNativeOffset;
     });
     if (childPrefix == copies.end() || childPrefix->srcOffset != kChildOffset ||
         childPrefix->bytes != 2u * sizeof(UINT32)) {
@@ -10403,11 +10445,12 @@ static int TestPhase26MultiWriterAliases()
     PropagateSelectiveComputeUavCrossAliases(list.get(), copies);
 
     ID3D12Resource* const readers[]{parent.Get(), sibling.Get(), child.Get()};
+    constexpr UINT64 offsets[]{kChildOffset, kSiblingNativeOffset, kChildNativeOffset};
     constexpr UINT64 kReadBytes = 4u * sizeof(UINT32);
     for (size_t i = 0u; i < std::size(readers); ++i) {
         auto barrier = MakeTransitionBarrier(readers[i], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
         native->ResourceBarrier(1u, &barrier);
-        native->CopyBufferRegion(readback.Get(), i * kReadBytes, readers[i], i == 0u ? kChildOffset : 0ull, kReadBytes);
+        native->CopyBufferRegion(readback.Get(), i * kReadBytes, readers[i], offsets[i], kReadBytes);
         std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
         native->ResourceBarrier(1u, &barrier);
     }
@@ -10430,7 +10473,7 @@ static int TestPhase26MultiWriterAliases()
         std::puts("FAIL: PHASE26-MULTI both GPU writers must survive in all three backings");
         return 1;
     }
-    std::puts("PASS: PHASE26-MULTI both GPU writers survive with a newer Map binding on the parent");
+    std::puts("PASS: PHASE26-MULTI both GPU writers survive with projected offsets and a newer Map binding");
     return 0;
 }
 

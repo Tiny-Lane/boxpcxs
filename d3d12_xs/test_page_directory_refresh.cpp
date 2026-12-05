@@ -1255,7 +1255,9 @@ int main(int argc, char** argv) {
     config.maxArenaPages = 4;
     config.defaultViewWindowBytes = 4 * pageBytes;
     auto ranges = std::make_shared<ScarlettAddressRangeTable>();
-    CHECK(SUCCEEDED(directory.Initialize(device.Get(), {}, ranges, &journal, config)));
+    auto registry = ScarlettResourceAddressRegistry::Create();
+    CHECK(registry);
+    CHECK(SUCCEEDED(directory.Initialize(device.Get(), registry, ranges, &journal, config)));
 
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -1725,8 +1727,6 @@ int main(int argc, char** argv) {
         CHECK(tracker.GetRangeSnapshot(native.Get(), written, whole) == S_FALSE && written.empty() && !whole);
         CHECK(tracker.QueryWriteEpoch(native.Get()) == 0u);
         std::puts("PASS: 1024 GPU-written ranges preserve CPU-owned gaps and merge only adjacent writes");
-        auto registry = ScarlettResourceAddressRegistry::Create();
-        CHECK(registry);
         ComPtr<ID3D12Resource> proxy;
         CHECK(SUCCEEDED(ScarlettResource::Wrap(native.Get(), titleVa, nativeDesc.Width, true,
             IID_PPV_ARGS(proxy.GetAddressOf()), registry)));
@@ -1845,14 +1845,16 @@ int main(int argc, char** argv) {
         CHECK(directory.PrepareSubmissionUpload(qd.Type, aliasUpload, &noArenaPages) == S_OK);
         ComPtr<ID3D12Fence> aliasFence;
         CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&aliasFence))));
-        const auto waitAlias = [&](ID3D12CommandList* cmd, uint64_t value) {
+        UINT64 aliasFenceValue = 0ull;
+        const auto waitAlias = [&](ID3D12CommandList* cmd) {
+            const UINT64 value = ++aliasFenceValue;
             queue->ExecuteCommandLists(1, &cmd);
             if (FAILED(queue->Signal(aliasFence.Get(), value))) return false;
             const auto start = GetTickCount64();
             while (aliasFence->GetCompletedValue() < value && GetTickCount64() - start < 10000) Sleep(1);
             return aliasFence->GetCompletedValue() == value && SUCCEEDED(device->GetDeviceRemovedReason());
         };
-        CHECK(aliasUpload.list && waitAlias(aliasUpload.list.Get(), 1));
+        CHECK(aliasUpload.list && waitAlias(aliasUpload.list.Get()));
         CHECK(SUCCEEDED(allocatorB->Reset()));
         CHECK(SUCCEEDED(listB->Reset(allocatorB.Get(), nullptr)));
         barrier.Transition.pResource = directory.DirectoryGpuResourceForTesting();
@@ -1867,7 +1869,7 @@ int main(int argc, char** argv) {
         listB->ResourceBarrier(1, &barrier);
         listB->CopyBufferRegion(readback.Get(), 2 * sizeof(PageDirectoryEntry),
             native.Get(), aliasEntry.byteOffsetInCopy, 2 * sizeof(uint32_t));
-        CHECK(SUCCEEDED(listB->Close()) && waitAlias(listB.Get(), 2));
+        CHECK(SUCCEEDED(listB->Close()) && waitAlias(listB.Get()));
         void* aliasData = nullptr;
         CHECK(SUCCEEDED(readback->Map(0, nullptr, &aliasData)) && aliasData);
         PageDirectoryEntry gpuEntries[2]{};
@@ -1883,6 +1885,74 @@ int main(int argc, char** argv) {
         CHECK(directory.SnapshotStats().titleBufferCopyCount + 1 == copiesBeforeAlias);
         CHECK(!directory.UnregisterTitleBuffer(native.Get()));
         std::puts("PASS: explicit VA subrange aliases share one native raw UAV; GPU directory and native data readback exact");
+
+        // Resolve an interior title page through the registry while leaving the
+        // neighboring native pages outside the registered title extent.
+        Allocation projectedTitle;
+        for (uintptr_t va = 0x1b10000000ull; va < 0x1b20000000ull && !projectedTitle.ptr; va += 0x1000000ull) {
+            projectedTitle.ptr = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(va),
+                3 * pageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        }
+        CHECK(projectedTitle.ptr);
+        const uint64_t projectedVa = reinterpret_cast<uint64_t>(projectedTitle.ptr);
+        const uint64_t projectedPage = projectedVa / pageBytes;
+        auto projectedDesc = nativeDesc;
+        projectedDesc.Width = 4 * pageBytes;
+        ComPtr<ID3D12Resource> projectedNative;
+        CHECK(SUCCEEDED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE,
+            &projectedDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&projectedNative))));
+        auto projection = registry->RegisterProjectedBuffer(
+            projectedVa, 2 * pageBytes, projectedNative.Get(), pageBytes);
+        CHECK(projection.Valid());
+        CHECK(directory.MapPage(projectedPage + 1, false));
+        CHECK(!directory.MapPage(projectedPage + 2, false));
+        PageDirectoryEntry projectedEntry{};
+        CHECK(directory.LookupPageEntry(projectedPage + 1, projectedEntry));
+        CHECK(projectedEntry.byteOffsetInCopy == 2 * pageBytes);
+        CHECK(translated_shader_cache::IsPageDirectoryEntryReadOnly(projectedEntry.copyIndexAndFlags));
+
+        ScarlettTranslatedPageDirectory::SubmissionUpload projectedUpload;
+        CHECK(directory.PrepareSubmissionUpload(qd.Type, projectedUpload, &noArenaPages) == S_OK);
+        CHECK(projectedUpload.list && waitAlias(projectedUpload.list.Get()));
+        const UINT64 nativeWriteOffsets[]{pageBytes - sizeof(uint32_t), 2 * pageBytes, 3 * pageBytes};
+        CHECK(SUCCEEDED(allocatorB->Reset()));
+        CHECK(SUCCEEDED(listB->Reset(allocatorB.Get(), nullptr)));
+        barrier.Transition.pResource = projectedNative.Get();
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        listB->ResourceBarrier(1, &barrier);
+        for (UINT i = 0u; i < std::size(nativeWriteOffsets); ++i) {
+            listB->CopyBufferRegion(projectedNative.Get(), nativeWriteOffsets[i], gpuWriteSource.Get(),
+                i * sizeof(uint32_t), sizeof(uint32_t));
+        }
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        listB->ResourceBarrier(1, &barrier);
+        barrier.Transition.pResource = directory.DirectoryGpuResourceForTesting();
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+        listB->ResourceBarrier(1, &barrier);
+        listB->CopyBufferRegion(readback.Get(), 0, barrier.Transition.pResource,
+            (projectedPage + 1) * sizeof(PageDirectoryEntry), sizeof(gpuEntries));
+        const UINT64 nativeReadOffsets[]{
+            nativeWriteOffsets[0], projectedEntry.byteOffsetInCopy, nativeWriteOffsets[2]};
+        for (UINT i = 0u; i < std::size(nativeReadOffsets); ++i) {
+            listB->CopyBufferRegion(readback.Get(), sizeof(gpuEntries) + i * sizeof(uint32_t),
+                projectedNative.Get(), nativeReadOffsets[i], sizeof(uint32_t));
+        }
+        CHECK(SUCCEEDED(listB->Close()) && waitAlias(listB.Get()));
+        CHECK(SUCCEEDED(readback->Map(0, nullptr, &aliasData)) && aliasData);
+        uint32_t projectedReadback[std::size(nativeWriteOffsets)]{};
+        std::memcpy(gpuEntries, aliasData, sizeof(gpuEntries));
+        std::memcpy(projectedReadback, static_cast<const uint8_t*>(aliasData) + sizeof(gpuEntries),
+            sizeof(projectedReadback));
+        readback->Unmap(0, &noWrite);
+        CHECK(std::memcmp(&gpuEntries[0], &projectedEntry, sizeof(projectedEntry)) == 0);
+        CHECK(gpuEntries[1].copyIndexAndFlags == 0u && gpuEntries[1].byteOffsetInCopy == 0u);
+        CHECK(std::memcmp(projectedReadback, snapshots, sizeof(projectedReadback)) == 0);
+        projection.Reset();
+        CHECK(directory.UnregisterTitleBufferBinding(projectedNative.Get(), projectedVa));
+        CHECK(!directory.MapPage(projectedPage + 1, false));
+        std::puts("PASS: registry projection preserves the second page GPU address and both neighboring canaries");
 
         // Optional cross-DLL regression; the xmem build is independent of
         // this smoke target. Keep the module loaded for cached bridge pointers.
@@ -2053,7 +2123,7 @@ int main(int argc, char** argv) {
                 CHECK(SUCCEEDED(allocatorB->Reset()));
                 CHECK(SUCCEEDED(listB->Reset(allocatorB.Get(), nullptr)));
                 listB->CopyBufferRegion(multiRb.Get(), 0u, gpuWriteSource.Get(), 0u, sizeof(snapshots));
-                CHECK(SUCCEEDED(listB->Close()) && waitAlias(listB.Get(), 3u));
+                CHECK(SUCCEEDED(listB->Close()) && waitAlias(listB.Get()));
 
                 auto multiRunReadback = oldReadback;
                 multiRunReadback.readback = multiRb;
@@ -3138,15 +3208,15 @@ int main(int argc, char** argv) {
             spanDir.UnregisterHeap(spanHeap.Get());
             std::puts("PASS: StructureBuilder maps authoritative written spans exceeding defaultWrittenWindowBytes");
 
-            // (d) Unaligned TitleBuffer write open marks interior full pages writable
-            //     and increments titleBuffersOpenedForWrite instead of leaving bit-31 RO.
+            // (d) A write into the unaligned head resolves the projection by byte
+            //     address and opens its complete interior pages for GPU writes.
             auto tbReg = ScarlettResourceAddressRegistry::Create();
             CHECK(tbReg != nullptr);
             D3D12_HEAP_PROPERTIES tbHeapProps{};
             tbHeapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
             D3D12_RESOURCE_DESC tbDesc{};
             tbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            tbDesc.Width = 3u * pageBytes;
+            tbDesc.Width = 4u * pageBytes;
             tbDesc.Height = 1u;
             tbDesc.DepthOrArraySize = 1u;
             tbDesc.MipLevels = 1u;
@@ -3158,7 +3228,8 @@ int main(int argc, char** argv) {
                 &tbHeapProps, D3D12_HEAP_FLAG_NONE, &tbDesc,
                 D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(tbRes.GetAddressOf()))));
             const uint64_t unalignedVa = bvhBase + 4096ull;
-            auto tbRegHandle = tbReg->Register(unalignedVa, 3u * pageBytes, tbRes.Get(), &tbDesc);
+            const uint64_t tbSpan = 3u * pageBytes;
+            auto tbRegHandle = tbReg->RegisterProjectedBuffer(unalignedVa, tbSpan, tbRes.Get(), pageBytes);
             CHECK(tbRegHandle.Valid());
             ScarlettTranslatedPageDirectory tbDir;
             auto tbCfg = bvhCfg;
@@ -3172,11 +3243,8 @@ int main(int argc, char** argv) {
             tbRun.visibleHeap = tbHeap.Get();
             tbRun.cpuStart = tbHeap->GetCPUDescriptorHandleForHeapStart();
             CHECK(SUCCEEDED(tbDir.RegisterHeapRun(tbRun)));
-            CHECK(tbDir.RegisterTitleBuffer(tbRes.Get(), unalignedVa, 3u * pageBytes, false));
-            CHECK(tbDir.LookupPageEntry(bvhFirst + 1u, e) &&
-                  pc_compat::translated_shader_cache::IsPageDirectoryEntryReadOnly(e.copyIndexAndFlags));
+            CHECK(!tbDir.LookupPageEntry(bvhFirst + 1u, e));
             CHECK(tbDir.SnapshotStats().titleBuffersOpenedForWrite == 0ull);
-            const uint64_t tbSpan = 3u * pageBytes;
             ScarlettTranslatedPageDirectory::DispatchPrepareRequest tbReq{};
             tbReq.cmdList = list.Get();
             tbReq.visibleHeap = tbHeap.Get();
@@ -3192,7 +3260,7 @@ int main(int argc, char** argv) {
             CHECK(tbDir.LookupPageEntry(bvhFirst + 2u, e) &&
                   !pc_compat::translated_shader_cache::IsPageDirectoryEntryReadOnly(e.copyIndexAndFlags));
             CHECK(tbDir.IsWritableTitleBufferRange(
-                bvhBase + pageBytes, pageBytes, tbRes.Get(), pageBytes - 4096ull));
+                bvhBase + pageBytes, pageBytes, tbRes.Get(), 2u * pageBytes - 4096ull));
 
             // A written span can start in the arena and discover a native
             // buffer on its second page. The new page must allow GPU stores.
@@ -3249,6 +3317,8 @@ int main(int argc, char** argv) {
             CHECK(tbDir.PrepareForDispatch(tbReq).ready);
             CHECK(tbDir.LookupPageEntry(bvhFirst + 6u, e) &&
                   !pc_compat::translated_shader_cache::IsPageDirectoryEntryReadOnly(e.copyIndexAndFlags));
+            tbRegHandle.Reset();
+            CHECK(tbDir.UnregisterTitleBufferBinding(tbRes.Get(), unalignedVa));
             tbDir.UnregisterHeap(tbHeap.Get());
             std::puts("PASS: TitleBuffer write permissions cover unaligned and late-mapped pages without widening cached writes");
         }

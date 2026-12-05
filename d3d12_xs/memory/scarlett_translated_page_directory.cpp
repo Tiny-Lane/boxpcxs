@@ -74,6 +74,8 @@ struct GpuWrittenRegistryBridge {
             ScarlettResourceAddressRegistry::SpanMetadata meta{};
             if (pinned[i]->TryPeekByNativeMetadata(native, meta) &&
                 meta.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+                // This callback only describes mappings beginning at native byte zero.
+                meta.nativeBaseOffset == 0ull &&
                 meta.baseAddress >= 0x10000ull &&
                 meta.backingBytes > 0ull) {
                 outTitleBase = meta.baseAddress;
@@ -554,30 +556,44 @@ catch (...) {
     return {};
 }
 
+static bool ResolveTitleBufferProjection(
+    ScarlettResourceAddressRegistry& registry,
+    uint64_t titleAddress,
+    ScarlettResourceAddressRegistry::ResolvedEntry& resolved,
+    uint64_t& effectiveSpan) noexcept
+{
+    ScarlettResourceAddressRegistry::ResolveOptions opts{};
+    opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    opts.includeProxy = false;
+    if (!registry.ResolveAny(titleAddress, resolved, opts) ||
+        !resolved.native ||
+        resolved.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+        (resolved.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0u ||
+        resolved.nativeBaseOffset > resolved.desc.Width ||
+        resolved.desc.Width / sizeof(uint32_t) > UINT32_MAX) {
+        return false;
+    }
+    // The registration describes the title extent. The raw UAV still describes
+    // the full native buffer, so directory entries carry the added native offset.
+    effectiveSpan = (std::min)(resolved.backingBytes, resolved.desc.Width - resolved.nativeBaseOffset);
+    return effectiveSpan >= ScarlettTranslatedPageDirectory::kPageBytes &&
+        resolved.offset < effectiveSpan &&
+        registry.IsNativeBindingCurrent(resolved.native.Get(), resolved.token);
+}
+
 bool ScarlettTranslatedPageDirectory::Impl::TryMapTitleBufferPageLocked(uint64_t pageIndex)
 {
     if (!resourceRegistry) {
         return false;
     }
-    const uint64_t pageStart = pageIndex << kPageShift;
     ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
-    ScarlettResourceAddressRegistry::ResolveOptions opts{};
-    opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    opts.includeProxy = false;
-    opts.includeNative = true;
-    if (!resourceRegistry->ResolveAny(pageStart, resolved, opts) ||
-        !resolved.native ||
-        resolved.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-        (resolved.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0u ||
-        resolved.baseAddress > pageStart) {
+    uint64_t effectiveSpan = 0ull;
+    if (!ResolveTitleBufferProjection(*resourceRegistry, pageIndex << kPageShift, resolved, effectiveSpan) ||
+        resolved.offset > effectiveSpan - kPageBytes) {
         return false;
     }
-    const uint64_t effectiveSpan = (std::min)(resolved.backingBytes, resolved.desc.Width);
-    const uint64_t offsetInBuf = pageStart - resolved.baseAddress;
-    if (effectiveSpan < kPageBytes ||
-        offsetInBuf > effectiveSpan - kPageBytes ||
-        offsetInBuf > UINT32_MAX ||
-        (resolved.desc.Width / sizeof(uint32_t)) > UINT32_MAX) {
+    const uint64_t nativeOffset = resolved.nativeBaseOffset + resolved.offset;
+    if (nativeOffset > UINT32_MAX) {
         return false;
     }
     uint32_t copyIndex = 0u;
@@ -585,18 +601,18 @@ bool ScarlettTranslatedPageDirectory::Impl::TryMapTitleBufferPageLocked(uint64_t
     bool isFresh = false;
     if (!RegisterTitleBufferCopyLocked(
             resolved.native.Get(), resolved.baseAddress, effectiveSpan, resolved.desc.Width,
-            0ull, copyIndex, bindingIndex, isFresh)) return false;
+            resolved.nativeBaseOffset, copyIndex, bindingIndex, isFresh)) return false;
     if (isFresh) (void)PopulateTitleBufferPagesLocked(copyIndex, bindingIndex);
     const auto& mapped = directoryShadow[pageIndex];
     const auto oldCopy = translated_shader_cache::DecodePageDirectoryCopyIndex(mapped.copyIndexAndFlags);
     if (!oldCopy) {
         auto& entry = copies[copyIndex - 1u];
         entry.mappedPages.push_back(pageIndex);
-        WriteDirectoryEntryLocked(pageIndex, copyIndex, static_cast<uint32_t>(offsetInBuf),
+        WriteDirectoryEntryLocked(pageIndex, copyIndex, static_cast<uint32_t>(nativeOffset),
                                   !entry.titleBindings[bindingIndex].writable);
         return true;
     }
-    return oldCopy == copyIndex && mapped.byteOffsetInCopy == offsetInBuf;
+    return oldCopy == copyIndex && mapped.byteOffsetInCopy == nativeOffset;
 }
 
 bool ScarlettTranslatedPageDirectory::Impl::OpenTitleBufferAtAddressLocked(uint64_t titleAddress)
@@ -622,20 +638,8 @@ bool ScarlettTranslatedPageDirectory::Impl::OpenTitleBufferAtAddressLocked(uint6
         return false;
     }
     ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
-    ScarlettResourceAddressRegistry::ResolveOptions opts{};
-    opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    opts.includeProxy = false;
-    opts.includeNative = true;
-    if (!resourceRegistry->ResolveAny(titleAddress, resolved, opts) ||
-        !resolved.native ||
-        resolved.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-        (resolved.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0u ||
-        resolved.baseAddress > titleAddress) {
-        return false;
-    }
-    const uint64_t effectiveSpan = (std::min)(resolved.backingBytes, resolved.desc.Width);
-    if (effectiveSpan < kPageBytes ||
-        (resolved.desc.Width / sizeof(uint32_t)) > UINT32_MAX) {
+    uint64_t effectiveSpan = 0ull;
+    if (!ResolveTitleBufferProjection(*resourceRegistry, titleAddress, resolved, effectiveSpan)) {
         return false;
     }
     uint32_t copyIndex = 0u;
@@ -643,7 +647,7 @@ bool ScarlettTranslatedPageDirectory::Impl::OpenTitleBufferAtAddressLocked(uint6
     bool isFresh = false;
     if (!RegisterTitleBufferCopyLocked(
             resolved.native.Get(), resolved.baseAddress, effectiveSpan, resolved.desc.Width,
-            0ull, copyIndex, bindingIndex, isFresh)) return false;
+            resolved.nativeBaseOffset, copyIndex, bindingIndex, isFresh)) return false;
     // Open the resolved binding for writes before populating so even unaligned
     // head/tail buffers mark their full 64 KiB interior pages writable instead
     // of leaving bit-31 read-only entries that silently drop GPU stores.

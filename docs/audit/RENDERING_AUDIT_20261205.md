@@ -236,6 +236,13 @@
 - 唯一录制失败是 `edc97459` 的 `untracked-writer`。12 MiB 源缓冲区 `[0, 0xB0000)` 和 8 MiB 目标缓冲区 `[0x750000, 0x800000)` 物理重叠。动态 typed UAV 目标未知，同一录制代次 `3` 在 `131854` 报 `0x887A0004`，随后 `135165–135166` 均拒绝录制 `FE60/FE68=0x241F`。两个队列读到的值为 `0x241E`，`FE60` 等待约 5.4 秒后退出，设备状态为 `S_OK`。这组资源需要带原生偏移、逻辑长度和映射版本的共享 backing，已有注册表的 token 保活和页目录非零切片可用作接入点。 [录制失败](../../../vicebox/cache/wall-floor-1206-004154/audit-raw-tail-20261206-051812/telemetry.txt.close_fail.txt) · [同步环解码](../../../vicebox/cache/wall-floor-1206-004154/audit-raw-tail-20261206-051812/dynamic-alias-timeout.json) · [退出记录](../../../vicebox/cache/wall-floor-1206-004154/audit-raw-tail-20261206-051812/telemetry.txt.crash.txt)
 - 已找到 PS5 与 LARP 监狱场景录像候选，已核对视频标题与时长。逐帧对照和相同镜头的墙体、地板、玻璃验收仍待完成。 [PS5 监狱场景](https://www.bilibili.com/video/BV1Kxy7zsE3c/) · [LARP 监狱场景](https://www.bilibili.com/video/BV1KJkYzoEGG/)
 
+### 12-06 缓冲区投影与重复物理页
+
+- 注册表将标题 VA、逻辑长度和原生偏移分开记录。Alias 规划用原生写入区间裁剪注册范围，查询 XMem 后再将交集换算回两端原生偏移。页目录在发布完整标题页时使用同一个投影偏移。单个注册区间内的两处映射即使指向同一 PFN，也会比较它们实际对应的原生偏移。 [资源注册表](../../d3d12_xs/scarlett_resource_registry.h) · [Alias 规划](../../d3d12_xs/core/cmdlist/cmdlist_side_state.cpp) · [页目录](../../d3d12_xs/memory/scarlett_translated_page_directory.cpp)
+- 使用 6 个构建任务和 `0x35550` 亲和性，D3D12 模块全量测试及 GDKX 261000 ABI 校验通过。GPU 回读验证两个并行写入者在三份不同原生偏移的缓冲范围保留各自数据，页目录第二页及投影外两侧哨兵值正确。实际映射的重复 PFN 回归验证冲突报告的两端原生偏移。本次测试范围为兼容层和 SDK ABI。 [Alias 回归](../../d3d12_xs/test_binding_uma_coherency.cpp) · [页目录回归](../../d3d12_xs/test_page_directory_refresh.cpp)
+- 兼容层仍使用现有游戏原生缓冲区分配。实机使用共享 backing 还需要证明两端完整映射、确定现存 GPU 数据归属，并将投影接入实际发布的描述符、Root VA、Copy 和 GPU 写入跟踪。微软要求重叠 placed 资源分时使用。同一 Dispatch 中有可能同时访问的投影需要共享同一个原生资源。 [资源重叠规则](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createplacedresource#remarks) · [跨队列同步](https://learn.microsoft.com/en-us/windows/win32/direct3d12/user-mode-heap-synchronization#multi-queue-resource-access)
+- 实机 pack 中，`edc97459` 的两个动态写入均为 `bufferStore.f32`，索引取自记录的第 60 字节起的 DWORD 的低 24 位，再由转译器限定在普通描述符区。确定目标需要同一代实际发布的描述符、视图字节范围及其物理别名。实机失败日志只记录目标资源属性，无法据此缩小写入候选。 [转译实现](../../../vicebox/tools/shader_cache_transcoder/crates/victory-shader/src/emit/lower.rs) · [DXIL BufferStore](https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#bufferstore)
+
 ## 旧报告整理
 
 - 12-06 第 6、8–11 轮历史复核和逐文件 SHA-256 清单收入 [复核归档](HISTORICAL_REVIEW_SNAPSHOTS_20261206.zip)。正在处理的条目见 [问题台账](problem/README.md)。

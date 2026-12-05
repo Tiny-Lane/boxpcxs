@@ -175,6 +175,18 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
 
 ## Resource synchronization and indirect dispatch
 
+- The resource registry reports the full native buffer descriptor, the title
+  interval, and the interval's byte offset in the native buffer. The Alias
+  planner accepts native writer offsets and queries XMem in guest address
+  space. A copy can be elided when the source and destination name identical
+  native bytes. A repeated PFN at a different offset is included in the
+  conflict check even when both guest addresses belong to one registration.
+  The translated page directory publishes only full pages within each
+  registration and adds the native base offset to the page position.
+  [Resource registry](../d3d12_xs/scarlett_resource_registry.h) ·
+  [Alias planner](../d3d12_xs/core/cmdlist/cmdlist_side_state.cpp) ·
+  [Page directory](../d3d12_xs/memory/scarlett_translated_page_directory.cpp)
+
 - The descriptor bridge owns host descriptor slots, descriptor metadata, and
   lazy materialization. Bindless draws and dispatches materialize dirty views
   in the currently bound shader-visible heap. Command recording resolves

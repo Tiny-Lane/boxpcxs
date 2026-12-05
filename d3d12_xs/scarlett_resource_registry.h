@@ -57,6 +57,8 @@ public:
         Microsoft::WRL::ComPtr<ID3D12Resource> proxy;
         // The registration selected by this lookup, even when a native buffer has several title VAs.
         UINT64 token = 0;
+        // Byte offset of baseAddress in the complete native resource.
+        UINT64 nativeBaseOffset = 0;
     };
 
     // Lightweight POD metadata snapshot returned with ZERO COM AddRef/Release.
@@ -76,6 +78,7 @@ public:
         bool hasProxy = false;
         // Populated by lookups whose key is a native resource.
         bool hasOtherNativeBindings = false;
+        UINT64 nativeBaseOffset = 0;
     };
 
     // Fine-grained control for ResolveAny() to skip unnecessary COM AddRef/Release.
@@ -185,6 +188,11 @@ public:
                           TryAddRefProxyFn tryAddRefProxy = nullptr,
                           bool retainProxyOwner = false) noexcept;
 
+    // Maps exactly logicalBytes at titleBase into a native buffer. Lookup
+    // offsets remain title-relative and the returned desc covers the whole buffer.
+    Registration RegisterProjectedBuffer(UINT64 titleBase, UINT64 logicalBytes,
+                                         ID3D12Resource* native, UINT64 nativeBaseOffset) noexcept;
+
     // Registers an unmaterialized lazy ScarlettResource proxy at baseAddress.
     // entry.native starts as nullptr and entriesByNative_ is NOT populated until
     // AttachNative() is called when the resource materializes.
@@ -208,6 +216,7 @@ public:
     // Exact-base buffer resolver.
     // Prefers the newest compatible BUFFER resource placed at the exact base
     // address with Width >= requiredBytes and without DENY_SHADER_RESOURCE.
+    // A projected binding is eligible only at native byte zero and within its logical span.
     HRESULT ResolveBuffer(UINT64 address, UINT64 requiredBytes,
                           Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
 
@@ -374,6 +383,8 @@ private:
         TryAddRefProxyFn tryAddRefProxy = nullptr;
         D3D12_RESOURCE_DESC desc{};
         D3D12_RESOURCE_DESC scarlettDesc{};
+        UINT64 nativeBaseOffset = 0;
+        bool isProjectedBuffer = false;
     };
 
     // Compact 32-byte inline span descriptor stored contiguously in buckets & largeSpans_.

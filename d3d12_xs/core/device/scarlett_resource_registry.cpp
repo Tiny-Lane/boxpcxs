@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -511,9 +512,11 @@ struct ScarlettResourceAddressRegistry::TierWinners {
         ScarlettResourceAddressRegistry& reg,
         UINT64 baseAddress, UINT64 backingBytes, ID3D12Resource* native,
         const D3D12_RESOURCE_DESC& desc, const D3D12_RESOURCE_DESC* scarlettDesc,
-        ID3D12Resource* proxy, TryAddRefProxyFn tryAddRefProxy, bool retainProxyOwner) noexcept
+        ID3D12Resource* proxy, TryAddRefProxyFn tryAddRefProxy, bool retainProxyOwner,
+        std::optional<UINT64> projectedBase = std::nullopt) noexcept
     {
-        const UINT64 effectiveBytes = ComputeEffectiveSpan(desc, backingBytes);
+        // Explicit projections preserve their logical interval even at native offset zero.
+        const UINT64 effectiveBytes = projectedBase ? backingBytes : ComputeEffectiveSpan(desc, backingBytes);
         try {
             std::shared_ptr<ScarlettResourceAddressRegistry> self = reg.shared_from_this();
             const bool isBuffer = (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) ||
@@ -529,7 +532,8 @@ struct ScarlettResourceAddressRegistry::TierWinners {
             auto [tokenIt, inserted] = reg.entriesByToken_.emplace(
                 token,
                 Entry{token, baseAddress, effectiveBytes, native, proxy, tryAddRefProxy,
-                      desc, scarlettDesc ? *scarlettDesc : desc});
+                      desc, scarlettDesc ? *scarlettDesc : desc, projectedBase.value_or(0ull),
+                      projectedBase.has_value()});
             if (!inserted) return {};
             Entry* entryPtr = &tokenIt->second;
             const SpanItem spanItem = MakeSpanItem(*entryPtr);
@@ -884,6 +888,7 @@ void ScarlettResourceAddressRegistry::FillSpanMetadata(
         static_cast<UINT64>(reinterpret_cast<uintptr_t>(entry.native)),
         static_cast<UINT64>(reinterpret_cast<uintptr_t>(entry.proxy)),
         entry.desc, entry.scarlettDesc, exactBase, entry.native != nullptr, entry.proxy != nullptr};
+    out.nativeBaseOffset = entry.nativeBaseOffset;
 }
 
 bool ScarlettResourceAddressRegistry::TryFillResolved(
@@ -913,6 +918,7 @@ bool ScarlettResourceAddressRegistry::TryFillResolved(
     out.exactBase = exactBase;
     out.scarlettDesc = entry.scarlettDesc;
     out.token = entry.token;
+    out.nativeBaseOffset = entry.nativeBaseOffset;
     return true;
 }
 
@@ -1115,6 +1121,18 @@ ScarlettResourceAddressRegistry::Registration ScarlettResourceAddressRegistry::R
         scarlettDesc, proxy, tryAddRefProxy, retainProxyOwner);
 }
 
+ScarlettResourceAddressRegistry::Registration ScarlettResourceAddressRegistry::RegisterProjectedBuffer(
+    UINT64 titleBase, UINT64 logicalBytes, ID3D12Resource* native, UINT64 nativeBaseOffset) noexcept
+{
+    if (!titleBase || !logicalBytes || !native || logicalBytes > UINT64_MAX - titleBase) return {};
+    const auto desc = native->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || nativeBaseOffset > desc.Width ||
+        logicalBytes > desc.Width - nativeBaseOffset) return {};
+    return TierWinners::RegisterCommon(
+        *this, titleBase, logicalBytes, native, desc, nullptr, nullptr, nullptr,
+        /*retainProxyOwner=*/false, nativeBaseOffset);
+}
+
 ScarlettResourceAddressRegistry::Registration ScarlettResourceAddressRegistry::RegisterLazy(
     UINT64 baseAddress, UINT64 backingBytes, ID3D12Resource* proxy,
     const D3D12_RESOURCE_DESC& nativeDesc,
@@ -1260,6 +1278,8 @@ HRESULT ScarlettResourceAddressRegistry::ResolveBuffer(
             if (entry->native != nullptr &&
                 entry->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
                 !(entry->desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
+                entry->nativeBaseOffset == 0ull &&
+                (!entry->isProjectedBuffer || entry->backingBytes >= requiredBytes) &&
                 entry->desc.Width >= requiredBytes) {
                 best = entry;
                 bestToken = tok;

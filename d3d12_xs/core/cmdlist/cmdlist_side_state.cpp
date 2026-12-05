@@ -3088,11 +3088,16 @@ struct AliasWriteWindow {
     UINT64 end = 0ull;
 
     bool Empty() const noexcept { return begin >= end; }
-    bool Covers(UINT64 width) const noexcept { return begin == 0ull && end >= width; }
-    AliasWriteWindow ClipTo(UINT64 width) const noexcept {
-        return {(std::min)(begin, width), (std::min)(end, width)};
+    bool Covers(UINT64 base, UINT64 width) const noexcept { return begin <= base && end >= base + width; }
+    AliasWriteWindow ClipTo(UINT64 base, UINT64 width) const noexcept {
+        return {(std::max)(begin, base), (std::min)(end, base + width)};
     }
 };
+
+UINT64 BufferAliasBackingWidth(UINT64 backingBytes, UINT64 nativeBaseOffset, UINT64 nativeWidth) noexcept
+{
+    return nativeBaseOffset < nativeWidth ? (std::min)(backingBytes, nativeWidth - nativeBaseOffset) : 0ull;
+}
 
 AliasWriteWindow GetAliasWriteWindow(
     std::span<const ComputeBufferAliasWriter> writers, const ID3D12Resource* source) noexcept
@@ -3115,17 +3120,17 @@ using BufferAliasReadView = pc_compat::ScarlettResourceAddressRegistry::BufferAl
 // each VA. A scoped registry reader supplies the same operation on the slow path.
 HRESULT ResolveBufferAliasTargets(
     const pc_compat::ScarlettResourceAddressRegistry& registry, const BufferAliasReadView* view,
-    UINT64 titleBase, AliasWriteWindow window,
+    UINT64 titleStart, AliasWriteWindow window,
     const ID3D12Resource* excludeNative,
     std::span<const XMemCompatPhysicalAliasSpan> spans,
     std::vector<BufferAliasTarget>& targets) noexcept
 try
 {
     std::vector<pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry> aliases;
-    const auto collect = [&](UINT64 srcOff, UINT64 aliasVa, UINT64 bytes) -> HRESULT {
+    const auto collect = [&](UINT64 srcOff, UINT64 aliasVa, UINT64 bytes, const ID3D12Resource* excluded) -> HRESULT {
         aliases.clear();
-        const HRESULT hr = view ? view->CollectOverlappingBufferAliases(aliasVa, bytes, excludeNative, aliases)
-            : registry.CollectOverlappingBufferAliases(aliasVa, bytes, excludeNative, aliases);
+        const HRESULT hr = view ? view->CollectOverlappingBufferAliases(aliasVa, bytes, excluded, aliases)
+            : registry.CollectOverlappingBufferAliases(aliasVa, bytes, excluded, aliases);
         if (FAILED(hr)) return hr;
         for (auto& entry : aliases) {
             if (!entry.native) {
@@ -3138,25 +3143,26 @@ try
                 (entry.desc.Flags & D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE) != 0u) {
                 continue;
             }
-            const UINT64 dstBytes = (std::min)(entry.backingBytes, entry.desc.Width);
+            const UINT64 dstBytes = BufferAliasBackingWidth(entry.backingBytes, entry.nativeBaseOffset, entry.desc.Width);
             if (dstBytes == 0ull || dstBytes > UINT64_MAX - entry.baseAddress) {
                 continue;
             }
             const UINT64 begin = (std::max)(aliasVa, entry.baseAddress);
             const UINT64 end = (std::min)(aliasVa + bytes, entry.baseAddress + dstBytes);
             if (begin < end) {
-                const UINT64 dstOff = begin - entry.baseAddress;
+                const UINT64 dstOff = entry.nativeBaseOffset + (begin - entry.baseAddress);
                 targets.push_back(BufferAliasTarget{
                     std::move(entry), srcOff + (begin - aliasVa), dstOff, end - begin});
             }
         }
         return S_OK;
     };
-    HRESULT hr = collect(window.begin, titleBase + window.begin, window.end - window.begin);
+    HRESULT hr = collect(window.begin, titleStart, window.end - window.begin, excludeNative);
     if (FAILED(hr)) return hr;
     for (const auto& span : spans) {
-        // XMem offsets are relative to the query start.
-        hr = collect(window.begin + span.sourceOffset, span.aliasVa, span.bytes);
+        // A single title interval may contain the same PFN at a second offset.
+        // Include that binding and let the native offset check resolve it.
+        hr = collect(window.begin + span.sourceOffset, span.aliasVa, span.bytes, nullptr);
         if (FAILED(hr)) return hr;
     }
     return S_OK;
@@ -3195,13 +3201,10 @@ void MergeEquivalentBufferAliasTargets(std::vector<BufferAliasTarget>& targets) 
 // ERROR_RETRY discards an observation made across registry or XMem changes.
 HRESULT CollectBufferAliasTargets(
     const pc_compat::ScarlettResourceAddressRegistry& registry,
-    UINT64 titleBase, AliasWriteWindow window, const ID3D12Resource* excludeNative,
+    UINT64 titleStart, AliasWriteWindow window, const ID3D12Resource* excludeNative,
     UINT64 expectedRegistryEpoch, UINT64 expectedXmemMapGen, BufferAliasScratch& aliasScratch,
     std::vector<BufferAliasTarget>& targets) noexcept
 {
-    if (titleBase < 0x10000ull || window.Empty() || window.end > UINT64_MAX - titleBase) {
-        return E_INVALIDARG;
-    }
     const auto snapshotMatches = [&]() noexcept {
         return (expectedRegistryEpoch & 1ull) == 0ull &&
                registry.BufferMutationEpoch() == expectedRegistryEpoch &&
@@ -3209,10 +3212,10 @@ HRESULT CollectBufferAliasTargets(
     };
     if (!snapshotMatches()) return HRESULT_FROM_WIN32(ERROR_RETRY);
     const HRESULT captureHr = aliasScratch.Capture(
-        titleBase + window.begin, window.end - window.begin, expectedXmemMapGen);
+        titleStart, window.end - window.begin, expectedXmemMapGen);
     if (FAILED(captureHr)) return captureHr;
 
-    const HRESULT resolveHr = ResolveBufferAliasTargets(registry, nullptr, titleBase, window,
+    const HRESULT resolveHr = ResolveBufferAliasTargets(registry, nullptr, titleStart, window,
         excludeNative, aliasScratch.ObservedSpans(), targets);
     if (SUCCEEDED(resolveHr) && !snapshotMatches()) {
         targets.clear();
@@ -4108,7 +4111,16 @@ UINT64 BufferAliasSourceWidth(const pc_compat::ScarlettResourceAddressRegistry::
         (meta.desc.Flags & D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE) != 0u) {
         return 0ull;
     }
-    return (std::min)(meta.backingBytes, meta.desc.Width);
+    return BufferAliasBackingWidth(meta.backingBytes, meta.nativeBaseOffset, meta.desc.Width);
+}
+
+HRESULT GetBufferAliasTitleStart(const ScarlettResourceAddressRegistry::SpanMetadata& binding,
+                                 AliasWriteWindow nativeWindow, UINT64& titleStart) noexcept
+{
+    // Writer bounds refer to the native resource, while XMem is queried in guest VA space.
+    if (nativeWindow.end - binding.nativeBaseOffset > UINT64_MAX - binding.baseAddress) return E_INVALIDARG;
+    titleStart = binding.baseAddress + (nativeWindow.begin - binding.nativeBaseOffset);
+    return S_OK;
 }
 
 struct ComputeAliasSnapshot {
@@ -4144,12 +4156,14 @@ struct ComputeAliasSnapshot {
             range.hasOtherBindings = sourceBindings.size() > 1u;
             for (const auto& meta : sourceBindings) {
                 const UINT64 bytes = BufferAliasSourceWidth(meta);
-                const auto queryWindow = range.window.ClipTo(bytes);
+                const auto queryWindow = range.window.ClipTo(meta.nativeBaseOffset, bytes);
                 if (queryWindow.Empty()) continue;
-                if (queryWindow.end > UINT64_MAX - meta.baseAddress) return E_INVALIDARG;
+                UINT64 titleStart = 0ull;
+                const HRESULT rangeHr = GetBufferAliasTitleStart(meta, queryWindow, titleStart);
+                if (FAILED(rangeHr)) return rangeHr;
                 if (queries.size() == UINT32_MAX) return E_OUTOFMEMORY;
                 bindings.push_back(meta);
-                queries.push_back({meta.baseAddress + queryWindow.begin,
+                queries.push_back({titleStart,
                     static_cast<SIZE_T>(queryWindow.end - queryWindow.begin)});
                 ++range.size;
             }
@@ -4280,7 +4294,9 @@ HRESULT BuildComputeUavAliasPlan(
         // it is the resource's sole registration.
         const bool cacheable = !snapshot && !meta.hasOtherNativeBindings;
         const bool coversAllBindings = std::all_of(sourceBindings.begin(), sourceBindings.end(),
-            [&](const auto& binding) { return window.Covers(BufferAliasSourceWidth(binding)); });
+            [&](const auto& binding) {
+                return window.Covers(binding.nativeBaseOffset, BufferAliasSourceWidth(binding));
+            });
         const auto* cacheHit = cacheable ? tls.bufferAliasMetaCache.Lookup(
             source, meta.token, bufMutEpoch, curXmemMapGen) : nullptr;
         if (cacheHit) {
@@ -4305,12 +4321,18 @@ HRESULT BuildComputeUavAliasPlan(
             const auto* const excluded = hasOtherBindings ? nullptr : source;
             for (size_t j = 0u; j < sourceBindings.size(); ++j) {
                 const auto& binding = sourceBindings[j];
-                const auto queryWindow = window.ClipTo(BufferAliasSourceWidth(binding));
+                const auto queryWindow = window.ClipTo(binding.nativeBaseOffset, BufferAliasSourceWidth(binding));
                 if (queryWindow.Empty()) continue;
+                UINT64 titleStart = 0ull;
+                const HRESULT rangeHr = GetBufferAliasTitleStart(binding, queryWindow, titleStart);
+                if (FAILED(rangeHr)) {
+                    failure = {"collect-targets", current};
+                    return rangeHr;
+                }
                 const HRESULT collectHr = snapshot
-                    ? ResolveBufferAliasTargets(registry, &snapshot->registry, binding.baseAddress, queryWindow,
+                    ? ResolveBufferAliasTargets(registry, &snapshot->registry, titleStart, queryWindow,
                         excluded, snapshot->SpansForBinding(i, j), targets)
-                    : CollectBufferAliasTargets(registry, binding.baseAddress, queryWindow,
+                    : CollectBufferAliasTargets(registry, titleStart, queryWindow,
                         excluded, bufMutEpoch, curXmemMapGen, tls.aliasScratch, targets);
                 if (FAILED(collectHr)) {
                     failure = {"collect-targets", current};
