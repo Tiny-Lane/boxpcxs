@@ -32,17 +32,17 @@ Invoke-BoxPcXsWithBuildTempEnv -TempDir $buildDir -Action {
             '/OUT:amd_fidelityfx_upscaler_xbox.dll', '/IMPLIB:amd_fidelityfx_upscaler_xbox.lib',
             '/INCREMENTAL:NO', 'upscaler_forwarder.obj', 'kernel32.lib'
         )
-        Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments ($clFlags + @(
-            '/Fo:scarlett_ffx_xbox_shim_test.obj', '/Fe:scarlett_ffx_xbox_shim_test.exe',
-            '..\scarlett_ffx_xbox_shim_test.cpp', 'd3d12.lib', 'dxgi.lib', 'kernel32.lib',
-            '/link', '/INCREMENTAL:NO'
-        ))
         & dumpbin.exe /nologo /exports amd_fidelityfx_loader_xbox.dll | Set-Content -LiteralPath 'loader_exports.txt' -Encoding ASCII
         if ($LASTEXITCODE -ne 0) { throw 'dumpbin loader failed.' }
         & dumpbin.exe /nologo /exports amd_fidelityfx_upscaler_xbox.dll | Set-Content -LiteralPath 'upscaler_exports.txt' -Encoding ASCII
         if ($LASTEXITCODE -ne 0) { throw 'dumpbin upscaler failed.' }
 
         if (-not $SkipTests) {
+            Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments ($clFlags + @(
+                '/Fo:scarlett_ffx_xbox_shim_test.obj', '/Fe:scarlett_ffx_xbox_shim_test.exe',
+                '..\scarlett_ffx_xbox_shim_test.cpp', 'd3d12.lib', 'dxgi.lib', 'kernel32.lib',
+                '/link', '/INCREMENTAL:NO'
+            ))
             Write-Host "Running scarlett_ffx_xbox_shim_test.exe..."
             Invoke-BoxPcXsChecked -Executable (Join-Path $buildDir 'scarlett_ffx_xbox_shim_test.exe')
         }

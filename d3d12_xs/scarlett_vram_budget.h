@@ -237,6 +237,11 @@ public:
         return liveStagingL0Bytes_.load(std::memory_order_acquire);
     }
 
+    UINT64 LiveSrvTextureBytes() const noexcept
+    {
+        return liveSrvTexL1Bytes_.load(std::memory_order_acquire);
+    }
+
 private:
     struct TelemetrySnapshot;
 

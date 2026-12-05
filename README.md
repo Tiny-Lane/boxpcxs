@@ -52,6 +52,9 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -Clean -Deploy -Jo
 ```
 
 Staged runtime artifacts are written to `bin\` (ignored by Git).
+CPU ISA unit tests run through `cpu_isa_compat`. The `xmem` test exercises ISA
+handler installation through the loaded DLL. `-SkipTests` also skips compiling
+the host and FidelityFX test fixtures.
 
 ## Hosted Runtime (`boxpcxs-host.exe`)
 
@@ -80,6 +83,7 @@ Title-specific adapter repositories integrate without modifying this repository:
 - [STATUS_MATRIX.md](STATUS_MATRIX.md) -- module-by-module export, build, and test matrix
 - [docs/D3D12_INTEGRATION.md](docs/D3D12_INTEGRATION.md) -- D3D12 build and launch integration
 - [docs/DEVELOPMENT_AUDIT.md](docs/DEVELOPMENT_AUDIT.md) -- source-backed findings, regression reproductions, and repair progress
+- [Rendering audit](docs/audit/RENDERING_AUDIT_20261205.md) -- graphics findings, historical evidence, and capture points for unresolved title issues
 
 ## Companion Repositories
 

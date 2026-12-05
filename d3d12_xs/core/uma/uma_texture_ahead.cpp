@@ -1958,6 +1958,22 @@ HRESULT ValidateAndScanTranslatedSubresources(
             uint64_t digestHi = 0ull;
             bool hasDigest = false;
             if (computeSubresourceDigests) {
+                if (skipIfAllZero && totalNativeSubresources == 1u) {
+                    // A single empty subresource has no upload or dedup entry to
+                    // publish. Use the UMA streaming loads for the zero check
+                    // before hashing, which otherwise rereads WC memory in scalar words.
+                    bool hasPayload = false;
+                    if (!uma_upload_detail::ScanStorageNonZero(
+                            storage, reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(resolvedSpanVa)),
+                            /*skipRangeValidation=*/true, hasPayload)) {
+                        uma_upload_detail::InvalidateStorageAliases(
+                            storage, origSpanVa, resolvedSpanVa);
+                        continue;
+                    }
+                    if (!hasPayload) {
+                        return S_FALSE;
+                    }
+                }
                 bool spanNonZero = false;
                 if (!ComputeStorageDigestGuarded(
                         storage, resolvedSpanVa, digestLo, digestHi, spanNonZero)) {

@@ -1,7 +1,6 @@
 #include "d3d12_xs_internal.h"
 #include "cmdlist_telemetry.h"
 #include "queue_state/queue_execution_metrics.h"
-#include "translated_gfx/gbuffer_pipeline_diag.h"
 #include "translated_gfx/translated_gfx_internal.h"
 #include "../scarlett_command_allocator.h"
 #include "../scarlett_fence.h"
@@ -1215,9 +1214,6 @@ private:
                     }
                     WriteTelemetryAtomic(path + L".mesh_pairs.tsv", manifest);
                 }
-            }
-            if (gbuffer_pipeline_diag::IsEnabled()) {
-                gbuffer_pipeline_diag::FlushReport(isExit);
             }
             lastFlushQpc_.store(now, std::memory_order_relaxed);
         } catch (...) {

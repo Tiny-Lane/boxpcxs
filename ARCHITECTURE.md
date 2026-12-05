@@ -101,6 +101,13 @@ driver-cache reuse is not shared across executables.
 
 ## XMem physical mappings and UMA
 
+- Translated Compute and Graphics use `core/binding/descriptor_table_scan` for
+  descriptor-table scanning and buffer refresh. Each snapshot carries its exact UMA scan window
+  and SRV slot indices. A large guest table can resolve to a shorter span with a
+  wider UMA scan window, so the scanner captures indices across the full 512-slot
+  prefix. Graphics shares a fresh snapshot of a materialized bounded table with
+  its texture, buffer and alias preparation. Mirror changes during texture
+  preparation send the remaining consumers through their ordinary scans.
 - Fast placeholder pools use a fixed 32-slot lock-free page bitmap. Pool overflow
   retains the same checked slow-path alias rules, while an atomic envelope keeps
   unrelated addresses out of `mappingLock`.
@@ -115,6 +122,18 @@ driver-cache reuse is not shared across executables.
   write-combined reads) before reusing mirrored data. Multi-command-list and
   cross-queue UMA buffer uploads stage into submit-time prologue lists
   (`PendingUmaBufferUploadHub`).
+- Post-compute GPU buffer alias propagation enumerates distinct overlapping
+  native backings, including large spans (using the registry's canonical entries
+  for wide VA searches). GPU copies are clipped to the overlapping resource
+  extents; neither the number of aliases nor the source buffer size is a
+  correctness cutoff. CPU readback retains its separate bounded policy. Alias
+  lookup caches are invalidated by registry and XMem mapping generations.
+  `TestPhase26RootRefreshAndOverlappingBufferAliases` covers 12 targets, distant
+  registered views, and GPU readback in both parent-to-child and reverse directions.
+- Published UMA root-pool entries keep an immutable native resource reference.
+  Retirement marks the entry evicted and gives the retired queue a separate COM
+  reference, so concurrent readers holding the entry can safely finish resolving
+  it. `TestRootPoolConcurrentRetirement` exercises lookup under eviction pressure.
 
 ## Shared Contracts (`common/`)
 

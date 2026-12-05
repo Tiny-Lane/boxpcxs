@@ -82,6 +82,7 @@ $dllDirectSources = @(
     '..\core\binding\uma_content_hash.cpp',
     '..\core\binding\uma_root_buffer_pool.cpp',
     '..\core\binding\cmdlist_compute_opt_state.cpp',
+    '..\core\binding\descriptor_table_scan.cpp',
     '..\core\binding\binding_root_tables.cpp',
     '..\core\binding\compute_recording.cpp',
     '..\core\uma\uma_budget_trim.cpp',

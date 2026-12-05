@@ -204,13 +204,9 @@ bool ValidateOptionsBasic(
         ScarlettIndirectClampPass::kFlagHasCountBuffer |
         ScarlettIndirectClampPass::kFlagXboxDispatchX |
         ScarlettIndirectClampPass::kFlagPreservePrefix |
-        ScarlettIndirectClampPass::kFlagXboxMeshX |
-        ScarlettIndirectClampPass::kFlagMeshProbe;
+        ScarlettIndirectClampPass::kFlagXboxMeshX;
 
     if (payloadBytes == 0u ||
-        ((options.flags & ScarlettIndirectClampPass::kFlagMeshProbe) &&
-         (options.kind != IndirectArgumentKind::DispatchMesh || options.maxRecords != 1u || outHasCount ||
-          !ScarlettIndirectClampPass::MeshProbeEnabled())) ||
         (xboxMeshX && options.kind != IndirectArgumentKind::DispatchMesh) ||
         ((xboxDispatchX || options.dispatchFlags != 0u) &&
          options.kind != IndirectArgumentKind::Dispatch) ||
@@ -333,7 +329,6 @@ ScarlettIndirectClampPass::ListScratch::ListScratch(ListScratch&& other) noexcep
       budgetProbe_(std::move(other.budgetProbe_)),
       budgetNeedsReset_(other.budgetNeedsReset_),
       budgetInUav_(other.budgetInUav_),
-      hasMeshProbe_(other.hasMeshProbe_),
       batchJobTable_(std::move(other.batchJobTable_)),
       retiredBatchJobTables_(std::move(other.retiredBatchJobTables_)),
       batchJobTableMapped_(other.batchJobTableMapped_),
@@ -383,7 +378,6 @@ ScarlettIndirectClampPass::ListScratch::operator=(ListScratch&& other) noexcept
     budgetProbe_ = std::move(other.budgetProbe_);
     budgetNeedsReset_ = other.budgetNeedsReset_;
     budgetInUav_ = other.budgetInUav_;
-    hasMeshProbe_ = other.hasMeshProbe_;
     batchJobTable_ = std::move(other.batchJobTable_);
     retiredBatchJobTables_ = std::move(other.retiredBatchJobTables_);
     batchJobTableMapped_ = other.batchJobTableMapped_;
@@ -822,7 +816,7 @@ bool ScarlettIndirectClampPass::ListScratch::TryLookupWalkingWindow(
         liveBatch_->ownerThreadId != ownerThreadId ||
         argumentState_ != D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT ||
         options.maxRecords != 1u ||
-        (options.flags & (kFlagHasCountBuffer | kFlagMeshProbe)) != 0u ||
+        (options.flags & kFlagHasCountBuffer) != 0u ||
         options.writeCountToScratch) {
         return false;
     }
@@ -851,7 +845,7 @@ bool ScarlettIndirectClampPass::ListScratch::ShouldOpenWalkingWindow(
     const Options& options) const noexcept
 {
     if (!HasOpenLiveBatch() || !source || options.maxRecords != 1u ||
-        (options.flags & (kFlagHasCountBuffer | kFlagMeshProbe)) != 0u ||
+        (options.flags & kFlagHasCountBuffer) != 0u ||
         options.writeCountToScratch || options.strideBytes == 0u) {
         return false;
     }
@@ -871,7 +865,7 @@ void ScarlettIndirectClampPass::ListScratch::NoteSingleRecordClamped(
     const Options& options) noexcept
 {
     if (!HasOpenLiveBatch() || !source || options.maxRecords != 1u ||
-        (options.flags & (kFlagHasCountBuffer | kFlagMeshProbe)) != 0u ||
+        (options.flags & kFlagHasCountBuffer) != 0u ||
         options.writeCountToScratch) {
         return;
     }
@@ -966,16 +960,6 @@ ScarlettIndirectClampPass::ScarlettIndirectClampPass(ID3D12Device* device) noexc
 {
 }
 
-bool ScarlettIndirectClampPass::MeshProbeEnabled() noexcept
-{
-    static const bool enabled = [] {
-        wchar_t value[2]{};
-        return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_INDIRECT_MESH_PROBE", value, 2u) == 1u &&
-               value[0] == L'1';
-    }();
-    return enabled;
-}
-
 HRESULT ScarlettIndirectClampPass::EnsureBatchPipeline() noexcept
 {
     if (batchPipelineReady_.load(std::memory_order_acquire)) return S_OK;
@@ -988,13 +972,8 @@ HRESULT ScarlettIndirectClampPass::EnsureBatchPipeline() noexcept
         return FAILED(serializer.status) ? serializer.status : E_FAIL;
     }
 
-    const bool diagBudget = diagnosticBudgetEnabled_ || MeshProbeEnabled();
-    const bool meshProbe = MeshProbeEnabled();
-    D3D_SHADER_MACRO defines[3]{};
-    UINT defCount = 0u;
-    if (diagBudget) defines[defCount++] = {"INDIRECT_DIAG_BUDGET", "1"};
-    if (meshProbe) defines[defCount++] = {"INDIRECT_MESH_PROBE", "1"};
-    defines[defCount] = {nullptr, nullptr};
+    const bool diagBudget = diagnosticBudgetEnabled_;
+    constexpr D3D_SHADER_MACRO defines[] = {{"INDIRECT_DIAG_BUDGET", "1"}, {nullptr, nullptr}};
 
     std::vector<uint8_t> shaderBytes;
     std::string errorText;
@@ -1006,7 +985,7 @@ HRESULT ScarlettIndirectClampPass::EnsureBatchPipeline() noexcept
             "Main",
             "cs_5_1",
             kCompileFlags,
-            defCount > 0u ? defines : nullptr,
+            diagBudget ? defines : nullptr,
             shaderBytes,
             &errorText) ||
         shaderBytes.empty()) {
@@ -1154,8 +1133,7 @@ HRESULT ScarlettIndirectClampPass::CreateListScratch(
     if (!argsGpuVa || (argsGpuVa & 3ull) != 0ull) return E_FAIL;
 
     ComPtr<ID3D12Resource> budget;
-    const UINT budgetBytes = MeshProbeEnabled() ? kMeshProbeBytes : kBudgetBytes;
-    hr = translated_detail::CreateDefaultBuffer(device_.Get(), budgetBytes, true, budget);
+    hr = translated_detail::CreateDefaultBuffer(device_.Get(), kBudgetBytes, true, budget);
     if (FAILED(hr)) return hr;
     static_cast<void>(budget->SetName(L"Scarlett indirect recording budget"));
 
@@ -1268,7 +1246,6 @@ void ScarlettIndirectClampPass::RecycleListScratch(ListScratch&& scratch) noexce
     scratch.liveBatch_.reset();
     scratch.ResetRecordingCursors(0ull);
     scratch.budgetProbe_.Reset();
-    scratch.hasMeshProbe_ = false;
     scratch.retainedGeneration_ = 0ull;
     const UINT64 footprint = scratch.TotalFootprintBytes();
     const std::lock_guard lock(poolMutex_);
@@ -1358,7 +1335,7 @@ bool ScarlettIndirectClampPass::BeginClampDispatch(
             scratch.arguments_.Get(), scratch.argumentState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         scratch.argumentState_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     }
-    const bool diagBudget = diagnosticBudgetEnabled_ || MeshProbeEnabled();
+    const bool diagBudget = diagnosticBudgetEnabled_;
     if (diagBudget) {
         if (!scratch.budgetInUav_) {
             preBarriers[preBarrierCount++] = translated_detail::MakeTransitionBarrier(
@@ -1569,7 +1546,7 @@ HRESULT ScarlettIndirectClampPass::OpenLiveBatch(
     const LiveBatchTableHeader header{1u, firstJob.options.maxRecords, headerFlags, 0u};
     std::memcpy(jobTableCpu, &header, sizeof(header));
 
-    const bool diagBudget = diagnosticBudgetEnabled_ || MeshProbeEnabled();
+    const bool diagBudget = diagnosticBudgetEnabled_;
     list->SetPipelineState(batchPipeline_.Get());
     list->SetComputeRootSignature(batchRoot_.Get());
     list->SetComputeRootShaderResourceView(0u, scratch.batchJobTableGpuVa_ + jobTableOffset);
@@ -1584,7 +1561,6 @@ HRESULT ScarlettIndirectClampPass::OpenLiveBatch(
     }
     list->Dispatch(1u, 1u, 1u);
     EndClampDispatch(list, scratch);
-    scratch.hasMeshProbe_ |= (firstJob.options.flags & kFlagMeshProbe) != 0u;
 
     auto& live = *scratch.liveBatch_;
     live.open = true;
@@ -1737,7 +1713,6 @@ HRESULT ScarlettIndirectClampPass::AppendLiveBatchJob(
 
     const LiveBatchTableHeader header{live.jobCount, live.totalRecords, live.headerFlags, 0u};
     std::memcpy(live.headerCpu, &header, sizeof(header));
-    scratch.hasMeshProbe_ |= (job.options.flags & kFlagMeshProbe) != 0u;
     return S_OK;
 }
 
@@ -1749,7 +1724,7 @@ ComPtr<ID3D12Resource> ScarlettIndirectClampPass::CreateBudgetProbe() const noex
             D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
         D3D12_RESOURCE_DESC desc{};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        desc.Width = MeshProbeEnabled() ? kMeshProbeBytes : kBudgetBytes;
+        desc.Width = kBudgetBytes;
         desc.Height = 1u;
         desc.DepthOrArraySize = 1u;
         desc.MipLevels = 1u;
@@ -1786,8 +1761,7 @@ void ScarlettIndirectClampPass::FinalizeListToCommon(
     if (barrierCount > 0u) list->ResourceBarrier(barrierCount, barriers);
     if (copyBudget) {
         scratch.budgetProbe_ = budgetProbe;
-        list->CopyBufferRegion(budgetProbe, 0ull, scratch.budget_.Get(), 0ull,
-                               scratch.hasMeshProbe_ ? kMeshProbeBytes : kBudgetBytes);
+        list->CopyBufferRegion(budgetProbe, 0ull, scratch.budget_.Get(), 0ull, kBudgetBytes);
         const auto restore = translated_detail::MakeTransitionBarrier(
             scratch.budget_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
         list->ResourceBarrier(1u, &restore);

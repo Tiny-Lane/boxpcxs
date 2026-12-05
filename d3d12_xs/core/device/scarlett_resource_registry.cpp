@@ -1568,6 +1568,157 @@ bool ScarlettResourceAddressRegistry::HasForeignTextureInRange(
     return false;
 }
 
+bool ScarlettResourceAddressRegistry::HasOverlappingBufferAlias(
+    UINT64 rangeStart,
+    UINT64 rangeBytes,
+    const ID3D12Resource* excludeNative) const noexcept
+{
+    if (rangeStart < 0x10000ull || rangeBytes == 0ull || !excludeNative) {
+        return false;
+    }
+    const UINT64 rangeEnd = (rangeBytes > UINT64_MAX - rangeStart)
+        ? UINT64_MAX
+        : (rangeStart + rangeBytes);
+    const UINT32 stripeIdx = ThreadLocalCache::ThreadStripeIndex();
+    ScopedReadLock lock(sync_->stripes[stripeIdx]);
+
+    const UINT64 firstBucket = rangeStart >> kBucketShift;
+    const UINT64 lastBucket = (rangeEnd - 1ull) >> kBucketShift;
+    constexpr UINT64 kMaxScanBuckets = 256ull;
+    const UINT64 clampedLast = (lastBucket > firstBucket + kMaxScanBuckets)
+        ? (firstBucket + kMaxScanBuckets)
+        : lastBucket;
+
+    auto isOtherBufferOverlap = [&](const SpanItem& item) noexcept -> bool {
+        if (item.Dimension() != D3D12_RESOURCE_DIMENSION_BUFFER || !item.entry ||
+            item.backingBytes == 0ull) {
+            return false;
+        }
+        const Entry& e = *item.entry;
+        if (!e.native || e.native == excludeNative) {
+            return false;
+        }
+        const UINT64 itemEnd = (item.backingBytes > UINT64_MAX - item.baseAddress)
+            ? UINT64_MAX
+            : (item.baseAddress + item.backingBytes);
+        return item.baseAddress < rangeEnd && itemEnd > rangeStart;
+    };
+
+    // Wide spans can overlap small resources far beyond the first 256 buckets.
+    // Walk the canonical registrations instead of probing a huge sparse VA range.
+    if (clampedLast != lastBucket) {
+        for (const auto& [token, entry] : entriesByToken_) {
+            if (isOtherBufferOverlap(MakeSpanItem(entry))) return true;
+        }
+        return false;
+    }
+    for (UINT64 b = firstBucket; b <= lastBucket; ++b) {
+        const BucketView bucket = bucketTable_.Find(b);
+        for (size_t i = 0u; i < bucket.count; ++i) {
+            if (isOtherBufferOverlap(bucket.items[i])) {
+                return true;
+            }
+        }
+    }
+    if (!largeSpans_.empty() && rangeEnd > largeMinBase_ && rangeStart < largeMaxEnd_) {
+        for (const auto& item : largeSpans_) {
+            if (isOtherBufferOverlap(item)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+UINT ScarlettResourceAddressRegistry::CollectOverlappingBufferAliases(
+    UINT64 rangeStart,
+    UINT64 rangeBytes,
+    const ID3D12Resource* excludeNative,
+    std::vector<ResolvedEntry>& outAliases) noexcept
+{
+    if (rangeStart < 0x10000ull || rangeBytes == 0ull || !excludeNative) {
+        return 0u;
+    }
+    const UINT64 rangeEnd = (rangeBytes > UINT64_MAX - rangeStart)
+        ? UINT64_MAX
+        : (rangeStart + rangeBytes);
+    const UINT32 stripeIdx = ThreadLocalCache::ThreadStripeIndex();
+    ScopedReadLock lock(sync_->stripes[stripeIdx]);
+
+    const UINT64 firstBucket = rangeStart >> kBucketShift;
+    const UINT64 lastBucket = (rangeEnd - 1ull) >> kBucketShift;
+    constexpr UINT64 kMaxScanBuckets = 256ull;
+    const UINT64 clampedLast = (lastBucket > firstBucket + kMaxScanBuckets)
+        ? (firstBucket + kMaxScanBuckets)
+        : lastBucket;
+
+    const ResolveOptions opts{
+        D3D12_RESOURCE_DIMENSION_BUFFER,
+        /*includeProxy=*/false,
+        /*includeNative=*/true};
+    const size_t initialCount = outAliases.size();
+
+    auto visitItem = [&](const SpanItem& item) noexcept -> bool {
+        if (item.Dimension() != D3D12_RESOURCE_DIMENSION_BUFFER || !item.entry ||
+            item.backingBytes == 0ull) {
+            return true;
+        }
+        const Entry& e = *item.entry;
+        if (!e.native || e.native == excludeNative) {
+            return true;
+        }
+        const UINT64 itemEnd = (item.backingBytes > UINT64_MAX - item.baseAddress)
+            ? UINT64_MAX
+            : (item.baseAddress + item.backingBytes);
+        if (item.baseAddress >= rangeEnd || itemEnd <= rangeStart) {
+            return true;
+        }
+        for (const auto& existing : outAliases) {
+            if (existing.native.Get() == e.native) {
+                return true;
+            }
+        }
+        ResolvedEntry resolved{};
+        const UINT64 offset = (rangeStart > item.baseAddress) ? (rangeStart - item.baseAddress) : 0ull;
+        if (TryFillResolved(e, offset, item.baseAddress == rangeStart, opts, resolved) &&
+            resolved.native) {
+            try {
+                outAliases.push_back(std::move(resolved));
+            } catch (...) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Use the canonical registrations for unusually wide spans; do not silently
+    // omit small aliases located beyond the bucket scan threshold.
+    if (clampedLast != lastBucket) {
+        for (const auto& [token, entry] : entriesByToken_) {
+            if (!visitItem(MakeSpanItem(entry))) break;
+        }
+        return static_cast<UINT>(outAliases.size() - initialCount);
+    }
+    bool keepGoing = true;
+    for (UINT64 b = firstBucket; keepGoing && b <= lastBucket; ++b) {
+        const BucketView bucket = bucketTable_.Find(b);
+        for (size_t i = 0u; i < bucket.count; ++i) {
+            if (!visitItem(bucket.items[i])) {
+                keepGoing = false;
+                break;
+            }
+        }
+    }
+    if (keepGoing && !largeSpans_.empty() && rangeEnd > largeMinBase_ && rangeStart < largeMaxEnd_) {
+        for (const auto& item : largeSpans_) {
+            if (!visitItem(item)) {
+                break;
+            }
+        }
+    }
+    return static_cast<UINT>(outAliases.size() - initialCount);
+}
+
 bool ScarlettResourceAddressRegistry::TryPeekAnyMetadata(
     UINT64 address, SpanMetadata& out, D3D12_RESOURCE_DIMENSION preferredDimension) const noexcept
 {

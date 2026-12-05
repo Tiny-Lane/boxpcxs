@@ -173,7 +173,6 @@ public:
     static constexpr UINT64 kCoherencyPageBytes = 4096ull;
     static constexpr UINT kCoherencyPageShift = 12u;
     static constexpr UINT64 kMaxCbvBytes = 65536ull;
-    static constexpr UINT64 kSrvRefreshWindowBytes = 4ull * 1024ull * 1024ull;
     static constexpr UINT64 kMaxBoundsExpandBytes = 64ull * 1024ull * 1024ull;
     static constexpr UINT64 kMaxPersistentStagingBytes = 4ull * 1024ull * 1024ull;
     static constexpr UINT64 kCbvRingSegmentBytes = 8ull * 1024ull * 1024ull;

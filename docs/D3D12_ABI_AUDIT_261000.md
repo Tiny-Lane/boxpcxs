@@ -1,6 +1,6 @@
 # GDKX 261000 ABI audit — audit/d3d12-abi
 
-Base: a2076a9adbbc81b2328491f8dd8470c5a8ca0a7a. Scope: S-05, S-08, S-11–S-13 of BOXPCXS_FULL_CODE_AUDIT_20261203.md. GPU page mappings/Page Pool belong to the memory worktree.
+Base `a2076a9adbbc81b2328491f8dd8470c5a8ca0a7a`. This historical review covers S-05, S-08 and S-11–S-13. The memory worktree covers GPU page mappings and Page Pool. [Original audit](audit/archive/BOXPCXS_FULL_CODE_AUDIT_20261203.md)
 
 ## Evidence and validation
 

@@ -379,21 +379,6 @@ private:
 };
 #pragma warning(pop)
 
-void ResetComputeProbeParamsFast(ComputeRootProbeSlot& slot) noexcept
-{
-    for (auto& p : slot.params) {
-        if (p.kind != ComputeRootProbeSlot::Kind::None) {
-            p.kind = ComputeRootProbeSlot::Kind::None;
-            p.value = 0ull;
-            if (p.c32Count > 0u) {
-                const size_t n = (std::min)(static_cast<size_t>(p.c32Count), p.c32Values.size());
-                std::memset(p.c32Values.data(), 0, n * sizeof(UINT32));
-                p.c32Count = 0u;
-            }
-        }
-    }
-}
-
 } // namespace
 
 void SetActiveComputeRefreshList(ScarlettCommandList* list, UINT64 listGeneration) noexcept
@@ -611,7 +596,8 @@ bool ResolveComputeRootGpuVa(
                     if (ctx->registry) {
                         UmaBufferRefreshContext refreshCtx{};
                         FillComputeRootRefreshContext(ctx, refreshCtx);
-                        (void)RefreshRegisteredUmaBufferAtVa(refreshCtx, m.resource.Get(), titleVa);
+                        (void)RefreshRegisteredUmaBufferAtVa(
+                            refreshCtx, m.resource.Get(), titleVa, m.validBytes - off);
                     }
                     pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
                         m.resource.Get(), off, m.desc.Width);
@@ -626,7 +612,8 @@ bool ResolveComputeRootGpuVa(
                 } else if (paramType == D3D12_ROOT_PARAMETER_TYPE_SRV && out.resource && ctx->registry) {
                     UmaBufferRefreshContext refreshCtx{};
                     FillComputeRootRefreshContext(ctx, refreshCtx);
-                    (void)RefreshRegisteredUmaBufferAtVa(refreshCtx, out.resource.Get(), titleVa);
+                    (void)RefreshRegisteredUmaBufferAtVa(
+                        refreshCtx, out.resource.Get(), titleVa, out.remainingBytes);
                 }
                 return true;
             }
@@ -781,7 +768,8 @@ bool ResolveComputeRootGpuVa(
         if (ctx->registry) {
             UmaBufferRefreshContext refreshCtx{};
             FillComputeRootRefreshContext(ctx, refreshCtx);
-            (void)RefreshRegisteredUmaBufferAtVa(refreshCtx, resolved.native.Get(), titleVa);
+            (void)RefreshRegisteredUmaBufferAtVa(
+                refreshCtx, resolved.native.Get(), titleVa, remainingBytes);
         }
         pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
             resolved.native.Get(), resolved.offset, resolved.desc.Width);
@@ -796,7 +784,8 @@ bool ResolveComputeRootGpuVa(
     } else if (paramType == D3D12_ROOT_PARAMETER_TYPE_SRV && out.resource && ctx->registry) {
         UmaBufferRefreshContext refreshCtx{};
         FillComputeRootRefreshContext(ctx, refreshCtx);
-        (void)RefreshRegisteredUmaBufferAtVa(refreshCtx, out.resource.Get(), titleVa);
+        (void)RefreshRegisteredUmaBufferAtVa(
+            refreshCtx, out.resource.Get(), titleVa, out.remainingBytes);
     }
     return true;
 }
@@ -893,106 +882,6 @@ void TraceComputeDispatchCountersSummary(const char* trigger, UINT64 sample) noe
         static_cast<unsigned long long>(snap.skippedUnbackedRootVa),
         static_cast<unsigned long long>(snap.strictRejected));
 }
-ComputeRootProbeSlot& AcquireComputeProbeSlot(const ScarlettCommandList* self) noexcept
-{
-    using ProbeSlotArray = std::array<ComputeRootProbeSlot, 8>;
-    static thread_local std::unique_ptr<ProbeSlotArray> s_slotsPtr;
-    static thread_local UINT64 s_seq = 0ull;
-    static thread_local size_t s_lastIdx = 0u;
-    if (!s_slotsPtr) [[unlikely]] {
-        s_slotsPtr.reset(new (std::nothrow) ProbeSlotArray{});
-        if (!s_slotsPtr) [[unlikely]] {
-            static ComputeRootProbeSlot s_oomFallback{};
-            return s_oomFallback;
-        }
-    }
-    auto& s_slots = *s_slotsPtr;
-
-    auto& last = s_slots[s_lastIdx];
-    if (last.list == self) {
-        if (last.recordingGeneration != self->recordingGeneration) {
-            last.recordingGeneration = self->recordingGeneration;
-            last.root = nullptr;
-            last.lastUnregisteredPso = nullptr;
-            ResetComputeProbeParamsFast(last);
-        }
-        last.useSeq = ++s_seq;
-        return last;
-    }
-
-    size_t lruIdx = 0u;
-    UINT64 lruSeq = (std::numeric_limits<UINT64>::max)();
-    for (size_t i = 0u; i < s_slots.size(); ++i) {
-        auto& s = s_slots[i];
-        if (s.list == self) {
-            if (s.recordingGeneration != self->recordingGeneration) {
-                s.recordingGeneration = self->recordingGeneration;
-                s.root = nullptr;
-                s.lastUnregisteredPso = nullptr;
-                ResetComputeProbeParamsFast(s);
-            }
-            s.useSeq = ++s_seq;
-            s_lastIdx = i;
-            return s;
-        }
-        if (s.list == nullptr) {
-            lruIdx = i;
-            lruSeq = 0ull;
-            break;
-        }
-        if (s.useSeq < lruSeq) {
-            lruSeq = s.useSeq;
-            lruIdx = i;
-        }
-    }
-    auto& dst = s_slots[lruIdx];
-    ResetComputeProbeParamsFast(dst);
-    dst.root = nullptr;
-    dst.lastUnregisteredPso = nullptr;
-    dst.list = self;
-    dst.recordingGeneration = self->recordingGeneration;
-    dst.useSeq = ++s_seq;
-    s_lastIdx = lruIdx;
-    return dst;
-}
-
-void StageComputeProbeC32(
-    const ScarlettCommandList* self,
-    UINT rootParameterIndex,
-    const UINT32* values,
-    UINT count,
-    UINT destOffset) noexcept
-{
-    auto& slot = AcquireComputeProbeSlot(self);
-    if (rootParameterIndex >= slot.params.size()) {
-        return;
-    }
-    auto& p = slot.params[rootParameterIndex];
-    if (p.kind != ComputeRootProbeSlot::Kind::C32) {
-        if (p.c32Count > 0u) {
-            const size_t n = (std::min)(static_cast<size_t>(p.c32Count), p.c32Values.size());
-            std::memset(p.c32Values.data(), 0, n * sizeof(UINT32));
-            p.c32Count = 0u;
-        }
-        p.kind = ComputeRootProbeSlot::Kind::C32;
-        p.value = 0ull;
-    }
-    if (values && count > 0u) {
-        for (UINT i = 0u; i < count; ++i) {
-            const UINT idx = destOffset + i;
-            if (idx == 0u) {
-                p.value = (p.value & 0xFFFFFFFF00000000ull) | static_cast<UINT64>(values[i]);
-            } else if (idx == 1u) {
-                p.value = (p.value & 0x00000000FFFFFFFFull) | (static_cast<UINT64>(values[i]) << 32u);
-            }
-            if (idx < p.c32Values.size()) {
-                p.c32Values[idx] = values[i];
-            }
-        }
-        p.c32Count = (std::max)(p.c32Count, destOffset + count);
-    }
-}
-
 namespace {
 
 UINT64 BufferViewElementBytesFromFormat(DXGI_FORMAT fmt, UINT stride, bool isRaw) noexcept
@@ -1228,16 +1117,16 @@ void RefreshComputeTableUmaBuffersSmart(
     // Trimming a bounded table's trailing empty entries cannot change which
     // SRVs are visited. Let the refresh path read it once and use its memo,
     // which also tracks writes, remaps, and storage notifications.
-    if (tableCount <= 512u) {
+    if (tableCount <= kMaxTableScanSlots) {
         (void)RefreshTranslatedTableUmaBuffers(ctx, descriptors, titleHandle, tableCount);
         return;
     }
     UINT effectiveScan = tableCount;
-    std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, 256u> scanPrefix{};
-    const auto scan = cmdlist_binding_detail::ScanOptComputeTableTokens(
+    std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, kMaxTableScanSlots> scanPrefix;
+    const auto scan = cmdlist_binding_detail::ScanDescriptorTableTokens(
         titleHandle, tableCount, false, scanPrefix);
     if (scan.valid && !scan.hasNonTokenNonZero) {
-        if (!scan.hasSrvOrLazySrvToken) {
+        if (scan.lastSrvOrLazySrvSlot == 0u) {
             return;
         }
         effectiveScan = scan.populatedEnd;
@@ -1249,11 +1138,8 @@ void RefreshComputeTableUmaBuffersSmart(
         ? std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>(
               scanPrefix.data(), scan.prefixTokenCount)
         : std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>{};
-    PreScannedTableUmaHint umaHint{};
-    const bool hasHint = cmdlist_binding_detail::BuildOptTableUmaHint(
-        scan.valid ? &scan : nullptr, effectiveScan, preScanned, umaHint);
-    (void)RefreshTranslatedTableUmaBuffers(
-        ctx, descriptors, titleHandle, effectiveScan, preScanned, hasHint ? &umaHint : nullptr);
+    (void)cmdlist_binding_detail::RefreshScannedTableUmaBuffers(
+        ctx, descriptors, titleHandle, effectiveScan, &scan, preScanned);
 }
 
 } // namespace pc_compat::d3d12_internal::binding_detail

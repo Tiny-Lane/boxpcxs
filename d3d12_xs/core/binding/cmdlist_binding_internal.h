@@ -5,7 +5,7 @@
 // - core/d3d12_xs_cmdlist_binding.cpp
 
 #include "../d3d12_xs_internal.h"
-#include "../uma/uma_buffer_refresh.h"
+#include "descriptor_table_scan.h"
 #include "uav_shadow_copy.h"
 
 #include <array>
@@ -21,22 +21,6 @@ struct ComputeResourceAccess;
 
 namespace pc_compat::d3d12_internal::binding_detail {
 struct PreResolvedComputeBinding;
-}
-
-namespace pc_compat::d3d12_internal::cmdlist_binding_detail {
-struct OptComputeTableScan;
-}
-
-namespace pc_compat::d3d12_internal::translated_gfx_detail {
-// Synchronizes CPU-updated UMA textures referenced by a translated descriptor table
-// (shared by both graphics draws and compute dispatches).
-void SyncTranslatedTableUmaTextures(
-    ScarlettCommandList& list,
-    UINT64 titleHandle,
-    UINT tableCount,
-    bool& outRecordedUpload,
-    const cmdlist_binding_detail::OptComputeTableScan* scan,
-    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens) noexcept;
 }
 
 namespace pc_compat::d3d12_internal::cmdlist_binding_detail {
@@ -93,85 +77,6 @@ struct OptTranslatedComputeExec {
     UINT64 countOffset = 0ull;
 };
 
-struct OptComputeTableScan {
-    static constexpr UINT kUmaPrefixTokenCapacity = 512u;
-    bool valid = false;
-    bool viewsCollected = false;
-    bool hasAnyToken = false;
-    bool ordinarySrvOnly = false;
-    bool hasCbvToken = false;
-    bool hasUavToken = false;
-    bool hasSrvOrLazySrvToken = false;
-    bool hasLazyToken = false;
-    bool hasPendingRawToken = false;
-    bool hasDeferredUmaTexToken = false;
-    bool hasNonTokenNonZero = false;
-    UINT scannedCount = 0u;
-    UINT populatedEnd = 0u;
-    UINT prefixTokenCount = 0u;
-    UINT lastSrvOrLazySrvSlot = 0u;
-    UINT lastAnySrvSlot = 0u;
-    UINT lastUavSlot = 0u;
-    UINT umaSrv64Count = 0u;
-    UINT umaSrv128Count = 0u;
-    UINT umaSrvLastSlot64 = 0u;
-    UINT umaSrvLastSlot128 = 0u;
-    bool umaHintValid = false;
-    UINT umaHintScanLimit = 0u;
-    UINT umaHintSrvCount = 0u;
-    uint64_t umaHintDigestLo = 0ull;
-    uint64_t umaHintDigestHi = 0ull;
-    std::vector<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> uavTokens;
-    std::vector<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> srvTokens;
-    std::vector<uint16_t> umaSrvIndices;
-
-    void ResetPreservingCapacity() noexcept
-    {
-        valid = false;
-        viewsCollected = false;
-        hasAnyToken = false;
-        ordinarySrvOnly = false;
-        hasCbvToken = false;
-        hasUavToken = false;
-        hasSrvOrLazySrvToken = false;
-        hasLazyToken = false;
-        hasPendingRawToken = false;
-        hasDeferredUmaTexToken = false;
-        hasNonTokenNonZero = false;
-        scannedCount = 0u;
-        populatedEnd = 0u;
-        prefixTokenCount = 0u;
-        lastSrvOrLazySrvSlot = 0u;
-        lastAnySrvSlot = 0u;
-        lastUavSlot = 0u;
-        umaSrv64Count = 0u;
-        umaSrv128Count = 0u;
-        umaSrvLastSlot64 = 0u;
-        umaSrvLastSlot128 = 0u;
-        umaHintValid = false;
-        umaHintScanLimit = 0u;
-        umaHintSrvCount = 0u;
-        umaHintDigestLo = 0ull;
-        umaHintDigestHi = 0ull;
-        uavTokens.clear();
-        srvTokens.clear();
-        umaSrvIndices.clear();
-    }
-};
-
-void ScanOptComputeTableTokensInto(
-    UINT64 titleHandle,
-    UINT tableCount,
-    bool collectComputeViews,
-    std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> prefixOut,
-    OptComputeTableScan& outScan) noexcept;
-
-OptComputeTableScan ScanOptComputeTableTokens(
-    UINT64 titleHandle,
-    UINT tableCount,
-    bool collectComputeViews = true,
-    std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> prefixOut = {}) noexcept;
-
 // A partial scan can contribute known resources but cannot certify the writer set.
 struct TextureViewAccess {
     ComPtr<ID3D12Resource> resource;
@@ -190,21 +95,6 @@ struct AliasTableAccess {
     bool complete = false;
     bool cacheable = false;
 };
-
-// Compute the narrowed slot span that RefreshTranslatedTableUmaBuffers needs to
-// inspect using a prior table scan. Returns 0 when the scan proves no SRV or
-// LazySrv tokens exist in the UMA refresh window.
-UINT ComputeTableUmaBufferRefreshCount(
-    const OptComputeTableScan* scan,
-    UINT resolvedCount) noexcept;
-
-// Builds a PreScannedTableUmaHint matching RefreshTranslatedTableUmaBuffers's exact
-// scanLimit/digest contract in O(1) (exact match) or O(srvCount) (trimmed window).
-bool BuildOptTableUmaHint(
-    const OptComputeTableScan* scan,
-    UINT refreshCount,
-    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
-    PreScannedTableUmaHint& outHint) noexcept;
 
 struct OptComputeListState {
     using Lease = pc_compat::ScarlettDescriptorBridge::DynamicTableLease;
@@ -255,7 +145,7 @@ struct OptComputeListState {
     std::vector<ID3D12Resource*> scratchBoundAliasTwins;
     std::vector<TextureViewAccess> scratchTextureViews;
     std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry> scratchSyncedUavEntries;
-    OptComputeTableScan scratchScan{};
+    DescriptorTableScan scratchScan{};
     AliasTableAccess scratchAliasAccess{};
 
     void ClearDispatchScratchRefs() noexcept
@@ -288,7 +178,7 @@ void ScanTableAliasAccessInto(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
     UINT tableCount,
-    const OptComputeTableScan* scan,
+    const DescriptorTableScan* scan,
     bool scanUavs,
     bool collectTextures,
     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
@@ -298,18 +188,15 @@ AliasTableAccess ScanTableAliasAccess(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
     UINT tableCount,
-    const OptComputeTableScan* scan = nullptr,
+    const DescriptorTableScan* scan = nullptr,
     bool scanUavs = true,
     bool collectTextures = false,
     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens = {});
 
 void SyncCrossFormatAliasTwinsBeforeCompute(
-    ScarlettCommandList* self,
+    ScarlettCommandList& list,
     ID3D12GraphicsCommandList* desktop,
-    ID3D12Resource* const* boundTwinResources,
-    UINT boundTwinCount,
-    ID3D12Resource* const* uavResources,
-    UINT uavCount) noexcept;
+    std::span<ID3D12Resource* const> boundTwins) noexcept;
 
 void MarkCrossFormatAliasSourcesAfterCompute(
     std::span<ID3D12Resource* const> writers, bool unknownWrites) noexcept;

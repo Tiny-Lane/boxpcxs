@@ -66,7 +66,7 @@ ByteAddressBuffer g_in18 : register(t19);
 ByteAddressBuffer g_in19 : register(t20);
 
 RWByteAddressBuffer g_dstArgs : register(u0);
-#if defined(INDIRECT_DIAG_BUDGET) || defined(INDIRECT_MESH_PROBE)
+#ifdef INDIRECT_DIAG_BUDGET
 // DWORD 0: converted cost (modulo 2^32); DWORD 1: individually clamped records.
 RWByteAddressBuffer g_budget : register(u1);
 static const uint kLimitedBit = 1u << 31;
@@ -152,9 +152,6 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
     bool limited = false;
     if (active) {
         first.x = LoadInput(job.srcSlot, src);
-#ifdef INDIRECT_MESH_PROBE
-        if ((job.flags & (1u << 30)) != 0u) g_budget.Store(8u, first.x);
-#endif
         if (draw) {
             first.y = LoadInput(job.srcSlot, src + 4u);
             first.zw = uint2(LoadInput(job.srcSlot, src + 8u), LoadInput(job.srcSlot, src + 12u));
@@ -201,7 +198,7 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
             limited = true;
         }
     }
-#if defined(INDIRECT_DIAG_BUDGET) || defined(INDIRECT_MESH_PROBE)
+#ifdef INDIRECT_DIAG_BUDGET
     NoteGroupWork(lane, validLanes, cost, limited);
 #endif
     if (!valid) return;
@@ -212,9 +209,6 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
         }
     }
     g_dstArgs.Store3(dst, first.xyz);
-#ifdef INDIRECT_MESH_PROBE
-    if ((job.flags & (1u << 30)) != 0u) g_budget.Store3(12u, first.xyz);
-#endif
     if (wordCount >= 4u) {
         g_dstArgs.Store(dst + 12u, first.w);
     }
@@ -264,7 +258,7 @@ void Main(uint lane : SV_GroupIndex)
 {
     // header.x = jobCount, header.y = totalRecords, header.z = headerFlags (kResetBudget).
     uint3 header = g_jobTable.Load3(0u);
-#if defined(INDIRECT_DIAG_BUDGET) || defined(INDIRECT_MESH_PROBE)
+#ifdef INDIRECT_DIAG_BUDGET
     if (lane == 0u && (header.z & kResetBudget) != 0u) {
         g_budget.Store2(0u, uint2(0u, 0u));
     }
@@ -276,7 +270,7 @@ void Main(uint lane : SV_GroupIndex)
         gs_activeCount[lane] = activeCount;
         StoreCount(job, activeCount);
     }
-#if defined(INDIRECT_DIAG_BUDGET) || defined(INDIRECT_MESH_PROBE)
+#ifdef INDIRECT_DIAG_BUDGET
     AllMemoryBarrierWithGroupSync();
 #else
     GroupMemoryBarrierWithGroupSync();
@@ -285,7 +279,7 @@ void Main(uint lane : SV_GroupIndex)
     for (uint base = 0u; base < header.y; base += INDIRECT_GROUP_SIZE) {
         uint validLanes = min((uint)INDIRECT_GROUP_SIZE, header.y - base);
         uint record = base + lane;
-#if !defined(INDIRECT_DIAG_BUDGET) && !defined(INDIRECT_MESH_PROBE)
+#ifndef INDIRECT_DIAG_BUDGET
         if (lane >= validLanes) {
             break;
         }

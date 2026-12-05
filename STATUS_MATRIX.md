@@ -5,7 +5,7 @@ Batch 3 integration (2026-12-03, audit/b3-integration): see [Agent 09 verificati
 | Module | Artifact(s) | Scope | Build & Test Status |
 | --- | --- | --- | --- |
 | `host` | `boxpcxs-host.exe` | Native DLL/EXE host loader (`play-module`, `inspect`, `play-exe`, `prepare-exe`, `run-prepared-exe`), static slot-0 TLS binding, title identity isolation, and title-free Compute/Graphics PSO prewarm workers (`warm`, `warm-gfx`) | Passing (`host_pe_test.exe`, `host_context_test.exe`, hosted DLL/EXE fixtures `host_test_module.dll` and `host_test_title.exe`, plus invalid-request rejection) |
-| `cpu_isa_compat` | `cpu_isa_compat.lib` | Generic VEH + first-exception dynamic patching (`CLZERO`, `MONITORX`/`MWAITX`, `SSE4a`, `CLWB`, `RDPRU`, `RDPID`) and descriptor-driven host patch API | Passing (`/W4 /WX`, tested via `xmem_test.exe`) |
+| `cpu_isa_compat` | `cpu_isa_compat.lib` | Generic VEH + first-exception dynamic patching (`CLZERO`, `MONITORX`/`MWAITX`, `SSE4a`, `CLWB`, `RDPRU`, `RDPID`) and descriptor-driven host patch API | `cpu_isa_compat_test.exe` owns the ISA unit tests. `xmem_test.exe` verifies CLZERO through the loaded DLL. |
 | `audio_backend` | `pc_compat_audio_backend.lib` | 48 kHz mixer, WASAPI sink + offline capture, PCM16 / FFT-IR / XMA2 / RFC 6716 Opus decoders | Passing (`audio_backend_test.exe`) |
 | `xcrdapi` | `XCRDAPI.dll` | DirectStorage (`DStorageGetFactory`, `IDStorageFactoryX*`/`QueueX*`/`FileX`/`StatusArrayX`), RFC 1950 Zlib + 6-codec AVX2 BCPack | Passing (`xcrdapi_test.exe`) |
 | `xg_xs` | `xg_xs.dll` | RDNA2 Linear / 256B / 4KB / 64KB 1D/2D/3D texture layout computer and CPU tile/detile | Passing (`xg_xs_test.exe`) |

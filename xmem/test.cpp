@@ -6,12 +6,10 @@
 #endif
 
 #include <windows.h>
-#include "../cpu_isa_compat/cpu_isa_compat.h"
 #include "xmem_write_watch.h"
 #include "xmem_region_metadata.h"
 #include "../common/scarlett_page_mapping_abi.h"
 
-#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -238,19 +236,7 @@ DWORD InvokeClzeroCatchSeh(RawClzeroCallerFn fn, void* target, const void* stub)
     }
 }
 
-bool TestCpuIsaCompatSmoke(const std::wstring& dllPath) {
-    using namespace pc_compat::clzero;
-    const uint8_t abc[3] = {'a', 'b', 'c'};
-    constexpr std::array<uint8_t, 32> kAbcSha256 = {
-        0xBAu, 0x78u, 0x16u, 0xBFu, 0x8Fu, 0x01u, 0xCFu, 0xEAu,
-        0x41u, 0x41u, 0x40u, 0xDEu, 0x5Du, 0xAEu, 0x22u, 0x23u,
-        0xB0u, 0x03u, 0x61u, 0xA3u, 0x96u, 0x17u, 0x7Au, 0x9Cu,
-        0xB4u, 0x10u, 0xFFu, 0x61u, 0xF2u, 0x00u, 0x15u, 0xADu,
-    };
-    CHECK(Sha256(abc, 3u) == kAbcSha256, "SHA-256 'abc' vector mismatch");
-    const CpuFeatures cpu = DetectCpuFeatures();
-    if (cpu.bestIsa == IsaKind::Avx2) CHECK(cpu.hasAvx && cpu.osYmmEnabled && cpu.hasAvx2, "AVX2 CPUID mismatch");
-
+bool TestClzeroVehFromDll(const std::wstring& dllPath) {
     // Live CLZERO VEH smoke: load xmem.dll, execute {0F 01 FC C3} on 64B line, unload cleanly.
     auto* code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
     auto* data = static_cast<uint8_t*>(VirtualAlloc(nullptr, 256u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -276,8 +262,7 @@ bool TestCpuIsaCompatSmoke(const std::wstring& dllPath) {
     VirtualFree(data, 0, MEM_RELEASE);
     VirtualFree(code, 0, MEM_RELEASE);
     CHECK(clearedOk, "Live CLZERO VEH failed to zero exact 64B cache line");
-    std::printf("PASS: CPU ISA compat smoke (SHA-256, hasClzero=%d, isa=%s, live CLZERO VEH)\n",
-                cpu.hasClzero ? 1 : 0, IsaHotPatchLabel(cpu.bestIsa));
+    std::puts("PASS: xmem.dll installs the live CLZERO VEH and clears the exact cache line");
     return true;
 }
 
@@ -1921,7 +1906,7 @@ int main() {
     }
 
     const std::wstring dllPath = GetSiblingDllPath();
-    if (!TestCpuIsaCompatSmoke(dllPath)) return 1;
+    if (!TestClzeroVehFromDll(dllPath)) return 1;
 
     const HMODULE xmem = LoadLibraryW(dllPath.c_str());
     if (!xmem) {

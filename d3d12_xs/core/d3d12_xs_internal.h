@@ -18,6 +18,7 @@
 #include "../scarlett_resource_proxy.h"
 #include "../scarlett_resource_registry.h"
 #include "../scarlett_srv_backing.h"
+#include "../scarlett_sync_diagnostics.h"
 #include "../scarlett_timestamp_readback.h"
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../uma_upload/uma_upload_memory.h"
@@ -169,6 +170,18 @@ inline bool Enabled(const wchar_t* variable) noexcept
     } catch (...) {
         return EnabledUncached(variable);
     }
+}
+
+inline bool DredDiagnosticsEnabled() noexcept
+{
+    static const bool enabled = EnabledUncached(L"PC_COMPAT_D3D12_DRED");
+    return enabled;
+}
+
+inline bool RecentOpTraceEnabled() noexcept
+{
+    static const bool enabled = DredDiagnosticsEnabled() || sync_diag::ActiveRing() != nullptr;
+    return enabled;
 }
 
 void RegisterTelemetryDescriptorBridge(const std::shared_ptr<pc_compat::ScarlettDescriptorBridge>& bridge) noexcept;
@@ -845,9 +858,8 @@ size_t BeginSmallSlotMemoryReadback(ScarlettCommandList* list, UINT64 titleAddre
 void FinishSmallSlotMemoryReadback(ScarlettCommandList* list, size_t index) noexcept;
 
 // Selective compute-UAV GPU->CPU readback (deduplicated per command list with
-// submission-time epilogue snapshot) and intra-list cross-alias propagation
-// for coherent/non-WC buffers (<= 1 MiB), small WC buffers (<= 256 KiB), and
-// cross-aliased placed copies (< 1 MiB).
+// submission-time epilogue snapshot) remains bounded for coherent/non-WC and WC
+// buffers. GPU-to-GPU cross-alias propagation has no source size cutoff.
 void PrepareSelectiveComputeUavReadbacks(
     ScarlettCommandList* list,
     std::span<ID3D12Resource* const> uavResources) noexcept;
@@ -1464,7 +1476,9 @@ struct ScarlettCommandList {
     void PushRecentOpTrace(UINT8 kind, const uint8_t* sha8, UINT32 x, UINT32 y, UINT32 z,
                            UINT64 detail = 0ull, UINT8 flags = 0u) noexcept
     {
+        // Recording and graphics-state reuse use the count even when no trace is requested.
         const UINT32 seq = recentOpTotal++;
+        if (!RecentOpTraceEnabled()) return;
         auto& slot = recentOps[seq % kRecentOpTraceCapacity];
         slot.seq = seq;
         slot.kind = kind;

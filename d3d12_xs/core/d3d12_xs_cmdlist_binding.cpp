@@ -89,442 +89,6 @@ bool ResolveComputeTableTlasTitleVa(
     return false;
 }
 
-void RecordCsUavDiagIfTargetFrame(
-    ScarlettCommandList* self,
-    ID3D12GraphicsCommandList* desktop,
-    const pc_compat::translated_shader_cache::TranslatedComputePlan& plan,
-    const pc_compat::scarlett_compute::ComputeResourceAccess& access,
-    const OptTranslatedComputeExec& execIn,
-    UINT groupsX,
-    UINT groupsY,
-    UINT groupsZ,
-    bool indexesGlobalHeap,
-    bool hasUnknownBufferWrites,
-    bool isComputeQueueList,
-    std::span<ID3D12Resource* const> uavBarrierResources,
-    std::span<const TextureViewAccess> textureViews,
-    std::span<const pc_compat::scarlett_compute::ResolvedRootGpuVa> resolvedVas,
-    std::span<const OptResolvedTableInfo> dispatchTables) noexcept
-try
-{
-    if (!gbuffer_pipeline_diag::IsEnabled()) [[likely]] {
-        return;
-    }
-    if (!self || !desktop || (!access.mayWriteBufferUav && !access.mayWriteTextureUav)) {
-        return;
-    }
-    const UINT cur3dFrame = self->activePassShared
-        ? static_cast<UINT>(self->activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed) + 1u)
-        : 0u;
-    if (cur3dFrame != gbuffer_pipeline_diag::Target3dFrame()) {
-        return;
-    }
-    if (desktop->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
-        return;
-    }
-    ComPtr<ID3D12Device> devHold;
-    ID3D12Device* dev = self->cachedDesktopDevice.Get();
-    if (!dev) {
-        if (FAILED(desktop->GetDevice(IID_PPV_ARGS(devHold.GetAddressOf()))) || !devHold) {
-            return;
-        }
-        dev = devHold.Get();
-    }
-    auto* const lease = gbuffer_pipeline_diag::ActiveLeaseMap::Instance().GetOrCreate(
-        self, self->recordingGeneration, dev, cur3dFrame, /*allowPipelineStats=*/!isComputeQueueList);
-    if (!lease) {
-        return;
-    }
-    cmdlist_core_detail::FlushPendingBarriersIfAny(self);
-
-    uint64_t csSha64 = 0ull;
-    std::memcpy(&csSha64, plan.sourceSha256.data(), sizeof(csSha64));
-    const bool isIndirect = execIn.isIndirect;
-
-    auto peekTitleVa = [&](ID3D12Resource* res) noexcept -> uint64_t {
-        if (!res || !self->resourceRegistry) {
-            return 0ull;
-        }
-        pc_compat::ScarlettResourceAddressRegistry::SpanMetadata sm{};
-        return self->resourceRegistry->TryPeekByNativeMetadata(res, sm) ? sm.baseAddress : 0ull;
-    };
-
-    UINT capturedBufs = 0u;
-    if (access.mayWriteBufferUav) {
-        for (ID3D12Resource* res : uavBarrierResources) {
-            if (!res || capturedBufs >= 4u) {
-                continue;
-            }
-            const auto d = res->GetDesc();
-            if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-                continue;
-            }
-            D3D12_HEAP_PROPERTIES hp{};
-            const bool hasHp = SUCCEEDED(res->GetHeapProperties(&hp, nullptr));
-            if (hasHp && hp.Type == D3D12_HEAP_TYPE_READBACK) {
-                continue;
-            }
-            const bool isUpload = hasHp &&
-                (hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE_GPU_UPLOAD);
-            if (!self->computeRecording.RetainExternalObject(res)) {
-                continue;
-            }
-            gbuffer_pipeline_diag::CsUavMeta m{};
-            m.csSha64 = csSha64;
-            m.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res));
-            m.widthBytes = d.Width;
-            m.height = 1u;
-            m.groupsX = groupsX;
-            m.groupsY = groupsY;
-            m.groupsZ = groupsZ;
-            m.isIndirect = isIndirect;
-            m.isTexture = false;
-            m.usesDirectHeap = indexesGlobalHeap;
-            m.hasUnknownBufWrites = hasUnknownBufferWrites;
-            m.titleBaseVa = peekTitleVa(res);
-            const auto curState = isUpload
-                ? D3D12_RESOURCE_STATE_GENERIC_READ
-                : self->computeRecording.UmaPoolStateBeforeCopy(res);
-            (void)lease->RecordCsUavSnapshot(
-                desktop, m, res, curState, isUpload,
-                !isUpload && ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0));
-            ++capturedBufs;
-        }
-        if (capturedBufs == 0u && indexesGlobalHeap) {
-            gbuffer_pipeline_diag::CsUavMeta m{};
-            m.csSha64 = csSha64;
-            m.groupsX = groupsX;
-            m.groupsY = groupsY;
-            m.groupsZ = groupsZ;
-            m.isIndirect = isIndirect;
-            m.isTexture = false;
-            m.usesDirectHeap = true;
-            m.hasUnknownBufWrites = hasUnknownBufferWrites;
-            (void)lease->RecordCsUavSnapshot(desktop, m, nullptr, D3D12_RESOURCE_STATE_COMMON, false, false);
-        }
-    }
-
-    bool anyR32TexUav = false;
-    if (access.mayWriteTextureUav) {
-        UINT capturedTex = 0u;
-        for (const auto& tv : textureViews) {
-            if (!tv.write || !tv.resource || capturedTex >= 4u) {
-                continue;
-            }
-            ID3D12Resource* const res = tv.resource.Get();
-            const auto d = res->GetDesc();
-            if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-                continue;
-            }
-            if (d.Format == DXGI_FORMAT_R32_TYPELESS ||
-                d.Format == DXGI_FORMAT_R32_FLOAT ||
-                d.Format == DXGI_FORMAT_R16_FLOAT) {
-                anyR32TexUav = true;
-            }
-            if (!self->computeRecording.RetainExternalObject(res)) {
-                continue;
-            }
-            gbuffer_pipeline_diag::CsUavMeta m{};
-            m.csSha64 = csSha64;
-            m.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res));
-            m.widthBytes = d.Width;
-            m.height = d.Height;
-            m.groupsX = groupsX;
-            m.groupsY = groupsY;
-            m.groupsZ = groupsZ;
-            m.format = static_cast<uint16_t>(d.Format);
-            m.mipLevels = d.MipLevels;
-            m.mipSlice = static_cast<uint8_t>((std::min)(tv.firstMip, 255u));
-            m.isIndirect = isIndirect;
-            m.isTexture = true;
-            m.usesDirectHeap = indexesGlobalHeap;
-            m.hasUnknownBufWrites = hasUnknownBufferWrites;
-            m.titleBaseVa = peekTitleVa(res);
-            (void)lease->RecordCsUavSnapshot(
-                desktop, m, res, D3D12_RESOURCE_STATE_COMMON, false, false);
-            ++capturedTex;
-        }
-    }
-
-    const bool wantCsInputs =
-        (isIndirect && access.mayWriteBufferUav) ||
-        anyR32TexUav ||
-        (access.mayWriteBufferUav && !uavBarrierResources.empty() && indexesGlobalHeap);
-    if (!wantCsInputs || lease->HasCsInputSha(csSha64)) {
-        return;
-    }
-
-    if (isIndirect && execIn.argBuffer) {
-        ID3D12Resource* const argRes = execIn.argBuffer;
-        const auto d = argRes->GetDesc();
-        D3D12_HEAP_PROPERTIES hp{};
-        const bool hasHp = SUCCEEDED(argRes->GetHeapProperties(&hp, nullptr));
-        const bool isReadback = hasHp && (hp.Type == D3D12_HEAP_TYPE_READBACK);
-        const bool isUpload = hasHp &&
-            (hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE_GPU_UPLOAD);
-        if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !isReadback &&
-            execIn.argOffset < d.Width &&
-            self->computeRecording.RetainExternalObject(argRes)) {
-            gbuffer_pipeline_diag::CsInputMeta im{};
-            im.csSha64 = csSha64;
-            im.kind = gbuffer_pipeline_diag::CsInputKind::IndArg;
-            im.slotIndex = execIn.maxCount;
-            im.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(argRes));
-            im.titleVa = peekTitleVa(argRes);
-            const auto argState = isUpload
-                ? D3D12_RESOURCE_STATE_GENERIC_READ
-                : D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-            (void)lease->RecordCsInputBufSnapshot(
-                desktop, im, argRes, execIn.argOffset, argState, isUpload, false);
-        }
-    }
-
-    UINT capturedRootBufs = 0u;
-    const size_t rootCount = (std::min)(plan.rootDescriptors.size(), resolvedVas.size());
-    for (size_t i = 0u; i < rootCount && capturedRootBufs < 4u; ++i) {
-        const auto& rd = plan.rootDescriptors[i];
-        if (rd.paramType != D3D12_ROOT_PARAMETER_TYPE_CBV &&
-            rd.paramType != D3D12_ROOT_PARAMETER_TYPE_SRV) {
-            continue;
-        }
-        if (pc_compat::translated_shader_cache::IsHwRtTlasRootSlot(rd.titleSlot)) {
-            continue;
-        }
-        ID3D12Resource* const res = resolvedVas[i].resource.Get();
-        if (!res) {
-            continue;
-        }
-        const auto d = res->GetDesc();
-        if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-            continue;
-        }
-        D3D12_HEAP_PROPERTIES hp{};
-        const bool hasHp = SUCCEEDED(res->GetHeapProperties(&hp, nullptr));
-        if (hasHp && hp.Type == D3D12_HEAP_TYPE_READBACK) {
-            continue;
-        }
-        const bool isUpload = hasHp &&
-            (hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE_GPU_UPLOAD);
-        const UINT64 baseVa = res->GetGPUVirtualAddress();
-        if (baseVa == 0ull || resolvedVas[i].gpuVirtualAddress < baseVa) {
-            continue;
-        }
-        const UINT64 byteOffset = resolvedVas[i].gpuVirtualAddress - baseVa;
-        if (byteOffset >= d.Width || !self->computeRecording.RetainExternalObject(res)) {
-            continue;
-        }
-        gbuffer_pipeline_diag::CsInputMeta im{};
-        im.csSha64 = csSha64;
-        im.kind = (rd.paramType == D3D12_ROOT_PARAMETER_TYPE_CBV)
-            ? gbuffer_pipeline_diag::CsInputKind::RootCbv
-            : gbuffer_pipeline_diag::CsInputKind::RootSrv;
-        im.slotIndex = rd.titleSlot;
-        im.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res));
-        if (rd.titleSlot < pc_compat::scarlett_compute::ComputeCommandRecording::kMaxTitleRootParams) {
-            im.titleVa = self->computeRecording.GetStagedRootDescriptor(rd.titleSlot).titleVa;
-        }
-        if (im.titleVa == 0ull) {
-            im.titleVa = peekTitleVa(res);
-        }
-        const auto curState = isUpload
-            ? D3D12_RESOURCE_STATE_GENERIC_READ
-            : self->computeRecording.UmaPoolStateBeforeCopy(res);
-        if (lease->RecordCsInputBufSnapshot(
-                desktop, im, res, byteOffset, curState, isUpload,
-                !isUpload && ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0))) {
-            ++capturedRootBufs;
-        }
-    }
-
-    using Bridge = pc_compat::ScarlettDescriptorBridge;
-    const Bridge* const descriptors = self->descriptors.get();
-    UINT capturedTableCbvs = 0u;
-    UINT capturedTableBufSrvs = 0u;
-    UINT capturedTableTexSrvs = 0u;
-    std::array<ID3D12Resource*, 8u> seenTexInputs{};
-    UINT seenTexCount = 0u;
-    auto markSeenTex = [&](ID3D12Resource* r) noexcept -> bool {
-        for (UINT k = 0u; k < seenTexCount; ++k) {
-            if (seenTexInputs[k] == r) {
-                return false;
-            }
-        }
-        if (seenTexCount < seenTexInputs.size()) {
-            seenTexInputs[seenTexCount++] = r;
-        }
-        return true;
-    };
-
-    UINT scannedTables = 0u;
-    for (size_t ti = 0u; ti < dispatchTables.size() && scannedTables < 4u; ++ti) {
-        const auto& dt = dispatchTables[ti];
-        if (dt.isSampler || dt.titleHandle < 0x10000ull || dt.resolvedCount == 0u) {
-            continue;
-        }
-        ++scannedTables;
-        const UINT tableTag = static_cast<UINT>(ti) << 16u;
-        const UINT scanSlots = (std::min)(dt.resolvedCount, 32u);
-        std::array<Bridge::CpuMirrorToken, 32u> toks{};
-        if (!CopyTitleTableBytes(
-                toks.data(),
-                reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(dt.titleHandle)),
-                static_cast<SIZE_T>(scanSlots) * sizeof(Bridge::CpuMirrorToken))) {
-            continue;
-        }
-        for (UINT s = 0u; s < scanSlots; ++s) {
-            if (capturedTableCbvs >= 4u && capturedTableBufSrvs >= 4u && capturedTableTexSrvs >= 4u) {
-                break;
-            }
-            const auto& tok = toks[s];
-            if (tok.magic != Bridge::kCpuMirrorTokenMagic) {
-                continue;
-            }
-            if (Bridge::IsValidCbvMirrorToken(tok)) {
-                if (capturedTableCbvs < 4u && tok.cbv.titleAddr >= 0x10000ull && tok.cbv.titleSize > 0u) {
-                    uint8_t cbvBytes[64]{};
-                    const UINT wantBytes = (std::min)(tok.cbv.titleSize, 64u);
-                    if (pc_compat::uma_upload_detail::CopyUmaBytesGuarded(
-                            reinterpret_cast<const void*>(static_cast<uintptr_t>(tok.cbv.titleAddr)),
-                            cbvBytes, wantBytes)) {
-                        gbuffer_pipeline_diag::CsInputMeta im{};
-                        im.csSha64 = csSha64;
-                        im.kind = gbuffer_pipeline_diag::CsInputKind::TableCbv;
-                        im.slotIndex = tableTag | s;
-                        im.titleVa = tok.cbv.titleAddr;
-                        im.widthBytes = tok.cbv.titleSize;
-                        im.height = 1u;
-                        if (lease->RecordCsInputCpuSnapshot(im, cbvBytes, wantBytes)) {
-                            ++capturedTableCbvs;
-                        }
-                    }
-                }
-                continue;
-            }
-            if (!descriptors) {
-                continue;
-            }
-            Bridge::CpuMirrorToken effectiveTok = tok;
-            if (Bridge::IsPendingRawToken(tok)) {
-                Bridge::PendingRawMaterializeResult matRes{};
-                if (descriptors->ResolvePendingRawTokenForExternal(tok, effectiveTok, &matRes) &&
-                    matRes.ok && matRes.isNull) {
-                    continue;
-                }
-            }
-            const uint8_t kind = static_cast<uint8_t>(effectiveTok.kindAndGen & 0xFu);
-            if (kind != Bridge::kCpuMirrorKindSrv && kind != Bridge::kCpuMirrorKindLazySrv) {
-                continue;
-            }
-            D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-            ComPtr<ID3D12Resource> srvRes;
-            descriptors->InspectCpuMirrorSrv(effectiveTok, srvDesc, srvRes);
-            if (!srvRes) {
-                continue;
-            }
-            if (srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && capturedTableBufSrvs < 4u) {
-                const auto d = srvRes->GetDesc();
-                if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-                    continue;
-                }
-                D3D12_HEAP_PROPERTIES hp{};
-                const bool hasHp = SUCCEEDED(srvRes->GetHeapProperties(&hp, nullptr));
-                if (hasHp && hp.Type == D3D12_HEAP_TYPE_READBACK) {
-                    continue;
-                }
-                const bool isUpload = hasHp &&
-                    (hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE_GPU_UPLOAD);
-                UINT64 byteOffset = 0ull;
-                if ((srvDesc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0) {
-                    byteOffset = srvDesc.Buffer.FirstElement * 4ull;
-                } else if (srvDesc.Buffer.StructureByteStride > 0u) {
-                    byteOffset = srvDesc.Buffer.FirstElement * static_cast<UINT64>(srvDesc.Buffer.StructureByteStride);
-                } else if (srvDesc.Buffer.FirstElement != 0ull) {
-                    continue;
-                }
-                if (byteOffset >= d.Width || !self->computeRecording.RetainExternalObject(srvRes.Get())) {
-                    continue;
-                }
-                gbuffer_pipeline_diag::CsInputMeta im{};
-                im.csSha64 = csSha64;
-                im.kind = gbuffer_pipeline_diag::CsInputKind::TableBufSrv;
-                im.slotIndex = tableTag | s;
-                im.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(srvRes.Get()));
-                im.titleVa = peekTitleVa(srvRes.Get());
-                im.srvFormat = static_cast<uint16_t>(srvDesc.Format);
-                const auto curState = isUpload
-                    ? D3D12_RESOURCE_STATE_GENERIC_READ
-                    : self->computeRecording.UmaPoolStateBeforeCopy(srvRes.Get());
-                if (lease->RecordCsInputBufSnapshot(
-                        desktop, im, srvRes.Get(), byteOffset, curState, isUpload,
-                        !isUpload && ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0))) {
-                    ++capturedTableBufSrvs;
-                }
-            } else if (srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D && capturedTableTexSrvs < 4u) {
-                const auto d = srvRes->GetDesc();
-                if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-                    d.SampleDesc.Count != 1u ||
-                    (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
-                    d.MipLevels == 0u ||
-                    !markSeenTex(srvRes.Get()) ||
-                    !self->computeRecording.RetainExternalObject(srvRes.Get())) {
-                    continue;
-                }
-                gbuffer_pipeline_diag::CsInputMeta im{};
-                im.csSha64 = csSha64;
-                im.kind = gbuffer_pipeline_diag::CsInputKind::TableTexSrv;
-                im.slotIndex = tableTag | s;
-                im.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(srvRes.Get()));
-                im.titleVa = peekTitleVa(srvRes.Get());
-                const UINT detMip = (std::min)(srvDesc.Texture2D.MostDetailedMip, UINT{d.MipLevels} - 1u);
-                im.mipSlice = static_cast<uint8_t>((std::min)(detMip, 255u));
-                if (lease->RecordCsInputTexSnapshot(
-                        desktop, im, srvRes.Get(), srvDesc.Format, D3D12_RESOURCE_STATE_COMMON)) {
-                    ++capturedTableTexSrvs;
-                }
-            }
-        }
-    }
-
-    for (const auto& tv : textureViews) {
-        if (capturedTableTexSrvs >= 4u) {
-            break;
-        }
-        if (tv.write || !tv.resource) {
-            continue;
-        }
-        ID3D12Resource* const res = tv.resource.Get();
-        const auto d = res->GetDesc();
-        if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-            d.SampleDesc.Count != 1u ||
-            (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
-            d.MipLevels == 0u) {
-            continue;
-        }
-        if (d.Format != DXGI_FORMAT_R32_TYPELESS &&
-            d.Format != DXGI_FORMAT_R32_FLOAT &&
-            d.Format != DXGI_FORMAT_R16_FLOAT) {
-            continue;
-        }
-        if (!markSeenTex(res) || !self->computeRecording.RetainExternalObject(res)) {
-            continue;
-        }
-        gbuffer_pipeline_diag::CsInputMeta im{};
-        im.csSha64 = csSha64;
-        im.kind = gbuffer_pipeline_diag::CsInputKind::TableTexSrv;
-        const UINT mip = (std::min)(tv.firstMip, UINT{d.MipLevels} - 1u);
-        im.slotIndex = 0xFFFF0000u | mip;
-        im.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res));
-        im.titleVa = peekTitleVa(res);
-        im.mipSlice = static_cast<uint8_t>((std::min)(mip, 255u));
-        if (lease->RecordCsInputTexSnapshot(
-                desktop, im, res, d.Format, D3D12_RESOURCE_STATE_COMMON)) {
-            ++capturedTableTexSrvs;
-        }
-    }
-}
-catch (...) {
-}
-
 bool TryRecordTranslatedComputeOptimized(
     ScarlettCommandList* self,
     std::span<ID3D12DescriptorHeap* const> activeDesktopHeaps,
@@ -745,7 +309,7 @@ bool TryRecordTranslatedComputeOptimized(
             workListAllocationFailed = true;
         }
     };
-    const auto recordViewAccess = [&](UINT64 handle, UINT count, const OptComputeTableScan& scan,
+    const auto recordViewAccess = [&](UINT64 handle, UINT count, const DescriptorTableScan& scan,
                                       std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preTokens,
                                       bool wantTextures = true,
                                       bool wantWriters = true) noexcept {
@@ -782,7 +346,7 @@ bool TryRecordTranslatedComputeOptimized(
         }
     };
     auto maybeRefreshTableUma = [&](UINT64 titleHandle, UINT resolvedCount,
-                                    const OptComputeTableScan* scan,
+                                    const DescriptorTableScan* scan,
                                     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScanned = {},
                                     bool mayAccessBufSrv = true,
                                     bool mayAccessTexSrv = true) noexcept {
@@ -791,7 +355,7 @@ bool TryRecordTranslatedComputeOptimized(
         }
         const bool runTexSync = mayAccessTexSrv &&
             (!scan || !scan->valid || scan->scannedCount < resolvedCount ||
-             scan->hasNonTokenNonZero || scan->hasSrvOrLazySrvToken || scan->hasDeferredUmaTexToken);
+             scan->hasNonTokenNonZero || scan->lastAnySrvSlot != 0u);
         const UINT refreshCount = mayAccessBufSrv
             ? ComputeTableUmaBufferRefreshCount(scan, resolvedCount)
             : 0u;
@@ -830,11 +394,8 @@ bool TryRecordTranslatedComputeOptimized(
             }
             return;
         }
-        PreScannedTableUmaHint umaHint{};
-        const bool hasHint = BuildOptTableUmaHint(scan, refreshCount, preScanned, umaHint);
-        (void)RefreshTranslatedTableUmaBuffers(
-            tableRefreshCtx, descriptors, titleHandle, refreshCount, preScanned,
-            hasHint ? &umaHint : nullptr);
+        (void)RefreshScannedTableUmaBuffers(
+            tableRefreshCtx, descriptors, titleHandle, refreshCount, scan, preScanned);
         if (profTblUma) {
             LARGE_INTEGER t2{};
             QueryPerformanceCounter(&t2);
@@ -1361,11 +922,12 @@ bool TryRecordTranslatedComputeOptimized(
             }
 
             auto& scan = state.scratchScan;
-            scan.ResetPreservingCapacity();
             std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken,
-                       OptComputeTableScan::kUmaPrefixTokenCapacity> scanPrefix;
+                       kMaxTableScanSlots> scanPrefix;
             if (!samplerTable && descriptors->CpuCopyMirrorEnabled()) {
-                ScanOptComputeTableTokensInto(titleHandle, tableCount, true, scanPrefix, scan);
+                ScanDescriptorTableTokensInto(titleHandle, tableCount, true, scanPrefix, scan);
+            } else {
+                scan.ResetPreservingCapacity();
             }
             auto preScannedTokens = scan.valid
                 ? std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>(
@@ -1463,10 +1025,8 @@ bool TryRecordTranslatedComputeOptimized(
                 // Materialization can replace lazy/packed descriptors. A pre-resolve
                 // token snapshot must not drive barriers or resource ownership after
                 // the bridge has changed the slot's backing.
-                if (scan.valid && (scan.hasLazyToken || scan.hasPendingRawToken ||
-                    scan.hasDeferredUmaTexToken || scan.hasNonTokenNonZero)) {
-                    scan.ResetPreservingCapacity();
-                    ScanOptComputeTableTokensInto(titleHandle, resolvedCount, true, scanPrefix, scan);
+                if (scan.valid && scan.NeedsPostResolveScan()) {
+                    ScanDescriptorTableTokensInto(titleHandle, resolvedCount, true, scanPrefix, scan);
                     preScannedTokens = scan.valid
                         ? std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>(
                             scanPrefix.data(), scan.prefixTokenCount)
@@ -2027,10 +1587,7 @@ bool TryRecordTranslatedComputeOptimized(
     }
     const UINT uavBarrierResCount = static_cast<UINT>(uavBarrierResources.size());
     if (!dispatchBoundAliasTwins.empty()) {
-        SyncCrossFormatAliasTwinsBeforeCompute(
-            self, desktop,
-            dispatchBoundAliasTwins.data(), static_cast<UINT>(dispatchBoundAliasTwins.size()),
-            uavBarrierResources.data(), uavBarrierResCount);
+        SyncCrossFormatAliasTwinsBeforeCompute(*self, desktop, dispatchBoundAliasTwins);
     }
     if (!textureViews.empty()) {
         const HRESULT viewHr = PrepareComputeTextureViews(*self, textureViews, syncedUavEntries);
@@ -2269,17 +1826,6 @@ bool TryRecordTranslatedComputeOptimized(
         self->computeRecording.RestoreTranslatedUmaPoolBarriers(
             desktop, umaRestoreResources, umaRestoreCount);
     }
-    if (gbuffer_pipeline_diag::IsEnabled()) [[unlikely]] {
-        RecordCsUavDiagIfTargetFrame(
-            self, desktop, plan, access, execIn, groupsX, groupsY, groupsZ,
-            indexesGlobalHeap, hasUnknownBufferWrites,
-            isComputeQueueList, uavBarrierResources, textureViews,
-            std::span<const pc_compat::scarlett_compute::ResolvedRootGpuVa>(
-                resolvedVas.data(), plan.rootDescriptors.size()),
-            std::span<const OptResolvedTableInfo>(
-                dispatchTables.data(), dispatchTableCount));
-    }
-
     state.bindFilterEpoch = nativeBindEpoch;
     if (self->computeRecording.DesktopStateEpoch() != nativeBindEpoch) {
         state.InvalidateBindFilter();
@@ -2368,9 +1914,7 @@ pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport RecordCompu
                     AppendUniqueResource(nativeWriters, writer);
                 }
             }
-            SyncCrossFormatAliasTwinsBeforeCompute(
-                self, self->desktop.Get(), boundTwins.data(), static_cast<UINT>(boundTwins.size()),
-                nativeWriters.data(), static_cast<UINT>(nativeWriters.size()));
+            SyncCrossFormatAliasTwinsBeforeCompute(*self, self->desktop.Get(), boundTwins);
         } catch (...) {
             return {Rec::DispatchOutcome::StrictRejected, E_OUTOFMEMORY, "native-alias-tracking-oom"};
         }
@@ -2473,7 +2017,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
         self->desktopGfxCache.InvalidatePso();
         self->computeRecording.BindComputePipeline(computeEntry, titlePipeline);
         if (pc_compat::TraceEnabled()) {
-            AcquireComputeProbeSlot(self).lastUnregisteredPso = nullptr;
             static std::atomic<UINT64> computeBindCount{0};
             static std::mutex computeDistinctMutex;
             static std::array<const void*, 32> distinctComputePsos{};
@@ -2506,7 +2049,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
         self->graphicsPipelineIdentity = nullptr;
         self->lastPipelineWasCompute = false;
         if (pc_compat::TraceEnabled()) {
-            AcquireComputeProbeSlot(self).lastUnregisteredPso = titlePipeline;
             static std::atomic<UINT64> unregBindCount{0};
             static std::mutex distinctMutex;
             static std::array<const void*, 16> distinctPsos{};
@@ -2572,13 +2114,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootSignatureX(ScarlettCom
         self->lastPipelineWasCompute = true;
     }
     self->computeRecording.BindComputeRootSignature(titleRoot, rsEntry);
-    if (pc_compat::TraceEnabled()) {
-        auto& probe = AcquireComputeProbeSlot(self);
-        if (probe.root != titleRoot) {
-            probe.root = titleRoot;
-            probe.params = {};
-        }
-    }
     if (!rsEntry) {
         if (pc_compat::TraceEnabled()) {
             static std::atomic<UINT64> unreg108Count{0};
@@ -2618,17 +2153,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootDescriptorTableX(
         return;
     }
     self->computeRecording.StageDescriptorTable(rootParameterIndex, baseDescriptor);
-    const bool traceEnabled = pc_compat::TraceEnabled();
-    if (traceEnabled) {
-        auto& probe = AcquireComputeProbeSlot(self);
-        if (rootParameterIndex < probe.params.size()) {
-            auto& slotParam = probe.params[rootParameterIndex];
-            if (slotParam.kind != ComputeRootProbeSlot::Kind::Table || slotParam.value != baseDescriptor) {
-                slotParam = {ComputeRootProbeSlot::Kind::Table, baseDescriptor, 0u};
-            }
-        }
-    }
-    if (!traceEnabled) {
+    if (!pc_compat::TraceEnabled()) {
         return;
     }
     const auto& activeRoot = self->computeRecording.ActiveRoot();
@@ -2676,12 +2201,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRoot32BitConstantX(
                             stageHr, rootParameterIndex, srcData, destOffsetIn32BitValues);
         return;
     }
-    const bool traceEnabled = pc_compat::TraceEnabled();
-    if (traceEnabled) {
-        const UINT32 val = srcData;
-        StageComputeProbeC32(self, rootParameterIndex, &val, 1u, destOffsetIn32BitValues);
-    }
-    if (traceEnabled) {
+    if (pc_compat::TraceEnabled()) {
         const auto& activeRoot = self->computeRecording.ActiveRoot();
         const bool accepted =
             activeRoot && activeRoot->Accepts32BitConstants(rootParameterIndex, 1u, destOffsetIn32BitValues);
@@ -2743,11 +2263,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRoot32BitConstantsX(
                             stageHr, rootParameterIndex, num32BitValues, destOffsetIn32BitValues);
         return;
     }
-    const bool traceEnabled = pc_compat::TraceEnabled();
-    if (traceEnabled) {
-        StageComputeProbeC32(self, rootParameterIndex, values, num32BitValues, destOffsetIn32BitValues);
-    }
-    if (traceEnabled) {
+    if (pc_compat::TraceEnabled()) {
         const auto& activeRoot = self->computeRecording.ActiveRoot();
         const bool accepted =
             activeRoot && activeRoot->Accepts32BitConstants(rootParameterIndex, num32BitValues, destOffsetIn32BitValues);
@@ -2769,7 +2285,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRoot32BitConstantsX(
 
 namespace {
 
-template<UINT Slot, ComputeRootProbeSlot::Kind Kind, auto Stage, auto Accepts>
+template<UINT Slot, auto Stage, auto Accepts>
 void SetComputeRootView(
     ScarlettCommandList* list, UINT rootParameterIndex, UINT64 bufferLocation,
     const char* operation, void* caller)
@@ -2792,17 +2308,7 @@ void SetComputeRootView(
         return;
     }
     (list->computeRecording.*Stage)(rootParameterIndex, bufferLocation);
-    const bool traceEnabled = pc_compat::TraceEnabled();
-    if (traceEnabled) {
-        auto& probe = AcquireComputeProbeSlot(list);
-        if (rootParameterIndex < probe.params.size()) {
-            auto& slotParam = probe.params[rootParameterIndex];
-            if (slotParam.kind != Kind || slotParam.value != bufferLocation) {
-                slotParam = {Kind, bufferLocation, 0u};
-            }
-        }
-    }
-    if (!traceEnabled) {
+    if (!pc_compat::TraceEnabled()) {
         return;
     }
     const auto& activeRoot = list->computeRecording.ActiveRoot();
@@ -2827,7 +2333,7 @@ void SetComputeRootView(
 void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootCbvX(
     ScarlettCommandList* self, UINT rootParameterIndex, UINT64 bufferLocation)
 {
-    SetComputeRootView<0x148, ComputeRootProbeSlot::Kind::Cbv,
+    SetComputeRootView<0x148,
                        &pc_compat::scarlett_compute::ComputeCommandRecording::StageRootCbv,
                        &pc_compat::scarlett_compute::RootSignatureCatalog::Entry::AcceptsRootCbv>(
         self, rootParameterIndex, bufferLocation, "SetComputeRootCbvX", _ReturnAddress());
@@ -2836,7 +2342,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootCbvX(
 void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootSrvX(
     ScarlettCommandList* self, UINT rootParameterIndex, UINT64 bufferLocation)
 {
-    SetComputeRootView<0x158, ComputeRootProbeSlot::Kind::Srv,
+    SetComputeRootView<0x158,
                        &pc_compat::scarlett_compute::ComputeCommandRecording::StageRootSrv,
                        &pc_compat::scarlett_compute::RootSignatureCatalog::Entry::AcceptsRootSrv>(
         self, rootParameterIndex, bufferLocation, "SetComputeRootSrvX", _ReturnAddress());
@@ -2845,7 +2351,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootSrvX(
 void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootUavX(
     ScarlettCommandList* self, UINT rootParameterIndex, UINT64 bufferLocation)
 {
-    SetComputeRootView<0x168, ComputeRootProbeSlot::Kind::Uav,
+    SetComputeRootView<0x168,
                        &pc_compat::scarlett_compute::ComputeCommandRecording::StageRootUav,
                        &pc_compat::scarlett_compute::RootSignatureCatalog::Entry::AcceptsRootUav>(
         self, rootParameterIndex, bufferLocation, "SetComputeRootUavX", _ReturnAddress());

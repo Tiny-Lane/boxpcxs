@@ -1622,8 +1622,6 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::CopyPageMappingsBatchX(
             }
         }
 
-        UINT64 mappedPages = 0ull;
-        UINT64 unmappedPages = 0ull;
         if (!updateFn) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
         auto& scratch = AcquireFlushGpuPageTableScratch();
         struct ScratchResetGuard {
@@ -1632,38 +1630,13 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::CopyPageMappingsBatchX(
         } scratchGuard{scratch};
         scratch.Reset();
         SetLastError(ERROR_SUCCESS);
-        const BOOL ok = updateFn(count, ranges, gpuBase, pageCount, flags, &mappedPages, &unmappedPages,
+        const BOOL ok = updateFn(count, ranges, gpuBase, pageCount, flags, nullptr, nullptr,
             &FlushGpuPageTableScratch::Report, &scratch);
         const DWORD mappingError = ok ? ERROR_SUCCESS : GetLastError();
 
         if (scratch.overflow) throw std::bad_alloc{};
         ProcessFlushGpuPageTableInvalidations(scratch);
 
-        static std::atomic<UINT64> s_callCount{0};
-        static std::atomic<UINT64> s_failCount{0};
-        static std::atomic<UINT64> s_totalMapped{0};
-        static std::atomic<UINT64> s_totalUnmapped{0};
-        const UINT64 totalMapped =
-            s_totalMapped.fetch_add(mappedPages, std::memory_order_relaxed) + mappedPages;
-        const UINT64 totalUnmapped =
-            s_totalUnmapped.fetch_add(unmappedPages, std::memory_order_relaxed) + unmappedPages;
-        UINT64 callNum = 0ull;
-        const bool logSample = ShouldSampleTrace(s_callCount, callNum);
-        UINT64 failSample = 0ull;
-        const bool logFail = !ok && ShouldSampleTrace(s_failCount, failSample);
-        if (logSample || logFail) {
-            pc_compat::Trace("[pc_compat][gpu_pt] FlushGpuPageTableX #%llu ranges=%u gpuBase=0x%llX poolPages=%u "
-                             "ok=%u mapped=%llu unmapped=%llu totalMapped=%llu totalUnmapped=%llu",
-                             static_cast<unsigned long long>(callNum),
-                             count,
-                             static_cast<unsigned long long>(gpuBase),
-                             pageCount,
-                             ok ? 1u : 0u,
-                             static_cast<unsigned long long>(mappedPages),
-                             static_cast<unsigned long long>(unmappedPages),
-                             static_cast<unsigned long long>(totalMapped),
-                             static_cast<unsigned long long>(totalUnmapped));
-        }
         return ok ? S_OK : (mappingError ? HRESULT_FROM_WIN32(mappingError) : E_FAIL);
     }
 }
@@ -2158,9 +2131,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 UINT64 mirrorSyncTicks = 0ull;
                 UINT64 asyncWaitTicks = 0ull;
                 double mirrorElapsedMs = 0.0;
-                double asyncWaitElapsedMs = 0.0;
                 UINT syncedBindlessSlots = 0u;
-                UINT usedFallbackSlots = 0u;
                 if (execDescriptors && execDescriptors->CpuCopyMirrorEnabled()) {
                     const auto queryWwFn = &BindlessWriteWatchAdapter::QueryWriteWatchCallback;
                     const auto hasWwFn = &BindlessWriteWatchAdapter::HasWriteWatchCallback;
@@ -2289,7 +2260,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     // on MEM_MAPPED heaps without Win32 MEM_WRITE_WATCH), while keeping expensive
                     // deferred UMA texture creation separately budgeted via allowDeferredUmaTex.
                     constexpr UINT kUnthrottledDirectVisibleSlots = (std::numeric_limits<UINT>::max)();
-                    usedFallbackSlots = kUnthrottledDirectVisibleSlots;
                     const UINT64 mirrorStart = phaseProfileEnabled ? queryNowTicks() : ::GetTickCount64();
                     syncedBindlessSlots = execDescriptors->SyncPlacedMirroredHeaps(
                         queryWwFn, hasWwFn, kUnthrottledDirectVisibleSlots, allowDeferredUmaTex);
@@ -2383,7 +2353,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         }
                     }
                     if (needAsyncWait) {
-                        const UINT64 waitStart = phaseProfileEnabled ? queryNowTicks() : ::GetTickCount64();
+                        const UINT64 waitStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
                         static_cast<void>(self->submission.WithActiveQueue(
                             [](ID3D12CommandQueue* q) noexcept -> HRESULT {
                                 pc_compat::uma_upload::WaitPendingAsyncUploadsOnQueue(q);
@@ -2392,13 +2362,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         if (matchedSyncSlot != nullptr) {
                             matchedSyncSlot->syncedTag.store(curUploadTag, std::memory_order_release);
                         }
-                        const UINT64 waitEnd = phaseProfileEnabled ? queryNowTicks() : ::GetTickCount64();
-                        if (waitEnd >= waitStart) {
-                            if (phaseProfileEnabled) {
+                        if (phaseProfileEnabled) {
+                            const UINT64 waitEnd = queryNowTicks();
+                            if (waitEnd >= waitStart) {
                                 asyncWaitTicks = waitEnd - waitStart;
-                                asyncWaitElapsedMs = static_cast<double>(asyncWaitTicks) * msPerTick;
-                            } else {
-                                asyncWaitElapsedMs = static_cast<double>(waitEnd - waitStart);
                             }
                         }
                     }
@@ -2409,20 +2376,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                     if (asyncWaitTicks != 0ull) {
                         g_execUploadSyncTicks.fetch_add(asyncWaitTicks, std::memory_order_relaxed);
-                    }
-                }
-                if (mirrorElapsedMs >= 50.0 || asyncWaitElapsedMs >= 50.0) {
-                    static std::atomic<uint64_t> s_slowPrepTrace{0u};
-                    if (pc_compat::ShouldSampleHotTrace(s_slowPrepTrace, true)) {
-                        pc_compat::Trace(
-                            "[pc_compat][exec_slow_prep] mirrorMs=%.2f asyncWaitMs=%.2f fallbackSlots=%u "
-                            "synced=%u count=%u token=%llu",
-                            mirrorElapsedMs,
-                            asyncWaitElapsedMs,
-                            usedFallbackSlots,
-                            syncedBindlessSlots,
-                            count,
-                            static_cast<unsigned long long>(frameToken));
                     }
                 }
                 pc_compat::SubmissionTimings subTimings{};
@@ -2851,7 +2804,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     sync_diag::Note(sync_diag::SubmitBegin, sync_diag::Ptr(self), count, frameToken,
                         static_cast<UINT64>(queueType), deferredWriteCount, hasAsyncCompletionWork,
                         writebackPoint.value);
-                RecordQueueSubmission(self, queueType, count, lists, frameToken, flags);
+                if (DredDiagnosticsEnabled()) {
+                    RecordQueueSubmission(self, queueType, count, lists, frameToken, flags);
+                }
                 const UINT64 submitStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
                 const UINT64 rawPreSubmitTicks =
                     (phaseProfileEnabled && submitStart >= execStart) ? (submitStart - execStart) : 0ull;
@@ -3135,27 +3090,20 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             if (auto* probe = list->indirectClampScratch->BudgetProbe()) {
                                 const auto nativeList = sync_diag::Ptr(list->desktop.Get());
                                 const auto generation = list->recordingGeneration;
-                                const bool meshProbe = list->indirectClampScratch->HasMeshProbe();
                                 pc_compat::DeferredCompletionOptions diag{};
                                 diag.onGpuComplete = pc_compat::CompletionCallback::Create(
-                                    [probe = ComPtr<ID3D12Resource>(probe), nativeList, generation, frameToken,
-                                     completionFence, meshProbe]
+                                    [probe = ComPtr<ID3D12Resource>(probe), nativeList, generation, frameToken]
                                     (HRESULT status) noexcept {
                                         if (SUCCEEDED(status)) {
                                             using Clamp = pc_compat::ScarlettIndirectClampPass;
-                                            const D3D12_RANGE read{0u, meshProbe ? Clamp::kMeshProbeBytes : Clamp::kBudgetBytes};
+                                            const D3D12_RANGE read{0u, Clamp::kBudgetBytes};
                                             if (void* data = nullptr; SUCCEEDED(probe->Map(0u, &read, &data)) && data) {
-                                                std::array<UINT32, Clamp::kMeshProbeBytes / sizeof(UINT32)> words{};
-                                                std::memcpy(words.data(), data, read.End);
+                                                std::array<UINT32, Clamp::kBudgetBytes / sizeof(UINT32)> words{};
+                                                std::memcpy(words.data(), data, Clamp::kBudgetBytes);
                                                 const D3D12_RANGE written{};
                                                 probe->Unmap(0u, &written);
                                                 sync_diag::Note(sync_diag::IndirectBudgetSample,
                                                     nativeList, generation, frameToken, words[0], words[1]);
-                                                if (meshProbe) {
-                                                    sync_diag::Note(sync_diag::IndirectMeshSample,
-                                                        nativeList, generation, frameToken, completionFence,
-                                                        UINT64(words[2]) | (UINT64(words[3]) << 32), words[4], words[5]);
-                                                }
                                             }
                                         }
                                         return status;

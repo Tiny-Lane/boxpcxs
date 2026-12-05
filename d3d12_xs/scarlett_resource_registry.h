@@ -251,6 +251,21 @@ public:
         UINT64 rangeStart,
         UINT64 rangeEnd) const noexcept;
 
+    // Zero-AddRef check for whether any other live native BUFFER resource
+    // (excluding excludeNative) overlaps [rangeStart, rangeStart + rangeBytes).
+    bool HasOverlappingBufferAlias(
+        UINT64 rangeStart,
+        UINT64 rangeBytes,
+        const ID3D12Resource* excludeNative) const noexcept;
+
+    // Collects all distinct live native BUFFER resources (excluding excludeNative)
+    // overlapping [rangeStart, rangeStart + rangeBytes). Appends to outAliases.
+    UINT CollectOverlappingBufferAliases(
+        UINT64 rangeStart,
+        UINT64 rangeBytes,
+        const ID3D12Resource* excludeNative,
+        std::vector<ResolvedEntry>& outAliases) noexcept;
+
     // Lightweight zero-AddRef/Release metadata query. Uses lock-free epoch-validated
     // thread-local POD cache on hot hits/misses and own-stripe SRWLOCK on cache miss.
     bool TryPeekAnyMetadata(UINT64 address, SpanMetadata& out,

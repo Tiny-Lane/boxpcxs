@@ -48,6 +48,12 @@ bool CopyTitleTableBytes(void* dest, const void* source, SIZE_T bytes) noexcept;
 UmaBufferRefreshContext MakeBindingUmaRefreshContext(
     ScarlettCommandList& list, ID3D12Device* device, bool* recordedGpuCopy = nullptr) noexcept;
 
+void RefreshComputeTableUmaBuffersSmart(
+    const UmaBufferRefreshContext& context,
+    const ScarlettDescriptorBridge* descriptors,
+    UINT64 titleHandle,
+    UINT tableCount) noexcept;
+
 bool RefreshBufferShadowSource(
     const UmaBufferRefreshContext& context, const ScarlettDescriptorBridge::UavShadowEntry& shadow,
     UINT64 copyBytes, bool slotMemoryUsed, bool protectUntrackedWrites) noexcept;
@@ -84,30 +90,6 @@ struct ComputeRootVaResolveContext {
     UINT nativeMicroCount = 0u;
 };
 
-struct ComputeRootProbeSlot {
-    enum class Kind : UINT8 {
-        None = 0u,
-        Table = 1u,
-        C32 = 2u,
-        Cbv = 3u,
-        Srv = 4u,
-        Uav = 5u,
-    };
-    struct Param {
-        Kind kind = Kind::None;
-        UINT64 value = 0ull;
-        UINT c32Count = 0u;
-        std::array<UINT32, 32> c32Values{};
-    };
-
-    const ScarlettCommandList* list = nullptr;
-    UINT64 recordingGeneration = 0ull;
-    const void* root = nullptr;
-    const void* lastUnregisteredPso = nullptr;
-    UINT64 useSeq = 0ull;
-    std::array<Param, 16> params{};
-};
-
 std::shared_ptr<const pc_compat::scarlett_compute::RootSignatureCatalog::Entry>
 LookupCachedRootSignature(
     const pc_compat::scarlett_compute::RootSignatureCatalog* catalog,
@@ -139,15 +121,6 @@ void TraceSampledComputeSkipDiagnostic(
     void* caller) noexcept;
 
 void TraceComputeDispatchCountersSummary(const char* trigger, UINT64 sample) noexcept;
-
-ComputeRootProbeSlot& AcquireComputeProbeSlot(const ScarlettCommandList* self) noexcept;
-
-void StageComputeProbeC32(
-    const ScarlettCommandList* self,
-    UINT rootParameterIndex,
-    const UINT32* values,
-    UINT count,
-    UINT destOffset) noexcept;
 
 } // namespace binding_detail
 

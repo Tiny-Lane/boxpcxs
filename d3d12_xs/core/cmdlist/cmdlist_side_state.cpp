@@ -3032,66 +3032,46 @@ private:
     std::array<Shard, kShards> shards_{};
 };
 
-bool TryFindOverlappingBufferAlias(
+UINT CollectOverlappingBufferAliasesForVa(
     pc_compat::ScarlettResourceAddressRegistry& registry,
     UINT64 titleBase,
     UINT64 width,
     ID3D12Resource* selfNative,
     UINT64 curXmemMapGen,
     TranslateAliasPageCache& aliasCache,
-    pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry& outAlias) noexcept
+    std::vector<pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry>& outAliases) noexcept
 {
-    outAlias = {};
+    outAliases.clear();
     if (titleBase < 0x10000ull || width == 0ull || !selfNative) {
-        return false;
+        return 0u;
     }
-    pc_compat::ScarlettResourceAddressRegistry::ResolveOptions opts{};
-    opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    auto probe = [&](UINT64 queryVa) noexcept -> bool {
-        if (registry.ResolveAny(queryVa, outAlias, opts) &&
-            outAlias.native &&
-            outAlias.native.Get() != selfNative &&
-            outAlias.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-            outAlias.backingBytes > 0ull) {
-            return true;
-        }
-        outAlias = {};
-        return false;
-    };
-    if (probe(titleBase)) {
-        return true;
-    }
+    (void)registry.CollectOverlappingBufferAliases(
+        titleBase, width, selfNative, outAliases);
     const UINT64 aliasVa = aliasCache.Translate(titleBase, curXmemMapGen);
-    if (aliasVa >= 0x10000ull && aliasVa != titleBase && probe(aliasVa)) {
-        return true;
+    if (aliasVa >= 0x10000ull && aliasVa != titleBase) {
+        (void)registry.CollectOverlappingBufferAliases(
+            aliasVa, width, selfNative, outAliases);
     }
-    return false;
+    return static_cast<UINT>(outAliases.size());
 }
 
 bool HasOverlappingBufferAliasPeek(
     const pc_compat::ScarlettResourceAddressRegistry& registry,
     UINT64 titleBase,
-    UINT64 selfNativeIdentity,
+    UINT64 width,
+    const ID3D12Resource* selfNative,
     UINT64 curXmemMapGen,
     TranslateAliasPageCache& aliasCache) noexcept
 {
-    if (titleBase < 0x10000ull || selfNativeIdentity == 0ull) {
+    if (titleBase < 0x10000ull || width == 0ull || !selfNative) {
         return false;
     }
-    auto probePeek = [&](UINT64 queryVa) noexcept -> bool {
-        pc_compat::ScarlettResourceAddressRegistry::SpanMetadata peek{};
-        return registry.TryPeekAnyMetadata(queryVa, peek, D3D12_RESOURCE_DIMENSION_BUFFER) &&
-               peek.hasNative &&
-               peek.nativeIdentity != 0ull &&
-               peek.nativeIdentity != selfNativeIdentity &&
-               peek.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-               peek.backingBytes > 0ull;
-    };
-    if (probePeek(titleBase)) {
+    if (registry.HasOverlappingBufferAlias(titleBase, width, selfNative)) {
         return true;
     }
     const UINT64 aliasVa = aliasCache.Translate(titleBase, curXmemMapGen);
-    return aliasVa >= 0x10000ull && aliasVa != titleBase && probePeek(aliasVa);
+    return aliasVa >= 0x10000ull && aliasVa != titleBase &&
+           registry.HasOverlappingBufferAlias(aliasVa, width, selfNative);
 }
 
 // Per-list POD seen filter (zero COM refs, 512x2 = 1024 entries) for PrepareSelectiveComputeUavReadbacks.
@@ -3169,7 +3149,7 @@ struct SelectiveUavListSeenCache {
 };
 
 // Per-list pre-registry skip filter (zero COM refs) for PropagateSelectiveComputeUavCrossAliases.
-// Eliminates TryPeekByNativeMetadata shared locks for textures, >=1 MiB buffers, and non-aliased buffers.
+// Eliminates TryPeekByNativeMetadata shared locks for textures and non-aliased buffers.
 struct CrossAliasListSkipCache {
     static constexpr size_t kSets = 512u;
     static constexpr size_t kWays = 2u;
@@ -3508,7 +3488,7 @@ try
                 if (!staticMeta.isSmallWcOrCoherent) {
                     const bool isAliased = (peekWidth < kMaxAliasedReadbackBytes) &&
                         HasOverlappingBufferAliasPeek(
-                            *list->resourceRegistry, spanMeta.baseAddress, spanMeta.nativeIdentity,
+                            *list->resourceRegistry, spanMeta.baseAddress, peekWidth, rawNative,
                             curXmemMapGen, tls->aliasPageCache);
                     if (!isAliased) {
                         if (staticMeta.isGpuOptimalNonCoherent) {
@@ -3645,7 +3625,7 @@ try
                 } else {
                     const bool isAliased = (peekWidth < kMaxAliasedReadbackBytes) &&
                         HasOverlappingBufferAliasPeek(
-                            *list->resourceRegistry, spanMeta.baseAddress, spanMeta.nativeIdentity,
+                            *list->resourceRegistry, spanMeta.baseAddress, peekWidth, rawNative,
                             curXmemMapGen, tls->aliasPageCache);
                     if (!isAliased) {
                         if (isGpuOptimalNonCoherent) {
@@ -3959,7 +3939,6 @@ try
         return;
     }
 
-    constexpr UINT64 kMaxAliasPropagateBytes = 1024ull * 1024ull;
     const UINT64 recGen = list->recordingGeneration;
     const UINT64 prefixCount = static_cast<UINT64>(list->recordingPrefixes.size());
     const UINT64 bufMutEpoch = list->resourceRegistry->BufferMutationEpoch();
@@ -3973,8 +3952,8 @@ try
         if (!srcNative) {
             continue;
         }
-        // Pre-registry fast skip: avoids TryPeekByNativeMetadata shared lock for textures,
-        // >=1 MiB buffers, and known non-aliased buffers already seen on this command list.
+        // Skip known non-aliased resources for the current registry/map epoch.
+        // Unlike CPU readback, GPU-to-GPU alias propagation must not exclude large writers.
         if (tlSkipCache.Contains(
                 list, srcNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen)) {
             continue;
@@ -3984,19 +3963,35 @@ try
         if (!list->resourceRegistry->TryPeekByNativeMetadata(srcNative, srcMeta) ||
             srcMeta.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
             srcMeta.baseAddress < 0x10000ull ||
-            srcMeta.backingBytes == 0ull ||
-            srcMeta.backingBytes >= kMaxAliasPropagateBytes) {
+            srcMeta.backingBytes == 0ull) {
+            tlSkipCache.Insert(
+                list, srcNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                /*checkEpochs=*/true);
+            continue;
+        }
+        const D3D12_RESOURCE_DESC srcDesc = (srcMeta.desc.Width > 0ull)
+            ? srcMeta.desc
+            : srcNative->GetDesc();
+        if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+            srcDesc.Width == 0ull ||
+            (srcDesc.Flags & D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE) != 0u) {
             tlSkipCache.Insert(
                 list, srcNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
                 /*checkEpochs=*/false);
             continue;
         }
+        const UINT64 srcEffectiveBytes = (std::min)(srcMeta.backingBytes, srcDesc.Width);
+        if (srcEffectiveBytes == 0ull) {
+            continue;
+        }
 
-        ID3D12Resource* dstNative = nullptr;
-        UINT64 srcOff = 0ull;
-        UINT64 dstOff = 0ull;
-        UINT64 ovBytes = 0ull;
-        pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry aliasEntry{};
+        struct AliasTarget {
+            pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
+            UINT64 srcOff = 0ull;
+            UINT64 dstOff = 0ull;
+            UINT64 ovBytes = 0ull;
+        };
+        std::vector<AliasTarget> targets;
 
         if (const auto* cached = tlAliasCache.Lookup(
                 srcNative, srcMeta.token, bufMutEpoch, curXmemMapGen)) {
@@ -4006,26 +4001,26 @@ try
                     /*checkEpochs=*/true);
                 continue;
             }
+            pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry aliasEntry{};
             if (cached->status == BufferAliasMetaCache::kHasAlias &&
                 cached->dstNativeRaw != nullptr &&
                 list->resourceRegistry->ResolveByNative(cached->dstNativeRaw, aliasEntry) &&
                 aliasEntry.native.Get() == cached->dstNativeRaw &&
                 aliasEntry.baseAddress == cached->dstBaseAddr &&
                 aliasEntry.backingBytes == cached->dstBackingBytes) {
-                dstNative = aliasEntry.native.Get();
-                srcOff = cached->srcOff;
-                dstOff = cached->dstOff;
-                ovBytes = cached->ovBytes;
+                targets.push_back(AliasTarget{
+                    std::move(aliasEntry), cached->srcOff, cached->dstOff, cached->ovBytes});
             }
         }
 
-        if (!dstNative) {
+        if (targets.empty()) {
+            // Cheap zero-AddRef probe first: on the common no-alias miss path this
+            // avoids Collect's per-candidate TryFillResolved/COM churn and vector work.
+            // The probe scans the same bucket range, so a miss here implies Collect
+            // would also find nothing.
             if (!HasOverlappingBufferAliasPeek(
-                    *list->resourceRegistry, srcMeta.baseAddress, srcMeta.nativeIdentity,
-                    curXmemMapGen, tls->aliasPageCache) ||
-                !TryFindOverlappingBufferAlias(
                     *list->resourceRegistry, srcMeta.baseAddress, srcMeta.backingBytes,
-                    srcNative, curXmemMapGen, tls->aliasPageCache, aliasEntry)) {
+                    srcNative, curXmemMapGen, tls->aliasPageCache)) {
                 BufferAliasMetaCache::Entry neg{};
                 neg.srcNative = srcNative;
                 neg.srcToken = srcMeta.token;
@@ -4038,14 +4033,10 @@ try
                     /*checkEpochs=*/true);
                 continue;
             }
-            dstNative = aliasEntry.native.Get();
-            if (!dstNative || dstNative == srcNative) {
-                continue;
-            }
-            D3D12_HEAP_PROPERTIES dstHeap{};
-            if (FAILED(dstNative->GetHeapProperties(&dstHeap, nullptr)) ||
-                dstHeap.Type == D3D12_HEAP_TYPE_UPLOAD ||
-                dstHeap.Type == D3D12_HEAP_TYPE_READBACK) {
+            std::vector<pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry> aliasEntries;
+            if (CollectOverlappingBufferAliasesForVa(
+                    *list->resourceRegistry, srcMeta.baseAddress, srcMeta.backingBytes,
+                    srcNative, curXmemMapGen, tls->aliasPageCache, aliasEntries) == 0u) {
                 BufferAliasMetaCache::Entry neg{};
                 neg.srcNative = srcNative;
                 neg.srcToken = srcMeta.token;
@@ -4059,64 +4050,146 @@ try
                 continue;
             }
             const UINT64 srcCanon = tls->aliasPageCache.Translate(srcMeta.baseAddress, curXmemMapGen);
-            const UINT64 dstCanon = tls->aliasPageCache.Translate(aliasEntry.baseAddress, curXmemMapGen);
             const UINT64 srcBase = (srcCanon >= 0x10000ull) ? srcCanon : srcMeta.baseAddress;
-            const UINT64 dstBase = (dstCanon >= 0x10000ull) ? dstCanon : aliasEntry.baseAddress;
-            const UINT64 srcEnd = srcBase + srcMeta.backingBytes;
-            const UINT64 dstEnd = dstBase + aliasEntry.backingBytes;
-            const UINT64 ovBegin = (std::max)(srcBase, dstBase);
-            const UINT64 ovEnd = (std::min)(srcEnd, dstEnd);
-            if (ovEnd <= ovBegin) {
+            const UINT64 srcEnd = srcBase + srcEffectiveBytes;
+            for (auto& aliasEntry : aliasEntries) {
+                ID3D12Resource* const candNative = aliasEntry.native.Get();
+                if (!candNative || candNative == srcNative) {
+                    continue;
+                }
+                const D3D12_RESOURCE_DESC dstDesc = (aliasEntry.desc.Width > 0ull)
+                    ? aliasEntry.desc
+                    : candNative->GetDesc();
+                if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                    dstDesc.Width == 0ull ||
+                    (dstDesc.Flags & D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE) != 0u) {
+                    continue;
+                }
+                const UINT64 dstEffectiveBytes = (std::min)(aliasEntry.backingBytes, dstDesc.Width);
+                if (dstEffectiveBytes == 0ull) {
+                    continue;
+                }
+                const UINT64 dstCanon = tls->aliasPageCache.Translate(aliasEntry.baseAddress, curXmemMapGen);
+                const UINT64 dstBase = (dstCanon >= 0x10000ull) ? dstCanon : aliasEntry.baseAddress;
+                const UINT64 dstEnd = dstBase + dstEffectiveBytes;
+                const UINT64 ovBegin = (std::max)(srcBase, dstBase);
+                const UINT64 ovEnd = (std::min)(srcEnd, dstEnd);
+                if (ovEnd <= ovBegin) {
+                    continue;
+                }
+                const UINT64 sOff = ovBegin - srcBase;
+                const UINT64 dOff = ovBegin - dstBase;
+                const UINT64 srcAvail = (srcDesc.Width > sOff) ? (srcDesc.Width - sOff) : 0ull;
+                const UINT64 dstAvail = (dstDesc.Width > dOff) ? (dstDesc.Width - dOff) : 0ull;
+                const UINT64 oBytes = (std::min)({ovEnd - ovBegin, srcAvail, dstAvail});
+                if (oBytes == 0ull) {
+                    continue;
+                }
+                targets.push_back(AliasTarget{std::move(aliasEntry), sOff, dOff, oBytes});
+            }
+            if (targets.empty()) {
+                BufferAliasMetaCache::Entry neg{};
+                neg.srcNative = srcNative;
+                neg.srcToken = srcMeta.token;
+                neg.bufMutEpoch = bufMutEpoch;
+                neg.xmemMapGen = curXmemMapGen;
+                neg.status = BufferAliasMetaCache::kNoAlias;
+                tlAliasCache.Insert(neg);
+                tlSkipCache.Insert(
+                    list, srcNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                    /*checkEpochs=*/true);
                 continue;
             }
-            srcOff = ovBegin - srcBase;
-            dstOff = ovBegin - dstBase;
-            ovBytes = (std::min)({
-                ovEnd - ovBegin,
-                (aliasEntry.desc.Width > dstOff) ? (aliasEntry.desc.Width - dstOff) : 0ull
-            });
-            if (ovBytes == 0ull) {
-                continue;
+            // Only cache single-target aliases in the 1-slot metadata cache so multi-alias
+            // buffers always propagate to every overlapping sibling/parent resource.
+            if (targets.size() == 1u) {
+                const auto& t = targets[0];
+                BufferAliasMetaCache::Entry pos{};
+                pos.srcNative = srcNative;
+                pos.srcToken = srcMeta.token;
+                pos.bufMutEpoch = bufMutEpoch;
+                pos.xmemMapGen = curXmemMapGen;
+                pos.dstNativeRaw = t.resolved.native.Get();
+                pos.dstBaseAddr = t.resolved.baseAddress;
+                pos.dstBackingBytes = t.resolved.backingBytes;
+                pos.srcOff = t.srcOff;
+                pos.dstOff = t.dstOff;
+                pos.ovBytes = t.ovBytes;
+                pos.status = BufferAliasMetaCache::kHasAlias;
+                tlAliasCache.Insert(pos);
             }
-            BufferAliasMetaCache::Entry pos{};
-            pos.srcNative = srcNative;
-            pos.srcToken = srcMeta.token;
-            pos.bufMutEpoch = bufMutEpoch;
-            pos.xmemMapGen = curXmemMapGen;
-            pos.dstNativeRaw = dstNative;
-            pos.dstBaseAddr = aliasEntry.baseAddress;
-            pos.dstBackingBytes = aliasEntry.backingBytes;
-            pos.srcOff = srcOff;
-            pos.dstOff = dstOff;
-            pos.ovBytes = ovBytes;
-            pos.status = BufferAliasMetaCache::kHasAlias;
-            tlAliasCache.Insert(pos);
         }
 
-        if (!list->computeRecording.RetainExternalObject(dstNative)) {
-            continue;
+        {
+            D3D12_HEAP_PROPERTIES srcHeap{};
+            if (FAILED(srcNative->GetHeapProperties(&srcHeap, nullptr)) ||
+                srcHeap.Type == D3D12_HEAP_TYPE_READBACK) {
+                tlSkipCache.Insert(
+                    list, srcNative, recGen, prefixCount, bufMutEpoch, sideDestroyEpoch, curXmemMapGen,
+                    /*checkEpochs=*/false);
+                continue;
+            }
         }
+
         D3D12_RESOURCE_BARRIER uavBarrier{};
         uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         uavBarrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
         uavBarrier.UAV.pResource = srcNative;
-        list->desktop->ResourceBarrier(1u, &uavBarrier);
-        CommonCopyBarrierContext barriers{};
-        barriers.AddTransition(
-            srcNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            D3D12_RESOURCE_STATE_COPY_SOURCE, side,
-            list->computeRecording.UmaPoolStateBeforeCopy(srcNative));
-        barriers.AddTransition(
-            dstNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            D3D12_RESOURCE_STATE_COPY_DEST, side,
-            list->computeRecording.UmaPoolStateBeforeCopy(dstNative));
-        CommonCopyBarrierContext::PreSync(list->desktop.Get(), srcNative, true, &barriers);
-        list->desktop->CopyBufferRegion(dstNative, dstOff, srcNative, srcOff, ovBytes);
-        barriers.Restore(list->desktop.Get());
-        pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
-            dstNative, dstOff, dstOff + ovBytes);
-        list->NotifyIndirectClampBarrierOrWrite(dstNative);
-        g_selectiveUavProf.aliasCopies.fetch_add(1ull, std::memory_order_relaxed);
+        const bool canIssueUavBarrier =
+            (srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0u;
+        bool issuedUavBarrier = false;
+        bool flushedPending = false;
+        for (const auto& t : targets) {
+            ID3D12Resource* const dstNative = t.resolved.native.Get();
+            if (!dstNative || t.ovBytes == 0ull || t.srcOff > srcDesc.Width ||
+                t.ovBytes > srcDesc.Width - t.srcOff) {
+                continue;
+            }
+            const D3D12_RESOURCE_DESC dstCheckDesc = (t.resolved.desc.Width > 0ull)
+                ? t.resolved.desc
+                : dstNative->GetDesc();
+            if (dstCheckDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                t.dstOff > dstCheckDesc.Width ||
+                t.ovBytes > dstCheckDesc.Width - t.dstOff ||
+                (dstCheckDesc.Flags & D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE) != 0u) {
+                continue;
+            }
+            {
+                D3D12_HEAP_PROPERTIES dstHeap{};
+                if (FAILED(dstNative->GetHeapProperties(&dstHeap, nullptr)) ||
+                    dstHeap.Type == D3D12_HEAP_TYPE_UPLOAD ||
+                    dstHeap.Type == D3D12_HEAP_TYPE_READBACK) {
+                    continue;
+                }
+            }
+            if (!list->computeRecording.RetainExternalObject(dstNative)) {
+                continue;
+            }
+            if (!flushedPending && side) {
+                FlushPendingBarriersLocked(list, *side);
+                flushedPending = true;
+            }
+            if (!issuedUavBarrier && canIssueUavBarrier) {
+                list->desktop->ResourceBarrier(1u, &uavBarrier);
+                issuedUavBarrier = true;
+            }
+            CommonCopyBarrierContext barriers{};
+            barriers.AddTransition(
+                srcNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_SOURCE, side,
+                list->computeRecording.UmaPoolStateBeforeCopy(srcNative));
+            barriers.AddTransition(
+                dstNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST, side,
+                list->computeRecording.UmaPoolStateBeforeCopy(dstNative));
+            CommonCopyBarrierContext::PreSync(list->desktop.Get(), srcNative, true, &barriers);
+            list->desktop->CopyBufferRegion(dstNative, t.dstOff, srcNative, t.srcOff, t.ovBytes);
+            barriers.Restore(list->desktop.Get());
+            pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
+                dstNative, t.dstOff, t.dstOff + t.ovBytes);
+            list->NotifyIndirectClampBarrierOrWrite(dstNative);
+            g_selectiveUavProf.aliasCopies.fetch_add(1ull, std::memory_order_relaxed);
+        }
     }
 }
 catch (...) {}

@@ -2,7 +2,6 @@
 
 #include "../binding/cmdlist_binding_internal.h"
 #include "../uma/uma_buffer_refresh.h"
-#include "gbuffer_pipeline_diag.h"
 
 #include <array>
 #include <atomic>
@@ -278,21 +277,12 @@ void StoreBoundedRootViewCached(
 
 const scarlett_compute::RootSignatureCatalog::Entry* ResolveTitleRootEntryLazy(
     TranslatedResolvers& state) noexcept;
-struct GraphicsTableTokenScan {
-    cmdlist_binding_detail::OptComputeTableScan scan{};
-    bool completeTokenScan = false;
-    bool scanCompletedNoCbv = false;
-};
-GraphicsTableTokenScan ScanGraphicsCpuMirrorTableTokens(
-    UINT64 titleHandle,
-    UINT tableCount,
-    std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> prefixOut = {}) noexcept;
 void SyncTranslatedTableUmaTextures(
     ScarlettCommandList& list,
     UINT64 titleHandle,
     UINT tableCount,
     bool& outRecordedUpload,
-    const cmdlist_binding_detail::OptComputeTableScan* scan = nullptr,
+    const cmdlist_binding_detail::DescriptorTableScan* scan = nullptr,
     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens = {}) noexcept;
 void ResolveGraphicsDescriptorHeaps(
     const ScarlettCommandList& list,
@@ -312,11 +302,6 @@ bool FinishUavShadowPostSyncForDraw(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     bool recorded,
     TranslatedResolvers& resolvers) noexcept;
-void RecordBindlessPsDiagIfTargetFrame(
-    ScarlettCommandList& list,
-    const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan,
-    ID3D12DescriptorHeap* boundViewHeap,
-    gbuffer_pipeline_diag::DrawOpKind opKind) noexcept;
 enum class PreparedDrawContextStatus : uint8_t {
     Ok,
     StrideInvalid,

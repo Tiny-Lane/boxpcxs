@@ -2,7 +2,7 @@
 
 Branch: audit/platform-abi. Base: a2076a9adbbc81b2328491f8dd8470c5a8ca0a7a.
 Scope: GameInput, XGameRuntime, FidelityFX, host and CPU ISA compatibility.
-Reference: project/BOXPCXS_FULL_CODE_AUDIT_20261203.md, installed Microsoft GDKX 261000 Xbox headers/libraries, local native runtime exports, bundled FidelityFX PC SDK headers and original Xbox DLL export tables. No modifications to other audit branches or deployment.
+The historical review used Microsoft GDKX 261000 Xbox headers and libraries, local native runtime exports, bundled FidelityFX PC SDK headers and original Xbox DLL export tables. [Original audit](audit/archive/BOXPCXS_FULL_CODE_AUDIT_20261203.md)
 
 ## Completed fixes and evidence
 

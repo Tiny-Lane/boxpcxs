@@ -30,11 +30,6 @@ namespace pc_compat::d3d12_internal {
 namespace binding_detail {
 
 void SetActiveComputeRefreshList(ScarlettCommandList* list, UINT64 listGeneration) noexcept;
-void RefreshComputeTableUmaBuffersSmart(
-    const UmaBufferRefreshContext& ctx,
-    const pc_compat::ScarlettDescriptorBridge* descriptors,
-    UINT64 titleHandle,
-    UINT tableCount) noexcept;
 
 } // namespace binding_detail
 
@@ -205,237 +200,6 @@ void RefreshComputeTableUmaBuffersTrampoline(
     }
 }
 
-void ScanOptComputeTableTokensInto(
-    UINT64 titleHandle,
-    UINT tableCount,
-    bool collectComputeViews,
-    std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> prefixOut,
-    OptComputeTableScan& res) noexcept
-try
-{
-    res.ResetPreservingCapacity();
-    if (titleHandle < 0x10000ull || tableCount == 0u) {
-        return;
-    }
-    using Bridge = pc_compat::ScarlettDescriptorBridge;
-    if (UINT64{tableCount} * sizeof(Bridge::CpuMirrorToken) > UINTPTR_MAX - titleHandle) {
-        return;
-    }
-    res.ordinarySrvOnly = true;
-    constexpr UINT kChunkTokens = 256u;
-    constexpr size_t kQwordsPerToken = sizeof(Bridge::CpuMirrorToken) / sizeof(uint64_t);
-    Bridge::CpuMirrorToken chunk[kChunkTokens];
-    const auto* const srcBase = reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(titleHandle));
-
-    const UINT umaCap = (tableCount > 1024u) ? 256u : (std::min)(tableCount, 512u);
-    UINT64 umaH0 = 0ull;
-    UINT64 umaH1 = 0ull;
-    InitUmaSrvTokenDigest(umaCap, umaCap, umaH0, umaH1);
-
-    for (UINT offset = 0u; offset < tableCount; offset += (std::min)(kChunkTokens, tableCount - offset)) {
-        const UINT chunkCount = (std::min)(kChunkTokens, tableCount - offset);
-        const SIZE_T byteCount = static_cast<SIZE_T>(chunkCount) * sizeof(Bridge::CpuMirrorToken);
-        if (!CopyTitleTableBytes(
-                chunk, srcBase + static_cast<SIZE_T>(offset) * sizeof(Bridge::CpuMirrorToken), byteCount)) {
-            res.ResetPreservingCapacity();
-            return;
-        }
-        if (offset < prefixOut.size()) {
-            const UINT copyN = (std::min)(
-                chunkCount, static_cast<UINT>(prefixOut.size() - offset));
-            std::memcpy(
-                prefixOut.data() + offset, chunk,
-                static_cast<size_t>(copyN) * sizeof(Bridge::CpuMirrorToken));
-            res.prefixTokenCount = offset + copyN;
-        }
-        for (UINT i = 0u; i < chunkCount; ++i) {
-            const auto& tok = chunk[i];
-            const UINT slotIdx = offset + i;
-            uint64_t q[kQwordsPerToken];
-            std::memcpy(q, &tok, sizeof(q));
-            const uint64_t anyBits = q[0] | q[1] | q[2] | q[3];
-            if (anyBits == 0ull) {
-                continue;
-            }
-            res.populatedEnd = slotIdx + 1u;
-            if (pc_compat::scarlett_compute::ClassifyTableAliasToken(tok).complete) {
-                const uint8_t kind = static_cast<uint8_t>(tok.kindAndGen & 0xFu);
-                res.hasAnyToken = true;
-                res.ordinarySrvOnly &= kind == Bridge::kCpuMirrorKindSrv;
-                if (Bridge::IsPendingRawToken(tok)) {
-                    res.hasPendingRawToken = true;
-                }
-                if (kind == Bridge::kCpuMirrorKindLazySrv ||
-                    kind == Bridge::kCpuMirrorKindLazyUav) {
-                    res.hasLazyToken = true;
-                }
-                if (kind == Bridge::kCpuMirrorKindCbv && tok.cbv.titleAddr != 0ull) {
-                    res.hasCbvToken = true;
-                } else if (kind == Bridge::kCpuMirrorKindUav || kind == Bridge::kCpuMirrorKindLazyUav) {
-                    res.hasUavToken = true;
-                    res.lastUavSlot = slotIdx + 1u;
-                    if (collectComputeViews) {
-                        res.uavTokens.push_back(tok);
-                    }
-                } else if (kind == Bridge::kCpuMirrorKindSrv || kind == Bridge::kCpuMirrorKindLazySrv) {
-                    res.hasSrvOrLazySrvToken = true;
-                    res.lastSrvOrLazySrvSlot = slotIdx + 1u;
-                    res.lastAnySrvSlot = slotIdx + 1u;
-                    if (collectComputeViews) {
-                        res.srvTokens.push_back(tok);
-                    }
-                    if (slotIdx < 128u) {
-                        ++res.umaSrv128Count;
-                        res.umaSrvLastSlot128 = slotIdx + 1u;
-                        if (slotIdx < 64u) {
-                            ++res.umaSrv64Count;
-                            res.umaSrvLastSlot64 = slotIdx + 1u;
-                        }
-                    }
-                    if (slotIdx < umaCap) {
-                        res.umaSrvIndices.push_back(static_cast<uint16_t>(slotIdx));
-                        AccumulateUmaSrvTokenDigest(slotIdx, tok, umaH0, umaH1);
-                    }
-                } else if (kind == Bridge::kCpuMirrorKindDeferredUmaTex) {
-                    res.hasDeferredUmaTexToken = true;
-                    res.lastAnySrvSlot = slotIdx + 1u;
-                    if (collectComputeViews) {
-                        res.srvTokens.push_back(tok);
-                    }
-                }
-            } else {
-                res.hasNonTokenNonZero = true;
-            }
-        }
-    }
-
-    res.valid = true;
-    res.viewsCollected = collectComputeViews;
-    res.scannedCount = tableCount;
-    if (!res.hasNonTokenNonZero) {
-        FinalizeUmaSrvTokenDigest(umaH0, umaH1);
-        res.umaHintValid = true;
-        res.umaHintScanLimit = umaCap;
-        res.umaHintSrvCount = static_cast<UINT>(res.umaSrvIndices.size());
-        res.umaHintDigestLo = umaH0;
-        res.umaHintDigestHi = umaH1;
-    }
-}
-catch (...) {
-    res.ResetPreservingCapacity();
-}
-
-OptComputeTableScan ScanOptComputeTableTokens(
-    UINT64 titleHandle,
-    UINT tableCount,
-    bool collectComputeViews,
-    std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> prefixOut) noexcept
-{
-    OptComputeTableScan res{};
-    ScanOptComputeTableTokensInto(titleHandle, tableCount, collectComputeViews, prefixOut, res);
-    return res;
-}
-
-bool BuildOptTableUmaHint(
-    const OptComputeTableScan* scan,
-    UINT refreshCount,
-    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
-    PreScannedTableUmaHint& outHint) noexcept
-{
-    outHint = {};
-    if (!scan || !scan->valid || scan->hasNonTokenNonZero || refreshCount == 0u) {
-        return false;
-    }
-    const UINT scanLimit = (refreshCount > 1024u) ? 256u : (std::min)(refreshCount, 512u);
-    if (scan->scannedCount < scanLimit) {
-        return false;
-    }
-    if (scan->umaHintValid && scan->umaHintScanLimit == scanLimit) {
-        outHint.srvTokenCount = scan->umaHintSrvCount;
-        outHint.tokenDigestLo = scan->umaHintDigestLo;
-        outHint.tokenDigestHi = scan->umaHintDigestHi;
-        outHint.srvTokenIndices = std::span<const uint16_t>(
-            scan->umaSrvIndices.data(), scan->umaSrvIndices.size());
-        outHint.valid = true;
-        return true;
-    }
-    if (scan->umaSrvIndices.empty()) {
-        outHint.srvTokenCount = 0u;
-        outHint.valid = true;
-        return true;
-    }
-    if (preScannedTokens.size() < scanLimit) {
-        return false;
-    }
-    UINT64 hLo = 0ull;
-    UINT64 hHi = 0ull;
-    InitUmaSrvTokenDigest(scanLimit, scanLimit, hLo, hHi);
-    UINT count = 0u;
-    for (const uint16_t idx : scan->umaSrvIndices) {
-        if (idx >= scanLimit) {
-            break;
-        }
-        AccumulateUmaSrvTokenDigest(idx, preScannedTokens[idx], hLo, hHi);
-        ++count;
-    }
-    if (count > 0u) {
-        FinalizeUmaSrvTokenDigest(hLo, hHi);
-    }
-    outHint.srvTokenCount = count;
-    outHint.tokenDigestLo = hLo;
-    outHint.tokenDigestHi = hHi;
-    outHint.srvTokenIndices = std::span<const uint16_t>(scan->umaSrvIndices.data(), count);
-    outHint.valid = true;
-    return true;
-}
-
-UINT ComputeTableUmaBufferRefreshCount(
-    const OptComputeTableScan* scan,
-    UINT resolvedCount) noexcept
-{
-    if (resolvedCount == 0u) {
-        return 0u;
-    }
-    if (!scan || !scan->valid) {
-        return resolvedCount;
-    }
-    const UINT scanCount =
-        (scan->populatedEnd > 0u) ? (std::min)(scan->populatedEnd, resolvedCount) : resolvedCount;
-    if (scanCount == 0u) {
-        return 0u;
-    }
-    // RefreshTranslatedTableUmaBuffers only inspects kCpuMirrorKindSrv / kCpuMirrorKindLazySrv
-    // tokens within [0, umaWindow), where umaWindow is 256 for tableCount > 1024 and
-    // min(tableCount, 512) otherwise; non-token slots, CBVs, UAVs, and trailing slots are no-ops.
-    const UINT umaWindow = (scanCount > 1024u) ? 256u : (std::min)(scanCount, 512u);
-    if (!scan->hasSrvOrLazySrvToken && scan->scannedCount >= umaWindow) {
-        return 0u;
-    }
-    if (umaWindow <= 64u && scan->scannedCount >= umaWindow) {
-        if (scan->umaSrv64Count == 0u) {
-            return 0u;
-        }
-        if (umaWindow >= scan->umaSrvLastSlot64) {
-            return scan->umaSrvLastSlot64;
-        }
-    } else if (umaWindow <= 128u && scan->scannedCount >= umaWindow) {
-        if (scan->umaSrv128Count == 0u) {
-            return 0u;
-        }
-        if (umaWindow >= scan->umaSrvLastSlot128) {
-            return scan->umaSrvLastSlot128;
-        }
-    } else if (scan->scannedCount >= umaWindow) {
-        if (scan->lastSrvOrLazySrvSlot == 0u) {
-            return 0u;
-        }
-        if (scanCount <= 1024u && scan->lastSrvOrLazySrvSlot < scanCount) {
-            return scan->lastSrvOrLazySrvSlot;
-        }
-    }
-    return scanCount;
-}
-
 void OptComputeListState::InvalidateBindFilter() noexcept
 {
     lastFallbackViewHeap = nullptr;
@@ -534,7 +298,7 @@ void ScanTableAliasAccessInto(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
     UINT tableCount,
-    const OptComputeTableScan* scan,
+    const DescriptorTableScan* scan,
     bool scanUavs,
     bool collectTextures,
     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
@@ -685,9 +449,8 @@ void ScanTableAliasAccessInto(
         access.complete = !scan->hasNonTokenNonZero;
         access.cacheable = !scan->hasLazyToken && !scan->hasPendingRawToken &&
             !scan->hasDeferredUmaTexToken;
-        const bool needSrvInspect = (inspectTwins || collectTextures) &&
-            (scan->hasSrvOrLazySrvToken || scan->hasDeferredUmaTexToken);
-        const bool needUavInspect = scanUavs && scan->hasUavToken;
+        const bool needSrvInspect = (inspectTwins || collectTextures) && scan->lastAnySrvSlot != 0u;
+        const bool needUavInspect = scanUavs && scan->lastUavSlot != 0u;
         if (needSrvInspect || needUavInspect) {
             UINT inspectLimit = 0u;
             if (needSrvInspect) {
@@ -711,7 +474,7 @@ AliasTableAccess ScanTableAliasAccess(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
     UINT tableCount,
-    const OptComputeTableScan* scan,
+    const DescriptorTableScan* scan,
     bool scanUavs,
     bool collectTextures,
     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens)
@@ -762,19 +525,12 @@ try {
 }
 
 void SyncCrossFormatAliasTwinsBeforeCompute(
-    ScarlettCommandList* self,
+    ScarlettCommandList& list,
     ID3D12GraphicsCommandList* desktop,
-    ID3D12Resource* const* boundTwinResources,
-    UINT boundTwinCount,
-    ID3D12Resource* const* uavResources,
-    UINT uavCount) noexcept
+    std::span<ID3D12Resource* const> boundTwins) noexcept
 {
-    (void)uavResources;
-    (void)uavCount;
-    if (self) {
-        (void)SyncBoundAliasTwins(*self, desktop, boundTwinResources, boundTwinCount, {},
-            &RetainExternalObjectForComputeTrampoline);
-    }
+    (void)SyncBoundAliasTwins(list, desktop, boundTwins.data(), static_cast<UINT>(boundTwins.size()), {},
+        &RetainExternalObjectForComputeTrampoline);
 }
 
 void MarkCrossFormatAliasSourcesAfterCompute(

@@ -214,16 +214,21 @@ struct UmaBufferRefreshStats {
     UINT64 titleVa,
     UINT64 requestedBytes = 0ull) noexcept;
 
-// Optional precomputed SRV/LazySrv token summary produced during descriptor-table
-// scanning (e.g. ScanOptComputeTableTokens). When valid,
-// RefreshTranslatedTableUmaBuffers performs O(1) TableMemo Layer-1/Layer-3 lookups
-// without re-copying or re-hashing up to 512 descriptor mirror tokens on every call.
+inline constexpr UINT kMaxTableScanSlots = 512u;
+
+constexpr UINT UmaTableScanLimit(UINT tableCount) noexcept
+{
+    if (tableCount > 1024u) return 256u;
+    return tableCount < kMaxTableScanSlots ? tableCount : kMaxTableScanSlots;
+}
+
+// The digest and sorted SRV indices describe exactly scanLimit tokens in the
+// caller's snapshot. A zero scanLimit means there is no hint.
 struct PreScannedTableUmaHint {
-    UINT srvTokenCount = 0u;
+    UINT scanLimit = 0u;
     UINT64 tokenDigestLo = 0ull;
     UINT64 tokenDigestHi = 0ull;
     std::span<const uint16_t> srvTokenIndices{};
-    bool valid = false;
 };
 
 // Exact SRV/LazySrv token-digest helpers shared with RefreshTranslatedTableUmaBuffers

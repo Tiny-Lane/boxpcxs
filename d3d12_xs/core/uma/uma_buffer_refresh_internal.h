@@ -32,7 +32,6 @@ inline constexpr UINT32 kLargePageShift = 16u; // 64 KiB
 inline constexpr UINT64 kSubPageBytes = 4096ull;
 inline constexpr UINT64 kTitlePageBytes = 64ull * 1024ull;
 inline constexpr UINT64 kWholeBufferSyncCapBytes = 4ull * 1024ull * 1024ull;
-inline constexpr UINT kMaxTableScanSlots = 512u;
 
 struct RefreshStatsAtomics {
     std::atomic<UINT64> calls{0ull};

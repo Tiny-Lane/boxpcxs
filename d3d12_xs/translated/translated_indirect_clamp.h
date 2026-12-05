@@ -30,7 +30,6 @@ public:
     static constexpr UINT kFlagXboxDispatchX = 1u << 1;
     static constexpr UINT kFlagPreservePrefix = 1u << 2;
     static constexpr UINT kFlagXboxMeshX = 1u << 6;
-    static constexpr UINT kFlagMeshProbe = 1u << 30;
     static constexpr UINT kXboxDispatchXArgumentBytes = 4u * sizeof(UINT);
     static constexpr UINT kXboxMeshXArgumentBytes = 4u * sizeof(UINT);
     static constexpr UINT kMaxRecordsPerCall = 64u * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
@@ -44,9 +43,6 @@ public:
     static constexpr UINT kLiveBatchTableBytes =
         kLiveBatchHeaderBytes + kMaxBatchJobs * kLiveBatchJobDescBytes;
     static constexpr UINT kBudgetBytes = 2u * sizeof(UINT32);
-    static constexpr UINT kMeshProbeBytes = 6u * sizeof(UINT32);
-
-    static bool MeshProbeEnabled() noexcept;
 
     static constexpr UINT PayloadSizeBytes(IndirectArgumentKind kind) noexcept
     {
@@ -135,13 +131,11 @@ public:
         ID3D12Resource* Arguments() const noexcept { return arguments_.Get(); }
         ID3D12Resource* Budget() const noexcept { return budget_.Get(); }
         ID3D12Resource* BudgetProbe() const noexcept { return budgetProbe_.Get(); }
-        bool HasMeshProbe() const noexcept { return hasMeshProbe_; }
         void ContinueBudgetFrom(ListScratch& previous) noexcept
         {
             budget_.Swap(previous.budget_);
             std::swap(budgetNeedsReset_, previous.budgetNeedsReset_);
             std::swap(budgetInUav_, previous.budgetInUav_);
-            std::swap(hasMeshProbe_, previous.hasMeshProbe_);
             hasGlobalUavSync_ = previous.hasGlobalUavSync_;
             dirtyUavSyncOverflow_ = previous.dirtyUavSyncOverflow_;
             syncedBarrierEpoch_ = previous.syncedBarrierEpoch_;
@@ -425,7 +419,6 @@ public:
         Microsoft::WRL::ComPtr<ID3D12Resource> budgetProbe_;
         bool budgetNeedsReset_ = true;
         bool budgetInUav_ = false;
-        bool hasMeshProbe_ = false;
         Microsoft::WRL::ComPtr<ID3D12Resource> batchJobTable_;
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retiredBatchJobTables_;
         void* batchJobTableMapped_ = nullptr;
@@ -460,7 +453,7 @@ public:
     void SetDiagnosticBudgetEnabled(bool enabled) noexcept
     {
         if (!batchPipelineReady_.load(std::memory_order_acquire)) {
-            diagnosticBudgetEnabled_ = enabled || MeshProbeEnabled();
+            diagnosticBudgetEnabled_ = enabled;
         }
     }
     [[nodiscard]] bool DiagnosticBudgetEnabled() const noexcept { return diagnosticBudgetEnabled_; }

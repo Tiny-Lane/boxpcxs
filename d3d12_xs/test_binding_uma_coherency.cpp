@@ -1,6 +1,7 @@
 // Regression suite for UMA buffer refresh coherency (regular and smart
 // with native and XMem WriteWatch + GPU dispatch readback), UMA span coalescing,
 // and shared graphics descriptor-table scan reuse.
+#include "core/binding/binding_internal.h"
 #include "core/binding/cmdlist_binding_internal.h"
 #include "core/cmdlist/cmdlist_core_internal.h"
 #include "core/translated_gfx/translated_gfx_internal.h"
@@ -20,6 +21,7 @@
 #if defined(_M_X64) || defined(__x86_64__)
 #include <nmmintrin.h>
 #endif
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -32,14 +34,6 @@
 
 using pc_compat::d3d12_internal::cmdlist_binding_detail::OptComputeListState;
 using pc_compat::ScarlettWriteWatchJournal;
-
-namespace pc_compat::d3d12_internal::binding_detail {
-void RefreshComputeTableUmaBuffersSmart(
-    const UmaBufferRefreshContext& ctx,
-    const pc_compat::ScarlettDescriptorBridge* descriptors,
-    UINT64 titleHandle,
-    UINT tableCount) noexcept;
-} // namespace pc_compat::d3d12_internal::binding_detail
 
 namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal {
 UINT64 TrimIdleCmdListStagingPools(UINT64 targetUploadBytes, UINT64 targetReadbackBytes) noexcept;
@@ -364,11 +358,33 @@ static int TestUmaMemo(XMemVirtualAllocFn allocateXmem = nullptr)
         std::puts("FAIL: DEMO-PERF-01 ordinary SRV table memo");
         return 1;
     }
-    static_assert(OptComputeTableScan::kUmaPrefixTokenCapacity ==
-                  pc_compat::d3d12_internal::uma_refresh_detail::kMaxTableScanSlots);
-    std::array<Bridge::CpuMirrorToken, OptComputeTableScan::kUmaPrefixTokenCapacity> preScanned{};
+    std::array<Bridge::CpuMirrorToken, kMaxTableScanSlots> preScanned{};
+    // A wide table resolved to its populated prefix must find the SRV just
+    // beyond the original 256-slot UMA window.
+    constexpr UINT kWideSlots = 1025u;
+    constexpr UINT kTailSrvSlot = 256u;
+    std::vector<Bridge::CpuMirrorToken> wideTokens(kWideSlots);
+    wideTokens[kTailSrvSlot] = tokens[2u];
+    const UINT64 wideBase = reinterpret_cast<UINT64>(wideTokens.data());
+    const DescriptorTableScan wideScan = ScanDescriptorTableTokens(wideBase, kWideSlots, false, preScanned);
+    const UINT resolvedWideCount = ComputeTableUmaBufferRefreshCount(&wideScan, kWideSlots);
+    const auto beforeWide = SnapshotUmaBufferRefreshStats();
+    (void)RefreshScannedTableUmaBuffers(
+        ctx1, &bridge, wideBase, resolvedWideCount, &wideScan,
+        std::span<const Bridge::CpuMirrorToken>(preScanned.data(), wideScan.prefixTokenCount));
+    const auto afterWide = SnapshotUmaBufferRefreshStats();
+    (void)RefreshTranslatedTableUmaBuffers(ctx1, &bridge, wideBase, resolvedWideCount);
+    const auto afterWideMemo = SnapshotUmaBufferRefreshStats();
+    if (resolvedWideCount != kTailSrvSlot + 1u ||
+        afterWide.tableBufferSrvsSeen != beforeWide.tableBufferSrvsSeen + 1u ||
+        afterWideMemo.tableMemoHits != afterWide.tableMemoHits + 1u ||
+        afterWideMemo.tableBufferSrvsSeen != afterWide.tableBufferSrvsSeen) {
+        std::puts("FAIL: DEMO-PERF-01 narrowed wide table dropped an SRV or disagreed with the direct scan");
+        return 1;
+    }
+    std::puts("PASS: DEMO-PERF-01 narrowed wide table retains the tail SRV and shares the direct-scan memo");
     constexpr UINT kMediumTableCount = 257u;
-    const OptComputeTableScan mediumScan = ScanOptComputeTableTokens(
+    const DescriptorTableScan mediumScan = ScanDescriptorTableTokens(
         tableBase, kMediumTableCount, false, preScanned);
     if (!mediumScan.valid || mediumScan.prefixTokenCount != kMediumTableCount) {
         std::puts("FAIL: DEMO-PERF-01 medium UMA token prefix scan");
@@ -391,15 +407,15 @@ static int TestUmaMemo(XMemVirtualAllocFn allocateXmem = nullptr)
         std::puts("FAIL: DEMO-PERF-01 257-token pre-scan and UMA memo");
         return 1;
     }
-    const OptComputeTableScan fullScan = ScanOptComputeTableTokens(
-        tableBase, OptComputeTableScan::kUmaPrefixTokenCapacity, false, preScanned);
+    const DescriptorTableScan fullScan = ScanDescriptorTableTokens(
+        tableBase, kMaxTableScanSlots, false, preScanned);
     if (!fullScan.valid || fullScan.prefixTokenCount != preScanned.size()) {
         std::puts("FAIL: DEMO-PERF-01 full UMA token prefix scan");
         return 1;
     }
     const auto refreshPreScanned = [&]() {
         return RefreshTranslatedTableUmaBuffers(
-            ctx1, &bridge, tableBase, OptComputeTableScan::kUmaPrefixTokenCapacity,
+            ctx1, &bridge, tableBase, kMaxTableScanSlots,
             std::span<const Bridge::CpuMirrorToken>(preScanned.data(), fullScan.prefixTokenCount));
     };
     const auto beforePreScanned = SnapshotUmaBufferRefreshStats();
@@ -778,7 +794,6 @@ static int TestGfxSharedTableScan()
 {
     using namespace pc_compat;
     using namespace pc_compat::d3d12_internal::cmdlist_binding_detail;
-    using namespace pc_compat::d3d12_internal::translated_gfx_detail;
     using Microsoft::WRL::ComPtr;
 
     const HMODULE dll = LoadLibraryW(L"d3d12.dll");
@@ -863,27 +878,23 @@ static int TestGfxSharedTableScan()
     }
 
     std::array<Bridge::CpuMirrorToken, 256u> prefix{};
-    const auto gfxScan = ScanGraphicsCpuMirrorTableTokens(base, 16u, prefix);
-    const std::span<const Bridge::CpuMirrorToken> preScanned(prefix.data(), gfxScan.scan.prefixTokenCount);
+    const auto gfxScan = ScanDescriptorTableTokens(base, 16u, false, prefix);
+    const std::span<const Bridge::CpuMirrorToken> preScanned(prefix.data(), gfxScan.prefixTokenCount);
     bool failed = false;
 
-    // Graphics scan must avoid vector allocation while preserving exact slot bounds.
-    if (!gfxScan.scan.valid || gfxScan.scan.viewsCollected ||
-        !gfxScan.scan.srvTokens.empty() || !gfxScan.scan.uavTokens.empty() ||
-        gfxScan.scan.prefixTokenCount != 16u || gfxScan.scan.populatedEnd != 11u ||
-        gfxScan.scan.lastSrvOrLazySrvSlot != 1u || gfxScan.scan.lastUavSlot != 11u) {
+    // Graphics need slot bounds without building separate SRV/UAV token lists.
+    if (!gfxScan.valid || gfxScan.viewsCollected ||
+        !gfxScan.srvTokens.empty() || !gfxScan.uavTokens.empty() ||
+        gfxScan.prefixTokenCount != 16u || gfxScan.populatedEnd != 11u ||
+        gfxScan.lastSrvOrLazySrvSlot != 1u || gfxScan.lastUavSlot != 11u) {
         std::puts("FAIL: DESC-02 graphics scan metadata mismatch");
         failed = true;
     }
 
     // UMA buffer refresh count must narrow 16 slots down to slot 0 (1 slot), and 0 when SRVs absent.
-    const UINT umaCount = ComputeTableUmaBufferRefreshCount(&gfxScan.scan, 16u);
-    OptComputeTableScan noSrvScan = gfxScan.scan;
-    noSrvScan.hasSrvOrLazySrvToken = false;
-    noSrvScan.umaSrv64Count = 0u;
-    noSrvScan.umaSrv128Count = 0u;
-    noSrvScan.lastSrvOrLazySrvSlot = 0u;
-    const UINT noSrvUmaCount = ComputeTableUmaBufferRefreshCount(&noSrvScan, 16u);
+    const UINT umaCount = ComputeTableUmaBufferRefreshCount(&gfxScan, 16u);
+    const DescriptorTableScan noSrvScan = ScanDescriptorTableTokens(base + inc, 15u, false);
+    const UINT noSrvUmaCount = ComputeTableUmaBufferRefreshCount(&noSrvScan, 15u);
     if (umaCount != 1u || noSrvUmaCount != 0u) {
         std::printf("FAIL: DESC-02 UMA refresh narrowing umaCount=%u noSrv=%u\n", umaCount, noSrvUmaCount);
         failed = true;
@@ -893,7 +904,7 @@ static int TestGfxSharedTableScan()
     const auto savedTokens = tokens;
     const auto baseFull = ScanTableAliasAccess(&bridge, base, 16u);
     tokens.fill({});
-    const auto reusedFull = ScanTableAliasAccess(&bridge, base, 16u, &gfxScan.scan, true, false, preScanned);
+    const auto reusedFull = ScanTableAliasAccess(&bridge, base, 16u, &gfxScan, true, false, preScanned);
     if (reusedFull.complete != baseFull.complete ||
         reusedFull.cacheable != baseFull.cacheable ||
         reusedFull.writers != baseFull.writers ||
@@ -903,7 +914,7 @@ static int TestGfxSharedTableScan()
     }
 
     // 2. Partial scan truncating populated tail (8 < populatedEnd=11) must exclude slot 10 UAV_B.
-    const auto reusedTrunc = ScanTableAliasAccess(&bridge, base, 8u, &gfxScan.scan, true, false, preScanned);
+    const auto reusedTrunc = ScanTableAliasAccess(&bridge, base, 8u, &gfxScan, true, false, preScanned);
     tokens = savedTokens;
     const auto baseTrunc = ScanTableAliasAccess(&bridge, base, 8u);
     if (reusedTrunc.complete != baseTrunc.complete ||
@@ -917,7 +928,7 @@ static int TestGfxSharedTableScan()
 
     // 3. Partial scan dropping only empty tail (populatedEnd=11 <= 12 < 16) preserves both writers.
     const auto baseEmptyTrim = ScanTableAliasAccess(&bridge, base, 12u);
-    const auto reusedEmptyTrim = ScanTableAliasAccess(&bridge, base, 12u, &gfxScan.scan, true, false, preScanned);
+    const auto reusedEmptyTrim = ScanTableAliasAccess(&bridge, base, 12u, &gfxScan, true, false, preScanned);
     if (reusedEmptyTrim.complete != baseEmptyTrim.complete ||
         reusedEmptyTrim.cacheable != baseEmptyTrim.cacheable ||
         reusedEmptyTrim.writers != baseEmptyTrim.writers ||
@@ -928,7 +939,7 @@ static int TestGfxSharedTableScan()
 
     // 4. Span larger than scannedCount (20 > 16) must fall back and discover slot 17 UAV_Tail.
     const auto baseOver = ScanTableAliasAccess(&bridge, base, 20u);
-    const auto reusedOver = ScanTableAliasAccess(&bridge, base, 20u, &gfxScan.scan, true, false, preScanned);
+    const auto reusedOver = ScanTableAliasAccess(&bridge, base, 20u, &gfxScan, true, false, preScanned);
     if (reusedOver.complete != baseOver.complete ||
         reusedOver.cacheable != baseOver.cacheable ||
         reusedOver.writers != baseOver.writers ||
@@ -6061,21 +6072,22 @@ static int TestPhase11aRootBufferScatterViewsAndRefresh()
         }
     }
 
-    // Verify RefreshCpuUpdatedSrvRange catches CPU mutations beyond old 256 KiB window (+1.5 MiB!).
-    writeWord(kOff1_5M, 0xABCD1500u);
+    // A shader using the same root address can index beyond the first 4 MiB.
+    constexpr uint32_t kUpdated5mWord = 0xABCD5000u;
+    writeWord(kOff5M, kUpdated5mWord);
     ResolvedRootGpuVa outRefresh{};
     if (!pool.ResolveWithBounds(
             nullptr, 0ull, device.Get(), baseVa,
             D3D12_ROOT_PARAMETER_TYPE_SRV, 4ull, outRefresh) ||
-        !outRefresh.resource) {
+        outRefresh.resource.Get() != out.resource.Get()) {
         std::puts("FAIL: PHASE11A-ROOT-SRV refresh lookup failed");
         return 1;
     }
     uint32_t gotRefreshed = 0u;
     const UINT64 refOff = outRefresh.gpuVirtualAddress - outRefresh.resource->GetGPUVirtualAddress();
-    if (!readGpuWordAtOffset(outRefresh.resource.Get(), refOff + kOff1_5M, gotRefreshed) ||
-        gotRefreshed != 0xABCD1500u) {
-        std::printf("FAIL: PHASE11A-ROOT-SRV +1.5 MiB CPU write stale after refresh (got=0x%08X)\n", gotRefreshed);
+    if (!readGpuWordAtOffset(outRefresh.resource.Get(), refOff + kOff5M, gotRefreshed) ||
+        gotRefreshed != kUpdated5mWord) {
+        std::printf("FAIL: PHASE11A-ROOT-SRV +5 MiB CPU write stale after refresh (got=0x%08X)\n", gotRefreshed);
         return 1;
     }
 
@@ -6093,7 +6105,7 @@ static int TestPhase11aRootBufferScatterViewsAndRefresh()
     uint32_t got5m = 0u;
     const UINT64 crossOff = outCrossTile.gpuVirtualAddress - outCrossTile.resource->GetGPUVirtualAddress();
     if (!readGpuWordAtOffset(outCrossTile.resource.Get(), crossOff + (kOff5M - kOff3_5M), got5m) ||
-        got5m != 0x66660006u) {
+        got5m != kUpdated5mWord) {
         std::printf("FAIL: PHASE11A-ROOT-SRV cross-4MiB GPU word mismatch (got=0x%08X)\n", got5m);
         return 1;
     }
@@ -6242,7 +6254,7 @@ static int TestPhase11aRootBufferScatterViewsAndRefresh()
     }
 
     pool.Clear();
-    std::puts("PASS: PHASE11A-ROOT-SRV scatter-mapped 64KiB views (>6 MiB across 4MiB boundary), RO split, >256KiB refresh, SRV/UAV split, and SEC_RESERVE clamp verified");
+    std::puts("PASS: PHASE11A-ROOT-SRV scatter-mapped 64KiB views (>6 MiB), +5 MiB refresh, RO split, SRV/UAV split, and SEC_RESERVE clamp verified");
     return 0;
 }
 
@@ -8808,6 +8820,21 @@ static int TestPhase21WbAvx2HashAndMirrorFastPath()
                         return 1;
                     }
                     liveSh3.Reset();
+                    // Phase 25: verify > 4 MiB (6 MiB) unaligned shadow uses placed heap (8 MiB bucket, 0 committed!).
+                    ComPtr<ID3D12Resource> liveSh6M;
+                    if (!bridge.AcquireUnalignedRawBufferShadow(buf0.Get(), 64ull, 6ull * 1024ull * 1024ull, false, liveSh6M) || !liveSh6M) {
+                        std::puts("FAIL: PHASE25 live UnalignedRawBufferShadowPool 6 MiB placed Acquire failed");
+                        return 1;
+                    }
+                    const auto st6M = bridge.SnapshotUnalignedRawShadowStats();
+                    if (st6M.placed < stRec.placed + 1ull || st6M.committed != 0ull) {
+                        std::printf("FAIL: PHASE25 6 MiB shadow fell back to committed (pl=%llu->%llu com=%llu)\n",
+                            static_cast<unsigned long long>(stRec.placed),
+                            static_cast<unsigned long long>(st6M.placed),
+                            static_cast<unsigned long long>(st6M.committed));
+                        return 1;
+                    }
+                    liveSh6M.Reset();
                     (void)bridge.TrimUnalignedRawBufferShadows(0ull);
                 }
 
@@ -8849,12 +8876,396 @@ static int TestPhase21WbAvx2HashAndMirrorFastPath()
     return 0;
 }
 
+static int TestPhase26RootRefreshAndOverlappingBufferAliases()
+{
+    using namespace pc_compat::d3d12_internal;
+    using Microsoft::WRL::ComPtr;
+    const HMODULE d3d12Dll = LoadLibraryW(L"d3d12.dll");
+    const auto createDevice = d3d12Dll
+        ? std::bit_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(d3d12Dll, "D3D12CreateDevice"))
+        : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!createDevice ||
+        FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))) ||
+        !device) {
+        std::puts("PHASE26 SKIPPED: native D3D12 device unavailable");
+        return 0;
+    }
+
+    // 1. Verify ScarlettResourceAddressRegistry::HasOverlappingBufferAlias &
+    // CollectOverlappingBufferAliases find the parent pool even when the smaller
+    // child buffer is the newest exact-base entry (the bug that dropped aliasCopies).
+    auto makeBuf = [&](UINT64 bytes, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initState) -> ComPtr<ID3D12Resource> {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = heapType;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = bytes;
+        rd.Height = 1u;
+        rd.DepthOrArraySize = 1u;
+        rd.MipLevels = 1u;
+        rd.SampleDesc.Count = 1u;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ComPtr<ID3D12Resource> res;
+        (void)device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, initState, nullptr, IID_PPV_ARGS(res.GetAddressOf()));
+        return res;
+    };
+
+    constexpr UINT64 kPoolBytes = 6ull * 1024ull * 1024ull;
+    constexpr UINT64 kChildOff = 128ull * 1024ull;
+    constexpr UINT64 kChildBytes = 256ull * 1024ull;
+    void* const backingMem = VirtualAlloc(nullptr, static_cast<SIZE_T>(kPoolBytes), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!backingMem) {
+        std::puts("FAIL: PHASE26 VirtualAlloc failed");
+        return 1;
+    }
+    const UINT64 baseVa = reinterpret_cast<UINT64>(backingMem);
+    auto parentBuf = makeBuf(kPoolBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+    auto childBuf = makeBuf(kChildBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+    auto siblingBuf = makeBuf(kChildBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+    if (!parentBuf || !childBuf || !siblingBuf) {
+        VirtualFree(backingMem, 0u, MEM_RELEASE);
+        std::puts("FAIL: PHASE26 buffer creation failed");
+        return 1;
+    }
+
+    auto reg = pc_compat::ScarlettResourceAddressRegistry::Create();
+    auto parentReg = reg->Register(baseVa, kPoolBytes, parentBuf.Get());
+    auto childReg = reg->Register(baseVa + kChildOff, kChildBytes, childBuf.Get());
+    auto siblingReg = reg->Register(baseVa + kChildOff, kChildBytes, siblingBuf.Get());
+
+    if (!reg->HasOverlappingBufferAlias(baseVa + kChildOff, kChildBytes, siblingBuf.Get()) ||
+        !reg->HasOverlappingBufferAlias(baseVa + kChildOff, kChildBytes, childBuf.Get()) ||
+        !reg->HasOverlappingBufferAlias(baseVa, kPoolBytes, parentBuf.Get())) {
+        VirtualFree(backingMem, 0u, MEM_RELEASE);
+        std::puts("FAIL: PHASE26 HasOverlappingBufferAlias missed parent/child/sibling alias");
+        return 1;
+    }
+
+    std::vector<pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry> aliases;
+    const UINT found = reg->CollectOverlappingBufferAliases(
+        baseVa + kChildOff, kChildBytes, siblingBuf.Get(), aliases);
+    bool sawParent = false;
+    bool sawChild = false;
+    for (const auto& a : aliases) {
+        if (a.native.Get() == parentBuf.Get()) sawParent = true;
+        if (a.native.Get() == childBuf.Get()) sawChild = true;
+        if (a.native.Get() == siblingBuf.Get()) {
+            VirtualFree(backingMem, 0u, MEM_RELEASE);
+            std::puts("FAIL: PHASE26 CollectOverlappingBufferAliases returned excluded self");
+            return 1;
+        }
+    }
+    if (found < 2u || !sawParent || !sawChild) {
+        VirtualFree(backingMem, 0u, MEM_RELEASE);
+        std::printf("FAIL: PHASE26 CollectOverlappingBufferAliases found=%u sawParent=%d sawChild=%d\n",
+                    found, sawParent ? 1 : 0, sawChild ? 1 : 0);
+        return 1;
+    }
+
+    // A small UAV can overlap many independently backed views of a parent pool.
+    // Verify that the registry returns every distinct native resource, not a fixed
+    // number of the earliest registrations.
+    std::vector<ComPtr<ID3D12Resource>> extraBuffers;
+    std::vector<pc_compat::ScarlettResourceAddressRegistry::Registration> extraRegs;
+    for (UINT i = 0; i < 10u; ++i) {
+        auto extra = makeBuf(65536ull, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+        if (!extra) {
+            VirtualFree(backingMem, 0u, MEM_RELEASE);
+            std::puts("FAIL: PHASE26 additional alias allocation");
+            return 1;
+        }
+        extraRegs.push_back(reg->Register(baseVa + kChildOff + (i % 4u) * 65536ull,
+                                           65536ull, extra.Get()));
+        extraBuffers.push_back(std::move(extra));
+    }
+    aliases.clear();
+    const UINT allFound = reg->CollectOverlappingBufferAliases(
+        baseVa + kChildOff, kChildBytes, siblingBuf.Get(), aliases);
+    for (const auto& extra : extraBuffers) {
+        if (std::none_of(aliases.begin(), aliases.end(),
+                [&](const auto& a) { return a.native.Get() == extra.Get(); })) {
+            VirtualFree(backingMem, 0u, MEM_RELEASE);
+            std::puts("FAIL: PHASE26 overlapping alias lost beyond eight targets");
+            return 1;
+        }
+    }
+    if (allFound != 12u || aliases.size() != 12u) {
+        VirtualFree(backingMem, 0u, MEM_RELEASE);
+        std::printf("FAIL: PHASE26 expected 12 distinct aliases, got %u\n", allFound);
+        return 1;
+    }
+
+    // A large reserved UMA range can have only a small allocation near its end.
+    // Reserve VA without committing a 300 MiB host allocation.
+    constexpr UINT64 kWideBytes = 320ull * 1024ull * 1024ull;
+    void* wideVa = VirtualAlloc(nullptr, static_cast<SIZE_T>(kWideBytes), MEM_RESERVE, PAGE_NOACCESS);
+    if (!wideVa) {
+        VirtualFree(backingMem, 0u, MEM_RELEASE);
+        std::puts("FAIL: PHASE26 wide VA reservation");
+        return 1;
+    }
+    {
+        const UINT64 wideBase = reinterpret_cast<UINT64>(wideVa);
+        auto farReg = reg->Register(wideBase + 300ull * 1024ull * 1024ull, kChildBytes, childBuf.Get());
+        aliases.clear();
+        if (!reg->HasOverlappingBufferAlias(wideBase, kWideBytes, parentBuf.Get()) ||
+            reg->CollectOverlappingBufferAliases(wideBase, kWideBytes, parentBuf.Get(), aliases) != 1u ||
+            aliases.size() != 1u || aliases[0].native.Get() != childBuf.Get()) {
+            VirtualFree(wideVa, 0u, MEM_RELEASE);
+            VirtualFree(backingMem, 0u, MEM_RELEASE);
+            std::puts("FAIL: PHASE26 distant small alias in wide VA span");
+            return 1;
+        }
+    }
+    VirtualFree(wideVa, 0u, MEM_RELEASE);
+
+    // 2. Verify RefreshRegisteredUmaBufferAtVa with requestedBytes=0 refreshes past the
+    // old 1..2 MiB kUnsizedRootStripeBytes cutoff (data at offset 3.5 MiB must upload!).
+    constexpr UINT64 kProbeOffset = 3ull * 1024ull * 1024ull + 512ull * 1024ull;
+    constexpr uint32_t kMagic = 0x5A26C0DEu;
+    std::memcpy(static_cast<uint8_t*>(backingMem) + kProbeOffset, &kMagic, sizeof(kMagic));
+
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    auto rbBuf = makeBuf(256ull, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))) ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))) ||
+        !rbBuf) {
+        VirtualFree(backingMem, 0u, MEM_RELEASE);
+        std::puts("FAIL: PHASE26 D3D12 queue/list setup failed");
+        return 1;
+    }
+
+    std::vector<ComPtr<ID3D12Resource>> transfers;
+    UmaBufferRefreshContext ctx{};
+    ctx.device = device.Get();
+    ctx.cmdList = list.Get();
+    ctx.transferResources = &transfers;
+    ctx.resourceRegistry = reg.get();
+    ctx.isInPlace = false;
+    ctx.deferSyncToSubmit = false;
+    const auto refreshRes = RefreshRegisteredUmaBufferAtVa(
+        ctx, parentBuf.Get(), baseVa + 65536ull, /*requestedBytes=*/0ull);
+
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = parentBuf.Get();
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    list->ResourceBarrier(1u, &b);
+    list->CopyBufferRegion(rbBuf.Get(), 0ull, parentBuf.Get(), kProbeOffset, sizeof(kMagic));
+    if (FAILED(list->Close())) {
+        ForgetUmaRefreshedBuffer(parentBuf.Get());
+        VirtualFree(backingMem, 0u, MEM_RELEASE);
+        std::puts("FAIL: PHASE26 list->Close failed");
+        return 1;
+    }
+    ID3D12CommandList* lists[] = {list.Get()};
+    queue->ExecuteCommandLists(1u, lists);
+    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    (void)queue->Signal(fence.Get(), 1ull);
+    if (fence->GetCompletedValue() < 1ull && ev) {
+        (void)fence->SetEventOnCompletion(1ull, ev);
+        WaitForSingleObject(ev, 5000u);
+    }
+    if (ev) CloseHandle(ev);
+
+    uint32_t readBackVal = 0u;
+    void* mapped = nullptr;
+    const D3D12_RANGE readRange{0u, sizeof(readBackVal)};
+    if (SUCCEEDED(rbBuf->Map(0u, &readRange, &mapped)) && mapped) {
+        std::memcpy(&readBackVal, mapped, sizeof(readBackVal));
+        const D3D12_RANGE noWrite{0u, 0u};
+        rbBuf->Unmap(0u, &noWrite);
+    }
+    // Exercise the actual post-dispatch alias propagation recorder, not just
+    // the registry lookup. Feed a GPU buffer write into the same path and read
+    // every overlapping backing on the GPU. Cover large-parent -> children
+    // and small-child -> parent/siblings separately.
+    auto upload = makeBuf(kChildBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    auto aliasReadback = makeBuf(256ull, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    auto verifyPropagation = [&](ID3D12Resource* writer, UINT64 writerOffset,
+                                 UINT32 seed, UINT64 fenceValue) -> bool {
+        if (!upload || !aliasReadback || fence->GetCompletedValue() < fenceValue - 1ull ||
+            FAILED(alloc->Reset()) || FAILED(list->Reset(alloc.Get(), nullptr))) return false;
+
+        void* data = nullptr;
+        const D3D12_RANGE noRead{0u, 0u};
+        if (FAILED(upload->Map(0u, &noRead, &data)) || !data) return false;
+        auto* words = static_cast<UINT32*>(data);
+        for (UINT64 i = 0; i < kChildBytes / sizeof(UINT32); ++i) {
+            words[i] = seed + static_cast<UINT32>(i);
+        }
+        const D3D12_RANGE written{0u, static_cast<SIZE_T>(kChildBytes)};
+        upload->Unmap(0u, &written);
+
+        auto transition = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES before,
+                              D3D12_RESOURCE_STATES after) {
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition.pResource = res;
+            barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            barrier.Transition.StateBefore = before;
+            barrier.Transition.StateAfter = after;
+            list->ResourceBarrier(1u, &barrier);
+        };
+        transition(writer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->CopyBufferRegion(writer, writerOffset, upload.Get(), 0u, kChildBytes);
+        transition(writer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+
+        ComPtr<ID3D12GraphicsCommandList> nativeCopy = list;
+        std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> compatList(
+            new ScarlettCommandList(std::move(nativeCopy), alloc.Get(), false, nullptr),
+            &ScarlettCommandList::Release);
+        compatList->resourceRegistry = reg;
+        PropagateSelectiveComputeUavCrossAliases(compatList.get(), std::span(&writer, 1u));
+
+        std::vector<UINT32> expected;
+        auto sample = [&](ID3D12Resource* res, UINT64 localOff, UINT64 sourceOff) {
+            transition(res, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list->CopyBufferRegion(aliasReadback.Get(), expected.size() * sizeof(UINT32),
+                                   res, localOff, sizeof(UINT32));
+            transition(res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            expected.push_back(seed + static_cast<UINT32>(sourceOff / sizeof(UINT32)));
+        };
+        if (writer != parentBuf.Get()) {
+            sample(parentBuf.Get(), kChildOff, 0ull);
+            sample(parentBuf.Get(), kChildOff + kChildBytes - sizeof(UINT32),
+                   kChildBytes - sizeof(UINT32));
+        }
+        if (writer != siblingBuf.Get()) {
+            sample(siblingBuf.Get(), 0ull, 0ull);
+            sample(siblingBuf.Get(), kChildBytes - sizeof(UINT32), kChildBytes - sizeof(UINT32));
+        }
+        sample(childBuf.Get(), 0ull, 0ull);
+        sample(childBuf.Get(), kChildBytes - sizeof(UINT32), kChildBytes - sizeof(UINT32));
+        for (UINT i = 0; i < extraBuffers.size(); ++i) {
+            const UINT64 off = (i % 4u) * 65536ull;
+            sample(extraBuffers[i].Get(), 0ull, off);
+            sample(extraBuffers[i].Get(), 65536ull - sizeof(UINT32), off + 65536ull - sizeof(UINT32));
+        }
+        if (FAILED(list->Close())) return false;
+        queue->ExecuteCommandLists(1u, lists);
+        if (FAILED(queue->Signal(fence.Get(), fenceValue))) return false;
+        HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!done) return false;
+        bool completed = fence->GetCompletedValue() >= fenceValue;
+        if (!completed && SUCCEEDED(fence->SetEventOnCompletion(fenceValue, done))) {
+            completed = WaitForSingleObject(done, 5000u) == WAIT_OBJECT_0;
+        }
+        CloseHandle(done);
+        if (!completed || FAILED(device->GetDeviceRemovedReason())) return false;
+        void* actual = nullptr;
+        const D3D12_RANGE bytes{0u, expected.size() * sizeof(UINT32)};
+        if (FAILED(aliasReadback->Map(0u, &bytes, &actual)) || !actual) return false;
+        const bool same = std::memcmp(actual, expected.data(), bytes.End) == 0;
+        aliasReadback->Unmap(0u, &noRead);
+        return same;
+    };
+
+    const bool largeWriterOk = verifyPropagation(parentBuf.Get(), kChildOff, 0x26A00000u, 2ull);
+    const bool smallWriterOk = largeWriterOk &&
+        verifyPropagation(siblingBuf.Get(), 0ull, 0x26B00000u, 3ull);
+    ForgetUmaRefreshedBuffer(parentBuf.Get());
+    ForgetUmaRefreshedBuffer(childBuf.Get());
+    ForgetUmaRefreshedBuffer(siblingBuf.Get());
+    for (const auto& extra : extraBuffers) ForgetUmaRefreshedBuffer(extra.Get());
+    aliases.clear();
+    extraRegs.clear();
+    parentReg = {};
+    childReg = {};
+    siblingReg = {};
+    transfers.clear();
+    VirtualFree(backingMem, 0u, MEM_RELEASE);
+
+    if (!largeWriterOk || !smallWriterOk) {
+        std::printf("FAIL: PHASE26 GPU alias propagation (large=%d small=%d)\n",
+                    largeWriterOk ? 1 : 0, smallWriterOk ? 1 : 0);
+        return 1;
+    }
+    if (!refreshRes.recordedGpuCopy || readBackVal != kMagic) {
+        std::printf("FAIL: PHASE26 unsized root refresh past 2MiB failed (recorded=%d got=0x%08X want=0x%08X)\n",
+                    refreshRes.recordedGpuCopy ? 1 : 0, readBackVal, kMagic);
+        return 1;
+    }
+    std::puts("PASS: PHASE26 unsized root refresh, 12-alias lookup, wide-span lookup, and bidirectional GPU alias propagation");
+    return 0;
+}
+
+static int TestRootPoolConcurrentRetirement()
+{
+    using namespace pc_compat::scarlett_compute;
+    using Microsoft::WRL::ComPtr;
+    const HMODULE dll = LoadLibraryW(L"d3d12.dll");
+    const auto createDevice = dll
+        ? std::bit_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(dll, "D3D12CreateDevice"))
+        : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!createDevice ||
+        FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))) ||
+        !device) {
+        std::puts("ROOT-RETIRE SKIPPED: native D3D12 device unavailable");
+        return 0;
+    }
+    constexpr UINT64 tile = UmaRootBufferPool::kMinTileBytes;
+    constexpr size_t count = 8u;
+    std::array<void*, count> blocks{};
+    struct BlockGuard {
+        std::array<void*, count>& blocks;
+        ~BlockGuard() { for (auto* p : blocks) if (p) VirtualFree(p, 0, MEM_RELEASE); }
+    } guard{blocks};
+    for (auto& p : blocks) {
+        p = VirtualAlloc(nullptr, static_cast<SIZE_T>(tile), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!p) return 1;
+    }
+    UmaRootBufferPool pool(tile, 2u * tile);
+    std::atomic<bool> start{false};
+    std::atomic<unsigned> successes{0}, invalid{0};
+    std::array<std::thread, 4> workers;
+    for (size_t t = 0; t < workers.size(); ++t) {
+        workers[t] = std::thread([&, t] {
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (size_t i = 0; i < 48; ++i) {
+                ResolvedRootGpuVa out{};
+                const auto va = reinterpret_cast<UINT64>(blocks[(i + t) % count]);
+                if (!pool.Resolve(device.Get(), va, D3D12_ROOT_PARAMETER_TYPE_SRV, out)) continue;
+                successes.fetch_add(1, std::memory_order_relaxed);
+                std::this_thread::yield();
+                // A resolved binding must own its resource even if another thread evicts it.
+                if (!out.resource || !out.gpuVirtualAddress || !out.remainingBytes ||
+                    out.gpuVirtualAddress < out.resource->GetGPUVirtualAddress() ||
+                    out.gpuVirtualAddress - out.resource->GetGPUVirtualAddress() >= out.resource->GetDesc().Width) {
+                    invalid.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    start.store(true, std::memory_order_release);
+    for (auto& thread : workers) thread.join();
+    const auto stats = pool.GetStats();
+    const bool ok = successes.load() >= 48u && invalid.load() == 0 && stats.evictions > 0;
+    std::printf("%s: ROOT-RETIRE concurrent lookup successes=%u invalid=%u evictions=%llu\n",
+                ok ? "PASS" : "FAIL", successes.load(), invalid.load(),
+                static_cast<unsigned long long>(stats.evictions));
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv)
 {
     using TableCache = pc_compat::d3d12_internal::uma_refresh_detail::ThreadLocalScratch;
     std::printf("SimpleTableCache storage: %zu bytes/thread; entry %zu bytes (radix=%zu bytes)\n",
         sizeof(TableCache::tableCache), sizeof(TableCache::SimpleTableCacheEntry),
         pc_compat::UmaPageEpochRadix::SharedInstance().EstimatedMemoryBytes());
+    if (argc == 2 && std::strcmp(argv[1], "--root-retirement") == 0) return TestRootPoolConcurrentRetirement();
+    if (const int rootRetire = TestRootPoolConcurrentRetirement(); rootRetire != 0) return rootRetire;
     if (argc == 2 && std::strcmp(argv[1], "--backing-retirement") == 0) {
         const int binding = TestNativeBackingRetirement();
         return binding == 0 ? TestNativeSlotSubmissionRetirement() : binding;
@@ -8914,9 +9325,10 @@ int main(int argc, char** argv)
     const int phase19 = TestPhase19TokenInspectCacheAndRoBackoff();
     const int phase20 = TestPhase20MirrorRoUnarmedFastSkipAndMutation();
     const int phase21 = TestPhase21WbAvx2HashAndMirrorFastPath();
-    if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0 || phase6b != 0 || phase7aRing != 0 || phase7aDs != 0 || phase9aGpu != 0 || phase10aRo != 0 || phase11aRoot != 0 || phase12a != 0 || phase13a != 0 || phase14 != 0 || phase16 != 0 || phase17 != 0 || phase18 != 0 || phase19 != 0 || phase20 != 0 || phase21 != 0) {
-        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d BUG-A=%d BUG-B=%d BUG-D=%d PHASE6B=%d PHASE7A-RING=%d PHASE7A-DS=%d PHASE9A-GPU=%d PHASE10A-RO=%d PHASE11A-ROOT=%d PHASE12A=%d PHASE13A=%d PHASE14=%d PHASE16=%d PHASE17=%d PHASE18=%d PHASE19=%d PHASE20=%d PHASE21=%d)\n",
-            uma, xmemUma, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare, bugA, bugB, bugD, phase6b, phase7aRing, phase7aDs, phase9aGpu, phase10aRo, phase11aRoot, phase12a, phase13a, phase14, phase16, phase17, phase18, phase19, phase20, phase21);
+    const int phase26 = TestPhase26RootRefreshAndOverlappingBufferAliases();
+    if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0 || phase6b != 0 || phase7aRing != 0 || phase7aDs != 0 || phase9aGpu != 0 || phase10aRo != 0 || phase11aRoot != 0 || phase12a != 0 || phase13a != 0 || phase14 != 0 || phase16 != 0 || phase17 != 0 || phase18 != 0 || phase19 != 0 || phase20 != 0 || phase21 != 0 || phase26 != 0) {
+        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d BUG-A=%d BUG-B=%d BUG-D=%d PHASE6B=%d PHASE7A-RING=%d PHASE7A-DS=%d PHASE9A-GPU=%d PHASE10A-RO=%d PHASE11A-ROOT=%d PHASE12A=%d PHASE13A=%d PHASE14=%d PHASE16=%d PHASE17=%d PHASE18=%d PHASE19=%d PHASE20=%d PHASE21=%d PHASE26=%d)\n",
+            uma, xmemUma, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare, bugA, bugB, bugD, phase6b, phase7aRing, phase7aDs, phase9aGpu, phase10aRo, phase11aRoot, phase12a, phase13a, phase14, phase16, phase17, phase18, phase19, phase20, phase21, phase26);
         return 1;
     }
     std::puts("PASS: binding/UMA coherency, span coalescing, graphics scans, and post-dispatch UAV barriers");

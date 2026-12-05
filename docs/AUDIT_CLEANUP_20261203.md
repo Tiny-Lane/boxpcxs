@@ -1,6 +1,6 @@
 # Audit cleanup — 2026-12-03
 
-Branch: `audit/cleanup`. Base: `a2076a9adbbc81b2328491f8dd8470c5a8ca0a7a` (the committed audit baseline also used by the other audit worktrees). Source main had unrelated uncommitted edits; none were imported. Scope: D-01 through D-12 in the project-level BOXPCXS_FULL_CODE_AUDIT_20261203.md and verified additional redundancy.
+Branch `audit/cleanup`, base `a2076a9adbbc81b2328491f8dd8470c5a8ca0a7a`. This historical review covers D-01 through D-12 and additional verified redundancy. [Original audit](audit/archive/BOXPCXS_FULL_CODE_AUDIT_20261203.md)
 
 | Issue | Resolution | Preserved contract |
 | --- | --- | --- |

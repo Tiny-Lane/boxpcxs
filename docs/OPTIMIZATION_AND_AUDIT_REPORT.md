@@ -1,5 +1,8 @@
 # BoxPCXS Optimization and Audit Report
 
+Run directory names identify historical measurements. The local ViceBox and
+Voxel Demo run artifacts were cleared on December 5, 2026.
+
 ## Stage 1: Descriptor Pool Pressure
 
 Date: 2026-12-03  
@@ -46,7 +49,7 @@ Game preset: `raw_views_precise_direct_heap`, XSS, 150-second passive workload.
 ### Mesh conversion inputs and outputs
 
 - `verify_indirect_mesh_args` exercised XSS, upscaler Off, Ambient on, BVH off, the same precalculated V3 Shader Pack (`C9159886F8D20DD8280497F3475D157E8C7F4B7CD7279E4BBE5D5A3F753D5D3C`), and DLL SHA-256 `F673A148D6FA7F2079D8B672885C2432398CC41167F8DB82FE2B5747EC5640B0`. The runner reached its configured 175-second limit without an application crash, with 68 observed 3D frames and the indoor geometry, skinning and exposure problems visible in `cutscene_mesh_contact.jpg`. Ambient recorded 51 successful resolves and zero failures. The game recorded 293,737 direct compute dispatches, 88,986 indirect Mesh calls and zero Compute, Graphics, or Indirect skips. Descriptor occupancy peaked at 74,562 of 262,144 with zero pressure drains or OOMs.
-- `PC_COMPAT_D3D12_INDIRECT_MESH_PROBE=1` with `PC_COMPAT_D3D12_SYNC_DIAG=1` enables a bounded sample of uncounted single-record Mesh arguments inside the conversion shader. It reuses the existing budget readback and retirement fence. Without the switch the shader compiles without the probe instructions. The source is the GPU value seen by conversion, and the result is the data written to the ExecuteIndirect scratch buffer. The probe uses the same barriers and batching as the control.
+- This run used a now-retired single-record Mesh probe. It read the GPU input to conversion and the GPU output written to ExecuteIndirect scratch. The historical trace reader still decodes those samples.
 - In the opening snapshot, 445 of 1,522 input X values were already zero and 1,077 were nonzero. In the final ring, 456 of 1,808 input X values were already zero and 1,352 were nonzero. All sampled X values were preserved, Y and Z were one, and the sampled GPU work budget reported no limits. The bounded snapshots may overlap and are reported individually. Most producer associations expired before retirement. The retained same-recording matches include both zero and nonzero results for `CS_BatchCullPreSkinnedMeshlets` variants. An input X of zero can be a valid cull and does not establish which model should have drawn. Earliest and final ring summaries and per-sample CSVs are saved in the run directory.
 - The D3D12 suite passed on retry after one event-driven queue handoff timing test exceeded its limit. The probe-enabled indirect payload test confirmed input and output parity for both standalone and live-batched conversions. All three serial UMA Heavy Stress runs (`20261203-164024-822-r1`, `20261203-164031-739-r2`, `20261203-164038-214-r3`) retained 19,260 draws, 1,920 indirect commands and 4,440 cluster dispatches per run, with zero integer errors and identical Cold/Warm images. Native PC RGB mean error was `0.0108822`. The scope adds opt-in GPU diagnostics and tests, with no new production resource cache or synchronization path.
 - `verify_indirect_mesh_debugger` ran with `launch_diag` attached from startup for 190 seconds. `verify_indirect_mesh_late_debug` attached CDB during the 200-second run. Both ended at the runner limit with zero indirect Mesh work and no second-chance exception. The first run captured repeated first-chance writes at `game_scarlett_master.exe+0x18849C`. The failing indoor workload and the prior fatal exit were outside the coverage of these two runs.
@@ -56,6 +59,41 @@ Game preset: `raw_views_precise_direct_heap`, XSS, 150-second passive workload.
 - The earlier ring retained 22,151 uncounted Mesh requests with one 12-byte record. The current UMA path checks up to 64 KiB per resolved buffer, including the indirect count buffer. The candidate switched first and later chunks to their validated spans, refreshed only four bytes for the count, and removed the overlapping first-chunk check. Its production diff was 30 insertions and 44 deletions before reversal.
 - `verify_indirect_range_base` (`eb2bc29`, DLL `4A03516E39C0F85F714A39807841B60E1AA7E1B1203D9DCFD9D81ADB1D42D32B`) and `verify_indirect_range_exact` (candidate DLL `30A96476731C0C8C06C278D86E75043C591A071F15DC14B47C5A48B14D80F404`) used the same preset, Shader Pack, XSS, upscaler Off, Ambient on, BVH off and 155-second runner limit. They reached 42 and 66 observed 3D frames and recorded 108,835 and 231,552 compute dispatches. Both had zero Compute, Graphics and Indirect skips, and the candidate process returned `0xC0000005` near the runner limit. A pre-candidate run had previously returned the same exception code. The launch had no debugger and did not identify the fault location. Workload and launch-time variation prevent a frame-time conclusion, and comparable cutscene checkpoints did not establish a consistent CPU gain. The candidate was removed from the working source after review. Its patch and binaries are preserved under `d3d12_xs/build_ninja/indirect_range_validation` for reproduction.
 - The candidate passed the D3D12 suite and three serial Heavy Stress runs (`20261203-163155-699-r1`, `20261203-163202-668-r2`, `20261203-163209-408-r3`). All integer errors were zero, Cold/Warm images matched, and native PC RGB mean error stayed at `0.0108822`.
+
+## December 5: Startup regression and opening cutscene
+
+- On the XSS opening scenario with upscaling off and the precise-direct-heap V3
+  pack, a startup recheck repeatedly read a 4,224 × 4,224, single-subresource
+  texture spanning 8,921,088 bytes. It spent about 80 ms per retry scanning
+  all-zero write-combined memory for a dedup digest. The deployed upload path
+  uses a guarded streaming scan to recognize this case before hashing. The
+  normal streaming recheck can still upload the texture when data arrives.
+  The loading stage recovered from 13–17 to 29–30 presents/s in
+  `verify_startup_regression_control` and `verify_startup_zero_scan_fix`.
+- The runnable fix still reached a 75.7% one-second host process CPU peak
+  during PSO prewarm. Halving background cache concurrency shifted the peak
+  to 61.8% and prolonged the busy period in `verify_startup_cache_budget`.
+  That scheduler change was reverted.
+- `verify_restored_standard_launch` used the default pack and recorded 2,163
+  cold PSO compiles with 1,246 still queued at exit. A demanded graphics PSO
+  timed out during `ExecuteIndirectX`. `verify_startup_current_v3_control`
+  used the deployed zero-scan fix with the precise-direct-heap pack and its
+  warmed cache. It reached 76 measured 3D frames and the 125-second limit.
+- Source cleanup removed the temporary GBuffer pipeline and single-record
+  Mesh probes, the unused compute root-parameter mirror, and debug-only
+  submission counters and wait timings. DRED and per-command forensic
+  history require an explicit diagnostics option. Ordinary launches no
+  longer turn on phase timing when they request frame telemetry. The 8 MiB
+  WriteWatch gap experiment was removed after review of its overlap with the
+  later same-VAD grouping. The cleaned runtime has not been validated in game.
+- Existing GBuffer captures in `verify_lds_extent_overlay` and
+  `verify_phase26b_isolated` show holes and stretched triangles in depth
+  and material targets before lighting. The wider Mesh/PS pack still showed
+  missing character surfaces in `verify_character_mesh_links`, with zero
+  translated compute, graphics and indirect skips. The exact faulty inputs
+  or shader remain unidentified. The V3 pack misses five shadow-mask compute
+  variants, and the Phase 25 pack still reproduced abnormal lighting with
+  those lookups resolved in `verify_lds_extent_control`.
 
 ## Stage 3: UMA, Arena and Process Commit
 
@@ -68,11 +106,18 @@ Baseline reviewed against `31641ee`. The live UMA creation path already queries 
 
 The CPU values come from cumulative recording timers divided by dispatch count. The runs cover different workloads and serve as priority evidence. The latest run contained 68 observed 3D frames.
 
-### CPU and mirror work in parallel
+### CPU and mirror work
 
 1. **UMA Table Refresh and Bindless UMA.** Within the same comparable scene window, measure repeated validation of the same backing range in different tables and recordings. Split metadata resolution, clean checks and actual upload bytes in the existing telemetry. Verify when `PreScannedTableUmaHint`, the recorded range, and `CleanSpan` can share proof of validity through the existing mutation and ownership checks. Preserve actual V3 dynamic descriptor dependencies, CPU writes, GPU writes, remaps and cross-queue handoffs. The exact-span indirect experiment above remains unmerged pending a controlled result.
 2. **Slot Memory and Arena snapshots.** Attribute the latest run’s 176,367 existing-page submission refreshes, 851,366 existing 4 KiB reads and 41,373 arena uploads to recording, submit-time validation or real changes. Use physical page identity, mapping revision and byte range to establish when recording and submission observe the same data. The counters alone do not identify redundant work. Reuse the existing journal, guard, recording windows and submission prologue, and remove any scan or copy the verified path supersedes.
 3. **Raw Arena CPU Commit and same-source backing.** Arena growth commits the entire CPU mirror and allocates an equal-size DEFAULT GPU buffer. At 48 × 16 MiB this is 768 MiB of CPU Commit plus 768 MiB of GPU buffer capacity. The GPU capacity is included in `internalL1MB`. The latest final snapshot occupied 12,244 of 12,288 slots, so committing only occupied slots would save at most 2.75 MiB at that point. Classify active snapshots by whether they can be reconstructed after retirement. `scarlett_arena_residency.cpp` uses them for dirty-DWORD comparisons, and `scarlett_arena_transfer.cpp` also uses them for staging and GPU writeback publication. Only release pages once those uses, remap validity and replay are covered. For repeated backing, compare physical segments and offsets with the existing InPlace policy, preserving local placement for GPU-heavy reads on discrete adapters and validating the UMA adapter separately.
+
+Compute and Graphics now use the same helper to consume caller-owned descriptor
+snapshots. Resolving a table above 1,024 slots to a bounded span can expose SRV
+slots 256 through 511 to UMA refresh. The pre-scan records these indices and the
+refresh memo uses the digest for the exact resolved window. The existing
+binding/UMA suite covers a 1,025-slot table narrowed to 257 slots and checks
+that refresh finds the SRV at slot 256 and matches a direct scan.
 
 ### Account for the late Commit increase independently
 

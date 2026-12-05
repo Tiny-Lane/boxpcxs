@@ -3461,9 +3461,32 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
         if (curStreamRetryEpoch == 0ull) curStreamRetryEpoch = 1ull;
         const uint64_t curDefPending = heap->deferredTexPendingCount_.load(std::memory_order_acquire);
         if (allowDeferredUmaTex && curDefPending != 0ull && directSlots > 0u) {
-            static const LONGLONG kBindlessDeferredDrainTicks = QpcTicksForTenthMs(15LL); // 1.5 ms
-            static const LONGLONG kDefDrainMinDryBackoffTicks = QpcTicksForTenthMs(500LL); // 50.0 ms
-            static const LONGLONG kDefDrainDryBackoffTicks = QpcTicksForTenthMs(2500LL);  // 250.0 ms
+            static const LONGLONG kBindlessDeferredDrainTicksLow = QpcTicksForTenthMs(15LL);    // 1.5 ms
+            static const LONGLONG kBindlessDeferredDrainTicksBoost = QpcTicksForTenthMs(25LL);  // 2.5 ms (<1500 MB srvTex & >=750 MB local headroom)
+            static const LONGLONG kDefDrainMinDryBackoffLow = QpcTicksForTenthMs(500LL);        // 50.0 ms
+            static const LONGLONG kDefDrainMinDryBackoffBoost = QpcTicksForTenthMs(250LL);      // 25.0 ms (<1500 MB srvTex & >=750 MB local headroom)
+            static const LONGLONG kDefDrainDryBackoffTicks = QpcTicksForTenthMs(2500LL);        // 250.0 ms
+            constexpr UINT64 kDefDrainBoostSrvTexCeilingBytes = 1500ull * 1024ull * 1024ull;
+            constexpr UINT64 kDefDrainBoostMinLocalHeadroomBytes = 750ull * 1024ull * 1024ull;
+            bool allowBoost = false;
+            try {
+                if (const auto vramBudget = ScarlettVramBudget::GetPrimaryInstance()) {
+                    const auto dyn = vramBudget->ComputeDynamicBudgetThresholds();
+                    const bool headroomOk = !dyn.hasLocalBudget ||
+                        (!dyn.localUnderPressure &&
+                         dyn.availableLocalHeadroomBytes >= kDefDrainBoostMinLocalHeadroomBytes);
+                    allowBoost =
+                        headroomOk &&
+                        (vramBudget->LiveSrvTextureBytes() < kDefDrainBoostSrvTexCeilingBytes) &&
+                        !vramBudget->IsL1UnderPressure() &&
+                        !vramBudget->IsSrvCacheUnderPressure();
+                }
+            } catch (...) { allowBoost = false; }
+            const UINT drainMaxCreates = allowBoost ? 256u : 128u;
+            const LONGLONG drainBudgetTicks = allowBoost
+                ? kBindlessDeferredDrainTicksBoost : kBindlessDeferredDrainTicksLow;
+            const LONGLONG minDryBackoffTicks = allowBoost
+                ? kDefDrainMinDryBackoffBoost : kDefDrainMinDryBackoffLow;
             const uint64_t curEvictEpoch = deferredTexEvictEpoch_.load(std::memory_order_acquire);
             const uint64_t curDefEpoch = SplitMix64(
                 curTopoEpoch ^ curStreamRetryEpoch ^ curEvictEpoch);
@@ -3476,7 +3499,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                  curEvictEpoch == heap->lastEmptyDefDrainEvictEpoch_.load(std::memory_order_acquire));
             const bool minDrySkip =
                 noNewPendingAndNoEvict &&
-                (defDrainProfT0 - prevDryQpc) < kDefDrainMinDryBackoffTicks;
+                (defDrainProfT0 - prevDryQpc) < minDryBackoffTicks;
             const bool fullDrySkip =
                 noNewPendingAndNoEvict &&
                 curDefEpoch != 0ull &&
@@ -3485,7 +3508,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
             if (!minDrySkip && !fullDrySkip) {
                 UINT defSynced = 0u;
                 const UINT defCreated = DrainDeferredTexPendingLocked(
-                    *heap, 128u, kBindlessDeferredDrainTicks, &defSynced);
+                    *heap, drainMaxCreates, drainBudgetTicks, &defSynced);
                 totalSynced += defSynced;
                 if (defCreated == 0u && defSynced == 0u) {
                     heap->lastEmptyDefDrainEpoch_.store(curDefEpoch, std::memory_order_release);
@@ -4002,10 +4025,15 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                             std::memcpy(&m3, p + 96u, 4u);
                             if (((m0 == kCpuMirrorTokenMagic) | (m1 == kCpuMirrorTokenMagic) |
                                  (m2 == kCpuMirrorTokenMagic) | (m3 == kCpuMirrorTokenMagic)) != 0) {
-                                if ((m0 == kCpuMirrorTokenMagic && !processCandidateSlot(slot + 0u, nullptr)) ||
-                                    (m1 == kCpuMirrorTokenMagic && !processCandidateSlot(slot + 1u, nullptr)) ||
-                                    (m2 == kCpuMirrorTokenMagic && !processCandidateSlot(slot + 2u, nullptr)) ||
-                                    (m3 == kCpuMirrorTokenMagic && !processCandidateSlot(slot + 3u, nullptr))) {
+                                CpuMirrorToken t{};
+                                auto runDirect = [&](UINT s, const uint8_t* sp) noexcept -> bool {
+                                    std::memcpy(&t, sp, sizeof(t));
+                                    return processCandidateSlot(s, &t);
+                                };
+                                if ((m0 == kCpuMirrorTokenMagic && !runDirect(slot + 0u, p + 0u)) ||
+                                    (m1 == kCpuMirrorTokenMagic && !runDirect(slot + 1u, p + 32u)) ||
+                                    (m2 == kCpuMirrorTokenMagic && !runDirect(slot + 2u, p + 64u)) ||
+                                    (m3 == kCpuMirrorTokenMagic && !runDirect(slot + 3u, p + 96u))) {
                                     rollingHashes[size_t{activePageIdx} * 2u + 0u].store(0ull, std::memory_order_release);
                                     rollingHashes[size_t{activePageIdx} * 2u + 1u].store(0ull, std::memory_order_release);
                                     return false;
@@ -4017,13 +4045,43 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                         while (slot < blockEnd) {
                             uint32_t m = 0u;
                             std::memcpy(&m, p, 4u);
-                            if (m == kCpuMirrorTokenMagic && !processCandidateSlot(slot, nullptr)) {
+                            if (m == kCpuMirrorTokenMagic) {
+                                CpuMirrorToken t{};
+                                std::memcpy(&t, p, sizeof(t));
+                                if (!processCandidateSlot(slot, &t)) {
+                                    rollingHashes[size_t{activePageIdx} * 2u + 0u].store(0ull, std::memory_order_release);
+                                    rollingHashes[size_t{activePageIdx} * 2u + 1u].store(0ull, std::memory_order_release);
+                                    return false;
+                                }
+                            }
+                            p += 32u;
+                            ++slot;
+                        }
+                        continue;
+                    }
+                    if (validated && slotStride == sizeof(CpuMirrorToken)) {
+                        const uint8_t* slotPtr = basePtr + SIZE_T{slot} * sizeof(CpuMirrorToken);
+                        for (; slot < blockEnd; ++slot, slotPtr += sizeof(CpuMirrorToken)) {
+                            CpuMirrorToken tok{};
+                            std::memcpy(&tok, slotPtr, sizeof(tok));
+                            if (tok.magic != kCpuMirrorTokenMagic) {
+                                if ((nzWord & (uint64_t{1} << (slot & 63u))) == 0ull ||
+                                    !sigs || slot >= sigCount || sigs[slot].load(std::memory_order_relaxed) == 0ull) {
+                                    continue;
+                                }
+                                CpuMirrorToken emptyTok{};
+                                if (!processCandidateSlot(slot, &emptyTok)) {
+                                    rollingHashes[size_t{activePageIdx} * 2u + 0u].store(0ull, std::memory_order_release);
+                                    rollingHashes[size_t{activePageIdx} * 2u + 1u].store(0ull, std::memory_order_release);
+                                    return false;
+                                }
+                                continue;
+                            }
+                            if (!processCandidateSlot(slot, &tok)) {
                                 rollingHashes[size_t{activePageIdx} * 2u + 0u].store(0ull, std::memory_order_release);
                                 rollingHashes[size_t{activePageIdx} * 2u + 1u].store(0ull, std::memory_order_release);
                                 return false;
                             }
-                            p += 32u;
-                            ++slot;
                         }
                         continue;
                     }
@@ -4447,7 +4505,8 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                     // Scan any sub-64K unaligned head prefix before roFirstFullPage.
                     bool roScanOk = (roFirstSlot == 0u) || scanRange(0u, roFirstSlot);
                     bool anyArmedTagChanged = false;
-                    std::vector<UINT> readyToArm;
+                    static thread_local std::vector<UINT> readyToArm;
+                    readyToArm.clear();
                     const UINT startBlock = (allowDeferredUmaTex && startCursor >= roFirstSlot && startCursor < roEndSlot)
                         ? ((startCursor - roFirstSlot) >> 11u)
                         : 0u;
@@ -4537,6 +4596,8 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                             bool blkHasDef = false;
                             for (UINT sp = 0u; sp < 16u; ++sp) {
                                 const UINT pIdx = blkFirst4k + sp;
+                                const uint64_t prev0 =
+                                    rollingHashes[size_t{pIdx} * 2u + 0u].load(std::memory_order_acquire);
                                 const uint64_t prev1 =
                                     rollingHashes[size_t{pIdx} * 2u + 1u].load(std::memory_order_acquire);
                                 const uint64_t tag = prev1 & 3ull;
@@ -4547,13 +4608,25 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                                     blkHasDef |= ((tag & 2ull) != 0ull);
                                     continue;
                                 }
-                                bool pMut = false, pClean = false, pFail = false, pDef = false;
-                                if (!scanSingleAlignedPage4k(pIdx, false, pMut, pClean, pFail, pDef)) {
-                                    roScanOk = false;
-                                    break;
+                                // Armed PAGE_READONLY page bytes are immutable: reuse stored hash
+                                // directly without re-hashing 4 KiB when already hashed.
+                                if (prev0 != 0ull && (prev1 & ~3ull) != 0ull) {
+                                    ++mirrorPagesScannedLocal;
+                                    if (!processAlignedPageSlots(pIdx, prev0, prev1 & ~3ull)) {
+                                        roScanOk = false;
+                                        break;
+                                    }
+                                    blkHasFail |= curPageHasFailed;
+                                    blkHasDef |= curPageHasDeferredPend;
+                                } else {
+                                    bool pMut = false, pClean = false, pFail = false, pDef = false;
+                                    if (!scanSingleAlignedPage4k(pIdx, false, pMut, pClean, pFail, pDef)) {
+                                        roScanOk = false;
+                                        break;
+                                    }
+                                    blkHasFail |= pFail;
+                                    blkHasDef |= pDef;
                                 }
-                                blkHasFail |= pFail;
-                                blkHasDef |= pDef;
                             }
                             const uint8_t newFail = blkHasFail ? 1u : 0u;
                             const uint8_t newDef = blkHasDef ? 1u : 0u;
@@ -4687,8 +4760,10 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                                     !tlsMirrorBackedOffSkip.IsSkipped(blkPageVa, mirrorArmNowTick)) {
                                     const auto pgSt = roGuard.QueryPageState(blkPageVa);
                                     if (pgSt.backedOff && !pgSt.backoffCooldownElapsed) {
-                                        tlsMirrorBackedOffSkip.MarkSkipped(blkPageVa, mirrorArmNowTick + 1000ull);
-                                    } else if (!pgSt.faultCooldownActive) {
+                                        tlsMirrorBackedOffSkip.MarkSkipped(blkPageVa, mirrorArmNowTick + 2000ull);
+                                    } else if (pgSt.faultCooldownActive) {
+                                        tlsMirrorBackedOffSkip.MarkSkipped(blkPageVa, mirrorArmNowTick + 50ull);
+                                    } else {
                                         try { readyToArm.push_back(bi); } catch (...) {}
                                     }
                                 }
@@ -4747,6 +4822,8 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                                         (needRetry ? 1ull : 0ull) | (needDef ? 2ull : 0ull);
                                     for (UINT sp = 0u; sp < 16u; ++sp) {
                                         const UINT pIdx = blkFirst4k + sp;
+                                        const uint64_t prev0 =
+                                            rollingHashes[size_t{pIdx} * 2u + 0u].load(std::memory_order_acquire);
                                         const uint64_t prev1 =
                                             rollingHashes[size_t{pIdx} * 2u + 1u].load(std::memory_order_acquire);
                                         const uint64_t tag = prev1 & 3ull;
@@ -4757,13 +4834,23 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                                             blkHasDef |= ((tag & 2ull) != 0ull);
                                             continue;
                                         }
-                                        bool pMut = false, pClean = false, pFail = false, pDef = false;
-                                        if (!scanSingleAlignedPage4k(pIdx, false, pMut, pClean, pFail, pDef)) {
-                                            roScanOk = false;
-                                            break;
+                                        if (prev0 != 0ull && (prev1 & ~3ull) != 0ull) {
+                                            ++mirrorPagesScannedLocal;
+                                            if (!processAlignedPageSlots(pIdx, prev0, prev1 & ~3ull)) {
+                                                roScanOk = false;
+                                                break;
+                                            }
+                                            blkHasFail |= curPageHasFailed;
+                                            blkHasDef |= curPageHasDeferredPend;
+                                        } else {
+                                            bool pMut = false, pClean = false, pFail = false, pDef = false;
+                                            if (!scanSingleAlignedPage4k(pIdx, false, pMut, pClean, pFail, pDef)) {
+                                                roScanOk = false;
+                                                break;
+                                            }
+                                            blkHasFail |= pFail;
+                                            blkHasDef |= pDef;
                                         }
-                                        blkHasFail |= pFail;
-                                        blkHasDef |= pDef;
                                     }
                                 } else {
                                     for (UINT sp = 0u; sp < 16u; ++sp) {
@@ -4847,7 +4934,8 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                         constexpr size_t kArmBatchMax = ScarlettReadOnlyPageGuard::kMaxBatchArmPages;
                         std::array<ScarlettReadOnlyPageGuard::XmemMappedPageGuardProof, kArmBatchMax> armProofs{};
                         uint32_t armBudget = kMaxMirrorArmSyscallsPerSubmit;
-                        std::vector<UINT> newlyArmedBlocks;
+                        static thread_local std::vector<UINT> newlyArmedBlocks;
+                        newlyArmedBlocks.clear();
 
                         for (size_t ri = 0u; ri < readyToArm.size() && armBudget > 0u; ) {
                             const UINT firstBi = readyToArm[ri];
@@ -4999,10 +5087,26 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                             const UINT blkFirst4k = (roFirstSlot >> 7u) + (armedBi << 4u);
                             bool blkHasFail = false;
                             bool blkHasDef = false;
+                            uint64_t postH0s[16]{};
+                            uint64_t postH1s[16]{};
+#if defined(_M_X64) || defined(__x86_64__)
+                            if (s_mirrorHasAvx2) {
+                                const uint8_t* const blkPtr = basePtr + SIZE_T{blkFirst4k} * 4096u;
+                                for (UINT sp = 0u; sp < 16u; ++sp) {
+                                    hashRollingPage4kAvx2Body(blkPtr + SIZE_T{sp} * 4096u, blkFirst4k + sp, postH0s[sp], postH1s[sp]);
+                                }
+                                _mm256_zeroupper();
+                            } else
+#endif
+                            {
+                                for (UINT sp = 0u; sp < 16u; ++sp) {
+                                    hashRollingPage128(blkFirst4k + sp, postH0s[sp], postH1s[sp]);
+                                }
+                            }
                             for (UINT sp = 0u; sp < 16u; ++sp) {
                                 const UINT pIdx = blkFirst4k + sp;
-                                uint64_t postH0 = 0ull, postH1 = 0ull;
-                                hashRollingPage128(pIdx, postH0, postH1);
+                                const uint64_t postH0 = postH0s[sp];
+                                const uint64_t postH1 = postH1s[sp];
                                 const uint64_t prev0 =
                                     rollingHashes[size_t{pIdx} * 2u + 0u].load(std::memory_order_acquire);
                                 const uint64_t prev1 =

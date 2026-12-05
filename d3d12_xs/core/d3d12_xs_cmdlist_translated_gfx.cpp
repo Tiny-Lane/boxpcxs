@@ -2,7 +2,6 @@
 #include "gpu_pass_profiler.h"
 #include "../scarlett_present_capture.h"
 #include "translated_gfx/direct_bindless_shadow_sync.h"
-#include "translated_gfx/gbuffer_pipeline_diag.h"
 #include "translated_gfx/translated_gfx_internal.h"
 #include "binding/binding_internal.h"
 #include "binding/pre_resolved_binding.h"
@@ -867,336 +866,11 @@ bool FinishUavShadowPostSyncForDraw(
     return copiedBack;
 }
 
-void RecordBindlessPsDiagIfTargetFrame(
-    ScarlettCommandList& list,
-    const cache::TranslatedGraphicsPlan& plan,
-    ID3D12DescriptorHeap* boundViewHeap,
-    gbuffer_pipeline_diag::DrawOpKind opKind) noexcept
-try
-{
-    if (!gbuffer_pipeline_diag::IsEnabled()) [[likely]] {
-        return;
-    }
-    const UINT cur3dFrame = list.activePassShared
-        ? static_cast<UINT>(list.activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed) + 1u)
-        : 0u;
-    if (cur3dFrame != gbuffer_pipeline_diag::Target3dFrame() ||
-        list.clearAttachments.count != 3u ||
-        !plan.hasPs ||
-        !cache::UsesDirectResourceHeapTextureRead(plan.ps.featureMask) ||
-        !list.desktop || !list.descriptors || !boundViewHeap) {
-        return;
-    }
-    ComPtr<ID3D12Device> devHold;
-    ID3D12Device* const dev = ResolveDesktopDevice(list, devHold);
-    if (!dev) {
-        return;
-    }
-    auto* const lease = gbuffer_pipeline_diag::ActiveLeaseMap::Instance().GetOrCreate(
-        &list, list.recordingGeneration, dev, cur3dFrame, /*allowPipelineStats=*/true);
-    if (!lease) {
-        return;
-    }
-    uint64_t psSha64 = 0ull;
-    std::memcpy(&psSha64, plan.psSha256.data(), sizeof(psSha64));
-    if (lease->HasBindlessPsSha(psSha64)) {
-        return;
-    }
-
-    gbuffer_pipeline_diag::BindlessPsDrawMeta dm{};
-    std::memcpy(&dm.primarySha64, plan.primarySha256.data(), sizeof(dm.primarySha64));
-    dm.psSha64 = psSha64;
-    dm.psFeatureMask = plan.ps.featureMask;
-    dm.opKind = opKind;
-    dm.rtW = list.desktopGfxCache.omValid
-        ? static_cast<uint32_t>((std::min)(list.desktopGfxCache.omRtW, static_cast<UINT64>(UINT32_MAX)))
-        : 0u;
-    dm.rtH = list.desktopGfxCache.omValid ? list.desktopGfxCache.omRtH : 0u;
-    if ((dm.rtW == 0u || dm.rtH == 0u) && list.clearAttachments.depth.resource) {
-        const auto ddesc = list.clearAttachments.depth.resource->GetDesc();
-        dm.rtW = static_cast<uint32_t>((std::min)(ddesc.Width, static_cast<UINT64>(UINT32_MAX)));
-        dm.rtH = ddesc.Height;
-    }
-    dm.rtv0Fmt = static_cast<uint16_t>(list.clearAttachments.color[0].format);
-    dm.dsvFmt = static_cast<uint16_t>(list.clearAttachments.depth.format);
-    dm.viewHeapLimit = list.descriptors->TranslatedViewHeapLimit();
-    dm.rawViewsBase = list.descriptors->TranslatedRawViewsBase();
-    const auto pools = list.descriptors->SnapshotDescriptorPools();
-    for (const auto& p : pools) {
-        if (p.type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && p.baseSlot > dm.directVisibleCount) {
-            dm.directVisibleCount = p.baseSlot;
-        }
-    }
-
-    // Collect staged root constants (up to 16 dwords) across bound graphics slots.
-    for (UINT slot = 0u;
-         slot < pc_compat::scarlett_compute::StagedRootConstants::kMaxParams && dm.rootConstCount < 16u;
-         ++slot) {
-        const UINT32* ptr = nullptr;
-        UINT cnt = 0u;
-        if (!list.stagedGraphicsRootConstants.TryGetPadded(slot, ptr, cnt) || !ptr || cnt == 0u) {
-            continue;
-        }
-        const UINT take = (std::min)(cnt, 16u - dm.rootConstCount);
-        for (UINT i = 0u; i < take; ++i) {
-            dm.rootConsts[dm.rootConstCount++] = ptr[i];
-        }
-    }
-
-    // Collect bound graphics CBV_SRV_UAV tables and derive logical mirrored heap slot-0 CPU base.
-    UINT64 heapCpuBase = 0ull;
-    std::array<UINT64, 8u> boundTableHandles{};
-    std::array<UINT, 8u> boundTableBaseSlots{};
-    UINT boundTableCount = 0u;
-    for (UINT slot = 0u; slot < list.translatedGraphicsTables.size() && boundTableCount < 8u; ++slot) {
-        const auto& tbl = list.translatedGraphicsTables[slot];
-        if (!tbl.bound || tbl.titleHandle < 0x10000ull) {
-            continue;
-        }
-        D3D12_GPU_DESCRIPTOR_HANDLE dummyGpu{};
-        ID3D12DescriptorHeap* visHeap = nullptr;
-        UINT heapIdx = 0u;
-        D3D12_DESCRIPTOR_HEAP_TYPE htype = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        if (SUCCEEDED(list.descriptors->ResolveGpuSlot(
-                tbl.titleHandle, 1u, dummyGpu, &visHeap, &heapIdx, &htype)) &&
-            htype == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-            if (dm.tableCount < 8u) {
-                dm.tableSlots[dm.tableCount] = slot;
-                dm.tableHeapIdx[dm.tableCount] = heapIdx;
-                ++dm.tableCount;
-            }
-            boundTableHandles[boundTableCount] = tbl.titleHandle;
-            boundTableBaseSlots[boundTableCount] = heapIdx;
-            ++boundTableCount;
-            if (heapCpuBase == 0ull && tbl.titleHandle >= UINT64{heapIdx} * 32ull) {
-                heapCpuBase = tbl.titleHandle - UINT64{heapIdx} * 32ull;
-            }
-        }
-    }
-
-    const auto isBoundRtOrDsv = [&](const ID3D12Resource* res) noexcept -> bool {
-        if (!res) return true;
-        if (list.clearAttachments.depth.resource.Get() == res) return true;
-        for (UINT i = 0u; i < list.clearAttachments.count && i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
-            if (list.clearAttachments.color[i].resource.Get() == res) return true;
-        }
-        return false;
-    };
-
-    using Bridge = pc_compat::ScarlettDescriptorBridge;
-    constexpr size_t kMaxSrvsPerDraw = 12u;
-    const auto inspectTokenSlot = [&](uint32_t slotIdx, uint8_t srcKind, const Bridge::CpuMirrorToken& tok) {
-        if (dm.srvs.size() >= kMaxSrvsPerDraw || tok.magic != Bridge::kCpuMirrorTokenMagic) {
-            return;
-        }
-        for (const auto& existing : dm.srvs) {
-            if (existing.slotIndex == slotIdx && existing.srcKind == srcKind) {
-                return;
-            }
-        }
-        const uint8_t rawKind = static_cast<uint8_t>(tok.kindAndGen & 0xFu);
-        if (rawKind == Bridge::kCpuMirrorKindCbv || rawKind == Bridge::kCpuMirrorKindNone) {
-            return;
-        }
-        Bridge::CpuMirrorToken effTok = tok;
-        if (Bridge::IsPendingRawToken(tok)) {
-            Bridge::CpuMirrorToken resolvedTok{};
-            if (list.descriptors->ResolvePendingRawTokenForExternal(tok, resolvedTok)) {
-                effTok = resolvedTok;
-            }
-        }
-        const uint8_t effKind = static_cast<uint8_t>(effTok.kindAndGen & 0xFu);
-        if (effKind != Bridge::kCpuMirrorKindSrv &&
-            effKind != Bridge::kCpuMirrorKindLazySrv &&
-            effKind != Bridge::kCpuMirrorKindDeferredUmaTex) {
-            return;
-        }
-        D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-        ComPtr<ID3D12Resource> srvRes;
-        list.descriptors->InspectCpuMirrorSrv(effTok, srvDesc, srvRes);
-        const bool isTexDim =
-            srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D ||
-            srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY ||
-            srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE ||
-            srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY ||
-            srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D ||
-            srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE1D;
-        if (!isTexDim && effKind != Bridge::kCpuMirrorKindDeferredUmaTex) {
-            return;
-        }
-
-        gbuffer_pipeline_diag::BindlessPsSrvMeta sm{};
-        sm.slotIndex = slotIdx;
-        sm.srcKind = srcKind;
-        sm.tokKind = effKind;
-        sm.srvDim = static_cast<uint8_t>(srvDesc.ViewDimension);
-        sm.srvFmt = static_cast<uint16_t>(srvDesc.Format);
-        sm.oobDirect = (dm.directVisibleCount > 0u && slotIdx >= dm.directVisibleCount);
-        sm.oobRawBase = (dm.rawViewsBase > 0u && slotIdx >= dm.rawViewsBase);
-        if (sm.oobDirect && dm.oobCandidateCount < 8u) {
-            bool dup = false;
-            for (uint32_t k = 0u; k < dm.oobCandidateCount; ++k) {
-                if (dm.oobCandidates[k] == slotIdx) { dup = true; break; }
-            }
-            if (!dup) dm.oobCandidates[dm.oobCandidateCount++] = slotIdx;
-        }
-        switch (srvDesc.ViewDimension) {
-        case D3D12_SRV_DIMENSION_TEXTURE2D:
-            sm.mostDetailedMip = static_cast<uint16_t>(srvDesc.Texture2D.MostDetailedMip);
-            sm.srvMips = static_cast<uint16_t>((std::min)(srvDesc.Texture2D.MipLevels, 65535u));
-            sm.minLodClamp = srvDesc.Texture2D.ResourceMinLODClamp;
-            break;
-        case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
-            sm.mostDetailedMip = static_cast<uint16_t>(srvDesc.Texture2DArray.MostDetailedMip);
-            sm.srvMips = static_cast<uint16_t>((std::min)(srvDesc.Texture2DArray.MipLevels, 65535u));
-            sm.minLodClamp = srvDesc.Texture2DArray.ResourceMinLODClamp;
-            break;
-        case D3D12_SRV_DIMENSION_TEXTURECUBE:
-            sm.mostDetailedMip = static_cast<uint16_t>(srvDesc.TextureCube.MostDetailedMip);
-            sm.srvMips = static_cast<uint16_t>((std::min)(srvDesc.TextureCube.MipLevels, 65535u));
-            sm.minLodClamp = srvDesc.TextureCube.ResourceMinLODClamp;
-            break;
-        case D3D12_SRV_DIMENSION_TEXTURE3D:
-            sm.mostDetailedMip = static_cast<uint16_t>(srvDesc.Texture3D.MostDetailedMip);
-            sm.srvMips = static_cast<uint16_t>((std::min)(srvDesc.Texture3D.MipLevels, 65535u));
-            sm.minLodClamp = srvDesc.Texture3D.ResourceMinLODClamp;
-            break;
-        default:
-            break;
-        }
-
-        if (srvRes) {
-            sm.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(srvRes.Get()));
-            const auto rd = srvRes->GetDesc();
-            sm.nativeFmt = static_cast<uint16_t>(rd.Format);
-            sm.width = static_cast<uint32_t>((std::min)(rd.Width, static_cast<UINT64>(UINT32_MAX)));
-            sm.height = rd.Height;
-            sm.resMips = rd.MipLevels;
-            sm.gpuWritten = (pc_compat::GpuWrittenResourceTracker::Instance().QueryWriteEpoch(srvRes.Get()) != 0ull);
-            if (list.resourceRegistry) {
-                pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
-                if (list.resourceRegistry->TryPeekByNativeMetadata(srvRes.Get(), meta)) {
-                    sm.titleBaseVa = meta.baseAddress;
-                }
-            }
-            if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-                rd.SampleDesc.Count == 1u &&
-                rd.MipLevels > 0u &&
-                (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0 &&
-                !isBoundRtOrDsv(srvRes.Get())) {
-                D3D12_HEAP_PROPERTIES hp{};
-                if (SUCCEEDED(srvRes->GetHeapProperties(&hp, nullptr)) &&
-                    hp.Type != D3D12_HEAP_TYPE_UPLOAD && hp.Type != D3D12_HEAP_TYPE_READBACK &&
-                    RetainResource(list, srvRes.Get())) {
-                    const UINT subres = (sm.mostDetailedMip < rd.MipLevels) ? sm.mostDetailedMip : 0u;
-                    const UINT mipW = static_cast<UINT>((std::max)(UINT64{1}, rd.Width >> subres));
-                    const UINT mipH = (std::max)(UINT{1}, rd.Height >> subres);
-                    const auto curState = list.textureStates.Lookup(srvRes.Get(), subres);
-                    UINT texSlot = UINT_MAX;
-                    UINT texBytes = 0u;
-                    if (lease->RecordTexReadbackSlot(
-                            list.desktop.Get(), srvRes.Get(), rd.Format, srvDesc.Format,
-                            subres, mipW, mipH, curState, texSlot, texBytes)) {
-                        sm.hasTexReadback = true;
-                        sm.texReadbackSlot = texSlot;
-                        sm.texReadBytes = texBytes;
-                    }
-                }
-            }
-        }
-        dm.srvs.push_back(sm);
-    };
-
-    const auto probeHeapSlot = [&](uint32_t candidateIdx, uint8_t srcKind) {
-        if (heapCpuBase < 0x10000ull || candidateIdx == 0u || candidateIdx >= 1245184u ||
-            dm.srvs.size() >= kMaxSrvsPerDraw) {
-            return;
-        }
-        const UINT64 slotAddr = heapCpuBase + UINT64{candidateIdx} * sizeof(Bridge::CpuMirrorToken);
-        Bridge::CpuMirrorToken tok{};
-        if (FastSehCopyCurrentProcessMemory(
-                &tok, reinterpret_cast<const void*>(static_cast<UINT_PTR>(slotAddr)), sizeof(tok)) &&
-            tok.magic == Bridge::kCpuMirrorTokenMagic) {
-            inspectTokenSlot(candidateIdx, srcKind, tok);
-        }
-    };
-
-    const auto scanCbvDwords = [&](UINT64 cbvTitleAddr, UINT cbvBytes) {
-        if (cbvTitleAddr < 0x10000ull || cbvBytes < 4u) {
-            return;
-        }
-        std::array<uint32_t, 64u> words{};
-        const UINT readBytes = (std::min)(cbvBytes, static_cast<UINT>(sizeof(words)));
-        if (!FastSehCopyCurrentProcessMemory(
-                words.data(), reinterpret_cast<const void*>(static_cast<UINT_PTR>(cbvTitleAddr)), readBytes)) {
-            return;
-        }
-        const UINT dwordCount = readBytes / 4u;
-        if (dm.cbvSampleCount == 0u) {
-            const UINT take = (std::min)(dwordCount, 16u);
-            for (UINT i = 0u; i < take; ++i) {
-                dm.cbvSampleDwords[dm.cbvSampleCount++] = words[i];
-            }
-        }
-        for (UINT i = 0u; i < dwordCount && dm.srvs.size() < kMaxSrvsPerDraw; ++i) {
-            const uint32_t v = words[i];
-            if (v >= 16u && v < 1245184u) {
-                probeHeapSlot(v, /*srcKind=*/2u);
-            }
-        }
-    };
-
-    // 1. Probe root constants as candidate direct-bindless texture SRV indices.
-    for (uint32_t i = 0u; i < dm.rootConstCount && dm.srvs.size() < kMaxSrvsPerDraw; ++i) {
-        const uint32_t v = dm.rootConsts[i];
-        if (v >= 16u && v < 1245184u) {
-            probeHeapSlot(v, /*srcKind=*/1u);
-        }
-    }
-
-    // 2. Scan bound graphics root CBVs for direct-bindless indices.
-    for (UINT slot = 0u; slot < list.translatedGraphicsRootDescriptors.size(); ++slot) {
-        const auto& rd = list.translatedGraphicsRootDescriptors[slot];
-        if (rd.bound && rd.type == D3D12_ROOT_PARAMETER_TYPE_CBV && rd.titleVa >= 0x10000ull) {
-            scanCbvDwords(rd.titleVa, 256u);
-        }
-    }
-
-    // 3. Scan bound CBV_SRV_UAV tables (up to 64 slots each) for table texture SRVs and table CBVs.
-    if (list.descriptors->CpuCopyMirrorEnabled()) {
-        std::array<Bridge::CpuMirrorToken, 64u> tblTokens{};
-        for (UINT t = 0u; t < boundTableCount; ++t) {
-            if (!FastSehCopyCurrentProcessMemory(
-                    tblTokens.data(),
-                    reinterpret_cast<const void*>(static_cast<UINT_PTR>(boundTableHandles[t])),
-                    sizeof(tblTokens))) {
-                continue;
-            }
-            for (UINT i = 0u; i < 64u; ++i) {
-                const auto& tok = tblTokens[i];
-                if (tok.magic != Bridge::kCpuMirrorTokenMagic) {
-                    continue;
-                }
-                const uint8_t kind = static_cast<uint8_t>(tok.kindAndGen & 0xFu);
-                if (kind == Bridge::kCpuMirrorKindCbv && tok.cbv.titleAddr >= 0x10000ull) {
-                    scanCbvDwords(tok.cbv.titleAddr, tok.cbv.titleSize ? tok.cbv.titleSize : 256u);
-                } else {
-                    inspectTokenSlot(boundTableBaseSlots[t] + i, /*srcKind=*/0u, tok);
-                }
-            }
-        }
-    }
-
-    lease->PushBindlessPsDraw(std::move(dm));
-}
-catch (...) {
-}
-
 struct GfxResolveTableTlsScratch {
     bool inUse = false;
-    cmdlist_binding_detail::OptComputeTableScan scan;
+    cmdlist_binding_detail::DescriptorTableScan scan;
     std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken,
-               cmdlist_binding_detail::OptComputeTableScan::kUmaPrefixTokenCapacity> scanPrefix;
+               kMaxTableScanSlots> scanPrefix;
     cmdlist_binding_detail::AliasTableAccess aliasAccess;
 };
 
@@ -1473,59 +1147,42 @@ try
     bool scanCompletedNoCbv = false;
     bool scanFoundCbvToken = false;
     auto refreshTableUmaBuffers = [&](UINT span,
-                                      const cmdlist_binding_detail::OptComputeTableScan* optScan,
+                                      const cmdlist_binding_detail::DescriptorTableScan* optScan,
                                       std::span<const Bridge::CpuMirrorToken> preTokens) noexcept {
         const UINT refreshCount =
             cmdlist_binding_detail::ComputeTableUmaBufferRefreshCount(optScan, span);
         if (refreshCount == 0u) {
             return;
         }
-        PreScannedTableUmaHint umaHint{};
-        const bool hasHint = cmdlist_binding_detail::BuildOptTableUmaHint(
-            optScan, refreshCount, preTokens, umaHint);
         ComPtr<ID3D12Device> devHold;
-        (void)RefreshTranslatedTableUmaBuffers(
+        (void)cmdlist_binding_detail::RefreshScannedTableUmaBuffers(
             MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
-            state.list.descriptors.get(), titleHandle, refreshCount, preTokens,
-            hasHint ? &umaHint : nullptr);
+            state.list.descriptors.get(), titleHandle, refreshCount, optScan, preTokens);
     };
-    if (state.list.descriptors->CpuCopyMirrorEnabled()) {
-        cmdlist_binding_detail::ScanOptComputeTableTokensInto(
-            titleHandle, tableCount, false, scanPrefix, scan);
+    const auto scanTokens = [&](UINT span) noexcept {
+        cmdlist_binding_detail::ScanDescriptorTableTokensInto(
+            titleHandle, span, false, scanPrefix, scan);
+        preScannedTokens = std::span<const Bridge::CpuMirrorToken>(scanPrefix.data(), scan.prefixTokenCount);
+    };
+    const auto scanForResolve = [&]() noexcept {
+        scanTokens(tableCount);
         const bool scanned = scan.valid && !scan.hasNonTokenNonZero;
-        if (scan.valid && scan.prefixTokenCount > 0u) {
-            preScannedTokens = std::span<const Bridge::CpuMirrorToken>(
-                scanPrefix.data(), scan.prefixTokenCount);
-        }
         completeTokenScan = scanned && scan.scannedCount == tableCount;
         populatedEnd = scanned ? scan.populatedEnd : 0u;
         scanCompletedNoCbv = scanned && !scan.hasCbvToken;
         scanFoundCbvToken = scan.hasCbvToken;
+    };
+    const bool cpuMirrorOn = state.list.descriptors->CpuCopyMirrorEnabled();
+    if (cpuMirrorOn) {
+        scanForResolve();
     }
-    bool flushedBakeTextures = false;
     if (tableMayAccessTextureSrv &&
         tableCount <= 64u &&
         (!scan.valid || scan.hasDeferredUmaTexToken || scan.hasPendingRawToken) &&
-        IsOffscreenTextureBakeDraw(state.list, state.plan)) {
-        if (state.list.descriptors->FlushDeferredTextureRangeForBake(titleHandle, tableCount) > 0u) {
-            flushedBakeTextures = true;
-            if (state.list.descriptors->CpuCopyMirrorEnabled()) {
-                scan.ResetPreservingCapacity();
-                cmdlist_binding_detail::ScanOptComputeTableTokensInto(
-                    titleHandle, tableCount, false, scanPrefix, scan);
-                const bool scanned = scan.valid && !scan.hasNonTokenNonZero;
-                if (scan.valid && scan.prefixTokenCount > 0u) {
-                    preScannedTokens = std::span<const Bridge::CpuMirrorToken>(
-                        scanPrefix.data(), scan.prefixTokenCount);
-                } else {
-                    preScannedTokens = {};
-                }
-                completeTokenScan = scanned && scan.scannedCount == tableCount;
-                populatedEnd = scanned ? scan.populatedEnd : 0u;
-                scanCompletedNoCbv = scanned && !scan.hasCbvToken;
-                scanFoundCbvToken = scan.hasCbvToken;
-            }
-        }
+        IsOffscreenTextureBakeDraw(state.list, state.plan) &&
+        state.list.descriptors->FlushDeferredTextureRangeForBake(titleHandle, tableCount) > 0u &&
+        cpuMirrorOn) {
+        scanForResolve();
     }
     D3D12_GPU_DESCRIPTOR_HANDLE native{};
     D3D12_DESCRIPTOR_HEAP_TYPE type{};
@@ -1572,16 +1229,23 @@ try
     if (lease) {
         resolvedCount = (std::min)(resolvedCount, lease->Count());
     }
-    // ResolveTranslatedTable can materialize LazySrv/LazyUav entries in place
-    // (potentially upgrading them to packed HDR twins or UAV shadows). Only
-    // reuse the pre-resolve scan snapshot when no lazy or unknown slots existed.
-    const bool postResolveScanFresh =
-        !flushedBakeTextures &&
-        scan.valid && !scan.hasLazyToken && !scan.hasPendingRawToken &&
-        !scan.hasDeferredUmaTexToken && !scan.hasNonTokenNonZero;
-    const cmdlist_binding_detail::OptComputeTableScan* const postScan =
+    // For a materialized bounded table, take one fresh snapshot for texture,
+    // buffer and alias consumers. Larger or unreadable spans use their existing scans.
+    bool postResolveScanFresh = scan.valid && !scan.NeedsPostResolveScan();
+    bool rescannedAfterResolve = false;
+    Bridge::MirrorMetadataVersion postResolveVersion{};
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+        (tableMayAccessTextureSrv || tableMayAccessBufferSrv || tableMayAccessUav) &&
+        scan.valid && !postResolveScanFresh && resolvedCount <= scanPrefix.size()) {
+        postResolveVersion = state.list.descriptors->ReadMirrorMetadataVersion();
+        scanTokens(resolvedCount);
+        postResolveScanFresh = scan.valid &&
+            state.list.descriptors->ReadMirrorMetadataVersion() == postResolveVersion;
+        rescannedAfterResolve = postResolveScanFresh;
+    }
+    const cmdlist_binding_detail::DescriptorTableScan* postScan =
         postResolveScanFresh ? &scan : nullptr;
-    const std::span<const Bridge::CpuMirrorToken> postPreScanned =
+    std::span<const Bridge::CpuMirrorToken> postPreScanned =
         postResolveScanFresh ? preScannedTokens : std::span<const Bridge::CpuMirrorToken>{};
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
         if (tableMayAccessUav) {
@@ -1592,6 +1256,11 @@ try
             SyncTranslatedTableUmaTextures(
                 state.list, titleHandle, resolvedCount, state.recordedUmaUploads,
                 postScan, postPreScanned);
+            if (rescannedAfterResolve &&
+                state.list.descriptors->ReadMirrorMetadataVersion() != postResolveVersion) {
+                postScan = nullptr;
+                postPreScanned = {};
+            }
         }
     }
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && tableMayAccessBufferSrv) {
@@ -1604,7 +1273,7 @@ try
             postScan && postScan->valid &&
             !postScan->hasNonTokenNonZero && !postScan->hasLazyToken &&
             !postScan->hasPendingRawToken && !postScan->hasDeferredUmaTexToken &&
-            !postScan->hasUavToken;
+            postScan->lastUavSlot == 0u;
         if (!aliasFreeFast) {
             cmdlist_binding_detail::ScanTableAliasAccessInto(
                 state.list.descriptors.get(), titleHandle, aliasSpan,
@@ -1723,8 +1392,8 @@ try
     } else if (!out.isSampler) {
         // Pure CBV / empty direct tables cannot contain UAV shadows.
         const bool mayHaveShadow = !postScan ||
-            postScan->hasSrvOrLazySrvToken || postScan->hasUavToken ||
-            postScan->hasDeferredUmaTexToken;
+            postScan->lastAnySrvSlot != 0u || postScan->lastUavSlot != 0u ||
+            postScan->hasNonTokenNonZero;
         if (mayHaveShadow && !RecordUavShadowPreSyncForDirectTable(state, titleHandle, resolvedCount)) {
             return false;
         }
@@ -1851,7 +1520,7 @@ try
 
     const auto syncAliasRange = [&](UINT64 rangeHandle,
                                     UINT rangeCount,
-                                    const cmdlist_binding_detail::OptComputeTableScan* rangeScan = nullptr,
+                                    const cmdlist_binding_detail::DescriptorTableScan* rangeScan = nullptr,
                                     std::span<const Bridge::CpuMirrorToken> rangePreScanned = {}) {
         try {
             ApplyTableAliasAccess(state, cmdlist_binding_detail::ScanTableAliasAccess(
@@ -2027,18 +1696,18 @@ try
     }
 
     if (req.baseTableSpan > 0u) {
-        std::array<Bridge::CpuMirrorToken, 256u> basePrefix{};
-        cmdlist_binding_detail::OptComputeTableScan baseScan{};
+        std::array<Bridge::CpuMirrorToken, kMaxTableScanSlots> basePrefix;
+        cmdlist_binding_detail::DescriptorTableScan baseScan{};
         std::span<const Bridge::CpuMirrorToken> basePreScanned{};
         if (cpuMirrorOn) {
-            baseScan = cmdlist_binding_detail::ScanOptComputeTableTokens(
+            baseScan = cmdlist_binding_detail::ScanDescriptorTableTokens(
                 req.titleHandle, req.baseTableSpan, false, basePrefix);
             if (baseScan.valid && baseScan.prefixTokenCount > 0u) {
                 basePreScanned = std::span<const Bridge::CpuMirrorToken>(
                     basePrefix.data(), baseScan.prefixTokenCount);
             }
         }
-        const cmdlist_binding_detail::OptComputeTableScan* const baseScanPtr =
+        const cmdlist_binding_detail::DescriptorTableScan* const baseScanPtr =
             baseScan.valid ? &baseScan : nullptr;
         SyncTranslatedTableUmaTextures(
             state.list, req.titleHandle, req.baseTableSpan, state.recordedUmaUploads,
@@ -2046,14 +1715,10 @@ try
         const UINT baseUmaCount =
             cmdlist_binding_detail::ComputeTableUmaBufferRefreshCount(baseScanPtr, req.baseTableSpan);
         if (baseUmaCount > 0u) {
-            PreScannedTableUmaHint baseUmaHint{};
-            const bool hasBaseHint = cmdlist_binding_detail::BuildOptTableUmaHint(
-                baseScanPtr, baseUmaCount, basePreScanned, baseUmaHint);
             ComPtr<ID3D12Device> devHold;
-            (void)RefreshTranslatedTableUmaBuffers(
+            (void)cmdlist_binding_detail::RefreshScannedTableUmaBuffers(
                 MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
-                state.list.descriptors.get(), req.titleHandle, baseUmaCount, basePreScanned,
-                hasBaseHint ? &baseUmaHint : nullptr);
+                state.list.descriptors.get(), req.titleHandle, baseUmaCount, baseScanPtr, basePreScanned);
         }
         if (!syncAliasRange(req.titleHandle, req.baseTableSpan, baseScanPtr, basePreScanned)) {
             return false;
@@ -3907,38 +3572,6 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         mesh ? pc_compat::gpu_pass_profiler::PassKind::GfxMeshSha
              : pc_compat::gpu_pass_profiler::PassKind::GfxDrawSha,
         pc_compat::gpu_pass_profiler::ShaPrefix64(plan.primarySha256.data()));
-    gbuffer_pipeline_diag::ScopedDrawGuard gbufDiagGuard{};
-    if (gbuffer_pipeline_diag::IsEnabled()) [[unlikely]] {
-        const UINT cur3dFrame = activePassShared
-            ? static_cast<UINT>(activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed) + 1u)
-            : 0u;
-        UINT64 diagW = desktopGfxCache.omValid ? desktopGfxCache.omRtW : 0ull;
-        UINT diagH = desktopGfxCache.omValid ? desktopGfxCache.omRtH : 0u;
-        if ((diagW == 0ull || diagH == 0u) && clearAttachments.depth.resource) {
-            const auto ddesc = clearAttachments.depth.resource->GetDesc();
-            diagW = ddesc.Width;
-            diagH = ddesc.Height;
-        }
-        ComPtr<ID3D12Device> diagDevHold;
-        ID3D12Device* diagDev = ResolveDesktopDevice(*this, diagDevHold);
-        const auto opKind = (effectiveOp == TranslatedGraphicsOperation::DispatchMesh)
-            ? gbuffer_pipeline_diag::DrawOpKind::DispatchMesh
-            : (effectiveOp == TranslatedGraphicsOperation::DrawIndexed
-                   ? gbuffer_pipeline_diag::DrawOpKind::DrawIndexed
-                   : gbuffer_pipeline_diag::DrawOpKind::DrawInstanced);
-        RecordBindlessPsDiagIfTargetFrame(*this, plan, boundViewHeap, opKind);
-        gbufDiagGuard = gbuffer_pipeline_diag::BeginDrawIfTargetFrame(
-            this, recordingGeneration, diagDev, desktop.Get(), cur3dFrame,
-            diagW, diagH, clearAttachments.depth.resource != nullptr,
-            clearAttachments.count,
-            clearAttachments.count > 0u ? clearAttachments.color[0].format : DXGI_FORMAT_UNKNOWN,
-            clearAttachments.depth.format,
-            binding->psoRenderFlags,
-            plan.primarySha256.data(),
-            plan.hasPs ? plan.psSha256.data() : nullptr,
-            opKind, effectiveDrawX, command.y, effectiveDrawZ, 1u,
-            /*isIndirect=*/false, /*hasCount=*/false);
-    }
     bool recorded = false;
     switch (effectiveOp) {
     case TranslatedGraphicsOperation::DrawIndexed:
@@ -3954,7 +3587,6 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
             list6.Get(), ctx, command.x, command.y, command.z, g_translatedGfxCounters, &reason);
         break;
     }
-    gbufDiagGuard.End();
     if (recorded) {
         UINT64 psLo = 0ull;
         if (plan.hasPs) {

@@ -53,6 +53,7 @@ bool ResolveAllExports(HMODULE module, AcpHalExports* out) {
     return true;
 }
 
+#ifndef PC_ACPHAL_DESKTOP_TEST
 bool TestLazyInitAndReload(const wchar_t* dllFullPath) {
     const HMODULE mod = LoadLibraryW(dllFullPath);
     if (!mod) {
@@ -228,6 +229,7 @@ bool TestHeapAndShapeContexts(const AcpHalExports& api) {
     std::puts("PASS: ApuCreateHeap, aligned ApuAlloc/map/free, and SHAPE context pool verified");
     return true;
 }
+#endif
 
 #ifdef PC_ACPHAL_DESKTOP_TEST
 bool TestAcpHalInterface(const AcpHalExports& api) {
@@ -582,8 +584,10 @@ int main() {
     if (dirLen + ARRAYSIZE(kDllName) > ARRAYSIZE(exePath)) return 1;
     std::memcpy(exePath + dirLen, kDllName, sizeof(kDllName));
 
-    if (!TestLazyInitAndReload(exePath)) return 1;
-    if (!TestNonCachedGranularityAndBudget(exePath)) return 1;
+#ifndef PC_ACPHAL_DESKTOP_TEST
+    // Heap and pool exports use the same implementation for both interfaces.
+    if (!TestLazyInitAndReload(exePath) || !TestNonCachedGranularityAndBudget(exePath)) return 1;
+#endif
 
     HMODULE acphal = LoadLibraryExW(
         exePath, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -593,10 +597,11 @@ int main() {
     }
 
     AcpHalExports api{};
-    bool ok = ResolveAllExports(acphal, &api) &&
-        TestHeapAndShapeContexts(api) &&
-        TestAcpHalInterface(api) &&
-        TestShapeDspAndEnvFallback(api);
+    bool ok = ResolveAllExports(acphal, &api);
+#ifndef PC_ACPHAL_DESKTOP_TEST
+    ok = ok && TestHeapAndShapeContexts(api);
+#endif
+    ok = ok && TestAcpHalInterface(api) && TestShapeDspAndEnvFallback(api);
 #ifndef PC_ACPHAL_DESKTOP_TEST
     if (ok) ok = TestScarlettHardwareXmaAndSharedHost(api);
 #endif

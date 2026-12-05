@@ -612,7 +612,7 @@ void LogFirstExecuteDeviceRemovedTrap(
                 list->dynamicTableLeases.size(),
                 list->lastPipelineWasCompute ? 1u : 0u,
                 list->recentOpTotal);
-            const UINT32 totalOps = list->recentOpTotal;
+            const UINT32 totalOps = RecentOpTraceEnabled() ? list->recentOpTotal : 0u;
             const UINT32 keep = (totalOps < ScarlettCommandList::kRecentOpTraceCapacity)
                 ? totalOps
                 : static_cast<UINT32>(ScarlettCommandList::kRecentOpTraceCapacity);

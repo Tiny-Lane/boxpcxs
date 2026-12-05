@@ -1213,27 +1213,10 @@ HRESULT CreateXboxDevice(
     }
 
 #if defined(__ID3D12DeviceRemovedExtendedDataSettings_INTERFACE_DEFINED__)
-    // Best-effort enable D3D12 DRED (auto-breadcrumbs + page fault reporting) before device
-    // creation when explicitly requested or when telemetry file output is active, unless
-    // explicitly disabled via PC_COMPAT_D3D12_DRED=0.
-    {
-        wchar_t dredEnv[16]{};
-        const DWORD dredEnvLen = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_DRED", dredEnv, static_cast<DWORD>(std::size(dredEnv)));
-        const bool dredExplicitlyDisabled = (dredEnvLen == 1u && dredEnv[0] == L'0');
-        const bool dredExplicitlyEnabled = (dredEnvLen == 1u && dredEnv[0] == L'1');
-        wchar_t telemetryEnv[16]{};
-        const DWORD telemetryEnvLen = GetEnvironmentVariableW(
-            L"PC_COMPAT_TELEMETRY_FILE", telemetryEnv, static_cast<DWORD>(std::size(telemetryEnv)));
-        const bool telemetrySet = (telemetryEnvLen > 0u);
-        if (!dredExplicitlyDisabled && (dredExplicitlyEnabled || telemetrySet) && rt.getDebugInterface) {
-            if (SafeEnableDredSettings(rt.getDebugInterface)) {
-                pc_compat::Trace(
-                    "[pc_compat][dred] enabled auto-breadcrumbs and page-fault reporting (explicit=%u telemetry=%u)",
-                    dredExplicitlyEnabled ? 1u : 0u,
-                    telemetrySet ? 1u : 0u);
-            }
-        }
+    // Frame telemetry is used during play. Force DRED only for an explicit device-removal investigation.
+    if (DredDiagnosticsEnabled() && rt.getDebugInterface &&
+        SafeEnableDredSettings(rt.getDebugInterface)) {
+        pc_compat::Trace("[pc_compat][dred] enabled auto-breadcrumbs and page-fault reporting");
     }
 #endif
 

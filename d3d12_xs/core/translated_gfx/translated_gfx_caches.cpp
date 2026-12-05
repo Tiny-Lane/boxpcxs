@@ -720,20 +720,6 @@ const scarlett_compute::RootSignatureCatalog::Entry* ResolveTitleRootEntryLazy(
     return state.titleRootEntry.get();
 }
 
-GraphicsTableTokenScan ScanGraphicsCpuMirrorTableTokens(
-    UINT64 titleHandle,
-    UINT tableCount,
-    std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> prefixOut) noexcept
-{
-    GraphicsTableTokenScan out{};
-    out.scan = cmdlist_binding_detail::ScanOptComputeTableTokens(titleHandle, tableCount, false, prefixOut);
-    const auto& scan = out.scan;
-    const bool scanned = scan.valid && !scan.hasNonTokenNonZero;
-    out.completeTokenScan = scanned && scan.scannedCount == tableCount;
-    out.scanCompletedNoCbv = scanned && !scan.hasCbvToken;
-    return out;
-}
-
 namespace {
 
 using MirrorEpochs = pc_compat::ScarlettDescriptorBridge::MirrorEpochSnapshot;
@@ -1096,7 +1082,7 @@ void SyncTranslatedTableUmaTextures(
     UINT64 titleHandle,
     UINT tableCount,
     bool& outRecordedUpload,
-    const cmdlist_binding_detail::OptComputeTableScan* scan,
+    const cmdlist_binding_detail::DescriptorTableScan* scan,
     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens) noexcept
 {
     if (!list.descriptors || !list.descriptors->CpuCopyMirrorEnabled() ||
@@ -1110,7 +1096,7 @@ void SyncTranslatedTableUmaTextures(
     }
     UINT effectiveCount = tableCount;
     if (scan && scan->valid && scan->scannedCount >= tableCount && !scan->hasNonTokenNonZero) {
-        if (!scan->hasSrvOrLazySrvToken && !scan->hasDeferredUmaTexToken) {
+        if (scan->lastAnySrvSlot == 0u) {
             return;
         }
         effectiveCount = (std::min)(tableCount, scan->lastAnySrvSlot);

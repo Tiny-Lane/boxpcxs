@@ -1,5 +1,4 @@
 #include "translated_gfx_internal.h"
-#include "gbuffer_pipeline_diag.h"
 #include "../gpu_pass_profiler.h"
 #include "../binding/compute_pso_demand.h"
 #include "../binding/translated_ia.h"
@@ -112,8 +111,7 @@ try
         if (auto existing = cache.cachedPass.lock()) return existing;
     }
     auto created = std::make_shared<pc_compat::ScarlettIndirectClampPass>(device);
-    created->SetDiagnosticBudgetEnabled(
-        sync_diag::ActiveRing() != nullptr || pc_compat::ScarlettIndirectClampPass::MeshProbeEnabled());
+    created->SetDiagnosticBudgetEnabled(sync_diag::ActiveRing() != nullptr);
     cache.cachedDevice = device;
     cache.cachedPass = created;
     return created;
@@ -175,13 +173,10 @@ struct ResolvedIndirectBuffer {
     UINT64 remainingBytes = 0ull;
     UINT64 widthBytes = 0ull;
     UINT64 gpuVa = 0ull;
-    uint64_t aliasResPtr = 0ull;
-    uint64_t aliasWriteEpoch = 0ull;
     bool isUploadHeap = false;
     bool allowUav = false;
     bool allowGpuWrite = false;
     bool recordedUmaGpuCopy = false;
-    bool redirectedFromAlias = false;
 };
 
 bool ResolveIndirectBufferResource(
@@ -268,9 +263,6 @@ try
     const bool allowGpuWrite = allowUav ||
         (!isUpload && ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0));
     bool recordedUmaGpuCopy = false;
-    uint64_t aliasResPtr = 0ull;
-    uint64_t aliasWriteEpoch = 0ull;
-    bool redirectedFromAlias = false;
     if (list.resourceRegistry) {
         UINT64 refreshTitleVa = resolvedTitleVa;
         if (refreshTitleVa == 0ull) {
@@ -304,27 +296,7 @@ try
                 recordedUmaGpuCopy = refreshRes.recordedGpuCopy;
             }
 
-            if (gbuffer_pipeline_diag::IsEnabled()) [[unlikely]] {
-                // Diag-only probe for placed-buffer cross-aliases at the same Xbox VA.
-                pc_compat::ScarlettResourceAddressRegistry::ResolveOptions aliasOpts{};
-                aliasOpts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-                aliasOpts.includeProxy = true;
-                aliasOpts.includeNative = true;
-                pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry aliasEntry{};
-                if (list.resourceRegistry->ResolveAny(refreshTitleVa, aliasEntry, aliasOpts)) {
-                    ComPtr<ID3D12Resource> aliasNat = aliasEntry.native;
-                    if (!aliasNat && aliasEntry.proxy &&
-                        aliasEntry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-                        if (ID3D12Resource* mat = pc_compat::ScarlettResource::Unwrap(aliasEntry.proxy.Get())) {
-                            aliasNat = mat;
-                        }
-                    }
-                    if (aliasNat && aliasNat.Get() != native.Get()) {
-                        aliasResPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(aliasNat.Get()));
-                        aliasWriteEpoch = pc_compat::GpuWrittenResourceTracker::Instance().QueryWriteEpoch(aliasNat.Get());
-                    }
-                }
-            }
+
         }
     }
     out.resource = std::move(native);
@@ -333,13 +305,10 @@ try
     out.remainingBytes = desc.Width - effectiveOffset;
     out.widthBytes = desc.Width;
     out.gpuVa = baseGpuVa;
-    out.aliasResPtr = aliasResPtr;
-    out.aliasWriteEpoch = aliasWriteEpoch;
     out.isUploadHeap = isUpload;
     out.allowUav = allowUav;
     out.allowGpuWrite = allowGpuWrite;
     out.recordedUmaGpuCopy = recordedUmaGpuCopy;
-    out.redirectedFromAlias = redirectedFromAlias;
     return true;
 }
 catch (...) {
@@ -627,99 +596,6 @@ void TraceIndirectExecution(
         UINT64(chunkRecords) | (UINT64(ctx.sig.sigMeta.byteStride) << 32), flags);
 }
 
-void RecordIndirectBufDiagIfTargetFrame(
-    ScarlettCommandList& list,
-    const IndirectClampContext& clampCtx,
-    gbuffer_pipeline_diag::DrawOpKind opKind,
-    const uint8_t* primarySha256,
-    const uint8_t* psSha256,
-    UINT rtCount,
-    DXGI_FORMAT dsvFmt,
-    UINT64 rtW,
-    UINT rtH,
-    UINT chunkCount,
-    UINT64 chunkRecordBase,
-    UINT64 chunkArgBytes,
-    UINT64 clampedOffset,
-    D3D12_COMMAND_LIST_TYPE listType) noexcept
-{
-    if (!gbuffer_pipeline_diag::IsEnabled()) [[likely]] {
-        return;
-    }
-    const UINT cur3dFrame = list.activePassShared
-        ? static_cast<UINT>(list.activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed) + 1u)
-        : 0u;
-    if (cur3dFrame != gbuffer_pipeline_diag::Target3dFrame() ||
-        !list.desktop || !list.indirectClampScratch || !list.indirectClampScratch->Arguments() ||
-        !clampCtx.resolvedArg.resource) {
-        return;
-    }
-    ComPtr<ID3D12Device> devHold;
-    ID3D12Device* const dev = ResolveDesktopDevice(list, devHold);
-    if (!dev) {
-        return;
-    }
-    const bool allowStats = (listType == D3D12_COMMAND_LIST_TYPE_DIRECT);
-    auto* const lease = gbuffer_pipeline_diag::ActiveLeaseMap::Instance().GetOrCreate(
-        &list, list.recordingGeneration, dev, cur3dFrame, allowStats);
-    if (!lease) {
-        return;
-    }
-    const UINT64 chunkSrcOffset =
-        clampCtx.resolvedArg.byteOffset +
-        chunkRecordBase * static_cast<UINT64>(clampCtx.sig.sigMeta.byteStride);
-    auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
-    gbuffer_pipeline_diag::IndirectBufMeta meta{};
-    if (primarySha256) {
-        std::memcpy(&meta.primarySha64, primarySha256, sizeof(meta.primarySha64));
-    }
-    if (psSha256) {
-        std::memcpy(&meta.psSha64, psSha256, sizeof(meta.psSha64));
-    }
-    meta.srcResPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(clampCtx.resolvedArg.resource.Get()));
-    meta.srcTitleBaseVa = clampCtx.resolvedArg.titleBaseVa;
-    meta.srcOffset = chunkSrcOffset;
-    meta.srcWidthBytes = clampCtx.resolvedArg.widthBytes;
-    meta.gpuWriteEpoch = tracker.QueryWriteEpoch(clampCtx.resolvedArg.resource.Get());
-    meta.gpuWasWritten = tracker.IsRangeWritten(
-        clampCtx.resolvedArg.resource.Get(), chunkSrcOffset,
-        static_cast<UINT64>(clampCtx.sig.sigMeta.byteStride));
-    meta.aliasResPtr = clampCtx.resolvedArg.aliasResPtr;
-    meta.aliasWriteEpoch = clampCtx.resolvedArg.aliasWriteEpoch;
-    meta.redirectedFromAlias = clampCtx.resolvedArg.redirectedFromAlias;
-    meta.opKind = opKind;
-    meta.rtCount = static_cast<uint8_t>((std::min)(rtCount, 255u));
-    meta.hasCount = clampCtx.hasCount;
-    meta.isUpload = clampCtx.resolvedArg.isUploadHeap;
-    meta.allowUav = clampCtx.resolvedArg.allowUav;
-    meta.dsvFmt = static_cast<uint16_t>(dsvFmt);
-    meta.rtW = static_cast<uint32_t>((std::min)(rtW, static_cast<UINT64>(UINT32_MAX)));
-    meta.rtH = rtH;
-    meta.strideBytes = clampCtx.sig.sigMeta.byteStride;
-    meta.payloadOffset = clampCtx.sig.payloadOffset;
-    meta.maxCount = chunkCount;
-
-    const D3D12_RESOURCE_STATES srcState = clampCtx.resolvedArg.isUploadHeap
-        ? D3D12_RESOURCE_STATE_GENERIC_READ
-        : list.computeRecording.UmaPoolStateBeforeCopy(clampCtx.resolvedArg.resource.Get());
-    const D3D12_RESOURCE_STATES srcCountState = (clampCtx.hasCount && clampCtx.resolvedCount.resource)
-        ? (clampCtx.resolvedCount.isUploadHeap
-               ? D3D12_RESOURCE_STATE_GENERIC_READ
-               : list.computeRecording.UmaPoolStateBeforeCopy(clampCtx.resolvedCount.resource.Get()))
-        : D3D12_RESOURCE_STATE_COMMON;
-    const UINT64 clampedWidth = list.indirectClampScratch->CapacityBytes();
-    (void)lease->RecordIndirectBufSnapshot(
-        list.desktop.Get(), meta,
-        clampCtx.resolvedArg.resource.Get(), chunkSrcOffset, srcState,
-        list.indirectClampScratch->Arguments(), clampedOffset, clampedWidth,
-        clampCtx.hasCount ? clampCtx.resolvedCount.resource.Get() : nullptr,
-        clampCtx.hasCount ? clampCtx.resolvedCount.byteOffset : 0ull,
-        srcCountState,
-        clampCtx.hasCount ? clampCtx.resolvedCount.isUploadHeap : false,
-        clampCtx.hasCount ? list.indirectClampScratch->Arguments() : nullptr,
-        clampCtx.hasCount ? (clampedOffset + chunkArgBytes) : 0ull);
-}
-
 // Unified clamp recording:
 // 1. O(1) walking-window / duplicate-job lookup inside an active open batch.
 // 2. Same-epoch AppendLiveBatchJob (auto-expanding into a <=64 walking window on
@@ -802,23 +678,6 @@ bool ClampIndirectChunk(
     clampOpts.knownSource = MakeKnownBufferInfo(ctx.resolvedArg);
     if (ctx.hasCount) clampOpts.knownCount = MakeKnownBufferInfo(ctx.resolvedCount);
 
-    if (traceEnabled && chunkRecords == 1u && !ctx.hasCount &&
-        ctx.sig.kind == pc_compat::IndirectArgumentKind::DispatchMesh && IndirectConversion::MeshProbeEnabled() &&
-        (!list.indirectClampScratch || list.indirectClampScratch->RecordingGeneration() != list.recordingGeneration ||
-         !list.indirectClampScratch->HasMeshProbe())) {
-        static std::atomic_uint64_t probeSequence{0u};
-        if ((probeSequence.fetch_add(1u, std::memory_order_relaxed) & 31u) == 0u) {
-            clampOpts.flags |= IndirectConversion::kFlagMeshProbe;
-            const UINT64 titleBase = ctx.resolvedArg.titleBaseVa;
-            const UINT64 payloadOffset = chunkSrcOffset + ctx.sig.payloadOffset;
-            const UINT64 titleVa = titleBase && payloadOffset <= UINT64_MAX - titleBase
-                ? titleBase + payloadOffset : 0u;
-            sync_diag::Note(sync_diag::IndirectMeshProbe, sync_diag::Ptr(list.desktop.Get()),
-                list.recordingGeneration, sync_diag::Ptr(ctx.resolvedArg.resource.Get()),
-                payloadOffset, titleVa, list.recentOpTotal);
-        }
-    }
-
     std::array<ID3D12Resource*, pc_compat::scarlett_compute::ComputeCommandRecording::kMaxRootTables> clampRestore{};
     UINT clampRestoreCount = 0u;
     if (list.computeRecording.UmaPoolStateBeforeCopy(ctx.resolvedArg.resource.Get()) != D3D12_RESOURCE_STATE_COMMON) {
@@ -834,11 +693,8 @@ bool ClampIndirectChunk(
     const UINT64 batchEpoch = MakeIndirectBufferBatchEpoch(list);
     const UINT64 uploadEpoch = list.cpuCopyMutationEpoch;
     const bool hadOpenBatch = list.indirectClampScratch && list.indirectClampScratch->HasOpenLiveBatch();
-    const bool diagOff = list.indirectClampPass &&
-                         !list.indirectClampPass->DiagnosticBudgetEnabled() &&
-                         !IndirectConversion::MeshProbeEnabled();
-    const bool allowWindow = diagOff && !ctx.hasCount && chunkRecords == 1u &&
-                             (clampOpts.flags & IndirectConversion::kFlagMeshProbe) == 0u;
+    const bool diagOff = list.indirectClampPass && !list.indirectClampPass->DiagnosticBudgetEnabled();
+    const bool allowWindow = diagOff && !ctx.hasCount && chunkRecords == 1u;
 
     auto appendStatus = AppendStatus::InvalidOrFull;
     bool batchOverflowedScratch = false;
@@ -1236,15 +1092,6 @@ void ReleaseTranslatedIndirectCachesForDevice(ID3D12Device* device) noexcept
 void ScarlettCommandList::FinalizeTranslatedIndirectScratch() noexcept
 {
     if (desktop && !closed) RestoreTextureStates();
-    if (gbuffer_pipeline_diag::IsEnabled()) [[unlikely]] {
-        if (auto diagLease = gbuffer_pipeline_diag::ActiveLeaseMap::Instance().Take(
-                this, recordingGeneration)) {
-            if (desktop && !closed && SUCCEEDED(recordingStatus)) {
-                diagLease->Resolve(desktop.Get());
-                static_cast<void>(computeRecording.RetainExternalObject(diagLease.Get()));
-            }
-        }
-    }
     if (desktop) {
         pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().OnCommandListClosing(
             desktop.Get(), recordingGeneration);
@@ -1255,8 +1102,8 @@ void ScarlettCommandList::FinalizeTranslatedIndirectScratch() noexcept
     }
     if (indirectClampScratch->NeedsFinalizeToCommon()) {
         static std::atomic_uint64_t probeSequence{0u};
-        const bool sampleBudget = sync_diag::ActiveRing() && (indirectClampScratch->HasMeshProbe() ||
-            (probeSequence.fetch_add(1u, std::memory_order_relaxed) & 31u) == 0u);
+        const bool sampleBudget = sync_diag::ActiveRing() &&
+            (probeSequence.fetch_add(1u, std::memory_order_relaxed) & 31u) == 0u;
         ComPtr<ID3D12Resource> probe;
         if (sampleBudget) {
             probe = indirectClampPass->CreateBudgetProbe();
@@ -1434,14 +1281,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         IndirectSkipBucket computeFailBucket = IndirectSkipBucket::ExecFail;
         const bool computeOk = ExecuteClampedIndirectChunks(
             *this, clampCtx, totalRecords64, hardCapRecords64, allowBatchOpen,
-            [&](UINT chunkCount, UINT64 chunkRecordBase, UINT64 chunkArgBytes,
+            [&](UINT chunkCount, UINT64, UINT64 chunkArgBytes,
                 UINT64 clampedOffset, bool appendedClamp, IndirectSkipBucket& failBucket) noexcept -> bool {
-                if (gbuffer_pipeline_diag::IsEnabled()) [[unlikely]] {
-                    RecordIndirectBufDiagIfTargetFrame(
-                        *this, clampCtx, gbuffer_pipeline_diag::DrawOpKind::IndirectCompute,
-                        computePlan.sourceSha256.data(), nullptr, 0u, DXGI_FORMAT_UNKNOWN,
-                        0ull, 0u, chunkCount, chunkRecordBase, chunkArgBytes, clampedOffset, listType);
-                }
                 bool mayMutateLiveBatchInputs = false;
                 const bool ok = TryRecordTranslatedIndirectCompute(
                     effectiveComputeCmdSig, chunkCount, indirectClampScratch->Arguments(), clampedOffset,
@@ -1596,49 +1437,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 isMesh ? pc_compat::gpu_pass_profiler::PassKind::GfxMeshSha
                        : pc_compat::gpu_pass_profiler::PassKind::GfxDrawSha,
                 pc_compat::gpu_pass_profiler::ShaPrefix64(plan.primarySha256.data()));
-            gbuffer_pipeline_diag::ScopedDrawGuard gbufDiagGuard{};
-            if (gbuffer_pipeline_diag::IsEnabled()) [[unlikely]] {
-                const UINT cur3dFrame = activePassShared
-                    ? static_cast<UINT>(activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed) + 1u)
-                    : 0u;
-                UINT64 diagW = desktopGfxCache.omValid ? desktopGfxCache.omRtW : 0ull;
-                UINT diagH = desktopGfxCache.omValid ? desktopGfxCache.omRtH : 0u;
-                if ((diagW == 0ull || diagH == 0u) && clearAttachments.depth.resource) {
-                    const auto ddesc = clearAttachments.depth.resource->GetDesc();
-                    diagW = ddesc.Width;
-                    diagH = ddesc.Height;
-                }
-                ComPtr<ID3D12Device> diagDevHold;
-                ID3D12Device* diagDev = ResolveDesktopDevice(*this, diagDevHold);
-                const auto opKind = isMesh
-                    ? gbuffer_pipeline_diag::DrawOpKind::IndirectMesh
-                    : (isIndexed
-                           ? gbuffer_pipeline_diag::DrawOpKind::IndirectIndexed
-                           : gbuffer_pipeline_diag::DrawOpKind::IndirectDraw);
-                RecordIndirectBufDiagIfTargetFrame(
-                    *this, clampCtx, opKind,
-                    plan.primarySha256.data(),
-                    plan.hasPs ? plan.psSha256.data() : nullptr,
-                    clearAttachments.count, clearAttachments.depth.format,
-                    diagW, diagH, chunkCount, chunkRecordBase, chunkArgBytes, clampedOffset, listType);
-                RecordBindlessPsDiagIfTargetFrame(*this, plan, boundViewHeap, opKind);
-                gbufDiagGuard = gbuffer_pipeline_diag::BeginDrawIfTargetFrame(
-                    this, recordingGeneration, diagDev, desktop.Get(), cur3dFrame,
-                    diagW, diagH, clearAttachments.depth.resource != nullptr,
-                    clearAttachments.count,
-                    clearAttachments.count > 0u ? clearAttachments.color[0].format : DXGI_FORMAT_UNKNOWN,
-                    clearAttachments.depth.format,
-                    binding->psoRenderFlags,
-                    plan.primarySha256.data(),
-                    plan.hasPs ? plan.psSha256.data() : nullptr,
-                    opKind, 0u, 0u, 0u, chunkCount,
-                    /*isIndirect=*/true, hasCount,
-                    indirectClampScratch->Arguments(),
-                    clampedOffset + (preparedSig.hasConstantArgs ? preparedSig.payloadOffset : 0ull),
-                    pc_compat::ScarlettIndirectClampPass::PayloadSizeBytes(kind),
-                    hasCount ? indirectClampScratch->Arguments() : nullptr,
-                    hasCount ? (clampedOffset + chunkArgBytes) : 0ull);
-            }
             const bool recorded = gfx::TryRecordTranslatedExecuteIndirect(
                 ctx, preparedSig.nativeCmdSig.Get(), chunkCount,
                 indirectClampScratch->Arguments(), clampedOffset,
@@ -1647,7 +1445,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 isMesh, isIndexed, g_translatedIndirectGfxCounters, &reason,
                 /*clampDispatchedPso=*/!appendedClamp,
                 /*signatureMutatesState=*/false);
-            gbufDiagGuard.End();
             (void)FinishUavShadowPostSyncForDraw(desktop.Get(), descriptors.get(), recorded, resolvers);
             EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers, postBarriers.data(), barrierCount);
             if (!recorded) {

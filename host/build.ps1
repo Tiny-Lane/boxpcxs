@@ -19,15 +19,15 @@ try {
     $flags = @('/nologo','/std:c++20','/EHsc','/O2','/W4','/WX','/DWIN32_LEAN_AND_MEAN','/DNOMINMAX','/MT')
     & cl.exe @flags ../main.cpp ../pe_image.cpp ../exe_loader.cpp ../title_identity.cpp ../static_tls.cpp /Fe:boxpcxs-host.exe
     if ($LASTEXITCODE -ne 0) { throw 'Host compilation failed' }
-    & cl.exe @flags /LD ../test_module.cpp /Fe:host_test_module.dll
-    if ($LASTEXITCODE -ne 0) { throw 'Host fixture compilation failed' }
-    & cl.exe @flags ../test_context.cpp /Fe:host_context_test.exe
-    if ($LASTEXITCODE -ne 0) { throw 'Context test compilation failed' }
-    & cl.exe @flags ../test_exe.cpp /Fe:host_test_title.exe /link /DYNAMICBASE /FIXED:NO /STACK:2097152
-    if ($LASTEXITCODE -ne 0) { throw 'Native title fixture compilation failed' }
-    & cl.exe @flags ../test_pe.cpp ../pe_image.cpp /Fe:host_pe_test.exe
-    if ($LASTEXITCODE -ne 0) { throw 'PE regression compilation failed' }
     if (-not $SkipTests) {
+        & cl.exe @flags /LD ../test_module.cpp /Fe:host_test_module.dll
+        if ($LASTEXITCODE -ne 0) { throw 'Host fixture compilation failed' }
+        & cl.exe @flags ../test_context.cpp /Fe:host_context_test.exe
+        if ($LASTEXITCODE -ne 0) { throw 'Context test compilation failed' }
+        & cl.exe @flags ../test_exe.cpp /Fe:host_test_title.exe /link /DYNAMICBASE /FIXED:NO /STACK:2097152
+        if ($LASTEXITCODE -ne 0) { throw 'Native title fixture compilation failed' }
+        & cl.exe @flags ../test_pe.cpp ../pe_image.cpp /Fe:host_pe_test.exe
+        if ($LASTEXITCODE -ne 0) { throw 'PE regression compilation failed' }
         & ./host_pe_test.exe (Join-Path $build 'host_test_title.exe')
         if ($LASTEXITCODE -ne 0) { throw 'PE regression test failed' }
         & ./host_context_test.exe

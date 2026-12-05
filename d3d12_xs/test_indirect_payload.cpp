@@ -3,7 +3,6 @@
 #include "translated/graphics_resource_access.h"
 #include "core/binding/root_buffer_range.h"
 #include "core/translated_gfx/direct_bindless_shadow_sync.h"
-#include "core/translated_gfx/gbuffer_pipeline_diag.h"
 #include "scarlett_gpu_written_tracker.h"
 
 #include <array>
@@ -423,407 +422,6 @@ static int TestPhase15RootVaAndTrackerContracts()
     return 0;
 }
 
-static int TestPhase13GbufferPipelineDiagExtras(ID3D12Device* device, ID3D12CommandQueue* directQueue)
-{
-    namespace diag = pc_compat::d3d12_internal::gbuffer_pipeline_diag;
-
-    // 1. Format resolution unit checks (concrete, typeless+BC, R9G9B9E5, depth rejected).
-    {
-        bool isBc = true;
-        UINT bytes = 0u;
-        CHECK(diag::ResolveTexCopyFormat(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, isBc, bytes) ==
-              DXGI_FORMAT_R8G8B8A8_UNORM);
-        CHECK(!isBc && bytes == 4u);
-        CHECK(diag::ResolveTexCopyFormat(DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM, isBc, bytes) ==
-              DXGI_FORMAT_BC7_UNORM);
-        CHECK(isBc && bytes == 16u);
-        CHECK(diag::ResolveTexCopyFormat(DXGI_FORMAT_BC1_TYPELESS, DXGI_FORMAT_BC1_UNORM_SRGB, isBc, bytes) ==
-              DXGI_FORMAT_BC1_UNORM_SRGB);
-        CHECK(isBc && bytes == 8u);
-        CHECK(diag::ResolveTexCopyFormat(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_R11G11B10_FLOAT, isBc, bytes) ==
-              DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
-        CHECK(!isBc && bytes == 4u);
-        CHECK(diag::ResolveTexCopyFormat(DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_TYPELESS, isBc, bytes) ==
-              DXGI_FORMAT_R32_UINT);
-        CHECK(!isBc && bytes == 4u);
-        CHECK(diag::ResolveTexCopyFormat(DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS, isBc, bytes) ==
-              DXGI_FORMAT_UNKNOWN);
-        CHECK(bytes == 0u);
-        CHECK(diag::ResolveTexCopyFormat(DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT, isBc, bytes) ==
-              DXGI_FORMAT_UNKNOWN);
-        CHECK(bytes == 0u);
-    }
-
-    auto makeBufWithFlags = [&](D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES state,
-                                D3D12_RESOURCE_FLAGS flags, UINT64 size,
-                                ID3D12Resource** out) -> HRESULT {
-        D3D12_HEAP_PROPERTIES hp{};
-        hp.Type = heapType;
-        hp.CreationNodeMask = 1u;
-        hp.VisibleNodeMask = 1u;
-        D3D12_RESOURCE_DESC rd{};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rd.Width = size;
-        rd.Height = 1u;
-        rd.DepthOrArraySize = 1u;
-        rd.MipLevels = 1u;
-        rd.SampleDesc.Count = 1u;
-        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        rd.Flags = flags;
-        return device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(out));
-    };
-
-    auto makeTex2D = [&](DXGI_FORMAT fmt, ID3D12Resource** out) -> HRESULT {
-        D3D12_HEAP_PROPERTIES hp{};
-        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-        hp.CreationNodeMask = 1u;
-        hp.VisibleNodeMask = 1u;
-        D3D12_RESOURCE_DESC rd{};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        rd.Width = 4u;
-        rd.Height = 4u;
-        rd.DepthOrArraySize = 1u;
-        rd.MipLevels = 1u;
-        rd.Format = fmt;
-        rd.SampleDesc.Count = 1u;
-        rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        return device->CreateCommittedResource(
-            &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(out));
-    };
-
-    ComPtr<ID3D12Resource> srcBuf, clampedBuf, texNz, texZero, texHiZ, upBuf;
-    CHECK(SUCCEEDED(makeBufWithFlags(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 256ull, srcBuf.GetAddressOf())));
-    CHECK(SUCCEEDED(makeBufWithFlags(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON,
-        D3D12_RESOURCE_FLAG_NONE, 256ull, clampedBuf.GetAddressOf())));
-    CHECK(SUCCEEDED(makeTex2D(DXGI_FORMAT_R8G8B8A8_UNORM, texNz.GetAddressOf())));
-    CHECK(SUCCEEDED(makeTex2D(DXGI_FORMAT_R8G8B8A8_UNORM, texZero.GetAddressOf())));
-    CHECK(SUCCEEDED(makeTex2D(DXGI_FORMAT_R32_TYPELESS, texHiZ.GetAddressOf())));
-    CHECK(SUCCEEDED(makeBufWithFlags(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
-        D3D12_RESOURCE_FLAG_NONE, 4608ull, upBuf.GetAddressOf())));
-
-    // Upload staging layout:
-    //   [0..255]:     srcBuf (16 dwords 0x11110000..0x1111000F)
-    //   [256..511]:   clampedBuf (16 dwords 0x22220000..0x2222000F)
-    //   [512..1535]:  texNz 4x4 RGBA8 (RowPitch=256, texel(0,0)=0xAABBCCDD)
-    //   [2048..3071]: texZero 4x4 RGBA8 (RowPitch=256, all zeros)
-    //   [3072..4095]: texHiZ 4x4 R32_TYPELESS (RowPitch=256, (0,0)=0.25f, (2,2)=0.75f)
-    {
-        void* mapped = nullptr;
-        const D3D12_RANGE noRead{0u, 0u};
-        CHECK(SUCCEEDED(upBuf->Map(0u, &noRead, &mapped)) && mapped != nullptr);
-        auto* base = static_cast<uint8_t*>(mapped);
-        std::memset(base, 0, 4608u);
-        auto* srcWords = reinterpret_cast<uint32_t*>(base + 0u);
-        auto* postWords = reinterpret_cast<uint32_t*>(base + 256u);
-        for (uint32_t i = 0u; i < 16u; ++i) {
-            srcWords[i] = 0x11110000u + i;
-            postWords[i] = 0x22220000u + i;
-        }
-        const uint32_t texelVal = 0xAABBCCDDu;
-        std::memcpy(base + 512u, &texelVal, sizeof(texelVal));
-        const uint32_t hiZ0 = 0x3E800000u; // 0.25f
-        const uint32_t hiZC = 0x3F400000u; // 0.75f
-        std::memcpy(base + 3072u, &hiZ0, sizeof(hiZ0));
-        std::memcpy(base + 3072u + 2u * 256u + 2u * 4u, &hiZC, sizeof(hiZC));
-        upBuf->Unmap(0u, nullptr);
-    }
-
-    ComPtr<ID3D12Fence> fence;
-    CHECK(SUCCEEDED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))));
-    HANDLE fenceEv = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    CHECK(fenceEv != nullptr);
-    UINT64 fenceVal = 0ull;
-    auto waitQueue = [&](ID3D12CommandQueue* q) -> bool {
-        const UINT64 target = ++fenceVal;
-        if (FAILED(q->Signal(fence.Get(), target))) return false;
-        if (fence->GetCompletedValue() < target) {
-            if (FAILED(fence->SetEventOnCompletion(target, fenceEv))) return false;
-            if (::WaitForSingleObject(fenceEv, 10000u) != WAIT_OBJECT_0) return false;
-        }
-        return true;
-    };
-
-    ComPtr<ID3D12CommandAllocator> dirAlloc;
-    ComPtr<ID3D12GraphicsCommandList> dirList;
-    CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(dirAlloc.GetAddressOf()))));
-    CHECK(SUCCEEDED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, dirAlloc.Get(),
-                                              nullptr, IID_PPV_ARGS(dirList.GetAddressOf()))));
-
-    // Seed GPU resources and transition back to COMMON.
-    dirList->CopyBufferRegion(srcBuf.Get(), 0ull, upBuf.Get(), 0ull, 256ull);
-    dirList->CopyBufferRegion(clampedBuf.Get(), 0ull, upBuf.Get(), 256ull, 256ull);
-    auto copyTexSeed = [&](ID3D12Resource* dstTex, UINT64 upOff, DXGI_FORMAT fmt) {
-        D3D12_TEXTURE_COPY_LOCATION dstLoc{};
-        dstLoc.pResource = dstTex;
-        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        dstLoc.SubresourceIndex = 0u;
-        D3D12_TEXTURE_COPY_LOCATION srcLoc{};
-        srcLoc.pResource = upBuf.Get();
-        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        srcLoc.PlacedFootprint.Offset = upOff;
-        srcLoc.PlacedFootprint.Footprint.Format = fmt;
-        srcLoc.PlacedFootprint.Footprint.Width = 4u;
-        srcLoc.PlacedFootprint.Footprint.Height = 4u;
-        srcLoc.PlacedFootprint.Footprint.Depth = 1u;
-        srcLoc.PlacedFootprint.Footprint.RowPitch = 256u;
-        dirList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
-    };
-    copyTexSeed(texNz.Get(), 512ull, DXGI_FORMAT_R8G8B8A8_UNORM);
-    copyTexSeed(texZero.Get(), 2048ull, DXGI_FORMAT_R8G8B8A8_UNORM);
-    copyTexSeed(texHiZ.Get(), 3072ull, DXGI_FORMAT_R32_UINT);
-    D3D12_RESOURCE_BARRIER seedDone[5]{};
-    ID3D12Resource* const seedRes[5]{
-        srcBuf.Get(), clampedBuf.Get(), texNz.Get(), texZero.Get(), texHiZ.Get()};
-    for (UINT i = 0u; i < 5u; ++i) {
-        seedDone[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        seedDone[i].Transition = {seedRes[i], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                  D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
-    }
-    dirList->ResourceBarrier(5u, seedDone);
-    CHECK(SUCCEEDED(dirList->Close()));
-    ID3D12CommandList* seedLists[]{dirList.Get()};
-    directQueue->ExecuteCommandLists(1u, seedLists);
-    CHECK(waitQueue(directQueue));
-
-    diag::Aggregator::Instance().ResetForTests();
-
-    // 2. DIRECT DiagLease: indirect pre/post 64B snapshot + bindless PS SRV metadata & 1-texel readbacks.
-    {
-        CHECK(SUCCEEDED(dirAlloc->Reset()));
-        CHECK(SUCCEEDED(dirList->Reset(dirAlloc.Get(), nullptr)));
-        ComPtr<diag::DiagLease> directLease;
-        directLease.Attach(diag::DiagLease::Create(device, 13u, /*allowPipelineStats=*/true));
-        CHECK(directLease != nullptr && directLease->queryHeap != nullptr);
-
-        D3D12_RESOURCE_BARRIER toInd{};
-        toInd.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        toInd.Transition = {clampedBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT};
-        dirList->ResourceBarrier(1u, &toInd);
-
-        diag::IndirectBufMeta indMeta{};
-        indMeta.primarySha64 = 0x123456789ABCDEF0ull;
-        indMeta.psSha64 = 0x0FEDCBA987654321ull;
-        indMeta.srcResPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(srcBuf.Get()));
-        indMeta.srcTitleBaseVa = 0x0000010000000000ull;
-        indMeta.srcOffset = 0ull;
-        indMeta.srcWidthBytes = 256ull;
-        indMeta.gpuWriteEpoch = 7ull;
-        indMeta.gpuWasWritten = true;
-        indMeta.allowUav = true;
-        indMeta.opKind = diag::DrawOpKind::IndirectMesh;
-        indMeta.rtCount = 3u;
-        indMeta.rtW = 1920u;
-        indMeta.rtH = 1080u;
-        indMeta.strideBytes = 16u;
-        indMeta.maxCount = 1u;
-        CHECK(directLease->RecordIndirectBufSnapshot(
-            dirList.Get(), indMeta,
-            srcBuf.Get(), 0ull, D3D12_RESOURCE_STATE_COMMON,
-            clampedBuf.Get(), 0ull, 256ull));
-
-        UINT nzSlot = UINT_MAX, nzBytes = 0u;
-        UINT zeroSlot = UINT_MAX, zeroBytes = 0u;
-        CHECK(directLease->RecordTexReadbackSlot(
-            dirList.Get(), texNz.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
-            0u, 4u, 4u, D3D12_RESOURCE_STATE_COMMON, nzSlot, nzBytes));
-        CHECK(directLease->RecordTexReadbackSlot(
-            dirList.Get(), texZero.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
-            0u, 4u, 4u, D3D12_RESOURCE_STATE_COMMON, zeroSlot, zeroBytes));
-        CHECK(nzBytes == 4u && zeroBytes == 4u && nzSlot != zeroSlot);
-
-        diag::BindlessPsDrawMeta dm{};
-        dm.primarySha64 = 0x123456789ABCDEF0ull;
-        dm.psSha64 = 0xCAFEBABE12345678ull;
-        dm.opKind = diag::DrawOpKind::IndirectMesh;
-        dm.rtW = 1920u;
-        dm.rtH = 1080u;
-        dm.directVisibleCount = 368927u;
-        dm.viewHeapLimit = 1000000u;
-        dm.rawViewsBase = 768000u;
-        dm.rootConstCount = 2u;
-        dm.rootConsts[0] = 370000u;
-        dm.rootConsts[1] = 42u;
-        dm.oobCandidateCount = 1u;
-        dm.oobCandidates[0] = 370000u;
-
-        diag::BindlessPsSrvMeta sm0{};
-        sm0.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(texNz.Get()));
-        sm0.slotIndex = 370000u;
-        sm0.srcKind = 1u;
-        sm0.oobDirect = true;
-        sm0.oobRawBase = false;
-        sm0.nativeFmt = static_cast<uint16_t>(DXGI_FORMAT_R8G8B8A8_UNORM);
-        sm0.srvFmt = static_cast<uint16_t>(DXGI_FORMAT_R8G8B8A8_UNORM);
-        sm0.width = 4u;
-        sm0.height = 4u;
-        sm0.resMips = 1u;
-        sm0.srvMips = 1u;
-        sm0.hasTexReadback = true;
-        sm0.texReadbackSlot = nzSlot;
-        sm0.texReadBytes = nzBytes;
-        dm.srvs.push_back(sm0);
-
-        diag::BindlessPsSrvMeta sm1 = sm0;
-        sm1.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(texZero.Get()));
-        sm1.slotIndex = 42u;
-        sm1.srcKind = 2u;
-        sm1.oobDirect = false;
-        sm1.texReadbackSlot = zeroSlot;
-        sm1.texReadBytes = zeroBytes;
-        dm.srvs.push_back(sm1);
-
-        directLease->PushBindlessPsDraw(std::move(dm));
-        CHECK(directLease->HasBindlessPsSha(0xCAFEBABE12345678ull));
-
-        std::swap(toInd.Transition.StateBefore, toInd.Transition.StateAfter);
-        dirList->ResourceBarrier(1u, &toInd);
-        directLease->Resolve(dirList.Get());
-        CHECK(SUCCEEDED(dirList->Close()));
-        ID3D12CommandList* execLists[]{dirList.Get()};
-        directQueue->ExecuteCommandLists(1u, execLists);
-        CHECK(waitQueue(directQueue));
-        directLease.Reset();
-    }
-
-    // 3. COMPUTE-style DiagLease (allowPipelineStats=false): CS UAV buffer + texture snapshots.
-    {
-        ComPtr<ID3D12CommandQueue> csQueue;
-        D3D12_COMMAND_QUEUE_DESC cqd{};
-        cqd.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
-        const bool hasCsQueue = SUCCEEDED(device->CreateCommandQueue(&cqd, IID_PPV_ARGS(csQueue.GetAddressOf())));
-        const D3D12_COMMAND_LIST_TYPE csType = hasCsQueue ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT;
-        ID3D12CommandQueue* const execQueue = hasCsQueue ? csQueue.Get() : directQueue;
-
-        ComPtr<ID3D12CommandAllocator> csAlloc;
-        ComPtr<ID3D12GraphicsCommandList> csList;
-        CHECK(SUCCEEDED(device->CreateCommandAllocator(csType, IID_PPV_ARGS(csAlloc.GetAddressOf()))));
-        CHECK(SUCCEEDED(device->CreateCommandList(0u, csType, csAlloc.Get(), nullptr, IID_PPV_ARGS(csList.GetAddressOf()))));
-
-        ComPtr<diag::DiagLease> csLease;
-        csLease.Attach(diag::DiagLease::Create(device, 13u, /*allowPipelineStats=*/false));
-        CHECK(csLease != nullptr && csLease->queryHeap == nullptr);
-
-        diag::CsUavMeta csBuf{};
-        csBuf.csSha64 = 0xAA55AA5511223344ull;
-        csBuf.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(srcBuf.Get()));
-        csBuf.titleBaseVa = 0x0000010000000000ull;
-        csBuf.widthBytes = 256ull;
-        csBuf.height = 1u;
-        csBuf.groupsX = 8u;
-        csBuf.groupsY = 1u;
-        csBuf.groupsZ = 1u;
-        csBuf.usesDirectHeap = true;
-        CHECK(csLease->RecordCsUavSnapshot(
-            csList.Get(), csBuf, srcBuf.Get(), D3D12_RESOURCE_STATE_COMMON, false, true));
-
-        diag::CsUavMeta csTex{};
-        csTex.csSha64 = 0xAA55AA5511223344ull;
-        csTex.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(texNz.Get()));
-        csTex.widthBytes = 4ull;
-        csTex.height = 4u;
-        csTex.groupsX = 1u;
-        csTex.groupsY = 1u;
-        csTex.groupsZ = 1u;
-        csTex.format = static_cast<uint16_t>(DXGI_FORMAT_R8G8B8A8_UNORM);
-        csTex.mipLevels = 1u;
-        csTex.mipSlice = 0u;
-        csTex.isTexture = true;
-        CHECK(csLease->RecordCsUavSnapshot(
-            csList.Get(), csTex, texNz.Get(), D3D12_RESOURCE_STATE_COMMON, false, false));
-
-        diag::CsUavMeta csHiZ = csTex;
-        csHiZ.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(texHiZ.Get()));
-        csHiZ.format = static_cast<uint16_t>(DXGI_FORMAT_R32_TYPELESS);
-        CHECK(csLease->RecordCsUavSnapshot(
-            csList.Get(), csHiZ, texHiZ.Get(), D3D12_RESOURCE_STATE_COMMON, false, false));
-
-        CHECK(!csLease->HasCsInputSha(0xAA55AA5511223344ull));
-        diag::CsInputMeta inRoot{};
-        inRoot.csSha64 = 0xAA55AA5511223344ull;
-        inRoot.kind = diag::CsInputKind::RootCbv;
-        inRoot.slotIndex = 1u;
-        inRoot.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(srcBuf.Get()));
-        inRoot.titleVa = 0x0000010000000010ull;
-        CHECK(csLease->RecordCsInputBufSnapshot(
-            csList.Get(), inRoot, srcBuf.Get(), 16ull, D3D12_RESOURCE_STATE_COMMON, false, true));
-        CHECK(csLease->HasCsInputSha(0xAA55AA5511223344ull));
-
-        const uint32_t cpuCbv[4]{0xDEADBEEFu, 0xCAFEBABEu, 0x12345678u, 0x9ABCDEF0u};
-        diag::CsInputMeta inCpu{};
-        inCpu.csSha64 = 0xAA55AA5511223344ull;
-        inCpu.kind = diag::CsInputKind::TableCbv;
-        inCpu.slotIndex = 3u;
-        inCpu.titleVa = 0x0000020000001000ull;
-        inCpu.widthBytes = 256ull;
-        inCpu.height = 1u;
-        CHECK(csLease->RecordCsInputCpuSnapshot(inCpu, cpuCbv, sizeof(cpuCbv)));
-
-        diag::CsInputMeta inTex{};
-        inTex.csSha64 = 0xAA55AA5511223344ull;
-        inTex.kind = diag::CsInputKind::TableTexSrv;
-        inTex.slotIndex = 5u;
-        inTex.resPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(texHiZ.Get()));
-        inTex.titleVa = 0x00000961A2000000ull;
-        inTex.mipSlice = 0u;
-        CHECK(csLease->RecordCsInputTexSnapshot(
-            csList.Get(), inTex, texHiZ.Get(), DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_COMMON));
-
-        csLease->Resolve(csList.Get());
-        CHECK(SUCCEEDED(csList->Close()));
-        ID3D12CommandList* execLists[]{csList.Get()};
-        execQueue->ExecuteCommandLists(1u, execLists);
-        CHECK(waitQueue(execQueue));
-        csLease.Reset();
-
-        // 4. Unexecuted compute lease must be rejected by the 0xCC sentinel guard.
-        CHECK(SUCCEEDED(csAlloc->Reset()));
-        CHECK(SUCCEEDED(csList->Reset(csAlloc.Get(), nullptr)));
-        ComPtr<diag::DiagLease> unexecLease;
-        unexecLease.Attach(diag::DiagLease::Create(device, 13u, /*allowPipelineStats=*/false));
-        CHECK(unexecLease != nullptr);
-        diag::CsUavMeta bogus = csBuf;
-        bogus.csSha64 = 0xDEAD0000DEAD0000ull;
-        CHECK(unexecLease->RecordCsUavSnapshot(
-            csList.Get(), bogus, srcBuf.Get(), D3D12_RESOURCE_STATE_COMMON, false, true));
-        unexecLease->Resolve(csList.Get());
-        CHECK(SUCCEEDED(csList->Close()));
-        // Intentionally DO NOT submit csList to GPU.
-        unexecLease.Reset();
-    }
-
-    const std::string report = diag::Aggregator::Instance().FormatReportText();
-    CHECK(report.find("skippedUnexec=1") != std::string::npos);
-    CHECK(report.find("extras(indBufs=1 csUavs=3 bindlessPs=1 csInputs=3)") != std::string::npos);
-    CHECK(report.find("[pc_compat][gbuffer_diag_indirect_buf]") != std::string::npos);
-    CHECK(report.find("csW=(same=1 ovVa=0)") != std::string::npos);
-    CHECK(report.find("pre[64B]=11110000,11110001") != std::string::npos);
-    CHECK(report.find("post[64B]=22220000,22220001") != std::string::npos);
-    CHECK(report.find("[pc_compat][gbuffer_diag_cs_uav]") != std::string::npos);
-    CHECK(report.find("indCons=(same=1 ovVa=0)") != std::string::npos);
-    CHECK(report.find("data[64B]=11110000,11110001") != std::string::npos);
-    CHECK(report.find("tex0[4B]=AABBCCDD,00000000,00000000,00000000") != std::string::npos);
-    CHECK(report.find("tex0[4B]=3E800000,00000000,00000000,00000000 texc=3F400000,00000000,00000000,00000000 f0=0.25 fc=0.75") != std::string::npos);
-    CHECK(report.find("[pc_compat][gbuffer_diag_cs_input]") != std::string::npos);
-    CHECK(report.find("kind=root_cbv slot=1") != std::string::npos);
-    CHECK(report.find("data[64B]=11110004,11110005") != std::string::npos);
-    CHECK(report.find("kind=tbl_cbv slot=3") != std::string::npos);
-    CHECK(report.find("cpu=1 data[16B]=DEADBEEF,CAFEBABE,12345678,9ABCDEF0") != std::string::npos);
-    CHECK(report.find("kind=tbl_tex slot=5") != std::string::npos);
-    CHECK(report.find("DEAD0000DEAD0000") == std::string::npos);
-    CHECK(report.find("[pc_compat][gbuffer_diag_bindless_ps]") != std::string::npos);
-    CHECK(report.find("heap(directVis=368927 viewLim=1000000 rawBase=768000)") != std::string::npos);
-    CHECK(report.find("[pc_compat][gbuffer_diag_bindless_ps_srv]") != std::string::npos);
-    CHECK(report.find("slot=370000 oobDir=1 oobRaw=0") != std::string::npos);
-    CHECK(report.find("rb=1(z=0 AABBCCDD,00000000,00000000,00000000)") != std::string::npos);
-    CHECK(report.find("rb=1(z=1 00000000,00000000,00000000,00000000)") != std::string::npos);
-
-    diag::Aggregator::Instance().ResetForTests();
-    ::CloseHandle(fenceEv);
-    return 0;
-}
-
 int main()
 {
     const HMODULE dll = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -1115,8 +713,6 @@ int main()
     std::memcpy(cpu, meshInput, sizeof(meshInput));
     meshUpload->Unmap(0, nullptr);
 
-    const bool probeMesh = ScarlettIndirectClampPass::MeshProbeEnabled();
-    std::array<ComPtr<ID3D12Resource>, 2u> meshProbes;
     std::array<ScarlettIndirectClampPass::ListScratch, 2u> meshScratches;
     for (const bool batched : {false, true}) {
         const UINT64 generation = batched ? 8u : 7u;
@@ -1139,10 +735,6 @@ int main()
         mesh.options.flags = ScarlettIndirectClampPass::kFlagXboxMeshX;
         auto truncated = mesh;
         truncated.options.strideBytes = 16u; // After the 4-byte prefix, only a plain mesh payload fits.
-        if (probeMesh) {
-            mesh.options.maxRecords = 1u;
-            mesh.options.flags |= ScarlettIndirectClampPass::kFlagMeshProbe;
-        }
         if (batched) {
             CHECK(pass.AppendLiveBatchJob(meshScratch, 5u, generation, thread, truncated) == E_INVALIDARG);
             CHECK(SUCCEEDED(pass.AppendLiveBatchJob(meshScratch, 5u, generation, thread, mesh)));
@@ -1150,21 +742,7 @@ int main()
             CHECK(pass.Record(list.Get(), meshScratch, mesh.source, nullptr, truncated.options) == E_INVALIDARG);
             CHECK(SUCCEEDED(pass.Record(list.Get(), meshScratch, mesh.source, nullptr, mesh.options)));
         }
-        auto& meshProbe = meshProbes[batched ? 1u : 0u];
-        if (probeMesh) {
-            CHECK(meshScratch.HasMeshProbe());
-            mesh.options.flags &= ~ScarlettIndirectClampPass::kFlagMeshProbe;
-            mesh.options.srcArgsOffsetBytes += meshStride;
-            mesh.options.dstArgsOffsetBytes += meshStride;
-            if (batched) {
-                CHECK(SUCCEEDED(pass.AppendLiveBatchJob(meshScratch, 5u, generation, thread, mesh)));
-            } else {
-                CHECK(SUCCEEDED(pass.Record(list.Get(), meshScratch, mesh.source, nullptr, mesh.options)));
-            }
-            meshProbe = pass.CreateBudgetProbe();
-            CHECK(meshProbe);
-        }
-        pass.FinalizeListToCommon(list.Get(), meshScratch, meshProbe.Get());
+        pass.FinalizeListToCommon(list.Get(), meshScratch);
         const UINT readAt = batched ? meshBatchAt : meshSingleAt;
         copyCommon(meshScratch.Arguments(), readAt, sizeof(meshInput));
         copyCommon(meshScratch.Budget(), readAt + sizeof(meshInput), 8u);
@@ -1775,17 +1353,6 @@ int main()
     const D3D12_RANGE readRange{0, rbCursor};
     CHECK(SUCCEEDED(readback->Map(0, &readRange, &cpu)));
     const auto* words = static_cast<const UINT*>(cpu);
-    if (probeMesh) {
-        for (const auto& probe : meshProbes) {
-            void* meshData = nullptr;
-            const D3D12_RANGE range{0u, ScarlettIndirectClampPass::kMeshProbeBytes};
-            CHECK(SUCCEEDED(probe->Map(0u, &range, &meshData)) && meshData);
-            const UINT expected[]{7u, 7u, 1u, 1u};
-            const bool exact = std::memcmp(static_cast<const UINT*>(meshData) + 2u, expected, sizeof(expected)) == 0;
-            probe->Unmap(0u, &noRead);
-            CHECK(exact);
-        }
-    }
     const auto matches = [words](UINT offset, UINT x, UINT y, UINT z, UINT trail = 0u) {
         const UINT expected[]{x, y, z, trail, 0u, 0u};
         return std::memcmp(words + offset / sizeof(UINT), expected, sizeof(expected)) == 0;
@@ -2072,9 +1639,6 @@ int main()
         CHECK(SUCCEEDED(uList->Close()));
     }
 
-    if (TestPhase13GbufferPipelineDiagExtras(device.Get(), queue.Get()) != 0) {
-        return 1;
-    }
     if (TestPhase15RootVaAndTrackerContracts() != 0) {
         return 1;
     }
@@ -2090,7 +1654,6 @@ int main()
     std::puts("PASS: multi-record heterogeneous batching, tail reclamation, hazard split, counted tail and wide-X live-batch parity");
     std::puts("PASS: kFlagPreservePrefix CONSTANT+DISPATCH/DispatchX single and live-batch parity");
     std::puts("PASS: byte-range WriteLog, duplicate-job dedup, walking Window(<=64), and merged ExecuteIndirect invariants");
-    std::puts("PASS: Phase 13 Frame-13 indirect/CS-UAV/bindless-PS GPU readbacks, cross-ref, zero-texel detection and sentinel guard");
     std::puts("PASS: Phase 15 targeted buffer-UAV epoch isolation and short-tail root CBV range contracts");
     std::puts("PASS: Phase 16 direct-bindless buffer shadow epoch isolation and unaligned +16B GPU copy parity");
     return 0;

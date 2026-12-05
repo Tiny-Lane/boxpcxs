@@ -504,6 +504,7 @@ struct UmaRootBufferPool::PoolEntryData {
     UINT64 sizeBytes = 0ull;
     D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
     D3D12_RESOURCE_DESC desc{};
+    // Immutable after publication: in-flight shared_ptr readers may outlive eviction.
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     bool writable = false;
     bool isDemandReserve = false;
@@ -680,6 +681,9 @@ bool UmaRootBufferPool::TryFastLookupTls(
             (offset >= gpuWrittenMin) ||
             (!needWritable && (sp->isDemandReserve || !sp->writable));
         if (!safeLockFreeHit) {
+            return false;
+        }
+        if (!sp->resource) {
             return false;
         }
         set.nextVictim = static_cast<uint8_t>(w ^ 1u);
@@ -2075,7 +2079,9 @@ void UmaRootBufferPool::RefreshCpuUpdatedSrvRange(
         }
     }
     const UINT64 checkBegin = startOffset & ~(kCoherencyPageBytes - 1ull);
-    const UINT64 checkEnd = (std::min)({entry.sizeBytes, gpuLimit, startOffset + kSrvRefreshWindowBytes});
+    // The root descriptor exposes the whole tail of the backing. An unsized
+    // shader read can reach any committed CPU-owned page in that tail.
+    const UINT64 checkEnd = (std::min)(entry.sizeBytes, gpuLimit);
     if (checkEnd <= checkBegin) {
         return;
     }
@@ -2612,7 +2618,7 @@ bool UmaRootBufferPool::FinalizeExistingEntryHit(
     UINT64 currentEpoch, const std::shared_ptr<PoolEntryData>& sp,
     ResolvedRootGpuVa& out, bool publishAlias) noexcept
 {
-    if (!sp) return false;
+    if (!sp || !sp->resource) return false;
     const UINT64 offset = cpuVa - sp->cpuBase;
     const UINT64 gpuMin = sp->gpuWrittenMinOffset.load(std::memory_order_acquire);
     if (paramType == D3D12_ROOT_PARAMETER_TYPE_CBV) {
@@ -2747,8 +2753,11 @@ void UmaRootBufferPool::RetireEntryLocked(std::shared_ptr<PoolEntryData>&& victi
     totalBytes_ = (totalBytes_ >= victim->sizeBytes) ? (totalBytes_ - victim->sizeBytes) : 0ull;
     if (victim->resource) {
         try {
+            // The eviction flag prevents new lookups, but existing shared_ptr readers
+            // may still be resolving or refreshing this entry. Never move its COM
+            // pointer out from under them. The retired queue owns a separate ref.
+            retiredEntries_.push_back(RetiredEntry{victim->resource, victim->sizeBytes});
             retiredBytes_ += victim->sizeBytes;
-            retiredEntries_.push_back(RetiredEntry{std::move(victim->resource), victim->sizeBytes});
             if (retiredBytes_ > 32ull * 1024ull * 1024ull) {
                 size_t writePos = 0u;
                 for (size_t i = 0u; i < retiredEntries_.size(); ++i) {

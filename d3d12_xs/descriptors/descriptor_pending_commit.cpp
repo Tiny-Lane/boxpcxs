@@ -405,12 +405,41 @@ try
         QueryPerformanceCounter(&startQpc);
     }
     UINT createdCount = 0u;
+    UINT priorityCreatedCount = 0u;
     UINT staleHandled = 0u;
     UINT workCount = 0u;
     UINT syncedCount = 0u;
     const UINT maxStale = maxCreates;
+    const UINT maxPriorityCreates = (std::min)(maxCreates, 256u);
     bool budgetHit = false;
+    bool capturedFirstDeferredCursor = false;
     UINT nextCursorWord = startWord;
+    const auto isPrioritySmallOrChromaToken = [&](const CpuMirrorToken& tok) noexcept -> bool {
+        const CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
+        if (!store) {
+            return false;
+        }
+        const auto rec = store->Lookup(tok.view.recordId, UnpackGen(tok.kindAndGen));
+        if (!rec || rec->kind != kCpuMirrorKindDeferredUmaTex || !rec->deferredUmaTex) {
+            return false;
+        }
+        const auto& d = *rec->deferredUmaTex;
+        constexpr UINT64 kSmallTexPriorityBytes = 256ull * 1024ull;
+        constexpr UINT64 kChromaTexPriorityMaxBytes = 1024ull * 1024ull;
+        if (d.backingBytes > 0ull && d.backingBytes <= kSmallTexPriorityBytes) {
+            return true;
+        }
+        const auto isTwoChannelChroma = [](DXGI_FORMAT fmt) noexcept -> bool {
+            return fmt == DXGI_FORMAT_R8G8_TYPELESS ||
+                   fmt == DXGI_FORMAT_R8G8_UNORM ||
+                   fmt == DXGI_FORMAT_R16G16_TYPELESS ||
+                   fmt == DXGI_FORMAT_R16G16_UNORM ||
+                   fmt == DXGI_FORMAT_BC5_TYPELESS ||
+                   fmt == DXGI_FORMAT_BC5_UNORM;
+        };
+        return (isTwoChannelChroma(d.createFmt) || isTwoChannelChroma(d.viewFmt)) &&
+               (d.backingBytes == 0ull || d.backingBytes <= kChromaTexPriorityMaxBytes);
+    };
     const auto checkQpcBudget = [&]() noexcept -> bool {
         if (qpcBudgetTicks <= 0LL) {
             return false;
@@ -486,15 +515,32 @@ try
                 bool matOk = PreMaterializeDeferredUmaTexToken(
                     effTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false);
                 if (!matOk) {
-                    if (createdCount >= maxCreates) {
+                    const bool isPriority = isPrioritySmallOrChromaToken(effTok);
+                    if (createdCount >= maxCreates &&
+                        (!isPriority || priorityCreatedCount >= maxPriorityCreates)) {
+                        if (!isPriority && priorityCreatedCount < maxPriorityCreates &&
+                            !checkQpcBudget()) {
+                            heap.RestoreDeferredTexPendingBits(w, slotBit);
+                            if (!capturedFirstDeferredCursor) {
+                                nextCursorWord = w;
+                                capturedFirstDeferredCursor = true;
+                            }
+                            continue;
+                        }
                         heap.RestoreDeferredTexPendingBits(w, claimed | slotBit);
-                        nextCursorWord = w;
+                        if (!capturedFirstDeferredCursor) {
+                            nextCursorWord = w;
+                        }
                         budgetHit = true;
                         return;
                     }
                     matOk = PreMaterializeDeferredUmaTexToken(
                         effTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/true);
-                    ++createdCount;
+                    if (isPriority && createdCount >= maxCreates) {
+                        ++priorityCreatedCount;
+                    } else {
+                        ++createdCount;
+                    }
                 }
                 if (matOk &&
                     deferredTexEvictEpoch_.load(std::memory_order_acquire) != deferredEvictEpoch) {
@@ -652,15 +698,32 @@ try
             bool matOk = PreMaterializeDeferredUmaTexToken(
                 cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false);
             if (!matOk) {
-                if (createdCount >= maxCreates) {
+                const bool isPriority = isPrioritySmallOrChromaToken(cachedTok);
+                if (createdCount >= maxCreates &&
+                    (!isPriority || priorityCreatedCount >= maxPriorityCreates)) {
+                    if (!isPriority && priorityCreatedCount < maxPriorityCreates &&
+                        !checkQpcBudget()) {
+                        heap.RestoreDeferredTexPendingBits(w, slotBit);
+                        if (!capturedFirstDeferredCursor) {
+                            nextCursorWord = w;
+                            capturedFirstDeferredCursor = true;
+                        }
+                        continue;
+                    }
                     heap.RestoreDeferredTexPendingBits(w, claimed | slotBit);
-                    nextCursorWord = w;
+                    if (!capturedFirstDeferredCursor) {
+                        nextCursorWord = w;
+                    }
                     budgetHit = true;
                     return;
                 }
                 matOk = PreMaterializeDeferredUmaTexToken(
                     cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/true);
-                ++createdCount;
+                if (isPriority && createdCount >= maxCreates) {
+                    ++priorityCreatedCount;
+                } else {
+                    ++createdCount;
+                }
             }
             if (matOk &&
                 deferredTexEvictEpoch_.load(std::memory_order_acquire) != deferredEvictEpoch) {

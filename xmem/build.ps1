@@ -41,7 +41,8 @@ Invoke-BoxPcXsWithBuildTempEnv -TempDir $buildDir -Action {
     )
     if ($Clean -or -not (Test-Path -LiteralPath $cpuIsaLib -PathType Leaf) -or
         (Get-Item -LiteralPath $cpuIsaLib).LastWriteTimeUtc -lt $cpuIsaSourcesLatest) {
-        $cpuIsaArgs = @{}
+        # The CPU ISA module owns its tests. XMem builds only the library dependency.
+        $cpuIsaArgs = @{ SkipTests = $true }
         if ($resolvedVsInstallPath) {
             $cpuIsaArgs.VsInstallPath = $resolvedVsInstallPath
         }
@@ -124,11 +125,11 @@ Invoke-BoxPcXsWithBuildTempEnv -TempDir $buildDir -Action {
         if (-not $SkipTests) {
             $testExe = Join-Path $buildDir 'xmem_test.exe'
             $testSrc = Join-Path $PSScriptRoot 'test.cpp'
-            $testInputsLatest = Get-LatestWriteTimeUtc @($testSrc, $cpuIsaLib, (Join-Path $parentDir 'common\scarlett_page_mapping_abi.h'), (Join-Path $PSScriptRoot 'xmem_write_watch.h'), (Join-Path $PSScriptRoot 'xmem_region_metadata.h'), (Join-Path $cpuIsaDir 'cpu_isa_compat.h'))
+            $testInputsLatest = Get-LatestWriteTimeUtc @($testSrc, (Join-Path $parentDir 'common\scarlett_page_mapping_abi.h'), (Join-Path $PSScriptRoot 'xmem_write_watch.h'), (Join-Path $PSScriptRoot 'xmem_region_metadata.h'))
             $needTestBuild = $Clean -or -not (Test-Path -LiteralPath $testExe -PathType Leaf) -or
                              ((Get-Item -LiteralPath $testExe).LastWriteTimeUtc -lt $testInputsLatest)
             if ($needTestBuild) {
-                Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments @('/nologo', '/W4', '/WX', '/O2', '/Gy', '/MT', '/EHsc', '/std:c++20', '/Fo:test.obj', '/Fe:xmem_test.exe', '..\test.cpp', '..\..\cpu_isa_compat\build\cpu_isa_compat.lib', '/link', '/INCREMENTAL:NO', 'kernel32.lib') -FailureMessage 'cl.exe (xmem_test.exe) failed'
+                Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments @('/nologo', '/W4', '/WX', '/O2', '/Gy', '/MT', '/EHsc', '/std:c++20', '/Fo:test.obj', '/Fe:xmem_test.exe', '..\test.cpp', '/link', '/INCREMENTAL:NO', 'kernel32.lib') -FailureMessage 'cl.exe (xmem_test.exe) failed'
             }
         }
     } finally {
