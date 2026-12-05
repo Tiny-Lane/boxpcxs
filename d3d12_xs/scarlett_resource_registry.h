@@ -260,13 +260,35 @@ public:
         UINT64 rangeBytes,
         const ID3D12Resource* excludeNative) const noexcept;
 
-    // Collects all distinct live native BUFFER resources (excluding excludeNative)
-    // overlapping [rangeStart, rangeStart + rangeBytes). Appends to outAliases.
-    UINT CollectOverlappingBufferAliases(
-        UINT64 rangeStart,
-        UINT64 rangeBytes,
-        const ID3D12Resource* excludeNative,
-        std::vector<ResolvedEntry>& outAliases) noexcept;
+    // Appends one entry per overlapping registration. Allocation failure leaves
+    // the caller's original entries intact. S_OK includes an empty result.
+    HRESULT CollectOverlappingBufferAliases(
+        UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
+        std::vector<ResolvedEntry>& outAliases) const noexcept;
+
+    class BufferAliasReadView final {
+    public:
+        BufferAliasReadView(const BufferAliasReadView&) = delete;
+        BufferAliasReadView& operator=(const BufferAliasReadView&) = delete;
+
+        bool TryPeekByNativeMetadata(const ID3D12Resource* native, SpanMetadata& out) const noexcept;
+        HRESULT CollectOverlappingBufferAliases(
+            UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
+            std::vector<ResolvedEntry>& outAliases) const noexcept;
+
+    private:
+        friend class ScarlettResourceAddressRegistry;
+        explicit BufferAliasReadView(const ScarlettResourceAddressRegistry& registry) noexcept
+            : registry_(registry) {}
+
+        const ScarlettResourceAddressRegistry& registry_;
+    };
+
+    // The view is valid only in visit, while one reader stripe is held. Use
+    // the view for registry queries and defer registry mutations, resource
+    // materialization, and GPU waits until after the visit.
+    HRESULT WithBufferAliasReadView(
+        HRESULT (*visit)(const BufferAliasReadView&, void*) noexcept, void* context) const noexcept;
 
     // Lightweight zero-AddRef/Release metadata query. Uses lock-free epoch-validated
     // thread-local POD cache on hot hits/misses and own-stripe SRWLOCK on cache miss.
@@ -501,6 +523,9 @@ private:
     void InsertIntoBucketsLocked(const SpanItem& item);
     void RemoveFromBucketsLocked(const Entry* entryPtr) noexcept;
     void UpdateEntryDimensionLocked(const Entry& entry, D3D12_RESOURCE_DIMENSION prevDim) noexcept;
+    HRESULT CollectOverlappingBufferAliasesLocked(
+        UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
+        std::vector<ResolvedEntry>& outAliases) const noexcept;
     static void FillSpanMetadata(const Entry& entry, UINT64 offset, bool exactBase, SpanMetadata& out) noexcept;
     static bool TryFillResolved(const Entry& entry, UINT64 offset, bool exactBase,
                                 const ResolveOptions& options, ResolvedEntry& out) noexcept;

@@ -2,6 +2,7 @@
 #include "../common/scarlett_page_mapping_abi.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <map>
 
@@ -832,6 +833,193 @@ void VisitLogicalPoolAliasesLocked(
     }
 }
 
+using PhysicalAliasSpans = std::vector<XMemCompatPhysicalAliasSpan>;
+
+void CollectPhysicalAliasesLocked(
+    XMemState& state, const XMemCompatPhysicalAliasQuery& query,
+    bool hasSlowPools, PhysicalAliasSpans& spans) {
+    const UINT64 startTitleVa = query.startTitleVa;
+    const UINT64 endTitleVa = startTitleVa + query.totalBytes;
+    const auto emit = [&](UINT64 titleVa, UINT64 aliasVa, UINT64 bytes) {
+        if (aliasVa != titleVa) spans.push_back({titleVa - startTitleVa, aliasVa, bytes});
+    };
+    const auto visitSource = [&](UINT64 titleVa, UINT64 cpuVa, SIZE_T bytes, UINT64 firstPfn) {
+        const auto mapped = FindMappingContainingLocked(state, static_cast<uintptr_t>(cpuVa));
+        const auto& source = mapped->second;
+        const UINT64 sectionStart = source.sectionOffset + (cpuVa - source.viewAddr);
+        const UINT64 sectionEnd = sectionStart + bytes;
+        emit(titleVa, cpuVa, bytes);
+        VisitLogicalPoolAliasesLocked(state, titleVa, cpuVa, bytes, hasSlowPools, emit);
+        ForEachSectionViewLocked(
+            state, source.section.get(), sectionStart, bytes,
+            [&](UINT64 viewOffset, const SectionViewRef& view) {
+                const UINT64 begin = (std::max)(sectionStart, viewOffset);
+                const UINT64 end = (std::min)(sectionEnd, viewOffset + view.viewSize);
+                if (end <= begin) return;
+                const UINT64 delta = begin - sectionStart;
+                const UINT64 aliasVa = view.viewAddr + (begin - viewOffset);
+                const SIZE_T aliasBytes = static_cast<SIZE_T>(end - begin);
+                if (aliasVa == cpuVa + delta) return;
+                const auto visitAlias = [&](UINT64 checkedAliasVa, UINT64,
+                                            SIZE_T checkedBytes, UINT64 aliasPfn) {
+                    const UINT64 sourceDelta = delta + (checkedAliasVa - aliasVa);
+                    const UINT64 sourcePageOffset = (cpuVa & (kPage4KiB - 1ull)) + sourceDelta;
+                    if (aliasPfn != firstPfn + sourcePageOffset / kPage4KiB ||
+                        (checkedAliasVa & (kPage4KiB - 1ull)) !=
+                        (sourcePageOffset & (kPage4KiB - 1ull))) return;
+                    emit(titleVa + sourceDelta, checkedAliasVa, checkedBytes);
+                    VisitLogicalPoolAliasesLocked(
+                        state, titleVa + sourceDelta, checkedAliasVa, checkedBytes, hasSlowPools, emit);
+                };
+                VisitLivePhysicalPiecesLocked(state, aliasVa, aliasVa, aliasBytes, visitAlias);
+            });
+    };
+
+    for (UINT64 cursor = startTitleVa; cursor < endTitleVa;) {
+        const auto direct = FindMappingContainingLocked(state, static_cast<uintptr_t>(cursor));
+        if (direct != state.activeMappings.end()) {
+            const SIZE_T bytes = static_cast<SIZE_T>((std::min<UINT64>)(endTitleVa - cursor,
+                direct->second.viewSize - (cursor - direct->first)));
+            VisitLivePhysicalPiecesLocked(state, cursor, cursor, bytes, visitSource);
+            cursor += bytes;
+            continue;
+        }
+
+        const auto next = state.activeMappings.upper_bound(static_cast<uintptr_t>(cursor));
+        const UINT64 unmappedEnd = (next == state.activeMappings.end())
+            ? endTitleVa : (std::min<UINT64>)(endTitleVa, next->first);
+        if (const auto* pool = FindRegisteredPoolLocked(state, cursor)) {
+            SIZE_T bytes = static_cast<SIZE_T>((std::min<UINT64>)({
+                unmappedEnd - cursor, pool->baseAddr + pool->totalSize - cursor,
+                kPage64KiB - (cursor & (kPage64KiB - 1ull))}));
+            UINT64 cpuVa = cursor;
+            if (QueryUmaRangeForSnapshotLocked(state, cursor, bytes, hasSlowPools, cpuVa, &bytes) ==
+                    MEM_COMMIT && cpuVa != cursor) {
+                // Stop at an actual view boundary even when the pool
+                // reports contiguous coverage across multiple views.
+                const auto resolved = FindMappingContainingLocked(state, static_cast<uintptr_t>(cpuVa));
+                if (resolved != state.activeMappings.end()) {
+                    const SIZE_T viewBytes = (std::min<SIZE_T>)(
+                        bytes, resolved->second.viewSize - (cpuVa - resolved->first));
+                    VisitLivePhysicalPiecesLocked(state, cursor, cpuVa, viewBytes, visitSource);
+                    cursor += viewBytes;
+                    continue;
+                }
+            }
+            cursor += bytes;
+        } else {
+            const auto nextPool = state.placeholderRegions.upper_bound(static_cast<uintptr_t>(cursor));
+            cursor = (nextPool == state.placeholderRegions.end())
+                ? unmappedEnd : (std::min<UINT64>)(unmappedEnd, nextPool->first);
+        }
+    }
+}
+
+void CoalescePhysicalAliasSpans(PhysicalAliasSpans& spans) {
+    // Coalesce only runs with the same source-to-alias offset. A PFN can
+    // appear at multiple offsets in the same virtual resource.
+    const auto displacement = [](const XMemCompatPhysicalAliasSpan& span) {
+        return span.aliasVa - span.sourceOffset;
+    };
+    std::sort(spans.begin(), spans.end(), [&](const auto& a, const auto& b) {
+        const UINT64 aDelta = displacement(a);
+        const UINT64 bDelta = displacement(b);
+        return aDelta != bDelta ? aDelta < bDelta : a.sourceOffset < b.sourceOffset;
+    });
+    size_t count = 0u;
+    for (const auto& span : spans) {
+        if (count != 0u) {
+            auto& previous = spans[count - 1u];
+            const UINT64 previousEnd = previous.sourceOffset + previous.bytes;
+            if (displacement(previous) == displacement(span) && span.sourceOffset <= previousEnd) {
+                previous.bytes = (std::max)(previousEnd, span.sourceOffset + span.bytes) -
+                    previous.sourceOffset;
+                continue;
+            }
+        }
+        spans[count++] = span;
+    }
+    spans.resize(count);
+}
+
+BOOL QueryPhysicalAliasSnapshot(
+    const XMemCompatPhysicalAliasQuery* queries, UINT32 queryCount,
+    XMemCompatPhysicalAliasSpan* outSpans, UINT32 maxSpans,
+    XMemCompatPhysicalAliasSlice* outSlices, UINT32* requiredCount,
+    UINT64* outMappingGen, bool singleQueryFastPath) try {
+    if (requiredCount) *requiredCount = 0u;
+    if (outMappingGen) *outMappingGen = 0u;
+    if (!queries || queryCount == 0u || !outSlices || !requiredCount || !outMappingGen ||
+        (!outSpans && maxSpans != 0u)) {
+        return FALSE;
+    }
+    for (UINT32 i = 0u; i < queryCount; ++i) {
+        const auto& query = queries[i];
+        if (query.startTitleVa < 0x10000ull || query.totalBytes == 0u ||
+            query.totalBytes > UINTPTR_MAX - query.startTitleVa) {
+            return FALSE;
+        }
+    }
+
+    auto& state = State();
+    if (singleQueryFastPath) {
+        // Preserve the lock-free no-physical-identity path used by ordinary buffers.
+        const auto& query = queries[0];
+        const UINT64 initialGen = XMemCompatGetMappingGeneration();
+        if (IsRangeDisjointFromAllMappedAndPlaceholdersLockFree(
+                state, static_cast<uintptr_t>(query.startTitleVa),
+                static_cast<uintptr_t>(query.startTitleVa + query.totalBytes)) &&
+            XMemCompatGetMappingGeneration() == initialGen) {
+            outSlices[0] = {};
+            *outMappingGen = initialGen;
+            return TRUE;
+        }
+    }
+
+    std::array<PhysicalAliasSpans, 8u> smallResults;
+    std::vector<PhysicalAliasSpans> overflowResults;
+    PhysicalAliasSpans* results = smallResults.data();
+    if (queryCount > smallResults.size()) {
+        overflowResults.resize(queryCount);
+        results = overflowResults.data();
+    }
+
+    UINT64 observedGen = 0u;
+    {
+        // One snapshot for all sources. No callbacks into D3D12 or other clients.
+        SrwSharedLock mapping(state.mappingLock);
+        SrwSharedLock physical(state.physicalLock);
+        observedGen = XMemCompatGetMappingGeneration();
+        const bool hasSlowPools = HasNonFastPlaceholderPools();
+        for (UINT32 i = 0u; i < queryCount; ++i) {
+            CollectPhysicalAliasesLocked(state, queries[i], hasSlowPools, results[i]);
+        }
+    }
+
+    UINT32 count = 0u;
+    for (UINT32 i = 0u; i < queryCount; ++i) {
+        CoalescePhysicalAliasSpans(results[i]);
+        if (results[i].size() > UINT32_MAX - count) return FALSE;
+        count += static_cast<UINT32>(results[i].size());
+    }
+    *requiredCount = count;
+    *outMappingGen = observedGen;
+    if (count > maxSpans) return FALSE;
+
+    UINT32 cursor = 0u;
+    for (UINT32 i = 0u; i < queryCount; ++i) {
+        const UINT32 sliceCount = static_cast<UINT32>(results[i].size());
+        if (sliceCount != 0u) {
+            std::copy_n(results[i].data(), sliceCount, outSpans + cursor);
+        }
+        outSlices[i] = {cursor, sliceCount};
+        cursor += sliceCount;
+    }
+    return TRUE;
+} catch (...) {
+    return FALSE;
+}
+
 bool CopyMappedBytesGuarded(UINT64 cpuVa, const void* src, SIZE_T bytes) noexcept {
     __try {
         std::memcpy(reinterpret_cast<void*>(static_cast<UINT_PTR>(cpuVa)), src, bytes);
@@ -1071,138 +1259,19 @@ BOOL WINAPI XMemCompatQueryMappedIdentityRange(
 BOOL WINAPI XMemCompatQueryPhysicalAliases(
     UINT64 startTitleVa, SIZE_T totalBytes,
     XMemCompatPhysicalAliasSpan* outSpans, UINT32 maxSpans,
-    UINT32* requiredCount, UINT64* outMappingGen) try {
-    if (requiredCount) *requiredCount = 0u;
-    if (outMappingGen) *outMappingGen = 0u;
-    if (!requiredCount || !outMappingGen || (!outSpans && maxSpans != 0u) ||
-        startTitleVa < 0x10000ull || totalBytes == 0u ||
-        totalBytes > UINTPTR_MAX - startTitleVa) {
-        return FALSE;
-    }
+    UINT32* requiredCount, UINT64* outMappingGen) {
+    const XMemCompatPhysicalAliasQuery query{startTitleVa, totalBytes};
+    XMemCompatPhysicalAliasSlice slice{};
+    return QueryPhysicalAliasSnapshot(&query, 1u, outSpans, maxSpans, &slice,
+        requiredCount, outMappingGen, /*singleQueryFastPath=*/true);
+}
 
-    const UINT64 endTitleVa = startTitleVa + totalBytes;
-    auto& state = State();
-    const UINT64 initialGen = XMemCompatGetMappingGeneration();
-    if (IsRangeDisjointFromAllMappedAndPlaceholdersLockFree(
-            state, static_cast<uintptr_t>(startTitleVa), static_cast<uintptr_t>(endTitleVa)) &&
-        XMemCompatGetMappingGeneration() == initialGen) {
-        *outMappingGen = initialGen;
-        return TRUE;
-    }
-
-    std::vector<XMemCompatPhysicalAliasSpan> spans;
-    UINT64 observedGen = 0u;
-    {
-        SrwSharedLock mapping(state.mappingLock);
-        SrwSharedLock physical(state.physicalLock);
-        observedGen = XMemCompatGetMappingGeneration();
-        const bool hasSlowPools = HasNonFastPlaceholderPools();
-        const auto emit = [&](UINT64 titleVa, UINT64 aliasVa, UINT64 bytes) {
-            if (aliasVa != titleVa) spans.push_back({titleVa - startTitleVa, aliasVa, bytes});
-        };
-        const auto visitSource = [&](UINT64 titleVa, UINT64 cpuVa, SIZE_T bytes, UINT64 firstPfn) {
-            const auto mapped = FindMappingContainingLocked(state, static_cast<uintptr_t>(cpuVa));
-            const auto& source = mapped->second;
-            const UINT64 sectionStart = source.sectionOffset + (cpuVa - source.viewAddr);
-            const UINT64 sectionEnd = sectionStart + bytes;
-            emit(titleVa, cpuVa, bytes);
-            VisitLogicalPoolAliasesLocked(state, titleVa, cpuVa, bytes, hasSlowPools, emit);
-            ForEachSectionViewLocked(
-                state, source.section.get(), sectionStart, bytes,
-                [&](UINT64 viewOffset, const SectionViewRef& view) {
-                    const UINT64 begin = (std::max)(sectionStart, viewOffset);
-                    const UINT64 end = (std::min)(sectionEnd, viewOffset + view.viewSize);
-                    if (end <= begin) return;
-                    const UINT64 delta = begin - sectionStart;
-                    const UINT64 aliasVa = view.viewAddr + (begin - viewOffset);
-                    const SIZE_T aliasBytes = static_cast<SIZE_T>(end - begin);
-                    if (aliasVa == cpuVa + delta) return;
-                    const auto visitAlias = [&](UINT64 checkedAliasVa, UINT64,
-                                                SIZE_T checkedBytes, UINT64 aliasPfn) {
-                        const UINT64 sourceDelta = delta + (checkedAliasVa - aliasVa);
-                        const UINT64 sourcePageOffset = (cpuVa & (kPage4KiB - 1ull)) + sourceDelta;
-                        if (aliasPfn != firstPfn + sourcePageOffset / kPage4KiB ||
-                            (checkedAliasVa & (kPage4KiB - 1ull)) !=
-                            (sourcePageOffset & (kPage4KiB - 1ull))) return;
-                        emit(titleVa + sourceDelta, checkedAliasVa, checkedBytes);
-                        VisitLogicalPoolAliasesLocked(
-                            state, titleVa + sourceDelta, checkedAliasVa, checkedBytes, hasSlowPools, emit);
-                    };
-                    VisitLivePhysicalPiecesLocked(state, aliasVa, aliasVa, aliasBytes, visitAlias);
-                });
-        };
-
-        for (UINT64 cursor = startTitleVa; cursor < endTitleVa;) {
-            const auto direct = FindMappingContainingLocked(state, static_cast<uintptr_t>(cursor));
-            if (direct != state.activeMappings.end()) {
-                const SIZE_T bytes = static_cast<SIZE_T>((std::min<UINT64>)(endTitleVa - cursor,
-                    direct->second.viewSize - (cursor - direct->first)));
-                VisitLivePhysicalPiecesLocked(state, cursor, cursor, bytes, visitSource);
-                cursor += bytes;
-                continue;
-            }
-
-            const auto next = state.activeMappings.upper_bound(static_cast<uintptr_t>(cursor));
-            const UINT64 unmappedEnd = (next == state.activeMappings.end())
-                ? endTitleVa : (std::min<UINT64>)(endTitleVa, next->first);
-            if (const auto* pool = FindRegisteredPoolLocked(state, cursor)) {
-                SIZE_T bytes = static_cast<SIZE_T>((std::min<UINT64>)({
-                    unmappedEnd - cursor, pool->baseAddr + pool->totalSize - cursor,
-                    kPage64KiB - (cursor & (kPage64KiB - 1ull))}));
-                UINT64 cpuVa = cursor;
-                if (QueryUmaRangeForSnapshotLocked(state, cursor, bytes, hasSlowPools, cpuVa, &bytes) ==
-                        MEM_COMMIT && cpuVa != cursor) {
-                    // Stop at an actual view boundary even when the pool
-                    // reports contiguous coverage across multiple views.
-                    const auto resolved = FindMappingContainingLocked(state, static_cast<uintptr_t>(cpuVa));
-                    if (resolved != state.activeMappings.end()) {
-                        const SIZE_T viewBytes = (std::min<SIZE_T>)(
-                            bytes, resolved->second.viewSize - (cpuVa - resolved->first));
-                        VisitLivePhysicalPiecesLocked(state, cursor, cpuVa, viewBytes, visitSource);
-                        cursor += viewBytes;
-                        continue;
-                    }
-                }
-                cursor += bytes;
-            } else {
-                const auto nextPool = state.placeholderRegions.upper_bound(static_cast<uintptr_t>(cursor));
-                cursor = (nextPool == state.placeholderRegions.end())
-                    ? unmappedEnd : (std::min<UINT64>)(unmappedEnd, nextPool->first);
-            }
-        }
-    }
-
-    // Coalesce only runs with the same source-to-alias offset. A PFN can
-    // appear at multiple offsets in the same virtual resource.
-    const auto displacement = [](const XMemCompatPhysicalAliasSpan& span) {
-        return span.aliasVa - span.sourceOffset;
-    };
-    std::sort(spans.begin(), spans.end(), [&](const auto& a, const auto& b) {
-        const UINT64 aDelta = displacement(a);
-        const UINT64 bDelta = displacement(b);
-        return aDelta != bDelta ? aDelta < bDelta : a.sourceOffset < b.sourceOffset;
-    });
-    size_t count = 0u;
-    for (const auto& span : spans) {
-        if (count != 0u) {
-            auto& previous = spans[count - 1u];
-            const UINT64 previousEnd = previous.sourceOffset + previous.bytes;
-            if (displacement(previous) == displacement(span) && span.sourceOffset <= previousEnd) {
-                previous.bytes = (std::max)(previousEnd, span.sourceOffset + span.bytes) -
-                    previous.sourceOffset;
-                continue;
-            }
-        }
-        spans[count++] = span;
-    }
-    if (count > UINT32_MAX) return FALSE;
-    *requiredCount = static_cast<UINT32>(count);
-    *outMappingGen = observedGen;
-    if (count > maxSpans) return FALSE;
-    if (count != 0u) std::copy_n(spans.data(), count, outSpans);
-    return TRUE;
-} catch (...) {
-    return FALSE;
+BOOL WINAPI XMemCompatQueryPhysicalAliasesBatch(
+    const XMemCompatPhysicalAliasQuery* queries, UINT32 queryCount,
+    XMemCompatPhysicalAliasSpan* outSpans, UINT32 maxSpans,
+    XMemCompatPhysicalAliasSlice* outSlices, UINT32* requiredCount, UINT64* outMappingGen) {
+    return QueryPhysicalAliasSnapshot(queries, queryCount, outSpans, maxSpans, outSlices,
+        requiredCount, outMappingGen, /*singleQueryFastPath=*/false);
 }
 
 // Captures a lock-free section-chunk map epoch token for a directly mapped XMem

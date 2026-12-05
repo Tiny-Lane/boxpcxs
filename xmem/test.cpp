@@ -1758,6 +1758,38 @@ bool TestPhase11aBatchedIdentityAndPageGuardV2(HMODULE xmem, const XMemExports& 
           hasAlias(kTailOffset, tailAliasVa),
           "Physical aliases must cover the exact intersections of the two pages");
 
+    decltype(&XMemCompatQueryPhysicalAliasesBatch) queryAliasBatch = nullptr;
+    CHECK(ResolveSymbol(xmem, "XMemCompatQueryPhysicalAliasesBatch", queryAliasBatch),
+          "XMemCompatQueryPhysicalAliasesBatch missing");
+    const XMemCompatPhysicalAliasQuery aliasQueries[]{
+        {va0 + kEdgeBytes, kPage64KiB - 2u * kEdgeBytes},
+        {startVa, kAliasedBytes},
+    };
+    XMemCompatPhysicalAliasSlice aliasSlices[]{{7u, 11u}, {13u, 17u}};
+    UINT32 batchCount = 0u;
+    UINT64 batchGen = 0ull;
+    CHECK(!queryAliasBatch(aliasQueries, 2u, &shortResult, 1u, aliasSlices, &batchCount, &batchGen) &&
+          batchCount == required && batchGen == aliasGen && shortResult.aliasVa == 11ull &&
+          aliasSlices[0].firstSpan == 7u && aliasSlices[1].spanCount == 17u,
+          "Physical alias batch must leave both output arrays intact on insufficient capacity");
+    std::vector<XMemCompatPhysicalAliasSpan> batchSpans(static_cast<size_t>(batchCount) + 1u);
+    const auto captureBatch = [&] {
+        return queryAliasBatch(aliasQueries, 2u, batchSpans.data(),
+                              static_cast<UINT32>(batchSpans.size()), aliasSlices, &batchCount, &batchGen) &&
+               batchGen == aliasGen && aliasSlices[0].firstSpan == 0u &&
+               aliasSlices[1].firstSpan == aliasSlices[0].spanCount &&
+               batchCount >= aliasSlices[1].firstSpan &&
+               batchCount - aliasSlices[1].firstSpan == required &&
+               aliasSlices[1].spanCount == required &&
+               std::equal(physicalAliases.begin(), physicalAliases.begin() + required,
+                          batchSpans.begin() + aliasSlices[1].firstSpan, [](const auto& a, const auto& b) {
+                              return a.sourceOffset == b.sourceOffset && a.aliasVa == b.aliasVa &&
+                                     a.bytes == b.bytes;
+                          });
+    };
+    CHECK(captureBatch() && aliasSlices[0].spanCount == 0u,
+          "Physical alias batch must preserve an empty slice before nonempty slice");
+
     const UINT64 originalAliasGen = aliasGen;
     CHECK(api.XMemMapPhysicalPages(alias3b, 1u, nullptr) == alias3b &&
           api.XMemMapPhysicalPages(alias3b, 1u, pfns) == alias3b,
@@ -1767,6 +1799,10 @@ bool TestPhase11aBatchedIdentityAndPageGuardV2(HMODULE xmem, const XMemExports& 
           hasAlias(kTailOffset, reinterpret_cast<UINT64>(alias3)) &&
           !touchesAliasPage(tailAliasVa),
           "Remapping a tail alias must remove only its stale physical intersection");
+    CHECK(captureBatch() && aliasSlices[0].spanCount == 1u &&
+          batchSpans[0].sourceOffset == 0u && batchSpans[0].aliasVa == tailAliasVa + kEdgeBytes &&
+          batchSpans[0].bytes == aliasQueries[0].totalBytes,
+          "Batched snapshot must observe both sides of a tail alias remap at one generation");
     const UINT64 remappedAliasGen = aliasGen;
     CHECK(api.XMemMapPhysicalPages(alias3b, 1u, nullptr) == alias3b &&
           api.XMemMapPhysicalPages(alias3b, 1u, pfns + 2u) == alias3b &&
@@ -1795,7 +1831,7 @@ bool TestPhase11aBatchedIdentityAndPageGuardV2(HMODULE xmem, const XMemExports& 
           api.XMemFreePhysicalPages(kPages, pfns),
           "Phase 11A cleanup failed");
 
-    std::puts("PASS: Phase 11A batched identity, page guard metadata, and exact physical aliases with remap");
+    std::puts("PASS: Phase 11A batched identity, page guard metadata, and single/batched physical aliases with remap");
     return true;
 }
 

@@ -185,6 +185,13 @@
 
 - 把注册表／XMem 映射变化与永久采集失败分开。录制器最多尝试四次，代次变化时丢弃整份规划，再采集同一代次上的交集。无法证明的写入重叠仍拒绝。关闭失败日志增加 Compute Shader ID、拒绝原因、写入资源和冲突资源的偏移范围。 [别名规划](../../d3d12_xs/core/cmdlist/cmdlist_side_state.cpp) · [失败取证](../../d3d12_xs/core/d3d12_xs_cmdlist_core.cpp)
 - XMem 与 D3D12 全套回归通过。双 UAV 的真实 GPU 回归验证不相交写入在三个 backing 中保留，以及冲突时报告两个 writer 并返回空计划。精确 Root VA 回归通过。 [构建与回归](../../../vicebox/cache/wall-floor-1206-004154/alias-snapshot-build-test.log) · [单次 Dispatch 双 UAV](../../../vicebox/cache/wall-floor-1206-004154/alias-retry-1206-023020/gpu-alias-multi-writer.log) · [Root 精确查询](../../../vicebox/cache/wall-floor-1206-004154/alias-retry-1206-023020/root-exact-lookup.log)
+- `2c26d1d` 白天复验前使用匹配的 Hi-Z Shader Pack。最终 DLL 验证 2,180 个 Graphics 持久命中，Compute 离线验证 2,763 个持久命中。游戏启用全部核心，2,682 项运行时 Compute 和 2,180 项 Graphics 全部就绪，遥测未报告 PSO miss。子进程约 88 秒以 `0x80000003` 退出。本轮报告有 13 个 3D 样本，未到达第 24 帧，崩溃文件没有栈。 [离线核验](../../../vicebox/cache/wall-floor-1206-004154/alias-retry-1206-023020/preflight.json) · [实机报告](../../../vicebox/cache/wall-floor-1206-004154/alias-retry-1206-023020/playtest_report.json)
+- 新失败旁路记录显示 5 次快照重试耗尽，含 1 次注册表仍在写入、4 次在收集目标时检测到代次变化。4 次 `DXGI_ERROR_UNSUPPORTED` 都出现在 `untracked-writer`。采样资源包括 50 MiB 父缓冲区与物理重叠的子缓冲区。实测关联的程序是 `CS_RaytraceShadows_Mixed`、`CS_GenerateShaderBinOffsets`、`CS_ScreenProbes_ActivateProbes` 和 `aa13aaab…` 对应的 Compute Shader。现有证据不足以确认这些 Shader 实际写到 Alias 复制的目标。 [失败资源和 Shader HASH](../../../vicebox/cache/wall-floor-1206-004154/alias-retry-1206-023020/telemetry.txt.close_fail.txt)
+
+### 12-06 并发流送下的 Alias 快照
+
+- 两次乐观采集都遇到代次变化时，按 Registry → XMem 顺序取同一份快照。一个 registry 读视图保留所有相关注册，一次批量 XMem 查询收集所有写入资源的完整物理交集。快照成立后，无关流送不会因全局代次变化让本份规划失败。写入冲突仍拒绝。 [规划回退](../../d3d12_xs/core/cmdlist/cmdlist_side_state.cpp) · [XMem 批量查询](../../xmem/xmem_compat.cpp)
+- XMem 与 D3D12 全套回归通过。新增真实尾页重映射下的同代批量查询、容量复查和同 native 的两个活动 VA 用例。实机复验涉及整个候选 DLL 组合，结果单独记录。 [构建与回归](../../../vicebox/cache/wall-floor-1206-004154/alias-consistent-snapshot-build-test.log)
 
 ## 旧报告整理
 

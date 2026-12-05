@@ -9545,7 +9545,7 @@ static int TestPhase26RootRefreshAndOverlappingBufferAliases(bool rootLookupOnly
     }
 
     std::vector<pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry> aliases;
-    const UINT found = reg->CollectOverlappingBufferAliases(
+    const HRESULT collectHr = reg->CollectOverlappingBufferAliases(
         baseVa + kChildOff, kChildBytes, siblingBuf.Get(), aliases);
     bool sawParent = false;
     bool sawChild = false;
@@ -9558,11 +9558,41 @@ static int TestPhase26RootRefreshAndOverlappingBufferAliases(bool rootLookupOnly
             return 1;
         }
     }
-    if (found < 2u || !sawParent || !sawChild) {
+    if (FAILED(collectHr) || aliases.size() != 2u || !sawParent || !sawChild) {
         VirtualFree(backingMem, 0u, MEM_RELEASE);
-        std::printf("FAIL: PHASE26 CollectOverlappingBufferAliases found=%u sawParent=%d sawChild=%d\n",
-                    found, sawParent ? 1 : 0, sawChild ? 1 : 0);
+        std::printf("FAIL: PHASE26 CollectOverlappingBufferAliases hr=0x%08lX found=%zu sawParent=%d sawChild=%d\n",
+                    static_cast<DWORD>(collectHr), aliases.size(), sawParent ? 1 : 0, sawChild ? 1 : 0);
         return 1;
+    }
+
+    // A native buffer can have two live VA registrations. Keep both offsets
+    // visible to the physical alias planner even though the object is shared.
+    {
+        using Registry = pc_compat::ScarlettResourceAddressRegistry;
+        const UINT64 secondChildVa = childVa + kChildBytes;
+        auto secondChild = reg->Register(secondChildVa, kChildBytes, childBuf.Get());
+        struct AliasQuery {
+            UINT64 base;
+            ID3D12Resource* source;
+            std::vector<Registry::ResolvedEntry> entries;
+        } query{baseVa, parentBuf.Get()};
+        const auto visit = [](const Registry::BufferAliasReadView& view, void* context) noexcept -> HRESULT {
+            auto& q = *static_cast<AliasQuery*>(context);
+            Registry::SpanMetadata meta{};
+            if (!view.TryPeekByNativeMetadata(q.source, meta) || meta.baseAddress != q.base) return E_FAIL;
+            return view.CollectOverlappingBufferAliases(q.base, meta.backingBytes, q.source, q.entries);
+        };
+        const HRESULT viewHr = reg->WithBufferAliasReadView(visit, &query);
+        const auto hasChildAt = [&](UINT64 va) {
+            return std::count_if(query.entries.begin(), query.entries.end(), [&](const auto& entry) {
+                return entry.native.Get() == childBuf.Get() && entry.baseAddress == va && entry.token != 0ull;
+            }) == 1;
+        };
+        if (FAILED(viewHr) || query.entries.size() != 3u || !hasChildAt(childVa) || !hasChildAt(secondChildVa)) {
+            VirtualFree(backingMem, 0u, MEM_RELEASE);
+            std::puts("FAIL: PHASE26 registry snapshot lost a live VA for the same native alias");
+            return 1;
+        }
     }
 
     // A small UAV can overlap many independently backed views of a parent pool.
@@ -9582,7 +9612,7 @@ static int TestPhase26RootRefreshAndOverlappingBufferAliases(bool rootLookupOnly
         extraBuffers.push_back(std::move(extra));
     }
     aliases.clear();
-    const UINT allFound = reg->CollectOverlappingBufferAliases(
+    const HRESULT collectAllHr = reg->CollectOverlappingBufferAliases(
         baseVa + kChildOff, kChildBytes, siblingBuf.Get(), aliases);
     for (const auto& extra : extraBuffers) {
         if (std::none_of(aliases.begin(), aliases.end(),
@@ -9592,9 +9622,9 @@ static int TestPhase26RootRefreshAndOverlappingBufferAliases(bool rootLookupOnly
             return 1;
         }
     }
-    if (allFound != 12u || aliases.size() != 12u) {
+    if (FAILED(collectAllHr) || aliases.size() != 12u) {
         VirtualFree(backingMem, 0u, MEM_RELEASE);
-        std::printf("FAIL: PHASE26 expected 12 distinct aliases, got %u\n", allFound);
+        std::printf("FAIL: PHASE26 expected 12 distinct aliases, got %zu\n", aliases.size());
         return 1;
     }
 
@@ -9612,7 +9642,7 @@ static int TestPhase26RootRefreshAndOverlappingBufferAliases(bool rootLookupOnly
         auto farReg = reg->Register(wideBase + 300ull * 1024ull * 1024ull, kChildBytes, childBuf.Get());
         aliases.clear();
         if (!reg->HasOverlappingBufferAlias(wideBase, kWideBytes, parentBuf.Get()) ||
-            reg->CollectOverlappingBufferAliases(wideBase, kWideBytes, parentBuf.Get(), aliases) != 1u ||
+            FAILED(reg->CollectOverlappingBufferAliases(wideBase, kWideBytes, parentBuf.Get(), aliases)) ||
             aliases.size() != 1u || aliases[0].native.Get() != childBuf.Get()) {
             VirtualFree(wideVa, 0u, MEM_RELEASE);
             VirtualFree(backingMem, 0u, MEM_RELEASE);

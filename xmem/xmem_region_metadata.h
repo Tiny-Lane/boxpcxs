@@ -86,6 +86,30 @@ BOOL WINAPI XMemCompatQueryPhysicalAliases(
     UINT32* requiredCount,
     UINT64* outMappingGen);
 
+typedef struct XMemCompatPhysicalAliasQuery {
+    UINT64 startTitleVa;
+    SIZE_T totalBytes;
+} XMemCompatPhysicalAliasQuery;
+
+typedef struct XMemCompatPhysicalAliasSlice {
+    UINT32 firstSpan;
+    UINT32 spanCount;
+} XMemCompatPhysicalAliasSlice;
+
+/* Captures all queries under the same XMem read locks. Each output slice
+ * indexes outSpans and uses offsets relative to its own source range.
+ * outSlices must have queryCount entries. Insufficient capacity reports
+ * count and generation without writing either array. Any other failure
+ * leaves both arrays unchanged and reports zero count and generation. */
+BOOL WINAPI XMemCompatQueryPhysicalAliasesBatch(
+    const XMemCompatPhysicalAliasQuery* queries,
+    UINT32 queryCount,
+    XMemCompatPhysicalAliasSpan* outSpans,
+    UINT32 maxSpans,
+    XMemCompatPhysicalAliasSlice* outSlices,
+    UINT32* requiredCount,
+    UINT64* outMappingGen);
+
 /* Non-blocking accounting snapshot. Logical title allocation sizes and
  * live XMem-owned section commitment are different, overlapping views.
  * Section bytes are counted once per SectionBlock, not per mapped alias.

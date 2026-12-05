@@ -1642,27 +1642,58 @@ bool ScarlettResourceAddressRegistry::HasOverlappingBufferAlias(
     return false;
 }
 
-UINT ScarlettResourceAddressRegistry::CollectOverlappingBufferAliases(
-    UINT64 rangeStart,
-    UINT64 rangeBytes,
-    const ID3D12Resource* excludeNative,
-    std::vector<ResolvedEntry>& outAliases) noexcept
+HRESULT ScarlettResourceAddressRegistry::CollectOverlappingBufferAliases(
+    UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
+    std::vector<ResolvedEntry>& outAliases) const noexcept
+{
+    ScopedReadLock lock(sync_->stripes[ThreadLocalCache::ThreadStripeIndex()]);
+    return BufferAliasReadView(*this).CollectOverlappingBufferAliases(
+        rangeStart, rangeBytes, excludeNative, outAliases);
+}
+
+HRESULT ScarlettResourceAddressRegistry::WithBufferAliasReadView(
+    HRESULT (*visit)(const BufferAliasReadView&, void*) noexcept, void* context) const noexcept
+{
+    if (!visit) return E_INVALIDARG;
+    ScopedReadLock lock(sync_->stripes[ThreadLocalCache::ThreadStripeIndex()]);
+    const BufferAliasReadView view(*this);
+    return visit(view, context);
+}
+
+bool ScarlettResourceAddressRegistry::BufferAliasReadView::TryPeekByNativeMetadata(
+    const ID3D12Resource* native, SpanMetadata& out) const noexcept
+{
+    const Entry* latest = native ? registry_.nativeTable_.Find(native) : nullptr;
+    if (!latest) {
+        out = {};
+        return false;
+    }
+    FillSpanMetadata(*latest, 0ull, true, out);
+    return true;
+}
+
+HRESULT ScarlettResourceAddressRegistry::BufferAliasReadView::CollectOverlappingBufferAliases(
+    UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
+    std::vector<ResolvedEntry>& outAliases) const noexcept
+{
+    return registry_.CollectOverlappingBufferAliasesLocked(
+        rangeStart, rangeBytes, excludeNative, outAliases);
+}
+
+HRESULT ScarlettResourceAddressRegistry::CollectOverlappingBufferAliasesLocked(
+    UINT64 rangeStart, UINT64 rangeBytes, const ID3D12Resource* excludeNative,
+    std::vector<ResolvedEntry>& outAliases) const noexcept
 {
     if (rangeStart < 0x10000ull || rangeBytes == 0ull || !excludeNative) {
-        return 0u;
+        return E_INVALIDARG;
     }
     const UINT64 rangeEnd = (rangeBytes > UINT64_MAX - rangeStart)
         ? UINT64_MAX
         : (rangeStart + rangeBytes);
-    const UINT32 stripeIdx = ThreadLocalCache::ThreadStripeIndex();
-    ScopedReadLock lock(sync_->stripes[stripeIdx]);
 
     const UINT64 firstBucket = rangeStart >> kBucketShift;
     const UINT64 lastBucket = (rangeEnd - 1ull) >> kBucketShift;
     constexpr UINT64 kMaxScanBuckets = 256ull;
-    const UINT64 clampedLast = (lastBucket > firstBucket + kMaxScanBuckets)
-        ? (firstBucket + kMaxScanBuckets)
-        : lastBucket;
 
     const ResolveOptions opts{
         D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -1670,65 +1701,57 @@ UINT ScarlettResourceAddressRegistry::CollectOverlappingBufferAliases(
         /*includeNative=*/true};
     const size_t initialCount = outAliases.size();
 
-    auto visitItem = [&](const SpanItem& item) noexcept -> bool {
+    const auto visitItem = [&](const SpanItem& item) {
         if (item.Dimension() != D3D12_RESOURCE_DIMENSION_BUFFER || !item.entry ||
             item.backingBytes == 0ull) {
-            return true;
+            return;
         }
         const Entry& e = *item.entry;
         if (!e.native || e.native == excludeNative) {
-            return true;
+            return;
         }
         const UINT64 itemEnd = (item.backingBytes > UINT64_MAX - item.baseAddress)
             ? UINT64_MAX
             : (item.baseAddress + item.backingBytes);
         if (item.baseAddress >= rangeEnd || itemEnd <= rangeStart) {
-            return true;
+            return;
         }
         for (const auto& existing : outAliases) {
-            if (existing.native.Get() == e.native) {
-                return true;
+            if (existing.token == e.token) {
+                return;
             }
         }
-        ResolvedEntry resolved{};
         const UINT64 offset = (rangeStart > item.baseAddress) ? (rangeStart - item.baseAddress) : 0ull;
-        if (TryFillResolved(e, offset, item.baseAddress == rangeStart, opts, resolved) &&
-            resolved.native) {
-            try {
-                outAliases.push_back(std::move(resolved));
-            } catch (...) {
-                return false;
-            }
+        auto& resolved = outAliases.emplace_back();
+        if (!TryFillResolved(e, offset, item.baseAddress == rangeStart, opts, resolved)) {
+            outAliases.pop_back();
         }
-        return true;
     };
 
-    // Use the canonical registrations for unusually wide spans; do not silently
-    // omit small aliases located beyond the bucket scan threshold.
-    if (clampedLast != lastBucket) {
-        for (const auto& [token, entry] : entriesByToken_) {
-            if (!visitItem(MakeSpanItem(entry))) break;
+    try {
+        // Walking registrations covers small aliases at any offset of a wide span.
+        if (lastBucket > firstBucket + kMaxScanBuckets) {
+            for (const auto& [token, entry] : entriesByToken_) {
+                visitItem(MakeSpanItem(entry));
+            }
+            return S_OK;
         }
-        return static_cast<UINT>(outAliases.size() - initialCount);
-    }
-    bool keepGoing = true;
-    for (UINT64 b = firstBucket; keepGoing && b <= lastBucket; ++b) {
-        const BucketView bucket = bucketTable_.Find(b);
-        for (size_t i = 0u; i < bucket.count; ++i) {
-            if (!visitItem(bucket.items[i])) {
-                keepGoing = false;
-                break;
+        for (UINT64 b = firstBucket; b <= lastBucket; ++b) {
+            const BucketView bucket = bucketTable_.Find(b);
+            for (size_t i = 0u; i < bucket.count; ++i) {
+                visitItem(bucket.items[i]);
             }
         }
-    }
-    if (keepGoing && !largeSpans_.empty() && rangeEnd > largeMinBase_ && rangeStart < largeMaxEnd_) {
-        for (const auto& item : largeSpans_) {
-            if (!visitItem(item)) {
-                break;
+        if (!largeSpans_.empty() && rangeEnd > largeMinBase_ && rangeStart < largeMaxEnd_) {
+            for (const auto& item : largeSpans_) {
+                visitItem(item);
             }
         }
+    } catch (...) {
+        outAliases.resize(initialCount);
+        return E_OUTOFMEMORY;
     }
-    return static_cast<UINT>(outAliases.size() - initialCount);
+    return S_OK;
 }
 
 bool ScarlettResourceAddressRegistry::TryPeekAnyMetadata(
