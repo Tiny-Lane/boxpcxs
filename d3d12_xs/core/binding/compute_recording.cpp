@@ -673,6 +673,7 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
                        r.remainingBytes >= 4ull;
             };
             if ((!resolvedOk || !isCompatibleForParam(resolved, param.type)) &&
+                !resolved.hasProjectedBinding &&
                 umaFallbackPool &&
                 (param.type == D3D12_ROOT_PARAMETER_TYPE_UAV ||
                  param.type == D3D12_ROOT_PARAMETER_TYPE_SRV ||

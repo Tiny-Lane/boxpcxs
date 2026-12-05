@@ -164,6 +164,8 @@ struct ResolvedRootGpuVa {
     UINT64 remainingBytes = 0ull;
     D3D12_RESOURCE_DESC desc{};
     bool isUmaPoolBacked = false;
+    // A failed lookup within a projection must not bind a separate UMA snapshot.
+    bool hasProjectedBinding = false;
 };
 
 class UmaRootBufferPool {

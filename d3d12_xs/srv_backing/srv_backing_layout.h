@@ -23,6 +23,26 @@ namespace pc_compat::srv_backing {
 
 inline constexpr UINT kExplicitSwizzleFlag = 0x100u;
 
+struct BufferProjectionWindow {
+    UINT64 nativeOffset = 0ull;
+    UINT64 remainingBytes = 0ull;
+};
+
+// A projection reserves a title span inside a larger native allocation. Both
+// limits apply before converting the physical byte start into view elements.
+[[nodiscard]] inline bool ResolveBufferProjectionWindow(
+    UINT64 titleOffset, UINT64 logicalBytes, UINT64 nativeBaseOffset, UINT64 nativeWidth,
+    BufferProjectionWindow& out) noexcept
+{
+    if (titleOffset >= logicalBytes || nativeBaseOffset >= nativeWidth ||
+        titleOffset >= nativeWidth - nativeBaseOffset) {
+        return false;
+    }
+    out.nativeOffset = nativeBaseOffset + titleOffset;
+    out.remainingBytes = (std::min)(logicalBytes - titleOffset, nativeWidth - out.nativeOffset);
+    return true;
+}
+
 struct BufferPrePeekHint {
     UINT64 titleAddr = 0ull;
     UINT64 aliasedAddr = 0ull;

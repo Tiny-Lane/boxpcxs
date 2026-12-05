@@ -1,4 +1,5 @@
 #include "binding/binding_internal.h"
+#include "binding/root_buffer_range.h"
 
 namespace pc_compat::d3d12_internal {
 
@@ -56,14 +57,15 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetIndexBufferX(ScarlettCommandList*
                                 pc_compat::ScarlettResourceAddressRegistry::SpanMetadata buffer{};
                                 if (self->resourceRegistry->TryPeekAnyMetadata(
                                         view.BufferLocation, buffer, D3D12_RESOURCE_DIMENSION_BUFFER) &&
-                                    buffer.hasNative && buffer.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-                                    buffer.nativeBaseOffset == 0ull) {
+                                    buffer.hasNative && buffer.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
                                     // GPU-only views may start inside a registered buffer. The draw
                                     // path still resolves the native resource and retains it there.
-                                    const UINT64 width = (std::min)(buffer.backingBytes, buffer.desc.Width);
-                                    resolved = buffer.offset < width && view.SizeInBytes <= width - buffer.offset;
+                                    const UINT64 remaining = binding_common::RootBufferRemaining(
+                                        buffer.desc, buffer.offset, buffer.backingBytes, buffer.nativeBaseOffset);
+                                    resolved = view.SizeInBytes <= remaining &&
+                                        (buffer.nativeBaseOffset + buffer.offset) % indexSize == 0ull;
                                 }
-                                if (!resolved && buffer.exactBase && buffer.nativeBaseOffset == 0ull) {
+                                if (!resolved && buffer.exactBase && !buffer.isProjectedBuffer) {
                                     // Preserve the exact-base case when a shorter registration
                                     // hides an older full view. Draw staging clamps the newer view.
                                     ComPtr<ID3D12Resource> exactBuffer;

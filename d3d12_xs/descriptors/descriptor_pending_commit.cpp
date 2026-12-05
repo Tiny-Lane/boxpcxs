@@ -116,7 +116,7 @@ ScarlettDescriptorBridge::InstallResolvedSlotViewLocked(
     bool unordered, const D3D12_SHADER_RESOURCE_VIEW_DESC* srv,
     const D3D12_UNORDERED_ACCESS_VIEW_DESC* uav, CbvSnapshotPtr cbvSnapshot,
     UINT64 cbvTitleAddr, UINT cbvTitleSize, uint64_t cbvContentHash,
-    const UavShadowEntry* shadow) const noexcept
+    const UavShadowEntry* shadow, BufferViewProjection projection) const noexcept
 {
     heap.InvalidateWriteMemo(slot);
     const bool addressOnlySrv = !unordered && srv &&
@@ -127,6 +127,7 @@ ScarlettDescriptorBridge::InstallResolvedSlotViewLocked(
             auto view = std::make_shared<NativeView>();
             view->resource = resource;
             view->counter = counter;
+            view->projection = projection;
             if (shadow) {
                 SetNativeViewShadowSource(*view, *shadow);
             }
@@ -323,6 +324,7 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
             D3D12_SHADER_RESOURCE_VIEW_DESC matSrvDesc{};
             D3D12_UNORDERED_ACCESS_VIEW_DESC matUavDesc{};
             CbvSnapshotPtr cbvSnapshot;
+            BufferViewProjection projection{};
             const D3D12_CPU_DESCRIPTOR_HANDLE matPrimary = copyVisible ? dstVis : dstStaging;
             const D3D12_CPU_DESCRIPTOR_HANDLE matStaging =
                 copyVisible ? dstStaging : D3D12_CPU_DESCRIPTOR_HANDLE{};
@@ -336,7 +338,7 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
                     realTok, matPrimary, matStaging,
                     retainedRes, retainedCounter, encodedStride,
                     &shadowEntry, &matSrvDesc, false, rawHeap, rawPrimary, rawStaging, nullptr, &cbvSnapshot,
-                    nullptr, &rawTwinShadowEntry, nullptr, &matUavDesc)) {
+                    nullptr, &rawTwinShadowEntry, nullptr, &matUavDesc, &projection)) {
                 const bool unordered = effKind == kCpuMirrorKindUav || effKind == kCpuMirrorKindLazyUav;
                 UINT64 cbvTrackAddr = 0ull;
                 UINT cbvTrackSize = 0u;
@@ -350,7 +352,7 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
                 displacedView = InstallResolvedSlotViewLocked(
                     heap, slot, retainedRes.Get(), retainedCounter.Get(), unordered,
                     unordered ? nullptr : &matSrvDesc, unordered ? &matUavDesc : nullptr,
-                    cbvSnapshot, cbvTrackAddr, cbvTrackSize, cbvTrackHash, &shadowEntry);
+                    cbvSnapshot, cbvTrackAddr, cbvTrackSize, cbvTrackHash, &shadowEntry, projection);
                 if (cbvSnapshot) {
                     const auto& views = heap.ViewStripe(slot).views;
                     const auto it = views.find(slot);

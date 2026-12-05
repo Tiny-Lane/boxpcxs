@@ -1513,6 +1513,7 @@ bool TryRecordTranslatedComputeOptimized(
         pc_compat::scarlett_compute::ResolvedRootGpuVa resolved{};
         bool ok = ResolveComputeRootGpuVa(&resolveCtx, staged.titleVa, rd.paramType, resolved);
         if ((!ok || !IsOptComputeRootVaCompat(resolved, rd.paramType)) &&
+            !resolved.hasProjectedBinding &&
             resolveCtx.umaPool != nullptr &&
             (rd.paramType == D3D12_ROOT_PARAMETER_TYPE_UAV ||
              rd.paramType == D3D12_ROOT_PARAMETER_TYPE_SRV ||

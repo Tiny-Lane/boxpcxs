@@ -195,8 +195,8 @@ struct UmaBufferRefreshStats {
     UINT64& outOffset,
     UINT64& outBytes) noexcept;
 
-// Refreshes [offsetBytes, offsetBytes + rangeBytes) of nativeBuffer from title UMA memory
-// at [titleBaseAddr + offsetBytes, titleBaseAddr + offsetBytes + rangeBytes).
+// Refreshes window-relative [offsetBytes, offsetBytes + rangeBytes) from title UMA
+// memory. A projected registration maps the window to nativeBaseOffset in nativeBuffer.
 // - UPLOAD / GPU_UPLOAD / CPU-writable CUSTOM heaps: maps nativeBuffer and writes dirty pages
 //   directly on CPU (zero command-list mutations or state transitions).
 // - DEFAULT heaps: skips GPU-written slices tracked by GpuWrittenResourceTracker, stages only
@@ -210,16 +210,19 @@ struct UmaBufferRefreshStats {
     UINT64 backingBytes,
     UINT64 offsetBytes,
     UINT64 rangeBytes,
-    UINT64 bindingToken = 0ull) noexcept;
+    UINT64 bindingToken = 0ull,
+    UINT64 nativeBaseOffset = 0ull,
+    bool isProjectedBuffer = false) noexcept;
 
 // Finds the binding for both nativeBuffer and titleVa. Refreshes requestedBytes
 // (or up to UmaBufferRefreshRootSrvCapBytes() when requestedBytes == 0) for
-// zero-offset mappings used by root SRVs, index/vertex buffers and indirect args.
+// mappings used by root SRVs, index/vertex buffers and indirect args.
 [[nodiscard]] UmaBufferRefreshResult RefreshRegisteredUmaBufferAtVa(
     const UmaBufferRefreshContext& ctx,
     ID3D12Resource* nativeBuffer,
     UINT64 titleVa,
-    UINT64 requestedBytes = 0ull) noexcept;
+    UINT64 requestedBytes = 0ull,
+    UINT64 expectedBindingToken = 0ull) noexcept;
 
 inline constexpr UINT kMaxTableScanSlots = 512u;
 

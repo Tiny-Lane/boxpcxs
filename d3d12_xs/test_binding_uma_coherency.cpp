@@ -7900,6 +7900,11 @@ static int TestPhase14UmaTableCacheRoSubsetAndAvx2()
                     recA->roUnarmedBlocks[0] != 0u) {
                     std::printf("FAIL: PHASE14 Part 3B expected roArmedSubsetValid with hot={0} (valid=%u count=%zu)\n",
                         recA->roArmedSubsetValid ? 1u : 0u, recA->roUnarmedBlocks.size());
+                    for (const auto block : recA->roUnarmedBlocks) {
+                        const auto& state = recA->roBlocks[block];
+                        std::printf("  unarmed block %u (armed=%u, page=%llX, peer=%llX)\n", block,
+                            static_cast<unsigned>(state.armed), state.primaryPage, state.peerPage);
+                    }
                     return 1;
                 }
             }
@@ -9750,15 +9755,131 @@ static int TestPhase21WbAvx2HashAndMirrorFastPath()
 
 static bool CheckComputeRootSrv(
     pc_compat::d3d12_internal::binding_detail::ComputeRootVaResolveContext& ctx,
-    UINT64 titleVa, ID3D12Resource* native, UINT64 remainingBytes)
+    UINT64 titleVa, ID3D12Resource* native, UINT64 remainingBytes, UINT64 nativeOffset = 0ull)
 {
     pc_compat::scarlett_compute::ResolvedRootGpuVa out{};
-    return ResolveComputeRootGpuVa(&ctx, titleVa, D3D12_ROOT_PARAMETER_TYPE_SRV, out) &&
-        out.resource.Get() == native && out.gpuVirtualAddress == native->GetGPUVirtualAddress() &&
+    const bool ok = ResolveComputeRootGpuVa(&ctx, titleVa, D3D12_ROOT_PARAMETER_TYPE_SRV, out) &&
+        out.resource.Get() == native && out.gpuVirtualAddress == native->GetGPUVirtualAddress() + nativeOffset &&
         out.remainingBytes == remainingBytes && !out.isUmaPoolBacked;
+    if (!ok) {
+        std::printf("  Root SRV got GPUVA=%llX bytes=%llu, expected GPUVA=%llX bytes=%llu\n",
+            out.gpuVirtualAddress, out.remainingBytes, native->GetGPUVirtualAddress() + nativeOffset, remainingBytes);
+    }
+    return ok;
 }
 
 static constexpr UINT64 kComputeRootScratchBytes = 4096ull;
+
+static bool CheckComputeRootProjections(ID3D12Device* device, ID3D12Resource* native, UINT64 titleVa)
+{
+    using namespace pc_compat::d3d12_internal::binding_detail;
+    using pc_compat::scarlett_compute::ResolvedRootGpuVa;
+    using pc_compat::scarlett_compute::UmaRootBufferPool;
+    auto registry = pc_compat::ScarlettResourceAddressRegistry::Create();
+    constexpr UINT64 kLogicalBytes = 1026ull;
+    constexpr UINT64 kNativeOffset = 260ull;
+    constexpr UINT64 kZeroOffsetBytes = 512ull;
+    const UINT64 zeroOffsetTitleVa = titleVa + 2048ull;
+    auto main = registry->RegisterProjectedBuffer(titleVa, kLogicalBytes, native, kNativeOffset);
+    auto second = registry->RegisterProjectedBuffer(zeroOffsetTitleVa, kZeroOffsetBytes, native, 0ull);
+    if (!main.Valid() || !second.Valid()) return false;
+
+    ComputeRootVaResolveContext ctx{};
+    ctx.registry = registry.get();
+    ctx.desktopDevice = device;
+    UmaRootBufferPool pool(UmaRootBufferPool::kMinTileBytes, 2u * UmaRootBufferPool::kMinTileBytes);
+    ctx.umaPool = &pool;
+    ResolvedRootGpuVa out{};
+    const UINT64 gpuBase = native->GetGPUVirtualAddress();
+    // A nonzero backing origin determines desktop CBV alignment, including
+    // when the offset relative to the title window is not itself aligned.
+    constexpr UINT64 kCbvTitleOffset = 252ull;
+    if (!CheckComputeRootSrv(ctx, titleVa, native, kLogicalBytes, kNativeOffset) ||
+        !CheckComputeRootSrv(ctx, zeroOffsetTitleVa, native, kZeroOffsetBytes) ||
+        !CheckComputeRootSrv(ctx, titleVa + 4ull, native, kLogicalBytes - 4ull, kNativeOffset + 4ull) ||
+        !CheckComputeRootSrv(ctx, titleVa, native, kLogicalBytes, kNativeOffset) ||
+        ResolveComputeRootGpuVa(&ctx, titleVa + 1024ull, D3D12_ROOT_PARAMETER_TYPE_SRV, out) || !out.hasProjectedBinding ||
+        ResolveComputeRootGpuVa(&ctx, titleVa, D3D12_ROOT_PARAMETER_TYPE_CBV, out) || !out.hasProjectedBinding ||
+        !ResolveComputeRootGpuVa(&ctx, titleVa + kCbvTitleOffset, D3D12_ROOT_PARAMETER_TYPE_CBV, out) ||
+        out.gpuVirtualAddress != gpuBase + kNativeOffset + kCbvTitleOffset ||
+        out.remainingBytes != kLogicalBytes - kCbvTitleOffset) {
+        std::printf("  projected root bounds/alignment (gpuVa=%llX remaining=%llu projected=%u)\n",
+            out.gpuVirtualAddress, out.remainingBytes, out.hasProjectedBinding ? 1u : 0u);
+        return false;
+    }
+
+    const bool resolvedUav = ResolveComputeRootGpuVa(&ctx, titleVa, D3D12_ROOT_PARAMETER_TYPE_UAV, out);
+    auto& writes = pc_compat::GpuWrittenResourceTracker::Instance();
+    const bool wroteInside = writes.IsRangeWritten(native, kNativeOffset, 4ull);
+    const bool wroteBefore = writes.IsRangeWritten(native, 0ull, kNativeOffset);
+    const bool wroteAfter = writes.IsRangeWritten(native, kNativeOffset + kLogicalBytes, 4ull);
+    const bool correctWriteWindow = resolvedUav && out.gpuVirtualAddress == gpuBase + kNativeOffset &&
+        wroteInside && !wroteBefore && !wroteAfter;
+    writes.ForgetResource(native);
+    if (!correctWriteWindow) {
+        std::printf("  projected root UAV (resolved=%u gpuVa=%llX expected=%llX outside-before=%u inside=%u outside-after=%u)\n",
+            resolvedUav ? 1u : 0u, out.gpuVirtualAddress, gpuBase + kNativeOffset,
+            wroteBefore ? 1u : 0u, wroteInside ? 1u : 0u, wroteAfter ? 1u : 0u);
+        return false;
+    }
+
+    // Device-scoped registries start their epochs independently. A resolved
+    // address in the previous registry must not survive a switch to this one.
+    auto otherRegistry = pc_compat::ScarlettResourceAddressRegistry::Create();
+    auto otherMain = otherRegistry->RegisterProjectedBuffer(titleVa, kLogicalBytes, native, kNativeOffset + 512ull);
+    auto otherSecond = otherRegistry->RegisterProjectedBuffer(zeroOffsetTitleVa, kZeroOffsetBytes, native, 0ull);
+    if (!otherMain.Valid() || !otherSecond.Valid() || otherRegistry->MutationEpoch() != ctx.registryEpoch) return false;
+    ctx.registry = otherRegistry.get();
+    return CheckComputeRootSrv(ctx, titleVa, native, kLogicalBytes, kNativeOffset + 512ull);
+}
+
+static bool CheckInputAssemblerProjections(ID3D12Device* device, ID3D12Resource* native)
+{
+    using namespace pc_compat::d3d12_internal;
+    using Microsoft::WRL::ComPtr;
+    const auto release = [](void* address) { if (address) VirtualFree(address, 0u, MEM_RELEASE); };
+    std::unique_ptr<void, decltype(release)> gpuOnlyTitleVa(
+        VirtualAlloc(nullptr, kComputeRootScratchBytes, MEM_RESERVE, PAGE_NOACCESS), release);
+    if (!gpuOnlyTitleVa) return false;
+    const auto titleVa = reinterpret_cast<UINT64>(gpuOnlyTitleVa.get());
+    constexpr UINT64 kNativeOrigin = 768ull;
+    constexpr UINT kWindowBytes = 512u;
+    auto registry = pc_compat::ScarlettResourceAddressRegistry::Create();
+    auto binding = registry->RegisterProjectedBuffer(titleVa, kWindowBytes, native, kNativeOrigin);
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> desktop;
+    if (!binding.Valid() || FAILED(device->CreateCommandAllocator(
+            D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            allocator.Get(), nullptr, IID_PPV_ARGS(&desktop)))) return false;
+    std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> list(
+        new ScarlettCommandList(std::move(desktop), allocator.Get(), false, nullptr), &ScarlettCommandList::Release);
+    if (!list->stream.Initialize(GetScarlettCommandListVTable(false, true, false), 64u)) return false;
+    list->resourceRegistry = registry;
+
+    const UINT64 nativeVa = native->GetGPUVirtualAddress() + kNativeOrigin;
+    const D3D12_INDEX_BUFFER_VIEW indices{titleVa + 4ull, 6u, DXGI_FORMAT_R16_UINT};
+    ScarlettCommandList::SetIndexBufferX(list.get(), &indices);
+    D3D12_INDEX_BUFFER_VIEW resolvedIndices{};
+    ID3D12Resource* nativeIndices = nullptr;
+    if (FAILED(list->recordingStatus) || !translated_gfx_detail::StageTranslatedIndexBuffer(
+            *list, resolvedIndices, &nativeIndices) || nativeIndices != native ||
+        resolvedIndices.BufferLocation != nativeVa + 4ull || resolvedIndices.SizeInBytes != indices.SizeInBytes) return false;
+
+    const D3D12_VERTEX_BUFFER_VIEW vertices{titleVa + 4ull, kWindowBytes, sizeof(UINT32)};
+    ScarlettCommandList::SetVertexBuffersX(list.get(), 0u, 1u, &vertices);
+    pc_compat::translated_shader_cache::TranslatedGraphicsPlan plan{};
+    plan.inputElements.push_back({0u, 0u, DXGI_FORMAT_R32_UINT, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA});
+    std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> resolvedVertices{};
+    UINT first = 0u, count = 0u;
+    if (!translated_gfx_detail::StageTranslatedVertexBuffers(*list, plan, resolvedVertices, first, count) ||
+        first != 0u || count != 1u || resolvedVertices[0].BufferLocation != nativeVa + 4ull ||
+        resolvedVertices[0].SizeInBytes != kWindowBytes - 4u) return false;
+
+    const D3D12_INDEX_BUFFER_VIEW pastEnd{titleVa + kWindowBytes - 2ull, 6u, DXGI_FORMAT_R16_UINT};
+    ScarlettCommandList::SetIndexBufferX(list.get(), &pastEnd);
+    return list->recordingStatus == E_NOINTERFACE;
+}
 
 static bool CheckRegistryRootResolveOptions(
     pc_compat::ScarlettResourceAddressRegistry& registry, UINT64 baseVa, ID3D12Resource* native)
@@ -9882,6 +10003,158 @@ static bool CheckComputeRootUmaFallback(ID3D12Device* device,
     return true;
 }
 
+static int TestProjectedUmaRefresh()
+{
+    using namespace pc_compat;
+    using namespace pc_compat::d3d12_internal;
+    using Microsoft::WRL::ComPtr;
+
+    constexpr UINT64 pageBytes = 4096ull;
+    constexpr UINT64 totalBytes = 3u * pageBytes;
+    constexpr UINT64 nativeA = 2u * pageBytes;
+    constexpr UINT64 nativeB = pageBytes;
+    constexpr UINT32 seed = 0x5A26CAFEu;
+    const auto check = [](bool ok, const char* message) {
+        if (!ok) std::printf("FAIL: PHASE26 projected UMA %s\n", message);
+        return ok;
+    };
+    struct TitlePages {
+        void* memory = VirtualAlloc(nullptr, totalBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        ~TitlePages() { if (memory) VirtualFree(memory, 0u, MEM_RELEASE); }
+    } title;
+    if (!title.memory) return 2;
+    const auto titleA = reinterpret_cast<UINT64>(title.memory);
+    const auto titleB = titleA + pageBytes;
+    const auto titleRetired = titleB + pageBytes;
+    auto* const a = reinterpret_cast<UINT32*>(titleA);
+    auto* const b = reinterpret_cast<UINT32*>(titleB);
+    a[0] = 0xA26A0001u;
+    a[2] = 0xBAADC0DEu; // Stale CPU value at the GPU-owned word.
+    b[0] = 0xB26B0001u;
+    *reinterpret_cast<UINT32*>(titleRetired) = 0xBAADC0DEu;
+
+    ComPtr<ID3D12Device> device;
+    if (!CreateOracleD3D12Device(device)) return 2;
+    const auto makeBuffer = [&](D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES state,
+                                ComPtr<ID3D12Resource>& out) {
+        const D3D12_HEAP_PROPERTIES heap{heapType, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, totalBytes, 1u, 1u, 1u,
+            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            state, nullptr, IID_PPV_ARGS(&out)));
+    };
+    D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+    ComPtr<ID3D12Resource> parent, upload, readback;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12Fence> fence;
+    if (!makeBuffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, parent) ||
+        !makeBuffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, upload) ||
+        !makeBuffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, readback) ||
+        FAILED(device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0u, qd.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&list))) ||
+        FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return 2;
+    struct RefreshCleanup {
+        ID3D12GraphicsCommandList* list;
+        ID3D12Resource* native;
+        ~RefreshCleanup()
+        {
+            ForgetUmaListRefs(list);
+            ForgetUmaRefreshedBuffer(native);
+            GpuWrittenResourceTracker::Instance().ForgetResource(native);
+        }
+    } cleanup{list.Get(), parent.Get()};
+
+    auto registry = ScarlettResourceAddressRegistry::Create();
+    if (!registry) return 2;
+    auto viewA = registry->RegisterProjectedBuffer(titleA, pageBytes, parent.Get(), nativeA);
+    auto viewB = registry->RegisterProjectedBuffer(titleB, pageBytes, parent.Get(), nativeB);
+    auto retired = registry->RegisterProjectedBuffer(titleRetired, pageBytes, parent.Get(), 0ull);
+    if (!viewA.Valid() || !viewB.Valid() || !retired.Valid()) return 2;
+
+    UINT64 fenceValue = 0ull;
+    const auto submit = [&](UmaBufferPrologueUpload* prologue = nullptr) {
+        ID3D12CommandList* lists[]{prologue ? prologue->list.Get() : nullptr, list.Get()};
+        const bool hasPrologue = lists[0] != nullptr;
+        queue->ExecuteCommandLists(hasPrologue ? 2u : 1u, lists + (hasPrologue ? 0u : 1u));
+        if (prologue) FinishUmaBufferPrologueUpload(*prologue, /*nativeExecuted=*/true);
+        ++fenceValue;
+        return SUCCEEDED(queue->Signal(fence.Get(), fenceValue)) &&
+            SUCCEEDED(fence->SetEventOnCompletion(fenceValue, nullptr));
+    };
+    const auto reset = [&]() {
+        return SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr));
+    };
+    void* mapped = nullptr;
+    const D3D12_RANGE noAccess{0u, 0u};
+    const D3D12_RANGE allBytes{0u, totalBytes};
+    if (FAILED(upload->Map(0u, &noAccess, &mapped)) || !mapped) return 2;
+    std::fill_n(static_cast<UINT32*>(mapped), totalBytes / sizeof(UINT32), seed);
+    upload->Unmap(0u, &allBytes);
+    list->CopyBufferRegion(parent.Get(), 0u, upload.Get(), 0u, totalBytes);
+    if (FAILED(list->Close()) || !submit() || !reset()) return 2;
+    // Keep one word of the GPU-written seed owned by the GPU while refreshing
+    // the CPU-owned neighbor in the same guest page.
+    auto& tracker = GpuWrittenResourceTracker::Instance();
+    tracker.MarkWritten(parent.Get(), nativeA + 8u, nativeA + 12u);
+
+    const auto readWords = [&](UINT32 wantA, UINT32 wantB) {
+        if (FAILED(readback->Map(0u, &allBytes, &mapped)) || !mapped) return false;
+        const auto* const words = static_cast<const UINT32*>(mapped);
+        const auto* const outA = words + nativeA / sizeof(UINT32);
+        const auto* const outB = words + nativeB / sizeof(UINT32);
+        const bool ok = words[0] == seed && outA[0] == wantA && outA[1] == 0u &&
+            outA[2] == seed && outB[0] == wantB &&
+            tracker.IsRangeWritten(parent.Get(), nativeA + 8u, sizeof(UINT32));
+        if (!ok) std::printf("  native prefix=%08X A=(%08X %08X %08X) B=%08X\n",
+                             words[0], outA[0], outA[1], outA[2], outB[0]);
+        readback->Unmap(0u, &noAccess);
+        return ok;
+    };
+    std::vector<ComPtr<ID3D12Resource>> transfers;
+    UmaBufferRefreshContext refresh{};
+    refresh.device = device.Get();
+    refresh.resourceRegistry = registry.get();
+    refresh.cmdList = list.Get();
+    refresh.transferResources = &transfers;
+    if (!check(RefreshRegisteredUmaBufferAtVa(refresh, parent.Get(), titleA, pageBytes, viewA.Token()).DidSync(),
+               "immediate projected upload")) return 1;
+    list->CopyBufferRegion(readback.Get(), 0u, parent.Get(), 0u, totalBytes);
+    if (FAILED(list->Close()) || !submit() || !check(readWords(a[0], seed), "immediate GPU readback") || !reset()) return 1;
+    transfers.clear();
+
+    a[0] = 0xA26A0002u;
+    refresh.deferGpuCopyToPrologue = true;
+    refresh.deferSyncToSubmit = true;
+    refresh.listKey = list.Get();
+    refresh.listIdentity = 26021u;
+    refresh.listGeneration = 1u;
+    const auto defer = [&](UINT64 titleVa, UINT64 token) {
+        return RefreshRegisteredUmaBufferAtVa(refresh, parent.Get(), titleVa, pageBytes, token).status ==
+            UmaBufferRefreshStatus::UpToDate;
+    };
+    if (!check(defer(titleA, viewA.Token()) && defer(titleB, viewB.Token()) &&
+               defer(titleRetired, retired.Token()), "record three distinct view tokens")) return 1;
+    const UINT64 retiredToken = retired.Token();
+    static_cast<void>(retired.Reset());
+    auto replacement = registry->RegisterProjectedBuffer(titleRetired, pageBytes, parent.Get(), 0ull);
+    if (!check(replacement.Valid() &&
+               RefreshRegisteredUmaBufferAtVa(refresh, parent.Get(), titleRetired, pageBytes, retiredToken).status ==
+                   UmaBufferRefreshStatus::SkippedInvalid, "reject the replaced token")) return 1;
+    list->CopyBufferRegion(readback.Get(), 0u, parent.Get(), 0u, totalBytes);
+    if (FAILED(list->Close())) return 2;
+    const UmaSubmittedListKey key{list.Get(), refresh.listIdentity};
+    UmaBufferPrologueUpload prologue{};
+    if (!check(SUCCEEDED(PrepareTestUmaPrologueForLists(device.Get(), qd.Type, std::span(&key, 1u), prologue)) &&
+               prologue.copyCount >= 2u, "record both live uploads in the prologue") ||
+        !submit(&prologue) || !check(readWords(a[0], b[0]), "deferred GPU readback")) return 1;
+    std::puts("PASS: PHASE26 projected UMA immediate and deferred uploads preserve native offsets and GPU ownership");
+    return 0;
+}
+
 static int TestPhase26RootRefreshAndOverlappingBufferAliases(bool rootLookupOnly = false)
 {
     using namespace pc_compat::d3d12_internal;
@@ -9901,7 +10174,8 @@ static int TestPhase26RootRefreshAndOverlappingBufferAliases(bool rootLookupOnly
     // 1. Verify ScarlettResourceAddressRegistry::HasOverlappingBufferAlias &
     // CollectOverlappingBufferAliases find the parent pool even when the smaller
     // child buffer is the newest exact-base entry (the bug that dropped aliasCopies).
-    auto makeBuf = [&](UINT64 bytes, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initState) -> ComPtr<ID3D12Resource> {
+    auto makeBuf = [&](UINT64 bytes, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES initState,
+                       D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) -> ComPtr<ID3D12Resource> {
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = heapType;
         D3D12_RESOURCE_DESC rd{};
@@ -9912,6 +10186,7 @@ static int TestPhase26RootRefreshAndOverlappingBufferAliases(bool rootLookupOnly
         rd.MipLevels = 1u;
         rd.SampleDesc.Count = 1u;
         rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        rd.Flags = flags;
         ComPtr<ID3D12Resource> res;
         (void)device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, initState, nullptr, IID_PPV_ARGS(res.GetAddressOf()));
         return res;
@@ -9968,9 +10243,21 @@ static int TestPhase26RootRefreshAndOverlappingBufferAliases(bool rootLookupOnly
         VirtualFree(backingMem, 0u, MEM_RELEASE);
         return 1;
     }
+    auto projectedRootBuf = makeBuf(kComputeRootScratchBytes, D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (!projectedRootBuf || !CheckComputeRootProjections(device.Get(), projectedRootBuf.Get(), childVa)) {
+        VirtualFree(backingMem, 0u, MEM_RELEASE);
+        std::puts("FAIL: PHASE26 Compute Root lost the native projection or crossed its logical window");
+        return 1;
+    }
+    if (!CheckInputAssemblerProjections(device.Get(), projectedRootBuf.Get())) {
+        VirtualFree(backingMem, 0u, MEM_RELEASE);
+        std::puts("FAIL: PHASE26 IA lost the native projection or crossed its logical window");
+        return 1;
+    }
     if (rootLookupOnly) {
         VirtualFree(backingMem, 0u, MEM_RELEASE);
-        std::puts("PASS: Compute Root exact address selection, registry changes and UMA CBV staging");
+        std::puts("PASS: Compute Root exact address selection, Root and IA projections, registry changes and UMA CBV staging");
         return 0;
     }
 
@@ -10547,6 +10834,290 @@ static int TestPhase26MultiWriterAliases()
     return 0;
 }
 
+static int TestProjectedBufferViewPublication()
+{
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    using pc_compat::d3d12_internal::ScarlettDevice;
+    using pc_compat::translated_detail::CreateDefaultBuffer;
+    using pc_compat::translated_detail::MakeTransitionBarrier;
+    using Microsoft::WRL::ComPtr;
+
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12Resource> backing, samples;
+    constexpr UINT kBackingBytes = 128u;
+    constexpr UINT kSampleBytes = 16u;
+    constexpr UINT64 kLogicalBytes = 16u;
+    if (!CreateOracleD3D12Device(device) ||
+        FAILED(CreateDefaultBuffer(device.Get(), kBackingBytes, true, backing)) ||
+        FAILED(CreateDefaultBuffer(device.Get(), kSampleBytes, true, samples))) {
+        std::puts("PROJECTED-VIEW BLOCKED: D3D12 buffer setup");
+        return 2;
+    }
+
+    auto release = [](void* p) { if (p) VirtualFree(p, 0u, MEM_RELEASE); };
+    std::unique_ptr<void, decltype(release)> titleMemory(
+        VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), release);
+    ScarlettDevice writer{};
+    writer.desktop = device;
+    writer.resourceRegistry = pc_compat::ScarlettResourceAddressRegistry::Create();
+    writer.srvBacking = pc_compat::ScarlettSrvBackingResolver::Create(device.Get(), writer.resourceRegistry);
+    writer.descriptors = std::make_shared<Bridge>(device.Get(), writer.resourceRegistry);
+    if (!titleMemory || !writer.resourceRegistry || !writer.srvBacking) return 2;
+    const UINT64 srcTitle = reinterpret_cast<UINT64>(titleMemory.get());
+    const UINT64 dstTitle = srcTitle + 256u;
+    const UINT64 srcAliasTitle = srcTitle + 512u;
+    const UINT64 shortTitle = srcTitle + 768u;
+    auto src = writer.resourceRegistry->RegisterProjectedBuffer(srcTitle, kLogicalBytes, backing.Get(), 32u);
+    auto dst = writer.resourceRegistry->RegisterProjectedBuffer(dstTitle, kLogicalBytes, backing.Get(), 64u);
+    auto srcAlias = writer.resourceRegistry->RegisterProjectedBuffer(srcAliasTitle, kLogicalBytes, backing.Get(), 32u);
+    auto shortView = writer.resourceRegistry->RegisterProjectedBuffer(shortTitle, 8u, backing.Get(), 0u);
+    if (!src.Valid() || !dst.Valid() || !srcAlias.Valid() || !shortView.Valid()) return 2;
+
+    auto& bridge = *writer.descriptors;
+    const UINT increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    constexpr UINT kLogicalSlots = 128u;
+    constexpr UINT kTableSlot = 80u;
+    constexpr UINT kViewCount = 5u;
+    std::array<Bridge::CpuMirrorToken, kLogicalSlots> tokens{};
+    const UINT64 heapTitleBase = reinterpret_cast<UINT64>(tokens.data());
+    Bridge::HeapOptions options{};
+    options.xboxCpu = {heapTitleBase, increment};
+    options.xboxGpu = {heapTitleBase, increment};
+    options.mirrorXboxCpu = true;
+    bridge.SetCpuCopyMirrorEnabled(true);
+    bridge.SetTranslatedHeapLayout(63u, 0u);
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kLogicalSlots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> heap;
+    if (increment != sizeof(Bridge::CpuMirrorToken) ||
+        FAILED(bridge.CreateHeap(heapDesc, options, heap)) || !heap || kTableSlot < heap->DirectVisibleCount()) {
+        std::puts("PROJECTED-VIEW BLOCKED: mirrored overflow heap setup");
+        return 2;
+    }
+    ID3D12Resource* const addresses =
+        bridge.AcquireLiveViewAddressBufferForNativeHeap(heap->NativeVisibleHeap());
+    if (!addresses) return 2;
+
+    const UINT64 tableTitle = heapTitleBase + UINT64{kTableSlot} * increment;
+    const auto writeView = [&](const auto& view, UINT relativeSlot, UINT64 titleVa, UINT64 bytes) {
+        // The GDKX payload puts title VA after the desktop descriptor.
+        static_assert(sizeof(view) == 0x28u);
+        auto resourceInfo = backing->GetDesc();
+        resourceInfo.Width = bytes;
+        std::array<uint8_t, 64u> payload{};
+        std::memcpy(payload.data(), &view, sizeof(view));
+        std::memcpy(payload.data() + 0x28u, &titleVa, sizeof(titleVa));
+        const SIZE_T destination = static_cast<SIZE_T>(tableTitle + UINT64{relativeSlot} * increment);
+        if constexpr (std::is_same_v<std::remove_cvref_t<decltype(view)>, D3D12_SHADER_RESOURCE_VIEW_DESC>) {
+            ScarlettDevice::WriteShaderResourceViewX(&writer, &resourceInfo, payload.data(), destination);
+        } else {
+            ScarlettDevice::WriteUnorderedAccessViewX(&writer, &resourceInfo, payload.data(), destination);
+        }
+    };
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = DXGI_FORMAT_R32_UINT;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Buffer = {1u, 2u, 0u, D3D12_BUFFER_SRV_FLAG_NONE};
+    writeView(srv, 0u, srcTitle + 4u, kLogicalBytes);
+    srv.Format = DXGI_FORMAT_R32_TYPELESS;
+    srv.Buffer = {0u, 4u, 0u, D3D12_BUFFER_SRV_FLAG_RAW};
+    writeView(srv, 1u, srcTitle, kLogicalBytes);
+    writeView(srv, 2u, srcAliasTitle, kLogicalBytes);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = DXGI_FORMAT_R32_UINT;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uav.Buffer = {2u, 2u, 0u, 0ull, D3D12_BUFFER_UAV_FLAG_NONE};
+    writeView(uav, 3u, dstTitle, kLogicalBytes);
+    uav.Format = DXGI_FORMAT_R32_TYPELESS;
+    uav.Buffer = {0u, 4u, 0u, 0ull, D3D12_BUFFER_UAV_FLAG_RAW};
+    writeView(uav, 4u, dstTitle, kLogicalBytes);
+    uav.Buffer.NumElements = 3u;
+    writeView(uav, 5u, shortTitle, 8u);
+    uav.Format = DXGI_FORMAT_UNKNOWN;
+    uav.Buffer = {0u, 1u, 4u, D3D12_UAV_COUNTER_PLACEMENT_ALIGNMENT, D3D12_BUFFER_UAV_FLAG_NONE};
+    writeView(uav, 6u, dstTitle, kLogicalBytes);
+    uav.Format = DXGI_FORMAT_R32_TYPELESS;
+    uav.Buffer = {0u, 1u, 0u, 0ull, D3D12_BUFFER_UAV_FLAG_RAW};
+    writeView(uav, 7u, dstTitle + 4u, kLogicalBytes);
+
+    for (UINT slot = 0u; slot <= 7u; ++slot) {
+        if (!Bridge::IsPendingRawToken(tokens[kTableSlot + slot])) return 1;
+    }
+    for (UINT slot = 5u; slot <= 6u; ++slot) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC invalid{};
+        ComPtr<ID3D12Resource> invalidResource;
+        if (bridge.InspectCpuMirrorUav(tokens[kTableSlot + slot], invalid, invalidResource) !=
+                Bridge::UavMirrorInspection::Unresolved) {
+            std::puts("FAIL: PROJECTED-VIEW accepted a logical overrun or an encoded counter");
+            return 1;
+        }
+    }
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+    ComPtr<Bridge::DynamicTableLease> lease;
+    if (FAILED(bridge.ResolveGpuTableForTranslated(
+            tableTitle, kViewCount, gpu, nullptr, nullptr, nullptr, &lease, true)) ||
+        !lease || lease->Count() != kViewCount || lease->HasUnresolvedSlot() || !lease->UavShadows().empty()) {
+        std::puts("FAIL: PROJECTED-VIEW native projected table resolution");
+        return 1;
+    }
+
+    // The same physical source range can appear under two distinct title addresses.
+    const std::array<uint64_t, kViewCount> expectedVa{srcTitle + 8u, srcTitle, srcAliasTitle, dstTitle + 8u, dstTitle};
+    const std::array<UINT64, kViewCount> expectedToken{src.Token(), src.Token(), srcAlias.Token(), dst.Token(), dst.Token()};
+    const std::array<UINT64, kViewCount> expectedSpan{8ull, kLogicalBytes, kLogicalBytes, 8ull, kLogicalBytes};
+    for (UINT slot = 0u; slot < kViewCount; ++slot) {
+        Bridge::CpuMirrorToken realToken{};
+        UINT64 titleVa = 0ull, projectionToken = 0ull, spanBytes = 0ull;
+        if (!bridge.ResolvePendingRawTokenForExternal(tokens[kTableSlot + slot], realToken) ||
+            !bridge.TryInspectCpuMirrorBufferProjection(realToken, titleVa, projectionToken, spanBytes) ||
+            titleVa != expectedVa[slot] || projectionToken != expectedToken[slot] || spanBytes != expectedSpan[slot]) {
+            std::puts("FAIL: PROJECTED-VIEW mirrored view lost logical address or size");
+            return 1;
+        }
+    }
+
+    // An unaligned writable raw range must copy back exactly the projected bytes.
+    constexpr UINT kShadowSlot = 7u;
+    D3D12_GPU_DESCRIPTOR_HANDLE shadowGpu{};
+    ComPtr<Bridge::DynamicTableLease> shadowLease;
+    if (FAILED(bridge.ResolveGpuTableForTranslated(tableTitle + UINT64{kShadowSlot} * increment,
+            1u, shadowGpu, nullptr, nullptr, nullptr, &shadowLease, true)) ||
+        !shadowLease || shadowLease->HasUnresolvedSlot() || shadowLease->UavShadows().size() != 1u) {
+        std::puts("FAIL: PROJECTED-VIEW missing unaligned UAV range shadow");
+        return 1;
+    }
+    const auto& shadow = shadowLease->UavShadows().front();
+    if (shadow.readOnly || shadow.sourceNativeResource.Get() != backing.Get() ||
+        shadow.srcByteOffset != 68ull || shadow.copyByteSize != 4ull ||
+        shadow.projection.titleVa != dstTitle + 4u || shadow.projection.token != dst.Token()) {
+        std::puts("FAIL: PROJECTED-VIEW unaligned UAV shadow covers the wrong bytes");
+        return 1;
+    }
+
+    static constexpr char readSource[] =
+        "Buffer<uint> typed : register(t0);\n"
+        "ByteAddressBuffer raw : register(t1);\n"
+        "ByteAddressBuffer aliasView : register(t2);\n"
+        "RWByteAddressBuffer output : register(u0);\n"
+        "[numthreads(1,1,1)] void main() {\n"
+        "    output.Store3(0, uint3(typed[0], raw.Load(0), aliasView.Load(0)));\n"
+        "}\n";
+    static constexpr char writeSource[] =
+        "RWBuffer<uint> typed : register(u0);\n"
+        "RWByteAddressBuffer raw : register(u1);\n"
+        "[numthreads(1,1,1)] void main() {\n"
+        "    typed[0] = 0x0C0FFEE0u; raw.Store(0, 0xA55AC33Cu);\n"
+        "}\n";
+    const auto makePipeline = [&](const char* shader, D3D12_DESCRIPTOR_RANGE_TYPE rangeType, UINT count,
+                                  ComPtr<ID3D12RootSignature>& root, ComPtr<ID3D12PipelineState>& pso) {
+        const D3D12_DESCRIPTOR_RANGE range{rangeType, count, 0u, 0u, 0u};
+        D3D12_ROOT_PARAMETER params[2]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[0].DescriptorTable = {1u, &range};
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        const D3D12_ROOT_SIGNATURE_DESC desc{
+            rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ? 2u : 1u, params, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        std::vector<uint8_t> bytecode;
+        if (!CompileOracleCs50(shader, bytecode) || !SerializeOracleRootSignature(device.Get(), desc, root)) return false;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+        psoDesc.pRootSignature = root.Get();
+        psoDesc.CS = {bytecode.data(), bytecode.size()};
+        return SUCCEEDED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso)));
+    };
+    ComPtr<ID3D12RootSignature> readerRoot, writerRoot;
+    ComPtr<ID3D12PipelineState> readerPso, writerPso;
+    if (!makePipeline(readSource, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3u, readerRoot, readerPso) ||
+        !makePipeline(writeSource, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2u, writerRoot, writerPso)) return 2;
+
+    constexpr UINT kReadbackBytes = kBackingBytes + kSampleBytes + kViewCount * sizeof(uint64_t);
+    const auto makeTransfer = [&](D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state, UINT bytes,
+                                  ComPtr<ID3D12Resource>& resource) {
+        D3D12_HEAP_PROPERTIES props{};
+        props.Type = type;
+        props.CreationNodeMask = props.VisibleNodeMask = 1u;
+        auto desc = backing->GetDesc();
+        desc.Width = bytes;
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        return SUCCEEDED(device->CreateCommittedResource(
+            &props, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&resource)));
+    };
+    const D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    ComPtr<ID3D12Resource> upload, readback;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    if (!makeTransfer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, kBackingBytes, upload) ||
+        !makeTransfer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, kReadbackBytes, readback) ||
+        FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), readerPso.Get(),
+            IID_PPV_ARGS(&list))) || FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+        return 2;
+    }
+    std::array<uint32_t, kBackingBytes / sizeof(uint32_t)> expected{};
+    for (UINT i = 0; i < expected.size(); ++i) expected[i] = 0xa0010000u + i;
+    const std::array<uint32_t, 3u> expectedSamples{expected[10], expected[8], expected[8]};
+    void* mapped = nullptr;
+    const D3D12_RANGE noRead{}, backingRange{0u, kBackingBytes};
+    if (FAILED(upload->Map(0u, &noRead, &mapped)) || !mapped) return 2;
+    std::memcpy(mapped, expected.data(), kBackingBytes);
+    upload->Unmap(0u, &backingRange);
+    expected[16] = 0xA55AC33Cu;
+    expected[18] = 0x0C0FFEE0u;
+
+    const auto transition = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+        const auto barrier = MakeTransitionBarrier(resource, before, after);
+        list->ResourceBarrier(1u, &barrier);
+    };
+    transition(backing.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    list->CopyBufferRegion(backing.Get(), 0u, upload.Get(), 0u, kBackingBytes);
+    transition(backing.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    transition(samples.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12DescriptorHeap* const heaps[]{heap->NativeVisibleHeap()};
+    list->SetDescriptorHeaps(1u, heaps);
+    list->SetComputeRootSignature(readerRoot.Get());
+    list->SetComputeRootDescriptorTable(0u, gpu);
+    list->SetComputeRootUnorderedAccessView(1u, samples->GetGPUVirtualAddress());
+    list->Dispatch(1u, 1u, 1u);
+    transition(backing.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    list->SetPipelineState(writerPso.Get());
+    list->SetComputeRootSignature(writerRoot.Get());
+    list->SetComputeRootDescriptorTable(0u, {gpu.ptr + UINT64{3u} * increment});
+    list->Dispatch(1u, 1u, 1u);
+    transition(backing.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    transition(samples.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->CopyBufferRegion(readback.Get(), 0u, backing.Get(), 0u, kBackingBytes);
+    list->CopyBufferRegion(readback.Get(), kBackingBytes, samples.Get(), 0u, sizeof(expectedSamples));
+    list->CopyBufferRegion(readback.Get(), kBackingBytes + kSampleBytes, addresses,
+        UINT64{lease->BaseIndex()} * sizeof(uint64_t), sizeof(expectedVa));
+    if (FAILED(list->Close())) return 2;
+    HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!done) return 2;
+    ID3D12CommandList* const lists[]{list.Get()};
+    queue->ExecuteCommandLists(1u, lists);
+    const bool completed = SUCCEEDED(queue->Signal(fence.Get(), 1ull)) &&
+        SUCCEEDED(fence->SetEventOnCompletion(1ull, done)) && WaitForSingleObject(done, 5000u) == WAIT_OBJECT_0;
+    CloseHandle(done);
+    if (!completed || FAILED(device->GetDeviceRemovedReason())) return 1;
+    const D3D12_RANGE read{0u, kReadbackBytes};
+    mapped = nullptr;
+    if (FAILED(readback->Map(0u, &read, &mapped)) || !mapped) return 2;
+    const auto* bytes = static_cast<const uint8_t*>(mapped);
+    const bool backingMatch = std::memcmp(bytes, expected.data(), kBackingBytes) == 0;
+    const bool samplesMatch = std::memcmp(bytes + kBackingBytes, expectedSamples.data(), sizeof(expectedSamples)) == 0;
+    const bool addressesMatch = std::memcmp(bytes + kBackingBytes + kSampleBytes, expectedVa.data(), sizeof(expectedVa)) == 0;
+    readback->Unmap(0u, &noRead);
+    if (!backingMatch || !samplesMatch || !addressesMatch) {
+        std::printf("FAIL: PROJECTED-VIEW GPU backing=%d samples=%d title addresses=%d\n",
+            backingMatch, samplesMatch, addressesMatch);
+        return 1;
+    }
+    std::puts("PASS: projected typed/RAW title views preserve native byte ranges and distinct title addresses");
+    return 0;
+}
+
 static int TestMirroredEagerStridePublication()
 {
     using Bridge = pc_compat::ScarlettDescriptorBridge;
@@ -11091,6 +11662,8 @@ int main(int argc, char** argv)
         return TestMirroredRawUavTailAliasing();
     if (argc == 2 && std::strcmp(argv[1], "--eager-stride-publication") == 0)
         return TestMirroredEagerStridePublication();
+    if (argc == 2 && std::strcmp(argv[1], "--projected-buffer-view") == 0)
+        return TestProjectedBufferViewPublication();
     if (argc == 2 && std::strcmp(argv[1], "--quad-sample-mask") == 0) return TestUniformQuadSampleMask();
     if (argc == 2 && std::strcmp(argv[1], "--mirror-write-watch") == 0)
         return TestMirroredHeapWriteWatchRecovery();
@@ -11100,6 +11673,7 @@ int main(int argc, char** argv)
         const int binding = TestNativeBackingRetirement();
         return binding == 0 ? TestNativeSlotSubmissionRetirement() : binding;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--projected-uma") == 0) return TestProjectedUmaRefresh();
     if (argc == 2 && std::strcmp(argv[1], "--arena-retirement") == 0)
         return TestNativeSlotSubmissionRetirement(true);
     if (argc == 2 && std::strcmp(argv[1], "--physical-srv") == 0) return TestPhysicalSrvBacking();
@@ -11156,6 +11730,7 @@ int main(int argc, char** argv)
     const int phase19 = TestPhase19TokenInspectCacheAndRoBackoff();
     const int phase20 = TestPhase20MirrorRoUnarmedFastSkipAndMutation();
     const int phase21 = TestPhase21WbAvx2HashAndMirrorFastPath();
+    if (const int projectedUma = TestProjectedUmaRefresh(); projectedUma != 0) return projectedUma;
     const int phase26 = TestPhase26RootRefreshAndOverlappingBufferAliases();
     const int multiAlias = TestPhase26MultiWriterAliases();
     if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0 || phase6b != 0 || phase7aRing != 0 || phase7aDs != 0 || phase9aGpu != 0 || phase10aRo != 0 || phase11aRoot != 0 || phase12a != 0 || phase13a != 0 || phase14 != 0 || phase16 != 0 || phase17 != 0 || phase18 != 0 || phase19 != 0 || phase20 != 0 || phase21 != 0 || phase26 != 0) {
@@ -11166,6 +11741,7 @@ int main(int argc, char** argv)
     if (multiAlias != 0) return multiAlias;
     if (const int rawUavTail = TestMirroredRawUavTailAliasing(); rawUavTail != 0) return rawUavTail;
     if (const int eagerStride = TestMirroredEagerStridePublication(); eagerStride != 0) return eagerStride;
+    if (const int projectedView = TestProjectedBufferViewPublication(); projectedView != 0) return projectedView;
     std::puts("PASS: binding/UMA coherency, span coalescing, graphics scans, and post-dispatch UAV barriers");
     return 0;
 }

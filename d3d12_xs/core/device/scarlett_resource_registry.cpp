@@ -889,6 +889,7 @@ void ScarlettResourceAddressRegistry::FillSpanMetadata(
         static_cast<UINT64>(reinterpret_cast<uintptr_t>(entry.proxy)),
         entry.desc, entry.scarlettDesc, exactBase, entry.native != nullptr, entry.proxy != nullptr};
     out.nativeBaseOffset = entry.nativeBaseOffset;
+    out.isProjectedBuffer = entry.isProjectedBuffer;
 }
 
 bool ScarlettResourceAddressRegistry::TryFillResolved(
@@ -919,6 +920,7 @@ bool ScarlettResourceAddressRegistry::TryFillResolved(
     out.scarlettDesc = entry.scarlettDesc;
     out.token = entry.token;
     out.nativeBaseOffset = entry.nativeBaseOffset;
+    out.isProjectedBuffer = entry.isProjectedBuffer;
     return true;
 }
 
@@ -1894,14 +1896,56 @@ void ScarlettResourceAddressRegistry::FillNativeSpanMetadataLocked(
     }
 }
 
-bool ScarlettResourceAddressRegistry::TryPeekBufferMetadataAtAddress(
-    const ID3D12Resource* native, UINT64 address, SpanMetadata& out) const noexcept
+bool ScarlettResourceAddressRegistry::TryPeekUnprojectedBufferMetadata(
+    const ID3D12Resource* native, SpanMetadata& out) const noexcept
 {
     if (!TryPeekByNativeMetadata(native, out) || out.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
         out = {};
         return false;
     }
-    if (!out.hasOtherNativeBindings || address == out.baseAddress) {
+    if (!out.isProjectedBuffer) return true;
+
+    ScopedReadLock lock(sync_->stripes[ThreadLocalCache::ThreadStripeIndex()]);
+    const auto found = entriesByNative_.find(const_cast<ID3D12Resource*>(native));
+    const Entry* best = nullptr;
+    if (found != entriesByNative_.end()) {
+        for (const auto* entry : found->second.entries) {
+            if (entry->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !entry->isProjectedBuffer &&
+                (!best || entry->token > best->token)) best = entry;
+        }
+    }
+    if (!best) {
+        out = {};
+        return false;
+    }
+    FillNativeSpanMetadataLocked(*best, out);
+    return true;
+}
+
+bool ScarlettResourceAddressRegistry::TryPeekBufferMetadataAtAddress(
+    const ID3D12Resource* native, UINT64 address, SpanMetadata& out, UINT64 expectedBindingToken) const noexcept
+{
+    if (!TryPeekByNativeMetadata(native, out) || out.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        out = {};
+        return false;
+    }
+    if (expectedBindingToken != 0ull && out.token != expectedBindingToken) {
+        ScopedReadLock lock(sync_->stripes[ThreadLocalCache::ThreadStripeIndex()]);
+        const auto found = entriesByToken_.find(expectedBindingToken);
+        if (found != entriesByToken_.end()) {
+            const auto& entry = found->second;
+            if (entry.native == native && entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+                address >= entry.baseAddress && address - entry.baseAddress < entry.backingBytes) {
+                FillNativeSpanMetadataLocked(entry, out);
+                out.offset = address - entry.baseAddress;
+                out.exactBase = out.offset == 0ull;
+                return true;
+            }
+        }
+        out = {};
+        return false;
+    }
+    if (!out.hasOtherNativeBindings || address == out.baseAddress || expectedBindingToken != 0ull) {
         if (address >= out.baseAddress && address - out.baseAddress < out.backingBytes) {
             out.offset = address - out.baseAddress;
             out.exactBase = out.offset == 0ull;

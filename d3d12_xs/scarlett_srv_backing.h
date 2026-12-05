@@ -75,6 +75,8 @@ struct DecodedBufferMeta {
     UINT flags = 0u;
     UINT64 resolvedOffset = 0u;
     bool isTaggedFallback = false;
+    UINT64 projectedTitleVa = 0ull;
+    UINT64 projectionToken = 0ull;
 };
 
 struct DeferredUmaTextureDesc {

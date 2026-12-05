@@ -86,10 +86,21 @@ bool RefreshBufferShadowSource(
 {
     auto* const source = shadow.sourceNativeResource.Get();
     ScarlettResourceAddressRegistry::SpanMetadata metadata{};
-    if (!copyBytes || !source || !context.resourceRegistry ||
-        !context.resourceRegistry->TryPeekByNativeMetadata(source, metadata) ||
-        !metadata.baseAddress || shadow.srcByteOffset >= metadata.backingBytes ||
-        shadow.srcByteOffset > UINT64_MAX - metadata.baseAddress) {
+    if (!copyBytes || !source || !context.resourceRegistry) return false;
+    UINT64 titleOffset = shadow.srcByteOffset;
+    if (shadow.projection.token) {
+        // The descriptor lease identifies the original title window even if
+        // this native resource has been registered at several title addresses.
+        if (!context.resourceRegistry->TryPeekBufferMetadataAtAddress(
+                source, shadow.projection.titleVa, metadata, shadow.projection.token) ||
+            !metadata.isProjectedBuffer || metadata.nativeBaseOffset > shadow.srcByteOffset ||
+            metadata.offset != shadow.srcByteOffset - metadata.nativeBaseOffset) return false;
+        titleOffset = metadata.offset;
+    } else if (!context.resourceRegistry->TryPeekUnprojectedBufferMetadata(source, metadata)) {
+        return false;
+    }
+    if (!metadata.baseAddress || titleOffset >= metadata.backingBytes ||
+        titleOffset > UINT64_MAX - metadata.baseAddress) {
         return false;
     }
     constexpr UINT64 kGiantSharedPoolBytes = 64ull * 1024ull * 1024ull;
@@ -99,7 +110,8 @@ bool RefreshBufferShadowSource(
     }
     // The refresher subtracts GPU-owned bytes before recording an upload.
     const auto res = RefreshUmaBufferRange(context, source, metadata.baseAddress, metadata.backingBytes,
-        shadow.srcByteOffset, (std::min)(copyBytes, metadata.backingBytes - shadow.srcByteOffset), metadata.token);
+        titleOffset, (std::min)(copyBytes, metadata.backingBytes - titleOffset), metadata.token,
+        metadata.nativeBaseOffset, metadata.isProjectedBuffer);
     return res.DidSync();
 }
 
@@ -552,16 +564,6 @@ UINT_PTR ResolveCallerRvaCached(void* caller) noexcept
     }
     return rva;
 }
-bool CanSatisfyComputeBufferParam(
-    D3D12_ROOT_PARAMETER_TYPE paramType,
-    const D3D12_RESOURCE_DESC& desc,
-    UINT64 offset,
-    UINT64 backingBytes) noexcept
-{
-    // Compute CBVs can be staged from a short remaining source range.
-    return binding_common::CanBindRootBuffer(paramType, desc, offset, backingBytes, 1ull);
-}
-
 bool ResolveComputeRootGpuVa(
     void* context,
     UINT64 titleVa,
@@ -574,28 +576,35 @@ bool ResolveComputeRootGpuVa(
         return false;
     }
 
+    const UINT64 registryId = ctx->registry ? ctx->registry->RegistryId() : 0ull;
     const UINT64 registryEpoch = ctx->registry ? ctx->registry->MutationEpoch() : 0ull;
-    if (ctx->registryEpoch != registryEpoch) {
+    if (ctx->registryId != registryId || ctx->registryEpoch != registryEpoch) {
         ctx->nativeMicroCache = {};
         ctx->nativeMicroCount = 0u;
+        ctx->registryId = registryId;
         ctx->registryEpoch = registryEpoch;
     }
 
     const auto bindNative = [&](ComPtr<ID3D12Resource> resource, const D3D12_RESOURCE_DESC& desc,
-                                UINT64 offset, UINT64 remainingBytes, D3D12_GPU_VIRTUAL_ADDRESS gpuVa) noexcept {
+                                UINT64 offset, UINT64 remainingBytes, D3D12_GPU_VIRTUAL_ADDRESS gpuVa,
+                                UINT64 projectionToken) noexcept {
         out.resource = std::move(resource);
         out.desc = desc;
         out.remainingBytes = remainingBytes;
         out.gpuVirtualAddress = gpuVa;
-        if (paramType == D3D12_ROOT_PARAMETER_TYPE_CBV) {
-            (void)TryStageNativeRootCbv(ctx->desktopDevice, titleVa, paramType, out);
-        } else {
+        out.hasProjectedBinding = projectionToken != 0ull;
+        const bool isCbv = paramType == D3D12_ROOT_PARAMETER_TYPE_CBV;
+        const bool staged = isCbv && TryStageNativeRootCbv(ctx->desktopDevice, titleVa, paramType, out);
+        if (!isCbv || (projectionToken && !staged)) {
             UmaBufferRefreshContext refreshCtx{};
             FillComputeRootRefreshContext(ctx, refreshCtx);
-            (void)RefreshRegisteredUmaBufferAtVa(refreshCtx, out.resource.Get(), titleVa, remainingBytes);
+            constexpr UINT64 kMaxCbvBytes = UINT64{D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT} * 4ull * sizeof(UINT32);
+            const UINT64 refreshBytes = isCbv ? (std::min)(remainingBytes, kMaxCbvBytes) : remainingBytes;
+            (void)RefreshRegisteredUmaBufferAtVa(
+                refreshCtx, out.resource.Get(), titleVa, refreshBytes, projectionToken);
             if (paramType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
                 pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
-                    out.resource.Get(), offset, desc.Width);
+                    out.resource.Get(), offset, offset + remainingBytes);
             }
         }
         return true;
@@ -607,11 +616,12 @@ bool ResolveComputeRootGpuVa(
     for (UINT mi = 0u; canUseRegistryCache && mi < ctx->nativeMicroCount; ++mi) {
         const auto& m = ctx->nativeMicroCache[mi];
         if (m.titleVa == titleVa && m.paramType == paramType) {
-            return bindNative(m.resource, m.desc, m.resourceOffset, m.remainingBytes, m.gpuVa);
+            return bindNative(m.resource, m.desc, m.resourceOffset, m.remainingBytes, m.gpuVa, m.projectionToken);
         }
     }
 
     auto tryUmaPoolFallback = [&]() noexcept -> bool {
+        if (out.hasProjectedBinding) return false;
         out = {};
         if (!ctx->umaPool ||
             (paramType != D3D12_ROOT_PARAMETER_TYPE_UAV &&
@@ -673,13 +683,13 @@ bool ResolveComputeRootGpuVa(
     const uint64_t vaOptKey = MakeBindingDecisionKey(
         BindingDecisionDomain::ComputeRootVaClass,
         titleVa,
-        (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ctx->registry)) << 4u) ^
-            static_cast<uint64_t>(static_cast<UINT>(paramType)));
+        (registryId << 4u) ^ static_cast<uint64_t>(paramType));
     uint32_t cachedVaDecision = 0u;
     const bool hasCachedVaDecision = canUseRegistryCache &&
         optCache.TryGetWithGeneration(vaOptKey, regEpochGen, cachedVaDecision);
     const auto rememberVaDecision = [&](uint32_t decision) noexcept {
-        if (canUseRegistryCache && ctx->registry->MutationEpoch() == registryEpoch) {
+        if (canUseRegistryCache && ctx->registry->MutationEpoch() == registryEpoch &&
+            (!out.hasProjectedBinding || decision != kRootVaDecision_RouteToUmaPool)) {
             optCache.Put(vaOptKey, decision, regEpochGen);
         }
     };
@@ -687,6 +697,11 @@ bool ResolveComputeRootGpuVa(
         return tryUmaPoolFallback();
     }
 
+    // Compute CBVs can be staged from a short remaining source range.
+    const auto canBind = [paramType](const auto& entry) noexcept {
+        return binding_common::CanBindRootBuffer(
+            paramType, entry.desc, entry.offset, entry.backingBytes, 1ull, entry.nativeBaseOffset);
+    };
     pc_compat::ScarlettResourceAddressRegistry::ResolveOptions resolveOpts{};
     resolveOpts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     resolveOpts.includeNative = true;
@@ -697,8 +712,9 @@ bool ResolveComputeRootGpuVa(
     } else {
         // Zero-lock, zero-AddRef/Release TLS pre-filter before acquiring registry lock.
         pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
-        if (!ctx->registry->TryPeekAnyMetadata(titleVa, meta, D3D12_RESOURCE_DIMENSION_BUFFER) ||
-            !CanSatisfyComputeBufferParam(paramType, meta.desc, meta.offset, meta.backingBytes)) {
+        const bool found = ctx->registry->TryPeekAnyMetadata(titleVa, meta, D3D12_RESOURCE_DIMENSION_BUFFER);
+        out.hasProjectedBinding = found && meta.isProjectedBuffer;
+        if (!found || !canBind(meta)) {
             rememberVaDecision(kRootVaDecision_RouteToUmaPool);
             return tryUmaPoolFallback();
         }
@@ -706,8 +722,9 @@ bool ResolveComputeRootGpuVa(
     }
 
     pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
-    if (!ctx->registry->ResolveAny(titleVa, resolved, resolveOpts) ||
-        !CanSatisfyComputeBufferParam(paramType, resolved.desc, resolved.offset, resolved.backingBytes)) {
+    const bool found = ctx->registry->ResolveAny(titleVa, resolved, resolveOpts);
+    out.hasProjectedBinding |= found && resolved.isProjectedBuffer;
+    if (!found || !canBind(resolved)) {
         rememberVaDecision(kRootVaDecision_RouteToUmaPool);
         return tryUmaPoolFallback();
     }
@@ -724,34 +741,32 @@ bool ResolveComputeRootGpuVa(
         rememberVaDecision(kRootVaDecision_RouteToUmaPool);
         return tryUmaPoolFallback();
     }
-    if (!CanSatisfyComputeBufferParam(paramType, resolved.desc, resolved.offset, resolved.backingBytes)) {
+    if (!canBind(resolved)) {
         rememberVaDecision(kRootVaDecision_RouteToUmaPool);
         return tryUmaPoolFallback();
     }
+    const UINT64 nativeOffset = resolved.nativeBaseOffset + resolved.offset;
     const D3D12_GPU_VIRTUAL_ADDRESS baseGpuVa = resolved.native->GetGPUVirtualAddress();
-    if (baseGpuVa == 0ull || resolved.offset >= resolved.desc.Width) {
+    if (baseGpuVa == 0ull || nativeOffset > UINT64_MAX - baseGpuVa) {
         rememberVaDecision(kRootVaDecision_RouteToUmaPool);
         return tryUmaPoolFallback();
     }
     const UINT64 remainingBytes = binding_common::RootBufferRemaining(
-        resolved.desc, resolved.offset, resolved.backingBytes);
-    if (remainingBytes == 0ull) {
-        rememberVaDecision(kRootVaDecision_RouteToUmaPool);
-        return tryUmaPoolFallback();
-    }
+        resolved.desc, resolved.offset, resolved.backingBytes, resolved.nativeBaseOffset);
     const uint32_t nativeDecision = usedProxy
         ? kRootVaDecision_NativeProxy
         : kRootVaDecision_NativeDirect;
     if (!hasCachedVaDecision || cachedVaDecision != nativeDecision) {
         rememberVaDecision(nativeDecision);
     }
-    const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = baseGpuVa + resolved.offset;
+    const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = baseGpuVa + nativeOffset;
+    const UINT64 projectionToken = resolved.isProjectedBuffer ? resolved.token : 0ull;
     if (canUseRegistryCache && ctx->nativeMicroCount < ctx->nativeMicroCache.size() &&
         ctx->registry->MutationEpoch() == registryEpoch) {
         ctx->nativeMicroCache[ctx->nativeMicroCount++] = ComputeRootVaResolveContext::NativeRootMicroEntry{
-            titleVa, paramType, resolved.offset, remainingBytes, gpuVa, resolved.desc, resolved.native};
+            titleVa, paramType, nativeOffset, remainingBytes, gpuVa, resolved.desc, resolved.native, projectionToken};
     }
-    return bindNative(std::move(resolved.native), resolved.desc, resolved.offset, remainingBytes, gpuVa);
+    return bindNative(std::move(resolved.native), resolved.desc, nativeOffset, remainingBytes, gpuVa, projectionToken);
 }
 
 void FormatComputeShaderHash32(
@@ -918,6 +933,15 @@ bool ResolveTableViewTitleVaFromHandle(
     using Bridge = pc_compat::ScarlettDescriptorBridge;
     const UINT64 descIdx = static_cast<UINT64>(dwordOffset / 8u);
     const Bridge* const descriptors = self->descriptors.get();
+    const auto resolveProjection = [&](UINT64 titleVa, UINT64 token, UINT64 viewBytes) noexcept {
+        pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
+        if (!self->resourceRegistry || !viewBytes ||
+            !self->resourceRegistry->TryPeekAnyMetadata(titleVa, meta, D3D12_RESOURCE_DIMENSION_BUFFER) ||
+            !meta.isProjectedBuffer || meta.token != token || meta.offset >= meta.backingBytes) return false;
+        outTitleVa = titleVa;
+        if (outSpanBytes) *outSpanBytes = (std::min)(viewBytes, meta.backingBytes - meta.offset);
+        return true;
+    };
 
     Bridge::CpuMirrorToken tok{};
     if (CopyTitleTableBytes(
@@ -957,9 +981,26 @@ bool ResolveTableViewTitleVaFromHandle(
                         outTitleVa = matRes.deferredUmaTex.titleAddr;
                         return true;
                     }
+                    if (matRes.projectionToken) {
+                        UINT64 viewBytes = matRes.uavShadow.copyByteSize;
+                        if (!viewBytes && matRes.isUav && matRes.uavDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+                            const auto& desc = matRes.uavDesc;
+                            viewBytes = UINT64{desc.Buffer.NumElements} * BufferViewElementBytesFromFormat(
+                                desc.Format, desc.Buffer.StructureByteStride,
+                                (desc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0);
+                        } else if (!viewBytes && !matRes.isUav && matRes.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+                            const auto& desc = matRes.srvDesc;
+                            viewBytes = UINT64{desc.Buffer.NumElements} * BufferViewElementBytesFromFormat(
+                                desc.Format, desc.Buffer.StructureByteStride,
+                                (desc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0);
+                        }
+                        return resolveProjection(matRes.knownTitleVa, matRes.projectionToken, viewBytes);
+                    }
                     if (matRes.resource && self->resourceRegistry) {
                         pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
                         if (self->resourceRegistry->TryPeekByNativeMetadata(matRes.resource.Get(), meta) &&
+                            (!meta.isProjectedBuffer || self->resourceRegistry->TryPeekUnprojectedBufferMetadata(
+                                matRes.resource.Get(), meta)) &&
                             meta.baseAddress != 0ull) {
                             UINT64 byteOff = 0ull;
                             UINT64 viewBytes = 0ull;
@@ -996,6 +1037,11 @@ bool ResolveTableViewTitleVaFromHandle(
                 const bool isUav = effectiveKind == Bridge::kCpuMirrorKindUav ||
                                    effectiveKind == Bridge::kCpuMirrorKindLazyUav;
                 if (outUav) *outUav = isUav;
+                UINT64 projectedTitle = 0ull, projectionToken = 0ull, projectedSpan = 0ull;
+                if (descriptors->TryInspectCpuMirrorBufferProjection(
+                        effectiveTok, projectedTitle, projectionToken, projectedSpan)) {
+                    return resolveProjection(projectedTitle, projectionToken, projectedSpan);
+                }
                 D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
                 D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
                 ComPtr<ID3D12Resource> resource;
@@ -1007,6 +1053,8 @@ bool ResolveTableViewTitleVaFromHandle(
                 if (resource) {
                     pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
                     if (self->resourceRegistry->TryPeekByNativeMetadata(resource.Get(), meta) &&
+                        (!meta.isProjectedBuffer || self->resourceRegistry->TryPeekUnprojectedBufferMetadata(
+                            resource.Get(), meta)) &&
                         meta.baseAddress != 0ull) {
                         UINT64 byteOff = 0ull;
                         UINT64 viewBytes = 0ull;
@@ -1056,13 +1104,11 @@ UINT64 ResolveWrittenAddressWindowBytes(
         pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
         if (self->resourceRegistry->TryPeekAnyMetadata(
                 titleVa, meta, D3D12_RESOURCE_DIMENSION_BUFFER)) {
-            const UINT64 totalBytes = (meta.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-                                       meta.desc.Width > 0ull)
-                ? (meta.backingBytes > 0ull ? (std::min)(meta.backingBytes, meta.desc.Width) : meta.desc.Width)
-                : meta.backingBytes;
-            if (totalBytes > meta.offset) {
-                return totalBytes - meta.offset;
+            if (meta.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && meta.desc.Width > 0ull) {
+                return binding_common::RootBufferRemaining(
+                    meta.desc, meta.offset, meta.backingBytes, meta.nativeBaseOffset);
             }
+            return meta.backingBytes > meta.offset ? meta.backingBytes - meta.offset : 0ull;
         }
     }
     return 0ull;

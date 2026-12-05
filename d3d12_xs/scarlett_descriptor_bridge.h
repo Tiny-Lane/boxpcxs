@@ -334,6 +334,12 @@ private:
         }
     };
 
+    struct BufferViewProjection {
+        UINT64 titleVa;
+        UINT64 token;
+        bool operator==(const BufferViewProjection&) const noexcept = default;
+    };
+
     struct NativeView {
         CbvSnapshotPtr cbvSnapshot;
         ComPtr<ID3D12Resource> resource;
@@ -350,6 +356,7 @@ private:
         UINT cbvTitleSize = 0u;
         uint64_t cbvContentHash = 0ull;
         uint64_t viewAddressSourceOffset = UINT64_MAX;
+        BufferViewProjection projection{};
         CachedTitleVaSlot cachedTitleVa{};
         bool unordered = false;
         bool isBindlessUmaCandidate = false;
@@ -466,6 +473,7 @@ public:
         UINT64 copyByteSize = 0ull;
         bool readOnly = false;
         bool rawTwin = false;
+        BufferViewProjection projection{};
     };
 
     static UavShadowEntry BuildBufferRangeShadowEntry(
@@ -473,7 +481,7 @@ public:
         ID3D12Resource* sourceNativeResource,
         UINT64 srcByteOffset,
         UINT64 copyByteSize,
-        bool readOnly) noexcept
+        bool readOnly, BufferViewProjection projection = {}) noexcept
     {
         UavShadowEntry entry{};
         entry.shadowResource = std::move(shadowResource);
@@ -481,7 +489,16 @@ public:
         entry.srcByteOffset = srcByteOffset;
         entry.copyByteSize = copyByteSize;
         entry.readOnly = readOnly;
+        entry.projection = projection;
         return entry;
+    }
+
+    static void SetRawTwinShadowProjection(
+        UavShadowEntry& rawTwin, const UavShadowEntry& primaryShadow, BufferViewProjection projection) noexcept
+    {
+        if (rawTwin.shadowResource && rawTwin.sourceNativeResource.Get() != primaryShadow.shadowResource.Get()) {
+            rawTwin.projection = projection;
+        }
     }
 
     static UavShadowEntry BuildTextureOrBufferUavShadowEntry(
@@ -540,11 +557,12 @@ public:
         UINT encodedStride = 0u;
         UINT64 umaFallbackBufTitleVa = 0ull;
         UINT64 knownTitleVa = 0ull;
+        UINT64 projectionToken = 0ull;
         CpuMirrorToken resolvedMirrorToken{};
         UavShadowEntry uavShadow{};
     };
 
-    HRESULT WriteDecodedBufferShaderResourceView(
+    HRESULT WriteDecodedBufferView(
         const PendingRawMaterializeResult& result, D3D12_CPU_DESCRIPTOR_HANDLE dest);
 
     using PendingRawMaterializeFn = bool (*)(
@@ -584,6 +602,10 @@ public:
     UavMirrorInspection InspectCpuMirrorUav(const CpuMirrorToken& token,
         D3D12_UNORDERED_ACCESS_VIEW_DESC& desc, ComPtr<ID3D12Resource>& resource,
         bool* mayHaveCounter = nullptr) const noexcept;
+
+    // Inspect the logical buffer range of an already published mirror record.
+    bool TryInspectCpuMirrorBufferProjection(const CpuMirrorToken& token, UINT64& outTitleVa,
+        UINT64& outProjectionToken, UINT64& outSpanBytes) const noexcept;
 
     // Fast buffer-only inspection for UMA buffer refresh paths. Never triggers
     // synchronous texture materialization or deferred texture locks, and never
@@ -2536,7 +2558,8 @@ private:
     template<class Desc>
     HRESULT WriteTrackedViewImpl(const Span& span,
                                  ID3D12Resource* resource, ID3D12Resource* counter, const Desc* desc,
-                                 UavShadowEntry shadow, UINT encodedStrideOverride);
+                                 UavShadowEntry shadow, UINT encodedStrideOverride,
+                                 BufferViewProjection projection);
 
     HRESULT WriteLooseSrv(D3D12_CPU_DESCRIPTOR_HANDLE dest, ID3D12Resource* resource,
                           const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
@@ -3084,6 +3107,7 @@ private:
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
         D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
         UavShadowEntry uavShadow{};
+        BufferViewProjection projection{};
         uint64_t contentHash = 0ull;
         uint32_t generation = 0u;
         uint32_t encodedStride = 0u;
@@ -3161,6 +3185,7 @@ private:
         std::array<uint8_t, 96u> descBytes{};
         uint32_t descLen = 0u;
         uint32_t eagerEncodedStride = 0u;
+        BufferViewProjection projection{};
 
         bool operator==(const MirrorViewKey& other) const noexcept
         {
@@ -3169,6 +3194,7 @@ private:
                    primaryPtr == other.primaryPtr &&
                    counterPtr == other.counterPtr &&
                    eagerEncodedStride == other.eagerEncodedStride &&
+                   projection == other.projection &&
                    descLen == other.descLen &&
                    (descLen == 0u || std::memcmp(descBytes.data(), other.descBytes.data(), descLen) == 0);
         }
@@ -3612,7 +3638,8 @@ private:
                               const UavShadowEntry* uavShadow = nullptr,
                               bool referencedByPendingRaw = false,
                               UINT64 umaFallbackBufTitleVa = 0ull,
-                              UINT64 initialTitleVa = 0ull) const noexcept;
+                              UINT64 initialTitleVa = 0ull,
+                              UINT64 projectionToken = 0ull) const noexcept;
 
     bool InternUavMirrorToken(ID3D12Resource* resource,
                               ID3D12Resource* counter,
@@ -3621,7 +3648,8 @@ private:
                               CpuMirrorToken& outToken,
                               const UavShadowEntry* uavShadow = nullptr,
                               bool referencedByPendingRaw = false,
-                              UINT64 initialTitleVa = 0ull) const noexcept;
+                              UINT64 initialTitleVa = 0ull,
+                              UINT64 projectionToken = 0ull) const noexcept;
 
     bool InternLazySrvMirrorToken(const std::shared_ptr<ScarlettResourceLazyHandle>& lazyHandle,
                                   const D3D12_SHADER_RESOURCE_VIEW_DESC* rawDesc,
@@ -3675,7 +3703,8 @@ private:
                                            uint64_t* outTitleVa = nullptr,
                                            UavShadowEntry* outRawTwinShadowEntry = nullptr,
                                            OverflowMatMeta* outOverflowMeta = nullptr,
-                                           D3D12_UNORDERED_ACCESS_VIEW_DESC* outUavDesc = nullptr) const noexcept;
+                                           D3D12_UNORDERED_ACCESS_VIEW_DESC* outUavDesc = nullptr,
+                                           BufferViewProjection* outProjection = nullptr) const noexcept;
 
     static uint64_t ComputeBufferRangeTitleVa(
         ID3D12Resource* source, UINT64 byteOffset,
@@ -4964,7 +4993,7 @@ private:
         UINT64 cbvTitleAddr = 0ull,
         UINT cbvTitleSize = 0u,
         uint64_t cbvContentHash = 0ull,
-        const UavShadowEntry* shadow = nullptr) const noexcept;
+        const UavShadowEntry* shadow = nullptr, BufferViewProjection projection = {}) const noexcept;
 
     void CommitPendingResultToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
                                          const PendingRawMaterializeResult& res,

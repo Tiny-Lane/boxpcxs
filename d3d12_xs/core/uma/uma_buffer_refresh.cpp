@@ -1193,6 +1193,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
     const UINT64 reqEnd = (rangeBytes <= rec->effectiveSpan - reqBegin)
         ? (reqBegin + rangeBytes)
         : rec->effectiveSpan;
+    const UINT64 nativeBaseOffset = binding.nativeBaseOffset;
     const size_t reqFirstPage4k = static_cast<size_t>(reqBegin >> kSmallPageShift);
     const size_t reqLastPage4k = static_cast<size_t>((reqEnd - 1ull) >> kSmallPageShift);
     const UINT64 reqPage4kCount = static_cast<UINT64>(reqLastPage4k - reqFirstPage4k + 1u);
@@ -1221,7 +1222,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         const UINT64 guardedBytes = guardedEnd - guardedBegin;
         if (guardedEnd > UINT64_MAX - titleBaseAddr ||
             pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(
-                nativeBuffer, guardedBegin, guardedBytes)) {
+                nativeBuffer, nativeBaseOffset + guardedBegin, guardedBytes)) {
             result.status = UmaBufferRefreshStatus::SkippedGpuWritten;
             return result;
         }
@@ -1372,11 +1373,26 @@ UmaBufferRefreshResult SyncBufferRangeNow(
     bool gpuWhole = false;
     HRESULT gpuSnapHr = S_FALSE;
     const bool checkGpuWritten =
-        (!rec->isCpuWritableHeap || rec->heapType == D3D12_HEAP_TYPE_GPU_UPLOAD);
+        binding.isProjectedBuffer || !rec->isCpuWritableHeap || rec->heapType == D3D12_HEAP_TYPE_GPU_UPLOAD;
     if (checkGpuWritten) {
         const UINT64 curGpuShardEpoch = gpuTracker.ShardWriteEpoch(nativeBuffer);
         if (rec->cachedNoGpuWriteEpoch.load(std::memory_order_acquire) != curGpuShardEpoch) {
             gpuSnapHr = gpuTracker.GetRangeSnapshot(nativeBuffer, tls.gpuWrittenRanges, gpuWhole);
+            if (gpuSnapHr == S_OK && binding.isProjectedBuffer && !gpuWhole) {
+                // Native ownership is shared by every title projection. Clip it
+                // to this window and rebase it for the guest-relative scanners.
+                const UINT64 nativeEnd = nativeBaseOffset + rec->effectiveSpan;
+                size_t count = 0u;
+                for (const auto range : tls.gpuWrittenRanges) {
+                    if (range.end <= nativeBaseOffset) continue;
+                    if (range.begin >= nativeEnd) break;
+                    tls.gpuWrittenRanges[count++] = {
+                        (std::max)(range.begin, nativeBaseOffset) - nativeBaseOffset,
+                        (std::min)(range.end, nativeEnd) - nativeBaseOffset};
+                }
+                tls.gpuWrittenRanges.resize(count);
+                if (count == 0u) gpuSnapHr = S_FALSE;
+            }
             if (gpuSnapHr == S_FALSE && curGpuShardEpoch != UINT64_MAX) {
                 rec->cachedNoGpuWriteEpoch.store(curGpuShardEpoch, std::memory_order_release);
             } else if (gpuSnapHr == S_OK) {
@@ -1394,7 +1410,11 @@ UmaBufferRefreshResult SyncBufferRangeNow(
     // On ALL subsequent submits (including later unlanded blocks of >4 MiB shared buffers),
     // GPU-written ranges are ALWAYS respected so GPU output is never clobbered by stale CPU RAM.
     const bool isFirstLandingOfCpuInitBuffer = (!wasLandedBeforeSync && !rec->initialWasGpuWritten);
-    const bool respectGpuWritten = hasAnyGpuWritten && !isFirstLandingOfCpuInitBuffer;
+    // A projected window can share an already-active native backing. Its first
+    // landing cannot claim bytes written through another view of that backing.
+    const bool respectGpuWritten = binding.isProjectedBuffer
+        ? (hasAnyGpuWritten || FAILED(gpuSnapHr))
+        : (hasAnyGpuWritten && !isFirstLandingOfCpuInitBuffer);
 
     UINT64 gpuSkippedPages = 0ull;
     UINT64 totalPagesInspected = 0ull;
@@ -1496,7 +1516,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             return;
         }
         const bool hasNonZero = HasNonZeroBytes(tls.pageReadBuf.data(), static_cast<size_t>(pageLen));
-        if (!hasNonZero && !rec->IsPageUploaded(p)) {
+        if (!binding.isProjectedBuffer && !hasNonZero && !rec->IsPageUploaded(p)) {
             g_stats.zeroPageSkips.fetch_add(1ull, std::memory_order_relaxed);
             return;
         }
@@ -1525,14 +1545,19 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         const bool hasNonZero = HasNonZeroBytes(tls.pageReadBuf.data(), static_cast<size_t>(pageLen));
         const bool overlapsGpu = hasAnyGpuWritten &&
             (ClassifyPageGpuWritten(pageOff, pageLen, gpuWhole, tls.gpuWrittenRanges) != PageGpuCoverage::None);
-        if (!hasNonZero && !rec->IsPageUploaded(p) && !overlapsGpu) {
+        if (!binding.isProjectedBuffer && !hasNonZero && !rec->IsPageUploaded(p) && !overlapsGpu) {
             g_stats.zeroPageSkips.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
         try {
-            AppendDirtySlice(tls.dirtySlices, tls.dirtyPayload, pageOff, tls.pageReadBuf.data(), pageLen);
+            if (binding.isProjectedBuffer && respectGpuWritten) {
+                if (!AppendPageExcludingGpuWritten(tls.dirtySlices, tls.dirtyPayload, pageOff,
+                        tls.pageReadBuf.data(), pageLen, gpuWhole, tls.gpuWrittenRanges, gpuSkippedPages)) return false;
+            } else {
+                AppendDirtySlice(tls.dirtySlices, tls.dirtyPayload, pageOff, tls.pageReadBuf.data(), pageLen);
+            }
             pendingUploadedPageBits.push_back(p);
-            if (clearGpuWritten && overlapsGpu) {
+            if (!binding.isProjectedBuffer && clearGpuWritten && overlapsGpu) {
                 static_cast<void>(gpuTracker.ClearWrittenRange(
                     nativeBuffer, pageOff, pageOff + pageLen, rec->effectiveSpan));
             }
@@ -2045,7 +2070,9 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             return result;
         }
         auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
-        const bool roEnabled = roGuard.IsEnabled();
+        // The private guard owns whole guest pages, which a projection need
+        // not own. Use the existing write-watch/hash paths for projected spans.
+        const bool roEnabled = !binding.isProjectedBuffer && roGuard.IsEnabled();
         const bool isStreaming = (rec->domain == SyncDomain::StreamingPool);
         ranRoDomain = true;
         preRoLoopFaultSeq = roGuard.CurrentFaultLogSeq();
@@ -2800,10 +2827,13 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                             } catch (...) {
                             }
                             try {
-                                AppendDirtySlice(
-                                    tls.dirtySlices, tls.dirtyPayload, pageOff, tls.pageReadBuf.data(), pageLen);
-                                pendingUploadedPageBits.push_back(p);
-                                if (hasAnyGpuWritten &&
+                                const bool appended = binding.isProjectedBuffer && respectGpuWritten
+                                    ? AppendPageExcludingGpuWritten(tls.dirtySlices, tls.dirtyPayload, pageOff,
+                                          tls.pageReadBuf.data(), pageLen, gpuWhole, tls.gpuWrittenRanges, gpuSkippedPages)
+                                    : (AppendDirtySlice(tls.dirtySlices, tls.dirtyPayload, pageOff,
+                                           tls.pageReadBuf.data(), pageLen), true);
+                                if (appended) pendingUploadedPageBits.push_back(p);
+                                if (!binding.isProjectedBuffer && hasAnyGpuWritten &&
                                     (gpuWhole || ClassifyPageGpuWritten(pageOff, pageLen, false, tls.gpuWrittenRanges) != PageGpuCoverage::None)) {
                                     static_cast<void>(gpuTracker.ClearWrittenRange(
                                         nativeBuffer, pageOff, pageOff + pageLen, rec->effectiveSpan));
@@ -2957,18 +2987,19 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                 // explicit per-4K DirectStorage radix dirty mark (not a coarse 64 KiB VEH fault,
                 // which stamps all 16 4-KiB subpages of the faulted 64 KiB block).
                 const bool allowVirginZeroReclaim = explicitDirectStorageOverGpu;
-                if (!hadHash && !hasNonZero && !rec->IsPageUploaded(p) && !allowVirginZeroReclaim) {
+                if (!binding.isProjectedBuffer && !hadHash && !hasNonZero &&
+                    !rec->IsPageUploaded(p) && !allowVirginZeroReclaim) {
                     ++localZeroSkips;
                     continue;
                 }
                 try {
-                    if (pageHasCpuReclaimEvent || !respectGpuWritten) {
+                    if ((!binding.isProjectedBuffer && pageHasCpuReclaimEvent) || !respectGpuWritten) {
                         // Verified CPU mutation (VEH fault / per-4K DirectStorage wakeup) or CPU-only:
                         // upload full page and surgically reclaim GPU ownership if overlapped.
                         AppendDirtySlice(
                             tls.dirtySlices, tls.dirtyPayload, pageOff, tls.pageReadBuf.data(), pageLen);
                         pendingUploadedPageBits.push_back(p);
-                        if (hasAnyGpuWritten && (overlapsGpu || gpuWhole)) {
+                        if (!binding.isProjectedBuffer && hasAnyGpuWritten && (overlapsGpu || gpuWhole)) {
                             static_cast<void>(gpuTracker.ClearWrittenRange(
                                 nativeBuffer, pageOff, pageOff + pageLen, rec->effectiveSpan));
                         }
@@ -3470,16 +3501,17 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         UINT64 maxEnd = 0ull;
         for (const auto& s : tls.dirtySlices) {
             if (s.bytes == 0ull ||
-                s.dstOffset > rec->bufferWidth ||
-                s.bytes > rec->bufferWidth - s.dstOffset ||
+                s.dstOffset > rec->effectiveSpan ||
+                s.bytes > rec->effectiveSpan - s.dstOffset ||
                 s.payloadOffset > tls.dirtyPayload.size() ||
                 s.bytes > tls.dirtyPayload.size() - s.payloadOffset) {
                 continue;
             }
-            std::memcpy(dstBytes + s.dstOffset, tls.dirtyPayload.data() + s.payloadOffset,
+            const UINT64 dstOffset = nativeBaseOffset + s.dstOffset;
+            std::memcpy(dstBytes + dstOffset, tls.dirtyPayload.data() + s.payloadOffset,
                         static_cast<size_t>(s.bytes));
-            minOff = (std::min)(minOff, s.dstOffset);
-            maxEnd = (std::max)(maxEnd, s.dstOffset + s.bytes);
+            minOff = (std::min)(minOff, dstOffset);
+            maxEnd = (std::max)(maxEnd, dstOffset + s.bytes);
         }
         const D3D12_RANGE writtenRange{
             static_cast<SIZE_T>(minOff <= maxEnd ? minOff : 0ull),
@@ -3526,7 +3558,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
 
     if (guardedMappingGeneration &&
         (QueryXMemMappingGenerationFast() != *guardedMappingGeneration ||
-         gpuTracker.IsRangeWritten(nativeBuffer, guardedBegin, guardedEnd - guardedBegin))) {
+         gpuTracker.IsRangeWritten(nativeBuffer, nativeBaseOffset + guardedBegin, guardedEnd - guardedBegin))) {
         result.status = UmaBufferRefreshStatus::SkippedGpuWritten;
         return result;
     }
@@ -3567,7 +3599,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         }
         for (const auto& s : tls.dirtySlices) {
             ctx.cmdList->CopyBufferRegion(
-                nativeBuffer, s.dstOffset,
+                nativeBuffer, nativeBaseOffset + s.dstOffset,
                 stagingRes.Get(), stagingOffset + static_cast<UINT64>(s.payloadOffset),
                 s.bytes);
         }
@@ -3610,7 +3642,9 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
     UINT64 backingBytes,
     UINT64 offsetBytes,
     UINT64 rangeBytes,
-    UINT64 bindingToken) noexcept
+    UINT64 bindingToken,
+    UINT64 nativeBaseOffset,
+    bool isProjectedBuffer) noexcept
 {
     UmaBufferRefreshResult result{};
     if (!UmaBufferRefreshEnabled()) {
@@ -3618,7 +3652,10 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
         return result;
     }
     EnsureDirectStorageNotifyConnected();
-    if (!nativeBuffer || titleBaseAddr < 0x10000ull || rangeBytes == 0ull) {
+    if (!nativeBuffer || titleBaseAddr < 0x10000ull || rangeBytes == 0ull ||
+        (!isProjectedBuffer && nativeBaseOffset != 0ull) ||
+        (isProjectedBuffer && (bindingToken == 0ull || backingBytes == 0ull ||
+            backingBytes > UINT64_MAX - nativeBaseOffset || backingBytes > UINT64_MAX - titleBaseAddr))) {
         result.status = UmaBufferRefreshStatus::SkippedInvalid;
         return result;
     }
@@ -3629,6 +3666,8 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
     }
 
     UmaBufferBinding binding;
+    binding.nativeBaseOffset = nativeBaseOffset;
+    binding.isProjectedBuffer = isProjectedBuffer;
     if (bindingToken != 0ull) {
         binding.token = bindingToken;
         if (ctx.resourceRegistry) {
@@ -3664,15 +3703,20 @@ UmaBufferRefreshResult RefreshUmaBufferRange(
             if (!rec->initialized.load(std::memory_order_relaxed)) {
                 // Snapshot GPU-written ownership NOW (before any subsequent MarkWritten on
                 // this draw/dispatch) so CPU-initialized RW UAV buffers land cleanly at submit.
-                const auto own = pc_compat::GpuWrittenResourceTracker::Instance().QueryOwnership(nativeBuffer);
+                auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
                 rec->initialWasGpuWritten = ctx.requireGpuReadOnlyUpload ||
-                    (own.ownership != pc_compat::GpuWrittenResourceTracker::ResourceOwnership::CpuOwned);
+                    (isProjectedBuffer ? tracker.IsRangeWritten(nativeBuffer, nativeBaseOffset, backingBytes)
+                                       : tracker.QueryOwnership(nativeBuffer).ownership !=
+                                             pc_compat::GpuWrittenResourceTracker::ResourceOwnership::CpuOwned);
                 bool deferredLazy = false;
                 bool wholeGpuSkip = false;
-                static_cast<void>(InitializeBufferRecordLocked(
+                if (!InitializeBufferRecordLocked(
                     *rec, nativeBuffer, titleBaseAddr, backingBytes, binding,
                     ctx.isInPlace, /*deferUntilReferenced=*/true, /*hasValidCmdListForDefault=*/false,
-                    /*forceRescan=*/false, deferredLazy, wholeGpuSkip));
+                    /*forceRescan=*/false, deferredLazy, wholeGpuSkip) && isProjectedBuffer) {
+                    result.status = UmaBufferRefreshStatus::SkippedInvalid;
+                    return result;
+                }
             }
         }
         if (rec->bindlessSkipKind.load(std::memory_order_acquire) != 0u) {

@@ -111,6 +111,9 @@ UINT64 BufferElementBytesForFormat(DXGI_FORMAT fmt) noexcept
 struct alignas(64) BufferShard {
     SRWLOCK lock = SRWLOCK_INIT;
     std::unordered_map<const ID3D12Resource*, std::shared_ptr<uma_refresh_detail::BufferSyncRecord>> entries;
+    // Multiple title windows can be live on the same native backing. Each
+    // projection tracks its own dirty pages and submission state.
+    std::unordered_multimap<const ID3D12Resource*, std::shared_ptr<uma_refresh_detail::BufferSyncRecord>> projected;
 };
 #ifdef _MSC_VER
 #pragma warning(pop)
@@ -1126,18 +1129,28 @@ std::shared_ptr<BufferSyncRecord> AcquireBufferRecord(
         return nullptr;
     }
     auto& shard = GetBufferShards()[ShardIndexFor(nativeBuffer)];
+    const auto findProjected = [&]() noexcept -> std::shared_ptr<BufferSyncRecord> {
+        const auto [first, last] = shard.projected.equal_range(nativeBuffer);
+        for (auto it = first; it != last; ++it) {
+            if (it->second->binding == binding) return it->second;
+        }
+        return {};
+    };
     AcquireSRWLockShared(&shard.lock);
-    if (const auto it = shard.entries.find(nativeBuffer); it != shard.entries.end()) {
-        auto found = it->second;
-        ReleaseSRWLockShared(&shard.lock);
-        return found;
+    std::shared_ptr<BufferSyncRecord> found;
+    if (binding.isProjectedBuffer) {
+        found = findProjected();
+    } else if (const auto it = shard.entries.find(nativeBuffer); it != shard.entries.end()) {
+        found = it->second;
     }
     ReleaseSRWLockShared(&shard.lock);
+    if (found) return found;
 
     std::shared_ptr<BufferSyncRecord> created;
     try {
         created = std::make_shared<BufferSyncRecord>();
         created->nativeBuffer = nativeBuffer;
+        if (binding.isProjectedBuffer) created->binding = binding;
     } catch (...) {
         return nullptr;
     }
@@ -1149,6 +1162,26 @@ std::shared_ptr<BufferSyncRecord> AcquireBufferRecord(
         if (!binding.IsCurrent(nativeBuffer)) {
             ReleaseSRWLockExclusive(&shard.lock);
             return nullptr;
+        }
+        if (binding.isProjectedBuffer) {
+            found = findProjected();
+            if (!found) {
+                // A remap can revoke the projection while keeping its parent alive.
+                // Projected records never arm the private page guard.
+                const auto [first, last] = shard.projected.equal_range(nativeBuffer);
+                for (auto it = first; it != last;) {
+                    if (!it->second->binding.IsCurrent(nativeBuffer)) {
+                        it->second->alive.store(false, std::memory_order_release);
+                        it = shard.projected.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                shard.projected.emplace(nativeBuffer, created);
+                found = std::move(created);
+            }
+            ReleaseSRWLockExclusive(&shard.lock);
+            return found;
         }
         auto [insIt, inserted] = shard.entries.try_emplace(nativeBuffer, created);
         auto result = inserted ? std::move(created) : insIt->second;
@@ -1197,7 +1230,7 @@ bool InitializeBufferRecordLocked(
             rec.nativeBuffer = nativeBuffer;
             rec.titleBaseAddr = titleBaseAddr;
             rec.backingBytes = backingBytes;
-            rec.binding = binding;
+            if (!binding.isProjectedBuffer) rec.binding = binding;
             rec.SetDomain(SyncDomain::InPlaceOrReadback);
             rec.bindlessSkipKind.store(1u, std::memory_order_release);
             rec.landed = true;
@@ -1215,7 +1248,9 @@ bool InitializeBufferRecordLocked(
         }
 
         const D3D12_RESOURCE_DESC desc = nativeBuffer->GetDesc();
-        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || desc.Width == 0ull) {
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+            binding.nativeBaseOffset >= desc.Width ||
+            (binding.isProjectedBuffer && backingBytes > desc.Width - binding.nativeBaseOffset)) {
             return false;
         }
         D3D12_HEAP_PROPERTIES heap{};
@@ -1223,8 +1258,9 @@ bool InitializeBufferRecordLocked(
         if (FAILED(nativeBuffer->GetHeapProperties(&heap, &heapFlags))) {
             return false;
         }
-        const UINT64 effectiveSpan =
-            (backingBytes > 0ull) ? (std::min)(desc.Width, backingBytes) : desc.Width;
+        const UINT64 availableBytes = desc.Width - binding.nativeBaseOffset;
+        const UINT64 effectiveSpan = backingBytes > 0ull
+            ? (std::min)(availableBytes, backingBytes) : availableBytes;
         if (effectiveSpan == 0ull) {
             return false;
         }
@@ -1232,8 +1268,7 @@ bool InitializeBufferRecordLocked(
         rec.nativeBuffer = nativeBuffer;
         rec.titleBaseAddr = titleBaseAddr;
         rec.backingBytes = backingBytes;
-        rec.binding = binding;
-        rec.bufferWidth = desc.Width;
+        if (!binding.isProjectedBuffer) rec.binding = binding;
         rec.effectiveSpan = effectiveSpan;
         rec.cpuBaseAddr = 0ull;
         rec.xmemVadBase = 0ull;
@@ -1290,9 +1325,12 @@ bool InitializeBufferRecordLocked(
         rec.xmemSectionEpoch = {};
         rec.hasXmemSectionEpoch = false;
 
-        // Register native title span so Phase 6B GPU-RO MarkWritten clipping stays authoritative.
-        pc_compat::GpuWrittenResourceTracker::Instance().RegisterNativeTitleSpan(
-            nativeBuffer, titleBaseAddr, effectiveSpan);
+        // The tracker caches one whole-backing title span. A projected window
+        // cannot stand in for the parent when clipping native GPU writes.
+        if (!binding.isProjectedBuffer) {
+            pc_compat::GpuWrittenResourceTracker::Instance().RegisterNativeTitleSpan(
+                nativeBuffer, titleBaseAddr, effectiveSpan);
+        }
 
         if (heap.Type == D3D12_HEAP_TYPE_READBACK) {
             rec.SetDomain(SyncDomain::InPlaceOrReadback);
@@ -1835,7 +1873,7 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept
     }
     auto& shard = GetBufferShards()[ShardIndexFor(nativeBuffer)];
     AcquireSRWLockShared(&shard.lock);
-    const bool exists = (shard.entries.find(nativeBuffer) != shard.entries.end());
+    const bool exists = shard.entries.contains(nativeBuffer) || shard.projected.contains(nativeBuffer);
     ReleaseSRWLockShared(&shard.lock);
     if (!exists) {
         ForgetUmaBufferPrologueBuffer(nativeBuffer);
@@ -1844,6 +1882,12 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept
 
     std::shared_ptr<BufferSyncRecord> removed;
     AcquireSRWLockExclusive(&shard.lock);
+    const auto [first, last] = shard.projected.equal_range(nativeBuffer);
+    const bool removedProjection = first != last;
+    for (auto it = first; it != last; ++it) {
+        it->second->alive.store(false, std::memory_order_release);
+    }
+    shard.projected.erase(first, last);
     if (const auto it = shard.entries.find(nativeBuffer); it != shard.entries.end()) {
         removed = std::move(it->second);
         if (removed) {
@@ -1853,8 +1897,10 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept
     }
     ReleaseSRWLockExclusive(&shard.lock);
 
-    if (removed) {
+    if (removed || removedProjection) {
         g_listForgetEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+    }
+    if (removed) {
         std::unique_lock<std::shared_mutex> stateLock(removed->syncMutex);
         if (!removed->roBlocks.empty() && removed->roBasePage >= 0x10000ull) {
             auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
@@ -1975,6 +2021,9 @@ void NoteGpuReadbackLandedIntoTitleRange(
     if (changedStartVa < 0x10000ull || changedBytes == 0ull) {
         return;
     }
+    // GPU readback currently publishes to whole-backing bindings only. A
+    // projected window needs its native source offset and token validated by
+    // the readback planner before it can use this self-publication shortcut.
     auto rec = sourceNative ? FindBufferRecord(sourceNative) : nullptr;
     if (!rec) {
         MarkDirectStorageDirtyRange(changedStartVa, changedBytes);
@@ -2552,7 +2601,8 @@ public:
                     lastStagingDesc = lastStagingResource->GetDesc();
                 }
                 if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-                    lastStagingDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+                    lastStagingDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                    c.binding.nativeBaseOffset >= dstDesc.Width) {
                     continue;
                 }
                 if (traceCopies) {
@@ -2564,11 +2614,13 @@ public:
                 }
                 const UINT before = recordedCopies;
                 for (const auto& slice : c.slices) {
-                    if (slice.bytes == 0ull || slice.payloadOffset > UINT64_MAX - c.stagingOffset) {
+                    if (slice.bytes == 0ull || slice.payloadOffset > UINT64_MAX - c.stagingOffset ||
+                        slice.dstOffset > dstDesc.Width - c.binding.nativeBaseOffset) {
                         continue;
                     }
                     const UINT64 srcOffset = c.stagingOffset + static_cast<UINT64>(slice.payloadOffset);
-                    if (slice.dstOffset > dstDesc.Width || slice.bytes > dstDesc.Width - slice.dstOffset ||
+                    const UINT64 dstOffset = c.binding.nativeBaseOffset + slice.dstOffset;
+                    if (slice.bytes > dstDesc.Width - dstOffset ||
                         srcOffset > lastStagingDesc.Width || slice.bytes > lastStagingDesc.Width - srcOffset) {
                         continue;
                     }
@@ -2576,10 +2628,10 @@ public:
                     if (traceCopies) {
                         sync_diag::Note(sync_diag::UmaUploadCopyBegin, listIdentity,
                             sync_diag::Ptr(c.dst.Get()), sync_diag::Ptr(c.src.Get()),
-                            slice.dstOffset, srcOffset, slice.bytes, recordedCopies);
+                            dstOffset, srcOffset, slice.bytes, recordedCopies);
                     }
                     outUpload.list->CopyBufferRegion(
-                        c.dst.Get(), slice.dstOffset, c.src.Get(), srcOffset, slice.bytes);
+                        c.dst.Get(), dstOffset, c.src.Get(), srcOffset, slice.bytes);
                     ++recordedCopies;
                 }
                 if (recordedCopies == before) continue;

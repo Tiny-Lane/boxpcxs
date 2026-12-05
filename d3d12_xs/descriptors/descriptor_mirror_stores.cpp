@@ -418,6 +418,10 @@ uint64_t ScarlettDescriptorBridge::HashMirrorViewKey(const MirrorViewKey& key) n
         (static_cast<uint64_t>(key.descLen) << 16u) | (uint64_t{key.eagerEncodedStride} << 32u));
     mix(static_cast<uint64_t>(key.primaryPtr));
     mix(static_cast<uint64_t>(key.counterPtr));
+    if (key.projection.token) {
+        mix(key.projection.token);
+        mix(key.projection.titleVa);
+    }
     const uint32_t fullWords = key.descLen / 8u;
     for (uint32_t i = 0u; i < fullWords; ++i) {
         uint64_t w = 0ull;
@@ -775,6 +779,7 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
         if (srvDesc) rec->srv = *srvDesc;
         if (uavDesc) rec->uav = *uavDesc;
         if (uavShadow && uavShadow->shadowResource) rec->uavShadow = *uavShadow;
+        rec->projection = key.projection;
         if (deferredUmaTex) rec->deferredUmaTex = std::make_shared<DeferredUmaTexMirrorDesc>(*deferredUmaTex);
         rec->contentHash = hash;
         rec->encodedStride = encodedStride;
@@ -1596,7 +1601,8 @@ bool ScarlettDescriptorBridge::InternSrvMirrorToken(ID3D12Resource* resource,
                           const UavShadowEntry* uavShadow,
                           bool referencedByPendingRaw,
                           UINT64 umaFallbackBufTitleVa,
-                          UINT64 initialTitleVa) const noexcept
+                          UINT64 initialTitleVa,
+                          UINT64 projectionToken) const noexcept
 {
     static_assert(sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC) <= 64u);
     outToken = {};
@@ -1606,6 +1612,7 @@ bool ScarlettDescriptorBridge::InternSrvMirrorToken(ID3D12Resource* resource,
     // A structured view can normalize to the same desktop RAW descriptor as
     // an explicit RAW view. Their shader-visible strides still differ.
     key.eagerEncodedStride = encodedStride;
+    if (projectionToken) key.projection = {initialTitleVa, projectionToken};
     D3D12_SHADER_RESOURCE_VIEW_DESC norm{};
     PopulateMirrorViewKeyDesc(key, desc, norm, [](const auto& d) noexcept { return NormalizeSrvDesc(d); });
     const auto res = store->Intern(
@@ -1620,7 +1627,8 @@ bool ScarlettDescriptorBridge::InternUavMirrorToken(ID3D12Resource* resource, ID
                           UINT encodedStride, CpuMirrorToken& outToken,
                           const UavShadowEntry* uavShadow,
                           bool referencedByPendingRaw,
-                          UINT64 initialTitleVa) const noexcept
+                          UINT64 initialTitleVa,
+                          UINT64 projectionToken) const noexcept
 {
     static_assert(sizeof(D3D12_UNORDERED_ACCESS_VIEW_DESC) <= 64u);
     outToken = {};
@@ -1628,6 +1636,7 @@ bool ScarlettDescriptorBridge::InternUavMirrorToken(ID3D12Resource* resource, ID
     if (!store) return false;
     MirrorViewKey key{kCpuMirrorKindUav, desc == nullptr, reinterpret_cast<uintptr_t>(resource), reinterpret_cast<uintptr_t>(counter)};
     key.eagerEncodedStride = encodedStride;
+    if (projectionToken) key.projection = {initialTitleVa, projectionToken};
     D3D12_UNORDERED_ACCESS_VIEW_DESC norm{};
     PopulateMirrorViewKeyDesc(key, desc, norm, [](const auto& d) noexcept { return NormalizeUavDesc(d); });
     const auto res = store->Intern(
@@ -1954,13 +1963,13 @@ bool ScarlettDescriptorBridge::InternTokenFromPendingResult(const PendingRawMate
                 } else if (ID3D12Resource* const native = sr->NativeResourceIfMaterialized()) {
                     interned = InternUavMirrorToken(
                         native, res.counter.Get(), descPtr, stride, outToken,
-                        shadowPtr, /*referencedByPendingRaw=*/true, res.knownTitleVa);
+                        shadowPtr, /*referencedByPendingRaw=*/true, res.knownTitleVa, res.projectionToken);
                     metaAlreadyApplied = true;
                 }
             } else {
                 interned = InternUavMirrorToken(
                     res.resource.Get(), res.counter.Get(), descPtr, stride, outToken,
-                    shadowPtr, /*referencedByPendingRaw=*/true, res.knownTitleVa);
+                    shadowPtr, /*referencedByPendingRaw=*/true, res.knownTitleVa, res.projectionToken);
                 metaAlreadyApplied = true;
             }
         } else if (res.isNull && descPtr && !res.counter && !shadowPtr) {
@@ -1981,13 +1990,13 @@ bool ScarlettDescriptorBridge::InternTokenFromPendingResult(const PendingRawMate
                 } else {
                     interned = InternSrvMirrorToken(
                         sr->NativeResourceIfMaterialized(), descPtr, stride, outToken, shadowPtr,
-                        /*referencedByPendingRaw=*/true, res.umaFallbackBufTitleVa, res.knownTitleVa);
+                        /*referencedByPendingRaw=*/true, res.umaFallbackBufTitleVa, res.knownTitleVa, res.projectionToken);
                     metaAlreadyApplied = true;
                 }
             } else {
                 interned = InternSrvMirrorToken(
                     res.resource.Get(), descPtr, stride, outToken, shadowPtr,
-                    /*referencedByPendingRaw=*/true, res.umaFallbackBufTitleVa, res.knownTitleVa);
+                    /*referencedByPendingRaw=*/true, res.umaFallbackBufTitleVa, res.knownTitleVa, res.projectionToken);
                 metaAlreadyApplied = true;
             }
         } else if (descPtr) {
@@ -2233,6 +2242,33 @@ auto ScarlettDescriptorBridge::InspectCpuMirrorUav(const CpuMirrorToken& token,
         return UavMirrorInspection::TypedNull;
     }
     return UavMirrorInspection::Unresolved;
+}
+
+bool ScarlettDescriptorBridge::TryInspectCpuMirrorBufferProjection(const CpuMirrorToken& token,
+    UINT64& outTitleVa, UINT64& outProjectionToken, UINT64& outSpanBytes) const noexcept
+{
+    const auto record = LookupCpuMirrorViewRecord(token);
+    if (!record || !record->projection.token || !record->projection.titleVa || record->useDefaultDesc) {
+        return false;
+    }
+
+    UINT64 spanBytes = 0ull;
+    if (record->uavShadow.shadowResource) {
+        spanBytes = record->uavShadow.copyByteSize;
+    } else if (record->kind == kCpuMirrorKindUav && record->uav.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+        const auto& buf = record->uav.Buffer;
+        spanBytes = UINT64{buf.NumElements} * BufferViewFirstElementBytes(
+            record->uav.Format, buf.StructureByteStride, (buf.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0);
+    } else if (record->kind == kCpuMirrorKindSrv && record->srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        const auto& buf = record->srv.Buffer;
+        spanBytes = UINT64{buf.NumElements} * BufferViewFirstElementBytes(
+            record->srv.Format, buf.StructureByteStride, (buf.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0);
+    }
+    if (!spanBytes) return false;
+    outTitleVa = record->projection.titleVa;
+    outProjectionToken = record->projection.token;
+    outSpanBytes = spanBytes;
+    return true;
 }
 
 ScarlettDescriptorBridge::BufferSrvInspectStatus ScarlettDescriptorBridge::InspectCpuMirrorBufferSrvEx(const CpuMirrorToken& token,
@@ -2761,6 +2797,7 @@ uint64_t ScarlettDescriptorBridge::ComputeNativeViewTitleVa(
     const NativeView& view, const ScarlettResourceAddressRegistry* resourceRegistry) noexcept
 {
     if (view.cbvSnapshot) return 0ull;
+    if (view.projection.token) return view.projection.titleVa;
     if (resourceRegistry) {
         const uint64_t cached = view.cachedTitleVa.value.load(std::memory_order_acquire);
         if (cached != 0ull) return (cached == UINT64_MAX) ? 0ull : cached;

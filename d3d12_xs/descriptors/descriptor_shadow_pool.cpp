@@ -2057,18 +2057,23 @@ void ScarlettDescriptorBridge::CopyViewMetadata(const Span& dest, const Span& so
 template<class Desc>
 HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
                          ID3D12Resource* resource, ID3D12Resource* counter, const Desc* desc,
-                         UavShadowEntry unalignedShadowEntry, UINT encodedStrideOverride)
+                         UavShadowEntry unalignedShadowEntry, UINT encodedStrideOverride,
+                         BufferViewProjection projection)
 {
     constexpr bool unordered = std::is_same_v<Desc, D3D12_UNORDERED_ACCESS_VIEW_DESC>;
     const UINT encodedStride = encodedStrideOverride != 0u ? encodedStrideOverride : ViewStride(desc);
     Desc rawConvertedDesc{};
     if constexpr (unordered) {
-        if (!counter && !PrepareRawBufferView(resource, desc, rawConvertedDesc, unalignedShadowEntry)) {
+        if (!counter && !unalignedShadowEntry.shadowResource &&
+            !PrepareRawBufferView(resource, desc, rawConvertedDesc, unalignedShadowEntry)) {
             return E_OUTOFMEMORY;
         }
     } else if (!unalignedShadowEntry.shadowResource &&
                !PrepareRawBufferView(resource, desc, rawConvertedDesc, unalignedShadowEntry)) {
         return E_OUTOFMEMORY;
+    }
+    if (unalignedShadowEntry.shadowResource && projection.token) {
+        unalignedShadowEntry.projection = projection;
     }
     struct RecentViewEntry { uint64_t key = 0ull; std::weak_ptr<const NativeView> view; };
     constexpr size_t kRecentViewSlots = 64u;
@@ -2088,8 +2093,13 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
         if (!useCpuMirror || hasMirrorToken || zeroMirrorAlias) return;
         if (!resource && !desc) { zeroMirrorAlias = true; return; }
         auto* shadowPtr = unalignedShadowEntry.shadowResource ? &unalignedShadowEntry : nullptr;
-        if constexpr (unordered) hasMirrorToken = InternUavMirrorToken(resource, counter, desc, encodedStride, mirrorToken, shadowPtr);
-        else hasMirrorToken = InternSrvMirrorToken(resource, desc, encodedStride, mirrorToken, shadowPtr);
+        if constexpr (unordered) {
+            hasMirrorToken = InternUavMirrorToken(resource, counter, desc, encodedStride, mirrorToken, shadowPtr,
+                false, projection.titleVa, projection.token);
+        } else {
+            hasMirrorToken = InternSrvMirrorToken(resource, desc, encodedStride, mirrorToken, shadowPtr,
+                false, 0ull, projection.titleVa, projection.token);
+        }
         if (hasMirrorToken) mirrorEvictEpoch = cpuMirrorRecordEvictionEpoch_.load(std::memory_order_acquire);
         else zeroMirrorAlias = true;
     };
@@ -2100,6 +2110,7 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
     }
     auto matches = [&](const NativeView& view) {
         if (view.resource.Get() != resource || view.counter.Get() != counter || view.unordered != unordered ||
+            view.projection != projection ||
             !desc || heap.GetSlotEncodedStride(index) != encodedStride) {
             return false;
         }
@@ -2192,6 +2203,7 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
                 view->resource = resource;
                 view->counter = counter;
                 view->unordered = unordered;
+                view->projection = projection;
                 SetNativeViewShadowSource(*view, unalignedShadowEntry);
             } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
         }
@@ -2217,6 +2229,7 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
                 WriteRawTwinSrvToHandles(heap, resource, desc, heap.RawTwinStagingCpuAt(index), {}, nullptr, &rawTwinShadow);
             }
         }
+        SetRawTwinShadowProjection(rawTwinShadow, unalignedShadowEntry, projection);
         if (!unalignedShadowEntry.shadowResource && rawTwinShadow.shadowResource) {
             unalignedShadowEntry = std::move(rawTwinShadow);
             rawTwinShadow = {};
@@ -2285,13 +2298,13 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
 HRESULT ScarlettDescriptorBridge::WriteTrackedView(const Span& span, ID3D12Resource* resource,
     ID3D12Resource* counter, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc)
 {
-    return WriteTrackedViewImpl(span, resource, counter, desc, {}, 0u);
+    return WriteTrackedViewImpl(span, resource, counter, desc, {}, 0u, {});
 }
 
 HRESULT ScarlettDescriptorBridge::WriteTrackedView(const Span& span, ID3D12Resource* resource,
     ID3D12Resource* counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc)
 {
-    return WriteTrackedViewImpl(span, resource, counter, desc, {}, 0u);
+    return WriteTrackedViewImpl(span, resource, counter, desc, {}, 0u, {});
 }
 
 HRESULT ScarlettDescriptorBridge::WriteLooseSrv(D3D12_CPU_DESCRIPTOR_HANDLE dest, ID3D12Resource* resource,
@@ -2322,18 +2335,34 @@ HRESULT ScarlettDescriptorBridge::WriteLooseSrv(D3D12_CPU_DESCRIPTOR_HANDLE dest
     return S_OK;
 }
 
-HRESULT ScarlettDescriptorBridge::WriteDecodedBufferShaderResourceView(
+HRESULT ScarlettDescriptorBridge::WriteDecodedBufferView(
     const PendingRawMaterializeResult& result, D3D12_CPU_DESCRIPTOR_HANDLE dest)
 {
     BridgeSharedLockGuard lock(*this);
     const Span span = FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1u);
     if (!span.heap) {
         if (!IsLooseWritableMirrorDestLocked(dest.ptr)) return E_INVALIDARG;
-        return WriteLooseSrv(dest, result.resource.Get(), &result.srvDesc, result.uavShadow, result.encodedStride);
+        if (!result.projectionToken && !result.isUav) {
+            return WriteLooseSrv(dest, result.resource.Get(), &result.srvDesc, result.uavShadow, result.encodedStride);
+        }
+        CpuMirrorToken token{};
+        if (!InternTokenFromPendingResult(result, token)) return E_OUTOFMEMORY;
+        if (!descriptor_bridge_detail::SehCopyMemory(reinterpret_cast<void*>(dest.ptr), &token, sizeof(token))) {
+            return E_INVALIDARG;
+        }
+        if (PhaseProfileRuntimeEnabled()) {
+            cpuMirrorStats_.xrayLooseMirrorWrites.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        return S_OK;
     }
     if (!CanMirror(span)) return E_ACCESSDENIED;
+    const BufferViewProjection projection{result.knownTitleVa, result.projectionToken};
+    if (result.isUav) {
+        return WriteTrackedViewImpl(span, result.resource.Get(), result.counter.Get(), &result.uavDesc,
+            result.uavShadow, result.encodedStride, projection);
+    }
     return WriteTrackedViewImpl(
-        span, result.resource.Get(), nullptr, &result.srvDesc, result.uavShadow, result.encodedStride);
+        span, result.resource.Get(), nullptr, &result.srvDesc, result.uavShadow, result.encodedStride, projection);
 }
 
 void ScarlettDescriptorBridge::MaterializeRange(Heap& heap, UINT index, UINT count) const
@@ -2376,6 +2405,9 @@ void ScarlettDescriptorBridge::MaterializeRange(Heap& heap, UINT index, UINT cou
                     if (view.cbvSnapshot) WriteRawTwinCbvToHandles(heap, &view.cbvSnapshot->desc, rawStg, rawVis);
                     else if (view.unordered) WriteRawTwinUavToHandles(heap, view.resource.Get(), &view.uav, rawStg, rawVis, nullptr, &rawTwinShadow);
                     else WriteRawTwinSrvToHandles(heap, view.resource.Get(), &view.srv, rawStg, rawVis, nullptr, &rawTwinShadow);
+                    if (rawTwinShadow.shadowResource && !view.viewAddressSource) {
+                        rawTwinShadow.projection = view.projection;
+                    }
                     AttachRawTwinShadowLocked(heap, slot, std::move(rawTwinShadow));
                 }
                 heap.SetDirty(slot, false);

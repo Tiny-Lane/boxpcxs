@@ -79,6 +79,7 @@ struct ComputeRootVaResolveContext {
     ID3D12GraphicsCommandList* desktopList = nullptr;
     pc_compat::scarlett_compute::UmaRootBufferPool* umaPool = nullptr;
     std::shared_ptr<const void> ownerToken;
+    UINT64 registryId = 0ull;
     UINT64 registryEpoch = 0ull;
     struct NativeRootMicroEntry {
         UINT64 titleVa = 0ull;
@@ -88,6 +89,7 @@ struct ComputeRootVaResolveContext {
         D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
         D3D12_RESOURCE_DESC desc{};
         ComPtr<ID3D12Resource> resource;
+        UINT64 projectionToken = 0ull;
     };
     std::array<NativeRootMicroEntry, 4> nativeMicroCache{};
     UINT nativeMicroCount = 0u;
@@ -104,12 +106,6 @@ LookupCachedComputePipeline(
     const void* titlePipeline) noexcept;
 
 UINT_PTR ResolveCallerRvaCached(void* caller) noexcept;
-
-bool CanSatisfyComputeBufferParam(
-    D3D12_ROOT_PARAMETER_TYPE paramType,
-    const D3D12_RESOURCE_DESC& desc,
-    UINT64 offset,
-    UINT64 backingBytes) noexcept;
 
 bool ResolveComputeRootGpuVa(
     void* context,

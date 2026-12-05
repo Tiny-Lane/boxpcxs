@@ -72,10 +72,8 @@ struct GpuWrittenRegistryBridge {
         ReleaseSRWLockShared(&self.lock);
         for (size_t i = 0u; i < count; ++i) {
             ScarlettResourceAddressRegistry::SpanMetadata meta{};
-            if (pinned[i]->TryPeekByNativeMetadata(native, meta) &&
-                meta.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-                // This callback only describes mappings beginning at native byte zero.
-                meta.nativeBaseOffset == 0ull &&
+            // This callback describes ordinary mappings beginning at native byte zero.
+            if (pinned[i]->TryPeekUnprojectedBufferMetadata(native, meta) &&
                 meta.baseAddress >= 0x10000ull &&
                 meta.backingBytes > 0ull) {
                 outTitleBase = meta.baseAddress;

@@ -2882,6 +2882,39 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
             }
         }
         if (resolvedHit) {
+            if (resolved.isProjectedBuffer) {
+                srv_backing::BufferProjectionWindow window{};
+                const UINT64 localStart = effectiveFirstElement * elemBytes;
+                if (!resolved.native || resolved.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                    (resolved.desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0 ||
+                    !srv_backing::ResolveBufferProjectionWindow(
+                        resolved.offset, resolved.backingBytes, resolved.nativeBaseOffset, resolved.desc.Width, window) ||
+                    localStart >= window.remainingBytes || localStart > UINT64_MAX - titleAddr) {
+                    return E_INVALIDARG;
+                }
+                const UINT64 nativeStart = window.nativeOffset + localStart;
+                const UINT64 count = (std::min)(UINT64{effectiveNumElements},
+                    (window.remainingBytes - localStart) / elemBytes);
+                if (!count || (!isStridedTyped && count != effectiveNumElements)) return E_INVALIDARG;
+                D3D12_HEAP_TYPE heapType = D3D12_HEAP_TYPE_DEFAULT;
+                if ((nativeStart % elemBytes) != 0ull || (isRaw && (nativeStart & 15ull) != 0ull) ||
+                    (srv_backing::TryGetCachedBufferHeapType(
+                         resolved.native.Get(), registry_->BufferMutationEpoch(), heapType) &&
+                     heapType == D3D12_HEAP_TYPE_READBACK)) {
+                    return DXGI_ERROR_UNSUPPORTED;
+                }
+                if (prePeekHint.outDecodedFromRegistry) *prePeekHint.outDecodedFromRegistry = true;
+                recordBufRegXray();
+                const HRESULT hr = finishBufferSrv(
+                    std::move(resolved.native), nativeStart / elemBytes, static_cast<UINT>(count),
+                    static_cast<UINT>(count), resolved.offset, false,
+                    resolved.exactBase ? bufExact_ : bufInterval_);
+                if (outBufMeta) {
+                    outBufMeta->projectedTitleVa = titleAddr + localStart;
+                    outBufMeta->projectionToken = resolved.token;
+                }
+                return hr;
+            }
             if (resolved.native) {
                 if (resolved.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
                     !(resolved.desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&

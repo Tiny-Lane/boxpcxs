@@ -972,7 +972,8 @@ bool TryBuildOffsetZeroRawUavShadowResult(
     }
     outResult.ok = true;
     outResult.uavShadow = pc_compat::ScarlettDescriptorBridge::BuildBufferRangeShadowEntry(
-        shadowRes, srcNative, totalOffBytes, spanBytes, false);
+        shadowRes, srcNative, totalOffBytes, spanBytes, false,
+        {outResult.knownTitleVa, outResult.projectionToken});
     outResult.uavDesc = uavDesc;
     outResult.nativeResourceDesc = shadowRes->GetDesc();
     outResult.hasNativeResourceDesc = true;
@@ -1079,8 +1080,14 @@ bool TryDecodeUnalignedGpuStructuredBufferSrv(
         return false;
     }
     const UINT64 viewStartOffsetBytes = isStridedTyped ? stridedStartBytes : (firstElement * elemBytes);
-    const UINT64 peekTotalStart = peekMeta.offset + viewStartOffsetBytes;
-    if (!(isStridedTyped || ((isStructured || isTyped) && (peekMeta.offset % elemBytes) != 0ull) ||
+    pc_compat::srv_backing::BufferProjectionWindow peekWindow{peekMeta.offset, 0ull};
+    if (peekMeta.isProjectedBuffer && !pc_compat::srv_backing::ResolveBufferProjectionWindow(
+            peekMeta.offset, peekMeta.backingBytes, peekMeta.nativeBaseOffset, peekMeta.desc.Width, peekWindow)) {
+        return false;
+    }
+    if (viewStartOffsetBytes > UINT64_MAX - peekWindow.nativeOffset) return false;
+    const UINT64 peekTotalStart = peekWindow.nativeOffset + viewStartOffsetBytes;
+    if (!(isStridedTyped || ((isStructured || isTyped) && (peekWindow.nativeOffset % elemBytes) != 0ull) ||
           (isRaw && (peekTotalStart & 15ull) != 0ull))) {
         return false;
     }
@@ -1132,13 +1139,22 @@ bool TryDecodeUnalignedGpuStructuredBufferSrv(
         resolved.offset > resolved.desc.Width || viewRequiredBytes > resolved.desc.Width - resolved.offset) {
         return false;
     }
+    pc_compat::srv_backing::BufferProjectionWindow window{
+        resolved.offset, resolved.desc.Width - resolved.offset};
+    if (resolved.isProjectedBuffer &&
+        (!pc_compat::srv_backing::ResolveBufferProjectionWindow(
+            resolved.offset, resolved.backingBytes, resolved.nativeBaseOffset, resolved.desc.Width, window) ||
+         viewRequiredBytes > window.remainingBytes)) {
+        return false;
+    }
     if (isStridedTyped) {
-        const UINT64 avail = resolved.desc.Width - resolved.offset;
+        const UINT64 avail = window.remainingBytes;
         viewSpanBytes = ((resByteSize > stridedStartBytes && resByteSize <= avail) ? resByteSize : avail) - stridedStartBytes;
         if (!viewSpanBytes) return false;
     }
-    const UINT64 totalStartBytes = resolved.offset + viewStartOffsetBytes;
+    const UINT64 totalStartBytes = window.nativeOffset + viewStartOffsetBytes;
     const UINT64 titleStartAddr = (titleAddr <= UINT64_MAX - viewStartOffsetBytes) ? (titleAddr + viewStartOffsetBytes) : 0ull;
+    if (resolved.isProjectedBuffer && !titleStartAddr) return false;
     const UINT sanitizedMapping = pc_compat::srv_backing::SanitizeComponentMapping(pc_compat::srv_backing::ReadU32(viewPtr, 0x08u));
     D3D12_HEAP_TYPE hpType = D3D12_HEAP_TYPE_DEFAULT;
     const bool gotHp = pc_compat::srv_backing::TryGetCachedBufferHeapType(
@@ -1168,6 +1184,13 @@ bool TryDecodeUnalignedGpuStructuredBufferSrv(
         outResult.skipReconcileForTrustedBuffer = true;
         outResult.resourceIsNativeUnwrapped = true;
         outResult.encodedStride = encStride;
+        if (resolved.isProjectedBuffer) {
+            outResult.knownTitleVa = titleStartAddr;
+            outResult.projectionToken = resolved.token;
+            if (outResult.uavShadow.shadowResource) {
+                outResult.uavShadow.projection = {titleStartAddr, resolved.token};
+            }
+        }
         return true;
     };
     const auto acquireShadow = [&](UINT64 allocSpan, UINT64 copySpan, ComPtr<ID3D12Resource>& outSh,
@@ -1179,11 +1202,12 @@ bool TryDecodeUnalignedGpuStructuredBufferSrv(
                 outSh, resolved.native.Get(), totalStartBytes, copySpan, true);
             return true;
         }
-        return !isGpuWrittenLazy() && titleStartAddr != 0ull && StageUnalignedRawCpuUploadShadow(self, titleStartAddr, copySpan, outSh);
+        return !resolved.isProjectedBuffer && !isGpuWrittenLazy() && titleStartAddr != 0ull &&
+            StageUnalignedRawCpuUploadShadow(self, titleStartAddr, copySpan, outSh);
     };
 
     if (isTyped) {
-        if ((resolved.offset % elemBytes) == 0ull || !self->desktop ||
+        if ((window.nativeOffset % elemBytes) == 0ull || !self->desktop ||
             !SupportsTypedBufferSrvFormat(*self->desktop.Get(), viewFmt)) return false;
         ComPtr<ID3D12Resource> shRes;
         pc_compat::ScarlettDescriptorBridge::UavShadowEntry shEntry{};
@@ -1453,6 +1477,8 @@ bool DecodePendingRawSrvSnapshot(
         outResult.resource != nullptr &&
         outResult.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER;
     if (!outResult.useDefaultDesc && outResult.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        outResult.knownTitleVa = bufMeta.projectedTitleVa;
+        outResult.projectionToken = bufMeta.projectionToken;
         if (!decodedFromRegistry && outResult.resource != nullptr && bufMeta.titleAddr != 0ull && self->resourceRegistry) {
             if (prePeekHint.active && !prePeekHint.peekHit && prePeekHint.titleAddr == bufMeta.titleAddr) {
                 outResult.umaFallbackBufTitleVa = bufMeta.titleAddr;
@@ -1540,20 +1566,26 @@ bool DecodePendingRawSrvSnapshot(
                             self->descriptors->AcquireUnalignedRawBufferShadow(
                                 outResult.resource.Get(), rawStartBytes, rawSpanBytes, false, shadowRes)) {
                             outResult.uavShadow = pc_compat::ScarlettDescriptorBridge::BuildBufferRangeShadowEntry(
-                                shadowRes, outResult.resource.Get(), rawStartBytes, rawSpanBytes, true);
+                                shadowRes, outResult.resource.Get(), rawStartBytes, rawSpanBytes, true,
+                                {outResult.knownTitleVa, outResult.projectionToken});
                             translated_gfx_detail::NoteDirectBindlessShadowHeapMaterialized();
                             outResult.resource = std::move(shadowRes);
                             outResult.srvDesc = pc_compat::MakeOffsetZeroRawSrvDesc(
                                 rawSpanBytes, outResult.srvDesc.Shader4ComponentMapping);
                             shdUsed = true;
                             shdDef = true;
-                        } else if (!isGpuWrittenBufferLazy() && titleStartAddr != 0ull &&
+                        } else if (!outResult.projectionToken && !isGpuWrittenBufferLazy() && titleStartAddr != 0ull &&
                                    StageUnalignedRawCpuUploadShadow(self, titleStartAddr, rawSpanBytes, shadowRes)) {
                             outResult.resource = std::move(shadowRes);
                             outResult.srvDesc = pc_compat::MakeOffsetZeroRawSrvDesc(
                                 rawSpanBytes, outResult.srvDesc.Shader4ComponentMapping);
                             shdUsed = true;
                             shdCpu = true;
+                        }
+                        // The translated raw view requires a live, aligned copy of the projected bytes.
+                        if (outResult.projectionToken && !shdUsed) {
+                            outResult = {};
+                            return false;
                         }
                     }
                 }
@@ -1939,15 +1971,19 @@ bool DecodePendingRawUavSnapshot(
             return false;
         }
         if (peekMeta.hasNative) {
-            if (peekMeta.offset > peekMeta.desc.Width ||
-                bufViewRequiredBytes > peekMeta.desc.Width - peekMeta.offset) {
+            if (peekMeta.offset > peekMeta.desc.Width) return false;
+            pc_compat::srv_backing::BufferProjectionWindow window{
+                peekMeta.offset, peekMeta.desc.Width - peekMeta.offset};
+            if ((peekMeta.isProjectedBuffer && !pc_compat::srv_backing::ResolveBufferProjectionWindow(
+                    peekMeta.offset, peekMeta.backingBytes, peekMeta.nativeBaseOffset, peekMeta.desc.Width, window)) ||
+                bufViewRequiredBytes > window.remainingBytes) {
                 return false;
             }
             if (isStridedTyped) {
-                const UINT64 availBytes = peekMeta.desc.Width - peekMeta.offset;
+                const UINT64 availBytes = window.remainingBytes;
                 const UINT64 boundedAvail =
                     (resByteSize > stridedStartBytes && resByteSize <= availBytes) ? resByteSize : availBytes;
-                const UINT64 totalOff = peekMeta.offset + stridedStartBytes;
+                const UINT64 totalOff = window.nativeOffset + stridedStartBytes;
                 const UINT64 tailBytes = boundedAvail - stridedStartBytes;
                 const bool exactTyped =
                     (bufEffectiveStride == bufTypedElemBytes) &&
@@ -1970,6 +2006,7 @@ bool DecodePendingRawUavSnapshot(
     uavResolveOpts.includeNative = true;
     bool uavResolvedOk = false;
     if (uavDim == D3D12_UAV_DIMENSION_BUFFER &&
+        !peekMeta.isProjectedBuffer &&
         peekMeta.hasNative &&
         peekMeta.baseAddress != 0ull &&
         peekMeta.baseAddress != lookupAddr &&
@@ -1977,6 +2014,7 @@ bool DecodePendingRawUavSnapshot(
         resolved.native &&
         resolved.exactBase &&
         resolved.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+        resolved.token == peekMeta.token &&
         resolved.desc.Width == peekMeta.desc.Width) {
         resolved.offset = peekMeta.offset;
         resolved.exactBase = peekMeta.exactBase;
@@ -2048,15 +2086,29 @@ bool DecodePendingRawUavSnapshot(
               (bufEffectiveFlags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u)
         : 0u;
     if (uavDim == D3D12_UAV_DIMENSION_BUFFER) {
-        if (resolved.offset > resolved.desc.Width ||
-            bufViewRequiredBytes > resolved.desc.Width - resolved.offset) {
+        if (resolved.offset > resolved.desc.Width) return false;
+        pc_compat::srv_backing::BufferProjectionWindow window{
+            resolved.offset, resolved.desc.Width - resolved.offset};
+        if ((resolved.isProjectedBuffer && !pc_compat::srv_backing::ResolveBufferProjectionWindow(
+                resolved.offset, resolved.backingBytes, resolved.nativeBaseOffset, resolved.desc.Width, window)) ||
+            bufViewRequiredBytes > window.remainingBytes) {
             return false;
         }
+        const UINT64 localStart = isStridedTyped ? stridedStartBytes : bufFirstElement * bufElemBytes;
+        const UINT64 totalOffBytes = window.nativeOffset + localStart;
+        if (resolved.isProjectedBuffer) {
+            // WriteUnorderedAccessViewX does not carry a separate counter
+            // resource. Do not turn encoded counter use into a plain UAV.
+            if (pc_compat::srv_backing::ReadU64(viewPtr, 0x18u) != 0ull ||
+                localStart > UINT64_MAX - titleAddr) return false;
+            outResult.knownTitleVa = titleAddr + localStart;
+            outResult.projectionToken = resolved.token;
+            outResult.resourceIsNativeUnwrapped = true;
+        }
         if (isStridedTyped) {
-            const UINT64 availBytes = resolved.desc.Width - resolved.offset;
+            const UINT64 availBytes = window.remainingBytes;
             const UINT64 boundedAvail =
                 (resByteSize > stridedStartBytes && resByteSize <= availBytes) ? resByteSize : availBytes;
-            const UINT64 totalOffBytes = resolved.offset + stridedStartBytes;
             const UINT64 tailBytes = boundedAvail - stridedStartBytes;
             const bool exactTyped =
                 (bufEffectiveStride == bufTypedElemBytes) &&
@@ -2089,7 +2141,6 @@ bool DecodePendingRawUavSnapshot(
                 uavDesc.Buffer = {totalOffBytes / 4ull, static_cast<UINT>(rawSpanBytes / 4ull), 0u, 0ull, D3D12_BUFFER_UAV_FLAG_RAW};
             }
         } else {
-            const UINT64 totalOffBytes = resolved.offset + bufFirstElement * static_cast<UINT64>(bufElemBytes);
             const UINT64 viewSpanBytes = static_cast<UINT64>(bufNumElements) * static_cast<UINT64>(bufElemBytes);
             const bool isStructuredOrRaw = (bufEffectiveStride > 0u) || ((bufEffectiveFlags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u);
             if (isStructuredOrRaw && ((totalOffBytes & 15ull) != 0ull) && ((viewSpanBytes & 3ull) == 0ull) &&
@@ -2099,10 +2150,11 @@ bool DecodePendingRawUavSnapshot(
                         pc_compat::MakeOffsetZeroRawUavDesc(viewSpanBytes), origBufEncodedStride, outResult)) {
                     return true;
                 }
-                if ((resolved.offset % static_cast<UINT64>(bufElemBytes)) != 0ull) return false;
+                if ((window.nativeOffset % static_cast<UINT64>(bufElemBytes)) != 0ull ||
+                    resolved.isProjectedBuffer) return false;
             }
-            if ((resolved.offset % static_cast<UINT64>(bufElemBytes)) == 0ull) {
-                uavDesc.Buffer = {bufFirstElement + (resolved.offset / static_cast<UINT64>(bufElemBytes)),
+            if ((window.nativeOffset % static_cast<UINT64>(bufElemBytes)) == 0ull) {
+                uavDesc.Buffer = {totalOffBytes / static_cast<UINT64>(bufElemBytes),
                                   bufNumElements, bufEffectiveStride, 0ull, bufEffectiveFlags};
                 if (bufEffectiveStride > 0u) (void)pc_compat::TryConvertStructuredBufferUavToRaw(uavDesc);
             } else {
@@ -2191,6 +2243,9 @@ bool DecodePendingRawUavSnapshot(
             resolved.native.Get(), 0ull, UINT64_MAX);
     }
     if (willUseShadow) {
+        // The general fallback synchronizes a whole resource. A projected
+        // UAV must never copy back outside the registered view's byte range.
+        if (resolved.isProjectedBuffer) return false;
         const INT64 tShd0 = xrayOn ? pc_compat::srv_backing::QueryPendDecQpcNow() : 0LL;
         const bool shdOk = TryMaterializeShadowUavForPendingRaw(
             self, resolved.native.Get(), resolved.desc, uavDesc, finalDesc, outResult,
@@ -3083,11 +3138,13 @@ void WriteRawDescriptorImmediateFallback(
         } else if (res.skipReconcileForTrustedBuffer) {
             // The decoder may bind an offset-zero shadow. Its descriptor needs
             // the original stride and source range even on an immediate write.
-            hr = self->descriptors->WriteDecodedBufferShaderResourceView(res, {destination});
+            hr = self->descriptors->WriteDecodedBufferView(res, {destination});
         } else {
             hr = self->descriptors->CreateShaderResourceView(
                 res.resource.Get(), res.useDefaultDesc ? nullptr : &res.srvDesc, {destination});
         }
+    } else if (res.projectionToken != 0ull) {
+        hr = self->descriptors->WriteDecodedBufferView(res, {destination});
     } else if (res.uavShadow.shadowResource != nullptr) {
         hr = self->descriptors->WriteShadowedUnorderedAccessView(
             {destination}, res.uavShadow, res.counter.Get(),

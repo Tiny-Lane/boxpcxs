@@ -59,6 +59,8 @@ public:
         UINT64 token = 0;
         // Byte offset of baseAddress in the complete native resource.
         UINT64 nativeBaseOffset = 0;
+        // The registered window is authoritative even at native offset zero.
+        bool isProjectedBuffer = false;
     };
 
     // Lightweight POD metadata snapshot returned with ZERO COM AddRef/Release.
@@ -79,6 +81,7 @@ public:
         // Populated by lookups whose key is a native resource.
         bool hasOtherNativeBindings = false;
         UINT64 nativeBaseOffset = 0;
+        bool isProjectedBuffer = false;
     };
 
     // Fine-grained control for ResolveAny() to skip unnecessary COM AddRef/Release.
@@ -310,9 +313,12 @@ public:
 
     // Lightweight zero-AddRef/Release metadata lookup by unwrapped native resource pointer.
     bool TryPeekByNativeMetadata(const ID3D12Resource* native, SpanMetadata& out) const noexcept;
+    // A native-only caller has no title VA to identify a projected view.
+    bool TryPeekUnprojectedBufferMetadata(const ID3D12Resource* native, SpanMetadata& out) const noexcept;
 
     // Resolve a guest address among the bindings of this native buffer.
-    bool TryPeekBufferMetadataAtAddress(const ID3D12Resource* native, UINT64 address, SpanMetadata& out) const noexcept;
+    bool TryPeekBufferMetadataAtAddress(const ID3D12Resource* native, UINT64 address, SpanMetadata& out,
+                                        UINT64 expectedBindingToken = 0ull) const noexcept;
 
     // Replaces out with the buffer registrations of one native resource.
     HRESULT CollectBufferMetadataByNative(
@@ -330,6 +336,9 @@ public:
     {
         return ResolveByNative(native, out);
     }
+
+    // Cache identity remains unique across registry object address reuse.
+    [[nodiscard]] UINT64 RegistryId() const noexcept { return registryId_; }
 
     // Monotonic mutation epoch (even when quiescent, incremented twice per mutation).
     [[nodiscard]] UINT64 MutationEpoch() const noexcept

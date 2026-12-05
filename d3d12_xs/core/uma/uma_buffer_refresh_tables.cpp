@@ -178,7 +178,8 @@ UmaBufferRefreshResult RefreshRegisteredUmaBufferAtVa(
     const UmaBufferRefreshContext& ctx,
     ID3D12Resource* nativeBuffer,
     UINT64 titleVa,
-    UINT64 requestedBytes) noexcept
+    UINT64 requestedBytes,
+    UINT64 expectedBindingToken) noexcept
 {
     UmaBufferRefreshResult result{};
     if (!UmaBufferRefreshEnabled()) {
@@ -190,15 +191,14 @@ UmaBufferRefreshResult RefreshRegisteredUmaBufferAtVa(
         result.status = UmaBufferRefreshStatus::SkippedInvalid;
         return result;
     }
-    if (ctx.isInPlace) {
+    if (ctx.isInPlace && expectedBindingToken == 0ull) {
         result.status = UmaBufferRefreshStatus::UpToDate;
         return result;
     }
 
     pc_compat::ScarlettResourceAddressRegistry::SpanMetadata spanMeta{};
-    // RefreshUmaBufferRange uses one offset for both guest and native memory.
-    if (!ctx.resourceRegistry->TryPeekBufferMetadataAtAddress(nativeBuffer, titleVa, spanMeta) ||
-        spanMeta.baseAddress == 0ull || spanMeta.nativeBaseOffset != 0ull) {
+    if (!ctx.resourceRegistry->TryPeekBufferMetadataAtAddress(
+            nativeBuffer, titleVa, spanMeta, expectedBindingToken) || spanMeta.baseAddress == 0ull) {
         result.status = UmaBufferRefreshStatus::SkippedInvalid;
         return result;
     }
@@ -212,7 +212,8 @@ UmaBufferRefreshResult RefreshRegisteredUmaBufferAtVa(
         bytes = (std::min)(avail, cap);
     }
     return RefreshUmaBufferRange(
-        ctx, nativeBuffer, spanMeta.baseAddress, spanMeta.backingBytes, offset, bytes, spanMeta.token);
+        ctx, nativeBuffer, spanMeta.baseAddress, spanMeta.backingBytes, offset, bytes, spanMeta.token,
+        spanMeta.nativeBaseOffset, spanMeta.isProjectedBuffer);
 }
 
 UINT RefreshTranslatedTableUmaBuffers(
@@ -652,7 +653,9 @@ UINT RefreshTranslatedTableUmaBuffers(
                 bindingToken = slot->bindingToken;
             } else {
                 pc_compat::ScarlettResourceAddressRegistry::SpanMetadata spanMeta{};
-                const bool found = ctx.resourceRegistry->TryPeekByNativeMetadata(rawRes, spanMeta) &&
+                // The descriptor supplies a native byte range, without the title view
+                // necessary to select one of several projected windows of the same backing.
+                const bool found = ctx.resourceRegistry->TryPeekUnprojectedBufferMetadata(rawRes, spanMeta) &&
                                    spanMeta.baseAddress != 0ull && spanMeta.backingBytes != 0ull;
                 if (found) {
                     baseAddr = spanMeta.baseAddress;
@@ -901,7 +904,7 @@ UINT RefreshBindlessHeapUmaBuffers(
                 if (slot != nullptr && inserted) {
                     if (!IsUmaBufferKnownSkipForBindless(res)) {
                         pc_compat::ScarlettResourceAddressRegistry::SpanMetadata spanMeta{};
-                        if (ctx.resourceRegistry->TryPeekByNativeMetadata(res, spanMeta) &&
+                        if (ctx.resourceRegistry->TryPeekUnprojectedBufferMetadata(res, spanMeta) &&
                             spanMeta.baseAddress != 0ull && spanMeta.backingBytes != 0ull) {
                             slot->baseAddress = spanMeta.baseAddress;
                             slot->backingBytes = spanMeta.backingBytes;
@@ -940,7 +943,7 @@ UINT RefreshBindlessHeapUmaBuffers(
                     continue;
                 }
                 pc_compat::ScarlettResourceAddressRegistry::SpanMetadata spanMeta{};
-                if (!ctx.resourceRegistry->TryPeekByNativeMetadata(res, spanMeta) ||
+                if (!ctx.resourceRegistry->TryPeekUnprojectedBufferMetadata(res, spanMeta) ||
                     spanMeta.baseAddress == 0ull || spanMeta.backingBytes == 0ull) {
                     continue;
                 }

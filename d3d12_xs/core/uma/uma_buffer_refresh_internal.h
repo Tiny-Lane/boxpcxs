@@ -150,12 +150,15 @@ struct XmemSectionRangeEpochToken {
 struct UmaBufferBinding {
     std::weak_ptr<const pc_compat::ScarlettResourceAddressRegistry> registry;
     UINT64 token = 0ull;
+    UINT64 nativeBaseOffset = 0ull;
+    bool isProjectedBuffer = false;
 
     [[nodiscard]] bool IsCurrent(ID3D12Resource* nativeBuffer) const noexcept;
 
     [[nodiscard]] bool operator==(const UmaBufferBinding& other) const noexcept
     {
-        return token == other.token &&
+        return token == other.token && nativeBaseOffset == other.nativeBaseOffset &&
+            isProjectedBuffer == other.isProjectedBuffer &&
             !registry.owner_before(other.registry) && !other.registry.owner_before(registry);
     }
 };
@@ -168,7 +171,6 @@ struct BufferSyncRecord {
     UINT64 titleBaseAddr = 0ull;
     UINT64 backingBytes = 0ull;
     UmaBufferBinding binding;
-    UINT64 bufferWidth = 0ull;
     UINT64 effectiveSpan = 0ull;
     UINT64 cpuBaseAddr = 0ull;
     UINT64 xmemVadBase = 0ull; // Cached AllocationBase for same-VAD WriteWatch coalescing.
@@ -463,6 +465,8 @@ struct BufferSyncRecord {
 };
 
 struct DirtySlice {
+    // Destination relative to the title window. Apply the native binding offset
+    // only when recording a copy or writing the native mapping.
     UINT64 dstOffset = 0ull;
     size_t payloadOffset = 0u;
     UINT64 bytes = 0ull;

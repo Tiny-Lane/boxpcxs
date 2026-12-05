@@ -175,6 +175,14 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
 
 ## Resource synchronization and indirect dispatch
 
+### Buffer projections
+
+For a registered title window, the native offset is the projection's origin plus the requested offset from the title base. The remaining range ends at the earlier of the logical window end and the native resource end. An explicit projection still has its own logical extent when its origin is zero. Root and IA access validate the resolved GPU address. Where the translated shader uses a bounded table, its descriptor uses the logical length. A direct root descriptor carries the GPU virtual address, so native hardware bounds cannot be inferred from that root parameter. [Registry](../d3d12_xs/scarlett_resource_registry.h) · [Microsoft root descriptors](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-descriptors-directly-in-the-root-signature)
+
+The desktop SDK requires 256-byte constant-buffer address alignment, while the GDKX 261000 Gen9 header defines 16 bytes. The desktop check applies to the resulting GPU address. Descriptor publication retains the title address and registration token separately from the normalized desktop descriptor. Projected UMA uploads keep the original guest-relative dirty-page coordinates and add the native origin when recording transfers. Refresh respects GPU-owned bytes on the shared resource. [Compute root binding](../d3d12_xs/core/binding/binding_root_tables.cpp) · [Descriptor materialization](../d3d12_xs/descriptors/descriptor_materialization.cpp) · [UMA refresh](../d3d12_xs/core/uma/uma_buffer_refresh.cpp)
+
+Targeted coverage is available in `d3d12_xs_binding_uma_coherency_test.exe` under `--root-exact-lookup`, `--projected-buffer-view`, and `--projected-uma`. The projection registry is exercised with real native resources and GPU readback. Title-side shared resource creation, copy-region projection and GPU-to-title readback require further integration. [Regression tests](../d3d12_xs/test_binding_uma_coherency.cpp) · [Audit status](audit/problem/README.md#资源身份与内存)
+
 - `SetIndexBufferX` accepts GPU-only interior addresses when the registered
   buffer covers the complete index view. It keeps the same-base candidate
   search for overlapping registrations and leaves native resolution and
