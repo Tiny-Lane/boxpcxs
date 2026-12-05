@@ -1253,6 +1253,7 @@ static int TestLazyDirectVisibleMaterialization()
 {
     using Microsoft::WRL::ComPtr;
     using namespace pc_compat;
+    using namespace d3d12_internal::cmdlist_binding_detail;
     using Bridge = ScarlettDescriptorBridge;
 
     const HMODULE d3d12Dll = LoadLibraryW(L"d3d12.dll");
@@ -1290,19 +1291,22 @@ static int TestLazyDirectVisibleMaterialization()
         std::puts("DEMO-UMA-01 BLOCKED: incompatible descriptor stride");
         return 2;
     }
-    std::vector<Bridge::CpuMirrorToken> visTokens(16u);
+    constexpr UINT kLogicalSlots = 128u;
+    constexpr UINT kViewHeapLimit = 63u;
+    std::vector<Bridge::CpuMirrorToken> visTokens(kLogicalSlots);
     std::vector<Bridge::CpuMirrorToken> cpuTokens(8u);
     const UINT64 visBase = reinterpret_cast<UINT64>(visTokens.data());
     const UINT64 cpuBase = reinterpret_cast<UINT64>(cpuTokens.data());
 
     Bridge bridge(device.Get());
     bridge.SetCpuCopyMirrorEnabled(true);
+    bridge.SetTranslatedHeapLayout(kViewHeapLimit, 0u);
     Bridge::HeapOptions visOpts{};
     visOpts.xboxCpu = {visBase, inc};
     visOpts.xboxGpu = {visBase, inc};
     visOpts.mirrorXboxCpu = true;
     D3D12_DESCRIPTOR_HEAP_DESC visHd{
-        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kLogicalSlots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
     std::unique_ptr<Bridge::Heap> visHeap;
     if (FAILED(bridge.CreateHeap(visHd, visOpts, visHeap)) || !visHeap || !visHeap->NativeVisibleHeap()) {
         std::puts("DEMO-UMA-01 BLOCKED: visible heap creation failed");
@@ -1402,8 +1406,9 @@ static int TestLazyDirectVisibleMaterialization()
         std::puts("FAIL: DEMO-UMA-01 lazy SRV/UAV write failed");
         return 1;
     }
-    if (proxyA->IsMaterialized()) {
-        std::puts("FAIL: DEMO-UMA-01 lazyTexA materialized prematurely at view creation");
+    const auto unresolvedTexture = ScanTableAliasAccess(&bridge, visBase + 4u * inc, 1u, nullptr, true, true);
+    if (proxyA->IsMaterialized() || unresolvedTexture.complete) {
+        std::puts("FAIL: DEMO-UMA-01 an unmaterialized texture UAV must remain unresolved");
         return 1;
     }
 
@@ -1459,7 +1464,12 @@ static int TestLazyDirectVisibleMaterialization()
     static constexpr char kReadHlsl[] =
         "Texture2D<uint> inTex : register(t0);\n"
         "RWByteAddressBuffer outBuf : register(u0);\n"
-        "[numthreads(1,1,1)] void main() { outBuf.Store(0, inTex.Load(int3(3, 5, 0))); }\n";
+        "RWTexture2D<uint> nullTex : register(u1);\n"
+        "[numthreads(1,1,1)] void main() {\n"
+        "    uint empty = nullTex[uint2(0, 0)];\n"
+        "    nullTex[uint2(0, 0)] = 0xDEADBEEFu;\n"
+        "    outBuf.Store(0, inTex.Load(int3(3, 5, 0)) ^ empty);\n"
+        "}\n";
     if (!CompileTestHlsl(kWriteHlsl, "lazy_write.hlsl", writeCs) ||
         !CompileTestHlsl(kReadHlsl, "lazy_read.hlsl", readCs)) {
         std::puts("DEMO-UMA-01 BLOCKED: shader compilation failed");
@@ -1496,10 +1506,34 @@ static int TestLazyDirectVisibleMaterialization()
     outUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
     outUav.Buffer.NumElements = 64u;
     outUav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    // Keep the real buffer and R32_UINT texture null view together in an
+    // overflow table. The retained lease owns this exact native table at dispatch.
+    constexpr UINT kOutputTableSlot = 80u;
+    const UINT64 outputTitle = visBase + UINT64{kOutputTableSlot} * inc;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC nullUav{};
+    nullUav.Format = DXGI_FORMAT_R32_UINT;
+    nullUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     D3D12_GPU_DESCRIPTOR_HANDLE outBufGpu{};
     ComPtr<Bridge::DynamicTableLease> leaseOut;
-    if (FAILED(bridge.CreateUnorderedAccessView(outBuf.Get(), nullptr, &outUav, {static_cast<SIZE_T>(visBase + 8u * inc)})) ||
-        FAILED(bridge.ResolveGpuTableForTranslated(visBase + 8u * inc, 1u, outBufGpu, nullptr, nullptr, nullptr, &leaseOut))) {
+    if (FAILED(bridge.CreateUnorderedAccessView(outBuf.Get(), nullptr, &outUav, {static_cast<SIZE_T>(outputTitle)})) ||
+        FAILED(bridge.CreateUnorderedAccessView(nullptr, nullptr, &nullUav, {static_cast<SIZE_T>(outputTitle + inc)})) ||
+        FAILED(bridge.ResolveGpuTableForTranslated(outputTitle, 2u, outBufGpu, nullptr, nullptr, nullptr, &leaseOut, true)) ||
+        !leaseOut) {
+        std::puts("FAIL: DEMO-UMA-01 mixed buffer and typed-null UAV lease creation");
+        return 1;
+    }
+    std::array<Bridge::CpuMirrorToken, 2u> outputPrefix{};
+    const auto outputScan = ScanDescriptorTableTokens(outputTitle, 2u, true, outputPrefix);
+    const auto outputAccess = ScanTableAliasAccess(&bridge, outputTitle, 2u, &outputScan, true, true, outputPrefix);
+    if (outputScan.uavTokens.size() != 2u || !outputAccess.complete || outputAccess.writers.size() != 1u ||
+        outputAccess.writers.front() != outBuf.Get() || !outputAccess.textures.empty()) {
+        std::puts("FAIL: DEMO-UMA-01 typed-null UAV must add no writer or texture transition");
+        return 1;
+    }
+    auto staleNull = outputPrefix[1u];
+    staleNull.kindAndGen ^= 1u << 4u;
+    if (ScanTableAliasAccess(&bridge, reinterpret_cast<UINT64>(&staleNull), 1u).complete) {
+        std::puts("FAIL: DEMO-UMA-01 stale UAV token accepted as an explicit null view");
         return 1;
     }
 
@@ -1515,7 +1549,7 @@ static int TestLazyDirectVisibleMaterialization()
             params[nParams].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
             ++nParams;
         }
-        ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 0u, 0u, 0u};
+        ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, hasSrv ? 2u : 1u, 0u, 0u, 0u};
         params[nParams].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[nParams].DescriptorTable = {1u, &ranges[1]};
         params[nParams].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -1538,7 +1572,11 @@ static int TestLazyDirectVisibleMaterialization()
     }
 
     ID3D12Resource* const natTexA = proxyA->NativeResourceIfMaterialized();
-    if (!natTexA) {
+    const auto textureAccess = ScanTableAliasAccess(&bridge, visBase + 4u * inc, 1u, nullptr, true, true);
+    if (!natTexA || !textureAccess.complete || textureAccess.textures.size() != 1u ||
+        textureAccess.textures.front().resource.Get() != natTexA || textureAccess.textures.front().firstMip != 1u ||
+        !textureAccess.textures.front().write) {
+        std::puts("FAIL: DEMO-UMA-01 materialized texture UAV lost its backing or subresource");
         return 1;
     }
     ID3D12DescriptorHeap* heaps[] = {visHeap->NativeVisibleHeap()};

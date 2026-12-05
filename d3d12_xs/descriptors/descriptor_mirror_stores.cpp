@@ -1947,9 +1947,9 @@ bool ScarlettDescriptorBridge::InternTokenFromPendingResult(const PendingRawMate
                     }
                     interned = InternLazyUavMirrorToken(
                         sr->GetLazyHandle(), counterHandle, eagerCounter, descPtr, stride, outToken);
-                } else {
+                } else if (ID3D12Resource* const native = sr->NativeResourceIfMaterialized()) {
                     interned = InternUavMirrorToken(
-                        sr->NativeResourceIfMaterialized(), res.counter.Get(), descPtr, stride, outToken,
+                        native, res.counter.Get(), descPtr, stride, outToken,
                         shadowPtr, /*referencedByPendingRaw=*/true, res.knownTitleVa);
                     metaAlreadyApplied = true;
                 }
@@ -1959,7 +1959,7 @@ bool ScarlettDescriptorBridge::InternTokenFromPendingResult(const PendingRawMate
                     shadowPtr, /*referencedByPendingRaw=*/true, res.knownTitleVa);
                 metaAlreadyApplied = true;
             }
-        } else if (res.isNull && descPtr) {
+        } else if (res.isNull && descPtr && !res.counter && !shadowPtr) {
             interned = InternUavMirrorToken(nullptr, nullptr, descPtr, 0u, outToken, nullptr, true, 0ull);
             metaAlreadyApplied = true;
         }
@@ -2192,33 +2192,43 @@ void ScarlettDescriptorBridge::InspectCpuMirrorSrv(const CpuMirrorToken& token,
     }
 }
 
-void ScarlettDescriptorBridge::InspectCpuMirrorUav(const CpuMirrorToken& token,
-                         D3D12_UNORDERED_ACCESS_VIEW_DESC& desc,
-                         ComPtr<ID3D12Resource>& resource,
-                         bool* mayHaveCounter) const noexcept
+auto ScarlettDescriptorBridge::InspectCpuMirrorUav(const CpuMirrorToken& token,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC& desc, ComPtr<ID3D12Resource>& resource,
+    bool* mayHaveCounter) const noexcept -> UavMirrorInspection
 {
     if (mayHaveCounter) *mayHaveCounter = true;
-    if (token.magic != kCpuMirrorTokenMagic) return;
+    if (token.magic != kCpuMirrorTokenMagic) return UavMirrorInspection::Unresolved;
     CpuMirrorToken effectiveToken = token;
     if (IsPendingRawToken(token)) {
-        if (UnpackKind(token.kindAndGen) != kCpuMirrorKindLazyUav) return;
+        if (UnpackKind(token.kindAndGen) != kCpuMirrorKindLazyUav) return UavMirrorInspection::Unresolved;
         CpuMirrorToken resolved{};
-        if (!ResolvePendingRawToken(token, true, resolved, nullptr)) return;
+        if (!ResolvePendingRawToken(token, true, resolved, nullptr)) return UavMirrorInspection::Unresolved;
         effectiveToken = resolved;
     }
     const auto kind = UnpackKind(effectiveToken.kindAndGen);
-    if (kind != kCpuMirrorKindUav && kind != kCpuMirrorKindLazyUav) return;
+    if (kind != kCpuMirrorKindUav && kind != kCpuMirrorKindLazyUav) return UavMirrorInspection::Unresolved;
     const auto record = LookupCpuMirrorViewRecord(effectiveToken);
-    if (!record) return;
+    if (!record) return UavMirrorInspection::Unresolved;
     desc = record->uav;
     // Structured views have a counter only when creation supplied a separate
     // resource, including a lazy counter whose native backing is not ready.
     if (mayHaveCounter) *mayHaveCounter = record->counter || record->counterLazyHandle;
     if (kind == kCpuMirrorKindLazyUav && record->lazyHandle) {
-        if (const auto proxy = record->lazyHandle->AcquireStrong()) resource = proxy->NativeResourceIfMaterialized();
+        const auto proxy = record->lazyHandle->AcquireStrong();
+        resource = proxy ? proxy->NativeResourceIfMaterialized() : nullptr;
     } else {
         resource = record->resource;
     }
+    if (resource) return UavMirrorInspection::Resource;
+    // An eager mirror record with a typed descriptor and no backing is materialized
+    // with a null resource. Its reads are zero and its writes are discarded by D3D12.
+    if (kind == kCpuMirrorKindUav && !record->useDefaultDesc &&
+        record->uav.ViewDimension != D3D12_UAV_DIMENSION_UNKNOWN &&
+        !record->lazyHandle && !record->counter && !record->counterLazyHandle &&
+        !record->uavShadow.shadowResource && !record->uavShadow.sourceNativeResource) {
+        return UavMirrorInspection::TypedNull;
+    }
+    return UavMirrorInspection::Unresolved;
 }
 
 ScarlettDescriptorBridge::BufferSrvInspectStatus ScarlettDescriptorBridge::InspectCpuMirrorBufferSrvEx(const CpuMirrorToken& token,

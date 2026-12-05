@@ -269,6 +269,7 @@ HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessView(ID3D12Resource* reso
     D3D12_CPU_DESCRIPTOR_HANDLE dest,
     const D3D12_RESOURCE_DESC* knownNativeDesc)
 {
+    if (!resource && (!desc || counter)) return E_INVALIDARG;
     ScarlettResource* const sr = resource ? ScarlettResource::TryFromResource(resource) : nullptr;
     if (sr && !sr->IsMaterialized()) {
         return RecordLazyUnorderedAccessView(sr, counter, desc, dest);
@@ -276,10 +277,13 @@ HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessView(ID3D12Resource* reso
     auto* original = resource;
     const D3D12_UNORDERED_ACCESS_VIEW_DESC* rawDesc = desc;
     resource = sr ? sr->EnsureNative() : resource;
-    counter = counter ? ScarlettResource::Unwrap(counter) : nullptr;
-    if (!resource && (!desc || counter)) {
-        return E_INVALIDARG;
+    auto* const nativeCounter = counter ? ScarlettResource::Unwrap(counter) : nullptr;
+    if ((original && !resource) || (counter && !nativeCounter)) {
+        // An explicit null view can only originate from a null resource argument.
+        Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
+        return E_FAIL;
     }
+    counter = nativeCounter;
     const D3D12_RESOURCE_DESC resDesc = resource
         ? (knownNativeDesc ? *knownNativeDesc : resource->GetDesc()) : D3D12_RESOURCE_DESC{};
     const bool deferRawBufferAlignment = !counter && resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&

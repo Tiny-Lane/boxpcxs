@@ -87,6 +87,7 @@ bool ResolveComputeUavTokenResource(
         if (!descriptors->ResolvePendingRawTokenForExternal(token, effective, &result) || !result.ok) {
             return false;
         }
+        if (result.isNull && (result.resource || result.counter)) return false;
         outIsNull = result.isNull;
         if (outIsNull || result.resource) {
             if (outView) *outView = result.uavDesc;
@@ -105,14 +106,15 @@ bool ResolveComputeUavTokenResource(
         }
     }
     D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
-    descriptors->InspectCpuMirrorUav(effective, view, outResource, mayHaveCounter);
+    const auto inspection = descriptors->InspectCpuMirrorUav(effective, view, outResource, mayHaveCounter);
     if (outView) *outView = view;
+    outIsNull = inspection == Bridge::UavMirrorInspection::TypedNull;
     if (outResource && kind == Bridge::kCpuMirrorKindLazyUav &&
         (outResource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0u) {
         // The lazy record can still name the source of a writable shadow.
         outResource.Reset();
     }
-    return outResource.Get() != nullptr;
+    return outIsNull || outResource.Get() != nullptr;
 }
 
 bool RecordComputeShadowCopy(
