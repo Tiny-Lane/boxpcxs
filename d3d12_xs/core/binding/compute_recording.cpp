@@ -91,8 +91,14 @@ bool ResolveComputeUavTokenResource(
         if (outIsNull || result.resource) {
             if (outView) *outView = result.uavDesc;
             if (mayHaveCounter) {
-                *mayHaveCounter = !outIsNull && result.uavDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER &&
-                    result.uavDesc.Buffer.StructureByteStride != 0u;
+                *mayHaveCounter = !outIsNull && result.counter != nullptr;
+                if (!outIsNull && !*mayHaveCounter && result.resolvedMirrorToken.magic == Bridge::kCpuMirrorTokenMagic) {
+                    // The materializer can return an existing mirror record.
+                    // Use that record to account for a lazy counter as well.
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
+                    Microsoft::WRL::ComPtr<ID3D12Resource> mirrored;
+                    descriptors->InspectCpuMirrorUav(result.resolvedMirrorToken, desc, mirrored, mayHaveCounter);
+                }
             }
             outResource = std::move(result.resource);
             return true;
