@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../scarlett_gpu_written_tracker.h"
 #include "../scarlett_vram_budget.h"
 #include <new>
 #include <utility>
@@ -41,6 +42,17 @@ public:
         if (!resource || !retireFn || (bytes && !budget)) return E_INVALIDARG;
         return AttachImpl(resource, budget, bytes, isL1, resource,
                           std::move(retireOwner), retireFn);
+    }
+
+    // Attach before publishing an internal native allocation that can be a GPU
+    // writer. Its pool owns budget accounting and may release its reference
+    // before a recorded or in-flight command list releases the native object.
+    static HRESULT AttachGpuWriteTracking(ID3D12Resource* resource) noexcept
+    {
+        return AttachResource(resource, {}, 0ull, false, {},
+            +[](void*, ID3D12Resource* native) noexcept {
+                GpuWrittenResourceTracker::Instance().RetireNativeResource(native);
+            });
     }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override

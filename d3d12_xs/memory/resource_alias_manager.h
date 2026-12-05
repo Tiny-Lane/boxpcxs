@@ -4,6 +4,7 @@
 #include "../scarlett_resource_format_policy.h"
 #include "../scarlett_resource_registry.h"
 #include "../scarlett_vram_budget.h"
+#include "scarlett_backing_budget.h"
 #include "scarlett_resource_pool_core.h"
 
 #include <d3d12.h>
@@ -287,6 +288,9 @@ public:
             createdIsPlaced = false;
             statCommitted_.fetch_add(1ull, std::memory_order_relaxed);
         }
+        if (FAILED(ScarlettBackingBudgetTag::AttachGpuWriteTracking(created.Get()))) {
+            return false;
+        }
         {
             std::unique_lock<std::shared_mutex> lock(mutex_);
             if (auto it = entries_.find(key); it != entries_.end() && it->second.shadow) {
@@ -476,6 +480,9 @@ private:
         if (bucket < kNumBuckets) {
             auto& freeVec = freeBuckets_[bucket];
             if (isPlaced || (freeCommittedBytes_ + allocBytes <= kMaxFreeCommittedBytes)) {
+                // Callers recycle only unused allocations or shadows exclusively
+                // owned by the cache. The next source needs a fresh writer identity.
+                GpuWrittenResourceTracker::Instance().RetireNativeResource(res.Get());
                 try {
                     freeVec.push_back(FreeBuf{std::move(res), isPlaced});
                     if (!isPlaced) freeCommittedBytes_ += allocBytes;
@@ -591,7 +598,8 @@ public:
                 D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(created.GetAddressOf()))
             : pc_compat::CreateCommittedResourcePreferPackedHdrCast(*device, heap, D3D12_HEAP_FLAG_NONE, desc,
                 D3D12_RESOURCE_STATE_COMMON, nullptr, desc.Format, IID_PPV_ARGS(created.GetAddressOf()));
-        if (FAILED(createHr) || !created) {
+        if (FAILED(createHr) || !created ||
+            FAILED(ScarlettBackingBudgetTag::AttachGpuWriteTracking(created.Get()))) {
             return false;
         }
         if (debugName) static_cast<void>(created->SetName(debugName));
@@ -640,7 +648,8 @@ public:
                 st, nullptr, IID_PPV_ARGS(created.GetAddressOf()))
             : pc_compat::CreateCommittedResourcePreferPackedHdrCast(*device, heap, D3D12_HEAP_FLAG_NONE, shadowDesc,
                 st, nullptr, shadowDesc.Format, IID_PPV_ARGS(created.GetAddressOf()));
-        if (FAILED(createHr) || !created) {
+        if (FAILED(createHr) || !created ||
+            FAILED(ScarlettBackingBudgetTag::AttachGpuWriteTracking(created.Get()))) {
             return nullptr;
         }
         static_cast<void>(created->SetName(L"Scarlett UAV colour twin"));

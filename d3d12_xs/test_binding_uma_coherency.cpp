@@ -3215,6 +3215,42 @@ static int TestNativeBackingRetirement()
         !check(!state->nativeBufferGpuVas.TryResolve(gpuVa, remaining), "final native release retires native VA") ||
         !check(budget->SnapshotStats().liveUmaL1Bytes == 0, "final native release frees budget")) return 1;
     std::puts("PASS: same-base and distinct VA proxy retirement preserves native GPU ownership, VA and budget until COM release");
+
+    auto& aliases = memory::ResourceAliasManager::Instance();
+    auto shadowTwin = aliases.GetOrCreateShadowUavTwin(device.Get(), state, budget, unrelated.Get(), desc);
+    if (!check(shadowTwin && shadowTwin.Get() != unrelated.Get(), "create an internal UAV shadow")) return 1;
+    ID3D12Resource* const shadowIdentity = shadowTwin.Get();
+    tracker.MarkWritten(shadowIdentity, 16u, 32u);
+    const auto shadowEpoch = tracker.QueryWriteEpoch(shadowIdentity);
+    // An outstanding native reference represents the one retained by a
+    // recorded command list after the last title reference to the source goes away.
+    aliases.EraseShadowTwinsForSource(unrelated.Get());
+    if (!check(shadowEpoch != 0 && tracker.QueryWriteEpoch(shadowIdentity) == shadowEpoch,
+        "evicting the UAV shadow preserves a retained native writer")) return 1;
+    shadowTwin.Reset();
+    if (!check(tracker.QueryWriteEpoch(shadowIdentity) == 0,
+        "final UAV shadow release retires its writer identity")) return 1;
+
+    memory::UnalignedRawShadowCache rawShadows;
+    Microsoft::WRL::ComPtr<ID3D12Resource> rawShadow;
+    if (!check(rawShadows.GetOrCreate(device.Get(), unrelated.Get(), 4u, 64u, true, rawShadow, false),
+        "create an internal unaligned UAV shadow")) return 1;
+    ID3D12Resource* const rawIdentity = rawShadow.Get();
+    tracker.MarkWritten(rawIdentity, 0u, 64u);
+    if (!check(tracker.QueryOwnership(rawIdentity, 0u, 64u).rangeWritten,
+        "track writes to the unaligned UAV shadow")) return 1;
+    rawShadow.Reset();
+    if (!check(rawShadows.ForgetResource(unrelated.Get()), "recycle an unused UAV shadow") ||
+        !check(rawShadows.GetOrCreate(device.Get(), unrelated.Get(), 8u, 64u, true, rawShadow, false),
+            "reuse the allocation for a different source range") ||
+        !check(rawShadow.Get() == rawIdentity && tracker.QueryWriteEpoch(rawIdentity) == 0,
+            "recycled native allocation starts with fresh writer identity")) return 1;
+    tracker.MarkWritten(rawIdentity, 0u, 64u);
+    rawShadow.Reset();
+    rawShadows.TrimTo(0ull);
+    if (!check(tracker.QueryWriteEpoch(rawIdentity) == 0,
+        "trimming the last native unaligned UAV reference retires its writer identity")) return 1;
+    std::puts("PASS: internal UAV shadows retire GPU ownership at final native release");
     return 0;
 }
 

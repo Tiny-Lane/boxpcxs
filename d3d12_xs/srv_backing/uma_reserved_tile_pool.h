@@ -5,6 +5,7 @@
 #include <wrl/client.h>
 
 #include "../../common/pc_compat_config.h"
+#include "../../common/srw_lock.h"
 #include "../memory/scarlett_resource_pool_core.h"
 #include "../scarlett_fence_wait.h"
 #include "../scarlett_vram_budget.h"
@@ -199,7 +200,7 @@ public:
         const UINT effBase = (std::min)(initialBaseMip, tailBaseMip);
         const UINT initLod = (initialBaseMip < mipLevels) ? initialBaseMip : tailBaseMip;
         const UINT tailTilesPerSlice = hasPacked ? packed.NumTilesForPackedMips : tracked->mipTilesPerSlice[tailBaseMip];
-        tracked->device = device;
+        tracked->owner = dev;
         tracked->mipLevels = mipLevels;
         tracked->slices = slices;
         tracked->tailBaseMip = tailBaseMip;
@@ -332,7 +333,7 @@ public:
         if (!tracked) return S_OK;
         const UINT64 target = tracked->pendingMapFence.load(std::memory_order_acquire);
         if (target == 0ull) return S_OK;
-        auto dev = tracked->device ? FindDeviceState(tracked->device) : nullptr;
+        auto dev = tracked->owner.lock();
         if (!dev) return S_OK;
         return QueueGpuWaitForFence(*dev, target, consumerQueue);
     }
@@ -353,7 +354,7 @@ public:
         if (FAILED(hr)) return hr;
         if (!consumerDev) return E_UNEXPECTED;
         std::shared_ptr<DeviceState> dev;
-        const HRESULT match = FindDeviceStateByIdentity(consumerDev.Get(), dev);
+        const HRESULT match = FindDeviceState(consumerDev.Get(), dev);
         if (FAILED(match)) return match;
         if (!dev) return S_OK;
         const UINT64 target = dev->latestSignaledFence.load(std::memory_order_acquire);
@@ -366,7 +367,9 @@ public:
     HRESULT WaitForTileQueueIdle(ID3D12Device* device) noexcept
     {
         if (!device || reservedCreated_.load(std::memory_order_relaxed) == 0ull) return S_OK;
-        auto dev = FindDeviceState(device);
+        std::shared_ptr<DeviceState> dev;
+        const HRESULT match = FindDeviceState(device, dev);
+        if (FAILED(match)) return match;
         if (!dev) return S_OK;
         std::lock_guard<std::mutex> lock(dev->mutex);
         if (!dev->tileFence || dev->tileFenceValue == 0ull) return S_OK;
@@ -381,7 +384,7 @@ public:
         outAddedBytes = 0ull;
         outNeedsUpload = false;
         auto tracked = LookupTracked(res);
-        auto dev = (tracked && tracked->device) ? FindDeviceState(tracked->device) : nullptr;
+        auto dev = tracked ? tracked->owner.lock() : nullptr;
         if (!dev) return S_FALSE;
 
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> reclaimedKeepAlive;
@@ -491,7 +494,7 @@ public:
         outNewTailBaseMip = 0u;
         outDemotedBytes = 0ull;
         auto tracked = LookupTracked(res);
-        auto dev = (tracked && tracked->device) ? FindDeviceState(tracked->device) : nullptr;
+        auto dev = tracked ? tracked->owner.lock() : nullptr;
         if (!dev) return false;
 
         UINT prevBase = 0u, newBase = 0u;
@@ -534,7 +537,8 @@ public:
         const std::shared_ptr<ScarlettVramBudget>& budget = nullptr) noexcept
     {
         if (!device || reservedCreated_.load(std::memory_order_relaxed) == 0ull) return 0ull;
-        auto dev = FindDeviceState(device);
+        std::shared_ptr<DeviceState> dev;
+        if (FAILED(FindDeviceState(device, dev))) return 0ull;
         if (!dev) return 0ull;
         UINT64 freed = 0ull;
         std::shared_ptr<ScarlettVramBudget> effectiveBudget = budget;
@@ -624,7 +628,7 @@ public:
             }
             ReleaseSRWLockExclusive(&indexLock_);
         }
-        auto dev = (tracked && tracked->device) ? FindDeviceState(tracked->device) : nullptr;
+        auto dev = tracked ? tracked->owner.lock() : nullptr;
         if (!dev) return 0ull;
         UINT64 pendingFreed = 0ull, liveFreed = 0ull, reclaimedExtra = 0ull;
         std::shared_ptr<ScarlettVramBudget> effectiveBudget = pendingUnmapBudget;
@@ -720,10 +724,12 @@ public:
     void ReleaseForDevice(ID3D12Device* device) noexcept
     {
         if (!device) return;
+        Microsoft::WRL::ComPtr<IUnknown> identity;
+        if (FAILED(device->QueryInterface(IID_PPV_ARGS(identity.GetAddressOf()))) || !identity) return;
         std::shared_ptr<DeviceState> dev;
         {
             AcquireSRWLockExclusive(&devicesLock_);
-            if (const auto it = devices_.find(device); it != devices_.end()) {
+            if (const auto it = devices_.find(identity.Get()); it != devices_.end()) {
                 dev = std::move(it->second);
                 devices_.erase(it);
             }
@@ -733,7 +739,7 @@ public:
         {
             AcquireSRWLockExclusive(&indexLock_);
             for (auto it = resourceToDevice_.begin(); it != resourceToDevice_.end();) {
-                if (!it->second || it->second->device == device) it = resourceToDevice_.erase(it);
+                if (!it->second || it->second->owner.lock() == dev) it = resourceToDevice_.erase(it);
                 else ++it;
             }
             ReleaseSRWLockExclusive(&indexLock_);
@@ -783,6 +789,7 @@ public:
     }
 
 private:
+    struct DeviceState;
     struct TileSpan { uint16_t startTile = 0u, tileCount = 0u; };
     struct SubresourceTileAlloc { uint32_t heapId = 0u; UINT totalTiles = 0u; std::vector<TileSpan> spans; };
     struct TileHeapSlab {
@@ -792,7 +799,7 @@ private:
         UINT freeTiles = kTilesPerHeap;
     };
     struct TrackedTexture {
-        ID3D12Device* device = nullptr;
+        std::weak_ptr<DeviceState> owner;
         UINT mipLevels = 0u, slices = 0u, tailBaseMip = 0u, mappedBaseMip = 0u;
         UINT neutralTileIdx = UINT_MAX;
         std::atomic<UINT> mappedBaseMipAtomic{0u};
@@ -870,55 +877,47 @@ private:
         return out;
     }
 
-    std::shared_ptr<DeviceState> FindDeviceState(ID3D12Device* device) const noexcept
+    std::shared_ptr<DeviceState> FindDeviceState(const IUnknown* identity) const noexcept
     {
         AcquireSRWLockShared(&devicesLock_);
         std::shared_ptr<DeviceState> found;
-        if (const auto it = devices_.find(device); it != devices_.end()) found = it->second;
+        if (const auto it = devices_.find(identity); it != devices_.end()) found = it->second;
         ReleaseSRWLockShared(&devicesLock_);
         return found;
     }
 
-    HRESULT FindDeviceStateByIdentity(ID3D12Device* device, std::shared_ptr<DeviceState>& out) const noexcept
+    HRESULT FindDeviceState(ID3D12Device* device, std::shared_ptr<DeviceState>& out) const noexcept
     {
-        out = FindDeviceState(device);
-        if (out) return S_OK;
-        std::vector<std::shared_ptr<DeviceState>> snap;
-        AcquireSRWLockShared(&devicesLock_);
-        try {
-            snap.reserve(devices_.size());
-            for (const auto& kv : devices_) if (kv.second) snap.push_back(kv.second);
-        } catch (...) {
-            ReleaseSRWLockShared(&devicesLock_);
-            return E_OUTOFMEMORY;
-        }
-        ReleaseSRWLockShared(&devicesLock_);
-        for (const auto& st : snap) {
-            const auto target = st->latestSignaledFence.load(std::memory_order_acquire);
-            if (target <= st->completedFenceCache.load(std::memory_order_acquire)) continue;
-            const HRESULT match = CheckFenceDeviceIdentity(device, st->device);
-            if (match == S_OK) {
-                out = st;
-                return S_OK;
-            }
-            if (FAILED(match)) return match;
-        }
-        return S_FALSE;
+        Microsoft::WRL::ComPtr<IUnknown> identity;
+        const HRESULT hr = device->QueryInterface(IID_PPV_ARGS(identity.GetAddressOf()));
+        if (FAILED(hr)) return hr;
+        if (!identity) return E_UNEXPECTED;
+        out = FindDeviceState(identity.Get());
+        return out ? S_OK : S_FALSE;
     }
 
     std::shared_ptr<DeviceState> GetOrCreateDeviceState(ID3D12Device* device) noexcept
     {
-        if (auto existing = FindDeviceState(device)) return existing;
+        // A queue can return a different interface pointer for the same COM device.
+        // Key registration by its canonical identity so submission never allocates
+        // a snapshot just to search the other registered devices.
+        Microsoft::WRL::ComPtr<IUnknown> identity;
+        if (FAILED(device->QueryInterface(IID_PPV_ARGS(identity.GetAddressOf()))) || !identity) return nullptr;
+        if (auto existing = FindDeviceState(identity.Get())) return existing;
         D3D12_FEATURE_DATA_D3D12_OPTIONS opts{};
         const bool ok = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof(opts))) &&
                         opts.TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_2;
-        auto created = std::shared_ptr<DeviceState>(new (std::nothrow) DeviceState());
-        if (!created) return nullptr;
-        created->device = device;
-        created->supported = ok;
-        AcquireSRWLockExclusive(&devicesLock_);
-        auto result = devices_.try_emplace(device, created).first->second;
-        ReleaseSRWLockExclusive(&devicesLock_);
+        std::shared_ptr<DeviceState> result;
+        try {
+            auto created = std::make_shared<DeviceState>();
+            created->device = device;
+            created->supported = ok;
+            // ReleaseForDevice unregisters this identity before the owning device dies.
+            SrwExclusiveGuard lock(devicesLock_);
+            result = devices_.try_emplace(identity.Get(), std::move(created)).first->second;
+        } catch (...) {
+            return nullptr;
+        }
         return result;
     }
 
@@ -1638,7 +1637,7 @@ private:
     }
 
     mutable SRWLOCK devicesLock_ = SRWLOCK_INIT;
-    std::unordered_map<ID3D12Device*, std::shared_ptr<DeviceState>> devices_;
+    std::unordered_map<const IUnknown*, std::shared_ptr<DeviceState>> devices_;
     mutable SRWLOCK indexLock_ = SRWLOCK_INIT;
     std::unordered_map<const ID3D12Resource*, std::shared_ptr<TrackedTexture>> resourceToDevice_;
     std::atomic<UINT64> reservedCreated_{0ull}, mipUpgrades_{0ull}, topMipDemotions_{0ull};

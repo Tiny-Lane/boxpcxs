@@ -989,9 +989,9 @@ public:
         return hit;
     }
 
-    // Called from the final native allocation lifetime tag. At this point
-    // no COM owner can access the resource; erase even a detached alias marker.
-    // Do not dereference the dying native object.
+    // Used when the last native owner releases the allocation, or when a pool
+    // has exclusive ownership and reassigns it. Erase even a detached alias
+    // marker. Use the pointer only as an identity.
     void RetireNativeResource(ID3D12Resource* native) noexcept
     {
         if (!native) return;

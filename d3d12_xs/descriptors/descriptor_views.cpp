@@ -1,4 +1,5 @@
 #include "../scarlett_descriptor_bridge.h"
+#include "../memory/scarlett_backing_budget.h"
 #include "../uma_upload/uma_upload_memory.h"
 #include "../srv_backing/srv_backing_layout.h"
 #if defined(_M_X64) || defined(__x86_64__)
@@ -77,7 +78,8 @@ bool ScarlettDescriptorBridge::PrepareUavShadow(
         const HRESULT createHr = device_->CreateCommittedResource(
             &defaultHeap, D3D12_HEAP_FLAG_NONE, &shadowDesc, shadowInitialState,
             nullptr, IID_PPV_ARGS(shadow.GetAddressOf()));
-        if (FAILED(createHr) || !shadow) {
+        if (FAILED(createHr) || !shadow ||
+            FAILED(ScarlettBackingBudgetTag::AttachGpuWriteTracking(shadow.Get()))) {
             return false;
         }
         static_cast<void>(shadow->SetName(L"Scarlett UAV shadow"));

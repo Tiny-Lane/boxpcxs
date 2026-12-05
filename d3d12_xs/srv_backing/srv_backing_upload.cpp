@@ -4,6 +4,7 @@
 #include "../memory/scarlett_upload_policy.h"
 #include "../memory/scarlett_mapped_identity.h"
 #include "../scarlett_resource_format_policy.h"
+#include "../uma_upload/upload_owner_registry.h"
 
 #include <new>
 
@@ -1464,35 +1465,12 @@ public:
             EnsureReservedTileAsyncSubmitHook();
             waitHookRegistered_.store(true, std::memory_order_release);
         }
-        {
-            SharedSrwLockGuard lock(lock_);
-            auto it = byOwner_.find(owner);
-            if (it != byOwner_.end()) return it->second;
-        }
-        ExclusiveSrwLockGuard lock(lock_);
-        auto it = byOwner_.find(owner);
-        if (it != byOwner_.end()) return it->second;
-        auto created = std::make_shared<NeutralGrayUploadCtx>();
-        try {
-            byOwner_.emplace(owner, created);
-            return created;
-        } catch (...) {
-            return nullptr;
-        }
+        return owners_.GetOrCreate(owner);
     }
 
     void Release(const void* owner) noexcept
     {
-        if (!owner) return;
-        std::shared_ptr<NeutralGrayUploadCtx> doomed;
-        {
-            ExclusiveSrwLockGuard lock(lock_);
-            auto it = byOwner_.find(owner);
-            if (it != byOwner_.end()) {
-                doomed = std::move(it->second);
-                byOwner_.erase(it);
-            }
-        }
+        auto doomed = owners_.Remove(owner);
         if (doomed) {
             std::lock_guard<std::mutex> ctxLock(doomed->mutex);
             doomed->ResetLocked();
@@ -1506,53 +1484,24 @@ public:
         const HRESULT deviceHr = consumerQueue->GetDevice(IID_PPV_ARGS(consumerDev.GetAddressOf()));
         if (FAILED(deviceHr)) return deviceHr;
         if (!consumerDev) return E_UNEXPECTED;
-        std::array<std::shared_ptr<NeutralGrayUploadCtx>, 8u> inlineSnap{};
-        size_t inlineCount = 0u;
-        std::vector<std::shared_ptr<NeutralGrayUploadCtx>> extraSnap;
-        {
-            SharedSrwLockGuard lock(lock_);
-            for (const auto& kv : byOwner_) {
-                if (!kv.second || kv.second->latestSignaledFence.load(std::memory_order_acquire) == 0ull) continue;
-                if (inlineCount < inlineSnap.size()) {
-                    inlineSnap[inlineCount++] = kv.second;
-                } else {
-                    try { extraSnap.push_back(kv.second); } catch (...) { return E_OUTOFMEMORY; }
-                }
-            }
-        }
-        for (size_t i = 0u; i < inlineCount; ++i) {
-            const HRESULT hr = inlineSnap[i]->QueueGpuWaitIfPending(consumerQueue, consumerDev.Get());
-            if (FAILED(hr)) return hr;
-        }
-        for (const auto& ctx : extraSnap) {
-            const HRESULT hr = ctx->QueueGpuWaitIfPending(consumerQueue, consumerDev.Get());
-            if (FAILED(hr)) return hr;
-        }
-        return S_OK;
+        return owners_.Visit([&](NeutralGrayUploadCtx& ctx) noexcept {
+            return ctx.QueueGpuWaitIfPending(consumerQueue, consumerDev.Get());
+        });
     }
 
     void WaitForIdle(ID3D12Device* device) noexcept
     {
         if (!device || !g_neutralGrayAnySubmitted.load(std::memory_order_relaxed)) return;
         const IUnknown* const devId = ResolveComIdentityPtr(device);
-        std::vector<std::shared_ptr<NeutralGrayUploadCtx>> snap;
-        {
-            SharedSrwLockGuard lock(lock_);
-            for (const auto& kv : byOwner_) {
-                if (kv.second) {
-                    try { snap.push_back(kv.second); } catch (...) {}
-                }
-            }
-        }
-        for (const auto& ctx : snap) {
-            if (ctx) ctx->WaitForIdleIfDevice(device, devId);
-        }
+        static_cast<void>(owners_.Visit([&](NeutralGrayUploadCtx& ctx) noexcept {
+            ctx.WaitForIdleIfDevice(device, devId);
+            return S_OK;
+        }));
     }
 
 private:
     NeutralGrayUploaderPool() noexcept = default;
-    mutable SRWLOCK lock_ = SRWLOCK_INIT;
-    std::unordered_map<const void*, std::shared_ptr<NeutralGrayUploadCtx>> byOwner_;
+    uma_upload::UploadOwnerRegistry<NeutralGrayUploadCtx> owners_;
     std::atomic<bool> waitHookRegistered_{false};
 };
 

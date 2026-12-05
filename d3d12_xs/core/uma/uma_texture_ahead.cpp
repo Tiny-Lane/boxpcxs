@@ -14,6 +14,7 @@
 #include "../../uma_upload/uma_upload_layout.h"
 #include "../../uma_upload/uma_upload_memory.h"
 #include "../../uma_upload/uma_upload_uploader.h"
+#include "../../uma_upload/upload_owner_registry.h"
 
 #include <algorithm>
 #include <array>
@@ -1595,40 +1596,12 @@ public:
     std::shared_ptr<TranslatedUploaderSlot> GetOrCreateSlot(
         const pc_compat::ScarlettUmaUploader* owner) noexcept
     {
-        if (!owner) {
-            return nullptr;
-        }
-        std::lock_guard<std::mutex> lock(mutex_);
-        const auto it = slots_.find(owner);
-        if (it != slots_.end()) {
-            return it->second;
-        }
-        try {
-            auto slot = std::make_shared<TranslatedUploaderSlot>();
-            slots_.emplace(owner, slot);
-            activeCount_.store(static_cast<uint32_t>(slots_.size()), std::memory_order_release);
-            return slot;
-        } catch (...) {
-            return nullptr;
-        }
+        return slots_.GetOrCreate(owner);
     }
 
     void ReleaseOwner(const pc_compat::ScarlettUmaUploader* owner) noexcept
     {
-        if (!owner) {
-            return;
-        }
-        std::shared_ptr<TranslatedUploaderSlot> removed;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            const auto it = slots_.find(owner);
-            if (it == slots_.end()) {
-                return;
-            }
-            removed = std::move(it->second);
-            slots_.erase(it);
-            activeCount_.store(static_cast<uint32_t>(slots_.size()), std::memory_order_release);
-        }
+        auto removed = slots_.Remove(owner);
         if (removed && !pc_compat::pool_core::IsProcessShuttingDown()) {
             std::shared_ptr<pc_compat::Rdna2AsyncTextureUploader> det;
             std::shared_ptr<UmaTextureAheadUploader> copy;
@@ -1650,38 +1623,28 @@ public:
         }
     }
 
-    HRESULT SnapshotSlots(
-        std::array<std::shared_ptr<TranslatedUploaderSlot>, 4u>& inlineSlots,
-        size_t& outInlineCount,
-        std::vector<std::shared_ptr<TranslatedUploaderSlot>>& overflowSlots) noexcept
+    template <typename Fn>
+    HRESULT VisitActive(Fn&& visit) const noexcept
     {
-        outInlineCount = 0u;
-        overflowSlots.clear();
-        if (activeCount_.load(std::memory_order_acquire) == 0u) {
-            return S_OK;
-        }
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (const auto& kv : slots_) {
-            if (!kv.second) {
-                continue;
+        if (pc_compat::pool_core::IsProcessShuttingDown()) return S_OK;
+        return slots_.Visit([&](TranslatedUploaderSlot& slot) noexcept {
+            if (!slot.asyncDetilerFast.load(std::memory_order_acquire) &&
+                !slot.aheadCopyFast.load(std::memory_order_acquire)) return S_OK;
+            std::shared_ptr<pc_compat::Rdna2AsyncTextureUploader> det;
+            std::shared_ptr<UmaTextureAheadUploader> copy;
+            {
+                std::lock_guard<std::mutex> lock(slot.initMutex);
+                det = slot.asyncDetiler;
+                copy = slot.aheadCopy;
             }
-            if (outInlineCount < inlineSlots.size()) {
-                inlineSlots[outInlineCount++] = kv.second;
-            } else {
-                try {
-                    overflowSlots.push_back(kv.second);
-                } catch (...) { return E_OUTOFMEMORY; }
-            }
-        }
-        return S_OK;
+            return visit(det.get(), copy.get());
+        });
     }
 
 private:
     TranslatedAsyncUploadManager() noexcept = default;
 
-    std::mutex mutex_;
-    std::unordered_map<const pc_compat::ScarlettUmaUploader*, std::shared_ptr<TranslatedUploaderSlot>> slots_;
-    std::atomic<uint32_t> activeCount_{0u};
+    pc_compat::uma_upload::UploadOwnerRegistry<TranslatedUploaderSlot> slots_;
 };
 
 struct TranslatedSubresourceRun {
@@ -2551,42 +2514,6 @@ HRESULT TranslatedTrySubmitAsyncTexture(
     return DXGI_ERROR_UNSUPPORTED;
 }
 
-template <typename Fn>
-HRESULT ForEachActiveUploaderSlot(Fn&& fn) noexcept
-{
-    if (pc_compat::pool_core::IsProcessShuttingDown()) {
-        return S_OK;
-    }
-    std::array<std::shared_ptr<TranslatedUploaderSlot>, 4u> inlineSlots{};
-    size_t inlineCount = 0u;
-    std::vector<std::shared_ptr<TranslatedUploaderSlot>> overflowSlots;
-    const HRESULT hr = TranslatedAsyncUploadManager::Instance().SnapshotSlots(
-        inlineSlots, inlineCount, overflowSlots);
-    if (FAILED(hr)) return hr;
-    const auto visit = [&](const std::shared_ptr<TranslatedUploaderSlot>& slot) noexcept {
-        if (!slot ||
-            (!slot->asyncDetilerFast.load(std::memory_order_acquire) &&
-             !slot->aheadCopyFast.load(std::memory_order_acquire))) {
-            return;
-        }
-        std::shared_ptr<pc_compat::Rdna2AsyncTextureUploader> det;
-        std::shared_ptr<UmaTextureAheadUploader> copy;
-        {
-            std::lock_guard<std::mutex> ilock(slot->initMutex);
-            det = slot->asyncDetiler;
-            copy = slot->aheadCopy;
-        }
-        fn(det.get(), copy.get());
-    };
-    for (size_t i = 0u; i < inlineCount; ++i) {
-        visit(inlineSlots[i]);
-    }
-    for (const auto& s : overflowSlots) {
-        visit(s);
-    }
-    return S_OK;
-}
-
 HRESULT TranslatedWaitPendingOnQueue(ID3D12CommandQueue* consumerQueue) noexcept
 {
     if (!consumerQueue) {
@@ -2594,21 +2521,14 @@ HRESULT TranslatedWaitPendingOnQueue(ID3D12CommandQueue* consumerQueue) noexcept
     }
     // A title submission can hold its publication lock here. Completion
     // callbacks run through PollTranslatedAsyncUploads outside this wait.
-    HRESULT waitHr = S_OK;
-    const HRESULT scanHr = ForEachActiveUploaderSlot(
+    return TranslatedAsyncUploadManager::Instance().VisitActive(
         [&](pc_compat::Rdna2AsyncTextureUploader* det, UmaTextureAheadUploader* copy) noexcept {
-            if (FAILED(waitHr)) return;
             if (det) {
-                waitHr = det->QueueGpuWait(consumerQueue);
-                if (FAILED(waitHr)) return;
+                const HRESULT hr = det->QueueGpuWait(consumerQueue);
+                if (FAILED(hr)) return hr;
             }
-            if (copy) {
-                waitHr = copy->QueueGpuWait(consumerQueue);
-                if (FAILED(waitHr)) return;
-            }
+            return copy ? copy->QueueGpuWait(consumerQueue) : S_OK;
         });
-    if (FAILED(scanHr)) return scanHr;
-    return FAILED(waitHr) ? waitHr : S_OK;
 }
 
 void TranslatedPollCompleted(const pc_compat::ScarlettUmaUploader* owner) noexcept
@@ -2646,19 +2566,21 @@ void EnsureTranslatedAsyncUploadBridgeRegistered() noexcept
 
 void PollTranslatedAsyncUploads() noexcept
 {
-    static_cast<void>(ForEachActiveUploaderSlot(
+    static_cast<void>(TranslatedAsyncUploadManager::Instance().VisitActive(
         [](pc_compat::Rdna2AsyncTextureUploader* det, UmaTextureAheadUploader* copy) noexcept {
             if (det) static_cast<void>(det->PollCompleted());
             if (copy) static_cast<void>(copy->PollCompleted());
+            return S_OK;
         }));
 }
 
 UINT64 TrimIdleTranslatedAsyncStaging(UINT64 keepFloorBytes) noexcept
 {
     UINT64 trimmed = 0ull;
-    static_cast<void>(ForEachActiveUploaderSlot(
+    static_cast<void>(TranslatedAsyncUploadManager::Instance().VisitActive(
         [&](pc_compat::Rdna2AsyncTextureUploader*, UmaTextureAheadUploader* copy) noexcept {
             if (copy) trimmed += copy->TrimIdleStaging(keepFloorBytes);
+            return S_OK;
         }));
     return trimmed;
 }
