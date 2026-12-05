@@ -302,7 +302,8 @@ void ScanTableAliasAccessInto(
     bool collectTextures,
     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
     AliasTableAccess& access,
-    AliasTableScanGap* gap)
+    AliasTableScanGap* gap,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease)
 {
     access.boundTwins.clear();
     access.writers.clear();
@@ -316,10 +317,79 @@ void ScanTableAliasAccessInto(
         return;
     }
     using Bridge = pc_compat::ScarlettDescriptorBridge;
+    const bool usePublishedUavs = scanUavs && lease && lease->HasPublishedUavBindings();
+    auto* const publishedGap = gap;
+    if (usePublishedUavs) {
+        // Scan only SRVs in the mutable title table. The lease has already
+        // published its UAVs and supplies their writer coverage independently.
+        scanUavs = false;
+        gap = nullptr;
+    }
     auto& aliases = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
     const bool inspectTwins = aliases.HasActiveTwins();
     access.complete = true;
     access.cacheable = true;
+    const auto appendUavWrite = [&](ID3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC& view,
+                                    bool mayHaveCounter, UINT relativeSlot, UINT kindAndGen,
+                                    AliasTableScanGap* writerGap) {
+        AppendUniqueResource(access.writers, resource);
+        const bool defaultView = view.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN;
+        D3D12_RESOURCE_DESC defaultResource{};
+        if (defaultView) defaultResource = resource->GetDesc();
+        if (view.ViewDimension == D3D12_UAV_DIMENSION_BUFFER ||
+            (defaultView && defaultResource.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
+            ComputeBufferAliasWriter writer{resource};
+            const UINT64 stride = (view.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u
+                ? sizeof(UINT32) : view.Buffer.StructureByteStride != 0u
+                    ? view.Buffer.StructureByteStride
+                    : GpuWrittenResourceTracker::EstimateFormatElementBytes(view.Format);
+            if (!defaultView && stride != 0ull && view.Buffer.NumElements != 0u &&
+                view.Buffer.FirstElement <= UINT64_MAX / stride &&
+                view.Buffer.NumElements <= (UINT64_MAX / stride) - view.Buffer.FirstElement) {
+                writer.begin = view.Buffer.FirstElement * stride;
+                writer.end = writer.begin + view.Buffer.NumElements * stride;
+            }
+            access.writerBounds.push_back(writer);
+        }
+        // The inspection enumerates the primary buffer only. Keep the
+        // write set incomplete when a separate counter could be written.
+        if (mayHaveCounter) {
+            access.complete = false;
+            if (writerGap) writerGap->Note("uav-counter-untracked", relativeSlot, kindAndGen, &view, resource);
+        }
+        if (collectTextures) {
+            if (defaultView && defaultResource.Dimension >= D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
+                defaultResource.Dimension <= D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+                access.textures.push_back({ComPtr<ID3D12Resource>{resource}, 0u, 1u, 0u,
+                    defaultResource.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                        ? 1u : defaultResource.DepthOrArraySize, 0u, true});
+                return;
+            }
+            switch (view.ViewDimension) {
+            case D3D12_UAV_DIMENSION_TEXTURE1D:
+                access.textures.push_back({ComPtr<ID3D12Resource>{resource}, view.Texture1D.MipSlice, 1u, 0u, 1u, 0u, true});
+                break;
+            case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
+                access.textures.push_back({ComPtr<ID3D12Resource>{resource}, view.Texture1DArray.MipSlice, 1u,
+                    view.Texture1DArray.FirstArraySlice, view.Texture1DArray.ArraySize, 0u, true});
+                break;
+            case D3D12_UAV_DIMENSION_TEXTURE2D:
+                access.textures.push_back({ComPtr<ID3D12Resource>{resource}, view.Texture2D.MipSlice, 1u,
+                    0u, 1u, view.Texture2D.PlaneSlice, true});
+                break;
+            case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
+                access.textures.push_back({ComPtr<ID3D12Resource>{resource}, view.Texture2DArray.MipSlice, 1u,
+                    view.Texture2DArray.FirstArraySlice, view.Texture2DArray.ArraySize,
+                    view.Texture2DArray.PlaneSlice, true});
+                break;
+            case D3D12_UAV_DIMENSION_TEXTURE3D:
+                access.textures.push_back({ComPtr<ID3D12Resource>{resource}, view.Texture3D.MipSlice, 1u, 0u, 1u, 0u, true});
+                break;
+            default:
+                break;
+            }
+        }
+    };
     const auto inspect = [&](const Bridge::CpuMirrorToken& token, UINT relativeSlot = UINT_MAX) {
         const auto kind = token.kindAndGen & 0xFu;
         const auto coverage = pc_compat::scarlett_compute::ClassifyTableAliasToken(token);
@@ -366,52 +436,7 @@ void ScanTableAliasAccessInto(
                         relativeSlot, token.kindAndGen, &view);
                 }
             } else if (!isNull) {
-                AppendUniqueResource(access.writers, resource.Get());
-                if (view.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
-                    ComputeBufferAliasWriter writer{resource.Get()};
-                    const UINT64 stride = (view.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u
-                        ? sizeof(UINT32) : view.Buffer.StructureByteStride != 0u
-                            ? view.Buffer.StructureByteStride
-                            : GpuWrittenResourceTracker::EstimateFormatElementBytes(view.Format);
-                    if (stride != 0ull && view.Buffer.NumElements != 0u &&
-                        view.Buffer.FirstElement <= UINT64_MAX / stride &&
-                        view.Buffer.NumElements <= (UINT64_MAX / stride) - view.Buffer.FirstElement) {
-                        writer.begin = view.Buffer.FirstElement * stride;
-                        writer.end = writer.begin + view.Buffer.NumElements * stride;
-                    }
-                    access.writerBounds.push_back(writer);
-                }
-                // The inspection enumerates the primary buffer only. Keep the
-                // write set incomplete when a separate counter could be written.
-                if (mayHaveCounter) {
-                    access.complete = false;
-                    if (gap) gap->Note("uav-counter-untracked", relativeSlot, token.kindAndGen, &view, resource.Get());
-                }
-                if (collectTextures) {
-                    switch (view.ViewDimension) {
-                    case D3D12_UAV_DIMENSION_TEXTURE1D:
-                        access.textures.push_back({std::move(resource), view.Texture1D.MipSlice, 1u, 0u, 1u, 0u, true});
-                        break;
-                    case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
-                        access.textures.push_back({std::move(resource), view.Texture1DArray.MipSlice, 1u,
-                            view.Texture1DArray.FirstArraySlice, view.Texture1DArray.ArraySize, 0u, true});
-                        break;
-                    case D3D12_UAV_DIMENSION_TEXTURE2D:
-                        access.textures.push_back({std::move(resource), view.Texture2D.MipSlice, 1u,
-                            0u, 1u, view.Texture2D.PlaneSlice, true});
-                        break;
-                    case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
-                        access.textures.push_back({std::move(resource), view.Texture2DArray.MipSlice, 1u,
-                            view.Texture2DArray.FirstArraySlice, view.Texture2DArray.ArraySize,
-                            view.Texture2DArray.PlaneSlice, true});
-                        break;
-                    case D3D12_UAV_DIMENSION_TEXTURE3D:
-                        access.textures.push_back({std::move(resource), view.Texture3D.MipSlice, 1u, 0u, 1u, 0u, true});
-                        break;
-                    default:
-                        break;
-                    }
-                }
+                appendUavWrite(resource.Get(), view, mayHaveCounter, relativeSlot, token.kindAndGen, gap);
             }
         }
     };
@@ -521,6 +546,17 @@ void ScanTableAliasAccessInto(
         }
     } else {
         scanSlotsRange(tableCount, true);
+    }
+    if (usePublishedUavs) {
+        const UINT unresolved = lease->FirstUnresolvedUavSlot();
+        access.complete = unresolved >= tableCount;
+        if (!access.complete && publishedGap) publishedGap->Note("lease-uav-unresolved", unresolved);
+        for (const auto& binding : lease->PublishedUavBindings()) {
+            // Prefix reuse can expose fewer descriptors than the lease owns.
+            if (binding.slot >= tableCount) break;
+            appendUavWrite(binding.resource, binding.desc, binding.counter != nullptr,
+                binding.slot, 0u, publishedGap);
+        }
     }
     access.cacheable = access.cacheable && access.complete;
 }
@@ -714,7 +750,7 @@ bool IsBvh4Constructor(
     return pso.hasHash && (pso.shaderHash == construct || pso.shaderHash == constructPt);
 }
 
-bool CollectAndSyncOptUavShadows(
+HRESULT CollectAndSyncOptUavShadows(
     ScarlettCommandList* self,
     ID3D12GraphicsCommandList* desktop,
     const UmaBufferRefreshContext& tableRefreshCtx,
@@ -725,7 +761,7 @@ bool CollectAndSyncOptUavShadows(
 try
 {
     if (!descriptors || (leases.empty() && directTables.empty())) {
-        return true;
+        return S_OK;
     }
     // Fast-path: skip vector setup when no direct tables exist and no lease carries shadows.
     if (directTables.empty()) {
@@ -737,7 +773,7 @@ try
             }
         }
         if (!anyLeaseShadow) {
-            return true;
+            return S_OK;
         }
     }
     using Shadow = pc_compat::ScarlettDescriptorBridge::UavShadowEntry;
@@ -780,7 +816,7 @@ try
         s_tlsShadow.reset(new (std::nothrow) ShadowScratch());
     }
     if (!s_tlsShadow) {
-        return false;
+        return E_OUTOFMEMORY;
     }
     auto& tlsShadow = *s_tlsShadow;
     struct ScratchClearGuard {
@@ -806,7 +842,7 @@ try
     }
     // Reserve the copy-back list before recording any pre-copies.
     synced.reserve(candidates.size());
-    bool failedDepthSync = false;
+    bool failedTextureSync = false;
     auto& gpuTracker = pc_compat::GpuWrittenResourceTracker::Instance();
     auto preSyncEntry = [&](const pc_compat::ScarlettDescriptorBridge::UavShadowEntry& entry) noexcept {
         ID3D12Resource* const shadowRes = entry.shadowResource.Get();
@@ -898,20 +934,20 @@ try
                         rawSrcOffset, rawCopySize, curSrcWriteEpoch, true, true};
                 }
             }
-        } else if (entry.isDepthStencil) {
-            self->recordingStatus = DXGI_ERROR_UNSUPPORTED;
-            failedDepthSync = true;
+        } else if (entry.isDepthStencil ||
+                   (!entry.readOnly && shadowDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)) {
+            failedTextureSync = true;
         }
         if (clobbered) self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
     };
     for (const auto& entry : candidates) {
         preSyncEntry(entry);
-        if (failedDepthSync) return false;
+        if (failedTextureSync) return DXGI_ERROR_UNSUPPORTED;
     }
-    return true;
+    return S_OK;
 }
 catch (...) {
-    return false;
+    return E_OUTOFMEMORY;
 }
 
 // Descriptor heap identity changes invalidate the dependent table and stride caches.

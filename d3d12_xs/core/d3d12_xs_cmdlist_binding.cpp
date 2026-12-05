@@ -432,7 +432,7 @@ bool TryRecordTranslatedComputeOptimized(
     };
     const auto recordViewAccess = [&](UINT64 handle, UINT count, const DescriptorTableScan& scan,
                                       std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preTokens,
-                                      bool snapshotBounds,
+                                      const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease,
                                       bool wantTextures,
                                       bool wantWriters,
                                       AliasTableScanGap* gap) noexcept {
@@ -445,7 +445,7 @@ bool TryRecordTranslatedComputeOptimized(
             // TextureViewAccess entries for state transitions and GPU-written tracking.
             ScanTableAliasAccessInto(
                 descriptors, handle, count, &scan, wantWriters,
-                wantTextures || wantWriters, preTokens, aliasOut, gap);
+                wantTextures || wantWriters, preTokens, aliasOut, gap, lease);
             if (wantWriters) {
                 anyUnscannedViewTable |= !aliasOut.complete;
             }
@@ -459,6 +459,7 @@ bool TryRecordTranslatedComputeOptimized(
                     hasUnresolvedTableUav = true;
                 }
             }
+            const bool snapshotBounds = lease && lease->HasPublishedUavBindings();
             for (const auto& writer : aliasOut.writerBounds) {
                 // Only the retained table snapshot binds these same view limits at dispatch.
                 if (std::find(uavBarrierResources.begin(), uavBarrierResources.end(), writer.resource) !=
@@ -1164,6 +1165,7 @@ bool TryRecordTranslatedComputeOptimized(
             }
             if (!isSampler) {
                 const bool isDirectVis = (storedLeasePtr == nullptr);
+                const bool publishedUavs = storedLeasePtr && storedLeasePtr->HasPublishedUavBindings();
                 // Materialization can replace lazy/packed descriptors. A pre-resolve
                 // token snapshot must not drive barriers or resource ownership after
                 // the bridge has changed the slot's backing.
@@ -1175,16 +1177,29 @@ bool TryRecordTranslatedComputeOptimized(
                             scanPrefix.data(), scan.prefixTokenCount)
                         : std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>{};
                 }
-                if (!scan.valid && tableMayAccessUav) {
+                if (!scan.valid && tableMayAccessUav && !publishedUavs) {
                     anyUnscannedViewTable = true;
                     // A failed bulk read has no known failing relative slot.
                     if (scanGap) scanGap->Note(rescanned ? "post-resolve-scan-invalid" : "pre-resolve-scan-invalid");
                 }
                 TraceHiZTable(*self, *descriptors, plan.sourceSha256.data(), titleSlot,
                     heapIdx, storedLeasePtr != nullptr, preScannedTokens);
-                recordViewAccess(titleHandle, resolvedCount, scan, preScannedTokens, !isDirectVis,
+                recordViewAccess(titleHandle, resolvedCount, scan, preScannedTokens, storedLeasePtr,
                     tableMayAccessTextureSrv, tableMayAccessUav, scanGap);
-                if (tableMayAccessUav && scan.valid && !scan.uavTokens.empty()) {
+                if (tableMayAccessUav && publishedUavs) {
+                    auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
+                    if (tracker.CpuReclaimEpoch() != 0ull) {
+                        for (const auto& binding : storedLeasePtr->PublishedUavBindings()) {
+                            if (binding.slot >= resolvedCount) break;
+                            if (binding.desc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+                                tracker.MarkUavWritten(binding.resource, &binding.desc);
+                            } else if (binding.desc.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN &&
+                                       binding.resource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                                tracker.MarkUavWritten(binding.resource, nullptr);
+                            }
+                        }
+                    }
+                } else if (tableMayAccessUav && scan.valid && !scan.uavTokens.empty()) {
                     auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
                     const uint64_t curReclaim = tracker.CpuReclaimEpoch();
                     if (curReclaim != 0ull) {
@@ -1694,19 +1709,20 @@ bool TryRecordTranslatedComputeOptimized(
     syncedUavEntries.clear();
     {
         ScopedPhaseTimer subUavShadow(GetPhaseProfileCounters().computeSubUavShadowTicks);
-        if (workListAllocationFailed || !CollectAndSyncOptUavShadows(
+        const HRESULT shadowHr = workListAllocationFailed ? E_OUTOFMEMORY : CollectAndSyncOptUavShadows(
                 self, desktop, tableRefreshCtx, descriptors,
-                uavShadowLeases, directUavShadowTables, syncedUavEntries)) {
+                uavShadowLeases, directUavShadowTables, syncedUavEntries);
+        if (FAILED(shadowHr)) {
             self->dynamicTableLeases.resize(leasesBefore);
             if (umaRestoreCount > 0u) {
                 self->computeRecording.RestoreTranslatedUmaPoolBarriers(
                     desktop, umaRestoreResources, umaRestoreCount);
             }
             counters.strictRejected.fetch_add(1ull, std::memory_order_relaxed);
-            if (!workListAllocationFailed && self->recordingStatus == DXGI_ERROR_UNSUPPORTED) {
-                self->RecordFailure("ComputeDepthShadowPreSync", 0u, nullptr, DXGI_ERROR_UNSUPPORTED);
-                outReport = {Outcome::StrictRejected, DXGI_ERROR_UNSUPPORTED,
-                             "translated-depth-shadow-sync-unsupported"};
+            if (shadowHr == DXGI_ERROR_UNSUPPORTED) {
+                self->RecordFailure("ComputeTextureShadowPreSync", 0u, nullptr, shadowHr);
+                outReport = {Outcome::StrictRejected, shadowHr,
+                             "translated-texture-shadow-sync-unsupported"};
             } else {
                 outReport = {Outcome::StrictRejected, E_OUTOFMEMORY, "translated-resource-tracking-oom"};
             }
@@ -2001,8 +2017,8 @@ bool TryRecordTranslatedComputeOptimized(
                 }
                 TraceIndirectProducer(*self, plan.sourceSha256.data(), nullptr, 0u, &source, 1u,
                     false, execIn.isIndirect);
-            } else if (entry.isDepthStencil) {
-                self->RecordFailure("ComputeDepthShadowCopyBack", 0u, nullptr, DXGI_ERROR_UNSUPPORTED);
+            } else if (entry.shadowResource->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+                self->RecordFailure("ComputeTextureShadowCopyBack", 0u, nullptr, DXGI_ERROR_UNSUPPORTED);
             }
         }
         if (anyDepthBlitClobbered) {

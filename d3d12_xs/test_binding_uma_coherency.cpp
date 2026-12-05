@@ -1343,8 +1343,9 @@ static int TestLazyDirectVisibleMaterialization()
         }
     }
 
-    // Create two lazy 64x64 2-mip R32_UINT UAV textures (0 bytes VRAM committed until EnsureNative).
-    auto makeLazyTex = [&](ComPtr<ID3D12Resource>& outRes, ScarlettResource*& outProxy) -> bool {
+    // Keep texture allocation deferred until the descriptor bridge resolves its views.
+    auto makeLazyTex = [&](ComPtr<ID3D12Resource>& outRes, ScarlettResource*& outProxy,
+                           D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) -> bool {
         D3D12_RESOURCE_DESC td{};
         td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         td.Width = 64u;
@@ -1354,7 +1355,7 @@ static int TestLazyDirectVisibleMaterialization()
         td.Format = DXGI_FORMAT_R32_UINT;
         td.SampleDesc.Count = 1u;
         td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        td.Flags = flags;
         ScarlettResourceLazySpec spec{};
         spec.ctx = device.Get();
         spec.fn = [](void* rawCtx, ScarlettResource& self, ComPtr<ID3D12Resource>& outNat) noexcept -> HRESULT {
@@ -1385,7 +1386,10 @@ static int TestLazyDirectVisibleMaterialization()
     ScarlettResource* proxyA = nullptr;
     ComPtr<ID3D12Resource> lazyTexB;
     ScarlettResource* proxyB = nullptr;
-    if (!makeLazyTex(lazyTexA, proxyA) || !makeLazyTex(lazyTexB, proxyB)) {
+    ComPtr<ID3D12Resource> lazyShadowSource;
+    ScarlettResource* shadowProxy = nullptr;
+    if (!makeLazyTex(lazyTexA, proxyA) || !makeLazyTex(lazyTexB, proxyB) ||
+        !makeLazyTex(lazyShadowSource, shadowProxy, D3D12_RESOURCE_FLAG_NONE)) {
         std::puts("FAIL: DEMO-UMA-01 lazy texture setup failed");
         return 1;
     }
@@ -1401,6 +1405,9 @@ static int TestLazyDirectVisibleMaterialization()
     patUav.Format = DXGI_FORMAT_R32_UINT;
     patUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     patUav.Texture2D.MipSlice = 1u;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC nullUav{};
+    nullUav.Format = DXGI_FORMAT_R32_UINT;
+    nullUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     if (FAILED(bridge.CreateShaderResourceView(lazyTexA.Get(), &patSrv, {static_cast<SIZE_T>(visBase + 0u * inc)})) ||
         FAILED(bridge.CreateUnorderedAccessView(lazyTexA.Get(), nullptr, &patUav, {static_cast<SIZE_T>(visBase + 4u * inc)}))) {
         std::puts("FAIL: DEMO-UMA-01 lazy SRV/UAV write failed");
@@ -1444,18 +1451,75 @@ static int TestLazyDirectVisibleMaterialization()
         std::puts("FAIL: DEMO-UMA-01 direct lazy UAV failed to materialize on table resolve");
         return 1;
     }
-    if (FAILED(bridge.ResolveGpuTableForTranslated(visBase + 0u * inc, 1u, srvGpuA, nullptr, nullptr, nullptr, &leaseSrvA))) {
-        std::puts("FAIL: DEMO-UMA-01 direct lazy SRV resolve failed");
-        return 1;
-    }
     if (FAILED(bridge.ResolveGpuTableForTranslated(visBase + 6u * inc, 1u, uavGpuB, nullptr, nullptr, nullptr, &leaseB)) ||
         !proxyB->IsMaterialized()) {
         std::puts("FAIL: DEMO-UMA-01 copied lazy UAV failed to materialize on table resolve");
         return 1;
     }
 
-    // Execute real Compute Dispatch writing 0xABCD1234 into lazyTexA mip 1 via uavGpuA,
-    // then another Compute Dispatch sampling mip 1 via srvGpuA into a readback buffer.
+    // Slot 1 of this overflow table must bind a shadow because the source has no UAV flag.
+    constexpr UINT kShadowTableSlot = 84u;
+    const UINT64 shadowTitle = visBase + UINT64{kShadowTableSlot} * inc;
+    const D3D12_CPU_DESCRIPTOR_HANDLE shadowSlot{static_cast<SIZE_T>(shadowTitle + inc)};
+    D3D12_GPU_DESCRIPTOR_HANDLE shadowGpu{};
+    ComPtr<Bridge::DynamicTableLease> shadowLease;
+    if (FAILED(bridge.CreateUnorderedAccessView(nullptr, nullptr, &nullUav, {static_cast<SIZE_T>(shadowTitle)})) ||
+        FAILED(bridge.CreateUnorderedAccessView(lazyShadowSource.Get(), nullptr, &patUav, shadowSlot)) ||
+        shadowProxy->IsMaterialized() ||
+        FAILED(bridge.ResolveGpuTableForTranslated(shadowTitle, 2u, shadowGpu, nullptr, nullptr, nullptr, &shadowLease, true)) ||
+        !shadowLease || !shadowLease->HasPublishedUavBindings() || shadowLease->FirstUnresolvedUavSlot() != UINT_MAX ||
+        shadowLease->PublishedUavBindings().size() != 1u || shadowLease->UavShadows().size() != 1u) {
+        std::puts("FAIL: DEMO-UMA-01 lazy texture shadow publication");
+        return 1;
+    }
+    const auto& shadowBinding = shadowLease->PublishedUavBindings().front();
+    const auto& shadow = shadowLease->UavShadows().front();
+    ID3D12Resource* const nativeShadowSource = shadowProxy->NativeResourceIfMaterialized();
+    if (!nativeShadowSource || !shadowBinding.resource || shadowBinding.resource == nativeShadowSource ||
+        shadowBinding.slot != 1u || shadowBinding.resource != shadow.shadowResource.Get() || shadowBinding.counter ||
+        shadowBinding.desc.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D ||
+        shadowBinding.desc.Format != DXGI_FORMAT_R32_UINT || shadowBinding.desc.Texture2D.MipSlice != 1u ||
+        shadow.sourceNativeResource.Get() != nativeShadowSource || shadow.subresource != 1u || shadow.readOnly) {
+        std::puts("FAIL: DEMO-UMA-01 shadow provenance did not match the published texture UAV");
+        return 1;
+    }
+
+    // Resolve a replacement null table at the same title address while keeping the old lease alive.
+    D3D12_GPU_DESCRIPTOR_HANDLE replacementGpu{};
+    ComPtr<Bridge::DynamicTableLease> replacementLease;
+    if (FAILED(bridge.CreateUnorderedAccessView(nullptr, nullptr, &nullUav, shadowSlot)) ||
+        FAILED(bridge.ResolveGpuTableForTranslated(shadowTitle, 2u, replacementGpu, nullptr, nullptr, nullptr,
+                                                  &replacementLease, true)) ||
+        !replacementLease || replacementGpu.ptr == shadowGpu.ptr || !replacementLease->HasPublishedUavBindings() ||
+        !replacementLease->PublishedUavBindings().empty() || replacementLease->FirstUnresolvedUavSlot() != UINT_MAX) {
+        std::puts("FAIL: DEMO-UMA-01 replacing the title UAV must preserve its live shadow lease");
+        return 1;
+    }
+    AliasTableAccess shadowAccess;
+    ScanTableAliasAccessInto(&bridge, shadowTitle, 2u, nullptr, true, true, {}, shadowAccess,
+                             nullptr, shadowLease.Get());
+    if (!shadowAccess.complete || shadowAccess.writers.size() != 1u ||
+        shadowAccess.writers.front() != shadowBinding.resource || !shadowAccess.writerBounds.empty() ||
+        shadowAccess.textures.size() != 1u) {
+        std::puts("FAIL: DEMO-UMA-01 alias scan lost writer coverage for the old UAV publication");
+        return 1;
+    }
+    const auto& textureWrite = shadowAccess.textures.front();
+    if (textureWrite.resource.Get() != shadowBinding.resource || !textureWrite.write ||
+        textureWrite.firstMip != shadowBinding.desc.Texture2D.MipSlice || textureWrite.mipCount != 1u ||
+        textureWrite.firstSlice != 0u || textureWrite.sliceCount != 1u ||
+        textureWrite.plane != shadowBinding.desc.Texture2D.PlaneSlice) {
+        std::puts("FAIL: DEMO-UMA-01 alias scan did not keep the published shadow subresource");
+        return 1;
+    }
+    shadowGpu.ptr += UINT64{shadowBinding.slot} * inc;
+    if (FAILED(bridge.CreateShaderResourceView(lazyShadowSource.Get(), &patSrv, {static_cast<SIZE_T>(visBase + inc)})) ||
+        FAILED(bridge.ResolveGpuTableForTranslated(visBase, 2u, srvGpuA, nullptr, nullptr, nullptr, &leaseSrvA, true))) {
+        std::puts("FAIL: DEMO-UMA-01 texture readback SRV table resolve");
+        return 1;
+    }
+
+    // Write through both UAVs, then sample the original textures after the shadow copy-back.
     std::vector<uint8_t> writeCs;
     std::vector<uint8_t> readCs;
     static constexpr char kWriteHlsl[] =
@@ -1463,12 +1527,13 @@ static int TestLazyDirectVisibleMaterialization()
         "[numthreads(1,1,1)] void main() { outTex[uint2(3, 5)] = 0xABCD1234u; }\n";
     static constexpr char kReadHlsl[] =
         "Texture2D<uint> inTex : register(t0);\n"
+        "Texture2D<uint> inShadowSource : register(t1);\n"
         "RWByteAddressBuffer outBuf : register(u0);\n"
         "RWTexture2D<uint> nullTex : register(u1);\n"
         "[numthreads(1,1,1)] void main() {\n"
         "    uint empty = nullTex[uint2(0, 0)];\n"
         "    nullTex[uint2(0, 0)] = 0xDEADBEEFu;\n"
-        "    outBuf.Store(0, inTex.Load(int3(3, 5, 0)) ^ empty);\n"
+        "    outBuf.Store2(0, uint2(inTex.Load(int3(3, 5, 0)) ^ empty, inShadowSource.Load(int3(3, 5, 0))));\n"
         "}\n";
     if (!CompileTestHlsl(kWriteHlsl, "lazy_write.hlsl", writeCs) ||
         !CompileTestHlsl(kReadHlsl, "lazy_read.hlsl", readCs)) {
@@ -1510,9 +1575,6 @@ static int TestLazyDirectVisibleMaterialization()
     // overflow table. The retained lease owns this exact native table at dispatch.
     constexpr UINT kOutputTableSlot = 80u;
     const UINT64 outputTitle = visBase + UINT64{kOutputTableSlot} * inc;
-    D3D12_UNORDERED_ACCESS_VIEW_DESC nullUav{};
-    nullUav.Format = DXGI_FORMAT_R32_UINT;
-    nullUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     D3D12_GPU_DESCRIPTOR_HANDLE outBufGpu{};
     ComPtr<Bridge::DynamicTableLease> leaseOut;
     if (FAILED(bridge.CreateUnorderedAccessView(outBuf.Get(), nullptr, &outUav, {static_cast<SIZE_T>(outputTitle)})) ||
@@ -1520,6 +1582,16 @@ static int TestLazyDirectVisibleMaterialization()
         FAILED(bridge.ResolveGpuTableForTranslated(outputTitle, 2u, outBufGpu, nullptr, nullptr, nullptr, &leaseOut, true)) ||
         !leaseOut) {
         std::puts("FAIL: DEMO-UMA-01 mixed buffer and typed-null UAV lease creation");
+        return 1;
+    }
+    const auto outputBindings = leaseOut->PublishedUavBindings();
+    if (!leaseOut->HasPublishedUavBindings() || leaseOut->FirstUnresolvedUavSlot() != UINT_MAX ||
+        outputBindings.size() != 1u || outputBindings.front().slot != 0u ||
+        outputBindings.front().resource != outBuf.Get() || outputBindings.front().counter ||
+        outputBindings.front().desc.ViewDimension != D3D12_UAV_DIMENSION_BUFFER ||
+        outputBindings.front().desc.Buffer.Flags != D3D12_BUFFER_UAV_FLAG_RAW ||
+        outputBindings.front().desc.Buffer.NumElements != outUav.Buffer.NumElements) {
+        std::puts("FAIL: DEMO-UMA-01 mixed lease must publish only its valid raw buffer UAV");
         return 1;
     }
     std::array<Bridge::CpuMirrorToken, 2u> outputPrefix{};
@@ -1543,7 +1615,7 @@ static int TestLazyDirectVisibleMaterialization()
         D3D12_ROOT_PARAMETER params[2]{};
         UINT nParams = 0u;
         if (hasSrv) {
-            ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1u, 0u, 0u, 0u};
+            ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2u, 0u, 0u, 0u};
             params[nParams].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             params[nParams].DescriptorTable = {1u, &ranges[0]};
             params[nParams].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -1589,10 +1661,26 @@ static int TestLazyDirectVisibleMaterialization()
     cmdList->SetPipelineState(psoWrite.Get());
     cmdList->SetComputeRootDescriptorTable(0u, uavGpuA);
     cmdList->Dispatch(1u, 1u, 1u);
-    D3D12_RESOURCE_BARRIER bToSrv{};
-    bToSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    bToSrv.Transition = {natTexA, 1u, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
-    cmdList->ResourceBarrier(1u, &bToSrv);
+    if (!bridge.RecordUavShadowPreSync(cmdList.Get(), shadow, D3D12_RESOURCE_STATE_COMMON,
+                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) {
+        std::puts("FAIL: DEMO-UMA-01 texture shadow pre-sync");
+        return 1;
+    }
+    cmdList->SetComputeRootDescriptorTable(0u, shadowGpu);
+    cmdList->Dispatch(1u, 1u, 1u);
+    if (!bridge.RecordUavShadowPostSync(cmdList.Get(), shadow, D3D12_RESOURCE_STATE_COMMON,
+                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) {
+        std::puts("FAIL: DEMO-UMA-01 texture shadow copy-back");
+        return 1;
+    }
+
+    D3D12_RESOURCE_BARRIER bToSrv[2]{};
+    bToSrv[0].Type = bToSrv[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    bToSrv[0].Transition = {natTexA, 1u, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    bToSrv[1].Transition = {nativeShadowSource, 1u, D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    cmdList->ResourceBarrier(2u, bToSrv);
     cmdList->SetComputeRootSignature(rsRead.Get());
     cmdList->SetPipelineState(psoRead.Get());
     cmdList->SetComputeRootDescriptorTable(0u, srvGpuA);
@@ -1603,7 +1691,8 @@ static int TestLazyDirectVisibleMaterialization()
     bOutCopy.Transition = {outBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
     cmdList->ResourceBarrier(1u, &bOutCopy);
-    cmdList->CopyBufferRegion(rbBuf.Get(), 0ull, outBuf.Get(), 0ull, 4ull);
+    std::array<uint32_t, 2u> readValues{};
+    cmdList->CopyBufferRegion(rbBuf.Get(), 0ull, outBuf.Get(), 0ull, sizeof(readValues));
     if (FAILED(cmdList->Close())) {
         std::puts("FAIL: DEMO-UMA-01 command list close failed");
         return 1;
@@ -1617,19 +1706,19 @@ static int TestLazyDirectVisibleMaterialization()
         return 1;
     }
     void* mapped = nullptr;
-    uint32_t readVal = 0u;
-    D3D12_RANGE rr{0u, 4u};
+    D3D12_RANGE rr{0u, sizeof(readValues)};
     if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) {
         return 1;
     }
-    std::memcpy(&readVal, mapped, sizeof(readVal));
+    std::memcpy(readValues.data(), mapped, sizeof(readValues));
     D3D12_RANGE wr{0u, 0u};
     rbBuf->Unmap(0u, &wr);
-    if (readVal != 0xABCD1234u) {
-        std::printf("FAIL: DEMO-UMA-01 lazy mip1 UAV->SRV GPU readback got 0x%08X expected 0xABCD1234\n", readVal);
+    if (readValues != std::array<uint32_t, 2u>{0xABCD1234u, 0xABCD1234u}) {
+        std::printf("FAIL: DEMO-UMA-01 direct mip1=0x%08X shadow source mip1=0x%08X expected both 0xABCD1234\n",
+                    readValues[0], readValues[1]);
         return 1;
     }
-    std::puts("PASS: DEMO-UMA-01 lazy SRV/UAV Publish/CopyDescriptors materialization + mip1 GPU readback verified");
+    std::puts("PASS: DEMO-UMA-01 lazy SRV/UAV materialization and leased shadow mip1 copy-back GPU readback");
     return 0;
 }
 

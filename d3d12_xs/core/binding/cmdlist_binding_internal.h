@@ -211,7 +211,8 @@ void ScanTableAliasAccessInto(
     bool collectTextures,
     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
     AliasTableAccess& outAccess,
-    AliasTableScanGap* gap = nullptr);
+    AliasTableScanGap* gap = nullptr,
+    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease = nullptr);
 
 AliasTableAccess ScanTableAliasAccess(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
@@ -279,7 +280,7 @@ bool IsBvh4Constructor(
 
 using OptDirectUavShadowTable = OptComputeListState::DirectUavShadowTable;
 
-[[nodiscard]] bool CollectAndSyncOptUavShadows(
+[[nodiscard]] HRESULT CollectAndSyncOptUavShadows(
     ScarlettCommandList* self,
     ID3D12GraphicsCommandList* desktop,
     const UmaBufferRefreshContext& tableRefreshCtx,

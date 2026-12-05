@@ -1012,9 +1012,19 @@ public:
     // everything it needs independently of the title heap wrapper and bridge.
     class DynamicTableLease final : public IUnknown {
     public:
+        struct PublishedUavBinding {
+            UINT slot = 0u;
+            ID3D12Resource* resource = nullptr;
+            ID3D12Resource* counter = nullptr;
+            D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
+        };
+
         UINT BaseIndex() const noexcept { return base_; }
         UINT Count() const noexcept { return count_; }
         bool HasUnresolvedSlot() const noexcept { return hasUnresolvedSlot_; }
+        bool HasPublishedUavBindings() const noexcept { return hasPublishedUavBindings_; }
+        std::span<const PublishedUavBinding> PublishedUavBindings() const noexcept { return publishedUavBindings_; }
+        UINT FirstUnresolvedUavSlot() const noexcept { return firstUnresolvedUavSlot_; }
         bool TryAddRef() noexcept
         {
             ULONG cur = references_.load(std::memory_order_relaxed);
@@ -1098,6 +1108,24 @@ public:
             }
         }
 
+        void NoteUnresolvedUavSlot(UINT slot) noexcept
+        {
+            firstUnresolvedUavSlot_ = (std::min)(firstUnresolvedUavSlot_, slot);
+            hasUnresolvedSlot_ = true;
+        }
+
+        // The caller retains the exact resources in views_ or PushResource
+        // before publishing the immutable slice. A typed null has no writer.
+        void NotePublishedUav(UINT slot, ID3D12Resource* resource, ID3D12Resource* counter,
+                             const D3D12_UNORDERED_ACCESS_VIEW_DESC& desc)
+        {
+            if (resource) {
+                publishedUavBindings_.push_back({slot, resource, counter, desc});
+            } else if (counter || desc.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN) {
+                NoteUnresolvedUavSlot(slot);
+            }
+        }
+
         std::atomic<ULONG> references_{1};
         std::shared_ptr<DynamicTablePool> pool_;
         std::shared_ptr<DirectCbvPinTable> directCbvPinTable_;
@@ -1113,6 +1141,7 @@ public:
         std::vector<CbvSnapshotPtr> cbvSnapshots_;
         std::vector<ComPtr<ID3D12Resource>> resources_;
         std::vector<UavShadowEntry> uavShadows_;
+        std::vector<PublishedUavBinding> publishedUavBindings_;
         std::vector<DynamicTablePool::ActiveSlotKey> activeSlotKeys_;
         std::atomic<int32_t> activeSrcSlot_{-1};
         std::atomic<int32_t> activeContentSlot_{-1};
@@ -1120,8 +1149,10 @@ public:
         UINT base_ = 0;
         UINT count_ = 0;
         UINT maxUavShadowRelSlot_ = 0u;
+        UINT firstUnresolvedUavSlot_ = UINT_MAX;
         bool hasNonZeroStride_ = false;
         bool hasUnresolvedSlot_ = false;
+        bool hasPublishedUavBindings_ = false;
     };
 
 private:
@@ -4631,6 +4662,7 @@ private:
             uint16_t invVaShard = kPendingRawVaShardGlobal;
             ComPtr<ID3D12Resource> retainedRes;
             ComPtr<ID3D12Resource> retainedCounter;
+            D3D12_UNORDERED_ACCESS_VIEW_DESC publishedUavDesc{};
             ComPtr<ID3D12Resource> extraRawShadowRes;
             UavShadowEntry shadowEntry{};
             UavShadowEntry rawTwinShadowEntry{};

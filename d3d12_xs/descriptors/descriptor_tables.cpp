@@ -839,7 +839,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     };
     const auto applyNativeHalfView = [&](const NativeView& view, UINT dynSlot,
                                          D3D12_CPU_DESCRIPTOR_HANDLE dstSlot, DynamicTableLease& targetLease,
-                                         UINT relSlotPlusOne, UINT& ioStride, auto&& onBeforeWrite) -> bool {
+                                         UINT relSlotPlusOne, UINT& ioStride, auto&& onBeforeWrite,
+                                         D3D12_UNORDERED_ACCESS_VIEW_DESC* outUavDesc = nullptr) -> bool {
         if (!view.resource) return false;
         HalfViewReinterpretInfo halfInfo{};
         ComPtr<ID3D12Resource> rawShadowRes;
@@ -858,6 +859,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             if (!TryReinterpretBufferUavForHalfView(twinUav, &halfInfo)) return false;
             onBeforeWrite();
             device_->CreateUnorderedAccessView(view.resource.Get(), view.counter.Get(), &twinUav, dstSlot);
+            if (outUavDesc) *outUavDesc = twinUav;
             if (matchedHeap->HasRawTwinSlot(dynSlot)) {
                 WriteRawTwinUavToHandles(*matchedHeap, view.resource.Get(), &twinUav, {},
                     matchedHeap->RawTwinVisibleCpuAt(dynSlot), &rawShadowRes, &rawShadowEntry);
@@ -1019,6 +1021,16 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     if (stagingLockCount != 0u && curTokens[i].magic != kCpuMirrorTokenMagic) flushCopyRun();
                     if (curTokens[i].magic == kCpuMirrorTokenMagic) {
                         const uint8_t tokenKind = UnpackKind(curTokens[i].kindAndGen);
+                        const auto isUavKind = [](uint8_t kind) noexcept {
+                            return kind == kCpuMirrorKindUav || kind == kCpuMirrorKindLazyUav;
+                        };
+                        const bool uavToken = isUavKind(tokenKind);
+                        const bool knownNonUavToken = tokenKind == kCpuMirrorKindSrv ||
+                            tokenKind == kCpuMirrorKindLazySrv || tokenKind == kCpuMirrorKindCbv ||
+                            tokenKind == kCpuMirrorKindDeferredUmaTex;
+                        const auto noteMissingCoverage = [&]() noexcept {
+                            if (!knownNonUavToken) lease->NoteUnresolvedUavSlot(relIdx);
+                        };
                         const bool isPendingRaw = IsPendingRawToken(curTokens[i]);
                         const bool tokenCanRematerialize = isPendingRaw ||
                             tokenKind == kCpuMirrorKindLazySrv || tokenKind == kCpuMirrorKindLazyUav ||
@@ -1070,8 +1082,16 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 if (found != stripe.views.end() && found->second != nullptr) {
                                     if (mappedVa) chunkViewAddrs[i] = ComputeNativeViewTitleVa(*found->second, vaReg);
                                     lease->views_.push_back(found->second);
+                                    if (found->second->unordered) {
+                                        lease->NotePublishedUav(relIdx, found->second->resource.Get(),
+                                            found->second->counter.Get(), found->second->uav);
+                                    }
                                 } else if (tokenCanRematerialize) {
                                     lease->hasUnresolvedSlot_ = true;
+                                }
+                                if (found == stripe.views.end() || !found->second ||
+                                    (uavToken && !found->second->unordered)) {
+                                    noteMissingCoverage();
                                 }
                                 if (matchedHeap->HasMetaBit(srcSlot) &&
                                     matchedHeap->uavShadowCount_.load(std::memory_order_acquire) != 0u) {
@@ -1112,6 +1132,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     return recordResolveFailure("lease_buffer_srv_materialize_failed", E_FAIL);
                                 }
                                 if (tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
+                                noteMissingCoverage();
                                 chunkViewAddrs[i] = 0ull;
                                 writeNullDynamicSlot(relIdx, dstVis);
                                 cpuMirrorStats_.nullSlots.fetch_add(1ull, std::memory_order_relaxed);
@@ -1166,7 +1187,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 uint32_t hitStride = 0u;
                                 uint64_t hitTitleVa = 0ull, hitUavBegin = 0ull, hitUavEnd = 0ull;
                                 ID3D12Resource* hitResRaw = nullptr;
+                                ID3D12Resource* hitCounterRaw = nullptr;
                                 ID3D12Resource* hitExtraRawPtr = nullptr;
+                                D3D12_UNORDERED_ACCESS_VIEW_DESC hitUavDesc{};
                                 ComPtr<ID3D12Resource> hitRes, hitCounter, hitExtraRaw;
                                 UavShadowEntry hitShadow{}, hitRawShadow{};
                                 const UINT64 tHitLk0 = udProfEnabled ? static_cast<UINT64>(QpcNow()) : 0ull;
@@ -1245,6 +1268,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                         hitUavBegin = e.uavMarkBegin;
                                         hitUavEnd = e.uavMarkEnd;
                                         hitResRaw = e.retainedRes.Get();
+                                        hitCounterRaw = e.retainedCounter.Get();
+                                        if (isUavKind(hitResolvedKind)) hitUavDesc = e.publishedUavDesc;
                                         hitExtraRawPtr = e.extraRawShadowRes.Get();
                                         // Skip duplicate COM AddRef/Release when this lease already retains
                                         // the same underlying buffer slab (e.g. giant XMem slabs shared across slots).
@@ -1272,6 +1297,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     const UINT64 tPost0 = udProfEnabled ? static_cast<UINT64>(QpcNow()) : 0ull;
                                     if (ovHitFailed) {
                                         if (tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
+                                        noteMissingCoverage();
                                         chunkViewAddrs[i] = 0ull;
                                         writeNullDynamicSlot(relIdx, dstVis);
                                         cpuMirrorStats_.nullSlots.fetch_add(1ull, std::memory_order_relaxed);
@@ -1289,6 +1315,11 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     else if (!hitResRaw && tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
                                     if (hitCounter) lease->PushResourceUnchecked(std::move(hitCounter));
                                     if (hitExtraRaw) lease->PushResourceUnchecked(std::move(hitExtraRaw));
+                                    if (isUavKind(hitResolvedKind)) {
+                                        lease->NotePublishedUav(relIdx, hitResRaw, hitCounterRaw, hitUavDesc);
+                                    } else if (uavToken) {
+                                        noteMissingCoverage();
+                                    }
                                     if (hitShadow.shadowResource || hitRawShadow.shadowResource) {
                                         const UINT64 tShd0 = udProfEnabled ? static_cast<UINT64>(QpcNow()) : 0ull;
                                         if (hitShadow.shadowResource) {
@@ -1368,6 +1399,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             UavShadowEntry shadowEntry{};
                             UavShadowEntry rawTwinShadowEntry{};
                             OverflowMatMeta ovMatMeta{};
+                            D3D12_UNORDERED_ACCESS_VIEW_DESC publishedUavDesc{};
                             const Heap* rawTwinHeap = needRawTwin ? matchedHeap : nullptr;
                             const D3D12_CPU_DESCRIPTOR_HANDLE dstStagingScr = (scratchBit != UINT32_MAX)
                                 ? ovCache->ScratchCpuAt(scratchBit) : D3D12_CPU_DESCRIPTOR_HANDLE{};
@@ -1378,7 +1410,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 retainedRes, retainedCounter, encodedStride, &shadowEntry,
                                 nullptr, isHalfSlot, rawTwinHeap, dstRawVis, dstRawStagingScr,
                                 &extraRawShadowRes, &cbvSnapshot, mappedVa ? &chunkViewAddrs[i] : nullptr,
-                                &rawTwinShadowEntry, (scratchBit != UINT32_MAX) ? &ovMatMeta : nullptr);
+                                &rawTwinShadowEntry, (scratchBit != UINT32_MAX) ? &ovMatMeta : nullptr,
+                                uavToken ? &publishedUavDesc : nullptr);
                             if (udProfEnabled) {
                                 const UINT64 dt = static_cast<UINT64>(QpcNow()) - t0;
                                 popProf.syncTicks += dt;
@@ -1505,6 +1538,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                                     dstE.resolvedKind = ovMatMeta.resolvedKind ? ovMatMeta.resolvedKind : tokenKind;
                                                     dstE.retainedRes = retainedRes;
                                                     dstE.retainedCounter = retainedCounter;
+                                                    dstE.publishedUavDesc = publishedUavDesc;
                                                     dstE.extraRawShadowRes = extraRawShadowRes;
                                                     dstE.shadowEntry = shadowEntry;
                                                     dstE.rawTwinShadowEntry = rawTwinShadowEntry;
@@ -1534,11 +1568,15 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     }
                                 }
                                 ID3D12Resource* const retainedPtr = retainedRes.Get();
+                                ID3D12Resource* const counterPtr = retainedCounter.Get();
                                 ID3D12Resource* const extraRawPtr = extraRawShadowRes.Get();
                                 if (cbvSnapshot) lease->cbvSnapshots_.push_back(std::move(cbvSnapshot));
                                 if (retainedRes) lease->PushResource(std::move(retainedRes));
                                 else if (tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
                                 if (retainedCounter) lease->PushResource(std::move(retainedCounter));
+                                if (uavToken) {
+                                    lease->NotePublishedUav(relIdx, retainedPtr, counterPtr, publishedUavDesc);
+                                }
                                 if (extraRawShadowRes) lease->PushResource(std::move(extraRawShadowRes));
                                 if (shadowEntry.shadowResource) {
                                     const bool needPush = shadowEntry.shadowResource.Get() != retainedPtr &&
@@ -1632,6 +1670,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     }
                                 }
                                 if (tokenCanRematerialize) lease->hasUnresolvedSlot_ = true;
+                                noteMissingCoverage();
                                 chunkViewAddrs[i] = 0ull;
                                 writeNullDynamicSlot(relIdx, dstVis);
                                 cpuMirrorStats_.nullSlots.fetch_add(1ull, std::memory_order_relaxed);
@@ -1648,6 +1687,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         std::shared_ptr<const NativeView> slotNativeView;
                         UINT stride = 0u;
                         bool snapshotReady = false;
+                        bool copiedDescriptor = false;
                         for (UINT attempt = 0u; attempt < 3u; ++attempt) {
                             if (matchedHeap->IsPendingRawDirty(srcSlot) || matchedHeap->IsDirty(srcSlot) ||
                                 ((matchedHeap->lazySrvCount_.load(std::memory_order_acquire) != 0u ||
@@ -1675,6 +1715,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             stride = matchedHeap->GetSlotEncodedStride(srcSlot);
                             device_->CopyDescriptorsSimple(
                                 1u, dstVis, matchedHeap->CpuAt(srcSlot), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                            copiedDescriptor = true;
                             const UINT dstSlot = dynBase + relIdx;
                             if (matchedHeap->HasRawTwinStaging() && matchedHeap->HasRawTwinSlot(dstSlot)) {
                                 device_->CopyDescriptorsSimple(
@@ -1686,10 +1727,17 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         if (!snapshotReady) return recordResolveFailure("lease_pending_native", E_PENDING, leaseCount);
                         if (slotNativeView) {
                             if (mappedVa) chunkViewAddrs[i] = ComputeNativeViewTitleVa(*slotNativeView, vaReg);
+                            auto publishedUavDesc = slotNativeView->uav;
                             if (isHalfSlot) {
                                 (void)applyNativeHalfView(*slotNativeView, dynBase + relIdx, dstVis, *lease.Get(),
-                                    relIdx + 1u, stride, []() noexcept {});
+                                    relIdx + 1u, stride, []() noexcept {}, &publishedUavDesc);
                             }
+                            if (slotNativeView->unordered) {
+                                lease->NotePublishedUav(relIdx, slotNativeView->resource.Get(),
+                                    slotNativeView->counter.Get(), publishedUavDesc);
+                            }
+                        } else if (copiedDescriptor) {
+                            lease->NoteUnresolvedUavSlot(relIdx);
                         }
                         chunkStrides[i] = stride;
                         if (stride != 0u) chunkHasNonZeroStride = true;
@@ -1721,6 +1769,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         } catch (const std::bad_alloc&) {
             return recordResolveFailure("populate_bad_alloc", E_OUTOFMEMORY);
         }
+        lease->hasPublishedUavBindings_ = true;
         attachLeaseAuxBuffers(*lease.Get(), mapped, strideRes, mappedVa);
         return publishLease(lease);
     };
