@@ -175,6 +175,12 @@
 - 统一 GPU backing 的首段可限制在同一活跃物理跨度、最终描述相同且偏移为零的 DEFAULT UAV buffer。注册令牌仍按 title VA 管理。实体化、未实体化 alias 的 CPU copy、已入页目录的 Arena 条目，以及重映射后的描述符和在途 GPU 录制，都需要按同一身份接续。验收应覆盖 A 的 UAV 写入经 B 的 SRV 或 Copy 读取，以及旧提交未退休时 B remap 到新页的路径。 [懒实体化](../../d3d12_xs/core/d3d12_xs_device_resources.cpp) · [多 VA 页目录](../../d3d12_xs/memory/scarlett_translated_page_directory.cpp)
 - XMem 与 D3D12 完整回归通过。`--root-exact-lookup` 验证父／子地址选择、注册变化、代理投影和 UMA CBV 更新快照。`--gpu-alias-multi-writer` 用一次 GPU Dispatch 向两个 UAV 分别写一个 DWORD，三个 backing 均读回两值。另验证无归属证明的重叠返回空复制计划。此轮使用 `0x35550` 限核构建与测试。新 Alias 及 Hi-Z 组合的实景玻璃、墙地仍待验证。 [构建与回归](../../../vicebox/cache/wall-floor-1206-004154/alias-root-build-test.log) · [Root 定向回归](../../../vicebox/cache/wall-floor-1206-004154/root-exact-lookup.log) · [双 UAV GPU 回归](../../../vicebox/cache/wall-floor-1206-004154/gpu-alias-multi-writer.log)
 
+### 12-06 最终提交版实机验收
+
+- 以 BoxPCXS `0f6fa0c` 的 D3D12、`d33b473` 的 XMem 和 ViceBox `2d4f673` 的 Shader Pack，从 XSS、FSR Off 的白天存档副本启动。启动前校验了实际装载件与 PSO 库的哈希。运行中 2,682 项 Compute、2,180 项 Graphics 预热全就绪，持久 PSO 库未报告 miss。源检查点 13 个文件的哈希与启动前副本一致。 [装载与缓存输入](../../../vicebox/cache/wall-floor-1206-004154/acceptance-1206-021634/acceptance-inputs.json) · [实机报告](../../../vicebox/cache/wall-floor-1206-004154/acceptance-1206-021634/playtest_report.json)
+- 子进程在约 88 秒以 `0x80000003` 退出。统计记录到 17 个 3D 帧，未采到目标第 24 帧。记录关失败 13 次，首个和其它 8 次 `ComputeUavCrossAlias` 返回 `E_FAIL`，随后 4 次返回 `DXGI_ERROR_UNSUPPORTED`。原生 Close 返回成功，兼容层录制状态失败。崩溃记录中 `WaitForRetained` 已等待 5 秒并返回超时，设备移除原因仍为 `S_OK`。 [录制与关闭失败](../../../vicebox/cache/wall-floor-1206-004154/acceptance-1206-021634/telemetry.txt.close_fail.txt) · [退出栈](../../../vicebox/cache/wall-floor-1206-004154/acceptance-1206-021634/telemetry.txt.crash.txt)
+- 当前日志能定位到 Compute UAV Alias 复制规划，尚未区分 `E_FAIL` 来自物理别名查询还是期间的注册／映射代次变化。`DXGI_ERROR_UNSUPPORTED` 可来自重叠写入、影子回写或未枚举的目标写入者。现有失败记录不含具体 writer、资源区间和 shader identity。玻璃、墙面和地板的画面验收仍未进行。 [复制规划](../../d3d12_xs/core/cmdlist/cmdlist_side_state.cpp#L4050) · [录制入口](../../d3d12_xs/core/d3d12_xs_cmdlist_binding.cpp#L1737)
+
 ## 旧报告整理
 
 - 12-03 全模块源码审计保留原件。它含有 GameSave、GameUI、CPU ISA、ABI、Page Pool 等独有发现，移到 [archive](archive/BOXPCXS_FULL_CODE_AUDIT_20261203.md)。它记录的是当时的分支和基线。
