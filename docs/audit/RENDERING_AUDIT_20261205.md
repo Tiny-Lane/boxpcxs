@@ -192,6 +192,8 @@
 
 - 两次乐观采集都遇到代次变化时，按 Registry → XMem 顺序取同一份快照。一个 registry 读视图保留所有相关注册，一次批量 XMem 查询收集所有写入资源的完整物理交集。快照成立后，无关流送不会因全局代次变化让本份规划失败。写入冲突仍拒绝。 [规划回退](../../d3d12_xs/core/cmdlist/cmdlist_side_state.cpp) · [XMem 批量查询](../../xmem/xmem_compat.cpp)
 - XMem 与 D3D12 全套回归通过。新增真实尾页重映射下的同代批量查询、容量复查和同 native 的两个活动 VA 用例。实机复验涉及整个候选 DLL 组合，结果单独记录。 [构建与回归](../../../vicebox/cache/wall-floor-1206-004154/alias-consistent-snapshot-build-test.log)
+- `df59f58` 复验前，原 Hi-Z Pack 的 2,763 个 Compute 和 2,180 个 Graphics PSO 全部命中，实际进入 3D 后新增 9 个未覆盖的 PSO。实机记录 643 次同代快照、65,314 次 Alias Copy，带原因日志未再观察到重试耗尽。录制失败仍有 154 次，限量日志主要记录 `untracked-writer`，也出现同原生缓冲区的 `shadow-overlap`。 [离线复核](../../../vicebox/cache/wall-floor-1206-004154/alias-snapshot-fix-1206/preflight.json) · [运行遥测](../../../vicebox/cache/wall-floor-1206-004154/alias-snapshot-fix-1206/telemetry.txt) · [失败细节](../../../vicebox/cache/wall-floor-1206-004154/alias-snapshot-fix-1206/telemetry.txt.close_fail.txt)
+- 本轮通过先前约 88 秒的失败点，取得白天序章第 24 帧和相应 GBuffer。最终色接近单色，深度中可见人物轮廓，墙、地面和玻璃仍未通过画面验收。第 49 个 3D 样本之后约 180 秒退出 `0x80000003`，设备状态 `S_OK`，`WaitForRetained` 等待 5.74 秒超时。3D 样本中位 958.67 ms、P95 5,452.44 ms。进程峰值 Private Commit 15,454 MiB、Working Set 16,467 MiB，DXGI Local 5,261 MiB、Non-local 2,323 MiB。Alias 规划和录制累计 104.86 秒，描述符镜像 11.81 秒。两轮抵达的画面和工作量不同。 [实机数据](../../../vicebox/cache/wall-floor-1206-004154/alias-snapshot-fix-1206/playtest_report.json) · [第 24 帧及同步关联](../../../vicebox/cache/wall-floor-1206-004154/alias-snapshot-fix-1206/capture/capture_f0024.txt) · [退出栈](../../../vicebox/cache/wall-floor-1206-004154/alias-snapshot-fix-1206/telemetry.txt.crash.txt)
 
 ## 旧报告整理
 
