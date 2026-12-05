@@ -960,8 +960,30 @@ static int TestGfxSharedTableScan()
         failed = true;
     }
 
+    // Both structured views use offset zero. Only the second creation call
+    // supplies a counter resource that the primary writer scan cannot cover.
+    D3D12_UNORDERED_ACCESS_VIEW_DESC structured{};
+    structured.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    structured.Buffer.NumElements = 16u;
+    structured.Buffer.StructureByteStride = 16u;
+    const UINT64 counterlessSlot = base + 20u * inc;
+    const UINT64 counterSlot = base + 21u * inc;
+    if (FAILED(bridge.CreateUnorderedAccessView(uavBufA.Get(), nullptr, &structured, {counterlessSlot})) ||
+        FAILED(bridge.CreateUnorderedAccessView(uavBufA.Get(), uavBufB.Get(), &structured, {counterSlot}))) {
+        std::puts("FAIL: DESC-02 structured UAV descriptor creation");
+        return 1;
+    }
+    const auto counterless = ScanTableAliasAccess(&bridge, counterlessSlot, 1u);
+    const auto counted = ScanTableAliasAccess(&bridge, counterSlot, 1u);
+    if (!counterless.complete || counted.complete || counterless.writerBounds.size() != 1u ||
+        counted.writerBounds.size() != 1u || counterless.writerBounds.front().resource != uavBufA.Get() ||
+        counterless.writerBounds.front().end != 256ull) {
+        std::puts("FAIL: DESC-02 UAV writer coverage confused structure stride with a counter resource");
+        failed = true;
+    }
+
     if (!failed) {
-        std::puts("PASS: DESC-02 shared graphics scan, preScanned reuse, and partial/over-scan parity verified");
+        std::puts("PASS: DESC-02 table scan reuse, span parity, and structured UAV counter coverage");
     }
     return failed ? 1 : 0;
 }

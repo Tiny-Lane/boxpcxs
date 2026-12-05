@@ -34,6 +34,8 @@ static DLL imports:
 
 The dated histories preserve the SDK evidence, exact regression results, and earlier integration baselines. Extract the ZIP under `docs/audit/` to restore the original report paths. `SHA256SUMS.txt` lists the SHA-256 of each report. [Historical audit archive](audit/HISTORICAL_AUDITS_20261203-05.zip)
 
+The descriptor mirror determines whether a structured UAV has a separate counter from the resource supplied to `CreateUnorderedAccessView`. A zero counter offset is valid for a present counter. The Compute table scan treats writer coverage as incomplete when an actual counter could be written and tracks the primary buffer's range independently. [Microsoft D3D12 UAV counters](https://learn.microsoft.com/en-us/windows/win32/direct3d12/uav-counters) · [Descriptor scan regression](../d3d12_xs/test_binding_uma_coherency.cpp)
+
 ## Command-list recording modules
 
 Command-list, device, queue, descriptor, and UMA subsystems are split into

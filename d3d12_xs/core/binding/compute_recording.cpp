@@ -65,13 +65,15 @@ bool ResolveComputeUavTokenResource(
     const ScarlettDescriptorBridge::CpuMirrorToken& token,
     Microsoft::WRL::ComPtr<ID3D12Resource>& outResource,
     bool& outIsNull,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC* outView) noexcept
+    D3D12_UNORDERED_ACCESS_VIEW_DESC* outView,
+    bool* mayHaveCounter) noexcept
 {
     using Bridge = ScarlettDescriptorBridge;
     outResource.Reset();
     uint64_t words[4]{};
     std::memcpy(words, &token, sizeof(words));
     outIsNull = (words[0] | words[1] | words[2] | words[3]) == 0ull;
+    if (mayHaveCounter) *mayHaveCounter = !outIsNull;
     if (outIsNull || !descriptors || token.magic != Bridge::kCpuMirrorTokenMagic) {
         return outIsNull;
     }
@@ -88,12 +90,16 @@ bool ResolveComputeUavTokenResource(
         outIsNull = result.isNull;
         if (outIsNull || result.resource) {
             if (outView) *outView = result.uavDesc;
+            if (mayHaveCounter) {
+                *mayHaveCounter = !outIsNull && result.uavDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER &&
+                    result.uavDesc.Buffer.StructureByteStride != 0u;
+            }
             outResource = std::move(result.resource);
             return true;
         }
     }
     D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
-    descriptors->InspectCpuMirrorUav(effective, view, outResource);
+    descriptors->InspectCpuMirrorUav(effective, view, outResource, mayHaveCounter);
     if (outView) *outView = view;
     if (outResource && kind == Bridge::kCpuMirrorKindLazyUav &&
         (outResource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0u) {

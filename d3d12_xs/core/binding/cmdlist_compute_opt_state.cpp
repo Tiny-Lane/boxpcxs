@@ -353,9 +353,10 @@ void ScanTableAliasAccessInto(
                                kind == Bridge::kCpuMirrorKindLazyUav)) {
             ComPtr<ID3D12Resource> resource;
             bool isNull = false;
+            bool mayHaveCounter = false;
             D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
             if (!pc_compat::scarlett_compute::ResolveComputeUavTokenResource(
-                    descriptors, token, resource, isNull, &view)) {
+                    descriptors, token, resource, isNull, &view, &mayHaveCounter)) {
                 access.complete = false;
             } else if (!isNull) {
                 AppendUniqueResource(access.writers, resource.Get());
@@ -373,10 +374,9 @@ void ScanTableAliasAccessInto(
                     }
                     access.writerBounds.push_back(writer);
                 }
-                // The mirror inspection returns the primary buffer. A
-                // structured UAV can also write a separate counter buffer.
-                if (view.ViewDimension == D3D12_UAV_DIMENSION_BUFFER &&
-                    view.Buffer.StructureByteStride != 0u) {
+                // The inspection enumerates the primary buffer only. Keep the
+                // write set incomplete when a separate counter could be written.
+                if (mayHaveCounter) {
                     access.complete = false;
                 }
                 if (collectTextures) {

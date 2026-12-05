@@ -580,7 +580,8 @@ public:
 
     void InspectCpuMirrorUav(const CpuMirrorToken& token,
                              D3D12_UNORDERED_ACCESS_VIEW_DESC& desc,
-                             ComPtr<ID3D12Resource>& resource) const noexcept;
+                             ComPtr<ID3D12Resource>& resource,
+                             bool* mayHaveCounter = nullptr) const noexcept;
 
     // Fast buffer-only inspection for UMA buffer refresh paths. Never triggers
     // synchronous texture materialization or deferred texture locks, and never

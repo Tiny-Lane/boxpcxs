@@ -46,7 +46,8 @@ bool ResolveComputeUavTokenResource(
     const ScarlettDescriptorBridge::CpuMirrorToken& token,
     Microsoft::WRL::ComPtr<ID3D12Resource>& outResource,
     bool& outIsNull,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC* outView = nullptr) noexcept;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC* outView = nullptr,
+    bool* mayHaveCounter = nullptr) noexcept;
 
 bool RecordComputeShadowCopy(
     const ScarlettDescriptorBridge& descriptors,

@@ -2189,8 +2189,10 @@ void ScarlettDescriptorBridge::InspectCpuMirrorSrv(const CpuMirrorToken& token,
 
 void ScarlettDescriptorBridge::InspectCpuMirrorUav(const CpuMirrorToken& token,
                          D3D12_UNORDERED_ACCESS_VIEW_DESC& desc,
-                         ComPtr<ID3D12Resource>& resource) const noexcept
+                         ComPtr<ID3D12Resource>& resource,
+                         bool* mayHaveCounter) const noexcept
 {
+    if (mayHaveCounter) *mayHaveCounter = true;
     if (token.magic != kCpuMirrorTokenMagic) return;
     CpuMirrorToken effectiveToken = token;
     if (IsPendingRawToken(token)) {
@@ -2204,6 +2206,9 @@ void ScarlettDescriptorBridge::InspectCpuMirrorUav(const CpuMirrorToken& token,
     const auto record = LookupCpuMirrorViewRecord(effectiveToken);
     if (!record) return;
     desc = record->uav;
+    // Structured views have a counter only when creation supplied a separate
+    // resource, including a lazy counter whose native backing is not ready.
+    if (mayHaveCounter) *mayHaveCounter = record->counter || record->counterLazyHandle;
     if (kind == kCpuMirrorKindLazyUav && record->lazyHandle) {
         if (const auto proxy = record->lazyHandle->AcquireStrong()) resource = proxy->NativeResourceIfMaterialized();
     } else {
