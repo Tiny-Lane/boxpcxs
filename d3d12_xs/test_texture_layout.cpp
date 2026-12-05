@@ -3656,9 +3656,12 @@ int main(int argc, char** argv) {
             Microsoft::WRL::ComPtr<ID3D12Resource> dstBufs[3];
             Microsoft::WRL::ComPtr<ID3D12Resource> rbBufs[3];
             std::vector<uint8_t> srcData[3];
+            const auto currentState = [](UINT index) noexcept {
+                return index == 0u ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COMMON;
+            };
             for (UINT k = 0u; k < 3u; ++k) {
                 CHECK(SUCCEEDED(dev->CreateCommittedResource(
-                    &defHeap, D3D12_HEAP_FLAG_NONE, &pooledBufDesc, D3D12_RESOURCE_STATE_COMMON,
+                    &defHeap, D3D12_HEAP_FLAG_NONE, &pooledBufDesc, currentState(k),
                     nullptr, IID_PPV_ARGS(dstBufs[k].GetAddressOf()))));
                 CHECK(SUCCEEDED(dev->CreateCommittedResource(
                     &rbHeap, D3D12_HEAP_FLAG_NONE, &pooledBufDesc, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -3667,33 +3670,119 @@ int main(int argc, char** argv) {
                 for (size_t i = 0u; i < srcData[k].size(); ++i) {
                     srcData[k][i] = static_cast<uint8_t>((i + k * 73u + 19u) & 0xFFu);
                 }
-                CHECK(uploader->UploadBufferNow(
-                    *dstBufs[k].Get(), srcData[k].data(), kBufBytes, 0ull,
-                    D3D12_RESOURCE_STATE_COMMON, /*skipIfAllZero=*/true) == S_OK);
             }
+
+            auto& pool = srv_backing::UmaReservedTilePool::Instance();
+            static ID3D12CommandQueue* observedQueue = nullptr;
+            static HRESULT injectedWait = S_OK;
+            const auto observeWait = +[](ID3D12CommandQueue* queue) noexcept {
+                observedQueue = queue;
+                return injectedWait;
+            };
+            const auto previousWait = pool.RegisterAuxiliaryQueueWait(observeWait);
+            const auto upload = [&](UINT index, const uint8_t* bytes, UINT64 offset, UINT64 size) {
+                observedQueue = nullptr;
+                return uploader->UploadBufferNow(
+                    *dstBufs[index].Get(), bytes, size, offset, currentState(index),
+                    /*skipIfAllZero=*/true);
+            };
+            CHECK(upload(0u, srcData[0].data(), 0ull, kBufBytes) == S_OK);
+            ID3D12CommandQueue* const directQueue = observedQueue;
+            CHECK(directQueue && directQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT);
+            Microsoft::WRL::ComPtr<IUnknown> ringIdentity;
+            UINT ringIdentityBytes = sizeof(IUnknown*);
+            CHECK(SUCCEEDED(directQueue->GetPrivateData(
+                uma_upload_detail::kImmediateAsyncRingGuid, &ringIdentityBytes, ringIdentity.GetAddressOf())));
+            CHECK(ringIdentity && ringIdentityBytes == sizeof(IUnknown*));
+            const auto& ring = *static_cast<const uma_upload_detail::ImmediateAsyncRingObject*>(ringIdentity.Get());
+            CHECK(ring.maxSubmittedFenceValue != 0ull);
+            CHECK(upload(1u, srcData[1].data(), 0ull, kBufBytes) == S_OK);
+            ID3D12CommandQueue* const copyQueue = observedQueue;
+            CHECK(copyQueue && copyQueue == ring.copyQueue.Get());
+            CHECK(copyQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_COPY);
+            CHECK(ring.maxSubmittedCopyFenceValue != 0ull);
+            CHECK(upload(2u, srcData[2].data(), 0ull, kBufBytes) == S_OK);
 
             Microsoft::WRL::ComPtr<ID3D12CommandQueue> verifyQ;
             const D3D12_COMMAND_QUEUE_DESC vqd{
                 D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
                 D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
             CHECK(SUCCEEDED(dev->CreateCommandQueue(&vqd, IID_PPV_ARGS(verifyQ.GetAddressOf()))));
-            // A rejected dependency must leave the original bytes intact after a later valid upload.
-            auto& pool = srv_backing::UmaReservedTilePool::Instance();
-            const UINT64 uploadsBeforeReject = uploader->SnapshotStats().buffersUploaded;
+            Microsoft::WRL::ComPtr<ID3D12Fence> gate;
+            CHECK(SUCCEEDED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(gate.GetAddressOf()))));
+            CHECK(SUCCEEDED(uma_upload::WaitPendingAsyncUploadsOnQueue(verifyQ.Get())));
+            CHECK(SUCCEEDED(verifyQ->Signal(gate.Get(), 1ull)));
+            CHECK(SUCCEEDED(WaitForFenceProgress(gate.Get(), 1ull, 5000u)));
+
+            // Keep one real staging lease pending in each ring while injecting a
+            // dependency failure, so natural GPU retirement cannot mask new leases.
+            CHECK(SUCCEEDED(directQueue->Wait(gate.Get(), 2ull)));
+            CHECK(SUCCEEDED(copyQueue->Wait(gate.Get(), 2ull)));
+            CHECK(upload(0u, srcData[0].data(), 0ull, kBufBytes) == S_OK);
+            CHECK(upload(1u, srcData[1].data(), 0ull, kBufBytes) == S_OK);
+            const auto retainedSlots = [](const auto& slots) {
+                return std::count_if(slots.begin(), slots.end(),
+                    [](const auto& slot) { return slot.staging || slot.destination; });
+            };
             std::vector<uint8_t> rejectedBytes(static_cast<size_t>(kBufBytes), 0xa5u);
-            const auto previousWait = pool.RegisterAuxiliaryQueueWait(
-                [](ID3D12CommandQueue*) noexcept { return DXGI_ERROR_INVALID_CALL; });
-            const HRESULT rejectedUpload = uploader->UploadBufferNow(
-                *dstBufs[0].Get(), rejectedBytes.data(), kBufBytes, 0ull, D3D12_RESOURCE_STATE_COMMON,
-                /*skipIfAllZero=*/true);
+            const auto directRetained = retainedSlots(ring.slots);
+            const auto copyRetained = retainedSlots(ring.copySlots);
+            CHECK(directRetained > 0 && copyRetained > 0);
+            const UINT64 heldBytes = uma_upload_detail::ComputeUniqueRetainedStagingBytes(
+                ring.slots, &ring.copySlots);
+            CHECK(heldBytes > 0ull);
+            const UINT64 uploadsBeforeReject = uploader->SnapshotStats().buffersUploaded;
+            const UINT64 directFence = ring.maxSubmittedFenceValue;
+            const UINT64 copyFence = ring.maxSubmittedCopyFenceValue;
+            const size_t nextDirectSlot = ring.nextSlot;
+            const size_t nextCopySlot = ring.nextCopySlot;
+            injectedWait = DXGI_ERROR_INVALID_CALL;
+            CHECK(upload(0u, rejectedBytes.data(), 0ull, kBufBytes) == DXGI_ERROR_INVALID_CALL);
+            CHECK(observedQueue == directQueue);
+            CHECK(ring.nextSlot == nextDirectSlot && ring.slots[nextDirectSlot].list);
+            CHECK(upload(1u, rejectedBytes.data(), 0ull, kBufBytes) == DXGI_ERROR_INVALID_CALL);
+            CHECK(observedQueue == copyQueue);
+            CHECK(ring.nextCopySlot == nextCopySlot && ring.copySlots[nextCopySlot].list);
             const HRESULT rejectedWait = uma_upload::WaitPendingAsyncUploadsOnQueue(verifyQ.Get());
+            injectedWait = S_OK;
             pool.RegisterAuxiliaryQueueWait(previousWait);
-            CHECK(rejectedUpload == DXGI_ERROR_INVALID_CALL);
+            const auto finalDirectRetained = retainedSlots(ring.slots);
+            const auto finalCopyRetained = retainedSlots(ring.copySlots);
+            const UINT64 finalHeldBytes = uma_upload_detail::ComputeUniqueRetainedStagingBytes(
+                ring.slots, &ring.copySlots);
+            CHECK(SUCCEEDED(gate->Signal(2ull)));
             CHECK(rejectedWait == DXGI_ERROR_INVALID_CALL);
             CHECK(uploader->SnapshotStats().buffersUploaded == uploadsBeforeReject);
-            CHECK(uploader->UploadBufferNow(
-                *dstBufs[1].Get(), srcData[1].data(), kBufBytes, 0ull, D3D12_RESOURCE_STATE_COMMON,
-                /*skipIfAllZero=*/true) == S_OK);
+            CHECK(finalDirectRetained == directRetained && finalCopyRetained == copyRetained);
+            CHECK(finalHeldBytes == heldBytes);
+            CHECK(ring.maxSubmittedFenceValue == directFence && ring.maxSubmittedCopyFenceValue == copyFence);
+            // Queue a later fence in both rings without overwriting the first half
+            // that the rejected command would have modified.
+            constexpr UINT64 half = kBufBytes / 2ull;
+            CHECK(upload(0u, srcData[0].data() + half, half, half) == S_OK);
+            CHECK(upload(1u, srcData[1].data() + half, half, half) == S_OK);
+            CHECK(ring.maxSubmittedFenceValue > directFence && ring.maxSubmittedCopyFenceValue > copyFence);
+
+            // The unregistered uploader exercises the separate synchronous recorder.
+            const auto syncUploader = ScarlettUmaUploader::Create(dev.Get());
+            CHECK(syncUploader);
+            const UINT64 syncUploaded = syncUploader->SnapshotStats().buffersUploaded;
+            const auto previousSyncWait = pool.RegisterAuxiliaryQueueWait(observeWait);
+            observedQueue = nullptr;
+            injectedWait = DXGI_ERROR_INVALID_CALL;
+            const HRESULT syncReject = syncUploader->UploadBufferNow(*dstBufs[2].Get(),
+                rejectedBytes.data(), kBufBytes, 0ull, D3D12_RESOURCE_STATE_COMMON);
+            injectedWait = S_OK;
+            pool.RegisterAuxiliaryQueueWait(previousSyncWait);
+            CHECK(syncReject == DXGI_ERROR_INVALID_CALL);
+            CHECK(syncUploader->SnapshotStats().buffersUploaded == syncUploaded);
+            CHECK(observedQueue && observedQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT);
+            Microsoft::WRL::ComPtr<IUnknown> syncRing;
+            UINT syncRingBytes = sizeof(IUnknown*);
+            CHECK(FAILED(observedQueue->GetPrivateData(
+                uma_upload_detail::kImmediateAsyncRingGuid, &syncRingBytes, syncRing.GetAddressOf())));
+            CHECK(syncUploader->UploadBufferNow(*dstBufs[2].Get(),
+                srcData[2].data() + half, half, half, D3D12_RESOURCE_STATE_COMMON) == S_OK);
             CHECK(SUCCEEDED(uma_upload::WaitPendingAsyncUploadsOnQueue(verifyQ.Get())));
 
             Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
@@ -3721,7 +3810,7 @@ int main(int argc, char** argv) {
                 const D3D12_RANGE wr{0u, 0u};
                 rbBufs[k]->Unmap(0u, &wr);
             }
-            std::puts("PASS: async pooled UploadBufferNow preserves exact bytes across sub-allocated staging offsets");
+            std::puts("PASS: immediate Direct and Copy rings preserve retention after a failed wait, and all upload paths preserve buffer bytes.");
         }
 
         // Verify ForEachWcStreamBlock produces identical byte/block streams when split on

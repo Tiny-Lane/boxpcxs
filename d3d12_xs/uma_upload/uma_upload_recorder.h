@@ -90,22 +90,51 @@ inline D3D12_RESOURCE_BARRIER MakeUmaTransitionBarrier(
     return b;
 }
 
-inline bool EnsureRingSlotRecorder(
+inline HRESULT EnsureImmediateRecorder(
     ID3D12Device* device, D3D12_COMMAND_LIST_TYPE listType,
-    ImmediateAsyncRingObject::Slot& slot) noexcept
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator>& allocator,
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& list) noexcept
 {
-    if (slot.allocator && slot.list) return true;
-    if (!device) return false;
+    if (allocator && list) return S_OK;
+    if (!device) return E_POINTER;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
-    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
-    if (SUCCEEDED(device->CreateCommandAllocator(listType, IID_PPV_ARGS(alloc.GetAddressOf()))) && alloc &&
-        SUCCEEDED(device->CreateCommandList(0u, listType, alloc.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))) &&
-        list && SUCCEEDED(list->Close())) {
-        slot.allocator = std::move(alloc);
-        slot.list = std::move(list);
-        return true;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList;
+    HRESULT hr = device->CreateCommandAllocator(listType, IID_PPV_ARGS(alloc.GetAddressOf()));
+    if (FAILED(hr)) return hr;
+    if (!alloc) return E_UNEXPECTED;
+    hr = device->CreateCommandList(
+        0u, listType, alloc.Get(), nullptr, IID_PPV_ARGS(cmdList.GetAddressOf()));
+    if (FAILED(hr)) return hr;
+    if (!cmdList) return E_UNEXPECTED;
+    hr = cmdList->Close();
+    if (FAILED(hr)) return hr;
+    allocator = std::move(alloc);
+    list = std::move(cmdList);
+    return S_OK;
+}
+
+template <typename RecordFn>
+HRESULT RecordImmediateUpload(
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator>& allocator,
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& list,
+    RecordFn& record) noexcept
+{
+    HRESULT hr = allocator->Reset();
+    if (SUCCEEDED(hr)) hr = list->Reset(allocator.Get(), nullptr);
+    if (FAILED(hr)) {
+        list.Reset();
+        allocator.Reset();
+        return hr;
     }
-    return false;
+    const HRESULT recordHr = record(*list.Get());
+    const HRESULT closeHr = list->Close();
+    if (FAILED(closeHr)) {
+        // D3D12 permanently rejects Reset on a command list that failed Close.
+        // This recording has not been submitted, so discard its recorder.
+        list.Reset();
+        allocator.Reset();
+    }
+    return FAILED(recordHr) ? recordHr : closeHr;
 }
 
 inline bool SweepCompletedRingSlots(
@@ -249,10 +278,9 @@ inline Microsoft::WRL::ComPtr<ImmediateAsyncRingObject> GetOrCreateImmediateAsyn
 }
 
 struct AsyncImmediateUploaderRegistry {
-    std::atomic<uint32_t> activeCount{0u};
-    std::atomic<const ScarlettUmaUploader*> fastSingleUploader{nullptr};
-    std::mutex mutex;
-    std::vector<std::weak_ptr<ScarlettUmaUploader>> uploaders;
+    using UploaderList = std::vector<std::weak_ptr<ScarlettUmaUploader>>;
+    std::mutex registrationMutex;
+    std::atomic<std::shared_ptr<const UploaderList>> uploaders;
 
     static AsyncImmediateUploaderRegistry& Instance() noexcept
     {
@@ -260,25 +288,30 @@ struct AsyncImmediateUploaderRegistry {
         return reg;
     }
 
-    template <typename VisitFn>
-    void CompactAndPublishLocked(VisitFn&& visitLive) noexcept
+    void Register(const std::shared_ptr<ScarlettUmaUploader>& uploader) noexcept
     {
-        size_t writeIdx = 0u;
-        for (size_t i = 0u; i < uploaders.size(); ++i) {
-            if (auto locked = uploaders[i].lock()) {
-                visitLive(std::move(locked));
-                if (writeIdx != i) uploaders[writeIdx] = std::move(uploaders[i]);
-                ++writeIdx;
+        std::lock_guard<std::mutex> lock(registrationMutex);
+        const auto current = uploaders.load(std::memory_order_acquire);
+        if (current) {
+            for (const auto& entry : *current) {
+                if (!entry.owner_before(uploader) && !uploader.owner_before(entry)) return;
             }
         }
-        uploaders.resize(writeIdx);
-        const uint32_t count = static_cast<uint32_t>(uploaders.size());
-        const ScarlettUmaUploader* singlePtr = nullptr;
-        if (count == 1u) {
-            if (auto locked = uploaders[0].lock()) singlePtr = locked.get();
+        try {
+            auto registered = std::make_shared<UploaderList>();
+            registered->reserve((current ? current->size() : 0u) + 1u);
+            if (current) {
+                for (const auto& entry : *current) {
+                    if (!entry.expired()) registered->push_back(entry);
+                }
+            }
+            registered->push_back(uploader);
+            // Publish the list at registration. A queue submission only reads it and
+            // never allocates a snapshot after receiving work from the title.
+            uploaders.store(std::move(registered), std::memory_order_release);
+        } catch (...) {
+            // Until registration succeeds, this uploader uses synchronous uploads.
         }
-        fastSingleUploader.store(singlePtr, std::memory_order_release);
-        activeCount.store(count, std::memory_order_release);
     }
 };
 
@@ -290,36 +323,20 @@ inline void RegisterAsyncImmediateUploader(
     const std::shared_ptr<ScarlettUmaUploader>& uploader) noexcept
 {
     if (!uploader) return;
-    auto& reg = uma_upload_detail::AsyncImmediateUploaderRegistry::Instance();
-    std::lock_guard<std::mutex> lock(reg.mutex);
-    bool found = false;
-    reg.CompactAndPublishLocked([&](std::shared_ptr<ScarlettUmaUploader>&& live) noexcept {
-        if (live.get() == uploader.get()) found = true;
-    });
-    if (!found) {
-        try {
-            reg.uploaders.push_back(uploader);
-            const uint32_t count = static_cast<uint32_t>(reg.uploaders.size());
-            reg.fastSingleUploader.store(count == 1u ? uploader.get() : nullptr, std::memory_order_release);
-            reg.activeCount.store(count, std::memory_order_release);
-        } catch (...) {
-        }
-    }
+    uma_upload_detail::AsyncImmediateUploaderRegistry::Instance().Register(uploader);
 }
 
 inline bool IsAsyncImmediateUploader(const ScarlettUmaUploader* uploader) noexcept
 {
     if (!uploader) return false;
     auto& reg = uma_upload_detail::AsyncImmediateUploaderRegistry::Instance();
-    const uint32_t count = reg.activeCount.load(std::memory_order_acquire);
-    if (count == 0u) return false;
-    if (count == 1u) return reg.fastSingleUploader.load(std::memory_order_acquire) == uploader;
-    std::lock_guard<std::mutex> lock(reg.mutex);
-    bool matched = false;
-    reg.CompactAndPublishLocked([&](std::shared_ptr<ScarlettUmaUploader>&& live) noexcept {
-        if (live.get() == uploader) matched = true;
-    });
-    return matched;
+    const auto registered = reg.uploaders.load(std::memory_order_acquire);
+    if (registered) {
+        for (const auto& entry : *registered) {
+            if (entry.lock().get() == uploader) return true;
+        }
+    }
+    return false;
 }
 
 inline UINT64 GetGlobalAsyncCopyQueueSubmittedCount() noexcept
@@ -333,30 +350,14 @@ inline HRESULT WaitPendingAsyncUploadsOnQueue(ID3D12CommandQueue* consumerQueue)
     HRESULT hr = srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitLatest(consumerQueue);
     if (FAILED(hr)) return hr;
     auto& reg = uma_upload_detail::AsyncImmediateUploaderRegistry::Instance();
-    constexpr size_t kInlineCapacity = 4u;
-    std::array<std::shared_ptr<ScarlettUmaUploader>, kInlineCapacity> inlineUploaders{};
-    size_t inlineCount = 0u;
-    std::vector<std::shared_ptr<ScarlettUmaUploader>> extraUploaders;
-    bool snapshotFailed = false;
-    if (reg.activeCount.load(std::memory_order_acquire) != 0u) {
-        std::lock_guard<std::mutex> lock(reg.mutex);
-        reg.CompactAndPublishLocked([&](std::shared_ptr<ScarlettUmaUploader>&& live) noexcept {
-            if (inlineCount < kInlineCapacity) {
-                inlineUploaders[inlineCount++] = std::move(live);
-            } else {
-                try { extraUploaders.push_back(std::move(live)); }
-                catch (...) { snapshotFailed = true; }
+    const auto registered = reg.uploaders.load(std::memory_order_acquire);
+    if (registered) {
+        for (const auto& entry : *registered) {
+            if (const auto uploader = entry.lock()) {
+                hr = uploader->SyncPendingImmediateUploadsOnQueue(consumerQueue);
+                if (FAILED(hr)) return hr;
             }
-        });
-    }
-    if (snapshotFailed) return E_OUTOFMEMORY;
-    for (size_t i = 0u; i < inlineCount; ++i) {
-        hr = inlineUploaders[i]->SyncPendingImmediateUploadsOnQueue(consumerQueue);
-        if (FAILED(hr)) return hr;
-    }
-    for (const auto& uploader : extraUploaders) {
-        hr = uploader->SyncPendingImmediateUploadsOnQueue(consumerQueue);
-        if (FAILED(hr)) return hr;
+        }
     }
     TranslatedAsyncUploadHooks asyncHooks{};
     if (SnapshotTranslatedAsyncUploadHooks(asyncHooks) && asyncHooks.waitPendingOnQueue) {
@@ -626,20 +627,12 @@ inline HRESULT ScarlettUmaUploader::EmitTextureCopyCommands(
 
 inline HRESULT ScarlettUmaUploader::EnsureImmediatePipelineLocked() noexcept
 {
-    if (immediateQueue_ && immediateAllocator_ && immediateList_ && immediateFence_ && immediateEvent_) return S_OK;
+    if (immediateQueue_ && immediateFence_ && immediateEvent_) return S_OK;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
     const D3D12_COMMAND_QUEUE_DESC queueDesc{
         D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
     HRESULT hr = device_->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(queue.GetAddressOf()));
     if (FAILED(hr) || !queue) return FAILED(hr) ? hr : E_FAIL;
-    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
-    hr = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.GetAddressOf()));
-    if (FAILED(hr) || !allocator) return FAILED(hr) ? hr : E_FAIL;
-    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
-    hr = device_->CreateCommandList(
-        0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()));
-    if (FAILED(hr) || !list) return FAILED(hr) ? hr : E_FAIL;
-    if (FAILED(hr = list->Close())) return hr;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     hr = device_->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()));
     if (FAILED(hr) || !fence) return FAILED(hr) ? hr : E_FAIL;
@@ -647,8 +640,6 @@ inline HRESULT ScarlettUmaUploader::EnsureImmediatePipelineLocked() noexcept
     if (!eventHandle) return HRESULT_FROM_WIN32(GetLastError());
 
     immediateQueue_ = std::move(queue);
-    immediateAllocator_ = std::move(allocator);
-    immediateList_ = std::move(list);
     immediateFence_ = std::move(fence);
     immediateEvent_ = eventHandle;
     immediateFenceValue_ = 0ull;
@@ -760,19 +751,16 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
                             latestFence.store(0ull, std::memory_order_release);
                             return true;
                         }
-                        static_cast<void>(uma_upload_detail::SweepCompletedRingSlots(*ring.Get()));
+                        outHr = sweepOrFail();
+                        if (FAILED(outHr)) return true;
                     }
                 }
                 auto& slot = ringSlots[chosen];
-                if (!uma_upload_detail::EnsureRingSlotRecorder(device_.Get(), listType, slot)) {
+                if (FAILED(uma_upload_detail::EnsureImmediateRecorder(
+                        device_.Get(), listType, slot.allocator, slot.list))) {
                     return false;
                 }
-                outHr = slot.allocator->Reset();
-                if (SUCCEEDED(outHr)) outHr = slot.list->Reset(slot.allocator.Get(), nullptr);
-                if (FAILED(outHr)) return true;
-                outHr = recordFn(*slot.list.Get());
-                if (FAILED(outHr)) { static_cast<void>(slot.list->Close()); return true; }
-                outHr = slot.list->Close();
+                outHr = uma_upload_detail::RecordImmediateUpload(slot.allocator, slot.list, recordFn);
                 if (FAILED(outHr)) return true;
                 outHr = srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitForResource(&destination, q);
                 if (FAILED(outHr)) return true;
@@ -826,25 +814,11 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
         }
     }
 
-    hr = immediateAllocator_->Reset();
-    if (FAILED(hr)) {
-        return hr;
-    }
-    hr = immediateList_->Reset(immediateAllocator_.Get(), nullptr);
-    if (FAILED(hr)) {
-        return hr;
-    }
-
-    hr = recordFn(*immediateList_.Get());
-    if (FAILED(hr)) {
-        static_cast<void>(immediateList_->Close());
-        return hr;
-    }
-
-    hr = immediateList_->Close();
-    if (FAILED(hr)) {
-        return hr;
-    }
+    hr = uma_upload_detail::EnsureImmediateRecorder(
+        device_.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, immediateAllocator_, immediateList_);
+    if (FAILED(hr)) return hr;
+    hr = uma_upload_detail::RecordImmediateUpload(immediateAllocator_, immediateList_, recordFn);
+    if (FAILED(hr)) return hr;
 
     hr = srv_backing::UmaReservedTilePool::Instance().QueueGpuWaitForResource(
         &destination, immediateQueue_.Get());
