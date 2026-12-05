@@ -1391,12 +1391,20 @@ BOOL WINAPI XMemCompatIsSectionRangeUnchanged(const XMemCompatSectionRangeEpoch*
         token->chunkCount == 0u || token->chunkCount > kSectionEpochMaxQueryChunks) {
         return FALSE;
     }
-    if (token->mappingGen != 0ull && XMemCompatGetMappingGeneration() == token->mappingGen) {
+    UINT64 observedGen = 0ull;
+    // The public generation freezes during a mapping batch, even after a
+    // target section has changed. It cannot validate a cached section token.
+    if (!TryObserveMappingGeneration(/*allowFrozen=*/false, observedGen)) {
+        return FALSE;
+    }
+    if (token->mappingGen != 0ull && observedGen == token->mappingGen) {
         return TRUE;
     }
     const UINT64 curSum = ReadSectionEpochRangeSum(
         token->sectionSlotId, token->firstChunk, token->chunkCount);
-    return (curSum != 0ull && curSum == token->expectedEpochSum) ? TRUE : FALSE;
+    UINT64 afterGen = 0ull;
+    return (curSum != 0ull && curSum == token->expectedEpochSum &&
+            TryObserveMappingGeneration(/*allowFrozen=*/false, afterGen) && afterGen == observedGen) ? TRUE : FALSE;
 }
 
 BOOL WINAPI XMemCompatWriteMappedChecked(UINT64 titleVa, UINT64 cpuVa, UINT64 identity,

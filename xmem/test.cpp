@@ -1894,9 +1894,11 @@ bool TestPhase12aLockFreeSectionChunkEpochs(HMODULE xmem, const XMemExports& api
     QuerySectionRangeEpochFn querySecEpoch = nullptr;
     IsSectionRangeUnchangedFn isSecUnchanged = nullptr;
     GetMappingGenFn getMapGen = nullptr;
+    UpdateGpuPageMappingsFn updateGpuMap = nullptr;
     CHECK(ResolveSymbol(xmem, "XMemCompatQuerySectionRangeEpoch", querySecEpoch) &&
           ResolveSymbol(xmem, "XMemCompatIsSectionRangeUnchanged", isSecUnchanged) &&
-          ResolveSymbol(xmem, "XMemCompatGetMappingGeneration", getMapGen),
+          ResolveSymbol(xmem, "XMemCompatGetMappingGeneration", getMapGen) &&
+          ResolveSymbol(xmem, "XMemCompatUpdateGpuPageMappingsV2", updateGpuMap),
           "Phase 12A section-chunk epoch exports missing");
 
     constexpr ULONG_PTR kPagesA = 2u;
@@ -1943,9 +1945,38 @@ bool TestPhase12aLockFreeSectionChunkEpochs(HMODULE xmem, const XMemExports& api
     CHECK(getMapGen() > genBeforeB && isSecUnchanged(&tokA) == TRUE,
           "Phase 12A unrelated section remap must not invalidate tokA");
 
-    // Mapping a new alias onto baseA's physical page MUST invalidate tokA immediately!
-    CHECK(api.XMemMapPhysicalPages(aliasA, 1u, pfnsA) == aliasA,
-          "Phase 12A aliasA map failed");
+    // Capture the current public generation so the old fast path would hit
+    // during the callback, after the new alias is installed but before commit.
+    CHECK(querySecEpoch(vaA, kPagesA * kPage64KiB, &tokA) &&
+          tokA.mappingGen == getMapGen() && isSecUnchanged(&tokA),
+          "Phase 12A re-capture before batch failed");
+    struct BatchObservation {
+        const SectionRangeEpoch* token;
+        IsSectionRangeUnchangedFn isUnchanged;
+        GetMappingGenFn getGen;
+        UINT64 callbackBegin = 0ull;
+        UINT64 publicGeneration = 0ull;
+        BOOL unchanged = TRUE;
+        bool mapped = false;
+    } observation{&tokA, isSecUnchanged, getMapGen};
+    const auto observe = [](void* context, uint64_t begin, uint64_t, bool mapped) noexcept {
+        auto& captured = *static_cast<BatchObservation*>(context);
+        captured.callbackBegin = begin;
+        captured.mapped = mapped;
+        captured.publicGeneration = captured.getGen();
+        captured.unchanged = captured.isUnchanged(captured.token);
+    };
+    const ScarlettVmMappingOp aliasOp = {kIncrementing, 0u, 1u};
+    const UINT64 vaAlias = reinterpret_cast<UINT64>(aliasA);
+    const ScarlettVmRange aliasRange = {vaAlias, 1u, 0u, &aliasOp};
+    UINT64 mappedPages = 0ull, unmappedPages = 0ull;
+    CHECK(updateGpuMap(1u, &aliasRange, vaA, static_cast<UINT32>(kPagesA), 0u,
+                       &mappedPages, &unmappedPages, observe, &observation) &&
+          mappedPages == 1ull && unmappedPages == 0ull,
+          "Phase 12A aliasA batch map failed");
+    CHECK(observation.mapped && observation.callbackBegin == vaAlias &&
+          observation.publicGeneration == tokA.mappingGen && observation.unchanged == FALSE,
+          "Phase 12A section epoch must reject a changed mapping while the public generation is frozen");
     CHECK(isSecUnchanged(&tokA) == FALSE,
           "Phase 12A adding alias to baseA section chunk must invalidate tokA");
 
