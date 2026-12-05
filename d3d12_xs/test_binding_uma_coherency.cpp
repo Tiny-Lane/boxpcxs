@@ -7716,19 +7716,46 @@ static int TestPhase14UmaTableCacheRoSubsetAndAvx2()
         constexpr SIZE_T kBlocks = 16u;
         constexpr SIZE_T kBlockBytes = 65536u;
         constexpr SIZE_T kBufBytes = kBlocks * kBlockBytes; // 1 MiB (<= 4 MiB, > 64 KiB)
-        void* privMem = VirtualAlloc(nullptr, kBufBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (!privMem) return 1;
-        const UINT64 privVa = reinterpret_cast<UINT64>(privMem);
+        constexpr SIZE_T kCandidateWindows = 4u;
         struct PrivMemGuard {
-            void* p;
-            UINT64 va;
-            SIZE_T len;
+            void* reservation;
+            UINT64 firstGuardedPage = 0ull;
             ~PrivMemGuard()
             {
-                pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(va, len);
-                if (p) VirtualFree(p, 0u, MEM_RELEASE);
+                if (firstGuardedPage) {
+                    pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(firstGuardedPage, kBufBytes);
+                }
+                if (reservation) VirtualFree(reservation, 0u, MEM_RELEASE);
             }
-        } pmGuard{privMem, privVa, kBufBytes};
+        } pmGuard{VirtualAlloc(nullptr, kCandidateWindows * kBufBytes, MEM_RESERVE, PAGE_READWRITE)};
+        if (!pmGuard.reservation) return 1;
+        auto& guardHistory = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
+        const auto reservedVa = reinterpret_cast<UINT64>(pmGuard.reservation);
+        void* privMem = nullptr;
+        // Windows can recycle VAs from earlier fault-injection fixtures. This
+        // test requires all sixteen pages to start outside RO guard cooldown.
+        for (SIZE_T i = 0u; i < kCandidateWindows; ++i) {
+            const UINT64 candidate = reservedVa + i * kBufBytes;
+            bool clean = true;
+            for (SIZE_T b = 0u; b < kBlocks; ++b) {
+                const auto state = guardHistory.QueryPageState(candidate + b * kBlockBytes);
+                if (state.armed || state.faulted || state.backedOff || state.faultCooldownActive ||
+                    state.faultCount || state.lastVehFaultEpoch) {
+                    clean = false;
+                    break;
+                }
+            }
+            if (clean) {
+                privMem = VirtualAlloc(reinterpret_cast<void*>(candidate), kBufBytes, MEM_COMMIT, PAGE_READWRITE);
+                break;
+            }
+        }
+        if (!privMem) {
+            std::puts("FAIL: PHASE14 Part 3 could not allocate an isolated RO guard window");
+            return 1;
+        }
+        const UINT64 privVa = reinterpret_cast<UINT64>(privMem);
+        pmGuard.firstGuardedPage = privVa;
 
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -7900,11 +7927,6 @@ static int TestPhase14UmaTableCacheRoSubsetAndAvx2()
                     recA->roUnarmedBlocks[0] != 0u) {
                     std::printf("FAIL: PHASE14 Part 3B expected roArmedSubsetValid with hot={0} (valid=%u count=%zu)\n",
                         recA->roArmedSubsetValid ? 1u : 0u, recA->roUnarmedBlocks.size());
-                    for (const auto block : recA->roUnarmedBlocks) {
-                        const auto& state = recA->roBlocks[block];
-                        std::printf("  unarmed block %u (armed=%u, page=%llX, peer=%llX)\n", block,
-                            static_cast<unsigned>(state.armed), state.primaryPage, state.peerPage);
-                    }
                     return 1;
                 }
             }
@@ -9815,7 +9837,6 @@ static bool CheckComputeRootProjections(ID3D12Device* device, ID3D12Resource* na
     const bool wroteAfter = writes.IsRangeWritten(native, kNativeOffset + kLogicalBytes, 4ull);
     const bool correctWriteWindow = resolvedUav && out.gpuVirtualAddress == gpuBase + kNativeOffset &&
         wroteInside && !wroteBefore && !wroteAfter;
-    writes.ForgetResource(native);
     if (!correctWriteWindow) {
         std::printf("  projected root UAV (resolved=%u gpuVa=%llX expected=%llX outside-before=%u inside=%u outside-after=%u)\n",
             resolvedUav ? 1u : 0u, out.gpuVirtualAddress, gpuBase + kNativeOffset,
@@ -10245,7 +10266,22 @@ static int TestPhase26RootRefreshAndOverlappingBufferAliases(bool rootLookupOnly
     }
     auto projectedRootBuf = makeBuf(kComputeRootScratchBytes, D3D12_HEAP_TYPE_DEFAULT,
         D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    if (!projectedRootBuf || !CheckComputeRootProjections(device.Get(), projectedRootBuf.Get(), childVa)) {
+    if (!projectedRootBuf) {
+        VirtualFree(backingMem, 0u, MEM_RELEASE);
+        return 1;
+    }
+    // Test buffers created directly on the desktop device bypass the shim's
+    // native resource retirement hook and can reuse earlier fixture addresses.
+    pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(projectedRootBuf.Get());
+    struct ProjectedFixtureCleanup {
+        ID3D12Resource* buffer;
+        ~ProjectedFixtureCleanup()
+        {
+            ForgetUmaRefreshedBuffer(buffer);
+            pc_compat::GpuWrittenResourceTracker::Instance().ForgetResource(buffer);
+        }
+    } projectionCleanup{projectedRootBuf.Get()};
+    if (!CheckComputeRootProjections(device.Get(), projectedRootBuf.Get(), childVa)) {
         VirtualFree(backingMem, 0u, MEM_RELEASE);
         std::puts("FAIL: PHASE26 Compute Root lost the native projection or crossed its logical window");
         return 1;
