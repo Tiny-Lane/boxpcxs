@@ -2,7 +2,7 @@
 
 2026-12-05。初版源码审计的 BoxPCXS 基线为 `21fab55`，ViceBox 基线为 `03d3f6c`。检查包含两边工作区正在进行的改动。larp 是 `project/参考/larp` 的本地源码副本，目录没有 Git 元数据。范围从游戏的渲染命令、资源和 shader 输入，到 GPU 写入、CPU 回读和最终输出。后续修复与本次限核启动验证见下方。
 
-白天第 24 帧中，人物周围大面积墙面和地板在深度与 GBuffer 内已留空，只剩部分窗片、柜台和道具。公开监室录像提供了完整墙面、地板和窗边暖光的参照。夜景第三组另有地面空洞和碎三角，部分近处墙面有深度但最终色很暗。最近的同档复测仍在动态 UAV 录制失败后退出，未取得第 24 帧。 [白天同帧证据](#12-06-源码候选实测) · [公开录像对照](#12-06-公开监室录像对照) · [最近一次退出](#12-06-uma-原始标题-va-刷新)
+白天第 24 帧中，人物周围大面积墙面和地板在深度与 GBuffer 内已留空，只剩部分窗片、柜台和道具。公开监室录像提供了完整墙面、地板和窗边暖光的参照。夜景第三组另有地面空洞和碎三角，部分近处墙面有深度但最终色很暗。最近的同档复测仍在动态 UAV 录制失败后退出，未取得第 24 帧。 [白天同帧证据](#12-06-源码候选实测) · [公开录像对照](#12-06-公开监室录像对照) · [最近一次退出](#12-06-映射批次修复后的实机复测)
 
 台账中的「源码确认」表示可以从当前分支条件、输入或返回值推出该行为。它只证明代码行为，和故障帧的关联单独列出。「待验证」表示存在实现差异、历史现象或在途变更，需采集实际数据确认。「已处理」表示当前源码已有对应机制，历史问题仍保留回归入口。
 
@@ -263,7 +263,15 @@
 - 公开录像 00:01 至 00:06 有透窗暖色散射。00:12 能看到床架后方连续墙面、蓝色门框、地板及其上的窗光。00:20 的不同视角再次显示同一区域的墙和地面。录制来源的设备与画质以发布者标注为准。 [公开录像 00:12](https://www.bilibili.com/video/BV1Kxy7zsE3c/?t=12) · [窗边](../../cache/alias-epoch-validation-20261206-062146/output/playwright/bilibili-preview-001.png) · [监室墙面与地板](../../cache/alias-epoch-validation-20261206-062146/output/playwright/bilibili-preview-012.png) · [门与地面](../../cache/alias-epoch-validation-20261206-062146/output/playwright/bilibili-preview-020.png)
 - 对照旧版第 24 帧，人物和一部分玻璃、窗片已进入最终色，但在墙与地板对应区域，深度和 GBuffer 都缺表面写入。公开录像确认了同一监室的表面和窗光表现。两段录像的机位和时刻需要进一步匹配才能核对玻璃透射及数值光照。另一个标题提到监狱帧率的 Larp 短片，实际画面为不同室内过场。 [旧版最终色](../../../vicebox/cache/render-fix-20261205-235416/daylight/capture/scene_f0024_p9336_color2.bmp) · [旧版深度](../../../vicebox/cache/render-fix-20261205-235416/daylight/capture/gbuffer_f0024_p9336_s3_depth.bmp) · [Larp 短片](https://www.bilibili.com/video/BV1KJkYzoEGG/)
 
+### 12-06 映射批次修复后的实机复测
+
+- `7211066` 使用同一 Shader Pack 和 13 个逐文件校验的存档文件。2,763 个 Compute PSO 全命中，新 D3D12 DLL 抽检其中 40 项，新 DLL 完整回放的 2,197 个 Graphics PSO 也全命中。游戏配对新 XMem DLL，运行时 PSO miss 为零。 [预热及版本](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-epoch-20261206-063526/preflight.json) · [运行遥测](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-epoch-20261206-063526/telemetry.txt)
+- XSS 720p 在 88.703 秒退出，共 18 个 3D 标记样本，中位间隔 93.54 ms。过场分段的中位间隔为 676.67 ms。进程采样峰值 Private Commit 为 13,957.2 MiB，Working Set 为 14,339.0 MiB，DXGI Local 和 Non-Local 峰值分别为 4,299.8 MiB 和 2,017.6 MiB。只采到进场暗帧，未达到第 24 帧或稳定帧率窗口。 [实机报告](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-epoch-20261206-063526/playtest_report.json)
+- 唯一录制失败仍来自 `edc97459`。第三个目标的标题 VA 为 `0xAF4A90000`，对齐的映射长度为 `0x5B0000`，逻辑长度为 `0x5A42D2`。12 MiB 源的 `[0xB0000, 0x6542D2)` 对应该目标的完整逻辑区间。上一轮的 4 MiB 交集从 `0x660000` 开始，更早的 8 MiB 目标只相交于源的起始 `0xB0000` 字节。共享视图要分别保存逻辑边界与物理页覆盖范围。同步环事件 `77155` 拒绝录制代次 3，`80182–80183` 拒绝 `FB60/FB68=0xD9F`。设备状态为 `S_OK`，等待值停在 `0xD9E`，保留队列等待 5.489 秒后退出。 [录制首错](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-epoch-20261206-063526/telemetry.txt.close_fail.txt) · [同步环解码](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-epoch-20261206-063526/dynamic-alias-timeout.json) · [退出记录](../../../vicebox/cache/wall-floor-1206-004154/audit-alias-epoch-20261206-063526/telemetry.txt.crash.txt)
+
 ## 旧报告整理
+
+- 预热复核 2,197 个 Graphics 状态后，删除 `audit-alias-window` 和 `audit-lease-uav` 的两份旧 PSO staging 副本。两文件与 `audit-raw-tail-20261206-051812` 的原库长度及 SHA-256 一致，共 1,042,257,716 字节。各轮报告、失败记录和阶段性画面继续可复核。 [保留的 PSO 核验记录](../../../vicebox/cache/wall-floor-1206-004154/audit-raw-tail-20261206-051812/preflight.json)
 
 - 12-06 第 6、8–11 轮历史复核和逐文件 SHA-256 清单收入 [复核归档](HISTORICAL_REVIEW_SNAPSHOTS_20261206.zip)。正在处理的条目见 [问题台账](problem/README.md)。
 - 另清理五份旧 PSO 库，合计 2,549,269,048 字节。每份均与保留副本的完整 SHA-256 一致。保留副本位于 `capture-20261205-224044/pso`、`daylight-20261205-230700/verified`、`runner/build/wall-floor-1206-004154/pso` 和 `runner/build/slot-memory-acceptance-1206/pso`；GPR 回放、场景采集及设置仍可复核。
