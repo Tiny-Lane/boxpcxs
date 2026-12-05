@@ -1682,18 +1682,28 @@ void STDMETHODCALLTYPE ScarlettCommandList::WriteCompletionX(ScarlettCommandList
 void STDMETHODCALLTYPE ScarlettCommandList::WriteTimestampX(ScarlettCommandList* self, UINT_PTR address,
                                                             UINT64 word1, UINT64 word2, UINT selector)
 {
+    const auto traceValueWrite = [&](UINT64 resolved, HRESULT hr, bool deferred) noexcept {
+        sync_diag::Note(sync_diag::RecordValue64, sync_diag::Ptr(self), sync_diag::Ptr(self->desktop.Get()),
+            self->recordingGeneration, resolved, word1, static_cast<UINT32>(hr), deferred);
+    };
     if (FAILED(self->recordingStatus)) {
+        // Preserve the attempted publication for a recording that was already
+        // rejected. This correlates a later wait with the original error.
+        if (selector == 0u && sync_diag::ActiveRing()) {
+            traceValueWrite(pc_compat::TranslateScarlettUmaAlias(address), self->recordingStatus, false);
+        }
         return;
     }
     if (selector == 0u) {
         const auto type = GetCachedListType(self);
         bool deferred = false;
+        UINT64 resolved = 0ull;
         HRESULT hr = DXGI_ERROR_INVALID_CALL;
         if (!self->closed && (type == D3D12_COMMAND_LIST_TYPE_DIRECT ||
                               type == D3D12_COMMAND_LIST_TYPE_COMPUTE)) {
             hr = RecordFrameValue64(self, address, word1, deferred);
             if (SUCCEEDED(hr)) {
-                const UINT64 resolved = pc_compat::TranslateScarlettUmaAlias(static_cast<UINT64>(address));
+                resolved = pc_compat::TranslateScarlettUmaAlias(address);
                 if (resolved != 0ull) {
                     if (CommandListCoreSideState* const side = GetOrCreateSideState(self)) {
                         try {
@@ -1709,6 +1719,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::WriteTimestampX(ScarlettCommandList*
         if (FAILED(hr)) {
             self->RecordFailure("WriteFrameValue64X", 0x240, _ReturnAddress(), hr, address, word2);
         }
+        traceValueWrite(resolved, hr, deferred);
         cmdlist_telemetry::IncFrameMarkers();
         return;
     }

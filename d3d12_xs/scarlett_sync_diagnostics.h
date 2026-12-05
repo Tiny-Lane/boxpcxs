@@ -33,7 +33,8 @@ enum Kind : UINT32 {
     UmaUploadRecorder = 64, UmaUploadBacking = 65,
     UmaUploadCopyBegin = 66, UmaUploadClose = 67,
     CaptureListSubmit = 68, IndirectMeshProbe = 69, IndirectMeshSample = 70,
-    CapturePixelBinding = 71, CaptureHiZBinding = 72
+    CapturePixelBinding = 71, CaptureHiZBinding = 72,
+    RecordValue64 = 73, CommandListFailure = 74
 };
 
 // Native submission history must retain the producer of a stalled marker

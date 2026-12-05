@@ -611,6 +611,8 @@ void ScarlettCommandList::RecordFailure(const char* opName, UINT slot, void* cal
         cmdlist_telemetry::IncRecordingFailures(slot, hr);
         const UINT_PTR rva = ResolveCallerRva(caller);
         const char* const safeOp = (opName && opName[0] != '\0') ? opName : "unknown";
+        sync_diag::Note(sync_diag::CommandListFailure, sync_diag::Ptr(this),
+            sync_diag::Ptr(desktop.Get()), recordingGeneration, static_cast<UINT32>(hr), slot, rva);
         if (CommandListCoreSideState* const side = GetOrCreateSideState(this)) {
             std::snprintf(side->firstFailureOp, sizeof(side->firstFailureOp), "%s", safeOp);
             side->firstFailureSlot = slot;
