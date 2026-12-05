@@ -7977,6 +7977,356 @@ static int TestPhase18DirectCbvRoGuardColdSkipAndMutation()
     return 0;
 }
 
+static int TestPhase19TokenInspectCacheAndRoBackoff()
+{
+    using namespace pc_compat::d3d12_internal;
+    using Microsoft::WRL::ComPtr;
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+
+    const HMODULE d3d12Dll = LoadLibraryW(L"d3d12.dll");
+    const auto createDevice = d3d12Dll
+        ? std::bit_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(d3d12Dll, "D3D12CreateDevice"))
+        : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!createDevice ||
+        FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))) ||
+        !device) {
+        std::puts("PHASE19 SKIPPED: native D3D12 device unavailable");
+        return 0;
+    }
+
+    D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))) ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())))) {
+        std::puts("FAIL: PHASE19 D3D12 queue/list/fence setup failed");
+        return 1;
+    }
+    HANDLE fenceEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!fenceEv) {
+        return 1;
+    }
+    struct EvGuard19 {
+        HANDLE h;
+        ~EvGuard19() { if (h) CloseHandle(h); }
+    } evGuard{fenceEv};
+    UINT64 fenceVal = 0ull;
+
+    struct PrivAlloc19 {
+        uint8_t* ptr = nullptr;
+        ~PrivAlloc19() { if (ptr) VirtualFree(ptr, 0u, MEM_RELEASE); }
+    };
+    const auto allocVirgin64k = [](PrivAlloc19& out, uintptr_t hint) -> bool {
+        auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
+        for (uintptr_t va = hint; va < hint + 0x10000000ull; va += 0x100000ull) {
+            if (roGuard.QueryPageState(static_cast<uint64_t>(va)).backedOff) {
+                continue;
+            }
+            out.ptr = static_cast<uint8_t*>(VirtualAlloc(
+                reinterpret_cast<void*>(va), 65536u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            if (out.ptr) {
+                return true;
+            }
+        }
+        out.ptr = static_cast<uint8_t*>(VirtualAlloc(nullptr, 65536u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        return out.ptr != nullptr;
+    };
+
+    // Part A: Per-token TokenInspectCache across partial table mutations (buffer SRV + Texture2D
+    // NotBuffer + invalidation on descriptor replacement).
+    {
+        PrivAlloc19 memA, memB, memC;
+        if (!allocVirgin64k(memA, 0x2200000000ull) ||
+            !allocVirgin64k(memB, 0x2220000000ull) ||
+            !allocVirgin64k(memC, 0x2240000000ull)) {
+            std::puts("FAIL: PHASE19 Part A VirtualAlloc failed");
+            return 1;
+        }
+        auto* const wordsA = reinterpret_cast<uint32_t*>(memA.ptr);
+        auto* const wordsB = reinterpret_cast<uint32_t*>(memB.ptr);
+        auto* const wordsC = reinterpret_cast<uint32_t*>(memC.ptr);
+        wordsA[0] = 0x1900A001u;
+        wordsB[0] = 0x1900B001u;
+        wordsC[0] = 0x1900C001u;
+
+        D3D12_HEAP_PROPERTIES defHp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_HEAP_PROPERTIES rbHp{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 65536ull, 1u, 1u, 1u,
+            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        D3D12_RESOURCE_DESC rbDesc = bd;
+        rbDesc.Width = 256ull;
+        D3D12_RESOURCE_DESC texDesc{};
+        texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        texDesc.Width = 16ull;
+        texDesc.Height = 16u;
+        texDesc.DepthOrArraySize = 1u;
+        texDesc.MipLevels = 1u;
+        texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        texDesc.SampleDesc.Count = 1u;
+        texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+
+        ComPtr<ID3D12Resource> bufA, bufB, bufC, tex, rb;
+        if (FAILED(device->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(bufA.GetAddressOf()))) ||
+            FAILED(device->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(bufB.GetAddressOf()))) ||
+            FAILED(device->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(bufC.GetAddressOf()))) ||
+            FAILED(device->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &texDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(tex.GetAddressOf()))) ||
+            FAILED(device->CreateCommittedResource(&rbHp, D3D12_HEAP_FLAG_NONE, &rbDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(rb.GetAddressOf())))) {
+            std::puts("FAIL: PHASE19 Part A resource creation failed");
+            return 1;
+        }
+        struct BufClean19 {
+            ID3D12Resource* a;
+            ID3D12Resource* b;
+            ID3D12Resource* c;
+            ID3D12GraphicsCommandList* l;
+            ~BufClean19() {
+                if (l) ForgetUmaListRefs(l);
+                if (a) ForgetUmaRefreshedBuffer(a);
+                if (b) ForgetUmaRefreshedBuffer(b);
+                if (c) ForgetUmaRefreshedBuffer(c);
+            }
+        } cleanA{bufA.Get(), bufB.Get(), bufC.Get(), list.Get()};
+
+        auto reg = pc_compat::ScarlettResourceAddressRegistry::Create();
+        if (!reg) return 1;
+        ComPtr<ID3D12Resource> pA, pB, pC;
+        if (FAILED(pc_compat::ScarlettResource::Wrap(bufA.Get(), reinterpret_cast<UINT64>(memA.ptr), 65536ull, true, IID_PPV_ARGS(pA.GetAddressOf()), reg)) ||
+            FAILED(pc_compat::ScarlettResource::Wrap(bufB.Get(), reinterpret_cast<UINT64>(memB.ptr), 65536ull, true, IID_PPV_ARGS(pB.GetAddressOf()), reg)) ||
+            FAILED(pc_compat::ScarlettResource::Wrap(bufC.Get(), reinterpret_cast<UINT64>(memC.ptr), 65536ull, true, IID_PPV_ARGS(pC.GetAddressOf()), reg))) {
+            std::puts("FAIL: PHASE19 Part A ScarlettResource::Wrap failed");
+            return 1;
+        }
+
+        const UINT inc = static_cast<UINT>(sizeof(Bridge::CpuMirrorToken));
+        std::vector<Bridge::CpuMirrorToken> cpuToks(8u), visToks(8u);
+        const UINT64 cpuBase = reinterpret_cast<UINT64>(cpuToks.data());
+        const UINT64 visBase = reinterpret_cast<UINT64>(visToks.data());
+        Bridge bridge(device.Get());
+        bridge.SetCpuCopyMirrorEnabled(true);
+        Bridge::HeapOptions cpuOpts{}, visOpts{};
+        cpuOpts.xboxCpu = {cpuBase, inc};
+        cpuOpts.mirrorXboxCpu = true;
+        visOpts.xboxCpu = {visBase, inc};
+        visOpts.xboxGpu = {visBase, inc};
+        visOpts.mirrorXboxCpu = true;
+        D3D12_DESCRIPTOR_HEAP_DESC cpuHd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+        D3D12_DESCRIPTOR_HEAP_DESC visHd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+        std::unique_ptr<Bridge::Heap> cpuHeap, visHeap;
+        if (FAILED(bridge.CreateHeap(cpuHd, cpuOpts, cpuHeap)) ||
+            FAILED(bridge.CreateHeap(visHd, visOpts, visHeap))) {
+            std::puts("FAIL: PHASE19 Part A CreateHeap failed");
+            return 1;
+        }
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC bufSrv{};
+        bufSrv.Format = DXGI_FORMAT_R32_TYPELESS;
+        bufSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        bufSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        bufSrv.Buffer.NumElements = 16384u;
+        bufSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+        D3D12_SHADER_RESOURCE_VIEW_DESC texSrv{};
+        texSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        texSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        texSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        texSrv.Texture2D.MipLevels = 1u;
+
+        // CPU heap: [0]=bufA, [1]=tex, [2]=bufB, [3]=bufC.
+        if (FAILED(bridge.CreateShaderResourceView(bufA.Get(), &bufSrv, {static_cast<SIZE_T>(cpuBase + 0ull * inc)})) ||
+            FAILED(bridge.CreateShaderResourceView(tex.Get(), &texSrv, {static_cast<SIZE_T>(cpuBase + 1ull * inc)})) ||
+            FAILED(bridge.CreateShaderResourceView(bufB.Get(), &bufSrv, {static_cast<SIZE_T>(cpuBase + 2ull * inc)})) ||
+            FAILED(bridge.CreateShaderResourceView(bufC.Get(), &bufSrv, {static_cast<SIZE_T>(cpuBase + 3ull * inc)}))) {
+            std::puts("FAIL: PHASE19 Part A CreateShaderResourceView failed");
+            return 1;
+        }
+        // Visible table: [0]=bufA, [1]=tex, [2]=bufB.
+        bridge.CopyDescriptorsSimple(3u, {static_cast<SIZE_T>(visBase)}, {static_cast<SIZE_T>(cpuBase)}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+        const auto submitAndRead3 = [&](UINT64 listId, uint32_t& outA, uint32_t& outB, uint32_t& outC) -> bool {
+            list->CopyBufferRegion(rb.Get(), 0ull, bufA.Get(), 0ull, 4ull);
+            list->CopyBufferRegion(rb.Get(), 4ull, bufB.Get(), 0ull, 4ull);
+            list->CopyBufferRegion(rb.Get(), 8ull, bufC.Get(), 0ull, 4ull);
+            if (FAILED(list->Close())) return false;
+            UmaBufferPrologueUpload prologue{};
+            ID3D12CommandList* execLists[2]{};
+            UINT execCount = 0u;
+            const UmaSubmittedListKey subKey{list.Get(), listId};
+            const HRESULT phr = PrepareUmaBufferPrologueUploadForLists(
+                device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT,
+                std::span<const UmaSubmittedListKey>(&subKey, 1u), prologue);
+            if (FAILED(phr)) return false;
+            if (prologue.list) {
+                execLists[execCount++] = prologue.list.Get();
+            }
+            execLists[execCount++] = list.Get();
+            queue->ExecuteCommandLists(execCount, execLists);
+            ++fenceVal;
+            if (FAILED(queue->Signal(fence.Get(), fenceVal))) return false;
+            if (fence->GetCompletedValue() < fenceVal) {
+                if (FAILED(fence->SetEventOnCompletion(fenceVal, fenceEv))) return false;
+                WaitForSingleObject(fenceEv, INFINITE);
+            }
+            prologue = {};
+            if (FAILED(alloc->Reset()) || FAILED(list->Reset(alloc.Get(), nullptr))) return false;
+            void* mapped = nullptr;
+            D3D12_RANGE rr{0u, 12u};
+            if (FAILED(rb->Map(0u, &rr, &mapped)) || !mapped) return false;
+            const auto* d = static_cast<const uint32_t*>(mapped);
+            outA = d[0];
+            outB = d[1];
+            outC = d[2];
+            D3D12_RANGE wr{0u, 0u};
+            rb->Unmap(0u, &wr);
+            return true;
+        };
+
+        UmaBufferRefreshContext tCtx{};
+        tCtx.device = device.Get();
+        tCtx.cmdList = list.Get();
+        tCtx.listKey = list.Get();
+        tCtx.resourceRegistry = reg.get();
+        tCtx.deferGpuCopyToPrologue = true;
+        tCtx.deferSyncToSubmit = true;
+
+        // Pass 1: initial scan populates TokenInspectCache (bufA, tex=NotBuffer, bufB).
+        tCtx.listIdentity = 19001ull;
+        tCtx.listGeneration = 1ull;
+        (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 3u);
+        uint32_t rA = 0u, rB = 0u, rC = 0u;
+        if (!submitAndRead3(19001ull, rA, rB, rC) || rA != 0x1900A001u || rB != 0x1900B001u) {
+            std::printf("FAIL: PHASE19 Part A pass 1 mismatch (A=0x%08X B=0x%08X)\n", rA, rB);
+            return 1;
+        }
+
+        // Pass 2: mutate ONLY slot 2 (bufB -> bufC) to force SimpleTableCache miss while
+        // unchanged slots 0 (bufA) & 1 (tex) hit TokenInspectCache! Also mutate bufA & bufC contents.
+        bridge.CopyDescriptorsSimple(
+            1u, {static_cast<SIZE_T>(visBase + 2ull * inc)}, {static_cast<SIZE_T>(cpuBase + 3ull * inc)},
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        wordsA[0] = 0x1900A002u;
+        wordsC[0] = 0x1900C002u;
+        tCtx.listIdentity = 19002ull;
+        tCtx.listGeneration = 2ull;
+        (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 3u);
+        if (!submitAndRead3(19002ull, rA, rB, rC) || rA != 0x1900A002u || rC != 0x1900C002u) {
+            std::printf("FAIL: PHASE19 Part A partial-mutation TokenInspectCache hit mismatch (A=0x%08X C=0x%08X)\n", rA, rC);
+            return 1;
+        }
+
+        // Pass 3: replace slot 0 in-place with a brand-new SRV for bufB (bumping recordsVersion / bridgeGen)
+        // and verify TokenInspectCache invalidates cleanly and refreshes bufB!
+        if (FAILED(bridge.CreateShaderResourceView(bufB.Get(), &bufSrv, {static_cast<SIZE_T>(visBase + 0ull * inc)}))) {
+            std::puts("FAIL: PHASE19 Part A slot 0 replace failed");
+            return 1;
+        }
+        wordsB[0] = 0x1900B003u;
+        tCtx.listIdentity = 19003ull;
+        tCtx.listGeneration = 3ull;
+        (void)RefreshTranslatedTableUmaBuffers(tCtx, &bridge, visBase, 3u);
+        if (!submitAndRead3(19003ull, rA, rB, rC) || rB != 0x1900B003u) {
+            std::printf("FAIL: PHASE19 Part A post-replace invalidation mismatch (B=0x%08X)\n", rB);
+            return 1;
+        }
+    }
+
+    // Part B: WB RO-guard preserves cleanHashStreak across faultCooldownActive so the very
+    // first clean submit after cooldown expires immediately re-arms PAGE_READONLY!
+    if (pc_compat::ScarlettReadOnlyPageGuard::IsEnabled()) {
+        PrivAlloc19 roMem;
+        if (!allocVirgin64k(roMem, 0x2260000000ull)) {
+            std::puts("FAIL: PHASE19 Part B VirtualAlloc failed");
+            return 1;
+        }
+        auto* const words = reinterpret_cast<uint32_t*>(roMem.ptr);
+        words[0] = 0x19B00001u;
+
+        D3D12_HEAP_PROPERTIES defHp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0ull, 65536ull, 1u, 1u, 1u,
+            DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        ComPtr<ID3D12Resource> defBuf;
+        if (FAILED(device->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(defBuf.GetAddressOf())))) {
+            std::puts("FAIL: PHASE19 Part B buffer creation failed");
+            return 1;
+        }
+        struct RoClean19 {
+            ID3D12Resource* r;
+            ID3D12GraphicsCommandList* l;
+            ~RoClean19() {
+                if (l) ForgetUmaListRefs(l);
+                if (r) ForgetUmaRefreshedBuffer(r);
+            }
+        } roClean{defBuf.Get(), list.Get()};
+
+        auto reg = pc_compat::ScarlettResourceAddressRegistry::Create();
+        if (!reg) return 1;
+        ComPtr<ID3D12Resource> proxy;
+        const UINT64 baseVa = reinterpret_cast<UINT64>(roMem.ptr);
+        if (FAILED(pc_compat::ScarlettResource::Wrap(defBuf.Get(), baseVa, 65536ull, true, IID_PPV_ARGS(proxy.GetAddressOf()), reg))) {
+            return 1;
+        }
+
+        UmaBufferRefreshContext ctx{};
+        ctx.device = device.Get();
+        ctx.cmdList = list.Get();
+        ctx.listKey = list.Get();
+        ctx.resourceRegistry = reg.get();
+        ctx.deferGpuCopyToPrologue = true;
+        ctx.deferSyncToSubmit = true;
+
+        const auto runSubmit = [&](UINT64 listId) -> bool {
+            ctx.listIdentity = listId;
+            ctx.listGeneration = listId;
+            (void)RefreshUmaBufferRange(ctx, defBuf.Get(), baseVa, 65536ull, 0ull, 65536ull);
+            if (FAILED(list->Close())) return false;
+            UmaBufferPrologueUpload prologue{};
+            const UmaSubmittedListKey subKey{list.Get(), listId};
+            const HRESULT phr = PrepareUmaBufferPrologueUploadForLists(
+                device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT,
+                std::span<const UmaSubmittedListKey>(&subKey, 1u), prologue);
+            if (FAILED(phr)) return false;
+            if (prologue.list) {
+                ID3D12CommandList* exec[1]{prologue.list.Get()};
+                queue->ExecuteCommandLists(1u, exec);
+                ++fenceVal;
+                if (FAILED(queue->Signal(fence.Get(), fenceVal))) return false;
+                if (fence->GetCompletedValue() < fenceVal) {
+                    if (FAILED(fence->SetEventOnCompletion(fenceVal, fenceEv))) return false;
+                    WaitForSingleObject(fenceEv, INFINITE);
+                }
+                prologue = {};
+            }
+            return SUCCEEDED(alloc->Reset()) && SUCCEEDED(list->Reset(alloc.Get(), nullptr));
+        };
+
+        auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
+        // Initial upload + 2 clean submits arm PAGE_READONLY.
+        if (!runSubmit(19101ull) || !runSubmit(19102ull) || !runSubmit(19103ull) ||
+            !roGuard.QueryPageState(baseVa).armed) {
+            std::puts("FAIL: PHASE19 Part B failed to arm initial PAGE_READONLY");
+            return 1;
+        }
+        // Trigger 1 VEH fault -> disarms page and activates faultCooldownActive (100ms) with faultBackoff=1.
+        words[0] = 0x19B00002u;
+        if (!runSubmit(19104ull)) return 1;
+        // Run 2 clean submits IMMEDIATELY during cooldown (building cleanHashStreak >= 2 without resetting it!).
+        if (!runSubmit(19105ull) || !runSubmit(19106ull)) return 1;
+        // Wait past kReArmCooldownMs -> ONE single clean submit must immediately re-arm PAGE_READONLY!
+        Sleep(static_cast<DWORD>(pc_compat::ScarlettReadOnlyPageGuard::kReArmCooldownMs + 60ull));
+        if (!runSubmit(19107ull)) return 1;
+        if (!roGuard.QueryPageState(baseVa).armed) {
+            std::puts("FAIL: PHASE19 Part B cleanHashStreak was wiped during cooldown (did not re-arm in 1 submit)");
+            return 1;
+        }
+    }
+
+    std::puts("PASS: PHASE19 TokenInspectCache partial-table mutation/invalidation and RO cooldown cleanHashStreak preservation verified");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     using TableCache = pc_compat::d3d12_internal::uma_refresh_detail::ThreadLocalScratch;
@@ -8039,9 +8389,10 @@ int main(int argc, char** argv)
     const int phase16 = TestPhase16MirrorCbvIndexAndRoGuard();
     const int phase17 = TestPhase17DeferredPendingRoArmAndCbvHash();
     const int phase18 = TestPhase18DirectCbvRoGuardColdSkipAndMutation();
-    if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0 || phase6b != 0 || phase7aRing != 0 || phase7aDs != 0 || phase9aGpu != 0 || phase10aRo != 0 || phase11aRoot != 0 || phase12a != 0 || phase13a != 0 || phase14 != 0 || phase16 != 0 || phase17 != 0 || phase18 != 0) {
-        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d BUG-A=%d BUG-B=%d BUG-D=%d PHASE6B=%d PHASE7A-RING=%d PHASE7A-DS=%d PHASE9A-GPU=%d PHASE10A-RO=%d PHASE11A-ROOT=%d PHASE12A=%d PHASE13A=%d PHASE14=%d PHASE16=%d PHASE17=%d PHASE18=%d)\n",
-            uma, xmemUma, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare, bugA, bugB, bugD, phase6b, phase7aRing, phase7aDs, phase9aGpu, phase10aRo, phase11aRoot, phase12a, phase13a, phase14, phase16, phase17, phase18);
+    const int phase19 = TestPhase19TokenInspectCacheAndRoBackoff();
+    if (uma != 0 || xmemUma != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0 || wcStream != 0 || descShare != 0 || bugA != 0 || bugB != 0 || bugD != 0 || phase6b != 0 || phase7aRing != 0 || phase7aDs != 0 || phase9aGpu != 0 || phase10aRo != 0 || phase11aRoot != 0 || phase12a != 0 || phase13a != 0 || phase14 != 0 || phase16 != 0 || phase17 != 0 || phase18 != 0 || phase19 != 0) {
+        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d WC-STREAM=%d DESC-SHARE=%d BUG-A=%d BUG-B=%d BUG-D=%d PHASE6B=%d PHASE7A-RING=%d PHASE7A-DS=%d PHASE9A-GPU=%d PHASE10A-RO=%d PHASE11A-ROOT=%d PHASE12A=%d PHASE13A=%d PHASE14=%d PHASE16=%d PHASE17=%d PHASE18=%d PHASE19=%d)\n",
+            uma, xmemUma, uma03, desc02, uav01, lazyVis, prologue, hotSubRo, wcStream, descShare, bugA, bugB, bugD, phase6b, phase7aRing, phase7aDs, phase9aGpu, phase10aRo, phase11aRoot, phase12a, phase13a, phase14, phase16, phase17, phase18, phase19);
         return 1;
     }
     std::puts("PASS: binding/UMA coherency, span coalescing, graphics scans, and post-dispatch UAV barriers");

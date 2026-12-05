@@ -179,6 +179,7 @@ struct ResolvedIndirectBuffer {
     uint64_t aliasWriteEpoch = 0ull;
     bool isUploadHeap = false;
     bool allowUav = false;
+    bool allowGpuWrite = false;
     bool recordedUmaGpuCopy = false;
     bool redirectedFromAlias = false;
 };
@@ -264,6 +265,8 @@ try
                    heapProps.Type == D3D12_HEAP_TYPE_GPU_UPLOAD;
     }
     const bool allowUav = !isUpload && ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0);
+    const bool allowGpuWrite = allowUav ||
+        (!isUpload && ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0));
     bool recordedUmaGpuCopy = false;
     uint64_t aliasResPtr = 0ull;
     uint64_t aliasWriteEpoch = 0ull;
@@ -334,6 +337,7 @@ try
     out.aliasWriteEpoch = aliasWriteEpoch;
     out.isUploadHeap = isUpload;
     out.allowUav = allowUav;
+    out.allowGpuWrite = allowGpuWrite;
     out.recordedUmaGpuCopy = recordedUmaGpuCopy;
     out.redirectedFromAlias = redirectedFromAlias;
     return true;
@@ -1325,7 +1329,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     const D3D12_COMMAND_LIST_TYPE listType = desktop->GetType();
     const bool isComputeDispatch = (kind == pc_compat::IndirectArgumentKind::Dispatch);
     const bool allInputsGpuImmutableUpload =
-        resolvedArg.isUploadHeap && (!hasCount || resolvedCount.isUploadHeap);
+        !resolvedArg.allowGpuWrite && (!hasCount || !resolvedCount.allowGpuWrite);
     IndirectClampContext clampCtx{
         preparedSig, resolvedArg, resolvedCount, hasCount,
         isComputeDispatch, allInputsGpuImmutableUpload, countBytes, {1u, 1u, 1u}

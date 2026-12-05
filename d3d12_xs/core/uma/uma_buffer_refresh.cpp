@@ -2067,7 +2067,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                 return 0u;
             }
             if (blk.faultBackoff > 0u) {
-                const uint32_t shift = (std::min<uint32_t>)(static_cast<uint32_t>(blk.faultBackoff - 1u), 4u);
+                const uint32_t shift = (std::min<uint32_t>)(static_cast<uint32_t>(blk.faultBackoff - 1u), 2u);
                 return static_cast<uint8_t>(2u << shift);
             }
             if (rec->roBlocks.size() <= 4u && !isGpuWholeProtected) {
@@ -2353,9 +2353,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     const bool headCanTryArm =
                         !headPgState.faultCooldownActive &&
                         (!headPgState.backedOff || headPgState.backoffCooldownElapsed);
-                    if (!headCanTryArm) {
-                        roBlk.cleanHashStreak = 0u;
-                    } else {
+                    if (headCanTryArm) {
                         const UINT64 armStartTicks = profEnabled ? UmaQpcNow() : 0ull;
                         bool batchHandled = false;
                         if (!isStreaming && b < lastBlk) {
@@ -2407,8 +2405,11 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                                             st.pfnSlot = xp.pfnSlot;
                                             st.aliasCount = static_cast<uint8_t>(xp.writableAliasCount);
                                             st.armed = 1u;
+                                            const uint8_t prevBackoff = rec->roBlocks[b + k].faultBackoff;
                                             st.cleanHashStreak = (std::max<uint8_t>)(rec->roBlocks[b + k].cleanHashStreak, 1u);
-                                            st.faultBackoff = rec->roBlocks[b + k].faultBackoff;
+                                            st.faultBackoff = (prevBackoff > 1u && st.cleanHashStreak >= 8u)
+                                                ? static_cast<uint8_t>(prevBackoff - 1u)
+                                                : prevBackoff;
                                         }
                                         batchArmedStates[k] = st;
                                     }
@@ -2452,8 +2453,11 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                                             st.roEpoch = batchEpoch;
                                             st.pfnSlot = pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
                                             st.armed = 1u;
+                                            const uint8_t prevBackoff = rec->roBlocks[b + k].faultBackoff;
                                             st.cleanHashStreak = (std::max<uint8_t>)(rec->roBlocks[b + k].cleanHashStreak, 1u);
-                                            st.faultBackoff = rec->roBlocks[b + k].faultBackoff;
+                                            st.faultBackoff = (prevBackoff > 1u && st.cleanHashStreak >= 8u)
+                                                ? static_cast<uint8_t>(prevBackoff - 1u)
+                                                : prevBackoff;
                                             batchArmedStates[k] = st;
                                         }
                                         armedBeforeRead = true;
@@ -2485,7 +2489,9 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                                 candidateRo.aliasCount = static_cast<uint8_t>(xProof.writableAliasCount);
                                 candidateRo.armed = 1u;
                                 candidateRo.cleanHashStreak = (std::max<uint8_t>)(roBlk.cleanHashStreak, 1u);
-                                candidateRo.faultBackoff = roBlk.faultBackoff;
+                                candidateRo.faultBackoff = (roBlk.faultBackoff > 1u && candidateRo.cleanHashStreak >= 8u)
+                                    ? static_cast<uint8_t>(roBlk.faultBackoff - 1u)
+                                    : roBlk.faultBackoff;
                                 g_stats.profRoArmCalls.fetch_add(1ull, std::memory_order_relaxed);
                             } else if (xStatus == pc_compat::ScarlettReadOnlyPageGuard::XmemArmStatus::NotXmemMapped) {
                                 const uint64_t privBase =
@@ -2499,7 +2505,9 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                                     candidateRo.pfnSlot = streamPfn;
                                     candidateRo.armed = 1u;
                                     candidateRo.cleanHashStreak = (std::max<uint8_t>)(roBlk.cleanHashStreak, 1u);
-                                    candidateRo.faultBackoff = roBlk.faultBackoff;
+                                    candidateRo.faultBackoff = (roBlk.faultBackoff > 1u && candidateRo.cleanHashStreak >= 8u)
+                                        ? static_cast<uint8_t>(roBlk.faultBackoff - 1u)
+                                        : roBlk.faultBackoff;
                                     g_stats.profRoArmCalls.fetch_add(1ull, std::memory_order_relaxed);
                                 }
                             }
@@ -3747,7 +3755,7 @@ void SyncDeferredUmaBuffersForLists(
                 : UINT64_MAX;
             UINT64 bucketedVadKey = 0ull;
             if (rec->xmemVadBase != 0ull && spanStart >= rec->xmemVadBase) {
-                constexpr UINT64 kVadBucketShift = 24u; // 16 MiB locality bucket
+                constexpr UINT64 kVadBucketShift = 26u; // 64 MiB locality bucket
                 const UINT64 bucketIdx = (spanStart - rec->xmemVadBase) >> kVadBucketShift;
                 bucketedVadKey = rec->xmemVadBase ^ (bucketIdx * 0x9E3779B185EBCA87ull);
                 if (bucketedVadKey == 0ull) {
@@ -3807,7 +3815,7 @@ void SyncDeferredUmaBuffersForLists(
     batchCtx.deferGpuCopyToPrologue = true;
     // Budget counts VirtualProtect SYSCALLS (each batched contiguous syscall arms up to
     // 128 64-KiB pages = 8 MiB -> up to 256 MiB/submit with <= 32 syscalls!).
-    constexpr uint32_t kMaxRoArmSyscallsPerSubmit = 32u;
+    constexpr uint32_t kMaxRoArmSyscallsPerSubmit = 64u;
     uint32_t submitRoArmBudget = kMaxRoArmSyscallsPerSubmit;
     for (size_t i = 0u; i < batch.size(); ++i) {
         const auto& ref = batch[i];

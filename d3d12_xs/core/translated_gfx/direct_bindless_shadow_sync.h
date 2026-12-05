@@ -59,6 +59,19 @@ inline constexpr size_t kCleanSlots = 2048u;
 inline constexpr size_t kCleanMask = kCleanSlots - 1u;
 inline constexpr size_t kProbeLen = 8u;
 inline constexpr size_t kListWriteSlots = 8u;
+inline constexpr size_t kMetaCacheSlots = 512u;
+inline constexpr size_t kMetaCacheMask = kMetaCacheSlots - 1u;
+
+struct ShadowMetaCacheSlot {
+    const ID3D12Resource* shadowRes = nullptr;
+    const ID3D12Resource* srcRes = nullptr;
+    uint64_t directMirrorEp = 0ull;
+    UINT64 shadowWidth = 0ull;
+    UINT64 srcWidth = 0ull;
+    bool uploadSource = false;
+    bool srcCanBeUavWritten = false;
+    bool valid = false;
+};
 
 struct CleanDirectShadowSlot {
     const void* listKey = nullptr;
@@ -117,6 +130,7 @@ struct DirectBindlessShadowTls {
     ListFastStamp stamp{};
     std::array<ListWriteState, kListWriteSlots> listWrites{};
     size_t nextListWriteVictim = 0u;
+    std::array<ShadowMetaCacheSlot, kMetaCacheSlots> metaCache{};
     CachedHeapSnapshot snapshot{};
     std::array<CleanDirectShadowSlot, kCleanSlots> clean{};
     std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry> entries{};
@@ -124,6 +138,49 @@ struct DirectBindlessShadowTls {
     std::vector<D3D12_RESOURCE_BARRIER> preBarriers{};
     std::vector<D3D12_RESOURCE_BARRIER> postBarriers{};
 };
+
+[[nodiscard]] inline size_t HashShadowMetaKey(
+    const ID3D12Resource* shadowRes,
+    const ID3D12Resource* srcRes) noexcept
+{
+    uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(shadowRes));
+    h ^= static_cast<uint64_t>(reinterpret_cast<uintptr_t>(srcRes)) * 0x9E3779B97F4A7C15ull;
+    h ^= h >> 30u;
+    h *= 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 27u;
+    return static_cast<size_t>(h) & kMetaCacheMask;
+}
+
+[[nodiscard]] inline const ShadowMetaCacheSlot* LookupShadowMetaCache(
+    const DirectBindlessShadowTls& tls,
+    const ID3D12Resource* shadowRes,
+    const ID3D12Resource* srcRes,
+    uint64_t directMirrorEp) noexcept
+{
+    const auto& slot = tls.metaCache[HashShadowMetaKey(shadowRes, srcRes)];
+    if (slot.valid &&
+        slot.shadowRes == shadowRes &&
+        slot.srcRes == srcRes &&
+        slot.directMirrorEp == directMirrorEp) {
+        return &slot;
+    }
+    return nullptr;
+}
+
+inline void StoreShadowMetaCache(
+    DirectBindlessShadowTls& tls,
+    const ID3D12Resource* shadowRes,
+    const ID3D12Resource* srcRes,
+    uint64_t directMirrorEp,
+    UINT64 shadowWidth,
+    UINT64 srcWidth,
+    bool uploadSource,
+    bool srcCanBeUavWritten) noexcept
+{
+    tls.metaCache[HashShadowMetaKey(shadowRes, srcRes)] = ShadowMetaCacheSlot{
+        shadowRes, srcRes, directMirrorEp, shadowWidth, srcWidth,
+        uploadSource, srcCanBeUavWritten, true};
+}
 
 inline DirectBindlessShadowTls& GetTls() noexcept
 {
@@ -305,11 +362,37 @@ inline void RebuildHeapShadowSnapshot(
         if (dupShadow) {
             continue;
         }
-        const auto shadowDesc = shadowRes->GetDesc();
-        if (shadowDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-            continue;
+        binding_common::BufferShadowCopyPlan plan{};
+        bool srcCanBeUavWritten = false;
+        if (const auto* meta = LookupShadowMetaCache(tls, shadowRes, srcRes, directMirrorEp)) {
+            plan = binding_common::PlanBufferShadowCopy(
+                meta->srcWidth, meta->shadowWidth, entry.srcByteOffset, entry.copyByteSize,
+                meta->uploadSource ? D3D12_HEAP_TYPE_UPLOAD : D3D12_HEAP_TYPE_DEFAULT,
+                /*readOnly=*/true);
+            srcCanBeUavWritten = meta->srcCanBeUavWritten;
+        } else {
+            const auto shadowDesc = shadowRes->GetDesc();
+            if (shadowDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+                continue;
+            }
+            const auto srcDesc = srcRes->GetDesc();
+            if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+                continue;
+            }
+            D3D12_HEAP_PROPERTIES heap{};
+            const auto heapType = SUCCEEDED(srcRes->GetHeapProperties(&heap, nullptr))
+                ? heap.Type : D3D12_HEAP_TYPE_DEFAULT;
+            plan = binding_common::PlanBufferShadowCopy(
+                srcDesc.Width, shadowDesc.Width, entry.srcByteOffset, entry.copyByteSize,
+                heapType, /*readOnly=*/true);
+            srcCanBeUavWritten =
+                !plan.uploadSource && ((srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0);
+            if (heapType != D3D12_HEAP_TYPE_READBACK) {
+                StoreShadowMetaCache(
+                    tls, shadowRes, srcRes, directMirrorEp,
+                    shadowDesc.Width, srcDesc.Width, plan.uploadSource, srcCanBeUavWritten);
+            }
         }
-        const auto plan = binding_common::PlanBufferShadowCopy(entry, shadowDesc);
         if (plan.bytes == 0ull) {
             continue;
         }
@@ -320,9 +403,6 @@ inline void RebuildHeapShadowSnapshot(
             tls.snapshot.allRetained = false;
             continue;
         }
-        const auto srcDesc = srcRes->GetDesc();
-        const bool srcCanBeUavWritten =
-            !plan.uploadSource && ((srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0);
         const size_t idx = tls.snapshot.shadows.size();
         tls.snapshot.shadows.push_back(CachedReadOnlyShadow{
             shadowRes, srcRes,

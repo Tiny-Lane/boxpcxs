@@ -389,15 +389,45 @@ struct UmaTextureLifecycleHelper {
             if (mapHr == S_OK) {
                 const UINT prevLodBase = (std::max)(oldMappedBase, req.cohEntry.allocatedBaseMip);
                 HRESULT upHr = S_OK;
+                bool upHasZeroSubres = false;
                 if (needsUpload) {
                     auto upFn = req.upFn;
                     void* upCtx = req.upCtx;
                     if (!upFn) SnapshotUploader(self, upFn, upCtx);
                     const UINT uploadEndMip = req.cohEntry.uploaded ? prevLodBase : req.effectiveMips;
-                    upHr = UploadReservedTextureMipRange(
-                        upFn, upCtx, req.cohEntry.resolvedScarlettDesc, req.fullLayout,
-                        *req.oldResource, req.newBaseMip, uploadEndMip,
-                        req.newResolvedVa, !req.cohEntry.uploaded);
+                    const bool isProdUp =
+                        (upFn == &ScarlettUmaUploader::UploadTextureCallback && upCtx != nullptr);
+                    const DXGI_FORMAT upNeutralSemFmt = ResolveNeutralGraySemanticHint(
+                        DXGI_FORMAT_UNKNOWN, req.cohEntry.resolvedScarlettDesc.Format);
+                    const bool canSeedUpNeutral =
+                        (ResolveNeutralGrayCopyFormat(req.createFmt, upNeutralSemFmt) != DXGI_FORMAT_UNKNOWN);
+                    upHasZeroSubres =
+                        isProdUp && canSeedUpNeutral &&
+                        (req.fullLayout.slices > 1u || uploadEndMip > req.newBaseMip + 1u) &&
+                        HasAnyZeroOrUnreadableMipOrSlice(
+                            req.fullLayout, req.newResolvedVa, req.newBaseMip, uploadEndMip);
+                    if (upHasZeroSubres) {
+                        const D3D12_RESOURCE_DESC resNativeDesc = req.oldResource->GetDesc();
+                        (void)UploadNeutralGrayTextureMips(
+                            &self, self.device_.Get(), req.oldResource, resNativeDesc,
+                            req.newBaseMip, uploadEndMip - req.newBaseMip,
+                            /*waitReservedTilePool=*/true, upNeutralSemFmt);
+                        WaitForNeutralGrayIdle(self.device_.Get());
+                        UINT sparseMinMip = UINT_MAX;
+                        bool sparseUploadedAny = false;
+                        upHr = UploadNonZeroSubresourcesOnly(
+                            *static_cast<ScarlettUmaUploader*>(upCtx), *req.oldResource,
+                            req.cohEntry.resolvedScarlettDesc, req.fullLayout, req.newResolvedVa,
+                            req.newBaseMip, uploadEndMip, sparseMinMip, sparseUploadedAny);
+                        if (SUCCEEDED(upHr)) {
+                            upHr = sparseUploadedAny ? S_OK : S_FALSE;
+                        }
+                    } else {
+                        upHr = UploadReservedTextureMipRange(
+                            upFn, upCtx, req.cohEntry.resolvedScarlettDesc, req.fullLayout,
+                            *req.oldResource, req.newBaseMip, uploadEndMip,
+                            req.newResolvedVa, !req.cohEntry.uploaded);
+                    }
                 }
                 const bool lodReadyToCommit = !needsUpload || (upHr == S_OK);
                 if (SUCCEEDED(upHr) && lodReadyToCommit) {
@@ -423,7 +453,8 @@ struct UmaTextureLifecycleHelper {
                         }
                     }
                     if (upBudget && needsUpload && addedVramBytes > 0ull) upBudget->RecordSrvTextureAlloc(addedVramBytes);
-                    const UmaTextureCoherencyEntry newCoh = makeUpgradedCoh(upHr == S_OK || req.cohEntry.uploaded);
+                    const UmaTextureCoherencyEntry newCoh =
+                        makeUpgradedCoh(!upHasZeroSubres && (upHr == S_OK || req.cohEntry.uploaded));
                     UmaTextureCoherencyCache::Instance().Upsert(req.oldResource, newCoh);
                     UmaTextureRecencyTracker::Instance().NoteTouched(req.oldResource);
                     if ((req.newBaseMip > req.targetBaseMip) || !newCoh.uploaded) {
@@ -491,13 +522,53 @@ struct UmaTextureLifecycleHelper {
         auto upFn = req.upFn;
         void* upCtx = req.upCtx;
         if (!upFn) SnapshotUploader(self, upFn, upCtx);
-        HRESULT upHr = UploadUmaTextureAtBaseMip(
-            *self.device_.Get(), upFn, upCtx, req.cohEntry.resolvedScarlettDesc, req.fullLayout,
-            *upgradedTex.Get(), req.newBaseMip, req.newResolvedVa, !upNeedsZeroClear);
-        if (upNeedsZeroClear && upHr == S_FALSE) {
+        const bool isProdUp =
+            (upFn == &ScarlettUmaUploader::UploadTextureCallback && upCtx != nullptr);
+        const DXGI_FORMAT upNeutralSemFmt = ResolveNeutralGraySemanticHint(
+            DXGI_FORMAT_UNKNOWN, req.cohEntry.resolvedScarlettDesc.Format);
+        const bool canSeedUpNeutral =
+            (ResolveNeutralGrayCopyFormat(upgradedDesc.Format, upNeutralSemFmt) != DXGI_FORMAT_UNKNOWN);
+        const bool upHasZeroSubres =
+            isProdUp && canSeedUpNeutral &&
+            (req.fullLayout.slices > 1u || req.fullLayout.mipLevels > req.newBaseMip + 1u) &&
+            HasAnyZeroOrUnreadableMipOrSlice(
+                req.fullLayout, req.newResolvedVa, req.newBaseMip, req.fullLayout.mipLevels);
+        HRESULT upHr = E_FAIL;
+        if (upHasZeroSubres) {
+            (void)UploadNeutralGrayTextureMips(
+                &self, self.device_.Get(), upgradedTex.Get(), upgradedDesc,
+                0u, upgradedDesc.MipLevels, /*waitReservedTilePool=*/false, upNeutralSemFmt);
+            WaitForNeutralGrayIdle(self.device_.Get());
+            UINT sparseMinMip = UINT_MAX;
+            bool sparseUploadedAny = false;
+            if (req.newBaseMip == 0u) {
+                upHr = UploadNonZeroSubresourcesOnly(
+                    *static_cast<ScarlettUmaUploader*>(upCtx), *upgradedTex.Get(),
+                    req.cohEntry.resolvedScarlettDesc, req.fullLayout, req.newResolvedVa,
+                    0u, req.fullLayout.mipLevels, sparseMinMip, sparseUploadedAny);
+            } else {
+                ScarlettTextureLayout clampedUploadLayout{};
+                if (MakeMipClampedScarlettLayout(req.fullLayout, req.newBaseMip, clampedUploadLayout)) {
+                    const D3D12_RESOURCE_DESC clampedDesc = MakeMipClampedScarlettDesc(
+                        req.cohEntry.resolvedScarlettDesc, req.newBaseMip);
+                    upHr = UploadNonZeroSubresourcesOnly(
+                        *static_cast<ScarlettUmaUploader*>(upCtx), *upgradedTex.Get(),
+                        clampedDesc, clampedUploadLayout, req.newResolvedVa,
+                        0u, clampedUploadLayout.mipLevels, sparseMinMip, sparseUploadedAny);
+                }
+            }
+            if (SUCCEEDED(upHr)) {
+                upHr = sparseUploadedAny ? S_OK : S_FALSE;
+            }
+        } else {
             upHr = UploadUmaTextureAtBaseMip(
                 *self.device_.Get(), upFn, upCtx, req.cohEntry.resolvedScarlettDesc, req.fullLayout,
-                *upgradedTex.Get(), req.newBaseMip, req.newResolvedVa, false);
+                *upgradedTex.Get(), req.newBaseMip, req.newResolvedVa, !upNeedsZeroClear);
+            if (upNeedsZeroClear && upHr == S_FALSE) {
+                upHr = UploadUmaTextureAtBaseMip(
+                    *self.device_.Get(), upFn, upCtx, req.cohEntry.resolvedScarlettDesc, req.fullLayout,
+                    *upgradedTex.Get(), req.newBaseMip, req.newResolvedVa, false);
+            }
         }
 
         if (upHr == S_OK) {
@@ -546,11 +617,13 @@ struct UmaTextureLifecycleHelper {
             }
             if (out.swapped) {
                 UmaStreamingRecheckRegistry::Instance().EraseByResource(req.oldResource);
-                UmaTextureCoherencyCache::Instance().Upsert(upgradedTex.Get(), makeUpgradedCoh(upHr == S_OK));
+                UmaTextureCoherencyCache::Instance().Upsert(
+                    upgradedTex.Get(), makeUpgradedCoh(!upHasZeroSubres && (upHr == S_OK)));
                 UmaTextureRecencyTracker::Instance().NoteTouched(upgradedTex.Get());
                 const UINT64 aliasVa = TranslateScarlettUmaAliasCached(req.cohEntry.titleAddr);
                 out.distinctAliasVa = (aliasVa != 0ull && aliasVa != req.cohEntry.titleAddr) ? aliasVa : 0ull;
-                const bool stillNeedsUpgrade = (req.newBaseMip > req.targetBaseMip) || (upHr != S_OK);
+                const bool stillNeedsUpgrade =
+                    (req.newBaseMip > req.targetBaseMip) || (upHr != S_OK) || upHasZeroSubres;
                 if (stillNeedsUpgrade || IsStreamingCandidateTexture(req.fullLayout, req.cohEntry.totalBytes)) {
                     UmaStreamingRecheckRegistry::Instance().RegisterOrUpdate(
                         MakeStreamingRecheckEntry(&self, upgradedTex.Get(), req.cohEntry.titleAddr,
@@ -1226,7 +1299,7 @@ struct UmaTextureLifecycleHelper {
         HRESULT uploadHr = (isReservedStreaming || deferMipClampedUpload || (allCommittedMipsZero && canSeedNeutralGray))
             ? S_OK : E_FAIL;
         UINT uploadedMinMip = UINT_MAX;
-        bool uploadedAny = false, hasInitDigest = false;
+        bool uploadedAny = false, hasInitDigest = false, deferredHasZeroSubres = false;
         uint64_t initDigestLo = 0ull, initDigestHi = 0ull;
         const bool fullDigest = ShouldUseFullUmaTextureDigest(
             static_cast<UINT64>(req.layout.totalSizeBytes), req.resolvedScarlettDesc.Format, req.isPinned, true);
@@ -1308,25 +1381,50 @@ struct UmaTextureLifecycleHelper {
                 const UINT partialStartMip = (firstNonZeroMip < req.layout.mipLevels)
                     ? (std::max)(req.minResidentMip, firstNonZeroMip)
                     : (std::min)(req.minResidentMip, static_cast<UINT>(req.layout.mipLevels - 1u));
-                if (partialStartMip > 0u && canSeedNeutralGray &&
-                    partialStartMip <= static_cast<UINT>(allocNativeDesc.MipLevels)) {
-                    // Seed uncommitted/zero top mips [0 .. partialStartMip) with neutral mid-gray
-                    // before uploading ONLY resident non-zero mips [partialStartMip .. mipLevels)
-                    // so zero-padded bytes in residentBuf never overwrite top mips with (0,0,0).
-                    preSeededHeadMips = partialStartMip;
+                const UINT64 residentVa = reinterpret_cast<UINT64>(residentBuf.data());
+                deferredHasZeroSubres =
+                    canSeedNeutralGray &&
+                    (req.layout.slices > 1u || req.layout.mipLevels > partialStartMip + 1u) &&
+                    HasAnyZeroOrUnreadableMipOrSlice(req.layout, residentVa, partialStartMip, req.layout.mipLevels);
+                auto* prodUploader = static_cast<ScarlettUmaUploader*>(req.customCtx);
+                if (deferredHasZeroSubres) {
+                    // Seed ALL mips/slices with neutral mid-gray before uploading ONLY non-zero
+                    // subresources from residentBuf so zero array slices and zero coarser mips
+                    // stay neutral gray instead of (0,0,0) (neon green after YCbCr decode).
+                    preSeededHeadMips = static_cast<UINT>(allocNativeDesc.MipLevels);
                     (void)UploadNeutralGrayTextureMips(
                         &self, self.device_.Get(), created.Get(), allocNativeDesc,
                         0u, preSeededHeadMips, /*waitReservedTilePool=*/false, neutralGraySemFmt);
-                }
-                auto* prodUploader = static_cast<ScarlettUmaUploader*>(req.customCtx);
-                const HRESULT partHr = UploadPlacedTextureMipRangeNow(
-                    *prodUploader, *created.Get(), req.resolvedScarlettDesc, req.layout,
-                    reinterpret_cast<UINT64>(residentBuf.data()), partialStartMip, req.layout.mipLevels,
-                    !needZeroClearIfEmpty);
-                if (SUCCEEDED(partHr)) {
-                    uploadedMinMip = (partialStartMip > 0u)
-                        ? partialStartMip : ((req.minResidentMip > 0u) ? req.minResidentMip : 1u);
-                    uploadedAny = (partHr == S_OK);
+                    WaitForNeutralGrayIdle(self.device_.Get());
+                    const HRESULT partHr = UploadNonZeroSubresourcesOnly(
+                        *prodUploader, *created.Get(), req.resolvedScarlettDesc, req.layout,
+                        residentVa, partialStartMip, req.layout.mipLevels, uploadedMinMip, uploadedAny);
+                    if (FAILED(partHr)) {
+                        uploadedAny = false;
+                    } else if (uploadedAny && uploadedMinMip == UINT_MAX) {
+                        uploadedMinMip = (partialStartMip > 0u)
+                            ? partialStartMip : ((req.minResidentMip > 0u) ? req.minResidentMip : 1u);
+                    }
+                } else {
+                    if (partialStartMip > 0u && canSeedNeutralGray &&
+                        partialStartMip <= static_cast<UINT>(allocNativeDesc.MipLevels)) {
+                        // Seed uncommitted/zero top mips [0 .. partialStartMip) with neutral mid-gray
+                        // before uploading ONLY resident non-zero mips [partialStartMip .. mipLevels)
+                        // so zero-padded bytes in residentBuf never overwrite top mips with (0,0,0).
+                        preSeededHeadMips = partialStartMip;
+                        (void)UploadNeutralGrayTextureMips(
+                            &self, self.device_.Get(), created.Get(), allocNativeDesc,
+                            0u, preSeededHeadMips, /*waitReservedTilePool=*/false, neutralGraySemFmt);
+                    }
+                    const HRESULT partHr = UploadPlacedTextureMipRangeNow(
+                        *prodUploader, *created.Get(), req.resolvedScarlettDesc, req.layout,
+                        residentVa, partialStartMip, req.layout.mipLevels,
+                        !needZeroClearIfEmpty);
+                    if (SUCCEEDED(partHr)) {
+                        uploadedMinMip = (partialStartMip > 0u)
+                            ? partialStartMip : ((req.minResidentMip > 0u) ? req.minResidentMip : 1u);
+                        uploadedAny = (partHr == S_OK);
+                    }
                 }
             }
         }
@@ -1355,7 +1453,7 @@ struct UmaTextureLifecycleHelper {
         }
         PublishUploadedTextureTracking(self, req, outTex.Get(), isBcCreateFmt, isStreamingCandidate,
                                        allocatedBaseMip, heldBytes, uploadedMinMip,
-                                       uploadedAny && !nonReservedHasZeroSubres,
+                                       uploadedAny && !nonReservedHasZeroSubres && !deferredHasZeroSubres,
                                        hasInitDigest, initDigestLo, initDigestHi);
         return S_OK;
     }
@@ -1891,22 +1989,66 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                     }
                 } else if (cohEntry.allocatedBaseMip > 0u) {
                     if (!allCommittedZero && (!cohEntry.uploaded || xcrdapiDirty)) {
-                        const HRESULT reupHr = UploadUmaTextureAtBaseMip(
-                            *self->device_.Get(), upFn, upCtx, cohEntry.resolvedScarlettDesc, fullLayout,
-                            *cachedTexRef.Get(), cohEntry.allocatedBaseMip, newResolvedVa, !cohEntry.uploaded);
-                        if (SUCCEEDED(reupHr)) {
-                            srv_backing::UmaTextureCoherencyCache::Instance().UpdateIfPresent(
-                                cachedTexRef.Get(), false, 0ull, 0ull, cohEntry.allocatedBaseMip,
-                                (reupHr == S_OK || cohEntry.uploaded), effectiveFrame, curXcrdapiEpoch);
-                            if (reupHr == S_OK) {
-                                if (!cohEntry.uploaded) ++outTelemetry.upgrades;
-                                ++upgradesDone;
-                                if (cohEntry.allocatedBaseMip <= targetBaseMip) {
-                                    if (!entry.postUploadWatch) {
-                                        if (IsStreamingCandidateTexture(fullLayout, cohEntry.totalBytes)) advancePostUploadWatch(entry.resource, true);
-                                        else srv_backing::UmaStreamingRecheckRegistry::Instance().EraseByResource(entry.resource);
-                                    } else {
-                                        advancePostUploadWatch(entry.resource, false);
+                        const bool isProdUp =
+                            (upFn == &ScarlettUmaUploader::UploadTextureCallback && upCtx != nullptr);
+                        const bool stillHasZeroSubres =
+                            !cohEntry.uploaded && isProdUp &&
+                            (fullLayout.slices > 1u || fullLayout.mipLevels > cohEntry.allocatedBaseMip + 1u) &&
+                            srv_backing::HasAnyZeroOrUnreadableMipOrSlice(
+                                fullLayout, newResolvedVa, cohEntry.allocatedBaseMip, fullLayout.mipLevels);
+                        if (stillHasZeroSubres) {
+                            UINT sparseMinMip = cohEntry.minUploadedMip;
+                            bool sparseUploadedAny = false;
+                            HRESULT reupHr = S_FALSE;
+                            if (isReservedTex) {
+                                reupHr = srv_backing::UploadNonZeroSubresourcesOnly(
+                                    *static_cast<ScarlettUmaUploader*>(upCtx), *cachedTexRef.Get(),
+                                    cohEntry.resolvedScarlettDesc, fullLayout, newResolvedVa,
+                                    cohEntry.allocatedBaseMip, fullLayout.mipLevels,
+                                    sparseMinMip, sparseUploadedAny);
+                            } else {
+                                ScarlettTextureLayout clampedUploadLayout{};
+                                if (MakeMipClampedScarlettLayout(
+                                        fullLayout, cohEntry.allocatedBaseMip, clampedUploadLayout)) {
+                                    const D3D12_RESOURCE_DESC clampedDesc = MakeMipClampedScarlettDesc(
+                                        cohEntry.resolvedScarlettDesc, cohEntry.allocatedBaseMip);
+                                    UINT clampedMin = UINT_MAX;
+                                    reupHr = srv_backing::UploadNonZeroSubresourcesOnly(
+                                        *static_cast<ScarlettUmaUploader*>(upCtx), *cachedTexRef.Get(),
+                                        clampedDesc, clampedUploadLayout, newResolvedVa,
+                                        0u, clampedUploadLayout.mipLevels, clampedMin, sparseUploadedAny);
+                                    if (sparseUploadedAny && clampedMin != UINT_MAX) {
+                                        sparseMinMip = (std::min)(sparseMinMip, cohEntry.allocatedBaseMip + clampedMin);
+                                    }
+                                }
+                            }
+                            if (SUCCEEDED(reupHr)) {
+                                srv_backing::UmaTextureCoherencyCache::Instance().UpdateIfPresent(
+                                    cachedTexRef.Get(), false, 0ull, 0ull, sparseMinMip,
+                                    /*uploaded=*/false, effectiveFrame, curXcrdapiEpoch);
+                                if (sparseUploadedAny) {
+                                    ++outTelemetry.upgrades;
+                                    ++upgradesDone;
+                                }
+                            }
+                        } else {
+                            const HRESULT reupHr = UploadUmaTextureAtBaseMip(
+                                *self->device_.Get(), upFn, upCtx, cohEntry.resolvedScarlettDesc, fullLayout,
+                                *cachedTexRef.Get(), cohEntry.allocatedBaseMip, newResolvedVa, !cohEntry.uploaded);
+                            if (SUCCEEDED(reupHr)) {
+                                srv_backing::UmaTextureCoherencyCache::Instance().UpdateIfPresent(
+                                    cachedTexRef.Get(), false, 0ull, 0ull, cohEntry.allocatedBaseMip,
+                                    (reupHr == S_OK || cohEntry.uploaded), effectiveFrame, curXcrdapiEpoch);
+                                if (reupHr == S_OK) {
+                                    if (!cohEntry.uploaded) ++outTelemetry.upgrades;
+                                    ++upgradesDone;
+                                    if (cohEntry.allocatedBaseMip <= targetBaseMip) {
+                                        if (!entry.postUploadWatch) {
+                                            if (IsStreamingCandidateTexture(fullLayout, cohEntry.totalBytes)) advancePostUploadWatch(entry.resource, true);
+                                            else srv_backing::UmaStreamingRecheckRegistry::Instance().EraseByResource(entry.resource);
+                                        } else {
+                                            advancePostUploadWatch(entry.resource, false);
+                                        }
                                     }
                                 }
                             }

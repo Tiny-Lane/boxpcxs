@@ -197,10 +197,10 @@ public:
     static constexpr uint64_t kFaultLogTagModulus = 0xFFFFFFull;
     static_assert((kFaultLogSize & (kFaultLogSize - 1u)) == 0u);
     static constexpr uint32_t kUnknownPfnSlot = 0x1FFFFFu;
-    static constexpr uint32_t kMaxFaultsBeforeBackoff = 4u;
+    static constexpr uint32_t kMaxFaultsBeforeBackoff = 6u;
     static constexpr uint64_t kFaultWindowMs = 4000ull;
     static constexpr uint64_t kReArmCooldownMs = 100ull;
-    static constexpr uint64_t kBackedOffReArmCooldownMs = 15000ull;
+    static constexpr uint64_t kBackedOffReArmCooldownMs = 2000ull;
 
     struct PageGuardState {
         bool armed = false;

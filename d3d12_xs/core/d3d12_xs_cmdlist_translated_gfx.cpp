@@ -3417,9 +3417,7 @@ bool PrepareTranslatedGraphicsState(
     const bool needsBindlessMaterialize =
         cache::UsesDirectResourceHeap(plan->featureMask);
     if (needsBindlessMaterialize && list.descriptors) {
-        if (list.descriptors->MaterializeDirtyForVisibleHeap(boundViewHeap) != 0u) {
-            NoteDirectBindlessShadowHeapMaterialized();
-        }
+        (void)list.descriptors->MaterializeDirtyForVisibleHeap(boundViewHeap);
     }
     if (cache::UsesDirectResourceHeapBufferRead(plan->featureMask) &&
         list.descriptors && list.desktop && boundViewHeap) {

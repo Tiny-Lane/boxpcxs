@@ -118,6 +118,19 @@ static int TestPhase16DirectBindlessShadowSyncContracts(ID3D12Device* device, ID
         tls.snapshot.recGen = savedRecGen;
         tls.snapshot.viewHeap = savedViewHeap;
         tls.snapshot.uniqueSrcResources = savedUniqueSrc;
+
+        // Phase 19 ShadowMetaCache hit/miss and directMirrorEp invalidation.
+        detail::direct_bindless_shadow_detail::StoreShadowMetaCache(
+            tls, fakeShadow, trackedSrc, 77ull, 4096ull, 1048576ull, false, true);
+        const auto* metaHit = detail::direct_bindless_shadow_detail::LookupShadowMetaCache(
+            tls, fakeShadow, trackedSrc, 77ull);
+        CHECK(metaHit != nullptr);
+        CHECK(metaHit->shadowWidth == 4096ull);
+        CHECK(metaHit->srcWidth == 1048576ull);
+        CHECK(!metaHit->uploadSource);
+        CHECK(metaHit->srcCanBeUavWritten);
+        CHECK(detail::direct_bindless_shadow_detail::LookupShadowMetaCache(
+            tls, fakeShadow, trackedSrc, 78ull) == nullptr);
     }
 
     // 2. Real GPU batched unaligned shadow copy (+16B and +80B slices sharing the

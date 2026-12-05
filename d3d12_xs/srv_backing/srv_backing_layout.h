@@ -193,6 +193,57 @@ inline bool QueryUmaPageCached(
     return false;
 }
 
+struct NonXmemRegionEntry {
+    UINT64 regionBase = 0ull;
+    UINT64 regionEnd = 0ull;
+    uint64_t mappingGen = 0ull;
+    uint32_t hitsRemaining = 0u;
+};
+
+inline NonXmemRegionEntry* ThreadNonXmemRegionCache() noexcept
+{
+    static constexpr size_t kSlots = 4096u;
+    static thread_local std::array<NonXmemRegionEntry, kSlots> s_cache{};
+    return s_cache.data();
+}
+
+inline size_t NonXmemRegionSlotIndex(UINT64 titleVa) noexcept
+{
+    const UINT64 page64k = titleVa & ~0xFFFFull;
+    return static_cast<size_t>((page64k >> 16u) ^ (page64k >> 25u)) & 4095u;
+}
+
+inline bool QueryNonXmemCommittedRangeCached(
+    UINT64 titleVa, UINT64 endExclusive, uint64_t curGen) noexcept
+{
+    if (curGen == 0ull || titleVa >= endExclusive) {
+        return false;
+    }
+    NonXmemRegionEntry& slot = ThreadNonXmemRegionCache()[NonXmemRegionSlotIndex(titleVa)];
+    if (slot.hitsRemaining > 0u &&
+        slot.mappingGen == curGen &&
+        titleVa >= slot.regionBase &&
+        endExclusive <= slot.regionEnd) {
+        --slot.hitsRemaining;
+        return true;
+    }
+    return false;
+}
+
+inline void RecordNonXmemCommittedRange(
+    UINT64 titleVa, UINT64 regionBase, UINT64 regionEnd, uint64_t curGen) noexcept
+{
+    if (curGen == 0ull || regionBase >= regionEnd) {
+        return;
+    }
+    if (mapped_identity::MappingGeneration() != curGen) {
+        return;
+    }
+    constexpr uint32_t kMaxHits = 4096u;
+    NonXmemRegionEntry& slot = ThreadNonXmemRegionCache()[NonXmemRegionSlotIndex(titleVa)];
+    slot = NonXmemRegionEntry{regionBase, regionEnd, curGen, kMaxHits};
+}
+
 } // namespace uma_page_cache_detail
 
 inline UINT64 TranslateScarlettUmaAliasCached(UINT64 titleAddress) noexcept
@@ -218,6 +269,41 @@ inline pc_compat::uma_upload::UmaRangeProbeResult QueryUmaRangeStateFastCached(
         const UINT64 lastByte = titleVa + static_cast<UINT64>(bytes - 1u);
         const UINT64 firstPage64k = titleVa & ~0xFFFFull;
         const UINT64 lastPage64k = lastByte & ~0xFFFFull;
+        const auto probeNonXmemDirect = [&](UINT64 startVa, UINT64 endByte) noexcept
+            -> pc_compat::uma_upload::UmaRangeProbeResult {
+            const uint64_t curGen = mapped_identity::MappingGeneration();
+            if (endByte < UINT64_MAX) {
+                const UINT64 endExcl = endByte + 1ull;
+                if (uma_page_cache_detail::QueryNonXmemCommittedRangeCached(startVa, endExcl, curGen)) {
+                    return pc_compat::uma_upload::UmaRangeProbeResult{MEM_COMMIT, true, startVa};
+                }
+                DWORD firstState = 0u;
+                UINT64 firstBegin = 0ull;
+                UINT64 lastEnd = 0ull;
+                size_t regCount = 0u;
+                bool allReadable = true;
+                for (UINT64 cursor = startVa; cursor < endExcl;) {
+                    pc_compat::uma_upload_detail::UmaVirtualRegion reg{};
+                    const bool valid = pc_compat::uma_upload_detail::QueryUmaVirtualRegion(
+                        static_cast<uintptr_t>(cursor), reg);
+                    if (regCount == 0u) firstState = reg.state;
+                    if (!valid || !reg.readable) {
+                        allReadable = false;
+                        break;
+                    }
+                    if (regCount == 0u) firstBegin = static_cast<UINT64>(reg.begin);
+                    lastEnd = static_cast<UINT64>(reg.end);
+                    ++regCount;
+                    cursor = lastEnd;
+                }
+                if (allReadable && regCount >= 1u) {
+                    uma_page_cache_detail::RecordNonXmemCommittedRange(startVa, firstBegin, lastEnd, curGen);
+                    return pc_compat::uma_upload::UmaRangeProbeResult{MEM_COMMIT, true, startVa};
+                }
+                return pc_compat::uma_upload::UmaRangeProbeResult{firstState, false, startVa};
+            }
+            return pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(startVa, bytes);
+        };
         if (firstPage64k == lastPage64k) {
             const bool same4k = ((titleVa >> 12u) == (lastByte >> 12u));
             uma_page_cache_detail::PageQueryResult res{};
@@ -230,33 +316,50 @@ inline pc_compat::uma_upload::UmaRangeProbeResult QueryUmaRangeStateFastCached(
                 if (res.state == MEM_RESERVE && same4k) {
                     return pc_compat::uma_upload::UmaRangeProbeResult{MEM_RESERVE, false, titleVa};
                 }
-            }
-        } else if (bytes <= 512u * 1024u) {
-            // Multi-64 KiB XMem span (up to 8 contiguous 64 KiB pages, covering 128-512 KiB
-            // buffers and multi-slice texture mip-tails): verify uniform cpuDelta across pages.
-            const UINT64 pageCount = ((lastPage64k - firstPage64k) >> 16u) + 1ull;
-            if (pageCount <= 8ull) {
-                bool allCommitSameDelta = true;
-                INT64 commonDelta = 0ll;
-                for (UINT64 i = 0ull; i < pageCount; ++i) {
-                    uma_page_cache_detail::PageQueryResult res{};
-                    if (!uma_page_cache_detail::QueryUmaPageCached(
-                            firstPage64k + (i << 16u), /*allow4kLookup=*/false, res) ||
-                        res.state != MEM_COMMIT || !res.coversFull64k) {
-                        allCommitSameDelta = false;
-                        break;
-                    }
-                    if (i == 0ull) {
-                        commonDelta = res.cpuDelta;
-                    } else if (res.cpuDelta != commonDelta) {
-                        allCommitSameDelta = false;
-                        break;
-                    }
+                if (res.state == 0u) {
+                    return probeNonXmemDirect(titleVa, lastByte);
                 }
-                if (allCommitSameDelta) {
-                    return pc_compat::uma_upload::UmaRangeProbeResult{
-                        MEM_COMMIT, true,
-                        static_cast<UINT64>(static_cast<INT64>(titleVa) + commonDelta)};
+            }
+        } else if (bytes <= 4u * 1024u * 1024u) {
+            // Multi-64 KiB span (up to 64 contiguous 64 KiB pages = 4 MiB, covering the full
+            // UmaBufferSlabPool range and large multi-slice texture mip-tails).
+            const UINT64 pageCount = ((lastPage64k - firstPage64k) >> 16u) + 1ull;
+            if (pageCount <= 64ull) {
+                uma_page_cache_detail::PageQueryResult res0{};
+                if (uma_page_cache_detail::QueryUmaPageCached(
+                        firstPage64k, /*allow4kLookup=*/false, res0)) {
+                    if (res0.state == MEM_COMMIT && res0.coversFull64k) {
+                        bool allCommitSameDelta = true;
+                        for (UINT64 i = 1ull; i < pageCount; ++i) {
+                            uma_page_cache_detail::PageQueryResult res{};
+                            if (!uma_page_cache_detail::QueryUmaPageCached(
+                                    firstPage64k + (i << 16u), /*allow4kLookup=*/false, res) ||
+                                res.state != MEM_COMMIT || !res.coversFull64k ||
+                                res.cpuDelta != res0.cpuDelta) {
+                                allCommitSameDelta = false;
+                                break;
+                            }
+                        }
+                        if (allCommitSameDelta) {
+                            return pc_compat::uma_upload::UmaRangeProbeResult{
+                                MEM_COMMIT, true,
+                                static_cast<UINT64>(static_cast<INT64>(titleVa) + res0.cpuDelta)};
+                        }
+                    } else if (res0.state == 0u) {
+                        bool allNonXmem = true;
+                        for (UINT64 i = 1ull; i < pageCount; ++i) {
+                            uma_page_cache_detail::PageQueryResult res{};
+                            if (!uma_page_cache_detail::QueryUmaPageCached(
+                                    firstPage64k + (i << 16u), /*allow4kLookup=*/false, res) ||
+                                res.state != 0u) {
+                                allNonXmem = false;
+                                break;
+                            }
+                        }
+                        if (allNonXmem) {
+                            return probeNonXmemDirect(titleVa, lastByte);
+                        }
+                    }
                 }
             }
         }

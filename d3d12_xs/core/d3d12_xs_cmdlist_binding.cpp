@@ -1848,9 +1848,7 @@ bool TryRecordTranslatedComputeOptimized(
         // dispatches already materialize their exact bound table ranges above.
         if (indexesGlobalHeap && descriptors->HasAnyShaderVisiblePendingRawDirty()) {
             ScopedPhaseTimer subMatDirty(GetPhaseProfileCounters().computeSubMatDirtyTicks);
-            if (descriptors->MaterializeDirtyForVisibleHeap(state.viewHeap) != 0u) {
-                translated_gfx_detail::NoteDirectBindlessShadowHeapMaterialized();
-            }
+            (void)descriptors->MaterializeDirtyForVisibleHeap(state.viewHeap);
         }
         if (needsBindlessUmaRefresh) {
             ScopedPhaseTimer subBindless(GetPhaseProfileCounters().computeSubBindlessUmaTicks);

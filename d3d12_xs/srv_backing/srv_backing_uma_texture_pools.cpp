@@ -1263,6 +1263,7 @@ void PlacedUmaTextureRecheckRegistry::RunForOwner(
         const bool isBcFmt = IsBlockCompressedFormat(entry.scarlettDesc.Format);
         UINT newMinMip = entry.uploadedMinMip;
         bool didUpload = false;
+        bool stillHasZeroSubres = false;
 
         if (layout.mipLevels > 1u) {
             UINT probedBase = 0u;
@@ -1276,17 +1277,33 @@ void PlacedUmaTextureRecheckRegistry::RunForOwner(
                 if (FindFirstNonZeroCommittedBaseMip(
                         layout, entry.scarlettDesc.Dimension, entry.scarlettDesc.Width, entry.scarlettDesc.Height,
                         isBcFmt, resolvedVa, probedBase, nonZeroBase, nullptr, /*alignBaseMipForClamp=*/false)) {
-                    if (nonZeroBase < entry.uploadedMinMip || xcrdapiDirty) {
+                    if (nonZeroBase < entry.uploadedMinMip || xcrdapiDirty || !entry.uploaded) {
                         const UINT uploadEndMip =
-                            (!xcrdapiDirty && entry.uploadedMinMip < layout.mipLevels)
+                            (!xcrdapiDirty && entry.uploaded && entry.uploadedMinMip < layout.mipLevels)
                                 ? entry.uploadedMinMip : layout.mipLevels;
                         if (nonZeroBase < uploadEndMip) {
-                            const HRESULT upHr = UploadPlacedTextureMipRangeNow(
-                                *uploader.get(), *liveRes.Get(), entry.scarlettDesc, layout,
-                                resolvedVa, nonZeroBase, uploadEndMip, /*skipIfAllZero=*/true);
-                            if (upHr == S_OK) {
-                                newMinMip = (std::min)(newMinMip, nonZeroBase);
-                                didUpload = true;
+                            stillHasZeroSubres =
+                                !entry.uploaded &&
+                                (layout.slices > 1u || uploadEndMip > nonZeroBase + 1u) &&
+                                HasAnyZeroOrUnreadableMipOrSlice(layout, resolvedVa, nonZeroBase, uploadEndMip);
+                            if (stillHasZeroSubres) {
+                                UINT sparseMinMip = newMinMip;
+                                bool sparseAny = false;
+                                const HRESULT upHr = UploadNonZeroSubresourcesOnly(
+                                    *uploader.get(), *liveRes.Get(), entry.scarlettDesc, layout,
+                                    resolvedVa, nonZeroBase, uploadEndMip, sparseMinMip, sparseAny);
+                                if (SUCCEEDED(upHr) && sparseAny) {
+                                    newMinMip = (std::min)(newMinMip, sparseMinMip);
+                                    didUpload = true;
+                                }
+                            } else {
+                                const HRESULT upHr = UploadPlacedTextureMipRangeNow(
+                                    *uploader.get(), *liveRes.Get(), entry.scarlettDesc, layout,
+                                    resolvedVa, nonZeroBase, uploadEndMip, /*skipIfAllZero=*/true);
+                                if (upHr == S_OK) {
+                                    newMinMip = (std::min)(newMinMip, nonZeroBase);
+                                    didUpload = true;
+                                }
                             }
                         }
                     }
@@ -1297,13 +1314,28 @@ void PlacedUmaTextureRecheckRegistry::RunForOwner(
             bool readable = false;
             ResolveUmaProbeAddressWithAlias(entry.titleAddr, layout.totalSizeBytes, probeVa, readable);
             if (readable) {
-                const HRESULT upHr = uploader->UploadTextureNow(
-                    *liveRes.Get(), entry.scarlettDesc,
-                    reinterpret_cast<const void*>(static_cast<UINT_PTR>(probeVa)),
-                    D3D12_RESOURCE_STATE_COMMON, /*skipIfAllZero=*/true, &layout);
-                if (upHr == S_OK) {
-                    newMinMip = 0u;
-                    didUpload = true;
+                stillHasZeroSubres =
+                    !entry.uploaded && layout.slices > 1u &&
+                    HasAnyZeroOrUnreadableMipOrSlice(layout, probeVa, 0u, 1u);
+                if (stillHasZeroSubres) {
+                    UINT sparseMinMip = newMinMip;
+                    bool sparseAny = false;
+                    const HRESULT upHr = UploadNonZeroSubresourcesOnly(
+                        *uploader.get(), *liveRes.Get(), entry.scarlettDesc, layout,
+                        probeVa, 0u, 1u, sparseMinMip, sparseAny);
+                    if (SUCCEEDED(upHr) && sparseAny) {
+                        newMinMip = 0u;
+                        didUpload = true;
+                    }
+                } else {
+                    const HRESULT upHr = uploader->UploadTextureNow(
+                        *liveRes.Get(), entry.scarlettDesc,
+                        reinterpret_cast<const void*>(static_cast<UINT_PTR>(probeVa)),
+                        D3D12_RESOURCE_STATE_COMMON, /*skipIfAllZero=*/true, &layout);
+                    if (upHr == S_OK) {
+                        newMinMip = 0u;
+                        didUpload = true;
+                    }
                 }
             }
         }
@@ -1312,7 +1344,9 @@ void PlacedUmaTextureRecheckRegistry::RunForOwner(
             ++outTelemetry.upgrades;
             ++uploadsDone;
         }
-        const bool nowFullUploaded = (entry.uploaded && entry.uploadedMinMip == 0u) || (didUpload && newMinMip == 0u);
+        const bool nowFullUploaded =
+            !stillHasZeroSubres &&
+            ((entry.uploaded && entry.uploadedMinMip == 0u) || (didUpload && newMinMip == 0u));
         const UINT8 nextLooks = nowFullUploaded ? 0u : entry.postUploadLooks;
         const UINT64 nextFrame = (nowFullUploaded && effectiveFrame != 0ull)
             ? (effectiveFrame + kPostUploadDelays[0]) : 0ull;
@@ -1538,9 +1572,30 @@ void UploadPartialResidentUmaMipsCoherency(
     const UINT uploadStartMip = (anyNonZero && firstNonZeroMip < cohLayout.mipLevels)
         ? (std::max)(minResidentMip, firstNonZeroMip)
         : (std::min)(minResidentMip, static_cast<UINT>(cohLayout.mipLevels - 1u));
+    const UINT64 residentVa = reinterpret_cast<UINT64>(residentBuf.data());
+    const bool partialHasZeroSubres =
+        !cohEntry.uploaded &&
+        (cohLayout.slices > 1u || cohLayout.mipLevels > uploadStartMip + 1u) &&
+        HasAnyZeroOrUnreadableMipOrSlice(cohLayout, residentVa, uploadStartMip, cohLayout.mipLevels);
+    if (partialHasZeroSubres) {
+        UINT sparseMinMip = cohEntry.minUploadedMip;
+        bool sparseUploadedAny = false;
+        const HRESULT hr = UploadNonZeroSubresourcesOnly(
+            *static_cast<ScarlettUmaUploader*>(reuploadCtx), tex, cohEntry.resolvedScarlettDesc, cohLayout,
+            residentVa, uploadStartMip, cohLayout.mipLevels, sparseMinMip, sparseUploadedAny);
+        if (SUCCEEDED(hr)) {
+            if (outReuploaded) *outReuploaded = sparseUploadedAny;
+            const UINT recordedMinMip = sparseUploadedAny
+                ? (std::max)(newMinUploadedMip, sparseMinMip)
+                : cohEntry.minUploadedMip;
+            UmaTextureCoherencyCache::Instance().UpdateIfPresent(
+                &tex, hashed, curLo, curHi, recordedMinMip, /*uploaded=*/false, curCohFrame, curXcrdapiEpoch);
+        }
+        return;
+    }
     const HRESULT hr = UploadPlacedTextureMipRangeNow(
         *static_cast<ScarlettUmaUploader*>(reuploadCtx), tex, cohEntry.resolvedScarlettDesc, cohLayout,
-        reinterpret_cast<UINT64>(residentBuf.data()), uploadStartMip, cohLayout.mipLevels, !cohEntry.uploaded);
+        residentVa, uploadStartMip, cohLayout.mipLevels, !cohEntry.uploaded);
     if (SUCCEEDED(hr)) {
         if (outReuploaded) *outReuploaded = (hr == S_OK);
         const UINT recordedMinMip = (std::max)(newMinUploadedMip, uploadStartMip);

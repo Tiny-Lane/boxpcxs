@@ -498,7 +498,7 @@ struct ThreadLocalScratch {
         bool registryMiss = false;
     };
 
-    static constexpr size_t kSimpleTableCacheSets = 256u;
+    static constexpr size_t kSimpleTableCacheSets = 512u;
     static constexpr size_t kSimpleTableCacheWays = 4u;
     static constexpr size_t kSimpleTableCacheEntries = kSimpleTableCacheSets * kSimpleTableCacheWays;
     static_assert((kSimpleTableCacheSets & (kSimpleTableCacheSets - 1u)) == 0u);
@@ -522,6 +522,27 @@ struct ThreadLocalScratch {
         bool valid = false;
     };
 
+    static constexpr size_t kTokenInspectCacheSets = 512u;
+    static constexpr size_t kTokenInspectCacheWays = 2u;
+    static constexpr size_t kTokenInspectCacheEntries = kTokenInspectCacheSets * kTokenInspectCacheWays;
+    static_assert((kTokenInspectCacheSets & (kTokenInspectCacheSets - 1u)) == 0u);
+    struct TokenInspectCacheEntry {
+        pc_compat::ScarlettDescriptorBridge::CpuMirrorToken token{};
+        UINT64 resetEpoch = 0ull;
+        UINT64 bridgeGeneration = 0ull;
+        UINT64 registryMutationEpoch = 0ull;
+        UINT64 pendingHistoryEpoch = 0ull;
+        ID3D12Resource* res = nullptr;
+        UINT64 baseAddress = 0ull;
+        UINT64 backingBytes = 0ull;
+        UINT64 width = 0ull;
+        UINT64 byteOffset = 0ull;
+        UINT64 byteEnd = 0ull;
+        std::weak_ptr<const void> lifetime;
+        uint8_t kind = 0u; // 0 = empty, 1 = non-buffer, 2 = resolved buffer
+        bool isPending = false;
+    };
+
     static constexpr size_t kFastResMapSlots = 256u;
     static_assert((kFastResMapSlots & (kFastResMapSlots - 1u)) == 0u);
 
@@ -533,6 +554,7 @@ struct ThreadLocalScratch {
     std::array<FastResAccumSlot, kFastResMapSlots> fastResMap{};
     uint32_t fastResMapGen = 0u;
     std::array<SimpleTableCacheEntry, kSimpleTableCacheEntries> tableCache{};
+    std::array<TokenInspectCacheEntry, kTokenInspectCacheEntries> tokenInspectCache{};
     std::vector<CoalescedBufferSpan> tableSpans;
     std::vector<std::shared_ptr<const void>> tablePinnedLifetimes;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> tableHeldResources;

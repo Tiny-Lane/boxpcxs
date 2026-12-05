@@ -15,6 +15,7 @@
 #include "../memory/scarlett_upload_policy.h"
 #include "../scarlett_gpu_written_tracker.h"
 #include "../view_reconcile/packed_hdr_backing.h"
+#include "translated_gfx/direct_bindless_shadow_sync.h"
 
 #include <algorithm>
 #include <array>
@@ -1024,6 +1025,9 @@ bool TryDecodeUnalignedGpuStructuredBufferSrv(
 
     const auto finishSrv = [&](ComPtr<ID3D12Resource> res, const D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
                                UINT encStride, pc_compat::ScarlettDescriptorBridge::UavShadowEntry sh = {}) noexcept -> bool {
+        if (sh.shadowResource != nullptr) {
+            translated_gfx_detail::NoteDirectBindlessShadowHeapMaterialized();
+        }
         outResult.ok = true;
         outResult.isNull = false;
         outResult.useDefaultDesc = false;
@@ -1299,6 +1303,7 @@ bool DecodePendingRawSrvSnapshot(
                             outResult.resource.Get(), rawStartBytes, rawSpanBytes, false, shadowRes)) {
                         outResult.uavShadow = pc_compat::ScarlettDescriptorBridge::BuildBufferRangeShadowEntry(
                             shadowRes, outResult.resource.Get(), rawStartBytes, rawSpanBytes, true);
+                        translated_gfx_detail::NoteDirectBindlessShadowHeapMaterialized();
                         outResult.resource = std::move(shadowRes);
                         outResult.srvDesc = pc_compat::MakeOffsetZeroRawSrvDesc(
                             rawSpanBytes, outResult.srvDesc.Shader4ComponentMapping);

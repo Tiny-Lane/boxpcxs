@@ -255,8 +255,11 @@ HRESULT ScarlettPresenter::Present(
     bool captureFrame = false;
     if (is3dFrame && ScarlettPresentCapture::Directory()) {
         ++diagnostic3dCount_;
-        captureFrame = diagnostic3dCount_ <= 48u &&
-            ((diagnostic3dCount_ - 1u) % 4u == 0u);
+        if (diagnostic3dCount_ <= 48u) {
+            captureFrame = ((diagnostic3dCount_ - 1u) % 4u == 0u);
+        } else if (diagnostic3dCount_ <= 480u) {
+            captureFrame = ((diagnostic3dCount_ - 49u) % 12u == 0u);
+        }
     }
     if (captureFrame) {
         slot.captures[0].Record(device_.Get(), commands, source0, desiredSrcState, diagnostic3dCount_, 0);

@@ -1792,6 +1792,7 @@ static void CheckNeutralGrayGpuParity() {
     void* npPlacedPtr = nullptr;
     void* smallPtr = nullptr;
     void* bc5TailZeroPtr = nullptr;
+    void* bc5UpgradeZeroTailPtr = nullptr;
 
     {
         ComPtr<ID3D12CommandAllocator> alloc;
@@ -2535,6 +2536,72 @@ static void CheckNeutralGrayGpuParity() {
             CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
         }
 
+        // 12) Phase 19: Clamped-to-full streaming upgrade (TryUpgradeClampedTexture) on a
+        //     256x256 9-mip BC5_UNORM texture where initially ONLY the packed tail is committed
+        //     all-zero (mip 0..3 MEM_RESERVE), then mip 0..3 commit with ONLY mip 0 populated
+        //     (RG=255) and mip 1..8 still all-zero: mip 0 must upgrade to RG>=250 while mip 4
+        //     MUST stay neutral mid-gray RG (128,128), NEVER (0,0) neon green.
+        {
+            D3D12_RESOURCE_DESC upDesc{};
+            upDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            upDesc.Width = 256ull;
+            upDesc.Height = 256u;
+            upDesc.DepthOrArraySize = 1u;
+            upDesc.MipLevels = 9u;
+            upDesc.Format = DXGI_FORMAT_BC5_UNORM;
+            upDesc.SampleDesc = {1u, 0u};
+            upDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            upDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            pc_compat::ScarlettTextureLayout upLayout{};
+            CHECK(pc_compat::ComputeScarlettTextureLayout(upDesc, upLayout) == S_OK);
+            CHECK(!upLayout.mips[0].inMipTail && upLayout.mips[0].offsetBytes > 0u);
+            const size_t upAllocBytes = (upLayout.totalSizeBytes + 65535u) & ~size_t{65535u};
+            const size_t tailCommitBytes = (upLayout.MinResidentBytes() + 65535u) & ~size_t{65535u};
+            CHECK(tailCommitBytes > 0u && tailCommitBytes < upAllocBytes);
+            bc5UpgradeZeroTailPtr = ::VirtualAlloc(nullptr, upAllocBytes, MEM_RESERVE, PAGE_NOACCESS);
+            CHECK(bc5UpgradeZeroTailPtr != nullptr);
+            CHECK(::VirtualAlloc(bc5UpgradeZeroTailPtr, tailCommitBytes, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+
+            const UINT upInitMip4Slot = nextSlot++;
+            writeRawTex2dSrv(upInitMip4Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
+                             reinterpret_cast<UINT64>(bc5UpgradeZeroTailPtr), DXGI_FORMAT_UNKNOWN, 4u);
+            uint32_t vals[7]{};
+            runSample(upInitMip4Slot, vals);
+            if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
+                std::fprintf(stderr, "CheckNeutralGrayGpuParity[bc5_upgrade_init_mip4]: rg=(%u,%u)\n", vals[0], vals[1]);
+            }
+            CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
+
+            // Commit top mips and populate ONLY mip 0 with solid-max BC5 blocks (leaving mip 1..8 zero).
+            auto* upBase = static_cast<uint8_t*>(bc5UpgradeZeroTailPtr);
+            CHECK(::VirtualAlloc(upBase + tailCommitBytes, upAllocBytes - tailCommitBytes,
+                                 MEM_COMMIT, PAGE_READWRITE) != nullptr);
+            static constexpr uint8_t kBc5MaxUp[16u] = {
+                0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+                0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+            for (size_t off = upLayout.mips[0].offsetBytes; off + 16u <= upLayout.totalSizeBytes; off += 16u) {
+                std::memcpy(upBase + off, kBc5MaxUp, 16u);
+            }
+
+            const UINT upPostMip0Slot = nextSlot++;
+            const UINT upPostMip4Slot = nextSlot++;
+            writeRawTex2dSrv(upPostMip0Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
+                             reinterpret_cast<UINT64>(bc5UpgradeZeroTailPtr), DXGI_FORMAT_UNKNOWN, 0u);
+            writeRawTex2dSrv(upPostMip4Slot, DXGI_FORMAT_BC5_UNORM, 256u, 256u, 9u,
+                             reinterpret_cast<UINT64>(bc5UpgradeZeroTailPtr), DXGI_FORMAT_UNKNOWN, 4u);
+            runSample(upPostMip0Slot, vals);
+            if (!(vals[0] >= 250u && vals[1] >= 250u)) {
+                std::fprintf(stderr, "CheckNeutralGrayGpuParity[bc5_upgrade_post_mip0]: rg=(%u,%u)\n", vals[0], vals[1]);
+            }
+            CHECK(vals[0] >= 250u && vals[1] >= 250u);
+
+            runSample(upPostMip4Slot, vals);
+            if (!(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u)) {
+                std::fprintf(stderr, "CheckNeutralGrayGpuParity[bc5_upgrade_post_mip4]: rg=(%u,%u)\n", vals[0], vals[1]);
+            }
+            CHECK(vals[0] >= 126u && vals[0] <= 130u && vals[1] >= 126u && vals[1] <= 130u);
+        }
+
         clRelease(rawList);
     }
 
@@ -2548,6 +2615,7 @@ static void CheckNeutralGrayGpuParity() {
     CHECK(::VirtualFree(npPtr, 0u, MEM_RELEASE) != FALSE);
     CHECK(::VirtualFree(smallPtr, 0u, MEM_RELEASE) != FALSE);
     CHECK(::VirtualFree(bc5TailZeroPtr, 0u, MEM_RELEASE) != FALSE);
+    CHECK(::VirtualFree(bc5UpgradeZeroTailPtr, 0u, MEM_RELEASE) != FALSE);
     std::puts("PASS: real-GPU neutral mid-gray placeholders, deferred textures, committed-zero/partial-zero BC streaming, and MEM_RESERVE tails eliminate YCbCr green");
 }
 
@@ -2604,6 +2672,30 @@ static void CheckPhase14DecodeAndResidencyHelpers() {
 
     CHECK(::VirtualFree(commitMem, 0u, MEM_RELEASE) != FALSE);
     CHECK(::VirtualFree(reserveMem, 0u, MEM_RELEASE) != FALSE);
+
+    // 1b) Phase 19: QueryUmaRangeStateFastCached > 512 KiB (2 MiB) non-XMem TLS cache hit
+    //     and partially-committed MEM_COMMIT + MEM_RESERVE boundary reporting.
+    {
+        constexpr size_t kLargeCommit = 2u * 1024u * 1024u;
+        void* const bigMem = ::VirtualAlloc(nullptr, kLargeCommit, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(bigMem != nullptr);
+        const UINT64 bigVa = reinterpret_cast<UINT64>(bigMem);
+        const auto p1 = srv_backing::QueryUmaRangeStateFastCached(bigVa, kLargeCommit);
+        const auto p2 = srv_backing::QueryUmaRangeStateFastCached(bigVa + 65536ull, kLargeCommit - 65536u);
+        CHECK(p1.readable && p1.state == MEM_COMMIT && p1.cpuVa == bigVa);
+        CHECK(p2.readable && p2.state == MEM_COMMIT && p2.cpuVa == bigVa + 65536ull);
+
+        void* const partMem = ::VirtualAlloc(nullptr, 128u * 1024u, MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(partMem != nullptr);
+        CHECK(::VirtualAlloc(partMem, 64u * 1024u, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+        const UINT64 partVa = reinterpret_cast<UINT64>(partMem);
+        const auto pHalf = srv_backing::QueryUmaRangeStateFastCached(partVa, 64u * 1024u);
+        const auto pFull = srv_backing::QueryUmaRangeStateFastCached(partVa, 128u * 1024u);
+        CHECK(pHalf.readable && pHalf.state == MEM_COMMIT && pHalf.cpuVa == partVa);
+        CHECK(!pFull.readable && pFull.state == MEM_COMMIT);
+        CHECK(::VirtualFree(partMem, 0u, MEM_RELEASE) != FALSE);
+        CHECK(::VirtualFree(bigMem, 0u, MEM_RELEASE) != FALSE);
+    }
 
     // 2) ReadResidentMipsIntoBuffer reports exact firstNonZeroMip so zero-padded top mips
     //    never overwrite neutral-gray-seeded top mips during partial streaming uploads.

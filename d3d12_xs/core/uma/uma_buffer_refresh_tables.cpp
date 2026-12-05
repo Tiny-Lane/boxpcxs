@@ -522,12 +522,14 @@ UINT RefreshTranslatedTableUmaBuffers(
     tls.tableSpans.clear();
     tls.tableHeldResources.clear();
     tls.tablePlanLifetimes.clear();
+    tls.tablePinnedLifetimes.clear();
     struct TableMissScratchGuard {
         ThreadLocalScratch& s;
         ~TableMissScratchGuard() noexcept
         {
             s.tableHeldResources.clear();
             s.tablePlanLifetimes.clear();
+            s.tablePinnedLifetimes.clear();
         }
     } missGuard{tls};
     auto& heldResources = tls.tableHeldResources;
@@ -544,9 +546,21 @@ UINT RefreshTranslatedTableUmaBuffers(
     }
     bool needsSpanSort = false;
     bool cacheable = versionQuiescent && fullCopyOk && !ctx.forceRescan;
+    const bool useTokenCache = versionQuiescent && !ctx.forceRescan;
     bool sawPendingRaw = false;
     UINT64 localBufSrvs = 0ull;
     UINT64 localDedup = 0ull;
+
+    const auto computeTokenCacheSetBase = [](const Bridge::CpuMirrorToken& tok) noexcept -> size_t {
+        uint64_t h = (static_cast<uint64_t>(tok.kindAndGen) << 32u) ^ static_cast<uint64_t>(tok.view.recordId);
+        h ^= tok.view.contentHash;
+        h ^= tok.view.reserved * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 33u;
+        h *= 0xFF51AFD7ED558CCDull;
+        h ^= h >> 33u;
+        return (static_cast<size_t>(h) & (ThreadLocalScratch::kTokenInspectCacheSets - 1u)) *
+               ThreadLocalScratch::kTokenInspectCacheWays;
+    };
 
     try {
         for (UINT si = 0u; si < srvTokenCount; ++si) {
@@ -572,11 +586,79 @@ UINT RefreshTranslatedTableUmaBuffers(
                 }
             }
 
+            // Per-token lock-free cache: avoids re-locking bridge/registry for unchanged
+            // individual SRV tokens when a draw mutates only 1 slot in a descriptor table.
+            size_t tokSetBase = 0u;
+            if (useTokenCache) {
+                tokSetBase = computeTokenCacheSetBase(token);
+                size_t tokHitWay = ThreadLocalScratch::kTokenInspectCacheWays;
+                for (size_t w = 0u; w < ThreadLocalScratch::kTokenInspectCacheWays; ++w) {
+                    const auto& te = tls.tokenInspectCache[tokSetBase + w];
+                    if (te.kind != 0u &&
+                        te.resetEpoch == curResetEpoch &&
+                        te.bridgeGeneration == curBridgeGen &&
+                        te.registryMutationEpoch == curRegistryEpoch &&
+                        (!te.isPending || te.pendingHistoryEpoch == curMirrorVer.history) &&
+                        std::memcmp(&te.token, &token, sizeof(token)) == 0) {
+                        tokHitWay = w;
+                        break;
+                    }
+                }
+                if (tokHitWay < ThreadLocalScratch::kTokenInspectCacheWays) {
+                    if (tokHitWay > 0u) {
+                        std::swap(tls.tokenInspectCache[tokSetBase], tls.tokenInspectCache[tokSetBase + tokHitWay]);
+                    }
+                    auto& te = tls.tokenInspectCache[tokSetBase];
+                    if (te.kind == 1u) {
+                        if (useDedup) {
+                            tls.inspectedSrvGen[bucket] = dedupGen;
+                            tls.inspectedSrvIndices[bucket] = static_cast<uint16_t>(tokIdx + 1u);
+                        }
+                        continue;
+                    }
+                    if (auto pinnedSp = te.lifetime.lock()) {
+                        if (useDedup) {
+                            tls.inspectedSrvGen[bucket] = dedupGen;
+                            tls.inspectedSrvIndices[bucket] = static_cast<uint16_t>(tokIdx + 1u);
+                        }
+                        ++localBufSrvs;
+                        if (te.baseAddress == 0ull) {
+                            if (cacheable) {
+                                planLifetimes.push_back(te.lifetime);
+                            }
+                            continue;
+                        }
+                        tls.tablePinnedLifetimes.push_back(std::move(pinnedSp));
+                        if (cacheable) {
+                            planLifetimes.push_back(te.lifetime);
+                        }
+                        if (te.byteEnd > te.byteOffset) {
+                            bool inserted = false;
+                            auto* slot = tls.FindOrInsertFastResSlot(te.res, mapGen, inserted);
+                            if (slot != nullptr && inserted) {
+                                slot->baseAddress = te.baseAddress;
+                                slot->backingBytes = te.backingBytes;
+                                slot->width = te.width;
+                                slot->valid = 1u;
+                                slot->registryMiss = false;
+                            }
+                            if (slot == nullptr || slot->coversFullBuffer == 0u) {
+                                AccumulateCoalescedBufferSpan(
+                                    tls.tableSpans, needsSpanSort, slot, te.res,
+                                    te.baseAddress, te.backingBytes, te.width, te.byteOffset, te.byteEnd);
+                            }
+                        }
+                        continue;
+                    }
+                    te.kind = 0u;
+                }
+            }
+
             D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
             ComPtr<ID3D12Resource> res;
             std::weak_ptr<const void> lifetime;
             const auto inspectStatus = descriptors->InspectCpuMirrorBufferSrvEx(
-                token, srvDesc, res, cacheable ? &lifetime : nullptr);
+                token, srvDesc, res, (cacheable || useTokenCache) ? &lifetime : nullptr);
             if (inspectStatus == Bridge::BufferSrvInspectStatus::UnresolvedLazy) {
                 cacheable = false;
                 continue;
@@ -585,6 +667,26 @@ UINT RefreshTranslatedTableUmaBuffers(
                 if (useDedup) {
                     tls.inspectedSrvGen[bucket] = dedupGen;
                     tls.inspectedSrvIndices[bucket] = static_cast<uint16_t>(tokIdx + 1u);
+                }
+                if (useTokenCache && inspectStatus == Bridge::BufferSrvInspectStatus::NotBuffer) {
+                    if (ThreadLocalScratch::kTokenInspectCacheWays > 1u) {
+                        std::swap(tls.tokenInspectCache[tokSetBase], tls.tokenInspectCache[tokSetBase + 1u]);
+                    }
+                    auto& dst = tls.tokenInspectCache[tokSetBase];
+                    dst.token = token;
+                    dst.resetEpoch = curResetEpoch;
+                    dst.bridgeGeneration = curBridgeGen;
+                    dst.registryMutationEpoch = curRegistryEpoch;
+                    dst.pendingHistoryEpoch = curMirrorVer.history;
+                    dst.res = nullptr;
+                    dst.baseAddress = 0ull;
+                    dst.backingBytes = 0ull;
+                    dst.width = 0ull;
+                    dst.byteOffset = 0ull;
+                    dst.byteEnd = 0ull;
+                    dst.lifetime.reset();
+                    dst.kind = 1u;
+                    dst.isPending = isPending;
                 }
                 continue;
             }
@@ -626,6 +728,26 @@ UINT RefreshTranslatedTableUmaBuffers(
                 }
             }
             if (baseAddr == 0ull) {
+                if (useTokenCache && !lifetime.expired()) {
+                    if (ThreadLocalScratch::kTokenInspectCacheWays > 1u) {
+                        std::swap(tls.tokenInspectCache[tokSetBase], tls.tokenInspectCache[tokSetBase + 1u]);
+                    }
+                    auto& dst = tls.tokenInspectCache[tokSetBase];
+                    dst.token = token;
+                    dst.resetEpoch = curResetEpoch;
+                    dst.bridgeGeneration = curBridgeGen;
+                    dst.registryMutationEpoch = curRegistryEpoch;
+                    dst.pendingHistoryEpoch = curMirrorVer.history;
+                    dst.res = rawRes;
+                    dst.baseAddress = 0ull;
+                    dst.backingBytes = 0ull;
+                    dst.width = 0ull;
+                    dst.byteOffset = 0ull;
+                    dst.byteEnd = 0ull;
+                    dst.lifetime = lifetime;
+                    dst.kind = 2u;
+                    dst.isPending = isPending;
+                }
                 if (cacheable && !lifetime.expired()) {
                     planLifetimes.push_back(std::move(lifetime));
                 } else {
@@ -639,6 +761,29 @@ UINT RefreshTranslatedTableUmaBuffers(
             if (!ComputeBufferSrvByteRange(srvDesc, widthVal, byteOffset, byteLen)) {
                 continue;
             }
+            const UINT64 byteEnd = (byteLen <= UINT64_MAX - byteOffset)
+                ? (byteOffset + byteLen)
+                : UINT64_MAX;
+            if (useTokenCache && !lifetime.expired()) {
+                if (ThreadLocalScratch::kTokenInspectCacheWays > 1u) {
+                    std::swap(tls.tokenInspectCache[tokSetBase], tls.tokenInspectCache[tokSetBase + 1u]);
+                }
+                auto& dst = tls.tokenInspectCache[tokSetBase];
+                dst.token = token;
+                dst.resetEpoch = curResetEpoch;
+                dst.bridgeGeneration = curBridgeGen;
+                dst.registryMutationEpoch = curRegistryEpoch;
+                dst.pendingHistoryEpoch = curMirrorVer.history;
+                dst.res = rawRes;
+                dst.baseAddress = baseAddr;
+                dst.backingBytes = backingBytesVal;
+                dst.width = widthVal;
+                dst.byteOffset = byteOffset;
+                dst.byteEnd = byteEnd;
+                dst.lifetime = lifetime;
+                dst.kind = 2u;
+                dst.isPending = isPending;
+            }
             if (cacheable) {
                 if (!lifetime.expired()) {
                     planLifetimes.push_back(std::move(lifetime));
@@ -646,9 +791,6 @@ UINT RefreshTranslatedTableUmaBuffers(
                     cacheable = false;
                 }
             }
-            const UINT64 byteEnd = (byteLen <= UINT64_MAX - byteOffset)
-                ? (byteOffset + byteLen)
-                : UINT64_MAX;
             AccumulateCoalescedBufferSpan(
                 tls.tableSpans, needsSpanSort, slot, rawRes,
                 baseAddr, backingBytesVal, widthVal, byteOffset, byteEnd);

@@ -2869,7 +2869,7 @@ try
             const uint8_t reqQuiet = (blk.faultBackoff == 0u)
                 ? uint8_t{2u}
                 : static_cast<uint8_t>((std::min<uint32_t>)(
-                      32u, 4u << static_cast<uint32_t>(blk.faultBackoff - 1u)));
+                      8u, 4u << static_cast<uint32_t>((std::min<uint8_t>)(blk.faultBackoff - 1u, 1u))));
             if (blk.unarmable == 0u && blk.quietStreak >= reqQuiet) {
                 readyPages.push_back(kv.first);
             }
@@ -2880,7 +2880,7 @@ try
                 (VirtualQuery(&stackMbi, &stackMbi, sizeof(stackMbi)) != 0u)
                     ? reinterpret_cast<uint64_t>(stackMbi.AllocationBase)
                     : 0ull;
-            constexpr uint32_t kMaxCbvArmSyscallsPerSubmit = 8u;
+            constexpr uint32_t kMaxCbvArmSyscallsPerSubmit = 24u;
             uint32_t armBudget = kMaxCbvArmSyscallsPerSubmit;
             for (uint64_t pageVa : readyPages) {
                 if (armBudget == 0u) break;
@@ -2890,7 +2890,6 @@ try
                 const auto pgState = roGuard.QueryPageState(pageVa);
                 if (pgState.faultCooldownActive ||
                     (pgState.backedOff && !pgState.backoffCooldownElapsed)) {
-                    dst.quietStreak = 0u;
                     continue;
                 }
                 --armBudget;
@@ -2910,6 +2909,9 @@ try
                     dst.pfnSlot = xp.pfnSlot;
                     dst.aliasCount = static_cast<uint8_t>(xp.writableAliasCount);
                     dst.armed = 1u;
+                    if (dst.faultBackoff > 1u && dst.quietStreak >= 8u) {
+                        --dst.faultBackoff;
+                    }
                     anyArmStateChanged = true;
                     newlyArmedPages.push_back(pageVa);
                 } else if (xStatus == ScarlettReadOnlyPageGuard::XmemArmStatus::NotXmemMapped) {
@@ -2930,6 +2932,9 @@ try
                         dst.pfnSlot = ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
                         dst.aliasCount = 1u;
                         dst.armed = 2u;
+                        if (dst.faultBackoff > 1u && dst.quietStreak >= 8u) {
+                            --dst.faultBackoff;
+                        }
                         anyArmStateChanged = true;
                         newlyArmedPages.push_back(pageVa);
                     } else {
@@ -4104,7 +4109,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                             const uint8_t reqQuiet = (blk.faultBackoff == 0u)
                                 ? uint8_t{2u}
                                 : static_cast<uint8_t>((std::min<uint32_t>)(
-                                      32u, 4u << static_cast<uint32_t>(blk.faultBackoff - 1u)));
+                                      8u, 4u << static_cast<uint32_t>((std::min<uint8_t>)(blk.faultBackoff - 1u, 1u))));
                             if (blk.unarmable == 0u && blk.quietStreak >= reqQuiet) {
                                 try { readyToArm.push_back(bi); } catch (...) {}
                             }
@@ -4121,7 +4126,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                         if (readyToArm.size() > 1u) {
                             std::sort(readyToArm.begin(), readyToArm.end());
                         }
-                        constexpr uint32_t kMaxMirrorArmSyscallsPerSubmit = 8u;
+                        constexpr uint32_t kMaxMirrorArmSyscallsPerSubmit = 24u;
                         constexpr size_t kArmBatchMax = ScarlettReadOnlyPageGuard::kMaxBatchArmPages;
                         std::array<ScarlettReadOnlyPageGuard::XmemMappedPageGuardProof, kArmBatchMax> armProofs{};
                         uint32_t armBudget = kMaxMirrorArmSyscallsPerSubmit;
@@ -4133,7 +4138,6 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                             const auto headPgState = roGuard.QueryPageState(headPage);
                             if (headPgState.faultCooldownActive ||
                                 (headPgState.backedOff && !headPgState.backoffCooldownElapsed)) {
-                                heap->mirrorRoBlocks_[firstBi].quietStreak = 0u;
                                 ++ri;
                                 continue;
                             }

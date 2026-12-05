@@ -69,6 +69,84 @@ inline UINT64 MeasureContiguousReadableSpan(UINT64 address, UINT64 maxBytes) noe
     return total;
 }
 
+inline UINT64 MeasureContiguousReadableSpanFastCached(UINT64 address, UINT64 maxBytes) noexcept
+{
+    if (address < 0x10000ull || maxBytes == 0ull) {
+        return 0ull;
+    }
+    uma_page_cache_detail::PageQueryResult p0{};
+    if (uma_page_cache_detail::QueryUmaPageCached(address, /*allow4kLookup=*/true, p0)) {
+        if (p0.state == MEM_COMMIT) {
+            // XMem-backed span: walk 64 KiB then 4 KiB cached pages with zero VirtualQuery syscalls.
+            const INT64 baseDelta = p0.cpuDelta;
+            UINT64 total = 0ull;
+            UINT64 cur = address;
+            while (total < maxBytes) {
+                const UINT64 rem = maxBytes - total;
+                uma_page_cache_detail::PageQueryResult p64{};
+                if (uma_page_cache_detail::QueryUmaPageCached(cur, /*allow4kLookup=*/false, p64) &&
+                    p64.state == MEM_COMMIT && p64.coversFull64k && p64.cpuDelta == baseDelta) {
+                    const UINT64 pageEnd = (cur & ~0xFFFFull) + 0x10000ull;
+                    const UINT64 step = (std::min)(pageEnd - cur, rem);
+                    total += step;
+                    cur += step;
+                    continue;
+                }
+                uma_page_cache_detail::PageQueryResult p4{};
+                if (uma_page_cache_detail::QueryUmaPageCached(cur, /*allow4kLookup=*/true, p4) &&
+                    p4.state == MEM_COMMIT && p4.cpuDelta == baseDelta) {
+                    const UINT64 pageEnd = (cur & ~0xFFFull) + 0x1000ull;
+                    const UINT64 step = (std::min)(pageEnd - cur, rem);
+                    total += step;
+                    cur += step;
+                    continue;
+                }
+                break;
+            }
+            return total;
+        }
+        if (p0.state == MEM_RESERVE) {
+            return 0ull;
+        }
+        if (p0.state == 0u) {
+            // Non-XMem VirtualAlloc span: cache contiguous readable end in TLS validated by MappingGeneration.
+            const uint64_t curGen = mapped_identity::MappingGeneration();
+            if (curGen != 0ull) {
+                struct SpanCacheEntry {
+                    UINT64 baseAddr = 0ull;
+                    UINT64 readableEnd = 0ull;
+                    uint64_t mappingGen = 0ull;
+                    uint32_t hitsRemaining = 0u;
+                    bool reachedBoundary = false;
+                };
+                static constexpr size_t kSlots = 1024u;
+                static thread_local std::array<SpanCacheEntry, kSlots> s_spanCache{};
+                const size_t idx =
+                    static_cast<size_t>((address >> 12u) ^ (address >> 22u)) & (kSlots - 1u);
+                SpanCacheEntry& entry = s_spanCache[idx];
+                if (entry.hitsRemaining > 0u &&
+                    entry.mappingGen == curGen &&
+                    address >= entry.baseAddr &&
+                    address < entry.readableEnd) {
+                    const UINT64 cachedAvail = entry.readableEnd - address;
+                    if (entry.reachedBoundary || cachedAvail >= maxBytes) {
+                        --entry.hitsRemaining;
+                        return (std::min)(maxBytes, cachedAvail);
+                    }
+                }
+                const UINT64 measured = MeasureContiguousReadableSpan(address, maxBytes);
+                if (measured > 0ull && measured <= UINT64_MAX - address &&
+                    mapped_identity::MappingGeneration() == curGen) {
+                    entry = SpanCacheEntry{
+                        address, address + measured, curGen, 4096u, measured < maxBytes};
+                }
+                return measured;
+            }
+        }
+    }
+    return MeasureContiguousReadableSpan(address, maxBytes);
+}
+
 inline bool ProbeWindowedUmaBufferSpan(
     UINT64 rawWindowAddr,
     UINT elemBytes,
@@ -87,6 +165,7 @@ inline bool ProbeWindowedUmaBufferSpan(
     bool fullRangeReadable = false;
     bool rawHeadKnownUnreadable = false;
     bool aliasHeadKnownUnreadable = false;
+    bool rawHeadCommittedPartial = false;
     const auto isSingle4kSpan = [](UINT64 base, UINT64 len) noexcept -> bool {
         return len > 0ull && (len - 1ull) <= UINT64_MAX - base &&
                ((base >> 12u) == ((base + len - 1ull) >> 12u));
@@ -98,41 +177,55 @@ inline bool ProbeWindowedUmaBufferSpan(
             outCpuWindowAddr = fullProbe.cpuVa ? fullProbe.cpuVa : outCpuWindowAddr;
             readable = true;
             fullRangeReadable = true;
-        } else if (cachedCpuViewVa == 0ull &&
-                   (fullProbe.state == 0u || fullProbe.state == MEM_FREE ||
-                    isSingle4kSpan(rawWindowAddr, outSliceBytes))) {
-            rawHeadKnownUnreadable = true;
+        } else if (cachedCpuViewVa == 0ull) {
+            if (fullProbe.state == 0u || fullProbe.state == MEM_FREE ||
+                isSingle4kSpan(rawWindowAddr, outSliceBytes)) {
+                rawHeadKnownUnreadable = true;
+            } else if (fullProbe.state == MEM_COMMIT) {
+                rawHeadCommittedPartial = true;
+            }
         }
     }
     if (!fullRangeReadable && !readable) {
-        const UINT64 aliased = (precomputedAliasAddr != 0ull)
-            ? precomputedAliasAddr : TranslateScarlettUmaAliasCached(rawWindowAddr);
-        if (outSliceBytes > 0ull && aliased != 0ull && aliased != rawWindowAddr) {
-            const auto aliasFullProbe = QueryUmaRangeStateFastCached(
-                aliased, static_cast<size_t>(outSliceBytes));
-            if (aliasFullProbe.readable) {
-                outCpuWindowAddr = aliasFullProbe.cpuVa ? aliasFullProbe.cpuVa : aliased;
+        if (rawHeadCommittedPartial) {
+            // Head is already MEM_COMMIT (partial range commit): resolve head directly via 1-byte
+            // TLS probe before spending an alias translation + full-range alias probe.
+            const auto headProbe = QueryUmaRangeStateFastCached(rawWindowAddr, 1u);
+            if (headProbe.readable) {
+                outCpuWindowAddr = headProbe.cpuVa ? headProbe.cpuVa : rawWindowAddr;
                 readable = true;
-                fullRangeReadable = true;
-            } else if (aliasFullProbe.state == 0u || aliasFullProbe.state == MEM_FREE ||
-                       isSingle4kSpan(aliased, outSliceBytes)) {
-                aliasHeadKnownUnreadable = true;
             }
         }
-        if (!fullRangeReadable) {
-            if (!rawHeadKnownUnreadable) {
-                const auto headProbe = QueryUmaRangeStateFastCached(rawWindowAddr, 1u);
-                if (headProbe.readable) {
-                    outCpuWindowAddr = headProbe.cpuVa ? headProbe.cpuVa : rawWindowAddr;
+        if (!readable) {
+            const UINT64 aliased = (precomputedAliasAddr != 0ull)
+                ? precomputedAliasAddr : TranslateScarlettUmaAliasCached(rawWindowAddr);
+            if (outSliceBytes > 0ull && aliased != 0ull && aliased != rawWindowAddr) {
+                const auto aliasFullProbe = QueryUmaRangeStateFastCached(
+                    aliased, static_cast<size_t>(outSliceBytes));
+                if (aliasFullProbe.readable) {
+                    outCpuWindowAddr = aliasFullProbe.cpuVa ? aliasFullProbe.cpuVa : aliased;
                     readable = true;
+                    fullRangeReadable = true;
+                } else if (aliasFullProbe.state == 0u || aliasFullProbe.state == MEM_FREE ||
+                           isSingle4kSpan(aliased, outSliceBytes)) {
+                    aliasHeadKnownUnreadable = true;
                 }
             }
-            if (!readable && !aliasHeadKnownUnreadable &&
-                aliased != 0ull && aliased != rawWindowAddr) {
-                const auto aliasHead = QueryUmaRangeStateFastCached(aliased, 1u);
-                if (aliasHead.readable) {
-                    outCpuWindowAddr = aliasHead.cpuVa ? aliasHead.cpuVa : aliased;
-                    readable = true;
+            if (!fullRangeReadable) {
+                if (!rawHeadKnownUnreadable && !rawHeadCommittedPartial) {
+                    const auto headProbe = QueryUmaRangeStateFastCached(rawWindowAddr, 1u);
+                    if (headProbe.readable) {
+                        outCpuWindowAddr = headProbe.cpuVa ? headProbe.cpuVa : rawWindowAddr;
+                        readable = true;
+                    }
+                }
+                if (!readable && !aliasHeadKnownUnreadable &&
+                    aliased != 0ull && aliased != rawWindowAddr) {
+                    const auto aliasHead = QueryUmaRangeStateFastCached(aliased, 1u);
+                    if (aliasHead.readable) {
+                        outCpuWindowAddr = aliasHead.cpuVa ? aliasHead.cpuVa : aliased;
+                        readable = true;
+                    }
                 }
             }
         }
@@ -141,7 +234,7 @@ inline bool ProbeWindowedUmaBufferSpan(
         return false;
     }
     if (!fullRangeReadable) {
-        const UINT64 readableSpan = MeasureContiguousReadableSpan(outCpuWindowAddr, outSliceBytes);
+        const UINT64 readableSpan = MeasureContiguousReadableSpanFastCached(outCpuWindowAddr, outSliceBytes);
         if (readableSpan >= static_cast<UINT64>(elemBytes) && readableSpan < outSliceBytes) {
             ioNumElems = static_cast<UINT>(readableSpan / static_cast<UINT64>(elemBytes));
             outSliceBytes = static_cast<UINT64>(ioNumElems) * static_cast<UINT64>(elemBytes);
@@ -586,7 +679,7 @@ public:
     static constexpr UINT64 kDirtyMergeGapBytes = 4096ull;
     static constexpr uint16_t kMaxTrackedChunks = 16u; // 16 x 4 KiB = 64 KiB
     static constexpr size_t kLargeSpanShardCount = 64u;
-    static constexpr size_t kMaxLargeSpansPerShard = 8u;
+    static constexpr size_t kMaxLargeSpansPerShard = 16u;
     static constexpr UINT64 kLargeChunkBytes = 65536ull;
     static constexpr uint16_t kMaxLargeChunks = 64u; // 64 x 64 KiB = 4 MiB
     static_assert((kIndexShardCount & (kIndexShardCount - 1u)) == 0u);
@@ -795,10 +888,14 @@ public:
         // 3) Coalescing:
         //    (a) For transient mutating data, merge overlapping/adjacent dirty intervals in the
         //        same 64 KiB region so sibling sub-views share one coalesced dynamic upload.
-        //    (b) For static data in a 64 KiB region that already has a live static span (2nd+
-        //        sibling sub-view) or spans >= 16 KiB, promote to the full 64 KiB committed page
-        //        at 4 KiB+ alignment so subsequent power-of-2 sibling views hit covering reuse
-        //        with zero extra slab allocation or memcpy.
+        //    (b) For static data in a genuinely dense 64 KiB region (>= 4 distinct live static
+        //        sub-views or >= 32 KiB aggregate across >= 2 distinct live static sub-views,
+        //        and not already promoted), promote to the full 64 KiB committed page at 4 KiB+
+        //        alignment so subsequent power-of-2 sibling views hit covering reuse without
+        //        bloating static slabs on sparse regions.
+        //    (c) For large (> 64 KiB or cross-64KiB-boundary) static spans, align slab offsets
+        //        to >= 4 KiB when power-of-2 aligned so smaller sub-views with larger power-of-2
+        //        element alignments satisfy LargeStaticSpan reuse.
         UINT64 uploadAddr = cpuAddr;
         UINT64 uploadBytes = copyBytes;
         UINT64 allocAlignBytes = alignBytes;
@@ -826,7 +923,7 @@ public:
                    (alignBytes & (alignBytes - 1ull)) == 0ull &&
                    alignBytes <= kMaxCoalescedSpanBytes &&
                    (cpuAddr & (alignBytes - 1ull)) == 0ull &&
-                   (copyBytes >= 16384ull || HasLiveStaticSpanInRegion(regionKey))) {
+                   ShouldPromoteStaticRegion(regionKey, cpuAddr, copyBytes)) {
             const UINT64 page64k = cpuAddr & ~0xFFFFull;
             const auto pageProbe = QueryUmaRangeStateFastCached(
                 page64k, static_cast<size_t>(kMaxCoalescedSpanBytes));
@@ -839,6 +936,11 @@ public:
                     promotedCoarseStaticPage = true;
                 }
             }
+        } else if (!seenBeforeWithDifferentContent && !fitsSingleRegion &&
+                   copyBytes <= kMaxSlabBufferBytes &&
+                   (alignBytes & (alignBytes - 1ull)) == 0ull &&
+                   alignBytes <= 4096ull) {
+            allocAlignBytes = (std::max)(alignBytes, UINT64{4096ull});
         }
 
         Microsoft::WRL::ComPtr<ID3D12Resource> slabRes;
@@ -1242,7 +1344,7 @@ private:
             const UINT64 lastChunk = (relOff + copyBytes - 1ull) / kChunkBytes;
             const UINT64 checkEnd = (std::min)((lastChunk + 1ull) * kChunkBytes, sp.sizeBytes);
             const UINT64 checkBytes = checkEnd - (firstChunk * kChunkBytes);
-            if (checkBytes > (std::max)(copyBytes * 2ull, kChunkBytes * 2ull)) {
+            if (checkBytes > (std::max)(copyBytes * 2ull, kChunkBytes * 3ull)) {
                 continue;
             }
             outSpan = sp;
@@ -1251,24 +1353,45 @@ private:
         return false;
     }
 
-    bool HasLiveStaticSpanInRegion(UINT64 regionKey) const noexcept
+    bool ShouldPromoteStaticRegion(UINT64 regionKey, UINT64 cpuAddr, UINT64 copyBytes) const noexcept
     {
         const RegionCoalesceShard& rShard = regionShards_[regionKey & (kRegionShardCount - 1u)];
         SharedSrwLockGuard readGuard(const_cast<SRWLOCK&>(rShard.lock));
+        uint32_t distinctLiveStaticCount = 0u;
+        UINT64 distinctLiveStaticBytes = 0ull;
         for (const UploadedSpan& sp : rShard.spans) {
-            if (sp.chunkCount != 0u && !sp.isDynamic && sp.regionKey == regionKey &&
-                IsSlabGenLive(false, sp.slabIdx, sp.slabGen)) {
-                return true;
+            if (sp.chunkCount == 0u || sp.isDynamic || sp.regionKey != regionKey) {
+                continue;
+            }
+            if (!IsSlabGenLive(false, sp.slabIdx, sp.slabGen)) {
+                continue;
+            }
+            // Never re-promote a 64 KiB region that already has a live full-page static cover.
+            if (sp.sizeBytes >= kMaxCoalescedSpanBytes) {
+                return false;
+            }
+            if (sp.baseAddr == cpuAddr && sp.sizeBytes == copyBytes) {
+                continue;
+            }
+            ++distinctLiveStaticCount;
+            distinctLiveStaticBytes += sp.sizeBytes;
+            if (distinctLiveStaticBytes > kMaxCoalescedSpanBytes) {
+                distinctLiveStaticBytes = kMaxCoalescedSpanBytes;
             }
         }
-        return false;
+        constexpr uint32_t kMinViewsToPromote = 4u;
+        constexpr uint32_t kMinViewsForHalfPagePromote = 2u;
+        constexpr UINT64 kHalfPagePromoteBytes = 32768ull;
+        return (distinctLiveStaticCount >= kMinViewsToPromote) ||
+               (distinctLiveStaticCount >= kMinViewsForHalfPagePromote &&
+                distinctLiveStaticBytes + copyBytes >= kHalfPagePromoteBytes);
     }
 
     bool FindLiveLargeStaticSpan(UINT64 cpuAddr, UINT64 copyBytes, UINT64 alignBytes,
                                  LargeStaticSpan& outSpan) const noexcept
     {
         const UINT64 curBucket = cpuAddr >> 20u;
-        for (UINT64 delta = 0ull; delta <= 1ull; ++delta) {
+        for (UINT64 delta = 0ull; delta <= 4ull; ++delta) {
             if (delta > curBucket) {
                 break;
             }
@@ -1297,7 +1420,7 @@ private:
                 const UINT64 lastChunk = (relOff + copyBytes - 1ull) / kLargeChunkBytes;
                 const UINT64 checkEnd = (std::min)((lastChunk + 1ull) * kLargeChunkBytes, sp.sizeBytes);
                 const UINT64 checkBytes = checkEnd - (firstChunk * kLargeChunkBytes);
-                if (checkBytes > (std::max)(copyBytes * 4ull, kLargeChunkBytes)) {
+                if (checkBytes > (std::max)(copyBytes * 4ull, kLargeChunkBytes * 2ull)) {
                     continue;
                 }
                 outSpan = sp;
