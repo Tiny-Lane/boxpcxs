@@ -10434,6 +10434,227 @@ static int TestPhase26MultiWriterAliases()
     return 0;
 }
 
+static int TestMirroredRawUavTailAliasing()
+{
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    using Microsoft::WRL::ComPtr;
+    using pc_compat::translated_detail::CreateDefaultBuffer;
+    using pc_compat::translated_detail::MakeTransitionBarrier;
+
+    ComPtr<ID3D12Device> device;
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT formatSupport{DXGI_FORMAT_R16_UINT};
+    if (!CreateOracleD3D12Device(device) ||
+        FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &formatSupport, sizeof(formatSupport))) ||
+        (formatSupport.Support1 & D3D12_FORMAT_SUPPORT1_BUFFER) == 0u ||
+        (formatSupport.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) == 0u) {
+        std::puts("ARCH-07 BLOCKED: D3D12 R16_UINT typed UAV store unavailable");
+        return 2;
+    }
+
+    // The view begins at an aligned nonzero offset and ends with a half DWORD.
+    // The backing also has bytes outside the view to catch an incorrect base
+    // address or an accidental write to the other half of the final DWORD.
+    constexpr UINT kViewStart = 16u;
+    constexpr UINT kViewElements = 25u;
+    constexpr UINT kViewBytes = kViewElements * sizeof(uint16_t);
+    constexpr UINT kBufferBytes = 80u;
+    constexpr uint8_t kProof = 0x03u;
+    constexpr uint8_t kTailBit = 1u << (((kViewBytes & ~3u) % 32u) / 4u);
+    static_assert(kTailBit == 0x10u);
+    ComPtr<ID3D12Resource> buffer, upload, readback;
+    if (FAILED(CreateDefaultBuffer(device.Get(), kBufferBytes, true, buffer))) return 2;
+    const auto createTransferBuffer = [&](D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state,
+                                          ComPtr<ID3D12Resource>& out) {
+        D3D12_HEAP_PROPERTIES props{};
+        props.Type = type;
+        props.CreationNodeMask = props.VisibleNodeMask = 1u;
+        auto desc = buffer->GetDesc();
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        return SUCCEEDED(device->CreateCommittedResource(
+            &props, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&out)));
+    };
+    if (!createTransferBuffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, upload) ||
+        !createTransferBuffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, readback)) {
+        std::puts("ARCH-07 BLOCKED: D3D12 transfer buffer creation failed");
+        return 2;
+    }
+
+    const UINT increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (increment != sizeof(Bridge::CpuMirrorToken)) {
+        std::puts("ARCH-07 BLOCKED: incompatible CPU-mirror descriptor increment");
+        return 2;
+    }
+    constexpr UINT kLogicalSlots = 128u;
+    constexpr UINT kViewLimit = 63u;
+    constexpr UINT kRawBase = 64u;
+    constexpr UINT kTitleSlot = 80u;
+    std::array<Bridge::CpuMirrorToken, kLogicalSlots> tokens{};
+    const UINT64 titleBase = reinterpret_cast<UINT64>(tokens.data());
+    const UINT64 titleHandle = titleBase + UINT64{kTitleSlot} * increment;
+    Bridge bridge(device.Get());
+    bridge.SetCpuCopyMirrorEnabled(true);
+    bridge.SetTranslatedHeapLayout(kViewLimit, kRawBase);
+    Bridge::HeapOptions options{};
+    options.xboxCpu = {titleBase, increment};
+    options.xboxGpu = {titleBase, increment};
+    options.mirrorXboxCpu = true;
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kLogicalSlots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> heap;
+    if (FAILED(bridge.CreateHeap(heapDesc, options, heap)) || !heap || !heap->HasRawTwins() ||
+        kTitleSlot < heap->DirectVisibleCount()) {
+        std::puts("ARCH-07 BLOCKED: mirrored overflow heap with raw twins unavailable");
+        return 2;
+    }
+
+    D3D12_UNORDERED_ACCESS_VIEW_DESC typed{};
+    typed.Format = DXGI_FORMAT_R16_UINT;
+    typed.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    typed.Buffer.FirstElement = kViewStart / sizeof(uint16_t);
+    typed.Buffer.NumElements = kViewElements;
+    if (FAILED(bridge.CreateUnorderedAccessView(buffer.Get(), nullptr, &typed, {static_cast<SIZE_T>(titleHandle)}))) {
+        std::puts("FAIL: ARCH-07 typed UAV write");
+        return 1;
+    }
+    const auto resolve = [&](uint8_t mask, D3D12_GPU_DESCRIPTOR_HANDLE& gpu,
+                             ComPtr<Bridge::DynamicTableLease>& lease) {
+        UINT span = 0u;
+        return SUCCEEDED(bridge.ResolveGpuTableForTranslated(
+            titleHandle, 1u, gpu, nullptr, nullptr, nullptr, &lease, true, false, {}, &span, 1u, mask)) &&
+            lease && span == 1u && gpu.ptr != 0ull && heap->HasRawTwinSlot(lease->BaseIndex());
+    };
+    const auto hasWritableShadow = [&](const Bridge::DynamicTableLease& lease) {
+        return std::any_of(lease.UavShadows().begin(), lease.UavShadows().end(), [&](const auto& entry) {
+            return entry.shadowResource && entry.sourceNativeResource.Get() == buffer.Get() &&
+                entry.srcByteOffset == kViewStart && entry.copyByteSize == kViewBytes && !entry.readOnly;
+        });
+    };
+
+    D3D12_GPU_DESCRIPTOR_HANDLE ordinaryGpu{}, unsafeGpu{}, provenGpu{}, ordinaryAfterGpu{};
+    ComPtr<Bridge::DynamicTableLease> ordinary, unsafe, proven, ordinaryAfter;
+    if (!resolve(0u, ordinaryGpu, ordinary) || !hasWritableShadow(*ordinary.Get())) {
+        std::puts("FAIL: ARCH-07 a missing proof must retain the writable raw shadow");
+        return 1;
+    }
+    {
+        D3D12_GPU_DESCRIPTOR_HANDLE reusedGpu{};
+        ComPtr<Bridge::DynamicTableLease> reused;
+        if (!resolve(0u, reusedGpu, reused) || reused.Get() != ordinary.Get() || reusedGpu.ptr != ordinaryGpu.ptr) {
+            std::puts("FAIL: ARCH-07 the control leases must be eligible for active sharing");
+            return 1;
+        }
+    }
+    if (!resolve(kProof | kTailBit, unsafeGpu, unsafe) || !hasWritableShadow(*unsafe.Get())) {
+        std::puts("FAIL: ARCH-07 a proof covering the partial tail must retain the writable raw shadow");
+        return 1;
+    }
+    if (!resolve(kProof, provenGpu, proven) || !proven->UavShadows().empty() ||
+        provenGpu.ptr == ordinaryGpu.ptr || provenGpu.ptr == unsafeGpu.ptr ||
+        !resolve(0u, ordinaryAfterGpu, ordinaryAfter) || ordinaryAfterGpu.ptr == provenGpu.ptr ||
+        !hasWritableShadow(*ordinaryAfter.Get()) || !hasWritableShadow(*ordinary.Get())) {
+        std::puts("FAIL: ARCH-07 the proven lease must bypass the shadow and stay isolated from ordinary leases");
+        return 1;
+    }
+
+    // Relative raw offsets 4 and 32 are the only raw accesses. The typed
+    // writes exercise a separate DWORD and the valid half of the final one.
+    static constexpr char shader[] =
+        "RWBuffer<uint> typed : register(u0);\n"
+        "RWByteAddressBuffer raw : register(u1);\n"
+        "[numthreads(1,1,1)] void main() {\n"
+        "    typed[0] = 0xA1D2u; typed[1] = 0xB2C3u; typed[24] = 0xE3F4u;\n"
+        "    uint before; raw.InterlockedAdd(4u, 7u, before);\n"
+        "    raw.Store(32u, before ^ 0xfeed1234u);\n"
+        "}\n";
+    D3D12_DESCRIPTOR_RANGE ranges[]{
+        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 0u, 0u, 0u},
+        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 1u, 0u, heap->RawViewsBase()},
+    };
+    D3D12_ROOT_PARAMETER param{};
+    param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    param.DescriptorTable = {static_cast<UINT>(std::size(ranges)), ranges};
+    const D3D12_ROOT_SIGNATURE_DESC rootDesc{1u, &param, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    std::vector<uint8_t> bytecode;
+    ComPtr<ID3D12RootSignature> root;
+    if (!CompileOracleCs50(shader, bytecode) || !SerializeOracleRootSignature(device.Get(), rootDesc, root)) {
+        std::puts("ARCH-07 BLOCKED: compute shader or root signature creation failed");
+        return 2;
+    }
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+    psoDesc.pRootSignature = root.Get();
+    psoDesc.CS = {bytecode.data(), bytecode.size()};
+    const D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso))) ||
+        FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), pso.Get(),
+            IID_PPV_ARGS(&list))) || FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+        std::puts("ARCH-07 BLOCKED: D3D12 dispatch setup failed");
+        return 2;
+    }
+
+    std::array<uint32_t, kBufferBytes / sizeof(uint32_t)> expected{};
+    for (UINT i = 0u; i < expected.size(); ++i) expected[i] = 0xcc800000u + i * 0x00010001u;
+    void* mapped = nullptr;
+    const D3D12_RANGE noRead{0u, 0u};
+    if (FAILED(upload->Map(0u, &noRead, &mapped)) || !mapped) return 2;
+    std::memcpy(mapped, expected.data(), kBufferBytes);
+    const D3D12_RANGE dataRange{0u, kBufferBytes};
+    upload->Unmap(0u, &dataRange);
+    constexpr UINT kFirstDword = kViewStart / sizeof(uint32_t);
+    expected[kFirstDword] = 0xB2C3A1D2u;
+    expected[kFirstDword + 8u] = expected[kFirstDword + 1u] ^ 0xfeed1234u;
+    expected[kFirstDword + 1u] += 7u;
+    constexpr UINT kTailDword = (kViewStart + kViewBytes - sizeof(uint16_t)) / sizeof(uint32_t);
+    expected[kTailDword] = (expected[kTailDword] & 0xffff0000u) | 0xE3F4u;
+
+    auto barrier = MakeTransitionBarrier(buffer.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    list->ResourceBarrier(1u, &barrier);
+    list->CopyBufferRegion(buffer.Get(), 0u, upload.Get(), 0u, kBufferBytes);
+    barrier = MakeTransitionBarrier(buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    list->ResourceBarrier(1u, &barrier);
+    ID3D12DescriptorHeap* const heaps[]{heap->NativeVisibleHeap()};
+    list->SetDescriptorHeaps(1u, heaps);
+    list->SetComputeRootSignature(root.Get());
+    list->SetComputeRootDescriptorTable(0u, provenGpu);
+    list->Dispatch(1u, 1u, 1u);
+    barrier = MakeTransitionBarrier(buffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->ResourceBarrier(1u, &barrier);
+    list->CopyBufferRegion(readback.Get(), 0u, buffer.Get(), 0u, kBufferBytes);
+    if (FAILED(list->Close())) return 2;
+    HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!done) return 2;
+    ID3D12CommandList* const lists[]{list.Get()};
+    queue->ExecuteCommandLists(1u, lists);
+    const bool completed = SUCCEEDED(queue->Signal(fence.Get(), 1ull)) &&
+        SUCCEEDED(fence->SetEventOnCompletion(1ull, done)) && WaitForSingleObject(done, 5000u) == WAIT_OBJECT_0;
+    CloseHandle(done);
+    if (!completed || FAILED(device->GetDeviceRemovedReason())) {
+        std::puts("FAIL: ARCH-07 GPU work did not complete");
+        return 1;
+    }
+    mapped = nullptr;
+    if (FAILED(readback->Map(0u, &dataRange, &mapped)) || !mapped) return 2;
+    decltype(expected) actual{};
+    std::memcpy(actual.data(), mapped, kBufferBytes);
+    readback->Unmap(0u, &noRead);
+    for (UINT i = 0u; i < expected.size(); ++i) {
+        if (actual[i] != expected[i]) {
+            std::printf("FAIL: ARCH-07 GPU byte %u: got 0x%08X expected 0x%08X\n",
+                i * static_cast<UINT>(sizeof(uint32_t)), actual[i], expected[i]);
+            return 1;
+        }
+    }
+    std::puts("PASS: ARCH-07 typed and raw writes share the native buffer and preserve the partial tail");
+    return 0;
+}
+
 static int TestRootPoolConcurrentRetirement()
 {
     using namespace pc_compat::scarlett_compute;
@@ -10624,6 +10845,8 @@ int main(int argc, char** argv)
         return TestPhase26RootRefreshAndOverlappingBufferAliases(true);
     if (argc == 2 && std::strcmp(argv[1], "--gpu-alias-multi-writer") == 0)
         return TestPhase26MultiWriterAliases();
+    if (argc == 2 && std::strcmp(argv[1], "--raw-uav-tail-alias") == 0)
+        return TestMirroredRawUavTailAliasing();
     if (argc == 2 && std::strcmp(argv[1], "--quad-sample-mask") == 0) return TestUniformQuadSampleMask();
     if (argc == 2 && std::strcmp(argv[1], "--mirror-write-watch") == 0)
         return TestMirroredHeapWriteWatchRecovery();
@@ -10697,6 +10920,7 @@ int main(int argc, char** argv)
         return 1;
     }
     if (multiAlias != 0) return multiAlias;
+    if (const int rawUavTail = TestMirroredRawUavTailAliasing(); rawUavTail != 0) return rawUavTail;
     std::puts("PASS: binding/UMA coherency, span coalescing, graphics scans, and post-dispatch UAV barriers");
     return 0;
 }

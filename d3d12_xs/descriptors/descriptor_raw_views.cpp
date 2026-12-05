@@ -309,6 +309,7 @@ void ScarlettDescriptorBridge::WriteRawTwinToHandles(const Heap& heap, ID3D12Res
     }
     if (shadow && hasEntryOwner) {
         *outEntry = BuildBufferRangeShadowEntry(shadow, resource, start, bytes, !uav);
+        outEntry->rawTwin = true;
     }
     if (shadow && outShadow) {
         *outShadow = std::move(shadow);

@@ -1022,6 +1022,8 @@ bool TryRecordTranslatedComputeOptimized(
                     !activeRoot->params[titleSlot].ranges.empty() &&
                     activeRoot->params[titleSlot].ranges.front().rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
             }
+            const uint8_t rawUavDwordMask = !samplerTable && !slotHasHalfViews
+                ? plan.cs.TableSpan(titleSlot).rawUavDwordMask : uint8_t{0u};
             failedRequestedCount = tableCount;
             failedHalfSpan = halfRequiredSpan;
             auto commitResolvedTable =
@@ -1035,7 +1037,7 @@ bool TryRecordTranslatedComputeOptimized(
                 if (recordDispatchEntry && dispatchTableCount < dispatchTables.size()) {
                     dispatchTables[dispatchTableCount++] = OptResolvedTableInfo{
                         titleHandle, tableCount, resolvedHeapIdx, resolvedIsSampler,
-                        halfViewSig, resolvedSpan, resolvedCbvVerified};
+                        halfViewSig, resolvedSpan, resolvedCbvVerified, rawUavDwordMask};
                 }
                 return true;
             };
@@ -1043,6 +1045,7 @@ bool TryRecordTranslatedComputeOptimized(
                 if (dispatchTables[c].titleHandle == titleHandle &&
                     dispatchTables[c].requestedCount == tableCount &&
                     dispatchTables[c].halfViewSig == halfViewSig &&
+                    dispatchTables[c].rawUavDwordMask == rawUavDwordMask &&
                     (!reqFullSpan || dispatchTables[c].resolvedCount >= tableCount) &&
                     (dispatchTables[c].isSampler || !shaderMayReadCbv || dispatchTables[c].cbvVerified)) {
                     return commitResolvedTable(
@@ -1089,7 +1092,7 @@ bool TryRecordTranslatedComputeOptimized(
                     *descriptors, titleHandle, requestedCount, minimumCount,
                     reqFullSpan, effectiveRequireCbvSnapshot, halfViewRelSlots,
                     scannedPrefix ? std::span<const UINT>{stepDownCounts} : std::span<const UINT>{},
-                    gpuHandle, visibleHeap, heapIdx, heapType, lease, resolvedCount);
+                    gpuHandle, visibleHeap, heapIdx, heapType, lease, resolvedCount, rawUavDwordMask);
             }
             if (FAILED(udTableResolveHr) || !visibleHeap) {
                 udFailSubcase = UdFailSubcase::TableResolve;

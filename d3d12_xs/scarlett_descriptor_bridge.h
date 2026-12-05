@@ -465,6 +465,7 @@ public:
         UINT64 srcByteOffset = 0ull;
         UINT64 copyByteSize = 0ull;
         bool readOnly = false;
+        bool rawTwin = false;
     };
 
     static UavShadowEntry BuildBufferRangeShadowEntry(
@@ -2217,7 +2218,7 @@ public:
         UINT* outHeapIndex, D3D12_DESCRIPTOR_HEAP_TYPE* outHeapType,
         ComPtr<DynamicTableLease>* outLease, bool requireFullSpan, bool requireCbvSnapshot,
         std::span<const uint32_t> halfViewRelSlots, UINT* outResolvedCount,
-        UINT minimumSpan) const noexcept;
+        UINT minimumSpan, uint8_t rawUavDwordMask = 0u) const noexcept;
 
     // Allocate from the same non-title heap region used by translated tables.
     // The command list and its submission fence retain the returned lease.
@@ -2569,7 +2570,8 @@ private:
                                              bool allowFailLog,
                                              UINT* outFailedLeaseReq,
                                              std::shared_ptr<DynamicTablePool>* outFailedPool,
-                                             UINT* outResolvedCount, UINT minimumSpan) const noexcept;
+                                             UINT* outResolvedCount, UINT minimumSpan,
+                                             uint8_t rawUavDwordMask) const noexcept;
 
     ComPtr<DynamicTableLease> LeaseDynamicViews(const Heap& heap, UINT count,
                                                 bool allowPressureDrain = false,

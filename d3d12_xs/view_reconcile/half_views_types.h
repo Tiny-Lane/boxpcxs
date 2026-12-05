@@ -54,7 +54,18 @@ struct HalfViewPcshTableSpan {
     bool hasCbv = false;
     uint32_t descriptors = 0u;
     uint8_t accessFlags = 0u;
+    uint8_t rawUavDwordMask = 0u;
 };
+
+// Byte 3 proves which aligned words a shader can access, relative to the raw
+// view origin modulo 32 bytes. Zero retains the original raw view semantics.
+inline constexpr bool IsValidPcshRawUavDwordMask(
+    uint8_t mask, uint8_t accessFlags, uint32_t count, bool allowRawTailProof) noexcept
+{
+    constexpr uint8_t required = kPcshTableAccessClassified | kPcshTableAccessBufferUav;
+    return mask == 0u || (allowRawTailProof && count != 0u &&
+        (accessFlags & (required | kPcshTableAccessDynamicSpan)) == required);
+}
 
 // Collects sorted, deduplicated relative descriptor indices belonging to
 // rootSlot into a caller-supplied stack buffer (zero heap allocation).
@@ -181,7 +192,7 @@ inline uint32_t ReadLeU32(const uint8_t* p) noexcept
 // Parses the trailing metadata section of a PCSH v3 record (immediately after
 // the DXIL payload):
 //   [u32 tableSpanCount][u32 halfViewCount]
-//   tableSpanCount * [u8 slot, u8 hasCbv, u8 0, u8 0, u32 descriptorCount]
+//   tableSpanCount * [u8 slot, u8 hasCbv, u8 accessFlags, u8 rawUavDwordMask, u32 descriptorCount]
 //   halfViewCount  * [u8 rootSlot, u8 0, u16 0, u32 dwordOffset]
 // Enforces strict ascending canonical ordering and fail-closed validation.
 inline bool ParsePcshV3Trailer(
@@ -190,7 +201,7 @@ inline bool ParsePcshV3Trailer(
     std::vector<HalfViewPlace>& outHalfViews,
     uint32_t maxTableSpans = 256u,
     uint32_t maxHalfViews = 512u,
-    bool allowResourceKindClass = false) noexcept
+    bool allowResourceKindClass = false, bool allowRawTailProof = false) noexcept
 try
 {
     outTableSpans.clear();
@@ -217,10 +228,11 @@ try
         const uint8_t slot = p[off];
         const uint8_t hasCbv = p[off + 1u];
         const uint8_t accessFlags = p[off + 2u];
+        const uint8_t rawUavDwordMask = p[off + 3u];
         const uint32_t count = view_reconcile_detail::ReadLeU32(p + off + 4u);
         const bool allowZeroDynamic =
             allowResourceKindClass && (accessFlags & kPcshTableAccessDynamicSpan) != 0u;
-        if (hasCbv > 1u || p[off + 3u] != 0u ||
+        if (hasCbv > 1u || !IsValidPcshRawUavDwordMask(rawUavDwordMask, accessFlags, count, allowRawTailProof) ||
             (accessFlags != 0u && !allowResourceKindClass) ||
             (accessFlags & ~kPcshKnownTableAccessFlags) != 0u ||
             (count == 0u && !allowZeroDynamic) ||
@@ -229,7 +241,7 @@ try
             outHalfViews.clear();
             return false;
         }
-        outTableSpans.push_back(HalfViewPcshTableSpan{slot, hasCbv != 0u, count, accessFlags});
+        outTableSpans.push_back({slot, hasCbv != 0u, count, accessFlags, rawUavDwordMask});
         off += 8u;
     }
 

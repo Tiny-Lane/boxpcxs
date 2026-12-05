@@ -273,6 +273,7 @@ struct OptResolvedTableInfo {
     uint64_t halfViewSig = 0ull;
     UINT resolvedCount = 0u;
     bool cbvVerified = false;
+    uint8_t rawUavDwordMask = 0u;
 };
 
 bool IsBvh4Constructor(

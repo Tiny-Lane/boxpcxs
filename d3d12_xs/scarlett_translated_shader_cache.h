@@ -154,6 +154,7 @@ inline constexpr uint32_t kPreciseDirectHeapFeatureBits =
 inline constexpr uint32_t kPreciseDirectHeapTargetFlag = 1u << 4u;
 inline constexpr uint32_t kResourceKindClassTargetFlag = 1u << 5u;
 inline constexpr uint32_t kHwRtRayQueryTargetFlag = 1u << 6u;
+inline constexpr uint32_t kRawTailProofTargetFlag = 1u << 7u;
 inline constexpr uint32_t kKnownPcshFeatures = kFeatSlotStrides | kFeatSlotTableStrides |
     kFeatSlotMemory | kFeatSpecialUserData | kFeatRootIndexedViews | kFeatDirectHeap |
     kFeatStaticSamplers | kFeatRootDescriptors | kFeatWaveOps | kFeatHalfViews |
@@ -437,9 +438,11 @@ struct PackHeader {
     [[nodiscard]] uint32_t MaxWave() const noexcept { return (targetFlags >> 8u) & 0xFFu; }
     [[nodiscard]] bool HasKnownTarget() const noexcept
     {
-        // PCSHPK01 v1: RDNA, validation, half views, BVH branch, precise direct heap, resource-kind class, HW-RT RayQuery, max wave.
-        constexpr uint32_t knownFlags = 0xFF7Fu;
+        // The low byte carries target features. The next byte is the maximum wave size.
+        constexpr uint32_t knownFlags = 0xFFFFu;
         return (targetFlags & ~knownFlags) == 0u &&
+            ((targetFlags & kRawTailProofTargetFlag) == 0u ||
+             (rawViewsBase != 0u && (targetFlags & kResourceKindClassTargetFlag) != 0u)) &&
             (MaxWave() == 32u || MaxWave() == 64u);
     }
     [[nodiscard]] bool IsRdna() const noexcept { return (targetFlags & 1u) != 0u; }
@@ -503,6 +506,7 @@ struct TranslatedTableSpan {
     bool hasCbv = false;
     uint32_t descriptors = 0u;
     uint8_t accessFlags = 0u;
+    uint8_t rawUavDwordMask = 0u;
 
     [[nodiscard]] bool HasExactAccessFlags() const noexcept
     {

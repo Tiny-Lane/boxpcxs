@@ -123,6 +123,13 @@ semantic equivalence of the translated shader or host WaveOps compatibility.
 The GPU-independent `d3d12_xs_pcsh_contract_test.exe` smoke test constructs
 structural fixtures for these checks and tests compute resource classification.
 
+Target flag bit 7 authorizes a raw UAV address proof in byte 3 of a bounded
+Compute table span. Bits 0 through 7 describe the DWORDs reachable within
+each 32-byte group measured from the view origin. Zero provides no proof.
+The runtime requires the split raw descriptor heap and the classified buffer
+UAV flag before accepting a nonzero mask. This metadata changes lease
+materialization without changing DXIL or the native root signature.
+
 Runtime and offline compilation share the PCSH preparation path and v5 Pipeline Library file contract. On-disk `.psolib` cache files use stable adapter-identity naming rather than per-boot volatile adapter LUIDs, while individual pipeline entry keys use the SHA-256 of the serialized host root signature, ordered translated DXIL, and fixed pipeline state. Earlier file versions and guest-derived keys are not reused. Static-sampler PSOs are eligible for `.psolib` disk-cache reuse across verified adapters (including NVIDIA) because static samplers are primed deterministically at device startup. Opt out via `PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE=0`. Compute usage history and slow-compile identities guide bounded background prewarm.
 
 Graphics history records contain the final native fixed state, source shader
@@ -365,6 +372,13 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
   buffers serve as copy sources in their fixed state. Translated graphics
   restores the tracked source state after copying and transitions the shadow
   through its shader access state before returning it to COMMON.
+- When a writable raw twin in a mirrored Compute lease starts at a 16-byte
+  boundary, a PCSH proof can exclude the last, incomplete DWORD from its
+  accessible range. The lease then publishes a raw UAV over the same native
+  buffer as the primary UAV and omits that shadow from its copy-back list.
+  The primary view retains the precise logical range. The proof is part of
+  the lease cache identity. Views without a proof keep their current shadow
+  behavior, including half-view reinterpretation and unaligned starts.
 - Translated graphics bounds scissors by the smallest active color or depth
   attachment at its bound mip. Explicit title viewport coordinates still
   determine the viewport transform.

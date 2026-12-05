@@ -881,6 +881,9 @@ try
 
     out.dxil.assign(p + layout.dxilOffset, p + layout.trailerOffset);
     const bool allowResourceKindClass = (layout.targetFlags & kResourceKindClassTargetFlag) != 0u;
+    const bool allowRawTailProof = expectedStage == Stage::Compute && allowResourceKindClass &&
+        layout.rawViewsBase != 0u &&
+        (layout.targetFlags & kRawTailProofTargetFlag) != 0u;
     if (layout.version == kHwRtRecordVersion) {
         const std::span<const uint8_t> trailer = raw.subspan(layout.trailerOffset);
         if (trailer.size() < 16u || (trailer.size() % 8u) != 0u) {
@@ -914,10 +917,12 @@ try
             const uint8_t slot = tp[toff];
             const uint8_t hasCbv = tp[toff + 1u];
             const uint8_t accessFlags = tp[toff + 2u];
+            const uint8_t rawUavDwordMask = tp[toff + 3u];
             const UINT count = detail::ReadU32(tp + toff + 4u);
             const bool allowZeroDynamic =
                 allowResourceKindClass && (accessFlags & pc_compat::kPcshTableAccessDynamicSpan) != 0u;
-            if (hasCbv > 1u || tp[toff + 3u] != 0u ||
+            if (hasCbv > 1u ||
+                !pc_compat::IsValidPcshRawUavDwordMask(rawUavDwordMask, accessFlags, count, allowRawTailProof) ||
                 (accessFlags != 0u && !allowResourceKindClass) ||
                 (accessFlags & ~pc_compat::kPcshKnownTableAccessFlags) != 0u ||
                 (count == 0u && !allowZeroDynamic) ||
@@ -925,7 +930,7 @@ try
                 out = {};
                 return false;
             }
-            out.tableSpans.push_back({slot, hasCbv != 0u, count, accessFlags});
+            out.tableSpans.push_back({slot, hasCbv != 0u, count, accessFlags, rawUavDwordMask});
         }
         out.halfViews.reserve(halfViewCount);
         for (uint32_t i = 0u; i < halfViewCount; ++i, toff += 8u) {
@@ -972,28 +977,30 @@ try
         std::vector<pc_compat::HalfViewPcshTableSpan> parsedSpans;
         if (!pc_compat::ParsePcshV3Trailer(
                 raw.subspan(layout.trailerOffset), parsedSpans, out.halfViews,
-                256u, 512u, allowResourceKindClass)) {
+                256u, 512u, allowResourceKindClass, allowRawTailProof)) {
             out = {};
             return false;
         }
         out.tableSpans.reserve(parsedSpans.size());
         for (const auto& s : parsedSpans) {
-            out.tableSpans.push_back({s.slot, s.hasCbv, s.descriptors, s.accessFlags});
+            out.tableSpans.push_back({s.slot, s.hasCbv, s.descriptors, s.accessFlags, s.rawUavDwordMask});
         }
     } else {
         for (off = layout.trailerOffset; off < raw.size(); off += 8u) {
             const uint8_t accessFlags = p[off + 2u];
+            const uint8_t rawUavDwordMask = p[off + 3u];
             const UINT count = detail::ReadU32(p + off + 4u);
             const bool allowZeroDynamic =
                 allowResourceKindClass && (accessFlags & pc_compat::kPcshTableAccessDynamicSpan) != 0u;
-            if (p[off + 1u] > 1u || p[off + 3u] != 0u ||
+            if (p[off + 1u] > 1u ||
+                !pc_compat::IsValidPcshRawUavDwordMask(rawUavDwordMask, accessFlags, count, allowRawTailProof) ||
                 (accessFlags != 0u && !allowResourceKindClass) ||
                 (accessFlags & ~pc_compat::kPcshKnownTableAccessFlags) != 0u ||
                 (count == 0u && !allowZeroDynamic) ||
                 (!out.tableSpans.empty() && out.tableSpans.back().slot >= p[off])) {
                 return false;
             }
-            out.tableSpans.push_back({p[off], p[off + 1u] != 0u, count, accessFlags});
+            out.tableSpans.push_back({p[off], p[off + 1u] != 0u, count, accessFlags, rawUavDwordMask});
         }
     }
     if (layout.version != kHwRtRecordVersion) {

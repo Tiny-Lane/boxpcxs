@@ -377,7 +377,7 @@ struct TempFile {
 
 enum class Expected { Load, RejectPack, RejectRecord };
 
-bool Check(const char* name, const std::vector<uint8_t>& bytes, Expected expected)
+bool Check(const char* name, const std::vector<uint8_t>& bytes, Expected expected, uint8_t rawMask = 0u)
 {
     TempFile file;
     if (!file.path[0] || !file.Write(bytes)) {
@@ -393,6 +393,10 @@ bool Check(const char* name, const std::vector<uint8_t>& bytes, Expected expecte
         const auto* entry = pack.FindIndexEntry(Stage::Compute, sha);
         TranslatedShaderRecord record{};
         ok = entry && pack.LoadRecordFromEntry(*entry, record) == (expected == Expected::Load);
+        if (rawMask != 0u) {
+            ok = ok && record.tableSpans.size() == 1u && record.tableSpans[0].slot == 1u &&
+                record.tableSpans[0].rawUavDwordMask == rawMask;
+        }
     }
     std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
     return ok;
@@ -1176,7 +1180,31 @@ int main()
         ok = Check(name, bytes, expected) && ok;
     };
     mutate("unsupported target wave", 16u, 48u << 8u, Expected::RejectPack);
-    mutate("unknown target flag", 16u, (32u << 8u) | 0x80u, Expected::RejectPack);
+    mutate("unknown target flag", 16u, (32u << 8u) | (1u << 16u), Expected::RejectPack);
+    auto rawTail = baseline;
+    constexpr size_t rawSpan = kPayload + kRecord;
+    rawTail.insert(rawTail.begin() + rawSpan, 8u, uint8_t{0u});
+    Put(rawTail, kHeader + 64u, static_cast<uint32_t>(kRecord + 8u));
+    Put(rawTail, kHeader + kIndex + 56u, uint64_t{rawSpan + 8u});
+    constexpr uint32_t rawTailTarget = (32u << 8u) | kResourceKindClassTargetFlag | kRawTailProofTargetFlag;
+    Put(rawTail, 16u, rawTailTarget);
+    Put(rawTail, 24u, 1000u);
+    Put(rawTail, kPayload + 12u, rawTailTarget);
+    Put(rawTail, kPayload + 20u, 1000u);
+    Put(rawTail, rawSpan + 8u + 12u, rawTailTarget);
+    Put(rawTail, rawSpan + 8u + 20u, 1000u);
+    constexpr uint8_t rawAccess = pc_compat::kPcshTableAccessClassified | pc_compat::kPcshTableAccessBufferUav;
+    Put(rawTail, rawSpan, uint8_t{1u});
+    Put(rawTail, rawSpan + 2u, rawAccess);
+    Put(rawTail, rawSpan + 3u, uint8_t{3u});
+    Put(rawTail, rawSpan + 4u, 14u);
+    ok = Check("bounded compute raw tail proof", rawTail, Expected::Load, 3u) && ok;
+    auto missingRawFlag = rawTail;
+    Put(missingRawFlag, 16u, rawTailTarget & ~kRawTailProofTargetFlag);
+    Put(missingRawFlag, kPayload + 12u, rawTailTarget & ~kRawTailProofTargetFlag);
+    ok = Check("raw tail mask without target flag", missingRawFlag, Expected::RejectRecord) && ok;
+    Put(rawTail, rawSpan + 2u, uint8_t{rawAccess | pc_compat::kPcshTableAccessDynamicSpan});
+    ok = Check("raw tail mask on an unbounded table", rawTail, Expected::RejectRecord) && ok;
     auto hwRtTargetFlag = baseline;
     Put(hwRtTargetFlag, 16u, (32u << 8u) | kHwRtRayQueryTargetFlag);
     Put(hwRtTargetFlag, kPayload + 12u, (32u << 8u) | kHwRtRayQueryTargetFlag);
